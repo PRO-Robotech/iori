@@ -62,13 +62,6 @@ const (
 func (catalogChange) Error() string { return ErrProjectionUnavailable.Error() }
 func (catalogChange) Unwrap() error { return ErrProjectionUnavailable }
 
-func (c catalogChange) diagnosticReason() string {
-	if c == pendingCandidatesUnbound {
-		return string(pendingCandidatesChanged)
-	}
-	return string(c)
-}
-
 func desiredUnavailable(err error) error {
 	if change, ok := err.(catalogChange); ok {
 		return change

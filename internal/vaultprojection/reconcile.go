@@ -518,7 +518,7 @@ func (s *Reconciler) reconcile(ctx context.Context, key ProjectionKey) (_ reconc
 	desired, initial, err := s.compileDesired(ctx, key)
 	if err != nil {
 		change, _ := err.(catalogChange)
-		reason = change.diagnosticReason()
+		reason = string(change)
 		return reconcileResult{resample: change == pendingCandidatesChanged}, err
 	}
 	// A healthy unchanged policy keeps its revision so that a concurrent
@@ -558,7 +558,7 @@ func (s *Reconciler) reconcile(ctx context.Context, key ProjectionKey) (_ reconc
 		_, current, err := s.compileDesired(ctx, key)
 		if err != nil {
 			change, _ := err.(catalogChange)
-			reason = change.diagnosticReason()
+			reason = string(change)
 			return false, false
 		}
 		if current != initial {

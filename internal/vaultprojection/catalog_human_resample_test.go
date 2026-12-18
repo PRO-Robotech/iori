@@ -109,7 +109,7 @@ func TestHumanCatalogDoesNotResampleUnprovenOutcomes(t *testing.T) {
 		}, wantErr: ErrProjectionUnchanged, wantStage: "stage=recheck_fenced_desired reason=pending_candidates_changed", fences: 1, reads: 4, disabled: true},
 		{name: "mismatched candidate binding", configure: func(_ *humanResampleFixture, s *humanResampleSubject) {
 			s.unboundAfter = 2
-		}, wantErr: ErrProjectionUnavailable, wantStage: "stage=read_desired reason=pending_candidates_changed", reads: 2},
+		}, wantErr: ErrProjectionUnavailable, wantStage: "stage=read_desired reason=pending_candidates_unbound", reads: 2},
 		{name: "failed WAL settlement", configure: func(f *humanResampleFixture, s *humanResampleSubject) {
 			f.beforeApply = func(ProjectionKey) { s.denied = true }
 			s.journal.settlementErr = ErrProjectionUnavailable
