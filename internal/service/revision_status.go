@@ -134,7 +134,11 @@ func (s *Service) readRevisionStatus(ctx context.Context, address store.Address,
 }
 
 func sameAssignmentPlanBasis(before, after store.AssignmentState) bool {
-	return before.Address == after.Address && assignmentRevision(before) == assignmentRevision(after) &&
+	return assignmentRevision(before) == assignmentRevision(after) && sameAssignmentPlacement(before, after)
+}
+
+func sameAssignmentPlacement(before, after store.AssignmentState) bool {
+	return before.Address == after.Address &&
 		sameStatusAssignment(before.Latest, after.Latest) && sameStatusAssignment(before.Active, after.Active) &&
 		slices.Equal(before.RouteRetirements, after.RouteRetirements) &&
 		before.MoreWorkloadRetirements == after.MoreWorkloadRetirements &&

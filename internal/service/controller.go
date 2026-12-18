@@ -322,7 +322,7 @@ func (c *Controller) GetTarget(ctx context.Context, request *ioriv1.GetTargetReq
 	if err != nil {
 		return nil, err
 	}
-	current, planState, err := s.recheckControllerTarget(ctx, caller, subject, state, mode)
+	current, planState, err := s.recheckControllerTarget(ctx, caller, subject, state, mode, readCurrentTarget)
 	if err != nil {
 		return nil, err
 	}
@@ -385,8 +385,15 @@ func (s *Service) requireControllerTargetRegistration(ctx context.Context, addre
 	return nil
 }
 
+type controllerReadPurpose uint8
+
+const (
+	confirmPinnedTarget controllerReadPurpose = iota
+	readCurrentTarget
+)
+
 func (s *Service) recheckControllerTarget(ctx context.Context, caller attempt, subject string,
-	state store.AssignmentState, mode string,
+	state store.AssignmentState, mode string, purpose controllerReadPurpose,
 ) (store.AssignmentState, string, error) {
 	address := state.Address
 	planState, planErr := s.assignmentPlanState(ctx, state)
@@ -419,7 +426,17 @@ func (s *Service) recheckControllerTarget(ctx context.Context, caller attempt, s
 	if current.Address != address || !caller.mayUseControllerAssignment(address, latest) {
 		return store.AssignmentState{}, "", apierror.NotFound()
 	}
-	if latestMode != mode || !sameAssignmentPlanBasis(state, current) || !state.TrustedBuild.Equal(current.TrustedBuild) {
+	if latestMode != mode || !sameAssignmentPlacement(state, current) || !state.TrustedBuild.Equal(current.TrustedBuild) {
+		return store.AssignmentState{}, "", apierror.Dependency()
+	}
+	if before, after := assignmentRevision(state), assignmentRevision(current); before != after {
+		// Both authorized reads succeeded, but the plan belongs to the old
+		// revision. Only an ordinary read can ask discovery to start over.
+		// A scoped observation is bound to its original signed opening.
+		if purpose == readCurrentTarget && mode == "active" && planState == "usable" &&
+			before > 0 && after > before && sameStatusAssignment(state.Active, state.Latest) {
+			return store.AssignmentState{}, "", assignmentError(store.ErrRevisionConflict)
+		}
 		return store.AssignmentState{}, "", apierror.Dependency()
 	}
 	return current, planState, nil

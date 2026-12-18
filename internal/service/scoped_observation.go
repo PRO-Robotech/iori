@@ -62,7 +62,7 @@ func (c *Controller) ConfirmScopedWorkloadObservation(ctx context.Context, expec
 	if err != nil {
 		return err
 	}
-	current, planState, err := s.recheckControllerTarget(ctx, caller, subject, initial, mode)
+	current, planState, err := s.recheckControllerTarget(ctx, caller, subject, initial, mode, confirmPinnedTarget)
 	if err != nil {
 		return err
 	}
