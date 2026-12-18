@@ -24,6 +24,7 @@ func newTransport(config Config, connectionLimit int) (*ownerhttp.Client, error)
 		Origin: config.Origin, Path: verifyPath, PeerURI: config.PeerURI,
 		ClientCertificate: config.ClientCertificate, RootCAs: config.RootCAs, Timeout: config.Timeout,
 		RequestLimit: maxRequestBytes, ResponseLimit: maxResponseBytes, ConnectionLimit: connectionLimit,
+		CancelDialWithRequest: true,
 	})
 	if err != nil {
 		return nil, errInvalidConfig

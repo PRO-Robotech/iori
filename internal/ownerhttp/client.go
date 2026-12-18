@@ -56,14 +56,19 @@ type Config struct {
 	ConnectionLimit   int    // Zero uses the default of eight connections.
 	MinTLSVersion     uint16 // Zero uses TLS 1.2.
 	RequireHTTP2      bool   // Требует h2 по TLS. Без флага используется HTTP/1.1.
+	// CancelDialWithRequest releases an in-progress fresh connection when its request ends.
+	CancelDialWithRequest bool
 }
 
 type Client struct {
-	endpoint      string
-	http          *http.Client
-	requestLimit  int
-	responseLimit int
+	endpoint              string
+	http                  *http.Client
+	requestLimit          int
+	responseLimit         int
+	cancelDialWithRequest bool
 }
+
+type ownerDialRequestKey struct{}
 
 func New(config Config) (*Client, error) {
 	origin, err := ioriclient.NormalizeOrigin(config.Origin)
@@ -132,6 +137,20 @@ func New(config Config) (*Client, error) {
 		if config.RequireHTTP2 && transport.TLSNextProto["h2"] == nil {
 			return nil, ErrUnavailable
 		}
+		if config.CancelDialWithRequest {
+			// net/http detaches dialing from the initiating request so an
+			// idle pool can reuse the result. This transport uses fresh mTLS
+			// and can release a connection as soon as its own request ends.
+			request, ok := ctx.Value(ownerDialRequestKey{}).(context.Context)
+			if !ok || ctx.Err() != nil {
+				return nil, ErrUnavailable
+			}
+			bound, cancel := context.WithCancel(request)
+			defer cancel()
+			stop := context.AfterFunc(ctx, cancel)
+			defer stop()
+			ctx = bound
+		}
 		handshake := tlsConfig.Clone()
 		requestedClientCertificate := false
 		handshake.GetClientCertificate = func(request *tls.CertificateRequestInfo) (*tls.Certificate, error) {
@@ -146,7 +165,8 @@ func New(config Config) (*Client, error) {
 		if err != nil {
 			return nil, ErrUnavailable
 		}
-		if !requestedClientCertificate || (config.RequireHTTP2 && conn.(*tls.Conn).ConnectionState().NegotiatedProtocol != "h2") {
+		if !requestedClientCertificate || (config.RequireHTTP2 && conn.(*tls.Conn).ConnectionState().NegotiatedProtocol != "h2") ||
+			(config.CancelDialWithRequest && ctx.Err() != nil) {
 			conn.Close()
 			return nil, ErrUnavailable
 		}
@@ -169,6 +189,7 @@ func New(config Config) (*Client, error) {
 	return &Client{
 		endpoint: endpoint.String(), http: client,
 		requestLimit: config.RequestLimit, responseLimit: config.ResponseLimit,
+		cancelDialWithRequest: config.CancelDialWithRequest,
 	}, nil
 }
 
@@ -367,6 +388,9 @@ func (c *Client) send(ctx context.Context, payload []byte, bearer, key string) (
 	}
 	if len(payload) > c.requestLimit || !utf8.Valid(payload) || !json.Valid(payload) {
 		return nil, ErrInvalidRequest
+	}
+	if c.cancelDialWithRequest {
+		ctx = context.WithValue(ctx, ownerDialRequestKey{}, ctx)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint, bytes.NewReader(payload))
 	if err != nil {
