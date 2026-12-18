@@ -81,7 +81,7 @@ func (p CreatePlan) intent() dborderowner.EffectIntent {
 
 // CreateClaim carries the complete native context to the installed signer and
 // journal. Request.RequestID is the AdmissionReview UID. CNPGAttemptID comes
-// from CreateOptions forwarded by the authenticated kube-apiserver.
+// from CreateOptions and must match the writer's reserved native dispatch.
 type CreateClaim struct {
 	Target  CreateTarget
 	Request dborderowner.EffectRequest
@@ -94,15 +94,18 @@ type SignedCreatePermit struct {
 
 type VerifyNamespace func(context.Context, NamespaceTarget) error
 type ResolveCreatePlan func(context.Context, CreateTarget, WriterIdentity) (CreatePlan, error)
+
+// SignCreatePermit must limit the signed expiry to the passed context deadline
+// when the admission handler uses a process-local writer dispatch.
 type SignCreatePermit func(context.Context, CreateClaim) (SignedCreatePermit, error)
 type ConsumeCreatePermit func(context.Context, CreateClaim, SignedCreatePermit) (dborderowner.EffectDispatch, error)
 
-// Config belongs to one external owner. The listener must verify the installed
-// kube-apiserver's client CA and require client certificates. This handler also
-// pins that verified peer's SPIFFE URI and key. VerifyNamespace must check the
-// live UID, Active phase and absence of deletion. ResolvePlan is read-only.
-// Consume verifies the signed claim, including the whole-plan pin, native
-// writer UID and pending writer-attempt ID, and returns a WAL-confirmed dispatch.
+// Config belongs to one external owner. BindCNPGServerOnlyAdmission pairs a
+// server-TLS listener with the local writer. Independent listeners must
+// require the installed API server's client certificate and pin its URI and
+// key. VerifyNamespace checks the live UID, Active phase and absence of
+// deletion. ResolvePlan is read-only. Consume verifies the signed claim and
+// exact writer reservation and returns a WAL-confirmed dispatch.
 type Config struct {
 	Namespace       NamespaceTarget
 	Writer          WriterIdentity
@@ -112,6 +115,7 @@ type Config struct {
 	ResolvePlan     ResolveCreatePlan
 	SignPermit      SignCreatePermit
 	Consume         ConsumeCreatePermit
+	dispatches      *cnpgCreateDispatches
 }
 
 type handler struct{ cfg Config }
@@ -124,7 +128,7 @@ func New(cfg Config) (http.Handler, error) {
 		!jwsv1.ValidApplicationID(a.ApplicationID) || !jwsv1.ValidEnvironmentID(a.EnvironmentID) ||
 		!jwsv1.ValidID(cfg.Namespace.ClusterID) || !dnsLabel.MatchString(cfg.Namespace.Namespace) || !jwsv1.ValidJTI(cfg.Namespace.NamespaceUID) ||
 		!principal.MatchString(cfg.Writer.Username) || !jwsv1.ValidJTI(cfg.Writer.UID) ||
-		!ownerhttp.ValidPeerURI(cfg.APIServerURI) || cfg.APIServerSPKI == ([sha256.Size]byte{}) ||
+		(cfg.dispatches == nil && (!ownerhttp.ValidPeerURI(cfg.APIServerURI) || cfg.APIServerSPKI == ([sha256.Size]byte{}))) ||
 		cfg.VerifyNamespace == nil || cfg.ResolvePlan == nil || cfg.SignPermit == nil || cfg.Consume == nil {
 		return nil, errors.New("invalid CNPG CREATE admission installation")
 	}
@@ -137,7 +141,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	if !h.apiserver(r.TLS) {
+	if !h.validTransport(r.TLS) {
 		http.Error(w, "unverified API server", http.StatusForbidden)
 		return
 	}
@@ -172,15 +176,21 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	result := h.evaluate(ctx, uid, request)
-	if ctx.Err() != nil || !h.apiserver(r.TLS) {
+	if ctx.Err() != nil || !h.validTransport(r.TLS) {
 		result = rejected(uid, http.StatusServiceUnavailable, "ServiceUnavailable", "admission attempt unavailable")
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(reviewResponse{APIVersion: reviewVersion, Kind: "AdmissionReview", Response: result})
 }
 
-func (h *handler) apiserver(state *tls.ConnectionState) bool {
-	if state == nil || state.Version < tls.VersionTLS12 || !ownerhttp.PeerValidAt(*state, time.Now()) {
+func (h *handler) validTransport(state *tls.ConnectionState) bool {
+	if state == nil || state.Version < tls.VersionTLS12 || !state.HandshakeComplete {
+		return false
+	}
+	if h.cfg.dispatches != nil {
+		return true
+	}
+	if !ownerhttp.PeerValidAt(*state, time.Now()) {
 		return false
 	}
 	leaf := state.PeerCertificates[0]
@@ -199,6 +209,27 @@ func (h *handler) evaluate(ctx context.Context, uid string, request map[string]a
 	if !ok {
 		return rejected(uid, http.StatusBadRequest, "BadRequest", "invalid CNPG CREATE object")
 	}
+	var dispatch *cnpgCreateDispatch
+	if gate := h.cfg.dispatches; gate != nil {
+		// A real native dispatch exists only for the writer's one-shot POST.
+		// The guard's separate negative dry-run remains a Forbidden response.
+		if dryRun {
+			return evidenceFailure(uid, dborderowner.ErrDenied)
+		}
+		user, _ := request["userInfo"].(map[string]any)
+		dispatch = gate.match(target, body, attemptID, user)
+		if dispatch == nil {
+			return evidenceFailure(uid, dborderowner.ErrDenied)
+		}
+		bounded, cancel := context.WithDeadline(ctx, dispatch.deadline)
+		defer cancel()
+		stop := context.AfterFunc(dispatch.ctx, cancel)
+		defer stop()
+		ctx = bounded
+		if ctx.Err() != nil || !dispatch.live() {
+			return evidenceFailure(uid, dborderowner.ErrUnavailable)
+		}
+	}
 	if err := h.cfg.VerifyNamespace(ctx, target.NamespaceTarget); err != nil || ctx.Err() != nil {
 		return evidenceFailure(uid, err)
 	}
@@ -214,27 +245,32 @@ func (h *handler) evaluate(ctx context.Context, uid string, request map[string]a
 	}
 	claim := CreateClaim{Target: target,
 		Request: dborderowner.EffectRequest{RequestID: uid, CNPGAttemptID: attemptID, Intent: plan.intent()}}
+	if dispatch != nil && !h.cfg.dispatches.claim(ctx, dispatch, claim.Request) {
+		return evidenceFailure(uid, dborderowner.ErrDenied)
+	}
 	signed, err := h.cfg.SignPermit(ctx, claim)
-	if err != nil || ctx.Err() != nil {
+	if err != nil || ctx.Err() != nil || (dispatch != nil && !dispatch.live()) {
 		return evidenceFailure(uid, err)
 	}
 	permit := signed.Permit
+	deadline, _ := ctx.Deadline()
 	if permit.RequestID != uid || permit.CNPGAttemptID != attemptID || permit.Intent != claim.Request.Intent ||
 		!jwsv1.ValidJTI(permit.ID) || !time.Now().Before(permit.ExpiresAt) ||
+		(dispatch != nil && permit.ExpiresAt.After(deadline)) ||
 		!permit.ExpiresAt.Equal(permit.ExpiresAt.Truncate(time.Microsecond)) || len(signed.Proof) == 0 || len(signed.Proof) > maxProofSize {
 		return evidenceFailure(uid, nil)
 	}
 	signed.Proof = bytes.Clone(signed.Proof)
 	defer clear(signed.Proof)
 	proofDigest := fmt.Sprintf("sha256:%x", sha256.Sum256(signed.Proof))
-	dispatch, err := h.cfg.Consume(ctx, claim, signed)
-	if err != nil || ctx.Err() != nil {
+	committed, err := h.cfg.Consume(ctx, claim, signed)
+	if err != nil || ctx.Err() != nil || (dispatch != nil && !dispatch.live()) {
 		return evidenceFailure(uid, err)
 	}
-	if !sameDispatch(dispatch, permit, uid, proofDigest) {
+	if !sameDispatch(committed, permit, uid, proofDigest) {
 		return evidenceFailure(uid, nil)
 	}
-	audit, err := ConsumptionAuditValue(claim, dispatch)
+	audit, err := ConsumptionAuditValue(claim, committed)
 	if err != nil {
 		return evidenceFailure(uid, err)
 	}
