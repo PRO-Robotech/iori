@@ -68,6 +68,21 @@ Kubernetes передаёт в `POST` объект `AdmissionReview`. Поле `
 
 Чарт создаёт Job при установке. При обновлении чарт проверяет, что сохранённая ConfigMap принадлежит этому релизу, неизменяема и содержит только `phase=ready` и `format=1`. Аннотацию `helm.sh/resource-policy: keep` чарт задаёт сам. Если первый Pod завершился с ошибкой до отметки, повторная попытка проверит уже созданные записи и создаст только недостающие. При запуске по сохранённой отметке каждый Pod только проверяет существующие записи, выполняя два GET на ключ без POST в KV и без PATCH ConfigMap. Завершившийся Job не следит за хранилищем и не ротирует ключи. Если ключ исчезнет, следующее проверочное чтение завершится ошибкой. В отметке отсутствует отпечаток ключа, поэтому она не доказывает тождество байтов после внешней замены записи другой корректной версией 1. Для восстановления сессий и зашифрованных данных нужен исходный ключ.
 
+### Где искать вызовы в коде
+
+В [шаблоне Job](../../deploy/platform/shared/templates/initialize-keys.yaml) есть три контейнера. Две команды [`iori-adapter`](../../cmd/iori-adapter/main.go) получают только имя namespace. Соответствие namespace, ролей и ключей фиксирует [`FoundationConsumers()`](../../internal/kindidentity/bao_foundation.go). Произвольный путь KV в команду передать нельзя.
+
+| Этап | Метод | Проверяемый результат |
+|---|---|---|
+| `wait-for-consumer` | `wait-platform-key-consumer` → `WaitForPlatformKeyConsumer` → `waitForPlatformKeyConsumer` → `platformKeyConsumerUID` | Контроллер Deployment увидел текущую конфигурацию и создал хотя бы одну реплику этого поколения. Если Deployment ещё не создан или ожидает реплику, повторная проверка происходит раз в секунду. |
+| `openbao-agent` | `bao agent -config=/etc/iori/bao-agent/agent.hcl` → Kubernetes Auth → локальный прокси | Agent работает как перезапускаемый init-контейнер рядом с основным контейнером. Только Agent получает JWT для входа в OpenBao. |
+| `initializer` | `initialize-platform-keys` → [`InitializePlatformKeys`](../../internal/kindidentity/bao_initializer.go) → `initializePlatformKeys` | `readPlatformKeyState` проверяет владельца ConfigMap и её состояние. `platformKeyConsumerUID` фиксирует UID потребителя. `waitForPlatformAgent` проверяет доступность первого пути в режиме чтения. |
+| Проверка записи | [`EnsureWithAgent`](../../internal/platformsecrets/agent.go) → [`Ensure`](../../internal/platformsecrets/ensure.go) → `readCurrent` | `agentStore.Metadata` и `agentStore.Read` проверяют единственную действующую версию и формат 32 байт. При `ModeVerify` отказ заканчивается без записи. |
+| Первое создание | `Ensure` с `ModeBootstrap` → `crypto/rand.Read` → `agentStore.Create` → `readCurrent` | Перед вызовом ещё раз сверяются UID Deployment и состояние ConfigMap. Создаётся только подтверждённо отсутствующий ключ. При сбое записи следующий шаг — контрольное чтение. |
+| Завершение | `confirmPlatformKeyState` → `readPlatformKeyState` | После изменения состояние должно быть неизменяемым, с прежним UID и новой `resourceVersion`. Так разрешается и ситуация, когда Kubernetes сохранил отметку, а клиент потерял ответ. |
+
+Обе команды адаптера ограничены четырьмя минутами каждая. Внутри инициализации на ожидание Agent отведена минута. На одно обращение к локальному прокси отведено до десяти секунд, из них до трёх секунд на подключение к сокету. У Job общий предел 600 секунд и `backoffLimit: 2`. Это предельные сроки. Для [проверенного запуска](openbao-kind.md#чистый-kind-с-пакетом-3b2c8f37) весь Job вместе с двумя Pod занял 12–13 секунд в зависимости от сервиса.
+
 ### Сколько обращений приходится на один ключ
 
 Например, для сессий CLI инициализатор Iori читает `GET /v1/platform-secrets/metadata/prt-iori/cli-session/v1` и `GET /v1/platform-secrets/data/prt-iori/cli-session/v1`. Признаком отсутствия для каждого вызова служит HTTP 404 с JSON `{"errors":[]}` без других полей. После `POST` по второму пути с `{"options":{"cas":0},"data":{"value":"<значение Base64>"}}` он повторяет оба чтения. Следующая пара чтений проверяет ключ в составе полного набора перед публикацией готовности. Ещё одна пара приходится на второй Pod. В запросах к сокету Agent выставляется `X-Vault-Request: true`.
