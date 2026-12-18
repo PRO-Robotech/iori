@@ -9,7 +9,6 @@ import (
 	"crypto/x509"
 	"errors"
 	"net/http"
-	"slices"
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/issuercontrol"
@@ -140,9 +139,11 @@ func OpenManagedHTTPSIssuer(ctx context.Context, path string) (*http.Server, fun
 // shares the backend server issuer with the private API, while its DNS and
 // URI identities are distinct and never supplied by an application.
 func (cfg assignmentControllerConfig) managedIssuerClient() (*issuercontrol.Client, error) {
+	// The stream covers several independent authorization round trips.
+	// Individual controller requests retain their shorter timeout.
 	authority := ReferenceOwner{Owner: ReadOwner{
 		Origin: managedIssuerOrigin, PeerURI: managedIssuerURI, TLS: cfg.Iori.Connection.TLS,
-	}, Timeout: cfg.Timeout}
+	}, Timeout: Duration(20 * time.Second)}
 	transport, err := authority.load()
 	if err != nil || !ownerhttp.MatchesPeerURI(transport.ClientCertificate.Leaf, managedControllerURI) {
 		return nil, errors.New("managed HTTPS requires the installed controller client identity")
@@ -174,7 +175,7 @@ func managedIssuerServer(listen ControllerListener, timeout time.Duration) (*htt
 		cert, err := loadAdmissionKeyPair(listen.CertificateFile, listen.KeyFile)
 		now := time.Now()
 		if err != nil || !ownerhttp.MatchesPeerURI(cert.Leaf, managedIssuerURI) ||
-			len(cert.Leaf.ExtKeyUsage) != 1 || !slices.Contains(cert.Leaf.ExtKeyUsage, x509.ExtKeyUsageServerAuth) ||
+			len(cert.Leaf.ExtKeyUsage) != 1 || cert.Leaf.ExtKeyUsage[0] != x509.ExtKeyUsageServerAuth ||
 			cert.Leaf.VerifyHostname("iori-managed-https-issuer-owner.prt-openbao.svc.cluster.local") != nil ||
 			now.Before(cert.Leaf.NotBefore) || !now.Before(cert.Leaf.NotAfter) {
 			return nil, errors.New("invalid managed HTTPS owner serving identity")
@@ -193,6 +194,7 @@ func managedIssuerServer(listen ControllerListener, timeout time.Duration) (*htt
 			return nil
 		},
 	}, timeout)
+	srv.ReadTimeout = timeout
 	srv.Protocols = new(http.Protocols)
 	srv.Protocols.SetHTTP2(true)
 	return srv, nil
