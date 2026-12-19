@@ -16,7 +16,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     outputs:
-      archive: ${{ steps.component-archive.outputs.name }}
+      archive_sha256: ${{ steps.component-archive.outputs.sha256 }}
     defaults:
       run:
         shell: bash
@@ -73,12 +73,14 @@ jobs:
           checksum=$(sha256sum < "$archive")
           checksum=${checksum%% *}
           printf 'Component archive SHA-256 %s\n' "$checksum"
-          printf 'name=%s\npath=%s\n' "$artifact_name" "$archive" >> "$GITHUB_OUTPUT"
+          printf 'name=%s\npath=%s\nsha256=%s\n' "$artifact_name" "$archive" "$checksum" >> "$GITHUB_OUTPUT"
           printf '### Reproducible Iori component archive\n\n- File %s\n- Git revision %s\n- SHA-256 %s\n' \
             "$artifact_name.tar.gz" "$revision" "$checksum" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload verified component archive
-        if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
+        if: >-
+          (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+          (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ steps.component-archive.outputs.name }}
@@ -94,8 +96,13 @@ jobs:
       github.event_name == 'push' && !github.event.deleted &&
       github.ref == 'refs/heads/codex/iori-dockerhub-80e00abc'
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 30
     concurrency: dockerhub-iori-80e00abc
+    env:
+      SOURCE_REVISION: 80e00abc194b397d182fbfac31adc87af7adcf99
+      GOENV: 'off'
+      GOTOOLCHAIN: local
+      GOWORK: 'off'
     defaults:
       run:
         shell: bash
@@ -104,18 +111,33 @@ jobs:
         with:
           persist-credentials: false
           sparse-checkout: .github/scripts
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      # Only the checksum crosses jobs. The full release also contains non-Hub images.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          name: ${{ needs.verify.outputs.archive }}
-          path: ${{ runner.temp }}/components
-      - name: Check the archive against the independent build and test the publisher offline
+          ref: ${{ env.SOURCE_REVISION }}
+          path: candidate
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version: '1.26.12'
+          cache: false
+      - name: Match the clean rebuild to both CI and the independent candidate archive
+        working-directory: candidate
         env:
-          ARCHIVE: ${{ needs.verify.outputs.archive }}
+          VERIFIED_SHA256: ${{ needs.verify.outputs.archive_sha256 }}
         run: |
           set -euo pipefail
-          file="$RUNNER_TEMP/components/$ARCHIVE.tar.gz"
-          printf '%s  %s\n' a61a979b378f29d41173e61bca7d00f7089f64ccc498e48ffa6f0e78e04b141c "$file" | sha256sum -c -
-          tar --no-same-owner -xzf "$file" -C "$RUNNER_TEMP/components" ./oci
+          test "$VERIFIED_SHA256" = a61a979b378f29d41173e61bca7d00f7089f64ccc498e48ffa6f0e78e04b141c
+          test "$(git rev-parse HEAD)" = "$SOURCE_REVISION"
+          epoch=$(git show -s --format=%ct "$SOURCE_REVISION")
+          bundle="$RUNNER_TEMP/components"
+          ./scripts/build-release-components.sh "$SOURCE_REVISION" "$bundle"
+          python3 -IB scripts/verify-release-components.py "$bundle" --revision "$SOURCE_REVISION"
+          checksum=$(tar --sort=name --mtime="@$epoch" --owner=0 --group=0 --numeric-owner -C "$bundle" -cf - . |
+            gzip -n | sha256sum)
+          test "${checksum%% *}" = "$VERIFIED_SHA256"
+      - name: Test the publisher offline and check all six pinned layouts
+        run: |
           python3 -IB .github/scripts/test-publish-dockerhub.py "$RUNNER_TEMP/components/oci"
           python3 -IB .github/scripts/publish-dockerhub.py "$RUNNER_TEMP/components/oci"
       - name: Verify regctl v0.12.0
@@ -133,13 +155,27 @@ jobs:
           set -euo pipefail
           umask 077
           test -n "$DOCKERHUB_USERNAME" && test -n "$DOCKERHUB_TOKEN" || { echo 'Docker Hub credentials unavailable' >&2; exit 1; }
-          export PATH="$RUNNER_TEMP:$PATH"
           auth=$(mktemp -d)
           trap 'rm -rf -- "$auth"' EXIT
+          mkdir "$auth/bin"
+          install -m 700 "$RUNNER_TEMP/regctl" "$auth/bin/regctl"
+          export PATH="$auth/bin:$PATH"
           export REGCTL_CONFIG="$auth/config.json" DOCKER_CONFIG="$auth/docker"
           printf '%s' "$DOCKERHUB_TOKEN" | regctl registry login docker.io -u "$DOCKERHUB_USERNAME" --pass-stdin
           unset DOCKERHUB_TOKEN DOCKERHUB_USERNAME
           python3 -IB .github/scripts/publish-dockerhub.py "$RUNNER_TEMP/components/oci" --publish | tee "$RUNNER_TEMP/images.txt"
+      - name: Pull every image anonymously by digest and validate the complete OCI content
+        run: |
+          set -euo pipefail
+          scratch=$(mktemp -d)
+          trap 'rm -rf -- "$scratch"' EXIT
+          export HOME="$scratch" REGCTL_CONFIG="$scratch/config.json" DOCKER_CONFIG="$scratch/docker"
+          while IFS= read -r image; do
+            name=${image##*/}
+            name=${name%@*}
+            "$RUNNER_TEMP/regctl" image copy "$image" "ocidir://$scratch/oci/$name:$name"
+          done < "$RUNNER_TEMP/images.txt"
+          python3 -IB .github/scripts/publish-dockerhub.py "$scratch/oci" | diff -u "$RUNNER_TEMP/images.txt" -
           {
             echo '### Docker Hub · Iori 80e00abc · linux/amd64'
             sed 's/^/- /' "$RUNNER_TEMP/images.txt"

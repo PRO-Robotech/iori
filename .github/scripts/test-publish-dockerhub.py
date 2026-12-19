@@ -51,6 +51,8 @@ if len(args) == 4 and args[:2] == ["image", "copy"]:
     state.write_text(json.dumps(tags), encoding="utf-8")
 elif len(args) == 5 and args[:4] == ["manifest", "get", "--format", "raw-body"]:
     ref = args[4]
+    if ref == os.environ.get("IORI_TEST_DENIED_REF"):
+        sys.exit(f"failed to get manifest {ref}: unauthorized")
     repo, separator, digest = ref.partition("@sha256:")
     if separator:
         manifests = [
@@ -61,7 +63,8 @@ elif len(args) == 5 and args[:4] == ["manifest", "get", "--format", "raw-body"]:
     else:
         blob = tags.get(ref)
     if blob is None:
-        sys.exit("failed to get manifest: not found [http 404]")
+        sys.exit(f'failed to get manifest {ref}: request failed: not found [http 404]: '
+                 '{"errors":[{"code":"MANIFEST_UNKNOWN","message":"manifest unknown"}]}')
     if ref == os.environ.get("IORI_TEST_ALTER_REF"):
         blob = os.environ["IORI_TEST_ALTER_BLOB"]
     sys.stdout.buffer.write(Path(blob).read_bytes())
@@ -88,7 +91,7 @@ class PublishTests(unittest.TestCase):
         blob = DIGESTS[name].removeprefix("sha256:")
         return self.oci_root / name / "blobs" / "sha256" / blob
 
-    def run_publisher(self, *, root=None, publish=True, altered_ref=""):
+    def run_publisher(self, *, root=None, publish=True, altered_ref="", denied_ref=""):
         self.calls.unlink(missing_ok=True)
         command = [sys.executable, "-IB", str(PUBLISHER), str(root or self.oci_root)]
         if publish:
@@ -99,6 +102,7 @@ class PublishTests(unittest.TestCase):
                 "HOME": str(self.directory),
                 "PATH": str(self.directory),
                 "IORI_TEST_REGISTRY": str(self.directory),
+                "IORI_TEST_DENIED_REF": denied_ref,
                 "IORI_TEST_ALTER_REF": altered_ref,
                 "IORI_TEST_ALTER_BLOB": str(self.manifest_blob("iori-admin")),
             },
@@ -167,6 +171,14 @@ class PublishTests(unittest.TestCase):
         self.assertIn(["manifest", "get", "--format", "raw-body", collision], calls)
         self.assertFalse(any(call[:2] == ["image", "copy"] for call in calls), calls)
         self.assertEqual(self.state.read_text(encoding="utf-8"), remote)
+
+    def test_unauthorized_is_not_an_empty_repository(self):
+        denied = TAGS["iori-wal-owner"]
+        result, calls = self.run_publisher(denied_ref=denied)
+        self.assert_failure(result, "unauthorized")
+        self.assertEqual(calls[-1], ["manifest", "get", "--format", "raw-body", denied])
+        self.assertFalse(any(call[:2] == ["image", "copy"] for call in calls), calls)
+        self.assertEqual(self.state.read_text(encoding="utf-8"), "{}")
 
     def test_changed_layer_stops_before_registry_access(self):
         root = self.directory / "oci"
