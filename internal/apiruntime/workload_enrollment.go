@@ -51,7 +51,8 @@ func (c *WorkloadEnrollment) open(primary access.KanameConfig) (service.Workload
 				func(ctx context.Context, original []byte) error {
 					err := verifier.VerifyWorkloadEnrollment(ctx, ioriclient.NativeWorkloadEnrollment{
 						AccountID: enrollment.Address.AccountID, ApplicationID: enrollment.Address.ApplicationID,
-						ServiceAccountID: enrollment.ServiceAccountID, ClientID: enrollment.ClientID, OperationID: enrollment.KanameOperationID,
+						ServiceAccountID: enrollment.ServiceAccountID, ServiceAccountOperationID: enrollment.ServiceAccountOperationID,
+						ClientID: enrollment.ClientID, OperationID: enrollment.KanameOperationID,
 						Audience: enrollment.Audience, SubjectID: actor.SubjectID, ExpiresAt: enrollment.ExpiresAt,
 					}, string(original))
 					if errors.Is(err, ioriclient.ErrNativeWorkloadEnrollmentRejected) {

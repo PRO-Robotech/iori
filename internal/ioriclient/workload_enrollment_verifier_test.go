@@ -12,7 +12,10 @@ import (
 	"testing"
 	"time"
 
+	operation "github.com/PRO-Robotech/corelib/api/corelib/operation"
 	iamv1 "github.com/PRO-Robotech/kaname/pkg/api/kaname/cloud/iam/v1"
+	statuspb "google.golang.org/genproto/googleapis/rpc/status"
+	"google.golang.org/grpc/codes"
 )
 
 func enrollmentVerifierFixture(t *testing.T) (NativeWorkloadEnrollment, WorkloadFederationInput) {
@@ -20,7 +23,8 @@ func enrollmentVerifierFixture(t *testing.T) (NativeWorkloadEnrollment, Workload
 	input := federationTestInput(t)
 	return NativeWorkloadEnrollment{
 		AccountID: input.AccountID, ApplicationID: input.ApplicationID, ServiceAccountID: input.ServiceAccountID,
-		ClientID: federationClient, OperationID: federationOp, SubjectID: nativeUser, Audience: input.VaultAudience,
+		ServiceAccountOperationID: workloadGrantFixtureOp,
+		ClientID:                  federationClient, OperationID: federationOp, SubjectID: nativeUser, Audience: input.VaultAudience,
 		ExpiresAt: time.Now().UTC().Truncate(time.Second).Add(time.Hour + 124*time.Microsecond),
 	}, input
 }
@@ -35,12 +39,14 @@ func enrollmentVerifierClient(t *testing.T, config ChildRegistrationConfig) *Wor
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(client.Close)
 	return client
 }
 
-func TestVerifyWorkloadEnrollmentReadsExactIssueAndAccount(t *testing.T) {
+func TestVerifyWorkloadEnrollmentReadsExactOperationsAndAccount(t *testing.T) {
 	expected, input := enrollmentVerifierFixture(t)
 	issue := federationTestOperation(t, federationTestResult(input, expected.ExpiresAt), expected.ClientID)
+	creation := federationTestJSON(t, workloadServiceAccountTestOperation(t, expected.ServiceAccountOperationID, federationServiceAccount()))
 	account := federationTestJSON(t, federationServiceAccount())
 	var requests atomic.Int32
 	config := federationTestServer(t, func(w http.ResponseWriter, req *http.Request) {
@@ -48,16 +54,18 @@ func TestVerifyWorkloadEnrollmentReadsExactIssueAndAccount(t *testing.T) {
 		switch {
 		case step == 1 && req.Method == http.MethodGet && req.URL.Path == nativeKanameOperationsPath+expected.OperationID:
 			_, _ = w.Write(issue)
-		case step == 2 && req.Method == http.MethodGet && req.URL.Path == federationPath:
+		case step == 2 && req.Method == http.MethodGet && req.URL.Path == nativeKanameOperationsPath+expected.ServiceAccountOperationID:
+			_, _ = w.Write(creation)
+		case step == 3 && req.Method == http.MethodGet && req.URL.Path == federationPath:
 			_, _ = w.Write(account)
 		default:
-			t.Error("verifier sent a request beyond the pinned operation and service account reads")
+			t.Error("verifier sent a request beyond the pinned operations and service account reads")
 			w.WriteHeader(http.StatusNotFound)
 		}
 	})
 	client := enrollmentVerifierClient(t, config)
-	if err := client.VerifyWorkloadEnrollment(t.Context(), expected, nativeBearer); err != nil || requests.Load() != 2 {
-		t.Fatalf("exact completed issuance and live service account did not verify: %v", err)
+	if err := client.VerifyWorkloadEnrollment(t.Context(), expected, nativeBearer); err != nil || requests.Load() != 3 {
+		t.Fatalf("exact completed account creation, issuance, and live service account did not verify: %v", err)
 	}
 }
 
@@ -112,6 +120,76 @@ func TestVerifyWorkloadEnrollmentRejectsMismatchedIssueEvidence(t *testing.T) {
 	}
 }
 
+func TestVerifyWorkloadEnrollmentRejectsInvalidAccountCreationID(t *testing.T) {
+	expected, _ := enrollmentVerifierFixture(t)
+	config := federationTestServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		t.Error("invalid account creation ID reached Kaname")
+		w.WriteHeader(http.StatusNotFound)
+	})
+	client := enrollmentVerifierClient(t, config)
+	for _, id := range []string{"", expected.ServiceAccountID, expected.OperationID} {
+		expected.ServiceAccountOperationID = id
+		if err := client.VerifyWorkloadEnrollment(t.Context(), expected, nativeBearer); !errors.Is(err, ErrNativeWorkloadEnrollmentRejected) {
+			t.Fatalf("invalid account creation ID did not reject enrollment: %v", err)
+		}
+	}
+}
+
+func TestVerifyWorkloadEnrollmentRejectsMismatchedAccountCreation(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		alterAccount func(*iamv1.ServiceAccount)
+		alter        func(*operation.Operation)
+	}{
+		{name: "other operation", alter: func(op *operation.Operation) { op.Id = federationSAOp }},
+		{name: "other human", alter: func(op *operation.Operation) {
+			op.PrincipalId, op.CreatedBy = "usr00000000000000002", "usr00000000000000002"
+		}},
+		{name: "other creator", alter: func(op *operation.Operation) { op.CreatedBy = "usr00000000000000002" }},
+		{name: "other account", alterAccount: func(sa *iamv1.ServiceAccount) { sa.AccountId = "acc1123456789abcdefg" }},
+		{name: "other service account", alterAccount: func(sa *iamv1.ServiceAccount) { sa.Id = "sva1123456789abcdefg" }},
+		{name: "other application", alterAccount: func(sa *iamv1.ServiceAccount) { sa.Name = "iori-foreign" }},
+		{name: "pending", alter: func(op *operation.Operation) { op.Done, op.Result = false, nil }},
+		{name: "failed", alter: func(op *operation.Operation) {
+			op.Result = &operation.Operation_Error{Error: &statuspb.Status{
+				Code: int32(codes.PermissionDenied), Message: nativeBearer,
+			}}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			expected, input := enrollmentVerifierFixture(t)
+			issue := federationTestOperation(t, federationTestResult(input, expected.ExpiresAt), expected.ClientID)
+			sva := federationServiceAccount()
+			if tc.alterAccount != nil {
+				tc.alterAccount(sva)
+			}
+			op := workloadServiceAccountTestOperation(t, expected.ServiceAccountOperationID, sva)
+			if tc.alter != nil {
+				tc.alter(op)
+			}
+			creation := federationTestJSON(t, op)
+			var requests atomic.Int32
+			config := federationTestServer(t, func(w http.ResponseWriter, req *http.Request) {
+				requests.Add(1)
+				switch req.Method + " " + req.URL.Path {
+				case http.MethodGet + " " + nativeKanameOperationsPath + expected.OperationID:
+					_, _ = w.Write(issue)
+				case http.MethodGet + " " + nativeKanameOperationsPath + expected.ServiceAccountOperationID:
+					_, _ = w.Write(creation)
+				default:
+					t.Error("unverified account creation reached another native endpoint")
+					w.WriteHeader(http.StatusNotFound)
+				}
+			})
+			client := enrollmentVerifierClient(t, config)
+			err := client.VerifyWorkloadEnrollment(t.Context(), expected, nativeBearer)
+			if !errors.Is(err, ErrNativeWorkloadEnrollmentRejected) || requests.Load() != 2 || strings.Contains(err.Error(), nativeBearer) {
+				t.Fatalf("unexpected treatment of unverified account creation: %v", err)
+			}
+		})
+	}
+}
+
 func TestVerifyWorkloadEnrollmentRequiresEnabledAccountAndNeverRedirects(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
@@ -130,6 +208,7 @@ func TestVerifyWorkloadEnrollmentRequiresEnabledAccountAndNeverRedirects(t *test
 		t.Run(tc.name, func(t *testing.T) {
 			expected, input := enrollmentVerifierFixture(t)
 			issue := federationTestOperation(t, federationTestResult(input, expected.ExpiresAt), expected.ClientID)
+			creation := federationTestJSON(t, workloadServiceAccountTestOperation(t, expected.ServiceAccountOperationID, federationServiceAccount()))
 			sa := federationServiceAccount()
 			sa.Enabled = !tc.disable
 			sa.Name = tc.accountName
@@ -140,6 +219,8 @@ func TestVerifyWorkloadEnrollmentRequiresEnabledAccountAndNeverRedirects(t *test
 				switch req.Method + " " + req.URL.Path {
 				case http.MethodGet + " " + nativeKanameOperationsPath + expected.OperationID:
 					_, _ = w.Write(issue)
+				case http.MethodGet + " " + nativeKanameOperationsPath + expected.ServiceAccountOperationID:
+					_, _ = w.Write(creation)
 				case http.MethodGet + " " + federationPath:
 					w.Header().Set("Location", "/untrusted-location")
 					w.WriteHeader(tc.status)
@@ -154,9 +235,21 @@ func TestVerifyWorkloadEnrollmentRequiresEnabledAccountAndNeverRedirects(t *test
 			client := enrollmentVerifierClient(t, config)
 			err := client.VerifyWorkloadEnrollment(t.Context(), expected, nativeBearer)
 			if err == nil || errors.Is(err, ErrNativeWorkloadEnrollmentRejected) != tc.wantRejection ||
-				requests.Load() != 2 || strings.Contains(err.Error(), nativeBearer) {
+				requests.Load() != 3 || strings.Contains(err.Error(), nativeBearer) {
 				t.Fatalf("unexpected treatment of service account read: %v", err)
 			}
 		})
+	}
+}
+
+func TestVerifyActiveWorkloadIdentityRejectsMismatchedAccountCreationID(t *testing.T) {
+	expected, _ := enrollmentVerifierFixture(t)
+	config := federationTestServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		t.Error("mismatched account creation ID reached Kaname")
+		w.WriteHeader(http.StatusNotFound)
+	})
+	client := federationTestClient(t, config)
+	if err := client.VerifyActiveWorkloadIdentity(t.Context(), expected, federationSAOp); !errors.Is(err, ErrNativeWorkloadEnrollmentRejected) {
+		t.Fatalf("mismatched account creation ID did not reject active identity: %v", err)
 	}
 }

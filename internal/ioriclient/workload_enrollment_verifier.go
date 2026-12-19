@@ -16,22 +16,23 @@ import (
 	iamv1 "github.com/PRO-Robotech/kaname/pkg/api/kaname/cloud/iam/v1"
 )
 
-// ErrNativeWorkloadEnrollmentRejected means the expected completed FEDERATED
-// issuance and enabled service account could not be confirmed. Transport
-// failures and upstream unavailability are reported separately.
+// ErrNativeWorkloadEnrollmentRejected means the completed account creation,
+// FEDERATED issuance, or enabled service account could not be confirmed.
+// Transport failures and upstream unavailability are reported separately.
 var ErrNativeWorkloadEnrollmentRejected = errors.New("Kaname workload enrollment evidence did not verify")
 
-// NativeWorkloadEnrollment describes the public effect expected from the exact
-// Kaname operation. SubjectID is the original human principal.
+// NativeWorkloadEnrollment describes the public effects expected from the
+// exact Kaname operations. SubjectID is the original human principal.
 type NativeWorkloadEnrollment struct {
-	AccountID        string
-	ApplicationID    string
-	ServiceAccountID string
-	ClientID         string
-	OperationID      string
-	Audience         string
-	SubjectID        string
-	ExpiresAt        time.Time
+	AccountID                 string
+	ApplicationID             string
+	ServiceAccountID          string
+	ServiceAccountOperationID string
+	ClientID                  string
+	OperationID               string
+	Audience                  string
+	SubjectID                 string
+	ExpiresAt                 time.Time
 }
 
 // WorkloadEnrollmentVerifier can only read workload enrollment evidence at
@@ -45,7 +46,8 @@ type WorkloadEnrollmentVerifier struct {
 func (expected NativeWorkloadEnrollment) valid() bool {
 	return ids.IsValid(expected.AccountID, "acc") && applicationID.MatchString(expected.ApplicationID) &&
 		ids.IsValid(expected.ServiceAccountID, "sva") && ids.IsValid(expected.ClientID, "soc") &&
-		ids.IsValid(expected.OperationID, "iop") && registrationUser(expected.SubjectID) &&
+		ids.IsValid(expected.ServiceAccountOperationID, "iop") && ids.IsValid(expected.OperationID, "iop") &&
+		expected.ServiceAccountOperationID != expected.OperationID && registrationUser(expected.SubjectID) &&
 		validWorkloadFederationAudience(expected.Audience) && expected.ExpiresAt.After(time.Now())
 }
 
@@ -61,10 +63,10 @@ func NewWorkloadEnrollmentVerifier(origin string, roots *x509.CertPool, timeout 
 
 func (c *WorkloadEnrollmentVerifier) Close() { c.transport.CloseIdleConnections() }
 
-// VerifyWorkloadEnrollment reads the original human-owned Issue operation and
-// its live service account. The caller supplies the already verified Kaname
-// bearer for the same human. The operation confirms issuance metadata; live
-// proof of the external federation binding belongs to the workload boundary.
+// VerifyWorkloadEnrollment reads the original human-owned account creation and
+// key issuance operations and the live service account. The caller supplies
+// the verified Kaname bearer for the same human. Live proof of the external
+// federation binding belongs to the workload boundary.
 func (c *WorkloadEnrollmentVerifier) VerifyWorkloadEnrollment(ctx context.Context, expected NativeWorkloadEnrollment, bearer string) error {
 	if c == nil || c.transport == nil {
 		return protocolError("Kaname workload enrollment verifier is unavailable")
@@ -92,6 +94,17 @@ func (c *WorkloadEnrollmentVerifier) VerifyWorkloadEnrollment(ctx context.Contex
 		return ErrNativeWorkloadEnrollmentRejected
 	}
 
+	ticket := WorkloadServiceAccountTicket{OperationID: expected.ServiceAccountOperationID, ServiceAccountID: expected.ServiceAccountID}
+	raw, err = c.read(ctx, nativeKanameOperationsPath+ticket.OperationID, bearer)
+	if err != nil {
+		return err
+	}
+	_, complete, err := decodeWorkloadServiceAccount(raw, expected.AccountID, expected.ApplicationID, expected.SubjectID, ticket)
+	clear(raw)
+	if err != nil || !complete {
+		return ErrNativeWorkloadEnrollmentRejected
+	}
+
 	raw, err = c.read(ctx, nativeKanameServiceAccountsPath+expected.ServiceAccountID, bearer)
 	if err != nil {
 		return err
@@ -116,11 +129,12 @@ func matchingWorkloadFederationIssuance(raw []byte, input WorkloadFederationInpu
 	return err == nil && expires.Equal(expected.ExpiresAt)
 }
 
-// VerifyActiveWorkloadIdentity corroborates the original issuance and the live
-// account and key metadata using the human Kaname registration credential.
+// VerifyActiveWorkloadIdentity corroborates the original account creation and
+// issuance alongside live account and key metadata using the human Kaname
+// registration credential.
 func (c *ChildRegistrationClient) VerifyActiveWorkloadIdentity(ctx context.Context, expected NativeWorkloadEnrollment, accountOperationID string) error {
 	user, human := strings.CutPrefix(expected.SubjectID, "user:")
-	if !expected.valid() || !human || !ids.IsValid(user, "usr") || accountOperationID == expected.OperationID {
+	if !expected.valid() || !human || !ids.IsValid(user, "usr") || accountOperationID != expected.ServiceAccountOperationID {
 		return ErrNativeWorkloadEnrollmentRejected
 	}
 	ctx, cancel := context.WithTimeout(ctx, 2*defaultRequestTimeout)
