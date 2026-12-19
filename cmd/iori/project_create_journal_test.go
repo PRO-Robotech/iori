@@ -20,7 +20,7 @@ const (
 
 func projectJournalFixture(t *testing.T) (string, projectCreateJournalBinding) {
 	t.Helper()
-	dir, err := filepath.EvalSymlinks(t.TempDir())
+	dir, err := filepath.EvalSymlinks(protectedFixtureDir(t))
 	if err != nil {
 		t.Fatal(err)
 	}
