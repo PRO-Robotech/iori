@@ -814,6 +814,7 @@ class BaoInstallTests(CNPGMutualTLS):
         self.assertEqual(workload["dormantImage"], DORMANT_IMAGE)
         self.assertEqual(workload["nativeAdmission"], {"listen": NATIVE_LISTEN, "managedHTTPS": {
             "gatewayClass": {"name": "envoy", "uid": GATEWAY_CLASS_UID},
+            "observationRegistry": {"configMapUid": public_metadata("prt-observability", "iori-observation-registry")["uid"]},
             "certificateRequester": {"namespace": "prt-cert-manager", "name": "cert-manager", "uid": CERT_MANAGER_UID},
             "controllerName": "gateway.envoyproxy.io/prt-envoy", "envoyNamespace": "prt-envoy",
             "clusterDomain": "cluster.local", "vaultOrigin": "https://openbao.prt-openbao.svc.cluster.local:8200",
@@ -871,6 +872,26 @@ class BaoInstallTests(CNPGMutualTLS):
                     "podSelector": {"matchLabels": {"app.kubernetes.io/name": "zot", "app.kubernetes.io/instance": "zot"}}}],
             "ports": [{"protocol": "TCP", "port": 5000}],
         }, network["egress"])
+
+    def test_kind_managed_https_requires_the_installed_mutable_observation_registry(self):
+        values = self.prepare_kind_application()
+        path = "/api/v1/namespaces/prt-observability/configmaps/iori-observation-registry"
+        documents = self.server.documents
+        original = documents.pop(path)
+        reason = "Kind managed HTTPS requires the installed observation registry from iori-observability"
+        self.render(values, release="iori", base_values=VALUES, expected=reason)
+        for label, mutate in (
+            ("foreign release", lambda r: r["metadata"]["annotations"].update({"meta.helm.sh/release-name": "other"})),
+            ("not retained", lambda r: r["metadata"]["annotations"].pop("helm.sh/resource-policy")),
+            ("wrong UID", lambda r: r["metadata"].update(uid="unverified")),
+            ("deleting", lambda r: r["metadata"].update(deletionTimestamp="2026-01-01T00:00:00Z")),
+            ("immutable", lambda r: r.update(immutable=True)),
+            ("extra key", lambda r: r["data"].update(extra="unsafe")),
+        ):
+            with self.subTest(label=label):
+                documents[path] = json.loads(json.dumps(original))
+                mutate(documents[path])
+                self.render(values, release="iori", base_values=VALUES, expected=reason)
 
     def test_kind_managed_https_rejects_missing_or_replaced_trust_and_requester(self):
         values = self.prepare_kind_application()

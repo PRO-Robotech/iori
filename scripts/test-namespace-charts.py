@@ -1391,6 +1391,34 @@ class NamespaceChartTests(unittest.TestCase):
         target["metadata"]["annotations"]["trust.cert-manager.io/hash"] = sha256((canonical + "\n").encode()).hexdigest()
         self.render("cnpg", error="does not match the single sealed CA")
 
+    def test_retained_observation_registry_is_never_overwritten_or_adopted_from_another_release(self):
+        name = "iori-observation-registry"
+        path = "/api/v1/namespaces/prt-observability/configmaps/" + name
+        registry = publication("prt-observability", "iori-observability", name, {
+            "registry.json": '{"version":1,"tenants":{},"routes":{},"revoked":{}}'})
+        registry.pop("immutable")
+        registry["metadata"]["annotations"]["helm.sh/resource-policy"] = "keep"
+        self.server.documents[path] = registry
+        docs = self.render("observability")
+        self.assertNotIn(("ConfigMap", name), docs)
+        self.assertIn(("Role", name + "-writer"), docs)
+        registry["metadata"]["annotations"]["meta.helm.sh/release-name"] = "foreign"
+        self.render("observability", error="cannot reuse an unowned, immutable or incomplete Iori observation registry")
+
+    def test_retained_victoria_data_requires_its_original_registry(self):
+        installed = self.render("observability")
+        for kind, version in (("VLSingle", "v1"), ("VMSingle", "v1beta1")):
+            with self.subTest(kind=kind):
+                api = "operator.victoriametrics.com/" + version
+                name = "iori-observability"
+                path = f"/apis/{api}/namespaces/prt-observability/{kind.lower()}s/{name}"
+                backend = installed[kind, name]
+                self.assertEqual(backend["apiVersion"], api)
+                backend["metadata"].update(uid=fixture.UID, resourceVersion="103")
+                self.server.documents[path] = backend
+                self.render("observability", error="cannot allocate new observation tenant numbers")
+                del self.server.documents[path]
+
     def test_observability(self):
         docs = self.render("observability")
         self.assertIn(("Deployment", "iori-victoria-operator"), docs)
