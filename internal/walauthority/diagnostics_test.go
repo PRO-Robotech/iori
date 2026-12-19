@@ -6,11 +6,14 @@ package walauthority
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"io"
 	"log"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -92,6 +95,146 @@ func TestWALRejectionOnlyRecordsVerificationStage(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestWALVerificationActivityCountsOnlyAuthenticatedKindAttempts(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		events := captureWALDiagnostics(t)
+		ca := newAuthorityTestCA(t)
+		const pinnedURI = "spiffe://infra.example/diagnostic-pin"
+		pinned := ca.issue(t, x509.ExtKeyUsageClientAuth, "", pinnedURI)
+		caller := testPinnedWALCaller(t, pinnedURI, pinned)
+		caller.Role = "projectionReconciler"
+		clientState := func(cert tls.Certificate) *tls.ConnectionState {
+			t.Helper()
+			leaf, err := x509.ParseCertificate(cert.Certificate[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			return &tls.ConnectionState{HandshakeComplete: true, PeerCertificates: []*x509.Certificate{leaf},
+				VerifiedChains: [][]*x509.Certificate{{leaf, ca.cert}}}
+		}
+		activity := new(OwnerActivity)
+		cfg := testOwnerConfig()
+		cfg.Profile, cfg.Activity = ProfileKindSingleNode, activity
+		cfg.AllowedCallers = []OwnerCaller{caller}
+		admission := testAdmission()
+		admission.Profile, admission.Standby.Remote = ProfileKindSingleNode, false
+		admission.Standby.Channel = "_cnpg_iori_postgres_2"
+		handler := mustTestOwner(t, cfg, admissionReaderFunc(func(context.Context, string) (Admission, error) {
+			return admission, nil
+		}), streamObserverFunc(stableTestStream))
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		stop := activity.StartLogging(ctx)
+		defer stop()
+		synctest.Wait()
+
+		send := func(state *tls.ConnectionState, packet wireRequest, want int) {
+			t.Helper()
+			response := httptest.NewRecorder()
+			handler.ServeHTTP(response, testOwnerRequest(t.Context(), state, testOwnerBody(t, packet)))
+			if response.Code != want {
+				t.Fatalf("WAL %s status = %d, want %d", packet.Phase, response.Code, want)
+			}
+		}
+		primary := testOwnerTLS(t, ca)
+		open, confirm := testOwnerPacket(openPhase), testOwnerPacket(confirmPhase)
+		confirm.StandbyChannel = admission.Standby.Channel
+		send(primary, open, http.StatusOK)
+		send(primary, open, http.StatusOK)
+		send(clientState(pinned), confirm, http.StatusOK)
+		send(clientState(ca.issue(t, x509.ExtKeyUsageClientAuth, "", pinnedURI)), open, http.StatusForbidden)
+		wrongInstallation := open
+		wrongInstallation.InstallationID = "other-installation"
+		send(primary, wrongInstallation, http.StatusForbidden)
+		refused := confirm
+		refused.Generation = "24"
+		send(clientState(pinned), refused, http.StatusServiceUnavailable)
+		if event, _ := nextWALDiagnostic(t, events); event["stage"] != "generation_or_channel" {
+			t.Fatalf("unexpected verification failure event %v", event)
+		}
+		assertNoWALActivity(t, events)
+
+		time.Sleep(30 * time.Second)
+		synctest.Wait()
+		want := map[string]struct{ Open, Confirm uint64 }{
+			"primary":              {Open: 2},
+			"projectionReconciler": {Confirm: 2},
+		}
+		checkActivity := func(want map[string]struct{ Open, Confirm uint64 }) {
+			t.Helper()
+			select {
+			case raw := <-events:
+				var got struct {
+					Message  string                                    `json:"msg"`
+					WindowMS int64                                     `json:"window_ms"`
+					ByRole   map[string]struct{ Open, Confirm uint64 } `json:"by_role"`
+				}
+				if err := json.Unmarshal([]byte(raw), &got); err != nil || got.Message != "WAL verification activity" ||
+					got.WindowMS != 30000 || !maps.Equal(got.ByRole, want) {
+					t.Fatalf("activity = %s, want counts %v", raw, want)
+				}
+				for _, private := range []string{pinnedURI, testOwnerCaller, open.InstallationID, confirm.RequestID,
+					confirm.Primary.ServerAddress, confirm.StandbyChannel, confirm.InsertLSN} {
+					if strings.Contains(raw, private) {
+						t.Fatal("activity log contains request or peer data")
+					}
+				}
+			default:
+				t.Fatal("missing activity for a nonempty window")
+			}
+		}
+		checkActivity(want)
+
+		time.Sleep(30 * time.Second)
+		synctest.Wait()
+		assertNoWALActivity(t, events)
+
+		send(primary, confirm, http.StatusOK)
+		time.Sleep(30 * time.Second)
+		synctest.Wait()
+		checkActivity(map[string]struct{ Open, Confirm uint64 }{"primary": {Confirm: 1}})
+
+		cancel()
+		stop()
+		send(primary, confirm, http.StatusOK)
+		time.Sleep(30 * time.Second)
+		synctest.Wait()
+		assertNoWALActivity(t, events)
+	})
+}
+
+func TestWALVerificationActivityIsDisabledForProduction(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		events := captureWALDiagnostics(t)
+		activity := new(OwnerActivity)
+		cfg := testOwnerConfig()
+		cfg.Profile, cfg.Activity = ProfileProduction, activity
+		handler := mustTestOwner(t, cfg, admissionReaderFunc(stableTestAdmission), streamObserverFunc(stableTestStream))
+		stop := activity.StartLogging(t.Context())
+		defer stop()
+		synctest.Wait()
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, testOwnerRequest(t.Context(), testOwnerTLS(t, newAuthorityTestCA(t)),
+			testOwnerBody(t, testOwnerPacket(openPhase))))
+		if response.Code != http.StatusOK {
+			t.Fatalf("production WAL status = %d", response.Code)
+		}
+		time.Sleep(30 * time.Second)
+		synctest.Wait()
+		assertNoWALActivity(t, events)
+	})
+}
+
+func assertNoWALActivity(t *testing.T, events walDiagnosticEvents) {
+	t.Helper()
+	select {
+	case event := <-events:
+		t.Fatalf("unexpected WAL diagnostic %s", event)
+	default:
 	}
 }
 

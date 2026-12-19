@@ -131,19 +131,31 @@ func OpenWALOwner(ctx context.Context, path string) (*http.Server, func() error,
 		_ = reader.Close()
 		return nil, nil, fmt.Errorf("configure PostgreSQL observation: %w", err)
 	}
+	var stopActivity func()
 	closeOwner := func() error {
+		if stopActivity != nil {
+			stopActivity()
+		}
 		defer observer.Close()
 		if reader.Close() != nil {
 			return errors.New("could not close WAL quorum connections")
 		}
 		return nil
 	}
+	var activity *walauthority.OwnerActivity
+	if cfg.Profile == walauthority.ProfileKindSingleNode {
+		activity = new(walauthority.OwnerActivity)
+	}
 	handler, err := walauthority.NewOwner(walauthority.OwnerConfig{
 		InstallationID: cfg.InstallationID, Profile: cfg.Profile, CallerURI: cfg.CallerURI, AllowedCallers: callers, Timeout: timeout,
+		Activity: activity,
 	}, reader, observer)
 	if err != nil {
 		_ = closeOwner()
 		return nil, nil, err
+	}
+	if activity != nil {
+		stopActivity = activity.StartLogging(ctx)
 	}
 	server.Handler = handler
 	return server, closeOwner, nil
@@ -152,16 +164,14 @@ func OpenWALOwner(ctx context.Context, path string) (*http.Server, func() error,
 func (c walOwnerConfiguration) pinnedCallers() ([]walauthority.OwnerCaller, error) {
 	callers := make([]walauthority.OwnerCaller, 0, len(c.AllowedCallers))
 	for role, caller := range c.AllowedCallers {
-		switch role {
-		case "proxy", "assignmentController", "databaseReader", "leaseSigner", "leaseManager", "vaultRoute", "vaultWorkloadGuard", "projectionProof", "projectionReconciler", "workloadFenceReadback":
-		default:
+		if !walauthority.ValidPinnedCallerRole(role) {
 			return nil, errors.New("WAL owner has an unsupported additional caller role")
 		}
 		pin, err := ownerFingerprint(caller.SPKISHA256)
 		if err != nil || pin == ([sha256.Size]byte{}) || !ownerhttp.ValidPeerURI(caller.URI) {
 			return nil, errors.New("WAL owner additional callers require an exact SPIFFE URI and SHA-256 SPKI fingerprint")
 		}
-		callers = append(callers, walauthority.OwnerCaller{URI: caller.URI, SPKISHA256: pin})
+		callers = append(callers, walauthority.OwnerCaller{URI: caller.URI, SPKISHA256: pin, Role: role})
 	}
 	return callers, nil
 }

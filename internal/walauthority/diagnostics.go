@@ -4,6 +4,7 @@
 package walauthority
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -11,6 +12,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptrace"
+	"slices"
 	"sync"
 	"time"
 
@@ -30,6 +32,80 @@ const (
 	walRequestWritten
 	walResponseStarted
 )
+
+const ownerActivityInterval = 30 * time.Second
+
+type walPhaseCounts struct{ open, confirm uint64 }
+
+// OwnerActivity counts in-scope Kind verification attempts by verified role
+// and phase. The zero value is ready for use and holds at most one counter
+// pair per fixed role.
+type OwnerActivity struct {
+	mu     sync.Mutex
+	counts map[string]walPhaseCounts
+}
+
+func (a *OwnerActivity) record(role, phase string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.counts == nil {
+		a.counts = make(map[string]walPhaseCounts)
+	}
+	counts := a.counts[role]
+	if phase == openPhase {
+		counts.open++
+	} else {
+		counts.confirm++
+	}
+	a.counts[role] = counts
+}
+
+// StartLogging publishes completed, nonempty windows on the operator log.
+// The returned function stops and joins the logger.
+func (a *OwnerActivity) StartLogging(ctx context.Context) func() {
+	ctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		windowStart := time.Now()
+		ticks := time.NewTicker(ownerActivityInterval)
+		defer ticks.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticks.C:
+				if ctx.Err() != nil {
+					return
+				}
+				windowStart = a.logWindow(ctx, windowStart)
+			}
+		}
+	}()
+	return func() {
+		cancel()
+		<-done
+	}
+}
+
+func (a *OwnerActivity) logWindow(ctx context.Context, started time.Time) time.Time {
+	a.mu.Lock()
+	ended, counts := time.Now(), a.counts
+	a.counts = nil
+	a.mu.Unlock()
+	if len(counts) == 0 || ctx.Err() != nil {
+		return ended
+	}
+	roles := make([]slog.Attr, 0, len(counts))
+	for role, count := range counts {
+		roles = append(roles, slog.Attr{Key: role, Value: slog.GroupValue(slog.Uint64("open", count.open), slog.Uint64("confirm", count.confirm))})
+	}
+	slices.SortFunc(roles, func(a, b slog.Attr) int { return cmp.Compare(a.Key, b.Key) })
+	slog.LogAttrs(ctx, slog.LevelInfo, "WAL verification activity",
+		slog.Time("window_end", ended.UTC()), slog.Int64("window_ms", ended.Sub(started).Milliseconds()),
+		slog.Attr{Key: "by_role", Value: slog.GroupValue(roles...)})
+	return ended
+}
 
 type walHTTPTrace struct {
 	// net/http callbacks can overlap or arrive after the exchange returns.

@@ -37,11 +37,24 @@ type OwnerConfig struct {
 	CallerURI      string
 	AllowedCallers []OwnerCaller
 	Timeout        time.Duration
+	Activity       *OwnerActivity // Optional diagnostics for the Kind profile.
 }
 
 type OwnerCaller struct {
 	URI        string
 	SPKISHA256 [sha256.Size]byte
+	Role       string // Optional fixed label for diagnostic counts.
+}
+
+// ValidPinnedCallerRole reports whether name is an installed additional role.
+func ValidPinnedCallerRole(name string) bool {
+	switch name {
+	case "proxy", "assignmentController", "databaseReader", "leaseSigner", "leaseManager", "vaultRoute",
+		"vaultWorkloadGuard", "projectionProof", "projectionReconciler", "workloadFenceReadback":
+		return true
+	default:
+		return false
+	}
 }
 
 type walOwner struct {
@@ -52,6 +65,7 @@ type walOwner struct {
 	timeout        time.Duration
 	reader         AdmissionReader
 	observer       StreamObserver
+	activity       *OwnerActivity
 
 	mu         sync.Mutex
 	latest     Admission
@@ -78,14 +92,19 @@ func NewOwner(config OwnerConfig, reader AdmissionReader, observer StreamObserve
 	seenPins := make(map[[sha256.Size]byte]bool, len(config.AllowedCallers))
 	for _, caller := range config.AllowedCallers {
 		if !ownerhttp.ValidPeerURI(caller.URI) || caller.SPKISHA256 == ([sha256.Size]byte{}) ||
-			seenURIs[caller.URI] || seenPins[caller.SPKISHA256] {
+			seenURIs[caller.URI] || seenPins[caller.SPKISHA256] || (caller.Role != "" && !ValidPinnedCallerRole(caller.Role)) {
 			return nil, errInvalidConfig
 		}
 		seenURIs[caller.URI], seenPins[caller.SPKISHA256] = true, true
 	}
+	var activity *OwnerActivity
+	if config.Profile == ProfileKindSingleNode {
+		activity = config.Activity
+	}
 	return &walOwner{
 		installationID: config.InstallationID, profile: config.Profile, callerURI: config.CallerURI,
 		allowedCallers: slices.Clone(config.AllowedCallers), timeout: config.Timeout, reader: reader, observer: observer,
+		activity: activity,
 	}, nil
 }
 
@@ -100,7 +119,8 @@ func (o *walOwner) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	if !authorizedWALCaller(r.TLS, o.callerURI, o.allowedCallers...) {
+	caller := verifiedWALCaller(r.TLS, o.callerURI, o.allowedCallers...)
+	if caller < 0 {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
@@ -128,6 +148,16 @@ func (o *walOwner) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if packet.InstallationID != o.installationID {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
+	}
+	if o.activity != nil {
+		role := "primary"
+		if caller > 0 {
+			role = o.allowedCallers[caller-1].Role
+			if role == "" {
+				role = "additional"
+			}
+		}
+		o.activity.record(role, packet.Phase)
 	}
 	started := time.Now()
 	reply, ok := o.verify(ctx, packet)
@@ -158,23 +188,29 @@ func verificationExpired(ctx context.Context) bool {
 }
 
 func authorizedWALCaller(state *tls.ConnectionState, want string, allowed ...OwnerCaller) bool {
+	return verifiedWALCaller(state, want, allowed...) >= 0
+}
+
+// verifiedWALCaller returns zero for the primary caller, a one-based index
+// for an additional pinned caller, or -1 on refusal.
+func verifiedWALCaller(state *tls.ConnectionState, want string, allowed ...OwnerCaller) int {
 	if state == nil || !ownerhttp.PeerValidAt(*state, time.Now()) {
-		return false
+		return -1
 	}
 	leaf := state.PeerCertificates[0]
 	if ownerhttp.MatchesPeerURI(leaf, want) {
-		return true
+		return 0
 	}
 	if len(allowed) == 0 {
-		return false
+		return -1
 	}
 	pin := sha256.Sum256(leaf.RawSubjectPublicKeyInfo)
-	for _, peer := range allowed {
+	for i, peer := range allowed {
 		if pin == peer.SPKISHA256 && ownerhttp.MatchesPeerURI(leaf, peer.URI) {
-			return true
+			return i + 1
 		}
 	}
-	return false
+	return -1
 }
 
 func walJSONRequest(headers http.Header) bool {
