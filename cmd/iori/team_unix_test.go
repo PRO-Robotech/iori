@@ -17,6 +17,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"google.golang.org/grpc/codes"
 )
 
 const (
@@ -62,7 +64,7 @@ func testTeamCLI(t *testing.T, profile, dir string, hook *atomic.Pointer[http.Ha
 			result:    map[string]string{"accountId": adminProjectAccount, "membershipId": teamCLIMembership, "userId": teamCLIConfirmedUser, "state": "PENDING"},
 			pending:   memberOp + `,"done":false}`,
 			completed: memberOp + fmt.Sprintf(`,"done":true,"response":{"@type":"type.googleapis.com/kaname.cloud.iam.v1.Membership","id":%q,"accountId":%q,"userId":%q,"state":"PENDING","accountName":%q,"invitedBy":%q}}`, teamCLIMembership, adminProjectAccount, teamCLIConfirmedUser, teamCLIPrivate, adminProjectUserID),
-			failed:    memberOp + fmt.Sprintf(`,"done":true,"error":{"code":4,"message":%q}}`, teamCLIEmail+" "+teamCLIPrivate),
+			failed:    memberOp + fmt.Sprintf(`,"done":true,"error":{"code":%d,"message":%q}}`, codes.PermissionDenied, teamCLIEmail+" "+teamCLIPrivate),
 		},
 	} {
 		t.Run(action.kind+" CLI", func(t *testing.T) {
@@ -73,7 +75,11 @@ func testTeamCLI(t *testing.T, profile, dir string, hook *atomic.Pointer[http.Ha
 
 func testTeamActionCLI(t *testing.T, action teamCLIAction, profile, dir string, hook *atomic.Pointer[http.HandlerFunc], lostMembership *atomic.Bool) {
 	t.Helper()
-	for _, scenario := range []string{"resume", "unknown", "denied", "failed"} {
+	scenarios := []string{"resume", "unknown", "denied", "failed"}
+	if action.kind == "member" {
+		scenarios = append(scenarios, "deadline")
+	}
+	for _, scenario := range scenarios {
 		t.Run(scenario, func(t *testing.T) {
 			file := filepath.Join(dir, action.kind+"-intent-"+scenario+".json")
 			args := append([]string{action.kind, action.verb, "--profile", profile, "--intent-file", file, "-o", "json"}, action.arguments...)
@@ -108,6 +114,8 @@ func testTeamActionCLI(t *testing.T, action teamCLIAction, profile, dir string, 
 					switch {
 					case scenario == "resume" && attempt == 1:
 						w.WriteHeader(http.StatusServiceUnavailable)
+					case scenario == "deadline":
+						_, _ = io.WriteString(w, strings.TrimSuffix(action.pending, `,"done":false}`)+fmt.Sprintf(`,"done":true,"error":{"code":%d,"message":%q}}`, codes.DeadlineExceeded, teamCLIPrivate))
 					case scenario == "failed":
 						_, _ = io.WriteString(w, action.failed)
 					case statusPending.Load():
@@ -138,10 +146,13 @@ func testTeamActionCLI(t *testing.T, action teamCLIAction, profile, dir string, 
 					if code != 4 || out.Len() != 0 || strings.Contains(diag.String(), "unknown") || intent.OperationID != "" || intent.Exit != 4 {
 						t.Fatal("confirmed request denial was not kept as a rejected intent")
 					}
-				case "failed":
+				case "failed", "deadline":
 					wantCode := 6
 					if action.kind == "member" {
 						wantCode = 4
+					}
+					if scenario == "deadline" {
+						wantCode = 9
 					}
 					if code != wantCode || strings.Contains(diag.String(), "outcome is unknown") || intent.OperationID != action.operation {
 						t.Fatal("confirmed operation failure lost its exit code or recovery operation ID")
@@ -189,7 +200,7 @@ func testTeamActionCLI(t *testing.T, action teamCLIAction, profile, dir string, 
 					}
 				}
 				wantReads = 4
-			} else if scenario == "failed" {
+			} else if scenario == "failed" || scenario == "deadline" {
 				wantReads = 2
 			}
 			if posts.Load() != 1 || reads.Load() != wantReads {

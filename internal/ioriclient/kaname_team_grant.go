@@ -7,7 +7,6 @@ import (
 	"context"
 	"net/http"
 	"net/url"
-	"regexp"
 
 	operation "github.com/PRO-Robotech/corelib/api/corelib/operation"
 	"github.com/PRO-Robotech/corelib/ids"
@@ -16,8 +15,6 @@ import (
 )
 
 const teamGrantRevokeMetadata = "type.googleapis.com/kaname.cloud.iam.v1.RevokeAccessBindingMetadata"
-
-var teamGrantMembershipID = regexp.MustCompile(`^mbr-[0-9abcdefghjkmnpqrstvwxyz]{17}$`)
 
 // StartTeamProjectGrant grants project navigation to one active member of its account.
 func (c *ChildRegistrationClient) StartTeamProjectGrant(ctx context.Context, subject, accountID, projectID, userID string) (KanameProjectGrantTicket, error) {
@@ -65,7 +62,7 @@ func (c *ChildRegistrationClient) verifyTeamGrantMembership(ctx context.Context,
 		return required
 	}
 	membership := list.GetMemberships()[0]
-	if !teamGrantMembershipID.MatchString(membership.GetId()) || membership.GetUserId() != userID || membership.GetAccountId() != accountID {
+	if !membershipID.MatchString(membership.GetId()) || membership.GetUserId() != userID || membership.GetAccountId() != accountID {
 		return invalid
 	}
 	switch membership.GetState() {
@@ -180,7 +177,7 @@ func teamProjectGrantResult(op *operation.Operation) (*iamv1.AccessBinding, erro
 		if code == codes.OK {
 			return nil, protocolError("Kaname returned an invalid team project operation error")
 		}
-		return nil, nativeKanameStatusError(projectGrantErrorStatus(code), true)
+		return nil, kanameOperationFailure(code, "team access operation", nil, nil)
 	}
 	var binding iamv1.AccessBinding
 	if op.GetResponse().GetTypeUrl() != projectGrantResponse || op.GetResponse().UnmarshalTo(&binding) != nil {

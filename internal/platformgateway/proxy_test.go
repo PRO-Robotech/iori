@@ -319,7 +319,7 @@ func TestGatewayFailureContract(t *testing.T) {
 		{ErrForbidden, routeTestHosts.Primary, "/iori/v1/applications", 403, 7, "FORBIDDEN_ACTION", ""},
 		{ErrNotFound, routeTestHosts.Primary, "/iori/v1/applications", 404, 5, "TARGET_NOT_FOUND", ""},
 		{ErrStepUp, routeTestHosts.Primary, "/iori/v1/applications", 401, 16, "", `Bearer error="insufficient_user_authentication", acr_values="1"`},
-		{ErrStepUp, routeTestHosts.Kaname, "/iam/v1/me", 401, 16, "", `Bearer error="insufficient_user_authentication", acr_values="2"`},
+		{ErrStepUp, routeTestHosts.Kaname, "/iam/v1/me", 401, 16, "", `Bearer error="insufficient_user_authentication", acr_values="1"`},
 		{ErrInvalidRequest, routeTestHosts.Primary, "/iori/v1/applications", 400, 3, "BAD_REQUEST", ""},
 		{ErrUnavailable, routeTestHosts.Primary, "/iori/v1/applications", 503, 14, "DEPENDENCY_UNAVAILABLE", ""},
 		{errors.New("unknown dependency failure"), routeTestHosts.Primary, "/iori/v1/applications", 503, 14, "DEPENDENCY_UNAVAILABLE", ""},

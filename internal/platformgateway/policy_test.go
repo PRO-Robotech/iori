@@ -105,7 +105,7 @@ func TestPolicyResolvesExactAudienceAndResource(t *testing.T) {
 		{"GET", configs + "/" + routeTestConfig + "?includeValues=true", "", "iori_config:" + routeTestConfig + "#v_readconfigvalues", false},
 		{"POST", secrets + "/" + routeTestSecret + ":readValue", "{}", "iori_secret:" + routeTestSecret + "#v_readsecretvalue", false},
 		{"POST", applications + "/" + routeTestApplication + ":enrollWorkloadIdentity", "{}", "iori_application:" + routeTestApplication + "#v_confirmapplicationregistration", false},
-		{"POST", "/iam/v1/memberships", `{"accountId":"acc1"}`, "account:acc1#editor", true},
+		{"POST", "/iam/v1/memberships", `{"accountId":"acc00000000000000001","email":"team@example.test"}`, "account:acc00000000000000001#editor", true},
 		{"POST", serviceAccounts, `{"accountId":"acc1"}`, "account:acc1#service_account_creator", true},
 		{"GET", serviceAccounts + "/" + routeTestSA + "/keys", "", "iam_service_account:" + routeTestSA + "#v_list", true},
 		{"POST", serviceAccounts + "/" + routeTestSA + "/keys", "{}", "iam_service_account:" + routeTestSA + "#v_update", true},

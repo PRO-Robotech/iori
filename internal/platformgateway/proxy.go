@@ -234,6 +234,10 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeGatewayFailure(w, route, err)
 		return
 	}
+	if route.Name == teamMemberRoute && !validTeamMemberRequest(r, headers) {
+		writeGatewayFailure(w, route, ErrInvalidRequest)
+		return
+	}
 	if route.Name == projectGrantsRoute && !validProjectGrantsRequest(r, headers) {
 		writeGatewayFailure(w, route, ErrInvalidRequest)
 		return
@@ -248,6 +252,10 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	upstream := g.upstreams[route.Backend]
+	if route.Name == teamMemberRoute {
+		upstream.serveTeamMember(w, forward, route)
+		return
+	}
 	if route.Name == projectGrantsRoute {
 		upstream.serveProjectGrants(w, forward, route)
 		return
@@ -416,7 +424,7 @@ func writeGatewayFailure(w http.ResponseWriter, route Route, err error) {
 	case errors.Is(err, ErrStepUp):
 		classified = apierror.InsufficientAuthentication()
 		acr := "1"
-		if route.Backend == Catalog && route.Name != "ProjectService_Create" && route.Name != projectGrantsRoute {
+		if route.Backend == Catalog && catalogPermissions[route.Name].level == 2 {
 			acr = "2"
 		}
 		w.Header().Set("WWW-Authenticate", `Bearer error="insufficient_user_authentication", acr_values="`+acr+`"`)

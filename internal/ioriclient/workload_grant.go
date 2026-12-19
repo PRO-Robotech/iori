@@ -140,7 +140,7 @@ func (c *ChildRegistrationClient) waitWorkloadRevoke(ctx context.Context, subjec
 		}
 	}
 	if failure := op.GetError(); failure != nil {
-		return nativeKanameStatusError(projectGrantErrorStatus(codes.Code(failure.GetCode())), true)
+		return kanameOperationFailure(codes.Code(failure.GetCode()), "access binding operation", nil, nil)
 	}
 	var result iamv1.AccessBinding
 	if op.GetResponse().GetTypeUrl() != projectGrantResponse || op.GetResponse().UnmarshalTo(&result) != nil ||

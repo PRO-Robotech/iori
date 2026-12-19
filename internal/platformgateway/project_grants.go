@@ -189,39 +189,9 @@ func verifyProjectGrantsCursor(token string, previous *pagetoken.Cursor) (*paget
 func readProjectGrantsPage(ctx context.Context, transport http.RoundTripper, endpoint *url.URL, caller *http.Request,
 	pageSize, limit int,
 ) (*iamv1.ListAccessBindingsResponse, int, error) {
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint.String(), nil)
+	raw, err := readCatalogPage(ctx, transport, endpoint, caller, limit)
 	if err != nil {
-		return nil, 0, ErrUnavailable
-	}
-	request.Host = caller.Host
-	request.Header.Set("Accept", "application/json")
-	request.Header.Set("Authorization", caller.Header.Get("Authorization"))
-	request.Header.Set("Origin", caller.Header.Get("Origin"))
-	response, err := transport.RoundTrip(request)
-	if err != nil {
-		return nil, 0, ErrUnavailable
-	}
-	defer response.Body.Close()
-	switch response.StatusCode {
-	case http.StatusOK:
-	case http.StatusUnauthorized:
-		return nil, 0, ErrUnauthorized
-	case http.StatusForbidden:
-		return nil, 0, ErrForbidden
-	case http.StatusNotFound:
-		return nil, 0, ErrNotFound
-	case http.StatusTooManyRequests:
-		return nil, 0, ErrRateLimited
-	default:
-		return nil, 0, ErrUnavailable
-	}
-	mediaType, _, err := mime.ParseMediaType(response.Header.Get("Content-Type"))
-	if err != nil || mediaType != "application/json" || response.Header.Get("Content-Encoding") != "" || response.ContentLength > int64(limit) {
-		return nil, 0, ErrUnavailable
-	}
-	raw, err := io.ReadAll(io.LimitReader(response.Body, int64(limit)+1))
-	if err != nil || len(raw) > limit {
-		return nil, 0, ErrUnavailable
+		return nil, 0, err
 	}
 	var page iamv1.ListAccessBindingsResponse
 	if err := (protojson.UnmarshalOptions{RecursionLimit: 32}).Unmarshal(raw, &page); err != nil ||
@@ -229,4 +199,44 @@ func readProjectGrantsPage(ctx context.Context, transport http.RoundTripper, end
 		return nil, 0, ErrUnavailable
 	}
 	return &page, len(raw), nil
+}
+
+func readCatalogPage(ctx context.Context, transport http.RoundTripper, endpoint *url.URL, caller *http.Request, limit int) ([]byte, error) {
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint.String(), nil)
+	if err != nil {
+		return nil, ErrUnavailable
+	}
+	request.Host = caller.Host
+	request.Header.Set("Accept", "application/json")
+	request.Header.Set("Authorization", caller.Header.Get("Authorization"))
+	if origin := caller.Header.Get("Origin"); origin != "" {
+		request.Header.Set("Origin", origin)
+	}
+	response, err := transport.RoundTrip(request)
+	if err != nil {
+		return nil, ErrUnavailable
+	}
+	defer response.Body.Close()
+	switch response.StatusCode {
+	case http.StatusOK:
+	case http.StatusUnauthorized:
+		return nil, ErrUnauthorized
+	case http.StatusForbidden:
+		return nil, ErrForbidden
+	case http.StatusNotFound:
+		return nil, ErrNotFound
+	case http.StatusTooManyRequests:
+		return nil, ErrRateLimited
+	default:
+		return nil, ErrUnavailable
+	}
+	mediaType, _, err := mime.ParseMediaType(response.Header.Get("Content-Type"))
+	if err != nil || mediaType != "application/json" || response.Header.Get("Content-Encoding") != "" || response.ContentLength > int64(limit) {
+		return nil, ErrUnavailable
+	}
+	raw, err := io.ReadAll(io.LimitReader(response.Body, int64(limit)+1))
+	if err != nil || len(raw) > limit {
+		return nil, ErrUnavailable
+	}
+	return raw, nil
 }

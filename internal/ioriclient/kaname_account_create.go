@@ -61,7 +61,7 @@ type KanameAccountCreateTicket struct {
 
 // ValidKanameAccountCreate validates an explicit team account name.
 func ValidKanameAccountCreate(name string) bool {
-	return nameform.OK(name) && !strings.HasPrefix(name, "personal-cloud-")
+	return nameform.OK(name) && !ids.IsValid(name, "acc") && !strings.HasPrefix(name, "personal-cloud-")
 }
 
 // StartKanameAccountCreate submits one self-service creation request as the verified user.
@@ -165,7 +165,7 @@ func verifyKanameAccountCreate(op *operation.Operation, subject string, expected
 			return ticket, invalid
 		}
 		ticket.Status = KanameAccountCreateFailed
-		return ticket, kanameAccountCreateFailure(code)
+		return ticket, kanameOperationFailure(code, "account creation", ErrKanameAccountCreateRejected, ErrKanameAccountAlreadyExists)
 	}
 	var account iamv1.Account
 	if op.GetResponse().GetTypeUrl() != accountCreateResponse || op.GetResponse().UnmarshalTo(&account) != nil ||
@@ -175,31 +175,4 @@ func verifyKanameAccountCreate(op *operation.Operation, subject string, expected
 	ticket.Status = KanameAccountCreateSucceeded
 	ticket.Result = &KanameAccountCreateResult{AccountID: ticket.AccountID, DefaultProjectID: ticket.DefaultProjectID}
 	return ticket, nil
-}
-
-func kanameAccountCreateFailure(code codes.Code) error {
-	exitCode := 1
-	cause := ErrKanameAccountCreateRejected
-	message := fmt.Sprintf("Kaname account creation failed (%s)", code)
-	switch code {
-	case codes.InvalidArgument, codes.FailedPrecondition, codes.OutOfRange:
-		exitCode = 2
-	case codes.Unauthenticated:
-		exitCode = 3
-	case codes.PermissionDenied:
-		exitCode = 4
-	case codes.NotFound:
-		exitCode = 5
-	case codes.AlreadyExists:
-		exitCode = 6
-		cause = errors.Join(cause, ErrKanameAccountAlreadyExists)
-		message = ErrKanameAccountAlreadyExists.Error()
-	case codes.Aborted:
-		exitCode = 6
-	case codes.DeadlineExceeded:
-		exitCode = 9
-	case codes.ResourceExhausted, codes.Unavailable:
-		exitCode = 10
-	}
-	return &requestError{message: message, code: exitCode, cause: cause}
 }

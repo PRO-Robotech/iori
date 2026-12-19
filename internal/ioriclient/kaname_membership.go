@@ -160,7 +160,7 @@ func verifyKanameMembershipInvite(op *operation.Operation, subject string, expec
 			return ticket, invalid
 		}
 		ticket.Status = KanameMembershipFailed
-		return ticket, kanameMembershipInviteFailure(code)
+		return ticket, kanameOperationFailure(code, "membership invitation", ErrKanameMembershipInviteRejected, nil)
 	}
 	var membership iamv1.Membership
 	if op.GetResponse().GetTypeUrl() != membershipCreateResponse || op.GetResponse().UnmarshalTo(&membership) != nil ||
@@ -181,28 +181,5 @@ func uncertainKanameMembershipInvite(err error) error {
 	return &requestError{
 		message: ErrKanameMembershipInviteUncertain.Error(), code: ExitCode(err),
 		ambiguous: true, cause: ErrKanameMembershipInviteUncertain,
-	}
-}
-
-func kanameMembershipInviteFailure(code codes.Code) error {
-	exitCode := 1
-	switch code {
-	case codes.InvalidArgument, codes.FailedPrecondition, codes.OutOfRange:
-		exitCode = 2
-	case codes.Unauthenticated:
-		exitCode = 3
-	case codes.PermissionDenied:
-		exitCode = 4
-	case codes.NotFound:
-		exitCode = 5
-	case codes.AlreadyExists, codes.Aborted:
-		exitCode = 6
-	case codes.DeadlineExceeded:
-		exitCode = 9
-	case codes.ResourceExhausted, codes.Unavailable:
-		exitCode = 10
-	}
-	return &requestError{
-		message: fmt.Sprintf("Kaname membership invitation failed (%s)", code), code: exitCode, cause: ErrKanameMembershipInviteRejected,
 	}
 }

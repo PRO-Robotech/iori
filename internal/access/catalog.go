@@ -45,7 +45,7 @@ func catalogQuestion(object, relation string) bool {
 	}
 	switch kind {
 	case "account":
-		return relation == "editor" || relation == "service_account_creator"
+		return relation == "viewer" || relation == "editor" || relation == "service_account_creator"
 	case "iam_service_account":
 		return relation == "v_get" || relation == "v_list" || relation == "v_update"
 	case "iam_access_binding":

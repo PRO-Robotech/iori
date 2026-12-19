@@ -54,6 +54,8 @@ func TestProjectCreateScopeAndHelp(t *testing.T) {
 // identity and independent registration session used for catalog reads.
 func testProjectCreationCLI(t *testing.T, profile, dir string, hook *atomic.Pointer[http.HandlerFunc], lostMembership *atomic.Bool) {
 	t.Helper()
+	testTeamCLI(t, profile, dir, hook, lostMembership)
+	t.Run("team access", func(t *testing.T) { testTeamGrantCLI(t, profile, dir, hook) })
 	t.Run("status-without-an-intent", func(t *testing.T) {
 		testProjectStatusCLI(t, profile, hook, lostMembership)
 	})

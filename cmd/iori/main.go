@@ -42,6 +42,12 @@ const usage = `Usage:
   iori get revision N --env ENV_ID [-o table|wide|name|json]
   iori get databases|secrets|configs --env ENV_ID [-o table|wide|name|json]
   iori get secret SECRET_ID | iori get config CONFIG_ID [-o table|wide|name|json]
+  iori account create --name NAME [--intent-file PATH] [-o table|json]
+  iori account status --operation OPERATION_ID [-o table|json]
+  iori member invite --account ACCOUNT_ID (--email EMAIL | --email-file FILE) [--intent-file PATH] [-o table|json]
+  iori member status --operation OPERATION_ID [-o table|json]
+  iori grant create --account ACCOUNT_ID --project PROJECT_ID --user USER_ID --role iam.project.view [--intent-file PATH] [-o table|wide|json]
+  iori grant revoke BINDING_ID --project PROJECT_ID --confirm BINDING_ID [--intent-file PATH] [-o table|wide|json]
   iori project create --account ACCOUNT_ID --name NAME [--intent-file PATH] [-o table|name|json]
   iori project status --operation OPERATION_ID [--profile NAME] [-o table|json]
   iori app list --project ID [--page-size N] [--page-token TOKEN] [--output json]
@@ -103,6 +109,7 @@ type command struct {
 	login                                                                    loginOptions
 	logs                                                                     logOptions
 	imageImport                                                              imageImportOptions
+	teamAccount                                                              string
 	profileUpdate                                                            profileOptions
 }
 
@@ -149,12 +156,16 @@ func runStandardCommand(ctx context.Context, args []string, inside bool, stdout,
 
 func runParsedCommand(ctx context.Context, cmd command, stdout, stderr io.Writer) int {
 	switch cmd.name {
+	case "account create", "account status", "member invite", "member status":
+		return runTeamCommand(ctx, cmd, stdout, stderr)
 	case "project create":
 		return runProjectCreate(ctx, cmd, stdout, stderr)
 	case "project status":
 		return runProjectStatus(ctx, cmd, stdout, stderr)
 	case "account list", "project list":
 		return runGetKanameCatalog(ctx, cmd, stdout, stderr)
+	case "grant create", "grant revoke":
+		return runTeamGrant(ctx, cmd, stdout, stderr)
 	case "grant get", "grant list":
 		return runGetProjectGrant(ctx, cmd, stdout, stderr)
 	case "env describe":
@@ -289,7 +300,7 @@ func parseCommand(args []string) (command, error) {
 	cmd.name = args[0]
 	args = args[1:]
 	switch cmd.name {
-	case "project", "app", "env", "spec", "audit", "operation", "secret", "config", "auth", "profile", "logs", "image":
+	case "account", "member", "grant", "project", "app", "env", "spec", "audit", "operation", "secret", "config", "auth", "profile", "logs", "image":
 		if len(args) == 0 || args[0] == "--help" || args[0] == "-h" {
 			return cmd, flag.ErrHelp
 		}
@@ -318,12 +329,17 @@ func parseCommand(args []string) (command, error) {
 	flags.SetOutput(io.Discard)
 	flags.StringVar(&cmd.profile, "profile", profile, "Iori profile")
 	defaultOutput := "json"
-	if cmd.name == "auth status" || cmd.name == "project create" || cmd.name == "project status" {
+	switch cmd.name {
+	case "account create", "account status", "member invite", "member status", "grant create", "grant revoke", "auth status", "project create", "project status":
 		defaultOutput = "table"
 	}
 	flags.StringVar(&cmd.output, "output", defaultOutput, "output format")
 	flags.StringVar(&cmd.output, "o", defaultOutput, "output format")
 	switch cmd.name {
+	case "account create", "account status", "member invite", "member status":
+		return parseTeamCommand(&cmd, flags, args)
+	case "grant create", "grant revoke":
+		return parseTeamGrant(&cmd, flags, args)
 	case "project create":
 		return parseProjectCreate(&cmd, flags, args)
 	case "project status":

@@ -889,6 +889,8 @@ func (k *testKaname) Check(ctx context.Context, req *iamv1.CheckRequest) (*iamv1
 	call := k.checks.Add(1)
 	wantSubject, wantObject, wantRelation := "user:usr1", "iori_environment:env1", "v_writespec"
 	switch k.initiatorQuestion.Load() {
+	case catalogAccountViewerQuestion:
+		wantSubject, wantObject, wantRelation = "user:usr1", "account:acc00000000000000001", "viewer"
 	case catalogAccountQuestion:
 		wantSubject, wantObject, wantRelation = "user:usr1", "account:acc1", "editor"
 	case projectInitiatorQuestion:

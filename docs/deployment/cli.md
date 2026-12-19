@@ -309,6 +309,52 @@ auth login --registration --acr 2 --no-browser --callback-port 48123
 
 Явный `--intent-file` удобен, когда в сеансе несколько операций. Без него консоль создаёт закрытый журнал для каждой мутации App, Env, декларации, секрета или конфигурации в каталоге этого сеанса. Скопируйте путь из строки `Iori intent file` или используйте имя файла без каталога. Оба варианта принимаются `resume --intent-file PATH` в исходном сеансе.
 
+### Командный аккаунт и доступ коллеги к проекту
+
+Этот раздел нужен для совместной работы. Для первого приложения одного пользователя переходите к [созданию проекта](#первый-project-app-и-environment). Примеры выполняются в консоли `iori-admin-0`. В локальном CLI добавьте перед командой `iori` и выберите тот же профиль. Подставляйте фактические ID из ответов. Для приглашения и изменения прав войдите под одним пользователем через `auth login --acr 2` и `auth login --registration --acr 2`.
+
+**1. Владелец выбирает командный аккаунт.** Если у команды уже есть аккаунт и проект, выберите их через `get accounts` и `get projects --account ACCOUNT_ID`. Для нового аккаунта выберите свободное имя в формате DNS-метки.
+
+```text
+account create --name store-team --intent-file team.json -o json
+get accounts
+get projects --account ACCOUNT_ID -o wide
+```
+
+После `succeeded` скопируйте `result.accountId` и `result.defaultProjectId`. У разных аккаунтов могут быть проекты с одинаковым именем `default`. Сверьте оба ID. Для доступа к другому проекту этого же аккаунта выберите его `prj…` в таблице.
+
+**2. Владелец приглашает одного человека.** Введите `put address`, затем адрес коллеги одной строкой и точку на отдельной строке. Подготовленный файл доступен только в этом сеансе.
+
+```text
+member invite --account ACCOUNT_ID --email-file address --intent-file invite.json -o json
+```
+
+В локальном CLI можно передать `--email EMAIL` вместо `--email-file FILE`. Учитывайте, что значение аргумента может остаться в истории команд. Квитанция и журнал запроса не содержат адрес. Запишите `operationId` и после успеха возьмите `USER_ID` из `result.userId`. Поле `result.membershipId` обозначает связь с аккаунтом.
+
+**3. Приглашённый подтверждает адрес.** При `PENDING` откройте письмо Kaname, завершите подтверждение до истечения приглашения и войдите со своей учётной записью. Если приглашение истекло, владелец должен отправить новое приглашение с новым файлом намерения. Повторная отправка кода подтверждения сама по себе срок не продлевает. При `ACTIVE` можно сразу войти и проверить `get accounts`.
+
+**4. Владелец открывает выбранный проект.** Эта команда даёт право увидеть один проект. Для чтения приложений, изменения окружений и доступа к секретам нужны отдельные права. Команда проверяет активное членство перед созданием выдачи. Kaname обрабатывает проверку и выдачу двумя запросами.
+
+```text
+grant create --account ACCOUNT_ID --project PROJECT_ID --user USER_ID --role iam.project.view --intent-file view.json
+get grants --project PROJECT_ID -o wide
+get grant/BINDING_ID --project PROJECT_ID
+```
+
+Сверьте `ACTIVE`, роль `iam.project.view`, получателя `user/USER_ID` и единственную цель `iam.project/PROJECT_ID`. Сохраните идентификатор привязки `acb…`. В отдельном сеансе коллега проверяет `get project PROJECT_ID` и `get projects --account ACCOUNT_ID`. Вторая команда должна показывать только доступные ему проекты. Видимость у получателя может появиться позже завершения операции Kaname.
+
+**5. Владелец отзывает конкретную выдачу.** Проверьте привязку перед подтверждением.
+
+```text
+get grant/BINDING_ID --project PROJECT_ID -o wide
+grant revoke BINDING_ID --project PROJECT_ID --confirm BINDING_ID --intent-file revoke.json
+get grant/BINDING_ID --project PROJECT_ID
+```
+
+Ожидается `REVOKED`. Обычный список выдач может скрыть отозванную запись. Повторите `get project PROJECT_ID` в сеансе коллеги. Если это был единственный источник доступа, проект должен исчезнуть из его доступного каталога. Членство в самом аккаунте сохраняется.
+
+**Восстановление.** В том же сеансе повторите исходную команду с тем же файлом намерения. CLI читает результат принятой операции без повторной отправки. Без явного `--intent-file` он выбирает файл по пользователю, профилю и параметрам запроса. При повторном входе в новый сеанс консоли сохранённые файлы недоступны. Используйте `account status --operation IOP_ID`, `member status --operation IOP_ID` или `get grant/BINDING_ID --project PROJECT_ID` под исходным пользователем. Команда `member status` показывает состояние на момент завершения приглашения. Актуальное членство проверяется перед выдачей. Если номер операции не получен, сначала проверьте список аккаунтов, выдачи или получение письма у коллеги. Новая отправка приглашения может изменить срок его действия и отправить ещё одно письмо.
+
 ### Первый Project, App и Environment
 
 В установленной консоли адресаты сервисных выдач заданы автоматически. В отдельном операторском профиле для чтения таких выдач укажите `registration.projectGrantAccounts.readerId` и `registration.projectGrantAccounts.controllerId` из той же установки. Оба значения — публичные ID Kaname вида `sva…`. Gateway и CLI сверяют их с назначением роли. Произвольные сервисные аккаунты проекта в список Iori не входят.
@@ -559,6 +605,11 @@ web check --env ENVIRONMENT_ID
 | Команда | Запрос и результат |
 |---|---|
 | `iori get accounts` | Kaname `GET /iam/v1/me`. Вывод ограничен именами и ID аккаунтов вошедшего пользователя. |
+| `iori account create --name NAME` | Kaname `POST /iam/v1/accounts` с именем. Владельца определяет Kaname по сессии. |
+| `iori member invite --account ID --email-file FILE` | Kaname `POST /iam/v1/memberships` с адресом и аккаунтом. |
+| `iori account status --operation ID`, `iori member status --operation ID` | Kaname `GET /operations/{iop…}` с проверкой вида операции и инициатора. |
+| `iori grant create` | Каталог проектов, точное членство через `GET /iam/v1/accounts/{id}/memberships` с фильтром по пользователю, затем `POST /iam/v1/accessBindings`. |
+| `iori grant revoke ID` | Проверка привязки, Kaname `POST /iam/v1/accessBindings/{id}:revoke`, проверка операции и точное чтение привязки. |
 | `iori get projects [--account ID]` | Kaname `GET /iam/v1/projects` с необязательным фильтром `accountId`. Показывает доступные пользователю проекты. |
 | `iori project create --account ID --name NAME` | Kaname `POST /iam/v1/projects`, затем при необходимости `GET /operations/{iop…}` от того же пользователя. |
 | `iori app list --project ID` | `GET /applications?projectId=ID`. Возвращает разрешённую страницу `ListApplicationsResponse`. `--page-size N` передаёт `pageSize`, `--page-token TOKEN` — `pageToken`. Отсутствие `nextPageToken` завершает список. |

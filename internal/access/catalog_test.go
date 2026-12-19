@@ -31,6 +31,11 @@ func TestCatalogAuthorityBindsInteractiveClientAndNativeAudience(t *testing.T) {
 	if ok, err := catalog.Check(ctx, actor, "account:acc1", "editor"); err != nil || !ok {
 		t.Fatalf("account admission = %t, %v", ok, err)
 	}
+	server.initiatorQuestion.Store(catalogAccountViewerQuestion)
+	if ok, err := catalog.Check(ctx, actor, "account:acc00000000000000001", "viewer"); err != nil || !ok {
+		t.Fatalf("team membership lookup = %t, %v", ok, err)
+	}
+	server.initiatorQuestion.Store(catalogAccountQuestion)
 	server.allowed.Store(false)
 	if ok, err := catalog.Check(ctx, actor, "account:acc1", "editor"); err != nil || ok {
 		t.Fatalf("stale decision = %t, %v", ok, err)
@@ -47,7 +52,7 @@ func TestCatalogAuthorityBindsInteractiveClientAndNativeAudience(t *testing.T) {
 	if ok, err := catalog.Check(ctx, actor, "account:acc1", "editor"); ok || !errors.Is(err, ErrUnauthenticated) {
 		t.Fatal("accepted substituted subject")
 	}
-	if server.checks.Load() != 2 {
+	if server.checks.Load() != 3 {
 		t.Fatalf("unexpected number of native RPCs %d", server.checks.Load())
 	}
 	for _, patch := range []map[string]any{{"aud": []string{testIssuer, testAudience}}, {"act": map[string]any{"sub": "delegated"}}, {"client_id": "other"}} {
@@ -66,4 +71,7 @@ func TestCatalogAuthorityBindsInteractiveClientAndNativeAudience(t *testing.T) {
 	}
 }
 
-const catalogAccountQuestion = 10
+const (
+	catalogAccountQuestion       = 10
+	catalogAccountViewerQuestion = 11
+)

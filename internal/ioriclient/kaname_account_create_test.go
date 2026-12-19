@@ -90,7 +90,7 @@ func TestKanameAccountCreateAndReadOriginalOperation(t *testing.T) {
 }
 
 func TestKanameAccountCreateRejectsInvalidInputBeforeNetwork(t *testing.T) {
-	for _, name := range []string{"", "team-", "Team", "personal-cloud-team", strings.Repeat("a", 64)} {
+	for _, name := range []string{"", "team-", "Team", "personal-cloud-team", "acc00000000000000001", strings.Repeat("a", 64)} {
 		if ValidKanameAccountCreate(name) {
 			t.Errorf("accepted invalid name %q", name)
 		}

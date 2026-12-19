@@ -157,8 +157,22 @@ spec:
             - {type: RegularExpression, name: Authorization, value: '(?i)^bearer [A-Za-z0-9._~-]+$'}
         {{- end }}
         {{- if $membership.enabled }}
+        {{- if $catalogReads }}
+        - method: POST
+          path: {type: Exact, value: /iam/v1/accounts}
+          headers:
+            - {type: Exact, name: Content-Type, value: application/json}
+            - {type: RegularExpression, name: Authorization, value: '(?i)^bearer [A-Za-z0-9._~-]+$'}
+        - method: GET
+          path: {type: RegularExpression, value: '^/iam/v1/accounts/acc[0-9a-hjkmnp-tv-z]{17}/memberships$'}
+          headers:
+            - {type: RegularExpression, name: Authorization, value: '(?i)^bearer [A-Za-z0-9._~-]+$'}
+        {{- end }}
         - method: POST
           path: {type: Exact, value: /iam/v1/memberships}
+          headers:
+            - {type: Exact, name: Content-Type, value: application/json}
+            - {type: RegularExpression, name: Authorization, value: '(?i)^bearer [A-Za-z0-9._~-]+$'}
         - method: GET
           path: {type: Exact, value: /iam/v1/me/memberships}
         {{- end }}

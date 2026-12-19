@@ -165,7 +165,7 @@ func verifyKanameProjectCreate(op *operation.Operation, subject string, expected
 			return ticket, invalid
 		}
 		ticket.Status = KanameProjectCreateFailed
-		return ticket, kanameProjectCreateFailure(code)
+		return ticket, kanameOperationFailure(code, "project creation", ErrKanameProjectCreateRejected, ErrKanameProjectAlreadyExists)
 	}
 	var project iamv1.Project
 	if op.GetResponse().GetTypeUrl() != projectCreateResponse || op.GetResponse().UnmarshalTo(&project) != nil ||
@@ -175,31 +175,4 @@ func verifyKanameProjectCreate(op *operation.Operation, subject string, expected
 	ticket.Status = KanameProjectCreateSucceeded
 	ticket.Result = &KanameProject{ID: project.GetId(), AccountID: project.GetAccountId(), Name: project.GetName()}
 	return ticket, nil
-}
-
-func kanameProjectCreateFailure(code codes.Code) error {
-	exitCode := 1
-	cause := ErrKanameProjectCreateRejected
-	message := fmt.Sprintf("Kaname project creation failed (%s)", code)
-	switch code {
-	case codes.InvalidArgument, codes.FailedPrecondition, codes.OutOfRange:
-		exitCode = 2
-	case codes.Unauthenticated:
-		exitCode = 3
-	case codes.PermissionDenied:
-		exitCode = 4
-	case codes.NotFound:
-		exitCode = 5
-	case codes.AlreadyExists:
-		exitCode = 6
-		cause = errors.Join(cause, ErrKanameProjectAlreadyExists)
-		message = ErrKanameProjectAlreadyExists.Error()
-	case codes.Aborted:
-		exitCode = 6
-	case codes.DeadlineExceeded:
-		exitCode = 9
-	case codes.ResourceExhausted, codes.Unavailable:
-		exitCode = 10
-	}
-	return &requestError{message: message, code: exitCode, cause: cause}
 }

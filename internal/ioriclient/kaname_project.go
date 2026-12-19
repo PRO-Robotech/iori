@@ -217,7 +217,7 @@ func (c *ChildRegistrationClient) PollProjectGrant(ctx context.Context, subject 
 		if codes.Code(failure.GetCode()) == codes.AlreadyExists {
 			return false, ErrProjectGrantConflict
 		}
-		return false, nativeKanameStatusError(projectGrantErrorStatus(codes.Code(failure.GetCode())), true)
+		return false, kanameOperationFailure(codes.Code(failure.GetCode()), "access binding operation", nil, nil)
 	}
 	var binding iamv1.AccessBinding
 	if op.GetResponse().GetTypeUrl() != projectGrantResponse || op.GetResponse().UnmarshalTo(&binding) != nil ||
@@ -280,23 +280,6 @@ func matchingProjectGrantTarget(binding *iamv1.AccessBinding, id string, grant K
 		}
 	}
 	return len(targets) != 2 || !proto.Equal(targets[0], targets[1])
-}
-
-func projectGrantErrorStatus(code codes.Code) int {
-	switch code {
-	case codes.InvalidArgument, codes.FailedPrecondition:
-		return http.StatusBadRequest
-	case codes.Unauthenticated:
-		return http.StatusUnauthorized
-	case codes.PermissionDenied:
-		return http.StatusForbidden
-	case codes.NotFound:
-		return http.StatusNotFound
-	case codes.ResourceExhausted:
-		return http.StatusTooManyRequests
-	default:
-		return http.StatusServiceUnavailable
-	}
 }
 
 func (c *ChildRegistrationClient) projectRequest(ctx context.Context, method, path string, query url.Values,

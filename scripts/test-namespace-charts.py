@@ -444,6 +444,22 @@ class NamespaceChartTests(unittest.TestCase):
                 self.assertFalse(any("ioriGrants" in match["path"]["value"] and match["method"] != "GET"
                                      for rule in rules for match in rule["matches"]))
 
+    def test_kaname_team_routes_follow_membership_and_catalog(self):
+        for enabled in (False, True):
+            docs = self.render("kaname", values={"kaname": {"image": IMAGE},
+                                                "authEdge": {"membership": {"enabled": enabled}}})
+            rules = docs["HTTPRoute", "kaname-auth-edge"]["spec"]["rules"]
+            selected = [m for rule in rules for m in rule["matches"]
+                        if "/iam/v1/accounts" in m["path"]["value"] or m["path"]["value"] == "/iam/v1/memberships"]
+            expected = [("POST", "/iam/v1/accounts"), ("POST", "/iam/v1/memberships"),
+                        ("GET", "^/iam/v1/accounts/acc[0-9a-hjkmnp-tv-z]{17}/memberships$")]
+            self.assertCountEqual([(m["method"], m["path"]["value"]) for m in selected], expected if enabled else [])
+            for m in selected:
+                self.assertIn("Authorization", [h["name"] for h in m["headers"]])
+                if m["method"] == "POST":
+                    self.assertIn({"type": "Exact", "name": "Content-Type", "value": "application/json"}, m["headers"])
+            self.assert_gateway_backends(docs, "kaname")
+
     def test_kaname_project_creation_and_operation_routes_follow_the_profile(self):
         route = ("HTTPRoute", "kaname-auth-edge")
         projects = {"type": "Exact", "value": "/iam/v1/projects"}

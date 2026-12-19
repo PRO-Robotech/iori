@@ -30,7 +30,7 @@ func showHelp(args []string, inside bool, stdout, stderr io.Writer) int {
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
 		prefix = args[0]
 		switch args[0] {
-		case "profile", "auth", "project", "app", "env", "spec", "audit", "operation", "image", "secret", "config", "logs":
+		case "profile", "auth", "account", "member", "grant", "project", "app", "env", "spec", "audit", "operation", "image", "secret", "config", "logs":
 			if len(args) > 1 && !strings.HasPrefix(args[1], "-") {
 				prefix += " " + args[1]
 			}
@@ -69,6 +69,19 @@ func showHelp(args []string, inside bool, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "Inspect credentials locally. This does not test access to a project or an environment.")
 	case "deploy":
 		fmt.Fprintln(stdout, "Validate the spec before deployment. Save an intent file to resume the same request after an interruption.")
+	case "account", "account create":
+		fmt.Fprintln(stdout, "Create a team account with its own default project. Use the two IDs in the result to select the right project. Check access with get accounts and get projects --account ACCOUNT_ID.")
+	case "member", "member invite":
+		fmt.Fprintln(stdout, "Invite one person to the selected account. Sign in with auth login and auth login --registration at ACR 2. Grant project access separately.")
+		fmt.Fprintln(stdout, "Use --email-file for a private single-line address. Reuse the same intent to read the original operation. A new invitation can extend the expiry and send another email.")
+		if inside {
+			fmt.Fprintln(stdout, "Use put address to enter the email privately. Then run member invite --account ACCOUNT_ID --email-file address.")
+		}
+	case "grant", "grant create", "grant revoke":
+		fmt.Fprintln(stdout, "Grant or revoke navigation for one active account member on one project. iam.project.view only makes the project visible. It does not grant access to application data.")
+		fmt.Fprintln(stdout, "Inspect access with get grants --project PROJECT_ID -o wide. After a change, use get grant/BINDING_ID --project PROJECT_ID. Reuse the same intent to recover an interrupted operation.")
+	case "account status", "member status":
+		fmt.Fprintln(stdout, "Read your original Kaname operation once. Sign in again as the same user after reconnecting. The result records the state when the operation finished.")
 	case "project", "project create":
 		fmt.Fprintln(stdout, "Select an account with get accounts. Reuse the original intent file to check an accepted operation without submitting it again.")
 		if inside {

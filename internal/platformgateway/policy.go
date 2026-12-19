@@ -20,6 +20,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/PRO-Robotech/iori/internal/access"
+	"github.com/PRO-Robotech/iori/internal/ioriclient"
 	"github.com/PRO-Robotech/iori/internal/wirejson"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
@@ -104,6 +105,8 @@ var catalogPermissions = map[string]permission{
 	"KanameCatalog_ListProjects":        {source: serviceDecision, level: 1},
 	projectGrantsRoute:                  {source: serviceDecision, level: 1}, // Kaname checks the project and binding visibility per page.
 	"ProjectService_Create":             exactPermission(bodyParent, "account", "editor", ""),
+	"AccountService_Create":             {source: serviceDecision, level: 1},
+	teamMemberRoute:                     {source: pathObject, kind: "account", relation: "viewer", level: 1},
 	"MembershipService_Create":          {source: bodyParent, kind: "account", relation: "editor", level: 2},
 	"MembershipService_ListMine":        {source: serviceDecision, level: 1},
 	"ChildRegistrationService_Register": exactPermission(bodyParent, "project", "admin", ""),
@@ -169,6 +172,10 @@ func (p *Policy) Authorize(ctx context.Context, route Route, r *http.Request) er
 		return ErrUnavailable
 	}
 	if rule.source == serviceDecision {
+		if route.Backend == Catalog && route.Name == "AccountService_Create" {
+			_, err := readParent(route, r)
+			return err
+		}
 		return nil
 	}
 	id, err := rule.scopeID(route, r)
@@ -281,6 +288,8 @@ func readParent(route Route, r *http.Request) (string, error) {
 		msg = &ioriv1.CreateVaultItemRequest{}
 	case "ProjectService_Create":
 		msg = &iamv1.CreateProjectRequest{}
+	case "AccountService_Create":
+		msg = &iamv1.CreateAccountRequest{}
 	case "MembershipService_Create":
 		msg = &iamv1.CreateMembershipRequest{}
 	case "ServiceAccountService_Create":
@@ -305,7 +314,18 @@ func readParent(route Route, r *http.Request) (string, error) {
 		return req.GetEnvironmentId(), nil
 	case *iamv1.CreateProjectRequest:
 		return req.GetAccountId(), nil
+	case *iamv1.CreateAccountRequest:
+		// Kaname derives the owner from the human session.
+		if !ioriclient.ValidKanameAccountCreate(req.GetName()) || !proto.Equal(req, &iamv1.CreateAccountRequest{Name: req.GetName()}) {
+			return "", ErrInvalidRequest
+		}
+		return "", nil
 	case *iamv1.CreateMembershipRequest:
+		// Supplying a project and role here creates a broad Kaname binding.
+		// Iori grants are separate operations with explicit resource targets.
+		if !ioriclient.ValidKanameMembershipInvite(req.GetAccountId(), req.GetEmail()) || !proto.Equal(req, &iamv1.CreateMembershipRequest{AccountId: req.GetAccountId(), Email: req.GetEmail()}) {
+			return "", ErrInvalidRequest
+		}
 		return req.GetAccountId(), nil
 	case *iamv1.CreateServiceAccountRequest:
 		return req.GetAccountId(), nil
