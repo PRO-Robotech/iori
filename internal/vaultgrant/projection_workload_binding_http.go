@@ -96,8 +96,9 @@ func (h *projectionAuthorityHandler) serveRuntimeBindings(ctx context.Context, w
 		current, err = h.checkNativeBindingTarget(ctx, packet.RuntimeBindingRequest, identity)
 	}
 	allowed = false
+	var denial string
 	if err == nil && current {
-		allowed, err = h.authority.authorizeRuntimeBindings(ctx, packet.RuntimeBindingRequest)
+		allowed, denial, err = h.authority.authorizeRuntimeBindings(ctx, packet.RuntimeBindingRequest)
 	}
 	if errors.Is(err, vaultkv.ErrInvalid) {
 		projectionAuthorityError(w, http.StatusBadRequest)
@@ -108,8 +109,12 @@ func (h *projectionAuthorityHandler) serveRuntimeBindings(ctx context.Context, w
 		return
 	}
 	result := projectionAuthorityDenied
-	if allowed && (expiresAt.IsZero() || time.Now().Before(expiresAt)) {
-		result = projectionAuthorityEligible
+	if ctx.Err() == nil && (expiresAt.IsZero() || time.Now().Before(expiresAt)) {
+		if allowed {
+			result = projectionAuthorityEligible
+		} else if denial != "" && h.observeUseDenial != nil {
+			h.observeUseDenial(denial)
+		}
 	}
 	h.writeReply(ctx, w, state, runtimeBindingReply{
 		Version: packet.Version, AttemptID: packet.AttemptID, RequestDigest: taggedSHA256(raw), Result: result,

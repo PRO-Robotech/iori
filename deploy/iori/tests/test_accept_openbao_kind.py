@@ -2811,6 +2811,212 @@ class WorkerBindingTrialTest(unittest.TestCase):
         ])
 
 
+class WorkloadRevocationAcceptanceTest(unittest.TestCase):
+    ADDRESS = {"accountId": "acc0123456789abcdefg", "projectId": "prj0123456789abcdefg",
+               "applicationId": "iap-0123456789abcdefg", "environmentId": "ien-123456789abcdefgh"}
+    UID = "190208ba-3877-448b-a182-258cbe522262"
+    IMAGE = "fixture-image"
+
+    def setUp(self):
+        self.runner = acceptance.Acceptance()
+        self.console = Mock(spec=acceptance.AdminStream)
+        self.env = self.ADDRESS["environmentId"]
+        self.address_fields = (self.ADDRESS["accountId"], self.ADDRESS["applicationId"], self.env)
+        self.items = []
+        for kind, prefix, digit, key in (("secret", "ise-", "1", "token"), ("config", "icf-", "2", "marker")):
+            item_id = prefix + digit * 17
+            target = ("--app-intent", "first.intent.json", "--env", self.env, "--" + kind, item_id)
+            grant = {"bindingId": "acb" + digit * 17, "serviceAccountId": "sva" + "3" * 17,
+                     "projectId": self.ADDRESS["projectId"], "environmentId": self.env,
+                     "roleId": acceptance.WORKLOAD_USE_ROLE, "target": {"type": "iori." + kind, "id": item_id},
+                     "status": "ACTIVE"}
+            binding = {"kind": kind, "envName": "SMOKE_" + kind.upper(), "key": key,
+                       "ref": {"id": item_id, "version": "1"}}
+            self.items.append((binding, target, grant, (None, None)))
+
+    def test_reference_matches_go_for_each_versioned_permission(self):
+        # Independent constants from projection_workload_binding_test.go.
+        fixtures = (("secret", "ise-0123456789abcdefg", "4",
+                     "sha256:adb571d9d2108718d2a6d43b3e4cf53350f3c951b325ffdd526844070eff856b"),
+                    ("config", "icf-0123456789abcdefg", "3",
+                     "sha256:3ba7415034d2489157add53f9f8fd7d2bc844f55518d4af69ca08dd88ae9a6ff"))
+        for kind, identifier, version, expected in fixtures:
+            with self.subTest(kind=kind):
+                args = (self.ADDRESS, "2", self.UID, "service_account:workload-a", kind,
+                        {"id": identifier, "version": version})
+                options = {"installation": "fixture", "cluster": "cluster-a", "component": "component-a", "assignment": "4"}
+                self.assertEqual(acceptance.workload_use_denial_ref(*args, **options), expected)
+                for index, different in ((1, "3"), (2, "other-uid"), (3, "service_account:other"),
+                                         (5, {"id": identifier, "version": "1"})):
+                    self.assertNotEqual(acceptance.workload_use_denial_ref(*args[:index], different, *args[index+1:],
+                                                                         **options), expected)
+
+    def test_only_an_exact_fresh_warning_matches_and_both_api_logs_are_bounded_and_private(self):
+        started = acceptance.datetime.fromisoformat("2026-12-19T00:00:00.123456+00:00")
+        ended = acceptance.datetime.fromisoformat("2026-12-19T00:01:00+00:00")
+        marker = "sha256:" + "1" * 64
+        body = b"2026/12/19 00:00:01 WARN Kaname denied workload use decision_ref=" + marker.encode()
+        valid = b"2026-12-19T00:00:01.123400000Z " + body
+        other = [b"2026-12-19T00:00:00.123455Z " + body, b"2026-12-19T00:01:01Z " + body,
+                 valid + b" credential=private-test-body", valid.replace(b"WARN", b"INFO"),
+                 valid.replace(b"decision_ref=", b"other_decision_ref="), valid[:-1] + b"2"]
+        self.assertFalse(acceptance.workload_use_denial_logged(b"\n".join(other), marker, started, ended))
+        self.assertTrue(acceptance.workload_use_denial_logged(valid + b"\n", marker, started, ended))
+
+        self.runner.kubectl = ("kubectl", "--context", "kind-fixture")
+        names = ("iori-api-abcd-ef000", "iori-api-abcd-ef001")
+        self.runner.read_kube = Mock(return_value={"items": [
+            {"metadata": {"namespace": "prt-iori", "name": name,
+                          "labels": {"app.kubernetes.io/name": "iori-api", "app.kubernetes.io/instance": "iori-api"}},
+             "spec": {"containers": [{"name": "iori-api"}]}} for name in reversed(names)]})
+        stdout = io.StringIO()
+        with (redirect_stdout(stdout), patch.object(acceptance, "output", side_effect=[valid, b"\n".join(other)]) as logs,
+              patch.object(acceptance, "datetime", wraps=acceptance.datetime) as clock,
+              patch.object(acceptance.time, "monotonic", return_value=1)):
+            clock.now.return_value = ended
+            self.assertTrue(self.runner.read_workload_use_denial(marker, started, 10, "deadline"))
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertEqual(logs.call_args_list, [
+            call(*self.runner.kubectl, "logs", "-n", "prt-iori", name, "-c", "iori-api", "--timestamps=true",
+                 "--since-time=2026-12-19T00:00:00.123456Z", "--limit-bytes=1048576", timeout=9) for name in names])
+        self.runner.read_kube.return_value["items"].pop()
+        with patch.object(acceptance, "output") as logs:
+            with self.assertRaisesRegex(acceptance.AcceptanceFailure, "two iori-api Pods"):
+                self.runner.read_workload_use_denial(marker, started, 10, "deadline")
+        logs.assert_not_called()
+
+    def test_pending_or_terminal_status_does_not_count_without_a_matching_decision(self):
+        self.runner.ensure_sign_in = Mock()
+        self.runner.revoked_candidate_pods = Mock(return_value=set())
+        waited = {"address": self.ADDRESS, "revision": "3", "desiredRevision": "3",
+                  "currentAssignmentGeneration": "1", "result": "wait", "state": "reconciling"}
+        self.runner.read_workload_use_denial = Mock()
+        started = acceptance.datetime.now(acceptance.timezone.utc)
+        for status, diagnostic, logs_count in (
+            (waited, "no exact Kaname workload use denial", 2),
+            ({**waited, "result": "attempt_failed", "state": "needs_intervention"}, "no exact Kaname workload use denial", 2),
+            (acceptance.StatusUnavailable("private dependency error"), "no exact Kaname workload use denial", 0),
+            ({**waited, "revision": "4"}, "did not confirm the exact desired revision", 0),
+            ({**waited, "result": "ready", "state": "ready"}, "became ready while its grant was revoked", 0),
+        ):
+            with self.subTest(diagnostic=diagnostic):
+                self.console.reply.side_effect = [status] * 2
+                self.runner.read_workload_use_denial.reset_mock(return_value=True)
+                self.runner.read_workload_use_denial.return_value = False
+                elapsed = [0]
+                with (redirect_stdout(io.StringIO()), patch.object(acceptance, "REVOCATION_OBSERVATION_SECONDS", 6),
+                      patch.object(acceptance.time, "monotonic", side_effect=lambda: elapsed[0]),
+                      patch.object(acceptance.time, "sleep", side_effect=lambda delay: elapsed.__setitem__(0, elapsed[0] + delay))):
+                    with self.assertRaisesRegex(acceptance.AcceptanceFailure, diagnostic):
+                        self.runner.observe_revoked_revision(self.console, self.ADDRESS, "3", set(), "fixture-ref", started)
+                self.assertEqual(self.runner.read_workload_use_denial.call_count, logs_count)
+        self.console.reply.side_effect = [acceptance.StatusUnavailable("temporary"), waited]
+        self.runner.read_workload_use_denial.return_value = True
+        with redirect_stdout(io.StringIO()), patch.object(acceptance.time, "sleep"):
+            self.assertEqual(self.runner.observe_revoked_revision(self.console, self.ADDRESS, "3", set(), "fixture-ref", started), set())
+
+    def test_candidate_cannot_complete_the_credential_launcher_or_start_the_application(self):
+        self.runner.carrier = "fixture-carrier"
+        digest = "sha256:" + "2" * 64
+        account, app, _ = self.address_fields
+        pod = {"metadata": {"namespace": account, "uid": "candidate", "labels": {acceptance.WORKLOAD_ENVIRONMENT_LABEL: self.env},
+                            "annotations": {acceptance.WORKLOAD_REVISION_ANNOTATION: "3",
+                                            "iori.pro-robotech.io/assignment-generation": "1",
+                                            "iori.pro-robotech.io/vault-delivery": "kaname-jwt",
+                                            "iori.pro-robotech.io/delivery-material-digest": digest}},
+               "spec": {"serviceAccountName": app, "initContainers": [{"name": "iori-launch-init", "image": self.runner.carrier,
+                         "command": ["/iori-launch"], "args": ["--install", "--prepare-values", "/run/iori/delivery/delivery.json", digest]}]}}
+        self.runner.read_kube = Mock(return_value={"items": [pod]})
+        for key in ("state", "lastState"):
+            launcher_state = {"exitCode": 7}
+            pod["status"] = {"initContainerStatuses": [{"name": "iori-launch-init", key: {"terminated": launcher_state}}]}
+            self.assertEqual(self.runner.revoked_candidate_pods(self.ADDRESS, "3", {"previous"}), {"candidate Pod", "launcher failed"})
+            launcher_state["exitCode"] = 0
+            with self.assertRaisesRegex(acceptance.AcceptanceFailure, "launcher succeeded"):
+                self.runner.revoked_candidate_pods(self.ADDRESS, "3", {"previous"})
+        pod["status"] = {"containerStatuses": [{"lastState": {"terminated": {"exitCode": 1}}}]}
+        with self.assertRaisesRegex(acceptance.AcceptanceFailure, "application container started"):
+            self.runner.revoked_candidate_pods(self.ADDRESS, "3", {"previous"})
+
+    def configure_trial(self, *, failure=None, bad_receipt=False, failed_restore=False):
+        runner = self.runner
+        runner.item = Mock(side_effect=self.items)
+        runner.verify_delivery = Mock(side_effect=[set(), {"baseline"}, {"secret-1", "secret-2"}, {"config-1"}, set()])
+        runner.service_account_uid = Mock(return_value=self.UID)
+        runner.verify_replay_ready = Mock()
+        runner.verify_replace_receipt = Mock()
+        runner.write_revision = Mock(side_effect=[{"revision": value} for value in ("2", "3", "4", "5")])
+        runner.read_revocation_spec = Mock(return_value="fixture-digest")
+        runner.observe = Mock()
+        runner.observe_revoked_revision = Mock(side_effect=[failure or set(), {"candidate Pod", "launcher failed"}])
+        runner.revoked_candidate_pods = Mock(return_value=set())
+        runner.verify_existing_grant = Mock()
+        runner.verify_revoked_grant = Mock()
+
+        def grant_reply(_console, _phase, _workload, operation, *args):
+            grant = next(grant for _, target, grant, _ in self.items if args[:len(target)] == target)
+            if operation == "revoke":
+                receipt = {**grant, "status": "REVOKED"}
+                if bad_receipt:
+                    receipt["credential"] = "private-test-credential"
+                return receipt
+            if failed_restore:
+                raise acceptance.AcceptanceFailure("could not restore the exact grant")
+            return {**grant, "bindingId": "acb" + ("4" if grant["bindingId"].endswith("1") else "5") * 17}
+
+        runner.command = Mock(side_effect=grant_reply)
+        events = Mock()
+        for method in ("command", "verify_existing_grant", "verify_revoked_grant", "write_revision", "observe",
+                       "observe_revoked_revision", "read_revocation_spec"):
+            events.attach_mock(getattr(runner, method), method)
+        return events
+
+    def test_both_grants_are_revoked_independently_and_the_same_desired_revisions_recover(self):
+        events = self.configure_trial()
+        stdout = io.StringIO()
+        with redirect_stdout(stdout):
+            self.runner.revocation_trial(self.console, self.ADDRESS, self.IMAGE, "1")
+        secret, config = self.items
+        for (_, target, grant, _), other, revision in ((secret, config, "3"), (config, secret, "4")):
+            calls = events.mock_calls
+            revoke = calls.index(call.command(self.console, ANY, "workload", "revoke", *target, "--binding", grant["bindingId"]))
+            restore = calls.index(call.command(self.console, ANY, "workload", "grant", *target))
+            observe = calls.index(call.observe(self.console, self.env, revision))
+            denied = next(i for i, event in enumerate(calls) if event[0] == "observe_revoked_revision" and event.args[2] == revision)
+            self.assertLess(revoke, denied)
+            self.assertLess(denied, restore)
+            self.assertLess(restore, observe)
+            control_checks = [event for event in calls[revoke:restore] if event[0] == "verify_existing_grant"]
+            self.assertEqual(len(control_checks), 2)
+            self.assertTrue(all(event.args[2] == other[1] and event.args[3]["status"] == "ACTIVE" for event in control_checks))
+            self.assertFalse(any(event[0] == "write_revision" for event in calls[restore:observe]))
+        self.assertEqual([c.args[2] for c in self.runner.write_revision.call_args_list], ["deploy", "deploy", "deploy", "rollback"])
+        self.assertIn("OBSERVATION secret exact Kaname workload use denial. no candidate Pod observed", stdout.getvalue())
+        self.assertIn("OBSERVATION config exact Kaname workload use denial. candidate launcher exited unsuccessfully", stdout.getvalue())
+        self.assertIn("RECOVERY config same desired revision ready", stdout.getvalue())
+
+    def test_failure_restores_grant_and_attempts_unbound_rollback_without_claiming_denial(self):
+        for fail, bad_receipt, failed_restore, diagnostic in (
+            (acceptance.AcceptanceFailure("no exact denial"), False, False, "no exact denial"),
+            (None, True, False, "invalid catalog workload grant"),
+            (None, False, True, "could not restore the exact grant"),
+        ):
+            with self.subTest(diagnostic=diagnostic):
+                self.configure_trial(failure=fail, bad_receipt=bad_receipt, failed_restore=failed_restore)
+                stdout = io.StringIO()
+                with redirect_stdout(stdout), self.assertRaisesRegex(acceptance.AcceptanceFailure, diagnostic):
+                    self.runner.revocation_trial(self.console, self.ADDRESS, self.IMAGE, "1")
+                _, target, grant, _ = self.items[0]
+                self.runner.command.assert_any_call(self.console, ANY, "workload", "revoke", *target, "--binding", grant["bindingId"])
+                self.runner.command.assert_any_call(self.console, ANY, "workload", "grant", *target)
+                self.assertEqual(self.runner.write_revision.call_args.args[2], "rollback")
+                self.assertIn("RECOVERY unbound rollback ready", stdout.getvalue())
+                self.assertNotIn("RECOVERY secret same desired revision ready", stdout.getvalue())
+                self.assertNotIn("private-test-credential", stdout.getvalue())
+                if fail or bad_receipt:
+                    self.assertNotIn("OBSERVATION", stdout.getvalue())
+
+
 class VaultItemTest(unittest.TestCase):
     def test_only_create_and_update_use_the_recovery_deadline(self):
         for kind, prefix in (("secret", "ise-"), ("config", "icf-")):
@@ -3330,6 +3536,34 @@ class AcceptanceInputTest(unittest.TestCase):
             ("scenario", "account-replay"), ("inventory", (prior, web, left, right)),
             ("scenario", "web-update"), ("inventory", (prior, web, left, right, update)),
         ])
+
+    def test_revocation_runs_one_fresh_user_and_rechecks_requested_route_inventory(self):
+        routes = tuple("/".join(prefix + digit * 17 for prefix in ("acc", "prj", "iap-", "ien-")) for digit in ("1", "2"))
+        argv = ["accept_openbao_kind.py", "--context", "kind-isolated", "--package", "/fixture",
+                "--registry", "192.0.2.1:5050", "--scenario", "revocation",
+                "--managed-https-route", routes[0], "--managed-https-route", routes[1]]
+        with (patch.object(Path, "is_file", return_value=True), patch.object(os, "access", return_value=True),
+              patch.object(sys, "argv", argv)):
+            parsed = acceptance.arguments()
+        self.assertEqual(parsed[3:], ("revocation", routes))
+        runner = acceptance.Acceptance()
+        runner.verify_install_jobs = Mock()
+        runner.verify_certificate_inventory = Mock()
+        runner.deploy_as_fresh_user = Mock()
+        runner.account_replay = Mock()
+        releases = [{"namespace": ns, "name": name, "status": "deployed", "revision": 1}
+                    for ns, names in acceptance.RELEASES.items() for name in names]
+        with (redirect_stdout(io.StringIO()),
+              patch.object(acceptance, "output", side_effect=[b"kind-isolated\n", json.dumps(releases).encode()]),
+              patch.object(acceptance, "verify_carrier_publication"), patch.object(acceptance, "read_bundle_ca"),
+              patch.object(acceptance, "verify_public_gateway"), patch.object(acceptance, "verify_admission_transport"),
+              patch.object(acceptance, "verify_managed_https_issuer_admission"), patch.object(acceptance, "Browser") as browser,
+              patch.object(acceptance, "port_forward", side_effect=[nullcontext(port) for port in (1234, 48123, 443, 9096)])):
+            runner.run(*parsed)
+        runner.deploy_as_fresh_user.assert_called_once_with(("/fixture/bin/iori", "admin", "attach", "--port", "1234"),
+                                                          browser.return_value)
+        runner.account_replay.assert_not_called()
+        self.assertEqual(runner.verify_certificate_inventory.call_args_list, [call(routes), call(routes)])
 
     def test_unexpected_argument_is_not_echoed(self):
         stderr = io.StringIO()

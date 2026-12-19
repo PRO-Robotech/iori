@@ -1016,6 +1016,35 @@ MANAGED_HTTPS_CONDITION_REASONS = frozenset({
 })
 MANAGED_HTTPS_VAULT_CODE = re.compile(r"\b(?:HTTP(?: status)? |Code: )(400|401|403|404|429|500|502|503|504)\b")
 ACCEPTANCE_SCENARIOS = ("worker", "web", "promote", "catalog", "account-replay", "web-update")
+REVOCATION_OBSERVATION_SECONDS = 8 * 60
+IORI_API_LABELS = "app.kubernetes.io/name=iori-api,app.kubernetes.io/instance=iori-api"
+WORKLOAD_ENVIRONMENT_LABEL = "iori.pro-robotech.io/environment-id"
+WORKLOAD_REVISION_ANNOTATION = "iori.pro-robotech.io/spec-revision"
+
+
+def workload_use_denial_ref(address, revision, uid, subject_id, kind, reference, *,
+                            installation="iori-mvp", cluster="iori-kind", component="app", assignment="1"):
+    # Keep this field order and the NUL framing in sync with RuntimeBindingRequest.denialRef.
+    fields = ("iori/workload-use-denial/v1", installation, cluster, *(address[key] for key in ADDRESS_KEYS),
+              component, assignment, revision, uid, subject_id, kind, reference["id"], reference["version"])
+    return "sha256:" + hashlib.sha256("\x00".join(fields).encode()).hexdigest()
+
+
+def workload_use_denial_logged(logs, decision_ref, started, ended):
+    # The deployed API uses Go's default slog handler. kubectl adds the first timestamp.
+    record = re.compile(rb"([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?Z) "
+                        rb"[0-9]{4}/[0-9]{2}/[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} "
+                        rb"WARN Kaname denied workload use decision_ref=" + re.escape(decision_ref.encode()))
+    for line in logs.splitlines():
+        match = record.fullmatch(line)
+        if match:
+            try:
+                timestamp = datetime.fromisoformat(match[1].decode()[:-1] + "+00:00")
+            except ValueError:
+                continue
+            if started <= timestamp <= ended:
+                return True
+    return False
 
 
 def managed_https_uid(value):
@@ -2346,7 +2375,7 @@ class Acceptance:
                     self.account_replay(attach, browser_settings)
                 else:
                     self.deploy_as_fresh_user(attach, Browser(*browser_settings))
-                if scenario == "all" or self.confirmed_managed_https_routes:
+                if scenario in ("all", "revocation") or self.confirmed_managed_https_routes:
                     self.verify_certificate_inventory((*managed_https_routes, *self.confirmed_managed_https_routes))
                 if scenario == "all":
                     self.phase("verify continuous admission controller readiness after " + current)
@@ -2503,6 +2532,8 @@ class Acceptance:
             self.verify_managed_https(console, created["initialEnvironment"], revision, b"iori-ready", pod)
         elif destination is not None:
             self.promote(console, account, app, env, destination, image, revision)
+        elif self.scenario == "revocation":
+            self.revocation_trial(console, created["initialEnvironment"], image, revision)
         else:
             self.bindings_trial(console, account, app, env, image, revision)
         self.verify_audit(console, created["initialEnvironment"], revision)
@@ -3194,6 +3225,235 @@ class Acceptance:
         require(expected <= actual, "catalog audit did not record the exact mutations and values reads")
         self.phase("verified catalog mutations and values reads in the audit trail")
 
+    def revocation_trial(self, console, address, image, first):
+        account, app, env = (address[key] for key in ("accountId", "applicationId", "environmentId"))
+        self.verify_delivery(account, app, env, first, image, bound=False)
+        self.phase("pin the active Kubernetes ServiceAccount")
+        uid = self.service_account_uid(account, app)
+        self.verify_replay_ready(console, address, first, "verify the exact ready baseline and assignment")
+        bindings, grants = [], {}
+        for kind, key, old_size, new_size in (("secret", "token", 32, 48), ("config", "marker", 8, 12)):
+            binding, target, grant, _ = self.item(console, env, kind, key, old_size, new_size)
+            check_catalog_grant(grant, address, kind, binding["ref"]["id"], "ACTIVE")
+            require(binding["ref"]["version"] == "1", "the baseline did not pin version 1")
+            bindings.append(binding)
+            grants[kind] = target, grant
+        secret_grant, config_grant = grants["secret"][1], grants["config"][1]
+        require(secret_grant["serviceAccountId"] == config_grant["serviceAccountId"]
+                and secret_grant["bindingId"] != config_grant["bindingId"],
+                "expected two distinct grants for one enrolled workload ServiceAccount")
+
+        revision = first
+        try:
+            baseline = worker_spec(image, bindings=bindings)
+            revision = self.commit_revocation_spec(console, address, baseline, first, "revocation-baseline")
+            self.read_revocation_spec(console, address, revision, baseline)
+            self.observe(console, env, revision)
+            pods = self.verify_delivery(account, app, env, revision, image)
+            require(self.service_account_uid(account, app) == uid, "bound baseline replaced the ServiceAccount")
+            for kind, other, replicas in (("secret", "config", 2), ("config", "secret", 1)):
+                spec = worker_spec(image, bindings=bindings, replicas=replicas)
+                revision, pods = self.revoke_workload_and_recover(
+                    console, address, spec, grants, kind, other, revision, pods, uid)
+        finally:
+            previous_stage = self.stage
+            result = self.write_revision(console, "roll back the synthetic worker to the unbound declaration", "rollback",
+                                         "--env", env, "--to", first, intent="revocation-clean.intent.json", timeout=105)
+            clean = result["revision"]
+            require(int(clean) > int(revision), "the unbound rollback did not create a new revision")
+            self.verify_replace_receipt(result, address, clean, "saved")
+            self.observe(console, env, clean)
+            self.verify_delivery(account, app, env, clean, image, bound=False)
+            require(self.service_account_uid(account, app) == uid, "the clean rollback replaced the ServiceAccount")
+            print("RECOVERY unbound rollback ready on the original ServiceAccount", flush=True)
+            self.stage = previous_stage
+
+    def commit_revocation_spec(self, console, address, spec, previous, name):
+        self.phase("stage the worker declaration for " + name)
+        path = name + ".yaml"
+        console.put(path, spec)
+        result = self.write_revision(console, "commit the worker declaration for " + name, "deploy", "--env",
+                                     address["environmentId"], "--spec", path, intent=name + ".intent.json", timeout=110)
+        revision = result["revision"]
+        require(int(revision) == int(previous) + 1, "worker deployment did not commit the next revision")
+        self.verify_replace_receipt(result, address, revision, "saved")
+        return revision
+
+    def read_revocation_spec(self, console, address, revision, spec):
+        snap = self.command(console, "read the committed declaration and pinned references", "spec", "show",
+                            "--env", address["environmentId"], "--revision", revision)
+        components = snap["spec"]["components"]
+        digest = snap.get("specDigest")
+        expected, = spec["components"]
+        require(snap.get("revision") == revision and isinstance(digest, str)
+                and re.fullmatch(r"sha256:[0-9a-f]{64}", digest) and len(components) == 1,
+                "the committed declaration has an unexpected revision, digest or component count")
+        actual, = components
+        require(all(actual.get(key) == expected[key] for key in ("componentId", "kind", "image", "replicas"))
+                and sorted(actual["bindings"], key=lambda binding: binding["kind"])
+                == sorted(expected["bindings"], key=lambda binding: binding["kind"]),
+                "the saved worker declaration differs from the candidate or its pinned references")
+        return digest
+
+    def revoke_workload_and_recover(self, console, address, spec, grants, kind, other, previous, previous_pods, uid):
+        account, app, env = (address[key] for key in ("accountId", "applicationId", "environmentId"))
+        component, = spec["components"]
+        reference, = (binding["ref"] for binding in component["bindings"] if binding["kind"] == kind)
+        target, original = grants[kind]
+        self.verify_existing_grant(console, kind, target, original)
+        self.verify_existing_grant(console, other, *grants[other])
+        revoked = False
+        try:
+            receipt = self.command(console, "revoke only the " + kind + " grant", "workload", "revoke",
+                                   *target, "--binding", original["bindingId"])
+            check_catalog_grant(receipt, address, kind, reference["id"], "REVOKED")
+            require(all(receipt.get(field) == original[field] for field in WORKLOAD_GRANT_IDENTITY_FIELDS),
+                    "revocation did not confirm the exact grant")
+            revoked = True
+            self.verify_revoked_grant(console, kind, target, original)
+            self.verify_existing_grant(console, other, *grants[other])
+            require(self.service_account_uid(account, app) == uid, "revocation replaced the ServiceAccount")
+            started = datetime.now(timezone.utc)
+            revision = self.commit_revocation_spec(console, address, spec, previous, "revoked-" + kind)
+            digest = self.read_revocation_spec(console, address, revision, spec)
+            decision_ref = workload_use_denial_ref(address, revision, uid, "service_account:" + original["serviceAccountId"],
+                                                   kind, reference)
+            seen = self.observe_revoked_revision(console, address, revision, previous_pods, decision_ref, started)
+            self.verify_revoked_grant(console, kind, target, original)
+            self.verify_existing_grant(console, other, *grants[other])
+            self.phase("recheck the candidate Pods and original ServiceAccount before restoring the " + kind + " grant")
+            require(self.service_account_uid(account, app) == uid, "the ServiceAccount changed before restoration")
+            seen.update(self.revoked_candidate_pods(address, revision, previous_pods))
+            if "launcher failed" in seen:
+                evidence = "candidate launcher exited unsuccessfully"
+            elif "candidate Pod" in seen:
+                evidence = "candidate Pod did not complete launch"
+            else:
+                evidence = "no candidate Pod observed"
+            print("OBSERVATION", kind, "exact Kaname workload use denial.", evidence, flush=True)
+        finally:
+            # A failed response can follow a committed revocation. Restore via the exact same target even then.
+            previous_stage = self.stage
+            restored = self.command(console, "restore the exact " + kind + " use grant on the enrolled identity",
+                                    "workload", "grant", *target)
+            check_catalog_grant(restored, address, kind, reference["id"], "ACTIVE")
+            require(all(restored[field] == original[field] for field in WORKLOAD_GRANT_IDENTITY_FIELDS
+                        if field != "bindingId"), "restoration changed the grant subject, target, or scope")
+            grants[kind] = target, restored
+            self.verify_existing_grant(console, kind, target, restored)
+            self.verify_existing_grant(console, other, *grants[other])
+            if revoked:
+                require(restored["bindingId"] != original["bindingId"], "restoration reused the revoked grant ID")
+                self.verify_revoked_grant(console, kind, target, original)
+            self.stage = previous_stage
+
+        self.observe(console, env, revision)
+        self.verify_replay_ready(console, address, revision, "verify the same desired revision recovered after restoring the grant")
+        require(self.read_revocation_spec(console, address, revision, spec) == digest,
+                "the worker declaration changed during grant restoration")
+        pods = self.verify_delivery(account, app, env, revision, component["image"], replicas=component["replicas"])
+        require(previous_pods.isdisjoint(pods) and self.service_account_uid(account, app) == uid,
+                "the recovered revision lacks new Pods on the original ServiceAccount")
+        print("RECOVERY", kind, "same desired revision ready with the restored grant and fresh Pods", flush=True)
+        return revision, pods
+
+    def observe_revoked_revision(self, console, address, revision, previous_pods, decision_ref, started):
+        self.phase("seek the exact Kaname denial while the candidate is the desired revision")
+        deadline = time.monotonic() + REVOCATION_OBSERVATION_SECONDS
+        message = "no exact Kaname workload use denial confirmed within eight minutes"
+        env = address["environmentId"]
+        seen, unavailable = set(), 0
+        while True:
+            confirmed = False
+            self.ensure_sign_in(console, PORTALS[:1], deadline=deadline)
+            console.command("status", "--env", env, "--revision", revision,
+                            timeout=min(15, seconds_left(deadline, message)))
+            try:
+                status = console.reply(timeout=min(30, seconds_left(deadline, message)), status_read=True)
+            except StatusUnavailable:
+                unavailable += 1
+                require(unavailable <= 5, "revoked revision status remained unavailable after five retries")
+            else:
+                unavailable = 0
+                require(status.get("address") == address and status.get("revision") == revision
+                        and status.get("desiredRevision") == revision and status.get("currentAssignmentGeneration") == "1"
+                        and "error" not in status and "operation" not in status,
+                        "status did not confirm the exact desired revision and assignment")
+                result, state = status.get("result"), status.get("state")
+                require((result, state) != ("ready", "ready"), "the revision became ready while its grant was revoked")
+                require((result == "wait" and state in WAITING_STATES)
+                        or (result == "attempt_failed" and state in {"stale", "needs_intervention"}),
+                        "unexpected revision status while its grant was revoked")
+                confirmed = self.read_workload_use_denial(decision_ref, started, deadline, message)
+            seen.update(self.revoked_candidate_pods(address, revision, previous_pods))
+            if confirmed:
+                seconds_left(deadline, message)
+                return seen
+            time.sleep(min(5, seconds_left(deadline, message)))
+
+    def read_workload_use_denial(self, decision_ref, started, deadline, message):
+        pods = self.read_kube("-n", "prt-iori", "get", "pods", "-l", IORI_API_LABELS)["items"]
+        require(len(pods) == 2, "expected two iori-api Pods for the confirmation window")
+        names = set()
+        for pod in pods:
+            metadata = pod["metadata"]
+            name = metadata.get("name", "")
+            require(metadata.get("namespace") == "prt-iori" and not metadata.get("deletionTimestamp")
+                    and re.fullmatch(r"iori-api-[a-z0-9]+-[a-z0-9]+", name) and name not in names
+                    and all(metadata.get("labels", {}).get(key) == "iori-api"
+                            for key in ("app.kubernetes.io/name", "app.kubernetes.io/instance"))
+                    and sum(c["name"] == "iori-api" for c in pod["spec"]["containers"]) == 1,
+                    "unexpected iori-api Pod identity")
+            names.add(name)
+        since = started.isoformat().replace("+00:00", "Z")
+        found = False
+        for name in sorted(names):
+            logs = output(*self.kubectl, "logs", "-n", "prt-iori", name, "-c", "iori-api", "--timestamps=true",
+                          "--since-time=" + since, "--limit-bytes=1048576", timeout=min(20, seconds_left(deadline, message)))
+            found |= workload_use_denial_logged(logs, decision_ref, started, datetime.now(timezone.utc))
+        return found
+
+    def revoked_candidate_pods(self, address, revision, previous_pods):
+        account, app, env = (address[key] for key in ("accountId", "applicationId", "environmentId"))
+        pods = self.read_kube("-n", account, "get", "pods", "-l", f"{WORKLOAD_ENVIRONMENT_LABEL}={env}")["items"]
+        seen = set()
+        for pod in pods:
+            metadata, spec, status = pod["metadata"], pod["spec"], pod.get("status", {})
+            annotations = metadata.get("annotations", {})
+            if annotations.get(WORKLOAD_REVISION_ANNOTATION) != revision:
+                continue
+            require(metadata.get("namespace") == account and metadata.get("labels", {}).get(WORKLOAD_ENVIRONMENT_LABEL) == env
+                    and metadata.get("uid") and metadata["uid"] not in previous_pods
+                    and spec.get("serviceAccountName") == app
+                    and annotations.get("iori.pro-robotech.io/assignment-generation") == "1"
+                    and annotations.get("iori.pro-robotech.io/vault-delivery") == "kaname-jwt",
+                    "candidate Pod lacks the expected federated identity or revision")
+            launchers = spec.get("initContainers", [])
+            digest = annotations.get("iori.pro-robotech.io/delivery-material-digest", "")
+            require(len(launchers) == 1 and launchers[0].get("name") == "iori-launch-init"
+                    and launchers[0].get("image") == self.carrier and launchers[0].get("command") == ["/iori-launch"]
+                    and re.fullmatch(r"sha256:[0-9a-f]{64}", digest)
+                    and launchers[0].get("args") == ["--install", "--prepare-values", "/run/iori/delivery/delivery.json", digest],
+                    "candidate Pod lacks the expected packaged launcher")
+            seen.add("candidate Pod")
+            require(not any(c.get("type") in {"Ready", "Initialized"} and c.get("status") == "True"
+                            for c in status.get("conditions", [])),
+                    "candidate Pod initialized or became ready while its grant was revoked")
+            for container in status.get("containerStatuses", []):
+                require(not (container.get("ready") or container.get("started") or container.get("restartCount"))
+                        and not any(container.get(key, {}).get(state) for key in ("state", "lastState")
+                                    for state in ("running", "terminated")),
+                        "application container started while its grant was revoked")
+            for launcher in status.get("initContainerStatuses", []):
+                require(launcher.get("name") == "iori-launch-init", "candidate init status has the wrong name")
+                for field in ("state", "lastState"):
+                    exit_status = launcher.get(field, {}).get("terminated")
+                    if exit_status is not None:
+                        code = exit_status.get("exitCode")
+                        require(type(code) is int and code != 0, "candidate launcher succeeded or its exit was unconfirmed")
+                        seen.add("launcher failed")
+        return seen
+
     def bindings_trial(self, console, account, app, env, image, first):
         self.verify_delivery(account, app, env, first, image, bound=False)
         secret, secret_target, secret_grant, _ = self.item(console, env, "secret", "token", 32, 48)
@@ -3358,8 +3618,8 @@ def arguments():
     parser.add_argument("--context", required=True, help="current context of the isolated kind cluster")
     parser.add_argument("--package", type=Path, required=True, help="unpacked installation package containing bin/iori")
     parser.add_argument("--registry", required=True, help="bootstrap registry IPv4:port hosting the pinned Alpine image")
-    parser.add_argument("--scenario", choices=(*ACCEPTANCE_SCENARIOS, "all"),
-                        default="worker", help="one synthetic user trial or all six in installation order")
+    parser.add_argument("--scenario", choices=(*ACCEPTANCE_SCENARIOS, "revocation", "all"),
+                        default="worker", help="one synthetic user trial, or all six standard trials in installation order")
     parser.add_argument("--managed-https-route", action="append", default=[],
                         metavar="ACCOUNT/PROJECT/APPLICATION/ENVIRONMENT",
                         help="explicitly expected existing Kind managed HTTPS route, repeatable")

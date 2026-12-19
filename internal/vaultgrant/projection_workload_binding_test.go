@@ -17,10 +17,54 @@ import (
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
+// The signed workload identity and resource question are known to the
+// operator. These independent fixtures keep correlation stable across clients.
+const (
+	configDenialRef = "sha256:3ba7415034d2489157add53f9f8fd7d2bc844f55518d4af69ca08dd88ae9a6ff"
+	secretDenialRef = "sha256:adb571d9d2108718d2a6d43b3e4cf53350f3c951b325ffdd526844070eff856b"
+)
+
+func TestRuntimeBindingDenialMatchesOnlyOneEnrolledSubjectAndQuestion(t *testing.T) {
+	f, input, profile := runtimeBindingFixtureFor(t)
+	authority := f.authority(t, profile)
+	for relation, expected := range map[string]string{"v_usesecret": secretDenialRef, "v_useconfig": configDenialRef} {
+		f.deny = relation
+		allowed, ref, err := authority.authorizeRuntimeBindings(t.Context(), input)
+		if err != nil || allowed || ref != expected {
+			t.Fatalf("%s denial = %t, %q, %v", relation, allowed, ref, err)
+		}
+	}
+	resource := runtimeBindingResource{kind: "config", id: input.Bindings[2].ResourceID, version: 3}
+	for _, change := range []func(*RuntimeBindingRequest, *runtimeBindingResource){
+		func(r *RuntimeBindingRequest, _ *runtimeBindingResource) { r.Scope.AccountID = "other" },
+		func(r *RuntimeBindingRequest, _ *runtimeBindingResource) { r.Scope.ClusterID = "other" },
+		func(r *RuntimeBindingRequest, _ *runtimeBindingResource) {
+			r.Scope.ApplicationID = "iap-123456789abcdefgh"
+		},
+		func(r *RuntimeBindingRequest, _ *runtimeBindingResource) {
+			r.Scope.EnvironmentID = "ien-023456789abcdefgh"
+		},
+		func(r *RuntimeBindingRequest, _ *runtimeBindingResource) { r.Scope.AssignmentGeneration = "5" },
+		func(r *RuntimeBindingRequest, _ *runtimeBindingResource) { r.Scope.Revision = "3" },
+		func(r *RuntimeBindingRequest, _ *runtimeBindingResource) {
+			r.Scope.ServiceAccountUID = r.Scope.NamespaceUID
+		},
+		func(r *RuntimeBindingRequest, _ *runtimeBindingResource) { r.SubjectID = "service_account:other" },
+		func(_ *RuntimeBindingRequest, q *runtimeBindingResource) { q.version++ },
+		func(_ *RuntimeBindingRequest, q *runtimeBindingResource) { q.id = "icf-123456789abcdefgh" },
+	} {
+		r, q := input, resource
+		change(&r, &q)
+		if r.denialRef(q) == configDenialRef {
+			t.Fatal("a different scope, subject or resource matched the original denial")
+		}
+	}
+}
+
 func TestRuntimeBindingAuthorityChecksCompleteExactWorkloadSet(t *testing.T) {
 	f, q, profile := runtimeBindingFixtureFor(t)
-	allowed, err := f.authority(t, profile).authorizeRuntimeBindings(t.Context(), q)
-	if err != nil || !allowed {
+	allowed, denial, err := f.authority(t, profile).authorizeRuntimeBindings(t.Context(), q)
+	if err != nil || !allowed || denial != "" {
 		t.Fatalf("exact sealed bindings = %t, %v", allowed, err)
 	}
 	secret, config := q.Bindings[0], q.Bindings[2]
@@ -42,6 +86,15 @@ func TestRuntimeBindingAuthorityClosesTheWholeSet(t *testing.T) {
 		{"unknown key", func(_ *runtimeBindingFixture, q *RuntimeBindingRequest) { q.Bindings[1].Key = "unpublished" }, nil},
 		{"missing version", func(f *runtimeBindingFixture, q *RuntimeBindingRequest) { delete(f.items, q.Bindings[2].ResourceID) }, nil},
 		{"IAM denied", func(f *runtimeBindingFixture, _ *RuntimeBindingRequest) { f.deny = "v_useconfig" }, nil},
+		{"denied and changed during IAM check", func(f *runtimeBindingFixture, q *RuntimeBindingRequest) {
+			f.deny = "v_useconfig"
+			f.removeDuringCheck = q.Bindings[2].ResourceID
+		}, nil},
+		{"denied with another missing version", func(f *runtimeBindingFixture, q *RuntimeBindingRequest) {
+			f.deny = "v_useconfig"
+			delete(f.items, q.Bindings[0].ResourceID)
+		}, nil},
+		{"multiple denials", func(f *runtimeBindingFixture, _ *RuntimeBindingRequest) { f.deny = "all" }, nil},
 		{"registration absent", func(f *runtimeBindingFixture, _ *RuntimeBindingRequest) { f.unregistered = true }, nil},
 		{"WAL unavailable", func(f *runtimeBindingFixture, _ *RuntimeBindingRequest) { f.readError = store.ErrWALUnavailable }, vaultkv.ErrUnavailable},
 		{"model mismatch", func(f *runtimeBindingFixture, _ *RuntimeBindingRequest) { f.wrongModel = true }, vaultkv.ErrUnavailable},
@@ -62,7 +115,10 @@ func TestRuntimeBindingAuthorityClosesTheWholeSet(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			f, q, profile := runtimeBindingFixtureFor(t)
 			tc.edit(f, &q)
-			allowed, err := f.authority(t, profile).authorizeRuntimeBindings(t.Context(), q)
+			allowed, denial, err := f.authority(t, profile).authorizeRuntimeBindings(t.Context(), q)
+			if (denial != "") != (tc.name == "IAM denied") {
+				t.Fatal("only a complete, explicit IAM denial may produce a decision reference")
+			}
 			if allowed || !errors.Is(err, tc.err) {
 				t.Fatalf("unverified binding set = %t, %v, want %v", allowed, err, tc.err)
 			}
@@ -115,8 +171,10 @@ func TestRuntimeBindingWorkloadEnrollmentsPinPrivatePeerAndIdentity(t *testing.T
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f, q, profile := runtimeBindingFixtureFor(t)
+			observed := make(chan string, 2)
 			handler, err := NewProjectionAuthorityHandler(f.authority(t, profile), ProjectionAuthorityHandlerConfig{
-				CallerURIs: []string{proof, reconciler, other}, Timeout: maxWindow,
+				ObserveUseDenial: func(ref string) { observed <- ref },
+				CallerURIs:       []string{proof, reconciler, other}, Timeout: maxWindow,
 				Projects:               []RoleProject{{AccountID: q.Scope.AccountID, ProjectID: q.Scope.ProjectID}},
 				WorkloadEnrollments:    []RuntimeBindingEnrollment{{Identity: q.identity(), CallerURIs: []string{proof, reconciler}}},
 				WorkloadVaultNamespace: q.Scope.VaultNamespace,
@@ -140,6 +198,13 @@ func TestRuntimeBindingWorkloadEnrollmentsPinPrivatePeerAndIdentity(t *testing.T
 			allowed, err := client.AuthorizeRuntimeBindings(t.Context(), q)
 			if allowed != tc.want || !errors.Is(err, tc.err) {
 				t.Fatalf("runtime binding decision = %t, %v, want %t, %v", allowed, err, tc.want, tc.err)
+			}
+			if tc.name == "denied decision" {
+				if len(observed) != 1 || <-observed != configDenialRef {
+					t.Fatal("missing or incorrect reference for the exact denied version")
+				}
+			} else if len(observed) != 0 {
+				t.Fatal("logged IAM denial for a different decision")
 			}
 			f.mu.Lock()
 			defer f.mu.Unlock()
@@ -350,5 +415,5 @@ func (f *runtimeBindingFixture) CheckSubject(_ context.Context, subject, object,
 	if object == "iori_config:"+f.removeDuringCheck {
 		delete(f.items, f.removeDuringCheck)
 	}
-	return relation != f.deny, f.iamError
+	return relation != f.deny && f.deny != "all", f.iamError
 }

@@ -43,6 +43,9 @@ type ProjectionAuthorityHandlerConfig struct {
 	WorkloadEnrollments    []RuntimeBindingEnrollment
 	WorkloadTargets        WorkloadTargetReader
 	WorkloadVaultNamespace string
+	// ObserveUseDenial receives an opaque reference only for a fresh,
+	// authenticated workload decision. The wire response stays generic.
+	ObserveUseDenial func(string)
 
 	// When enabled, every workload on this listener must match the current
 	// selection in the Store and the installation's federation key audience.
@@ -64,6 +67,7 @@ type projectionAuthorityHandler struct {
 	workloads              runtimeBindingAccess
 	workloadTargets        WorkloadTargetReader
 	workloadVaultNamespace string
+	observeUseDenial       func(string)
 
 	nativeWorkloadAudience    string
 	nativeWorkloadEnrollments WorkloadEnrollmentReader
@@ -197,6 +201,7 @@ func NewProjectionAuthorityHandler(authority *ProjectionAuthority, cfg Projectio
 		published: published, projectEnrollments: projectEnrollments, projectReconcilers: projectReconcilers, humanProjection: humanProjection,
 		workloads: workloads, nativeWorkloadAudience: cfg.NativeWorkloadAudience, nativeWorkloadEnrollments: cfg.NativeWorkloadEnrollments,
 		workloadTargets: cfg.WorkloadTargets, workloadVaultNamespace: cfg.WorkloadVaultNamespace, nativeWorkloads: nativeWorkloads,
+		observeUseDenial: cfg.ObserveUseDenial,
 	}, nil
 }
 

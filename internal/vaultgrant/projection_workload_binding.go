@@ -7,7 +7,7 @@ import (
 	"context"
 	"errors"
 	"slices"
-	"sync/atomic"
+	"strings"
 
 	"golang.org/x/sync/errgroup"
 
@@ -126,43 +126,79 @@ func (r RuntimeBindingRequest) resources(mount string) (map[runtimeBindingResour
 	return resources, true
 }
 
-func (a *ProjectionAuthority) authorizeRuntimeBindings(ctx context.Context, input RuntimeBindingRequest) (bool, error) {
+type bindingVerdict uint8
+
+const (
+	bindingUnconfirmed bindingVerdict = iota
+	bindingAllowed
+	bindingUseDenied
+)
+
+// A diagnostic refers to a single version on one enrolled application and
+// revision. No key, value, Vault path, token or raw tenant identifier leaves
+// the authority. All fields below are validated IDs or positive decimals.
+func (r RuntimeBindingRequest) denialRef(resource runtimeBindingResource) string {
+	s := r.Scope
+	return taggedSHA256([]byte(strings.Join([]string{
+		"iori/workload-use-denial/v1", s.InstallationID, s.ClusterID, s.AccountID, s.ProjectID,
+		s.ApplicationID, s.EnvironmentID, s.ComponentID, s.AssignmentGeneration, s.Revision,
+		s.ServiceAccountUID, r.SubjectID, resource.kind, resource.id, decimal(resource.version),
+	}, "\x00")))
+}
+
+// The second result is present only for a single explicit negative Kaname
+// Check and an otherwise fully verified set. It is never an authorization.
+func (a *ProjectionAuthority) authorizeRuntimeBindings(ctx context.Context, input RuntimeBindingRequest) (bool, string, error) {
 	if ctx.Err() != nil {
-		return false, vaultkv.ErrUnavailable
+		return false, "", vaultkv.ErrUnavailable
 	}
 	scope := input.Scope
 	if !input.valid() || input.InstallationID != a.profile.InstallationID || input.VaultProfileDigest != a.profile.VaultProfileDigest {
-		return false, vaultkv.ErrInvalid
+		return false, "", vaultkv.ErrInvalid
 	}
 	resources, ok := input.resources(a.profile.KVMount)
 	if !ok {
-		return false, vaultkv.ErrInvalid
+		return false, "", vaultkv.ErrInvalid
 	}
 	address := store.Address{AccountID: scope.AccountID, ProjectID: scope.ProjectID, ApplicationID: scope.ApplicationID, EnvironmentID: scope.EnvironmentID}
 	group, readCtx := errgroup.WithContext(ctx)
 	group.SetLimit(runtimeBindingReadLimit)
-	var denied atomic.Bool
+	type result struct {
+		resource runtimeBindingResource
+		verdict  bindingVerdict
+	}
+	results := make([]result, 0, len(resources))
 	for resource, keys := range resources {
+		results = append(results, result{resource: resource})
+		out := &results[len(results)-1]
 		group.Go(func() error {
-			allowed, err := a.checkRuntimeBindingResource(readCtx, address, resource, keys, input.SubjectID)
-			if err == nil && !allowed {
-				denied.Store(true)
-			}
+			verdict, err := a.checkRuntimeBindingResource(readCtx, address, resource, keys, input.SubjectID)
+			out.verdict = verdict
 			return err
 		})
 	}
 	if group.Wait() != nil || ctx.Err() != nil {
-		return false, vaultkv.ErrUnavailable
+		return false, "", vaultkv.ErrUnavailable
 	}
-	return !denied.Load(), nil
+	var denied string
+	for _, r := range results {
+		if r.verdict == bindingAllowed {
+			continue
+		}
+		if r.verdict != bindingUseDenied || denied != "" {
+			return false, "", nil
+		}
+		denied = input.denialRef(r.resource)
+	}
+	return denied == "", denied, nil
 }
 
 func (a *ProjectionAuthority) checkRuntimeBindingResource(ctx context.Context, address store.Address, resource runtimeBindingResource,
 	keys []string, subject string,
-) (bool, error) {
+) (bindingVerdict, error) {
 	source, present, err := a.readRuntimeBindingResource(ctx, address, resource, keys)
 	if err != nil || !present {
-		return false, err
+		return bindingUnconfirmed, err
 	}
 	object := "iori_" + resource.kind + ":" + resource.id
 	err = a.checkModel(ctx, Scope{
@@ -170,26 +206,26 @@ func (a *ProjectionAuthority) checkRuntimeBindingResource(ctx context.Context, a
 		AuthzObject: object, RegistrationSourceVersion: source,
 	})
 	if errors.Is(err, vaultkv.ErrPermissionDenied) {
-		return false, nil
+		return bindingUnconfirmed, nil
 	}
 	if err != nil {
-		return false, err
+		return bindingUnconfirmed, err
 	}
 	allowed, err := a.subjects.CheckSubject(ctx, subject, object, "v_use"+resource.kind)
 	if err != nil || ctx.Err() != nil {
-		return false, vaultkv.ErrUnavailable
-	}
-	if !allowed {
-		return false, nil
+		return bindingUnconfirmed, vaultkv.ErrUnavailable
 	}
 	current, present, err := a.readRuntimeBindingResource(ctx, address, resource, keys)
 	if err != nil || !present {
-		return false, err
+		return bindingUnconfirmed, err
 	}
 	if current != source {
-		return false, vaultkv.ErrUnavailable
+		return bindingUnconfirmed, vaultkv.ErrUnavailable
 	}
-	return true, nil
+	if !allowed {
+		return bindingUseDenied, nil
+	}
+	return bindingAllowed, nil
 }
 
 func (a *ProjectionAuthority) readRuntimeBindingResource(ctx context.Context, address store.Address, resource runtimeBindingResource,

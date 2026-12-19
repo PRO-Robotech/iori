@@ -6,6 +6,7 @@ package apiruntime
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 
 	"github.com/PRO-Robotech/iori/internal/service"
@@ -37,6 +38,9 @@ func (c Config) openVaultProjectionAuthority(repository *store.Store, model vaul
 		return nil, fmt.Errorf("configure Vault projection authority: %w", err)
 	}
 	handlerConfig := cfg.Handler
+	handlerConfig.ObserveUseDenial = func(ref string) {
+		slog.Warn("Kaname denied workload use", "decision_ref", ref)
+	}
 	handlerConfig.WorkloadVaultNamespace = profile.Transport.Namespace
 	if c.WorkloadEnrollment != nil {
 		for _, enrollment := range handlerConfig.WorkloadEnrollments {
