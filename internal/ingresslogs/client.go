@@ -77,7 +77,7 @@ func newClient(queryURL string, credentials *tls.Config, maxReplyBytes int64) (*
 }
 
 func (c *Client) Read(ctx context.Context, address store.Address, query Query) ([]Event, error) {
-	if !query.Valid(time.Now()) || address.AccountID == "" || address.ProjectID == "" ||
+	if !observabilityhttp.ValidReadWindow(time.Now(), query.End, query.Valid) || address.AccountID == "" || address.ProjectID == "" ||
 		address.ApplicationID == "" || address.EnvironmentID == "" {
 		return nil, ErrUnavailable
 	}

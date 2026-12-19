@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/PRO-Robotech/iori/internal/observabilityhttp"
 	"github.com/PRO-Robotech/iori/internal/store"
 )
 
@@ -41,7 +42,7 @@ func ValidateQueryForm(form url.Values, now time.Time) (store.Address, int64) {
 		}
 		expected, maxBytes = workloadExpression(address, workload, database), maxWorkloadReply
 	}
-	if !query.Valid(now) || queryForm(query, expected).Encode() != form.Encode() {
+	if !observabilityhttp.ValidReadWindow(now, query.End, query.Valid) || queryForm(query, expected).Encode() != form.Encode() {
 		return store.Address{}, 0
 	}
 	return address, maxBytes

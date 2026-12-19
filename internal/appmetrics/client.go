@@ -41,7 +41,7 @@ func New(queryRangeURL string, credentials *tls.Config) (*Client, error) {
 
 // Read performs one bounded range query and projects its single unlabeled aggregate.
 func (c *Client) Read(ctx context.Context, address store.Address, query Query) ([]Sample, error) {
-	if !query.Valid(time.Now()) {
+	if !observabilityhttp.ValidReadWindow(time.Now(), query.End, query.Valid) {
 		return nil, ErrUnavailable
 	}
 	selectExpr, ok := expression(query, address)

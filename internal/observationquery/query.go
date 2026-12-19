@@ -18,6 +18,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/ingresslogs"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/observationregistry"
+	"github.com/PRO-Robotech/iori/internal/spec"
 	"github.com/PRO-Robotech/iori/internal/store"
 )
 
@@ -106,7 +107,8 @@ func (h *queryHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	address, maxReply := backend.validate(form, time.Now())
-	if maxReply == 0 || !jwsv1.ValidEnvironmentID(address.EnvironmentID) {
+	if maxReply == 0 || !spec.ValidComponentID(address.AccountID) || !jwsv1.ValidID(address.ProjectID) ||
+		!jwsv1.ValidApplicationID(address.ApplicationID) || !jwsv1.ValidEnvironmentID(address.EnvironmentID) {
 		fail(w, http.StatusBadRequest)
 		return
 	}
@@ -121,9 +123,22 @@ func (h *queryHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusServiceUnavailable)
 		return
 	}
-	tenant, ok := registry.LookupScopedTenant(address.AccountID, address.ProjectID, address.ApplicationID)
-	if !ok {
+	tenant, ok, err := registry.LookupScopedTenant(address.AccountID, address.ProjectID, address.ApplicationID)
+	if errors.Is(err, observationregistry.ErrConflict) {
 		http.NotFound(w, r)
+		return
+	}
+	if err != nil {
+		fail(w, http.StatusServiceUnavailable)
+		return
+	}
+	if !ok {
+		w.Header().Set("Content-Type", backend.reply)
+		if logs {
+			w.WriteHeader(http.StatusOK)
+		} else {
+			_, _ = io.WriteString(w, `{"status":"success","data":{"resultType":"matrix","result":[]}}`)
+		}
 		return
 	}
 	request, err := http.NewRequestWithContext(r.Context(), http.MethodPost, backend.url, strings.NewReader(form.Encode()))

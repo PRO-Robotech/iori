@@ -252,11 +252,10 @@ func TestInvalidQueryNeverReachesBackend(t *testing.T) {
 		{"wrong project", func(_ *http.Request, form url.Values) {
 			form.Set("query", strings.Replace(form.Get("query"), address.ProjectID, otherProject, 1))
 		}, http.StatusNotFound},
-		{"unknown application", func(r *http.Request, form url.Values) {
-			const unknown = "iap-00000000000000009"
-			r.Header.Set("X-Iori-Application-Id", unknown)
-			form.Set("query", strings.Replace(form.Get("query"), address.ApplicationID, unknown, 1))
-		}, http.StatusNotFound},
+		{"invalid application", func(r *http.Request, form url.Values) {
+			r.Header.Set("X-Iori-Application-Id", "unknown")
+			form.Set("query", strings.Replace(form.Get("query"), address.ApplicationID, "unknown", 1))
+		}, http.StatusBadRequest},
 		{"unscoped environment", func(_ *http.Request, form url.Values) {
 			form.Set("query", strings.Replace(form.Get("query"), address.EnvironmentID, "unknown", 1))
 		}, http.StatusBadRequest},
@@ -299,8 +298,11 @@ func TestQueryRequiresCurrentUnambiguousRegistry(t *testing.T) {
 	snapshot.Store(ambiguous)
 	proxy := startProxy(t, func() (*observationregistry.Registry, error) {
 		raw := snapshot.Load().(string)
-		if raw == "" {
+		switch raw {
+		case "":
 			return nil, nil
+		case "uninitialized":
+			return &observationregistry.Registry{}, nil
 		}
 		return observationregistry.Decode([]byte(raw))
 	}, localBackend(t, func(w http.ResponseWriter, r *http.Request) {
@@ -314,7 +316,8 @@ func TestQueryRequiresCurrentUnambiguousRegistry(t *testing.T) {
 	}{
 		{ambiguous, http.StatusServiceUnavailable},
 		{"", http.StatusServiceUnavailable},
-		{`{"version":1,"tenants":{},"routes":{},"revoked":{}}`, http.StatusNotFound},
+		{"uninitialized", http.StatusServiceUnavailable},
+		{`{"version":1,"tenants":{},"routes":{},"revoked":{}}`, http.StatusOK},
 		{registryJSON, http.StatusOK},
 		{ambiguous, http.StatusServiceUnavailable},
 	} {
@@ -327,6 +330,116 @@ func TestQueryRequiresCurrentUnambiguousRegistry(t *testing.T) {
 		if response.StatusCode != test.status {
 			t.Fatalf("registry change returned %d, want %d", response.StatusCode, test.status)
 		}
+	}
+}
+
+func TestClientsReadEmptyBeforeEnrollmentWithoutAccessingOtherTenants(t *testing.T) {
+	material := newTLSMaterial(t)
+	backend := localBackend(t, func(w http.ResponseWriter, r *http.Request) {
+		t.Error("an unreserved scope or different Project reached the backend")
+		w.WriteHeader(http.StatusInternalServerError)
+	})
+	proxy := startProxy(t, registryReader(t), backend, material.config())
+	credentials := material.credentials(material.client)
+	metrics, err := appmetrics.New(proxy+metricsPath, credentials)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ingress, err := ingresslogs.New(proxy+logsPath, credentials)
+	if err != nil {
+		t.Fatal(err)
+	}
+	workload, err := ingresslogs.NewWorkload(proxy+logsPath, credentials)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	unreserved := address
+	unreserved.ApplicationID = "iap-00000000000000009"
+	wrongProject := address
+	wrongProject.ProjectID = otherProject
+	t.Run("metrics", func(t *testing.T) {
+		now := time.Now()
+		start := now.Unix() - 7*24*60*60 - 1
+		query := appmetrics.Query{Metric: appmetrics.RequestRate, Start: start, End: start + 60, Step: 30}
+		if query.Valid(now) {
+			t.Fatal("public metrics validation allowed a query past the strict lookback")
+		}
+		if samples, err := metrics.Read(t.Context(), unreserved, query); err != nil || samples == nil || len(samples) != 0 {
+			t.Fatalf("unreserved metrics: %v, %v", samples, err)
+		}
+		query.Start, query.End = now.Unix()-60, now.Unix()
+		if samples, err := metrics.Read(t.Context(), wrongProject, query); !errors.Is(err, appmetrics.ErrUnavailable) || samples != nil {
+			t.Fatalf("different Project read metrics: %v, %v", samples, err)
+		}
+	})
+	t.Run("ingress", func(t *testing.T) {
+		now := time.Now()
+		start := now.Unix() - 24*60*60 - 1
+		query := ingresslogs.Query{Start: start, End: start + 60, Limit: 3}
+		if query.Valid(now) {
+			t.Fatal("public logs validation allowed a query past the strict lookback")
+		}
+		if events, err := ingress.Read(t.Context(), unreserved, query); err != nil || events == nil || len(events) != 0 {
+			t.Fatalf("unreserved ingress: %v, %v", events, err)
+		}
+		query.Start, query.End = now.Unix()-60, now.Unix()
+		if events, err := ingress.Read(t.Context(), wrongProject, query); !errors.Is(err, ingresslogs.ErrUnavailable) || events != nil {
+			t.Fatalf("different Project read ingress logs: %v, %v", events, err)
+		}
+	})
+	t.Run("workload", func(t *testing.T) {
+		start := time.Now().Unix() - 24*60*60 - 1
+		query := ingresslogs.Query{Start: start, End: start + 60, Limit: 3}
+		if events, err := workload.ReadWorkload(t.Context(), unreserved, ingresslogs.ApplicationLogs, "", query); err != nil || events == nil || len(events) != 0 {
+			t.Fatalf("unreserved workload: %v, %v", events, err)
+		}
+	})
+}
+
+func TestPrivateQueryWindowOnlyAllowsHandoff(t *testing.T) {
+	now := time.Unix(1800000000, 0)
+	for _, tc := range []struct {
+		name     string
+		validate func(start, end int64) bool
+		lookback int64
+		maxRange int64
+	}{
+		{
+			name: "metrics", lookback: 7 * 24 * 60 * 60, maxRange: 24 * 60 * 60,
+			validate: func(start, end int64) bool {
+				form := url.Values{
+					"query": {`sum(rate(iori_gateway_http_requests_total{account_id="acc-00000000000000001",project_id="prj-00000000000000002",application_id="iap-00000000000000003",environment_id="ien-00000000000000004"}[5m]))`},
+					"start": {fmt.Sprint(start)}, "end": {fmt.Sprint(end)}, "step": {"60"}, "nocache": {"1"},
+				}
+				_, maxReply := appmetrics.ValidateQueryForm(form, now)
+				return maxReply != 0
+			},
+		},
+		{
+			name: "logs", lookback: 24 * 60 * 60, maxRange: 15 * 60,
+			validate: func(start, end int64) bool {
+				q := ingresslogs.Query{Start: start, End: end, Limit: 1}
+				_, maxReply := ingresslogs.ValidateQueryForm(logForm(address, q, "envoy_access", ""), now)
+				return maxReply != 0
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			atGrace := now.Unix() - tc.lookback - 2
+			if !tc.validate(atGrace, atGrace+tc.maxRange) {
+				t.Error("query at the private handoff boundary was rejected")
+			}
+			if tc.validate(atGrace-1, atGrace-1+tc.maxRange) {
+				t.Error("private handoff exceeded two seconds")
+			}
+			if tc.validate(atGrace, atGrace+tc.maxRange+1) {
+				t.Error("private handoff increased the maximum query range")
+			}
+			if tc.validate(now.Unix()-60, now.Unix()+1) || !tc.validate(now.Unix()-60, now.Unix()) {
+				t.Error("private handoff changed the strict upper time bound")
+			}
+		})
 	}
 }
 

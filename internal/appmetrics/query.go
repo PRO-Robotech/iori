@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/appmetrics/contract"
+	"github.com/PRO-Robotech/iori/internal/observabilityhttp"
 	"github.com/PRO-Robotech/iori/internal/store"
 )
 
@@ -55,7 +56,7 @@ func ValidateQueryForm(form url.Values, now time.Time) (store.Address, int64) {
 	query.End, _ = strconv.ParseInt(form.Get("end"), 10, 64)
 	query.Step, _ = strconv.ParseInt(form.Get("step"), 10, 64)
 	expected, ok := expression(query, address)
-	if !ok || !query.Valid(now) || queryForm(query, expected).Encode() != form.Encode() {
+	if !ok || !observabilityhttp.ValidReadWindow(now, query.End, query.Valid) || queryForm(query, expected).Encode() != form.Encode() {
 		return store.Address{}, 0
 	}
 	return address, maxReply

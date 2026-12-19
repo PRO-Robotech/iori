@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/PRO-Robotech/iori/internal/observabilityhttp"
 	"github.com/PRO-Robotech/iori/internal/store"
 )
 
@@ -61,7 +62,7 @@ func (source WorkloadSource) ValidDatabase(database string) bool {
 func (c *Client) ReadWorkload(ctx context.Context, address store.Address, source WorkloadSource,
 	database string, query Query,
 ) ([]WorkloadEvent, error) {
-	if !query.Valid(time.Now()) || !source.ValidDatabase(database) ||
+	if !observabilityhttp.ValidReadWindow(time.Now(), query.End, query.Valid) || !source.ValidDatabase(database) ||
 		address.AccountID == "" || address.ProjectID == "" || address.ApplicationID == "" || address.EnvironmentID == "" {
 		return nil, ErrUnavailable
 	}
