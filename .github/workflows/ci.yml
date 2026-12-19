@@ -5,7 +5,7 @@ name: CI
 on:
   pull_request:
   push:
-    branches: [main, codex/iori-dockerhub-80e00abc]
+    branches: [main, codex/iori-dockerhub-e2f162de]
 
 permissions:
   contents: read
@@ -22,7 +22,7 @@ jobs:
         shell: bash
     env:
       # A publication commit supplies the workflow. The release embeds the earlier source SHA.
-      SOURCE_REVISION: ${{ github.event_name == 'push' && github.ref == 'refs/heads/codex/iori-dockerhub-80e00abc' && '80e00abc194b397d182fbfac31adc87af7adcf99' || github.sha }}
+      SOURCE_REVISION: ${{ github.event_name == 'push' && github.ref == 'refs/heads/codex/iori-dockerhub-e2f162de' && 'e2f162de8aeced51162cab35bf9e789d05678058' || github.sha }}
       GOENV: 'off'
       GOTOOLCHAIN: local
       GOWORK: 'off'
@@ -97,17 +97,17 @@ jobs:
           if-no-files-found: error
 
   dockerhub:
-    name: Publish six verified Kind images
+    name: Publish seven verified Iori images including the launcher
     needs: verify
     if: >-
       github.repository == 'PRO-Robotech/iori' &&
       github.event_name == 'push' && !github.event.deleted &&
-      github.ref == 'refs/heads/codex/iori-dockerhub-80e00abc'
+      github.ref == 'refs/heads/codex/iori-dockerhub-e2f162de'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    concurrency: dockerhub-iori-80e00abc
+    concurrency: dockerhub-iori-e2f162de
     env:
-      SOURCE_REVISION: 80e00abc194b397d182fbfac31adc87af7adcf99
+      SOURCE_REVISION: e2f162de8aeced51162cab35bf9e789d05678058
       GOENV: 'off'
       GOTOOLCHAIN: local
       GOWORK: 'off'
@@ -138,7 +138,7 @@ jobs:
           VERIFIED_SHA256: ${{ needs.verify.outputs.archive_sha256 }}
         run: |
           set -euo pipefail
-          test "$VERIFIED_SHA256" = a61a979b378f29d41173e61bca7d00f7089f64ccc498e48ffa6f0e78e04b141c
+          test "$VERIFIED_SHA256" = 039d166316307c8b7703daec97e15313a74412680ed89dd534bea653eb686795
           test "$(git rev-parse HEAD)" = "$SOURCE_REVISION"
           epoch=$(git show -s --format=%ct "$SOURCE_REVISION")
           bundle="$RUNNER_TEMP/components"
@@ -147,7 +147,7 @@ jobs:
           checksum=$(tar --sort=name --mtime="@$epoch" --owner=0 --group=0 --numeric-owner -C "$bundle" -cf - . |
             gzip -n | sha256sum)
           test "${checksum%% *}" = "$VERIFIED_SHA256"
-      - name: Test the publisher offline and check all six pinned layouts
+      - name: Test the publisher offline and check all seven pinned layouts
         run: |
           python3 -IB .github/scripts/test-publish-dockerhub.py "$RUNNER_TEMP/components/oci"
           python3 -IB .github/scripts/publish-dockerhub.py "$RUNNER_TEMP/components/oci"
@@ -188,6 +188,6 @@ jobs:
           done < "$RUNNER_TEMP/images.txt"
           python3 -IB .github/scripts/publish-dockerhub.py "$scratch/oci" | diff -u "$RUNNER_TEMP/images.txt" -
           {
-            echo '### Docker Hub · Iori 80e00abc · linux/amd64'
+            echo '### Docker Hub · Iori e2f162de · linux/amd64'
             sed 's/^/- /' "$RUNNER_TEMP/images.txt"
           } >> "$GITHUB_STEP_SUMMARY"
