@@ -2723,6 +2723,7 @@ class AccountReplayTest(unittest.TestCase):
         first, second = Mock(), Mock()
         first_browser, second_browser = Mock(), Mock()
         self.runner.open_console = Mock(side_effect=[nullcontext(first), nullcontext(second)])
+        self.runner.verify_team_access = Mock()
         self.runner.ensure_sign_in = Mock()
         self.runner.verify_replay_ready = Mock()
         self.runner.verify_audit = Mock()
@@ -2735,6 +2736,11 @@ class AccountReplayTest(unittest.TestCase):
         self.assertEqual(browser.call_args_list, [call(*self.settings), call(*self.settings)])
         sessions = [call(self.attach, first_browser), call(self.attach, second_browser)]
         self.assertEqual(self.runner.deploy_as_fresh_user.call_args_list, sessions)
+        self.runner.verify_team_access.assert_called_once_with(
+            self.attach, first_browser, second_browser,
+            acceptance.ReplayDeployment(self.address, "1", "first-user"),
+            acceptance.ReplayDeployment(self.other_address, "1", "second-user"),
+        )
         self.assertEqual(self.runner.open_console.call_args_list, sessions)
         self.assertEqual(self.runner.verify_audit.call_args_list,
                          [call(first, self.address, "1"), call(second, self.other_address, "1")])
@@ -2762,6 +2768,221 @@ class AccountReplayTest(unittest.TestCase):
                 with patch.object(acceptance, "Browser"), self.assertRaisesRegex(acceptance.AcceptanceFailure, error):
                     self.runner.account_replay(self.attach, self.settings)
         self.runner.open_console.assert_not_called()
+
+
+class TeamAccessTest(unittest.TestCase):
+    attach = AccountReplayTest.attach
+    account = "acc" + "3" * 17
+    sibling = "prj" + "3" * 17
+    project = "prj" + "4" * 17
+    user = "usr" + "2" * 17
+    binding = "acb" + "4" * 17
+    operation = "iop" + "4" * 17
+    name = "iori-accept-team-" + "5" * 16
+    email = "iori-" + "a" * 32 + "@kaname-helm.test"
+    hidden = acceptance.TEAM_PROJECT_HIDDEN + b"\n"
+    denied = acceptance.TEAM_APP_DENIED + b"\n" + AdminStreamTest.request_id
+    get_project = ("get", "project", project, "-o", "json")
+    get_sibling = ("get", "project", sibling, "-o", "json")
+    get_catalog = ("get", "projects", "--account", account, "-o", "json")
+    get_apps = ("get", "apps", "--project", project, "--page-size", "1", "-o", "json")
+    get_grant = ("get", "grant/" + binding, "--project", project, "-o", "json")
+    create_grant = ("grant", "create", "--account", account, "--project", project, "--user", user,
+                    "--role", "iam.project.view", "--intent-file", "team-view.intent.json", "-o", "json")
+    revoke_grant = ("grant", "revoke", binding, "--project", project, "--confirm", binding,
+                    "--intent-file", "team-revoke.intent.json", "-o", "json")
+
+    def setUp(self):
+        self.runner = acceptance.Acceptance()
+        self.runner.ensure_sign_in = Mock()
+        self.owner = SimpleNamespace()
+        self.recipient = SimpleNamespace(verified_email=self.email)
+        self.first = acceptance.ReplayDeployment(AccountReplayTest.address, "1", "usr" + "1" * 17)
+        self.second = acceptance.ReplayDeployment(AccountReplayTest.other_address, "1", self.user)
+        self.team = {"accountId": self.account, "name": self.name}
+        self.shared = {"accountId": self.account, "accountName": self.name, "projectId": self.project,
+                       "name": "shared"}
+        self.active = {"bindingId": self.binding, "projectId": self.project, "roleId": "rol7ad445624b1d0e9a1",
+                       "subjectType": "user", "subjectId": self.user, "targetType": "resources",
+                       "targets": [{"type": "iam.project", "id": self.project}], "status": "ACTIVE"}
+        self.revoked = {**self.active, "status": "REVOKED"}
+        self.member = {"accountId": self.account, "userId": self.user, "membershipId": "mbr-" + "6" * 17,
+                       "state": "ACTIVE"}
+
+    @staticmethod
+    def frame(data):
+        return json.dumps(data, separators=(",", ":")).encode() + b"\n"
+
+    def receipt(self, data, **metadata):
+        return self.frame({**metadata, "operationId": self.operation, "status": "succeeded", "result": data})
+
+    def console(self, *replies):
+        console = object.__new__(acceptance.AdminStream)
+        console.reply_body = Mock(side_effect=[value if isinstance(value, bytes) else self.frame(value)
+                                               for value in replies])
+        console.command = Mock()
+        console.expect = Mock()
+        console.send = Mock()
+        return console
+
+    @staticmethod
+    def commands(console):
+        return [entry.args for entry in console.command.call_args_list]
+
+    def setup_journey(self, *, invite=None, apps_denial=None):
+        created = {**self.shared, "accountName": ""}
+        project_frame = (b"Iori project creation intent team-project.intent.json\n"
+                         b"Check the accepted Kaname operation with iori project status --operation "
+                         + self.operation.encode() + b"\n"
+                         + self.receipt(created, accountId=self.account, projectId=self.project, name="shared"))
+        setup = self.console(self.receipt({"accountId": self.account, "defaultProjectId": self.sibling}, name=self.name),
+                             self.team, project_frame, self.shared,
+                             {**self.shared, "projectId": self.sibling, "name": "default"}, b"",
+                             invite if invite is not None else self.receipt(self.member, accountId=self.account))
+        baseline = self.console(self.team, self.hidden, self.hidden, {"projects": []})
+        grant = self.console({"operationId": self.operation, "grant": self.active})
+        active = self.console(self.hidden, self.shared, self.hidden, {"projects": [self.shared]},
+                              apps_denial if apps_denial is not None else self.denied, self.shared)
+        revoke = self.console(self.active, {"operationId": self.operation, "grant": self.revoked},
+                              self.active, self.revoked)
+        after = self.console(self.shared, self.hidden, self.hidden, {"projects": []}, self.team)
+        sessions = (setup, baseline, grant, active, revoke, after)
+        self.runner.open_console = Mock(side_effect=[nullcontext(console) for console in sessions])
+        return sessions
+
+    def run_journey(self):
+        with patch.object(acceptance.secrets, "token_hex", return_value="5" * 16), \
+                patch.object(acceptance.time, "sleep"), redirect_stdout(io.StringIO()) as progress:
+            self.runner.verify_team_access(self.attach, self.owner, self.recipient, self.first, self.second)
+        self.assertNotIn(self.email, progress.getvalue())
+
+    def test_exact_team_journey_and_private_address_input(self):
+        setup, baseline, grant, active, revoke, after = self.setup_journey()
+        self.run_journey()
+        self.assertEqual(self.runner.open_console.call_args_list, [
+            call(self.attach, browser, portals=acceptance.PORTALS[:2])
+            for browser in (self.owner, self.recipient, self.owner, self.recipient, self.owner, self.recipient)
+        ])
+        self.assertEqual(self.commands(setup), [
+            ("account", "create", "--name", self.name, "--intent-file", "team-account.intent.json", "-o", "json"),
+            ("get", "account", self.account, "-o", "json"),
+            ("project", "create", "--account", self.account, "--name", "shared",
+             "--intent-file", "team-project.intent.json", "-o", "json"),
+            self.get_project, self.get_sibling, ("put", "team-invite-address"),
+            ("member", "invite", "--account", self.account, "--email-file", "team-invite-address",
+             "--intent-file", "team-invite.intent.json", "-o", "json"),
+        ])
+        setup.send.assert_called_once_with(self.email + "\n.")
+        self.assertNotIn(self.email, repr(setup.command.call_args_list))
+        self.assertEqual(self.commands(baseline), [("get", "account", self.account, "-o", "json"),
+                                                   self.get_project, self.get_sibling, self.get_catalog])
+        self.assertEqual(self.commands(grant), [self.create_grant])
+        self.assertEqual(self.commands(active), [self.get_project, self.get_project, self.get_sibling,
+                                                self.get_catalog, self.get_apps, self.get_project])
+        self.assertEqual(self.commands(revoke), [self.get_grant, self.revoke_grant, self.get_grant, self.get_grant])
+        self.assertEqual(self.commands(after), [self.get_project, self.get_project, self.get_sibling,
+                                               self.get_catalog, ("get", "account", self.account, "-o", "json")])
+
+    def test_revoke_still_confirms_the_binding_when_grantee_has_extra_access(self):
+        _, _, _, active, revoke, after = self.setup_journey(apps_denial={"applications": []})
+        with self.assertRaisesRegex(acceptance.AcceptanceFailure, "project viewer could list applications"):
+            self.run_journey()
+        self.assertEqual(self.commands(active)[-1], self.get_apps)
+        self.assertEqual(self.commands(revoke), [self.get_grant, self.revoke_grant, self.get_grant, self.get_grant])
+        after.command.assert_not_called()
+        self.assertEqual(self.runner.stage, "confirm the recipient's viewer grant cannot list applications")
+
+    def test_invitation_must_confirm_existing_active_user_before_any_grant(self):
+        for result in ({**self.member, "state": "PENDING"}, {**self.member, "userId": "usr" + "9" * 17},
+                       {**self.member, "email": self.email}):
+            with self.subTest(result=set(result)):
+                setup, _, grant, *_ = self.setup_journey(invite=self.receipt(result, accountId=self.account))
+                with self.assertRaisesRegex(acceptance.AcceptanceFailure, "exact active membership") as error:
+                    self.run_journey()
+                grant.command.assert_not_called()
+                self.assertNotIn(self.email, str(error.exception))
+                self.assertEqual(self.runner.open_console.call_count, 1)
+                self.assertEqual(self.commands(setup)[-1][:2], ("member", "invite"))
+
+    def test_invite_timeout_recovers_only_by_its_original_operation(self):
+        console = self.console(b"Check the original operation with iori member status --operation "
+                               + self.operation.encode() + b" --profile default\ncontext deadline exceeded\n",
+                               {"operationId": self.operation, "accountId": self.account, "status": "pending"},
+                               self.receipt(self.member, accountId=self.account))
+        args = ("invite", "--account", self.account, "--email-file", "team-invite-address")
+        with patch.object(acceptance.time, "sleep"):
+            result = self.runner.team_operation(console, "member", args, {"accountId": self.account})
+        self.assertEqual(result, self.member)
+        status = ("member", "status", "--operation", self.operation, "-o", "json")
+        self.assertEqual(self.commands(console), [("member", *args, "-o", "json"), status, status])
+
+    def test_ambiguous_or_foreign_operation_receipts_never_trigger_new_writes(self):
+        notice = (b"Check the original operation with iori member status --operation "
+                  + self.operation.encode() + b" --profile default\n")
+        for body in (b"The outcome is unknown. This intent will not submit the request again.\n",
+                     notice.replace(b"member status", b"account status") + b"context deadline exceeded\n",
+                     notice + b"Kaname denied the request\n",
+                     notice + b"context deadline exceeded\n" + self.email.encode() + b"\n"):
+            with self.subTest():
+                console = self.console(body)
+                with self.assertRaises(acceptance.AcceptanceFailure) as error:
+                    self.runner.team_operation(console, "member", ("invite",), {"accountId": self.account})
+                self.assertNotIn(self.email, str(error.exception))
+                self.assertEqual(self.commands(console), [("member", "invite", "-o", "json")])
+
+    def test_grant_and_revoke_recovery_only_read_the_exact_verified_binding(self):
+        notice = (f"Kaname operation {self.operation}. Check iori get grant/{self.binding}"
+                  f" --project {self.project} --profile default\n").encode()
+        for command, initial, expected, binding in (
+            (self.create_grant, acceptance.TEAM_GRANT_HIDDEN + b"\n", self.active, None),
+            (self.revoke_grant, self.active, self.revoked, self.binding),
+        ):
+            with self.subTest(command=command[1]):
+                console = self.console(notice + b"Iori request transport is unavailable\n", initial, expected)
+                with patch.object(acceptance.time, "sleep"):
+                    self.assertEqual(self.runner.team_grant_change(console, command[1:-2], self.project,
+                                                                   self.user, binding=binding), expected)
+                self.assertEqual(self.commands(console), [command, self.get_grant, self.get_grant])
+
+    def test_wrong_grant_target_or_recovery_scope_does_not_identify_a_binding_to_revoke(self):
+        foreign = "prj" + "9" * 17
+        for response in (
+            {"operationId": self.operation, "grant": {**self.active, "targets": [{"type": "iam.project", "id": foreign}]}},
+            (f"Kaname operation {self.operation}. Check iori get grant/{self.binding} --project {foreign}"
+             " --profile default\nIori request transport is unavailable\n").encode(),
+        ):
+            with self.subTest():
+                console = self.console(response)
+                with self.assertRaises(acceptance.AcceptanceFailure):
+                    self.runner.team_grant_change(console, self.create_grant[1:-2], self.project, self.user)
+                self.assertEqual(self.commands(console), [self.create_grant])
+
+    def test_recipient_access_requires_exact_denial_and_exact_project_scope(self):
+        for reply in (acceptance.TARGET_NOT_FOUND + b"\n", self.denied + b"unexpected\n",
+                      b"Iori request failed (HTTP 503, DEPENDENCY_UNAVAILABLE)\n"):
+            with self.subTest():
+                console = self.console(reply)
+                with self.assertRaises(acceptance.AcceptanceFailure):
+                    self.runner.team_read(console, self.get_apps[:-2], missing=acceptance.TEAM_APP_DENIED)
+                self.assertEqual(self.commands(console), [self.get_apps])
+        console = self.console(self.shared, {**self.shared, "projectId": self.sibling})
+        with redirect_stdout(io.StringIO()), self.assertRaisesRegex(acceptance.AcceptanceFailure, "neighboring"):
+            self.runner.verify_team_projects(console, self.account, self.shared, self.sibling,
+                                             visible=True, converging=True)
+        self.assertEqual(self.commands(console), [self.get_project, self.get_sibling])
+
+    def test_recovery_is_bounded_and_rejects_unrelated_results(self):
+        console = self.console(self.hidden, self.hidden)
+        with patch.object(acceptance.time, "monotonic", side_effect=(0, 0, 0, 100)), \
+                self.assertRaisesRegex(acceptance.AcceptanceFailure, "did not converge"):
+            self.runner.wait_team_read(console, self.get_project[:-2], self.shared, None,
+                                       acceptance.TEAM_PROJECT_HIDDEN)
+        self.assertEqual(self.commands(console), [self.get_project])
+        console = self.console({**self.shared, "accountId": "acc" + "9" * 17})
+        with self.assertRaisesRegex(acceptance.AcceptanceFailure, "unexpected state"):
+            self.runner.wait_team_read(console, self.get_project[:-2], self.shared, None,
+                                       acceptance.TEAM_PROJECT_HIDDEN)
+        self.assertEqual(self.commands(console), [self.get_project])
 
 
 class AssignmentTest(unittest.TestCase):

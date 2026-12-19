@@ -110,6 +110,24 @@ WORKER_PROJECT_NAME = "iori-worker-smoke"
 WORKER_PROJECT_INTENT = "worker-project.intent.json"
 PROJECT_STATUS_NOTICE = re.compile(rb"Check the accepted Kaname operation with iori project status --operation "
                                    rb"(iop[0-9a-hjkmnp-tv-z]{17})")
+TEAM_PROJECT_NAME = "shared"
+TEAM_PROJECT_INTENT = "team-project.intent.json"
+TEAM_VIEWER_ROLE = "rol7ad445624b1d0e9a1"
+TEAM_READ_BUDGET = 45
+TEAM_OPERATION_ID = r"iop[0-9a-hjkmnp-tv-z]{17}"
+TEAM_ACCOUNT_HIDDEN = b"Account not found in your catalog. Use iori get accounts."
+TEAM_PROJECT_HIDDEN = b"Project not found in your catalog. Use iori get projects."
+TEAM_APP_DENIED = b"Iori request failed (HTTP 403, FORBIDDEN_ACTION)"
+TEAM_GRANT_HIDDEN = b"Kaname denied the request"
+TEAM_RECOVERABLE_READ = {b"context deadline exceeded", b"Iori request transport is unavailable"}
+TEAM_OPERATION_NOTICE = re.compile(
+    rb"Check the original operation with iori (account|member) status --operation ("
+    + TEAM_OPERATION_ID.encode() + rb") --profile default"
+)
+TEAM_GRANT_NOTICE = re.compile(
+    rb"Kaname operation (" + TEAM_OPERATION_ID.encode() + rb")\. Check iori get grant/(acb[0-9a-hjkmnp-tv-z]{17})"
+    rb" --project (prj[0-9a-hjkmnp-tv-z]{17}) --profile default"
+)
 WORKLOAD_GRANT_FAILURE = re.compile(
     rb"(materialization_pending|workload_grant_activation_timeout|workload_grant_operation_timeout|"
     rb"workload_grant_read_failed) [^\r\n]+"
@@ -660,6 +678,17 @@ def console_json_object(raw):
     return receipt
 
 
+def team_reply_lines(body):
+    require(body.endswith(b"\n") and b"\r" not in body, "incomplete team console response")
+    return body[:-1].split(b"\n")
+
+
+def team_json(lines):
+    require(len(lines) == 1 and lines[0].startswith(b"{") and lines[0].endswith(b"}"),
+            "expected one exact team console receipt")
+    return console_json_object(lines[0])
+
+
 def confirmed_worker_project(receipt, account, default_id):
     operation, project = receipt.get("operationId"), receipt.get("projectId")
     require(catalog_id(operation, r"iop[0-9a-hjkmnp-tv-z]{17}")
@@ -811,10 +840,10 @@ class AdminStream:
             operations.add(operation)
         return receipt
 
-    def project_create_reply(self, timeout=75):
+    def project_create_reply(self, timeout=75, *, intent=WORKER_PROJECT_INTENT):
         lines = self.reply_body(timeout).split(b"\n")
         require(len(lines) == 4 and lines[3] == b"" and
-                lines[0] == b"Iori project creation intent " + WORKER_PROJECT_INTENT.encode(),
+                lines[0] == b"Iori project creation intent " + intent.encode(),
                 "project creation did not return the expected intent and receipt")
         notice = PROJECT_STATUS_NOTICE.fullmatch(lines[1])
         require(notice is not None and lines[2].startswith(b"{") and lines[2].endswith(b"}"),
@@ -883,6 +912,14 @@ class AdminStream:
         self.send(json.dumps(document, separators=(",", ":")) + "\n.")
         self.expect(CONSOLE_PROMPT)
 
+    def put_invitee(self, email):
+        require(isinstance(email, str) and re.fullmatch(r"iori-[0-9a-f]{32}@kaname-helm\.test", email),
+                "invalid verified mailbox address")
+        self.command("put", "team-invite-address")
+        self.expect(PUT_PROMPT)
+        self.send(email + "\n.")
+        require(self.reply_body(timeout=15) == b"", "private invitee file was not written")
+
     def wait(self):
         require(self.process.wait(timeout=10) == 0, "CLI returned a failing exit status")
 
@@ -896,6 +933,7 @@ class Browser:
         self.routes = {origin: (iori_port, roots) for _, origin in PORTALS}
         self.routes[KANAME] = (kaname_port, roots)
         self.routes[CALLBACK_ORIGIN] = (CALLBACK_PORT, None)
+        self.verified_email = None
         self.cookies = http.cookiejar.CookieJar()
 
     def request(self, target, data=None, *, origin=None, form=False, timeout=20):
@@ -2494,16 +2532,17 @@ class Acceptance:
         browser.login(email, password)
         self.phase("enroll and verify the Kaname second factor at ACR 2")
         browser.enroll_second_factor()
+        browser.verified_email = email
 
     @contextmanager
-    def open_console(self, attach, browser):
+    def open_console(self, attach, browser, *, portals=PORTALS):
         self.browser = browser
         self.login_expiries.clear()
         self.phase("open the private admin console")
         with running((*attach, "console")) as process:
             console = AdminStream(process)
             console.expect(CONSOLE_PROMPT)
-            for name, origin in PORTALS:
+            for name, origin in portals:
                 self.phase("approve OAuth and PKCE sign-in for the " + name + " portal")
                 self.sign_in(console, name, origin)
             yield console
@@ -2805,6 +2844,192 @@ class Acceptance:
                 self.verify_replay_ready(console, owner.address, owner.revision, "read own status after both denials")
         self.phase("verified two ready private web deployments, identical resumes, separate already-current operations "
                    "and four cross-account denials")
+        self.verify_team_access(attach, first_browser, second_browser, first, second)
+
+    def team_read(self, console, args, *, missing=None, deadline=None):
+        if deadline is None:
+            deadline = time.monotonic() + TEAM_READ_BUDGET
+        message = "timed out reading the exact team resource"
+        self.ensure_sign_in(console, PORTALS[:2], deadline=deadline)
+        console.command(*args, "-o", "json", timeout=min(15, seconds_left(deadline, message)))
+        lines = team_reply_lines(console.reply_body(timeout=seconds_left(deadline, message)))
+        if missing is not None and lines[0] == missing:
+            require(len(lines) == 1 or (missing == TEAM_APP_DENIED and len(lines) == 2
+                                       and REQUEST_ID_NOTICE.fullmatch(lines[1])),
+                    "unexpected output alongside a team access denial")
+            return None
+        return team_json(lines)
+
+    def wait_team_read(self, console, args, expected, stale, missing):
+        deadline = time.monotonic() + TEAM_READ_BUDGET
+        while True:
+            actual = self.team_read(console, args, missing=missing, deadline=deadline)
+            if actual == expected:
+                return
+            require(actual == stale, "team resource returned unexpected state")
+            time.sleep(min(1, seconds_left(deadline, "team resource visibility did not converge")))
+
+    def team_operation(self, console, kind, args, identity):
+        self.ensure_sign_in(console, PORTALS[:2])
+        console.command(kind, *args, "-o", "json")
+        lines = team_reply_lines(console.reply_body(timeout=75))
+        if len(lines) == 1:
+            receipt = team_json(lines)
+        else:
+            notice = TEAM_OPERATION_NOTICE.fullmatch(lines[0])
+            require(len(lines) == 2 and notice is not None and notice[1].decode("ascii") == kind
+                    and lines[1] in TEAM_RECOVERABLE_READ, "team operation did not return a trusted recovery reference")
+            operation = notice[2].decode("ascii")
+            deadline = time.monotonic() + TEAM_READ_BUDGET
+            while True:
+                receipt = self.team_read(console, (kind, "status", "--operation", operation), deadline=deadline)
+                require(receipt.get("operationId") == operation, "team operation recovery changed the operation ID")
+                if receipt.get("status") != "pending":
+                    break
+                require(receipt == {**identity, "operationId": operation, "status": "pending"},
+                        "pending team operation did not match the request")
+                time.sleep(min(1, seconds_left(deadline, "team operation did not complete")))
+        op, result = receipt.get("operationId"), receipt.get("result")
+        require(catalog_id(op, TEAM_OPERATION_ID) and isinstance(result, dict)
+                and receipt == {**identity, "operationId": op, "status": "succeeded", "result": result},
+                "team operation did not confirm the request")
+        return result
+
+    def team_grant_change(self, console, args, project, user, *, binding=None):
+        revoking = binding is not None
+        self.ensure_sign_in(console, PORTALS[:2])
+        console.command("grant", *args, "-o", "json")
+        lines = team_reply_lines(console.reply_body(timeout=75))
+        if len(lines) == 1:
+            receipt = team_json(lines)
+            operation, details = receipt.get("operationId"), receipt.get("grant")
+            require(catalog_id(operation, TEAM_OPERATION_ID) and isinstance(details, dict)
+                    and set(receipt) == {"operationId", "grant"}, "invalid team grant mutation receipt")
+            observed_binding = details.get("bindingId")
+        else:
+            notice = TEAM_GRANT_NOTICE.fullmatch(lines[0])
+            recoverable = TEAM_RECOVERABLE_READ if revoking else TEAM_RECOVERABLE_READ | {TEAM_GRANT_HIDDEN}
+            require(len(lines) == 2 and notice is not None and notice[3].decode("ascii") == project
+                    and lines[1] in recoverable, "team grant did not return a trusted recovery reference")
+            details = None
+            observed_binding = notice[2].decode("ascii")
+        require(catalog_id(observed_binding, r"acb[0-9a-hjkmnp-tv-z]{17}")
+                and (not revoking or observed_binding == binding), "invalid team grant binding ID")
+        active = {"bindingId": observed_binding, "projectId": project, "roleId": TEAM_VIEWER_ROLE,
+                  "subjectType": "user", "subjectId": user, "targetType": "resources",
+                  "targets": [{"type": "iam.project", "id": project}], "status": "ACTIVE"}
+        expected = {**active, "status": "REVOKED"} if revoking else active
+        if details is None:
+            self.wait_team_read(console, ("get", "grant/" + observed_binding, "--project", project),
+                                expected, active if revoking else None, TEAM_GRANT_HIDDEN if not revoking else None)
+        else:
+            require(details == expected, "team grant receipt did not match the exact subject, target and state")
+        return expected
+
+    def verify_team_projects(self, console, account, shared, sibling, *, visible, converging):
+        self.phase("confirm the recipient's team project visibility")
+        target = ("get", "project", shared["projectId"])
+        expected = shared if visible else None
+        if converging:
+            self.wait_team_read(console, target, expected, None if visible else shared, TEAM_PROJECT_HIDDEN)
+        else:
+            require(self.team_read(console, target, missing=TEAM_PROJECT_HIDDEN) == expected,
+                    "team membership exposed the project before the explicit grant")
+        require(self.team_read(console, ("get", "project", sibling), missing=TEAM_PROJECT_HIDDEN) is None,
+                "recipient gained access to the neighboring project")
+        catalog = self.team_read(console, ("get", "projects", "--account", account))
+        require(catalog == {"projects": [shared] if visible else []},
+                "recipient team catalog did not match the exact intended projects")
+
+    def verify_team_access(self, attach, owner_browser, recipient_browser, first, second):
+        require(catalog_id(first.principal, r"usr[0-9a-hjkmnp-tv-z]{17}")
+                and catalog_id(second.principal, r"usr[0-9a-hjkmnp-tv-z]{17}"), "invalid team fixture subjects")
+        portals = PORTALS[:2]
+        name = "iori-accept-team-" + secrets.token_hex(8)
+        with self.open_console(attach, owner_browser, portals=portals) as console:
+            self.phase("create a separate team account as the first user")
+            result = self.team_operation(console, "account", ("create", "--name", name,
+                                         "--intent-file", "team-account.intent.json"), {"name": name})
+            account, sibling = result.get("accountId"), result.get("defaultProjectId")
+            require(set(result) == {"accountId", "defaultProjectId"}
+                    and catalog_id(account, r"acc[0-9a-hjkmnp-tv-z]{17}") and catalog_id(sibling, r"prj[0-9a-hjkmnp-tv-z]{17}")
+                    and account not in (first.address["accountId"], second.address["accountId"])
+                    and sibling not in (first.address["projectId"], second.address["projectId"]),
+                    "team account receipt did not confirm a new account and default project")
+            team = {"accountId": account, "name": name}
+            self.wait_team_read(console, ("get", "account", account), team, None, TEAM_ACCOUNT_HIDDEN)
+
+            self.phase("create a second project in the team account")
+            self.ensure_sign_in(console, portals)
+            console.command("project", "create", "--account", account, "--name", TEAM_PROJECT_NAME,
+                            "--intent-file", TEAM_PROJECT_INTENT, "-o", "json")
+            created = console.project_create_reply(intent=TEAM_PROJECT_INTENT)
+            project, operation = created.get("projectId"), created.get("operationId")
+            project_identity = {"accountId": account, "projectId": project, "name": TEAM_PROJECT_NAME}
+            require(catalog_id(project, r"prj[0-9a-hjkmnp-tv-z]{17}")
+                    and project not in (sibling, first.address["projectId"], second.address["projectId"])
+                    and catalog_id(operation, TEAM_OPERATION_ID)
+                    and created == {**project_identity, "operationId": operation, "status": "succeeded",
+                                    "result": {**project_identity, "accountName": ""}},
+                    "team project receipt did not confirm a new project in the team account")
+            shared = {**project_identity, "accountName": name}
+            self.wait_team_read(console, ("get", "project", project), shared, None, TEAM_PROJECT_HIDDEN)
+            self.wait_team_read(console, ("get", "project", sibling),
+                                {**shared, "projectId": sibling, "name": "default"}, None, TEAM_PROJECT_HIDDEN)
+
+            self.phase("invite the already verified second user through a private input file")
+            console.put_invitee(recipient_browser.verified_email)
+            member = self.team_operation(console, "member", ("invite", "--account", account, "--email-file",
+                                         "team-invite-address", "--intent-file", "team-invite.intent.json"),
+                                         {"accountId": account})
+            membership = member.get("membershipId")
+            require(catalog_id(membership, r"mbr-[0-9a-hjkmnp-tv-z]{17}")
+                    and member == {"membershipId": membership, "accountId": account, "userId": second.principal,
+                                   "state": "ACTIVE"}, "existing recipient did not receive the exact active membership")
+
+        with self.open_console(attach, recipient_browser, portals=portals) as console:
+            self.phase("confirm the second user can see the team account before project access")
+            self.wait_team_read(console, ("get", "account", account), team, None, TEAM_ACCOUNT_HIDDEN)
+            self.verify_team_projects(console, account, shared, sibling, visible=False, converging=False)
+
+        grant, failure_stage = None, None
+        try:
+            with self.open_console(attach, owner_browser, portals=portals) as console:
+                self.phase("grant the second user one project viewer binding")
+                grant = self.team_grant_change(console, ("create", "--account", account, "--project", project,
+                                               "--user", second.principal, "--role", "iam.project.view",
+                                               "--intent-file", "team-view.intent.json"), project, second.principal)
+            with self.open_console(attach, recipient_browser, portals=portals) as console:
+                self.verify_team_projects(console, account, shared, sibling, visible=True, converging=True)
+                self.phase("confirm the recipient's viewer grant cannot list applications")
+                require(self.team_read(console, ("get", "apps", "--project", project, "--page-size", "1"),
+                                       missing=TEAM_APP_DENIED) is None,
+                        "a project viewer could list applications")
+                require(self.team_read(console, ("get", "project", project)) == shared,
+                        "application listing denial changed the recipient's project visibility")
+        except BaseException:
+            failure_stage = self.stage
+            raise
+        finally:
+            if grant is not None:
+                with self.open_console(attach, owner_browser, portals=portals) as console:
+                    self.phase("read and revoke only the confirmed project viewer binding")
+                    binding = grant["bindingId"]
+                    read = ("get", "grant/" + binding, "--project", project)
+                    self.wait_team_read(console, read, grant, None, TEAM_GRANT_HIDDEN)
+                    revoked = self.team_grant_change(console, ("revoke", binding, "--project", project,
+                                                     "--confirm", binding, "--intent-file", "team-revoke.intent.json"),
+                                                     project, second.principal, binding=binding)
+                    self.wait_team_read(console, read, revoked, grant, None)
+                if failure_stage is not None:
+                    self.stage = failure_stage
+
+        with self.open_console(attach, recipient_browser, portals=portals) as console:
+            self.verify_team_projects(console, account, shared, sibling, visible=False, converging=True)
+            self.phase("confirm project revocation preserved team account membership")
+            require(self.team_read(console, ("get", "account", account)) == team,
+                    "team account membership changed after project grant revocation")
+        self.phase("verified project-only team access, denied application listing and confirmed revocation")
 
     def replay_history(self, console, env):
         page = self.command(console, "read the complete declaration history", "spec", "history", "--env", env,
