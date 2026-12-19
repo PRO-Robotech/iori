@@ -138,6 +138,33 @@ REGISTRATION_NOTICE = re.compile(
     rb"Iori registration stage=(application|environment|workload) phase=(register|confirm|federate|enroll)-(transport|body|response|journal) "
     rb"http=(0|[1-5][0-9]{2}) retry=(true|false)"
 )
+WORKLOAD_FEDERATION_FAILURES = {
+    b"Iori mutation outcome is unknown": "mutation outcome unknown",
+    b"Iori request transport is unavailable": "request transport unavailable",
+    b"Iori request canceled": "request canceled",
+    b"Iori TLS certificate verification failed": "TLS certificate verification failed",
+    b"context canceled": "request canceled",
+    b"context deadline exceeded": "request deadline exceeded",
+    b"Kaname registration credential verification failed": "Kaname registration credential could not be verified",
+    b"Kaname registration client changed": "Kaname registration client changed",
+    b"Kaname rejected the request": "Kaname rejected the request",
+    b"Kaname rejected the credential": "Kaname authentication rejected",
+    b"Kaname denied the request": "Kaname permission denied",
+    b"Kaname resource was not found": "Kaname resource not found",
+    b"Kaname reported a conflict": "Kaname resource conflict",
+    b"Kaname limited the request": "Kaname rate limit reached",
+    b"Kaname request failed": "Kaname request failed",
+    b"invalid Kaname response": "invalid Kaname response",
+    b"Kaname workload service account did not verify": "Kaname workload service account could not be verified",
+    b"Kaname service account operation does not match the workload registration":
+        "Kaname service account operation could not be verified",
+    b"Kaname workload federation operation did not verify": "Kaname federation operation could not be verified",
+    b"Kaname workload federation receipt did not verify": "Kaname federation receipt could not be verified",
+}
+WORKLOAD_FEDERATION_OPERATION_FAILURE = re.compile(
+    rb"(?:Kaname rejected the workload (service account) operation|Kaname workload federation operation failed) "
+    rb"\(gRPC code ([0-9]|1[0-6])\)"
+)
 ASSIGNMENT_INTENT = "assignment.intent.json"
 DEPLOY_INTENT = "deploy.intent.json"
 REPLACE_RECEIPT = "type.googleapis.com/kacho.cloud.iori.v1.ReplaceSpecReceipt"
@@ -475,6 +502,14 @@ def check_registration_failure(lines, intent):
         if action == b"register" and status == b"500":
             raise ChildRegistrationServerError(message)
         raise ConfirmationUnavailable(message)
+    if stage == b"workload" and action == b"federate":
+        diagnosis = WORKLOAD_FEDERATION_FAILURES.get(lines[1])
+        operation_failure = WORKLOAD_FEDERATION_OPERATION_FAILURE.fullmatch(lines[1])
+        if operation_failure:
+            operation = "service account" if operation_failure[1] else "federation"
+            diagnosis = f"Kaname {operation} operation failed (gRPC code {int(operation_failure[2])})"
+        if diagnosis:
+            message += f". {diagnosis}"
     raise AcceptanceFailure(message)
 
 

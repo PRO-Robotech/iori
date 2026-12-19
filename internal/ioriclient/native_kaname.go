@@ -54,7 +54,7 @@ func nativeKanameRequestJSON(ctx context.Context, endpoint url.URL, transport *h
 	mutation := method != http.MethodGet
 	response, err := transport.RoundTrip(req)
 	if err != nil {
-		return nil, ResponseMeta{}, transportError(err, mutation)
+		return nil, ResponseMeta{Failure: ResponseTransportFailure}, transportError(err, mutation)
 	}
 	defer response.Body.Close()
 	meta := responseMetadata(response.Header, response.StatusCode)
@@ -68,6 +68,7 @@ func nativeKanameRequestJSON(ctx context.Context, endpoint url.URL, transport *h
 	raw, err := io.ReadAll(io.LimitReader(response.Body, int64(limit)+1))
 	if err != nil {
 		clear(raw)
+		meta.Failure = ResponseBodyFailure
 		return nil, meta, transportError(err, mutation)
 	}
 	if len(raw) > limit {

@@ -1290,6 +1290,76 @@ class AdminStreamTest(unittest.TestCase):
         self.assertNotIn("request ID", str(error.exception))
         self.assertNotIn("/workspace", str(error.exception))
 
+    def test_workload_federation_reports_only_pinned_failure_categories(self):
+        for status, payload, diagnosis in (
+            (200, b"Kaname rejected the workload service account operation (gRPC code 0)",
+             "Kaname service account operation failed (gRPC code 0)"),
+            (200, b"Kaname rejected the workload service account operation (gRPC code 7)",
+             "Kaname service account operation failed (gRPC code 7)"),
+            (200, b"Kaname workload federation operation failed (gRPC code 16)",
+             "Kaname federation operation failed (gRPC code 16)"),
+            (401, b"Kaname rejected the credential", "Kaname authentication rejected"),
+            (403, b"Kaname denied the request", "Kaname permission denied"),
+        ):
+            with self.subTest(status=status, payload=payload):
+                stream, writer = self.stream()
+                notice = f"Iori registration stage=workload phase=federate-response http={status} retry=false\n"
+                writer.write(notice.encode() + payload + b"\n" + self.request_id + b"iori> ")
+                with self.assertRaises(acceptance.AcceptanceFailure) as error:
+                    stream.reply(registration_intent="first.intent.json", notices=acceptance.COMMAND_NOTICE)
+                self.assertEqual(str(error.exception),
+                                 f"registration workload federate failed (HTTP {status}, response). {diagnosis}")
+
+    def test_workload_federation_does_not_echo_unrecognized_payloads(self):
+        notice = b"Iori registration stage=workload phase=federate-response http=200 retry=false\n"
+        generic = "registration workload federate failed (HTTP 200, response)"
+        for payload in (
+            b"Kaname workload federation operation failed (gRPC code 17)",
+            b"Kaname workload federation operation failed (gRPC code -1)",
+            b"Kaname workload federation operation failed (gRPC code 07)",
+            b"Kaname workload federation operation failed (gRPC code 7) private-response",
+            b"session-key: Kaname workload federation operation failed (gRPC code 7)",
+            b"Kaname workload service account operation failed (gRPC code 7)",
+            b"Kaname denied the request 00000000-0000-4000-8000-000000000027",
+            b'{"key":"private-response","reason":"Kaname denied the request"}',
+            b"Kaname returned an unknown type",
+        ):
+            with self.subTest(payload=payload):
+                stream, writer = self.stream()
+                writer.write(notice + payload + b"\niori> ")
+                with self.assertRaises(acceptance.AcceptanceFailure) as error:
+                    stream.reply(registration_intent="first.intent.json", notices=acceptance.COMMAND_NOTICE)
+                self.assertEqual(str(error.exception), generic)
+        for header, payload, message in (
+            (notice, b"Kaname denied the request\nprivate-response\n", "expected one JSON response from the console"),
+            (notice.replace(b"stage=workload", b"stage=environment"), b"Kaname denied the request\n",
+             "registration environment federate failed (HTTP 200, response)"),
+            (notice.replace(b"phase=federate", b"phase=enroll"), b"Kaname denied the request\n",
+             "registration workload enroll failed (HTTP 200, response)"),
+        ):
+            with self.subTest(header=header, payload=payload):
+                stream, writer = self.stream()
+                writer.write(header + payload + b"iori> ")
+                with self.assertRaises(acceptance.AcceptanceFailure) as error:
+                    stream.reply(registration_intent="first.intent.json", notices=acceptance.COMMAND_NOTICE)
+                self.assertEqual(str(error.exception), message)
+
+    def test_workload_federation_never_resumes_an_ambiguous_mutation(self):
+        for status, phase in ((0, "transport"), (200, "body"), (503, "response")):
+            with self.subTest(status=status, phase=phase):
+                stream, writer = self.stream()
+                runner = acceptance.Acceptance()
+                notice = f"Iori registration stage=workload phase=federate-{phase} http={status} retry=true\n"
+                writer.write(notice.encode() + b"Iori mutation outcome is unknown\niori> ")
+                with (patch.object(runner, "ensure_sign_in"), patch.object(stream, "command") as send,
+                      patch.object(acceptance.time, "sleep") as sleep, redirect_stdout(io.StringIO()),
+                      self.assertRaises(acceptance.AcceptanceFailure) as error):
+                    runner.register_reservation(stream, {}, "first.intent.json")
+                self.assertEqual(str(error.exception), f"registration workload federate failed (HTTP {status}, {phase}). "
+                                                       "mutation outcome unknown")
+                send.assert_called_once_with("resume", "--intent-file", "first.intent.json", timeout=15)
+                sleep.assert_not_called()
+
     def test_workload_resume_requires_the_exact_idempotent_enrollment_and_journal(self):
         notice = b"Iori registration stage=workload phase=enroll-response http=503 retry=true\n"
         first = "first.intent.json"
