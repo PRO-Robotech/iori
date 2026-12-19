@@ -68,9 +68,15 @@ ALPINE_DIGEST = "sha256:d56c381f961d307a21b3ca004cf1e3910f106644aefb1f43e654c8a5
 # The Kind publication and admin commands pin these Kaname subjects and roles.
 REGISTRATION_READER = "svadb6b252c4ed0dc58f"
 KIND_CONTROLLER = "svaf64f2e840c05dbaf8"
-APPLICATION_ROLES = {
-    "role02c272c55c094e54", "rol862867c9af78ae1ff", "rol125f4a663a1b4206d", "role154357b4cfd85be9",
+PROJECT_VIEWER = "rol7ad445624b1d0e9a1"
+PROJECT_GRANT_ROLES = {
+    PROJECT_VIEWER: "iam.project.view",
+    "role02c272c55c094e54": "iori.operator",
+    "rol862867c9af78ae1ff": "iori.controller",
+    "rol125f4a663a1b4206d": "iori.image_user",
+    "role154357b4cfd85be9": "iori.image_publisher",
 }
+APPLICATION_ROLES = set(PROJECT_GRANT_ROLES) - {PROJECT_VIEWER}
 WORKLOAD_USE_ROLE = "rol194df6dc521732ed8"
 WORKLOAD_GRANT_IDENTITY_FIELDS = ("bindingId", "serviceAccountId", "roleId", "environmentId", "projectId", "target")
 KANAME = "https://kaname.prt-kaname.svc.cluster.local:9096"
@@ -769,6 +775,41 @@ class AdminStream:
         require(lines[0] == TARGET_NOT_FOUND and lines[-1] == b"" and
                 (len(lines) == 2 or (len(lines) == 3 and REQUEST_ID_NOTICE.fullmatch(lines[1]))),
                 "unexpected cross-account read response")
+
+    def project_grant_reply(self, project, timeout=75):
+        # All three grant commands in this acceptance create fresh grants.
+        # Bind each recovery instruction to its own confirmed step and receipt.
+        lines = self.reply_body(timeout).split(b"\n")
+        require(len(lines) in (8, 14) and lines[-1] == b"" and lines[-2].startswith(b"{"),
+                "expected fresh project grant steps and a final receipt")
+        receipt = console_json_object(lines[-2])
+        grants = receipt.get("grants")
+        require(set(receipt) == {"grants"} and isinstance(grants, list) and len(lines) == 3 * len(grants) + 2
+                and catalog_id(project, r"prj[0-9a-hjkmnp-tv-z]{17}"), "invalid project grant receipt")
+        bindings, operations = set(), set()
+        for index, grant in enumerate(grants):
+            require(isinstance(grant, dict) and grant.get("projectId") == project
+                    and isinstance(grant.get("roleId"), str) and grant["roleId"] in PROJECT_GRANT_ROLES,
+                    "project grant changed project or role")
+            role = PROJECT_GRANT_ROLES[grant["roleId"]]
+            subject, binding, operation = grant.get("subjectId"), grant.get("bindingId"), grant.get("operationId")
+            require(catalog_id(binding, r"acb[0-9a-hjkmnp-tv-z]{17}") and binding not in bindings
+                    and catalog_id(operation, r"iop[0-9a-hjkmnp-tv-z]{17}") and operation not in operations,
+                    "invalid or repeated project grant reference")
+            if role == "iam.project.view":
+                expected_subject = subject in (REGISTRATION_READER, KIND_CONTROLLER)
+            elif role == "iori.controller":
+                expected_subject = subject == KIND_CONTROLLER
+            else:
+                expected_subject = catalog_id(subject, r"usr[0-9a-hjkmnp-tv-z]{17}")
+            require(expected_subject and lines[3 * index:3 * index + 3] == [
+                f"Submitting grant step {role}/{subject} for Project {project}".encode(),
+                f"Kaname project grant operation {operation}".encode(),
+                f"Check {role} with get grant/{binding} --project {project}".encode(),
+            ], "project grant guidance differs from its receipt")
+            bindings.add(binding)
+            operations.add(operation)
+        return receipt
 
     def project_create_reply(self, timeout=75):
         lines = self.reply_body(timeout).split(b"\n")
@@ -2194,6 +2235,8 @@ class Acceptance:
         self.phase(phase)
         self.ensure_sign_in(console, PORTALS)
         console.command(*args)
+        if args[:3] == ("project", "grant", "--project"):
+            return console.project_grant_reply(args[3], timeout=timeout)
         binding_id = args[-1] if args[:2] == ("workload", "grant") and args[-2:-1] == ("--binding",) else None
         receipt = console.reply(timeout=timeout, notices=notices, assignment_write=assignment_write,
                                 catalog_retry=catalog_retry, catalog_delete_intent=catalog_delete_intent,

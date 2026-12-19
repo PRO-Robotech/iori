@@ -1196,6 +1196,33 @@ class AdminStreamTest(unittest.TestCase):
                 self.assertNotIn("/work/", str(error.exception))
                 self.assertNotIn(self.request_id.decode().split()[-1], str(error.exception))
 
+    def test_project_grant_guidance_is_bound_to_each_confirmed_step(self):
+        project = "prj00000000000000001"
+        grants, lines = [], []
+        for n, subject in enumerate((acceptance.REGISTRATION_READER, acceptance.KIND_CONTROLLER), 1):
+            op, binding = "iop" + str(n) * 17, "acb" + str(n) * 17
+            grants.append({"projectId": project, "roleId": acceptance.PROJECT_VIEWER, "subjectId": subject,
+                           "operationId": op, "bindingId": binding, "targets": [{"type": "iam.project", "id": project}]})
+            lines.extend([f"Submitting grant step iam.project.view/{subject} for Project {project}",
+                          f"Kaname project grant operation {op}",
+                          f"Check iam.project.view with get grant/{binding} --project {project}"])
+        receipt = {"grants": grants}
+        frame = "\n".join([*lines, json.dumps(receipt), ""])
+        stream, writer = self.stream()
+        writer.write(frame.encode() + b"iori> ")
+        self.assertEqual(stream.project_grant_reply(project), receipt)
+        for bad in (frame.replace("iam.project.view", "iori.controller", 1),
+                    frame.replace(grants[0]["bindingId"], grants[1]["bindingId"], 1),
+                    frame.replace(grants[1]["operationId"], grants[0]["operationId"]),
+                    frame.replace(grants[1]["subjectId"], grants[0]["subjectId"], 1),
+                    frame.replace(project, "prj00000000000000002"), frame + "private-detail\n",
+                    frame.replace(lines[0], "private-detail"), frame.split("\n", 1)[1], frame[:-1]):
+            stream, writer = self.stream()
+            writer.write(bad.encode() + b"iori> ")
+            with self.assertRaises(acceptance.AcceptanceFailure) as error:
+                stream.project_grant_reply(project, timeout=0.1)
+            self.assertNotIn("private-detail", str(error.exception))
+
     def test_known_command_progress_can_accompany_a_receipt(self):
         stream, writer = self.stream()
         writer.write(b"Kaname project grant operation iop00000000000000001\n"
