@@ -3250,12 +3250,21 @@ class Acceptance:
             materials.add((config, digest))
             profile = annotations.get("iori.pro-robotech.io/delivery-token-audience")
             federation = annotations.get("iori.pro-robotech.io/delivery-federation-token-audience")
-            projections = [(v["name"], src["serviceAccountToken"]) for v in spec.get("volumes", [])
-                           for src in v.get("projected", {}).get("sources", []) if "serviceAccountToken" in src]
-            require(profile and profile != federation and federation == KANAME and projections == [
-                ("iori-delivery-input", {"path": "token", "audience": profile, "expirationSeconds": 600}),
-                ("iori-delivery-input", {"path": "federation-token", "audience": KANAME, "expirationSeconds": 600}),
-            ], "missing or unexpected ServiceAccount projections")
+            volumes = spec.get("volumes", [])
+            require(len(volumes) == 3 and {"name": "launcher-bin", "emptyDir": {}} in volumes
+                    and {"name": "vault-secrets", "emptyDir": {"medium": "Memory", "sizeLimit": "64Mi"}} in volumes,
+                    "the launcher and values must use separate emptyDirs with a bounded tmpfs for values")
+            sources = [
+                {"configMap": {"name": config, "items": [{"key": key, "path": key}
+                                                         for key in ("delivery.json", "delivery-owner-ca.pem")]}},
+                {"downwardAPI": {"items": [{"path": "pod." + key, "fieldRef": {"apiVersion": "v1", "fieldPath": "metadata." + key}}
+                                           for key in ("uid", "name")]}},
+                {"serviceAccountToken": {"path": "token", "audience": profile, "expirationSeconds": 600}},
+                {"serviceAccountToken": {"path": "federation-token", "audience": KANAME, "expirationSeconds": 600}},
+            ]
+            require(profile and profile != federation and federation == KANAME and
+                    {"name": "iori-delivery-input", "projected": {"defaultMode": 0o440, "sources": sources}} in volumes,
+                    "unexpected delivery material or ServiceAccount projections")
             workers = [c for c in spec["containers"] if c["image"] == image]
             require(len(workers) == len(spec["containers"]) == 1 and not spec.get("ephemeralContainers"),
                     "expected just the worker container in the delivered Pod")

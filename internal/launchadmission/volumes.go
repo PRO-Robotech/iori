@@ -11,7 +11,7 @@ import (
 
 // A Kubernetes Volume and a projected source each contain one source field.
 // Keeping their complete field sets lets the gate reject mixed and new sources.
-type volume map[string]json.RawMessage
+type volume = map[string]json.RawMessage
 
 type volumeMount struct {
 	Name        string `json:"name"`

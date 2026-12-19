@@ -102,7 +102,7 @@ func (p *KubernetesPolicy) terminalJobPrepare(ctx context.Context, token string,
 		profile.Image.Digest != decision.Expected.ManifestDigest ||
 		!matchesPrepareAnnotations(pod.Metadata.Annotations, profile) ||
 		len(template.Spec.Containers) != 1 || len(template.Spec.InitContainers) != 1 ||
-		!pod.matchesPrepareContainers(template.Spec.Containers[0], template.Spec.InitContainers[0], profile.MaterialDigest) {
+		!pod.matchesPrepareContainers(template.Spec.Containers[0], template.Spec.InitContainers[0], profile) {
 		return "", workloaddelivery.PrepareQuery{}, 0, ErrCreateDenied
 	}
 	return owner.UID, workloaddelivery.PrepareQuery{
@@ -134,9 +134,9 @@ type policyMount struct {
 	Recursive   string `json:"recursiveReadOnly"`
 }
 
-type policyVolume map[string]json.RawMessage
+type policyVolume = map[string]json.RawMessage
 
-func (pod policyPod) matchesPrepareContainers(sealedApp, sealedInstaller policyContainer, materialDigest string) bool {
+func (pod policyPod) matchesPrepareContainers(sealedApp, sealedInstaller policyContainer, profile jobadmission.ProtectedTemplate) bool {
 	specification := pod.Spec
 	if len(specification.Containers) != 1 || len(specification.InitContainers) != 1 || len(specification.EphemeralContainers) != 0 ||
 		specification.AutomountServiceAccountToken == nil || *specification.AutomountServiceAccountToken ||
@@ -155,7 +155,7 @@ func (pod policyPod) matchesPrepareContainers(sealedApp, sealedInstaller policyC
 		installer.Image != sealedInstaller.Image || !slices.Equal(sealedInstaller.Command, []string{"/iori-launch"}) ||
 		!slices.Equal(sealedInstaller.Args, []string{"--install"}) ||
 		!slices.Equal(installer.Command, sealedInstaller.Command) ||
-		!slices.Equal(installer.Args, workloaddelivery.InstallPrepareArgs(materialDigest, true)) {
+		!slices.Equal(installer.Args, workloaddelivery.InstallPrepareArgs(profile.MaterialDigest, true)) {
 		return false
 	}
 	launcherRead := policyMount{Name: jobLauncherVolume, Path: jobLauncherMount, ReadOnly: true}
@@ -165,7 +165,7 @@ func (pod policyPod) matchesPrepareContainers(sealedApp, sealedInstaller policyC
 	outputWrite := policyMount{Name: workloaddelivery.OutputVolume, Path: workloaddelivery.OutputMount}
 	return sealedApp.hasExactMounts(launcherRead) && sealedInstaller.hasExactMounts(launcherWrite) &&
 		app.hasExactMounts(launcherRead, outputRead) && installer.hasExactMounts(launcherWrite, input, outputWrite) &&
-		matchesPrepareVolumes(specification.Volumes)
+		launchadmission.MatchesFederatedVolumes(specification.Volumes, profile.ConfigMap, profile.SubjectAudience, profile.FederationAudience)
 }
 
 func (c policyContainer) hasExactMounts(expected ...policyMount) bool {
@@ -182,31 +182,6 @@ func (c policyContainer) hasExactMounts(expected ...policyMount) bool {
 		}
 	}
 	return true
-}
-
-func matchesPrepareVolumes(volumes []policyVolume) bool {
-	if len(volumes) != 3 {
-		return false
-	}
-	launcher := prepareVolume(volumes, jobLauncherVolume, "emptyDir")
-	input := prepareVolume(volumes, workloaddelivery.InputVolume, "projected")
-	output := prepareVolume(volumes, workloaddelivery.OutputVolume, "emptyDir")
-	return launcher != nil && len(launcher) == 0 && input != nil && len(output) == 2 &&
-		string(output["medium"]) == `"Memory"` && string(output["sizeLimit"]) == `"64Mi"`
-}
-
-func prepareVolume(volumes []policyVolume, name, source string) map[string]json.RawMessage {
-	for _, volume := range volumes {
-		var observedName string
-		if len(volume) != 2 || json.Unmarshal(volume["name"], &observedName) != nil || observedName != name {
-			continue
-		}
-		var fields map[string]json.RawMessage
-		if json.Unmarshal(volume[source], &fields) == nil {
-			return fields
-		}
-	}
-	return nil
 }
 
 func (s policyContainerSecurity) matchesPrepareSecurity(sealed policyContainerSecurity) bool {

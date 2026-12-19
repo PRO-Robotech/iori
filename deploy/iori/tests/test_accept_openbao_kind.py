@@ -764,10 +764,18 @@ class WorkerSpecTest(unittest.TestCase):
                                              "iori.pro-robotech.io/vault-delivery": "kaname-jwt"}},
                 "spec": {"serviceAccountName": "app", "automountServiceAccountToken": False,
                          "volumes": [{"name": "iori-delivery-input",
-                                      "projected": {"sources": [
+                                      "projected": {"defaultMode": 288, "sources": [
+                                          {"configMap": {"name": "config", "items": [
+                                              {"key": "delivery.json", "path": "delivery.json"},
+                                              {"key": "delivery-owner-ca.pem", "path": "delivery-owner-ca.pem"}]}},
+                                          {"downwardAPI": {"items": [
+                                              {"path": "pod.uid", "fieldRef": {"apiVersion": "v1", "fieldPath": "metadata.uid"}},
+                                              {"path": "pod.name", "fieldRef": {"apiVersion": "v1", "fieldPath": "metadata.name"}}]}},
                                           {"serviceAccountToken": {"path": "token", "audience": "profile", "expirationSeconds": 600}},
                                           {"serviceAccountToken": {"path": "federation-token", "audience": acceptance.KANAME,
-                                                                   "expirationSeconds": 600}}]}}],
+                                                                   "expirationSeconds": 600}}]}},
+                                     {"name": "launcher-bin", "emptyDir": {}},
+                                     {"name": "vault-secrets", "emptyDir": {"medium": "Memory", "sizeLimit": "64Mi"}}],
                          "initContainers": [{"name": "iori-launch-init", "image": check.carrier, "command": ["/iori-launch"],
                                              "args": ["--install", "--prepare-values", "/run/iori/delivery/delivery.json",
                                                       "sha256:" + "a" * 64],
@@ -825,7 +833,12 @@ class WorkerSpecTest(unittest.TestCase):
                 lambda p: p["spec"]["containers"][0]["volumeMounts"][1].update(readOnly=False),
                 lambda p: p["spec"]["containers"][0].update(command=["/app"]),
                 lambda p: p["spec"]["volumes"][0]["projected"]["sources"].pop(),
-                lambda p: p["spec"]["volumes"][0]["projected"]["sources"][1]["serviceAccountToken"].update(audience="profile"),
+                lambda p: p["spec"]["volumes"][0]["projected"]["sources"][-1]["serviceAccountToken"].update(audience="profile"),
+                lambda p: p["spec"]["volumes"][0]["projected"].update(defaultMode=420),
+                lambda p: p["spec"]["volumes"][0]["projected"]["sources"][0]["configMap"].update(name="other"),
+                lambda p: p["spec"]["volumes"][1].pop("emptyDir"),
+                lambda p: p["spec"]["volumes"][2]["emptyDir"].pop("medium"),
+                lambda p: p["spec"]["volumes"][2]["emptyDir"].pop("sizeLimit"),
                 lambda p: p["metadata"]["annotations"].update({"iori.pro-robotech.io/delivery-federation-token-audience": "other"}),
             ):
                 items[-1] = pod("second")

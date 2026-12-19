@@ -82,6 +82,17 @@ func (v directVolume) matches(actual volume) bool {
 	return d.Decode(&fields) == nil && reflect.DeepEqual(fields, v.fields)
 }
 
+// MatchesFederatedVolumes lets the runtime guard check the complete admitted
+// volume set against the sealed template, including both token audiences.
+func MatchesFederatedVolumes(volumes []map[string]json.RawMessage, configMap, subject, federation string) bool {
+	if !workloaddelivery.ValidConfigMapName(configMap) || !workloaddelivery.ValidSubjectTokenAudience(subject) ||
+		!workloaddelivery.ValidSubjectTokenAudience(federation) || subject == federation {
+		return false
+	}
+	approval := DirectApproval{ConfigMap: configMap, SubjectTokenAudience: subject, FederationTokenAudience: federation}
+	return directVolumes(volumes, directInputVolume(approval), directOutputVolume())
+}
+
 func directVolumes(volumes []volume, injected ...directVolume) bool {
 	launcher := directVolume{name: launcherVolume, source: "emptyDir", fields: map[string]any{}}
 	if len(volumes) != 1+len(injected) || !slices.ContainsFunc(volumes, launcher.matches) {

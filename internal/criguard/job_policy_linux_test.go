@@ -73,6 +73,18 @@ func TestTerminalJobPolicyRequiresTrustedExactProtectedController(t *testing.T) 
 			delete(f.pod.Spec.Volumes[1], "projected")
 			f.pod.Spec.Volumes[1]["emptyDir"] = json.RawMessage(`{}`)
 		}},
+		{name: "no token projections", wantJobRead: true, wantErr: ErrCreateDenied, modify: func(f *policyTestFixture) {
+			f.pod.Spec.Volumes[1]["projected"] = json.RawMessage(`{"defaultMode":288,"sources":[]}`)
+		}},
+		{name: "profile token has another audience", wantJobRead: true, wantErr: ErrCreateDenied, modify: func(f *policyTestFixture) {
+			replaceJobProjection(f, "https://auth.example/subject", "https://auth.example/other")
+		}},
+		{name: "federation token has profile audience", wantJobRead: true, wantErr: ErrCreateDenied, modify: func(f *policyTestFixture) {
+			replaceJobProjection(f, "https://auth.example/federation", "https://auth.example/subject")
+		}},
+		{name: "input uses another config", wantJobRead: true, wantErr: ErrCreateDenied, modify: func(f *policyTestFixture) {
+			replaceJobProjection(f, "prepared-job", "other-job")
+		}},
 		{name: "application launcher mount writable", wantJobRead: true, wantErr: ErrCreateDenied, modify: func(f *policyTestFixture) {
 			f.pod.Spec.Containers[0].VolumeMounts[0].ReadOnly = false
 		}},
@@ -173,7 +185,16 @@ func setTerminalJobPolicyFixture(f *policyTestFixture) {
 		policyMount{Name: workloaddelivery.OutputVolume, Path: workloaddelivery.OutputMount, ReadOnly: true})
 	f.pod.Spec.Volumes = []policyVolume{
 		{"name": json.RawMessage(`"launcher-bin"`), "emptyDir": json.RawMessage(`{}`)},
-		{"name": json.RawMessage(`"iori-delivery-input"`), "projected": json.RawMessage(`{"defaultMode":288,"sources":[]}`)},
+		{"name": json.RawMessage(`"iori-delivery-input"`), "projected": json.RawMessage(`{"defaultMode":288,"sources":[
+			{"configMap":{"name":"prepared-job","items":[
+				{"key":"delivery.json","path":"delivery.json"},
+				{"key":"delivery-owner-ca.pem","path":"delivery-owner-ca.pem"}]}},
+			{"downwardAPI":{"items":[
+				{"path":"pod.uid","fieldRef":{"apiVersion":"v1","fieldPath":"metadata.uid"}},
+				{"path":"pod.name","fieldRef":{"apiVersion":"v1","fieldPath":"metadata.name"}}]}},
+			{"serviceAccountToken":{"path":"token","audience":"https://auth.example/subject","expirationSeconds":600}},
+			{"serviceAccountToken":{"path":"federation-token","audience":"https://auth.example/federation","expirationSeconds":600}}
+		]}`)},
 		{"name": json.RawMessage(`"vault-secrets"`), "emptyDir": json.RawMessage(`{"medium":"Memory","sizeLimit":"64Mi"}`)},
 	}
 	f.job = map[string]any{
@@ -191,4 +212,9 @@ func setTerminalJobPolicyFixture(f *policyTestFixture) {
 			},
 		}},
 	}
+}
+
+func replaceJobProjection(f *policyTestFixture, old, replacement string) {
+	input := f.pod.Spec.Volumes[1]
+	input["projected"] = json.RawMessage(strings.Replace(string(input["projected"]), old, replacement, 1))
 }
