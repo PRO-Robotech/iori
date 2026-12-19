@@ -39,6 +39,15 @@ KANAME_POSTGRES_CA = "kaname-postgres.ca.crt"
 INACTIVE_CA_KEYS = {authority + ".ca.crt" for authority in (
     "d5-binding-client", "d5-lease-client", "d5-reference-client", "owner-control-client", "plan-owner-client",
 )}
+UNUSED_TRUST_TARGETS = {
+    "prt-cnpg": {"trust-cnpg-webhook", "trust-openbao-root", "trust-openbao-server"},
+    "prt-envoy": {"trust-envoy-control", "trust-openbao-root", "trust-public-gateway"},
+    "prt-kaname": {"trust-kaname-postgres-anchor"},
+    "prt-kyverno": {"trust-kyverno-admission", "trust-kyverno-cleanup", "trust-openbao-root", "trust-openbao-server"},
+    "prt-observability": {"trust-openbao-root", "trust-openbao-server", "trust-victoria-webhook"},
+    "prt-oci-publish": {"trust-openbao-server"},
+    "prt-zot": {"trust-openbao-server"},
+}
 
 
 def pem(authority):
@@ -102,7 +111,24 @@ def trust_bundle_plan(inventory):
             if source != key:
                 raise AssertionError(f"multiple CA sources for {name}")
             consumers.update((namespace, "prt-openbao"))
-    return {name: (key, sorted(consumers)) for name, (key, consumers) in anchors.items()}
+    return {
+        name: (key, sorted(namespace for namespace in consumers
+                           if name not in UNUSED_TRUST_TARGETS.get(namespace, ())))
+        for name, (key, consumers) in anchors.items()
+    }
+
+
+def configmap_references(value):
+    if isinstance(value, dict):
+        if value.get("kind") == "ConfigMap" and "name" in value:
+            yield value
+        for field, child in value.items():
+            if field in {"configMap", "configMapRef", "configMapKeyRef"} and isinstance(child, dict):
+                yield child
+            yield from configmap_references(child)
+    elif isinstance(value, list):
+        for child in value:
+            yield from configmap_references(child)
 
 
 def install_pki(documents, inventory):
@@ -254,15 +280,27 @@ class NamespaceChartTests(unittest.TestCase):
         self.assertEqual([p["configMap"] for p in projections if "configMap" in p], expected)
 
     def assert_trust_target_writer(self, resources, namespace, inventory):
-        name = "trust-manager-targets"
-        targets = sorted(bundle for bundle, (_, consumers) in trust_bundle_plan(inventory).items()
-                         if namespace in consumers)
-        self.assertTrue(targets)
-        self.assertEqual(resources["Role", name]["rules"], [{
+        plan = trust_bundle_plan(inventory)
+        for (kind, name), doc in resources.items():
+            for ref in configmap_references(doc):
+                target = ref.get("name")
+                if target in plan:
+                    key, consumers = plan[target]
+                    self.assertIn(ref.get("namespace", namespace), consumers, f"{kind}/{name} references {target}")
+                    target_key = key if key == KANAME_POSTGRES_CA else "ca.crt"
+                    for item in ref.get("items") or ():
+                        self.assertEqual(item["key"], target_key, f"{kind}/{name} mounts {target}")
+        writer = "trust-manager-targets"
+        targets = sorted(bundle for bundle, (_, consumers) in plan.items() if namespace in consumers)
+        if not targets:
+            self.assertNotIn(("Role", writer), resources)
+            self.assertNotIn(("RoleBinding", writer), resources)
+            return
+        self.assertEqual(resources["Role", writer]["rules"], [{
             "apiGroups": [""], "resources": ["configmaps"], "resourceNames": targets,
             "verbs": ["create", "patch", "delete"],
         }])
-        self.assert_rbac_binding(resources, "RoleBinding", name, "Role", TRUST_MANAGER_SUBJECT)
+        self.assert_rbac_binding(resources, "RoleBinding", writer, "Role", TRUST_MANAGER_SUBJECT)
 
     def assert_rbac_binding(self, resources, kind, name, role_kind, subject):
         binding = resources[kind, name]
@@ -550,7 +588,7 @@ class NamespaceChartTests(unittest.TestCase):
         self.assertIn(("Job", "openbao-authorization-controller"), docs)
         self.assertEqual({name for kind, name in docs if kind == "Bundle"}, set(expected_bundles))
         self.assertEqual(len(expected_bundles), 28)
-        self.assertEqual(sum(len(consumers) for _, consumers in expected_bundles.values()), 80)
+        self.assertEqual(sum(len(consumers) for _, consumers in expected_bundles.values()), 64)
         self.assertEqual(expected_bundles["bao-certificates-trust"], (KANAME_POSTGRES_CA, ["prt-kaname", "prt-openbao"]))
         for name, (key, consumers) in expected_bundles.items():
             with self.subTest(bundle=name):

@@ -251,15 +251,15 @@ V60_HELPER_SHA256 = "4c3aa693d6bcf54a07d5e31f85a36729b14715a886a5845ac91e8a9df85
 V60_PLATFORM_CHARTS = {
     "deploy/platform/helm/iori-cert-manager-0.2.0.tgz": "4bf9944c4a23b57e0fa343a848ca67758cd6e6ca4ed2caac9b005519aa7e578f",
     "deploy/platform/helm/iori-trust-manager-0.2.0.tgz": "c5d6f6141ee9e116441d20fd9f8941b86e08aa9a36b7cf5588f8c7abb9b700a4",
-    "deploy/platform/helm/iori-openbao-0.2.0.tgz": "f07a0b71e1c774d1bf0bf54692364acef40bf31c06597b9f7d5122583046c495",
-    "deploy/platform/helm/iori-cnpg-0.2.0.tgz": "3cfbfa42f823f686fdc26168f20b17804c9f0ed50f53a516709ffff0255996f3",
-    "deploy/platform/helm/iori-zot-0.2.0.tgz": "2cf128a6b7567587306f71ec633a981daa9a4fdc58edb6cf1db59ab266362e84",
-    "deploy/platform/helm/iori-envoy-0.2.0.tgz": "37540724fdab3f41daf8dba636129ed6ef6d4bc916b60e1354af4f707e51083a",
-    "deploy/platform/helm/iori-observability-0.2.0.tgz": "51f320aceae6f6d7db4e0fb4f62acc9811847306276af3bbcd1e9da3b079b5b0",
-    "deploy/platform/helm/iori-kyverno-0.2.0.tgz": "83f1923c6780ac9097dfb0b00a85b1719b72501fa5eca3b39520b24aa6a905ae",
-    "deploy/platform/helm/iori-kaname-0.2.0.tgz": "3ff575771e834e8aa8cb9ab6f5de929e633f4a26930f5f176902ed5a041d1105",
-    "deploy/platform/helm/iori-oci-publish-0.2.0.tgz": "e7635141d02bd421f200dd4582e67655ce3e5d4a461aefce74eff6b03eed9a30",
-    "deploy/platform/helm/iori-0.2.0.tgz": "59e392b0a77691bf169636ecee41f349da855e40d9e7ea6849ee7f06f938eac9"
+    "deploy/platform/helm/iori-openbao-0.2.0.tgz": "4c28f02fcdf2228141b694757aaa0748db53a2b2e53c39a51fe916571f8b3fd5",
+    "deploy/platform/helm/iori-cnpg-0.2.0.tgz": "fcf73cfd424a33fd56b825aa14bf967dc4d38d209221a6d568a7ffc4150c934b",
+    "deploy/platform/helm/iori-zot-0.2.0.tgz": "e6cdc7eeac9e6e184483eaefe5df82b4106ccc572c9092161826703f2847ee51",
+    "deploy/platform/helm/iori-envoy-0.2.0.tgz": "edbf149831f3c6f7a13d552460a3eaf78db490052d7fca7706efd1fe0b1ba5ac",
+    "deploy/platform/helm/iori-observability-0.2.0.tgz": "5fbb8fe69d6f11e32d6d3b5f66ed6d13ad4f86301cca1d5c8a93f6e33bb56e8d",
+    "deploy/platform/helm/iori-kyverno-0.2.0.tgz": "4b505b1d5f45077d5201370afb3a71b43b2e1ba22241ae86396037b3d7065419",
+    "deploy/platform/helm/iori-kaname-0.2.0.tgz": "e001cebb085e1c94a896a40affa251bab44161f1a23151ea4d76c6dfbf739aa8",
+    "deploy/platform/helm/iori-oci-publish-0.2.0.tgz": "ea0b1e7e22a86cdf9c48e84a73c7ef7c5f5b82a56159edf9324d5142654aa56f",
+    "deploy/platform/helm/iori-0.2.0.tgz": "210cc31f916f9ceadf71aefe27ffc069efcc1a88991852c6d8fba54795bce896"
 }
 V60_TRUST_MANAGER = ("quay.io/jetstack/trust-manager", "783afe31d39f122a811b96ac3aedab9f358488088df21622ae5b057b4a38b5c2")
 V60_HELM_ADDITIONS = (

@@ -32,9 +32,18 @@
 {{- if or $inventory.Error (not (hasKey $inventory "prt-openbao")) -}}
   {{- fail "missing platform CA inventory" -}}
 {{- end -}}
-{{- $targets := dict -}}
+{{/* Every CA is read in prt-openbao. Only local verifiers, clients and
+     publishers need additional ConfigMaps in their own namespaces. */}}
+{{- $localIssuers := list "prt-iori" "prt-kaname" "prt-oci-publish" "prt-zot" -}}
+{{- $targets := dict
+      "root.crt" (append $localIssuers "prt-openbao" | sortAlpha)
+      "openbao-server.ca.crt" (list "prt-envoy" "prt-iori" "prt-kaname" "prt-openbao") -}}
 {{- range $ns, $profile := $inventory -}}
-  {{- $issuers := concat (list "openbao-server") ($profile.peerTrust | default list) -}}
+  {{- $peers := $profile.peerTrust | default list -}}
+  {{- if has $ns (list "prt-iori" "prt-kyverno") -}}
+    {{- $peers = append $peers "zot-server" -}}
+  {{- end -}}
+  {{- $issuers := $peers -}}
   {{- $roles := keys $profile.certificates -}}
   {{- if and (eq $ns "prt-iori") (not (and (eq $.Release.Namespace $ns) (eq $.Values.certificateProfile "full"))) -}}
     {{- $roles = include "iori.certificates.ioriBaseRoles" (dict "root" $ "certificates" $profile.certificates) | mustFromJson -}}
@@ -42,20 +51,22 @@
   {{- range $role := $roles -}}
     {{- $issuers = append $issuers (get $profile.certificates $role).authority -}}
   {{- end -}}
-  {{- if eq $ns "prt-iori" -}}{{- $issuers = append $issuers "operator-client" -}}{{- end -}}
-  {{- if has $ns (list "prt-iori" "prt-kyverno") -}}
-    {{- $issuers = append $issuers "zot-server" -}}
-  {{- end -}}
-  {{- $keys := list "root.crt" -}}
   {{- range $issuer := uniq $issuers -}}
-    {{- $keys = append $keys (printf "%s.ca.crt" $issuer) -}}
-    {{- if hasSuffix "-postgres" $issuer -}}
-      {{- $keys = append $keys (printf "%s.anchor.crt" $issuer) -}}
+    {{- $key := printf "%s.ca.crt" $issuer -}}
+    {{- $consumers := get $targets $key | default (list "prt-openbao") -}}
+    {{- if or (has $ns $localIssuers) (has $issuer $peers) -}}
+      {{- $consumers = append $consumers $ns -}}
     {{- end -}}
-  {{- end -}}
-  {{- range $key := $keys -}}
-    {{- $consumers := get $targets $key | default list -}}
-    {{- $_ := set $targets $key (concat $consumers (list $ns "prt-openbao") | uniq | sortAlpha) -}}
+    {{- $_ := set $targets $key ($consumers | uniq | sortAlpha) -}}
+    {{- if hasSuffix "-postgres" $issuer -}}
+      {{/* CNPG reads Secrets from the central controller. Only Iori also
+           mounts its self-signed anchor directly in database clients. */}}
+      {{- $anchorConsumers := list "prt-openbao" -}}
+      {{- if eq $issuer "iori-postgres" -}}
+        {{- $anchorConsumers = list "prt-iori" "prt-openbao" -}}
+      {{- end -}}
+      {{- $_ := set $targets (printf "%s.anchor.crt" $issuer) $anchorConsumers -}}
+    {{- end -}}
   {{- end -}}
 {{- end -}}
 {{- $targets | mustToJson -}}
@@ -69,7 +80,7 @@
     {{- $names = append $names (include "iori.trust.name" $key) -}}
   {{- end -}}
 {{- end -}}
-{{- if not $names -}}{{- fail "no trust-manager targets for release namespace" -}}{{- end -}}
+{{- if $names }}
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -92,4 +103,5 @@ roleRef:
   name: trust-manager-targets
 subjects:
   - {kind: ServiceAccount, name: trust-manager, namespace: prt-trust-manager}
+{{- end -}}
 {{- end -}}

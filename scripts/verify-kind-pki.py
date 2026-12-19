@@ -52,14 +52,12 @@ BUNDLE_HASH = "trust.cert-manager.io/hash"
 WEBHOOK_DNS = f"{TRUST_MANAGER}.{TRUST_NAMESPACE}.svc"
 WEBHOOK_PATH = "/validate-trust-cert-manager-io-v1alpha1-bundle"
 CERT_MANAGER = "system:serviceaccount:prt-cert-manager:cert-manager"
-# The packaged inventory is the expected policy, independently of the live Bundle specs.
+# Expected namespace projections, independently of the live Bundle specs. All
+# authorities are also read centrally. The prt-openbao entry lists central-only issuers.
 NAMESPACE_AUTHORITIES = {
-    "prt-cnpg": "cnpg-webhook",
-    "prt-kyverno": "kyverno-admission kyverno-cleanup zot-server",
-    "prt-observability": "victoria-webhook",
+    "prt-kyverno": "zot-server",
     "prt-zot": "image-signing zot-server",
     "prt-oci-publish": "application-publisher-client application-publisher-server image-signing zot-server",
-    "prt-envoy": "envoy-control public-gateway",
     "prt-iori": (
         "application-publisher-client application-publisher-server backend-servers candidate-client "
         "controller-client iori-postgres iori-signing "
@@ -67,7 +65,7 @@ NAMESPACE_AUTHORITIES = {
         "projection-client proxy-client public-gateway zot-server"
     ),
     "prt-kaname": "kaname-bootstrap-signer kaname-internal kaname-login-edge kaname-postgres kaname-server",
-    "prt-openbao": "backend-servers kaname-server",
+    "prt-openbao": "cnpg-webhook envoy-control kyverno-admission kyverno-cleanup victoria-webhook",
 }
 IORI_NAMESPACE = "prt-iori"
 MANAGED_ISSUER_NAMESPACE = "prt-openbao"
@@ -150,8 +148,10 @@ def current_ca(ca, root, now):
 
 def openbao_bundle_plan():
     plan = {
-        "trust-openbao-root": ("root.crt", "ca.crt", set(NAMESPACE_AUTHORITIES)),
-        "trust-openbao-server": ("openbao-server.ca.crt", "ca.crt", set(NAMESPACE_AUTHORITIES)),
+        "trust-openbao-root": ("root.crt", "ca.crt", {"prt-iori", "prt-kaname", "prt-oci-publish", "prt-openbao", "prt-zot"}),
+        "trust-openbao-server": ("openbao-server.ca.crt", "ca.crt", {"prt-envoy", "prt-iori", "prt-kaname", "prt-openbao"}),
+        "trust-iori-postgres-anchor": ("iori-postgres.anchor.crt", "ca.crt", {"prt-iori", "prt-openbao"}),
+        "trust-kaname-postgres-anchor": ("kaname-postgres.anchor.crt", "ca.crt", {"prt-openbao"}),
     }
     for namespace, authorities in NAMESPACE_AUTHORITIES.items():
         for authority in authorities.split():
@@ -161,10 +161,6 @@ def openbao_bundle_plan():
                 "trust-" + authority, "ca.crt")
             _, _, destinations = plan.setdefault(name, (source, key, {"prt-openbao"}))
             destinations.add(namespace)
-            if authority.endswith("-postgres"):
-                _, _, anchors = plan.setdefault(
-                    "trust-" + authority + "-anchor", (authority + ".anchor.crt", "ca.crt", {"prt-openbao"}))
-                anchors.add(namespace)
     return plan
 
 

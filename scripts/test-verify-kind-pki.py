@@ -357,30 +357,21 @@ class TrustDistributionTest(unittest.TestCase):
         base = yaml.safe_load(path.with_name("iori-base.yaml").read_text())
         self.assertEqual(len(base), len(set(base)))
         self.assertEqual(len(base), 36)
-        expected = {}
+        authorities = set()
         for namespace, profile in inventory.items():
             certificates = profile["certificates"]
             roles = base if namespace == "prt-iori" else certificates
-            authorities = {"openbao-server", *profile.get("peerTrust", ()),
-                           *(certificates[role]["authority"] for role in roles)}
-            if namespace in {"prt-iori", "prt-kyverno"}:
-                authorities.add("zot-server")
-            keys = {"trust-openbao-root": "root.crt"}
-            for authority in authorities:
-                keys["trust-" + authority] = authority + ".ca.crt"
-                if authority.endswith("-postgres"):
-                    keys["trust-" + authority + "-anchor"] = authority + ".anchor.crt"
-            for name, source in keys.items():
-                target = "ca.crt"
-                if source == "kaname-postgres.ca.crt":
-                    name, target = "bao-certificates-trust", source
-                _, _, consumers = expected.setdefault(name, (source, target, {"prt-openbao"}))
-                consumers.add(namespace)
-        self.assertEqual(PKI.openbao_bundle_plan(), expected)
-        self.assertEqual(len({source for source, _, _ in expected.values()}), len(expected))
-        self.assertEqual(expected["bao-certificates-trust"], (
+            authorities.update(profile.get("peerTrust", ()))
+            authorities.update(certificates[role]["authority"] for role in roles)
+        keys = {"root.crt", *(authority + ".ca.crt" for authority in authorities)}
+        keys.update(authority + ".anchor.crt" for authority in authorities if authority.endswith("-postgres"))
+        plan = PKI.openbao_bundle_plan()
+        self.assertEqual({source for source, _, _ in plan.values()}, keys)
+        self.assertEqual(len(plan), len(keys))
+        self.assertTrue(all("prt-openbao" in consumers for _, _, consumers in plan.values()))
+        self.assertEqual(plan["bao-certificates-trust"], (
             "kaname-postgres.ca.crt", "kaname-postgres.ca.crt", {"prt-kaname", "prt-openbao"}))
-        self.assertNotIn("trust-kaname-postgres", expected)
+        self.assertNotIn("trust-kaname-postgres", plan)
 
     def test_matches_go_json_encoding(self):
         expected = b'{"a":"' + "é".encode() + br'\u2028\u2029","z":"\u003c\u0026\u003e\n"}'
@@ -394,7 +385,16 @@ class TrustDistributionTest(unittest.TestCase):
                                mock.call("bundles.trust.cert-manager.io"), mock.call("configmaps", "-A")])
         self.assertEqual(read.call_count, 3)
         self.assertIs(result, self.documents["configmap", PKI.TRUST_SOURCE, "-n", PKI.TRUST_NAMESPACE])
-        self.assertIn("28 Bundles and 80 exact ConfigMaps", log.getvalue())
+        self.assertIn("28 Bundles and 64 exact ConfigMaps", log.getvalue())
+
+    def test_rejects_stale_projection_in_a_former_destination(self):
+        documents = deepcopy(self.documents)
+        targets = documents["configmaps", "-A"]["items"]
+        stale = deepcopy(next(target for target in targets if target["metadata"]["name"] == "trust-openbao-server"))
+        stale["metadata"].update(namespace="prt-cnpg", uid="trust-openbao-server-prt-cnpg-uid")
+        targets.append(stale)
+        with self.assertRaisesRegex(FAILURE, "prt-cnpg/trust-openbao-server: unexpected or duplicate Bundle target"):
+            PKI.verify_trust_distribution(lambda *args: documents[args])
 
     def test_rejects_noncanonical_catalogue_pem_with_matching_source_digest(self):
         public = self.documents["configmap", PKI.TRUST_SOURCE, "-n", PKI.TRUST_NAMESPACE]
