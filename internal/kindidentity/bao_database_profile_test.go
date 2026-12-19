@@ -133,6 +133,13 @@ func TestIoriDatabaseFoundationAddsOnlyLeaseKeyRoles(t *testing.T) {
 			}
 			remaining = strings.Replace(remaining, line, "", 1)
 		}
+		for _, path := range []string{"sys/audit", "sys/config/auditing/request-headers/x-iori-database-effect-request"} {
+			line := fmt.Sprintf("path %q { capabilities = [\"read\", \"sudo\"] }\n", path)
+			if !strings.Contains(remaining, line) {
+				t.Errorf("database auditor cannot read %s", path)
+			}
+			remaining = strings.Replace(remaining, line, "", 1)
+		}
 		if remaining != original["policy"] {
 			t.Error("database auditor gained unexpected permissions")
 		}

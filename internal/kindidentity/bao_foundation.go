@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/PRO-Robotech/iori/internal/dbordereffect"
 	"github.com/PRO-Robotech/iori/internal/platformsecrets"
 )
 
@@ -295,7 +296,9 @@ func foundationPlan(kubernetesCA string, profile kindPKIProfile) ([]baoRequest, 
 	}
 	if profile == databaseKindPKIProfile {
 		auditRules = append(auditRules, foundationACLRule{path: foundationD5LeaseKeyInitializer().Path()},
-			foundationACLRule{path: foundationD5LeaseSigner().Path()})
+			foundationACLRule{path: foundationD5LeaseSigner().Path()},
+			foundationACLRule{path: dbordereffect.OpenBaoAuditDevicesPath, capabilities: `"read", "sudo"`},
+			foundationACLRule{path: dbordereffect.OpenBaoEffectAuditHeaderPath(), capabilities: `"read", "sudo"`})
 	}
 	writer := foundationRoleWriter()
 	writerPolicy, err := foundationRoleWriterPolicy(writer)

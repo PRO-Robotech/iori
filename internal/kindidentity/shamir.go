@@ -124,6 +124,11 @@ func OpenBaoPostStart(ctx context.Context) error {
 			if err := bao.configure(ctx, plan, token); err != nil {
 				return err
 			}
+			if profile == databaseKindPKIProfile {
+				if err := bao.configureDatabaseBindingAudit(ctx, token); err != nil {
+					return err
+				}
+			}
 			anchors, err := bao.prepareKindPKI(ctx, token, profile)
 			if err != nil {
 				return err

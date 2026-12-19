@@ -23,6 +23,15 @@ func ReconcileBaoFoundation(ctx context.Context) error {
 	}
 	auditor := newAuditAgentClient(baoAuditSocket)
 	defer auditor.CloseIdleConnections()
+	if profile == databaseKindPKIProfile {
+		read, cancel := context.WithTimeout(ctx, baoAuditTimeout)
+		defer cancel()
+		if err := verifyDatabaseBindingAudit(func(path string) (map[string]any, error) {
+			return readBaoAudit(read, auditor, path)
+		}); err != nil {
+			return err
+		}
+	}
 	writer := newAuditAgentClient(baoRoleWriterSocket)
 	defer writer.CloseIdleConnections()
 	return auditBaoFoundation(ctx, auditor, writer, profile)
