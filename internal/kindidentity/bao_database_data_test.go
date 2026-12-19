@@ -31,7 +31,10 @@ import (
 func TestDatabaseDataEnrollmentRequiresExactConfirmation(t *testing.T) {
 	const origin = "https://openbao.example"
 	cfg, desired := databaseDataEnrollmentFixture(origin)
-	desired.CertificateSPKISHA256 = sha256.Sum256([]byte("client key pin"))
+	fixture := newDatabaseDataCertificateFixture(t)
+	desired.Publication = fixture.publication
+	desired.CertificatePEM = kindPKIPublicPEM(fixture.leaf)
+	desired.CertificateSPKISHA256 = sha256.Sum256(fixture.leaf.RawSubjectPublicKeyInfo)
 	for _, scenario := range []struct {
 		name   string
 		mutate func(*DatabaseDataEnrollmentConfirmation)
@@ -46,6 +49,7 @@ func TestDatabaseDataEnrollmentRequiresExactConfirmation(t *testing.T) {
 		{"other mount", func(f *DatabaseDataEnrollmentConfirmation) { f.Publication.Enrollment.MountAccessor = "kv_another" }},
 		{"other version", func(f *DatabaseDataEnrollmentConfirmation) { f.Publication.Binding.Reference.Version = "2" }},
 		{"other server", func(f *DatabaseDataEnrollmentConfirmation) { f.ServerSPKISHA256[0] ^= 1 }},
+		{"renewal with same key", func(f *DatabaseDataEnrollmentConfirmation) { f.CertificateSHA256[0] ^= 1 }},
 		{"other certificate", func(f *DatabaseDataEnrollmentConfirmation) { f.CertificateSPKISHA256[0] ^= 1 }},
 		{"other assignment enrollment", func(f *DatabaseDataEnrollmentConfirmation) { f.Assignment.EnrollmentGeneration = uuid.NewString() }},
 		{"no WAL proof", func(f *DatabaseDataEnrollmentConfirmation) { f.Assignment.WALGeneration = 0 }},
@@ -142,9 +146,12 @@ func TestOpenBaoNativeDatabaseDataEnrollment(t *testing.T) {
 	publication.Enrollment.NamespaceID = read(namespacePath)["id"].(string)
 	publication.Enrollment.MountAccessor = read(base + "sys/mounts/" + databaseBindingMount)["accessor"].(string)
 	const dsn = "postgresql://fixture/primary"
+	ca := string(tlsCA)
 	path := publication.Binding.Reference.Path
-	write(base+path, map[string]any{"options": map[string]int{"cas": 0}, "data": map[string]string{"ca": "fixture-ca", "dsn": dsn}})
+	write(base+path, map[string]any{"options": map[string]int{"cas": 0}, "data": map[string]string{"ca": ca, "dsn": dsn}})
+	write(base+path, map[string]any{"options": map[string]int{"cas": 1}, "data": map[string]string{"ca": "new-ca", "dsn": "postgresql://fixture/latest"}})
 	write(base+cfg.VaultPathPrefix+"/other", map[string]any{"data": map[string]string{"dsn": "other"}})
+	probes := provisionDatabaseDataRoundTripProbes(t, bao, root, *publication, role)
 	if err := bao.call(ctx, http.MethodPost, "auth/token/revoke-self", root, nil, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -158,7 +165,11 @@ func TestOpenBaoNativeDatabaseDataEnrollment(t *testing.T) {
 		return tokens[audience], ctx.Err()
 	}
 	changeFact := func(f *DatabaseDataEnrollmentConfirmation) { f.Publication.Binding.Reference.Version = "2" }
-	cfg.Confirm = func(context.Context, dborderowner.Key) (DatabaseDataEnrollmentConfirmation, error) {
+	// The test supplies independent publication and assignment confirmation.
+	cfg.Confirm = func(_ context.Context, key dborderowner.Key) (DatabaseDataEnrollmentConfirmation, error) {
+		if key != publication.Key {
+			return DatabaseDataEnrollmentConfirmation{}, dborderowner.ErrDenied
+		}
 		fact := databaseDataEnrollmentFact(cfg, desired)
 		if changeFact != nil {
 			changeFact(&fact)
@@ -210,12 +221,15 @@ func TestOpenBaoNativeDatabaseDataEnrollment(t *testing.T) {
 	token := loginToken()
 	data, err := bao.readDatabaseEnrollmentRecord(ctx, token, base+path+"?version=1")
 	fields, _ := data["data"].(map[string]any)
-	if err != nil || fields["dsn"] != dsn || fields["ca"] != "fixture-ca" {
+	if err != nil || fields["dsn"] != dsn || fields["ca"] != ca {
 		t.Fatalf("one-use credential could not read the published database version: %v", err)
 	}
 	if err := bao.call(ctx, http.MethodGet, base+path+"?version=1", token, nil, nil); err == nil {
 		t.Fatal("database credential was accepted after its one use")
 	}
+	t.Run("production data issuer and reader", func(t *testing.T) {
+		checkDatabaseDataRoundTrip(t, bao, cfg, *publication, entry, role, transport.TLSClientConfig.Certificates[0], probes, dsn, ca)
+	})
 }
 
 func databaseDataEnrollmentFixture(origin string) (DatabaseDataEnrollmentReconcileConfig, DatabaseDataEnrollmentDesired) {
@@ -244,6 +258,7 @@ func databaseDataEnrollmentFixture(origin string) (DatabaseDataEnrollmentReconci
 func databaseDataEnrollmentFact(cfg DatabaseDataEnrollmentReconcileConfig, desired DatabaseDataEnrollmentDesired) DatabaseDataEnrollmentConfirmation {
 	now := time.Now()
 	return DatabaseDataEnrollmentConfirmation{Publication: desired.Publication, ServerSPKISHA256: cfg.ServerSPKISHA256,
+		CertificateSHA256:     sha256.Sum256(decodeKindPKIPEM(desired.CertificatePEM, "CERTIFICATE")),
 		CertificateSPKISHA256: desired.CertificateSPKISHA256, Assignment: DatabaseEnrollmentConfirmation{
 			Scope: cfg.Scope, EnrollmentGeneration: desired.Publication.Enrollment.Generation, AssignmentID: "assignment",
 			AssignmentGeneration: 3, AssignmentRevision: 2, WALGeneration: 1, ObservedAt: now, ValidUntil: now.Add(20 * time.Second),

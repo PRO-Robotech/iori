@@ -469,6 +469,7 @@ prt-iori:
       uris:
         - spiffe://iori-kind.local/owners/application-publication-client
   peerTrust:
+    - d5-binding-client
     - kaname-server
     - openbao-server
     - public-gateway

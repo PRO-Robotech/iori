@@ -47,6 +47,7 @@ func TestProjectedPlatformTrust(t *testing.T) {
 	}{
 		{"complete", nil, receipt},
 		{"missing issuer not used by the Secret consumers", func(m map[string]string) { delete(m, "zot-server.ca.crt") }, receipt},
+		{"missing database binding issuer", func(m map[string]string) { delete(m, kindD5BindingClientCA+".ca.crt") }, receipt},
 		{"swapped issuer", func(m map[string]string) { m["kaname-server.ca.crt"] = m["zot-server.ca.crt"] }, receipt},
 		{"trailing LF on unaltered certificate", func(m map[string]string) { m["kaname-server.ca.crt"] += "\n" }, receipt},
 		{"noncanonical issuer with recomputed digest", func(m map[string]string) { m["kaname-server.ca.crt"] += "\n" }, "recompute"},

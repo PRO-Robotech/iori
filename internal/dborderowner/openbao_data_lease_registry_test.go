@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/PRO-Robotech/iori/internal/spec"
 	"github.com/PRO-Robotech/iori/internal/store"
@@ -92,24 +93,8 @@ func TestOpenBaoDatabaseDataLeaseRequiresExactPublicationAndWAL(t *testing.T) {
 	want(err, ErrDenied)
 	_, err = leaseOwner.ResolveEnrollment(ctx, access)
 	want(err, ErrNotFound)
-	cfg := Config{Scope: key.Scope, ClusterID: "db-infra", NamespaceUID: effectTestUID(100),
-		Vault: enrollment.Pin.Vault, VaultPathPrefix: strings.TrimSuffix(enrollment.Pin.Path, "/"+access.Selector.SourceID), EnvironmentScoped: true,
-		VerifyAdmission: func(context.Context, Admission, []byte) (ProofVerification, error) {
-			return fixtureProofVerification(true)
-		},
-		VerifyResources: func(context.Context, ResourceAttestation, []byte) (ProofVerification, error) {
-			return fixtureProofVerification(true)
-		},
-		VerifyPublication: func(context.Context, PublicationAttestation, []byte) (ProofVerification, error) {
-			return fixtureProofVerification(true)
-		},
-	}
-	writer, err := Open(ctx, writerDB, cfg, wal)
-	ok(err)
-	t.Cleanup(writer.Close)
-	metadata, err := OpenMetadataReader(ctx, metadataDB, cfg, wal)
-	ok(err)
-	t.Cleanup(metadata.Close)
+	writer, metadata := openPublicationStores(t, ctx, wal, key, access, enrollment, writerDB, metadataDB)
+	cfg := writer.config
 	generation := enrollment.Pin.Enrollment.Enrollment.Generation
 	shared := openBaoLeaseFixtureRequest(time.Time{})
 	shared.Generation = generation
@@ -306,4 +291,32 @@ func publishOpenBaoDatabaseDataLeaseFixture(t *testing.T, owner *Store, key Key,
 	if _, err := owner.publish(ctx, attestation, proof, guard); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func openPublicationStores(t *testing.T, ctx context.Context, wal store.WALAuthority, key Key, access OpenBaoDatabaseDataAccess, enrollment OpenBaoDatabaseDataFenceRequest,
+	writerDB, metadataDB *pgxpool.Config) (*Store, *MetadataReader) {
+	t.Helper()
+	cfg := Config{Scope: key.Scope, ClusterID: "db-infra", NamespaceUID: effectTestUID(100),
+		Vault: enrollment.Pin.Vault, VaultPathPrefix: strings.TrimSuffix(enrollment.Pin.Path, "/"+access.Selector.SourceID), EnvironmentScoped: true,
+		VerifyAdmission: func(context.Context, Admission, []byte) (ProofVerification, error) {
+			return fixtureProofVerification(true)
+		},
+		VerifyResources: func(context.Context, ResourceAttestation, []byte) (ProofVerification, error) {
+			return fixtureProofVerification(true)
+		},
+		VerifyPublication: func(context.Context, PublicationAttestation, []byte) (ProofVerification, error) {
+			return fixtureProofVerification(true)
+		},
+	}
+	writer, err := Open(ctx, writerDB, cfg, wal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(writer.Close)
+	metadata, err := OpenMetadataReader(ctx, metadataDB, cfg, wal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(metadata.Close)
+	return writer, metadata
 }

@@ -45,7 +45,7 @@ PUBLIC_CNPG_OWNERS = {"iori": "iori_migrate", "kaname": "kaname_migrator"}
 CERTIFICATE_VERIFY_RELEASES = {"iori", "kaname", "oci-publish"}
 KANAME_POSTGRES_CA = "kaname-postgres.ca.crt"
 INACTIVE_CA_KEYS = {authority + ".ca.crt" for authority in (
-    "d5-binding-client", "d5-lease-client", "d5-reference-client", "owner-control-client", "plan-owner-client",
+    "d5-lease-client", "d5-reference-client", "owner-control-client", "plan-owner-client",
 )}
 UNUSED_TRUST_TARGETS = {
     "prt-cnpg": {"trust-cnpg-webhook", "trust-openbao-root", "trust-openbao-server"},
@@ -763,8 +763,8 @@ class NamespaceChartTests(unittest.TestCase):
                 AND has_function_privilege(oid, 'pg_catalog.pg_control_system()', 'EXECUTE')
                 AND has_function_privilege(oid, 'iori_db_order.change_scope_enrollment(
                     boolean,text,text,text,text,text,bigint,oid,text,oid,text,text)', 'EXECUTE')
-                AND NOT has_function_privilege('iori_db_order_installer', 'pg_catalog.pg_control_system()',
-                    'EXECUTE WITH GRANT OPTION')
+                AND NOT has_function_privilege('iori_db_order_installer', 'pg_catalog.pg_control_system()', 'EXECUTE')
+                AND NOT has_function_privilege('iori_db_order_effect_runtime', 'pg_catalog.pg_control_system()', 'EXECUTE')
                 AND has_function_privilege('iori_db_order_qualification', 'pg_catalog.pg_control_system()', 'EXECUTE')
                 AND has_function_privilege('iori_db_order_runtime', 'pg_catalog.pg_control_system()', 'EXECUTE')
                 AND has_function_privilege('iori_db_order_metadata', 'pg_catalog.pg_control_system()', 'EXECUTE')
@@ -776,6 +776,15 @@ class NamespaceChartTests(unittest.TestCase):
             FROM pg_authid AS registrar WHERE rolname = 'iori_db_order_scope_registrar';
         """)
         self.assertEqual(privileges, "t")
+        lease_wal_privileges = query("""
+            SELECT rolname,
+                NOT (rolcanlogin OR rolinherit OR rolsuper OR rolbypassrls OR rolcreaterole OR rolcreatedb OR rolreplication)
+                AND has_function_privilege(oid, 'pg_catalog.pg_control_system()', 'EXECUTE')
+                AND NOT has_function_privilege(oid, 'pg_catalog.pg_control_system()', 'EXECUTE WITH GRANT OPTION')
+            FROM pg_roles WHERE rolname IN ('iori_openbao_lease_signer', 'iori_openbao_lease_manager')
+            ORDER BY rolname;
+        """)
+        self.assertEqual(lease_wal_privileges.splitlines(), ["iori_openbao_lease_manager|t", "iori_openbao_lease_signer|t"])
         # Admission starts only after the API migrator has granted access to
         # the narrowly scoped local registration resolver. Use its real SQL
         # role and the same ordered migrations as the compiled API.
@@ -938,8 +947,8 @@ class NamespaceChartTests(unittest.TestCase):
         self.assertIn(("Deployment", "openbao-platform-controller"), docs)
         self.assertIn(("Job", "openbao-authorization-controller"), docs)
         self.assertEqual({name for kind, name in docs if kind == "Bundle"}, set(expected_bundles))
-        self.assertEqual(len(expected_bundles), 28)
-        self.assertEqual(sum(len(consumers) for _, consumers in expected_bundles.values()), 64)
+        self.assertEqual(len(expected_bundles), 29)
+        self.assertEqual(sum(len(consumers) for _, consumers in expected_bundles.values()), 66)
         self.assertEqual(expected_bundles["bao-certificates-trust"], (KANAME_POSTGRES_CA, ["prt-kaname", "prt-openbao"]))
         for name, (key, consumers) in expected_bundles.items():
             with self.subTest(bundle=name):
@@ -953,7 +962,7 @@ class NamespaceChartTests(unittest.TestCase):
                     }]}},
                 })
         trust_keys = {key for key, _ in expected_bundles.values()}
-        self.assertEqual(len(trust_keys), 28)
+        self.assertEqual(len(trust_keys), 29)
         self.assertEqual({key for key, _ in trust_bundle_plan(self.full_inventory).values()} - trust_keys,
                          INACTIVE_CA_KEYS)
         controller = docs["Deployment", "openbao-platform-controller"]["spec"]["template"]["spec"]
@@ -1009,7 +1018,7 @@ class NamespaceChartTests(unittest.TestCase):
                          {"policyName": "iori-public-trust", "validationActions": ["Deny"]})
         self.assertIn("system:serviceaccount:prt-openbao:openbao", guard["validations"][0]["expression"])
         self.assertIn("system:serviceaccount:prt-trust-manager:trust-manager", guard["validations"][1]["expression"])
-        self.assertIn("size(object.data) == 28", guard["validations"][0]["expression"])
+        self.assertIn("size(object.data) == 29", guard["validations"][0]["expression"])
         for key in trust_keys:
             self.assertIn(f"'{key}' in object.data", guard["validations"][0]["expression"])
         for key in INACTIVE_CA_KEYS:

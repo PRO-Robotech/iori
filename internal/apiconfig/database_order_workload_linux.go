@@ -7,6 +7,7 @@ package apiconfig
 
 import (
 	"context"
+	"crypto/tls"
 	"net/http"
 	"strings"
 	"sync"
@@ -40,12 +41,20 @@ type databaseWorkloadOpen struct {
 // OpenDatabaseWorkloadListeners prepares both proxy listeners with a shared
 // observation and attempt ledger. The caller binds both before serving.
 func OpenDatabaseWorkloadListeners(ctx context.Context, path string, config DatabaseWorkloadRuntime) (guard, metadata *http.Server, release func(), err error) {
+	cfg, err := loadVaultWorkloadRouteConfiguration(path)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return openLoadedDatabaseWorkloadListeners(ctx, cfg, config)
+}
+
+func openLoadedDatabaseWorkloadListeners(ctx context.Context, cfg vaultWorkloadRouteConfiguration, config DatabaseWorkloadRuntime) (guard, metadata *http.Server, release func(), err error) {
 	if config.Provider == nil || config.DataProfile == nil || config.Registration.ResolveWorkload != nil ||
 		config.Registration.Probe == nil || config.Registration.offerReady != nil || len(config.Registration.Workloads) != 0 {
 		return nil, nil, nil, dborderowner.ErrInvalid
 	}
 	pending := &databaseWorkloadOpen{runtime: config}
-	guard, closeGuard, err := openVaultWorkloadRoute(ctx, path, nil, nil, pending)
+	guard, closeGuard, err := openLoadedVaultWorkloadRoute(ctx, cfg, nil, nil, pending)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -59,6 +68,8 @@ func OpenDatabaseWorkloadListeners(ctx context.Context, path string, config Data
 		release()
 		return nil, nil, nil, dborderowner.ErrInvalid
 	}
+	guard.TLSConfig.MinVersion = tls.VersionTLS13
+	pending.server.TLSConfig.MinVersion = tls.VersionTLS13
 	return guard, pending.server, release, nil
 }
 

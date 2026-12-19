@@ -60,7 +60,7 @@ NAMESPACE_AUTHORITIES = {
     "prt-oci-publish": "application-publisher-client application-publisher-server image-signing zot-server",
     "prt-iori": (
         "application-publisher-client application-publisher-server backend-servers candidate-client "
-        "controller-client iori-postgres iori-signing "
+        "controller-client d5-binding-client iori-postgres iori-signing "
         "kaname-internal kaname-login-edge kaname-server native-admission-server operator-client "
         "projection-client proxy-client public-gateway zot-server"
     ),

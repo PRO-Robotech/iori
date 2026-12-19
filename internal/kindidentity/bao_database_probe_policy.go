@@ -1,0 +1,147 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package kindidentity
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/PRO-Robotech/iori/internal/databaseidentity"
+	"github.com/PRO-Robotech/iori/internal/dborderowner"
+	"github.com/PRO-Robotech/iori/internal/jwsv1"
+	"github.com/PRO-Robotech/iori/internal/vaultkv"
+)
+
+const (
+	// DatabaseDataProbeAudience is the sole audience of the proxy's projected
+	// JWT for database profile readback.
+	DatabaseDataProbeAudience = "iori://kind/iori-database-data-probe"
+
+	databaseDataProbeNamespace      = "prt-iori"
+	databaseDataProbeServiceAccount = "iori-proxy"
+	databaseDataProbeRolePrefix     = "iori-db-probe-"
+	databaseDataProbeTokenTTL       = dborderowner.OpenBaoDatabaseDataMaxTokenTTL
+)
+
+var databaseDataProbeRoleName = regexp.MustCompile("^" + databaseDataProbeRolePrefix + "[0-9a-f]{32}$")
+
+type databaseDataProbeRoute struct {
+	vault vaultkv.Endpoint
+	path  string
+	acl   string
+	sudo  bool
+}
+
+func databaseDataProbeVaultMatchesScope(vault vaultkv.Endpoint, scope dborderowner.Scope) bool {
+	a := scope.Address
+	namespace := databaseidentity.OpenBaoNamespace(scope.InstallationID, a.AccountID, a.ProjectID, a.ApplicationID, a.EnvironmentID)
+	return namespace != "" && vault.Namespace == namespace && vault.KVMount == databaseBindingMount &&
+		vault.AuthMode == vaultkv.AuthProtectedOAuth && vault.Validate() == nil
+}
+
+func databaseDataProbeRoutes(pin dborderowner.OpenBaoDatabaseDataFencePin) ([6]databaseDataProbeRoute, error) {
+	var none [6]databaseDataProbeRoute
+	native := pin.Enrollment
+	role, err := dborderowner.OpenBaoDatabaseDataRoleName(native.Enrollment.Generation, native.SourceID)
+	accessor, hasAccessor := strings.CutPrefix(native.AuthMountAccessor, "auth_cert_")
+	if err != nil || pin.Role != role || !databaseDataProbeVaultMatchesScope(pin.Vault, pin.Scope) ||
+		!native.Enrollment.Valid() || !validDatabaseDataIdentityID(native.EntityID, native.Enrollment.NamespaceID) ||
+		!hasAccessor || accessor == "" || !jwsv1.ValidID(native.AuthMountAccessor) {
+		return none, dborderowner.ErrInvalid
+	}
+	parent, child, _ := strings.Cut(pin.Vault.Namespace, "/")
+	parentVault := pin.Vault
+	parentVault.Namespace = parent
+	namespacePath := "sys/namespaces/" + child
+	childRoute := func(path string, sudo bool) databaseDataProbeRoute {
+		return databaseDataProbeRoute{vault: pin.Vault, path: path, acl: child + "/" + path, sudo: sudo}
+	}
+	return [6]databaseDataProbeRoute{
+		{vault: parentVault, path: namespacePath, acl: namespacePath, sudo: true},
+		childRoute("sys/mounts/"+pin.Vault.KVMount, true),
+		childRoute("sys/mounts/auth/"+databaseDataCertMount, true),
+		childRoute(databaseDataCertCatalog+"/"+role, false),
+		childRoute("sys/policies/acl/"+role, false),
+		childRoute("identity/entity/id/"+native.EntityID, false),
+	}, nil
+}
+
+func (route databaseDataProbeRoute) roleName(pin dborderowner.OpenBaoDatabaseDataFencePin) string {
+	entry := pin.Enrollment
+	parts := []string{"iori/database/openbao/data-probe-role/v1", pin.Vault.Namespace, entry.Enrollment.NamespaceID,
+		entry.Enrollment.MountAccessor, entry.AuthMountAccessor, entry.EntityID, pin.Role, route.acl}
+	digest := sha256.Sum256([]byte(strings.Join(parts, "\x00")))
+	return databaseDataProbeRolePrefix + hex.EncodeToString(digest[:16])
+}
+
+func databaseDataProbeRoles(pin dborderowner.OpenBaoDatabaseDataFencePin) ([]DatabaseEnrollmentKubernetesRole, error) {
+	routes, err := databaseDataProbeRoutes(pin)
+	if err != nil {
+		return nil, err
+	}
+	roles := make([]DatabaseEnrollmentKubernetesRole, 0, len(routes))
+	for _, route := range routes {
+		name := route.roleName(pin)
+		permissions := databaseEnrollmentRead()
+		if route.sudo {
+			permissions = databaseEnrollmentRead("sudo")
+		}
+		role, err := newDatabaseProxyProbeRole(name, DatabaseDataProbeAudience, 1, route.acl, permissions)
+		if err != nil {
+			return nil, err
+		}
+		roles = append(roles, role)
+	}
+
+	return roles, nil
+}
+
+func newDatabaseProxyProbeRole(name, audience string, uses int, path string, permissions databaseEnrollmentACL) (DatabaseEnrollmentKubernetesRole, error) {
+	var none DatabaseEnrollmentKubernetesRole
+	acl, err := json.Marshal(map[string]any{"path": map[string]databaseEnrollmentACL{path: permissions}})
+	if err != nil {
+		return none, err
+	}
+	policy, err := json.Marshal(map[string]any{"policy": string(acl), "cas": "-1", "cas_required": true})
+	if err != nil {
+		return none, err
+	}
+	role, err := json.Marshal(databaseProxyProbeKubernetesParameters(name, audience, uses))
+	if err != nil {
+		return none, err
+	}
+	return DatabaseEnrollmentKubernetesRole{Name: name, Audience: audience,
+		RolePath: databaseEnrollmentAuthPrefix + "/role/" + name, RoleBody: role,
+		PolicyPath: databaseEnrollmentPolicyPrefix + name, PolicyBody: policy,
+	}, nil
+}
+
+func databaseProxyProbeKubernetesParameters(name, audience string, uses int) map[string]string {
+	ttl := databaseDataProbeTokenTTL.String()
+	return map[string]string{
+		"bound_service_account_names": databaseDataProbeServiceAccount, "bound_service_account_namespaces": databaseDataProbeNamespace,
+		"audience": audience, "alias_name_source": FoundationTokenAliasSource, "token_policies": name,
+		"token_no_default_policy": "true", "token_type": "service", "token_num_uses": strconv.Itoa(uses),
+		"token_ttl": ttl, "token_max_ttl": ttl, "token_explicit_max_ttl": ttl,
+	}
+}
+
+func matchesDatabaseProxyProbeKubernetesRole(data map[string]any, role DatabaseEnrollmentKubernetesRole, audience string, uses int) bool {
+	ttl := json.Number(strconv.FormatInt(int64(databaseDataProbeTokenTTL/time.Second), 10))
+	return role.Audience == audience &&
+		baoAuditSingleton(data["bound_service_account_names"], databaseDataProbeServiceAccount) &&
+		baoAuditSingleton(data["bound_service_account_namespaces"], databaseDataProbeNamespace) &&
+		data["bound_service_account_namespace_selector"] == "" && data["audience"] == audience &&
+		data["alias_name_source"] == FoundationTokenAliasSource && baoAuditSingleton(data["token_policies"], role.Name) &&
+		(data["policies"] == nil || baoAuditSingleton(data["policies"], role.Name) || databaseDataEmptyArray(data["policies"])) &&
+		data["token_no_default_policy"] == true && data["token_type"] == "service" &&
+		data["token_ttl"] == ttl && data["token_max_ttl"] == ttl && data["token_explicit_max_ttl"] == ttl &&
+		data["token_num_uses"] == json.Number(strconv.Itoa(uses)) && data["token_period"] == json.Number("0") &&
+		databaseDataEmptyArray(data["token_bound_cidrs"]) && data["token_strictly_bind_ip"] == false
+}

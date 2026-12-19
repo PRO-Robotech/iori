@@ -52,6 +52,7 @@ type OpenBaoBindingReadEvidence struct {
 	Read                   OpenBaoBindingRead
 	Enrollment             databaseidentity.OpenBaoEnrollment
 	MeasuredAt, ValidUntil time.Time
+	TokenExplicitMaxTTL    time.Duration
 }
 
 type OpenBaoBindingIssuerConfig struct {
@@ -85,6 +86,10 @@ type openBaoBindingIssuer struct {
 }
 
 const openBaoBindingCreatePath = "auth/token/create/"
+
+// OpenBaoScopedBindingMetadataTokenTTL is the native role's hard maximum
+// for a dynamically enrolled Environment metadata credential.
+const OpenBaoScopedBindingMetadataTokenTTL = 5 * time.Second
 
 var (
 	openBaoBindingIssuerName     = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,127}$`)
@@ -171,6 +176,10 @@ func (i *openBaoBindingIssuer) issue(ctx context.Context, read OpenBaoBindingRea
 	// Reserve the whole remaining transport window in the enrollment. OpenBao
 	// starts the native lease when it processes the POST, after our local start.
 	ttl := min(i.config.TokenTTL, validThrough.Sub(deadline)).Truncate(time.Second)
+	roleCapsTTL := i.config.EnvironmentScoped && evidence.TokenExplicitMaxTTL == OpenBaoScopedBindingMetadataTokenTTL
+	if roleCapsTTL {
+		ttl = min(ttl, evidence.TokenExplicitMaxTTL)
+	}
 	if err != nil || ctx.Err() != nil || ttl < time.Second {
 		return none, ErrUnavailable
 	}
@@ -182,7 +191,7 @@ func (i *openBaoBindingIssuer) issue(ctx context.Context, read OpenBaoBindingRea
 	}
 	ctx, stop := context.WithDeadline(ctx, parent.ExpiresAt)
 	defer stop()
-	token, actualTTL := i.create(ctx, parent, enrollment.Policy, ttl)
+	token, actualTTL := i.create(ctx, parent, enrollment.Policy, ttl, roleCapsTTL)
 	expiresAt := started.Add(actualTTL)
 	for _, limit := range []time.Time{deadline, validThrough, parent.ExpiresAt} {
 		if limit.Before(expiresAt) {
@@ -222,9 +231,26 @@ type openBaoBindingCreateRequest struct {
 	NoDefaultPolicy bool     `json:"no_default_policy"`
 }
 
-func (i *openBaoBindingIssuer) create(ctx context.Context, parent OpenBaoBindingIssuerCredential, policy string, ttl time.Duration) (string, time.Duration) {
-	value := openBaoBindingCreateRequest{Policies: []string{policy}, TTL: ttl.String(), ExplicitMaxTTL: ttl.String(),
+type openBaoScopedBindingCreateRequest struct {
+	Policies        string `json:"policies"`
+	TTL             string `json:"ttl"`
+	Type            string `json:"type"`
+	NumUses         string `json:"num_uses"`
+	Renewable       string `json:"renewable"`
+	NoDefaultPolicy string `json:"no_default_policy"`
+}
+
+func (i *openBaoBindingIssuer) create(ctx context.Context, parent OpenBaoBindingIssuerCredential, policy string, ttl time.Duration,
+	roleCapsTTL bool,
+) (string, time.Duration) {
+	var value any = openBaoBindingCreateRequest{Policies: []string{policy}, TTL: ttl.String(), ExplicitMaxTTL: ttl.String(),
 		Type: "service", NumUses: 1, Renewable: false, NoDefaultPolicy: true}
+	if roleCapsTTL {
+		// The ACL matches literal scalars before the backend decodes them.
+		// The role's explicit max TTL is stable through the verified lease.
+		value = openBaoScopedBindingCreateRequest{Policies: policy, TTL: ttl.String(),
+			Type: "service", NumUses: "1", Renewable: "false", NoDefaultPolicy: "true"}
+	}
 	body, err := json.Marshal(value)
 	if err != nil {
 		return "", 0

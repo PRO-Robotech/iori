@@ -40,7 +40,7 @@ func TestPrepareKindPKI(t *testing.T) {
 		catalogueLen int
 		issuerCount  int
 	}{
-		{"iori-base", unifiedKindPKIProfile, 28, 25},
+		{"iori-base", unifiedKindPKIProfile, 29, 26},
 		{"full", fullKindPKIProfile, 33, 30},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -349,6 +349,7 @@ func kindPKIProfileFixture(t *testing.T, pkiProfile kindPKIProfile) ([]kindPKITe
 		{"iori-proxy-to-api-client", "prt-iori", "candidate-client", "", []string{}, []string{"spiffe://iori-kind.local/ns/prt-iori/sa/iori-proxy-to-api"}},
 		{"iori-acl-controller-to-api-client", "prt-iori", "candidate-client", "", []string{}, []string{"spiffe://iori-kind.local/ns/prt-iori/sa/iori-acl-controller-to-api"}},
 		{"iori-acl-controller-to-proxy-client", "prt-iori", "proxy-client", "", []string{}, []string{"spiffe://iori-kind.local/ns/prt-iori/sa/iori-acl-controller-to-proxy"}},
+		{"", "", "d5-binding-client", "", nil, nil},
 		{"", "", "operator-client", "", nil, nil},
 	} {
 		if pkiProfile == baseKindPKIProfile && slices.Contains(kindFullOnlyTestRoles, profile.name) {

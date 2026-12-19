@@ -214,6 +214,49 @@ class OpenBaoBootstrapTest(unittest.TestCase):
         self.assertIs(controller["automountServiceAccountToken"], False)
         self.assertFalse([volume for volume in controller["volumes"] if "secret" in volume])
         self.assertEqual(len([c for c in controller["initContainers"] if c["restartPolicy"] == "Always"]), 2)
+        name, key = "trust-d5-binding-client", "d5-binding-client.ca.crt"
+        self.assertEqual(docs["Bundle", name]["spec"], {
+            "sources": [{"configMap": {"name": "openbao-trust-source", "key": key}}],
+            "target": {"configMap": {"key": "ca.crt"}, "namespaceSelector": {"matchExpressions": [{
+                "key": "kubernetes.io/metadata.name", "operator": "In", "values": ["prt-iori", "prt-openbao"],
+            }]}},
+        })
+        sources = next(volume["projected"]["sources"] for volume in controller["volumes"] if volume["name"] == "consumer-ca")
+        self.assertIn({"configMap": {"name": name, "items": [{"key": "ca.crt", "path": key}]}}, sources)
+        guard = docs["ValidatingAdmissionPolicy", "iori-public-trust"]["spec"]
+        self.assertIn(f"'{key}' in object.data", guard["validations"][0]["expression"])
+        self.assertNotIn(("Issuer", "bao-d5-mount-read"), docs)
+
+    def test_database_jwts_are_projected_only_into_the_platform_controller(self):
+        docs = self.render()
+        pod = docs["Deployment", CONTROLLER]["spec"]["template"]["spec"]
+        self.assertEqual(pod["serviceAccountName"], CONTROLLER)
+        self.assertIs(pod["automountServiceAccountToken"], False)
+        controller, = pod["containers"]
+        self.assertEqual(controller["name"], "controller")
+        downward_api = {
+            "IORI_CONTROLLER_POD_NAME": "metadata.name",
+            "IORI_CONTROLLER_POD_UID": "metadata.uid",
+        }
+        env = {entry["name"]: entry for entry in controller["env"]}
+        for name, field in downward_api.items():
+            self.assertEqual(env[name]["valueFrom"], {"fieldRef": {"fieldPath": field}})
+
+        volumes = {entry["name"]: entry for entry in pod["volumes"]}
+        mounts = {entry["name"]: entry for entry in controller["volumeMounts"]}
+        profiles = {
+            "database-auth": {"policy-token": "iori-database-policy-issuer", "role-token": "iori-database-role-issuer"},
+            "database-pki-auth": {"reader-token": "iori-database-pki-reader", "writer-token": "iori-database-pki-writer"},
+        }
+        for name, tokens in profiles.items():
+            self.assertEqual(mounts[name], {"name": name, "mountPath": f"/var/run/iori/bao-{name}", "readOnly": True})
+            self.assertEqual(volumes[name]["projected"], {"defaultMode": 0o440, "sources": [
+                {"serviceAccountToken": {"audience": f"iori://kind/{audience}", "expirationSeconds": 600, "path": path}}
+                for path, audience in tokens.items()
+            ]})
+        for agent in pod["initContainers"]:
+            self.assertTrue(profiles.keys().isdisjoint(mount["name"] for mount in agent["volumeMounts"]))
+            self.assertTrue(downward_api.keys().isdisjoint(item["name"] for item in agent.get("env", ())))
 
     def test_managed_https_starts_without_gateway_api_and_uses_only_its_internal_mtls(self):
         group = "gateway.networking.k8s.io"

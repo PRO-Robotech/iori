@@ -53,6 +53,9 @@ func TestPublishTrustManagerPKIRejectsSourceAndTargetDrift(t *testing.T) {
 		writes    int
 	}{
 		{"invalid source UID", func(f *trustManagerFixture) { f.target.Metadata.UID = "invalid-source" }, nil, "invalid trust-manager source reservation", 0},
+		{"missing database binding issuer", func(f *trustManagerFixture) {
+			delete(f.anchors, kindD5BindingClientCA+".ca.crt")
+		}, nil, "invalid OpenBao d5-binding-client issuer", 0},
 		{"unexpected source entry", func(f *trustManagerFixture) {
 			f.anchors["other"] = "unexpected data"
 		}, nil, "unexpected OpenBao public PKI inventory", 0},

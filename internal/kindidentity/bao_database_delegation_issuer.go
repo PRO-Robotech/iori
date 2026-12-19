@@ -26,9 +26,9 @@ type databaseEnrollmentIssuers struct {
 	policy, binding DatabaseEnrollmentKubernetesRole
 }
 
-// The policy session can only create immutable ACL records. The binding
-// session can only add Kubernetes roles for the controller's service account.
-// Each Kubernetes audience identifies exactly one of these sessions.
+// The policy session creates CAS-protected ACL records. The binding session
+// creates Kubernetes roles in two disjoint role prefixes with their fixed
+// account bindings. The two controller sessions have separate audiences.
 func planDatabaseEnrollmentIssuers() (databaseEnrollmentIssuers, error) {
 	const rolePath = "auth/" + FoundationAuthMount + "/role"
 	const policyPath = "sys/policies/acl/"
@@ -50,7 +50,32 @@ func planDatabaseEnrollmentIssuers() (databaseEnrollmentIssuers, error) {
 	bindings := reads()
 	bindings[managedPolicy] = databaseEnrollmentRead()
 	rolePattern := databaseEnrollmentRoleNamePrefix + "*"
-	values := databaseEnrollmentKubernetesParameters(rolePattern, "iori://kind/"+rolePattern)
+	bindings[managedRole] = databaseEnrollmentCreateKubernetesRole(databaseEnrollmentKubernetesParameters(rolePattern, "iori://kind/"+rolePattern))
+
+	for _, probe := range []struct {
+		prefix, audience string
+		uses             int
+	}{
+		{databaseDataProbeRolePrefix, DatabaseDataProbeAudience, 1},
+		{databaseBindingReadRolePrefix, DatabaseBindingProbeAudience, 1},
+		{databaseBindingIssueRolePrefix, DatabaseBindingProbeAudience, 0},
+	} {
+		pattern := probe.prefix + "*"
+		policies[rolePath+"/"+pattern] = databaseEnrollmentRead()
+		policies[policyPath+pattern] = databaseEnrollmentWrite(map[string][]any{"policy": {}, "cas": {"-1"}, "cas_required": {true}})
+		bindings[policyPath+pattern] = databaseEnrollmentRead()
+		bindings[rolePath+"/"+pattern] = databaseEnrollmentCreateKubernetesRole(databaseProxyProbeKubernetesParameters(pattern, probe.audience, probe.uses))
+	}
+
+	policy, err := newDatabaseEnrollmentKubernetesRole(DatabaseEnrollmentPolicyIssuerRole, policies)
+	if err != nil {
+		return databaseEnrollmentIssuers{}, err
+	}
+	binding, err := newDatabaseEnrollmentKubernetesRole(DatabaseEnrollmentRoleIssuerRole, bindings)
+	return databaseEnrollmentIssuers{policy: policy, binding: binding}, err
+}
+
+func databaseEnrollmentCreateKubernetesRole(values map[string]string) databaseEnrollmentACL {
 	parameters := make(map[string][]any, len(values))
 	for name, value := range values {
 		parameters[name] = []any{value}
@@ -61,14 +86,7 @@ func planDatabaseEnrollmentIssuers() (databaseEnrollmentIssuers, error) {
 		"audience":       {"*,*", "* *", "*\t*", "*\r*", "*\n*"},
 		"token_policies": {"*,*", "* *", "*\t*", "*\r*", "*\n*", "*/*"},
 	}
-	bindings[managedRole] = createRole
-
-	policy, err := newDatabaseEnrollmentKubernetesRole(DatabaseEnrollmentPolicyIssuerRole, policies)
-	if err != nil {
-		return databaseEnrollmentIssuers{}, err
-	}
-	binding, err := newDatabaseEnrollmentKubernetesRole(DatabaseEnrollmentRoleIssuerRole, bindings)
-	return databaseEnrollmentIssuers{policy: policy, binding: binding}, err
+	return createRole
 }
 
 func (b baoClient) prepareDatabaseEnrollmentDelegationIssuer(ctx context.Context, token, kubernetesCA string) error {
@@ -148,24 +166,47 @@ func (b baoClient) issueDatabaseEnrollmentDelegation(ctx context.Context, cfg Da
 func (b baoClient) issueDatabaseEnrollmentRoles(ctx context.Context, cfg DatabaseEnrollmentReconcileConfig,
 	delegation DatabaseEnrollmentDelegation, checkCurrent func(context.Context) (time.Time, error),
 ) error {
-	issuers, err := planDatabaseEnrollmentIssuers()
+	issuer, err := b.newDatabaseEnrollmentRoleIssuer(ctx, cfg)
 	if err != nil {
 		return err
 	}
-	roles := [...]DatabaseEnrollmentKubernetesRole{delegation.Reader, delegation.Writer}
+	return issuer.issue(ctx, []DatabaseEnrollmentKubernetesRole{delegation.Reader, delegation.Writer}, checkCurrent)
+}
+
+type databaseEnrollmentRoleIssuer struct {
+	baoClient
+	issuers                   databaseEnrollmentIssuers
+	policyToken, bindingToken string
+	expiresAt                 time.Time
+}
+
+func (b baoClient) newDatabaseEnrollmentRoleIssuer(ctx context.Context, cfg DatabaseEnrollmentReconcileConfig) (databaseEnrollmentRoleIssuer, error) {
+	var none databaseEnrollmentRoleIssuer
+	issuers, err := planDatabaseEnrollmentIssuers()
+	if err != nil {
+		return none, err
+	}
 	policyToken, policyExpiry, err := b.loginDatabaseEnrollment(ctx, cfg, issuers.policy)
 	if err != nil {
-		return err
+		return none, err
 	}
 	bindingToken, bindingExpiry, err := b.loginDatabaseEnrollment(ctx, cfg, issuers.binding)
 	if err != nil {
-		return err
+		return none, err
 	}
-	ctx, expire := context.WithDeadline(ctx, earlierDatabaseEnrollmentDeadline(policyExpiry, bindingExpiry))
+	return databaseEnrollmentRoleIssuer{baoClient: b, issuers: issuers, policyToken: policyToken, bindingToken: bindingToken,
+		expiresAt: earlierDatabaseEnrollmentDeadline(policyExpiry, bindingExpiry)}, nil
+}
+
+func (b databaseEnrollmentRoleIssuer) issue(ctx context.Context, roles []DatabaseEnrollmentKubernetesRole,
+	checkCurrent func(context.Context) (time.Time, error),
+) error {
+	policyToken, bindingToken := b.policyToken, b.bindingToken
+	ctx, expire := context.WithDeadline(ctx, b.expiresAt)
 	defer expire()
 	verifyIssuers := func() error {
 		for _, token := range []string{policyToken, bindingToken} {
-			if err := b.checkDatabaseEnrollmentIssuers(ctx, token, issuers); err != nil {
+			if err := b.checkDatabaseEnrollmentIssuers(ctx, token, b.issuers); err != nil {
 				return err
 			}
 		}
@@ -179,7 +220,7 @@ func (b baoClient) issueDatabaseEnrollmentRoles(ctx context.Context, cfg Databas
 			return err
 		}
 	}
-	writer := databaseEnrollmentClient{baoClient: b, checkWrite: checkCurrent}
+	writer := databaseEnrollmentClient{baoClient: b.baoClient, checkWrite: checkCurrent}
 	for _, role := range roles {
 		read := func() (map[string]any, error) {
 			policy, err := b.readDatabaseEnrollmentRecord(ctx, bindingToken, role.PolicyPath)
@@ -199,7 +240,7 @@ func (b baoClient) issueDatabaseEnrollmentRoles(ctx context.Context, cfg Databas
 			return err
 		}
 		_, err := writer.ensureDatabaseEnrollmentRecord(ctx, policyToken, bindingToken, role.RolePath, role.RolePath, role.RoleBody,
-			func(data map[string]any) bool { return matchesDatabaseEnrollmentKubernetesRole(data, role) })
+			func(data map[string]any) bool { return matchesDatabaseManagedKubernetesRole(data, role) })
 		if err != nil {
 			return err
 		}
@@ -212,12 +253,12 @@ func (b baoClient) issueDatabaseEnrollmentRoles(ctx context.Context, cfg Databas
 			return err
 		}
 		data, err := b.readDatabaseEnrollmentRecord(ctx, policyToken, role.RolePath)
-		if err != nil || !matchesDatabaseEnrollmentKubernetesRole(data, role) {
+		if err != nil || !matchesDatabaseManagedKubernetesRole(data, role) {
 			return errors.Join(errors.New("OpenBao database Kubernetes role differs from the exact scope plan"), err)
 		}
 	}
 
-	_, err = checkCurrent(ctx)
+	_, err := checkCurrent(ctx)
 	return err
 }
 
@@ -236,13 +277,26 @@ func (b baoClient) verifyDatabaseEnrollmentDelegationRecords(ctx context.Context
 		return errors.Join(errors.New("OpenBao database delegated policy does not match the planned record"), err)
 	}
 	record, err := b.readDatabaseEnrollmentRecord(ctx, policyToken, role.RolePath)
-	if err != nil || (record != nil && (policy == nil || !matchesDatabaseEnrollmentKubernetesRole(record, role))) {
+	if err != nil || (record != nil && (policy == nil || !matchesDatabaseManagedKubernetesRole(record, role))) {
 		return errors.Join(errors.New("OpenBao database delegated role exists outside the planned policy binding"), err)
 	}
 	if policy == nil {
 		return b.checkNoDatabaseEnrollmentPolicyBinding(ctx, policyToken, role.Name)
 	}
 	return nil
+}
+
+func matchesDatabaseManagedKubernetesRole(data map[string]any, role DatabaseEnrollmentKubernetesRole) bool {
+	switch {
+	case databaseDataProbeRoleName.MatchString(role.Name):
+		return matchesDatabaseProxyProbeKubernetesRole(data, role, DatabaseDataProbeAudience, 1)
+	case databaseBindingReadRoleName.MatchString(role.Name):
+		return matchesDatabaseProxyProbeKubernetesRole(data, role, DatabaseBindingProbeAudience, 1)
+	case databaseBindingIssueRoleName.MatchString(role.Name):
+		return matchesDatabaseProxyProbeKubernetesRole(data, role, DatabaseBindingProbeAudience, 0)
+	default:
+		return matchesDatabaseEnrollmentKubernetesRole(data, role)
+	}
 }
 
 // A policy name can already occur in a Kubernetes role even while its ACL
@@ -260,7 +314,8 @@ func (b baoClient) checkNoDatabaseEnrollmentPolicyBinding(ctx context.Context, t
 	}
 	for _, key := range keys {
 		name, _ := key.(string)
-		if name != DatabaseEnrollmentPolicyIssuerRole && name != DatabaseEnrollmentRoleIssuerRole && !databaseEnrollmentManagedRoleName.MatchString(name) {
+		if name != DatabaseEnrollmentPolicyIssuerRole && name != DatabaseEnrollmentRoleIssuerRole && !databaseEnrollmentManagedRoleName.MatchString(name) &&
+			!databaseDataProbeRoleName.MatchString(name) && !databaseBindingReadRoleName.MatchString(name) && !databaseBindingIssueRoleName.MatchString(name) {
 			return errors.New("unexpected role in the OpenBao database authorization catalog")
 		}
 		role, err := b.readDatabaseEnrollmentRecord(ctx, token, rolePath+"/"+name)

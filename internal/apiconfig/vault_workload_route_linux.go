@@ -137,6 +137,12 @@ func openVaultWorkloadRoute(ctx context.Context, path string, scoped workloadfed
 	if err != nil {
 		return nil, nil, err
 	}
+	return openLoadedVaultWorkloadRoute(ctx, cfg, scoped, readback, provider)
+}
+
+func openLoadedVaultWorkloadRoute(ctx context.Context, cfg vaultWorkloadRouteConfiguration, scoped workloadfederation.ScopedGuardObserve,
+	readback ScopedDeploymentAfterProfileReadback, provider *databaseWorkloadOpen,
+) (*http.Server, func(), error) {
 	if (provider != nil) != (cfg.NativeObservation != nil && len(cfg.NativeObservation.DatabaseMounts) != 0) {
 		return nil, nil, errors.New("database workload delivery requires its installed metadata and credential authorities")
 	}

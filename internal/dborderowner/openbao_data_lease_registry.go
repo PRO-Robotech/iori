@@ -45,6 +45,12 @@ func (s *OpenBaoBindingLeaseSigner) DatabaseData(owner Scope) (*OpenBaoDatabaseD
 func (m *OpenBaoBindingLeaseManager) ActivateDatabaseData(ctx context.Context, owner *MetadataReader, key Key,
 	signer string, request OpenBaoDatabaseDataFenceRequest,
 ) error {
+	return m.activateDatabaseData(ctx, owner, key, signer, nil, request)
+}
+
+func (m *OpenBaoBindingLeaseManager) activateDatabaseData(ctx context.Context, owner *MetadataReader, key Key,
+	signer string, metadata *OpenBaoBindingFenceRequest, request OpenBaoDatabaseDataFenceRequest,
+) error {
 	if m == nil || m.registry == nil || owner == nil || owner.store == nil || ctx == nil ||
 		!owner.store.config.EnvironmentScoped || !databaseidentity.ValidRequestID(key.RequestID) ||
 		!leaseLoginName.MatchString(signer) || request.Challenge != ([sha256.Size]byte{}) {
@@ -57,6 +63,13 @@ func (m *OpenBaoBindingLeaseManager) ActivateDatabaseData(ctx context.Context, o
 	binding, err := sealOpenBaoDatabaseDataLeasePin(pin)
 	if err != nil {
 		return err
+	}
+	var pair openBaoPublicationLease
+	if metadata != nil {
+		pair, err = sealOpenBaoPublicationLease(*metadata, pin)
+		if err != nil {
+			return err
+		}
 	}
 	order, err := owner.store.Find(ctx, key)
 	if err != nil {
@@ -83,8 +96,15 @@ func (m *OpenBaoBindingLeaseManager) ActivateDatabaseData(ctx context.Context, o
 		if err := checkOpenBaoDatabaseDataLeaseLogin(ctx, tx, true); err != nil {
 			return false, err
 		}
-		const query = `SELECT iori_openbao_lease.activate_data($1::text::uuid, $2, $3, $4, $5, $6, $7, $8, $9)`
 		var accepted bool
+		if metadata != nil {
+			const query = `SELECT iori_openbao_lease.activate_publication($1::text::uuid, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`
+			err := tx.QueryRow(ctx, query, pin.Enrollment.Enrollment.Generation, signer, pair.provider[:],
+				pair.metadata.enrollment[:], pair.metadata.role[:], pair.metadata.policy[:],
+				binding.lookup[:], publicationIdentity[:], binding.digest[:], role[:], policy[:], binding.encoded, expiry).Scan(&accepted)
+			return accepted, err
+		}
+		const query = `SELECT iori_openbao_lease.activate_data($1::text::uuid, $2, $3, $4, $5, $6, $7, $8, $9)`
 		err := tx.QueryRow(ctx, query, pin.Enrollment.Enrollment.Generation, signer, binding.lookup[:], publicationIdentity[:],
 			binding.digest[:], role[:], policy[:], binding.encoded, expiry).Scan(&accepted)
 		return accepted, err
@@ -255,12 +275,14 @@ func checkOpenBaoDatabaseDataLeaseLogin(ctx context.Context, tx pgx.Tx, manager 
 	const query = `SELECT current_user = session_user
 		AND pg_catalog.pg_has_role(session_user, (CASE WHEN $1::boolean THEN 'iori_openbao_lease_manager' ELSE 'iori_openbao_lease_signer' END)::name, 'USAGE')
 		AND pg_catalog.has_function_privilege(session_user, 'iori_openbao_lease.activate_data(uuid,name,bytea,bytea,bytea,bytea,bytea,bytea,timestamptz)', 'EXECUTE') = $1
+		AND pg_catalog.has_function_privilege(session_user, 'iori_openbao_lease.activate_publication(uuid,name,bytea,bytea,bytea,bytea,bytea,bytea,bytea,bytea,bytea,bytea,timestamptz)', 'EXECUTE') = $1
 		AND pg_catalog.has_function_privilege(session_user, 'iori_openbao_lease.read_data(uuid,bytea)', 'EXECUTE') = (NOT $1)
 		AND pg_catalog.has_function_privilege(session_user, 'iori_openbao_lease.reserve_data(uuid,bytea,bytea,integer)', 'EXECUTE') = (NOT $1)
 		AND NOT EXISTS (SELECT FROM pg_catalog.pg_roles r WHERE pg_catalog.pg_has_role(session_user, r.oid, 'MEMBER')
 			AND (CASE WHEN $1 THEN pg_catalog.has_function_privilege(r.oid, 'iori_openbao_lease.read_data(uuid,bytea)', 'EXECUTE')
 				OR pg_catalog.has_function_privilege(r.oid, 'iori_openbao_lease.reserve_data(uuid,bytea,bytea,integer)', 'EXECUTE')
-			ELSE pg_catalog.has_function_privilege(r.oid, 'iori_openbao_lease.activate_data(uuid,name,bytea,bytea,bytea,bytea,bytea,bytea,timestamptz)', 'EXECUTE') END))`
+			ELSE pg_catalog.has_function_privilege(r.oid, 'iori_openbao_lease.activate_data(uuid,name,bytea,bytea,bytea,bytea,bytea,bytea,timestamptz)', 'EXECUTE')
+				OR pg_catalog.has_function_privilege(r.oid, 'iori_openbao_lease.activate_publication(uuid,name,bytea,bytea,bytea,bytea,bytea,bytea,bytea,bytea,bytea,bytea,timestamptz)', 'EXECUTE') END))`
 	var allowed bool
 	if err := tx.QueryRow(ctx, query, manager).Scan(&allowed); err != nil || !allowed {
 		return ErrUnavailable

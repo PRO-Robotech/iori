@@ -214,6 +214,7 @@ KIND_BUILD_REGISTRY_SHA256 = {
     62: V61_BUILD_REGISTRY_SHA256,
     63: V61_BUILD_REGISTRY_SHA256,
     64: V61_BUILD_REGISTRY_SHA256,
+    65: V61_BUILD_REGISTRY_SHA256,
 }
 V58_HELM_ADDITIONS = (
     *(name for name in KIND_HOOK_CHARTS if "/acceptance/" in name),
@@ -266,6 +267,7 @@ KIND_INSTALL_PLAN_SHA256 = {
     62: V61_KIND_INSTALL_PLAN_SHA256,
     63: V61_KIND_INSTALL_PLAN_SHA256,
     64: V61_KIND_INSTALL_PLAN_SHA256,
+    65: V61_KIND_INSTALL_PLAN_SHA256,
 }
 V60_PLATFORM = "deploy/platform"
 V60_INSTALLATIONS_SHA256 = "b89b299c70ab13e5eeb1fe24333dc0f7644c51141b3d1aa4592f73a634b803a7"
@@ -297,14 +299,27 @@ V63_PLATFORM_CHARTS = {
     **V62_PLATFORM_CHARTS,
     UNIFIED_IORI_CHART: "e2dd17fc70039bb95f4ae049c0e8218fbd158b770159ce4ec6a9f17bcb32cf38",
 }
+V64_PLATFORM_CHARTS = {
+    **V63_PLATFORM_CHARTS,
+    UNIFIED_IORI_CHART: "79c26116b7b4a3eed311898efa182bca145ba71b746563de3fba76e7ea0ad00a",
+}
 PLATFORM_CHARTS_SHA256 = {
     60: V60_PLATFORM_CHARTS,
     61: V61_PLATFORM_CHARTS,
     62: V62_PLATFORM_CHARTS,
     63: V63_PLATFORM_CHARTS,
-    64: {
-        **V63_PLATFORM_CHARTS,
-        UNIFIED_IORI_CHART: "79c26116b7b4a3eed311898efa182bca145ba71b746563de3fba76e7ea0ad00a",
+    64: V64_PLATFORM_CHARTS,
+    65: {
+        **V64_PLATFORM_CHARTS,
+        "deploy/platform/helm/iori-openbao-0.2.0.tgz": "7004d06b5ebace7c65f48b5081a62b33e5affdac0bed7510414e9fbc9184b478",
+        "deploy/platform/helm/iori-cnpg-0.2.0.tgz": "f5880c491f1ab1c781e3b3f3e50db78dda48fa0959afe8f546401ee0b4e47733",
+        "deploy/platform/helm/iori-zot-0.2.0.tgz": "0c5f5cabb1973166c1f8ec25ec24c1a56174470d001567e4912166e007a8b37e",
+        "deploy/platform/helm/iori-envoy-0.2.0.tgz": "fadab0aecb97d6888ebfe708f03300f397d4295e1a495ffb3484a638a4c0df44",
+        "deploy/platform/helm/iori-observability-0.2.0.tgz": "b67d639eb1229cd334cbc1a6cf6bcaae7774f08800246c71dccf3f64a51ea58b",
+        "deploy/platform/helm/iori-kyverno-0.2.0.tgz": "5726428208dbc7e8d5cf18caaeaec407d7a36e8b9e4f1bee404da5ef202936ab",
+        "deploy/platform/helm/iori-kaname-0.2.0.tgz": "accce3274b8ff4dc2961c79ed11e8be0a20409853c2e268e9c1c9db756b6e8af",
+        "deploy/platform/helm/iori-oci-publish-0.2.0.tgz": "122cc54afc7e7804c802fd560694ed995ac3ed4ee21ebda1a9d99dc2c9e432df",
+        UNIFIED_IORI_CHART: "9a2691a1dfad4f828afbfe132fcffad431e23b38525e07327910632f8105e9ca",
     },
 }
 DATABASE_ORDER_SCOPE_SQL_SHA256 = {
@@ -316,8 +331,11 @@ V63_DATABASE_ORDER_WAL_SQL_SHA256 = {
     "schema.sql": "245719cf7592ff50264b9bf341173d15d06be501625e74f1499ea14133355e7d",
     "effects.sql": "6c6a71482732ed8bb0df5072ca080e3f384f678c42b221fcc9ba124fb2ef6427",
 }
-V64_OPENBAO_BINDING_LEASE_SQL = "deploy/postgresql/openbao-binding-leases.sql"
-V64_OPENBAO_BINDING_LEASE_SQL_SHA256 = "6df94f3a7c1cfb00269b626884cc822b46b083dabc94e092bfa9a399179a620d"
+OPENBAO_BINDING_LEASE_SQL = "deploy/postgresql/openbao-binding-leases.sql"
+OPENBAO_BINDING_LEASE_SQL_SHA256 = {
+    64: "6df94f3a7c1cfb00269b626884cc822b46b083dabc94e092bfa9a399179a620d",
+    65: "5c0598873a4aa06a1ab7414369a25013b46e6ebba7bf4d793fe5cddfa180b372",
+}
 DATABASE_ORDER_SCOPE_PROVIDER_MIGRATION = "20261219010000_database_order_scope_provider.sql"
 DATABASE_ORDER_SCOPE_PROVIDER_MIGRATION_SHA256 = "32c76dda98539a5764febcd0afb7b5dbae0b1bb39252c2c11168d239a19d2405"
 V60_TRUST_MANAGER = ("quay.io/jetstack/trust-manager", "783afe31d39f122a811b96ac3aedab9f358488088df21622ae5b057b4a38b5c2")
@@ -418,11 +436,11 @@ def verify_database_order_sql(root, version):
                 if hashlib.file_digest(file, "sha256").hexdigest() != digest:
                     raise ValueError(f"unexpected database order WAL SQL source digest: internal/dborderowner/{name}")
     if version >= 64:
-        source = root / V64_OPENBAO_BINDING_LEASE_SQL
-        digest = V64_OPENBAO_BINDING_LEASE_SQL_SHA256
+        source = root / OPENBAO_BINDING_LEASE_SQL
+        digest = OPENBAO_BINDING_LEASE_SQL_SHA256[version]
         with source.open("rb") as file:
             if hashlib.file_digest(file, "sha256").hexdigest() != digest:
-                raise ValueError(f"unexpected OpenBao binding lease SQL source digest: {V64_OPENBAO_BINDING_LEASE_SQL}")
+                raise ValueError(f"unexpected OpenBao binding lease SQL source digest: {OPENBAO_BINDING_LEASE_SQL}")
         pins[source.name] = digest
 
     prefix = "iori/files/kind/sql/database-order/"

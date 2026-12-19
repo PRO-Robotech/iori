@@ -51,14 +51,20 @@ func TestBaoAnchorCatalogueRequiresItsExactProfile(t *testing.T) {
 	// Recomputed digests cannot legitimize a certificate with a different
 	// role, an additional issuer, or an alternate PEM representation.
 	for _, tc := range []struct{ name, key, value string }{
-		{"extra issuer", "d5-binding-client.ca.crt", full["d5-binding-client.ca.crt"]},
+		{"extra issuer", "d5-reference-client.ca.crt", full["d5-reference-client.ca.crt"]},
+		{"missing database binding issuer", kindD5BindingClientCA + ".ca.crt", ""},
+		{"database binding issuer swap", kindD5BindingClientCA + ".ca.crt", base["projection-client.ca.crt"]},
 		{"issuer swap", "kaname-login-edge.ca.crt", base["kaname-internal.ca.crt"]},
 		{"anchor swap", "iori-postgres.anchor.crt", base["kaname-postgres.anchor.crt"]},
 		{"trailing line break", "kaname-server.ca.crt", base["kaname-server.ca.crt"] + "\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			altered := maps.Clone(base)
-			altered[tc.key] = tc.value
+			if tc.value == "" {
+				delete(altered, tc.key)
+			} else {
+				altered[tc.key] = tc.value
+			}
 			if validateKindAnchors(altered, now, unifiedKindPKIProfile) == nil {
 				t.Fatalf("accepted an invalid public trust entry %s", tc.key)
 			}

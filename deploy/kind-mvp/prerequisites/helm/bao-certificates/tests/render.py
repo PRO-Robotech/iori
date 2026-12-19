@@ -348,7 +348,8 @@ data:
         trust = docs["ConfigMap", "bao-certificates-trust"]
         self.assertTrue(trust["immutable"])
         self.assertEqual(trust["metadata"]["annotations"]["iori.pro-robotech.io/certificate-profile"], "iori-base")
-        for authority in ("d5-reference-client", "d5-lease-client", "d5-binding-client", "plan-owner-client", "owner-control-client"):
+        self.assertEqual(trust["data"]["d5-binding-client.ca.crt"], public_pem("d5-binding-client.ca.crt"))
+        for authority in ("d5-reference-client", "d5-lease-client", "plan-owner-client", "owner-control-client"):
             self.assertNotIn(f"{authority}.ca.crt", trust["data"])
         pod = docs["Job", verifier]["spec"]["template"]["spec"]
         job_arguments = ["verify-bao-certificates", IORI_NAMESPACE, "iori-base", sha256("\n".join(roles).encode()).hexdigest()]

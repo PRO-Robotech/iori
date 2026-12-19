@@ -20,11 +20,10 @@ import (
 // Each mode retains the handler, TLS policy and provider configuration of its
 // standalone command.
 type proxyOpenListener func(context.Context, string) (*http.Server, func() error, error)
+type proxyOpenPair func(context.Context, string) (*http.Server, *http.Server, func(), error)
+type proxyOpenProfile func(context.Context, apiconfig.ProxyListener) ([]proxyListener, error)
 
-const (
-	workloadDeliveryMode        = "workload-delivery"
-	installationObservationMode = "installation-observation"
-)
+const workloadDeliveryMode = "workload-delivery"
 
 func proxyMode(mode string) proxyOpenListener {
 	switch mode {
@@ -38,7 +37,7 @@ func proxyMode(mode string) proxyOpenListener {
 		return proxyOpener(apiconfig.OpenInstalledDatabaseReferenceOwner)
 	case "openbao-user":
 		return proxyOpener(apiconfig.OpenVaultRoute)
-	case "openbao-workload":
+	case apiconfig.ProxyVaultWorkloadMode:
 		return proxyOpener(openWorkloadRoute)
 	case workloadDeliveryMode:
 		return proxyOpener(openWorkloadDelivery)
@@ -54,13 +53,45 @@ func proxyMode(mode string) proxyOpenListener {
 func proxyOpener(open openListener) proxyOpenListener {
 	return func(ctx context.Context, path string) (*http.Server, func() error, error) {
 		server, release, err := open(ctx, path)
-		if release == nil {
-			return server, nil, err
-		}
-		return server, func() error {
-			release()
-			return nil
+		return server, proxyRelease(release), err
+	}
+}
+
+func proxyProfileMode(mode string) proxyOpenProfile {
+	switch mode {
+	case apiconfig.ProxyDatabaseWorkloadMode:
+		return pairedProxyOpener(apiconfig.OpenConfiguredDatabaseWorkload)
+	case apiconfig.ProxyInstallationObservationMode:
+		return pairedProxyOpener(apiconfig.OpenInstallationObservation)
+	}
+	open := proxyMode(mode)
+	if open == nil {
+		return nil
+	}
+	return func(ctx context.Context, profile apiconfig.ProxyListener) ([]proxyListener, error) {
+		server, release, err := open(ctx, profile.ConfigFile)
+		return []proxyListener{{name: profile.Name, server: server, release: release}}, err
+	}
+}
+
+func pairedProxyOpener(open proxyOpenPair) proxyOpenProfile {
+	return func(ctx context.Context, profile apiconfig.ProxyListener) ([]proxyListener, error) {
+		first, second, release, err := open(ctx, profile.ConfigFile)
+		names := profile.SocketNames()
+		return []proxyListener{
+			{name: names[0], server: first},
+			{name: names[1], server: second, release: proxyRelease(release)},
 		}, err
+	}
+}
+
+func proxyRelease(release func()) func() error {
+	if release == nil {
+		return nil
+	}
+	return func() error {
+		release()
+		return nil
 	}
 }
 
@@ -77,6 +108,10 @@ func validateProxyListener(profile apiconfig.ProxyListener, server *http.Server)
 		}
 		return nil
 	}
+	if profile.Mode == apiconfig.ProxyDatabaseWorkloadMode &&
+		(config.MinVersion != tls.VersionTLS13 || (config.MaxVersion != 0 && config.MaxVersion < tls.VersionTLS13) || config.GetConfigForClient != nil) {
+		return fmt.Errorf("proxy listener %q requires TLS 1.3 for database workloads", profile.Name)
+	}
 	if config.ClientAuth != tls.RequireAndVerifyClientCert || config.ClientCAs == nil || config.MinVersion < tls.VersionTLS12 {
 		return fmt.Errorf("proxy listener %q requires a typed handler and verified mTLS", profile.Name)
 	}
@@ -90,13 +125,19 @@ type proxyListener struct {
 	release func() error
 }
 
-func runProxy(ctx context.Context, path string) (err error) {
+func runProxy(ctx context.Context, path string) error {
 	profiles, err := apiconfig.LoadProxyListeners(path)
 	if err != nil {
 		return err
 	}
-	for _, profile := range profiles {
-		if profile.Mode != installationObservationMode && proxyMode(profile.Mode) == nil {
+	return serveProxy(ctx, profiles, proxyProfileMode)
+}
+
+func serveProxy(ctx context.Context, profiles []apiconfig.ProxyListener, mode func(string) proxyOpenProfile) (err error) {
+	openers := make([]proxyOpenProfile, len(profiles))
+	for i, profile := range profiles {
+		openers[i] = mode(profile.Mode)
+		if openers[i] == nil {
 			return fmt.Errorf("proxy listener %q requires a supported mode", profile.Name)
 		}
 	}
@@ -115,37 +156,23 @@ func runProxy(ctx context.Context, path string) (err error) {
 		}
 	}()
 
-	for _, profile := range profiles {
+	for i, profile := range profiles {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if profile.Mode == installationObservationMode {
-			sample, reader, release, err := apiconfig.OpenInstallationObservation(ctx, profile.ConfigFile)
-			if err != nil {
-				return fmt.Errorf("open proxy listeners %q: %w", profile.Name, err)
+		opened, openErr := openers[i](ctx, profile)
+		listeners = append(listeners, opened...)
+		if openErr != nil {
+			if len(opened) > 1 {
+				return fmt.Errorf("open proxy listeners %q: %w", profile.Name, openErr)
 			}
-			listeners = append(listeners,
-				proxyListener{name: profile.Name + "-sample", server: sample},
-				proxyListener{name: profile.Name + "-readback", server: reader, release: func() error {
-					release()
-					return nil
-				}},
-			)
-			if err := validateProxyListener(profile, sample); err != nil {
+			return fmt.Errorf("open proxy listener %q: %w", profile.Name, openErr)
+		}
+		for _, listener := range opened {
+			profile.Name = listener.name
+			if err := validateProxyListener(profile, listener.server); err != nil {
 				return err
 			}
-			if err := validateProxyListener(profile, reader); err != nil {
-				return err
-			}
-			continue
-		}
-		server, release, err := proxyMode(profile.Mode)(ctx, profile.ConfigFile)
-		if err != nil {
-			return fmt.Errorf("open proxy listener %q: %w", profile.Name, err)
-		}
-		listeners = append(listeners, proxyListener{name: profile.Name, server: server, release: release})
-		if err := validateProxyListener(profile, server); err != nil {
-			return err
 		}
 	}
 
@@ -160,9 +187,12 @@ func runProxy(ctx context.Context, path string) (err error) {
 	}
 
 	group, serving := errgroup.WithContext(ctx)
-	for _, item := range listeners {
+	for i := range listeners {
+		item := &listeners[i]
+		socket := item.socket
+		item.socket = nil // ServeBoundOwner takes ownership after all sockets are bound.
 		group.Go(func() error {
-			if err := apiserver.ServeBoundOwner(serving, item.socket, item.server, item.name); err != nil {
+			if err := apiserver.ServeBoundOwner(serving, socket, item.server, item.name); err != nil {
 				return err
 			}
 			if serving.Err() == nil {

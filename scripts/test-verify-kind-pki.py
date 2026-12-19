@@ -372,6 +372,8 @@ class TrustDistributionTest(unittest.TestCase):
         self.assertEqual(plan["bao-certificates-trust"], (
             "kaname-postgres.ca.crt", "kaname-postgres.ca.crt", {"prt-kaname", "prt-openbao"}))
         self.assertNotIn("trust-kaname-postgres", plan)
+        self.assertEqual(plan["trust-d5-binding-client"], (
+            "d5-binding-client.ca.crt", "ca.crt", {"prt-iori", "prt-openbao"}))
 
     def test_matches_go_json_encoding(self):
         expected = b'{"a":"' + "é".encode() + br'\u2028\u2029","z":"\u003c\u0026\u003e\n"}'
@@ -385,7 +387,7 @@ class TrustDistributionTest(unittest.TestCase):
                                mock.call("bundles.trust.cert-manager.io"), mock.call("configmaps", "-A")])
         self.assertEqual(read.call_count, 3)
         self.assertIs(result, self.documents["configmap", PKI.TRUST_SOURCE, "-n", PKI.TRUST_NAMESPACE])
-        self.assertIn("28 Bundles and 64 exact ConfigMaps", log.getvalue())
+        self.assertIn("29 Bundles and 66 exact ConfigMaps", log.getvalue())
 
     def test_rejects_stale_projection_in_a_former_destination(self):
         documents = deepcopy(self.documents)

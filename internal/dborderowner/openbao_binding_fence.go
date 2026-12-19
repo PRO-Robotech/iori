@@ -209,7 +209,8 @@ func (f *OpenBaoBindingFence) verifyReadEnrollment(ctx context.Context, entry Op
 	if ctx.Err() != nil || !measuredAt.Before(lease.ValidUntil) {
 		return none, ErrUnavailable
 	}
-	return OpenBaoBindingReadEvidence{Read: entry.Read, Enrollment: enrollment, MeasuredAt: measuredAt, ValidUntil: lease.ValidUntil.UTC()}, nil
+	return OpenBaoBindingReadEvidence{Read: entry.Read, Enrollment: enrollment, MeasuredAt: measuredAt,
+		ValidUntil: lease.ValidUntil.UTC(), TokenExplicitMaxTTL: pinned.TokenExplicitMaxTTL}, nil
 }
 
 func (f *OpenBaoBindingFence) attemptReader() OpenBaoBindingEnrollmentReader {

@@ -36,6 +36,7 @@ type DatabaseDataEnrollmentConfirmation struct {
 	Assignment            DatabaseEnrollmentConfirmation
 	Publication           dborderowner.Publication
 	ServerSPKISHA256      [sha256.Size]byte
+	CertificateSHA256     [sha256.Size]byte
 	CertificateSPKISHA256 [sha256.Size]byte
 }
 
@@ -64,9 +65,10 @@ type databaseDataEnrollmentPlan struct {
 	delegation  DatabaseEnrollmentDelegation
 }
 
-// ReconcileBaoDatabaseDataEnrollment installs one immutable cert profile for
-// the publication using the platform controller's Kubernetes auth. The result
-// is the public enrollment entry consumed by the Guard's data issuer.
+// ReconcileBaoDatabaseDataEnrollment installs the publication's immutable
+// cert profile and the proxy's exact readback roles using the platform
+// controller's Kubernetes auth. The result is the public enrollment entry
+// consumed by the Guard's data issuer.
 func ReconcileBaoDatabaseDataEnrollment(ctx context.Context, cfg DatabaseDataEnrollmentReconcileConfig,
 	desired DatabaseDataEnrollmentDesired,
 ) (dborderowner.OpenBaoDatabaseDataIssuerEnrollment, error) {
@@ -111,8 +113,7 @@ func (b baoClient) reconcileDatabaseDataEnrollment(ctx context.Context, cfg Data
 			return time.Time{}, err
 		}
 		previous, current := before.Assignment, fresh.Assignment
-		if current.AssignmentID != previous.AssignmentID || current.AssignmentGeneration != previous.AssignmentGeneration ||
-			current.AssignmentRevision != previous.AssignmentRevision || current.WALGeneration != previous.WALGeneration {
+		if !current.sameAssignment(previous) {
 			return time.Time{}, errors.New("OpenBao database data enrollment assignment or WAL generation changed")
 		}
 		return fresh.Assignment.ValidUntil, ctx.Err()
@@ -121,7 +122,11 @@ func (b baoClient) reconcileDatabaseDataEnrollment(ctx context.Context, cfg Data
 		return none, err
 	}
 	login := DatabaseEnrollmentReconcileConfig{KubernetesJWT: cfg.KubernetesJWT}
-	if err := b.issueDatabaseEnrollmentRoles(ctx, login, plan.delegation, checkCurrent); err != nil {
+	issuer, err := b.newDatabaseEnrollmentRoleIssuer(ctx, login)
+	if err != nil {
+		return none, err
+	}
+	if err := issuer.issue(ctx, []DatabaseEnrollmentKubernetesRole{plan.delegation.Reader, plan.delegation.Writer}, checkCurrent); err != nil {
 		return none, err
 	}
 	reader, readExpiry, err := b.loginDatabaseEnrollment(ctx, login, plan.delegation.Reader)
@@ -152,7 +157,22 @@ func (b baoClient) reconcileDatabaseDataEnrollment(ctx context.Context, cfg Data
 	if err := verifyAuthority(); err != nil {
 		return none, err
 	}
-	if _, err := checkCurrent(ctx); err != nil {
+	publication := plan.desired.Publication
+	probeRoles, err := databaseDataProbeRoles(dborderowner.OpenBaoDatabaseDataFencePin{
+		Scope: publication.Key.Scope, Vault: publication.Vault, Path: publication.Binding.Reference.Path, Role: plan.role.name,
+		ServerSPKISHA256: cfg.ServerSPKISHA256, Enrollment: entry,
+	})
+	if err != nil {
+		return none, err
+	}
+	checkProbePublication := func(ctx context.Context) (time.Time, error) {
+		until, err := checkCurrent(ctx)
+		if err != nil {
+			return time.Time{}, err
+		}
+		return until, b.verifyDatabaseDataRoute(ctx, reader, publication)
+	}
+	if err := issuer.issue(ctx, probeRoles, checkProbePublication); err != nil {
 		return none, err
 	}
 	return entry, nil
@@ -167,11 +187,12 @@ func confirmDatabaseDataEnrollment(ctx context.Context, cfg DatabaseDataEnrollme
 	started := time.Now()
 	publication := desired.Publication
 	fact, err := cfg.Confirm(ctx, publication.Key)
+	der := decodeKindPKIPEM(desired.CertificatePEM, "CERTIFICATE")
 	now := time.Now()
 	fact.Publication.PublishedAt = fact.Publication.PublishedAt.UTC()
 	publication.PublishedAt = publication.PublishedAt.UTC()
 	if err != nil || ctx.Err() != nil || fact.Publication != publication || fact.ServerSPKISHA256 != cfg.ServerSPKISHA256 ||
-		fact.CertificateSPKISHA256 != desired.CertificateSPKISHA256 ||
+		len(der) == 0 || fact.CertificateSHA256 != sha256.Sum256(der) || fact.CertificateSPKISHA256 != desired.CertificateSPKISHA256 ||
 		!fact.Assignment.valid(publication.Key.Scope, publication.Enrollment.Generation, started, now) {
 		return DatabaseDataEnrollmentConfirmation{}, errors.Join(errors.New("OpenBao database data enrollment requires the current confirmed publication and certificate pins"), ctx.Err())
 	}

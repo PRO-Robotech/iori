@@ -92,6 +92,9 @@ func TestBaoChartMatchesSigningRoles(t *testing.T) {
 	}
 	authorities := fullKindPKIProfile.authorities()
 	for ns, profile := range inventory {
+		if slices.Contains(profile.PeerTrust, kindD5BindingClientCA) != (ns == "prt-iori") {
+			t.Errorf("unexpected D5 binding peer trust in %s", ns)
+		}
 		if slices.Contains(profile.PeerTrust, "native-admission-client") {
 			t.Errorf("unexpected native admission client peer trust in %s", ns)
 		}

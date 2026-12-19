@@ -14,6 +14,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"math/big"
 	"net"
 	"net/http"
@@ -202,6 +203,77 @@ func TestProxyWorkloadDeliveryTLSIsModeSpecific(t *testing.T) {
 	}
 }
 
+func TestProxyDatabaseWorkloadUsesNativePairedOwner(t *testing.T) {
+	dir := proxyFixtureDir(t)
+	path := proxyFixtureConfig(t, dir, apiconfig.ProxyListener{
+		Name: "database", Mode: apiconfig.ProxyDatabaseWorkloadMode, ConfigFile: filepath.Join(dir, "unavailable.json"),
+	})
+	if err := runProxy(t.Context(), path); err == nil || !strings.Contains(err.Error(), `open proxy listeners "database":`) {
+		t.Fatalf("proxy did not use the paired database workload owner: %v", err)
+	}
+}
+
+func TestProxyDatabaseWorkloadReleasesPairOnStartupFailure(t *testing.T) {
+	dir := proxyFixtureDir(t)
+	profile := apiconfig.ProxyListener{
+		Name: "database", Mode: apiconfig.ProxyDatabaseWorkloadMode, ConfigFile: filepath.Join(dir, "database.json"),
+	}
+	openFailure := errors.New("fixture owner failed after acquiring resources")
+	for _, tc := range []struct {
+		name, listener, want string
+		change               func(*tls.Config)
+		openErr              error
+	}{
+		{name: "open failure", want: openFailure.Error(), openErr: openFailure},
+		{name: "Guard accepts TLS 1.2", listener: "guard", want: `"database-guard" requires TLS 1.3`,
+			change: func(c *tls.Config) { c.MinVersion = tls.VersionTLS12 }},
+		{name: "metadata does not require a client certificate", listener: "metadata", want: `"database-metadata" requires a typed handler and verified mTLS`,
+			change: func(c *tls.Config) { c.ClientAuth = tls.NoClientCert }},
+		{name: "client can select another metadata TLS policy", listener: "metadata", want: `"database-metadata" requires TLS 1.3`,
+			change: func(c *tls.Config) {
+				c.GetConfigForClient = func(*tls.ClientHelloInfo) (*tls.Config, error) { return &tls.Config{}, nil }
+			}},
+		{name: "metadata bind failure", want: `could not bind proxy listener "database-metadata"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			available, occupied := reserveProxySocket(t), reserveProxySocket(t)
+			address := available.Addr().String()
+			available.Close()
+			guard := &http.Server{Addr: address, Handler: http.NotFoundHandler(), TLSConfig: &tls.Config{
+				MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{{}},
+				ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: x509.NewCertPool(),
+			}}
+			metadata := &http.Server{Addr: occupied.Addr().String(), Handler: http.NotFoundHandler(), TLSConfig: guard.TLSConfig.Clone()}
+			if tc.change != nil {
+				config := metadata.TLSConfig
+				if tc.listener == "guard" {
+					config = guard.TLSConfig
+				}
+				tc.change(config)
+			}
+			releases := 0
+			open := pairedProxyOpener(func(_ context.Context, path string) (*http.Server, *http.Server, func(), error) {
+				if path != profile.ConfigFile {
+					t.Fatalf("paired owner got configuration %q, want %q", path, profile.ConfigFile)
+				}
+				return guard, metadata, func() { releases++ }, tc.openErr
+			})
+			err := serveProxy(t.Context(), []apiconfig.ProxyListener{profile}, func(string) proxyOpenProfile { return open })
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("startup returned %v, want %q", err, tc.want)
+			}
+			if releases != 1 {
+				t.Fatalf("paired provider released %d times, want 1", releases)
+			}
+			rebound, err := net.Listen("tcp", address)
+			if err != nil {
+				t.Fatalf("Guard socket leaked after failed startup: %v", err)
+			}
+			rebound.Close()
+		})
+	}
+}
+
 func TestProxyWALUsesNativeAdmissionProfile(t *testing.T) {
 	dir := proxyFixtureDir(t)
 	wal := proxyJSONFile(t, dir, "wal.json", map[string]any{
@@ -239,6 +311,28 @@ func TestProxyRejectsAmbiguousListenerConfiguration(t *testing.T) {
 		_, err := apiconfig.LoadProxyListeners(path)
 		if err == nil || !strings.Contains(err.Error(), test.want) {
 			t.Fatalf("got %v, want an error containing %q", err, test.want)
+		}
+	}
+}
+
+func TestProxyRejectsPairCollisionsBeforeOpeningProviders(t *testing.T) {
+	dir := proxyFixtureDir(t)
+	for _, tc := range []struct {
+		firstMode, secondMode, secondName, want string
+	}{
+		{apiconfig.ProxyDatabaseWorkloadMode, "registry", "workload-guard", "distinct names"},
+		{apiconfig.ProxyDatabaseWorkloadMode, "registry", "workload-metadata", "distinct names"},
+		{apiconfig.ProxyInstallationObservationMode, "registry", "workload-sample", "distinct names"},
+		{apiconfig.ProxyInstallationObservationMode, "registry", "workload-readback", "distinct names"},
+		{apiconfig.ProxyDatabaseWorkloadMode, apiconfig.ProxyVaultWorkloadMode, "standalone", "cannot combine"},
+	} {
+		first := apiconfig.ProxyListener{Name: "workload", Mode: tc.firstMode, ConfigFile: filepath.Join(dir, "pair.json")}
+		second := apiconfig.ProxyListener{Name: tc.secondName, Mode: tc.secondMode, ConfigFile: filepath.Join(dir, "other.json")}
+		for _, pair := range [][]apiconfig.ProxyListener{{first, second}, {second, first}} {
+			path := proxyFixtureConfig(t, dir, pair...)
+			if err := runProxy(t.Context(), path); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("startup for %+v returned %v, want %q", pair, err, tc.want)
+			}
 		}
 	}
 }

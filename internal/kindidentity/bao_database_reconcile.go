@@ -165,8 +165,7 @@ func databaseEnrollmentCurrentCheck(cfg DatabaseEnrollmentReconcileConfig, desir
 		if err != nil {
 			return time.Time{}, err
 		}
-		if fresh.AssignmentID != before.AssignmentID || fresh.AssignmentGeneration != before.AssignmentGeneration ||
-			fresh.AssignmentRevision != before.AssignmentRevision || fresh.WALGeneration != before.WALGeneration {
+		if !fresh.sameAssignment(before) {
 			return time.Time{}, errors.New("OpenBao database enrollment assignment or WAL generation changed")
 		}
 		return fresh.ValidUntil, ctx.Err()
@@ -193,6 +192,12 @@ func confirmDatabaseEnrollment(ctx context.Context, cfg DatabaseEnrollmentReconc
 		return DatabaseEnrollmentConfirmation{}, errors.Join(errors.New("OpenBao database enrollment needs a fresh WAL-confirmed Environment assignment"), ctx.Err())
 	}
 	return fact, nil
+}
+
+func (fact DatabaseEnrollmentConfirmation) sameAssignment(other DatabaseEnrollmentConfirmation) bool {
+	return fact.Scope == other.Scope && fact.EnrollmentGeneration == other.EnrollmentGeneration &&
+		fact.AssignmentID == other.AssignmentID && fact.AssignmentGeneration == other.AssignmentGeneration &&
+		fact.AssignmentRevision == other.AssignmentRevision && fact.WALGeneration == other.WALGeneration
 }
 
 func (fact DatabaseEnrollmentConfirmation) valid(scope dborderowner.Scope, generation string, start, now time.Time) bool {

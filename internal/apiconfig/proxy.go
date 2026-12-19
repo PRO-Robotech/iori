@@ -8,6 +8,12 @@ import (
 	"regexp"
 )
 
+const (
+	ProxyInstallationObservationMode = "installation-observation"
+	ProxyVaultWorkloadMode           = "openbao-workload"
+	ProxyDatabaseWorkloadMode        = "openbao-database-workload"
+)
+
 var proxyListenerName = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
 
 // ProxyListener selects a named adapter with its original private configuration.
@@ -15,6 +21,18 @@ type ProxyListener struct {
 	Name       string `json:"name"`
 	Mode       string `json:"mode"`
 	ConfigFile string `json:"configFile"`
+}
+
+// SocketNames returns the serving names in the order supplied by the owner.
+func (l ProxyListener) SocketNames() []string {
+	switch l.Mode {
+	case ProxyInstallationObservationMode:
+		return []string{l.Name + "-sample", l.Name + "-readback"}
+	case ProxyDatabaseWorkloadMode:
+		return []string{l.Name + "-guard", l.Name + "-metadata"}
+	default:
+		return []string{l.Name}
+	}
 }
 
 // LoadProxyListeners loads the names and file references of the installed
@@ -37,6 +55,7 @@ func LoadProxyListeners(path string) ([]ProxyListener, error) {
 	}
 	names := make(map[string]bool, len(cfg.Listeners))
 	files := make(map[string]bool, len(cfg.Listeners))
+	var vaultWorkload, databaseWorkload bool
 	for _, listener := range cfg.Listeners {
 		if !proxyListenerName.MatchString(listener.Name) || listener.Mode == "" || !validMaterialPath(listener.ConfigFile) {
 			return nil, errors.New("proxy listeners require a DNS label name, an adapter mode and an absolute configuration file")
@@ -45,6 +64,20 @@ func LoadProxyListeners(path string) ([]ProxyListener, error) {
 			return nil, errors.New("proxy listeners require distinct names and adapter configuration files")
 		}
 		names[listener.Name], files[listener.ConfigFile] = true, true
+		socketNames := listener.SocketNames()
+		if len(socketNames) > 1 {
+			for _, name := range socketNames {
+				if names[name] {
+					return nil, errors.New("proxy listeners require distinct names, including expanded socket names")
+				}
+				names[name] = true
+			}
+		}
+		vaultWorkload = vaultWorkload || listener.Mode == ProxyVaultWorkloadMode
+		databaseWorkload = databaseWorkload || listener.Mode == ProxyDatabaseWorkloadMode
+	}
+	if vaultWorkload && databaseWorkload {
+		return nil, errors.New("proxy cannot combine openbao-workload and openbao-database-workload listeners")
 	}
 	return cfg.Listeners, nil
 }

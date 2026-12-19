@@ -4,6 +4,7 @@
 package dborderowner
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -13,7 +14,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path"
-	"reflect"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -30,17 +30,26 @@ const (
 )
 
 func TestOpenBaoBindingIssuerMintsSingleUseForExactNativeObserver(t *testing.T) {
-	t.Run("shared namespace", func(t *testing.T) { checkOpenBaoBindingIssuerAndObserver(t, false) })
-	t.Run("environment namespace", func(t *testing.T) { checkOpenBaoBindingIssuerAndObserver(t, true) })
+	t.Run("shared namespace", func(t *testing.T) { checkOpenBaoBindingIssuerAndObserver(t, false, 0) })
+	t.Run("environment namespace", func(t *testing.T) { checkOpenBaoBindingIssuerAndObserver(t, true, 0) })
+	t.Run("environment namespace with a five-second role cap", func(t *testing.T) {
+		checkOpenBaoBindingIssuerAndObserver(t, true, OpenBaoScopedBindingMetadataTokenTTL)
+	})
 }
 
-func checkOpenBaoBindingIssuerAndObserver(t *testing.T, scoped bool) {
+func checkOpenBaoBindingIssuerAndObserver(t *testing.T, scoped bool, roleMaxTTL time.Duration) {
 	t.Helper()
 	var expected atomic.Pointer[OpenBaoBindingIssuerEnrollment]
 	var order atomic.Int32
-	ttl := 30 * time.Second
+	configuredTTL := 30 * time.Second
 	if scoped {
-		ttl = 20 * time.Second
+		configuredTTL = 20 * time.Second
+	}
+	ttl, explicitTTL := configuredTTL, configuredTTL.String()
+	response := fixtureBindingCreateReply
+	if roleMaxTTL != 0 {
+		ttl, explicitTTL = roleMaxTTL, ""
+		response = strings.Replace(response, `"lease_duration":15`, `"lease_duration":5`, 1)
 	}
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		enrollment := expected.Load()
@@ -54,14 +63,21 @@ func checkOpenBaoBindingIssuerAndObserver(t *testing.T, scoped bool) {
 		w.Header().Set("Content-Type", "application/json")
 		switch stage {
 		case 3:
-			var got openBaoBindingCreateRequest
-			want := openBaoBindingCreateRequest{Policies: []string{enrollment.Policy}, TTL: ttl.String(), ExplicitMaxTTL: ttl.String(), Type: "service",
+			raw, err := io.ReadAll(r.Body)
+			var want any = openBaoBindingCreateRequest{Policies: []string{enrollment.Policy}, TTL: ttl.String(), ExplicitMaxTTL: explicitTTL, Type: "service",
 				NumUses: 1, Renewable: false, NoDefaultPolicy: true}
+			if roleMaxTTL != 0 {
+				want = openBaoScopedBindingCreateRequest{Policies: enrollment.Policy, TTL: ttl.String(),
+					Type: "service", NumUses: "1", Renewable: "false", NoDefaultPolicy: "true"}
+			}
+			expectedJSON, encodeErr := json.Marshal(want)
+			var wire map[string]json.RawMessage
 			if r.Method != http.MethodPost || r.URL.RequestURI() != "/v1/"+openBaoBindingCreatePath+enrollment.Role ||
-				r.Header.Get("X-Vault-Token") != fixtureBindingIssuerToken || json.NewDecoder(r.Body).Decode(&got) != nil || !reflect.DeepEqual(got, want) {
+				r.Header.Get("X-Vault-Token") != fixtureBindingIssuerToken || err != nil || encodeErr != nil || !bytes.Equal(raw, expectedJSON) ||
+				json.Unmarshal(raw, &wire) != nil || (wire["explicit_max_ttl"] == nil) != (roleMaxTTL != 0) {
 				t.Error("issuer did not request the exact role and single-use bounded credential")
 			}
-			_, _ = w.Write([]byte(fixtureBindingCreateReply))
+			_, _ = w.Write([]byte(response))
 		case 4:
 			if r.Method != http.MethodGet || r.URL.RequestURI() != "/v1/"+enrollment.Read.Path+"?version=1" ||
 				r.Header.Get("X-Vault-Token") != fixtureMetadataToken {
@@ -86,7 +102,7 @@ func checkOpenBaoBindingIssuerAndObserver(t *testing.T, scoped bool) {
 	if scoped {
 		cfg.EnvironmentScoped, observation.EnvironmentScoped = true, true
 		cfg.Vault.Namespace = cfg.Scope.openBaoNamespace()
-		cfg.TokenTTL = ttl
+		cfg.TokenTTL = configuredTTL
 		entry.Read.Vault, observation.Vault, publication.Vault = cfg.Vault, cfg.Vault, cfg.Vault
 		cfg.Enrollments[0] = entry
 		publication.Enrollment = fixtureOpenBaoEnrollment()
@@ -97,7 +113,7 @@ func checkOpenBaoBindingIssuerAndObserver(t *testing.T, scoped bool) {
 			}
 			now := time.Now()
 			return OpenBaoBindingReadEvidence{Read: got.Read, Enrollment: publication.Enrollment, MeasuredAt: now,
-				ValidUntil: now.Add(29 * time.Second)}, nil
+				ValidUntil: now.Add(29 * time.Second), TokenExplicitMaxTTL: roleMaxTTL}, nil
 		}
 	}
 	expected.Store(&entry)

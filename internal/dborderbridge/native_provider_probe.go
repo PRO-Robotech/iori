@@ -5,7 +5,6 @@ package dborderbridge
 
 import (
 	"context"
-	"fmt"
 	"time"
 
 	"golang.org/x/sync/errgroup"
@@ -25,22 +24,11 @@ type NativeDatabaseProviderProbeConfig struct {
 // to the owner serving database offers.
 func OpenNativeOwnerWithProviderProbe(ctx context.Context, owner NativeOwnerConfig, config NativeDatabaseProviderProbeConfig,
 ) (*NativeOwner, dborderowner.DatabaseProviderProbe, error) {
-	cnpg := owner.CNPG
-	profile := config.CNPGProfile
-	if profile == nil || profile.config.Namespace != cnpg.Writer.Namespace || profile.config.Origin != cnpg.Writer.Origin ||
-		profile.config.ServerSPKISHA256 != cnpg.Writer.ServerSPKISHA256 {
-		return nil, nil, dborderowner.ErrInvalid
-	}
-	checkCNPG, err := dbordereffect.NewCNPGProviderProbe(cnpg.Writer, cnpg.Guard, cnpg.Observer.WebhookName, cnpg.Plan.Profile, profile.Read)
+	checkCNPG, checkBao, err := newNativeProviderChecks(owner, config)
 	if err != nil {
-		return nil, nil, fmt.Errorf("CNPG database provider probe: %w", err)
+		return nil, nil, err
 	}
 	bao := owner.OpenBao
-	bao.Enrollment.EnvironmentScoped = owner.Registry.EnvironmentScoped
-	checkBao, err := dbordereffect.NewOpenBaoProviderProbe(bao.Broker, bao.NativeIssuer, bao.Enrollment, config.OpenBao)
-	if err != nil {
-		return nil, nil, fmt.Errorf("OpenBao database provider probe: %w", err)
-	}
 	if owner.Registry.EnvironmentScoped {
 		owner.OpenBao.Current.AttestSource = checkBao.AttestSource
 	} else if config.OpenBao.DatabaseEnrollment != nil {

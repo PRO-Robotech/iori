@@ -97,6 +97,9 @@ func OpenBaoPostStart(ctx context.Context) error {
 			if err != nil {
 				return err
 			}
+			if err := bao.prepareDatabaseDataPKIDelegation(ctx, token, anchors); err != nil {
+				return err
+			}
 			if err := bao.provisionApplications(ctx, token, anchors, unifiedKindPKIProfile); err != nil {
 				return err
 			}

@@ -4,7 +4,6 @@
 package apiconfig
 
 import (
-	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
@@ -25,22 +24,39 @@ import (
 )
 
 type openBaoBindingLeaseOwnerConfiguration struct {
-	Version        int                `json:"version"`
-	InstallationID string             `json:"installationId"`
-	Listen         ControllerListener `json:"listen"`
-	Caller         struct {
-		URI        string `json:"uri"`
-		SPKISHA256 string `json:"spkiSha256"`
-	} `json:"caller"`
-	Timeout              Duration  `json:"timeout"`
-	Database             Database  `json:"database"`
-	WAL                  WALConfig `json:"wal"`
-	SigningSeedFile      string    `json:"signingSeedFile"`
-	SigningPublicKeyFile string    `json:"signingPublicKeyFile"`
+	Version              int                                  `json:"version"`
+	InstallationID       string                               `json:"installationId"`
+	Listen               ControllerListener                   `json:"listen"`
+	Caller               openBaoLeaseCallerConfiguration      `json:"caller"`
+	DataCaller           *openBaoDataLeaseCallerConfiguration `json:"dataCaller,omitempty"`
+	Timeout              Duration                             `json:"timeout"`
+	Database             Database                             `json:"database"`
+	WAL                  WALConfig                            `json:"wal"`
+	SigningSeedFile      string                               `json:"signingSeedFile"`
+	SigningPublicKeyFile string                               `json:"signingPublicKeyFile"`
 }
 
-// OpenOpenBaoBindingLeaseOwner loads the installation's signing identity
-// and exposes it only to the pinned database reference owner over mTLS.
+type openBaoLeaseCallerConfiguration struct {
+	URI        string `json:"uri"`
+	SPKISHA256 string `json:"spkiSha256"`
+}
+
+type openBaoDataLeaseCallerConfiguration struct {
+	URI          string `json:"uri"`
+	SPKISHA256   string `json:"spkiSha256"`
+	ClientCAFile string `json:"clientCAFile,omitempty"`
+}
+
+func (c openBaoLeaseCallerConfiguration) peer(role referencemeta.DatabaseOwnerRole) (referencemeta.DatabaseOwnerPeer, error) {
+	pin, err := ownerFingerprint(c.SPKISHA256)
+	if err != nil || pin == ([sha256.Size]byte{}) || !ownerhttp.ValidPeerURI(c.URI) {
+		return referencemeta.DatabaseOwnerPeer{}, errors.New("invalid OpenBao binding lease caller")
+	}
+	return referencemeta.DatabaseOwnerPeer{Role: role, URI: c.URI, SPKISHA256: pin}, nil
+}
+
+// OpenOpenBaoBindingLeaseOwner exposes the installation's signing identity
+// over mTLS to the database reference owner and the separately enrolled data broker.
 func OpenOpenBaoBindingLeaseOwner(ctx context.Context, path string) (*http.Server, func(), error) {
 	raw, err := readMaterial(path, maxConfigSize, false)
 	if err != nil {
@@ -52,26 +68,25 @@ func OpenOpenBaoBindingLeaseOwner(ctx context.Context, path string) (*http.Serve
 		return nil, nil, err
 	}
 	timeout := cfg.Timeout.Value()
-	callerPin, err := ownerFingerprint(cfg.Caller.SPKISHA256)
-	if cfg.Version != 1 || !installationIDPattern.MatchString(cfg.InstallationID) || timeout <= 0 ||
-		timeout > 3*time.Second || !ownerhttp.ValidPeerURI(cfg.Caller.URI) || err != nil || callerPin == ([sha256.Size]byte{}) {
+	caller, err := cfg.Caller.peer(referencemeta.DatabaseDeclarationRole)
+	if cfg.Version != 1 || !installationIDPattern.MatchString(cfg.InstallationID) || timeout <= 0 || timeout > 3*time.Second || err != nil {
 		return nil, nil, errors.New("invalid OpenBao binding lease installation or caller")
 	}
-	caller := referencemeta.DatabaseOwnerPeer{Role: referencemeta.DatabaseDeclarationRole, URI: cfg.Caller.URI, SPKISHA256: callerPin}
-	server, err := databaseOrderMetadataListener(cfg.Listen, []referencemeta.DatabaseOwnerPeer{caller}, timeout)
+	peers := []referencemeta.DatabaseOwnerPeer{caller}
+	var dataCaller referencemeta.DatabaseOwnerPeer
+	var dataCAFile string
+	if cfg.DataCaller != nil {
+		dataProfile := openBaoLeaseCallerConfiguration{URI: cfg.DataCaller.URI, SPKISHA256: cfg.DataCaller.SPKISHA256}
+		dataCaller, err = dataProfile.peer(referencemeta.DatabaseVerifierRole)
+		if err != nil || dataCaller.URI == caller.URI || dataCaller.SPKISHA256 == caller.SPKISHA256 {
+			return nil, nil, errors.New("OpenBao data lease requires a separate enrolled caller")
+		}
+		peers = append(peers, dataCaller)
+		dataCAFile = cfg.DataCaller.ClientCAFile
+	}
+	server, err := openBaoBindingLeaseListener(cfg.Listen, peers, dataCAFile, timeout)
 	if err != nil {
 		return nil, nil, err
-	}
-	server.TLSConfig.MinVersion = tls.VersionTLS13
-	verifyEnrolledPeer := server.TLSConfig.VerifyConnection
-	server.TLSConfig.VerifyConnection = func(state tls.ConnectionState) error {
-		now := time.Now()
-		for _, chain := range state.VerifiedChains {
-			if ownerhttp.CertificateChainValidAt(chain, now) {
-				return verifyEnrolledPeer(state)
-			}
-		}
-		return errors.New("OpenBao binding lease peer certificate is outside its validity interval")
 	}
 	walTLS, err := (ReferenceOwner{Owner: cfg.WAL.Owner, Timeout: cfg.WAL.Timeout}).load()
 	if err != nil {
@@ -86,7 +101,13 @@ func OpenOpenBaoBindingLeaseOwner(ctx context.Context, path string) (*http.Serve
 		{&server.TLSConfig.Certificates[0], x509.ExtKeyUsageServerAuth},
 		{&walTLS.ClientCertificate, x509.ExtKeyUsageClientAuth},
 	}
-	if err := databaseReferenceSeparateIdentities([]string{caller.URI, walTLS.PeerURI}, callerPin, signingPublic, identities, nil); err != nil {
+	reserved := []string{caller.URI, walTLS.PeerURI}
+	var extraPins [][sha256.Size]byte
+	if cfg.DataCaller != nil {
+		reserved = append(reserved, dataCaller.URI)
+		extraPins = append(extraPins, dataCaller.SPKISHA256)
+	}
+	if err := databaseReferenceSeparateIdentities(reserved, caller.SPKISHA256, signingPublic, identities, extraPins); err != nil {
 		return nil, nil, errors.New("OpenBao binding lease requires independent transport and signing identities")
 	}
 	wal, err := walauthority.New(walauthority.Config{InstallationID: cfg.InstallationID, Profile: cfg.WAL.Profile,
@@ -108,8 +129,59 @@ func OpenOpenBaoBindingLeaseOwner(ctx context.Context, path string) (*http.Serve
 		signer.Close()
 		return nil, nil, err
 	}
-	server.Handler = openBaoBindingLeaseHandler(cfg.InstallationID, caller, timeout, signer.Sign)
+	metadata := openBaoBindingLeaseHandler(cfg.InstallationID, caller, timeout, signer.Sign)
+	var data http.Handler
+	if cfg.DataCaller != nil {
+		data = openBaoDataLeaseHandler(cfg.InstallationID, dataCaller, timeout, func(scope dborderowner.Scope) (databaseDataLeaseRegistry, error) {
+			// Only the enrolled broker can select a scope within this installation.
+			// The signer matches the exact coordinates against the active registry.
+			return signer.DatabaseData(scope)
+		})
+	}
+	server.Handler = openBaoBindingLeaseRoutes(metadata, data)
 	return server, signer.Close, nil
+}
+
+func openBaoBindingLeaseListener(listen ControllerListener, peers []referencemeta.DatabaseOwnerPeer, dataCAFile string, timeout time.Duration) (*http.Server, error) {
+	server, err := databaseOrderMetadataListener(listen, peers, timeout)
+	if err != nil {
+		return nil, err
+	}
+	if dataCAFile != "" {
+		raw, err := readMaterial(dataCAFile, maxCertificateSize, false)
+		if err != nil || !server.TLSConfig.ClientCAs.AppendCertsFromPEM(raw) {
+			return nil, errors.New("could not load the OpenBao data lease caller CA")
+		}
+	}
+	server.TLSConfig.MinVersion = tls.VersionTLS13
+	verifyEnrolledPeer := server.TLSConfig.VerifyConnection
+	server.TLSConfig.VerifyConnection = func(state tls.ConnectionState) error {
+		now := time.Now()
+		for _, chain := range state.VerifiedChains {
+			if ownerhttp.CertificateChainValidAt(chain, now) {
+				return verifyEnrolledPeer(state)
+			}
+		}
+		return errors.New("OpenBao binding lease peer certificate is outside its validity interval")
+	}
+	return server, nil
+}
+
+func openBaoBindingLeaseRoutes(metadata, data http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.RequestURI() {
+		case DatabaseReferenceLeasePath:
+			metadata.ServeHTTP(w, r)
+			return
+		case DatabaseDataEnrollmentPath, DatabaseDataLeasePath:
+			if data != nil {
+				data.ServeHTTP(w, r)
+				return
+			}
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		http.NotFound(w, r)
+	})
 }
 
 func loadD5LeaseSigningKey(seedFile, publicFile string) ([]byte, ed25519.PublicKey, error) {
@@ -161,25 +233,12 @@ func openBaoBindingLeaseHandler(installation string, caller referencemeta.Databa
 			http.Error(w, "forbidden", http.StatusForbidden)
 			return
 		}
-		contentTypes := r.Header.Values("Content-Type")
-		if len(contentTypes) != 1 || len(r.Header.Values("Content-Encoding")) != 0 {
-			http.Error(w, "expected JSON", http.StatusUnsupportedMediaType)
+		raw, ok := readOpenBaoLeaseRequest(w, r, 64<<10)
+		if !ok {
 			return
 		}
-		media, params, err := mime.ParseMediaType(contentTypes[0])
-		if err != nil || media != "application/json" ||
-			(len(params) != 0 && (len(params) != 1 || !strings.EqualFold(params["charset"], "utf-8"))) {
-			http.Error(w, "expected JSON", http.StatusUnsupportedMediaType)
-			return
-		}
-		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 64<<10))
 		var request dborderowner.OpenBaoBindingFenceRequest
-		if err != nil || json.Unmarshal(raw, &request) != nil {
-			http.Error(w, "invalid lease request", http.StatusBadRequest)
-			return
-		}
-		canonical, err := json.Marshal(request)
-		if err != nil || !bytes.Equal(raw, canonical) || request.Enrollment.Enrollment.Read.Scope.InstallationID != installation {
+		if !decodeOpenBaoLeaseJSON(raw, &request) || request.Enrollment.Enrollment.Read.Scope.InstallationID != installation {
 			http.Error(w, "invalid lease request", http.StatusBadRequest)
 			return
 		}
@@ -200,6 +259,26 @@ func openBaoBindingLeaseHandler(installation string, caller referencemeta.Databa
 			_ = json.NewEncoder(w).Encode(signed)
 		}
 	})
+}
+
+func readOpenBaoLeaseRequest(w http.ResponseWriter, r *http.Request, limit int64) ([]byte, bool) {
+	contentTypes := r.Header.Values("Content-Type")
+	if len(contentTypes) != 1 || len(r.Header.Values("Content-Encoding")) != 0 {
+		http.Error(w, "expected JSON", http.StatusUnsupportedMediaType)
+		return nil, false
+	}
+	media, params, err := mime.ParseMediaType(contentTypes[0])
+	if err != nil || media != "application/json" ||
+		(len(params) != 0 && (len(params) != 1 || !strings.EqualFold(params["charset"], "utf-8"))) {
+		http.Error(w, "expected JSON", http.StatusUnsupportedMediaType)
+		return nil, false
+	}
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
+	if err != nil {
+		http.Error(w, "invalid lease request", http.StatusBadRequest)
+		return nil, false
+	}
+	return raw, true
 }
 
 func validOpenBaoLeaseCaller(state *tls.ConnectionState, caller referencemeta.DatabaseOwnerPeer) bool {

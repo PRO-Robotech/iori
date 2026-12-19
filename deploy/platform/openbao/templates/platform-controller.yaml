@@ -208,9 +208,16 @@ spec:
             limits:
               cpu: 250m
               memory: 128Mi
+          env:
+            - name: IORI_CONTROLLER_POD_NAME
+              valueFrom: {fieldRef: {fieldPath: metadata.name}}
+            - name: IORI_CONTROLLER_POD_UID
+              valueFrom: {fieldRef: {fieldPath: metadata.uid}}
           volumeMounts:
             - {name: ca-api, mountPath: /var/run/iori/kind-identity/kubernetes, readOnly: true}
             - {name: consumer-ca, mountPath: /var/run/iori/consumer-ca, readOnly: true}
+            - {name: database-auth, mountPath: /var/run/iori/bao-database-auth, readOnly: true}
+            - {name: database-pki-auth, mountPath: /var/run/iori/bao-database-pki-auth, readOnly: true}
             {{- range $agent := $agents }}
             - name: {{ $agent.socketVolume }}
               mountPath: {{ $agent.socketPath }}
@@ -225,6 +232,30 @@ spec:
               - configMap:
                   name: kube-root-ca.crt
                   items: [{key: ca.crt, path: ca.crt}]
+        - name: database-auth
+          projected:
+            defaultMode: 0440
+            sources:
+              - serviceAccountToken:
+                  audience: "iori://kind/iori-database-policy-issuer"
+                  expirationSeconds: 600
+                  path: policy-token
+              - serviceAccountToken:
+                  audience: "iori://kind/iori-database-role-issuer"
+                  expirationSeconds: 600
+                  path: role-token
+        - name: database-pki-auth
+          projected:
+            defaultMode: 0440
+            sources:
+              - serviceAccountToken:
+                  audience: "iori://kind/iori-database-pki-reader"
+                  expirationSeconds: 600
+                  path: reader-token
+              - serviceAccountToken:
+                  audience: "iori://kind/iori-database-pki-writer"
+                  expirationSeconds: 600
+                  path: writer-token
         - name: consumer-ca
           projected:
             defaultMode: 0444

@@ -213,6 +213,11 @@ func (profile kindPKIProfile) authorities() []string {
 			seen[role.authority] = true
 		}
 	}
+	// Unified Kind enrolls database publications dynamically, so its D5
+	// intermediate is required even without the static d5-mount-read role.
+	if !seen[kindD5BindingClientCA] {
+		result = append(result, kindD5BindingClientCA)
+	}
 	return append(result, kindOperatorAuthority)
 }
 
@@ -289,18 +294,23 @@ func (b baoClient) prepareKindPKI(ctx context.Context, token string, profile kin
 		anchors[role.authority+".ca.crt"] = intermediate.Certificate
 		issuers[role.authority] = signer
 	}
-	// The maintenance listener must never accept workload certificates.
-	// Prepare its trust anchor without issuing an operator identity or giving
-	// a system ServiceAccount an operator signing privilege.
-	const operatorMount = "pki-" + kindOperatorAuthority
-	if err := b.mountKindPKI(ctx, token, operatorMount, kindPKICATTL); err != nil {
-		return nil, err
+	// The operator trust and any D5 authority with no static leaf need only
+	// their intermediates at bootstrap. Database signing grants are installed
+	// for confirmed publications later.
+	for _, authority := range profile.authorities() {
+		if issuers[authority] != "" {
+			continue
+		}
+		mount := "pki-" + authority
+		if err := b.mountKindPKI(ctx, token, mount, kindPKICATTL); err != nil {
+			return nil, err
+		}
+		intermediate, err := b.prepareKindIntermediate(ctx, token, mount, root.IssuerID, rootCA, rootPEM, keys)
+		if err != nil {
+			return nil, fmt.Errorf("OpenBao Kind %s trust: %w", authority, err)
+		}
+		anchors[authority+".ca.crt"] = intermediate.Certificate
 	}
-	operator, err := b.prepareKindIntermediate(ctx, token, operatorMount, root.IssuerID, rootCA, rootPEM, keys)
-	if err != nil {
-		return nil, fmt.Errorf("OpenBao operator trust: %w", err)
-	}
-	anchors[kindOperatorAuthority+".ca.crt"] = operator.Certificate
 
 	// A single-certificate Bundle in trust-manager v0.26.0 ends exactly
 	// at the PEM footer. Use those same bytes for JWT configuration, the

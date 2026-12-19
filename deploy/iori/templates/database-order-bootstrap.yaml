@@ -49,6 +49,9 @@ data:
     CREATE SCHEMA iori_openbao_lease AUTHORIZATION iori_db_order_installer;
     REVOKE ALL ON SCHEMA iori_db_order, iori_openbao_lease FROM PUBLIC;
     {{- if $unified }}
+    -- PostgreSQL 18 grants this function to PUBLIC on a stock database.
+    -- Keep WAL identity reads scoped to explicitly authorized roles in Iori.
+    REVOKE EXECUTE ON FUNCTION pg_catalog.pg_control_system() FROM PUBLIC;
     SET LOCAL ROLE iori_db_order_installer;
     {{- range $name := list "schema.sql" "effects.sql" "qualification.sql" "scope_enrollment_grants.sql" "openbao-binding-leases.sql" }}
     {{- $path := printf "files/kind/sql/database-order/%s" $name }}
@@ -58,7 +61,8 @@ data:
     RESET ROLE;
     -- Make the WAL identity grants independent of the installer's temporary grant option.
     GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO iori_db_order_runtime, iori_db_order_metadata,
-        iori_db_order_qualification, iori_db_order_scope_registrar, iori_db_order_scope_directory;
+        iori_db_order_qualification, iori_db_order_scope_registrar, iori_db_order_scope_directory,
+        iori_openbao_lease_signer, iori_openbao_lease_manager;
     REVOKE EXECUTE ON FUNCTION pg_catalog.pg_control_system() FROM iori_db_order_installer CASCADE;
     {{- if not (regexMatch "^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$" $.Values.installationId) }}
     {{- fail "database order requires a valid installationId" }}
