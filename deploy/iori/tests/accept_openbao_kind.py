@@ -72,6 +72,7 @@ APPLICATION_ROLES = {
     "role02c272c55c094e54", "rol862867c9af78ae1ff", "rol125f4a663a1b4206d", "role154357b4cfd85be9",
 }
 WORKLOAD_USE_ROLE = "rol194df6dc521732ed8"
+WORKLOAD_GRANT_IDENTITY_FIELDS = ("bindingId", "serviceAccountId", "roleId", "environmentId", "projectId", "target")
 KANAME = "https://kaname.prt-kaname.svc.cluster.local:9096"
 PORTALS = (
     ("primary", "https://iori-api.prt-iori.svc.cluster.local"),
@@ -224,12 +225,12 @@ CATALOG_FAILURES = {
     b"invalid Iori Vault list response": "Iori returned an invalid catalog list response",
     b"invalid Iori Vault item response": "Iori returned an invalid catalog item response",
 }
+WORKLOAD_BINDING_REVOKED = b"Kaname revoked the exact workload grant"
 WORKLOAD_BINDING_WAIT_FAILURES = {
     b"workload commands require the current Iori browser login at ACR 2":
         "workload verification requires Iori sign-in at ACR 2",
     b"Kaname registration credential verification failed": "workload verification failed the Kaname registration credential check",
     b"Kaname rejected the credential": "Kaname rejected the workload verification credential (HTTP 401)",
-    b"Kaname revoked the exact workload grant": "the exact Kaname workload grant was revoked",
     b"Kaname no longer reports the exact workload binding as ACTIVE": "the exact Kaname workload binding lost ACTIVE status",
     b"Kaname did not confirm the exact workload binding status": "Kaname returned an invalid workload binding status",
     b"context canceled": "workload grant verification was canceled",
@@ -320,6 +321,10 @@ class StatusRateLimited(AcceptanceFailure):
 
 class SpecValidationUnavailable(AcceptanceFailure):
     """A complete dependency failure for the read-only ValidateSpec command."""
+
+
+class WorkloadGrantRevoked(AcceptanceFailure):
+    """The exact Kaname binding GET refused confirmation because the grant was revoked."""
 
 
 class AssignmentUnavailable(AcceptanceFailure):
@@ -424,6 +429,8 @@ def workload_binding_reply_lines(body, binding_id):
     # The exact read reports the binding ID only on failure during the Kaname check.
     elif len(lines) == 2 and lines[0] == b"Kaname workload binding " + binding_id.encode():
         failure = lines[1]
+        if failure == WORKLOAD_BINDING_REVOKED:
+            raise WorkloadGrantRevoked("the exact Kaname workload grant was revoked")
         prefix = b"workload_grant_read_failed during the exact binding GET. "
         grant_error = WORKLOAD_GRANT_FAILURE.fullmatch(failure)
         if failure.startswith(prefix):
@@ -3226,8 +3233,11 @@ class Acceptance:
         for kind, target, grant in grants:
             receipt = self.command(console, "revoke the exact " + kind + " grant", "workload", "revoke",
                                    *target, "--binding", grant["bindingId"])
-            require(receipt["status"] == "REVOKED" and receipt["bindingId"] == grant["bindingId"],
+            require(receipt.get("status") == "REVOKED" and
+                    all(receipt.get(field) == grant[field] for field in WORKLOAD_GRANT_IDENTITY_FIELDS),
                     "unexpected revocation receipt")
+        for kind, target, grant in grants:
+            self.verify_revoked_grant(console, kind, target, grant)
         rollback = self.write_revision(console, "roll back to the worker without bindings", "rollback", "--env", env,
                                        "--to", first, intent="revert.intent.json", timeout=105)["revision"]
         require(int(rollback) == int(scaled) + 1, "rollback did not create a new revision")
@@ -3244,9 +3254,18 @@ class Acceptance:
     def verify_existing_grant(self, console, kind, target, grant):
         current = self.command(console, "verify the original " + kind + " grant after scaling",
                                "workload", "grant", *target, "--binding", grant["bindingId"])
-        require(current.get("status") == "ACTIVE" and all(current.get(k) == grant[k] for k in
-                ("bindingId", "serviceAccountId", "roleId", "environmentId", "projectId", "target")),
+        require(current.get("status") == "ACTIVE" and
+                all(current.get(field) == grant[field] for field in WORKLOAD_GRANT_IDENTITY_FIELDS),
                 "the workload grant changed during scaling")
+
+    def verify_revoked_grant(self, console, kind, target, grant):
+        # With --binding the CLI checks the original grant without creating one.
+        try:
+            self.command(console, "verify the exact " + kind + " grant GET refuses confirmation after revocation",
+                         "workload", "grant", *target, "--binding", grant["bindingId"])
+        except WorkloadGrantRevoked:
+            return
+        raise AcceptanceFailure("exact workload grant GET unexpectedly succeeded after revocation")
 
     def verify_delivery(self, account, app, env, revision, image, *, replicas=1, bound=True):
         self.phase("verify federated delivery with version 1 bindings" if bound else

@@ -970,6 +970,45 @@ class AdminStreamTest(unittest.TestCase):
         writer.write(success + b"iori> ")
         self.assertEqual(stream.reply(workload_binding_id=self.binding_id), {"status": "ACTIVE"})
 
+    def test_revoked_grant_check_accepts_only_the_exact_refusal(self):
+        target = ("--app-intent", "first.intent.json", "--env", "ien-00000000000000001",
+                  "--secret", "ise-00000000000000001")
+        revoked = b"Kaname revoked the exact workload grant\n"
+        cases = {
+            "exact revocation": (self.binding_notice + revoked, None),
+            "success": (b'{"status":"ACTIVE"}\n', "unexpectedly succeeded after revocation"),
+            "dependency unavailable": (self.revision_503, "HTTP 503"),
+            "authentication failure": (self.binding_notice + b"Kaname rejected the credential\n", "HTTP 401"),
+            "read denied": (self.binding_notice +
+                            b"workload_grant_read_failed during the exact binding GET. Kaname denied the request\n",
+                            "HTTP 403"),
+            "missing binding": (self.binding_notice +
+                                b"workload_grant_read_failed during the exact binding GET. Kaname resource was not found\n",
+                                "HTTP 404"),
+            "different binding": (self.binding_notice.replace(b"00001", b"00002") + revoked, "unrecognized"),
+            "missing binding notice": (revoked, "unrecognized"),
+            "missing response": (b"", "incomplete"),
+            "additional diagnostic": (self.binding_notice + revoked + b"private diagnostic\n", "unrecognized"),
+        }
+        for case, (frame, failure) in cases.items():
+            with self.subTest(case=case):
+                runner = acceptance.Acceptance()
+                stream, writer = self.stream()
+                writer.write(frame + b"iori> ")
+                log = io.StringIO()
+                with patch.object(runner, "ensure_sign_in") as sign_in, patch.object(stream, "command") as send, \
+                        redirect_stdout(log):
+                    grant = {"bindingId": self.binding_id}
+                    if failure is None:
+                        runner.verify_revoked_grant(stream, "secret", target, grant)
+                    else:
+                        with self.assertRaisesRegex(acceptance.AcceptanceFailure, failure) as error:
+                            runner.verify_revoked_grant(stream, "secret", target, grant)
+                        self.assertNotIn("private diagnostic", str(error.exception))
+                sign_in.assert_called_once_with(stream, acceptance.PORTALS)
+                send.assert_called_once_with("workload", "grant", *target, "--binding", self.binding_id)
+                self.assertNotIn("private diagnostic", log.getvalue())
+
     def stream(self):
         streams = ExitStack()
         self.addCleanup(streams.close)
@@ -2709,6 +2748,67 @@ class AssignmentTest(unittest.TestCase):
                 with self.assertRaisesRegex(acceptance.AcceptanceFailure, message):
                     self.run_assignment(console)
                 self.assertEqual(console.command.call_count, calls)
+
+
+class WorkerBindingTrialTest(unittest.TestCase):
+    def test_both_exact_grant_reads_refuse_confirmation_before_unbound_rollback(self):
+        runner = acceptance.Acceptance()
+        console = Mock(spec=acceptance.AdminStream)
+        console.reply.side_effect = lambda **options: acceptance.AdminStream.reply(console, **options)
+        runner.ensure_sign_in = Mock()
+        runner.validate_spec = Mock(return_value={"valid": True})
+        runner.write_revision = Mock(side_effect=[{"revision": value} for value in ("2", "3", "4")])
+        runner.observe = Mock()
+        runner.verify_delivery = Mock(side_effect=[set(), {"bound-pod"}, {"scaled-1", "scaled-2"}, set()])
+        runner.service_account_uid = Mock(return_value="initial-sa-uid")
+        account, app, env, image = "account", "app", "environment", "image"
+        items = []
+        for kind, item_id, binding_id in (("secret", "ise-" + "1" * 17, "acb" + "1" * 17),
+                                          ("config", "icf-" + "2" * 17, "acb" + "2" * 17)):
+            binding = {"kind": kind, "envName": "SMOKE_" + kind.upper(), "key": "key",
+                       "ref": {"id": item_id, "version": "1"}}
+            target = ("--app-intent", "first.intent.json", "--env", env, "--" + kind, item_id)
+            grant = {"bindingId": binding_id, "serviceAccountId": "sva" + "3" * 17,
+                     "projectId": "prj" + "4" * 17, "environmentId": env,
+                     "roleId": acceptance.WORKLOAD_USE_ROLE, "target": {"type": "iori." + kind, "id": item_id},
+                     "status": "ACTIVE"}
+            items.append((binding, target, grant, (None, None)))
+        runner.item = Mock(side_effect=items)
+
+        def receipt(grant):
+            return json.dumps(grant).encode() + b"\n"
+
+        console.reply_body.side_effect = [
+            *(receipt(grant) for _, _, grant, _ in items),
+            *(receipt({**grant, "status": "REVOKED"}) for _, _, grant, _ in items),
+            *(f"Kaname workload binding {grant['bindingId']}\nKaname revoked the exact workload grant\n".encode()
+              for _, _, grant, _ in items),
+        ]
+        events = Mock()
+        events.attach_mock(console.command, "command")
+        events.attach_mock(runner.write_revision, "write")
+        with redirect_stdout(io.StringIO()):
+            runner.bindings_trial(console, account, app, env, image, "1")
+
+        reads = [call.command("workload", "grant", *target, "--binding", grant["bindingId"])
+                 for _, target, grant, _ in items]
+        revokes = [call.command("workload", "revoke", *target, "--binding", grant["bindingId"])
+                   for _, target, grant, _ in items]
+        self.assertEqual(events.mock_calls, [
+            call.write(console, ANY, "deploy", "--env", env, "--spec", "bindings.yaml",
+                       intent="bound.intent.json", timeout=110),
+            call.write(console, ANY, "deploy", "--env", env, "--spec", "scaled.yaml",
+                       intent="scaled.intent.json", timeout=110),
+            *reads, *revokes, *reads,
+            call.write(console, ANY, "rollback", "--env", env, "--to", "1",
+                       intent="revert.intent.json", timeout=105),
+        ])
+        self.assertEqual(runner.verify_delivery.call_args_list, [
+            call(account, app, env, "1", image, bound=False),
+            call(account, app, env, "2", image),
+            call(account, app, env, "3", image, replicas=2),
+            call(account, app, env, "4", image, bound=False),
+        ])
 
 
 class VaultItemTest(unittest.TestCase):
