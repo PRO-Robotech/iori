@@ -296,17 +296,37 @@ func TestWALDiagnosticsCorrelateOwnerDeadlineAnd503(t *testing.T) {
 }
 
 func TestWALDiagnosticsCorrelateCanceledConfirm(t *testing.T) {
+	for _, stage := range []string{"request_written", "response_started"} {
+		t.Run(stage, func(t *testing.T) {
+			testWALCanceledConfirm(t, stage)
+		})
+	}
+}
+
+func testWALCanceledConfirm(t *testing.T, stage string) {
 	events := captureWALDiagnostics(t)
 	arrived, written := make(chan struct{}), make(chan struct{})
+	firstByte, release := make(chan struct{}), make(chan struct{})
+	allowReply := sync.OnceFunc(func() { close(release) })
+	defer allowReply()
 	owner := mustTestOwner(t, testOwnerConfig(), admissionReaderFunc(func(ctx context.Context, _ string) (Admission, error) {
 		close(arrived)
 		<-ctx.Done()
+		// The final 503 must not race the client's snapshot of its last HTTP event.
+		<-release
 		return Admission{}, ctx.Err()
 	}), streamObserverFunc(stableTestStream))
-	client := testClient(t, owner.ServeHTTP)
+	client := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if stage == "response_started" {
+			// Give the transport a real first byte without a final status.
+			w.WriteHeader(http.StatusEarlyHints)
+		}
+		owner.ServeHTTP(w, r)
+	})
 	ctx, cancel := context.WithCancel(access.WithTraceID(t.Context(), "private-untrusted-context-value"))
 	defer cancel()
 	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		GotFirstResponseByte: func() { close(firstByte) },
 		WroteRequest: func(info httptrace.WroteRequestInfo) {
 			if info.Err == nil {
 				close(written)
@@ -321,10 +341,14 @@ func TestWALDiagnosticsCorrelateCanceledConfirm(t *testing.T) {
 	}()
 	waitWALDiagnostic(t, arrived)
 	waitWALDiagnostic(t, written)
+	if stage == "response_started" {
+		waitWALDiagnostic(t, firstByte)
+	}
 	cancel()
 	if err := waitWALDiagnostic(t, result); !errors.Is(err, errUnavailable) {
 		t.Fatalf("Confirm = %v", err)
 	}
+	allowReply()
 
 	first, firstRaw := nextWALDiagnostic(t, events)
 	second, secondRaw := nextWALDiagnostic(t, events)
@@ -336,7 +360,7 @@ func TestWALDiagnosticsCorrelateCanceledConfirm(t *testing.T) {
 		t.Fatalf("owner diagnostic = %v", first)
 	}
 	if second["msg"] != "WAL client verification unavailable" || second["phase"] != confirmPhase ||
-		second["stage"] != "request_written" || second["parent_context"] != "canceled" || second["call_context"] != "canceled" ||
+		second["stage"] != stage || second["parent_context"] != "canceled" || second["call_context"] != "canceled" ||
 		second["request_id"] != nil || second["http_status"] != nil ||
 		first["wal_request_ref"] == nil || second["wal_request_ref"] != first["wal_request_ref"] {
 		t.Fatalf("client diagnostic = %v", second)
