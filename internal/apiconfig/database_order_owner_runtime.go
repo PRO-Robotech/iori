@@ -39,6 +39,18 @@ type NativeDatabaseOrderRuntime struct {
 // Before effects can run it acquires the webhook's address. Source fluctuations
 // do not terminate the process or create a retry of a native physical write.
 func RunNativeDatabaseOrderOwner(ctx context.Context, config NativeDatabaseOrderRuntime) error {
+	return runNativeDatabaseOrderOwner(ctx, config, nil)
+}
+
+func runNativeDatabaseOrderOwner(ctx context.Context, config NativeDatabaseOrderRuntime,
+	installed *dbordereffect.CNPGInstallationAdmission,
+) error {
+	if ctx == nil {
+		return dborderowner.ErrInvalid
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if config.PollInterval <= 0 || config.DiscoveryTimeout <= 0 || config.ReconcileTimeout <= 0 {
 		return errors.New("database order owner requires explicit positive polling and operation durations")
 	}
@@ -48,15 +60,18 @@ func RunNativeDatabaseOrderOwner(ctx context.Context, config NativeDatabaseOrder
 	if err := config.loadWriterGuard(); err != nil {
 		return err
 	}
-	server, err := databaseOrderAdmissionListener(&config)
+	server, err := databaseOrderAdmissionListener(&config, installed)
 	if err != nil {
 		return err
 	}
-	listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp", server.Addr)
-	if err != nil {
-		return errors.New("could not bind the database order admission listener")
+	var listener net.Listener
+	if server != nil {
+		listener, err = (&net.ListenConfig{}).Listen(ctx, "tcp", server.Addr)
+		if err != nil {
+			return errors.New("could not bind the database order admission listener")
+		}
+		defer listener.Close()
 	}
-	defer listener.Close()
 	var owner *dborderbridge.NativeOwner
 	var provider NativeDatabaseProviderRuntime
 	var providerServer *http.Server
@@ -91,18 +106,51 @@ func RunNativeDatabaseOrderOwner(ctx context.Context, config NativeDatabaseOrder
 			providerServer.Handler = databaseProviderProbeHandler(provider, config.Owner.Registry.Scope, probe)
 		}
 	}
-	server.Handler = owner.Admission
-	group, running := errgroup.WithContext(ctx)
-	group.Go(func() error { return apiserver.ServeBoundOwner(running, listener, server, "database order admission") })
+	var workers []func(context.Context) error
+	if server != nil {
+		server.Handler = owner.Admission
+		workers = append(workers, func(running context.Context) error {
+			return apiserver.ServeBoundOwner(running, listener, server, "database order admission")
+		})
+	}
 	if providerServer != nil {
-		group.Go(func() error {
+		workers = append(workers, func(running context.Context) error {
 			return apiserver.ServeBoundOwner(running, providerListener, providerServer, "database provider probe")
 		})
 	}
-	group.Go(func() error {
+	workers = append(workers, func(running context.Context) error {
 		runDatabaseOrderPoll(running, owner.Coordinator, config)
 		return nil
 	})
+	return runDatabaseOrderOwnerWorkers(ctx, installed, owner.Admission, workers...)
+}
+
+func runDatabaseOrderOwnerWorkers(ctx context.Context, installed *dbordereffect.CNPGInstallationAdmission,
+	admission http.Handler, workers ...func(context.Context) error,
+) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	var release func()
+	if installed != nil {
+		var err error
+		release, err = installed.Activate(admission)
+		if err != nil {
+			return err
+		}
+		// The caller closes the owner after this function returns. Release
+		// joins any outstanding reviews before that close, including when an
+		// independently failing worker has already started the release.
+		defer release()
+	}
+	group, running := errgroup.WithContext(ctx)
+	if release != nil {
+		stop := context.AfterFunc(running, release)
+		defer stop()
+	}
+	for _, worker := range workers {
+		group.Go(func() error { return worker(running) })
+	}
 	return group.Wait()
 }
 
@@ -143,12 +191,18 @@ func (config *NativeDatabaseOrderRuntime) loadWriterGuard() error {
 	return nil
 }
 
-func databaseOrderAdmissionListener(config *NativeDatabaseOrderRuntime) (*http.Server, error) {
+func databaseOrderAdmissionListener(config *NativeDatabaseOrderRuntime, installed *dbordereffect.CNPGInstallationAdmission) (*http.Server, error) {
+	if installed != nil && config.Admission != (ControllerListener{}) {
+		return nil, dborderowner.ErrInvalid
+	}
 	// OpenNativeOwner receives these same configurations and opens both the
 	// sending client and the webhook in this process.
 	cnpg := &config.Owner.CNPG
 	if err := dbordereffect.BindCNPGServerOnlyAdmission(&cnpg.Writer, &cnpg.Admission); err != nil {
 		return nil, err
+	}
+	if installed != nil {
+		return nil, nil
 	}
 	return admissionListener(HTTPSListener{
 		Address: config.Admission.Address, CertificateFile: config.Admission.CertificateFile, KeyFile: config.Admission.KeyFile,
