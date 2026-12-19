@@ -2385,6 +2385,7 @@ class Acceptance:
         self.stage = "arguments"
         self.scenario = "worker"
         self.login_expiries = {}
+        self.session_portals = PORTALS
         self.confirmed_managed_https_routes = {}
 
     def phase(self, name):
@@ -2397,7 +2398,7 @@ class Acceptance:
     def command(self, console, phase, *args, timeout=75, assignment_write=False, notices=COMMAND_NOTICE,
                 catalog_retry=False, catalog_delete_intent=None):
         self.phase(phase)
-        self.ensure_sign_in(console, PORTALS)
+        self.ensure_sign_in(console, self.session_portals)
         console.command(*args)
         if args[:3] == ("project", "grant", "--project"):
             return console.project_grant_reply(args[3], timeout=timeout)
@@ -2455,7 +2456,7 @@ class Acceptance:
         command = (*args, "--intent-file", intent)
         retries = len(REVISION_RETRY_DELAYS)
         for attempt in range(retries + 1):
-            self.ensure_sign_in(console, PORTALS, deadline=deadline)
+            self.ensure_sign_in(console, self.session_portals, deadline=deadline)
             send_timeout = min(15, seconds_left(deadline, deadline_error))
             if attempt:
                 print(f"CHECK resume the saved revision intent after HTTP 503 ({attempt}/{retries})", flush=True)
@@ -2490,7 +2491,7 @@ class Acceptance:
         expired = "registration exceeded its time budget"
         server_error_seen = False
         for attempt in range(len(REGISTRATION_DELAYS) + 1):
-            self.ensure_sign_in(console, PORTALS, deadline=deadline)
+            self.ensure_sign_in(console, self.session_portals, deadline=deadline)
             console.command("resume", "--intent-file", intent, timeout=min(15, seconds_left(deadline, expired)))
             try:
                 result = console.reply(timeout=seconds_left(deadline, expired), notices=COMMAND_NOTICE,
@@ -2664,7 +2665,12 @@ class Acceptance:
         browser.verified_email = email
 
     @contextmanager
-    def open_console(self, attach, browser, *, portals=PORTALS):
+    def open_console(self, attach, browser, *, portals=None):
+        # A plain deployment must not create or refresh a Vault session.
+        # The worker, catalog and revocation flows exercise the KV login.
+        if portals is None:
+            portals = PORTALS[:2] if self.scenario in ("web", "web-update", "promote") else PORTALS
+        self.session_portals = portals
         self.browser = browser
         self.login_expiries.clear()
         self.phase("open the private admin console")
@@ -2741,7 +2747,7 @@ class Acceptance:
         create = ("project", "create", "--account", account, "--name", WORKER_PROJECT_NAME,
                   "--intent-file", WORKER_PROJECT_INTENT, "-o", "json")
         self.phase("create a separate project for the worker")
-        self.ensure_sign_in(console, PORTALS)
+        self.ensure_sign_in(console, self.session_portals)
         console.command(*create)
         created = console.project_create_reply()
         identity = confirmed_worker_project(created, account, default_id)
@@ -2750,7 +2756,7 @@ class Acceptance:
         require(operation == created, "project status changed the creation receipt")
 
         self.phase("repeat project creation with the original intent")
-        self.ensure_sign_in(console, PORTALS)
+        self.ensure_sign_in(console, self.session_portals)
         console.command(*create)
         require(console.project_create_reply() == created, "project creation replay changed the receipt")
 
@@ -2873,6 +2879,8 @@ class Acceptance:
                 session = self.command(console, "confirm the browser user who will read ingress logs and metrics",
                                        "auth", "status", "-o", "json", notices=None)
                 primary = session.get("iori")
+                require(session.get("vault") == {"source": "browser", "state": "not-signed-in"},
+                        "plain web deployment unexpectedly acquired a Vault session")
                 require(session.get("profile") == "default" and session.get("verification") == "local"
                         and isinstance(primary, dict) and primary.get("subjectId") == "user:" + owner
                         and primary.get("source") == "browser" and primary.get("state") == "verified"
@@ -2918,7 +2926,7 @@ class Acceptance:
                 "visible project grants differed from the confirmed Iori reader bindings")
 
         self.phase("verify read-only project grant recovery before the first reservation")
-        self.ensure_sign_in(console, PORTALS)
+        self.ensure_sign_in(console, self.session_portals)
         console.command("project", "grant", "--project", project, "--plan")
         plan = console.reply_body(timeout=75).splitlines()
         expected = {("iam.project.view/" + row["subjectId"], "ACTIVE", row["bindingId"], row["roleId"],

@@ -105,11 +105,23 @@ func (result authStatusResult) writeBrowserLoginHints(stderr io.Writer) {
 		if login.status.Source != "browser" {
 			continue
 		}
+		var reason string
 		switch login.status.State {
-		case "not-signed-in", "unverified", "subject-mismatch", "account-mismatch", "account-unverified":
-			fmt.Fprintf(stderr, "%s login uses the same Kaname user as the Iori session. Check the selected account. To sign in, run iori auth login %s --acr 2 --profile %s\n",
-				login.name, login.flag, result.Profile)
+		case "not-signed-in":
+			reason = "has no active login. Sign in when needed with the same Kaname user as the Iori session."
+		case "unverified":
+			reason = "credentials could not be verified. Sign in again."
+		case "subject-mismatch":
+			reason = "is signed in as a different Kaname user. Select the same Kaname user as the Iori session."
+		case "account-mismatch":
+			reason = "uses a different account. Select the active account of the Iori session."
+		case "account-unverified":
+			reason = "has no verified account match. Check the active account in both sessions."
+		default:
+			continue
 		}
+		fmt.Fprintf(stderr, "%s %s Run iori auth login %s --acr 2 --profile %s\n",
+			login.name, reason, login.flag, result.Profile)
 	}
 }
 

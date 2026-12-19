@@ -200,7 +200,8 @@ func (c *Client) ValidateSpec(ctx context.Context, id string, spec *ioriv1.Appli
 		return nil, ResponseMeta{}, err
 	}
 	call := c.doVault
-	if canValidateSpecWithoutVault(spec, body) {
+	var encoded ioriv1.ApplicationSpec
+	if wireJSON.Unmarshal(body, &encoded) == nil && proto.Equal(spec, &encoded) && knownSpecWithoutBindings(spec) {
 		call = c.do
 	}
 	raw, meta, err := call(ctx, http.MethodPost, environmentsPath+id+":validateSpec", nil, body, "")
@@ -215,17 +216,14 @@ func (c *Client) ValidateSpec(ctx context.Context, id string, spec *ioriv1.Appli
 	return result, meta, nil
 }
 
-func canValidateSpecWithoutVault(input *ioriv1.ApplicationSpec, body []byte) bool {
+// Both operations require an exact wire round trip before this check.
+// Unknown protobuf fields can disappear in JSON, including fields of the
+// replacement envelope. In that case retain the normal Vault credential path.
+func knownSpecWithoutBindings(input *ioriv1.ApplicationSpec) bool {
 	for _, component := range input.GetComponents() {
 		if component == nil || len(component.GetBindings()) != 0 {
 			return false
 		}
-	}
-	// A JSON round trip must preserve the entire declaration. In particular,
-	// protojson can drop unknown wire fields from a newer client.
-	var encoded ioriv1.ApplicationSpec
-	if wireJSON.Unmarshal(body, &encoded) != nil || !proto.Equal(input, &encoded) {
-		return false
 	}
 	// Use the fast path only for a known valid declaration. The API still
 	// validates the original bytes and authorizes every dependency itself.
@@ -246,7 +244,12 @@ func (c *Client) ReplaceSpec(
 	if err != nil {
 		return nil, ResponseMeta{}, err
 	}
-	raw, meta, err := c.doVault(ctx, http.MethodPost, environmentsPath+target.GetEnvironmentId()+":replaceSpec", nil, body, idempotencyKey)
+	call := c.doVault
+	var encoded ioriv1.ReplaceSpecInput
+	if wireJSON.Unmarshal(body, &encoded) == nil && proto.Equal(input, &encoded) && knownSpecWithoutBindings(input.GetSpec()) {
+		call = c.do
+	}
+	raw, meta, err := call(ctx, http.MethodPost, environmentsPath+target.GetEnvironmentId()+":replaceSpec", nil, body, idempotencyKey)
 	if err != nil {
 		return nil, meta, err
 	}

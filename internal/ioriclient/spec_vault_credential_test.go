@@ -172,6 +172,84 @@ func TestValidateSpecFailsClosedWhenARequiredCredentialCannotBeVerified(t *testi
 	}
 }
 
+func TestReplaceSpecIsIndependentOfStaleVaultLoginOnlyForKnownUnboundRequests(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		edit       func(*ioriv1.ReplaceSpecInput)
+		needsVault bool
+	}{
+		{name: "known worker"},
+		{name: "unknown request field", needsVault: true, edit: func(in *ioriv1.ReplaceSpecInput) {
+			in.ProtoReflect().SetUnknown([]byte{0xf8, 0x07, 0x01})
+		}},
+		{name: "unknown nested field", needsVault: true, edit: func(in *ioriv1.ReplaceSpecInput) {
+			in.Spec.Components[0].Args.ProtoReflect().SetUnknown([]byte{0xf8, 0x07, 0x01})
+		}},
+		{name: "malformed declaration", needsVault: true, edit: func(in *ioriv1.ReplaceSpecInput) {
+			in.Spec.Components[0].Image = ""
+		}},
+		{name: "unknown schema", needsVault: true, edit: func(in *ioriv1.ReplaceSpecInput) {
+			in.Spec.SchemaVersion = "9"
+		}},
+		{name: "another worker with secret", needsVault: true, edit: func(in *ioriv1.ReplaceSpecInput) {
+			other := referenceFreeWorkerSpec().Components[0]
+			other.ComponentId = "other"
+			other.Bindings = []*ioriv1.EnvBinding{{Kind: "secret", EnvName: "ITEM", Key: "sample", Ref: &ioriv1.ExternalRef{Id: "ise-0123456789abcdefg", Version: "1"}}}
+			in.Spec.Components = append(in.Spec.Components, other)
+		}},
+		{name: "config binding", needsVault: true, edit: func(in *ioriv1.ReplaceSpecInput) {
+			in.Spec.Components[0].Bindings = []*ioriv1.EnvBinding{{Kind: "config", EnvName: "CONFIG", Key: "sample", Ref: &ioriv1.ExternalRef{Id: "icf-0123456789abcdefg", Version: "1"}}}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in := &ioriv1.ReplaceSpecInput{WritePrecondition: testBase, Spec: referenceFreeWorkerSpec()}
+			if tc.edit != nil {
+				tc.edit(in)
+			}
+			expected, err := EncodeReplaceSpec(in)
+			if err != nil {
+				t.Fatal(err)
+			}
+			denial, err := protojson.Marshal(status.Convert(apierror.Forbidden()).Proto())
+			if err != nil {
+				t.Fatal(err)
+			}
+			var requests, fetches atomic.Int32
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				body, err := io.ReadAll(r.Body)
+				if err != nil || !bytes.Equal(body, expected) || r.Method != http.MethodPost ||
+					r.URL.Path != environmentsPath+testEnv+":replaceSpec" || r.Header.Get("Authorization") != "Bearer "+testBearer ||
+					len(r.Header.Values(vaultAuthorizationHeader)) != 0 || r.Header.Get("Idempotency-Key") != testKey {
+					t.Error("unexpected replacement request or credentials")
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write(denial)
+			}))
+			defer server.Close()
+			config := testConfig(t, server)
+			config.VaultCredentials = func(context.Context) (Credential, error) {
+				fetches.Add(1)
+				return Credential{}, errors.New("expired optional Vault login")
+			}
+			client, err := New(config)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.CloseIdleConnections()
+			op, _, err := client.ReplaceSpec(t.Context(), &ioriv1.EnvironmentAddress{EnvironmentId: testEnv}, in, testKey)
+			wantRequests, wantFetches, wantExit := int32(1), int32(0), 4
+			if tc.needsVault {
+				wantRequests, wantFetches, wantExit = 0, 1, 3
+			}
+			if op != nil || requests.Load() != wantRequests || fetches.Load() != wantFetches || ExitCode(err) != wantExit {
+				t.Fatalf("got requests=%d lookups=%d exit=%d, want %d, %d, %d", requests.Load(), fetches.Load(), ExitCode(err), wantRequests, wantFetches, wantExit)
+			}
+		})
+	}
+}
+
 func referenceFreeWorkerSpec() *ioriv1.ApplicationSpec {
 	return &ioriv1.ApplicationSpec{SchemaVersion: "1", Components: []*ioriv1.ComponentSpec{{
 		ComponentId: "worker", Kind: "worker", Image: "registry.example/team/worker@sha256:" + strings.Repeat("a", 64),

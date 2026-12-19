@@ -916,6 +916,22 @@ class WorkerSpecTest(unittest.TestCase):
 
 
 class PrivateConsoleCleanupTest(unittest.TestCase):
+    def test_plain_deployments_do_not_open_or_renew_the_vault_portal(self):
+        for scenario in ("web", "web-update", "promote", "worker", "catalog", "revocation"):
+            with self.subTest(scenario=scenario), redirect_stdout(io.StringIO()):
+                runner, console = acceptance.Acceptance(), Mock()
+                runner.scenario, runner.sign_in = scenario, Mock()
+                expected = acceptance.PORTALS[:2] if scenario in ("web", "web-update", "promote") else acceptance.PORTALS
+                with patch.object(acceptance, "running", return_value=nullcontext(Mock())), \
+                        patch.object(acceptance, "AdminStream", return_value=console):
+                    with runner.open_console(("client",), object()) as stream:
+                        self.assertEqual(runner.sign_in.call_args_list, [call(console, *portal) for portal in expected])
+                        runner.sign_in.reset_mock()
+                        console.reply.return_value = {"projects": []}
+                        runner.command(stream, "read projects", "project", "list")
+                        self.assertEqual(runner.sign_in.call_args_list,
+                                         [call(console, *portal, deadline=None) for portal in expected])
+
     def test_failed_assertion_releases_the_session_only_at_an_idle_prompt(self):
         for prompt in (True, False):
             process, console = Mock(), Mock()
@@ -2773,8 +2789,10 @@ class WebObservationTest(unittest.TestCase):
                                             pair[1:] if acceptance.PROJECT_GRANT_ROLES[role] == "iori.controller" else pair[:1]}
                                 for role in acceptance.APPLICATION_ROLES]},
                     {"image": image},
-                    {"profile": "default", "verification": "local", "iori": {"subjectId": "user:" + signed_in,
-                                                                            "source": "browser", "state": "verified", "acr": "2"}},
+                    {"profile": "default", "verification": "local",
+                     "vault": {"source": "browser", "state": "not-signed-in"},
+                     "iori": {"subjectId": "user:" + signed_in,
+                              "source": "browser", "state": "verified", "acr": "2"}},
                 ])
                 if error:
                     with self.assertRaisesRegex(acceptance.AcceptanceFailure, error):
