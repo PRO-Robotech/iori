@@ -33,7 +33,8 @@ func (h *WorkloadHandler) admitNative(ctx context.Context, w http.ResponseWriter
 	var out nativeAdmission
 	openingStarted := time.Now()
 	metadata, err := h.native.verifier.VerifyObservationMetadata(openingStarted, proof)
-	if _, ok := h.matchRead(r, metadata.Endpoint(), metadata.Reference(), metadata.AttemptID(), metadata.Deadline()); err != nil || !ok {
+	if _, ok := h.matchRead(r, metadata.Endpoint(), metadata.Reference(), metadata.AttemptID(), metadata.Deadline()); err != nil || !ok ||
+		!h.matchesBindingProof(metadata.Reference(), metadata.DatabaseBindingDigests()) {
 		return out, errIAMDenied
 	}
 	openingDeadline := openingStarted.Add(vaultkv.MaxOperationTime)
@@ -119,7 +120,8 @@ func (h *WorkloadHandler) admitNative(ctx context.Context, w http.ResponseWriter
 	guardtiming.Enter(closing, guardtiming.VerifyChallenge)
 	last, err := h.native.verifier.VerifySignedMetadata(time.Now(), out.proof)
 	if err != nil || last.AttemptID() != challenge.String() || last.Approval() != first.Approval ||
-		last.Endpoint() != first.Endpoint || last.Reference() != first.Reference || !slices.Equal(last.Keys(), first.Keys) {
+		last.Endpoint() != first.Endpoint || last.Reference() != first.Reference || !slices.Equal(last.Keys(), first.Keys) ||
+		!slices.Equal(last.DatabaseBindingDigests(), first.DatabaseBindingDigests) {
 		return out, errIAMDenied
 	}
 	if last.Deadline().Before(deadline) {
@@ -132,6 +134,7 @@ func (h *WorkloadHandler) admitNative(ctx context.Context, w http.ResponseWriter
 		a := req.Token.Actor
 		return ctx.Err() == nil && req.AttemptID == challenge.String() && req.Approval == first.Approval &&
 			req.Endpoint == first.Endpoint && req.Reference == first.Reference && slices.Equal(req.Keys, first.Keys) &&
+			slices.Equal(req.DatabaseBindingDigests, first.DatabaseBindingDigests) &&
 			req.Token.Issuer == token.Issuer && req.Token.Audience == token.Audience && req.Token.Digest == token.Digest &&
 			a.SubjectID == actor.SubjectID && a.ClientID == actor.ClientID && a.AccountID == actor.AccountID &&
 			a.Level == actor.Level && a.InstallationController == actor.InstallationController && a.ExpiresAt.Equal(actor.ExpiresAt), nil

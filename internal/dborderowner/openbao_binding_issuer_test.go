@@ -30,8 +30,18 @@ const (
 )
 
 func TestOpenBaoBindingIssuerMintsSingleUseForExactNativeObserver(t *testing.T) {
+	t.Run("shared namespace", func(t *testing.T) { checkOpenBaoBindingIssuerAndObserver(t, false) })
+	t.Run("environment namespace", func(t *testing.T) { checkOpenBaoBindingIssuerAndObserver(t, true) })
+}
+
+func checkOpenBaoBindingIssuerAndObserver(t *testing.T, scoped bool) {
+	t.Helper()
 	var expected atomic.Pointer[OpenBaoBindingIssuerEnrollment]
 	var order atomic.Int32
+	ttl := 30 * time.Second
+	if scoped {
+		ttl = 20 * time.Second
+	}
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		enrollment := expected.Load()
 		stage := order.Add(1)
@@ -45,7 +55,7 @@ func TestOpenBaoBindingIssuerMintsSingleUseForExactNativeObserver(t *testing.T) 
 		switch stage {
 		case 3:
 			var got openBaoBindingCreateRequest
-			want := openBaoBindingCreateRequest{Policies: []string{enrollment.Policy}, TTL: "30s", ExplicitMaxTTL: "30s", Type: "service",
+			want := openBaoBindingCreateRequest{Policies: []string{enrollment.Policy}, TTL: ttl.String(), ExplicitMaxTTL: ttl.String(), Type: "service",
 				NumUses: 1, Renewable: false, NoDefaultPolicy: true}
 			if r.Method != http.MethodPost || r.URL.RequestURI() != "/v1/"+openBaoBindingCreatePath+enrollment.Role ||
 				r.Header.Get("X-Vault-Token") != fixtureBindingIssuerToken || json.NewDecoder(r.Body).Decode(&got) != nil || !reflect.DeepEqual(got, want) {
@@ -66,7 +76,6 @@ func TestOpenBaoBindingIssuerMintsSingleUseForExactNativeObserver(t *testing.T) 
 	defer server.Close()
 	cfg, observation, publication := openBaoBindingIssuerFixture(server)
 	entry := cfg.Enrollments[0]
-	expected.Store(&entry)
 	verify, credential := cfg.VerifyEnrollment, cfg.Credential
 	cfg.VerifyEnrollment = func(ctx context.Context, got OpenBaoBindingIssuerEnrollment) (time.Time, error) {
 		if order.Add(1) != 1 || got != entry {
@@ -74,6 +83,24 @@ func TestOpenBaoBindingIssuerMintsSingleUseForExactNativeObserver(t *testing.T) 
 		}
 		return verify(ctx, got)
 	}
+	if scoped {
+		cfg.EnvironmentScoped, observation.EnvironmentScoped = true, true
+		cfg.Vault.Namespace = cfg.Scope.openBaoNamespace()
+		cfg.TokenTTL = ttl
+		entry.Read.Vault, observation.Vault, publication.Vault = cfg.Vault, cfg.Vault, cfg.Vault
+		cfg.Enrollments[0] = entry
+		publication.Enrollment = fixtureOpenBaoEnrollment()
+		cfg.VerifyEnrollment = nil
+		cfg.VerifyReadEnrollment = func(_ context.Context, got OpenBaoBindingIssuerEnrollment) (OpenBaoBindingReadEvidence, error) {
+			if order.Add(1) != 1 || got != entry {
+				t.Fatal("independent witness verification did not precede issuance")
+			}
+			now := time.Now()
+			return OpenBaoBindingReadEvidence{Read: got.Read, Enrollment: publication.Enrollment, MeasuredAt: now,
+				ValidUntil: now.Add(29 * time.Second)}, nil
+		}
+	}
+	expected.Store(&entry)
 	cfg.Credential = func(ctx context.Context, got OpenBaoBindingIssuerEnrollment) (OpenBaoBindingIssuerCredential, error) {
 		if order.Add(1) != 2 || got != entry {
 			t.Fatal("the parent credential was requested without independent verification")
@@ -91,7 +118,7 @@ func TestOpenBaoBindingIssuerMintsSingleUseForExactNativeObserver(t *testing.T) 
 	}
 	got, err := observe(t.Context(), publication)
 	if err != nil || order.Load() != 4 || !slices.Equal(got.Fields, []string{"ca", "dsn"}) ||
-		got.Reference != publication.Binding.Reference || !got.MeasuredAt.Before(got.ExpiresAt) {
+		got.Reference != publication.Binding.Reference || got.Enrollment != publication.Enrollment || !got.MeasuredAt.Before(got.ExpiresAt) {
 		t.Fatalf("exact issuer/observer chain failed: fields %v, stage %d, error %v", got.Fields, order.Load(), err)
 	}
 }

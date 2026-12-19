@@ -20,6 +20,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/PRO-Robotech/iori/internal/databaseidentity"
 )
 
 func TestOpenBaoBindingCredentialsUseExactNamedCertificateLogins(t *testing.T) {
@@ -120,6 +122,37 @@ func TestOpenBaoBindingCredentialsRejectSharedIdentities(t *testing.T) {
 				t.Fatal("invalid installation produced credentials")
 			}
 		})
+	}
+}
+
+func TestOpenBaoBindingCredentialsPinChildIdentities(t *testing.T) {
+	cfg, calls := openBaoBindingCredentialsFixture(t, nil)
+	cfg.Enrollment = databaseidentity.OpenBaoEnrollment{
+		Generation: "ec373f6a-9820-410f-aa38-11bca25aa6f3", NamespaceID: "namespace-a", MountAccessor: "kv_aa11",
+	}
+	cfg.Vault.Namespace = cfg.Scope.openBaoNamespace()
+	cfg.Enrollments[0].Enrollment.Read.Vault = cfg.Vault
+	entry := &cfg.Enrollments[0]
+	for _, profile := range []*OpenBaoBindingCertificate{&cfg.MountRead, &entry.RoleRead, &entry.PolicyRead, &entry.Issue} {
+		profile.EntityID += "." + cfg.Enrollment.NamespaceID
+	}
+	if _, err := NewOpenBaoBindingCredentials(cfg); err != nil {
+		t.Fatalf("valid namespaced identity: %v", err)
+	}
+	for _, mutate := range []func(*OpenBaoBindingCredentialsConfig){
+		func(c *OpenBaoBindingCredentialsConfig) {
+			c.MountRead.EntityID = "ec373f6a-9820-410f-aa38-11bca25aa6f3"
+		},
+		func(c *OpenBaoBindingCredentialsConfig) { c.MountRead.EntityID += "." + c.Enrollment.NamespaceID },
+		func(c *OpenBaoBindingCredentialsConfig) { c.Enrollment.NamespaceID = "namespace-b" },
+		func(c *OpenBaoBindingCredentialsConfig) { c.Enrollment = databaseidentity.OpenBaoEnrollment{} },
+		func(c *OpenBaoBindingCredentialsConfig) { c.Scope.Address.AccountID = "other" },
+	} {
+		changed := cfg
+		mutate(&changed)
+		if cred, err := NewOpenBaoBindingCredentials(changed); !errors.Is(err, ErrInvalid) || cred != nil || calls.Load() != 0 {
+			t.Fatal("accepted a credential outside the pinned child namespace")
+		}
 	}
 }
 

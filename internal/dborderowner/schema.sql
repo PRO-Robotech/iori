@@ -295,13 +295,21 @@ CREATE TABLE iori_db_order.publications (
     vault_path text COLLATE "C" NOT NULL CHECK (octet_length(vault_path) BETWEEN 1 AND 2048),
     kv_version bigint NOT NULL CHECK (kv_version = 1),
     evidence_digest text COLLATE "C" NOT NULL CHECK (evidence_digest ~ '^sha256:[0-9a-f]{64}$'),
+    openbao_generation text COLLATE "C" NOT NULL DEFAULT '',
+    openbao_namespace_id text COLLATE "C" NOT NULL DEFAULT '',
+    openbao_mount_accessor text COLLATE "C" NOT NULL DEFAULT '',
     published_at timestamptz NOT NULL DEFAULT clock_timestamp(),
     PRIMARY KEY (installation_id, account_id, project_id, application_id, environment_id, attempt_id),
     FOREIGN KEY (installation_id, account_id, project_id, application_id, environment_id, attempt_id)
         REFERENCES iori_db_order.resources (installation_id, account_id, project_id, application_id, environment_id, attempt_id),
     UNIQUE (installation_id, source_id),
     UNIQUE (installation_id, vault_origin, vault_namespace, vault_path, kv_version),
-    CHECK (octet_length(vault_origin) + octet_length(vault_namespace) + octet_length(vault_path) <= 1024)
+    CHECK (octet_length(vault_origin) + octet_length(vault_namespace) + octet_length(vault_path) <= 1024),
+    CONSTRAINT publication_openbao_enrollment CHECK (
+        (openbao_generation = '' AND openbao_namespace_id = '' AND openbao_mount_accessor = '') OR
+        (openbao_generation ~ '^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$' AND
+         openbao_namespace_id <> 'root' AND openbao_namespace_id ~ '^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$' AND
+         openbao_mount_accessor ~ '^kv_[A-Za-z0-9._~-]{1,125}$'))
 );
 
 ALTER TABLE iori_db_order.orders ENABLE ROW LEVEL SECURITY;
@@ -338,7 +346,8 @@ GRANT INSERT (installation_id, account_id, project_id, application_id, environme
     ON iori_db_order.orders TO iori_db_order_runtime;
 GRANT INSERT ON iori_db_order.resources TO iori_db_order_runtime;
 GRANT INSERT (installation_id, account_id, project_id, application_id, environment_id, attempt_id,
-    source_id, logical_version, vault_origin, vault_namespace, vault_kv_mount, vault_path, kv_version, evidence_digest)
+    source_id, logical_version, vault_origin, vault_namespace, vault_kv_mount, vault_path, kv_version, evidence_digest,
+    openbao_generation, openbao_namespace_id, openbao_mount_accessor)
     ON iori_db_order.publications TO iori_db_order_runtime;
 
 COMMIT;

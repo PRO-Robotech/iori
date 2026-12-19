@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/PRO-Robotech/iori/internal/databaseidentity"
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
 	"github.com/PRO-Robotech/iori/internal/spec"
 )
@@ -21,7 +22,7 @@ import (
 func TestOpenBaoProviderProbeUsesOnlyScopedControlEndpoints(t *testing.T) {
 	const mountPath, auditPath = "sys/mounts/infra/binding", "sys/audit-hash/binding-audit"
 	const mountToken, auditToken = "hvs.mount-probe-only", "hvs.audit-probe-only"
-	const namespace = "owner/fixture"
+	const namespaceToken = "hvs.namespace-probe-only"
 	expectedHMAC := "hmac-sha256:" + strings.Repeat("a", 64)
 	for _, tc := range []struct {
 		name string
@@ -37,9 +38,16 @@ func TestOpenBaoProviderProbeUsesOnlyScopedControlEndpoints(t *testing.T) {
 		{"reused credential", 2},
 		{"audit epoch changed", 3},
 		{"unconfirmed clock", 3},
+		{"scoped current", 4},
+		{"scoped namespace rebuilt", 4},
+		{"scoped generation replaced", 4},
+		{"scoped namespace credential reused", 3},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var hits atomic.Int32
+			scoped := strings.HasPrefix(tc.name, "scoped ")
+			var namespace, namespacePath string
+			mountAccessor := "binding-mount"
 			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				hits.Add(1)
 				w.Header().Set("Content-Type", "application/json")
@@ -59,11 +67,24 @@ func TestOpenBaoProviderProbeUsesOnlyScopedControlEndpoints(t *testing.T) {
 					if r.Header.Get("X-Vault-Token") != mountToken || r.Header.Get("X-Vault-Namespace") != namespace {
 						t.Error("mount route received a foreign credential")
 					}
-					accessor := "binding-mount"
+					accessor := mountAccessor
 					if tc.name == "mount replaced" {
 						accessor = "new-mount"
 					}
-					data = map[string]any{"accessor": accessor, "type": "kv", "options": map[string]string{"version": "2"}, "config": map[string]any{}}
+					data = map[string]any{"accessor": accessor, "type": "kv", "local": false, "options": map[string]string{"version": "2"}, "config": map[string]any{}}
+				case "GET /v1/" + namespacePath:
+					if !scoped || r.Header.Get("X-Vault-Token") != namespaceToken || r.Header.Get("X-Vault-Namespace") != databaseidentity.OpenBaoParentNamespace {
+						t.Error("namespace read did not use the exact parent credential")
+					}
+					id, generation := "owner-fixture", brokerTestUID(99)
+					if tc.name == "scoped namespace rebuilt" {
+						id = "native-namespace-recreated"
+					}
+					if tc.name == "scoped generation replaced" {
+						generation = brokerTestUID(100)
+					}
+					data = map[string]any{"id": id, "path": namespace + "/", "locked": false, "tainted": false,
+						"custom_metadata": map[string]string{"iori_database_generation": generation}}
 				case "POST /v1/" + auditPath:
 					var input nativeOpenBaoAuditBody
 					err := json.NewDecoder(r.Body).Decode(&input)
@@ -89,6 +110,13 @@ func TestOpenBaoProviderProbeUsesOnlyScopedControlEndpoints(t *testing.T) {
 			}))
 			defer server.Close()
 			broker, _, _ := brokerConfig(server)
+			if scoped {
+				broker.Vault.Namespace = openBaoEnvironmentNamespace(broker.Scope)
+				mountAccessor = "kv_binding_mount"
+				broker.AuditClock.Source.Vault, broker.AuditClock.Source.MountAccessor = broker.Vault, mountAccessor
+				namespacePath = openBaoDatabaseNamespacePath(broker.Vault.Namespace)
+			}
+			namespace = broker.Vault.Namespace
 			if tc.name == "unconfirmed clock" {
 				broker.AttestAuditClock = func(context.Context, OpenBaoAuditClockQuery) (OpenBaoAuditClockProof, error) {
 					return OpenBaoAuditClockProof{}, dborderowner.ErrUnavailable
@@ -98,7 +126,7 @@ func TestOpenBaoProviderProbeUsesOnlyScopedControlEndpoints(t *testing.T) {
 				VaultPathPrefix: broker.VaultPathPrefix, ServerSPKISHA256: broker.ServerSPKISHA256,
 				AuditDevicePath: "binding-audit", AuditEpochHMAC: expectedHMAC}
 			enrollment := OpenBaoBindingEnrollmentReaderConfig{Scope: broker.Scope, Audit: issuer.Audit, VaultPathPrefix: broker.VaultPathPrefix,
-				ServerSPKISHA256: broker.ServerSPKISHA256, Generation: brokerTestUID(99)}
+				ServerSPKISHA256: broker.ServerSPKISHA256, Generation: brokerTestUID(99), EnvironmentScoped: scoped}
 			checks := OpenBaoProviderProbeAuthorities{
 				ConfirmEnrollment: func(_ context.Context, query OpenBaoProviderEnrollmentQuery) (OpenBaoProviderEnrollmentObservation, error) {
 					if query.Scope != broker.Scope || query.Class != spec.DatabaseClassPostgresSmall || query.Audit != issuer.Audit ||
@@ -123,6 +151,9 @@ func TestOpenBaoProviderProbeUsesOnlyScopedControlEndpoints(t *testing.T) {
 					if path == auditPath && tc.name != "reused credential" {
 						token = auditToken
 					}
+					if path == namespacePath && tc.name != "scoped namespace credential reused" {
+						token = namespaceToken
+					}
 					if tc.name == "foreign credential path" {
 						path = "infra/binding/data/foreign"
 					}
@@ -133,9 +164,21 @@ func TestOpenBaoProviderProbeUsesOnlyScopedControlEndpoints(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			until, err := probe.Confirm(t.Context())
-			if hits.Load() != tc.hits || (tc.name == "current" && (err != nil || !time.Now().Before(until))) ||
-				(tc.name != "current" && (!errors.Is(err, dborderowner.ErrUnavailable) || !until.IsZero())) {
+			var until time.Time
+			if scoped {
+				var attested OpenBaoCurrentSource
+				attested, err = probe.AttestSource(t.Context(), issuer.Audit)
+				until = attested.ExpiresAt
+				if tc.name == "scoped current" && (attested.Enrollment != openBaoScopedEnrollment(issuer.Audit, enrollment.Generation) ||
+					attested.Audit != issuer.Audit || attested.ServerSPKI != enrollment.ServerSPKISHA256) {
+					t.Fatal("the active source proof lost native incarnation pins")
+				}
+			} else {
+				until, err = probe.Confirm(t.Context())
+			}
+			current := tc.name == "current" || tc.name == "scoped current"
+			if hits.Load() != tc.hits || (current && (err != nil || !time.Now().Before(until))) ||
+				(!current && (!errors.Is(err, dborderowner.ErrUnavailable) || !until.IsZero())) {
 				t.Fatalf("wrong readiness result at %d control API requests: %v, %v", hits.Load(), until, err)
 			}
 		})

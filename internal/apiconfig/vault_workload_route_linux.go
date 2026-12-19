@@ -106,7 +106,7 @@ func loadVaultWorkloadRouteConfiguration(path string) (vaultWorkloadRouteConfigu
 // installs its own live observation authorities and opens the shared durable
 // attempt ledger before returning the listener.
 func OpenVaultWorkloadRoute(ctx context.Context, path string) (*http.Server, func(), error) {
-	return openVaultWorkloadRoute(ctx, path, nil, nil)
+	return openVaultWorkloadRoute(ctx, path, nil, nil, nil)
 }
 
 // OpenVaultWorkloadRouteWithScopedObserver explicitly installs the caller-owned
@@ -116,7 +116,7 @@ func OpenVaultWorkloadRouteWithScopedObserver(ctx context.Context, path string, 
 	if observe == nil {
 		return nil, nil, errors.New("scoped Deployment guard requires an observation driver")
 	}
-	return openVaultWorkloadRoute(ctx, path, observe, nil)
+	return openVaultWorkloadRoute(ctx, path, observe, nil, nil)
 }
 
 // OpenVaultWorkloadRouteWithRemoteScopedReadback installs a Deployment Guard
@@ -127,15 +127,18 @@ func OpenVaultWorkloadRouteWithRemoteScopedReadback(ctx context.Context, path st
 	if readback == nil {
 		return nil, nil, errors.New("remote scoped Deployment Guard requires complete owner readback")
 	}
-	return openVaultWorkloadRoute(ctx, path, nil, readback)
+	return openVaultWorkloadRoute(ctx, path, nil, readback, nil)
 }
 
 func openVaultWorkloadRoute(ctx context.Context, path string, scoped workloadfederation.ScopedGuardObserve,
-	readback ScopedDeploymentAfterProfileReadback,
+	readback ScopedDeploymentAfterProfileReadback, provider *databaseWorkloadOpen,
 ) (*http.Server, func(), error) {
 	cfg, err := loadVaultWorkloadRouteConfiguration(path)
 	if err != nil {
 		return nil, nil, err
+	}
+	if (provider != nil) != (cfg.NativeObservation != nil && len(cfg.NativeObservation.DatabaseMounts) != 0) {
+		return nil, nil, errors.New("database workload delivery requires its installed metadata and credential authorities")
 	}
 	remote := cfg.ScopedObservation != nil
 	stock := remote && cfg.ScopedObservation.Deployment != nil
@@ -198,11 +201,14 @@ func openVaultWorkloadRoute(ctx context.Context, path string, scoped workloadfed
 	}
 	var guardObservation vaultpath.WorkloadProjectionReader
 	var remoteObservation vaultpath.ScopedWorkloadProjectionReader
-	var nativeObservation vaultpath.NativeWorkloadScopeResolver
+	var nativeReader *nativeWorkloadObservation
 	closeObservation := func() {}
 	switch {
 	case cfg.NativeObservation != nil:
-		nativeObservation, closeObservation, err = cfg.openNativeGuardObservation(ctx, route.Endpoint, observationEndpoint, reservedPeers, identities)
+		nativeReader, err = cfg.openNativeGuardObservation(ctx, observationEndpoint, reservedPeers, identities)
+		if err == nil {
+			closeObservation = nativeReader.close
+		}
 	case remote:
 		remoteObservation, closeObservation, err = cfg.openRemoteGuardObservation(route.Endpoint, observationEndpoint,
 			reservedPeers, identities, verifier, readback)
@@ -244,10 +250,13 @@ func openVaultWorkloadRoute(ctx context.Context, path string, scoped workloadfed
 	})
 	switch {
 	case cfg.NativeObservation != nil:
-		server.Handler, err = vaultpath.NewNativeWorkloadHandler(route, verifier, nativeObservation,
-			func(approval workloadgrant.Approval) (vaultpath.Authority, func(), error) {
-				return openNativeWorkloadKaname(admission, approval)
-			}, ledger)
+		newAuthority := func(approval workloadgrant.Approval) (vaultpath.Authority, func(), error) {
+			return openNativeWorkloadKaname(admission, approval)
+		}
+		server.Handler, err = vaultpath.NewNativeWorkloadHandler(route, verifier, nativeReader.guardResolver(route.Endpoint), newAuthority, ledger)
+		if err == nil && provider != nil {
+			server.Handler, err = provider.open(ctx, cfg, nativeReader, route, server.Handler, newAuthority, ledger, wal)
+		}
 	case remoteObservation != nil:
 		server.Handler, err = vaultpath.NewScopedWorkloadHandler(route, authority, verifier, remoteObservation, ledger)
 	default:
@@ -330,27 +339,31 @@ func (cfg vaultWorkloadRouteConfiguration) proofTrust() (vaultpath.Config, *work
 	if err != nil {
 		return vaultpath.Config{}, nil, errors.New("could not load trusted Vault workload route server CA")
 	}
-	proofKey, err := decodeProofKey(cfg.Proof.Key.PublicKey)
-	if err != nil {
-		return vaultpath.Config{}, nil, errors.New("invalid Vault workload operation proof public key")
-	}
 	endpoint := vaultkv.Endpoint{Origin: cfg.Vault.Origin, Namespace: cfg.Vault.Namespace, KVMount: cfg.Vault.KVMount,
 		AuthMode: vaultkv.AuthProtectedOAuth}
 	login, err := cfg.Vault.openBaoLogin(endpoint)
 	if err != nil {
 		return vaultpath.Config{}, nil, err
 	}
-	clusterID, profileDigest := cfg.Observation.Slot.ClusterID, cfg.Vault.ProfileDigest
-	if cfg.NativeObservation != nil {
-		clusterID, profileDigest = cfg.Proof.ClusterID, cfg.Proof.ProfileDigest
-	}
-	verifier, err := workloadgrant.NewVerifier(workloadgrant.Config{
-		InstallationID: cfg.InstallationID, ClusterID: clusterID, ProfileID: cfg.Proof.ProfileID,
-		ProfileDigest: profileDigest, Audience: cfg.Proof.Audience, OAuthIssuer: cfg.KanameIssuer,
-		VaultAudience: cfg.Kaname.Audience, Endpoint: endpoint, JobTargetID: cfg.Observation.jobTargetID(),
-	}, vaultgrant.RoleKey{Issuer: cfg.Proof.Key.Issuer, KeyID: cfg.Proof.Key.KeyID, Key: proofKey})
+	verifier, err := cfg.workloadVerifier(endpoint)
 	if err != nil {
 		return vaultpath.Config{}, nil, err
 	}
 	return vaultpath.Config{Endpoint: endpoint, CallerURI: cfg.CallerURI, RootCAs: roots, Timeout: cfg.Timeout.Value(), OpenBao: login}, verifier, nil
+}
+
+func (cfg vaultWorkloadRouteConfiguration) workloadVerifier(endpoint vaultkv.Endpoint) (*workloadgrant.Verifier, error) {
+	proofKey, err := decodeProofKey(cfg.Proof.Key.PublicKey)
+	if err != nil {
+		return nil, errors.New("invalid Vault workload operation proof public key")
+	}
+	clusterID, profileDigest := cfg.Observation.Slot.ClusterID, cfg.Vault.ProfileDigest
+	if cfg.NativeObservation != nil {
+		clusterID, profileDigest = cfg.Proof.ClusterID, cfg.Proof.ProfileDigest
+	}
+	return workloadgrant.NewVerifier(workloadgrant.Config{
+		InstallationID: cfg.InstallationID, ClusterID: clusterID, ProfileID: cfg.Proof.ProfileID,
+		ProfileDigest: profileDigest, Audience: cfg.Proof.Audience, OAuthIssuer: cfg.KanameIssuer,
+		VaultAudience: cfg.Kaname.Audience, Endpoint: endpoint, JobTargetID: cfg.Observation.jobTargetID(),
+	}, vaultgrant.RoleKey{Issuer: cfg.Proof.Key.Issuer, KeyID: cfg.Proof.Key.KeyID, Key: proofKey})
 }

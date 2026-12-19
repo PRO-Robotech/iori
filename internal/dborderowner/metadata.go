@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/access"
+	"github.com/PRO-Robotech/iori/internal/databaseidentity"
 	"github.com/PRO-Robotech/iori/internal/referencemeta"
 	"github.com/PRO-Robotech/iori/internal/service"
 	"github.com/PRO-Robotech/iori/internal/store"
@@ -20,8 +21,9 @@ import (
 // ApprovedDatabaseSlot is a database binding in the independently approved
 // workload plan. It names the exact physical destination the plan allows.
 type ApprovedDatabaseSlot struct {
-	Selector  referencemeta.DatabaseWorkloadSelector
-	Reference workloaddelivery.Reference
+	Selector              referencemeta.DatabaseWorkloadSelector
+	Reference             workloaddelivery.Reference
+	DatabaseBindingDigest string
 }
 
 // DatabaseWorkloadApproval is a fresh decision based on the active workload
@@ -47,6 +49,7 @@ type ApproveDatabaseWorkload func(context.Context, referencemeta.DatabaseWorkloa
 type DatabaseBindingObservation struct {
 	Vault                 vaultkv.Endpoint
 	Reference             workloaddelivery.Reference
+	Enrollment            databaseidentity.OpenBaoEnrollment
 	Fields                []string
 	MeasuredAt, ExpiresAt time.Time
 }
@@ -56,11 +59,19 @@ type DatabaseBindingObservation struct {
 // state. A historical publication or an inaccessible Vault is not evidence.
 type ObserveDatabaseBinding func(context.Context, Publication) (DatabaseBindingObservation, error)
 
+// MetadataOptions supplies the JWT and Secret/Config endpoint when database
+// bindings are stored in their own Environment namespace.
+type MetadataOptions struct {
+	EnvironmentScoped bool
+	PrimaryVault      vaultkv.Endpoint
+}
+
 // MetadataAuthority combines exact permission decisions with WAL-confirmed
 // bindings for the single Environment enrolled in this owner Store.
 type MetadataAuthority struct {
 	scope        Scope
 	vault        vaultkv.Endpoint
+	options      MetadataOptions
 	declaration  referencemeta.DatabaseDeclarationAuthority
 	workload     ApproveDatabaseWorkload
 	observe      ObserveDatabaseBinding
@@ -78,14 +89,33 @@ type observedBinding struct {
 // the separately enrolled mTLS handler. Either decision can be omitted when
 // the corresponding route is absent. Both routes need current KV metadata.
 func (r *MetadataReader) Metadata(declaration referencemeta.DatabaseDeclarationAuthority, workload ApproveDatabaseWorkload,
-	observe ObserveDatabaseBinding,
+	observe ObserveDatabaseBinding, options ...MetadataOptions,
 ) (*MetadataAuthority, error) {
-	if r == nil || r.store == nil || (declaration == nil && workload == nil) || observe == nil {
+	if r == nil || r.store == nil || (declaration == nil && workload == nil) || observe == nil || len(options) > 1 {
 		return nil, ErrInvalid
 	}
 	s := r.store
-	return &MetadataAuthority{scope: s.config.Scope, vault: s.config.Vault, declaration: declaration,
+	var opts MetadataOptions
+	if len(options) == 1 {
+		opts = options[0]
+	}
+	if !opts.valid(s.config) {
+		return nil, ErrInvalid
+	}
+	return &MetadataAuthority{scope: s.config.Scope, vault: s.config.Vault, options: opts, declaration: declaration,
 		workload: workload, observe: observe, find: s.FindBinding}, nil
+}
+
+func (opts MetadataOptions) valid(registry Config) bool {
+	if opts.EnvironmentScoped != registry.EnvironmentScoped {
+		return false
+	}
+	if !opts.EnvironmentScoped {
+		return opts.PrimaryVault == (vaultkv.Endpoint{})
+	}
+	primary := opts.PrimaryVault
+	return primary.Validate() == nil && primary.Origin == registry.Vault.Origin && primary.AuthMode == registry.Vault.AuthMode &&
+		primary.Namespace == "" && registry.Vault.Namespace != "" && registry.Vault.Namespace == registry.Scope.openBaoNamespace()
 }
 
 func (a *MetadataAuthority) CheckDatabaseDeclarations(ctx context.Context, request referencemeta.DatabaseDeclarationCheck) ([]service.BindingResult, error) {
@@ -184,11 +214,15 @@ func (a *MetadataAuthority) ReadApprovedDatabaseBindings(ctx context.Context, re
 	q := request.Query
 	address := store.Address{AccountID: q.Scope.AccountID, ProjectID: q.Scope.ProjectID,
 		ApplicationID: q.Scope.ApplicationID, EnvironmentID: q.Scope.EnvironmentID}
-	if q.Scope.InstallationID != a.scope.InstallationID || address != a.scope.Address || q.Scope.VaultNamespace != a.vault.Namespace ||
+	workloadVault := a.vault
+	if a.options.EnvironmentScoped {
+		workloadVault = a.options.PrimaryVault
+	}
+	if q.Scope.InstallationID != a.scope.InstallationID || address != a.scope.Address || q.Scope.VaultNamespace != workloadVault.Namespace ||
 		(request.Peer.Role != referencemeta.DatabaseProvisionerRole && request.Peer.Role != referencemeta.DatabaseVerifierRole) ||
 		(q.Preparing() && (request.Peer.Role != referencemeta.DatabaseProvisionerRole || !q.Scope.ValidForPreparation() ||
 			!workloaddelivery.ValidMaterialDigest(q.PrepareSpecDigest))) ||
-		(a.registered != nil && !q.Preparing() && !q.Scope.Valid()) {
+		((a.registered != nil || a.options.EnvironmentScoped) && !q.Preparing() && !q.Scope.Valid()) {
 		return referencemeta.DatabaseWorkloadObservation{MeasuredAt: started, ExpiresAt: started.Add(time.Second)}, nil
 	}
 	request.Query.Selectors = slices.Clone(q.Selectors)
@@ -207,23 +241,25 @@ func (a *MetadataAuthority) ReadApprovedDatabaseBindings(ctx context.Context, re
 	if approval.Vault != a.vault || len(approval.Slots) != len(q.Selectors) || len(approval.Slots) == 0 {
 		return result, ErrUnavailable
 	}
-	approved := make(map[referencemeta.DatabaseWorkloadSelector]workloaddelivery.Reference, len(approval.Slots))
+	approved := make(map[referencemeta.DatabaseWorkloadSelector]ApprovedDatabaseSlot, len(approval.Slots))
 	for _, slot := range approval.Slots {
 		_, duplicate := approved[slot.Selector]
 		if duplicate || (q.Preparing() && slot.Reference != (workloaddelivery.Reference{})) ||
-			(!q.Preparing() && !slot.Reference.Valid()) {
+			(!q.Preparing() && !slot.Reference.Valid()) ||
+			(a.options.EnvironmentScoped && !q.Preparing() && !workloaddelivery.ValidMaterialDigest(slot.DatabaseBindingDigest)) ||
+			((!a.options.EnvironmentScoped || q.Preparing()) && slot.DatabaseBindingDigest != "") {
 			return result, ErrUnavailable
 		}
-		approved[slot.Selector] = slot.Reference
+		approved[slot.Selector] = slot
 	}
-	plannedReferences := make([]workloaddelivery.Reference, len(q.Selectors))
+	plannedSlots := make([]ApprovedDatabaseSlot, len(q.Selectors))
 	for i, selector := range q.Selectors {
 		planned, ok := approved[selector]
 		if !ok {
 			return result, ErrUnavailable
 		}
 		delete(approved, selector)
-		plannedReferences[i] = planned
+		plannedSlots[i] = planned
 	}
 	if a.registered != nil {
 		allowed, err := CheckDatabaseUse(ctx, a.checkSubject, q.ServiceAccountID, q.Selectors)
@@ -236,7 +272,7 @@ func (a *MetadataAuthority) ReadApprovedDatabaseBindings(ctx context.Context, re
 	for i, selector := range q.Selectors {
 		var reference *workloaddelivery.Reference
 		if !q.Preparing() {
-			reference = &plannedReferences[i]
+			reference = &plannedSlots[i].Reference
 		}
 		binding, found, err := a.binding(ctx, cache, selector.SourceID, selector.Version, selector.Key, reference)
 		if err != nil {
@@ -249,8 +285,21 @@ func (a *MetadataAuthority) ReadApprovedDatabaseBindings(ctx context.Context, re
 			return result, nil
 		}
 		publication := binding.publication
-		bindings = append(bindings, referencemeta.DatabaseWorkloadBinding{Selector: selector, Vault: publication.Vault,
-			Reference: publication.Binding.Reference, SourceRevision: publication.SourceRevision, SourceDigest: publication.SourceDigest})
+		fact := referencemeta.DatabaseWorkloadBinding{Selector: selector, Vault: publication.Vault, Reference: publication.Binding.Reference,
+			SourceRevision: publication.SourceRevision, SourceDigest: publication.SourceDigest, Enrollment: binding.observation.Enrollment}
+		if a.options.EnvironmentScoped {
+			if !fact.ValidForScope(workloadVault, []string{a.vault.KVMount}, q.Scope) ||
+				(len(bindings) != 0 && bindings[0].Enrollment != fact.Enrollment) {
+				return result, ErrUnavailable
+			}
+			if !q.Preparing() {
+				liveDigest, err := fact.BindingDigest()
+				if err != nil || liveDigest != plannedSlots[i].DatabaseBindingDigest {
+					return result, ErrUnavailable
+				}
+			}
+		}
+		bindings = append(bindings, fact)
 	}
 	// A revocation while native metadata was being read closes the entire
 	// batch, including any fields already confirmed for another order.
@@ -310,6 +359,7 @@ func (a *MetadataAuthority) binding(ctx context.Context, cache map[[2]string]obs
 		fact, err := a.observe(ctx, publication)
 		now := time.Now().UTC()
 		if err != nil || ctx.Err() != nil || fact.Vault != publication.Vault || fact.Reference != publication.Binding.Reference ||
+			fact.Enrollment != publication.Enrollment ||
 			fact.MeasuredAt.Before(started) || fact.MeasuredAt.After(now) || !now.Before(fact.ExpiresAt) || len(fact.Fields) > len(keys) ||
 			(len(fact.Fields) == 2 && fact.Fields[0] == fact.Fields[1]) {
 			return observedBinding{}, false, ErrUnavailable
@@ -333,7 +383,17 @@ func (a *MetadataAuthority) binding(ctx context.Context, cache map[[2]string]obs
 }
 
 func (a *MetadataAuthority) validPublication(publication Publication) bool {
+	if !validOpenBaoEnrollment(a.scope, publication.Vault, a.options.EnvironmentScoped, publication.Enrollment) {
+		return false
+	}
 	binding := referencemeta.DatabaseWorkloadBinding{Vault: publication.Vault, Reference: publication.Binding.Reference,
 		SourceRevision: publication.SourceRevision, SourceDigest: publication.SourceDigest}
-	return binding.ValidFor(a.vault, []string{a.vault.KVMount})
+	if !binding.ValidFor(a.vault, []string{a.vault.KVMount}) {
+		return false
+	}
+	if !a.options.EnvironmentScoped {
+		return true
+	}
+	digest, err := publication.sourceDigest()
+	return err == nil && digest == publication.SourceDigest
 }

@@ -18,7 +18,7 @@ import (
 // DecodeProtectedJobProfile decodes the same exact delivery material as a
 // workload plan, with identity supplied by the independently read Job scope.
 func DecodeProtectedJobProfile(raw []byte, scope statusevidence.Scope, target store.FenceTarget, component string) (*WorkloadPlan, error) {
-	data, bindings, err := decodeWorkloadPlanData(raw, "")
+	data, bindings, err := decodeWorkloadPlanData(raw, "", true)
 	if err != nil || data.DirectDelivery == nil || data.DirectDelivery.FederationTokenAudience == "" || target.Kind != "jobs" {
 		return nil, errMalformedEvidence
 	}
@@ -103,7 +103,7 @@ func CanonicalApprovedWorkloadPlan(record ApprovedWorkloadPlan) ([]byte, error) 
 }
 
 // CanonicalStoredWorkloadPlan preserves the canonical bytes of older approvals.
-// A plan without pinned versions cannot authorize a new launch or current readiness.
+// A plan without pinned storage cannot authorize a new launch or current readiness.
 func CanonicalStoredWorkloadPlan(record ApprovedWorkloadPlan) ([]byte, error) {
 	return canonicalWorkloadPlan(record, false)
 }
@@ -113,7 +113,7 @@ func canonicalWorkloadPlan(record ApprovedWorkloadPlan, requirePinnedRender bool
 		len(record.Data) == 0 || len(record.Data) > maxOwnerBodyBytes {
 		return nil, errMalformedEvidence
 	}
-	data, _, err := decodeWorkloadPlanData(record.Data, record.Selection.ProfileID)
+	data, _, err := decodeWorkloadPlanData(record.Data, record.Selection.ProfileID, requirePinnedRender)
 	if err != nil || requirePinnedRender && !pinnedWorkloadRender(data.Render) {
 		return nil, errMalformedEvidence
 	}

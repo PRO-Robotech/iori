@@ -44,7 +44,8 @@ func TestApprovedWorkloadPlanAuthorityPostgresMTLS(t *testing.T) {
 	record.Data = bytes.Replace(record.Data, []byte(`"bindings":[],"render":[]`), []byte(`
 		"bindings":[{"kind":"database","id":"provider","version":"v2","slot":"DATABASE_URL"}],
 		"render":[{"slot":"DATABASE_URL","envName":"DATABASE_URL","vaultDataPath":"db/data/catalog/runtime",
-		"vaultKvVersion":"17","key":"url","fileName":"db-url.json"}]`), 1)
+		"vaultKvVersion":"17","key":"url","fileName":"db-url.json",
+		"databaseBindingDigest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]`), 1)
 	targets, digest, ok := store.CanonicalFenceTargets([]store.FenceTarget{record.Selection.Target})
 	if !ok {
 		t.Fatal("invalid test target inventory")
@@ -137,11 +138,18 @@ func TestApprovedWorkloadPlanAuthorityPostgresMTLS(t *testing.T) {
 		invalid.Data = bytes.Replace(record.Data, []byte(`"vaultKvVersion":"17"`), []byte(`"vaultKvVersion":`+invalidVersion), 1)
 		publish(invalid, http.StatusBadRequest)
 	}
+	unsealed := record
+	unsealed.Data = bytes.Replace(record.Data,
+		[]byte(",\n\t\t\"databaseBindingDigest\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\""), nil, 1)
+	if bytes.Equal(unsealed.Data, record.Data) {
+		t.Fatal("fixture lost database binding digest")
+	}
+	publish(unsealed, http.StatusBadRequest)
 	publish(record, http.StatusNoContent)
 	first := read(query)
 	if first == nil || first.ProfileID != query.ProfileID || first.ComponentID != query.ComponentID ||
 		first.Scope != query.Scope || first.Target != selection.Target || first.ClusterID != "cluster-a" ||
-		len(first.Render) != 1 || first.Render[0].VaultKVVersion != 17 ||
+		len(first.Render) != 1 || first.Render[0].VaultKVVersion != 17 || first.Render[0].DatabaseBindingDigest != planDigest("a") ||
 		first.SnapshotID == "" || first.MeasuredAt.IsZero() || first.ReadAt.Before(first.MeasuredAt) {
 		t.Fatalf("unexpected approved plan: %+v", first)
 	}

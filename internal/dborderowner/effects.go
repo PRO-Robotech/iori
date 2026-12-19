@@ -383,7 +383,7 @@ func (f *EffectFence) Consume(ctx context.Context, permit EffectPermit, request 
 			if err := bindingUndispatched(ctx, tx, accepted); err != nil {
 				return EffectDispatch{}, err
 			}
-			issuance, err = readBindingIssuance(ctx, tx, accepted, frozen, request.RequestID)
+			issuance, err = f.store.readBindingIssuance(ctx, tx, accepted, frozen, request.RequestID)
 			if err != nil {
 				return EffectDispatch{}, err
 			}

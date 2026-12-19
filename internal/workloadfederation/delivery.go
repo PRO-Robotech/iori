@@ -25,8 +25,9 @@ import (
 // ProtectedReadRoute selects an installed signer and pinned guard for one KV
 // mount. Deployment inputs do not select a guard origin or supply Vault paths.
 type ProtectedReadRoute struct {
-	Signer *workloadgrant.Signer
-	Client *vaultpath.Client
+	Signer   *workloadgrant.Signer
+	Client   *vaultpath.Client
+	Database bool // Installed logical route for database binding reads.
 }
 
 // DeliveryOwner authorizes one batch for an admitted Pod. Only selected values
@@ -111,13 +112,23 @@ func NewDeliveryOwner(broker *Broker, observer DeliveryObservation, routes []Pro
 	}
 	owner := &DeliveryOwner{broker: broker, token: token, routes: make(map[string]ProtectedReadRoute, len(routes)),
 		jobTargetID: installed.JobTargetID, jobIssuance: issuance}
+	var databaseMounts []string
 	for _, route := range routes {
 		endpoint := route.Signer.Endpoint()
 		if route.Client == nil || endpoint != route.Client.Endpoint() || endpoint.KVMount == "" || owner.routes[endpoint.KVMount].Signer != nil ||
 			endpoint.Origin != installed.Vault.Origin || endpoint.Namespace != installed.Vault.Namespace {
 			return nil, ErrApprovalUnavailable
 		}
+		if route.Database {
+			if endpoint.Namespace != "" {
+				return nil, ErrApprovalUnavailable
+			}
+			databaseMounts = append(databaseMounts, endpoint.KVMount)
+		}
 		owner.routes[endpoint.KVMount] = route
+	}
+	if !workloaddelivery.ValidDatabaseMounts(installed.Vault, databaseMounts) {
+		return nil, ErrApprovalUnavailable
 	}
 	return owner, nil
 }
@@ -170,22 +181,26 @@ func (o *DeliveryOwner) prepare(ctx context.Context, request workloaddelivery.Pr
 					return err
 				}
 			}
-			if !job {
-				return nil
+			var committed jobissuance.Receipt
+			if job {
+				var err error
+				committed, err = o.recordIssuance(ctx, request.AttemptID, current)
+				if err != nil {
+					recordPrepareFailure(ctx, prepareStageJobIssuance)
+					return err
+				}
 			}
-			committed, err := o.recordIssuance(ctx, request.AttemptID, current)
-			if err != nil {
-				recordPrepareFailure(ctx, prepareStageJobIssuance)
-				return err
-			}
-			if len(prepared) != 0 {
-				// Issuance records the completed reads. The caller still needs
-				// access at the point where those values will be returned.
+			if len(prepared) != 0 && (job || hasDatabaseBindings(current.Bindings)) {
+				// The completed reads or issuance receipts do not extend the caller's credential.
 				if err := o.token.authority.Revalidate(ctx, credential.Actor); err != nil {
 					recordPrepareFailure(ctx, prepareStageCredentialRecheck)
 					return err
 				}
 			}
+			if !job {
+				return nil
+			}
+			var err error
 			acknowledgement, err = workloaddelivery.NewJobPrepareAcknowledgement(
 				current.Scope, current.Query, request.AttemptID, committed.Digest)
 			if err != nil {
@@ -219,7 +234,6 @@ func (o *DeliveryOwner) recordIssuance(ctx context.Context, attemptID string, cu
 func (o *DeliveryOwner) readApproved(ctx context.Context, approval Approval, credential Credential,
 	bindings []workloaddelivery.Binding) ([]workloaddelivery.Value, error) {
 	byRef := make(map[workloaddelivery.Reference][]workloaddelivery.Binding)
-	routes := make(map[workloaddelivery.Reference]ProtectedReadRoute)
 	files := make(map[string]struct{}, len(bindings))
 	var refs []workloaddelivery.Reference
 	for _, binding := range bindings {
@@ -229,14 +243,24 @@ func (o *DeliveryOwner) readApproved(ctx context.Context, approval Approval, cre
 		}
 		files[binding.FileName] = struct{}{}
 		if _, exists := byRef[binding.Reference]; !exists {
-			route, ok := o.routeFor(binding.Reference)
-			if !ok {
-				return nil, ErrApprovalDenied
-			}
-			routes[binding.Reference] = route
 			refs = append(refs, binding.Reference)
 		}
 		byRef[binding.Reference] = append(byRef[binding.Reference], binding)
+	}
+	type readGroup struct {
+		route     ProtectedReadRoute
+		selection workloadReadSelection
+	}
+	groups := make([]readGroup, len(refs))
+	for i, ref := range refs {
+		selection, valid := selectionForReference(byRef[ref], ref)
+		route, installed := o.routeFor(ref)
+		database := len(selection.databaseBindingDigests) != 0
+		if !valid || !installed || route.Database != database ||
+			(database && !o.nativeDeployment && o.jobTargetID == "") {
+			return nil, ErrApprovalDenied
+		}
+		groups[i] = readGroup{route: route, selection: selection}
 	}
 	reads, readCtx := errgroup.WithContext(ctx)
 	reads.SetLimit(4)
@@ -246,9 +270,9 @@ func (o *DeliveryOwner) readApproved(ctx context.Context, approval Approval, cre
 			if readCtx.Err() != nil {
 				return ErrApprovalUnavailable
 			}
-			group := byRef[ref]
-			keys := keysForReference(group, ref)
-			values, err := o.readVersion(readCtx, routes[ref], approval, credential, ref, keys)
+			group, read := byRef[ref], groups[i]
+			keys := read.selection.keys
+			values, err := o.readVersion(readCtx, read.route, approval, credential, ref, read.selection)
 			defer clear(values)
 			if err != nil || len(values) != len(keys) {
 				return ErrApprovalUnavailable
@@ -292,14 +316,14 @@ func (o *DeliveryOwner) routeFor(ref workloaddelivery.Reference) (ProtectedReadR
 }
 
 func (o *DeliveryOwner) readVersion(ctx context.Context, route ProtectedReadRoute, approval Approval, credential Credential,
-	ref workloaddelivery.Reference, keys []string) ([]string, error) {
-	values, detail, err := o.dispatchVersion(ctx, route, approval, credential, ref, keys)
+	ref workloaddelivery.Reference, selection workloadReadSelection) ([]string, error) {
+	values, detail, err := o.dispatchVersion(ctx, route, approval, credential, ref, selection)
 	if o.nativeDeployment && errors.Is(err, vaultpath.ErrObservationUnavailable) &&
 		ctx.Err() == nil && time.Until(credential.ExpiresAt) > vaultkv.MaxOperationTime {
 		// Refresh only an explicitly failed metadata check. The original
 		// OAuth exchange stays in scope. Revalidate the credential and sign
 		// a fresh attempt before the Guard observes the full approval again.
-		values, detail, err = o.dispatchVersion(ctx, route, approval, credential, ref, keys)
+		values, detail, err = o.dispatchVersion(ctx, route, approval, credential, ref, selection)
 	}
 	if err != nil {
 		recordPrepareFailureDetail(ctx, detail)
@@ -308,7 +332,7 @@ func (o *DeliveryOwner) readVersion(ctx context.Context, route ProtectedReadRout
 }
 
 func (o *DeliveryOwner) dispatchVersion(ctx context.Context, route ProtectedReadRoute, approval Approval, credential Credential,
-	ref workloaddelivery.Reference, keys []string) ([]string, prepareFailure, error) {
+	ref workloaddelivery.Reference, selection workloadReadSelection) ([]string, prepareFailure, error) {
 	var values []string
 	detail := prepareFailure{stage: prepareStageCredentialRecheck}
 	err := o.token.authority.WithOriginalCredential(ctx, credential.Actor, credential.Digest,
@@ -325,7 +349,8 @@ func (o *DeliveryOwner) dispatchVersion(ctx context.Context, route ProtectedRead
 			}
 			request := workloadgrant.Request{
 				AttemptID: attempt.String(), StartedAt: now.Truncate(time.Millisecond), Deadline: deadline.Truncate(time.Millisecond),
-				Approval: approval, Endpoint: route.Signer.Endpoint(), Reference: ref, Keys: keys, Token: vaultgrant.ProtectedToken{
+				Approval: approval, Endpoint: route.Signer.Endpoint(), Reference: ref, Keys: selection.keys,
+				DatabaseBindingDigests: selection.databaseBindingDigests, Token: vaultgrant.ProtectedToken{
 					Actor: credential.Actor, Issuer: o.token.Issuer(), Audience: o.token.Audience(), Digest: credential.Digest,
 				},
 			}
@@ -379,17 +404,43 @@ func confirmWorkloadRead(ctx context.Context, req workloadgrant.Request, proofDi
 }
 
 func matchesWorkloadReadApproval(req workloadgrant.Request, current *DeliveryApproval) bool {
-	return current != nil && current.Approval == req.Approval && len(req.Keys) > 0 &&
-		slices.Equal(keysForReference(current.Bindings, req.Reference), req.Keys)
+	if current == nil || current.Approval != req.Approval || len(current.Bindings) > 32 {
+		return false
+	}
+	selected, valid := selectionForReference(current.Bindings, req.Reference)
+	return valid && slices.Equal(selected.keys, req.Keys) &&
+		(selected.databaseBindingDigests == nil) == (req.DatabaseBindingDigests == nil) &&
+		slices.Equal(selected.databaseBindingDigests, req.DatabaseBindingDigests)
 }
 
-func keysForReference(bindings []workloaddelivery.Binding, ref workloaddelivery.Reference) []string {
-	var keys []string
+type workloadReadSelection struct {
+	keys, databaseBindingDigests []string
+}
+
+func selectionForReference(bindings []workloaddelivery.Binding, ref workloaddelivery.Reference) (workloadReadSelection, bool) {
+	var selected workloadReadSelection
 	for _, binding := range bindings {
-		if binding.Reference == ref {
-			keys = append(keys, binding.Key)
+		if binding.Reference != ref {
+			continue
+		}
+		database := binding.Kind == "database"
+		if !workloaddelivery.ValidBinding(binding) ||
+			(database && ref.Version != "1") ||
+			(len(selected.keys) != 0 && database != (len(selected.databaseBindingDigests) != 0)) {
+			return workloadReadSelection{}, false
+		}
+		selected.keys = append(selected.keys, binding.Key)
+		if database {
+			selected.databaseBindingDigests = append(selected.databaseBindingDigests, binding.DatabaseBindingDigest)
 		}
 	}
-	slices.Sort(keys)
-	return slices.Compact(keys)
+	slices.Sort(selected.keys)
+	selected.keys = slices.Compact(selected.keys)
+	slices.Sort(selected.databaseBindingDigests)
+	selected.databaseBindingDigests = slices.Compact(selected.databaseBindingDigests)
+	return selected, len(selected.keys) != 0
+}
+
+func hasDatabaseBindings(bindings []workloaddelivery.Binding) bool {
+	return slices.ContainsFunc(bindings, func(binding workloaddelivery.Binding) bool { return binding.Kind == "database" })
 }

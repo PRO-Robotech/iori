@@ -103,6 +103,9 @@ func OpenBaoPostStart(ctx context.Context) error {
 			if err := bao.prepareKindManagedHTTPS(ctx, token, string(kubernetesCA), anchors, managedHTTPSZone); err != nil {
 				return err
 			}
+			if err := bao.prepareDatabaseEnrollmentDelegationIssuer(ctx, token, string(kubernetesCA)); err != nil {
+				return err
+			}
 			return api.publishTrustManagerPKI(ctx, anchors, unifiedKindPKIProfile)
 		}, nil
 	}); err != nil {

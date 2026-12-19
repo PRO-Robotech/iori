@@ -121,7 +121,8 @@ func (f *MaterialFactory) Prepare(ctx context.Context, target *ioriv1.Controller
 		ClusterID: cfg.Identity.ClusterID, NamespaceUID: string(cfg.Identity.NamespaceUID), ServiceAccountUID: string(cfg.Identity.ServiceAccountUID),
 		VaultAudience: cfg.VaultAudience}
 	var err error
-	plan.Bindings, plan.Render, err = deploymentrender.ResolveNativeBindings(cfg.Key.Address, cfg.ComponentID, cfg.Vault, cfg.DatabaseMounts, target, database)
+	plan.Bindings, plan.Render, err = deploymentrender.ResolveNativeBindings(cfg.Key.Address, cfg.ComponentID, cfg.Vault, cfg.DatabaseMounts, target, database,
+		f.deliveryScope(target.GetTarget().GetGeneration(), target.GetCurrent().GetRevision(), ""))
 	if err != nil {
 		return effectreadback.WorkloadPlan{}, DeliveryConfigMap{}, err
 	}
@@ -178,15 +179,10 @@ func (f *MaterialFactory) material(plan *effectreadback.WorkloadPlan) ([]byte, e
 	if err != nil {
 		return nil, effectreadback.DirectDeliveryPlan{}, err
 	}
-	address := cfg.Key.Address
 	file := workloaddelivery.FileConfig{
 		Delivery: workloaddelivery.Config{
-			Version: 1,
-			Scope: workloaddelivery.Scope{InstallationID: cfg.Key.InstallationID, ClusterID: plan.ClusterID, AccountID: address.AccountID,
-				ProjectID: address.ProjectID, ApplicationID: address.ApplicationID, EnvironmentID: address.EnvironmentID, ComponentID: plan.ComponentID,
-				NamespaceUID: plan.NamespaceUID, ServiceAccountUID: plan.ServiceAccountUID, ProfileID: plan.ProfileID, ProfileDigest: plan.ProfileDigest,
-				LaunchPlanDigest: plan.LaunchPlanDigest, VaultNamespace: cfg.Vault.Namespace,
-				AssignmentGeneration: strconv.FormatInt(plan.Scope.AssignmentGeneration, 10), Revision: strconv.FormatInt(plan.Scope.SpecRevision, 10)},
+			Version:      1,
+			Scope:        f.deliveryScope(plan.Scope.AssignmentGeneration, plan.Scope.SpecRevision, plan.LaunchPlanDigest),
 			KanameOrigin: cfg.KanameOrigin, VaultOrigin: cfg.Vault.Origin, SubjectTokenAudience: cfg.SubjectTokenAudience,
 			VaultAudience: cfg.VaultAudience, Issuer: cfg.FederationTokenAudience, SubjectID: cfg.SubjectID, KeyID: cfg.ClientID, Bindings: bindings,
 		},
@@ -203,4 +199,16 @@ func (f *MaterialFactory) material(plan *effectreadback.WorkloadPlan) ([]byte, e
 	name := strings.TrimPrefix(digest, "sha256:")
 	return raw, effectreadback.DirectDeliveryPlan{ConfigMap: "iori-delivery." + name[:32] + "." + name[32:], MaterialDigest: digest,
 		SubjectTokenAudience: cfg.SubjectTokenAudience, FederationTokenAudience: cfg.FederationTokenAudience}, nil
+}
+
+func (f *MaterialFactory) deliveryScope(generation, revision int64, launchDigest string) workloaddelivery.Scope {
+	cfg := f.config
+	address := cfg.Key.Address
+	return workloaddelivery.Scope{
+		InstallationID: cfg.Key.InstallationID, ClusterID: cfg.Identity.ClusterID, AccountID: address.AccountID,
+		ProjectID: address.ProjectID, ApplicationID: address.ApplicationID, EnvironmentID: address.EnvironmentID, ComponentID: cfg.ComponentID,
+		NamespaceUID: string(cfg.Identity.NamespaceUID), ServiceAccountUID: string(cfg.Identity.ServiceAccountUID),
+		ProfileID: cfg.ProfileID, ProfileDigest: cfg.ProfileDigest, LaunchPlanDigest: launchDigest, VaultNamespace: cfg.Vault.Namespace,
+		AssignmentGeneration: strconv.FormatInt(generation, 10), Revision: strconv.FormatInt(revision, 10),
+	}
 }

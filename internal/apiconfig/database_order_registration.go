@@ -40,6 +40,9 @@ type DatabaseMetadataWorkloadResolver func(context.Context, workloaddelivery.Sco
 
 func (cfg DatabaseOrderMetadataRuntime) validGrantProfile() bool {
 	r := cfg.Registered
+	if cfg.Registry.EnvironmentScoped && (r == nil || cfg.ResolveScope == nil || cfg.Registry.Vault.Namespace != "") {
+		return false
+	}
 	if r == nil {
 		return cfg.ResolveScope == nil && (cfg.Declaration != nil || cfg.Workload != nil) &&
 			(cfg.Workload != nil) == (cfg.PrimaryKVMount != "")
@@ -159,7 +162,7 @@ func (c *databaseRegistrationClients) metadata(r DatabaseRegistrationRuntime, sc
 		approve = resolveDatabaseWorkload(scoped.Registry, r.ResolveWorkload, c.iam.CheckSubject)
 	}
 	return reader.RegisteredMetadata(dborderowner.RegisteredDatabaseConfig{
-		DeclarationPeers: c.declarations, Registration: c.registration, CheckSubject: c.iam.CheckSubject, Probe: scoped.Probe,
+		DeclarationPeers: c.declarations, Registration: c.registration, CheckSubject: c.iam.CheckSubject, Probe: scoped.Probe, MetadataOptions: scoped.Options,
 	}, approve, observe)
 }
 
@@ -170,8 +173,12 @@ func resolveDatabaseWorkload(registry dborderowner.Config, resolve DatabaseMetad
 		var result dborderowner.DatabaseWorkloadApproval
 		q := request.Query
 		s := q.Scope
+		logicalNamespace := registry.Vault.Namespace
+		if registry.EnvironmentScoped {
+			logicalNamespace = ""
+		}
 		if ctx == nil || ctx.Err() != nil || databaseMetadataWorkloadScope(s) != registry.Scope ||
-			s.ClusterID != registry.ClusterID || s.VaultNamespace != registry.Vault.Namespace {
+			s.ClusterID != registry.ClusterID || s.VaultNamespace != logicalNamespace {
 			return result, dborderowner.ErrUnavailable
 		}
 		profile, err := resolve(ctx, s)

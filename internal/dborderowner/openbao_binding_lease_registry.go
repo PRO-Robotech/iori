@@ -16,6 +16,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/PRO-Robotech/iori/internal/databaseidentity"
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/store"
@@ -220,6 +221,11 @@ func leaseBinding(request OpenBaoBindingFenceRequest) (openBaoLeaseBinding, erro
 		entry.Policy == "default" || entry.Policy == "root" || state.PolicyVersion < 0 ||
 		state.TokenExplicitMaxTTL < time.Second || state.TokenExplicitMaxTTL > maxOpenBaoMetadataTokenTTL ||
 		state.TokenExplicitMaxTTL%time.Second != 0 {
+		return none, ErrInvalid
+	}
+	if request.NamespaceID != "" && !validOpenBaoEnrollment(read.Scope, read.Vault, true, databaseidentity.OpenBaoEnrollment{
+		Generation: request.Generation, NamespaceID: request.NamespaceID, MountAccessor: request.MountAccessor,
+	}) {
 		return none, ErrInvalid
 	}
 	request.Challenge = [sha256.Size]byte{}

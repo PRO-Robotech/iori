@@ -21,6 +21,7 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
+	"github.com/PRO-Robotech/iori/internal/databaseidentity"
 	"github.com/PRO-Robotech/iori/internal/deploymentrender"
 	"github.com/PRO-Robotech/iori/internal/effectreadback"
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
@@ -130,10 +131,16 @@ func TestMaterialFactoryPinsExactDatabaseMetadataAndPublicTrust(t *testing.T) {
 	}
 	dbVault := factory.config.Vault
 	dbVault.KVMount = "orders"
+	address := factory.config.Key.Address
+	dbVault.Namespace = databaseidentity.OpenBaoNamespace(factory.config.Key.InstallationID, address.AccountID, address.ProjectID,
+		address.ApplicationID, address.EnvironmentID)
 	db := referencemeta.DatabaseWorkloadBinding{
 		Selector: referencemeta.DatabaseWorkloadSelector{Slot: "DATABASE_URL", SourceID: "order-db", Version: "published-v2", Key: "url"},
 		Vault:    dbVault, Reference: workloaddelivery.Reference{Path: "orders/data/bindings/runtime", Version: "9007199254740993"},
 		SourceRevision: "18", SourceDigest: materialDigest("9"),
+		Enrollment: databaseidentity.OpenBaoEnrollment{
+			Generation: "2ec0a4cf-e884-4398-8aaf-b88f4694094f", NamespaceID: "existing-ns", MountAccessor: "kv_existing",
+		},
 	}
 	plan, object, err := factory.Prepare(t.Context(), target, []referencemeta.DatabaseWorkloadBinding{db})
 	if err != nil {
@@ -141,12 +148,42 @@ func TestMaterialFactoryPinsExactDatabaseMetadataAndPublicTrust(t *testing.T) {
 	}
 	raw := []byte(object.Data[workloaddelivery.ConfigFileName])
 	file, err := workloaddelivery.DecodeFileConfig(raw)
-	if err != nil || file.Delivery.Bindings[0].Reference != db.Reference || int64(plan.Render[0].VaultKVVersion) != 9007199254740993 {
-		t.Fatalf("database binding lost an exact physical version: %v", err)
+	digest, digestErr := db.BindingDigest()
+	if err != nil || digestErr != nil || file.Delivery.Validate() != nil || file.Delivery.Bindings[0].Reference != db.Reference ||
+		file.Delivery.Bindings[0].DatabaseBindingDigest != digest || plan.Render[0].DatabaseBindingDigest != digest ||
+		int64(plan.Render[0].VaultKVVersion) != 9007199254740993 {
+		t.Fatalf("database binding lost its digest or exact physical version: %v / %v", err, digestErr)
 	}
-	db.Selector.SourceID = "other-order"
-	if _, _, err := factory.Prepare(t.Context(), target, []referencemeta.DatabaseWorkloadBinding{db}); !errors.Is(err, workloadfence.ErrDenied) {
-		t.Fatalf("database metadata for another order yielded %v", err)
+	for _, private := range []string{db.SourceDigest, db.Enrollment.Generation, db.Enrollment.NamespaceID, db.Enrollment.MountAccessor} {
+		if strings.Contains(string(raw), private) {
+			t.Fatal("delivery material exposed the provider witness")
+		}
+	}
+
+	replaced := db
+	replaced.Enrollment.MountAccessor = "kv_recreated"
+	newPlan, newObject, err := factory.Prepare(t.Context(), target, []referencemeta.DatabaseWorkloadBinding{replaced})
+	if err != nil || newPlan.Render[0].VaultDataPath != plan.Render[0].VaultDataPath ||
+		newPlan.Render[0].VaultKVVersion != plan.Render[0].VaultKVVersion ||
+		newPlan.Render[0].DatabaseBindingDigest == digest || newPlan.LaunchPlanDigest == plan.LaunchPlanDigest ||
+		newPlan.DirectDelivery.MaterialDigest == plan.DirectDelivery.MaterialDigest || newObject.Metadata.Name == object.Metadata.Name {
+		t.Fatalf("recreated mount reused an approved plan or material: %v", err)
+	}
+	for _, test := range []struct {
+		name   string
+		change func(*referencemeta.DatabaseWorkloadBinding)
+	}{
+		{"foreign logical order", func(f *referencemeta.DatabaseWorkloadBinding) { f.Selector.SourceID = "other-order" }},
+		{"foreign namespace", func(f *referencemeta.DatabaseWorkloadBinding) { f.Vault.Namespace += "-other" }},
+		{"missing enrollment", func(f *referencemeta.DatabaseWorkloadBinding) { f.Enrollment = databaseidentity.OpenBaoEnrollment{} }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			fact := db
+			test.change(&fact)
+			if _, _, err := factory.Prepare(t.Context(), target, []referencemeta.DatabaseWorkloadBinding{fact}); !errors.Is(err, workloadfence.ErrDenied) {
+				t.Fatalf("unapproved database metadata yielded %v", err)
+			}
+		})
 	}
 	cfg := factory.config
 	cfg.OwnerCA = append(slices.Clone(cfg.OwnerCA), pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: []byte("invalid test fixture")})...)

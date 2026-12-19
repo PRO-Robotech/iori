@@ -168,7 +168,7 @@ func scopedGuardFixture() (ScopedGuardRouteConfig, workloadgrant.Request) {
 	now := time.Now()
 	req := workloadgrant.Request{
 		AttemptID: brokerUID("6"), StartedAt: now.Add(-time.Second), Deadline: now.Add(time.Minute),
-		Approval: approval, Endpoint: guard, Reference: workloaddelivery.Reference{Path: "provider/db/data/tenant/ready", Version: "17"},
+		Approval: approval, Endpoint: guard, Reference: workloaddelivery.Reference{Path: "provider/db/data/tenant/ready", Version: "1"},
 		Keys: []string{"url"}, Token: vaultgrant.ProtectedToken{
 			Issuer: issuer, Audience: approval.VaultAudience, Digest: sha256.Sum256([]byte("verified workload bearer")),
 			Actor: access.Actor{SubjectID: "service_account:" + approval.ServiceAccountID, ClientID: approval.ClientID,

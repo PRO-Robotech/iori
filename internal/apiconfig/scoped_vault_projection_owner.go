@@ -135,7 +135,7 @@ func (c vaultProjectionOwnerConfig) loadScopedProjectionOwner(ctx context.Contex
 	var database vaultprojection.DatabaseBindingAuthority
 	if c.DatabaseOwner != nil {
 		database, err = referencemeta.NewDatabaseWorkloadClient(referencemeta.DatabaseWorkloadConfig{
-			InstallationID: c.InstallationID, Vault: vault, Mounts: c.Vault.DatabaseKVMounts, Owner: transports.database,
+			InstallationID: c.InstallationID, Vault: vault, Mounts: c.Vault.DatabaseKVMounts, Owner: transports.database, EnvironmentScoped: true,
 		})
 		if err != nil {
 			return nil, err

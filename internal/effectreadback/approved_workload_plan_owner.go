@@ -195,7 +195,7 @@ func ApproveFencedWorkloadPlan(ctx context.Context, record ApprovedWorkloadPlan,
 	if err != nil {
 		return ApprovedWorkloadPlan{}, errMalformedEvidence
 	}
-	planData, bindings, err := decodeWorkloadPlanData(data, selection.ProfileID)
+	planData, bindings, err := decodeWorkloadPlanData(data, selection.ProfileID, true)
 	if err != nil {
 		return ApprovedWorkloadPlan{}, errOwnerUnavailable
 	}

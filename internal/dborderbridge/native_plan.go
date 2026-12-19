@@ -126,7 +126,7 @@ func (p *NativePlan) resolveMaterial(ctx context.Context, order dborderowner.Eff
 	if accepted.Accepted.Key != order.Key || accepted.Accepted.AttemptID != order.AttemptID || accepted.Accepted.DecisionID != order.DecisionID ||
 		accepted.Accepted.Class != spec.DatabaseClassPostgresSmall || accepted.Accepted.AcceptedAt.IsZero() ||
 		!workloaddelivery.ValidMaterialDigest(accepted.Accepted.EvidenceDigest) || !workloaddelivery.ValidMaterialDigest(accepted.ResourceEvidenceDigest) ||
-		accepted.Resources == nil || !matchesNativePlanResources(p.namespace, *accepted.Resources) {
+		accepted.Resources == nil || !matchesScopedResources(p.namespace.ClusterID, p.namespace.NamespaceUID, *accepted.Resources) {
 		return dbordereffect.CNPGMaterialOrder{}, dborderowner.ErrDenied
 	}
 	if err := requireFrozenNativePlan(ctx, journal.ReadFrozenPlan, order, digest); err != nil {
@@ -179,11 +179,11 @@ func requireFrozenNativePlan(ctx context.Context, read ReadFrozenNativePlan, ord
 	return nil
 }
 
-func matchesNativePlanResources(namespace dbordereffect.NamespaceTarget, resources dborderowner.Resources) bool {
-	if resources.ClusterID != namespace.ClusterID || resources.NamespaceUID != namespace.NamespaceUID {
+func matchesScopedResources(clusterID, namespaceUID string, resources dborderowner.Resources) bool {
+	if resources.ClusterID != clusterID || resources.NamespaceUID != namespaceUID {
 		return false
 	}
-	seen := map[string]bool{namespace.NamespaceUID: true}
+	seen := map[string]bool{namespaceUID: true}
 	for _, uid := range []string{resources.DatabaseClusterUID, resources.DatabaseUID, resources.RuntimeRoleUID} {
 		if !jwsv1.ValidJTI(uid) || seen[uid] {
 			return false

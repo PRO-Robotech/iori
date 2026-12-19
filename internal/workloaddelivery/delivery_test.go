@@ -224,7 +224,7 @@ func deliveryFixture() Config {
 		Bindings: []Binding{
 			{Reference: Reference{Path: "kv/data/published", Version: "1"}, Kind: "config", Key: "alpha", FileName: "first"},
 			{Reference: Reference{Path: "kv/data/published", Version: "1"}, Kind: "config", Key: "beta", FileName: "second"},
-			{Reference: Reference{Path: "database/kv/data/account", Version: "17"}, Kind: "database", Key: "url", FileName: "database"},
+			{Reference: Reference{Path: "database/kv/data/account", Version: "17"}, Kind: "database", Key: "url", FileName: "database", DatabaseBindingDigest: "sha256:" + strings.Repeat("c", 64)},
 		},
 	}
 }

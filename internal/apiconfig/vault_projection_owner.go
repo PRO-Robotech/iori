@@ -755,7 +755,7 @@ func (c *vaultProjectionOwnerConfig) openWorkloadSlots(ctx context.Context, rese
 		owners = append(owners, dbTransport)
 		identities = append(identities, vaultRouteIdentity{&dbTransport.ClientCertificate, x509.ExtKeyUsageClientAuth})
 		*role.client, err = referencemeta.NewDatabaseWorkloadClient(referencemeta.DatabaseWorkloadConfig{
-			InstallationID: c.InstallationID, Vault: c.projectionConfig().Endpoint, Mounts: c.Vault.DatabaseKVMounts, Owner: dbTransport,
+			InstallationID: c.InstallationID, Vault: c.projectionConfig().Endpoint, Mounts: c.Vault.DatabaseKVMounts, Owner: dbTransport, EnvironmentScoped: true,
 		})
 		if err != nil {
 			return nil, nil, err

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
+	"github.com/PRO-Robotech/iori/internal/vaultkv"
 	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
 	"github.com/PRO-Robotech/iori/internal/workloadgrant"
 )
@@ -94,8 +95,9 @@ func NewBroker(installationID, clusterID string, reviewer *TokenReviewer, token 
 }
 
 // withApproval checks both assertions against the Pod and rechecks its exact
-// approval and bindings before handing them to the caller. Empty approved
-// sets need no exchange, so only that callback receives a zero credential.
+// approval and bindings before handing them to the caller. It checks database
+// approvals again after the callback completes its reads. Empty approved sets
+// need no exchange, so only that callback receives a zero credential.
 func (b *Broker) withApproval(ctx context.Context, query ApprovalQuery, profileAssertion, federationAssertion []byte,
 	reviews *podAssertionReviews, use func(context.Context, DeliveryApproval, Credential) error) error {
 	if b == nil || b.reviewer == nil || b.token == nil || b.observe == nil || use == nil || ctx == nil || ctx.Err() != nil {
@@ -150,20 +152,35 @@ func (b *Broker) withApproval(ctx context.Context, query ApprovalQuery, profileA
 	ctx, cancelAssertions := context.WithDeadline(ctx, deadline)
 	defer cancelAssertions()
 	confirm := func(ctx context.Context, credential Credential, expiresAt time.Time) error {
-		current, err := b.readPrepareApproval(ctx, query, prepareStageClosingApproval)
+		current, err := b.confirmPrepareApproval(ctx, approved, prepareStageClosingApproval)
 		if err != nil {
 			return err
-		}
-		if current.Approval != approved.Approval || current.enrollmentExpiresAt != approved.enrollmentExpiresAt ||
-			!slices.Equal(current.Bindings, approved.Bindings) {
-			recordPrepareFailure(ctx, prepareStageApprovalChanged)
-			return ErrApprovalDenied
 		}
 		if ctx.Err() != nil || !time.Now().Before(expiresAt) {
 			recordPrepareFailure(ctx, prepareStageCredentialRecheck)
 			return ErrApprovalDenied
 		}
-		return use(ctx, current, credential)
+		if err := use(ctx, current, credential); err != nil || !hasDatabaseBindings(approved.Bindings) {
+			return err
+		}
+		// Guard receipts are held until the same approval and every binding
+		// are observed live after all reads have completed.
+		if _, err := b.confirmPrepareApproval(ctx, approved, prepareStageReleaseApproval); err != nil {
+			return err
+		}
+		now := time.Now()
+		releaseUntil := earlierTokenDeadline(expiresAt, now.Add(vaultkv.MaxOperationTime))
+		if deadline, ok := ctx.Deadline(); ok {
+			releaseUntil = earlierTokenDeadline(releaseUntil, deadline)
+		}
+		if ctx.Err() != nil || !now.Before(releaseUntil) {
+			recordPrepareFailure(ctx, prepareStageCredentialRecheck)
+			return ErrApprovalDenied
+		}
+		if diagnostic, ok := ctx.Value(prepareFailureKey{}).(*prepareDiagnostic); ok {
+			diagnostic.releaseUntil = releaseUntil
+		}
+		return nil
 	}
 	if len(approved.Bindings) == 0 {
 		return confirm(ctx, Credential{}, deadline)
@@ -188,6 +205,19 @@ func (b *Broker) withApproval(ctx context.Context, query ApprovalQuery, profileA
 	return err
 }
 
+func (b *Broker) confirmPrepareApproval(ctx context.Context, expected DeliveryApproval, stage prepareStage) (DeliveryApproval, error) {
+	current, err := b.readPrepareApproval(ctx, expected.Query, stage)
+	if err != nil {
+		return DeliveryApproval{}, err
+	}
+	if current.Approval != expected.Approval || current.enrollmentExpiresAt != expected.enrollmentExpiresAt ||
+		!slices.Equal(current.Bindings, expected.Bindings) {
+		recordPrepareFailure(ctx, prepareStageApprovalChanged)
+		return DeliveryApproval{}, ErrApprovalDenied
+	}
+	return current, nil
+}
+
 func (b *Broker) readPrepareApproval(ctx context.Context, query ApprovalQuery, stage prepareStage) (DeliveryApproval, error) {
 	diagnostic, ok := ctx.Value(prepareFailureKey{}).(*prepareDiagnostic)
 	if !ok {
@@ -196,9 +226,10 @@ func (b *Broker) readPrepareApproval(ctx context.Context, query ApprovalQuery, s
 	ctx = context.WithValue(ctx, prepareApprovalKey{}, stage)
 	started := time.Now()
 	approval, err := b.readApproval(ctx, query)
-	if stage == prepareStageOpeningApproval {
+	switch stage {
+	case prepareStageOpeningApproval:
 		diagnostic.openingApproval = time.Since(started)
-	} else {
+	case prepareStageClosingApproval:
 		diagnostic.closingApproval = time.Since(started)
 	}
 	if err != nil {

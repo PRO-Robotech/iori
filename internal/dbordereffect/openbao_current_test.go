@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/PRO-Robotech/iori/internal/databaseidentity"
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/store"
@@ -44,11 +45,23 @@ type currentReaderFixture struct {
 
 func newCurrentReaderFixture(t *testing.T, handler http.HandlerFunc) *currentReaderFixture {
 	t.Helper()
+	return currentReaderFixtureForMode(t, handler, false)
+}
+
+func currentReaderFixtureForMode(t *testing.T, handler http.HandlerFunc, scoped bool) *currentReaderFixture {
+	t.Helper()
 	f := new(currentReaderFixture)
 	id := "db-" + strings.Repeat("a", 64)
+	scope := dborderowner.Scope{InstallationID: "installed", Address: store.Address{
+		AccountID: "account", ProjectID: "project", ApplicationID: "iap-00000000000000001", EnvironmentID: "ien-00000000000000001",
+	}}
+	namespace := "installed/namespace"
+	if scoped {
+		namespace = openBaoEnvironmentNamespace(scope)
+	}
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		position := int(f.serverReads.Add(1))
-		if r.Method != http.MethodGet || r.ProtoMajor != 1 || r.Header.Get("X-Vault-Namespace") != "installed/namespace" ||
+		if r.Method != http.MethodGet || r.ProtoMajor != 1 || r.Header.Get("X-Vault-Namespace") != namespace ||
 			r.Header.Get("X-Vault-No-Request-Forwarding") != "true" || r.Header.Get("Cache-Control") != "no-cache, no-store" {
 			t.Error("unexpected native request")
 		}
@@ -69,11 +82,8 @@ func newCurrentReaderFixture(t *testing.T, handler http.HandlerFunc) *currentRea
 		currentTestServe(w, position, currentTestCreated, false)
 	}))
 	t.Cleanup(server.Close)
-	scope := dborderowner.Scope{InstallationID: "installed", Address: store.Address{
-		AccountID: "account", ProjectID: "project", ApplicationID: "iap-00000000000000001", EnvironmentID: "ien-00000000000000001",
-	}}
 	order := dborderowner.EffectOrder{Key: dborderowner.Key{Scope: scope, RequestID: "primary"}, AttemptID: brokerTestUID(40), DecisionID: brokerTestUID(41)}
-	vault := vaultkv.Endpoint{Origin: server.URL, KVMount: "infra/db", Namespace: "installed/namespace", AuthMode: vaultkv.AuthProtectedOAuth}
+	vault := vaultkv.Endpoint{Origin: server.URL, KVMount: "infra/db", Namespace: namespace, AuthMode: vaultkv.AuthProtectedOAuth}
 	source := OpenBaoAuditSource{Vault: vault, DeviceID: "active-audit", DeviceEpoch: brokerTestUID(42), NamespaceID: "namespace", MountAccessor: "kv_owner"}
 	binding := dborderowner.Binding{SourceID: id, LogicalVersion: "initial",
 		Reference: workloaddelivery.Reference{Path: currentTestPrefix + "/" + id, Version: "1"}}
@@ -99,7 +109,8 @@ func newCurrentReaderFixture(t *testing.T, handler http.HandlerFunc) *currentRea
 	}
 	f.cfg = OpenBaoCurrentConfig{
 		Scope: scope, Audit: source, VaultPathPrefix: currentTestPrefix, RootCAs: roots, Timeout: 2 * time.Second, Broker: identity,
-		FingerprintKeyID: f.query.FingerprintKeyID, FingerprintKey: sha256.Sum256([]byte("fixture key")),
+		EnvironmentScoped: scoped,
+		FingerprintKeyID:  f.query.FingerprintKeyID, FingerprintKey: sha256.Sum256([]byte("fixture key")),
 		ValuesRole: valuesRole, MetadataRole: metadataRole, AuditHashRole: hasher, ExpectedBinding: expectedBinding,
 		ResolvePlan: func(context.Context, dborderowner.EffectOrder) (dborderowner.EffectPlan, error) { return f.plan, nil },
 		AttestSource: func(_ context.Context, input OpenBaoAuditSource) (OpenBaoCurrentSource, error) {
@@ -140,6 +151,52 @@ func newCurrentReaderFixture(t *testing.T, handler http.HandlerFunc) *currentRea
 		f.plan.Operations = append(f.plan.Operations, item)
 	}
 	return f
+}
+
+func TestOpenBaoCurrentBindingAttestsScopedIncarnationBeforeAndAfterVersionOne(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		alter func(*databaseidentity.OpenBaoEnrollment, int)
+		gets  int32
+	}{
+		{name: "pin survives exact read", gets: 3},
+		{name: "missing initial pin", alter: func(pin *databaseidentity.OpenBaoEnrollment, _ int) { *pin = databaseidentity.OpenBaoEnrollment{} }},
+		{name: "foreign initial mount", alter: func(pin *databaseidentity.OpenBaoEnrollment, _ int) { pin.MountAccessor = "kv_changed" }},
+		{name: "generation changes during exact read", gets: 3, alter: func(pin *databaseidentity.OpenBaoEnrollment, position int) {
+			if position == 2 {
+				pin.Generation = brokerTestUID(85)
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := currentReaderFixtureForMode(t, nil, true)
+			pin := openBaoScopedEnrollment(f.cfg.Audit, brokerTestUID(84))
+			attest := f.cfg.AttestSource
+			f.cfg.AttestSource = func(ctx context.Context, source OpenBaoAuditSource) (OpenBaoCurrentSource, error) {
+				proof, err := attest(ctx, source)
+				proof.Enrollment = pin
+				if tc.alter != nil {
+					tc.alter(&proof.Enrollment, f.sourceReads)
+				}
+				return proof, err
+			}
+			read, err := newOpenBaoCurrentBindingReader(f.cfg, f.readMaterial)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := read(t.Context(), f.query)
+			if f.serverReads.Load() != tc.gets {
+				t.Fatalf("unexpected number of exact native reads: %d", f.serverReads.Load())
+			}
+			if tc.alter == nil {
+				if err != nil || got.Enrollment != pin || got.Version != "1" || got.CurrentVersion != "1" || !time.Now().Before(got.ValidUntil) {
+					t.Fatalf("current read lost the live pin or exact version: %v", err)
+				}
+			} else if got != (OpenBaoBindingRead{}) || !errors.Is(err, ErrUnresolvedOpenBaoBinding) {
+				t.Fatalf("current read returned an unconfirmed pin: %v", err)
+			}
+		})
+	}
 }
 
 func (f *currentReaderFixture) readMaterial(_ context.Context, order dborderowner.EffectOrder, plan string) (

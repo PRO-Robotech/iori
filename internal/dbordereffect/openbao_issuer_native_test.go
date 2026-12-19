@@ -19,6 +19,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/PRO-Robotech/iori/internal/databaseidentity"
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
 	"github.com/PRO-Robotech/iori/internal/store"
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
@@ -46,6 +47,48 @@ func TestOpenBaoNativeIssuePreservesOneUseAndExactAuditHashes(t *testing.T) {
 		if bytes.Contains(encoded, []byte(private)) {
 			t.Fatal("private token or accessor escaped into issuance evidence")
 		}
+	}
+}
+
+func TestOpenBaoNativeIssueRequiresTheConfirmedScopedEnrollment(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		alter func(*databaseidentity.OpenBaoEnrollment)
+	}{
+		{name: "current enrollment"},
+		{name: "missing confirmation", alter: func(p *databaseidentity.OpenBaoEnrollment) { *p = databaseidentity.OpenBaoEnrollment{} }},
+		{name: "changed generation", alter: func(p *databaseidentity.OpenBaoEnrollment) { p.Generation = brokerTestUID(85) }},
+		{name: "changed namespace", alter: func(p *databaseidentity.OpenBaoEnrollment) { p.NamespaceID = "recreated" }},
+		{name: "changed mount", alter: func(p *databaseidentity.OpenBaoEnrollment) { p.MountAccessor = "kv_recreated" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newNativeOpenBaoIssueFixture(t)
+			namespace := openBaoEnvironmentNamespace(f.config.Scope)
+			f.config.EnvironmentScoped, f.config.Generation = true, brokerTestUID(84)
+			f.config.Audit.Vault.Namespace, f.config.Audit.MountAccessor = namespace, "kv_native"
+			f.claim.Target.Vault = f.config.Audit.Vault
+			f.config.CreateCredential = nativeFixtureRequestCredential("native-create-credential", openBaoNativeCreate+"binding-role", namespace)
+			f.config.LookupCredential = nativeFixtureRequestCredential("native-lookup-credential", openBaoNativeLookup, namespace)
+			pin := openBaoScopedEnrollment(f.config.Audit, f.config.Generation)
+			verify := f.config.VerifyEnrollment
+			f.config.VerifyEnrollment = func(ctx context.Context, q OpenBaoBindingIssuanceQuery) (OpenBaoBindingNativeEnrollment, error) {
+				confirmation, err := verify(ctx, q)
+				confirmation.Enrollment = pin
+				if tc.alter != nil {
+					tc.alter(&confirmation.Enrollment)
+				}
+				return confirmation, err
+			}
+			credential, issuance, err := f.issue(t)
+			if tc.alter == nil {
+				if err != nil || credential.Token != nativeFixtureChild || issuance.Enrollment != pin {
+					t.Fatalf("native issuance lost its confirmed pin: %v", err)
+				}
+			} else if !errors.Is(err, dborderowner.ErrUnavailable) || credential != (OpenBaoBindingCredential{}) ||
+				issuance != (OpenBaoBindingIssuance{}) || len(f.operations) != 0 {
+				t.Fatalf("a native request was sent against an unconfirmed pin: %v", err)
+			}
+		})
 	}
 }
 
@@ -234,7 +277,7 @@ func (f *nativeOpenBaoIssueFixture) RoundTrip(request *http.Request) (*http.Resp
 	case "/v1/" + openBaoNativeCreate + "binding-role":
 		f.operations = append(f.operations, "create")
 		ttl, err := time.ParseDuration(body["ttl"].(string))
-		if err != nil || ttl != f.config.TokenTTL || token != "native-create-credential" || namespace != "tenant" ||
+		if err != nil || ttl != f.config.TokenTTL || token != "native-create-credential" || namespace != f.config.Audit.Vault.Namespace ||
 			!nativeOpenBaoPolicy(body["policies"], "exact-write") || len(body) != 7 || body["renewable"] != false ||
 			body["num_uses"] != float64(1) || body["type"] != "service" || body["no_default_policy"] != true ||
 			body["explicit_max_ttl"] != body["ttl"] {
@@ -260,7 +303,7 @@ func (f *nativeOpenBaoIssueFixture) RoundTrip(request *http.Request) (*http.Resp
 		}
 	case "/v1/" + openBaoNativeLookup:
 		f.operations = append(f.operations, "lookup")
-		if token != "native-lookup-credential" || namespace != "tenant" || len(body) != 1 || body["accessor"] != nativeFixtureAccessor {
+		if token != "native-lookup-credential" || namespace != f.config.Audit.Vault.Namespace || len(body) != 1 || body["accessor"] != nativeFixtureAccessor {
 			f.t.Fatal("lookup did not use its independent exact accessor credential")
 		}
 		expiry := f.nativeIssue.Add(f.nativeTTL)
@@ -271,7 +314,7 @@ func (f *nativeOpenBaoIssueFixture) RoundTrip(request *http.Request) (*http.Resp
 			"path": openBaoNativeCreate + "binding-role", "num_uses": 1, "orphan": true, "entity_id": "",
 			"creation_ttl": int64(f.nativeTTL.Seconds()), "explicit_max_ttl": int64(f.nativeTTL.Seconds()), "ttl": 1,
 			"issue_time": f.nativeIssue, "expire_time": expiry, "type": "service", "role": "binding-role",
-			"namespace_path": "tenant/", "renewable": false}
+			"namespace_path": f.config.Audit.Vault.Namespace + "/", "renewable": false}
 		if f.lookupChange != nil {
 			f.lookupChange(data)
 		}

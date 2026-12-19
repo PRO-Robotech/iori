@@ -13,6 +13,7 @@ import (
 	"math/big"
 	"net/url"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -83,18 +84,19 @@ func TestLoadProfileAuthoritiesPinsDedicatedPlanReader(t *testing.T) {
 func TestWorkloadPlanPathsBindVaultLocationsToExactLogicalVersion(t *testing.T) {
 	const canonical = "iori/data/account-1/project-1/ien-00000000000000001/config/icf-00000000000000001/2"
 	const database = "db/data/native/database"
+	digest := "sha256:" + strings.Repeat("b", 64)
 	plan := &effectreadback.WorkloadPlan{
 		Scope: statusevidence.Scope{Address: store.Address{AccountID: "account-1", ProjectID: "project-1",
 			ApplicationID: "iap-00000000000000001", EnvironmentID: "ien-00000000000000001"}},
 		Bindings: []statusevidence.Binding{{Kind: "config", ID: "icf-00000000000000001", Version: "2", Slot: "SETTINGS"},
 			{Kind: "database", ID: "provider", Version: "v1", Slot: "DATABASE_URL"}},
 		Render: []effectreadback.WorkloadRenderBinding{
-			{Slot: "DATABASE_URL", VaultDataPath: database, VaultKVVersion: 17},
+			{Slot: "DATABASE_URL", VaultDataPath: database, VaultKVVersion: 17, DatabaseBindingDigest: digest},
 			{Slot: "SETTINGS", VaultDataPath: canonical, VaultKVVersion: 1},
 		},
 	}
-	if paths, ok := workloadPlanPaths(plan, "iori"); !ok || !slices.Equal(paths, []string{database, canonical}) {
-		t.Fatalf("exact native paths: %v %v", paths, ok)
+	if paths, ok := workloadPlanPaths(plan, "iori"); !ok || !slices.Equal(paths, []string{canonical}) {
+		t.Fatalf("expected only the path in the workload namespace: %v %v", paths, ok)
 	}
 	for _, path := range []string{
 		"iori/data/other-account/project-1/ien-00000000000000001/config/icf-00000000000000001/2",
@@ -116,6 +118,11 @@ func TestWorkloadPlanPathsBindVaultLocationsToExactLogicalVersion(t *testing.T) 
 		}
 		plan.Render[i] = binding
 	}
+	plan.Render[0].DatabaseBindingDigest = ""
+	if _, ok := workloadPlanPaths(plan, "iori"); ok {
+		t.Fatal("accepted a database path without the binding digest")
+	}
+	plan.Render[0].DatabaseBindingDigest = digest
 	plan.Render[1].VaultKVVersion = 2
 	if _, ok := workloadPlanPaths(plan, "iori"); ok {
 		t.Fatal("accepted a later physical version of an immutable Iori value")

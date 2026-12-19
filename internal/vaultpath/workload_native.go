@@ -83,6 +83,7 @@ func (n *nativeWorkloadAccess) open(ctx context.Context, metadata workloadgrant.
 			return time.Time{}, nil
 		}
 		req.Keys = slices.Clone(req.Keys)
+		req.DatabaseBindingDigests = slices.Clone(req.DatabaseBindingDigests)
 		return scope.Projection(ctx, req, metadata.ProofDigest())
 	}}, closeScope, nil
 }

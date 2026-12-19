@@ -5,7 +5,9 @@ package dborderbridge
 
 import (
 	"context"
+	"time"
 
+	"github.com/PRO-Robotech/iori/internal/databaseidentity"
 	"github.com/PRO-Robotech/iori/internal/dbordereffect"
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
 )
@@ -14,17 +16,19 @@ import (
 // external coordinator. Signing a publication is a provider-owned decision
 // distinct from acknowledging an OpenBao response or persisting a resolution.
 type NativeEffectConfig struct {
-	Resources       *dbordereffect.CNPGReconciler
-	Binding         *dbordereffect.OpenBaoBindingReconciler
-	Registry        *dborderowner.EffectRegistry
-	SignPublication func(context.Context, dborderowner.NativeEffectAttestation) ([]byte, error)
+	Resources         *dbordereffect.CNPGReconciler
+	Binding           *dbordereffect.OpenBaoBindingReconciler
+	Registry          *dborderowner.EffectRegistry
+	EnvironmentScoped bool
+	SignPublication   func(context.Context, dborderowner.NativeEffectAttestation) ([]byte, error)
 }
 
 type nativeEffectAuthority struct {
-	resources func(context.Context, dborderowner.AcceptedOrder) (*dborderowner.ResourceAttestation, []byte, error)
-	binding   func(context.Context, dborderowner.EffectOrder, dbordereffect.OpenBaoBindingTarget) (dbordereffect.OpenBaoBindingObservation, error)
-	read      func(context.Context, dborderowner.EffectOrder, bool) ([5]dborderowner.AppliedEffect, error)
-	sign      func(context.Context, dborderowner.NativeEffectAttestation) ([]byte, error)
+	nativeResourceReconciler
+	binding           func(context.Context, dborderowner.EffectOrder, dbordereffect.OpenBaoBindingTarget) (dbordereffect.OpenBaoBindingObservation, error)
+	read              func(context.Context, dborderowner.EffectOrder) ([5]dborderowner.AppliedEffect, databaseidentity.OpenBaoEnrollment, error)
+	sign              func(context.Context, dborderowner.NativeEffectAttestation) ([]byte, error)
+	environmentScoped bool
 }
 
 func NewNativeEffectAuthority(cfg NativeEffectConfig) (EffectAuthority, error) {
@@ -32,13 +36,15 @@ func NewNativeEffectAuthority(cfg NativeEffectConfig) (EffectAuthority, error) {
 		return nil, dborderowner.ErrInvalid
 	}
 	return &nativeEffectAuthority{
-		resources: cfg.Resources.Reconcile, binding: cfg.Binding.Reconcile,
-		read: cfg.Registry.ReadAppliedEffects, sign: cfg.SignPublication,
+		nativeResourceReconciler: cfg.Resources.Reconcile, binding: cfg.Binding.Reconcile,
+		read: cfg.Registry.ReadAppliedPublication, sign: cfg.SignPublication, environmentScoped: cfg.EnvironmentScoped,
 	}, nil
 }
 
-func (a *nativeEffectAuthority) ReconcileResources(ctx context.Context, order dborderowner.AcceptedOrder) (*ResourceReport, error) {
-	fact, proof, err := a.resources(ctx, order)
+type nativeResourceReconciler func(context.Context, dborderowner.AcceptedOrder) (*dborderowner.ResourceAttestation, []byte, error)
+
+func (r nativeResourceReconciler) ReconcileResources(ctx context.Context, order dborderowner.AcceptedOrder) (*ResourceReport, error) {
+	fact, proof, err := r(ctx, order)
 	if err != nil || ctx.Err() != nil {
 		return nil, safeError(err)
 	}
@@ -55,23 +61,43 @@ func (a *nativeEffectAuthority) ReconcileBinding(ctx context.Context, request Bi
 	accepted := request.Accepted
 	order := dborderowner.EffectOrder{Key: accepted.Key, AttemptID: accepted.AttemptID, DecisionID: accepted.DecisionID}
 	target := dbordereffect.OpenBaoBindingTarget{Vault: request.Vault, Binding: request.Binding}
+	if target.Binding.Reference.Version != "1" || !publicationVaultMatches(order.Key.Scope, target.Vault, a.environmentScoped) {
+		return nil, dborderowner.ErrDenied
+	}
 	observation, err := a.binding(ctx, order, target)
 	if err != nil || ctx.Err() != nil {
 		return nil, safeError(err)
 	}
 	outcome := observation.Outcome
 	if outcome.Intent.Order != order || outcome.Intent.Operation != dborderowner.CreateBinding ||
-		outcome.Disposition != dborderowner.EffectApplied || observation.Version != request.Binding.Reference.Version {
+		outcome.Disposition != dborderowner.EffectApplied || observation.Version != "1" {
 		return nil, dborderowner.ErrDenied
+	}
+	if !validPublicationEnrollment(order.Key.Scope, target.Vault, a.environmentScoped, observation.Enrollment) {
+		return nil, dborderowner.ErrUnavailable
+	}
+	var validUntil time.Time
+	if a.environmentScoped {
+		validUntil = observation.ValidUntil
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, validUntil)
+		defer cancel()
+		if ctx.Err() != nil {
+			return nil, dborderowner.ErrUnavailable
+		}
 	}
 	fact := dborderowner.PublicationAttestation{
 		ResourceAttestation: dborderowner.ResourceAttestation{Key: order.Key, AttemptID: order.AttemptID, Resources: request.Resources},
 		Binding:             target.Binding,
 		Vault:               target.Vault,
+		Enrollment:          observation.Enrollment,
 	}
-	effects, err := a.read(ctx, order, true)
+	effects, issued, err := a.read(ctx, order)
 	if err != nil || ctx.Err() != nil {
 		return nil, safeError(err)
+	}
+	if issued != fact.Enrollment {
+		return nil, dborderowner.ErrUnavailable
 	}
 	if effects[4].Resolution.Outcome != outcome {
 		return nil, dborderowner.ErrDenied
@@ -83,5 +109,5 @@ func (a *nativeEffectAuthority) ReconcileBinding(ctx context.Context, request Bi
 	if len(proof) == 0 {
 		return nil, dborderowner.ErrDenied
 	}
-	return &PublicationReport{Attestation: fact, Proof: proof}, nil
+	return &PublicationReport{Attestation: fact, Proof: proof, ValidUntil: validUntil}, nil
 }

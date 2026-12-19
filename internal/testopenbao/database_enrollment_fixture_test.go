@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -56,7 +57,16 @@ func openDatabaseEnrollment(t *testing.T, config databaseEnrollmentConfig) *data
 	}
 	b := start(t, binary, "-config="+auditFile)
 	b.Endpoint = vaultkv.Endpoint{Origin: b.origin, KVMount: config.KVMount, Namespace: config.Namespace, AuthMode: vaultkv.AuthProtectedOAuth}
-	namespace := b.admin(http.MethodPost, "sys/namespaces/"+config.Namespace, map[string]any{})
+	parent, child, ok := strings.Cut(config.Namespace, "/")
+	if !ok || parent == "" || child == "" || strings.Contains(child, "/") {
+		t.Fatal("invalid database enrollment namespace")
+	}
+	b.admin(http.MethodPost, "sys/namespaces/"+parent, map[string]any{})
+	status, namespace := b.callWithHeaders(http.MethodPost, "sys/namespaces/"+child, b.root, map[string]any{},
+		http.Header{"X-Vault-Namespace": []string{parent}})
+	if status != http.StatusOK {
+		t.Fatalf("isolated child namespace creation failed with status %d", status)
+	}
 	f := &databaseEnrollmentFixture{Fixture: b, config: config, NamespaceID: b.requireString(namespace, "data", "id"),
 		ServerSPKI: b.readBindingServerPin(), AuditDevice: bindingAuditDevice, Credentials: make(map[string]BindingRouteCredential)}
 	f.AuditHMAC = b.requireString(b.admin(http.MethodPost, "sys/audit-hash/"+bindingAuditDevice, map[string]string{"input": config.AuditInput}), "data", "hash")

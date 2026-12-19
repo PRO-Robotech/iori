@@ -46,7 +46,7 @@ func (r databaseMetadataReaders) open(ctx context.Context, scoped DatabaseMetada
 	}
 	observe, err := dborderowner.NewOpenBaoDatabaseBindingObserver(dborderowner.OpenBaoDatabaseBindingConfig{
 		Scope: registry.Scope, Vault: registry.Vault, VaultPathPrefix: registry.VaultPathPrefix,
-		RootCAs: r.roots, Timeout: r.timeout, Issue: scoped.Issue,
+		RootCAs: r.roots, Timeout: r.timeout, Issue: scoped.Issue, EnvironmentScoped: registry.EnvironmentScoped,
 	})
 	if err != nil {
 		return databaseMetadataAuthorities{}, err

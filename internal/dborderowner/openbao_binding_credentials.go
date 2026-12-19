@@ -19,6 +19,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/PRO-Robotech/iori/internal/databaseidentity"
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
 )
@@ -48,7 +49,9 @@ type OpenBaoBindingCredentialEnrollment struct {
 // no default policy, and no entity or group policies on their identities.
 // Neither login replies nor this client establish the installation's ACL fence.
 type OpenBaoBindingCredentialsConfig struct {
-	Scope            Scope
+	Scope Scope
+	// Enrollment pins the child namespace identity for Environment-scoped credentials.
+	Enrollment       databaseidentity.OpenBaoEnrollment
 	Vault            vaultkv.Endpoint
 	VaultPathPrefix  string
 	RootCAs          *x509.CertPool
@@ -83,7 +86,8 @@ func NewOpenBaoBindingCredentials(cfg OpenBaoBindingCredentialsConfig) (*OpenBao
 	first, _, _ := strings.Cut(mount, "/")
 	registry := Config{Scope: cfg.Scope, Vault: cfg.Vault, VaultPathPrefix: cfg.VaultPathPrefix}
 	if err != nil || origin != cfg.Vault.Origin || cfg.Vault.Validate() != nil || cfg.Vault.AuthMode != vaultkv.AuthProtectedOAuth ||
-		!cfg.Scope.valid() || strings.Contains(mount+"/", "/data/") || first == "identity" || first == "cubbyhole" ||
+		!cfg.Scope.valid() || !validOpenBaoEnrollment(cfg.Scope, cfg.Vault, strings.HasPrefix(cfg.Vault.Namespace, databaseidentity.OpenBaoParentNamespace+"/"), cfg.Enrollment) ||
+		strings.Contains(mount+"/", "/data/") || first == "identity" || first == "cubbyhole" ||
 		!exactPrefix || relative == "" || !registry.validReference(registry.expectedBinding(Key{Scope: cfg.Scope, RequestID: "record"}).Reference) ||
 		!openBaoBindingIssuerName.MatchString(cfg.AuthMount) || cfg.AuthMount == "token" || cfg.RootCAs == nil ||
 		cfg.RootCAs.Equal(x509.NewCertPool()) || cfg.ServerSPKISHA256 == ([sha256.Size]byte{}) ||
@@ -153,7 +157,7 @@ func newOpenBaoBindingCertLogin(cfg OpenBaoBindingCredentialsConfig, p OpenBaoBi
 	signer, ok := certificate.PrivateKey.(crypto.Signer)
 	if !ok || len(certificate.Certificate) == 0 || !openBaoBindingIssuerName.MatchString(p.Role) ||
 		!openBaoBindingIssuerName.MatchString(p.Policy) || p.Policy == "root" || p.Policy == "default" ||
-		!validOpenBaoBindingEntity(p.EntityID) {
+		!validOpenBaoCertificateIdentity(p.EntityID, cfg.Enrollment.NamespaceID) {
 		return none, noKey, ErrInvalid
 	}
 	chain := make([][]byte, len(certificate.Certificate))
@@ -192,6 +196,16 @@ func newOpenBaoBindingCertLogin(cfg OpenBaoBindingCredentialsConfig, p OpenBaoBi
 		expiresAt: leaf.NotAfter, http: client}, sha256.Sum256(public), nil
 }
 
+// Namespaced cert logins return UUID.<native namespace ID>. Pin the
+// complete identifier, including the suffix, throughout login and readback.
+func validOpenBaoCertificateIdentity(id, namespaceID string) bool {
+	if namespaceID == "" {
+		return validOpenBaoBindingEntity(id)
+	}
+	value, ok := strings.CutSuffix(id, "."+namespaceID)
+	return ok && validOpenBaoBindingEntity(value)
+}
+
 func validOpenBaoBindingEntity(id string) bool {
 	return openBaoBindingIssuerResponse.MatchString(id) && id != "00000000-0000-0000-0000-000000000000"
 }
@@ -218,7 +232,7 @@ func (c *OpenBaoBindingCredentials) ReadCredential(ctx context.Context, entry Op
 	default:
 		return none, ErrUnavailable
 	}
-	token, expiry, err := c.login(ctx, login, "1")
+	token, expiry, err := login.login(ctx, c.endpoint, c.vault.Namespace, "1", maxOpenBaoMetadataTokenTTL)
 	if err != nil {
 		return none, err
 	}
@@ -237,14 +251,14 @@ func (c *OpenBaoBindingCredentials) IssueCredential(ctx context.Context, entry O
 	if !ok {
 		return none, ErrUnavailable
 	}
-	token, expiry, err := c.login(ctx, enrolled.issue, "0")
+	token, expiry, err := enrolled.issue.login(ctx, c.endpoint, c.vault.Namespace, "0", maxOpenBaoMetadataTokenTTL)
 	if err != nil {
 		return none, err
 	}
 	return OpenBaoBindingIssuerCredential{Vault: c.vault, Path: openBaoBindingCreatePath + entry.Role, Token: token, ExpiresAt: expiry}, nil
 }
 
-func (c *OpenBaoBindingCredentials) login(ctx context.Context, profile openBaoBindingCertLogin, uses json.Number) (string, time.Time, error) {
+func (profile openBaoBindingCertLogin) login(ctx context.Context, endpoint, namespace string, uses json.Number, maxTTL time.Duration) (string, time.Time, error) {
 	started := time.Now().UTC()
 	if ctx == nil || ctx.Err() != nil || !started.Before(profile.expiresAt) {
 		return "", time.Time{}, ErrUnavailable
@@ -255,7 +269,7 @@ func (c *OpenBaoBindingCredentials) login(ctx context.Context, profile openBaoBi
 	if err != nil {
 		return "", time.Time{}, ErrUnavailable
 	}
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint, bytes.NewReader(body))
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
 		return "", time.Time{}, ErrUnavailable
 	}
@@ -264,8 +278,8 @@ func (c *OpenBaoBindingCredentials) login(ctx context.Context, profile openBaoBi
 	request.Header.Set("Cache-Control", "no-store")
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("X-Vault-No-Request-Forwarding", "true")
-	if c.vault.Namespace != "" {
-		request.Header.Set("X-Vault-Namespace", c.vault.Namespace)
+	if namespace != "" {
+		request.Header.Set("X-Vault-Namespace", namespace)
 	}
 	response, err := profile.http.Do(request)
 	if err != nil {
@@ -284,6 +298,10 @@ func (c *OpenBaoBindingCredentials) login(ctx context.Context, profile openBaoBi
 		return "", time.Time{}, ErrUnavailable
 	}
 	token, ttl := decodeOpenBaoBindingCertLogin(raw, profile, uses)
+	// A local deadline cannot shorten the credential's lifetime on OpenBao.
+	if token == "" || ttl <= 0 || ttl > maxTTL {
+		return "", time.Time{}, ErrUnavailable
+	}
 	expiry := started.Add(ttl)
 	if profile.expiresAt.Before(expiry) {
 		expiry = profile.expiresAt
@@ -293,7 +311,7 @@ func (c *OpenBaoBindingCredentials) login(ctx context.Context, profile openBaoBi
 	if deadline, ok := ctx.Deadline(); ok && deadline.Before(expiry) {
 		expiry = deadline
 	}
-	if token == "" || ctx.Err() != nil || !time.Now().Before(expiry) {
+	if ctx.Err() != nil || !time.Now().Before(expiry) {
 		return "", time.Time{}, ErrUnavailable
 	}
 	return token, expiry.UTC(), nil

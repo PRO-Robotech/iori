@@ -31,7 +31,7 @@ func TestPrepareProtectedHTTPSConfinesDeliveryToSealedFileSet(t *testing.T) {
 		KanameOrigin: "https://kaname.test", VaultOrigin: "https://vault.test", SubjectTokenAudience: approval.ProfileTokenAudience,
 		VaultAudience: approval.VaultAudience, SubjectID: "service_account:" + approval.ServiceAccountID, KeyID: approval.ClientID,
 		Bindings: []workloaddelivery.Binding{{Reference: workloaddelivery.Reference{Path: path, Version: version},
-			Kind: "database", Key: "password", FileName: "db-password"}},
+			Kind: "database", Key: "password", FileName: "db-password", DatabaseBindingDigest: provenanceDigest("7")}},
 	}
 	for _, test := range []struct {
 		name    string

@@ -8,19 +8,23 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/x509"
-	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"slices"
 	"strings"
 	"time"
 
+	"github.com/PRO-Robotech/iori/internal/databaseidentity"
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 )
 
 const databaseEnrollmentCertMount = "iori-d5-cert"
 const databaseEnrollmentCertMountPath = "sys/mounts/auth/" + databaseEnrollmentCertMount
+
+// DatabaseEnrollmentParentNamespace isolates delegation for tenant database
+// enrollment from the root namespace, PKI and ordinary application settings.
+const DatabaseEnrollmentParentNamespace = databaseidentity.OpenBaoParentNamespace
 
 // OpenBaoDatabaseEnrollmentConfig pins the installed certificate identity and
 // obtains the accessor of its current provisioner token inside that namespace.
@@ -43,19 +47,49 @@ type OpenBaoDatabaseEnrollmentNames struct {
 }
 
 func DatabaseEnrollmentNames(scope dborderowner.Scope, generation string) (OpenBaoDatabaseEnrollmentNames, error) {
-	if !validBindingScope(scope) || !jwsv1.ValidJTI(generation) {
+	namespace := openBaoEnvironmentNamespace(scope)
+	if namespace == "" || !jwsv1.ValidJTI(generation) {
 		return OpenBaoDatabaseEnrollmentNames{}, dborderowner.ErrInvalid
 	}
-	a := scope.Address
-	coordinates := [5]string{scope.InstallationID, a.AccountID, a.ProjectID, a.ApplicationID, a.EnvironmentID}
-	// Scope IDs cannot contain a NUL, so field boundaries survive concatenation.
-	sum := sha256.Sum256([]byte("iori/database/openbao/namespace/v1\x00" + strings.Join(coordinates[:], "\x00")))
 	incarnation := strings.ReplaceAll(generation, "-", "")
 	return OpenBaoDatabaseEnrollmentNames{
-		Namespace:   "iori-db-" + hex.EncodeToString(sum[:]),
+		Namespace:   namespace,
 		Provisioner: "iori-db-enrollment-" + incarnation,
 		OrderPrefix: "iori-db-order-" + incarnation + "-",
 	}, nil
+}
+
+func openBaoEnvironmentNamespace(scope dborderowner.Scope) string {
+	a := scope.Address
+	return databaseidentity.OpenBaoNamespace(scope.InstallationID, a.AccountID, a.ProjectID, a.ApplicationID, a.EnvironmentID)
+}
+
+func openBaoScopedEnrollment(source OpenBaoAuditSource, generation string) databaseidentity.OpenBaoEnrollment {
+	return databaseidentity.OpenBaoEnrollment{Generation: generation, NamespaceID: source.NamespaceID, MountAccessor: source.MountAccessor}
+}
+
+func matchesOpenBaoEnrollment(scope dborderowner.Scope, source OpenBaoAuditSource, scoped bool, pin databaseidentity.OpenBaoEnrollment) bool {
+	if !scoped {
+		return pin == (databaseidentity.OpenBaoEnrollment{})
+	}
+	return pin.Valid() && source.Vault.Namespace == openBaoEnvironmentNamespace(scope) &&
+		pin.NamespaceID == source.NamespaceID && pin.MountAccessor == source.MountAccessor
+}
+
+func openBaoDatabaseNamespacePath(namespace string) string {
+	child, _ := strings.CutPrefix(namespace, databaseidentity.OpenBaoParentNamespace+"/")
+	return "sys/namespaces/" + child
+}
+
+func openBaoDatabaseNamespacePins(data map[string]any, namespace string) (generation, id string) {
+	metadata, _ := data["custom_metadata"].(map[string]any)
+	generation, _ = metadata["iori_database_generation"].(string)
+	id, _ = data["id"].(string)
+	if !openBaoAuditNamespacePath(data["path"], namespace) || data["locked"] != false || data["tainted"] != false ||
+		!jwsv1.ValidJTI(generation) || !jwsv1.ValidID(id) || id == "root" {
+		return "", ""
+	}
+	return generation, id
 }
 
 func (n OpenBaoDatabaseEnrollmentNames) certRolePath() string {

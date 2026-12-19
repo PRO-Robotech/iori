@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/PRO-Robotech/iori/internal/databaseidentity"
 	"github.com/PRO-Robotech/iori/internal/referencemeta"
 	"github.com/PRO-Robotech/iori/internal/service"
 	"github.com/PRO-Robotech/iori/internal/store"
@@ -42,6 +43,10 @@ func liveMetadata(pub Publication) DatabaseBindingObservation {
 	now := time.Now().UTC()
 	return DatabaseBindingObservation{Vault: pub.Vault, Reference: pub.Binding.Reference,
 		Fields: []string{"ca", "dsn"}, MeasuredAt: now, ExpiresAt: now.Add(time.Second)}
+}
+
+func fixtureOpenBaoEnrollment() databaseidentity.OpenBaoEnrollment {
+	return databaseidentity.OpenBaoEnrollment{Generation: fixtureFenceGeneration, NamespaceID: "testns", MountAccessor: fixtureFenceMountAccessor}
 }
 
 func TestDatabaseMetadataChecksDeclarationBeforeReadingExactVersion(t *testing.T) {
@@ -188,6 +193,113 @@ func TestDatabaseMetadataRequiresCompleteCurrentWorkloadApproval(t *testing.T) {
 					binding.SourceRevision != fact.SourceRevision || binding.SourceDigest != fact.SourceDigest {
 					t.Fatalf("unexpected binding at index %d", i)
 				}
+			}
+		})
+	}
+}
+
+func TestScopedDatabaseMetadataRequiresPublishedAndCurrentEnrollment(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		editPublication func(*Publication)
+		editObservation func(*DatabaseBindingObservation)
+		editSlot        func(*ApprovedDatabaseSlot)
+		physicalQuery   bool
+		preparing       bool
+		wantDenied      bool
+	}{
+		{name: "preparation returns the binding witness", preparing: true},
+		{name: "verification returns the binding witness for the sealed plan"},
+		{name: "logical query must not use physical namespace", physicalQuery: true, wantDenied: true},
+		{name: "historical publication", editPublication: func(p *Publication) { p.Enrollment = databaseidentity.OpenBaoEnrollment{} }, wantDenied: true},
+		{name: "stale source digest", editPublication: func(p *Publication) { p.Enrollment.NamespaceID = "replacement" }, wantDenied: true},
+		{name: "missing live enrollment", editObservation: func(o *DatabaseBindingObservation) { o.Enrollment = databaseidentity.OpenBaoEnrollment{} }, wantDenied: true},
+		{name: "changed live generation", editObservation: func(o *DatabaseBindingObservation) { o.Enrollment.Generation = effectTestUID(140) }, wantDenied: true},
+		{name: "re-created namespace", editObservation: func(o *DatabaseBindingObservation) { o.Enrollment.NamespaceID = "replacement" }, wantDenied: true},
+		{name: "re-created mount", editObservation: func(o *DatabaseBindingObservation) { o.Enrollment.MountAccessor = "kv_replacement" }, wantDenied: true},
+		{name: "missing approved binding digest", editSlot: func(slot *ApprovedDatabaseSlot) { slot.DatabaseBindingDigest = "" }, wantDenied: true},
+		{name: "changed approved binding digest", editSlot: func(slot *ApprovedDatabaseSlot) { slot.DatabaseBindingDigest = digest([]byte("foreign witness")) }, wantDenied: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			legacy, publication := metadataFixture()
+			primary := legacy.vault
+			physical := primary
+			physical.Namespace = legacy.scope.openBaoNamespace()
+			publication.Vault = physical
+			publication.Enrollment = fixtureOpenBaoEnrollment()
+			sourceDigest, err := publication.sourceDigest()
+			if err != nil {
+				t.Fatal(err)
+			}
+			publication.SourceDigest = sourceDigest
+			address := legacy.scope.Address
+			scope := workloaddelivery.Scope{InstallationID: legacy.scope.InstallationID, AccountID: address.AccountID, ProjectID: address.ProjectID,
+				ApplicationID: address.ApplicationID, EnvironmentID: address.EnvironmentID, VaultNamespace: primary.Namespace,
+				ClusterID: "cluster-a", ComponentID: "worker", ProfileID: "profile", NamespaceUID: effectTestUID(100),
+				ServiceAccountUID: effectTestUID(101), ProfileDigest: digest([]byte("profile")), AssignmentGeneration: "2", Revision: "3",
+				LaunchPlanDigest: digest([]byte("launch"))}
+			selector := referencemeta.DatabaseWorkloadSelector{Slot: "DSN", SourceID: publication.Binding.SourceID, Version: publication.Binding.LogicalVersion, Key: "dsn"}
+			expected := referencemeta.DatabaseWorkloadBinding{Selector: selector, Vault: publication.Vault, Reference: publication.Binding.Reference,
+				SourceRevision: publication.SourceRevision, SourceDigest: sourceDigest, Enrollment: publication.Enrollment}
+			bindingDigest, err := expected.BindingDigest()
+			if err != nil {
+				t.Fatal(err)
+			}
+			slot := ApprovedDatabaseSlot{Selector: selector, Reference: expected.Reference, DatabaseBindingDigest: bindingDigest}
+			request := referencemeta.DatabaseWorkloadCheck{Peer: referencemeta.DatabaseOwnerPeer{Role: referencemeta.DatabaseVerifierRole},
+				Query: referencemeta.DatabaseWorkloadQuery{Scope: scope, ServiceAccountID: "app", ClientID: "launcher",
+					Selectors: []referencemeta.DatabaseWorkloadSelector{selector}}}
+			if tc.preparing {
+				request.Peer.Role = referencemeta.DatabaseProvisionerRole
+				request.Query.Scope.LaunchPlanDigest = ""
+				request.Query.PrepareSpecDigest = digest([]byte("preparing"))
+				slot = ApprovedDatabaseSlot{Selector: selector}
+			}
+			if tc.physicalQuery {
+				request.Query.Scope.VaultNamespace = physical.Namespace
+			}
+			if tc.editPublication != nil {
+				tc.editPublication(&publication)
+			}
+			if tc.editSlot != nil {
+				tc.editSlot(&slot)
+			}
+			approve := func(_ context.Context, check referencemeta.DatabaseWorkloadCheck) (DatabaseWorkloadApproval, error) {
+				if tc.physicalQuery {
+					t.Fatal("physical endpoint reached workload authorization")
+				}
+				now := time.Now().UTC()
+				q := check.Query
+				return DatabaseWorkloadApproval{Scope: q.Scope, ServiceAccountID: q.ServiceAccountID, ClientID: q.ClientID,
+					PrepareSpecDigest: q.PrepareSpecDigest, Vault: physical, MeasuredAt: now, ExpiresAt: now.Add(time.Second),
+					Slots: []ApprovedDatabaseSlot{slot}}, nil
+			}
+			observe := func(_ context.Context, p Publication) (DatabaseBindingObservation, error) {
+				o := liveMetadata(p)
+				o.Enrollment = fixtureOpenBaoEnrollment()
+				if tc.editObservation != nil {
+					tc.editObservation(&o)
+				}
+				return o, nil
+			}
+			reader := &MetadataReader{store: &Store{config: Config{Scope: legacy.scope, Vault: physical, EnvironmentScoped: true}}}
+			if _, err := reader.Metadata(nil, approve, observe); !errors.Is(err, ErrInvalid) {
+				t.Fatal("opted-in registry accepted a legacy authority", err)
+			}
+			a, err := reader.Metadata(nil, approve, observe, MetadataOptions{EnvironmentScoped: true, PrimaryVault: primary})
+			if err != nil {
+				t.Fatal(err)
+			}
+			a.find = func(context.Context, Scope, string, string) (Publication, error) { return publication, nil }
+			got, err := a.ReadApprovedDatabaseBindings(t.Context(), request)
+			if tc.wantDenied {
+				if got.Bindings != nil || !tc.physicalQuery && !errors.Is(err, ErrUnavailable) {
+					t.Fatalf("used inconsistent or absent enrollment: %+v, %v", got.Bindings, err)
+				}
+				return
+			}
+			if err != nil || !slices.Equal(got.Bindings, []referencemeta.DatabaseWorkloadBinding{expected}) {
+				t.Fatalf("lost the durable live binding: %+v, %v", got.Bindings, err)
 			}
 		})
 	}

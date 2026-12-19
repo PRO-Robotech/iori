@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/PRO-Robotech/iori/internal/databaseidentity"
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
 )
 
@@ -35,6 +36,14 @@ func TestOpenBaoBindingEnrollmentReadsInstalledRolePolicyAndMount(t *testing.T) 
 		{"credential reused", 1},
 		{"ACL grants update", 2},
 		{"mount accessor drift", 3},
+		{"scoped exact generation", 5},
+		{"scoped foreign role", 0},
+		{"scoped wrong parent", 0},
+		{"scoped foreign native generation", 1},
+		{"scoped foreign namespace ID", 1},
+		{"scoped locked namespace", 1},
+		{"scoped mount accessor drift", 4},
+		{"scoped replaced during reads", 5},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg, query, requests := enrollmentFixture(t, tc.name)
@@ -46,8 +55,13 @@ func TestOpenBaoBindingEnrollmentReadsInstalledRolePolicyAndMount(t *testing.T) 
 			if requests.Load() != tc.requests {
 				t.Fatalf("metadata GET count = %d, want %d", requests.Load(), tc.requests)
 			}
-			if tc.name == "exact generation" {
+			if tc.name == "exact generation" || tc.name == "scoped exact generation" {
+				var pin databaseidentity.OpenBaoEnrollment
+				if cfg.EnvironmentScoped {
+					pin = openBaoScopedEnrollment(query.Source, cfg.Generation)
+				}
 				if err != nil || result.Lease.Query != query || result.Lease.Generation != cfg.Generation ||
+					result.Enrollment != pin ||
 					result.Lease.ServerSPKISHA256 != cfg.ServerSPKISHA256 || result.MeasuredAt.Before(result.Lease.IssuedAt) ||
 					!result.MeasuredAt.Before(result.Lease.ValidUntil) {
 					t.Fatalf("exact native enrollment could not be read: %v", err)
@@ -80,16 +94,26 @@ func TestOpenBaoBindingEnrollmentACLRequiresOneLiteralCreate(t *testing.T) {
 
 func enrollmentFixture(t *testing.T, scenario string) (OpenBaoBindingEnrollmentReaderConfig, OpenBaoBindingIssuanceQuery, *atomic.Int32) {
 	t.Helper()
-	const role, policy = "binding-role", "binding-policy"
-	const rolePath, policyPath, mountPath = "auth/token/roles/" + role, "sys/policies/acl/" + policy, "sys/mounts/infra/binding"
+	const mountPath, generation = "sys/mounts/infra/binding", "00000000-0000-4000-8000-000000000087"
+	scoped := strings.HasPrefix(scenario, "scoped ")
+	var namespacePath, namespace, namespaceID, mountAccessor string
+	var role, policy, rolePath, policyPath string
 	var requestCount atomic.Int32
+	var namespaceCredentials atomic.Int32
+	var namespaceReads atomic.Int32
 	bindingPath := brokerTestPrefix + "/db-" + strings.Repeat("a", 64)
-	tokens := map[string]string{rolePath: "hvs.fixture-metadata-role", policyPath: "hvs.fixture-metadata-policy", mountPath: "hvs.fixture-metadata-mount"}
+	tokens := make(map[string]string, 3)
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requestCount.Add(1)
 		path, inAPI := strings.CutPrefix(r.URL.Path, "/v1/")
-		if !inAPI || r.Method != http.MethodGet || r.URL.RawQuery != "" || r.Header.Get("X-Vault-Namespace") != "owner/fixture" ||
-			r.Header.Get("X-Vault-No-Request-Forwarding") != "true" || tokens[path] == "" || r.Header.Get("X-Vault-Token") != tokens[path] {
+		wantNamespace, token := namespace, tokens[path]
+		var namespaceRead int32
+		if scoped && path == namespacePath {
+			namespaceRead = namespaceReads.Add(1)
+			wantNamespace, token = databaseidentity.OpenBaoParentNamespace, "hvs.fixture-namespace-"+strconv.Itoa(int(namespaceRead))
+		}
+		if !inAPI || r.Method != http.MethodGet || r.URL.RawQuery != "" || r.Header.Get("X-Vault-Namespace") != wantNamespace ||
+			r.Header.Get("X-Vault-No-Request-Forwarding") != "true" || token == "" || r.Header.Get("X-Vault-Token") != token {
 			t.Error("metadata request left its enrolled route")
 			w.WriteHeader(http.StatusForbidden)
 			return
@@ -111,12 +135,22 @@ func enrollmentFixture(t *testing.T, scenario string) (OpenBaoBindingEnrollmentR
 			data = map[string]any{"name": policy, "policy": "path " + strconv.Quote(bindingPath) + " { capabilities = [" + capability + "] }",
 				"version": 1, "cas_required": false, "allow_wildcards_in_identity_templates": false, "allow_slashes_in_identity_templates": false}
 		case mountPath:
-			accessor := "binding-mount"
-			if scenario == "mount accessor drift" {
+			accessor := mountAccessor
+			if strings.HasSuffix(scenario, "mount accessor drift") {
 				accessor = "changed-mount"
 			}
 			data = map[string]any{"accessor": accessor, "type": "kv", "options": map[string]string{"version": "2"},
-				"config": map[string]any{"force_no_cache": false}}
+				"local": false, "config": map[string]any{"force_no_cache": false}}
+		case namespacePath:
+			id, liveGeneration := namespaceID, generation
+			if scenario == "scoped foreign native generation" {
+				liveGeneration = brokerTestUID(92)
+			}
+			if scenario == "scoped foreign namespace ID" || (scenario == "scoped replaced during reads" && namespaceRead == 2) {
+				id = "replaced-namespace"
+			}
+			data = map[string]any{"id": id, "path": namespace + "/", "locked": scenario == "scoped locked namespace", "tainted": false,
+				"custom_metadata": map[string]string{"iori_database_generation": liveGeneration}}
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{"request_id": brokerTestNativeID, "lease_id": "", "lease_duration": 0,
@@ -125,6 +159,23 @@ func enrollmentFixture(t *testing.T, scenario string) (OpenBaoBindingEnrollmentR
 	t.Cleanup(server.Close)
 	broker, order, binding := brokerConfig(server)
 	scope := broker.AuditClock.Source
+	role, policy = "binding-role", "binding-policy"
+	if scoped {
+		names, err := DatabaseEnrollmentNames(broker.Scope, generation)
+		if err != nil {
+			t.Fatal(err)
+		}
+		name, err := names.OrderName(binding.SourceID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		broker.Vault.Namespace, scope.Vault.Namespace, scope.MountAccessor = names.Namespace, names.Namespace, "kv_binding_mount"
+		namespacePath = openBaoDatabaseNamespacePath(names.Namespace)
+		role, policy = name, name
+	}
+	namespace, namespaceID, mountAccessor = scope.Vault.Namespace, scope.NamespaceID, scope.MountAccessor
+	rolePath, policyPath = "auth/token/roles/"+role, "sys/policies/acl/"+policy
+	tokens[rolePath], tokens[policyPath], tokens[mountPath] = "hvs.fixture-metadata-role", "hvs.fixture-metadata-policy", "hvs.fixture-metadata-mount"
 	digest := domainDigest("fixture", nil)
 	query := OpenBaoBindingIssuanceQuery{Source: scope, Claim: OpenBaoBindingClaim{Target: OpenBaoBindingTarget{Vault: broker.Vault, Binding: binding},
 		Request: dborderowner.EffectRequest{RequestID: brokerTestUID(36), Intent: dborderowner.EffectIntent{Order: order,
@@ -132,13 +183,12 @@ func enrollmentFixture(t *testing.T, scenario string) (OpenBaoBindingEnrollmentR
 			Principal: broker.Identity.Principal, PrincipalUID: broker.Identity.UID}}}}
 	seed := sha256.Sum256([]byte("fixture generation signer"))
 	key := ed25519.NewKeyFromSeed(seed[:])
-	const generation = "00000000-0000-4000-8000-000000000087"
 	serverKey := sha256.Sum256(server.Certificate().RawSubjectPublicKeyInfo)
 	if scenario == "untrusted server key" {
 		serverKey[0] ^= 1
 	}
 	cfg := OpenBaoBindingEnrollmentReaderConfig{Scope: broker.Scope, Audit: scope, VaultPathPrefix: broker.VaultPathPrefix,
-		Generation: generation, RootCAs: broker.RootCAs, ServerSPKISHA256: serverKey, LeasePublicKey: key.Public().(ed25519.PublicKey),
+		Generation: generation, EnvironmentScoped: scoped, RootCAs: broker.RootCAs, ServerSPKISHA256: serverKey, LeasePublicKey: key.Public().(ed25519.PublicKey),
 		Timeout: broker.Timeout, ExpectedBinding: broker.ExpectedBinding,
 		ReadLease: func(_ context.Context, query OpenBaoBindingIssuanceQuery) (OpenBaoBindingEnrollmentLease, []byte, error) {
 			now := time.Now()
@@ -151,6 +201,8 @@ func enrollmentFixture(t *testing.T, scenario string) (OpenBaoBindingEnrollmentR
 				lease.Generation = brokerTestUID(92)
 			case "other claim":
 				lease.Query.Claim.Request.RequestID = brokerTestUID(93)
+			case "scoped foreign role":
+				lease.Role = "foreign-role"
 			}
 			body, err := OpenBaoBindingEnrollmentLeaseProofBody(lease)
 			if err != nil {
@@ -163,11 +215,17 @@ func enrollmentFixture(t *testing.T, scenario string) (OpenBaoBindingEnrollmentR
 			return lease, signature, nil
 		},
 		ReadCredential: func(_ context.Context, _ OpenBaoBindingEnrollmentLease, path string) (OpenBaoBindingNativeRequestCredential, error) {
-			token := tokens[path]
+			token, ns := tokens[path], namespace
 			if scenario == "credential reused" {
 				token = tokens[rolePath]
 			}
-			return OpenBaoBindingNativeRequestCredential{Path: path, Namespace: broker.Vault.Namespace, Token: token, ExpiresAt: time.Now().Add(time.Second)}, nil
+			if scoped && path == namespacePath {
+				token, ns = "hvs.fixture-namespace-"+strconv.Itoa(int(namespaceCredentials.Add(1))), databaseidentity.OpenBaoParentNamespace
+				if scenario == "scoped wrong parent" {
+					ns = namespace
+				}
+			}
+			return OpenBaoBindingNativeRequestCredential{Path: path, Namespace: ns, Token: token, ExpiresAt: time.Now().Add(time.Second)}, nil
 		},
 	}
 	return cfg, query, &requestCount

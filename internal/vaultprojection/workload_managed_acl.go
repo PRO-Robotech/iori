@@ -117,7 +117,7 @@ func (s *WorkloadSlot) managedDeployment(ctx context.Context) (*workloadCurrent,
 	if err != nil {
 		return nil, ErrProjectionUnavailable
 	}
-	bindings, rendered, err := deploymentrender.ResolveNativeBindings(pin.Address, pin.ComponentID, s.config.Endpoint, s.config.DatabaseMounts, target, database)
+	bindings, rendered, err := deploymentrender.ResolveNativeBindings(pin.Address, pin.ComponentID, s.config.Endpoint, s.config.DatabaseMounts, target, database, s.deliveryScope(selection.scope, ""))
 	if err != nil {
 		return nil, ErrProjectionUnavailable
 	}

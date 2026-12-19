@@ -28,7 +28,8 @@ import (
 func TestJobIssuancePostgres(t *testing.T) {
 	approval := receiptApproval("account-a")
 	binding := workloaddelivery.Binding{FileName: "local-db-file", Kind: "database", Key: "private-key",
-		Reference: workloaddelivery.Reference{Path: "database/data/private-name", Version: "314"}}
+		Reference:             workloaddelivery.Reference{Path: "database/data/private-name", Version: "314"},
+		DatabaseBindingDigest: "sha256:" + strings.Repeat("b", 64)}
 	build := func(attemptID string, approval workloadgrant.Approval, bindings ...workloaddelivery.Binding) Attempt {
 		t.Helper()
 		if bindings == nil {

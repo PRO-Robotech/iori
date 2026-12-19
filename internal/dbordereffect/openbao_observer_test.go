@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/PRO-Robotech/iori/internal/databaseidentity"
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
 	"github.com/PRO-Robotech/iori/internal/store"
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
@@ -38,12 +39,20 @@ func testAuditHash(char string) string { return "hmac-sha256:" + strings.Repeat(
 
 func newBindingObserverFixture(t *testing.T) *bindingObserverFixture {
 	t.Helper()
+	return bindingObserverFixtureForMode(t, false)
+}
+
+func bindingObserverFixtureForMode(t *testing.T, scoped bool) *bindingObserverFixture {
+	t.Helper()
 	f := new(bindingObserverFixture)
 	scope := dborderowner.Scope{InstallationID: "installation", Address: store.Address{
 		AccountID: "account", ProjectID: "project", ApplicationID: "iap-00000000000000001", EnvironmentID: "ien-00000000000000001",
 	}}
 	vault := vaultkv.Endpoint{Origin: "https://bao.example.test", Namespace: "quarter/owner", KVMount: "infra/binding",
 		AuthMode: vaultkv.AuthProtectedOAuth}
+	if scoped {
+		vault.Namespace = openBaoEnvironmentNamespace(scope)
+	}
 	f.auditSource = OpenBaoAuditSource{Vault: vault, DeviceID: "enrolled-audit", DeviceEpoch: brokerTestUID(1),
 		NamespaceID: "namespace", MountAccessor: "kv_audit_fixture"}
 	f.order = dborderowner.EffectOrder{Key: dborderowner.Key{Scope: scope, RequestID: "primary"},
@@ -61,7 +70,7 @@ func newBindingObserverFixture(t *testing.T) *bindingObserverFixture {
 		return binding, nil
 	}
 	f.cfg = OpenBaoBindingObserverConfig{
-		Scope: scope, Audit: f.auditSource, VaultPathPrefix: prefix, Identity: identity,
+		Scope: scope, Audit: f.auditSource, VaultPathPrefix: prefix, Identity: identity, EnvironmentScoped: scoped,
 		FingerprintKeyID: "fingerprint-v1", Timeout: time.Second, ExpectedBinding: expectedBinding,
 		ResolvePlan: func(context.Context, dborderowner.EffectOrder) (dborderowner.EffectPlan, error) { return f.plan, nil },
 		ReadDispatch: func(_ context.Context, order dborderowner.EffectOrder, operation dborderowner.EffectOperation) (dborderowner.EffectRecord, error) {
@@ -90,6 +99,9 @@ func newBindingObserverFixture(t *testing.T) *bindingObserverFixture {
 			result := f.read
 			if result.MeasuredAt.IsZero() {
 				result.MeasuredAt = time.Now()
+			}
+			if scoped && result.ValidUntil.IsZero() {
+				result.ValidUntil = result.MeasuredAt.Add(time.Second)
 			}
 			return result, nil
 		},
@@ -131,9 +143,67 @@ func newBindingObserverFixture(t *testing.T) *bindingObserverFixture {
 		FingerprintKeyID: f.cfg.FingerprintKeyID}, Version: "1", CurrentVersion: "1", CredentialsVerified: true,
 		PayloadDigest: payloadDigest, CreatedTimeHash: testAuditHash("c"), CAHash: testAuditHash("d"), DSNHash: testAuditHash("e"),
 		CreatedAt: f.requestedAt.Add(50 * time.Millisecond)}
+	if scoped {
+		f.issuance.Enrollment = openBaoScopedEnrollment(f.auditSource, brokerTestUID(7))
+		f.read.Enrollment = f.issuance.Enrollment
+	}
 	f.complete = true
 	f.records = [][]byte{f.audit(t, "request", f.requestedAt, nil), f.audit(t, "response", f.completedAt, nil)}
 	return f
+}
+
+func TestOpenBaoBindingObserverRequiresTheLiveIssuanceIncarnation(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		alter      func(*bindingObserverFixture)
+		pointReads int
+	}{
+		{name: "current exact version and pin", pointReads: 1},
+		{name: "missing issuance pin", alter: func(f *bindingObserverFixture) { f.issuance.Enrollment = databaseidentity.OpenBaoEnrollment{} }},
+		{name: "wrong mount in issuance", alter: func(f *bindingObserverFixture) { f.issuance.Enrollment.MountAccessor = "kv_replacement" }},
+		{name: "wrong namespace in issuance", alter: func(f *bindingObserverFixture) { f.issuance.Enrollment.NamespaceID = "recreated" }},
+		{name: "wrong live generation", pointReads: 1, alter: func(f *bindingObserverFixture) { f.read.Enrollment.Generation = brokerTestUID(8) }},
+		{name: "wrong live namespace", pointReads: 1, alter: func(f *bindingObserverFixture) { f.read.Enrollment.NamespaceID = "recreated" }},
+		{name: "wrong live mount", pointReads: 1, alter: func(f *bindingObserverFixture) { f.read.Enrollment.MountAccessor = "kv_replacement" }},
+		{name: "wrong live version", pointReads: 1, alter: func(f *bindingObserverFixture) { f.read.Version = "2" }},
+		{name: "expired live proof", pointReads: 1, alter: func(f *bindingObserverFixture) { f.read.ValidUntil = time.Now().Add(-time.Second) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := bindingObserverFixtureForMode(t, true)
+			if tc.alter != nil {
+				tc.alter(f)
+			}
+			observer, err := NewOpenBaoBindingObserver(f.cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := observer.ObserveApplied(t.Context(), f.order)
+			if f.readCount != tc.pointReads {
+				t.Fatalf("unexpected exact point reads: %d", f.readCount)
+			}
+			if tc.alter != nil {
+				if got != (OpenBaoBindingObservation{}) || !errors.Is(err, ErrUnresolvedOpenBaoBinding) {
+					t.Fatalf("a different incarnation produced an applied outcome: %v", err)
+				}
+				return
+			}
+			if err != nil || got.Enrollment != f.issuance.Enrollment || got.Version != "1" || !time.Now().Before(got.ValidUntil) {
+				t.Fatalf("applied outcome lost its exact version or incarnation: %v", err)
+			}
+			f.record.Resolution = &dborderowner.EffectResolution{Outcome: got.Outcome, ResolvedAt: f.completedAt}
+			f.read.ValidUntil = time.Now().Add(2 * time.Second)
+			if replay, err := observer.ObserveApplied(t.Context(), f.order); err != nil || replay.Outcome != got.Outcome || !replay.ValidUntil.Equal(f.read.ValidUntil) {
+				t.Fatalf("historical resolution could not be read with a fresh proof: %v", err)
+			}
+			// A replacement generation with matching live and issuance pins still
+			// cannot confirm an earlier resolution from the immutable journal.
+			f.issuance.Enrollment.Generation = brokerTestUID(8)
+			f.read.Enrollment = f.issuance.Enrollment
+			if got, err := observer.ObserveApplied(t.Context(), f.order); got != (OpenBaoBindingObservation{}) || !errors.Is(err, ErrUnresolvedOpenBaoBinding) {
+				t.Fatalf("applied native digest accepted a changed generation: %v", err)
+			}
+		})
+	}
 }
 
 func (f *bindingObserverFixture) audit(t *testing.T, kind string, at time.Time, mutate func(map[string]any)) []byte {

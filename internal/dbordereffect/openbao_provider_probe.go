@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/PRO-Robotech/iori/internal/databaseidentity"
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/spec"
@@ -42,7 +43,8 @@ type OpenBaoProviderEnrollmentObservation struct {
 type OpenBaoProviderProbeAuthorities struct {
 	// Credential supplies independent short-lived credentials for one exact
 	// native route. Mount metadata is read in its installed namespace. Audit
-	// hashing uses the root namespace and a different token.
+	// hashing uses the root namespace and a different token. Scoped namespace
+	// metadata is read using a separate exact credential in the parent.
 	Credential func(context.Context, OpenBaoProviderEnrollmentQuery, string, string) (OpenBaoBindingNativeRequestCredential, error)
 	// DatabaseEnrollment performs native readback for a dedicated Environment
 	// namespace. Use it when the provisioner's current accessor is available.
@@ -57,6 +59,7 @@ type OpenBaoProviderProbeAuthorities struct {
 type OpenBaoProviderProbe struct {
 	query       OpenBaoProviderEnrollmentQuery
 	authorities OpenBaoProviderProbeAuthorities
+	scoped      bool
 	clock       OpenBaoBroker
 	mount       OpenBaoBindingEnrollmentReader
 	audit       OpenBaoBindingNativeIssuer
@@ -67,6 +70,7 @@ func NewOpenBaoProviderProbe(broker OpenBaoBrokerConfig, issuer OpenBaoBindingNa
 ) (*OpenBaoProviderProbe, error) {
 	if !validBindingScope(broker.Scope) || !broker.AuditClock.valid(broker.Vault) || broker.AttestAuditClock == nil ||
 		issuer.Scope != broker.Scope || enrollment.Scope != broker.Scope || issuer.Audit != broker.AuditClock.Source ||
+		(enrollment.EnvironmentScoped && !matchesOpenBaoEnrollment(broker.Scope, issuer.Audit, true, openBaoScopedEnrollment(issuer.Audit, enrollment.Generation))) ||
 		enrollment.Audit != issuer.Audit || issuer.VaultPathPrefix != broker.VaultPathPrefix || enrollment.VaultPathPrefix != broker.VaultPathPrefix ||
 		issuer.ServerSPKISHA256 != broker.ServerSPKISHA256 || enrollment.ServerSPKISHA256 != broker.ServerSPKISHA256 ||
 		broker.ServerSPKISHA256 == ([sha256.Size]byte{}) || !jwsv1.ValidJTI(enrollment.Generation) ||
@@ -94,7 +98,7 @@ func NewOpenBaoProviderProbe(broker OpenBaoBrokerConfig, issuer OpenBaoBindingNa
 	probe := &OpenBaoProviderProbe{
 		query: OpenBaoProviderEnrollmentQuery{Scope: broker.Scope, Class: spec.DatabaseClassPostgresSmall,
 			Audit: issuer.Audit, VaultPathPrefix: broker.VaultPathPrefix, Generation: enrollment.Generation, ServerSPKI: sum},
-		authorities: authorities, clock: OpenBaoBroker{config: broker},
+		authorities: authorities, scoped: enrollment.EnvironmentScoped, clock: OpenBaoBroker{config: broker},
 		mount: OpenBaoBindingEnrollmentReader{origin: *origin, client: client},
 		audit: OpenBaoBindingNativeIssuer{config: issuer, origin: *origin, client: client},
 	}
@@ -115,11 +119,25 @@ func NewOpenBaoProviderProbe(broker OpenBaoBrokerConfig, issuer OpenBaoBindingNa
 	return probe, nil
 }
 
-// Confirm reads only the active server health and KV mount configuration,
-// then hashes a fixed, non-secret audit-epoch value. It never reads KV data.
+// Confirm reads native control state and hashes a fixed, non-secret audit
+// epoch value. It never reads KV data.
 func (p *OpenBaoProviderProbe) Confirm(ctx context.Context) (time.Time, error) {
+	current, err := p.confirm(ctx)
+	return current.ExpiresAt, err
+}
+
+// AttestSource supplies a fresh native incarnation proof for exact KV reads.
+func (p *OpenBaoProviderProbe) AttestSource(ctx context.Context, source OpenBaoAuditSource) (OpenBaoCurrentSource, error) {
+	if p == nil || source != p.query.Audit {
+		return OpenBaoCurrentSource{}, dborderowner.ErrUnavailable
+	}
+	return p.confirm(ctx)
+}
+
+func (p *OpenBaoProviderProbe) confirm(ctx context.Context) (OpenBaoCurrentSource, error) {
+	var none OpenBaoCurrentSource
 	if p == nil || p.mount.client == nil || ctx == nil || ctx.Err() != nil {
-		return time.Time{}, dborderowner.ErrUnavailable
+		return none, dborderowner.ErrUnavailable
 	}
 	ctx, cancel := context.WithTimeout(ctx, p.clock.config.Timeout)
 	defer cancel()
@@ -128,28 +146,49 @@ func (p *OpenBaoProviderProbe) Confirm(ctx context.Context) (time.Time, error) {
 	now := time.Now()
 	if err != nil || enrolled.Query != p.query || !freshMaterialRead(enrolled.MeasuredAt, started, now) ||
 		!now.Before(enrolled.ValidUntil) || enrolled.ValidUntil.After(enrolled.MeasuredAt.Add(maxOpenBaoBindingTTL)) || ctx.Err() != nil {
-		return time.Time{}, dborderowner.ErrUnavailable
+		return none, dborderowner.ErrUnavailable
 	}
 	ctx, expire := context.WithDeadline(ctx, enrolled.ValidUntil)
 	defer expire()
 	if !p.active(ctx) {
-		return time.Time{}, dborderowner.ErrUnavailable
+		return none, dborderowner.ErrUnavailable
 	}
-	mount, err := p.credential(ctx, "sys/mounts/"+p.query.Audit.Vault.KVMount, p.query.Audit.Vault.Namespace)
-	if err != nil || !matchesOpenBaoEnrollmentMount(p.mount.readNative(ctx, mount), p.query.Audit) {
-		return time.Time{}, dborderowner.ErrUnavailable
+	source := p.query.Audit
+	mount, err := p.credential(ctx, "sys/mounts/"+source.Vault.KVMount, source.Vault.Namespace)
+	if err != nil {
+		return none, dborderowner.ErrUnavailable
+	}
+	mountData := p.mount.readNative(ctx, mount)
+	if !matchesOpenBaoEnrollmentMount(mountData, source) {
+		return none, dborderowner.ErrUnavailable
 	}
 	audit, err := p.credential(ctx, openBaoNativeAudit+p.audit.config.AuditDevicePath, "")
 	if err != nil || audit.Token == mount.Token ||
-		p.audit.hashNative(ctx, audit, OpenBaoBindingAuditEpochInput(p.query.Audit)) != p.audit.config.AuditEpochHMAC {
-		return time.Time{}, dborderowner.ErrUnavailable
+		p.audit.hashNative(ctx, audit, OpenBaoBindingAuditEpochInput(source)) != p.audit.config.AuditEpochHMAC {
+		return none, dborderowner.ErrUnavailable
+	}
+	until := earlierOpenBaoTime(enrolled.ValidUntil, earlierOpenBaoTime(mount.ExpiresAt, audit.ExpiresAt))
+	var pin databaseidentity.OpenBaoEnrollment
+	if p.scoped {
+		namespace := source.Vault.Namespace
+		credential, err := p.credential(ctx, openBaoDatabaseNamespacePath(namespace), databaseidentity.OpenBaoParentNamespace)
+		if err != nil || credential.Token == mount.Token || credential.Token == audit.Token || mountData["local"] != false {
+			return none, dborderowner.ErrUnavailable
+		}
+		pin.Generation, pin.NamespaceID = openBaoDatabaseNamespacePins(p.mount.readNative(ctx, credential), namespace)
+		pin.MountAccessor, _ = mountData["accessor"].(string)
+		if pin.Generation != p.query.Generation || !matchesOpenBaoEnrollment(p.query.Scope, source, true, pin) {
+			return none, dborderowner.ErrUnavailable
+		}
+		until = earlierOpenBaoTime(until, credential.ExpiresAt)
 	}
 	clock, err := p.clock.auditClockDeadline(ctx)
-	until := earlierOpenBaoTime(earlierOpenBaoTime(clock, enrolled.ValidUntil), earlierOpenBaoTime(mount.ExpiresAt, audit.ExpiresAt))
-	if err != nil || ctx.Err() != nil || !time.Now().Before(until) {
-		return time.Time{}, dborderowner.ErrUnavailable
+	until = earlierOpenBaoTime(clock, until)
+	measured := time.Now()
+	if err != nil || ctx.Err() != nil || !measured.Before(until) {
+		return none, dborderowner.ErrUnavailable
 	}
-	return until, nil
+	return OpenBaoCurrentSource{Audit: source, ServerSPKI: p.query.ServerSPKI, Enrollment: pin, MeasuredAt: measured, ExpiresAt: until}, nil
 }
 
 func (p *OpenBaoProviderProbe) credential(ctx context.Context, path, namespace string) (OpenBaoBindingNativeRequestCredential, error) {

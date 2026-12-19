@@ -31,20 +31,21 @@ type proofHeader struct {
 }
 
 type proofClaims struct {
-	SchemaVersion int                        `json:"sv"`
-	Issuer        string                     `json:"iss"`
-	Audience      string                     `json:"aud"`
-	JTI           string                     `json:"jti"`
-	StartedAtMS   int64                      `json:"started_at_ms"`
-	IssuedAtMS    int64                      `json:"issued_at_ms"`
-	DeadlineMS    int64                      `json:"deadline_ms"`
-	Operation     string                     `json:"operation"`
-	VaultOrigin   string                     `json:"vault_origin"`
-	VaultMount    string                     `json:"vault_mount"`
-	Approval      approvalClaims             `json:"approval"`
-	Credential    credentialClaims           `json:"credential"`
-	Reference     workloaddelivery.Reference `json:"reference"`
-	Keys          []string                   `json:"keys"`
+	SchemaVersion          int                        `json:"sv"`
+	Issuer                 string                     `json:"iss"`
+	Audience               string                     `json:"aud"`
+	JTI                    string                     `json:"jti"`
+	StartedAtMS            int64                      `json:"started_at_ms"`
+	IssuedAtMS             int64                      `json:"issued_at_ms"`
+	DeadlineMS             int64                      `json:"deadline_ms"`
+	Operation              string                     `json:"operation"`
+	VaultOrigin            string                     `json:"vault_origin"`
+	VaultMount             string                     `json:"vault_mount"`
+	Approval               approvalClaims             `json:"approval"`
+	Credential             credentialClaims           `json:"credential"`
+	Reference              workloaddelivery.Reference `json:"reference"`
+	Keys                   []string                   `json:"keys"`
+	DatabaseBindingDigests []string                   `json:"database_binding_digests,omitempty"`
 }
 
 type approvalClaims struct {
@@ -93,7 +94,7 @@ func makeClaims(config Config, issuer string, request Request, issued time.Time)
 			Issuer: t.Issuer, Audience: t.Audience, SubjectID: t.Actor.SubjectID, AccountID: t.Actor.AccountID,
 			ClientID: t.Actor.ClientID, TokenDigest: digestString(t),
 		},
-		Reference: request.Reference, Keys: request.Keys,
+		Reference: request.Reference, Keys: request.Keys, DatabaseBindingDigests: request.DatabaseBindingDigests,
 	}
 }
 
@@ -128,7 +129,7 @@ func (c proofClaims) metadata(endpoint vaultkv.Endpoint) VerifiedSignedMetadata 
 			ServiceAccountID: a.ServiceAccountID, ClientID: a.ClientID,
 			Job: a.Job,
 		},
-		endpoint: endpoint, reference: c.Reference, keys: c.Keys,
+		endpoint: endpoint, reference: c.Reference, keys: c.Keys, databaseBindingDigests: c.DatabaseBindingDigests,
 	}
 }
 

@@ -23,6 +23,7 @@ import (
 
 	"github.com/gowebpki/jcs"
 
+	"github.com/PRO-Robotech/iori/internal/databaseidentity"
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
 )
@@ -44,16 +45,26 @@ type OpenBaoBindingIssuerCredential struct {
 	ExpiresAt time.Time
 }
 
+// OpenBaoBindingReadEvidence is the current native enrollment for a single
+// authorized metadata read. Its installation fence covers the namespace,
+// mount, role and policy until ValidUntil.
+type OpenBaoBindingReadEvidence struct {
+	Read                   OpenBaoBindingRead
+	Enrollment             databaseidentity.OpenBaoEnrollment
+	MeasuredAt, ValidUntil time.Time
+}
+
 type OpenBaoBindingIssuerConfig struct {
-	Scope            Scope
-	Vault            vaultkv.Endpoint
-	VaultPathPrefix  string
-	RootCAs          *x509.CertPool
-	ServerSPKISHA256 [sha256.Size]byte
-	Timeout          time.Duration
-	TokenTTL         time.Duration
-	Enrollments      []OpenBaoBindingIssuerEnrollment
-	Credential       func(context.Context, OpenBaoBindingIssuerEnrollment) (OpenBaoBindingIssuerCredential, error)
+	Scope             Scope
+	Vault             vaultkv.Endpoint
+	VaultPathPrefix   string
+	EnvironmentScoped bool
+	RootCAs           *x509.CertPool
+	ServerSPKISHA256  [sha256.Size]byte
+	Timeout           time.Duration
+	TokenTTL          time.Duration
+	Enrollments       []OpenBaoBindingIssuerEnrollment
+	Credential        func(context.Context, OpenBaoBindingIssuerEnrollment) (OpenBaoBindingIssuerCredential, error)
 	// VerifyEnrollment independently confirms the active role and policy
 	// through the returned deadline. The role allows exactly the named
 	// policy and only one-use, nonrenewable orphan service credentials with
@@ -61,6 +72,9 @@ type OpenBaoBindingIssuerConfig struct {
 	// The policy grants only read on the literal subkeys path. The verified
 	// operator enrollment must fence changes through the evidence deadline.
 	VerifyEnrollment func(context.Context, OpenBaoBindingIssuerEnrollment) (time.Time, error)
+	// VerifyReadEnrollment supplies the same native role and policy guarantees,
+	// together with the observed Environment incarnation for this exact read.
+	VerifyReadEnrollment func(context.Context, OpenBaoBindingIssuerEnrollment) (OpenBaoBindingReadEvidence, error)
 }
 
 type openBaoBindingIssuer struct {
@@ -92,10 +106,12 @@ func NewOpenBaoBindingIssuer(cfg OpenBaoBindingIssuerConfig) (IssueOpenBaoBindin
 	binding := Config{Scope: cfg.Scope, Vault: cfg.Vault, VaultPathPrefix: cfg.VaultPathPrefix}
 	if err != nil || parseErr != nil || origin != cfg.Vault.Origin || cfg.Vault.Validate() != nil || cfg.Vault.AuthMode != vaultkv.AuthProtectedOAuth ||
 		!cfg.Scope.valid() || mount != cfg.Vault.KVMount || first == "identity" || first == "cubbyhole" || !underMount || relative == "" ||
+		(cfg.EnvironmentScoped && cfg.Vault.Namespace != cfg.Scope.openBaoNamespace()) ||
 		!binding.validReference(binding.expectedBinding(Key{Scope: cfg.Scope, RequestID: "record"}).Reference) ||
 		cfg.RootCAs == nil || cfg.RootCAs.Equal(x509.NewCertPool()) || cfg.ServerSPKISHA256 == ([sha256.Size]byte{}) ||
 		cfg.Timeout <= 0 || cfg.TokenTTL < time.Second || cfg.TokenTTL > maxOpenBaoMetadataTokenTTL || cfg.TokenTTL%time.Second != 0 ||
-		len(cfg.Enrollments) == 0 || cfg.Credential == nil || cfg.VerifyEnrollment == nil {
+		len(cfg.Enrollments) == 0 || cfg.Credential == nil ||
+		(cfg.VerifyReadEnrollment != nil) != cfg.EnvironmentScoped || (cfg.VerifyEnrollment != nil) == cfg.EnvironmentScoped {
 		return nil, ErrInvalid
 	}
 	bindings := make(map[OpenBaoBindingRead]OpenBaoBindingIssuerEnrollment, len(cfg.Enrollments))
@@ -144,13 +160,14 @@ func NewOpenBaoBindingIssuer(cfg OpenBaoBindingIssuerConfig) (IssueOpenBaoBindin
 func (i *openBaoBindingIssuer) issue(ctx context.Context, read OpenBaoBindingRead) (OpenBaoBindingCredential, error) {
 	var none OpenBaoBindingCredential
 	enrollment, enrolled := i.bindings[read]
-	if ctx.Err() != nil || !enrolled {
+	if ctx == nil || ctx.Err() != nil || !enrolled {
 		return none, ErrUnavailable
 	}
 	ctx, cancel := context.WithTimeout(ctx, i.config.Timeout)
 	defer cancel()
 	deadline, _ := ctx.Deadline()
-	validThrough, err := i.config.VerifyEnrollment(ctx, enrollment)
+	evidence, err := i.verifyRead(ctx, enrollment)
+	validThrough := evidence.ValidUntil
 	// Reserve the whole remaining transport window in the enrollment. OpenBao
 	// starts the native lease when it processes the POST, after our local start.
 	ttl := min(i.config.TokenTTL, validThrough.Sub(deadline)).Truncate(time.Second)
@@ -175,7 +192,24 @@ func (i *openBaoBindingIssuer) issue(ctx context.Context, read OpenBaoBindingRea
 	if token == "" || token == parent.Token || ctx.Err() != nil || !time.Now().Before(expiresAt) {
 		return none, ErrUnavailable
 	}
-	return OpenBaoBindingCredential{Read: read, Token: token, ExpiresAt: expiresAt.UTC()}, nil
+	return OpenBaoBindingCredential{Read: read, Token: token, ExpiresAt: expiresAt.UTC(), Enrollment: evidence.Enrollment}, nil
+}
+
+func (i *openBaoBindingIssuer) verifyRead(ctx context.Context, enrollment OpenBaoBindingIssuerEnrollment) (OpenBaoBindingReadEvidence, error) {
+	if !i.config.EnvironmentScoped {
+		until, err := i.config.VerifyEnrollment(ctx, enrollment)
+		return OpenBaoBindingReadEvidence{ValidUntil: until}, err
+	}
+	started := time.Now()
+	evidence, err := i.config.VerifyReadEnrollment(ctx, enrollment)
+	now := time.Now()
+	if err != nil || ctx.Err() != nil || evidence.Read != enrollment.Read ||
+		!validOpenBaoEnrollment(i.config.Scope, enrollment.Read.Vault, true, evidence.Enrollment) ||
+		evidence.MeasuredAt.Before(started) || evidence.MeasuredAt.After(now) || !now.Before(evidence.ValidUntil) ||
+		evidence.ValidUntil.After(evidence.MeasuredAt.Add(maxOpenBaoMetadataTokenTTL)) {
+		return OpenBaoBindingReadEvidence{}, ErrUnavailable
+	}
+	return evidence, nil
 }
 
 type openBaoBindingCreateRequest struct {

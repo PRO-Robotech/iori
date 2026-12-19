@@ -63,7 +63,7 @@ func TestProtectedJobDeliveryReadsVerifiedPrivateProfileOnlyForDeliveryPeers(t *
 		Material: func(_ context.Context, p *effectreadback.WorkloadPlan) (bool, error) {
 			checks.Add(1)
 			if p.ProfileID != "once" || p.Scope.Address != address || p.Target.Kind != "jobs" || p.ComponentID != key.ComponentID ||
-				p.ACLDigest != jobDigest || len(p.Render) != 1 || int64(p.Render[0].VaultKVVersion) != 7 {
+				p.ACLDigest != jobDigest || len(p.Render) != 1 || int64(p.Render[0].VaultKVVersion) != 7 || p.Render[0].DatabaseBindingDigest != testManifest {
 				t.Error("material verifier did not receive the exact scoped profile")
 				return false, nil
 			}
@@ -109,7 +109,7 @@ func TestProtectedJobDeliveryReadsVerifiedPrivateProfileOnlyForDeliveryPeers(t *
 			ChangeDigest: saved.ChangeDigest, Slot: saved.Plan.Slot}
 		if err != nil || got == nil || got.Run != wantRun || got.ImageDigest != jobDigest || got.ManifestDigest != testManifest ||
 			!bytes.Equal(got.PodTemplate, saved.Plan.PodTemplate) || got.Profile.ACLDigest != jobDigest ||
-			len(got.Profile.Render) != 1 || int64(got.Profile.Render[0].VaultKVVersion) != 7 {
+			len(got.Profile.Render) != 1 || int64(got.Profile.Render[0].VaultKVVersion) != 7 || got.Profile.Render[0].DatabaseBindingDigest != testManifest {
 			t.Fatalf("delivery did not return the exact saved seal and metadata: %v", err)
 		}
 	}
@@ -120,7 +120,7 @@ func TestProtectedJobDeliveryReadsVerifiedPrivateProfileOnlyForDeliveryPeers(t *
 	regular := authorityHandlerClient(t, ownerPeer, readerURI, ProtectedPlanPath, true, reader)
 	input, _, _ := makePlanInput(query)
 	if result, err := regular.read(t.Context(), readProtectedPlan, input, true); err != nil ||
-		bytes.Contains(result.Data, []byte(`"profile":`)) || bytes.Contains(result.Data, []byte("iori/data/database")) {
+		bytes.Contains(result.Data, []byte(`"profile":`)) || bytes.Contains(result.Data, []byte("iori/data/database")) || bytes.Contains(result.Data, []byte("databaseBindingDigest")) {
 		t.Fatalf("ordinary Job reader returned private delivery metadata: %v", err)
 	}
 	for _, peer := range []string{readerURI, publisherURI} {
@@ -234,7 +234,7 @@ func jobDeliveryFixture(t *testing.T) (controllertarget.JobPlanQuery, *deploymen
 		t.Fatal(err)
 	}
 	bindings := []effectreadback.WorkloadRenderBinding{{Slot: "DATABASE_URL", EnvName: "DATABASE_URL", Key: "url", FileName: "database.json",
-		VaultDataPath: "iori/data/database/db-example/5", VaultKVVersion: 7}}
+		VaultDataPath: "iori/data/database/db-example/5", VaultKVVersion: 7, DatabaseBindingDigest: testManifest}}
 	direct := effectreadback.DirectDeliveryPlan{ConfigMap: "once-config", MaterialDigest: jobDigest,
 		SubjectTokenAudience: "https://delivery.example/once", FederationTokenAudience: "https://iam.example"}
 	vaultAudience := "https://vault.example"

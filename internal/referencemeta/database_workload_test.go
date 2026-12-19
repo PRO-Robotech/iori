@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/access"
+	"github.com/PRO-Robotech/iori/internal/databaseidentity"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
@@ -199,12 +200,129 @@ func TestDatabaseWorkloadClientRequiresCompleteFreshAuthoritativeReply(t *testin
 			if tc.editRaw != nil {
 				raw = tc.editRaw(raw)
 			}
-			got, err := client.decodeWorkloadBindings(raw, request, digest, now)
-			if got != nil || !errors.Is(err, tc.wantErr) {
-				t.Fatalf("read returned %d items and error %v, want %v", len(got), err, tc.wantErr)
+			got, expiresAt, err := client.decodeWorkloadBindings(raw, request, digest, now)
+			if got != nil || !errors.Is(err, tc.wantErr) ||
+				(tc.wantErr == nil && !expiresAt.Equal(reply.ExpiresAt)) || (tc.wantErr != nil && !expiresAt.IsZero()) {
+				t.Fatalf("read returned %d items, expiry %v and error %v, want error %v", len(got), expiresAt, err, tc.wantErr)
 			}
 		})
 	}
+}
+
+func TestDatabaseWorkloadEnvironmentBindingPinsNamespaceAndEnrollment(t *testing.T) {
+	config, query, observation := databaseScopedWorkloadTestObservation()
+	client := &DatabaseWorkloadClient{installation: config.InstallationID, vault: config.Vault, mounts: config.Mounts, environmentScoped: true}
+	request := databaseWorkloadRequest{Version: databaseWorkloadVersion, RequestID: "5109bf52-d02b-4af5-be60-bf6cefe901b1", Query: query}
+	body, err := encodeDatabaseWorkload(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest := databaseWorkloadDigest(body)
+	if !client.acceptsWorkloadBindings(query) {
+		t.Fatal("client refused the installed primary namespace")
+	}
+	untrustedQuery := query
+	untrustedQuery.Scope.VaultNamespace = observation.Bindings[0].Vault.Namespace
+	if client.acceptsWorkloadBindings(untrustedQuery) {
+		t.Fatal("client accepted a namespace chosen in the workload query")
+	}
+
+	for _, tc := range []struct {
+		name string
+		edit func(*databaseWorkloadResponse)
+	}{
+		{name: "complete response"},
+		{name: "namespace chosen by owner", edit: func(r *databaseWorkloadResponse) { r.Items[0].Binding.Vault.Namespace = "outside" }},
+		{name: "primary namespace", edit: func(r *databaseWorkloadResponse) { r.Items[0].Binding.Vault.Namespace = config.Vault.Namespace }},
+		{name: "missing enrollment", edit: func(r *databaseWorkloadResponse) { r.Items[0].Binding.Enrollment = nil }},
+		{name: "bad generation", edit: func(r *databaseWorkloadResponse) { r.Items[0].Binding.Enrollment.Generation = "old" }},
+		{name: "root provider identity", edit: func(r *databaseWorkloadResponse) { r.Items[0].Binding.Enrollment.NamespaceID = "root" }},
+		{name: "missing accessor", edit: func(r *databaseWorkloadResponse) { r.Items[0].Binding.Enrollment.MountAccessor = "" }},
+		{name: "wrong origin", edit: func(r *databaseWorkloadResponse) { r.Items[0].Binding.Vault.Origin = "https://other.test" }},
+		{name: "wrong auth", edit: func(r *databaseWorkloadResponse) { r.Items[0].Binding.Vault.AuthMode = vaultkv.AuthKanameJWT }},
+		{name: "non-exact mount", edit: func(r *databaseWorkloadResponse) {
+			r.Items[0].Binding.Vault.KVMount = "database/other"
+			r.Items[0].Binding.Reference.Path = "database/other/data/app"
+		}},
+		{name: "wrong declared version", edit: func(r *databaseWorkloadResponse) { r.Items[0].Selector.Version = "rotation~3" }},
+		{name: "invalid physical version", edit: func(r *databaseWorkloadResponse) { r.Items[0].Binding.Reference.Version = "01" }},
+		{name: "missing source digest", edit: func(r *databaseWorkloadResponse) { r.Items[0].Binding.SourceDigest = "" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			start := time.Now().UTC()
+			reply := databaseWorkloadTestResponse(request, digest, start)
+			for i, binding := range observation.Bindings {
+				reply.Items[i].Binding.Vault = databaseWorkloadVault(binding.Vault)
+				reply.Items[i].Binding.Enrollment = &binding.Enrollment
+			}
+			if tc.edit != nil {
+				tc.edit(&reply)
+			}
+			raw, err := encodeDatabaseWorkload(reply)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, expiresAt, err := client.decodeWorkloadBindings(raw, request, digest, start)
+			if tc.edit != nil {
+				if got != nil || !expiresAt.IsZero() || !errors.Is(err, access.ErrUnavailable) {
+					t.Fatalf("invalid observation returned bindings %v, expiry %v and error %v", got, expiresAt, err)
+				}
+				return
+			}
+			if !reflect.DeepEqual(got, observation.Bindings) || !expiresAt.Equal(reply.ExpiresAt) || err != nil {
+				t.Fatalf("lost owner's binding or deadline, got %v, %v, %v", got, expiresAt, err)
+			}
+			legacyClient := &DatabaseWorkloadClient{vault: config.Vault, mounts: config.Mounts}
+			legacyClient.vault.Namespace = observation.Bindings[0].Vault.Namespace
+			if got, expiry, err := legacyClient.decodeWorkloadBindings(raw, request, digest, start); got != nil || !expiry.IsZero() || !errors.Is(err, access.ErrUnavailable) {
+				t.Fatalf("legacy client accepted scoped binding, got %v, %v, %v", got, expiry, err)
+			}
+		})
+	}
+}
+
+func TestDatabaseWorkloadBindingValidationSeparatesScopedAndLegacy(t *testing.T) {
+	config, query, observation := databaseScopedWorkloadTestObservation()
+	binding := observation.Bindings[0]
+	if !binding.ValidForScope(config.Vault, config.Mounts, query.Scope) {
+		t.Fatal("valid scoped source witness was rejected")
+	}
+	if binding.ValidFor(binding.Vault, config.Mounts) {
+		t.Fatal("legacy validator accepted a scoped source witness")
+	}
+	foreign := query.Scope
+	foreign.EnvironmentID = "ien-1123456789abcdefg"
+	if binding.ValidForScope(config.Vault, config.Mounts, foreign) {
+		t.Fatal("scoped validator accepted a cross-Environment source witness")
+	}
+	foreign = query.Scope
+	foreign.VaultNamespace = binding.Vault.Namespace
+	if binding.ValidForScope(config.Vault, config.Mounts, foreign) {
+		t.Fatal("scoped validator accepted workload namespace from binding")
+	}
+	binding.Vault.Namespace = config.Vault.Namespace
+	binding.Enrollment = databaseidentity.OpenBaoEnrollment{}
+	if !binding.ValidFor(config.Vault, config.Mounts) || binding.ValidForScope(config.Vault, config.Mounts, query.Scope) {
+		t.Fatal("legacy source witness did not remain distinct from scoped source witness")
+	}
+}
+
+func databaseScopedWorkloadTestObservation() (DatabaseWorkloadConfig, DatabaseWorkloadQuery, DatabaseWorkloadObservation) {
+	config, query := databaseWorkloadTestConfig(), databaseWorkloadTestQuery()
+	config.Vault.Namespace, query.Scope.VaultNamespace = "", ""
+	config.EnvironmentScoped = true
+	scope := query.Scope
+	namespace := databaseidentity.OpenBaoNamespace(scope.InstallationID, scope.AccountID, scope.ProjectID, scope.ApplicationID, scope.EnvironmentID)
+	observation := databaseOwnerTestRuntime(query)
+	for i := range observation.Bindings {
+		binding := &observation.Bindings[i]
+		binding.Vault.Namespace = namespace
+		binding.Enrollment = databaseidentity.OpenBaoEnrollment{
+			Generation: "5109bf52-d02b-4af5-be60-bf6cefe90160", NamespaceID: "fake-namespace-id",
+			MountAccessor: []string{"kv_testprimary", "kv_testaudit"}[i],
+		}
+	}
+	return config, query, observation
 }
 
 func databaseWorkloadTestConfig() DatabaseWorkloadConfig {

@@ -9,11 +9,15 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/PRO-Robotech/iori/internal/databaseidentity"
 )
 
 const (
@@ -21,6 +25,68 @@ const (
 	fixtureFenceMountAccessor = "kv_5f34f563"
 	fixtureFenceMountToken    = "hvs.mount-read-fixture"
 )
+
+func TestScopedOpenBaoBindingFenceConfirmsNativeNamespaceAndMount(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(path string, data map[string]any, namespaceReads int)
+	}{
+		{name: "exact native enrollment"},
+		{name: "missing native namespace identity", change: func(path string, data map[string]any, _ int) {
+			if path == "sys/namespaces/" {
+				delete(data, "id")
+			}
+		}},
+		{name: "namespace re-created after lease", change: func(path string, data map[string]any, reads int) {
+			if path == "sys/namespaces/" && reads == 2 {
+				data["id"] = "replacement"
+			}
+		}},
+		{name: "namespace generation changed", change: func(path string, data map[string]any, _ int) {
+			if path == "sys/namespaces/" {
+				data["custom_metadata"] = map[string]string{"iori_database_generation": effectTestUID(140)}
+			}
+		}},
+		{name: "mount re-created", change: func(path string, data map[string]any, _ int) {
+			if path == openBaoBindingMountReadPath {
+				data["accessor"] = "kv_replacement"
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var nsReads atomic.Int32
+			cfg, key, reads := openBaoBindingFenceFixture(t, func(path string, data map[string]any) int {
+				if path == "sys/namespaces/" {
+					nsReads.Add(1)
+				}
+				if tc.change != nil {
+					tc.change(path, data, int(nsReads.Load()))
+				}
+				return http.StatusOK
+			}, true)
+			pin := fixtureOpenBaoEnrollment()
+			entry := cfg.Enrollments[0].Enrollment
+			cfg.ReadLease = func(_ context.Context, request OpenBaoBindingFenceRequest) (OpenBaoBindingSignedFenceLease, error) {
+				if request.NamespaceID != pin.NamespaceID || request.Enrollment.Enrollment.Read != entry.Read || request.Generation != pin.Generation {
+					t.Fatal("lease challenge did not bind the observed enrollment and the exact native read")
+				}
+				return signOpenBaoBindingFence(t, key, openBaoBindingFenceLease(request)), nil
+			}
+			fence, err := NewOpenBaoBindingFence(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			evidence, err := fence.VerifyReadEnrollment(t.Context(), entry)
+			if tc.change == nil {
+				if err != nil || evidence.Enrollment != pin || evidence.Read != entry.Read || reads.Load() != 5 {
+					t.Fatalf("native verification did not bind the exact incarnation: %+v, %v (%d reads)", evidence, err, reads.Load())
+				}
+			} else if !errors.Is(err, ErrUnavailable) || evidence != (OpenBaoBindingReadEvidence{}) {
+				t.Fatalf("native metadata mismatch yielded an enrollment witness: %+v, %v", evidence, err)
+			}
+		})
+	}
+}
 
 func TestOpenBaoBindingFenceVerifiesInstalledFactsAndCannotReplay(t *testing.T) {
 	cfg, key, calls := openBaoBindingFenceFixture(t, nil)
@@ -167,22 +233,24 @@ func TestOpenBaoBindingFenceRequiresSeparateMountReadCredential(t *testing.T) {
 	}
 }
 
-func openBaoBindingFenceFixture(t *testing.T, outcome func(string, map[string]any) int) (OpenBaoBindingFenceConfig, ed25519.PrivateKey, *atomic.Int32) {
+func openBaoBindingFenceFixture(t *testing.T, outcome func(string, map[string]any) int, environment ...bool) (OpenBaoBindingFenceConfig, ed25519.PrivateKey, *atomic.Int32) {
 	t.Helper()
+	scoped := len(environment) == 1 && environment[0]
 	expiry := time.Now().UTC().Add(25 * time.Second)
 	var expected atomic.Pointer[OpenBaoBindingIssuerEnrollment]
-	var calls atomic.Int32
+	var calls, namespaceTokens atomic.Int32
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
 		entry := expected.Load()
-		if entry == nil || r.Method != http.MethodGet || r.URL.RawQuery != "" ||
-			r.Header.Get("X-Vault-Namespace") != entry.Read.Vault.Namespace || r.Header.Get("X-Vault-No-Request-Forwarding") != "true" {
+		if entry == nil || r.Method != http.MethodGet || r.URL.RawQuery != "" || r.Header.Get("X-Vault-No-Request-Forwarding") != "true" {
 			t.Error("fence reader escaped exact namespace or method")
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
 		path, token, mountType := "", "", "system"
 		var data map[string]any
+		headerNamespace := entry.Read.Vault.Namespace
+		child := strings.TrimPrefix(headerNamespace, databaseidentity.OpenBaoParentNamespace+"/")
 		switch r.URL.EscapedPath() {
 		case "/v1/" + openBaoBindingRoleReadPath + entry.Role:
 			path, token, mountType = openBaoBindingRoleReadPath, fixtureEnrollmentRoleToken, "token"
@@ -193,9 +261,17 @@ func openBaoBindingFenceFixture(t *testing.T, outcome func(string, map[string]an
 			data["expiration"] = expiry.Format(time.RFC3339Nano)
 		case "/v1/" + openBaoBindingMountReadPath + entry.Read.Vault.KVMount:
 			path, token = openBaoBindingMountReadPath, fixtureFenceMountToken
-			data = map[string]any{"accessor": fixtureFenceMountAccessor, "type": "kv", "options": map[string]string{"version": "2"}}
+			data = map[string]any{"accessor": fixtureFenceMountAccessor, "type": "kv", "local": false, "options": map[string]string{"version": "2"}}
+		case "/v1/sys/namespaces/" + child:
+			if scoped {
+				path = "sys/namespaces/"
+				token = fmt.Sprintf("hvs.namespace-%d", namespaceTokens.Load())
+				headerNamespace = databaseidentity.OpenBaoParentNamespace
+				data = map[string]any{"id": fixtureOpenBaoEnrollment().NamespaceID, "path": entry.Read.Vault.Namespace + "/",
+					"locked": false, "tainted": false, "custom_metadata": map[string]string{"iori_database_generation": fixtureFenceGeneration}}
+			}
 		}
-		if path == "" || r.Header.Get("X-Vault-Token") != token {
+		if path == "" || r.Header.Get("X-Vault-Token") != token || r.Header.Get("X-Vault-Namespace") != headerNamespace {
 			t.Error("fence reader used an unenrolled credential or native path")
 			w.WriteHeader(http.StatusForbidden)
 			return
@@ -211,6 +287,11 @@ func openBaoBindingFenceFixture(t *testing.T, outcome func(string, map[string]an
 	t.Cleanup(server.Close)
 	reader := openBaoBindingEnrollmentFixture(server)
 	entry := reader.Enrollments[0]
+	if scoped {
+		reader.Vault.Namespace = reader.Scope.openBaoNamespace()
+		entry.Read.Vault = reader.Vault
+		reader.Enrollments[0] = entry
+	}
 	expected.Store(&entry)
 	credential := reader.ReadCredential
 	reader.ReadCredential = func(ctx context.Context, entry OpenBaoBindingIssuerEnrollment, path string) (OpenBaoBindingEnrollmentCredential, error) {
@@ -219,13 +300,17 @@ func openBaoBindingFenceFixture(t *testing.T, outcome func(string, map[string]an
 		if path == openBaoBindingMountReadPath+entry.Read.Vault.KVMount {
 			c.Token = fixtureFenceMountToken
 		}
+		if scoped && strings.HasPrefix(path, "sys/namespaces/") {
+			c.Vault.Namespace = databaseidentity.OpenBaoParentNamespace
+			c.Token = fmt.Sprintf("hvs.namespace-%d", namespaceTokens.Add(1))
+		}
 		return c, err
 	}
 	public, key, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg := OpenBaoBindingFenceConfig{Reader: reader, Generation: fixtureFenceGeneration, MountAccessor: fixtureFenceMountAccessor,
+	cfg := OpenBaoBindingFenceConfig{Reader: reader, EnvironmentScoped: scoped, Generation: fixtureFenceGeneration, MountAccessor: fixtureFenceMountAccessor,
 		LeasePublicKey: public, Enrollments: []OpenBaoBindingFenceEnrollment{{
 			Enrollment: entry, PolicyVersion: 3, PolicyExpiresAt: expiry, TokenExplicitMaxTTL: 30 * time.Second,
 		}}}

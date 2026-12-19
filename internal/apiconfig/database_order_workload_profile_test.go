@@ -315,7 +315,7 @@ func (f *databaseMetadataProfileFixture) approvedPlan(t *testing.T, digest strin
 		ServiceAccountUID: f.selector.ServiceAccountUID, VaultAudience: p.VaultAudience, ACLDigest: p.ProfileDigest, LaunchPlanDigest: digest,
 		Bindings: []statusevidence.Binding{{Kind: "database", ID: "order", Slot: "DATABASE_URL", Version: "initial"}},
 		Render: []effectreadback.WorkloadRenderBinding{{Slot: "DATABASE_URL", EnvName: "DATABASE_URL", VaultDataPath: "database/data/workload",
-			VaultKVVersion: 1, Key: "url", FileName: "database-url"}},
+			VaultKVVersion: 1, Key: "url", FileName: "database-url", DatabaseBindingDigest: p.ProfileDigest}},
 		DirectDelivery: &effectreadback.DirectDeliveryPlan{ConfigMap: "delivery.config", MaterialDigest: p.ProfileDigest,
 			SubjectTokenAudience: "urn:iori:workload", FederationTokenAudience: p.FederationAudience},
 	})

@@ -34,6 +34,7 @@ type RegisteredDatabaseConfig struct {
 	Registration     CheckDatabaseRegistration
 	CheckSubject     DatabaseSubjectCheck
 	Probe            DatabaseProviderProbe
+	MetadataOptions  MetadataOptions
 }
 
 // RegisteredMetadata composes a single Environment's authenticated offer,
@@ -48,7 +49,7 @@ func (r *MetadataReader) RegisteredMetadata(cfg RegisteredDatabaseConfig, worklo
 	if err != nil {
 		return nil, nil, err
 	}
-	a, err := r.Metadata(policy, workload, observe)
+	a, err := r.Metadata(policy, workload, observe, cfg.MetadataOptions)
 	if err != nil {
 		return nil, nil, err
 	}

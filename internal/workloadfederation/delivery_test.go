@@ -186,3 +186,50 @@ func TestDeliveryReadsACompleteBatchWithBoundedParallelism(t *testing.T) {
 		t.Fatal("revocation during WAL confirmation exposed the prepared batch")
 	}
 }
+
+func TestWorkloadReadApprovalUsesEveryDatabaseSlotOfTheExactReference(t *testing.T) {
+	approval := brokerApproval()
+	ref := workloaddelivery.Reference{Path: "db/data/orders/notes", Version: "1"}
+	otherRef := workloaddelivery.Reference{Path: "db/data/orders/other", Version: "1"}
+	requestedPins := []string{provenanceDigest("1"), provenanceDigest("2")}
+	slots := []workloaddelivery.Binding{
+		{Reference: ref, Kind: "database", Key: "dsn", FileName: "notes", DatabaseBindingDigest: requestedPins[1]},
+		{Reference: otherRef, Kind: "database", Key: "dsn", FileName: "other", DatabaseBindingDigest: provenanceDigest("3")},
+		{Reference: ref, Kind: "database", Key: "ca", FileName: "ca", DatabaseBindingDigest: requestedPins[0]},
+		{Reference: ref, Kind: "database", Key: "dsn", FileName: "same-notes", DatabaseBindingDigest: requestedPins[1]},
+	}
+	request := workloadgrant.Request{Approval: approval, Reference: ref, Keys: []string{"ca", "dsn"}, DatabaseBindingDigests: requestedPins}
+	if !matchesWorkloadReadApproval(request, &DeliveryApproval{Approval: approval, Bindings: slots}) {
+		t.Fatal("the exact distinct database pins and selected keys were not accepted")
+	}
+	for _, test := range []struct {
+		name string
+		pins []string
+	}{
+		{name: "missing claim"},
+		{name: "subset of approved database pins", pins: requestedPins[:1]},
+		{name: "pin from another reference", pins: []string{requestedPins[0], provenanceDigest("3")}},
+		{name: "extra pin", pins: []string{requestedPins[0], requestedPins[1], provenanceDigest("3")}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			request.DatabaseBindingDigests = test.pins
+			if matchesWorkloadReadApproval(request, &DeliveryApproval{Approval: approval, Bindings: slots}) {
+				t.Fatal("the proof did not name exactly every database pin on the selected reference")
+			}
+		})
+	}
+	managed := workloaddelivery.Binding{Reference: ref, Kind: "secret", Key: "ca", FileName: "managed"}
+	request.DatabaseBindingDigests = requestedPins
+	if matchesWorkloadReadApproval(request, &DeliveryApproval{Approval: approval, Bindings: append(slots, managed)}) {
+		t.Fatal("one reference mixed database and managed slots")
+	}
+	request.Keys = []string{managed.Key}
+	current := &DeliveryApproval{Approval: approval, Bindings: []workloaddelivery.Binding{managed}}
+	if matchesWorkloadReadApproval(request, current) {
+		t.Fatal("a managed-only reference accepted a database claim")
+	}
+	request.DatabaseBindingDigests = nil
+	if !matchesWorkloadReadApproval(request, current) {
+		t.Fatal("the managed-only reference stopped accepting the existing proof shape")
+	}
+}

@@ -186,8 +186,8 @@ func projectTarget(target *ioriv1.ControllerTarget, scope dborderowner.Scope, su
 	return orders, nil
 }
 
-func (c *Coordinator) readOrderSource(ctx context.Context, requestID string) (SourceOrder, error) {
-	orders, err := c.Discover(ctx)
+func (t orderTarget) readOrderSource(ctx context.Context, requestID string) (SourceOrder, error) {
+	orders, err := t.discover(ctx)
 	if err != nil {
 		return SourceOrder{}, err
 	}

@@ -34,7 +34,10 @@ func TestOpenBaoNativeDatabaseEnrollment(t *testing.T) {
 	bao, token := startDatabaseEnrollmentBao(t)
 	ctx := t.Context()
 	anchors, issuerID := nativeDatabaseEnrollmentCA(t, bao, token)
-	input := databaseEnrollmentBootstrap{Scope: dborderowner.Scope{InstallationID: "fixture", Address: store.Address{
+	if err := bao.call(ctx, http.MethodPost, "sys/namespaces/"+dbordereffect.DatabaseEnrollmentParentNamespace, token, []byte(`{}`), nil); err != nil {
+		t.Fatal(err)
+	}
+	input := DatabaseEnrollmentDesired{Scope: dborderowner.Scope{InstallationID: "fixture", Address: store.Address{
 		AccountID: "account", ProjectID: "project", ApplicationID: "iap-00000000000000001", EnvironmentID: "ien-00000000000000001",
 	}}, Generation: uuid.NewString()}
 	names, err := dbordereffect.DatabaseEnrollmentNames(input.Scope, input.Generation)
@@ -55,7 +58,7 @@ func TestOpenBaoNativeDatabaseEnrollment(t *testing.T) {
 	}
 
 	lost := &databaseEnrollmentLostReplies{next: bao.http.Transport, namespace: "/v1/" + names.Namespace + "/",
-		create: "/v1/sys/namespaces/" + names.Namespace, drop: true}
+		create: "/v1/" + databaseEnrollmentNamespacePath(names.Namespace), drop: true}
 	withLoss := bao
 	withLoss.http = &http.Client{Transport: lost, Timeout: time.Second}
 	first, err := withLoss.provisionDatabaseCertificateEnrollment(ctx, token, anchors, input)
@@ -152,6 +155,12 @@ func (r *databaseEnrollmentLostReplies) RoundTrip(req *http.Request) (*http.Resp
 
 func startDatabaseEnrollmentBao(t *testing.T) (baoClient, string) {
 	t.Helper()
+	bao, token, _ := startDatabaseEnrollmentBaoWithCA(t)
+	return bao, token
+}
+
+func startDatabaseEnrollmentBaoWithCA(t *testing.T) (baoClient, string, []byte) {
+	t.Helper()
 	binary := os.Getenv("IORI_TEST_OPENBAO_2_7_3")
 	if binary == "" {
 		t.Skip("set IORI_TEST_OPENBAO_2_7_3 to a local OpenBao 2.7.3 binary")
@@ -185,12 +194,12 @@ func startDatabaseEnrollmentBao(t *testing.T) (baoClient, string) {
 		}
 		if err := b.call(t.Context(), http.MethodGet, "sys/health", "", nil, &state); err == nil && state.Version == "2.7.3" && state.Initialized && !state.Sealed {
 			t.Cleanup(b.http.CloseIdleConnections)
-			return b, token
+			return b, token, raw
 		}
 		b.http.CloseIdleConnections()
 	}
 	t.Fatal("isolated TLS OpenBao 2.7.3 did not start")
-	return baoClient{}, ""
+	return baoClient{}, "", nil
 }
 
 func nativeDatabaseEnrollmentCA(t *testing.T, b baoClient, token string) (map[string]string, string) {

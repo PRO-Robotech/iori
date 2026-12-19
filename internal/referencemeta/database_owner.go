@@ -98,6 +98,9 @@ type DatabaseOwnerConfig struct {
 	Workload       DatabaseWorkloadAuthority
 	Vault          vaultkv.Endpoint
 	Mounts         []string
+	// EnvironmentScoped requires the installed Environment's derived OpenBao
+	// namespace and enrollment. Vault still pins the primary workload endpoint.
+	EnvironmentScoped bool
 }
 
 type databaseOwnerHandler struct {
@@ -144,7 +147,7 @@ func NewDatabaseOwnerHandler(config DatabaseOwnerConfig) (http.Handler, error) {
 			!workloaddelivery.ValidDatabaseMounts(config.Vault, config.Mounts) {
 			return nil, errInvalidConfig
 		}
-	} else if config.Vault != (vaultkv.Endpoint{}) || len(config.Mounts) != 0 {
+	} else if config.Vault != (vaultkv.Endpoint{}) || len(config.Mounts) != 0 || config.EnvironmentScoped {
 		return nil, errInvalidConfig
 	}
 	if config.Timeout == 0 {
@@ -374,7 +377,7 @@ func (h *databaseOwnerHandler) serveWorkload(ctx context.Context, w http.Respons
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
-	items, valid := h.workloadReplyItems(request.Query.Selectors, observation.Bindings)
+	items, valid := h.workloadReplyItems(request.Query, observation.Bindings)
 	if !valid {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
@@ -391,7 +394,8 @@ func (h *databaseOwnerHandler) serveWorkload(ctx context.Context, w http.Respons
 	h.writeReply(ctx, w, r, encoded, expiresAt)
 }
 
-func (h *databaseOwnerHandler) workloadReplyItems(selectors []DatabaseWorkloadSelector, bindings []DatabaseWorkloadBinding) ([]databaseWorkloadItem, bool) {
+func (h *databaseOwnerHandler) workloadReplyItems(query DatabaseWorkloadQuery, bindings []DatabaseWorkloadBinding) ([]databaseWorkloadItem, bool) {
+	selectors := query.Selectors
 	items := make([]databaseWorkloadItem, len(selectors))
 	if bindings == nil {
 		for i, selector := range selectors {
@@ -403,12 +407,17 @@ func (h *databaseOwnerHandler) workloadReplyItems(selectors []DatabaseWorkloadSe
 		return nil, false
 	}
 	for i, binding := range bindings {
-		if binding.Selector != selectors[i] || !binding.ValidFor(h.config.Vault, h.config.Mounts) {
+		if binding.Selector != selectors[i] ||
+			!binding.validForWorkload(h.config.Vault, h.config.Mounts, query.Scope, h.config.EnvironmentScoped) {
 			return nil, false
 		}
-		items[i] = databaseWorkloadItem{Selector: binding.Selector, Result: confirmed, Binding: &databaseWorkloadBinding{
+		wire := &databaseWorkloadBinding{
 			Vault: databaseWorkloadVault(binding.Vault), Reference: binding.Reference, SourceRevision: binding.SourceRevision, SourceDigest: binding.SourceDigest,
-		}}
+		}
+		if h.config.EnvironmentScoped {
+			wire.Enrollment = &binding.Enrollment
+		}
+		items[i] = databaseWorkloadItem{Selector: binding.Selector, Result: confirmed, Binding: wire}
 	}
 	return items, true
 }

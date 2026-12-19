@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/PRO-Robotech/iori/internal/databaseidentity"
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
@@ -40,26 +41,30 @@ type OpenBaoBindingEnrollmentLease struct {
 // the signed lease. It carries neither a native response nor a credential.
 type OpenBaoBindingEnrollmentReadback struct {
 	Lease      OpenBaoBindingEnrollmentLease
+	Enrollment databaseidentity.OpenBaoEnrollment `json:",omitzero"`
 	MeasuredAt time.Time
 }
 
 // OpenBaoBindingEnrollmentReaderConfig enrolls a single active generation and
 // the independent authorities for its lease and exact native read privileges.
 // ReadCredential supplies a separate short-lived credential whose only effect
-// is read on the supplied path in the leased namespace. The adapter uses it for
-// one GET. ExpectedBinding derives the initial binding from the owner registry.
+// is read on the supplied path. For a scoped namespace record, the credential
+// belongs to the parent namespace. Other paths use the leased namespace. The
+// adapter uses each credential for one GET. ExpectedBinding derives the initial
+// binding from the owner registry.
 type OpenBaoBindingEnrollmentReaderConfig struct {
-	Scope            dborderowner.Scope
-	Audit            OpenBaoAuditSource
-	VaultPathPrefix  string
-	Generation       string
-	RootCAs          *x509.CertPool
-	ServerSPKISHA256 [sha256.Size]byte
-	LeasePublicKey   ed25519.PublicKey
-	Timeout          time.Duration
-	ExpectedBinding  func(dborderowner.Key) (dborderowner.Binding, error)
-	ReadLease        func(context.Context, OpenBaoBindingIssuanceQuery) (OpenBaoBindingEnrollmentLease, []byte, error)
-	ReadCredential   func(context.Context, OpenBaoBindingEnrollmentLease, string) (OpenBaoBindingNativeRequestCredential, error)
+	Scope             dborderowner.Scope
+	Audit             OpenBaoAuditSource
+	VaultPathPrefix   string
+	Generation        string
+	EnvironmentScoped bool
+	RootCAs           *x509.CertPool
+	ServerSPKISHA256  [sha256.Size]byte
+	LeasePublicKey    ed25519.PublicKey
+	Timeout           time.Duration
+	ExpectedBinding   func(dborderowner.Key) (dborderowner.Binding, error)
+	ReadLease         func(context.Context, OpenBaoBindingIssuanceQuery) (OpenBaoBindingEnrollmentLease, []byte, error)
+	ReadCredential    func(context.Context, OpenBaoBindingEnrollmentLease, string) (OpenBaoBindingNativeRequestCredential, error)
 }
 
 type OpenBaoBindingEnrollmentReader struct {
@@ -73,6 +78,7 @@ func NewOpenBaoBindingEnrollmentReader(cfg OpenBaoBindingEnrollmentReaderConfig)
 	dataPrefix := vault.KVMount + "/data/"
 	probe := workloaddelivery.Reference{Path: cfg.VaultPathPrefix + "/db-" + strings.Repeat("0", 64), Version: "1"}
 	if !validOpenBaoBindingAudit(cfg.Audit) || !validBindingScope(cfg.Scope) ||
+		(cfg.EnvironmentScoped && !matchesOpenBaoEnrollment(cfg.Scope, cfg.Audit, true, openBaoScopedEnrollment(cfg.Audit, cfg.Generation))) ||
 		!strings.HasPrefix(cfg.VaultPathPrefix, dataPrefix) || len(cfg.VaultPathPrefix) <= len(dataPrefix) ||
 		!validBindingCoordinate(vault, probe) || !jwsv1.ValidJTI(cfg.Generation) || cfg.Timeout <= 0 ||
 		cfg.RootCAs == nil || cfg.RootCAs.Equal(x509.NewCertPool()) || cfg.ServerSPKISHA256 == ([sha256.Size]byte{}) ||
@@ -151,32 +157,56 @@ func (r *OpenBaoBindingEnrollmentReader) ReadRolePolicyMount(ctx context.Context
 	if err != nil || !ed25519.Verify(r.cfg.LeasePublicKey, message, signature) {
 		return none, dborderowner.ErrUnavailable
 	}
+	if r.cfg.EnvironmentScoped {
+		names, err := DatabaseEnrollmentNames(r.cfg.Scope, lease.Generation)
+		if err != nil {
+			return none, dborderowner.ErrUnavailable
+		}
+		name, err := names.OrderName(binding.SourceID)
+		if err != nil || lease.Role != name || lease.Policy != name {
+			return none, dborderowner.ErrUnavailable
+		}
+	}
 	ctx, cancelLease := context.WithDeadline(ctx, lease.ValidUntil)
 	defer cancelLease()
 
-	probes := []struct {
-		path  string
-		check func(map[string]any) bool
-	}{
-		{"auth/token/roles/" + lease.Role, func(data map[string]any) bool { return matchesOpenBaoEnrollmentRole(data, lease) }},
-		{"sys/policies/acl/" + lease.Policy, func(data map[string]any) bool { return matchesOpenBaoEnrollmentPolicy(data, lease) }},
-		{"sys/mounts/" + query.Source.Vault.KVMount, func(data map[string]any) bool { return matchesOpenBaoEnrollmentMount(data, query.Source) }},
-	}
-	usedTokens := make(map[[sha256.Size]byte]bool, len(probes))
-	for _, probe := range probes {
+	usedTokens := make(map[[sha256.Size]byte]bool, 5)
+	read := func(path, namespace string) map[string]any {
 		started := time.Now()
-		credential, err := r.cfg.ReadCredential(ctx, lease, probe.path)
-		if err != nil || ctx.Err() != nil || credential.Path != probe.path || credential.Namespace != query.Source.Vault.Namespace ||
+		credential, err := r.cfg.ReadCredential(ctx, lease, path)
+		if err != nil || ctx.Err() != nil || credential.Path != path || credential.Namespace != namespace ||
 			!time.Now().Before(credential.ExpiresAt) || credential.ExpiresAt.After(started.Add(maxOpenBaoBindingTTL)) ||
 			len(credential.Token) > maxOpenBaoBindingToken || !openBaoBindingToken.MatchString(credential.Token) {
-			return none, dborderowner.ErrUnavailable
+			return nil
 		}
 		token := sha256.Sum256([]byte(credential.Token))
 		if usedTokens[token] {
-			return none, dborderowner.ErrUnavailable
+			return nil
 		}
 		usedTokens[token] = true
-		if !probe.check(r.readNative(ctx, credential)) {
+		return r.readNative(ctx, credential)
+	}
+	namespace := query.Source.Vault.Namespace
+	var pin databaseidentity.OpenBaoEnrollment
+	if r.cfg.EnvironmentScoped {
+		pin.Generation, pin.NamespaceID = openBaoDatabaseNamespacePins(read(openBaoDatabaseNamespacePath(namespace), databaseidentity.OpenBaoParentNamespace), namespace)
+		if pin.Generation != lease.Generation || pin.NamespaceID != query.Source.NamespaceID {
+			return none, dborderowner.ErrUnavailable
+		}
+	}
+	if !matchesOpenBaoEnrollmentRole(read("auth/token/roles/"+lease.Role, namespace), lease) ||
+		!matchesOpenBaoEnrollmentPolicy(read("sys/policies/acl/"+lease.Policy, namespace), lease) {
+		return none, dborderowner.ErrUnavailable
+	}
+	mount := read("sys/mounts/"+query.Source.Vault.KVMount, namespace)
+	if !matchesOpenBaoEnrollmentMount(mount, query.Source) {
+		return none, dborderowner.ErrUnavailable
+	}
+	if r.cfg.EnvironmentScoped {
+		generation, id := openBaoDatabaseNamespacePins(read(openBaoDatabaseNamespacePath(namespace), databaseidentity.OpenBaoParentNamespace), namespace)
+		pin.MountAccessor, _ = mount["accessor"].(string)
+		if generation != pin.Generation || id != pin.NamespaceID || mount["local"] != false ||
+			!matchesOpenBaoEnrollment(r.cfg.Scope, query.Source, true, pin) {
 			return none, dborderowner.ErrUnavailable
 		}
 	}
@@ -184,5 +214,5 @@ func (r *OpenBaoBindingEnrollmentReader) ReadRolePolicyMount(ctx context.Context
 	if ctx.Err() != nil || !measured.Before(lease.ValidUntil) {
 		return none, dborderowner.ErrUnavailable
 	}
-	return OpenBaoBindingEnrollmentReadback{Lease: lease, MeasuredAt: measured}, nil
+	return OpenBaoBindingEnrollmentReadback{Lease: lease, Enrollment: pin, MeasuredAt: measured}, nil
 }

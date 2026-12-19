@@ -26,6 +26,7 @@ const (
 	prepareStageResolve           prepareStage = "deployment-resolution"
 	prepareStageOpeningApproval   prepareStage = "opening-approval"
 	prepareStageClosingApproval   prepareStage = "closing-approval"
+	prepareStageReleaseApproval   prepareStage = "release-approval"
 	prepareStageApprovalChanged   prepareStage = "approval-changed"
 	prepareStageOpeningProjection prepareStage = "opening-projection"
 	prepareStagePod               prepareStage = "pod-observation"
@@ -48,6 +49,7 @@ type prepareDiagnostic struct {
 	failure                              atomic.Pointer[prepareFailure]
 	openingApproval, closingApproval     time.Duration
 	tokenReview, resolve, exchange, read time.Duration
+	releaseUntil                         time.Time
 }
 
 type prepareDispatchTiming struct {
@@ -189,6 +191,16 @@ func servePrepare(w http.ResponseWriter, r *http.Request, budget time.Duration,
 	if err != nil || len(response) > workloaddelivery.MaxPrepareResponse || ctx.Err() != nil {
 		http.Error(w, "Service Unavailable", http.StatusServiceUnavailable)
 		return
+	}
+	if until := diagnostic.releaseUntil; !until.IsZero() {
+		if !time.Now().Before(until) {
+			http.Error(w, "Service Unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		if err := http.NewResponseController(w).SetWriteDeadline(until); err != nil {
+			http.Error(w, "Service Unavailable", http.StatusServiceUnavailable)
+			return
+		}
 	}
 	w.Header().Set("Content-Type", "application/json")
 	if n, err := w.Write(response); err == nil && n == len(response) {

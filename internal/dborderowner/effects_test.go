@@ -501,7 +501,7 @@ func effectFenceFixture(t *testing.T) (owner, peer *Store, verifiers EffectVerif
 		`DO $$ BEGIN
 			PERFORM pg_advisory_xact_lock(20261211030000);
 			IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'iori_db_order_effect_runtime') THEN
-				CREATE ROLE iori_db_order_effect_runtime NOLOGIN;
+				CREATE ROLE iori_db_order_effect_runtime NOLOGIN NOINHERIT;
 			END IF;
 		END $$`,
 		effectsSQL,

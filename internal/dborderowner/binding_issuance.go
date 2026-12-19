@@ -11,6 +11,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/PRO-Robotech/iori/internal/databaseidentity"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
 )
@@ -20,7 +21,8 @@ const maxBindingIssuanceLifetime = 30 * time.Second
 // BindingIssuance is proof of one credential issuance for an exact request.
 // SourceDigest identifies the enrolled audit source. The two HMACs are from
 // that source's audit device. PermitProofDigest identifies the signed permit
-// checked before minting the credential.
+// checked before minting the credential. Enrollment identifies the native
+// scope and mount confirmed while issuing the exact request.
 type BindingIssuance struct {
 	Intent            EffectIntent
 	RequestID         string
@@ -31,6 +33,7 @@ type BindingIssuance struct {
 	CorrelationHash   string
 	IssuedAt          time.Time
 	ExpiresAt         time.Time
+	Enrollment        databaseidentity.OpenBaoEnrollment `json:",omitzero"`
 }
 
 func (i BindingIssuance) valid() bool {
@@ -120,7 +123,7 @@ func (f *EffectFence) RecordBindingIssuance(ctx context.Context, issuance Bindin
 	if err := f.authorize(order); err != nil {
 		return BindingIssuance{}, err
 	}
-	if !issuance.valid() {
+	if !issuance.valid() || !validOpenBaoEnrollment(order.Key.Scope, f.store.config.Vault, f.store.config.EnvironmentScoped, issuance.Enrollment) {
 		return BindingIssuance{}, ErrInvalid
 	}
 	issuance.IssuedAt, issuance.ExpiresAt = issuance.IssuedAt.UTC(), issuance.ExpiresAt.UTC()
@@ -157,19 +160,20 @@ func (f *EffectFence) RecordBindingIssuance(ctx context.Context, issuance Bindin
 		const insert = `INSERT INTO iori_db_order.effect_binding_issuances (` + scopeColumns + `, attempt_id,
 			provider_plan_digest, target_digest, plan_digest, principal, principal_uid, binding_payload_digest,
 			request_id, permit_id, permit_proof_digest, source_digest, accessor_hash, correlation_hash,
-			issued_at, expires_at, proof_digest)
+			issued_at, expires_at, proof_digest, openbao_generation, openbao_namespace_id, openbao_mount_accessor)
 			SELECT $1,$2,$3,$4,$5,$6::text::uuid,$7,$8,$9,$10,$11::text::uuid,$12,$13::text::uuid,
-				$14::text::uuid,$15,$16,$17,$18,$19::timestamptz,$20::timestamptz,$21
+				$14::text::uuid,$15,$16,$17,$18,$19::timestamptz,$20::timestamptz,$21,$22,$23,$24
 			WHERE $19::timestamptz <= pg_catalog.clock_timestamp() AND pg_catalog.clock_timestamp() < $20::timestamptz
 			ON CONFLICT DO NOTHING`
 		intent := issuance.Intent
 		args := append(attemptArgs(accepted), fingerprint, intent.TargetDigest, intent.PlanDigest, intent.Principal, intent.PrincipalUID,
 			intent.BindingPayloadDigest, issuance.RequestID, issuance.PermitID, issuance.PermitProofDigest, issuance.SourceDigest,
-			issuance.AccessorHash, issuance.CorrelationHash, issuance.IssuedAt, issuance.ExpiresAt, evidence)
+			issuance.AccessorHash, issuance.CorrelationHash, issuance.IssuedAt, issuance.ExpiresAt, evidence,
+			issuance.Enrollment.Generation, issuance.Enrollment.NamespaceID, issuance.Enrollment.MountAccessor)
 		if _, err := tx.Exec(ctx, insert, args...); err != nil {
 			return BindingIssuance{}, err
 		}
-		record, err := readBindingIssuance(ctx, tx, accepted, frozen, issuance.RequestID)
+		record, err := f.store.readBindingIssuance(ctx, tx, accepted, frozen, issuance.RequestID)
 		if errors.Is(err, ErrNotFound) {
 			return BindingIssuance{}, ErrConflict
 		}
@@ -209,7 +213,7 @@ func (f *EffectFence) FindBindingIssuance(ctx context.Context, order EffectOrder
 		if err != nil {
 			return BindingIssuance{}, err
 		}
-		record, err := readBindingIssuance(ctx, tx, accepted, frozen, requestID)
+		record, err := f.store.readBindingIssuance(ctx, tx, accepted, frozen, requestID)
 		if err != nil {
 			return BindingIssuance{}, err
 		}
@@ -224,10 +228,10 @@ func (f *EffectFence) FindBindingIssuance(ctx context.Context, order EffectOrder
 	})
 }
 
-func readBindingIssuance(ctx context.Context, tx pgx.Tx, accepted AcceptedOrder, frozen FrozenEffectPlan, requestID string) (bindingIssuanceRecord, error) {
+func (s *Store) readBindingIssuance(ctx context.Context, tx pgx.Tx, accepted AcceptedOrder, frozen FrozenEffectPlan, requestID string) (bindingIssuanceRecord, error) {
 	const query = `SELECT provider_plan_digest, target_digest, plan_digest, principal, principal_uid::text,
 		binding_payload_digest, request_id::text, permit_id::text, permit_proof_digest, source_digest, accessor_hash, correlation_hash,
-		issued_at, expires_at, proof_digest, recorded_at
+		issued_at, expires_at, proof_digest, recorded_at, openbao_generation, openbao_namespace_id, openbao_mount_accessor
 		FROM iori_db_order.effect_binding_issuances WHERE ` + attemptPredicate + ` AND request_id = $7::text::uuid`
 	var record bindingIssuanceRecord
 	intent := &record.Intent
@@ -236,11 +240,12 @@ func readBindingIssuance(ctx context.Context, tx pgx.Tx, accepted AcceptedOrder,
 	err := tx.QueryRow(ctx, query, append(attemptArgs(accepted), requestID)...).Scan(&intent.ProviderPlanDigest, &intent.TargetDigest,
 		&intent.PlanDigest, &intent.Principal, &intent.PrincipalUID, &intent.BindingPayloadDigest, &record.RequestID, &record.PermitID,
 		&record.PermitProofDigest, &record.SourceDigest, &record.AccessorHash, &record.CorrelationHash, &record.IssuedAt, &record.ExpiresAt,
-		&record.ProofDigest, &record.RecordedAt)
+		&record.ProofDigest, &record.RecordedAt, &record.Enrollment.Generation, &record.Enrollment.NamespaceID, &record.Enrollment.MountAccessor)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return bindingIssuanceRecord{}, ErrNotFound
 	}
 	if err != nil || !record.valid() || record.RequestID != requestID || record.Intent.ProviderPlanDigest != frozen.Digest ||
+		!validOpenBaoEnrollment(accepted.Key.Scope, s.config.Vault, s.config.EnvironmentScoped, record.Enrollment) ||
 		!frozen.Plan.matches(record.Intent) || !workloaddelivery.ValidMaterialDigest(record.ProofDigest) ||
 		!validTime(record.RecordedAt) || record.IssuedAt.Before(frozen.FrozenAt) ||
 		record.RecordedAt.Before(record.IssuedAt) || !record.RecordedAt.Before(record.ExpiresAt) {

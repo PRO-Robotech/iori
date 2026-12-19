@@ -95,7 +95,7 @@ func (p assignmentWorkloadPlanPreparation) load(installation string, a workloadP
 			return nil, errors.New("local workload plan preparation requires a distinct database provisioner endpoint")
 		}
 		database, err = referencemeta.NewDatabaseWorkloadClient(referencemeta.DatabaseWorkloadConfig{
-			InstallationID: installation, Vault: vault, Mounts: p.DatabaseMounts, Owner: databaseTrust,
+			InstallationID: installation, Vault: vault, Mounts: p.DatabaseMounts, Owner: databaseTrust, EnvironmentScoped: true,
 		})
 		if err != nil {
 			return nil, err

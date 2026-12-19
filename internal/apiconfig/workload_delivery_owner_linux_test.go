@@ -11,6 +11,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -156,6 +157,40 @@ func TestWorkloadDeliveryOwnerRoutesPinMountAndSeparateClientIdentity(t *testing
 	if err := separateVaultRouteIdentities(peers, identities); err != nil {
 		t.Fatal(err)
 	}
+	t.Run("database uses the same receiver and identity", func(t *testing.T) {
+		native := cfg
+		native.NativeObservation = &nativeVaultWorkloadObservation{DatabaseMounts: []string{"iori-d5-kv"}}
+		native.ClusterID = "cluster-a"
+		native.ObservationVault.Namespace = ""
+		if native.validateRoutes() == nil {
+			t.Fatal("accepted an independent database receiver")
+		}
+		native.Routes = cfg.Routes[:1]
+		if err := native.validateRoutes(); err != nil {
+			t.Fatal(err)
+		}
+		routes, peers, identities, err := native.openRoutes(time.Second)
+		if err != nil || len(routes) != 2 || len(peers) != 1 || len(identities) != 1 || peers[0] != native.Routes[0].Guard.PeerURI {
+			t.Fatalf("unexpected number of physical receivers or identities for two logical routes: %v", err)
+		}
+		for i, mount := range []string{"iori-kv", "iori-d5-kv"} {
+			want := native.ObservationVault.endpoint(mount)
+			if routes[i].Database != (i == 1) || routes[i].Client.Endpoint() != want || routes[i].Signer.Endpoint() != want {
+				t.Fatalf("incorrect data route for mount %s", mount)
+			}
+		}
+		for _, mounts := range [][]string{{"iori-kv"}, {"iori-d5-kv", "other"}, {"../other"}} {
+			native.NativeObservation.DatabaseMounts = mounts
+			if native.validateRoutes() == nil {
+				t.Fatalf("accepted invalid database mounts %v", mounts)
+			}
+		}
+		native.NativeObservation.DatabaseMounts = []string{"iori-d5-kv"}
+		native.ObservationVault.Namespace = "team/iori"
+		if native.validateRoutes() == nil {
+			t.Fatal("accepted a non-root primary namespace")
+		}
+	})
 	cfg.Routes[1].Guard.TLS = clientA
 	_, peers, identities, err = cfg.openRoutes(time.Second)
 	if err != nil {
@@ -167,6 +202,34 @@ func TestWorkloadDeliveryOwnerRoutesPinMountAndSeparateClientIdentity(t *testing
 	cfg.Routes[1].Guard.Origin = cfg.Routes[0].Guard.Origin
 	if cfg.validateRoutes() == nil {
 		t.Fatal("accepted two route mounts on the same guard origin")
+	}
+}
+
+func TestWorkloadMountHandlerPreservesSignedRequest(t *testing.T) {
+	for uri, want := range map[string]string{
+		"/v1/iori-d5-kv/data/app?version=1":       "database",
+		"/v1/iori-kv/data/app?version=1":          "primary",
+		"/v1/iori-d5-kv/data//x/../app?version=1": "database",
+		"/v1/iori-d5-kv/data/app%2Fkey?version=1": "database",
+		"/v1/iori-d5-kv/data-extra/app":           "primary",
+		"/v1/iori-d5-kv-2/data/app":               "primary",
+	} {
+		var called string
+		receiver := func(role string) http.HandlerFunc {
+			return func(w http.ResponseWriter, r *http.Request) {
+				called = role
+				if r.RequestURI != uri || r.URL.RequestURI() != uri {
+					t.Fatal("signed URI was rewritten before verification")
+				}
+				w.WriteHeader(http.StatusForbidden)
+			}
+		}
+		w := httptest.NewRecorder()
+		handler := workloadMountHandler{primary: receiver("primary"), database: receiver("database"), prefix: "/v1/iori-d5-kv/data/"}
+		handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, uri, nil))
+		if called != want || w.Code != http.StatusForbidden || w.Header().Get("Location") != "" {
+			t.Fatalf("routing before signature verification changed %q: receiver %s, response %d", uri, called, w.Code)
+		}
 	}
 }
 

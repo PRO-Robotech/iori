@@ -79,57 +79,47 @@ type NativeOwner struct {
 func (o *NativeOwner) Close() { o.registry.Close() }
 
 func OpenNativeOwner(ctx context.Context, config NativeOwnerConfig) (*NativeOwner, error) {
-	owner := config.Registry
-	ns := config.CNPG.Writer.Namespace
-	if ns.Scope != owner.Scope || ns.ClusterID != owner.ClusterID || ns.NamespaceUID != owner.NamespaceUID ||
-		config.CNPG.Admission.Namespace != ns || config.CNPG.Observer.Namespace != ns ||
-		config.CNPG.Writer.Writer != config.CNPG.Admission.Writer || config.CNPG.Writer.Writer != config.CNPG.Observer.Writer ||
-		config.OpenBao.Material.Namespace != ns {
+	cnpg := NativeCNPGOwnerConfig{
+		Database: config.Database, Registry: config.Registry, WAL: config.WAL, Proof: config.Proof,
+		MaxPermit: config.MaxPermit, ControllerID: config.ControllerID, ControllerHomeAccountID: config.ControllerHomeAccountID,
+		InstallationWorkload: config.InstallationWorkload, Targets: config.Targets, CNPG: config.CNPG,
+		OpenBaoPlan: config.OpenBao.Broker.BindingPlanConfig(),
+	}
+	if !cnpg.matchesRegistry() || config.OpenBao.Material.Namespace != config.CNPG.Writer.Namespace {
 		return nil, dborderowner.ErrDenied
 	}
 	signingKey, publicKey := config.OpenBao.IssuanceSigningKey, config.OpenBao.IssuanceVerificationKey
 	if len(signingKey) != ed25519.PrivateKeySize || !publicKey.Equal(signingKey.Public()) {
 		return nil, dborderowner.ErrInvalid
 	}
-	if !config.CNPG.Guard.CoversWriter(config.CNPG.Writer, config.CNPG.Observer.WebhookName) {
-		return nil, dborderowner.ErrDenied
-	}
-	profile := config.CNPG.Plan.Profile
-	if profile.Namespace != ns || profile.Writer != config.CNPG.Writer.Writer {
-		return nil, dborderowner.ErrDenied
-	}
-	plan, err := NewNativePlan(NativePlanConfig{
-		CNPG: config.CNPG.Plan, OpenBao: config.OpenBao.Broker.BindingPlanConfig(),
-		Registry: owner,
-	})
+	plan, err := cnpg.buildPlan()
 	if err != nil {
 		return nil, err
 	}
-	proof, err := nativeProofVerifier(config)
+	if config.SignPublication == nil {
+		return nil, dborderowner.ErrInvalid
+	}
+	proof, err := cnpg.proofVerifier(true)
 	if err != nil {
 		return nil, err
 	}
-	issuance, err := dbordereffect.NewOpenBaoBindingIssuanceVerifier(config.OpenBao.NativeIssuer.Audit, publicKey)
+	var issuance func(context.Context, dborderowner.BindingIssuance, []byte) (bool, error)
+	if config.Registry.EnvironmentScoped {
+		issuance, err = dbordereffect.NewScopedOpenBaoBindingIssuanceVerifier(config.Registry.Scope, config.OpenBao.NativeIssuer.Audit,
+			config.OpenBao.Enrollment.Generation, publicKey)
+	} else {
+		issuance, err = dbordereffect.NewOpenBaoBindingIssuanceVerifier(config.OpenBao.NativeIssuer.Audit, publicKey)
+	}
 	if err != nil {
 		return nil, err
 	}
-	owner.VerifyAdmission = proof.VerifyAdmission
-	owner.VerifyResources = proof.VerifyResources
-	owner.VerifyPublication = proof.VerifyPublication
-	verifiers := dborderowner.EffectVerifiers{
-		MaxPermitLifetime: config.MaxPermit, CurrentPlan: plan.CurrentPlan, VerifyPermit: proof.VerifyPermit,
-		VerifyBindingIssuance: issuance, VerifyOutcome: proof.VerifyOutcome, VerifyClose: proof.VerifyClose,
-	}
-	if _, err := config.coordinatorConfig().bindTarget(); err != nil {
-		return nil, err
-	}
-	registry, err := dborderowner.Open(ctx, config.Database, owner, config.WAL)
+	ports, err := cnpg.open(ctx, plan, proof, issuance)
 	if err != nil {
 		return nil, err
 	}
-	runtime, err := openNativeOwner(ctx, config, registry, verifiers, proof.VerifyEffectCorrelation, plan)
+	runtime, err := openNativeOwner(config, ports, plan)
 	if err != nil {
-		registry.Close()
+		ports.registry.Close()
 		return nil, err
 	}
 	return runtime, nil
@@ -140,72 +130,36 @@ func (config NativeOwnerConfig) coordinatorConfig() Config {
 	return Config{
 		Scope: owner.Scope, ControllerID: config.ControllerID, ControllerHomeAccountID: config.ControllerHomeAccountID,
 		InstallationWorkload: config.InstallationWorkload, ClusterID: owner.ClusterID, NamespaceUID: owner.NamespaceUID,
-		Vault: owner.Vault, Targets: config.Targets, Admission: config.Admission,
+		Vault: owner.Vault, EnvironmentScoped: owner.EnvironmentScoped, Targets: config.Targets, Admission: config.Admission,
 	}
 }
 
-func nativeProofVerifier(config NativeOwnerConfig) (*dborderproof.Verifier, error) {
-	if config.MaxPermit <= 0 || config.SignPublication == nil {
-		return nil, dborderowner.ErrInvalid
-	}
-	for _, role := range [...]dborderproof.Role{
-		dborderproof.AdmissionRole, dborderproof.PermitRole, dborderproof.OutcomeRole,
-		dborderproof.CloseRole, dborderproof.ResourcesRole, dborderproof.PublicationRole,
-	} {
-		if _, ok := config.Proof.Keys[role]; !ok {
-			return nil, dborderowner.ErrInvalid
-		}
-	}
-	cnpg, bao := config.CNPG.Writer.Writer, config.OpenBao.Broker.Identity
-	return dborderproof.NewVerifier(dborderproof.Settings{
-		Scope: config.Registry.Scope, Audience: config.Proof.Audience, ControllerSubjectID: "service_account:" + config.ControllerID,
-		CNPGWriter:    dborderproof.Principal{Name: cnpg.Username, UID: cnpg.UID},
-		BindingWriter: dborderproof.Principal{Name: bao.Principal, UID: bao.UID},
-		ClusterID:     config.Registry.ClusterID, NamespaceUID: config.Registry.NamespaceUID, Vault: config.Registry.Vault,
-	}, config.Proof.Keys, config.Proof.Checks)
-}
-
-func openNativeOwner(ctx context.Context, config NativeOwnerConfig, registry *dborderowner.Store,
-	verifiers dborderowner.EffectVerifiers, correlate dborderowner.VerifyEffectCorrelation, plan *NativePlan,
-) (*NativeOwner, error) {
-	fence, err := dborderowner.OpenEffectFence(ctx, registry, verifiers)
-	if err != nil {
-		return nil, err
-	}
-	effectsRegistry, err := dborderowner.NewEffectRegistry(fence, correlate)
-	if err != nil {
-		return nil, err
-	}
-	resolveTarget, err := plan.CreatePlanResolver(fence.FindFrozenPlan)
-	if err != nil {
-		return nil, err
-	}
-	cnpg, admission, err := openNativeCNPG(config.CNPG, fence, plan, resolveTarget)
-	if err != nil {
-		return nil, err
-	}
+func openNativeOwner(config NativeOwnerConfig, ports *nativeCNPGPorts, plan *NativePlan) (*NativeOwner, error) {
+	registry, fence := ports.registry, ports.fence
 	baoConfig := config.OpenBao
-	baoConfig.Material.ReadOrder, err = plan.MaterialReader(NativePlanJournal{ReadOrder: registry.Find, ReadFrozenPlan: fence.FindFrozenPlan})
+	readMaterial, err := plan.MaterialReader(NativePlanJournal{ReadOrder: registry.Find, ReadFrozenPlan: fence.FindFrozenPlan})
 	if err != nil {
 		return nil, err
 	}
-	bao, err := openNativeOpenBao(baoConfig, config.Registry, registry, fence, verifiers)
+	baoConfig.Material.ReadOrder = readMaterial
+	bao, err := openNativeOpenBao(baoConfig, config.Registry, registry, fence, plan)
 	if err != nil {
 		return nil, err
 	}
 	effects, err := NewNativeEffectAuthority(NativeEffectConfig{
-		Resources: cnpg, Binding: bao, Registry: effectsRegistry, SignPublication: config.SignPublication,
+		Resources: ports.reconciler, Binding: bao, Registry: ports.effectsRegistry, EnvironmentScoped: config.Registry.EnvironmentScoped,
+		SignPublication: config.SignPublication,
 	})
 	if err != nil {
 		return nil, err
 	}
 	coordinatorConfig := config.coordinatorConfig()
-	coordinatorConfig.Registry, coordinatorConfig.Effects = effectsRegistry, effects
+	coordinatorConfig.Registry, coordinatorConfig.Effects = ports.effectsRegistry, effects
 	coordinator, err := NewAdmittedOrderCoordinator(coordinatorConfig)
 	if err != nil {
 		return nil, err
 	}
-	return &NativeOwner{Coordinator: coordinator, Admission: admission, registry: registry}, nil
+	return &NativeOwner{Coordinator: coordinator, Admission: ports.admission, registry: registry}, nil
 }
 
 func openNativeCNPG(cfg NativeCNPGAuthorities, fence *dborderowner.EffectFence, plan *NativePlan,
@@ -239,9 +193,10 @@ func openNativeCNPG(cfg NativeCNPGAuthorities, fence *dborderowner.EffectFence, 
 }
 
 func openNativeOpenBao(cfg NativeOpenBaoAuthorities, owner dborderowner.Config, registry *dborderowner.Store,
-	fence *dborderowner.EffectFence, verifiers dborderowner.EffectVerifiers,
+	fence *dborderowner.EffectFence, plan *NativePlan,
 ) (*dbordereffect.OpenBaoBindingReconciler, error) {
 	brokerCfg, audit := cfg.Broker, cfg.NativeIssuer.Audit
+	cfg.Enrollment.EnvironmentScoped = owner.EnvironmentScoped
 	if cfg.ConfirmAuditEnrollment == nil || brokerCfg.SignPermit == nil {
 		return nil, dborderowner.ErrInvalid
 	}
@@ -261,7 +216,7 @@ func openNativeOpenBao(cfg NativeOpenBaoAuthorities, owner dborderowner.Config, 
 	if err != nil {
 		return nil, err
 	}
-	brokerCfg.Fence, brokerCfg.ExpectedBinding, brokerCfg.CurrentPlan = fence, registry.ExpectedBinding, verifiers.CurrentPlan
+	brokerCfg.Fence, brokerCfg.ExpectedBinding, brokerCfg.CurrentPlan = fence, registry.ExpectedBinding, plan.CurrentPlan
 	brokerCfg.IssueCredential = nativeIssuer.IssueCredential
 	var broker *dbordereffect.OpenBaoBroker
 	signPermit := brokerCfg.SignPermit
@@ -320,6 +275,7 @@ func openNativeIssuer(cfg NativeOpenBaoAuthorities, registry *dborderowner.Store
 		return nil, err
 	}
 	issueCfg := cfg.NativeIssuer
+	issueCfg.EnvironmentScoped, issueCfg.Generation = readerCfg.EnvironmentScoped, readerCfg.Generation
 	issueCfg.VerifyEnrollment = func(ctx context.Context, query dbordereffect.OpenBaoBindingIssuanceQuery) (dbordereffect.OpenBaoBindingNativeEnrollment, error) {
 		readback, err := reader.ReadRolePolicyMount(ctx, query)
 		if err != nil {
@@ -333,14 +289,15 @@ func openNativeIssuer(cfg NativeOpenBaoAuthorities, registry *dborderowner.Store
 		if auditUntil.Before(until) {
 			until = auditUntil
 		}
-		return dbordereffect.OpenBaoBindingNativeEnrollment{Query: query, Role: readback.Lease.Role, Policy: readback.Lease.Policy, ValidUntil: until}, nil
+		return dbordereffect.OpenBaoBindingNativeEnrollment{Query: query, Role: readback.Lease.Role, Policy: readback.Lease.Policy,
+			ValidUntil: until, Enrollment: readback.Enrollment}, nil
 	}
 	native, err := dbordereffect.NewOpenBaoBindingNativeIssuer(issueCfg)
 	if err != nil {
 		return nil, err
 	}
 	return dbordereffect.NewOpenBaoBindingIssuer(dbordereffect.OpenBaoBindingIssuerConfig{Scope: issueCfg.Scope, Audit: issueCfg.Audit,
-		VaultPathPrefix: issueCfg.VaultPathPrefix, Identity: cfg.Broker.Identity,
+		VaultPathPrefix: issueCfg.VaultPathPrefix, Identity: cfg.Broker.Identity, EnvironmentScoped: issueCfg.EnvironmentScoped, Generation: issueCfg.Generation,
 		FingerprintKeyID: cfg.Broker.FingerprintKeyID, SigningKey: cfg.IssuanceSigningKey,
 		ExpectedBinding: registry.ExpectedBinding, Mint: native.Issue, Fence: fence})
 }
@@ -353,6 +310,7 @@ func openNativeBindingObserver(cfg NativeOpenBaoAuthorities, registry *dborderow
 		return result.Plan, err
 	}
 	current, observer := cfg.Current, cfg.Observer
+	current.EnvironmentScoped, observer.EnvironmentScoped = cfg.Enrollment.EnvironmentScoped, cfg.Enrollment.EnvironmentScoped
 	if current.Scope != cfg.Broker.Scope || current.VaultPathPrefix != cfg.Broker.VaultPathPrefix ||
 		current.Broker != cfg.Broker.Identity || current.FingerprintKeyID != cfg.Broker.FingerprintKeyID ||
 		current.FingerprintKey != cfg.Broker.FingerprintKey {

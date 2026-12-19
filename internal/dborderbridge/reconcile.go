@@ -8,7 +8,9 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"time"
 
+	"github.com/PRO-Robotech/iori/internal/databaseidentity"
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
@@ -18,11 +20,15 @@ import (
 // Registry persists independently verified evidence in the external owner.
 // Find and Accept return only WAL-confirmed order state.
 type Registry interface {
-	Find(context.Context, dborderowner.Key) (dborderowner.Order, error)
+	resourceRegistry
 	Accept(context.Context, dborderowner.Admission, []byte) (dborderowner.AcceptedOrder, error)
+	Publish(context.Context, dborderowner.Key, string, dborderowner.Resources, dborderowner.Binding, []byte) (dborderowner.Publication, error)
+}
+
+type resourceRegistry interface {
+	Find(context.Context, dborderowner.Key) (dborderowner.Order, error)
 	ExpectedBinding(dborderowner.Key) (dborderowner.Binding, error)
 	PinResources(context.Context, dborderowner.Key, string, dborderowner.Resources, []byte) (dborderowner.Resources, error)
-	Publish(context.Context, dborderowner.Key, string, dborderowner.Resources, dborderowner.Binding, []byte) (dborderowner.Publication, error)
 }
 
 // AdmissionAuthority issues a separately authorized durable order decision.
@@ -46,6 +52,7 @@ type BindingRequest struct {
 type PublicationReport struct {
 	Attestation dborderowner.PublicationAttestation
 	Proof       []byte
+	ValidUntil  time.Time
 }
 
 // EffectAuthority reconciles the exact accepted order under the provider's
@@ -69,6 +76,7 @@ type Config struct {
 	ClusterID               string
 	NamespaceUID            string
 	Vault                   vaultkv.Endpoint
+	EnvironmentScoped       bool
 	Targets                 TargetReader
 	Admission               AdmissionAuthority
 	Registry                Registry
@@ -86,7 +94,8 @@ type Coordinator struct {
 func NewAdmittedOrderCoordinator(config Config) (*Coordinator, error) {
 	if config.Admission == nil || config.Registry == nil || config.Effects == nil ||
 		!jwsv1.ValidID(config.ClusterID) || !jwsv1.ValidJTI(config.NamespaceUID) ||
-		config.Vault.AuthMode != vaultkv.AuthProtectedOAuth || config.Vault.Validate() != nil {
+		config.Vault.AuthMode != vaultkv.AuthProtectedOAuth || config.Vault.Validate() != nil ||
+		!publicationVaultMatches(config.Scope, config.Vault, config.EnvironmentScoped) {
 		return nil, dborderowner.ErrInvalid
 	}
 	target, err := config.bindTarget()
@@ -133,7 +142,7 @@ func (c *Coordinator) AdmitOrder(ctx context.Context, requestID string) (dborder
 }
 
 func (c *Coordinator) findOrAdmit(ctx context.Context, requestID string) (dborderowner.Order, error) {
-	source, err := c.readOrderSource(ctx, requestID)
+	source, err := c.target.readOrderSource(ctx, requestID)
 	if err != nil {
 		return dborderowner.Order{}, err
 	}
@@ -162,7 +171,7 @@ func (c *Coordinator) accept(ctx context.Context, source SourceOrder) (dborderow
 	if !source.MatchesAdmission(admission) || len(proof) == 0 {
 		return dborderowner.AcceptedOrder{}, dborderowner.ErrDenied
 	}
-	closing, err := c.readOrderSource(ctx, source.Key.RequestID)
+	closing, err := c.target.readOrderSource(ctx, source.Key.RequestID)
 	if err != nil {
 		return dborderowner.AcceptedOrder{}, err
 	}
@@ -194,43 +203,76 @@ func matchesAccepted(source SourceOrder, accepted dborderowner.AcceptedOrder) bo
 }
 
 func (c *Coordinator) reconcileAccepted(ctx context.Context, order dborderowner.Order) (Result, error) {
-	accepted := order.Accepted
-	binding, err := c.config.Registry.ExpectedBinding(accepted.Key)
-	if err != nil || ctx.Err() != nil {
-		return Result{}, safeError(err)
+	stage := resourceStage{
+		registry: c.config.Registry, reconcile: c.config.Effects.ReconcileResources,
+		clusterID: c.config.ClusterID, namespaceUID: c.config.NamespaceUID, vault: c.config.Vault, environmentScoped: c.config.EnvironmentScoped,
 	}
-	if !jwsv1.ValidID(binding.SourceID) || binding.LogicalVersion != "initial" || binding.Reference.Version != "1" ||
-		!binding.Reference.Valid() || !strings.HasPrefix(binding.Reference.Path, c.config.Vault.KVMount+"/data/") {
-		return Result{}, dborderowner.ErrConflict
+	prepared, err := stage.advance(ctx, order)
+	if err != nil {
+		return Result{}, err
 	}
-	if order.Resources != nil {
-		if !c.validResources(*order.Resources) || !workloaddelivery.ValidMaterialDigest(order.ResourceEvidenceDigest) {
-			return Result{}, dborderowner.ErrConflict
-		}
-	} else if order.Publication != nil || order.ResourceEvidenceDigest != "" {
-		return Result{}, dborderowner.ErrConflict
+	if prepared.publication != nil {
+		return Result{Stage: PublishedStage, Publication: prepared.publication}, nil
 	}
-	if order.Publication != nil {
-		return verifiedPublication(accepted, *order.Resources, binding, c.config.Vault, *order.Publication)
+	if prepared.resources == nil {
+		return Result{Stage: AcceptedStage}, nil
 	}
-	resources := order.Resources
-	if resources == nil {
-		resources, err = c.pinResources(ctx, accepted)
-		if err != nil {
-			return Result{}, err
-		}
-		if resources == nil {
-			return Result{Stage: AcceptedStage}, nil
-		}
-	}
-	return c.publishBinding(ctx, accepted, *resources, binding)
+	return c.publishBinding(ctx, order.Accepted, *prepared.resources, prepared.binding)
 }
 
-func (c *Coordinator) pinResources(ctx context.Context, accepted dborderowner.AcceptedOrder) (*dborderowner.Resources, error) {
+type resourceStage struct {
+	registry          resourceRegistry
+	reconcile         func(context.Context, dborderowner.AcceptedOrder) (*ResourceReport, error)
+	clusterID         string
+	namespaceUID      string
+	vault             vaultkv.Endpoint
+	environmentScoped bool
+}
+
+type preparedOrder struct {
+	binding     dborderowner.Binding
+	resources   *dborderowner.Resources
+	publication *dborderowner.Publication
+}
+
+func (s resourceStage) advance(ctx context.Context, order dborderowner.Order) (preparedOrder, error) {
+	binding, err := s.registry.ExpectedBinding(order.Accepted.Key)
+	if err != nil || ctx.Err() != nil {
+		return preparedOrder{}, safeError(err)
+	}
+	if !jwsv1.ValidID(binding.SourceID) || binding.LogicalVersion != "initial" || binding.Reference.Version != "1" ||
+		!binding.Reference.Valid() || !strings.HasPrefix(binding.Reference.Path, s.vault.KVMount+"/data/") {
+		return preparedOrder{}, dborderowner.ErrConflict
+	}
+	prepared := preparedOrder{binding: binding, resources: order.Resources}
+	if prepared.resources != nil {
+		if !s.validResources(*prepared.resources) || !workloaddelivery.ValidMaterialDigest(order.ResourceEvidenceDigest) {
+			return preparedOrder{}, dborderowner.ErrConflict
+		}
+	} else if order.Publication != nil || order.ResourceEvidenceDigest != "" {
+		return preparedOrder{}, dborderowner.ErrConflict
+	}
+	if order.Publication != nil {
+		verified, err := verifiedPublication(order.Accepted, *prepared.resources, binding, s.vault, s.environmentScoped, *order.Publication)
+		if err != nil {
+			return preparedOrder{}, err
+		}
+		prepared.publication = verified.Publication
+	}
+	if prepared.resources == nil {
+		prepared.resources, err = s.pin(ctx, order.Accepted)
+		if err != nil {
+			return preparedOrder{}, err
+		}
+	}
+	return prepared, nil
+}
+
+func (s resourceStage) pin(ctx context.Context, accepted dborderowner.AcceptedOrder) (*dborderowner.Resources, error) {
 	if ctx.Err() != nil {
 		return nil, dborderowner.ErrUnavailable
 	}
-	report, err := c.config.Effects.ReconcileResources(ctx, accepted)
+	report, err := s.reconcile(ctx, accepted)
 	if err != nil || ctx.Err() != nil {
 		return nil, safeError(err)
 	}
@@ -238,10 +280,10 @@ func (c *Coordinator) pinResources(ctx context.Context, accepted dborderowner.Ac
 		return nil, nil
 	}
 	fact := report.Attestation
-	if fact.Key != accepted.Key || fact.AttemptID != accepted.AttemptID || !c.validResources(fact.Resources) || len(report.Proof) == 0 {
+	if fact.Key != accepted.Key || fact.AttemptID != accepted.AttemptID || !s.validResources(fact.Resources) || len(report.Proof) == 0 {
 		return nil, dborderowner.ErrDenied
 	}
-	pinned, err := c.config.Registry.PinResources(ctx, accepted.Key, accepted.AttemptID, fact.Resources, report.Proof)
+	pinned, err := s.registry.PinResources(ctx, accepted.Key, accepted.AttemptID, fact.Resources, report.Proof)
 	if err != nil || ctx.Err() != nil {
 		return nil, safeError(err)
 	}
@@ -265,35 +307,61 @@ func (c *Coordinator) publishBinding(ctx context.Context, accepted dborderowner.
 	if report == nil {
 		return Result{Stage: ResourcesPinnedStage}, nil
 	}
+	pin := report.Attestation.Enrollment
 	want := dborderowner.PublicationAttestation{ResourceAttestation: dborderowner.ResourceAttestation{
 		Key: accepted.Key, AttemptID: accepted.AttemptID, Resources: resources,
-	}, Binding: binding, Vault: vault}
-	if report.Attestation != want || len(report.Proof) == 0 {
+	}, Binding: binding, Vault: vault, Enrollment: pin}
+	if report.Attestation != want || len(report.Proof) == 0 || !validPublicationEnrollment(accepted.Key.Scope, vault, c.config.EnvironmentScoped, pin) {
 		return Result{}, dborderowner.ErrDenied
+	}
+	if c.config.EnvironmentScoped {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, report.ValidUntil)
+		defer cancel()
+		if ctx.Err() != nil {
+			return Result{}, dborderowner.ErrUnavailable
+		}
 	}
 	published, err := c.config.Registry.Publish(ctx, accepted.Key, accepted.AttemptID, resources, binding, report.Proof)
 	if err != nil || ctx.Err() != nil {
 		return Result{}, safeError(err)
 	}
-	return verifiedPublication(accepted, resources, binding, vault, published)
+	if published.Enrollment != pin {
+		return Result{}, dborderowner.ErrConflict
+	}
+	return verifiedPublication(accepted, resources, binding, vault, c.config.EnvironmentScoped, published)
 }
 
-func (c *Coordinator) validResources(r dborderowner.Resources) bool {
-	return r.ClusterID == c.config.ClusterID && r.NamespaceUID == c.config.NamespaceUID &&
-		jwsv1.ValidJTI(r.DatabaseClusterUID) && jwsv1.ValidJTI(r.DatabaseUID) && jwsv1.ValidJTI(r.RuntimeRoleUID) &&
-		r.DatabaseClusterUID != r.DatabaseUID && r.DatabaseClusterUID != r.RuntimeRoleUID && r.DatabaseUID != r.RuntimeRoleUID
+func (s resourceStage) validResources(r dborderowner.Resources) bool {
+	return matchesScopedResources(s.clusterID, s.namespaceUID, r)
 }
 
 func verifiedPublication(order dborderowner.AcceptedOrder, resources dborderowner.Resources, binding dborderowner.Binding,
-	vault vaultkv.Endpoint, published dborderowner.Publication,
+	vault vaultkv.Endpoint, scoped bool, published dborderowner.Publication,
 ) (Result, error) {
 	if published.Key != order.Key || published.AttemptID != order.AttemptID || published.Resources != resources ||
 		published.Binding != binding || published.Vault != vault || published.SourceRevision != "1" || published.PublishedAt.IsZero() ||
 		published.PublishedAt.Before(order.AcceptedAt) || !workloaddelivery.ValidMaterialDigest(published.SourceDigest) ||
-		!workloaddelivery.ValidMaterialDigest(published.EvidenceDigest) {
+		!workloaddelivery.ValidMaterialDigest(published.EvidenceDigest) || !validPublicationEnrollment(order.Key.Scope, vault, scoped, published.Enrollment) {
 		return Result{}, dborderowner.ErrConflict
 	}
 	return Result{Stage: PublishedStage, Publication: &published}, nil
+}
+
+func validPublicationEnrollment(scope dborderowner.Scope, vault vaultkv.Endpoint, scoped bool, pin databaseidentity.OpenBaoEnrollment) bool {
+	if !scoped {
+		return pin == (databaseidentity.OpenBaoEnrollment{})
+	}
+	return pin.Valid() && publicationVaultMatches(scope, vault, true)
+}
+
+func publicationVaultMatches(scope dborderowner.Scope, vault vaultkv.Endpoint, scoped bool) bool {
+	if !scoped {
+		return true
+	}
+	a := scope.Address
+	namespace := databaseidentity.OpenBaoNamespace(scope.InstallationID, a.AccountID, a.ProjectID, a.ApplicationID, a.EnvironmentID)
+	return namespace != "" && vault.Namespace == namespace
 }
 
 func safeError(err error) error {

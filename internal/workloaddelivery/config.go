@@ -81,9 +81,10 @@ type Reference struct {
 
 type Binding struct {
 	Reference
-	Kind     string `json:"kind"`
-	Key      string `json:"key"`
-	FileName string `json:"fileName"`
+	Kind                  string `json:"kind"`
+	Key                   string `json:"key"`
+	FileName              string `json:"fileName"`
+	DatabaseBindingDigest string `json:"databaseBindingDigest,omitempty"`
 }
 
 // Config comes from a trusted, read-only delivery plan.
@@ -227,9 +228,9 @@ func ValidBinding(binding Binding) bool {
 	}
 	switch binding.Kind {
 	case "secret", "config":
-		return binding.Version == "1"
+		return binding.Version == "1" && binding.DatabaseBindingDigest == ""
 	case "database":
-		return true
+		return ValidMaterialDigest(binding.DatabaseBindingDigest)
 	default:
 		return false
 	}

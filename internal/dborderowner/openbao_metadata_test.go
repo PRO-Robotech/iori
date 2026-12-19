@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/PRO-Robotech/iori/internal/databaseidentity"
 	"github.com/PRO-Robotech/iori/internal/store"
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
 )
@@ -196,5 +197,63 @@ func TestOpenBaoDatabaseBindingObserverRejectsCrossScopeCredentialsAndRedirects(
 	mutate = func(*OpenBaoBindingCredential) {}
 	if _, err := observe(t.Context(), publication); !errors.Is(err, ErrUnavailable) || requests.Load() != 1 {
 		t.Fatal("observer followed a redirection or did not reach the native route")
+	}
+}
+
+func TestScopedOpenBaoDatabaseBindingObserverPinsTheExactNativeRead(t *testing.T) {
+	var requests atomic.Int32
+	var expected atomic.Pointer[OpenBaoBindingRead]
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		read := expected.Load()
+		if read == nil || r.Method != http.MethodGet || r.URL.Path != "/v1/"+read.Path || r.URL.RawQuery != "version=1" ||
+			r.Header.Get("X-Vault-Namespace") != read.Vault.Namespace || r.Header.Get("X-Vault-Token") != fixtureMetadataToken {
+			t.Error("scoped observer sent a request outside the exact physical version")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(nativeOpenBaoSubkeys("1", "", false, `{"ca":null,"dsn":null}`)))
+	}))
+	t.Cleanup(server.Close)
+	cfg, publication := openBaoBindingFixture(server)
+	cfg.EnvironmentScoped = true
+	pin := fixtureOpenBaoEnrollment()
+	credentialPin := pin
+	issuances := 0
+	cfg.Issue = func(_ context.Context, read OpenBaoBindingRead) (OpenBaoBindingCredential, error) {
+		issuances++
+		if read != *expected.Load() {
+			t.Fatal("issuer was asked for a different version or namespace")
+		}
+		return OpenBaoBindingCredential{Read: read, Token: fixtureMetadataToken, ExpiresAt: time.Now().Add(time.Second),
+			Enrollment: credentialPin}, nil
+	}
+	if _, err := NewOpenBaoDatabaseBindingObserver(cfg); !errors.Is(err, ErrInvalid) {
+		t.Fatal("scoped reader accepted the legacy namespace")
+	}
+	cfg.Vault.Namespace = cfg.Scope.openBaoNamespace()
+	publication.Vault = cfg.Vault
+	read := OpenBaoBindingRead{Scope: cfg.Scope, Vault: cfg.Vault,
+		Path: cfg.Vault.KVMount + "/subkeys/account/staging/" + publication.Binding.SourceID, Version: "1"}
+	expected.Store(&read)
+	observe, err := NewOpenBaoDatabaseBindingObserver(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := observe(t.Context(), publication); !errors.Is(err, ErrUnavailable) || issuances != 0 {
+		t.Fatal("missing WAL enrollment reached the credential issuer", err)
+	}
+	publication.Enrollment = pin
+	foreign := pin
+	foreign.MountAccessor = "kv_replacement"
+	for _, invalid := range []databaseidentity.OpenBaoEnrollment{{}, foreign} {
+		credentialPin = invalid
+		if _, err := observe(t.Context(), publication); !errors.Is(err, ErrUnavailable) || requests.Load() != 0 {
+			t.Fatal("unconfirmed OpenBao incarnation reached the native read", err)
+		}
+	}
+	credentialPin = pin
+	fact, err := observe(t.Context(), publication)
+	if err != nil || fact.Enrollment != pin || requests.Load() != 1 {
+		t.Fatalf("lost the witness for the exact native read: %+v, %v", fact, err)
 	}
 }

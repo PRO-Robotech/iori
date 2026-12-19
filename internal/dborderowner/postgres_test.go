@@ -91,7 +91,7 @@ func TestDatabaseOrderPostgres(t *testing.T) {
 	}
 	publish := func(key Key, attempt string, resources Resources, binding Binding) (Publication, error) {
 		observation := PublicationAttestation{
-			ResourceAttestation{key, attempt, resources}, binding, cfg.Vault,
+			ResourceAttestation: ResourceAttestation{key, attempt, resources}, Binding: binding, Vault: cfg.Vault,
 		}
 		return registry.publish(ctx, observation, fixtureProof("publication", observation), fixtureOrderWriteGuard())
 	}
@@ -182,7 +182,7 @@ func TestDatabaseOrderPostgres(t *testing.T) {
 	checkError(err, ErrConflict)
 	_, err = publish(key, accepted.AttemptID, wrongResources, binding)
 	checkError(err, ErrConflict)
-	_, err = registry.publish(ctx, PublicationAttestation{observation, binding, cfg.Vault},
+	_, err = registry.publish(ctx, PublicationAttestation{ResourceAttestation: observation, Binding: binding, Vault: cfg.Vault},
 		[]byte("caller claims database is ready"), fixtureOrderWriteGuard())
 	checkError(err, ErrDenied)
 	wrongBinding := binding
@@ -375,7 +375,7 @@ func verifyScopeIsolation(t *testing.T, registry *Store, foreignPool *pgxpool.Co
 	if err != nil {
 		t.Fatal(err)
 	}
-	publication := PublicationAttestation{resource, binding, cfg.Vault}
+	publication := PublicationAttestation{ResourceAttestation: resource, Binding: binding, Vault: cfg.Vault}
 	if _, err := other.publish(ctx, publication, fixtureProof("publication", publication), fixtureOrderWriteGuard()); err != nil {
 		t.Fatal(err)
 	}
@@ -489,10 +489,10 @@ func ownerFixture(t *testing.T, scope, otherScope Scope) (*pgxpool.Config, *pgxp
 	execute(cluster, `DO $$ BEGIN
 		PERFORM pg_advisory_xact_lock(20261211020000);
 		IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'iori_db_order_runtime') THEN
-			CREATE ROLE iori_db_order_runtime NOLOGIN;
+			CREATE ROLE iori_db_order_runtime NOLOGIN NOINHERIT;
 		END IF;
 		IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'iori_db_order_metadata') THEN
-			CREATE ROLE iori_db_order_metadata NOLOGIN;
+			CREATE ROLE iori_db_order_metadata NOLOGIN NOINHERIT;
 		END IF;
 	END $$`)
 	execute(cluster, `CREATE ROLE iori_database_order_fixture_login LOGIN IN ROLE iori_db_order_runtime`)

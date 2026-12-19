@@ -11,6 +11,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/PRO-Robotech/iori/internal/access"
+	"github.com/PRO-Robotech/iori/internal/databaseidentity"
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/referencemeta"
@@ -28,6 +29,11 @@ type DatabaseMetadataScopeResolver func(context.Context, dborderowner.Scope) (Da
 
 type DatabaseMetadataScope struct {
 	Registry dborderowner.Config
+	// The issuer pins both the logical primary and the child enrollment.
+	// Confirm is called after the last read and before returning any result.
+	Options    dborderowner.MetadataOptions
+	ValidUntil time.Time
+	Confirm    func(context.Context) error
 	// Database must use hostname-verified TLS with installed trust and a
 	// login enrolled in the exact Environment's read-only metadata role.
 	Database *pgxpool.Config
@@ -45,6 +51,8 @@ type databaseMetadataAuthorities struct {
 	workload    referencemeta.DatabaseWorkloadAuthority
 	offers      referencemeta.DatabaseOfferAuthority
 	close       func()
+	until       time.Time
+	confirm     func(context.Context) error
 }
 
 // Each dispatch gets a fresh scoped database session and provider profile.
@@ -53,21 +61,23 @@ type databaseMetadataAuthorities struct {
 const databaseMetadataConcurrentScopes = 16
 
 type databaseMetadataDispatch struct {
-	installation string
-	vault        vaultkv.Endpoint
-	slots        chan struct{}
-	resolve      DatabaseMetadataScopeResolver
-	open         func(context.Context, DatabaseMetadataScope) (databaseMetadataAuthorities, error)
+	installation      string
+	environmentScoped bool
+	primaryMount      string
+	vault             vaultkv.Endpoint
+	slots             chan struct{}
+	resolve           DatabaseMetadataScopeResolver
+	open              func(context.Context, DatabaseMetadataScope) (databaseMetadataAuthorities, error)
 }
 
-func (d *databaseMetadataDispatch) acquire(ctx context.Context, scope dborderowner.Scope) (_ databaseMetadataAuthorities, err error) {
+func (d *databaseMetadataDispatch) acquire(ctx context.Context, scope dborderowner.Scope) (_ context.Context, _ databaseMetadataAuthorities, err error) {
 	if ctx == nil || ctx.Err() != nil || scope.InstallationID != d.installation || !validDatabaseMetadataScope(scope) {
-		return databaseMetadataAuthorities{}, dborderowner.ErrUnavailable
+		return nil, databaseMetadataAuthorities{}, dborderowner.ErrUnavailable
 	}
 	select {
 	case d.slots <- struct{}{}:
 	default:
-		return databaseMetadataAuthorities{}, dborderowner.ErrUnavailable
+		return nil, databaseMetadataAuthorities{}, dborderowner.ErrUnavailable
 	}
 	var resolved DatabaseMetadataScope
 	var authorities databaseMetadataAuthorities
@@ -89,18 +99,66 @@ func (d *databaseMetadataDispatch) acquire(ctx context.Context, scope dborderown
 	resolved, err = d.resolve(ctx, scope)
 	switch {
 	case ctx.Err() != nil:
-		return databaseMetadataAuthorities{}, dborderowner.ErrUnavailable
+		return nil, databaseMetadataAuthorities{}, dborderowner.ErrUnavailable
 	case errors.Is(err, dborderowner.ErrNotFound):
-		return databaseMetadataAuthorities{}, dborderowner.ErrNotFound
-	case err != nil, resolved.Registry.Scope != scope, resolved.Registry.Vault != d.vault:
-		return databaseMetadataAuthorities{}, dborderowner.ErrUnavailable
+		return nil, databaseMetadataAuthorities{}, dborderowner.ErrNotFound
+	case err != nil, !d.matches(scope, resolved):
+		return nil, databaseMetadataAuthorities{}, dborderowner.ErrUnavailable
+	}
+	if d.environmentScoped {
+		bounded, cancel := context.WithDeadline(ctx, resolved.ValidUntil)
+		ctx = bounded
+		cleanup := release
+		release = func() {
+			cancel()
+			cleanup()
+		}
 	}
 	authorities, err = d.open(ctx, resolved)
 	if err != nil || ctx.Err() != nil {
-		return databaseMetadataAuthorities{}, dborderowner.ErrUnavailable
+		return nil, databaseMetadataAuthorities{}, dborderowner.ErrUnavailable
 	}
-	return databaseMetadataAuthorities{declaration: authorities.declaration, workload: authorities.workload,
-		offers: authorities.offers, close: release}, nil
+	return ctx, databaseMetadataAuthorities{declaration: authorities.declaration, workload: authorities.workload,
+		offers: authorities.offers, close: release, until: resolved.ValidUntil, confirm: resolved.Confirm}, nil
+}
+
+func (d *databaseMetadataDispatch) matches(scope dborderowner.Scope, resolved DatabaseMetadataScope) bool {
+	if resolved.Registry.Scope != scope || resolved.Registry.EnvironmentScoped != d.environmentScoped {
+		return false
+	}
+	if !d.environmentScoped {
+		return resolved.Registry.Vault == d.vault && resolved.Options == (dborderowner.MetadataOptions{}) &&
+			resolved.ValidUntil.IsZero() && resolved.Confirm == nil
+	}
+	a := scope.Address
+	physical := d.vault
+	physical.Namespace = databaseidentity.OpenBaoNamespace(scope.InstallationID, a.AccountID, a.ProjectID, a.ApplicationID, a.EnvironmentID)
+	primary := d.vault
+	primary.KVMount = d.primaryMount
+	return d.vault.Namespace == "" && physical.Namespace != "" && resolved.Registry.Vault == physical &&
+		primary.Validate() == nil && d.primaryMount != d.vault.KVMount &&
+		resolved.Options == (dborderowner.MetadataOptions{EnvironmentScoped: true, PrimaryVault: primary}) &&
+		resolved.Confirm != nil && time.Now().Before(resolved.ValidUntil)
+}
+
+func (a databaseMetadataAuthorities) confirmed(ctx context.Context) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	if a.confirm == nil {
+		return a.until.IsZero()
+	}
+	if !time.Now().Before(a.until) {
+		return false
+	}
+	return a.confirm(ctx) == nil && ctx.Err() == nil && time.Now().Before(a.until)
+}
+
+func (a databaseMetadataAuthorities) expiry(expiry time.Time) time.Time {
+	if !a.until.IsZero() && a.until.Before(expiry) {
+		return a.until
+	}
+	return expiry
 }
 
 func validDatabaseMetadataScope(s dborderowner.Scope) bool {
@@ -122,7 +180,7 @@ func (d *databaseMetadataDispatch) CheckDatabaseOffer(ctx context.Context, q ref
 	}
 	ctx, cancel := context.WithDeadline(ctx, q.Actor.ExpiresAt)
 	defer cancel()
-	a, err := d.acquire(ctx, dborderowner.Scope{InstallationID: q.InstallationID, Address: q.Address})
+	ctx, a, err := d.acquire(ctx, dborderowner.Scope{InstallationID: q.InstallationID, Address: q.Address})
 	switch {
 	case errors.Is(err, dborderowner.ErrNotFound):
 		return denied, nil
@@ -130,7 +188,15 @@ func (d *databaseMetadataDispatch) CheckDatabaseOffer(ctx context.Context, q ref
 		return denied, err
 	}
 	defer a.close()
-	return a.offers.CheckDatabaseOffer(ctx, q)
+	offer, err := a.offers.CheckDatabaseOffer(ctx, q)
+	if err != nil {
+		return denied, err
+	}
+	if !a.confirmed(ctx) {
+		return denied, dborderowner.ErrUnavailable
+	}
+	offer.ExpiresAt = a.expiry(offer.ExpiresAt)
+	return offer, nil
 }
 
 func (d *databaseMetadataDispatch) CheckDatabaseDeclarations(ctx context.Context, q referencemeta.DatabaseDeclarationCheck) ([]service.BindingResult, error) {
@@ -158,7 +224,7 @@ func (d *databaseMetadataDispatch) CheckDatabaseDeclarations(ctx context.Context
 	}
 	ctx, cancel := context.WithDeadline(ctx, q.Actor.ExpiresAt)
 	defer cancel()
-	a, err := d.acquire(ctx, dborderowner.Scope{InstallationID: q.InstallationID, Address: address})
+	ctx, a, err := d.acquire(ctx, dborderowner.Scope{InstallationID: q.InstallationID, Address: address})
 	switch {
 	case errors.Is(err, dborderowner.ErrNotFound):
 		return denied, nil
@@ -166,7 +232,14 @@ func (d *databaseMetadataDispatch) CheckDatabaseDeclarations(ctx context.Context
 		return nil, err
 	}
 	defer a.close()
-	return a.declaration.CheckDatabaseDeclarations(ctx, q)
+	results, err := a.declaration.CheckDatabaseDeclarations(ctx, q)
+	if err != nil {
+		return nil, err
+	}
+	if !a.confirmed(ctx) {
+		return nil, dborderowner.ErrUnavailable
+	}
+	return results, nil
 }
 
 func (d *databaseMetadataDispatch) ReadApprovedDatabaseBindings(ctx context.Context, request referencemeta.DatabaseWorkloadCheck) (referencemeta.DatabaseWorkloadObservation, error) {
@@ -184,7 +257,7 @@ func (d *databaseMetadataDispatch) ReadApprovedDatabaseBindings(ctx context.Cont
 	} else if (request.Peer.Role != referencemeta.DatabaseProvisionerRole && request.Peer.Role != referencemeta.DatabaseVerifierRole) || !s.Valid() {
 		return denied, nil
 	}
-	a, err := d.acquire(ctx, databaseMetadataWorkloadScope(s))
+	ctx, a, err := d.acquire(ctx, databaseMetadataWorkloadScope(s))
 	switch {
 	case errors.Is(err, dborderowner.ErrNotFound):
 		return denied, nil
@@ -192,7 +265,15 @@ func (d *databaseMetadataDispatch) ReadApprovedDatabaseBindings(ctx context.Cont
 		return referencemeta.DatabaseWorkloadObservation{}, err
 	}
 	defer a.close()
-	return a.workload.ReadApprovedDatabaseBindings(ctx, request)
+	observed, err := a.workload.ReadApprovedDatabaseBindings(ctx, request)
+	if err != nil {
+		return referencemeta.DatabaseWorkloadObservation{}, err
+	}
+	if !a.confirmed(ctx) {
+		return referencemeta.DatabaseWorkloadObservation{}, dborderowner.ErrUnavailable
+	}
+	observed.ExpiresAt = a.expiry(observed.ExpiresAt)
+	return observed, nil
 }
 
 func databaseMetadataWorkloadScope(s workloaddelivery.Scope) dborderowner.Scope {

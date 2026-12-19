@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/PRO-Robotech/iori/internal/databaseidentity"
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
@@ -31,6 +32,7 @@ type OpenBaoBindingNativeEnrollment struct {
 	Query        OpenBaoBindingIssuanceQuery
 	Role, Policy string
 	ValidUntil   time.Time
+	Enrollment   databaseidentity.OpenBaoEnrollment `json:",omitzero"`
 }
 
 // OpenBaoBindingNativeRequestCredential is the short-lived credential for
@@ -56,20 +58,22 @@ type OpenBaoBindingNativeCredentialSource func(context.Context, OpenBaoBindingNa
 // claim's literal KV data path and that the role, mount, and audit device match
 // the pinned source. It must derive its evidence independently of the claim.
 type OpenBaoBindingNativeIssuerConfig struct {
-	Scope            dborderowner.Scope
-	Audit            OpenBaoAuditSource
-	VaultPathPrefix  string
-	AuditDevicePath  string
-	AuditEpochHMAC   string
-	RootCAs          *x509.CertPool
-	ServerSPKISHA256 [sha256.Size]byte
-	Timeout          time.Duration
-	TokenTTL         time.Duration
-	ClockUncertainty time.Duration
-	VerifyEnrollment func(context.Context, OpenBaoBindingIssuanceQuery) (OpenBaoBindingNativeEnrollment, error)
-	CreateCredential OpenBaoBindingNativeCredentialSource
-	LookupCredential OpenBaoBindingNativeCredentialSource
-	AuditCredential  OpenBaoBindingNativeCredentialSource
+	Scope             dborderowner.Scope
+	Audit             OpenBaoAuditSource
+	VaultPathPrefix   string
+	EnvironmentScoped bool
+	Generation        string
+	AuditDevicePath   string
+	AuditEpochHMAC    string
+	RootCAs           *x509.CertPool
+	ServerSPKISHA256  [sha256.Size]byte
+	Timeout           time.Duration
+	TokenTTL          time.Duration
+	ClockUncertainty  time.Duration
+	VerifyEnrollment  func(context.Context, OpenBaoBindingIssuanceQuery) (OpenBaoBindingNativeEnrollment, error)
+	CreateCredential  OpenBaoBindingNativeCredentialSource
+	LookupCredential  OpenBaoBindingNativeCredentialSource
+	AuditCredential   OpenBaoBindingNativeCredentialSource
 }
 
 type OpenBaoBindingNativeIssuer struct {
@@ -106,6 +110,7 @@ func NewOpenBaoBindingNativeIssuer(cfg OpenBaoBindingNativeIssuerConfig) (*OpenB
 		!jwsv1.ValidID(cfg.Audit.DeviceID) || !jwsv1.ValidJTI(cfg.Audit.DeviceEpoch) ||
 		!jwsv1.ValidID(cfg.Audit.MountAccessor) || !jwsv1.ValidID(cfg.Audit.NamespaceID) ||
 		(vault.Namespace == "") != (cfg.Audit.NamespaceID == "root") ||
+		(cfg.EnvironmentScoped && !matchesOpenBaoEnrollment(cfg.Scope, cfg.Audit, true, openBaoScopedEnrollment(cfg.Audit, cfg.Generation))) ||
 		!openBaoNativeName.MatchString(cfg.AuditDevicePath) || !auditHMAC(cfg.AuditEpochHMAC) ||
 		cfg.RootCAs == nil || cfg.RootCAs.Equal(x509.NewCertPool()) || cfg.ServerSPKISHA256 == ([sha256.Size]byte{}) ||
 		cfg.Timeout <= 0 || cfg.TokenTTL < time.Second || cfg.TokenTTL > maxOpenBaoBindingTTL || cfg.TokenTTL%time.Second != 0 ||
@@ -150,6 +155,8 @@ func (i *OpenBaoBindingNativeIssuer) Issue(ctx context.Context, claim OpenBaoBin
 	query := OpenBaoBindingIssuanceQuery{Claim: claim, Source: i.config.Audit}
 	enrollment, err := i.config.VerifyEnrollment(ctx, query)
 	if err != nil || ctx.Err() != nil || enrollment.Query != query ||
+		!matchesOpenBaoEnrollment(i.config.Scope, query.Source, i.config.EnvironmentScoped, enrollment.Enrollment) ||
+		(i.config.EnvironmentScoped && enrollment.Enrollment.Generation != i.config.Generation) ||
 		!openBaoNativeName.MatchString(enrollment.Role) || !openBaoNativeName.MatchString(enrollment.Policy) ||
 		enrollment.Policy == "default" || enrollment.Policy == "root" || !time.Now().Before(enrollment.ValidUntil) {
 		return credential, issuance, bindingPortError(err)
@@ -202,7 +209,7 @@ func (i *OpenBaoBindingNativeIssuer) Issue(ctx context.Context, claim OpenBaoBin
 	}
 	return OpenBaoBindingCredential{Claim: claim, Token: token, ExpiresAt: expires},
 		OpenBaoBindingIssuance{Query: query, AccessorHash: accessorHash, CorrelationHash: correlationHash,
-			IssuedAt: issued.UTC().Truncate(time.Microsecond), ExpiresAt: expires}, nil
+			IssuedAt: issued.UTC().Truncate(time.Microsecond), ExpiresAt: expires, Enrollment: enrollment.Enrollment}, nil
 }
 
 func (i *OpenBaoBindingNativeIssuer) matchesClaim(claim OpenBaoBindingClaim) bool {

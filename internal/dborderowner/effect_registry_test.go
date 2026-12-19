@@ -11,11 +11,25 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
+
+	"github.com/PRO-Robotech/iori/internal/databaseidentity"
 )
 
 func TestDatabaseOrderEffectRegistryPostgres(t *testing.T) {
+	t.Run("legacy", func(t *testing.T) { checkDatabaseOrderEffectRegistry(t, false) })
+	t.Run("environment", func(t *testing.T) { checkDatabaseOrderEffectRegistry(t, true) })
+}
+
+func checkDatabaseOrderEffectRegistry(t *testing.T, scoped bool) {
+	t.Helper()
 	ctx := t.Context()
 	owner, peer, verifiers, wal, scope := effectFenceFixture(t)
+	var enrollment databaseidentity.OpenBaoEnrollment
+	if scoped {
+		owner.config.EnvironmentScoped = true
+		owner.config.Vault.Namespace = scope.openBaoNamespace()
+		enrollment = fixtureOpenBaoEnrollment()
+	}
 	order := acceptEffectOrder(t, owner, scope, "verified", 100)
 	owner.config.VerifyResources = func(_ context.Context, value ResourceAttestation, proof []byte) (ProofVerification, error) {
 		return fixtureProofVerification(bytes.Equal(proof, fixtureProof("resource", value)))
@@ -125,7 +139,7 @@ func TestDatabaseOrderEffectRegistryPostgres(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	publication := PublicationAttestation{ResourceAttestation: observation, Binding: binding, Vault: owner.config.Vault}
+	publication := PublicationAttestation{ResourceAttestation: observation, Binding: binding, Vault: owner.config.Vault, Enrollment: enrollment}
 	publish := func() (Publication, error) {
 		return registry.Publish(ctx, order.Key, order.AttemptID, resources, binding, fixtureProof("publication", publication))
 	}
@@ -141,7 +155,17 @@ func TestDatabaseOrderEffectRegistryPostgres(t *testing.T) {
 	record := func(value BindingIssuance) (BindingIssuance, error) {
 		return gate.RecordBindingIssuance(ctx, value, fixtureProof("issuance", value))
 	}
-	if _, err := record(effectTestIssuance(bindingPermit)); !errors.Is(err, ErrDenied) {
+	issuanceFor := func(permit EffectPermit) BindingIssuance {
+		issuance := effectTestIssuance(permit)
+		issuance.Enrollment = enrollment
+		return issuance
+	}
+	if scoped {
+		if _, err := record(effectTestIssuance(bindingPermit)); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("scoped issuer accepted missing enrollment: %v", err)
+		}
+	}
+	if _, err := record(issuanceFor(bindingPermit)); !errors.Is(err, ErrDenied) {
 		t.Fatalf("accepted evidence without a committed mint claim: %v", err)
 	}
 	mintClaim := func(permit EffectPermit) error {
@@ -191,7 +215,7 @@ func TestDatabaseOrderEffectRegistryPostgres(t *testing.T) {
 	if err := mintClaim(alternate); !errors.Is(err, ErrConflict) {
 		t.Fatalf("accepted a new request for an already claimed permit: %v", err)
 	}
-	issuance := effectTestIssuance(bindingPermit)
+	issuance := issuanceFor(bindingPermit)
 	mismatched := issuance
 	mismatched.PermitProofDigest = digest([]byte("different signed permit"))
 	if _, err := record(mismatched); !errors.Is(err, ErrDenied) {
@@ -264,7 +288,10 @@ func TestDatabaseOrderEffectRegistryPostgres(t *testing.T) {
 	if err := gate.ClaimBindingIssuePermit(ctx, otherBindingPermit, otherRequest, fixtureProof("permit", otherBindingPermit)); err != nil {
 		t.Fatalf("denied a fresh request before any dispatch: %v", err)
 	}
-	otherIssuance := effectTestIssuance(otherBindingPermit)
+	otherIssuance := issuanceFor(otherBindingPermit)
+	if scoped {
+		otherIssuance.Enrollment.MountAccessor = "kv_other_enrollment"
+	}
 	duplicateToken := otherIssuance
 	duplicateToken.AccessorHash = issuance.AccessorHash
 	if _, err := record(duplicateToken); !errors.Is(err, ErrConflict) {
@@ -279,6 +306,32 @@ func TestDatabaseOrderEffectRegistryPostgres(t *testing.T) {
 	}
 	if _, err := record(otherIssuance); !errors.Is(err, ErrConflict) {
 		t.Fatalf("released an issuance retry after binding dispatch: %v", err)
+	}
+	if scoped {
+		foreignPublication := publication
+		foreignPublication.Enrollment = otherIssuance.Enrollment
+		if _, err := registry.Publish(ctx, order.Key, order.AttemptID, resources, binding, fixtureProof("publication", foreignPublication)); !errors.Is(err, ErrDenied) {
+			t.Fatalf("published using a different issuance for the same order: %v", err)
+		}
+		published, err := publish()
+		if err != nil || published.Enrollment != enrollment {
+			t.Fatalf("scoped publication did not persist the dispatched issuance enrollment: %+v, %v", published, err)
+		}
+		read, err := owner.FindBinding(ctx, scope, binding.SourceID, binding.LogicalVersion)
+		if err != nil || read != published {
+			t.Fatalf("scoped publication lost its WAL-confirmed enrollment: %+v, %v", read, err)
+		}
+		modified := published
+		modified.Enrollment = otherIssuance.Enrollment
+		if got, err := modified.sourceDigest(); err != nil || got == published.SourceDigest {
+			t.Fatalf("source digest failed to commit to enrollment: %v", err)
+		}
+		modified = published
+		modified.Vault.Namespace += "/another"
+		if got, err := modified.sourceDigest(); err != nil || got == published.SourceDigest {
+			t.Fatalf("source digest failed to commit to the physical endpoint: %v", err)
+		}
+		return
 	}
 	closeOnVerify = true
 	if _, err := publish(); !errors.Is(err, ErrDenied) {

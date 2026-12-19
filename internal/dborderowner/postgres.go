@@ -30,6 +30,7 @@ type Config struct {
 	NamespaceUID      string
 	Vault             vaultkv.Endpoint
 	VaultPathPrefix   string
+	EnvironmentScoped bool
 	VerifyAdmission   VerifyAdmission
 	VerifyResources   VerifyResources
 	VerifyPublication VerifyPublication
@@ -49,6 +50,7 @@ func (c Config) validEnrollment() bool {
 	literal, _, _ := strings.Cut(mount, "/data/")
 	return c.Scope.valid() && jwsv1.ValidID(c.ClusterID) && jwsv1.ValidJTI(c.NamespaceUID) &&
 		c.Vault.AuthMode == vaultkv.AuthProtectedOAuth && c.Vault.Validate() == nil && err == nil && origin == c.Vault.Origin &&
+		(!c.EnvironmentScoped || c.Vault.Namespace == c.Scope.openBaoNamespace()) &&
 		first != "identity" && first != "cubbyhole" && literal == c.Vault.KVMount &&
 		strings.HasPrefix(c.VaultPathPrefix, mount) && len(c.VaultPathPrefix) > len(mount) &&
 		c.validReference(c.expectedBinding(Key{Scope: c.Scope, RequestID: "record"}).Reference)
@@ -271,6 +273,7 @@ func (s *Store) Accept(ctx context.Context, admission Admission, proof []byte) (
 type orderWriteGuard struct {
 	validUntil time.Time
 	check      func(context.Context, pgx.Tx, AcceptedOrder) error
+	enrollment databaseidentity.OpenBaoEnrollment
 }
 
 // pinResources records the reconciler's independently observed resource UIDs.
@@ -331,7 +334,9 @@ func (s *Store) publish(ctx context.Context, observation PublicationAttestation,
 	if err := s.authorize(key); err != nil {
 		return Publication{}, err
 	}
-	if !jwsv1.ValidJTI(attemptID) || !resources.valid() || binding != s.config.expectedBinding(key) || observation.Vault != s.config.Vault {
+	if !jwsv1.ValidJTI(attemptID) || !resources.valid() || binding != s.config.expectedBinding(key) || observation.Vault != s.config.Vault ||
+		observation.Enrollment != guard.enrollment ||
+		!validOpenBaoEnrollment(key.Scope, observation.Vault, s.config.EnvironmentScoped, observation.Enrollment) {
 		return Publication{}, ErrInvalid
 	}
 	ctx, cancel := context.WithDeadline(ctx, guard.validUntil)
@@ -364,10 +369,12 @@ func (s *Store) publish(ctx context.Context, observation PublicationAttestation,
 			return Publication{}, ErrConflict
 		}
 		const insert = `INSERT INTO iori_db_order.publications (` + scopeColumns + `, attempt_id, source_id, logical_version,
-			vault_origin, vault_namespace, vault_kv_mount, vault_path, kv_version, evidence_digest)
-			VALUES ($1,$2,$3,$4,$5,$6::text::uuid,$7,$8,$9,$10,$11,$12,$13::text::bigint,$14) ON CONFLICT DO NOTHING`
+			vault_origin, vault_namespace, vault_kv_mount, vault_path, kv_version, evidence_digest,
+			openbao_generation, openbao_namespace_id, openbao_mount_accessor)
+			VALUES ($1,$2,$3,$4,$5,$6::text::uuid,$7,$8,$9,$10,$11,$12,$13::text::bigint,$14,$15,$16,$17) ON CONFLICT DO NOTHING`
 		args := append(attemptArgs(*accepted), binding.SourceID, binding.LogicalVersion,
-			s.config.Vault.Origin, s.config.Vault.Namespace, s.config.Vault.KVMount, binding.Reference.Path, binding.Reference.Version, evidenceDigest)
+			s.config.Vault.Origin, s.config.Vault.Namespace, s.config.Vault.KVMount, binding.Reference.Path, binding.Reference.Version, evidenceDigest,
+			observation.Enrollment.Generation, observation.Enrollment.NamespaceID, observation.Enrollment.MountAccessor)
 		if _, err := tx.Exec(ctx, insert, args...); err != nil {
 			return Publication{}, err
 		}
@@ -375,7 +382,7 @@ func (s *Store) publish(ctx context.Context, observation PublicationAttestation,
 		if err != nil {
 			return Publication{}, err
 		}
-		if published == nil || published.Binding != binding {
+		if published == nil || published.Binding != binding || published.Enrollment != observation.Enrollment {
 			return Publication{}, ErrConflict
 		}
 		return *published, nil
@@ -514,19 +521,21 @@ func (s *Store) readResources(ctx context.Context, tx pgx.Tx, accepted AcceptedO
 }
 
 func (s *Store) readPublication(ctx context.Context, tx pgx.Tx, accepted AcceptedOrder, resources Resources) (*Publication, error) {
-	const query = `SELECT source_id, logical_version, vault_origin, vault_namespace, vault_kv_mount, vault_path, kv_version, evidence_digest, published_at
+	const query = `SELECT source_id, logical_version, vault_origin, vault_namespace, vault_kv_mount, vault_path, kv_version, evidence_digest, published_at,
+			openbao_generation, openbao_namespace_id, openbao_mount_accessor
 		FROM iori_db_order.publications WHERE ` + attemptPredicate
 	result := Publication{Key: accepted.Key, AttemptID: accepted.AttemptID, Resources: resources, SourceRevision: "1",
 		Vault: vaultkv.Endpoint{AuthMode: vaultkv.AuthProtectedOAuth}}
 	var kvVersion int64
 	err := tx.QueryRow(ctx, query, attemptArgs(accepted)...).Scan(&result.Binding.SourceID, &result.Binding.LogicalVersion,
 		&result.Vault.Origin, &result.Vault.Namespace, &result.Vault.KVMount, &result.Binding.Reference.Path, &kvVersion,
-		&result.EvidenceDigest, &result.PublishedAt)
+		&result.EvidenceDigest, &result.PublishedAt, &result.Enrollment.Generation, &result.Enrollment.NamespaceID, &result.Enrollment.MountAccessor)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
 	result.Binding.Reference.Version = strconv.FormatInt(kvVersion, 10)
 	if err != nil || result.Vault != s.config.Vault || result.Binding != s.config.expectedBinding(accepted.Key) ||
+		!validOpenBaoEnrollment(result.Key.Scope, result.Vault, s.config.EnvironmentScoped, result.Enrollment) ||
 		!workloaddelivery.ValidMaterialDigest(result.EvidenceDigest) || !validTime(result.PublishedAt) ||
 		result.PublishedAt.Before(accepted.AcceptedAt) {
 		return nil, ErrUnavailable

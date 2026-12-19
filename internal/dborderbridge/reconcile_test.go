@@ -16,6 +16,7 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/PRO-Robotech/iori/internal/databaseidentity"
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
 	"github.com/PRO-Robotech/iori/internal/dborderproof"
 	"github.com/PRO-Robotech/iori/internal/spec"
@@ -213,7 +214,7 @@ func TestNativeAdmissionRejectsUnapprovedOrStaleOrder(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			bridge, writer := newBridgeFixture(t)
-			source, err := bridge.readOrderSource(t.Context(), "primary")
+			source, err := bridge.target.readOrderSource(t.Context(), "primary")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -360,6 +361,58 @@ func TestDatabaseOrderRejectsForeignPhysicalReports(t *testing.T) {
 	}
 }
 
+func TestCoordinatorRequiresTheScopedPinFromSignedAndStoredPublication(t *testing.T) {
+	pin := databaseidentity.OpenBaoEnrollment{Generation: bridgeAttempt, NamespaceID: "native-namespace", MountAccessor: "kv_binding"}
+	replaced := pin
+	replaced.NamespaceID = "new-namespace"
+	for _, tc := range []struct {
+		name    string
+		live    databaseidentity.OpenBaoEnrollment
+		stored  databaseidentity.OpenBaoEnrollment
+		expired bool
+		want    error
+	}{
+		{name: "exact", live: pin, stored: pin},
+		{name: "missing signed pin", stored: pin, want: dborderowner.ErrDenied},
+		{name: "expired readback", live: pin, stored: pin, expired: true, want: dborderowner.ErrUnavailable},
+		{name: "replaced stored pin", live: pin, stored: replaced, want: dborderowner.ErrConflict},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bridge, f := newBridgeFixture(t)
+			cfg := bridge.config
+			cfg.EnvironmentScoped = true
+			if _, err := NewAdmittedOrderCoordinator(cfg); !errors.Is(err, dborderowner.ErrInvalid) {
+				t.Fatal("scoped coordinator accepted the legacy vault namespace")
+			}
+			a := cfg.Scope.Address
+			cfg.Vault.Namespace = databaseidentity.OpenBaoNamespace(cfg.Scope.InstallationID, a.AccountID, a.ProjectID, a.ApplicationID, a.EnvironmentID)
+			f.vault, f.storedEnrollment = cfg.Vault, tc.stored
+			f.alterBinding = func(report *PublicationReport) {
+				report.Attestation.Enrollment = tc.live
+				if !tc.expired {
+					report.ValidUntil = time.Now().Add(time.Second)
+				}
+			}
+			bridge, err := NewAdmittedOrderCoordinator(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			result := f.reconcile(t, bridge, tc.want)
+			if tc.want == nil {
+				if result.Stage != PublishedStage || result.Publication == nil || result.Publication.Enrollment != pin {
+					t.Fatal("scoped publication did not carry its confirmed pin")
+				}
+				f.alterBinding = func(*PublicationReport) { t.Fatal("historical read tried to sign a publication again") }
+				if replay := f.reconcile(t, bridge, nil); replay.Stage != PublishedStage || replay.Publication == nil || replay.Publication.Enrollment != pin {
+					t.Fatal("replaying the confirmed publication lost its pin")
+				}
+			} else if tc.want != dborderowner.ErrConflict && slices.Contains(f.calls, "publish") {
+				t.Fatal("publication without a valid readback reached the registry")
+			}
+		})
+	}
+}
+
 type bridgeFixture struct {
 	target               *ioriv1.ControllerTarget
 	targetErr            error
@@ -368,6 +421,8 @@ type bridgeFixture struct {
 	order                dborderowner.Order
 	binding              dborderowner.Binding
 	resources            dborderowner.Resources
+	vault                vaultkv.Endpoint
+	storedEnrollment     databaseidentity.OpenBaoEnrollment
 	calls                []string
 	pending              string
 	loseWrite            string
@@ -387,6 +442,7 @@ func newBridgeFixture(t *testing.T) (*Coordinator, *bridgeFixture) {
 	address := store.Address{AccountID: "account", ProjectID: "project", ApplicationID: "iap-00000000000000001", EnvironmentID: "ien-00000000000000001"}
 	f := &bridgeFixture{
 		controller: "installed-controller", scope: dborderowner.Scope{InstallationID: "installation", Address: address},
+		vault: vaultkv.Endpoint{Origin: "https://vault.example", KVMount: "database", AuthMode: vaultkv.AuthProtectedOAuth},
 		binding: dborderowner.Binding{SourceID: "db-primary", LogicalVersion: "initial", Reference: workloaddelivery.Reference{
 			Path: "database/data/account/staging/db-primary", Version: "1",
 		}},
@@ -410,7 +466,7 @@ func newBridgeFixture(t *testing.T) (*Coordinator, *bridgeFixture) {
 		Current: &ioriv1.SpecSnapshot{Revision: 3, Spec: normalized.Spec, NormalizationVersion: spec.Version4, SpecDigest: normalized.Digest},
 	}
 	bridge, err := NewAdmittedOrderCoordinator(Config{Scope: f.scope, ControllerID: f.controller, ClusterID: f.resources.ClusterID, NamespaceUID: bridgeNS,
-		Vault:   vaultkv.Endpoint{Origin: "https://vault.example", KVMount: "database", AuthMode: vaultkv.AuthProtectedOAuth},
+		Vault:   f.vault,
 		Targets: f, Registry: f, Admission: f, Effects: f,
 	})
 	if err != nil {
@@ -484,7 +540,7 @@ func (f *bridgeFixture) Publish(_ context.Context, key dborderowner.Key, attempt
 ) (dborderowner.Publication, error) {
 	f.calls = append(f.calls, "publish")
 	published := dborderowner.Publication{Key: key, AttemptID: attempt, Resources: resources, Binding: binding,
-		Vault:          vaultkv.Endpoint{Origin: "https://vault.example", KVMount: "database", AuthMode: vaultkv.AuthProtectedOAuth},
+		Vault: f.vault, Enrollment: f.storedEnrollment,
 		SourceRevision: "1", SourceDigest: bridgeDigest, EvidenceDigest: bridgeDigest, PublishedAt: time.Unix(2, 0)}
 	f.order.Publication = &published
 	if f.loseWrite == "publish" {

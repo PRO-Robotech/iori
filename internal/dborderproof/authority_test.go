@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/PRO-Robotech/iori/internal/databaseidentity"
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/spec"
@@ -90,6 +91,67 @@ func TestDatabaseOrderProofRolesAndNativeCorrelation(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestScopedPublicationProofSignsAndVerifiesEveryEnrollmentPin(t *testing.T) {
+	settings, _, _, _, publication := proofFacts()
+	legacy := settings
+	settings.EnvironmentScoped = true
+	settings.Vault.Namespace = settings.openBaoNamespace()
+	publication.Publication.Vault = settings.Vault
+	private, public := proofKeys()
+	checks := proofChecks()
+	signer, err := NewSigner(settings, PublicationRole, private[PublicationRole], checks)
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifier, err := NewVerifier(settings, public, checks)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := signer.SignPublication(t.Context(), publication); !errors.Is(err, dborderowner.ErrDenied) {
+		t.Fatal("scoped publication signed without an enrollment pin")
+	}
+	publication.Publication.Enrollment = databaseidentity.OpenBaoEnrollment{Generation: fixtureID(99), NamespaceID: "native-namespace", MountAccessor: "kv_binding"}
+	deadline := time.Now().Add(time.Second)
+	ctx, cancel := context.WithDeadline(t.Context(), deadline)
+	defer cancel()
+	proof, err := signer.SignPublication(ctx, publication)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if verified, err := verifier.VerifyEffectCorrelation(t.Context(), publication, proof); err != nil || verified.ValidUntil.IsZero() {
+		t.Fatalf("scoped correlation rejected: %v", err)
+	}
+	if verified, err := verifier.VerifyPublication(t.Context(), publication.Publication, proof); err != nil || !verified.ValidUntil.Equal(deadline) {
+		t.Fatalf("scoped projection rejected or not capped by the live proof: %v", err)
+	}
+	for _, alter := range []func(*databaseidentity.OpenBaoEnrollment){
+		func(p *databaseidentity.OpenBaoEnrollment) { p.Generation = fixtureID(98) },
+		func(p *databaseidentity.OpenBaoEnrollment) { p.NamespaceID = "replaced-namespace" },
+		func(p *databaseidentity.OpenBaoEnrollment) { p.MountAccessor = "kv_replaced" },
+	} {
+		changed := publication
+		alter(&changed.Publication.Enrollment)
+		if v, err := verifier.VerifyEffectCorrelation(t.Context(), changed, proof); err != nil || !v.ValidUntil.IsZero() {
+			t.Fatal("a changed pin verified in the signed correlation")
+		}
+		if v, err := verifier.VerifyPublication(t.Context(), changed.Publication, proof); err != nil || !v.ValidUntil.IsZero() {
+			t.Fatal("a changed pin verified in the signed projection")
+		}
+	}
+	settings.Vault.Namespace = "foreign"
+	if _, err := NewSigner(settings, PublicationRole, private[PublicationRole], checks); !errors.Is(err, dborderowner.ErrInvalid) {
+		t.Fatal("scoped signer accepted a foreign physical namespace")
+	}
+	legacySigner, err := NewSigner(legacy, PublicationRole, private[PublicationRole], checks)
+	if err != nil {
+		t.Fatal(err)
+	}
+	publication.Publication.Vault = legacy.Vault
+	if _, err := legacySigner.SignPublication(t.Context(), publication); !errors.Is(err, dborderowner.ErrDenied) {
+		t.Fatal("legacy signer accepted scoped evidence")
 	}
 }
 

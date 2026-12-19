@@ -44,6 +44,7 @@ func (c *Client) DispatchNativeWorkload(ctx context.Context, op workloadgrant.Re
 		return nil, vaultkv.ErrUnavailable
 	}
 	op.Keys = slices.Clone(op.Keys)
+	op.DatabaseBindingDigests = slices.Clone(op.DatabaseBindingDigests)
 	started := time.Now()
 	ctx, cancel := context.WithDeadline(ctx, started.Add(NativeWorkloadTimeout))
 	defer cancel()

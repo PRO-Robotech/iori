@@ -47,6 +47,8 @@ type OpenBaoBindingEnrollmentReaderConfig struct {
 	Enrollments      []OpenBaoBindingIssuerEnrollment
 	// ReadCredential returns a distinct, exact read credential for each
 	// requested route. It must have no issuing or policy-management privilege.
+	// For Environment-scoped fences, it serves sys/namespaces/<child> from the
+	// delegated iori-databases parent namespace.
 	ReadCredential func(context.Context, OpenBaoBindingIssuerEnrollment, string) (OpenBaoBindingEnrollmentCredential, error)
 }
 
@@ -145,7 +147,7 @@ func (r *OpenBaoBindingEnrollmentReader) ReadRolePolicy(ctx context.Context, ent
 	ctx, cancel := context.WithTimeout(ctx, r.timeout)
 	defer cancel()
 	rolePath := openBaoBindingRoleReadPath + entry.Role
-	roleCredential, ok := r.readCredential(ctx, entry, rolePath)
+	roleCredential, ok := r.readCredential(ctx, entry, rolePath, entry.Read.Vault)
 	if !ok {
 		return none, ErrUnavailable
 	}
@@ -155,7 +157,7 @@ func (r *OpenBaoBindingEnrollmentReader) ReadRolePolicy(ctx context.Context, ent
 		return none, ErrUnavailable
 	}
 	policyPath := openBaoBindingPolicyReadPath + entry.Policy
-	policyCredential, ok := r.readCredential(ctx, entry, policyPath)
+	policyCredential, ok := r.readCredential(ctx, entry, policyPath, entry.Read.Vault)
 	if !ok || policyCredential.Token == roleCredential.Token {
 		return none, ErrUnavailable
 	}
@@ -169,12 +171,14 @@ func (r *OpenBaoBindingEnrollmentReader) ReadRolePolicy(ctx context.Context, ent
 		PolicyExpiresAt: expiresAt, TokenExplicitMaxTTL: ttl}, nil
 }
 
-func (r *OpenBaoBindingEnrollmentReader) readCredential(ctx context.Context, entry OpenBaoBindingIssuerEnrollment, path string) (OpenBaoBindingEnrollmentCredential, bool) {
+func (r *OpenBaoBindingEnrollmentReader) readCredential(ctx context.Context, entry OpenBaoBindingIssuerEnrollment, path string,
+	vault vaultkv.Endpoint,
+) (OpenBaoBindingEnrollmentCredential, bool) {
 	if ctx.Err() != nil {
 		return OpenBaoBindingEnrollmentCredential{}, false
 	}
 	credential, err := r.credential(ctx, entry, path)
-	if err != nil || ctx.Err() != nil || credential.Vault != entry.Read.Vault || credential.Path != path ||
+	if err != nil || ctx.Err() != nil || credential.Vault != vault || credential.Path != path ||
 		!time.Now().Before(credential.ExpiresAt) || len(credential.Token) > 16<<10 || !openBaoMetadataToken.MatchString(credential.Token) {
 		return OpenBaoBindingEnrollmentCredential{}, false
 	}

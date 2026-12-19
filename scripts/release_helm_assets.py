@@ -212,6 +212,7 @@ KIND_BUILD_REGISTRY_SHA256 = {
     60: V59_BUILD_REGISTRY_SHA256,
     61: V61_BUILD_REGISTRY_SHA256,
     62: V61_BUILD_REGISTRY_SHA256,
+    63: V61_BUILD_REGISTRY_SHA256,
 }
 V58_HELM_ADDITIONS = (
     *(name for name in KIND_HOOK_CHARTS if "/acceptance/" in name),
@@ -262,6 +263,7 @@ KIND_INSTALL_PLAN_SHA256 = {
     60: "5dee57a9b37f0ac48b8ad7f06d28947a4c7e49cec7d84e763ba7b41407d0cb1c",
     61: V61_KIND_INSTALL_PLAN_SHA256,
     62: V61_KIND_INSTALL_PLAN_SHA256,
+    63: V61_KIND_INSTALL_PLAN_SHA256,
 }
 V60_PLATFORM = "deploy/platform"
 V60_INSTALLATIONS_SHA256 = "b89b299c70ab13e5eeb1fe24333dc0f7644c51141b3d1aa4592f73a634b803a7"
@@ -285,18 +287,27 @@ V61_PLATFORM_CHARTS = {
     "deploy/platform/helm/iori-zot-0.2.0.tgz": "afc04b9bd53b38b7a023a73d20e2abfbdf6ffd8341ef92736d0b322331ae937d",
     UNIFIED_IORI_CHART: "c763c9a4465ba04ca3fbbc663ed308c61f4d1289260e5fc7959aa0da155293b9",
 }
+V62_PLATFORM_CHARTS = {
+    **V61_PLATFORM_CHARTS,
+    UNIFIED_IORI_CHART: "c2f0a55c13ecb840c45b466c2ff87350d4f0e389745d31e97dcef7e8e309f69e",
+}
 PLATFORM_CHARTS_SHA256 = {
     60: V60_PLATFORM_CHARTS,
     61: V61_PLATFORM_CHARTS,
-    62: {
-        **V61_PLATFORM_CHARTS,
-        UNIFIED_IORI_CHART: "c2f0a55c13ecb840c45b466c2ff87350d4f0e389745d31e97dcef7e8e309f69e",
+    62: V62_PLATFORM_CHARTS,
+    63: {
+        **V62_PLATFORM_CHARTS,
+        UNIFIED_IORI_CHART: "e2dd17fc70039bb95f4ae049c0e8218fbd158b770159ce4ec6a9f17bcb32cf38",
     },
 }
 DATABASE_ORDER_SCOPE_SQL_SHA256 = {
     "scope_enrollment_grants.sql": "b9e0bb5f7c2b81a0d0f525016394b5ce2f84f33b90d86972cd331aa0036668dd",
     "scope_provider.sql": "4b783cbd4bab8b2db99fb7e04539ca0920532eea62c04321fc5c23debb1cc738",
     "scope_directory.sql": "c492c10c53112570383f5ce9030f7be8031830ed6ccf893d898f4f31623ac408",
+}
+V63_DATABASE_ORDER_WAL_SQL_SHA256 = {
+    "schema.sql": "245719cf7592ff50264b9bf341173d15d06be501625e74f1499ea14133355e7d",
+    "effects.sql": "6c6a71482732ed8bb0df5072ca080e3f384f678c42b221fcc9ba124fb2ef6427",
 }
 DATABASE_ORDER_SCOPE_PROVIDER_MIGRATION = "20261219010000_database_order_scope_provider.sql"
 DATABASE_ORDER_SCOPE_PROVIDER_MIGRATION_SHA256 = "32c76dda98539a5764febcd0afb7b5dbae0b1bb39252c2c11168d239a19d2405"
@@ -385,24 +396,35 @@ def kind_oci_manifest(site, role, pin):
     return digest, "sha256:" + hashlib.sha256(converted).hexdigest()
 
 
-def verify_database_order_chart(path):
-    """Check the canonical SQL used by the unified chart's database order bootstrap."""
+def verify_database_order_sql(root, version):
+    """Check the pinned SQL used by the unified chart and standalone installation."""
+    pins = DATABASE_ORDER_SCOPE_SQL_SHA256
+    description = "database order scope SQL"
+    if version >= 63:
+        pins = {**pins, **V63_DATABASE_ORDER_WAL_SQL_SHA256}
+        description = "database order bootstrap SQL"
+        for name, digest in V63_DATABASE_ORDER_WAL_SQL_SHA256.items():
+            source = root / "internal/dborderowner" / name
+            with source.open("rb") as file:
+                if hashlib.file_digest(file, "sha256").hexdigest() != digest:
+                    raise ValueError(f"unexpected database order WAL SQL source digest: internal/dborderowner/{name}")
+
     prefix = "iori/files/kind/sql/database-order/"
-    expected = {prefix + name: digest for name, digest in DATABASE_ORDER_SCOPE_SQL_SHA256.items()}
+    expected = {prefix + name: digest for name, digest in pins.items()}
     verified = set()
-    with tarfile.open(path, mode="r:gz") as archive:
+    with tarfile.open(root / UNIFIED_IORI_CHART, mode="r:gz") as archive:
         for member in archive:
             if member.name not in expected:
                 continue
             if member.name in verified or not member.isfile():
-                raise ValueError(f"invalid database order scope SQL member: {member.name}")
+                raise ValueError(f"invalid {description} member: {member.name}")
             with archive.extractfile(member) as file:
                 if hashlib.file_digest(file, "sha256").hexdigest() != expected[member.name]:
-                    raise ValueError(f"unexpected database order scope SQL digest: {member.name}")
+                    raise ValueError(f"unexpected {description} digest: {member.name}")
             verified.add(member.name)
     missing = expected.keys() - verified
     if missing:
-        raise ValueError(f"missing database order scope SQL members: {', '.join(sorted(missing))}")
+        raise ValueError(f"missing {description} members: {', '.join(sorted(missing))}")
 
 
 def verify_kind_kubeadm_image(site, role, source, image):

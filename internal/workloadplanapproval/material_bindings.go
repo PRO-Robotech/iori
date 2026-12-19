@@ -35,7 +35,7 @@ func (f *MaterialFactory) materialBindings(plan *effectreadback.WorkloadPlan) ([
 		binding, found := logical[entry.Slot]
 		file := workloaddelivery.Binding{
 			Reference: workloaddelivery.Reference{Path: entry.VaultDataPath, Version: strconv.FormatInt(int64(entry.VaultKVVersion), 10)},
-			Kind:      binding.Kind, Key: entry.Key, FileName: entry.FileName,
+			Kind:      binding.Kind, Key: entry.Key, FileName: entry.FileName, DatabaseBindingDigest: entry.DatabaseBindingDigest,
 		}
 		if !found || entry.EnvName != entry.Slot || file.FileName != "binding-"+strings.ToLower(entry.Slot)+".json" ||
 			!workloaddelivery.ValidBinding(file) {

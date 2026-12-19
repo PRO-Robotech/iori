@@ -60,6 +60,10 @@ func sign(ctx context.Context, signer *Signer, role Role, expected evidence, val
 		return nil, dborderowner.ErrUnavailable
 	}
 	expires := earlier(until, now.Add(maxValidity))
+	if role == PublicationRole && signer.settings.EnvironmentScoped {
+		deadline, _ := ctx.Deadline()
+		expires = earlier(expires, deadline)
+	}
 	if role == PermitRole {
 		if expires.Before(expected.permitExpires) {
 			return nil, dborderowner.ErrDenied

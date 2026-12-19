@@ -98,6 +98,35 @@ func TestApprovedDirectDeliveryPlanUsesCanonicalStorageAndReadback(t *testing.T)
 	}
 }
 
+func TestStoredDatabaseApprovalWithoutBindingDigestCannotAuthorizeLaunch(t *testing.T) {
+	query, target := workloadPlanTestQuery(t)
+	selection := WorkloadProfileQuery{InstallationID: "test-installation", Scope: query.Scope, Target: target,
+		ComponentID: query.ComponentID, ProfileID: query.ProfileID}
+	data := profileOwnerTestPlan(selection.ProfileID)
+	data.VaultAuthMount, data.VaultRole = "", ""
+	data.DirectDelivery = &DirectDeliveryPlan{
+		ConfigMap: "workload.delivery", MaterialDigest: testPlanDigest, SubjectTokenAudience: "urn:kaname:exchange",
+		FederationTokenAudience: "urn:kaname:federation",
+	}
+	data.Render[0].DatabaseBindingDigest = ""
+	raw, err := json.Marshal(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := time.Now().UTC()
+	record := ApprovedWorkloadPlan{Selection: selection, Data: raw, ApprovedAt: at, ReadAt: at}
+	stored, err := CanonicalStoredWorkloadPlan(record)
+	if err != nil || !bytes.Equal(stored, raw) {
+		t.Fatalf("lost older stored approval: %v", err)
+	}
+	if _, err := CanonicalApprovedWorkloadPlan(record); err == nil {
+		t.Fatal("accepted an approval without a pinned database binding")
+	}
+	if value := approvedPlanValue(record, selection); value != nil {
+		t.Fatal("served an approval without a pinned database binding")
+	}
+}
+
 func TestApprovedDirectDeliveryPlanWithExplicitlyEmptyBindingsAndRender(t *testing.T) {
 	query, target := workloadPlanTestQuery(t)
 	selection := WorkloadProfileQuery{InstallationID: "test-installation", Scope: query.Scope, Target: target,
@@ -156,6 +185,10 @@ func TestApprovedDirectDeliveryPlanRejectsMalformedOrMixedData(t *testing.T) {
 		{name: "null bindings and render", edit: func(data *workloadPlanData) { data.Bindings, data.Render = nil, nil }},
 		{name: "empty bindings with a render entry", edit: func(data *workloadPlanData) { data.Bindings = []bindingData{} }},
 		{name: "unpinned binding", edit: func(data *workloadPlanData) { data.Render[0].VaultKVVersion = 0 }},
+		{name: "empty database binding digest", replace: [2]string{`"databaseBindingDigest":"` + payloadTestImage + `"`, `"databaseBindingDigest":""`}},
+		{name: "null database binding digest", replace: [2]string{`"databaseBindingDigest":"` + payloadTestImage + `"`, `"databaseBindingDigest":null`}},
+		{name: "wrong case database binding digest", replace: [2]string{`"databaseBindingDigest"`, `"DatabaseBindingDigest"`}},
+		{name: "repeated database binding digest", replace: [2]string{`"databaseBindingDigest":`, `"databaseBindingDigest":"` + payloadTestImage + `","databaseBindingDigest":`}},
 		{name: "unexpected direct field", replace: [2]string{`"directDelivery":{`, `"directDelivery":{"other":true,`}},
 		{name: "repeated direct field", replace: [2]string{`"directDelivery":{`, `"directDelivery":{"configMap":"alternate.delivery",`}},
 	}

@@ -399,6 +399,15 @@ func TestRenderRejectsUnapprovedScopeAndInputs(t *testing.T) {
 		{"different approved database KV version", func(_ *Config, _ *ioriv1.ControllerTarget, plan *effectreadback.WorkloadPlan) {
 			plan.Render[0].VaultKVVersion++
 		}, "approved digest"},
+		{"database mapping digest changed with identical coordinates", func(_ *Config, _ *ioriv1.ControllerTarget, plan *effectreadback.WorkloadPlan) {
+			plan.Render[0].DatabaseBindingDigest = testDigest("a")
+		}, "approved digest"},
+		{"database mapping digest removed", func(_ *Config, _ *ioriv1.ControllerTarget, plan *effectreadback.WorkloadPlan) {
+			plan.Render[0].DatabaseBindingDigest = ""
+		}, "requires a pinned owner mapping"},
+		{"configured value claims a database mapping", func(_ *Config, _ *ioriv1.ControllerTarget, plan *effectreadback.WorkloadPlan) {
+			plan.Render[1].DatabaseBindingDigest = testDigest("9")
+		}, "omit the database binding digest"},
 		{"managed path has more than one KV version", func(_ *Config, _ *ioriv1.ControllerTarget, plan *effectreadback.WorkloadPlan) {
 			plan.Render[1].VaultKVVersion = 2
 		}, "must use KV version 1"},
@@ -453,13 +462,27 @@ func TestLaunchPlanDigestDistinguishesAdjacentLargeVaultVersions(t *testing.T) {
 }
 
 func TestDeliveryLaunchDigests(t *testing.T) {
-	_, _, legacy := renderFixture(t)
+	cfg, _, legacy := renderFixture(t)
 	_, _, direct := directRenderFixture(t)
-	if legacy.LaunchPlanDigest != "sha256:e2ecdce65f409042414a195c922db6acebd442d1019311dc851cd87a0f688fb5" {
-		t.Fatalf("existing approval digest changed: %s", legacy.LaunchPlanDigest)
+	if legacy.LaunchPlanDigest != "sha256:78b2e078a69976b610febd6da2ba91a4b893d0cc76cc04b45264771a1d1c334d" {
+		t.Fatalf("database approval digest changed: %s", legacy.LaunchPlanDigest)
 	}
-	if direct.LaunchPlanDigest != "sha256:698a11be652d5bc30045bdae9fbb3e5451432e1a9b9ed760c49fe6e4843e1591" {
-		t.Fatalf("direct delivery approval digest changed: %s", direct.LaunchPlanDigest)
+	if direct.LaunchPlanDigest != "sha256:fb80e308bb26dc5b504a378a4c5f2d756e3d1ea8e522e8392c4cd49f022b54bb" {
+		t.Fatalf("direct database approval digest changed: %s", direct.LaunchPlanDigest)
+	}
+	managed := []effectreadback.WorkloadRenderBinding{
+		legacy.Render[1],
+		effectreadback.NewWorkloadRenderBinding("TOKEN", "iori/data/secret/token/1", 1, "token", "token.json"),
+	}
+	image := cfg.ImageSource.(testImageSource).image
+	argv := []string{"/app", "literal $(MODE)", "$$", ""}
+	if got, err := LaunchPlanDigest(image, cfg.CarrierImage, managed, argv); err != nil ||
+		got != "sha256:bd19fbf20bb93f720a75f67a61dfbbaf0bc3f1262169864a49b86234b28db3b6" {
+		t.Fatalf("managed approval digest = %s, %v", got, err)
+	}
+	if got, err := DirectLaunchPlanDigest(image, cfg.CarrierImage, managed, argv); err != nil ||
+		got != "sha256:390ae998d9831deb8aa5d1ce494fb3cf16622d2bc673d72534ff71688671e3f7" {
+		t.Fatalf("direct managed approval digest = %s, %v", got, err)
 	}
 }
 
@@ -706,7 +729,7 @@ func renderFixture(t *testing.T) (Config, *ioriv1.ControllerTarget, *effectreadb
 			{Kind: "config", ID: "icf-0123456789abcdefg", Version: "2", Slot: "MODE"},
 		},
 		Render: []effectreadback.WorkloadRenderBinding{
-			{Slot: "DATABASE_URL", EnvName: "DATABASE_URL", Key: "url", FileName: "database.json", VaultDataPath: "iori/data/database/db-example/5", VaultKVVersion: 7},
+			{Slot: "DATABASE_URL", EnvName: "DATABASE_URL", Key: "url", FileName: "database.json", VaultDataPath: "iori/data/database/db-example/5", VaultKVVersion: 7, DatabaseBindingDigest: testDigest("9")},
 			{Slot: "MODE", EnvName: "MODE", Key: "mode", FileName: "mode.json", VaultDataPath: "iori/data/config/mode/2", VaultKVVersion: 1},
 		},
 	}

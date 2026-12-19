@@ -8,6 +8,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/PRO-Robotech/iori/internal/databaseidentity"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 )
 
@@ -64,20 +65,60 @@ func (r *EffectRegistry) ReadAppliedEffects(ctx context.Context, order EffectOrd
 	if err := r.fence.authorize(order); err != nil {
 		return [5]AppliedEffect{}, err
 	}
-	return r.readAppliedEffects(ctx, order.Key, order.AttemptID, order.DecisionID, includeBinding)
+	applied, err := r.readAppliedEffects(ctx, order.Key, order.AttemptID, order.DecisionID, includeBinding)
+	return applied.effects, err
 }
 
-func (r *EffectRegistry) readAppliedEffects(ctx context.Context, key Key, attemptID, decisionID string, includeBinding bool) ([5]AppliedEffect, error) {
-	return transact(ctx, r.fence.store, pgx.ReadOnly, func(tx pgx.Tx) ([5]AppliedEffect, error) {
+// ReadAppliedPublication returns the applied receipts and the dispatch's
+// original OpenBao enrollment in one WAL-confirmed snapshot. The signer must
+// compare the enrollment to its current native read before signing.
+func (r *EffectRegistry) ReadAppliedPublication(ctx context.Context, order EffectOrder) ([5]AppliedEffect, databaseidentity.OpenBaoEnrollment, error) {
+	if err := r.fence.authorize(order); err != nil {
+		return [5]AppliedEffect{}, databaseidentity.OpenBaoEnrollment{}, err
+	}
+	applied, err := r.readAppliedEffects(ctx, order.Key, order.AttemptID, order.DecisionID, true)
+	return applied.effects, applied.enrollment, err
+}
+
+type appliedEffectEvidence struct {
+	effects    [5]AppliedEffect
+	enrollment databaseidentity.OpenBaoEnrollment
+}
+
+func (r *EffectRegistry) readAppliedEffects(ctx context.Context, key Key, attemptID, decisionID string, includeBinding bool) (appliedEffectEvidence, error) {
+	s := r.fence.store
+	return transact(ctx, s, pgx.ReadOnly, func(tx pgx.Tx) (appliedEffectEvidence, error) {
 		accepted, err := matchingAdmission(ctx, tx, key, attemptID)
 		if err != nil {
-			return [5]AppliedEffect{}, err
+			return appliedEffectEvidence{}, err
 		}
 		if decisionID != "" && accepted.DecisionID != decisionID {
-			return [5]AppliedEffect{}, ErrDenied
+			return appliedEffectEvidence{}, ErrDenied
 		}
-		return appliedOrderEffects(ctx, tx, *accepted, includeBinding)
+		return s.appliedEffectEvidence(ctx, tx, *accepted, includeBinding)
 	})
+}
+
+func (s *Store) appliedEffectEvidence(ctx context.Context, tx pgx.Tx, order AcceptedOrder, includeBinding bool) (appliedEffectEvidence, error) {
+	effects, err := appliedOrderEffects(ctx, tx, order, includeBinding)
+	if err != nil {
+		return appliedEffectEvidence{}, err
+	}
+	result := appliedEffectEvidence{effects: effects}
+	if !includeBinding || !s.config.EnvironmentScoped {
+		return result, nil
+	}
+	binding := effects[len(effects)-1].Dispatch
+	frozen, err := readFrozenEffectPlan(ctx, tx, order)
+	if err != nil {
+		return appliedEffectEvidence{}, err
+	}
+	issuance, err := s.readBindingIssuance(ctx, tx, order, frozen, binding.RequestID)
+	if err != nil || !issuance.matches(binding.Permit, binding.ProofDigest) || !issuance.usableAt(binding.ConsumedAt) {
+		return appliedEffectEvidence{}, ErrUnavailable
+	}
+	result.enrollment = issuance.Enrollment
+	return result, nil
 }
 
 func (r *EffectRegistry) PinResources(ctx context.Context, key Key, attemptID string, resources Resources, proof []byte) (Resources, error) {
@@ -100,6 +141,7 @@ func (r *EffectRegistry) Publish(ctx context.Context, key Key, attemptID string,
 	if err != nil {
 		return Publication{}, err
 	}
+	publication.Enrollment = guard.enrollment
 	return r.fence.store.publish(ctx, publication, proof, guard)
 }
 
@@ -116,11 +158,12 @@ func (r *EffectRegistry) verifyApplied(ctx context.Context, fact NativeEffectAtt
 		return orderWriteGuard{}, ErrDenied
 	}
 	includeBinding := fact.Publication != (PublicationAttestation{})
-	effects, err := r.readAppliedEffects(ctx, key, attemptID, "", includeBinding)
+	applied, err := r.readAppliedEffects(ctx, key, attemptID, "", includeBinding)
 	if err != nil {
 		return orderWriteGuard{}, err
 	}
-	fact.Effects = effects
+	fact.Effects = applied.effects
+	fact.Publication.Enrollment = applied.enrollment
 	_, deadline, err := verifyMutationEvidence(ctx, proof, func(evidence []byte) (ProofVerification, error) {
 		return r.verify(ctx, fact, evidence)
 	})
@@ -133,23 +176,23 @@ func (r *EffectRegistry) verifyApplied(ctx context.Context, fact NativeEffectAtt
 		if err != nil {
 			return err
 		}
-		current, err := appliedOrderEffects(ctx, tx, locked, includeBinding)
+		current, err := registry.appliedEffectEvidence(ctx, tx, locked, includeBinding)
 		if err != nil {
 			return err
 		}
-		if current != effects {
+		if current != applied {
 			return ErrConflict
 		}
 		_, _, providerPlan, err := r.fence.currentEffectPlan(ctx, order)
 		if err != nil {
 			return err
 		}
-		if providerPlan != current[0].Dispatch.Permit.Intent.ProviderPlanDigest {
+		if providerPlan != current.effects[0].Dispatch.Permit.Intent.ProviderPlanDigest {
 			return ErrDenied
 		}
 		return nil
 	}
-	return orderWriteGuard{validUntil: deadline, check: check}, nil
+	return orderWriteGuard{validUntil: deadline, check: check, enrollment: applied.enrollment}, nil
 }
 
 func appliedOrderEffects(ctx context.Context, tx pgx.Tx, order AcceptedOrder, includeBinding bool) ([5]AppliedEffect, error) {

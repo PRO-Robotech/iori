@@ -38,8 +38,8 @@ func TestLoadDirectWorkloadProfileReadsLiveAuthorities(t *testing.T) {
 	plan, err := effectreadback.CanonicalApprovedWorkloadPlan(effectreadback.ApprovedWorkloadPlan{Selection: query, Data: json.RawMessage(fmt.Sprintf(`{
 		"profileId":"profile-a","clusterId":"cluster-a","namespaceUid":"namespace-a","serviceAccountUid":"sa-a","vaultAudience":"urn:vault:workload",
 		"aclDigest":%q,"launchPlanDigest":%q,"profileDigest":%q,"bindings":[{"kind":"database","id":"provider","version":"v1","slot":"DATABASE_URL"}],
-		"render":[{"slot":"DATABASE_URL","envName":"DATABASE_URL","vaultDataPath":"db/data/workload","vaultKvVersion":"17","key":"url","fileName":"db.json"}],
-		"directDelivery":{"configMap":"delivery-a","materialDigest":%q,"subjectTokenAudience":"urn:kaname:exchange"}}`, digest, digest, digest, digest))})
+		"render":[{"slot":"DATABASE_URL","envName":"DATABASE_URL","vaultDataPath":"db/data/workload","vaultKvVersion":"17","key":"url","fileName":"db.json","databaseBindingDigest":%q}],
+		"directDelivery":{"configMap":"delivery-a","materialDigest":%q,"subjectTokenAudience":"urn:kaname:exchange"}}`, digest, digest, digest, digest, digest))})
 	if err != nil {
 		t.Fatal(err)
 	}

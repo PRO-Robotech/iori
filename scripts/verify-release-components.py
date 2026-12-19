@@ -129,6 +129,7 @@ IMAGES = {
     60: (*V32_IMAGES, "iori-admin"),
     61: (*V32_IMAGES, "iori-admin"),
     62: (*V32_IMAGES, "iori-admin"),
+    63: (*V32_IMAGES, "iori-admin"),
 }
 V7_NATIVE_COMPONENTS = ("iori", "iori-admin", "iori-launch")
 V17_NATIVE_COMPONENTS = (*V7_NATIVE_COMPONENTS, "iori-runtime-guard")
@@ -175,6 +176,7 @@ NATIVE_COMPONENTS = {
     60: ("iori", "iori-launch", "iori-runtime-guard"),
     61: ("iori", "iori-launch", "iori-runtime-guard"),
     62: ("iori", "iori-launch", "iori-runtime-guard"),
+    63: ("iori", "iori-launch", "iori-runtime-guard"),
 }
 KANAME_CONTRACTS = {
     "kanameCatalog": "contracts/kaname-catalog.iam.yaml",
@@ -451,7 +453,7 @@ def verify_site_assets(root, assets, checksums, version):
                 "unexpected Kyverno registry helper values")
     require(isinstance(assets, dict) and set(assets) == expected, "unexpected release site asset inventory")
     if version >= 62:
-        HELM_INVENTORY["verify_database_order_chart"](root / HELM_INVENTORY["UNIFIED_IORI_CHART"])
+        HELM_INVENTORY["verify_database_order_sql"](root, version)
     if version >= 44:
         chart = HELM_INVENTORY["kaname_installation_for_version"](version)
         require(checksums.get(chart) == HELM_INVENTORY["KANAME_INSTALLATION_SHA256"][chart],

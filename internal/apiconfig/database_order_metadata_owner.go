@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/apiserver"
@@ -46,63 +47,97 @@ type DatabaseOrderMetadataRuntime struct {
 // single-scope reader must pass readiness before the listener binds; a dynamic
 // reader validates its enrollment and live WAL on the selected scope.
 func RunDatabaseOrderMetadataOwner(ctx context.Context, config DatabaseOrderMetadataRuntime) error {
+	deadline := time.Now().Add(config.startupBudget())
+	server, release, err := openDatabaseOrderMetadataOwner(ctx, config)
+	if err != nil {
+		return err
+	}
+	defer release()
+	startup, cancel := context.WithDeadline(ctx, deadline)
+	listener, err := (&net.ListenConfig{}).Listen(startup, "tcp", server.Addr)
+	cancel()
+	if err != nil {
+		return errors.New("could not bind the database order metadata listener")
+	}
+	return apiserver.ServeBoundOwner(ctx, listener, server, "database order metadata")
+}
+
+func (config DatabaseOrderMetadataRuntime) startupBudget() time.Duration {
+	if config.StartupTimeout == 0 {
+		return 8 * time.Second
+	}
+	return config.StartupTimeout
+}
+
+// The shared proxy opens all of its listeners before exposing any of them.
+func openDatabaseOrderMetadataOwner(ctx context.Context, config DatabaseOrderMetadataRuntime) (_ *http.Server, _ func(), err error) {
 	registry := config.Registry
 	if ctx == nil || config.WAL == nil || config.Timeout < 0 || config.StartupTimeout < 0 ||
 		!config.validGrantProfile() || !readOnlyDatabaseMetadataRegistry(registry) {
-		return errors.New("database order metadata requires read-only registry and grant profiles")
+		return nil, nil, errors.New("database order metadata requires read-only registry and grant profiles")
 	}
-	timeout, startupTimeout := config.Timeout, config.StartupTimeout
+	timeout := config.Timeout
 	if timeout == 0 {
 		timeout = 3 * time.Second
-	}
-	if startupTimeout == 0 {
-		startupTimeout = 8 * time.Second
 	}
 
 	peers := slices.Clone(config.Peers)
 	server, err := databaseOrderMetadataListener(config.Listen, peers, timeout)
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
 	server.BaseContext = func(net.Listener) context.Context { return ctx }
 
 	roots, err := LoadRoots(config.OpenBaoCAFile)
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
 	readers := databaseMetadataReaders{roots: roots, wal: config.WAL, timeout: timeout,
 		declaration: config.Declaration, workload: config.Workload}
+	var closeReader func()
+	release := sync.OnceFunc(func() {
+		if closeReader != nil {
+			closeReader()
+		}
+		if readers.clients != nil {
+			_ = readers.clients.close()
+		}
+	})
+	defer func() {
+		if err != nil {
+			release()
+		}
+	}()
 	if config.Registered != nil {
 		readers.registered = *config.Registered
 		readers.registered.Workloads = slices.Clone(config.Registered.Workloads)
 		readers.clients, err = readers.registered.open(server.TLSConfig, peers, timeout)
 		if err != nil {
-			return err
+			return nil, nil, err
 		}
-		defer readers.clients.close()
 	}
 
-	startup, cancel := context.WithTimeout(ctx, startupTimeout)
+	startup, cancel := context.WithTimeout(ctx, config.startupBudget())
 	defer cancel()
 	routes := referencemeta.DatabaseOwnerConfig{
-		InstallationID: registry.Scope.InstallationID, Peers: peers, Timeout: timeout,
+		InstallationID: registry.Scope.InstallationID, Peers: peers, Timeout: timeout, EnvironmentScoped: registry.EnvironmentScoped,
 	}
 	if config.ResolveScope != nil {
-		dispatch := &databaseMetadataDispatch{installation: routes.InstallationID, vault: registry.Vault,
+		dispatch := &databaseMetadataDispatch{installation: routes.InstallationID, vault: registry.Vault, environmentScoped: registry.EnvironmentScoped, primaryMount: config.PrimaryKVMount,
 			slots: make(chan struct{}, databaseMetadataConcurrentScopes), resolve: config.ResolveScope, open: readers.openDynamic}
 		routes.Declaration, routes.Workload, routes.Offers = dispatch, dispatch, dispatch
 	} else {
 		database, err := config.Database.Load()
 		if err != nil {
-			return err
+			return nil, nil, err
 		}
 		a, err := readers.open(startup, DatabaseMetadataScope{
 			Registry: registry, Database: database, Probe: readers.registered.Probe, Issue: config.Issue,
 		}, true)
 		if err != nil {
-			return err
+			return nil, nil, err
 		}
-		defer a.close()
+		closeReader = a.close
 		routes.Declaration, routes.Workload, routes.Offers = a.declaration, a.workload, a.offers
 	}
 	if routes.Workload != nil {
@@ -112,14 +147,9 @@ func RunDatabaseOrderMetadataOwner(ctx context.Context, config DatabaseOrderMeta
 	}
 	server.Handler, err = databaseOrderMetadataRoutes(routes)
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
-	listener, err := (&net.ListenConfig{}).Listen(startup, "tcp", server.Addr)
-	if err != nil {
-		return errors.New("could not bind the database order metadata listener")
-	}
-	cancel()
-	return apiserver.ServeBoundOwner(ctx, listener, server, "database order metadata")
+	return server, release, nil
 }
 
 func databaseOrderMetadataListener(listen ControllerListener, peers []referencemeta.DatabaseOwnerPeer, timeout time.Duration) (*http.Server, error) {

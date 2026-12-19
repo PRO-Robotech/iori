@@ -18,6 +18,7 @@ import (
 	"github.com/gowebpki/jcs"
 
 	"github.com/PRO-Robotech/iori/internal/access"
+	"github.com/PRO-Robotech/iori/internal/databaseidentity"
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
@@ -46,6 +47,9 @@ type DatabaseWorkloadConfig struct {
 	Vault          vaultkv.Endpoint
 	Mounts         []string
 	Owner          ownerhttp.Config
+	// EnvironmentScoped requires the installed Environment's derived OpenBao
+	// namespace and enrollment. Vault still pins the primary workload endpoint.
+	EnvironmentScoped bool
 }
 
 // DatabaseWorkloadSelector identifies a logical database binding from the
@@ -83,6 +87,7 @@ type DatabaseWorkloadBinding struct {
 	Reference      workloaddelivery.Reference
 	SourceRevision string
 	SourceDigest   string
+	Enrollment     databaseidentity.OpenBaoEnrollment
 }
 
 // DatabaseWorkloadClient obtains authoritative runtime metadata over a separate
@@ -93,11 +98,12 @@ type DatabaseWorkloadBinding struct {
 // echoes version and requestId, binds the SHA-256 digest of the exact request,
 // and includes UTC measuredAt, readAt, expiresAt and one result per selector.
 type DatabaseWorkloadClient struct {
-	installation string
-	vault        vaultkv.Endpoint
-	mounts       []string
-	owner        *ownerhttp.Client
-	timeout      time.Duration
+	installation      string
+	vault             vaultkv.Endpoint
+	mounts            []string
+	owner             *ownerhttp.Client
+	timeout           time.Duration
+	environmentScoped bool
 }
 
 func NewDatabaseWorkloadClient(cfg DatabaseWorkloadConfig) (*DatabaseWorkloadClient, error) {
@@ -123,38 +129,46 @@ func NewDatabaseWorkloadClient(cfg DatabaseWorkloadConfig) (*DatabaseWorkloadCli
 		return nil, errInvalidConfig
 	}
 	return &DatabaseWorkloadClient{installation: cfg.InstallationID, vault: cfg.Vault, mounts: slices.Clone(cfg.Mounts),
-		owner: owner, timeout: cfg.Owner.Timeout}, nil
+		owner: owner, timeout: cfg.Owner.Timeout, environmentScoped: cfg.EnvironmentScoped}, nil
 }
 
 // ReadWorkloadBindings returns a complete set in selector order. A complete,
 // fresh, authoritative denial returns nil with no error. An unverified
 // response returns an error with no facts.
 func (c *DatabaseWorkloadClient) ReadWorkloadBindings(ctx context.Context, query DatabaseWorkloadQuery) ([]DatabaseWorkloadBinding, error) {
+	bindings, _, err := c.ReadWorkloadBindingsWithExpiry(ctx, query)
+	return bindings, err
+}
+
+// ReadWorkloadBindingsWithExpiry also returns the owner's deadline for using
+// the observation, including a definitive denial. An error has a zero deadline.
+// The deadline is separate from the durable binding witness.
+func (c *DatabaseWorkloadClient) ReadWorkloadBindingsWithExpiry(ctx context.Context, query DatabaseWorkloadQuery) ([]DatabaseWorkloadBinding, time.Time, error) {
 	if c == nil || c.owner == nil || ctx == nil || ctx.Err() != nil || !c.acceptsWorkloadBindings(query) {
-		return nil, access.ErrUnavailable
+		return nil, time.Time{}, access.ErrUnavailable
 	}
 	ctx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
 	id, err := uuid.NewRandom()
 	if err != nil {
-		return nil, access.ErrUnavailable
+		return nil, time.Time{}, access.ErrUnavailable
 	}
 	request := databaseWorkloadRequest{Version: databaseWorkloadVersion, RequestID: id.String(), Query: query}
 	body, err := encodeDatabaseWorkload(request)
 	if err != nil || ctx.Err() != nil {
-		return nil, access.ErrUnavailable
+		return nil, time.Time{}, access.ErrUnavailable
 	}
 	started := time.Now()
 	raw, err := c.owner.Post(ctx, body)
 	if err != nil || ctx.Err() != nil {
-		return nil, access.ErrUnavailable
+		return nil, time.Time{}, access.ErrUnavailable
 	}
 	defer clear(raw)
-	result, err := c.decodeWorkloadBindings(raw, request, databaseWorkloadDigest(body), started)
-	if ctx.Err() != nil {
-		return nil, access.ErrUnavailable
+	result, expiresAt, err := c.decodeWorkloadBindings(raw, request, databaseWorkloadDigest(body), started)
+	if ctx.Err() != nil || (err == nil && !time.Now().Before(expiresAt)) {
+		return nil, time.Time{}, access.ErrUnavailable
 	}
-	return result, err
+	return result, expiresAt, err
 }
 
 func (c *DatabaseWorkloadClient) acceptsWorkloadBindings(query DatabaseWorkloadQuery) bool {
@@ -173,7 +187,7 @@ func acceptsDatabaseWorkloadBindings(query DatabaseWorkloadQuery, installation, 
 	}
 	seen := make(map[string]struct{}, len(query.Selectors))
 	for _, selector := range query.Selectors {
-		if !envName.MatchString(selector.Slot) || !opaqueID.MatchString(selector.SourceID) || !opaqueID.MatchString(selector.Version) || !vaultinput.ValidKey(selector.Key) {
+		if !validDatabaseWorkloadSelector(selector) {
 			return false
 		}
 		if _, exists := seen[selector.Slot]; exists {
@@ -182,6 +196,11 @@ func acceptsDatabaseWorkloadBindings(query DatabaseWorkloadQuery, installation, 
 		seen[selector.Slot] = struct{}{}
 	}
 	return true
+}
+
+func validDatabaseWorkloadSelector(selector DatabaseWorkloadSelector) bool {
+	return envName.MatchString(selector.Slot) && opaqueID.MatchString(selector.SourceID) &&
+		opaqueID.MatchString(selector.Version) && vaultinput.ValidKey(selector.Key)
 }
 
 type databaseWorkloadRequest struct {
@@ -207,10 +226,11 @@ type databaseWorkloadItem struct {
 }
 
 type databaseWorkloadBinding struct {
-	Vault          databaseWorkloadVault      `json:"vault"`
-	Reference      workloaddelivery.Reference `json:"reference"`
-	SourceRevision string                     `json:"sourceRevision"`
-	SourceDigest   string                     `json:"sourceDigest"`
+	Vault          databaseWorkloadVault               `json:"vault"`
+	Reference      workloaddelivery.Reference          `json:"reference"`
+	SourceRevision string                              `json:"sourceRevision"`
+	SourceDigest   string                              `json:"sourceDigest"`
+	Enrollment     *databaseidentity.OpenBaoEnrollment `json:"enrollment,omitempty"`
 }
 
 type databaseWorkloadVault struct {
@@ -235,18 +255,18 @@ func databaseWorkloadDigest(raw []byte) string {
 
 func (c *DatabaseWorkloadClient) decodeWorkloadBindings(raw []byte, request databaseWorkloadRequest, digest string,
 	started time.Time,
-) ([]DatabaseWorkloadBinding, error) {
+) ([]DatabaseWorkloadBinding, time.Time, error) {
 	var reply databaseWorkloadResponse
 	if len(raw) > databaseWorkloadResponseMax || !jwsv1.DecodeCanonical(raw, &reply) || reply.Version != request.Version ||
 		reply.RequestID != request.RequestID || reply.RequestDigest != digest ||
 		len(reply.Items) != len(request.Query.Selectors) {
-		return nil, access.ErrUnavailable
+		return nil, time.Time{}, access.ErrUnavailable
 	}
-	bindings, err := c.matchWorkloadBindings(request.Query.Selectors, reply.Items)
+	bindings, err := c.matchWorkloadBindings(request.Query, reply.Items)
 	if err != nil || !reply.fresh(started, time.Now()) {
-		return nil, access.ErrUnavailable
+		return nil, time.Time{}, access.ErrUnavailable
 	}
-	return bindings, nil
+	return bindings, reply.ExpiresAt, nil
 }
 
 func (reply databaseWorkloadResponse) fresh(started, completed time.Time) bool {
@@ -256,7 +276,8 @@ func (reply databaseWorkloadResponse) fresh(started, completed time.Time) bool {
 		reply.ReadAt.Before(reply.ExpiresAt) && !reply.ExpiresAt.After(reply.MeasuredAt.Add(databaseWorkloadTTL)) && completed.Before(reply.ExpiresAt)
 }
 
-func (c *DatabaseWorkloadClient) matchWorkloadBindings(selectors []DatabaseWorkloadSelector, items []databaseWorkloadItem) ([]DatabaseWorkloadBinding, error) {
+func (c *DatabaseWorkloadClient) matchWorkloadBindings(query DatabaseWorkloadQuery, items []databaseWorkloadItem) ([]DatabaseWorkloadBinding, error) {
+	selectors := query.Selectors
 	positions := make(map[DatabaseWorkloadSelector]int, len(selectors))
 	for i, selector := range selectors {
 		positions[selector] = i
@@ -277,9 +298,15 @@ func (c *DatabaseWorkloadClient) matchWorkloadBindings(selectors []DatabaseWorkl
 			return nil, access.ErrUnavailable
 		}
 		binding := item.Binding
+		if (binding.Enrollment != nil) != c.environmentScoped {
+			return nil, access.ErrUnavailable
+		}
 		fact := DatabaseWorkloadBinding{Selector: item.Selector, Vault: vaultkv.Endpoint(binding.Vault), Reference: binding.Reference,
 			SourceRevision: binding.SourceRevision, SourceDigest: binding.SourceDigest}
-		if !fact.ValidFor(c.vault, c.mounts) {
+		if binding.Enrollment != nil {
+			fact.Enrollment = *binding.Enrollment
+		}
+		if !fact.validForWorkload(c.vault, c.mounts, query.Scope, c.environmentScoped) {
 			return nil, access.ErrUnavailable
 		}
 		bindings[position] = fact
@@ -290,13 +317,41 @@ func (c *DatabaseWorkloadClient) matchWorkloadBindings(selectors []DatabaseWorkl
 	return bindings, nil
 }
 
-// ValidFor checks the exact owner endpoint, physical version and source witness.
+// ValidFor checks a binding in the primary workload namespace.
 func (binding DatabaseWorkloadBinding) ValidFor(expected vaultkv.Endpoint, mounts []string) bool {
+	return binding.Enrollment == (databaseidentity.OpenBaoEnrollment{}) && binding.validForEndpoint(expected, mounts)
+}
+
+// ValidForScope checks an Environment-scoped binding against the installed
+// primary workload endpoint and a specific sealed or preparation scope.
+func (binding DatabaseWorkloadBinding) ValidForScope(expected vaultkv.Endpoint, mounts []string, scope workloaddelivery.Scope) bool {
+	if expected.AuthMode != vaultkv.AuthProtectedOAuth || expected.Validate() != nil || binding.Vault.Validate() != nil ||
+		scope.VaultNamespace != expected.Namespace || (!scope.Valid() && !scope.ValidForPreparation()) ||
+		!binding.Enrollment.Valid() || !validDatabaseWorkloadSelector(binding.Selector) {
+		return false
+	}
+	namespace := databaseidentity.OpenBaoNamespace(scope.InstallationID, scope.AccountID, scope.ProjectID, scope.ApplicationID, scope.EnvironmentID)
+	if namespace == "" || namespace == expected.Namespace {
+		return false
+	}
+	expected.Namespace = namespace
+	return binding.validForEndpoint(expected, mounts)
+}
+
+func (binding DatabaseWorkloadBinding) validForWorkload(expected vaultkv.Endpoint, mounts []string, scope workloaddelivery.Scope, environmentScoped bool) bool {
+	if environmentScoped {
+		return binding.ValidForScope(expected, mounts, scope)
+	}
+	return binding.ValidFor(expected, mounts)
+}
+
+func (binding DatabaseWorkloadBinding) validForEndpoint(expected vaultkv.Endpoint, mounts []string) bool {
 	endpoint := binding.Vault
 	expected.KVMount = endpoint.KVMount
+	mount, _, _ := strings.Cut(binding.Reference.Path, "/data/")
 	revision, err := strconv.ParseInt(binding.SourceRevision, 10, 64)
 	return slices.Contains(mounts, endpoint.KVMount) && endpoint == expected && binding.Reference.Valid() &&
-		strings.HasPrefix(binding.Reference.Path, endpoint.KVMount+"/data/") &&
+		mount == endpoint.KVMount &&
 		err == nil && revision > 0 && strconv.FormatInt(revision, 10) == binding.SourceRevision &&
 		workloaddelivery.ValidMaterialDigest(binding.SourceDigest)
 }

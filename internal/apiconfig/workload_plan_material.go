@@ -157,19 +157,13 @@ func workloadMaterialDigestMatches(raw []byte, pin string) bool {
 }
 
 func workloadMaterialBindingsMatch(plan *effectreadback.WorkloadPlan, files []workloaddelivery.Binding) bool {
-	if len(files) != len(plan.Render) {
+	expected, ok := plan.DeliveryBindings()
+	if !ok || len(files) != len(expected) {
 		return false
 	}
-	kinds := make(map[string]string, len(plan.Bindings))
-	for _, binding := range plan.Bindings {
-		kinds[binding.Slot] = binding.Kind
-	}
-	bindings := make(map[workloaddelivery.Binding]struct{}, len(plan.Render))
-	for _, render := range plan.Render {
-		bindings[workloaddelivery.Binding{
-			Reference: workloaddelivery.Reference{Path: render.VaultDataPath, Version: strconv.FormatInt(int64(render.VaultKVVersion), 10)},
-			Kind:      kinds[render.Slot], Key: render.Key, FileName: render.FileName,
-		}] = struct{}{}
+	bindings := make(map[workloaddelivery.Binding]struct{}, len(expected))
+	for _, binding := range expected {
+		bindings[binding] = struct{}{}
 	}
 	for _, file := range files {
 		if _, found := bindings[file]; !found {

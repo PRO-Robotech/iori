@@ -52,6 +52,7 @@ func scopedDeploymentGuardDriver(coordinator scopedDeploymentCoordinator, readba
 
 		readRequest := req
 		readRequest.Keys = slices.Clone(req.Keys)
+		readRequest.DatabaseBindingDigests = slices.Clone(req.DatabaseBindingDigests)
 		current, outcomes, err := readback(ctx, observation, readRequest)
 		if !live() {
 			return 0, ErrApprovalUnavailable

@@ -57,6 +57,7 @@ type WorkloadHandler struct {
 	origin   url.URL
 	access   workloadAccess
 	native   *nativeWorkloadAccess
+	database DatabaseReadAuthority
 	verifier WorkloadProofVerifier
 	attempts AttemptConsumer
 	upstream *http.Client
@@ -74,6 +75,8 @@ func NewWorkloadHandler(cfg Config, authority Authority, verifier WorkloadProofV
 	}
 	return newFixedWorkloadHandler(cfg, authority, verifier, func(ctx context.Context, req workloadgrant.Request, proof string) (bool, error) {
 		digest := sha256.Sum256([]byte(proof))
+		req.Keys = slices.Clone(req.Keys)
+		req.DatabaseBindingDigests = slices.Clone(req.DatabaseBindingDigests)
 		return projection.ConfirmWorkloadRead(ctx, req, "sha256:"+hex.EncodeToString(digest[:]))
 	}, attempts)
 }
@@ -87,6 +90,7 @@ func NewScopedWorkloadHandler(cfg Config, authority Authority, verifier Workload
 	}
 	return newFixedWorkloadHandler(cfg, authority, verifier, func(ctx context.Context, req workloadgrant.Request, proof string) (bool, error) {
 		req.Keys = slices.Clone(req.Keys)
+		req.DatabaseBindingDigests = slices.Clone(req.DatabaseBindingDigests)
 		return projection.ConfirmScopedWorkloadRead(ctx, req, proof)
 	}, attempts)
 }
@@ -210,13 +214,13 @@ func (h *WorkloadHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	req, err := h.verifier.Verify(time.Now(), compact, vaultgrant.ProtectedToken{Actor: actor,
 		Issuer: selected.authority.Issuer(), Audience: selected.authority.Audience(), Digest: digest})
 	route, matches := h.matchRead(r, req.Endpoint, req.Reference, req.AttemptID, req.Deadline)
-	if err != nil || !matches {
+	if err != nil || !matches || !h.matchesBindingProof(req.Reference, req.DatabaseBindingDigests) {
 		reject(http.StatusForbidden)
 		return
 	}
 	ctx, finish := context.WithDeadline(ctx, req.Deadline)
 	defer finish()
-	values, err := h.read(ctx, r, selected, req, route, compact, actor, digest)
+	values, expires, err := h.read(ctx, r, selected, req, route, compact, actor, digest)
 	defer clear(values)
 	if err != nil || ctx.Err() != nil {
 		reject(failureStatus(err))
@@ -232,7 +236,7 @@ func (h *WorkloadHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	encoded, err := jcs.Transform(raw)
 	defer clear(encoded)
-	if err != nil || len(encoded) > MaxResponseBytes || ctx.Err() != nil {
+	if err != nil || len(encoded) > MaxResponseBytes || ctx.Err() != nil || !time.Now().Before(expires) || !validCaller(r.TLS, h.config.CallerURI) {
 		reject(http.StatusServiceUnavailable)
 		return
 	}
@@ -295,8 +299,9 @@ func workloadRoute(endpoint vaultkv.Endpoint, ref workloaddelivery.Reference) (v
 }
 
 func (h *WorkloadHandler) read(ctx context.Context, request *http.Request, selected workloadAccess, req workloadgrant.Request,
-	route vaultkv.Route, proof string, actor access.Actor, digest [sha256.Size]byte) ([]string, error) {
+	route vaultkv.Route, proof string, actor access.Actor, digest [sha256.Size]byte) ([]string, time.Time, error) {
 	var values []string
+	permit := DatabaseReadPermit{ValidUntil: req.Deadline}
 	guardtiming.Enter(ctx, guardtiming.LiveCredential)
 	err := selected.authority.WithOriginalCredential(ctx, actor, digest, func(ctx context.Context) error {
 		guardtiming.Enter(ctx, guardtiming.Observation)
@@ -307,8 +312,18 @@ func (h *WorkloadHandler) read(ctx context.Context, request *http.Request, selec
 		if !allowed {
 			return errIAMDenied
 		}
-		guardtiming.Enter(ctx, guardtiming.Consume)
-		consumed, err := h.attempts.Consume(ctx, req.AttemptID, req.Deadline)
+		if h.database != nil {
+			permit, err = h.databasePermit(ctx, req)
+			if err != nil {
+				return err
+			}
+		}
+		consume, cancel := context.WithDeadline(ctx, permit.ValidUntil)
+		defer cancel()
+		guardtiming.Enter(consume, guardtiming.Consume)
+		// Remember the attempt for the full signed window, including when
+		// the shorter-lived provider observation expires before the proof.
+		consumed, err := h.attempts.Consume(consume, req.AttemptID, req.Deadline)
 		if err != nil {
 			return vaultkv.ErrUnavailable
 		}
@@ -318,13 +333,27 @@ func (h *WorkloadHandler) read(ctx context.Context, request *http.Request, selec
 		guardtiming.Enter(ctx, guardtiming.CredentialHandoff)
 		return nil
 	}, func(ctx context.Context, original []byte) error {
-		if ctx.Err() != nil || !time.Now().Before(req.Deadline) || !validCaller(request.TLS, h.config.CallerURI) {
+		if ctx.Err() != nil || !time.Now().Before(permit.ValidUntil) || !validCaller(request.TLS, h.config.CallerURI) {
 			return vaultkv.ErrUnavailable
 		}
 		if sha256.Sum256(original) != digest {
 			return access.ErrUnauthenticated
 		}
 		guardtiming.Enter(ctx, guardtiming.OpenBao)
+		if h.database != nil {
+			if permit.Read == nil {
+				return vaultkv.ErrUnavailable
+			}
+			read, cancel := context.WithDeadline(ctx, permit.ValidUntil)
+			defer cancel()
+			selected, err := permit.Read(read)
+			if err != nil || read.Err() != nil || len(selected) != len(req.Keys) || !time.Now().Before(permit.ValidUntil) {
+				clear(selected)
+				return vaultkv.ErrUnavailable
+			}
+			values = selected
+			return nil
+		}
 		response, err := requestVault(ctx, h.upstream, h.origin, h.config, route, original, nil)
 		if err != nil {
 			return vaultkv.ErrUnavailable
@@ -349,5 +378,5 @@ func (h *WorkloadHandler) read(ctx context.Context, request *http.Request, selec
 		}
 		return nil
 	})
-	return values, err
+	return values, permit.ValidUntil, err
 }

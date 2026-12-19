@@ -12,8 +12,84 @@ import (
 
 	"github.com/PRO-Robotech/iori/internal/access"
 	"github.com/PRO-Robotech/iori/internal/vaultgrant"
+	"github.com/PRO-Robotech/iori/internal/vaultkv"
 	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
 )
+
+func TestBrokerReobservesCompleteDatabaseApprovalBeforeRelease(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		job    bool
+		change func(*DeliveryApproval)
+	}{
+		{name: "Deployment keeps its enrollment"},
+		{name: "Job keeps its exact approval", job: true},
+		{name: "Deployment enrollment changed", change: func(a *DeliveryApproval) { a.enrollmentExpiresAt = a.enrollmentExpiresAt.Add(time.Minute) }},
+		{name: "Job database pin changed", job: true, change: func(a *DeliveryApproval) { a.Bindings[0].DatabaseBindingDigest = provenanceDigest("8") }},
+		{name: "Job managed binding also must stay current", job: true, change: func(a *DeliveryApproval) { a.Bindings[1].Key = "other" }},
+		{name: "Job applied projection changed", job: true, change: func(a *DeliveryApproval) { a.Projection.Revision = "9" }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			approval := brokerApproval()
+			if test.job {
+				approval = issuanceJobApproval()
+			}
+			bindings := []workloaddelivery.Binding{
+				{Reference: workloaddelivery.Reference{Path: "db/data/scoped/version", Version: "1"},
+					Kind: "database", Key: "dsn", FileName: "database", DatabaseBindingDigest: provenanceDigest("7")},
+				{Reference: workloaddelivery.Reference{Path: "kv/data/scoped/config", Version: "1"},
+					Kind: "config", Key: "value", FileName: "config"},
+			}
+			expiresAt := time.Now().Add(time.Minute)
+			broker := issuanceBroker(approval, &bindings, brokerExchangeFunc(func(ctx context.Context, _ []byte,
+				_ TokenIdentity, use func(context.Context, Credential) error,
+			) error {
+				return use(ctx, Credential{ExpiresAt: expiresAt})
+			}))
+			observe := broker.observe
+			var reads int
+			var allValuesRead bool
+			broker.observe = func(ctx context.Context, query ApprovalQuery) (*DeliveryApproval, error) {
+				reads++
+				current, err := observe(ctx, query)
+				current.Bindings = append([]workloaddelivery.Binding(nil), current.Bindings...)
+				if !test.job {
+					current.enrollmentExpiresAt = expiresAt
+				}
+				if reads == 3 {
+					if !allValuesRead {
+						t.Fatal("the final approval check ran before all protected reads finished")
+					}
+					if test.change != nil {
+						test.change(current)
+					}
+				}
+				return current, err
+			}
+			diagnostic := new(prepareDiagnostic)
+			ctx := context.WithValue(t.Context(), prepareFailureKey{}, diagnostic)
+			err := broker.withApproval(ctx, approval.Query, []byte("profile.jwt.sig"), []byte("federation.jwt.sig"), nil,
+				func(_ context.Context, current DeliveryApproval, _ Credential) error {
+					if reads != 2 || len(current.Bindings) != len(bindings) {
+						t.Fatal("the reads did not start with the full twice-approved plan")
+					}
+					allValuesRead = true
+					return nil
+				})
+			if reads != 3 {
+				t.Fatalf("expected two approvals and a post-read check, got %d", reads)
+			}
+			if test.change != nil {
+				if err != ErrApprovalDenied || !diagnostic.releaseUntil.IsZero() {
+					t.Fatalf("the broker released a changed database approval: %v", err)
+				}
+			} else if err != nil || !time.Now().Before(diagnostic.releaseUntil) || diagnostic.releaseUntil.After(expiresAt) ||
+				time.Until(diagnostic.releaseUntil) > vaultkv.MaxOperationTime {
+				t.Fatalf("the broker did not release the exact approval on a bounded lease: %v", err)
+			}
+		})
+	}
+}
 
 func TestBrokerBindsFederationToCurrentPodApproval(t *testing.T) {
 	for _, test := range []struct {

@@ -36,11 +36,14 @@ func OpenNativeOwnerWithProviderProbe(ctx context.Context, owner NativeOwnerConf
 		return nil, nil, fmt.Errorf("CNPG database provider probe: %w", err)
 	}
 	bao := owner.OpenBao
+	bao.Enrollment.EnvironmentScoped = owner.Registry.EnvironmentScoped
 	checkBao, err := dbordereffect.NewOpenBaoProviderProbe(bao.Broker, bao.NativeIssuer, bao.Enrollment, config.OpenBao)
 	if err != nil {
 		return nil, nil, fmt.Errorf("OpenBao database provider probe: %w", err)
 	}
-	if config.OpenBao.DatabaseEnrollment != nil {
+	if owner.Registry.EnvironmentScoped {
+		owner.OpenBao.Current.AttestSource = checkBao.AttestSource
+	} else if config.OpenBao.DatabaseEnrollment != nil {
 		names, err := dbordereffect.DatabaseEnrollmentNames(owner.Registry.Scope, bao.Enrollment.Generation)
 		if err != nil || bao.Enrollment.ReadLease == nil {
 			return nil, nil, dborderowner.ErrInvalid

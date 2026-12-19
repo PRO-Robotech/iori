@@ -56,17 +56,19 @@ func TestWorkloadRouteUsesCanonicalObservationAndExactGuardMount(t *testing.T) {
 		KVMount: "apps", AuthMode: vaultkv.AuthProtectedOAuth}
 	guard := primary
 	guard.KVMount = "provider/db"
-	ref := workloaddelivery.Reference{Path: "provider/db/data/tenant/ready", Version: "17"}
+	ref := workloaddelivery.Reference{Path: "provider/db/data/tenant/ready", Version: "1"}
+	pin := provenanceDigest("7")
 	observation := &routeObservationFixture{ApprovalObserver: &ApprovalObserver{cfg: ApprovalObserverConfig{Vault: primary}},
 		approval: DeliveryApproval{Approval: approval, Bindings: []workloaddelivery.Binding{
-			{Reference: ref, Key: "url"},
-			{Reference: workloaddelivery.Reference{Path: "apps/data/tenant/ready", Version: "17"}, Key: "url"},
+			{Reference: ref, Kind: "database", Key: "url", FileName: "url", DatabaseBindingDigest: pin},
+			{Reference: workloaddelivery.Reference{Path: "apps/data/tenant/ready", Version: "1"}, Kind: "config", Key: "url", FileName: "other"},
 		}}}
 	route, err := NewWorkloadRouteObserver(guard, observation)
 	if err != nil {
 		t.Fatal(err)
 	}
-	request := workloadgrant.Request{Approval: approval, Endpoint: guard, AttemptID: brokerUID("8"), Reference: ref, Keys: []string{"url"}}
+	request := workloadgrant.Request{Approval: approval, Endpoint: guard, AttemptID: brokerUID("8"), Reference: ref,
+		Keys: []string{"url"}, DatabaseBindingDigests: []string{pin}}
 	for _, tc := range []struct {
 		name    string
 		change  func(*workloadgrant.Request)
@@ -78,6 +80,7 @@ func TestWorkloadRouteUsesCanonicalObservationAndExactGuardMount(t *testing.T) {
 		{name: "other mount in proof path", change: func(r *workloadgrant.Request) { r.Reference.Path = "apps/data/tenant/ready" }},
 		{name: "other version on provider mount", change: func(r *workloadgrant.Request) { r.Reference.Version = "16" }, observe: true},
 		{name: "unselected key", change: func(r *workloadgrant.Request) { r.Keys = []string{"password"} }, observe: true},
+		{name: "missing database pin", change: func(r *workloadgrant.Request) { r.DatabaseBindingDigests = nil }, observe: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			attempt := request

@@ -171,8 +171,8 @@ func newWorkloadApprovalFixture(t *testing.T, role referencemeta.DatabaseOwnerRo
 			{Kind: "config", ID: "icf-00000000000000000", Version: "2", Slot: "MODE"},
 		},
 		Render: []effectreadback.WorkloadRenderBinding{
-			{Slot: "DB_DSN", EnvName: "DB_DSN", VaultDataPath: "database/data/env/binding", VaultKVVersion: 7, Key: "dsn", FileName: "dsn"},
-			{Slot: "DB_CA", EnvName: "DB_CA", VaultDataPath: "database/data/env/binding", VaultKVVersion: 7, Key: "ca", FileName: "ca"},
+			{Slot: "DB_DSN", EnvName: "DB_DSN", VaultDataPath: "database/data/env/binding", VaultKVVersion: 7, Key: "dsn", FileName: "dsn", DatabaseBindingDigest: testApprovalDigest("1")},
+			{Slot: "DB_CA", EnvName: "DB_CA", VaultDataPath: "database/data/env/binding", VaultKVVersion: 7, Key: "ca", FileName: "ca", DatabaseBindingDigest: testApprovalDigest("2")},
 			{Slot: "MODE", EnvName: "MODE", VaultDataPath: "iori/data/env/config", VaultKVVersion: 1, Key: "mode", FileName: "mode"},
 		},
 		DirectDelivery: &effectreadback.DirectDeliveryPlan{ConfigMap: "test-delivery", MaterialDigest: testApprovalDigest("d"),
@@ -212,8 +212,8 @@ func newWorkloadApprovalFixture(t *testing.T, role referencemeta.DatabaseOwnerRo
 			SubjectTokenAudience: f.plan.DirectDelivery.SubjectTokenAudience, VaultAudience: f.cfg.VaultAudience,
 			Issuer: f.cfg.FederationAudience, SubjectID: "service_account:" + f.cfg.ServiceAccountID, KeyID: f.cfg.ClientID,
 			Bindings: []workloaddelivery.Binding{
-				{Kind: "database", Key: "dsn", FileName: "dsn", Reference: workloaddelivery.Reference{Path: "database/data/env/binding", Version: "7"}},
-				{Kind: "database", Key: "ca", FileName: "ca", Reference: workloaddelivery.Reference{Path: "database/data/env/binding", Version: "7"}},
+				{Kind: "database", Key: "dsn", FileName: "dsn", DatabaseBindingDigest: testApprovalDigest("1"), Reference: workloaddelivery.Reference{Path: "database/data/env/binding", Version: "7"}},
+				{Kind: "database", Key: "ca", FileName: "ca", DatabaseBindingDigest: testApprovalDigest("2"), Reference: workloaddelivery.Reference{Path: "database/data/env/binding", Version: "7"}},
 				{Kind: "config", Key: "mode", FileName: "mode", Reference: workloaddelivery.Reference{Path: "iori/data/env/config", Version: "1"}},
 			},
 		},

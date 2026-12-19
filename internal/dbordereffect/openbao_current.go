@@ -15,6 +15,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/PRO-Robotech/iori/internal/databaseidentity"
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
@@ -34,6 +35,7 @@ type OpenBaoCurrentRole struct {
 type OpenBaoCurrentSource struct {
 	Audit      OpenBaoAuditSource
 	ServerSPKI [sha256.Size]byte
+	Enrollment databaseidentity.OpenBaoEnrollment `json:",omitzero"`
 	MeasuredAt time.Time
 	ExpiresAt  time.Time
 }
@@ -102,24 +104,25 @@ type OpenBaoCurrentHashes struct {
 // The CNPG authority verifies fresh native material and live PostgreSQL login.
 // ResolvePlan and ExpectedBinding read the approved immutable provider facts.
 type OpenBaoCurrentConfig struct {
-	Scope            dborderowner.Scope
-	Audit            OpenBaoAuditSource
-	VaultPathPrefix  string
-	RootCAs          *x509.CertPool
-	Timeout          time.Duration
-	Broker           OpenBaoBrokerIdentity
-	FingerprintKeyID string
-	FingerprintKey   [sha256.Size]byte `json:"-"`
-	ValuesRole       OpenBaoCurrentRole
-	MetadataRole     OpenBaoCurrentRole
-	AuditHashRole    OpenBaoCurrentRole
-	ExpectedBinding  func(dborderowner.Key) (dborderowner.Binding, error)
-	ResolvePlan      func(context.Context, dborderowner.EffectOrder) (dborderowner.EffectPlan, error)
-	AttestSource     func(context.Context, OpenBaoAuditSource) (OpenBaoCurrentSource, error)
-	IssueValues      IssueOpenBaoCurrentCredential
-	IssueMetadata    IssueOpenBaoCurrentCredential
-	HashAudit        func(context.Context, OpenBaoCurrentHashInput) (OpenBaoCurrentHashes, error)
-	Material         *CNPGMaterialAuthority
+	Scope             dborderowner.Scope
+	Audit             OpenBaoAuditSource
+	VaultPathPrefix   string
+	EnvironmentScoped bool
+	RootCAs           *x509.CertPool
+	Timeout           time.Duration
+	Broker            OpenBaoBrokerIdentity
+	FingerprintKeyID  string
+	FingerprintKey    [sha256.Size]byte `json:"-"`
+	ValuesRole        OpenBaoCurrentRole
+	MetadataRole      OpenBaoCurrentRole
+	AuditHashRole     OpenBaoCurrentRole
+	ExpectedBinding   func(dborderowner.Key) (dborderowner.Binding, error)
+	ResolvePlan       func(context.Context, dborderowner.EffectOrder) (dborderowner.EffectPlan, error)
+	AttestSource      func(context.Context, OpenBaoAuditSource) (OpenBaoCurrentSource, error)
+	IssueValues       IssueOpenBaoCurrentCredential
+	IssueMetadata     IssueOpenBaoCurrentCredential
+	HashAudit         func(context.Context, OpenBaoCurrentHashInput) (OpenBaoCurrentHashes, error)
+	Material          *CNPGMaterialAuthority
 }
 
 type readApprovedOpenBaoMaterial func(context.Context, dborderowner.EffectOrder, string) (OpenBaoBindingValues, CNPGMaterialSourceProof, error)
@@ -153,6 +156,7 @@ func newOpenBaoCurrentBindingReader(cfg OpenBaoCurrentConfig, readMaterial readA
 		mount != vault.KVMount || mountFirst == "identity" || mountFirst == "cubbyhole" ||
 		!strings.HasPrefix(cfg.VaultPathPrefix, dataPrefix) || len(cfg.VaultPathPrefix) <= len(dataPrefix) || !validBindingCoordinate(vault, probe) ||
 		!validBindingScope(cfg.Scope) || !jwsv1.ValidID(cfg.FingerprintKeyID) || cfg.FingerprintKey == ([sha256.Size]byte{}) ||
+		(cfg.EnvironmentScoped && vault.Namespace != openBaoEnvironmentNamespace(cfg.Scope)) ||
 		!jwsv1.ValidID(cfg.Audit.DeviceID) || !jwsv1.ValidJTI(cfg.Audit.DeviceEpoch) || !jwsv1.ValidID(cfg.Audit.MountAccessor) ||
 		!jwsv1.ValidID(cfg.Audit.NamespaceID) || (vault.Namespace == "") != (cfg.Audit.NamespaceID == "root") ||
 		cfg.RootCAs == nil || cfg.RootCAs.Equal(x509.NewCertPool()) || cfg.Timeout <= 0 || !distinctOpenBaoCurrentRoles(cfg) ||
@@ -243,23 +247,27 @@ func (r *openBaoCurrentReader) read(ctx context.Context, query OpenBaoBindingRea
 	}
 	currentSource, ok := r.attest(ctx)
 	now := time.Now()
-	if !ok || source.ServerSPKI != currentSource.ServerSPKI || ctx.Err() != nil ||
-		!now.Before(source.ExpiresAt) || !now.Before(currentSource.ExpiresAt) || !now.Before(hashes.ExpiresAt) || !now.Before(native.ValidUntil) {
+	until := earlierOpenBaoTime(earlierOpenBaoTime(source.ExpiresAt, currentSource.ExpiresAt), earlierOpenBaoTime(hashes.ExpiresAt, native.ValidUntil))
+	if !ok || source.ServerSPKI != currentSource.ServerSPKI || source.Enrollment != currentSource.Enrollment || ctx.Err() != nil || !now.Before(until) {
 		return none, ErrUnresolvedOpenBaoBinding
 	}
 	createdAt := auditTime(physical)
 	if createdAt.After(measuredAt) {
 		return none, ErrUnresolvedOpenBaoBinding
 	}
+	if !r.cfg.EnvironmentScoped {
+		until = time.Time{}
+	}
 	return OpenBaoBindingRead{Query: query, Version: "1", CurrentVersion: "1", CredentialsVerified: true,
 		PayloadDigest: payload, CreatedTimeHash: hashes.CreatedTimeHash, CAHash: hashes.CAHash, DSNHash: hashes.DSNHash,
-		CreatedAt: createdAt.UTC(), MeasuredAt: measuredAt.UTC()}, nil
+		CreatedAt: createdAt.UTC(), MeasuredAt: measuredAt.UTC(), Enrollment: currentSource.Enrollment, ValidUntil: until.UTC()}, nil
 }
 
 func (r *openBaoCurrentReader) attest(ctx context.Context) (OpenBaoCurrentSource, bool) {
 	started := time.Now()
 	proof, err := r.cfg.AttestSource(ctx, r.cfg.Audit)
 	ok := err == nil && ctx.Err() == nil && proof.Audit == r.cfg.Audit && proof.ServerSPKI != ([sha256.Size]byte{}) &&
+		matchesOpenBaoEnrollment(r.cfg.Scope, proof.Audit, r.cfg.EnvironmentScoped, proof.Enrollment) &&
 		freshOpenBaoCurrentProof(proof.MeasuredAt, proof.ExpiresAt, started)
 	return proof, ok
 }

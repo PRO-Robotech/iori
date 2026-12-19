@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/PRO-Robotech/iori/internal/databaseidentity"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/spec"
 	"github.com/PRO-Robotech/iori/internal/store"
@@ -44,6 +45,18 @@ func (s Scope) valid() bool {
 	a := s.Address
 	return jwsv1.ValidID(s.InstallationID) && jwsv1.ValidID(a.AccountID) && jwsv1.ValidID(a.ProjectID) &&
 		jwsv1.ValidApplicationID(a.ApplicationID) && jwsv1.ValidEnvironmentID(a.EnvironmentID)
+}
+
+func (s Scope) openBaoNamespace() string {
+	a := s.Address
+	return databaseidentity.OpenBaoNamespace(s.InstallationID, a.AccountID, a.ProjectID, a.ApplicationID, a.EnvironmentID)
+}
+
+func validOpenBaoEnrollment(scope Scope, vault vaultkv.Endpoint, scoped bool, enrollment databaseidentity.OpenBaoEnrollment) bool {
+	if !scoped {
+		return enrollment == (databaseidentity.OpenBaoEnrollment{})
+	}
+	return vault.Namespace != "" && vault.Namespace == scope.openBaoNamespace() && enrollment.Valid()
 }
 
 type Key struct {
@@ -120,8 +133,9 @@ type ResourceAttestation struct {
 
 type PublicationAttestation struct {
 	ResourceAttestation
-	Binding Binding
-	Vault   vaultkv.Endpoint
+	Binding    Binding
+	Vault      vaultkv.Endpoint
+	Enrollment databaseidentity.OpenBaoEnrollment `json:",omitzero"`
 }
 
 // VerifyResources verifies independent, current evidence for the exact
@@ -141,6 +155,7 @@ type Publication struct {
 	Resources      Resources
 	Binding        Binding
 	Vault          vaultkv.Endpoint
+	Enrollment     databaseidentity.OpenBaoEnrollment `json:",omitzero"`
 	SourceRevision string
 	SourceDigest   string
 	EvidenceDigest string
@@ -159,13 +174,14 @@ type Order struct {
 
 func (p Publication) sourceDigest() (string, error) {
 	content := struct {
-		Key       Key
-		AttemptID string
-		Resources Resources
-		Binding   Binding
-		Vault     vaultkv.Endpoint
-		Keys      [2]string
-	}{p.Key, p.AttemptID, p.Resources, p.Binding, p.Vault, p.Keys()}
+		Key        Key
+		AttemptID  string
+		Resources  Resources
+		Binding    Binding
+		Vault      vaultkv.Endpoint
+		Keys       [2]string
+		Enrollment databaseidentity.OpenBaoEnrollment `json:",omitzero"`
+	}{p.Key, p.AttemptID, p.Resources, p.Binding, p.Vault, p.Keys(), p.Enrollment}
 	encoded, err := json.Marshal(content)
 	if err != nil {
 		return "", err

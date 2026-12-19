@@ -18,6 +18,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/store"
 	"github.com/PRO-Robotech/iori/internal/vaultgrant"
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
+	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
 )
 
 type workloadProfileAuthority struct {
@@ -244,10 +245,18 @@ func (cfg workloadVaultReader) load() (effectreadback.WorkloadProfileVerifier, f
 	}, vault.Close, nil
 }
 
+// workloadPlanPaths validates the full render set and projects only paths in
+// the installed workload namespace. The database owner checks child namespaces.
 func workloadPlanPaths(plan *effectreadback.WorkloadPlan, ioriMount string) ([]string, bool) {
+	if plan == nil || len(plan.Bindings) != len(plan.Render) {
+		return nil, false
+	}
 	address := plan.Scope.Address
 	bindings := make(map[string]statusevidence.Binding, len(plan.Bindings))
 	for _, binding := range plan.Bindings {
+		if _, duplicate := bindings[binding.Slot]; duplicate {
+			return nil, false
+		}
 		bindings[binding.Slot] = binding
 	}
 	paths := make([]string, 0, len(plan.Render))
@@ -257,17 +266,23 @@ func workloadPlanPaths(plan *effectreadback.WorkloadPlan, ioriMount string) ([]s
 		if !found || render.VaultKVVersion <= 0 {
 			return nil, false
 		}
-		if binding.Kind != "database" {
-			version, err := strconv.ParseInt(binding.Version, 10, 64)
-			if err != nil {
+		delete(bindings, render.Slot)
+		if binding.Kind == "database" {
+			reference := workloaddelivery.Reference{Path: render.VaultDataPath, Version: strconv.FormatInt(int64(render.VaultKVVersion), 10)}
+			if !reference.Valid() || !workloaddelivery.ValidMaterialDigest(render.DatabaseBindingDigest) {
 				return nil, false
 			}
-			path, err := kv.Path(vaultkv.Target{AccountID: address.AccountID, ProjectID: address.ProjectID,
-				ApplicationID: address.ApplicationID, EnvironmentID: address.EnvironmentID,
-				Kind: vaultkv.Kind(binding.Kind), ResourceID: binding.ID, Version: version})
-			if err != nil || render.VaultKVVersion != 1 || render.VaultDataPath != ioriMount+"/data/"+path {
-				return nil, false
-			}
+			continue
+		}
+		version, err := strconv.ParseInt(binding.Version, 10, 64)
+		if err != nil || strconv.FormatInt(version, 10) != binding.Version {
+			return nil, false
+		}
+		path, err := kv.Path(vaultkv.Target{AccountID: address.AccountID, ProjectID: address.ProjectID,
+			ApplicationID: address.ApplicationID, EnvironmentID: address.EnvironmentID,
+			Kind: vaultkv.Kind(binding.Kind), ResourceID: binding.ID, Version: version})
+		if err != nil || render.VaultKVVersion != 1 || render.VaultDataPath != ioriMount+"/data/"+path || render.DatabaseBindingDigest != "" {
+			return nil, false
 		}
 		paths = append(paths, render.VaultDataPath)
 	}

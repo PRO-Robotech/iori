@@ -31,13 +31,15 @@ const (
 	databaseCertMount    = "iori-d5-cert"
 )
 
-type databaseEnrollmentBootstrap struct {
+// DatabaseEnrollmentDesired identifies the exact Environment enrollment.
+type DatabaseEnrollmentDesired struct {
 	Scope        dborderowner.Scope
 	Generation   string
-	Certificates databaseEnrollmentCertificates
+	Certificates DatabaseEnrollmentCertificates
 }
 
-type databaseEnrollmentCertificates struct {
+// DatabaseEnrollmentCertificates carries the six distinct public client leaves.
+type DatabaseEnrollmentCertificates struct {
 	Provisioner, AuthMountRead, RoleRead, PolicyRead, AccessorLookup, BindingMountRead string
 }
 
@@ -74,12 +76,33 @@ type databaseEnrollmentRole struct {
 	paths                   map[string]any
 }
 
-// provisionDatabaseCertificateEnrollment is called by the trusted setup path
-// after confirming the Environment. This is an opt-in setup action. Preserve
-// the one setup coordinator for the namespace and pass the native Kind PKI
-// anchors obtained from the same active OpenBao installation.
+type databaseEnrollmentClient struct {
+	baoClient
+	checkWrite func(context.Context) (time.Time, error)
+}
+
+func (b databaseEnrollmentClient) write(ctx context.Context, path, token string, body []byte) error {
+	if b.checkWrite != nil {
+		deadline, err := b.checkWrite(ctx)
+		if err != nil {
+			return err
+		}
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, deadline)
+		defer cancel()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return b.call(ctx, http.MethodPost, path, token, body, nil)
+}
+
+const databaseEnrollmentIssuerPath = "pki-" + kindD5BindingClientCA + "/cert/ca"
+
+// provisionDatabaseCertificateEnrollment retains the isolated bootstrap fixture
+// entry point. Runtime uses its own Kubernetes-auth session.
 func (b baoClient) provisionDatabaseCertificateEnrollment(ctx context.Context, bootstrapToken string, anchors map[string]string,
-	input databaseEnrollmentBootstrap,
+	input DatabaseEnrollmentDesired,
 ) (DatabaseEnrollmentReceipt, error) {
 	var none DatabaseEnrollmentReceipt
 	if ctx == nil || ctx.Err() != nil || bootstrapToken == "" {
@@ -93,11 +116,33 @@ func (b baoClient) provisionDatabaseCertificateEnrollment(ctx context.Context, b
 	if issuer == nil {
 		return none, errors.New("invalid native D5 certificate issuer")
 	}
-	liveIssuer, err := b.readDatabaseEnrollmentRecord(ctx, bootstrapToken, "pki-"+kindD5BindingClientCA+"/cert/ca")
+	if err := b.confirmDatabaseEnrollmentIssuer(ctx, bootstrapToken, issuer); err != nil {
+		return none, err
+	}
+	return (databaseEnrollmentClient{baoClient: b}).provision(ctx, bootstrapToken, bootstrapToken, input, names, issuer)
+}
+
+func (b baoClient) confirmDatabaseEnrollmentIssuer(ctx context.Context, token string, issuer *x509.Certificate) error {
+	liveIssuer, err := b.readDatabaseEnrollmentRecord(ctx, token, databaseEnrollmentIssuerPath)
 	currentCA, _ := liveIssuer["certificate"].(string)
 	if err != nil || !sameKindPKICert(currentCA, issuer) {
-		return none, errors.Join(errors.New("could not corroborate the native D5 issuer on the active OpenBao"), err)
+		return errors.Join(errors.New("could not corroborate the native D5 issuer on the active OpenBao"), err)
 	}
+	return nil
+}
+
+func databaseEnrollmentNamespacePath(namespace string) string {
+	parent, child, nested := strings.Cut(namespace, "/")
+	if nested {
+		return parent + "/sys/namespaces/" + child
+	}
+	return "sys/namespaces/" + namespace
+}
+
+func (b databaseEnrollmentClient) provision(ctx context.Context, reader, writer string, input DatabaseEnrollmentDesired,
+	names dbordereffect.OpenBaoDatabaseEnrollmentNames, issuer *x509.Certificate,
+) (DatabaseEnrollmentReceipt, error) {
+	var none DatabaseEnrollmentReceipt
 	roles, err := databaseEnrollmentRoles(names, input.Certificates, issuer)
 	if err != nil {
 		return none, err
@@ -122,28 +167,28 @@ func (b baoClient) provisionDatabaseCertificateEnrollment(ctx context.Context, b
 	planDigest := hex.EncodeToString(manifestHash[:])
 	labels := map[string]string{"iori_database_generation": input.Generation, "iori_database_plan_sha256": planDigest,
 		"iori_database_issuer_sha256": hex.EncodeToString(issuerSPKI[:])}
-	namespacePath := "sys/namespaces/" + names.Namespace
+	namespacePath := databaseEnrollmentNamespacePath(names.Namespace)
 	checkNamespace := func(data map[string]any) bool {
 		id, _ := data["id"].(string)
 		got, _ := data["custom_metadata"].(map[string]any)
 		return jwsv1.ValidID(id) && id != "root" && data["path"] == names.Namespace+"/" && data["locked"] == false && data["tainted"] == false &&
 			exactDatabaseMetadata(got, labels)
 	}
-	namespace, err := b.ensureDatabaseEnrollmentRecord(ctx, bootstrapToken, namespacePath, namespacePath,
+	namespace, err := b.ensureDatabaseEnrollmentRecord(ctx, reader, writer, namespacePath, namespacePath,
 		map[string]any{"custom_metadata": labels}, checkNamespace)
 	if err != nil {
 		return none, err
 	}
 	base := names.Namespace + "/"
-	primaryAccessor, err := b.ensureDatabaseEnrollmentMount(ctx, bootstrapToken, base, databasePrimaryMount)
+	primaryAccessor, err := b.ensureDatabaseEnrollmentMount(ctx, reader, writer, base, databasePrimaryMount)
 	if err != nil {
 		return none, err
 	}
-	bindingAccessor, err := b.ensureDatabaseEnrollmentMount(ctx, bootstrapToken, base, databaseBindingMount)
+	bindingAccessor, err := b.ensureDatabaseEnrollmentMount(ctx, reader, writer, base, databaseBindingMount)
 	if err != nil || primaryAccessor == bindingAccessor {
 		return none, errors.New("could not confirm distinct OpenBao database and primary mounts")
 	}
-	auth, err := b.ensureDatabaseEnrollmentInventoryEntry(ctx, bootstrapToken, base+"sys/auth", databaseCertMount+"/",
+	auth, err := b.ensureDatabaseEnrollmentInventoryEntry(ctx, reader, writer, base+"sys/auth", databaseCertMount+"/",
 		base+"sys/auth/"+databaseCertMount, map[string]any{"type": "cert", "local": false, "config": map[string]any{
 			"case_sensitive_alias": true, "token_type": "service", "default_lease_ttl": "30s", "max_lease_ttl": "30s",
 		}}, func(data map[string]any) bool {
@@ -154,13 +199,13 @@ func (b baoClient) provisionDatabaseCertificateEnrollment(ctx context.Context, b
 	}
 	authAccessor := auth["accessor"].(string)
 	for index, role := range roles {
-		id, err := b.ensureDatabaseEnrollmentIdentity(ctx, bootstrapToken, base, authAccessor, input.Generation, role)
+		id, err := b.ensureDatabaseEnrollmentIdentity(ctx, reader, writer, base, authAccessor, input.Generation, role)
 		if err != nil {
 			return none, err
 		}
 		manifest[index].EntityID = id
 	}
-	current, err := b.readDatabaseEnrollmentRecord(ctx, bootstrapToken, namespacePath)
+	current, err := b.readDatabaseEnrollmentRecord(ctx, reader, namespacePath)
 	if err != nil || !checkNamespace(current) || current["id"] != namespace["id"] {
 		return none, errors.New("OpenBao database namespace changed during enrollment")
 	}
@@ -183,7 +228,7 @@ func databaseEnrollmentIssuer(anchors map[string]string) *x509.Certificate {
 	return issuer
 }
 
-func databaseEnrollmentRoles(names dbordereffect.OpenBaoDatabaseEnrollmentNames, certs databaseEnrollmentCertificates,
+func databaseEnrollmentRoles(names dbordereffect.OpenBaoDatabaseEnrollmentNames, certs DatabaseEnrollmentCertificates,
 	issuer *x509.Certificate,
 ) ([]databaseEnrollmentRole, error) {
 	type spec struct {
@@ -233,9 +278,9 @@ func databaseEnrollmentMountAccessor(data map[string]any, kind, prefix string) s
 	return accessor
 }
 
-func (b baoClient) ensureDatabaseEnrollmentMount(ctx context.Context, token, base, mount string) (string, error) {
+func (b databaseEnrollmentClient) ensureDatabaseEnrollmentMount(ctx context.Context, reader, writer, base, mount string) (string, error) {
 	path := base + "sys/mounts/" + mount
-	data, err := b.ensureDatabaseEnrollmentInventoryEntry(ctx, token, base+"sys/mounts", mount+"/", path,
+	data, err := b.ensureDatabaseEnrollmentInventoryEntry(ctx, reader, writer, base+"sys/mounts", mount+"/", path,
 		map[string]any{"type": "kv", "options": map[string]string{"version": "2"}},
 		func(data map[string]any) bool {
 			options, _ := data["options"].(map[string]any)
@@ -245,14 +290,14 @@ func (b baoClient) ensureDatabaseEnrollmentMount(ctx context.Context, token, bas
 		return "", err
 	}
 	configPath := base + mount + "/config"
-	config, err := b.readDatabaseEnrollmentRecord(ctx, token, configPath)
+	config, err := b.readDatabaseEnrollmentRecord(ctx, reader, configPath)
 	if err != nil {
 		return "", err
 	}
 	if config["cas_required"] == false || config == nil {
 		body := []byte(`{"cas_required":true}`)
-		writeErr := b.call(ctx, http.MethodPost, configPath, token, body, nil)
-		config, err = b.readDatabaseEnrollmentRecord(ctx, token, configPath)
+		writeErr := b.write(ctx, configPath, writer, body)
+		config, err = b.readDatabaseEnrollmentRecord(ctx, reader, configPath)
 		if err != nil || config["cas_required"] != true {
 			return "", errors.Join(errors.New("could not confirm CAS for OpenBao database enrollment"), writeErr, err)
 		}
@@ -263,16 +308,33 @@ func (b baoClient) ensureDatabaseEnrollmentMount(ctx context.Context, token, bas
 	return data["accessor"].(string), nil
 }
 
-func (b baoClient) ensureDatabaseEnrollmentIdentity(ctx context.Context, token, base, authAccessor, generation string,
+func databaseEnrollmentPolicyDocument(role databaseEnrollmentRole) ([]byte, error) {
+	doc, err := json.Marshal(map[string]any{"path": role.paths})
+	// The outer delegation ACL treats '*' in allowed parameter values as a
+	// glob. The inner JSON escapes it without changing the installed ACL.
+	return bytes.ReplaceAll(doc, []byte("*"), []byte("\\u002a")), err
+}
+
+// OpenBao checks the delegation's raw ACL parameters before the backend
+// parses durations, numbers and singleton lists.
+func databaseEnrollmentCertificateParameters(role databaseEnrollmentRole) map[string]any {
+	return map[string]any{
+		"certificate": role.certificate, "allowed_common_names": role.name, "token_policies": role.name,
+		"token_type": "service", "token_no_default_policy": true, "token_num_uses": "0",
+		"token_ttl": "30s", "token_max_ttl": "30s", "token_explicit_max_ttl": "30s", "token_period": "0s",
+	}
+}
+
+func (b databaseEnrollmentClient) ensureDatabaseEnrollmentIdentity(ctx context.Context, reader, writer, base, authAccessor, generation string,
 	role databaseEnrollmentRole,
 ) (string, error) {
-	doc, err := json.Marshal(map[string]any{"path": role.paths})
+	doc, err := databaseEnrollmentPolicyDocument(role)
 	if err != nil {
 		return "", errors.New("could not encode OpenBao database enrollment ACL")
 	}
 	policyPath := base + "sys/policies/acl/" + role.name
-	if _, err := b.ensureDatabaseEnrollmentRecord(ctx, token, policyPath, policyPath,
-		map[string]any{"policy": string(doc), "cas": -1, "cas_required": true}, func(data map[string]any) bool {
+	if _, err := b.ensureDatabaseEnrollmentRecord(ctx, reader, writer, policyPath, policyPath,
+		map[string]any{"policy": string(doc), "cas": "-1", "cas_required": true}, func(data map[string]any) bool {
 			policy, _ := data["policy"].(string)
 			expected, _ := nativecreate.DecodeObject(doc)
 			current, err := nativecreate.DecodeObject([]byte(policy))
@@ -281,11 +343,7 @@ func (b baoClient) ensureDatabaseEnrollmentIdentity(ctx context.Context, token, 
 		return "", err
 	}
 	certPath := base + "auth/" + databaseCertMount + "/certs/" + role.name
-	if _, err := b.ensureDatabaseEnrollmentRecord(ctx, token, certPath, certPath, map[string]any{
-		"certificate": role.certificate, "allowed_common_names": []string{role.name}, "token_policies": []string{role.name},
-		"token_type": "service", "token_no_default_policy": true, "token_num_uses": 0,
-		"token_ttl": "30s", "token_max_ttl": "30s", "token_explicit_max_ttl": "30s", "token_period": 0,
-	}, func(data map[string]any) bool {
+	if _, err := b.ensureDatabaseEnrollmentRecord(ctx, reader, writer, certPath, certPath, databaseEnrollmentCertificateParameters(role), func(data map[string]any) bool {
 		certificate, _ := data["certificate"].(string)
 		const ttl, zero = json.Number("30"), json.Number("0")
 		return bytes.Equal(decodeKindPKIPEM(role.certificate, "CERTIFICATE"), decodeKindPKIPEM(certificate, "CERTIFICATE")) &&
@@ -304,15 +362,15 @@ func (b baoClient) ensureDatabaseEnrollmentIdentity(ctx context.Context, token, 
 		return jwsv1.ValidID(id) && data["name"] == role.name && data["disabled"] == false &&
 			(data["policies"] == nil || (policies != nil && len(policies) == 0)) && exactDatabaseMetadata(meta, labels)
 	}
-	entity, err := b.ensureDatabaseEnrollmentRecord(ctx, token, entityPath, entityPath,
-		map[string]any{"metadata": labels, "policies": []string{}, "disabled": false}, checkEntity)
+	entity, err := b.ensureDatabaseEnrollmentRecord(ctx, reader, writer, entityPath, entityPath,
+		map[string]any{"metadata": labels, "disabled": false}, checkEntity)
 	if err != nil {
 		return "", err
 	}
 	id := entity["id"].(string)
 	aliases, _ := entity["aliases"].([]any)
 	if len(aliases) == 0 {
-		lookup, err := b.readDatabaseEnrollmentAlias(ctx, token, base, authAccessor, role.name)
+		lookup, err := b.readDatabaseEnrollmentAlias(ctx, reader, base, authAccessor, role.name)
 		if err != nil || (lookup != nil && lookup["id"] != id) {
 			return "", errors.Join(errors.New("OpenBao database certificate alias already belongs to another identity"), err)
 		}
@@ -321,14 +379,14 @@ func (b baoClient) ensureDatabaseEnrollmentIdentity(ctx context.Context, token, 
 			if err != nil {
 				return "", err
 			}
-			writeErr := b.call(ctx, http.MethodPost, base+"identity/entity-alias", token, request, nil)
-			entity, err = b.readDatabaseEnrollmentRecord(ctx, token, entityPath)
+			writeErr := b.write(ctx, base+"identity/entity-alias", writer, request)
+			entity, err = b.readDatabaseEnrollmentRecord(ctx, reader, entityPath)
 			if err != nil || !checkEntity(entity) || entity["id"] != id || !exactDatabaseEnrollmentAlias(entity, role.name, authAccessor) {
 				return "", errors.Join(errors.New("could not confirm OpenBao database certificate alias"), writeErr, err)
 			}
 			return id, nil
 		}
-		entity, err = b.readDatabaseEnrollmentRecord(ctx, token, entityPath)
+		entity, err = b.readDatabaseEnrollmentRecord(ctx, reader, entityPath)
 		if err != nil || !checkEntity(entity) || entity["id"] != id {
 			return "", errors.Join(errors.New("OpenBao database certificate entity changed during enrollment"), err)
 		}
@@ -360,20 +418,20 @@ func exactDatabaseMetadata(data map[string]any, expected map[string]string) bool
 	return true
 }
 
-func (b baoClient) ensureDatabaseEnrollmentRecord(ctx context.Context, token, readPath, writePath string, value any,
+func (b databaseEnrollmentClient) ensureDatabaseEnrollmentRecord(ctx context.Context, reader, writer, readPath, writePath string, value any,
 	matches func(map[string]any) bool,
 ) (map[string]any, error) {
-	read := func() (map[string]any, error) { return b.readDatabaseEnrollmentRecord(ctx, token, readPath) }
-	return b.ensureDatabaseEnrollmentState(ctx, token, writePath, value, read, matches)
+	read := func() (map[string]any, error) { return b.readDatabaseEnrollmentRecord(ctx, reader, readPath) }
+	return b.ensureDatabaseEnrollmentState(ctx, writer, writePath, value, read, matches)
 }
 
 // A missing individual mount returns HTTP 400. The namespace's native
 // inventory distinguishes a missing name from an invalid request.
-func (b baoClient) ensureDatabaseEnrollmentInventoryEntry(ctx context.Context, token, inventoryPath, key, writePath string, value any,
+func (b databaseEnrollmentClient) ensureDatabaseEnrollmentInventoryEntry(ctx context.Context, reader, writer, inventoryPath, key, writePath string, value any,
 	matches func(map[string]any) bool,
 ) (map[string]any, error) {
 	read := func() (map[string]any, error) {
-		inventory, err := b.readDatabaseEnrollmentRecord(ctx, token, inventoryPath)
+		inventory, err := b.readDatabaseEnrollmentRecord(ctx, reader, inventoryPath)
 		if err != nil || inventory == nil {
 			return nil, errors.Join(errors.New("could not read OpenBao database namespace inventory"), err)
 		}
@@ -387,10 +445,10 @@ func (b baoClient) ensureDatabaseEnrollmentInventoryEntry(ctx context.Context, t
 		}
 		return entry, nil
 	}
-	return b.ensureDatabaseEnrollmentState(ctx, token, writePath, value, read, matches)
+	return b.ensureDatabaseEnrollmentState(ctx, writer, writePath, value, read, matches)
 }
 
-func (b baoClient) ensureDatabaseEnrollmentState(ctx context.Context, token, writePath string, value any,
+func (b databaseEnrollmentClient) ensureDatabaseEnrollmentState(ctx context.Context, writer, writePath string, value any,
 	read func() (map[string]any, error), matches func(map[string]any) bool,
 ) (map[string]any, error) {
 	data, err := read()
@@ -403,7 +461,7 @@ func (b baoClient) ensureDatabaseEnrollmentState(ctx context.Context, token, wri
 		if err != nil {
 			return nil, errors.New("could not encode OpenBao database enrollment record")
 		}
-		writeErr = b.call(ctx, http.MethodPost, writePath, token, body, nil)
+		writeErr = b.write(ctx, writePath, writer, body)
 		data, err = read()
 	}
 	if err != nil || !matches(data) {
@@ -429,7 +487,9 @@ func (b baoClient) observeDatabaseEnrollment(ctx context.Context, method, token,
 	if err != nil {
 		return nil, errors.New("invalid OpenBao database enrollment readback")
 	}
-	request.Header.Set("X-Vault-Token", token)
+	if token != "" {
+		request.Header.Set("X-Vault-Token", token)
+	}
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("Cache-Control", "no-store")
 	response, err := b.http.Do(request)

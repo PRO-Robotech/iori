@@ -17,6 +17,7 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
+	"github.com/PRO-Robotech/iori/internal/databaseidentity"
 	"github.com/PRO-Robotech/iori/internal/deploymentrender"
 	"github.com/PRO-Robotech/iori/internal/effectreadback"
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
@@ -96,6 +97,14 @@ func readTestPlanInventory(ctx context.Context, key ProjectionKey, inventory Des
 	return inventory.ReadDesired(ctx, key)
 }
 
+func testDatabaseNamespace(s workloaddelivery.Scope) string {
+	return databaseidentity.OpenBaoNamespace(s.InstallationID, s.AccountID, s.ProjectID, s.ApplicationID, s.EnvironmentID)
+}
+
+func testDatabaseEnrollment() databaseidentity.OpenBaoEnrollment {
+	return databaseidentity.OpenBaoEnrollment{Generation: "4502e5cf-b1b2-4895-80d4-251dd29c1376", NamespaceID: "ns-integration", MountAccessor: "kv_database"}
+}
+
 func TestManagedDeploymentACLChecksDatabasePreparationThroughReadback(t *testing.T) {
 	f, original, _ := managedDeploymentACLFixture(t)
 	config, pin := original.config, original.pin
@@ -109,7 +118,8 @@ func TestManagedDeploymentACLChecksDatabasePreparationThroughReadback(t *testing
 	saveManagedACLSpec(t, f.target)
 	vault := config.Endpoint
 	vault.KVMount = "database"
-	fact := referencemeta.DatabaseWorkloadBinding{Selector: selector, Vault: vault, SourceRevision: "2", SourceDigest: journalTestDigest("b"),
+	vault.Namespace = testDatabaseNamespace(original.deliveryScope(f.delivery.Profile.Scope, ""))
+	fact := referencemeta.DatabaseWorkloadBinding{Selector: selector, Vault: vault, Enrollment: testDatabaseEnrollment(), SourceRevision: "2", SourceDigest: journalTestDigest("b"),
 		Reference: workloaddelivery.Reference{Path: "database/data/notes-v2", Version: "7"}}
 	var slot *WorkloadSlot
 	var revoked bool
@@ -142,14 +152,14 @@ func TestManagedDeploymentACLChecksDatabasePreparationThroughReadback(t *testing
 	}
 	ctx := t.Context()
 	current, err := slot.managedDeployment(ctx)
-	if err != nil || current == nil || len(current.databaseFacts) != 1 || !slices.Contains(current.rules,
+	if err != nil || current == nil || len(current.databaseFacts) != 1 || slices.Contains(current.rules,
 		vaultgrant.ACLProfile{Path: fact.Reference.Path, Capability: "read"}) {
-		t.Fatalf("database preparation did not derive the ACL: %v", err)
+		t.Fatalf("database preparation failed or exposed a child path in the primary ACL: %v", err)
 	}
 	plan := *f.delivery.Profile
 	plan.LaunchPlanDigest, plan.ACLDigest = current.scope.LaunchPlanDigest, ""
 	plan.Bindings, plan.Render, err = deploymentrender.ResolveNativeBindings(pin.Address, pin.ComponentID, config.Endpoint,
-		config.DatabaseMounts, f.target, []referencemeta.DatabaseWorkloadBinding{fact})
+		config.DatabaseMounts, f.target, []referencemeta.DatabaseWorkloadBinding{fact}, slot.deliveryScope(f.delivery.Profile.Scope, ""))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -164,7 +174,7 @@ func TestManagedDeploymentACLChecksDatabasePreparationThroughReadback(t *testing
 	}
 	position := slices.IndexFunc(plan.Render, func(entry effectreadback.WorkloadRenderBinding) bool { return entry.Slot == selector.Slot })
 	accepted := plan.Render[position]
-	plan.Render[position] = effectreadback.NewWorkloadRenderBinding(accepted.Slot, accepted.VaultDataPath, 8, accepted.Key, accepted.FileName)
+	plan.Render[position].VaultKVVersion = 8
 	if _, err := check(); !errors.Is(err, ErrProjectionNotReady) {
 		t.Fatalf("a different physical version was accepted under the same ACL: %v", err)
 	}
@@ -398,7 +408,7 @@ func managedPolicyTestPlan(t *testing.T, fixture *managedACLFixture, slot *Workl
 	if err != nil || selection == nil {
 		t.Fatalf("selection = %+v, %v", selection, err)
 	}
-	bindings, render, err := deploymentrender.ResolveNativeBindings(slot.pin.Address, slot.pin.ComponentID, slot.config.Endpoint, nil, fixture.target, nil)
+	bindings, render, err := deploymentrender.ResolveNativeBindings(slot.pin.Address, slot.pin.ComponentID, slot.config.Endpoint, nil, fixture.target, nil, workloaddelivery.Scope{})
 	if err != nil {
 		t.Fatal(err)
 	}

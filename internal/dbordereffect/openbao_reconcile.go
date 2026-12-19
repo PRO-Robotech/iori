@@ -94,6 +94,14 @@ func (r *OpenBaoBindingReconciler) Reconcile(ctx context.Context, order dbordero
 		}
 		return observation, nil
 	}
+	if r.observer.cfg.EnvironmentScoped {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, observation.ValidUntil)
+		defer cancel()
+		if ctx.Err() != nil {
+			return empty, ErrUnresolvedOpenBaoBinding
+		}
+	}
 	proof, err := r.signOutcome(ctx, observation)
 	if err != nil || len(proof) == 0 || len(proof) > maxProofSize || ctx.Err() != nil {
 		return empty, bindingPortError(err)

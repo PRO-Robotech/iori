@@ -68,7 +68,7 @@ func ReadNativeDatabaseBindings(ctx context.Context, target *ioriv1.ControllerTa
 // coordinates from the accepted Deployment specification. Database references
 // require exact metadata from the database owner.
 func ResolveNativeBindings(address store.Address, componentID string, vault vaultkv.Endpoint, databaseMounts []string,
-	target *ioriv1.ControllerTarget, database []referencemeta.DatabaseWorkloadBinding,
+	target *ioriv1.ControllerTarget, database []referencemeta.DatabaseWorkloadBinding, scope workloaddelivery.Scope,
 ) ([]statusevidence.Binding, []effectreadback.WorkloadRenderBinding, error) {
 	bindings, err := nativeComponentBindings(target, componentID)
 	if err != nil {
@@ -76,6 +76,9 @@ func ResolveNativeBindings(address store.Address, componentID string, vault vaul
 	}
 	if len(database) > len(bindings) {
 		return nil, nil, workloadfence.ErrInvalid
+	}
+	if len(database) != 0 && !nativeDatabaseScope(scope, address, componentID, target) {
+		return nil, nil, workloadfence.ErrDenied
 	}
 	db := make(map[string]referencemeta.DatabaseWorkloadBinding, len(database))
 	for _, entry := range database {
@@ -91,18 +94,22 @@ func ResolveNativeBindings(address store.Address, componentID string, vault vaul
 		ref := binding.GetRef()
 		entry := statusevidence.Binding{Kind: binding.GetKind(), ID: ref.GetId(), Version: ref.GetVersion(), Slot: slot}
 		version := int64(1)
-		var path string
+		var path, digest string
 		if entry.Kind == "database" {
 			record, found := db[slot]
 			if !found {
 				return nil, nil, workloadfence.ErrUnavailable
 			}
 			expected := nativeDatabaseSelector(binding)
-			if record.Selector != expected || !record.ValidFor(vault, databaseMounts) {
+			if record.Selector != expected || !record.ValidForScope(vault, databaseMounts, scope) {
 				return nil, nil, workloadfence.ErrDenied
 			}
 			version, _ = strconv.ParseInt(record.Reference.Version, 10, 64)
 			path = record.Reference.Path
+			digest, err = record.BindingDigest()
+			if err != nil {
+				return nil, nil, workloadfence.ErrDenied
+			}
 			delete(db, slot)
 		} else {
 			var err error
@@ -111,13 +118,23 @@ func ResolveNativeBindings(address store.Address, componentID string, vault vaul
 				return nil, nil, err
 			}
 		}
-		physical = append(physical, effectreadback.NewWorkloadRenderBinding(slot, path, version, key, "binding-"+strings.ToLower(slot)+".json"))
+		render := effectreadback.NewWorkloadRenderBinding(slot, path, version, key, "binding-"+strings.ToLower(slot)+".json")
+		render.DatabaseBindingDigest = digest
+		physical = append(physical, render)
 		logical = append(logical, entry)
 	}
 	if len(db) != 0 {
 		return nil, nil, workloadfence.ErrDenied
 	}
 	return logical, physical, nil
+}
+
+func nativeDatabaseScope(scope workloaddelivery.Scope, address store.Address, componentID string, target *ioriv1.ControllerTarget) bool {
+	summary, snapshot := target.GetTarget(), target.GetCurrent()
+	return scope.ValidForPreparation() && scope.AccountID == address.AccountID && scope.ProjectID == address.ProjectID &&
+		scope.ApplicationID == address.ApplicationID && scope.EnvironmentID == address.EnvironmentID && scope.ComponentID == componentID &&
+		scope.AssignmentGeneration == strconv.FormatInt(summary.GetGeneration(), 10) && scope.Revision == strconv.FormatInt(snapshot.GetRevision(), 10) &&
+		summary.GetRevision() == snapshot.GetRevision()
 }
 
 // NativeDatabaseSelectors derives the complete ordered database selector set

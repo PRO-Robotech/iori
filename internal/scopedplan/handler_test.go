@@ -134,7 +134,7 @@ func TestScopedPlanRequiresExactSignedBracketAndLateEffect(t *testing.T) {
 			}
 			if err != nil || result == nil || len(result.Outcomes) != 3 ||
 				result.Plan.Scope.AssignmentGeneration != f.target.Target.Generation ||
-				int64(result.Plan.Render[0].VaultKVVersion) != 9223372036854775807 {
+				int64(result.Plan.Render[0].VaultKVVersion) != 9223372036854775807 || result.Plan.Render[0].DatabaseBindingDigest != planDigest("d") {
 				t.Fatal("received Plan lost its exact native identity or outcomes", err)
 			}
 			for i, outcome := range result.Outcomes {
@@ -244,7 +244,7 @@ func newPlanFixtureWithLayouts(t *testing.T, layouts []workloadobservation.PlanO
 	}
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	f.req = workloadgrant.Request{AttemptID: uuid.NewString(), StartedAt: now, Deadline: now.Add(vaultkv.MaxOperationTime),
-		Endpoint: endpoint, Reference: workloaddelivery.Reference{Path: "kv/data/db/example", Version: "9223372036854775807"}, Keys: []string{"url"},
+		Endpoint: endpoint, Reference: workloaddelivery.Reference{Path: "kv/data/db/example", Version: "9223372036854775807"}, Keys: []string{"url"}, DatabaseBindingDigests: []string{planDigest("d")},
 		Approval: workloadgrant.Approval{
 			Scope: workloaddelivery.Scope{InstallationID: key.InstallationID, ClusterID: cluster, AccountID: address.AccountID,
 				ProjectID: address.ProjectID, ApplicationID: address.ApplicationID, EnvironmentID: address.EnvironmentID,
@@ -461,7 +461,7 @@ func (f *planFixture) FindApprovedWorkloadPlan(_ context.Context, query effectre
 		"aclDigest": approval.ACLDigest, "launchPlanDigest": approval.Scope.LaunchPlanDigest, "profileDigest": approval.Scope.ProfileDigest,
 		"bindings": []map[string]string{{"kind": "database", "id": "example", "version": "v1", "slot": "DATABASE_URL"}},
 		"render": []map[string]string{{"slot": "DATABASE_URL", "envName": "DATABASE_URL", "vaultDataPath": f.req.Reference.Path,
-			"vaultKvVersion": f.req.Reference.Version, "key": "url", "fileName": "database-url"}},
+			"vaultKvVersion": f.req.Reference.Version, "databaseBindingDigest": planDigest("d"), "key": "url", "fileName": "database-url"}},
 		"directDelivery": effectreadback.DirectDeliveryPlan{ConfigMap: "delivery-material", MaterialDigest: approval.Query.MaterialDigest,
 			SubjectTokenAudience: approval.ProfileTokenAudience, FederationTokenAudience: f.req.Token.Issuer},
 	})

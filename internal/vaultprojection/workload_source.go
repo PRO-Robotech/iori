@@ -10,7 +10,6 @@ import (
 	"reflect"
 	"slices"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -152,6 +151,7 @@ type workloadCurrent struct {
 type workloadDatabaseBinding struct {
 	selector  referencemeta.DatabaseWorkloadSelector
 	reference workloaddelivery.Reference
+	digest    string
 }
 
 func (s *WorkloadSlot) current(ctx context.Context) (*workloadCurrent, error) {
@@ -357,7 +357,7 @@ func readWorkloadRules(current *workloadCurrent, address store.Address, config C
 		binding, exists := bySlot[render.Slot]
 		reference := workloaddelivery.Reference{Path: render.VaultDataPath, Version: strconv.FormatInt(int64(render.VaultKVVersion), 10)}
 		if !exists || !workloaddelivery.ValidBinding(workloaddelivery.Binding{
-			Kind: binding.Kind, Key: render.Key, FileName: render.FileName, Reference: reference}) {
+			Kind: binding.Kind, Key: render.Key, FileName: render.FileName, Reference: reference, DatabaseBindingDigest: render.DatabaseBindingDigest}) {
 			return false
 		}
 		acl := vaultgrant.ACLProfile{Path: reference.Path, Capability: "read"}
@@ -367,7 +367,7 @@ func readWorkloadRules(current *workloadCurrent, address store.Address, config C
 			}
 			current.database = append(current.database, workloadDatabaseBinding{
 				selector:  referencemeta.DatabaseWorkloadSelector{Slot: binding.Slot, SourceID: binding.ID, Version: binding.Version, Key: render.Key},
-				reference: reference,
+				reference: reference, digest: render.DatabaseBindingDigest,
 			})
 		} else {
 			version, err := strconv.ParseInt(binding.Version, 10, 64)
@@ -382,9 +382,11 @@ func readWorkloadRules(current *workloadCurrent, address store.Address, config C
 			}
 			current.bindings = append(current.bindings, RuntimeBinding{Kind: binding.Kind, ResourceID: binding.ID,
 				Version: binding.Version, Key: render.Key, Path: reference.Path, PhysicalVersion: reference.Version})
+			// This policy belongs to the primary JWT namespace. Database
+			// credentials are read in the registered child namespace only.
+			current.rules = append(current.rules, acl)
 		}
 		delete(bySlot, render.Slot)
-		current.rules = append(current.rules, acl)
 	}
 	return len(bySlot) == 0
 }
@@ -402,6 +404,9 @@ func (s *WorkloadSlot) authorizePlan(ctx context.Context, current *workloadCurre
 	}
 	if len(current.database) == 0 {
 		return true, nil, nil
+	}
+	if s.database == nil {
+		return false, nil, ErrProjectionUnavailable
 	}
 	selectors := make([]referencemeta.DatabaseWorkloadSelector, len(current.database))
 	for i, binding := range current.database {
@@ -422,16 +427,17 @@ func (s *WorkloadSlot) authorizePlan(ctx context.Context, current *workloadCurre
 	matchesPlan := true
 	for i, fact := range observed {
 		expected := current.database[i]
-		endpoint := s.config.Endpoint
-		endpoint.KVMount, _, _ = strings.Cut(fact.Reference.Path, "/data/")
-		revision, err := strconv.ParseInt(fact.SourceRevision, 10, 64)
-		if fact.Selector != expected.selector || fact.Vault != endpoint || !fact.Reference.Valid() ||
-			!slices.Contains(s.config.DatabaseMounts, endpoint.KVMount) || err != nil || revision < 1 ||
-			strconv.FormatInt(revision, 10) != fact.SourceRevision || !workloaddelivery.ValidMaterialDigest(fact.SourceDigest) {
+		if fact.Selector != expected.selector || !fact.ValidForScope(s.config.Endpoint, s.config.DatabaseMounts, current.scope) {
+			return false, nil, ErrProjectionUnavailable
+		}
+		digest, err := fact.BindingDigest()
+		if err != nil {
 			return false, nil, ErrProjectionUnavailable
 		}
 		if fact.Reference != expected.reference {
 			matchesPlan = false
+		} else if digest != expected.digest {
+			return false, nil, ErrProjectionUnavailable
 		}
 	}
 	return matchesPlan, observed, nil

@@ -29,9 +29,9 @@ const (
 	proofType            = "iori-vault-workload-operation+jwt"
 	observationProofType = "iori-vault-workload-observation+jwt"
 	// MaxProofBytes accommodates one 2 KiB Vault path and the selected keys
-	// of all 32 bindings that can refer to one document in a launch plan.
+	// and database digests of all 32 bindings for one launch-plan document.
 	MaxProofBytes = 24 << 10
-	maxKeys       = 32
+	maxBindings   = 32
 )
 
 var (
@@ -93,18 +93,20 @@ type JobProvenance struct {
 }
 
 // Request is one exact, time-limited read at the pinned KV v2 endpoint.
-// Keys must be sorted and unique. The caller must obtain Approval and the selected keys from trusted
-// readers before signing. The verifier authenticates the proof and binds the
-// token. The Vault guard still has to check current approval and keys, compare
-// the observed HTTP request and durably consume AttemptID before using it.
+// Keys and database binding digests must be sorted and unique. Digests are
+// present only for database reads. The caller obtains approval and bindings
+// from trusted readers before signing. The Vault guard still checks current
+// approval and bindings, compares the observed HTTP request and durably
+// consumes AttemptID before using it.
 type Request struct {
-	AttemptID           string
-	StartedAt, Deadline time.Time
-	Approval            Approval
-	Endpoint            vaultkv.Endpoint
-	Reference           workloaddelivery.Reference
-	Keys                []string
-	Token               vaultgrant.ProtectedToken
+	AttemptID              string
+	StartedAt, Deadline    time.Time
+	Approval               Approval
+	Endpoint               vaultkv.Endpoint
+	Reference              workloaddelivery.Reference
+	Keys                   []string
+	DatabaseBindingDigests []string
+	Token                  vaultgrant.ProtectedToken
 }
 
 // VerifiedSignedMetadata is a delivery signer's authenticated statement about
@@ -113,13 +115,14 @@ type Request struct {
 // The Vault guard must use Verify with the original credential to obtain a
 // workload Request for its independent checks before Consume and Vault access.
 type VerifiedSignedMetadata struct {
-	attemptID           string
-	startedAt, deadline time.Time
-	approval            Approval
-	endpoint            vaultkv.Endpoint
-	reference           workloaddelivery.Reference
-	keys                []string
-	proofDigest         string
+	attemptID              string
+	startedAt, deadline    time.Time
+	approval               Approval
+	endpoint               vaultkv.Endpoint
+	reference              workloaddelivery.Reference
+	keys                   []string
+	databaseBindingDigests []string
+	proofDigest            string
 }
 
 func (m VerifiedSignedMetadata) AttemptID() string                     { return m.attemptID }
@@ -129,6 +132,9 @@ func (m VerifiedSignedMetadata) Approval() Approval                    { return 
 func (m VerifiedSignedMetadata) Endpoint() vaultkv.Endpoint            { return m.endpoint }
 func (m VerifiedSignedMetadata) Reference() workloaddelivery.Reference { return m.reference }
 func (m VerifiedSignedMetadata) Keys() []string                        { return slices.Clone(m.keys) }
+func (m VerifiedSignedMetadata) DatabaseBindingDigests() []string {
+	return slices.Clone(m.databaseBindingDigests)
+}
 
 // ProofDigest binds the exact signed compact proof as a canonical SHA-256 digest.
 func (m VerifiedSignedMetadata) ProofDigest() string { return m.proofDigest }
@@ -230,7 +236,8 @@ func (v *Verifier) verify(now time.Time, compact string, token vaultgrant.Protec
 	}
 	request := Request{
 		AttemptID: metadata.attemptID, StartedAt: metadata.startedAt, Deadline: metadata.deadline,
-		Approval: metadata.approval, Endpoint: metadata.endpoint, Reference: metadata.reference, Keys: metadata.keys, Token: token,
+		Approval: metadata.approval, Endpoint: metadata.endpoint, Reference: metadata.reference, Keys: metadata.keys,
+		DatabaseBindingDigests: metadata.databaseBindingDigests, Token: token,
 	}
 	if !request.validToken(v.config) {
 		return Request{}, ErrProof
@@ -282,6 +289,7 @@ func (r Request) valid(config Config, issued, now time.Time) bool {
 	metadata := VerifiedSignedMetadata{
 		attemptID: r.AttemptID, startedAt: r.StartedAt, deadline: r.Deadline,
 		approval: r.Approval, endpoint: r.Endpoint, reference: r.Reference, keys: r.Keys,
+		databaseBindingDigests: r.DatabaseBindingDigests,
 	}
 	return metadata.valid(config, issued, now) && r.validToken(config)
 }
@@ -289,7 +297,8 @@ func (r Request) valid(config Config, issued, now time.Time) bool {
 func (m VerifiedSignedMetadata) valid(config Config, issued, now time.Time) bool {
 	return jwsv1.ValidJTI(m.attemptID) && validWindow(m.startedAt, issued, m.deadline, now) &&
 		m.endpoint == config.Endpoint && m.approval.valid(config) &&
-		m.reference.Valid() && strings.HasPrefix(m.reference.Path, config.Endpoint.KVMount+"/data/") && validKeys(m.keys)
+		m.reference.Valid() && strings.HasPrefix(m.reference.Path, config.Endpoint.KVMount+"/data/") &&
+		validKeys(m.keys) && validDatabaseBindingDigests(m.databaseBindingDigests)
 }
 
 func (r Request) validToken(config Config) bool {
@@ -363,11 +372,26 @@ func validOAuthIdentifier(value string) bool {
 }
 
 func validKeys(keys []string) bool {
-	if len(keys) == 0 || len(keys) > maxKeys {
+	if len(keys) == 0 || len(keys) > maxBindings {
 		return false
 	}
 	for i, key := range keys {
 		if !vaultinput.ValidKey(key) || (i > 0 && keys[i-1] >= key) {
+			return false
+		}
+	}
+	return true
+}
+
+func validDatabaseBindingDigests(digests []string) bool {
+	if digests == nil {
+		return true
+	}
+	if len(digests) == 0 || len(digests) > maxBindings {
+		return false
+	}
+	for i, digest := range digests {
+		if !workloaddelivery.ValidMaterialDigest(digest) || (i > 0 && digests[i-1] >= digest) {
 			return false
 		}
 	}

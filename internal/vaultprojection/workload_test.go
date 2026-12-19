@@ -161,6 +161,11 @@ func TestWorkloadDatabaseProjectionRequiresCurrentOwnerMapping(t *testing.T) {
 		{name: "current ACL and matching mapping", wantProof: true, ownerReads: 2},
 		{name: "access revoked", change: func(*referencemeta.DatabaseWorkloadBinding) bool { return false }, ownerReads: 2},
 		{name: "physical version changed", change: func(f *referencemeta.DatabaseWorkloadBinding) bool { f.Reference.Version = "18"; return true }, ownerReads: 2},
+		{name: "mount replaced", change: func(f *referencemeta.DatabaseWorkloadBinding) bool {
+			f.Enrollment.MountAccessor = "kv_replaced"
+			return true
+		},
+			wantErr: ErrProjectionUnavailable, ownerReads: 2},
 		{name: "source epoch changed", change: func(f *referencemeta.DatabaseWorkloadBinding) bool { f.SourceRevision = "3"; return true },
 			wantErr: ErrProjectionUnavailable, ownerReads: 2},
 		{name: "different Vault namespace", change: func(f *referencemeta.DatabaseWorkloadBinding) bool { f.Vault.Namespace = "other"; return true },
@@ -176,6 +181,15 @@ func TestWorkloadDatabaseProjectionRequiresCurrentOwnerMapping(t *testing.T) {
 			plan.Render = append(plan.Render, effectreadback.WorkloadRenderBinding{Slot: "DB_DSN", EnvName: "DB_DSN",
 				VaultDataPath: dbPath, VaultKVVersion: 17, Key: "dsn", FileName: "dsn.json"})
 			wantSelector := referencemeta.DatabaseWorkloadSelector{Slot: "DB_DSN", SourceID: "postgres", Version: "v2", Key: "dsn"}
+			endpoint := slot.config.Endpoint
+			endpoint.KVMount, endpoint.Namespace = dbMount, testDatabaseNamespace(f.query.Scope)
+			enrolled := referencemeta.DatabaseWorkloadBinding{Selector: wantSelector, Vault: endpoint, Enrollment: testDatabaseEnrollment(),
+				Reference: workloaddelivery.Reference{Path: dbPath, Version: "17"}, SourceRevision: "2", SourceDigest: journalTestDigest("c")}
+			digest, err := enrolled.BindingDigest()
+			if err != nil {
+				t.Fatal(err)
+			}
+			plan.Render[len(plan.Render)-1].DatabaseBindingDigest = digest
 			calls := 0
 			slot.database = databaseBindingFunc(func(_ context.Context, q referencemeta.DatabaseWorkloadQuery) ([]referencemeta.DatabaseWorkloadBinding, error) {
 				calls++
@@ -183,16 +197,13 @@ func TestWorkloadDatabaseProjectionRequiresCurrentOwnerMapping(t *testing.T) {
 					!slices.Equal(q.Selectors, []referencemeta.DatabaseWorkloadSelector{wantSelector}) {
 					t.Fatalf("database lookup escaped the workload and selectors: %+v", q)
 				}
-				endpoint := slot.config.Endpoint
-				endpoint.KVMount = dbMount
-				fact := referencemeta.DatabaseWorkloadBinding{Selector: wantSelector, Vault: endpoint,
-					Reference: workloaddelivery.Reference{Path: dbPath, Version: "17"}, SourceRevision: "2", SourceDigest: journalTestDigest("c")}
+				fact := enrolled
 				if calls == 2 && tc.change != nil && !tc.change(&fact) {
 					return nil, nil
 				}
 				return []referencemeta.DatabaseWorkloadBinding{fact}, nil
 			})
-			f.applyRules(t, []vaultgrant.ACLProfile{{Path: secondRulePath, Capability: "read"}, {Path: dbPath, Capability: "read"}})
+			f.applyRules(t, []vaultgrant.ACLProfile{{Path: secondRulePath, Capability: "read"}})
 			got, err := f.reader.ReadWorkloadProjection(t.Context(), f.query)
 			if (got != nil) != tc.wantProof || !errors.Is(err, tc.wantErr) || calls != tc.ownerReads || len(f.requests) != calls {
 				t.Fatalf("proof=%v, err=%v, database calls=%d, IAM calls=%d", got, err, calls, len(f.requests))

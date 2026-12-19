@@ -74,13 +74,15 @@ func launchPlanDigest(image registry.LaunchImage, carrierImage string, render []
 			return "", registry.ErrInvalidLaunch
 		}
 	}
-	for _, entry := range render {
-		if entry.VaultKVVersion <= 0 {
+	entries := append([]effectreadback.WorkloadRenderBinding{}, render...)
+	slices.SortFunc(entries, compareRenderSlot)
+	for i, entry := range entries {
+		if entry.Slot == "" || (i > 0 && entries[i-1].Slot == entry.Slot) || entry.EnvName != entry.Slot ||
+			!utf8.ValidString(entry.Slot) || !utf8.ValidString(entry.Key) || !utf8.ValidString(entry.FileName) || !utf8.ValidString(entry.VaultDataPath) ||
+			entry.VaultKVVersion <= 0 || (entry.DatabaseBindingDigest != "" && !workloaddelivery.ValidMaterialDigest(entry.DatabaseBindingDigest)) {
 			return "", registry.ErrInvalidLaunch
 		}
 	}
-	entries := append([]effectreadback.WorkloadRenderBinding{}, render...)
-	slices.SortFunc(entries, compareRenderSlot)
 	raw, err := json.Marshal(struct {
 		Version           int                                    `json:"version"`
 		ImageReference    string                                 `json:"imageReference"`
@@ -109,12 +111,16 @@ func renderBindings(declaration []*ioriv1.EnvBinding, plan *effectreadback.Workl
 	}
 	approved := make(map[string]statusevidence.Binding, len(plan.Bindings))
 	for _, binding := range plan.Bindings {
+		if _, duplicate := approved[binding.Slot]; duplicate {
+			return nil, denied("duplicate approved binding slot")
+		}
 		approved[binding.Slot] = binding
 	}
 	physical := make(map[string]effectreadback.WorkloadRenderBinding, len(plan.Render))
 	files := make(map[string]bool, len(plan.Render))
 	for _, entry := range plan.Render {
-		if files[entry.FileName] || !identifier.MatchString(entry.FileName) || !validVaultPath(entry.VaultDataPath, 2048) ||
+		_, duplicate := physical[entry.Slot]
+		if duplicate || files[entry.FileName] || !identifier.MatchString(entry.FileName) || !validVaultPath(entry.VaultDataPath, 2048) ||
 			!strings.Contains(entry.VaultDataPath, "/data/") || entry.VaultKVVersion <= 0 {
 			return nil, denied("approved Vault path, KV version or binding file is outside the supported render profile")
 		}
@@ -129,9 +135,14 @@ func renderBindings(declaration []*ioriv1.EnvBinding, plan *effectreadback.Workl
 			binding.Version != declared.GetRef().GetVersion() || entry.EnvName != slot || entry.Key != declared.GetKey() {
 			return nil, denied("approved kind, version, key or environment slot differs from the declaration")
 		}
-		if binding.Kind != "database" && entry.VaultKVVersion != 1 {
-			return nil, denied("approved Iori-managed Vault path must use KV version 1")
+		if binding.Kind == "database" {
+			if !workloaddelivery.ValidMaterialDigest(entry.DatabaseBindingDigest) {
+				return nil, denied("approved database binding requires a pinned owner mapping")
+			}
+		} else if entry.VaultKVVersion != 1 || entry.DatabaseBindingDigest != "" {
+			return nil, denied("approved Iori-managed Vault path must use KV version 1 and omit the database binding digest")
 		}
+		delete(approved, slot)
 	}
 	entries := slices.Clone(plan.Render)
 	slices.SortFunc(entries, compareRenderSlot)

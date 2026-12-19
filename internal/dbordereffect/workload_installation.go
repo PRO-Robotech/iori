@@ -43,7 +43,7 @@ func NewInstalledDatabaseApprover(registry dborderowner.Config, profiles []Datab
 	for _, p := range profiles {
 		cfg := DatabaseWorkloadApprovalConfig{
 			Key:           workloadfence.Key{InstallationID: registry.Scope.InstallationID, Address: registry.Scope.Address, OwnerID: p.OwnerID, TargetID: p.TargetID},
-			DatabaseVault: registry.Vault, ClusterID: registry.ClusterID, ComponentID: p.ComponentID,
+			DatabaseVault: registry.Vault, environmentScoped: registry.EnvironmentScoped, ClusterID: registry.ClusterID, ComponentID: p.ComponentID,
 			ProfileID: p.ProfileID, ProfileDigest: p.ProfileDigest, VaultAudience: p.VaultAudience,
 			FederationAudience: p.FederationAudience, Targets: p.Targets, Launch: p.Launch, Material: p.Material,
 			PreparationIdentity: p.PreparationIdentity,

@@ -13,6 +13,7 @@ import (
 	"unicode"
 
 	"github.com/google/uuid"
+	"github.com/gowebpki/jcs"
 
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/PRO-Robotech/iori/internal/statusevidence"
@@ -85,9 +86,28 @@ type WorkloadRenderBinding struct {
 	EnvName       string `json:"envName"`
 	VaultDataPath string `json:"vaultDataPath"`
 	// Encode the version as a string so the canonical launch digest preserves all int64 values.
-	VaultKVVersion decimal `json:"vaultKvVersion,omitempty"`
-	Key            string  `json:"key"`
-	FileName       string  `json:"fileName"`
+	VaultKVVersion        decimal `json:"vaultKvVersion,omitempty"`
+	Key                   string  `json:"key"`
+	FileName              string  `json:"fileName"`
+	DatabaseBindingDigest string  `json:"databaseBindingDigest,omitempty"`
+}
+
+func (binding *WorkloadRenderBinding) UnmarshalJSON(raw []byte) error {
+	type fields WorkloadRenderBinding
+	var parsed WorkloadRenderBinding
+	wire := struct {
+		*fields
+		Digest json.RawMessage `json:"databaseBindingDigest"`
+	}{fields: (*fields)(&parsed)}
+	if err := json.Unmarshal(raw, &wire); err != nil {
+		return errMalformedEvidence
+	}
+	if wire.Digest != nil && (json.Unmarshal(wire.Digest, &parsed.DatabaseBindingDigest) != nil ||
+		!workloaddelivery.ValidMaterialDigest(parsed.DatabaseBindingDigest)) {
+		return errMalformedEvidence
+	}
+	*binding = parsed
+	return nil
 }
 
 // NewWorkloadRenderBinding preserves the full physical KV version on the wire.
@@ -247,7 +267,7 @@ func decodeWorkloadPlan(value *wireValue, query WorkloadPlanQuery, target store.
 		value.ValidFrom != nil || value.ValidThrough != nil {
 		return nil, errMalformedEvidence
 	}
-	data, bindings, err := decodeWorkloadPlanData(value.Data, query.ProfileID)
+	data, bindings, err := decodeWorkloadPlanData(value.Data, query.ProfileID, true)
 	if err != nil || !pinnedWorkloadRender(data.Render) {
 		return nil, errMalformedEvidence
 	}
@@ -266,7 +286,7 @@ func (data workloadPlanData) workloadPlan(scope statusevidence.Scope, target sto
 	}
 }
 
-func decodeWorkloadPlanData(raw []byte, profileID string) (workloadPlanData, []statusevidence.Binding, error) {
+func decodeWorkloadPlanData(raw []byte, profileID string, requireBindingDigest bool) (workloadPlanData, []statusevidence.Binding, error) {
 	var data workloadPlanData
 	if decodeObject(raw, &data) != nil || !wireIDPattern.MatchString(data.ProfileID) ||
 		(profileID != "" && profileID != data.ProfileID) || !referencePattern.MatchString(data.ClusterID) ||
@@ -277,7 +297,8 @@ func decodeWorkloadPlanData(raw []byte, profileID string) (workloadPlanData, []s
 		return workloadPlanData{}, nil, errMalformedEvidence
 	}
 	bindings, err := bindingEvidence(data.Bindings)
-	if err != nil || !matchingWorkloadRender(bindings, data.Render, data.DirectDelivery != nil) {
+	if _, canonicalErr := jcs.Transform(raw); canonicalErr != nil || err != nil ||
+		!matchingWorkloadRender(bindings, data.Render, data.DirectDelivery != nil, requireBindingDigest) {
 		return workloadPlanData{}, nil, errMalformedEvidence
 	}
 	return data, bindings, nil
@@ -302,7 +323,7 @@ func validDirectTokenAudiences(subject, federation, vault string) bool {
 		!strings.ContainsFunc(vault, unicode.IsSpace)
 }
 
-func matchingWorkloadRender(bindings []statusevidence.Binding, render []WorkloadRenderBinding, direct bool) bool {
+func matchingWorkloadRender(bindings []statusevidence.Binding, render []WorkloadRenderBinding, direct, requireBindingDigest bool) bool {
 	slots := make(map[string]string, len(bindings))
 	for _, binding := range bindings {
 		slots[binding.Slot] = binding.Kind
@@ -317,11 +338,19 @@ func matchingWorkloadRender(bindings []statusevidence.Binding, render []Workload
 			!literalVaultPath(entry.VaultDataPath, 2048) || !strings.Contains(entry.VaultDataPath, "/data/") {
 			return false
 		}
-		if direct && !workloaddelivery.ValidBinding(workloaddelivery.Binding{
-			Reference: workloaddelivery.Reference{Path: entry.VaultDataPath, Version: strconv.FormatInt(int64(entry.VaultKVVersion), 10)},
-			Kind:      kind, Key: entry.Key, FileName: entry.FileName,
-		}) {
+		digest := entry.DatabaseBindingDigest
+		if kind == "database" {
+			if (requireBindingDigest || digest != "") && !workloaddelivery.ValidMaterialDigest(digest) {
+				return false
+			}
+		} else if digest != "" {
 			return false
+		}
+		if direct {
+			reference := workloaddelivery.Reference{Path: entry.VaultDataPath, Version: strconv.FormatInt(int64(entry.VaultKVVersion), 10)}
+			if !reference.Valid() || !vaultinput.ValidKey(entry.Key) {
+				return false
+			}
 		}
 		delete(slots, entry.Slot)
 		files[entry.FileName] = struct{}{}

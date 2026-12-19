@@ -4,6 +4,7 @@
 package dbordereffect
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"errors"
@@ -12,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/PRO-Robotech/iori/internal/databaseidentity"
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
 )
 
@@ -66,23 +68,38 @@ func (j *testBindingIssuanceJournal) FindBindingIssuance(_ context.Context, orde
 
 func setupOpenBaoBindingIssuer(t *testing.T) (*OpenBaoBindingIssuer, *testBindingIssuanceJournal, OpenBaoBindingClaim, SignedOpenBaoBindingPermit) {
 	t.Helper()
+	return setupOpenBaoBindingIssuerForMode(t, false)
+}
+
+func setupOpenBaoBindingIssuerForMode(t *testing.T, scoped bool) (*OpenBaoBindingIssuer, *testBindingIssuanceJournal, OpenBaoBindingClaim, SignedOpenBaoBindingPermit) {
+	t.Helper()
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusTeapot) }))
 	t.Cleanup(server.Close)
 	brokerCfg, order, _ := brokerConfig(server)
 	audit := OpenBaoAuditSource{Vault: brokerCfg.Vault, DeviceID: "fixture", DeviceEpoch: brokerTestUID(7),
 		NamespaceID: "ns-fixture", MountAccessor: "kv_fixture"}
+	if scoped {
+		audit.Vault.Namespace = openBaoEnvironmentNamespace(order.Key.Scope)
+	}
 	public, private, err := ed25519.GenerateKey(nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	verifier, err := NewOpenBaoBindingIssuanceVerifier(audit, public)
+	var pin databaseidentity.OpenBaoEnrollment
+	var verifier func(context.Context, dborderowner.BindingIssuance, []byte) (bool, error)
+	if scoped {
+		pin = openBaoScopedEnrollment(audit, brokerTestUID(10))
+		verifier, err = NewScopedOpenBaoBindingIssuanceVerifier(order.Key.Scope, audit, pin.Generation, public)
+	} else {
+		verifier, err = NewOpenBaoBindingIssuanceVerifier(audit, public)
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
 	journal := &testBindingIssuanceJournal{verification: verifier}
 	issuer, err := newOpenBaoBindingIssuer(OpenBaoBindingIssuerConfig{Scope: order.Key.Scope, Audit: audit,
 		VaultPathPrefix: brokerTestPrefix, Identity: brokerCfg.Identity, ExpectedBinding: brokerCfg.ExpectedBinding,
-		FingerprintKeyID: brokerCfg.FingerprintKeyID, SigningKey: private,
+		FingerprintKeyID: brokerCfg.FingerprintKeyID, SigningKey: private, EnvironmentScoped: scoped, Generation: pin.Generation,
 		Mint: func(_ context.Context, claim OpenBaoBindingClaim) (OpenBaoBindingCredential, OpenBaoBindingIssuance, error) {
 			if !journal.permitChecked {
 				t.Fatal("mint happened before verified permit")
@@ -90,7 +107,7 @@ func setupOpenBaoBindingIssuer(t *testing.T) (*OpenBaoBindingIssuer, *testBindin
 			journal.mintCalls++
 			now := time.Now().UTC().Truncate(time.Microsecond)
 			issuance := OpenBaoBindingIssuance{Query: OpenBaoBindingIssuanceQuery{Source: audit, Claim: claim},
-				AccessorHash: testAuditHash("a"), CorrelationHash: testAuditHash("b"), IssuedAt: now, ExpiresAt: now.Add(time.Second)}
+				AccessorHash: testAuditHash("a"), CorrelationHash: testAuditHash("b"), IssuedAt: now, ExpiresAt: now.Add(time.Second), Enrollment: pin}
 			return OpenBaoBindingCredential{Claim: claim, Token: brokerTestToken, ExpiresAt: issuance.ExpiresAt}, issuance, nil
 		}}, journal)
 	if err != nil {
@@ -109,6 +126,54 @@ func setupOpenBaoBindingIssuer(t *testing.T) (*OpenBaoBindingIssuer, *testBindin
 		SignedOpenBaoBindingPermit{Permit: permit, Proof: []byte("signed permit")}
 }
 
+func TestOpenBaoBindingIssuerPersistsScopedPinsBeforeReleasingCredential(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		alter func(*databaseidentity.OpenBaoEnrollment)
+	}{
+		{name: "current pin"},
+		{name: "missing pin", alter: func(p *databaseidentity.OpenBaoEnrollment) { *p = databaseidentity.OpenBaoEnrollment{} }},
+		{name: "changed generation", alter: func(p *databaseidentity.OpenBaoEnrollment) { p.Generation = brokerTestUID(12) }},
+		{name: "changed namespace", alter: func(p *databaseidentity.OpenBaoEnrollment) { p.NamespaceID = "other-namespace" }},
+		{name: "changed mount", alter: func(p *databaseidentity.OpenBaoEnrollment) { p.MountAccessor = "kv_replacement" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			issuer, journal, claim, signed := setupOpenBaoBindingIssuerForMode(t, true)
+			if tc.alter != nil {
+				mint := issuer.cfg.Mint
+				issuer.cfg.Mint = func(ctx context.Context, claim OpenBaoBindingClaim) (OpenBaoBindingCredential, OpenBaoBindingIssuance, error) {
+					credential, issuance, err := mint(ctx, claim)
+					tc.alter(&issuance.Enrollment)
+					return credential, issuance, err
+				}
+			}
+			credential, err := issuer.IssueCredential(t.Context(), claim, signed)
+			if tc.alter != nil {
+				if !errors.Is(err, dborderowner.ErrUnavailable) || credential != (OpenBaoBindingCredential{}) || journal.confirmed {
+					t.Fatalf("a token escaped without the current WAL-confirmed pin: %v", err)
+				}
+				return
+			}
+			pin := openBaoScopedEnrollment(issuer.cfg.Audit, issuer.cfg.Generation)
+			if err != nil || !journal.confirmed || credential.Token == "" || journal.record.Enrollment != pin {
+				t.Fatalf("scoped issuance was not stored or released: %v", err)
+			}
+			query := OpenBaoBindingIssuanceQuery{Source: issuer.cfg.Audit, Claim: claim}
+			if evidence, err := issuer.ReadIssuance(t.Context(), query); err != nil || evidence.Enrollment != pin {
+				t.Fatalf("reading the original issuance lost its pin: %v", err)
+			}
+			body, err := bindingIssuanceProofBody(journal.record)
+			if err != nil || !bytes.Contains(body, []byte(pin.Generation)) || !bytes.Contains(body, []byte(pin.NamespaceID)) || !bytes.Contains(body, []byte(pin.MountAccessor)) {
+				t.Fatal("issuance proof does not cover the whole incarnation")
+			}
+			journal.record.Enrollment.Generation = brokerTestUID(12)
+			if _, err := issuer.ReadIssuance(t.Context(), query); !errors.Is(err, dborderowner.ErrDenied) {
+				t.Fatal("changed WAL pin was returned as issuance evidence")
+			}
+		})
+	}
+}
+
 func TestOpenBaoBindingIssuerReleasesOnlyWALConfirmedToken(t *testing.T) {
 	issuer, journal, claim, signed := setupOpenBaoBindingIssuer(t)
 	credential, err := issuer.IssueCredential(t.Context(), claim, signed)
@@ -122,6 +187,9 @@ func TestOpenBaoBindingIssuerReleasesOnlyWALConfirmedToken(t *testing.T) {
 		evidence.PermitProofDigest != journal.record.PermitProofDigest || evidence.AccessorHash != journal.record.AccessorHash ||
 		evidence.CorrelationHash != journal.record.CorrelationHash {
 		t.Fatalf("observer evidence not bound to the spent permit: %v", err)
+	}
+	if body, err := bindingIssuanceProofBody(journal.record); err != nil || bytes.Contains(body, []byte(`"Enrollment"`)) {
+		t.Fatal("legacy issuance proof format changed")
 	}
 	query.Source.DeviceEpoch = brokerTestUID(10)
 	if _, err := issuer.ReadIssuance(t.Context(), query); !errors.Is(err, dborderowner.ErrDenied) {

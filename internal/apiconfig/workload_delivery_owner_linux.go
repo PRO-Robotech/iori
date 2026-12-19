@@ -46,6 +46,7 @@ type workloadDeliveryOwnerConfiguration struct {
 	ObservationVault  workloadDeliveryVault           `json:"observationVault"`
 	Observation       protectedWorkloadObservation    `json:"observation"`
 	Routes            []workloadDeliveryGuardRoute    `json:"routes"`
+	JobDatabaseMount  string                          `json:"jobDatabaseMount,omitempty"`
 	JobIssuance       *jobIssuanceConfiguration       `json:"jobIssuance,omitempty"`
 	ClusterID         string                          `json:"clusterId,omitempty"`
 	NativeObservation *nativeVaultWorkloadObservation `json:"nativeObservation,omitempty"`
@@ -159,10 +160,28 @@ func (cfg workloadDeliveryOwnerConfiguration) validate() error {
 	return cfg.validateRoutes()
 }
 
+// Database routes inherit the primary Guard origin, TLS identity, signing
+// key and audience. A database mount cannot introduce another receiver.
+func (cfg workloadDeliveryOwnerConfiguration) databaseRoutes() []string {
+	if cfg.NativeObservation != nil {
+		return cfg.NativeObservation.DatabaseMounts
+	}
+	if cfg.JobDatabaseMount != "" {
+		return []string{cfg.JobDatabaseMount}
+	}
+	return nil
+}
+
 func (cfg workloadDeliveryOwnerConfiguration) validateRoutes() error {
 	primary := cfg.ObservationVault.endpoint(cfg.ObservationVault.KVMount)
 	if !exactHTTPSOrigin(primary.Origin) || primary.Validate() != nil {
 		return errors.New("workload delivery requires an exact protected Vault observation endpoint")
+	}
+	database := cfg.databaseRoutes()
+	if (cfg.JobDatabaseMount != "" && (cfg.NativeObservation != nil || cfg.Observation.Job == nil)) ||
+		(len(database) > 0 && (len(database) != 1 || primary.Namespace != "" || len(cfg.Routes) != 1 ||
+			!workloaddelivery.ValidDatabaseMounts(primary, database))) {
+		return errors.New("database delivery requires one installed mount on the primary Guard")
 	}
 	mounts := make(map[string]bool, len(cfg.Routes))
 	guardOrigins := make(map[string]bool, len(cfg.Routes))
@@ -379,23 +398,29 @@ func (cfg workloadDeliveryOwnerConfiguration) openRoutes(budget time.Duration) (
 				!ownerhttp.MatchesPeerURI(transport.ClientCertificate.Leaf, installationProxyInternalURI)) {
 			return nil, nil, nil, errors.New("installed delivery requires the internal proxy guard")
 		}
-		endpoint := cfg.ObservationVault.endpoint(route.KVMount)
-		client, err := vaultpath.NewClient(vaultpath.ClientConfig{
-			Endpoint: endpoint, Origin: transport.Origin, PeerURI: transport.PeerURI,
-			ClientCertificate: transport.ClientCertificate, RootCAs: transport.RootCAs, Timeout: transport.Timeout,
-		})
-		if err != nil {
-			return nil, nil, nil, err
+		mounts := []string{route.KVMount}
+		if route.KVMount == cfg.ObservationVault.KVMount {
+			mounts = append(mounts, cfg.databaseRoutes()...)
 		}
-		signer, err := loadWorkloadDeliverySigner(route.Signer, workloadgrant.Config{
-			InstallationID: cfg.InstallationID, ClusterID: cfg.clusterID(),
-			ProfileID: cfg.ProfileID, ProfileDigest: cfg.ProfileDigest, Audience: route.ProofAudience,
-			OAuthIssuer: cfg.KanameIssuer, VaultAudience: cfg.Kaname.Audience, Endpoint: endpoint, JobTargetID: cfg.Observation.jobTargetID(),
-		})
-		if err != nil {
-			return nil, nil, nil, err
+		for i, mount := range mounts {
+			endpoint := cfg.ObservationVault.endpoint(mount)
+			client, err := vaultpath.NewClient(vaultpath.ClientConfig{
+				Endpoint: endpoint, Origin: transport.Origin, PeerURI: transport.PeerURI,
+				ClientCertificate: transport.ClientCertificate, RootCAs: transport.RootCAs, Timeout: transport.Timeout,
+			})
+			if err != nil {
+				return nil, nil, nil, err
+			}
+			signer, err := loadWorkloadDeliverySigner(route.Signer, workloadgrant.Config{
+				InstallationID: cfg.InstallationID, ClusterID: cfg.clusterID(),
+				ProfileID: cfg.ProfileID, ProfileDigest: cfg.ProfileDigest, Audience: route.ProofAudience,
+				OAuthIssuer: cfg.KanameIssuer, VaultAudience: cfg.Kaname.Audience, Endpoint: endpoint, JobTargetID: cfg.Observation.jobTargetID(),
+			})
+			if err != nil {
+				return nil, nil, nil, err
+			}
+			routes = append(routes, workloadfederation.ProtectedReadRoute{Signer: signer, Client: client, Database: i != 0})
 		}
-		routes = append(routes, workloadfederation.ProtectedReadRoute{Signer: signer, Client: client})
 		peers = append(peers, transport.PeerURI)
 		identities = append(identities, vaultRouteIdentity{&transport.ClientCertificate, x509.ExtKeyUsageClientAuth})
 	}

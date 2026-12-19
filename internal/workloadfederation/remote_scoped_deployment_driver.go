@@ -72,6 +72,7 @@ func NewRemoteScopedDeploymentGuardDriver(coordinator RemoteScopedDeploymentCoor
 		}
 		readRequest := req
 		readRequest.Keys = slices.Clone(req.Keys)
+		readRequest.DatabaseBindingDigests = slices.Clone(req.DatabaseBindingDigests)
 		current, outcomes, err := readback(ctx, opening, signed, readRequest, compact)
 		if !live() {
 			return 0, ErrApprovalUnavailable

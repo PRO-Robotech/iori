@@ -161,8 +161,12 @@ func projectBindings(vaultNamespace string, bindings []workloaddelivery.Binding)
 		if !workloaddelivery.ValidBinding(binding) {
 			return nil, ErrUnavailable
 		}
-		// Hash an ordered JSON tuple so path and key boundaries remain distinct.
-		locator, err := workloaddelivery.EncodePrepare([3]string{vaultNamespace, binding.Path, binding.Key})
+		// Hash an ordered JSON tuple so each locator field has an exact boundary.
+		coordinates := []string{vaultNamespace, binding.Path, binding.Key}
+		if binding.Kind == "database" {
+			coordinates = append(coordinates, binding.DatabaseBindingDigest)
+		}
+		locator, err := workloaddelivery.EncodePrepare(coordinates)
 		if err != nil {
 			return nil, ErrUnavailable
 		}

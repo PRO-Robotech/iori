@@ -262,6 +262,70 @@ func TestDatabaseOwnerWorkloadDenialAndAuthorityFailures(t *testing.T) {
 	}
 }
 
+func TestDatabaseOwnerEnvironmentScopedWorkloadReply(t *testing.T) {
+	config, query, _ := databaseScopedWorkloadTestObservation()
+	issuer := newTLSFixture(t)
+	peer, certificate := databaseOwnerTestRole(t, issuer, databaseRuntimeCaller, DatabaseVerifierRole)
+	for _, tc := range []struct {
+		name string
+		edit func(*DatabaseWorkloadObservation)
+	}{
+		{name: "complete scoped observation"},
+		{name: "foreign namespace", edit: func(o *DatabaseWorkloadObservation) { o.Bindings[0].Vault.Namespace = "foreign" }},
+		{name: "unproven enrollment", edit: func(o *DatabaseWorkloadObservation) { o.Bindings[0].Enrollment.MountAccessor = "" }},
+		{name: "different declared version", edit: func(o *DatabaseWorkloadObservation) { o.Bindings[0].Selector.Version = "rotation~3" }},
+		{name: "missing source digest", edit: func(o *DatabaseWorkloadObservation) { o.Bindings[0].SourceDigest = "" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			observed := make(chan DatabaseWorkloadObservation, 1)
+			handler, err := NewDatabaseOwnerHandler(DatabaseOwnerConfig{
+				InstallationID: testInstallation, Peers: []DatabaseOwnerPeer{peer}, Vault: config.Vault, Mounts: config.Mounts,
+				EnvironmentScoped: true,
+				Workload: databaseWorkloadFunc(func(_ context.Context, input DatabaseWorkloadCheck) (DatabaseWorkloadObservation, error) {
+					if !reflect.DeepEqual(input.Query, query) {
+						t.Error("authority did not receive the pinned workload query")
+					}
+					_, _, observation := databaseScopedWorkloadTestObservation()
+					if tc.edit != nil {
+						tc.edit(&observation)
+					}
+					observed <- observation
+					return observation, nil
+				}),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			config.Owner = issuer.serve(t, ownerIdentity, handler.ServeHTTP)
+			config.Owner.ClientCertificate = certificate
+			client, err := NewDatabaseWorkloadClient(config)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.edit != nil {
+				body, err := encodeDatabaseWorkload(databaseWorkloadRequest{
+					Version: databaseWorkloadVersion, RequestID: "5109bf52-d02b-4af5-be60-bf6cefe901b2", Query: query,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if raw, status, err := client.owner.PostStatus(t.Context(), body); err != nil || status != http.StatusServiceUnavailable || len(raw) != 0 {
+					t.Fatalf("owner returned status %d, %d bytes and error %v", status, len(raw), err)
+				}
+				return
+			}
+			got, expiresAt, err := client.ReadWorkloadBindingsWithExpiry(t.Context(), query)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := <-observed
+			if !reflect.DeepEqual(got, want.Bindings) || !expiresAt.Equal(want.ExpiresAt) {
+				t.Fatalf("lost owner's observation deadline or durable binding: %v, %v", got, expiresAt)
+			}
+		})
+	}
+}
+
 func TestDatabaseOwnerDeclarationDenialAndAuthorityFailures(t *testing.T) {
 	for _, test := range []struct {
 		name    string

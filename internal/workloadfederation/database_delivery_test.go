@@ -12,6 +12,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -58,24 +59,35 @@ func (databaseDeliveryAuthority) Check(context.Context, access.Actor, string, st
 
 func TestDatabaseDeliveryForTwoPodsWithOneServiceAccount(t *testing.T) {
 	fixture := newProvenanceFixture(t)
-	ref := workloaddelivery.Reference{Path: "provider/db/data/orders/notes", Version: "17"}
+	ref := workloaddelivery.Reference{Path: "provider/db/data/orders/notes", Version: "1"}
 	other := workloaddelivery.Reference{Path: "provider/db/data/orders/neighbor", Version: ref.Version}
 	const fileName = "database-url.json"
 	setDatabaseDeliveryPlan(t, fixture, ref, fileName)
+	const physicalPath, dataToken = "/v1/kv/data/orders/notes?version=1", "single-use-data-token"
+	address := fixture.key.Address
+	physicalNamespace := databaseidentity.OpenBaoNamespace(fixture.key.InstallationID, address.AccountID, address.ProjectID,
+		address.ApplicationID, address.EnvironmentID)
+	pin := fixture.plan.Render[0].DatabaseBindingDigest
+	var grantActive, revokeDuringGuard, revokeAfterRead, changeDuringChallenge, failObservationOnce atomic.Bool
+	grantActive.Store(true)
 	var vaultReads atomic.Int32
 	bao := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		vaultReads.Add(1)
-		if r.Method != http.MethodGet || r.URL.RequestURI() != "/v1/"+ref.Path+"?version="+ref.Version ||
-			r.Header.Get(vaultpath.NamespaceHeader) != "site-a" || r.Header.Get("X-Vault-Inline-Auth-Path") != "auth/kaname/login" {
-			t.Error("OpenBao received a read outside the authorized database path, version or login")
+		if r.Method != http.MethodGet || r.URL.RequestURI() != physicalPath ||
+			r.Header.Get(vaultpath.NamespaceHeader) != physicalNamespace || r.Header.Get("X-Vault-Token") != dataToken ||
+			r.Header.Get(vaultpath.TokenHeader) != "" || r.Header.Get("X-Vault-Inline-Auth-Path") != "" {
+			t.Error("OpenBao did not receive the independently pinned child namespace, exact key version or data token")
 			http.NotFound(w, r)
 			return
 		}
+		if revokeAfterRead.CompareAndSwap(true, false) {
+			grantActive.Store(false)
+		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = fmt.Fprintf(w, `{"data":{"metadata":{"version":17,"destroyed":false,"deletion_time":""},"data":{"dsn":%q,"ca":"unselected"}}}`, databaseDeliveryValue)
+		_, _ = fmt.Fprintf(w, `{"data":{"metadata":{"version":1,"destroyed":false,"deletion_time":""},"data":{"dsn":%q,"ca":"unselected"}}}`, databaseDeliveryValue)
 	}))
 	t.Cleanup(bao.Close)
-	primary := vaultkv.Endpoint{Origin: bao.URL, Namespace: "site-a", KVMount: "iori", AuthMode: vaultkv.AuthProtectedOAuth}
+	primary := vaultkv.Endpoint{Origin: bao.URL, KVMount: "iori", AuthMode: vaultkv.AuthProtectedOAuth}
 	endpoint := primary
 	endpoint.KVMount = "provider/db"
 	const serviceAccount, clientID = "sva0123456789abcdefg", "soc0123456789abcdefg"
@@ -87,8 +99,6 @@ func TestDatabaseDeliveryForTwoPodsWithOneServiceAccount(t *testing.T) {
 	actor := access.Actor{SubjectID: "service_account:" + serviceAccount, ClientID: clientID,
 		AccountID: fixture.key.Address.AccountID, ExpiresAt: time.Now().Add(time.Minute)}
 	authority := dynamicPrepareTokenAuthority{deliveryTestAuthority{actor: actor, revoked: new(atomic.Bool)}, audience}
-	var grantActive, revokeDuringGuard atomic.Bool
-	grantActive.Store(true)
 	observations := make(chan bool, 20)
 	projection := workloadProjectionSourceFunc(func(ctx context.Context, query WorkloadProjectionQuery) (*WorkloadProjection, error) {
 		if query.Vault != primary || query.ServiceAccountID != serviceAccount || query.ClientID != clientID ||
@@ -100,6 +110,9 @@ func TestDatabaseDeliveryForTwoPodsWithOneServiceAccount(t *testing.T) {
 		allowed := grantActive.Load()
 		if ctx.Value(databaseGuardObservation{}) != nil {
 			observations <- allowed
+			if failObservationOnce.CompareAndSwap(true, false) {
+				return nil, ErrApprovalUnavailable
+			}
 			if revokeDuringGuard.CompareAndSwap(true, false) {
 				grantActive.Store(false)
 			}
@@ -130,7 +143,43 @@ func TestDatabaseDeliveryForTwoPodsWithOneServiceAccount(t *testing.T) {
 		t.Fatal(err)
 	}
 	proofs := make(chan workloadgrant.Request, 10)
-	route, attempts := newDatabaseDeliveryGuard(t, fixture, endpoint, observer, authority, databaseDeliveryRoots(bao), proofs)
+	var permits atomic.Int32
+	authorize := func(_ context.Context, approval workloadgrant.Approval, gotRef workloaddelivery.Reference, keys, pins []string) (vaultpath.DatabaseReadPermit, error) {
+		permits.Add(1)
+		if approval.Scope.AccountID != address.AccountID || approval.Scope.ProjectID != address.ProjectID ||
+			approval.Scope.ApplicationID != address.ApplicationID || approval.Scope.EnvironmentID != address.EnvironmentID ||
+			approval.ServiceAccountID != serviceAccount || approval.ClientID != clientID || gotRef != ref ||
+			!slices.Equal(keys, []string{"dsn"}) || !slices.Equal(pins, []string{pin}) {
+			t.Error("closing proof did not select the same exact database binding and enrolled principal")
+			return vaultpath.DatabaseReadPermit{}, ErrApprovalDenied
+		}
+		if changeDuringChallenge.CompareAndSwap(true, false) {
+			return vaultpath.DatabaseReadPermit{}, ErrApprovalDenied
+		}
+		return vaultpath.DatabaseReadPermit{ValidUntil: time.Now().Add(time.Second), Read: func(ctx context.Context) ([]string, error) {
+			request, err := http.NewRequestWithContext(ctx, http.MethodGet, bao.URL+physicalPath, nil)
+			if err != nil {
+				return nil, err
+			}
+			request.Header.Set(vaultpath.NamespaceHeader, physicalNamespace)
+			request.Header.Set("X-Vault-Token", dataToken)
+			response, err := bao.Client().Do(request)
+			if err != nil {
+				return nil, err
+			}
+			defer response.Body.Close()
+			raw, err := io.ReadAll(response.Body)
+			if err != nil || response.StatusCode != http.StatusOK {
+				return nil, ErrApprovalUnavailable
+			}
+			selected, err := vaultkv.DecodeWorkloadValues(raw, ref.Version, keys)
+			if err != nil {
+				return nil, err
+			}
+			return []string{selected["dsn"]}, nil
+		}}, nil
+	}
+	route, attempts := newDatabaseDeliveryGuard(t, fixture, endpoint, observer, authority, databaseDeliveryRoots(bao), proofs, authorize)
 	handler, err := NewDynamicPrepareHandler(DynamicPrepareConfig{
 		InstallationID: fixture.key.InstallationID, ClusterID: fixture.plan.ClusterID,
 		ProfileTokenAudience: fixture.plan.DirectDelivery.SubjectTokenAudience, FederationTokenAudience: authority.Issuer(),
@@ -164,7 +213,8 @@ func TestDatabaseDeliveryForTwoPodsWithOneServiceAccount(t *testing.T) {
 		}
 		if last.Approval.Query != pod.request.Pod || last.Approval.AuditID != pod.auditID || last.Reference != ref ||
 			last.Approval.ServiceAccountID != serviceAccount || last.Approval.ClientID != clientID ||
-			last.Approval.Scope.ServiceAccountUID != pod.binding.ServiceAccountUID || !slices.Equal(last.Keys, []string{"dsn"}) {
+			last.Approval.Scope.ServiceAccountUID != pod.binding.ServiceAccountUID || !slices.Equal(last.Keys, []string{"dsn"}) ||
+			!slices.Equal(last.DatabaseBindingDigests, []string{pin}) {
 			t.Fatal("database proof changed the Pod evidence, shared principal or exact database coordinates")
 		}
 		if i == 0 {
@@ -174,7 +224,7 @@ func TestDatabaseDeliveryForTwoPodsWithOneServiceAccount(t *testing.T) {
 	if first.Approval.Query.PodUID == last.Approval.Query.PodUID || first.Approval.AuditID == last.Approval.AuditID ||
 		first.AttemptID == last.AttemptID || first.Approval.Scope != last.Approval.Scope ||
 		first.Approval.Projection != last.Approval.Projection || first.Approval.RootControllerUID != last.Approval.RootControllerUID ||
-		reviews.Load() != 4 || exchanges.Load() != 2 || vaultReads.Load() != 2 || attempts.count() != 2 {
+		reviews.Load() != 4 || exchanges.Load() != 2 || vaultReads.Load() != 2 || attempts.count() != 2 || permits.Load() != 2 {
 		t.Fatal("the replicas did not use independent proofs and one shared enrollment and projection")
 	}
 	for range 4 {
@@ -235,6 +285,49 @@ func TestDatabaseDeliveryForTwoPodsWithOneServiceAccount(t *testing.T) {
 		request.Reference = other
 		deniedByPlan(t, request, brokerUID("0"))
 	})
+	t.Run("signed proof with a different approved pin", func(t *testing.T) {
+		request := last
+		request.DatabaseBindingDigests = []string{provenanceDigest("8")}
+		deniedByPlan(t, request, brokerUID("3"))
+	})
+	for _, test := range []struct {
+		name string
+		pins []string
+	}{
+		{name: "missing opening claim"},
+		{name: "substituted pin in challenge", pins: []string{provenanceDigest("8")}},
+		{name: "missing claim in challenge", pins: []string{}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			opening := last
+			now := time.Now().Truncate(time.Millisecond)
+			opening.AttemptID, opening.StartedAt, opening.Deadline = brokerUID("0"), now, now.Add(2*time.Second)
+			if test.pins == nil {
+				opening.DatabaseBindingDigests = nil
+			}
+			proof, err := route.Signer.SignObservation(now, opening)
+			if err != nil {
+				t.Fatal(err)
+			}
+			operation := opening
+			operation.DatabaseBindingDigests = test.pins
+			if len(test.pins) == 0 {
+				operation.DatabaseBindingDigests = nil
+			}
+			values, err := route.Client.DispatchNativeWorkload(t.Context(), operation, proof, []byte(deliveryBearer), route.Signer)
+			if err == nil || values != nil || permits.Load() != 2 || attempts.count() != 2 || vaultReads.Load() != 2 {
+				t.Fatal("the native Guard used mismatched or absent database binding claims")
+			}
+			if test.pins != nil {
+				if opened := receiveDatabaseProof(t, proofs); !slices.Equal(opened.DatabaseBindingDigests, []string{pin}) ||
+					!receiveDatabaseObservation(t, observations) || !receiveDatabaseObservation(t, observations) {
+					t.Fatal("the original pin did not reach the signed opening phase")
+				}
+			} else if len(proofs) != 0 || len(observations) != 0 {
+				t.Fatal("an opening without a database binding claim reached plan observation")
+			}
+		})
+	}
 	t.Run("database grant revoked between Guard observations", func(t *testing.T) {
 		revokeDuringGuard.Store(true)
 		response := databaseDeliveryPrepare(t, handler, pods[1].request)
@@ -243,6 +336,50 @@ func TestDatabaseDeliveryForTwoPodsWithOneServiceAccount(t *testing.T) {
 		closing := receiveDatabaseObservation(t, observations)
 		if !opening || closing || len(observations) != 0 || exchanges.Load() != 3 || vaultReads.Load() != 2 || attempts.count() != 2 {
 			t.Fatal("revocation did not stop delivery between ACL readback and the Guard challenge")
+		}
+		receiveDatabaseProof(t, proofs)
+		grantActive.Store(true)
+	})
+	t.Run("provider pin changes between opening and read", func(t *testing.T) {
+		changeDuringChallenge.Store(true)
+		response := databaseDeliveryPrepare(t, handler, pods[1].request)
+		assertDatabaseValueWithheld(t, response, http.StatusServiceUnavailable)
+		receiveDatabaseProof(t, proofs)
+		if !receiveDatabaseObservation(t, observations) || !receiveDatabaseObservation(t, observations) ||
+			permits.Load() != 3 || vaultReads.Load() != 2 || attempts.count() != 2 {
+			t.Fatal("the Guard consumed or read a pin that changed before authorization")
+		}
+	})
+	t.Run("database grant revoked after the last read", func(t *testing.T) {
+		revokeAfterRead.Store(true)
+		response := databaseDeliveryPrepare(t, handler, pods[1].request)
+		assertDatabaseValueWithheld(t, response, http.StatusForbidden)
+		receiveDatabaseProof(t, proofs)
+		if !receiveDatabaseObservation(t, observations) || !receiveDatabaseObservation(t, observations) ||
+			vaultReads.Load() != 3 || attempts.count() != 3 || grantActive.Load() {
+			t.Fatal("the test did not revoke approval after the guarded value was read")
+		}
+		grantActive.Store(true)
+	})
+	t.Run("retry signs the same database bindings with a fresh attempt", func(t *testing.T) {
+		failObservationOnce.Store(true)
+		before := exchanges.Load()
+		response := databaseDeliveryPrepare(t, handler, pods[0].request)
+		var reply workloaddelivery.PrepareResponse
+		if response.Code != http.StatusOK || !jwsv1.DecodeCanonical(response.Body.Bytes(), &reply) ||
+			!slices.Equal(reply.Values, []workloaddelivery.PreparedValue{{FileName: fileName, Version: ref.Version, Value: databaseDeliveryValue}}) {
+			t.Fatalf("fresh observation did not complete the authorized database read, HTTP %d", response.Code)
+		}
+		original, retried := receiveDatabaseProof(t, proofs), receiveDatabaseProof(t, proofs)
+		if original.AttemptID == retried.AttemptID || original.Approval != retried.Approval || original.Reference != retried.Reference ||
+			!slices.Equal(original.DatabaseBindingDigests, []string{pin}) || !slices.Equal(retried.DatabaseBindingDigests, []string{pin}) ||
+			exchanges.Load() != before+1 || vaultReads.Load() != 4 || attempts.count() != 4 {
+			t.Fatal("retry changed the approved database pins or consumed the failed opening")
+		}
+		for range 3 {
+			if !receiveDatabaseObservation(t, observations) {
+				t.Fatal("the originally approved grant changed across the retry")
+			}
 		}
 	})
 }
@@ -267,8 +404,9 @@ func setDatabaseDeliveryPlan(t *testing.T, fixture *provenanceFixture, ref workl
 	fixture.target.Current.Spec, fixture.target.Current.SpecDigest = normalized.Spec, normalized.Digest
 	fixture.target.Current.NormalizationVersion = spec.Version4
 	fixture.plan.Bindings = []statusevidence.Binding{{Kind: "database", ID: source, Version: version, Slot: slot}}
-	fixture.plan.Render = []effectreadback.WorkloadRenderBinding{effectreadback.NewWorkloadRenderBinding(slot, ref.Path, 17, "dsn", fileName)}
+	fixture.plan.Render = []effectreadback.WorkloadRenderBinding{effectreadback.NewWorkloadRenderBinding(slot, ref.Path, 1, "dsn", fileName)}
 	carrier := "registry.test/tools/launcher@" + provenanceDigest("2")
+	fixture.plan.Render[0].DatabaseBindingDigest = provenanceDigest("7")
 	fixture.plan.LaunchPlanDigest, err = deploymentrender.FederatedLaunchPlanDigest(fixture.images.image, carrier, fixture.plan.Render,
 		[]string{"/worker"}, *fixture.plan.DirectDelivery, fixture.plan.VaultAudience)
 	if err != nil {
@@ -452,6 +590,7 @@ func (s *databaseDeliveryAttemptStore) count() int {
 
 func newDatabaseDeliveryGuard(t *testing.T, fixture *provenanceFixture, endpoint vaultkv.Endpoint,
 	observer *ApprovalObserver, authority dynamicPrepareTokenAuthority, roots *x509.CertPool, proofs chan<- workloadgrant.Request,
+	authorize vaultpath.DatabaseReadAuthority,
 ) (ProtectedReadRoute, *databaseDeliveryAttemptStore) {
 	t.Helper()
 	proofConfig := workloadgrant.Config{InstallationID: fixture.key.InstallationID, ClusterID: fixture.plan.ClusterID,
@@ -474,8 +613,8 @@ func newDatabaseDeliveryGuard(t *testing.T, fixture *provenanceFixture, endpoint
 		t.Fatal(err)
 	}
 	attempts := &databaseDeliveryAttemptStore{used: make(map[string]time.Time)}
-	guard, err := vaultpath.NewNativeWorkloadHandler(vaultpath.Config{Endpoint: endpoint, CallerURI: "spiffe://test/projection/reader",
-		RootCAs: roots, Timeout: time.Second, OpenBao: &vaultpath.OpenBaoInline{AuthMount: "kaname", Role: "application-workload"}}, verifier,
+	guard, err := vaultpath.NewNativeDatabaseWorkloadHandler(vaultpath.Config{Endpoint: endpoint, CallerURI: "spiffe://test/projection/reader",
+		RootCAs: roots, Timeout: time.Second}, verifier,
 		func(context.Context, workloadgrant.Approval) (vaultpath.NativeWorkloadScope, error) {
 			return vaultpath.NativeWorkloadScope{Projection: func(ctx context.Context, req workloadgrant.Request, digest string) (time.Time, error) {
 				proofs <- req
@@ -487,7 +626,7 @@ func newDatabaseDeliveryGuard(t *testing.T, fixture *provenanceFixture, endpoint
 				return nil, nil, ErrApprovalDenied
 			}
 			return databaseDeliveryAuthority{authority}, nil, nil
-		}, attempts)
+		}, attempts, authorize)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -497,7 +636,7 @@ func newDatabaseDeliveryGuard(t *testing.T, fixture *provenanceFixture, endpoint
 	if err != nil {
 		t.Fatal(err)
 	}
-	return ProtectedReadRoute{Signer: signer, Client: client}, attempts
+	return ProtectedReadRoute{Signer: signer, Client: client, Database: true}, attempts
 }
 
 func databaseDeliveryRoots(server *httptest.Server) *x509.CertPool {
@@ -515,9 +654,22 @@ func databaseDeliveryPrepare(t *testing.T, handler http.Handler, input workloadd
 	r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, workloaddelivery.PreparePath, bytes.NewReader(raw))
 	r.Header.Set("Content-Type", "application/json")
 	r.TLS = &tls.ConnectionState{Version: tls.VersionTLS13, HandshakeComplete: true}
-	response := httptest.NewRecorder()
+	response := &databasePrepareRecorder{ResponseRecorder: httptest.NewRecorder()}
 	handler.ServeHTTP(response, r)
-	return response
+	if response.Code == http.StatusOK && (response.deadline.IsZero() || time.Until(response.deadline) > vaultkv.MaxOperationTime) {
+		t.Fatal("the successful database response lacked a bounded release deadline")
+	}
+	return response.ResponseRecorder
+}
+
+type databasePrepareRecorder struct {
+	*httptest.ResponseRecorder
+	deadline time.Time
+}
+
+func (r *databasePrepareRecorder) SetWriteDeadline(deadline time.Time) error {
+	r.deadline = deadline
+	return nil
 }
 
 func assertDatabaseValueWithheld(t *testing.T, response *httptest.ResponseRecorder, status int) {
@@ -536,5 +688,16 @@ func receiveDatabaseObservation(t *testing.T, observations <-chan bool) bool {
 	default:
 		t.Fatal("expected a Guard ACL observation")
 		return false
+	}
+}
+
+func receiveDatabaseProof(t *testing.T, proofs <-chan workloadgrant.Request) workloadgrant.Request {
+	t.Helper()
+	select {
+	case proof := <-proofs:
+		return proof
+	case <-time.After(time.Second):
+		t.Fatal("the native Guard did not verify the database proof")
+		return workloadgrant.Request{}
 	}
 }

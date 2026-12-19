@@ -645,16 +645,33 @@ class NamespaceChartTests(unittest.TestCase):
         self.assertEqual(positions, sorted(positions))
         self.assertEqual([line for line in sql.splitlines() if line in ("BEGIN;", "COMMIT;")],
                          ["BEGIN;", "COMMIT;"])
+        for table, enrollment_check in (
+            ("publications", "publication_openbao_enrollment"),
+            ("effect_binding_issuances", "issuance_openbao_enrollment"),
+        ):
+            with self.subTest(table=table):
+                definition = sql.split(f"CREATE TABLE iori_db_order.{table} (\n", 1)[1].split("\n);", 1)[0]
+                columns = re.findall(r"""^    (openbao_\w+) text COLLATE "C" NOT NULL DEFAULT '',""",
+                                     definition, re.MULTILINE)
+                self.assertEqual(columns, ["openbao_generation", "openbao_namespace_id", "openbao_mount_accessor"])
+                self.assertIn(f"CONSTRAINT {enrollment_check} CHECK (", definition)
 
     def test_iori_order_sql_package_contains_canonical_contracts(self):
-        files = charts.members(SOURCE, PLAN["iori"])
+        item = PLAN["iori"]
         owners = SOURCE / "internal/dborderowner"
-        paths = [owners / filename for filename in
-                 ("schema.sql", "effects.sql", "qualification.sql", "scope_enrollment_grants.sql", "scope_provider.sql", "scope_directory.sql")]
+        paths = [owners / filename for filename in (
+            "schema.sql", "effects.sql", "qualification.sql", "scope_enrollment_grants.sql",
+            "scope_provider.sql", "scope_directory.sql",
+        )]
         paths.append(SOURCE / "deploy/postgresql/openbao-binding-leases.sql")
-        self.assertEqual({key: data for key, data in files.items()
-                          if key.startswith("files/kind/sql/database-order/")},
-                         {f"files/kind/sql/database-order/{path.name}": path.read_bytes() for path in paths})
+        prefix = f"{item.chart}/files/kind/sql/database-order/"
+        expected = {prefix + path.name: path.read_bytes() for path in paths}
+        with tarfile.open(fileobj=BytesIO(charts.package(SOURCE, item)), mode="r:gz") as archive:
+            members = [member for member in archive.getmembers() if member.name.startswith(prefix)]
+            self.assertCountEqual([member.name for member in members], expected)
+            for member in members:
+                with self.subTest(name=member.name), archive.extractfile(member) as packaged:
+                    self.assertEqual(packaged.read(), expected[member.name])
 
     @unittest.skipUnless(os.environ.get("IORI_TEST_POSTGRES_BIN"), "requires an isolated PostgreSQL 18 binary directory")
     def test_iori_order_sql_on_postgres(self):
@@ -714,6 +731,19 @@ class NamespaceChartTests(unittest.TestCase):
         self.assertEqual(query("SELECT current_setting('server_version_num')::integer / 10000", "postgres"), "18")
         query("CREATE ROLE iori_migrate LOGIN;\nCREATE DATABASE iori OWNER iori_migrate;", "postgres")
         query(";\n".join(init["postInitApplicationSQL"]) + ";\n" + sql)
+        self.assertEqual(query("""
+            WITH wal_tables (relation, role_name) AS (VALUES
+                ('iori_db_order.publications'::regclass, 'iori_db_order_runtime'),
+                ('iori_db_order.effect_binding_issuances'::regclass, 'iori_db_order_effect_runtime')
+            )
+            SELECT count(*) = 6 AND bool_and(
+                attr.attnotnull AND attr.atttypid = 'text'::regtype
+                AND has_column_privilege(role_name::name, relation::oid, attr.attname::text, 'INSERT')
+            )
+            FROM wal_tables JOIN pg_attribute AS attr ON attr.attrelid = relation
+            WHERE NOT attr.attisdropped
+              AND attr.attname IN ('openbao_generation', 'openbao_namespace_id', 'openbao_mount_accessor');
+        """), "t")
         privileges = query("""
             SELECT
                 rolpassword IS NULL

@@ -76,6 +76,28 @@ func TestConfirmReceiptRequiresOriginalBinding(t *testing.T) {
 	}
 }
 
+func TestDatabaseReceiptCommitsToApprovedProviderMapping(t *testing.T) {
+	binding := workloaddelivery.Binding{FileName: "postgres", Kind: "database", Key: "dsn",
+		Reference:             workloaddelivery.Reference{Path: "postgres/data/workload", Version: "17"},
+		DatabaseBindingDigest: "sha256:" + strings.Repeat("b", 64)}
+	approval := receiptApproval("account-a")
+	attempt, lookup := issuanceLookup(t, approval, []workloaddelivery.Binding{binding})
+	raw := []byte(attempt.CanonicalMetadata())
+	if strings.Contains(string(raw), binding.DatabaseBindingDigest) {
+		t.Fatal("issuance retained the raw database binding digest")
+	}
+	binding.DatabaseBindingDigest = "sha256:" + strings.Repeat("c", 64)
+	altered, err := NewAttempt(attempt.attemptID, approval.Job.TargetID, approval, []workloaddelivery.Binding{binding})
+	if err != nil || altered.Digest() == attempt.Digest() {
+		t.Fatalf("an altered provider mapping reused the issuance receipt: %v", err)
+	}
+	lookup.Bindings = []workloaddelivery.Binding{binding}
+	expected, err := projectBindings(lookup.Scope.VaultNamespace, lookup.Bindings)
+	if err != nil || lookup.matches(raw, expected) {
+		t.Fatalf("receipt matched a different mapping with the same physical locator: %v", err)
+	}
+}
+
 func TestJobIssuancePostgresConfirm(t *testing.T) {
 	attempt, lookup := issuanceLookup(t, receiptApproval("account-a"), []workloaddelivery.Binding{})
 	other, foreign := issuanceLookup(t, receiptApproval("account-b"), []workloaddelivery.Binding{})

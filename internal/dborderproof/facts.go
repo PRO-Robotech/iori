@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/PRO-Robotech/iori/internal/databaseidentity"
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
@@ -32,6 +33,7 @@ type Settings struct {
 	ClusterID           string
 	NamespaceUID        string
 	Vault               vaultkv.Endpoint
+	EnvironmentScoped   bool
 }
 
 var (
@@ -47,7 +49,13 @@ func (s Settings) valid() bool {
 		jwsv1.ValidID(address.ProjectID) && jwsv1.ValidApplicationID(address.ApplicationID) && jwsv1.ValidEnvironmentID(address.EnvironmentID) &&
 		service && jwsv1.ValidID(controller) && s.CNPGWriter.valid() && s.BindingWriter.valid() &&
 		jwsv1.ValidID(s.ClusterID) && jwsv1.ValidJTI(s.NamespaceUID) && err == nil && origin == s.Vault.Origin &&
+		(!s.EnvironmentScoped || s.Vault.Namespace == s.openBaoNamespace()) &&
 		s.Vault.AuthMode == vaultkv.AuthProtectedOAuth && s.Vault.Validate() == nil
+}
+
+func (s Settings) openBaoNamespace() string {
+	a := s.Scope.Address
+	return databaseidentity.OpenBaoNamespace(s.Scope.InstallationID, a.AccountID, a.ProjectID, a.ApplicationID, a.EnvironmentID)
 }
 
 func (p Principal) valid() bool {
@@ -107,6 +115,13 @@ func (s Settings) resources(fact dborderowner.ResourceAttestation) bool {
 
 func (s Settings) publication(fact dborderowner.PublicationAttestation) bool {
 	binding := fact.Binding
+	if s.EnvironmentScoped {
+		if !fact.Enrollment.Valid() || fact.Vault.Namespace != s.openBaoNamespace() {
+			return false
+		}
+	} else if fact.Enrollment != (databaseidentity.OpenBaoEnrollment{}) {
+		return false
+	}
 	return s.resources(fact.ResourceAttestation) && fact.Vault == s.Vault && sourceID.MatchString(binding.SourceID) &&
 		binding.LogicalVersion == "initial" && binding.Reference.Version == "1" && binding.Reference.Valid() &&
 		strings.HasPrefix(binding.Reference.Path, s.Vault.KVMount+"/data/") && strings.HasSuffix(binding.Reference.Path, "/"+binding.SourceID)

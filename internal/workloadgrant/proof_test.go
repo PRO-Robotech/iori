@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -80,6 +81,75 @@ func TestProofSignedMetadataDoesNotAuthenticateCredential(t *testing.T) {
 		if verified, err := verifier.Verify(now, proof, token); err != ErrProof || !reflect.DeepEqual(verified, Request{}) {
 			t.Fatal("signed metadata alone yielded a workload request")
 		}
+	}
+}
+
+func TestDatabaseBindingDigestsInBothProofPhases(t *testing.T) {
+	now, config, signing, key, request := fixture()
+	signer, verifier := newPair(t, config, signing, key)
+	request.DatabaseBindingDigests = []string{digest('1'), digest('2')}
+	for _, phase := range []struct {
+		operation string
+		sign      func(time.Time, Request) (string, error)
+		verify    func(time.Time, string, vaultgrant.ProtectedToken) (Request, error)
+		metadata  func(time.Time, string) (VerifiedSignedMetadata, error)
+	}{
+		{readOperation, signer.Sign, verifier.Verify, verifier.VerifySignedMetadata},
+		{observeOperation, signer.SignObservation, verifier.VerifyObservation, verifier.VerifyObservationMetadata},
+	} {
+		t.Run(phase.operation, func(t *testing.T) {
+			proof, err := phase.sign(now, request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			metadata, err := phase.metadata(now, proof)
+			if err != nil || !slices.Equal(metadata.DatabaseBindingDigests(), request.DatabaseBindingDigests) {
+				t.Fatalf("the signed metadata lost the full database binding set: %v", err)
+			}
+			metadata.DatabaseBindingDigests()[0] = digest('3')
+			verified, err := phase.verify(now, proof, request.Token)
+			if err != nil || !reflect.DeepEqual(verified, request) || !slices.Equal(metadata.DatabaseBindingDigests(), request.DatabaseBindingDigests) {
+				t.Fatalf("the verified proof or its defensively copied metadata changed the signed binding set: %v", err)
+			}
+			for _, pins := range [][]string{{digest('2'), digest('1')}, {digest('1'), digest('1')}, {digest('A')}, {"sha256:wrong"}} {
+				invalid := request
+				invalid.DatabaseBindingDigests = pins
+				if _, err := phase.sign(now, invalid); err != ErrProof {
+					t.Fatalf("signer accepted invalid database binding digests %v: %v", pins, err)
+				}
+				claims := makeClaims(config, signing.Issuer, invalid, now)
+				claims.Operation = phase.operation
+				bad, err := signProof(signing, claims)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := phase.metadata(now, bad); err != ErrProof {
+					t.Fatalf("verifier accepted signed invalid database binding digests %v: %v", pins, err)
+				}
+			}
+			parts := strings.Split(proof, ".")
+			encoding := base64.RawURLEncoding
+			raw, err := encoding.DecodeString(parts[1])
+			if err != nil {
+				t.Fatal(err)
+			}
+			var claims map[string]json.RawMessage
+			if err := json.Unmarshal(raw, &claims); err != nil {
+				t.Fatal(err)
+			}
+			for _, invalid := range []string{"null", "[]"} {
+				claims["database_binding_digests"] = json.RawMessage(invalid)
+				payload, err := canonicalSegment(claims)
+				if err != nil {
+					t.Fatal(err)
+				}
+				input := parts[0] + "." + payload
+				signed := input + "." + encoding.EncodeToString(ed25519.Sign(signing.Key, []byte(input)))
+				if _, err := phase.metadata(now, signed); err != ErrProof {
+					t.Fatalf("verifier accepted a present but empty database binding claim %s: %v", invalid, err)
+				}
+			}
+		})
 	}
 }
 

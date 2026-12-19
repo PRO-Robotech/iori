@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/PRO-Robotech/iori/internal/databaseidentity"
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
@@ -24,15 +25,17 @@ import (
 // exact binding scope. Mint independently authenticates the native role,
 // access policy, token accessor, and correlation hash.
 type OpenBaoBindingIssuerConfig struct {
-	Scope            dborderowner.Scope
-	Audit            OpenBaoAuditSource
-	VaultPathPrefix  string
-	Identity         OpenBaoBrokerIdentity
-	FingerprintKeyID string
-	SigningKey       ed25519.PrivateKey
-	ExpectedBinding  func(dborderowner.Key) (dborderowner.Binding, error)
-	Mint             func(context.Context, OpenBaoBindingClaim) (OpenBaoBindingCredential, OpenBaoBindingIssuance, error)
-	Fence            *dborderowner.EffectFence
+	Scope             dborderowner.Scope
+	Audit             OpenBaoAuditSource
+	VaultPathPrefix   string
+	EnvironmentScoped bool
+	Generation        string
+	Identity          OpenBaoBrokerIdentity
+	FingerprintKeyID  string
+	SigningKey        ed25519.PrivateKey
+	ExpectedBinding   func(dborderowner.Key) (dborderowner.Binding, error)
+	Mint              func(context.Context, OpenBaoBindingClaim) (OpenBaoBindingCredential, OpenBaoBindingIssuance, error)
+	Fence             *dborderowner.EffectFence
 }
 
 type bindingIssuanceJournal interface {
@@ -60,6 +63,7 @@ func NewOpenBaoBindingIssuer(cfg OpenBaoBindingIssuerConfig) (*OpenBaoBindingIss
 func newOpenBaoBindingIssuer(cfg OpenBaoBindingIssuerConfig, journal bindingIssuanceJournal) (*OpenBaoBindingIssuer, error) {
 	vault := cfg.Audit.Vault
 	if !validOpenBaoBindingAudit(cfg.Audit) || !validBindingScope(cfg.Scope) || !jwsv1.ValidID(cfg.FingerprintKeyID) ||
+		(cfg.EnvironmentScoped && !matchesOpenBaoEnrollment(cfg.Scope, cfg.Audit, true, openBaoScopedEnrollment(cfg.Audit, cfg.Generation))) ||
 		!openBaoBrokerPrincipal.MatchString(cfg.Identity.Principal) || !jwsv1.ValidJTI(cfg.Identity.UID) ||
 		cfg.ExpectedBinding == nil || cfg.Mint == nil || journal == nil || !validIssuanceSigningKey(cfg.SigningKey) {
 		return nil, dborderowner.ErrInvalid
@@ -97,6 +101,7 @@ func (i *OpenBaoBindingIssuer) IssueCredential(ctx context.Context, claim OpenBa
 	issuedAt, expiresAt := issuance.IssuedAt.UTC().Truncate(time.Microsecond), issuance.ExpiresAt.UTC().Truncate(time.Microsecond)
 	if err != nil || ctx.Err() != nil || credential.Claim != claim || !credential.ExpiresAt.Equal(issuance.ExpiresAt) ||
 		issuance.Query != (OpenBaoBindingIssuanceQuery{Source: i.cfg.Audit, Claim: claim}) ||
+		!i.matchesEnrollment(issuance.Enrollment) ||
 		issuance.PermitID != "" || issuance.PermitProofDigest != "" || !auditHMAC(issuance.AccessorHash) || !auditHMAC(issuance.CorrelationHash) ||
 		issuedAt.Before(started) || issuedAt.After(time.Now()) || !expiresAt.After(time.Now()) ||
 		expiresAt.After(issuedAt.Add(maxOpenBaoBindingTTL)) || expiresAt.After(permit.ExpiresAt) ||
@@ -107,7 +112,8 @@ func (i *OpenBaoBindingIssuer) IssueCredential(ctx context.Context, claim OpenBa
 	defer cancelLease()
 	record := dborderowner.BindingIssuance{Intent: permit.Intent, RequestID: permit.RequestID, PermitID: permit.ID,
 		PermitProofDigest: fmt.Sprintf("sha256:%x", sha256.Sum256(proof)), SourceDigest: i.auditDigest,
-		AccessorHash: issuance.AccessorHash, CorrelationHash: issuance.CorrelationHash, IssuedAt: issuedAt, ExpiresAt: expiresAt}
+		AccessorHash: issuance.AccessorHash, CorrelationHash: issuance.CorrelationHash, IssuedAt: issuedAt, ExpiresAt: expiresAt,
+		Enrollment: issuance.Enrollment}
 	proofBody, err := bindingIssuanceProofBody(record)
 	if err != nil {
 		return OpenBaoBindingCredential{}, dborderowner.ErrUnavailable
@@ -132,11 +138,17 @@ func (i *OpenBaoBindingIssuer) ReadIssuance(ctx context.Context, query OpenBaoBi
 	if err != nil || ctx.Err() != nil {
 		return OpenBaoBindingIssuance{}, bindingPortError(err)
 	}
-	if stored.Intent != request.Intent || stored.RequestID != request.RequestID || stored.SourceDigest != i.auditDigest {
+	if stored.Intent != request.Intent || stored.RequestID != request.RequestID || stored.SourceDigest != i.auditDigest || !i.matchesEnrollment(stored.Enrollment) {
 		return OpenBaoBindingIssuance{}, dborderowner.ErrDenied
 	}
 	return OpenBaoBindingIssuance{Query: query, PermitID: stored.PermitID, PermitProofDigest: stored.PermitProofDigest,
-		AccessorHash: stored.AccessorHash, CorrelationHash: stored.CorrelationHash, IssuedAt: stored.IssuedAt, ExpiresAt: stored.ExpiresAt}, nil
+		AccessorHash: stored.AccessorHash, CorrelationHash: stored.CorrelationHash, IssuedAt: stored.IssuedAt, ExpiresAt: stored.ExpiresAt,
+		Enrollment: stored.Enrollment}, nil
+}
+
+func (i *OpenBaoBindingIssuer) matchesEnrollment(pin databaseidentity.OpenBaoEnrollment) bool {
+	return matchesOpenBaoEnrollment(i.cfg.Scope, i.cfg.Audit, i.cfg.EnvironmentScoped, pin) &&
+		(!i.cfg.EnvironmentScoped || pin.Generation == i.cfg.Generation)
 }
 
 func (i *OpenBaoBindingIssuer) matchesClaim(claim OpenBaoBindingClaim) bool {
@@ -153,7 +165,26 @@ func (i *OpenBaoBindingIssuer) matchesClaim(claim OpenBaoBindingClaim) bool {
 func NewOpenBaoBindingIssuanceVerifier(audit OpenBaoAuditSource, publicKey ed25519.PublicKey) (
 	func(context.Context, dborderowner.BindingIssuance, []byte) (bool, error), error,
 ) {
-	if !validOpenBaoBindingAudit(audit) || len(publicKey) != ed25519.PublicKeySize {
+	return newOpenBaoBindingIssuanceVerifier(dborderowner.Scope{}, audit, false, "", publicKey)
+}
+
+// NewScopedOpenBaoBindingIssuanceVerifier also pins the enrolled incarnation of
+// the Environment's native namespace and KV mount.
+func NewScopedOpenBaoBindingIssuanceVerifier(scope dborderowner.Scope, audit OpenBaoAuditSource, generation string, publicKey ed25519.PublicKey) (
+	func(context.Context, dborderowner.BindingIssuance, []byte) (bool, error), error,
+) {
+	return newOpenBaoBindingIssuanceVerifier(scope, audit, true, generation, publicKey)
+}
+
+func newOpenBaoBindingIssuanceVerifier(scope dborderowner.Scope, audit OpenBaoAuditSource, scoped bool, generation string, publicKey ed25519.PublicKey) (
+	func(context.Context, dborderowner.BindingIssuance, []byte) (bool, error), error,
+) {
+	expected := databaseidentity.OpenBaoEnrollment{}
+	if scoped {
+		expected = openBaoScopedEnrollment(audit, generation)
+	}
+	if !validOpenBaoBindingAudit(audit) || len(publicKey) != ed25519.PublicKeySize ||
+		!matchesOpenBaoEnrollment(scope, audit, scoped, expected) {
 		return nil, dborderowner.ErrInvalid
 	}
 	verificationKey := bytes.Clone(publicKey)
@@ -162,7 +193,7 @@ func NewOpenBaoBindingIssuanceVerifier(audit OpenBaoAuditSource, publicKey ed255
 		if ctx.Err() != nil {
 			return false, dborderowner.ErrUnavailable
 		}
-		if record.SourceDigest != source {
+		if record.SourceDigest != source || record.Enrollment != expected || (scoped && record.Intent.Order.Key.Scope != scope) {
 			return false, nil
 		}
 		body, err := bindingIssuanceProofBody(record)

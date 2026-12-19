@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/PRO-Robotech/iori/internal/databaseidentity"
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
@@ -45,6 +46,7 @@ type OpenBaoBindingIssuanceQuery struct {
 // needed by the observer.
 type OpenBaoBindingIssuance struct {
 	Query             OpenBaoBindingIssuanceQuery
+	Enrollment        databaseidentity.OpenBaoEnrollment `json:",omitzero"`
 	PermitID          string
 	PermitProofDigest string
 	AccessorHash      string
@@ -89,6 +91,8 @@ type OpenBaoBindingReadQuery struct {
 // clock. Raw values remain at the read authority.
 type OpenBaoBindingRead struct {
 	Query               OpenBaoBindingReadQuery
+	Enrollment          databaseidentity.OpenBaoEnrollment `json:",omitzero"`
+	ValidUntil          time.Time                          `json:",omitzero"`
 	Version             string
 	CurrentVersion      string
 	DeletionTime        time.Time
@@ -114,6 +118,7 @@ type OpenBaoBindingObserverConfig struct {
 	Scope                 dborderowner.Scope
 	Audit                 OpenBaoAuditSource
 	VaultPathPrefix       string
+	EnvironmentScoped     bool
 	Identity              OpenBaoBrokerIdentity
 	FingerprintKeyID      string
 	Timeout               time.Duration
@@ -134,6 +139,8 @@ type OpenBaoBindingObserver struct {
 // dispatched write. It contains no native token, accessor or credential value.
 type OpenBaoBindingObservation struct {
 	Outcome         dborderowner.EffectOutcome
+	Enrollment      databaseidentity.OpenBaoEnrollment `json:",omitzero"`
+	ValidUntil      time.Time                          `json:",omitzero"`
 	NativeRequestID string
 	Version         string
 	CreatedAt       time.Time
@@ -151,6 +158,7 @@ func NewOpenBaoBindingObserver(cfg OpenBaoBindingObserverConfig) (*OpenBaoBindin
 		mount != vault.KVMount || mountFirst == "identity" || mountFirst == "cubbyhole" ||
 		!strings.HasPrefix(cfg.VaultPathPrefix, dataPrefix) || len(cfg.VaultPathPrefix) <= len(dataPrefix) || !validBindingCoordinate(vault, ref) ||
 		!validBindingScope(cfg.Scope) || !openBaoBrokerPrincipal.MatchString(cfg.Identity.Principal) || !jwsv1.ValidJTI(cfg.Identity.UID) ||
+		(cfg.EnvironmentScoped && vault.Namespace != openBaoEnvironmentNamespace(cfg.Scope)) ||
 		!jwsv1.ValidID(cfg.FingerprintKeyID) || !validOpenBaoBindingAudit(cfg.Audit) ||
 		cfg.Timeout <= 0 || cfg.AuditClockUncertainty < 0 || cfg.ExpectedBinding == nil || cfg.ResolvePlan == nil || cfg.ReadDispatch == nil ||
 		cfg.ReadIssuance == nil || cfg.ReadAudit == nil || cfg.ReadCurrent == nil {
@@ -199,6 +207,7 @@ func (o *OpenBaoBindingObserver) ObserveApplied(ctx context.Context, order dbord
 	issuanceQuery := OpenBaoBindingIssuanceQuery{Claim: claim, Source: o.cfg.Audit}
 	issuance, err := o.cfg.ReadIssuance(ctx, issuanceQuery)
 	if err != nil || ctx.Err() != nil || issuance.Query != issuanceQuery || issuance.PermitID != dispatch.Permit.ID ||
+		!matchesOpenBaoEnrollment(o.cfg.Scope, o.cfg.Audit, o.cfg.EnvironmentScoped, issuance.Enrollment) ||
 		issuance.PermitProofDigest != dispatch.ProofDigest || !auditHMAC(issuance.AccessorHash) ||
 		!auditHMAC(issuance.CorrelationHash) || !bindingIssuanceTime(issuance, dispatch) {
 		return result, ErrUnresolvedOpenBaoBinding
@@ -217,15 +226,17 @@ func (o *OpenBaoBindingObserver) ObserveApplied(ctx context.Context, order dbord
 	started := time.Now()
 	live, err := o.cfg.ReadCurrent(ctx, readQuery)
 	checkedAt := time.Now()
-	if err != nil || ctx.Err() != nil || live.Query != readQuery || !matchesBindingRead(live, audit, intent, started, checkedAt, o.cfg.AuditClockUncertainty) {
+	if err != nil || ctx.Err() != nil || live.Query != readQuery || live.Enrollment != issuance.Enrollment ||
+		(o.cfg.EnvironmentScoped && (!checkedAt.Before(live.ValidUntil) || live.ValidUntil.After(live.MeasuredAt.Add(maxOpenBaoBindingTTL)))) ||
+		!matchesBindingRead(live, audit, intent, started, checkedAt, o.cfg.AuditClockUncertainty) {
 		return result, ErrUnresolvedOpenBaoBinding
 	}
 	outcome := bindingAppliedOutcome(dispatch, auditQuery, audit, live)
 	if record.Resolution != nil && record.Resolution.Outcome != outcome {
 		return result, ErrUnresolvedOpenBaoBinding
 	}
-	return OpenBaoBindingObservation{Outcome: outcome, NativeRequestID: audit.id, Version: "1",
-		CreatedAt: live.CreatedAt.UTC(), MeasuredAt: live.MeasuredAt.UTC()}, nil
+	return OpenBaoBindingObservation{Outcome: outcome, NativeRequestID: audit.id, Version: "1", Enrollment: live.Enrollment,
+		CreatedAt: live.CreatedAt.UTC(), MeasuredAt: live.MeasuredAt.UTC(), ValidUntil: live.ValidUntil.UTC()}, nil
 }
 
 func matchesBindingDispatch(dispatch dborderowner.EffectDispatch, order dborderowner.EffectOrder, descriptor dborderowner.EffectDescriptor,
@@ -262,11 +273,15 @@ func bindingAppliedOutcome(dispatch dborderowner.EffectDispatch, query OpenBaoBi
 	live OpenBaoBindingRead,
 ) dborderowner.EffectOutcome {
 	source := query.Source
-	witness, _ := json.Marshal([]string{source.DeviceID, source.DeviceEpoch, source.NamespaceID, source.MountAccessor,
+	fields := []string{source.DeviceID, source.DeviceEpoch, source.NamespaceID, source.MountAccessor,
 		query.AccessorHash, query.CorrelationHash, audit.id, audit.requestedAt.UTC().Format(time.RFC3339Nano),
 		audit.completedAt.UTC().Format(time.RFC3339Nano), live.CreatedAt.UTC().Format(time.RFC3339Nano),
 		audit.createdHash, audit.caHash, audit.dsnHash, live.Version, dispatch.RequestID, dispatch.Permit.ID, dispatch.ProofDigest,
-		dispatch.Permit.Intent.TargetDigest, dispatch.Permit.Intent.ProviderPlanDigest, dispatch.Permit.Intent.BindingPayloadDigest})
+		dispatch.Permit.Intent.TargetDigest, dispatch.Permit.Intent.ProviderPlanDigest, dispatch.Permit.Intent.BindingPayloadDigest}
+	if pin := live.Enrollment; pin != (databaseidentity.OpenBaoEnrollment{}) {
+		fields = append(fields, pin.Generation, pin.NamespaceID, pin.MountAccessor)
+	}
+	witness, _ := json.Marshal(fields)
 	return dborderowner.EffectOutcome{Intent: dispatch.Permit.Intent, PermitID: dispatch.Permit.ID, RequestID: dispatch.RequestID,
 		Disposition: dborderowner.EffectApplied, NativeDigest: domainDigest("iori/database/openbao/initial-applied/v1", witness)}
 }

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/PRO-Robotech/iori/internal/databaseidentity"
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
 	"github.com/PRO-Robotech/iori/internal/effectreadback"
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
@@ -68,6 +69,7 @@ type DatabaseWorkloadApprovalConfig struct {
 	PreparationIdentity               DatabaseWorkloadIdentityReader
 	AuthorizePreparation              AuthorizeDatabaseWorkloadPreparation
 	registered                        bool
+	environmentScoped                 bool
 }
 
 // NewDatabaseWorkloadApprover binds the database registry's approval callback
@@ -87,8 +89,21 @@ func NewDatabaseWorkloadApprover(cfg DatabaseWorkloadApprovalConfig) (dborderown
 	return cfg.approve, nil
 }
 
+// In an installed per-Environment store the delivery scope retains the
+// application's primary namespace. Only the trusted provider sees its child.
+func (cfg DatabaseWorkloadApprovalConfig) workloadNamespace() string {
+	if cfg.environmentScoped {
+		return ""
+	}
+	return cfg.DatabaseVault.Namespace
+}
+
 func (cfg DatabaseWorkloadApprovalConfig) validProfile() bool {
 	address := cfg.Key.Address
+	if cfg.environmentScoped && cfg.DatabaseVault.Namespace != databaseidentity.OpenBaoNamespace(cfg.Key.InstallationID,
+		address.AccountID, address.ProjectID, address.ApplicationID, address.EnvironmentID) {
+		return false
+	}
 	vaultOrigin, err := ioriclient.NormalizeOrigin(cfg.DatabaseVault.Origin)
 	return jwsv1.ValidID(cfg.Key.OwnerID) && jwsv1.ValidID(cfg.Key.TargetID) && cfg.DatabaseVault.AuthMode == vaultkv.AuthProtectedOAuth &&
 		err == nil && vaultOrigin == cfg.DatabaseVault.Origin && cfg.DatabaseVault.Validate() == nil &&
@@ -157,7 +172,7 @@ func (cfg DatabaseWorkloadApprovalConfig) approve(ctx context.Context, request r
 	if err != nil || scope != query.Scope {
 		return result, err
 	}
-	bindings, err := approvedDatabaseBindings(plan, cfg.DatabaseVault)
+	bindings, err := approvedDatabaseBindings(plan, cfg.DatabaseVault, cfg.environmentScoped)
 	if err != nil {
 		return result, err
 	}
@@ -222,7 +237,7 @@ func (cfg DatabaseWorkloadApprovalConfig) selectsWorkload(query referencemeta.Da
 	return len(query.Selectors) > 0 && scope.InstallationID == cfg.Key.InstallationID &&
 		scope.AccountID == address.AccountID && scope.ProjectID == address.ProjectID &&
 		scope.ApplicationID == address.ApplicationID && scope.EnvironmentID == address.EnvironmentID &&
-		scope.ClusterID == cfg.ClusterID && scope.ComponentID == cfg.ComponentID && scope.VaultNamespace == cfg.DatabaseVault.Namespace &&
+		scope.ClusterID == cfg.ClusterID && scope.ComponentID == cfg.ComponentID && scope.VaultNamespace == cfg.workloadNamespace() &&
 		scope.NamespaceUID == cfg.NamespaceUID && scope.ServiceAccountUID == cfg.ServiceAccountUID &&
 		scope.ProfileID == cfg.ProfileID && scope.ProfileDigest == cfg.ProfileDigest &&
 		query.ServiceAccountID == cfg.ServiceAccountID && query.ClientID == cfg.ClientID
@@ -289,7 +304,7 @@ func (cfg DatabaseWorkloadApprovalConfig) deliveryScope(plan *effectreadback.Wor
 		ProjectID: address.ProjectID, ApplicationID: address.ApplicationID, EnvironmentID: address.EnvironmentID,
 		ComponentID: plan.ComponentID, NamespaceUID: plan.NamespaceUID, ServiceAccountUID: plan.ServiceAccountUID,
 		ProfileID: plan.ProfileID, ProfileDigest: plan.ProfileDigest, LaunchPlanDigest: plan.LaunchPlanDigest,
-		VaultNamespace: cfg.DatabaseVault.Namespace, AssignmentGeneration: strconv.FormatInt(target.AssignmentGeneration, 10),
+		VaultNamespace: cfg.workloadNamespace(), AssignmentGeneration: strconv.FormatInt(target.AssignmentGeneration, 10),
 		Revision: strconv.FormatInt(target.SpecRevision, 10),
 	}
 	if !scope.Valid() {
@@ -340,7 +355,7 @@ type databaseWorkloadBindings struct {
 	files map[workloaddelivery.Binding]struct{}
 }
 
-func approvedDatabaseBindings(plan *effectreadback.WorkloadPlan, vault vaultkv.Endpoint) (databaseWorkloadBindings, error) {
+func approvedDatabaseBindings(plan *effectreadback.WorkloadPlan, vault vaultkv.Endpoint, scoped bool) (databaseWorkloadBindings, error) {
 	var result databaseWorkloadBindings
 	files, ok := plan.DeliveryBindings()
 	if !ok {
@@ -368,9 +383,17 @@ func approvedDatabaseBindings(plan *effectreadback.WorkloadPlan, vault vaultkv.E
 		if mount != vault.KVMount {
 			return databaseWorkloadBindings{}, dborderowner.ErrUnavailable
 		}
+		var digest string
+		if scoped {
+			digest = file.DatabaseBindingDigest
+			if !workloaddelivery.ValidMaterialDigest(digest) || digest != render.DatabaseBindingDigest {
+				return databaseWorkloadBindings{}, dborderowner.ErrUnavailable
+			}
+		}
 		result.slots = append(result.slots, dborderowner.ApprovedDatabaseSlot{
-			Selector:  referencemeta.DatabaseWorkloadSelector{Slot: binding.Slot, SourceID: binding.ID, Version: binding.Version, Key: render.Key},
-			Reference: file.Reference,
+			DatabaseBindingDigest: digest,
+			Selector:              referencemeta.DatabaseWorkloadSelector{Slot: binding.Slot, SourceID: binding.ID, Version: binding.Version, Key: render.Key},
+			Reference:             file.Reference,
 		})
 	}
 	return result, nil

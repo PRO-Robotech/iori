@@ -104,6 +104,9 @@ func TestWorkloadPlanReadRejectsIncompleteOrForeignEvidence(t *testing.T) {
 		{"auth endpoint as data path", func(_ *wireResponse, data *workloadPlanData) { data.Render[0].VaultDataPath = "auth/staging/login" }, errMalformedEvidence},
 		{"unpinned managed version", func(_ *wireResponse, data *workloadPlanData) { data.Render[0].VaultKVVersion = 0 }, errMalformedEvidence},
 		{"noninitial managed version", func(_ *wireResponse, data *workloadPlanData) { data.Render[0].VaultKVVersion = 2 }, errMalformedEvidence},
+		{"missing database binding digest", func(_ *wireResponse, data *workloadPlanData) { data.Render[1].DatabaseBindingDigest = "" }, errMalformedEvidence},
+		{"invalid database binding digest", func(_ *wireResponse, data *workloadPlanData) { data.Render[1].DatabaseBindingDigest = "SHA256:other" }, errMalformedEvidence},
+		{"digest on a managed binding", func(_ *wireResponse, data *workloadPlanData) { data.Render[0].DatabaseBindingDigest = testPlanDigest }, errMalformedEvidence},
 		{"unpinned database version", func(_ *wireResponse, data *workloadPlanData) { data.Render[1].VaultKVVersion = 0 }, errMalformedEvidence},
 		{"file traversal", func(_ *wireResponse, data *workloadPlanData) { data.Render[0].FileName = "../other" }, errMalformedEvidence},
 		{"reserved marker", func(_ *wireResponse, data *workloadPlanData) { data.Render[0].Key = "_iori_operation_1" }, errMalformedEvidence},
@@ -217,7 +220,7 @@ func workloadPlanTestConfig(t *testing.T, query WorkloadPlanQuery, target store.
 			},
 			Render: []WorkloadRenderBinding{
 				{Slot: "TOKEN", EnvName: "TOKEN", VaultDataPath: "iori/data/account/project/environment/secret/item/2", VaultKVVersion: 1, Key: "token", FileName: "token.json"},
-				{Slot: "DATABASE_URL", EnvName: "DATABASE_URL", VaultDataPath: "db/data/database/v1", VaultKVVersion: 17, Key: "url", FileName: "db.json"},
+				{Slot: "DATABASE_URL", EnvName: "DATABASE_URL", VaultDataPath: "db/data/database/v1", VaultKVVersion: 17, Key: "url", FileName: "db.json", DatabaseBindingDigest: testPlanDigest},
 			},
 		}
 		if edit != nil {

@@ -65,24 +65,46 @@ func (w *loadedAssignmentInstallationWorkload) databaseOrderReconciler(cfg assig
 }
 
 func assignmentRegistrarDatabase(config *pgxpool.Config) (*pgxpool.Config, error) {
-	invalid := errors.New("database registry requires the controller's certificate-only primary connection")
+	return databaseOrderComponentLogin(config, databaseOrderRegistrar)
+}
+
+type databaseOrderLogin uint8
+
+const (
+	databaseOrderRegistrar databaseOrderLogin = iota + 1
+	databaseOrderDirectory
+)
+
+// Only installed component credentials can select an initial registry role.
+// No DSN, role name or client certificate comes from the workload request.
+func databaseOrderComponentLogin(config *pgxpool.Config, role databaseOrderLogin) (*pgxpool.Config, error) {
+	invalid := errors.New("database registry requires the component's certificate-only primary connection")
+	var source, cn, destination string
+	switch role {
+	case databaseOrderRegistrar:
+		source, cn, destination = "iori_workload_fence", "iori_controller", "iori_db_order_scope_registrar"
+	case databaseOrderDirectory:
+		source, cn, destination = "iori_vault_workload_guard", "iori_proxy", "iori_db_order_scope_directory"
+	default:
+		return nil, invalid
+	}
 	if config == nil || config.ConnConfig == nil {
 		return nil, invalid
 	}
 	conn := config.ConnConfig
 	tls := conn.TLSConfig
-	if conn.Database != "iori" || conn.User != "iori_workload_fence" || conn.Password != "" ||
+	if conn.Database != "iori" || conn.User != source || conn.Password != "" ||
 		conn.Host == "" || len(conn.Fallbacks) != 0 || tls == nil || tls.RootCAs == nil || tls.InsecureSkipVerify ||
 		tls.ServerName != conn.Host || len(tls.Certificates) != 1 || len(tls.Certificates[0].Certificate) == 0 ||
 		tls.Certificates[0].PrivateKey == nil {
 		return nil, invalid
 	}
 	leaf, err := x509.ParseCertificate(tls.Certificates[0].Certificate[0])
-	if err != nil || leaf.Subject.CommonName != "iori_controller" || leaf.IsCA {
+	if err != nil || leaf.Subject.CommonName != cn || leaf.IsCA {
 		return nil, invalid
 	}
 	db := config.Copy()
-	db.ConnConfig.User = "iori_db_order_scope_registrar"
+	db.ConnConfig.User = destination
 	db.MinConns, db.MinIdleConns, db.MaxConns = 0, 0, 1
 	return db, nil
 }

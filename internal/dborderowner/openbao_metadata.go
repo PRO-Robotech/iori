@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/PRO-Robotech/iori/internal/databaseidentity"
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
 )
@@ -44,6 +45,8 @@ type OpenBaoBindingCredential struct {
 	Read      OpenBaoBindingRead
 	Token     string
 	ExpiresAt time.Time
+	// Enrollment is the live, fenced incarnation confirmed for Read by the issuer.
+	Enrollment databaseidentity.OpenBaoEnrollment
 }
 
 type IssueOpenBaoBindingCredential func(context.Context, OpenBaoBindingRead) (OpenBaoBindingCredential, error)
@@ -51,12 +54,13 @@ type IssueOpenBaoBindingCredential func(context.Context, OpenBaoBindingRead) (Op
 // OpenBaoDatabaseBindingConfig uses the same Environment and physical data
 // prefix as the registry. Vault.Origin must reach the active OpenBao node.
 type OpenBaoDatabaseBindingConfig struct {
-	Scope           Scope
-	Vault           vaultkv.Endpoint
-	VaultPathPrefix string
-	RootCAs         *x509.CertPool
-	Timeout         time.Duration
-	Issue           IssueOpenBaoBindingCredential
+	Scope             Scope
+	Vault             vaultkv.Endpoint
+	VaultPathPrefix   string
+	EnvironmentScoped bool
+	RootCAs           *x509.CertPool
+	Timeout           time.Duration
+	Issue             IssueOpenBaoBindingCredential
 }
 
 // NewOpenBaoDatabaseBindingObserver constructs a metadata-only reader using
@@ -66,9 +70,10 @@ func NewOpenBaoDatabaseBindingObserver(cfg OpenBaoDatabaseBindingConfig) (Observ
 	mount, _, _ := strings.Cut(cfg.Vault.KVMount+"/data/", "/data/")
 	first, _, _ := strings.Cut(mount, "/")
 	dataPrefix := mount + "/data/"
-	binding := Config{Scope: cfg.Scope, Vault: cfg.Vault, VaultPathPrefix: cfg.VaultPathPrefix}
+	binding := Config{Scope: cfg.Scope, Vault: cfg.Vault, VaultPathPrefix: cfg.VaultPathPrefix, EnvironmentScoped: cfg.EnvironmentScoped}
 	if err != nil || origin != cfg.Vault.Origin || cfg.Vault.Validate() != nil || cfg.Vault.AuthMode != vaultkv.AuthProtectedOAuth ||
 		!cfg.Scope.valid() || mount != cfg.Vault.KVMount || first == "identity" || first == "cubbyhole" ||
+		(cfg.EnvironmentScoped && cfg.Vault.Namespace != cfg.Scope.openBaoNamespace()) ||
 		!strings.HasPrefix(cfg.VaultPathPrefix, dataPrefix) || len(cfg.VaultPathPrefix) <= len(dataPrefix) ||
 		!binding.validReference(binding.expectedBinding(Key{Scope: cfg.Scope, RequestID: "record"}).Reference) ||
 		cfg.RootCAs == nil || cfg.RootCAs.Equal(x509.NewCertPool()) || cfg.Timeout <= 0 || cfg.Issue == nil {
@@ -114,7 +119,8 @@ type openBaoBindingObserver struct {
 
 func (o *openBaoBindingObserver) observe(ctx context.Context, publication Publication) (DatabaseBindingObservation, error) {
 	var result DatabaseBindingObservation
-	if ctx.Err() != nil || publication.Key.Scope != o.binding.Scope || publication.Vault != o.binding.Vault ||
+	if ctx == nil || ctx.Err() != nil || publication.Key.Scope != o.binding.Scope || publication.Vault != o.binding.Vault ||
+		!validOpenBaoEnrollment(publication.Key.Scope, publication.Vault, o.binding.EnvironmentScoped, publication.Enrollment) ||
 		!requestIDPattern.MatchString(publication.Key.RequestID) || publication.Binding != o.binding.expectedBinding(publication.Key) {
 		return result, ErrUnavailable
 	}
@@ -128,7 +134,8 @@ func (o *openBaoBindingObserver) observe(ctx context.Context, publication Public
 		Path: mount + "/subkeys/" + strings.TrimPrefix(ref.Path, mount+"/data/"), Version: ref.Version}
 	credential, err := o.issue(ctx, read)
 	issued := time.Now().UTC()
-	if err != nil || ctx.Err() != nil || credential.Read != read || !issued.Before(credential.ExpiresAt) ||
+	if err != nil || ctx.Err() != nil || credential.Read != read || credential.Enrollment != publication.Enrollment ||
+		!issued.Before(credential.ExpiresAt) ||
 		credential.ExpiresAt.After(started.Add(maxOpenBaoMetadataTokenTTL)) || len(credential.Token) > 16<<10 ||
 		!openBaoMetadataToken.MatchString(credential.Token) {
 		return result, ErrUnavailable
@@ -182,6 +189,6 @@ func (o *openBaoBindingObserver) observe(ctx context.Context, publication Public
 	if !time.Now().Before(expiresAt) {
 		return result, ErrUnavailable
 	}
-	return DatabaseBindingObservation{Vault: publication.Vault, Reference: ref, Fields: fields,
+	return DatabaseBindingObservation{Vault: publication.Vault, Reference: ref, Enrollment: credential.Enrollment, Fields: fields,
 		MeasuredAt: measuredAt, ExpiresAt: expiresAt}, nil
 }

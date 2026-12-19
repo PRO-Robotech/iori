@@ -74,6 +74,9 @@ CREATE TABLE iori_db_order.effect_binding_issuances (
     issued_at timestamptz NOT NULL,
     expires_at timestamptz NOT NULL,
     proof_digest text COLLATE "C" NOT NULL CHECK (proof_digest ~ '^sha256:[0-9a-f]{64}$'),
+    openbao_generation text COLLATE "C" NOT NULL DEFAULT '',
+    openbao_namespace_id text COLLATE "C" NOT NULL DEFAULT '',
+    openbao_mount_accessor text COLLATE "C" NOT NULL DEFAULT '',
     recorded_at timestamptz NOT NULL DEFAULT clock_timestamp(),
     PRIMARY KEY (installation_id, account_id, project_id, application_id, environment_id, attempt_id, request_id),
     UNIQUE (installation_id, request_id),
@@ -84,7 +87,12 @@ CREATE TABLE iori_db_order.effect_binding_issuances (
         REFERENCES iori_db_order.effect_plans (installation_id, account_id, project_id, application_id, environment_id, attempt_id, provider_plan_digest),
     FOREIGN KEY (installation_id, account_id, project_id, application_id, environment_id, attempt_id, request_id)
         REFERENCES iori_db_order.effect_binding_claims (installation_id, account_id, project_id, application_id, environment_id, attempt_id, request_id),
-    CHECK (issued_at <= recorded_at AND recorded_at < expires_at AND expires_at <= issued_at + interval '30 seconds')
+    CHECK (issued_at <= recorded_at AND recorded_at < expires_at AND expires_at <= issued_at + interval '30 seconds'),
+    CONSTRAINT issuance_openbao_enrollment CHECK (
+        (openbao_generation = '' AND openbao_namespace_id = '' AND openbao_mount_accessor = '') OR
+        (openbao_generation ~ '^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$' AND
+         openbao_namespace_id <> 'root' AND openbao_namespace_id ~ '^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$' AND
+         openbao_mount_accessor ~ '^kv_[A-Za-z0-9._~-]{1,125}$'))
 );
 
 CREATE TABLE iori_db_order.effect_cnpg_create_claims (
@@ -260,7 +268,8 @@ GRANT INSERT (installation_id, account_id, project_id, application_id, environme
     ON iori_db_order.effect_binding_claims TO iori_db_order_effect_runtime;
 GRANT INSERT (installation_id, account_id, project_id, application_id, environment_id, attempt_id,
     provider_plan_digest, target_digest, plan_digest, principal, principal_uid, binding_payload_digest,
-    request_id, permit_id, permit_proof_digest, source_digest, accessor_hash, correlation_hash, issued_at, expires_at, proof_digest)
+    request_id, permit_id, permit_proof_digest, source_digest, accessor_hash, correlation_hash, issued_at, expires_at, proof_digest,
+    openbao_generation, openbao_namespace_id, openbao_mount_accessor)
     ON iori_db_order.effect_binding_issuances TO iori_db_order_effect_runtime;
 GRANT INSERT (installation_id, account_id, project_id, application_id, environment_id, attempt_id, operation,
     generation, cnpg_attempt_id, provider_plan_digest, target_digest, plan_digest, principal, principal_uid)

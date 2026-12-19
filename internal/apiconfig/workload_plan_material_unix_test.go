@@ -55,6 +55,8 @@ func TestDirectWorkloadMaterialMatchesSealedScopeAndBindings(t *testing.T) {
 		KanameCADigest: pin(ca), VaultCADigest: pin(ca), SigningKeyDigest: pin(signingKey),
 		Subjects: map[string]string{"account-a/" + appID: "service_account:worker"},
 	}
+	urlBindingDigest := "sha256:" + strings.Repeat("a", 64)
+	userBindingDigest := "sha256:" + strings.Repeat("b", 64)
 	plan := effectreadback.WorkloadPlan{
 		Scope: statusevidence.Scope{Address: store.Address{AccountID: "account-a", ProjectID: "project-a",
 			ApplicationID: appID, EnvironmentID: envID}, AssignmentGeneration: 2, SpecRevision: 7},
@@ -68,8 +70,8 @@ func TestDirectWorkloadMaterialMatchesSealedScopeAndBindings(t *testing.T) {
 		},
 		Render: []effectreadback.WorkloadRenderBinding{
 			{Slot: "CONFIG", EnvName: "CONFIG", VaultDataPath: configPath, VaultKVVersion: 1, Key: "url", FileName: "config.json"},
-			{Slot: "URL", EnvName: "URL", VaultDataPath: "db/data/credentials", VaultKVVersion: 9223372036854775807, Key: "url", FileName: "db-url.json"},
-			{Slot: "USER", EnvName: "USER", VaultDataPath: "db/data/credentials", VaultKVVersion: 9223372036854775807, Key: "user", FileName: "db-user.json"},
+			{Slot: "URL", EnvName: "URL", VaultDataPath: "db/data/credentials", VaultKVVersion: 9223372036854775807, Key: "url", FileName: "db-url.json", DatabaseBindingDigest: urlBindingDigest},
+			{Slot: "USER", EnvName: "USER", VaultDataPath: "db/data/credentials", VaultKVVersion: 9223372036854775807, Key: "user", FileName: "db-user.json", DatabaseBindingDigest: userBindingDigest},
 		},
 	}
 	config := workloaddelivery.FileConfig{
@@ -83,8 +85,8 @@ func TestDirectWorkloadMaterialMatchesSealedScopeAndBindings(t *testing.T) {
 			KeyID: authority.KeyID, SubjectID: "service_account:worker", VaultAudience: plan.VaultAudience, SubjectTokenAudience: plan.DirectDelivery.SubjectTokenAudience,
 			Bindings: []workloaddelivery.Binding{
 				{Kind: "config", Reference: workloaddelivery.Reference{Path: configPath, Version: "1"}, Key: "url", FileName: "config.json"},
-				{Kind: "database", Reference: workloaddelivery.Reference{Path: "db/data/credentials", Version: "9223372036854775807"}, Key: "url", FileName: "db-url.json"},
-				{Kind: "database", Reference: workloaddelivery.Reference{Path: "db/data/credentials", Version: "9223372036854775807"}, Key: "user", FileName: "db-user.json"},
+				{Kind: "database", Reference: workloaddelivery.Reference{Path: "db/data/credentials", Version: "9223372036854775807"}, Key: "url", FileName: "db-url.json", DatabaseBindingDigest: urlBindingDigest},
+				{Kind: "database", Reference: workloaddelivery.Reference{Path: "db/data/credentials", Version: "9223372036854775807"}, Key: "user", FileName: "db-user.json", DatabaseBindingDigest: userBindingDigest},
 			},
 		},
 		KanameCAFile:        workloaddelivery.InputMount + "/" + workloaddelivery.KanameCAFileName,
@@ -107,6 +109,9 @@ func TestDirectWorkloadMaterialMatchesSealedScopeAndBindings(t *testing.T) {
 		}},
 		{name: "different pinned database version", edit: func(c *workloaddelivery.FileConfig, _ *kubeobserve.DeliveryMaterial) {
 			c.Delivery.Bindings[1].Version = "17"
+		}},
+		{name: "different database binding digest with the same physical path", edit: func(c *workloaddelivery.FileConfig, _ *kubeobserve.DeliveryMaterial) {
+			c.Delivery.Bindings[1].DatabaseBindingDigest = userBindingDigest
 		}},
 		{name: "swap keys", edit: func(c *workloaddelivery.FileConfig, _ *kubeobserve.DeliveryMaterial) {
 			c.Delivery.Bindings[1].Key, c.Delivery.Bindings[2].Key = c.Delivery.Bindings[2].Key, c.Delivery.Bindings[1].Key
