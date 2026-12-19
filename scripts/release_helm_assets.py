@@ -244,13 +244,13 @@ KIND_KUBELET_CONFIG = f"{PREREQUISITES}/node/credentials.json"
 KIND_RUNBOOK = "docs/deployment/openbao-kind.md"
 V59_KIND_INSTALL_COUNT = 44
 V60_KIND_INSTALL_COUNT = 11
-V60_KIND_INSTALL_PLAN_SHA256 = "4e04e44e20cc7090ff08afb04226a7c7c303cc6001695631ae7a624d32a03d59"
+V60_KIND_INSTALL_PLAN_SHA256 = "5dee57a9b37f0ac48b8ad7f06d28947a4c7e49cec7d84e763ba7b41407d0cb1c"
 V60_PLATFORM = "deploy/platform"
 V60_INSTALLATIONS_SHA256 = "b89b299c70ab13e5eeb1fe24333dc0f7644c51141b3d1aa4592f73a634b803a7"
 V60_HELPER_SHA256 = "4c3aa693d6bcf54a07d5e31f85a36729b14715a886a5845ac91e8a9df85ea0a0"
 V60_PLATFORM_CHARTS = {
     "deploy/platform/helm/iori-cert-manager-0.2.0.tgz": "4bf9944c4a23b57e0fa343a848ca67758cd6e6ca4ed2caac9b005519aa7e578f",
-    "deploy/platform/helm/iori-trust-manager-0.2.0.tgz": "c5d6f6141ee9e116441d20fd9f8941b86e08aa9a36b7cf5588f8c7abb9b700a4",
+    "deploy/platform/helm/iori-trust-manager-0.2.0.tgz": "ebee726da38daab5a0b5748066059b27aaa49dc7d4d02292050e593733e8d184",
     "deploy/platform/helm/iori-openbao-0.2.0.tgz": "4c28f02fcdf2228141b694757aaa0748db53a2b2e53c39a51fe916571f8b3fd5",
     "deploy/platform/helm/iori-cnpg-0.2.0.tgz": "fcf73cfd424a33fd56b825aa14bf967dc4d38d209221a6d568a7ffc4150c934b",
     "deploy/platform/helm/iori-zot-0.2.0.tgz": "e6cdc7eeac9e6e184483eaefe5df82b4106ccc572c9092161826703f2847ee51",

@@ -1,8 +1,8 @@
 # Iori и OpenBao на чистом Kind
 
-## Статус ревизии `55b15575`
+## Статус рабочей версии
 
-Пакет v60 собран из `55b15575460d0e1f8414ef8f24148be8b08a757c`. SHA-256 файла `SHA256SUMS` равен `77addc0737d633695acb773f0f94bebef7ed1355a1c1ac9ae7d49f187674557d`. Ведомость содержит 582 файла. Стенд устанавливается 11 командами Helm, по одному релизу на namespace. Единственный источник публичных CA платформы находится в `prt-trust-manager`. Результаты предыдущих установок приведены отдельно. После последней установки разрешена только приёмка.
+Одиннадцать установок Helm включают проверку доступности вебхука trust-manager через Service перед выпуском CA OpenBao. Сведения о предыдущих установках приведены отдельно. После последней установки разрешена только приёмка.
 
 ## Входы установки
 
@@ -92,7 +92,7 @@
 
 ```sh
 helm install --create-namespace --wait --timeout 5m cert-manager ../../platform/helm/iori-cert-manager-0.2.0.tgz -n prt-cert-manager
-helm install --create-namespace --wait --timeout 5m trust-manager ../../platform/helm/iori-trust-manager-0.2.0.tgz -n prt-trust-manager
+helm install --create-namespace --wait --timeout 5m trust-manager ../../platform/helm/iori-trust-manager-0.2.0.tgz -n prt-trust-manager --set-string adapterImage="$IORI_ADAPTER_IMAGE"
 helm install --create-namespace --wait --timeout 10m openbao ../../platform/helm/iori-openbao-0.2.0.tgz -n prt-openbao --set-string adapterImage="$IORI_ADAPTER_IMAGE" --set-string openbao.ioriAdapterImage="$IORI_ADAPTER_IMAGE" --set-string runtime.image="$IORI_ADAPTER_IMAGE" --set-string runtime.controllerImage="$IORI_CONTROLLER_IMAGE"
 helm install --create-namespace --wait --timeout 5m cnpg ../../platform/helm/iori-cnpg-0.2.0.tgz -n prt-cnpg --set-string adapterImage="$IORI_ADAPTER_IMAGE"
 helm install --create-namespace --wait --timeout 10m zot ../../platform/helm/iori-zot-0.2.0.tgz -n prt-zot --set-string adapterImage="$IORI_ADAPTER_IMAGE" --set-string toolingImage="$IORI_PUBLISHER_TOOLING_IMAGE" --set-string source.image="$IORI_CARRIER_IMAGE" --set-string source.ip="$IORI_BOOTSTRAP_REGISTRY_IP" --set-file source.caPEM="$IORI_BOOTSTRAP_REGISTRY_CA"
@@ -103,6 +103,8 @@ helm install --create-namespace --wait --timeout 15m kaname ../../platform/helm/
 helm install --create-namespace --wait --timeout 10m application-publisher ../../platform/helm/iori-oci-publish-0.2.0.tgz -n prt-oci-publish --wait-for-jobs --set-string adapterImage="$IORI_ADAPTER_IMAGE" --set-string toolingImage="$IORI_PUBLISHER_TOOLING_IMAGE" --set-string source.registry="$IORI_BOOTSTRAP_REGISTRY" --set-file source.caPEM="$IORI_BOOTSTRAP_REGISTRY_CA"
 helm install --create-namespace --wait --timeout 15m iori ../../platform/helm/iori-0.2.0.tgz -n prt-iori --wait-for-jobs --set-string adapterImage="$IORI_ADAPTER_IMAGE" --set-string kindApplication.sourceRevision=55b15575460d0e1f8414ef8f24148be8b08a757c --set-string kindApplication.images.api="$IORI_API_IMAGE" --set-string kindApplication.images.controller="$IORI_CONTROLLER_IMAGE" --set-string kindApplication.images.adapter="$IORI_ADAPTER_IMAGE" --set-string kindApplication.images.admin="$IORI_ADMIN_IMAGE" --set-string kindApplication.images.projection="$IORI_PROJECTION_IMAGE" --set-string kindApplication.images.carrier="$IORI_CARRIER_IMAGE" --set-string kindApplication.images.wal="$IORI_WAL_IMAGE" --set-string kindApplication.kanameImage="$KANAME_IMAGE"
 ```
+
+Перед завершением установки `trust-manager` Helm ждёт проверочный Pod `trust-manager-startupapicheck`. Штатная проверка `/readyz` обращается к самому Pod контроллера. Для следующего релиза нужен доступ через `trust-manager.prt-trust-manager.svc:443`. Поэтому проверочный Pod сверяет предъявленный TLS-сертификат с публичным `tls.crt` и отправляет напрямую вебхуку пробный `AdmissionReview` с `dryRun: true` для `trust-openbao-root`. Он проверяет разрешение и UID ответа, не создаёт Bundle и не получает токен ServiceAccount, закрытый ключ или права Kubernetes. На повторные попытки при временной сетевой ошибке отведено 60 секунд. Helm удаляет Pod при успехе и оставляет его для диагностики при отказе. Прохождение запроса от API-сервера и синхронизацию Bundle проверяют при установке OpenBao и при приёмке.
 
 У Kaname и издателя образов параметр `--wait-for-jobs` гарантирует, что следующая установка сможет проверить опубликованные идентификаторы и открытые ключи. У Iori он также дожидается завершения начальной настройки. Для OpenBao этот параметр не используется. Его Job `openbao-authorization-controller` ждёт регистрации OAuth-клиента `vault` последним релизом. После установки Iori приёмка проверяет восемь обычных установочных Job, включая этот. Helm hooks учитываются отдельно.
 
@@ -248,6 +250,12 @@ python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" --context ki
 <!-- package:end -->
 
 ## Свидетельства и недостающие проверки
+
+### Установка пакета `55b15575` остановилась на создании Bundle
+
+19 декабря 2026 года три сборки ревизии `55b15575460d0e1f8414ef8f24148be8b08a757c`, включая две с пустым кешем Go, дали одинаковый архив. Его SHA-256 равен `00f16a7e4575adc9d93478342ec19f1e0a3123baa08de386bbc2c8bdef394e0c`. SHA-256 файла `SHA256SUMS` с 582 записями равен `77addc0737d633695acb773f0f94bebef7ed1355a1c1ac9ae7d49f187674557d`. Подпись проверена локально. Подтверждения выпуска нет.
+
+На чистом Kind установились cert-manager и trust-manager. Во время установки OpenBao API-сервер создал один Bundle. Для остальных 27 он получил `connection refused` от Service вебхука на порту 443 через секунду после готовности Deployment. К этому моменту вебхук уже слушал порт в Pod. Установку остановили на третьем релизе. Приёмка стенда не начиналась.
 
 ### Проверка поставки `ffa23d3a` до установки
 

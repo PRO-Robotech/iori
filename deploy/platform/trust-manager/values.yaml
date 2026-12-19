@@ -1,3 +1,5 @@
+adapterImage: ""
+
 global:
   rbac:
     create: false

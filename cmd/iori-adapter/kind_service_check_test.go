@@ -39,7 +39,7 @@ const (
 func TestKindServiceCheckArguments(t *testing.T) {
 	digest := "sha256:" + strings.Repeat("a", 64)
 	for _, args := range [][]string{
-		{"openbao"}, {"zot-anonymous"}, {"zot-reader", digest},
+		{"openbao"}, {"trust-manager"}, {"zot-anonymous"}, {"zot-reader", digest},
 	} {
 		got, valid := kindServiceCheckArgs(args)
 		if !valid || (len(args) == 2 && got != args[1]) {
@@ -47,7 +47,7 @@ func TestKindServiceCheckArguments(t *testing.T) {
 		}
 	}
 	for _, args := range [][]string{
-		nil, {"openbao", "https://other.invalid"}, {"zot-anonymous", digest}, {"zot-reader"},
+		nil, {"openbao", "https://other.invalid"}, {"trust-manager", "https://other.invalid"}, {"zot-anonymous", digest}, {"zot-reader"},
 		{"zot-reader", "sha512:" + strings.Repeat("a", 128)}, {"zot-reader", strings.ToUpper(digest)},
 		{"zot-reader", digest + "/escape"}, {"zot-reader", digest + "?" + serviceCheckTestSecret},
 		{"zot-reader", digest, serviceCheckTestJWT}, {serviceCheckTestSecret},

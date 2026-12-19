@@ -206,7 +206,7 @@ class NamespaceChartTests(unittest.TestCase):
                 "--kube-version", "1.37.0"]
         if domain == "envoy":
             args.append("--no-hooks")
-        if domain not in ("cert-manager", "trust-manager") and "adapterImage" not in (values or {}):
+        if domain != "cert-manager" and "adapterImage" not in (values or {}):
             args.extend(["--set-string", f"adapterImage={IMAGE}"])
         if values:
             inputs = Path(self.work.name) / "overrides.json"
@@ -647,6 +647,47 @@ class NamespaceChartTests(unittest.TestCase):
         docs = self.render("cert-manager")
         self.assertIn(("Deployment", "cert-manager"), docs)
         self.assertIn(("Deployment", "cert-manager-cainjector"), docs)
+
+    def test_trust_manager_startup_checks_the_service_before_bundle_installation(self):
+        name = "trust-manager-startupapicheck"
+        resources = self.render("trust-manager")
+        check = resources["Pod", name]
+        self.assertEqual(check["metadata"]["annotations"], {
+            "helm.sh/hook": "post-install",
+            "helm.sh/hook-delete-policy": "before-hook-creation,hook-succeeded",
+        })
+        pod = check["spec"]
+        self.assertFalse(pod["automountServiceAccountToken"])
+        self.assertFalse(pod["enableServiceLinks"])
+        self.assertNotIn("serviceAccountName", pod)
+        self.assertEqual(pod["restartPolicy"], "Never")
+        self.assertFalse(pod.get("initContainers"))
+        self.assertEqual(pod["activeDeadlineSeconds"], 100)
+        self.assertEqual(pod["volumes"], [{"name": "webhook", "secret": {
+            "secretName": "trust-manager-tls", "defaultMode": 0o444, "items": [{"key": "tls.crt", "path": "ca.crt"}],
+        }}])
+        container, = pod["containers"]
+        self.assertEqual(container["image"], IMAGE)
+        self.assertEqual(container["args"], ["kind-service-check", "trust-manager"])
+        self.assertEqual(container["volumeMounts"], [{"name": "webhook", "mountPath": "/trust", "readOnly": True}])
+        self.assertEqual(container["securityContext"], {
+            "allowPrivilegeEscalation": False, "readOnlyRootFilesystem": True, "capabilities": {"drop": ["ALL"]},
+        })
+        self.assertEqual(pod["securityContext"], {
+            "runAsNonRoot": True, "runAsUser": 65532, "runAsGroup": 65532, "seccompProfile": {"type": "RuntimeDefault"},
+        })
+        policy = resources["NetworkPolicy", name]["spec"]
+        self.assertEqual(policy["podSelector"]["matchLabels"], check["metadata"]["labels"])
+        self.assertEqual(policy["ingress"], [])
+        self.assertEqual(policy["egress"], [
+            {"to": [{"podSelector": {"matchLabels": {"app": "trust-manager"}}}],
+             "ports": [{"protocol": "TCP", "port": 6443}]},
+            {"to": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "kube-system"}},
+                     "podSelector": {"matchLabels": {"k8s-app": "kube-dns"}}}],
+             "ports": [{"protocol": "UDP", "port": 53}, {"protocol": "TCP", "port": 53}]},
+        ])
+        self.render("trust-manager", values={"adapterImage": "adapter:latest"},
+                    error="trust-manager startup check requires adapterImage pinned by digest")
 
     def test_trust_manager(self):
         docs = self.render("trust-manager")
