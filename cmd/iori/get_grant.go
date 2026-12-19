@@ -85,6 +85,8 @@ func grantRoleName(id string) string {
 	switch id {
 	case ioriclient.ProjectGrantViewerRole:
 		return "iam.project.view"
+	case ioriclient.ProjectGrantObserverRole:
+		return "iori.observer"
 	case ioriclient.ProjectGrantControllerRole:
 		return "iori.controller"
 	case ioriclient.ProjectGrantOperatorRole:

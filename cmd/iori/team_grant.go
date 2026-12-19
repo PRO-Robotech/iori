@@ -26,6 +26,8 @@ func parseTeamGrant(cmd *command, flags *flag.FlagSet, args []string) (command, 
 		singleStringFlag(flags, "account", &cmd.teamAccount)
 		singleStringFlag(flags, "user", &cmd.resourceID)
 		singleStringFlag(flags, "role", &role)
+		singleStringFlag(flags, "app", &cmd.teamObserver.ApplicationID)
+		singleStringFlag(flags, "env", &cmd.teamObserver.EnvironmentID)
 	} else {
 		if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
 			cmd.resourceID = strings.TrimPrefix(args[0], "grant/")
@@ -43,6 +45,13 @@ func parseTeamGrant(cmd *command, flags *flag.FlagSet, args []string) (command, 
 		if !ids.IsValid(cmd.teamAccount, "acc") || !ids.IsValid(cmd.resourceID, "usr") || !validTeamGrantRole(role) {
 			return *cmd, bad
 		}
+		if role == grantRoleName(ioriclient.ProjectGrantObserverRole) {
+			if !cmd.teamObserver.Valid() {
+				return *cmd, bad
+			}
+		} else if cmd.teamObserver != (ioriclient.ProjectObserverTarget{}) {
+			return *cmd, bad
+		}
 	} else if !ids.IsValid(cmd.resourceID, "acb") || confirm != cmd.resourceID {
 		return *cmd, errors.New("inspect the binding with iori get grant/BINDING_ID --project PROJECT_ID. Confirm revocation with the same --confirm BINDING_ID")
 	}
@@ -50,7 +59,7 @@ func parseTeamGrant(cmd *command, flags *flag.FlagSet, args []string) (command, 
 }
 
 func validTeamGrantRole(role string) bool {
-	return role == grantRoleName(ioriclient.ProjectGrantViewerRole)
+	return role == grantRoleName(ioriclient.ProjectGrantViewerRole) || role == grantRoleName(ioriclient.ProjectGrantObserverRole)
 }
 
 func runTeamGrant(ctx context.Context, cmd command, stdout, stderr io.Writer) int {
@@ -65,15 +74,26 @@ func runTeamGrant(ctx context.Context, cmd command, stdout, stderr io.Writer) in
 		fmt.Fprintln(stderr, "Choose a different user who has joined the selected account.")
 		return 2
 	}
-	intent, err := openTeamIntent(ctx, cmd, catalog, cmd.teamAccount, cmd.parentID, cmd.resourceID, ioriclient.ProjectGrantViewerRole)
+	observer := cmd.teamObserver.Valid()
+	inputs := []string{cmd.teamAccount, cmd.parentID, cmd.resourceID, ioriclient.ProjectGrantViewerRole}
+	if observer {
+		inputs[3] = ioriclient.ProjectGrantObserverRole
+		inputs = append(inputs, cmd.teamObserver.ApplicationID, cmd.teamObserver.EnvironmentID)
+	}
+	intent, err := openTeamIntent(ctx, cmd, catalog, inputs...)
 	if err != nil {
 		return reportCatalogError(stderr, err)
 	}
-	ticket := ioriclient.KanameProjectGrantTicket{OperationID: intent.record.OperationID, BindingID: intent.record.ResourceID}
+	ticket := ioriclient.KanameProjectGrantTicket{
+		OperationID: intent.record.OperationID, BindingID: intent.record.ResourceID, ObserverRevocation: intent.record.ObserverRevocation,
+	}
 	if intent.fresh {
-		if create {
+		switch {
+		case observer:
+			ticket, err = startTeamObserverGrant(ctx, catalog, subject, cmd)
+		case create:
 			ticket, err = client.StartTeamProjectGrant(ctx, subject, cmd.teamAccount, cmd.parentID, cmd.resourceID)
-		} else {
+		default:
 			ticket, err = client.StartTeamProjectGrantRevoke(ctx, subject, cmd.parentID, cmd.resourceID)
 		}
 		if err != nil {
@@ -87,7 +107,9 @@ func runTeamGrant(ctx context.Context, cmd command, stdout, stderr io.Writer) in
 			}
 			return reportGrantStop(stderr, cmd, 0)
 		}
-		if intent.recordOutcome(cmd.name, ticket.OperationID, ticket.BindingID, "", 0) != nil {
+		if intent.recordTeamOutcome(cmd.name, teamIntentRecord{
+			OperationID: ticket.OperationID, ResourceID: ticket.BindingID, ObserverRevocation: ticket.ObserverRevocation,
+		}) != nil {
 			fmt.Fprintln(stderr, errTeamIntent)
 			printGrantRecovery(stderr, cmd, ticket)
 			return 10
@@ -102,6 +124,9 @@ func runTeamGrant(ctx context.Context, cmd command, stdout, stderr io.Writer) in
 	// interactive user requested a JSON receipt.
 	printGrantRecovery(stderr, cmd, ticket)
 	err = waitKanameOperation(ctx, func(pollCtx context.Context) (bool, error) {
+		if observer {
+			return client.PollTeamProjectObserverGrant(pollCtx, subject, cmd.parentID, cmd.resourceID, cmd.teamObserver, ticket)
+		}
 		if create {
 			return client.PollTeamProjectGrant(pollCtx, subject, cmd.parentID, cmd.resourceID, ticket)
 		}
@@ -120,7 +145,7 @@ func runTeamGrant(ctx context.Context, cmd command, stdout, stderr io.Writer) in
 	if err != nil {
 		return reportCatalogError(stderr, catalogLoginHint(cmd.profile, err))
 	}
-	if details.RoleID != ioriclient.ProjectGrantViewerRole || details.SubjectType != "user" || (create && details.SubjectID != cmd.resourceID) {
+	if !matchesTeamGrant(cmd, subject, details, ticket) {
 		fmt.Fprintln(stderr, "The current binding does not match the verified project grant.")
 		return 1
 	}
@@ -142,6 +167,31 @@ func runTeamGrant(ctx context.Context, cmd command, stdout, stderr io.Writer) in
 		return 6
 	}
 	return 0
+}
+
+func startTeamObserverGrant(ctx context.Context, catalog *projectCatalog, subject string, cmd command) (ioriclient.KanameProjectGrantTicket, error) {
+	primary, err := ioriclient.New(ioriclient.Config{
+		Origin: catalog.primary.APIURL, CAFile: catalog.primary.CAFile, Credentials: catalog.primaryCredentials,
+		RetryRateLimitedReads: true,
+	})
+	if err != nil {
+		return ioriclient.KanameProjectGrantTicket{}, err
+	}
+	defer primary.CloseIdleConnections()
+	return catalog.kaname.StartTeamProjectObserverGrant(ctx, primary, subject, cmd.teamAccount, cmd.parentID, cmd.resourceID, cmd.teamObserver)
+}
+
+func matchesTeamGrant(cmd command, subject string, details ioriclient.KanameProjectGrantDetails, ticket ioriclient.KanameProjectGrantTicket) bool {
+	if cmd.name == "grant revoke" {
+		return details.MatchesTeamProjectRevocation(ticket)
+	}
+	if details.SubjectType != "user" || details.SubjectID != cmd.resourceID {
+		return false
+	}
+	if cmd.teamObserver.Valid() {
+		return cmd.teamObserver.MatchesBinding(details, subject)
+	}
+	return details.RoleID == ioriclient.ProjectGrantViewerRole
 }
 
 // Kaname commits the new binding before publishing the creator's v_get

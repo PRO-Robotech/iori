@@ -45,7 +45,21 @@ func TestGetGrantCLIAndAttachedAdminUseVerifiedUser(t *testing.T) {
 	var calls atomic.Int32
 	var denied, listing atomic.Bool
 	var registrationToken atomic.Pointer[string]
+	var observerIori, observerKaname atomic.Pointer[http.HandlerFunc]
+	iori := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if handler := observerIori.Load(); handler != nil {
+			(*handler)(w, r)
+			return
+		}
+		t.Error("unexpected Iori grant request")
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	t.Cleanup(iori.Close)
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if handler := observerKaname.Load(); handler != nil {
+			(*handler)(w, r)
+			return
+		}
 		calls.Add(1)
 		wantPath := "/iam/v1/accessBindings/" + getGrantTestBinding
 		if listing.Load() {
@@ -91,7 +105,7 @@ func TestGetGrantCLIAndAttachedAdminUseVerifiedUser(t *testing.T) {
 	writeFixture(t, keyFile, pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}))
 	writeFixture(t, caFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw}))
 	primary := profile{
-		APIURL: "https://iori.invalid", PortalURL: "https://iori-login.invalid",
+		APIURL: iori.URL, PortalURL: "https://iori-login.invalid",
 		Issuer: server.URL, Audience: "iori-fixture", PortalClientID: "iori-cli", CAFile: caFile,
 		Registration: &registrationProfile{PortalURL: "https://iori-registration.invalid", PortalClientID: "registration-cli",
 			GrantAccounts: ioriclient.ProjectGrantAccounts{ReaderID: adminProjectReader, ControllerID: adminProjectControl}},
@@ -180,6 +194,9 @@ func TestGetGrantCLIAndAttachedAdminUseVerifiedUser(t *testing.T) {
 		out.String() != `{"grants":[`+strings.TrimSpace(cliJSON)+"]}\n" {
 		t.Fatalf("attached list differed from the scoped project grant, code %d, diagnostic %q", code, &diag)
 	}
+	t.Run("observer lifecycle", func(t *testing.T) {
+		testTeamObserverGrantCLI(t, dir, primaryToken, nativeToken, &observerIori, &observerKaname)
+	})
 	out.Reset()
 	writeLogin(nativePath, native, "usr00000000000000002")
 	for _, command := range [][]string{args, listArgs} {

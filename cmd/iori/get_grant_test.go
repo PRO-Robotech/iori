@@ -123,6 +123,7 @@ func TestProjectGrantListOutput(t *testing.T) {
 	}
 	for id, name := range map[string]string{
 		ioriclient.ProjectGrantViewerRole:         "iam.project.view",
+		ioriclient.ProjectGrantObserverRole:       "iori.observer",
 		ioriclient.ProjectGrantControllerRole:     "iori.controller",
 		ioriclient.ProjectGrantOperatorRole:       "iori.operator",
 		ioriclient.ProjectGrantImageUserRole:      "iori.image_user",

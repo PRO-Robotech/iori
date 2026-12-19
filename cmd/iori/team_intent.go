@@ -7,11 +7,13 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/PRO-Robotech/corelib/ids"
 	"github.com/PRO-Robotech/iori/internal/trustedfile"
@@ -20,11 +22,12 @@ import (
 // Hash the concrete instruction, including the authenticated actor and both
 // origins. Never persist an email, a bearer token or an upstream response.
 type teamIntentRecord struct {
-	Key         string `json:"requestSHA256"`
-	OperationID string `json:"operationId,omitempty"`
-	ResourceID  string `json:"resourceId,omitempty"`
-	RelatedID   string `json:"relatedId,omitempty"`
-	Exit        int    `json:"exit,omitempty"`
+	Key                string `json:"requestSHA256"`
+	OperationID        string `json:"operationId,omitempty"`
+	ResourceID         string `json:"resourceId,omitempty"`
+	RelatedID          string `json:"relatedId,omitempty"`
+	Exit               int    `json:"exit,omitempty"`
+	ObserverRevocation string `json:"observerRevocation,omitempty"`
 }
 
 type teamIntent struct {
@@ -81,6 +84,13 @@ func openTeamIntent(ctx context.Context, cmd command, catalog *projectCatalog, i
 }
 
 func (r teamIntentRecord) valid(action string) bool {
+	if r.ObserverRevocation != "" {
+		fingerprint, err := hex.DecodeString(r.ObserverRevocation)
+		if action != "grant revoke" || r.OperationID == "" || err != nil || len(fingerprint) != sha256.Size ||
+			strings.ToLower(r.ObserverRevocation) != r.ObserverRevocation {
+			return false
+		}
+	}
 	if r.RelatedID != "" && (action != "account create" || r.OperationID == "") {
 		return false
 	}
@@ -104,12 +114,16 @@ func (r teamIntentRecord) valid(action string) bool {
 // Only the invocation that created the dispatch marker can complete it.
 // Never turn an interrupted save into permission to resubmit the request.
 func (t *teamIntent) recordOutcome(action, op, resource, related string, exit int) error {
+	return t.recordTeamOutcome(action, teamIntentRecord{OperationID: op, ResourceID: resource, RelatedID: related, Exit: exit})
+}
+
+func (t *teamIntent) recordTeamOutcome(action string, next teamIntentRecord) error {
 	if !t.fresh {
 		return errTeamIntent
 	}
 	t.fresh = false
-	next := teamIntentRecord{Key: t.record.Key, OperationID: op, ResourceID: resource, RelatedID: related, Exit: exit}
-	if !next.valid(action) || (op == "" && exit == 0) {
+	next.Key = t.record.Key
+	if !next.valid(action) || (next.OperationID == "" && next.Exit == 0) {
 		return errTeamIntent
 	}
 	marker, err := json.Marshal(t.record)

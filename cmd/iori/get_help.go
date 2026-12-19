@@ -52,6 +52,7 @@ Examples:
 	"grant": `List the Iori grants visible to you in one project or show one binding.
 Sign in as the same user with iori auth login and iori auth login --registration.
 Find PROJECT_ID with iori get projects. Use an ID from the list or the bindingId from the project grant receipt.
+For iori.observer, TARGETS shows the exact application and environment.
 The status describes the recorded assignment. Check effective access as the recipient.
 
 Usage:

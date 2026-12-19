@@ -133,6 +133,9 @@ type KanameProjectGrant struct {
 type KanameProjectGrantTicket struct {
 	OperationID string `json:"operationId"`
 	BindingID   string `json:"bindingId"`
+
+	// ObserverRevocation pins the binding read before a team observer revoke.
+	ObserverRevocation string `json:"-"`
 }
 
 func (g KanameProjectGrant) request() (*iamv1.CreateAccessBindingRequest, error) {
@@ -141,12 +144,27 @@ func (g KanameProjectGrant) request() (*iamv1.CreateAccessBindingRequest, error)
 	if !ids.IsValid(g.ProjectID, "prj") || !ids.IsValid(g.RoleID, "rol") || !validSubject || len(g.Targets) == 0 || len(g.Targets) > 2 {
 		return nil, inputError("invalid exact Kaname project grant")
 	}
-	if g.RoleID == workloadUseRole {
+	switch g.RoleID {
+	case ProjectGrantObserverRole:
+		if g.Subject.GetType() != iamv1.SubjectType_SUBJECT_TYPE_USER || len(g.Targets) != 2 {
+			return nil, inputError("invalid exact Iori observer grant")
+		}
+		first, second := g.Targets[0], g.Targets[1]
+		if first.GetType() == "iori.environment" {
+			first, second = second, first
+		}
+		if first.GetType() != "iori.application" || second.GetType() != "iori.environment" ||
+			!(ProjectObserverTarget{ApplicationID: first.GetId(), EnvironmentID: second.GetId()}).Valid() {
+			return nil, inputError("invalid exact Iori observer grant")
+		}
+	case workloadUseRole:
 		if !g.validWorkloadGrant() {
 			return nil, inputError("invalid exact Kaname workload grant")
 		}
-	} else if err := g.validateProjectTargets(); err != nil {
-		return nil, err
+	default:
+		if err := g.validateProjectTargets(); err != nil {
+			return nil, err
+		}
 	}
 	return &iamv1.CreateAccessBindingRequest{
 		ScopeType: projectScope, ScopeId: g.ProjectID, RoleId: g.RoleID, Subjects: []*iamv1.Subject{g.Subject},
@@ -177,6 +195,13 @@ func (g KanameProjectGrant) validateProjectTargets() error {
 }
 
 func (c *ChildRegistrationClient) StartProjectGrant(ctx context.Context, subject string, grant KanameProjectGrant) (KanameProjectGrantTicket, error) {
+	if grant.RoleID == ProjectGrantObserverRole {
+		return KanameProjectGrantTicket{}, inputError("Iori observer grants require verified team membership and catalog targets")
+	}
+	return c.startProjectGrant(ctx, subject, grant)
+}
+
+func (c *ChildRegistrationClient) startProjectGrant(ctx context.Context, subject string, grant KanameProjectGrant) (KanameProjectGrantTicket, error) {
 	input, err := grant.request()
 	if err != nil {
 		return KanameProjectGrantTicket{}, err

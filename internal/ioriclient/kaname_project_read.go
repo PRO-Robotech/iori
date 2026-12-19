@@ -16,6 +16,7 @@ import (
 
 const (
 	ProjectGrantViewerRole         = "rol7ad445624b1d0e9a1"
+	ProjectGrantObserverRole       = "rol3fefd7d72cd8f3a8b"
 	ProjectGrantOperatorRole       = "role02c272c55c094e54"
 	ProjectGrantControllerRole     = "rol862867c9af78ae1ff"
 	ProjectGrantImageUserRole      = "rol125f4a663a1b4206d"
@@ -41,6 +42,8 @@ func (a ProjectGrantAccounts) Allows(g KanameProjectGrantDetails) bool {
 			return g.matchesProject(g.ProjectID)
 		}
 		return a.Valid() && g.SubjectType == "service_account" && (g.SubjectID == a.ReaderID || g.SubjectID == a.ControllerID)
+	case ProjectGrantObserverRole:
+		return g.matchesProject(g.ProjectID)
 	case ProjectGrantControllerRole:
 		return a.Valid() && g.SubjectType == "service_account" && g.SubjectID == a.ControllerID
 	case ProjectGrantOperatorRole, ProjectGrantImageUserRole, ProjectGrantImagePublisherRole:
@@ -60,6 +63,8 @@ type KanameProjectGrantDetails struct {
 	TargetType  string                     `json:"targetType"`
 	Targets     []KanameProjectGrantTarget `json:"targets"`
 	Status      string                     `json:"status"`
+
+	observerAuthor string
 }
 
 type KanameProjectGrantTarget struct {
@@ -139,12 +144,15 @@ func ProjectGrantDetails(binding *iamv1.AccessBinding, projectID, bindingID stri
 	switch subject.GetType() {
 	case iamv1.SubjectType_SUBJECT_TYPE_USER:
 		grantedBy := binding.GetGrantedByUserId()
-		if binding.GetRoleId() == ProjectGrantViewerRole {
+		switch binding.GetRoleId() {
+		case ProjectGrantViewerRole, ProjectGrantObserverRole:
 			if !ids.IsValid(grantedBy, "usr") || subject.GetId() == grantedBy || len(binding.GetAccessLabels()) != 0 {
 				return KanameProjectGrantDetails{}, invalid
 			}
-		} else if subject.GetId() != grantedBy {
-			return KanameProjectGrantDetails{}, invalid
+		default:
+			if subject.GetId() != grantedBy {
+				return KanameProjectGrantDetails{}, invalid
+			}
 		}
 		subjectType = "user"
 	case iamv1.SubjectType_SUBJECT_TYPE_SERVICE_ACCOUNT:
@@ -156,6 +164,10 @@ func ProjectGrantDetails(binding *iamv1.AccessBinding, projectID, bindingID stri
 		(binding.GetSubjectType() != subjectType || binding.GetSubjectId() != subject.GetId()) {
 		return KanameProjectGrantDetails{}, invalid
 	}
+	if binding.GetRoleId() == ProjectGrantObserverRole &&
+		(binding.GetDeletionProtection() || !validObserverGrantLifecycle(binding)) {
+		return KanameProjectGrantDetails{}, invalid
+	}
 	targets := binding.GetTarget().GetResources().GetResources()
 	if len(targets) == 0 || len(targets) > 2 {
 		return KanameProjectGrantDetails{}, invalid
@@ -164,6 +176,9 @@ func ProjectGrantDetails(binding *iamv1.AccessBinding, projectID, bindingID stri
 		BindingID: bindingID, ProjectID: projectID, RoleID: binding.GetRoleId(), SubjectType: subjectType,
 		SubjectID: subject.GetId(), TargetType: "resources", Status: binding.GetStatus().String(),
 		Targets: make([]KanameProjectGrantTarget, 0, len(targets)),
+	}
+	if details.RoleID == ProjectGrantObserverRole {
+		details.observerAuthor = binding.GetGrantedByUserId()
 	}
 	for _, target := range targets {
 		details.Targets = append(details.Targets, KanameProjectGrantTarget{Type: target.GetType(), ID: target.GetId()})
@@ -211,6 +226,8 @@ func (g KanameProjectGrantDetails) matchesProject(projectID string) bool {
 	switch g.RoleID {
 	case ProjectGrantViewerRole:
 		return (serviceAccount || user) && project == 1 && len(g.Targets) == 1
+	case ProjectGrantObserverRole:
+		return user && app == 1 && env == 1
 	case ProjectGrantControllerRole:
 		return serviceAccount && env == 1 && len(g.Targets) == 1
 	case ProjectGrantOperatorRole:
