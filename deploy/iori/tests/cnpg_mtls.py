@@ -39,6 +39,7 @@ WAL = {"profile": "kind-single-node", "ownerWorkload": "iori-proxy"}
 D5_PIN_ROLES = (
     "d5-reference-api-client", "d5-lease-server", "d5-lease-client",
     "d5-reference-wal", "d5-signer-wal", "d5-manager-wal",
+    "iori-proxy-to-database-metadata-client", "iori-controller-database-provider-server",
     "iori-proxy-to-database-binding-lease-client", "iori-proxy-to-database-data-lease-client",
 )
 PUBLIC_PEM = "-----BEGIN CERTIFICATE-----\nZHVtbXk=\n-----END CERTIFICATE-----\n"

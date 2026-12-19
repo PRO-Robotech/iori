@@ -184,6 +184,10 @@ func TestOpenBaoFoundationPlan(t *testing.T) {
 		"auth/k8s-kind/role/bao-d5-lease-server":                          `"read"`,
 		"auth/k8s-kind/role/bao-d5-lease-client":                          `"read"`,
 
+		"auth/k8s-kind/role/bao-iori-proxy-to-database-metadata-client":      `"read"`,
+		"auth/k8s-kind/role/bao-iori-proxy-to-database-target-client":        `"read"`,
+		"auth/k8s-kind/role/bao-iori-proxy-to-kaname-registration-client":    `"read"`,
+		"auth/k8s-kind/role/bao-iori-controller-database-provider-server":    `"read"`,
 		"auth/k8s-kind/role/bao-iori-proxy-to-database-binding-lease-client": `"read"`,
 		"auth/k8s-kind/role/bao-iori-proxy-to-database-data-lease-client":    `"read"`,
 

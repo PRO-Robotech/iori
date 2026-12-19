@@ -354,6 +354,8 @@ data:
         inventory = self.inventory[IORI_NAMESPACE]["certificates"]
         omitted = {name for name in inventory if name.startswith(("d5-", "iori-postgres-db-order-"))}
         omitted.update(("controller-owner-control", "controller-plan-owner", "iori-postgres-vault-projection-proof"))
+        omitted.update(("iori-proxy-to-database-metadata-client", "iori-proxy-to-database-target-client",
+                        "iori-proxy-to-kaname-registration-client", "iori-controller-database-provider-server"))
         omitted.update(("iori-proxy-to-database-binding-lease-client", "iori-proxy-to-database-data-lease-client"))
         roles = sorted(inventory.keys() - omitted)
         self.assertEqual(len(roles), 36)

@@ -222,8 +222,8 @@ func TestBaoCertificateProjection(t *testing.T) {
 				t.Fatal("expected four component SPKIs and four public signing keys")
 			}
 			d5Pins := publications[d5CertificatePublicMap]
-			if len(d5Pins) != 8 || !validD5CertificatePins(d5Pins) {
-				t.Fatal("expected eight D5 transport pins")
+			if len(d5Pins) != 10 || !validD5CertificatePins(d5Pins) {
+				t.Fatal("expected ten D5 transport pins")
 			}
 			t.Run("Iori base verifies every installed role before publishing pins", func(t *testing.T) {
 				checksum := digest([]byte(strings.Join(ioriBaseCertificateRoles[:], "\n")))

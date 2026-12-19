@@ -279,6 +279,34 @@ prt-iori:
       persistent: true
       uris:
         - spiffe://iori-kind.local/ns/prt-iori/sa/iori-proxy-to-database-data-lease
+    iori-proxy-to-database-metadata-client:
+      certificateName: tls-iori-proxy-to-database-metadata-client
+      authority: proxy-client
+      usage: client auth
+      persistent: true
+      uris:
+        - spiffe://iori-kind.local/database-workload/verifier
+    iori-proxy-to-database-target-client:
+      certificateName: tls-iori-proxy-to-database-target-client
+      authority: candidate-client
+      usage: client auth
+      uris:
+        - spiffe://iori-kind.local/ns/prt-iori/sa/iori-proxy-to-database-target
+    iori-proxy-to-kaname-registration-client:
+      certificateName: tls-iori-proxy-to-kaname-registration-client
+      authority: kaname-internal
+      usage: client auth
+      uris:
+        - spiffe://kaname.local/ns/prt-iori/sa/kacho-iori
+    iori-controller-database-provider-server:
+      certificateName: tls-iori-controller-database-provider-server
+      authority: backend-servers
+      usage: server auth
+      persistent: true
+      dnsNames:
+        - iori-controller-native-create.prt-iori.svc.cluster.local
+      uris:
+        - spiffe://iori-kind.local/owners/iori-database-provider
     d5-reference-wal:
       certificateName: tls-iori-database-reference-to-proxy-client
       authority: proxy-client

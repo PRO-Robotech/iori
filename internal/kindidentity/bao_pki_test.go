@@ -243,6 +243,10 @@ var kindFullOnlyTestRoles = []string{
 	"iori-postgres-vault-projection-proof",
 	"iori-proxy-to-database-binding-lease-client",
 	"iori-proxy-to-database-data-lease-client",
+	"iori-proxy-to-database-metadata-client",
+	"iori-proxy-to-database-target-client",
+	"iori-proxy-to-kaname-registration-client",
+	"iori-controller-database-provider-server",
 }
 
 func kindPKIFixture(t *testing.T) ([]kindPKITestStep, map[string]string) {
@@ -341,6 +345,10 @@ func kindPKIProfileFixture(t *testing.T, pkiProfile kindPKIProfile) ([]kindPKITe
 		{"d5-lease-client", "prt-iori", "d5-lease-client", "", []string{}, []string{"spiffe://iori-kind.local/database-reference/lease"}},
 		{"iori-proxy-to-database-binding-lease-client", "prt-iori", "d5-lease-client", "", []string{}, []string{"spiffe://iori-kind.local/ns/prt-iori/sa/iori-proxy-to-database-binding-lease"}},
 		{"iori-proxy-to-database-data-lease-client", "prt-iori", "d5-lease-client", "", []string{}, []string{"spiffe://iori-kind.local/ns/prt-iori/sa/iori-proxy-to-database-data-lease"}},
+		{"iori-proxy-to-database-metadata-client", "prt-iori", "proxy-client", "", []string{}, []string{"spiffe://iori-kind.local/database-workload/verifier"}},
+		{"iori-proxy-to-database-target-client", "prt-iori", "candidate-client", "", []string{}, []string{"spiffe://iori-kind.local/ns/prt-iori/sa/iori-proxy-to-database-target"}},
+		{"iori-proxy-to-kaname-registration-client", "prt-iori", "kaname-internal", "", []string{}, []string{"spiffe://kaname.local/ns/prt-iori/sa/kacho-iori"}},
+		{"iori-controller-database-provider-server", "prt-iori", "backend-servers", "", []string{"iori-controller-native-create.prt-iori.svc.cluster.local"}, []string{"spiffe://iori-kind.local/owners/iori-database-provider"}},
 		{"d5-reference-wal", "prt-iori", "proxy-client", "", []string{}, []string{"spiffe://iori-kind.local/ns/prt-iori/sa/iori-database-reference-owner"}},
 		{"d5-signer-wal", "prt-iori", "proxy-client", "", []string{}, []string{"spiffe://iori-kind.local/ns/prt-iori/sa/iori-openbao-binding-lease"}},
 		{"d5-manager-wal", "prt-iori", "proxy-client", "", []string{}, []string{"spiffe://iori-kind.local/ns/prt-iori/sa/iori-openbao-binding-lease-manager"}},
