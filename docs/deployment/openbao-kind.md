@@ -231,7 +231,7 @@ python3 -IB "$IORI_PACKAGE/scripts/verify-kind-pki.py" --context kind-iori-rollo
 python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" --context kind-iori-rollout --package "$IORI_PACKAGE" --registry "$IORI_BOOTSTRAP_REGISTRY" --scenario all
 ```
 
-Режим `all` выполняет по порядку `worker`, `web`, `promote`, `catalog`, `account-replay` и `web-update`. Каждая проверка начинает работу с новым пользователем. Между ними процесс хранит только публичные адреса подтверждённых web-приложений, чтобы каждый раз проверять полный перечень сертификатов. Для отдельного запуска вместо `all` выберите один сценарий и передайте `--managed-https-route ACCOUNT/PROJECT/APPLICATION/ENVIRONMENT` для каждой уже созданной пары. На чистом стенде этот параметр не нужен.
+Режим `all` в формате поставки v62 выполняет по порядку `worker`, `web`, `promote`, `catalog`, `account-replay`, `web-update` и `revocation`. Каждая проверка начинает работу с новым пользователем. Между ними процесс хранит только публичные адреса подтверждённых web-приложений, чтобы каждый раз проверять полный перечень сертификатов. Для отдельного запуска вместо `all` выберите один сценарий и передайте `--managed-https-route ACCOUNT/PROJECT/APPLICATION/ENVIRONMENT` для каждой уже созданной пары. На чистом стенде этот параметр не нужен.
 
 В режиме `all` перед нагрузкой запоминаются UID Pod контроллера, время последнего перехода в Ready и счётчик перезапусков контейнера. После каждого сценария требуется прежняя тройка и состояние Ready. В конце снова проверяется реальное соединение с вебхуком. Даже если контроллер успел восстановиться до следующего снимка, изменение времени перехода останавливает приёмку.
 
@@ -292,15 +292,7 @@ python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" --context ki
 
 ### Проверка отзыва у федеративного сервисного аккаунта
 
-В новой сборке после шести основных сценариев отдельно запустите `--scenario revocation`. Для каждой из четырёх строк `MANAGED_HTTPS_ROUTE` сохраните второе поле в переменную `ROUTE_1`, `ROUTE_2`, `ROUTE_3` или `ROUTE_4` в порядке вывода. Это адрес вида `ACCOUNT/PROJECT/APPLICATION/ENVIRONMENT`. Передавайте адрес целиком. На чистом стенде без существующих маршрутов все четыре аргумента можно опустить.
-
-```sh
-python3 -IB "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" \
-  --context kind-iori-rollout --package "$IORI_PACKAGE" --registry "$IORI_BOOTSTRAP_REGISTRY" \
-  --scenario revocation \
-  --managed-https-route "$ROUTE_1" --managed-https-route "$ROUTE_2" \
-  --managed-https-route "$ROUTE_3" --managed-https-route "$ROUTE_4"
-```
+Седьмой сценарий входит в общую команду приёмки. Для раздельной проверки выберите `--scenario revocation` и передайте по одному `--managed-https-route` на ранее выданный маршрут. Второе поле каждой строки `MANAGED_HTTPS_ROUTE` содержит полный адрес ресурсов.
 
 Сценарий поочерёдно отзывает права на Secret и Config у одного приложения. Второе право остаётся активным. Приёмка сверяет отрицательное решение Kaname по `decision_ref` в журнале API с точной ревизией, субъектом, UID ServiceAccount и версией ресурса. Журнал содержит только отпечаток запроса. Ожидание, ошибка зависимости и отсутствие Pod сами по себе не подтверждают отказ. После возврата права должны запуститься обе реплики той же ревизии без повторной отправки декларации. В конце проверяются откат, аудит и сертификаты.
 

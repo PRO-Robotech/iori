@@ -5,6 +5,7 @@
 """Exercise release inventories and rendered Kubernetes resources with synthetic binaries."""
 
 import argparse
+import ast
 import base64
 import hashlib
 import io
@@ -88,6 +89,7 @@ WORKLOAD_ENROLLMENT_MIGRATION = "20261216010000_workload_enrollments.sql"
 WORKLOAD_ENROLLMENT_HISTORY_MIGRATION = "20261216020000_workload_enrollment_history.sql"
 VAULT_REGISTRATION_MIGRATION = "20261216040000_vault_registration_receipts.sql"
 VAULT_HUMAN_PROJECTION_MIGRATION = "20261216050000_vault_human_projection.sql"
+DATABASE_ORDER_SCOPE_PROVIDER_MIGRATION = "20261219010000_database_order_scope_provider.sql"
 LEGACY_HELM_INSTALLATION_ASSETS = HELM_INVENTORY["LEGACY_HELM_INSTALLATION_ASSETS"]
 REVISION = "a" * 40
 OWNER = "iori-vault-role-owner"
@@ -247,6 +249,18 @@ class HelmAssetInventoryTest(unittest.TestCase):
                 HELM_INVENTORY["kind_runbook"](instructions.replace(commands[0], replacement, 1),
                                                REVISION, components, 61)
 
+    def test_v62_preserves_the_v61_installation_plan_and_pins_except_the_iori_chart(self):
+        self.assertEqual(HELM_INVENTORY["KIND_INSTALL_PLAN_SHA256"][62],
+                         HELM_INVENTORY["KIND_INSTALL_PLAN_SHA256"][61])
+        self.assertEqual(HELM_INVENTORY["KIND_BUILD_REGISTRY_SHA256"][62],
+                         HELM_INVENTORY["KIND_BUILD_REGISTRY_SHA256"][61])
+        charts = HELM_INVENTORY["PLATFORM_CHARTS_SHA256"]
+        self.assertEqual(charts[62].keys(), charts[61].keys())
+        changed = {name for name in charts[61] if charts[61][name] != charts[62][name]}
+        self.assertEqual(changed, {HELM_INVENTORY["UNIFIED_IORI_CHART"]})
+        self.assertEqual(charts[61][HELM_INVENTORY["UNIFIED_IORI_CHART"]],
+                         "c763c9a4465ba04ca3fbbc663ed308c61f4d1289260e5fc7959aa0da155293b9")
+
     def test_v52_registers_the_iori_and_openbao_jwt_sources(self):
         jwt_root = "deploy/kind-mvp/prerequisites/helm/openbao-jwt-bootstrap"
         additions = {
@@ -287,7 +301,7 @@ class HelmAssetInventoryTest(unittest.TestCase):
             "deploy/kind-mvp/prerequisites/kaname/patches/private-agent-socket.patch",
             "deploy/kind-mvp/prerequisites/kaname/templates/bao-private-agent.yaml",
         })
-        for version in (52, 53, 54, 55, 56, 57, 58, 59, 60, 61):
+        for version in range(52, 63):
             with self.subTest(version=version):
                 self.assertIn(KANAME_RUNTIME_BUILDER, inventory(version))
 
@@ -518,7 +532,9 @@ class ReleaseComponentsTest(unittest.TestCase):
 
     def downgrade_to_v59(self):
         version = self.metadata["version"]
-        self.assertIn(version, (60, 61))
+        self.assertIn(version, (60, 61, 62))
+        if version == 62:
+            self.remove_last_migration(DATABASE_ORDER_SCOPE_PROVIDER_MIGRATION, "databaseOrderScopeProviderSQL")
         inventory = HELM_INVENTORY["helm_assets_for_version"]
         for asset in set(inventory(version)) - set(inventory(59)):
             (self.bundle / asset).unlink()
@@ -2104,13 +2120,13 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertEqual(patch.splitlines().count(b"+++ b/internal/migrations/20261217140000_authority_ticket_receipts.sql"), 1)
         self.assertIn(f"Kaname runtime patch SHA-256 {hashlib.sha256(patch).hexdigest()}", provenance)
 
-    def test_v61_namespace_charts_are_pinned_and_every_documented_path_exists(self):
-        self.assertEqual(self.metadata["version"], 61)
+    def test_v62_namespace_charts_are_pinned_and_every_documented_path_exists(self):
+        self.assertEqual(self.metadata["version"], 62)
         verified = self.verify()
         self.assertEqual(verified.returncode, 0, verified.stderr)
         rendered = self.render()
         self.assertEqual(rendered.returncode, 0, rendered.stderr)
-        for name, digest in HELM_INVENTORY["PLATFORM_CHARTS_SHA256"][61].items():
+        for name, digest in HELM_INVENTORY["PLATFORM_CHARTS_SHA256"][62].items():
             self.assertEqual(hashlib.sha256((self.bundle / name).read_bytes()).hexdigest(), digest)
         providers = self.bundle / "deploy/kind-mvp/prerequisites"
         entries = [line.split("\t") for line in (providers / "artifacts.tsv").read_text().splitlines()
@@ -2139,7 +2155,39 @@ class ReleaseComponentsTest(unittest.TestCase):
                                        *sorted((providers / "helm").glob("*/README.md")),
                                        providers / "kaname/README.md")
 
-    def test_v61_verifier_rejects_missing_packaged_runbook_links(self):
+    def test_v62_pins_the_database_order_scope_sql_from_its_canonical_sources(self):
+        chart = self.bundle / HELM_INVENTORY["UNIFIED_IORI_CHART"]
+        with tarfile.open(chart, mode="r:gz") as archive:
+            for name in ("scope_enrollment_grants.sql", "scope_provider.sql", "scope_directory.sql"):
+                member = f"iori/files/kind/sql/database-order/{name}"
+                with self.subTest(name=name), archive.extractfile(member) as packaged:
+                    source = SCRIPTS.parent / "internal/dborderowner" / name
+                    self.assertEqual(packaged.read(), source.read_bytes())
+
+    def test_v62_rejects_a_rechecksummed_database_order_scope_provider_migration(self):
+        migration = self.metadata["migrations"]["files"][-1]
+        self.assertEqual(migration["version"], "20261219010000")
+        self.assertEqual(migration["path"], f"migrations/{DATABASE_ORDER_SCOPE_PROVIDER_MIGRATION}")
+        path = self.bundle / migration["path"]
+        original = path.read_bytes()
+        changed = original + b"\n"
+        path.write_bytes(changed)
+        migration["sha256"] = hashlib.sha256(changed).hexdigest()
+        self.update_bundle()
+        self.assertIn("unexpected database order scope provider migration digest", self.verify().stderr)
+        path.write_bytes(original)
+        migration["sha256"] = hashlib.sha256(original).hexdigest()
+        self.remove_last_migration(DATABASE_ORDER_SCOPE_PROVIDER_MIGRATION, "databaseOrderScopeProviderSQL")
+        self.update_bundle()
+        self.assertIn("release requires the database order scope provider as the latest embedded migration",
+                      self.verify().stderr)
+
+    def test_v62_rejects_an_unlisted_migration_file(self):
+        (self.bundle / "migrations/20261219020000_unlisted.sql").write_text("SELECT 1;\n", encoding="ascii")
+        self.update_bundle()
+        self.assertIn("unexpected release migration inventory", self.verify().stderr)
+
+    def test_v62_verifier_rejects_missing_packaged_runbook_links(self):
         name = HELM_INVENTORY["KIND_RUNBOOK"]
         original = (self.bundle / name).read_bytes()
         for link, reason in (
@@ -2156,8 +2204,8 @@ class ReleaseComponentsTest(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(f"missing packaged Kind instruction {reason}", result.stderr)
 
-    def test_v61_rechecksummed_chart_plan_or_kyverno_helper_is_rejected(self):
-        charts = HELM_INVENTORY["PLATFORM_CHARTS_SHA256"][61]
+    def test_v62_rechecksummed_chart_plan_or_kyverno_helper_is_rejected(self):
+        charts = HELM_INVENTORY["PLATFORM_CHARTS_SHA256"][62]
         for name, expected in [
             *((path, "unexpected namespace chart digest") for path in charts),
             ("deploy/platform/installations.json", "unexpected namespace installation plan"),
@@ -2171,18 +2219,22 @@ class ReleaseComponentsTest(unittest.TestCase):
                 self.assertIn(expected, self.verify().stderr)
                 self.replace_site_asset(name, original)
 
-    def test_v61_rejects_the_archived_package_version_and_kind_profile(self):
-        self.metadata["version"] = 60
-        self.update_bundle()
-        self.assertIn("unexpected namespace chart digest: deploy/platform/helm/iori-zot-0.2.0.tgz",
-                      self.verify().stderr)
-        self.metadata["version"] = 61
+    def test_v62_rejects_the_archived_package_versions_and_kind_profile(self):
+        for archived_version, chart in (
+            (60, "deploy/platform/helm/iori-zot-0.2.0.tgz"),
+            (61, HELM_INVENTORY["UNIFIED_IORI_CHART"]),
+        ):
+            with self.subTest(version=archived_version):
+                self.metadata["version"] = archived_version
+                self.update_bundle()
+                self.assertIn(f"unexpected namespace chart digest: {chart}", self.verify().stderr)
+        self.metadata["version"] = 62
         path = "deploy/kind-mvp/prerequisites/kind-openbao.yaml"
         self.replace_site_asset(path, (SCRIPTS / "testdata/kind-v59-openbao.yaml").read_bytes())
         self.update_bundle()
         self.assertIn(f"unexpected Kind build registry input digest: {path}", self.verify().stderr)
 
-    def test_v61_rejects_missing_or_misdirected_service_checks(self):
+    def test_v62_rejects_missing_or_misdirected_service_checks(self):
         name = HELM_INVENTORY["KIND_RUNBOOK"]
         book = (self.bundle / name).read_bytes()
         for prefix in (b"helm test ", b'python3 -IB "$IORI_PACKAGE/deploy/platform/tests/'):
@@ -2193,7 +2245,7 @@ class ReleaseComponentsTest(unittest.TestCase):
                     self.update_bundle()
                     self.assertIn("expected OpenBao, Zot and Kyverno checks", self.verify().stderr)
 
-    def test_v61_rejects_rechecksummed_namespace_argument_changes(self):
+    def test_v62_rejects_rechecksummed_namespace_argument_changes(self):
         name = HELM_INVENTORY["KIND_RUNBOOK"]
         book = (self.bundle / name).read_bytes()
         for old, replacement in (
@@ -2447,7 +2499,12 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.update_bundle()
         self.assertIn("unexpected Kind chart digest", self.verify().stderr)
 
-    def test_v61_requires_one_combined_acceptance_for_all_scenarios(self):
+    def test_v62_requires_one_combined_acceptance_for_all_seven_scenarios(self):
+        source = (self.bundle / "deploy/iori/tests/accept_openbao_kind.py").read_text(encoding="utf-8")
+        scenarios, = (statement.value for statement in ast.parse(source).body
+                      if isinstance(statement, ast.Assign) and any(isinstance(target, ast.Name)
+                          and target.id == "ACCEPTANCE_SCENARIOS" for target in statement.targets))
+        self.assertEqual(ast.literal_eval(scenarios), ("worker", "web", "promote", "catalog", "account-replay", "web-update", "revocation"))
         self.assert_combined_acceptance()
 
     def test_v59_requires_one_combined_acceptance_for_all_scenarios(self):
@@ -3356,7 +3413,7 @@ class ReleaseComponentsTest(unittest.TestCase):
                 self.assertRegex(result.stderr, "invalid native component metadata|release evidence does not match bundle")
 
     def test_rejects_unknown_or_noninteger_versions(self):
-        for version in (62, "61", 61.0, True):
+        for version in (63, "62", 62.0, True):
             with self.subTest(version=version):
                 self.metadata["version"] = version
                 self.update_bundle()
@@ -5009,8 +5066,8 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertEqual(self.metadata["version"], 53)
         self.assert_signed_evidence_requires_component(V41_COMPONENTS)
 
-    def test_v61_signed_evidence_keeps_the_v60_component_set(self):
-        self.assertEqual(self.metadata["version"], 61)
+    def test_v62_signed_evidence_keeps_the_v61_component_set(self):
+        self.assertEqual(self.metadata["version"], 62)
         self.assert_signed_evidence_requires_component(V41_COMPONENTS)
 
     def test_v59_signed_evidence_keeps_the_v58_component_set(self):

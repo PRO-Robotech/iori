@@ -6,6 +6,7 @@ import ast
 import hashlib
 import json
 import re
+import tarfile
 
 HELM_SITE_DIRECTORIES = ("deploy/iori", "deploy/kind-mvp/prerequisites")
 PREREQUISITES = HELM_SITE_DIRECTORIES[1]
@@ -202,13 +203,15 @@ V59_BUILD_REGISTRY_SHA256 = {
     f"{PREREQUISITES}/helm/release-authority/templates/authority.yaml": "32e92c8aeaeba4f434be20c4fb1ec06563e298f0f05e5278b1ae734f090ab91c",
     f"{PREREQUISITES}/helm/release-authority/values.yaml": "bb84694faa6e0bf05383112ba5e267260218eb023b419012f786702efb35e2e4",
 }
+V61_BUILD_REGISTRY_SHA256 = {
+    **V59_BUILD_REGISTRY_SHA256,
+    f"{PREREQUISITES}/kind-openbao.yaml": "d861194041630edf62665989a6864904510975669ddf9206dfdd8b498eae532e",
+}
 KIND_BUILD_REGISTRY_SHA256 = {
     59: V59_BUILD_REGISTRY_SHA256,
     60: V59_BUILD_REGISTRY_SHA256,
-    61: {
-        **V59_BUILD_REGISTRY_SHA256,
-        f"{PREREQUISITES}/kind-openbao.yaml": "d861194041630edf62665989a6864904510975669ddf9206dfdd8b498eae532e",
-    },
+    61: V61_BUILD_REGISTRY_SHA256,
+    62: V61_BUILD_REGISTRY_SHA256,
 }
 V58_HELM_ADDITIONS = (
     *(name for name in KIND_HOOK_CHARTS if "/acceptance/" in name),
@@ -253,10 +256,12 @@ KIND_RUNBOOK = "docs/deployment/openbao-kind.md"
 V59_KIND_INSTALL_COUNT = 44
 V60_KIND_INSTALL_COUNT = 11
 # After reviewing an intentional install input change, update the corresponding pin with kind_install_plan_sha256.
+V61_KIND_INSTALL_PLAN_SHA256 = "f45a85ac3238d6d70c146cdbb584ef2ce090df56cb1b22875d7ffed912fda68b"
 KIND_INSTALL_PLAN_SHA256 = {
     59: "8645cff521bf4e8dee9cbed77bdba3597446eee1d9c642e5b1ec5f0728791503",
     60: "5dee57a9b37f0ac48b8ad7f06d28947a4c7e49cec7d84e763ba7b41407d0cb1c",
-    61: "f45a85ac3238d6d70c146cdbb584ef2ce090df56cb1b22875d7ffed912fda68b",
+    61: V61_KIND_INSTALL_PLAN_SHA256,
+    62: V61_KIND_INSTALL_PLAN_SHA256,
 }
 V60_PLATFORM = "deploy/platform"
 V60_INSTALLATIONS_SHA256 = "b89b299c70ab13e5eeb1fe24333dc0f7644c51141b3d1aa4592f73a634b803a7"
@@ -274,14 +279,27 @@ V60_PLATFORM_CHARTS = {
     "deploy/platform/helm/iori-oci-publish-0.2.0.tgz": "ea0b1e7e22a86cdf9c48e84a73c7ef7c5f5b82a56159edf9324d5142654aa56f",
     "deploy/platform/helm/iori-0.2.0.tgz": "b22d56b2685467e1f1a53b6b6f08a5bda917795ceb203ce319c5f1d3c01ad4d4",
 }
+UNIFIED_IORI_CHART = "deploy/platform/helm/iori-0.2.0.tgz"
+V61_PLATFORM_CHARTS = {
+    **V60_PLATFORM_CHARTS,
+    "deploy/platform/helm/iori-zot-0.2.0.tgz": "afc04b9bd53b38b7a023a73d20e2abfbdf6ffd8341ef92736d0b322331ae937d",
+    UNIFIED_IORI_CHART: "c763c9a4465ba04ca3fbbc663ed308c61f4d1289260e5fc7959aa0da155293b9",
+}
 PLATFORM_CHARTS_SHA256 = {
     60: V60_PLATFORM_CHARTS,
-    61: {
-        **V60_PLATFORM_CHARTS,
-        "deploy/platform/helm/iori-zot-0.2.0.tgz": "afc04b9bd53b38b7a023a73d20e2abfbdf6ffd8341ef92736d0b322331ae937d",
-        "deploy/platform/helm/iori-0.2.0.tgz": "c763c9a4465ba04ca3fbbc663ed308c61f4d1289260e5fc7959aa0da155293b9",
+    61: V61_PLATFORM_CHARTS,
+    62: {
+        **V61_PLATFORM_CHARTS,
+        UNIFIED_IORI_CHART: "c2f0a55c13ecb840c45b466c2ff87350d4f0e389745d31e97dcef7e8e309f69e",
     },
 }
+DATABASE_ORDER_SCOPE_SQL_SHA256 = {
+    "scope_enrollment_grants.sql": "b9e0bb5f7c2b81a0d0f525016394b5ce2f84f33b90d86972cd331aa0036668dd",
+    "scope_provider.sql": "4b783cbd4bab8b2db99fb7e04539ca0920532eea62c04321fc5c23debb1cc738",
+    "scope_directory.sql": "c492c10c53112570383f5ce9030f7be8031830ed6ccf893d898f4f31623ac408",
+}
+DATABASE_ORDER_SCOPE_PROVIDER_MIGRATION = "20261219010000_database_order_scope_provider.sql"
+DATABASE_ORDER_SCOPE_PROVIDER_MIGRATION_SHA256 = "32c76dda98539a5764febcd0afb7b5dbae0b1bb39252c2c11168d239a19d2405"
 V60_TRUST_MANAGER = ("quay.io/jetstack/trust-manager", "783afe31d39f122a811b96ac3aedab9f358488088df21622ae5b057b4a38b5c2")
 V60_HELM_ADDITIONS = (
     "deploy/iori/tests/trust_manager_fixture.py",
@@ -365,6 +383,26 @@ def kind_oci_manifest(site, role, pin):
     if path.with_suffix(".oci.json").read_bytes() != converted:
         raise ValueError(f"unexpected Kind OCI conversion for {role}")
     return digest, "sha256:" + hashlib.sha256(converted).hexdigest()
+
+
+def verify_database_order_chart(path):
+    """Check the canonical SQL used by the unified chart's database order bootstrap."""
+    prefix = "iori/files/kind/sql/database-order/"
+    expected = {prefix + name: digest for name, digest in DATABASE_ORDER_SCOPE_SQL_SHA256.items()}
+    verified = set()
+    with tarfile.open(path, mode="r:gz") as archive:
+        for member in archive:
+            if member.name not in expected:
+                continue
+            if member.name in verified or not member.isfile():
+                raise ValueError(f"invalid database order scope SQL member: {member.name}")
+            with archive.extractfile(member) as file:
+                if hashlib.file_digest(file, "sha256").hexdigest() != expected[member.name]:
+                    raise ValueError(f"unexpected database order scope SQL digest: {member.name}")
+            verified.add(member.name)
+    missing = expected.keys() - verified
+    if missing:
+        raise ValueError(f"missing database order scope SQL members: {', '.join(sorted(missing))}")
 
 
 def verify_kind_kubeadm_image(site, role, source, image):

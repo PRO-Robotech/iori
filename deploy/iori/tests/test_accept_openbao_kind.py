@@ -3490,7 +3490,7 @@ class AcceptanceInputTest(unittest.TestCase):
             with self.assertRaises(acceptance.AcceptanceFailure):
                 acceptance.admission_readiness(runner, baseline)
 
-    def test_all_runs_six_scenarios_and_rechecks_only_confirmed_routes_between_them(self):
+    def test_all_runs_seven_scenarios_and_rechecks_only_confirmed_routes_between_them(self):
         def address(number):
             suffix = str(number) * 17
             return "/".join(prefix + suffix for prefix in ("acc", "prj", "iap-", "ien-"))
@@ -3527,7 +3527,7 @@ class AcceptanceInputTest(unittest.TestCase):
               patch.object(acceptance, "port_forward", side_effect=[nullcontext(port) for port in (1234, 48123, 443, 9096)])):
             runner.run(*parsed[:4], (prior,))
         self.assertEqual(admission.call_args_list, [call(runner), call(runner)])
-        self.assertEqual(readiness.call_args_list, [call(runner)] + [call(runner, readiness.return_value)] * 7)
+        self.assertEqual(readiness.call_args_list, [call(runner)] + [call(runner, readiness.return_value)] * 8)
         self.assertEqual(events, [
             ("inventory", (prior,)), ("scenario", "worker"), ("inventory", (prior,)),
             ("scenario", "web"), ("inventory", (prior, web)),
@@ -3535,6 +3535,7 @@ class AcceptanceInputTest(unittest.TestCase):
             ("scenario", "catalog"), ("inventory", (prior, web)),
             ("scenario", "account-replay"), ("inventory", (prior, web, left, right)),
             ("scenario", "web-update"), ("inventory", (prior, web, left, right, update)),
+            ("scenario", "revocation"), ("inventory", (prior, web, left, right, update)),
         ])
 
     def test_revocation_runs_one_fresh_user_and_rechecks_requested_route_inventory(self):

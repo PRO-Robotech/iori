@@ -1015,7 +1015,7 @@ MANAGED_HTTPS_CONDITION_REASONS = frozenset({
     "IncorrectIssuer", "SecretMismatch", "InvalidCertificate", "InvalidRequest", "Expired",
 })
 MANAGED_HTTPS_VAULT_CODE = re.compile(r"\b(?:HTTP(?: status)? |Code: )(400|401|403|404|429|500|502|503|504)\b")
-ACCEPTANCE_SCENARIOS = ("worker", "web", "promote", "catalog", "account-replay", "web-update")
+ACCEPTANCE_SCENARIOS = ("worker", "web", "promote", "catalog", "account-replay", "web-update", "revocation")
 REVOCATION_OBSERVATION_SECONDS = 8 * 60
 IORI_API_LABELS = "app.kubernetes.io/name=iori-api,app.kubernetes.io/instance=iori-api"
 WORKLOAD_ENVIRONMENT_LABEL = "iori.pro-robotech.io/environment-id"
@@ -2381,7 +2381,7 @@ class Acceptance:
                     self.phase("verify continuous admission controller readiness after " + current)
                     admission_readiness(self, controller)
         if scenario == "all":
-            self.phase("verify admission TLS and controller readiness after all six scenarios")
+            self.phase("verify admission TLS and controller readiness after all seven scenarios")
             verify_admission_transport(self)
             admission_readiness(self, controller)
         print("PASS OpenBao Kind acceptance", flush=True)
@@ -3618,8 +3618,8 @@ def arguments():
     parser.add_argument("--context", required=True, help="current context of the isolated kind cluster")
     parser.add_argument("--package", type=Path, required=True, help="unpacked installation package containing bin/iori")
     parser.add_argument("--registry", required=True, help="bootstrap registry IPv4:port hosting the pinned Alpine image")
-    parser.add_argument("--scenario", choices=(*ACCEPTANCE_SCENARIOS, "revocation", "all"),
-                        default="worker", help="one synthetic user trial, or all six standard trials in installation order")
+    parser.add_argument("--scenario", choices=(*ACCEPTANCE_SCENARIOS, "all"),
+                        default="worker", help="one synthetic user trial, or all seven standard trials in installation order")
     parser.add_argument("--managed-https-route", action="append", default=[],
                         metavar="ACCOUNT/PROJECT/APPLICATION/ENVIRONMENT",
                         help="explicitly expected existing Kind managed HTTPS route, repeatable")

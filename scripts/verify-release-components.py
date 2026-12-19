@@ -128,6 +128,7 @@ IMAGES = {
     59: (*V32_IMAGES, "iori-admin"),
     60: (*V32_IMAGES, "iori-admin"),
     61: (*V32_IMAGES, "iori-admin"),
+    62: (*V32_IMAGES, "iori-admin"),
 }
 V7_NATIVE_COMPONENTS = ("iori", "iori-admin", "iori-launch")
 V17_NATIVE_COMPONENTS = (*V7_NATIVE_COMPONENTS, "iori-runtime-guard")
@@ -173,6 +174,7 @@ NATIVE_COMPONENTS = {
     59: ("iori", "iori-launch", "iori-runtime-guard"),
     60: ("iori", "iori-launch", "iori-runtime-guard"),
     61: ("iori", "iori-launch", "iori-runtime-guard"),
+    62: ("iori", "iori-launch", "iori-runtime-guard"),
 }
 KANAME_CONTRACTS = {
     "kanameCatalog": "contracts/kaname-catalog.iam.yaml",
@@ -448,6 +450,8 @@ def verify_site_assets(root, assets, checksums, version):
         require(checksums.get("deploy/platform/kyverno/registry-helper.yaml") == HELM_INVENTORY["V60_HELPER_SHA256"],
                 "unexpected Kyverno registry helper values")
     require(isinstance(assets, dict) and set(assets) == expected, "unexpected release site asset inventory")
+    if version >= 62:
+        HELM_INVENTORY["verify_database_order_chart"](root / HELM_INVENTORY["UNIFIED_IORI_CHART"])
     if version >= 44:
         chart = HELM_INVENTORY["kaname_installation_for_version"](version)
         require(checksums.get(chart) == HELM_INVENTORY["KANAME_INSTALLATION_SHA256"][chart],
@@ -571,6 +575,15 @@ def verify_migrations(root, migrations, checksums, version):
         require(VAULT_REGISTRATION_MIGRATION in expected, "release requires the Vault registration receipt migration")
     if version >= 52:
         require(VAULT_HUMAN_PROJECTION_MIGRATION in expected, "release requires the Vault human projection migration")
+    if version >= 62:
+        scope_migration = HELM_INVENTORY["DATABASE_ORDER_SCOPE_PROVIDER_MIGRATION"]
+        require(expected[-1][0] == scope_migration,
+                "release requires the database order scope provider as the latest embedded migration")
+        require(checksums.get(f"migrations/{scope_migration}") == HELM_INVENTORY["DATABASE_ORDER_SCOPE_PROVIDER_MIGRATION_SHA256"],
+                f"unexpected database order scope provider migration digest: {scope_migration}")
+        migration_paths = {f"migrations/{filename}" for filename, _ in expected}
+        require(migration_paths == {path for path in checksums if path.startswith("migrations/")},
+                "unexpected release migration inventory")
     files = migrations["files"]
     require(len(files) == len(expected) and migrations["latestVersion"] == expected[-1][1],
             "release schema version does not match the migration inventory")
