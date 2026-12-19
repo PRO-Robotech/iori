@@ -32,6 +32,8 @@ type NativeDatabaseOrderRuntime struct {
 	PollInterval     time.Duration
 	DiscoveryTimeout time.Duration
 	ReconcileTimeout time.Duration
+
+	activeWriter *activeDatabaseWriterRegistration // Mounted admission shares its writer with the installation directory.
 }
 
 // RunNativeDatabaseOrderOwner joins the installed native owner, its protected
@@ -50,6 +52,12 @@ func runNativeDatabaseOrderOwner(ctx context.Context, config NativeDatabaseOrder
 	}
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if installed != nil && config.Provider != nil {
+		return dborderowner.ErrInvalid
+	}
+	if config.activeWriter != nil && (installed == nil || !config.Owner.Registry.EnvironmentScoped) {
+		return dborderowner.ErrInvalid
 	}
 	if config.PollInterval <= 0 || config.DiscoveryTimeout <= 0 || config.ReconcileTimeout <= 0 {
 		return errors.New("database order owner requires explicit positive polling and operation durations")
@@ -122,14 +130,28 @@ func runNativeDatabaseOrderOwner(ctx context.Context, config NativeDatabaseOrder
 		runDatabaseOrderPoll(running, owner.Coordinator, config)
 		return nil
 	})
-	return runDatabaseOrderOwnerWorkers(ctx, installed, owner.Admission, workers...)
+	if config.activeWriter == nil {
+		return runDatabaseOrderOwnerWorkers(ctx, installed, owner.Admission, workers...)
+	}
+	return runDatabaseOrderOwnerWorkersWithWriter(ctx, installed, owner.Admission, func(running context.Context) (func(), error) {
+		return config.activeWriter.register(running, owner, config.Owner)
+	}, workers...)
 }
 
 func runDatabaseOrderOwnerWorkers(ctx context.Context, installed *dbordereffect.CNPGInstallationAdmission,
 	admission http.Handler, workers ...func(context.Context) error,
 ) error {
+	return runDatabaseOrderOwnerWorkersWithWriter(ctx, installed, admission, nil, workers...)
+}
+
+func runDatabaseOrderOwnerWorkersWithWriter(ctx context.Context, installed *dbordereffect.CNPGInstallationAdmission,
+	admission http.Handler, register func(context.Context) (func(), error), workers ...func(context.Context) error,
+) error {
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if register != nil && installed == nil {
+		return dborderowner.ErrInvalid
 	}
 	var release func()
 	if installed != nil {
@@ -144,8 +166,23 @@ func runDatabaseOrderOwnerWorkers(ctx context.Context, installed *dbordereffect.
 		defer release()
 	}
 	group, running := errgroup.WithContext(ctx)
+	var withdraw func()
+	if register != nil {
+		var err error
+		withdraw, err = register(running)
+		if err != nil {
+			_ = group.Wait()
+			return err
+		}
+		defer withdraw()
+	}
 	if release != nil {
-		stop := context.AfterFunc(running, release)
+		stop := context.AfterFunc(running, func() {
+			if withdraw != nil {
+				withdraw()
+			}
+			release()
+		})
 		defer stop()
 	}
 	for _, worker := range workers {
