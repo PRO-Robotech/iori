@@ -41,6 +41,7 @@ func TestPrepareKindPKI(t *testing.T) {
 		issuerCount  int
 	}{
 		{"iori-base", unifiedKindPKIProfile, 29, 26},
+		{"iori-database", databaseKindPKIProfile, 30, 27},
 		{"full", fullKindPKIProfile, 33, 30},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -223,7 +224,7 @@ func serveKindPKIFixture(t *testing.T, steps []kindPKITestStep) (baoClient, *ato
 	return baoClient{origin: server.URL, http: server.Client()}, &calls
 }
 
-// These leaf roles exist only in the full chart inventory.
+// These leaf roles are excluded from the base chart profile.
 var kindFullOnlyTestRoles = []string{
 	"controller-owner-control",
 	"controller-plan-owner",
@@ -365,7 +366,8 @@ func kindPKIProfileFixture(t *testing.T, pkiProfile kindPKIProfile) ([]kindPKITe
 		{"", "", "d5-binding-client", "", nil, nil},
 		{"", "", "operator-client", "", nil, nil},
 	} {
-		if pkiProfile == baseKindPKIProfile && slices.Contains(kindFullOnlyTestRoles, profile.name) {
+		if pkiProfile != fullKindPKIProfile && slices.Contains(kindFullOnlyTestRoles, profile.name) &&
+			!(pkiProfile == databaseKindPKIProfile && slices.Contains(kindDatabaseTestRoles, profile.name)) {
 			continue
 		}
 		path := "pki-" + profile.authority

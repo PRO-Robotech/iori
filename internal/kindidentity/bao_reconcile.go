@@ -17,11 +17,15 @@ const baoRoleWriterSocket = "/var/run/iori/bao-role-writer/writer.sock"
 // roles through the read-only Agent. A separate Agent can create the six
 // application roles from the installation catalog when a role is missing.
 func ReconcileBaoFoundation(ctx context.Context) error {
+	profile, err := configuredKindPKIProfile()
+	if err != nil {
+		return err
+	}
 	auditor := newAuditAgentClient(baoAuditSocket)
 	defer auditor.CloseIdleConnections()
 	writer := newAuditAgentClient(baoRoleWriterSocket)
 	defer writer.CloseIdleConnections()
-	return auditBaoFoundation(ctx, auditor, writer, unifiedKindPKIProfile)
+	return auditBaoFoundation(ctx, auditor, writer, profile)
 }
 
 func createBaoFoundationRole(ctx context.Context, writer *http.Client, role FoundationRole) error {

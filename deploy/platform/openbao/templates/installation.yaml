@@ -1,3 +1,12 @@
 {{- if not (and (eq .Release.Namespace "prt-openbao") (eq .Release.Name "openbao") .Release.IsInstall) -}}
   {{- fail "install openbao in prt-openbao" -}}
 {{- end -}}
+{{- $profile := .Values.certificateProfile -}}
+{{- if not (and (kindIs "string" $profile) (has $profile (list "iori-base" "iori-database"))) -}}
+  {{- fail "openbao.certificateProfile must be iori-base or iori-database" -}}
+{{- end -}}
+{{- $vendor := (index .Subcharts "openbao").Values -}}
+{{- $hookProfile := get ($vendor.server.extraEnvironmentVars | default dict) "IORI_CERTIFICATE_PROFILE" -}}
+{{- if not (and (kindIs "string" $hookProfile) (eq $hookProfile $profile)) -}}
+  {{- fail "openbao.server.extraEnvironmentVars.IORI_CERTIFICATE_PROFILE must match certificateProfile" -}}
+{{- end -}}

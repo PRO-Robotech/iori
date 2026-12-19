@@ -87,7 +87,11 @@ func baoFoundationAuditRoles(profile kindPKIProfile) []baoAuditRole {
 	for _, role := range foundationConsumerRoles() {
 		roles = append(roles, baoAuditRole{role: role, audience: role.Audience(), ttl: FoundationTokenTTLSeconds, createIfAbsent: true})
 	}
-	for _, role := range []FoundationRole{FoundationProxyReader().Role, foundationOAuthInitializer(), foundationKanameSigning(), authorizationControllerRole()} {
+	fixedRoles := []FoundationRole{FoundationProxyReader().Role, foundationOAuthInitializer(), foundationKanameSigning(), authorizationControllerRole()}
+	if profile == databaseKindPKIProfile {
+		fixedRoles = append(fixedRoles, foundationD5LeaseKeyInitializer(), foundationD5LeaseSigner())
+	}
+	for _, role := range fixedRoles {
 		roles = append(roles, baoAuditRole{role: role, audience: role.Audience(), ttl: FoundationTokenTTLSeconds})
 	}
 	for _, issuer := range profile.roles() {

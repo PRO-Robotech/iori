@@ -29,6 +29,10 @@ type consumerCAGroup struct {
 // ReconcileConsumerCAs publishes the validated public CA material to the fixed
 // PostgreSQL, Kyverno and OpenBao Issuer Secret destinations.
 func ReconcileConsumerCAs(ctx context.Context, origin string) error {
+	profile, err := configuredKindPKIProfile()
+	if err != nil {
+		return err
+	}
 	api, err := openPlatformAPIOrigin(origin)
 	if err != nil {
 		return err
@@ -36,7 +40,7 @@ func ReconcileConsumerCAs(ctx context.Context, origin string) error {
 	defer api.client.CloseIdleConnections()
 
 	now := time.Now()
-	anchors, err := projectedPlatformTrust(now, unifiedKindPKIProfile, func(name string) ([]byte, error) {
+	anchors, err := projectedPlatformTrust(now, profile, func(name string) ([]byte, error) {
 		return readProjected(filepath.Join(consumerCATrustDir, name))
 	})
 	if err != nil {

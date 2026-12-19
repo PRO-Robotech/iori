@@ -1,4 +1,5 @@
 adapterImage: ""
+certificateProfile: iori-base
 
 global:
   rbac:

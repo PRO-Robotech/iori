@@ -146,7 +146,12 @@ var kindPKIRoles = [...]kindPKIRole{
 	{name: "iori-acl-controller-to-proxy-client", namespace: "prt-iori", authority: "proxy-client", uri: "spiffe://iori-kind.local/ns/prt-iori/sa/iori-acl-controller-to-proxy"},
 }
 
-const ioriBaseCertificateProfile = "iori-base"
+const (
+	ioriBaseCertificateProfile     = "iori-base"
+	ioriDatabaseCertificateProfile = "iori-database"
+	ioriCertificateProfileEnv      = "IORI_CERTIFICATE_PROFILE"
+	trustManagerProfileAnnotation  = "iori.pro-robotech.io/certificate-profile"
+)
 
 var ioriBaseCertificateRoles = [...]string{
 	"api-route-proof",
@@ -187,11 +192,25 @@ var ioriBaseCertificateRoles = [...]string{
 	"workload-owner",
 }
 
+var ioriDatabaseAdditionalCertificateRoles = [...]string{
+	"d5-lease-client",
+	"d5-lease-server",
+	"d5-signer-wal",
+	"iori-controller-database-provider-server",
+	"iori-postgres-db-order-lease",
+	"iori-proxy-to-database-binding-lease-client",
+	"iori-proxy-to-database-data-lease-client",
+	"iori-proxy-to-database-metadata-client",
+	"iori-proxy-to-database-target-client",
+	"iori-proxy-to-kaname-registration-client",
+}
+
 type kindPKIProfile uint8
 
 const (
 	fullKindPKIProfile kindPKIProfile = iota
 	baseKindPKIProfile
+	databaseKindPKIProfile
 
 	// The unified installation selects iori-base for prt-iori and the
 	// full certificate inventory for the other platform namespaces.
@@ -204,7 +223,8 @@ func (profile kindPKIProfile) roles() []kindPKIRole {
 	}
 	var roles []kindPKIRole
 	for _, role := range kindPKIRoles {
-		if role.namespace != "prt-iori" || slices.Contains(ioriBaseCertificateRoles[:], role.name) {
+		if role.namespace != "prt-iori" || slices.Contains(ioriBaseCertificateRoles[:], role.name) ||
+			(profile == databaseKindPKIProfile && slices.Contains(ioriDatabaseAdditionalCertificateRoles[:], role.name)) {
 			roles = append(roles, role)
 		}
 	}

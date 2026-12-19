@@ -1,4 +1,5 @@
 adapterImage: ''
+certificateProfile: iori-base
 vaultOrigin: https://openbao.prt-openbao.svc.cluster.local:8200
 certManagerServiceAccount: cert-manager
 runtime:
@@ -17,6 +18,8 @@ openbao:
   ui:
     enabled: false
   server:
+    extraEnvironmentVars:
+      IORI_CERTIFICATE_PROFILE: iori-base
     image:
       registry: 172.18.0.1:30555
       repository: iori/upstream/ghcr.io/openbao/openbao

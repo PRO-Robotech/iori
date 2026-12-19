@@ -27,10 +27,43 @@
 {{- $roles | sortAlpha | mustToJson -}}
 {{- end -}}
 
+{{- define "iori.certificates.ioriDatabaseRoles" -}}
+{{- $roles := include "iori.certificates.ioriBaseRoles" . | mustFromJson -}}
+{{- range $role := list "d5-lease-client" "d5-lease-server" "d5-signer-wal"
+      "iori-controller-database-provider-server" "iori-postgres-db-order-lease"
+      "iori-proxy-to-database-binding-lease-client" "iori-proxy-to-database-data-lease-client"
+      "iori-proxy-to-database-metadata-client" "iori-proxy-to-database-target-client"
+      "iori-proxy-to-kaname-registration-client" -}}
+  {{- if not (hasKey $.certificates $role) -}}
+    {{- fail (printf "bao-certificates iori-database contains unknown certificate role %s" $role) -}}
+  {{- end -}}
+  {{- if has $role $roles -}}
+    {{- fail (printf "bao-certificates iori-database contains duplicate certificate role %s" $role) -}}
+  {{- end -}}
+  {{- $roles = append $roles $role -}}
+{{- end -}}
+{{- $roles | sortAlpha | mustToJson -}}
+{{- end -}}
+
 {{- define "iori.trust.distribution" -}}
 {{- $inventory := .Files.Get "files/platform/inventory.yaml" | fromYaml -}}
 {{- if or $inventory.Error (not (hasKey $inventory "prt-openbao")) -}}
   {{- fail "missing platform CA inventory" -}}
+{{- end -}}
+{{- $selection := .Values.certificateProfile -}}
+{{- if not (has .Release.Namespace (list "prt-openbao" "prt-iori")) -}}
+  {{/* Other domains keep their own leaf profile. The immutable source's
+       profile determines which CA keys to verify in the central catalogue. */}}
+  {{- $source := lookup "v1" "ConfigMap" "prt-trust-manager" "openbao-trust-source" | default dict -}}
+  {{- $annotations := dig "metadata" "annotations" (dict) $source -}}
+  {{- $key := "iori.pro-robotech.io/certificate-profile" -}}
+  {{- $selection = "iori-base" -}}
+  {{- if hasKey $annotations $key -}}
+    {{- $selection = get $annotations $key -}}
+    {{- if not (and (kindIs "string" $selection) (eq $selection "iori-database")) -}}
+      {{- fail "openbao-trust-source has an unsupported certificate profile" -}}
+    {{- end -}}
+  {{- end -}}
 {{- end -}}
 {{/* Every CA is read in prt-openbao. Only local verifiers, clients and
      publishers need additional ConfigMaps in their own namespaces. */}}
@@ -45,8 +78,13 @@
   {{- end -}}
   {{- $issuers := $peers -}}
   {{- $roles := keys $profile.certificates -}}
-  {{- if and (eq $ns "prt-iori") (not (and (eq $.Release.Namespace $ns) (eq $.Values.certificateProfile "full"))) -}}
-    {{- $roles = include "iori.certificates.ioriBaseRoles" (dict "root" $ "certificates" $profile.certificates) | mustFromJson -}}
+  {{- if eq $ns "prt-iori" -}}
+    {{- $params := dict "root" $ "certificates" $profile.certificates -}}
+    {{- if eq $selection "iori-database" -}}
+      {{- $roles = include "iori.certificates.ioriDatabaseRoles" $params | mustFromJson -}}
+    {{- else if not (and (eq $.Release.Namespace $ns) (eq $selection "full")) -}}
+      {{- $roles = include "iori.certificates.ioriBaseRoles" $params | mustFromJson -}}
+    {{- end -}}
   {{- end -}}
   {{- range $role := $roles -}}
     {{- $issuers = append $issuers (get $profile.certificates $role).authority -}}

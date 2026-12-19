@@ -52,9 +52,33 @@ type baoStatus struct {
 	Cluster     string `json:"cluster_id"`
 }
 
+func configuredKindPKIProfile() (kindPKIProfile, error) {
+	switch os.Getenv(ioriCertificateProfileEnv) {
+	case "", ioriBaseCertificateProfile:
+		return unifiedKindPKIProfile, nil
+	case ioriDatabaseCertificateProfile:
+		return databaseKindPKIProfile, nil
+	default:
+		return 0, errors.New("unsupported unified OpenBao certificate profile")
+	}
+}
+
+func requireTrustManagerProfile(source publishedConfigMap, profile kindPKIProfile) error {
+	selection, annotated := source.Metadata.Annotations[trustManagerProfileAnnotation]
+	if (profile == databaseKindPKIProfile && selection == ioriDatabaseCertificateProfile) ||
+		(profile == unifiedKindPKIProfile && !annotated) {
+		return nil
+	}
+	return errors.New("OpenBao and trust-manager certificate profiles differ")
+}
+
 // OpenBaoPostStart runs inside the stock OpenBao container. The local listener
 // and the Kubernetes Service use independent trust stores and credentials.
 func OpenBaoPostStart(ctx context.Context) error {
+	profile, err := configuredKindPKIProfile()
+	if err != nil {
+		return err
+	}
 	host := os.Getenv("KUBERNETES_SERVICE_HOST")
 	addr, err := netip.ParseAddr(host)
 	if err != nil || addr.String() != host || !usableAPIAddress(addr) {
@@ -65,6 +89,13 @@ func OpenBaoPostStart(ctx context.Context) error {
 		return err
 	}
 	defer api.client.CloseIdleConnections()
+	source, err := api.readPublicTrust(ctx, trustManagerPublicMap)
+	if err != nil {
+		return err
+	}
+	if err := requireTrustManagerProfile(source, profile); err != nil {
+		return err
+	}
 	ca, err := readProjected("/etc/iory-tls/ca.crt")
 	if err != nil {
 		return errors.New("invalid OpenBao TLS trust root")
@@ -81,7 +112,7 @@ func OpenBaoPostStart(ctx context.Context) error {
 		if err != nil {
 			return nil, errors.New("missing Kubernetes trust for OpenBao")
 		}
-		plan, err := foundationPlan(string(kubernetesCA), unifiedKindPKIProfile)
+		plan, err := foundationPlan(string(kubernetesCA), profile)
 		if err != nil {
 			return nil, err
 		}
@@ -93,14 +124,14 @@ func OpenBaoPostStart(ctx context.Context) error {
 			if err := bao.configure(ctx, plan, token); err != nil {
 				return err
 			}
-			anchors, err := bao.prepareKindPKI(ctx, token, unifiedKindPKIProfile)
+			anchors, err := bao.prepareKindPKI(ctx, token, profile)
 			if err != nil {
 				return err
 			}
 			if err := bao.prepareDatabaseDataPKIDelegation(ctx, token, anchors); err != nil {
 				return err
 			}
-			if err := bao.provisionApplications(ctx, token, anchors, unifiedKindPKIProfile); err != nil {
+			if err := bao.provisionApplications(ctx, token, anchors, profile); err != nil {
 				return err
 			}
 			if err := bao.prepareKindManagedHTTPS(ctx, token, string(kubernetesCA), anchors, managedHTTPSZone); err != nil {
@@ -109,7 +140,7 @@ func OpenBaoPostStart(ctx context.Context) error {
 			if err := bao.prepareDatabaseEnrollmentDelegationIssuer(ctx, token, string(kubernetesCA)); err != nil {
 				return err
 			}
-			return api.publishTrustManagerPKI(ctx, anchors, unifiedKindPKIProfile)
+			return api.publishTrustManagerPKI(ctx, anchors, profile)
 		}, nil
 	}); err != nil {
 		return err
@@ -118,7 +149,10 @@ func OpenBaoPostStart(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	return api.publishPlatformLogin(ctx, pki, unifiedKindPKIProfile)
+	if err := requireTrustManagerProfile(pki, profile); err != nil {
+		return err
+	}
+	return api.publishPlatformLogin(ctx, pki, profile)
 }
 
 // Never return the HTTP payload or transport diagnostics. The init and

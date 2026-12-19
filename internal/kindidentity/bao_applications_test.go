@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -44,6 +45,10 @@ func TestProjectionPlanPreparesD5DatabaseMounts(t *testing.T) {
 				t.Fatalf("base unexpectedly includes %s", retired.path)
 			}
 		}
+	}
+	database := nativeApplicationTestPlan(t, databaseKindPKIProfile)
+	if !slices.EqualFunc(database, base, func(got, want baoRequest) bool { return got.Path == want.Path }) {
+		t.Fatal("database must use the same native application bootstrap paths as base")
 	}
 }
 

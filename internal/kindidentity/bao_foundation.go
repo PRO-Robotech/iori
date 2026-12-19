@@ -163,6 +163,15 @@ func foundationKanameSigning() FoundationRole {
 	return FoundationRole{Name: "kaname-signing", Namespace: "prt-kaname", ServiceAccount: "kaname"}
 }
 
+func foundationD5LeaseKeyInitializer() FoundationRole {
+	const name = "iori-d5-lease-key-initializer"
+	return FoundationRole{Name: name, Namespace: "prt-iori", ServiceAccount: name}
+}
+
+func foundationD5LeaseSigner() FoundationRole {
+	return FoundationRole{Name: "iori-d5-lease-signer", Namespace: "prt-iori", ServiceAccount: "iori-openbao-binding-lease"}
+}
+
 // The isolated gateway initializer registers each client once. The API can read the
 // result, but cannot reserve an enrollment, inspect metadata or write it.
 func foundationOAuthRules(initialize bool) []foundationACLRule {
@@ -284,6 +293,10 @@ func foundationPlan(kubernetesCA string, profile kindPKIProfile) ([]baoRequest, 
 	for _, role := range profile.roles() {
 		auditRules = append(auditRules, foundationACLRule{path: FoundationKubernetesRolePrefix + "bao-" + role.name})
 	}
+	if profile == databaseKindPKIProfile {
+		auditRules = append(auditRules, foundationACLRule{path: foundationD5LeaseKeyInitializer().Path()},
+			foundationACLRule{path: foundationD5LeaseSigner().Path()})
+	}
 	writer := foundationRoleWriter()
 	writerPolicy, err := foundationRoleWriterPolicy(writer)
 	if err != nil {
@@ -292,19 +305,25 @@ func foundationPlan(kubernetesCA string, profile kindPKIProfile) ([]baoRequest, 
 	writes = append(writes, writerPolicy, foundationAuthRoleWrite(writer))
 	writes = append(writes, foundationRoleWrites(FoundationAuditor(), auditRules)...)
 
-	if profile == fullKindPKIProfile {
-		for _, d5 := range []struct {
+	if profile == fullKindPKIProfile || profile == databaseKindPKIProfile {
+		type leaseRole struct {
 			role       FoundationRole
 			keys       []platformsecrets.Key
 			initialize bool
-		}{
-			{FoundationRole{"iori-d5-lease-key-initializer", "prt-iori", "iori-d5-lease-key-initializer"},
+		}
+		leaseRoles := []leaseRole{
+			{foundationD5LeaseKeyInitializer(),
 				[]platformsecrets.Key{platformsecrets.IoriD5LeaseSeed, platformsecrets.IoriD5LeasePublic}, true},
-			{FoundationRole{"iori-d5-lease-signer", "prt-iori", "iori-openbao-binding-lease"},
+			{foundationD5LeaseSigner(),
 				[]platformsecrets.Key{platformsecrets.IoriD5LeaseSeed}, false},
-			{FoundationRole{"iori-d5-lease-public-reader", "prt-iori", "iori-database-reference-owner"},
-				[]platformsecrets.Key{platformsecrets.IoriD5LeasePublic}, false},
-		} {
+		}
+		if profile == fullKindPKIProfile {
+			leaseRoles = append(leaseRoles, leaseRole{
+				FoundationRole{"iori-d5-lease-public-reader", "prt-iori", "iori-database-reference-owner"},
+				[]platformsecrets.Key{platformsecrets.IoriD5LeasePublic}, false,
+			})
+		}
+		for _, d5 := range leaseRoles {
 			rules, err := foundationSecretRules(d5.role, d5.keys, d5.initialize)
 			if err != nil {
 				return nil, err

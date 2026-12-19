@@ -44,6 +44,19 @@ spec:
          {{- range $key := keys $distribution | sortAlpha }}
          '{{ $key }}' in object.data &&
          {{- end }}
+         {{- if eq .Values.certificateProfile "iori-database" }}
+         has(oldObject.metadata.annotations) &&
+         'iori.pro-robotech.io/certificate-profile' in oldObject.metadata.annotations &&
+         oldObject.metadata.annotations['iori.pro-robotech.io/certificate-profile'] == 'iori-database' &&
+         has(object.metadata.annotations) &&
+         'iori.pro-robotech.io/certificate-profile' in object.metadata.annotations &&
+         object.metadata.annotations['iori.pro-robotech.io/certificate-profile'] == 'iori-database' &&
+         {{- else }}
+         (!has(oldObject.metadata.annotations) ||
+          !('iori.pro-robotech.io/certificate-profile' in oldObject.metadata.annotations)) &&
+         (!has(object.metadata.annotations) ||
+          !('iori.pro-robotech.io/certificate-profile' in object.metadata.annotations)) &&
+         {{- end }}
          (!has(object.binaryData) || size(object.binaryData) == 0) &&
          (!has(object.metadata.ownerReferences) || size(object.metadata.ownerReferences) == 0) &&
          has(object.metadata.annotations) &&

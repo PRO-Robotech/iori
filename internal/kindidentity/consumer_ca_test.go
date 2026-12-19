@@ -84,6 +84,32 @@ func TestProjectedPlatformTrust(t *testing.T) {
 	}
 }
 
+func TestProjectedDatabasePlatformTrustRequiresLeaseClientCA(t *testing.T) {
+	const leaseCA = "d5-lease-client.ca.crt"
+	_, anchors := kindPKIProfileFixture(t, databaseKindPKIProfile)
+	if anchors[leaseCA] == "" {
+		t.Fatalf("test catalogue is missing %s", leaseCA)
+	}
+	receipt := trustManagerFixtureDigest(t, anchors)
+	read := func(key string) ([]byte, error) {
+		if key == "openbao-pki.sha256" {
+			return []byte(receipt), nil
+		}
+		return []byte(anchors[key]), nil
+	}
+	now := time.Now()
+	if got, err := projectedPlatformTrust(now, databaseKindPKIProfile, read); err != nil || !maps.Equal(got, anchors) {
+		t.Fatalf("incorrect database trust snapshot: %v", err)
+	}
+	if _, err := projectedPlatformTrust(now, baseKindPKIProfile, read); err == nil {
+		t.Fatal("base accepted a trust snapshot sealed for the database profile")
+	}
+	delete(anchors, leaseCA)
+	if _, err := projectedPlatformTrust(now, databaseKindPKIProfile, read); err == nil {
+		t.Fatalf("database accepted a trust snapshot without %s", leaseCA)
+	}
+}
+
 func TestVerifiedConsumerCAProfile(t *testing.T) {
 	_, anchors := kindPKIFixture(t)
 	reads := map[string]int{}
