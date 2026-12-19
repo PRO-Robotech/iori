@@ -76,7 +76,7 @@ func TestInteractiveReservationGuidanceUsesOriginalIntentAndReceipt(t *testing.T
 			}
 			assertGuidance := func(output string) {
 				t.Helper()
-				for _, line := range []string{grant + "\n", "resume --intent-file original.intent.json\n", "original user", "Reattaching starts a new session"} {
+				for _, line := range []string{grant + "\n", "resume --intent-file original.intent.json\n", "resume --operation " + reservationID + "\n", "original user", "Reattaching starts a new session"} {
 					if !strings.Contains(output, line) {
 						t.Errorf("missing %q in stderr %q", line, output)
 					}
@@ -135,7 +135,7 @@ func TestAdminHelpExplainsReservationContinuation(t *testing.T) {
 			}
 			for _, hint := range []string{
 				"project grant --project PROJECT_ID --confirm PROJECT_ID --reservation RESERVATION_OPERATION_ID" + topic.grantSuffix + "\n",
-				".operation.response." + topic.receipt, "resume --intent-file NAME in this same console session",
+				".operation.response." + topic.receipt, "resume --intent-file NAME in this same console session", "resume --operation RESERVATION_OPERATION_ID",
 			} {
 				if !strings.Contains(out.String(), hint) {
 					t.Errorf("missing %q in %q", hint, &out)

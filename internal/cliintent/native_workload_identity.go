@@ -81,7 +81,7 @@ func (r Record) WorkloadEnrollmentKey() (string, error) {
 	if native == nil || native.WorkloadIdentity.ExpiresAt == "" || !native.valid(r) || !idempotencyKey.MatchString(r.IdempotencyKey) {
 		return "", ErrInvalidRecord
 	}
-	digest := sha256.Sum256([]byte("iori-workload-enrollment/v1\x00" + r.IdempotencyKey))
+	digest := sha256.Sum256([]byte("iori-workload-enrollment/v1\x00" + r.nativeMutationSeed()))
 	return "workload-" + hex.EncodeToString(digest[:]), nil
 }
 

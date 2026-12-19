@@ -4,6 +4,7 @@
 package main
 
 import (
+	"context"
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
@@ -165,6 +166,13 @@ func TestNativeRegistrationCredentialRemainsBoundToCurrentUserAndClient(t *testi
 		})
 	}
 	expiry := now.Add(time.Minute)
+	accountCtx := context.WithValue(ctx, registrationAccountKey{}, "reserved-account")
+	spoofedAccount := signRegistrationFixture(t, fixture.private, native.Issuer, "fixture-user", native.PortalClientID,
+		"2", native.Audience, now, expiry, "different-account")
+	writeLogin(nativePath, native, spoofedAccount, "fixture-user", native.PortalClientID, expiry)
+	if got, err := lookup(accountCtx); err == nil || got.Bearer != "" {
+		t.Fatal("native registration accepted another active Account")
+	}
 	nativeToken := signRegistrationFixture(t, fixture.private, native.Issuer, "fixture-user", native.PortalClientID, "2", native.Audience, now, expiry)
 	writeLogin(nativePath, native, nativeToken, "fixture-user", native.PortalClientID, expiry)
 	other := signedFixtureForUser(t, fixture.private, "another-user")
@@ -178,14 +186,18 @@ func TestNativeRegistrationCredentialRemainsBoundToCurrentUserAndClient(t *testi
 	}
 }
 
-func signRegistrationFixture(t *testing.T, key ed25519.PrivateKey, issuer, subject, client, acr string, audience any, issued, expiry time.Time) string {
+func signRegistrationFixture(t *testing.T, key ed25519.PrivateKey, issuer, subject, client, acr string, audience any, issued, expiry time.Time, activeAccount ...string) string {
 	t.Helper()
-	claims, err := json.Marshal(map[string]any{
+	values := map[string]any{
 		"iss": issuer, "aud": audience, "sub": subject, "jti": "registration-test",
 		"iat": issued.Unix(), "nbf": issued.Unix(), "exp": expiry.Unix(),
 		"kaname_principal_type": "user", "kaname_principal_id": subject, "client_id": client,
 		"acr": acr, "auth_time": issued.Unix(),
-	})
+	}
+	if len(activeAccount) != 0 {
+		values["kaname_active_account"] = activeAccount[0]
+	}
+	claims, err := json.Marshal(values)
 	if err != nil {
 		t.Fatal(err)
 	}

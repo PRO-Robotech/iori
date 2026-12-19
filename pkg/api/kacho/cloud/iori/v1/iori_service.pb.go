@@ -741,6 +741,58 @@ func (x *ConfirmApplicationRegistrationRequest) GetInput() *ConfirmRegistrationI
 	return nil
 }
 
+type RecoverRegistrationRequest struct {
+	state         protoimpl.MessageState    `protogen:"open.v1"`
+	OperationId   string                    `protobuf:"bytes,1,opt,name=operation_id,json=operationId,proto3" json:"operation_id,omitempty"`
+	Input         *RecoverRegistrationInput `protobuf:"bytes,2,opt,name=input,proto3" json:"input,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RecoverRegistrationRequest) Reset() {
+	*x = RecoverRegistrationRequest{}
+	mi := &file_kacho_cloud_iori_v1_iori_service_proto_msgTypes[13]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RecoverRegistrationRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RecoverRegistrationRequest) ProtoMessage() {}
+
+func (x *RecoverRegistrationRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_kacho_cloud_iori_v1_iori_service_proto_msgTypes[13]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RecoverRegistrationRequest.ProtoReflect.Descriptor instead.
+func (*RecoverRegistrationRequest) Descriptor() ([]byte, []int) {
+	return file_kacho_cloud_iori_v1_iori_service_proto_rawDescGZIP(), []int{13}
+}
+
+func (x *RecoverRegistrationRequest) GetOperationId() string {
+	if x != nil {
+		return x.OperationId
+	}
+	return ""
+}
+
+func (x *RecoverRegistrationRequest) GetInput() *RecoverRegistrationInput {
+	if x != nil {
+		return x.Input
+	}
+	return nil
+}
+
 type EnrollWorkloadIdentityRequest struct {
 	state         protoimpl.MessageState       `protogen:"open.v1"`
 	ApplicationId string                       `protobuf:"bytes,1,opt,name=application_id,json=applicationId,proto3" json:"application_id,omitempty"`
@@ -751,7 +803,7 @@ type EnrollWorkloadIdentityRequest struct {
 
 func (x *EnrollWorkloadIdentityRequest) Reset() {
 	*x = EnrollWorkloadIdentityRequest{}
-	mi := &file_kacho_cloud_iori_v1_iori_service_proto_msgTypes[13]
+	mi := &file_kacho_cloud_iori_v1_iori_service_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -763,7 +815,7 @@ func (x *EnrollWorkloadIdentityRequest) String() string {
 func (*EnrollWorkloadIdentityRequest) ProtoMessage() {}
 
 func (x *EnrollWorkloadIdentityRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_kacho_cloud_iori_v1_iori_service_proto_msgTypes[13]
+	mi := &file_kacho_cloud_iori_v1_iori_service_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -776,7 +828,7 @@ func (x *EnrollWorkloadIdentityRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EnrollWorkloadIdentityRequest.ProtoReflect.Descriptor instead.
 func (*EnrollWorkloadIdentityRequest) Descriptor() ([]byte, []int) {
-	return file_kacho_cloud_iori_v1_iori_service_proto_rawDescGZIP(), []int{13}
+	return file_kacho_cloud_iori_v1_iori_service_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *EnrollWorkloadIdentityRequest) GetApplicationId() string {
@@ -805,7 +857,7 @@ type ListEnvironmentsRequest struct {
 
 func (x *ListEnvironmentsRequest) Reset() {
 	*x = ListEnvironmentsRequest{}
-	mi := &file_kacho_cloud_iori_v1_iori_service_proto_msgTypes[14]
+	mi := &file_kacho_cloud_iori_v1_iori_service_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -817,7 +869,7 @@ func (x *ListEnvironmentsRequest) String() string {
 func (*ListEnvironmentsRequest) ProtoMessage() {}
 
 func (x *ListEnvironmentsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_kacho_cloud_iori_v1_iori_service_proto_msgTypes[14]
+	mi := &file_kacho_cloud_iori_v1_iori_service_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -830,7 +882,7 @@ func (x *ListEnvironmentsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListEnvironmentsRequest.ProtoReflect.Descriptor instead.
 func (*ListEnvironmentsRequest) Descriptor() ([]byte, []int) {
-	return file_kacho_cloud_iori_v1_iori_service_proto_rawDescGZIP(), []int{14}
+	return file_kacho_cloud_iori_v1_iori_service_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *ListEnvironmentsRequest) GetApplicationId() string {
@@ -870,7 +922,7 @@ type GetEnvironmentRequest struct {
 
 func (x *GetEnvironmentRequest) Reset() {
 	*x = GetEnvironmentRequest{}
-	mi := &file_kacho_cloud_iori_v1_iori_service_proto_msgTypes[15]
+	mi := &file_kacho_cloud_iori_v1_iori_service_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -882,7 +934,7 @@ func (x *GetEnvironmentRequest) String() string {
 func (*GetEnvironmentRequest) ProtoMessage() {}
 
 func (x *GetEnvironmentRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_kacho_cloud_iori_v1_iori_service_proto_msgTypes[15]
+	mi := &file_kacho_cloud_iori_v1_iori_service_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -895,7 +947,7 @@ func (x *GetEnvironmentRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetEnvironmentRequest.ProtoReflect.Descriptor instead.
 func (*GetEnvironmentRequest) Descriptor() ([]byte, []int) {
-	return file_kacho_cloud_iori_v1_iori_service_proto_rawDescGZIP(), []int{15}
+	return file_kacho_cloud_iori_v1_iori_service_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *GetEnvironmentRequest) GetEnvironmentId() string {
@@ -915,7 +967,7 @@ type ConfirmEnvironmentRegistrationRequest struct {
 
 func (x *ConfirmEnvironmentRegistrationRequest) Reset() {
 	*x = ConfirmEnvironmentRegistrationRequest{}
-	mi := &file_kacho_cloud_iori_v1_iori_service_proto_msgTypes[16]
+	mi := &file_kacho_cloud_iori_v1_iori_service_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -927,7 +979,7 @@ func (x *ConfirmEnvironmentRegistrationRequest) String() string {
 func (*ConfirmEnvironmentRegistrationRequest) ProtoMessage() {}
 
 func (x *ConfirmEnvironmentRegistrationRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_kacho_cloud_iori_v1_iori_service_proto_msgTypes[16]
+	mi := &file_kacho_cloud_iori_v1_iori_service_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -940,7 +992,7 @@ func (x *ConfirmEnvironmentRegistrationRequest) ProtoReflect() protoreflect.Mess
 
 // Deprecated: Use ConfirmEnvironmentRegistrationRequest.ProtoReflect.Descriptor instead.
 func (*ConfirmEnvironmentRegistrationRequest) Descriptor() ([]byte, []int) {
-	return file_kacho_cloud_iori_v1_iori_service_proto_rawDescGZIP(), []int{16}
+	return file_kacho_cloud_iori_v1_iori_service_proto_rawDescGZIP(), []int{17}
 }
 
 func (x *ConfirmEnvironmentRegistrationRequest) GetEnvironmentId() string {
@@ -967,7 +1019,7 @@ type ValidateSpecRequest struct {
 
 func (x *ValidateSpecRequest) Reset() {
 	*x = ValidateSpecRequest{}
-	mi := &file_kacho_cloud_iori_v1_iori_service_proto_msgTypes[17]
+	mi := &file_kacho_cloud_iori_v1_iori_service_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -979,7 +1031,7 @@ func (x *ValidateSpecRequest) String() string {
 func (*ValidateSpecRequest) ProtoMessage() {}
 
 func (x *ValidateSpecRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_kacho_cloud_iori_v1_iori_service_proto_msgTypes[17]
+	mi := &file_kacho_cloud_iori_v1_iori_service_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -992,7 +1044,7 @@ func (x *ValidateSpecRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ValidateSpecRequest.ProtoReflect.Descriptor instead.
 func (*ValidateSpecRequest) Descriptor() ([]byte, []int) {
-	return file_kacho_cloud_iori_v1_iori_service_proto_rawDescGZIP(), []int{17}
+	return file_kacho_cloud_iori_v1_iori_service_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *ValidateSpecRequest) GetEnvironmentId() string {
@@ -1019,7 +1071,7 @@ type ReplaceSpecRequest struct {
 
 func (x *ReplaceSpecRequest) Reset() {
 	*x = ReplaceSpecRequest{}
-	mi := &file_kacho_cloud_iori_v1_iori_service_proto_msgTypes[18]
+	mi := &file_kacho_cloud_iori_v1_iori_service_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1031,7 +1083,7 @@ func (x *ReplaceSpecRequest) String() string {
 func (*ReplaceSpecRequest) ProtoMessage() {}
 
 func (x *ReplaceSpecRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_kacho_cloud_iori_v1_iori_service_proto_msgTypes[18]
+	mi := &file_kacho_cloud_iori_v1_iori_service_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1044,7 +1096,7 @@ func (x *ReplaceSpecRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReplaceSpecRequest.ProtoReflect.Descriptor instead.
 func (*ReplaceSpecRequest) Descriptor() ([]byte, []int) {
-	return file_kacho_cloud_iori_v1_iori_service_proto_rawDescGZIP(), []int{18}
+	return file_kacho_cloud_iori_v1_iori_service_proto_rawDescGZIP(), []int{19}
 }
 
 func (x *ReplaceSpecRequest) GetEnvironmentId() string {
@@ -1072,7 +1124,7 @@ type ListSpecRevisionsRequest struct {
 
 func (x *ListSpecRevisionsRequest) Reset() {
 	*x = ListSpecRevisionsRequest{}
-	mi := &file_kacho_cloud_iori_v1_iori_service_proto_msgTypes[19]
+	mi := &file_kacho_cloud_iori_v1_iori_service_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1084,7 +1136,7 @@ func (x *ListSpecRevisionsRequest) String() string {
 func (*ListSpecRevisionsRequest) ProtoMessage() {}
 
 func (x *ListSpecRevisionsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_kacho_cloud_iori_v1_iori_service_proto_msgTypes[19]
+	mi := &file_kacho_cloud_iori_v1_iori_service_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1097,7 +1149,7 @@ func (x *ListSpecRevisionsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListSpecRevisionsRequest.ProtoReflect.Descriptor instead.
 func (*ListSpecRevisionsRequest) Descriptor() ([]byte, []int) {
-	return file_kacho_cloud_iori_v1_iori_service_proto_rawDescGZIP(), []int{19}
+	return file_kacho_cloud_iori_v1_iori_service_proto_rawDescGZIP(), []int{20}
 }
 
 func (x *ListSpecRevisionsRequest) GetEnvironmentId() string {
@@ -1131,7 +1183,7 @@ type GetSpecRevisionRequest struct {
 
 func (x *GetSpecRevisionRequest) Reset() {
 	*x = GetSpecRevisionRequest{}
-	mi := &file_kacho_cloud_iori_v1_iori_service_proto_msgTypes[20]
+	mi := &file_kacho_cloud_iori_v1_iori_service_proto_msgTypes[21]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1143,7 +1195,7 @@ func (x *GetSpecRevisionRequest) String() string {
 func (*GetSpecRevisionRequest) ProtoMessage() {}
 
 func (x *GetSpecRevisionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_kacho_cloud_iori_v1_iori_service_proto_msgTypes[20]
+	mi := &file_kacho_cloud_iori_v1_iori_service_proto_msgTypes[21]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1156,7 +1208,7 @@ func (x *GetSpecRevisionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetSpecRevisionRequest.ProtoReflect.Descriptor instead.
 func (*GetSpecRevisionRequest) Descriptor() ([]byte, []int) {
-	return file_kacho_cloud_iori_v1_iori_service_proto_rawDescGZIP(), []int{20}
+	return file_kacho_cloud_iori_v1_iori_service_proto_rawDescGZIP(), []int{21}
 }
 
 func (x *GetSpecRevisionRequest) GetEnvironmentId() string {
@@ -1183,7 +1235,7 @@ type GetRevisionStatusRequest struct {
 
 func (x *GetRevisionStatusRequest) Reset() {
 	*x = GetRevisionStatusRequest{}
-	mi := &file_kacho_cloud_iori_v1_iori_service_proto_msgTypes[21]
+	mi := &file_kacho_cloud_iori_v1_iori_service_proto_msgTypes[22]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1195,7 +1247,7 @@ func (x *GetRevisionStatusRequest) String() string {
 func (*GetRevisionStatusRequest) ProtoMessage() {}
 
 func (x *GetRevisionStatusRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_kacho_cloud_iori_v1_iori_service_proto_msgTypes[21]
+	mi := &file_kacho_cloud_iori_v1_iori_service_proto_msgTypes[22]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1208,7 +1260,7 @@ func (x *GetRevisionStatusRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetRevisionStatusRequest.ProtoReflect.Descriptor instead.
 func (*GetRevisionStatusRequest) Descriptor() ([]byte, []int) {
-	return file_kacho_cloud_iori_v1_iori_service_proto_rawDescGZIP(), []int{21}
+	return file_kacho_cloud_iori_v1_iori_service_proto_rawDescGZIP(), []int{22}
 }
 
 func (x *GetRevisionStatusRequest) GetEnvironmentId() string {
@@ -1236,7 +1288,7 @@ type ListAuditEventsRequest struct {
 
 func (x *ListAuditEventsRequest) Reset() {
 	*x = ListAuditEventsRequest{}
-	mi := &file_kacho_cloud_iori_v1_iori_service_proto_msgTypes[22]
+	mi := &file_kacho_cloud_iori_v1_iori_service_proto_msgTypes[23]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1248,7 +1300,7 @@ func (x *ListAuditEventsRequest) String() string {
 func (*ListAuditEventsRequest) ProtoMessage() {}
 
 func (x *ListAuditEventsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_kacho_cloud_iori_v1_iori_service_proto_msgTypes[22]
+	mi := &file_kacho_cloud_iori_v1_iori_service_proto_msgTypes[23]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1261,7 +1313,7 @@ func (x *ListAuditEventsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListAuditEventsRequest.ProtoReflect.Descriptor instead.
 func (*ListAuditEventsRequest) Descriptor() ([]byte, []int) {
-	return file_kacho_cloud_iori_v1_iori_service_proto_rawDescGZIP(), []int{22}
+	return file_kacho_cloud_iori_v1_iori_service_proto_rawDescGZIP(), []int{23}
 }
 
 func (x *ListAuditEventsRequest) GetEnvironmentId() string {
@@ -1294,7 +1346,7 @@ type GetControllerAssignmentRequest struct {
 
 func (x *GetControllerAssignmentRequest) Reset() {
 	*x = GetControllerAssignmentRequest{}
-	mi := &file_kacho_cloud_iori_v1_iori_service_proto_msgTypes[23]
+	mi := &file_kacho_cloud_iori_v1_iori_service_proto_msgTypes[24]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1306,7 +1358,7 @@ func (x *GetControllerAssignmentRequest) String() string {
 func (*GetControllerAssignmentRequest) ProtoMessage() {}
 
 func (x *GetControllerAssignmentRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_kacho_cloud_iori_v1_iori_service_proto_msgTypes[23]
+	mi := &file_kacho_cloud_iori_v1_iori_service_proto_msgTypes[24]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1319,7 +1371,7 @@ func (x *GetControllerAssignmentRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetControllerAssignmentRequest.ProtoReflect.Descriptor instead.
 func (*GetControllerAssignmentRequest) Descriptor() ([]byte, []int) {
-	return file_kacho_cloud_iori_v1_iori_service_proto_rawDescGZIP(), []int{23}
+	return file_kacho_cloud_iori_v1_iori_service_proto_rawDescGZIP(), []int{24}
 }
 
 func (x *GetControllerAssignmentRequest) GetEnvironmentId() string {
@@ -1339,7 +1391,7 @@ type AssignControllerRequest struct {
 
 func (x *AssignControllerRequest) Reset() {
 	*x = AssignControllerRequest{}
-	mi := &file_kacho_cloud_iori_v1_iori_service_proto_msgTypes[24]
+	mi := &file_kacho_cloud_iori_v1_iori_service_proto_msgTypes[25]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1351,7 +1403,7 @@ func (x *AssignControllerRequest) String() string {
 func (*AssignControllerRequest) ProtoMessage() {}
 
 func (x *AssignControllerRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_kacho_cloud_iori_v1_iori_service_proto_msgTypes[24]
+	mi := &file_kacho_cloud_iori_v1_iori_service_proto_msgTypes[25]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1364,7 +1416,7 @@ func (x *AssignControllerRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AssignControllerRequest.ProtoReflect.Descriptor instead.
 func (*AssignControllerRequest) Descriptor() ([]byte, []int) {
-	return file_kacho_cloud_iori_v1_iori_service_proto_rawDescGZIP(), []int{24}
+	return file_kacho_cloud_iori_v1_iori_service_proto_rawDescGZIP(), []int{25}
 }
 
 func (x *AssignControllerRequest) GetEnvironmentId() string {
@@ -1391,7 +1443,7 @@ type ListAssignedProjectsRequest struct {
 
 func (x *ListAssignedProjectsRequest) Reset() {
 	*x = ListAssignedProjectsRequest{}
-	mi := &file_kacho_cloud_iori_v1_iori_service_proto_msgTypes[25]
+	mi := &file_kacho_cloud_iori_v1_iori_service_proto_msgTypes[26]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1403,7 +1455,7 @@ func (x *ListAssignedProjectsRequest) String() string {
 func (*ListAssignedProjectsRequest) ProtoMessage() {}
 
 func (x *ListAssignedProjectsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_kacho_cloud_iori_v1_iori_service_proto_msgTypes[25]
+	mi := &file_kacho_cloud_iori_v1_iori_service_proto_msgTypes[26]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1416,7 +1468,7 @@ func (x *ListAssignedProjectsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListAssignedProjectsRequest.ProtoReflect.Descriptor instead.
 func (*ListAssignedProjectsRequest) Descriptor() ([]byte, []int) {
-	return file_kacho_cloud_iori_v1_iori_service_proto_rawDescGZIP(), []int{25}
+	return file_kacho_cloud_iori_v1_iori_service_proto_rawDescGZIP(), []int{26}
 }
 
 func (x *ListAssignedProjectsRequest) GetPageSize() int32 {
@@ -1444,7 +1496,7 @@ type ListTargetsRequest struct {
 
 func (x *ListTargetsRequest) Reset() {
 	*x = ListTargetsRequest{}
-	mi := &file_kacho_cloud_iori_v1_iori_service_proto_msgTypes[26]
+	mi := &file_kacho_cloud_iori_v1_iori_service_proto_msgTypes[27]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1456,7 +1508,7 @@ func (x *ListTargetsRequest) String() string {
 func (*ListTargetsRequest) ProtoMessage() {}
 
 func (x *ListTargetsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_kacho_cloud_iori_v1_iori_service_proto_msgTypes[26]
+	mi := &file_kacho_cloud_iori_v1_iori_service_proto_msgTypes[27]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1469,7 +1521,7 @@ func (x *ListTargetsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListTargetsRequest.ProtoReflect.Descriptor instead.
 func (*ListTargetsRequest) Descriptor() ([]byte, []int) {
-	return file_kacho_cloud_iori_v1_iori_service_proto_rawDescGZIP(), []int{26}
+	return file_kacho_cloud_iori_v1_iori_service_proto_rawDescGZIP(), []int{27}
 }
 
 func (x *ListTargetsRequest) GetProjectId() string {
@@ -1502,7 +1554,7 @@ type GetTargetRequest struct {
 
 func (x *GetTargetRequest) Reset() {
 	*x = GetTargetRequest{}
-	mi := &file_kacho_cloud_iori_v1_iori_service_proto_msgTypes[27]
+	mi := &file_kacho_cloud_iori_v1_iori_service_proto_msgTypes[28]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1514,7 +1566,7 @@ func (x *GetTargetRequest) String() string {
 func (*GetTargetRequest) ProtoMessage() {}
 
 func (x *GetTargetRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_kacho_cloud_iori_v1_iori_service_proto_msgTypes[27]
+	mi := &file_kacho_cloud_iori_v1_iori_service_proto_msgTypes[28]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1527,7 +1579,7 @@ func (x *GetTargetRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetTargetRequest.ProtoReflect.Descriptor instead.
 func (*GetTargetRequest) Descriptor() ([]byte, []int) {
-	return file_kacho_cloud_iori_v1_iori_service_proto_rawDescGZIP(), []int{27}
+	return file_kacho_cloud_iori_v1_iori_service_proto_rawDescGZIP(), []int{28}
 }
 
 func (x *GetTargetRequest) GetEnvironmentId() string {
@@ -1547,7 +1599,7 @@ type ReportAssignmentBarrierRequest struct {
 
 func (x *ReportAssignmentBarrierRequest) Reset() {
 	*x = ReportAssignmentBarrierRequest{}
-	mi := &file_kacho_cloud_iori_v1_iori_service_proto_msgTypes[28]
+	mi := &file_kacho_cloud_iori_v1_iori_service_proto_msgTypes[29]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1559,7 +1611,7 @@ func (x *ReportAssignmentBarrierRequest) String() string {
 func (*ReportAssignmentBarrierRequest) ProtoMessage() {}
 
 func (x *ReportAssignmentBarrierRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_kacho_cloud_iori_v1_iori_service_proto_msgTypes[28]
+	mi := &file_kacho_cloud_iori_v1_iori_service_proto_msgTypes[29]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1572,7 +1624,7 @@ func (x *ReportAssignmentBarrierRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReportAssignmentBarrierRequest.ProtoReflect.Descriptor instead.
 func (*ReportAssignmentBarrierRequest) Descriptor() ([]byte, []int) {
-	return file_kacho_cloud_iori_v1_iori_service_proto_rawDescGZIP(), []int{28}
+	return file_kacho_cloud_iori_v1_iori_service_proto_rawDescGZIP(), []int{29}
 }
 
 func (x *ReportAssignmentBarrierRequest) GetEnvironmentId() string {
@@ -1599,7 +1651,7 @@ type ReportStatusRequest struct {
 
 func (x *ReportStatusRequest) Reset() {
 	*x = ReportStatusRequest{}
-	mi := &file_kacho_cloud_iori_v1_iori_service_proto_msgTypes[29]
+	mi := &file_kacho_cloud_iori_v1_iori_service_proto_msgTypes[30]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1611,7 +1663,7 @@ func (x *ReportStatusRequest) String() string {
 func (*ReportStatusRequest) ProtoMessage() {}
 
 func (x *ReportStatusRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_kacho_cloud_iori_v1_iori_service_proto_msgTypes[29]
+	mi := &file_kacho_cloud_iori_v1_iori_service_proto_msgTypes[30]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1624,7 +1676,7 @@ func (x *ReportStatusRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReportStatusRequest.ProtoReflect.Descriptor instead.
 func (*ReportStatusRequest) Descriptor() ([]byte, []int) {
-	return file_kacho_cloud_iori_v1_iori_service_proto_rawDescGZIP(), []int{29}
+	return file_kacho_cloud_iori_v1_iori_service_proto_rawDescGZIP(), []int{30}
 }
 
 func (x *ReportStatusRequest) GetEnvironmentId() string {
@@ -1705,7 +1757,10 @@ const file_kacho_cloud_iori_v1_iori_service_proto_rawDesc = "" +
 	"\x1bcurrent_workload_enrollment\x18\x03 \x01(\bR\x19currentWorkloadEnrollment\"\x93\x01\n" +
 	"%ConfirmApplicationRegistrationRequest\x12%\n" +
 	"\x0eapplication_id\x18\x01 \x01(\tR\rapplicationId\x12C\n" +
-	"\x05input\x18\x02 \x01(\v2-.kacho.cloud.iori.v1.ConfirmRegistrationInputR\x05input\"\x8e\x01\n" +
+	"\x05input\x18\x02 \x01(\v2-.kacho.cloud.iori.v1.ConfirmRegistrationInputR\x05input\"\x84\x01\n" +
+	"\x1aRecoverRegistrationRequest\x12!\n" +
+	"\foperation_id\x18\x01 \x01(\tR\voperationId\x12C\n" +
+	"\x05input\x18\x02 \x01(\v2-.kacho.cloud.iori.v1.RecoverRegistrationInputR\x05input\"\x8e\x01\n" +
 	"\x1dEnrollWorkloadIdentityRequest\x12%\n" +
 	"\x0eapplication_id\x18\x01 \x01(\tR\rapplicationId\x12F\n" +
 	"\x05input\x18\x02 \x01(\v20.kacho.cloud.iori.v1.EnrollWorkloadIdentityInputR\x05input\"\xcb\x01\n" +
@@ -1781,7 +1836,8 @@ const file_kacho_cloud_iori_v1_iori_service_proto_rawDesc = "" +
 	"\abarrier\x18\x02 \x01(\v2#.kacho.cloud.iori.v1.BarrierRequestR\abarrier\"w\n" +
 	"\x13ReportStatusRequest\x12%\n" +
 	"\x0eenvironment_id\x18\x01 \x01(\tR\renvironmentId\x129\n" +
-	"\x06report\x18\x02 \x01(\v2!.kacho.cloud.iori.v1.StatusReportR\x06report2\xfe\b\n" +
+	"\x06report\x18\x02 \x01(\v2!.kacho.cloud.iori.v1.StatusReportR\x06report2\xed\n" +
+	"\n" +
 	"\x12ApplicationService\x12\xc4\x01\n" +
 	"\x04List\x12,.kacho.cloud.iori.v1.ListApplicationsRequest\x1a-.kacho.cloud.iori.v1.ListApplicationsResponse\"_\x8a\xb5\x18\x16iori.applications.list\x92\xb5\x18\x06viewer\x9a\xb5\x18\x15\n" +
 	"\aproject\x12\n" +
@@ -1790,7 +1846,8 @@ const file_kacho_cloud_iori_v1_iori_service_proto_rawDesc = "" +
 	"\aproject\x12\n" +
 	"project_id\xa2\xb5\x18\x011\xb2\xd2*\x1f\x12\x1dApplicationReservationReceipt\x82\xd3\xe4\x93\x02\x1a:\x01*\"\x15/iori/v1/applications\x12\xa5\x01\n" +
 	"\x03Get\x12*.kacho.cloud.iori.v1.GetApplicationRequest\x1a .kacho.cloud.iori.v1.Application\"P\x8a\xb5\x18\x15iori.applications.get\xa2\xb5\x18\x011\xb0\xb5\x18\x01\x82\xd3\xe4\x93\x02(\x12&/iori/v1/applications/{application_id}\x12\x86\x02\n" +
-	"\x13ConfirmRegistration\x12:.kacho.cloud.iori.v1.ConfirmApplicationRegistrationRequest\x1a\x1c.corelib.operation.Operation\"\x94\x01\x8a\xb5\x18%iori.applications.confirmRegistration\xa2\xb5\x18\x011\xb0\xb5\x18\x01\xb2\xd2*\x15\x12\x13RegistrationReceipt\x82\xd3\xe4\x93\x02C:\x05input\":/iori/v1/applications/{application_id}:confirmRegistration\x12\x8d\x02\n" +
+	"\x13ConfirmRegistration\x12:.kacho.cloud.iori.v1.ConfirmApplicationRegistrationRequest\x1a\x1c.corelib.operation.Operation\"\x94\x01\x8a\xb5\x18%iori.applications.confirmRegistration\xa2\xb5\x18\x011\xb0\xb5\x18\x01\xb2\xd2*\x15\x12\x13RegistrationReceipt\x82\xd3\xe4\x93\x02C:\x05input\":/iori/v1/applications/{application_id}:confirmRegistration\x12\xec\x01\n" +
+	"\x13RecoverRegistration\x12/.kacho.cloud.iori.v1.RecoverRegistrationRequest\x1a).kacho.cloud.iori.v1.RegistrationRecovery\"y\x8a\xb5\x18%iori.applications.recoverRegistration\xa2\xb5\x18\x011\xb0\xb5\x18\x01\x82\xd3\xe4\x93\x02A:\x05input\"8/iori/v1/reservations/{operation_id}:recoverRegistration\x12\x8d\x02\n" +
 	"\x16EnrollWorkloadIdentity\x122.kacho.cloud.iori.v1.EnrollWorkloadIdentityRequest\x1a\x1c.corelib.operation.Operation\"\xa0\x01\x8a\xb5\x18(iori.applications.enrollWorkloadIdentity\xa2\xb5\x18\x011\xb0\xb5\x18\x01\xb2\xd2*\x1b\x12\x19WorkloadEnrollmentReceipt\x82\xd3\xe4\x93\x02F:\x05input\"=/iori/v1/applications/{application_id}:enrollWorkloadIdentity2\xaa\x14\n" +
 	"\x12EnvironmentService\x12\xa5\x01\n" +
 	"\x04List\x12,.kacho.cloud.iori.v1.ListEnvironmentsRequest\x1a-.kacho.cloud.iori.v1.ListEnvironmentsResponse\"@\x8a\xb5\x18\x16iori.environments.list\xa2\xb5\x18\x011\xb0\xb5\x18\x01\x82\xd3\xe4\x93\x02\x17\x12\x15/iori/v1/environments\x12\xbf\x01\n" +
@@ -1842,7 +1899,7 @@ func file_kacho_cloud_iori_v1_iori_service_proto_rawDescGZIP() []byte {
 	return file_kacho_cloud_iori_v1_iori_service_proto_rawDescData
 }
 
-var file_kacho_cloud_iori_v1_iori_service_proto_msgTypes = make([]protoimpl.MessageInfo, 31)
+var file_kacho_cloud_iori_v1_iori_service_proto_msgTypes = make([]protoimpl.MessageInfo, 32)
 var file_kacho_cloud_iori_v1_iori_service_proto_goTypes = []any{
 	(*ListVaultItemsRequest)(nil),                 // 0: kacho.cloud.iori.v1.ListVaultItemsRequest
 	(*CreateVaultItemRequest)(nil),                // 1: kacho.cloud.iori.v1.CreateVaultItemRequest
@@ -1857,145 +1914,151 @@ var file_kacho_cloud_iori_v1_iori_service_proto_goTypes = []any{
 	(*ListApplicationsRequest)(nil),               // 10: kacho.cloud.iori.v1.ListApplicationsRequest
 	(*GetApplicationRequest)(nil),                 // 11: kacho.cloud.iori.v1.GetApplicationRequest
 	(*ConfirmApplicationRegistrationRequest)(nil), // 12: kacho.cloud.iori.v1.ConfirmApplicationRegistrationRequest
-	(*EnrollWorkloadIdentityRequest)(nil),         // 13: kacho.cloud.iori.v1.EnrollWorkloadIdentityRequest
-	(*ListEnvironmentsRequest)(nil),               // 14: kacho.cloud.iori.v1.ListEnvironmentsRequest
-	(*GetEnvironmentRequest)(nil),                 // 15: kacho.cloud.iori.v1.GetEnvironmentRequest
-	(*ConfirmEnvironmentRegistrationRequest)(nil), // 16: kacho.cloud.iori.v1.ConfirmEnvironmentRegistrationRequest
-	(*ValidateSpecRequest)(nil),                   // 17: kacho.cloud.iori.v1.ValidateSpecRequest
-	(*ReplaceSpecRequest)(nil),                    // 18: kacho.cloud.iori.v1.ReplaceSpecRequest
-	(*ListSpecRevisionsRequest)(nil),              // 19: kacho.cloud.iori.v1.ListSpecRevisionsRequest
-	(*GetSpecRevisionRequest)(nil),                // 20: kacho.cloud.iori.v1.GetSpecRevisionRequest
-	(*GetRevisionStatusRequest)(nil),              // 21: kacho.cloud.iori.v1.GetRevisionStatusRequest
-	(*ListAuditEventsRequest)(nil),                // 22: kacho.cloud.iori.v1.ListAuditEventsRequest
-	(*GetControllerAssignmentRequest)(nil),        // 23: kacho.cloud.iori.v1.GetControllerAssignmentRequest
-	(*AssignControllerRequest)(nil),               // 24: kacho.cloud.iori.v1.AssignControllerRequest
-	(*ListAssignedProjectsRequest)(nil),           // 25: kacho.cloud.iori.v1.ListAssignedProjectsRequest
-	(*ListTargetsRequest)(nil),                    // 26: kacho.cloud.iori.v1.ListTargetsRequest
-	(*GetTargetRequest)(nil),                      // 27: kacho.cloud.iori.v1.GetTargetRequest
-	(*ReportAssignmentBarrierRequest)(nil),        // 28: kacho.cloud.iori.v1.ReportAssignmentBarrierRequest
-	(*ReportStatusRequest)(nil),                   // 29: kacho.cloud.iori.v1.ReportStatusRequest
-	nil,                                           // 30: kacho.cloud.iori.v1.CreateVaultItemRequest.ValuesEntry
-	(*ConfirmVaultRegistrationInput)(nil),         // 31: kacho.cloud.iori.v1.ConfirmVaultRegistrationInput
-	(*ReadSecretValueInput)(nil),                  // 32: kacho.cloud.iori.v1.ReadSecretValueInput
-	(*UpdateVaultItemInput)(nil),                  // 33: kacho.cloud.iori.v1.UpdateVaultItemInput
-	(*ConfirmRegistrationInput)(nil),              // 34: kacho.cloud.iori.v1.ConfirmRegistrationInput
-	(*EnrollWorkloadIdentityInput)(nil),           // 35: kacho.cloud.iori.v1.EnrollWorkloadIdentityInput
-	(*ApplicationSpec)(nil),                       // 36: kacho.cloud.iori.v1.ApplicationSpec
-	(*ReplaceSpecInput)(nil),                      // 37: kacho.cloud.iori.v1.ReplaceSpecInput
-	(*AssignmentInput)(nil),                       // 38: kacho.cloud.iori.v1.AssignmentInput
-	(*BarrierRequest)(nil),                        // 39: kacho.cloud.iori.v1.BarrierRequest
-	(*StatusReport)(nil),                          // 40: kacho.cloud.iori.v1.StatusReport
-	(*CreateApplicationRequest)(nil),              // 41: kacho.cloud.iori.v1.CreateApplicationRequest
-	(*CreateEnvironmentRequest)(nil),              // 42: kacho.cloud.iori.v1.CreateEnvironmentRequest
-	(*ListApplicationsResponse)(nil),              // 43: kacho.cloud.iori.v1.ListApplicationsResponse
-	(*operation.Operation)(nil),                   // 44: corelib.operation.Operation
-	(*Application)(nil),                           // 45: kacho.cloud.iori.v1.Application
-	(*ListEnvironmentsResponse)(nil),              // 46: kacho.cloud.iori.v1.ListEnvironmentsResponse
-	(*EnvironmentView)(nil),                       // 47: kacho.cloud.iori.v1.EnvironmentView
-	(*ValidateSpecReply)(nil),                     // 48: kacho.cloud.iori.v1.ValidateSpecReply
-	(*ListSpecRevisionsResponse)(nil),             // 49: kacho.cloud.iori.v1.ListSpecRevisionsResponse
-	(*SpecSnapshot)(nil),                          // 50: kacho.cloud.iori.v1.SpecSnapshot
-	(*RevisionStatus)(nil),                        // 51: kacho.cloud.iori.v1.RevisionStatus
-	(*ListAuditEventsResponse)(nil),               // 52: kacho.cloud.iori.v1.ListAuditEventsResponse
-	(*AssignmentView)(nil),                        // 53: kacho.cloud.iori.v1.AssignmentView
-	(*ListAssignedProjectsResponse)(nil),          // 54: kacho.cloud.iori.v1.ListAssignedProjectsResponse
-	(*ListTargetsResponse)(nil),                   // 55: kacho.cloud.iori.v1.ListTargetsResponse
-	(*ControllerTarget)(nil),                      // 56: kacho.cloud.iori.v1.ControllerTarget
-	(*ListSecretsResponse)(nil),                   // 57: kacho.cloud.iori.v1.ListSecretsResponse
-	(*VaultItemMetadata)(nil),                     // 58: kacho.cloud.iori.v1.VaultItemMetadata
-	(*ReadSecretValueResponse)(nil),               // 59: kacho.cloud.iori.v1.ReadSecretValueResponse
-	(*ListConfigsResponse)(nil),                   // 60: kacho.cloud.iori.v1.ListConfigsResponse
-	(*GetConfigResponse)(nil),                     // 61: kacho.cloud.iori.v1.GetConfigResponse
+	(*RecoverRegistrationRequest)(nil),            // 13: kacho.cloud.iori.v1.RecoverRegistrationRequest
+	(*EnrollWorkloadIdentityRequest)(nil),         // 14: kacho.cloud.iori.v1.EnrollWorkloadIdentityRequest
+	(*ListEnvironmentsRequest)(nil),               // 15: kacho.cloud.iori.v1.ListEnvironmentsRequest
+	(*GetEnvironmentRequest)(nil),                 // 16: kacho.cloud.iori.v1.GetEnvironmentRequest
+	(*ConfirmEnvironmentRegistrationRequest)(nil), // 17: kacho.cloud.iori.v1.ConfirmEnvironmentRegistrationRequest
+	(*ValidateSpecRequest)(nil),                   // 18: kacho.cloud.iori.v1.ValidateSpecRequest
+	(*ReplaceSpecRequest)(nil),                    // 19: kacho.cloud.iori.v1.ReplaceSpecRequest
+	(*ListSpecRevisionsRequest)(nil),              // 20: kacho.cloud.iori.v1.ListSpecRevisionsRequest
+	(*GetSpecRevisionRequest)(nil),                // 21: kacho.cloud.iori.v1.GetSpecRevisionRequest
+	(*GetRevisionStatusRequest)(nil),              // 22: kacho.cloud.iori.v1.GetRevisionStatusRequest
+	(*ListAuditEventsRequest)(nil),                // 23: kacho.cloud.iori.v1.ListAuditEventsRequest
+	(*GetControllerAssignmentRequest)(nil),        // 24: kacho.cloud.iori.v1.GetControllerAssignmentRequest
+	(*AssignControllerRequest)(nil),               // 25: kacho.cloud.iori.v1.AssignControllerRequest
+	(*ListAssignedProjectsRequest)(nil),           // 26: kacho.cloud.iori.v1.ListAssignedProjectsRequest
+	(*ListTargetsRequest)(nil),                    // 27: kacho.cloud.iori.v1.ListTargetsRequest
+	(*GetTargetRequest)(nil),                      // 28: kacho.cloud.iori.v1.GetTargetRequest
+	(*ReportAssignmentBarrierRequest)(nil),        // 29: kacho.cloud.iori.v1.ReportAssignmentBarrierRequest
+	(*ReportStatusRequest)(nil),                   // 30: kacho.cloud.iori.v1.ReportStatusRequest
+	nil,                                           // 31: kacho.cloud.iori.v1.CreateVaultItemRequest.ValuesEntry
+	(*ConfirmVaultRegistrationInput)(nil),         // 32: kacho.cloud.iori.v1.ConfirmVaultRegistrationInput
+	(*ReadSecretValueInput)(nil),                  // 33: kacho.cloud.iori.v1.ReadSecretValueInput
+	(*UpdateVaultItemInput)(nil),                  // 34: kacho.cloud.iori.v1.UpdateVaultItemInput
+	(*ConfirmRegistrationInput)(nil),              // 35: kacho.cloud.iori.v1.ConfirmRegistrationInput
+	(*RecoverRegistrationInput)(nil),              // 36: kacho.cloud.iori.v1.RecoverRegistrationInput
+	(*EnrollWorkloadIdentityInput)(nil),           // 37: kacho.cloud.iori.v1.EnrollWorkloadIdentityInput
+	(*ApplicationSpec)(nil),                       // 38: kacho.cloud.iori.v1.ApplicationSpec
+	(*ReplaceSpecInput)(nil),                      // 39: kacho.cloud.iori.v1.ReplaceSpecInput
+	(*AssignmentInput)(nil),                       // 40: kacho.cloud.iori.v1.AssignmentInput
+	(*BarrierRequest)(nil),                        // 41: kacho.cloud.iori.v1.BarrierRequest
+	(*StatusReport)(nil),                          // 42: kacho.cloud.iori.v1.StatusReport
+	(*CreateApplicationRequest)(nil),              // 43: kacho.cloud.iori.v1.CreateApplicationRequest
+	(*CreateEnvironmentRequest)(nil),              // 44: kacho.cloud.iori.v1.CreateEnvironmentRequest
+	(*ListApplicationsResponse)(nil),              // 45: kacho.cloud.iori.v1.ListApplicationsResponse
+	(*operation.Operation)(nil),                   // 46: corelib.operation.Operation
+	(*Application)(nil),                           // 47: kacho.cloud.iori.v1.Application
+	(*RegistrationRecovery)(nil),                  // 48: kacho.cloud.iori.v1.RegistrationRecovery
+	(*ListEnvironmentsResponse)(nil),              // 49: kacho.cloud.iori.v1.ListEnvironmentsResponse
+	(*EnvironmentView)(nil),                       // 50: kacho.cloud.iori.v1.EnvironmentView
+	(*ValidateSpecReply)(nil),                     // 51: kacho.cloud.iori.v1.ValidateSpecReply
+	(*ListSpecRevisionsResponse)(nil),             // 52: kacho.cloud.iori.v1.ListSpecRevisionsResponse
+	(*SpecSnapshot)(nil),                          // 53: kacho.cloud.iori.v1.SpecSnapshot
+	(*RevisionStatus)(nil),                        // 54: kacho.cloud.iori.v1.RevisionStatus
+	(*ListAuditEventsResponse)(nil),               // 55: kacho.cloud.iori.v1.ListAuditEventsResponse
+	(*AssignmentView)(nil),                        // 56: kacho.cloud.iori.v1.AssignmentView
+	(*ListAssignedProjectsResponse)(nil),          // 57: kacho.cloud.iori.v1.ListAssignedProjectsResponse
+	(*ListTargetsResponse)(nil),                   // 58: kacho.cloud.iori.v1.ListTargetsResponse
+	(*ControllerTarget)(nil),                      // 59: kacho.cloud.iori.v1.ControllerTarget
+	(*ListSecretsResponse)(nil),                   // 60: kacho.cloud.iori.v1.ListSecretsResponse
+	(*VaultItemMetadata)(nil),                     // 61: kacho.cloud.iori.v1.VaultItemMetadata
+	(*ReadSecretValueResponse)(nil),               // 62: kacho.cloud.iori.v1.ReadSecretValueResponse
+	(*ListConfigsResponse)(nil),                   // 63: kacho.cloud.iori.v1.ListConfigsResponse
+	(*GetConfigResponse)(nil),                     // 64: kacho.cloud.iori.v1.GetConfigResponse
 }
 var file_kacho_cloud_iori_v1_iori_service_proto_depIdxs = []int32{
-	30, // 0: kacho.cloud.iori.v1.CreateVaultItemRequest.values:type_name -> kacho.cloud.iori.v1.CreateVaultItemRequest.ValuesEntry
-	31, // 1: kacho.cloud.iori.v1.ConfirmVaultItemRegistrationRequest.input:type_name -> kacho.cloud.iori.v1.ConfirmVaultRegistrationInput
-	32, // 2: kacho.cloud.iori.v1.ReadSecretValueRequest.input:type_name -> kacho.cloud.iori.v1.ReadSecretValueInput
-	33, // 3: kacho.cloud.iori.v1.UpdateSecretRequest.input:type_name -> kacho.cloud.iori.v1.UpdateVaultItemInput
-	33, // 4: kacho.cloud.iori.v1.UpdateConfigRequest.input:type_name -> kacho.cloud.iori.v1.UpdateVaultItemInput
-	34, // 5: kacho.cloud.iori.v1.ConfirmApplicationRegistrationRequest.input:type_name -> kacho.cloud.iori.v1.ConfirmRegistrationInput
-	35, // 6: kacho.cloud.iori.v1.EnrollWorkloadIdentityRequest.input:type_name -> kacho.cloud.iori.v1.EnrollWorkloadIdentityInput
-	34, // 7: kacho.cloud.iori.v1.ConfirmEnvironmentRegistrationRequest.input:type_name -> kacho.cloud.iori.v1.ConfirmRegistrationInput
-	36, // 8: kacho.cloud.iori.v1.ValidateSpecRequest.spec:type_name -> kacho.cloud.iori.v1.ApplicationSpec
-	37, // 9: kacho.cloud.iori.v1.ReplaceSpecRequest.input:type_name -> kacho.cloud.iori.v1.ReplaceSpecInput
-	38, // 10: kacho.cloud.iori.v1.AssignControllerRequest.input:type_name -> kacho.cloud.iori.v1.AssignmentInput
-	39, // 11: kacho.cloud.iori.v1.ReportAssignmentBarrierRequest.barrier:type_name -> kacho.cloud.iori.v1.BarrierRequest
-	40, // 12: kacho.cloud.iori.v1.ReportStatusRequest.report:type_name -> kacho.cloud.iori.v1.StatusReport
-	10, // 13: kacho.cloud.iori.v1.ApplicationService.List:input_type -> kacho.cloud.iori.v1.ListApplicationsRequest
-	41, // 14: kacho.cloud.iori.v1.ApplicationService.Create:input_type -> kacho.cloud.iori.v1.CreateApplicationRequest
-	11, // 15: kacho.cloud.iori.v1.ApplicationService.Get:input_type -> kacho.cloud.iori.v1.GetApplicationRequest
-	12, // 16: kacho.cloud.iori.v1.ApplicationService.ConfirmRegistration:input_type -> kacho.cloud.iori.v1.ConfirmApplicationRegistrationRequest
-	13, // 17: kacho.cloud.iori.v1.ApplicationService.EnrollWorkloadIdentity:input_type -> kacho.cloud.iori.v1.EnrollWorkloadIdentityRequest
-	14, // 18: kacho.cloud.iori.v1.EnvironmentService.List:input_type -> kacho.cloud.iori.v1.ListEnvironmentsRequest
-	42, // 19: kacho.cloud.iori.v1.EnvironmentService.Create:input_type -> kacho.cloud.iori.v1.CreateEnvironmentRequest
-	15, // 20: kacho.cloud.iori.v1.EnvironmentService.Get:input_type -> kacho.cloud.iori.v1.GetEnvironmentRequest
-	16, // 21: kacho.cloud.iori.v1.EnvironmentService.ConfirmRegistration:input_type -> kacho.cloud.iori.v1.ConfirmEnvironmentRegistrationRequest
-	17, // 22: kacho.cloud.iori.v1.EnvironmentService.ValidateSpec:input_type -> kacho.cloud.iori.v1.ValidateSpecRequest
-	18, // 23: kacho.cloud.iori.v1.EnvironmentService.ReplaceSpec:input_type -> kacho.cloud.iori.v1.ReplaceSpecRequest
-	19, // 24: kacho.cloud.iori.v1.EnvironmentService.ListSpecRevisions:input_type -> kacho.cloud.iori.v1.ListSpecRevisionsRequest
-	20, // 25: kacho.cloud.iori.v1.EnvironmentService.GetSpecRevision:input_type -> kacho.cloud.iori.v1.GetSpecRevisionRequest
-	21, // 26: kacho.cloud.iori.v1.EnvironmentService.GetRevisionStatus:input_type -> kacho.cloud.iori.v1.GetRevisionStatusRequest
-	22, // 27: kacho.cloud.iori.v1.EnvironmentService.ListAuditEvents:input_type -> kacho.cloud.iori.v1.ListAuditEventsRequest
-	23, // 28: kacho.cloud.iori.v1.EnvironmentService.GetControllerAssignment:input_type -> kacho.cloud.iori.v1.GetControllerAssignmentRequest
-	24, // 29: kacho.cloud.iori.v1.EnvironmentService.AssignController:input_type -> kacho.cloud.iori.v1.AssignControllerRequest
-	25, // 30: kacho.cloud.iori.v1.InternalControllerService.ListAssignedProjects:input_type -> kacho.cloud.iori.v1.ListAssignedProjectsRequest
-	26, // 31: kacho.cloud.iori.v1.InternalControllerService.ListTargets:input_type -> kacho.cloud.iori.v1.ListTargetsRequest
-	27, // 32: kacho.cloud.iori.v1.InternalControllerService.GetTarget:input_type -> kacho.cloud.iori.v1.GetTargetRequest
-	28, // 33: kacho.cloud.iori.v1.InternalControllerService.ReportAssignmentBarrier:input_type -> kacho.cloud.iori.v1.ReportAssignmentBarrierRequest
-	29, // 34: kacho.cloud.iori.v1.InternalControllerService.ReportStatus:input_type -> kacho.cloud.iori.v1.ReportStatusRequest
-	0,  // 35: kacho.cloud.iori.v1.SecretService.List:input_type -> kacho.cloud.iori.v1.ListVaultItemsRequest
-	1,  // 36: kacho.cloud.iori.v1.SecretService.Create:input_type -> kacho.cloud.iori.v1.CreateVaultItemRequest
-	2,  // 37: kacho.cloud.iori.v1.SecretService.ConfirmRegistration:input_type -> kacho.cloud.iori.v1.ConfirmVaultItemRegistrationRequest
-	3,  // 38: kacho.cloud.iori.v1.SecretService.Get:input_type -> kacho.cloud.iori.v1.GetSecretRequest
-	6,  // 39: kacho.cloud.iori.v1.SecretService.Update:input_type -> kacho.cloud.iori.v1.UpdateSecretRequest
-	8,  // 40: kacho.cloud.iori.v1.SecretService.Delete:input_type -> kacho.cloud.iori.v1.DeleteSecretRequest
-	4,  // 41: kacho.cloud.iori.v1.SecretService.ReadValue:input_type -> kacho.cloud.iori.v1.ReadSecretValueRequest
-	0,  // 42: kacho.cloud.iori.v1.ConfigService.List:input_type -> kacho.cloud.iori.v1.ListVaultItemsRequest
-	1,  // 43: kacho.cloud.iori.v1.ConfigService.Create:input_type -> kacho.cloud.iori.v1.CreateVaultItemRequest
-	2,  // 44: kacho.cloud.iori.v1.ConfigService.ConfirmRegistration:input_type -> kacho.cloud.iori.v1.ConfirmVaultItemRegistrationRequest
-	5,  // 45: kacho.cloud.iori.v1.ConfigService.Get:input_type -> kacho.cloud.iori.v1.GetConfigRequest
-	7,  // 46: kacho.cloud.iori.v1.ConfigService.Update:input_type -> kacho.cloud.iori.v1.UpdateConfigRequest
-	9,  // 47: kacho.cloud.iori.v1.ConfigService.Delete:input_type -> kacho.cloud.iori.v1.DeleteConfigRequest
-	43, // 48: kacho.cloud.iori.v1.ApplicationService.List:output_type -> kacho.cloud.iori.v1.ListApplicationsResponse
-	44, // 49: kacho.cloud.iori.v1.ApplicationService.Create:output_type -> corelib.operation.Operation
-	45, // 50: kacho.cloud.iori.v1.ApplicationService.Get:output_type -> kacho.cloud.iori.v1.Application
-	44, // 51: kacho.cloud.iori.v1.ApplicationService.ConfirmRegistration:output_type -> corelib.operation.Operation
-	44, // 52: kacho.cloud.iori.v1.ApplicationService.EnrollWorkloadIdentity:output_type -> corelib.operation.Operation
-	46, // 53: kacho.cloud.iori.v1.EnvironmentService.List:output_type -> kacho.cloud.iori.v1.ListEnvironmentsResponse
-	44, // 54: kacho.cloud.iori.v1.EnvironmentService.Create:output_type -> corelib.operation.Operation
-	47, // 55: kacho.cloud.iori.v1.EnvironmentService.Get:output_type -> kacho.cloud.iori.v1.EnvironmentView
-	44, // 56: kacho.cloud.iori.v1.EnvironmentService.ConfirmRegistration:output_type -> corelib.operation.Operation
-	48, // 57: kacho.cloud.iori.v1.EnvironmentService.ValidateSpec:output_type -> kacho.cloud.iori.v1.ValidateSpecReply
-	44, // 58: kacho.cloud.iori.v1.EnvironmentService.ReplaceSpec:output_type -> corelib.operation.Operation
-	49, // 59: kacho.cloud.iori.v1.EnvironmentService.ListSpecRevisions:output_type -> kacho.cloud.iori.v1.ListSpecRevisionsResponse
-	50, // 60: kacho.cloud.iori.v1.EnvironmentService.GetSpecRevision:output_type -> kacho.cloud.iori.v1.SpecSnapshot
-	51, // 61: kacho.cloud.iori.v1.EnvironmentService.GetRevisionStatus:output_type -> kacho.cloud.iori.v1.RevisionStatus
-	52, // 62: kacho.cloud.iori.v1.EnvironmentService.ListAuditEvents:output_type -> kacho.cloud.iori.v1.ListAuditEventsResponse
-	53, // 63: kacho.cloud.iori.v1.EnvironmentService.GetControllerAssignment:output_type -> kacho.cloud.iori.v1.AssignmentView
-	44, // 64: kacho.cloud.iori.v1.EnvironmentService.AssignController:output_type -> corelib.operation.Operation
-	54, // 65: kacho.cloud.iori.v1.InternalControllerService.ListAssignedProjects:output_type -> kacho.cloud.iori.v1.ListAssignedProjectsResponse
-	55, // 66: kacho.cloud.iori.v1.InternalControllerService.ListTargets:output_type -> kacho.cloud.iori.v1.ListTargetsResponse
-	56, // 67: kacho.cloud.iori.v1.InternalControllerService.GetTarget:output_type -> kacho.cloud.iori.v1.ControllerTarget
-	44, // 68: kacho.cloud.iori.v1.InternalControllerService.ReportAssignmentBarrier:output_type -> corelib.operation.Operation
-	44, // 69: kacho.cloud.iori.v1.InternalControllerService.ReportStatus:output_type -> corelib.operation.Operation
-	57, // 70: kacho.cloud.iori.v1.SecretService.List:output_type -> kacho.cloud.iori.v1.ListSecretsResponse
-	44, // 71: kacho.cloud.iori.v1.SecretService.Create:output_type -> corelib.operation.Operation
-	44, // 72: kacho.cloud.iori.v1.SecretService.ConfirmRegistration:output_type -> corelib.operation.Operation
-	58, // 73: kacho.cloud.iori.v1.SecretService.Get:output_type -> kacho.cloud.iori.v1.VaultItemMetadata
-	44, // 74: kacho.cloud.iori.v1.SecretService.Update:output_type -> corelib.operation.Operation
-	44, // 75: kacho.cloud.iori.v1.SecretService.Delete:output_type -> corelib.operation.Operation
-	59, // 76: kacho.cloud.iori.v1.SecretService.ReadValue:output_type -> kacho.cloud.iori.v1.ReadSecretValueResponse
-	60, // 77: kacho.cloud.iori.v1.ConfigService.List:output_type -> kacho.cloud.iori.v1.ListConfigsResponse
-	44, // 78: kacho.cloud.iori.v1.ConfigService.Create:output_type -> corelib.operation.Operation
-	44, // 79: kacho.cloud.iori.v1.ConfigService.ConfirmRegistration:output_type -> corelib.operation.Operation
-	61, // 80: kacho.cloud.iori.v1.ConfigService.Get:output_type -> kacho.cloud.iori.v1.GetConfigResponse
-	44, // 81: kacho.cloud.iori.v1.ConfigService.Update:output_type -> corelib.operation.Operation
-	44, // 82: kacho.cloud.iori.v1.ConfigService.Delete:output_type -> corelib.operation.Operation
-	48, // [48:83] is the sub-list for method output_type
-	13, // [13:48] is the sub-list for method input_type
-	13, // [13:13] is the sub-list for extension type_name
-	13, // [13:13] is the sub-list for extension extendee
-	0,  // [0:13] is the sub-list for field type_name
+	31, // 0: kacho.cloud.iori.v1.CreateVaultItemRequest.values:type_name -> kacho.cloud.iori.v1.CreateVaultItemRequest.ValuesEntry
+	32, // 1: kacho.cloud.iori.v1.ConfirmVaultItemRegistrationRequest.input:type_name -> kacho.cloud.iori.v1.ConfirmVaultRegistrationInput
+	33, // 2: kacho.cloud.iori.v1.ReadSecretValueRequest.input:type_name -> kacho.cloud.iori.v1.ReadSecretValueInput
+	34, // 3: kacho.cloud.iori.v1.UpdateSecretRequest.input:type_name -> kacho.cloud.iori.v1.UpdateVaultItemInput
+	34, // 4: kacho.cloud.iori.v1.UpdateConfigRequest.input:type_name -> kacho.cloud.iori.v1.UpdateVaultItemInput
+	35, // 5: kacho.cloud.iori.v1.ConfirmApplicationRegistrationRequest.input:type_name -> kacho.cloud.iori.v1.ConfirmRegistrationInput
+	36, // 6: kacho.cloud.iori.v1.RecoverRegistrationRequest.input:type_name -> kacho.cloud.iori.v1.RecoverRegistrationInput
+	37, // 7: kacho.cloud.iori.v1.EnrollWorkloadIdentityRequest.input:type_name -> kacho.cloud.iori.v1.EnrollWorkloadIdentityInput
+	35, // 8: kacho.cloud.iori.v1.ConfirmEnvironmentRegistrationRequest.input:type_name -> kacho.cloud.iori.v1.ConfirmRegistrationInput
+	38, // 9: kacho.cloud.iori.v1.ValidateSpecRequest.spec:type_name -> kacho.cloud.iori.v1.ApplicationSpec
+	39, // 10: kacho.cloud.iori.v1.ReplaceSpecRequest.input:type_name -> kacho.cloud.iori.v1.ReplaceSpecInput
+	40, // 11: kacho.cloud.iori.v1.AssignControllerRequest.input:type_name -> kacho.cloud.iori.v1.AssignmentInput
+	41, // 12: kacho.cloud.iori.v1.ReportAssignmentBarrierRequest.barrier:type_name -> kacho.cloud.iori.v1.BarrierRequest
+	42, // 13: kacho.cloud.iori.v1.ReportStatusRequest.report:type_name -> kacho.cloud.iori.v1.StatusReport
+	10, // 14: kacho.cloud.iori.v1.ApplicationService.List:input_type -> kacho.cloud.iori.v1.ListApplicationsRequest
+	43, // 15: kacho.cloud.iori.v1.ApplicationService.Create:input_type -> kacho.cloud.iori.v1.CreateApplicationRequest
+	11, // 16: kacho.cloud.iori.v1.ApplicationService.Get:input_type -> kacho.cloud.iori.v1.GetApplicationRequest
+	12, // 17: kacho.cloud.iori.v1.ApplicationService.ConfirmRegistration:input_type -> kacho.cloud.iori.v1.ConfirmApplicationRegistrationRequest
+	13, // 18: kacho.cloud.iori.v1.ApplicationService.RecoverRegistration:input_type -> kacho.cloud.iori.v1.RecoverRegistrationRequest
+	14, // 19: kacho.cloud.iori.v1.ApplicationService.EnrollWorkloadIdentity:input_type -> kacho.cloud.iori.v1.EnrollWorkloadIdentityRequest
+	15, // 20: kacho.cloud.iori.v1.EnvironmentService.List:input_type -> kacho.cloud.iori.v1.ListEnvironmentsRequest
+	44, // 21: kacho.cloud.iori.v1.EnvironmentService.Create:input_type -> kacho.cloud.iori.v1.CreateEnvironmentRequest
+	16, // 22: kacho.cloud.iori.v1.EnvironmentService.Get:input_type -> kacho.cloud.iori.v1.GetEnvironmentRequest
+	17, // 23: kacho.cloud.iori.v1.EnvironmentService.ConfirmRegistration:input_type -> kacho.cloud.iori.v1.ConfirmEnvironmentRegistrationRequest
+	18, // 24: kacho.cloud.iori.v1.EnvironmentService.ValidateSpec:input_type -> kacho.cloud.iori.v1.ValidateSpecRequest
+	19, // 25: kacho.cloud.iori.v1.EnvironmentService.ReplaceSpec:input_type -> kacho.cloud.iori.v1.ReplaceSpecRequest
+	20, // 26: kacho.cloud.iori.v1.EnvironmentService.ListSpecRevisions:input_type -> kacho.cloud.iori.v1.ListSpecRevisionsRequest
+	21, // 27: kacho.cloud.iori.v1.EnvironmentService.GetSpecRevision:input_type -> kacho.cloud.iori.v1.GetSpecRevisionRequest
+	22, // 28: kacho.cloud.iori.v1.EnvironmentService.GetRevisionStatus:input_type -> kacho.cloud.iori.v1.GetRevisionStatusRequest
+	23, // 29: kacho.cloud.iori.v1.EnvironmentService.ListAuditEvents:input_type -> kacho.cloud.iori.v1.ListAuditEventsRequest
+	24, // 30: kacho.cloud.iori.v1.EnvironmentService.GetControllerAssignment:input_type -> kacho.cloud.iori.v1.GetControllerAssignmentRequest
+	25, // 31: kacho.cloud.iori.v1.EnvironmentService.AssignController:input_type -> kacho.cloud.iori.v1.AssignControllerRequest
+	26, // 32: kacho.cloud.iori.v1.InternalControllerService.ListAssignedProjects:input_type -> kacho.cloud.iori.v1.ListAssignedProjectsRequest
+	27, // 33: kacho.cloud.iori.v1.InternalControllerService.ListTargets:input_type -> kacho.cloud.iori.v1.ListTargetsRequest
+	28, // 34: kacho.cloud.iori.v1.InternalControllerService.GetTarget:input_type -> kacho.cloud.iori.v1.GetTargetRequest
+	29, // 35: kacho.cloud.iori.v1.InternalControllerService.ReportAssignmentBarrier:input_type -> kacho.cloud.iori.v1.ReportAssignmentBarrierRequest
+	30, // 36: kacho.cloud.iori.v1.InternalControllerService.ReportStatus:input_type -> kacho.cloud.iori.v1.ReportStatusRequest
+	0,  // 37: kacho.cloud.iori.v1.SecretService.List:input_type -> kacho.cloud.iori.v1.ListVaultItemsRequest
+	1,  // 38: kacho.cloud.iori.v1.SecretService.Create:input_type -> kacho.cloud.iori.v1.CreateVaultItemRequest
+	2,  // 39: kacho.cloud.iori.v1.SecretService.ConfirmRegistration:input_type -> kacho.cloud.iori.v1.ConfirmVaultItemRegistrationRequest
+	3,  // 40: kacho.cloud.iori.v1.SecretService.Get:input_type -> kacho.cloud.iori.v1.GetSecretRequest
+	6,  // 41: kacho.cloud.iori.v1.SecretService.Update:input_type -> kacho.cloud.iori.v1.UpdateSecretRequest
+	8,  // 42: kacho.cloud.iori.v1.SecretService.Delete:input_type -> kacho.cloud.iori.v1.DeleteSecretRequest
+	4,  // 43: kacho.cloud.iori.v1.SecretService.ReadValue:input_type -> kacho.cloud.iori.v1.ReadSecretValueRequest
+	0,  // 44: kacho.cloud.iori.v1.ConfigService.List:input_type -> kacho.cloud.iori.v1.ListVaultItemsRequest
+	1,  // 45: kacho.cloud.iori.v1.ConfigService.Create:input_type -> kacho.cloud.iori.v1.CreateVaultItemRequest
+	2,  // 46: kacho.cloud.iori.v1.ConfigService.ConfirmRegistration:input_type -> kacho.cloud.iori.v1.ConfirmVaultItemRegistrationRequest
+	5,  // 47: kacho.cloud.iori.v1.ConfigService.Get:input_type -> kacho.cloud.iori.v1.GetConfigRequest
+	7,  // 48: kacho.cloud.iori.v1.ConfigService.Update:input_type -> kacho.cloud.iori.v1.UpdateConfigRequest
+	9,  // 49: kacho.cloud.iori.v1.ConfigService.Delete:input_type -> kacho.cloud.iori.v1.DeleteConfigRequest
+	45, // 50: kacho.cloud.iori.v1.ApplicationService.List:output_type -> kacho.cloud.iori.v1.ListApplicationsResponse
+	46, // 51: kacho.cloud.iori.v1.ApplicationService.Create:output_type -> corelib.operation.Operation
+	47, // 52: kacho.cloud.iori.v1.ApplicationService.Get:output_type -> kacho.cloud.iori.v1.Application
+	46, // 53: kacho.cloud.iori.v1.ApplicationService.ConfirmRegistration:output_type -> corelib.operation.Operation
+	48, // 54: kacho.cloud.iori.v1.ApplicationService.RecoverRegistration:output_type -> kacho.cloud.iori.v1.RegistrationRecovery
+	46, // 55: kacho.cloud.iori.v1.ApplicationService.EnrollWorkloadIdentity:output_type -> corelib.operation.Operation
+	49, // 56: kacho.cloud.iori.v1.EnvironmentService.List:output_type -> kacho.cloud.iori.v1.ListEnvironmentsResponse
+	46, // 57: kacho.cloud.iori.v1.EnvironmentService.Create:output_type -> corelib.operation.Operation
+	50, // 58: kacho.cloud.iori.v1.EnvironmentService.Get:output_type -> kacho.cloud.iori.v1.EnvironmentView
+	46, // 59: kacho.cloud.iori.v1.EnvironmentService.ConfirmRegistration:output_type -> corelib.operation.Operation
+	51, // 60: kacho.cloud.iori.v1.EnvironmentService.ValidateSpec:output_type -> kacho.cloud.iori.v1.ValidateSpecReply
+	46, // 61: kacho.cloud.iori.v1.EnvironmentService.ReplaceSpec:output_type -> corelib.operation.Operation
+	52, // 62: kacho.cloud.iori.v1.EnvironmentService.ListSpecRevisions:output_type -> kacho.cloud.iori.v1.ListSpecRevisionsResponse
+	53, // 63: kacho.cloud.iori.v1.EnvironmentService.GetSpecRevision:output_type -> kacho.cloud.iori.v1.SpecSnapshot
+	54, // 64: kacho.cloud.iori.v1.EnvironmentService.GetRevisionStatus:output_type -> kacho.cloud.iori.v1.RevisionStatus
+	55, // 65: kacho.cloud.iori.v1.EnvironmentService.ListAuditEvents:output_type -> kacho.cloud.iori.v1.ListAuditEventsResponse
+	56, // 66: kacho.cloud.iori.v1.EnvironmentService.GetControllerAssignment:output_type -> kacho.cloud.iori.v1.AssignmentView
+	46, // 67: kacho.cloud.iori.v1.EnvironmentService.AssignController:output_type -> corelib.operation.Operation
+	57, // 68: kacho.cloud.iori.v1.InternalControllerService.ListAssignedProjects:output_type -> kacho.cloud.iori.v1.ListAssignedProjectsResponse
+	58, // 69: kacho.cloud.iori.v1.InternalControllerService.ListTargets:output_type -> kacho.cloud.iori.v1.ListTargetsResponse
+	59, // 70: kacho.cloud.iori.v1.InternalControllerService.GetTarget:output_type -> kacho.cloud.iori.v1.ControllerTarget
+	46, // 71: kacho.cloud.iori.v1.InternalControllerService.ReportAssignmentBarrier:output_type -> corelib.operation.Operation
+	46, // 72: kacho.cloud.iori.v1.InternalControllerService.ReportStatus:output_type -> corelib.operation.Operation
+	60, // 73: kacho.cloud.iori.v1.SecretService.List:output_type -> kacho.cloud.iori.v1.ListSecretsResponse
+	46, // 74: kacho.cloud.iori.v1.SecretService.Create:output_type -> corelib.operation.Operation
+	46, // 75: kacho.cloud.iori.v1.SecretService.ConfirmRegistration:output_type -> corelib.operation.Operation
+	61, // 76: kacho.cloud.iori.v1.SecretService.Get:output_type -> kacho.cloud.iori.v1.VaultItemMetadata
+	46, // 77: kacho.cloud.iori.v1.SecretService.Update:output_type -> corelib.operation.Operation
+	46, // 78: kacho.cloud.iori.v1.SecretService.Delete:output_type -> corelib.operation.Operation
+	62, // 79: kacho.cloud.iori.v1.SecretService.ReadValue:output_type -> kacho.cloud.iori.v1.ReadSecretValueResponse
+	63, // 80: kacho.cloud.iori.v1.ConfigService.List:output_type -> kacho.cloud.iori.v1.ListConfigsResponse
+	46, // 81: kacho.cloud.iori.v1.ConfigService.Create:output_type -> corelib.operation.Operation
+	46, // 82: kacho.cloud.iori.v1.ConfigService.ConfirmRegistration:output_type -> corelib.operation.Operation
+	64, // 83: kacho.cloud.iori.v1.ConfigService.Get:output_type -> kacho.cloud.iori.v1.GetConfigResponse
+	46, // 84: kacho.cloud.iori.v1.ConfigService.Update:output_type -> corelib.operation.Operation
+	46, // 85: kacho.cloud.iori.v1.ConfigService.Delete:output_type -> corelib.operation.Operation
+	50, // [50:86] is the sub-list for method output_type
+	14, // [14:50] is the sub-list for method input_type
+	14, // [14:14] is the sub-list for extension type_name
+	14, // [14:14] is the sub-list for extension extendee
+	0,  // [0:14] is the sub-list for field type_name
 }
 
 func init() { file_kacho_cloud_iori_v1_iori_service_proto_init() }
@@ -2008,19 +2071,19 @@ func file_kacho_cloud_iori_v1_iori_service_proto_init() {
 	file_kacho_cloud_iori_v1_iori_service_proto_msgTypes[1].OneofWrappers = []any{}
 	file_kacho_cloud_iori_v1_iori_service_proto_msgTypes[5].OneofWrappers = []any{}
 	file_kacho_cloud_iori_v1_iori_service_proto_msgTypes[10].OneofWrappers = []any{}
-	file_kacho_cloud_iori_v1_iori_service_proto_msgTypes[14].OneofWrappers = []any{}
-	file_kacho_cloud_iori_v1_iori_service_proto_msgTypes[19].OneofWrappers = []any{}
-	file_kacho_cloud_iori_v1_iori_service_proto_msgTypes[21].OneofWrappers = []any{}
+	file_kacho_cloud_iori_v1_iori_service_proto_msgTypes[15].OneofWrappers = []any{}
+	file_kacho_cloud_iori_v1_iori_service_proto_msgTypes[20].OneofWrappers = []any{}
 	file_kacho_cloud_iori_v1_iori_service_proto_msgTypes[22].OneofWrappers = []any{}
-	file_kacho_cloud_iori_v1_iori_service_proto_msgTypes[25].OneofWrappers = []any{}
+	file_kacho_cloud_iori_v1_iori_service_proto_msgTypes[23].OneofWrappers = []any{}
 	file_kacho_cloud_iori_v1_iori_service_proto_msgTypes[26].OneofWrappers = []any{}
+	file_kacho_cloud_iori_v1_iori_service_proto_msgTypes[27].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_kacho_cloud_iori_v1_iori_service_proto_rawDesc), len(file_kacho_cloud_iori_v1_iori_service_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   31,
+			NumMessages:   32,
 			NumExtensions: 0,
 			NumServices:   5,
 		},

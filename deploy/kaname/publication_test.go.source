@@ -533,6 +533,12 @@ func checkContextualTargets(t *testing.T, policy policyDocument) {
 		},
 		"ApplicationService/ConfirmRegistration":    {{"reservation_initiator", "project", "editor"}},
 		"ApplicationService/EnrollWorkloadIdentity": {{"reservation_initiator", "project", "admin"}},
+		"ApplicationService/RecoverRegistration": {
+			{"additional_environment_reservation", "iori_application", "reserveEnvironment"},
+			{"confirmed_registration", "project", "admin"},
+			{"confirmed_application", "iori_application", "confirmApplicationRegistration"},
+			{"confirmed_environment", "iori_application", "confirmEnvironmentRegistration"},
+		},
 		"EnvironmentService/List": {
 			{"item", "iori_environment", "readEnvironment"},
 			{"item_summary", "iori_environment", "readEnvironmentSummary"},

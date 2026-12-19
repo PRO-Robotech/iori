@@ -97,11 +97,14 @@ message CreateApplicationRequest {
   string project_id = 1;
   optional string name = 2;
   optional string initial_environment_name = 3;
+  // Версионированный отпечаток профиля исходной CLI-регистрации.
+  optional string recovery_profile = 4;
 }
 
 message CreateEnvironmentRequest {
   string application_id = 1;
   optional string name = 2;
+  optional string recovery_profile = 3;
 }
 
 // Клиент передаёт либо подписанное свидетельство, либо точную версию своей регистрации в Kaname.
@@ -133,11 +136,34 @@ message ApplicationReservationReceipt {
   google.protobuf.Timestamp committed_at = 1;
   ApplicationAddress application = 2;
   EnvironmentAddress initial_environment = 3;
+  optional string recovery_profile = 4;
 }
 
 message EnvironmentReservationReceipt {
   google.protobuf.Timestamp committed_at = 1;
   EnvironmentAddress environment = 2;
+  optional string recovery_profile = 3;
+}
+
+// Читает точную исходную резервацию и подтверждённые этапы регистрации.
+// ClaimWorkload разрешён для первой привязки подтверждённого Application.
+message RecoverRegistrationInput {
+  string recovery_profile = 1;
+  bool claim_workload = 2;
+  optional string cluster_id = 3;
+  optional string workload_audience = 4;
+}
+
+message RegistrationRecoveryStage {
+  string operation_id = 1;
+  google.protobuf.Timestamp kaname_source_version = 2;
+}
+
+message RegistrationRecovery {
+  EnvironmentAddress address = 1;
+  RegistrationRecoveryStage application = 2;
+  RegistrationRecoveryStage environment = 3;
+  bool workload_claimed = 4;
 }
 
 message RegistrationReceipt {

@@ -124,7 +124,7 @@ func (w *workloadIdentityRegistration) register(ctx context.Context, journal *cl
 		// Only the original operation's authenticated GET can prove that
 		// Kaname rolled back issuance. The journal also bounds replacement
 		// to one accepted operation across crashes and explicit resumes.
-		if progress.AbortedKeyOperationID != "" || rollback != nil ||
+		if record.Recovered || progress.AbortedKeyOperationID != "" || rollback != nil ||
 			!errors.As(err, &rollback) || !rollback.Confirms(ticket) {
 			return meta, err
 		}

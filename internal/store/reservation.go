@@ -29,7 +29,7 @@ type ReservationRequest struct {
 	Address                                                       Address
 	ApplicationName, EnvironmentName                              string
 	SubjectID, SubjectKind, ClientID, Key, OperationID, RequestID string
-	OwnerAccountID                                                string
+	OwnerAccountID, RecoveryProfile                               string
 	// RequestHash covers the original intent, before server-assigned IDs and names.
 	RequestHash []byte
 	RuleVersion int64
@@ -57,11 +57,12 @@ func (s *Store) reserve(ctx context.Context, request ReservationRequest, rpc str
 			return false, err
 		}
 		if existing != nil {
-			if existing.OwnerAccountID != request.OwnerAccountID {
+			if existing.OwnerAccountID != request.OwnerAccountID ||
+				(existing.RecoveryProfile != "" && existing.ClientID != request.ClientID) {
 				return false, ErrNotFound
 			}
 			if existing.SubjectKind != request.SubjectKind || existing.RuleVersion != request.RuleVersion ||
-				!bytes.Equal(existing.RequestHash, request.RequestHash) {
+				existing.RecoveryProfile != request.RecoveryProfile || !bytes.Equal(existing.RequestHash, request.RequestHash) {
 				return false, ErrIdempotencyConflict
 			}
 			receipt = existing
@@ -84,7 +85,7 @@ func (s *Store) reserve(ctx context.Context, request ReservationRequest, rpc str
 			ID: request.OperationID, Key: request.Key, SubjectID: request.SubjectID, SubjectKind: request.SubjectKind,
 			ClientID: request.ClientID, RPC: rpc, Result: ResultReserved, Address: request.Address,
 			RequestHash: request.RequestHash, RuleVersion: request.RuleVersion, CommittedAt: committedAt,
-			OwnerAccountID: request.OwnerAccountID,
+			OwnerAccountID: request.OwnerAccountID, RecoveryProfile: request.RecoveryProfile,
 		}
 		if err := writeReceipt(ctx, tx, *receipt, request.RequestID, nil); err != nil {
 			return false, err
@@ -117,16 +118,16 @@ func lockReservationParent(ctx context.Context, tx pgx.Tx, address Address, rpc 
 }
 
 func findReservationReceipt(ctx context.Context, tx pgx.Tx, request ReservationRequest, rpc string) (*Receipt, error) {
-	const lookup = `SELECT ` + receiptColumns + ` FROM iori.operation_receipts
+	lookup := `SELECT ` + receiptProjection(rpc) + ` FROM iori.operation_receipts
 		WHERE (account_id, project_id, subject_id, idempotency_key) = ($1, $2, $3, $4)`
 	address := request.Address
 	if rpc == CreateApplicationRPC {
-		const query = lookup + ` AND rpc = '` + CreateApplicationRPC + `'`
-		return scanReceipt(tx.QueryRow(ctx, query, address.AccountID, address.ProjectID, request.SubjectID, request.Key))
+		query := lookup + ` AND rpc = '` + CreateApplicationRPC + `'`
+		return scanReceiptForRPC(tx.QueryRow(ctx, query, address.AccountID, address.ProjectID, request.SubjectID, request.Key), rpc)
 	}
-	const query = lookup + ` AND rpc = '` + CreateEnvironmentRPC + `' AND application_id = $5`
-	return scanReceipt(tx.QueryRow(ctx, query,
-		address.AccountID, address.ProjectID, request.SubjectID, request.Key, address.ApplicationID))
+	query := lookup + ` AND rpc = '` + CreateEnvironmentRPC + `' AND application_id = $5`
+	return scanReceiptForRPC(tx.QueryRow(ctx, query,
+		address.AccountID, address.ProjectID, request.SubjectID, request.Key, address.ApplicationID), rpc)
 }
 
 func insertApplication(ctx context.Context, tx pgx.Tx, request ReservationRequest, at time.Time) error {

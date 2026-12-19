@@ -122,6 +122,8 @@ func (p profile) newNativeRegistrationDriver(name string, actor cliintent.Actor,
 		workloadIdentity:        workloadIdentity,
 		workloadIdentityErr:     err,
 		registrationCredentials: credentials,
+		recoveryProfile:         newRegistrationRecoveryProfile(p, registration),
+		verifyWorkloadIdentity:  client.VerifyActiveWorkloadIdentity,
 	}, nil
 }
 
@@ -154,7 +156,7 @@ func (p profile) registrationCredentialProvider(name string, actor cliintent.Act
 		}
 		native := verified.Credential
 		if native.SubjectID != actor.SubjectID || !acrlevel.Satisfies(verified.ACR, registrationACR) ||
-			!directKanameAudience(native.Bearer, registration.Audience) {
+			!registrationAccountMatches(ctx, verified.ActiveAccount) || !directKanameAudience(native.Bearer, registration.Audience) {
 			return ioriclient.Credential{}, ioricred.ErrCredential
 		}
 		return native, nil

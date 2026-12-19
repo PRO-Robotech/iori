@@ -33,7 +33,11 @@ func Create(ctx context.Context, path string, intent Intent) (*Journal, error) {
 }
 
 func create(ctx context.Context, path string, intent Intent, vaultKey [vaultKeySize]byte) (*Journal, error) {
-	record := Record{Intent: intent}.clone()
+	return createRecord(ctx, path, Record{Intent: intent}, vaultKey)
+}
+
+func createRecord(ctx context.Context, path string, record Record, vaultKey [vaultKeySize]byte) (*Journal, error) {
+	record = record.clone()
 	if err := record.sign(vaultKey); err != nil {
 		return nil, err
 	}
@@ -41,7 +45,7 @@ func create(ctx context.Context, path string, intent Intent, vaultKey [vaultKeyS
 	if err != nil {
 		return nil, err
 	}
-	file, resolved, err := lockJournal(ctx, path, intent.IdempotencyKey)
+	file, resolved, err := lockJournal(ctx, path, record.IdempotencyKey)
 	if err != nil {
 		return nil, err
 	}

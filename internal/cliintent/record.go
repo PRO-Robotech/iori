@@ -172,6 +172,7 @@ type Record struct {
 	Attempt            *Attempt            `json:"attempt,omitempty"`
 	RecordHMAC         string              `json:"recordHmac,omitempty"`
 	NativeRegistration *NativeRegistration `json:"nativeRegistration,omitempty"`
+	Recovered          bool                `json:"recovered,omitempty"`
 }
 
 // New prepares the immutable metadata from the verified identity and the exact
@@ -415,7 +416,9 @@ func fingerprint(body []byte) string {
 }
 
 func encode(record Record) ([]byte, error) {
-	if !record.Intent.valid() || (record.Receipt != nil && !record.Receipt.valid(record.Intent)) ||
+	if (record.Recovered && (record.Receipt == nil || record.Reservation == nil || record.Reservation.RecoveryProfile == "" ||
+		record.NativeRegistration == nil || record.Attempt != nil)) ||
+		!record.Intent.valid() || (record.Receipt != nil && !record.Receipt.valid(record.Intent)) ||
 		(record.Attempt != nil && !record.Attempt.valid(record.Intent)) ||
 		(record.NativeRegistration != nil && !record.NativeRegistration.valid(record)) ||
 		(record.Version == vaultVersion && !vaultDigest.MatchString(record.RecordHMAC)) ||

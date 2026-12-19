@@ -292,6 +292,9 @@ func storedCredentialProvider(v *ioricred.Verifier, configured profile, path str
 	source := verifiedStoredCredentialProvider(v, configured, path, allowLegacyToken)
 	return func(ctx context.Context) (ioriclient.Credential, error) {
 		verified, err := source(ctx)
+		if err == nil && !registrationAccountMatches(ctx, verified.ActiveAccount) {
+			return ioriclient.Credential{}, ioricred.ErrCredential
+		}
 		return verified.Credential, err
 	}
 }

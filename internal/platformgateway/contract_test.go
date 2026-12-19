@@ -133,8 +133,8 @@ func TestIoriRoutesFollowProtobufHTTPBindings(t *testing.T) {
 			}
 		}
 	}
-	if count != 32 {
-		t.Errorf("checked %d bindings, want 30 Iori and 2 shared operation bindings", count)
+	if count != 33 {
+		t.Errorf("checked %d bindings, want 31 Iori and 2 shared operation bindings", count)
 	}
 }
 

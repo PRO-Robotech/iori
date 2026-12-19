@@ -32,7 +32,7 @@ func reportReservationGuidance(ctx context.Context, stderr io.Writer, journal *c
 		return
 	}
 
-	fmt.Fprintln(stderr, "Iori accepted the reservation. Keep this console open until registration finishes. Reattaching starts a new session with a fresh workspace.")
+	fmt.Fprintln(stderr, "Iori accepted the reservation. Save its operation ID. Reattaching starts a new session with a fresh workspace.")
 	var failure *nativeRegistrationFailure
 	errors.As(err, &failure)
 	registrationDenied := failure != nil && ioriclient.ExitCode(err) == 4 &&
@@ -62,6 +62,9 @@ func reportReservationGuidance(ctx context.Context, stderr io.Writer, journal *c
 	}
 	fmt.Fprintf(stderr, "Use the original intent file with resume --intent-file %s\n", path)
 	fmt.Fprintln(stderr, "If credentials expire, sign in again with the original user and the same primary and registration OAuth clients.")
+	if receipt != nil && ids.IsValid(receipt.OperationID, "ior") {
+		fmt.Fprintf(stderr, "After reconnecting, use resume --operation %s\n", receipt.OperationID)
+	}
 }
 
 // The caller has verified the receipt and recorded it before starting a wait.
@@ -128,4 +131,5 @@ func showReservationHelp(stdout io.Writer, command string) {
 	fmt.Fprintln(stdout, "If you own or administer this Project, use your original login to request any missing grants for the reservation.")
 	fmt.Fprintln(stdout, " ", reservationGrantCommand("PROJECT_ID", "RESERVATION_OPERATION_ID", app))
 	fmt.Fprintln(stdout, "After the required grants are active, run resume --intent-file NAME in this same console session.")
+	fmt.Fprintln(stdout, "After reconnecting, sign in with the same user and OAuth clients. Run resume --operation RESERVATION_OPERATION_ID.")
 }

@@ -14,6 +14,7 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	"github.com/PRO-Robotech/iori/internal/registrationrecovery"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
@@ -30,6 +31,7 @@ type ReservationInput struct {
 	ApplicationID          string `json:"applicationId,omitempty"`
 	Name                   string `json:"name,omitempty"`
 	InitialEnvironmentName string `json:"initialEnvironmentName,omitempty"`
+	RecoveryProfile        string `json:"recoveryProfile,omitempty"`
 }
 
 // ReservationWrite binds a validated request to its exact HTTPS path and body.
@@ -40,6 +42,13 @@ type ReservationWrite struct {
 }
 
 func PrepareReservation(input ReservationInput) (ReservationWrite, error) {
+	var recoveryProfile *string
+	if input.RecoveryProfile != "" {
+		if !registrationrecovery.ValidProfile(input.RecoveryProfile) {
+			return ReservationWrite{}, inputError("invalid Iori registration recovery profile")
+		}
+		recoveryProfile = proto.String(input.RecoveryProfile)
+	}
 	if (input.Name != "" && !dnsLabel.MatchString(input.Name)) ||
 		(input.InitialEnvironmentName != "" && !dnsLabel.MatchString(input.InitialEnvironmentName)) {
 		return ReservationWrite{}, inputError("invalid Iori reservation name")
@@ -49,7 +58,7 @@ func PrepareReservation(input ReservationInput) (ReservationWrite, error) {
 	switch {
 	case kanameID.MatchString(input.ProjectID) && input.ApplicationID == "":
 		path = applicationListPath
-		payload := &ioriv1.CreateApplicationRequest{ProjectId: input.ProjectID}
+		payload := &ioriv1.CreateApplicationRequest{ProjectId: input.ProjectID, RecoveryProfile: recoveryProfile}
 		if input.Name != "" {
 			payload.Name = proto.String(input.Name)
 		}
@@ -59,7 +68,7 @@ func PrepareReservation(input ReservationInput) (ReservationWrite, error) {
 		request = payload
 	case applicationID.MatchString(input.ApplicationID) && input.ProjectID == "" && input.InitialEnvironmentName == "":
 		path = environmentListPath
-		payload := &ioriv1.CreateEnvironmentRequest{ApplicationId: input.ApplicationID}
+		payload := &ioriv1.CreateEnvironmentRequest{ApplicationId: input.ApplicationID, RecoveryProfile: recoveryProfile}
 		if input.Name != "" {
 			payload.Name = proto.String(input.Name)
 		}
@@ -104,10 +113,14 @@ func (w ReservationWrite) DecodeReceipt(op *operation.Operation, subjectID strin
 	if !found || op.GetPrincipalType() != kind || op.GetPrincipalId() != id {
 		return nil, protocolError("invalid Iori reservation actor")
 	}
-	address, err := parseReservationReceipt(op)
+	receipt, err := parseReservationReceipt(op)
 	if err != nil {
 		return nil, err
 	}
+	if receipt.profile != w.input.RecoveryProfile {
+		return nil, protocolError("Iori reservation receipt belongs to a different registration profile")
+	}
+	address := receipt.address
 	receiptType := op.GetResponse().GetTypeUrl()
 	if (w.path == applicationListPath && receiptType == applicationReservationReceiptType && address.GetProjectId() == w.input.ProjectID) ||
 		(w.path == environmentListPath && receiptType == environmentReservationReceiptType && address.GetApplicationId() == w.input.ApplicationID) {
@@ -116,43 +129,59 @@ func (w ReservationWrite) DecodeReceipt(op *operation.Operation, subjectID strin
 	return nil, protocolError("Iori reservation receipt belongs to a different parent")
 }
 
-func parseReservationReceipt(op *operation.Operation) (*ioriv1.EnvironmentAddress, error) {
+type reservationReceipt struct {
+	address *ioriv1.EnvironmentAddress
+	profile string
+}
+
+func parseReservationReceipt(op *operation.Operation) (reservationReceipt, error) {
 	invalid := protocolError("invalid Iori reservation receipt")
 	principal := op.GetPrincipalType()
 	if !validOperationEnvelope(op) || !kanameID.MatchString(op.GetPrincipalId()) || op.GetCreatedBy() != op.GetPrincipalId() ||
 		(principal != "user" && principal != "service_account") {
-		return nil, invalid
+		return reservationReceipt{}, invalid
 	}
 	response := op.GetResponse()
 	var address *ioriv1.EnvironmentAddress
 	var committedAt *timestamppb.Timestamp
+	var profile *string
 	switch response.GetTypeUrl() {
 	case applicationReservationReceiptType:
 		receipt := new(ioriv1.ApplicationReservationReceipt)
 		if response.UnmarshalTo(receipt) != nil {
-			return nil, invalid
+			return reservationReceipt{}, invalid
 		}
 		application := receipt.GetApplication()
-		address, committedAt = receipt.GetInitialEnvironment(), receipt.GetCommittedAt()
+		address, committedAt, profile = receipt.GetInitialEnvironment(), receipt.GetCommittedAt(), receipt.RecoveryProfile
 		if application == nil || application.GetAccountId() != address.GetAccountId() ||
 			application.GetProjectId() != address.GetProjectId() || application.GetApplicationId() != address.GetApplicationId() {
-			return nil, invalid
+			return reservationReceipt{}, invalid
 		}
 	case environmentReservationReceiptType:
 		receipt := new(ioriv1.EnvironmentReservationReceipt)
 		if response.UnmarshalTo(receipt) != nil {
-			return nil, invalid
+			return reservationReceipt{}, invalid
 		}
-		address, committedAt = receipt.GetEnvironment(), receipt.GetCommittedAt()
+		address, committedAt, profile = receipt.GetEnvironment(), receipt.GetCommittedAt(), receipt.RecoveryProfile
 	default:
-		return nil, invalid
+		return reservationReceipt{}, invalid
 	}
 	if !completeAddress(address) || committedAt.CheckValid() != nil {
-		return nil, invalid
+		return reservationReceipt{}, invalid
 	}
 	at := committedAt.AsTime()
 	if !at.Equal(op.GetCreatedAt().AsTime()) || !at.Equal(op.GetModifiedAt().AsTime()) {
-		return nil, invalid
+		return reservationReceipt{}, invalid
 	}
-	return address, nil
+	if profile != nil && (principal != "user" || !registrationrecovery.ValidProfile(*profile)) {
+		return reservationReceipt{}, invalid
+	}
+	return reservationReceipt{address: address, profile: ptrString(profile)}, nil
+}
+
+func ptrString(value *string) string {
+	if value == nil {
+		return ""
+	}
+	return *value
 }

@@ -120,6 +120,7 @@ var ioriAPI = routeGroup{backend: Iori, protected: true, rules: []routeRule{
 	pattern(http.MethodGet, application, "ApplicationService_Get"),
 	pattern(http.MethodPost, application+":confirmRegistration", "ApplicationService_ConfirmRegistration"),
 	pattern(http.MethodPost, application+":enrollWorkloadIdentity", "ApplicationService_EnrollWorkloadIdentity"),
+	pattern(http.MethodPost, "/iori/v1/reservations/ior"+resourceIDSuffix+":recoverRegistration", "ApplicationService_RecoverRegistration"),
 
 	exact(http.MethodGet, environments, "EnvironmentService_List"),
 	exact(http.MethodPost, environments, "EnvironmentService_Create"),

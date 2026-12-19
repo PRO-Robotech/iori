@@ -64,6 +64,7 @@ var primaryPermissions = map[string]permission{
 	"ApplicationService_Get":                     {source: serviceDecision, level: 1}, // registered or creator's own reservation
 	"ApplicationService_ConfirmRegistration":     exactPermission(pathObject, "iori_application", "v_confirmapplicationregistration", ""),
 	"ApplicationService_EnrollWorkloadIdentity":  exactPermission(pathObject, "iori_application", "v_confirmapplicationregistration", ""),
+	"ApplicationService_RecoverRegistration":     {source: serviceDecision, level: 1},
 	"EnvironmentService_List":                    exactPermission(queryParent, "iori_application", "v_listenvironments", "v_readapplication"),
 	"EnvironmentService_Create":                  exactPermission(bodyParent, "iori_application", "v_reserveenvironment", "v_readapplication"),
 	"EnvironmentService_Get":                     {source: serviceDecision, level: 1}, // possible creator-only draft

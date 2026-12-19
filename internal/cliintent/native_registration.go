@@ -110,7 +110,7 @@ func (r Record) NativeRegistrationKey(stage NativeStage) (string, error) {
 	if progress == nil || progress.Version == "" {
 		return "", ErrInvalidRecord
 	}
-	digest := sha256.Sum256([]byte("iori-native-confirmation\x00" + string(stage) + "\x00" + r.IdempotencyKey))
+	digest := sha256.Sum256([]byte("iori-native-confirmation\x00" + string(stage) + "\x00" + r.nativeMutationSeed()))
 	return "native-" + hex.EncodeToString(digest[:]), nil
 }
 

@@ -100,7 +100,8 @@ func (o *Operations) get(ctx context.Context, id string) (*operation.Operation, 
 		return nil, storageError(err)
 	}
 	if receipt == nil || receipt.SubjectID != scope.SubjectID || receipt.Address != scope.Address ||
-		receipt.RPC != scope.RPC || receipt.OwnerAccountID != scope.OwnerAccountID {
+		receipt.RPC != scope.RPC || receipt.OwnerAccountID != scope.OwnerAccountID ||
+		(receipt.RecoveryProfile != "" && receipt.ClientID != caller.actor.ClientID) {
 		return nil, apierror.NotFound()
 	}
 	return operationMessage(receipt)
@@ -277,15 +278,23 @@ func operationMessage(receipt *store.Receipt) (*operation.Operation, error) {
 		}
 	case store.CreateApplicationRPC:
 		description = "Reserve application"
-		result = &ioriv1.ApplicationReservationReceipt{
+		app := &ioriv1.ApplicationReservationReceipt{
 			CommittedAt: at, InitialEnvironment: environment,
 			Application: &ioriv1.ApplicationAddress{
 				AccountId: address.AccountID, ProjectId: address.ProjectID, ApplicationId: address.ApplicationID,
 			},
 		}
+		if receipt.RecoveryProfile != "" {
+			app.RecoveryProfile = proto.String(receipt.RecoveryProfile)
+		}
+		result = app
 	case store.CreateEnvironmentRPC:
 		description = "Reserve environment"
-		result = &ioriv1.EnvironmentReservationReceipt{CommittedAt: at, Environment: environment}
+		env := &ioriv1.EnvironmentReservationReceipt{CommittedAt: at, Environment: environment}
+		if receipt.RecoveryProfile != "" {
+			env.RecoveryProfile = proto.String(receipt.RecoveryProfile)
+		}
+		result = env
 	case store.EnrollWorkloadIdentityRPC:
 		if receipt.Result != store.ResultWorkloadEnrolled || address.EnvironmentID != "" {
 			return nil, apierror.Dependency()

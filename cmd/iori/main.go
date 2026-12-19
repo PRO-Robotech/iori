@@ -19,6 +19,7 @@ import (
 	"time"
 
 	operation "github.com/PRO-Robotech/corelib/api/corelib/operation"
+	"github.com/PRO-Robotech/corelib/ids"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 
@@ -75,6 +76,7 @@ const usage = `Usage:
   iori rollback --env ID --to N [--intent-file PATH] [--wait --timeout 10m]
   iori promote --from-env SRC --revision R --env DST --spec FILE [--intent-file PATH] [--wait --timeout 10m]
   iori resume --intent-file PATH [--wait --timeout 10m]
+  iori resume --operation RESERVATION_OPERATION_ID
   iori secret list --env ID [--page-size N] [--page-token TOKEN]
   iori secret get --secret ID
   iori secret read --secret ID --version N --out-file PATH
@@ -430,6 +432,8 @@ func parseCommand(args []string) (command, error) {
 		case "deploy":
 			flags.StringVar(&cmd.specFile, "spec", "", "declaration file")
 			flags.StringVar(&cmd.preconditionFile, "write-precondition-file", "", "trusted write precondition file")
+		case "resume":
+			flags.StringVar(&cmd.operationID, "operation", "", "Iori registration reservation operation ID")
 		case "rollback":
 			flags.StringVar(&rollbackTo, "to", "", "historical revision number")
 		case "promote":
@@ -471,8 +475,8 @@ func parseCommand(args []string) (command, error) {
 		required = "--from-env"
 	case cmd.name == "rollback" && rollbackTo == "":
 		required = "--to"
-	case cmd.name == "resume" && cmd.intentFile == "":
-		required = "--intent-file"
+	case cmd.name == "resume" && cmd.intentFile == "" && cmd.operationID == "":
+		required = "--intent-file or --operation"
 	}
 	if required != "" {
 		return cmd, flags.argumentError("missing required flag " + required)
@@ -483,17 +487,28 @@ func parseCommand(args []string) (command, error) {
 	if cmd.timeout < 0 {
 		return cmd, flags.argumentError("--timeout must be nonnegative")
 	}
+	if cmd.name == "resume" && cmd.operationID != "" &&
+		(cmd.intentFile != "" || cmd.wait || !ids.IsValid(cmd.operationID, "ior")) {
+		return cmd, flags.argumentError("resume --operation requires a reservation ID and cannot use --intent-file or --wait")
+	}
 	if cmd.name == "audit list" && !validPromotionEnvironmentID(cmd.envID) {
 		return cmd, errors.New("invalid Iori environment ID")
 	}
-	var emptyPathFlag bool
+	var emptyPathFlag, invalidRecoveryFlag bool
 	flags.Visit(func(f *flag.Flag) {
+		if cmd.name == "resume" && ((f.Name == "operation" && cmd.operationID == "") ||
+			(cmd.operationID != "" && (f.Name == "wait" || f.Name == "timeout"))) {
+			invalidRecoveryFlag = true
+		}
 		if (f.Name == "intent-file" || f.Name == "write-precondition-file") && f.Value.String() == "" {
 			emptyPathFlag = true
 		}
 	})
 	if emptyPathFlag {
 		return cmd, errors.New("an explicit Iori file flag requires a path")
+	}
+	if invalidRecoveryFlag {
+		return cmd, flags.argumentError("resume --operation requires a reservation ID and cannot use --wait or --timeout")
 	}
 	if cmd.name == "rollback" {
 		number := parseRevisionNumber(rollbackTo)

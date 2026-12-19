@@ -75,6 +75,17 @@ service ApplicationService {
     option (corelib.authz.v1.required_acr_min) = "1";
   }
 
+  // Сверить исходную резервацию и восстановить зафиксированные этапы регистрации.
+  rpc RecoverRegistration(RecoverRegistrationRequest) returns (RegistrationRecovery) {
+    option (google.api.http) = {
+      post: "/iori/v1/reservations/{operation_id}:recoverRegistration"
+      body: "input"
+    };
+    option (corelib.authz.v1.permission) = "iori.applications.recoverRegistration";
+    option (corelib.authz.v1.scope_filtered) = true;
+    option (corelib.authz.v1.required_acr_min) = "1";
+  }
+
   // Связать приложение с проверенной выдачей федеративного ключа Kaname.
   rpc EnrollWorkloadIdentity(EnrollWorkloadIdentityRequest) returns (corelib.operation.Operation) {
     option (google.api.http) = {
@@ -470,6 +481,11 @@ message GetApplicationRequest {
 message ConfirmApplicationRegistrationRequest {
   string application_id = 1;
   ConfirmRegistrationInput input = 2;
+}
+
+message RecoverRegistrationRequest {
+  string operation_id = 1;
+  RecoverRegistrationInput input = 2;
 }
 
 message EnrollWorkloadIdentityRequest {

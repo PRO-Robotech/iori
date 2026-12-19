@@ -306,6 +306,69 @@ paths:
           $ref: '#/components/responses/Status500'
         '503':
           $ref: '#/components/responses/Status503'
+  /reservations/{operation_id}:recoverRegistration:
+    post:
+      operationId: ApplicationService_RecoverRegistration
+      summary: Прочитать подтверждённые этапы исходного резерва
+      x-proto-rpc: kacho.cloud.iori.v1.ApplicationService/RecoverRegistration
+      x-kaname-permission: iori.applications.recoverRegistration
+      x-authz-lane: scope_filtered
+      x-kaname-action: editor
+      x-kaname-resource: project
+      x-user-journey: [F05]
+      x-acceptance-case: V38
+      description: Доступно исходному пользователю с тем же клиентом OAuth и отпечатком профиля. Подтверждённые этапы сверяются с действующей записью Kaname. Для первого создания workload после подтверждения Application и первого Environment один журнал атомарно получает право начать запись.
+      parameters:
+      - in: path
+        name: operation_id
+        required: true
+        schema:
+          $ref: '#/components/schemas/OperationId'
+      - in: header
+        name: Idempotency-Key
+        required: false
+        schema:
+          type: string
+          pattern: ^[A-Za-z0-9][A-Za-z0-9._~-]{15,127}$
+        description: Обязателен при claimWorkload=true. Повтор использует тот же ключ исходного журнала.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RecoverRegistrationInput'
+      responses:
+        '200':
+          description: Точный адрес резерва и подтверждённые этапы регистрации.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RegistrationRecovery'
+        '400':
+          $ref: '#/components/responses/Status400'
+        '401':
+          $ref: '#/components/responses/Status401'
+        '403':
+          $ref: '#/components/responses/Status403'
+        '404':
+          $ref: '#/components/responses/Status404'
+        '409':
+          $ref: '#/components/responses/Status409'
+        '413':
+          $ref: '#/components/responses/Status413'
+        '415':
+          $ref: '#/components/responses/Status415'
+        '429':
+          $ref: '#/components/responses/Status429'
+        '500':
+          $ref: '#/components/responses/Status500'
+        '503':
+          $ref: '#/components/responses/Status503'
   /applications/{application_id}:enrollWorkloadIdentity:
     post:
       operationId: ApplicationService_EnrollWorkloadIdentity
@@ -2536,6 +2599,8 @@ components:
           $ref: '#/components/schemas/CreateName'
         initialEnvironmentName:
           $ref: '#/components/schemas/CreateName'
+        recoveryProfile:
+          $ref: '#/components/schemas/RegistrationRecoveryProfile'
     CreateEnvironmentRequest:
       type: object
       additionalProperties: false
@@ -2546,6 +2611,64 @@ components:
           $ref: '#/components/schemas/ApplicationId'
         name:
           $ref: '#/components/schemas/CreateName'
+        recoveryProfile:
+          $ref: '#/components/schemas/RegistrationRecoveryProfile'
+    RegistrationRecoveryProfile:
+      type: string
+      pattern: ^v1-[0-9a-f]{64}$
+      description: Версионированный отпечаток установленного профиля регистрации.
+    RecoverRegistrationInput:
+      type: object
+      additionalProperties: false
+      required: [recoveryProfile]
+      if:
+        required: [claimWorkload]
+        properties:
+          claimWorkload:
+            const: true
+      then:
+        required: [clusterId, workloadAudience]
+      else:
+        not:
+          anyOf:
+          - required: [clusterId]
+          - required: [workloadAudience]
+      properties:
+        recoveryProfile:
+          $ref: '#/components/schemas/RegistrationRecoveryProfile'
+        claimWorkload:
+          type: boolean
+        clusterId:
+          type: string
+          pattern: ^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$
+        workloadAudience:
+          type: string
+          minLength: 1
+          maxLength: 512
+    RegistrationRecovery:
+      type: object
+      additionalProperties: false
+      required: [address]
+      properties:
+        address:
+          $ref: '#/components/schemas/EnvironmentAddress'
+        application:
+          $ref: '#/components/schemas/RegistrationRecoveryStage'
+        environment:
+          $ref: '#/components/schemas/RegistrationRecoveryStage'
+        workloadClaimed:
+          type: boolean
+          description: Этот журнал получил право начать создание workload. Поле доступно при claimWorkload=true.
+    RegistrationRecoveryStage:
+      type: object
+      additionalProperties: false
+      required: [operationId, kanameSourceVersion]
+      properties:
+        operationId:
+          $ref: '#/components/schemas/OperationId'
+        kanameSourceVersion:
+          type: string
+          format: date-time
     ConfirmRegistrationInput:
       type: object
       additionalProperties: false
@@ -2615,6 +2738,8 @@ components:
           $ref: '#/components/schemas/ApplicationAddress'
         initialEnvironment:
           $ref: '#/components/schemas/EnvironmentAddress'
+        recoveryProfile:
+          $ref: '#/components/schemas/RegistrationRecoveryProfile'
     EnvironmentReservationReceipt:
       type: object
       additionalProperties: false
@@ -2628,6 +2753,8 @@ components:
           pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:[.]\d{1,3})?Z$
         environment:
           $ref: '#/components/schemas/EnvironmentAddress'
+        recoveryProfile:
+          $ref: '#/components/schemas/RegistrationRecoveryProfile'
     RegistrationReceipt:
       type: object
       additionalProperties: false
@@ -4496,6 +4623,8 @@ components:
                 $ref: '#/components/schemas/ApplicationAddress'
               initialEnvironment:
                 $ref: '#/components/schemas/EnvironmentAddress'
+              recoveryProfile:
+                $ref: '#/components/schemas/RegistrationRecoveryProfile'
     EnvironmentReservationReceiptOperation:
       allOf:
       - $ref: '#/components/schemas/TerminalOperation'
@@ -4516,6 +4645,8 @@ components:
                 pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:[.]\d{1,3})?Z$
               environment:
                 $ref: '#/components/schemas/EnvironmentAddress'
+              recoveryProfile:
+                $ref: '#/components/schemas/RegistrationRecoveryProfile'
     ReplaceSpecReceiptOperation:
       allOf:
       - $ref: '#/components/schemas/TerminalOperation'

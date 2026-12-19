@@ -26,6 +26,8 @@ type nativeRegistrationDriver struct {
 	workloadIdentity        *workloadIdentityRegistration
 	workloadIdentityErr     error
 	registrationCredentials ioriclient.CredentialProvider
+	recoveryProfile         *registrationRecoveryProfile
+	verifyWorkloadIdentity  func(context.Context, ioriclient.NativeWorkloadEnrollment, string) error
 }
 
 type nativeRegistrationFailure struct {
@@ -86,7 +88,17 @@ func reserve(ctx context.Context, session profileSession, cmd command, stderr io
 			return mutationResult{}, driver.workloadIdentityErr
 		}
 	}
-	journal, err := cliintent.CreateReservation(ctx, cmd.intentFile, session.client.Origin(), session.actor, cmd.reservation)
+	write := cmd.reservation
+	if driver := session.nativeRegistration; driver != nil && driver.recoveryProfile != nil {
+		input := write.Input()
+		input.RecoveryProfile = driver.recoveryDigest(input.ProjectID != "")
+		var err error
+		write, err = ioriclient.PrepareReservation(input)
+		if err != nil {
+			return mutationResult{}, err
+		}
+	}
+	journal, err := cliintent.CreateReservation(ctx, cmd.intentFile, session.client.Origin(), session.actor, write)
 	if err != nil {
 		return mutationResult{}, err
 	}
@@ -94,7 +106,7 @@ func reserve(ctx context.Context, session profileSession, cmd command, stderr io
 	if err := bindNativeRegistration(session.nativeRegistration, journal); err != nil {
 		return mutationResult{}, err
 	}
-	result, err := applyReservation(ctx, session, journal, cmd.reservation, stderr)
+	result, err := applyReservation(ctx, session, journal, write, stderr)
 	if cmd.reserveOnly {
 		if result.operation != nil {
 			reportReservationGuidance(ctx, stderr, journal, err)
@@ -121,6 +133,9 @@ func applyReservation(ctx context.Context, session profileSession, journal *clii
 		return mutationResult{meta: meta}, ioriclient.ErrAmbiguous
 	}
 	result := mutationResult{operation: op, meta: meta}
+	if write.Input().RecoveryProfile != "" {
+		fmt.Fprintln(stderr, "Iori reservation operation", op.GetId())
+	}
 	return result, journal.SaveReceipt(cliintent.Receipt{
 		OperationID: op.GetId(), RequestID: meta.RequestID, ReservationTarget: cliintent.TargetFrom(address),
 	})
@@ -190,17 +205,15 @@ func bindNativeRegistration(driver *nativeRegistrationDriver, journal *cliintent
 		return cliintent.ErrInvalidRecord
 	}
 	record := journal.Record()
-	pin := driver.pin
-	if record.Kind == cliintent.ReserveApplication {
-		if driver.workloadIdentityErr != nil {
-			return driver.workloadIdentityErr
-		}
-		if workload := driver.workloadIdentity; workload != nil {
-			pin.WorkloadTrustDigest = workload.trustDigest
-			pin.WorkloadClusterID = workload.clusterID
-		}
+	application := record.Kind == cliintent.ReserveApplication
+	if application && driver.workloadIdentityErr != nil {
+		return driver.workloadIdentityErr
 	}
-	return journal.PinNativeRegistration(pin)
+	if record.Reservation != nil && record.Reservation.RecoveryProfile != "" &&
+		(driver.recoveryProfile == nil || record.Reservation.RecoveryProfile != driver.recoveryDigest(application)) {
+		return cliintent.ErrIdentityMismatch
+	}
+	return journal.PinNativeRegistration(driver.registrationPin(application))
 }
 
 func finishReservation(ctx context.Context, session profileSession, journal *cliintent.Journal,
@@ -216,17 +229,33 @@ func finishReservation(ctx context.Context, session profileSession, journal *cli
 	if record.Receipt == nil || record.NativeRegistration == nil {
 		return mutationResult{}, cliintent.ErrInvalidRecord
 	}
+	if record.Reservation.RecoveryProfile != "" {
+		ctx = context.WithValue(ctx, registrationAccountKey{}, record.Receipt.ReservationTarget.AccountID)
+	}
 	if record.Kind == cliintent.ReserveApplication && record.NativeRegistration.Application.OperationID == "" {
 		result, err := confirmNativeStage(ctx, session, journal, cliintent.NativeApplication)
 		if err != nil {
 			return result, err
 		}
 	}
-	// This repeats the exact final confirmation for a completed intent.
-	// The Iori server rechecks current access and the live Kaname registration.
-	result, err = confirmNativeStage(ctx, session, journal, cliintent.NativeEnvironment)
+	if record.Recovered && record.NativeRegistration.Environment.OperationID != "" {
+		result, err = readRecoveredEnvironment(ctx, session, record)
+	} else {
+		// A local intent repeats the exact final confirmation to recheck access
+		// and the live Kaname registration.
+		result, err = confirmNativeStage(ctx, session, journal, cliintent.NativeEnvironment)
+	}
 	if err != nil || record.Kind != cliintent.ReserveApplication || session.nativeRegistration.workloadIdentity == nil {
 		return result, err
+	}
+	if record.Reservation.RecoveryProfile != "" {
+		done, meta, err := registrationWorkloadClaim(ctx, session, journal.Record())
+		if err != nil {
+			return mutationResult{meta: meta}, &nativeRegistrationFailure{stage: "workload", phase: "recover", cause: err}
+		}
+		if done {
+			return result, nil
+		}
 	}
 	if meta, err := session.nativeRegistration.workloadIdentity.register(ctx, journal, session.actor.SubjectID); err != nil {
 		// The environment receipt is durable, but the compound operation is
@@ -241,6 +270,11 @@ func finishReservation(ctx context.Context, session profileSession, journal *cli
 		return mutationResult{meta: meta}, &nativeRegistrationFailure{
 			stage: "workload", phase: "enroll-" + mutationResponsePhase(meta),
 			retry: meta.RetryAfter == 0 && retryVaultExchange(meta, err), cause: err,
+		}
+	}
+	if record.Recovered {
+		if err := verifyRecoveredWorkloadEnrollment(ctx, session, record.Receipt.ReservationTarget.Address()); err != nil {
+			return mutationResult{}, &nativeRegistrationFailure{stage: "workload", phase: "verify", cause: err}
 		}
 	}
 	return result, nil

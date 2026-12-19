@@ -76,7 +76,7 @@ type Snapshot struct {
 
 type Receipt struct {
 	ID, Key, SubjectID, SubjectKind, ClientID, RPC, Result string
-	OwnerAccountID                                         string
+	OwnerAccountID, RecoveryProfile                        string
 	Address                                                Address
 	RequestHash                                            []byte
 	RuleVersion, Revision                                  int64
@@ -342,6 +342,8 @@ func (s *Store) GetReceipt(ctx context.Context, operationID string) (*Receipt, e
 
 func receiptProjection(rpc string) string {
 	switch rpc {
+	case CreateApplicationRPC, CreateEnvironmentRPC:
+		return receiptColumns + `, COALESCE(recovery_profile, '')`
 	case AssignControllerRPC:
 		return receiptColumns + `, assignment_generation`
 	case ReportAssignmentBarrierRPC:
@@ -363,6 +365,8 @@ func scanReceiptForRPC(row pgx.Row, rpc string) (*Receipt, error) {
 		&receipt.Address.EnvironmentID, &receipt.RequestHash, &receipt.RuleVersion, &receipt.Revision, &receipt.CommittedAt,
 		&receipt.OwnerAccountID}
 	switch rpc {
+	case CreateApplicationRPC, CreateEnvironmentRPC:
+		fields = append(fields, &receipt.RecoveryProfile)
 	case AssignControllerRPC, ReportAssignmentBarrierRPC:
 		fields = append(fields, &receipt.AssignmentGeneration)
 	case ReportStatusRPC:
@@ -412,6 +416,11 @@ func writeReceipt(ctx context.Context, tx pgx.Tx, receipt Receipt, requestID str
 		columns += ", assignment_generation"
 		values += ", $22"
 		args = append(args, receipt.AssignmentGeneration)
+	}
+	if receipt.RecoveryProfile != "" {
+		columns += ", recovery_profile"
+		values += ", $22"
+		args = append(args, receipt.RecoveryProfile)
 	}
 	insertReceipt := `INSERT INTO iori.operation_receipts (` + columns + `) VALUES (` + values + `)`
 	_, err := tx.Exec(ctx, insertReceipt, args...)

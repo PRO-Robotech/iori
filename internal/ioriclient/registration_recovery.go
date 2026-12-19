@@ -1,0 +1,93 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package ioriclient
+
+import (
+	"context"
+	"net/http"
+
+	operation "github.com/PRO-Robotech/corelib/api/corelib/operation"
+	"github.com/PRO-Robotech/corelib/ids"
+	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
+
+	"github.com/PRO-Robotech/iori/internal/registrationrecovery"
+	"github.com/PRO-Robotech/iori/internal/registrationversion"
+	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
+)
+
+// PrepareReservationRecovery selects the exact parents allocated in the
+// original receipt. The intent built from these coordinates must never reserve
+// resources again because it lacks the original user-supplied names.
+func PrepareReservationRecovery(op *operation.Operation, subject, profile string) (ReservationWrite, *ioriv1.EnvironmentAddress, error) {
+	receipt, err := parseReservationReceipt(op)
+	if err != nil || !registrationUser(subject) || subject != "user:"+op.GetPrincipalId() ||
+		!registrationrecovery.ValidProfile(profile) || receipt.profile != profile {
+		return ReservationWrite{}, nil, inputError("Iori reservation receipt does not match this registration profile")
+	}
+	input := ReservationInput{RecoveryProfile: profile}
+	if op.GetResponse().GetTypeUrl() == applicationReservationReceiptType {
+		input.ProjectID = receipt.address.GetProjectId()
+	} else {
+		input.ApplicationID = receipt.address.GetApplicationId()
+	}
+	write, err := PrepareReservation(input)
+	return write, receipt.address, err
+}
+
+type RegistrationWorkloadClaim struct {
+	Key, ClusterID, Audience string
+}
+
+// RecoverRegistration reads confirmed stages scoped to the original receipt. An
+// optional journal key claims first workload creation from that journal only.
+func (c *Client) RecoverRegistration(ctx context.Context, reservationID, subject, profile string,
+	address *ioriv1.EnvironmentAddress, application bool, claim *RegistrationWorkloadClaim,
+) (*ioriv1.RegistrationRecovery, ResponseMeta, error) {
+	if !ids.IsValid(reservationID, "ior") || !registrationUser(subject) || !registrationrecovery.ValidProfile(profile) || !completeAddress(address) {
+		return nil, ResponseMeta{}, inputError("invalid Iori registration recovery coordinates")
+	}
+	var claimKey string
+	input := &ioriv1.RecoverRegistrationInput{RecoveryProfile: profile}
+	if claim != nil {
+		if !application || !idempotency.MatchString(claim.Key) || !kanameID.MatchString(claim.ClusterID) ||
+			!validWorkloadFederationAudience(claim.Audience) {
+			return nil, ResponseMeta{}, inputError("invalid Iori workload recovery coordinates")
+		}
+		claimKey = claim.Key
+		input.ClaimWorkload, input.ClusterId, input.WorkloadAudience = true, proto.String(claim.ClusterID), proto.String(claim.Audience)
+	}
+	body, err := protojson.Marshal(input)
+	if err != nil {
+		return nil, ResponseMeta{}, inputError("cannot encode the Iori registration recovery")
+	}
+	path := "/iori/v1/reservations/" + reservationID + ":recoverRegistration"
+	raw, meta, err := c.doRequest(ctx, http.MethodPost, path, nil, body, claimKey, nil, subject)
+	if err != nil {
+		return nil, meta, err
+	}
+	result := new(ioriv1.RegistrationRecovery)
+	if wireJSON.Unmarshal(raw, result) != nil || !proto.Equal(result.GetAddress(), address) ||
+		(!application && result.Application != nil) || (application && result.Environment != nil && result.Application == nil) ||
+		!validRegistrationRecoveryStage(result.GetApplication(), reservationID) ||
+		!validRegistrationRecoveryStage(result.GetEnvironment(), reservationID) ||
+		(result.Application != nil && result.Application.GetOperationId() == result.GetEnvironment().GetOperationId()) ||
+		(claimKey != "" && (result.Application == nil || result.Environment == nil)) ||
+		(claimKey == "" && result.GetWorkloadClaimed()) {
+		if claimKey != "" {
+			return nil, meta, ambiguousMutation()
+		}
+		return nil, meta, protocolError("invalid Iori registration recovery response")
+	}
+	return result, meta, nil
+}
+
+func validRegistrationRecoveryStage(stage *ioriv1.RegistrationRecoveryStage, reservationID string) bool {
+	if stage == nil {
+		return true
+	}
+	version := stage.GetKanameSourceVersion()
+	return ids.IsValid(stage.GetOperationId(), "ior") && stage.GetOperationId() != reservationID &&
+		version.CheckValid() == nil && registrationversion.Valid(version.AsTime())
+}

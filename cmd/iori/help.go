@@ -154,9 +154,13 @@ func showHelp(args []string, mode helpMode, stdout, stderr io.Writer) int {
 			showReservationHelp(stdout, prefix)
 		}
 	case "resume":
+		fmt.Fprintln(stdout, "Use the original intent file for a saved request. For an App or Env reservation, save the reservation receipt's .operation.id.")
 		if inside {
-			fmt.Fprintln(stdout, "For a reservation, use the original intent file in the same console session and sign in with the original user and OAuth clients. Reattaching starts a new session with a fresh workspace.")
+			fmt.Fprintln(stdout, "Reattaching starts a new session with a fresh workspace.")
 		}
+		fmt.Fprintln(stdout, "After reconnecting, sign in with the original user and the same primary and registration OAuth clients.")
+		fmt.Fprintln(stdout, "Run resume --operation RESERVATION_OPERATION_ID. The confirmation operation ID cannot resume a reservation.")
+		fmt.Fprintln(stdout, "If a workload identity request has no confirmed outcome, keep the original journal for recovery. Do not issue another identity.")
 	}
 	return 0
 }

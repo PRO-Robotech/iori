@@ -65,7 +65,11 @@ func runMutation(ctx context.Context, cmd command, stdout, stderr io.Writer) int
 	case "promote":
 		result, err = promote(ctx, session, cmd, spec, stderr)
 	case "resume":
-		result, err = resume(ctx, session, cmd.intentFile, cmd.wait, stderr)
+		if cmd.operationID != "" {
+			result, err = resumeRegistrationOperation(ctx, session, cmd.operationID, stderr)
+		} else {
+			result, err = resume(ctx, session, cmd.intentFile, cmd.wait, stderr)
+		}
 	}
 	code = mutationExitCode(err)
 	if err != nil {

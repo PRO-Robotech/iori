@@ -24,6 +24,7 @@ const (
 	ApplicationService_Create_FullMethodName                 = "/kacho.cloud.iori.v1.ApplicationService/Create"
 	ApplicationService_Get_FullMethodName                    = "/kacho.cloud.iori.v1.ApplicationService/Get"
 	ApplicationService_ConfirmRegistration_FullMethodName    = "/kacho.cloud.iori.v1.ApplicationService/ConfirmRegistration"
+	ApplicationService_RecoverRegistration_FullMethodName    = "/kacho.cloud.iori.v1.ApplicationService/RecoverRegistration"
 	ApplicationService_EnrollWorkloadIdentity_FullMethodName = "/kacho.cloud.iori.v1.ApplicationService/EnrollWorkloadIdentity"
 )
 
@@ -35,6 +36,7 @@ type ApplicationServiceClient interface {
 	Create(ctx context.Context, in *CreateApplicationRequest, opts ...grpc.CallOption) (*operation.Operation, error)
 	Get(ctx context.Context, in *GetApplicationRequest, opts ...grpc.CallOption) (*Application, error)
 	ConfirmRegistration(ctx context.Context, in *ConfirmApplicationRegistrationRequest, opts ...grpc.CallOption) (*operation.Operation, error)
+	RecoverRegistration(ctx context.Context, in *RecoverRegistrationRequest, opts ...grpc.CallOption) (*RegistrationRecovery, error)
 	EnrollWorkloadIdentity(ctx context.Context, in *EnrollWorkloadIdentityRequest, opts ...grpc.CallOption) (*operation.Operation, error)
 }
 
@@ -86,6 +88,16 @@ func (c *applicationServiceClient) ConfirmRegistration(ctx context.Context, in *
 	return out, nil
 }
 
+func (c *applicationServiceClient) RecoverRegistration(ctx context.Context, in *RecoverRegistrationRequest, opts ...grpc.CallOption) (*RegistrationRecovery, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(RegistrationRecovery)
+	err := c.cc.Invoke(ctx, ApplicationService_RecoverRegistration_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *applicationServiceClient) EnrollWorkloadIdentity(ctx context.Context, in *EnrollWorkloadIdentityRequest, opts ...grpc.CallOption) (*operation.Operation, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(operation.Operation)
@@ -104,6 +116,7 @@ type ApplicationServiceServer interface {
 	Create(context.Context, *CreateApplicationRequest) (*operation.Operation, error)
 	Get(context.Context, *GetApplicationRequest) (*Application, error)
 	ConfirmRegistration(context.Context, *ConfirmApplicationRegistrationRequest) (*operation.Operation, error)
+	RecoverRegistration(context.Context, *RecoverRegistrationRequest) (*RegistrationRecovery, error)
 	EnrollWorkloadIdentity(context.Context, *EnrollWorkloadIdentityRequest) (*operation.Operation, error)
 	mustEmbedUnimplementedApplicationServiceServer()
 }
@@ -126,6 +139,9 @@ func (UnimplementedApplicationServiceServer) Get(context.Context, *GetApplicatio
 }
 func (UnimplementedApplicationServiceServer) ConfirmRegistration(context.Context, *ConfirmApplicationRegistrationRequest) (*operation.Operation, error) {
 	return nil, status.Error(codes.Unimplemented, "method ConfirmRegistration not implemented")
+}
+func (UnimplementedApplicationServiceServer) RecoverRegistration(context.Context, *RecoverRegistrationRequest) (*RegistrationRecovery, error) {
+	return nil, status.Error(codes.Unimplemented, "method RecoverRegistration not implemented")
 }
 func (UnimplementedApplicationServiceServer) EnrollWorkloadIdentity(context.Context, *EnrollWorkloadIdentityRequest) (*operation.Operation, error) {
 	return nil, status.Error(codes.Unimplemented, "method EnrollWorkloadIdentity not implemented")
@@ -223,6 +239,24 @@ func _ApplicationService_ConfirmRegistration_Handler(srv interface{}, ctx contex
 	return interceptor(ctx, in, info, handler)
 }
 
+func _ApplicationService_RecoverRegistration_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(RecoverRegistrationRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ApplicationServiceServer).RecoverRegistration(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ApplicationService_RecoverRegistration_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ApplicationServiceServer).RecoverRegistration(ctx, req.(*RecoverRegistrationRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _ApplicationService_EnrollWorkloadIdentity_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(EnrollWorkloadIdentityRequest)
 	if err := dec(in); err != nil {
@@ -263,6 +297,10 @@ var ApplicationService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "ConfirmRegistration",
 			Handler:    _ApplicationService_ConfirmRegistration_Handler,
+		},
+		{
+			MethodName: "RecoverRegistration",
+			Handler:    _ApplicationService_RecoverRegistration_Handler,
 		},
 		{
 			MethodName: "EnrollWorkloadIdentity",

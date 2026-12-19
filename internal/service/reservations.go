@@ -86,6 +86,9 @@ func (a *Applications) Create(ctx context.Context, request *ioriv1.CreateApplica
 		return nil, err
 	}
 	appID, environmentID := ids.NewHyphenID("iap"), ids.NewHyphenID("ien")
+	if err := validateReservationRecovery(caller, request.RecoveryProfile); err != nil {
+		return nil, err
+	}
 	name, err := reservationName(request.Name, appID, "/name")
 	if err != nil {
 		return nil, err
@@ -102,6 +105,7 @@ func (a *Applications) Create(ctx context.Context, request *ioriv1.CreateApplica
 		ApplicationID: appID, EnvironmentID: environmentID,
 	}, request.Name, request.InitialEnvironmentName)
 	mutation.ApplicationName, mutation.EnvironmentName = name, environmentName
+	mutation.RecoveryProfile = request.GetRecoveryProfile()
 	receipt, err := s.reservations.repo.ReserveApplication(ctx, mutation)
 	if err != nil {
 		return nil, reservationError(err)
@@ -122,6 +126,9 @@ func (s *Service) Create(ctx context.Context, request *ioriv1.CreateEnvironmentR
 		return nil, err
 	}
 	address.EnvironmentID = ids.NewHyphenID("ien")
+	if err := validateReservationRecovery(caller, request.RecoveryProfile); err != nil {
+		return nil, err
+	}
 	name, err := reservationName(request.Name, address.EnvironmentID, "/name")
 	if err != nil {
 		return nil, err
@@ -131,6 +138,7 @@ func (s *Service) Create(ctx context.Context, request *ioriv1.CreateEnvironmentR
 	}
 	mutation := newReservation(caller, address, request.Name)
 	mutation.EnvironmentName = name
+	mutation.RecoveryProfile = request.GetRecoveryProfile()
 	receipt, err := s.reservations.repo.ReserveEnvironment(ctx, mutation)
 	if err != nil {
 		return nil, reservationError(err)

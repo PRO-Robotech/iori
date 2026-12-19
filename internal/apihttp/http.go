@@ -37,13 +37,14 @@ const (
 )
 
 var (
-	envPath           = regexp.MustCompile(`^/iori/v1/environments/[^/:]+(?::(validateSpec|replaceSpec|confirmRegistration|assignController))?$`)
-	envRecordsPath    = regexp.MustCompile(`^/iori/v1/environments/[^/:]+/(specRevisions|auditEvents)(?:/([^/:]+))?$`)
-	envAssignmentPath = regexp.MustCompile(`^/iori/v1/environments/[^/:]+/controllerAssignment$`)
-	envStatusPath     = regexp.MustCompile(`^/iori/v1/environments/[^/:]+/status$`)
-	appPath           = regexp.MustCompile(`^/iori/v1/applications/[^/:]+(?::(confirmRegistration|enrollWorkloadIdentity))?$`)
-	vaultItemPath     = regexp.MustCompile(`^/iori/v1/(secrets|configs)/[^/:]+(?::(readValue|confirmRegistration))?$`)
-	opPath            = regexp.MustCompile(`^/operations/[^/:]+(?::(cancel))?$`)
+	envPath                 = regexp.MustCompile(`^/iori/v1/environments/[^/:]+(?::(validateSpec|replaceSpec|confirmRegistration|assignController))?$`)
+	envRecordsPath          = regexp.MustCompile(`^/iori/v1/environments/[^/:]+/(specRevisions|auditEvents)(?:/([^/:]+))?$`)
+	envAssignmentPath       = regexp.MustCompile(`^/iori/v1/environments/[^/:]+/controllerAssignment$`)
+	envStatusPath           = regexp.MustCompile(`^/iori/v1/environments/[^/:]+/status$`)
+	appPath                 = regexp.MustCompile(`^/iori/v1/applications/[^/:]+(?::(confirmRegistration|enrollWorkloadIdentity))?$`)
+	vaultItemPath           = regexp.MustCompile(`^/iori/v1/(secrets|configs)/[^/:]+(?::(readValue|confirmRegistration))?$`)
+	recoverRegistrationPath = regexp.MustCompile(`^/iori/v1/reservations/[^/:]+:recoverRegistration$`)
+	opPath                  = regexp.MustCompile(`^/operations/[^/:]+(?::(cancel))?$`)
 )
 
 // New registers the generated handlers through the same edge used by the server.
@@ -246,7 +247,8 @@ func (e *edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if (r.Method == http.MethodPost && (r.URL.Path == "/iori/v1/applications" || r.URL.Path == "/iori/v1/environments" ||
 		strings.HasSuffix(r.URL.Path, ":replaceSpec") || strings.HasSuffix(r.URL.Path, ":confirmRegistration") ||
 		strings.HasSuffix(r.URL.Path, ":assignController"))) || e.vaultMutation(r.Method, r.URL.Path) ||
-		rpc == ioriv1.ApplicationService_EnrollWorkloadIdentity_FullMethodName {
+		rpc == ioriv1.ApplicationService_EnrollWorkloadIdentity_FullMethodName ||
+		rpc == ioriv1.ApplicationService_RecoverRegistration_FullMethodName {
 		values := r.Header.Values("Idempotency-Key")
 		if len(values) == 1 {
 			key = values[0]
@@ -298,6 +300,9 @@ func (e *edge) route(method, path string) (protoreflect.MessageDescriptor, strin
 		}
 	}
 	if e.reservationsEnabled && method == http.MethodPost {
+		if e.confirmationEnabled && recoverRegistrationPath.MatchString(path) {
+			return (*ioriv1.RecoverRegistrationInput)(nil).ProtoReflect().Descriptor(), ioriv1.ApplicationService_RecoverRegistration_FullMethodName, true
+		}
 		switch path {
 		case "/iori/v1/applications":
 			return (*ioriv1.CreateApplicationRequest)(nil).ProtoReflect().Descriptor(), ioriv1.ApplicationService_Create_FullMethodName, true
