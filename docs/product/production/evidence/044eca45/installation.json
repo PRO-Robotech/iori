@@ -1,0 +1,214 @@
+{
+  "archive": "61837a1519d2138fe0257d1105553f61e74d77d5babd0790d28c472eba6a6fc3",
+  "ci": 50540006000,
+  "cnpg": [
+    {
+      "desired": 2,
+      "leader": "iori-postgres-1",
+      "name": "iori-postgres",
+      "namespace": "prt-iori",
+      "phase": "Cluster in healthy state",
+      "ready": 2,
+      "running": [
+        "iori-postgres-1",
+        "iori-postgres-2"
+      ],
+      "sync": {
+        "dataDurability": "required",
+        "failoverQuorum": false,
+        "maxStandbyNamesFromCluster": 1,
+        "method": "first",
+        "number": 1
+      }
+    },
+    {
+      "desired": 1,
+      "leader": "kaname-postgres-1",
+      "name": "kaname-postgres",
+      "namespace": "prt-kaname",
+      "phase": "Cluster in healthy state",
+      "ready": 1,
+      "running": [
+        "kaname-postgres-1"
+      ],
+      "sync": null
+    }
+  ],
+  "completedScenarios": [
+    "worker",
+    "web",
+    "promote",
+    "catalog"
+  ],
+  "diagnostics": {
+    "revocation": {
+      "exitCode": 0,
+      "seconds": 1120
+    },
+    "web-update": {
+      "exitCode": 0,
+      "seconds": 405
+    }
+  },
+  "diagnosticsCountAsReleaseEvidence": false,
+  "evidenceSHA256": {
+    "accept-1.log": "be0d6eaa57ee74cfab815d1afe07fa6fc850d395840bf58bc75a0fab17e45bb9",
+    "accept-2.log": "64d324301ebfe3dd2b4f2ac4191cd6088f7c3506dbc1be7d11f4c244c6081e84",
+    "accept-3.log": "ad81e5e7c5833a6b8320f51aeeec20753b699eddcb0c48adbc1cbc2b9363dacf",
+    "accept.log": "811df0bdac66a2fbc6ac8f4cf202df26577396af165873334ae8650cf94e43ab",
+    "certificates.json": "aa5bbdf03f2def68dbc3975af92ad75c868e9b9befa54154291e0c67387bff95",
+    "ci-checks.json": "b427c693529c5f75107304bc5335e95fe88f00fae40a245fadd8f081d019e1ff",
+    "cnpg.json": "0867a3104fe243c663dc128fddf6da14c669d2b7e0a7870e92a6c20061b6b8fc",
+    "diag-revocation.log": "0fbdbf369b1ed8460ef52e1cf2d630c15535976063d0310bca0901a6ddea9c95",
+    "diag-web-update.log": "ab5ed92340fa25940004ea6ee710a8b75a92e97d0ccac652093de7e76da55d4a",
+    "install.log": "702fd6450a51e20e08111915f4ca395fe220d51c9ac4122544e2dc2d6e92c920",
+    "jobs.json": "b6f90b563bdb214c8c349ebd70e51104c2161b1490a2e602a290d4ef89c02b89",
+    "observations.json": "14d6580247fbc20ca43d403f10cb605c0523630b501f9d24160444813b1c046c",
+    "pods.json": "c792227e899ea37bc5ff26dddb2ca2d8c921ac3970d3567608be65c67bc854fb",
+    "releases.json": "03f24051e58b9d1b5ef0be5b56f8c354d3bec52f18cf9108ec31b0af1e831b4e",
+    "team-diag-registered.log": "c5dc4f1c7dd70d80346230a0164f7ff8ca38887a501aca412cda8b802714a9c7",
+    "team-diag-v70.log": "7ea7bceafe24de802f91eabbcffdf33eb8d416dc52de51e12b6d5cdcb5ed2ce7",
+    "trust.json": "52c3f63591f464163deaaed2fe043f5721838cbddbb25f5845e80dbaca2d280c",
+    "wal.json": "e8e1bb6d019da85362376e78ac56135838933a6f8774580d8b06c8416300f2e0",
+    "workloads.json": "25e867456429ffa3b497bb2d5004971bcf0e1e7a1c8b30e48d3193a50dcfc93c"
+  },
+  "failedScenario": "account-replay",
+  "failure": "The assertion expected HTTP 403 for a project viewer before registration. The CLI closed before the next login. Separate checks reproduced HTTP 404 with no registered application and HTTP 200 with an empty list for a registered project.",
+  "helm": [
+    {
+      "chart": "iori-oci-publish-0.2.0",
+      "name": "application-publisher",
+      "namespace": "prt-oci-publish",
+      "revision": "1",
+      "status": "deployed"
+    },
+    {
+      "chart": "iori-cert-manager-0.2.0",
+      "name": "cert-manager",
+      "namespace": "prt-cert-manager",
+      "revision": "1",
+      "status": "deployed"
+    },
+    {
+      "chart": "iori-cnpg-0.2.0",
+      "name": "cnpg",
+      "namespace": "prt-cnpg",
+      "revision": "1",
+      "status": "deployed"
+    },
+    {
+      "chart": "iori-envoy-0.2.0",
+      "name": "envoy",
+      "namespace": "prt-envoy",
+      "revision": "1",
+      "status": "deployed"
+    },
+    {
+      "chart": "iori-0.2.0",
+      "name": "iori",
+      "namespace": "prt-iori",
+      "revision": "1",
+      "status": "deployed"
+    },
+    {
+      "chart": "iori-kyverno-0.2.0",
+      "name": "iori-kyverno",
+      "namespace": "prt-kyverno",
+      "revision": "1",
+      "status": "deployed"
+    },
+    {
+      "chart": "iori-observability-0.2.0",
+      "name": "iori-observability",
+      "namespace": "prt-observability",
+      "revision": "1",
+      "status": "deployed"
+    },
+    {
+      "chart": "iori-kaname-0.2.0",
+      "name": "kaname",
+      "namespace": "prt-kaname",
+      "revision": "1",
+      "status": "deployed"
+    },
+    {
+      "chart": "iori-openbao-0.2.0",
+      "name": "openbao",
+      "namespace": "prt-openbao",
+      "revision": "1",
+      "status": "deployed"
+    },
+    {
+      "chart": "iori-trust-manager-0.2.0",
+      "name": "trust-manager",
+      "namespace": "prt-trust-manager",
+      "revision": "1",
+      "status": "deployed"
+    },
+    {
+      "chart": "iori-zot-0.2.0",
+      "name": "zot",
+      "namespace": "prt-zot",
+      "revision": "1",
+      "status": "deployed"
+    }
+  ],
+  "helmTests": 8,
+  "installationCompleted": "2026-12-20T00:47:58+03:00",
+  "installationSeconds": 676,
+  "installationStarted": "2026-12-20T00:36:42+03:00",
+  "jobCompletions": 11,
+  "jobs": 8,
+  "kindNamespaceUID": "16196398-ac3c-4f9f-adde-c76e0e8d0004",
+  "launcherDigest": "sha256:54bd86d9b4ba2cc9e690545a0ebafb76e4a7509e2afeb07ff06aa83b2caeb5bf",
+  "migrationReadyInBothAPIPods": true,
+  "packagedUserAcceptance": "failed-in-account-replay",
+  "pkis": {
+    "certificatesReady": {
+      "prt-cnpg": 1,
+      "prt-envoy": 4,
+      "prt-iori": 36,
+      "prt-kaname": 9,
+      "prt-kyverno": 2,
+      "prt-observability": 1,
+      "prt-oci-publish": 2,
+      "prt-openbao": 4,
+      "prt-trust-manager": 1,
+      "prt-zot": 2
+    },
+    "configMaps": 66,
+    "tlsListeners": 19,
+    "trustBundlesSynced": 29,
+    "webhookRoutes": 6
+  },
+  "platformAcceptanceSeconds": 62,
+  "podsAtSnapshot": 45,
+  "productionApproval": false,
+  "publication": "a62af4cfba4baf13b43d958b70e79e5e7d3ae4e8",
+  "release": "8c9f1d942105bea0ca2924f9b611ff0e39c69d33d0cf804f2648cf16b5e1f005",
+  "restarts": 0,
+  "sha256sums": "64f9f12e731486c0a8d6afb45fcab1a9ecf72b261a4c3569729dc3d03e892f2d",
+  "snapshot": "2026-12-20T00:48:08+03:00",
+  "source": "044eca450142dfdcb33ee467eb39ee658f66bc2e",
+  "tree": "7ad15dfef94df969bf81ad934f693ca73711305d",
+  "trustedBuild": false,
+  "userAcceptanceSeconds": 1300,
+  "wal": {
+    "active": true,
+    "gen": "1",
+    "name": "iori-mvp",
+    "primary": {
+      "fsync": true,
+      "fullPageWrites": true,
+      "nodeName": "iori-postgres",
+      "recovery": false,
+      "synchronousStandbyNames": "FIRST 1 (\"iori-postgres-2\")"
+    },
+    "profile": "kind-single-node",
+    "standby": {
+      "applicationName": "iori-postgres-2",
+      "remote": false
+    },
+    "version": 2
+  }
+}

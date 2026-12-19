@@ -1,0 +1,43 @@
+{
+  "registryPrefixSource": ".github/scripts/publish-dockerhub.py",
+  "publisherSHA256": "33cc0989faa1c7e36533de1ba9c92f5073e97e08b4860d28e63070e2cfbd6be2",
+  "namespaceMaskedByCI": true,
+  "runID": 50540006000,
+  "verificationJob": 155945469641,
+  "job_id": 155952536088,
+  "steps": [
+    [
+      "Match the clean rebuild to both CI and the independent candidate archive",
+      "success"
+    ],
+    [
+      "Test the publisher offline and check all seven pinned layouts",
+      "success"
+    ],
+    [
+      "Verify regctl v0.12.0",
+      "success"
+    ],
+    [
+      "Copy the pinned manifests and verify Docker Hub by tag and digest",
+      "success"
+    ],
+    [
+      "Pull every image anonymously by digest and validate the complete OCI content",
+      "success"
+    ]
+  ],
+  "manifest": [
+    "docker.io/prorobotech/iori-adapter@sha256:da44f79cc2c053399f240b96d1739ed6670d37a7facaabe4bab3505076326e67",
+    "docker.io/prorobotech/iori-admin@sha256:45658229e05b903c7780133303a23db961cbe31c66ac4a12ae880321004e1858",
+    "docker.io/prorobotech/iori-controller@sha256:9a5049f469dc13cc36394c280e8ad35d2119700388ecdc370d36d57d4c6f0f45",
+    "docker.io/prorobotech/iori-api@sha256:4c4c40eb65ba29f2032f83e57b89352afa3a4683873f8d117b2770c22158fda4",
+    "docker.io/prorobotech/iori-launch-init@sha256:54bd86d9b4ba2cc9e690545a0ebafb76e4a7509e2afeb07ff06aa83b2caeb5bf",
+    "docker.io/prorobotech/iori-vault-projection-owner@sha256:00f007a72f2c5f05259bb1eea5e0c706f0eee72798fe0c0ec699c13ceea157f2",
+    "docker.io/prorobotech/iori-wal-owner@sha256:c6a84da64e02de53f787496d46951fad072c004ae82a489b2b6ea89f8b9c6170"
+  ],
+  "archive": "61837a1519d2138fe0257d1105553f61e74d77d5babd0790d28c472eba6a6fc3",
+  "source": "044eca450142dfdcb33ee467eb39ee658f66bc2e",
+  "tree": "7ad15dfef94df969bf81ad934f693ca73711305d",
+  "release": "a62af4cfba4baf13b43d958b70e79e5e7d3ae4e8"
+}
