@@ -1559,8 +1559,15 @@ def verify_public_gateway_pods(read):
                 and containers[0].get("args") == ["public-gateway"]
                 and container_statuses[0].get("name") == PUBLIC_GATEWAY and container_statuses[0].get("ready") is True
                 and "running" in container_statuses[0].get("state", {})
-                and not containers[0].get("env") and not containers[0].get("envFrom"),
+                and not containers[0].get("command") and not containers[0].get("envFrom"),
                 "public gateway runtime is not ready or has unexpected configuration")
+        # These two non-secret, pinned Kaname subjects delimit the project
+        # grants the gateway can recognize. Reject extra variables, valueFrom,
+        # aliases, duplicates, and reader/controller substitutions.
+        require(containers[0].get("env") == [
+            {"name": "IORI_GATEWAY_READER_ID", "value": REGISTRATION_READER},
+            {"name": "IORI_GATEWAY_CONTROLLER_ID", "value": KIND_CONTROLLER},
+        ], "public gateway grant subjects differ from the installed Kind profile")
         verify_public_gateway_mounts(containers[0], {"gateway": ("/var/run/iori/gateway", True)})
         volumes = pod_spec.get("volumes", [])
         runtime_volumes = [volume for volume in volumes if volume.get("name") == "gateway"]

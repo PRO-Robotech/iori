@@ -551,6 +551,10 @@ class PublicGatewayTest(unittest.TestCase):
                     ]},
                 ],
                 "containers": [{"name": "iori-gateway", "args": ["public-gateway"],
+                                "env": [
+                                    {"name": "IORI_GATEWAY_READER_ID", "value": "svadb6b252c4ed0dc58f"},
+                                    {"name": "IORI_GATEWAY_CONTROLLER_ID", "value": "svaf64f2e840c05dbaf8"},
+                                ],
                                 "volumeMounts": [mount("gateway", "/var/run/iori/gateway", True)]}],
                 "volumes": [{"name": "gateway", "projected": {"sources": [
                     source("configMap", "trust-backend-servers", **{"ca.crt": "backend-ca.crt"}),
@@ -667,6 +671,32 @@ class PublicGatewayTest(unittest.TestCase):
                 self.setUp()
                 fault()
                 with self.assertRaisesRegex(acceptance.AcceptanceFailure, expected):
+                    acceptance.verify_public_gateway(self.runner)
+
+    def test_gateway_requires_only_installed_public_subject_ids(self):
+        def substitute_subjects(env):
+            env[0]["value"], env[1]["value"] = env[1]["value"], env[0]["value"]
+
+        for mutate in (
+            lambda env: env.clear(),
+            lambda env: env.pop(),
+            lambda env: env.append(dict(env[0])),
+            lambda env: env.append({"name": "OTHER", "value": "untrusted"}),
+            lambda env: env[1].update(name=env[0]["name"]),
+            lambda env: env[0].update(valueFrom={"secretKeyRef": {"name": "other", "key": "id"}}),
+            lambda env: env[1].update(value="sva12345678901234567"),
+            substitute_subjects,
+        ):
+            with self.subTest(mutate=mutate):
+                self.setUp()
+                mutate(self.pods[1]["spec"]["containers"][0]["env"])
+                with self.assertRaisesRegex(acceptance.AcceptanceFailure, "grant subjects"):
+                    acceptance.verify_public_gateway(self.runner)
+        for extra in ({"envFrom": [{"configMapRef": {"name": "other"}}]}, {"command": ["/bin/other"]}):
+            with self.subTest(extra=extra):
+                self.setUp()
+                self.pods[0]["spec"]["containers"][0].update(extra)
+                with self.assertRaisesRegex(acceptance.AcceptanceFailure, "unexpected configuration"):
                     acceptance.verify_public_gateway(self.runner)
 
     def test_rejects_old_jobs_unsealed_rebound_and_duplicate_receipts(self):
