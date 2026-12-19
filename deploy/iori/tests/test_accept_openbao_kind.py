@@ -3228,15 +3228,22 @@ class WorkloadRevocationAcceptanceTest(unittest.TestCase):
         runner.observe = Mock()
         runner.observe_revoked_revision = Mock(side_effect=[failure or set(), {"candidate Pod", "launcher failed"}])
         runner.revoked_candidate_pods = Mock(return_value=set())
-        runner.verify_existing_grant = Mock()
+        revoked = set()
+
+        def verify_existing_grant(_console, _kind, _target, grant, **_kwargs):
+            if grant["bindingId"] in revoked:
+                raise acceptance.WorkloadGrantRevoked("the exact Kaname workload grant was revoked")
+
+        runner.verify_existing_grant = Mock(side_effect=verify_existing_grant)
         runner.verify_revoked_grant = Mock()
 
         def grant_reply(_console, _phase, _workload, operation, *args):
             grant = next(grant for _, target, grant, _ in self.items if args[:len(target)] == target)
             if operation == "revoke":
                 receipt = {**grant, "status": "REVOKED"}
-                if bad_receipt:
+                if bad_receipt and grant["bindingId"] not in revoked:
                     receipt["credential"] = "private-test-credential"
+                revoked.add(grant["bindingId"])
                 return receipt
             if failed_restore:
                 raise acceptance.AcceptanceFailure("could not restore the exact grant")
@@ -3293,6 +3300,86 @@ class WorkloadRevocationAcceptanceTest(unittest.TestCase):
                 self.assertNotIn("private-test-credential", stdout.getvalue())
                 if fail or bad_receipt:
                     self.assertNotIn("OBSERVATION", stdout.getvalue())
+
+    def test_lost_revocation_reply_only_repeats_the_exact_revoke_after_revoked_read_back(self):
+        _, target, grant, _ = self.items[0]
+        revoke = ("workload", "revoke", *target, "--binding", grant["bindingId"])
+        restore = ("workload", "grant", *target)
+        primary = acceptance.AcceptanceFailure("the original revoke response was lost")
+        denied = acceptance.AcceptanceFailure("exact read failed")
+        revoked = acceptance.WorkloadGrantRevoked("the exact Kaname workload grant was revoked")
+        for state, probe, expected in (("active", None, [revoke]), ("unknown", denied, [revoke]),
+                                       ("revoked", revoked, [revoke, revoke, restore])):
+            with self.subTest(state=state):
+                self.configure_trial()
+                command = self.runner.command
+                normal_reply = command.side_effect
+
+                def reply(console, phase, *args):
+                    self.runner.phase(phase)
+                    if command.call_count == 1:
+                        self.assertEqual(args, revoke)
+                        raise primary
+                    return normal_reply(console, phase, *args)
+
+                command.side_effect = reply
+                self.runner.verify_existing_grant.side_effect = [None, None, probe, None, None]
+                log = io.StringIO()
+                with (redirect_stdout(io.StringIO()), redirect_stderr(log),
+                      self.assertRaises(acceptance.AcceptanceFailure) as error):
+                    self.runner.revocation_trial(self.console, self.ADDRESS, self.IMAGE, "1")
+                self.assertIs(error.exception, primary)
+                self.assertEqual(self.runner.stage, "revoke only the secret grant")
+                self.assertEqual([entry.args[2:] for entry in command.call_args_list], expected)
+                self.runner.verify_existing_grant.assert_any_call(
+                    self.console, "secret", target, grant, phase="read the exact secret grant after the unconfirmed revocation")
+                self.assertEqual("exact read failed" in log.getvalue(), state == "unknown")
+                self.assertEqual(self.runner.write_revision.call_args.args[2], "rollback")
+
+    def test_already_current_is_only_accepted_during_cleanup_of_the_original_ready_revision(self):
+        for wrong_address, not_ready in ((False, False), (True, False), (False, True)):
+            with self.subTest(wrong_address=wrong_address, not_ready=not_ready):
+                self.configure_trial()
+                runner = self.runner
+                primary = acceptance.AcceptanceFailure("the bound baseline was interrupted")
+                address = dict(self.ADDRESS)
+                if wrong_address:
+                    address["projectId"] = "prj" + "2" * 17
+                reply = {"revision": "1", "operation": {
+                    "id": "ior" + "1" * 17, "done": True, "principalType": "user",
+                    "principalId": "usr" + "1" * 17, "createdBy": "usr" + "1" * 17,
+                    "response": {"@type": acceptance.REPLACE_RECEIPT, "address": address,
+                                 "result": "already_current", "revision": "1", "committedAt": "2026-12-19T01:00:00Z"},
+                }}
+
+                def write(_console, phase, action, *_args, **_options):
+                    runner.phase(phase)
+                    if action == "deploy":
+                        raise primary
+                    return reply
+
+                runner.write_revision.side_effect = write
+                runner.verify_replace_receipt.side_effect = acceptance.Acceptance.verify_replace_receipt.__get__(runner)
+                if not_ready:
+                    runner.verify_replay_ready.side_effect = [None, acceptance.AcceptanceFailure("original revision not ready")]
+                stdout, stderr = io.StringIO(), io.StringIO()
+                with redirect_stdout(stdout), redirect_stderr(stderr), self.assertRaises(acceptance.AcceptanceFailure) as error:
+                    runner.revocation_trial(self.console, self.ADDRESS, self.IMAGE, "1")
+                self.assertIs(error.exception, primary)
+                self.assertEqual(runner.stage, "commit the worker declaration for revocation-baseline")
+                self.assertEqual("RECOVERY FAILED" in stderr.getvalue(), wrong_address or not_ready)
+                self.assertEqual("original unbound revision still ready" in stdout.getvalue(), not (wrong_address or not_ready))
+                if not wrong_address:
+                    runner.verify_replay_ready.assert_called_with(
+                        self.console, self.ADDRESS, "1", "confirm the original unbound revision is still ready")
+                runner.observe.assert_not_called()
+
+    def test_success_still_requires_a_new_unbound_rollback_revision(self):
+        self.configure_trial()
+        self.runner.write_revision.side_effect = [{"revision": revision} for revision in ("2", "3", "4", "4")]
+        with (redirect_stdout(io.StringIO()),
+              self.assertRaisesRegex(acceptance.AcceptanceFailure, "the unbound rollback did not create a new revision")):
+            self.runner.revocation_trial(self.console, self.ADDRESS, self.IMAGE, "1")
 
 
 class VaultItemTest(unittest.TestCase):

@@ -95,6 +95,50 @@ func TestAdminWorkloadRejectsFilesOutsideAttachedSession(t *testing.T) {
 	}
 }
 
+func TestWorkloadRevokeRecoveryGuidesExactConfirmationInTheSameConsole(t *testing.T) {
+	const (
+		env     = "ien-00000000000000001"
+		binding = "acb00000000000000001"
+	)
+	for _, tc := range []struct {
+		name        string
+		interactive bool
+		operation   string
+		err         error
+		want        bool
+	}{
+		{"lost response", true, "", ioriclient.ErrAmbiguous, true},
+		{"accepted operation and lost confirmation", true, "iop00000000000000001", context.DeadlineExceeded, true},
+		{"no accepted operation", true, "", ioriclient.ErrNativeKanameRequestDenied, false},
+		{"scripted console", false, "", ioriclient.ErrAmbiguous, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, target := range []string{"--secret ise-00000000000000001", "--config icf-00000000000000001", "--database notes-db"} {
+				args := "--app-intent first.intent.json --env " + env + " " + target + " --binding " + binding
+				options, err := parseAdminWorkload(strings.Fields("revoke " + args))
+				if err != nil {
+					t.Fatal(err)
+				}
+				options.intentFile = filepath.Join(t.TempDir(), options.intentFile)
+				ctx := context.WithValue(t.Context(), reservationGuidanceKey{}, tc.interactive)
+				var output bytes.Buffer
+				reportWorkloadRevokeRecovery(ctx, &output, options, ioriclient.KanameProjectGrantTicket{
+					BindingID: binding, OperationID: tc.operation,
+				}, tc.err)
+				want := ""
+				if tc.want {
+					want = "Verify the exact workload binding in this console.\n  workload grant " + args + "\n" +
+						"Run the following command only after Kaname confirms that it revoked the exact workload grant.\n" +
+						"  workload revoke " + args + "\n"
+				}
+				if output.String() != want {
+					t.Fatalf("recovery guidance = %q, want %q", output.String(), want)
+				}
+			}
+		})
+	}
+}
+
 func TestAdminWorkloadGrantMaterializationUsesRemainingBudget(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const subject, bindingID = "user:usr00000000000000001", "acb00000000000000001"

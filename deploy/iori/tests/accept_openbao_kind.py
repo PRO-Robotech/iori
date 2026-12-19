@@ -3707,7 +3707,27 @@ class Acceptance:
                 "expected two distinct grants for one enrolled workload ServiceAccount")
 
         revision = first
-        try:
+
+        def rollback(failed):
+            result = self.write_revision(console, "roll back the synthetic worker to the unbound declaration", "rollback",
+                                         "--env", env, "--to", first, intent="revocation-clean.intent.json", timeout=105)
+            clean = result["revision"]
+            already_unbound = failed and revision == clean == first
+            if already_unbound:
+                self.verify_replace_receipt(result, address, first, "already_current")
+                self.verify_replay_ready(console, address, first, "confirm the original unbound revision is still ready")
+            else:
+                require(int(clean) > int(revision), "the unbound rollback did not create a new revision")
+                self.verify_replace_receipt(result, address, clean, "saved")
+                self.observe(console, env, clean)
+            self.verify_delivery(account, app, env, clean, image, bound=False)
+            require(self.service_account_uid(account, app) == uid, "the clean rollback replaced the ServiceAccount")
+            if already_unbound:
+                print("RECOVERY original unbound revision still ready on the original ServiceAccount", flush=True)
+            else:
+                print("RECOVERY unbound rollback ready on the original ServiceAccount", flush=True)
+
+        with self.revocation_cleanup(rollback):
             baseline = worker_spec(image, bindings=bindings)
             revision = self.commit_revocation_spec(console, address, baseline, first, "revocation-baseline")
             self.read_revocation_spec(console, address, revision, baseline)
@@ -3718,17 +3738,24 @@ class Acceptance:
                 spec = worker_spec(image, bindings=bindings, replicas=replicas)
                 revision, pods = self.revoke_workload_and_recover(
                     console, address, spec, grants, kind, other, revision, pods, uid)
+
+    @contextmanager
+    def revocation_cleanup(self, recover):
+        failed = False
+        try:
+            yield
+        except BaseException:
+            failed = True
+            raise
         finally:
             previous_stage = self.stage
-            result = self.write_revision(console, "roll back the synthetic worker to the unbound declaration", "rollback",
-                                         "--env", env, "--to", first, intent="revocation-clean.intent.json", timeout=105)
-            clean = result["revision"]
-            require(int(clean) > int(revision), "the unbound rollback did not create a new revision")
-            self.verify_replace_receipt(result, address, clean, "saved")
-            self.observe(console, env, clean)
-            self.verify_delivery(account, app, env, clean, image, bound=False)
-            require(self.service_account_uid(account, app) == uid, "the clean rollback replaced the ServiceAccount")
-            print("RECOVERY unbound rollback ready on the original ServiceAccount", flush=True)
+            try:
+                recover(failed)
+            except Exception as error:
+                if not failed:
+                    raise
+                reason = str(error) if isinstance(error, AcceptanceFailure) else type(error).__name__
+                print("RECOVERY FAILED", self.stage, reason, file=sys.stderr, flush=True)
             self.stage = previous_stage
 
     def commit_revocation_spec(self, console, address, spec, previous, name):
@@ -3766,12 +3793,36 @@ class Acceptance:
         self.verify_existing_grant(console, kind, target, original)
         self.verify_existing_grant(console, other, *grants[other])
         revoked = False
-        try:
-            receipt = self.command(console, "revoke only the " + kind + " grant", "workload", "revoke",
-                                   *target, "--binding", original["bindingId"])
+
+        def confirm_revocation(phase):
+            receipt = self.command(console, phase, "workload", "revoke", *target, "--binding", original["bindingId"])
             check_catalog_grant(receipt, address, kind, reference["id"], "REVOKED")
             require(all(receipt.get(field) == original[field] for field in WORKLOAD_GRANT_IDENTITY_FIELDS),
                     "revocation did not confirm the exact grant")
+
+        def restore(_failed):
+            if not revoked:
+                try:
+                    self.verify_existing_grant(console, kind, target, original,
+                                               phase="read the exact " + kind + " grant after the unconfirmed revocation")
+                except WorkloadGrantRevoked:
+                    # The exact binding is already revoked. The same command now only reads it and clears the saved ticket.
+                    confirm_revocation("complete the confirmed " + kind + " revocation in this console")
+                else:
+                    return
+            restored = self.command(console, "restore the exact " + kind + " use grant on the enrolled identity",
+                                    "workload", "grant", *target)
+            check_catalog_grant(restored, address, kind, reference["id"], "ACTIVE")
+            require(all(restored[field] == original[field] for field in WORKLOAD_GRANT_IDENTITY_FIELDS
+                        if field != "bindingId"), "restoration changed the grant subject, target, or scope")
+            require(restored["bindingId"] != original["bindingId"], "restoration reused the revoked grant ID")
+            grants[kind] = target, restored
+            self.verify_existing_grant(console, kind, target, restored)
+            self.verify_existing_grant(console, other, *grants[other])
+            self.verify_revoked_grant(console, kind, target, original)
+
+        with self.revocation_cleanup(restore):
+            confirm_revocation("revoke only the " + kind + " grant")
             revoked = True
             self.verify_revoked_grant(console, kind, target, original)
             self.verify_existing_grant(console, other, *grants[other])
@@ -3794,21 +3845,6 @@ class Acceptance:
             else:
                 evidence = "no candidate Pod observed"
             print("OBSERVATION", kind, "exact Kaname workload use denial.", evidence, flush=True)
-        finally:
-            # A failed response can follow a committed revocation. Restore via the exact same target even then.
-            previous_stage = self.stage
-            restored = self.command(console, "restore the exact " + kind + " use grant on the enrolled identity",
-                                    "workload", "grant", *target)
-            check_catalog_grant(restored, address, kind, reference["id"], "ACTIVE")
-            require(all(restored[field] == original[field] for field in WORKLOAD_GRANT_IDENTITY_FIELDS
-                        if field != "bindingId"), "restoration changed the grant subject, target, or scope")
-            grants[kind] = target, restored
-            self.verify_existing_grant(console, kind, target, restored)
-            self.verify_existing_grant(console, other, *grants[other])
-            if revoked:
-                require(restored["bindingId"] != original["bindingId"], "restoration reused the revoked grant ID")
-                self.verify_revoked_grant(console, kind, target, original)
-            self.stage = previous_stage
 
         self.observe(console, env, revision)
         self.verify_replay_ready(console, address, revision, "verify the same desired revision recovered after restoring the grant")
@@ -3974,8 +4010,8 @@ class Acceptance:
                 and metadata.get("uid") and not metadata.get("deletionTimestamp"), "missing active ServiceAccount")
         return metadata["uid"]
 
-    def verify_existing_grant(self, console, kind, target, grant):
-        current = self.command(console, "verify the original " + kind + " grant after scaling",
+    def verify_existing_grant(self, console, kind, target, grant, *, phase=None):
+        current = self.command(console, phase or "verify the original " + kind + " grant after scaling",
                                "workload", "grant", *target, "--binding", grant["bindingId"])
         require(current.get("status") == "ACTIVE" and
                 all(current.get(field) == grant[field] for field in WORKLOAD_GRANT_IDENTITY_FIELDS),

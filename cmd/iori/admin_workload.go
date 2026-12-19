@@ -234,6 +234,7 @@ func executeAdminWorkload(ctx context.Context, primary profile, options adminWor
 		ticket, err = kaname.RevokeWorkloadGrant(revokeCtx, actor.SubjectID, grant, options.bindingID)
 		done()
 		if err != nil {
+			reportWorkloadRevokeRecovery(ctx, stderr, options, ticket, err)
 			return err
 		}
 		if err := clearRevokedWorkloadTicket(file, ticket.BindingID); err != nil {
@@ -296,6 +297,21 @@ func executeAdminWorkload(ctx context.Context, primary profile, options adminWor
 		BindingID: ticket.BindingID, OperationID: ticket.OperationID, Status: status, ProjectID: grant.ProjectID,
 		EnvironmentID: options.envID, ServiceAccountID: grant.Subject.GetId(), RoleID: grant.RoleID, Target: grant.Targets[0], DatabaseVersion: databaseVersion,
 	})
+}
+
+func reportWorkloadRevokeRecovery(ctx context.Context, out io.Writer, options adminWorkloadOptions,
+	ticket ioriclient.KanameProjectGrantTicket, err error,
+) {
+	interactive, _ := ctx.Value(reservationGuidanceKey{}).(bool)
+	if !interactive || (!errors.Is(err, ioriclient.ErrAmbiguous) && ticket.OperationID == "") {
+		return
+	}
+	args := fmt.Sprintf("--app-intent %s --env %s --%s %s --binding %s",
+		filepath.Base(options.intentFile), options.envID, options.itemKind, options.itemID, options.bindingID)
+	fmt.Fprintln(out, "Verify the exact workload binding in this console.")
+	fmt.Fprintln(out, "  workload grant", args)
+	fmt.Fprintln(out, "Run the following command only after Kaname confirms that it revoked the exact workload grant.")
+	fmt.Fprintln(out, "  workload revoke", args)
 }
 
 func resolveAdminWorkloadGrant(ctx context.Context, iori *ioriclient.Client, kaname *ioriclient.ChildRegistrationClient,
