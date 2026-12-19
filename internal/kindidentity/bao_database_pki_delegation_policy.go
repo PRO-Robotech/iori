@@ -24,6 +24,7 @@ const (
 )
 
 type databaseDataPKIRootAuthorization struct {
+	IssuerID           string
 	Controller         DatabaseEnrollmentDelegation
 	KubernetesAccessor string
 	PKIRoleParameters  map[string]string
@@ -42,7 +43,7 @@ func planDatabaseDataPKIRootAuthorization(issuerID, kubernetesAccessor string) (
 	identity := routeIssuerAlias(kubernetesAccessor, "service_account_name")
 	parameters := databaseDataPKIRoleParameters(identity, issuerID)
 	parameters["allowed_domains_template"] = "true"
-	authorization := databaseDataPKIRootAuthorization{KubernetesAccessor: kubernetesAccessor, PKIRoleParameters: parameters,
+	authorization := databaseDataPKIRootAuthorization{IssuerID: issuerID, KubernetesAccessor: kubernetesAccessor, PKIRoleParameters: parameters,
 		SignerPolicyName: databaseDataPKISignerPolicyName, SignerPolicyPath: databaseDataPKIPolicyPath + databaseDataPKISignerPolicyName}
 
 	var err error

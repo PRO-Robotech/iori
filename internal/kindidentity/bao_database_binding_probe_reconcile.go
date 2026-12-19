@@ -32,7 +32,7 @@ type DatabaseBindingEnrollmentReconcileConfig struct {
 	// Confirm reads the exact publication and its active assignment through
 	// the controller's independent authorities. Pin selects the record.
 	Confirm       func(context.Context, dborderowner.OpenBaoBindingFenceRequest) (DatabaseBindingEnrollmentConfirmation, error)
-	KubernetesJWT func(context.Context, string, string) (string, error)
+	KubernetesJWT DatabaseEnrollmentKubernetesJWT
 }
 
 type databaseBindingEnrollmentPlan struct {
@@ -73,8 +73,6 @@ func ReconcileBaoDatabaseBindingEnrollment(ctx context.Context, cfg DatabaseBind
 	if err != nil {
 		return err
 	}
-	ctx, stop := context.WithDeadline(ctx, before.ValidUntil)
-	defer stop()
 	checkCurrent := func(ctx context.Context) (time.Time, error) {
 		current, err := confirmDatabaseBindingEnrollment(ctx, cfg, plan.probes.pin)
 		if err != nil {
@@ -86,8 +84,7 @@ func ReconcileBaoDatabaseBindingEnrollment(ctx context.Context, cfg DatabaseBind
 		return current.ValidUntil, nil
 	}
 
-	login := DatabaseEnrollmentReconcileConfig{KubernetesJWT: cfg.KubernetesJWT}
-	issuer, err := bao.newDatabaseEnrollmentRoleIssuer(ctx, login)
+	issuer, err := bao.newDatabaseEnrollmentRoleIssuer(ctx, cfg.KubernetesJWT, before)
 	if err != nil {
 		return err
 	}
@@ -95,11 +92,11 @@ func ReconcileBaoDatabaseBindingEnrollment(ctx context.Context, cfg DatabaseBind
 	if err := issuer.issue(ctx, []DatabaseEnrollmentKubernetesRole{readRole, writeRole}, checkCurrent); err != nil {
 		return err
 	}
-	reader, readExpiry, err := bao.loginDatabaseEnrollment(ctx, login, readRole)
+	reader, readExpiry, err := bao.loginDatabaseEnrollment(ctx, cfg.KubernetesJWT, before, readRole)
 	if err != nil {
 		return err
 	}
-	writer, writeExpiry, err := bao.loginDatabaseEnrollment(ctx, login, writeRole)
+	writer, writeExpiry, err := bao.loginDatabaseEnrollment(ctx, cfg.KubernetesJWT, before, writeRole)
 	if err != nil {
 		return err
 	}
@@ -112,11 +109,10 @@ func ReconcileBaoDatabaseBindingEnrollment(ctx context.Context, cfg DatabaseBind
 	}
 
 	checkRoute := func(ctx context.Context) (time.Time, error) {
-		until, err := checkCurrent(ctx)
-		if err != nil {
+		if err := bao.checkDatabaseBindingRoute(ctx, reader, plan.probes); err != nil {
 			return time.Time{}, err
 		}
-		return until, bao.checkDatabaseBindingRoute(ctx, reader, plan.probes)
+		return checkCurrent(ctx)
 	}
 	if _, err := checkRoute(ctx); err != nil {
 		return err
@@ -130,11 +126,10 @@ func ReconcileBaoDatabaseBindingEnrollment(ctx context.Context, cfg DatabaseBind
 		return err
 	}
 	return issuer.issue(ctx, roles, func(ctx context.Context) (time.Time, error) {
-		until, err := checkRoute(ctx)
-		if err != nil {
+		if err := bao.verifyDatabaseBindingMetadata(ctx, reader, plan); err != nil {
 			return time.Time{}, err
 		}
-		return until, bao.verifyDatabaseBindingMetadata(ctx, reader, plan)
+		return checkRoute(ctx)
 	})
 }
 
@@ -279,7 +274,7 @@ func (p databaseBindingEnrollmentPlan) matchesRole(data map[string]any) bool {
 // ForBindingEnrollment restricts the controller token source to the two
 // bootstrap issuers and the two exact scoped controller sessions.
 func (s *BaoDatabaseEnrollmentTokenSource) ForBindingEnrollment(cfg DatabaseBindingEnrollmentReconcileConfig, pin dborderowner.OpenBaoBindingFenceRequest) (
-	func(context.Context, string, string) (string, error), error,
+	DatabaseEnrollmentKubernetesJWT, error,
 ) {
 	if s == nil || s.api.client == nil || cfg.Confirm == nil {
 		return nil, dborderowner.ErrInvalid
@@ -288,9 +283,9 @@ func (s *BaoDatabaseEnrollmentTokenSource) ForBindingEnrollment(cfg DatabaseBind
 	if err != nil {
 		return nil, err
 	}
-	return func(ctx context.Context, role, audience string) (string, error) {
+	return func(ctx context.Context, role, audience string, before DatabaseEnrollmentConfirmation) (string, time.Time, error) {
 		if ctx == nil || audience != (FoundationRole{Name: role}).Audience() {
-			return "", errDatabaseKubernetesAudience
+			return "", time.Time{}, errDatabaseKubernetesAudience
 		}
 		var path string
 		switch role {
@@ -300,18 +295,15 @@ func (s *BaoDatabaseEnrollmentTokenSource) ForBindingEnrollment(cfg DatabaseBind
 			path = s.roleTokenPath
 		case plan.delegation.Reader.Name, plan.delegation.Writer.Name:
 		default:
-			return "", errDatabaseKubernetesAudience
+			return "", time.Time{}, errDatabaseKubernetesAudience
 		}
 		fact, err := confirmDatabaseBindingEnrollment(ctx, cfg, plan.probes.pin)
 		if err != nil {
-			return "", err
+			return "", time.Time{}, err
 		}
-		ctx, cancel := context.WithDeadline(ctx, fact.ValidUntil)
-		defer cancel()
-		if path != "" {
-			token, _, err := s.readToken(ctx, path, audience)
-			return token, err
+		if !fact.sameAssignment(before) {
+			return "", time.Time{}, errDatabaseKubernetesToken
 		}
-		return s.issue(ctx, audience)
+		return s.enrollmentCredential(ctx, path, audience, fact.ValidUntil)
 	}, nil
 }

@@ -42,6 +42,9 @@ func ReconcileConsumerCAs(ctx context.Context, origin string) error {
 	if err != nil {
 		return err
 	}
+	if err := verifyDatabasePlatformInstallation(ctx, anchors); err != nil {
+		return errors.New("OpenBao database PKI or platform credential verification failed")
+	}
 	groups, err := verifiedConsumerCAProfile(now, func(name string) ([]byte, error) {
 		return []byte(anchors[name]), nil
 	})

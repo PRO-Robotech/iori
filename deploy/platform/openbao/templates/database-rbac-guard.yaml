@@ -1,0 +1,96 @@
+{{- /* These names mirror OpenBaoDatabaseDataRoleName and newDatabaseDataCertificateProfile.
+       The signer name has a full SHA-256 Base32 digest with a canonical final character. */ -}}
+{{- $signerName := "db-data-[a-z2-7]{51}[aq]" -}}
+{{- $secretName := "tls-iori-database-[a-z2-7]{32}-client" -}}
+{{- $reserved := printf "^(%s|%s)$" $signerName $secretName | quote -}}
+{{- $secret := printf "^%s$" $secretName | quote -}}
+{{- $controller := "system:serviceaccount:prt-openbao:openbao-platform-controller" | quote -}}
+{{- range $resource := list "roles" "rolebindings" }}
+{{- $name := printf "openbao-database-%s.iori.pro-robotech.io" $resource }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $name }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    matchPolicy: Exact
+    resourceRules:
+      - apiGroups: [rbac.authorization.k8s.io]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE, DELETE]
+        resources: [{{ $resource }}]
+        scope: Namespaced
+  matchConditions:
+    - name: controller-or-reserved-database-rbac
+      expression: >-
+        request.userInfo.username == {{ $controller }} ||
+        (request.namespace == 'prt-iori' && (
+          (has(request.name) && request.name.matches({{ $reserved }})) ||
+          [object, oldObject].exists(entry, entry != null && (
+            (has(entry.metadata.name) && entry.metadata.name.matches({{ $reserved }}))
+            {{- if eq $resource "rolebindings" }} ||
+            (has(entry.roleRef) && entry.roleRef.name.matches({{ $reserved }}))
+            {{- end }}
+          ))
+        ))
+  variables:
+    - name: tlsGrant
+      expression: >-
+        object.metadata.name.matches({{ $secret }})
+  validations:
+    - expression: >-
+        request.namespace == 'prt-iori' && (
+          (request.operation == 'CREATE' && request.userInfo.username == {{ $controller }} &&
+           has(object.metadata.name) && object.metadata.name.matches({{ $reserved }}) &&
+           (!has(object.metadata.generateName) || object.metadata.generateName == '')) ||
+          (request.operation == 'DELETE' && (
+            request.userInfo.username in [
+              'system:serviceaccount:kube-system:generic-garbage-collector',
+              'system:kube-controller-manager'
+            ] ||
+            (request.userInfo.username == 'system:serviceaccount:kube-system:namespace-controller' &&
+             namespaceObject != null && namespaceObject.status.phase == 'Terminating')
+          ))
+        )
+      reason: Forbidden
+      message: Reserved database RBAC objects permit only platform controller creation or Kubernetes cleanup in prt-iori.
+    {{- if eq $resource "roles" }}
+    - expression: >-
+        request.operation != 'CREATE' || (
+          has(object.rules) && size(object.rules) == 1 &&
+          object.rules.all(rule,
+            has(rule.apiGroups) && rule.apiGroups == [''] &&
+            has(rule.resourceNames) && rule.resourceNames == [object.metadata.name] &&
+            (!has(rule.nonResourceURLs) || size(rule.nonResourceURLs) == 0) &&
+            (variables.tlsGrant ?
+              rule.resources == ['secrets'] && rule.verbs == ['get'] :
+              rule.resources == ['serviceaccounts/token'] && rule.verbs == ['create']))
+        )
+      reason: Forbidden
+      message: A database Role may grant get for the one named TLS Secret or create for the one named ServiceAccount token.
+    {{- else }}
+    - expression: >-
+        request.operation != 'CREATE' || (
+          object.roleRef.apiGroup == 'rbac.authorization.k8s.io' && object.roleRef.kind == 'Role' &&
+          object.roleRef.name == object.metadata.name && has(object.subjects) && size(object.subjects) == 1 &&
+          object.subjects.all(subject,
+            subject.kind == 'ServiceAccount' && 'namespace' in dyn(subject) &&
+            (!has(subject.apiGroup) || subject.apiGroup == '') &&
+            (variables.tlsGrant ?
+              dyn(subject)['namespace'] == 'prt-iori' && subject.name == 'iori-proxy' :
+              dyn(subject)['namespace'] == 'prt-cert-manager' && subject.name == 'cert-manager'))
+        )
+      reason: Forbidden
+      message: A database RoleBinding must bind the Role with the same name to the one ServiceAccount for its purpose.
+    {{- end }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ $name }}
+spec:
+  policyName: {{ $name }}
+  validationActions: [Deny]
+{{- end }}

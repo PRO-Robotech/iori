@@ -20,33 +20,40 @@ func (b baoClient) readDatabaseDataPKIKubernetesAccessor(ctx context.Context, to
 	return accessor, nil
 }
 
-// prepareDatabaseDataPKIDelegation installs the fixed root-namespace ACLs
-// during the initial Shamir setup. The bootstrap token belongs to the caller.
-func (b baoClient) prepareDatabaseDataPKIDelegation(ctx context.Context, token string, anchors map[string]string) error {
+// readDatabaseDataPKIAuthority obtains both native identifiers from OpenBao
+// and verifies the issuer against the sealed public trust projections.
+func (b baoClient) readDatabaseDataPKIAuthority(ctx context.Context, token string, anchors map[string]string) (databaseDataPKIRootAuthorization, error) {
+	var none databaseDataPKIRootAuthorization
 	if ctx == nil || ctx.Err() != nil || token == "" {
-		return errDatabaseDataPKI
+		return none, errDatabaseDataPKI
 	}
 	root, intermediate := databaseDataCertificateAuthorities(anchors)
 	if root == nil || intermediate == nil {
-		return errDatabaseDataPKI
+		return none, errDatabaseDataPKI
 	}
 	var issuer kindPKIResponse[kindPKIIssuerData]
 	if err := b.call(ctx, http.MethodGet, databaseDataPKIIssuerPath, token, nil, &issuer); err != nil {
-		return err
+		return none, err
 	}
 	defer clear(issuer.Data.PrivateKey)
 	if len(issuer.Data.PrivateKey) != 0 {
-		return errDatabaseDataPKI
+		return none, errDatabaseDataPKI
 	}
 	issuerID := issuer.Data.IssuerID
 	if err := b.verifyDatabaseDataPKIIssuer(ctx, token, issuerID, root, intermediate); err != nil {
-		return err
+		return none, err
 	}
 	accessor, err := b.readDatabaseDataPKIKubernetesAccessor(ctx, token)
 	if err != nil {
-		return err
+		return none, err
 	}
-	plan, err := planDatabaseDataPKIRootAuthorization(issuerID, accessor)
+	return planDatabaseDataPKIRootAuthorization(issuerID, accessor)
+}
+
+// prepareDatabaseDataPKIDelegation installs the fixed root-namespace ACLs
+// during the initial Shamir setup. The bootstrap token belongs to the caller.
+func (b baoClient) prepareDatabaseDataPKIDelegation(ctx context.Context, token string, anchors map[string]string) error {
+	plan, err := b.readDatabaseDataPKIAuthority(ctx, token, anchors)
 	if err != nil {
 		return err
 	}

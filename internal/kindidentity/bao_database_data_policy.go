@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"strings"
+	"time"
 
 	"github.com/PRO-Robotech/iori/internal/databaseidentity"
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
@@ -79,7 +80,7 @@ func databaseDataCertificateParameters(role databaseEnrollmentRole) map[string]a
 // TokenRequests as the Environment enrollment. The exact publication must be
 // confirmed before each audience can receive its bound JWT.
 func (s *BaoDatabaseEnrollmentTokenSource) ForDataEnrollment(cfg DatabaseDataEnrollmentReconcileConfig, desired DatabaseDataEnrollmentDesired) (
-	func(context.Context, string, string) (string, error), error,
+	DatabaseEnrollmentKubernetesJWT, error,
 ) {
 	if s == nil || s.api.client == nil || cfg.Confirm == nil {
 		return nil, errors.New("OpenBao database token source requires live data publication confirmation")
@@ -92,22 +93,20 @@ func (s *BaoDatabaseEnrollmentTokenSource) ForDataEnrollment(cfg DatabaseDataEnr
 		DatabaseEnrollmentPolicyIssuerRole: s.policyTokenPath,
 		DatabaseEnrollmentRoleIssuerRole:   s.roleTokenPath,
 	}
-	return func(ctx context.Context, role, audience string) (string, error) {
+	return func(ctx context.Context, role, audience string, before DatabaseEnrollmentConfirmation) (string, time.Time, error) {
 		path, isIssuer := projected[role]
 		if ctx == nil || audience != (FoundationRole{Name: role}).Audience() ||
 			(!isIssuer && role != plan.delegation.Reader.Name && role != plan.delegation.Writer.Name) {
-			return "", errDatabaseKubernetesAudience
+			return "", time.Time{}, errDatabaseKubernetesAudience
 		}
 		fact, err := confirmDatabaseDataEnrollment(ctx, cfg, desired)
 		if err != nil {
-			return "", err
+			return "", time.Time{}, err
 		}
-		ctx, cancel := context.WithDeadline(ctx, fact.Assignment.ValidUntil)
-		defer cancel()
-		if isIssuer {
-			token, _, err := s.readToken(ctx, path, audience)
-			return token, err
+		if !fact.Assignment.sameAssignment(before) {
+			return "", time.Time{}, errDatabaseKubernetesToken
 		}
-		return s.issue(ctx, audience)
+		until := earlierDatabaseEnrollmentDeadline(fact.Assignment.ValidUntil, plan.certificate.NotAfter)
+		return s.enrollmentCredential(ctx, path, audience, until)
 	}, nil
 }

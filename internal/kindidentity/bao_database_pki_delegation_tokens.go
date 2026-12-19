@@ -6,6 +6,7 @@ package kindidentity
 import (
 	"context"
 	"crypto/sha256"
+	"time"
 
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
 )
@@ -18,7 +19,7 @@ const (
 // ForDatabaseDataPKI binds the root PKI sessions to the controller Pod's two
 // audience-specific projections and the freshly confirmed publication.
 func (s *BaoDatabaseEnrollmentTokenSource) ForDatabaseDataPKI(cfg BaoDatabaseDataPKIConfig, publication dborderowner.Publication) (
-	func(context.Context, string, string) (string, error), error,
+	DatabaseEnrollmentKubernetesJWT, error,
 ) {
 	if s == nil || s.api.client == nil || cfg.Confirm == nil || cfg.Scope != publication.Key.Scope ||
 		cfg.OpenBaoOrigin != publication.Vault.Origin || cfg.ServerSPKISHA256 == ([sha256.Size]byte{}) {
@@ -29,9 +30,9 @@ func (s *BaoDatabaseEnrollmentTokenSource) ForDatabaseDataPKI(cfg BaoDatabaseDat
 		return nil, err
 	}
 	read, write := plan.Controller.Reader, plan.Controller.Writer
-	return func(ctx context.Context, role, audience string) (string, error) {
+	return func(ctx context.Context, role, audience string, before DatabaseEnrollmentConfirmation) (string, time.Time, error) {
 		if ctx == nil || ctx.Err() != nil {
-			return "", errDatabaseKubernetesAudience
+			return "", time.Time{}, errDatabaseKubernetesAudience
 		}
 		var path string
 		switch {
@@ -40,15 +41,15 @@ func (s *BaoDatabaseEnrollmentTokenSource) ForDatabaseDataPKI(cfg BaoDatabaseDat
 		case role == write.Name && audience == write.Audience:
 			path = DatabaseDataPKIWriterTokenPath
 		default:
-			return "", errDatabaseKubernetesAudience
+			return "", time.Time{}, errDatabaseKubernetesAudience
 		}
 		fact, err := confirmDatabaseDataPKI(ctx, cfg, publication)
 		if err != nil {
-			return "", err
+			return "", time.Time{}, err
 		}
-		ctx, cancel := context.WithDeadline(ctx, fact.ValidUntil)
-		defer cancel()
-		token, _, err := s.readToken(ctx, path, audience)
-		return token, err
+		if !fact.sameAssignment(before) {
+			return "", time.Time{}, errDatabaseKubernetesToken
+		}
+		return s.enrollmentCredential(ctx, path, audience, fact.ValidUntil)
 	}, nil
 }

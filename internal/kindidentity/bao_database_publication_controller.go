@@ -9,6 +9,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/PRO-Robotech/corelib/ids"
+
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
 )
@@ -52,16 +54,18 @@ func ReconcileBaoDatabasePublication(ctx context.Context, cfg BaoDatabasePublica
 	var none BaoDatabasePublicationReceipt
 	s, c := cfg.Tokens, cfg.Certificate
 	origin, err := ioriclient.NormalizeOrigin(FoundationKubernetesHost)
-	if err != nil || s == nil || s.api.client == nil || s.pod.UID != c.PodUID || s.pod.Name != c.PodName ||
+	if ctx == nil || ctx.Err() != nil || err != nil || s == nil || s.api.client == nil || s.pod.UID != c.PodUID || s.pod.Name != c.PodName ||
 		s.apiTokenPath != c.KubernetesTokenFile || s.api.origin.String() != origin {
 		return none, dborderowner.ErrInvalid
 	}
-	a, err := beginDatabasePublication(ctx, cfg, p)
+	// Each phase bounds its own reads and rechecks authority at the point
+	// of use. An observation in one phase grants no rights in the next.
+	initial, cancel := context.WithTimeout(ctx, dborderowner.DatabaseProviderProbeLifetime)
+	a, err := beginDatabasePublication(initial, cfg, p)
+	cancel()
 	if err != nil {
 		return none, err
 	}
-	ctx, cancel := context.WithDeadline(ctx, a.assignment.ValidUntil)
-	defer cancel()
 	a.pki.KubernetesJWT, err = s.ForDatabaseDataPKI(a.pki, p)
 	if err != nil {
 		return none, err
@@ -92,7 +96,9 @@ func ReconcileBaoDatabasePublication(ctx context.Context, cfg BaoDatabasePublica
 	if err != nil {
 		return none, err
 	}
-	return a.receipt(ctx, data, desired, entry)
+	closing, stop := context.WithTimeout(ctx, databaseEnrollmentReconcileTimeout)
+	defer stop()
+	return a.receipt(closing, data, desired, entry)
 }
 
 func beginDatabasePublication(ctx context.Context, cfg BaoDatabasePublicationConfig,
@@ -121,21 +127,23 @@ func beginDatabasePublication(ctx context.Context, cfg BaoDatabasePublicationCon
 	if err != nil {
 		return none, err
 	}
-	// Preserve the same starting assignment across all phases, including the
-	// first confirmation after a different phase has returned successfully.
+	if !ids.IsValid(first.WorkloadServiceAccountID, "sva") || !ids.IsValid(first.WorkloadClientID, "soc") {
+		return none, dborderowner.ErrDenied
+	}
+	// No phase can use a new assignment, workload or WAL generation even
+	// when a previous observation has expired. Never reuse its permission.
 	c.Confirm = func(ctx context.Context, key dborderowner.Key) (BaoDatabaseDataPKIConfirmation, error) {
 		var none BaoDatabaseDataPKIConfirmation
-		if key != p.Key || !time.Now().Before(first.ValidUntil) {
+		if key != p.Key {
 			return none, dborderowner.ErrDenied
 		}
 		current, err := confirmDatabaseDataPKI(ctx, base, p)
 		if err != nil {
 			return none, err
 		}
-		if !current.sameAssignment(first) || !time.Now().Before(first.ValidUntil) {
+		if !current.sameAssignment(first) || !time.Now().Before(current.ValidUntil) {
 			return none, dborderowner.ErrUnavailable
 		}
-		current.ValidUntil = earlierDatabaseEnrollmentDeadline(current.ValidUntil, first.ValidUntil)
 		return BaoDatabaseDataPKIConfirmation{Assignment: current, Publication: p, ServerSPKISHA256: base.ServerSPKISHA256}, nil
 	}
 	pki := base

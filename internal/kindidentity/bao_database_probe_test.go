@@ -116,11 +116,15 @@ func TestOpenBaoNativeDatabaseDataProbeCredentials(t *testing.T) {
 	if err := bao.call(ctx, http.MethodPost, "auth/token/revoke-self", root, nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	cfg.KubernetesJWT = func(ctx context.Context, role, audience string) (string, error) {
+	cfg.KubernetesJWT = func(ctx context.Context, role, audience string, before DatabaseEnrollmentConfirmation) (string, time.Time, error) {
 		if audience != "iori://kind/"+role || tokens[audience].role != controller {
-			return "", errors.New("unexpected controller audience")
+			return "", time.Time{}, errors.New("unexpected controller audience")
 		}
-		return tokens[audience].jwt, ctx.Err()
+		current, err := confirmDatabaseDataEnrollment(ctx, cfg, desired)
+		if err != nil || !current.Assignment.sameAssignment(before) {
+			return "", time.Time{}, dborderowner.ErrUnavailable
+		}
+		return tokens[audience].jwt, current.Assignment.ValidUntil, nil
 	}
 	cfg.Confirm = func(_ context.Context, key dborderowner.Key) (DatabaseDataEnrollmentConfirmation, error) {
 		if key != publication.Key {

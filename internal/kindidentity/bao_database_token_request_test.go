@@ -95,12 +95,15 @@ func TestBaoDatabaseEnrollmentTokenSource(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+
 	ctx := t.Context()
+	before := DatabaseEnrollmentConfirmation{Scope: desired.Scope, EnrollmentGeneration: desired.Generation, AssignmentID: "assignment",
+		AssignmentGeneration: 1, AssignmentRevision: 2, WALGeneration: 3}
 	for _, item := range []struct{ role, audience, want string }{
 		{DatabaseEnrollmentPolicyIssuerRole, policyAudience, policyCredential},
 		{DatabaseEnrollmentRoleIssuerRole, roleAudience, roleCredential},
 	} {
-		if got, err := get(ctx, item.role, item.audience); got != item.want || err != nil {
+		if got, _, err := get(ctx, item.role, item.audience, before); got != item.want || err != nil {
 			t.Fatalf("projected issuer JWT unavailable: %v", err)
 		}
 	}
@@ -108,11 +111,11 @@ func TestBaoDatabaseEnrollmentTokenSource(t *testing.T) {
 		claims["jti"] = "df9828bb-47f0-4492-a2bf-3a843bfbe200"
 	})
 	writeDatabaseTokenFixture(t, config.PolicyIssuerTokenPath, rotated)
-	if got, err := get(ctx, DatabaseEnrollmentPolicyIssuerRole, policyAudience); got != rotated || err != nil {
+	if got, _, err := get(ctx, DatabaseEnrollmentPolicyIssuerRole, policyAudience, before); got != rotated || err != nil {
 		t.Fatalf("issuer JWT rotation was missed: %v", err)
 	}
 	writeDatabaseTokenFixture(t, config.PolicyIssuerTokenPath, roleCredential)
-	if got, err := get(ctx, DatabaseEnrollmentPolicyIssuerRole, policyAudience); got != "" || err == nil || strings.Contains(err.Error(), roleCredential) {
+	if got, _, err := get(ctx, DatabaseEnrollmentPolicyIssuerRole, policyAudience, before); got != "" || err == nil || strings.Contains(err.Error(), roleCredential) {
 		t.Fatal("issuer JWT with the other projected audience was accepted or exposed")
 	}
 	foreign := "iori-db-enroll-00000000000000000000000000000000-r"
@@ -122,7 +125,7 @@ func TestBaoDatabaseEnrollmentTokenSource(t *testing.T) {
 		{plan.Writer.Name, kubernetesIssuer},
 		{DatabaseEnrollmentPolicyIssuerRole, roleAudience},
 	} {
-		if got, err := get(ctx, item.role, item.audience); got != "" || err == nil {
+		if got, _, err := get(ctx, item.role, item.audience, before); got != "" || err == nil {
 			t.Fatalf("unauthorized audience for role %q was accepted", item.role)
 		}
 	}
@@ -130,17 +133,17 @@ func TestBaoDatabaseEnrollmentTokenSource(t *testing.T) {
 		t.Fatal("issuer credential or rejected audience dispatched a TokenRequest, or rejection missed the audience check")
 	}
 	for _, role := range []DatabaseEnrollmentKubernetesRole{plan.Reader, plan.Writer} {
-		if got, err := get(ctx, role.Name, role.Audience); got == "" || err != nil {
+		if got, until, err := get(ctx, role.Name, role.Audience, before); got == "" || err != nil || !time.Now().Before(until) {
 			t.Fatalf("planned Kubernetes JWT unavailable: %v", err)
 		}
 	}
 	writeDatabaseTokenFixture(t, config.KubernetesTokenPath, roleCredential)
-	if got, err := get(ctx, plan.Reader.Name, plan.Reader.Audience); got != "" || err == nil || requests.Load() != 2 {
+	if got, _, err := get(ctx, plan.Reader.Name, plan.Reader.Audience, before); got != "" || err == nil || requests.Load() != 2 {
 		t.Fatal("a projected issuer JWT was sent to the Kubernetes API")
 	}
 	writeDatabaseTokenFixture(t, config.KubernetesTokenPath, apiCredential)
 	valid = false
-	if got, err := get(ctx, plan.Reader.Name, plan.Reader.Audience); got != "" || err == nil || requests.Load() != 2 {
+	if got, _, err := get(ctx, plan.Reader.Name, plan.Reader.Audience, before); got != "" || err == nil || requests.Load() != 2 {
 		t.Fatal("TokenRequest ran without a current Environment and assignment confirmation")
 	}
 }
@@ -200,7 +203,7 @@ func TestBaoDatabaseEnrollmentTokenSourceRejectsInvalidResponse(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer source.Close()
-			if got, err := source.issue(t.Context(), audience); got != "" || err == nil || strings.Contains(err.Error(), secret) || calls.Load() != 1 {
+			if got, _, err := source.issue(t.Context(), audience); got != "" || err == nil || strings.Contains(err.Error(), secret) || calls.Load() != 1 {
 				t.Fatal("an invalid or redirected TokenRequest returned or disclosed a credential")
 			}
 		})

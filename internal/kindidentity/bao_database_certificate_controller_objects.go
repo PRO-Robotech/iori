@@ -111,6 +111,9 @@ func ensureDatabaseCertificateObject(ctx context.Context, kube kubernetesAPI, ob
 	if err != nil {
 		return none, err
 	}
+	if err := checkDatabaseEnrollmentDeadline(ctx, until); err != nil {
+		return none, err
+	}
 	dispatch, cancel := context.WithDeadline(ctx, until)
 	defer cancel()
 	var created json.RawMessage

@@ -16,7 +16,7 @@ import tarfile
 
 HELM_INVENTORY = runpy.run_path(str(Path(__file__).resolve().with_name("release_helm_assets.py")))
 PLATFORM_CHARTS = runpy.run_path(str(Path(__file__).resolve().with_name("release_namespace_charts.py")))
-RELEASE_VERSION = 65
+RELEASE_VERSION = 66
 HELM_ASSETS = HELM_INVENTORY["helm_assets_for_version"](RELEASE_VERSION)
 HELM_EXECUTABLES = (*HELM_INVENTORY["HELM_EXECUTABLES"], *HELM_INVENTORY.get("V38_HELM_EXECUTABLES", ()))
 

@@ -1,0 +1,106 @@
+{{- $controller := "system:serviceaccount:prt-openbao:openbao-platform-controller" -}}
+{{- $certManager := "system:serviceaccount:prt-cert-manager:cert-manager" -}}
+{{- $tokens := "openbao-database-token.iori.pro-robotech.io" -}}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $tokens }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    matchPolicy: Exact
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE]
+        resources: [serviceaccounts/token]
+        scope: Namespaced
+  matchConditions:
+    - name: database-enrollment
+      expression: >-
+        request.userInfo.username == {{ $controller | quote }} ||
+        (request.namespace == 'prt-iori' && request.name.startsWith('db-data-'))
+  validations:
+    - expression: >-
+        has(object.spec.expirationSeconds) && object.spec.expirationSeconds == 600 &&
+        (!has(object.spec.attestations) || size(object.spec.attestations) == 0) &&
+        has(object.spec.audiences) &&
+        (request.userInfo.username == {{ $controller | quote }} ? (
+          request.namespace == 'prt-openbao' && request.name == 'openbao-platform-controller' &&
+          size(object.spec.audiences) == 1 &&
+          object.spec.audiences[0].matches('^iori://kind/iori-db-enroll-[a-f0-9]{32}-[rw]$') &&
+          has(object.spec.boundObjectRef) && object.spec.boundObjectRef != null &&
+          object.spec.boundObjectRef.apiVersion == 'v1' && object.spec.boundObjectRef.kind == 'Pod' &&
+          has(request.userInfo.extra) &&
+          'authentication.kubernetes.io/pod-name' in request.userInfo.extra &&
+          request.userInfo.extra['authentication.kubernetes.io/pod-name'] == [object.spec.boundObjectRef.name] &&
+          'authentication.kubernetes.io/pod-uid' in request.userInfo.extra &&
+          request.userInfo.extra['authentication.kubernetes.io/pod-uid'] == [object.spec.boundObjectRef.uid]
+        ) : (
+          request.userInfo.username == {{ $certManager | quote }} &&
+          request.namespace == 'prt-iori' && request.name.matches('^db-data-[a-z2-7]{51}[aq]$') &&
+          size(object.spec.audiences) == 2 &&
+          {{ .Values.vaultOrigin | quote }} in object.spec.audiences &&
+          ('vault://prt-iori/bao-' + request.name) in object.spec.audiences &&
+          (!has(object.spec.boundObjectRef) || object.spec.boundObjectRef == null)
+        ))
+      reason: Forbidden
+      message: Database enrollment requires the platform controller's own Pod or the exact cert-manager issuer.
+---
+{{ include "iori.platform.openbao.databaseIssuance.binding" $tokens }}
+---
+{{- $pods := "openbao-database-signer-pod.iori.pro-robotech.io" }}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $pods }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    matchPolicy: Exact
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [pods, pods/ephemeralcontainers]
+        scope: Namespaced
+  matchConditions:
+    - name: database-namespace
+      expression: request.namespace == 'prt-iori'
+  validations:
+    - expression: >-
+        (!has(object.spec.serviceAccountName) || !object.spec.serviceAccountName.startsWith('db-data-')) &&
+        (!has(object.spec.serviceAccount) || !object.spec.serviceAccount.startsWith('db-data-'))
+      reason: Forbidden
+      message: Database issuer ServiceAccounts are reserved for cert-manager.
+---
+{{ include "iori.platform.openbao.databaseIssuance.binding" $pods }}
+---
+{{- $legacy := "openbao-database-no-legacy-token.iori.pro-robotech.io" }}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $legacy }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    matchPolicy: Exact
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [secrets]
+        scope: Namespaced
+  matchConditions:
+    - name: database-controller-or-issuer
+      expression: request.namespace in ['prt-iori','prt-openbao']
+  validations:
+    - expression: >-
+        ![object, oldObject].exists(secret,
+          secret != null && has(secret.type) && secret.type == 'kubernetes.io/service-account-token' &&
+          has(dyn(secret.metadata).annotations) && 'kubernetes.io/service-account.name' in dyn(secret.metadata).annotations &&
+          ((request.namespace == 'prt-iori' && dyn(secret.metadata).annotations['kubernetes.io/service-account.name'].startsWith('db-data-')) ||
+           (request.namespace == 'prt-openbao' && dyn(secret.metadata).annotations['kubernetes.io/service-account.name'] == 'openbao-platform-controller')))
+      message: Database identities require short-lived Kubernetes credentials.
+---
+{{ include "iori.platform.openbao.databaseIssuance.binding" $legacy }}

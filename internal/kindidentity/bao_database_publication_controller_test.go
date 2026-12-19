@@ -13,6 +13,7 @@ import (
 	"math/big"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
@@ -37,6 +38,8 @@ func TestBaoDatabasePublicationConfirmedPair(t *testing.T) {
 				}
 				fact := BaoDatabaseDataPKIConfirmation{Publication: p, Assignment: databaseDataEnrollmentFact(cfg, desired).Assignment,
 					ServerSPKISHA256: cfg.ServerSPKISHA256}
+				fact.Assignment.WorkloadServiceAccountID = "sva0123456789abcdefg"
+				fact.Assignment.WorkloadClientID = "soc0123456789abcdefg"
 				if changed != nil {
 					changed(&fact)
 				}
@@ -66,7 +69,7 @@ func TestBaoDatabasePublicationConfirmedPair(t *testing.T) {
 	}
 	if reads != 3 || r.Key != p.Key || r.Metadata != a.pin || r.Data.Pin.Enrollment != entry || r.Data.Pin.Path != p.Binding.Reference.Path ||
 		r.Data.Pin.Role != f.certificate.Spec.CommonName || r.Metadata.ServerSPKISHA256 != r.Data.Pin.ServerSPKISHA256 ||
-		r.Assignment.ValidUntil.After(a.assignment.ValidUntil) || r.Assignment.ObservedAt.Before(a.assignment.ObservedAt) {
+		r.Assignment.ObservedAt.Before(a.assignment.ObservedAt) || !r.Assignment.sameAssignment(a.assignment) {
 		t.Fatal("receipt does not describe the same confirmed publication on both sides")
 	}
 	raw, err := json.Marshal(r)
@@ -80,14 +83,18 @@ func TestBaoDatabasePublicationConfirmedPair(t *testing.T) {
 		}
 	}
 	for name, change := range map[string]func(*BaoDatabaseDataPKIConfirmation){
-		"assignment":  func(f *BaoDatabaseDataPKIConfirmation) { f.Assignment.AssignmentID = "other" },
-		"generation":  func(f *BaoDatabaseDataPKIConfirmation) { f.Assignment.AssignmentGeneration++ },
-		"revision":    func(f *BaoDatabaseDataPKIConfirmation) { f.Assignment.AssignmentRevision++ },
-		"WAL":         func(f *BaoDatabaseDataPKIConfirmation) { f.Assignment.WALGeneration++ },
-		"endpoint":    func(f *BaoDatabaseDataPKIConfirmation) { f.ServerSPKISHA256[0] ^= 1 },
-		"publication": func(f *BaoDatabaseDataPKIConfirmation) { f.Publication.SourceDigest += "a" },
-		"stale":       func(f *BaoDatabaseDataPKIConfirmation) { f.Assignment.ObservedAt = time.Now().Add(-time.Second) },
-		"expired":     func(f *BaoDatabaseDataPKIConfirmation) { f.Assignment.ValidUntil = time.Now() },
+		"assignment": func(f *BaoDatabaseDataPKIConfirmation) { f.Assignment.AssignmentID = "other" },
+		"generation": func(f *BaoDatabaseDataPKIConfirmation) { f.Assignment.AssignmentGeneration++ },
+		"workload account": func(f *BaoDatabaseDataPKIConfirmation) {
+			f.Assignment.WorkloadServiceAccountID = "sva0123456789abcdefh"
+		},
+		"workload client": func(f *BaoDatabaseDataPKIConfirmation) { f.Assignment.WorkloadClientID = "soc0123456789abcdefh" },
+		"revision":        func(f *BaoDatabaseDataPKIConfirmation) { f.Assignment.AssignmentRevision++ },
+		"WAL":             func(f *BaoDatabaseDataPKIConfirmation) { f.Assignment.WALGeneration++ },
+		"endpoint":        func(f *BaoDatabaseDataPKIConfirmation) { f.ServerSPKISHA256[0] ^= 1 },
+		"publication":     func(f *BaoDatabaseDataPKIConfirmation) { f.Publication.SourceDigest += "a" },
+		"stale":           func(f *BaoDatabaseDataPKIConfirmation) { f.Assignment.ObservedAt = time.Now().Add(-time.Second) },
+		"expired":         func(f *BaoDatabaseDataPKIConfirmation) { f.Assignment.ValidUntil = time.Now() },
 	} {
 		t.Run(name, func(t *testing.T) {
 			changed = change
@@ -102,6 +109,18 @@ func TestBaoDatabasePublicationConfirmedPair(t *testing.T) {
 			}
 			assertClosed(t)
 		})
+	}
+	for _, missing := range []string{"service account", "client"} {
+		changed = func(f *BaoDatabaseDataPKIConfirmation) {
+			if missing == "service account" {
+				f.Assignment.WorkloadServiceAccountID = ""
+			} else {
+				f.Assignment.WorkloadClientID = ""
+			}
+		}
+		if _, err := beginDatabasePublication(ctx, c, p); !errors.Is(err, dborderowner.ErrDenied) {
+			t.Fatalf("accepted missing workload %s: %v", missing, err)
+		}
 	}
 	changed = nil
 	second, _ := f.issue(t, func(c *x509.Certificate) { c.SerialNumber = big.NewInt(9) })
@@ -131,4 +150,48 @@ func TestBaoDatabasePublicationConfirmedPair(t *testing.T) {
 	if _, err := ReconcileBaoDatabasePublication(ctx, c, p); !errors.Is(err, dborderowner.ErrInvalid) || reads != count {
 		t.Fatal("missing Pod binding reached the provider")
 	}
+}
+
+func TestBaoDatabasePublicationReconfirmsExpiredObservationBetweenPhases(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		p := newDatabaseDataCertificateFixture(t).publication
+		cfg, desired := databaseDataEnrollmentFixture(p.Vault.Origin)
+		desired.Publication = p
+		var previous BaoDatabaseDataPKIConfirmation
+		replay := false
+		reads := 0
+		config := BaoDatabasePublicationConfig{Scope: p.Key.Scope, OpenBaoOrigin: p.Vault.Origin, VaultPathPrefix: cfg.VaultPathPrefix,
+			Certificate: BaoDatabaseCertificateControllerConfig{ServerSPKISHA256: cfg.ServerSPKISHA256,
+				Confirm: func(ctx context.Context, key dborderowner.Key) (BaoDatabaseDataPKIConfirmation, error) {
+					reads++
+					if ctx.Err() != nil || key != p.Key {
+						t.Fatal("wrong order or stale reconciliation context")
+					}
+					if replay {
+						return previous, nil
+					}
+					fact := databaseDataEnrollmentFact(cfg, desired).Assignment
+					fact.WorkloadServiceAccountID = "sva0123456789abcdefg"
+					fact.WorkloadClientID = "soc0123456789abcdefg"
+					fact.ValidUntil = fact.ObservedAt.Add(dborderowner.DatabaseProviderProbeLifetime)
+					previous = BaoDatabaseDataPKIConfirmation{Publication: p, Assignment: fact, ServerSPKISHA256: cfg.ServerSPKISHA256}
+					return previous, nil
+				}}}
+		a, err := beginDatabasePublication(ctx, config, p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(dborderowner.DatabaseProviderProbeLifetime + time.Second)
+		replay = true
+		if _, err := confirmDatabaseBindingEnrollment(ctx, a.metadata, a.pin); err == nil {
+			t.Fatal("expired metadata confirmation accepted")
+		}
+		replay = false
+		fresh, err := confirmDatabaseBindingEnrollment(ctx, a.metadata, a.pin)
+		if err != nil || reads != 3 || !fresh.sameAssignment(a.assignment) || !fresh.ObservedAt.After(a.assignment.ValidUntil) ||
+			fresh.ValidUntil != previous.Assignment.ValidUntil {
+			t.Fatalf("the next phase needs a new, unextended confirmation of the same assignment: %v", err)
+		}
+	})
 }

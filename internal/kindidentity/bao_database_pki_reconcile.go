@@ -39,7 +39,7 @@ type BaoDatabaseDataPKIConfig struct {
 	Confirm func(context.Context, dborderowner.Key) (BaoDatabaseDataPKIConfirmation, error)
 	// KubernetesJWT supplies the projected role-audience credential of the
 	// existing openbao-platform-controller for each role in the plan's Controller delegation.
-	KubernetesJWT func(ctx context.Context, role, audience string) (string, error)
+	KubernetesJWT DatabaseEnrollmentKubernetesJWT
 }
 
 // ReconcileBaoDatabaseDataPKI verifies the fixed root ACL and installs the native PKI role
@@ -85,17 +85,17 @@ func (b baoClient) reconcileDatabaseDataPKI(ctx context.Context, cfg BaoDatabase
 ) error {
 	ctx, cancel := context.WithTimeout(ctx, databaseEnrollmentReconcileTimeout)
 	defer cancel()
+	ctx, stop := context.WithDeadline(ctx, earlierDatabaseEnrollmentDeadline(root.NotAfter, intermediate.NotAfter))
+	defer stop()
 	before, err := confirmDatabaseDataPKI(ctx, cfg, publication)
 	if err != nil {
 		return err
 	}
-	ctx, stop := context.WithDeadline(ctx, before.ValidUntil)
-	defer stop()
-	reader, readExpiry, err := b.loginDatabaseDataPKIController(ctx, cfg, plan.Controller.Reader)
+	reader, readExpiry, err := b.loginDatabaseDataPKIController(ctx, cfg, before, plan.Controller.Reader)
 	if err != nil {
 		return err
 	}
-	writer, writeExpiry, err := b.loginDatabaseDataPKIController(ctx, cfg, plan.Controller.Writer)
+	writer, writeExpiry, err := b.loginDatabaseDataPKIController(ctx, cfg, before, plan.Controller.Writer)
 	if err != nil {
 		return err
 	}
@@ -110,14 +110,17 @@ func (b baoClient) reconcileDatabaseDataPKI(ctx context.Context, cfg BaoDatabase
 		return err
 	}
 	checkCurrent := func(ctx context.Context) (time.Time, error) {
+		if err := b.verifyDatabaseDataPKIIssuer(ctx, reader, cfg.D5IssuerID, root, intermediate); err != nil {
+			return time.Time{}, err
+		}
+		if err := b.verifyDatabaseDataPKIRootAuthorization(ctx, reader, rootPolicy); err != nil {
+			return time.Time{}, err
+		}
 		fresh, err := confirmDatabaseDataPKI(ctx, cfg, publication)
 		if err != nil || !fresh.sameAssignment(before) {
 			return time.Time{}, errDatabaseDataPKI
 		}
-		if err := b.verifyDatabaseDataPKIIssuer(ctx, reader, cfg.D5IssuerID, root, intermediate); err != nil {
-			return time.Time{}, err
-		}
-		return fresh.ValidUntil, b.verifyDatabaseDataPKIRootAuthorization(ctx, reader, rootPolicy)
+		return fresh.ValidUntil, nil
 	}
 	if _, err := checkCurrent(ctx); err != nil {
 		return err
@@ -167,8 +170,11 @@ func (b baoClient) reconcileDatabaseDataPKI(ctx context.Context, cfg BaoDatabase
 	if err := readRecords(true); err != nil {
 		return err
 	}
-	_, err = checkCurrent(ctx)
-	return err
+	until, err := checkCurrent(ctx)
+	if err != nil {
+		return err
+	}
+	return checkDatabaseEnrollmentDeadline(ctx, until)
 }
 
 func confirmDatabaseDataPKI(ctx context.Context, cfg BaoDatabaseDataPKIConfig,
@@ -233,15 +239,24 @@ func (b baoClient) verifyDatabaseDataPKIAuthorization(ctx context.Context, token
 }
 
 func (b baoClient) loginDatabaseDataPKIController(ctx context.Context, cfg BaoDatabaseDataPKIConfig,
-	role DatabaseEnrollmentKubernetesRole,
+	before DatabaseEnrollmentConfirmation, role DatabaseEnrollmentKubernetesRole,
 ) (string, time.Time, error) {
-	credential, err := cfg.KubernetesJWT(ctx, role.Name, role.Audience)
-	actor, actorErr := kubeobserve.ManagedHTTPSProjectedWriter(credential)
-	auditor := FoundationAuditor()
-	if err != nil || actorErr != nil || ctx.Err() != nil || actor.Namespace != auditor.Namespace || actor.ServiceAccount != auditor.ServiceAccount {
+	credential, until, err := cfg.KubernetesJWT(ctx, role.Name, role.Audience, before)
+	if err != nil || checkDatabaseEnrollmentDeadline(ctx, until) != nil {
 		return "", time.Time{}, errDatabaseDataPKI
 	}
-	body, err := json.Marshal(map[string]string{"role": role.Name, "jwt": credential})
+	ctx, cancel := context.WithDeadline(ctx, until)
+	defer cancel()
+	return b.loginDatabasePKIRole(ctx, role.Name, credential)
+}
+
+func (b baoClient) loginDatabasePKIRole(ctx context.Context, roleName, credential string) (string, time.Time, error) {
+	actor, actorErr := kubeobserve.ManagedHTTPSProjectedWriter(credential)
+	auditor := FoundationAuditor()
+	if actorErr != nil || ctx.Err() != nil || actor.Namespace != auditor.Namespace || actor.ServiceAccount != auditor.ServiceAccount {
+		return "", time.Time{}, errDatabaseDataPKI
+	}
+	body, err := json.Marshal(map[string]string{"role": roleName, "jwt": credential})
 	defer clear(body)
 	if err != nil {
 		return "", time.Time{}, errDatabaseDataPKI
@@ -260,6 +275,9 @@ func (b baoClient) loginDatabaseDataPKIController(ctx context.Context, cfg BaoDa
 		} `json:"auth"`
 	}
 	started := time.Now()
+	if err := databaseEnrollmentContextErr(ctx); err != nil {
+		return "", time.Time{}, err
+	}
 	if err := b.call(ctx, http.MethodPost, "auth/"+FoundationAuthMount+"/login", "", body, &reply); err != nil {
 		return "", time.Time{}, err
 	}
@@ -267,10 +285,10 @@ func (b baoClient) loginDatabaseDataPKIController(ctx context.Context, cfg BaoDa
 	expiry := started.Add(time.Duration(auth.TTL) * time.Second)
 	if auth.Token == "" || auth.Type != FoundationTokenType || auth.Renewable || auth.TTL <= 0 ||
 		auth.TTL > DatabaseEnrollmentAuthorizationTTLSeconds || !jwsv1.ValidID(auth.Entity) ||
-		!slices.Equal(auth.Policies, []string{role.Name}) || !slices.Equal(auth.TokenPolicies, []string{role.Name}) || len(auth.IdentityPolicies) != 0 ||
-		auth.Metadata["role"] != role.Name || auth.Metadata["service_account_namespace"] != auditor.Namespace ||
+		!slices.Equal(auth.Policies, []string{roleName}) || !slices.Equal(auth.TokenPolicies, []string{roleName}) || len(auth.IdentityPolicies) != 0 ||
+		auth.Metadata["role"] != roleName || auth.Metadata["service_account_namespace"] != auditor.Namespace ||
 		auth.Metadata["service_account_name"] != auditor.ServiceAccount || auth.Metadata["service_account_uid"] != actor.UID ||
-		!time.Now().Before(expiry) || ctx.Err() != nil {
+		checkDatabaseEnrollmentDeadline(ctx, expiry) != nil {
 		return "", time.Time{}, errDatabaseDataPKI
 	}
 	return auth.Token, expiry, nil

@@ -160,13 +160,13 @@ func (b baoClient) issueDatabaseEnrollmentDelegation(ctx context.Context, cfg Da
 	if err := b.confirmDatabaseEnrollmentIssuer(ctx, "", issuer); err != nil {
 		return err
 	}
-	return b.issueDatabaseEnrollmentRoles(ctx, cfg, delegation, checkCurrent)
+	return b.issueDatabaseEnrollmentRoles(ctx, cfg.KubernetesJWT, before, delegation, checkCurrent)
 }
 
-func (b baoClient) issueDatabaseEnrollmentRoles(ctx context.Context, cfg DatabaseEnrollmentReconcileConfig,
-	delegation DatabaseEnrollmentDelegation, checkCurrent func(context.Context) (time.Time, error),
+func (b baoClient) issueDatabaseEnrollmentRoles(ctx context.Context, kubernetesJWT DatabaseEnrollmentKubernetesJWT,
+	before DatabaseEnrollmentConfirmation, delegation DatabaseEnrollmentDelegation, checkCurrent func(context.Context) (time.Time, error),
 ) error {
-	issuer, err := b.newDatabaseEnrollmentRoleIssuer(ctx, cfg)
+	issuer, err := b.newDatabaseEnrollmentRoleIssuer(ctx, kubernetesJWT, before)
 	if err != nil {
 		return err
 	}
@@ -180,17 +180,19 @@ type databaseEnrollmentRoleIssuer struct {
 	expiresAt                 time.Time
 }
 
-func (b baoClient) newDatabaseEnrollmentRoleIssuer(ctx context.Context, cfg DatabaseEnrollmentReconcileConfig) (databaseEnrollmentRoleIssuer, error) {
+func (b baoClient) newDatabaseEnrollmentRoleIssuer(ctx context.Context, kubernetesJWT DatabaseEnrollmentKubernetesJWT,
+	before DatabaseEnrollmentConfirmation,
+) (databaseEnrollmentRoleIssuer, error) {
 	var none databaseEnrollmentRoleIssuer
 	issuers, err := planDatabaseEnrollmentIssuers()
 	if err != nil {
 		return none, err
 	}
-	policyToken, policyExpiry, err := b.loginDatabaseEnrollment(ctx, cfg, issuers.policy)
+	policyToken, policyExpiry, err := b.loginDatabaseEnrollment(ctx, kubernetesJWT, before, issuers.policy)
 	if err != nil {
 		return none, err
 	}
-	bindingToken, bindingExpiry, err := b.loginDatabaseEnrollment(ctx, cfg, issuers.binding)
+	bindingToken, bindingExpiry, err := b.loginDatabaseEnrollment(ctx, kubernetesJWT, before, issuers.binding)
 	if err != nil {
 		return none, err
 	}
@@ -258,8 +260,11 @@ func (b databaseEnrollmentRoleIssuer) issue(ctx context.Context, roles []Databas
 		}
 	}
 
-	_, err := checkCurrent(ctx)
-	return err
+	until, err := checkCurrent(ctx)
+	if err != nil {
+		return err
+	}
+	return checkDatabaseEnrollmentDeadline(ctx, until)
 }
 
 func (b baoClient) checkDatabaseEnrollmentIssuers(ctx context.Context, token string, issuers databaseEnrollmentIssuers) error {

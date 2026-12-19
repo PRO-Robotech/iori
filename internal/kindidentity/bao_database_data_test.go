@@ -158,11 +158,15 @@ func TestOpenBaoNativeDatabaseDataEnrollment(t *testing.T) {
 	if err := bao.call(ctx, http.MethodGet, "sys/mounts", root, nil, nil); err == nil {
 		t.Fatal("fixture root token remained active")
 	}
-	cfg.KubernetesJWT = func(ctx context.Context, role, audience string) (string, error) {
+	cfg.KubernetesJWT = func(ctx context.Context, role, audience string, before DatabaseEnrollmentConfirmation) (string, time.Time, error) {
 		if audience != "iori://kind/"+role || tokens[audience] == "" {
-			return "", errors.New("unexpected data enrollment audience")
+			return "", time.Time{}, errors.New("unexpected data enrollment audience")
 		}
-		return tokens[audience], ctx.Err()
+		current, err := confirmDatabaseDataEnrollment(ctx, cfg, desired)
+		if err != nil || !current.Assignment.sameAssignment(before) {
+			return "", time.Time{}, dborderowner.ErrUnavailable
+		}
+		return tokens[audience], current.Assignment.ValidUntil, nil
 	}
 	changeFact := func(f *DatabaseDataEnrollmentConfirmation) { f.Publication.Binding.Reference.Version = "2" }
 	// The test supplies independent publication and assignment confirmation.

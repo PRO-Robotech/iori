@@ -85,6 +85,9 @@ func reconcileDatabaseCertificateReadGrant(ctx context.Context, kube kubernetesA
 	if err := recheckDatabaseCertificateObservation(ctx, kube, binding, bindingSeen); err != nil {
 		return err
 	}
-	_, err = checkBinding(ctx)
-	return err
+	until, err := checkBinding(ctx)
+	if err != nil {
+		return err
+	}
+	return checkDatabaseEnrollmentDeadline(ctx, until)
 }

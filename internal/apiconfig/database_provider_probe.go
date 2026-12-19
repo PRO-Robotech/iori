@@ -32,10 +32,13 @@ const (
 // CertificateFile and KeyFile can be reused for the write owner's other TLS
 // roles when its certificate contains the needed extended key usages.
 type NativeDatabaseProviderRuntime struct {
-	Probe    dborderbridge.NativeDatabaseProviderProbeConfig
-	Listen   ControllerListener
-	PeerURI  string
-	PeerSPKI [sha256.Size]byte
+	// VaultAudience is the installation's federated workload audience.
+	// The Environment-scoped writer requires it for profile reads.
+	VaultAudience string
+	Probe         dborderbridge.NativeDatabaseProviderProbeConfig
+	Listen        ControllerListener
+	PeerURI       string
+	PeerSPKI      [sha256.Size]byte
 }
 
 type databaseProviderProbeRequest struct {

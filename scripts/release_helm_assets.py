@@ -215,6 +215,7 @@ KIND_BUILD_REGISTRY_SHA256 = {
     63: V61_BUILD_REGISTRY_SHA256,
     64: V61_BUILD_REGISTRY_SHA256,
     65: V61_BUILD_REGISTRY_SHA256,
+    66: V61_BUILD_REGISTRY_SHA256,
 }
 V58_HELM_ADDITIONS = (
     *(name for name in KIND_HOOK_CHARTS if "/acceptance/" in name),
@@ -268,6 +269,7 @@ KIND_INSTALL_PLAN_SHA256 = {
     63: V61_KIND_INSTALL_PLAN_SHA256,
     64: V61_KIND_INSTALL_PLAN_SHA256,
     65: V61_KIND_INSTALL_PLAN_SHA256,
+    66: V61_KIND_INSTALL_PLAN_SHA256,
 }
 V60_PLATFORM = "deploy/platform"
 V60_INSTALLATIONS_SHA256 = "b89b299c70ab13e5eeb1fe24333dc0f7644c51141b3d1aa4592f73a634b803a7"
@@ -286,6 +288,7 @@ V60_PLATFORM_CHARTS = {
     "deploy/platform/helm/iori-0.2.0.tgz": "b22d56b2685467e1f1a53b6b6f08a5bda917795ceb203ce319c5f1d3c01ad4d4",
 }
 UNIFIED_IORI_CHART = "deploy/platform/helm/iori-0.2.0.tgz"
+UNIFIED_OPENBAO_CHART = "deploy/platform/helm/iori-openbao-0.2.0.tgz"
 V61_PLATFORM_CHARTS = {
     **V60_PLATFORM_CHARTS,
     "deploy/platform/helm/iori-zot-0.2.0.tgz": "afc04b9bd53b38b7a023a73d20e2abfbdf6ffd8341ef92736d0b322331ae937d",
@@ -303,23 +306,28 @@ V64_PLATFORM_CHARTS = {
     **V63_PLATFORM_CHARTS,
     UNIFIED_IORI_CHART: "79c26116b7b4a3eed311898efa182bca145ba71b746563de3fba76e7ea0ad00a",
 }
+V65_PLATFORM_CHARTS = {
+    **V64_PLATFORM_CHARTS,
+    UNIFIED_OPENBAO_CHART: "7004d06b5ebace7c65f48b5081a62b33e5affdac0bed7510414e9fbc9184b478",
+    "deploy/platform/helm/iori-cnpg-0.2.0.tgz": "f5880c491f1ab1c781e3b3f3e50db78dda48fa0959afe8f546401ee0b4e47733",
+    "deploy/platform/helm/iori-zot-0.2.0.tgz": "0c5f5cabb1973166c1f8ec25ec24c1a56174470d001567e4912166e007a8b37e",
+    "deploy/platform/helm/iori-envoy-0.2.0.tgz": "fadab0aecb97d6888ebfe708f03300f397d4295e1a495ffb3484a638a4c0df44",
+    "deploy/platform/helm/iori-observability-0.2.0.tgz": "b67d639eb1229cd334cbc1a6cf6bcaae7774f08800246c71dccf3f64a51ea58b",
+    "deploy/platform/helm/iori-kyverno-0.2.0.tgz": "5726428208dbc7e8d5cf18caaeaec407d7a36e8b9e4f1bee404da5ef202936ab",
+    "deploy/platform/helm/iori-kaname-0.2.0.tgz": "accce3274b8ff4dc2961c79ed11e8be0a20409853c2e268e9c1c9db756b6e8af",
+    "deploy/platform/helm/iori-oci-publish-0.2.0.tgz": "122cc54afc7e7804c802fd560694ed995ac3ed4ee21ebda1a9d99dc2c9e432df",
+    UNIFIED_IORI_CHART: "9a2691a1dfad4f828afbfe132fcffad431e23b38525e07327910632f8105e9ca",
+}
 PLATFORM_CHARTS_SHA256 = {
     60: V60_PLATFORM_CHARTS,
     61: V61_PLATFORM_CHARTS,
     62: V62_PLATFORM_CHARTS,
     63: V63_PLATFORM_CHARTS,
     64: V64_PLATFORM_CHARTS,
-    65: {
-        **V64_PLATFORM_CHARTS,
-        "deploy/platform/helm/iori-openbao-0.2.0.tgz": "7004d06b5ebace7c65f48b5081a62b33e5affdac0bed7510414e9fbc9184b478",
-        "deploy/platform/helm/iori-cnpg-0.2.0.tgz": "f5880c491f1ab1c781e3b3f3e50db78dda48fa0959afe8f546401ee0b4e47733",
-        "deploy/platform/helm/iori-zot-0.2.0.tgz": "0c5f5cabb1973166c1f8ec25ec24c1a56174470d001567e4912166e007a8b37e",
-        "deploy/platform/helm/iori-envoy-0.2.0.tgz": "fadab0aecb97d6888ebfe708f03300f397d4295e1a495ffb3484a638a4c0df44",
-        "deploy/platform/helm/iori-observability-0.2.0.tgz": "b67d639eb1229cd334cbc1a6cf6bcaae7774f08800246c71dccf3f64a51ea58b",
-        "deploy/platform/helm/iori-kyverno-0.2.0.tgz": "5726428208dbc7e8d5cf18caaeaec407d7a36e8b9e4f1bee404da5ef202936ab",
-        "deploy/platform/helm/iori-kaname-0.2.0.tgz": "accce3274b8ff4dc2961c79ed11e8be0a20409853c2e268e9c1c9db756b6e8af",
-        "deploy/platform/helm/iori-oci-publish-0.2.0.tgz": "122cc54afc7e7804c802fd560694ed995ac3ed4ee21ebda1a9d99dc2c9e432df",
-        UNIFIED_IORI_CHART: "9a2691a1dfad4f828afbfe132fcffad431e23b38525e07327910632f8105e9ca",
+    65: V65_PLATFORM_CHARTS,
+    66: {
+        **V65_PLATFORM_CHARTS,
+        UNIFIED_OPENBAO_CHART: "fb9a199317b0244488acd59fba82aef866d97a14d35610fd03a09dd121de345f",
     },
 }
 DATABASE_ORDER_SCOPE_SQL_SHA256 = {
@@ -332,9 +340,11 @@ V63_DATABASE_ORDER_WAL_SQL_SHA256 = {
     "effects.sql": "6c6a71482732ed8bb0df5072ca080e3f384f678c42b221fcc9ba124fb2ef6427",
 }
 OPENBAO_BINDING_LEASE_SQL = "deploy/postgresql/openbao-binding-leases.sql"
+V65_OPENBAO_BINDING_LEASE_SQL_SHA256 = "5c0598873a4aa06a1ab7414369a25013b46e6ebba7bf4d793fe5cddfa180b372"
 OPENBAO_BINDING_LEASE_SQL_SHA256 = {
     64: "6df94f3a7c1cfb00269b626884cc822b46b083dabc94e092bfa9a399179a620d",
-    65: "5c0598873a4aa06a1ab7414369a25013b46e6ebba7bf4d793fe5cddfa180b372",
+    65: V65_OPENBAO_BINDING_LEASE_SQL_SHA256,
+    66: V65_OPENBAO_BINDING_LEASE_SQL_SHA256,
 }
 DATABASE_ORDER_SCOPE_PROVIDER_MIGRATION = "20261219010000_database_order_scope_provider.sql"
 DATABASE_ORDER_SCOPE_PROVIDER_MIGRATION_SHA256 = "32c76dda98539a5764febcd0afb7b5dbae0b1bb39252c2c11168d239a19d2405"

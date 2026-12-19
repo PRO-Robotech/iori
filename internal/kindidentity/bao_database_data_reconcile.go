@@ -53,7 +53,7 @@ type DatabaseDataEnrollmentReconcileConfig struct {
 	// assignment and current cert-manager leaf pin on each call. The query's
 	// order key selects which records to read.
 	Confirm       func(context.Context, dborderowner.Key) (DatabaseDataEnrollmentConfirmation, error)
-	KubernetesJWT func(ctx context.Context, role, audience string) (string, error)
+	KubernetesJWT DatabaseEnrollmentKubernetesJWT
 }
 
 type databaseDataEnrollmentPlan struct {
@@ -101,12 +101,12 @@ func (b baoClient) reconcileDatabaseDataEnrollment(ctx context.Context, cfg Data
 	var none dborderowner.OpenBaoDatabaseDataIssuerEnrollment
 	ctx, cancel := context.WithTimeout(ctx, databaseEnrollmentReconcileTimeout)
 	defer cancel()
+	ctx, stop := context.WithDeadline(ctx, plan.certificate.NotAfter)
+	defer stop()
 	before, err := confirmDatabaseDataEnrollment(ctx, cfg, plan.desired)
 	if err != nil {
 		return none, err
 	}
-	ctx, stop := context.WithDeadline(ctx, earlierDatabaseEnrollmentDeadline(before.Assignment.ValidUntil, plan.certificate.NotAfter))
-	defer stop()
 	checkCurrent := func(ctx context.Context) (time.Time, error) {
 		fresh, err := confirmDatabaseDataEnrollment(ctx, cfg, plan.desired)
 		if err != nil {
@@ -121,19 +121,18 @@ func (b baoClient) reconcileDatabaseDataEnrollment(ctx context.Context, cfg Data
 	if err := b.confirmDatabaseEnrollmentIssuer(ctx, "", plan.issuer); err != nil {
 		return none, err
 	}
-	login := DatabaseEnrollmentReconcileConfig{KubernetesJWT: cfg.KubernetesJWT}
-	issuer, err := b.newDatabaseEnrollmentRoleIssuer(ctx, login)
+	issuer, err := b.newDatabaseEnrollmentRoleIssuer(ctx, cfg.KubernetesJWT, before.Assignment)
 	if err != nil {
 		return none, err
 	}
 	if err := issuer.issue(ctx, []DatabaseEnrollmentKubernetesRole{plan.delegation.Reader, plan.delegation.Writer}, checkCurrent); err != nil {
 		return none, err
 	}
-	reader, readExpiry, err := b.loginDatabaseEnrollment(ctx, login, plan.delegation.Reader)
+	reader, readExpiry, err := b.loginDatabaseEnrollment(ctx, cfg.KubernetesJWT, before.Assignment, plan.delegation.Reader)
 	if err != nil {
 		return none, err
 	}
-	writer, writeExpiry, err := b.loginDatabaseEnrollment(ctx, login, plan.delegation.Writer)
+	writer, writeExpiry, err := b.loginDatabaseEnrollment(ctx, cfg.KubernetesJWT, before.Assignment, plan.delegation.Writer)
 	if err != nil {
 		return none, err
 	}
@@ -166,11 +165,10 @@ func (b baoClient) reconcileDatabaseDataEnrollment(ctx context.Context, cfg Data
 		return none, err
 	}
 	checkProbePublication := func(ctx context.Context) (time.Time, error) {
-		until, err := checkCurrent(ctx)
-		if err != nil {
+		if err := b.verifyDatabaseDataRoute(ctx, reader, publication); err != nil {
 			return time.Time{}, err
 		}
-		return until, b.verifyDatabaseDataRoute(ctx, reader, publication)
+		return checkCurrent(ctx)
 	}
 	if err := issuer.issue(ctx, probeRoles, checkProbePublication); err != nil {
 		return none, err

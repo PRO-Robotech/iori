@@ -58,10 +58,12 @@ func RunNativeDatabaseOrderOwner(ctx context.Context, config NativeDatabaseOrder
 	}
 	defer listener.Close()
 	var owner *dborderbridge.NativeOwner
+	var provider NativeDatabaseProviderRuntime
 	var providerServer *http.Server
 	var providerListener net.Listener
+	var probe dborderowner.DatabaseProviderProbe
 	if config.Provider != nil {
-		provider := *config.Provider
+		provider = *config.Provider
 		providerServer, err = databaseProviderProbeListener(provider)
 		if err != nil {
 			return err
@@ -71,9 +73,7 @@ func RunNativeDatabaseOrderOwner(ctx context.Context, config NativeDatabaseOrder
 			return errors.New("could not bind the database provider probe listener")
 		}
 		defer providerListener.Close()
-		var probe dborderowner.DatabaseProviderProbe
 		owner, probe, err = dborderbridge.OpenNativeOwnerWithProviderProbe(ctx, config.Owner, provider.Probe)
-		providerServer.Handler = databaseProviderProbeHandler(provider, config.Owner.Registry.Scope, probe)
 	} else {
 		owner, err = dborderbridge.OpenNativeOwner(ctx, config.Owner)
 	}
@@ -81,6 +81,16 @@ func RunNativeDatabaseOrderOwner(ctx context.Context, config NativeDatabaseOrder
 		return err
 	}
 	defer owner.Close()
+	if providerServer != nil {
+		if config.Owner.Registry.EnvironmentScoped {
+			providerServer.Handler, err = nativeDatabaseWriterDirectory(owner, config.Owner, provider, probe)
+			if err != nil {
+				return err
+			}
+		} else {
+			providerServer.Handler = databaseProviderProbeHandler(provider, config.Owner.Registry.Scope, probe)
+		}
+	}
 	server.Handler = owner.Admission
 	group, running := errgroup.WithContext(ctx)
 	group.Go(func() error { return apiserver.ServeBoundOwner(running, listener, server, "database order admission") })

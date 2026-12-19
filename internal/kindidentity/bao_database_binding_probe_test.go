@@ -125,11 +125,15 @@ func TestOpenBaoNativeDatabaseBindingProbeCredentials(t *testing.T) {
 	if err := bao.call(ctx, http.MethodPost, "auth/token/revoke-self", root, nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	cfg.KubernetesJWT = func(ctx context.Context, role, audience string) (string, error) {
+	cfg.KubernetesJWT = func(ctx context.Context, role, audience string, before DatabaseEnrollmentConfirmation) (string, time.Time, error) {
 		if audience != "iori://kind/"+role || tokens[audience].role != controller {
-			return "", dborderowner.ErrDenied
+			return "", time.Time{}, dborderowner.ErrDenied
 		}
-		return tokens[audience].jwt, ctx.Err()
+		current, err := confirmDatabaseBindingEnrollment(ctx, cfg, pin)
+		if err != nil || !current.sameAssignment(before) {
+			return "", time.Time{}, dborderowner.ErrUnavailable
+		}
+		return tokens[audience].jwt, current.ValidUntil, nil
 	}
 	pinActive := false
 	cfg.Confirm = func(_ context.Context, requested dborderowner.OpenBaoBindingFenceRequest) (DatabaseBindingEnrollmentConfirmation, error) {

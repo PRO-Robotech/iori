@@ -8,8 +8,10 @@ package apiconfig
 import (
 	"context"
 	"errors"
+	"net/http"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -221,4 +223,65 @@ func newNativeProviderSourceFixture(t *testing.T) *nativeProviderSourceFixture {
 		t.Fatal(err)
 	}
 	return f
+}
+
+func TestNativeDatabaseProfileAndOfferUseOneEnrolledWriter(t *testing.T) {
+	f := newNativeProviderSourceFixture(t)
+	var probes, targets atomic.Int32
+	target := f.session.ReadTarget
+	f.session.ReadTarget = func(ctx context.Context, scope dborderowner.Scope) (*ioriv1.ControllerTarget, error) {
+		targets.Add(1)
+		return target(ctx, scope)
+	}
+	probe := func(ctx context.Context, scope dborderowner.Scope, class string) (time.Time, error) {
+		probes.Add(1)
+		if scope != f.session.Scope || class != spec.DatabaseClassPostgresSmall {
+			t.Error("unrelated tenant or class reached the scoped writer")
+		}
+		return time.Now().Add(time.Second), ctx.Err()
+	}
+	_, transport, _, _ := directoryWireTLS(t, func(config NativeDatabaseProviderRuntime) http.Handler {
+		for _, audience := range []string{"", "different-audience"} {
+			config.VaultAudience = audience
+			if _, err := databaseWriterDirectoryHandler(config, probe, f.session); !errors.Is(err, dborderowner.ErrInvalid) {
+				t.Fatal("writer accepted an unenrolled audience")
+			}
+		}
+		config.VaultAudience = f.session.VaultAudience
+		handler, err := databaseWriterDirectoryHandler(config, probe, f.session)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return handler
+	})
+	read, err := newDatabaseProviderProfileClient(f.session.Scope.InstallationID, transport)
+	if err != nil {
+		t.Fatal(err)
+	}
+	testOffer := func(scope dborderowner.Scope) bool {
+		t.Helper()
+		offer, err := NewDatabaseProviderProbeClient(scope, transport)
+		if err != nil {
+			t.Fatal(err)
+		}
+		until, err := offer(t.Context(), scope, spec.DatabaseClassPostgresSmall)
+		return err == nil && time.Now().Before(until)
+	}
+	if !testOffer(f.session.Scope) || targets.Load() != 0 {
+		t.Fatal("the offer should not depend on reading an assigned workload")
+	}
+	profile, err := read(t.Context(), f.selection)
+	if err != nil || profile.Enrollment != f.observation.Enrollment || targets.Load() != 2 {
+		t.Fatalf("writer did not independently confirm the profile: %v", err)
+	}
+	other := f.selection
+	other.Scope.Address.ApplicationID = "iap-00000000000000002"
+	a := other.Scope.Address
+	other.Vault.Namespace = databaseidentity.OpenBaoNamespace(other.Scope.InstallationID, a.AccountID, a.ProjectID, a.ApplicationID, a.EnvironmentID)
+	if !validDatabaseProviderProfileSelection(other.Scope.InstallationID, other) || other.Scope == f.selection.Scope {
+		t.Fatal("invalid cross-scope test fixture")
+	}
+	if _, err := read(t.Context(), other); err == nil || testOffer(other.Scope) || probes.Load() != 1 || targets.Load() != 2 {
+		t.Fatal("an unrelated Environment reached the enrolled writer")
+	}
 }

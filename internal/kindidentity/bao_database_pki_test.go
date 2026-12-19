@@ -17,9 +17,11 @@ import (
 	"encoding/pem"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -145,7 +147,9 @@ func TestOpenBaoNativeDatabaseDataPKI(t *testing.T) {
 		plan.Controller.Writer.Audience: {identity: controller, uid: fixtureControllerUID, token: writerJWT},
 		plan.Signer.Audience:            {identity: signer, uid: signerUID, token: signerJWT},
 	}
+	var reviews atomic.Int64
 	kube := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reviews.Add(1)
 		var review struct {
 			Spec struct {
 				Token     string   `json:"token"`
@@ -198,31 +202,82 @@ func TestOpenBaoNativeDatabaseDataPKI(t *testing.T) {
 	response.Body.Close()
 	cfg := BaoDatabaseDataPKIConfig{Scope: p.Key.Scope, OpenBaoOrigin: bao.origin, TLSCA: tlsCA, Anchors: anchors,
 		D5IssuerID: issuerID, KubernetesAccessor: accessor, ServerSPKISHA256: serverPin}
+	const shortObservationTTL = 750 * time.Millisecond
 	confirmed := true
-	cfg.Confirm = func(_ context.Context, key dborderowner.Key) (BaoDatabaseDataPKIConfirmation, error) {
+	slow, expireFinal := false, false
+	confirmations := 0
+	var firstUntil time.Time
+	cfg.Confirm = func(ctx context.Context, key dborderowner.Key) (BaoDatabaseDataPKIConfirmation, error) {
 		if !confirmed || key != p.Key {
 			return BaoDatabaseDataPKIConfirmation{}, nil
 		}
+		confirmations++
+		if slow && confirmations > 1 {
+			timer := time.NewTimer(300 * time.Millisecond)
+			defer timer.Stop()
+			select {
+			case <-ctx.Done():
+				return BaoDatabaseDataPKIConfirmation{}, ctx.Err()
+			case <-timer.C:
+			}
+		}
 		now := time.Now()
+		until := now.Add(10 * time.Second)
+		if slow {
+			until = now.Add(shortObservationTTL)
+		}
+		if confirmations == 1 {
+			firstUntil = until
+		}
+		if expireFinal && confirmations == 5 {
+			until = now.Add(-time.Millisecond)
+		}
 		return BaoDatabaseDataPKIConfirmation{Publication: p, ServerSPKISHA256: serverPin, Assignment: DatabaseEnrollmentConfirmation{
 			Scope: p.Key.Scope, EnrollmentGeneration: p.Enrollment.Generation, AssignmentID: "fixture-assignment",
-			AssignmentGeneration: 1, AssignmentRevision: 2, WALGeneration: 3, ObservedAt: now, ValidUntil: now.Add(10 * time.Second),
+			AssignmentGeneration: 1, AssignmentRevision: 2, WALGeneration: 3, ObservedAt: now, ValidUntil: until,
 		}}, nil
 	}
+	checked, err := bao.verifyDatabasePlatformReader(ctx, anchors, readerJWT, time.Now().Add(10*time.Second))
+	if err != nil || checked.IssuerID != issuerID || checked.KubernetesAccessor != accessor || !reflect.DeepEqual(checked.Controller, plan.Controller) {
+		t.Fatalf("read-only installation verification failed: %v", err)
+	}
+	if _, err := bao.verifyDatabasePlatformReader(ctx, anchors, writerJWT, time.Now().Add(10*time.Second)); err == nil {
+		t.Fatal("a writer audience was accepted for the read-only audit")
+	}
+	rootDir := t.TempDir()
+	readerPath, writerPath := filepath.Join(rootDir, "reader"), filepath.Join(rootDir, "writer")
+	writeDatabaseTokenFixture(t, readerPath, readerJWT)
+	writeDatabaseTokenFixture(t, writerPath, writerJWT)
+	source := &BaoDatabaseEnrollmentTokenSource{
+		issuer: "https://fixture.kubernetes",
+		pod:    databaseTokenBinding{Name: "platform-controller-1", UID: "a493135b-7740-4ad1-8309-3db7dc4af61c"},
+	}
 	loginCalls := 0
-	cfg.KubernetesJWT = func(ctx context.Context, role, audience string) (string, error) {
+	expireLogin := false
+	cfg.KubernetesJWT = func(ctx context.Context, role, audience string, before DatabaseEnrollmentConfirmation) (string, time.Time, error) {
 		loginCalls++
+		var path string
 		switch {
 		case role == plan.Controller.Reader.Name && audience == plan.Controller.Reader.Audience:
-			return readerJWT, ctx.Err()
+			path = readerPath
 		case role == plan.Controller.Writer.Name && audience == plan.Controller.Writer.Audience:
-			return writerJWT, ctx.Err()
+			path = writerPath
 		default:
 			t.Fatal("unexpected native controller login")
-			return "", ctx.Err()
 		}
+		fact, err := confirmDatabaseDataPKI(ctx, cfg, p)
+		if err != nil || !fact.sameAssignment(before) {
+			return "", time.Time{}, errDatabaseDataPKI
+		}
+		token, until, err := source.enrollmentCredential(ctx, path, audience, fact.ValidUntil)
+		if expireLogin {
+			until = time.Now().Add(-time.Millisecond)
+		}
+		return token, until, err
 	}
-	for range 2 {
+	for attempt := range 2 {
+		slow = attempt == 1
+		confirmations = 0
 		result, err := ReconcileBaoDatabaseDataPKI(ctx, cfg, p)
 		if err != nil || !reflect.DeepEqual(plan, result) {
 			for _, path := range []string{plan.PKIRolePath, plan.Signer.PolicyPath, plan.Signer.RolePath} {
@@ -231,12 +286,26 @@ func TestOpenBaoNativeDatabaseDataPKI(t *testing.T) {
 			}
 			t.Fatalf("scoped native PKI installation or retry failed: %v", err)
 		}
+		if slow && (confirmations < 5 || time.Now().Before(firstUntil)) {
+			t.Fatalf("retry did not outlast the first observation with fresh confirmations: %d", confirmations)
+		}
 	}
+	slow = false
 	confirmed = false
 	if _, err := ReconcileBaoDatabaseDataPKI(ctx, cfg, p); err == nil || loginCalls != 4 {
 		t.Fatal("unconfirmed publication opened a native controller session")
 	}
 	confirmed = true
+	confirmations, expireFinal = 0, true
+	if result, err := ReconcileBaoDatabaseDataPKI(ctx, cfg, p); err == nil || !reflect.DeepEqual(result, BaoDatabaseDataPKIPlan{}) {
+		t.Fatal("a completed PKI enrollment was returned with expired final authority")
+	}
+	confirmations, expireFinal, expireLogin = 0, false, true
+	reviewsBefore := reviews.Load()
+	if _, err := ReconcileBaoDatabaseDataPKI(ctx, cfg, p); err == nil || reviews.Load() != reviewsBefore {
+		t.Fatal("expired login authority reached Kubernetes TokenReview")
+	}
+	expireLogin = false
 
 	var signerLogin struct {
 		Auth struct {

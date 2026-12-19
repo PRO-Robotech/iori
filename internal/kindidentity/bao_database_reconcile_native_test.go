@@ -185,11 +185,11 @@ func TestOpenBaoNativeDatabaseKubernetesReconcile(t *testing.T) {
 			return DatabaseEnrollmentConfirmation{Scope: scope, EnrollmentGeneration: generation, AssignmentID: "fixture-assignment",
 				AssignmentGeneration: 11, AssignmentRevision: 2, WALGeneration: wal, ObservedAt: now, ValidUntil: now.Add(10 * time.Second)}, nil
 		},
-		KubernetesJWT: func(ctx context.Context, role, audience string) (string, error) {
+		KubernetesJWT: func(ctx context.Context, role, audience string, _ DatabaseEnrollmentConfirmation) (string, time.Time, error) {
 			if audience != "iori://kind/"+role || tokens[audience] == "" {
-				return "", errors.New("unexpected enrollment audience in fixture")
+				return "", time.Time{}, errors.New("unexpected enrollment audience in fixture")
 			}
-			return tokens[audience], ctx.Err()
+			return tokens[audience], time.Now().Add(10 * time.Second), ctx.Err()
 		},
 	}
 	if err := IssueBaoDatabaseEnrollmentDelegation(ctx, config, desired); err != nil || confirmations != 6 || reviews.Load() != 2 {
@@ -240,11 +240,11 @@ func TestOpenBaoNativeDatabaseKubernetesReconcile(t *testing.T) {
 	checkDatabaseEnrollmentIssuerPermissions(t, bao, config, issuers, delegation, danglingPlan, unconfirmedPlan)
 
 	// Check directly against OpenBao with the real, delegated Kubernetes sessions.
-	readToken, _, err := bao.loginDatabaseEnrollment(ctx, config, delegation.Reader)
+	readToken, _, err := bao.loginDatabaseEnrollment(ctx, config.KubernetesJWT, DatabaseEnrollmentConfirmation{}, delegation.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
-	writeToken, _, err := bao.loginDatabaseEnrollment(ctx, config, delegation.Writer)
+	writeToken, _, err := bao.loginDatabaseEnrollment(ctx, config.KubernetesJWT, DatabaseEnrollmentConfirmation{}, delegation.Writer)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -335,11 +335,11 @@ func checkDatabaseEnrollmentIssuerPermissions(t *testing.T, bao baoClient, confi
 ) {
 	t.Helper()
 	ctx := t.Context()
-	policy, _, err := bao.loginDatabaseEnrollment(ctx, config, issuers.policy)
+	policy, _, err := bao.loginDatabaseEnrollment(ctx, config.KubernetesJWT, DatabaseEnrollmentConfirmation{}, issuers.policy)
 	if err != nil {
 		t.Fatal(err)
 	}
-	binding, _, err := bao.loginDatabaseEnrollment(ctx, config, issuers.binding)
+	binding, _, err := bao.loginDatabaseEnrollment(ctx, config.KubernetesJWT, DatabaseEnrollmentConfirmation{}, issuers.binding)
 	if err != nil {
 		t.Fatal(err)
 	}

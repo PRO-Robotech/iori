@@ -30,10 +30,19 @@ type DatabaseEnrollmentConfirmation struct {
 	AssignmentID         string
 	AssignmentGeneration int64
 	AssignmentRevision   int64
-	WALGeneration        uint64
-	ObservedAt           time.Time
-	ValidUntil           time.Time
+	// The publication coordinator also binds the Kaname workload identity.
+	// Environment bootstrap may precede federation and has no workload pair.
+	WorkloadServiceAccountID string
+	WorkloadClientID         string
+	WALGeneration            uint64
+	ObservedAt               time.Time
+	ValidUntil               time.Time
 }
+
+// DatabaseEnrollmentKubernetesJWT obtains a role-audience JWT under a fresh
+// observation of the pinned assignment. The returned deadline bounds use of
+// that JWT for login and must include the lifetime of the fresh observation.
+type DatabaseEnrollmentKubernetesJWT func(ctx context.Context, role, audience string, before DatabaseEnrollmentConfirmation) (string, time.Time, error)
 
 type DatabaseEnrollmentReconcileConfig struct {
 	OpenBaoOrigin string
@@ -45,7 +54,7 @@ type DatabaseEnrollmentReconcileConfig struct {
 	// KubernetesJWT supplies the controller's projected, role-audience
 	// credential. OpenBao does the Kubernetes TokenReview and issues its own
 	// short batch token. Obtain this JWT through the trusted installation.
-	KubernetesJWT func(ctx context.Context, role, audience string) (string, error)
+	KubernetesJWT DatabaseEnrollmentKubernetesJWT
 }
 
 // ReconcileBaoDatabaseEnrollment publishes an in-memory public receipt after
@@ -119,11 +128,11 @@ func reconcileBaoDatabaseEnrollment(ctx context.Context, bao baoClient, cfg Data
 		return none, err
 	}
 	reader, writer := delegation.Reader, delegation.Writer
-	readToken, readExpiry, err := bao.loginDatabaseEnrollment(ctx, cfg, reader)
+	readToken, readExpiry, err := bao.loginDatabaseEnrollment(ctx, cfg.KubernetesJWT, before, reader)
 	if err != nil {
 		return none, err
 	}
-	writeToken, writeExpiry, err := bao.loginDatabaseEnrollment(ctx, cfg, writer)
+	writeToken, writeExpiry, err := bao.loginDatabaseEnrollment(ctx, cfg.KubernetesJWT, before, writer)
 	if err != nil {
 		return none, err
 	}
@@ -179,6 +188,23 @@ func earlierDatabaseEnrollmentDeadline(a, b time.Time) time.Time {
 	return b
 }
 
+func checkDatabaseEnrollmentDeadline(ctx context.Context, until time.Time) error {
+	if !time.Now().Before(until) {
+		return context.DeadlineExceeded
+	}
+	return databaseEnrollmentContextErr(ctx)
+}
+
+func databaseEnrollmentContextErr(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+
 func confirmDatabaseEnrollment(ctx context.Context, cfg DatabaseEnrollmentReconcileConfig,
 	desired DatabaseEnrollmentDesired,
 ) (DatabaseEnrollmentConfirmation, error) {
@@ -197,7 +223,8 @@ func confirmDatabaseEnrollment(ctx context.Context, cfg DatabaseEnrollmentReconc
 func (fact DatabaseEnrollmentConfirmation) sameAssignment(other DatabaseEnrollmentConfirmation) bool {
 	return fact.Scope == other.Scope && fact.EnrollmentGeneration == other.EnrollmentGeneration &&
 		fact.AssignmentID == other.AssignmentID && fact.AssignmentGeneration == other.AssignmentGeneration &&
-		fact.AssignmentRevision == other.AssignmentRevision && fact.WALGeneration == other.WALGeneration
+		fact.AssignmentRevision == other.AssignmentRevision && fact.WALGeneration == other.WALGeneration &&
+		fact.WorkloadServiceAccountID == other.WorkloadServiceAccountID && fact.WorkloadClientID == other.WorkloadClientID
 }
 
 func (fact DatabaseEnrollmentConfirmation) valid(scope dborderowner.Scope, generation string, start, now time.Time) bool {
@@ -206,13 +233,18 @@ func (fact DatabaseEnrollmentConfirmation) valid(scope dborderowner.Scope, gener
 		!fact.ObservedAt.Before(start) && !fact.ObservedAt.After(now) && now.Before(fact.ValidUntil)
 }
 
-func (b baoClient) loginDatabaseEnrollment(ctx context.Context, cfg DatabaseEnrollmentReconcileConfig,
-	role DatabaseEnrollmentKubernetesRole,
+func (b baoClient) loginDatabaseEnrollment(ctx context.Context, kubernetesJWT DatabaseEnrollmentKubernetesJWT,
+	before DatabaseEnrollmentConfirmation, role DatabaseEnrollmentKubernetesRole,
 ) (string, time.Time, error) {
-	credential, err := cfg.KubernetesJWT(ctx, role.Name, role.Audience)
+	credential, until, err := kubernetesJWT(ctx, role.Name, role.Audience, before)
+	if err != nil || checkDatabaseEnrollmentDeadline(ctx, until) != nil {
+		return "", time.Time{}, errors.New("OpenBao database enrollment requires fresh Kubernetes login authorization")
+	}
+	ctx, cancel := context.WithDeadline(ctx, until)
+	defer cancel()
 	actor, actorErr := kubeobserve.ManagedHTTPSProjectedWriter(credential)
 	auditor := FoundationAuditor()
-	if err != nil || actorErr != nil || ctx.Err() != nil || actor.Namespace != auditor.Namespace || actor.ServiceAccount != auditor.ServiceAccount {
+	if actorErr != nil || ctx.Err() != nil || actor.Namespace != auditor.Namespace || actor.ServiceAccount != auditor.ServiceAccount {
 		return "", time.Time{}, errors.New("OpenBao database enrollment requires the platform controller's projected Kubernetes credential")
 	}
 	body, err := json.Marshal(map[string]string{"role": role.Name, "jwt": credential})
@@ -233,6 +265,9 @@ func (b baoClient) loginDatabaseEnrollment(ctx context.Context, cfg DatabaseEnro
 			Renewable        bool              `json:"renewable"`
 		} `json:"auth"`
 	}
+	if err := checkDatabaseEnrollmentDeadline(ctx, until); err != nil {
+		return "", time.Time{}, err
+	}
 	attempt := time.Now()
 	if err := b.call(ctx, http.MethodPost, databaseEnrollmentAuthPrefix+"/login", "", body, &response); err != nil {
 		return "", time.Time{}, err
@@ -246,7 +281,7 @@ func (b baoClient) loginDatabaseEnrollment(ctx context.Context, cfg DatabaseEnro
 		return "", time.Time{}, errors.New("OpenBao database Kubernetes login returned unexpected authority")
 	}
 	expiry := attempt.Add(time.Duration(auth.TTL) * time.Second)
-	if !time.Now().Before(expiry) || ctx.Err() != nil {
+	if checkDatabaseEnrollmentDeadline(ctx, expiry) != nil {
 		return "", time.Time{}, errors.New("OpenBao database authorization expired")
 	}
 	return auth.Token, expiry, nil

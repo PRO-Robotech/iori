@@ -37,11 +37,10 @@ func (b databaseEnrollmentClient) provisionDatabaseData(ctx context.Context, rea
 		return none, err
 	}
 	b.checkWrite = func(ctx context.Context) (time.Time, error) {
-		until, err := checkPublication(ctx)
-		if err != nil {
+		if err := b.verifyDatabaseDataRoute(ctx, reader, p); err != nil {
 			return time.Time{}, err
 		}
-		return until, b.verifyDatabaseDataRoute(ctx, reader, p)
+		return checkPublication(ctx)
 	}
 	const authPath = "sys/mounts/auth/" + databaseDataCertMount
 	ttl := dborderowner.OpenBaoDatabaseDataMaxTokenTTL
@@ -62,11 +61,10 @@ func (b databaseEnrollmentClient) provisionDatabaseData(ctx context.Context, rea
 		return nil
 	}
 	b.checkWrite = func(ctx context.Context) (time.Time, error) {
-		until, err := checkRoute(ctx)
-		if err != nil {
+		if err := checkMount(ctx); err != nil {
 			return time.Time{}, err
 		}
-		return until, checkMount(ctx)
+		return checkRoute(ctx)
 	}
 	if err := checkMount(ctx); err != nil {
 		return none, err

@@ -8,6 +8,8 @@ package apiconfig
 import (
 	"context"
 	"errors"
+	"net/http"
+	"time"
 
 	"github.com/PRO-Robotech/iori/internal/dborderbridge"
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
@@ -99,4 +101,44 @@ func matchesNativeProviderTarget(snapshot *databaseDirectorySnapshot, session db
 	federation, err := currentWorkloadPreparationSelection(target, session.ClusterID, session.VaultAudience)
 	return err == nil && federation.serviceAccountID == selection.ServiceAccountID && federation.clientID == selection.ClientID &&
 		federation.expiresAt.Equal(snapshot.until)
+}
+
+// Bind the provider profile to the owner that actually holds the writer
+// session. Neither a discovery result nor an HTTP parameter selects a new
+// connection, tenant, trust store or workload audience.
+func nativeDatabaseWriterDirectory(owner *dborderbridge.NativeOwner, config dborderbridge.NativeOwnerConfig,
+	provider NativeDatabaseProviderRuntime, probe dborderowner.DatabaseProviderProbe,
+) (http.Handler, error) {
+	session, err := owner.ProviderProfileSession(config, provider.Probe, provider.VaultAudience)
+	if err != nil {
+		return nil, err
+	}
+	return databaseWriterDirectoryHandler(provider, probe, session)
+}
+
+func databaseWriterDirectoryHandler(provider NativeDatabaseProviderRuntime, probe dborderowner.DatabaseProviderProbe,
+	session dborderbridge.NativeDatabaseProviderProfileSession,
+) (http.Handler, error) {
+	scope := session.Scope
+	if !validDatabaseMetadataScope(scope) || provider.VaultAudience == "" || provider.VaultAudience != session.VaultAudience ||
+		session.ReadTarget == nil || session.ConfirmWriter == nil || session.ReadProvider == nil || probe == nil {
+		return nil, dborderowner.ErrInvalid
+	}
+	resolve, err := newNativeDatabaseProviderProfileRead(scope.InstallationID,
+		func(ctx context.Context, requested dborderowner.Scope) (dborderbridge.NativeDatabaseProviderProfileSession, error) {
+			if requested != scope || ctx.Err() != nil {
+				return dborderbridge.NativeDatabaseProviderProfileSession{}, dborderowner.ErrDenied
+			}
+			return session, nil
+		})
+	if err != nil {
+		return nil, err
+	}
+	scopedProbe := func(ctx context.Context, requested dborderowner.Scope, class string) (time.Time, error) {
+		if requested != scope || ctx.Err() != nil {
+			return time.Time{}, dborderowner.ErrDenied
+		}
+		return probe(ctx, scope, class)
+	}
+	return databaseProviderDirectoryHandler(scope.InstallationID, provider, scopedProbe, resolve)
 }

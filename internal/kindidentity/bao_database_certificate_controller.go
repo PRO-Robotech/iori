@@ -98,12 +98,9 @@ func reconcileDatabaseCertificateObjects(ctx context.Context, cfg BaoDatabaseCer
 	if err != nil {
 		return none, err
 	}
-	ctx, expire := context.WithDeadline(ctx, before.ValidUntil)
-	defer expire()
 	checkFresh := func(ctx context.Context) (time.Time, error) {
 		current, err := confirmDatabaseDataPKI(ctx, confirm, publication)
-		if err != nil || current.AssignmentID != before.AssignmentID || current.AssignmentGeneration != before.AssignmentGeneration ||
-			current.AssignmentRevision != before.AssignmentRevision || current.WALGeneration != before.WALGeneration {
+		if err != nil || !current.sameAssignment(before) {
 			return time.Time{}, errDatabaseDataCertificate
 		}
 		return current.ValidUntil, nil
@@ -160,10 +157,12 @@ func reconcileDatabaseCertificateObjects(ctx context.Context, cfg BaoDatabaseCer
 	if err := sameDatabaseCertificateObservation(certificate, current, err); err != nil {
 		return none, err
 	}
-	desired, issued, err := readDatabaseCertificateControllerIssuance(ctx, kube, cfg, publication, current.raw, uids)
+	desired, issued, notAfter, err := readDatabaseCertificateControllerIssuance(ctx, kube, cfg, publication, current.raw, uids)
 	if err != nil {
 		return none, err
 	}
+	ctx, expire := context.WithDeadline(ctx, notAfter)
+	defer expire()
 	uids[issued.uid] = true
 	checkGrant := func(ctx context.Context) (time.Time, error) {
 		for i, obj := range objects {
@@ -188,6 +187,9 @@ func reconcileDatabaseCertificateObjects(ctx context.Context, cfg BaoDatabaseCer
 		return checkFresh(ctx)
 	}
 	if err := reconcileDatabaseCertificateReadGrant(ctx, kube, want, current.uid, cfg.ProxyUID, uids, create, checkGrant); err != nil {
+		return none, err
+	}
+	if err := databaseEnrollmentContextErr(ctx); err != nil {
 		return none, err
 	}
 	return desired, nil
@@ -256,35 +258,35 @@ func readDatabaseCertificateControllerToken(cfg BaoDatabaseCertificateController
 
 func readDatabaseCertificateControllerIssuance(ctx context.Context, kube kubernetesAPI, cfg BaoDatabaseCertificateControllerConfig,
 	publication dborderowner.Publication, certificateRaw json.RawMessage, ownedUIDs map[string]bool,
-) (DatabaseDataEnrollmentDesired, databaseCertificateControllerObservation, error) {
+) (DatabaseDataEnrollmentDesired, databaseCertificateControllerObservation, time.Time, error) {
 	var none DatabaseDataEnrollmentDesired
 	var unobserved databaseCertificateControllerObservation
 	var certificate BaoDatabaseDataCertificate
 	if json.Unmarshal(certificateRaw, &certificate) != nil {
-		return none, unobserved, errDatabaseDataCertificate
+		return none, unobserved, time.Time{}, errDatabaseDataCertificate
 	}
 	if certificate.Status == nil || (certificate.Status.Revision == 0 && !databaseDataCertificateReady(certificate)) {
-		return none, unobserved, ErrBaoDatabaseCertificatePending
+		return none, unobserved, time.Time{}, ErrBaoDatabaseCertificatePending
 	}
 	requestName, _ := databaseDataCertificateRequestIdentity(certificate)
 	if requestName == "" {
-		return none, unobserved, errDatabaseDataCertificate
+		return none, unobserved, time.Time{}, errDatabaseDataCertificate
 	}
 	request, observed, err := readDatabaseCertificateRequest(ctx, kube, requestName)
 	if err != nil {
-		return none, unobserved, err
+		return none, unobserved, time.Time{}, err
 	}
 	if ownedUIDs[observed.uid] || !databaseDataCertificateRequestOwner(certificate, request, cfg.CertManagerUID) {
-		return none, unobserved, errDatabaseDataCertificate
+		return none, unobserved, time.Time{}, errDatabaseDataCertificate
 	}
 	for _, condition := range request.Status.Conditions {
 		if condition.Type == "Denied" || (condition.Type == "Ready" && condition.Status == "False" && condition.Reason == "Failed") {
-			return none, unobserved, errDatabaseDataCertificate
+			return none, unobserved, time.Time{}, errDatabaseDataCertificate
 		}
 	}
 	if !databaseDataCertificateReady(certificate) || len(request.Status.Certificate) == 0 {
-		return none, unobserved, ErrBaoDatabaseCertificatePending
+		return none, unobserved, time.Time{}, ErrBaoDatabaseCertificatePending
 	}
 	desired, err := VerifyBaoDatabaseDataCertificateIssuance(publication, certificate, observed.raw, cfg.CertManagerUID, cfg.Anchors)
-	return desired, observed, err
+	return desired, observed, certificate.Status.NotAfter, err
 }

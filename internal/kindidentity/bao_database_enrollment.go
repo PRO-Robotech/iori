@@ -91,10 +91,13 @@ func (b databaseEnrollmentClient) write(ctx context.Context, path, token string,
 		ctx, cancel = context.WithDeadline(ctx, deadline)
 		defer cancel()
 	}
-	if err := ctx.Err(); err != nil {
+	if err := databaseEnrollmentContextErr(ctx); err != nil {
 		return err
 	}
-	return b.call(ctx, http.MethodPost, path, token, body, nil)
+	if err := b.call(ctx, http.MethodPost, path, token, body, nil); err != nil {
+		return err
+	}
+	return databaseEnrollmentContextErr(ctx)
 }
 
 const databaseEnrollmentIssuerPath = "pki-" + kindD5BindingClientCA + "/cert/ca"

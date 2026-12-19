@@ -127,7 +127,7 @@ func (s *BaoDatabaseEnrollmentTokenSource) Close() {
 // ForEnrollment binds the KubernetesJWT callback to the validated desired
 // enrollment. Every credential use requires a fresh authoritative confirmation.
 func (s *BaoDatabaseEnrollmentTokenSource) ForEnrollment(cfg DatabaseEnrollmentReconcileConfig, desired DatabaseEnrollmentDesired) (
-	func(context.Context, string, string) (string, error), error,
+	DatabaseEnrollmentKubernetesJWT, error,
 ) {
 	if s == nil || s.api.client == nil || cfg.Confirm == nil {
 		return nil, errors.New("OpenBao database token source requires live enrollment confirmation")
@@ -143,23 +143,46 @@ func (s *BaoDatabaseEnrollmentTokenSource) ForEnrollment(cfg DatabaseEnrollmentR
 		delegation.Reader.Name:             {audience: delegation.Reader.Audience},
 		delegation.Writer.Name:             {audience: delegation.Writer.Audience},
 	}
-	return func(ctx context.Context, role, audience string) (string, error) {
+	return func(ctx context.Context, role, audience string, before DatabaseEnrollmentConfirmation) (string, time.Time, error) {
 		entry, ok := allowed[role]
 		if !ok || audience != entry.audience || ctx == nil {
-			return "", errDatabaseKubernetesAudience
+			return "", time.Time{}, errDatabaseKubernetesAudience
 		}
 		fact, err := confirmDatabaseEnrollment(ctx, cfg, desired)
 		if err != nil {
-			return "", err
+			return "", time.Time{}, err
 		}
-		ctx, cancel := context.WithDeadline(ctx, fact.ValidUntil)
-		defer cancel()
-		if entry.projectedPath != "" {
-			token, _, err := s.readToken(ctx, entry.projectedPath, audience)
-			return token, err
+		if !fact.sameAssignment(before) {
+			return "", time.Time{}, errDatabaseKubernetesToken
 		}
-		return s.issue(ctx, audience)
+		return s.enrollmentCredential(ctx, entry.projectedPath, audience, fact.ValidUntil)
 	}, nil
+}
+
+func (s *BaoDatabaseEnrollmentTokenSource) enrollmentCredential(ctx context.Context, path, audience string, until time.Time) (string, time.Time, error) {
+	if err := checkDatabaseEnrollmentDeadline(ctx, until); err != nil {
+		return "", time.Time{}, err
+	}
+	ctx, cancel := context.WithDeadline(ctx, until)
+	defer cancel()
+	var token string
+	var expiry time.Time
+	var err error
+	if path != "" {
+		var claims databaseTokenClaims
+		token, claims, err = s.readToken(ctx, path, audience)
+		expiry = time.Unix(claims.expiresAt, 0)
+	} else {
+		token, expiry, err = s.issue(ctx, audience)
+	}
+	if err != nil {
+		return "", time.Time{}, err
+	}
+	until = earlierDatabaseEnrollmentDeadline(until, expiry)
+	if err := checkDatabaseEnrollmentDeadline(ctx, until); err != nil {
+		return "", time.Time{}, err
+	}
+	return token, until, nil
 }
 
 func (s *BaoDatabaseEnrollmentTokenSource) readToken(ctx context.Context, path, audience string) (string, databaseTokenClaims, error) {
@@ -179,34 +202,43 @@ func (s *BaoDatabaseEnrollmentTokenSource) readToken(ctx context.Context, path, 
 	return token, claims, nil
 }
 
-func (s *BaoDatabaseEnrollmentTokenSource) issue(ctx context.Context, audience string) (string, error) {
+func (s *BaoDatabaseEnrollmentTokenSource) issue(ctx context.Context, audience string) (string, time.Time, error) {
 	bearer, identity, err := s.readToken(ctx, s.apiTokenPath, s.apiAudience)
 	if err != nil {
-		return "", err
+		return "", time.Time{}, err
 	}
+	until := time.Unix(identity.expiresAt, 0)
+	ctx, cancel := context.WithDeadline(ctx, until)
+	defer cancel()
 	payload, err := json.Marshal(databaseTokenRequest{Version: databaseTokenRequestVersion, Kind: "TokenRequest",
 		Spec: databaseTokenRequestSpec{Audiences: []string{audience}, Expiration: databaseKubernetesTokenLifetime, Pod: s.pod}})
 	if err != nil {
-		return "", errors.New("could not encode Kubernetes database enrollment TokenRequest")
+		return "", time.Time{}, errors.New("could not encode Kubernetes database enrollment TokenRequest")
 	}
 	controller := FoundationAuditor()
 	path := "/api/v1/namespaces/" + controller.Namespace + "/serviceaccounts/" + controller.ServiceAccount + "/token"
 	api := s.api
 	api.token = bearer
+	if err := checkDatabaseEnrollmentDeadline(ctx, until); err != nil {
+		return "", time.Time{}, err
+	}
 	var raw json.RawMessage
 	err = api.request(ctx, http.MethodPost, path, payload, &raw)
 	defer clear(raw)
 	if err != nil {
-		return "", err
+		return "", time.Time{}, err
 	}
-	token, err := s.tokenResponse(raw, audience, identity.accountUID, time.Now())
-	if ctx.Err() != nil {
-		return "", ctx.Err()
+	token, expires, err := s.tokenResponse(raw, audience, identity.accountUID, time.Now())
+	if err != nil {
+		return "", time.Time{}, err
 	}
-	return token, err
+	if err := checkDatabaseEnrollmentDeadline(ctx, expires); err != nil {
+		return "", time.Time{}, err
+	}
+	return token, expires, nil
 }
 
-func (s *BaoDatabaseEnrollmentTokenSource) tokenResponse(raw []byte, audience, accountUID string, now time.Time) (string, error) {
+func (s *BaoDatabaseEnrollmentTokenSource) tokenResponse(raw []byte, audience, accountUID string, now time.Time) (string, time.Time, error) {
 	response, err := nativecreate.DecodeObject(raw)
 	spec, _ := response["spec"].(map[string]any)
 	bound, _ := spec["boundObjectRef"].(map[string]any)
@@ -217,16 +249,16 @@ func (s *BaoDatabaseEnrollmentTokenSource) tokenResponse(raw []byte, audience, a
 		!databaseTokenAudience(spec["audiences"], audience) || databaseTokenInteger(spec["expirationSeconds"]) != databaseKubernetesTokenLifetime ||
 		bound["apiVersion"] != s.pod.Version || bound["kind"] != s.pod.Kind || bound["name"] != s.pod.Name || bound["uid"] != s.pod.UID ||
 		stampErr != nil || !now.Before(expires) || expires.After(now.Add(databaseKubernetesTokenLifetime*time.Second+databaseKubernetesClockSkew)) {
-		return "", errDatabaseKubernetesToken
+		return "", time.Time{}, errDatabaseKubernetesToken
 	}
 	token, _ := status["token"].(string)
 	claims, err := s.checkToken(token, audience, now)
 	if err != nil || claims.accountUID != accountUID || !claims.hasCredentialID || claims.issuedAt < now.Add(-databaseKubernetesClockSkew).Unix() ||
 		claims.expiresAt-claims.issuedAt != databaseKubernetesTokenLifetime || claims.expiresAt < expires.Unix() ||
 		claims.expiresAt > expires.Add(databaseKubernetesClockSkew).Unix() {
-		return "", errDatabaseKubernetesToken
+		return "", time.Time{}, errDatabaseKubernetesToken
 	}
-	return token, nil
+	return token, earlierDatabaseEnrollmentDeadline(expires, time.Unix(claims.expiresAt, 0)), nil
 }
 
 type databaseTokenClaims struct {

@@ -1,0 +1,345 @@
+{{- $controller := "system:serviceaccount:prt-openbao:openbao-platform-controller" -}}
+{{- $certManager := "system:serviceaccount:prt-cert-manager:cert-manager" -}}
+{{- $role := "db-data-[a-z2-7]{51}[aq]" -}}
+{{- $certificate := "tls-iori-database-[a-z2-7]{32}-client" -}}
+{{- $enrollment := "iori.pro-robotech.io/database-data-enrollment-sha256" -}}
+{{- $publication := "iori.pro-robotech.io/database-data-publication" -}}
+{{- $terminalDelete := "request.operation == 'DELETE' && namespaceObject != null && namespaceObject.status.phase == 'Terminating'" -}}
+{{- define "iori.platform.openbao.databaseIssuance.binding" -}}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ . }}
+spec:
+  policyName: {{ . }}
+  validationActions: [Deny]
+{{- end -}}
+{{- define "iori.platform.openbao.databaseIssuance.cleanMetadata" -}}
+(!has(object.metadata.generateName) || object.metadata.generateName == '') &&
+(!has(dyn(object.metadata).labels) || size(dyn(object.metadata).labels) == 0) &&
+(!has(dyn(object.metadata).finalizers) || size(dyn(object.metadata).finalizers) == 0)
+{{- end -}}
+{{- define "iori.platform.openbao.databaseIssuance.statusOnly" -}}
+request.operation == 'UPDATE' && has(request.subResource) && request.subResource == 'status' &&
+{{/* Status updates may change server-owned metadata but must leave all user metadata alone. */}}
+object.spec == oldObject.spec &&
+dyn(object.metadata).all(key, key in ['resourceVersion', 'managedFields'] ||
+  (key in dyn(oldObject.metadata) && dyn(object.metadata)[key] == dyn(oldObject.metadata)[key])) &&
+dyn(oldObject.metadata).all(key, key in ['resourceVersion', 'managedFields'] || key in dyn(object.metadata))
+{{- end -}}
+{{- define "iori.platform.openbao.databaseIssuance.referencesCertificate" -}}
+((has(dyn({{ .object }}.metadata).annotations) &&
+  'cert-manager.io/certificate-name' in dyn({{ .object }}.metadata).annotations &&
+  dyn({{ .object }}.metadata).annotations['cert-manager.io/certificate-name'].matches('^{{ .certificate }}$')) ||
+ (has(dyn({{ .object }}.metadata).ownerReferences) && dyn({{ .object }}.metadata).ownerReferences.exists(ref,
+   ref.apiVersion == 'cert-manager.io/v1' && ref.kind == 'Certificate' && ref.name.matches('^{{ .certificate }}$'))))
+{{- end -}}
+{{- $certificatePolicy := "iori-database-data-certificate" -}}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $certificatePolicy }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    matchPolicy: Exact
+    resourceRules:
+      - apiGroups: [cert-manager.io]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE, DELETE]
+        resources: [certificates, certificates/status]
+        scope: Namespaced
+  matchConditions:
+    - name: database-data-certificate
+      expression: >-
+        request.namespace == 'prt-iori' && (
+          request.userInfo.username == {{ $controller | quote }} ||
+          {{- range $i, $obj := list "object" "oldObject" }}
+          {{- if $i }} ||{{- end }}
+          ({{ $obj }} != null && (
+            (has({{ $obj }}.metadata.name) && {{ $obj }}.metadata.name.matches('^{{ $certificate }}$')) ||
+            (has({{ $obj }}.spec.secretName) && {{ $obj }}.spec.secretName.matches('^{{ $certificate }}(-[a-z0-9]{5})?$')) ||
+            (has({{ $obj }}.spec.commonName) && {{ $obj }}.spec.commonName.startsWith('db-data-')) ||
+            (has({{ $obj }}.spec.issuerRef) && {{ $obj }}.spec.issuerRef.name.startsWith('bao-db-data-'))
+          ))
+          {{- end }}
+        )
+  variables:
+    - name: spec
+      expression: dyn(object.spec)
+    - name: annotations
+      expression: dyn(object.metadata).annotations
+  validations:
+    - expression: >-
+        ({{ $terminalDelete }}) ||
+        (request.userInfo.username == {{ $certManager | quote }} &&
+         {{- include "iori.platform.openbao.databaseIssuance.statusOnly" . | nindent 10 }}) ||
+        (request.operation == 'CREATE' && request.userInfo.username == {{ $controller | quote }} &&
+         {{- include "iori.platform.openbao.databaseIssuance.cleanMetadata" . | nindent 10 }} &&
+         (!has(dyn(object.metadata).ownerReferences) || size(dyn(object.metadata).ownerReferences) == 0) &&
+         size(variables.annotations) == 2 &&
+         variables.annotations['{{ $enrollment }}'].matches('^[a-f0-9]{64}$') &&
+         variables.annotations['{{ $publication }}'].matches('^sha256:[a-f0-9]{64}$') &&
+         variables.spec.commonName.matches('^{{ $role }}$') &&
+         object.metadata.name == 'tls-iori-database-' + variables.spec.commonName.substring(8, 40) + '-client' &&
+         size(variables.spec) == 10 &&
+         variables.spec.secretName == object.metadata.name &&
+         variables.spec.issuerRef == {'name': 'bao-' + string(variables.spec.commonName), 'group': 'cert-manager.io', 'kind': 'Issuer'} &&
+         size(variables.spec.privateKey) == 4 && variables.spec.privateKey.algorithm == 'ECDSA' &&
+         variables.spec.privateKey.size == 256 && variables.spec.privateKey.encoding == 'PKCS8' &&
+         variables.spec.privateKey.rotationPolicy == 'Never' &&
+         variables.spec.secretTemplate == {'annotations': {'{{ $enrollment }}': variables.annotations['{{ $enrollment }}']}} &&
+         variables.spec.usages == ['digital signature', 'client auth'] &&
+         variables.spec.duration == '24h0m0s' && variables.spec.renewBefore == '8h0m0s' &&
+         variables.spec.revisionHistoryLimit == 1 && variables.spec.encodeUsagesInRequest == true)
+      reason: Forbidden
+      message: Database data Certificates must use the publication-bound D5 client profile and may only be created by the OpenBao platform controller.
+---
+{{ include "iori.platform.openbao.databaseIssuance.binding" $certificatePolicy }}
+---
+{{- define "iori.platform.openbao.databaseIssuance.ownedMetadata" -}}
+size(variables.annotations) == 2 &&
+variables.annotations['{{ .enrollment }}'].matches('^[a-f0-9]{64}$') &&
+variables.annotations['{{ .publication }}'].matches('^sha256:[a-f0-9]{64}$') &&
+has(dyn(object.metadata).ownerReferences) &&
+size(dyn(object.metadata).ownerReferences) == 1 &&
+dyn(object.metadata).ownerReferences.all(ref,
+  ref.apiVersion == 'cert-manager.io/v1' && ref.kind == 'Certificate' &&
+  ref.name == 'tls-iori-database-' + variables.nameForRole.substring(8, 40) + '-client' &&
+  ref.uid.matches('^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$') &&
+  (!has(ref.controller) || !ref.controller) && (!has(ref.blockOwnerDeletion) || !ref.blockOwnerDeletion))
+{{- end -}}
+{{- $issuerPolicy := "iori-database-data-issuer" -}}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $issuerPolicy }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    matchPolicy: Exact
+    resourceRules:
+      - apiGroups: [cert-manager.io]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE, DELETE]
+        resources: [issuers, issuers/status]
+        scope: Namespaced
+  matchConditions:
+    - name: database-data-issuer
+      expression: >-
+        request.namespace == 'prt-iori' && (
+          request.userInfo.username == {{ $controller | quote }} ||
+          {{- range $i, $obj := list "object" "oldObject" }}
+          {{- if $i }} ||{{- end }}
+          ({{ $obj }} != null && (
+            (has({{ $obj }}.metadata.name) && {{ $obj }}.metadata.name.startsWith('bao-db-data-')) ||
+            (has({{ $obj }}.spec.vault) && (
+              (has({{ $obj }}.spec.vault.path) && {{ $obj }}.spec.vault.path.startsWith('pki-d5-binding-client/sign/db-data-')) ||
+              (has({{ $obj }}.spec.vault.auth) && has({{ $obj }}.spec.vault.auth.kubernetes) && (
+                {{ $obj }}.spec.vault.auth.kubernetes.role.startsWith('bao-db-data-') ||
+                (has({{ $obj }}.spec.vault.auth.kubernetes.serviceAccountRef) &&
+                 {{ $obj }}.spec.vault.auth.kubernetes.serviceAccountRef.name.startsWith('db-data-'))
+              )) ||
+              (has({{ $obj }}.spec.vault.auth) && has({{ $obj }}.spec.vault.auth.aws) &&
+               has({{ $obj }}.spec.vault.auth.aws.serviceAccountRef) &&
+               {{ $obj }}.spec.vault.auth.aws.serviceAccountRef.name.startsWith('db-data-'))
+            ))
+          ))
+          {{- end }}
+        )
+  variables:
+    - name: nameForRole
+      expression: object.metadata.name.substring(4)
+    - name: annotations
+      expression: dyn(object.metadata).annotations
+    - name: spec
+      expression: dyn(object.spec)
+  validations:
+    - expression: >-
+        ({{ $terminalDelete }}) ||
+        (request.userInfo.username == {{ $certManager | quote }} &&
+         {{- include "iori.platform.openbao.databaseIssuance.statusOnly" . | nindent 10 }}) ||
+        (request.operation == 'CREATE' && request.userInfo.username == {{ $controller | quote }} &&
+         object.metadata.name.matches('^bao-{{ $role }}$') &&
+         {{- include "iori.platform.openbao.databaseIssuance.cleanMetadata" . | nindent 10 }} &&
+         {{- include "iori.platform.openbao.databaseIssuance.ownedMetadata" (dict "enrollment" $enrollment "publication" $publication) | nindent 10 }} &&
+         variables.spec.vault.caBundle.startsWith('LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0t') &&
+         size(variables.spec) == 1 && size(variables.spec.vault) == 4 &&
+         variables.spec.vault.server == 'https://openbao.prt-openbao.svc.cluster.local:8200' &&
+         variables.spec.vault.path == 'pki-d5-binding-client/sign/' + variables.nameForRole &&
+         size(variables.spec.vault.auth) == 1 && size(variables.spec.vault.auth.kubernetes) == 3 &&
+         variables.spec.vault.auth.kubernetes.mountPath == '/v1/auth/k8s-kind' &&
+         variables.spec.vault.auth.kubernetes.role == object.metadata.name &&
+         variables.spec.vault.auth.kubernetes.serviceAccountRef == {'name': variables.nameForRole})
+      reason: Forbidden
+      message: Database data Issuers must use the matching Certificate owner, namespaced signer, and D5 OpenBao profile.
+---
+{{ include "iori.platform.openbao.databaseIssuance.binding" $issuerPolicy }}
+---
+{{- $accountPolicy := "iori-database-data-service-account" -}}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $accountPolicy }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    matchPolicy: Exact
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE, DELETE]
+        resources: [serviceaccounts]
+        scope: Namespaced
+  matchConditions:
+    - name: database-data-service-account
+      expression: >-
+        request.namespace == 'prt-iori' && (
+          request.userInfo.username == {{ $controller | quote }} ||
+          (has(request.name) && request.name.startsWith('db-data-')) ||
+          (object != null && ((has(object.metadata.name) && object.metadata.name.startsWith('db-data-')) ||
+            (has(object.metadata.generateName) && object.metadata.generateName.startsWith('db-data-')))) ||
+          (oldObject != null && oldObject.metadata.name.startsWith('db-data-'))
+        )
+  variables:
+    - name: nameForRole
+      expression: object.metadata.name
+    - name: annotations
+      expression: dyn(object.metadata).annotations
+  validations:
+    - expression: >-
+        ({{ $terminalDelete }}) ||
+        (request.operation == 'CREATE' && request.userInfo.username == {{ $controller | quote }} &&
+         object.metadata.name.matches('^{{ $role }}$') &&
+         {{- include "iori.platform.openbao.databaseIssuance.cleanMetadata" . | nindent 10 }} &&
+         {{- include "iori.platform.openbao.databaseIssuance.ownedMetadata" (dict "enrollment" $enrollment "publication" $publication) | nindent 10 }} &&
+         has(object.automountServiceAccountToken) && !object.automountServiceAccountToken &&
+         (!has(object.secrets) || size(object.secrets) == 0) &&
+         (!has(object.imagePullSecrets) || size(object.imagePullSecrets) == 0))
+      reason: Forbidden
+      message: Database data signer ServiceAccounts must be created by the OpenBao platform controller and are protected from replacement.
+---
+{{ include "iori.platform.openbao.databaseIssuance.binding" $accountPolicy }}
+---
+{{- $requestPolicy := "iori-database-data-certificate-request" -}}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $requestPolicy }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    matchPolicy: Exact
+    resourceRules:
+      - apiGroups: [cert-manager.io]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE, DELETE]
+        resources: [certificaterequests, certificaterequests/status]
+        scope: Namespaced
+  matchConditions:
+    - name: database-data-certificate-request
+      expression: >-
+        request.namespace == 'prt-iori' && (
+          request.userInfo.username == {{ $controller | quote }} ||
+          {{- range $i, $obj := list "object" "oldObject" }}
+          {{- if $i }} ||{{- end }}
+          ({{ $obj }} != null && (
+            (has({{ $obj }}.metadata.name) && {{ $obj }}.metadata.name.matches('^{{ $certificate }}-[0-9]+$')) ||
+            (has({{ $obj }}.spec.issuerRef) && {{ $obj }}.spec.issuerRef.name.startsWith('bao-db-data-')) ||
+            {{- include "iori.platform.openbao.databaseIssuance.referencesCertificate" (dict "object" $obj "certificate" $certificate) | nindent 12 }}
+          ))
+          {{- end }}
+        )
+  variables:
+    - name: spec
+      expression: dyn(object.spec)
+    - name: annotations
+      expression: dyn(object.metadata).annotations
+    - name: certificateName
+      expression: >-
+        'tls-iori-database-' + variables.spec.issuerRef.name.substring(12, 44) + '-client'
+  validations:
+    - expression: >-
+        ({{ $terminalDelete }}) ||
+        (request.userInfo.username == {{ $certManager | quote }} && (
+          request.operation == 'DELETE' ||
+          ({{- include "iori.platform.openbao.databaseIssuance.statusOnly" . | nindent 12 }}) ||
+          (request.operation == 'CREATE' &&
+           variables.spec.issuerRef.name.matches('^bao-{{ $role }}$') &&
+           variables.spec.issuerRef.group == 'cert-manager.io' && variables.spec.issuerRef.kind == 'Issuer' &&
+           variables.spec.duration == '24h0m0s' && variables.spec.usages == ['digital signature', 'client auth'] &&
+           (!has(variables.spec.isCA) || !variables.spec.isCA) &&
+           variables.annotations['cert-manager.io/certificate-revision'].matches('^[1-9][0-9]*$') &&
+           variables.annotations['cert-manager.io/certificate-name'] == variables.certificateName &&
+           object.metadata.name == variables.certificateName + '-' + variables.annotations['cert-manager.io/certificate-revision'] &&
+           has(dyn(object.metadata).ownerReferences) && size(dyn(object.metadata).ownerReferences) == 1 &&
+           dyn(object.metadata).ownerReferences.all(ref,
+             ref.apiVersion == 'cert-manager.io/v1' && ref.kind == 'Certificate' &&
+             ref.name == variables.certificateName && has(ref.controller) && ref.controller))
+        ))
+      reason: Forbidden
+      message: Only cert-manager may create and reconcile revisions for the matching D5 Certificate.
+---
+{{ include "iori.platform.openbao.databaseIssuance.binding" $requestPolicy }}
+---
+{{- $secretPolicy := "iori-database-data-tls-secret" -}}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $secretPolicy }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    matchPolicy: Exact
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE, DELETE]
+        resources: [secrets]
+        scope: Namespaced
+  matchConditions:
+    - name: database-data-tls-secret
+      expression: >-
+        request.namespace == 'prt-iori' && (
+          {{- range $i, $obj := list "object" "oldObject" }}
+          {{- if $i }} ||{{- end }}
+          ({{ $obj }} != null && (
+            (has({{ $obj }}.metadata.name) && {{ $obj }}.metadata.name.matches('^{{ $certificate }}(-[a-z0-9]{5})?$')) ||
+            {{- include "iori.platform.openbao.databaseIssuance.referencesCertificate" (dict "object" $obj "certificate" $certificate) | nindent 12 }}
+          ))
+          {{- end }}
+        )
+  variables:
+    - name: name
+      expression: "request.operation == 'DELETE' ? oldObject.metadata.name : object.metadata.name"
+    - name: annotations
+      expression: dyn(object.metadata).annotations
+  validations:
+    - expression: >-
+        ({{ $terminalDelete }}) ||
+        (request.userInfo.username == {{ $certManager | quote }} && (
+          (variables.name.matches('^{{ $certificate }}-[a-z0-9]{5}$') && (
+            request.operation == 'DELETE' ||
+            (object.type == 'Opaque' && has(object.data) && size(object.data) == 1 &&
+             'tls.key' in object.data && size(object.data['tls.key']) > 0 &&
+             has(dyn(object.metadata).ownerReferences) && size(dyn(object.metadata).ownerReferences) == 1 &&
+             dyn(object.metadata).ownerReferences.all(ref,
+               ref.apiVersion == 'cert-manager.io/v1' && ref.kind == 'Certificate' &&
+               ref.name == variables.name.substring(0, size(variables.name) - 6) &&
+               has(ref.controller) && ref.controller))
+          )) ||
+          (request.operation != 'DELETE' && object.type == 'kubernetes.io/tls' &&
+           has(object.data) && size(object.data) == 3 &&
+           ['tls.crt', 'tls.key', 'ca.crt'].all(key, key in object.data && size(object.data[key]) > 0) &&
+           variables.annotations['{{ $enrollment }}'].matches('^[a-f0-9]{64}$') &&
+           variables.annotations['cert-manager.io/certificate-name'] == variables.name &&
+           variables.annotations['cert-manager.io/issuer-kind'] == 'Issuer' &&
+           variables.annotations['cert-manager.io/issuer-group'] == 'cert-manager.io' &&
+           variables.annotations['cert-manager.io/common-name'].matches('^{{ $role }}$') &&
+           variables.annotations['cert-manager.io/issuer-name'] == 'bao-' + variables.annotations['cert-manager.io/common-name'] &&
+           variables.name == 'tls-iori-database-' + variables.annotations['cert-manager.io/common-name'].substring(8, 40) + '-client')
+        ))
+      reason: Forbidden
+      message: Only cert-manager may write the staged private key and the matching final database TLS Secret.
+---
+{{ include "iori.platform.openbao.databaseIssuance.binding" $secretPolicy }}
