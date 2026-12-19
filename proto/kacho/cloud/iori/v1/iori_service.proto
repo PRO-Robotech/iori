@@ -463,6 +463,8 @@ message GetApplicationRequest {
   // Требует исходного пользователя и клиента, ACR 2 и права подтвердить регистрацию.
   // Возвращает только привязку, которая всё ещё действует для этого приложения.
   string workload_enrollment_operation_id = 2;
+  // После повторного входа исходного владельца. Не совместимо с явным ID квитанции.
+  bool current_workload_enrollment = 3;
 }
 
 message ConfirmApplicationRegistrationRequest {

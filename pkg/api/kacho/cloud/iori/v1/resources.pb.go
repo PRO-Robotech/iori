@@ -243,16 +243,17 @@ func (x *Application) GetWorkloadEnrollment() *WorkloadEnrollment {
 }
 
 type WorkloadEnrollment struct {
-	state             protoimpl.MessageState `protogen:"open.v1"`
-	ClusterId         string                 `protobuf:"bytes,1,opt,name=cluster_id,json=clusterId,proto3" json:"cluster_id,omitempty"`
-	ServiceAccountId  string                 `protobuf:"bytes,2,opt,name=service_account_id,json=serviceAccountId,proto3" json:"service_account_id,omitempty"`
-	ClientId          string                 `protobuf:"bytes,3,opt,name=client_id,json=clientId,proto3" json:"client_id,omitempty"`
-	KanameOperationId string                 `protobuf:"bytes,4,opt,name=kaname_operation_id,json=kanameOperationId,proto3" json:"kaname_operation_id,omitempty"`
-	ExpiresAt         *timestamppb.Timestamp `protobuf:"bytes,5,opt,name=expires_at,json=expiresAt,proto3" json:"expires_at,omitempty"`
-	Audience          string                 `protobuf:"bytes,6,opt,name=audience,proto3" json:"audience,omitempty"`
-	OperationId       string                 `protobuf:"bytes,7,opt,name=operation_id,json=operationId,proto3" json:"operation_id,omitempty"`
-	unknownFields     protoimpl.UnknownFields
-	sizeCache         protoimpl.SizeCache
+	state                     protoimpl.MessageState `protogen:"open.v1"`
+	ClusterId                 string                 `protobuf:"bytes,1,opt,name=cluster_id,json=clusterId,proto3" json:"cluster_id,omitempty"`
+	ServiceAccountId          string                 `protobuf:"bytes,2,opt,name=service_account_id,json=serviceAccountId,proto3" json:"service_account_id,omitempty"`
+	ClientId                  string                 `protobuf:"bytes,3,opt,name=client_id,json=clientId,proto3" json:"client_id,omitempty"`
+	KanameOperationId         string                 `protobuf:"bytes,4,opt,name=kaname_operation_id,json=kanameOperationId,proto3" json:"kaname_operation_id,omitempty"`
+	ExpiresAt                 *timestamppb.Timestamp `protobuf:"bytes,5,opt,name=expires_at,json=expiresAt,proto3" json:"expires_at,omitempty"`
+	Audience                  string                 `protobuf:"bytes,6,opt,name=audience,proto3" json:"audience,omitempty"`
+	OperationId               string                 `protobuf:"bytes,7,opt,name=operation_id,json=operationId,proto3" json:"operation_id,omitempty"`
+	ServiceAccountOperationId string                 `protobuf:"bytes,8,opt,name=service_account_operation_id,json=serviceAccountOperationId,proto3" json:"service_account_operation_id,omitempty"`
+	unknownFields             protoimpl.UnknownFields
+	sizeCache                 protoimpl.SizeCache
 }
 
 func (x *WorkloadEnrollment) Reset() {
@@ -330,6 +331,13 @@ func (x *WorkloadEnrollment) GetAudience() string {
 func (x *WorkloadEnrollment) GetOperationId() string {
 	if x != nil {
 		return x.OperationId
+	}
+	return ""
+}
+
+func (x *WorkloadEnrollment) GetServiceAccountOperationId() string {
+	if x != nil {
+		return x.ServiceAccountOperationId
 	}
 	return ""
 }
@@ -831,15 +839,16 @@ func (x *ConfirmRegistrationInput) GetKanameSourceVersion() *timestamppb.Timesta
 }
 
 type EnrollWorkloadIdentityInput struct {
-	state             protoimpl.MessageState `protogen:"open.v1"`
-	ClusterId         string                 `protobuf:"bytes,1,opt,name=cluster_id,json=clusterId,proto3" json:"cluster_id,omitempty"`
-	ServiceAccountId  string                 `protobuf:"bytes,2,opt,name=service_account_id,json=serviceAccountId,proto3" json:"service_account_id,omitempty"`
-	ClientId          string                 `protobuf:"bytes,3,opt,name=client_id,json=clientId,proto3" json:"client_id,omitempty"`
-	KanameOperationId string                 `protobuf:"bytes,4,opt,name=kaname_operation_id,json=kanameOperationId,proto3" json:"kaname_operation_id,omitempty"`
-	ExpiresAt         *timestamppb.Timestamp `protobuf:"bytes,5,opt,name=expires_at,json=expiresAt,proto3" json:"expires_at,omitempty"`
-	ExpectedClientId  string                 `protobuf:"bytes,6,opt,name=expected_client_id,json=expectedClientId,proto3" json:"expected_client_id,omitempty"`
-	unknownFields     protoimpl.UnknownFields
-	sizeCache         protoimpl.SizeCache
+	state                     protoimpl.MessageState `protogen:"open.v1"`
+	ClusterId                 string                 `protobuf:"bytes,1,opt,name=cluster_id,json=clusterId,proto3" json:"cluster_id,omitempty"`
+	ServiceAccountId          string                 `protobuf:"bytes,2,opt,name=service_account_id,json=serviceAccountId,proto3" json:"service_account_id,omitempty"`
+	ClientId                  string                 `protobuf:"bytes,3,opt,name=client_id,json=clientId,proto3" json:"client_id,omitempty"`
+	KanameOperationId         string                 `protobuf:"bytes,4,opt,name=kaname_operation_id,json=kanameOperationId,proto3" json:"kaname_operation_id,omitempty"`
+	ExpiresAt                 *timestamppb.Timestamp `protobuf:"bytes,5,opt,name=expires_at,json=expiresAt,proto3" json:"expires_at,omitempty"`
+	ExpectedClientId          string                 `protobuf:"bytes,6,opt,name=expected_client_id,json=expectedClientId,proto3" json:"expected_client_id,omitempty"`
+	ServiceAccountOperationId string                 `protobuf:"bytes,7,opt,name=service_account_operation_id,json=serviceAccountOperationId,proto3" json:"service_account_operation_id,omitempty"`
+	unknownFields             protoimpl.UnknownFields
+	sizeCache                 protoimpl.SizeCache
 }
 
 func (x *EnrollWorkloadIdentityInput) Reset() {
@@ -910,6 +919,13 @@ func (x *EnrollWorkloadIdentityInput) GetExpiresAt() *timestamppb.Timestamp {
 func (x *EnrollWorkloadIdentityInput) GetExpectedClientId() string {
 	if x != nil {
 		return x.ExpectedClientId
+	}
+	return ""
+}
+
+func (x *EnrollWorkloadIdentityInput) GetServiceAccountOperationId() string {
+	if x != nil {
+		return x.ServiceAccountOperationId
 	}
 	return ""
 }
@@ -6006,7 +6022,7 @@ const file_kacho_cloud_iori_v1_resources_proto_rawDesc = "" +
 	"\fregistration\x18\x05 \x01(\tR\fregistration\x129\n" +
 	"\n" +
 	"created_at\x18\x06 \x01(\v2\x1a.google.protobuf.TimestampR\tcreatedAt\x12X\n" +
-	"\x13workload_enrollment\x18\a \x01(\v2'.kacho.cloud.iori.v1.WorkloadEnrollmentR\x12workloadEnrollment\"\xa8\x02\n" +
+	"\x13workload_enrollment\x18\a \x01(\v2'.kacho.cloud.iori.v1.WorkloadEnrollmentR\x12workloadEnrollment\"\xe9\x02\n" +
 	"\x12WorkloadEnrollment\x12\x1d\n" +
 	"\n" +
 	"cluster_id\x18\x01 \x01(\tR\tclusterId\x12,\n" +
@@ -6016,7 +6032,8 @@ const file_kacho_cloud_iori_v1_resources_proto_rawDesc = "" +
 	"\n" +
 	"expires_at\x18\x05 \x01(\v2\x1a.google.protobuf.TimestampR\texpiresAt\x12\x1a\n" +
 	"\baudience\x18\x06 \x01(\tR\baudience\x12!\n" +
-	"\foperation_id\x18\a \x01(\tR\voperationId\"\xf5\x01\n" +
+	"\foperation_id\x18\a \x01(\tR\voperationId\x12?\n" +
+	"\x1cservice_account_operation_id\x18\b \x01(\tR\x19serviceAccountOperationId\"\xf5\x01\n" +
 	"\vEnvironment\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x1d\n" +
 	"\n" +
@@ -6063,7 +6080,7 @@ const file_kacho_cloud_iori_v1_resources_proto_rawDesc = "" +
 	"\x18ConfirmRegistrationInput\x12)\n" +
 	"\x10catalog_revision\x18\x01 \x01(\tR\x0fcatalogRevision\x12-\n" +
 	"\x12registration_proof\x18\x02 \x01(\tR\x11registrationProof\x12N\n" +
-	"\x15kaname_source_version\x18\x03 \x01(\v2\x1a.google.protobuf.TimestampR\x13kanameSourceVersion\"\xa0\x02\n" +
+	"\x15kaname_source_version\x18\x03 \x01(\v2\x1a.google.protobuf.TimestampR\x13kanameSourceVersion\"\xe1\x02\n" +
 	"\x1bEnrollWorkloadIdentityInput\x12\x1d\n" +
 	"\n" +
 	"cluster_id\x18\x01 \x01(\tR\tclusterId\x12,\n" +
@@ -6072,7 +6089,8 @@ const file_kacho_cloud_iori_v1_resources_proto_rawDesc = "" +
 	"\x13kaname_operation_id\x18\x04 \x01(\tR\x11kanameOperationId\x129\n" +
 	"\n" +
 	"expires_at\x18\x05 \x01(\v2\x1a.google.protobuf.TimestampR\texpiresAt\x12,\n" +
-	"\x12expected_client_id\x18\x06 \x01(\tR\x10expectedClientId\"\xbd\x01\n" +
+	"\x12expected_client_id\x18\x06 \x01(\tR\x10expectedClientId\x12?\n" +
+	"\x1cservice_account_operation_id\x18\a \x01(\tR\x19serviceAccountOperationId\"\xbd\x01\n" +
 	"\x19WorkloadEnrollmentReceipt\x12=\n" +
 	"\fcommitted_at\x18\x01 \x01(\v2\x1a.google.protobuf.TimestampR\vcommittedAt\x12I\n" +
 	"\vapplication\x18\x02 \x01(\v2'.kacho.cloud.iori.v1.ApplicationAddressR\vapplication\x12\x16\n" +

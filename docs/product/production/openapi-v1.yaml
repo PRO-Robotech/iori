@@ -211,9 +211,20 @@ paths:
           Квитанция текущего EnrollWorkloadIdentity. Дополнительно требуется
           исходный пользователь и клиент, ACR не ниже 2, admin в Project,
           confirmApplicationRegistration и действующая регистрация Kaname.
-          При отсутствии параметра привязка не включается в ответ.
+          Нельзя сочетать с currentWorkloadEnrollment.
         schema:
           $ref: '#/components/schemas/OperationId'
+      - name: currentWorkloadEnrollment
+        in: query
+        required: false
+        description: >-
+          Получить текущую привязку после повторного входа. Требования к пользователю,
+          клиенту, ACR, правам и регистрации те же, что для точной квитанции.
+          Нельзя сочетать с workloadEnrollmentOperationId. Обычное чтение без
+          этих параметров не включает привязку.
+        schema:
+          type: boolean
+          const: true
       responses:
         '200':
           description: Прочитать приложение по точному адресу
@@ -2334,7 +2345,7 @@ components:
       type: object
       additionalProperties: false
       description: Действующая привязка конкретной регистрации. Содержит только метаданные.
-      required: [clusterId, serviceAccountId, clientId, kanameOperationId, expiresAt, audience, operationId]
+      required: [clusterId, serviceAccountId, clientId, kanameOperationId, serviceAccountOperationId, expiresAt, audience, operationId]
       properties:
         clusterId:
           $ref: '#/components/schemas/KanameId'
@@ -2356,6 +2367,10 @@ components:
           maxLength: 512
         operationId:
           $ref: '#/components/schemas/OperationId'
+        serviceAccountOperationId:
+          type: string
+          pattern: ^iop[0-9a-hjkmnp-tv-z]{17}$
+          description: Операция создания текущего сервисного аккаунта в Kaname.
     Environment:
       type: object
       additionalProperties: false
@@ -2558,7 +2573,7 @@ components:
     EnrollWorkloadIdentityInput:
       type: object
       additionalProperties: false
-      required: [clusterId, serviceAccountId, clientId, kanameOperationId, expiresAt]
+      required: [clusterId, serviceAccountId, clientId, kanameOperationId, serviceAccountOperationId, expiresAt]
       properties:
         clusterId:
           type: string
@@ -2576,6 +2591,10 @@ components:
           type: string
           format: date-time
           description: Точный срок действия ключа из результата операции Kaname.
+        serviceAccountOperationId:
+          type: string
+          pattern: ^iop[0-9a-hjkmnp-tv-z]{17}$
+          description: Операция создания сервисного аккаунта исходным владельцем. Отличается от kanameOperationId выдачи ключа.
         expectedClientId:
           type: string
           pattern: ^(soc[0-9a-hjkmnp-tv-z]{17})?$

@@ -36,7 +36,7 @@ message Application {
   // pending, confirmed.
   string registration = 5;
   google.protobuf.Timestamp created_at = 6;
-  // Только для точечного Get по текущей квитанции EnrollWorkloadIdentity.
+  // Только по явному запросу текущей привязки её исходным владельцем.
   WorkloadEnrollment workload_enrollment = 7;
 }
 
@@ -49,6 +49,8 @@ message WorkloadEnrollment {
   google.protobuf.Timestamp expires_at = 5;
   string audience = 6;
   string operation_id = 7;
+  // Квитанция создания сервисного аккаунта в Kaname.
+  string service_account_operation_id = 8;
 }
 
 // Постоянный ID окружения имеет префикс ien- и 17 строчных символов Crockford.
@@ -117,6 +119,8 @@ message EnrollWorkloadIdentityInput {
   google.protobuf.Timestamp expires_at = 5;
   // Пустой идентификатор означает первую привязку. При замене укажите текущий ключ.
   string expected_client_id = 6;
+  // Операция создания сервисного аккаунта, отличная от выдачи ключа.
+  string service_account_operation_id = 7;
 }
 
 message WorkloadEnrollmentReceipt {
