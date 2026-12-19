@@ -5,6 +5,7 @@ package walauthority
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/netip"
 	"regexp"
@@ -40,6 +41,10 @@ type CNPGTopologyObservation struct {
 	StandbyVersion string
 }
 
+// ErrCNPGAddressChanged requires a complete read of the enrolled Cluster and
+// both Ready Pods. It authorizes no address. Kind must re-prove placement.
+var ErrCNPGAddressChanged = errors.New("enrolled CNPG Pod address changed")
+
 type CNPGTopologyReader interface {
 	ObserveCNPGTopology(context.Context, CNPGTopology) (CNPGTopologyObservation, error)
 }
@@ -70,6 +75,9 @@ func validCNPGUID(value string) bool {
 
 func (o cnpgObserver) observe(ctx context.Context) (CNPGTopologyObservation, error) {
 	observation, err := o.reader.ObserveCNPGTopology(ctx, o.topology)
+	if err == ErrCNPGAddressChanged {
+		return CNPGTopologyObservation{}, err
+	}
 	if err != nil || observation.ClusterVersion == "" || observation.PrimaryVersion == "" || observation.StandbyVersion == "" {
 		return CNPGTopologyObservation{}, errPostgresUnproven
 	}

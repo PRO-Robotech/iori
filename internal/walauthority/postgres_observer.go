@@ -262,6 +262,11 @@ func (o *PostgresObserver) ObserveStreams(ctx context.Context, a Admission) ([]S
 				return err == nil && before == after
 			})
 		}
+		// A failed API read is final. Starting a placement proof here would
+		// add eight requests during an outage without evidence of a move.
+		if err != ErrCNPGAddressChanged {
+			return nil, errPostgresUnproven
+		}
 	}
 	if !o.allowsKindAddressRefresh() || ctx.Err() != nil {
 		return nil, errPostgresUnproven

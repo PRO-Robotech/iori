@@ -69,7 +69,7 @@ func newTestKindResolver(t *testing.T) *testKindResolver {
 }
 func (r *testKindResolver) ObserveCNPGTopology(context.Context, CNPGTopology) (CNPGTopologyObservation, error) {
 	r.ordinaryReads++
-	return CNPGTopologyObservation{}, errPostgresUnproven
+	return CNPGTopologyObservation{}, ErrCNPGAddressChanged
 }
 func (r *testKindResolver) ResolveKindCNPGTopology(_ context.Context, enrolled CNPGTopology, placement KindCNPGPlacement) (CNPGTopology, KindCNPGObservation, error) {
 	r.reads++
@@ -158,7 +158,7 @@ func TestKindCNPGRejectsUnprovenTargetBeforeOpeningPools(t *testing.T) {
 		"unenrolled standby":             func(r *testKindResolver, _ *Admission) { r.live.Standby.PodName = "replacement" },
 		"reused primary IP":              func(r *testKindResolver, _ *Admission) { r.live.Standby.PodIP = r.live.Primary.PodIP },
 		"changed volume missing version": func(r *testKindResolver, _ *Admission) { r.versions.PrimaryVolumeVersion = "" },
-		"unchanged pair after failed ordinary read": func(r *testKindResolver, a *Admission) {
+		"unchanged pair after reported address change": func(r *testKindResolver, a *Admission) {
 			r.live = testCNPGTopology()
 			a.Primary.ServerAddress = r.live.Primary.PodIP.String()
 		},
@@ -173,6 +173,43 @@ func TestKindCNPGRejectsUnprovenTargetBeforeOpeningPools(t *testing.T) {
 				t.Fatalf("unexpected proof, pool or read count: %v, %v, %d", samples, err, resolver.reads)
 			}
 		})
+	}
+}
+
+func TestKindCNPGFailedReadDoesNotStartPlacement(t *testing.T) {
+	for name, failure := range map[string]error{
+		"missing versions": nil,
+		"unproven":         errPostgresUnproven,
+		"deadline":         context.DeadlineExceeded,
+		"unavailable":      errors.New("transport unavailable"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			resolver := newTestKindResolver(t)
+			o, grant := testKindRuntime(t, resolver)
+			grant.Primary.ServerAddress = testCNPGTopology().Primary.PodIP.String()
+			reads := 0
+			o.cnpg.reader = cnpgTopologyReaderFunc(func(context.Context, CNPGTopology) (CNPGTopologyObservation, error) {
+				reads++
+				return CNPGTopologyObservation{}, failure
+			})
+			samples, err := o.ObserveStreams(t.Context(), grant)
+			if !errors.Is(err, errPostgresUnproven) || samples != nil || o.refresh.current != nil || reads != 1 || resolver.reads != 0 {
+				t.Fatalf("ordinary failure started another proof: err=%v, reads=%d, placement=%d", err, reads, resolver.reads)
+			}
+		})
+	}
+}
+
+func TestKindCNPGStandbyMoveRequiresPlacementBeforeSQL(t *testing.T) {
+	resolver := newTestKindResolver(t)
+	o, grant := testKindRuntime(t, resolver)
+	resolver.live.Primary.PodIP = testCNPGTopology().Primary.PodIP
+	grant.Primary.ServerAddress = resolver.live.Primary.PodIP.String()
+	// Only the standby moved. Missing storage evidence stops the fresh proof.
+	resolver.versions.StandbyVolumeVersion = ""
+	samples, err := o.ObserveStreams(t.Context(), grant)
+	if !errors.Is(err, errPostgresUnproven) || samples != nil || o.refresh.current != nil || resolver.ordinaryReads != 1 || resolver.reads != 1 {
+		t.Fatalf("incomplete movement proof: err=%v, reads=%d, placement=%d", err, resolver.ordinaryReads, resolver.reads)
 	}
 }
 

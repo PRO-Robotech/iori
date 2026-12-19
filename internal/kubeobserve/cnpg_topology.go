@@ -6,6 +6,7 @@ package kubeobserve
 import (
 	"context"
 	"encoding/json"
+	"net/netip"
 	"time"
 	"unicode/utf8"
 
@@ -38,6 +39,7 @@ func (r *WALAdmissionReader) ObserveCNPGTopology(ctx context.Context,
 	}
 
 	var observation walauthority.CNPGTopologyObservation
+	live := topology
 	reads, reading := errgroup.WithContext(ctx)
 	reads.Go(func() error {
 		cluster, err := r.readCNPGObject(reading, credential, "/apis/"+cnpgGroupVersion+"/namespaces/"+topology.Namespace+"/clusters/"+topology.ClusterName)
@@ -49,17 +51,25 @@ func (r *WALAdmissionReader) ObserveCNPGTopology(ctx context.Context,
 		return err
 	})
 	reads.Go(func() error {
-		version, err := r.cnpgPodVersion(reading, credential, topology, topology.Primary)
-		observation.PrimaryVersion = version
+		version, ip, err := r.cnpgPodVersion(reading, credential, topology, topology.Primary)
+		observation.PrimaryVersion, live.Primary.PodIP = version, ip
 		return err
 	})
 	reads.Go(func() error {
-		version, err := r.cnpgPodVersion(reading, credential, topology, topology.Standby)
-		observation.StandbyVersion = version
+		version, ip, err := r.cnpgPodVersion(reading, credential, topology, topology.Standby)
+		observation.StandbyVersion, live.Standby.PodIP = version, ip
 		return err
 	})
 	if err := reads.Wait(); err != nil {
 		return walauthority.CNPGTopologyObservation{}, err
+	}
+	// A move is meaningful only after all three exact reads succeeded.
+	// A changed address must not mask a failed sibling read or a duplicate IP.
+	if live != topology {
+		if !live.Valid() {
+			return walauthority.CNPGTopologyObservation{}, ErrInvalidResponse
+		}
+		return walauthority.CNPGTopologyObservation{}, walauthority.ErrCNPGAddressChanged
 	}
 	return observation, nil
 }
@@ -101,22 +111,26 @@ func cnpgClusterVersion(raw []byte, topology walauthority.CNPGTopology) (string,
 
 func (r *WALAdmissionReader) cnpgPodVersion(ctx context.Context, credential string, topology walauthority.CNPGTopology,
 	instance walauthority.CNPGInstance,
-) (string, error) {
+) (string, netip.Addr, error) {
 	raw, err := r.readCNPGObject(ctx, credential, "/api/v1/namespaces/"+topology.Namespace+"/pods/"+instance.PodName)
 	if err != nil {
-		return "", err
+		return "", netip.Addr{}, err
 	}
 	var pod podJSON
 	if err := pod.decode(raw, true); err != nil || pod.Namespace != topology.Namespace || pod.Name != instance.PodName ||
-		string(pod.UID) != instance.PodUID || pod.podIP != instance.PodIP.String() || pod.HostNetwork ||
+		string(pod.UID) != instance.PodUID || pod.HostNetwork ||
 		pod.Phase != PodRunning || pod.Ready != ReadyTrue || pod.DeletionTimestamp != nil {
-		return "", ErrInvalidResponse
+		return "", netip.Addr{}, ErrInvalidResponse
+	}
+	ip, err := netip.ParseAddr(pod.podIP)
+	if err != nil || ip.String() != pod.podIP {
+		return "", netip.Addr{}, ErrInvalidResponse
 	}
 	for _, owner := range pod.OwnerReferences {
 		if owner.Controller && owner.APIVersion == cnpgGroupVersion && owner.Kind == cnpgKind &&
 			owner.Name == topology.ClusterName && string(owner.UID) == topology.ClusterUID {
-			return string(pod.ResourceVersion), nil
+			return string(pod.ResourceVersion), ip, nil
 		}
 	}
-	return "", ErrInvalidResponse
+	return "", netip.Addr{}, ErrInvalidResponse
 }
