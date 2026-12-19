@@ -220,14 +220,116 @@ func TestGatewayDiscardsGrantPagesOnLaterKanameDenial(t *testing.T) {
 			w := httptest.NewRecorder()
 			g.ServeHTTP(w, projectGrantsTestRequest())
 			want := code
+			wantCalls := int32(2)
+			if code == http.StatusForbidden {
+				wantCalls++
+			}
 			if code == http.StatusTemporaryRedirect {
 				want = http.StatusServiceUnavailable
 			}
-			if w.Code != want || calls.Load() != 2 || strings.Contains(w.Body.String(), routeTestBinding) ||
+			if w.Code != want || calls.Load() != wantCalls || strings.Contains(w.Body.String(), routeTestBinding) ||
 				strings.Contains(w.Body.String(), "private") || w.Header().Get("Location") != "" {
 				t.Fatalf("failed page reached caller: %d, %d calls, %s", w.Code, calls.Load(), w.Body)
 			}
 		})
+	}
+}
+
+func TestGatewayProjectGrantListPreservesKanameRateLimit(t *testing.T) {
+	first := projectGrantsTestPage(t, projectGrantsTestToken(1, routeTestBinding), projectGrantsTestBinding())
+	for _, tc := range []struct {
+		name  string
+		codes []int
+	}{
+		{"initial window", []int{http.StatusTooManyRequests}},
+		{"terminal confirmation", []int{http.StatusOK, http.StatusForbidden, http.StatusTooManyRequests}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			upstreams := proxyUpstreams(t, func(_ Backend, w http.ResponseWriter, _ *http.Request) {
+				index := int(calls.Add(1) - 1)
+				if index >= len(tc.codes) {
+					t.Error("unexpected read after rate limit")
+					w.WriteHeader(http.StatusInternalServerError)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tc.codes[index])
+				if tc.codes[index] == http.StatusOK {
+					_, _ = io.WriteString(w, first)
+				} else {
+					_, _ = io.WriteString(w, `{"message":"private"}`)
+				}
+			})
+			g := testGateway(t, routeTestHosts, upstreams, allowProxyRequest)
+			w := httptest.NewRecorder()
+			g.ServeHTTP(w, projectGrantsTestRequest())
+			if w.Code != http.StatusTooManyRequests || calls.Load() != int32(len(tc.codes)) ||
+				strings.Contains(w.Body.String(), "private") || strings.Contains(w.Body.String(), routeTestBinding) {
+				t.Fatalf("rate limit lost or leaked a partial result: %d, %d calls, %s", w.Code, calls.Load(), w.Body)
+			}
+		})
+	}
+}
+
+func TestGatewayConfirmsGrantListAfterInvisibleLastPage(t *testing.T) {
+	first, latest, unrelated := projectGrantsTestBinding(), projectGrantsTestBinding(), projectGrantsTestBinding()
+	latest.Id, latest.Status = "acb00000000000000010", iamv1.AccessBinding_PENDING
+	latest.GetTarget().GetResources().Resources[0].Id = "ien-1123456789abcdefg"
+	unrelated.Id, unrelated.RoleId = "acb00000000000000011", "rol00000000000000001"
+	firstToken := projectGrantsTestToken(1, first.Id)
+	secondToken := projectGrantsTestToken(2, latest.Id)
+	thirdToken := projectGrantsTestToken(3, unrelated.Id)
+	fourthToken := projectGrantsTestToken(4, "acb00000000000000012")
+	pages := []struct {
+		token, body string
+		size, code  int
+	}{
+		{"", projectGrantsTestPage(t, firstToken, first), 25, http.StatusOK},
+		{firstToken, projectGrantsTestPage(t, secondToken, latest), 25, http.StatusOK},
+		{secondToken, projectGrantsTestPage(t, thirdToken, unrelated), 25, http.StatusOK},
+		{thirdToken, projectGrantsTestPage(t, fourthToken), 25, http.StatusOK},
+		{fourthToken, `{"message":"private"}`, 25, http.StatusForbidden},
+		{firstToken, projectGrantsTestPage(t, "", latest, unrelated), 100, http.StatusOK},
+	}
+	var calls atomic.Int32
+	upstreams := proxyUpstreams(t, func(backend Backend, w http.ResponseWriter, r *http.Request) {
+		index := int(calls.Add(1) - 1)
+		if index >= len(pages) {
+			t.Error("extra upstream exchange")
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		page := pages[index]
+		want := url.Values{
+			"resourceType": {"project"}, "resourceId": {projectGrantsTestID},
+			"scopeType": {"iam.project"}, "scopeId": {projectGrantsTestID}, "pageSize": {strconv.Itoa(page.size)},
+		}
+		if page.token != "" {
+			want.Set("pageToken", page.token)
+		}
+		if backend != Catalog || r.Method != http.MethodGet || r.URL.Path != bindingsByScopePath ||
+			!reflect.DeepEqual(r.URL.Query(), want) || r.ContentLength != 0 ||
+			r.Header.Get("Authorization") != projectGrantsTestBearer || r.Header.Get("Origin") != projectGrantsTestOrigin {
+			t.Errorf("incorrect native request for page %d", index+1)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(page.code)
+		_, _ = io.WriteString(w, page.body)
+	})
+	g := testGateway(t, routeTestHosts, upstreams, allowProxyRequest)
+	w := httptest.NewRecorder()
+	g.ServeHTTP(w, projectGrantsTestRequest())
+	var list ioriclient.KanameProjectGrantList
+	if w.Code != http.StatusOK || calls.Load() != int32(len(pages)) || json.Unmarshal(w.Body.Bytes(), &list) != nil ||
+		len(list.Grants) != 2 || list.Grants[0].BindingID != first.Id || list.Grants[1].BindingID != latest.Id ||
+		list.Grants[0].Status != "ACTIVE" || list.Grants[1].Status != "PENDING" {
+		t.Fatalf("unexpected result after confirming the last page: %d, %d calls, %s", w.Code, calls.Load(), w.Body)
+	}
+	for _, private := range []string{firstToken, secondToken, thirdToken, fourthToken, unrelated.Id, "private"} {
+		if strings.Contains(w.Body.String(), private) {
+			t.Fatalf("projection exposed upstream data: %s", w.Body)
+		}
 	}
 }
 
@@ -260,6 +362,60 @@ func projectGrantsTestResponse(page string) *http.Response {
 	return &http.Response{
 		StatusCode: http.StatusOK, ContentLength: -1, Body: io.NopCloser(strings.NewReader(page)),
 		Header: http.Header{"Content-Type": {"application/json"}},
+	}
+}
+
+func TestListProjectGrantsRequiresMatchingTerminalWindow(t *testing.T) {
+	endpoint := &url.URL{Scheme: "https", Host: "kaname.example.test:9098"}
+	grant, unrelated, revoked, changed := projectGrantsTestBinding(), projectGrantsTestBinding(),
+		projectGrantsTestBinding(), projectGrantsTestBinding()
+	unrelated.Id, unrelated.RoleId = "acb00000000000000010", "rol00000000000000001"
+	revoked.Status = iamv1.AccessBinding_REVOKED
+	changed.Labels["email"] = "changed@example.invalid"
+	token := projectGrantsTestToken(1, unrelated.Id)
+	first := projectGrantsTestPage(t, token, grant, unrelated)
+	for _, tc := range []struct {
+		name, first, retry string
+		firstCode          int
+		wantCalls          int
+	}{
+		{"denied first page", "", "", http.StatusForbidden, 1},
+		{"no preceding Iori grants", projectGrantsTestPage(t, token, unrelated), "", http.StatusOK, 2},
+		{"continuation", first, projectGrantsTestPage(t, token, grant, unrelated), http.StatusOK, 3},
+		{"Iori visibility withdrawn", first, projectGrantsTestPage(t, "", unrelated), http.StatusOK, 3},
+		{"grant revoked", first, projectGrantsTestPage(t, "", revoked, unrelated), http.StatusOK, 3},
+		{"other binding lost", first, projectGrantsTestPage(t, "", grant), http.StatusOK, 3},
+		{"binding metadata changed", first, projectGrantsTestPage(t, "", changed, unrelated), http.StatusOK, 3},
+		{"bindings reordered", first, projectGrantsTestPage(t, "", unrelated, grant), http.StatusOK, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			transport := projectGrantsRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+				calls++
+				switch calls {
+				case 1:
+					response := projectGrantsTestResponse(tc.first)
+					response.StatusCode = tc.firstCode
+					return response, nil
+				case 2:
+					response := projectGrantsTestResponse("")
+					response.StatusCode = http.StatusForbidden
+					return response, nil
+				case 3:
+					if r.URL.Query().Get("pageSize") != "50" || r.URL.Query().Has("pageToken") {
+						t.Fatal("confirmation did not restart the first window")
+					}
+					return projectGrantsTestResponse(tc.retry), nil
+				default:
+					t.Fatal("extra upstream exchange")
+					return nil, ErrUnavailable
+				}
+			})
+			got, err := listProjectGrants(t.Context(), transport, endpoint, projectGrantsTestRequest(), projectGrantsTestID)
+			if !errors.Is(err, ErrForbidden) || got != nil || calls != tc.wantCalls {
+				t.Fatalf("unconfirmed list returned %v, %v, %d calls", got, err, calls)
+			}
+		})
 	}
 }
 
@@ -337,6 +493,102 @@ func TestListProjectGrantsEnforcesScanBudgets(t *testing.T) {
 		got, err := listProjectGrants(ctx, transport, endpoint, projectGrantsTestRequest(), projectGrantsTestID)
 		if !errors.Is(err, ErrUnavailable) || got != nil {
 			t.Fatalf("expired scan did not fail closed: %v, %v", got, err)
+		}
+	})
+}
+
+func TestListProjectGrantsConfirmationUsesExistingScanBudgets(t *testing.T) {
+	endpoint := &url.URL{Scheme: "https", Host: "kaname.example.test:9098"}
+	grant := projectGrantsTestBinding()
+	for _, tc := range []struct {
+		name                          string
+		pages, grantPage, confirmSize int
+		wantErr                       error
+	}{
+		{"complete window at native maximum", 39, 1, kanameBindingPageLimit, nil},
+		{"invisible suffix beyond native maximum", 40, 1, 0, ErrForbidden},
+		{"exchange budget exhausted", projectGrantsMaxPages - 1, projectGrantsMaxPages - 1, 0, ErrUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			transport := projectGrantsRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+				calls++
+				switch {
+				case calls <= tc.pages:
+					token := projectGrantsTestToken(calls, grant.Id)
+					if calls == tc.grantPage {
+						return projectGrantsTestResponse(projectGrantsTestPage(t, token, grant)), nil
+					}
+					return projectGrantsTestResponse(projectGrantsTestPage(t, token)), nil
+				case calls == tc.pages+1:
+					response := projectGrantsTestResponse("")
+					response.StatusCode = http.StatusForbidden
+					return response, nil
+				case calls == tc.pages+2 && tc.confirmSize > 0:
+					if r.URL.Query().Get("pageSize") != strconv.Itoa(tc.confirmSize) {
+						t.Fatal("confirmation exceeded the native window")
+					}
+					return projectGrantsTestResponse(projectGrantsTestPage(t, "", grant)), nil
+				default:
+					t.Fatal("confirmation exceeded the scan budget")
+					return nil, ErrUnavailable
+				}
+			})
+			got, err := listProjectGrants(t.Context(), transport, endpoint, projectGrantsTestRequest(), projectGrantsTestID)
+			if tc.wantErr == nil {
+				if err != nil || len(got) != 1 || got[0].BindingID != grant.Id || calls != tc.pages+2 {
+					t.Fatalf("bounded confirmation did not return the grant: %v, %v, %d calls", got, err, calls)
+				}
+			} else if !errors.Is(err, tc.wantErr) || got != nil || calls != tc.pages+1 {
+				t.Fatalf("scan budget did not fail closed: %v, %v, %d calls", got, err, calls)
+			}
+		})
+	}
+	t.Run("bytes left for confirmation", func(t *testing.T) {
+		const pages = projectGrantsTotalBytes / projectGrantsPageBytes
+		calls := 0
+		transport := projectGrantsRoundTripFunc(func(*http.Request) (*http.Response, error) {
+			calls++
+			switch {
+			case calls < pages:
+				body := projectGrantsTestPage(t, projectGrantsTestToken(calls, grant.Id))
+				return projectGrantsTestResponse(body + strings.Repeat(" ", projectGrantsPageBytes-len(body))), nil
+			case calls == pages:
+				body := projectGrantsTestPage(t, projectGrantsTestToken(calls, grant.Id), grant)
+				return projectGrantsTestResponse(body + strings.Repeat(" ", projectGrantsPageBytes-len(body)-32)), nil
+			case calls == pages+1:
+				response := projectGrantsTestResponse("")
+				response.StatusCode = http.StatusForbidden
+				return response, nil
+			case calls == pages+2:
+				return projectGrantsTestResponse(projectGrantsTestPage(t, "", grant)), nil
+			default:
+				t.Fatal("extra upstream exchange after confirmation reached the byte limit")
+				return nil, ErrUnavailable
+			}
+		})
+		got, err := listProjectGrants(t.Context(), transport, endpoint, projectGrantsTestRequest(), projectGrantsTestID)
+		if !errors.Is(err, ErrUnavailable) || got != nil || calls != pages+2 {
+			t.Fatalf("confirmation bypassed cumulative byte limit: %v, %v, %d calls", got, err, calls)
+		}
+	})
+	t.Run("context canceled before confirmation", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		calls := 0
+		transport := projectGrantsRoundTripFunc(func(*http.Request) (*http.Response, error) {
+			calls++
+			if calls == 1 {
+				return projectGrantsTestResponse(projectGrantsTestPage(t, projectGrantsTestToken(1, grant.Id), grant)), nil
+			}
+			cancel()
+			response := projectGrantsTestResponse("")
+			response.StatusCode = http.StatusForbidden
+			return response, nil
+		})
+		got, err := listProjectGrants(ctx, transport, endpoint, projectGrantsTestRequest(), projectGrantsTestID)
+		if !errors.Is(err, ErrUnavailable) || got != nil || calls != 2 {
+			t.Fatalf("confirmation used canceled context: %v, %v, %d calls", got, err, calls)
 		}
 	})
 }

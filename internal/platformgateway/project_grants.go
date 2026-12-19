@@ -6,6 +6,7 @@ package platformgateway
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"mime"
 	"net/http"
@@ -20,6 +21,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
 	iamv1 "github.com/PRO-Robotech/kaname/pkg/api/kaname/cloud/iam/v1"
 	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
 )
 
 const (
@@ -30,6 +32,7 @@ const (
 
 	projectGrantsScope      = "iam.project"
 	projectGrantsPageSize   = 25
+	kanameBindingPageLimit  = 1000
 	projectGrantsMaxPages   = 100
 	projectGrantsPageBytes  = 2 << 20
 	projectGrantsTotalBytes = 16 << 20
@@ -76,24 +79,64 @@ func listProjectGrants(ctx context.Context, transport http.RoundTripper, target 
 	query := url.Values{
 		"resourceType": {"project"}, "resourceId": {projectID},
 		"scopeType": {projectGrantsScope}, "scopeId": {projectID},
-		"pageSize": {strconv.Itoa(projectGrantsPageSize)},
 	}
 	endpoint := *target
 	endpoint.Path = bindingsByScopePath
-	grants := make([]ioriclient.KanameProjectGrantDetails, 0)
-	seenBindings := make(map[string]bool)
-	remaining := projectGrantsTotalBytes
-	var previous *pagetoken.Cursor
-	for range projectGrantsMaxPages {
-		if ctx.Err() != nil || remaining == 0 {
+	remainingBytes := projectGrantsTotalBytes
+	remainingReads := projectGrantsMaxPages
+	readPage := func(token string, pageSize int) (*iamv1.ListAccessBindingsResponse, error) {
+		if ctx.Err() != nil || remainingBytes == 0 || remainingReads == 0 {
 			return nil, ErrUnavailable
 		}
+		remainingReads--
+		query.Set("pageSize", strconv.Itoa(pageSize))
+		if token == "" {
+			query.Del("pageToken")
+		} else {
+			query.Set("pageToken", token)
+		}
 		endpoint.RawQuery = query.Encode()
-		page, size, err := readProjectGrantsPage(ctx, transport, &endpoint, caller, min(remaining, projectGrantsPageBytes))
+		page, size, err := readProjectGrantsPage(ctx, transport, &endpoint, caller,
+			pageSize, min(remainingBytes, projectGrantsPageBytes))
+		remainingBytes -= size
+		return page, err
+	}
+	grants := make([]ioriclient.KanameProjectGrantDetails, 0)
+	seenBindings := make(map[string]bool)
+	var previous *pagetoken.Cursor
+	var token string
+	var window struct {
+		startPage  int
+		startToken string
+		bindings   []*iamv1.AccessBinding
+	}
+	for pageNumber := range projectGrantsMaxPages {
+		page, err := readPage(token, projectGrantsPageSize)
+		if errors.Is(err, ErrForbidden) && len(window.bindings) != 0 {
+			// ListByScope can deny a viewer's final page when none of its rows
+			// are visible. A single wider read can prove completion by including
+			// the last page with an Iori grant and the whole remaining scope.
+			pageSize := (pageNumber - window.startPage + 1) * projectGrantsPageSize
+			if pageSize > kanameBindingPageLimit {
+				return nil, ErrForbidden
+			}
+			last, err := readPage(window.startToken, pageSize)
+			if err != nil {
+				return nil, err
+			}
+			if last.GetNextPageToken() != "" || !slices.EqualFunc(window.bindings, last.GetAccessBindings(),
+				func(before, after *iamv1.AccessBinding) bool { return proto.Equal(before, after) }) {
+				return nil, ErrForbidden
+			}
+			if ctx.Err() != nil {
+				return nil, ErrUnavailable
+			}
+			return grants, nil
+		}
 		if err != nil {
 			return nil, err
 		}
-		remaining -= size
+		before := len(grants)
 		for _, binding := range page.GetAccessBindings() {
 			id := binding.GetId()
 			if binding.GetScopeType() != projectGrantsScope || binding.GetScopeId() != projectID ||
@@ -108,18 +151,25 @@ func listProjectGrants(ctx context.Context, transport http.RoundTripper, target 
 		if ctx.Err() != nil {
 			return nil, ErrUnavailable
 		}
-		token := page.GetNextPageToken()
-		if token == "" {
+		next := page.GetNextPageToken()
+		if next == "" {
 			return grants, nil
 		}
-		cursor, err := verifyProjectGrantsCursor(token, previous)
+		cursor, err := verifyProjectGrantsCursor(next, previous)
 		if err != nil {
 			return nil, err
+		}
+		if len(grants) > before {
+			window.startPage = pageNumber
+			window.startToken = token
+			window.bindings = page.GetAccessBindings()
+		} else if len(window.bindings) != 0 {
+			window.bindings = append(window.bindings, page.GetAccessBindings()...)
 		}
 		// The cursor can identify an unrelated or invisible binding. Keep it
 		// inside the gateway even when the filtered page was empty.
 		previous = cursor
-		query.Set("pageToken", token)
+		token = next
 	}
 	return nil, ErrUnavailable
 }
@@ -140,7 +190,7 @@ func verifyProjectGrantsCursor(token string, previous *pagetoken.Cursor) (*paget
 }
 
 func readProjectGrantsPage(ctx context.Context, transport http.RoundTripper, endpoint *url.URL, caller *http.Request,
-	limit int,
+	pageSize, limit int,
 ) (*iamv1.ListAccessBindingsResponse, int, error) {
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint.String(), nil)
 	if err != nil {
@@ -163,6 +213,8 @@ func readProjectGrantsPage(ctx context.Context, transport http.RoundTripper, end
 		return nil, 0, ErrForbidden
 	case http.StatusNotFound:
 		return nil, 0, ErrNotFound
+	case http.StatusTooManyRequests:
+		return nil, 0, ErrRateLimited
 	default:
 		return nil, 0, ErrUnavailable
 	}
@@ -176,7 +228,7 @@ func readProjectGrantsPage(ctx context.Context, transport http.RoundTripper, end
 	}
 	var page iamv1.ListAccessBindingsResponse
 	if err := (protojson.UnmarshalOptions{RecursionLimit: 32}).Unmarshal(raw, &page); err != nil ||
-		len(page.GetRecords()) != 0 || len(page.GetAccessBindings()) > projectGrantsPageSize {
+		len(page.GetRecords()) != 0 || len(page.GetAccessBindings()) > pageSize {
 		return nil, 0, ErrUnavailable
 	}
 	return &page, len(raw), nil
