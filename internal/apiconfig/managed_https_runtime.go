@@ -206,25 +206,6 @@ func (w *loadedAssignmentInstallationWorkload) managedHTTPS() *assignmentManaged
 	return w.managedHTTPSRuntime
 }
 
-// planManagedHTTPS resolves the exact hostname and Issuer specification for
-// the PKI owner before it creates the per-route issuer credentials.
-func (w *loadedAssignmentInstallationWorkload) planManagedHTTPS(ctx context.Context, scope ownercontrol.Scope,
-	component string, version kubeobserve.ManagedHTTPSRevision,
-) (*kubeobserve.ManagedHTTPSRoute, error) {
-	runtime := w.managedHTTPS()
-	if runtime == nil {
-		return nil, kubeobserve.ErrManagedHTTPSPending
-	}
-	bound, err := runtime.authority.resolve(ctx, scope, component, version)
-	if err != nil {
-		return nil, err
-	}
-	if err := runtime.observer.VerifyCreateWorkload(ctx, bound.plan); err != nil {
-		return nil, err
-	}
-	return bound.plan, nil
-}
-
 // reconcileManagedHTTPS uses the exact Issuer UID confirmed by its owner. The
 // writer and observer keep URL publication tied to the same live assignment.
 func (w *loadedAssignmentInstallationWorkload) reconcileManagedHTTPS(ctx context.Context, scope ownercontrol.Scope,

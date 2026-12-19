@@ -28,14 +28,23 @@ func (w *loadedAssignmentInstallationWorkload) reconcileReadyManagedHTTPS(
 			return empty, err
 		}
 		scope, component, version := workload.Scope, workload.ComponentID, workload.Revision
-		plan, err := w.planManagedHTTPS(attempt, scope, component, version)
-		if err != nil {
-			return empty, err
-		}
-		if workload.Traffic.Revision != version {
-			return empty, workloadfence.ErrStale
-		}
-		if err := workload.Traffic.ValidateFor(plan); err != nil {
+		// Plan validation and the pre-dispatch owner check share fresh
+		// opening and closing targets. Each still reads its own fence.
+		var plan *kubeobserve.ManagedHTTPSRoute
+		if err := runtime.authority.checkCurrent(attempt, scope, component, version, checkCurrent,
+			func(ctx context.Context, selected managedHTTPSSelection) error {
+				if err := runtime.observer.VerifyCreateWorkload(ctx, selected.plan); err != nil {
+					return err
+				}
+				if workload.Traffic.Revision != version {
+					return workloadfence.ErrStale
+				}
+				if err := workload.Traffic.ValidateFor(selected.plan); err != nil {
+					return err
+				}
+				plan = selected.plan
+				return nil
+			}); err != nil {
 			return empty, err
 		}
 		issuerPlan := plan.IssuerPlan()
@@ -50,9 +59,6 @@ func (w *loadedAssignmentInstallationWorkload) reconcileReadyManagedHTTPS(
 					}
 					return runtime.observer.VerifyCreateWorkload(ctx, current.plan)
 				})
-		}
-		if err := checkCurrent(attempt, nil); err != nil {
-			return empty, err
 		}
 		issuerUID, err := ensureIssuer(attempt, plan, checkIssuer)
 		if err != nil {

@@ -31,13 +31,22 @@ func TestManagedHTTPSControllerFencesIssuerAndRouteSeparately(t *testing.T) {
 		name                string
 		readyChecksAllowed  int
 		advanceDuringIssuer bool
+		changeDuringPlan    func(*managedHTTPSRuntimeFixture)
 		wantIssuerCalls     int
 		wantTargetReads     int
 		want                error
 	}{
 		{name: "revoked before issuer dispatch", readyChecksAllowed: 1, wantTargetReads: 2, want: revoked},
-		{name: "superseded while preparing issuer", readyChecksAllowed: 3, advanceDuringIssuer: true, wantIssuerCalls: 1, wantTargetReads: 3, want: workloadfence.ErrStale},
-		{name: "revoked before Kubernetes route effects", readyChecksAllowed: 3, wantIssuerCalls: 1, wantTargetReads: 6, want: revoked},
+		{name: "same revision with a different declaration during planning", readyChecksAllowed: 3, wantTargetReads: 4,
+			changeDuringPlan: func(f *managedHTTPSRuntimeFixture) {
+				f.target.Current.Spec.Components[0].ReadinessProbe.Path = "/another-path"
+			}, want: workloadfence.ErrStale},
+		{name: "workload identity changed before closing the plan", readyChecksAllowed: 3, wantTargetReads: 4,
+			changeDuringPlan: func(f *managedHTTPSRuntimeFixture) {
+				f.target.LiveWorkloadIdentity.ClientId = "soc00000000000000002"
+			}, want: workloadfence.ErrStale},
+		{name: "superseded while preparing issuer", readyChecksAllowed: 3, advanceDuringIssuer: true, wantIssuerCalls: 1, wantTargetReads: 5, want: workloadfence.ErrStale},
+		{name: "revoked before Kubernetes route effects", readyChecksAllowed: 3, wantIssuerCalls: 1, wantTargetReads: 8, want: revoked},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newManagedHTTPSRuntimeFixture(t)
@@ -50,6 +59,9 @@ func TestManagedHTTPSControllerFencesIssuerAndRouteSeparately(t *testing.T) {
 				check func(context.Context) error,
 			) (string, error) {
 				issuerCalls++
+				if f.reads != 4 {
+					t.Fatalf("issuer dispatch used %d target reads, want 2 for the initial owner and 2 shared by planning and owner confirmation", f.reads)
+				}
 				issuerAuthority = check
 				if issuerPlan := route.IssuerPlan(); issuerPlan.Deployment != f.fence.Object ||
 					issuerPlan.Namespace != f.scope.Address.AccountID || issuerPlan.Hostname == "" {
@@ -77,7 +89,14 @@ func TestManagedHTTPSControllerFencesIssuerAndRouteSeparately(t *testing.T) {
 				if readyChecks > tc.readyChecksAllowed {
 					return revoked
 				}
-				return fixtureManagedHTTPSCheck(f, nil)(ctx, open)
+				var between func() error
+				if readyChecks == 2 && tc.changeDuringPlan != nil {
+					between = func() error {
+						tc.changeDuringPlan(f)
+						return nil
+					}
+				}
+				return fixtureManagedHTTPSCheck(f, between)(ctx, open)
 			})
 			if observation.Endpoint != "" || !errors.Is(err, tc.want) || issuerCalls != tc.wantIssuerCalls ||
 				f.reads != tc.wantTargetReads {
@@ -231,17 +250,17 @@ func replaceManagedHTTPSFixtureReceiptUID(t *testing.T, f *managedHTTPSRuntimeFi
 // controller package separately tests the actual RPCs and owner readback.
 func fixtureManagedHTTPSCheck(f *managedHTTPSRuntimeFixture, between func() error) assignmentcontroller.ManagedHTTPSCurrentCheck {
 	return func(ctx context.Context, open assignmentcontroller.ManagedHTTPSPlanOpening) error {
-		if open == nil {
-			return nil
-		}
 		reader := f.workload.deploymentApproval().targets
 		target, err := reader.GetTarget(ctx, f.scope.Address.EnvironmentID)
 		if err != nil {
 			return err
 		}
-		closePlan, err := open(ctx, target)
-		if err != nil {
-			return err
+		var closePlan assignmentcontroller.ManagedHTTPSPlanClosing
+		if open != nil {
+			closePlan, err = open(ctx, target)
+			if err != nil {
+				return err
+			}
 		}
 		if between != nil {
 			if err := between(); err != nil {
@@ -252,6 +271,9 @@ func fixtureManagedHTTPSCheck(f *managedHTTPSRuntimeFixture, between func() erro
 		if err != nil {
 			return err
 		}
-		return closePlan(ctx, target)
+		if closePlan != nil {
+			return closePlan(ctx, target)
+		}
+		return nil
 	}
 }

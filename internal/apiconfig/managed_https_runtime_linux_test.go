@@ -58,6 +58,24 @@ type managedHTTPSRuntimeFixture struct {
 	reads    int
 }
 
+// planManagedHTTPS prepares route inputs for tests of individual owners.
+func (w *loadedAssignmentInstallationWorkload) planManagedHTTPS(ctx context.Context, scope ownercontrol.Scope,
+	component string, version kubeobserve.ManagedHTTPSRevision,
+) (*kubeobserve.ManagedHTTPSRoute, error) {
+	runtime := w.managedHTTPS()
+	if runtime == nil {
+		return nil, kubeobserve.ErrManagedHTTPSPending
+	}
+	bound, err := runtime.authority.resolve(ctx, scope, component, version)
+	if err != nil {
+		return nil, err
+	}
+	if err := runtime.observer.VerifyCreateWorkload(ctx, bound.plan); err != nil {
+		return nil, err
+	}
+	return bound.plan, nil
+}
+
 func TestManagedHTTPSRuntimeMountsOnServerTLSWithOptIn(t *testing.T) {
 	f := newManagedHTTPSRuntimeFixture(t)
 	config := f.workload.config.NativeAdmission
