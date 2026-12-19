@@ -2282,6 +2282,18 @@ class ManagedHTTPSProbeTest(unittest.TestCase):
             }, ownerReferences=[owner("v1", "Service", self.backend["metadata"], True)]),
             "ports": [{"name": "http", "protocol": "TCP", "port": port}], "endpoints": [self.endpoint],
         }
+        create_id = "ba049129-e8d8-4866-ae56-208213196a22"
+        self.http_route["metadata"]["managedFields"] = [{
+            "manager": "iori-managed-https-" + create_id, "operation": "Update", "apiVersion": version,
+            "fieldsType": "FieldsV1", "fieldsV1": {"f:metadata": {"f:annotations": {
+                "f:gateway.envoyproxy.io/iori-observability-binding": {}}}},
+        }, {"manager": "iori-managed-https-update", "fieldsV1": {"f:spec": {}}}]
+        base = ["iori.gateway.access.v1", "iori-mvp", "iori-kind", *self.scope.split("/"), "app",
+                namespace["metadata"]["uid"], self.route]
+        for obj, suffix in ((self.http_route, ["HTTPRoute", deployment["metadata"]["uid"], create_id]),
+                            (self.listener_gateway, ["Gateway"])):
+            binding = hashlib.sha256("\0".join(base + suffix).encode("ascii")).hexdigest()
+            obj["metadata"]["annotations"] = {**route_annotations, acceptance.MANAGED_ACCESS_BINDING: binding}
         self.backend_uids = tuple(obj["metadata"]["uid"] for obj in (self.backend, self.policy, self.http_route))
         self.documents.update({
             ("service", service_name, "-n", account): self.backend,
@@ -2302,7 +2314,8 @@ class ManagedHTTPSProbeTest(unittest.TestCase):
         self.assertEqual(args[:4], (*self.runner.kubectl, "get"))
         self.assertEqual(args[-2:], ("-o", "json"))
         self.assertTrue(0 < timeout <= 10)
-        fields = tuple(arg for arg in args[4:-2] if arg != "--ignore-not-found=true")
+        self.assertEqual("--show-managed-fields=true" in args, args[4] == "httproutes.gateway.networking.k8s.io")
+        fields = tuple(arg for arg in args[4:-2] if arg not in ("--ignore-not-found=true", "--show-managed-fields=true"))
         body = self.documents[fields]
         return json.dumps(body).encode() if body is not None else b""
 
@@ -2425,6 +2438,25 @@ class ManagedHTTPSProbeTest(unittest.TestCase):
             with self.subTest(expected=expected):
                 self.assertEqual(acceptance.managed_https_condition_diagnostic(
                     "issuer_pending", {"reason": reason, "message": message}), expected)
+
+    def test_enforces_the_independent_gateway_and_route_access_log_bindings(self):
+        for change in (
+                lambda r, g: r["annotations"].pop(acceptance.MANAGED_ACCESS_BINDING),
+                lambda r, g: g["annotations"].update({acceptance.MANAGED_ACCESS_BINDING: "0" * 64}),
+                lambda r, g: r["annotations"].update({acceptance.MANAGED_ACCESS_BINDING: g["annotations"][acceptance.MANAGED_ACCESS_BINDING]}),
+                lambda r, g: r["annotations"].update({"unexpected": "value"}),
+                lambda r, g: r.pop("managedFields"),
+                lambda r, g: r["managedFields"].append(r["managedFields"][0]),
+                lambda r, g: r["managedFields"][0].update(manager="iori-managed-https-update"),
+                lambda r, g: r["managedFields"][0].update(manager="iori-managed-https-ba049129-e8d8-4866-ae56-208213196a23"),
+                lambda r, g: r["managedFields"][0].update(subresource="status"),
+                lambda r, g: r["managedFields"][0].update(fieldsV1={})):
+            self.install_backend_documents()
+            change(self.http_route["metadata"], self.listener_gateway["metadata"])
+            with patch.object(acceptance, "output", side_effect=self.read), self.assertRaisesRegex(
+                acceptance.AcceptanceFailure, "access log|field ownership"
+            ):
+                self.wait()
 
     def test_admits_the_exact_first_revision_and_rollback_backends(self):
         for revision in ("1", "3"):

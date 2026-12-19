@@ -1525,6 +1525,38 @@ MANAGED_HTTPS_BACKENDS = (
 )
 
 
+MANAGED_ACCESS_BINDING = "gateway.envoyproxy.io/iori-observability-binding"
+MANAGED_ROUTE_CREATOR = re.compile(r"iori-managed-https-([0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})")
+
+
+def managed_access_binding(kind, metadata, route, address, namespace_uid, deployment_uid):
+    # Recompute from the expected installation and the original field manager.
+    # A port update has its own manager and cannot establish another lifetime.
+    parts = ["iori.gateway.access.v1", "iori-mvp", "iori-kind", *managed_https_address(address),
+             "app", namespace_uid, route]
+    if kind == "HTTPRoute":
+        entries = metadata.get("managedFields")
+        require(isinstance(entries, list) and all(isinstance(entry, dict) for entry in entries),
+                "managed HTTPS HTTPRoute has no field ownership evidence")
+        creators = []
+        for entry in entries:
+            fields = entry.get("fieldsV1") or {}
+            annotations = fields.get("f:metadata", {}).get("f:annotations", {})
+            if "f:" + MANAGED_ACCESS_BINDING not in annotations:
+                continue
+            creator = MANAGED_ROUTE_CREATOR.fullmatch(entry.get("manager", ""))
+            require(creator and entry.get("operation") == "Update" and entry.get("fieldsType") == "FieldsV1"
+                    and entry.get("apiVersion") == MANAGED_HTTPS_GATEWAY_VERSION and not entry.get("subresource"),
+                    "managed HTTPS HTTPRoute has a different access log owner")
+            creators.append(creator[1])
+        require(len(creators) == 1, "managed HTTPS HTTPRoute requires one create operation for its access log binding")
+        parts.extend(("HTTPRoute", deployment_uid, creators[0]))
+    else:
+        require(kind == "Gateway", "unexpected managed access log binding")
+        parts.append("Gateway")
+    return hashlib.sha256("\0".join(parts).encode("ascii")).hexdigest()
+
+
 def managed_https_backend_metadata(obj, api_version, kind, account, name):
     meta = obj.get("metadata", {})
     require(obj.get("kind") == kind and obj.get("apiVersion") == api_version and meta.get("namespace", "") == account
@@ -3686,7 +3718,7 @@ class Acceptance:
                 stage = "certificate_request_pending" if request else "certificate_request"
                 return managed_https_condition_diagnostic(stage, condition), None
             stage = self.managed_https_backend_pending(
-                read, account, route, expected[account, route], revision, pod, backend_uids)
+                read, address, route, expected[account, route], revision, pod, backend_uids)
             return stage, leaf
 
         previous = None
@@ -3703,8 +3735,10 @@ class Acceptance:
                 previous = stage
             time.sleep(min(2, delay))
 
-    def managed_https_backend_pending(self, read, account, route, scope, revision, pod, backend_uids):
-        ns_uid, deployment_uid, app, env, _ = scope
+    def managed_https_backend_pending(self, read, address, route, scope, revision, pod, backend_uids):
+        account, _, app, env = managed_https_address(address)
+        ns_uid, deployment_uid, bound_app, bound_env, _ = scope
+        require((app, env) == (bound_app, bound_env), "managed HTTPS backend has a different environment")
         route_annotations = {MANAGED_HTTPS_NAMESPACE_UID: ns_uid, MANAGED_HTTPS_APPLICATION: app,
                              "iori.pro-robotech.io/managed-route-id": route}
         resources = []
@@ -3712,13 +3746,19 @@ class Acceptance:
         stages = ("backend_service", "network_policy", "http_route", "gateway")
         for (resource, suffix, kind, api_version), stage in zip(definitions, stages, strict=True):
             name = route + suffix
-            obj = read(resource, name, "-n", account, pending=True, stage=stage)
+            flags = ("--show-managed-fields=true",) if kind == "HTTPRoute" else ()
+            obj = read(resource, name, "-n", account, *flags, pending=True, stage=stage)
             if obj is None:
                 return stage
             meta = managed_https_backend_metadata(obj, api_version, kind, account, name)
             owner = managed_https_owner(meta, "apps/v1", "Deployment", controller=False)
-            require((owner["name"], owner["uid"]) == (env, deployment_uid) and meta.get("annotations") == route_annotations,
+            expected = dict(route_annotations)
+            if kind in ("HTTPRoute", "Gateway"):
+                expected[MANAGED_ACCESS_BINDING] = managed_access_binding(kind, meta, route, address, ns_uid, deployment_uid)
+            require((owner["name"], owner["uid"]) == (env, deployment_uid),
                     f"managed HTTPS {kind} has a different workload owner or route binding")
+            require(meta.get("annotations") == expected,
+                    f"managed HTTPS {kind} has a different route or access log binding")
             resources.append(obj)
         service, policy, http_route, gateway = resources
         uids = tuple(obj["metadata"]["uid"] for obj in resources)
