@@ -87,10 +87,22 @@ func (w *loadedAssignmentInstallationWorkload) openDatabaseOrderScope(cfg assign
 		}
 		binding := confirmed.Binding
 		scope := dborderowner.Scope{InstallationID: registry.InstallationID, Address: store.Address(address)}
-		if binding.Scope != scope || confirmed.Enrollment.Scope != scope || binding.Generation != generation || binding.Revision != revision {
+		if binding.Generation != generation || binding.Revision != revision {
 			return empty, dborderowner.ErrDenied
 		}
-		runtime, expires, err := w.databaseOrderRuntime(ctx, confirmed)
+		if err := validateAssignmentDatabaseEnrollment(confirmed, scope, *registry); err != nil {
+			return empty, err
+		}
+		if _, err := w.embedded.local.preparation.assignmentDatabaseVault(scope); err != nil {
+			return empty, err
+		}
+		leaseLimit := time.Now().Add(assignmentDatabaseOwnerLease)
+		if binding.ExpiresAt.Before(leaseLimit) {
+			leaseLimit = binding.ExpiresAt
+		}
+		preparing, cancel := context.WithDeadline(ctx, leaseLimit)
+		defer cancel()
+		runtime, expires, err := w.databaseOrderRuntime(preparing, confirmed)
 		if err != nil {
 			return empty, err
 		}
@@ -98,10 +110,10 @@ func (w *loadedAssignmentInstallationWorkload) openDatabaseOrderScope(cfg assign
 			return empty, dborderowner.ErrInvalid
 		}
 		runtime.Owner.Targets = registry.Targets
-		if binding.ExpiresAt.Before(expires) {
-			expires = binding.ExpiresAt
+		if leaseLimit.Before(expires) {
+			expires = leaseLimit
 		}
-		if ctx.Err() != nil || !time.Now().Before(expires) {
+		if preparing.Err() != nil || !time.Now().Before(expires) {
 			return empty, dborderowner.ErrUnavailable
 		}
 		return assignmentcontroller.InstallationDatabaseSession{ValidUntil: expires, Run: func(lifetime context.Context) error {

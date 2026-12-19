@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -17,13 +18,16 @@ import (
 	"github.com/PRO-Robotech/iori/internal/dborderbridge"
 	"github.com/PRO-Robotech/iori/internal/dbordereffect"
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
+	"github.com/PRO-Robotech/iori/internal/kubeobserve"
+	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
 // AssignmentDatabaseOrderRuntimeFactory supplies scoped effect authorities
 // for a confirmed enrollment. It uses ctx only to prepare the configuration.
-// The installation supplies Targets, PostgreSQL, WAL, CNPG writer credentials
-// and the shared CNPG admission listener.
+// The installation supplies Targets, PostgreSQL, WAL, the namespace reader,
+// CNPG writer credentials and the shared CNPG admission listener. The
+// installed workload delivery profile must pin the database binding store.
 type AssignmentDatabaseOrderRuntimeFactory func(ctx context.Context, enrollment dborderbridge.ConfirmedScopeEnrollment) (NativeDatabaseOrderRuntime, time.Time, error)
 
 // The installation supplies this session after confirming the current scope
@@ -47,12 +51,12 @@ func (w *loadedAssignmentInstallationWorkload) runDatabaseOrderOwner(ctx context
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	runtime, err := w.databaseOrderOwnerRuntime(cfg, scope, session)
+	ctx, stop := context.WithDeadline(ctx, session.ValidUntil)
+	defer stop()
+	runtime, err := w.databaseOrderOwnerRuntime(ctx, cfg, scope, session)
 	if err != nil {
 		return err
 	}
-	ctx, cancelSession := context.WithDeadline(ctx, session.ValidUntil)
-	defer cancelSession()
 	owner := runtime.Owner
 	registry := dborderbridge.InstallationRegistry{
 		InstallationID: cfg.InstallationID, ControllerID: cfg.Iori.ControllerID, HomeAccountID: cfg.Iori.AccountID,
@@ -68,8 +72,6 @@ func (w *loadedAssignmentInstallationWorkload) runDatabaseOrderOwner(ctx context
 	if err != nil {
 		return err
 	}
-	ctx, stop := context.WithCancel(ctx)
-	defer stop()
 	runtime.Owner.Targets = &assignmentDatabaseSessionTargets{registry: registry, binding: session.Binding, lifetime: ctx, stop: stop}
 	return runNativeDatabaseOrderOwner(ctx, runtime, w.databaseAdmission)
 }
@@ -88,10 +90,14 @@ func (t *assignmentDatabaseSessionTargets) BoundController() (string, string) {
 }
 
 func (t *assignmentDatabaseSessionTargets) GetTarget(ctx context.Context, environment string) (*ioriv1.ControllerTarget, error) {
-	if environment != t.binding.Scope.Address.EnvironmentID || t.lifetime.Err() != nil {
+	if ctx == nil || environment != t.binding.Scope.Address.EnvironmentID || t.lifetime.Err() != nil {
 		return nil, status.Error(codes.PermissionDenied, "database owner session cannot read this target")
 	}
-	target, err := t.registry.ReadBoundTarget(ctx, t.binding)
+	read, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(t.lifetime, cancel)
+	defer stop()
+	defer cancel()
+	target, err := t.registry.ReadBoundTarget(read, t.binding)
 	if errors.Is(err, dborderowner.ErrDenied) {
 		t.stop()
 	}
@@ -101,7 +107,7 @@ func (t *assignmentDatabaseSessionTargets) GetTarget(ctx context.Context, enviro
 	return target, err
 }
 
-func (w *loadedAssignmentInstallationWorkload) databaseOrderOwnerRuntime(cfg assignmentControllerConfig,
+func (w *loadedAssignmentInstallationWorkload) databaseOrderOwnerRuntime(ctx context.Context, cfg assignmentControllerConfig,
 	scope dborderowner.Scope, session assignmentDatabaseOwnerSession,
 ) (NativeDatabaseOrderRuntime, error) {
 	var empty NativeDatabaseOrderRuntime
@@ -109,30 +115,68 @@ func (w *loadedAssignmentInstallationWorkload) databaseOrderOwnerRuntime(cfg ass
 		w.effectCredential == nil || w.embedded == nil || w.embedded.wal == nil || w.embedded.local == nil || w.embedded.local.preparation == nil {
 		return empty, dborderowner.ErrUnavailable
 	}
-	if !validDatabaseMetadataScope(scope) || scope.InstallationID != cfg.InstallationID || scope.Address.AccountID == cfg.Iori.AccountID ||
-		session.Enrollment.Scope != scope || session.Binding.Scope != scope {
-		return empty, dborderowner.ErrDenied
+	profile, preparation := w.config.DatabaseOrderRegistry, w.embedded.local.preparation
+	installation := dborderbridge.InstallationRegistry{
+		InstallationID: cfg.InstallationID, ControllerID: cfg.Iori.ControllerID, HomeAccountID: cfg.Iori.AccountID,
+		ClusterID: w.config.ClusterID, VaultAudience: preparation.material.VaultAudience,
+		Workload: dborderbridge.InstallationWorkloadTarget{
+			TargetID: w.owner.TargetID, ComponentID: w.owner.WorkloadComponentID, RequiredPlatforms: slices.Clone(profile.RequiredPlatforms),
+		},
+	}
+	confirmed := dborderbridge.ConfirmedScopeEnrollment{Enrollment: session.Enrollment, Binding: session.Binding}
+	if err := validateAssignmentDatabaseEnrollment(confirmed, scope, installation); err != nil {
+		return empty, err
 	}
 	runtime := session.Runtime
 	owner := &runtime.Owner
-	if runtime.Admission != (ControllerListener{}) || runtime.Provider != nil || owner.Database != nil || owner.WAL != nil || owner.CNPG.Writer.Credentials != nil {
+	if runtime.Admission != (ControllerListener{}) || runtime.Provider != nil || owner.Database != nil || owner.WAL != nil ||
+		owner.CNPG.Writer.Credentials != nil || owner.CNPG.Writer.VerifyNamespace != nil {
 		return empty, dborderowner.ErrInvalid
 	}
-	if !time.Now().Before(session.ValidUntil) || session.ValidUntil.After(session.Binding.ExpiresAt) || owner.Targets == nil {
+	if ctx == nil || ctx.Err() != nil || !time.Now().Before(session.ValidUntil) ||
+		session.ValidUntil.After(session.Binding.ExpiresAt) || owner.Targets == nil {
 		return empty, dborderowner.ErrUnavailable
 	}
-	profile := w.config.DatabaseOrderRegistry
 	namespace := dbordereffect.NamespaceTarget{
 		Scope: scope, ClusterID: w.config.ClusterID, Namespace: databaseInfrastructureNamespace, NamespaceUID: profile.InfraNamespaceUID,
 	}
 	workload, writer := owner.InstallationWorkload, owner.CNPG.Writer
+	controller, home := owner.Targets.BoundController()
+	kube := w.embedded.effect.Kubernetes
 	if !owner.Registry.EnvironmentScoped || owner.Registry.Scope != scope || owner.Registry.ClusterID != namespace.ClusterID ||
 		owner.Registry.NamespaceUID != namespace.NamespaceUID || writer.Namespace != namespace ||
-		writer.Writer.Username != w.tokenScope.writerUsername() || owner.ControllerID != cfg.Iori.ControllerID ||
+		writer.Origin != kube.Origin || writer.CAFile != kube.CAFile ||
+		controller != cfg.Iori.ControllerID || home != cfg.Iori.AccountID || owner.ControllerID != cfg.Iori.ControllerID ||
 		owner.ControllerHomeAccountID != cfg.Iori.AccountID || w.owner.Kind != "workloads" ||
 		workload.TargetID != w.owner.TargetID || workload.TargetID != w.embedded.pin.Target.TargetID ||
 		workload.ComponentID != w.owner.WorkloadComponentID || !slices.Equal(workload.RequiredPlatforms, profile.RequiredPlatforms) {
 		return empty, dborderowner.ErrDenied
+	}
+	vault, err := preparation.assignmentDatabaseVault(scope)
+	if err != nil {
+		return empty, err
+	}
+	path := owner.Registry.VaultPathPrefix
+	prefix, underMount := strings.CutPrefix(path, vault.KVMount+"/data/")
+	ref := workloaddelivery.Reference{Path: path, Version: "1"}
+	if owner.Registry.Vault != vault || !underMount || prefix == "" || !ref.Valid() {
+		return empty, dborderowner.ErrDenied
+	}
+	actor, _, err := w.assignmentDatabaseWriterActor(ctx)
+	if err != nil {
+		return empty, err
+	}
+	if actor.CredentialID == "" || writer.Writer != (dbordereffect.WriterIdentity{Username: actor.Username, UID: actor.UID}) {
+		return empty, dborderowner.ErrDenied
+	}
+	if err := runtime.loadOrderAdmission(); err != nil {
+		return empty, errors.Join(dborderowner.ErrInvalid, err)
+	}
+	runtime.OrderAdmission = nil
+	owner.Admission = assignmentDatabaseOrderAdmission{binding: session.Binding, lifetime: ctx, expires: session.ValidUntil, authority: owner.Admission}
+	identity, err := kubeobserve.NewProfileIdentityReader(w.identity)
+	if err != nil {
+		return empty, dborderowner.ErrUnavailable
 	}
 	base, err := w.embedded.effect.Database.Load()
 	if err != nil {
@@ -143,11 +187,32 @@ func (w *loadedAssignmentInstallationWorkload) databaseOrderOwnerRuntime(cfg ass
 		return empty, err
 	}
 	owner.WAL = w.embedded.wal
-	owner.CNPG.Writer.Credentials = func(ctx context.Context, asked dbordereffect.NamespaceTarget, actor dbordereffect.WriterIdentity) (string, error) {
-		if asked != namespace || actor != writer.Writer || ctx == nil || ctx.Err() != nil {
+	owner.InstallationWorkload = installation.Workload
+	owner.CNPG.Writer.VerifyNamespace = func(read context.Context, asked dbordereffect.NamespaceTarget) error {
+		if asked != namespace || read == nil || read.Err() != nil || ctx.Err() != nil {
+			return dborderowner.ErrDenied
+		}
+		bounded, cancel := context.WithDeadline(read, session.ValidUntil)
+		stop := context.AfterFunc(ctx, cancel)
+		defer stop()
+		defer cancel()
+		if err := identity.CheckNamespace(bounded, namespace.ClusterID, namespace.Namespace, kubeobserve.UID(namespace.NamespaceUID)); err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return bounded.Err()
+	}
+	owner.CNPG.Writer.Credentials = func(read context.Context, asked dbordereffect.NamespaceTarget, expected dbordereffect.WriterIdentity) (string, error) {
+		if asked != namespace || expected != writer.Writer || read == nil || read.Err() != nil || ctx.Err() != nil {
 			return "", dborderowner.ErrDenied
 		}
-		return w.effectCredential(ctx)
+		current, token, err := w.assignmentDatabaseWriterActor(read)
+		if err != nil || ctx.Err() != nil || current.UID != expected.UID || current.CredentialID == "" {
+			return "", dborderowner.ErrUnavailable
+		}
+		return token, nil
 	}
 	return runtime, nil
 }

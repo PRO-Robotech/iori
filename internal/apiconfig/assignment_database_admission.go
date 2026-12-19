@@ -30,15 +30,9 @@ func (w *loadedAssignmentInstallationWorkload) openCNPGInstallationAdmission(ctx
 		Scope: dborderowner.Scope{InstallationID: installation}, ClusterID: w.config.ClusterID,
 		Namespace: databaseInfrastructureNamespace, NamespaceUID: w.config.DatabaseOrderRegistry.InfraNamespaceUID,
 	}
-	token, err := w.effectCredential(ctx)
+	actor, _, err := w.assignmentDatabaseWriterActor(ctx)
 	if err != nil {
-		return nil, errors.New("could not load the CNPG writer Pod credential")
-	}
-	actor, err := kubeobserve.ManagedHTTPSProjectedWriter(token)
-	scope := w.tokenScope
-	if err != nil || scope.namespace != "prt-iori" || scope.serviceAccount != "iori-controller" ||
-		actor.Username != scope.writerUsername() || actor.PodUID != scope.podUID || actor.PodName != scope.podName {
-		return nil, errors.New("CNPG writer identity does not match this controller Pod")
+		return nil, err
 	}
 	writer := dbordereffect.WriterIdentity{Username: actor.Username, UID: actor.UID}
 	admission, err := dbordereffect.NewCNPGInstallationAdmission(target, writer)
@@ -53,4 +47,24 @@ func (w *loadedAssignmentInstallationWorkload) openCNPGInstallationAdmission(ctx
 		return nil, errors.New("could not confirm the CNPG infrastructure namespace and controller ServiceAccount lifetimes")
 	}
 	return admission, nil
+}
+
+// The projected credential stays inside the installation owner. Its
+// Kubernetes signature is checked by the pinned API during each operation.
+func (w *loadedAssignmentInstallationWorkload) assignmentDatabaseWriterActor(ctx context.Context) (kubeobserve.PreparedWorkloadCreateActor, string, error) {
+	var none kubeobserve.PreparedWorkloadCreateActor
+	if w == nil || w.effectCredential == nil || ctx == nil || ctx.Err() != nil {
+		return none, "", dborderowner.ErrUnavailable
+	}
+	token, err := w.effectCredential(ctx)
+	if err != nil || ctx.Err() != nil {
+		return none, "", dborderowner.ErrUnavailable
+	}
+	actor, err := kubeobserve.ManagedHTTPSProjectedWriter(token)
+	scope := w.tokenScope
+	if err != nil || scope.namespace != "prt-iori" || scope.serviceAccount != "iori-controller" ||
+		actor.Username != scope.writerUsername() || actor.PodUID != scope.podUID || actor.PodName != scope.podName {
+		return none, "", dborderowner.ErrDenied
+	}
+	return actor, token, nil
 }

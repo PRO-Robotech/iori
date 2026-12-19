@@ -254,13 +254,21 @@ func openAssignmentController(ctx context.Context, path string, installationProb
 	var closeInstallationWorkload func()
 	started := false
 	if workload != nil {
-		workload.databaseOrderRuntime = build
 		closeInstallationWorkload = sync.OnceFunc(workload.embedded.close)
 		defer func() {
 			if !started {
 				closeInstallationWorkload()
 			}
 		}()
+		if build != nil {
+			if workload.embedded.local == nil {
+				return nil, errors.New("database order runtime requires installed local workload preparation")
+			}
+			if _, err := workload.embedded.local.preparation.assignmentDatabasePrimaryVault(); err != nil {
+				return nil, fmt.Errorf("database order runtime requires the installed database binding authority and mount: %w", err)
+			}
+			workload.databaseOrderRuntime = build
+		}
 		federation := *cfg.Iori.FederatedCredential
 		federation.Kubernetes.apiCredential = workload.federationCredential
 		cfg.Iori.FederatedCredential = &federation
