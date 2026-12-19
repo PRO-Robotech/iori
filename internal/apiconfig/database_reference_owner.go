@@ -438,6 +438,10 @@ type databaseReferenceLeaseClient struct {
 }
 
 func (s databaseReferenceLeaseSigner) open(timeout time.Duration) (databaseReferenceLeaseClient, *tls.Certificate, [sha256.Size]byte, error) {
+	return s.openWithTrust(timeout, nil)
+}
+
+func (s databaseReferenceLeaseSigner) openWithTrust(timeout time.Duration, enrollmentTrust *databaseServerEnrollment) (databaseReferenceLeaseClient, *tls.Certificate, [sha256.Size]byte, error) {
 	var none databaseReferenceLeaseClient
 	var noPin [sha256.Size]byte
 	origin, originErr := ioriclient.NormalizeOrigin(s.Origin)
@@ -445,16 +449,14 @@ func (s databaseReferenceLeaseSigner) open(timeout time.Duration) (databaseRefer
 	if originErr != nil || origin != s.Origin || pinErr != nil || pin == noPin || !ownerhttp.ValidPeerURI(s.PeerURI) {
 		return none, nil, noPin, errors.New("database reference requires the exact HTTPS lease signer origin and peer")
 	}
-	leaf, err := databaseReferencePinnedLeaf(s.ServingCertificateFile, pin)
-	if err != nil || !ownerhttp.MatchesPeerURI(leaf, s.PeerURI) {
+	roots, err := enrollmentTrust.leaseRoots(s.ServingCertificateFile, origin, s.PeerURI, pin)
+	if err != nil {
 		return none, nil, noPin, errors.New("database reference requires the pinned lease signer serving identity")
 	}
 	pair, err := loadKeyPair(s.ClientCertificateFile, s.ClientKeyFile)
 	if err != nil {
 		return none, nil, noPin, errors.New("database reference requires a distinct lease signer client identity")
 	}
-	roots := x509.NewCertPool()
-	roots.AddCert(leaf)
 	client, err := ownerhttp.New(ownerhttp.Config{
 		Origin: origin, Path: DatabaseReferenceLeasePath, PeerURI: s.PeerURI, RootCAs: roots, ClientCertificate: pair,
 		Timeout: timeout, MinTLSVersion: tls.VersionTLS13, RequestLimit: databaseReferenceLeaseLimit, ResponseLimit: databaseReferenceLeaseLimit,

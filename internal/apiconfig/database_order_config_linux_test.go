@@ -10,6 +10,7 @@ import (
 	"crypto/ed25519"
 	"crypto/sha256"
 	"crypto/x509"
+	"encoding/hex"
 	"errors"
 	"net/http/httptest"
 	"strings"
@@ -157,6 +158,63 @@ func TestDatabaseConfiguredWorkloadMatchesInstalledVerifier(t *testing.T) {
 		edit(&bad)
 		if _, err := bad.callers(time.Second); err == nil {
 			t.Fatal("accepted an unenrolled metadata caller")
+		}
+	}
+}
+
+func TestDatabaseConfiguredWorkloadUsesVerifiedPublicPins(t *testing.T) {
+	a := newDatabaseReferenceTestAuthority(t)
+	c := databaseWorkloadConfiguration{ServingPinsDirectory: a.dir}
+	for i, item := range []struct {
+		role      referencemeta.DatabaseOwnerRole
+		name, uri string
+	}{
+		{referencemeta.DatabaseDeclarationRole, "iori-api-to-proxy-client", "spiffe://iori-kind.local/ns/prt-iori/sa/iori-api-to-proxy"},
+		{referencemeta.DatabaseProvisionerRole, "iori-controller-to-proxy-client", "spiffe://iori-kind.local/ns/prt-iori/sa/iori-controller-to-proxy"},
+		{referencemeta.DatabaseVerifierRole, "iori-proxy-to-database-metadata-client", "spiffe://iori-kind.local/database-workload/verifier"},
+	} {
+		pin := sha256.Sum256([]byte(item.name))
+		if item.role == referencemeta.DatabaseVerifierRole {
+			pair := effectTestCertificate(t, a.dir, a.ca, a.caKey, "database-verifier", item.uri, x509.ExtKeyUsageClientAuth, int64(20+i))
+			c.MetadataVerifier = ReadOwner{Origin: "https://metadata.example", PeerURI: "spiffe://database.example/metadata", TLS: pair}
+			_, actual, err := databaseWorkloadLeaf(pair.CertificateFile, item.uri, x509.ExtKeyUsageClientAuth)
+			if err != nil {
+				t.Fatal(err)
+			}
+			pin = actual
+		}
+		path := writeFile(t, a.dir, item.name+".spki.sha256", []byte(hex.EncodeToString(pin[:])), 0644)
+		c.MetadataPeers = append(c.MetadataPeers, databaseWorkloadCaller{Role: item.role, URI: item.uri, SPKISHA256File: path})
+	}
+	if peers, err := c.callers(time.Second); err != nil || len(peers) != 3 {
+		t.Fatalf("invalid projected callers: %v", err)
+	}
+	for _, edit := range []func(*databaseWorkloadConfiguration){
+		func(c *databaseWorkloadConfiguration) {
+			c.MetadataPeers[0].SPKISHA256File = c.MetadataPeers[1].SPKISHA256File
+		},
+		func(c *databaseWorkloadConfiguration) {
+			c.MetadataPeers[1].Role = referencemeta.DatabaseDeclarationRole
+		},
+		func(c *databaseWorkloadConfiguration) {
+			c.MetadataPeers[2].CertificateFile = c.MetadataVerifier.TLS.CertificateFile
+		},
+		func(c *databaseWorkloadConfiguration) { c.MetadataPeers[0].URI = "spiffe://iori-kind.local/another" },
+		func(c *databaseWorkloadConfiguration) { c.MetadataPeers[1].SPKISHA256File = "" },
+		func(c *databaseWorkloadConfiguration) { c.MetadataVerifier.TLS = a.client },
+		func(c *databaseWorkloadConfiguration) { c.ServingPinsDirectory = "" },
+	} {
+		bad := c
+		bad.MetadataPeers = append([]databaseWorkloadCaller(nil), c.MetadataPeers...)
+		edit(&bad)
+		if _, err := bad.callers(time.Second); err == nil {
+			t.Fatal("accepted unverified caller or conflicting source")
+		}
+	}
+	for i, raw := range []string{strings.Repeat("0", 64), strings.Repeat("A", 64), strings.Repeat("a", 64) + "\n", "ff"} {
+		path := writeFile(t, a.dir, "invalid-pin"+strings.Repeat("x", i), []byte(raw), 0644)
+		if _, err := databaseProjectedPin(path); err == nil {
+			t.Fatal("accepted non-canonical public pin")
 		}
 	}
 }

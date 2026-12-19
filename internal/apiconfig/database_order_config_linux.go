@@ -14,6 +14,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"net/http"
+	"path/filepath"
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
@@ -38,7 +39,8 @@ type databaseWorkloadConfiguration struct {
 	MetadataPeers                []databaseWorkloadCaller  `json:"metadataPeers"`
 	MetadataVerifier             ReadOwner                 `json:"metadataVerifier"`
 	Provider                     ReadOwner                 `json:"provider"`
-	ProviderCertificateFile      string                    `json:"providerCertificateFile"`
+	ProviderCertificateFile      string                    `json:"providerCertificateFile,omitempty"`
+	ServingPinsDirectory         string                    `json:"servingPinsDirectory,omitempty"`
 	BindingProbeTokenFile        string                    `json:"bindingProbeTokenFile"`
 	BindingClientCertificateFile string                    `json:"bindingClientCertificateFile"`
 	BindingClientKeyFile         string                    `json:"bindingClientKeyFile"`
@@ -48,7 +50,8 @@ type databaseWorkloadConfiguration struct {
 type databaseWorkloadCaller struct {
 	Role            referencemeta.DatabaseOwnerRole `json:"role"`
 	URI             string                          `json:"uri"`
-	CertificateFile string                          `json:"certificateFile"`
+	CertificateFile string                          `json:"certificateFile,omitempty"`
+	SPKISHA256File  string                          `json:"spkiSha256File,omitempty"`
 }
 
 // OpenConfiguredDatabaseWorkload opens both listeners from the same guard
@@ -95,14 +98,26 @@ func (c databaseWorkloadConfiguration) runtime(ctx context.Context, guard vaultW
 	if err != nil {
 		return none, err
 	}
+	// Both read channels must resolve to one lease signer. In the unified
+	// installation the owner proves possession on each fresh TLS connection.
+	var pin [sha256.Size]byte
+	if c.ServingPinsDirectory != "" {
+		if c.Data.Lease.ServingCertificateFile != "" || c.ProviderCertificateFile != "" {
+			return none, dborderowner.ErrInvalid
+		}
+		c.Data.leaseEnrollment, err = loadDatabaseServerEnrollment(c.ServingPinsDirectory, "d5-lease-server", c.Data.Lease.Origin, c.Data.Lease.PeerURI)
+		if err != nil {
+			return none, err
+		}
+		pin = c.Data.leaseEnrollment.pin
+	} else {
+		_, pin, err = databaseWorkloadLeaf(c.Data.Lease.ServingCertificateFile, c.Data.Lease.PeerURI, x509.ExtKeyUsageServerAuth)
+		if err != nil {
+			return none, errors.New("database workload requires the public lease owner certificate")
+		}
+	}
 	if err := c.distinctCredentials(); err != nil {
 		return none, err
-	}
-	// The lease owner's public leaf comes from the installed public profile.
-	// Resolve the pin once and use that same issuer for both read channels.
-	_, pin, err := databaseWorkloadLeaf(c.Data.Lease.ServingCertificateFile, c.Data.Lease.PeerURI, x509.ExtKeyUsageServerAuth)
-	if err != nil {
-		return none, errors.New("database workload requires the public lease owner certificate")
 	}
 	if configured := c.Data.Lease.PeerSPKISHA256; configured != "" && configured != hex.EncodeToString(pin[:]) {
 		return none, dborderowner.ErrInvalid
@@ -126,9 +141,13 @@ func (c databaseWorkloadConfiguration) runtime(ctx context.Context, guard vaultW
 
 func (c databaseWorkloadConfiguration) distinctCredentials() error {
 	seen := make(map[string]bool)
+	provider := c.ProviderCertificateFile
+	if c.ServingPinsDirectory != "" {
+		provider = filepath.Join(c.ServingPinsDirectory, "iori-controller-database-provider-server.spki.sha256")
+	}
 	for _, path := range []string{c.BindingProbeTokenFile, c.BindingClientKeyFile, c.BindingClientCertificateFile,
 		c.Data.ProbeTokenFile, c.Data.KubernetesTokenFile, c.Data.Lease.ClientKeyFile, c.Data.Lease.ClientCertificateFile,
-		c.Data.Lease.LeasePublicKeyFile, c.Data.Lease.ServingCertificateFile, c.ProviderCertificateFile} {
+		c.Data.Lease.LeasePublicKeyFile, c.Data.leaseMaterial(), provider} {
 		if !validMaterialPath(path) || seen[path] {
 			return errors.New("database workload requires separate projected tokens and lease identities")
 		}
@@ -170,6 +189,32 @@ func databaseWorkloadLeaf(path, uri string, usage x509.ExtKeyUsage) (*x509.Certi
 	return nil, none, dborderowner.ErrInvalid
 }
 
+func (caller databaseWorkloadCaller) pin(directory string) ([sha256.Size]byte, error) {
+	var none [sha256.Size]byte
+	if !ownerhttp.ValidPeerURI(caller.URI) || (caller.CertificateFile == "") == (caller.SPKISHA256File == "") {
+		return none, dborderowner.ErrInvalid
+	}
+	if directory == "" {
+		_, pin, err := databaseWorkloadLeaf(caller.CertificateFile, caller.URI, x509.ExtKeyUsageClientAuth)
+		return pin, err
+	}
+	var name, uri string
+	switch caller.Role {
+	case referencemeta.DatabaseDeclarationRole:
+		name, uri = "iori-api-to-proxy-client", "spiffe://iori-kind.local/ns/prt-iori/sa/iori-api-to-proxy"
+	case referencemeta.DatabaseProvisionerRole:
+		name, uri = "iori-controller-to-proxy-client", "spiffe://iori-kind.local/ns/prt-iori/sa/iori-controller-to-proxy"
+	case referencemeta.DatabaseVerifierRole:
+		name, uri = "iori-proxy-to-database-metadata-client", "spiffe://iori-kind.local/database-workload/verifier"
+	default:
+		return none, dborderowner.ErrInvalid
+	}
+	if !validMaterialPath(directory) || caller.URI != uri || caller.SPKISHA256File != filepath.Join(directory, name+".spki.sha256") {
+		return none, dborderowner.ErrInvalid
+	}
+	return databaseProjectedPin(caller.SPKISHA256File)
+}
+
 func (c databaseWorkloadConfiguration) callers(budget time.Duration) ([]referencemeta.DatabaseOwnerPeer, error) {
 	verifier, err := loadWorkloadOwnerTransport(c.MetadataVerifier, budget)
 	if err != nil {
@@ -185,7 +230,7 @@ func (c databaseWorkloadConfiguration) callers(budget time.Duration) ([]referenc
 	keys := make(map[[sha256.Size]byte]bool)
 	var declaration, provisioner, confirmed bool
 	for _, caller := range c.MetadataPeers {
-		_, pin, err := databaseWorkloadLeaf(caller.CertificateFile, caller.URI, x509.ExtKeyUsageClientAuth)
+		pin, err := caller.pin(c.ServingPinsDirectory)
 		if err != nil || seen[caller.URI] || keys[pin] {
 			return nil, errors.New("database metadata requires distinct public client identities")
 		}

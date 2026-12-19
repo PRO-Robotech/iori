@@ -31,6 +31,7 @@ const databaseOpenBaoTLSCertificate = "tls"
 // The Kubernetes API and OpenBao require two independent projected tokens
 // of iori-proxy. Only the Kubernetes API can serve the named TLS key.
 type databaseDataProfileConfig struct {
+	leaseEnrollment          *databaseServerEnrollment
 	VaultPathPrefix          string                        `json:"vaultPathPrefix"`
 	RootCAFile               string                        `json:"rootCAFile"`
 	ServingCAFile            string                        `json:"servingCAFile"`
@@ -41,6 +42,13 @@ type databaseDataProfileConfig struct {
 	KubernetesTokenFile      string                        `json:"kubernetesTokenFile"`
 	ProbeTokenFile           string                        `json:"probeTokenFile"`
 	Lease                    DatabaseDataLeaseClientConfig `json:"lease"`
+}
+
+func (c databaseDataProfileConfig) leaseMaterial() string {
+	if c.leaseEnrollment != nil {
+		return c.leaseEnrollment.pinFile
+	}
+	return c.Lease.ServingCertificateFile
 }
 
 type databaseDataTrust struct {
@@ -57,7 +65,7 @@ func (c databaseDataProfileConfig) trust(ctx context.Context, upstream vaultRout
 	caFiles := [...]string{c.RootCAFile, c.ServingCAFile, c.ClientCAFile}
 	paths := append(caFiles[:], c.KubernetesCAFile, c.KubernetesTokenFile, c.ProbeTokenFile,
 		c.Lease.ClientKeyFile, c.Lease.ClientCertificateFile,
-		c.Lease.LeasePublicKeyFile, c.Lease.ServingCertificateFile)
+		c.Lease.LeasePublicKeyFile, c.leaseMaterial())
 	switch c.ServingCertificateSource {
 	case "", "file":
 		paths = append(paths, c.ServingCertificateFile)
@@ -195,7 +203,7 @@ func (c databaseDataProfileConfig) profile(ctx context.Context, cfg vaultWorkloa
 		vault := primary
 		vault.KVMount = mount
 		vault.Namespace = databaseidentity.OpenBaoNamespace(scope.InstallationID, a.AccountID, a.ProjectID, a.ApplicationID, a.EnvironmentID)
-		lease, err := OpenDatabaseDataLeaseClient(c.Lease, scope, budget)
+		lease, err := openDatabaseDataLeaseClient(c.Lease, scope, budget, c.leaseEnrollment)
 		if err != nil {
 			return none, nil, dborderowner.ErrUnavailable
 		}

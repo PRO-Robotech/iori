@@ -64,14 +64,18 @@ type DatabaseDataLeaseClient struct {
 }
 
 func OpenDatabaseDataLeaseClient(cfg DatabaseDataLeaseClientConfig, scope dborderowner.Scope, timeout time.Duration) (*DatabaseDataLeaseClient, error) {
+	return openDatabaseDataLeaseClient(cfg, scope, timeout, nil)
+}
+
+func openDatabaseDataLeaseClient(cfg DatabaseDataLeaseClientConfig, scope dborderowner.Scope, timeout time.Duration, enrollmentTrust *databaseServerEnrollment) (*DatabaseDataLeaseClient, error) {
 	origin, originErr := ioriclient.NormalizeOrigin(cfg.Origin)
 	pin, pinErr := ownerFingerprint(cfg.PeerSPKISHA256)
 	if originErr != nil || origin != cfg.Origin || pinErr != nil || pin == ([sha256.Size]byte{}) ||
 		!ownerhttp.ValidPeerURI(cfg.PeerURI) || databaseDataLeaseNamespace(scope) == "" {
 		return nil, errors.New("invalid database data lease transport or scope")
 	}
-	leaf, err := databaseReferencePinnedLeaf(cfg.ServingCertificateFile, pin)
-	if err != nil || !ownerhttp.MatchesPeerURI(leaf, cfg.PeerURI) {
+	roots, err := enrollmentTrust.leaseRoots(cfg.ServingCertificateFile, origin, cfg.PeerURI, pin)
+	if err != nil {
 		return nil, errors.New("database data lease requires the pinned owner serving identity")
 	}
 	pair, err := loadKeyPair(cfg.ClientCertificateFile, cfg.ClientKeyFile)
@@ -86,15 +90,6 @@ func OpenDatabaseDataLeaseClient(cfg DatabaseDataLeaseClientConfig, scope dborde
 		[]vaultRouteIdentity{{&pair, x509.ExtKeyUsageClientAuth}}, nil); err != nil {
 		return nil, errors.New("database data lease requires separate transport and signing identities")
 	}
-	roots := x509.NewCertPool()
-	// Trust the enrolled non-CA leaf directly and reject any candidate chain
-	// rooted in that certificate that presents a different peer key.
-	roots.AddCertWithConstraint(leaf, func(chain []*x509.Certificate) error {
-		if len(chain) == 0 || sha256.Sum256(chain[0].RawSubjectPublicKeyInfo) != pin {
-			return ownerhttp.ErrUnavailable
-		}
-		return nil
-	})
 	transport := ownerhttp.Config{
 		Origin: origin, Path: DatabaseDataEnrollmentPath, PeerURI: cfg.PeerURI, RootCAs: roots, ClientCertificate: pair,
 		Timeout: timeout, MinTLSVersion: tls.VersionTLS13, RequestLimit: databaseDataLeaseLimit, ResponseLimit: databaseDataLeaseLimit,

@@ -425,6 +425,10 @@ func verifiedKindLeaf(chain []byte, role kindPKIRole, issuer, root *x509.Certifi
 		}
 		rest = bytes.TrimSpace(next)
 	}
+	return verifiedParsedKindLeaf(leaf, role, issuer, root, now)
+}
+
+func verifiedParsedKindLeaf(leaf *x509.Certificate, role kindPKIRole, issuer, root *x509.Certificate, now time.Time) *x509.Certificate {
 	if leaf == nil {
 		return nil
 	}

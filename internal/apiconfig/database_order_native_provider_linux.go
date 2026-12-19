@@ -73,6 +73,16 @@ func (c databaseWorkloadConfiguration) providerTransport(budget time.Duration) (
 	if err != nil {
 		return none, err
 	}
+	if c.ServingPinsDirectory != "" {
+		enrollment, err := loadDatabaseServerEnrollment(c.ServingPinsDirectory, "iori-controller-database-provider-server", transport.Origin, transport.PeerURI)
+		if err != nil || c.ProviderCertificateFile != "" || !transport.RootCAs.Equal(enrollment.roots) ||
+			enrollment.pin == sha256.Sum256(transport.ClientCertificate.Leaf.RawSubjectPublicKeyInfo) ||
+			c.Data.leaseEnrollment == nil || enrollment.pin == c.Data.leaseEnrollment.pin {
+			return none, errors.New("database provider requires its own enrolled server key and issuer")
+		}
+		transport.RootCAs, transport.MinTLSVersion, transport.CancelDialWithRequest = enrollment.roots, tls.VersionTLS13, true
+		return transport, nil
+	}
 	leaf, pin, err := databaseWorkloadLeaf(c.ProviderCertificateFile, transport.PeerURI, x509.ExtKeyUsageServerAuth)
 	origin, parseErr := url.Parse(transport.Origin)
 	if err != nil || parseErr != nil || origin.Hostname() == "" || pin == sha256.Sum256(transport.ClientCertificate.Leaf.RawSubjectPublicKeyInfo) {
@@ -97,7 +107,7 @@ func (c databaseWorkloadConfiguration) bindingLease(budget time.Duration) (datab
 	data := c.Data.Lease
 	signer := databaseReferenceLeaseSigner{Origin: data.Origin, PeerURI: data.PeerURI, PeerSPKISHA256: data.PeerSPKISHA256,
 		ServingCertificateFile: data.ServingCertificateFile, ClientCertificateFile: c.BindingClientCertificateFile, ClientKeyFile: c.BindingClientKeyFile}
-	lease, pair, pin, err := signer.open(budget)
+	lease, pair, pin, err := signer.openWithTrust(budget, c.Data.leaseEnrollment)
 	if err != nil {
 		return none, nil, err
 	}

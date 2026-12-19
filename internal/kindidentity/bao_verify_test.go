@@ -153,6 +153,9 @@ func TestBaoCertificateProjection(t *testing.T) {
 			return kindPKIPublicPEM(cert)
 		}
 		leaf := issue(spec)
+		if role.name == "iori-controller-database-provider-server" || role.name == "d5-lease-server" {
+			testDatabaseWorkloadServerTrust(t, role, spec, ca, root, issue)
+		}
 		public[role.name+".crt"] = leaf + kindPKIPublicPEM(ca)
 		if verifiedKindLeaf([]byte(leaf), role, ca, root, now) == nil || verifiedKindLeaf([]byte(public[role.name+".crt"]+public["root.crt"]), role, ca, root, now) == nil {
 			t.Fatalf("refused valid %s chain", role.name)
