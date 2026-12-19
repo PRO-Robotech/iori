@@ -1,0 +1,157 @@
+{{- if .Values.managedObservations }}
+{{- if or .Values.routeBindings .Values.workloadBindings }}
+  {{- fail "managedObservations cannot be combined with routeBindings or workloadBindings" }}
+{{- end }}
+{{- if ne .Values.envoyNamespace "prt-envoy" }}
+  {{- fail "managedObservations requires envoyNamespace prt-envoy" }}
+{{- end }}
+{{- $name := printf "%s-managed-vector" (include "iori.observability.name" .) }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ $name }}
+rules:
+  # kubernetes_logs watches the cluster Pod collection with the source selectors.
+  # Namespace enrichment is disabled, and the Node watcher needs read access.
+  - apiGroups: [""]
+    resources: [pods, nodes]
+    verbs: [list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ $name }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $name }}
+    namespace: {{ .Release.Namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ $name }}
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "iori.observability.backendLabels" (dict "Release" .Release "Component" "collector") | nindent 6 }}
+      app.kubernetes.io/name: {{ $name }}
+  template:
+    metadata:
+      labels:
+        {{- include "iori.observability.backendLabels" (dict "Release" .Release "Component" "collector") | nindent 8 }}
+        app.kubernetes.io/name: {{ $name }}
+        vector.dev/exclude: "true"
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/managed-vector-config.yaml") . | sha256sum }}
+    spec:
+      serviceAccountName: {{ $name }}
+      automountServiceAccountToken: false
+      nodeSelector:
+        kubernetes.io/os: linux
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: vector
+          image: docker.io/timberio/vector:0.63.0-debian@sha256:66a72f7c2ba5e0a8a188cf8d5ea50eb7f9802b24150190fed33e577eb60bba54
+          args: ["--config", "/etc/iori/vector.yaml"]
+          env:
+            - name: VECTOR_SELF_NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+          securityContext:
+            runAsUser: 0
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 50m
+              memory: 96Mi
+            limits:
+              cpu: 500m
+              memory: 384Mi
+          volumeMounts:
+            - name: vector-config
+              mountPath: /etc/iori
+              readOnly: true
+            - name: pod-logs
+              mountPath: /var/log/pods
+              readOnly: true
+            - name: state
+              mountPath: /var/lib/vector
+            - name: vector-kube-api
+              mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+              readOnly: true
+        - name: observation-collector
+          image: {{ required "managedObservations requires adapterImage" .Values.adapterImage | quote }}
+          args: [observation-collector]
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 20m
+              memory: 32Mi
+            limits:
+              memory: 128Mi
+          volumeMounts:
+            - name: registry
+              mountPath: /etc/iori/observations
+              readOnly: true
+      volumes:
+        - name: vector-config
+          configMap:
+            name: {{ $name }}
+        - name: pod-logs
+          hostPath:
+            path: /var/log/pods
+            type: Directory
+        - name: state
+          hostPath:
+            path: /var/lib/iori-observability/{{ .Release.Namespace }}/{{ $name }}
+            type: DirectoryOrCreate
+        - name: vector-kube-api
+          projected:
+            defaultMode: 0400
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  expirationSeconds: 3600
+              - configMap:
+                  name: kube-root-ca.crt
+                  items:
+                    - key: ca.crt
+                      path: ca.crt
+              - downwardAPI:
+                  items:
+                    - path: namespace
+                      fieldRef:
+                        fieldPath: metadata.namespace
+        - name: registry
+          configMap:
+            name: iori-observation-registry
+            defaultMode: 0444
+            items:
+              - key: registry.json
+                path: registry.json
+{{- end }}
