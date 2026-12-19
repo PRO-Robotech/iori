@@ -214,6 +214,11 @@ func (w *loadedAssignmentInstallationWorkload) databaseOrderOwnerRuntime(ctx con
 		}
 		return token, nil
 	}
+	if w.databaseOrderAudit != nil {
+		if err := w.databaseOrderAudit.bind(ctx, &runtime); err != nil {
+			return empty, err
+		}
+	}
 	return runtime, nil
 }
 

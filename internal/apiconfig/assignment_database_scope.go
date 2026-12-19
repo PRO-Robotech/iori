@@ -118,28 +118,42 @@ func (w *loadedAssignmentInstallationWorkload) openDatabaseOrderScope(cfg assign
 		}
 		return assignmentcontroller.InstallationDatabaseSession{ValidUntil: expires, Run: func(lifetime context.Context) error {
 			session := assignmentDatabaseOwnerSession{Enrollment: confirmed.Enrollment, Binding: binding, ValidUntil: expires, Runtime: runtime}
-			running, stop := context.WithCancel(lifetime)
+			running, stop := context.WithDeadline(lifetime, expires)
 			defer stop()
+			confirm := func(ctx context.Context) error {
+				read, cancel := context.WithTimeout(ctx, cfg.Timeout.Value())
+				defer cancel()
+				if err := read.Err(); err != nil {
+					return err
+				}
+				database, err := w.databaseOrderRegistrar()
+				if err != nil {
+					return err
+				}
+				if err := registry.ConfirmEnrollment(read, confirmed, database, w.embedded.wal); err != nil {
+					return err
+				}
+				return read.Err()
+			}
+			// The factory may have waited for remote authorities. Reconfirm the
+			// assignment and its SQL/WAL enrollment before occupying admission.
+			if err := confirm(running); err != nil {
+				return err
+			}
 			group, running := errgroup.WithContext(running)
 			group.Go(func() error {
 				defer stop()
 				return w.runDatabaseOrderOwner(running, cfg, scope, session)
 			})
 			group.Go(func() error {
-				return confirmAssignmentDatabaseSession(running, cfg.PollInterval.Value(), cfg.Timeout.Value(), func(read context.Context) error {
-					database, err := w.databaseOrderRegistrar()
-					if err != nil {
-						return err
-					}
-					return registry.ConfirmEnrollment(read, confirmed, database, w.embedded.wal)
-				})
+				return confirmAssignmentDatabaseSession(running, cfg.PollInterval.Value(), confirm)
 			})
 			return group.Wait()
 		}}, nil
 	}
 }
 
-func confirmAssignmentDatabaseSession(ctx context.Context, interval, budget time.Duration, confirm func(context.Context) error) error {
+func confirmAssignmentDatabaseSession(ctx context.Context, interval time.Duration, confirm func(context.Context) error) error {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
@@ -147,13 +161,7 @@ func confirmAssignmentDatabaseSession(ctx context.Context, interval, budget time
 		case <-ctx.Done():
 			return nil
 		case <-ticker.C:
-			read, cancel := context.WithTimeout(ctx, budget)
-			err := confirm(read)
-			if err == nil {
-				err = read.Err()
-			}
-			cancel()
-			if err != nil {
+			if err := confirm(ctx); err != nil {
 				return err
 			}
 		}

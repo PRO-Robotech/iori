@@ -1,0 +1,154 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package apiconfig
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/tls"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"time"
+
+	"github.com/PRO-Robotech/iori/internal/dbordereffect"
+	"github.com/PRO-Robotech/iori/internal/dborderowner"
+	"github.com/PRO-Robotech/iori/internal/jwsv1"
+	"github.com/PRO-Robotech/iori/internal/ownerhttp"
+)
+
+const (
+	assignmentDatabaseAuditPath  = "/internal/iori/v1/cnpg-native-audit-cut"
+	assignmentDatabaseAuditLimit = 8 << 10
+)
+
+// The operator enrolls a dedicated mTLS caller and mounts the sink's JSONL
+// stream read-only. The authority certifies the exact prefix for each challenge
+// only after it confirms continuous native coverage on the pinned API server.
+type assignmentDatabaseOrderAudit struct {
+	Owner        ReadOwner `json:"owner"`
+	AuditFile    string    `json:"auditFile"`
+	CutPublicKey string    `json:"cutPublicKey"`
+}
+
+type assignmentDatabaseAuditRequest struct {
+	Version int                                   `json:"version"`
+	Query   dbordereffect.CNPGNativeAuditCutQuery `json:"query"`
+}
+
+type assignmentDatabaseAuditResponse struct {
+	Version   int                              `json:"version"`
+	Cut       dbordereffect.CNPGNativeAuditCut `json:"cut"`
+	Signature string                           `json:"signature"`
+}
+
+type assignmentDatabaseOrderAuditReader struct {
+	path   string
+	key    ed25519.PublicKey
+	client *ownerhttp.Client
+}
+
+func (cfg *assignmentDatabaseOrderAudit) open(budget time.Duration, claims *controllerEndpointClaims) (*assignmentDatabaseOrderAuditReader, error) {
+	if cfg == nil {
+		return nil, nil
+	}
+	if !validMaterialPath(cfg.AuditFile) || cfg.AuditFile == cfg.Owner.TLS.CertificateFile || cfg.AuditFile == cfg.Owner.TLS.KeyFile ||
+		cfg.AuditFile == cfg.Owner.TLS.CAFile {
+		return nil, errors.New("database order audit requires a separate protected native audit file")
+	}
+	key, err := decodeProofKey(cfg.CutPublicKey)
+	if err != nil || key.Equal(ed25519.PublicKey(make([]byte, ed25519.PublicKeySize))) {
+		return nil, errors.New("database order audit requires an independent audit-cut signing key")
+	}
+	transport, pin, err := loadControllerEndpoint(cfg.Owner, budget)
+	if err != nil {
+		return nil, errors.New("could not load the database order audit authority transport")
+	}
+	clientKey, _ := transport.ClientCertificate.Leaf.PublicKey.(ed25519.PublicKey)
+	if key.Equal(clientKey) || !claimControllerEndpoint(pin, claims.origins, claims.identities) {
+		return nil, errors.New("database order audit requires a separate authority endpoint and client identity")
+	}
+	transport.Path = assignmentDatabaseAuditPath
+	transport.RequestLimit = assignmentDatabaseAuditLimit
+	transport.ResponseLimit = assignmentDatabaseAuditLimit
+	transport.MinTLSVersion = tls.VersionTLS13
+	transport.CancelDialWithRequest = true
+	client, err := ownerhttp.New(transport)
+	if err != nil {
+		return nil, errors.New("could not open the database order audit authority transport")
+	}
+	return &assignmentDatabaseOrderAuditReader{path: cfg.AuditFile, key: key, client: client}, nil
+}
+
+func (r *assignmentDatabaseOrderAuditReader) readCut(ctx context.Context, query dbordereffect.CNPGNativeAuditCutQuery,
+) (dbordereffect.CNPGNativeAuditCut, []byte, error) {
+	var none dbordereffect.CNPGNativeAuditCut
+	if ctx == nil || ctx.Err() != nil {
+		return none, nil, dborderowner.ErrUnavailable
+	}
+	if !jwsv1.ValidJTI(query.Challenge) || query.Create == (dbordereffect.CNPGCreateAuditQuery{}) ||
+		query.Qualification != (dbordereffect.CNPGQualificationAuditQuery{}) {
+		return none, nil, dborderowner.ErrInvalid
+	}
+	body, err := json.Marshal(assignmentDatabaseAuditRequest{Version: 1, Query: query})
+	if err != nil {
+		return none, nil, dborderowner.ErrInvalid
+	}
+	raw, err := r.client.Post(ctx, body)
+	if err != nil || ctx.Err() != nil {
+		return none, nil, dborderowner.ErrUnavailable
+	}
+	var response assignmentDatabaseAuditResponse
+	if !decodeDatabaseOwnerPacket(raw, &response) || response.Version != 1 || response.Cut.Query != query {
+		return none, nil, dborderowner.ErrDenied
+	}
+	signature, err := base64.RawURLEncoding.Strict().DecodeString(response.Signature)
+	if err != nil || len(signature) != ed25519.SignatureSize || base64.RawURLEncoding.EncodeToString(signature) != response.Signature {
+		return none, nil, dborderowner.ErrDenied
+	}
+	return response.Cut, signature, nil
+}
+
+func (r *assignmentDatabaseOrderAuditReader) bind(lifetime context.Context, runtime *NativeDatabaseOrderRuntime) error {
+	owner, cnpg := &runtime.Owner, &runtime.Owner.CNPG
+	if cnpg.Observer.ReadAudit != nil || r.key.Equal(cnpg.Plan.ApprovalKey) || r.key.Equal(owner.OpenBao.IssuanceVerificationKey) {
+		return dborderowner.ErrInvalid
+	}
+	for _, proof := range owner.Proof.Keys {
+		if r.key.Equal(proof.PublicKey) {
+			return dborderowner.ErrInvalid
+		}
+	}
+	if err := runtime.loadWriterGuard(); err != nil {
+		return err
+	}
+	if !cnpg.Guard.CoversWriter(cnpg.Writer, cnpg.Observer.WebhookName) || cnpg.Observer.Namespace != cnpg.Writer.Namespace {
+		return dborderowner.ErrDenied
+	}
+	source, err := dbordereffect.NewCNPGNativeAuditSource(dbordereffect.CNPGNativeAuditSourceConfig{
+		APIServer: cnpg.Guard.APIServer(), Namespace: cnpg.Writer.Namespace, Path: r.path,
+		CutPublicKey: r.key, ReadCut: r.readCut,
+	})
+	if err != nil {
+		return err
+	}
+	// The guard is already loaded from the enrolled profile. Reuse the same
+	// instance when the owner starts so the writer and its audit share a pin.
+	runtime.GuardConfigFile = ""
+	cnpg.Observer.ReadAudit = func(ctx context.Context, query dbordereffect.CNPGCreateAuditQuery) (dbordereffect.CNPGCreateAuditBatch, error) {
+		if ctx == nil || ctx.Err() != nil || lifetime.Err() != nil {
+			return dbordereffect.CNPGCreateAuditBatch{}, dborderowner.ErrUnavailable
+		}
+		read, cancel := context.WithCancel(ctx)
+		stop := context.AfterFunc(lifetime, cancel)
+		defer stop()
+		defer cancel()
+		batch, err := source.ReadCreateAudit(read, query)
+		if read.Err() != nil || lifetime.Err() != nil {
+			return dbordereffect.CNPGCreateAuditBatch{}, dborderowner.ErrUnavailable
+		}
+		return batch, err
+	}
+	return nil
+}

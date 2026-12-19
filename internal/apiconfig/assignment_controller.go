@@ -29,17 +29,18 @@ import (
 )
 
 type assignmentControllerConfig struct {
-	Version          int                                   `json:"version"`
-	InstallationID   string                                `json:"installationId"`
-	ColdStart        bool                                  `json:"coldStart,omitempty"`
-	StateDirectory   string                                `json:"stateDirectory"`
-	PollInterval     Duration                              `json:"pollInterval"`
-	Timeout          Duration                              `json:"timeout"`
-	Iori             assignmentControllerIori              `json:"iori"`
-	Proofs           AssignmentProof                       `json:"proofs"`
-	Environments     []assignmentControllerEnvironment     `json:"environments"`
-	ProjectTemplates []assignmentControllerProjectTemplate `json:"projectTemplates,omitempty"`
-	AccountTemplate  *assignmentControllerAccountTemplate  `json:"accountTemplate,omitempty"`
+	Version            int                                   `json:"version"`
+	InstallationID     string                                `json:"installationId"`
+	ColdStart          bool                                  `json:"coldStart,omitempty"`
+	StateDirectory     string                                `json:"stateDirectory"`
+	PollInterval       Duration                              `json:"pollInterval"`
+	Timeout            Duration                              `json:"timeout"`
+	Iori               assignmentControllerIori              `json:"iori"`
+	Proofs             AssignmentProof                       `json:"proofs"`
+	Environments       []assignmentControllerEnvironment     `json:"environments"`
+	ProjectTemplates   []assignmentControllerProjectTemplate `json:"projectTemplates,omitempty"`
+	AccountTemplate    *assignmentControllerAccountTemplate  `json:"accountTemplate,omitempty"`
+	DatabaseOrderAudit *assignmentDatabaseOrderAudit         `json:"databaseOrderAudit,omitempty"`
 
 	configFile string
 }
@@ -206,9 +207,12 @@ func openAssignmentController(ctx context.Context, path string, installationProb
 		budget <= 0 || budget > 30*time.Second || cfg.PollInterval.Value() < time.Second || cfg.PollInterval.Value() > time.Minute {
 		return nil, errors.New("invalid assignment controller startup configuration")
 	}
-	if build != nil && (cfg.ColdStart || cfg.AccountTemplate == nil || cfg.AccountTemplate.InstallationWorkload == nil ||
+	if (build != nil || cfg.DatabaseOrderAudit != nil) && (cfg.ColdStart || cfg.AccountTemplate == nil || cfg.AccountTemplate.InstallationWorkload == nil ||
 		cfg.AccountTemplate.InstallationWorkload.DatabaseOrderRegistry == nil) {
 		return nil, errors.New("database order runtime requires the installed assignment database registry")
+	}
+	if cfg.DatabaseOrderAudit != nil && build == nil {
+		return nil, errors.New("database order audit requires the installed native database order factory")
 	}
 	if cfg.ColdStart {
 		return cfg.openColdStart(ctx, budget, installationProbe)

@@ -139,6 +139,20 @@ func TestAssignmentDatabaseAuthoritiesRunWithSparseFactoryOutput(t *testing.T) {
 	}
 }
 
+func TestAssignmentDatabaseEnrollmentIsReconfirmedBeforeOpeningNativeOwner(t *testing.T) {
+	f, registry, supplied := assignmentDatabaseAuthoritiesFixture(t)
+	// An owner without an admission signer fails during setup. A withdrawn
+	// enrollment must stop the session before it gets to that setup.
+	supplied.Owner.Admission = nil
+	run, err := openAssignmentDatabaseAuthoritiesFixture(t, f, registry, supplied)
+	if err != nil || run == nil {
+		t.Fatalf("could not prepare the previously confirmed enrollment: %v", err)
+	}
+	if err := run(t.Context()); !errors.Is(err, dborderowner.ErrDenied) || f.targets.calls != 1 {
+		t.Fatalf("the withdrawn binding reached native setup before reconfirmation: %v, reads=%d", err, f.targets.calls)
+	}
+}
+
 func assignmentDatabaseAuthoritiesFixture(t *testing.T) (*assignmentDatabaseOwnerFixture, dborderbridge.InstallationRegistry, NativeDatabaseOrderRuntime) {
 	t.Helper()
 	f := newAssignmentDatabaseOwnerFixture(t)

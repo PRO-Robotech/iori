@@ -172,6 +172,10 @@ func (cfg assignmentControllerConfig) embeddedWorkloadRegistryMaterials(embedded
 			peers = append(peers, status.Observer.TLS, status.Readback.TLS)
 		}
 	}
+	if audit := cfg.DatabaseOrderAudit; audit != nil {
+		paths = append(paths, audit.AuditFile)
+		peers = append(peers, audit.Owner.TLS)
+	}
 	return registryMaterialTLS(paths, peers...)
 }
 
