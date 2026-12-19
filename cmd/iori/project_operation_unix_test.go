@@ -7,6 +7,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -88,7 +89,8 @@ func testProjectStatusCLI(t *testing.T, profile string, hook *atomic.Pointer[htt
 			hook.Store(&handler)
 			defer hook.Store(nil)
 			var out, diag bytes.Buffer
-			code := run(t.Context(), []string{"project", "status", "--operation", adminProjectOperation, "--profile", profile, "-o", tc.format}, &out, &diag)
+			ctx := context.WithValue(t.Context(), adminTunnelWorkspaceKey{}, "/work/session-test")
+			code := run(ctx, []string{"project", "status", "--operation", adminProjectOperation, "--profile", profile, "-o", tc.format}, &out, &diag)
 			if code != tc.code || reads.Load() != 1 || strings.Contains(out.String()+diag.String(), "private-") {
 				t.Fatalf("unexpected status report after %d reads: exit %d, %s", reads.Load(), code, &diag)
 			}
@@ -98,8 +100,8 @@ func testProjectStatusCLI(t *testing.T, profile string, hook *atomic.Pointer[htt
 				}
 				return
 			}
-			if code == 0 && diag.Len() != 0 {
-				t.Fatal("successful read wrote a diagnostic")
+			if diag.Len() != 0 {
+				t.Fatal("status receipt was mixed with a diagnostic in the tunnel")
 			}
 			if tc.format == "table" {
 				for _, column := range []string{"site", adminProjectAccount, adminProjectFixtureID, adminProjectOperation, string(tc.want)} {

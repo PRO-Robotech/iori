@@ -27,11 +27,11 @@ const adminProjectUsage = `Usage in iori admin console:
   project grant --project PROJECT_ID --confirm PROJECT_ID --reservation ENV_OPERATION_ID --app APP_ID`
 
 const (
-	adminProjectViewerRole         = "rol7ad445624b1d0e9a1"
-	adminProjectOperatorRole       = "role02c272c55c094e54"
-	adminProjectControllerRole     = "rol862867c9af78ae1ff"
-	adminProjectImageUserRole      = "rol125f4a663a1b4206d"
-	adminProjectImagePublisherRole = "role154357b4cfd85be9"
+	adminProjectViewerRole         = ioriclient.ProjectGrantViewerRole
+	adminProjectOperatorRole       = ioriclient.ProjectGrantOperatorRole
+	adminProjectControllerRole     = ioriclient.ProjectGrantControllerRole
+	adminProjectImageUserRole      = ioriclient.ProjectGrantImageUserRole
+	adminProjectImagePublisherRole = ioriclient.ProjectGrantImagePublisherRole
 )
 
 type adminProjectOptions struct {

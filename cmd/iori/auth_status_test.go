@@ -147,7 +147,8 @@ func TestAuthStatusBrowserLoginHints(t *testing.T) {
 		t.Helper()
 		output, diagnostics, exit := executeAuthStatus(t, "table")
 		if exit != 0 || !strings.Contains(output, registrationState) || !strings.Contains(output, vaultState) ||
-			strings.Count(diagnostics, "same Kaname user and active account") != 2 ||
+			strings.Count(diagnostics, "same Kaname user as the Iori session") != 2 ||
+			strings.Contains(diagnostics, "requires the same Kaname user and active account") ||
 			!strings.Contains(diagnostics, "iori auth login --registration --acr 2 --profile "+authStatusFixtureProfile) ||
 			!strings.Contains(diagnostics, "iori auth login --vault --acr 2 --profile "+authStatusFixtureProfile) ||
 			strings.Contains(output+diagnostics, "another-user") || strings.Contains(output+diagnostics, "another-account") {

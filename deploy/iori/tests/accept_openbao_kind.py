@@ -100,6 +100,10 @@ COMMAND_NOTICE = re.compile(
     rb"(?:Iori intent file \S+\.intent\.json|Kaname project grant operation iop[a-z0-9]{17}|"
     rb"Kaname workload binding acb[a-z0-9]{17})"
 )
+WORKER_PROJECT_NAME = "iori-worker-smoke"
+WORKER_PROJECT_INTENT = "worker-project.intent.json"
+PROJECT_STATUS_NOTICE = re.compile(rb"Check the accepted Kaname operation with iori project status --operation "
+                                   rb"(iop[0-9a-hjkmnp-tv-z]{17})")
 WORKLOAD_GRANT_FAILURE = re.compile(
     rb"(materialization_pending|workload_grant_activation_timeout|workload_grant_operation_timeout|"
     rb"workload_grant_read_failed) [^\r\n]+"
@@ -641,6 +645,27 @@ def unique_json_object(pairs):
     return fields
 
 
+def console_json_object(raw):
+    try:
+        receipt = json.loads(raw, object_pairs_hook=unique_json_object)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise AcceptanceFailure("malformed console JSON response") from None
+    require(isinstance(receipt, dict), "invalid console receipt")
+    return receipt
+
+
+def confirmed_worker_project(receipt, account, default_id):
+    operation, project = receipt.get("operationId"), receipt.get("projectId")
+    require(catalog_id(operation, r"iop[0-9a-hjkmnp-tv-z]{17}")
+            and catalog_id(project, r"prj[0-9a-hjkmnp-tv-z]{17}") and project != default_id,
+            "project creation returned invalid operation or project IDs")
+    identity = {"accountId": account, "projectId": project, "name": WORKER_PROJECT_NAME}
+    require(receipt == {**identity, "operationId": operation, "status": "succeeded",
+                        "result": {**identity, "accountName": ""}},
+            "project creation did not confirm the requested account, project and name")
+    return identity
+
+
 def output(*args, timeout=20):
     return subprocess.run(
         args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -745,6 +770,19 @@ class AdminStream:
                 (len(lines) == 2 or (len(lines) == 3 and REQUEST_ID_NOTICE.fullmatch(lines[1]))),
                 "unexpected cross-account read response")
 
+    def project_create_reply(self, timeout=75):
+        lines = self.reply_body(timeout).split(b"\n")
+        require(len(lines) == 4 and lines[3] == b"" and
+                lines[0] == b"Iori project creation intent " + WORKER_PROJECT_INTENT.encode(),
+                "project creation did not return the expected intent and receipt")
+        notice = PROJECT_STATUS_NOTICE.fullmatch(lines[1])
+        require(notice is not None and lines[2].startswith(b"{") and lines[2].endswith(b"}"),
+                "project creation did not return the expected status command and receipt")
+        receipt = console_json_object(lines[2])
+        require(receipt.get("operationId") == notice[1].decode("ascii"),
+                "project creation status command refers to a different operation")
+        return receipt
+
     def reply(self, timeout=55, *, notices=None, status_read=False, assignment_write=False,
               revision_intent=None, registration_intent=None, catalog_retry=False, catalog_delete_intent=None,
               include_assignment_request_id=True, spec_validation=False, workload_binding_id=None):
@@ -796,12 +834,7 @@ class AdminStream:
         entries = [line for line in lines if line.startswith(b"{") and line.endswith(b"}")]
         require(len(entries) == 1, "expected one JSON response from the console")
         require(len(lines) == 1, "unexpected output alongside the console JSON response")
-        try:
-            receipt = json.loads(entries[0], object_pairs_hook=unique_json_object)
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            raise AcceptanceFailure("malformed console JSON response") from None
-        require(isinstance(receipt, dict), "invalid console receipt")
-        return receipt
+        return console_json_object(entries[0])
 
     def put(self, name, document):
         self.command("put", name)
@@ -2434,7 +2467,63 @@ class Acceptance:
             projects = self.command(console, "read the personal default project", "project", "list")["projects"]
             defaults = [project for project in projects if project["name"] == "default"]
             require(len(defaults) == 1, "expected one personal default project")
-            return self.deploy(console, defaults[0])
+            project = defaults[0]
+            if self.scenario == "worker":
+                project = self.create_worker_project(console, project)
+            return self.deploy(console, project)
+
+    def create_worker_project(self, console, default):
+        status = self.command(console, "verify the three browser sessions", "auth", "status", "-o", "json",
+                              notices=None)
+        require(set(status) == {"profile", "verification", "iori", "registration", "vault"}
+                and status["profile"] == "default" and status["verification"] == "local",
+                "auth status did not report the default local browser profile")
+        primary = status["iori"]
+        subject = primary.get("subjectId") if isinstance(primary, dict) else None
+        require(catalog_id(subject, r"user:usr[0-9a-hjkmnp-tv-z]{17}"),
+                "auth status did not identify a Kaname user")
+        for portal, field in (("primary", "iori"), ("registration", "registration"), ("vault", "vault")):
+            session = status[field]
+            expiry = datetime.fromtimestamp(self.login_expiries[portal], timezone.utc)
+            require(isinstance(session, dict) and session.get("acr") in ("2", "3") and session == {
+                "source": "browser", "state": "verified", "subjectId": subject,
+                "expiresAt": expiry.strftime("%Y-%m-%dT%H:%M:%SZ"), "acr": session["acr"],
+            }, "auth status did not verify the same user and current MFA browser sessions")
+
+        account, default_id, account_name = default.get("accountId"), default.get("projectId"), default.get("accountName")
+        require(catalog_id(account, r"acc[0-9a-hjkmnp-tv-z]{17}")
+                and catalog_id(default_id, r"prj[0-9a-hjkmnp-tv-z]{17}")
+                and isinstance(account_name, str) and account_name, "invalid personal default project")
+        accounts = self.command(console, "discover the personal account", "get", "accounts", "-o", "json", notices=None)
+        require(accounts == {"accounts": [{"accountId": account, "name": account_name}]},
+                "account catalog did not identify the personal account for the default project")
+        catalog_command = ("get", "projects", "--account", account, "-o", "json")
+        before = self.command(console, "discover the personal default project", *catalog_command, notices=None)
+        require(before == {"projects": [default]}, "project catalog did not start with the personal default project")
+
+        create = ("project", "create", "--account", account, "--name", WORKER_PROJECT_NAME,
+                  "--intent-file", WORKER_PROJECT_INTENT, "-o", "json")
+        self.phase("create a separate project for the worker")
+        self.ensure_sign_in(console, PORTALS)
+        console.command(*create)
+        created = console.project_create_reply()
+        identity = confirmed_worker_project(created, account, default_id)
+        operation = self.command(console, "read the same Kaname project operation by ID", "project", "status",
+                                 "--operation", created["operationId"], "-o", "json", notices=None)
+        require(operation == created, "project status changed the creation receipt")
+
+        self.phase("repeat project creation with the original intent")
+        self.ensure_sign_in(console, PORTALS)
+        console.command(*create)
+        require(console.project_create_reply() == created, "project creation replay changed the receipt")
+
+        project = {**identity, "accountName": account_name}
+        after = self.command(console, "confirm the one new project in the personal catalog", *catalog_command,
+                             notices=None)
+        projects = after.get("projects")
+        require(set(after) == {"projects"} and isinstance(projects, list) and len(projects) == 2
+                and default in projects and project in projects, "project catalog differs after creation and replay")
+        return project
 
     def sign_in(self, console, name, origin, *, deadline=None):
         def bounded(timeout):
@@ -2473,6 +2562,8 @@ class Acceptance:
         require(len(grants) == 2 and all(g["projectId"] == project_id and g["bindingId"] for g in grants)
                 and {g["subjectId"] for g in grants} == {REGISTRATION_READER, KIND_CONTROLLER},
                 "project grants differ from the installed Kind profile")
+        if self.scenario == "worker":
+            self.verify_project_readers(console, project_id, grants)
         operation = self.command(
             console, "reserve the application and environment", "app", "create", "--project", project_id,
             "--name", "alpine-smoke", "--env-name", "staging", "--reserve-only", "--intent-file", "first.intent.json",
@@ -2520,6 +2611,8 @@ class Acceptance:
                                                  intent=DEPLOY_INTENT, timeout=100)
         revision = deployment_receipt["revision"]
         self.observe(console, env, revision)
+        if self.scenario == "worker":
+            self.verify_worker_catalog(console, account, project_id, app, env, revision)
 
         self.phase("verify the Deployment, workload identity, and available replica")
         deployment = self.read_kube("-n", account, "get", "deployment", env)
@@ -2541,6 +2634,49 @@ class Acceptance:
             return self.verify_deployment_replay(console, created["initialEnvironment"], deployment_receipt)
         if self.scenario == "web-update":
             self.web_update(console, created["initialEnvironment"], image, revision)
+
+    def verify_project_readers(self, console, project, grants):
+        # A binding is a grant record. The follow-up app registration and
+        # deployment exercise the effective permissions separately.
+        for grant in grants:
+            binding = grant["bindingId"]
+            target = [{"type": "iam.project", "id": project}]
+            role = "rol7ad445624b1d0e9a1"
+            require(catalog_id(binding, r"acb[0-9a-hjkmnp-tv-z]{17}") and grant.get("roleId") == role
+                    and grant.get("targets") == target, "unexpected Iori reader grant receipt")
+            details = self.command(console, "read the exact project viewer grant", "get", "grant", binding,
+                                   "--project", project, "-o", "json", notices=None)
+            require(details == {"bindingId": binding, "projectId": project, "roleId": role,
+                                "subjectType": "service_account", "subjectId": grant["subjectId"],
+                                "targetType": "resources", "targets": target, "status": "ACTIVE"},
+                    "project viewer grant did not match the verified receipt")
+
+    def verify_worker_catalog(self, console, account, project, app, env, revision):
+        scope = {"accountId": account, "projectId": project, "registration": "confirmed"}
+        application = {**scope, "id": app, "name": "alpine-smoke"}
+        environment = {**scope, "id": env, "name": "staging", "applicationId": app}
+        for collection, parent, parent_id, expected in (
+            ("applications", "project", project, application), ("environments", "app", app, environment),
+        ):
+            resource = "apps" if collection == "applications" else "envs"
+            receipt = self.command(console, "discover the worker " + collection, "get", resource,
+                                   "--" + parent, parent_id, "-o", "json", notices=None)
+            rows = receipt.get(collection)
+            require(set(receipt) <= {collection, "nextPageToken"} and receipt.get("nextPageToken", "") == ""
+                    and isinstance(rows, list) and len(rows) == 1 and isinstance(rows[0], dict)
+                    and all(rows[0].get(key) == value for key, value in expected.items()),
+                    "worker catalog did not identify the exact confirmed " + collection)
+
+        description = self.command(console, "describe the worker environment at the Ready revision",
+                                   "describe", "env", env, "-o", "json", notices=None)
+        selected = description.get("environment")
+        require(isinstance(selected, dict) and all(selected.get(key) == value for key, value in environment.items()),
+                "environment description did not identify the exact confirmed worker environment")
+        require(description.get("specState") == "present" and description.get("revision") == revision
+                and description.get("desiredRevision") == revision and description.get("state") == "ready"
+                and description.get("result") == "ready" and description.get("nextAction") == "none"
+                and description.get("components") == [{"id": "app", "kind": "worker", "state": "ready"}],
+                "environment description did not confirm the Ready worker revision")
 
     def account_replay(self, attach, browser_settings):
         first_browser = Browser(*browser_settings)

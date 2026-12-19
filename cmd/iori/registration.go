@@ -94,19 +94,13 @@ func reserve(ctx context.Context, session profileSession, cmd command, stderr io
 		return mutationResult{}, err
 	}
 	result, err := applyReservation(ctx, session, journal, cmd.reservation, stderr)
-	accepted := result.operation != nil
 	if cmd.reserveOnly {
-		if accepted {
+		if result.operation != nil {
 			reportReservationGuidance(ctx, stderr, journal, err)
 		}
 		return result, err
 	}
-	result, err = finishReservation(ctx, session, journal, result, err)
-	reportNativeRegistrationFailure(stderr, result.meta, err)
-	if accepted && err != nil {
-		reportReservationGuidance(ctx, stderr, journal, err)
-	}
-	return result, err
+	return completeReservation(ctx, session, journal, result, err, stderr)
 }
 
 func applyReservation(ctx context.Context, session profileSession, journal *cliintent.Journal,
@@ -138,11 +132,20 @@ func resumeReservation(ctx context.Context, session profileSession, journal *cli
 		return mutationResult{}, err
 	}
 	result, err := recoverReservation(ctx, session, journal, record, stderr)
+	return completeReservation(ctx, session, journal, result, err, stderr)
+}
+
+func completeReservation(ctx context.Context, session profileSession, journal *cliintent.Journal,
+	result mutationResult, err error, stderr io.Writer,
+) (mutationResult, error) {
 	accepted := result.operation != nil
+	before := journal.Record().NativeRegistration
 	result, err = finishReservation(ctx, session, journal, result, err)
 	reportNativeRegistrationFailure(stderr, result.meta, err)
 	if accepted && err != nil {
 		reportReservationGuidance(ctx, stderr, journal, err)
+	} else if err == nil && before != nil && before.Environment.OperationID == "" {
+		reportFirstAssignment(ctx, stderr, journal.Record())
 	}
 	return result, err
 }

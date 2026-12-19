@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
 	"strings"
 	"unicode"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/PRO-Robotech/iori/internal/cliintent"
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
+	"github.com/PRO-Robotech/iori/internal/jwsv1"
 )
 
 // The admin console enables these messages for a person using a terminal.
@@ -60,6 +62,30 @@ func reportReservationGuidance(ctx context.Context, stderr io.Writer, journal *c
 	}
 	fmt.Fprintf(stderr, "Use the original intent file with resume --intent-file %s\n", path)
 	fmt.Fprintln(stderr, "If credentials expire, sign in again with the original user and the same primary and registration OAuth clients.")
+}
+
+// A repeated confirmation is not evidence that the environment still
+// needs assignment. Only suggest the initial, generation-checked request.
+func reportFirstAssignment(ctx context.Context, out io.Writer, record cliintent.Record) {
+	interactive, _ := ctx.Value(reservationGuidanceKey{}).(bool)
+	if !interactive || record.Receipt == nil || record.NativeRegistration == nil ||
+		!ids.IsValid(record.NativeRegistration.Environment.OperationID, "ior") {
+		return
+	}
+	if record.Kind == cliintent.ReserveApplication {
+		if !ids.IsValid(record.NativeRegistration.WorkloadIdentity.EnrollmentOperationID, "ior") {
+			return
+		}
+	} else if record.Kind != cliintent.ReserveEnvironment {
+		return
+	}
+	env := record.Receipt.ReservationTarget.EnvironmentID
+	controller := os.Getenv("IORI_ADMIN_CONTROLLER_ID")
+	if !jwsv1.ValidEnvironmentID(env) || !ids.IsValid(controller, "sva") {
+		return
+	}
+	fmt.Fprintln(out, "If this environment is still unassigned, run the following command to select the installed controller.")
+	fmt.Fprintf(out, "  env assign --env %s --controller %s --expected-generation 0\n", env, controller)
 }
 
 func reservationGrantCommand(project, operation, app string) string {

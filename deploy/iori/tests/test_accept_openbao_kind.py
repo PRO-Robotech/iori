@@ -3225,6 +3225,187 @@ class VaultCatalogTest(unittest.TestCase):
         console.put.assert_not_called()
 
 
+class WorkerExperienceTest(unittest.TestCase):
+    account = "acc" + "1" * 17
+    project_id = "prj" + "2" * 17
+    operation = "iop" + "3" * 17
+    app = "iap-" + "4" * 17
+    env = "ien-" + "5" * 17
+    revision = "1"
+    expires = "2026-12-19T15:02:03Z"
+    create = ("project", "create", "--account", account, "--name", "iori-worker-smoke",
+              "--intent-file", "worker-project.intent.json", "-o", "json")
+
+    def setUp(self):
+        self.runner = acceptance.Acceptance()
+        self.runner.ensure_sign_in = Mock()
+        self.runner.register_user = Mock()
+        self.console = object.__new__(acceptance.AdminStream)
+        self.console.command = Mock()
+        self.console.reply_body = Mock()
+        self.runner.open_console = Mock(return_value=nullcontext(self.console))
+        self.runner.deploy = Mock()
+        self.runner.login_expiries = {name: acceptance.datetime.fromisoformat(self.expires[:-1] + "+00:00").timestamp()
+                                      for name, _ in acceptance.PORTALS}
+        self.default = {"accountId": self.account, "accountName": "personal", "projectId": "prj" + "1" * 17,
+                        "name": "default"}
+        project = {"accountId": self.account, "projectId": self.project_id, "name": "iori-worker-smoke"}
+        self.ticket = {**project, "operationId": self.operation, "status": "succeeded",
+                       "result": {**project, "accountName": ""}}
+        self.project = {**project, "accountName": "personal"}
+
+    @staticmethod
+    def frame(body):
+        return json.dumps(body, separators=(",", ":")).encode() + b"\n"
+
+    def create_frame(self, ticket, *, intent=b"worker-project.intent.json", notice=None):
+        operation = ticket["operationId"].encode() if notice is None else notice
+        return (b"Iori project creation intent " + intent + b"\n"
+                b"Check the accepted Kaname operation with iori project status --operation " + operation + b"\n"
+                + self.frame(ticket))
+
+    def project_frames(self):
+        session = {"source": "browser", "state": "verified", "subjectId": "user:usr" + "1" * 17,
+                   "expiresAt": self.expires, "acr": "2"}
+        return [
+            self.frame({"projects": [self.default]}),
+            self.frame({"profile": "default", "verification": "local", "iori": session,
+                        "registration": session, "vault": session}),
+            self.frame({"accounts": [{"accountId": self.account, "name": "personal"}]}),
+            self.frame({"projects": [self.default]}),
+            self.create_frame(self.ticket),
+            self.frame(self.ticket),
+            self.create_frame(self.ticket),
+            self.frame({"projects": [self.project, self.default]}),
+        ]
+
+    def test_fresh_worker_deploys_in_the_project_returned_by_create_status_replay_and_catalog(self):
+        self.console.reply_body.side_effect = self.project_frames()
+        with redirect_stdout(io.StringIO()) as log:
+            self.runner.deploy_as_fresh_user("attach", "browser")
+        self.runner.register_user.assert_called_once_with("attach", "browser")
+        self.runner.open_console.assert_called_once_with("attach", "browser")
+        self.runner.deploy.assert_called_once_with(self.console, self.project)
+        list_projects = call("get", "projects", "--account", self.account, "-o", "json")
+        self.assertEqual(self.console.command.call_args_list, [
+            call("project", "list"), call("auth", "status", "-o", "json"), call("get", "accounts", "-o", "json"),
+            list_projects, call(*self.create), call("project", "status", "--operation", self.operation, "-o", "json"),
+            call(*self.create), list_projects,
+        ])
+        for identity in (self.account, self.project_id, self.operation, "user:usr"):
+            self.assertNotIn(identity, log.getvalue())
+
+    def test_other_fresh_user_scenarios_use_the_original_default_project(self):
+        for scenario in ("web", "promote", "catalog", "web-update", "revocation"):
+            with self.subTest(scenario=scenario), redirect_stdout(io.StringIO()):
+                self.runner.scenario = scenario
+                self.runner.deploy.reset_mock()
+                self.console.command.reset_mock()
+                self.console.reply_body.side_effect = self.project_frames()[:1]
+                self.runner.deploy_as_fresh_user("attach", "browser")
+                self.console.command.assert_called_once_with("project", "list")
+                self.runner.deploy.assert_called_once_with(self.console, self.default)
+
+    def test_mismatched_sessions_intents_operations_and_projects_fail_before_deploy(self):
+        forged_status = json.loads(self.project_frames()[1])
+        forged_status["registration"]["subjectId"] = "user:usr" + "2" * 17
+        credential_data = deepcopy(forged_status)
+        credential_data["registration"]["subjectId"] = credential_data["iori"]["subjectId"]
+        credential_data["registration"]["token"] = "private-response"
+        other_operation = "iop" + "9" * 17
+        wrong_result = {**self.ticket, "result": {**self.ticket["result"], "accountId": "acc" + "9" * 17}}
+        wrong_status = {**self.ticket, "operationId": other_operation}
+        wrong_replay = {**self.ticket, "projectId": self.default["projectId"]}
+        for index, frame in (
+            (1, self.frame(forged_status)), (1, self.frame(credential_data)),
+            (2, self.frame({"accounts": [{"accountId": "acc" + "9" * 17, "name": "personal"}]})),
+            (3, self.frame({"projects": [self.default, self.project]})),
+            (4, self.create_frame(wrong_result)), (4, self.create_frame(self.ticket, intent=b"private-response")),
+            (4, self.create_frame(self.ticket, notice=other_operation.encode())),
+            (4, self.create_frame(self.ticket) + b"private-response\n"),
+            (4, self.create_frame(self.ticket).replace(b'"status":"succeeded"',
+                                                       b'"status":"pending","status":"succeeded"')),
+            (5, self.frame(wrong_status)), (6, self.create_frame(wrong_replay)),
+            (7, self.frame({"projects": [self.default, {**self.project, "accountId": "acc" + "9" * 17}]})),
+            (7, self.frame({"projects": [self.default, self.project, self.project]})),
+        ):
+            with self.subTest(index=index):
+                frames = self.project_frames()
+                frames[index] = frame
+                self.console.reply_body.reset_mock()
+                self.console.reply_body.side_effect = frames
+                with redirect_stdout(io.StringIO()) as log, self.assertRaises(acceptance.AcceptanceFailure) as caught:
+                    self.runner.deploy_as_fresh_user("attach", "browser")
+                self.assertEqual(self.console.reply_body.call_count, index + 1)
+                self.runner.deploy.assert_not_called()
+                self.assertNotIn("private-response", str(caught.exception) + log.getvalue())
+
+    def worker_frames(self):
+        scope = {"accountId": self.account, "projectId": self.project_id,
+                 "registration": "confirmed", "createdAt": self.expires}
+        app = {**scope, "id": self.app, "name": "alpine-smoke"}
+        env = {**scope, "id": self.env, "applicationId": self.app, "name": "staging"}
+        description = {"environment": env, "revision": self.revision, "desiredRevision": self.revision,
+                       "specState": "present", "state": "ready", "result": "ready", "nextAction": "none",
+                       "observedAt": self.expires, "components": [{"id": "app", "kind": "worker", "state": "ready"}]}
+        return [{"applications": [app]}, {"environments": [env]}, description]
+
+    def test_worker_reads_the_exact_viewer_grants(self):
+        grants = [{"projectId": self.project_id, "bindingId": "acb" + str(n) * 17,
+                   "subjectId": subject, "roleId": "rol7ad445624b1d0e9a1",
+                   "targets": [{"type": "iam.project", "id": self.project_id}]}
+                  for n, subject in enumerate((acceptance.REGISTRATION_READER, acceptance.KIND_CONTROLLER), 1)]
+        rows = [{**grant, "subjectType": "service_account", "targetType": "resources", "status": "ACTIVE"}
+                for grant in grants]
+        self.console.reply_body.side_effect = [self.frame(row) for row in rows]
+        with redirect_stdout(io.StringIO()):
+            self.runner.verify_project_readers(self.console, self.project_id, grants)
+        self.assertEqual(self.console.command.call_args_list,
+                         [call("get", "grant", row["bindingId"], "--project", self.project_id, "-o", "json")
+                          for row in rows])
+        for key, other in (("projectId", self.default["projectId"]), ("roleId", "unrelated"),
+                           ("status", "REVOKED"), ("subjectId", acceptance.KIND_CONTROLLER),
+                           ("bindingId", grants[1]["bindingId"]), ("subjectType", "user"),
+                           ("targets", []), ("debug", "unexpected")):
+            with self.subTest(key=key), redirect_stdout(io.StringIO()):
+                self.console.reply_body.side_effect = [self.frame({**rows[0], key: other})]
+                with self.assertRaises(acceptance.AcceptanceFailure):
+                    self.runner.verify_project_readers(self.console, self.project_id, grants)
+
+    def verify_worker_catalog(self, frames):
+        self.console.reply_body.side_effect = [self.frame(row) for row in frames]
+        with redirect_stdout(io.StringIO()):
+            self.runner.verify_worker_catalog(self.console, self.account, self.project_id, self.app, self.env, self.revision)
+
+    def test_worker_read_back_addresses_and_revision_match(self):
+        self.verify_worker_catalog(self.worker_frames())
+        self.assertEqual(self.console.command.call_args_list, [
+            call("get", "apps", "--project", self.project_id, "-o", "json"),
+            call("get", "envs", "--app", self.app, "-o", "json"),
+            call("describe", "env", self.env, "-o", "json"),
+        ])
+
+    def test_worker_read_back_rejects_substituted_parent_resource_registration_or_readiness(self):
+        for index, path, value in (
+            (0, ("applications", 0, "projectId"), self.default["projectId"]),
+            (0, ("applications", 0, "registration"), "pending"),
+            (0, ("nextPageToken",), "private-response"),
+            (1, ("environments", 0, "applicationId"), "iap-" + "9" * 17),
+            (2, ("environment", "id"), "ien-" + "9" * 17),
+            (2, ("revision",), "2"), (2, ("desiredRevision",), "2"), (2, ("result",), "wait"),
+            (2, ("components", 0, "state"), "pending"),
+        ):
+            with self.subTest(path=path):
+                frames = self.worker_frames()
+                obj = frames[index]
+                for key in path[:-1]:
+                    obj = obj[key]
+                obj[path[-1]] = value
+                with self.assertRaises(acceptance.AcceptanceFailure) as caught:
+                    self.verify_worker_catalog(frames)
+                self.assertNotIn("private-response", str(caught.exception))
+
+
 class ObserveTest(unittest.TestCase):
     env = "ien-00000000000000001"
 

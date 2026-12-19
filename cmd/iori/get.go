@@ -25,6 +25,7 @@ const getUsage = `Browse the resources available to your current identity.
   iori get account ACCOUNT_ID
   iori get projects [--account ACCOUNT_ID]
   iori get project PROJECT_ID
+  iori get grant BINDING_ID --project PROJECT_ID
   iori get apps --project PROJECT_ID
   iori get app APP_ID
   iori get envs --app APP_ID
@@ -36,11 +37,13 @@ const getUsage = `Browse the resources available to your current identity.
   iori get config CONFIG_ID
 
 Use -o table (default), -o wide, -o name or -o json.
-Use kind/ID for account, project, app, env, secret or config returned by -o name.
+Use kind/ID for account, project, grant, app, env, secret or config returned by -o name.
 Use --page-size N and --page-token TOKEN on app, env, secret and config lists.
 Use --profile NAME to select a saved profile outside the admin console.
 
-Accounts and projects require both auth login and auth login --registration.
+Accounts, projects and grants require both auth login and auth login --registration.
+Use the bindingId from the project grant receipt. Grant status describes the
+recorded assignment.
 Database orders show accepted requests, without provisioning or access status.
 Secret and config reads show metadata only.
 Registration confirms the identity of a resource. To check a running
@@ -51,11 +54,16 @@ func parseGet(args []string, profile string) (command, error) {
 	flags := flag.NewFlagSet("get", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	var account, project, app string
+	var projectFlags int
 	flags.StringVar(&cmd.profile, "profile", profile, "profile")
 	flags.StringVar(&cmd.output, "output", "table", "table, wide, name or json")
 	flags.StringVar(&cmd.output, "o", "table", "table, wide, name or json")
 	flags.StringVar(&account, "account", "", "parent account ID")
-	flags.StringVar(&project, "project", "", "parent project ID")
+	flags.Func("project", "parent project ID", func(value string) error {
+		project = value
+		projectFlags++
+		return nil
+	})
 	flags.StringVar(&app, "app", "", "parent application ID")
 	flags.StringVar(&cmd.envID, "env", "", "parent environment ID")
 	catalogFlags(flags, &cmd.catalogPage)
@@ -110,6 +118,14 @@ func parseGet(args []string, profile string) (command, error) {
 		cmd.resourceID = argsOnly[1]
 	}
 	paged := cmd.catalogPage.Size != nil || cmd.catalogPage.Token != nil
+	if argsOnly[0] == "grant" {
+		if len(argsOnly) != 2 || !ids.IsValid(cmd.resourceID, "acb") || projectFlags != 1 || !ids.IsValid(project, "prj") ||
+			paged || suppliedAccount || suppliedApp || suppliedEnv {
+			return cmd, errors.New("use iori get grant BINDING_ID --project PROJECT_ID with the bindingId from the project grant receipt")
+		}
+		cmd.name, cmd.parentID = "grant get", project
+		return cmd, nil
+	}
 	if len(argsOnly) == 2 && (paged || suppliedAccount || suppliedProject || suppliedApp || suppliedEnv) {
 		return cmd, errors.New("a single resource uses only its ID. Parent and page flags apply to lists")
 	}

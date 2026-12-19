@@ -48,7 +48,9 @@ func runProjectStatus(ctx context.Context, cmd command, stdout, stderr io.Writer
 		fmt.Fprintln(stderr, "Cannot write the project receipt.")
 		return 1
 	}
-	if err != nil {
+	// The tunnel combines both streams. Leave verified JSON receipts as
+	// exactly one document, including terminal Kaname rejections.
+	if err != nil && (cmd.output != "json" || adminTunnelWorkspace(ctx) == "") {
 		fmt.Fprintln(stderr, err)
 	}
 	return ioriclient.ExitCode(err)

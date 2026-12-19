@@ -57,7 +57,7 @@ func TestAttachedReservationResumesPrintedDefaultPath(t *testing.T) {
 			}
 			line, _, _ := strings.Cut(diag.String(), "\n")
 			path, ok := strings.CutPrefix(line, "Iori intent file ")
-			if !ok || filepath.Dir(path) != dir || !validAdminTunnelFile(dir, path) {
+			if !ok || filepath.Dir(path) != dir || !validAdminTunnelFile(dir, path) || !strings.HasSuffix(path, ".intent.json") {
 				t.Fatalf("unusable reservation file %q", line)
 			}
 			info, err := os.Lstat(path)

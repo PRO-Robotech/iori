@@ -148,3 +148,38 @@ func TestAdminHelpExplainsReservationContinuation(t *testing.T) {
 		})
 	}
 }
+
+func TestFirstAssignmentHintUsesOnlyTheConfirmedSessionTarget(t *testing.T) {
+	controller := ids.NewID("sva")
+	t.Setenv("IORI_ADMIN_CONTROLLER_ID", controller)
+	interactive := context.WithValue(t.Context(), reservationGuidanceKey{}, true)
+	registration := &cliintent.NativeRegistration{}
+	record := cliintent.Record{
+		Intent:             cliintent.Intent{Kind: cliintent.ReserveApplication},
+		Receipt:            &cliintent.Receipt{ReservationTarget: cliintent.Target{EnvironmentID: reservationEnv}},
+		NativeRegistration: registration,
+	}
+	check := func(ctx context.Context, want bool) {
+		t.Helper()
+		var b bytes.Buffer
+		reportFirstAssignment(ctx, &b, record)
+		expected := "env assign --env " + reservationEnv + " --controller " + controller + " --expected-generation 0\n"
+		if want && !strings.Contains(b.String(), expected) || !want && b.Len() != 0 {
+			t.Errorf("incorrect assignment guidance for this stage: %q", b.String())
+		}
+	}
+	check(interactive, false)
+	registration.Environment.OperationID = ids.NewID("ior")
+	check(interactive, false)
+	registration.WorkloadIdentity.EnrollmentOperationID = ids.NewID("ior")
+	check(t.Context(), false)
+	check(interactive, true)
+	record.Kind = cliintent.ReserveEnvironment
+	registration.WorkloadIdentity = cliintent.WorkloadIdentityProgress{}
+	check(interactive, true)
+	t.Setenv("IORI_ADMIN_CONTROLLER_ID", "not-installed")
+	check(interactive, false)
+	t.Setenv("IORI_ADMIN_CONTROLLER_ID", controller)
+	record.Receipt.ReservationTarget.EnvironmentID = "ien-bad --controller fake"
+	check(interactive, false)
+}

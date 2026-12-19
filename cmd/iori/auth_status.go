@@ -107,7 +107,7 @@ func (result authStatusResult) writeBrowserLoginHints(stderr io.Writer) {
 		}
 		switch login.status.State {
 		case "not-signed-in", "unverified", "subject-mismatch", "account-mismatch", "account-unverified":
-			fmt.Fprintf(stderr, "%s login requires the same Kaname user and active account as the Iori session. Run iori auth login %s --acr 2 --profile %s to sign in.\n",
+			fmt.Fprintf(stderr, "%s login uses the same Kaname user as the Iori session. Check the selected account. To sign in, run iori auth login %s --acr 2 --profile %s\n",
 				login.name, login.flag, result.Profile)
 		}
 	}
