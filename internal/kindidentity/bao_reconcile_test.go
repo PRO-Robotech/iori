@@ -102,12 +102,12 @@ func TestBaoRoleReconcile(t *testing.T) {
 			auditor, writer := newAuditAgentClient(auditSocket), newAuditAgentClient(writerSocket)
 			defer auditor.CloseIdleConnections()
 			defer writer.CloseIdleConnections()
-			err := auditBaoFoundation(t.Context(), auditor, writer)
+			err := auditBaoFoundation(t.Context(), auditor, writer, unifiedKindPKIProfile)
 			if tc.errorContains == "" {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if err := auditBaoFoundation(t.Context(), auditor, writer); err != nil {
+				if err := auditBaoFoundation(t.Context(), auditor, writer, unifiedKindPKIProfile); err != nil {
 					t.Fatalf("role verification on a second pass failed: %v", err)
 				}
 			} else if err == nil || !strings.Contains(err.Error(), tc.errorContains) {

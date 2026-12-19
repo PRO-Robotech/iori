@@ -17,7 +17,7 @@ import (
 )
 
 func TestPublishPlatformLogin(t *testing.T) {
-	_, anchors := kindPKIFixture(t)
+	_, anchors := kindPKIProfileFixture(t, unifiedKindPKIProfile)
 	object := func(name string) publishedConfigMap {
 		return publishedConfigMap{
 			APIVersion: "v1", Kind: "ConfigMap",
@@ -78,7 +78,7 @@ func TestPublishPlatformLogin(t *testing.T) {
 	}
 	api := kubernetesAPI{client: server.Client(), origin: *origin, token: "fixture"}
 	for range 2 {
-		if err := api.publishPlatformLogin(t.Context(), pki); err != nil {
+		if err := api.publishPlatformLogin(t.Context(), pki, unifiedKindPKIProfile); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -119,14 +119,14 @@ func TestPublishPlatformLogin(t *testing.T) {
 		changed.Metadata.Annotations = maps.Clone(changed.Metadata.Annotations)
 		changed.Data = maps.Clone(changed.Data)
 		modify(&changed)
-		if err := api.publishPlatformLogin(t.Context(), changed); err == nil {
+		if err := api.publishPlatformLogin(t.Context(), changed, unifiedKindPKIProfile); err == nil {
 			t.Errorf("accepted %s", label)
 		}
 	}
 	mu.Lock()
 	delete(current.Metadata.Annotations, "iori.pro-robotech.io/jwt-revision-digest")
 	mu.Unlock()
-	if err := api.publishPlatformLogin(t.Context(), pki); err == nil {
+	if err := api.publishPlatformLogin(t.Context(), pki, unifiedKindPKIProfile); err == nil {
 		t.Fatal("accepted missing profile digest")
 	}
 	mu.Lock()

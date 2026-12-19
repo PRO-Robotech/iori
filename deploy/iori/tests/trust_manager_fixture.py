@@ -30,14 +30,17 @@ def install(documents, uid, anchors):
                                      "iori.pro-robotech.io/openbao-pki-sha256": sha256(raw).hexdigest()}},
     }
     for key, pem in anchors.items():
-        if key == "root.crt":
+        target_key = "ca.crt"
+        if key == "kaname-postgres.ca.crt":
+            name, target_key = "bao-certificates-trust", key
+        elif key == "root.crt":
             name = "trust-openbao-root"
         elif key.endswith(".anchor.crt"):
             name = "trust-" + key.removesuffix(".anchor.crt") + "-anchor"
         else:
             name = "trust-" + key.removesuffix(".ca.crt")
         documents[TARGETS + name] = {
-            "kind": "ConfigMap", "apiVersion": "v1", "data": {"ca.crt": pem},
+            "kind": "ConfigMap", "apiVersion": "v1", "data": {target_key: pem},
             "metadata": {"namespace": "prt-openbao", "name": name, "uid": uid, "resourceVersion": "12",
                          "labels": {"trust.cert-manager.io/bundle": name},
                          "annotations": {"trust.cert-manager.io/hash": sha256(pem.encode()).hexdigest()},

@@ -92,8 +92,12 @@ class ServiceHooksTest(unittest.TestCase):
             "spec": {"controllerName": "gateway.envoyproxy.io/prt-envoy"},
             "status": {"conditions": [{"type": "Accepted", "status": "True", "observedGeneration": 2}]},
         }
-        inventory = REPO / charts.VENDOR / "bao-certificates/files/inventory.yaml"
-        authorities = {entry["authority"] for profile in yaml.safe_load(inventory.read_text()).values()
+        platform = REPO / charts.VENDOR / "bao-certificates/files"
+        inventory = yaml.safe_load((platform / "inventory.yaml").read_text())
+        active = yaml.safe_load((platform / "iori-base.yaml").read_text())
+        iori = inventory["prt-iori"]["certificates"]
+        inventory["prt-iori"]["certificates"] = {role: iori[role] for role in active}
+        authorities = {entry["authority"] for profile in inventory.values()
                        for entry in profile["certificates"].values()}
         keys = {"root.crt", "operator-client.ca.crt"} | {f"{authority}.ca.crt" for authority in authorities}
         keys |= {f"{authority}.anchor.crt" for authority in authorities if authority.endswith("-postgres")}

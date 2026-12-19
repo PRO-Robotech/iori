@@ -1,7 +1,7 @@
 {{- $distribution := include "iori.trust.distribution" . | mustFromJson -}}
-{{- $targets := dict "bao-certificates-trust" (list "prt-kaname") -}}
-{{- range $key, $namespaces := $distribution -}}
-  {{- $_ := set $targets (include "iori.trust.name" $key) $namespaces -}}
+{{- $targets := list -}}
+{{- range $key := keys $distribution -}}
+  {{- $targets = append $targets (include "iori.trust.name" $key) -}}
 {{- end -}}
 {{- $namespaces := keys (.Files.Get "files/platform/inventory.yaml" | fromYaml) | sortAlpha -}}
 {{/* The source exists before OpenBao is installed. Even an unrelated
@@ -26,7 +26,7 @@ spec:
         (request.namespace == 'prt-trust-manager' &&
          (request.operation == 'DELETE' ? oldObject.metadata.name : object.metadata.name) == 'openbao-trust-source') ||
         (request.namespace in {{ $namespaces | toJson }} &&
-         (request.operation == 'DELETE' ? oldObject.metadata.name : object.metadata.name) in {{ keys $targets | sortAlpha | toJson }})
+         (request.operation == 'DELETE' ? oldObject.metadata.name : object.metadata.name) in {{ $targets | sortAlpha | toJson }})
   variables:
     - name: source
       expression: "request.namespace == 'prt-trust-manager'"

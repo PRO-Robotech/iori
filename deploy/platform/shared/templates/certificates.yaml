@@ -14,16 +14,7 @@
 {{- end -}}
 {{- $roles := keys $profile.certificates | sortAlpha -}}
 {{- if $base -}}
-  {{- $baseRoles := .Files.Get "files/platform/iori-base.yaml" | fromYamlArray -}}
-  {{- if or (empty $baseRoles) (ne (len $baseRoles) (len (uniq $baseRoles))) -}}
-    {{- fail "bao-certificates iori-base requires a list of unique certificate roles" -}}
-  {{- end -}}
-  {{- range $role := $baseRoles -}}
-    {{- if not (and (kindIs "string" $role) (hasKey $profile.certificates $role)) -}}
-      {{- fail (printf "bao-certificates iori-base contains unknown certificate role %v" $role) -}}
-    {{- end -}}
-  {{- end -}}
-  {{- $roles = sortAlpha $baseRoles -}}
+  {{- $roles = include "iori.certificates.ioriBaseRoles" (dict "root" . "certificates" $profile.certificates) | mustFromJson -}}
 {{- end -}}
 {{- $image := .Values.adapterImage -}}
 {{- if not (and (kindIs "string" $image) (regexMatch `^[^@[:space:]]+@sha256:[a-f0-9]{64}$` $image)) -}}
@@ -270,9 +261,10 @@ spec:
                   name: trust-openbao-root
                   items: [{key: ca.crt, path: root.crt}]
               {{- range $role := $roles }}
+              {{- $source := printf "%s.ca.crt" (get $profile.certificates $role).authority }}
               - configMap:
-                  name: trust-{{ (get $profile.certificates $role).authority }}
-                  items: [{key: ca.crt, path: {{ $role }}.issuer.crt}]
+                  name: {{ include "iori.trust.name" $source }}
+                  items: [{key: {{ include "iori.trust.key" $source }}, path: {{ $role }}.issuer.crt}]
               - secret:
                   name: {{ get $secretNames $role }}
                   items:

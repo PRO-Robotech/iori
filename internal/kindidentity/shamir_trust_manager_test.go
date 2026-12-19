@@ -23,7 +23,7 @@ func TestPublishTrustManagerPKISealsFirstPublicationAndResumes(t *testing.T) {
 	f.loseReply = true
 	f.mu.Unlock()
 	for range 2 {
-		if err := api.publishTrustManagerPKI(t.Context(), f.anchors); err != nil {
+		if err := api.publishTrustManagerPKI(t.Context(), f.anchors, unifiedKindPKIProfile); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -95,7 +95,7 @@ func TestPublishTrustManagerPKIRejectsSourceAndTargetDrift(t *testing.T) {
 			}
 			f.mutate = tc.mutate
 			f.mu.Unlock()
-			err := api.publishTrustManagerPKI(t.Context(), f.anchors)
+			err := api.publishTrustManagerPKI(t.Context(), f.anchors, unifiedKindPKIProfile)
 			if err == nil || !strings.Contains(err.Error(), tc.errorText) {
 				t.Fatalf("expected %q error, got %v", tc.errorText, err)
 			}
@@ -110,13 +110,13 @@ func TestPublishTrustManagerPKIRejectsSourceAndTargetDrift(t *testing.T) {
 
 func TestPublishTrustManagerPKIRejectsRestoredPKIWithNewUID(t *testing.T) {
 	f, api := newTrustManagerFixture(t)
-	if err := api.publishTrustManagerPKI(t.Context(), f.anchors); err != nil {
+	if err := api.publishTrustManagerPKI(t.Context(), f.anchors, unifiedKindPKIProfile); err != nil {
 		t.Fatal(err)
 	}
 	f.mu.Lock()
 	f.target.Metadata.UID = "834c5fe4-2c46-4dd1-aa2e-79ecdfd4e5a7"
 	f.mu.Unlock()
-	if err := api.publishTrustManagerPKI(t.Context(), f.anchors); err == nil || !strings.Contains(err.Error(), "different publication") {
+	if err := api.publishTrustManagerPKI(t.Context(), f.anchors, unifiedKindPKIProfile); err == nil || !strings.Contains(err.Error(), "different publication") {
 		t.Fatalf("expected rejection of the replaced source, got %v", err)
 	}
 	f.mu.Lock()
@@ -139,7 +139,7 @@ type trustManagerFixture struct {
 
 func newTrustManagerFixture(t *testing.T) (*trustManagerFixture, *kubernetesAPI) {
 	t.Helper()
-	_, anchors := kindPKIFixture(t)
+	_, anchors := kindPKIProfileFixture(t, unifiedKindPKIProfile)
 	object := func(namespace, name, release, uid string) publishedConfigMap {
 		return publishedConfigMap{
 			APIVersion: "v1", Kind: "ConfigMap",

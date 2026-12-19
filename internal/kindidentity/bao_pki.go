@@ -17,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 )
@@ -31,6 +32,7 @@ const (
 	kindPublisherNamespace = "prt-oci-publish"
 	kindPublisherServer    = "application-publisher-server"
 	kindD5BindingClientCA  = "d5-binding-client"
+	kindOperatorAuthority  = "operator-client"
 )
 
 type kindPKIRole struct {
@@ -137,16 +139,81 @@ var kindPKIRoles = [...]kindPKIRole{
 	{name: "iori-acl-controller-to-proxy-client", namespace: "prt-iori", authority: "proxy-client", uri: "spiffe://iori-kind.local/ns/prt-iori/sa/iori-acl-controller-to-proxy"},
 }
 
-func kindPKIAuthorities() []string {
+const ioriBaseCertificateProfile = "iori-base"
+
+var ioriBaseCertificateRoles = [...]string{
+	"api-route-proof",
+	"application-publisher-client",
+	"controller",
+	"delivery-proof",
+	"iori-acl-controller-to-api-client",
+	"iori-acl-controller-to-proxy-client",
+	"iori-api-server",
+	"iori-api-to-kaname-client",
+	"iori-api-to-proxy-client",
+	"iori-controller-to-postgres-client",
+	"iori-controller-to-proxy-client",
+	"iori-gateway-server",
+	"iori-gateway-to-kaname-client",
+	"iori-gateway-to-kaname-login-client",
+	"iori-oauth-mint",
+	"iori-postgres-api",
+	"iori-postgres-migrate",
+	"iori-postgres-replication",
+	"iori-postgres-server",
+	"iori-postgres-vault-projection-reconcile",
+	"iori-postgres-wal-genesis-consumer",
+	"iori-postgres-wal-observer",
+	"iori-projection-proof-metadata",
+	"iori-projection-proof-profile",
+	"iori-projection-reconcile-metadata",
+	"iori-projection-reconcile-profile",
+	"iori-proxy-internal-client",
+	"iori-proxy-server",
+	"iori-proxy-to-api-client",
+	"iori-proxy-to-kaname-client",
+	"iori-proxy-to-postgres-client",
+	"kaname-internal",
+	"kaname-registration-reader",
+	"native-admission",
+	"vault-projection-proof-signing",
+	"workload-owner",
+}
+
+type kindPKIProfile uint8
+
+const (
+	fullKindPKIProfile kindPKIProfile = iota
+	baseKindPKIProfile
+
+	// The unified installation selects iori-base for prt-iori and the
+	// full certificate inventory for the other platform namespaces.
+	unifiedKindPKIProfile = baseKindPKIProfile
+)
+
+func (profile kindPKIProfile) roles() []kindPKIRole {
+	if profile == fullKindPKIProfile {
+		return kindPKIRoles[:]
+	}
+	var roles []kindPKIRole
+	for _, role := range kindPKIRoles {
+		if role.namespace != "prt-iori" || slices.Contains(ioriBaseCertificateRoles[:], role.name) {
+			roles = append(roles, role)
+		}
+	}
+	return roles
+}
+
+func (profile kindPKIProfile) authorities() []string {
 	var result []string
 	seen := map[string]bool{}
-	for _, role := range kindPKIRoles {
+	for _, role := range profile.roles() {
 		if !seen[role.authority] {
 			result = append(result, role.authority)
 			seen[role.authority] = true
 		}
 	}
-	return append(result, "operator-client")
+	return append(result, kindOperatorAuthority)
 }
 
 type kindPKIResponse[T any] struct {
@@ -165,7 +232,7 @@ type kindPKIIssuerData struct {
 
 // prepareKindPKI is part of first initialization, while the initial system
 // token is still available. It returns only the verified public trust anchors.
-func (b baoClient) prepareKindPKI(ctx context.Context, token string) (map[string]string, error) {
+func (b baoClient) prepareKindPKI(ctx context.Context, token string, profile kindPKIProfile) (map[string]string, error) {
 	if err := b.mountKindPKI(ctx, token, kindPKIRootMount, kindPKIRootTTL); err != nil {
 		return nil, err
 	}
@@ -188,7 +255,7 @@ func (b baoClient) prepareKindPKI(ctx context.Context, token string) (map[string
 	anchors := map[string]string{"root.crt": rootPEM}
 	keys := map[[sha256.Size]byte]bool{sha256.Sum256(rootCA.RawSubjectPublicKeyInfo): true}
 	issuers := make(map[string]string)
-	for _, role := range kindPKIRoles {
+	for _, role := range profile.roles() {
 		mount := "pki-" + role.authority
 		if id := issuers[role.authority]; id != "" {
 			if err := b.configureKindPKILeaf(ctx, token, mount, role, id); err != nil {
@@ -225,7 +292,7 @@ func (b baoClient) prepareKindPKI(ctx context.Context, token string) (map[string
 	// The maintenance listener must never accept workload certificates.
 	// Prepare its trust anchor without issuing an operator identity or giving
 	// a system ServiceAccount an operator signing privilege.
-	const operatorMount = "pki-operator-client"
+	const operatorMount = "pki-" + kindOperatorAuthority
 	if err := b.mountKindPKI(ctx, token, operatorMount, kindPKICATTL); err != nil {
 		return nil, err
 	}
@@ -233,7 +300,7 @@ func (b baoClient) prepareKindPKI(ctx context.Context, token string) (map[string
 	if err != nil {
 		return nil, fmt.Errorf("OpenBao operator trust: %w", err)
 	}
-	anchors["operator-client.ca.crt"] = operator.Certificate
+	anchors[kindOperatorAuthority+".ca.crt"] = operator.Certificate
 
 	// A single-certificate Bundle in trust-manager v0.26.0 ends exactly
 	// at the PEM footer. Use those same bytes for JWT configuration, the

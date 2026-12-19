@@ -354,12 +354,15 @@ class TrustDistributionTest(unittest.TestCase):
 
         path = Path(__file__).resolve().parents[1] / "deploy/kind-mvp/prerequisites/helm/bao-certificates/files/inventory.yaml"
         inventory = yaml.safe_load(path.read_text())
-        expected = {"bao-certificates-trust": ("kaname-postgres.ca.crt", "kaname-postgres.ca.crt", {"prt-kaname"})}
+        base = yaml.safe_load(path.with_name("iori-base.yaml").read_text())
+        self.assertEqual(len(base), len(set(base)))
+        self.assertEqual(len(base), 36)
+        expected = {}
         for namespace, profile in inventory.items():
+            certificates = profile["certificates"]
+            roles = base if namespace == "prt-iori" else certificates
             authorities = {"openbao-server", *profile.get("peerTrust", ()),
-                           *(cert["authority"] for cert in profile["certificates"].values())}
-            if namespace == "prt-iori":
-                authorities.add("operator-client")
+                           *(certificates[role]["authority"] for role in roles)}
             if namespace in {"prt-iori", "prt-kyverno"}:
                 authorities.add("zot-server")
             keys = {"trust-openbao-root": "root.crt"}
@@ -368,9 +371,16 @@ class TrustDistributionTest(unittest.TestCase):
                 if authority.endswith("-postgres"):
                     keys["trust-" + authority + "-anchor"] = authority + ".anchor.crt"
             for name, source in keys.items():
-                _, _, consumers = expected.setdefault(name, (source, "ca.crt", {"prt-openbao"}))
+                target = "ca.crt"
+                if source == "kaname-postgres.ca.crt":
+                    name, target = "bao-certificates-trust", source
+                _, _, consumers = expected.setdefault(name, (source, target, {"prt-openbao"}))
                 consumers.add(namespace)
         self.assertEqual(PKI.openbao_bundle_plan(), expected)
+        self.assertEqual(len({source for source, _, _ in expected.values()}), len(expected))
+        self.assertEqual(expected["bao-certificates-trust"], (
+            "kaname-postgres.ca.crt", "kaname-postgres.ca.crt", {"prt-kaname", "prt-openbao"}))
+        self.assertNotIn("trust-kaname-postgres", expected)
 
     def test_matches_go_json_encoding(self):
         expected = b'{"a":"' + "é".encode() + br'\u2028\u2029","z":"\u003c\u0026\u003e\n"}'
@@ -384,7 +394,7 @@ class TrustDistributionTest(unittest.TestCase):
                                mock.call("bundles.trust.cert-manager.io"), mock.call("configmaps", "-A")])
         self.assertEqual(read.call_count, 3)
         self.assertIs(result, self.documents["configmap", PKI.TRUST_SOURCE, "-n", PKI.TRUST_NAMESPACE])
-        self.assertIn("34 Bundles", log.getvalue())
+        self.assertIn("28 Bundles and 80 exact ConfigMaps", log.getvalue())
 
     def test_rejects_noncanonical_catalogue_pem_with_matching_source_digest(self):
         public = self.documents["configmap", PKI.TRUST_SOURCE, "-n", PKI.TRUST_NAMESPACE]

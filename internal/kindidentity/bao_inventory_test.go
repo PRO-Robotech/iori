@@ -90,7 +90,7 @@ func TestBaoChartMatchesSigningRoles(t *testing.T) {
 			t.Errorf("unexpected Secret target for %s", role.name)
 		}
 	}
-	authorities := kindPKIAuthorities()
+	authorities := fullKindPKIProfile.authorities()
 	for ns, profile := range inventory {
 		if slices.Contains(profile.PeerTrust, "native-admission-client") {
 			t.Errorf("unexpected native admission client peer trust in %s", ns)

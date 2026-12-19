@@ -30,7 +30,7 @@ var (
 	errBaoAuditUnavailable = errors.New("Agent request failed")
 )
 
-func auditBaoFoundation(ctx context.Context, client, roleWriter *http.Client) error {
+func auditBaoFoundation(ctx context.Context, client, roleWriter *http.Client, profile kindPKIProfile) error {
 	ctx, cancel := context.WithTimeout(ctx, baoAuditTimeout)
 	defer cancel()
 
@@ -43,7 +43,7 @@ func auditBaoFoundation(ctx context.Context, client, roleWriter *http.Client) er
 	}
 	canCreate := roleWriter != nil && len(problems) == 0
 
-	for _, expected := range baoFoundationAuditRoles() {
+	for _, expected := range baoFoundationAuditRoles(profile) {
 		if ctx.Err() != nil {
 			return errors.Join(append(problems, ctx.Err())...)
 		}
@@ -76,7 +76,7 @@ type baoAuditRole struct {
 	createIfAbsent bool
 }
 
-func baoFoundationAuditRoles() []baoAuditRole {
+func baoFoundationAuditRoles(profile kindPKIProfile) []baoAuditRole {
 	var roles []baoAuditRole
 	for _, role := range foundationConsumerRoles() {
 		roles = append(roles, baoAuditRole{role: role, audience: role.Audience(), ttl: FoundationTokenTTLSeconds, createIfAbsent: true})
@@ -84,7 +84,7 @@ func baoFoundationAuditRoles() []baoAuditRole {
 	for _, role := range []FoundationRole{FoundationProxyReader().Role, foundationOAuthInitializer(), foundationKanameSigning(), authorizationControllerRole()} {
 		roles = append(roles, baoAuditRole{role: role, audience: role.Audience(), ttl: FoundationTokenTTLSeconds})
 	}
-	for _, issuer := range kindPKIRoles {
+	for _, issuer := range profile.roles() {
 		name := "bao-" + issuer.name
 		role := FoundationRole{Name: name, Namespace: issuer.namespace, ServiceAccount: name}
 		roles = append(roles, baoAuditRole{role: role, audience: "vault://" + role.Namespace + "/" + name, ttl: 60})

@@ -27,8 +27,17 @@ const (
 )
 
 func TestProjectedPlatformTrust(t *testing.T) {
-	_, originals := kindPKIFixture(t)
+	_, originals := kindPKIProfileFixture(t, unifiedKindPKIProfile)
 	receipt := trustManagerFixtureDigest(t, originals)
+	_, fullCatalogue := kindPKIFixture(t)
+	if _, err := projectedPlatformTrust(time.Now(), unifiedKindPKIProfile, func(key string) ([]byte, error) {
+		if key == "openbao-pki.sha256" {
+			return []byte(trustManagerFixtureDigest(t, fullCatalogue)), nil
+		}
+		return []byte(fullCatalogue[key]), nil
+	}); err == nil {
+		t.Fatal("accepted projections sealed under the full profile")
+	}
 	for _, tc := range []struct {
 		name   string
 		change func(map[string]string)
@@ -55,7 +64,7 @@ func TestProjectedPlatformTrust(t *testing.T) {
 				pin = trustManagerFixtureDigest(t, data)
 			}
 			data["openbao-pki.sha256"] = pin
-			got, err := projectedPlatformTrust(time.Now(), func(key string) ([]byte, error) {
+			got, err := projectedPlatformTrust(time.Now(), unifiedKindPKIProfile, func(key string) ([]byte, error) {
 				if data[key] == "" {
 					return nil, errors.New("private read error")
 				}

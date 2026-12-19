@@ -45,6 +45,12 @@ func TestOpenBaoNativeFoundation(t *testing.T) {
 	if err != nil || hex.EncodeToString(hash.Sum(nil)) != "3bc86bbae4adaa1c79bb84670a09d4add3a4a4533d8f7eae95e23127a64a6ff8" {
 		t.Fatal("OpenBao binary hash mismatch")
 	}
+	t.Run("iori-base", func(t *testing.T) { checkNativeFoundation(t, binary, unifiedKindPKIProfile) })
+	t.Run("full", func(t *testing.T) { checkNativeFoundation(t, binary, fullKindPKIProfile) })
+}
+
+func checkNativeFoundation(t *testing.T, binary string, profile kindPKIProfile) {
+	t.Helper()
 	ln, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -117,7 +123,7 @@ func TestOpenBaoNativeFoundation(t *testing.T) {
 	}()
 	_, anchors := kindPKIFixture(t)
 	kubernetesCA := anchors["root.crt"]
-	plan, err := foundationPlan(kubernetesCA)
+	plan, err := foundationPlan(kubernetesCA, profile)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -128,14 +134,14 @@ func TestOpenBaoNativeFoundation(t *testing.T) {
 	t.Run("Kaname private Agent", func(t *testing.T) {
 		checkOpenBaoKanameAgent(t, ctx, bao, init.Root)
 	})
-	anchors, err = bao.prepareKindPKI(ctx, init.Root)
+	anchors, err = bao.prepareKindPKI(ctx, init.Root, profile)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := validateKindAnchors(anchors, time.Now()); err != nil {
+	if err := validateKindAnchors(anchors, time.Now(), profile); err != nil {
 		t.Fatal(err)
 	}
-	if err := bao.provisionApplications(ctx, init.Root, anchors); err != nil {
+	if err := bao.provisionApplications(ctx, init.Root, anchors, profile); err != nil {
 		t.Fatal(err)
 	}
 	if err := bao.prepareKindManagedHTTPS(ctx, init.Root, kubernetesCA, anchors, "prt-envoy.svc.cluster.local"); err != nil {
@@ -152,7 +158,7 @@ func TestOpenBaoNativeFoundation(t *testing.T) {
 	t.Run("managed HTTPS issuer", func(t *testing.T) {
 		checkNativeManagedIssuer(t, ctx, bao, init.Root, root)
 	})
-	for _, role := range kindPKIRoles {
+	for _, role := range profile.roles() {
 		t.Run(role.name, func(t *testing.T) {
 			issuer, err := kindIntermediate(root, anchors[role.authority+".ca.crt"], role.authority, time.Now())
 			if err != nil {

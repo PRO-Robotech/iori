@@ -15,33 +15,13 @@ spec:
         key: {{ $key }}
   target:
     configMap:
-      key: ca.crt
+      key: {{ include "iori.trust.key" $key }}
     namespaceSelector:
       matchExpressions:
         - key: kubernetes.io/metadata.name
           operator: In
           values: {{ $namespaces | toJson }}
 {{- end }}
----
-{{/* The pinned Kaname dependency consumes this exact ConfigMap and key. */}}
-{{- $names = append $names "bao-certificates-trust" }}
-apiVersion: trust.cert-manager.io/v1alpha1
-kind: Bundle
-metadata:
-  name: bao-certificates-trust
-spec:
-  sources:
-    - configMap:
-        name: openbao-trust-source
-        key: kaname-postgres.ca.crt
-  target:
-    configMap:
-      key: kaname-postgres.ca.crt
-    namespaceSelector:
-      matchExpressions:
-        - key: kubernetes.io/metadata.name
-          operator: In
-          values: [prt-kaname]
 ---
 {{/* The vendor sets blockOwnerDeletion on Bundle-owned targets. Kubernetes
      checks update access on the precise owner's finalizers subresource. */}}

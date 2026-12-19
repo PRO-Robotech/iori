@@ -21,7 +21,7 @@ func ReconcileBaoFoundation(ctx context.Context) error {
 	defer auditor.CloseIdleConnections()
 	writer := newAuditAgentClient(baoRoleWriterSocket)
 	defer writer.CloseIdleConnections()
-	return auditBaoFoundation(ctx, auditor, writer)
+	return auditBaoFoundation(ctx, auditor, writer, unifiedKindPKIProfile)
 }
 
 func createBaoFoundationRole(ctx context.Context, writer *http.Client, role FoundationRole) error {

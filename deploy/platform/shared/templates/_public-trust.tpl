@@ -40,7 +40,7 @@ true
 {{- $owners := $m.ownerReferences | default list -}}
 {{- $owner := first $owners | default dict -}}
 {{- $data := $cm.data | default dict -}}
-{{- $pem := get $data "ca.crt" -}}
+{{- $pem := get $data (include "iori.trust.key" .key) -}}
 {{- if not (and (eq $m.name $name) (eq $m.namespace "prt-openbao") $m.uid $m.resourceVersion
                 (not $m.deletionTimestamp) (empty $cm.binaryData) (not $cm.immutable)
                 (eq (len $owners) 1) (eq $owner.kind "Bundle") (eq $owner.apiVersion "trust.cert-manager.io/v1alpha1")
@@ -74,7 +74,6 @@ true
 
 {{- define "iori.platform.pkiKeys" -}}
 {{- $inventory := .Files.Get "files/platform/inventory.yaml" | fromYaml -}}
-{{- $pkiKeys := list "root.crt" "operator-client.ca.crt" -}}
 {{- $certificateLocations := dict -}}
 {{- $usageSuffixes := dict "client auth" "-client" "server auth" "-server" "code signing" "-signer" "" "-signer" -}}
 {{- range $inventoryNamespace, $inventoryProfile := $inventory -}}
@@ -102,13 +101,9 @@ true
       {{- fail (printf "%s certificateName %q is also used by %s" $location $name (get $certificateLocations $name)) -}}
     {{- end -}}
     {{- $_ := set $certificateLocations $name $location -}}
-    {{- $pkiKeys = append $pkiKeys (printf "%s.ca.crt" $cert.authority) | uniq -}}
-    {{- if hasSuffix "-postgres" $cert.authority -}}
-      {{- $pkiKeys = append $pkiKeys (printf "%s.anchor.crt" $cert.authority) | uniq -}}
-    {{- end -}}
   {{- end -}}
 {{- end -}}
-{{- $pkiKeys | mustToJson -}}
+{{- keys (include "iori.trust.distribution" . | mustFromJson) | sortAlpha | mustToJson -}}
 {{- end -}}
 
 {{- define "iori.platform.pki" -}}

@@ -52,22 +52,22 @@ func authorizationControllerRules() []foundationACLRule {
 
 // The initial identities are closed over the four issuer roles. There is no
 // operator-supplied API path, policy document or credential in the inputs.
-func (b baoClient) provisionApplications(ctx context.Context, token string, anchors map[string]string) error {
-	if err := validateKindAnchors(anchors, time.Now()); err != nil {
+func (b baoClient) provisionApplications(ctx context.Context, token string, anchors map[string]string, profile kindPKIProfile) error {
+	if err := validateKindAnchors(anchors, time.Now(), profile); err != nil {
 		return err
 	}
 	jwt, err := platformJWTPlan(anchors["kaname-server.ca.crt"])
 	if err != nil {
 		return err
 	}
-	plan, err := projectionPlan(jwt, anchors["projection-client.ca.crt"])
+	plan, err := projectionPlan(jwt, anchors["projection-client.ca.crt"], profile)
 	if err != nil {
 		return err
 	}
 	return b.configure(ctx, plan, token)
 }
 
-func projectionPlan(jwt []baoRequest, ca string) ([]baoRequest, error) {
+func projectionPlan(jwt []baoRequest, ca string, profile kindPKIProfile) ([]baoRequest, error) {
 	if len(jwt) != 5 || ca == "" {
 		return nil, errors.New("incomplete OpenBao login profile")
 	}
@@ -89,13 +89,15 @@ func projectionPlan(jwt []baoRequest, ca string) ([]baoRequest, error) {
 	kv := map[string]any{"type": "kv", "options": map[string]string{"version": "2"}}
 	write("sys/mounts/iori-kv", kv)
 	writes = append(writes, jwt...)
-	write("sys/mounts/iori-d5-kv", kv)
-	for _, mount := range []string{"iori-d5-cert", projectionAuth} {
-		write("sys/auth/"+mount, map[string]any{
-			"type": "cert", "local": false,
-			"config": map[string]any{"case_sensitive_alias": true, "token_type": "service", "default_lease_ttl": "30s", "max_lease_ttl": "30s"},
-		})
+	certAuth := map[string]any{
+		"type": "cert", "local": false,
+		"config": map[string]any{"case_sensitive_alias": true, "token_type": "service", "default_lease_ttl": "30s", "max_lease_ttl": "30s"},
 	}
+	if profile == fullKindPKIProfile {
+		write("sys/mounts/iori-d5-kv", kv)
+		write("sys/auth/iori-d5-cert", certAuth)
+	}
+	write("sys/auth/"+projectionAuth, certAuth)
 	for _, binding := range projectionAccessors {
 		name := binding.name()
 		purpose := binding.purpose

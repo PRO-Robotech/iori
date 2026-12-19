@@ -183,15 +183,6 @@ func foundationOAuthRules(initialize bool) []foundationACLRule {
 	return rules
 }
 
-// FoundationIssuerRoleNames returns the technical roles installed by the Issuer configuration.
-func FoundationIssuerRoleNames() []string {
-	names := make([]string, 0, len(kindPKIRoles))
-	for _, role := range kindPKIRoles {
-		names = append(names, "bao-"+role.name)
-	}
-	return names
-}
-
 type foundationRoleConfig struct {
 	Names                []string `json:"bound_service_account_names"`
 	Namespaces           []string `json:"bound_service_account_namespaces"`
@@ -220,7 +211,7 @@ type foundationACLRule struct {
 	capabilities string
 }
 
-func foundationPlan(kubernetesCA string) ([]baoRequest, error) {
+func foundationPlan(kubernetesCA string, profile kindPKIProfile) ([]baoRequest, error) {
 	if _, err := openBaoCARoots([]byte(kubernetesCA), time.Now()); err != nil {
 		return nil, fmt.Errorf("invalid Kubernetes trust for OpenBao: %w", err)
 	}
@@ -290,8 +281,8 @@ func foundationPlan(kubernetesCA string) ([]baoRequest, error) {
 	writes = append(writes, foundationRoleWrites(signing, private)...)
 	auditRules = append(auditRules, foundationACLRule{path: signing.Path()})
 	auditRules = append(auditRules, foundationACLRule{path: authorizationControllerRole().Path()})
-	for _, name := range FoundationIssuerRoleNames() {
-		auditRules = append(auditRules, foundationACLRule{path: FoundationKubernetesRolePrefix + name})
+	for _, role := range profile.roles() {
+		auditRules = append(auditRules, foundationACLRule{path: FoundationKubernetesRolePrefix + "bao-" + role.name})
 	}
 	writer := foundationRoleWriter()
 	writerPolicy, err := foundationRoleWriterPolicy(writer)
@@ -301,23 +292,25 @@ func foundationPlan(kubernetesCA string) ([]baoRequest, error) {
 	writes = append(writes, writerPolicy, foundationAuthRoleWrite(writer))
 	writes = append(writes, foundationRoleWrites(FoundationAuditor(), auditRules)...)
 
-	for _, d5 := range []struct {
-		role       FoundationRole
-		keys       []platformsecrets.Key
-		initialize bool
-	}{
-		{FoundationRole{"iori-d5-lease-key-initializer", "prt-iori", "iori-d5-lease-key-initializer"},
-			[]platformsecrets.Key{platformsecrets.IoriD5LeaseSeed, platformsecrets.IoriD5LeasePublic}, true},
-		{FoundationRole{"iori-d5-lease-signer", "prt-iori", "iori-openbao-binding-lease"},
-			[]platformsecrets.Key{platformsecrets.IoriD5LeaseSeed}, false},
-		{FoundationRole{"iori-d5-lease-public-reader", "prt-iori", "iori-database-reference-owner"},
-			[]platformsecrets.Key{platformsecrets.IoriD5LeasePublic}, false},
-	} {
-		rules, err := foundationSecretRules(d5.role, d5.keys, d5.initialize)
-		if err != nil {
-			return nil, err
+	if profile == fullKindPKIProfile {
+		for _, d5 := range []struct {
+			role       FoundationRole
+			keys       []platformsecrets.Key
+			initialize bool
+		}{
+			{FoundationRole{"iori-d5-lease-key-initializer", "prt-iori", "iori-d5-lease-key-initializer"},
+				[]platformsecrets.Key{platformsecrets.IoriD5LeaseSeed, platformsecrets.IoriD5LeasePublic}, true},
+			{FoundationRole{"iori-d5-lease-signer", "prt-iori", "iori-openbao-binding-lease"},
+				[]platformsecrets.Key{platformsecrets.IoriD5LeaseSeed}, false},
+			{FoundationRole{"iori-d5-lease-public-reader", "prt-iori", "iori-database-reference-owner"},
+				[]platformsecrets.Key{platformsecrets.IoriD5LeasePublic}, false},
+		} {
+			rules, err := foundationSecretRules(d5.role, d5.keys, d5.initialize)
+			if err != nil {
+				return nil, err
+			}
+			writes = append(writes, foundationRoleWrites(d5.role, rules)...)
 		}
-		writes = append(writes, foundationRoleWrites(d5.role, rules)...)
 	}
 
 	plan := make([]baoRequest, 0, len(writes))

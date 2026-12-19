@@ -62,9 +62,9 @@ NAMESPACE_AUTHORITIES = {
     "prt-envoy": "envoy-control public-gateway",
     "prt-iori": (
         "application-publisher-client application-publisher-server backend-servers candidate-client "
-        "controller-client d5-binding-client d5-lease-client d5-reference-client iori-postgres iori-signing "
+        "controller-client iori-postgres iori-signing "
         "kaname-internal kaname-login-edge kaname-server native-admission-server operator-client "
-        "owner-control-client plan-owner-client projection-client proxy-client public-gateway zot-server"
+        "projection-client proxy-client public-gateway zot-server"
     ),
     "prt-kaname": "kaname-bootstrap-signer kaname-internal kaname-login-edge kaname-postgres kaname-server",
     "prt-openbao": "backend-servers kaname-server",
@@ -152,13 +152,14 @@ def openbao_bundle_plan():
     plan = {
         "trust-openbao-root": ("root.crt", "ca.crt", set(NAMESPACE_AUTHORITIES)),
         "trust-openbao-server": ("openbao-server.ca.crt", "ca.crt", set(NAMESPACE_AUTHORITIES)),
-        # Compatibility volume used by the archived Kaname chart.
-        "bao-certificates-trust": ("kaname-postgres.ca.crt", "kaname-postgres.ca.crt", {"prt-kaname"}),
     }
     for namespace, authorities in NAMESPACE_AUTHORITIES.items():
         for authority in authorities.split():
-            _, _, destinations = plan.setdefault(
-                "trust-" + authority, (authority + ".ca.crt", "ca.crt", {"prt-openbao"}))
+            source = authority + ".ca.crt"
+            # The pinned Kaname dependency mounts this specific ConfigMap and filename.
+            name, key = ("bao-certificates-trust", source) if authority == "kaname-postgres" else (
+                "trust-" + authority, "ca.crt")
+            _, _, destinations = plan.setdefault(name, (source, key, {"prt-openbao"}))
             destinations.add(namespace)
             if authority.endswith("-postgres"):
                 _, _, anchors = plan.setdefault(

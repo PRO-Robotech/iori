@@ -34,17 +34,41 @@ type kindPKITestStep struct {
 }
 
 func TestPrepareKindPKI(t *testing.T) {
-	steps, want := kindPKIFixture(t)
-	bao, calls := serveKindPKIFixture(t, steps)
-	anchors, err := bao.prepareKindPKI(t.Context(), kindPKITestToken)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !reflect.DeepEqual(anchors, want) {
-		t.Fatalf("unexpected public trust anchors: got %d, want %d", len(anchors), len(want))
-	}
-	if got := calls.Load(); got != int32(len(steps)) {
-		t.Fatalf("OpenBao requests = %d, want %d", got, len(steps))
+	for _, tc := range []struct {
+		name         string
+		profile      kindPKIProfile
+		catalogueLen int
+		issuerCount  int
+	}{
+		{"iori-base", unifiedKindPKIProfile, 28, 25},
+		{"full", fullKindPKIProfile, 33, 30},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			steps, want := kindPKIProfileFixture(t, tc.profile)
+			bao, calls := serveKindPKIFixture(t, steps)
+			anchors, err := bao.prepareKindPKI(t.Context(), kindPKITestToken, tc.profile)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(anchors, want) || len(anchors) != tc.catalogueLen {
+				t.Fatalf("unexpected public trust catalogue: got %d entries, want %d", len(anchors), tc.catalogueLen)
+			}
+			issuers := 0
+			for key, value := range anchors {
+				if strings.HasSuffix(key, ".ca.crt") {
+					issuers++
+				}
+				if strings.HasSuffix(value, "\n") {
+					t.Fatalf("public trust entry %s contains a trailing line break", key)
+				}
+			}
+			if issuers != tc.issuerCount {
+				t.Fatalf("OpenBao issuers = %d, want %d", issuers, tc.issuerCount)
+			}
+			if got := calls.Load(); got != int32(len(steps)) {
+				t.Fatalf("OpenBao requests = %d, want %d", got, len(steps))
+			}
+		})
 	}
 }
 
@@ -115,7 +139,7 @@ func TestPrepareKindPKIStopsOnInvalidCA(t *testing.T) {
 			steps, _ := kindPKIFixture(t)
 			tt.edit(steps)
 			bao, calls := serveKindPKIFixture(t, steps[:tt.step+1])
-			anchors, err := bao.prepareKindPKI(t.Context(), kindPKITestToken)
+			anchors, err := bao.prepareKindPKI(t.Context(), kindPKITestToken, unifiedKindPKIProfile)
 			if anchors != nil || err == nil || !strings.Contains(err.Error(), tt.want) {
 				t.Fatal("invalid PKI did not fail closed at the expected step")
 			}
@@ -199,7 +223,32 @@ func serveKindPKIFixture(t *testing.T, steps []kindPKITestStep) (baoClient, *ato
 	return baoClient{origin: server.URL, http: server.Client()}, &calls
 }
 
+// These leaf roles exist only in the full chart inventory.
+var kindFullOnlyTestRoles = []string{
+	"controller-owner-control",
+	"controller-plan-owner",
+	"d5-lease-client",
+	"d5-lease-server",
+	"d5-manager-wal",
+	"d5-mount-read",
+	"d5-reference-api-client",
+	"d5-reference-kaname",
+	"d5-reference-server",
+	"d5-reference-wal",
+	"d5-signer-wal",
+	"iori-postgres-db-order-installer",
+	"iori-postgres-db-order-lease",
+	"iori-postgres-db-order-lease-manager",
+	"iori-postgres-db-order-reader",
+	"iori-postgres-vault-projection-proof",
+}
+
 func kindPKIFixture(t *testing.T) ([]kindPKITestStep, map[string]string) {
+	t.Helper()
+	return kindPKIProfileFixture(t, fullKindPKIProfile)
+}
+
+func kindPKIProfileFixture(t *testing.T, pkiProfile kindPKIProfile) ([]kindPKITestStep, map[string]string) {
 	t.Helper()
 	now := time.Now().UTC()
 	rootKey := kindPKITestKey(t)
@@ -302,6 +351,9 @@ func kindPKIFixture(t *testing.T) ([]kindPKITestStep, map[string]string) {
 		{"iori-acl-controller-to-proxy-client", "prt-iori", "proxy-client", "", []string{}, []string{"spiffe://iori-kind.local/ns/prt-iori/sa/iori-acl-controller-to-proxy"}},
 		{"", "", "operator-client", "", nil, nil},
 	} {
+		if pkiProfile == baseKindPKIProfile && slices.Contains(kindFullOnlyTestRoles, profile.name) {
+			continue
+		}
 		path := "pki-" + profile.authority
 		issuerName := "bao-" + profile.name
 		signerID := issuerIDs[profile.authority]

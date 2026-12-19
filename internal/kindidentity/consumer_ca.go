@@ -35,7 +35,7 @@ func ReconcileConsumerCAs(ctx context.Context, origin string) error {
 	defer api.client.CloseIdleConnections()
 
 	now := time.Now()
-	anchors, err := projectedPlatformTrust(now, func(name string) ([]byte, error) {
+	anchors, err := projectedPlatformTrust(now, unifiedKindPKIProfile, func(name string) ([]byte, error) {
 		return readProjected(filepath.Join(consumerCATrustDir, name))
 	})
 	if err != nil {
@@ -53,9 +53,9 @@ func ReconcileConsumerCAs(ctx context.Context, origin string) error {
 // Check all projections against the receipt from the original OpenBao
 // bootstrap before reporting readiness or publishing any consumer Secret.
 // A partial refresh, even with valid individual certificates, fails this pass.
-func projectedPlatformTrust(now time.Time, read func(string) ([]byte, error)) (map[string]string, error) {
+func projectedPlatformTrust(now time.Time, profile kindPKIProfile, read func(string) ([]byte, error)) (map[string]string, error) {
 	keys := []string{"root.crt"}
-	for _, authority := range kindPKIAuthorities() {
+	for _, authority := range profile.authorities() {
 		keys = append(keys, authority+".ca.crt")
 		if isDatabaseIssuer(authority) {
 			keys = append(keys, authority+".anchor.crt")
@@ -77,7 +77,7 @@ func projectedPlatformTrust(now time.Time, read func(string) ([]byte, error)) (m
 	if err != nil || string(expected) != digest(encoded) {
 		return nil, errors.New("trust-manager projections differ from the sealed OpenBao PKI")
 	}
-	if err := validateKindAnchors(anchors, now); err != nil {
+	if err := validateKindAnchors(anchors, now, profile); err != nil {
 		return nil, err
 	}
 	return anchors, nil

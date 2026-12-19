@@ -23,18 +23,46 @@ import (
 func TestBaoIssuerInventoryPinnedByPurpose(t *testing.T) {
 	_, anchors := kindPKIFixture(t)
 	now := time.Now()
-	if err := validateKindAnchors(anchors, now.Add(2*time.Hour)); err != nil {
+	if err := validateKindAnchors(anchors, now.Add(2*time.Hour), fullKindPKIProfile); err != nil {
 		t.Fatal(err)
 	}
-	if validateKindAnchors(anchors, now.Add(kindPKICATTL)) == nil {
+	if validateKindAnchors(anchors, now.Add(kindPKICATTL), fullKindPKIProfile) == nil {
 		t.Fatal("accepted expired issuer")
 	}
 	for _, key := range []string{"root.crt", "kaname-internal.ca.crt", "kaname-login-edge.ca.crt", "native-admission-server.ca.crt", "image-signing.ca.crt", "application-publisher-server.ca.crt", "application-publisher-client.ca.crt", "iori-postgres.anchor.crt", "kaname-postgres.anchor.crt", "other.pem"} {
 		bad := maps.Clone(anchors)
 		bad[key] = anchors["backend-servers.ca.crt"]
-		if validateKindAnchors(bad, now) == nil {
+		if validateKindAnchors(bad, now, fullKindPKIProfile) == nil {
 			t.Fatalf("accepted wrong CA %q", key)
 		}
+	}
+}
+
+func TestBaoAnchorCatalogueRequiresItsExactProfile(t *testing.T) {
+	_, base := kindPKIProfileFixture(t, unifiedKindPKIProfile)
+	_, full := kindPKIFixture(t)
+	now := time.Now()
+	if err := validateKindAnchors(base, now, unifiedKindPKIProfile); err != nil {
+		t.Fatal(err)
+	}
+	if validateKindAnchors(full, now, unifiedKindPKIProfile) == nil || validateKindAnchors(base, now, fullKindPKIProfile) == nil {
+		t.Fatal("accepted a public catalogue from a different certificate profile")
+	}
+	// Recomputed digests cannot legitimize a certificate with a different
+	// role, an additional issuer, or an alternate PEM representation.
+	for _, tc := range []struct{ name, key, value string }{
+		{"extra issuer", "d5-binding-client.ca.crt", full["d5-binding-client.ca.crt"]},
+		{"issuer swap", "kaname-login-edge.ca.crt", base["kaname-internal.ca.crt"]},
+		{"anchor swap", "iori-postgres.anchor.crt", base["kaname-postgres.anchor.crt"]},
+		{"trailing line break", "kaname-server.ca.crt", base["kaname-server.ca.crt"] + "\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			altered := maps.Clone(base)
+			altered[tc.key] = tc.value
+			if validateKindAnchors(altered, now, unifiedKindPKIProfile) == nil {
+				t.Fatalf("accepted an invalid public trust entry %s", tc.key)
+			}
+		})
 	}
 }
 

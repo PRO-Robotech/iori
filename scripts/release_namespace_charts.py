@@ -139,6 +139,7 @@ def members(source, item):
     if item.domain not in ("cert-manager", "trust-manager"):
         add("templates/platform/_trust-manager.tpl", source / PLATFORM / "shared/templates/_trust-manager.tpl")
         add("files/platform/inventory.yaml", source / VENDOR / "bao-certificates/files/inventory.yaml")
+        add("files/platform/iori-base.yaml", source / VENDOR / "bao-certificates/files/iori-base.yaml")
     if item.domain not in ("cert-manager", "trust-manager", "openbao"):
         common = source / PLATFORM / "shared/templates"
         templates = ["_public-trust.tpl", "certificates.yaml"]
@@ -150,7 +151,6 @@ def members(source, item):
             templates.append("initialize-keys.yaml")
         for name in templates:
             add("templates/platform/" + name, common / name)
-        add("files/platform/iori-base.yaml", source / VENDOR / "bao-certificates/files/iori-base.yaml")
 
     if item.domain == "kaname":
         for name in ("iori.iam.yaml", "iori-installation.iam.yaml", "iori-controller.iam.yaml"):

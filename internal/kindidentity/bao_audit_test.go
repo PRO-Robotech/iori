@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/http"
 	"path/filepath"
@@ -26,12 +27,16 @@ const (
 func auditBaoTestSocket(ctx context.Context, socket string) error {
 	client := newAuditAgentClient(socket)
 	defer client.CloseIdleConnections()
-	return auditBaoFoundation(ctx, client, nil)
+	return auditBaoFoundation(ctx, client, nil, unifiedKindPKIProfile)
 }
 
 func TestBaoFoundationAuditReadsOnlyApprovedConfiguration(t *testing.T) {
 	for _, name := range []string{"HTTP_PROXY", "BAO_ADDR", "BAO_AGENT_ADDR", "VAULT_ADDR", "BAO_TOKEN", "VAULT_TOKEN"} {
 		t.Setenv(name, "http://unexpected.invalid")
+	}
+	want := maps.Clone(baoAuditTestRoles)
+	for _, name := range kindFullOnlyTestRoles {
+		delete(want, "bao-"+name)
 	}
 	var mu sync.Mutex
 	seen := make(map[string]int)
@@ -53,7 +58,7 @@ func TestBaoFoundationAuditReadsOnlyApprovedConfiguration(t *testing.T) {
 			fmt.Fprint(w, `{"data":{"cas_required":true,"max_versions":0,"metadata_cas_required":false,"delete_version_after":"0s"}}`)
 			return
 		}
-		role, ok := baoAuditTestRoles[strings.TrimPrefix(r.URL.Path, baoAuditTestRolePrefix)]
+		role, ok := want[strings.TrimPrefix(r.URL.Path, baoAuditTestRolePrefix)]
 		if !ok || !strings.HasPrefix(r.URL.Path, baoAuditTestRolePrefix) {
 			w.WriteHeader(http.StatusForbidden)
 			return
@@ -65,10 +70,10 @@ func TestBaoFoundationAuditReadsOnlyApprovedConfiguration(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if len(seen) != len(baoAuditTestRoles)+1 || seen[baoAuditTestKVPath] != 1 {
+	if len(seen) != len(want)+1 || seen[baoAuditTestKVPath] != 1 {
 		t.Fatalf("unexpected audited paths %v", seen)
 	}
-	for name := range baoAuditTestRoles {
+	for name := range want {
 		if seen[baoAuditTestRolePrefix+name] != 1 {
 			t.Errorf("expected one read of role %s", name)
 		}

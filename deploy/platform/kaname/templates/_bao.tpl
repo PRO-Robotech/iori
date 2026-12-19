@@ -105,5 +105,5 @@ projected:
     - configMap:
         name: {{ include "iori.trust.name" .caKey }}
         items:
-          - {key: ca.crt, path: ca.crt}
+          - {key: {{ include "iori.trust.key" .caKey }}, path: ca.crt}
 {{- end -}}

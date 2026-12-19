@@ -81,7 +81,7 @@ func OpenBaoPostStart(ctx context.Context) error {
 		if err != nil {
 			return nil, errors.New("missing Kubernetes trust for OpenBao")
 		}
-		plan, err := foundationPlan(string(kubernetesCA))
+		plan, err := foundationPlan(string(kubernetesCA), unifiedKindPKIProfile)
 		if err != nil {
 			return nil, err
 		}
@@ -93,17 +93,17 @@ func OpenBaoPostStart(ctx context.Context) error {
 			if err := bao.configure(ctx, plan, token); err != nil {
 				return err
 			}
-			anchors, err := bao.prepareKindPKI(ctx, token)
+			anchors, err := bao.prepareKindPKI(ctx, token, unifiedKindPKIProfile)
 			if err != nil {
 				return err
 			}
-			if err := bao.provisionApplications(ctx, token, anchors); err != nil {
+			if err := bao.provisionApplications(ctx, token, anchors, unifiedKindPKIProfile); err != nil {
 				return err
 			}
 			if err := bao.prepareKindManagedHTTPS(ctx, token, string(kubernetesCA), anchors, managedHTTPSZone); err != nil {
 				return err
 			}
-			return api.publishTrustManagerPKI(ctx, anchors)
+			return api.publishTrustManagerPKI(ctx, anchors, unifiedKindPKIProfile)
 		}, nil
 	}); err != nil {
 		return err
@@ -112,7 +112,7 @@ func OpenBaoPostStart(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	return api.publishPlatformLogin(ctx, pki)
+	return api.publishPlatformLogin(ctx, pki, unifiedKindPKIProfile)
 }
 
 // Never return the HTTP payload or transport diagnostics. The init and

@@ -13,7 +13,7 @@ import (
 )
 
 func TestProjectionPlanPreparesD5DatabaseMounts(t *testing.T) {
-	plan := nativeApplicationTestPlan(t)
+	plan := nativeApplicationTestPlan(t, fullKindPKIProfile)
 	want := []struct {
 		path string
 		data map[string]any
@@ -32,6 +32,17 @@ func TestProjectionPlanPreparesD5DatabaseMounts(t *testing.T) {
 		var data map[string]any
 		if request.Path != expected.path || json.Unmarshal(request.Data, &data) != nil || !reflect.DeepEqual(data, expected.data) {
 			t.Fatalf("unexpected D5 bootstrap request at %s", expected.path)
+		}
+	}
+	base := nativeApplicationTestPlan(t, unifiedKindPKIProfile)
+	if len(base) != len(plan)-len(want) || base[start].Path != "sys/auth/iori-projection-cert" {
+		t.Fatal("base must keep projection cert auth while omitting the D5 database mounts")
+	}
+	for _, request := range base {
+		for _, retired := range want {
+			if request.Path == retired.path {
+				t.Fatalf("base unexpectedly includes %s", retired.path)
+			}
 		}
 	}
 }
@@ -63,7 +74,7 @@ func TestProjectionPlanGrantsOnlyClosedProjectionACLs(t *testing.T) {
 		"reconcile-profile":  profile,
 	}
 	got := make(map[string]map[string]any)
-	for _, request := range nativeApplicationTestPlan(t) {
+	for _, request := range nativeApplicationTestPlan(t, unifiedKindPKIProfile) {
 		role, projection := strings.CutPrefix(request.Path, "sys/policies/acl/iori-projection-")
 		if !projection {
 			continue
@@ -81,14 +92,14 @@ func TestProjectionPlanGrantsOnlyClosedProjectionACLs(t *testing.T) {
 	}
 }
 
-func nativeApplicationTestPlan(t *testing.T) []baoRequest {
+func nativeApplicationTestPlan(t *testing.T, profile kindPKIProfile) []baoRequest {
 	t.Helper()
 	ca := platformLoginTestCA(t)
 	jwt, err := platformJWTPlan(ca)
 	if err != nil {
 		t.Fatal(err)
 	}
-	plan, err := projectionPlan(jwt, ca)
+	plan, err := projectionPlan(jwt, ca, profile)
 	if err != nil {
 		t.Fatal(err)
 	}

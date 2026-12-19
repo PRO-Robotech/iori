@@ -11,8 +11,8 @@ const platformLoginMap = "openbao-iori-jwt-bootstrap"
 
 // OpenBao is installed before Kaname. Its sealed PKI is the trust source
 // available to both the initial JWT mount configuration and every replay.
-func (api *kubernetesAPI) publishPlatformLogin(ctx context.Context, pki publishedConfigMap) error {
-	if err := validateTrustManagerPKI(pki); err != nil {
+func (api *kubernetesAPI) publishPlatformLogin(ctx context.Context, pki publishedConfigMap, pkiProfile kindPKIProfile) error {
+	if err := validateTrustManagerPKI(pki, pkiProfile); err != nil {
 		return err
 	}
 	ca := pki.Data["kaname-server.ca.crt"]

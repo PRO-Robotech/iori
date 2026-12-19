@@ -46,9 +46,10 @@ class OpenBaoBootstrapTest(unittest.TestCase):
         if sha256(ARCHIVE.read_bytes()).hexdigest() != ARCHIVE_DIGEST:
             raise AssertionError("vendor dependency archive differs from the pinned input")
         shutil.copyfile(ARCHIVE, charts / ARCHIVE.name)
-        inventory = cls.chart / "files/platform/inventory.yaml"
-        inventory.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(ARCHIVE.parent / "bao-certificates/files/inventory.yaml", inventory)
+        platform = cls.chart / "files/platform"
+        platform.mkdir(parents=True, exist_ok=True)
+        for file in ("inventory.yaml", "iori-base.yaml"):
+            shutil.copyfile(ARCHIVE.parent / "bao-certificates/files" / file, platform / file)
         shutil.copyfile(DEPLOY / "platform/shared/templates/_trust-manager.tpl", cls.chart / "templates/_trust-manager.tpl")
 
     def setUp(self):

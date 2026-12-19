@@ -17,11 +17,11 @@ import (
 )
 
 func TestOpenBaoFoundationPlan(t *testing.T) {
-	if _, err := foundationPlan(""); err == nil {
+	if _, err := foundationPlan("", fullKindPKIProfile); err == nil {
 		t.Fatal("missing Kubernetes CA accepted")
 	}
 	_, anchors := kindPKIFixture(t)
-	plan, err := foundationPlan(anchors["root.crt"])
+	plan, err := foundationPlan(anchors["root.crt"], fullKindPKIProfile)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -196,6 +196,47 @@ func TestOpenBaoFoundationPlan(t *testing.T) {
 		"auth/k8s-kind/role/bao-iori-acl-controller-to-api-client":        `"read"`,
 		"auth/k8s-kind/role/bao-iori-acl-controller-to-proxy-client":      `"read"`,
 	})
+}
+
+func TestIoriBaseFoundationOmitsDeferredGrants(t *testing.T) {
+	_, anchors := kindPKIProfileFixture(t, unifiedKindPKIProfile)
+	base, err := foundationPlan(anchors["root.crt"], unifiedKindPKIProfile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	full, err := foundationPlan(anchors["root.crt"], fullKindPKIProfile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const auditor = "sys/policies/acl/openbao-platform-controller"
+	if len(base) != 20 || len(full) != len(base)+6 {
+		t.Fatalf("unexpected foundation request counts for base and full: %d and %d", len(base), len(full))
+	}
+	for i, request := range base {
+		expected := full[i]
+		if request.Path != auditor {
+			if !reflect.DeepEqual(request, expected) {
+				t.Errorf("base modified or added an unexpected foundation request for %s", request.Path)
+			}
+			continue
+		}
+		var policy map[string]string
+		if err := json.Unmarshal(expected.Data, &policy); err != nil {
+			t.Fatal(err)
+		}
+		for _, role := range kindFullOnlyTestRoles {
+			line := fmt.Sprintf("path %q { capabilities = [\"read\"] }\n", "auth/k8s-kind/role/bao-"+role)
+			if !strings.Contains(policy["policy"], line) {
+				t.Fatalf("full auditor cannot read role %s", role)
+			}
+			policy["policy"] = strings.Replace(policy["policy"], line, "", 1)
+		}
+		payload, err := json.Marshal(policy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkFoundationRequest(t, request, auditor, string(payload))
+	}
 }
 
 func checkFoundationRequest(t *testing.T, request baoRequest, path, payload string) {

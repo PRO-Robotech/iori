@@ -35,6 +35,10 @@ TRUST_MANAGER_IMAGE = (f"{REGISTRY}/iori/upstream/quay.io/jetstack/trust-manager
 TRUST_MANAGER_SUBJECT = {"kind": "ServiceAccount", "name": "trust-manager", "namespace": TRUST_MANAGER_NAMESPACE}
 PUBLIC_CNPG_OWNERS = {"iori": "iori_migrate", "kaname": "kaname_migrator"}
 CERTIFICATE_VERIFY_RELEASES = {"iori", "kaname", "oci-publish"}
+KANAME_POSTGRES_CA = "kaname-postgres.ca.crt"
+INACTIVE_CA_KEYS = {authority + ".ca.crt" for authority in (
+    "d5-binding-client", "d5-lease-client", "d5-reference-client", "owner-control-client", "plan-owner-client",
+)}
 
 
 def pem(authority):
@@ -89,7 +93,8 @@ def trust_bundle_plan(inventory):
             issuers.add("zot-server")
         inputs = {"trust-openbao-root": "root.crt"}
         for issuer in issuers:
-            inputs["trust-" + issuer] = issuer + ".ca.crt"
+            name = "bao-certificates-trust" if issuer == "kaname-postgres" else "trust-" + issuer
+            inputs[name] = issuer + ".ca.crt"
             if issuer.endswith("-postgres"):
                 inputs["trust-" + issuer + "-anchor"] = issuer + ".anchor.crt"
         for name, key in inputs.items():
@@ -97,15 +102,25 @@ def trust_bundle_plan(inventory):
             if source != key:
                 raise AssertionError(f"multiple CA sources for {name}")
             consumers.update((namespace, "prt-openbao"))
-    anchors["bao-certificates-trust"] = ("kaname-postgres.ca.crt", {"prt-kaname"})
     return {name: (key, sorted(consumers)) for name, (key, consumers) in anchors.items()}
+
+
+def install_pki(documents, inventory):
+    keys = {key for key, _ in trust_bundle_plan(inventory).values()}
+    return trust.install(documents, fixture.UID, {key: trust.pem(key) for key in keys})
 
 
 class NamespaceChartTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         fixture.ProxyRenderTests.setUpClass.__func__(cls)
-        cls.inventory = yaml.safe_load((VENDOR / "bao-certificates/files/inventory.yaml").read_text())
+        platform = VENDOR / "bao-certificates/files"
+        cls.full_inventory = yaml.safe_load((platform / "inventory.yaml").read_text())
+        iori_roles = yaml.safe_load((platform / "iori-base.yaml").read_text())
+        profile = cls.full_inventory["prt-iori"]
+        cls.inventory = {**cls.full_inventory, "prt-iori": {
+            **profile, "certificates": {role: profile["certificates"][role] for role in iori_roles},
+        }}
 
     def setUp(self):
         self.server.requests = []
@@ -141,10 +156,7 @@ class NamespaceChartTests(unittest.TestCase):
             else:
                 existing["versions"].append(api)
             docs[path] = fixture.discovery(group, resources)
-        issuers = {c["authority"] for p in self.inventory.values() for c in p["certificates"].values()}
-        keys = {"root.crt", "operator-client.ca.crt"} | {s + ".ca.crt" for s in issuers}
-        keys |= {s + ".anchor.crt" for s in issuers if s.endswith("-postgres")}
-        self.pki = trust.install(docs, fixture.UID, {key: trust.pem(key) for key in keys})
+        self.pki = install_pki(docs, self.inventory)
         docs["/api/v1/namespaces/default/services/kubernetes"] = service(
             "default", "kubernetes", "10.96.0.1", 443, "https", 6443)
         group = {"groupVersion": "discovery.k8s.io/v1", "version": "v1"}
@@ -217,7 +229,11 @@ class NamespaceChartTests(unittest.TestCase):
                    *(f"iori-api-oauth-{purpose}" for purpose in ("primary", "registration", "vault"))}
         self.assertFalse({name for kind, name in resources if kind == "Job"} & removed)
         if domain not in ("cert-manager", "trust-manager"):
-            self.assert_trust_target_writer(resources, item.namespace)
+            full = domain == "iori" and (values or {}).get("certificateProfile") == "full"
+            inventory = self.full_inventory if full else self.inventory
+            self.assert_trust_target_writer(resources, item.namespace, inventory)
+            if domain in CERTIFICATE_VERIFY_RELEASES:
+                self.assert_verifier_ca_projections(resources[verify], item.namespace, inventory)
         jobs = {(name, doc["spec"].get("completions", 1)) for (kind, name), doc in resources.items()
                 if kind == "Job" and "helm.sh/hook" not in doc["metadata"].get("annotations", {})}
         expected_jobs = {(name, count) for ns, name, owner_ns, owner, count in acceptance.INSTALL_JOBS
@@ -225,9 +241,21 @@ class NamespaceChartTests(unittest.TestCase):
         self.assertEqual(jobs, expected_jobs, domain)
         return resources
 
-    def assert_trust_target_writer(self, resources, namespace):
+    def assert_verifier_ca_projections(self, job, namespace, inventory):
+        targets = {key: name for name, (key, consumers) in trust_bundle_plan(inventory).items()
+                   if namespace in consumers}
+        expected = [{"name": targets["root.crt"], "items": [{"key": "ca.crt", "path": "root.crt"}]}]
+        for role, cert in sorted(inventory[namespace]["certificates"].items()):
+            source = cert["authority"] + ".ca.crt"
+            key = source if source == KANAME_POSTGRES_CA else "ca.crt"
+            expected.append({"name": targets[source], "items": [{"key": key, "path": role + ".issuer.crt"}]})
+        volumes = job["spec"]["template"]["spec"]["volumes"]
+        projections = next(v for v in volumes if v["name"] == "certificates")["projected"]["sources"]
+        self.assertEqual([p["configMap"] for p in projections if "configMap" in p], expected)
+
+    def assert_trust_target_writer(self, resources, namespace, inventory):
         name = "trust-manager-targets"
-        targets = sorted(bundle for bundle, (_, consumers) in trust_bundle_plan(self.inventory).items()
+        targets = sorted(bundle for bundle, (_, consumers) in trust_bundle_plan(inventory).items()
                          if namespace in consumers)
         self.assertTrue(targets)
         self.assertEqual(resources["Role", name]["rules"], [{
@@ -281,6 +309,7 @@ class NamespaceChartTests(unittest.TestCase):
                     for archive in item.dependencies])
                 for name, pin in item.dependencies.items():
                     self.assertEqual(sha256((VENDOR / name).read_bytes()).hexdigest(), pin)
+        self.assertEqual(sum(len(profile["certificates"]) for profile in self.inventory.values()), 59)
 
     def test_reproducible_package_and_unmodified_vendor_bytes(self):
         for domain in ("cnpg", "trust-manager"):
@@ -294,6 +323,12 @@ class NamespaceChartTests(unittest.TestCase):
                                      (VENDOR / name).read_bytes())
                 with self.assertRaisesRegex(ValueError, "digest mismatch"):
                     charts.package(SOURCE, replace(item, dependencies={name: "0" * 64}))
+
+    def test_openbao_receives_the_same_active_role_list_as_iori(self):
+        key = "files/platform/iori-base.yaml"
+        packaged = charts.members(SOURCE, PLAN["openbao"])[key]
+        self.assertEqual(packaged, charts.members(SOURCE, PLAN["iori"])[key])
+        self.assertEqual(packaged, (VENDOR / "bao-certificates/files/iori-base.yaml").read_bytes())
 
     def test_kaname_keeps_exact_patched_dependency_and_three_manifests(self):
         item = PLAN["kaname"]
@@ -393,6 +428,10 @@ class NamespaceChartTests(unittest.TestCase):
 
     def test_iori(self):
         docs = self.render("iori", values=self.iori_inputs())
+        profile = self.inventory["prt-iori"]["certificates"]
+        self.assertEqual(len(profile), 36)
+        self.assertEqual(len(self.full_inventory["prt-iori"]["certificates"]) - len(profile), 16)
+        self.assert_issued_certificates(docs, profile)
         self.assertIn(("StatefulSet", "iori-gateway"), docs)
         self.assert_gateway_backends(docs, "iori")
         policy = docs["BackendTLSPolicy", "iori-gateway"]["spec"]
@@ -471,11 +510,33 @@ class NamespaceChartTests(unittest.TestCase):
                 self.assertEqual(jwt["jwksCaFile"], f"{mount}/kaname-jwks-ca.crt")
                 self.assertEqual(jwt["jwksCaSha256"], sha256(kaname_ca.encode()).hexdigest())
 
+    def assert_issued_certificates(self, docs, profile):
+        certificates = {name for (kind, name), resource in docs.items()
+                        if kind == "Certificate" and resource["spec"]["issuerRef"]["name"].startswith("bao-")}
+        self.assertEqual(certificates, {certificate["certificateName"] for certificate in profile.values()})
+        token_rules = docs["Role", "bao-certificates-tokenrequest"]["rules"]
+        self.assertEqual(token_rules, [{
+            "apiGroups": [""], "resources": ["serviceaccounts/token"], "verbs": ["create"],
+            "resourceNames": sorted("bao-" + role for role in profile),
+        }])
+
+    def test_iori_full_certificate_profile(self):
+        full_pki = install_pki(self.server.documents, self.full_inventory)
+        self.assertEqual(len(full_pki["data"]), 33)
+        # The unified Kind application requires iori-base. Exercise full certificate issuance independently.
+        docs = self.render("iori", values={
+            "certificateProfile": "full",
+            "kindApplication": {"enabled": False, "unifiedInstallation": False},
+        })
+        self.assert_issued_certificates(docs, self.full_inventory["prt-iori"]["certificates"])
+        self.assertIn(("ConfigMap", "iori-d5-certificates-public"), docs)
+
     def test_openbao(self):
         docs = self.server.documents
-        for path in list(docs):
-            if path == trust.SOURCE or path.startswith(trust.TARGETS + "trust-"):
-                del docs[path]
+        expected_bundles = trust_bundle_plan(self.inventory)
+        del docs[trust.SOURCE]
+        for name in expected_bundles:
+            docs.pop(trust.TARGETS + name, None)
         docs["/api/v1/namespaces/prt-cert-manager/serviceaccounts/cert-manager"] = {
             "apiVersion": "v1", "kind": "ServiceAccount",
             "metadata": {"namespace": "prt-cert-manager", "name": "cert-manager", "uid": fixture.UID}}
@@ -487,8 +548,10 @@ class NamespaceChartTests(unittest.TestCase):
         self.assertFalse(docs["ConfigMap", "openbao-iori-jwt-bootstrap"].get("data"))
         self.assertIn(("Deployment", "openbao-platform-controller"), docs)
         self.assertIn(("Job", "openbao-authorization-controller"), docs)
-        expected_bundles = trust_bundle_plan(self.inventory)
         self.assertEqual({name for kind, name in docs if kind == "Bundle"}, set(expected_bundles))
+        self.assertEqual(len(expected_bundles), 28)
+        self.assertEqual(sum(len(consumers) for _, consumers in expected_bundles.values()), 80)
+        self.assertEqual(expected_bundles["bao-certificates-trust"], (KANAME_POSTGRES_CA, ["prt-kaname", "prt-openbao"]))
         for name, (key, consumers) in expected_bundles.items():
             with self.subTest(bundle=name):
                 bundle = docs["Bundle", name]
@@ -496,18 +559,22 @@ class NamespaceChartTests(unittest.TestCase):
                 self.assertNotIn("namespace", bundle["metadata"])
                 self.assertEqual(bundle["spec"], {
                     "sources": [{"configMap": {"name": "openbao-trust-source", "key": key}}],
-                    "target": {"configMap": {"key": key if name == "bao-certificates-trust" else "ca.crt"}, "namespaceSelector": {"matchExpressions": [{
+                    "target": {"configMap": {"key": key if key == KANAME_POSTGRES_CA else "ca.crt"}, "namespaceSelector": {"matchExpressions": [{
                         "key": "kubernetes.io/metadata.name", "operator": "In", "values": consumers,
                     }]}},
                 })
         trust_keys = {key for key, _ in expected_bundles.values()}
-        self.assertEqual(len(trust_keys), 33)
+        self.assertEqual(len(trust_keys), 28)
+        self.assertEqual({key for key, _ in trust_bundle_plan(self.full_inventory).values()} - trust_keys,
+                         INACTIVE_CA_KEYS)
         controller = docs["Deployment", "openbao-platform-controller"]["spec"]["template"]["spec"]
         projected = next(v for v in controller["volumes"] if v["name"] == "consumer-ca")["projected"]["sources"]
         self.assertEqual(projected, [
             {"configMap": {"name": "openbao-iori-jwt-bootstrap",
                            "items": [{"key": "openbao-pki.sha256", "path": "openbao-pki.sha256"}]}},
-            *({"configMap": {"name": bundle, "items": [{"key": "ca.crt", "path": key}]}}
+            *({"configMap": {"name": bundle, "items": [{
+                "key": key if key == KANAME_POSTGRES_CA else "ca.crt", "path": key,
+            }]}}
               for key, bundle in sorted((key, name) for name, (key, targets) in expected_bundles.items()
                                         if "prt-openbao" in targets)),
         ])
@@ -517,8 +584,11 @@ class NamespaceChartTests(unittest.TestCase):
                          {"policyName": "iori-public-trust", "validationActions": ["Deny"]})
         self.assertIn("system:serviceaccount:prt-openbao:openbao", guard["validations"][0]["expression"])
         self.assertIn("system:serviceaccount:prt-trust-manager:trust-manager", guard["validations"][1]["expression"])
+        self.assertIn("size(object.data) == 28", guard["validations"][0]["expression"])
         for key in trust_keys:
             self.assertIn(f"'{key}' in object.data", guard["validations"][0]["expression"])
+        for key in INACTIVE_CA_KEYS:
+            self.assertNotIn(f"'{key}' in object.data", guard["validations"][0]["expression"])
         for name in expected_bundles:
             self.assertIn(f'"{name}"', guard["matchConditions"][0]["expression"])
         finalizers = "trust-manager-platform-owners"

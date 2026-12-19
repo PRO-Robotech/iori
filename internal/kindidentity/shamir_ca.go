@@ -118,8 +118,8 @@ func publicTrustOwner(cm publishedConfigMap, name, namespace, release string) bo
 
 // The reserved ConfigMap in the trust namespace is the only persistent
 // public CA catalogue. The OpenBao Pod never needs to read a Secret there.
-func (api *kubernetesAPI) publishTrustManagerPKI(ctx context.Context, anchors map[string]string) error {
-	if err := validateKindAnchors(anchors, time.Now()); err != nil {
+func (api *kubernetesAPI) publishTrustManagerPKI(ctx context.Context, anchors map[string]string, profile kindPKIProfile) error {
+	if err := validateKindAnchors(anchors, time.Now(), profile); err != nil {
 		return err
 	}
 	public, err := json.Marshal(anchors)
@@ -131,7 +131,7 @@ func (api *kubernetesAPI) publishTrustManagerPKI(ctx context.Context, anchors ma
 	})
 }
 
-func validateTrustManagerPKI(pki publishedConfigMap) error {
+func validateTrustManagerPKI(pki publishedConfigMap, profile kindPKIProfile) error {
 	meta := pki.Metadata
 	id, err := uuid.Parse(meta.UID)
 	if !pki.Immutable || !publicTrustOwner(pki, trustManagerPublicMap, trustManagerNamespace, "trust-manager") ||
@@ -142,7 +142,7 @@ func validateTrustManagerPKI(pki publishedConfigMap) error {
 	if err != nil || meta.Annotations[trustManagerPKIDigest] != digest(public) {
 		return errors.New("unexpected trust-manager PKI fingerprint")
 	}
-	return validateKindAnchors(pki.Data, time.Now())
+	return validateKindAnchors(pki.Data, time.Now(), profile)
 }
 
 func (api *kubernetesAPI) publishPublicTrust(ctx context.Context, name string, data map[string]string) error {

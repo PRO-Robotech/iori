@@ -111,6 +111,9 @@ data:
             "ports": [{"name": "https", "port": 6443, "protocol": "TCP"}],
         }
         stock = yaml.safe_load(INVENTORY.read_text())
+        active = yaml.safe_load(INVENTORY.with_name("iori-base.yaml").read_text())
+        iori = stock["prt-iori"]["certificates"]
+        stock["prt-iori"]["certificates"] = {role: iori[role] for role in active}
         authorities = {cert["authority"] for profile in stock.values() for cert in profile["certificates"].values()}
         keys = {"root.crt", "operator-client.ca.crt"} | {f"{a}.ca.crt" for a in authorities}
         keys |= {f"{a}.anchor.crt" for a in authorities if a.endswith("-postgres")}

@@ -22,47 +22,6 @@ import (
 	"time"
 )
 
-const ioriBaseCertificateProfile = "iori-base"
-
-var ioriBaseCertificateRoles = [...]string{
-	"api-route-proof",
-	"application-publisher-client",
-	"controller",
-	"delivery-proof",
-	"iori-acl-controller-to-api-client",
-	"iori-acl-controller-to-proxy-client",
-	"iori-api-server",
-	"iori-api-to-kaname-client",
-	"iori-api-to-proxy-client",
-	"iori-controller-to-postgres-client",
-	"iori-controller-to-proxy-client",
-	"iori-gateway-server",
-	"iori-gateway-to-kaname-client",
-	"iori-gateway-to-kaname-login-client",
-	"iori-oauth-mint",
-	"iori-postgres-api",
-	"iori-postgres-migrate",
-	"iori-postgres-replication",
-	"iori-postgres-server",
-	"iori-postgres-vault-projection-reconcile",
-	"iori-postgres-wal-genesis-consumer",
-	"iori-postgres-wal-observer",
-	"iori-projection-proof-metadata",
-	"iori-projection-proof-profile",
-	"iori-projection-reconcile-metadata",
-	"iori-projection-reconcile-profile",
-	"iori-proxy-internal-client",
-	"iori-proxy-server",
-	"iori-proxy-to-api-client",
-	"iori-proxy-to-kaname-client",
-	"iori-proxy-to-postgres-client",
-	"kaname-internal",
-	"kaname-registration-reader",
-	"native-admission",
-	"vault-projection-proof-signing",
-	"workload-owner",
-}
-
 func kindRoot(data string, now time.Time) (*x509.Certificate, error) {
 	root, err := trustedKindCA(data, kindPKIRootName, kindPKIRootTTL, 1, now)
 	if err != nil || !bytes.Equal(root.RawIssuer, root.RawSubject) || root.CheckSignatureFrom(root) != nil {
@@ -105,7 +64,7 @@ func trustManagerPEM(cert *x509.Certificate) []byte {
 	return bytes.TrimSuffix(encoded, []byte("\n"))
 }
 
-func validateKindAnchors(data map[string]string, now time.Time) error {
+func validateKindAnchors(data map[string]string, now time.Time, profile kindPKIProfile) error {
 	expected := 1
 	root, err := kindRoot(data["root.crt"], now)
 	if err != nil {
@@ -115,7 +74,7 @@ func validateKindAnchors(data map[string]string, now time.Time) error {
 		return errors.New("noncanonical OpenBao platform root in trust catalogue")
 	}
 	seen := make(map[[sha256.Size]byte]bool)
-	for _, authority := range kindPKIAuthorities() {
+	for _, authority := range profile.authorities() {
 		expected++
 		issuer, err := kindIntermediate(root, data[authority+".ca.crt"], authority, now)
 		if err != nil {
@@ -358,9 +317,13 @@ func baoCertificateVerificationRoles(ns, profile, rolesSHA256 string) ([]kindPKI
 	if !base && (profile != "" || rolesSHA256 != "") {
 		return nil, errors.New("unsupported OpenBao certificate profile for the namespace")
 	}
+	selected := fullKindPKIProfile
+	if base {
+		selected = baseKindPKIProfile
+	}
 	var roles []kindPKIRole
-	for _, role := range kindPKIRoles {
-		if role.namespace == ns && (!base || slices.Contains(ioriBaseCertificateRoles[:], role.name)) {
+	for _, role := range selected.roles() {
+		if role.namespace == ns {
 			roles = append(roles, role)
 		}
 	}

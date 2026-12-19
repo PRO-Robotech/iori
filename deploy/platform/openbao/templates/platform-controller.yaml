@@ -211,7 +211,7 @@ spec:
               {{- range $key := $consumerTrust }}
               - configMap:
                   name: {{ include "iori.trust.name" $key }}
-                  items: [{key: ca.crt, path: {{ $key }}}]
+                  items: [{key: {{ include "iori.trust.key" $key }}, path: {{ $key }}}]
               {{- end }}
         - name: agent-config
           configMap:
