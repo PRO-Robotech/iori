@@ -506,6 +506,12 @@ class ReleaseComponentsTest(unittest.TestCase):
             REVISION, self.metadata["components"], 59,
         )
         self.replace_site_asset(HELM_INVENTORY["KIND_RUNBOOK"], previous.encode("utf-8"))
+        # Pair the v59 runbook with the matching guide from 199f0b00. The v60
+        # guide links to namespace charts which v59 did not ship.
+        guide = (SCRIPTS / "testdata/kind-v59-prerequisites.md").read_bytes()
+        self.assertEqual(hashlib.sha256(guide).hexdigest(),
+                         "d7d3912a8e22eeff051c25de4c20f7853a679b138f913a3de08876d883fb06d4")
+        self.replace_site_asset("deploy/kind-mvp/prerequisites/README.md", guide)
         self.metadata["version"] = 59
         self.update_bundle()
 
@@ -2101,7 +2107,9 @@ class ReleaseComponentsTest(unittest.TestCase):
         for variable, image in HELM_INVENTORY["KIND_IMAGES"].items():
             digest = self.metadata["components"][image]["digest"]
             self.assertEqual(book.count(f"| `{variable}` | `iori/{image}@{digest}` |"), 1)
-        self.assert_installation_links(path)
+        self.assert_installation_links(path, self.bundle / "deploy/iori/README.md",
+                                       *sorted((providers / "helm").glob("*/README.md")),
+                                       providers / "kaname/README.md")
 
     def test_v60_rechecksummed_chart_plan_or_kyverno_helper_is_rejected(self):
         for name, expected in [
@@ -2161,8 +2169,8 @@ class ReleaseComponentsTest(unittest.TestCase):
             self.assertEqual(body.count(f"| `{variable}` | `iori/{image}@{digest}` |"), 1)
         self.assert_installation_links(path)
 
-    def assert_installation_links(self, path):
-        for doc in (path, self.bundle / "deploy/kind-mvp/prerequisites/README.md"):
+    def assert_installation_links(self, path, *guides):
+        for doc in (path, self.bundle / "deploy/kind-mvp/prerequisites/README.md", *guides):
             for link in re.findall(r"\]\(([^)]+)\)", doc.read_text(encoding="utf-8")):
                 if link.startswith(("https://", "http://")):
                     continue

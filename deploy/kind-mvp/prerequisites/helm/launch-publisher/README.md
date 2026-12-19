@@ -1,31 +1,20 @@
 # Публикация carrier Iori в Zot
 
-Установите чарт после готовности Zot с профилем
-`zot-workload-identity.yaml` и релиза `bao-certificates` в `prt-zot`, перед
-включением Iori workload admission и запуском tenant Pod.
-
-```bash
-helm install --create-namespace --wait --timeout 10m iori-launch-publisher ./launch-publisher \
-  --namespace prt-zot \
-  --set-string "adapterImage=$IORI_ADAPTER_IMAGE" \
-  --set-string "toolingImage=$IORI_PUBLISHER_TOOLING_IMAGE" \
-  --set-string "source.image=$IORI_CARRIER_SOURCE" \
-  --set-string "source.ip=$IORI_CARRIER_SOURCE_IP" \
-  --set-file "source.caPEM=$IORI_CARRIER_SOURCE_CA"
-```
+В [порядке установки Kind](../../../../../docs/deployment/openbao-kind.md#последовательность-установки) Job `iori-launch-publisher` входит в чарт `iori-zot` в `prt-zot`. Helm выполняет его в ходе `post-install` и удаляет при успешном завершении. Результат публикации можно проверить по открытой квитанции. Установочные Job, за которыми следит сценарий Pod admin, учитываются отдельно.
 
 Укажите digest образа Iori с командой `kind-publisher` и digest образа с
 `skopeo` и Cosign `v3.1.6`. Оба образа должны быть доступны kubelet при
 создании Job. Источник carrier имеет вид
 `registry:port/iori/iori-launch-init@sha256:…`. `source.ip` закрепляет
 адрес источника для Pod. Для DNS-имени Helm добавляет `hostAliases`, а издатель
-проверяет TLS-сертификат реестра по этому имени и заданному CA. Для адреса вида `172.18.0.2:30555` укажите тот же
+проверяет TLS-сертификат реестра по этому имени и заданному CA. Для адреса вида `172.18.0.1:30555` укажите тот же
 IP в `source.ip` и IP SAN в сертификате реестра. Такой адрес должен быть
 доступен из Kind по Docker bridge.
 Загрузка образов Job самим kubelet использует разрешение имён и доверие узла.
 
-Релиз `bao-certificates` запрашивает через cert-manager сертификат
-`tls-launch-publisher` у OpenBao `pki-image-signing/sign/launch-publisher`.
+Релиз `zot` запрашивает через cert-manager сертификат
+`tls-iori-launch-publisher-signer` у OpenBao `pki-image-signing/sign/launch-publisher`.
+Закрытый ключ поступает из Secret `tls-launch-publisher`.
 Издатель проверяет назначение сертификата и цепочку до выделенного CA
 `image-signing` под общим корнем Kind. Ключ ECDSA P-256 в формате PKCS#8
 получает только основной контейнер Job. После проверки сертификата издатель
@@ -45,6 +34,6 @@ Job независимо сверяет исходный и опубликова
 `publisher-public.pem`, `publisher-key.sha256` и `signature-bundle.json`.
 При повторе Job подтверждает уже запечатанную публикацию и сохранённую подпись.
 
-Этот релиз удостоверяет только платформенный carrier. Для образов приложений
+Этот Job удостоверяет только платформенный carrier. Для образов приложений
 нужен [отдельный издатель](../application-publisher/README.md). Политика
 приёма workload проверяет подпись каждого вида образов своим публичным ключом.

@@ -1,85 +1,54 @@
 # Сертификаты OpenBao для Kind
 
-[Инструкция стенда](../../../../../docs/deployment/openbao-kind.md) задаёт порядок
-установки девяти экземпляров чарта и закрепляет образ адаптера по SHA-256.
-Первый экземпляр в `prt-openbao` использует начальную роль подписи.
-После выпуска сертификата проверка ждёт перехода сервера с начального TLS
-на рабочий сертификат. Затем стартует контроллер политик OpenBao.
+## Kind v60
 
-Остальные экземпляры обслуживают `prt-cnpg`, `prt-kaname`, `prt-iori`,
-`prt-zot`, `prt-oci-publish`, `prt-envoy`, `prt-observability` и `prt-kyverno`.
-Каждый использует свой Issuer и роль подписи с ограниченными именами.
-В inventory поле `certificateName` задаёт имя объекта Certificate с префиксом
-`tls-` и окончанием по назначению. Суффиксы `-server`, `-client` и `-peer`
-соответствуют серверному TLS, клиентскому mTLS и двустороннему TLS плоскости
-управления. Суффикс `-signer` используют ключи подписи. В `prt-iori` имя Secret совпадает с именем Certificate.
-Это правило действует и в `iori-base`, и в `full`. У API, proxy, контроллеров
-и PostgreSQL смена имени Secret не меняет роль подписи или права. В остальных
-пространствах имя задаёт `secretName` или роль inventory. Для VictoriaMetrics Operator этот чарт
-создаёт `Certificate/tls-victoria-operator-webhook-server` и `Issuer/bao-victoria-webhook`.
-Штатный оператор читает `Secret/iori-victoria-operator-validation`. В его values
-включён сервер валидации, а `extraObjects` строит правила по CRD самого архива.
-Тест сравнивает все 27 правил и конфигурацию оператора со штатным выпуском 0.69.0.
-CA подставляет cert-manager по имени Certificate.
-В `prt-iori` cert-manager выпускает серверный сертификат webhook в Secret
-`tls-iori-controller-admission-server`. Аннотация
-`cert-manager.io/inject-ca-from: prt-iori/tls-iori-controller-admission-server`
-указывает на одноимённый Certificate. Cainjector берёт CA из `ca.crt` этого Secret.
-Значение `kindZotTrust=true` применимо к экземпляру в `prt-zot`.
-Доверие к рабочему TLS сервера OpenBao
-и открытые цепочки PKI публикуются в `openbao-ca` и `openbao-pki`
-пространства `prt-openbao` при первой инициализации.
+[Последовательность установки Kind](../../../../../docs/deployment/openbao-kind.md#последовательность-установки) задаёт 11 родительских релизов Helm и точный образ адаптера. `iori-trust-manager` резервирует источник CA, `iori-openbao` публикует каталог и объявляет все Bundle. Сертификаты компонентов выпускаются в родительских чартах CNPG, Zot, Envoy, Victoria, Kyverno, Kaname, издателя образов и Iori. OpenBao заказывает рабочие сертификаты в собственном релизе. [Каталог релизов](../../../../platform/installations.json), общий шаблон выпуска (`deploy/platform/shared/templates/certificates.yaml`).
 
-Установка ждёт завершения Job `bao-certificates-verify`. Kubernetes запускает его,
-когда необходимые `tls.crt` доступны для проекции. Job проверяет локальные
-сертификаты в `/var/run/iori/bao-certificates/<роль>.crt` по публичным файлам
-`root.crt` и `<роль>.issuer.crt` в том же каталоге.
+### Каталог и распространение доверия
 
-В `prt-iori` для базового профиля Kind используется
-`--set-string certificateProfile=iori-base` при первой установке. Профиль выдаёт
-36 сертификатов для конфигурации с прикладным API Gateway, локальным
-планированием и проверкой проекции через `iori-proxy`. Job сверяет
-SHA-256 списка ролей Helm со своим списком и
-проверяет корень, CA и сертификат каждой роли перед публикацией двух наборов
-пинов Iori. Профиль `full` используется по умолчанию и добавляет сертификаты
-D5, удалённых владельцев контроллера и выделенного PostgreSQL-клиента проверки
-проекции. В нативном релизе `prt-iori/iori` слушатель проверки проекции
-работает в `iori-proxy` при обоих профилях сертификатов.
+В `prt-trust-manager/openbao-trust-source` OpenBao публикует 28 публичных сертификатов с привязкой к UID ConfigMap и SHA-256 содержимого. У каталога 26 разных открытых ключей. Корень самоподписан. Он подписывает 25 промежуточных CA на отдельных ключах ECDSA P-256. Из них 24 выпускают сертификаты компонентов, `operator-client` задаёт доверие к оператору обслуживания. Ещё два сертификата — самоподписанные якоря PostgreSQL. Каждый использует тот же ключ и subject, что и промежуточный CA своей базы. Рабочие сертификаты PostgreSQL выпускают соответствующие промежуточные CA. CNPG получает самоподписанный якорь для полной проверки цепочки OpenSSL. У Iori и Kaname разные ключи выпуска. В обеих базах роль репликации называется `streaming_replica`. Подписывающие ключи CA остаются в OpenBao. Код выпуска (`internal/kindidentity/bao_pki.go`), проверка цепочек (`internal/kindidentity/bao_verify.go`).
 
-Приложения получают публичные материалы из локального ConfigMap
-`bao-certificates-trust`. Для настройки `clientIssuers` используйте `<authority>.ca.crt` из
-поля `authority` нужной клиентской роли. Получатель также проверяет URI клиента.
-Общий `root.crt` подтверждает происхождение цепочки. Клиентский пул каждого
-слушателя ограничен разрешёнными промежуточными CA.
+28 Bundle распределяют по одному сертификату в 64 целевые ConfigMap. Все 28 проекций доступны в `prt-openbao`. Дополнительные копии определяются назначениями из инвентаря. В `prt-cnpg` и `prt-observability` Helm читает центральные проекции. В остальных пространствах запись целей trust-manager ограничена именами. Типовое имя — `trust-<назначение>` с ключом `ca.crt`. Селекторы Bundle (`deploy/platform/openbao/templates/trust-bundles.yaml`), карта назначения (`deploy/platform/shared/templates/_trust-manager.tpl`).
 
-Профили `iori-base` и `full` выпускают три сертификата шлюза в `prt-iori`.
+### Почему число Bundle отличается от числа CA
 
-| Certificate и Secret | CA | SAN |
+Bundle определяет, какие открытые сертификаты попадут к получателям. В [trust-manager](https://cert-manager.io/docs/trust/trust-manager/) один Bundle может содержать несколько сертификатов. В профиле Kind получатель монтирует только нужных ему издателей. Например, доверие к ключу подписи образа не даёт этому ключу права удостоверять клиента PostgreSQL.
+
+В ревизии `a93d5280` у 34 Bundle было 33 разных сертификата CA и 31 открытый ключ. `trust-kaname-postgres` и `bao-certificates-trust` доставляли один и тот же CA. Сейчас обеим целям его доставляет `bao-certificates-trust`. Из базового профиля исключены пять издателей отключённых функций, для которых нет активных ролей выпуска. Это `d5-binding-client`, `d5-lease-client`, `d5-reference-client`, `owner-control-client` и `plan-owner-client`. Сравнение относится к базовой конфигурации. Отдельный профиль `full` расширяет [список ролей Iori](files/iori-base.yaml).
+
+| Проекция | Действующий потребитель |
+|---|---|
+| `trust-openbao-root` | Проверка происхождения сертификатов из каталога. Корень отдельно монтируют проверка сертификатов OpenBao, верификаторы Kaname, Iori и издателя, издатель заданий Iori и Zot. |
+| `trust-openbao-server` | TLS OpenBao для управляющих компонентов, Kaname, Iori и Envoy. По этому CA проверяется HTTPS `:8200` перед публикацией `prt-openbao/openbao-serving-ca`. |
+| `trust-kaname-server` и `trust-kaname-login-edge` | Первый проверяет сервер Kaname, в том числе при чтении JWKS профилем OpenBao. Второй используется на слушателе Kaname для mTLS-входа шлюза с проверкой URI. |
+| `trust-zot-server` | Проверка Zot в Iori, издателе образов и заданиях издателя. Kyverno использует тот же узкий CA при проверке образов. Zot публикует доверие к собственному endpoint для kubelet. |
+| `trust-application-publisher-server` и `trust-application-publisher-client` | Iori проверяет HTTPS издателя. Издатель проверяет выделенный клиент Iori и его URI. |
+| `bao-certificates-trust` с ключом `kaname-postgres.ca.crt` | Единственное поле Bundle для совместимости с закреплённым чартом Kaname. Оно публикуется в `prt-kaname` и `prt-openbao` и содержит подписанный корнем CA PostgreSQL Kaname. |
+| `trust-kaname-postgres-anchor`, `trust-iori-postgres-anchor` | Центральный контроллер проверяет оба самоподписанных якоря против соответствующих промежуточных CA и публикует `kaname-postgres-ca` и `iori-postgres-ca` с ключом `ca.crt` для CNPG. Клиенты PostgreSQL в Iori также читают собственный anchor напрямую. |
+| `trust-kyverno-admission`, `trust-kyverno-cleanup` | Центральный контроллер подготавливает два именованных Secret Kyverno с публичным `tls.crt`. У webhook разные ключи выпуска. |
+
+Корень подтверждает происхождение промежуточных CA. Для серверного TLS, клиентского mTLS, вебхуков, подписи и каждой базы используются свои закреплённые назначения. Для `clientIssuers` нужен CA разрешённой клиентской роли, а слушатель дополнительно сверяет URI клиента. Доверие к клиентам обслуживания ограничивается `operator-client`. Подготовка CA для потребителей (`internal/kindidentity/consumer_ca.go`), публичные материалы заданий издателя (`internal/applicationjob/template.go`).
+
+### Выпуск и проверка сертификатов
+
+Первый Vault Issuer подписывает `tls-openbao-server` через начальный TLS на `8215`. При переходе на рабочий TLS контроллер проверяет `GET /v1/sys/health` на `8200` с CA из `trust-openbao-server` и публикует неизменяемый `openbao-serving-ca`. Issuer `bao-managed-https-issuer-server` наблюдает этот Secret через `caBundleSecretRef`. Чарты следующих релизов получают `caBundle` из проверенной проекции `trust-openbao-server`. cert-manager использует короткоживущий токен назначенного ServiceAccount для именованной роли подписи. Для Kubernetes-вебхуков cainjector доставляет CA по аннотации Certificate. Сертификаты OpenBao (`deploy/platform/openbao/templates/working-certificates.yaml`), проверка публичных проекций (`deploy/platform/shared/templates/_public-trust.tpl`).
+
+Текущий профиль Iori (`deploy/platform/iori/values.yaml`) выбирает `iori-base` и 36 ролей из [инвентаря](files/inventory.yaml). В альтернативном `full` 52 роли, включая D5, выделенных владельцев контроллера и PostgreSQL-клиента проверки проекции. Слушатель проверки проекции работает в `iori-proxy` при обоих профилях. В `prt-iori` имя Secret совпадает с `certificateName`. В других пространствах имя задаётся через `secretName` или выводится из роли. Суффиксы `-server`, `-client`, `-peer` и `-signer` обозначают серверный TLS, клиентский mTLS, двусторонний TLS и подпись соответственно. В общем шаблоне выпуска ключ обновляется при перевыпуске. Для ролей с `persistent` в инвентаре ключ сохраняется.
+
+Проверки `bao-certificates-verify` читают открытые `tls.crt`, корень и промежуточный CA для каждой роли. В релизе OpenBao это установочный hook. В downstream-релизах Kaname, издателя и Iori это задания проверяемой публикации, которые учитывает `--wait-for-jobs` в инструкции стенда. Базовая проверка Iori сверяет SHA-256 списка ролей. Отпечатки и открытые ключи публикуются только после проверки цепочек и профилей сертификатов.
+
+| Certificate и Secret в `prt-iori` | CA | SAN |
 |---|---|---|
 | `tls-iori-gateway-server` | `backend-servers` | `iori-gateway.prt-iori.svc.cluster.local` |
 | `tls-iori-gateway-to-kaname-client` | `kaname-internal` | `spiffe://kaname.local/ns/prt-iori/sa/kacho-iori-gateway` |
 | `tls-iori-gateway-to-kaname-login-client` | `kaname-login-edge` | `spiffe://kaname.local/ns/prt-kaname/sa/kacho-api-gateway` |
 
-Слушатель входа Kaname распознаёт существующий URI `kacho-api-gateway`.
-CA `kaname-login-edge` публикуется через `peerTrust` в `prt-kaname`.
+Выпуск OAuth-клиентов использует `tls-iori-oauth-bootstrap-to-kaname-client` с URI `spiffe://kaname.local/ns/prt-kaname/sa/kacho-bootstrap-seeder`. Сертификат `tls-iori-bootstrap-to-kaname-client` обслуживает другое соединение с собственным URI и правами.
 
-Для выпуска OAuth-клиентов используется единственный
-`prt-iori/tls-iori-oauth-bootstrap-to-kaname-client` с URI
-`spiffe://kaname.local/ns/prt-kaname/sa/kacho-bootstrap-seeder`.
-Сертификат `tls-iori-bootstrap-to-kaname-client` нужен для второго
-соединения с отдельным URI и правами.
+Издатель в `prt-oci-publish` предъявляет `tls-application-publisher-server` на `application-publisher.prt-oci-publish.svc.cluster.local`. Сертификат `tls-iori-application-publisher-signer` выпускается в Secret `tls-application-publisher` на отдельном постоянном ключе ECDSA P-256. Задание публикует открытый ключ подписи в `application-publisher-public/publisher-public.pem`. Клиент `tls-iori-api-to-application-publisher-client` предъявляет `spiffe://iori-kind.local/owners/application-publication-client`. Чарт издателя (`deploy/platform/oci-publish/templates/publisher.yaml`).
 
-В `prt-oci-publish` доверенный компонент платформы использует
-`Secret/tls-application-publisher` для подписи готовых образов. Его выпускает
-`Certificate/tls-iori-application-publisher-signer`. У сертификата
-отдельный постоянный ключ ECDSA P-256. Сертификат
-`tls-application-publisher-server` обслуживает HTTPS по адресу
-`application-publisher.prt-oci-publish.svc.cluster.local` и использует
-собственный ключ с ротацией. Job проверяет оба сертификата и публикует
-открытый ключ подписи в неизменяемом ConfigMap `application-publisher-public`
-под единственным ключом `publisher-public.pem`. В локальном
-`bao-certificates-trust` также доступны `zot-server.ca.crt` и
-`application-publisher-client.ca.crt`. Выделенный mTLS-клиент в `prt-iori`
-использует `Certificate/tls-iori-api-to-application-publisher-client` с URI
-`spiffe://iori-kind.local/owners/application-publication-client` и проверяет
-сервер по `application-publisher-server.ca.crt`.
+Для вебхука Victoria чарт создаёт `Certificate/tls-victoria-operator-webhook-server` с `Issuer/bao-victoria-webhook`. Оператор читает `Secret/iori-victoria-operator-validation`. Его 27 правил формируются из CRD того же закреплённого архива. Вебхук контроллера Iori использует `Secret/tls-iori-controller-admission-server`. Аннотация `cert-manager.io/inject-ca-from` указывает на `prt-iori/tls-iori-controller-admission-server`. Вебхук Victoria (`deploy/platform/observability/templates/victoria-webhook.yaml`), [вебхук Iori](../../../../../docs/deployment/openbao-kind.md#вебхук-контроллера).
+
+## Отдельный чарт `bao-certificates`
+
+Этот каталог также сохраняет самостоятельный чарт для профиля с отдельными релизами `bao-certificates` в пространствах из [инвентаря](files/inventory.yaml). Он ожидает опубликованные `openbao-ca` и `openbao-pki` в `prt-openbao`. Первый экземпляр обслуживает сам OpenBao, остальные — потребителей. В этом режиме `bao-certificates-trust` — неизменяемая ConfigMap релиза, которая хранит `root.crt` и `<authority>.ca.crt` для источников из инвентаря. `kindZotTrust=true` относится к экземпляру в `prt-zot`. Профиль `iori-base` выбирается только при первой установке отдельного релиза Iori, а по умолчанию действует `full`. [Шаблон отдельного чарта](templates/certificates.yaml), [отдельный JWT-профиль](../openbao-jwt-bootstrap/README.md#отдельный-чарт-с-сертификатами-из-bao-certificates).

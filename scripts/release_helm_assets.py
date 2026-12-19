@@ -263,6 +263,7 @@ V60_PLATFORM_CHARTS = {
 }
 V60_TRUST_MANAGER = ("quay.io/jetstack/trust-manager", "783afe31d39f122a811b96ac3aedab9f358488088df21622ae5b057b4a38b5c2")
 V60_HELM_ADDITIONS = (
+    f"{PREREQUISITES}/kaname/README.md.in",
     "deploy/iori/tests/trust_manager_fixture.py",
     "deploy/iori/templates/_ca-projections.tpl",
     f"{PREREQUISITES}/helm/trust-manager-v0.26.0.tgz",

@@ -333,6 +333,11 @@ class NamespaceChartTests(unittest.TestCase):
     def test_eleven_releases_use_only_the_pinned_archives(self):
         self.assertEqual(len(PLAN), 11)
         self.assertEqual(tuple(PLAN)[:3], ("cert-manager", "trust-manager", "openbao"))
+        index = (VENDOR.parent / "README.md").read_text(encoding="utf-8")
+        table = index.split("| Релиз | Namespace | Родительский чарт |", 1)[1].split("\n\n", 1)[0]
+        documented = [tuple(cell.strip(" `") for cell in row.split("|")[1:4])
+                      for row in table.splitlines()[2:]]
+        self.assertEqual(documented, [(item.release, item.namespace, item.chart) for item in PLAN.values()])
         self.assertEqual({item.namespace: (item.release,) for item in PLAN.values()}, acceptance.RELEASES)
         self.assertEqual(len(acceptance.INSTALL_JOBS), len(set(acceptance.INSTALL_JOBS)))
         for domain, item in PLAN.items():
@@ -348,6 +353,12 @@ class NamespaceChartTests(unittest.TestCase):
                 for name, pin in item.dependencies.items():
                     self.assertEqual(sha256((VENDOR / name).read_bytes()).hexdigest(), pin)
         self.assertEqual(sum(len(profile["certificates"]) for profile in self.inventory.values()), 59)
+
+    def test_standalone_kaname_guide_matches_the_pinned_package(self):
+        archive, = PLAN["kaname"].dependencies
+        with tarfile.open(VENDOR / archive, "r:gz") as package:
+            with package.extractfile("kaname-installation/README.md") as guide:
+                self.assertEqual(guide.read(), (VENDOR.parent / "kaname/README.md.in").read_bytes())
 
     def test_reproducible_package_and_unmodified_vendor_bytes(self):
         for domain in ("cnpg", "trust-manager"):

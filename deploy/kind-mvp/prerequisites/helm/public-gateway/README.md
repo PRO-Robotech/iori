@@ -1,6 +1,6 @@
 # Публичный Gateway платформы
 
-Установите чарт в `prt-envoy` после Gateway API 1.6.1, Envoy Gateway 1.10.1 и `GatewayClass` `envoy`. Чарт создаёт `Gateway` `public-gw` и профиль его Envoy Service `public-gw-envoy`. Для Kind используется `ClusterIP`. На площадке с внешней балансировкой задайте `serviceType: LoadBalancer`.
+В [порядке установки Kind](../../../../../docs/deployment/openbao-kind.md#последовательность-установки) Gateway API 1.6.1, Envoy Gateway 1.10.1, `GatewayClass` и публичный шлюз входят в релиз `envoy` в `prt-envoy`. Чарт создаёт `Gateway` `public-gw` и профиль его Envoy Service `public-gw-envoy`. Для Kind используется `ClusterIP`. На площадке с внешней балансировкой задайте `serviceType: LoadBalancer`.
 
 | Параметры `listeners` | Секция Gateway | Namespace HTTPRoute |
 | --- | --- | --- |
@@ -9,13 +9,7 @@
 | `ioriRegistrationLogin` | `iori-registration-login` | `prt-iori` |
 | `kanameAuth` | `kaname-auth` | `prt-kaname` |
 
-На Kind сначала установите `bao-certificates` в `prt-envoy`. Установка проверит `Certificate/tls-public-gateway-server` и подпись `Issuer/bao-public-gateway` через OpenBao.
-
-```bash
-helm install --create-namespace --wait public-gw "$prereq/helm/public-gateway" -n prt-envoy --set kindMaterials=true
-```
-
-Чарт сверяет четыре DNS-имени установленного Certificate с каноническими именами Kind. Закрытый ключ читает Envoy из TLS Secret cert-manager по `certificateRefs`.
+На Kind сертификат `tls-public-gateway-server` с четырьмя DNS-именами выпускает cert-manager через `Issuer/bao-public-gateway` и OpenBao. Envoy читает пару из TLS Secret по `certificateRefs`. Четыре маршрута в таблице направляют запросы в Service `prt-iori/iori-gateway`. Выбор обработчика и проверку прав на прикладном уровне выполняет Iori.
 
 ## Другие установки
 

@@ -2,17 +2,23 @@
 
 [Закреплённая установка с OpenBao](../../../docs/deployment/openbao-kind.md) содержит порядок всех релизов, версию пакета и результаты приёмки. Для чистого кластера используйте эту последовательность целиком. Пины версий, условия запуска и результаты относятся к одной ревизии.
 
-| Релиз | Namespace | Upstream chart | Версия приложения |
-| --- | --- | --- | --- |
-| `cert-manager` | `prt-cert-manager` | `cert-manager` 1.21.3 | cert-manager 1.21.3 |
-| `cnpg` | `prt-cnpg` | `cloudnative-pg` 0.30.0 | CloudNativePG 1.31.0 |
-| `openbao` | `prt-openbao` | `openbao` 0.30.8 | OpenBao 2.7.3 |
-| `zot` | `prt-zot` | `zot` 0.1.124 | Zot v2.1.24 |
-| `envoy` | `prt-envoy` | `gateway-helm` v1.10.1 | Envoy Gateway v1.10.1 |
-| `iori-victoria-operator` | `prt-observability` | `victoria-metrics-operator` 0.69.0 | VictoriaMetrics Operator v0.76.0 |
-| `iori-kyverno` | `prt-kyverno` | `kyverno` 3.10.0 | Kyverno v1.20.0 |
+Родительские чарты версии `0.2.0` устанавливаются из каталога `deploy/platform/helm` распакованного пакета. [Опись релизов и исходных зависимостей](../../platform/installations.json) закрепляет порядок, имена, пространства имён, таймауты и SHA-256 архивов. Команды установки приведены [в одном месте](../../../docs/deployment/openbao-kind.md#последовательность-установки).
 
-Для OpenBao и Zot в `helm/` сохранены исходные архивы из [описи](artifacts.tsv). Для установки из пакета v58 используются готовые копии [OpenBao](helm/acceptance/openbao-0.30.8.tgz) и [Zot](helm/acceptance/zot-0.1.124.tgz). В них изменены только три тестовых Pod. Проверка OpenBao использует публичный CA и не монтирует серверные данные. Тесты Zot проверяют отказ анонимному клиенту и содержимое манифеста служебного образа запуска с отдельной ролью чтения. Проверка пакета сопоставляет контрольные суммы, состав и содержимое обоих архивов с исходными чартами. [Отдельный тест](../../../scripts/test-kind-hook-charts.py) проверяет воспроизводимость архивов, права и тома тестовых Pod.
+| Релиз | Namespace | Родительский чарт | Закреплённая зависимость и версия приложения |
+| --- | --- | --- | --- |
+| `cert-manager` | `prt-cert-manager` | `iori-cert-manager` | cert-manager 1.21.3 |
+| `trust-manager` | `prt-trust-manager` | `iori-trust-manager` | trust-manager v0.26.0 |
+| `openbao` | `prt-openbao` | `iori-openbao` | openbao 0.30.8, OpenBao 2.7.3 |
+| `cnpg` | `prt-cnpg` | `iori-cnpg` | cloudnative-pg 0.30.0, CloudNativePG 1.31.0 |
+| `zot` | `prt-zot` | `iori-zot` | zot 0.1.124, Zot v2.1.24 |
+| `envoy` | `prt-envoy` | `iori-envoy` | gateway-helm и envoy-crds v1.10.1, gateway-api-crds 1.6.1 |
+| `iori-observability` | `prt-observability` | `iori-observability` | victoria-metrics-operator 0.69.0, VictoriaMetrics Operator v0.76.0 |
+| `iori-kyverno` | `prt-kyverno` | `iori-kyverno` | kyverno 3.10.0, Kyverno v1.20.0 |
+| `kaname` | `prt-kaname` | `iori-kaname` | kaname 0.1.0 с шестью патчами из kaname-installation 0.1.20, ревизия `f564026b1a9776b19a08a781a6ddbbd8fe239764` |
+| `application-publisher` | `prt-oci-publish` | `iori-oci-publish` | Издатель образов из того же пакета Iori |
+| `iori` | `prt-iori` | `iori` | Компоненты Iori из того же пакета |
+
+Для OpenBao и Zot сохранены исходные архивы вендоров. [Тесты родительских чартов](../../platform/helm-service-acceptance.md) проверяют TLS OpenBao без подключения серверных томов, отказ анонимному клиенту Zot и манифест служебного образа по выделенной роли чтения.
 
 Zot chart по умолчанию указывает v2.1.21. В профиле закреплён образ v2.1.24 для Linux amd64 по digest из официального пакета. Envoy Gateway использует Gateway API Standard v1.6.1 и собственные CRD релиза v1.10.1. OCI manifest чарта Envoy Gateway имеет digest `sha256:5f9c690878489c3560d841a73a9d1228ed6616bbb4e40844aee9a853e0fdee9a`. Скрипт сверяет SHA-256 полученного архивного слоя. [Образы Zot для Linux amd64](https://github.com/project-zot/zot/pkgs/container/zot-linux-amd64/versions)
 
@@ -24,8 +30,8 @@ Zot chart по умолчанию указывает v2.1.21. В профиле 
 
 Все действия по настройке выполняют установленные компоненты. После последнего `helm install --create-namespace --wait` разрешена только приёмка. Если релиз не запустился, исправьте пакет и повторите последовательность на новом Kind.
 
-* [OpenBao и cert-manager](../../../docs/product/production/openbao-platform.md) обеспечивают выпуск сертификатов, создание и повторное использование секретов. В Helm передаются только публичные данные. Материалы восстановления OpenBao создаются при инициализации и существуют вне релиза.
-* [Профиль Kaname](kind-kaname.yaml) закрепляет доверенных посредников и подключение SMTP. [Mailpit](helm/kaname-test-mailbox/README.md) предназначен для тестовых адресов. [Публичный вход Kaname](helm/kaname-auth-edge/README.md) принимает запросы по HTTPS через Envoy.
+* Единственный каталог публичных CA платформы находится в `prt-trust-manager/openbao-trust-source`. Trust-manager распространяет выбранные сертификаты в целевые ConfigMap. [OpenBao и cert-manager](../../../docs/product/production/openbao-platform.md) обеспечивают выпуск сертификатов, создание и повторное использование секретов. В Helm передаются только публичные данные. Материалы восстановления OpenBao создаются при инициализации и существуют вне релиза.
+* [Профиль Kaname](kind-kaname.yaml) закрепляет доверенных посредников и подключение SMTP. [Mailpit](helm/kaname-test-mailbox/README.md) предназначен для тестовых адресов. [Публичный вход Kaname](helm/kaname-auth-edge/README.md) и три маршрута Iori указывают на общий прикладной шлюз `prt-iori/iori-gateway` за Envoy.
 * [Профиль Iori](iori-openbao.yaml) использует один Cluster CNPG, допуск WAL и миграцию в init-контейнере Pod API. [Издатель платформы](helm/launch-publisher/README.md) и [издатель пользовательских образов](helm/application-publisher/README.md) получают разные удостоверения и сертификаты подписи.
 
 ### Приёмка после последнего Helm install
@@ -37,15 +43,11 @@ kubectl get gateways,httproutes,tlsroutes -A
 kubectl -n prt-envoy get service public-gw-envoy internal-gw
 ```
 
-Для проверки Kind с HTTPS-портами `443` и `9096` пробросьте оба порта одного публичного Service. Направьте имена всех включённых слушателей в локальном DNS на `127.0.0.1` и добавьте их CA в доверие тестового браузера и CLI. Используйте в URL порты из `PUBLIC_GW_VALUES`.
-
-```bash
-kubectl -n prt-envoy port-forward --address=127.0.0.1 service/public-gw-envoy 443:443 9096:9096
-```
+Штатная [приёмка из Pod admin](../../../docs/deployment/openbao-kind.md#приёмка-из-pod-admin) использует опубликованные адреса и CA. Отдельная настройка DNS и хранилища доверия на рабочей станции для этой проверки не требуется.
 
 Проверьте, что `internal-gw` имеет тип `ClusterIP`. С уже запущенного неадминистративного Pod проверьте отказ TCP к внутреннему шлюзу и напрямую к `iori-api-maintenance:10443`. Через `iori-admin-0` проверьте доступ с личным mTLS и JWT Kaname и отказ при отсутствии каждого из удостоверений. С публичного адреса путь обслуживания `/v1/vault-intents:close` должен вернуть `404`.
 
-Проверьте один кластер PostgreSQL `iori-postgres` с двумя Ready экземплярами и опубликованный `WALAdmission`. В `prt-iori` сверяйте `iori-api`, `iori-controller`, `iori-acl-controller`, `iori-proxy` и `iori-admin-0`. Затем выполните самостоятельную регистрацию через Kaname, выдачу ограниченного доступа к своему Project, вход через CLI и маршрут до Ready по [матрице приёмки](../../../docs/product/production/quality.md#живые-условия-d1d6-и-сквозные-прогоны). Прямые обращения к зависимостям используйте только для проверок.
+Проверьте один кластер PostgreSQL `iori-postgres` с двумя Ready экземплярами и опубликованный `WALAdmission`. В `prt-iori` сверяйте обе реплики `iori-gateway`, `iori-api`, `iori-controller`, `iori-acl-controller`, `iori-proxy` и `iori-admin-0`. Затем выполните самостоятельную регистрацию через Kaname, выдачу ограниченного доступа к своему Project, вход через CLI и маршрут до Ready по [матрице приёмки](../../../docs/product/production/quality.md#живые-условия-d1d6-и-сквозные-прогоны). Прямые обращения к зависимостям используйте только для проверок.
 
 До прогона пользовательского деплоя найдите в `ValidatingWebhookConfiguration` запись Kyverno, у которой путь `clientConfig.service.path` оканчивается на `/iori-base-signed-images`. Сверьте `failurePolicy: Fail` и условие `iori-account-namespace`. Подтвердите допуск подписанного digest и отказ для неподписанного образа. [Матрица допуска Kyverno](../../kyverno-admission/README.md#матрица-приёмки)
 

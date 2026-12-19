@@ -1,19 +1,6 @@
 # Публикация образов приложений Iori в Kind
 
-Релиз `application-publisher` устанавливает внутренний HTTPS-сервис в
-`prt-oci-publish`. Ему нужны готовый релиз `bao-certificates` в том же
-namespace, установленный Zot в `prt-zot` и доступный по TLS bootstrap-реестр.
-Iori API обращается к сервису с клиентским сертификатом из своего релиза
-`bao-certificates` после решения Kaname по запросу на публикацию.
-
-```bash
-helm install --create-namespace --wait --timeout 5m application-publisher ./application-publisher \
-  --namespace prt-oci-publish \
-  --set-string "adapterImage=$IORI_ADAPTER_IMAGE" \
-  --set-string "toolingImage=$IORI_PUBLISHER_TOOLING_IMAGE" \
-  --set-string "source.registry=$IORI_BOOTSTRAP_REGISTRY" \
-  --set-file "source.caPEM=$IORI_BOOTSTRAP_REGISTRY_CA"
-```
+В [порядке установки Kind](../../../../../docs/deployment/openbao-kind.md#последовательность-установки) родительский чарт `iori-oci-publish` устанавливается после Kaname. Релиз `application-publisher` включает внутренний HTTPS-сервис и сертификаты в `prt-oci-publish`. Для работы требуются Zot, сборочный TLS-реестр и опубликованные в `prt-kaname` открытые данные федерации. Iori API обращается к издателю с клиентским сертификатом после проверки полномочий в Kaname.
 
 Оба образа должны быть доступны узлам Kind по точным ссылкам `@sha256`.
 Образ адаптера должен содержать команду `application-publisher`. Образ
@@ -21,8 +8,7 @@ helm install --create-namespace --wait --timeout 5m application-publisher ./appl
 доверенный `IPv4:port`. Сертификат bootstrap-реестра должен содержать этот
 IPv4 в SAN. В `source.caPEM` передаётся открытая цепочка CA для реестра.
 
-Установите `iori-kind-identity` в `prt-kaname` до этого релиза. Helm сверяет
-неизменяемые `bao-certificates-trust` и `iori-kind-identity-config`, адреса
+Job `iori-kind-identity` входит в релиз `kaname`. Helm сверяет неизменяемую ConfigMap `iori-kind-identity-config`, доверенные CA из Bundle trust-manager, адреса
 Service Kubernetes и Zot и готовые адреса в `default/kubernetes` EndpointSlice.
 Чарт сверяет единственный готовый IPv4-адрес API с ранее опубликованным
 адресом федерации. Для подключения к API NetworkPolicy разрешает только
@@ -34,7 +20,8 @@ HTTPS выдаёт cert-manager. Контроллер использует ко�
 Kubernetes для чтения и создания Job и ServiceAccount в `prt-oci-publish`.
 
 Сервис создаёт Job по поступившему запросу. Pod Job получает отдельный
-сертификат подписи `tls-application-publisher`, а также короткоживущий
+сертификат подписи `tls-iori-application-publisher-signer` из Secret
+`tls-application-publisher`, а также короткоживущий
 токен своей учётной записи для Zot. Правила сети разрешают Job читать
 bootstrap-реестр, публиковать в Zot и обращаться к кластерному DNS.
 `helm install --wait` подтверждает готовность управляющего сервиса и

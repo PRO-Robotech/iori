@@ -1,40 +1,16 @@
 # Первичная инициализация ключей в OpenBao
 
-Релиз `bao-agent-keys` устанавливается отдельно в `prt-iori`, `prt-kaname` и
-`prt-envoy` после настройки ролей Kubernetes Auth и каталога KV v2 в OpenBao.
-Чарту нужны `adapterImage` с SHA-256 digest и доступ Helm на чтение публичного
-`ConfigMap/openbao-ca` в `prt-openbao`. Источником CA служит неизменяемый
-ConfigMap релиза `openbao-materials`.
+В [профиле Kind](../../../../../docs/deployment/openbao-kind.md#последовательность-установки) установочный Job `bao-agent-keys` входит в три родительских чарта. Helm создаёт Job при установке релиза. Контроллер Job запускает два Pod последовательно. У каждого пространства имён своя роль Kubernetes Auth в OpenBao.
+
+| Релиз | Пространство имён | Назначение ключей |
+| --- | --- | --- |
+| `envoy` | `prt-envoy` | HMAC для входа через OIDC |
+| `kaname` | `prt-kaname` | Защита JWKS, второго фактора и почтовых кодов |
+| `iori` | `prt-iori` | Защита сессий CLI, курсоров, проверок изменений и запросов к хранилищу |
 
 ## Порядок установки
 
-Подготовьте материалы приложения и установите `bao-agent-keys`
-непосредственно перед соответствующим Helm-релизом.
-Используйте `--wait` без `--wait-for-jobs`. Обычный Job ожидает первый Pod
-приложения, пока Helm завершает установку подготовительного релиза.
-
-```bash
-helm install --create-namespace --wait bao-agent-keys "$prereq/helm/bao-agent-keys" -n prt-kaname \
-  --set-string "adapterImage=$IORI_ADAPTER_IMAGE"
-# Затем helm install kaname в prt-kaname.
-
-helm install --create-namespace --wait bao-agent-keys "$prereq/helm/bao-agent-keys" -n prt-iori \
-  --set-string "adapterImage=$IORI_ADAPTER_IMAGE"
-# Затем helm install iori в prt-iori.
-
-helm install --create-namespace --wait bao-agent-keys "$prereq/helm/bao-agent-keys" -n prt-envoy \
-  --set-string "adapterImage=$IORI_ADAPTER_IMAGE" \
-  --set-string "envoyGatewayImage=$IORI_ENVOY_GATEWAY_IMAGE"
-helm install --create-namespace --wait --no-hooks envoy "$prereq/helm/gateway-helm-v1.10.1.tgz" -n prt-envoy \
-  -f "$prereq/envoy-gateway.yaml" \
-  --set topologyInjector.enabled=false,config.envoyGateway.provider.kubernetes.proxyTopologyInjector.disabled=true \
-  --set-string "global.images.envoyGateway.image=$IORI_ENVOY_GATEWAY_IMAGE"
-```
-
-`IORI_ENVOY_GATEWAY_IMAGE` — образ Iori Envoy Gateway с поддержкой файла
-HMAC и закреплённым SHA-256 digest. Политика допуска в `prt-envoy` принимает
-точно этот образ. После установки приложения проверьте завершение Job
-`bao-agent-keys` в его namespace.
+Используйте общую последовательность выше. Для каждого из трёх Job ожидается `Complete` и два успешных завершения. Проверяйте UID и владельца Helm вместе с состоянием Job. При перезапуске приложений OpenBao Agent читает существующие значения.
 
 ## Выпуск и повторное использование ключей
 

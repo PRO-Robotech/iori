@@ -71,8 +71,10 @@ def assemble(repository, output):
 
         installation = scratch / "chart"
         installation.mkdir()
-        for item in ("Chart.yaml", "values.yaml", "README.md"):
+        for item in ("Chart.yaml", "values.yaml"):
             shutil.copy2(HERE / item, installation / item)
+        # Keep the standalone chart reproducible as the parent installation guide evolves.
+        shutil.copy2(HERE / "README.md.in", installation / "README.md")
         shutil.copytree(HERE / "templates", installation / "templates")
         (installation / "files").mkdir()
         dependency = installation / "upstream/kaname"
