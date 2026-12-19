@@ -218,12 +218,17 @@ func (p *WorkloadPlanPolicy) readManagedApplied(ctx context.Context, candidate *
 	if !ok {
 		return WorkloadPlanPolicyEvidence{}, ErrProjectionUnavailable
 	}
-	stage = "applied-policy"
-	head, err := prefetched.readAuthorized(ctx)
+	stage = "applied-opening-head"
+	head, err := prefetched.readAuthorizedForDigest(ctx, complete.digest)
 	if err != nil {
 		return WorkloadPlanPolicyEvidence{}, err
 	}
-	applied, err := p.applied.readVerifiedFromApplied(ctx, key, candidate.rules, head)
+	stage = "applied-native-acl"
+	if err := p.applied.verifyNativeACL(ctx, key, candidate.rules, head); err != nil {
+		return WorkloadPlanPolicyEvidence{}, err
+	}
+	stage = "applied-closing-head"
+	applied, err := p.applied.confirmVerifiedApplied(ctx, key, head)
 	if err != nil {
 		return WorkloadPlanPolicyEvidence{}, err
 	}

@@ -21,18 +21,35 @@ func TestManagedPlanPolicyPrefetchPreservesAuthorizationAndWALBracket(t *testing
 	for _, tc := range []struct {
 		name                                  string
 		passiveReady, passiveWaitsForFallback bool
+		stalePassiveHead, currentHeadStale    bool
 		rejectInventory, denyCandidate        bool
 		cancelRequest, advanceHead            bool
+		openingPending, driftNative           bool
 		pendingHead, disabledHead             bool
-		passiveErr, wantErr                   error
+		passiveErr, candidateErr, wantErr     error
 		wantSteps                             []string
 	}{
 		{name: "confirmed passive head", passiveReady: true, wantSteps: prefetched},
 		{name: "passive read waits for local flush", passiveWaitsForFallback: true, wantSteps: fallback},
 		{name: "passive read fails", passiveReady: true, passiveErr: ErrProjectionUnavailable, wantSteps: fallback},
+		{name: "stale passive digest is replaced before native verification", stalePassiveHead: true, wantSteps: fallback},
+		{name: "current digest remains stale after the authorized read", stalePassiveHead: true, currentHeadStale: true,
+			wantErr: ErrProjectionNotReady, wantSteps: fallback[:len(fallback)-1]},
+		{name: "fallback digest is stale", currentHeadStale: true,
+			wantErr: ErrProjectionNotReady, wantSteps: fallback[:len(fallback)-1]},
+		{name: "stale passive digest with pending current head", stalePassiveHead: true, openingPending: true,
+			wantErr: ErrProjectionNotReady, wantSteps: fallback[:len(opening)+1]},
+		{name: "native ACL drifts after the stale digest is replaced", stalePassiveHead: true, driftNative: true,
+			wantErr: ErrProjectionNotReady, wantSteps: fallback[:len(fallback)-1]},
+		{name: "closing head changes after the stale digest is replaced", stalePassiveHead: true, pendingHead: true,
+			wantErr: ErrProjectionNotReady, wantSteps: fallback},
 		{name: "inventory unavailable", rejectInventory: true, wantErr: ErrProjectionUnavailable, wantSteps: opening[:1]},
-		{name: "exact candidate denied", passiveReady: true, denyCandidate: true, wantErr: ErrProjectionNotReady, wantSteps: opening},
+		{name: "exact candidate denied", stalePassiveHead: true, denyCandidate: true, wantErr: ErrProjectionNotReady, wantSteps: opening},
+		{name: "candidate authorization fails", stalePassiveHead: true, candidateErr: ErrProjectionUnavailable,
+			wantErr: ErrProjectionUnavailable, wantSteps: opening},
 		{name: "caller cancels", cancelRequest: true, wantErr: ErrProjectionUnavailable, wantSteps: opening},
+		{name: "caller cancels with a stale passive digest", stalePassiveHead: true, cancelRequest: true,
+			wantErr: ErrProjectionUnavailable, wantSteps: opening},
 		{name: "head advances before exact candidate authorization", passiveReady: true, advanceHead: true,
 			wantErr: ErrProjectionUnavailable, wantSteps: prefetched},
 		{name: "closing head pending", passiveReady: true, pendingHead: true, wantErr: ErrProjectionNotReady, wantSteps: prefetched},
@@ -56,6 +73,12 @@ func TestManagedPlanPolicyPrefetchPreservesAuthorizationAndWALBracket(t *testing
 				initial, err := writer.Reconcile(t.Context(), slot.key)
 				if err != nil {
 					t.Fatal(err)
+				}
+				passiveHead, wantApplied := initial, initial
+				staleDigest := journalTestDigest("a")
+				if tc.stalePassiveHead {
+					passiveHead.Digest = staleDigest
+					wantApplied.Number++
 				}
 
 				ctx, cancel := context.WithTimeout(t.Context(), time.Second)
@@ -81,7 +104,7 @@ func TestManagedPlanPolicyPrefetchPreservesAuthorizationAndWALBracket(t *testing
 						close(started)
 						select {
 						case <-release:
-							return initial, tc.passiveErr
+							return passiveHead, tc.passiveErr
 						case <-readCtx.Done():
 							if tc.passiveWaitsForFallback {
 								select {
@@ -97,6 +120,9 @@ func TestManagedPlanPolicyPrefetchPreservesAuthorizationAndWALBracket(t *testing
 					steps = append(steps, "native ACL")
 					f.journal.pending = tc.pendingHead
 					f.journal.disabled = tc.disabledHead
+					if tc.driftNative {
+						f.native.policy = "invalid native policy"
+					}
 				}
 				bindings := slot.bindings
 				calls := 0
@@ -110,8 +136,8 @@ func TestManagedPlanPolicyPrefetchPreservesAuthorizationAndWALBracket(t *testing
 					if tc.cancelRequest {
 						cancel()
 					}
-					if tc.denyCandidate {
-						return false, nil
+					if tc.denyCandidate || tc.candidateErr != nil {
+						return false, tc.candidateErr
 					}
 					return bindings.AuthorizeRuntimeBindings(ctx, request)
 				})
@@ -126,17 +152,21 @@ func TestManagedPlanPolicyPrefetchPreservesAuthorizationAndWALBracket(t *testing
 					if tc.rejectInventory {
 						return Desired{}, ErrProjectionUnavailable
 					}
-					if tc.passiveReady {
+					if tc.passiveReady || tc.stalePassiveHead {
 						close(release)
 						synctest.Wait()
 					}
-					if tc.advanceHead {
+					if tc.advanceHead || tc.stalePassiveHead {
 						f.journal.revision.Number++
 					}
+					if tc.currentHeadStale {
+						f.journal.revision.Digest = staleDigest
+					}
+					f.journal.pending = tc.openingPending
 					return source.ReadDesired(ctx, key)
 				}
 				got, err := inventory.ReadManagedPlanPolicy(ctx, writer.reader, current, &plan)
-				if !errors.Is(err, tc.wantErr) || (tc.wantErr == nil && (!got.valid() || got.Applied != initial)) ||
+				if !errors.Is(err, tc.wantErr) || (tc.wantErr == nil && (!got.valid() || got.Applied != wantApplied)) ||
 					(tc.wantErr != nil && got != (WorkloadPlanPolicyEvidence{})) {
 					t.Fatalf("managed policy proof = %+v, %v, want error %v", got, err, tc.wantErr)
 				}

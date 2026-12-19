@@ -168,24 +168,35 @@ func (p *appliedHeadPrefetch) stop() {
 }
 
 func (p *appliedHeadPrefetch) readAuthorized(ctx context.Context) (Revision, error) {
+	return p.readAuthorizedForDigest(ctx, "")
+}
+
+// readAuthorizedForDigest replaces a confirmed passive head whose digest is
+// already known to differ from the current inventory. The standard read then
+// provides the opening head for the same proof.
+func (p *appliedHeadPrefetch) readAuthorizedForDigest(ctx context.Context, expectedDigest string) (Revision, error) {
 	defer p.stop()
-	if ctx.Err() != nil {
-		guardtiming.RecordOwnerACLReason(ctx, guardtiming.OwnerACLRequestEnded)
-		return Revision{}, ErrProjectionUnavailable
-	}
-	if p.result != nil {
+	if ctx.Err() == nil && p.result != nil {
 		select {
 		case head := <-p.result:
 			p.cancel()
 			p.result = nil
 			if head.err == nil {
-				return head.revision, nil
+				stale := expectedDigest != "" && head.revision.Digest != expectedDigest &&
+					head.revision.Number > 0 && journalDigestPattern.MatchString(head.revision.Digest)
+				if !stale {
+					return head.revision, nil
+				}
 			}
 		default:
 			// The authorized read can advance a flush boundary the passive
 			// read is waiting on. Start it before joining the canceled read.
 			p.cancel()
 		}
+	}
+	if ctx.Err() != nil {
+		guardtiming.RecordOwnerACLReason(ctx, guardtiming.OwnerACLRequestEnded)
+		return Revision{}, ErrProjectionUnavailable
 	}
 	return p.journal.ReadApplied(ctx, p.key)
 }
@@ -197,6 +208,10 @@ func (r *Reader) readVerifiedFromApplied(ctx context.Context, key ProjectionKey,
 	if err := r.verifyNativeACL(ctx, key, required, before); err != nil {
 		return Revision{}, err
 	}
+	return r.confirmVerifiedApplied(ctx, key, before)
+}
+
+func (r *Reader) confirmVerifiedApplied(ctx context.Context, key ProjectionKey, before Revision) (Revision, error) {
 	after, err := r.journal.ReadApplied(ctx, key)
 	if err != nil {
 		return Revision{}, fmt.Errorf("step=read_closing_head: %w", err)
