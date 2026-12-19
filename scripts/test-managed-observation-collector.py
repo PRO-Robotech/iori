@@ -236,5 +236,7 @@ class ManagedObservationCollectorTests(unittest.TestCase):
         self.assertGreaterEqual(batches, 2)
 
 
+del RENDER
+
 if __name__ == "__main__":
     unittest.main()
