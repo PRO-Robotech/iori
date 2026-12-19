@@ -354,6 +354,13 @@ func writeProfileSuccess(stdout, stderr io.Writer, name string, expires time.Tim
 
 func writeRequestError(stderr io.Writer, meta ioriclient.ResponseMeta, err error) {
 	fmt.Fprintln(stderr, err)
+	var remote *ioriclient.APIError
+	if errors.As(err, &remote) && remote.Reason == "DATABASE_REQUESTS_IMMUTABLE" && len(remote.FieldViolations) == 1 {
+		switch field := remote.FieldViolations[0].Field; field {
+		case "/databaseRequests", "/spec/databaseRequests":
+			fmt.Fprintf(stderr, "%s violates the database order contract. Keep all previously accepted request IDs and classes, then validate the spec again.\n", field)
+		}
+	}
 	if meta.RequestID != "" {
 		fmt.Fprintln(stderr, "Iori request ID", meta.RequestID)
 	}

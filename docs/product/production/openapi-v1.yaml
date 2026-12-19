@@ -4720,6 +4720,7 @@ components:
                 - UNSUPPORTED
                 - INCOMPATIBLE
                 - NOT_AVAILABLE
+                - CONFLICT
           minItems: 1
           maxItems: 16
     GoogleRpcStatus:

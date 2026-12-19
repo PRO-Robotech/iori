@@ -120,8 +120,8 @@ func TestAdminProjectListsVisibleProjectsAndReusesVerifiedGrantReceipt(t *testin
 			_ = json.NewEncoder(w).Encode(map[string]any{"subject": adminProjectSubject, "userId": adminProjectUserID,
 				"accounts": []map[string]string{{"accountId": adminProjectAccount, "accountName": "Personal"}}})
 		case "/iam/v1/projects":
-			if r.URL.Query().Get("accountId") != adminProjectAccount {
-				t.Error("a different account was queried")
+			if r.URL.Query().Has("accountId") || r.URL.Query().Get("pageSize") != "25" {
+				t.Error("project visibility must be determined by Kaname across accounts")
 			}
 			if r.URL.Query().Get("pageToken") == "" {
 				_, _ = io.WriteString(w, `{"projects":[],"nextPageToken":"next=page"}`)

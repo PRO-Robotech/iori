@@ -303,3 +303,37 @@ func configureReadCommandFixture(t *testing.T, directory string, handler http.Ha
 	writeFixture(t, filepath.Join(profileDir, "fixture.json"), profileJSON)
 	return private
 }
+
+func TestGetCatalogVaultMetadataOnly(t *testing.T) {
+	secret := vaultReadFixtureMetadata("secret", vaultReadTestSecret, "registered")
+	config := vaultReadFixtureMetadata("config", vaultReadTestConfig, "pending")
+	for _, tc := range []struct {
+		args, uri, response, want string
+		code                      int
+	}{
+		{"get secrets --env " + vaultReadTestEnvironment + " --page-size 1", "secrets?environmentId=" + vaultReadTestEnvironment + "&pageSize=1", `{"secrets":[` + secret + `]}`, "registered", 0},
+		{"get configs --env " + vaultReadTestEnvironment + " -o wide", "configs?environmentId=" + vaultReadTestEnvironment, `{"configs":[` + config + `]}`, vaultReadTestEnvironment, 0},
+		{"get config " + vaultReadTestConfig + " -o name", "configs/" + vaultReadTestConfig, `{"config":` + config + `}`, "config/" + vaultReadTestConfig, 0},
+		{"get secret/" + vaultReadTestSecret, "secrets/" + vaultReadTestSecret, secret, vaultReadTestVersion, 0},
+		{"get secret " + vaultReadTestSecret + " -o json", "secrets/" + vaultReadTestSecret, secret, `"kind":"secret"`, 0},
+		{"get config/" + vaultReadTestConfig + " -o json", "configs/" + vaultReadTestConfig, `{"config":` + config + `,"values":` + vaultReadTestValues + `}`, "", 1},
+	} {
+		t.Run(tc.args, func(t *testing.T) {
+			var calls atomic.Int32
+			configureReadCommandFixture(t, protectedFixtureDir(t), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				if r.Method != "GET" || r.URL.RequestURI() != "/iori/v1/"+tc.uri {
+					t.Error("unexpected metadata request")
+				}
+				fmt.Fprint(w, tc.response)
+			}))
+			var out, diag bytes.Buffer
+			code := run(t.Context(), strings.Fields(tc.args), &out, &diag)
+			if calls.Load() != 1 || code != tc.code || !strings.Contains(out.String(), tc.want) ||
+				(code == 0 && diag.Len() != 0) || (code != 0 && out.Len() != 0) || strings.Contains(out.String()+diag.String(), vaultReadTestValue) ||
+				(!strings.HasSuffix(tc.args, "-o json") && strings.Contains(out.String(), "password")) {
+				t.Fatalf("metadata read returned code %d after %d calls with %d+%d bytes", code, calls.Load(), out.Len(), diag.Len())
+			}
+		})
+	}
+}

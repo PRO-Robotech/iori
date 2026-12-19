@@ -80,9 +80,10 @@ type Verifier struct {
 
 // Verified содержит удостоверение, канонические ID и сведения о сроке и уровне входа.
 type Verified struct {
-	Credential ioriclient.Credential
-	ExpiresAt  time.Time
-	ACR        string
+	Credential    ioriclient.Credential
+	ExpiresAt     time.Time
+	ACR           string
+	ActiveAccount string
 }
 
 // New закрепляет ключи издателя из файлов оператора один раз для данного профиля.
@@ -285,9 +286,10 @@ func (v *Verifier) identity(raw string, claims jsonObject, now time.Time) (Verif
 		return Verified{}, ErrCredential
 	}
 	return Verified{
-		Credential: ioriclient.Credential{Bearer: raw, SubjectID: kind + ":" + subject, ClientID: client},
-		ExpiresAt:  expires,
-		ACR:        acr,
+		Credential:    ioriclient.Credential{Bearer: raw, SubjectID: kind + ":" + subject, ClientID: client},
+		ExpiresAt:     expires,
+		ACR:           acr,
+		ActiveAccount: account,
 	}, nil
 }
 

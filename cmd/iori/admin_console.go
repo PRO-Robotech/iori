@@ -24,7 +24,7 @@ import (
 const (
 	adminWorkRoot     = "/work"
 	adminJWKSURL      = "https://kaname-internal.prt-kaname.svc.cluster.local:9097/.well-known/kaname/jwks.json"
-	adminConsoleUsage = "Usage: iori admin console\nUse regular Iori commands without the iori prefix. Use put NAME to enter a file, help for commands and exit to erase the session."
+	adminConsoleUsage = "Usage: iori admin console\nUse regular Iori commands with or without the iori prefix. Use put NAME to enter a file, help for commands and exit to erase the session."
 )
 
 var errAdminTrust = errors.New("cannot verify the installed Kaname and Iori login profiles")
@@ -201,16 +201,43 @@ func adminSession(ctx context.Context, root string, p profile, stdin io.Reader, 
 		if len(args) == 0 {
 			continue
 		}
+		// Commands copied from the regular CLI follow the same allowlist
+		// and attached-session checks as commands typed at this prompt.
+		if len(args) > 1 && args[0] == "iori" {
+			args = args[1:]
+		}
 		switch args[0] {
 		case "exit":
 			return exit
 		case "help":
+			if len(args) > 1 {
+				switch args[1] {
+				case "project":
+					fmt.Fprintln(stdout, adminProjectUsage)
+					exit = 0
+				case "workload", "web":
+					if !attached {
+						fmt.Fprintln(stderr, "This command requires iori admin attach console.")
+						exit = 2
+						continue
+					}
+					if args[1] == "workload" {
+						fmt.Fprintln(stdout, adminWorkloadUsage)
+					} else {
+						fmt.Fprintln(stdout, adminWebUsage)
+					}
+					exit = 0
+				default:
+					exit = showHelp(args[1:], true, stdout, stderr)
+				}
+				continue
+			}
 			fmt.Fprintln(stdout, adminProjectUsage)
 			if attached {
 				fmt.Fprintln(stdout, adminWorkloadUsage)
 				fmt.Fprintln(stdout, adminWebUsage)
 			}
-			fmt.Fprintln(stdout, usage)
+			exit = showHelp(nil, true, stdout, stderr)
 		case "web":
 			if !attached {
 				fmt.Fprintln(stderr, "Web commands require iori admin attach console.")
@@ -245,11 +272,11 @@ func adminSession(ctx context.Context, root string, p profile, stdin io.Reader, 
 				continue
 			}
 			fallthrough
-		case "auth", "app", "env", "spec", "operation", "status", "logs", "deploy", "rollback", "promote", "resume", "secret", "config", "image":
+		case "get", "auth", "app", "env", "spec", "operation", "status", "logs", "deploy", "rollback", "promote", "resume", "secret", "config", "image":
 			if attached {
 				exit = runAttachedAdminCommand(ctx, args, stdout, stderr)
 			} else {
-				exit = run(ctx, args, stdout, stderr)
+				exit = runStandardCommand(ctx, args, true, stdout, stderr)
 			}
 		default:
 			fmt.Fprintln(stderr, "Unknown console command. Use help for the Iori commands.")

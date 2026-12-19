@@ -143,6 +143,7 @@ func TestAdminSessionErasesCredentialsAndUserFiles(t *testing.T) {
 	}{
 		{"put config.json\n{\"v\":\"private-fixture-data\"}\n.\nhelp\nexit\n", 0},
 		{"put config.json\nprivate-fixture-data\n", 3}, {"put ../outside\n", 2}, {"admin pod\n", 2},
+		{"iori admin pod\n", 2}, {"iori get --help\nexit\n", 0},
 	} {
 		var out, diagnostics bytes.Buffer
 		got := adminSession(t.Context(), sessionRoot, profile{}, strings.NewReader(tc.input), &out, &diagnostics)
@@ -207,12 +208,13 @@ func TestAttachedAdminConsoleOnlyAllowsAuditListWithInstalledProfile(t *testing.
 	}
 	root := protectedFixtureDir(t)
 	ctx := context.WithValue(t.Context(), adminTunnelWorkspaceKey{}, root)
-	input := strings.NewReader("audit list --help\naudit list --env " + auditTestEnv +
+	input := strings.NewReader("iori get --help\niori get projects --profile another\naudit list --help\naudit list --env " + auditTestEnv +
 		" --profile another\naudit delete --env " + auditTestEnv + "\nexit\n")
 	var output, diagnostics bytes.Buffer
 	code := adminSession(ctx, root, profile{}, input, &output, &diagnostics)
-	if code != 2 || !strings.Contains(output.String(), "iori audit list --env ID") ||
-		!strings.Contains(diagnostics.String(), "The attached console uses the installed Iori profile.") ||
+	if code != 2 || !strings.Contains(output.String(), "get projects") || strings.Contains(output.String(), "iori get") ||
+		!strings.Contains(output.String(), "audit list --env ID") || strings.Contains(output.String(), "iori audit list") ||
+		strings.Count(diagnostics.String(), "The attached console uses the installed Iori profile.") != 2 ||
 		!strings.Contains(diagnostics.String(), "Use audit list --env ID.") {
 		t.Fatalf("unexpected audit console result %d, stdout %q, stderr %q", code, &output, &diagnostics)
 	}

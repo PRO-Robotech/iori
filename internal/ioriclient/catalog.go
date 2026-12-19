@@ -19,6 +19,26 @@ type CatalogPage struct {
 	Token *string
 }
 
+// GetApplication reads an application by its exact ID.
+func (c *Client) GetApplication(ctx context.Context, id string) (*ioriv1.Application, ResponseMeta, error) {
+	if !applicationID.MatchString(id) {
+		return nil, ResponseMeta{}, inputError("invalid Iori application ID")
+	}
+	raw, meta, err := c.do(ctx, http.MethodGet, applicationListPath+"/"+id, nil, nil, "")
+	if err != nil {
+		return nil, meta, err
+	}
+	result := new(ioriv1.Application)
+	var fields map[string]json.RawMessage
+	var createdAt string
+	if wireJSON.Unmarshal(raw, result) != nil || result.GetId() != id || !validCatalogApplication(result) ||
+		json.Unmarshal(raw, &fields) != nil || fields["workloadEnrollment"] != nil || fields["workload_enrollment"] != nil ||
+		json.Unmarshal(fields["createdAt"], &createdAt) != nil || !operationTimeUTC.MatchString(createdAt) {
+		return nil, meta, protocolError("invalid Iori application response")
+	}
+	return result, meta, nil
+}
+
 func (c *Client) ListApplications(ctx context.Context, projectID string, page CatalogPage) (*ioriv1.ListApplicationsResponse, ResponseMeta, error) {
 	if !kanameID.MatchString(projectID) {
 		return nil, ResponseMeta{}, inputError("invalid Iori project ID")
@@ -38,8 +58,7 @@ func (c *Client) ListApplications(ctx context.Context, projectID string, page Ca
 		return nil, meta, invalid
 	}
 	for _, app := range result.Applications {
-		if app.GetProjectId() != projectID || !applicationID.MatchString(app.GetId()) || !kanameID.MatchString(app.GetAccountId()) ||
-			!validCatalogResource(app.GetName(), app.GetRegistration()) || app.GetCreatedAt().CheckValid() != nil {
+		if app.GetProjectId() != projectID || !validCatalogApplication(app) {
 			return nil, meta, invalid
 		}
 	}
@@ -104,6 +123,11 @@ func validCatalogPage(raw []byte, arrayName string, count int, next *string) boo
 	}
 	_, hasNext := object["nextPageToken"]
 	return hasNext == (next != nil) && (next == nil || tokenValid(*next))
+}
+
+func validCatalogApplication(app *ioriv1.Application) bool {
+	return applicationID.MatchString(app.GetId()) && kanameID.MatchString(app.GetAccountId()) && kanameID.MatchString(app.GetProjectId()) &&
+		validCatalogResource(app.GetName(), app.GetRegistration()) && app.GetCreatedAt().CheckValid() == nil
 }
 
 func validCatalogResource(name, registration string) bool {

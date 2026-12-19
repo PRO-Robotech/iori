@@ -11,6 +11,7 @@ import (
 	"mime"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 
 	operation "github.com/PRO-Robotech/corelib/api/corelib/operation"
@@ -22,12 +23,16 @@ import (
 )
 
 const (
-	projectBindingPath    = "/iam/v1/accessBindings"
-	projectScope          = "iam.project"
-	projectGrantMetadata  = "type.googleapis.com/kaname.cloud.iam.v1.CreateAccessBindingMetadata"
-	projectGrantResponse  = "type.googleapis.com/kaname.cloud.iam.v1.AccessBinding"
-	projectReadLimit      = 128 << 10
-	projectOperationLimit = 16 << 10
+	projectBindingPath   = "/iam/v1/accessBindings"
+	projectScope         = "iam.project"
+	projectGrantMetadata = "type.googleapis.com/kaname.cloud.iam.v1.CreateAccessBindingMetadata"
+	projectGrantResponse = "type.googleapis.com/kaname.cloud.iam.v1.AccessBinding"
+	projectReadLimit     = 128 << 10
+	// Project also carries both label maps, even when we display only its
+	// identity. Bound a page separately from WhoAmI and operation replies.
+	projectCatalogPageSize  = 25
+	projectCatalogPageLimit = 2 << 20
+	projectOperationLimit   = 16 << 10
 )
 
 var ErrProjectGrantConflict = errors.New("Kaname reports an existing exact grant whose binding ID must be verified")
@@ -49,39 +54,45 @@ func (c *ChildRegistrationClient) ListKanameProjects(ctx context.Context, subjec
 	if me.GetSubject() != subject || me.GetSubject() != "user:"+me.GetUserId() || !ids.IsValid(me.GetUserId(), "usr") {
 		return nil, protocolError("Kaname project catalog returned a different user")
 	}
-	projects := make([]KanameProject, 0)
-	seenAccounts, seenProjects := map[string]bool{}, map[string]bool{}
+	// A direct grant on one project does not imply membership of its
+	// parent account. Use WhoAmI only to label accounts already visible to
+	// this user. ProjectService.List authorizes the projects themselves.
+	accountNames := make(map[string]string, len(me.GetAccounts()))
 	for _, account := range me.GetAccounts() {
-		accountID := account.GetAccountId()
-		if !ids.IsValid(accountID, "acc") || seenAccounts[accountID] {
+		id := account.GetAccountId()
+		if _, duplicate := accountNames[id]; duplicate || !ids.IsValid(id, "acc") {
 			return nil, protocolError("Kaname project catalog returned an invalid account")
 		}
-		seenAccounts[accountID] = true
-		query := url.Values{"accountId": {accountID}, "pageSize": {"100"}}
-		seenTokens := map[string]bool{}
-		for {
-			var page iamv1.ListProjectsResponse
-			if err := c.projectRequest(ctx, http.MethodGet, "/iam/v1/projects", query, nil, subject, projectReadLimit, &page); err != nil {
-				return nil, err
-			}
-			for _, project := range page.GetProjects() {
-				id := project.GetId()
-				if !ids.IsValid(id, "prj") || project.GetAccountId() != accountID || project.GetName() == "" || seenProjects[id] {
-					return nil, protocolError("Kaname returned a project outside the requested account or page")
-				}
-				seenProjects[id] = true
-				projects = append(projects, KanameProject{ID: id, Name: project.GetName(), AccountID: accountID, AccountName: account.GetAccountName()})
-			}
-			token := page.GetNextPageToken()
-			if token == "" {
-				break
-			}
-			if len(token) > 4096 || seenTokens[token] {
-				return nil, protocolError("Kaname project catalog returned an invalid page cursor")
-			}
-			seenTokens[token] = true
-			query.Set("pageToken", token)
+		accountNames[id] = account.GetAccountName()
+	}
+	projects := make([]KanameProject, 0)
+	seenProjects, seenTokens := map[string]bool{}, map[string]bool{}
+	query := url.Values{"pageSize": {strconv.Itoa(projectCatalogPageSize)}}
+	for {
+		var page iamv1.ListProjectsResponse
+		if err := c.projectRequest(ctx, http.MethodGet, "/iam/v1/projects", query, nil, subject, projectCatalogPageLimit, &page); err != nil {
+			return nil, err
 		}
+		if len(page.GetProjects()) > projectCatalogPageSize {
+			return nil, protocolError("Kaname project catalog exceeded the requested page size")
+		}
+		for _, project := range page.GetProjects() {
+			id, accountID := project.GetId(), project.GetAccountId()
+			if !ids.IsValid(id, "prj") || !ids.IsValid(accountID, "acc") || project.GetName() == "" || seenProjects[id] {
+				return nil, protocolError("Kaname returned an invalid or repeated project")
+			}
+			seenProjects[id] = true
+			projects = append(projects, KanameProject{ID: id, Name: project.GetName(), AccountID: accountID, AccountName: accountNames[accountID]})
+		}
+		token := page.GetNextPageToken()
+		if token == "" {
+			break
+		}
+		if len(token) > 4096 || seenTokens[token] {
+			return nil, protocolError("Kaname project catalog returned an invalid page cursor")
+		}
+		seenTokens[token] = true
+		query.Set("pageToken", token)
 	}
 	return projects, nil
 }

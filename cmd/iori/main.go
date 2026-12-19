@@ -30,6 +30,11 @@ import (
 const usage = `Usage:
   iori profile set NAME --api-url HTTPS_ORIGIN --portal-url HTTPS_ORIGIN [--ca-file PATH] [--trust-file PATH]
   iori auth login [--vault | --registration] [--profile NAME] [--acr ACR] [--no-browser [--callback-port PORT]]
+  iori auth status [--profile NAME] [-o table|json]
+  iori get projects|apps|envs [--project ID | --app ID] [-o table|wide|name|json]
+  iori get app APP_ID | iori get env ENV_ID [-o table|wide|name|json]
+  iori get databases|secrets|configs --env ENV_ID [-o table|wide|name|json]
+  iori get secret SECRET_ID | iori get config CONFIG_ID [-o table|wide|name|json]
   iori app list --project ID [--page-size N] [--page-token TOKEN] [--output json]
   iori env list --app ID [--page-size N] [--page-token TOKEN] [--output json]
   iori app create --project ID [--name NAME] [--env-name NAME] [--intent-file PATH] [--reserve-only]
@@ -66,7 +71,8 @@ const usage = `Usage:
   iori admin --help
   iori kubelet-credential-provider --registry HOST[:PORT] [--carrier-image IMAGE@sha256:DIGEST]
 
-Standard commands accept --profile NAME and --output json.
+Standard commands accept --profile NAME and -o json (or --output json).
+Use iori help COMMAND for command-specific help.
 For Kaname-backed registration, sign in with iori auth login and iori auth login --registration.
 For protected Vault requests, sign in with iori auth login and iori auth login --vault.
 For file credentials, set IORI_VAULT_TOKEN_FILE and IORI_VAULT_AUDIENCE.
@@ -74,7 +80,7 @@ Set IORI_VAULT_CLIENT_ID if the Vault token uses a separate human OAuth client.`
 
 type command struct {
 	name, profile, output, envID, specFile, revision, operationID, pageToken string
-	intentFile, preconditionFile, fromEnv, parentID                          string
+	intentFile, preconditionFile, fromEnv, parentID, resourceID              string
 	vaultID, vaultName, valuesFile, outFile                                  string
 	reservation                                                              ioriclient.ReservationWrite
 	assignment                                                               ioriclient.AssignmentWrite
@@ -106,6 +112,8 @@ func main() {
 func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if len(args) > 0 {
 		switch args[0] {
+		case "help":
+			return showHelp(args[1:], false, stdout, stderr)
 		case "admin":
 			return runAdmin(ctx, args[1:], os.Stdin, stdout, stderr)
 		case "kubelet-credential-provider":
@@ -114,16 +122,27 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			return runInstallKyvernoRegistryHelper(args[1:], stderr)
 		}
 	}
+	return runStandardCommand(ctx, args, false, stdout, stderr)
+}
+
+func runStandardCommand(ctx context.Context, args []string, inside bool, stdout, stderr io.Writer) int {
 	cmd, err := parseCommand(args)
 	if errors.Is(err, flag.ErrHelp) {
-		fmt.Fprintln(stdout, usage)
-		return 0
+		return showHelp(args, inside, stdout, stderr)
 	}
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 2
 	}
+	return runParsedCommand(ctx, cmd, stdout, stderr)
+}
+
+func runParsedCommand(ctx context.Context, cmd command, stdout, stderr io.Writer) int {
 	switch cmd.name {
+	case "project list":
+		return runGetProjects(ctx, cmd, stdout, stderr)
+	case "auth status":
+		return runAuthStatus(ctx, cmd, stdout, stderr)
 	case "auth login":
 		return runAuthLogin(ctx, cmd, stdout, stderr)
 	case "profile set":
@@ -150,6 +169,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		}
 		revision = &number
 	}
+	var err error
 	var spec *ioriv1.ApplicationSpec
 	if cmd.name == "spec validate" {
 		spec, err = readSpec(cmd.specFile)
@@ -173,6 +193,10 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	var metadata ioriclient.ResponseMeta
 	code = 0
 	switch cmd.name {
+	case "app get":
+		result, metadata, err = client.GetApplication(ctx, cmd.resourceID)
+	case "env get", "database list":
+		result, metadata, err = client.GetEnvironment(ctx, cmd.resourceID)
 	case "app list":
 		result, metadata, err = client.ListApplications(ctx, cmd.parentID, cmd.catalogPage)
 	case "env list":
@@ -212,7 +236,20 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		}
 	}
 	if result != nil {
-		if err := writeResult(stdout, cmd.name, result); err != nil {
+		var writeErr error
+		switch cmd.name {
+		case "database list":
+			writeErr = writeDatabaseOrderCatalog(stdout, cmd.output, result.(*ioriv1.EnvironmentView))
+			if errors.Is(writeErr, errDatabaseOrderTargets) {
+				fmt.Fprintln(stderr, writeErr)
+				return 1
+			}
+		case "app get", "env get", "app list", "env list":
+			writeErr = writeCatalogResult(stdout, stderr, cmd, result)
+		default:
+			writeErr = writeResult(stdout, cmd.name, result)
+		}
+		if writeErr != nil {
 			fmt.Fprintln(stderr, "cannot write the Iori response")
 			return 1
 		}
@@ -239,10 +276,26 @@ func parseCommand(args []string) (command, error) {
 	if profile == "" {
 		profile = "default"
 	}
+	if cmd.name == "get" {
+		return parseGet(args, profile)
+	}
 	flags := flag.NewFlagSet(cmd.name, flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	flags.StringVar(&cmd.profile, "profile", profile, "Iori profile")
-	flags.StringVar(&cmd.output, "output", "json", "output format")
+	defaultOutput := "json"
+	if cmd.name == "auth status" {
+		defaultOutput = "table"
+	}
+	flags.StringVar(&cmd.output, "output", defaultOutput, "output format")
+	flags.StringVar(&cmd.output, "o", defaultOutput, "output format")
+	if cmd.name == "auth status" {
+		if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {
+			return cmd, err
+		} else if err != nil || flags.NArg() != 0 || !profileName.MatchString(cmd.profile) || (cmd.output != "table" && cmd.output != "json") {
+			return cmd, errors.New("use iori auth status [--profile NAME] [-o table|json]")
+		}
+		return cmd, nil
+	}
 	if cmd.name == "auth login" || cmd.name == "profile set" {
 		return parseProfileCommand(&cmd, flags, args)
 	}

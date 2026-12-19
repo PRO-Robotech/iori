@@ -82,7 +82,7 @@ func checkAdminWeb(ctx context.Context, client adminWebReader, transport *http.T
 	env, snap := view.GetEnvironment(), view.GetCurrent()
 	components := snap.GetSpec().GetComponents()
 	if env.GetId() != id || env.GetRegistration() != "confirmed" || snap.GetRevision() <= 0 || len(components) != 1 {
-		return zero, errors.New("A confirmed environment with one deployed web component is required. Use env get and status.")
+		return zero, errors.New("A confirmed environment with one deployed web component is required. Use get env ENV_ID and status --env ENV_ID.")
 	}
 	app := components[0]
 	path := app.GetReadinessProbe().GetPath()

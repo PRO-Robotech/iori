@@ -97,6 +97,17 @@ func (p profile) vaultCredentialProvider(name string, primaryFileMode bool) (ior
 }
 
 func (p profile) vaultFileProvider() (ioriclient.CredentialProvider, error) {
+	read, err := p.verifiedVaultFileProvider()
+	if err != nil {
+		return nil, err
+	}
+	return func(ctx context.Context) (ioriclient.Credential, error) {
+		verified, err := read(ctx)
+		return verified.Credential, err
+	}, nil
+}
+
+func (p profile) verifiedVaultFileProvider() (func(context.Context) (ioricred.Verified, error), error) {
 	tokenFile := os.Getenv(vaultTokenFileEnv)
 	audience := os.Getenv(vaultAudienceEnv)
 	clientID, clientSet := os.LookupEnv(vaultClientIDEnv)
@@ -117,7 +128,17 @@ func (p profile) vaultFileProvider() (ioriclient.CredentialProvider, error) {
 	if err != nil {
 		return nil, errors.New("Iori Vault credential verification profile is invalid")
 	}
-	return vaultAudienceProvider(verifier.FileProvider(tokenFile), audience), nil
+	read := verifier.VerifiedFileProvider(tokenFile)
+	return func(ctx context.Context) (ioricred.Verified, error) {
+		verified, err := read(ctx)
+		if err != nil {
+			return ioricred.Verified{}, err
+		}
+		if !directKanameAudience(verified.Credential.Bearer, audience) {
+			return ioricred.Verified{}, ioricred.ErrCredential
+		}
+		return verified, nil
+	}, nil
 }
 
 func vaultAudienceProvider(source ioriclient.CredentialProvider, audience string) ioriclient.CredentialProvider {

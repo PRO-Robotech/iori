@@ -71,7 +71,12 @@ func runVaultRead(ctx context.Context, cmd command, stdout, stderr io.Writer) in
 			return 1
 		}
 	}
-	if err := writeResult(stdout, cmd.name, result); err != nil {
+	if cmd.output == "json" {
+		err = writeResult(stdout, cmd.name, result)
+	} else {
+		err = writeCatalogResult(stdout, stderr, cmd, result)
+	}
+	if err != nil {
 		fmt.Fprintln(stderr, "cannot write the Iori response")
 		return 1
 	}

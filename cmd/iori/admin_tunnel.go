@@ -341,8 +341,7 @@ func validAdminTunnelFile(workspace, path string) bool {
 func runAttachedAdminCommand(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	cmd, err := parseCommand(args)
 	if errors.Is(err, flag.ErrHelp) {
-		fmt.Fprintln(stdout, usage)
-		return 0
+		return showHelp(args, true, stdout, stderr)
 	}
 	if err != nil {
 		fmt.Fprintln(stderr, err)
@@ -367,5 +366,5 @@ func runAttachedAdminCommand(ctx context.Context, args []string, stdout, stderr 
 		cmd.login.callbackPort = adminTunnelCallback
 		return runAuthLogin(ctx, cmd, stdout, stderr)
 	}
-	return run(ctx, args, stdout, stderr)
+	return runParsedCommand(ctx, cmd, stdout, stderr)
 }

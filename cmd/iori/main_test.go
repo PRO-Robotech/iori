@@ -90,11 +90,22 @@ func TestCommandsUseSignedFileCredential(t *testing.T) {
 				t.Error("validation was sent as a mutation")
 			}
 			fmt.Fprint(w, `{"valid":true,"normalizationVersion":"1","spec":`+declaration+`}`)
+		case "/iori/v1/applications/" + applicationID, "/iori/v1/environments/" + environmentID:
+			if r.Method != http.MethodGet || r.URL.RawQuery != "" || r.Header.Get("Idempotency-Key") != "" {
+				t.Error("get did not address a single read-only resource")
+			}
+			if strings.HasSuffix(r.URL.Path, applicationID) {
+				fmt.Fprintf(w, `{"id":%q,"accountId":"acc00000000000000001","projectId":"prj00000000000000001","name":"example-app","registration":"confirmed","createdAt":"2026-11-28T00:00:00Z"}`, applicationID)
+			} else {
+				fmt.Fprintf(w, `{"environment":{"id":%q,"accountId":"acc00000000000000001","projectId":"prj00000000000000001","applicationId":%q,"name":"prod","registration":"confirmed","createdAt":"2026-11-28T00:00:00Z"},"specState":"absent","writePrecondition":"private-catalog-precondition"}`, environmentID, applicationID)
+			}
 		case "/iori/v1/applications", "/iori/v1/environments":
 			if r.Method != http.MethodGet || r.Header.Get("Idempotency-Key") != "" {
 				t.Error("catalog list was not sent as a read")
 			}
 			switch r.URL.RequestURI() {
+			case "/iori/v1/applications?projectId=prj00000000000000001":
+				fmt.Fprintf(w, `{"applications":[{"id":%q,"accountId":"acc00000000000000001","projectId":"prj00000000000000001","name":"example-app","registration":"confirmed","createdAt":"2026-11-28T00:00:00Z"}]}`, applicationID)
 			case "/iori/v1/applications?pageSize=1&projectId=fixture.project":
 				fmt.Fprintf(w, `{"applications":[{"id":%q,"accountId":"account","projectId":"fixture.project",`+
 					`"name":"example-app","registration":"confirmed","createdAt":"2026-11-28T00:00:00Z"}],"nextPageToken":%q}`, applicationID, cursor)
@@ -180,10 +191,33 @@ func TestCommandsUseSignedFileCredential(t *testing.T) {
 			}
 		}
 	})
+	for _, tc := range []struct {
+		args       []string
+		want, hint string
+	}{
+		{[]string{"get", "apps", "--project", "prj00000000000000001"}, "REGISTRATION", ""},
+		{[]string{"get", "app", applicationID, "-o", "name"}, "app/" + applicationID, ""},
+		{[]string{"get", "envs", "--app", applicationID, "--page-size", "0"}, "pending", "nextPageToken"},
+		{[]string{"get", "env", environmentID, "-o", "wide"}, "absent", ""},
+		{[]string{"get", "environment", environmentID, "--output=json"}, `"specState":"absent"`, ""},
+		{[]string{"get", "app/" + applicationID}, applicationID, ""},
+		{[]string{"get", "env/" + environmentID}, environmentID, ""},
+		{[]string{"get", "databases", "--env", environmentID, "-o", "json"}, `"databases":[]`, ""},
+	} {
+		var result, diag bytes.Buffer
+		before := calls.Load()
+		code := run(t.Context(), tc.args, &result, &diag)
+		if code != 0 || calls.Load() != before+1 || !strings.Contains(result.String(), tc.want) ||
+			(tc.hint == "" && diag.Len() != 0) || !strings.Contains(diag.String(), tc.hint) ||
+			strings.Contains(result.String()+diag.String(), "private-catalog-precondition") || strings.Contains(result.String(), token) {
+			t.Fatalf("command %v failed with %d, stdout %s, stderr %s", tc.args, code, &result, &diag)
+		}
+	}
+	beforeMissing := calls.Load()
 	t.Setenv("IORI_TOKEN_FILE", filepath.Join(directory, "missing-token"))
 	diagnostics.Reset()
 	if code := run(t.Context(), []string{"operation", "get", "--id", operationID}, &out, &diagnostics); code != 3 ||
-		out.Len() != 0 || calls.Load() != 5 || strings.Contains(diagnostics.String(), "missing-token") {
+		out.Len() != 0 || calls.Load() != beforeMissing || strings.Contains(diagnostics.String(), "missing-token") {
 		t.Fatalf("file credential failure did not stop the call, code %d", code)
 	}
 }

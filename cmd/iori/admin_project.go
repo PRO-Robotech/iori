@@ -12,7 +12,6 @@ import (
 	"io"
 	"os"
 	"slices"
-	"strings"
 
 	"github.com/PRO-Robotech/corelib/ids"
 	iamv1 "github.com/PRO-Robotech/kaname/pkg/api/kaname/cloud/iam/v1"
@@ -104,58 +103,19 @@ func runAdminProject(ctx context.Context, args []string, stdout, stderr io.Write
 }
 
 func executeAdminProject(ctx context.Context, options adminProjectOptions, stdout, stderr io.Writer) error {
-	if _, file := os.LookupEnv("IORI_TOKEN_FILE"); file || vaultFileMode() {
-		return errors.New("project commands require the console's browser login and registration login")
-	}
 	name := os.Getenv("IORI_PROFILE")
 	if name == "" {
 		name = "default"
 	}
-	path, err := profilePath(name)
+	catalog, err := readProjectCatalog(ctx, name)
+	if errors.Is(err, errProjectCatalogFileMode) {
+		return errors.New("project commands require the console's browser login and registration login")
+	}
 	if err != nil {
 		return err
 	}
-	primary, err := loadProfile(path)
-	if err != nil {
-		return err
-	}
-	native, err := primary.registrationLoginProfile()
-	if err != nil {
-		return err
-	}
-	verifier, err := primary.verifier()
-	if err != nil {
-		return err
-	}
-	primaryPath, err := credentialPath(name)
-	if err != nil {
-		return err
-	}
-	primaryCredentials := storedCredentialProvider(verifier, primary, primaryPath, false)
-	current, err := primaryCredentials(ctx)
-	userID, user := strings.CutPrefix(current.SubjectID, "user:")
-	if err != nil || !user || !ids.IsValid(userID, "usr") {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		return errors.New("project commands require the current Iori browser login")
-	}
-	actor := credentialActor(current)
-	nativeCredentials, err := primary.registrationCredentialProvider(name, actor, verifier, native)
-	if err != nil {
-		return err
-	}
-	kaname, err := ioriclient.NewChildRegistrationClient(ioriclient.ChildRegistrationConfig{
-		Origin: native.Audience, CAFile: native.CAFile, Credentials: nativeCredentials,
-	})
-	if err != nil {
-		return err
-	}
-	defer kaname.CloseIdleConnections()
-	projects, err := kaname.ListKanameProjects(ctx, actor.SubjectID)
-	if err != nil {
-		return err
-	}
+	defer catalog.kaname.CloseIdleConnections()
+	projects := catalog.projects
 	if !options.grant {
 		return json.NewEncoder(stdout).Encode(struct {
 			Projects []ioriclient.KanameProject `json:"projects"`
@@ -172,8 +132,8 @@ func executeAdminProject(ctx context.Context, options adminProjectOptions, stdou
 	project := projects[index]
 	grants := adminProjectReadGrants(project.ID, reader, controller)
 	if options.reservation != "" {
-		reservationGrants, err := adminProjectReservationGrants(ctx, primary, actorProvider(primaryCredentials, actor),
-			userID, project, options.reservation, options.application, controller)
+		reservationGrants, err := adminProjectReservationGrants(ctx, catalog.primary, catalog.primaryCredentials,
+			catalog.userID, project, options.reservation, options.application, controller)
 		if err != nil {
 			return err
 		}
@@ -183,7 +143,7 @@ func executeAdminProject(ctx context.Context, options adminProjectOptions, stdou
 	if err != nil {
 		return err
 	}
-	return applyAdminProjectGrants(ctx, kaname, native.Audience, state, actor.SubjectID, grants, stdout, stderr)
+	return applyAdminProjectGrants(ctx, catalog.kaname, catalog.registrationOrigin, state, "user:"+catalog.userID, grants, stdout, stderr)
 }
 
 func adminProjectReadGrants(project, reader, controller string) []ioriclient.KanameProjectGrant {

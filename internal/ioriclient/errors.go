@@ -181,6 +181,8 @@ func (e *APIError) Is(target error) bool {
 	return e.ambiguous && target == ErrAmbiguous
 }
 
+const databaseRequestsImmutable = "DATABASE_REQUESTS_IMMUTABLE"
+
 var reasonCodes = map[string]codes.Code{
 	"AUTHN_REQUIRED":                  codes.Unauthenticated,
 	"BAD_REQUEST":                     codes.InvalidArgument,
@@ -195,6 +197,7 @@ var reasonCodes = map[string]codes.Code{
 	"BARRIER_REQUIRED":                codes.FailedPrecondition,
 	"BARRIER_MISMATCH":                codes.FailedPrecondition,
 	"RUN_KEY_CONFLICT":                codes.FailedPrecondition,
+	databaseRequestsImmutable:         codes.FailedPrecondition,
 	"IMAGE_UNAVAILABLE_TO_TARGET":     codes.FailedPrecondition,
 	"REFERENCE_UNAVAILABLE_TO_TARGET": codes.FailedPrecondition,
 	"OPERATION_TERMINAL":              codes.FailedPrecondition,
@@ -223,6 +226,7 @@ func parseAPIError(raw []byte, httpStatus int, challenge Challenge, mutation boo
 	}
 	code := codes.Code(status.GetCode())
 	result := &APIError{HTTPStatus: httpStatus, Code: code, ambiguous: mutation && httpStatus >= 500}
+	var badRequests []*errdetails.BadRequest
 	for _, detail := range status.GetDetails() {
 		switch detail.GetTypeUrl() {
 		case "type.googleapis.com/google.rpc.ErrorInfo":
@@ -235,7 +239,7 @@ func parseAPIError(raw []byte, httpStatus int, challenge Challenge, mutation boo
 			if detail.UnmarshalTo(bad) != nil {
 				return unexpectedResponse(httpStatus, mutation)
 			}
-			result.readViolations(bad)
+			badRequests = append(badRequests, bad)
 		}
 	}
 	if result.Reason == "" && (code != codes.Unauthenticated || challenge.Kind != ChallengeInsufficientACR) {
@@ -252,6 +256,15 @@ func parseAPIError(raw []byte, httpStatus int, challenge Challenge, mutation boo
 	if expectedHTTPStatus != httpStatus {
 		return unexpectedResponse(httpStatus, mutation)
 	}
+	if result.Reason == databaseRequestsImmutable {
+		if len(status.GetDetails()) != 2 || len(badRequests) != 1 || !result.readDatabaseRequestsConflict(badRequests[0], mutation) {
+			return unexpectedResponse(httpStatus, mutation)
+		}
+		return result
+	}
+	for _, bad := range badRequests {
+		result.readViolations(bad)
+	}
 	return result
 }
 
@@ -259,14 +272,32 @@ func (e *APIError) readInfo(info *errdetails.ErrorInfo) bool {
 	if info.GetDomain() != apierror.Domain || reasonCodes[info.GetReason()] != e.Code {
 		return false
 	}
+	metadata := info.GetMetadata()
+	if info.GetReason() == databaseRequestsImmutable &&
+		(len(metadata) != 2 || metadata["nextAction"] != "fix_input" || metadata["retryable"] != "false") {
+		return false
+	}
 	e.Reason = info.GetReason()
-	switch action := info.GetMetadata()["nextAction"]; action {
+	switch action := metadata["nextAction"]; action {
 	case "reauthenticate", "choose_context", "request_access", "complete_registration",
 		"fix_input", "reread_target", "use_new_key", "retry_same_request", "contact_operator", "contact_dependency_owner",
 		"inspect_bindings", "choose_name":
 		e.NextAction = action
 	}
-	e.Retryable = e.Reason != "RESOURCE_LIMIT" && info.GetMetadata()["retryable"] == "true"
+	e.Retryable = e.Reason != "RESOURCE_LIMIT" && metadata["retryable"] == "true"
+	return true
+}
+
+func (e *APIError) readDatabaseRequestsConflict(bad *errdetails.BadRequest, mutation bool) bool {
+	field := "/databaseRequests"
+	if mutation {
+		field = "/spec/databaseRequests"
+	}
+	violations := bad.GetFieldViolations()
+	if len(violations) != 1 || violations[0].GetField() != field || violations[0].GetReason() != "CONFLICT" {
+		return false
+	}
+	e.FieldViolations = []FieldViolation{{Field: field, Reason: "CONFLICT"}}
 	return true
 }
 
