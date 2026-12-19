@@ -4,6 +4,7 @@
 package apiconfig
 
 import (
+	"context"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
@@ -15,6 +16,8 @@ import (
 	"github.com/PRO-Robotech/iori/internal/kanameauthority"
 	"github.com/PRO-Robotech/iori/internal/kanameregistry"
 	"github.com/PRO-Robotech/iori/internal/referencemeta"
+	"github.com/PRO-Robotech/iori/internal/store"
+	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
 )
 
 // DatabaseRegistrationRuntime derives environment offers, binding
@@ -22,23 +25,40 @@ import (
 // authorities. The provider probe belongs to the writer. The metadata
 // process never receives a database provisioning credential.
 type DatabaseRegistrationRuntime struct {
-	Kaname    KanameAuthorities
-	IAM       KanameScopedPeer
-	Model     kanameregistry.ModelPin
-	Probe     dborderowner.DatabaseProviderProbe
-	Workloads []dbordereffect.DatabaseComponentProfile
+	Kaname          KanameAuthorities
+	IAM             KanameScopedPeer
+	Model           kanameregistry.ModelPin
+	Probe           dborderowner.DatabaseProviderProbe
+	Workloads       []dbordereffect.DatabaseComponentProfile
+	ResolveWorkload DatabaseMetadataWorkloadResolver
 }
 
+// DatabaseMetadataWorkloadResolver selects a component profile from the
+// current trusted target enrollment. The workloaddelivery.Scope is a selector.
+// The installed approver independently verifies the active target and identity.
+type DatabaseMetadataWorkloadResolver func(context.Context, workloaddelivery.Scope) (dbordereffect.DatabaseComponentProfile, error)
+
 func (cfg DatabaseOrderMetadataRuntime) validGrantProfile() bool {
-	if r := cfg.Registered; r != nil {
-		return cfg.Declaration == nil && cfg.Workload == nil && cfg.PrimaryKVMount != "" && cfg.PrimaryKVMount != cfg.Registry.Vault.KVMount &&
-			r.Probe != nil && len(r.Workloads) > 0
+	r := cfg.Registered
+	if r == nil {
+		return cfg.ResolveScope == nil && (cfg.Declaration != nil || cfg.Workload != nil) &&
+			(cfg.Workload != nil) == (cfg.PrimaryKVMount != "")
 	}
-	return (cfg.Declaration != nil || cfg.Workload != nil) && (cfg.Workload != nil) == (cfg.PrimaryKVMount != "")
+	if cfg.Declaration != nil || cfg.Workload != nil || cfg.PrimaryKVMount == "" || cfg.PrimaryKVMount == cfg.Registry.Vault.KVMount {
+		return false
+	}
+	if cfg.ResolveScope == nil {
+		return r.ResolveWorkload == nil && r.Probe != nil && len(r.Workloads) > 0
+	}
+	registry := cfg.Registry
+	return r.ResolveWorkload != nil && r.Probe == nil && len(r.Workloads) == 0 &&
+		cfg.Database == (Database{}) && cfg.Issue == nil && registry.Scope.Address == (store.Address{}) &&
+		registry.ClusterID == "" && registry.NamespaceUID == "" && registry.VaultPathPrefix == ""
 }
 
 type databaseRegistrationClients struct {
 	registry     *kanameauthority.RegistrationClient
+	registration dborderowner.CheckDatabaseRegistration
 	iam          *kanameauthority.EffectReader
 	declarations []referencemeta.DatabaseOwnerPeer
 }
@@ -47,7 +67,9 @@ func (c *databaseRegistrationClients) close() error {
 	return errors.Join(c.registry.Close(), c.iam.Close())
 }
 
-func (r DatabaseRegistrationRuntime) open(server *tls.Config, peers []referencemeta.DatabaseOwnerPeer) (*databaseRegistrationClients, error) {
+func (r DatabaseRegistrationRuntime) open(server *tls.Config, peers []referencemeta.DatabaseOwnerPeer,
+	timeout time.Duration,
+) (*databaseRegistrationClients, error) {
 	iam, _, _, err := r.IAM.load()
 	if err != nil {
 		return nil, err
@@ -64,11 +86,15 @@ func (r DatabaseRegistrationRuntime) open(server *tls.Config, peers []referencem
 	if err != nil {
 		return nil, err
 	}
+	registration, err := kanameregistry.NewDatabaseRegistration(client, r.Model, timeout)
+	if err != nil {
+		return nil, errors.Join(err, client.Close())
+	}
 	checks, err := kanameauthority.OpenEffectReader(iam)
 	if err != nil {
 		return nil, errors.Join(err, client.Close())
 	}
-	return &databaseRegistrationClients{registry: client, iam: checks, declarations: declarations}, nil
+	return &databaseRegistrationClients{registry: client, registration: registration, iam: checks, declarations: declarations}, nil
 }
 
 // Both outbound clients can contact the same Kaname server. Distinct
@@ -119,18 +145,48 @@ func registeredDatabasePeers(server *tls.Config, reg, iam kanameauthority.Peer, 
 	return declarations, nil
 }
 
-func (c *databaseRegistrationClients) metadata(r DatabaseRegistrationRuntime, registry dborderowner.Config,
-	reader *dborderowner.MetadataReader, observe dborderowner.ObserveDatabaseBinding, timeout time.Duration,
+func (c *databaseRegistrationClients) metadata(r DatabaseRegistrationRuntime, scoped DatabaseMetadataScope,
+	reader *dborderowner.MetadataReader, observe dborderowner.ObserveDatabaseBinding,
 ) (*dborderowner.MetadataAuthority, referencemeta.DatabaseOfferAuthority, error) {
-	registered, err := kanameregistry.NewDatabaseRegistration(c.registry, r.Model, timeout)
-	if err != nil {
-		return nil, nil, err
-	}
-	approve, err := dbordereffect.NewInstalledDatabaseApprover(registry, r.Workloads, c.iam.CheckSubject)
-	if err != nil {
-		return nil, nil, err
+	var approve dborderowner.ApproveDatabaseWorkload
+	if r.ResolveWorkload == nil {
+		var err error
+		approve, err = dbordereffect.NewInstalledDatabaseApprover(scoped.Registry, r.Workloads, c.iam.CheckSubject)
+		if err != nil {
+			return nil, nil, err
+		}
+	} else {
+		approve = resolveDatabaseWorkload(scoped.Registry, r.ResolveWorkload, c.iam.CheckSubject)
 	}
 	return reader.RegisteredMetadata(dborderowner.RegisteredDatabaseConfig{
-		DeclarationPeers: c.declarations, Registration: registered, CheckSubject: c.iam.CheckSubject, Probe: r.Probe,
+		DeclarationPeers: c.declarations, Registration: c.registration, CheckSubject: c.iam.CheckSubject, Probe: scoped.Probe,
 	}, approve, observe)
+}
+
+func resolveDatabaseWorkload(registry dborderowner.Config, resolve DatabaseMetadataWorkloadResolver,
+	check dborderowner.DatabaseSubjectCheck,
+) dborderowner.ApproveDatabaseWorkload {
+	return func(ctx context.Context, request referencemeta.DatabaseWorkloadCheck) (dborderowner.DatabaseWorkloadApproval, error) {
+		var result dborderowner.DatabaseWorkloadApproval
+		q := request.Query
+		s := q.Scope
+		if ctx == nil || ctx.Err() != nil || databaseMetadataWorkloadScope(s) != registry.Scope ||
+			s.ClusterID != registry.ClusterID || s.VaultNamespace != registry.Vault.Namespace {
+			return result, dborderowner.ErrUnavailable
+		}
+		profile, err := resolve(ctx, s)
+		if errors.Is(err, dborderowner.ErrNotFound) && ctx.Err() == nil {
+			now := time.Now().UTC()
+			return dborderowner.DatabaseWorkloadApproval{Scope: s, ServiceAccountID: q.ServiceAccountID, ClientID: q.ClientID,
+				PrepareSpecDigest: q.PrepareSpecDigest, MeasuredAt: now, ExpiresAt: now.Add(time.Second)}, nil
+		}
+		if err != nil || ctx.Err() != nil || profile.ComponentID != s.ComponentID || profile.ProfileID != s.ProfileID || profile.ProfileDigest != s.ProfileDigest {
+			return result, dborderowner.ErrUnavailable
+		}
+		approve, err := dbordereffect.NewInstalledDatabaseApprover(registry, []dbordereffect.DatabaseComponentProfile{profile}, check)
+		if err != nil {
+			return result, err
+		}
+		return approve(ctx, request)
+	}
 }

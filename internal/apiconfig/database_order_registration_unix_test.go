@@ -10,6 +10,7 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"slices"
 	"testing"
 	"time"
@@ -18,6 +19,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
 	"github.com/PRO-Robotech/iori/internal/kanameauthority"
 	"github.com/PRO-Robotech/iori/internal/referencemeta"
+	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
 )
 
 func TestDatabaseRegistrationRequiresIndependentAuthorities(t *testing.T) {
@@ -118,5 +120,91 @@ func TestDatabaseGrantProfileIsUnambiguous(t *testing.T) {
 	cfg.Declaration = unavailableDatabaseMetadata{}
 	if !cfg.validGrantProfile() {
 		t.Fatal("separately enrolled declaration-only owner rejected")
+	}
+}
+
+func TestDynamicDatabaseGrantProfileRejectsMixedConfiguration(t *testing.T) {
+	config := DatabaseOrderMetadataRuntime{
+		PrimaryKVMount: "kv",
+		ResolveScope: func(context.Context, dborderowner.Scope) (DatabaseMetadataScope, error) {
+			return DatabaseMetadataScope{}, dborderowner.ErrNotFound
+		},
+		Registered: &DatabaseRegistrationRuntime{
+			ResolveWorkload: func(context.Context, workloaddelivery.Scope) (dbordereffect.DatabaseComponentProfile, error) {
+				return dbordereffect.DatabaseComponentProfile{}, dborderowner.ErrNotFound
+			},
+		},
+	}
+	config.Registry.Vault.KVMount = "database"
+	if !config.validGrantProfile() {
+		t.Fatal("registered dynamic profile rejected")
+	}
+	for _, change := range []func(*DatabaseOrderMetadataRuntime){
+		func(c *DatabaseOrderMetadataRuntime) { c.Registered = nil },
+		func(c *DatabaseOrderMetadataRuntime) { c.Registered.ResolveWorkload = nil },
+		func(c *DatabaseOrderMetadataRuntime) {
+			c.Registered.Workloads = []dbordereffect.DatabaseComponentProfile{{ComponentID: "worker"}}
+		},
+		func(c *DatabaseOrderMetadataRuntime) {
+			c.Registered.Probe = func(context.Context, dborderowner.Scope, string) (time.Time, error) {
+				return time.Now(), nil
+			}
+		},
+		func(c *DatabaseOrderMetadataRuntime) { c.Database.DSNFile = "static-dsn" },
+		func(c *DatabaseOrderMetadataRuntime) { c.Registry.Scope.Address.AccountID = "acc00000000000000001" },
+		func(c *DatabaseOrderMetadataRuntime) { c.Registry.ClusterID = "static-cluster" },
+		func(c *DatabaseOrderMetadataRuntime) { c.Registry.NamespaceUID = "static-namespace" },
+		func(c *DatabaseOrderMetadataRuntime) { c.Registry.VaultPathPrefix = "static-prefix" },
+	} {
+		bad := config
+		registered := *config.Registered
+		bad.Registered = &registered
+		change(&bad)
+		if bad.validGrantProfile() {
+			t.Fatal("mixed or incomplete dynamic configuration accepted")
+		}
+	}
+}
+
+func TestDynamicDatabaseWorkloadResolutionPinsEnvironmentClusterAndVault(t *testing.T) {
+	scope := metadataDispatchScope("acc00000000000000001")
+	registry := dborderowner.Config{Scope: scope, ClusterID: "cluster", Vault: metadataDispatchVault()}
+	request := metadataDispatchWorkload(scope)
+	for _, tc := range []struct {
+		name      string
+		change    func(*workloaddelivery.Scope)
+		wantCalls int
+		wantErr   error
+	}{
+		{name: "current scope", wantCalls: 1},
+		{name: "foreign installation", change: func(s *workloaddelivery.Scope) { s.InstallationID = "foreign" }, wantErr: dborderowner.ErrUnavailable},
+		{name: "foreign account", change: func(s *workloaddelivery.Scope) { s.AccountID = "acc00000000000000002" }, wantErr: dborderowner.ErrUnavailable},
+		{name: "foreign project", change: func(s *workloaddelivery.Scope) { s.ProjectID = "prj00000000000000002" }, wantErr: dborderowner.ErrUnavailable},
+		{name: "foreign application", change: func(s *workloaddelivery.Scope) { s.ApplicationID = "iap-00000000000000002" }, wantErr: dborderowner.ErrUnavailable},
+		{name: "foreign environment", change: func(s *workloaddelivery.Scope) { s.EnvironmentID = "ien-00000000000000002" }, wantErr: dborderowner.ErrUnavailable},
+		{name: "foreign cluster", change: func(s *workloaddelivery.Scope) { s.ClusterID = "foreign" }, wantErr: dborderowner.ErrUnavailable},
+		{name: "foreign Vault namespace", change: func(s *workloaddelivery.Scope) { s.VaultNamespace = "foreign" }, wantErr: dborderowner.ErrUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q := request
+			if tc.change != nil {
+				tc.change(&q.Query.Scope)
+			}
+			var calls int
+			approve := resolveDatabaseWorkload(registry, func(_ context.Context, got workloaddelivery.Scope) (dbordereffect.DatabaseComponentProfile, error) {
+				calls++
+				if got != request.Query.Scope {
+					t.Fatal("foreign workload selector reached the installed resolver")
+				}
+				return dbordereffect.DatabaseComponentProfile{}, dborderowner.ErrNotFound
+			}, func(context.Context, string, string, string) (bool, error) {
+				t.Fatal("absence or scope mismatch reached IAM")
+				return false, nil
+			})
+			result, err := approve(t.Context(), q)
+			if !errors.Is(err, tc.wantErr) || calls != tc.wantCalls || result.Slots != nil {
+				t.Fatalf("approval=%+v, err=%v, resolver calls=%d", result, err, calls)
+			}
+		})
 	}
 }
