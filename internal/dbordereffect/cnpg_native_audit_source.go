@@ -67,12 +67,15 @@ var (
 func NewCNPGNativeAuditSource(cfg CNPGNativeAuditSourceConfig) (*CNPGNativeAuditSource, error) {
 	if !cfg.APIServer.valid() || !observedNamespaceValid(cfg.Namespace) || cfg.ReadCut == nil ||
 		len(cfg.CutPublicKey) != ed25519.PublicKeySize || bytes.Equal(cfg.CutPublicKey, make([]byte, ed25519.PublicKeySize)) ||
-		!filepath.IsAbs(cfg.Path) || filepath.Clean(cfg.Path) != cfg.Path || cfg.Path == "/" ||
-		len(cfg.Path) > 4096 || strings.IndexByte(cfg.Path, 0) >= 0 {
+		!validCNPGNativeAuditPath(cfg.Path) {
 		return nil, dborderowner.ErrInvalid
 	}
 	cfg.CutPublicKey = bytes.Clone(cfg.CutPublicKey)
 	return &CNPGNativeAuditSource{cfg: cfg}, nil
+}
+
+func validCNPGNativeAuditPath(path string) bool {
+	return filepath.IsAbs(path) && filepath.Clean(path) == path && path != "/" && len(path) <= 4096 && strings.IndexByte(path, 0) < 0
 }
 
 func (s *CNPGNativeAuditSource) ReadCreateAudit(ctx context.Context, query CNPGCreateAuditQuery) (CNPGCreateAuditBatch, error) {

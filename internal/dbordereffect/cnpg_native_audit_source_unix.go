@@ -17,6 +17,24 @@ import (
 )
 
 func readCNPGNativeAuditPrefix(path string, size int) ([]byte, error) {
+	file, err := openCNPGNativeAuditFile(path)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil || size <= 0 || info.Size() < int64(size) || info.Size() > cnpgWriterGuardMaxAuditFile {
+		return nil, dborderowner.ErrUnavailable
+	}
+	raw := make([]byte, size)
+	if _, err := io.ReadFull(file, raw); err != nil {
+		clear(raw)
+		return nil, dborderowner.ErrUnavailable
+	}
+	return raw, nil
+}
+
+func openCNPGNativeAuditFile(path string) (*os.File, error) {
 	directory, err := trustedfile.OpenDirectory(filepath.Dir(path))
 	if err != nil {
 		return nil, dborderowner.ErrUnavailable
@@ -27,17 +45,12 @@ func readCNPGNativeAuditPrefix(path string, size int) ([]byte, error) {
 		return nil, dborderowner.ErrUnavailable
 	}
 	file := os.NewFile(uintptr(fd), "iori-cnpg-audit")
-	defer file.Close()
 	var stat unix.Stat_t
 	if unix.Fstat(fd, &stat) != nil || stat.Mode&unix.S_IFMT != unix.S_IFREG || stat.Nlink != 1 ||
 		(stat.Uid != 0 && stat.Uid != uint32(os.Geteuid())) || stat.Mode&(unix.S_ISUID|unix.S_ISGID|unix.S_ISVTX|0137) != 0 ||
-		stat.Mode&0400 == 0 || stat.Size < int64(size) || stat.Size > cnpgWriterGuardMaxAuditFile {
+		stat.Mode&0400 == 0 || stat.Size > cnpgWriterGuardMaxAuditFile {
+		file.Close()
 		return nil, dborderowner.ErrUnavailable
 	}
-	raw := make([]byte, size)
-	if _, err := io.ReadFull(file, raw); err != nil {
-		clear(raw)
-		return nil, dborderowner.ErrUnavailable
-	}
-	return raw, nil
+	return file, nil
 }
