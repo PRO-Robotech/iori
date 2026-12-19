@@ -27,6 +27,8 @@ import (
 	operation "github.com/PRO-Robotech/corelib/api/corelib/operation"
 	"github.com/PRO-Robotech/corelib/ids"
 	iamv1 "github.com/PRO-Robotech/kaname/pkg/api/kaname/cloud/iam/v1"
+	statuspb "google.golang.org/genproto/googleapis/rpc/status"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 )
@@ -38,6 +40,9 @@ const (
 	workloadFederationClockSkew     = 30 * time.Second
 	workloadFederationMetadataType  = "type.googleapis.com/kaname.cloud.iam.v1.IssueSAKeyMetadata"
 	workloadFederationResponseType  = "type.googleapis.com/kaname.cloud.iam.v1.IssueSAKeyResponse"
+
+	// Matches SerializationConflictTerminalText in Kaname's internal/errors.
+	workloadFederationAbortText = "conflicting concurrent change, the operation was not applied; submit a new request"
 )
 
 // WorkloadFederationInput specifies one Kubernetes subject under a pinned
@@ -64,6 +69,33 @@ type WorkloadFederationTicket struct {
 	OperationID  string
 	ClientID     string
 	IntentDigest string
+}
+
+// WorkloadFederationAbort reports Kaname's terminal serialization conflict.
+// Confirms binds a GET-confirmed rollback to its original ticket.
+type WorkloadFederationAbort struct {
+	cause           error
+	confirmedTicket *WorkloadFederationTicket
+}
+
+func (a *WorkloadFederationAbort) Error() string {
+	if a == nil || a.cause == nil {
+		return "Kaname workload federation operation failed"
+	}
+	return a.cause.Error()
+}
+
+func (a *WorkloadFederationAbort) Unwrap() error {
+	if a == nil {
+		return nil
+	}
+	return a.cause
+}
+
+// Confirms reports whether PollWorkloadFederation verified the rollback for
+// this exact ticket. An abort returned by SubmitWorkloadFederation needs a poll.
+func (a *WorkloadFederationAbort) Confirms(ticket WorkloadFederationTicket) bool {
+	return a != nil && a.confirmedTicket != nil && *a.confirmedTicket == ticket
 }
 
 // WorkloadFederationReceipt identifies the completed issuance and its absolute
@@ -233,7 +265,7 @@ func (c *ChildRegistrationClient) SubmitWorkloadFederation(ctx context.Context, 
 	}
 	ticket.OperationID, ticket.ClientID = op.GetId(), clientID
 	if failure := op.GetError(); failure != nil {
-		return ticket, meta, workloadFederationOperationError(failure.GetCode())
+		return ticket, meta, workloadFederationOperationError(failure, nil)
 	}
 	if op.GetResponse() != nil {
 		if _, err := workloadFederationReceipt(op, input, ticket); err != nil {
@@ -327,14 +359,21 @@ func (c *ChildRegistrationClient) PollWorkloadFederation(ctx context.Context, in
 		return nil, meta, err
 	}
 	if failure := op.GetError(); failure != nil {
-		return nil, meta, workloadFederationOperationError(failure.GetCode())
+		return nil, meta, workloadFederationOperationError(failure, &ticket)
 	}
 	receipt, err := workloadFederationReceipt(op, input, ticket)
 	return receipt, meta, err
 }
 
-func workloadFederationOperationError(code int32) error {
-	return &requestError{message: fmt.Sprintf("Kaname workload federation operation failed (gRPC code %d)", code), code: 10}
+func workloadFederationOperationError(failure *statuspb.Status, confirmedTicket *WorkloadFederationTicket) error {
+	code := failure.GetCode()
+	safe := &requestError{message: fmt.Sprintf("Kaname workload federation operation failed (gRPC code %d)", code), code: 10}
+	// Kaname preserves optional details. Only the terminal code and exact
+	// message identify the rollback, and neither is copied into the journal.
+	if code == int32(codes.Aborted) && failure.GetMessage() == workloadFederationAbortText {
+		return &WorkloadFederationAbort{cause: safe, confirmedTicket: confirmedTicket}
+	}
+	return safe
 }
 
 func decodeWorkloadFederationOperation(raw []byte, input WorkloadFederationInput, ticket WorkloadFederationTicket) (*operation.Operation, string, error) {

@@ -164,6 +164,11 @@ func (f *workloadIdentityFixture) PollWorkloadFederation(_ context.Context, inpu
 
 func readyIdentityEnrollment(t *testing.T) (*cliintent.Journal, cliintent.Actor, *workloadIdentityFixture, *workloadIdentityRegistration) {
 	t.Helper()
+	return readyIdentityEnrollmentAt(t, "https://kaname.example")
+}
+
+func readyIdentityEnrollmentAt(t *testing.T, origin string) (*cliintent.Journal, cliintent.Actor, *workloadIdentityFixture, *workloadIdentityRegistration) {
+	t.Helper()
 	const app = "iap-00000000000000001"
 	const env = "ien-00000000000000001"
 	dir := protectedFixtureDir(t)
@@ -200,7 +205,7 @@ func readyIdentityEnrollment(t *testing.T) (*cliintent.Journal, cliintent.Actor,
 	if err != nil {
 		t.Fatal(err)
 	}
-	pin := cliintent.NativeRegistrationPin{Origin: "https://kaname.example", ClientID: "registration-cli"}
+	pin := cliintent.NativeRegistrationPin{Origin: origin, ClientID: "registration-cli"}
 	registration := nativeRegistrationDriver{pin: pin, workloadIdentity: driver,
 		registerChild: func(context.Context, ioriclient.NativeRegistrationWrite, string) (time.Time, ioriclient.ResponseMeta, error) {
 			t.Fatal("reserving trust should not call Kaname")

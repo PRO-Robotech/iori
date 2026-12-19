@@ -100,37 +100,73 @@ func (w *workloadIdentityRegistration) register(ctx context.Context, journal *cl
 	if progress.KeyIntentDigest != "" && progress.KeyIntentDigest != digest {
 		return ioriclient.ResponseMeta{}, cliintent.ErrBodyMismatch
 	}
-	if progress.KeyOperationID == "" {
-		if progress.KeyIntentDigest != "" {
-			return ioriclient.ResponseMeta{}, fmt.Errorf("%w: Kaname workload key operation ID was not received", ioriclient.ErrAmbiguous)
+	if progress.KeyOperationID == "" && progress.KeyIntentDigest != "" {
+		return ioriclient.ResponseMeta{}, fmt.Errorf("%w: Kaname workload key operation ID was not received", ioriclient.ErrAmbiguous)
+	}
+	var rollback *ioriclient.WorkloadFederationAbort
+	for {
+		if progress.KeyOperationID == "" || rollback != nil {
+			if meta, err := w.submitKey(ctx, journal, input, subjectID, digest, rollback); err != nil {
+				return meta, err
+			}
+			progress = journal.Record().NativeRegistration.WorkloadIdentity
 		}
-		ticket, meta, err := w.client.SubmitWorkloadFederation(ctx, input, subjectID, func() error {
-			progress.KeyIntentDigest = digest
-			return journal.SaveWorkloadIdentity(progress)
+		ticket := ioriclient.WorkloadFederationTicket{OperationID: progress.KeyOperationID, ClientID: progress.ClientID,
+			IntentDigest: progress.KeyIntentDigest, Origin: native.Pin.Origin, SubjectID: subjectID}
+		meta, err := pollNativeWorkloadOperation(ctx, func() (bool, ioriclient.ResponseMeta, error) {
+			receipt, meta, err := w.client.PollWorkloadFederation(ctx, input, ticket, subjectID)
+			if err != nil || receipt == nil {
+				return false, meta, err
+			}
+			progress.ExpiresAt = receipt.ExpiresAt.UTC().Format(time.RFC3339Nano)
+			return true, meta, journal.SaveWorkloadIdentity(progress)
 		})
-		if ticket.OperationID != "" {
-			progress.KeyOperationID, progress.ClientID = ticket.OperationID, ticket.ClientID
-			if saveErr := journal.SaveWorkloadIdentity(progress); saveErr != nil {
-				return meta, fmt.Errorf("%w for Kaname operation %s", saveErr, ticket.OperationID)
-			}
-		}
-		if err != nil {
-			if ticket.OperationID == "" && errors.Is(err, ioriclient.ErrNativeKanameRequestDenied) {
-				return meta, errors.Join(err, journal.ClearDeniedWorkloadSubmission())
-			}
+		// Only the original operation's authenticated GET can prove that
+		// Kaname rolled back issuance. The journal also bounds replacement
+		// to one accepted operation across crashes and explicit resumes.
+		if progress.AbortedKeyOperationID != "" || rollback != nil ||
+			!errors.As(err, &rollback) || !rollback.Confirms(ticket) {
 			return meta, err
 		}
 	}
-	ticket := ioriclient.WorkloadFederationTicket{OperationID: progress.KeyOperationID, ClientID: progress.ClientID,
-		IntentDigest: progress.KeyIntentDigest, Origin: native.Pin.Origin, SubjectID: subjectID}
-	return pollNativeWorkloadOperation(ctx, func() (bool, ioriclient.ResponseMeta, error) {
-		receipt, meta, err := w.client.PollWorkloadFederation(ctx, input, ticket, subjectID)
-		if err != nil || receipt == nil {
-			return false, meta, err
+}
+
+func (w *workloadIdentityRegistration) submitKey(ctx context.Context, journal *cliintent.Journal,
+	input ioriclient.WorkloadFederationInput, subjectID, digest string, rollback *ioriclient.WorkloadFederationAbort,
+) (ioriclient.ResponseMeta, error) {
+	var marked bool
+	ticket, meta, err := w.client.SubmitWorkloadFederation(ctx, input, subjectID, func() error {
+		var err error
+		if rollback != nil {
+			err = journal.BeginWorkloadKeyReplacement(rollback)
+		} else {
+			progress := journal.Record().NativeRegistration.WorkloadIdentity
+			progress.KeyIntentDigest = digest
+			err = journal.SaveWorkloadIdentity(progress)
 		}
-		progress.ExpiresAt = receipt.ExpiresAt.UTC().Format(time.RFC3339Nano)
-		return true, meta, journal.SaveWorkloadIdentity(progress)
+		marked = err == nil
+		return err
 	})
+	if ticket.OperationID == "" {
+		if marked && errors.Is(err, ioriclient.ErrNativeKanameRequestDenied) {
+			return meta, errors.Join(err, journal.ClearDeniedWorkloadSubmission())
+		}
+		if err == nil {
+			return meta, ioriclient.ErrAmbiguous
+		}
+		return meta, err
+	}
+	progress := journal.Record().NativeRegistration.WorkloadIdentity
+	progress.KeyOperationID, progress.ClientID = ticket.OperationID, ticket.ClientID
+	if saveErr := journal.SaveWorkloadIdentity(progress); saveErr != nil {
+		return meta, fmt.Errorf("%w for Kaname operation %s", saveErr, ticket.OperationID)
+	}
+	// A terminal response to POST still requires an independent GET.
+	var refused *ioriclient.WorkloadFederationAbort
+	if errors.As(err, &refused) {
+		return meta, nil
+	}
+	return meta, err
 }
 
 func (w *workloadIdentityRegistration) registerAccount(ctx context.Context, journal *cliintent.Journal, address cliintent.Target,
