@@ -240,6 +240,25 @@ class ManagedIssuerListenerTest(unittest.TestCase):
         self.conn.sendall.assert_not_called()
         self.assertIn("missing client certificate rejected", log.getvalue())
 
+    def test_observation_reader_requires_the_private_query_service_and_client_identity(self):
+        ns, name = "prt-observability", "iori-observability-query"
+        self.lookup["metadata"].update(name=name, namespace=ns)
+        self.lookup["spec"]["selector"] = {"app.kubernetes.io/instance": "iori-observability",
+                                           "app.kubernetes.io/part-of": "iori-observability",
+                                           "app.kubernetes.io/component": "query"}
+        self.lookup["spec"]["ports"][0]["targetPort"] = "queries"
+        self.leaves = {(ns, "tls-iori-observability-query-server"): mock.Mock(public_bytes=mock.Mock(return_value=b"issued-leaf"))}
+        self.conn.selected_alpn_protocol.return_value = "http/1.1"
+        with redirect_stdout(io.StringIO()):
+            PKI.verify_observation_listener(KUBE, self.read, self.leaves, self.root)
+        self.context.set_alpn_protocols.assert_called_once_with(["http/1.1"])
+        self.context.wrap_socket.assert_called_once_with("socket", server_hostname=f"{name}.{ns}.svc.cluster.local")
+        self.forward.assert_called_once_with(KUBE, ns, "svc/" + name, 443)
+        self.conn.recv.assert_called_once_with(1)
+        self.lookup["spec"]["selector"]["app.kubernetes.io/component"] = "collector"
+        with self.assertRaisesRegex(FAILURE, "exact private ClusterIP"):
+            PKI.verify_observation_listener(KUBE, self.read, self.leaves, self.root)
+
     def test_rejects_public_service_before_connecting(self):
         self.lookup["spec"].update(type="NodePort")
         with self.assertRaisesRegex(FAILURE, "exact private ClusterIP"):
@@ -387,7 +406,7 @@ class TrustDistributionTest(unittest.TestCase):
                                mock.call("bundles.trust.cert-manager.io"), mock.call("configmaps", "-A")])
         self.assertEqual(read.call_count, 3)
         self.assertIs(result, self.documents["configmap", PKI.TRUST_SOURCE, "-n", PKI.TRUST_NAMESPACE])
-        self.assertIn("29 Bundles and 66 exact ConfigMaps", log.getvalue())
+        self.assertIn("29 Bundles and 67 exact ConfigMaps", log.getvalue())
 
     def test_rejects_stale_projection_in_a_former_destination(self):
         documents = deepcopy(self.documents)
@@ -684,6 +703,7 @@ class MainTest(unittest.TestCase):
             mock.patch.object(PKI, "verify_iori_listeners") as listeners,
             mock.patch.object(PKI, "verify_native_admission_bundles") as admission,
             mock.patch.object(PKI, "verify_managed_issuer_listener") as issuer,
+            mock.patch.object(PKI, "verify_observation_listener") as observation,
         ):
             listeners.side_effect = lambda kube, read, leaves, root: read("pods", "-n", NAMESPACE)
             PKI.main()
@@ -701,6 +721,7 @@ class MainTest(unittest.TestCase):
         listeners.assert_called_once_with(KUBE, mock.ANY, leaves, root)
         admission.assert_called_once_with(mock.ANY, root)
         issuer.assert_called_once_with(KUBE, mock.ANY, leaves, root)
+        observation.assert_called_once_with(KUBE, mock.ANY, leaves, root)
         self.assertEqual(output.call_args_list, [
             mock.call("kubectl", "config", "current-context"),
             mock.call(*KUBE, "get", "certificates.cert-manager.io,issuers.cert-manager.io", "-A", "-o", "json", timeout=40),
@@ -725,6 +746,7 @@ class MainTest(unittest.TestCase):
             mock.patch.object(PKI, "verify_iori_listeners"),
             mock.patch.object(PKI, "verify_native_admission_bundles"),
             mock.patch.object(PKI, "verify_managed_issuer_listener"),
+            mock.patch.object(PKI, "verify_observation_listener"),
             redirect_stdout(io.StringIO()) as log,
         ):
             PKI.main()

@@ -315,7 +315,7 @@ class CertificateInventoryTest(unittest.TestCase):
     def test_system_inventory_has_one_extra_server_pair_in_prt_openbao(self):
         system = acceptance.verify_installed_certificates(self.items)
         leaves = [obj for obj in system if obj["kind"] == "Certificate"]
-        self.assertEqual(len(leaves), 61)
+        self.assertEqual(len(leaves), 62)
         self.assertEqual(sum(obj["metadata"]["namespace"] == "prt-iori" for obj in leaves), 36)
         self.assertEqual(sum(obj["metadata"]["namespace"] == "prt-kaname" for obj in leaves), 9)
         self.assertEqual(sum(obj["metadata"]["namespace"] == "prt-openbao" for obj in leaves), 4)
@@ -449,7 +449,8 @@ class CertificateInventoryTest(unittest.TestCase):
 
     def test_victoria_requires_the_serving_certificate_and_the_operator_secret(self):
         leaf, = (obj for obj in self.items if obj["kind"] == "Certificate" and
-                 obj["metadata"]["namespace"] == "prt-observability")
+                 obj["metadata"]["namespace"] == "prt-observability" and
+                 obj["metadata"]["name"] == "tls-victoria-operator-webhook-server")
         leaf["metadata"]["name"] = leaf["spec"]["secretName"]
         with self.assertRaises(acceptance.AcceptanceFailure):
             acceptance.verify_installed_certificates(self.items)

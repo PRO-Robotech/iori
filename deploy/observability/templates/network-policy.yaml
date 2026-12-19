@@ -21,7 +21,7 @@ spec:
         - podSelector:
             matchLabels:
               {{- include "iori.observability.backendLabels" (dict "Release" $.Release "Component" "collector") | nindent 14 }}
-        {{- if $.Values.queryProxy.enabled }}
+        {{- if or $.Values.queryProxy.enabled $.Values.managedObservations }}
         - podSelector:
             matchLabels:
               {{- include "iori.observability.backendLabels" (dict "Release" $.Release "Component" "query") | nindent 14 }}

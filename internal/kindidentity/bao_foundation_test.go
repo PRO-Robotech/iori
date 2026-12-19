@@ -123,6 +123,7 @@ func TestOpenBaoFoundationPlan(t *testing.T) {
 		"auth/k8s-kind/role/bao-cnpg-webhook":                             `"read"`,
 		"auth/k8s-kind/role/bao-kyverno-admission":                        `"read"`,
 		"auth/k8s-kind/role/bao-kyverno-cleanup":                          `"read"`,
+		"auth/k8s-kind/role/bao-iori-observability-query-server":          `"read"`,
 		"auth/k8s-kind/role/bao-victoria-webhook":                         `"read"`,
 		"auth/k8s-kind/role/bao-kaname-server":                            `"read"`,
 		"auth/k8s-kind/role/bao-kaname-internal":                          `"read"`,

@@ -3,7 +3,9 @@ adapterImage: ''
 clusterId: iori-kind
 kindBuildRegistry: true
 envoyNamespace: prt-envoy
-edgeWriterUsernames: []
+managedObservations: true
+edgeWriterUsernames:
+  - system:serviceaccount:prt-iori:iori-controller
 routeBindings: []
 workloadBindings: []
 storage:

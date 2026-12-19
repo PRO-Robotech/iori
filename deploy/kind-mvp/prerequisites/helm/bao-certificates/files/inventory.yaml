@@ -33,8 +33,14 @@ prt-kyverno:
         - kyverno-cleanup-controller.prt-kyverno.svc
         - kyverno-cleanup-controller.prt-kyverno.svc.cluster.local
 prt-observability:
-  peerTrust: []
+  peerTrust: [proxy-client]
   certificates:
+    iori-observability-query-server:
+      certificateName: tls-iori-observability-query-server
+      authority: backend-servers
+      usage: server auth
+      dnsNames:
+        - iori-observability-query.prt-observability.svc.cluster.local
     victoria-webhook:
       certificateName: tls-victoria-operator-webhook-server
       secretName: iori-victoria-operator-validation

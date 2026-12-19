@@ -1083,7 +1083,7 @@ def web_spec(image, *, updated=False):
 
 # Pin the public names, peers and signing roles. The local test derives this
 # digest from both packaged inventories. Installed acceptance needs no YAML parser.
-CERTIFICATE_BINDINGS_SHA256 = "44869578899299be885908c1979a2e9d2248df6ff2099fb6c83364e3e770c63f"
+CERTIFICATE_BINDINGS_SHA256 = "a3ef2094855dde83b53b936e84e015e5610681d77f7d073730a7673596cee0b2"
 
 
 def certificate_bindings_digest(items):
@@ -1979,7 +1979,7 @@ def verify_trust_manager_identity(pair):
 
 def verify_installed_certificates(items, managed=None):
     counts = {"prt-iori": 36, "prt-kaname": 9, "prt-openbao": 4, "prt-envoy": 4,
-              "prt-cnpg": 1, "prt-zot": 2, "prt-oci-publish": 2, "prt-observability": 1, "prt-kyverno": 2}
+              "prt-cnpg": 1, "prt-zot": 2, "prt-oci-publish": 2, "prt-observability": 2, "prt-kyverno": 2}
     issuers, references, leaves, outputs = set(), set(), set(), set()
     system, dynamic, trust_manager = [], [], []
     for obj in items:
@@ -2011,8 +2011,11 @@ def verify_installed_certificates(items, managed=None):
         leaves.add((ns, name))
         outputs.add((ns, spec["secretName"]))
         if ns == "prt-observability":
-            require(name == "tls-victoria-operator-webhook-server" and ref["name"] == "bao-victoria-webhook" and
-                    spec["secretName"] == "iori-victoria-operator-validation", "Victoria webhook identity differs")
+            expected = {
+                "tls-victoria-operator-webhook-server": ("bao-victoria-webhook", "iori-victoria-operator-validation"),
+                "tls-iori-observability-query-server": ("bao-iori-observability-query-server", "tls-iori-observability-query-server"),
+            }
+            require(expected.get(name) == (ref["name"], spec["secretName"]), "unexpected observability server identity")
         usage = set(spec.get("usages", ())) & {"client auth", "server auth"}
         role = {frozenset(): "signer", frozenset({"server auth"}): "server",
                 frozenset({"client auth"}): "client", frozenset({"client auth", "server auth"}): "peer"}[frozenset(usage)]
@@ -2021,7 +2024,7 @@ def verify_installed_certificates(items, managed=None):
             role = "ca"
         require(name.startswith("tls-") and name.endswith("-" + role), f"{ns}/{name} differs from its certificate usage")
     verify_trust_manager_identity(trust_manager)
-    require(not any(counts.values()) and len(leaves) == len(outputs) == len(issuers) == 61 and issuers == references,
+    require(not any(counts.values()) and len(leaves) == len(outputs) == len(issuers) == 62 and issuers == references,
             "unexpected certificate, output or issuer inventory")
     require(len(system) == 2 * len(leaves) and certificate_bindings_digest(system) == CERTIFICATE_BINDINGS_SHA256,
             "installed certificate identities, signing roles or output names differ from the Kind package")
@@ -2509,7 +2512,7 @@ class Acceptance:
         print("PASS OpenBao Kind acceptance", flush=True)
 
     def verify_certificate_inventory(self, managed_https_routes):
-        self.phase("verify 61 platform certificate pairs and the separate trust-manager webhook identity")
+        self.phase("verify 62 platform certificate pairs and the separate trust-manager webhook identity")
         certificates = self.read_kube("get", "certificates.cert-manager.io,issuers.cert-manager.io", "-A")["items"]
         if managed_https_routes:
             managed = expected_managed_https_certificates(lambda *args: self.read_kube("get", *args), managed_https_routes)

@@ -1,0 +1,66 @@
+{{- if .Values.managedObservations -}}
+{{- $writer := "system:serviceaccount:prt-iori:iori-controller" -}}
+{{- if not (deepEqual .Values.edgeWriterUsernames (list $writer)) -}}
+  {{- fail "managed observations require the installed Iori assignment controller as the sole edge writer" -}}
+{{- end -}}
+{{- $name := "iori-observation-registry" -}}
+{{- $current := lookup "v1" "ConfigMap" .Release.Namespace $name | default dict -}}
+{{- if $current -}}
+  {{- $m := $current.metadata | default dict -}}
+  {{- $a := $m.annotations | default dict -}}
+  {{- if not (and (eq $current.kind "ConfigMap") (eq $current.apiVersion "v1")
+             (eq $m.namespace .Release.Namespace) (eq $m.name $name)
+             $m.uid $m.resourceVersion (not $m.deletionTimestamp) (empty $m.ownerReferences)
+             (eq (dig "labels" "app.kubernetes.io/managed-by" "" $m) "Helm")
+             (eq (get $a "meta.helm.sh/release-name") .Release.Name)
+             (eq (get $a "meta.helm.sh/release-namespace") .Release.Namespace)
+             (eq (get $a "helm.sh/resource-policy") "keep")
+             (not $current.immutable) (empty $current.binaryData)
+             (kindIs "map" $current.data) (eq (len $current.data) 1) (get $current.data "registry.json")) -}}
+    {{- fail "cannot reuse an unowned, immutable or incomplete Iori observation registry" -}}
+  {{- end -}}
+  {{- /* Never write live tenant reservations back from a Helm snapshot. */ -}}
+{{- else -}}
+  {{- range $kind, $version := dict "VLSingle" "v1" "VMSingle" "v1beta1" -}}
+    {{- $api := printf "operator.victoriametrics.com/%s" $version -}}
+    {{- if and ($.Capabilities.APIVersions.Has (printf "%s/%s" $api $kind))
+               (lookup $api $kind $.Release.Namespace $.Release.Name) -}}
+      {{- fail "cannot allocate new observation tenant numbers over retained Victoria data without its registry" -}}
+    {{- end -}}
+  {{- end }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  annotations:
+    helm.sh/resource-policy: keep
+data:
+  registry.json: '{"version":1,"tenants":{},"routes":{},"revoked":{}}'
+---
+{{- end }}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $name }}-writer
+  namespace: {{ .Release.Namespace }}
+rules:
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [{{ $name }}]
+    verbs: [get, update]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $name }}-writer
+  namespace: {{ .Release.Namespace }}
+subjects:
+  - kind: ServiceAccount
+    name: iori-controller
+    namespace: prt-iori
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $name }}-writer
+{{- end }}

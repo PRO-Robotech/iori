@@ -1,5 +1,9 @@
 {{- $name := include "iori.observability.name" . }}
-{{- if .Values.queryProxy.enabled }}
+{{- $managed := .Values.managedObservations | default false }}
+{{- if and $managed .Values.queryProxy.enabled }}
+  {{- fail "managedObservations requires its own scoped query service" }}
+{{- end }}
+{{- if or .Values.queryProxy.enabled $managed }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -14,8 +18,10 @@ spec:
     metadata:
       labels:
         {{- include "iori.observability.backendLabels" (dict "Release" .Release "Component" "query") | nindent 8 }}
+      {{- if not $managed }}
       annotations:
         checksum/config: {{ include (print $.Template.BasePath "/query-config.yaml") . | sha256sum }}
+      {{- end }}
     spec:
       automountServiceAccountToken: false
       securityContext:
@@ -26,6 +32,11 @@ spec:
         seccompProfile:
           type: RuntimeDefault
       containers:
+        {{- if $managed }}
+        - name: query
+          image: {{ required "managed observations require the adapter image" .Values.adapterImage | quote }}
+          args: ["observation-query"]
+        {{- else }}
         - name: envoy
           {{- if .Values.kindBuildRegistry }}
           image: 172.18.0.1:30555/iori/upstream/docker.io/envoyproxy/envoy:distroless-v1.40.2@sha256:16e0d4dac937ffa34103aa6ba1013dc2030b9de2a249273c8d23c7c5c2989664
@@ -34,6 +45,7 @@ spec:
           {{- end }}
           command: [envoy]
           args: ["-c", "/etc/iori/query/envoy.yaml", "--concurrency", "1", "--log-level", "warn"]
+        {{- end }}
           ports:
             - {name: queries, containerPort: 8443}
           readinessProbe:
@@ -46,22 +58,39 @@ spec:
             readOnlyRootFilesystem: true
             capabilities: {drop: [ALL]}
           volumeMounts:
+            {{- if $managed }}
+            - {name: registry, mountPath: /etc/iori/observations, readOnly: true}
+            {{- else }}
             - {name: config, mountPath: /etc/iori/query, readOnly: true}
+            {{- end }}
             - {name: server, mountPath: /etc/iori/tls, readOnly: true}
             - {name: reader, mountPath: /etc/iori/reader, readOnly: true}
       volumes:
+        {{- if $managed }}
+        - name: registry
+          configMap:
+            name: iori-observation-registry
+            defaultMode: 0444
+            items: [{key: registry.json, path: registry.json}]
+        {{- else }}
         - name: config
           configMap: {name: {{ $name }}-query}
+        {{- end }}
         - name: server
           secret:
-            secretName: {{ .Values.queryProxy.serverCertificateSecret }}
+            secretName: {{ ternary "tls-iori-observability-query-server" (.Values.queryProxy.serverCertificateSecret | default "") $managed }}
             defaultMode: 0440
             items:
               - {key: tls.crt, path: tls.crt}
               - {key: tls.key, path: tls.key}
         - name: reader
+          {{- if $managed }}
+          configMap:
+            name: trust-proxy-client
+          {{- else }}
           secret:
             secretName: {{ .Values.queryProxy.clientCASecret }}
+          {{- end }}
             defaultMode: 0440
             items: [{key: ca.crt, path: ca.crt}]
 ---
@@ -91,10 +120,13 @@ spec:
     - from:
         - namespaceSelector:
             matchLabels:
-              kubernetes.io/metadata.name: {{ .Values.queryProxy.clientNamespace }}
+              kubernetes.io/metadata.name: {{ ternary "prt-iori" (.Values.queryProxy.clientNamespace | default "") $managed }}
           podSelector:
             matchLabels:
-              app.kubernetes.io/name: {{ .Values.queryProxy.clientAppLabel }}
+              app.kubernetes.io/name: {{ ternary "iori-api" (.Values.queryProxy.clientAppLabel | default "") $managed }}
+              {{- if $managed }}
+              app.kubernetes.io/instance: iori-api
+              {{- end }}
       ports:
         - {port: queries, protocol: TCP}
 {{- end }}

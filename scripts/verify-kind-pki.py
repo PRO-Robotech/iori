@@ -56,6 +56,7 @@ CERT_MANAGER = "system:serviceaccount:prt-cert-manager:cert-manager"
 # authorities are also read centrally. The prt-openbao entry lists central-only issuers.
 NAMESPACE_AUTHORITIES = {
     "prt-kyverno": "zot-server",
+    "prt-observability": "proxy-client",
     "prt-zot": "image-signing zot-server",
     "prt-oci-publish": "application-publisher-client application-publisher-server image-signing zot-server",
     "prt-iori": (
@@ -408,8 +409,8 @@ def verify(objects, requests, public, managed=None):
     leaves[INITIAL_SERVER].verify_directly_issued_by(leaves[BOOTSTRAP])
     require(len(authorities) == len(set(authorities.values())) == 24 and
             not key_set.intersection(authorities.values()), "intermediate key reuse or unexpected issuer count")
-    require(count == {"client": 32, "server": 18, "peer": 3, "signer": 7, "ca": 1}, "unexpected certificate roles")
-    print("PASS 61 signed requests, 61 distinct keys, 24 intermediates, 59 OpenBao leaves and 2 bootstrap certificates")
+    require(count == {"client": 32, "server": 19, "peer": 3, "signer": 7, "ca": 1}, "unexpected certificate roles")
+    print("PASS 62 signed requests, 62 distinct keys, 24 intermediates, 60 OpenBao leaves and 2 bootstrap certificates")
     return leaves, root
 
 
@@ -591,33 +592,45 @@ def pinned_tls13_context(root):
 
 
 def verify_managed_issuer_listener(kube, read, leaves, root):
-    namespace, name = MANAGED_ISSUER_NAMESPACE, MANAGED_ISSUER_SERVICE
+    name = MANAGED_ISSUER_SERVICE
+    verify_private_listener(kube, read, leaves, root, MANAGED_ISSUER_NAMESPACE, name, MANAGED_ISSUER_CERTIFICATE,
+                            {"app.kubernetes.io/name": name, "app.kubernetes.io/instance": name}, "https", "h2")
+
+
+def verify_observation_listener(kube, read, leaves, root):
+    selector = {"app.kubernetes.io/instance": "iori-observability",
+                "app.kubernetes.io/part-of": "iori-observability", "app.kubernetes.io/component": "query"}
+    verify_private_listener(kube, read, leaves, root, "prt-observability", "iori-observability-query",
+                            "tls-iori-observability-query-server", selector, "queries", "http/1.1")
+
+
+def verify_private_listener(kube, read, leaves, root, namespace, name, certificate, selector, target, protocol):
     service = read("service", name, "-n", namespace)
     meta, spec = service["metadata"], service["spec"]
     require(service.get("apiVersion") == "v1" and service.get("kind") == "Service"
             and meta.get("name") == name and meta.get("namespace") == namespace and not meta.get("deletionTimestamp")
             and spec.get("type") == "ClusterIP" and spec.get("clusterIP") not in (None, "", "None")
             and not spec.get("externalIPs") and not spec.get("externalName")
-            and spec.get("selector") == {"app.kubernetes.io/name": name, "app.kubernetes.io/instance": name}
-            and spec.get("ports") == [{"name": "https", "port": 443, "targetPort": "https", "protocol": "TCP"}],
-            "managed HTTPS issuer requires the exact private ClusterIP Service")
+            and spec.get("selector") == selector
+            and spec.get("ports") == [{"name": "https", "port": 443, "targetPort": target, "protocol": "TCP"}],
+            f"{name} requires the exact private ClusterIP Service")
     dns = f"{name}.{namespace}.svc.cluster.local"
-    leaf = leaves[namespace, MANAGED_ISSUER_CERTIFICATE].public_bytes(Encoding.DER)
+    leaf = leaves[namespace, certificate].public_bytes(Encoding.DER)
     context = pinned_tls13_context(root)
-    context.set_alpn_protocols(["h2"])
+    context.set_alpn_protocols([protocol])
     with KIND["port_forward"](kube, namespace, f"svc/{name}", 443) as port, \
             socket.create_connection(("127.0.0.1", port), timeout=10) as tcp, \
             context.wrap_socket(tcp, server_hostname=dns) as conn:
         require(conn.getpeercert(binary_form=True) == leaf and conn.version() == "TLSv1.3"
-                and conn.selected_alpn_protocol() == "h2", "managed HTTPS issuer did not present its issued TLS identity over h2")
+                and conn.selected_alpn_protocol() == protocol, f"{name} did not present its issued TLS identity over {protocol}")
         # With TLS 1.3 the peer alert can arrive after the client verifies the server.
         try:
             conn.recv(1)
         except ssl.SSLError as error:
-            require(error.reason == "TLSV13_ALERT_CERTIFICATE_REQUIRED", "managed HTTPS issuer returned an unexpected TLS alert")
+            require(error.reason == "TLSV13_ALERT_CERTIFICATE_REQUIRED", f"{name} returned an unexpected TLS alert")
         else:
-            raise KIND["AcceptanceFailure"]("managed HTTPS issuer did not reject a missing client certificate")
-    print("PASS", dns, "TLSv1.3 h2, issued serving certificate, missing client certificate rejected")
+            raise KIND["AcceptanceFailure"](f"{name} did not reject a missing client certificate")
+    print("PASS", dns, f"TLSv1.3 {protocol}, issued serving certificate, missing client certificate rejected")
 
 
 def verify_native_admission_bundles(read, root):
@@ -686,6 +699,7 @@ def main():
     verify_iori_listeners(kube, read, leaves, root)
     verify_native_admission_bundles(read, root)
     verify_managed_issuer_listener(kube, read, leaves, root)
+    verify_observation_listener(kube, read, leaves, root)
 
 
 if __name__ == "__main__":

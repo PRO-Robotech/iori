@@ -54,7 +54,7 @@ UNUSED_TRUST_TARGETS = {
     "prt-envoy": {"trust-envoy-control", "trust-openbao-root", "trust-public-gateway"},
     "prt-kaname": {"trust-kaname-postgres-anchor"},
     "prt-kyverno": {"trust-kyverno-admission", "trust-kyverno-cleanup", "trust-openbao-root", "trust-openbao-server"},
-    "prt-observability": {"trust-openbao-root", "trust-openbao-server", "trust-victoria-webhook"},
+    "prt-observability": {"trust-backend-servers", "trust-openbao-root", "trust-openbao-server", "trust-victoria-webhook"},
     "prt-oci-publish": {"trust-openbao-server"},
     "prt-zot": {"trust-openbao-server"},
 }
@@ -368,7 +368,7 @@ class NamespaceChartTests(unittest.TestCase):
                     for archive in item.dependencies])
                 for name, pin in item.dependencies.items():
                     self.assertEqual(sha256((VENDOR / name).read_bytes()).hexdigest(), pin)
-        self.assertEqual(sum(len(profile["certificates"]) for profile in self.inventory.values()), 59)
+        self.assertEqual(sum(len(profile["certificates"]) for profile in self.inventory.values()), 60)
 
     def test_standalone_kaname_guide_matches_the_pinned_package(self):
         archive, = PLAN["kaname"].dependencies
@@ -591,6 +591,17 @@ class NamespaceChartTests(unittest.TestCase):
         self.assertIn(IMPORT_CONFIG, self.server.requests)
         api_config = json.loads(docs["ConfigMap", "iori-api-config"]["data"]["config.json"])
         self.assertEqual(api_config["runtime"]["imagePipeline"]["registry"], IMPORT_REGISTRY)
+        observer = "https://iori-observability-query.prt-observability.svc.cluster.local"
+        for field, key, path in (("applicationMetrics", "queryRangeUrl", "/api/v1/query_range"),
+                                 ("ingressLogs", "queryUrl", "/select/logsql/query")):
+            self.assertEqual(api_config["runtime"][field], {key: observer + path, "tls": {
+                "caFile": "/var/run/iori/api/backend-servers-ca.crt",
+                "certificateFile": "/var/run/iori/api/api-to-route.crt", "keyFile": "/var/run/iori/api/api-to-route.key"}})
+        controller, = [json.loads(doc["data"]["config.json"]) for (kind, name), doc in docs.items()
+                       if kind == "ConfigMap" and name.startswith("iori-controller-material-")]
+        expected_uid = self.server.documents["/api/v1/namespaces/prt-observability/configmaps/iori-observation-registry"]["metadata"]["uid"]
+        self.assertEqual(controller["accountTemplate"]["installationWorkload"]["nativeAdmission"]["managedHTTPS"]["observationRegistry"],
+                         {"configMapUid": expected_uid})
         self.assertNotIn(base64.b64encode(b"import-only CA").decode(), json.dumps(list(docs.values())))
         image_policy = docs["ImageValidatingPolicy", "iori-base-signed-images"]["spec"]
         self.assertIn(applications.CARRIER, image_policy["validations"][-1]["expression"])
@@ -1114,7 +1125,7 @@ class NamespaceChartTests(unittest.TestCase):
         self.assertIn(("Job", "openbao-authorization-controller"), docs)
         self.assertEqual({name for kind, name in docs if kind == "Bundle"}, set(expected_bundles))
         self.assertEqual(len(expected_bundles), 29)
-        self.assertEqual(sum(len(consumers) for _, consumers in expected_bundles.values()), 66)
+        self.assertEqual(sum(len(consumers) for _, consumers in expected_bundles.values()), 67)
         self.assertEqual(expected_bundles["bao-certificates-trust"], (KANAME_POSTGRES_CA, ["prt-kaname", "prt-openbao"]))
         for name, (key, consumers) in expected_bundles.items():
             with self.subTest(bundle=name):
@@ -1383,6 +1394,35 @@ class NamespaceChartTests(unittest.TestCase):
     def test_observability(self):
         docs = self.render("observability")
         self.assertIn(("Deployment", "iori-victoria-operator"), docs)
+        name = "iori-observation-registry"
+        store = docs["ConfigMap", name]
+        self.assertEqual(store["metadata"]["annotations"]["helm.sh/resource-policy"], "keep")
+        self.assertEqual(json.loads(store["data"]["registry.json"]), {"version": 1, "tenants": {}, "routes": {}, "revoked": {}})
+        self.assertNotIn("immutable", store)
+        writer = name + "-writer"
+        self.assertEqual(docs["Role", writer]["rules"], [{
+            "apiGroups": [""], "resources": ["configmaps"], "resourceNames": [name], "verbs": ["get", "update"]}])
+        self.assertEqual(docs["RoleBinding", writer]["subjects"], [
+            {"kind": "ServiceAccount", "name": "iori-controller", "namespace": "prt-iori"}])
+        query = "iori-observability-query"
+        pod = docs["Deployment", query]["spec"]["template"]["spec"]
+        self.assertFalse(pod["automountServiceAccountToken"])
+        container, = pod["containers"]
+        self.assertEqual(container["args"], ["observation-query"])
+        self.assertEqual(container["image"], IMAGE)
+        self.assertFalse(any("subPath" in mount or not mount["readOnly"] for mount in container["volumeMounts"]))
+        volumes = {v["name"]: v for v in pod["volumes"]}
+        self.assertEqual(volumes["reader"]["configMap"]["name"], "trust-proxy-client")
+        self.assertEqual(volumes["registry"]["configMap"]["name"], name)
+        self.assertEqual(volumes["registry"]["configMap"]["defaultMode"], 0o444)
+        self.assertEqual(volumes["server"]["secret"]["secretName"], "tls-iori-observability-query-server")
+        ingress, = docs["NetworkPolicy", query]["spec"]["ingress"]
+        self.assertEqual(ingress["from"], [{
+            "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "prt-iori"}},
+            "podSelector": {"matchLabels": {"app.kubernetes.io/name": "iori-api", "app.kubernetes.io/instance": "iori-api"}}}])
+        for component in ("logs", "metrics"):
+            peers = docs["NetworkPolicy", f"iori-observability-{component}"]["spec"]["ingress"][0]["from"]
+            self.assertIn({"podSelector": {"matchLabels": docs["Service", query]["spec"]["selector"]}}, peers)
         for kind in ("VMSingle", "VLSingle"):
             self.assertEqual(sum(1 for resource, _ in docs if resource == kind), 1)
 

@@ -1167,6 +1167,22 @@ spec:
             (ne $vault "https://openbao.prt-openbao.svc.cluster.local:8200") -}}
     {{- fail "Kind managed HTTPS requires the installed Envoy, OpenBao trust root, cert-manager and private creation witness" -}}
   {{- end -}}
+  {{- $registry := lookup "v1" "ConfigMap" "prt-observability" "iori-observation-registry" | default dict -}}
+  {{- $meta := $registry.metadata | default dict -}}
+  {{- $annotations := $meta.annotations | default dict -}}
+  {{- if not (and (eq $registry.apiVersion "v1") (eq $registry.kind "ConfigMap")
+          (eq $meta.namespace "prt-observability") (eq $meta.name "iori-observation-registry")
+          (regexMatch $uidPattern ($meta.uid | default ""))
+          $meta.resourceVersion (not $meta.deletionTimestamp) (empty $meta.ownerReferences)
+          (eq (dig "labels" "app.kubernetes.io/managed-by" "" $meta) "Helm")
+          (eq (get $annotations "meta.helm.sh/release-name") "iori-observability")
+          (eq (get $annotations "meta.helm.sh/release-namespace") "prt-observability")
+          (eq (get $annotations "helm.sh/resource-policy") "keep")
+          (not $registry.immutable) (empty $registry.binaryData)
+          (kindIs "map" $registry.data) (eq (len $registry.data) 1) (get $registry.data "registry.json")) -}}
+    {{- fail "Kind managed HTTPS requires the installed observation registry from iori-observability" -}}
+  {{- end -}}
+  {{- $_ := set $config "observationRegistry" (dict "configMapUid" $meta.uid) -}}
   {{- $bundle := include "iori.baoTrustData" (dict "root" .root "keys" (list "root.crt")) | mustFromJson -}}
   {{- $routeCA = get $bundle "root.crt" -}}
   {{- if not (and (kindIs "string" $routeCA) (regexMatch "^-----BEGIN CERTIFICATE-----\r?\n([A-Za-z0-9+/=]+\r?\n)+-----END CERTIFICATE-----[ \t\r\n]*$" $routeCA)) -}}

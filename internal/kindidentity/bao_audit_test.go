@@ -262,6 +262,7 @@ var baoAuditTestRoles = map[string]baoAuditTestRole{
 	"bao-cnpg-webhook":                             {"bao-cnpg-webhook", "bao-cnpg-webhook", "prt-cnpg", "vault://prt-cnpg/bao-cnpg-webhook", 60},
 	"bao-kyverno-admission":                        {"bao-kyverno-admission", "bao-kyverno-admission", "prt-kyverno", "vault://prt-kyverno/bao-kyverno-admission", 60},
 	"bao-kyverno-cleanup":                          {"bao-kyverno-cleanup", "bao-kyverno-cleanup", "prt-kyverno", "vault://prt-kyverno/bao-kyverno-cleanup", 60},
+	"bao-iori-observability-query-server":          {"bao-iori-observability-query-server", "bao-iori-observability-query-server", "prt-observability", "vault://prt-observability/bao-iori-observability-query-server", 60},
 	"bao-victoria-webhook":                         {"bao-victoria-webhook", "bao-victoria-webhook", "prt-observability", "vault://prt-observability/bao-victoria-webhook", 60},
 	"bao-kaname-server":                            {"bao-kaname-server", "bao-kaname-server", "prt-kaname", "vault://prt-kaname/bao-kaname-server", 60},
 	"bao-kaname-internal":                          {"bao-kaname-internal", "bao-kaname-internal", "prt-iori", "vault://prt-iori/bao-kaname-internal", 60},

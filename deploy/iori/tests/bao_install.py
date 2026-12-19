@@ -157,6 +157,12 @@ class BaoInstallTests(CNPGMutualTLS):
         self.install_wal_placement(database["Cluster", POSTGRES])
 
     def install_public_identity(self):
+        self.add_installed_resource("ConfigMap", {
+            "apiVersion": "v1", "kind": "ConfigMap",
+            "metadata": public_metadata("prt-observability", "iori-observation-registry",
+                                        {"helm.sh/resource-policy": "keep"}),
+            "data": {"registry.json": '{"version":1,"tenants":{},"routes":{},"revoked":{}}'},
+        }, "iori-observability")
         group = "gateway.networking.k8s.io/v1"
         self.server.documents[f"/apis/{group}"]["resources"].extend(fixture.discovery(group, [
             ("gatewayclasses", "GatewayClass", False),
