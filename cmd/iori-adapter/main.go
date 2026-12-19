@@ -22,11 +22,14 @@ import (
 	"github.com/PRO-Robotech/iori/internal/kindbaotls"
 	"github.com/PRO-Robotech/iori/internal/kindidentity"
 	"github.com/PRO-Robotech/iori/internal/kindzottrust"
+	"github.com/PRO-Robotech/iori/internal/observationcollector"
+	"github.com/PRO-Robotech/iori/internal/observationquery"
+	"github.com/PRO-Robotech/iori/internal/observationregistry"
 	"github.com/PRO-Robotech/iori/internal/platformgateway"
 	"github.com/PRO-Robotech/iori/internal/platformsecrets"
 )
 
-const usage = "usage: iori-adapter <proxy|registry|kubernetes|route-reference|database-reference|postgres-wal|vault-projection-proof|managed-https-issuer|openbao-binding-lease|openbao-binding-enrollment|openbao-user|openbao-workload|workload-delivery|portal-enroll|controller-enroll|kind-identity|kind-key-projection|kind-publisher> --config PATH | iori-adapter <install-openbao-hook|openbao-post-start|install-kaname-hook|kaname-migrate|public-gateway|gateway-oauth> | iori-adapter <openbao-platform-controller|openbao-authorization-controller|wait-openbao-vault-enrollment|prepare-gateway> KUBERNETES_ORIGIN | iori-adapter openbao-tls prepare|maintain | iori-adapter kaname-publication-<database|catalog|receipt> PHASE | iori-adapter <wait-platform-key-consumer|initialize-platform-keys> NAMESPACE | iori-adapter verify-bao-certificates NAMESPACE [iori-base ROLE_SHA256] | iori-adapter kind-zot-trust sync|ready | iori-adapter kaname-serve serve | iori-adapter " + kindServiceCheckSyntax
+const usage = "usage: iori-adapter <proxy|registry|kubernetes|route-reference|database-reference|postgres-wal|vault-projection-proof|managed-https-issuer|openbao-binding-lease|openbao-binding-enrollment|openbao-user|openbao-workload|workload-delivery|portal-enroll|controller-enroll|kind-identity|kind-key-projection|kind-publisher> --config PATH | iori-adapter <install-openbao-hook|openbao-post-start|install-kaname-hook|kaname-migrate|public-gateway|gateway-oauth|observation-query|observation-collector> | iori-adapter <openbao-platform-controller|openbao-authorization-controller|wait-openbao-vault-enrollment|prepare-gateway> KUBERNETES_ORIGIN | iori-adapter openbao-tls prepare|maintain | iori-adapter kaname-publication-<database|catalog|receipt> PHASE | iori-adapter <wait-platform-key-consumer|initialize-platform-keys> NAMESPACE | iori-adapter verify-bao-certificates NAMESPACE [iori-base ROLE_SHA256] | iori-adapter kind-zot-trust sync|ready | iori-adapter kaname-serve serve | iori-adapter " + kindServiceCheckSyntax
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -47,6 +50,26 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	mode := args[0]
+	if mode == "observation-query" || mode == "observation-collector" {
+		if len(args) != 1 {
+			fmt.Fprintln(stderr, usage)
+			return 2
+		}
+		registry := observationregistry.NewProjected()
+		if _, err := registry.Read(); err != nil {
+			fmt.Fprintln(stderr, "observation registry is unavailable")
+			return 1
+		}
+		serve := observationquery.Run
+		if mode == "observation-collector" {
+			serve = observationcollector.Run
+		}
+		if err := serve(ctx, registry.Read); err != nil {
+			fmt.Fprintln(stderr, "observation service unavailable")
+			return 1
+		}
+		return 0
+	}
 	if mode == "public-gateway" || mode == "prepare-gateway" || mode == "gateway-oauth" {
 		if (mode == "prepare-gateway" && len(args) != 2) || (mode != "prepare-gateway" && len(args) != 1) {
 			fmt.Fprintln(stderr, usage)
