@@ -26,11 +26,14 @@ func showHelp(args []string, inside bool, stdout, stderr io.Writer) int {
 		}
 		return showGetHelp(topic, inside, stdout, stderr)
 	}
+	if len(args) > 0 && args[0] == "logs" {
+		return showLogsHelp(args[1:], inside, stdout, stderr)
+	}
 	prefix := ""
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
 		prefix = args[0]
 		switch args[0] {
-		case "profile", "auth", "account", "member", "grant", "project", "app", "env", "spec", "audit", "operation", "image", "secret", "config", "logs":
+		case "profile", "auth", "account", "member", "grant", "project", "app", "env", "spec", "audit", "operation", "image", "secret", "config":
 			if len(args) > 1 && !strings.HasPrefix(args[1], "-") {
 				prefix += " " + args[1]
 			}

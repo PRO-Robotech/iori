@@ -665,7 +665,17 @@ iori top env/ENV_ID --since 1h -o json
 
 ### Журналы окружения
 
-Команды выполняют один авторизованный GET к API профиля Iori и печатают одну JSON-страницу.
+Найдите ID окружения с помощью `iori get envs --app APP_ID`. Форма `iori logs env/ID` читает журнал приложения и по умолчанию выводит текст. Для другого журнала укажите `--source ingress`, `--source build` или `--source db --database NAME`.
+
+```bash
+iori logs env/ien-0123456789abcdefg --since 2m
+iori logs env/ien-0123456789abcdefg --source ingress --limit 20
+iori logs env/ien-0123456789abcdefg --source db --database orders -o json
+```
+
+Текстовый вывод содержит одну строку на событие со временем в UTC. У `ingress` строка показывает HTTP-метод, статус, длительность в миллисекундах и число полученных и отправленных байтов. У `app`, `build` и `db` строка показывает Pod, контейнер, поток и сообщение. Переносы строк и управляющие символы экранируются. Пустая страница даёт сообщение `No log events in the requested window.` и код выхода 0.
+
+Укажите `-o json` или `--output json`, чтобы получить JSON. Форма `iori logs SOURCE --env ID` по-прежнему печатает JSON по умолчанию. Обе формы выполняют один авторизованный GET к API профиля Iori.
 
 | Команда | Запрос |
 |---|---|
@@ -674,9 +684,11 @@ iori top env/ENV_ID --since 1h -o json
 | `iori logs app --env ID` | `GET /iori/v1/environments/{id}/applicationLogs` |
 | `iori logs db --env ID --database NAME` | `GET /iori/v1/environments/{id}/databaseLogs` с обязательным параметром `database` |
 
-По умолчанию `--since 5m` читает последние пять минут. Задайте положительную длительность до `15m` или обе явные границы `--start` и `--end` в целых Unix-секундах. Конец интервала исключён, длина интервала ограничена 15 минутами. Относительный интервал заканчивается ближайшей прошедшей границей секунды, дробная длительность округляется вверх до целой секунды. Все команды передают `start`, `end` и `limit`. `--limit` принимает от 1 до 100, по умолчанию 100. `--database` доступен только у `logs db`.
+По умолчанию `--since 5m` читает последние пять минут. Задайте положительную длительность до `15m` или обе явные границы `--start` и `--end` в целых Unix-секундах. Конец интервала исключён, длина интервала ограничена 15 минутами. Относительный интервал заканчивается ближайшей прошедшей границей секунды, дробная длительность округляется вверх до целой секунды. Все команды передают `start`, `end` и `limit`. `--limit` принимает от 1 до 100, по умолчанию 100. Параметр `--database` обязателен для источника `db`.
 
 JSON содержит `start`, `end`, `limit` и массив `events`. У `ingress` поля события `timestamp`, `method`, `status`, `durationMs`, `bytesReceived` и `bytesSent`. У `build`, `app` и `db` поля `timestamp`, `podName`, `container`, `stream` и `message`. Пустая страница содержит `"events":[]`.
+
+В консоли `iori admin attach --port 17240 console` после входа используйте установленный профиль и команды `help logs`, `logs env/ien-0123456789abcdefg` или `logs build --env ien-0123456789abcdefg -o json`.
 
 ### Vault и чтение метаданных
 

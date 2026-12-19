@@ -65,10 +65,7 @@ const usage = `Usage:
   iori describe env ENV_ID [-o table|json]
   iori top env ENV_ID [--since 15m | --start UNIX --end UNIX] [--step 1m] [-o table|wide|json]
   iori status --env ID [--revision N] [--watch --timeout 10m]
-  iori logs ingress --env ID [--since 5m | --start UNIX --end UNIX] [--limit N]
-  iori logs build --env ID [--since 5m | --start UNIX --end UNIX] [--limit N]
-  iori logs app --env ID [--since 5m | --start UNIX --end UNIX] [--limit N]
-  iori logs db --env ID --database NAME [--since 5m | --start UNIX --end UNIX] [--limit N]
+` + logsUsage + `
   iori deploy --env ID --spec FILE [--intent-file PATH] [--write-precondition-file PATH] [--wait --timeout 10m]
   iori rollback --env ID --to N [--intent-file PATH] [--wait --timeout 10m]
   iori promote --from-env SRC --revision R --env DST --spec FILE [--intent-file PATH] [--wait --timeout 10m]
@@ -179,7 +176,7 @@ func runParsedCommand(ctx context.Context, cmd command, stdout, stderr io.Writer
 		return runAuthLogin(ctx, cmd, stdout, stderr)
 	case "profile set":
 		return runProfileSet(cmd, stdout, stderr)
-	case "logs ingress", "logs build", "logs app", "logs db":
+	case "logs":
 		return runLogs(ctx, cmd, stdout, stderr)
 	case "image import":
 		return runImageImport(ctx, cmd, stdout, stderr)
@@ -315,7 +312,7 @@ func parseCommand(args []string) (command, error) {
 	cmd.name = args[0]
 	args = args[1:]
 	switch cmd.name {
-	case "account", "member", "grant", "project", "app", "env", "spec", "audit", "operation", "secret", "config", "auth", "profile", "logs", "image":
+	case "account", "member", "grant", "project", "app", "env", "spec", "audit", "operation", "secret", "config", "auth", "profile", "image":
 		if len(args) == 0 || args[0] == "--help" || args[0] == "-h" {
 			return cmd, flag.ErrHelp
 		}
@@ -329,6 +326,8 @@ func parseCommand(args []string) (command, error) {
 	switch cmd.name {
 	case "get":
 		return parseGet(args, profile)
+	case "logs":
+		return parseLogsCommand(args, profile)
 	case "describe":
 		query, err := parseGet(args, profile)
 		if errors.Is(err, flag.ErrHelp) {
@@ -374,8 +373,6 @@ func parseCommand(args []string) (command, error) {
 		return parseProfileCommand(&cmd, flags, args)
 	}
 	switch cmd.name {
-	case "logs ingress", "logs build", "logs app", "logs db":
-		return parseLogsCommand(&cmd, flags, args)
 	case "image import":
 		return parseImageImportCommand(&cmd, flags, args)
 	}

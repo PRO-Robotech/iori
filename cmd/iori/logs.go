@@ -19,54 +19,95 @@ import (
 
 type logOptions struct {
 	query    ioriclient.LogQuery
+	source   string
 	database string
 }
 
-func parseLogsCommand(cmd *command, flags *flag.FlagSet, args []string) (command, error) {
+func parseLogsCommand(args []string, profile string) (command, error) {
+	cmd := command{name: "logs"}
+	if len(args) == 0 || args[0] == "--help" || args[0] == "-h" {
+		return cmd, flag.ErrHelp
+	}
+
+	flags := flag.NewFlagSet("logs", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	flags.StringVar(&cmd.profile, "profile", profile, "Iori profile")
+	selection := args[0]
+	envID, shortForm := strings.CutPrefix(selection, "env/")
+	defaultOutput := "json"
+	switch {
+	case shortForm:
+		cmd.envID = envID
+		flags.StringVar(&cmd.logs.source, "source", "app", "source of the log events")
+		defaultOutput = "text"
+	case validLogSource(selection):
+		cmd.logs.source = selection
+		flags.StringVar(&cmd.envID, "env", "", "environment ID")
+	default:
+		return cmd, errors.New("use iori logs env/ID or iori logs app|ingress|build|db --env ID")
+	}
+	flags.StringVar(&cmd.output, "output", defaultOutput, "output format")
+	flags.StringVar(&cmd.output, "o", defaultOutput, "output format")
 	var start, end string
-	flags.StringVar(&cmd.envID, "env", "", "environment ID")
 	flags.StringVar(&start, "start", "", "start of the log window in Unix seconds")
 	flags.StringVar(&end, "end", "", "end of the log window in Unix seconds")
 	since := flags.Duration("since", 5*time.Minute, "look back from the current time")
 	flags.IntVar(&cmd.logs.query.Limit, "limit", ioriclient.MaxLogEvents, "maximum number of log events")
-	if cmd.name == "logs db" {
+	if shortForm || cmd.logs.source == "db" {
 		flags.StringVar(&cmd.logs.database, "database", "", "database name")
 	}
-	if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {
-		return *cmd, err
-	} else if err != nil || flags.NArg() != 0 || cmd.envID == "" || cmd.output != "json" {
-		return *cmd, errors.New("invalid arguments for Iori logs")
+	if err := flags.Parse(args[1:]); errors.Is(err, flag.ErrHelp) {
+		return cmd, err
+	} else if err != nil || flags.NArg() != 0 || cmd.envID == "" || (cmd.output != "json" && !(shortForm && cmd.output == "text")) {
+		return cmd, errors.New("invalid arguments for Iori logs. Use iori logs --help")
 	}
-	if cmd.name == "logs db" && strings.TrimSpace(cmd.logs.database) == "" {
-		return *cmd, errors.New("Iori database logs require --database")
+	if !validLogSource(cmd.logs.source) {
+		return cmd, errors.New("Iori logs source must be app, ingress, build or db")
+	}
+	if cmd.logs.source == "db" && strings.TrimSpace(cmd.logs.database) == "" {
+		return cmd, errors.New("Iori database logs require --database")
 	}
 
-	var explicitBounds, explicitSince bool
+	var explicitBounds, explicitSince, explicitDatabase bool
 	flags.Visit(func(f *flag.Flag) {
 		switch f.Name {
 		case "start", "end":
 			explicitBounds = true
 		case "since":
 			explicitSince = true
+		case "database":
+			explicitDatabase = true
 		}
 	})
+	if explicitDatabase && cmd.logs.source != "db" {
+		return cmd, errors.New("--database is only available for Iori database logs")
+	}
 	switch {
 	case explicitBounds && explicitSince:
-		return *cmd, errors.New("choose --since or both --start and --end")
+		return cmd, errors.New("choose --since or both --start and --end")
 	case explicitBounds:
 		cmd.logs.query.Start = unixLogSecond(start)
 		cmd.logs.query.End = unixLogSecond(end)
 	case *since <= 0 || *since > ioriclient.MaxLogWindow:
-		return *cmd, errors.New("Iori log lookback must be positive and at most 15m")
+		return cmd, errors.New("Iori log lookback must be positive and at most 15m")
 	default:
 		cmd.logs.query.End = time.Now().Unix()
 		seconds := (*since + time.Second - 1) / time.Second
 		cmd.logs.query.Start = cmd.logs.query.End - int64(seconds)
 	}
 	if !cmd.logs.query.Valid() {
-		return *cmd, errors.New("Iori logs require an increasing interval of at most 15m and a limit from 1 to 100")
+		return cmd, errors.New("Iori logs require an increasing interval of at most 15m and a limit from 1 to 100")
 	}
-	return *cmd, nil
+	return cmd, nil
+}
+
+func validLogSource(source string) bool {
+	switch source {
+	case "app", "ingress", "build", "db":
+		return true
+	default:
+		return false
+	}
 }
 
 func unixLogSecond(raw string) int64 {
@@ -88,23 +129,61 @@ func runLogs(ctx context.Context, cmd command, stdout, stderr io.Writer) int {
 
 	var result any
 	var meta ioriclient.ResponseMeta
-	switch cmd.name {
-	case "logs ingress":
+	switch cmd.logs.source {
+	case "ingress":
 		result, meta, err = client.ReadIngressLogs(ctx, cmd.envID, cmd.logs.query)
-	case "logs build":
+	case "build":
 		result, meta, err = client.ReadBuildLogs(ctx, cmd.envID, cmd.logs.query)
-	case "logs app":
+	case "app":
 		result, meta, err = client.ReadApplicationLogs(ctx, cmd.envID, cmd.logs.query)
-	case "logs db":
+	case "db":
 		result, meta, err = client.ReadDatabaseLogs(ctx, cmd.envID, cmd.logs.database, cmd.logs.query)
 	}
 	if err != nil {
 		writeRequestError(stderr, meta, err)
 		return ioriclient.ExitCode(err)
 	}
-	if err := json.NewEncoder(stdout).Encode(result); err != nil {
+	if cmd.output == "text" {
+		err = writeLogText(stdout, result)
+	} else {
+		err = json.NewEncoder(stdout).Encode(result)
+	}
+	if err != nil {
 		fmt.Fprintln(stderr, "cannot write the Iori response")
 		return 1
 	}
 	return 0
+}
+
+func writeLogText(w io.Writer, result any) error {
+	// Quote remote strings so each event occupies one terminal line, even when
+	// the payload contains newlines, terminal controls, or Unicode formatting characters.
+	switch page := result.(type) {
+	case *ioriclient.LogPage[ioriclient.IngressLogEvent]:
+		for _, event := range page.Events {
+			_, err := fmt.Fprintf(w, "%s method=%q status=%d duration=%dms received=%dB sent=%dB\n",
+				event.Timestamp.UTC().Format(time.RFC3339Nano), event.Method, event.Status, event.DurationMS, event.BytesReceived, event.BytesSent)
+			if err != nil {
+				return err
+			}
+		}
+		if len(page.Events) != 0 {
+			return nil
+		}
+	case *ioriclient.LogPage[ioriclient.WorkloadLogEvent]:
+		for _, event := range page.Events {
+			_, err := fmt.Fprintf(w, "%s pod=%q container=%q stream=%q %q\n",
+				event.Timestamp.UTC().Format(time.RFC3339Nano), event.PodName, event.Container, event.Stream, event.Message)
+			if err != nil {
+				return err
+			}
+		}
+		if len(page.Events) != 0 {
+			return nil
+		}
+	default:
+		return errors.New("unsupported Iori log response")
+	}
+	_, err := fmt.Fprintln(w, "No log events in the requested window.")
+	return err
 }

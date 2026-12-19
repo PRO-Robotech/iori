@@ -251,3 +251,26 @@ func TestAdminConsoleGetResourceHelp(t *testing.T) {
 		}
 	}
 }
+
+func TestAttachedAdminConsoleLogsHelpAndProfile(t *testing.T) {
+	for _, key := range []string{"IORI_TOKEN_FILE", vaultTokenFileEnv, vaultAudienceEnv, vaultClientIDEnv} {
+		t.Setenv(key, "")
+		if err := os.Unsetenv(key); err != nil {
+			t.Fatal(err)
+		}
+	}
+	root := protectedFixtureDir(t)
+	ctx := context.WithValue(t.Context(), adminTunnelWorkspaceKey{}, root)
+	input := strings.NewReader("help logs\niori logs env/" + logEnvironment +
+		" --help\nlogs db --help\nlogs env/" + logEnvironment +
+		" --profile another\nlogs build --env " + logEnvironment + " --profile another\nexit\n")
+	var out, diagnostics bytes.Buffer
+	if code := adminSession(ctx, root, profile{}, input, &out, &diagnostics); code != 2 ||
+		!strings.Contains(out.String(), "  logs env/ID --source ingress --limit 20\n") ||
+		!strings.Contains(out.String(), "  logs db --env ID --database orders -o json\n") ||
+		strings.Contains(out.String(), "iori logs") || strings.Contains(out.String(), "--profile") ||
+		strings.Count(out.String(), "The console uses its installed profile.") != 3 ||
+		strings.Count(diagnostics.String(), "The attached console uses the installed Iori profile.") != 2 {
+		t.Fatalf("unexpected logs console exit %d, stdout %q, stderr %q", code, &out, &diagnostics)
+	}
+}
