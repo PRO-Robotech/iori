@@ -4174,8 +4174,50 @@ class WorkerExperienceTest(unittest.TestCase):
         for identity in (self.account, self.project_id, self.operation, "user:usr"):
             self.assertNotIn(identity, log.getvalue())
 
+    def test_catalog_reconnects_before_registration_with_only_the_reservation_receipt(self):
+        self.runner.scenario = "catalog"
+        other = Mock()
+        self.runner.open_console.side_effect = [nullcontext(self.console), nullcontext(other)]
+        self.console.reply_body.side_effect = self.project_frames()[:1]
+        reservation = {"id": "ior" + "7" * 17}
+        self.runner.reserve_application = Mock(return_value=(reservation, []))
+        with redirect_stdout(io.StringIO()):
+            self.runner.deploy_as_fresh_user("attach", "browser")
+        self.assertEqual(self.runner.open_console.call_args_list, [call("attach", "browser")] * 2)
+        self.runner.reserve_application.assert_called_once_with(self.console, self.default)
+        self.runner.deploy.assert_called_once_with(other, self.default, reservation=reservation)
+
+    def test_recovery_requires_original_reservation_caller_address_and_identical_receipts(self):
+        identity = "user:usr" + "6" * 17
+        address = {"accountId": self.account, "projectId": self.project_id, "applicationId": self.app,
+                   "environmentId": self.env}
+        reservation = {"id": "ior" + "7" * 17, "principalId": identity, "response": {"initialEnvironment": address}}
+        confirmation = {"id": "ior" + "8" * 17, "done": True, "createdBy": identity,
+                        "principalType": "user", "principalId": identity, "response": {
+                            "@type": "type.googleapis.com/kacho.cloud.iori.v1.RegistrationReceipt",
+                            "address": address, "result": "confirmed"}}
+        replies = [{"operation": op} for op in (reservation, confirmation, confirmation, confirmation)]
+        self.runner.command = Mock(side_effect=deepcopy(replies))
+        self.assertEqual(self.runner.recover_reservation(self.console, reservation), replies[1])
+        self.assertEqual([entry.args[2:] for entry in self.runner.command.call_args_list], [
+            ("operation", "get", "--id", reservation["id"]), ("resume", "--operation", reservation["id"]),
+            ("operation", "get", "--id", confirmation["id"]), ("resume", "--operation", reservation["id"]),
+        ])
+        for index in range(4):
+            changed = [deepcopy(item) for item in replies]
+            changed[index]["operation"]["id"] = "ior" + "9" * 17
+            self.runner.command = Mock(side_effect=changed)
+            with self.subTest(index=index), self.assertRaises(acceptance.AcceptanceFailure):
+                self.runner.recover_reservation(self.console, reservation)
+        for change in ({"principalId": "another", "createdBy": "another"},
+                       {"response": {**confirmation["response"], "address": {**address, "applicationId": "other"}}}):
+            altered = {"operation": {**confirmation, **change}}
+            self.runner.command = Mock(side_effect=[replies[0], altered, altered, altered])
+            with self.assertRaises(acceptance.AcceptanceFailure):
+                self.runner.recover_reservation(self.console, reservation)
+
     def test_other_fresh_user_scenarios_use_the_original_default_project(self):
-        for scenario in ("web", "promote", "catalog", "web-update", "revocation"):
+        for scenario in ("web", "promote", "web-update", "revocation"):
             with self.subTest(scenario=scenario), redirect_stdout(io.StringIO()):
                 self.runner.scenario = scenario
                 self.runner.deploy.reset_mock()

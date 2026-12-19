@@ -2508,19 +2508,40 @@ class Acceptance:
                 time.sleep(delay)
                 continue
             seconds_left(deadline, expired)
-            op = result.get("operation")
-            require(isinstance(op, dict) and op.get("done") is True and "error" not in result and "error" not in op
-                    and re.fullmatch(r"ior[0-9a-hjkmnp-tv-z]{17}", op.get("id", "")), "invalid confirmation operation")
-            receipt = op.get("response")
-            require(isinstance(receipt, dict) and receipt.get("address") == address
-                    and receipt.get("@type") == "type.googleapis.com/kacho.cloud.iori.v1.RegistrationReceipt"
-                    and receipt.get("result") in ("confirmed", "already_confirmed")
-                    and op.get("principalType") == "user" and op.get("principalId")
-                    and op.get("principalId") == op.get("createdBy"), "invalid registration confirmation receipt")
-            read = self.command(console, "verify the registration operation and its exact address",
-                                "operation", "get", "--id", op["id"])["operation"]
-            require(read == op, "saved registration confirmation differs from its read-back")
-            return result
+            return self.verify_registration_receipt(console, address, result)
+
+    def verify_registration_receipt(self, console, address, result):
+        op = result.get("operation")
+        require(isinstance(op, dict) and op.get("done") is True and "error" not in result and "error" not in op
+                and re.fullmatch(r"ior[0-9a-hjkmnp-tv-z]{17}", op.get("id", "")), "invalid confirmation operation")
+        receipt = op.get("response")
+        require(isinstance(receipt, dict) and receipt.get("address") == address
+                and receipt.get("@type") == "type.googleapis.com/kacho.cloud.iori.v1.RegistrationReceipt"
+                and receipt.get("result") in ("confirmed", "already_confirmed")
+                and op.get("principalType") == "user" and op.get("principalId")
+                and op.get("principalId") == op.get("createdBy"), "invalid registration confirmation receipt")
+        read = self.command(console, "verify the registration operation and its exact address",
+                            "operation", "get", "--id", op["id"])["operation"]
+        require(read == op, "saved registration confirmation differs from its read-back")
+        return result
+
+
+    def recover_reservation(self, console, reservation):
+        operation = reservation["id"]
+        address = reservation["response"]["initialEnvironment"]
+        require(re.fullmatch(r"ior[0-9a-hjkmnp-tv-z]{17}", operation), "invalid application reservation ID")
+        seen = self.command(console, "read the reservation after reconnecting", "operation", "get", "--id", operation)
+        require(seen.get("operation") == reservation, "the reservation changed between admin sessions")
+        result = self.command(console, "recover the reservation without its original journal", "resume", "--operation",
+                              operation, timeout=REGISTRATION_BUDGET)
+        self.verify_registration_receipt(console, address, result)
+        confirmation = result["operation"]
+        require(confirmation["id"] != operation and confirmation["principalId"] == reservation.get("principalId"),
+                "registration recovery changed the caller or reused the reservation ID")
+        again = self.command(console, "repeat registration recovery without issuing another identity",
+                             "resume", "--operation", operation, timeout=REGISTRATION_BUDGET)
+        require(again.get("operation") == confirmation, "registration recovery changed its confirmed operation")
+        return result
 
     def assign_initial_environment(self, console, account, project_id, app, env):
         try:
@@ -2706,7 +2727,14 @@ class Acceptance:
             project = defaults[0]
             if self.scenario == "worker":
                 project = self.create_worker_project(console, project)
-            result = self.deploy(console, project)
+            if self.scenario == "catalog":
+                reservation, _ = self.reserve_application(console, project)
+            else:
+                result = self.deploy(console, project)
+        if self.scenario == "catalog":
+            self.phase("reconnect after reserving the application and before registering it")
+            with self.open_console(attach, browser) as fresh:
+                return self.deploy(fresh, project, reservation=reservation)
         if self.scenario != "worker":
             return result
         require(isinstance(result, ScaledWorker), "missing scaled worker receipt")
@@ -2796,7 +2824,7 @@ class Acceptance:
                 print("CHECK renew OAuth and PKCE sign-in for the " + name + " portal", flush=True)
                 self.sign_in(console, name, origin, deadline=deadline)
 
-    def deploy(self, console, project):
+    def reserve_application(self, console, project):
         project_id, account = project["projectId"], project["accountId"]
         require(re.fullmatch(r"prj[a-z0-9]{17}", project_id) and re.fullmatch(r"acc[a-z0-9]{17}", account),
                 "unexpected project or account ID")
@@ -2822,7 +2850,19 @@ class Acceptance:
                               "--reservation", operation["id"])["grants"]
         require(len(grants) == 4 and all(g["bindingId"] for g in grants)
                 and {g["roleId"] for g in grants} == APPLICATION_ROLES, "application grants are incomplete")
-        registration = self.register_reservation(console, created["initialEnvironment"], "first.intent.json")
+        return operation, grants
+
+    def deploy(self, console, project, *, reservation=None):
+        project_id, account = project["projectId"], project["accountId"]
+        if reservation is None:
+            operation, grants = self.reserve_application(console, project)
+            registration = self.register_reservation(console, operation["response"]["initialEnvironment"], "first.intent.json")
+        else:
+            require(self.scenario == "catalog", "unexpected registration recovery in another scenario")
+            operation, grants = reservation, ()
+            registration = self.recover_reservation(console, reservation)
+        created = operation["response"]
+        app, env = created["application"]["applicationId"], created["initialEnvironment"]["environmentId"]
         destination = None
         if self.scenario == "promote":
             destination = self.create_destination(console, account, project_id, app, env)
