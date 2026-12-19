@@ -691,8 +691,8 @@ web check --env ENVIRONMENT_ID
 | `"$IORI_BUNDLE/bin/iori" audit list --env ID` | `GET /environments/{environment_id}/auditEvents` с правом `readAudit`. Возвращает `auditEvents` и при наличии продолжения `nextPageToken`. Через `--page-size N` и `--page-token TOKEN` передаются `pageSize` и `pageToken`. |
 | `"$IORI_BUNDLE/bin/iori" spec show --env ID --revision N` | `GET /environments/{environment_id}/specRevisions/{revision}` возвращает историческую декларацию и отпечатки без значений Vault. |
 | `"$IORI_BUNDLE/bin/iori" deploy --env ID --spec FILE [--wait --timeout 10m] [--intent-file PATH] [--write-precondition-file PATH]` | По умолчанию сначала `GET /environments/{environment_id}` с чтением канонической цели и `writePrecondition` из одного снимка. Затем `POST /environments/{environment_id}:replaceSpec` с полным телом `{"writePrecondition": "…", "spec": {…}}`. Результат `saved` или `already_current` возвращает ревизию в `ReplaceSpecReceipt`. `--wait` проверяет эту числовую ревизию. |
-| `"$IORI_BUNDLE/bin/iori" status --env ID [--revision N] [--watch --timeout 10m]` | `GET /environments/{environment_id}/status` для текущей декларации. `--revision N` передаёт `?revision=N`. `--watch` закрепляет переданный номер либо номер из первого успешного ответа, затем опрашивает только его. |
-| `"$IORI_BUNDLE/bin/iori" operation get --id ID` | `GET /operations/{id}` на том же origin. Восстанавливает типизированную квитанцию для допущенного владельца операции. |
+| `"$IORI_BUNDLE/bin/iori" status --env ID [--revision N] [--watch --timeout 10m] [-o table\|wide\|json]` | `GET /environments/{environment_id}/status` для текущей декларации. `--revision N` передаёт `?revision=N`. `--watch` закрепляет переданный номер либо номер из первого успешного ответа, затем опрашивает только его. |
+| `"$IORI_BUNDLE/bin/iori" operation get --id ID [-o table\|wide\|json]` | `GET /operations/{id}` на том же origin. Восстанавливает типизированную квитанцию для допущенного владельца операции. |
 | `"$IORI_BUNDLE/bin/iori" resume --intent-file PATH [--wait --timeout 10m]` | Восстанавливает исходную цель, операцию и ключ. При известном ID читает `GET /operations/{id}`. При неопределённом результате и доступном исходном запросе повторяет тот же метод с тем же ключом и входом. Если намерение связано со `spec`, `--wait` берёт только ревизию из восстановленной квитанции. |
 | `"$IORI_BUNDLE/bin/iori" rollback --env ID --to N [--wait --timeout 10m] [--intent-file PATH]` | Читает `GET /environments/{environment_id}/specRevisions/{revision}` для N и `GET /environments/{environment_id}` для текущей базы. Клиент собирает декларацию по правилу возврата и сохраняет её через тот же `:replaceSpec`. |
 | `"$IORI_BUNDLE/bin/iori" promote --from-env SRC --revision R --env DST --spec FILE [--wait --timeout 10m] [--intent-file PATH]` | Читает декларацию `.../specRevisions/{R}` и статус `.../status?revision=R` для источника. Нужен `ready` именно для R в момент проверки. Для двух разных окружений сверяет одинаковый набор долгоживущих `componentId`, виды и неизменяемые digest. Полная декларация назначения проходит обычный `:replaceSpec` со своей базой. |
@@ -829,6 +829,16 @@ JSON содержит `start`, `end`, `limit` и массив `events`. У `ingr
 Перед успехом `--wait`, `--watch` и первичной проверкой источника для `promote` CLI дополнительно проверяет остаток свежести `freshUntil − evaluatedAt − RTT` по одному согласованному ответу для нужной ревизии. Он отсчитывается от получения ответа по монотонным часам. При исчерпанном остатке клиент запрашивает новый факт в пределах дедлайна команды. У нового `promote` снимок фиксируется в пределах этого остатка. `resume` продолжает прежнее намерение по уже сохранённому снимку. Одноразовый `status` показывает полученный серверный снимок и время оценки. [Та же граница в портале](../product/production/release-design.md#передача-проверки-ревизии)
 
 ### Выход и потоки
+
+В консоли или в локальном CLI выберите краткую таблицу для проверки запуска и расширенную для диагностики. В консоли введите следующие команды, подставив ID окружения и операции из квитанции.
+
+```text
+status --env ENVIRONMENT_ID -o table
+status --env ENVIRONMENT_ID --revision N --watch --timeout 10m -o wide
+operation get --id OPERATION_ID -o wide
+```
+
+В таблице статуса проверьте ревизию, результат и колонку `REASON`. Вариант `wide` также показывает требуемую ревизию, следующее действие и время оценки. При `--watch` CLI показывает ход ожидания и печатает одну итоговую строку по последнему полученному статусу. В таблице операции сверьте действие, ресурс и ревизию. Завершение операции записи само по себе не подтверждает готовность приложения. Обе команды без `-o` сохраняют формат JSON.
 
 Интерактивный `admin attach console` показывает приглашения, подсказки и результат в одном терминале. Для машинного разбора JSON используйте прямой вызов клиентского CLI с доверенным профилем.
 
