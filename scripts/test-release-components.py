@@ -506,12 +506,6 @@ class ReleaseComponentsTest(unittest.TestCase):
             REVISION, self.metadata["components"], 59,
         )
         self.replace_site_asset(HELM_INVENTORY["KIND_RUNBOOK"], previous.encode("utf-8"))
-        # Pair the v59 runbook with the matching guide from 199f0b00. The v60
-        # guide links to namespace charts which v59 did not ship.
-        guide = (SCRIPTS / "testdata/kind-v59-prerequisites.md").read_bytes()
-        self.assertEqual(hashlib.sha256(guide).hexdigest(),
-                         "d7d3912a8e22eeff051c25de4c20f7853a679b138f913a3de08876d883fb06d4")
-        self.replace_site_asset("deploy/kind-mvp/prerequisites/README.md", guide)
         self.metadata["version"] = 59
         self.update_bundle()
 
@@ -2153,6 +2147,15 @@ class ReleaseComponentsTest(unittest.TestCase):
 
     def test_v59_kind_instructions_match_this_release_and_resolve_local_links(self):
         self.downgrade_to_v59()
+        # Pair the v59 runbook with the matching guide from 199f0b00. The v60
+        # guide links to namespace charts which v59 did not ship.
+        guide = (SCRIPTS / "testdata/kind-v59-prerequisites.md").read_bytes()
+        self.assertEqual(hashlib.sha256(guide).hexdigest(),
+                         "d7d3912a8e22eeff051c25de4c20f7853a679b138f913a3de08876d883fb06d4")
+        self.replace_site_asset("deploy/kind-mvp/prerequisites/README.md", guide)
+        self.update_bundle()
+        verified = self.verify()
+        self.assertEqual(verified.returncode, 0, verified.stderr)
         name = HELM_INVENTORY["KIND_RUNBOOK"]
         path = self.bundle / name
         body = path.read_text(encoding="utf-8")
