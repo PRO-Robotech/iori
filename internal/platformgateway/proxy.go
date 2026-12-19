@@ -30,6 +30,7 @@ import (
 )
 
 var (
+	ErrRateLimited    = errors.New("gateway request rate limited")
 	ErrUnauthorized   = errors.New("gateway authentication failed")
 	ErrForbidden      = errors.New("gateway permission denied")
 	ErrNotFound       = errors.New("gateway resource not found")
@@ -47,8 +48,9 @@ type Authorizer interface {
 // Upstream configures the private HTTPS origin, trusted CA pool and optional
 // client credential for one backend.
 type Upstream struct {
-	Origin string
-	TLS    *tls.Config
+	GrantAccounts ioriclient.ProjectGrantAccounts
+	Origin        string
+	TLS           *tls.Config
 }
 
 // Gateway serves the allowlisted Iori and Kaname surfaces behind Envoy.
@@ -60,8 +62,9 @@ type Gateway struct {
 
 type upstreamProxy struct {
 	*httputil.ReverseProxy
-	target    *url.URL
-	transport *upstreamTransport
+	grantAccounts ioriclient.ProjectGrantAccounts
+	target        *url.URL
+	transport     *upstreamTransport
 }
 
 type requestRouteKey struct{}
@@ -114,6 +117,9 @@ func validGatewayHosts(hosts Hosts) bool {
 }
 
 func newUpstreamProxy(upstream Upstream, backend Backend) (*upstreamProxy, error) {
+	if a := upstream.GrantAccounts; a != (ioriclient.ProjectGrantAccounts{}) && (backend != Catalog || !a.Valid()) {
+		return nil, errors.New("project grants require distinct installed reader and controller IDs on the Kaname catalog")
+	}
 	normalized, err := ioriclient.NormalizeOrigin(upstream.Origin)
 	if err != nil {
 		return nil, errors.New("upstream requires an HTTPS origin")
@@ -185,7 +191,7 @@ func newUpstreamProxy(upstream Upstream, backend Backend) (*upstreamProxy, error
 			writeGatewayFailure(w, routeFromContext(r.Context()), ErrUnavailable)
 		},
 	}
-	return &upstreamProxy{ReverseProxy: proxy, target: target, transport: exchange}, nil
+	return &upstreamProxy{ReverseProxy: proxy, target: target, transport: exchange, grantAccounts: upstream.GrantAccounts}, nil
 }
 
 type upstreamTransport struct {
@@ -398,6 +404,8 @@ func writeGatewayFailure(w http.ResponseWriter, route Route, err error) {
 	w.Header().Set("X-Request-Id", uuid.NewString())
 	var classified error
 	switch {
+	case errors.Is(err, ErrRateLimited):
+		classified = apierror.RateLimited(0)
 	case errors.Is(err, ErrUnauthorized):
 		classified = apierror.Authentication()
 		w.Header().Set("WWW-Authenticate", `Bearer realm="iori", error="invalid_token"`)

@@ -21,14 +21,18 @@ import (
 const registrationACR = "2"
 
 type registrationProfile struct {
-	PortalURL          string                     `json:"portalUrl"`
-	PortalClientID     string                     `json:"portalClientId"`
-	WorkloadFederation *workloadFederationProfile `json:"workloadFederation,omitempty"`
+	GrantAccounts      ioriclient.ProjectGrantAccounts `json:"projectGrantAccounts,omitzero"`
+	PortalURL          string                          `json:"portalUrl"`
+	PortalClientID     string                          `json:"portalClientId"`
+	WorkloadFederation *workloadFederationProfile      `json:"workloadFederation,omitempty"`
 }
 
 func (p profile) registrationLoginProfile() (profile, error) {
 	if p.Registration == nil {
 		return profile{}, errors.New("Iori registration login requires an operator-supplied registration profile")
+	}
+	if a := p.Registration.GrantAccounts; a != (ioriclient.ProjectGrantAccounts{}) && !a.Valid() {
+		return profile{}, errors.New("registration requires distinct Iori project reader and controller IDs")
 	}
 	api, primaryPortal, err := profileOrigins(p.APIURL, p.PortalURL)
 	if err != nil {

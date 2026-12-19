@@ -583,6 +583,14 @@ class NamespaceChartTests(unittest.TestCase):
         self.assertEqual(len(self.full_inventory["prt-iori"]["certificates"]) - len(profile), 16)
         self.assert_issued_certificates(docs, profile)
         self.assertIn(("StatefulSet", "iori-gateway"), docs)
+        for name, prefix in (("iori-gateway", "IORI_GATEWAY_"), ("iori-admin", "IORI_ADMIN_")):
+            pod = docs["StatefulSet", name]["spec"]["template"]["spec"]
+            container = next(item for item in pod["containers"] if item["name"] == name)
+            env = {item["name"]: item.get("value") for item in container["env"]}
+            self.assertEqual(env[prefix + "READER_ID"], "svadb6b252c4ed0dc58f")
+            self.assertEqual(env[prefix + "CONTROLLER_ID"],
+                             api_config["platform"]["placement"]["initialWorkload"]["controllerId"])
+            self.assertNotEqual(env[prefix + "READER_ID"], env[prefix + "CONTROLLER_ID"])
         self.assert_gateway_backends(docs, "iori")
         policy = docs["BackendTLSPolicy", "iori-gateway"]["spec"]
         self.assertEqual(policy["targetRefs"], [{"group": "", "kind": "Service", "name": "iori-gateway", "sectionName": "public"}])

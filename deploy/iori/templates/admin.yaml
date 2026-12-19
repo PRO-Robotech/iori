@@ -36,10 +36,7 @@
   {{- $login = include "iori.apiCLILogin" . | fromJson -}}
   {{- $api := mustFromJson (get .Values.api.materialFiles "config.json") -}}
   {{- $workload := dig "runtime" "workloadEnrollment" (dict) $api -}}
-  {{- $controllerID := dig "platform" "placement" "initialWorkload" "controllerId" "" $api -}}
-  {{- if not (and (regexMatch `^sva[0-9a-hjkmnp-tv-z]{17}$` $controllerID) (ne $controllerID "svadb6b252c4ed0dc58f")) -}}
-    {{- fail "admin requires the installed controller's distinct Kaname ServiceAccount ID" -}}
-  {{- end -}}
+  {{- $grant := include "iori.projectGrantAccounts" . | mustFromJson -}}
   {{- if not (and $login.registration $workload.clusterId $workload.vaultAudience) -}}
     {{- fail "admin user scenarios require primary, Vault and registration login with workload enrollment" -}}
   {{- end -}}
@@ -96,7 +93,7 @@
     {{- if not $tunnel -}}{{- $_ := set $public $key $pem -}}{{- end -}}
   {{- end -}}
   {{- $vars = dict "CA_FILE" "/etc/iori-admin/public-gateway-ca.crt" "KANAME_CA_FILE" "/etc/iori-admin/kaname-ca.crt"
-                  "READER_ID" "svadb6b252c4ed0dc58f" "CONTROLLER_ID" $controllerID
+                  "READER_ID" $grant.readerId "CONTROLLER_ID" $grant.controllerId
                   "KANAME_ORIGIN" $login.primary.kaname.issuer "CLUSTER_ID" $workload.clusterId
                   "OIDC_ISSUER" $fed.issuer "OIDC_PUBLIC_KEY_FILE" "/etc/iori-admin/workload.pem"
                   "WORKLOAD_AUDIENCE" $workload.vaultAudience "PRIMARY_AUDIENCE" $login.primary.kaname.audience

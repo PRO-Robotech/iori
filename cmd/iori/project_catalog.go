@@ -117,6 +117,7 @@ func openKanameCatalog(ctx context.Context, name string) (*projectCatalog, error
 	}
 	kaname, err := ioriclient.NewChildRegistrationClient(ioriclient.ChildRegistrationConfig{
 		Origin: native.Audience, CAFile: native.CAFile, Credentials: nativeCredentials,
+		GrantAccounts: primary.Registration.GrantAccounts,
 	})
 	if err != nil {
 		return nil, err

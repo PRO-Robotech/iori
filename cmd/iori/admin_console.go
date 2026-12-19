@@ -87,6 +87,7 @@ func adminLoginProfile(ctx context.Context, endpoint string) (profile, error) {
 		Audience: get("PRIMARY_AUDIENCE"), PortalClientID: get("PRIMARY_CLIENT_ID"),
 		Vault: &vaultProfile{PortalURL: get("VAULT_ORIGIN"), PortalClientID: get("VAULT_CLIENT_ID"), Audience: get("VAULT_AUDIENCE")},
 		Registration: &registrationProfile{PortalURL: get("REGISTRATION_ORIGIN"), PortalClientID: get("REGISTRATION_CLIENT_ID"),
+			GrantAccounts: ioriclient.ProjectGrantAccounts{ReaderID: get("READER_ID"), ControllerID: get("CONTROLLER_ID")},
 			WorkloadFederation: &workloadFederationProfile{ClusterID: get("CLUSTER_ID"), OIDCIssuer: get("OIDC_ISSUER"),
 				PublicKeyFile: get("OIDC_PUBLIC_KEY_FILE"), VaultAudience: get("WORKLOAD_AUDIENCE"), TTLSeconds: 2592000}},
 	}

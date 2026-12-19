@@ -23,6 +23,31 @@ const (
 	projectGrantListReplyLimit     = 2 << 20
 )
 
+// ProjectGrantAccounts identifies the only non-human recipients used by
+// project grant. Kaname may also grant iam.project.view to unrelated accounts.
+type ProjectGrantAccounts struct {
+	ReaderID     string `json:"readerId"`
+	ControllerID string `json:"controllerId"`
+}
+
+func (a ProjectGrantAccounts) Valid() bool {
+	return ids.IsValid(a.ReaderID, "sva") && ids.IsValid(a.ControllerID, "sva") && a.ReaderID != a.ControllerID
+}
+
+// Allows checks the installed recipient after validating the binding shape.
+func (a ProjectGrantAccounts) Allows(g KanameProjectGrantDetails) bool {
+	switch g.RoleID {
+	case ProjectGrantViewerRole:
+		return a.Valid() && g.SubjectType == "service_account" && (g.SubjectID == a.ReaderID || g.SubjectID == a.ControllerID)
+	case ProjectGrantControllerRole:
+		return a.Valid() && g.SubjectType == "service_account" && g.SubjectID == a.ControllerID
+	case ProjectGrantOperatorRole, ProjectGrantImageUserRole, ProjectGrantImagePublisherRole:
+		return g.SubjectType == "user"
+	default:
+		return false
+	}
+}
+
 // KanameProjectGrantDetails is the public projection of an exact Iori grant.
 type KanameProjectGrantDetails struct {
 	BindingID   string                     `json:"bindingId"`
@@ -75,7 +100,7 @@ func (c *ChildRegistrationClient) ListKanameProjectGrants(ctx context.Context, s
 	}
 	seen := make(map[string]bool, len(list.Grants))
 	for _, grant := range list.Grants {
-		if seen[grant.BindingID] || !grant.matchesProject(projectID) {
+		if seen[grant.BindingID] || !grant.matchesProject(projectID) || !c.grantAccounts.Allows(grant) {
 			return nil, invalid
 		}
 		seen[grant.BindingID] = true
@@ -92,7 +117,11 @@ func (c *ChildRegistrationClient) GetKanameProjectGrant(ctx context.Context, sub
 	if err := c.projectRequest(ctx, http.MethodGet, projectBindingPath+"/"+bindingID, nil, nil, subject, projectReadLimit, &binding); err != nil {
 		return KanameProjectGrantDetails{}, err
 	}
-	return ProjectGrantDetails(&binding, projectID, bindingID)
+	grant, err := ProjectGrantDetails(&binding, projectID, bindingID)
+	if err != nil || !c.grantAccounts.Allows(grant) {
+		return KanameProjectGrantDetails{}, protocolError("Kaname did not return a readable Iori project grant")
+	}
+	return grant, nil
 }
 
 // ProjectGrantDetails projects a single exact Iori binding returned by Kaname.

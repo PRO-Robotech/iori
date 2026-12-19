@@ -67,16 +67,18 @@ func PrepareNativeRegistration(address *ioriv1.EnvironmentAddress, application b
 // ChildRegistrationConfig binds the public Kaname origin, its CA and a provider
 // of already verified human credentials for that surface.
 type ChildRegistrationConfig struct {
-	Origin      string
-	CAFile      string
-	Credentials CredentialProvider
+	GrantAccounts ProjectGrantAccounts
+	Origin        string
+	CAFile        string
+	Credentials   CredentialProvider
 }
 
 // ChildRegistrationClient uses the public Kaname registration and enrollment endpoints.
 type ChildRegistrationClient struct {
-	origin      url.URL
-	transport   *http.Transport
-	credentials CredentialProvider
+	grantAccounts ProjectGrantAccounts
+	origin        url.URL
+	transport     *http.Transport
+	credentials   CredentialProvider
 }
 
 func NewChildRegistrationClient(config ChildRegistrationConfig) (*ChildRegistrationClient, error) {
@@ -88,7 +90,9 @@ func NewChildRegistrationClient(config ChildRegistrationConfig) (*ChildRegistrat
 	if err != nil {
 		return nil, err
 	}
-	return &ChildRegistrationClient{origin: origin, transport: transport, credentials: config.Credentials}, nil
+	return &ChildRegistrationClient{
+		origin: origin, transport: transport, credentials: config.Credentials, grantAccounts: config.GrantAccounts,
+	}, nil
 }
 
 func (c *ChildRegistrationClient) CloseIdleConnections() { c.transport.CloseIdleConnections() }

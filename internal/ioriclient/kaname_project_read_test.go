@@ -130,6 +130,40 @@ func TestGetKanameProjectGrantEnforcesWireResponse(t *testing.T) {
 	}
 }
 
+func TestProjectGrantAccountsRestrictServiceAccountRecipients(t *testing.T) {
+	accounts := ProjectGrantAccounts{ReaderID: grantReadTestService, ControllerID: "sva00000000000000002"}
+	for _, test := range []struct {
+		role, recipient string
+		allowed         bool
+	}{
+		{ProjectGrantViewerRole, accounts.ReaderID, true},
+		{ProjectGrantViewerRole, accounts.ControllerID, true},
+		{ProjectGrantControllerRole, accounts.ControllerID, true},
+		{ProjectGrantControllerRole, accounts.ReaderID, false},
+		{ProjectGrantViewerRole, "sva00000000000000003", false},
+		{ProjectGrantControllerRole, "sva00000000000000003", false},
+	} {
+		grant := KanameProjectGrantDetails{RoleID: test.role, SubjectType: "service_account", SubjectID: test.recipient}
+		if accounts.Allows(grant) != test.allowed || (ProjectGrantAccounts{}).Allows(grant) {
+			t.Fatalf("incorrect installed recipient for %+v", test)
+		}
+	}
+	binding := projectReadTestBinding(ProjectGrantViewerRole, iamv1.SubjectType_SUBJECT_TYPE_SERVICE_ACCOUNT,
+		&iamv1.ResourceRef{Type: projectScope, Id: projectCreateTestProject})
+	raw := federationTestJSON(t, binding)
+	client := newProjectCreateTestClient(t, projectCreateTestSubject, func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(raw)
+	})
+	client.grantAccounts = ProjectGrantAccounts{ReaderID: "sva00000000000000003", ControllerID: accounts.ControllerID}
+	if got, err := client.GetKanameProjectGrant(t.Context(), projectCreateTestSubject, projectCreateTestProject, binding.Id); err == nil || got.SubjectID != "" {
+		t.Fatal("foreign project viewer exposed by exact binding read")
+	}
+	client.grantAccounts = accounts
+	if got, err := client.GetKanameProjectGrant(t.Context(), projectCreateTestSubject, projectCreateTestProject, binding.Id); err != nil || got.SubjectID != accounts.ReaderID {
+		t.Fatalf("installed project reader unavailable: %v", err)
+	}
+}
+
 func TestProjectGrantDetailsAcceptsTheWriterRoleShapes(t *testing.T) {
 	user, service := iamv1.SubjectType_SUBJECT_TYPE_USER, iamv1.SubjectType_SUBJECT_TYPE_SERVICE_ACCOUNT
 	project := &iamv1.ResourceRef{Type: projectScope, Id: projectCreateTestProject}

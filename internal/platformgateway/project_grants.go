@@ -10,6 +10,7 @@ import (
 	"mime"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -59,6 +60,9 @@ func (p *upstreamProxy) serveProjectGrants(w http.ResponseWriter, r *http.Reques
 		writeGatewayFailure(w, route, err)
 		return
 	}
+	grants = slices.DeleteFunc(grants, func(grant ioriclient.KanameProjectGrantDetails) bool {
+		return !p.grantAccounts.Allows(grant)
+	})
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	_ = json.NewEncoder(w).Encode(ioriclient.KanameProjectGrantList{Grants: grants})

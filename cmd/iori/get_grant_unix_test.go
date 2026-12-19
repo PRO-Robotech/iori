@@ -24,6 +24,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/PRO-Robotech/iori/internal/ioriclient"
 	"github.com/PRO-Robotech/iori/internal/ioricred"
 	"github.com/PRO-Robotech/iori/internal/trustedfile"
 )
@@ -92,8 +93,9 @@ func TestGetGrantCLIAndAttachedAdminUseVerifiedUser(t *testing.T) {
 	primary := profile{
 		APIURL: "https://iori.invalid", PortalURL: "https://iori-login.invalid",
 		Issuer: server.URL, Audience: "iori-fixture", PortalClientID: "iori-cli", CAFile: caFile,
-		Registration: &registrationProfile{PortalURL: "https://iori-registration.invalid", PortalClientID: "registration-cli"},
-		Keys:         []ioricred.KeyConfig{{ID: "test-key", Algorithm: "EdDSA", PEMFile: keyFile}},
+		Registration: &registrationProfile{PortalURL: "https://iori-registration.invalid", PortalClientID: "registration-cli",
+			GrantAccounts: ioriclient.ProjectGrantAccounts{ReaderID: adminProjectReader, ControllerID: adminProjectControl}},
+		Keys: []ioricred.KeyConfig{{ID: "test-key", Algorithm: "EdDSA", PEMFile: keyFile}},
 	}
 	writeJSON := func(path string, value any) {
 		t.Helper()

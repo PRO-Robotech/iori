@@ -320,6 +320,7 @@ func projectGrantRecoveryClient(t *testing.T, handle http.HandlerFunc) (*ioricli
 	}
 	client, err := ioriclient.NewChildRegistrationClient(ioriclient.ChildRegistrationConfig{
 		Origin: server.URL, CAFile: ca,
+		GrantAccounts: ioriclient.ProjectGrantAccounts{ReaderID: adminProjectReader, ControllerID: adminProjectControl},
 		Credentials: func(context.Context) (ioriclient.Credential, error) {
 			return ioriclient.Credential{SubjectID: adminProjectSubject, ClientID: "fixture-client", Bearer: adminProjectToken}, nil
 		},

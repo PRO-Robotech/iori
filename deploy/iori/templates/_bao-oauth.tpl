@@ -84,6 +84,16 @@ listener "unix" {
 }
 {{- end -}}
 
+{{- define "iori.projectGrantAccounts" -}}
+{{- $api := mustFromJson (get .Values.api.materialFiles "config.json") -}}
+{{- $controller := dig "platform" "placement" "initialWorkload" "controllerId" "" $api -}}
+{{- $reader := "svadb6b252c4ed0dc58f" -}}
+{{- if not (and (regexMatch `^sva[0-9a-hjkmnp-tv-z]{17}$` $controller) (ne $controller $reader)) -}}
+  {{- fail "project grants require the installed controller's distinct Kaname ServiceAccount ID" -}}
+{{- end -}}
+{{- dict "readerId" $reader "controllerId" $controller | mustToJson -}}
+{{- end -}}
+
 {{- define "iori.apiBaoOAuthResources" -}}
 {{- $root := .root -}}
 {{- $profiles := .profiles -}}
@@ -295,6 +305,12 @@ spec:
           image: {{ $adapter | quote }}
           imagePullPolicy: IfNotPresent
           args: [public-gateway]
+          {{- if $root.Values.admin.userScenarios.enabled }}
+          {{- $grant := include "iori.projectGrantAccounts" $root | mustFromJson }}
+          env:
+            - {name: IORI_GATEWAY_READER_ID, value: {{ $grant.readerId | quote }}}
+            - {name: IORI_GATEWAY_CONTROLLER_ID, value: {{ $grant.controllerId | quote }}}
+          {{- end }}
           ports:
             - {name: public, containerPort: 8443, protocol: TCP}
             - {name: ops, containerPort: 18081, protocol: TCP}

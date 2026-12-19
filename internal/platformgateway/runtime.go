@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/access"
+	"github.com/PRO-Robotech/iori/internal/ioriclient"
 )
 
 const (
@@ -111,10 +112,16 @@ func runGateway(ctx context.Context, material gatewayMaterial) error {
 	}
 	defer catalogAuthority.Close()
 
+	upstreams := material.upstreams()
+	kaname := upstreams[Catalog]
+	kaname.GrantAccounts = ioriclient.ProjectGrantAccounts{
+		ReaderID: os.Getenv("IORI_GATEWAY_READER_ID"), ControllerID: os.Getenv("IORI_GATEWAY_CONTROLLER_ID"),
+	}
+	upstreams[Catalog] = kaname
 	gateway, err := New(Hosts{
 		Primary: ioriKindHost, Registration: "iori-registration-login.prt-iori.svc.cluster.local",
 		Vault: "iori-vault-portal.prt-iori.svc.cluster.local", Kaname: kanameKindHost + ":9096",
-	}, material.upstreams(), &Policy{primary: primaryAuthority, catalog: catalogAuthority})
+	}, upstreams, &Policy{primary: primaryAuthority, catalog: catalogAuthority})
 	if err != nil {
 		return err
 	}

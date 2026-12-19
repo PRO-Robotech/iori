@@ -61,6 +61,7 @@ func TestAdminConsoleConfiguresTheThreeInstalledProfiles(t *testing.T) {
 		"REGISTRATION_ORIGIN": "https://register.test", "REGISTRATION_CLIENT_ID": "cli3", "KANAME_ORIGIN": "https://kaname.test:9096",
 		"KANAME_CA_FILE": ca, "CA_FILE": ca, "CLUSTER_ID": "kind-iori", "OIDC_ISSUER": "https://kubernetes.default.svc.cluster.local",
 		"OIDC_PUBLIC_KEY_FILE": spki, "WORKLOAD_AUDIENCE": "https://openbao.test/workload",
+		"READER_ID": adminProjectReader, "CONTROLLER_ID": adminProjectControl,
 	} {
 		t.Setenv("IORI_ADMIN_"+k, v)
 	}
@@ -79,7 +80,8 @@ func TestAdminConsoleConfiguresTheThreeInstalledProfiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err = p.verifier(); err != nil || p.PortalClientID != "cli1" || p.Vault.PortalClientID != "cli2" ||
-		p.Registration.PortalClientID != "cli3" || p.Registration.WorkloadFederation.ClusterID != "kind-iori" {
+		p.Registration.PortalClientID != "cli3" || p.Registration.WorkloadFederation.ClusterID != "kind-iori" ||
+		p.Registration.GrantAccounts.ReaderID != adminProjectReader || p.Registration.GrantAccounts.ControllerID != adminProjectControl {
 		t.Fatal("the installed profiles did not survive a file round trip")
 	}
 	p.Keys = []ioricred.KeyConfig{{ID: "extra"}}
