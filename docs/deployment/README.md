@@ -144,6 +144,8 @@ iori rollback --env "$ENV_ID" --to "$PREVIOUS_REVISION" --wait --timeout 10m
 
 ## Метрики и журнал входящего трафика
 
+Для [чистого Kind с комплектом v71](openbao-kind.md#хранение-журналов-и-метрик) сбор входящего трафика включён в `iori-observability`. В консоли `admin` используйте [`logs env/ENV_ID --source ingress` и `top env/ENV_ID`](cli.md#частота-запросов-и-ошибок-http). Чтение доступно после входа в Iori в пределах прав на окружение.
+
 Метрики приложения доступны через `GET /iori/v1/environments/{environment_id}/metrics` с правом `readRevisionStatus` на Environment. Выберите `request-rate` или `http-5xx-rate` в параметре `metric`. Параметры `start`, `end` и `step` задаются в секундах. `start` и `end` используют Unix UTC. Iori возвращает только числовые точки для подтверждённого окружения.
 
 Для журнала входящего трафика вызовите `GET /iori/v1/environments/{environment_id}/ingressLogs` с отдельным правом `readIngressLogs`. Параметры `start` и `end` задают короткое окно, `limit` ограничивает число строк. Включение требует каталога Iori ревизии 3 и примонтированного клиентского сертификата для частного прокси. [Операторный стенд и конфигурация](../../deploy/observability/README.md) · [Контракт журнала](../product/production/ingress-logs.md)
