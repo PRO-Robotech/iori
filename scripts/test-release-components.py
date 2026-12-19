@@ -417,10 +417,11 @@ class HelmAssetInventoryTest(unittest.TestCase):
             self.assertEqual(HELM_INVENTORY[inventory][71], HELM_INVENTORY[inventory][70])
         registry = HELM_INVENTORY["KIND_BUILD_REGISTRY_SHA256"]
         self.assertEqual({path for path, digest in registry[71].items() if digest != registry[70].get(path)},
-                         {*V70_OBSERVABILITY_TEMPLATES, HELM_INVENTORY["KIND_PKI_INVENTORY"]})
+                         {*V70_OBSERVABILITY_TEMPLATES, HELM_INVENTORY["KIND_PKI_INVENTORY"],
+                          HELM_INVENTORY["DATABASE_WORKLOAD_TEMPLATE"]})
         self.assertLessEqual(registry[70].keys(), registry[71].keys())
         assets = HELM_INVENTORY["helm_assets_for_version"]
-        self.assertEqual(assets(71), assets(70))
+        self.assertEqual(assets(71), (*assets(70), HELM_INVENTORY["DATABASE_WORKLOAD_TEMPLATE"]))
 
     def test_v52_registers_the_iori_and_openbao_jwt_sources(self):
         jwt_root = "deploy/kind-mvp/prerequisites/helm/openbao-jwt-bootstrap"
@@ -731,6 +732,9 @@ class ReleaseComponentsTest(unittest.TestCase):
 
     def downgrade_to_v70(self):
         self.assertEqual(self.metadata["version"], 71)
+        path = HELM_INVENTORY["DATABASE_WORKLOAD_TEMPLATE"]
+        (self.bundle / path).unlink()
+        del self.metadata["siteAssets"][path]
         for path in HELM_INVENTORY["PLATFORM_CHARTS_SHA256"][70]:
             self.replace_site_asset(path, self.v70_namespace_chart(path))
         for path, data in self.v70_observability_templates().items():
@@ -2418,6 +2422,16 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assert_installation_links(path, self.bundle / "deploy/iori/README.md",
                                        *sorted((providers / "helm").glob("*/README.md")),
                                        providers / "kaname/README.md")
+
+    def test_v71_database_workload_template_matches_the_pinned_parent_chart(self):
+        path = HELM_INVENTORY["DATABASE_WORKLOAD_TEMPLATE"]
+        raw = (self.bundle / path).read_bytes()
+        self.assertEqual(raw, (SCRIPTS.parent / path).read_bytes())
+        with tarfile.open(self.bundle / PLATFORM_IORI_CHART, "r:gz") as archive:
+            self.assertEqual(raw, archive.extractfile(path.removeprefix("deploy/")).read())
+        self.replace_site_asset(path, raw + b"\n")
+        self.update_bundle()
+        self.assertIn(f"unexpected Kind build registry input digest: {path}", self.verify().stderr)
 
     def test_v71_pins_managed_observation_sources_and_packages_their_resources(self):
         inventory = HELM_INVENTORY["KIND_PKI_INVENTORY"]

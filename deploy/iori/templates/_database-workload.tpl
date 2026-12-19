@@ -27,8 +27,8 @@
       "adapter" $root.Values.kindApplication.images.adapter "receipt" (lookup "v1" "ConfigMap" "prt-kaname" "kaname-publication-receipt")
       "deployment" (lookup "apps/v1" "Deployment" "prt-kaname" "kaname")) | mustFromJson -}}
 {{- $leaves := dict "metadata" "iori-proxy-server" "verifier" "iori-proxy-to-database-metadata-client"
-      "provider" "iori-proxy-to-database-provider-client" "registration" "iori-proxy-to-database-registration-client"
-      "iam" "iori-proxy-to-database-iam-client" "binding" "iori-proxy-to-database-binding-lease-client"
+      "provider" "iori-proxy-internal-client" "registration" "iori-proxy-to-kaname-registration-client"
+      "iam" "iori-proxy-to-kaname-client" "binding" "iori-proxy-to-database-binding-lease-client"
       "data" "iori-proxy-to-database-data-lease-client" -}}
 {{- $cas := dict "metadata-client-ca.crt" "proxy-client" "backend-ca.crt" "backend-servers" "kaname-ca.crt" "kaname-server"
       "openbao-serving-ca.crt" "openbao-server" "openbao-data-client-ca.crt" "d5-binding-client" -}}

@@ -675,8 +675,14 @@ class NamespaceChartTests(unittest.TestCase):
                for role in ("binding", "data")},
         })
         identities = applications.secret_sources(spec, mode)
-        self.assertEqual(len(identities), 7)
-        self.assertIn("tls-iori-proxy-server", identities)
+        self.assertEqual(set(identities), {
+            "tls-iori-proxy-server", "tls-iori-proxy-internal-client", "tls-iori-proxy-to-kaname-client",
+            "tls-iori-proxy-to-kaname-registration-client", "tls-iori-proxy-to-database-metadata-client",
+            "tls-iori-proxy-to-database-binding-lease-client", "tls-iori-proxy-to-database-data-lease-client",
+        })
+        self.assertEqual(set(identities) & set(default_guard_secrets), {
+            "tls-iori-proxy-server", "tls-iori-proxy-internal-client", "tls-iori-proxy-to-kaname-client",
+        })
         self.assertNotIn("tls-iori-database-lease-server", identities)
         ingress = docs["NetworkPolicy", "iori-proxy"]["spec"]["ingress"]
         rule, = [rule for rule in ingress if rule["ports"] == [{"protocol": "TCP", "port": "db-metadata"}]]

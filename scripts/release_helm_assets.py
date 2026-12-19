@@ -214,8 +214,10 @@ V69_BUILD_REGISTRY_SHA256 = {
     f"{PREREQUISITES}/kind-openbao.yaml": "7f33d5d1362495ccc800f0873bc92ba751422b18d52e3d4b00e038fd1b1c69e8",
     KIND_CNPG_AUDIT_POLICY: "a9f91f47577b0b1138e01d321b90a36a24d9dcecbdb633209b99549a2d75394b",
 }
+DATABASE_WORKLOAD_TEMPLATE = "deploy/iori/templates/_database-workload.tpl"
 V71_BUILD_REGISTRY_SHA256 = {
     **V69_BUILD_REGISTRY_SHA256,
+    DATABASE_WORKLOAD_TEMPLATE: "dc7464d126577f77cc9909890fd37836e308f88ef72002b061e779d83ea5318e",
     "deploy/observability/templates/query.yaml": "67f087c150fbef6a0e61c3c6fcbdd261530e522826698c11218a521522410227",
     "deploy/observability/templates/network-policy.yaml": "95b0e38e05fe52b750fe14c9fc7ae5f2a9f6b74f5e482d05a3a6aacbd2f6d36b",
     KIND_PKI_INVENTORY: "a2996f29e2c5bb0ca7fc538aef1f617f900a568b568ce9db590329a69d3b460e",
@@ -374,7 +376,7 @@ V71_PLATFORM_CHARTS = {
     "deploy/platform/helm/iori-kyverno-0.2.0.tgz": "b27421a6879b9974ffa3c271b22198f42314fdbfe7bd76dafd6964ed92cfa787",
     "deploy/platform/helm/iori-kaname-0.2.0.tgz": "4668495379796880e099782d938394ea55925ec4626e036267632b8993f564e5",
     "deploy/platform/helm/iori-oci-publish-0.2.0.tgz": "de563a4becd482028c2cfd51729a166decb25fb9e44d80e2b6fc7c96c7cdf5fc",
-    UNIFIED_IORI_CHART: "706e2a67176045edc1e6ba125e2f4e00e3834a793f0966098bb39b3624f95caf",
+    UNIFIED_IORI_CHART: "f38d951841f2671fc39ced9f93482cc3b4dcc051890842451668af2941208ae2",
 }
 PLATFORM_CHARTS_SHA256 = {
     60: V60_PLATFORM_CHARTS,
@@ -1196,6 +1198,8 @@ def helm_assets_for_version(version):
         assets += V61_HELM_ADDITIONS
     if version >= 69:
         assets += (KIND_CNPG_AUDIT_POLICY,)
+    if version >= 71:
+        assets += (DATABASE_WORKLOAD_TEMPLATE,)
     if version >= 53 and len(assets) != len(set(assets)):
         raise ValueError("duplicate release Helm asset")
     return assets
