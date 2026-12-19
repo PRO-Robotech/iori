@@ -20,9 +20,11 @@ import (
 	"github.com/PRO-Robotech/iori/internal/platformsecrets"
 )
 
+// The OpenBao image links /var/run to /run. The material reader only follows
+// Kubernetes AtomicWriter links within a trusted mount, never its parents.
 const (
-	gatewayEnrollmentDir        = "/var/run/iori/portal-enrollment"
-	gatewayEnrollmentKubernetes = "/var/run/iori/portal-enrollment-kubernetes"
+	gatewayEnrollmentDir        = "/run/iori/portal-enrollment"
+	gatewayEnrollmentKubernetes = "/run/iori/portal-enrollment-kubernetes"
 	gatewayEnrollmentIssuer     = "https://kaname.prt-kaname.svc.cluster.local:9096"
 	gatewayEnrollmentIdentity   = "https://kaname.prt-kaname.svc.cluster.local:9098/iam/v1/me"
 	gatewayEnrollmentPeer       = "kaname-internal.prt-kaname.svc.cluster.local:9091"
@@ -81,7 +83,7 @@ func gatewayEnrollmentTargets(dir string) ([]gatewayEnrollmentTarget, error) {
 		path := filepath.Join(dir, string(profile.purpose)+".json")
 		cfg, err := readGatewayEnrollment(path)
 		if err != nil {
-			return nil, fmt.Errorf("could not read gateway OAuth enrollment configuration for %s", profile.purpose)
+			return nil, fmt.Errorf("gateway OAuth enrollment configuration for %s: %w", profile.purpose, err)
 		}
 		if !validGatewayEnrollment(cfg, profile) {
 			return nil, fmt.Errorf("invalid gateway OAuth enrollment binding for %s", profile.purpose)
@@ -99,11 +101,13 @@ func readGatewayEnrollment(path string) (portalEnrollmentConfig, error) {
 	var cfg portalEnrollmentConfig
 	raw, err := readMaterial(path, maxConfigSize, false)
 	if err != nil {
-		return cfg, err
+		return cfg, errors.New("missing or unsafe projection")
 	}
 	defer clear(raw)
-	err = decodeStrictJSON(raw, &cfg, "gateway OAuth enrollment configuration")
-	return cfg, err
+	if err := decodeStrictJSON(raw, &cfg, "gateway OAuth enrollment configuration"); err != nil {
+		return cfg, errors.New("invalid JSON configuration")
+	}
+	return cfg, nil
 }
 
 func validGatewayEnrollment(cfg portalEnrollmentConfig, profile gatewayEnrollmentProfile) bool {

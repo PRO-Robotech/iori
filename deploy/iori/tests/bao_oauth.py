@@ -18,7 +18,7 @@ GATEWAY = "iori-gateway"
 PURPOSES = ("primary", "vault", "registration")
 RECEIPT_PATH = "/api/v1/namespaces/prt-iori/configmaps/"
 ENROLLMENT_TLS = {"tls-iori-oauth-bootstrap-to-kaname-client", "tls-iori-bootstrap-to-kaname-client"}
-SOCKET = "/var/run/iori/bao-agent/oauth-enrollment.sock"
+SOCKET = "/run/iori/bao-agent/oauth-enrollment.sock"
 
 
 class BaoOAuthTests(fixture.ProxyRenderTests):
@@ -133,7 +133,7 @@ data:
         self.assertEqual([prepare["name"], enroll["name"], main["name"]], ["prepare-gateway", "gateway-oauth", GATEWAY])
         self.assertEqual([prepare["image"], enroll["image"], main["image"]],
                          [fixture.IMAGE, fixture.KIND_OPENBAO_IMAGE, fixture.IMAGE])
-        self.assertEqual(enroll["command"], ["/var/run/iori/hook/iori-adapter"])
+        self.assertEqual(enroll["command"], ["/run/iori/hook/iori-adapter"])
         self.assertEqual(enroll["args"], ["gateway-oauth"])
         self.assertNotIn("restartPolicy", enroll)
         self.assertEqual(main["args"], ["public-gateway"])
@@ -142,8 +142,12 @@ data:
         for name, path in (("startupProbe", "/readyz"), ("readinessProbe", "/readyz"), ("livenessProbe", "/livez")):
             self.assertEqual(main[name]["httpGet"], {"path": path, "port": "ops"})
         self.assertEqual({mount["name"] for mount in prepare["volumeMounts"]}, {"kube-api", "adapter"})
-        self.assertEqual({mount["name"] for mount in enroll["volumeMounts"]},
-                         {"adapter", "enrollment", "kube-api", "agent-config", "agent-auth", "agent-socket"})
+        mounts = {mount["name"]: mount["mountPath"] for mount in enroll["volumeMounts"]}
+        self.assertEqual(mounts, {
+            "adapter": "/run/iori/hook", "enrollment": "/run/iori/portal-enrollment",
+            "kube-api": "/run/iori/portal-enrollment-kubernetes", "agent-config": "/etc/iori/bao-agent",
+            "agent-auth": "/run/iori/bao-agent-auth", "agent-socket": "/run/iori/bao-agent",
+        })
         self.assertEqual(main["volumeMounts"], [
             {"name": "gateway", "mountPath": "/var/run/iori/gateway", "readOnly": True},
         ])
@@ -163,6 +167,7 @@ data:
         agent_config = docs["ConfigMap", hcl_source["configMap"]["name"]]["data"]
         self.assertEqual(set(agent_config), {"agent.hcl"})
         hcl = agent_config["agent.hcl"]
+        self.assertIn(f'token_path = "{mounts["agent-auth"]}/token"', hcl)
         for setting in (f'address = "{SOCKET}"', 'socket_mode = "0600"', 'use_auto_auth_token = "force"'):
             self.assertIn(setting, hcl)
 
@@ -204,6 +209,15 @@ data:
                 self.assertEqual(config["openBao"], {"purpose": purpose, "mode": "install", "agentSocket": SOCKET})
                 self.assertNotIn("projectedClientIdFile", config)
                 self.assertEqual(config["kubernetes"]["receipt"], name)
+                self.assertEqual(config["kubernetes"]["tokenFile"], mounts["kube-api"] + "/token")
+                self.assertEqual(config["kubernetes"]["caFile"], mounts["kube-api"] + "/ca.crt")
+                self.assertEqual(config["identityCaFile"], mounts["enrollment"] + "/kaname-ca.pem")
+                for peer in ("mint", "edge"):
+                    self.assertEqual(config[peer]["tls"], {
+                        "certificateFile": mounts["enrollment"] + "/" + peer + ".crt",
+                        "keyFile": mounts["enrollment"] + "/" + peer + ".key",
+                        "caFile": config["identityCaFile"],
+                    })
                 self.assertEqual(prepare["args"], ["prepare-gateway", config["kubernetes"]["origin"]])
                 self.assertEqual(config["selectAudience"], purpose != "primary")
                 self.assertNotIn("secret", config["kubernetes"])

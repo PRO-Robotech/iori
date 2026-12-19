@@ -155,8 +155,8 @@
 {{- if $selected -}}
   {{- include "iori.portalEnrollmentAudience" (dict "deployment" $kaname "namespace" $namespace "audience" $audience) -}}
 {{- end -}}
-{{- $mount := "/var/run/iori/portal-enrollment" -}}
-{{- $tokenMount := "/var/run/iori/portal-enrollment-kubernetes" -}}
+{{- $mount := "/run/iori/portal-enrollment" -}}
+{{- $tokenMount := "/run/iori/portal-enrollment-kubernetes" -}}
 {{- $receiptMount := .receiptMount | default "/var/run/iori/portal-enrollment-receipt" -}}
 {{- $peerURI := printf "spiffe://%s/ns/%s/sa/kaname" $input.kanameTrustDomain $namespace -}}
 {{- $internal := printf "kaname-internal.%s.svc.cluster.local:9091" $namespace -}}
@@ -172,7 +172,7 @@
     "identityUrl" (printf "https://kaname.%s.svc.cluster.local:9098/iam/v1/me" $namespace) "identityCaFile" (printf "%s/kaname-ca.pem" $mount)
     "mint" $peers.mint "edge" $peers.edge "kubernetes" $kubernetes -}}
 {{- $_ := set $kubernetes "receipt" $destination -}}
-{{- $_ := set $config "openBao" (dict "purpose" $purpose "mode" "install" "agentSocket" "/var/run/iori/bao-agent/oauth-enrollment.sock") -}}
+{{- $_ := set $config "openBao" (dict "purpose" $purpose "mode" "install" "agentSocket" "/run/iori/bao-agent/oauth-enrollment.sock") -}}
 {{- $kanamePeer := dict "namespaceSelector" (dict "matchLabels" (dict "kubernetes.io/metadata.name" $namespace)) "podSelector" (dict "matchLabels" (dict "app" "kaname")) -}}
 {{- $kanameEgress := dict "to" (list $kanamePeer) "ports" (list (dict "protocol" "TCP" "port" 9091) (dict "protocol" "TCP" "port" 9098)) -}}
 {{- dict "mount" $mount "tokenMount" $tokenMount "receiptMount" $receiptMount "config" ($config | mustToJson)

@@ -20,7 +20,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/nativecreate"
 )
 
-const OAuthEnrollmentAgentSocket = "/var/run/iori/bao-agent/oauth-enrollment.sock"
+const OAuthEnrollmentAgentSocket = "/run/iori/bao-agent/oauth-enrollment.sock"
 
 // OAuthEnrollmentPurpose selects one fixed credential pair on the installation's mount.
 type OAuthEnrollmentPurpose string

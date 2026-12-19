@@ -1304,12 +1304,12 @@ PUBLIC_GATEWAY_INIT_MOUNTS = {
         "kube-api": ("/var/run/iori/kind-identity/kubernetes", True),
     },
     "gateway-oauth": {
-        "adapter": ("/var/run/iori/hook", True),
-        "enrollment": ("/var/run/iori/portal-enrollment", True),
-        "kube-api": ("/var/run/iori/portal-enrollment-kubernetes", True),
-        "agent-auth": ("/var/run/iori/bao-agent-auth", True),
+        "adapter": ("/run/iori/hook", True),
+        "enrollment": ("/run/iori/portal-enrollment", True),
+        "kube-api": ("/run/iori/portal-enrollment-kubernetes", True),
+        "agent-auth": ("/run/iori/bao-agent-auth", True),
         "agent-config": ("/etc/iori/bao-agent", True),
-        "agent-socket": ("/var/run/iori/bao-agent", False),
+        "agent-socket": ("/run/iori/bao-agent", False),
     },
 }
 

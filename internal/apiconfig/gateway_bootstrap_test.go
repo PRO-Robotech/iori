@@ -75,6 +75,40 @@ func TestGatewayEnrollmentTargetsValidateAllBindings(t *testing.T) {
 	}
 }
 
+func TestGatewayEnrollmentImagePaths(t *testing.T) {
+	root := t.TempDir()
+	for _, dir := range []string{gatewayEnrollmentDir, gatewayEnrollmentKubernetes, filepath.Dir(platformsecrets.OAuthEnrollmentAgentSocket)} {
+		if !strings.HasPrefix(dir, "/run/iori/") || filepath.Clean(dir) != dir {
+			t.Fatalf("gateway mount traverses an unexpected parent: %s", dir)
+		}
+	}
+	dir := filepath.Join(root, gatewayEnrollmentDir)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, profile := range gatewayEnrollmentProfiles {
+		writeGatewayTestEnrollment(t, dir, profile, nil)
+	}
+	if _, err := gatewayEnrollmentTargets(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(root, "var"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../run", filepath.Join(root, "var/run")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := gatewayEnrollmentTargets(filepath.Join(root, "var", gatewayEnrollmentDir)); err == nil ||
+		err.Error() != "gateway OAuth enrollment configuration for primary: missing or unsafe projection" {
+		t.Fatalf("unexpected result for symlinked parent: %v", err)
+	}
+	writeFile(t, dir, "primary.json", []byte(`{"private-field":"sensitive"}`), 0o600)
+	if _, err := gatewayEnrollmentTargets(dir); err == nil ||
+		err.Error() != "gateway OAuth enrollment configuration for primary: invalid JSON configuration" {
+		t.Fatalf("missing sanitized diagnostic for invalid JSON: %v", err)
+	}
+}
+
 func writeGatewayTestEnrollment(t *testing.T, dir string, profile gatewayEnrollmentProfile, alter func(*portalEnrollmentConfig)) {
 	t.Helper()
 	purpose := string(profile.purpose)
@@ -92,7 +126,7 @@ func writeGatewayTestEnrollment(t *testing.T, dir string, profile gatewayEnrollm
 		Mint:              gatewayEnrollmentTLSPeer("mint"),
 		Edge:              gatewayEnrollmentTLSPeer("edge"),
 		OpenBao: &portalEnrollmentOpenBaoConfig{
-			Purpose: profile.purpose, Mode: "install", AgentSocket: "/var/run/iori/bao-agent/oauth-enrollment.sock",
+			Purpose: profile.purpose, Mode: "install", AgentSocket: "/run/iori/bao-agent/oauth-enrollment.sock",
 		},
 	}
 	cfg.Kubernetes.Origin = "https://192.0.2.1:6443"

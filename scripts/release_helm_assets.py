@@ -259,7 +259,7 @@ V60_PLATFORM_CHARTS = {
     "deploy/platform/helm/iori-kyverno-0.2.0.tgz": "83f1923c6780ac9097dfb0b00a85b1719b72501fa5eca3b39520b24aa6a905ae",
     "deploy/platform/helm/iori-kaname-0.2.0.tgz": "3ff575771e834e8aa8cb9ab6f5de929e633f4a26930f5f176902ed5a041d1105",
     "deploy/platform/helm/iori-oci-publish-0.2.0.tgz": "e7635141d02bd421f200dd4582e67655ce3e5d4a461aefce74eff6b03eed9a30",
-    "deploy/platform/helm/iori-0.2.0.tgz": "867e35b34402f5c281bb04a4463463096e05910aad849d035b6d5815d846c621"
+    "deploy/platform/helm/iori-0.2.0.tgz": "59e392b0a77691bf169636ecee41f349da855e40d9e7ea6849ee7f06f938eac9"
 }
 V60_TRUST_MANAGER = ("quay.io/jetstack/trust-manager", "783afe31d39f122a811b96ac3aedab9f358488088df21622ae5b057b4a38b5c2")
 V60_HELM_ADDITIONS = (

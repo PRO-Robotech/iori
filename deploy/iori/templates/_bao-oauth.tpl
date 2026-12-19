@@ -65,7 +65,7 @@ auto_auth {
     mount_path = "auth/k8s-kind"
     config = {
       role = "iori-oauth-initializer"
-      token_path = "/var/run/iori/bao-agent-auth/token"
+      token_path = "/run/iori/bao-agent-auth/token"
     }
   }
 }
@@ -75,7 +75,7 @@ api_proxy {
 }
 
 listener "unix" {
-  address = "/var/run/iori/bao-agent/oauth-enrollment.sock"
+  address = "/run/iori/bao-agent/oauth-enrollment.sock"
   socket_mode = "0600"
   socket_user = "65532"
   socket_group = "65532"
@@ -277,19 +277,19 @@ spec:
         - name: gateway-oauth
           image: {{ include "iori.openBaoAgentImage" $root | quote }}
           imagePullPolicy: IfNotPresent
-          command: [/var/run/iori/hook/iori-adapter]
+          command: [/run/iori/hook/iori-adapter]
           args: [gateway-oauth]
           securityContext: {{ $security | toYaml | nindent 12 }}
           resources:
             requests: {cpu: 50m, memory: 64Mi}
             limits: {cpu: 500m, memory: 256Mi}
           volumeMounts:
-            - {name: adapter, mountPath: /var/run/iori/hook, readOnly: true}
+            - {name: adapter, mountPath: /run/iori/hook, readOnly: true}
             - {name: enrollment, mountPath: {{ $primaryInit.mount | quote }}, readOnly: true}
             - {name: kube-api, mountPath: {{ $primaryInit.tokenMount | quote }}, readOnly: true}
             - {name: agent-config, mountPath: /etc/iori/bao-agent, readOnly: true}
-            - {name: agent-auth, mountPath: /var/run/iori/bao-agent-auth, readOnly: true}
-            - {name: agent-socket, mountPath: /var/run/iori/bao-agent}
+            - {name: agent-auth, mountPath: /run/iori/bao-agent-auth, readOnly: true}
+            - {name: agent-socket, mountPath: /run/iori/bao-agent}
       containers:
         - name: iori-gateway
           image: {{ $adapter | quote }}
