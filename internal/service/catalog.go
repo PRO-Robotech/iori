@@ -102,8 +102,8 @@ func (a *Applications) Get(ctx context.Context, request *ioriv1.GetApplicationRe
 		}
 	}
 	result := applicationMessage(current)
-	if operationID := request.GetWorkloadEnrollmentOperationId(); operationID != "" {
-		result.WorkloadEnrollment, err = s.ownedWorkloadEnrollment(ctx, caller, current, operationID)
+	if operationID := request.GetWorkloadEnrollmentOperationId(); operationID != "" || request.GetCurrentWorkloadEnrollment() {
+		result.WorkloadEnrollment, err = s.ownedWorkloadEnrollment(ctx, caller, current, operationID, request.GetCurrentWorkloadEnrollment())
 		if err != nil {
 			return nil, err
 		}

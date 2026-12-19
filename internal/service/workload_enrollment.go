@@ -35,6 +35,7 @@ type workloadEnrollmentRepository interface {
 	FindWorkloadEnrollmentReceipt(context.Context, store.WorkloadEnrollmentRequest) (*store.Receipt, error)
 	EnrollWorkloadIdentity(context.Context, store.WorkloadEnrollmentRequest) (*store.Receipt, error)
 	ReadWorkloadEnrollment(context.Context, store.Address, string) (*store.WorkloadEnrollment, error)
+	ReadCurrentOwnedWorkloadEnrollment(context.Context, store.Address, string, store.Creator) (*store.WorkloadEnrollment, string, error)
 	ReadOwnedWorkloadEnrollment(context.Context, store.Address, string, string, store.Creator) (*store.WorkloadEnrollment, error)
 }
 
@@ -60,8 +61,8 @@ func (s *Service) WorkloadEnrollmentEnabled() bool { return s.workloadEnrollment
 
 // A receipt identifies a particular generation. An old receipt must never
 // resolve to the replacement workload identity, even for the same creator.
-func (s *Service) ownedWorkloadEnrollment(ctx context.Context, caller attempt, app store.Application, operationID string) (*ioriv1.WorkloadEnrollment, error) {
-	if !ids.IsValid(operationID, "ior") {
+func (s *Service) ownedWorkloadEnrollment(ctx context.Context, caller attempt, app store.Application, operationID string, current bool) (*ioriv1.WorkloadEnrollment, error) {
+	if (current && operationID != "") || (!current && !ids.IsValid(operationID, "ior")) {
 		return nil, apierror.Detail(codes.InvalidArgument, "BAD_REQUEST", "invalid workload enrollment operation", "fix_input", false)
 	}
 	if !s.WorkloadEnrollmentEnabled() || !app.Confirmed || !strings.HasPrefix(caller.actor.SubjectID, "user:") ||
@@ -79,7 +80,12 @@ func (s *Service) ownedWorkloadEnrollment(ctx context.Context, caller attempt, a
 		return nil, apierror.NotFound()
 	}
 	e := s.workloadEnrollment
-	selected, err := e.repo.ReadOwnedWorkloadEnrollment(ctx, app.Address, e.config.ClusterID, operationID, *row.Creator)
+	var selected *store.WorkloadEnrollment
+	if current {
+		selected, operationID, err = e.repo.ReadCurrentOwnedWorkloadEnrollment(ctx, app.Address, e.config.ClusterID, *row.Creator)
+	} else {
+		selected, err = e.repo.ReadOwnedWorkloadEnrollment(ctx, app.Address, e.config.ClusterID, operationID, *row.Creator)
+	}
 	if err != nil {
 		return nil, storageError(err)
 	}
@@ -91,12 +97,15 @@ func (s *Service) ownedWorkloadEnrollment(ctx context.Context, caller attempt, a
 	}
 	if selected.Address != app.Address || selected.ClusterID != e.config.ClusterID || selected.Audience != e.config.Audience ||
 		!ids.IsValid(selected.ServiceAccountID, "sva") || !ids.IsValid(selected.ClientID, "soc") ||
-		!ids.IsValid(selected.KanameOperationID, "iop") || !registrationversion.Valid(selected.ExpiresAt) {
+		!ids.IsValid(operationID, "ior") || !ids.IsValid(selected.ServiceAccountOperationID, "iop") ||
+		!ids.IsValid(selected.KanameOperationID, "iop") || selected.KanameOperationID == selected.ServiceAccountOperationID ||
+		!registrationversion.Valid(selected.ExpiresAt) {
 		return nil, apierror.Dependency()
 	}
 	return &ioriv1.WorkloadEnrollment{
 		ClusterId: selected.ClusterID, ServiceAccountId: selected.ServiceAccountID,
-		ClientId: selected.ClientID, KanameOperationId: selected.KanameOperationID,
+		ServiceAccountOperationId: selected.ServiceAccountOperationID,
+		ClientId:                  selected.ClientID, KanameOperationId: selected.KanameOperationID,
 		ExpiresAt: timestamppb.New(selected.ExpiresAt), Audience: selected.Audience, OperationId: operationID,
 	}, nil
 }
@@ -123,6 +132,7 @@ func (a *Applications) EnrollWorkloadIdentity(ctx context.Context, request *iori
 	expires := input.GetExpiresAt()
 	if !applicationIDPattern.MatchString(request.GetApplicationId()) || input.GetClusterId() != config.ClusterID ||
 		!ids.IsValid(input.GetServiceAccountId(), "sva") || !ids.IsValid(input.GetClientId(), "soc") ||
+		!ids.IsValid(input.GetServiceAccountOperationId(), "iop") || input.GetServiceAccountOperationId() == input.GetKanameOperationId() ||
 		!ids.IsValid(input.GetKanameOperationId(), "iop") || input.GetExpectedClientId() == input.GetClientId() ||
 		(input.GetExpectedClientId() != "" && !ids.IsValid(input.GetExpectedClientId(), "soc")) ||
 		expires == nil || expires.CheckValid() != nil || !registrationversion.Valid(expires.AsTime()) {
@@ -154,7 +164,8 @@ func (a *Applications) EnrollWorkloadIdentity(ctx context.Context, request *iori
 	}
 	mutation := store.WorkloadEnrollmentRequest{
 		Enrollment: store.WorkloadEnrollment{Address: row.Address, ClusterID: config.ClusterID,
-			ServiceAccountID: input.GetServiceAccountId(), ClientID: input.GetClientId(), KanameOperationID: input.GetKanameOperationId(),
+			ServiceAccountOperationID: input.GetServiceAccountOperationId(),
+			ServiceAccountID:          input.GetServiceAccountId(), ClientID: input.GetClientId(), KanameOperationID: input.GetKanameOperationId(),
 			Audience: config.Audience, ExpiresAt: expires.AsTime(), NativeSourceVersion: row.NativeSourceVersion},
 		ExpectedClientID: input.GetExpectedClientId(), Creator: *row.Creator,
 		OwnerAccountID: caller.ownerAccount(row.Address.AccountID), Key: caller.idempotencyKey,

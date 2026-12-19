@@ -79,17 +79,34 @@ const enrollmentUnavailable = `{"code":14,"message":"required dependency is unav
 
 func TestReadWorkloadEnrollmentConfirmsOriginalReceiptAndCurrentSelection(t *testing.T) {
 	for _, tc := range []struct {
-		name          string
-		mutate        func(*operation.Operation, *ioriv1.Application)
-		retryPath     string
-		rejectSubject bool
-		failures      int32
-		reply         string
-		retryAfter    string
-		wantFailure   bool
-		reads         int32
+		name           string
+		mutate         func(*operation.Operation, *ioriv1.Application)
+		recoverCurrent bool
+		rotated        bool
+		retryPath      string
+		rejectSubject  bool
+		failures       int32
+		reply          string
+		retryAfter     string
+		wantFailure    bool
+		reads          int32
 	}{
 		{name: "confirmed", reads: 2},
+		{name: "recover current by Application", recoverCurrent: true, reads: 3},
+		{name: "recovery requires original caller", recoverCurrent: true, rejectSubject: true, reads: 0, wantFailure: true},
+		{name: "selection changed before confirmation", recoverCurrent: true, rotated: true, reads: 3, wantFailure: true},
+		{name: "wrong current receipt owner", recoverCurrent: true, reads: 2, mutate: func(op *operation.Operation, _ *ioriv1.Application) {
+			op.PrincipalId, op.CreatedBy = "usr00000000000000002", "usr00000000000000002"
+		}},
+		{name: "missing account operation", recoverCurrent: true, reads: 1, mutate: func(_ *operation.Operation, app *ioriv1.Application) {
+			app.WorkloadEnrollment.ServiceAccountOperationId = ""
+		}},
+		{name: "same account and issuance operation", reads: 2, mutate: func(_ *operation.Operation, app *ioriv1.Application) {
+			app.WorkloadEnrollment.ServiceAccountOperationId = app.WorkloadEnrollment.KanameOperationId
+		}},
+		{name: "malformed pointer cannot select another path", recoverCurrent: true, reads: 1, mutate: func(_ *operation.Operation, app *ioriv1.Application) {
+			app.WorkloadEnrollment.OperationId = testOperation + "/other"
+		}},
 		{name: "retry operation", retryPath: "/operations/" + testOperation, failures: 1, reads: 3},
 		{name: "retry live enrollment", retryPath: applicationListPath + "/" + testApp, failures: 1, reads: 3},
 		{name: "bounded unavailable", retryPath: applicationListPath + "/" + testApp, failures: 8, reads: 4, wantFailure: true},
@@ -124,13 +141,20 @@ func TestReadWorkloadEnrollmentConfirmsOriginalReceiptAndCurrentSelection(t *tes
 			op.CreatedAt, op.ModifiedAt = at, at
 			app := &ioriv1.Application{Id: testApp, AccountId: federationAccount, ProjectId: workloadGrantFixtureProject,
 				Name: "workload", Registration: "confirmed", CreatedAt: at, WorkloadEnrollment: &ioriv1.WorkloadEnrollment{
-					ClusterId: "kind-iori", ServiceAccountId: federationSVA, ClientId: federationClient, KanameOperationId: federationOp,
+					ServiceAccountOperationId: workloadGrantFixtureOp,
+					ClusterId:                 "kind-iori", ServiceAccountId: federationSVA, ClientId: federationClient, KanameOperationId: federationOp,
 					ExpiresAt: timestamppb.New(now.Add(time.Hour)), Audience: "urn:iori:vault:workload", OperationId: testOperation,
 				}}
 			if tc.mutate != nil {
 				tc.mutate(op, app)
 			}
 			opBody, appBody := federationTestJSON(t, op), federationTestJSON(t, app)
+			initialBody := appBody
+			if tc.rotated {
+				changed := proto.Clone(app).(*ioriv1.Application)
+				changed.WorkloadEnrollment.ClientId = "soc00000000000000099"
+				initialBody = federationTestJSON(t, changed)
+			}
 			var reads, requestsOnPath atomic.Int32
 			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				reads.Add(1)
@@ -157,6 +181,13 @@ func TestReadWorkloadEnrollmentConfirmsOriginalReceiptAndCurrentSelection(t *tes
 				case "/operations/" + testOperation:
 					_, _ = w.Write(opBody)
 				case applicationListPath + "/" + testApp:
+					if tc.recoverCurrent && reads.Load() == 1 {
+						if r.URL.RawQuery != "currentWorkloadEnrollment=true" {
+							t.Error("recovery did not request the current owner selection")
+						}
+						_, _ = w.Write(initialBody)
+						return
+					}
 					if r.URL.RawQuery != "workloadEnrollmentOperationId="+testOperation {
 						t.Error("the live read did not bind the exact enrollment operation")
 					}
@@ -179,7 +210,12 @@ func TestReadWorkloadEnrollmentConfirmsOriginalReceiptAndCurrentSelection(t *tes
 				t.Fatal(err)
 			}
 			defer client.CloseIdleConnections()
-			result, err := client.ReadWorkloadEnrollment(t.Context(), address, testOperation, workloadGrantFixtureSubject)
+			var result *ioriv1.WorkloadEnrollment
+			if tc.recoverCurrent {
+				result, err = client.ReadCurrentWorkloadEnrollment(t.Context(), address, workloadGrantFixtureSubject)
+			} else {
+				result, err = client.ReadWorkloadEnrollment(t.Context(), address, testOperation, workloadGrantFixtureSubject)
+			}
 			wantFailure := tc.wantFailure || tc.mutate != nil
 			if reads.Load() != tc.reads || (!wantFailure && (err != nil || !proto.Equal(result, app.WorkloadEnrollment))) ||
 				(wantFailure && (err == nil || result != nil)) {

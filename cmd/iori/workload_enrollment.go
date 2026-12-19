@@ -42,7 +42,8 @@ func enrollWorkloadIdentity(ctx context.Context, journal *cliintent.Journal, cli
 	input := ioriclient.WorkloadEnrollmentInput{
 		AccountID: address.AccountID, ProjectID: address.ProjectID, ApplicationID: address.ApplicationID,
 		ClusterID: record.NativeRegistration.Pin.WorkloadClusterID, ServiceAccountID: progress.ServiceAccountID,
-		ClientID: progress.ClientID, KanameOperationID: progress.KeyOperationID, ExpiresAt: expiresAt,
+		ServiceAccountOperationID: progress.AccountOperationID,
+		ClientID:                  progress.ClientID, KanameOperationID: progress.KeyOperationID, ExpiresAt: expiresAt,
 	}
 	op, meta, err := client.EnrollWorkloadIdentity(ctx, input, key, record.Actor.SubjectID, credentials)
 	if err != nil {

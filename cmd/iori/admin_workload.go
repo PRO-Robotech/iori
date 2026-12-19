@@ -23,14 +23,17 @@ import (
 	"github.com/PRO-Robotech/iori/internal/cliintent"
 	"github.com/PRO-Robotech/iori/internal/databaseidentity"
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
+	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/registrationversion"
 	"github.com/PRO-Robotech/iori/internal/vaultinput"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
 const adminWorkloadUsage = `Usage in iori admin attach console:
-  workload grant --app-intent FILE --env ENV_ID (--secret SECRET_ID | --config CONFIG_ID | --database REQUEST_ID) [--binding BINDING_ID]
-  workload revoke --app-intent FILE --env ENV_ID (--secret SECRET_ID | --config CONFIG_ID | --database REQUEST_ID) --binding BINDING_ID
+  workload grant (--app APP_ID | --app-intent FILE) --env ENV_ID (--secret SECRET_ID | --config CONFIG_ID | --database REQUEST_ID) [--binding BINDING_ID]
+  workload revoke (--app APP_ID | --app-intent FILE) --env ENV_ID (--secret SECRET_ID | --config CONFIG_ID | --database REQUEST_ID) --binding BINDING_ID
+Use --app to recover the current identity as the original creator after reconnecting.
+Use --app-intent to pin the original enrollment in the current session.
 Use --binding with grant to confirm an existing binding.
 Recover the PostgreSQL registration version with --binding in the console that submitted the grant.
 Sign in with auth login --acr 2 and auth login --registration --acr 2.`
@@ -44,8 +47,8 @@ var (
 )
 
 type adminWorkloadOptions struct {
-	revoke                                         bool
-	intentFile, envID, itemKind, itemID, bindingID string
+	revoke                                                bool
+	intentFile, appID, envID, itemKind, itemID, bindingID string
 }
 
 func parseAdminWorkload(args []string) (adminWorkloadOptions, error) {
@@ -71,6 +74,7 @@ func parseAdminWorkload(args []string) (adminWorkloadOptions, error) {
 		})
 	}
 	var secret, config, database string
+	bind("app", &options.appID)
 	bind("app-intent", &options.intentFile)
 	bind("env", &options.envID)
 	bind("secret", &secret)
@@ -92,8 +96,9 @@ func parseAdminWorkload(args []string) (adminWorkloadOptions, error) {
 	default:
 		return options, errors.New("select one Secret ID, Config ID or PostgreSQL request ID")
 	}
-	if options.intentFile == "" || !validPromotionEnvironmentID(options.envID) {
-		return options, errors.New("specify an Application intent file and one canonical Environment ID")
+	if (options.appID == "") == (options.intentFile == "") || (options.appID != "" && !jwsv1.ValidApplicationID(options.appID)) ||
+		!validPromotionEnvironmentID(options.envID) {
+		return options, errors.New("specify one of --app APP_ID or --app-intent FILE with --env ENV_ID")
 	}
 	if (options.revoke || options.bindingID != "") && !ids.IsValid(options.bindingID, "acb") {
 		return options, errors.New("specify a canonical Kaname binding ID")
@@ -112,11 +117,13 @@ func runAdminWorkload(ctx context.Context, primary profile, args []string, stdou
 		return 2
 	}
 	workspace := adminTunnelWorkspace(ctx)
-	if !filepath.IsAbs(workspace) || !validAdminTunnelFile(workspace, options.intentFile) {
+	if !filepath.IsAbs(workspace) || (options.intentFile != "" && !validAdminTunnelFile(workspace, options.intentFile)) {
 		fmt.Fprintln(stderr, "The attached console uses files in the current session only.")
 		return 2
 	}
-	options.intentFile = filepath.Join(workspace, filepath.Base(options.intentFile))
+	if options.intentFile != "" {
+		options.intentFile = filepath.Join(workspace, filepath.Base(options.intentFile))
+	}
 	if err := executeAdminWorkload(ctx, primary, options, stdout, stderr); err != nil {
 		fmt.Fprintln(stderr, err)
 		if errors.Is(err, errAdminWorkloadPrimaryLogin) || errors.Is(err, errAdminWorkloadRegistrationLogin) {
@@ -197,14 +204,18 @@ func executeAdminWorkload(ctx context.Context, primary profile, options adminWor
 	}
 	defer kaname.CloseIdleConnections()
 
-	journal, err := cliintent.Open(ctx, options.intentFile)
-	if err != nil {
-		return err
+	var record cliintent.Record
+	if options.intentFile != "" {
+		journal, err := cliintent.Open(ctx, options.intentFile)
+		if err != nil {
+			return err
+		}
+		defer journal.Close()
+		record = journal.Record()
 	}
-	defer journal.Close()
 	pin := cliintent.NativeRegistrationPin{Origin: native.Audience, ClientID: native.PortalClientID,
 		WorkloadTrustDigest: trust.trustDigest, WorkloadClusterID: trust.clusterID}
-	grant, deadline, err := resolveAdminWorkloadGrant(ctx, iori, kaname, journal.Record(), actor, pin, trust.trust.VaultAudience, options)
+	grant, deadline, err := resolveAdminWorkloadGrant(ctx, iori, kaname, record, actor, pin, trust.trust.VaultAudience, options)
 	if err != nil {
 		return err
 	}
@@ -306,12 +317,54 @@ func reportWorkloadRevokeRecovery(ctx context.Context, out io.Writer, options ad
 	if !interactive || (!errors.Is(err, ioriclient.ErrAmbiguous) && ticket.OperationID == "") {
 		return
 	}
-	args := fmt.Sprintf("--app-intent %s --env %s --%s %s --binding %s",
-		filepath.Base(options.intentFile), options.envID, options.itemKind, options.itemID, options.bindingID)
+	selector := "--app " + options.appID
+	if options.intentFile != "" {
+		selector = "--app-intent " + filepath.Base(options.intentFile)
+	}
+	args := fmt.Sprintf("%s --env %s --%s %s --binding %s",
+		selector, options.envID, options.itemKind, options.itemID, options.bindingID)
 	fmt.Fprintln(out, "Verify the exact workload binding in this console.")
 	fmt.Fprintln(out, "  workload grant", args)
 	fmt.Fprintln(out, "Run the following command only after Kaname confirms that it revoked the exact workload grant.")
 	fmt.Fprintln(out, "  workload revoke", args)
+}
+
+func workloadEnrollmentFromIntent(ctx context.Context, iori *ioriclient.Client, record cliintent.Record,
+	actor cliintent.Actor, pin cliintent.NativeRegistrationPin,
+) (*ioriv1.ApplicationAddress, *ioriv1.WorkloadEnrollment, error) {
+	invalid := errors.New("the Application intent does not match the current Iori workload enrollment")
+	registration := record.NativeRegistration
+	if record.Kind != cliintent.ReserveApplication || record.Receipt == nil || registration == nil ||
+		record.CheckIdentity(iori.Origin(), actor) != nil || registration.Pin != pin {
+		return nil, nil, invalid
+	}
+	progress := registration.WorkloadIdentity
+	if progress.EnrollmentOperationID == "" {
+		return nil, nil, errors.New("resume the Application intent to finish workload enrollment")
+	}
+	write, err := record.ReservationRequest()
+	if err != nil {
+		return nil, nil, err
+	}
+	reservation, _, err := iori.GetOperation(ctx, record.Receipt.OperationID)
+	if err != nil {
+		return nil, nil, err
+	}
+	address, err := write.DecodeReceipt(reservation, actor.SubjectID)
+	if err != nil || cliintent.TargetFrom(address) != record.Receipt.ReservationTarget {
+		return nil, nil, invalid
+	}
+	app := &ioriv1.ApplicationAddress{AccountId: address.GetAccountId(), ProjectId: address.GetProjectId(), ApplicationId: address.GetApplicationId()}
+	enrollment, err := iori.ReadWorkloadEnrollment(ctx, app, progress.EnrollmentOperationID, actor.SubjectID)
+	if err != nil {
+		return nil, nil, err
+	}
+	if enrollment.GetServiceAccountId() != progress.ServiceAccountID || enrollment.GetClientId() != progress.ClientID ||
+		enrollment.GetKanameOperationId() != progress.KeyOperationID || enrollment.GetServiceAccountOperationId() != progress.AccountOperationID ||
+		registrationversion.Format(enrollment.GetExpiresAt().AsTime()) != progress.ExpiresAt {
+		return nil, nil, invalid
+	}
+	return app, enrollment, nil
 }
 
 func resolveAdminWorkloadGrant(ctx context.Context, iori *ioriclient.Client, kaname *ioriclient.ChildRegistrationClient,
@@ -319,51 +372,39 @@ func resolveAdminWorkloadGrant(ctx context.Context, iori *ioriclient.Client, kan
 ) (ioriclient.KanameProjectGrant, time.Time, error) {
 	var empty ioriclient.KanameProjectGrant
 	var noDeadline time.Time
-	invalid := errors.New("the Application intent does not match the current Iori workload enrollment")
-	registration := record.NativeRegistration
-	if record.Kind != cliintent.ReserveApplication || record.Receipt == nil || registration == nil ||
-		record.CheckIdentity(iori.Origin(), actor) != nil || registration.Pin != pin {
-		return empty, noDeadline, invalid
-	}
-	progress := registration.WorkloadIdentity
-	if progress.EnrollmentOperationID == "" {
-		return empty, noDeadline, errors.New("resume the Application intent to finish workload enrollment")
-	}
-	write, err := record.ReservationRequest()
-	if err != nil {
-		return empty, noDeadline, err
-	}
-	reservation, _, err := iori.GetOperation(ctx, record.Receipt.OperationID)
-	if err != nil {
-		return empty, noDeadline, err
-	}
-	address, err := write.DecodeReceipt(reservation, actor.SubjectID)
-	if err != nil || cliintent.TargetFrom(address) != record.Receipt.ReservationTarget {
-		return empty, noDeadline, invalid
-	}
-	app := &ioriv1.ApplicationAddress{AccountId: address.GetAccountId(), ProjectId: address.GetProjectId(), ApplicationId: address.GetApplicationId()}
-	enrollment, err := iori.ReadWorkloadEnrollment(ctx, app, progress.EnrollmentOperationID, actor.SubjectID)
-	if err != nil {
-		return empty, noDeadline, err
-	}
-	expiry := enrollment.GetExpiresAt().AsTime()
-	if enrollment.GetClusterId() != pin.WorkloadClusterID || enrollment.GetAudience() != audience ||
-		enrollment.GetServiceAccountId() != progress.ServiceAccountID || enrollment.GetClientId() != progress.ClientID ||
-		enrollment.GetKanameOperationId() != progress.KeyOperationID || registrationversion.Format(expiry) != progress.ExpiresAt {
-		return empty, noDeadline, invalid
-	}
-
-	ctx, cancel := context.WithDeadline(ctx, expiry)
-	defer cancel()
 	view, _, err := iori.GetEnvironment(ctx, options.envID)
 	if err != nil {
 		return empty, noDeadline, err
 	}
 	environment := view.GetEnvironment()
+	if environment.GetId() != options.envID || environment.GetRegistration() != "confirmed" {
+		return empty, noDeadline, errors.New("select a confirmed Environment")
+	}
+	var app *ioriv1.ApplicationAddress
+	var enrollment *ioriv1.WorkloadEnrollment
+	if options.appID != "" {
+		if options.intentFile != "" || options.appID != environment.GetApplicationId() {
+			return empty, noDeadline, errors.New("the Environment is outside the specified Application")
+		}
+		app = &ioriv1.ApplicationAddress{AccountId: environment.GetAccountId(), ProjectId: environment.GetProjectId(), ApplicationId: options.appID}
+		enrollment, err = iori.ReadCurrentWorkloadEnrollment(ctx, app, actor.SubjectID)
+	} else {
+		app, enrollment, err = workloadEnrollmentFromIntent(ctx, iori, record, actor, pin)
+	}
+	if err != nil {
+		return empty, noDeadline, err
+	}
+	invalid := errors.New("workload enrollment changed or does not match this installation")
+	if enrollment.GetClusterId() != pin.WorkloadClusterID || enrollment.GetAudience() != audience {
+		return empty, noDeadline, invalid
+	}
+	expiry := enrollment.GetExpiresAt().AsTime()
+	ctx, cancel := context.WithDeadline(ctx, expiry)
+	defer cancel()
 	expected := &ioriv1.EnvironmentAddress{AccountId: app.AccountId, ProjectId: app.ProjectId,
 		ApplicationId: app.ApplicationId, EnvironmentId: options.envID}
-	if environment.GetRegistration() != "confirmed" || environment.GetAccountId() != expected.AccountId ||
-		environment.GetProjectId() != expected.ProjectId || environment.GetApplicationId() != expected.ApplicationId {
+	if environment.GetAccountId() != expected.AccountId || environment.GetProjectId() != expected.ProjectId ||
+		environment.GetApplicationId() != expected.ApplicationId {
 		return empty, noDeadline, errors.New("the Environment is outside this confirmed Application")
 	}
 	kind, itemID := options.itemKind, options.itemID
@@ -389,9 +430,10 @@ func resolveAdminWorkloadGrant(ctx context.Context, iori *ioriclient.Client, kan
 	}
 	if err := kaname.VerifyActiveWorkloadIdentity(ctx, ioriclient.NativeWorkloadEnrollment{
 		AccountID: app.AccountId, ApplicationID: app.ApplicationId, ServiceAccountID: enrollment.GetServiceAccountId(),
-		ClientID: enrollment.GetClientId(), OperationID: enrollment.GetKanameOperationId(), SubjectID: actor.SubjectID,
+		ServiceAccountOperationID: enrollment.GetServiceAccountOperationId(),
+		ClientID:                  enrollment.GetClientId(), OperationID: enrollment.GetKanameOperationId(), SubjectID: actor.SubjectID,
 		Audience: enrollment.GetAudience(), ExpiresAt: expiry,
-	}, progress.AccountOperationID); err != nil {
+	}, enrollment.GetServiceAccountOperationId()); err != nil {
 		return empty, noDeadline, err
 	}
 	current, err := iori.ReadWorkloadEnrollment(ctx, app, enrollment.GetOperationId(), actor.SubjectID)

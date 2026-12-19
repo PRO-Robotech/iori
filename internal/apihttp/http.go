@@ -404,6 +404,9 @@ func (e *edge) validateQuery(r *http.Request) error {
 	}
 	if e.catalogEnabled && r.Method == http.MethodGet {
 		if match := appPath.FindStringSubmatch(r.URL.Path); match != nil && match[1] == "" {
+			if e.workloadEnrollmentEnabled && r.URL.RawQuery == "currentWorkloadEnrollment=true" {
+				return nil
+			}
 			id, ok := strings.CutPrefix(r.URL.RawQuery, "workloadEnrollmentOperationId=")
 			if !e.workloadEnrollmentEnabled || !ok || !ids.IsValid(id, "ior") {
 				return invalid()

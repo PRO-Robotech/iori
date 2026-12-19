@@ -78,6 +78,30 @@ func TestAdminWorkloadOnlyAcceptsAnExactObjectAndKnownBinding(t *testing.T) {
 	}
 }
 
+func TestWorkloadRecoverySelectsOneApplicationWithoutSessionFiles(t *testing.T) {
+	const app = "iap-00000000000000001"
+	const base = "revoke --env ien-00000000000000001 --secret ise-00000000000000001 --binding acb00000000000000001"
+	for _, args := range []string{"", "--app not-an-id", "--app " + app + "/other", "--app " + app + " --app-intent first.intent.json",
+		"--app " + app + " --app " + app, "--app " + app + " --app-intent="} {
+		if _, err := parseAdminWorkload(strings.Fields(base + " " + args)); err == nil {
+			t.Fatalf("accepted invalid or ambiguous Application selection %q", args)
+		}
+	}
+	options, err := parseAdminWorkload(strings.Fields(base + " --app " + app))
+	if err != nil || options.appID != app || options.intentFile != "" || !options.revoke {
+		t.Fatalf("unexpected recovery options %+v, %v", options, err)
+	}
+	var output bytes.Buffer
+	ctx := context.WithValue(t.Context(), reservationGuidanceKey{}, true)
+	reportWorkloadRevokeRecovery(ctx, &output, options, ioriclient.KanameProjectGrantTicket{}, ioriclient.ErrAmbiguous)
+	if strings.Count(output.String(), "--app "+app+" --env "+options.envID) != 2 || strings.Contains(output.String(), "--app-intent") {
+		t.Fatal("missing recovery commands for a new session", output.String())
+	}
+	if got := runAdminWorkload(t.Context(), profile{}, strings.Fields(base+" --app "+app), io.Discard, io.Discard); got != 2 {
+		t.Fatal("workload enrollment recovery requires an attached workspace", got)
+	}
+}
+
 func TestAdminWorkloadRejectsFilesOutsideAttachedSession(t *testing.T) {
 	workspace := t.TempDir()
 	ctx := context.WithValue(t.Context(), adminTunnelWorkspaceKey{}, workspace)

@@ -102,8 +102,9 @@ func TestWorkloadEnrollmentResumesNativeJournalAndLostIoriReply(t *testing.T) {
 			}
 			raw, err := io.ReadAll(r.Body)
 			var payload map[string]string
-			if err != nil || json.Unmarshal(raw, &payload) != nil || len(payload) != 5 ||
+			if err != nil || json.Unmarshal(raw, &payload) != nil || len(payload) != 6 ||
 				payload["clusterId"] != "site" || payload["serviceAccountId"] != native.sva ||
+				payload["serviceAccountOperationId"] != native.saOperation ||
 				payload["clientId"] != native.clientID || payload["kanameOperationId"] != native.keyOperation ||
 				payload["expiresAt"] != native.expiresAt.Format(time.RFC3339Nano) {
 				t.Error("enrollment changed its stored native issuance or sent an unexpected field")

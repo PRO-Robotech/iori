@@ -35,6 +35,7 @@ const (
 type WorkloadEnrollmentInput struct {
 	AccountID, ProjectID, ApplicationID, ClusterID                  string
 	ServiceAccountID, ClientID, KanameOperationID, ExpectedClientID string
+	ServiceAccountOperationID                                       string
 	ExpiresAt                                                       time.Time
 }
 
@@ -49,7 +50,8 @@ func (c *Client) EnrollWorkloadIdentity(ctx context.Context, input WorkloadEnrol
 	}
 	body, err := protojson.Marshal(&ioriv1.EnrollWorkloadIdentityInput{
 		ClusterId: input.ClusterID, ServiceAccountId: input.ServiceAccountID, ClientId: input.ClientID,
-		KanameOperationId: input.KanameOperationID, ExpiresAt: timestamppb.New(input.ExpiresAt),
+		ServiceAccountOperationId: input.ServiceAccountOperationID,
+		KanameOperationId:         input.KanameOperationID, ExpiresAt: timestamppb.New(input.ExpiresAt),
 		ExpectedClientId: input.ExpectedClientID,
 	})
 	if err != nil {
@@ -129,8 +131,35 @@ func (input WorkloadEnrollmentInput) valid() bool {
 	return ids.IsValid(input.AccountID, "acc") && kanameID.MatchString(input.ProjectID) &&
 		applicationID.MatchString(input.ApplicationID) && kanameID.MatchString(input.ClusterID) &&
 		ids.IsValid(input.ServiceAccountID, "sva") && ids.IsValid(input.ClientID, "soc") &&
+		ids.IsValid(input.ServiceAccountOperationID, "iop") && input.ServiceAccountOperationID != input.KanameOperationID &&
 		ids.IsValid(input.KanameOperationID, "iop") && registrationversion.Valid(input.ExpiresAt) &&
 		(input.ExpectedClientID == "" || (ids.IsValid(input.ExpectedClientID, "soc") && input.ExpectedClientID != input.ClientID))
+}
+
+func validWorkloadRead(application *ioriv1.ApplicationAddress, subject string) bool {
+	user, human := strings.CutPrefix(subject, "user:")
+	return human && ids.IsValid(user, "usr") && ids.IsValid(application.GetAccountId(), "acc") &&
+		ids.IsValid(application.GetProjectId(), "prj") && applicationID.MatchString(application.GetApplicationId())
+}
+
+// ReadCurrentWorkloadEnrollment recovers the current owner's receipt after an
+// attach session ends. Re-read by receipt, so rotation cannot switch the target.
+func (c *Client) ReadCurrentWorkloadEnrollment(ctx context.Context, application *ioriv1.ApplicationAddress, subject string) (*ioriv1.WorkloadEnrollment, error) {
+	if !validWorkloadRead(application, subject) {
+		return nil, inputError("invalid Iori workload enrollment coordinates")
+	}
+	observed, err := c.readSelectedEnrollment(ctx, application, subject, url.Values{"currentWorkloadEnrollment": {"true"}})
+	if err != nil {
+		return nil, err
+	}
+	confirmed, err := c.ReadWorkloadEnrollment(ctx, application, observed.GetOperationId(), subject)
+	if err != nil {
+		return nil, err
+	}
+	if !proto.Equal(confirmed, observed) {
+		return nil, protocolError("workload enrollment changed during recovery")
+	}
+	return confirmed, nil
 }
 
 // ReadWorkloadEnrollment binds the requested receipt to the live enrollment
@@ -138,10 +167,7 @@ func (input WorkloadEnrollmentInput) valid() bool {
 func (c *Client) ReadWorkloadEnrollment(ctx context.Context, application *ioriv1.ApplicationAddress,
 	operationID, subject string,
 ) (*ioriv1.WorkloadEnrollment, error) {
-	user, human := strings.CutPrefix(subject, "user:")
-	if !human || !ids.IsValid(user, "usr") || !ids.IsValid(operationID, "ior") ||
-		!ids.IsValid(application.GetAccountId(), "acc") || !ids.IsValid(application.GetProjectId(), "prj") ||
-		!applicationID.MatchString(application.GetApplicationId()) {
+	if !validWorkloadRead(application, subject) || !ids.IsValid(operationID, "ior") {
 		return nil, inputError("invalid Iori workload enrollment coordinates")
 	}
 	raw, _, err := c.readWithRetry(ctx, "/operations/"+operationID, nil, readRetryPolicy{enrollmentSubject: subject})
@@ -153,12 +179,23 @@ func (c *Client) ReadWorkloadEnrollment(ctx context.Context, application *ioriv1
 		return nil, err
 	}
 	receipt, err := parseWorkloadEnrollmentReceipt(op)
-	if err != nil || op.GetPrincipalId() != user || !proto.Equal(receipt.GetApplication(), application) {
+	if err != nil || "user:"+op.GetPrincipalId() != subject || !proto.Equal(receipt.GetApplication(), application) {
 		return nil, protocolError("Iori workload enrollment receipt does not match this Application and user")
 	}
 
 	query := url.Values{"workloadEnrollmentOperationId": {operationID}}
-	raw, _, err = c.readWithRetry(ctx, applicationListPath+"/"+application.GetApplicationId(), query, readRetryPolicy{enrollmentSubject: subject})
+	enrollment, err := c.readSelectedEnrollment(ctx, application, subject, query)
+	if err != nil {
+		return nil, err
+	}
+	if enrollment.GetOperationId() != operationID || !enrollment.GetExpiresAt().AsTime().After(receipt.GetCommittedAt().AsTime()) {
+		return nil, protocolError("Iori workload enrollment does not match the requested receipt")
+	}
+	return enrollment, nil
+}
+
+func (c *Client) readSelectedEnrollment(ctx context.Context, application *ioriv1.ApplicationAddress, subject string, query url.Values) (*ioriv1.WorkloadEnrollment, error) {
+	raw, _, err := c.readWithRetry(ctx, applicationListPath+"/"+application.GetApplicationId(), query, readRetryPolicy{enrollmentSubject: subject})
 	if err != nil {
 		return nil, err
 	}
@@ -172,11 +209,12 @@ func (c *Client) ReadWorkloadEnrollment(ctx context.Context, application *ioriv1
 	}
 	enrollment := app.GetWorkloadEnrollment()
 	expires := enrollment.GetExpiresAt()
-	if enrollment.GetOperationId() != operationID || !jwsv1.ValidID(enrollment.GetClusterId()) ||
+	if !ids.IsValid(enrollment.GetOperationId(), "ior") || !jwsv1.ValidID(enrollment.GetClusterId()) ||
 		!ids.IsValid(enrollment.GetServiceAccountId(), "sva") || !ids.IsValid(enrollment.GetClientId(), "soc") ||
+		!ids.IsValid(enrollment.GetServiceAccountOperationId(), "iop") || enrollment.GetServiceAccountOperationId() == enrollment.GetKanameOperationId() ||
 		!ids.IsValid(enrollment.GetKanameOperationId(), "iop") || !validWorkloadFederationAudience(enrollment.GetAudience()) ||
 		expires.CheckValid() != nil || !registrationversion.Valid(expires.AsTime()) ||
-		!expires.AsTime().After(time.Now()) || !expires.AsTime().After(receipt.GetCommittedAt().AsTime()) {
+		!expires.AsTime().After(time.Now()) {
 		return nil, invalid
 	}
 	return enrollment, nil

@@ -83,7 +83,7 @@ func TestWorkloadEnrollmentUsesTheProtectedApplicationOperation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	workload := store.WorkloadEnrollment{ClusterID: cluster, Audience: audience, NativeSourceVersion: auth.version,
+	workload := store.WorkloadEnrollment{ClusterID: cluster, Audience: audience, NativeSourceVersion: auth.version, ServiceAccountOperationID: ids.NewID("iop"),
 		ExpiresAt: auth.version.Add(time.Hour), ServiceAccountID: ids.NewID("sva"), ClientID: ids.NewID("soc"), KanameOperationID: ids.NewID("iop")}
 	verifications := 0
 	svc, err = svc.WithWorkloadEnrollment(service.WorkloadEnrollmentConfig{ClusterID: cluster, Audience: audience,
@@ -133,12 +133,16 @@ func TestWorkloadEnrollmentUsesTheProtectedApplicationOperation(t *testing.T) {
 	path := "/iori/v1/applications/" + auth.application
 	call(http.MethodPost, path+":confirmRegistration", fmt.Sprintf(`{"kanameSourceVersion":%q}`, auth.version.Format(time.RFC3339Nano)),
 		ids.NewID("ior"), "").decode(t, new(operation.Operation))
-	input := fmt.Sprintf(`{"clusterId":%q,"serviceAccountId":%q,"clientId":%q,"kanameOperationId":%q,"expiresAt":%q}`,
-		cluster, workload.ServiceAccountID, workload.ClientID, workload.KanameOperationID, workload.ExpiresAt.Format(time.RFC3339Nano))
+	input := fmt.Sprintf(`{"clusterId":%q,"serviceAccountId":%q,"clientId":%q,"kanameOperationId":%q,"serviceAccountOperationId":%q,"expiresAt":%q}`,
+		cluster, workload.ServiceAccountID, workload.ClientID, workload.KanameOperationID, workload.ServiceAccountOperationID, workload.ExpiresAt.Format(time.RFC3339Nano))
 	path += ":enrollWorkloadIdentity"
 	key := ids.NewID("ior")
 	call(http.MethodPost, path, input, key, "").fail(t, 401, codes.Unauthenticated, "AUTHN_REQUIRED")
 	call(http.MethodPost, path, input, key, "foreign-registration").fail(t, 401, codes.Unauthenticated, "AUTHN_REQUIRED")
+	for _, id := range []string{"", ids.NewID("ior"), workload.KanameOperationID} {
+		bad := strings.Replace(input, workload.ServiceAccountOperationID, id, 1)
+		call(http.MethodPost, path, bad, key, "original-registration").fail(t, 400, codes.InvalidArgument, "BAD_REQUEST")
+	}
 	wrongKey := strings.Replace(input, workload.ClientID, ids.NewID("soc"), 1)
 	call(http.MethodPost, path, wrongKey, key, "original-registration").fail(t, 400, codes.InvalidArgument, "EVIDENCE_INVALID")
 	if saved, err := repo.ReadWorkloadEnrollment(t.Context(), workload.Address, cluster); err != nil || saved != nil {
@@ -159,11 +163,15 @@ func TestWorkloadEnrollmentUsesTheProtectedApplicationOperation(t *testing.T) {
 	}
 	plain := "/iori/v1/applications/" + auth.application
 	current := plain + "?workloadEnrollmentOperationId=" + first.GetId()
+	discover := plain + "?currentWorkloadEnrollment=true"
 	get := func(uri string) httpResult { return call(http.MethodGet, uri, "", "", "") }
 	var application ioriv1.Application
 	get(plain).decode(t, &application)
 	if application.GetWorkloadEnrollment() != nil {
 		t.Fatal("a regular Application read disclosed the binding")
+	}
+	if response := get(discover); response.status != http.StatusUnauthorized {
+		t.Fatalf("low assurance recovery got HTTP %d", response.status)
 	}
 	if response := get(current); response.status != http.StatusUnauthorized {
 		t.Fatalf("low assurance caller got HTTP %d", response.status)
@@ -173,18 +181,33 @@ func TestWorkloadEnrollmentUsesTheProtectedApplicationOperation(t *testing.T) {
 	link := application.GetWorkloadEnrollment()
 	if link.GetClusterId() != cluster || link.GetServiceAccountId() != workload.ServiceAccountID ||
 		link.GetClientId() != workload.ClientID || link.GetAudience() != workload.Audience ||
+		link.GetServiceAccountOperationId() != workload.ServiceAccountOperationID ||
 		link.GetOperationId() != first.GetId() || link.GetKanameOperationId() != workload.KanameOperationID ||
 		!link.GetExpiresAt().AsTime().Equal(workload.ExpiresAt) {
 		t.Fatal("the returned binding does not match its current enrollment")
+	}
+	var discovered ioriv1.Application
+	get(discover).decode(t, &discovered)
+	if !proto.Equal(&discovered, &application) {
+		t.Fatal("owner recovery and exact receipt do not resolve to the same enrollment")
+	}
+	for _, query := range []string{"", "false", "1", "%74rue", "true&currentWorkloadEnrollment=true",
+		"true&workloadEnrollmentOperationId=" + first.GetId(), "true&extra=1"} {
+		get(plain+"?currentWorkloadEnrollment="+query).fail(t, 400, codes.InvalidArgument, "BAD_REQUEST")
 	}
 	get(plain+"?workloadEnrollmentOperationId="+ids.NewID("ior")).fail(t, 404, codes.NotFound, "TARGET_NOT_FOUND")
 	for _, query := range []string{"", ids.NewID("iop"), first.GetId() + "&workloadEnrollmentOperationId=" + first.GetId(), first.GetId() + "&extra=1"} {
 		get(plain+"?workloadEnrollmentOperationId="+query).fail(t, 400, codes.InvalidArgument, "BAD_REQUEST")
 	}
+	auth.actor.SubjectID = "user:" + ids.NewID("usr")
+	get(discover).fail(t, 404, codes.NotFound, "TARGET_NOT_FOUND")
+	auth.actor.SubjectID = actor.SubjectID
 	auth.actor.ClientID = "another"
+	get(discover).fail(t, 404, codes.NotFound, "TARGET_NOT_FOUND")
 	get(current).fail(t, 404, codes.NotFound, "TARGET_NOT_FOUND")
 	auth.actor.ClientID = actor.ClientID
 	auth.denied = true
+	get(discover).fail(t, 404, codes.NotFound, "TARGET_NOT_FOUND")
 	get(current).fail(t, 404, codes.NotFound, "TARGET_NOT_FOUND")
 	call(http.MethodGet, "/operations/"+first.GetId(), "", "", "").fail(t, 404, codes.NotFound, "TARGET_NOT_FOUND")
 }
