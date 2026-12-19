@@ -26,23 +26,24 @@ import (
 const httpsWriterName = "system:serviceaccount:prt-iori:iori-controller"
 
 type managedHTTPSWriterFixture struct {
-	t          *testing.T
-	fixture    *managedHTTPSFixture
-	mu         sync.Mutex
-	resources  map[string]httpsFixtureObject
-	audits     map[string][]byte
-	attempts   map[string]ManagedHTTPSCreateAttempt
-	update     *ManagedHTTPSUpdateAttempt
-	candidates map[string]UID
-	events     []string
-	version    int
-	checks     int
-	lastWrite  int
-	failCheck  bool
-	loseCreate bool
-	losePatch  bool
-	delayed    func()
-	auditReady bool
+	t              *testing.T
+	fixture        *managedHTTPSFixture
+	mu             sync.Mutex
+	resources      map[string]httpsFixtureObject
+	audits         map[string][]byte
+	attempts       map[string]ManagedHTTPSCreateAttempt
+	update         *ManagedHTTPSUpdateAttempt
+	candidates     map[string]UID
+	events         []string
+	version        int
+	checks         int
+	lastWrite      int
+	failCheck      bool
+	loseCreate     bool
+	loseCreateKind string
+	losePatch      bool
+	delayed        func()
+	auditReady     bool
 }
 
 func newManagedHTTPSWriterFixture(t *testing.T) (*managedHTTPSWriterFixture, *ManagedHTTPSWriter) {
@@ -252,8 +253,8 @@ func (f *managedHTTPSWriterFixture) create(w http.ResponseWriter, r *http.Reques
 			"namespace": ref.namespace, "name": ref.name, "uid": meta["uid"]},
 		"responseStatus": httpsFixtureObject{"code": 201}, "requestObject": request, "responseObject": obj,
 	})
-	if f.loseCreate {
-		f.loseCreate = false
+	if f.loseCreate || f.loseCreateKind == ref.kind {
+		f.loseCreate, f.loseCreateKind = false, ""
 		http.Error(w, "lost create reply", http.StatusBadGateway)
 		return
 	}
@@ -369,8 +370,14 @@ func TestManagedHTTPSWriterCreatesReusesUpdatesAndRetires(t *testing.T) {
 	p, version := f.fixture.route, managedHTTPSFixtureVersion(1)
 	provision := writer.Provision(version, f.fixture.uids.Issuer)
 	initial, err := provision(t.Context(), p, f.check)
-	if err != nil || !routeReferenceUID(initial.HTTPRoute) {
+	if err != nil || !routeReferenceUID(initial.HTTPRoute) || initial.httpRouteCreateID == "" {
 		t.Fatalf("create: %v, %v", initial, err)
+	}
+	routeRef := p.objects[len(p.objects)-1].resource
+	initialAnnotations := f.resources[routeRef.path()]["metadata"].(map[string]any)["annotations"].(map[string]any)
+	digest := initialAnnotations[managedHTTPSAccessLogAnnotation]
+	if digest != p.accessLogBinding("HTTPRoute", initial.httpRouteCreateID) {
+		t.Fatalf("HTTPRoute digest differs from the trusted CREATE: %v", digest)
 	}
 	restarted, err := NewManagedHTTPSWriter(writer.config)
 	if err != nil {
@@ -389,6 +396,19 @@ func TestManagedHTTPSWriterCreatesReusesUpdatesAndRetires(t *testing.T) {
 		!slices.Equal(f.events[6:], []string{"PATCH NetworkPolicy", "PATCH Service", "PATCH HTTPRoute"}) {
 		t.Fatalf("update did not preserve exact resource UIDs: %v, %v, %v", next, err, f.events)
 	}
+	if initialAnnotations[managedHTTPSAccessLogAnnotation] != digest {
+		t.Fatal("port update changed the HTTPRoute lifetime digest")
+	}
+	replacementTarget := updated.target
+	replacementTarget.Deployment.UID = routeReferenceTestUID(98)
+	replacement, err := PlanManagedHTTPSRoute(updated.profile, replacementTarget)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := writer.Provision(managedHTTPSFixtureVersion(3), f.fixture.uids.Issuer)(t.Context(), replacement, f.check); !errors.Is(err, ErrManagedHTTPSMismatch) ||
+		got != (ManagedHTTPSUIDs{}) || len(f.events) != 9 {
+		t.Fatalf("adopted a route across Deployment lifetimes: %v, %v, %v", got, err, f.events)
+	}
 	if _, err := provision(t.Context(), p, f.check); !errors.Is(err, ErrManagedHTTPSMismatch) {
 		t.Fatalf("stale version wrote after the new version: %v", err)
 	}
@@ -405,6 +425,38 @@ func TestManagedHTTPSWriterCreatesReusesUpdatesAndRetires(t *testing.T) {
 	}
 	if _, err := writer.Provision(retire, f.fixture.uids.Issuer)(t.Context(), updated, f.check); !errors.Is(err, ErrManagedHTTPSMismatch) {
 		t.Fatalf("retired version opened a new route: %v", err)
+	}
+	recreated, err := writer.Provision(managedHTTPSFixtureVersion(4), f.fixture.uids.Issuer)(t.Context(), updated, f.check)
+	if err != nil || recreated.HTTPRoute == initial.HTTPRoute || recreated.httpRouteCreateID == initial.httpRouteCreateID ||
+		f.resources[routeRef.path()]["metadata"].(map[string]any)["annotations"].(map[string]any)[managedHTTPSAccessLogAnnotation] == digest {
+		t.Fatalf("new route lifetime recycled the UID or binding: %v, %v", recreated, err)
+	}
+}
+
+func TestManagedHTTPSWriterRecoversTheRouteBindingFromItsCreate(t *testing.T) {
+	f, writer := newManagedHTTPSWriterFixture(t)
+	f.loseCreateKind = "HTTPRoute"
+	version, plan := managedHTTPSFixtureVersion(1), f.fixture.route
+	provision := writer.Provision(version, f.fixture.uids.Issuer)
+	if got, err := provision(t.Context(), plan, f.check); !errors.Is(err, ErrManagedHTTPSPending) || got != (ManagedHTTPSUIDs{}) {
+		t.Fatalf("a lost CREATE published the route binding: %v, %v", got, err)
+	}
+	routeRef := plan.objects[len(plan.objects)-1].resource
+	annotations := f.resources[routeRef.path()]["metadata"].(map[string]any)["annotations"].(map[string]any)
+	reserved := annotations[managedHTTPSAccessLogAnnotation]
+	annotations[managedHTTPSAccessLogAnnotation] = plan.accessLogBinding("HTTPRoute", routeReferenceTestUID(98))
+	if got, err := provision(t.Context(), plan, f.check); !errors.Is(err, ErrManagedHTTPSMismatch) || got != (ManagedHTTPSUIDs{}) || len(f.events) != 6 {
+		t.Fatalf("recovered a foreign route binding: %v, %v, %v", got, err, f.events)
+	}
+	annotations[managedHTTPSAccessLogAnnotation] = reserved
+	restarted, err := NewManagedHTTPSWriter(writer.config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restarted.Close()
+	if got, err := restarted.Provision(version, f.fixture.uids.Issuer)(t.Context(), plan, f.check); err != nil ||
+		got.httpRouteCreateID == "" || plan.accessLogBinding("HTTPRoute", got.httpRouteCreateID) != reserved || len(f.events) != 6 {
+		t.Fatalf("recovery did not retain the prepared digest: %v, %v, %v", got, err, f.events)
 	}
 }
 

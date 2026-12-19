@@ -49,7 +49,8 @@ func newManagedHTTPSFixture(t *testing.T) *managedHTTPSFixture {
 	f := &managedHTTPSFixture{
 		route: route, lookup: netip.MustParseAddr("10.96.2.7"), statusCode: http.StatusNoContent,
 		uids: ManagedHTTPSUIDs{NetworkPolicy: routeReferenceTestUID(6), Service: routeReferenceTestUID(7), Certificate: routeReferenceTestUID(8),
-			EnvoyProxy: routeReferenceTestUID(9), Gateway: routeReferenceTestUID(10), HTTPRoute: routeReferenceTestUID(11), Issuer: routeReferenceTestUID(12)},
+			EnvoyProxy: routeReferenceTestUID(9), Gateway: routeReferenceTestUID(10), HTTPRoute: routeReferenceTestUID(11), Issuer: routeReferenceTestUID(12),
+			httpRouteCreateID: routeReferenceTestUID(15)},
 		kube: make(map[string]httpsFixtureObject),
 	}
 	f.roots, f.leaf, f.old = managedHTTPSLeaf(t, route.Hostname())
@@ -58,11 +59,17 @@ func newManagedHTTPSFixture(t *testing.T) *managedHTTPSFixture {
 		t.Fatal(err)
 	}
 	for i, raw := range manifests {
+		ref := route.objects[i].resource
+		if ref.kind == "HTTPRoute" {
+			raw, err = route.HTTPRouteCreateManifest(f.uids.httpRouteCreateID)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
 		var object httpsFixtureObject
 		if err := json.Unmarshal(raw, &object); err != nil {
 			t.Fatal(err)
 		}
-		ref := route.objects[i].resource
 		meta := object["metadata"].(map[string]any)
 		meta["uid"], meta["resourceVersion"], meta["generation"] = f.uids.byKind()[ref.kind], "33", 1
 		f.kube[ref.path()] = object
@@ -263,6 +270,28 @@ func TestManagedHTTPSObservationRequiresCurrentRouteAndServingTLS(t *testing.T) 
 				}
 			}
 		}},
+		{name: "same route name and digest on foreign UID", want: ErrManagedHTTPSMismatch, edit: func(f *managedHTTPSFixture) {
+			f.routeObject("HTTPRoute")["metadata"].(map[string]any)["uid"] = routeReferenceTestUID(98)
+		}},
+		{name: "same gateway name and digest on foreign UID", want: ErrManagedHTTPSMismatch, edit: func(f *managedHTTPSFixture) {
+			f.routeObject("Gateway")["metadata"].(map[string]any)["uid"] = routeReferenceTestUID(98)
+		}},
+		{name: "missing route generation", want: ErrManagedHTTPSMismatch, edit: func(f *managedHTTPSFixture) {
+			delete(f.routeObject("HTTPRoute")["metadata"].(map[string]any), "generation")
+		}},
+		{name: "binding missing on route", want: ErrManagedHTTPSMismatch, edit: func(f *managedHTTPSFixture) {
+			delete(f.routeObject("HTTPRoute")["metadata"].(map[string]any)["annotations"].(map[string]any), managedHTTPSAccessLogAnnotation)
+		}},
+		{name: "binding for stale route lifetime", want: ErrManagedHTTPSMismatch, edit: func(f *managedHTTPSFixture) {
+			annotations := f.routeObject("HTTPRoute")["metadata"].(map[string]any)["annotations"].(map[string]any)
+			annotations[managedHTTPSAccessLogAnnotation] = f.route.accessLogBinding("HTTPRoute", routeReferenceTestUID(98))
+		}},
+		{name: "binding missing on gateway", want: ErrManagedHTTPSMismatch, edit: func(f *managedHTTPSFixture) {
+			delete(f.routeObject("Gateway")["metadata"].(map[string]any)["annotations"].(map[string]any), managedHTTPSAccessLogAnnotation)
+		}},
+		{name: "default access log on proxy", want: ErrManagedHTTPSMismatch, edit: func(f *managedHTTPSFixture) {
+			delete(f.routeObject("EnvoyProxy")["spec"].(map[string]any), "telemetry")
+		}},
 		{name: "wrong Envoy DNS address", want: ErrManagedHTTPSMismatch, edit: func(f *managedHTTPSFixture) {
 			f.lookup = netip.MustParseAddr("10.96.2.8")
 		}},
@@ -289,7 +318,7 @@ func TestManagedHTTPSObservationRequiresCurrentRouteAndServingTLS(t *testing.T) 
 				t.Fatalf("got %v, want %v", err, test.want)
 			}
 			if test.want != nil {
-				if observation.Endpoint != "" {
+				if observation.Endpoint != "" || observation.AccessLogBinding != nil {
 					t.Fatal("emitted an endpoint without current proof")
 				}
 				return
@@ -297,11 +326,20 @@ func TestManagedHTTPSObservationRequiresCurrentRouteAndServingTLS(t *testing.T) 
 			if observation.Endpoint != "https://"+f.route.Hostname()+f.route.target.ProbePath || observation.HTTPStatus != http.StatusNoContent ||
 				observation.ServerCertificateSHA256 != sha256.Sum256(f.leaf.Leaf.Raw) ||
 				observation.EnvoyService.Name != f.route.name || observation.EnvoyService.Namespace != "prt-envoy" ||
-				observation.CompletedAt.Before(observation.StartedAt) {
+				observation.CompletedAt.Before(observation.StartedAt) || observation.AccessLogBinding != nil {
 				t.Fatalf("unexpected observed endpoint: %+v", observation)
 			}
 		})
 	}
+}
+
+func (f *managedHTTPSFixture) routeObject(kind string) httpsFixtureObject {
+	for _, item := range f.route.objects {
+		if item.resource.kind == kind {
+			return f.kube[item.resource.path()]
+		}
+	}
+	return nil
 }
 
 func TestManagedHTTPSReconcileDiscardsEndpointAfterAssignmentChanges(t *testing.T) {

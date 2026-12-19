@@ -40,7 +40,7 @@ func newHTTPSUpdateFixture(t *testing.T, kind string) *httpsUpdateFixture {
 		t.Fatal(err)
 	}
 	before, after := managedManifest(t, original, kind), managedManifest(t, plan, kind)
-	var resource, changed, fixed string
+	var resource, changed, fixed, createID string
 	switch kind {
 	case "Service":
 		resource, changed, fixed = "services", "f:ports", "f:selector"
@@ -58,6 +58,7 @@ func newHTTPSUpdateFixture(t *testing.T, kind string) *httpsUpdateFixture {
 		resource, changed, fixed = "networkpolicies", "f:ingress", "f:podSelector"
 	case "HTTPRoute":
 		resource, changed, fixed = "httproutes", "f:rules", "f:parentRefs"
+		createID = httpsAuditID
 	}
 	version := before["apiVersion"].(string)
 	for _, doc := range []map[string]any{before, after} {
@@ -97,7 +98,8 @@ func newHTTPSUpdateFixture(t *testing.T, kind string) *httpsUpdateFixture {
 		ServiceAccountUID: base.target.ServiceAccountUID,
 		Kind:              kind, Resource: resource, APIVersion: version, UID: httpsObjectUID, Name: before["metadata"].(map[string]any)["name"].(string),
 		ResourceVersion: "42", OldObjectSHA256: fmt.Sprintf("sha256:%x", sha256.Sum256(canonical)),
-		Revision: base.attempt.Revision, BeforePort: base.target.Port, AfterPort: updated.Port, DispatchBefore: base.attempt.DispatchBefore,
+		HTTPRouteCreateID: createID,
+		Revision:          base.attempt.Revision, BeforePort: base.target.Port, AfterPort: updated.Port, DispatchBefore: base.attempt.DispatchBefore,
 	}
 	base.config.ResolveAuthorizedUpdate = func(_ context.Context, got kubeobserve.ManagedHTTPSUpdateAttempt) (*kubeobserve.ManagedHTTPSRoute, error) {
 		if got != a {
@@ -119,6 +121,17 @@ func newHTTPSUpdateFixture(t *testing.T, kind string) *httpsUpdateFixture {
 
 func managedManifest(t *testing.T, plan *kubeobserve.ManagedHTTPSRoute, kind string) map[string]any {
 	t.Helper()
+	if kind == "HTTPRoute" {
+		raw, err := plan.HTTPRouteCreateManifest(httpsAuditID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var doc map[string]any
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			t.Fatal(err)
+		}
+		return doc
+	}
 	raws, err := plan.Manifests()
 	if err != nil {
 		t.Fatal(err)
@@ -171,6 +184,17 @@ func TestManagedHTTPSUpdateAllowsOneExactCurrentPortChange(t *testing.T) {
 				t.Fatal("allowed a second use of the preparation")
 			}
 		})
+	}
+}
+
+func TestManagedHTTPSUpdateRejectsReplacingTheRouteBinding(t *testing.T) {
+	f := newHTTPSUpdateFixture(t, "HTTPRoute")
+	h := f.open(t)
+	defer f.begin(t, h)()
+	annotations := f.after["metadata"].(map[string]any)["annotations"].(map[string]any)
+	annotations["gateway.envoyproxy.io/iori-observability-binding"] = strings.Repeat("b", 64)
+	if f.serve(t, h).Allowed {
+		t.Fatal("allowed changing the reserved route binding during a port-only update")
 	}
 }
 

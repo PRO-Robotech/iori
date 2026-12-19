@@ -73,22 +73,13 @@ func newHTTPSAdmissionFixtureMode(t *testing.T, auditless bool) *httpsAdmissionF
 	if err != nil {
 		t.Fatal(err)
 	}
-	manifests, err := plan.Manifests()
+	raw, err := plan.HTTPRouteCreateManifest(httpsAuditID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var body map[string]any
-	for _, raw := range manifests {
-		if err := json.Unmarshal(raw, &body); err != nil {
-			t.Fatal(err)
-		}
-		if body["kind"] == "HTTPRoute" {
-			break
-		}
-		body = nil
-	}
-	if body == nil {
-		t.Fatal("fixture is missing the HTTPRoute")
+	if err := json.Unmarshal(raw, &body); err != nil {
+		t.Fatal(err)
 	}
 	deadline := time.Now().UTC().Add(15 * time.Second)
 	ctx, cancel := context.WithDeadline(t.Context(), deadline)

@@ -48,15 +48,16 @@ type managedHTTPSReceipt struct {
 }
 
 type managedHTTPSClaim struct {
-	UID           string               `json:"uid,omitempty"`
-	AuditID       string               `json:"auditId,omitempty"`
-	CreateVersion ManagedHTTPSRevision `json:"createVersion,omitzero"`
-	CreateBefore  time.Time            `json:"createBefore,omitzero"`
-	Auditless     bool                 `json:"auditless,omitempty"`
-	Applied       json.RawMessage      `json:"applied,omitempty"`
-	Pending       json.RawMessage      `json:"pendingCreate,omitempty"`
-	UpdateVersion ResourceVersion      `json:"updateVersion,omitempty"`
-	Updates       []json.RawMessage    `json:"updates,omitempty"`
+	UID               string               `json:"uid,omitempty"`
+	AuditID           string               `json:"auditId,omitempty"`
+	HTTPRouteCreateID string               `json:"httpRouteCreateId,omitempty"`
+	CreateVersion     ManagedHTTPSRevision `json:"createVersion,omitzero"`
+	CreateBefore      time.Time            `json:"createBefore,omitzero"`
+	Auditless         bool                 `json:"auditless,omitempty"`
+	Applied           json.RawMessage      `json:"applied,omitempty"`
+	Pending           json.RawMessage      `json:"pendingCreate,omitempty"`
+	UpdateVersion     ResourceVersion      `json:"updateVersion,omitempty"`
+	Updates           []json.RawMessage    `json:"updates,omitempty"`
 }
 
 func (r managedHTTPSReceipt) valid() bool {
@@ -67,17 +68,20 @@ func (r managedHTTPSReceipt) valid() bool {
 	}
 	validKinds := (ManagedHTTPSUIDs{}).byKind()
 	for kind, claim := range r.Resources {
-		if _, known := validKinds[kind]; !known || kind == "Issuer" || !claim.valid() {
+		if _, known := validKinds[kind]; !known || kind == "Issuer" || !claim.valid(kind) {
 			return false
 		}
 	}
 	return true
 }
 
-func (c managedHTTPSClaim) valid() bool {
+func (c managedHTTPSClaim) valid(kind string) bool {
 	if c.UID == "" {
 		return jwsv1.ValidJTI(c.AuditID) && c.CreateVersion.valid() && c.CreateBefore.Unix() > 0 && managedHTTPSReceiptSpec(c.Pending) &&
-			len(c.Applied) == 0 && c.UpdateVersion == "" && len(c.Updates) == 0
+			c.HTTPRouteCreateID == "" && len(c.Applied) == 0 && c.UpdateVersion == "" && len(c.Updates) == 0
+	}
+	if (kind == "HTTPRoute" && !jwsv1.ValidJTI(c.HTTPRouteCreateID)) || (kind != "HTTPRoute" && c.HTTPRouteCreateID != "") {
+		return false
 	}
 	if !routeReferenceUID(c.UID) || c.AuditID != "" || c.CreateVersion != (ManagedHTTPSRevision{}) || !c.CreateBefore.IsZero() || c.Auditless ||
 		!managedHTTPSReceiptSpec(c.Applied) || len(c.Pending) != 0 || len(c.Updates) > 8 ||

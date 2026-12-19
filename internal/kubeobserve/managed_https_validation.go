@@ -116,10 +116,14 @@ func (p *ManagedHTTPSRoute) verifyResources(docs map[string]managedHTTPSDocument
 	if json.Unmarshal(class.spec, &classSpec) != nil || classSpec.ControllerName != p.profile.ControllerName {
 		return fmt.Errorf("%w: GatewayClass controller", ErrManagedHTTPSMismatch)
 	}
+	gateway, route := docs["Gateway"], docs["HTTPRoute"]
+	if gateway.stamp.generation == 0 || route.stamp.generation == 0 {
+		return fmt.Errorf("%w: Gateway or HTTPRoute generation is absent", ErrManagedHTTPSMismatch)
+	}
 	account := p.target.Address.AccountID
 	binding := RouteReferenceBinding{
-		HTTPRoute:    RouteReferenceObject{Namespace: account, Name: p.name, UID: docs["HTTPRoute"].stamp.uid},
-		Gateway:      RouteReferenceObject{Namespace: account, Name: p.name, UID: docs["Gateway"].stamp.uid},
+		HTTPRoute:    RouteReferenceObject{Namespace: account, Name: p.name, UID: route.stamp.uid},
+		Gateway:      RouteReferenceObject{Namespace: account, Name: p.name, UID: gateway.stamp.uid},
 		Service:      RouteReferenceObject{Namespace: account, Name: p.backendName(), UID: docs["Service"].stamp.uid},
 		GatewayClass: p.profile.GatewayClass, ControllerName: p.profile.ControllerName,
 		ListenerName: managedHTTPSListener, Hostname: p.hostname, TLSSecretName: p.certificateName(),
@@ -129,7 +133,6 @@ func (p *ManagedHTTPSRoute) verifyResources(docs map[string]managedHTTPSDocument
 	if err := managedHTTPSRouteState(state, "GatewayClass"); err != nil {
 		return err
 	}
-	gateway := docs["Gateway"]
 	state = verifyRouteGateway(gateway.routeReferenceDocument, binding)
 	if err := managedHTTPSRouteState(state, "Gateway listener"); err != nil {
 		return err
@@ -144,7 +147,7 @@ func (p *ManagedHTTPSRoute) verifyResources(docs map[string]managedHTTPSDocument
 		status.Listeners[0].Name != managedHTTPSListener || status.Listeners[0].AttachedRoutes != 1 {
 		return fmt.Errorf("%w: Gateway listener requires exactly one attached HTTPRoute", ErrManagedHTTPSPending)
 	}
-	return managedHTTPSRouteState(verifyHTTPRoute(docs["HTTPRoute"].routeReferenceDocument, binding), "HTTPRoute")
+	return managedHTTPSRouteState(verifyHTTPRoute(route.routeReferenceDocument, binding), "HTTPRoute")
 }
 
 func managedHTTPSRouteState(state RouteReferenceState, subject string) error {

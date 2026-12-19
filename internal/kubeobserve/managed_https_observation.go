@@ -12,7 +12,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
 	"net"
 	"net/http"
 	"net/netip"
@@ -22,6 +21,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/gowebpki/jcs"
+
+	"github.com/PRO-Robotech/iori/internal/jwsv1"
 )
 
 var (
@@ -35,6 +36,7 @@ var (
 // never learns these identities by adopting an object of the expected name.
 type ManagedHTTPSUIDs struct {
 	NetworkPolicy, Service, Certificate, EnvoyProxy, Gateway, HTTPRoute, Issuer string
+	httpRouteCreateID                                                           string
 }
 
 func (u ManagedHTTPSUIDs) byKind() map[string]string {
@@ -47,6 +49,7 @@ func (u ManagedHTTPSUIDs) byKind() map[string]string {
 // ManagedHTTPSObservation reports one verified TLS exchange inside a stable
 // envelope of Kubernetes reads. Traffic holds the optional, independently
 // attested ready cohort checked against Kubernetes backends in that window.
+// AccessLogBinding accompanies a verified traffic cohort for protected use.
 type ManagedHTTPSObservation struct {
 	Endpoint                string
 	StartedAt, CompletedAt  time.Time
@@ -55,6 +58,7 @@ type ManagedHTTPSObservation struct {
 	ServerCertificateSHA256 [sha256.Size]byte
 	EnvoyService            RouteReferenceObject
 	Traffic                 *ManagedHTTPSTrafficEvidence
+	AccessLogBinding        *ManagedHTTPSAccessLogBinding
 }
 
 // ManagedHTTPSProvision ensures the route's admitted Kubernetes objects and
@@ -191,7 +195,7 @@ func (o *ManagedHTTPSObserver) Observe(ctx context.Context, plan *ManagedHTTPSRo
 func (o *ManagedHTTPSObserver) observe(parent context.Context, plan *ManagedHTTPSRoute, uids ManagedHTTPSUIDs,
 	traffic *managedHTTPSTraffic,
 ) (ManagedHTTPSObservation, error) {
-	if o == nil || o.api == nil || plan == nil || len(plan.objects) == 0 {
+	if o == nil || o.api == nil || plan == nil || len(plan.objects) == 0 || !jwsv1.ValidJTI(uids.httpRouteCreateID) {
 		return ManagedHTTPSObservation{}, ErrInvalidConfig
 	}
 	byKind := uids.byKind()
@@ -238,8 +242,7 @@ func (o *ManagedHTTPSObserver) observe(parent context.Context, plan *ManagedHTTP
 		if err != nil {
 			return ManagedHTTPSObservation{}, err
 		}
-		if !slices.Equal(doc.owners, []managedHTTPSOwnerReference{plan.ownerReference()}) ||
-			!maps.Equal(doc.annotations, plan.annotations()) {
+		if !plan.owns(kind, doc, uids.httpRouteCreateID) {
 			return ManagedHTTPSObservation{}, fmt.Errorf("%w: %s ownership", ErrManagedHTTPSMismatch, kind)
 		}
 		docs[kind] = doc
@@ -308,6 +311,16 @@ func (o *ManagedHTTPSObserver) observe(parent context.Context, plan *ManagedHTTP
 			NamespaceUID: traffic.basis.NamespaceUID, DeploymentUID: traffic.basis.DeploymentUID,
 			Service: RouteReferenceObject{Namespace: plan.target.Address.AccountID, Name: plan.backendName(), UID: service.stamp.uid},
 			Port:    plan.target.Port, Backends: first.backends,
+		}
+		gateway, route := docs["Gateway"].stamp, docs["HTTPRoute"].stamp
+		namespace := plan.target.Address.AccountID
+		observation.AccessLogBinding = &ManagedHTTPSAccessLogBinding{
+			Digest:         plan.accessLogBinding("HTTPRoute", uids.httpRouteCreateID),
+			InstallationID: plan.profile.InstallationID, ClusterID: plan.profile.ClusterID, ComponentID: plan.target.ComponentID,
+			Address: plan.target.Address, NamespaceUID: plan.target.Deployment.NamespaceUID, DeploymentUID: deployment.stamp.uid,
+			Gateway:           RouteReferenceObject{Namespace: namespace, Name: plan.name, UID: gateway.uid},
+			HTTPRoute:         RouteReferenceObject{Namespace: namespace, Name: plan.name, UID: route.uid},
+			GatewayGeneration: gateway.generation, HTTPRouteGeneration: route.generation, Revision: traffic.basis.Revision,
 		}
 	}
 	observation.EnvoyService = RouteReferenceObject{Namespace: frontRef.resource.namespace, Name: frontRef.resource.name, UID: front.stamp.uid}

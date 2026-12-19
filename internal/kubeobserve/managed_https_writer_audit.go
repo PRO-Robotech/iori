@@ -50,7 +50,7 @@ func (s managedHTTPSWrite) auditUID(ctx context.Context, ref routeReferenceResou
 		return ""
 	}
 	doc, err := decodeManagedHTTPSResource(response, managedHTTPSIdentity{resource: ref})
-	if err != nil || !s.owns(doc) || (referenceUID != "" && referenceUID != doc.stamp.uid) ||
+	if err != nil || !s.owns(ref.kind, doc) || (referenceUID != "" && referenceUID != doc.stamp.uid) ||
 		!managedHTTPSWriterSpecEqual(ref.kind, doc.spec, desired) {
 		return ""
 	}
@@ -70,7 +70,7 @@ func (s managedHTTPSWrite) matchesAuditRequest(ref routeReferenceResource, raw, 
 	return readObject(raw, map[string]any{"kind": &kind, "apiVersion": &version, "metadata": &metadata, "spec": &spec}) == nil &&
 		kind == ref.kind && version == ref.version &&
 		readObject(metadata, map[string]any{"name": &name, "namespace": &namespace, "annotations": &annotations, "ownerReferences": &owners}) == nil &&
-		name == ref.name && namespace == ref.namespace && s.owns(managedHTTPSDocument{
+		name == ref.name && namespace == ref.namespace && s.owns(ref.kind, managedHTTPSDocument{
 		routeReferenceDocument: routeReferenceDocument{annotations: annotations}, owners: owners,
 	}) && managedHTTPSWriterSpecEqual(ref.kind, spec, desired)
 }

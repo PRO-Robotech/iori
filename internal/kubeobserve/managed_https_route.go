@@ -166,11 +166,21 @@ func (p *ManagedHTTPSRoute) ownerReference() managedHTTPSOwnerReference {
 	return managedHTTPSOwnerReference{APIVersion: "apps/v1", Kind: "Deployment", Name: d.Name, UID: d.UID}
 }
 
-func (p *ManagedHTTPSRoute) annotations() map[string]string {
-	return map[string]string{
+func (p *ManagedHTTPSRoute) annotations(kind, httpRouteCreateID string) map[string]string {
+	annotations := map[string]string{
 		managedHTTPSRouteAnnotation: p.name, managedHTTPSNamespaceUID: p.target.Deployment.NamespaceUID,
 		routeApplicationAnnotation: p.target.Address.ApplicationID,
 	}
+	if kind == "Gateway" || kind == "EnvoyProxy" || (kind == "HTTPRoute" && httpRouteCreateID != "") {
+		annotations[managedHTTPSAccessLogAnnotation] = p.accessLogBinding(kind, httpRouteCreateID)
+	}
+	return annotations
+}
+
+func (p *ManagedHTTPSRoute) owns(kind string, doc managedHTTPSDocument, httpRouteCreateID string) bool {
+	return (kind != "HTTPRoute" || jwsv1.ValidJTI(httpRouteCreateID)) &&
+		len(doc.owners) == 1 && doc.owners[0] == p.ownerReference() &&
+		maps.Equal(doc.annotations, p.annotations(kind, httpRouteCreateID))
 }
 
 func (p *ManagedHTTPSRoute) envoySelector() map[string]string {
@@ -188,29 +198,48 @@ type managedHTTPSIssuerRef struct {
 	Name  string `json:"name"`
 }
 
-// Manifests returns objects in dependency order. The admitted CREATE path
-// must establish each UID. The ingress policy relies on tenant workloads
-// having no permission to create policies or manipulate the routing objects.
+// Manifests returns the plan in dependency order. The admitted CREATE path
+// must establish each UID and supply the durable CREATE ID for the HTTPRoute.
+// The ingress policy relies on tenant workloads having no permission to
+// create policies or manipulate the routing objects.
 func (p *ManagedHTTPSRoute) Manifests() ([]json.RawMessage, error) {
 	if p == nil || len(p.objects) == 0 {
 		return nil, ErrInvalidConfig
 	}
 	result := make([]json.RawMessage, 0, len(p.objects))
 	for _, item := range p.objects {
-		body, err := json.Marshal(map[string]any{
-			"apiVersion": item.resource.version, "kind": item.resource.kind,
-			"metadata": map[string]any{
-				"name": item.resource.name, "namespace": item.resource.namespace, "annotations": p.annotations(),
-				"ownerReferences": []managedHTTPSOwnerReference{p.ownerReference()},
-			},
-			"spec": item.spec,
-		})
+		body, err := p.manifest(item.resource, item.spec, "")
 		if err != nil {
 			return nil, err
 		}
 		result = append(result, body)
 	}
 	return result, nil
+}
+
+// HTTPRouteCreateManifest returns the exact HTTPRoute manifest for a CREATE
+// preparation whose ID the trusted writer has reserved for that lifetime.
+func (p *ManagedHTTPSRoute) HTTPRouteCreateManifest(createID string) (json.RawMessage, error) {
+	if p == nil || !jwsv1.ValidJTI(createID) {
+		return nil, ErrInvalidConfig
+	}
+	for _, item := range p.objects {
+		if item.resource.kind == "HTTPRoute" {
+			return p.manifest(item.resource, item.spec, createID)
+		}
+	}
+	return nil, ErrInvalidConfig
+}
+
+func (p *ManagedHTTPSRoute) manifest(ref routeReferenceResource, spec any, httpRouteCreateID string) (json.RawMessage, error) {
+	return json.Marshal(map[string]any{
+		"apiVersion": ref.version, "kind": ref.kind,
+		"metadata": map[string]any{
+			"name": ref.name, "namespace": ref.namespace, "annotations": p.annotations(ref.kind, httpRouteCreateID),
+			"ownerReferences": []managedHTTPSOwnerReference{p.ownerReference()},
+		},
+		"spec": spec,
+	})
 }
 
 func (p *ManagedHTTPSRoute) buildObjects() []managedHTTPSObject {
@@ -241,6 +270,7 @@ func (p *ManagedHTTPSRoute) buildObjects() []managedHTTPSObject {
 		"provider": map[string]any{
 			"type": "Kubernetes", "kubernetes": map[string]any{"envoyService": map[string]any{"name": p.name, "type": p.frontType}},
 		},
+		"telemetry": map[string]any{"accessLog": p.accessLog()},
 	}
 	gateway := map[string]any{
 		"gatewayClassName": p.profile.GatewayClass.Name,

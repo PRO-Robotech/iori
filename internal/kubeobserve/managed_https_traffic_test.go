@@ -30,6 +30,7 @@ type managedTrafficFixture struct {
 	podDrift              bool
 	page                  bool
 	probes                int
+	checkAssignment       func(context.Context) error
 }
 
 func TestManagedHTTPSTrafficMatchesLiveReadyBackends(t *testing.T) {
@@ -84,7 +85,7 @@ func TestManagedHTTPSTrafficMatchesLiveReadyBackends(t *testing.T) {
 				t.Fatalf("got %v, wanted %v", err, tc.want)
 			}
 			if tc.want != nil {
-				if got.Traffic != nil || got.Endpoint != "" || f.probes != 0 {
+				if got.Traffic != nil || got.Endpoint != "" || got.AccessLogBinding != nil || f.probes != 0 {
 					t.Fatalf("probed HTTPS without a complete ready backend set: %+v", got)
 				}
 				return
@@ -95,6 +96,18 @@ func TestManagedHTTPSTrafficMatchesLiveReadyBackends(t *testing.T) {
 				got.Traffic.Backends[0].ResourceVersion != f.basis.Pods[0].ResourceVersion ||
 				len(got.Traffic.Backends[0].Addresses) != 1 || got.Traffic.Backends[0].Addresses[0] != netip.MustParseAddr("10.244.5.7") {
 				t.Fatalf("unexpected HTTPS backend evidence: %+v", got.Traffic)
+			}
+			annotations := f.routeObject("HTTPRoute")["metadata"].(map[string]any)["annotations"].(map[string]any)
+			want := ManagedHTTPSAccessLogBinding{
+				Digest: annotations[managedHTTPSAccessLogAnnotation].(string), InstallationID: f.route.profile.InstallationID,
+				Address: f.route.target.Address, ClusterID: f.basis.ClusterID, ComponentID: f.route.target.ComponentID,
+				NamespaceUID: f.basis.NamespaceUID, DeploymentUID: f.basis.DeploymentUID,
+				Gateway:           RouteReferenceObject{Namespace: f.route.target.Address.AccountID, Name: f.route.name, UID: f.uids.Gateway},
+				HTTPRoute:         RouteReferenceObject{Namespace: f.route.target.Address.AccountID, Name: f.route.name, UID: f.uids.HTTPRoute},
+				GatewayGeneration: 1, HTTPRouteGeneration: 1, Revision: f.basis.Revision,
+			}
+			if got.AccessLogBinding == nil || *got.AccessLogBinding != want {
+				t.Fatalf("unexpected HTTPS log binding: %+v", got.AccessLogBinding)
 			}
 		})
 	}
@@ -120,13 +133,27 @@ func TestManagedHTTPSTrafficRequiresContinuousBackends(t *testing.T) {
 				t.Fatalf("expected one TLS probe, got %d with %v", f.probes, err)
 			}
 			if tc.drift || tc.podDrift {
-				if !errors.Is(err, ErrManagedHTTPSPending) || got.Endpoint != "" || got.Traffic != nil {
+				if !errors.Is(err, ErrManagedHTTPSPending) || got.Endpoint != "" || got.Traffic != nil || got.AccessLogBinding != nil {
 					t.Fatalf("ignored intervening backend change: %+v %v", got, err)
 				}
 			} else if err != nil || got.Traffic == nil {
 				t.Fatalf("stable backends returned %+v %v", got, err)
 			}
 		})
+	}
+}
+
+func TestManagedHTTPSAccessLogBindingIsDiscardedWhenAssignmentCloses(t *testing.T) {
+	f := newManagedTrafficFixture(t)
+	f.checkAssignment = func(context.Context) error {
+		if f.probes != 0 {
+			return context.Canceled
+		}
+		return nil
+	}
+	got, err := f.reconcile(t)
+	if !errors.Is(err, context.Canceled) || f.probes != 1 || got.Endpoint != "" || got.AccessLogBinding != nil {
+		t.Fatalf("closed assignment published route evidence after %d probes: %+v, %v", f.probes, got, err)
 	}
 }
 
@@ -188,6 +215,7 @@ func newManagedTrafficFixture(t *testing.T) *managedTrafficFixture {
 			"ownerReferences": owner("v1", "Service", f.route.backendName(), f.uids.Service),
 			"labels":          map[string]string{managedHTTPSServiceNameLabel: f.route.backendName(), managedHTTPSEndpointOwnerLabel: managedHTTPSEndpointController}},
 	}
+	f.checkAssignment = func(context.Context) error { return nil }
 	return f
 }
 
@@ -215,7 +243,7 @@ func (f *managedTrafficFixture) reconcile(t *testing.T) (ManagedHTTPSObservation
 				return transport.RoundTrip(req)
 			}
 		})
-		return observer.ReconcileWithTraffic(t.Context(), f.route, func(context.Context) error { return nil },
+		return observer.ReconcileWithTraffic(t.Context(), f.route, f.checkAssignment,
 			func(ctx context.Context, _ *ManagedHTTPSRoute, check func(context.Context) error) (ManagedHTTPSUIDs, error) {
 				return f.uids, check(ctx)
 			}, f.basis)

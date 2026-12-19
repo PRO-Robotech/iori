@@ -12,7 +12,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"net/http"
 	"net/url"
 	"slices"
@@ -166,6 +165,7 @@ func (w *ManagedHTTPSWriter) ensure(ctx context.Context, p *ManagedHTTPSRoute, v
 		NetworkPolicy: receipt.Resources["NetworkPolicy"].UID, Service: receipt.Resources["Service"].UID,
 		Certificate: receipt.Resources["Certificate"].UID, EnvoyProxy: receipt.Resources["EnvoyProxy"].UID,
 		Gateway: receipt.Resources["Gateway"].UID, HTTPRoute: receipt.Resources["HTTPRoute"].UID, Issuer: issuerUID,
+		httpRouteCreateID: receipt.Resources["HTTPRoute"].HTTPRouteCreateID,
 	}, nil
 }
 
@@ -286,7 +286,7 @@ func (s managedHTTPSWrite) create(ctx context.Context, ref routeReferenceResourc
 		return err
 	}
 	doc, err := decodeManagedHTTPSResource(raw, managedHTTPSIdentity{resource: ref})
-	if err != nil || !s.owns(doc) || !managedHTTPSWriterSpecEqual(ref.kind, doc.spec, claim.Pending) {
+	if err != nil || !s.owns(ref.kind, doc) || !managedHTTPSWriterSpecEqual(ref.kind, doc.spec, claim.Pending) {
 		return fmt.Errorf("%w: admitted %s differs from its requested resource", ErrManagedHTTPSMismatch, ref.kind)
 	}
 	if attempt.Auditless && s.admittedCandidateUID(ctx, attempt) != doc.stamp.uid {
@@ -346,6 +346,9 @@ func (s managedHTTPSWrite) finishCreate(ctx context.Context, ref routeReferenceR
 		return managedHTTPSClaim{}, fmt.Errorf("%w: %s CREATE field manager readback", ErrManagedHTTPSMismatch, ref.kind)
 	}
 	accepted := managedHTTPSClaim{UID: uid, Applied: claim.Pending}
+	if ref.kind == "HTTPRoute" {
+		accepted.HTTPRouteCreateID = attempt.AuditID
+	}
 	return accepted, s.saveClaim(ref.kind, accepted)
 }
 
@@ -422,14 +425,19 @@ func (s managedHTTPSWrite) readOwned(ctx context.Context, ref routeReferenceReso
 	if err != nil {
 		return managedHTTPSDocument{}, err
 	}
-	if !s.owns(doc) {
+	if !s.owns(ref.kind, doc) {
 		return managedHTTPSDocument{}, fmt.Errorf("%w: %s ownership", ErrManagedHTTPSMismatch, ref.kind)
 	}
 	return doc, nil
 }
 
-func (s managedHTTPSWrite) owns(doc managedHTTPSDocument) bool {
-	return len(doc.owners) == 1 && doc.owners[0] == s.plan.ownerReference() && maps.Equal(doc.annotations, s.plan.annotations())
+func (s managedHTTPSWrite) owns(kind string, doc managedHTTPSDocument) bool {
+	claim := s.receipt.Resources[kind]
+	createID := claim.HTTPRouteCreateID
+	if claim.UID == "" {
+		createID = claim.AuditID
+	}
+	return s.plan.owns(kind, doc, createID)
 }
 
 func (s managedHTTPSWrite) saveClaim(kind string, claim managedHTTPSClaim) error {
@@ -448,12 +456,7 @@ func managedHTTPSCollection(ref routeReferenceResource) string {
 
 func (s managedHTTPSWrite) createRequest(ref routeReferenceResource, claim managedHTTPSClaim) (ManagedHTTPSCreateAttempt, []byte, error) {
 	p := s.plan
-	body, err := json.Marshal(map[string]any{
-		"apiVersion": ref.version, "kind": ref.kind, "metadata": map[string]any{
-			"namespace": ref.namespace, "name": ref.name, "annotations": p.annotations(),
-			"ownerReferences": []managedHTTPSOwnerReference{p.ownerReference()},
-		}, "spec": claim.Pending,
-	})
+	body, err := p.manifest(ref, claim.Pending, claim.AuditID)
 	if err != nil {
 		return ManagedHTTPSCreateAttempt{}, nil, ErrInvalidConfig
 	}

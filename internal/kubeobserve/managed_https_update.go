@@ -7,7 +7,6 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
-	"maps"
 	"math"
 	"reflect"
 	"strconv"
@@ -30,6 +29,7 @@ type ManagedHTTPSUpdateAttempt struct {
 	APIVersion, Kind, Resource, Name, UID  string
 	ResourceVersion                        ResourceVersion
 	OldObjectSHA256                        string
+	HTTPRouteCreateID                      string
 	Revision                               ManagedHTTPSRevision
 	BeforePort, AfterPort                  uint16
 	DispatchBefore                         time.Time
@@ -51,11 +51,11 @@ func (a ManagedHTTPSUpdateAttempt) Valid() bool {
 	}
 	switch a.Kind {
 	case "Service":
-		return a.APIVersion == "v1" && a.Resource == "services"
+		return a.APIVersion == "v1" && a.Resource == "services" && a.HTTPRouteCreateID == ""
 	case "NetworkPolicy":
-		return a.APIVersion == "networking.k8s.io/v1" && a.Resource == "networkpolicies"
+		return a.APIVersion == "networking.k8s.io/v1" && a.Resource == "networkpolicies" && a.HTTPRouteCreateID == ""
 	case "HTTPRoute":
-		return a.APIVersion == routeGatewayVersion && a.Resource == "httproutes"
+		return a.APIVersion == routeGatewayVersion && a.Resource == "httproutes" && jwsv1.ValidJTI(a.HTTPRouteCreateID)
 	default:
 		return false
 	}
@@ -111,7 +111,8 @@ func (s managedHTTPSWrite) prepareUpdate(ctx context.Context, ref routeReference
 		ServiceAccountUID: p.target.ServiceAccountUID,
 		APIVersion:        ref.version, Kind: ref.kind, Resource: ref.plural, Name: ref.name, UID: claim.UID,
 		ResourceVersion: live.stamp.revision, OldObjectSHA256: "sha256:" + hex.EncodeToString(live.stamp.digest[:]),
-		Revision: s.receipt.Version, BeforePort: uint16(before), AfterPort: p.target.Port, DispatchBefore: deadline.UTC(),
+		HTTPRouteCreateID: claim.HTTPRouteCreateID,
+		Revision:          s.receipt.Version, BeforePort: uint16(before), AfterPort: p.target.Port, DispatchBefore: deadline.UTC(),
 	}
 	if !a.Valid() {
 		return ManagedHTTPSUpdateAttempt{}, nil, ErrManagedHTTPSMismatch
@@ -158,7 +159,7 @@ func (p *ManagedHTTPSRoute) checkPortUpdate(a ManagedHTTPSUpdateAttempt, item ma
 	live, err := decodeManagedHTTPSResource(oldRaw, identity)
 	if err != nil || live.stamp.revision != a.ResourceVersion ||
 		"sha256:"+hex.EncodeToString(live.stamp.digest[:]) != a.OldObjectSHA256 ||
-		len(live.owners) != 1 || live.owners[0] != p.ownerReference() || !maps.Equal(live.annotations, p.annotations()) {
+		!p.owns(a.Kind, live, a.HTTPRouteCreateID) {
 		return ErrManagedHTTPSMismatch
 	}
 	next, err := decodeManagedHTTPSResource(newRaw, identity)

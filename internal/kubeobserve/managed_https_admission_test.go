@@ -50,6 +50,18 @@ func TestManagedHTTPSCreateAdmissionRejectsScopeAndExposureDrift(t *testing.T) {
 		{"namespace UID", "HTTPRoute", func(o httpsFixtureObject, _ *ManagedHTTPSCreateAttempt) {
 			o["metadata"].(map[string]any)["annotations"].(map[string]any)[managedHTTPSNamespaceUID] = routeReferenceTestUID(20)
 		}},
+		{"foreign route observability binding", "HTTPRoute", func(o httpsFixtureObject, _ *ManagedHTTPSCreateAttempt) {
+			o["metadata"].(map[string]any)["annotations"].(map[string]any)[managedHTTPSAccessLogAnnotation] =
+				plan.accessLogBinding("HTTPRoute", routeReferenceTestUID(20))
+		}},
+		{"different route CREATE reservation", "HTTPRoute", func(_ httpsFixtureObject, a *ManagedHTTPSCreateAttempt) {
+			a.AuditID = routeReferenceTestUID(20)
+		}},
+		{"proxy logs raw request path", "EnvoyProxy", func(o httpsFixtureObject, _ *ManagedHTTPSCreateAttempt) {
+			proxy := o["spec"].(map[string]any)
+			log := proxy["telemetry"].(map[string]any)["accessLog"].(map[string]any)["settings"].([]any)[0].(map[string]any)
+			log["format"].(map[string]any)["json"].(map[string]any)["path"] = "%REQ(:PATH)%"
+		}},
 		{"different owning Deployment", "Certificate", func(o httpsFixtureObject, _ *ManagedHTTPSCreateAttempt) {
 			o["metadata"].(map[string]any)["ownerReferences"].([]any)[0].(map[string]any)["uid"] = routeReferenceTestUID(20)
 		}},
