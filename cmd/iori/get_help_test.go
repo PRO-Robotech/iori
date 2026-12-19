@@ -104,8 +104,8 @@ func TestEnvironmentHelpLinksLogsAndMetrics(t *testing.T) {
 			line string
 			want []string
 		}{
-			{"get env --help", []string{prefix + "logs env/ENV_ID", prefix + "top env/ENV_ID"}},
-			{"describe env --help", []string{prefix + "logs env/ENV_ID", prefix + "top env/ENV_ID"}},
+			{"get env --help", []string{prefix + "logs env/ENV_ID.", "iori.observer", prefix + "logs env/ENV_ID --source ingress", prefix + "top env/ENV_ID"}},
+			{"describe env --help", []string{prefix + "logs env/ENV_ID.", "iori.observer", prefix + "logs env/ENV_ID --source ingress", prefix + "top env/ENV_ID"}},
 			{"top --help", []string{prefix + "get envs --app APP_ID", "HTTP requests and 5xx responses"}},
 		} {
 			var out, diag bytes.Buffer

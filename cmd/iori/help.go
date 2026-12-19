@@ -158,5 +158,7 @@ func showEnvDiagnosticsHelp(stdout io.Writer, inside bool) {
 	if inside {
 		prefix = ""
 	}
-	fmt.Fprintf(stdout, "Read logs with %slogs env/ENV_ID. See HTTP request and 5xx rates with %stop env/ENV_ID.\n", prefix, prefix)
+	fmt.Fprintf(stdout, "Read application logs with %slogs env/ENV_ID.\n", prefix)
+	fmt.Fprintf(stdout, "With iori.observer, read ingress logs with %slogs env/ENV_ID --source ingress.\n", prefix)
+	fmt.Fprintf(stdout, "See HTTP request and 5xx rates with %stop env/ENV_ID.\n", prefix)
 }
