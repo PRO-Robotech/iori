@@ -278,9 +278,22 @@ workload grant --app-intent first-app.intent.json --env ENV_ID --config CONFIG_I
 Чтобы перепроверить существующую выдачу, передайте известный ID. Для отзыва укажите тот же объект и ID привязки. Выполняйте отзыв, пока исходная регистрация действует и файл операции доступен в сеансе. После истечения или замены удостоверения потребуется проверка и отзыв через Kaname.
 
 ```text
-workload grant --app-intent first-app.intent.json --env ENV_ID --secret SECRET_ID --binding BINDING_ID
-workload revoke --app-intent first-app.intent.json --env ENV_ID --secret SECRET_ID --binding BINDING_ID
+workload grant --app-intent first-app.intent.json --env ENV_ID --secret SECRET_ID --binding SECRET_BINDING_ID
+workload grant --app-intent first-app.intent.json --env ENV_ID --config CONFIG_ID --binding CONFIG_BINDING_ID
 ```
+
+Для одной регистрации приложения в обеих квитанциях должен совпадать `serviceAccountId`. У каждого объекта свой `bindingId`. Запишите оба ID. При увеличении числа реплик повторите команды с `--binding`. Они читают существующие привязки. Ожидайте те же ID, цели и статус `ACTIVE`. Команда без `--binding` запрашивает выдачу права.
+
+После проверки приложения замените его декларацию на версию без ссылок на эти значения, если хотите сохранить работоспособность при следующем запуске. Затем отзовите права и проверьте каждый исходный ID.
+
+```text
+workload revoke --app-intent first-app.intent.json --env ENV_ID --secret SECRET_ID --binding SECRET_BINDING_ID
+workload revoke --app-intent first-app.intent.json --env ENV_ID --config CONFIG_ID --binding CONFIG_BINDING_ID
+workload grant --app-intent first-app.intent.json --env ENV_ID --secret SECRET_ID --binding SECRET_BINDING_ID
+workload grant --app-intent first-app.intent.json --env ENV_ID --config CONFIG_ID --binding CONFIG_BINDING_ID
+```
+
+В квитанциях отзыва проверьте статус `REVOKED`. Каждое последующее чтение должно указать исходный ID и вернуть `Kaname revoked the exact workload grant`. Ошибка входа, недоступный сервер или неизвестный ID не подтверждают отзыв. Отзыв препятствует новой выдаче. Значения, уже переданные запущенному процессу, остаются в его распоряжении до замены Pod. Если значение нужно вывести из использования, ротируйте его и проверьте завершение старых реплик.
 
 ### Файлы, Vault, деплой и управление ревизиями
 
