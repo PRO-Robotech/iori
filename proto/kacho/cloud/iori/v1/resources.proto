@@ -63,10 +63,11 @@ message Environment {
   google.protobuf.Timestamp created_at = 7;
 }
 
-// Черновик содержит только метаданные. Для подтверждённой цели база и spec читаются из одного снимка.
+// У черновика есть только environment. Полный ответ содержит базу и spec из одного снимка.
+// При readEnvironmentSummary без readEnvironment возвращаются только environment и spec_state=restricted.
 message EnvironmentView {
   Environment environment = 1;
-  // absent, present.
+  // absent, present, restricted. restricted не раскрывает наличие spec.
   optional string spec_state = 2;
   optional string write_precondition = 3;
   SpecSnapshot current = 4;

@@ -83,6 +83,7 @@ func showHelp(args []string, inside bool, stdout, stderr io.Writer) int {
 		}
 	case "grant", "grant create", "grant revoke":
 		fmt.Fprintln(stdout, "Use grant create to give a colleague who has joined the account visibility into one project. Use grant revoke to remove that access. iam.project.view only grants project navigation. Application data requires separate permissions.")
+		fmt.Fprintln(stdout, "For read-only diagnostics, choose --role iori.observer --app APP_ID --env ENV_ID. This permits status, assignment, top and ingress logs for the selected environment. The spec, secrets and configuration remain private.")
 		if inside {
 			fmt.Fprintln(stdout, "For the controller and registration service account, use project grant --help.")
 		} else {

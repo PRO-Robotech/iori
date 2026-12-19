@@ -228,7 +228,9 @@ func runParsedCommand(ctx context.Context, cmd command, stdout, stderr io.Writer
 	switch cmd.name {
 	case "app get":
 		result, metadata, err = client.GetApplication(ctx, cmd.resourceID)
-	case "env get", "database list":
+	case "env get":
+		result, metadata, err = client.GetEnvironmentForDisplay(ctx, cmd.resourceID)
+	case "database list":
 		result, metadata, err = client.GetEnvironment(ctx, cmd.resourceID)
 	case "assignment get":
 		result, metadata, err = client.GetControllerAssignment(ctx, cmd.envID)

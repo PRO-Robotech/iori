@@ -51,7 +51,19 @@ func expectedAddress(address *ioriv1.EnvironmentAddress) bool {
 		(address.GetProjectId() == "" || kanameID.MatchString(address.GetProjectId()))
 }
 
+// GetEnvironment is for consumers that require the full confirmed view.
+// A summary must never be mistaken for a missing deployment or an empty order list.
 func (c *Client) GetEnvironment(ctx context.Context, id string) (*ioriv1.EnvironmentView, ResponseMeta, error) {
+	view, meta, err := c.GetEnvironmentForDisplay(ctx, id)
+	if err == nil && view.GetSpecState() == "restricted" {
+		return nil, meta, &requestError{message: "this account can only see environment metadata. Ask the owner for readEnvironment access to the current spec", code: 4}
+	}
+	return view, meta, err
+}
+
+// GetEnvironmentForDisplay accepts the metadata-only view used by get and
+// describe. Neither this client nor the CLI infers spec presence from it.
+func (c *Client) GetEnvironmentForDisplay(ctx context.Context, id string) (*ioriv1.EnvironmentView, ResponseMeta, error) {
 	if !environmentID.MatchString(id) {
 		return nil, ResponseMeta{}, inputError("invalid Iori environment ID")
 	}
@@ -62,6 +74,13 @@ func (c *Client) GetEnvironment(ctx context.Context, id string) (*ioriv1.Environ
 	result := new(ioriv1.EnvironmentView)
 	if wireJSON.Unmarshal(raw, result) != nil || !validView(id, result) {
 		return nil, meta, protocolError("invalid Iori environment response")
+	}
+	if result.GetSpecState() == "restricted" {
+		// ProtoJSON ignores explicit nulls. Enforce the actual field set too.
+		var fields map[string]json.RawMessage
+		if json.Unmarshal(raw, &fields) != nil || len(fields) != 2 || fields["environment"] == nil || fields["specState"] == nil {
+			return nil, meta, protocolError("invalid Iori environment summary")
+		}
 	}
 	return result, meta, nil
 }
@@ -76,6 +95,10 @@ func validView(id string, view *ioriv1.EnvironmentView) bool {
 	case "pending":
 		return view.SpecState == nil && view.WritePrecondition == nil && view.Current == nil
 	case "confirmed":
+		if view.GetSpecState() == "restricted" {
+			return view.WritePrecondition == nil && view.Current == nil && len(view.DatabaseOrderTargets) == 0 &&
+				validCatalogResource(env.GetName(), env.GetRegistration()) && env.GetCreatedAt().CheckValid() == nil
+		}
 		if !tokenValid(view.GetWritePrecondition()) {
 			return false
 		}

@@ -354,6 +354,7 @@ paths:
       summary: Прочитать доступные окружения приложения
       x-proto-rpc: kacho.cloud.iori.v1.EnvironmentService/List
       x-kaname-action: listEnvironments
+      x-kaname-item-summary-action: readEnvironmentSummary
       x-kaname-permission: iori.environments.list
       x-authz-lane: scope_filtered
       x-user-journey:
@@ -450,6 +451,7 @@ paths:
       summary: Прочитать окружение и состояние записи из одного снимка
       x-proto-rpc: kacho.cloud.iori.v1.EnvironmentService/Get
       x-kaname-action: readEnvironment
+      x-kaname-summary-action: readEnvironmentSummary
       x-kaname-permission: iori.environments.get
       x-authz-lane: scope_filtered
       x-user-journey:
@@ -2406,9 +2408,11 @@ components:
           $ref: '#/components/schemas/Environment'
         specState:
           type: string
+          description: При readEnvironmentSummary без readEnvironment видны только метаданные. Значение restricted скрывает наличие декларации.
           enum:
           - absent
           - present
+          - restricted
         writePrecondition:
           $ref: '#/components/schemas/OpaqueToken'
         current:
@@ -2450,7 +2454,18 @@ components:
         else:
           required:
           - specState
-          - writePrecondition
+          if:
+            properties:
+              specState:
+                const: restricted
+          then:
+            not:
+              anyOf:
+              - required: [current]
+              - required: [writePrecondition]
+              - required: [databaseOrderTargets]
+          else:
+            required: [writePrecondition]
       - if:
           required:
           - specState

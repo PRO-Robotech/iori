@@ -68,7 +68,7 @@ func runDescribeEnvironment(ctx context.Context, cmd command, stdout, stderr io.
 		return code
 	}
 	defer session.client.CloseIdleConnections()
-	view, meta, err := session.client.GetEnvironment(ctx, cmd.resourceID)
+	view, meta, err := session.client.GetEnvironmentForDisplay(ctx, cmd.resourceID)
 	if err != nil {
 		writeRequestError(stderr, meta, err)
 		return ioriclient.ExitCode(err)
@@ -93,17 +93,23 @@ func runDescribeEnvironment(ctx context.Context, cmd command, stdout, stderr io.
 		description.NextAction = "resume_registration"
 	case "absent":
 		description.NextAction = "deploy"
-	case "present":
-		revision := view.GetCurrent().GetRevision()
+	case "present", "restricted":
+		var snapshot cliwait.Result
 		// Describe is a read, so a confirmed failure, a superseded revision
 		// and ongoing reconciliation are all useful results. The ready path
 		// must pass the same complete and fresh proof as deploy --wait.
-		snapshot, err := cliwait.ReadReady(ctx, session.client, cmd.resourceID, revision)
-		if err != nil && !errors.Is(err, cliwait.ErrNotReady) && !errors.Is(err, cliwait.ErrAttemptFailed) && !errors.Is(err, cliwait.ErrSuperseded) {
+		if description.SpecState == "restricted" {
+			snapshot, err = cliwait.ReadCurrent(ctx, session.client, cmd.resourceID)
+		} else {
+			snapshot, err = cliwait.ReadReady(ctx, session.client, cmd.resourceID, view.GetCurrent().GetRevision())
+		}
+		noRevision := description.SpecState == "restricted" && errors.Is(err, cliwait.ErrSpecAbsent)
+		if err != nil && !noRevision && !errors.Is(err, cliwait.ErrNotReady) &&
+			!errors.Is(err, cliwait.ErrAttemptFailed) && !errors.Is(err, cliwait.ErrSuperseded) {
 			writeRequestError(stderr, snapshot.Meta, err)
 			return cliwait.ExitCode(err)
 		}
-		if err := description.setStatus(snapshot.Status, revision); err != nil {
+		if err := description.setStatus(snapshot.Status, snapshot.Revision); err != nil {
 			writeRequestError(stderr, snapshot.Meta, err)
 			return 1
 		}
@@ -247,6 +253,14 @@ func describeEndpointSafe(raw string) bool {
 
 func (description environmentDescription) nextActionHint() string {
 	id := description.Environment.ID
+	if description.SpecState == "restricted" {
+		if description.State == "spec_absent" {
+			return "No revision has been deployed. Ask the environment owner to deploy the application."
+		}
+		if description.NextAction == "fix_spec" {
+			return "Share the environment ID, revision and diagnostics with the application owner."
+		}
+	}
 	switch description.NextAction {
 	case "resume_registration":
 		return "Finish registration with iori resume --intent-file PATH using the original intent."
@@ -285,6 +299,9 @@ func (description environmentDescription) write(out io.Writer, format, profile s
 	if description.SpecState != "" {
 		fmt.Fprintf(tw, "Spec:\t%s\n", description.SpecState)
 	}
+	if description.State == "spec_absent" {
+		fmt.Fprintln(tw, "State:\tspec_absent")
+	}
 	if description.Revision > 0 {
 		fmt.Fprintf(tw, "Revision:\t%d\nState:\t%s\nResult:\t%s\n", description.Revision, description.State, description.Result)
 		if description.DesiredRevision != description.Revision {
@@ -292,7 +309,7 @@ func (description environmentDescription) write(out io.Writer, format, profile s
 		}
 	}
 	fmt.Fprintf(tw, "Next action:\t%s\n", description.NextAction)
-	if description.Hint != "" && description.NextAction != "wait" {
+	if description.Hint != "" && (description.NextAction != "wait" || description.Revision == 0) {
 		fmt.Fprintln(tw, description.Hint)
 	}
 	if description.Revision > 0 && description.Result != "ready" {

@@ -24,14 +24,30 @@ func ReadReady(ctx context.Context, reader StatusReader, environmentID string, r
 	if reader == nil || !hyphenID(environmentID, "ien") || revision <= 0 {
 		return Result{}, ErrInvalidInput
 	}
-	result := Result{Revision: revision}
+	return readStatus(ctx, reader, environmentID, proto.Int64(revision))
+}
+
+// ReadCurrent checks the desired revision using the same evidence and
+// freshness rules as an exact revision. This does not require spec access.
+func ReadCurrent(ctx context.Context, reader StatusReader, environmentID string) (Result, error) {
+	if reader == nil || !hyphenID(environmentID, "ien") {
+		return Result{}, ErrInvalidInput
+	}
+	return readStatus(ctx, reader, environmentID, nil)
+}
+
+func readStatus(ctx context.Context, reader StatusReader, environmentID string, requested *int64) (Result, error) {
+	var result Result
+	if requested != nil {
+		result.Revision = *requested
+	}
 	if err := deadlineError(ctx, time.Now()); err != nil {
 		return result, err
 	}
 	attempt, cancel := context.WithTimeout(ctx, requestTimeout)
 	defer cancel()
 	started := time.Now()
-	status, meta, err := reader.GetRevisionStatus(attempt, environmentID, proto.Int64(revision))
+	status, meta, err := reader.GetRevisionStatus(attempt, environmentID, requested)
 	received := time.Now()
 	result.Meta = meta
 	if err := deadlineError(ctx, received); err != nil {
@@ -43,7 +59,7 @@ func ReadReady(ctx context.Context, reader StatusReader, environmentID string, r
 	if err != nil {
 		return result, err
 	}
-	if !validProjection(status, environmentID, revision, nil) {
+	if !validProjection(status, environmentID, result.Revision, nil) {
 		return result, ErrInvalidStatus
 	}
 	now := time.Now()
@@ -51,6 +67,7 @@ func ReadReady(ctx context.Context, reader StatusReader, environmentID string, r
 		return result, err
 	}
 	result.Status = status
+	result.Revision = status.GetRevision()
 	if err := terminalStatus(status); err != nil {
 		return result, err
 	}
