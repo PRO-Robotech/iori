@@ -963,6 +963,11 @@ MANAGED_HTTPS_DIAGNOSTIC_INTERVAL = 6
 MANAGED_HTTPS_ENVOY_NAMESPACE = "prt-envoy"
 MANAGED_HTTPS_ENVOY_DNS = ".prt-envoy.svc.cluster.local"
 MANAGED_HTTPS_PEM = re.compile(rb"-----BEGIN CERTIFICATE-----\r?\n(?:[A-Za-z0-9+/=]+\r?\n)+-----END CERTIFICATE-----")
+PUBLIC_CA_PEM = re.compile(
+    r"-----BEGIN CERTIFICATE-----\n(?:[A-Za-z0-9+/]{64}\n)*"
+    r"(?:[A-Za-z0-9+/]{4}){0,15}(?:[A-Za-z0-9+/]{4}|[A-Za-z0-9+/]{2}[AEIMQUYcgkosw048]=|[A-Za-z0-9+/][AQgw]==)"
+    r"\n-----END CERTIFICATE-----"
+)
 MANAGED_HTTPS_CONDITION_REASONS = frozenset({
     "VaultError", "DoesNotExist", "Issuing", "Pending", "Failed", "Denied", "Issued",
     "IncorrectIssuer", "SecretMismatch", "InvalidCertificate", "InvalidRequest", "Expired",
@@ -999,6 +1004,8 @@ def verified_bundle_ca(source, target, namespace, name, key):
             and ann.get("iori.pro-robotech.io/openbao-pki-uid") == sm.get("uid")
             and ann.get("iori.pro-robotech.io/openbao-pki-sha256") == hashlib.sha256(original).hexdigest(),
             "expected the sealed trust-manager source for OpenBao")
+    require(all(isinstance(pem, str) and PUBLIC_CA_PEM.fullmatch(pem) for pem in data.values()),
+            "expected canonical CA certificates without a trailing LF in the sealed trust-manager source")
     meta = target.get("metadata", {})
     owners = meta.get("ownerReferences", [])
     owner = owners[0] if len(owners) == 1 else {}
@@ -1012,7 +1019,7 @@ def verified_bundle_ca(source, target, namespace, name, key):
             and owner.get("name") == name and managed_https_uid(owner.get("uid"))
             and owner.get("controller") is True and owner.get("blockOwnerDeletion") is True
             and isinstance(pem, str) and pem == data.get(key) and len(target["data"]) == 1
-            and MANAGED_HTTPS_PEM.fullmatch(pem.strip().encode("ascii"))
+            and PUBLIC_CA_PEM.fullmatch(pem)
             and meta.get("annotations", {}).get("trust.cert-manager.io/hash") == hashlib.sha256(pem.encode()).hexdigest(),
             f"expected the verified public CA in {namespace}/{name}")
     return pem

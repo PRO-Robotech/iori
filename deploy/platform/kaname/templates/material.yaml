@@ -70,11 +70,10 @@
 {{- $pki := include "iori.platform.pki" . | mustFromJson -}}
 {{- $anchors := list -}}
 {{- range $name := list "root.crt" "kaname-server.ca.crt" "kaname-internal.ca.crt" "kaname-login-edge.ca.crt" "kaname-postgres.ca.crt" -}}
-  {{- $pem := get $pki $name | trim -}}
-  {{- if not (regexMatch `^-----BEGIN CERTIFICATE-----\r?\n([A-Za-z0-9+/=]+\r?\n)+-----END CERTIFICATE-----$` $pem) -}}
+  {{- if not (hasKey $pki $name) -}}
     {{- fail (printf "Kaname requires one platform CA certificate in %s" $name) -}}
   {{- end -}}
-  {{- $anchors = append $anchors (regexReplaceAll `\s+` $pem "") -}}
+  {{- $anchors = append $anchors (get $pki $name) -}}
 {{- end -}}
 {{- if ne (len (uniq $anchors)) (len $anchors) -}}
   {{- fail "Kaname requires separate root, server, internal, login and database trust anchors" -}}

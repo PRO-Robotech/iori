@@ -20,8 +20,8 @@ func TestKyvernoPublicCAsTrustOnlyTheirOpenBaoIssuers(t *testing.T) {
 	cleanup := kindPKITestCA(t, "Iori Kind kyverno-cleanup CA", 3, 0, now, kindPKICATTL, cleanupKey, root, rootKey)
 	files := map[string][]byte{
 		"root.crt":                 []byte(kindPKIPublicPEM(root)),
-		"kyverno-admission.ca.crt": []byte(kindPKIPublicPEM(admission)),
-		"kyverno-cleanup.ca.crt":   []byte(kindPKIPublicPEM(cleanup)),
+		"kyverno-admission.ca.crt": trustManagerPEM(admission),
+		"kyverno-cleanup.ca.crt":   trustManagerPEM(cleanup),
 	}
 	read := func(name string) ([]byte, error) {
 		if value, ok := files[name]; ok {
@@ -54,7 +54,7 @@ func TestKyvernoPublicCAsTrustOnlyTheirOpenBaoIssuers(t *testing.T) {
 	}
 
 	shared := kindPKITestCA(t, "Iori Kind kyverno-cleanup CA", 6, 0, now, kindPKICATTL, admissionKey, root, rootKey)
-	for _, candidate := range [][]byte{files["kyverno-admission.ca.crt"], []byte(kindPKIPublicPEM(shared)),
+	for _, candidate := range [][]byte{files["kyverno-admission.ca.crt"], trustManagerPEM(shared), []byte(kindPKIPublicPEM(cleanup)),
 		[]byte(kindPKIPublicPEM(cleanup) + kindPKIPublicPEM(root)), nil} {
 		files["kyverno-cleanup.ca.crt"] = candidate
 		if result, err := verifiedKyvernoPublicCAs(now, read); result != nil || err == nil {

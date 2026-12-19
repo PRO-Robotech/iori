@@ -97,7 +97,7 @@ class ServiceHooksTest(unittest.TestCase):
                        for entry in profile["certificates"].values()}
         keys = {"root.crt", "operator-client.ca.crt"} | {f"{authority}.ca.crt" for authority in authorities}
         keys |= {f"{authority}.anchor.crt" for authority in authorities if authority.endswith("-postgres")}
-        pki = {key: pem(key) for key in keys}
+        pki = {key: trust_manager_fixture.pem(key) for key in keys}
         trust_manager_fixture.install(docs, fixture.UID, pki)
 
         cls.rendered = {}

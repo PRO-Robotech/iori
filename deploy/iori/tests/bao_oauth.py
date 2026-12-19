@@ -10,6 +10,7 @@ import unittest
 from uuid import NAMESPACE_DNS, uuid5
 
 import proxy as fixture
+import trust_manager_fixture as trust
 
 
 ACCOUNT = "kacho-iori-gateway"
@@ -46,8 +47,6 @@ class BaoOAuthTests(fixture.ProxyRenderTests):
         self.assertEqual(len(sources), 4)
 
     def test_unified_jwt_bootstrap_verifies_trust_source_and_reconstructs_config(self):
-        from cold_install_values import OPENBAO_CA
-
         chart = Path(self.work.name) / "jwt-trust-projection"
         chart.mkdir()
         (chart / "Chart.yaml").write_text("apiVersion: v2\nname: jwt-trust-projection\nversion: 0.1.0\n")
@@ -55,18 +54,17 @@ class BaoOAuthTests(fixture.ProxyRenderTests):
         templates.mkdir()
         for name in ("_vault-projection-readback.tpl", "_bao-api-materials.tpl", "wal/_genesis.tpl"):
             (templates / Path(name).name).write_text((fixture.CHART / "templates" / name).read_text())
+        shared = fixture.CHART.parent / "platform/shared/templates"
+        for name in ("_public-trust.tpl", "_trust-manager.tpl"):
+            (templates / name).write_text((shared / name).read_text())
         (templates / "jwt.yaml").write_text('''
-{{- define "iori.trust.pem" -}}
-{{- if ne . "kaname-server.ca.crt" }}{{ fail "wrong issuer" }}{{ end -}}
-{{- __FIXTURE_PEM__ -}}
-{{- end -}}
 apiVersion: v1
 kind: ConfigMap
 metadata:
   name: jwt-profile
 data:
   config.json: {{ get (include "iori.baoJWTBootstrap" (dict "root" .) | mustFromJson).data "jwt-config.json" | quote }}
-'''.replace("__FIXTURE_PEM__", json.dumps(OPENBAO_CA)))
+''')
         values = {"kindApplication": {"enabled": True, "unifiedInstallation": True}}
         source_uid = "a892ad44-dc87-46df-b874-70c078c737df"
 
@@ -79,13 +77,13 @@ data:
                                              "meta.helm.sh/release-namespace": namespace}},
             }
 
-        public_record("prt-trust-manager", "openbao-trust-source", "trust-manager", source_uid,
-                      {"kaname-server.ca.crt": OPENBAO_CA})
+        ca = trust.pem("kaname-server")
+        trust.install(self.server.documents, source_uid, {"kaname-server.ca.crt": ca})
         config = json.dumps({
-            "bound_issuer": fixture.KANAME, "default_role": "", "jwks_ca_pem": OPENBAO_CA,
+            "bound_issuer": fixture.KANAME, "default_role": "", "jwks_ca_pem": ca,
             "jwks_url": fixture.KANAME_JWKS, "jwt_supported_algs": "ES256",
         }, sort_keys=True, separators=(",", ":"))
-        data = {"openbao-pki.uid": source_uid, "kaname-ca.sha256": sha256(OPENBAO_CA.encode()).hexdigest(),
+        data = {"openbao-pki.uid": source_uid, "kaname-ca.sha256": sha256(ca.encode()).hexdigest(),
                 "jwt-config.sha256": sha256(config.encode()).hexdigest()}
         jwt_uid = "6c3de9eb-1f9b-4f8e-86a1-ce17cec82e73"
         public_record("prt-openbao", "openbao-iori-jwt-bootstrap", "openbao", jwt_uid, data)

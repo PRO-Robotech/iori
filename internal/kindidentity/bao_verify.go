@@ -99,11 +99,20 @@ func sameKeyAnchor(intermediate *x509.Certificate, data string, now time.Time) (
 	return anchor, nil
 }
 
+// trustManagerPEM encodes a single public anchor as stored by Bundle.
+func trustManagerPEM(cert *x509.Certificate) []byte {
+	encoded := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Raw})
+	return bytes.TrimSuffix(encoded, []byte("\n"))
+}
+
 func validateKindAnchors(data map[string]string, now time.Time) error {
 	expected := 1
 	root, err := kindRoot(data["root.crt"], now)
 	if err != nil {
 		return err
+	}
+	if data["root.crt"] != string(trustManagerPEM(root)) {
+		return errors.New("noncanonical OpenBao platform root in trust catalogue")
 	}
 	seen := make(map[[sha256.Size]byte]bool)
 	for _, authority := range kindPKIAuthorities() {
@@ -112,10 +121,17 @@ func validateKindAnchors(data map[string]string, now time.Time) error {
 		if err != nil {
 			return err
 		}
+		if data[authority+".ca.crt"] != string(trustManagerPEM(issuer)) {
+			return fmt.Errorf("noncanonical OpenBao %s issuer in trust catalogue", authority)
+		}
 		if isDatabaseIssuer(authority) {
 			expected++
-			if _, err := kindDatabaseAnchor(issuer, data[authority+".anchor.crt"], now); err != nil {
+			anchor, err := kindDatabaseAnchor(issuer, data[authority+".anchor.crt"], now)
+			if err != nil {
 				return err
+			}
+			if data[authority+".anchor.crt"] != string(trustManagerPEM(anchor)) {
+				return fmt.Errorf("noncanonical OpenBao %s anchor in trust catalogue", authority)
 			}
 		}
 		key := sha256.Sum256(issuer.RawSubjectPublicKeyInfo)

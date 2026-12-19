@@ -321,6 +321,7 @@ class TrustDistributionTest(unittest.TestCase):
             data[source] = certificate(key, name, issuer=root, issuer_key=root_key, lifetime=48).public_bytes(Encoding.PEM).decode()
             if authority.endswith("-postgres"):
                 data[f"{authority}.anchor.crt"] = certificate(key, name).public_bytes(Encoding.PEM).decode()
+        data = {key: pem.removesuffix("\n") for key, pem in data.items()}
         public.update(immutable=True, data=data)
         public["metadata"]["annotations"].update({
             "iori.pro-robotech.io/openbao-pki-uid": public["metadata"]["uid"],
@@ -385,10 +386,22 @@ class TrustDistributionTest(unittest.TestCase):
         self.assertIs(result, self.documents["configmap", PKI.TRUST_SOURCE, "-n", PKI.TRUST_NAMESPACE])
         self.assertIn("34 Bundles", log.getvalue())
 
+    def test_rejects_noncanonical_catalogue_pem_with_matching_source_digest(self):
+        public = self.documents["configmap", PKI.TRUST_SOURCE, "-n", PKI.TRUST_NAMESPACE]
+        key = "root.crt"
+        pem = public["data"][key]
+        for case, text in (("garbage", pem + "\ntrailing garbage"), ("final LF", pem + "\n"),
+                           ("repeated block", pem + "\n" + pem), ("CRLF", pem.replace("\n", "\r\n"))):
+            with self.subTest(case=case), self.assertRaisesRegex(FAILURE, "expected one canonical PEM certificate"):
+                changed = deepcopy(public)
+                changed["data"][key] = text
+                changed["metadata"]["annotations"]["iori.pro-robotech.io/openbao-pki-sha256"] = PKI.go_json_digest(changed["data"])
+                PKI.verify_trust_catalogue(changed, public["data"].keys())
+
     def test_rejects_stale_or_broadened_config(self):
         for case in ("source UID", "source digest", "extra source", "legacy source", "stale Synced",
-                     "different selector", "extra Bundle", "other owner", "other bytes", "extra key",
-                     "other namespace", "missing ConfigMap", "unrecognized target"):
+                     "different selector", "extra Bundle", "other owner", "other bytes", "target LF", "target LF digest",
+                     "extra key", "other namespace", "missing ConfigMap", "unrecognized target"):
             with self.subTest(case=case), self.assertRaises(FAILURE):
                 documents = deepcopy(self.documents)
                 public, bundles, targets = documents.values()
@@ -412,6 +425,12 @@ class TrustDistributionTest(unittest.TestCase):
                 elif case == "other bytes":
                     pem = public["data"]["root.crt"]
                     target["data"] = dict.fromkeys(target["data"], pem)
+                    target["metadata"]["annotations"][PKI.BUNDLE_HASH] = sha256(pem.encode()).hexdigest()
+                elif case in {"target LF", "target LF digest"}:
+                    key, = target["data"]
+                    pem = target["data"][key] + "\n"
+                    if case == "target LF":
+                        target["data"][key] = pem
                     target["metadata"]["annotations"][PKI.BUNDLE_HASH] = sha256(pem.encode()).hexdigest()
                 elif case == "extra key":
                     target["data"]["surplus"] = "any"

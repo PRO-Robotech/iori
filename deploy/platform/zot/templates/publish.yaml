@@ -37,7 +37,7 @@
 {{- end -}}
 {{- $pki := include "iori.platform.pki" . | mustFromJson -}}
 {{- range $key := list "root.crt" "image-signing.ca.crt" -}}
-  {{- if not (regexMatch (printf `^%s$` $certificatePEM) (get $pki $key | trim)) -}}
+  {{- if not (hasKey $pki $key) -}}
     {{- fail (printf "launch-publisher requires one public PEM certificate from the trust-manager Bundle for %s" $key) -}}
   {{- end -}}
 {{- end -}}

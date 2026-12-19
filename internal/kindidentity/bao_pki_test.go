@@ -406,6 +406,11 @@ func kindPKIFixture(t *testing.T) ([]kindPKITestStep, map[string]string) {
 			}, nil),
 		)
 	}
+	// The OpenBao API fixtures retain PEM line endings. A single-PEM
+	// trust-manager target has no trailing line break.
+	for key, value := range anchors {
+		anchors[key] = strings.TrimSuffix(value, "\n")
+	}
 	return steps, anchors
 }
 

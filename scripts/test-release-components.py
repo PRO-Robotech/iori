@@ -486,6 +486,14 @@ class ReleaseComponentsTest(unittest.TestCase):
         for asset in HELM_INVENTORY["V60_HELM_ADDITIONS"] + tuple(HELM_INVENTORY["V60_PLATFORM_CHARTS"]):
             (self.bundle / asset).unlink()
             del self.metadata["siteAssets"][asset]
+        # Restore the actual v59 provider inventory alongside its seven
+        # archives. The trust-manager row and archive first ship together in v60.
+        catalog = "deploy/kind-mvp/prerequisites/artifacts.tsv"
+        original = (self.bundle / catalog).read_bytes().splitlines(keepends=True)
+        previous = b"".join(row for row in original if not row.startswith(b"trust-manager-v0.26.0.tgz\t"))
+        self.assertEqual(hashlib.sha256(previous).hexdigest(),
+                         "02a4d3cf2d2f07699d02e286af26e715d06309a313358ca3f277728700175444")
+        self.replace_site_asset(catalog, previous)
         platform = self.bundle / HELM_INVENTORY["V60_PLATFORM"]
         self.assertFalse(any(item.is_file() for item in platform.rglob("*")))
         shutil.rmtree(platform)
@@ -2069,6 +2077,16 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertEqual(rendered.returncode, 0, rendered.stderr)
         for name, digest in HELM_INVENTORY["V60_PLATFORM_CHARTS"].items():
             self.assertEqual(hashlib.sha256((self.bundle / name).read_bytes()).hexdigest(), digest)
+        providers = self.bundle / "deploy/kind-mvp/prerequisites"
+        entries = [line.split("\t") for line in (providers / "artifacts.tsv").read_text().splitlines()
+                   if not line.startswith("#") and line.split("\t")[0].endswith(".tgz")]
+        self.assertEqual(len({name for name, *_ in entries}), 8)
+        self.assertEqual(len(entries), 8)
+        for name, _, _, expected in entries:
+            archive = providers / "helm" / name
+            self.assertEqual(hashlib.sha256(archive.read_bytes()).hexdigest(), expected)
+            self.assertEqual(self.metadata["siteAssets"][archive.relative_to(self.bundle).as_posix()]["sha256"],
+                             expected)
         path = self.bundle / HELM_INVENTORY["KIND_RUNBOOK"]
         book = path.read_text(encoding="utf-8")
         self.assertEqual(book.count("helm install --create-namespace --wait "), 11)

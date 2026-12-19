@@ -144,7 +144,7 @@ class NamespaceChartTests(unittest.TestCase):
         issuers = {c["authority"] for p in self.inventory.values() for c in p["certificates"].values()}
         keys = {"root.crt", "operator-client.ca.crt"} | {s + ".ca.crt" for s in issuers}
         keys |= {s + ".anchor.crt" for s in issuers if s.endswith("-postgres")}
-        self.pki = trust.install(docs, fixture.UID, {k: pem(k) for k in keys})
+        self.pki = trust.install(docs, fixture.UID, {key: trust.pem(key) for key in keys})
         docs["/api/v1/namespaces/default/services/kubernetes"] = service(
             "default", "kubernetes", "10.96.0.1", 443, "https", 6443)
         group = {"groupVersion": "discovery.k8s.io/v1", "version": "v1"}
@@ -350,12 +350,13 @@ class NamespaceChartTests(unittest.TestCase):
                              {"publisher-public.pem": applications.APPLICATION_SIGNER})
         jwt, _ = fixture.projection_jwt_inputs(applications.INSTALLATION)
         jwt["openbao-pki.uid"] = self.pki["metadata"]["uid"]
-        anchors = self.pki["data"]
-        anchors["kaname-server.ca.crt"] = jwt.pop("kaname-ca.crt")
-        self.pki = trust.install(docs, fixture.UID, anchors)
         jwt["openbao-pki.sha256"] = self.pki["metadata"]["annotations"]["iori.pro-robotech.io/openbao-pki-sha256"]
-        config = json.dumps(json.loads(jwt.pop("jwt-config.json")), sort_keys=True, separators=(",", ":"))
-        jwt["kaname-ca.sha256"] = sha256(anchors["kaname-server.ca.crt"].encode()).hexdigest()
+        ca = self.pki["data"]["kaname-server.ca.crt"]
+        jwt.pop("kaname-ca.crt")
+        config_data = json.loads(jwt.pop("jwt-config.json"))
+        config_data["jwks_ca_pem"] = ca
+        config = json.dumps(config_data, sort_keys=True, separators=(",", ":"))
+        jwt["kaname-ca.sha256"] = sha256(ca.encode()).hexdigest()
         jwt["jwt-config.sha256"] = sha256(config.encode()).hexdigest()
         annotations = {}
         for prefix, auth, role, policy in (
@@ -643,10 +644,27 @@ class NamespaceChartTests(unittest.TestCase):
         owner["controller"] = False
         self.render("cnpg", error="expected the current trust-manager Bundle target")
         owner["controller"] = True
-        target["data"]["ca.crt"] = pem("wrong")
-        target["metadata"]["annotations"]["trust.cert-manager.io/hash"] = sha256(pem("wrong").encode()).hexdigest()
+        wrong = trust.pem("wrong")
+        target["data"]["ca.crt"] = wrong
+        target["metadata"]["annotations"]["trust.cert-manager.io/hash"] = sha256(wrong.encode()).hexdigest()
         self.render("cnpg", error="does not match the single sealed CA")
         self.render("cert-manager", release="second", error="install cert-manager in prt-cert-manager")
+
+    def test_public_trust_rejects_formatted_ca_even_with_matching_hashes(self):
+        docs = self.server.documents
+        key = "openbao-server.ca.crt"
+        anchors = self.pki["data"].copy()
+        canonical = anchors[key]
+        for invalid in (canonical + "\n", canonical.replace("\n", "\r\n"), " " + canonical):
+            with self.subTest(ca=repr(invalid)):
+                trust.install(docs, fixture.UID, {**anchors, key: invalid})
+                self.render("cnpg", error="requires one canonical CA without a trailing LF")
+
+        trust.install(docs, fixture.UID, anchors)
+        target = docs[trust.TARGETS + "trust-openbao-server"]
+        target["data"]["ca.crt"] = canonical + "\n"
+        target["metadata"]["annotations"]["trust.cert-manager.io/hash"] = sha256((canonical + "\n").encode()).hexdigest()
+        self.render("cnpg", error="does not match the single sealed CA")
 
     def test_observability(self):
         docs = self.render("observability")

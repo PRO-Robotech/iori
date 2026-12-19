@@ -5,7 +5,6 @@ package kindidentity
 
 import (
 	"bytes"
-	"encoding/pem"
 	"errors"
 	"fmt"
 	"time"
@@ -42,7 +41,7 @@ func verifiedKyvernoPublicCAs(now time.Time, read func(string) ([]byte, error)) 
 		if err != nil {
 			return nil, err
 		}
-		canonical := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: issuer.Raw})
+		canonical := trustManagerPEM(issuer)
 		if !bytes.Equal(issuerPEM, canonical) {
 			return nil, fmt.Errorf("OpenBao issuer for %s must be a single canonical PEM certificate", ca.authority)
 		}

@@ -3,11 +3,18 @@
 
 """Read-only Kubernetes API documents for projected public CA tests."""
 
+from base64 import b64encode
 from hashlib import sha256
 import json
+from textwrap import wrap
 
 SOURCE = "/api/v1/namespaces/prt-trust-manager/configmaps/openbao-trust-source"
 TARGETS = "/api/v1/namespaces/prt-openbao/configmaps/"
+
+
+def pem(label):
+    encoded = b64encode(label.encode()).decode()
+    return "\n".join(("-----BEGIN CERTIFICATE-----", *wrap(encoded, 64), "-----END CERTIFICATE-----"))
 
 
 def install(documents, uid, anchors):

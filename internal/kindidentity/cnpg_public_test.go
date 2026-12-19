@@ -49,7 +49,7 @@ func TestCNPGPublicAuthorityTrustsOnlyItsPostgresIssuer(t *testing.T) {
 	} {
 		t.Run(pair.authority, func(t *testing.T) {
 			issuerPEM := kindPKIPublicPEM(pair.allowed.issuer)
-			anchorPEM := kindPKIPublicPEM(pair.allowed.anchor)
+			anchorPEM := string(trustManagerPEM(pair.allowed.anchor))
 			verified, err := cnpgPublicAuthority([]byte(rootPEM), []byte(issuerPEM), []byte(anchorPEM), pair.authority, now)
 			if err != nil || string(verified) != anchorPEM {
 				t.Fatalf("unexpected PostgreSQL trust anchor result: %v", err)
@@ -59,6 +59,7 @@ func TestCNPGPublicAuthorityTrustsOnlyItsPostgresIssuer(t *testing.T) {
 				at                   time.Time
 			}{
 				{rootPEM, kindPKIPublicPEM(pair.foreign.issuer), anchorPEM, now},
+				{rootPEM, issuerPEM, anchorPEM + "\n", now},
 				{rootPEM, issuerPEM, kindPKIPublicPEM(pair.foreign.anchor), now},
 				{rootPEM, issuerPEM, issuerPEM, now},
 				{rootPEM, issuerPEM, anchorPEM + rootPEM, now},

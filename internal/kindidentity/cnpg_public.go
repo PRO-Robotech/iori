@@ -5,7 +5,6 @@ package kindidentity
 
 import (
 	"bytes"
-	"encoding/pem"
 	"errors"
 	"maps"
 	"time"
@@ -39,7 +38,11 @@ func cnpgPublicAuthority(rootPEM, issuerPEM, anchorPEM []byte, authority string,
 	if err != nil {
 		return nil, err
 	}
-	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: anchor.Raw}), nil
+	canonical := trustManagerPEM(anchor)
+	if !bytes.Equal(anchorPEM, canonical) {
+		return nil, errors.New("noncanonical PostgreSQL CA in trust catalogue")
+	}
+	return canonical, nil
 }
 
 type cnpgPublicMetadata struct {

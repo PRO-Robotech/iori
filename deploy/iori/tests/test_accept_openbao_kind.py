@@ -252,14 +252,14 @@ TRUST_SOURCE_READ = ("configmap", "openbao-trust-source", "-n", "prt-trust-manag
 TRUST_ROOT_READ = ("configmap", "trust-openbao-root", "-n", "prt-iori")
 TRUST_GATEWAY_READ = ("configmap", "trust-public-gateway", "-n", "prt-iori")
 TRUST_SERVER_READ = ("configmap", "trust-openbao-server", "-n", "prt-openbao")
-BROWSER_CA = "-----BEGIN CERTIFICATE-----\nZ2F0ZXdheQ==\n-----END CERTIFICATE-----\n"
+BROWSER_CA = trust.pem("gateway")
 
 
 def bundle_documents():
     docs = {}
     trust.install(docs, "00000000-0000-4000-8000-000000000003", {
-        "openbao-server.ca.crt": "-----BEGIN CERTIFICATE-----\nY2E=\n-----END CERTIFICATE-----\n",
-        "root.crt": "-----BEGIN CERTIFICATE-----\ncm9vdA==\n-----END CERTIFICATE-----\n",
+        "openbao-server.ca.crt": trust.pem("ca"),
+        "root.crt": trust.pem("root"),
         "public-gateway.ca.crt": BROWSER_CA,
     })
     result = {TRUST_SOURCE_READ: docs[trust.SOURCE]}
@@ -274,7 +274,7 @@ def managed_https_profile():
     route = "iori-web-6b771112c5754e97d1ad9f94a5f0b6aa"
     namespace_uid = "00000000-0000-4000-8000-000000000001"
     deployment_uid = "00000000-0000-4000-8000-000000000002"
-    ca = "-----BEGIN CERTIFICATE-----\nY2E=\n-----END CERTIFICATE-----\n"
+    ca = trust.pem("ca")
     documents = {
         **bundle_documents(),
         ("namespace", account): {"apiVersion": "v1", "kind": "Namespace", "status": {"phase": "Active"},
@@ -405,6 +405,21 @@ class CertificateInventoryTest(unittest.TestCase):
                 acceptance.expected_managed_https_certificates(lambda *args: changed[args], [target])
         with self.assertRaisesRegex(acceptance.AcceptanceFailure, "duplicate"):
             acceptance.expected_managed_https_certificates(lambda *args: documents[args], [target, target])
+
+    def test_bundle_requires_canonical_pem_even_when_the_declared_hashes_match(self):
+        namespace, name, key = "prt-openbao", "trust-openbao-server", "openbao-server.ca.crt"
+        canonical = trust.pem("issuer" * 25)
+        for candidate in (canonical, canonical + "\n", canonical.replace("\n", "\r\n"), " " + canonical,
+                          canonical.replace("\n", "", 1), trust.pem("ca").replace("Y2E=", "Y2F=")):
+            documents = {}
+            source = trust.install(documents, "00000000-0000-4000-8000-000000000003", {key: candidate})
+            target = documents[trust.TARGETS + name]
+            with self.subTest(pem=repr(candidate)):
+                if candidate == canonical:
+                    self.assertEqual(acceptance.verified_bundle_ca(source, target, namespace, name, key), canonical)
+                else:
+                    with self.assertRaisesRegex(acceptance.AcceptanceFailure, "expected canonical CA certificates"):
+                        acceptance.verified_bundle_ca(source, target, namespace, name, key)
 
     def test_permutations_and_guessed_names_do_not_authenticate_a_component(self):
         leaves = [item for item in self.items if item["kind"] == "Certificate" and
@@ -1749,7 +1764,7 @@ class ManagedHTTPSProbeTest(unittest.TestCase):
         self.certificate["status"]["revision"] = 7
         self.route = self.certificate["metadata"]["name"].removesuffix("-tls")
         self.dns = self.route + ".prt-envoy.svc.cluster.local"
-        self.root = "-----BEGIN CERTIFICATE-----\ncm9vdA==\n-----END CERTIFICATE-----\n"
+        self.root = trust.pem("root")
         self.pem_leaf = b"-----BEGIN CERTIFICATE-----\nbGVhZg==\n-----END CERTIFICATE-----\n"
         self.requester_uid = "00000000-0000-4000-8000-000000000006"
         self.issued = {

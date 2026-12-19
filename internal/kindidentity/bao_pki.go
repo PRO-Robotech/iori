@@ -234,6 +234,13 @@ func (b baoClient) prepareKindPKI(ctx context.Context, token string) (map[string
 		return nil, fmt.Errorf("OpenBao operator trust: %w", err)
 	}
 	anchors["operator-client.ca.crt"] = operator.Certificate
+
+	// A single-certificate Bundle in trust-manager v0.26.0 ends exactly
+	// at the PEM footer. Use those same bytes for JWT configuration, the
+	// immutable source and the receipt. Keep OpenBao's own PEM chains intact.
+	for key, value := range anchors {
+		anchors[key] = strings.TrimSuffix(value, "\n")
+	}
 	return anchors, nil
 }
 

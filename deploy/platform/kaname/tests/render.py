@@ -39,10 +39,6 @@ import trust_manager_fixture as trust  # noqa: E402
 import release_namespace_charts as charts  # noqa: E402
 
 
-def pem(label):
-    return f"-----BEGIN CERTIFICATE-----\n{b64encode(label.encode()).decode()}\n-----END CERTIFICATE-----\n"
-
-
 def published_map(namespace, name, release, data, annotations=None):
     return {
         "apiVersion": "v1", "kind": "ConfigMap", "immutable": True, "data": data,
@@ -118,7 +114,7 @@ data:
         authorities = {cert["authority"] for profile in stock.values() for cert in profile["certificates"].values()}
         keys = {"root.crt", "operator-client.ca.crt"} | {f"{a}.ca.crt" for a in authorities}
         keys |= {f"{a}.anchor.crt" for a in authorities if a.endswith("-postgres")}
-        bundle = {key: pem(key) for key in keys}
+        bundle = {key: trust.pem(key) for key in keys}
         trust.install(docs, fixture.UID, bundle)
 
     def render(self, *args, release="kaname", namespace=NAMESPACE, chart=None, error=None):

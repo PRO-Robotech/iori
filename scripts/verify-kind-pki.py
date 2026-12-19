@@ -202,10 +202,15 @@ def go_json_digest(data):
     return sha256(escaped.encode()).hexdigest()
 
 
-def single_pem_certificate(pem, name):
+def single_pem_certificate(pem, name, *, trailing_lf=True):
     certs = x509.load_pem_x509_certificates(pem)
-    require(len(certs) == 1 and certs[0].public_bytes(Encoding.PEM) == pem,
-            f"{name}: expected one canonical PEM certificate")
+    message = f"{name}: expected one canonical PEM certificate"
+    require(len(certs) == 1, message)
+    canonical = certs[0].public_bytes(Encoding.PEM)
+    if not trailing_lf:
+        # trust-manager v0.26.0 omits the final LF from its single-certificate ConfigMap targets.
+        canonical = canonical.removesuffix(b"\n")
+    require(canonical == pem, message)
     return certs[0]
 
 
@@ -220,7 +225,7 @@ def verify_trust_catalogue(public, expected_keys):
     require(annotations.get("iori.pro-robotech.io/openbao-pki-uid") == meta["uid"] and
             annotations.get("iori.pro-robotech.io/openbao-pki-sha256") == go_json_digest(data),
             "OpenBao trust source UID or digest differs")
-    certs = {name: single_pem_certificate(pem.encode(), name) for name, pem in data.items()}
+    certs = {name: single_pem_certificate(pem.encode(), name, trailing_lf=False) for name, pem in data.items()}
     now = datetime.now(timezone.utc)
     root = certs["root.crt"]
     current_ca(root, root, now)
@@ -291,9 +296,10 @@ def verify_trust_distribution(read):
         require(address in targets and address not in seen, f"{namespace}/{name}: unexpected or duplicate Bundle target")
         owner, key, pem = targets[address]
         live_object(obj, "v1", "ConfigMap", namespace, name)
+        target_data = obj.get("data")
         require(not obj.get("immutable") and not obj.get("binaryData") and owners == [owner] and
-                labels.get(BUNDLE_LABEL) == name and obj.get("data") == {key: pem} and
-                meta.get("annotations", {}).get(BUNDLE_HASH) == sha256(pem.encode()).hexdigest(),
+                labels.get(BUNDLE_LABEL) == name and target_data == {key: pem} and
+                meta.get("annotations", {}).get(BUNDLE_HASH) == sha256(target_data[key].encode()).hexdigest(),
                 f"{namespace}/{name}: Bundle target owner, key, bytes or digest differs")
         seen.add(address)
     require_inventory(seen, targets.keys(), "Bundle ConfigMap")

@@ -1,6 +1,12 @@
 {{/* An Issuer needs a PEM at install time, before its own namespace has
      any targets. Use the established Bundle in prt-openbao and match it to
      the sealed source. Never fall back to the catalogue on a missing target. */}}
+{{- define "iori.trust.isCanonicalPEM" -}}
+{{- if and (kindIs "string" .) (regexMatch `^-----BEGIN CERTIFICATE-----\n([A-Za-z0-9+/]{64}\n)*([A-Za-z0-9+/]{4}){0,15}([A-Za-z0-9+/]{4}|[A-Za-z0-9+/]{2}[AEIMQUYcgkosw048]=|[A-Za-z0-9+/][AQgw]==)\n-----END CERTIFICATE-----$` .) -}}
+true
+{{- end -}}
+{{- end -}}
+
 {{- define "iori.trust.source" -}}
 {{- $cm := lookup "v1" "ConfigMap" "prt-trust-manager" "openbao-trust-source" | default dict -}}
 {{- $m := $cm.metadata | default dict -}}
@@ -16,6 +22,11 @@
 {{- if or (not $cm.data) (ne (get $ann "iori.pro-robotech.io/openbao-pki-uid") $m.uid)
           (ne (get $ann "iori.pro-robotech.io/openbao-pki-sha256") (mustToJson $cm.data | sha256sum)) -}}
   {{- fail "OpenBao trust source UID or digest does not match its sealed contents" -}}
+{{- end -}}
+{{- range $key, $pem := $cm.data -}}
+  {{- if not (include "iori.trust.isCanonicalPEM" $pem) -}}
+    {{- fail (printf "OpenBao trust source requires one canonical CA without a trailing LF for %s" $key) -}}
+  {{- end -}}
 {{- end -}}
 {{- $cm.data | mustToJson -}}
 {{- end -}}
@@ -38,7 +49,7 @@
                 (eq (len $data) 1) (kindIs "string" $pem) (eq (get $annotations "trust.cert-manager.io/hash") (sha256sum $pem))) -}}
   {{- fail (printf "expected the current trust-manager Bundle target prt-openbao/%s" $name) -}}
 {{- end -}}
-{{- if not (and (regexMatch `^-----BEGIN CERTIFICATE-----\n([A-Za-z0-9+/=]+\n)+-----END CERTIFICATE-----\n$` $pem)
+{{- if not (and (include "iori.trust.isCanonicalPEM" $pem)
                 (eq $pem (get .source .key))) -}}
   {{- fail (printf "Bundle %s does not match the single sealed CA for %s" $name .key) -}}
 {{- end -}}
