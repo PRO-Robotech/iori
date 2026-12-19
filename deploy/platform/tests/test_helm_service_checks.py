@@ -91,13 +91,7 @@ class ServiceHooksTest(unittest.TestCase):
         platform = REPO / charts.VENDOR / "bao-certificates/files"
         inventory = yaml.safe_load((platform / "inventory.yaml").read_text())
         active = yaml.safe_load((platform / "iori-base.yaml").read_text())
-        iori = inventory["prt-iori"]["certificates"]
-        inventory["prt-iori"]["certificates"] = {role: iori[role] for role in active}
-        authorities = {entry["authority"] for profile in inventory.values()
-                       for entry in profile["certificates"].values()}
-        keys = {"root.crt", "operator-client.ca.crt"} | {f"{authority}.ca.crt" for authority in authorities}
-        keys |= {f"{authority}.anchor.crt" for authority in authorities if authority.endswith("-postgres")}
-        pki = {key: trust_manager_fixture.pem(key) for key in keys}
+        pki = trust_manager_fixture.platform_anchors(inventory, active)
         trust_manager_fixture.install(docs, fixture.UID, pki)
 
         cls.rendered = {}

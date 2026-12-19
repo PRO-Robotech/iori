@@ -112,13 +112,7 @@ data:
         }
         stock = yaml.safe_load(INVENTORY.read_text())
         active = yaml.safe_load(INVENTORY.with_name("iori-base.yaml").read_text())
-        iori = stock["prt-iori"]["certificates"]
-        stock["prt-iori"]["certificates"] = {role: iori[role] for role in active}
-        authorities = {cert["authority"] for profile in stock.values() for cert in profile["certificates"].values()}
-        keys = {"root.crt", "operator-client.ca.crt"} | {f"{a}.ca.crt" for a in authorities}
-        keys |= {f"{a}.anchor.crt" for a in authorities if a.endswith("-postgres")}
-        bundle = {key: trust.pem(key) for key in keys}
-        trust.install(docs, fixture.UID, bundle)
+        trust.install(docs, fixture.UID, trust.platform_anchors(stock, active))
 
     def render(self, *args, release="kaname", namespace=NAMESPACE, chart=None, error=None):
         app = {"prt-iori": "iori", "prt-kaname": "kaname"}.get(namespace)

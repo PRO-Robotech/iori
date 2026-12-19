@@ -17,6 +17,19 @@ def pem(label):
     return "\n".join(("-----BEGIN CERTIFICATE-----", *wrap(encoded, 64), "-----END CERTIFICATE-----"))
 
 
+def platform_anchors(inventory, active_iori_roles):
+    """Model the base release, including peer CAs with no local leaf."""
+    authorities = {"openbao-server", "zot-server"}
+    for namespace, profile in inventory.items():
+        authorities.update(profile.get("peerTrust", ()))
+        certificates = profile["certificates"]
+        roles = active_iori_roles if namespace == "prt-iori" else certificates
+        authorities.update(certificates[role]["authority"] for role in roles)
+    keys = {"root.crt"} | {f"{name}.ca.crt" for name in authorities}
+    keys.update(f"{name}.anchor.crt" for name in authorities if name.endswith("-postgres"))
+    return {key: pem(key) for key in sorted(keys)}
+
+
 def install(documents, uid, anchors):
     namespace = "prt-trust-manager"
     raw = json.dumps(anchors, sort_keys=True, separators=(",", ":")).encode()
