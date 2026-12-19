@@ -92,3 +92,31 @@ func TestGetHelpCatalogAndUnknownTopics(t *testing.T) {
 		}
 	}
 }
+
+func TestEnvironmentHelpLinksLogsAndMetrics(t *testing.T) {
+	for _, inside := range []bool{false, true} {
+		prefix := "iori "
+		if inside {
+			prefix = ""
+		}
+		for _, tc := range []struct {
+			line string
+			want []string
+		}{
+			{"get env --help", []string{prefix + "logs env/ENV_ID", prefix + "top env/ENV_ID"}},
+			{"describe env --help", []string{prefix + "logs env/ENV_ID", prefix + "top env/ENV_ID"}},
+			{"top --help", []string{prefix + "get envs --app APP_ID", "HTTP requests and 5xx responses"}},
+		} {
+			var out, diag bytes.Buffer
+			code := runStandardCommand(t.Context(), strings.Fields(tc.line), inside, &out, &diag)
+			if code != 0 || diag.Len() != 0 || inside && strings.Contains(out.String(), "iori ") {
+				t.Fatalf("%q with inside=%t exited %d, stdout %q, stderr %q", tc.line, inside, code, &out, &diag)
+			}
+			for _, want := range tc.want {
+				if !strings.Contains(out.String(), want) {
+					t.Errorf("%q with inside=%t did not include %q", tc.line, inside, want)
+				}
+			}
+		}
+	}
+}

@@ -40,13 +40,17 @@ func parseTeamGrant(cmd *command, flags *flag.FlagSet, args []string) (command, 
 		return *cmd, bad
 	}
 	if cmd.name == "grant create" {
-		if !ids.IsValid(cmd.teamAccount, "acc") || !ids.IsValid(cmd.resourceID, "usr") || role != grantRoleName(ioriclient.ProjectGrantViewerRole) {
+		if !ids.IsValid(cmd.teamAccount, "acc") || !ids.IsValid(cmd.resourceID, "usr") || !validTeamGrantRole(role) {
 			return *cmd, bad
 		}
 	} else if !ids.IsValid(cmd.resourceID, "acb") || confirm != cmd.resourceID {
 		return *cmd, errors.New("inspect the binding with iori get grant/BINDING_ID --project PROJECT_ID. Confirm revocation with the same --confirm BINDING_ID")
 	}
 	return *cmd, nil
+}
+
+func validTeamGrantRole(role string) bool {
+	return role == grantRoleName(ioriclient.ProjectGrantViewerRole)
 }
 
 func runTeamGrant(ctx context.Context, cmd command, stdout, stderr io.Writer) int {

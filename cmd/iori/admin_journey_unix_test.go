@@ -124,6 +124,9 @@ func TestAdminConsoleHelpAliasesAndProjectRecovery(t *testing.T) {
 		{"project create --help", "project status --operation"}, {"help project status", "single read"},
 		{"iori project status --help", "single read"}, {"help app create", "--reservation"},
 		{"env create --help", "--reserve-only"}, {"help resume", "original intent"},
+		{"project grant --help", "To give a colleague project visibility, use grant create --help."},
+		{"help project grant", "registration service account and controller"},
+		{"grant create --help", "For the controller and registration service account, use project grant --help."},
 	} {
 		var out, diag bytes.Buffer
 		got := adminSession(ctx, root, profile{}, strings.NewReader(tc.input+"\nexit\n"), &out, &diag)
@@ -131,10 +134,15 @@ func TestAdminConsoleHelpAliasesAndProjectRecovery(t *testing.T) {
 			t.Errorf("console %q returned %d without %q: %s", tc.input, got, tc.want, diag.String())
 		}
 	}
-	for _, cmd := range []string{"console --help", "register -h", "--port 17240 console -h", "--help console"} {
+	for _, cmd := range []string{"--help", "console --help", "register -h", "--port 17240 console -h", "--help console"} {
 		var out bytes.Buffer
-		if got := runAdminAttach(ctx, strings.Fields(cmd), nil, &out, io.Discard); got != 0 || out.String() != adminAttachUsage+"\n" {
+		if got := runAdmin(ctx, append([]string{"attach"}, strings.Fields(cmd)...), nil, &out, io.Discard); got != 0 || out.String() != adminAttachUsage+"\n" {
 			t.Errorf("unexpected attach help for %q", cmd)
+		}
+		for _, want := range []string{"site operator", "loopback-only Kubernetes port-forward", "17240 carries the admin connection", "48123 carries the browser sign-in callback"} {
+			if !strings.Contains(out.String(), want) {
+				t.Errorf("attach help for %q did not include %q", cmd, want)
+			}
 		}
 	}
 }

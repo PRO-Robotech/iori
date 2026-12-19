@@ -28,6 +28,8 @@ const adminProjectUsage = `Usage in iori admin console:
   project grant --project PROJECT_ID --plan [--reservation OPERATION_ID [--app APP_ID]]
   project grant --project PROJECT_ID --confirm PROJECT_ID --resume ROLE/SUBJECT_ID [--reservation OPERATION_ID [--app APP_ID]]
 
+Use project grant to prepare the registration service account and controller, and to grant reservation access for the app or environment.
+To give a colleague project visibility, use grant create --help.
 Use --plan to check the package. Use --resume only for a step you know was never submitted.`
 
 const (

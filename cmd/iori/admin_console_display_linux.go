@@ -3,7 +3,11 @@
 
 package main
 
-import "strings"
+import (
+	"strings"
+
+	"github.com/PRO-Robotech/corelib/ids"
+)
 
 const adminConsoleVerbs = "help --help -h exit put get describe top account member grant auth app env spec operation status logs deploy rollback promote resume secret config image web project workload audit"
 const adminConsoleSubcommands = "create status invite revoke login list get assign validate history show update delete import grant probe resume --help -h"
@@ -14,6 +18,7 @@ const adminConsoleGetResources = "account accounts member project projects grant
 func adminConsoleVisiblePrefix(line []byte) int {
 	text := string(line)
 	var verb, resource, value string
+	var grantBindingSeen bool
 	var offset int
 	for offset < len(text) {
 		if text[offset] == ' ' || text[offset] == '\t' {
@@ -89,6 +94,17 @@ func adminConsoleVisiblePrefix(line []byte) int {
 				return offset
 			}
 			resource = word
+		case verb == "grant" && resource == "revoke" && !grantBindingSeen:
+			id, qualified := strings.CutPrefix(word, "grant/")
+			if !ids.IsValid(id, "acb") {
+				if qualified {
+					return offset + len("grant/")
+				}
+				if !partial || !strings.HasPrefix("grant/", word) {
+					return offset
+				}
+			}
+			grantBindingSeen = true
 		case resource == "" && adminConsoleWord(verb, "account member grant auth app env spec operation secret config image web project workload audit help", false):
 			if !adminConsoleWord(word, adminConsoleSubcommands+" "+adminConsoleVerbs, partial) {
 				return offset
@@ -124,6 +140,16 @@ func adminConsoleEchoFlag(verb, subcommand, flag string, partial bool) (string, 
 	}
 	if (verb == "logs" || verb == "top") && adminConsoleWord(flag, "--since --step", partial) {
 		return "duration", true
+	}
+	if verb == "grant" {
+		switch {
+		case subcommand == "create" && adminConsoleWord(flag, "--user", partial):
+			return "grant-user", true
+		case subcommand == "create" && adminConsoleWord(flag, "--role", partial):
+			return "grant-role", true
+		case subcommand == "revoke" && adminConsoleWord(flag, "--confirm", partial):
+			return "grant-binding", true
+		}
 	}
 	if verb == "project" && subcommand == "grant" {
 		switch name {
@@ -193,6 +219,12 @@ func adminConsoleValue(word, kind string, partial bool) bool {
 	switch kind {
 	case "", "hidden":
 		return false
+	case "grant-user":
+		return ids.IsValid(word, "usr")
+	case "grant-role":
+		return validTeamGrantRole(word)
+	case "grant-binding":
+		return ids.IsValid(word, "acb")
 	case "log-source":
 		return adminConsoleWord(word, "app ingress build db", partial)
 	case "duration":

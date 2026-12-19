@@ -82,7 +82,12 @@ func showHelp(args []string, inside bool, stdout, stderr io.Writer) int {
 			fmt.Fprintln(stdout, "Use put address to enter the email privately. Then run member invite --account ACCOUNT_ID --email-file address.")
 		}
 	case "grant", "grant create", "grant revoke":
-		fmt.Fprintln(stdout, "Grant or revoke navigation for one active account member on one project. iam.project.view only makes the project visible. It does not grant access to application data.")
+		fmt.Fprintln(stdout, "Use grant create to give a colleague who has joined the account visibility into one project. Use grant revoke to remove that access. iam.project.view only grants project navigation. Application data requires separate permissions.")
+		if inside {
+			fmt.Fprintln(stdout, "For the controller and registration service account, use project grant --help.")
+		} else {
+			fmt.Fprintln(stdout, "For the controller and registration service account, open the admin console and use project grant --help.")
+		}
 		fmt.Fprintln(stdout, "Inspect access with get grants --project PROJECT_ID -o wide. After a change, use get grant/BINDING_ID --project PROJECT_ID. Reuse the same intent to recover an interrupted operation.")
 	case "account status", "member status":
 		fmt.Fprintln(stdout, "Read your original Kaname operation once. Sign in again as the same user after reconnecting. The result records the state when the operation finished.")
@@ -99,9 +104,15 @@ func showHelp(args []string, inside bool, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "Check your original Kaname project creation with a single read. Pending and succeeded return 0. A failed operation prints the receipt and returns its error code.")
 	case "top":
 		fmt.Fprintln(stdout, "Show HTTP requests and 5xx responses per second, each measured over five minutes. Use env/ENV_ID or env ENV_ID.")
+		if inside {
+			fmt.Fprintln(stdout, "Find ENV_ID with get envs --app APP_ID.")
+		} else {
+			fmt.Fprintln(stdout, "Find ENV_ID with iori get envs --app APP_ID.")
+		}
 		fmt.Fprintln(stdout, "Default window 15m, step 1m. Use -o wide for UTC history or -o json for both verified series. A dash means no observation at that time.")
 	case "describe":
 		fmt.Fprintln(stdout, "Show registration, the saved revision, its exact status and next action. Use env/ENV_ID or env ENV_ID.")
+		showEnvDiagnosticsHelp(stdout, inside)
 	case "status":
 		fmt.Fprintln(stdout, "Use --watch to wait for a revision. Use --revision N to follow an exact revision.")
 	case "app create", "env create":
@@ -115,4 +126,12 @@ func showHelp(args []string, inside bool, stdout, stderr io.Writer) int {
 		}
 	}
 	return 0
+}
+
+func showEnvDiagnosticsHelp(stdout io.Writer, inside bool) {
+	prefix := "iori "
+	if inside {
+		prefix = ""
+	}
+	fmt.Fprintf(stdout, "Read logs with %slogs env/ENV_ID. See HTTP request and 5xx rates with %stop env/ENV_ID.\n", prefix, prefix)
 }

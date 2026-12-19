@@ -140,9 +140,10 @@ Examples:
 
 func showGetHelp(topic string, inside bool, stdout, stderr io.Writer) int {
 	usage := getUsage
+	var kind string
 	if topic != "" {
 		resource, _, _ := strings.Cut(topic, "/")
-		kind := getResourceKind(resource)
+		kind = getResourceKind(resource)
 		switch kind {
 		case "grants":
 			kind = "grant"
@@ -166,5 +167,8 @@ func showGetHelp(topic string, inside bool, stdout, stderr io.Writer) int {
 		usage = strings.ReplaceAll(usage, getProfileHelp, "The console uses its installed profile.")
 	}
 	fmt.Fprintln(stdout, usage)
+	if kind == "env" {
+		showEnvDiagnosticsHelp(stdout, inside)
+	}
 	return 0
 }

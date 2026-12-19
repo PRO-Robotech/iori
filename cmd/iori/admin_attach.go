@@ -24,7 +24,9 @@ const adminAttachUsage = `Usage:
   iori admin attach --port PORT register --test-mailbox
   iori admin attach --port PORT console
 
-Connects to a local Kubernetes port-forward. The terminal shows ordinary console commands and hides private input.
+The site operator provides a loopback-only Kubernetes port-forward to iori-admin-0 on the client machine.
+The default local port 17240 carries the admin connection. Local port 48123 carries the browser sign-in callback.
+The terminal shows ordinary console commands and hides private input.
 The Kind test mailbox assigns and verifies a synthetic email. Enter only the password.`
 
 var errAdminTunnelInput = errors.New("could not send protected input to the Iori admin tunnel")

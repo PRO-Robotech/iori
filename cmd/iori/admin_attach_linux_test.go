@@ -96,6 +96,12 @@ func TestAdminTunnelAttachHidesOnLocalTerminalAndRestoresEcho(t *testing.T) {
 
 func TestAdminAttachConsoleTerminalEditsCommandsAndProtectsTypeahead(t *testing.T) {
 	const (
+		accountID = "acc00000000000000001"
+		userID    = "usr00000000000000001"
+		bindingID = "acb00000000000000001"
+		badUser   = "usrzzzzzzzzzzzzzzzzl"
+		badGrant  = "acbzzzzzzzzzzzzzzzzl"
+		badRole   = "iam.project.viewer"
 		projectID = "prj0123456789abcdefg"
 		envID     = "ien-0123456789abcdefg"
 		operation = "ior0123456789abcdefg"
@@ -154,8 +160,10 @@ func TestAdminAttachConsoleTerminalEditsCommandsAndProtectsTypeahead(t *testing.
 	if marker != password+"\n" {
 		t.Fatal("the terminal changed protected file contents")
 	}
-	// Confirm that public arguments are visible before Enter after the
-	// multiline paste. Clear each line so it never reaches the worker.
+	// Confirm visibility before Enter after the multiline paste. Clear
+	// each line so it never reaches the worker.
+	grantCreate := "grant create --account " + accountID + " --project " + projectID
+	grantRevoke := "grant revoke " + bindingID + " --project " + projectID
 	for _, input := range []struct{ line, display string }{
 		{"logs env/" + envID, "logs env/" + envID},
 		{"logs env/" + envID + " --source ingress --limit 20", "logs env/" + envID + " --source ingress --limit 20"},
@@ -168,6 +176,20 @@ func TestAdminAttachConsoleTerminalEditsCommandsAndProtectsTypeahead(t *testing.
 			"project grant --project " + projectID + " --confirm " + projectID + " --reservation=" + operation,
 			"project grant --project " + projectID + " --confirm " + projectID + " --reservation=" + operation,
 		},
+		{grantCreate + " --user " + userID + " --role iam.project.view", grantCreate + " --user " + userID + " --role iam.project.view"},
+		{"grant create --role=iam.project.view --user=" + userID, "grant create --role=iam.project.view --user=" + userID},
+		{grantRevoke + " --confirm " + bindingID, grantRevoke + " --confirm " + bindingID},
+		{"grant revoke grant/" + bindingID + " --project=" + projectID + " --confirm=" + bindingID,
+			"grant revoke grant/" + bindingID + " --project=" + projectID + " --confirm=" + bindingID},
+		{"grant create --user " + badUser, "grant create --user *"},
+		{"grant create --user=" + badUser[:len(badUser)-1], "grant create --user=*"},
+		{"grant create --role=" + badRole, "grant create --role=*"},
+		{"grant create --role=iori.operator", "grant create --role=*"},
+		{"grant revoke " + badGrant, "grant revoke *"},
+		{"grant revoke grant/" + badGrant, "grant revoke grant/*"},
+		{grantRevoke + " --confirm=" + badGrant, grantRevoke + " --confirm=*"},
+		{"grant create --confirm=" + bindingID, "grant create *"},
+		{"member invite --user=" + userID, "member invite *"},
 		{"project grant --confirm=" + address, "project grant --confirm=*"},
 		{"logs db --env " + envID + " --database=" + password, "logs db --env " + envID + " *"},
 	} {
@@ -188,7 +210,7 @@ func TestAdminAttachConsoleTerminalEditsCommandsAndProtectsTypeahead(t *testing.
 	}
 	readAdminRegistrationTestPTY(t, master, &output, "\x1b[?2004l")
 	_, _ = transcript.Write(output.Bytes())
-	for _, private := range []string{password, address, cursor, queuedID} {
+	for _, private := range []string{password, address, cursor, queuedID, badUser[:len(badUser)-1], badGrant[:len(badGrant)-1], badRole, "iori.operator"} {
 		if bytes.Contains(transcript.Bytes(), []byte(private)) || bytes.Contains(stdout.Bytes(), []byte(private)) {
 			t.Fatal("the console exposed protected input")
 		}
