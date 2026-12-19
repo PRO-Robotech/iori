@@ -85,10 +85,32 @@ func runAuthStatus(ctx context.Context, cmd command, stdout, stderr io.Writer) i
 		fmt.Fprintln(stderr, "cannot write the Iori auth status")
 		return 1
 	}
-	if result.Hint != "" && cmd.output != "json" {
-		fmt.Fprintln(stderr, result.Hint)
+	if cmd.output != "json" {
+		if result.Hint != "" {
+			fmt.Fprintln(stderr, result.Hint)
+		}
+		result.writeBrowserLoginHints(stderr)
 	}
 	return exitCode
+}
+
+func (result authStatusResult) writeBrowserLoginHints(stderr io.Writer) {
+	if result.Iori.Source != "browser" || result.Iori.State != authStatusVerified {
+		return
+	}
+	for _, login := range []struct {
+		name, flag string
+		status     authSessionStatus
+	}{{"Registration", "--registration", result.Registration}, {"Vault", "--vault", result.Vault}} {
+		if login.status.Source != "browser" {
+			continue
+		}
+		switch login.status.State {
+		case "not-signed-in", "unverified", "subject-mismatch", "account-mismatch", "account-unverified":
+			fmt.Fprintf(stderr, "%s login requires the same Kaname user and active account as the Iori session. Run iori auth login %s --acr 2 --profile %s to sign in.\n",
+				login.name, login.flag, result.Profile)
+		}
+	}
 }
 
 func authStatusPrimary(ctx context.Context, name string, configured profile, verifier *ioricred.Verifier) (authSessionStatus, error) {

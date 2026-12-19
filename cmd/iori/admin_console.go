@@ -183,6 +183,10 @@ func adminSession(ctx context.Context, root string, p profile, stdin io.Reader, 
 	attached := adminTunnelWorkspace(ctx) != ""
 	if attached {
 		ctx = context.WithValue(ctx, adminTunnelWorkspaceKey{}, session)
+	} else if file, ok := stdin.(*os.File); ok {
+		if info, err := file.Stat(); err == nil && info.Mode()&os.ModeCharDevice != 0 {
+			ctx = context.WithValue(ctx, reservationGuidanceKey{}, true)
+		}
 	}
 	ctx = context.WithValue(ctx, vaultRecoveryPolicyKey{}, adminVaultRecovery)
 	fmt.Fprintln(stderr, adminConsoleUsage)
@@ -209,10 +213,14 @@ func adminSession(ctx context.Context, root string, p profile, stdin io.Reader, 
 		switch args[0] {
 		case "exit":
 			return exit
-		case "help":
+		case "help", "--help", "-h":
 			if len(args) > 1 {
 				switch args[1] {
 				case "project":
+					if len(args) > 2 && (args[2] == "create" || args[2] == "status") {
+						exit = showHelp(args[1:], true, stdout, stderr)
+						continue
+					}
 					fmt.Fprintln(stdout, adminProjectUsage)
 					exit = 0
 				case "workload", "web":
@@ -246,7 +254,7 @@ func adminSession(ctx context.Context, root string, p profile, stdin io.Reader, 
 			}
 			exit = runAdminWeb(ctx, args[1:], stdout, stderr)
 		case "project":
-			if len(args) < 2 || args[1] != "create" {
+			if len(args) < 2 || (args[1] != "create" && args[1] != "status") {
 				exit = runAdminProject(ctx, args[1:], stdout, stderr)
 			} else if attached {
 				exit = runAttachedAdminCommand(ctx, args, stdout, stderr)

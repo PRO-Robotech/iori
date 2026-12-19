@@ -94,11 +94,18 @@ func reserve(ctx context.Context, session profileSession, cmd command, stderr io
 		return mutationResult{}, err
 	}
 	result, err := applyReservation(ctx, session, journal, cmd.reservation, stderr)
+	accepted := result.operation != nil
 	if cmd.reserveOnly {
+		if accepted {
+			reportReservationGuidance(ctx, stderr, journal, err)
+		}
 		return result, err
 	}
 	result, err = finishReservation(ctx, session, journal, result, err)
 	reportNativeRegistrationFailure(stderr, result.meta, err)
+	if accepted && err != nil {
+		reportReservationGuidance(ctx, stderr, journal, err)
+	}
 	return result, err
 }
 
@@ -131,8 +138,12 @@ func resumeReservation(ctx context.Context, session profileSession, journal *cli
 		return mutationResult{}, err
 	}
 	result, err := recoverReservation(ctx, session, journal, record, stderr)
+	accepted := result.operation != nil
 	result, err = finishReservation(ctx, session, journal, result, err)
 	reportNativeRegistrationFailure(stderr, result.meta, err)
+	if accepted && err != nil {
+		reportReservationGuidance(ctx, stderr, journal, err)
+	}
 	return result, err
 }
 

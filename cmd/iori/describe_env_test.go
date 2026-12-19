@@ -103,6 +103,53 @@ func TestDescribeEnvironmentUnavailableOrChanged(t *testing.T) {
 	}
 }
 
+func TestDescribeEnvironmentSafeDiagnostics(t *testing.T) {
+	const image = `{"code":"IMAGE_UNAVAILABLE","componentId":"site","stage":"resolve_artifact","source":"registry","nextAction":"contact_registry_owner"}`
+	const binding = `{"code":"BINDING_NOT_AVAILABLE","componentId":"site","stage":"resolve_binding","source":"binding_provider","nextAction":"contact_binding_owner","binding":{"kind":"secret","slot":"private-slot"}}`
+	const unknown = `{"code":"private-diagnostic","componentId":"private-component","stage":"private-stage","source":"private-source","nextAction":"private-action"}`
+	const unavailableComponent = `{"code":"JOB_OUTCOME_UNKNOWN","componentId":"private-component","stage":"verify_job","source":"job_ledger","nextAction":"investigate_job_outcome"}`
+	const recordedOutcome = `"recordedOutcome":{"result":"attempt_failed","assignmentGeneration":"2","reportOperationId":"ior00000000000000001","observedAt":"` + describeTestTime + `"},`
+	const status = `{"address":%s,"revision":%q,"desiredRevision":%q,"evaluatedAt":%q,
+		"state":"needs_intervention","result":"attempt_failed","nextAction":"contact_dependency_owner","pendingRouteRetirements":0,
+		"lastObservation":{"assignmentGeneration":"2","specRevision":%q,"observedAt":%q,"receivedAt":%q,
+		"reportOperationId":"ior00000000000000001","reportRequestId":"7da47b89-bd70-40a5-bb62-e33eaa37807a",
+		"components":[{"componentId":"site","kind":"web","state":"failed"}]},` + recordedOutcome + `"diagnostics":[%s]}`
+
+	environment := describeTestEnvironment("present", "prod")
+	statusWithDiagnostics := fmt.Sprintf(status, promotionTestAddress(getTestEnv), describeTestRevision, describeTestRevision,
+		describeTestTime, describeTestRevision, describeTestTime, describeTestTime, strings.Join([]string{image, binding, unknown, unavailableComponent, image}, ","))
+	out, stderr, exit := describeTestRun(t, "table", environment, statusWithDiagnostics, http.StatusOK)
+	if exit != 0 || stderr != "" || strings.Contains(out, "private-") || strings.Count(out, "IMAGE_UNAVAILABLE") != 1 {
+		t.Fatalf("invalid failure description with code %d\n%s\n%s", exit, out, stderr)
+	}
+	for _, want := range []string{"needs_intervention", "IMAGE_UNAVAILABLE (site)", "registry owner", "BINDING_NOT_AVAILABLE (site)",
+		"binding owner", "JOB_OUTCOME_UNKNOWN", "before starting a new run", "iori status --env " + getTestEnv + " --revision " + describeTestRevision + " --profile fixture"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in %s", want, out)
+		}
+	}
+
+	jsonOut, stderr, exit := describeTestRun(t, "json", environment, statusWithDiagnostics, http.StatusOK)
+	statusWithoutDiagnostics := fmt.Sprintf(status, promotionTestAddress(getTestEnv), describeTestRevision, describeTestRevision,
+		describeTestTime, describeTestRevision, describeTestTime, describeTestTime, "")
+	previousJSON, previousStderr, previousExit := describeTestRun(t, "json", environment, statusWithoutDiagnostics, http.StatusOK)
+	if exit != 0 || previousExit != 0 || stderr != "" || previousStderr != "" || jsonOut != previousJSON || strings.Contains(jsonOut, "diagnostics") {
+		t.Fatalf("diagnostics changed JSON output with codes %d and %d\n%s\n%s", exit, previousExit, jsonOut, previousJSON)
+	}
+}
+
+func TestDescribeEnvironmentStatusHintWithoutKnownDiagnostics(t *testing.T) {
+	const newerRevision = "9007199254740994"
+	status := fmt.Sprintf(`{"address":%s,"revision":%q,"desiredRevision":%q,"evaluatedAt":%q,
+		"state":"superseded","result":"superseded","nextAction":"inspect_desired_revision","pendingRouteRetirements":0,
+		"diagnostics":[{"code":"private-diagnostic"}]}`, promotionTestAddress(getTestEnv), describeTestRevision, newerRevision, describeTestTime)
+	out, stderr, exit := describeTestRun(t, "table", describeTestEnvironment("present", "prod"), status, http.StatusOK)
+	if exit != 0 || stderr != "" || strings.Contains(out, "private-") || strings.Contains(out, "Last reported diagnostics") ||
+		!strings.Contains(out, "iori status --env "+getTestEnv+" --revision "+describeTestRevision+" --profile fixture") {
+		t.Fatalf("invalid superseded description with code %d\n%s\n%s", exit, out, stderr)
+	}
+}
+
 func describeTestEnvironment(specState, name string) string {
 	const env = `"environment":{"id":%q,"name":%q,"registration":%q,"accountId":"account",
 		"projectId":"project","applicationId":%q,"createdAt":%q}`

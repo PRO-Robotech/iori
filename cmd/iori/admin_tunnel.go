@@ -7,6 +7,9 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base32"
 	"errors"
 	"flag"
 	"fmt"
@@ -37,6 +40,7 @@ const (
 type adminTunnelWorkspaceKey struct{}
 
 type adminTunnelCommand struct {
+	interactive bool
 	email       string
 	testMailbox bool
 }
@@ -62,6 +66,11 @@ func readAdminTunnelCommand(r *bufio.Reader) (adminTunnelCommand, []byte, bool) 
 	if err != nil || len(line) > adminTunnelCommandLimit {
 		return adminTunnelCommand{}, nil, false
 	}
+	// The presentation flag is sent only by a terminal client. It never
+	// changes authorization, allowed arguments or access to the workspace.
+	if string(line) == "console --interactive\n" {
+		return adminTunnelCommand{interactive: true}, line, true
+	}
 	command, ok := parseAdminTunnelCommand(strings.Fields(string(line)))
 	if !ok || string(line) != command.line() {
 		return adminTunnelCommand{}, nil, false
@@ -74,6 +83,9 @@ func (c adminTunnelCommand) line() string {
 		return "register --test-mailbox\n"
 	}
 	if c.email == "" {
+		if c.interactive {
+			return "console --interactive\n"
+		}
 		return "console\n"
 	}
 	return "register --email " + c.email + "\n"
@@ -325,6 +337,7 @@ func runAdminTunnelWorker(ctx context.Context, stdin io.Reader, stdout, stderr i
 		return 3
 	}
 	ctx = context.WithValue(ctx, adminTunnelWorkspaceKey{}, workspace)
+	ctx = context.WithValue(ctx, reservationGuidanceKey{}, command.interactive)
 	return runAdminConsole(ctx, nil, input, stdout, stderr)
 }
 
@@ -336,6 +349,26 @@ func adminTunnelWorkspace(ctx context.Context) string {
 func validAdminTunnelFile(workspace, path string) bool {
 	name := filepath.Base(path)
 	return path == "" || (name != "iori" && profileName.MatchString(name) && (path == name || path == filepath.Join(workspace, name)))
+}
+
+// Keep the default name in the same namespace as explicit console files.
+// The journal still enforces exclusive creation, owner identity, and mode.
+func setAttachedIntent(workspace string, cmd *command) {
+	if cmd.intentFile != "" || workspace == "" {
+		return
+	}
+	switch cmd.name {
+	case "app create", "env create", "env assign", "deploy", "rollback", "promote",
+		"secret create", "secret update", "secret delete", "config create", "config update", "config delete":
+		cmd.intentFile = filepath.Join(workspace, "intent-"+rand.Text()+".json")
+	}
+}
+
+// The project selector is deterministic for one actor and request. Encode
+// its full hash in an allowed filename without exposing the original path.
+func attachedProjectIntent(workspace, selector string) string {
+	digest := sha256.Sum256([]byte(filepath.Base(selector)))
+	return filepath.Join(workspace, "proj-"+base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(digest[:])+".json")
 }
 
 func runAttachedAdminCommand(ctx context.Context, args []string, stdout, stderr io.Writer) int {
@@ -351,6 +384,7 @@ func runAttachedAdminCommand(ctx context.Context, args []string, stdout, stderr 
 		fmt.Fprintln(stderr, "The attached console uses the installed Iori profile.")
 		return 2
 	}
+	setAttachedIntent(adminTunnelWorkspace(ctx), &cmd)
 	for _, path := range []string{cmd.specFile, cmd.intentFile, cmd.preconditionFile, cmd.valuesFile, cmd.outFile} {
 		if !validAdminTunnelFile(adminTunnelWorkspace(ctx), path) {
 			fmt.Fprintln(stderr, "The attached console uses files in the current session only.")

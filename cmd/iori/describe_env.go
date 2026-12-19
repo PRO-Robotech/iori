@@ -42,6 +42,10 @@ type describedComponent struct {
 	VerifiedEndpoint string `json:"verifiedEndpoint,omitempty"`
 }
 
+type describedDiagnostic struct {
+	code, component, guidance string
+}
+
 type environmentDescription struct {
 	Environment     describedEnvironment `json:"environment"`
 	SpecState       string               `json:"specState,omitempty"`
@@ -53,6 +57,8 @@ type environmentDescription struct {
 	Hint            string               `json:"hint,omitempty"`
 	ObservedAt      string               `json:"observedAt,omitempty"`
 	Components      []describedComponent `json:"components,omitempty"`
+
+	diagnostics []describedDiagnostic
 }
 
 func runDescribeEnvironment(ctx context.Context, cmd command, stdout, stderr io.Writer) int {
@@ -101,10 +107,13 @@ func runDescribeEnvironment(ctx context.Context, cmd command, stdout, stderr io.
 			writeRequestError(stderr, snapshot.Meta, err)
 			return 1
 		}
+		if cmd.output != "json" && description.Result != "ready" {
+			description.setDiagnostics(snapshot.Status)
+		}
 	}
 
 	description.Hint = description.nextActionHint()
-	if err := description.write(stdout, cmd.output); err != nil {
+	if err := description.write(stdout, cmd.output, cmd.profile); err != nil {
 		fmt.Fprintln(stderr, "cannot write the Iori response")
 		return 1
 	}
@@ -170,6 +179,58 @@ func (description *environmentDescription) setStatus(status *ioriv1.RevisionStat
 	return nil
 }
 
+func (description *environmentDescription) setDiagnostics(status *ioriv1.RevisionStatus) {
+	if observation := status.GetLastObservation(); observation != nil && observation.GetSpecRevision() != description.Revision {
+		return
+	}
+	// The status client validates the revision but does not validate diagnostic strings.
+	// Project only documented codes and component IDs already validated for this view.
+	diagnostics := status.GetDiagnostics()
+	for _, diagnostic := range diagnostics[:min(len(diagnostics), 32)] {
+		row := describedDiagnostic{code: diagnostic.GetCode(), guidance: describeDiagnosticGuidance(diagnostic.GetCode())}
+		if row.guidance == "" {
+			continue
+		}
+		if id := diagnostic.GetComponentId(); slices.ContainsFunc(description.Components, func(component describedComponent) bool {
+			return component.ID == id
+		}) {
+			row.component = id
+		}
+		if !slices.Contains(description.diagnostics, row) {
+			description.diagnostics = append(description.diagnostics, row)
+		}
+	}
+}
+
+func describeDiagnosticGuidance(code string) string {
+	switch code {
+	case "IMAGE_UNAVAILABLE":
+		return "Ask the registry owner to check image availability and runtime pull access."
+	case "BINDING_NOT_AVAILABLE", "BINDING_VERSION_MISMATCH":
+		return "Ask the binding owner to check access to the requested binding version."
+	case "SCHEDULING_BLOCKED":
+		return "Ask the platform operator to check why the workload cannot be scheduled."
+	case "PROBE_FAILED":
+		return "Review the component's probe configuration and application health."
+	case "INSUFFICIENT_READY_INSTANCES":
+		return "Check why the expected workload instances are not ready."
+	case "MIXED_TRAFFIC", "ROUTE_UNVERIFIED", "ROUTE_RETIREMENT_PENDING":
+		return "Check which revisions the route is serving with the platform operator."
+	case "APPLIED_CONFIG_MISMATCH":
+		return "Review the saved spec and ask the platform operator to check the applied configuration."
+	case "JOB_FAILED":
+		return "Investigate the job failure before starting a new run."
+	case "JOB_OUTCOME_UNKNOWN":
+		return "Confirm the outcome in the job ledger before starting a new run."
+	case "WORKLOAD_RETIREMENT_PENDING":
+		return "Wait for previous workload instances to be retired."
+	case "UNVERIFIED_FENCE", "CONTROLLER_FAILURE", "CAUSE_UNKNOWN":
+		return "Contact the platform operator with the environment ID and revision."
+	default:
+		return ""
+	}
+}
+
 func describeEndpointSafe(raw string) bool {
 	if len(raw) > 512 || !strings.HasPrefix(raw, "https://") || strings.ContainsAny(raw, "?#\\") ||
 		strings.IndexFunc(raw, func(r rune) bool { return r < '!' || r > '~' }) >= 0 {
@@ -206,7 +267,7 @@ func (description environmentDescription) nextActionHint() string {
 	}
 }
 
-func (description environmentDescription) write(out io.Writer, format string) error {
+func (description environmentDescription) write(out io.Writer, format, profile string) error {
 	if format == "json" {
 		return json.NewEncoder(out).Encode(description)
 	}
@@ -228,11 +289,28 @@ func (description environmentDescription) write(out io.Writer, format string) er
 		}
 	}
 	fmt.Fprintf(tw, "Next action:\t%s\n", description.NextAction)
-	if description.Hint != "" {
+	if description.Hint != "" && description.NextAction != "wait" {
 		fmt.Fprintln(tw, description.Hint)
+	}
+	if description.Revision > 0 && description.Result != "ready" {
+		action, watch := "Inspect", ""
+		if description.NextAction == "wait" && len(description.diagnostics) == 0 {
+			action, watch = "Watch", " --watch"
+		}
+		fmt.Fprintf(tw, "%s this revision with iori status --env %s --revision %d --profile %s%s\n", action, env.ID, description.Revision, profile, watch)
 	}
 	if err := tw.Flush(); err != nil {
 		return err
+	}
+	if len(description.diagnostics) != 0 {
+		fmt.Fprintln(&buffer, "\nLast reported diagnostics")
+		for _, diagnostic := range description.diagnostics {
+			fmt.Fprint(&buffer, diagnostic.code)
+			if diagnostic.component != "" {
+				fmt.Fprintf(&buffer, " (%s)", diagnostic.component)
+			}
+			fmt.Fprintf(&buffer, "  %s\n", diagnostic.guidance)
+		}
 	}
 	if len(description.Components) != 0 {
 		fmt.Fprint(&buffer, "\nLast observed components")

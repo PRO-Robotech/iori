@@ -19,9 +19,10 @@ import (
 )
 
 const (
-	projectCreatePath     = "/iam/v1/projects"
-	projectCreateMetadata = "type.googleapis.com/kaname.cloud.iam.v1.CreateProjectMetadata"
-	projectCreateResponse = "type.googleapis.com/kaname.cloud.iam.v1.Project"
+	projectCreatePath              = "/iam/v1/projects"
+	projectCreateMetadata          = "type.googleapis.com/kaname.cloud.iam.v1.CreateProjectMetadata"
+	projectCreateResponse          = "type.googleapis.com/kaname.cloud.iam.v1.Project"
+	projectCreateDescriptionPrefix = "Create project "
 )
 
 var (
@@ -92,15 +93,31 @@ func (c *ChildRegistrationClient) PollKanameProjectCreate(ctx context.Context, s
 		(ticket.Status != "" && ticket.Status != KanameProjectCreatePending) {
 		return KanameProjectCreateTicket{}, inputError("invalid Kaname project create ticket or user")
 	}
-	var op operation.Operation
-	if err := c.projectRequest(ctx, http.MethodGet, nativeKanameOperationsPath+ticket.OperationID, nil, nil, subject, projectOperationLimit, &op); err != nil {
-		return ticket, err
-	}
-	verified, err := verifyKanameProjectCreate(&op, subject, ticket)
+	verified, err := c.readKanameProjectCreate(ctx, subject, ticket)
 	if err != nil && verified.Status != KanameProjectCreateFailed {
 		return ticket, err
 	}
 	return verified, err
+}
+
+// GetKanameProjectCreate reads a single project creation operation owned by the verified user.
+func (c *ChildRegistrationClient) GetKanameProjectCreate(ctx context.Context, subject, operationID string) (KanameProjectCreateTicket, error) {
+	if !validProjectCreateSubject(subject) || !ids.IsValid(operationID, "iop") {
+		return KanameProjectCreateTicket{}, inputError("invalid Kaname project create operation ID or user")
+	}
+	ticket, err := c.readKanameProjectCreate(ctx, subject, KanameProjectCreateTicket{OperationID: operationID})
+	if err != nil && ticket.Status != KanameProjectCreateFailed {
+		return KanameProjectCreateTicket{}, err
+	}
+	return ticket, err
+}
+
+func (c *ChildRegistrationClient) readKanameProjectCreate(ctx context.Context, subject string, expected KanameProjectCreateTicket) (KanameProjectCreateTicket, error) {
+	var op operation.Operation
+	if err := c.projectRequest(ctx, http.MethodGet, nativeKanameOperationsPath+expected.OperationID, nil, nil, subject, projectOperationLimit, &op); err != nil {
+		return KanameProjectCreateTicket{}, err
+	}
+	return verifyKanameProjectCreate(&op, subject, expected)
 }
 
 func validProjectCreateSubject(subject string) bool {
@@ -118,19 +135,22 @@ func uncertainKanameProjectCreate(err error) error {
 func verifyKanameProjectCreate(op *operation.Operation, subject string, expected KanameProjectCreateTicket) (KanameProjectCreateTicket, error) {
 	invalid := protocolError("Kaname project create operation did not match the request")
 	var metadata iamv1.CreateProjectMetadata
-	// The pinned Kaname operation stores the project name in its description.
+	// The pinned Kaname operation stores the project name in its description
+	// and the owning account and reserved project ID in typed metadata.
+	name, create := strings.CutPrefix(op.GetDescription(), projectCreateDescriptionPrefix)
 	if !ids.IsValid(op.GetId(), "iop") || op.GetPrincipalType() != "user" ||
 		"user:"+op.GetPrincipalId() != subject || op.GetCreatedBy() != op.GetPrincipalId() ||
-		op.GetDescription() != "Create project "+expected.Name ||
-		op.GetMetadata().GetTypeUrl() != projectCreateMetadata || op.GetMetadata().UnmarshalTo(&metadata) != nil ||
-		metadata.GetAccountId() != expected.AccountID || !ids.IsValid(metadata.GetProjectId(), "prj") {
+		!create || op.GetMetadata().GetTypeUrl() != projectCreateMetadata || op.GetMetadata().UnmarshalTo(&metadata) != nil ||
+		!ValidKanameProjectCreate(metadata.GetAccountId(), name) || !ids.IsValid(metadata.GetProjectId(), "prj") {
 		return KanameProjectCreateTicket{}, invalid
 	}
-	if expected.OperationID != "" && (op.GetId() != expected.OperationID || metadata.GetProjectId() != expected.ProjectID) {
+	if (expected.OperationID != "" && op.GetId() != expected.OperationID) ||
+		(expected.ProjectID != "" && metadata.GetProjectId() != expected.ProjectID) ||
+		(expected.AccountID != "" && (metadata.GetAccountId() != expected.AccountID || name != expected.Name)) {
 		return KanameProjectCreateTicket{}, invalid
 	}
 	ticket := KanameProjectCreateTicket{
-		AccountID: expected.AccountID, Name: expected.Name, OperationID: op.GetId(),
+		AccountID: metadata.GetAccountId(), Name: name, OperationID: op.GetId(),
 		ProjectID: metadata.GetProjectId(), Status: KanameProjectCreatePending,
 	}
 	if op.GetDone() != (op.GetResult() != nil) {

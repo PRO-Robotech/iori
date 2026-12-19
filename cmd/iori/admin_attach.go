@@ -33,7 +33,9 @@ func runAdminAttach(ctx context.Context, args []string, stdin io.Reader, stdout,
 	flags.SetOutput(io.Discard)
 	port := flags.String("port", strconv.Itoa(adminTunnelPort), "local port of the Kubernetes port-forward")
 	err := flags.Parse(args)
-	if errors.Is(err, flag.ErrHelp) {
+	if errors.Is(err, flag.ErrHelp) || err == nil && flags.NArg() == 2 &&
+		(flags.Arg(0) == "console" || flags.Arg(0) == "register") &&
+		(flags.Arg(1) == "--help" || flags.Arg(1) == "-h") {
 		fmt.Fprintln(stdout, adminAttachUsage)
 		return 0
 	}
@@ -52,6 +54,7 @@ func runAdminAttach(ctx context.Context, args []string, stdin io.Reader, stdout,
 	}
 	var inputDone <-chan struct{}
 	if restore != nil {
+		command.interactive = command.email == "" && !command.testMailbox
 		defer func() {
 			cancel()
 			if inputDone != nil {
@@ -100,6 +103,10 @@ func runAdminAttach(ctx context.Context, args []string, stdin io.Reader, stdout,
 	exit, err = readAdminTunnelOutput(conn, stdout)
 	if err == nil {
 		return exit
+	}
+	if command.email == "" && !command.testMailbox {
+		fmt.Fprintln(stderr, "The console session ended. Its files and sign-in are not available in a new session. Check the original operation before repeating a write.")
+		fmt.Fprintln(stderr, "After signing in again, use project status --operation IOP_ID for a project or operation get --id IOR_ID for an Iori operation. Without a project operation ID, check get projects --account ACCOUNT_ID.")
 	}
 	if ctx.Err() != nil {
 		return ioriclient.ExitCode(ctx.Err())

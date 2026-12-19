@@ -60,13 +60,26 @@ func showHelp(args []string, inside bool, stdout, stderr io.Writer) int {
 	case "deploy":
 		fmt.Fprintln(stdout, "Validate the spec before deployment. Save an intent file to resume the same request after an interruption.")
 	case "project", "project create":
-		fmt.Fprintln(stdout, "Select an account with get accounts. Repeat the same command and intent file to check an accepted operation without submitting it again.")
+		fmt.Fprintln(stdout, "Select an account with get accounts. Reuse the original intent file to check an accepted operation without submitting it again.")
+		if inside {
+			fmt.Fprintln(stdout, "Keep this console open. Save the Kaname operation ID. After reconnecting, sign in again and use project status --operation IOP_ID. A new console cannot reuse the previous session's files.")
+			fmt.Fprintln(stdout, "After creation, use help app create for the project and reservation grants.")
+		}
+	case "project status":
+		fmt.Fprintln(stdout, "Check your original Kaname project creation with a single read. Pending and succeeded return 0. A failed operation prints the receipt and returns its error code.")
 	case "describe":
 		fmt.Fprintln(stdout, "Show registration, the saved revision, its exact status and next action. Use env/ENV_ID or env ENV_ID.")
 	case "status":
 		fmt.Fprintln(stdout, "Use --watch to wait for a revision. Use --revision N to follow an exact revision.")
 	case "app create", "env create":
 		fmt.Fprintln(stdout, "A configured registration profile continues registration after reservation. Use --reserve-only to stop after reservation.")
+		if inside {
+			showReservationHelp(stdout, prefix)
+		}
+	case "resume":
+		if inside {
+			fmt.Fprintln(stdout, "For a reservation, use the original intent file in the same console session and sign in with the original user and OAuth clients. Reattaching starts a new session with a fresh workspace.")
+		}
 	}
 	return 0
 }

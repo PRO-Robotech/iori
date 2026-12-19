@@ -1,0 +1,150 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package main
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"net/http"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/PRO-Robotech/corelib/ids"
+	"google.golang.org/grpc/codes"
+
+	"github.com/PRO-Robotech/iori/internal/cliintent"
+	"github.com/PRO-Robotech/iori/internal/ioriclient"
+)
+
+func TestInteractiveReservationGuidanceUsesOriginalIntentAndReceipt(t *testing.T) {
+	for _, kind := range []string{"app", "env"} {
+		t.Run(kind, func(t *testing.T) {
+			dir := protectedFixtureDir(t)
+			ctx := context.WithValue(t.Context(), adminTunnelWorkspaceKey{}, dir)
+			interactive := context.WithValue(ctx, reservationGuidanceKey{}, true)
+			projectID, reservationID := ids.NewID("prj"), ids.NewID("ior")
+			path := filepath.Join(dir, "original.intent.json")
+			args := []string{kind, "create", "--intent-file", path}
+			endpoint := "/iori/v1/applications"
+			grant := fmt.Sprintf("project grant --project %s --confirm %s --reservation %s", projectID, projectID, reservationID)
+			if kind == "app" {
+				args = append(args, "--project", projectID, "--reserve-only")
+			} else {
+				args = append(args, "--app", reservationApp)
+				endpoint = "/iori/v1/environments"
+				grant += " --app " + reservationApp
+			}
+			var posts, reads atomic.Int32
+			var wrongActor atomic.Bool
+			fixture := configureVaultWriteCLI(t, dir, func(w http.ResponseWriter, r *http.Request) {
+				switch r.Method + " " + r.URL.Path {
+				case "POST " + endpoint:
+					posts.Add(1)
+				case "GET /operations/" + reservationID:
+					reads.Add(1)
+				default:
+					t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				actor := "fixture-user"
+				if wrongActor.Load() {
+					actor = "wrong-user"
+				}
+				fmt.Fprint(w, reservationOperation(kind, reservationID, projectID, reservationApp, actor))
+			})
+			session, _, err := profileClient(ctx, "fixture", boundWithRegistration)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer session.client.CloseIdleConnections()
+			session.nativeRegistration = &nativeRegistrationDriver{
+				pin: cliintent.NativeRegistrationPin{Origin: "https://kaname.invalid", ClientID: "registration-fixture"},
+				registerChild: func(context.Context, ioriclient.NativeRegistrationWrite, string) (time.Time, ioriclient.ResponseMeta, error) {
+					return time.Time{}, ioriclient.ResponseMeta{HTTPStatus: http.StatusForbidden},
+						&ioriclient.APIError{HTTPStatus: http.StatusForbidden, Code: codes.PermissionDenied}
+				},
+			}
+			cmd, err := parseCommand(args)
+			if err != nil {
+				t.Fatal(err)
+			}
+			assertGuidance := func(output string) {
+				t.Helper()
+				for _, line := range []string{grant + "\n", "resume --intent-file original.intent.json\n", "original user", "Reattaching starts a new session"} {
+					if !strings.Contains(output, line) {
+						t.Errorf("missing %q in stderr %q", line, output)
+					}
+				}
+				for _, private := range []string{fixture.token, "registration-fixture", "fixture-user"} {
+					if strings.Contains(output, private) {
+						t.Error("reservation guidance disclosed credential material or identity values")
+					}
+				}
+			}
+			var diagnostic bytes.Buffer
+			result, err := reserve(interactive, session, cmd, &diagnostic)
+			if kind == "app" && (err != nil || result.operation.GetId() != reservationID) ||
+				kind == "env" && (mutationExitCode(err) != 4 || result.operation != nil) {
+				t.Fatalf("unexpected create result %v, stderr %q", err, &diagnostic)
+			}
+			assertGuidance(diagnostic.String())
+			diagnostic.Reset()
+			result, err = resume(interactive, session, path, false, &diagnostic)
+			if mutationExitCode(err) != 4 || result.operation != nil || posts.Load() != 1 || reads.Load() != 1 {
+				t.Fatalf("unexpected resume result %v after %d POSTs and %d GETs", err, posts.Load(), reads.Load())
+			}
+			assertGuidance(diagnostic.String())
+
+			diagnostic.Reset()
+			_, err = resume(ctx, session, path, false, &diagnostic)
+			stage := map[string]string{"app": "application", "env": "environment"}[kind]
+			if mutationExitCode(err) != 4 || diagnostic.String() != "Iori registration stage="+stage+" phase=register-response http=403 retry=false\n" {
+				t.Fatalf("unexpected machine diagnostics %q, error %v", &diagnostic, err)
+			}
+
+			diagnostic.Reset()
+			wrongActor.Store(true)
+			cmd.intentFile = filepath.Join(dir, "different.intent.json")
+			result, err = reserve(interactive, session, cmd, &diagnostic)
+			if mutationExitCode(err) != 10 || result.operation != nil || strings.Contains(diagnostic.String(), grant) ||
+				strings.Contains(diagnostic.String(), "Iori accepted the reservation") {
+				t.Fatalf("displayed continuation for an unverified reservation, error %v, stderr %q", err, &diagnostic)
+			}
+		})
+	}
+}
+
+func TestAdminHelpExplainsReservationContinuation(t *testing.T) {
+	for _, topic := range []struct {
+		name, receipt, grantSuffix string
+	}{
+		{"app", "application", ""},
+		{"env", "environment", " --app APP_ID"},
+	} {
+		t.Run(topic.name, func(t *testing.T) {
+			args := []string{topic.name, "create"}
+			var out, stderr bytes.Buffer
+			if code := showHelp(args, true, &out, &stderr); code != 0 || stderr.Len() != 0 {
+				t.Fatalf("admin help exit %d, stderr %q", code, &stderr)
+			}
+			for _, hint := range []string{
+				"project grant --project PROJECT_ID --confirm PROJECT_ID --reservation RESERVATION_OPERATION_ID" + topic.grantSuffix + "\n",
+				".operation.response." + topic.receipt, "resume --intent-file NAME in this same console session",
+			} {
+				if !strings.Contains(out.String(), hint) {
+					t.Errorf("missing %q in %q", hint, &out)
+				}
+			}
+			out.Reset()
+			if code := showHelp(args, false, &out, &stderr); code != 0 || strings.Contains(out.String(), "project grant") {
+				t.Fatalf("ordinary help exit %d, stdout %q", code, &out)
+			}
+		})
+	}
+}

@@ -22,6 +22,7 @@ import (
 const adminProjectUsage = `Usage in iori admin console:
   project list
   project create --account ACCOUNT_ID --name NAME [--intent-file PATH] [-o table|name|json]
+  project status --operation IOP_ID [-o table|json]
   project grant --project PROJECT_ID --confirm PROJECT_ID [--reservation APP_OPERATION_ID]
   project grant --project PROJECT_ID --confirm PROJECT_ID --reservation ENV_OPERATION_ID --app APP_ID`
 

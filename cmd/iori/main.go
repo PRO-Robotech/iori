@@ -38,6 +38,7 @@ const usage = `Usage:
   iori get databases|secrets|configs --env ENV_ID [-o table|wide|name|json]
   iori get secret SECRET_ID | iori get config CONFIG_ID [-o table|wide|name|json]
   iori project create --account ACCOUNT_ID --name NAME [--intent-file PATH] [-o table|name|json]
+  iori project status --operation OPERATION_ID [--profile NAME] [-o table|json]
   iori app list --project ID [--page-size N] [--page-token TOKEN] [--output json]
   iori env list --app ID [--page-size N] [--page-token TOKEN] [--output json]
   iori app create --project ID [--name NAME] [--env-name NAME] [--intent-file PATH] [--reserve-only]
@@ -145,6 +146,8 @@ func runParsedCommand(ctx context.Context, cmd command, stdout, stderr io.Writer
 	switch cmd.name {
 	case "project create":
 		return runProjectCreate(ctx, cmd, stdout, stderr)
+	case "project status":
+		return runProjectStatus(ctx, cmd, stdout, stderr)
 	case "account list", "project list":
 		return runGetKanameCatalog(ctx, cmd, stdout, stderr)
 	case "env describe":
@@ -302,13 +305,16 @@ func parseCommand(args []string) (command, error) {
 	flags.SetOutput(io.Discard)
 	flags.StringVar(&cmd.profile, "profile", profile, "Iori profile")
 	defaultOutput := "json"
-	if cmd.name == "auth status" || cmd.name == "project create" {
+	if cmd.name == "auth status" || cmd.name == "project create" || cmd.name == "project status" {
 		defaultOutput = "table"
 	}
 	flags.StringVar(&cmd.output, "output", defaultOutput, "output format")
 	flags.StringVar(&cmd.output, "o", defaultOutput, "output format")
-	if cmd.name == "project create" {
+	switch cmd.name {
+	case "project create":
 		return parseProjectCreate(&cmd, flags, args)
+	case "project status":
+		return parseProjectStatus(&cmd, flags, args)
 	}
 	if cmd.name == "auth status" {
 		if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {

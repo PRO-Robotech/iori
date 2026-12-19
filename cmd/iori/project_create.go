@@ -88,6 +88,9 @@ func runProjectCreate(ctx context.Context, cmd command, stdout, stderr io.Writer
 		fmt.Fprintln(stderr, err)
 		return 2
 	}
+	if workspace := adminTunnelWorkspace(ctx); workspace != "" && cmd.intentFile == "" {
+		path = attachedProjectIntent(workspace, path)
+	}
 	if _, err := fmt.Fprintln(stderr, "Iori project creation intent", catalogCell(path)); err != nil {
 		return 1
 	}
@@ -129,6 +132,16 @@ func runProjectCreate(ctx context.Context, cmd command, stdout, stderr io.Writer
 	}
 	if fresh {
 		ticket, err = catalog.kaname.StartKanameProjectCreate(ctx, subject, binding.AccountID, binding.ProjectName)
+	}
+	if ticket.OperationID != "" {
+		statusCommand := "iori project status --operation " + ticket.OperationID
+		envProfile := os.Getenv("IORI_PROFILE")
+		if cmd.profile != "default" || (envProfile != "" && envProfile != cmd.profile) {
+			statusCommand += " --profile " + cmd.profile
+		}
+		fmt.Fprintln(stderr, "Check the accepted Kaname operation with", statusCommand)
+	}
+	if fresh {
 		if ticket.OperationID != "" {
 			if saveErr := journal.SaveTicket(ticket.OperationID, ticket.ProjectID); saveErr != nil {
 				fmt.Fprintf(stderr, "Cannot save Kaname operation %s for project %s. Preserve these IDs. Do not submit another create request.\n", ticket.OperationID, ticket.ProjectID)
@@ -168,23 +181,16 @@ func runProjectCreate(ctx context.Context, cmd command, stdout, stderr io.Writer
 			fmt.Fprintf(stderr, "Kaname operation %s failed.\n", ticket.OperationID)
 			reportProjectRejection(stderr, binding.AccountID, ioriclient.ExitCode(err))
 		} else {
-			fmt.Fprintf(stderr, "Kaname operation %s is not confirmed. Repeat this command with the same intent file to check it.\n", ticket.OperationID)
+			fmt.Fprintf(stderr, "Kaname operation %s is not confirmed as complete. Use the status command above to check it.\n", ticket.OperationID)
 		}
 		return ioriclient.ExitCode(err)
 	}
 	if ticket.Status != ioriclient.KanameProjectCreateSucceeded || ticket.Result == nil {
-		fmt.Fprintln(stderr, "Missing Kaname project creation receipt. Repeat this command with the same intent file.")
+		fmt.Fprintln(stderr, "Missing Kaname project creation receipt. Use the status command above to check it.")
 		return 10
 	}
-	if cmd.output == "json" {
-		err = json.NewEncoder(stdout).Encode(ticket)
-	} else {
-		table := resourceTable{kind: "project", header: []string{"NAME", "ID", "ACCOUNT ID", "STATUS", "OPERATION ID"}}
-		table.add(ticket.Name, ticket.ProjectID, ticket.AccountID, string(ticket.Status), ticket.OperationID)
-		err = table.write(stdout, cmd.output)
-	}
-	if err != nil {
-		fmt.Fprintln(stderr, "Cannot write the project receipt. Repeat this command with the same intent file.")
+	if err := writeProjectCreateReceipt(stdout, cmd.output, ticket); err != nil {
+		fmt.Fprintln(stderr, "Cannot write the project receipt. Use the status command above to check it.")
 		return 1
 	}
 	return 0

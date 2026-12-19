@@ -54,6 +54,9 @@ func TestProjectCreateScopeAndHelp(t *testing.T) {
 // identity and independent registration session used for catalog reads.
 func testProjectCreationCLI(t *testing.T, profile, dir string, hook *atomic.Pointer[http.HandlerFunc], lostMembership *atomic.Bool) {
 	t.Helper()
+	t.Run("status-without-an-intent", func(t *testing.T) {
+		testProjectStatusCLI(t, profile, hook, lostMembership)
+	})
 	for _, scenario := range []string{"success", "resume", "unknown", "denied", "duplicate", "default-file", "missing-account"} {
 		t.Run(scenario, func(t *testing.T) {
 			file := filepath.Join(dir, "create-"+scenario+".json")
@@ -69,6 +72,7 @@ func testProjectCreationCLI(t *testing.T, profile, dir string, hook *atomic.Poin
 				adminProjectOperation, adminProjectUserID, adminProjectUserID, adminProjectAccount, adminProjectFixtureID)
 			result := base + fmt.Sprintf(`,"done":true,"response":{"@type":"type.googleapis.com/kaname.cloud.iam.v1.Project","id":%q,"name":"site","accountId":%q}}`, adminProjectFixtureID, adminProjectAccount)
 			var submitted, polled atomic.Int32
+			var hintSeen atomic.Bool
 			var handler http.HandlerFunc = func(w http.ResponseWriter, r *http.Request) {
 				if r.Method == "POST" && r.URL.RequestURI() == "/iam/v1/projects" {
 					if submitted.Add(1) != 1 {
@@ -91,6 +95,9 @@ func testProjectCreationCLI(t *testing.T, profile, dir string, hook *atomic.Poin
 					return
 				}
 				if r.Method == "GET" && r.URL.RequestURI() == "/operations/"+adminProjectOperation {
+					if !hintSeen.Load() {
+						t.Error("project creation began polling before printing the operation status command")
+					}
 					attempt := polled.Add(1)
 					if scenario == "resume" && attempt == 1 {
 						w.WriteHeader(503)
@@ -109,14 +116,16 @@ func testProjectCreationCLI(t *testing.T, profile, dir string, hook *atomic.Poin
 			defer lostMembership.Store(false)
 			for pass := 0; pass < 2; pass++ {
 				lostMembership.Store(pass == 1 && scenario == "resume")
-				var out, diag bytes.Buffer
+				hintSeen.Store(false)
+				var out bytes.Buffer
+				diag := projectStatusHintRecorder{hint: "iori project status --operation " + adminProjectOperation + " --profile " + profile, seen: &hintSeen}
 				code := run(t.Context(), args, &out, &diag)
 				if strings.Contains(out.String()+diag.String(), "private-response") || strings.Contains(out.String(), "sensitive") {
 					t.Fatal("exposed non-catalog data")
 				}
 				switch {
 				case scenario == "unknown":
-					if code != 10 || out.Len() != 0 || !strings.Contains(diag.String(), "unknown") {
+					if code != 10 || out.Len() != 0 || !strings.Contains(diag.String(), "unknown") || strings.Contains(diag.String(), "iori project status") {
 						t.Fatal("lost reply was treated as success or as rejection")
 					}
 				case scenario == "denied":

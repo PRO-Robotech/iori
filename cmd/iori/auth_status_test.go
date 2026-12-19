@@ -119,6 +119,73 @@ func TestAuthStatusWithoutBrowserLogin(t *testing.T) {
 	}
 }
 
+func TestAuthStatusBrowserLoginHints(t *testing.T) {
+	fixture := configureAuthStatus(t)
+	primaryPath, err := credentialPath(authStatusFixtureProfile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixture.save(t, primaryPath, fixture.profile, "same-user", "same-account", "2", fixture.profile.Audience, fixture.expires)
+	registration, err := fixture.profile.registrationLoginProfile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	registrationPath, err := registrationCredentialPath(authStatusFixtureProfile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vault, err := fixture.profile.vaultLoginProfile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	vaultPath, err := vaultCredentialPath(authStatusFixtureProfile)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	checkHints := func(registrationState, vaultState string) {
+		t.Helper()
+		output, diagnostics, exit := executeAuthStatus(t, "table")
+		if exit != 0 || !strings.Contains(output, registrationState) || !strings.Contains(output, vaultState) ||
+			strings.Count(diagnostics, "same Kaname user and active account") != 2 ||
+			!strings.Contains(diagnostics, "iori auth login --registration --acr 2 --profile "+authStatusFixtureProfile) ||
+			!strings.Contains(diagnostics, "iori auth login --vault --acr 2 --profile "+authStatusFixtureProfile) ||
+			strings.Contains(output+diagnostics, "another-user") || strings.Contains(output+diagnostics, "another-account") {
+			t.Fatalf("unexpected browser login guidance with code %d\n%s\n%s", exit, output, diagnostics)
+		}
+		output, diagnostics, exit = executeAuthStatus(t, "json")
+		result := decodeAuthStatus(t, output)
+		if exit != 0 || diagnostics != "" || result.Hint != "" || result.Registration.State != registrationState || result.Vault.State != vaultState {
+			t.Fatalf("unexpected JSON status with code %d\n%s\n%s", exit, output, diagnostics)
+		}
+	}
+	checkHints("not-signed-in", "not-signed-in")
+	fixture.save(t, registrationPath, registration, "another-user", "same-account", "2", registration.Audience, fixture.expires)
+	fixture.save(t, vaultPath, vault, "same-user", "another-account", "2", vault.Audience, fixture.expires)
+	checkHints("subject-mismatch", "account-mismatch")
+
+	fixture.profile.Registration = nil
+	path, err := profilePath(authStatusFixtureProfile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(fixture.profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFixture(t, path, raw)
+	output, diagnostics, exit := executeAuthStatus(t, "table")
+	if exit != 0 || !strings.Contains(output, "not-configured") || strings.Contains(diagnostics, "--registration") || !strings.Contains(diagnostics, "--vault") {
+		t.Fatalf("unexpected guidance with registration unconfigured, code %d\n%s\n%s", exit, output, diagnostics)
+	}
+
+	t.Setenv(vaultAudienceEnv, vault.Audience)
+	output, diagnostics, exit = executeAuthStatus(t, "table")
+	if exit != 0 || !strings.Contains(output, "invalid-configuration") || diagnostics != "" {
+		t.Fatalf("unexpected guidance in Vault file mode, code %d\n%s\n%s", exit, output, diagnostics)
+	}
+}
+
 func TestAuthStatusFileCredentials(t *testing.T) {
 	fixture := configureAuthStatus(t)
 	primaryPath, err := credentialPath(authStatusFixtureProfile)
