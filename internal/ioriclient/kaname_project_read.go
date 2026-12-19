@@ -23,8 +23,7 @@ const (
 	projectGrantListReplyLimit     = 2 << 20
 )
 
-// ProjectGrantAccounts identifies the only non-human recipients used by
-// project grant. Kaname may also grant iam.project.view to unrelated accounts.
+// ProjectGrantAccounts identifies the installed recipients of service grants.
 type ProjectGrantAccounts struct {
 	ReaderID     string `json:"readerId"`
 	ControllerID string `json:"controllerId"`
@@ -38,6 +37,9 @@ func (a ProjectGrantAccounts) Valid() bool {
 func (a ProjectGrantAccounts) Allows(g KanameProjectGrantDetails) bool {
 	switch g.RoleID {
 	case ProjectGrantViewerRole:
+		if g.SubjectType == "user" {
+			return g.matchesProject(g.ProjectID)
+		}
 		return a.Valid() && g.SubjectType == "service_account" && (g.SubjectID == a.ReaderID || g.SubjectID == a.ControllerID)
 	case ProjectGrantControllerRole:
 		return a.Valid() && g.SubjectType == "service_account" && g.SubjectID == a.ControllerID
@@ -136,8 +138,12 @@ func ProjectGrantDetails(binding *iamv1.AccessBinding, projectID, bindingID stri
 	var subjectType string
 	switch subject.GetType() {
 	case iamv1.SubjectType_SUBJECT_TYPE_USER:
-		// project grant issues the human roles to the same user that creates the binding.
-		if subject.GetId() != binding.GetGrantedByUserId() {
+		grantedBy := binding.GetGrantedByUserId()
+		if binding.GetRoleId() == ProjectGrantViewerRole {
+			if !ids.IsValid(grantedBy, "usr") || subject.GetId() == grantedBy || len(binding.GetAccessLabels()) != 0 {
+				return KanameProjectGrantDetails{}, invalid
+			}
+		} else if subject.GetId() != grantedBy {
 			return KanameProjectGrantDetails{}, invalid
 		}
 		subjectType = "user"
@@ -169,7 +175,8 @@ func ProjectGrantDetails(binding *iamv1.AccessBinding, projectID, bindingID stri
 }
 
 func (g KanameProjectGrantDetails) matchesProject(projectID string) bool {
-	if !ids.IsValid(g.BindingID, "acb") || g.ProjectID != projectID || g.TargetType != "resources" || len(g.Targets) == 0 || len(g.Targets) > 2 {
+	if !ids.IsValid(g.BindingID, "acb") || !ids.IsValid(projectID, "prj") || g.ProjectID != projectID ||
+		g.TargetType != "resources" || len(g.Targets) == 0 || len(g.Targets) > 2 {
 		return false
 	}
 	switch g.Status {
@@ -203,7 +210,7 @@ func (g KanameProjectGrantDetails) matchesProject(projectID string) bool {
 	}
 	switch g.RoleID {
 	case ProjectGrantViewerRole:
-		return serviceAccount && project == 1 && len(g.Targets) == 1
+		return (serviceAccount || user) && project == 1 && len(g.Targets) == 1
 	case ProjectGrantControllerRole:
 		return serviceAccount && env == 1 && len(g.Targets) == 1
 	case ProjectGrantOperatorRole:

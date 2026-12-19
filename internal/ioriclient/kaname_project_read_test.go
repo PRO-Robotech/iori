@@ -197,6 +197,34 @@ func TestProjectGrantDetailsAcceptsTheWriterRoleShapes(t *testing.T) {
 	}
 }
 
+func TestProjectGrantDetailsRequiresAOnePersonNavigationGrant(t *testing.T) {
+	accounts := ProjectGrantAccounts{}
+	binding := teamGrantTestBinding()
+	grant, err := ProjectGrantDetails(binding, projectCreateTestProject, grantReadTestBinding)
+	if err != nil || !accounts.Allows(grant) {
+		t.Fatalf("exact team project binding could not be read: %+v, %v", grant, err)
+	}
+	for _, tc := range []struct {
+		name  string
+		alter func(*iamv1.AccessBinding)
+	}{
+		{"self grant", func(b *iamv1.AccessBinding) { b.GrantedByUserId = teamGrantTestRecipient }},
+		{"noncanonical author", func(b *iamv1.AccessBinding) { b.GrantedByUserId = "unknown" }},
+		{"access labels", func(b *iamv1.AccessBinding) { b.AccessLabels = map[string]string{"owner": "other"} }},
+		{"additional target", func(b *iamv1.AccessBinding) {
+			b.Target.GetResources().Resources = append(b.Target.GetResources().Resources, &iamv1.ResourceRef{Type: "iori.environment", Id: grantReadTestEnv})
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := teamGrantTestBinding()
+			tc.alter(b)
+			if grant, err := ProjectGrantDetails(b, projectCreateTestProject, grantReadTestBinding); err == nil || accounts.Allows(grant) {
+				t.Fatalf("binding outside the team shape was displayed: %+v, %v", grant, err)
+			}
+		})
+	}
+}
+
 func TestProjectGrantDetailsRejectsOutOfScopeBindings(t *testing.T) {
 	user, service := iamv1.SubjectType_SUBJECT_TYPE_USER, iamv1.SubjectType_SUBJECT_TYPE_SERVICE_ACCOUNT
 	app := &iamv1.ResourceRef{Type: "iori.application", Id: grantReadTestApp}
