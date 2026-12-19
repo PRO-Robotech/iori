@@ -481,19 +481,23 @@ class ReleaseComponentsTest(unittest.TestCase):
         (self.bundle / name).write_bytes(data)
         self.metadata["siteAssets"][name]["sha256"] = hashlib.sha256(data).hexdigest()
 
+    def historical_provider_inventory(self, raw):
+        # v37 through v59 shipped the same seven vendor archives. Check
+        # the exact pre-trust-manager manifest independently of the bundle.
+        rows = raw.splitlines(keepends=True)
+        self.assertEqual(sum(row.startswith(b"trust-manager-v0.26.0.tgz\t") for row in rows), 1)
+        previous = b"".join(row for row in rows if not row.startswith(b"trust-manager-v0.26.0.tgz\t"))
+        self.assertEqual(hashlib.sha256(previous).hexdigest(),
+                         "02a4d3cf2d2f07699d02e286af26e715d06309a313358ca3f277728700175444")
+        return previous
+
     def downgrade_to_v59(self):
         self.assertEqual(self.metadata["version"], 60)
         for asset in HELM_INVENTORY["V60_HELM_ADDITIONS"] + tuple(HELM_INVENTORY["V60_PLATFORM_CHARTS"]):
             (self.bundle / asset).unlink()
             del self.metadata["siteAssets"][asset]
-        # Restore the actual v59 provider inventory alongside its seven
-        # archives. The trust-manager row and archive first ship together in v60.
         catalog = "deploy/kind-mvp/prerequisites/artifacts.tsv"
-        original = (self.bundle / catalog).read_bytes().splitlines(keepends=True)
-        previous = b"".join(row for row in original if not row.startswith(b"trust-manager-v0.26.0.tgz\t"))
-        self.assertEqual(hashlib.sha256(previous).hexdigest(),
-                         "02a4d3cf2d2f07699d02e286af26e715d06309a313358ca3f277728700175444")
-        self.replace_site_asset(catalog, previous)
+        self.replace_site_asset(catalog, self.historical_provider_inventory((self.bundle / catalog).read_bytes()))
         platform = self.bundle / HELM_INVENTORY["V60_PLATFORM"]
         self.assertFalse(any(item.is_file() for item in platform.rglob("*")))
         shutil.rmtree(platform)
@@ -1716,6 +1720,8 @@ class ReleaseComponentsTest(unittest.TestCase):
                     original = f"historical installation fixture {name}\n".encode()
                 else:
                     original = (SCRIPTS.parent / source_name).read_bytes()
+                    if name == "deploy/kind-mvp/prerequisites/artifacts.tsv":
+                        original = self.historical_provider_inventory(original)
                 artifact = self.bundle / name
                 self.assertEqual(artifact.read_bytes(), original)
                 self.assertEqual(artifact.stat().st_mode & 0o777, 0o755 if name in HELM_EXECUTABLES else 0o644)
