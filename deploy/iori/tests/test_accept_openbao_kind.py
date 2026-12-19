@@ -2978,11 +2978,19 @@ class TeamAccessTest(unittest.TestCase):
     project = "prj" + "4" * 17
     user = "usr" + "2" * 17
     binding = "acb" + "4" * 17
+    observer_binding = "acb" + "5" * 17
     operation = "iop" + "4" * 17
+    app = "iap-" + "5" * 17
+    env = "ien-" + "5" * 17
+    reservation = "ior" + "5" * 17
+    registration = "ior" + "6" * 17
+    stamp = "2026-01-01T00:00:00.120Z"
+    now = 1767225602
     name = "iori-accept-team-" + "5" * 16
     email = "iori-" + "a" * 32 + "@kaname-helm.test"
     hidden = acceptance.TEAM_PROJECT_HIDDEN + b"\n"
     denied = acceptance.TEAM_APP_DENIED + b"\n" + AdminStreamTest.request_id
+    target_hidden = acceptance.TARGET_NOT_FOUND + b"\n" + AdminStreamTest.request_id
     get_project = ("get", "project", project, "-o", "json")
     get_sibling = ("get", "project", sibling, "-o", "json")
     get_catalog = ("get", "projects", "--account", account, "-o", "json")
@@ -2992,6 +3000,12 @@ class TeamAccessTest(unittest.TestCase):
                     "--role", "iam.project.view", "--intent-file", "team-view.intent.json", "-o", "json")
     revoke_grant = ("grant", "revoke", binding, "--project", project, "--confirm", binding,
                     "--intent-file", "team-revoke.intent.json", "-o", "json")
+    get_observer = ("get", "grant/" + observer_binding, "--project", project, "-o", "json")
+    create_observer = ("grant", "create", "--account", account, "--project", project, "--user", user,
+                       "--role", "iori.observer", "--app", app, "--env", env, "--intent-file", "observe.json",
+                       "-o", "json")
+    revoke_observer = ("grant", "revoke", observer_binding, "--project", project, "--confirm", observer_binding,
+                       "--intent-file", "observe-revoke.json", "-o", "json")
 
     def setUp(self):
         self.runner = acceptance.Acceptance()
@@ -3007,8 +3021,37 @@ class TeamAccessTest(unittest.TestCase):
                        "subjectType": "user", "subjectId": self.user, "targetType": "resources",
                        "targets": [{"type": "iam.project", "id": self.project}], "status": "ACTIVE"}
         self.revoked = {**self.active, "status": "REVOKED"}
+        self.app_scope = {"accountId": self.account, "projectId": self.project, "applicationId": self.app}
+        self.env_scope = {**self.app_scope, "environmentId": self.env}
+        self.application = {"id": self.app, "accountId": self.account, "projectId": self.project,
+                            "name": "observer-smoke", "registration": "confirmed", "createdAt": self.stamp}
+        self.environment = {**self.application, "id": self.env, "name": "staging", "applicationId": self.app}
+        self.restricted = {"environment": self.environment, "specState": "restricted"}
+        self.description = {**self.restricted, "environment": {**self.environment, "createdAt": "2026-01-01T00:00:00.12Z"},
+                            "state": "spec_absent", "result": "wait", "nextAction": "wait",
+                            "hint": "No revision has been deployed. Ask the environment owner to deploy the application."}
+        self.targets = [{"type": "iori.application", "id": self.app}, {"type": "iori.environment", "id": self.env}]
+        self.observer = {**self.active, "bindingId": self.observer_binding, "roleId": "rol3fefd7d72cd8f3a8b",
+                         "targets": self.targets}
+        self.observer_revoked = {**self.observer, "status": "REVOKED"}
         self.member = {"accountId": self.account, "userId": self.user, "membershipId": "mbr-" + "6" * 17,
                        "state": "ACTIVE"}
+        target = "env/" + self.env
+        end = self.now - 2
+        start = end - 60
+        window = ("--start", str(start), "--end", str(end))
+        self.observer_commands = [(*args, "-o", "json") for args in (
+            ("get", target), ("describe", target), ("get", "app/" + self.app),
+            ("get", "envs", "--app", self.app, "--page-size", "2"), ("top", target, *window, "--step", "15s"),
+            ("logs", target, "--source", "ingress", *window, "--limit", "1"),
+        )]
+        self.observer_replies = [self.restricted, self.description, self.application, {"environments": [self.environment]},
+                                 {"environmentId": self.env, "series": [
+                                     {"metric": metric, "start": start, "end": end, "step": 15, "samples": []}
+                                     for metric in ("request-rate", "http-5xx-rate")]},
+                                 {"start": start, "end": end, "limit": 1, "events": []}]
+        top_denial = self.target_hidden + acceptance.TEAM_TOP_HIDDEN_HINT + b"\n"
+        self.observer_denials = [self.target_hidden] * 4 + [top_denial, self.target_hidden]
 
     @staticmethod
     def frame(data):
@@ -3031,11 +3074,23 @@ class TeamAccessTest(unittest.TestCase):
         return [entry.args for entry in console.command.call_args_list]
 
     def grant_reply(self, grant):
-        notice = (f"Kaname operation {self.operation}. Check iori get grant/{self.binding}"
+        notice = (f"Kaname operation {self.operation}. Check iori get grant/{grant['bindingId']}"
                   f" --project {self.project} --profile default\n").encode()
         return notice + self.frame({"operationId": self.operation, "grant": grant})
 
-    def setup_journey(self, *, invite=None, apps_denial=None, current_member=None):
+    def project_grant_reply(self, rows):
+        roles = {name: role for role, name in acceptance.PROJECT_GRANT_ROLES.items()}
+        notices, grants = [], []
+        for index, (role, subject, targets) in enumerate(rows, start=1):
+            binding, operation = "acb" + str(index) * 17, "iop" + str(index) * 17
+            grants.append({"bindingId": binding, "operationId": operation, "projectId": self.project,
+                           "roleId": roles[role], "subjectId": subject, "targets": targets})
+            notices.extend((f"Submitting grant step {role}/{subject} for Project {self.project}\n",
+                            f"Kaname project grant operation {operation}\n",
+                            f"Check {role} with get grant/{binding} --project {self.project}\n"))
+        return "".join(notices).encode() + self.frame({"grants": grants})
+
+    def setup_journey(self, *, invite=None, apps_denial=None, current_member=None, observer_env=None):
         created = {**self.shared, "accountName": ""}
         project_frame = (b"Iori project creation intent team-project.intent.json\n"
                          b"Check the accepted Kaname operation with iori project status --operation "
@@ -3047,28 +3102,64 @@ class TeamAccessTest(unittest.TestCase):
                              invite if invite is not None else self.receipt(self.member, accountId=self.account),
                              self.member if current_member is None else current_member)
         baseline = self.console(self.team, self.hidden, self.hidden, {"projects": []})
-        grant = self.console(self.grant_reply(self.active))
+        service_grants = self.project_grant_reply([
+            ("iam.project.view", subject, [{"type": "iam.project", "id": self.project}])
+            for subject in (acceptance.REGISTRATION_READER, acceptance.KIND_CONTROLLER)
+        ])
+        reservation = {"operation": {"id": self.reservation, "done": True, "response": {
+            "application": self.app_scope, "initialEnvironment": self.env_scope}}}
+        app_grants = self.project_grant_reply([
+            ("iori.operator", self.first.principal, self.targets),
+            ("iori.controller", acceptance.KIND_CONTROLLER, self.targets[1:]),
+            ("iori.image_user", self.first.principal, self.targets[:1]),
+            ("iori.image_publisher", self.first.principal, self.targets[:1]),
+        ])
+        registration = {"operation": {"id": self.registration, "done": True, "principalType": "user",
+                        "principalId": self.first.principal, "createdBy": self.first.principal, "response": {
+                            "address": self.env_scope, "@type": "type.googleapis.com/kacho.cloud.iori.v1.RegistrationReceipt",
+                            "result": "confirmed"}}}
+        status = {"address": self.env_scope, "revision": "0", "desiredRevision": "0", "state": "spec_absent",
+                  "result": "wait", "nextAction": "wait"}
+        grant = self.console(service_grants, reservation, app_grants, registration, registration, self.application,
+                             {"environment": self.environment, "specState": "absent"}, status, self.grant_reply(self.active))
         active = self.console(self.hidden, self.shared, self.hidden, {"projects": [self.shared]},
-                              apps_denial if apps_denial is not None else self.denied, self.shared)
+                              apps_denial if apps_denial is not None else self.denied, self.shared, *self.observer_denials)
+        give_observer = self.console(self.grant_reply(self.observer), acceptance.TEAM_GRANT_HIDDEN + b"\n",
+                                     {**self.observer, "targets": self.targets[::-1]})
+        use_observer = self.console(self.target_hidden, observer_env if observer_env is not None else self.restricted,
+                                    *self.observer_replies[1:], *[self.target_hidden] * 5)
+        stop_observer = self.console(self.observer, self.grant_reply(self.observer_revoked), self.observer,
+                                     self.observer_revoked)
+        after_observer = self.console(self.restricted, *self.observer_denials,
+                                      self.shared, self.hidden, {"projects": [self.shared]})
         revoke = self.console(self.active, self.grant_reply(self.revoked),
                               self.active, self.revoked)
         after = self.console(self.shared, self.hidden, self.hidden, {"projects": []}, self.team)
-        sessions = (setup, baseline, grant, active, revoke, after)
+        self.observer_sessions = (give_observer, use_observer, stop_observer, after_observer)
+        # A failed recipient check still enters the grant owner's cleanup session.
+        sessions = [setup, baseline, grant, active]
+        if apps_denial is None:
+            sessions.extend((give_observer, use_observer, stop_observer))
+            if observer_env is None:
+                sessions.append(after_observer)
+        sessions.extend((revoke, after))
         self.runner.open_console = Mock(side_effect=[nullcontext(console) for console in sessions])
-        return sessions
+        return setup, baseline, grant, active, revoke, after
 
     def run_journey(self):
         with patch.object(acceptance.secrets, "token_hex", return_value="5" * 16), \
-                patch.object(acceptance.time, "sleep"), redirect_stdout(io.StringIO()) as progress:
+                patch.object(acceptance.time, "sleep"), patch.object(acceptance.time, "time", return_value=self.now), \
+                redirect_stdout(io.StringIO()) as progress:
             self.runner.verify_team_access(self.attach, self.owner, self.recipient, self.first, self.second)
         self.assertNotIn(self.email, progress.getvalue())
 
     def test_exact_team_journey_and_private_address_input(self):
         setup, baseline, grant, active, revoke, after = self.setup_journey()
         self.run_journey()
+        give, use, stop, observer_after = self.observer_sessions
         self.assertEqual(self.runner.open_console.call_args_list, [
-            call(self.attach, browser, portals=acceptance.PORTALS[:2])
-            for browser in (self.owner, self.recipient, self.owner, self.recipient, self.owner, self.recipient)
+            call(self.attach, browser, **({"portals": acceptance.PORTALS[:2]} if index != 2 else {}))
+            for index, browser in enumerate((self.owner, self.recipient) * 5)
         ])
         self.assertEqual(self.commands(setup), [
             ("account", "create", "--name", self.name, "--intent-file", "team-account.intent.json", "-o", "json"),
@@ -3084,9 +3175,27 @@ class TeamAccessTest(unittest.TestCase):
         self.assertNotIn(self.email, repr(setup.command.call_args_list))
         self.assertEqual(self.commands(baseline), [("get", "account", self.account, "-o", "json"),
                                                    self.get_project, self.get_sibling, self.get_catalog])
-        self.assertEqual(self.commands(grant), [self.create_grant])
+        project_grant = ("project", "grant", "--project", self.project, "--confirm", self.project)
+        self.assertEqual(self.commands(grant), [
+            project_grant, ("app", "create", "--project", self.project, "--name", "observer-smoke", "--env-name",
+                            "staging", "--reserve-only", "--intent-file", "team-observer-app.intent.json"),
+            (*project_grant, "--reservation", self.reservation),
+            ("resume", "--intent-file", "team-observer-app.intent.json"),
+            ("operation", "get", "--id", self.registration), self.observer_commands[2], self.observer_commands[0],
+            ("status", "--env", self.env, "-o", "json"), self.create_grant,
+        ])
         self.assertEqual(self.commands(active), [self.get_project, self.get_project, self.get_sibling,
-                                                self.get_catalog, self.get_apps, self.get_project])
+                                                self.get_catalog, self.get_apps, self.get_project, *self.observer_commands])
+        self.assertEqual(self.commands(give), [self.create_observer, self.get_observer, self.get_observer])
+        self.assertEqual(self.commands(use), [self.observer_commands[0], *self.observer_commands,
+                                             ("put", "observer-probe.json"), ("spec", "history", "--env", self.env, "-o", "json"),
+                                             ("get", "secrets", "--env", self.env, "-o", "json"),
+                                             ("get", "configs", "--env", self.env, "-o", "json"),
+                                             ("get", "env/" + self.first.address["environmentId"], "-o", "json"),
+                                             ("spec", "validate", "--env", self.env, "--spec", "observer-probe.json", "-o", "json")])
+        self.assertEqual(self.commands(stop), [self.get_observer, self.revoke_observer, self.get_observer, self.get_observer])
+        self.assertEqual(self.commands(observer_after), [self.observer_commands[0], *self.observer_commands,
+                                                        self.get_project, self.get_sibling, self.get_catalog])
         self.assertEqual(self.commands(revoke), [self.get_grant, self.revoke_grant, self.get_grant, self.get_grant])
         self.assertEqual(self.commands(after), [self.get_project, self.get_project, self.get_sibling,
                                                self.get_catalog, ("get", "account", self.account, "-o", "json")])
@@ -3099,6 +3208,40 @@ class TeamAccessTest(unittest.TestCase):
         self.assertEqual(self.commands(revoke), [self.get_grant, self.revoke_grant, self.get_grant, self.get_grant])
         after.command.assert_not_called()
         self.assertEqual(self.runner.stage, "confirm the recipient's viewer grant cannot list applications")
+
+    def test_observer_cannot_receive_a_spec_or_environment_write_precondition(self):
+        for extra in ({"spec": {"private": True}}, {"writePrecondition": "private-token"},
+                      {"environment": {**self.environment, "writePrecondition": "private-token"}},
+                      {"specState": "absent"}):
+            with self.subTest(extra=list(extra)):
+                _, _, _, _, revoke, after = self.setup_journey(observer_env={**self.restricted, **extra})
+                _, _, stop, observer_after = self.observer_sessions
+                with self.assertRaisesRegex(acceptance.AcceptanceFailure, "unexpected state") as error:
+                    self.run_journey()
+                self.assertNotIn("private-token", str(error.exception))
+                self.assertEqual(self.commands(stop), [self.get_observer, self.revoke_observer,
+                                                      self.get_observer, self.get_observer])
+                self.assertEqual(self.commands(revoke), [self.get_grant, self.revoke_grant, self.get_grant, self.get_grant])
+                observer_after.command.assert_not_called()
+                after.command.assert_not_called()
+                self.assertEqual(self.runner.stage, "confirm observer access with get env/" + self.env)
+
+    def test_observer_grant_waits_for_the_same_pending_binding_and_rejects_any_other_scope(self):
+        pending = {**self.observer, "status": "PENDING"}
+        target = (self.create_observer[1:-2], self.project, self.user)
+        options = {"role": acceptance.TEAM_OBSERVER_ROLE, "targets": self.targets, "different_from": self.binding}
+        console = self.console(self.grant_reply(pending), acceptance.TEAM_GRANT_HIDDEN + b"\n", pending, self.observer)
+        with patch.object(acceptance.time, "sleep"):
+            self.assertEqual(self.runner.team_grant_change(console, *target, **options), self.observer)
+        self.assertEqual(self.commands(console), [self.create_observer, *[self.get_observer] * 3])
+        for wrong in ({"bindingId": self.binding}, {"roleId": self.active["roleId"]},
+                      {"subjectId": self.first.principal}, {"targets": self.targets[:1]},
+                      {"targets": [self.targets[0], {**self.targets[1], "id": self.first.address["environmentId"]}]}):
+            with self.subTest(wrong=list(wrong)):
+                console = self.console(self.grant_reply({**pending, **wrong}))
+                with self.assertRaises(acceptance.AcceptanceFailure):
+                    self.runner.team_grant_change(console, *target, **options)
+                self.assertEqual(self.commands(console), [self.create_observer])
 
     def test_invitation_must_confirm_existing_active_user_before_any_grant(self):
         for result in ({**self.member, "state": "PENDING"}, {**self.member, "userId": "usr" + "9" * 17},

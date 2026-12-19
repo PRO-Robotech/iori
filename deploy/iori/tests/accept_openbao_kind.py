@@ -113,6 +113,9 @@ PROJECT_STATUS_NOTICE = re.compile(rb"Check the accepted Kaname operation with i
 TEAM_PROJECT_NAME = "shared"
 TEAM_PROJECT_INTENT = "team-project.intent.json"
 TEAM_VIEWER_ROLE = "rol7ad445624b1d0e9a1"
+TEAM_OBSERVER_ROLE = "rol3fefd7d72cd8f3a8b"
+TEAM_APP_INTENT = "team-observer-app.intent.json"
+APP_REGISTRATION_INTENTS = ("first.intent.json", TEAM_APP_INTENT)
 TEAM_READ_BUDGET = 45
 TEAM_OPERATION_ID = r"iop[0-9a-hjkmnp-tv-z]{17}"
 TEAM_ACCOUNT_HIDDEN = b"Account not found in your catalog. Use iori get accounts."
@@ -120,6 +123,8 @@ TEAM_PROJECT_HIDDEN = b"Project not found in your catalog. Use iori get projects
 TEAM_APP_DENIED = b"Iori request failed (HTTP 403, FORBIDDEN_ACTION)"
 TEAM_GRANT_HIDDEN = b"Kaname denied the request"
 TEAM_MEMBER_MISSING = b"Kaname account membership was not found"
+TEAM_TOP_HIDDEN_HINT = (b"Check the environment with iori get env ENV_ID and confirm that HTTP metrics "
+                        b"are enabled on the installation.")
 TEAM_RECOVERABLE_READ = {b"context deadline exceeded", b"Iori request transport is unavailable"}
 TEAM_OPERATION_NOTICE = re.compile(
     rb"Check the original operation with iori (account|member) status --operation ("
@@ -521,10 +526,10 @@ def check_registration_failure(lines, intent):
     stage, action, phase, status, retry = notice.groups()
     message = f"registration {stage.decode()} {action.decode()} failed (HTTP {status.decode()}, {phase.decode()})"
     if stage == b"workload":
-        permitted = intent == "first.intent.json" and action == b"enroll"
+        permitted = intent in APP_REGISTRATION_INTENTS and action == b"enroll"
     else:
         permitted = action in {b"register", b"confirm"} and (
-            intent == "first.intent.json" or (intent == "second.intent.json" and stage == b"environment"))
+            intent in APP_REGISTRATION_INTENTS or (intent == "second.intent.json" and stage == b"environment"))
     temporary = ((status, phase) in {(b"0", b"transport"), (b"200", b"body")}
                  or status in {b"502", b"503", b"504"} and phase in {b"body", b"response"})
     expected = (lines[1] == b"Iori mutation outcome is unknown" or
@@ -688,6 +693,14 @@ def team_json(lines):
     require(len(lines) == 1 and lines[0].startswith(b"{") and lines[0].endswith(b"}"),
             "expected one exact team console receipt")
     return console_json_object(lines[0])
+
+
+def ordered_team_grant(grant):
+    targets = grant.get("targets")
+    if (grant.get("roleId") == TEAM_OBSERVER_ROLE and isinstance(targets, list) and len(targets) == 2
+            and isinstance(targets[0], dict) and targets[0].get("type") == "iori.environment"):
+        return {**grant, "targets": targets[::-1]}
+    return grant
 
 
 def confirmed_worker_project(receipt, account, default_id):
@@ -2443,8 +2456,8 @@ class Acceptance:
             return receipt
 
     def register_reservation(self, console, address, intent):
-        require(intent in ("first.intent.json", "second.intent.json"), "unexpected registration journal")
-        self.phase("register the reserved application and environment" if intent == "first.intent.json"
+        require(intent in (*APP_REGISTRATION_INTENTS, "second.intent.json"), "unexpected registration journal")
+        self.phase("register the reserved application and environment" if intent in APP_REGISTRATION_INTENTS
                    else "register the second environment")
         deadline = time.monotonic() + REGISTRATION_BUDGET
         expired = "registration exceeded its time budget"
@@ -2956,19 +2969,23 @@ class Acceptance:
         console.command(*args, "-o", "json", timeout=min(15, seconds_left(deadline, message)))
         lines = team_reply_lines(console.reply_body(timeout=seconds_left(deadline, message)))
         if missing is not None and lines[0] == missing:
-            require(len(lines) == 1 or (missing == TEAM_APP_DENIED and len(lines) == 2
+            if args[0] == "top" and missing == TARGET_NOT_FOUND:
+                require(lines[-1] == TEAM_TOP_HIDDEN_HINT, "unexpected guidance after a team metrics denial")
+                lines.pop()
+            require(len(lines) == 1 or (missing in (TEAM_APP_DENIED, TARGET_NOT_FOUND) and len(lines) == 2
                                        and REQUEST_ID_NOTICE.fullmatch(lines[1])),
                     "unexpected output alongside a team access denial")
             return None
-        return team_json(lines)
+        receipt = team_json(lines)
+        return ordered_team_grant(receipt) if args[0] == "get" and args[1].startswith("grant/") else receipt
 
-    def wait_team_read(self, console, args, expected, stale, missing):
+    def wait_team_read(self, console, args, expected, stale, missing, *, pending=None):
         deadline = time.monotonic() + TEAM_READ_BUDGET
         while True:
             actual = self.team_read(console, args, missing=missing, deadline=deadline)
             if actual == expected:
                 return
-            require(actual == stale, "team resource returned unexpected state")
+            require(actual == stale or (pending is not None and actual == pending), "team resource returned unexpected state")
             time.sleep(min(1, seconds_left(deadline, "team resource visibility did not converge")))
 
     def team_operation(self, console, kind, args, identity):
@@ -3002,7 +3019,8 @@ class Acceptance:
                 "team operation did not confirm the request")
         return result
 
-    def team_grant_change(self, console, args, project, user, *, binding=None):
+    def team_grant_change(self, console, args, project, user, *, binding=None, role=TEAM_VIEWER_ROLE, targets=None,
+                          different_from=None):
         revoking = binding is not None
         self.ensure_sign_in(console, PORTALS[:2])
         console.command("grant", *args, "-o", "json")
@@ -3019,18 +3037,159 @@ class Acceptance:
             require(receipt.get("operationId") == notice[1].decode("ascii") and isinstance(details, dict)
                     and set(receipt) == {"operationId", "grant"} and details.get("bindingId") == observed_binding,
                     "invalid team grant mutation receipt")
+            details = ordered_team_grant(details)
         require(catalog_id(observed_binding, r"acb[0-9a-hjkmnp-tv-z]{17}")
-                and (not revoking or observed_binding == binding), "invalid team grant binding ID")
-        active = {"bindingId": observed_binding, "projectId": project, "roleId": TEAM_VIEWER_ROLE,
+                and observed_binding != different_from and (not revoking or observed_binding == binding),
+                "invalid team grant binding ID")
+        active = {"bindingId": observed_binding, "projectId": project, "roleId": role,
                   "subjectType": "user", "subjectId": user, "targetType": "resources",
-                  "targets": [{"type": "iam.project", "id": project}], "status": "ACTIVE"}
+                  "targets": [{"type": "iam.project", "id": project}] if targets is None else targets,
+                  "status": "ACTIVE"}
         expected = {**active, "status": "REVOKED"} if revoking else active
-        if details is None:
+        pending = {**active, "status": "PENDING"} if not revoking and role == TEAM_OBSERVER_ROLE else None
+        if details is None or details == pending:
             self.wait_team_read(console, ("get", "grant/" + observed_binding, "--project", project),
-                                expected, active if revoking else None, TEAM_GRANT_HIDDEN if not revoking else None)
+                                expected, active if revoking else None, TEAM_GRANT_HIDDEN if not revoking else None,
+                                pending=pending)
         else:
             require(details == expected, "team grant receipt did not match the exact subject, target and state")
         return expected
+
+    def revoke_team_grant(self, console, grant, intent):
+        binding, project = grant["bindingId"], grant["projectId"]
+        read = ("get", "grant/" + binding, "--project", project)
+        self.wait_team_read(console, read, grant, None, TEAM_GRANT_HIDDEN)
+        revoked = self.team_grant_change(console, ("revoke", binding, "--project", project, "--confirm", binding,
+                                         "--intent-file", intent), project, grant["subjectId"], binding=binding,
+                                         role=grant["roleId"], targets=grant["targets"])
+        self.wait_team_read(console, read, revoked, grant, None)
+
+    def create_team_observer_environment(self, console, account, project, owner):
+        grant = ("project", "grant", "--project", project, "--confirm", project)
+        readers = self.command(console, "grant the registration reader and controller project access", *grant)["grants"]
+        require(len(readers) == 2 and {row["subjectId"] for row in readers} == {REGISTRATION_READER, KIND_CONTROLLER}
+                and all(row["roleId"] == TEAM_VIEWER_ROLE and row["projectId"] == project
+                        and row["targets"] == [{"type": "iam.project", "id": project}] for row in readers),
+                "project grants did not match the registration reader and controller")
+        app_name, env_name = "observer-smoke", "staging"
+        reserved = self.command(console, "reserve the team application and environment", "app", "create",
+                                "--project", project, "--name", app_name, "--env-name", env_name,
+                                "--reserve-only", "--intent-file", TEAM_APP_INTENT).get("operation") or {}
+        response = reserved.get("response") or {}
+        app_address, address = response.get("application") or {}, response.get("initialEnvironment") or {}
+        app, env, reservation = app_address.get("applicationId"), address.get("environmentId"), reserved.get("id")
+        app_scope = {"accountId": account, "projectId": project, "applicationId": app}
+        require(reserved.get("done") is True and catalog_id(reservation, r"ior[0-9a-hjkmnp-tv-z]{17}")
+                and catalog_id(app, r"iap-[0-9a-hjkmnp-tv-z]{17}") and catalog_id(env, r"ien-[0-9a-hjkmnp-tv-z]{17}")
+                and app_address == app_scope and address == {**app_scope, "environmentId": env},
+                "reservation did not confirm the exact team application and environment")
+        grants = self.command(console, "grant the owner and controller their reserved team scope", *grant,
+                              "--reservation", reservation).get("grants", [])
+        app_target = {"type": "iori.application", "id": app}
+        env_target = {"type": "iori.environment", "id": env}
+        expected_scopes = {
+            "iori.operator": (owner, [app_target, env_target]),
+            "iori.controller": (KIND_CONTROLLER, [env_target]),
+            "iori.image_user": (owner, [app_target]),
+            "iori.image_publisher": (owner, [app_target]),
+        }
+        require(len(grants) == 4 and {row["roleId"] for row in grants} == APPLICATION_ROLES
+                and all(row["projectId"] == project and
+                        (row["subjectId"], row["targets"]) == expected_scopes[PROJECT_GRANT_ROLES[row["roleId"]]]
+                        for row in grants),
+                "registration grants did not match the exact team scope")
+        registration = self.register_reservation(console, address, TEAM_APP_INTENT)
+        require(registration["operation"]["principalId"] == owner,
+                "team registration did not belong to the owner")
+
+        self.phase("confirm the team application and environment have no deployed revision")
+        application = self.team_read(console, ("get", "app/" + app))
+        summary = self.team_read(console, ("get", "env/" + env))
+        environment = summary.get("environment")
+        require(isinstance(environment, dict) and summary == {"environment": environment, "specState": "absent"},
+                "owner environment view did not confirm an absent declaration")
+        timestamp = r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?Z"
+        app_metadata = {"id": app, "accountId": account, "projectId": project, "name": app_name,
+                        "registration": "confirmed", "createdAt": application.get("createdAt")}
+        require(application == app_metadata and catalog_id(application.get("createdAt"), timestamp)
+                and environment == {**app_metadata, "id": env, "applicationId": app, "name": env_name,
+                                    "createdAt": environment.get("createdAt")}
+                and catalog_id(environment.get("createdAt"), timestamp),
+                "team application or environment read-back differed from the confirmed registration")
+        status = self.team_read(console, ("status", "--env", env))
+        require(status.get("address") == address and (status.get("revision"), status.get("desiredRevision")) == ("0", "0")
+                and (status.get("state"), status.get("result"), status.get("nextAction")) == ("spec_absent", "wait", "wait"),
+                "team status did not confirm a current absent declaration")
+        return application, environment
+
+    def team_observer_reads(self, application, environment):
+        target = "env/" + environment["id"]
+        restricted = {"environment": environment, "specState": "restricted"}
+        stamp = environment["createdAt"]
+        # Describe formats the protobuf timestamp with Go's RFC3339Nano layout.
+        described = {**environment, "createdAt": stamp[:-1].rstrip("0").rstrip(".") + "Z" if "." in stamp else stamp}
+        description = {**restricted, "environment": described, "state": "spec_absent", "result": "wait", "nextAction": "wait",
+                       "hint": "No revision has been deployed. Ask the environment owner to deploy the application."}
+        end = int(time.time()) - 2
+        start = end - 60
+        window = ("--start", str(start), "--end", str(end))
+        metrics = {"environmentId": environment["id"], "series": [
+            {"metric": metric, "start": start, "end": end, "step": 15, "samples": []}
+            for metric in ("request-rate", "http-5xx-rate")
+        ]}
+        ingress = {"start": start, "end": end, "limit": 1, "events": []}
+        return (
+            (("get", target), restricted),
+            (("describe", target), description),
+            (("get", "app/" + application["id"]), application),
+            (("get", "envs", "--app", application["id"], "--page-size", "2"), {"environments": [environment]}),
+            (("top", target, *window, "--step", "15s"), metrics),
+            (("logs", target, "--source", "ingress", *window, "--limit", "1"), ingress),
+        )
+
+    def verify_team_observer(self, attach, owner_browser, recipient_browser, shared, sibling, viewer, reads, env,
+                             foreign_env):
+        portals = PORTALS[:2]
+        account, project, user = shared["accountId"], shared["projectId"], viewer["subjectId"]
+        app, env_id = env["applicationId"], env["id"]
+        targets = [{"type": "iori.application", "id": app}, {"type": "iori.environment", "id": env_id}]
+        observer, failure_stage = None, None
+        try:
+            with self.open_console(attach, owner_browser, portals=portals) as console:
+                self.phase("grant the recipient observer access to the exact team application and environment")
+                observer = self.team_grant_change(console, ("create", "--account", account, "--project", project,
+                                                 "--user", user, "--role", "iori.observer", "--app", app, "--env", env_id,
+                                                 "--intent-file", "observe.json"), project, user, role=TEAM_OBSERVER_ROLE,
+                                                 targets=targets, different_from=viewer["bindingId"])
+                self.wait_team_read(console, ("get", "grant/" + observer["bindingId"], "--project", project),
+                                    observer, None, TEAM_GRANT_HIDDEN, pending={**observer, "status": "PENDING"})
+            with self.open_console(attach, recipient_browser, portals=portals) as console:
+                for args, expected in reads:
+                    self.phase("confirm observer access with " + " ".join(args[:2]))
+                    self.wait_team_read(console, args, expected, None, TARGET_NOT_FOUND)
+                image = f"zot.prt-zot.svc.cluster.local:5000/iori/apps/{account}--{app}@{ALPINE_DIGEST}"
+                console.put("observer-probe.json", worker_spec(image))
+                for args in (("spec", "history", "--env", env_id), ("get", "secrets", "--env", env_id),
+                             ("get", "configs", "--env", env_id), ("get", "env/" + foreign_env),
+                             ("spec", "validate", "--env", env_id, "--spec", "observer-probe.json")):
+                    self.phase("confirm observer restrictions with " + " ".join(args[:2]))
+                    require(self.team_read(console, args, missing=TARGET_NOT_FOUND) is None,
+                            "observer accessed restricted or out-of-scope data")
+        except BaseException:
+            failure_stage = self.stage
+            raise
+        finally:
+            if observer is not None:
+                with self.open_console(attach, owner_browser, portals=portals) as console:
+                    self.phase("read and revoke only the confirmed observer binding")
+                    self.revoke_team_grant(console, observer, "observe-revoke.json")
+                if failure_stage is not None:
+                    self.stage = failure_stage
+        with self.open_console(attach, recipient_browser, portals=portals) as console:
+            for args, active in reads:
+                self.phase("confirm observer revocation with " + " ".join(args[:2]))
+                self.wait_team_read(console, args, None, active, TARGET_NOT_FOUND)
+            self.verify_team_projects(console, account, shared, sibling, visible=True, converging=False)
 
     def verify_team_projects(self, console, account, shared, sibling, *, visible, converging):
         self.phase("confirm the recipient's team project visibility")
@@ -3040,6 +3199,7 @@ class Acceptance:
             self.wait_team_read(console, target, expected, None if visible else shared, TEAM_PROJECT_HIDDEN)
         else:
             require(self.team_read(console, target, missing=TEAM_PROJECT_HIDDEN) == expected,
+                    "observer revocation changed project visibility" if visible else
                     "team membership exposed the project before the explicit grant")
         require(self.team_read(console, ("get", "project", sibling), missing=TEAM_PROJECT_HIDDEN) is None,
                 "recipient gained access to the neighboring project")
@@ -3103,7 +3263,8 @@ class Acceptance:
 
         grant, failure_stage = None, None
         try:
-            with self.open_console(attach, owner_browser, portals=portals) as console:
+            with self.open_console(attach, owner_browser) as console:
+                application, environment = self.create_team_observer_environment(console, account, project, first.principal)
                 self.phase("grant the second user one project viewer binding")
                 grant = self.team_grant_change(console, ("create", "--account", account, "--project", project,
                                                "--user", second.principal, "--role", "iam.project.view",
@@ -3116,6 +3277,13 @@ class Acceptance:
                         "a project viewer could list applications")
                 require(self.team_read(console, ("get", "project", project)) == shared,
                         "application listing denial changed the recipient's project visibility")
+                reads = self.team_observer_reads(application, environment)
+                for args, _ in reads:
+                    self.phase("confirm viewer-only denial with " + " ".join(args[:2]))
+                    require(self.team_read(console, args, missing=TARGET_NOT_FOUND) is None,
+                            "project viewer received observer access before the grant")
+            self.verify_team_observer(attach, owner_browser, recipient_browser, shared, sibling, grant, reads,
+                                      environment, first.address["environmentId"])
         except BaseException:
             failure_stage = self.stage
             raise
@@ -3123,13 +3291,7 @@ class Acceptance:
             if grant is not None:
                 with self.open_console(attach, owner_browser, portals=portals) as console:
                     self.phase("read and revoke only the confirmed project viewer binding")
-                    binding = grant["bindingId"]
-                    read = ("get", "grant/" + binding, "--project", project)
-                    self.wait_team_read(console, read, grant, None, TEAM_GRANT_HIDDEN)
-                    revoked = self.team_grant_change(console, ("revoke", binding, "--project", project,
-                                                     "--confirm", binding, "--intent-file", "team-revoke.intent.json"),
-                                                     project, second.principal, binding=binding)
-                    self.wait_team_read(console, read, revoked, grant, None)
+                    self.revoke_team_grant(console, grant, "team-revoke.intent.json")
                 if failure_stage is not None:
                     self.stage = failure_stage
 
@@ -3138,7 +3300,7 @@ class Acceptance:
             self.phase("confirm project revocation preserved team account membership")
             require(self.team_read(console, ("get", "account", account)) == team,
                     "team account membership changed after project grant revocation")
-        self.phase("verified project-only team access, denied application listing and confirmed revocation")
+        self.phase("verified team navigation, scoped observer diagnostics and both independent revocations")
 
     def replay_history(self, console, env):
         page = self.command(console, "read the complete declaration history", "spec", "history", "--env", env,
