@@ -390,7 +390,7 @@ logs env ENV_ID --source ingress
 top env/ENV_ID
 ```
 
-Если у коллеги только эти две роли, в списке окружений видна выбранная строка. У неё `specState=restricted`. Это значит, что декларация скрыта. Для `describe` клиент отдельно читает актуальный статус. Роль не даёт прав на изменение, чтение истории деклараций, содержимого Secret и Config, журналов приложения, сборки или БД. Открыть другое окружение по его идентификатору тоже нельзя.
+Если у коллеги только эти две роли, в списке окружений видна выбранная строка. Команды `get env/ENV_ID -o json` и `describe env/ENV_ID -o json` возвращают `specState=restricted`. Декларация скрыта. Для `describe` клиент отдельно читает актуальный статус. Роль не даёт прав на изменение, чтение истории деклараций, содержимого Secret и Config, журналов приложения, сборки или БД. Открыть другое окружение по его идентификатору тоже нельзя.
 
 **6. Владелец отзывает конкретную выдачу.** Проверьте привязку перед подтверждением.
 
@@ -570,20 +570,24 @@ get revision N --env ENVIRONMENT_ID -o json
 
 ### Доступ приложения к одному Secret или Config
 
-Сначала зарегистрируйте приложение и сохраните журнал его операции в этом сеансе. Запишите ресурс через `secret create` или `config create`, затем выполните `confirm-registration` с ID исходной операции. Для выдачи используйте основной и регистрационный входы с ACR 2. В каждой команде укажите один зарегистрированный объект.
+Зарегистрируйте приложение, запишите его `APP_ID` и `ENV_ID`. Создайте ресурс через `secret create` или `config create`, затем выполните `confirm-registration` с ID исходной операции. Для выдачи используйте основной и регистрационный входы с ACR 2. В каждой команде укажите один зарегистрированный объект.
 
 ```text
-workload grant --app-intent first-app.intent.json --env ENV_ID --secret SECRET_ID
-workload grant --app-intent first-app.intent.json --env ENV_ID --config CONFIG_ID
+workload grant --app APP_ID --env ENV_ID --secret SECRET_ID
+workload grant --app APP_ID --env ENV_ID --config CONFIG_ID
 ```
 
-Консоль запрашивает текущую привязку по квитанции Iori, сверяет ServiceAccount, выдачу и срок федеративного ключа в Kaname. Получатель определяется по регистрации приложения. Установочная роль `iori.workload_use` допускает использование на точной цели. Версию и ключ данных задаёт декларация компонента. Право человека писать спецификацию и использовать указанный ресурс проверяется отдельно.
+Для первого сеанса с журналом можно заменить `--app APP_ID` на `--app-intent first-app.intent.json`. Тогда команда потребует именно ту регистрацию, которую подтвердил этот журнал. Вместе эти параметры не используются.
 
-Чтобы перепроверить существующую выдачу, передайте известный ID. Для отзыва укажите тот же объект и ID привязки. Выполняйте отзыв, пока исходная регистрация действует и файл операции доступен в сеансе. После истечения или замены удостоверения потребуется проверка и отзыв через Kaname.
+**После повторного входа** откройте новую консоль в `admin`. Тем же пользователем выполните `auth login --acr 2` и `auth login --registration --acr 2`. Найдите приложение через `get apps --project PROJECT_ID` и окружение через `get envs --app APP_ID`. Используйте `--app APP_ID`. Файлы, токены и ключи из старого сеанса переносить не нужно.
+
+Консоль запрашивает текущую привязку, сверяет исходную квитанцию Iori, обе операции Kaname, действующий ServiceAccount, выдачу и срок федеративного ключа. Если за время проверки привязка сменилась, команда останавливается. Получатель определяется по регистрации приложения. Установочная роль `iori.workload_use` допускает использование на точной цели. Версию и ключ данных задаёт декларация компонента. Право человека писать спецификацию и использовать указанный ресурс проверяется отдельно.
+
+Чтобы перепроверить существующую выдачу, передайте известный ID. Для отзыва укажите тот же объект и ID привязки. Выполняйте отзыв, пока исходная регистрация действует. Для проверки после нового входа нужны ID объекта и привязки. После истечения или замены удостоверения потребуется проверка и отзыв через Kaname.
 
 ```text
-workload grant --app-intent first-app.intent.json --env ENV_ID --secret SECRET_ID --binding SECRET_BINDING_ID
-workload grant --app-intent first-app.intent.json --env ENV_ID --config CONFIG_ID --binding CONFIG_BINDING_ID
+workload grant --app APP_ID --env ENV_ID --secret SECRET_ID --binding SECRET_BINDING_ID
+workload grant --app APP_ID --env ENV_ID --config CONFIG_ID --binding CONFIG_BINDING_ID
 ```
 
 Для одной регистрации приложения в обеих квитанциях должен совпадать `serviceAccountId`. У каждого объекта свой `bindingId`. Запишите оба ID. При увеличении числа реплик повторите команды с `--binding`. Они читают существующие привязки. Ожидайте те же ID, цели и статус `ACTIVE`. Команда без `--binding` запрашивает выдачу права.
@@ -591,10 +595,10 @@ workload grant --app-intent first-app.intent.json --env ENV_ID --config CONFIG_I
 После проверки приложения замените его декларацию на версию без ссылок на эти значения, если хотите сохранить работоспособность при следующем запуске. Затем отзовите права и проверьте каждый исходный ID.
 
 ```text
-workload revoke --app-intent first-app.intent.json --env ENV_ID --secret SECRET_ID --binding SECRET_BINDING_ID
-workload revoke --app-intent first-app.intent.json --env ENV_ID --config CONFIG_ID --binding CONFIG_BINDING_ID
-workload grant --app-intent first-app.intent.json --env ENV_ID --secret SECRET_ID --binding SECRET_BINDING_ID
-workload grant --app-intent first-app.intent.json --env ENV_ID --config CONFIG_ID --binding CONFIG_BINDING_ID
+workload revoke --app APP_ID --env ENV_ID --secret SECRET_ID --binding SECRET_BINDING_ID
+workload revoke --app APP_ID --env ENV_ID --config CONFIG_ID --binding CONFIG_BINDING_ID
+workload grant --app APP_ID --env ENV_ID --secret SECRET_ID --binding SECRET_BINDING_ID
+workload grant --app APP_ID --env ENV_ID --config CONFIG_ID --binding CONFIG_BINDING_ID
 ```
 
 В квитанциях отзыва проверьте статус `REVOKED`. Каждое последующее чтение должно указать исходный ID и вернуть `Kaname revoked the exact workload grant`. Ошибка входа, недоступный сервер или неизвестный ID не подтверждают отзыв. Отзыв препятствует новой выдаче. Значения, уже переданные запущенному процессу, остаются в его распоряжении до замены Pod. Если значение нужно вывести из использования, ротируйте его и проверьте завершение старых реплик.
