@@ -690,6 +690,10 @@ class NamespaceChartTests(unittest.TestCase):
                 {"key": "tls.key", "path": f"{role}.key"},
             ])
         self.assertEqual(config["bindingProbeTokenFile"], f"{mounts[mode]}/binding-probe-token")
+        self.assertEqual(config["data"]["servingCertificateSource"], "tls")
+        self.assertNotIn("servingCertificateFile", config["data"])
+        self.assertNotIn("openbao-server-chain.crt", json.dumps(volumes[mode]))
+        self.assertNotIn("tls-openbao-server", json.dumps(volumes[mode]))
         self.assertEqual(config["data"]["probeTokenFile"], f"{mounts[mode]}/data-probe-token")
         self.assertEqual(config["bindingClientCertificateFile"], f"{mounts[mode]}/binding.crt")
         self.assertEqual(config["data"]["lease"]["clientCertificateFile"], f"{mounts[mode]}/data.crt")

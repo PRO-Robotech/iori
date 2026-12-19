@@ -38,7 +38,7 @@
 {{- $sources := include "iori.baoProxyTLS" (dict "root" $root "leaves" $leaves "authorities" $cas) | fromJsonArray -}}
 {{- $sources = concat $sources (include "iori.caBundleSources" (dict "openbao-root.crt" "root.crt") | fromJsonArray) -}}
 {{- /* The remote leaves and the verifier pin are public. Their private keys remain with their respective callers. */ -}}
-{{- $public := list "declaration.crt" "provisioner.crt" "verifier-leaf.crt" "provider-server.crt" "lease-server.crt" "openbao-server-chain.crt" -}}
+{{- $public := list "declaration.crt" "provisioner.crt" "verifier-leaf.crt" "provider-server.crt" "lease-server.crt" -}}
 {{- $publicItems := list -}}
 {{- range $path := $public -}}
   {{- $publicItems = append $publicItems (dict "key" $path "path" $path) -}}
@@ -71,7 +71,7 @@
       "servingCertificateFile" (printf "%s/lease-server.crt" $mount) "leasePublicKeyFile" (printf "%s/lease-public.ed25519" $mount)
       "clientCertificateFile" (printf "%s/data.crt" $mount) "clientKeyFile" (printf "%s/data.key" $mount) -}}
 {{- $data := dict "vaultPathPrefix" "iori-database/data/orders" "rootCAFile" (printf "%s/openbao-root.crt" $mount)
-      "servingCAFile" (printf "%s/openbao-serving-ca.crt" $mount) "servingCertificateFile" (printf "%s/openbao-server-chain.crt" $mount)
+      "servingCAFile" (printf "%s/openbao-serving-ca.crt" $mount) "servingCertificateSource" "tls"
       "clientCAFile" (printf "%s/openbao-data-client-ca.crt" $mount) "kubernetesCAFile" (printf "%s/kube-ca.crt" $mount)
       "kubernetesTokenFile" (printf "%s/kube-token" $mount) "probeTokenFile" (printf "%s/data-probe-token" $mount) "lease" $lease -}}
 {{- $cfg := dict "version" 1 "installationId" $root.Values.installationId "componentId" $values.componentId
