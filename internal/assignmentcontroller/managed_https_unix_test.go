@@ -90,12 +90,13 @@ func TestInstallationManagedHTTPSRequiresAcceptedReadyWorkload(t *testing.T) {
 						check = current
 						return managedHTTPSObservedFixture(workload.Traffic), current(ctx, nil)
 					},
-					Observed: func(_ context.Context, workload ManagedHTTPSWorkload, observation kubeobserve.ManagedHTTPSObservation) error {
+					Observed: func(ctx context.Context, workload ManagedHTTPSWorkload, observation kubeobserve.ManagedHTTPSObservation,
+						current ManagedHTTPSCurrentCheck) error {
 						observations++
 						if !workload.ReadyAt.Equal(observer.at) || observation.Endpoint == "" {
 							t.Fatalf("missing observation for the confirmed workload: %+v, %+v", workload, observation)
 						}
-						return nil
+						return current(ctx, nil)
 					},
 				}
 			}
@@ -128,16 +129,17 @@ func TestInstallationManagedHTTPSRefusesStaleEffectOrObservation(t *testing.T) {
 		f.live.Current.Revision = 2
 	}
 	for _, tc := range []struct {
-		name          string
-		afterReport   func(*installationWorkloadFixture)
-		beforeEffect  func(*installationWorkloadFixture)
-		afterEffect   func(*installationWorkloadFixture)
-		effectErr     error
-		wrongBackend  bool
-		noTraffic     bool
-		want          error
-		wantReconcile bool
-		wantEffects   int
+		name              string
+		afterReport       func(*installationWorkloadFixture)
+		beforeEffect      func(*installationWorkloadFixture)
+		afterEffect       func(*installationWorkloadFixture)
+		beforePublication func(*installationWorkloadFixture)
+		effectErr         error
+		wrongBackend      bool
+		noTraffic         bool
+		want              error
+		wantReconcile     bool
+		wantEffects       int
 	}{
 		{name: "successor before reconcile", afterReport: advance, want: errTargetChanged},
 		{name: "successor before write", beforeEffect: advance, wantReconcile: true, want: errTargetChanged},
@@ -145,6 +147,7 @@ func TestInstallationManagedHTTPSRefusesStaleEffectOrObservation(t *testing.T) {
 			f.owners[0].state = "closed"
 		}, wantReconcile: true, want: errOwnerResponse},
 		{name: "successor before publication", afterEffect: advance, wantReconcile: true, wantEffects: 1, want: errTargetChanged},
+		{name: "successor during registry publication", beforePublication: advance, wantReconcile: true, wantEffects: 1, want: errTargetChanged},
 		{name: "TLS probe failed", effectErr: kubeobserve.ErrManagedHTTPSPending, wantReconcile: true, wantEffects: 1, want: kubeobserve.ErrManagedHTTPSPending},
 		{name: "TLS without traffic evidence", noTraffic: true, wantReconcile: true, wantEffects: 1, want: kubeobserve.ErrManagedHTTPSPending},
 		{name: "wrong backend version", wrongBackend: true, wantReconcile: true, wantEffects: 1, want: kubeobserve.ErrManagedHTTPSPending},
@@ -190,9 +193,13 @@ func TestInstallationManagedHTTPSRefusesStaleEffectOrObservation(t *testing.T) {
 						}
 						return result, tc.effectErr
 					},
-					Observed: func(context.Context, ManagedHTTPSWorkload, kubeobserve.ManagedHTTPSObservation) error {
-						t.Fatal("published external HTTPS after a failed or revoked observation")
-						return nil
+					Observed: func(ctx context.Context, _ ManagedHTTPSWorkload, _ kubeobserve.ManagedHTTPSObservation,
+						current ManagedHTTPSCurrentCheck) error {
+						if tc.beforePublication == nil {
+							t.Fatal("published external HTTPS after a failed or revoked observation")
+						}
+						tc.beforePublication(f)
+						return current(ctx, nil)
 					},
 				}
 			}

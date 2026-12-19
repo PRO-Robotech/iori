@@ -59,6 +59,7 @@ type ManagedHTTPSObservation struct {
 	EnvoyService            RouteReferenceObject
 	Traffic                 *ManagedHTTPSTrafficEvidence
 	AccessLogBinding        *ManagedHTTPSAccessLogBinding
+	accessLogProof          *managedHTTPSAccessLogProof
 }
 
 // ManagedHTTPSProvision ensures the route's admitted Kubernetes objects and
@@ -321,6 +322,10 @@ func (o *ManagedHTTPSObserver) observe(parent context.Context, plan *ManagedHTTP
 			Gateway:           RouteReferenceObject{Namespace: namespace, Name: plan.name, UID: gateway.uid},
 			HTTPRoute:         RouteReferenceObject{Namespace: namespace, Name: plan.name, UID: route.uid},
 			GatewayGeneration: gateway.generation, HTTPRouteGeneration: route.generation, Revision: traffic.basis.Revision,
+		}
+		observation.accessLogProof = &managedHTTPSAccessLogProof{
+			observer: o, plan: plan, binding: *observation.AccessLogBinding,
+			gateway: gateway, route: route, certificateNotAfter: observation.CertificateNotAfter,
 		}
 	}
 	observation.EnvoyService = RouteReferenceObject{Namespace: frontRef.resource.namespace, Name: frontRef.resource.name, UID: front.stamp.uid}

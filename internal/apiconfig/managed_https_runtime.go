@@ -27,6 +27,7 @@ import (
 // assignmentManagedHTTPS enrolls installed platform identities. Tenant route
 // resources and their names come from the authorized web assignment.
 type assignmentManagedHTTPS struct {
+	ObservationRegistry  *assignmentObservationRegistry   `json:"observationRegistry,omitempty"`
 	GatewayClass         kubeobserve.RouteReferenceObject `json:"gatewayClass"`
 	CertificateRequester kubeobserve.RouteReferenceObject `json:"certificateRequester"`
 	ControllerName       string                           `json:"controllerName"`
@@ -41,11 +42,16 @@ type assignmentManagedHTTPS struct {
 	CreateWitness        bool                             `json:"createWitness,omitempty"`
 }
 
+type assignmentObservationRegistry struct {
+	ConfigMapUID string `json:"configMapUid"`
+}
+
 type assignmentManagedHTTPSRuntime struct {
 	guard     *nativeadmission.ManagedHTTPSAdmission
 	writer    *kubeobserve.ManagedHTTPSWriter
 	observer  *kubeobserve.ManagedHTTPSObserver
 	authority *managedHTTPSAuthority
+	registry  *kubeobserve.ObservationRegistryClient
 }
 
 func (w *loadedAssignmentInstallationWorkload) openManagedHTTPS(ctx context.Context, cfg assignmentControllerConfig,
@@ -111,7 +117,17 @@ func (w *loadedAssignmentInstallationWorkload) openManagedHTTPS(ctx context.Cont
 		_ = observer.Close()
 		return nil, err
 	}
-	return &assignmentManagedHTTPSRuntime{guard: guard, writer: writer, observer: observer, authority: authority}, nil
+	var registry *kubeobserve.ObservationRegistryClient
+	if config.ObservationRegistry != nil {
+		reader.Credentials = w.effectCredential
+		registry, err = kubeobserve.NewObservationRegistryClient(reader, kubeobserve.UID(config.ObservationRegistry.ConfigMapUID))
+		if err != nil {
+			_ = writer.Close()
+			_ = observer.Close()
+			return nil, err
+		}
+	}
+	return &assignmentManagedHTTPSRuntime{guard: guard, writer: writer, observer: observer, authority: authority, registry: registry}, nil
 }
 
 func (w *loadedAssignmentInstallationWorkload) managedHTTPSWriter(ctx context.Context, identity *kubeobserve.ProfileIdentityReader) (kubeobserve.PreparedWorkloadCreateActor, error) {
@@ -134,6 +150,9 @@ func (w *loadedAssignmentInstallationWorkload) managedHTTPSWriter(ctx context.Co
 }
 
 func (c assignmentManagedHTTPS) profile(installation, cluster string) (kubeobserve.ManagedHTTPSProfile, error) {
+	if c.ObservationRegistry != nil && !managedHTTPSUID(c.ObservationRegistry.ConfigMapUID) {
+		return kubeobserve.ManagedHTTPSProfile{}, errors.New("observation registry requires the exact installed ConfigMap UID")
+	}
 	// Select one source of creation evidence explicitly. A missing or broken
 	// audit mount must never downgrade an in-flight audited create.
 	if !validMaterialPath(c.RouteCAFile) || c.CreateWitness == (c.AuditFile != "") ||
@@ -195,6 +214,7 @@ func managedHTTPSDNS(value string, domain bool) bool {
 }
 
 func (r *assignmentManagedHTTPSRuntime) close() {
+	_ = r.registry.Close()
 	_ = r.writer.Close()
 	_ = r.observer.Close()
 }

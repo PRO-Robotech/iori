@@ -93,6 +93,9 @@ func TestManagedHTTPSRuntimeMountsOnServerTLSWithOptIn(t *testing.T) {
 	if err != nil || f.workload.managedHTTPS() == nil || server.TLSConfig.ClientAuth != tls.NoClientCert || server.TLSConfig.ClientCAs != nil {
 		t.Fatalf("could not enroll managed HTTPS on server TLS: %v", err)
 	}
+	if f.workload.managedHTTPS().registry != nil {
+		t.Fatal("ordinary Managed HTTPS implicitly enabled registry publication")
+	}
 	for _, path := range []string{
 		nativeadmission.ManagedHTTPSCreatePath,
 		nativeadmission.NativeCreatePath,
@@ -101,6 +104,37 @@ func TestManagedHTTPSRuntimeMountsOnServerTLSWithOptIn(t *testing.T) {
 		if got := managedHTTPSFixtureReview(t, server, path, []byte("{}")).Code; got != http.StatusBadRequest {
 			t.Fatalf("invalid review at %s returned %d", path, got)
 		}
+	}
+}
+
+func TestManagedHTTPSObservationRegistryEnrollmentPinsTheExactUID(t *testing.T) {
+	f := newManagedHTTPSRuntimeFixture(t)
+	config := f.workload.config.NativeAdmission.ManagedHTTPS
+	config.ObservationRegistry = &assignmentObservationRegistry{ConfigMapUID: "not-a-uid"}
+	if server, err := f.workload.openNativeWorkloadAdmission(f.config, nil); server != nil || err == nil || f.workload.managedHTTPS() != nil {
+		t.Fatalf("accepted an invalid registry lifetime: %v", err)
+	}
+	config.ObservationRegistry.ConfigMapUID = "a7abf8c8-1683-462b-9ae2-738a0d031908"
+	server, err := f.workload.openNativeWorkloadAdmission(f.config, nil)
+	if err != nil || server == nil || f.workload.managedHTTPS() == nil || f.workload.managedHTTPS().registry == nil {
+		t.Fatalf("registry enrollment failed: %v", err)
+	}
+	basis := kubeobserve.ManagedHTTPSTrafficBasis{
+		ClusterID: "cluster", NamespaceUID: managedHTTPSFixtureNS, DeploymentUID: managedHTTPSFixtureWorkload, Revision: f.version,
+	}
+	address := kubeobserve.RouteReferenceAddress(f.scope.Address)
+	address.AccountID = "different-account"
+	err = f.workload.publishManagedHTTPSObservation(t.Context(), assignmentcontroller.ManagedHTTPSWorkload{
+		Scope: f.scope, ComponentID: "app", Revision: f.version, Traffic: basis,
+	}, kubeobserve.ManagedHTTPSObservation{AccessLogBinding: &kubeobserve.ManagedHTTPSAccessLogBinding{
+		InstallationID: f.scope.InstallationID, ClusterID: basis.ClusterID, ComponentID: "app", Revision: f.version,
+		Address: address, NamespaceUID: basis.NamespaceUID, DeploymentUID: basis.DeploymentUID,
+	}}, func(context.Context, assignmentcontroller.ManagedHTTPSPlanOpening) error {
+		t.Fatal("checked authority for a forged scope")
+		return nil
+	})
+	if !errors.Is(err, workloadfence.ErrStale) {
+		t.Fatalf("forged observation was not rejected at the publisher boundary: %v", err)
 	}
 }
 

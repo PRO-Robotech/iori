@@ -4,9 +4,12 @@
 package kubeobserve
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"reflect"
 	"strings"
+	"time"
 )
 
 const (
@@ -30,6 +33,59 @@ type ManagedHTTPSAccessLogBinding struct {
 	Gateway, HTTPRoute                     RouteReferenceObject
 	GatewayGeneration, HTTPRouteGeneration uint64
 	Revision                               ManagedHTTPSRevision
+}
+
+type managedHTTPSAccessLogProof struct {
+	observer            *ManagedHTTPSObserver
+	plan                *ManagedHTTPSRoute
+	binding             ManagedHTTPSAccessLogBinding
+	gateway, route      routeReferenceStamp
+	certificateNotAfter time.Time
+}
+
+// VerifyAccessLogBinding confirms that this observer's completed traffic
+// observation still matches the authorized plan and exact live route objects.
+// The caller supplies the current plan inside the assignment authority check.
+func (o *ManagedHTTPSObserver) VerifyAccessLogBinding(ctx context.Context, plan *ManagedHTTPSRoute, observation ManagedHTTPSObservation) error {
+	if ctx == nil || o == nil || plan == nil {
+		return ErrInvalidConfig
+	}
+	proof := observation.accessLogProof
+	if proof == nil || proof.observer != o || observation.AccessLogBinding == nil ||
+		*observation.AccessLogBinding != proof.binding || !reflect.DeepEqual(plan, proof.plan) {
+		return ErrManagedHTTPSMismatch
+	}
+	if !time.Now().Before(proof.certificateNotAfter) {
+		return ErrManagedHTTPSPending
+	}
+	ctx, cancel := context.WithTimeout(ctx, o.timeout)
+	defer cancel()
+	credential, err := readCredential(ctx, o.credentials)
+	if err != nil {
+		return err
+	}
+	for _, object := range plan.objects {
+		var wanted routeReferenceStamp
+		switch object.resource.kind {
+		case "Gateway":
+			wanted = proof.gateway
+		case "HTTPRoute":
+			wanted = proof.route
+		default:
+			continue
+		}
+		current, err := o.read(ctx, credential, managedHTTPSIdentity{resource: object.resource, uid: wanted.uid})
+		if err != nil {
+			return err
+		}
+		if current.stamp != wanted {
+			return ErrManagedHTTPSPending
+		}
+	}
+	if !time.Now().Before(proof.certificateNotAfter) {
+		return ErrManagedHTTPSPending
+	}
+	return ctx.Err()
 }
 
 // Envoy Gateway 1.10 copies only the gateway.envoyproxy.io/ annotations to

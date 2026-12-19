@@ -157,6 +157,66 @@ func TestManagedHTTPSAccessLogBindingIsDiscardedWhenAssignmentCloses(t *testing.
 	}
 }
 
+func TestManagedHTTPSObservationPublicationRechecksExactRouteLifetimes(t *testing.T) {
+	f := newManagedTrafficFixture(t)
+	_, err := f.reconcileAndCheck(t, func(observer *ManagedHTTPSObserver, observed ManagedHTTPSObservation) {
+		plan, err := PlanManagedHTTPSRoute(f.route.profile, f.route.target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var reads int
+		var changeRoute map[string]any
+		observer.api.Transport = managedHTTPSTestRoundTripper(func(req *http.Request) (*http.Response, error) {
+			reads++
+			resource := f.kube[req.URL.Path]
+			if resource == nil || req.Method != http.MethodGet || (resource["kind"] != "Gateway" && resource["kind"] != "HTTPRoute") {
+				t.Fatalf("unexpected observation recheck: %s %s", req.Method, req.URL.Path)
+			}
+			if changeRoute != nil && resource["kind"] == "HTTPRoute" {
+				resource = maps.Clone(resource)
+				metadata := maps.Clone(resource["metadata"].(map[string]any))
+				maps.Copy(metadata, changeRoute)
+				resource["metadata"] = metadata
+			}
+			raw, err := json.Marshal(resource)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return managedTrafficResponse(raw), nil
+		})
+		if err := observer.VerifyAccessLogBinding(t.Context(), plan, observed); err != nil || reads != 2 {
+			t.Fatalf("same verified observation = %v, reads %d", err, reads)
+		}
+		forged := observed
+		binding := *observed.AccessLogBinding
+		binding.Revision.Revision++
+		forged.AccessLogBinding = &binding
+		if err := observer.VerifyAccessLogBinding(t.Context(), plan, forged); !errors.Is(err, ErrManagedHTTPSMismatch) || reads != 2 {
+			t.Fatalf("substituted observation = %v, reads %d", err, reads)
+		}
+		unverified := ManagedHTTPSObservation{AccessLogBinding: observed.AccessLogBinding}
+		if err := observer.VerifyAccessLogBinding(t.Context(), plan, unverified); !errors.Is(err, ErrManagedHTTPSMismatch) || reads != 2 {
+			t.Fatalf("observation without traffic proof = %v, reads %d", err, reads)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		if err := observer.VerifyAccessLogBinding(ctx, plan, observed); !errors.Is(err, context.Canceled) || reads != 2 {
+			t.Fatalf("canceled observation = %v, reads %d", err, reads)
+		}
+		changeRoute = map[string]any{"resourceVersion": "new-route-version"}
+		if err := observer.VerifyAccessLogBinding(t.Context(), plan, observed); !errors.Is(err, ErrManagedHTTPSPending) || reads != 4 {
+			t.Fatalf("different live HTTPRoute version = %v, reads %d", err, reads)
+		}
+		changeRoute = map[string]any{"uid": routeReferenceTestUID(999)}
+		if err := observer.VerifyAccessLogBinding(t.Context(), plan, observed); !errors.Is(err, ErrManagedHTTPSMismatch) || reads != 6 {
+			t.Fatalf("different live HTTPRoute UID = %v, reads %d", err, reads)
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
 func newManagedTrafficFixture(t *testing.T) *managedTrafficFixture {
 	t.Helper()
 	f := &managedTrafficFixture{managedHTTPSFixture: newManagedHTTPSFixture(t)}
@@ -227,6 +287,11 @@ func (fn managedHTTPSTestRoundTripper) RoundTrip(req *http.Request) (*http.Respo
 
 func (f *managedTrafficFixture) reconcile(t *testing.T) (ManagedHTTPSObservation, error) {
 	t.Helper()
+	return f.reconcileAndCheck(t, nil)
+}
+
+func (f *managedTrafficFixture) reconcileAndCheck(t *testing.T, check func(*ManagedHTTPSObserver, ManagedHTTPSObservation)) (ManagedHTTPSObservation, error) {
+	t.Helper()
 	return f.run(t, func(observer *ManagedHTTPSObserver) (ManagedHTTPSObservation, error) {
 		dial, transport := observer.dial, observer.api.Transport
 		observer.dial = func(ctx context.Context, network, address string) (net.Conn, error) {
@@ -243,10 +308,14 @@ func (f *managedTrafficFixture) reconcile(t *testing.T) (ManagedHTTPSObservation
 				return transport.RoundTrip(req)
 			}
 		})
-		return observer.ReconcileWithTraffic(t.Context(), f.route, f.checkAssignment,
+		observed, err := observer.ReconcileWithTraffic(t.Context(), f.route, f.checkAssignment,
 			func(ctx context.Context, _ *ManagedHTTPSRoute, check func(context.Context) error) (ManagedHTTPSUIDs, error) {
 				return f.uids, check(ctx)
 			}, f.basis)
+		if err == nil && check != nil {
+			check(observer, observed)
+		}
+		return observed, err
 	})
 }
 

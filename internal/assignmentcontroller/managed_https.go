@@ -46,10 +46,12 @@ type ManagedHTTPSReconciler func(ctx context.Context, workload ManagedHTTPSWorkl
 
 // InstallationManagedHTTPS provisions and observes managed HTTPS for one
 // installed web workload. Observed may consume a successful observation after
-// the controller rechecks authority and the Kubernetes backend proof.
+// the controller rechecks authority and the Kubernetes backend proof. It uses
+// checkCurrent again immediately before an external mutation.
 type InstallationManagedHTTPS struct {
 	Reconcile ManagedHTTPSReconciler
-	Observed  func(ctx context.Context, workload ManagedHTTPSWorkload, observation kubeobserve.ManagedHTTPSObservation) error
+	Observed  func(ctx context.Context, workload ManagedHTTPSWorkload, observation kubeobserve.ManagedHTTPSObservation,
+		checkCurrent ManagedHTTPSCurrentCheck) error
 }
 
 func (c *Controller) reconcileInstallationHTTPS(ctx context.Context, enrollment Enrollment,
@@ -126,7 +128,7 @@ func (c *Controller) reconcileInstallationHTTPS(ctx context.Context, enrollment 
 		return kubeobserve.ErrManagedHTTPSPending
 	}
 	if managed.Observed != nil {
-		return managed.Observed(attempt, workload, observation)
+		return managed.Observed(attempt, workload, observation, checkCurrent)
 	}
 	return nil
 }

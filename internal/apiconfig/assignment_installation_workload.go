@@ -193,6 +193,9 @@ func (w *loadedAssignmentInstallationWorkload) factory(ctx context.Context, cfg 
 			return assignmentcontroller.InstallationWorkloadFactory{}, err
 		}
 		managed = &assignmentcontroller.InstallationManagedHTTPS{Reconcile: w.reconcileReadyManagedHTTPS(cfg.ensureManagedIssuer)}
+		if w.config.NativeAdmission.ManagedHTTPS.ObservationRegistry != nil {
+			managed.Observed = w.publishManagedHTTPSObservation
+		}
 	}
 	var witness kubeobserve.ReadCreateWitness
 	var closeExpired kubeobserve.CloseExpiredCreate
