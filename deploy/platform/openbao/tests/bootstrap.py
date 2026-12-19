@@ -136,7 +136,7 @@ class OpenBaoBootstrapTest(unittest.TestCase):
         self.assertEqual(server["lifecycle"]["postStart"]["exec"]["command"][-1], "openbao-post-start")
         for name, role, authority, port, trust in [
             ("tls-openbao-server", "openbao-server", "openbao-server", 8215, ("openbao-tls", "ca.crt")),
-            ("tls-iori-managed-https-issuer-server", "managed-https-issuer-server", "backend-servers", 8200, ("tls-openbao-server", "tls.crt")),
+            ("tls-iori-managed-https-issuer-server", "managed-https-issuer-server", "backend-servers", 8200, ("openbao-serving-ca", "ca.crt")),
         ]:
             identity = f"bao-{role}"
             certificate = docs["Certificate", name]["spec"]
@@ -159,6 +159,34 @@ class OpenBaoBootstrapTest(unittest.TestCase):
         self.assertEqual(docs["RoleBinding", "bao-certificates-tokenrequest"]["subjects"], [
             {"kind": "ServiceAccount", "name": "cert-manager", "namespace": "prt-cert-manager"},
         ])
+
+    def test_managed_issuer_consumes_only_the_public_ca_after_verified_tls(self):
+        docs = self.render()
+        ca = "openbao-serving-ca"
+        controller = "openbao-platform-controller"
+        self.assertEqual(docs["Role", ca]["rules"], [
+            {"apiGroups": [""], "resources": ["secrets"], "resourceNames": [ca], "verbs": ["get", "patch", "create"]},
+        ])
+        binding = docs["RoleBinding", ca]
+        self.assertEqual(binding["roleRef"], {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": ca})
+        self.assertEqual(binding["subjects"], [{"kind": "ServiceAccount", "name": controller, "namespace": NAMESPACE}])
+        self.assertEqual(docs["ClusterRole", "openbao-public-ca-namespaces"]["rules"], [
+            {"apiGroups": [""], "resources": ["namespaces"], "verbs": ["get"],
+             "resourceNames": ["prt-iori", "prt-kaname", "prt-kyverno", "prt-openbao"]},
+        ])
+        guard = docs["ValidatingAdmissionPolicy", "openbao-consumer-cas"]["spec"]
+        self.assertEqual(guard["failurePolicy"], "Fail")
+        self.assertIn(ca, guard["matchConditions"][0]["expression"])
+        variables = {v["name"]: v["expression"] for v in guard["variables"]}
+        self.assertIn("request.namespace == 'prt-openbao' && variables.name == 'openbao-serving-ca'", variables["destination"])
+        self.assertEqual(variables["key"], "request.namespace == 'prt-kyverno' ? 'tls.crt' : 'ca.crt'")
+        self.assertEqual(docs["ValidatingAdmissionPolicyBinding", "openbao-consumer-cas"]["spec"]["validationActions"], ["Deny"])
+        volumes = docs["Job", "bao-certificates-verify"]["spec"]["template"]["spec"]["volumes"]
+        sources = next(v["projected"]["sources"] for v in volumes if v["name"] == "certificates")
+        for kind, name, path in (("secret", ca, "openbao-transport.ca.crt"),
+                                 ("configMap", "trust-openbao-server", "openbao-server.issuer.crt")):
+            self.assertIn({kind: {"name": name, "items": [{"key": "ca.crt", "path": path}]}}, sources)
+        self.assertNotIn("tls.key", json.dumps(sources))
 
     def test_readiness_has_only_public_certificate_projections_and_named_reads(self):
         docs = self.render()

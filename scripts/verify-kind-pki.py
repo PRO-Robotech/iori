@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Copyright (c) PRO-Robotech
 # SPDX-License-Identifier: Apache-2.0
-"""Read the public Kind PKI and verify the live TLS endpoints without fetching Secrets."""
+"""Read public Kind PKI, including the dedicated OpenBao serving CA, and verify live TLS."""
 
 import argparse
 import base64
@@ -71,6 +71,9 @@ IORI_NAMESPACE = "prt-iori"
 MANAGED_ISSUER_NAMESPACE = "prt-openbao"
 MANAGED_ISSUER_SERVICE = "iori-managed-https-issuer-owner"
 MANAGED_ISSUER_CERTIFICATE = "tls-iori-managed-https-issuer-server"
+MANAGED_VAULT_ISSUER = "bao-managed-https-issuer-server"
+OPENBAO_SERVING_CA = "openbao-serving-ca"
+OPENBAO_CONTROLLER = "openbao-platform-controller"
 IORI_LISTENERS = (
     ("iori-api", 2, (
         ("iori-api.prt-iori.svc.cluster.local", 8443),
@@ -302,6 +305,61 @@ def verify_trust_distribution(read):
     require_inventory(seen, targets.keys(), "Bundle ConfigMap")
     print(f"PASS sealed OpenBao trust catalogue, {len(bundles)} Bundles and {len(seen)} exact ConfigMaps")
     return public
+
+
+def verify_openbao_serving_ca_access(read):
+    rbac = "rbac.authorization.k8s.io"
+    subject = {"kind": "ServiceAccount", "name": OPENBAO_CONTROLLER, "namespace": MANAGED_ISSUER_NAMESPACE}
+    grants = (
+        ("ClusterRole", "openbao-public-ca-namespaces", None, "namespaces",
+         ["prt-iori", "prt-kaname", "prt-kyverno", "prt-openbao"], ["get"]),
+        ("Role", OPENBAO_SERVING_CA, MANAGED_ISSUER_NAMESPACE, "secrets",
+         [OPENBAO_SERVING_CA], ["create", "get", "patch"]),
+    )
+    for kind, name, namespace, resource, names, verbs in grants:
+        scope = ("-n", namespace) if namespace else ()
+        role = read(kind.lower(), name, *scope)
+        meta = live_object(role, f"{rbac}/v1", kind, namespace, name)
+        require_helm_owner(meta, "openbao", MANAGED_ISSUER_NAMESPACE)
+        rules = role.get("rules", [])
+        require(not role.get("aggregationRule") and len(rules) == 1 and
+                rules[0].keys() == {"apiGroups", "resources", "resourceNames", "verbs"} and
+                rules[0]["apiGroups"] == [""] and rules[0]["resources"] == [resource] and
+                sorted(rules[0]["resourceNames"]) == names and sorted(rules[0]["verbs"]) == verbs,
+                f"{name}: unexpected OpenBao controller permissions")
+
+        binding_kind = kind + "Binding"
+        binding = read(binding_kind.lower(), name, *scope)
+        meta = live_object(binding, f"{rbac}/v1", binding_kind, namespace, name)
+        require_helm_owner(meta, "openbao", MANAGED_ISSUER_NAMESPACE)
+        require(binding.get("roleRef") == {"apiGroup": rbac, "kind": kind, "name": name} and
+                binding.get("subjects") == [subject], f"{name}: unexpected OpenBao controller binding")
+
+
+def verify_openbao_serving_ca(read, objects, public):
+    namespace, name = MANAGED_ISSUER_NAMESPACE, MANAGED_VAULT_ISSUER
+    issuers = [obj for obj in objects if obj.get("kind") == "Issuer" and
+               obj["metadata"].get("namespace") == namespace and obj["metadata"].get("name") == name]
+    require(len(issuers) == 1, f"{namespace}/{name}: expected one managed HTTPS Vault Issuer")
+    issuer = issuers[0]
+    meta = live_object(issuer, "cert-manager.io/v1", "Issuer", namespace, name)
+    require_helm_owner(meta, "openbao", namespace)
+    vault = issuer.get("spec", {}).get("vault", {})
+    require(vault.get("server") == "https://openbao.prt-openbao.svc.cluster.local:8200" and
+            vault.get("caBundleSecretRef") == {"name": OPENBAO_SERVING_CA, "key": "ca.crt"} and
+            "caBundle" not in vault, f"{namespace}/{name}: unexpected OpenBao serving CA reference")
+
+    verify_openbao_serving_ca_access(read)
+    # The source and trust-manager projection were already checked byte for byte.
+    pem = public["data"]["openbao-server.ca.crt"].encode()
+    secret = read("secret", OPENBAO_SERVING_CA, "-n", namespace)
+    meta = live_object(secret, "v1", "Secret", namespace, OPENBAO_SERVING_CA)
+    require(meta.get("labels") == {"app.kubernetes.io/managed-by": OPENBAO_CONTROLLER} and
+            not any(meta.get(field) for field in ("annotations", "ownerReferences", "finalizers", "generateName")) and
+            secret.get("immutable") is True and secret.get("type") == "Opaque" and not secret.get("stringData") and
+            secret.get("data") == {"ca.crt": base64.b64encode(pem).decode("ascii")},
+            f"{namespace}/{OPENBAO_SERVING_CA}: expected the controller's immutable public CA")
+    print(f"PASS {namespace}/{name} uses {OPENBAO_SERVING_CA} with the projected CA and named controller permissions")
 
 
 def verify(objects, requests, public, managed=None):
@@ -620,6 +678,7 @@ def main():
         print(f"PASS {len(managed)} managed HTTPS Issuer and Certificate bindings")
     else:
         leaves, root = verify(objects, requests, public)
+    verify_openbao_serving_ca(read, objects, public)
     verify_trust_manager_webhook(kube, read, objects, requests, public, leaves)
     probe(kube, leaves, root, "prt-openbao", "openbao", 8200, "/v1/sys/health", 200)
     for path, status in (("/readyz", 200), ("/v2/_catalog", 401), ("/v2/", 401)):

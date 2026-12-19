@@ -21,12 +21,13 @@ const (
 )
 
 type consumerCAGroup struct {
-	namespace string
-	secrets   []cnpgPublicSecret
+	namespace    string
+	secrets      []cnpgPublicSecret
+	beforeCreate func(context.Context) error
 }
 
 // ReconcileConsumerCAs publishes the validated public CA material to the fixed
-// PostgreSQL and Kyverno Secret destinations as those namespaces become active.
+// PostgreSQL, Kyverno and OpenBao Issuer Secret destinations.
 func ReconcileConsumerCAs(ctx context.Context, origin string) error {
 	api, err := openPlatformAPIOrigin(origin)
 	if err != nil {
@@ -88,7 +89,7 @@ func verifiedConsumerCAProfile(now time.Time, read func(string) ([]byte, error))
 	if err != nil {
 		return nil, errors.New("missing the projected OpenBao platform root for consumer CAs")
 	}
-	groups := make([]consumerCAGroup, 0, 3)
+	groups := make([]consumerCAGroup, 0, 4)
 	for _, namespace := range []string{"prt-iori", "prt-kaname"} {
 		profile, err := cnpgProfileForNamespace(namespace)
 		if err != nil {
@@ -124,7 +125,19 @@ func verifiedConsumerCAProfile(now time.Time, read func(string) ([]byte, error))
 	for _, webhook := range webhooks {
 		kyverno.secrets = append(kyverno.secrets, consumerCASecret(kyverno.namespace, webhook.secretName, "tls.crt", webhook.certificate))
 	}
-	return append(groups, kyverno), nil
+	// The catalogue already proved the serving issuer. The open port must
+	// independently confirm this exact trust before the Issuer uses it.
+	serving, err := read(consumerCAServingAnchor)
+	if err != nil || len(serving) == 0 {
+		return nil, errors.New("missing projected OpenBao serving issuer for consumer CAs")
+	}
+	return append(groups, kyverno, consumerCAGroup{
+		namespace: openBaoNamespace,
+		secrets:   []cnpgPublicSecret{consumerCASecret(openBaoNamespace, consumerCAServingName, "ca.crt", serving)},
+		beforeCreate: func(ctx context.Context) error {
+			return verifyConsumerServingCA(ctx, serving)
+		},
+	}), nil
 }
 
 func consumerCASecret(namespace, name, key string, certificate []byte) cnpgPublicSecret {
@@ -150,7 +163,7 @@ func (api *kubernetesAPI) reconcileConsumerCAs(ctx context.Context, groups []con
 			continue
 		}
 		for _, want := range group.secrets {
-			if err := api.reconcileConsumerCA(ctx, want); err != nil {
+			if err := api.reconcileConsumerCA(ctx, want, group.beforeCreate); err != nil {
 				problems = append(problems, fmt.Errorf("consumer CA %s/%s: %w", group.namespace, want.Metadata.Name, err))
 			}
 		}
@@ -188,7 +201,7 @@ func (api *kubernetesAPI) consumerCANamespaceActive(ctx context.Context, name st
 	return true, nil
 }
 
-func (api *kubernetesAPI) reconcileConsumerCA(ctx context.Context, want cnpgPublicSecret) error {
+func (api *kubernetesAPI) reconcileConsumerCA(ctx context.Context, want cnpgPublicSecret, beforeCreate func(context.Context) error) error {
 	path := "/api/v1/namespaces/" + want.Metadata.Namespace + "/secrets/" + want.Metadata.Name
 	var current cnpgPublicSecret
 	err := api.get(ctx, path, &current)
@@ -202,6 +215,11 @@ func (api *kubernetesAPI) reconcileConsumerCA(ctx context.Context, want cnpgPubl
 	}
 	if !errors.Is(err, errKubernetesNotFound) {
 		return err
+	}
+	if beforeCreate != nil {
+		if err := beforeCreate(ctx); err != nil {
+			return err
+		}
 	}
 
 	payload, err := json.Marshal(map[string]any{

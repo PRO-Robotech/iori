@@ -19,6 +19,8 @@ spec:
     - name: ca-manager-or-public-ca
       expression: >-
         request.userInfo.username == 'system:serviceaccount:prt-openbao:openbao-platform-controller' ||
+        (request.namespace == 'prt-openbao' &&
+         (request.operation == 'DELETE' ? oldObject.metadata.name : object.metadata.name) == 'openbao-serving-ca') ||
         (request.namespace in ['prt-iori','prt-kaname','prt-kyverno'] &&
          (request.operation == 'DELETE' ? oldObject.metadata.name : object.metadata.name) in
           ['iori-postgres-ca','kaname-postgres-ca','iori-kyverno-svc.prt-kyverno.svc.kyverno-tls-ca',
@@ -30,6 +32,7 @@ spec:
       expression: "request.userInfo.username == 'system:serviceaccount:prt-openbao:openbao-platform-controller'"
     - name: destination
       expression: >-
+        (request.namespace == 'prt-openbao' && variables.name == 'openbao-serving-ca') ||
         (request.namespace == 'prt-iori' && variables.name == 'iori-postgres-ca') ||
         (request.namespace == 'prt-kaname' && variables.name == 'kaname-postgres-ca') ||
         (request.namespace == 'prt-kyverno' && variables.name in
@@ -54,7 +57,7 @@ spec:
          (!has(object.stringData) || size(object.stringData) == 0) && has(object.data) &&
          size(object.data) == 1 && variables.key in object.data &&
          size(dyn(object.data[variables.key])) > 0)
-      message: Only the OpenBao platform controller can create an immutable public CA for CNPG or Kyverno.
+      message: Only the OpenBao platform controller can create an immutable public CA for cert-manager, CNPG or Kyverno.
       reason: Forbidden
 ---
 apiVersion: admissionregistration.k8s.io/v1

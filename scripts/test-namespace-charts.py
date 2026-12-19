@@ -616,6 +616,42 @@ class NamespaceChartTests(unittest.TestCase):
               for key, bundle in sorted((key, name) for name, (key, targets) in expected_bundles.items()
                                         if "prt-openbao" in targets)),
         ])
+        publisher = "openbao-platform-controller"
+        serving_ca = "openbao-serving-ca"
+        namespace_reader = "openbao-public-ca-namespaces"
+        subject = {"kind": "ServiceAccount", "name": publisher, "namespace": "prt-openbao"}
+        self.assertEqual(controller["serviceAccountName"], publisher)
+        self.assertEqual(docs["Role", serving_ca]["rules"], [{
+            "apiGroups": [""], "resources": ["secrets"], "resourceNames": [serving_ca],
+            "verbs": ["get", "patch", "create"],
+        }])
+        self.assert_rbac_binding(docs, "RoleBinding", serving_ca, "Role", subject)
+        self.assertEqual(docs["ClusterRole", namespace_reader]["rules"], [{
+            "apiGroups": [""], "resources": ["namespaces"],
+            "resourceNames": ["prt-iori", "prt-kaname", "prt-kyverno", "prt-openbao"], "verbs": ["get"],
+        }])
+        self.assert_rbac_binding(docs, "ClusterRoleBinding", namespace_reader, "ClusterRole", subject)
+
+        vault = docs["Issuer", "bao-managed-https-issuer-server"]["spec"]["vault"]
+        self.assertEqual(vault["server"], "https://openbao.prt-openbao.svc.cluster.local:8200")
+        self.assertEqual(vault["caBundleSecretRef"], {"name": serving_ca, "key": "ca.crt"})
+        self.assertNotIn("caBundle", vault)
+        bootstrap = docs["Issuer", "bao-openbao-server"]["spec"]["vault"]
+        self.assertEqual(bootstrap["caBundleSecretRef"], {"name": "openbao-tls", "key": "ca.crt"})
+
+        verify = docs["Job", "bao-certificates-verify"]["spec"]["template"]["spec"]
+        projections = next(v for v in verify["volumes"] if v["name"] == "certificates")["projected"]["sources"]
+        ca_paths = {"openbao-server.issuer.crt", "openbao-transport.ca.crt"}
+        self.assertEqual([source for source in projections
+                          if any(item["path"] in ca_paths for ref in source.values() for item in ref.get("items", ()))], [
+            {"configMap": {"name": "trust-openbao-server",
+                           "items": [{"key": "ca.crt", "path": "openbao-server.issuer.crt"}]}},
+            {"secret": {"name": serving_ca, "items": [{"key": "ca.crt", "path": "openbao-transport.ca.crt"}]}},
+        ])
+        self.assertEqual([source["secret"] for source in projections
+                          if source.get("secret", {}).get("name") == "tls-openbao-server"], [
+            {"name": "tls-openbao-server", "items": [{"key": "tls.crt", "path": "openbao-server.crt"}]},
+        ])
         guard = docs["ValidatingAdmissionPolicy", "iori-public-trust"]["spec"]
         self.assertEqual(guard["failurePolicy"], "Fail")
         self.assertEqual(docs["ValidatingAdmissionPolicyBinding", "iori-public-trust"]["spec"],

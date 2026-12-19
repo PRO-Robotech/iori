@@ -39,7 +39,7 @@
 
 ## Как повторить проверку
 
-В каталоге отчёта выберите контекст уже установленного Kind. Нужны Python 3.11+, пакет `cryptography` с поддержкой `verify_directly_issued_by` и `not_valid_before_utc`, kubectl, чтение Certificate, Issuer, CertificateRequest, ConfigMap, Service и Pod, а также право на перенаправление портов на loopback. Проверка не изменяет ресурсы.
+В каталоге отчёта выберите контекст уже установленного Kind. Нужны Python 3.11+, пакет `cryptography` с поддержкой `verify_directly_issued_by` и `not_valid_before_utc`, kubectl, чтение Certificate, Issuer, CertificateRequest, Bundle, ConfigMap, Service и Pod, а также право на перенаправление портов на loopback. Для сверки доверия к OpenBao дополнительно нужны права GET на публичный Secret, Role и RoleBinding с именем `openbao-serving-ca` в `prt-openbao`, а также на ClusterRole и ClusterRoleBinding с именем `openbao-public-ca-namespaces`. Чтение остальных Secret не требуется. Проверка не изменяет ресурсы.
 
 ```sh
 python3 -IB scripts/test-verify-kind-pki.py

@@ -160,6 +160,8 @@ data:
             "audience": "iori://kind/iori-oauth-initializer", "expirationSeconds": 600, "path": "token",
         }}])
         self.assertEqual(volumes["agent-socket"]["emptyDir"]["medium"], "Memory")
+        home, = [item for item in enroll["volumeMounts"] if item["name"] == "agent-config"]
+        self.assertEqual(home, {"name": "agent-config", "mountPath": "/etc/iori/bao-agent", "readOnly": True})
         hcl_source, ca_source = volumes["agent-config"]["projected"]["sources"]
         self.assertEqual(hcl_source["configMap"]["items"], [{"key": "agent.hcl", "path": "agent.hcl"}])
         self.assertEqual(ca_source, {"configMap": {"name": "trust-openbao-server",

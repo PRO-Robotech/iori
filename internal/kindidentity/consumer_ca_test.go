@@ -5,6 +5,7 @@ package kindidentity
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -24,6 +25,7 @@ const (
 	testConsumerKaname  = "/api/v1/namespaces/prt-kaname/secrets/kaname-postgres-ca"
 	testConsumerApprove = "/api/v1/namespaces/prt-kyverno/secrets/iori-kyverno-svc.prt-kyverno.svc.kyverno-tls-ca"
 	testConsumerCleanup = "/api/v1/namespaces/prt-kyverno/secrets/kyverno-cleanup-controller.prt-kyverno.svc.kyverno-tls-ca"
+	testConsumerServing = "/api/v1/namespaces/prt-openbao/secrets/openbao-serving-ca"
 )
 
 func TestProjectedPlatformTrust(t *testing.T) {
@@ -96,6 +98,7 @@ func TestVerifiedConsumerCAProfile(t *testing.T) {
 		testConsumerKaname:  {"ca.crt", "kaname-postgres.anchor.crt"},
 		testConsumerApprove: {"tls.crt", "kyverno-admission.ca.crt"},
 		testConsumerCleanup: {"tls.crt", "kyverno-cleanup.ca.crt"},
+		testConsumerServing: {"ca.crt", "openbao-server.ca.crt"},
 	}
 	for _, group := range groups {
 		for _, secret := range group.secrets {
@@ -112,6 +115,7 @@ func TestVerifiedConsumerCAProfile(t *testing.T) {
 	wantReads := map[string]int{
 		"root.crt": 1, "iori-postgres.ca.crt": 1, "iori-postgres.anchor.crt": 1,
 		"kaname-postgres.ca.crt": 1, "kaname-postgres.anchor.crt": 1, "kyverno-admission.ca.crt": 1, "kyverno-cleanup.ca.crt": 1,
+		"openbao-server.ca.crt": 1,
 	}
 	if len(expected) != 0 || !maps.Equal(reads, wantReads) {
 		t.Fatal("incomplete public CA profile or unexpected trust inputs")
@@ -123,6 +127,7 @@ func TestVerifiedConsumerCAProfile(t *testing.T) {
 		{"non-self-signed PostgreSQL anchor", "kaname-postgres.anchor.crt", "kaname-postgres.ca.crt"},
 		{"foreign Kyverno issuer", "kyverno-cleanup.ca.crt", "kyverno-admission.ca.crt"},
 		{"wrong platform root", "root.crt", "kyverno-admission.ca.crt"},
+		{"missing OpenBao serving issuer", "openbao-server.ca.crt", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			groups, err := verifiedConsumerCAProfile(time.Now(), func(name string) ([]byte, error) {
@@ -166,7 +171,7 @@ func TestReconcileConsumerCAsCreatesExactObjectsThenReadsOnly(t *testing.T) {
 			replayCalls = append(replayCalls, "GET "+path)
 		}
 	}
-	if len(f.secrets) != 4 || !reflect.DeepEqual(first, firstCalls) || !reflect.DeepEqual(f.requests, replayCalls) {
+	if len(f.secrets) != 5 || !reflect.DeepEqual(first, firstCalls) || !reflect.DeepEqual(f.requests, replayCalls) {
 		t.Fatalf("unexpected first or repeat reconciliation calls: %v / %v", first, f.requests)
 	}
 }
@@ -183,8 +188,8 @@ func TestReconcileConsumerCAsSkipsAbsentAndTerminatingNamespaces(t *testing.T) {
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if len(f.secrets) != 2 || f.secrets[testConsumerApprove].Metadata.UID == "" || f.secrets[testConsumerCleanup].Metadata.UID == "" ||
-		len(f.requests) != 9 || strings.Contains(strings.Join(f.requests, " "), testConsumerIori) ||
+	if len(f.secrets) != 3 || f.secrets[testConsumerApprove].Metadata.UID == "" || f.secrets[testConsumerCleanup].Metadata.UID == "" ||
+		len(f.requests) != 13 || strings.Contains(strings.Join(f.requests, " "), testConsumerIori) ||
 		strings.Contains(strings.Join(f.requests, " "), testConsumerKaname) {
 		t.Fatalf("unexpected calls for excluded namespaces: %v", f.requests)
 	}
@@ -210,10 +215,44 @@ func TestReconcileConsumerCAsRejectsDriftAndContinuesAfterPermissionDenials(t *t
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.secrets[testConsumerCleanup].Metadata.UID == "" || len(f.secrets) != 2 ||
+	if f.secrets[testConsumerCleanup].Metadata.UID == "" || len(f.secrets) != 3 ||
 		strings.Contains(strings.Join(f.requests, " "), "PATCH "+testConsumerIori) ||
 		strings.Contains(strings.Join(f.requests, " "), "PATCH "+testConsumerKaname) {
 		t.Fatalf("partial failure caused unexpected writes: %v", f.requests)
+	}
+}
+
+func TestReconcileConsumerServingCAChecksOnlyBeforeCreation(t *testing.T) {
+	groups := consumerCAFixtureGroups(t)
+	f, api := newConsumerCAFixture(t, groups)
+	calls, active := 0, false
+	groups[len(groups)-1].beforeCreate = func(context.Context) error {
+		calls++
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if len(f.secrets) != 4 || strings.Contains(strings.Join(f.requests, " "), "PATCH "+testConsumerServing) {
+			t.Fatal("the serving probe delayed another destination or ran after a write")
+		}
+		if !active {
+			return errors.New("verified serving health is unavailable")
+		}
+		return nil
+	}
+	if err := api.reconcileConsumerCAs(t.Context(), groups); err == nil || !strings.Contains(err.Error(), "prt-openbao/openbao-serving-ca") || calls != 1 {
+		t.Fatalf("failed health did not withhold just the serving CA: %v", err)
+	}
+	active = true
+	if err := api.reconcileConsumerCAs(t.Context(), groups); err != nil || calls != 2 {
+		t.Fatalf("a confirmed health check did not create the serving CA: %v", err)
+	}
+	active = false
+	if err := api.reconcileConsumerCAs(t.Context(), groups); err != nil || calls != 2 {
+		t.Fatalf("a matching immutable serving CA performed another probe or update: %v", err)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.secrets) != 5 || strings.Count(strings.Join(f.requests, " "), "PATCH "+testConsumerServing) != 1 {
+		t.Fatal("serving CA reconciliation issued an unexpected write")
 	}
 }
 
@@ -236,7 +275,7 @@ func TestReconcileConsumerCAConfirmsAmbiguousWritesAndRejectsReplacement(t *test
 			f.mu.Lock()
 			f.results[testConsumerIori] = tc.result
 			f.mu.Unlock()
-			err := api.reconcileConsumerCA(t.Context(), groups[0].secrets[0])
+			err := api.reconcileConsumerCA(t.Context(), groups[0].secrets[0], nil)
 			if tc.wantError == "" && err != nil || tc.wantError != "" && (err == nil || !strings.Contains(err.Error(), tc.wantError)) {
 				t.Fatalf("unexpected apply result %v", err)
 			}
@@ -259,6 +298,7 @@ func consumerCAFixtureGroups(t *testing.T) []consumerCAGroup {
 	if err != nil {
 		t.Fatal(err)
 	}
+	groups[len(groups)-1].beforeCreate = func(context.Context) error { return nil }
 	return groups
 }
 
@@ -384,7 +424,7 @@ func (f *consumerCAFixture) serveGET(w http.ResponseWriter, path string) {
 		return
 	}
 	switch path {
-	case "/api/v1/namespaces/prt-iori", "/api/v1/namespaces/prt-kaname", "/api/v1/namespaces/prt-kyverno":
+	case "/api/v1/namespaces/prt-iori", "/api/v1/namespaces/prt-kaname", "/api/v1/namespaces/prt-kyverno", "/api/v1/namespaces/prt-openbao":
 		name := strings.TrimPrefix(path, "/api/v1/namespaces/")
 		if phase, exists := f.phases[name]; exists {
 			writeBaoFixtureJSON(w, map[string]any{"apiVersion": "v1", "kind": "Namespace",

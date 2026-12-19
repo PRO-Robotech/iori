@@ -150,9 +150,11 @@ func gatewayEnrollmentTLSPeer(name string) KanameScopedPeer {
 func gatewayAgentCommand(ctx context.Context) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, "/usr/bin/bao", "agent", "-config=/etc/iori/bao-agent/agent.hcl")
 	cmd.Dir = "/"
-	// Agent authenticates through its mounted token file. With nil standard
-	// streams, exec connects the child directly to the null device.
-	cmd.Env = []string{}
+	// OpenBao resolves its CLI configuration before Kubernetes auto-auth. With
+	// no HOME it tries to run a shell through PATH. Give it only the read-only
+	// projection of agent.hcl and ca.crt. No ambient environment or token file
+	// from the parent process is inherited and the standard streams stay nil.
+	cmd.Env = []string{"HOME=/etc/iori/bao-agent"}
 	return cmd
 }
 

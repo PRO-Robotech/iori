@@ -453,6 +453,116 @@ class TrustDistributionTest(unittest.TestCase):
                 PKI.verify_trust_distribution(lambda *args: documents[args])
 
 
+class OpenBaoServingCATest(unittest.TestCase):
+    namespace = "prt-openbao"
+    issuer_name = "bao-managed-https-issuer-server"
+    secret_name = "openbao-serving-ca"
+    cluster_role = "openbao-public-ca-namespaces"
+    secret_query = ("secret", secret_name, "-n", namespace)
+    rbac_api = "rbac.authorization.k8s.io"
+
+    def setUp(self):
+        self.issuer = helm_resource("Issuer", "cert-manager.io/v1", self.issuer_name,
+                                    self.namespace, "openbao", self.namespace)
+        self.vault = {
+            "server": "https://openbao.prt-openbao.svc.cluster.local:8200",
+            "caBundleSecretRef": {"name": self.secret_name, "key": "ca.crt"},
+        }
+        self.issuer["spec"] = {"vault": self.vault}
+        ca = certificate(ec.generate_private_key(ec.SECP256R1()), "Iori Kind openbao-server CA")
+        pem = ca.public_bytes(Encoding.PEM).removesuffix(b"\n")
+        self.public = {"data": {"openbao-server.ca.crt": pem.decode("ascii")}}
+        self.secret = {
+            "apiVersion": "v1", "kind": "Secret", "type": "Opaque", "immutable": True,
+            "metadata": {"name": self.secret_name, "namespace": self.namespace, "uid": "ca-uid",
+                         "resourceVersion": "1",
+                         "labels": {"app.kubernetes.io/managed-by": "openbao-platform-controller"}},
+            "data": {"ca.crt": base64.b64encode(pem).decode("ascii")},
+        }
+        self.documents = {self.secret_query: self.secret}
+        subject = {"kind": "ServiceAccount", "name": "openbao-platform-controller", "namespace": self.namespace}
+        self.rules = {}
+        self.bindings = {}
+        for kind, name, namespace, resource, names, verbs in (
+            ("ClusterRole", self.cluster_role, None, "namespaces",
+             ["prt-iori", "prt-kaname", "prt-kyverno", "prt-openbao"], ["get"]),
+            ("Role", self.secret_name, self.namespace, "secrets", [self.secret_name], ["get", "patch", "create"]),
+        ):
+            scope = ("-n", namespace) if namespace else ()
+            role = helm_resource(kind, f"{self.rbac_api}/v1", name, namespace, "openbao", self.namespace)
+            rule = {"apiGroups": [""], "resources": [resource], "resourceNames": names, "verbs": verbs}
+            role["rules"] = [rule]
+            self.rules[name] = rule
+            self.documents[kind.lower(), name, *scope] = role
+            binding_kind = kind + "Binding"
+            binding = helm_resource(binding_kind, f"{self.rbac_api}/v1", name, namespace, "openbao", self.namespace)
+            binding["roleRef"] = {"apiGroup": self.rbac_api, "kind": kind, "name": name}
+            binding["subjects"] = [dict(subject)]
+            self.bindings[name] = binding
+            self.documents[binding_kind.lower(), name, *scope] = binding
+        self.read = mock.Mock(side_effect=lambda *args: self.documents[args])
+
+    def verify(self):
+        return PKI.verify_openbao_serving_ca(self.read, [self.issuer], self.public)
+
+    def test_verifies_the_single_named_public_secret_after_the_access_and_issuer_checks(self):
+        with redirect_stdout(io.StringIO()) as log:
+            self.verify()
+        self.assertEqual(self.read.call_args_list, [
+            mock.call("clusterrole", self.cluster_role),
+            mock.call("clusterrolebinding", self.cluster_role),
+            mock.call("role", self.secret_name, "-n", self.namespace),
+            mock.call("rolebinding", self.secret_name, "-n", self.namespace),
+            mock.call(*self.secret_query),
+        ])
+        self.assertIn("with the projected CA and named controller permissions", log.getvalue())
+        self.assertNotIn(self.secret["data"]["ca.crt"], log.getvalue())
+
+    def test_refuses_legacy_or_incorrect_issuer_transport_before_reading_a_secret(self):
+        for field, value in (
+            ("caBundleSecretRef", {"name": "tls-openbao-server", "key": "tls.crt"}),
+            ("caBundleSecretRef", {"name": self.secret_name, "key": "tls.crt"}),
+            ("caBundle", "dW5leHBlY3RlZA=="),
+            ("server", "https://openbao.prt-openbao.svc.cluster.local:8215"),
+        ):
+            with self.subTest(field=field, value=value), mock.patch.dict(self.vault, {field: value}):
+                with self.assertRaisesRegex(FAILURE, "unexpected OpenBao serving CA reference"):
+                    self.verify()
+                self.read.assert_not_called()
+
+    def test_refuses_a_substituted_or_unsealed_public_secret(self):
+        for field, value in (
+            ("immutable", False),
+            ("type", "kubernetes.io/tls"),
+            ("data", {**self.secret["data"], "tls.key": "c2Vuc2l0aXZl"}),
+            ("data", {"ca.crt": "Zm9yZWlnbiBDQQ=="}),
+            ("data", {"tls.crt": self.secret["data"]["ca.crt"]}),
+        ):
+            with self.subTest(field=field), mock.patch.dict(self.secret, {field: value}):
+                with self.assertRaisesRegex(FAILURE, "expected the controller's immutable public CA"):
+                    self.verify()
+        with mock.patch.dict(self.secret["metadata"], {"labels": {"app.kubernetes.io/managed-by": "Helm"}}):
+            with self.assertRaisesRegex(FAILURE, "expected the controller's immutable public CA"):
+                self.verify()
+
+    def test_refuses_missing_or_broadened_grants_before_reading_the_public_secret(self):
+        for name, field, value in (
+            (self.cluster_role, "resourceNames", ["prt-iori", "prt-kaname", "prt-kyverno"]),
+            (self.cluster_role, "verbs", ["get", "list"]),
+            (self.secret_name, "resourceNames", [self.secret_name, "tls-openbao-server"]),
+            (self.secret_name, "verbs", ["get", "patch"]),
+            (self.secret_name, "verbs", ["get", "patch", "create", "delete"]),
+        ):
+            with self.subTest(name=name, field=field, value=value), mock.patch.dict(self.rules[name], {field: value}):
+                with self.assertRaisesRegex(FAILURE, "unexpected OpenBao controller permissions"):
+                    self.verify()
+        binding = self.bindings[self.secret_name]
+        with mock.patch.dict(binding["subjects"][0], {"name": "default"}):
+            with self.assertRaisesRegex(FAILURE, "unexpected OpenBao controller binding"):
+                self.verify()
+        self.assertNotIn(mock.call(*self.secret_query), self.read.call_args_list)
+
+
 class TrustManagerWebhookTest(unittest.TestCase):
     def setUp(self):
         name, namespace = PKI.TRUST_MANAGER, PKI.TRUST_NAMESPACE
@@ -565,6 +675,7 @@ class MainTest(unittest.TestCase):
             mock.patch.object(PKI, "output", side_effect=[b"kind-example\n", b'{"items": []}', b'{"items": []}',
                                                          json.dumps({"items": [pod("api-a")]}).encode()]) as output,
             mock.patch.object(PKI, "verify_trust_distribution", return_value={}) as distribution,
+            mock.patch.object(PKI, "verify_openbao_serving_ca") as serving_ca,
             mock.patch.object(PKI, "verify_trust_manager_webhook") as webhook,
             mock.patch.object(PKI, "verify", return_value=(leaves, root)) as verify,
             mock.patch.object(PKI, "probe") as services,
@@ -577,6 +688,7 @@ class MainTest(unittest.TestCase):
 
         verify.assert_called_once_with([], [], {})
         distribution.assert_called_once_with(mock.ANY)
+        serving_ca.assert_called_once_with(mock.ANY, [], {})
         webhook.assert_called_once_with(KUBE, mock.ANY, [], [], {}, leaves)
         self.assertEqual(services.call_args_list, [
             mock.call(KUBE, leaves, root, "prt-openbao", "openbao", 8200, "/v1/sys/health", 200),
@@ -603,6 +715,7 @@ class MainTest(unittest.TestCase):
             mock.patch.object(PKI.sys, "argv", argv),
             mock.patch.object(PKI, "output", side_effect=[b"kind-example\n", b'{"items": []}', b'{"items": []}']),
             mock.patch.object(PKI, "verify_trust_distribution", return_value={}),
+            mock.patch.object(PKI, "verify_openbao_serving_ca") as serving_ca,
             mock.patch.object(PKI, "verify_trust_manager_webhook"),
             mock.patch.dict(PKI.KIND, {"expected_managed_https_certificates": mock.Mock(return_value=managed)}),
             mock.patch.object(PKI, "verify", return_value=(leaves, root)) as verify,
@@ -615,6 +728,7 @@ class MainTest(unittest.TestCase):
             PKI.main()
             PKI.KIND["expected_managed_https_certificates"].assert_called_once_with(mock.ANY, [target])
         verify.assert_called_once_with([], [], {}, managed)
+        serving_ca.assert_called_once_with(mock.ANY, [], {})
         self.assertIn("PASS 1 managed HTTPS Issuer and Certificate bindings", log.getvalue())
 
     def test_rejects_malformed_managed_route_before_reading_resources(self):

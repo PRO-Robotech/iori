@@ -83,7 +83,7 @@ metadata:
 rules:
   - apiGroups: [""]
     resources: [namespaces]
-    resourceNames: [prt-iori, prt-kaname, prt-kyverno]
+    resourceNames: [prt-iori, prt-kaname, prt-kyverno, prt-openbao]
     verbs: [get]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -94,6 +94,30 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
   name: openbao-public-ca-namespaces
+subjects:
+  - {kind: ServiceAccount, name: {{ $name }}, namespace: {{ $namespace }}}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: openbao-serving-ca
+  namespace: {{ $namespace }}
+rules:
+  - apiGroups: [""]
+    resources: [secrets]
+    # The API server separately authorizes create on the same named apply when absent.
+    resourceNames: [openbao-serving-ca]
+    verbs: [get, patch, create]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: openbao-serving-ca
+  namespace: {{ $namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: openbao-serving-ca
 subjects:
   - {kind: ServiceAccount, name: {{ $name }}, namespace: {{ $namespace }}}
 ---

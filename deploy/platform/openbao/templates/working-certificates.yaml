@@ -5,7 +5,7 @@
   (dict "name" "openbao-server" "secret" "tls-openbao-server" "authority" "openbao-server"
     "port" 8215 "trustSecret" "openbao-tls" "trustKey" "ca.crt" "dns" $openbaoDNS "rotation" "Never")
   (dict "name" $issuer "secret" "tls-iori-managed-https-issuer-server" "authority" "backend-servers"
-    "port" 8200 "trustSecret" "tls-openbao-server" "trustKey" "tls.crt" "rotation" "Always"
+    "port" 8200 "trustSecret" "openbao-serving-ca" "trustKey" "ca.crt" "rotation" "Always"
     "dns" (list "iori-managed-https-issuer-owner.prt-openbao.svc.cluster.local")
     "uri" "spiffe://iori-kind.local/owners/iori-managed-https-issuer") -}}
 {{- $verify := "bao-certificates-verify" -}}
@@ -159,8 +159,8 @@ spec:
                   name: trust-{{ .authority }}
                   items: [{key: ca.crt, path: {{ .name }}.issuer.crt}]
               {{- end }}
-              - configMap:
-                  name: trust-openbao-server
+              - secret:
+                  name: openbao-serving-ca
                   items: [{key: ca.crt, path: openbao-transport.ca.crt}]
               - secret:
                   name: iori-kind-openbao-ca

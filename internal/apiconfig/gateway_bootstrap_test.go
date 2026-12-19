@@ -147,9 +147,13 @@ func writeGatewayTestEnrollment(t *testing.T, dir string, profile gatewayEnrollm
 
 func TestGatewayAgentCommandUsesFixedInputAndNoAmbientCredentials(t *testing.T) {
 	t.Setenv("VAULT_TOKEN", "synthetic-token")
+	t.Setenv("BAO_TOKEN", "synthetic-token")
+	t.Setenv("BAO_CONFIG_PATH", "/untrusted")
+	t.Setenv("HOME", "/untrusted")
+	t.Setenv("PATH", "/untrusted")
 	cmd := gatewayAgentCommand(t.Context())
 	if !reflect.DeepEqual(cmd.Args, []string{"/usr/bin/bao", "agent", "-config=/etc/iori/bao-agent/agent.hcl"}) ||
-		cmd.Path != "/usr/bin/bao" || cmd.Dir != "/" || len(cmd.Environ()) != 0 ||
+		cmd.Path != "/usr/bin/bao" || cmd.Dir != "/" || !reflect.DeepEqual(cmd.Environ(), []string{"HOME=/etc/iori/bao-agent"}) ||
 		cmd.Stdin != nil || cmd.Stdout != nil || cmd.Stderr != nil {
 		t.Fatal("Agent command has unexpected arguments, environment or streams")
 	}
