@@ -204,7 +204,6 @@ var kanameCatalog = routeGroup{backend: Catalog, protected: true, rules: []route
 	exact(http.MethodPost, "/iam/v1/accounts", "AccountService_Create"),
 	pattern(http.MethodGet, "/iam/v1/accounts/acc"+resourceIDSuffix+"/memberships", teamMemberRoute),
 	exact(http.MethodPost, "/iam/v1/memberships", "MembershipService_Create"),
-	exact(http.MethodGet, "/iam/v1/me/memberships", "MembershipService_ListMine"),
 	exact(http.MethodPost, "/iam/v1/childRegistrations:register", "ChildRegistrationService_Register"),
 	exact(http.MethodPost, serviceAccounts, "ServiceAccountService_Create"),
 	pattern(http.MethodGet, serviceAccount, "ServiceAccountService_Get"),

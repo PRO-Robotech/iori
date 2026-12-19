@@ -449,7 +449,10 @@ class NamespaceChartTests(unittest.TestCase):
             docs = self.render("kaname", values={"kaname": {"image": IMAGE},
                                                 "authEdge": {"membership": {"enabled": enabled}}})
             rules = docs["HTTPRoute", "kaname-auth-edge"]["spec"]["rules"]
-            selected = [m for rule in rules for m in rule["matches"]
+            matches = [match for rule in rules for match in rule["matches"]]
+            self.assertNotIn(("GET", "/iam/v1/me/memberships"),
+                             [(match["method"], match["path"]["value"]) for match in matches])
+            selected = [m for m in matches
                         if "/iam/v1/accounts" in m["path"]["value"] or m["path"]["value"] == "/iam/v1/memberships"]
             expected = [("POST", "/iam/v1/accounts"), ("POST", "/iam/v1/memberships"),
                         ("GET", "^/iam/v1/accounts/acc[0-9a-hjkmnp-tv-z]{17}/memberships$")]

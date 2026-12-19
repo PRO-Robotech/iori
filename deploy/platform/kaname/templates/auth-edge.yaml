@@ -173,8 +173,6 @@ spec:
           headers:
             - {type: Exact, name: Content-Type, value: application/json}
             - {type: RegularExpression, name: Authorization, value: '(?i)^bearer [A-Za-z0-9._~-]+$'}
-        - method: GET
-          path: {type: Exact, value: /iam/v1/me/memberships}
         {{- end }}
         {{- if $edge.childRegistrationEnabled }}
         {{- range $route := list (dict "type" "Exact" "value" "/iam/v1/childRegistrations:register")

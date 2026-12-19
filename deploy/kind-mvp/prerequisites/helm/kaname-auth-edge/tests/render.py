@@ -60,8 +60,7 @@ REGISTRATION = {
     ("GET", SERVICE_ACCOUNT_KEY_PATH),
     ("POST", SERVICE_ACCOUNT_KEY_PATH),
 }
-MEMBERSHIP = {("POST", "/iam/v1/memberships"), ("GET", "/iam/v1/me/memberships"),
-              ("GET", IAM_OPERATION_PATH)}
+MEMBERSHIP = {("POST", "/iam/v1/memberships"), ("GET", IAM_OPERATION_PATH)}
 GRANT_REVOKE_PATH = r"^/iam/v1/accessBindings/acb[0-9a-hjkmnp-tv-z]{17}:revoke$"
 GRANT_READ_PATH = r"^/iam/v1/accessBindings/acb[0-9a-hjkmnp-tv-z]{17}$"
 PROJECT_GRANTS = {("POST", "/iam/v1/accessBindings"), ("POST", GRANT_REVOKE_PATH), ("GET", GRANT_READ_PATH)}
@@ -461,6 +460,7 @@ class AuthenticationEdgeRender(unittest.TestCase):
                 validate_pinned_crds(resources)
                 actual = rules_by_match(resources)
                 baseline_matches = set(old) if catalog else set(old) - CATALOG
+                self.assertNotIn(("GET", "/iam/v1/me/memberships"), actual)
                 self.assertEqual(set(actual), baseline_matches | STEP_UP | MEMBERSHIP)
                 backends = {r["metadata"]["name"]: r["spec"] for r in resources if r["kind"] == "Backend"}
                 self.assertEqual(backends[RELEASE + "-login"]["kubernetesService"], {"name": "kaname-internal", "port": 9100})

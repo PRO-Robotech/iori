@@ -51,6 +51,7 @@ V68_PLATFORM_KANAME = SCRIPTS / "testdata/iori-kaname-v68-0.2.0.tgz"
 V69_PLATFORM_KANAME = SCRIPTS / "testdata/iori-kaname-v69-0.2.0.tgz"
 # Canonical v70 packages and shared inventory from source commit 044eca450142dfdcb33ee467eb39ee658f66bc2e.
 V70_PLATFORM_FIXTURES = {
+    PLATFORM_KANAME_CHART: SCRIPTS / "testdata/iori-kaname-v70-0.2.0.tgz",
     PLATFORM_IORI_CHART: SCRIPTS / "testdata/iori-v70-0.2.0.tgz",
     PLATFORM_OBSERVABILITY_CHART: SCRIPTS / "testdata/iori-observability-v70-0.2.0.tgz",
 }
@@ -710,8 +711,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         if path in V70_PLATFORM_FIXTURES:
             data = V70_PLATFORM_FIXTURES[path].read_bytes()
         else:
-            # Outside the two application charts, v71 only changed the shared inventory.
-            # Check the reconstructed archive against the original release pin.
+            # Rebuild charts whose only change was the shared inventory and check the original release pin.
             source = SCRIPTS.parent
             item, = (entry for entry in NAMESPACE_CHARTS["installations"](source)
                      if entry.archive == Path(path).name)
@@ -2374,6 +2374,9 @@ class ReleaseComponentsTest(unittest.TestCase):
                 with archive.extractfile(f"iori-kaname/{name}") as packaged:
                     source = SCRIPTS.parent / "deploy/platform/kaname" / name
                     self.assertEqual(packaged.read(), source.read_bytes())
+            with archive.extractfile("iori-kaname/files/authority/iori.iam.yaml") as packaged:
+                source = SCRIPTS.parent / "deploy/kaname/iori.iam.yaml"
+                self.assertEqual(packaged.read(), source.read_bytes())
         chart = self.bundle / HELM_INVENTORY["UNIFIED_IORI_CHART"]
         with tarfile.open(chart, "r:gz") as archive:
             with archive.extractfile("iori/templates/assignment-controller.yaml") as packaged:
@@ -2602,6 +2605,13 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.replace_site_asset(path, V67_PLATFORM_IORI.read_bytes())
         self.update_bundle()
         self.assertIn(f"unexpected namespace chart digest: {path}", self.verify().stderr)
+
+    def test_v70_rejects_the_rechecksummed_v71_kaname_parent_chart(self):
+        v71 = (self.bundle / PLATFORM_KANAME_CHART).read_bytes()
+        self.downgrade_to_v70()
+        self.replace_site_asset(PLATFORM_KANAME_CHART, v71)
+        self.update_bundle()
+        self.assertIn(f"unexpected namespace chart digest: {PLATFORM_KANAME_CHART}", self.verify().stderr)
 
     def test_v70_rejects_the_v69_kaname_parent_chart(self):
         self.downgrade_to_v70()

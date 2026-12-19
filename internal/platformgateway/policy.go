@@ -108,7 +108,6 @@ var catalogPermissions = map[string]permission{
 	"AccountService_Create":             {source: serviceDecision, level: 1},
 	teamMemberRoute:                     {source: pathObject, kind: "account", relation: "viewer", level: 1},
 	"MembershipService_Create":          {source: bodyParent, kind: "account", relation: "editor", level: 2},
-	"MembershipService_ListMine":        {source: serviceDecision, level: 1},
 	"ChildRegistrationService_Register": exactPermission(bodyParent, "project", "admin", ""),
 	"ServiceAccountService_Create":      exactPermission(bodyParent, "account", "service_account_creator", ""),
 	"ServiceAccountService_Get":         exactPermission(pathObject, "iam_service_account", "v_get", ""),

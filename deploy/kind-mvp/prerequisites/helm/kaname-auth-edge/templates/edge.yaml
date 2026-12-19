@@ -196,8 +196,6 @@ spec:
         {{- if $membership.enabled }}
         - method: POST
           path: {type: Exact, value: /iam/v1/memberships}
-        - method: GET
-          path: {type: Exact, value: /iam/v1/me/memberships}
         {{- end }}
         {{- if $.Values.childRegistrationEnabled }}
         {{- range $route := list (dict "type" "Exact" "value" "/iam/v1/childRegistrations:register")
