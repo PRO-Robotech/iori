@@ -91,7 +91,9 @@
   {{- $roles = append $roles (dict "name" "iori_wal_genesis_consumer" "inherit" false) }}
 {{- end }}
 {{- if and $orderBootstrap $unified }}
-  {{- $roles = append $roles (merge (dict "name" "iori_db_order_scope_registrar" "inherit" false) $restrictedRole) }}
+  {{- range $login := list "iori_db_order_scope_registrar" "iori_db_order_scope_directory" }}
+    {{- $roles = append $roles (merge (dict "name" $login "inherit" false) $restrictedRole) }}
+  {{- end }}
 {{- end }}
 {{- $managedRoles := list }}
 {{- $certificateUsers := list "iori_migrate" }}

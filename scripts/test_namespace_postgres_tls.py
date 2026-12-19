@@ -89,6 +89,7 @@ def assert_order_role_tls(test, admin, psql, port, tls, env):
         COMMIT;
     """)
 
+    directory = "iori_db_order_scope_directory"
     registrar = "iori_db_order_scope_registrar"
     scope = "'iori-mvp', 'account', 'project', 'iap-0123456789abcdefg', 'ien-123456789abcdefgh'"
     outcome, generation, writer, reader, confirmed = connect(registrar, rf"""
@@ -102,7 +103,17 @@ def assert_order_role_tls(test, admin, psql, port, tls, env):
     test.assertEqual(reader, writer.replace("iori_dbo_w_", "iori_dbo_r_", 1))
 
     auth_query = "SELECT session_user, ssl AND client_dn IS NOT NULL FROM pg_stat_ssl WHERE pid = pg_backend_pid();"
-    for role, certificate in ((registrar, "iori_controller"), (writer, "iori_controller"), (reader, "iori_proxy")):
+    lookup = f"SELECT outcome, generation, writer_name, reader_name FROM iori_db_order.lookup_scope_directory({scope});"
+    test.assertEqual(connect(directory, lookup, "iori_proxy").split("|")[0], "not_found")
+    enrolled = connect(registrar, rf"""
+        SELECT * FROM iori_db_order.allocate_scope_provider_pair({scope}) \gset
+        SELECT iori_db_order.change_scope_enrollment(false, {scope}, :'generation', :'writer_oid', :'writer_name',
+            :'reader_oid', :'reader_name', 'sha256:' || encode(sha256('tls-registry-test'::bytea),'hex'));
+    """, "iori_controller")
+    test.assertEqual(enrolled, "ok")
+    test.assertEqual(connect(directory, lookup, "iori_proxy"), f"ok|1|{writer}|{reader}")
+    for role, certificate in ((registrar, "iori_controller"), (directory, "iori_proxy"),
+                              (writer, "iori_controller"), (reader, "iori_proxy")):
         with test.subTest(role=role, certificate=certificate):
             test.assertEqual(connect(role, auth_query, certificate), f"{role}|t")
 
@@ -118,6 +129,7 @@ def assert_order_role_tls(test, admin, psql, port, tls, env):
     hba_rejected = "pg_hba.conf rejects connection"
     for role, certificate, mode, rejection in (
         (registrar, "iori_proxy", "verify-full", certificate_rejected),
+        (directory, "iori_controller", "verify-full", certificate_rejected),
         (writer, "iori_proxy", "verify-full", certificate_rejected),
         (reader, "iori_controller", "verify-full", certificate_rejected),
         (undeclared, "iori_controller", "verify-full", hba_rejected),

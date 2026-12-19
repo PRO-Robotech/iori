@@ -31,7 +31,7 @@ IORI_SQL = {
 }
 IORI_DATABASE_ORDER_SQL = (
     *(Path("internal/dborderowner") / name for name in (
-        "schema.sql", "effects.sql", "qualification.sql", "scope_enrollment_grants.sql", "scope_provider.sql",
+        "schema.sql", "effects.sql", "qualification.sql", "scope_enrollment_grants.sql", "scope_provider.sql", "scope_directory.sql",
     )),
     Path("deploy/postgresql/openbao-binding-leases.sql"),
 )

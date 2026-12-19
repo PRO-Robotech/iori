@@ -608,7 +608,18 @@ class NamespaceChartTests(unittest.TestCase):
         self.assertEqual(controller["selector"], {"matchLabels": labels})
         conn = docs["ConfigMap", "iori-postgres-clients"]["data"]["config.json"]
         self.assertIn(labels, json.loads(conn)["clients"])
-        self.assertEqual([line for line in postgres["pg_hba"] if "iori_db_order_" in line and line != rule], [
+        directory = "iori_db_order_scope_directory"
+        permission, = [entry for entry in roles if entry["name"] == directory]
+        self.assertEqual(permission, {**role, "name": directory})
+        self.assertEqual([line for line in postgres["pg_ident"] if directory in line],
+                         [f"iori_proxy iori_proxy {directory}"])
+        directory_rule, = [line for line in postgres["pg_hba"] if directory in line]
+        kind, database, users, peer, method, mapping = directory_rule.split()
+        self.assertEqual((kind, database, peer, method, mapping),
+                         ("hostssl", "iori", "${podselector:iori-proxy}", "cert", "map=iori_proxy"))
+        self.assertIn(directory, users.split(","))
+        self.assertEqual([line for line in postgres["pg_hba"] if "iori_db_order_" in line and line not in
+                          (rule, directory_rule)], [
             "hostssl iori +iori_db_order_runtime ${podselector:iori-controller} cert map=iori_controller_db_order",
             "hostssl iori +iori_db_order_metadata ${podselector:iori-proxy} cert map=iori_proxy_db_order",
         ])
@@ -639,7 +650,7 @@ class NamespaceChartTests(unittest.TestCase):
         files = charts.members(SOURCE, PLAN["iori"])
         owners = SOURCE / "internal/dborderowner"
         paths = [owners / filename for filename in
-                 ("schema.sql", "effects.sql", "qualification.sql", "scope_enrollment_grants.sql", "scope_provider.sql")]
+                 ("schema.sql", "effects.sql", "qualification.sql", "scope_enrollment_grants.sql", "scope_provider.sql", "scope_directory.sql")]
         paths.append(SOURCE / "deploy/postgresql/openbao-binding-leases.sql")
         self.assertEqual({key: data for key, data in files.items()
                           if key.startswith("files/kind/sql/database-order/")},
