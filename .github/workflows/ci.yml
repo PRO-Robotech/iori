@@ -5,7 +5,7 @@ name: CI
 on:
   pull_request:
   push:
-    branches: [main, codex/iori-dockerhub-1f7d84f6]
+    branches: [main, codex/iori-dockerhub-a57716f0]
 
 permissions:
   contents: read
@@ -22,7 +22,7 @@ jobs:
         shell: bash
     env:
       # A publication commit supplies the workflow. The release embeds the earlier source SHA.
-      SOURCE_REVISION: ${{ github.event_name == 'push' && github.ref == 'refs/heads/codex/iori-dockerhub-1f7d84f6' && '1f7d84f68f1a7075dd093d96b5360d0b79d1057a' || github.sha }}
+      SOURCE_REVISION: ${{ github.event_name == 'push' && github.ref == 'refs/heads/codex/iori-dockerhub-a57716f0' && 'a57716f02925559c9116598922d74c6a684b4939' || github.sha }}
       GOENV: 'off'
       GOTOOLCHAIN: local
       GOWORK: 'off'
@@ -102,12 +102,12 @@ jobs:
     if: >-
       github.repository == 'PRO-Robotech/iori' &&
       github.event_name == 'push' && !github.event.deleted &&
-      github.ref == 'refs/heads/codex/iori-dockerhub-1f7d84f6'
+      github.ref == 'refs/heads/codex/iori-dockerhub-a57716f0'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    concurrency: dockerhub-iori-1f7d84f6
+    concurrency: dockerhub-iori-a57716f0
     env:
-      SOURCE_REVISION: 1f7d84f68f1a7075dd093d96b5360d0b79d1057a
+      SOURCE_REVISION: a57716f02925559c9116598922d74c6a684b4939
       GOENV: 'off'
       GOTOOLCHAIN: local
       GOWORK: 'off'
@@ -138,7 +138,7 @@ jobs:
           VERIFIED_SHA256: ${{ needs.verify.outputs.archive_sha256 }}
         run: |
           set -euo pipefail
-          test "$VERIFIED_SHA256" = 0ed344fe0d02ffc581120420b1c2a1f8fe2a202a2f18b5526033228cb42fce3f
+          test "$VERIFIED_SHA256" = 36c45c5b2a7368aab12ac2241fd6b15fc1588c11e1bac3a625d7d2c6c7d0d946
           test "$(git rev-parse HEAD)" = "$SOURCE_REVISION"
           epoch=$(git show -s --format=%ct "$SOURCE_REVISION")
           bundle="$RUNNER_TEMP/components"
@@ -188,6 +188,6 @@ jobs:
           done < "$RUNNER_TEMP/images.txt"
           python3 -IB .github/scripts/publish-dockerhub.py "$scratch/oci" | diff -u "$RUNNER_TEMP/images.txt" -
           {
-            echo '### Docker Hub · Iori 1f7d84f6 · linux/amd64'
+            echo '### Docker Hub · Iori a57716f0 · linux/amd64'
             sed 's/^/- /' "$RUNNER_TEMP/images.txt"
           } >> "$GITHUB_STEP_SUMMARY"
