@@ -47,7 +47,7 @@ func TestIoriProjectCatalogUsesOnlyTheSelectedUsersRegistration(t *testing.T) {
 	}
 
 	var requests atomic.Int32
-	var foreignUser, directGrant, largePage atomic.Bool
+	var foreignUser, directGrant, largePage, accountFilter atomic.Bool
 	const partnerAccount = "acc00000000000000009"
 	const partnerProject = "prj00000000000000009"
 	var registrationToken atomic.Pointer[string]
@@ -66,10 +66,15 @@ func TestIoriProjectCatalogUsesOnlyTheSelectedUsersRegistration(t *testing.T) {
 				user = otherUser
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"subject": "user:" + user, "userId": user,
-				"accounts": []map[string]string{{"accountId": adminProjectAccount, "accountName": accountName}}})
+				"email": "sensitive@example.invalid", "systemAdmin": true,
+				"accounts": []map[string]any{{"accountId": adminProjectAccount, "accountName": accountName, "roles": []string{"sensitive-iam-role"}}}})
 		case "/iam/v1/projects":
-			if r.URL.RawQuery != "pageSize=25" {
-				t.Error("project catalog must include direct grants")
+			expectedQuery := "pageSize=25"
+			if accountFilter.Load() {
+				expectedQuery = "accountId=" + adminProjectAccount + "&" + expectedQuery
+			}
+			if r.URL.RawQuery != expectedQuery {
+				t.Error("project catalog used an incorrect account filter")
 			}
 			if largePage.Load() {
 				labels := make(map[string]string, 64)
@@ -154,7 +159,7 @@ func TestIoriProjectCatalogUsesOnlyTheSelectedUsersRegistration(t *testing.T) {
 
 	checkLogin := func(t *testing.T, hint string) {
 		t.Helper()
-		projects, err := listIoriProjects(t.Context(), name)
+		projects, err := listIoriProjects(t.Context(), name, "")
 		if err == nil || !strings.Contains(err.Error(), hint) || len(projects) != 0 || requests.Load() != 0 {
 			t.Fatal("expected a login hint without a Kaname request or projects")
 		}
@@ -189,9 +194,51 @@ func TestIoriProjectCatalogUsesOnlyTheSelectedUsersRegistration(t *testing.T) {
 	}
 
 	want := ioriclient.KanameProject{ID: adminProjectFixtureID, Name: projectName, AccountID: adminProjectAccount, AccountName: accountName}
+	t.Run("get accounts only discloses names and ids from WhoAmI", func(t *testing.T) {
+		for _, tc := range []struct {
+			args, expected string
+			code           int32
+			calls          int32
+		}{
+			{"get accounts", "Personal", 0, 1},
+			{"get account " + adminProjectAccount + " -o wide", adminProjectAccount, 0, 1},
+			{"get accounts -o name", "account/" + adminProjectAccount, 0, 1},
+			{"get accounts -o json", `{"accounts":[{"accountId":"` + adminProjectAccount + `","name":"Personal"}]}`, 0, 1},
+			{"get account/" + adminProjectAccount + " -o json", `{"accountId":"` + adminProjectAccount + `","name":"Personal"}`, 0, 1},
+			{"get account/" + partnerAccount, "", 1, 1},
+			{"get project/" + adminProjectFixtureID + " -o json", `"projectId":"` + adminProjectFixtureID + `"`, 0, 2},
+			{"get project " + partnerProject, "", 1, 2},
+		} {
+			before := requests.Load()
+			var out, diag bytes.Buffer
+			code := run(t.Context(), append(strings.Fields(tc.args), "--profile", name), &out, &diag)
+			if int32(code) != tc.code || (code == 0 && diag.Len() != 0) || (code != 0 && (out.Len() != 0 || diag.Len() == 0)) ||
+				!strings.Contains(out.String(), tc.expected) || strings.Contains(out.String()+diag.String(), "sensitive") ||
+				strings.Contains(out.String(), "systemAdmin") || strings.Contains(out.String(), nativeToken) || requests.Load() != before+tc.calls {
+				t.Fatalf("unexpected account/project scope or metadata for %q: code %d, %d bytes", tc.args, code, out.Len())
+			}
+		}
+	})
+	t.Run("explicit filter is checked before rendering", func(t *testing.T) {
+		accountFilter.Store(true)
+		defer accountFilter.Store(false)
+		defer directGrant.Store(false)
+		for _, mixed := range []bool{false, true} {
+			directGrant.Store(mixed)
+			var out, diag bytes.Buffer
+			code := run(t.Context(), []string{"get", "projects", "--account", adminProjectAccount, "--profile", name}, &out, &diag)
+			if !mixed && (code != 0 || !strings.Contains(out.String(), adminProjectFixtureID) || diag.Len() != 0) {
+				t.Fatal("missing visible project in selected account")
+			}
+			if mixed && (code != 1 || out.Len() != 0 || strings.Contains(diag.String(), partnerProject)) {
+				t.Fatal("displayed a project returned for a different account")
+			}
+		}
+	})
 	t.Run("selected profile returns the current projects", func(t *testing.T) {
-		projects, err := listIoriProjects(t.Context(), name)
-		if err != nil || len(projects) != 1 || projects[0] != want || requests.Load() != 2 {
+		before := requests.Load()
+		projects, err := listIoriProjects(t.Context(), name, "")
+		if err != nil || len(projects) != 1 || projects[0] != want || requests.Load() != before+2 {
 			t.Fatalf("unexpected project catalog result: %v", err)
 		}
 	})
@@ -237,7 +284,7 @@ func TestIoriProjectCatalogUsesOnlyTheSelectedUsersRegistration(t *testing.T) {
 		before := requests.Load()
 		directGrant.Store(true)
 		defer directGrant.Store(false)
-		projects, err := listIoriProjects(t.Context(), name)
+		projects, err := listIoriProjects(t.Context(), name, "")
 		if err != nil || len(projects) != 1 || projects[0] != (ioriclient.KanameProject{ID: partnerProject, AccountID: partnerAccount, Name: "Shared"}) || requests.Load() != before+2 {
 			t.Fatal("missing directly shared project or unexpected account disclosure")
 		}
@@ -249,7 +296,7 @@ func TestIoriProjectCatalogUsesOnlyTheSelectedUsersRegistration(t *testing.T) {
 	t.Run("Kaname response for another user stops account lookup", func(t *testing.T) {
 		before := requests.Load()
 		foreignUser.Store(true)
-		projects, err := listIoriProjects(t.Context(), name)
+		projects, err := listIoriProjects(t.Context(), name, "")
 		if err == nil || !strings.Contains(err.Error(), "different user") || len(projects) != 0 || requests.Load() != before+1 {
 			t.Fatal("an unexpected Kaname user was allowed to reach project lookup")
 		}

@@ -177,7 +177,7 @@ func TestAdminProjectListsVisibleProjectsAndReusesVerifiedGrantReceipt(t *testin
 		t.Fatal(err)
 	}
 	t.Cleanup(client.CloseIdleConnections)
-	if projects, err := client.ListKanameProjects(t.Context(), adminProjectSubject); err != nil || len(projects) != 1 ||
+	if projects, err := client.ListKanameProjects(t.Context(), adminProjectSubject, ""); err != nil || len(projects) != 1 ||
 		projects[0].ID != adminProjectFixtureID || projects[0].AccountID != adminProjectAccount {
 		t.Fatalf("incomplete identity-scoped project catalog: %v", err)
 	}

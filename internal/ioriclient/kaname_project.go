@@ -44,9 +44,15 @@ type KanameProject struct {
 	AccountName string `json:"accountName"`
 }
 
-// ListKanameProjects reads the accounts and projects visible to the verified
-// human subject. Kaname makes all access decisions on its public surface.
-func (c *ChildRegistrationClient) ListKanameProjects(ctx context.Context, subject string) ([]KanameProject, error) {
+// KanameAccount is limited to the tenant switcher fields used by Iori.
+type KanameAccount struct {
+	ID   string `json:"accountId"`
+	Name string `json:"name"`
+}
+
+// ListKanameAccounts verifies the user before exposing account metadata.
+// Do not copy the rest of WhoAmI (email, cluster flags, IAM roles).
+func (c *ChildRegistrationClient) ListKanameAccounts(ctx context.Context, subject string) ([]KanameAccount, error) {
 	var me iamv1.WhoAmIResponse
 	if err := c.projectRequest(ctx, http.MethodGet, "/iam/v1/me", nil, nil, subject, projectReadLimit, &me); err != nil {
 		return nil, err
@@ -54,20 +60,39 @@ func (c *ChildRegistrationClient) ListKanameProjects(ctx context.Context, subjec
 	if me.GetSubject() != subject || me.GetSubject() != "user:"+me.GetUserId() || !ids.IsValid(me.GetUserId(), "usr") {
 		return nil, protocolError("Kaname project catalog returned a different user")
 	}
-	// A direct grant on one project does not imply membership of its
-	// parent account. Use WhoAmI only to label accounts already visible to
-	// this user. ProjectService.List authorizes the projects themselves.
-	accountNames := make(map[string]string, len(me.GetAccounts()))
+	accounts := make([]KanameAccount, 0, len(me.GetAccounts()))
+	seen := make(map[string]bool, len(me.GetAccounts()))
 	for _, account := range me.GetAccounts() {
 		id := account.GetAccountId()
-		if _, duplicate := accountNames[id]; duplicate || !ids.IsValid(id, "acc") {
-			return nil, protocolError("Kaname project catalog returned an invalid account")
+		if seen[id] || !ids.IsValid(id, "acc") {
+			return nil, protocolError("Kaname catalog returned an invalid account")
 		}
-		accountNames[id] = account.GetAccountName()
+		seen[id] = true
+		accounts = append(accounts, KanameAccount{ID: id, Name: account.GetAccountName()})
+	}
+	return accounts, nil
+}
+
+// ListKanameProjects relies on ProjectService.List to authorize projects.
+// A direct grant can make a project visible without Account membership.
+func (c *ChildRegistrationClient) ListKanameProjects(ctx context.Context, subject, accountFilter string) ([]KanameProject, error) {
+	if accountFilter != "" && !ids.IsValid(accountFilter, "acc") {
+		return nil, inputError("invalid Kaname account ID")
+	}
+	accounts, err := c.ListKanameAccounts(ctx, subject)
+	if err != nil {
+		return nil, err
+	}
+	accountNames := make(map[string]string, len(accounts))
+	for _, account := range accounts {
+		accountNames[account.ID] = account.Name
 	}
 	projects := make([]KanameProject, 0)
 	seenProjects, seenTokens := map[string]bool{}, map[string]bool{}
 	query := url.Values{"pageSize": {strconv.Itoa(projectCatalogPageSize)}}
+	if accountFilter != "" {
+		query.Set("accountId", accountFilter)
+	}
 	for {
 		var page iamv1.ListProjectsResponse
 		if err := c.projectRequest(ctx, http.MethodGet, "/iam/v1/projects", query, nil, subject, projectCatalogPageLimit, &page); err != nil {
@@ -78,7 +103,7 @@ func (c *ChildRegistrationClient) ListKanameProjects(ctx context.Context, subjec
 		}
 		for _, project := range page.GetProjects() {
 			id, accountID := project.GetId(), project.GetAccountId()
-			if !ids.IsValid(id, "prj") || !ids.IsValid(accountID, "acc") || project.GetName() == "" || seenProjects[id] {
+			if !ids.IsValid(id, "prj") || !ids.IsValid(accountID, "acc") || (accountFilter != "" && accountID != accountFilter) || project.GetName() == "" || seenProjects[id] {
 				return nil, protocolError("Kaname returned an invalid or repeated project")
 			}
 			seenProjects[id] = true

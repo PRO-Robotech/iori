@@ -1,0 +1,253 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/url"
+	"slices"
+	"strconv"
+	"strings"
+	"text/tabwriter"
+	"unicode/utf8"
+
+	"github.com/PRO-Robotech/corelib/validate"
+
+	"github.com/PRO-Robotech/iori/internal/cliwait"
+	"github.com/PRO-Robotech/iori/internal/ioriclient"
+	"github.com/PRO-Robotech/iori/internal/spec"
+	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
+)
+
+type describedEnvironment struct {
+	ID            string `json:"id"`
+	Name          string `json:"name"`
+	AccountID     string `json:"accountId"`
+	ProjectID     string `json:"projectId"`
+	ApplicationID string `json:"applicationId"`
+	Registration  string `json:"registration"`
+	CreatedAt     string `json:"createdAt,omitempty"`
+}
+
+type describedComponent struct {
+	ID               string `json:"id"`
+	Kind             string `json:"kind"`
+	State            string `json:"state"`
+	VerifiedEndpoint string `json:"verifiedEndpoint,omitempty"`
+}
+
+type environmentDescription struct {
+	Environment     describedEnvironment `json:"environment"`
+	SpecState       string               `json:"specState,omitempty"`
+	Revision        int64                `json:"revision,string,omitempty"`
+	DesiredRevision int64                `json:"desiredRevision,string,omitempty"`
+	State           string               `json:"state,omitempty"`
+	Result          string               `json:"result,omitempty"`
+	NextAction      string               `json:"nextAction"`
+	Hint            string               `json:"hint,omitempty"`
+	ObservedAt      string               `json:"observedAt,omitempty"`
+	Components      []describedComponent `json:"components,omitempty"`
+}
+
+func runDescribeEnvironment(ctx context.Context, cmd command, stdout, stderr io.Writer) int {
+	session, code, err := profileClient(ctx, cmd.profile, boundReads)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return code
+	}
+	defer session.client.CloseIdleConnections()
+	view, meta, err := session.client.GetEnvironment(ctx, cmd.resourceID)
+	if err != nil {
+		writeRequestError(stderr, meta, err)
+		return ioriclient.ExitCode(err)
+	}
+
+	env := view.GetEnvironment()
+	if validate.Name("name", env.GetName()) != nil {
+		writeRequestError(stderr, meta, errors.New("invalid Iori environment name"))
+		return 1
+	}
+	description := environmentDescription{
+		Environment: describedEnvironment{
+			ID: env.GetId(), Name: env.GetName(), AccountID: env.GetAccountId(),
+			ProjectID: env.GetProjectId(), ApplicationID: env.GetApplicationId(),
+			Registration: env.GetRegistration(), CreatedAt: catalogCreated(env.GetCreatedAt()),
+		},
+		SpecState: view.GetSpecState(),
+	}
+	switch description.SpecState {
+	case "":
+		// The client only accepts an absent specState for a pending registration.
+		description.NextAction = "resume_registration"
+	case "absent":
+		description.NextAction = "deploy"
+	case "present":
+		revision := view.GetCurrent().GetRevision()
+		// Describe is a read, so a confirmed failure, a superseded revision
+		// and ongoing reconciliation are all useful results. The ready path
+		// must pass the same complete and fresh proof as deploy --wait.
+		snapshot, err := cliwait.ReadReady(ctx, session.client, cmd.resourceID, revision)
+		if err != nil && !errors.Is(err, cliwait.ErrNotReady) && !errors.Is(err, cliwait.ErrAttemptFailed) && !errors.Is(err, cliwait.ErrSuperseded) {
+			writeRequestError(stderr, snapshot.Meta, err)
+			return cliwait.ExitCode(err)
+		}
+		if err := description.setStatus(snapshot.Status, revision); err != nil {
+			writeRequestError(stderr, snapshot.Meta, err)
+			return 1
+		}
+	}
+
+	description.Hint = description.nextActionHint()
+	if err := description.write(stdout, cmd.output); err != nil {
+		fmt.Fprintln(stderr, "cannot write the Iori response")
+		return 1
+	}
+	return 0
+}
+
+func (description *environmentDescription) setStatus(status *ioriv1.RevisionStatus, revision int64) error {
+	env, address := description.Environment, status.GetAddress()
+	if status.GetRevision() != revision || address.GetEnvironmentId() != env.ID ||
+		address.GetApplicationId() != env.ApplicationID || address.GetProjectId() != env.ProjectID ||
+		address.GetAccountId() != env.AccountID {
+		return errors.New("Iori revision status does not match the selected environment and revision")
+	}
+	description.Revision = revision
+	description.DesiredRevision = status.GetDesiredRevision()
+	description.NextAction = status.GetNextAction()
+	description.State = status.GetState()
+	description.Result = status.GetResult()
+
+	observation := status.GetLastObservation()
+	components := observation.GetComponents()
+	if len(components) == 0 {
+		return nil
+	}
+	invalid := errors.New("invalid Iori component status")
+	if observation.GetSpecRevision() != revision || len(components) > spec.MaxComponents {
+		return invalid
+	}
+	description.ObservedAt = catalogCreated(observation.GetObservedAt())
+	seen := make(map[string]bool, len(components))
+	for _, component := range components {
+		row := describedComponent{ID: component.GetComponentId(), Kind: component.GetKind(), State: component.GetState()}
+		if !spec.ValidComponentID(row.ID) || seen[row.ID] {
+			return invalid
+		}
+		seen[row.ID] = true
+		switch row.Kind {
+		case "web", "worker", "job":
+		default:
+			return invalid
+		}
+		switch row.State {
+		case "pending", "ready", "retrying", "failed", "running", "succeeded", "unknown":
+		default:
+			return invalid
+		}
+		if endpoint := component.GetVerifiedEndpoint(); endpoint != "" && status.GetState() == "ready" {
+			route := component.GetRoute()
+			serving := route.GetServingRevisions()
+			if row.Kind != "web" || row.State != "ready" || route.GetState() != "current" ||
+				len(serving) != 1 || serving[0] != revision || !describeEndpointSafe(endpoint) {
+				return errors.New("invalid Iori verified endpoint")
+			}
+			if !slices.ContainsFunc(status.GetLastVerified().GetComponents(), func(other *ioriv1.ComponentStatus) bool {
+				return other.GetComponentId() == row.ID && other.GetVerifiedEndpoint() == endpoint
+			}) {
+				return errors.New("Iori verified endpoints do not match")
+			}
+			row.VerifiedEndpoint = endpoint
+		}
+		description.Components = append(description.Components, row)
+	}
+	return nil
+}
+
+func describeEndpointSafe(raw string) bool {
+	if len(raw) > 512 || !strings.HasPrefix(raw, "https://") || strings.ContainsAny(raw, "?#\\") ||
+		strings.IndexFunc(raw, func(r rune) bool { return r < '!' || r > '~' }) >= 0 {
+		return false
+	}
+	endpoint, err := url.Parse(raw)
+	if err != nil || endpoint.User != nil || endpoint.String() != raw || !utf8.ValidString(endpoint.Path) ||
+		strings.IndexFunc(endpoint.Path, func(r rune) bool { return r == '\\' || !strconv.IsPrint(r) }) >= 0 {
+		return false
+	}
+	_, err = ioriclient.NormalizeOrigin("https://" + endpoint.Host)
+	return err == nil
+}
+
+func (description environmentDescription) nextActionHint() string {
+	id := description.Environment.ID
+	switch description.NextAction {
+	case "resume_registration":
+		return "Finish registration with iori resume --intent-file PATH using the original intent."
+	case "deploy":
+		return fmt.Sprintf("Deploy a spec with iori deploy --env %s --spec FILE.", id)
+	case "wait":
+		return fmt.Sprintf("Watch this revision with iori status --env %s --revision %d --watch.", id, description.Revision)
+	case "contact_platform_operator":
+		return "Contact the platform operator with the environment ID and revision."
+	case "fix_spec":
+		return fmt.Sprintf("Review the saved spec with iori spec show --env %s --revision %d.", id, description.Revision)
+	case "contact_dependency_owner":
+		return "Contact the dependency owner with the environment ID and revision."
+	case "inspect_desired_revision":
+		return fmt.Sprintf("Inspect the desired revision with iori status --env %s --revision %d.", id, description.DesiredRevision)
+	default:
+		return ""
+	}
+}
+
+func (description environmentDescription) write(out io.Writer, format string) error {
+	if format == "json" {
+		return json.NewEncoder(out).Encode(description)
+	}
+	var buffer bytes.Buffer
+	tw := tabwriter.NewWriter(&buffer, 0, 4, 2, ' ', 0)
+	env := description.Environment
+	fmt.Fprintf(tw, "Name:\t%s\nID:\t%s\nAccount ID:\t%s\nProject ID:\t%s\nApp ID:\t%s\nRegistration:\t%s\n",
+		env.Name, env.ID, env.AccountID, env.ProjectID, env.ApplicationID, env.Registration)
+	if env.CreatedAt != "" {
+		fmt.Fprintf(tw, "Created:\t%s\n", env.CreatedAt)
+	}
+	if description.SpecState != "" {
+		fmt.Fprintf(tw, "Spec:\t%s\n", description.SpecState)
+	}
+	if description.Revision > 0 {
+		fmt.Fprintf(tw, "Revision:\t%d\nState:\t%s\nResult:\t%s\n", description.Revision, description.State, description.Result)
+		if description.DesiredRevision != description.Revision {
+			fmt.Fprintf(tw, "Desired revision:\t%d\n", description.DesiredRevision)
+		}
+	}
+	fmt.Fprintf(tw, "Next action:\t%s\n", description.NextAction)
+	if description.Hint != "" {
+		fmt.Fprintln(tw, description.Hint)
+	}
+	if err := tw.Flush(); err != nil {
+		return err
+	}
+	if len(description.Components) != 0 {
+		fmt.Fprint(&buffer, "\nLast observed components")
+		if description.ObservedAt != "" {
+			fmt.Fprintf(&buffer, " (%s)", description.ObservedAt)
+		}
+		fmt.Fprintln(&buffer)
+		table := resourceTable{header: []string{"ID", "KIND", "STATE", "VERIFIED ENDPOINT"}}
+		for _, component := range description.Components {
+			table.add(component.ID, component.Kind, component.State, component.VerifiedEndpoint)
+		}
+		if err := table.write(&buffer, "table"); err != nil {
+			return err
+		}
+	}
+	_, err := buffer.WriteTo(out)
+	return err
+}

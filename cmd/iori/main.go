@@ -31,7 +31,9 @@ const usage = `Usage:
   iori profile set NAME --api-url HTTPS_ORIGIN --portal-url HTTPS_ORIGIN [--ca-file PATH] [--trust-file PATH]
   iori auth login [--vault | --registration] [--profile NAME] [--acr ACR] [--no-browser [--callback-port PORT]]
   iori auth status [--profile NAME] [-o table|json]
-  iori get projects|apps|envs [--project ID | --app ID] [-o table|wide|name|json]
+  iori get accounts | iori get projects [--account ACCOUNT_ID] [-o table|wide|name|json]
+  iori get account ACCOUNT_ID | iori get project PROJECT_ID [-o table|wide|name|json]
+  iori get apps --project PROJECT_ID | iori get envs --app APP_ID [-o table|wide|name|json]
   iori get app APP_ID | iori get env ENV_ID [-o table|wide|name|json]
   iori get databases|secrets|configs --env ENV_ID [-o table|wide|name|json]
   iori get secret SECRET_ID | iori get config CONFIG_ID [-o table|wide|name|json]
@@ -46,6 +48,7 @@ const usage = `Usage:
   iori spec show --env ID --revision N
   iori audit list --env ID [--page-size N] [--page-token TOKEN]
   iori operation get --id ID
+  iori describe env ENV_ID [-o table|json]
   iori status --env ID [--revision N] [--watch --timeout 10m]
   iori logs ingress --env ID [--since 5m | --start UNIX --end UNIX] [--limit N]
   iori logs build --env ID [--since 5m | --start UNIX --end UNIX] [--limit N]
@@ -139,8 +142,10 @@ func runStandardCommand(ctx context.Context, args []string, inside bool, stdout,
 
 func runParsedCommand(ctx context.Context, cmd command, stdout, stderr io.Writer) int {
 	switch cmd.name {
-	case "project list":
-		return runGetProjects(ctx, cmd, stdout, stderr)
+	case "account list", "project list":
+		return runGetKanameCatalog(ctx, cmd, stdout, stderr)
+	case "env describe":
+		return runDescribeEnvironment(ctx, cmd, stdout, stderr)
 	case "auth status":
 		return runAuthStatus(ctx, cmd, stdout, stderr)
 	case "auth login":
@@ -276,8 +281,19 @@ func parseCommand(args []string) (command, error) {
 	if profile == "" {
 		profile = "default"
 	}
-	if cmd.name == "get" {
+	switch cmd.name {
+	case "get":
 		return parseGet(args, profile)
+	case "describe":
+		query, err := parseGet(args, profile)
+		if errors.Is(err, flag.ErrHelp) {
+			return cmd, flag.ErrHelp
+		}
+		if err != nil || query.name != "env get" || (query.output != "table" && query.output != "json") {
+			return cmd, errors.New("use iori describe env ENV_ID [-o table|json]. Find the ID with iori get envs --app APP_ID")
+		}
+		query.name = "env describe"
+		return query, nil
 	}
 	flags := flag.NewFlagSet(cmd.name, flag.ContinueOnError)
 	flags.SetOutput(io.Discard)

@@ -29,23 +29,55 @@ type projectCatalog struct {
 	registrationOrigin string
 }
 
-func listIoriProjects(ctx context.Context, profileName string) ([]ioriclient.KanameProject, error) {
-	catalog, err := readProjectCatalog(ctx, profileName)
-	switch {
-	case errors.Is(err, errProjectCatalogFileMode):
-		return nil, fmt.Errorf("%w. Unset IORI_TOKEN_FILE and IORI_VAULT_* before running iori auth login and iori auth login --registration for the selected profile", err)
-	case errors.Is(err, errProjectCatalogPrimaryLogin):
-		return nil, fmt.Errorf("%w. Run iori auth login --profile %s", err, profileName)
-	case ioriclient.ExitCode(err) == 3:
-		return nil, fmt.Errorf("%w. Run iori auth login --registration --profile %s with the current Iori user", err, profileName)
-	case err != nil:
-		return nil, err
+func listIoriProjects(ctx context.Context, profileName, accountFilter string) ([]ioriclient.KanameProject, error) {
+	catalog, err := readProjectCatalog(ctx, profileName, accountFilter)
+	if err != nil {
+		return nil, catalogLoginHint(profileName, err)
 	}
 	defer catalog.kaname.CloseIdleConnections()
 	return catalog.projects, nil
 }
 
-func readProjectCatalog(ctx context.Context, name string) (*projectCatalog, error) {
+func listIoriAccounts(ctx context.Context, profileName string) ([]ioriclient.KanameAccount, error) {
+	catalog, err := openKanameCatalog(ctx, profileName)
+	if err != nil {
+		return nil, catalogLoginHint(profileName, err)
+	}
+	defer catalog.kaname.CloseIdleConnections()
+	accounts, err := catalog.kaname.ListKanameAccounts(ctx, "user:"+catalog.userID)
+	if err != nil {
+		return nil, catalogLoginHint(profileName, err)
+	}
+	return accounts, nil
+}
+
+func catalogLoginHint(profileName string, err error) error {
+	switch {
+	case errors.Is(err, errProjectCatalogFileMode):
+		return fmt.Errorf("%w. Unset IORI_TOKEN_FILE and IORI_VAULT_* before running iori auth login and iori auth login --registration for the selected profile", err)
+	case errors.Is(err, errProjectCatalogPrimaryLogin):
+		return fmt.Errorf("%w. Run iori auth login --profile %s", err, profileName)
+	case ioriclient.ExitCode(err) == 3:
+		return fmt.Errorf("%w. Run iori auth login --registration --profile %s with the current Iori user", err, profileName)
+	default:
+		return err
+	}
+}
+
+func readProjectCatalog(ctx context.Context, name, accountFilter string) (*projectCatalog, error) {
+	catalog, err := openKanameCatalog(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+	catalog.projects, err = catalog.kaname.ListKanameProjects(ctx, "user:"+catalog.userID, accountFilter)
+	if err != nil {
+		catalog.kaname.CloseIdleConnections()
+		return nil, err
+	}
+	return catalog, nil
+}
+
+func openKanameCatalog(ctx context.Context, name string) (*projectCatalog, error) {
 	if _, file := os.LookupEnv("IORI_TOKEN_FILE"); file || vaultFileMode() {
 		return nil, errProjectCatalogFileMode
 	}
@@ -89,13 +121,8 @@ func readProjectCatalog(ctx context.Context, name string) (*projectCatalog, erro
 	if err != nil {
 		return nil, err
 	}
-	projects, err := kaname.ListKanameProjects(ctx, actor.SubjectID)
-	if err != nil {
-		kaname.CloseIdleConnections()
-		return nil, err
-	}
 	return &projectCatalog{
-		projects: projects, kaname: kaname, primary: primary, userID: userID,
+		kaname: kaname, primary: primary, userID: userID,
 		primaryCredentials: actorProvider(primaryCredentials, actor), registrationOrigin: native.Audience,
 	}, nil
 }

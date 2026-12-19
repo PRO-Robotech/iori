@@ -28,7 +28,11 @@ const (
 func TestGetCommandReadsIDsWithoutChangingExistingJSONCommands(t *testing.T) {
 	t.Setenv("IORI_PROFILE", "selected")
 	for _, tc := range []struct{ args, name, id, parent, output string }{
+		{"describe env " + getTestEnv, "env describe", getTestEnv, "", "table"},
+		{"describe -o json env/" + getTestEnv, "env describe", getTestEnv, "", "json"},
+		{"get accounts", "account list", "", "", "table"},
 		{"get projects", "project list", "", "", "table"},
+		{"get projects --account acc00000000000000009", "project list", "", "acc00000000000000009", "table"},
 		{"get apps --project " + getTestProject, "app list", "", getTestProject, "table"},
 		{"get -o wide applications --project " + getTestProject, "app list", "", getTestProject, "wide"},
 		{"get application -o name " + getTestApp, "app get", getTestApp, "", "name"},
@@ -51,6 +55,11 @@ func TestGetRejectsUnsupportedScopeAndNeverEchoesInput(t *testing.T) {
 		"get projects --page-size 1", "get app " + getTestApp + " --project " + getTestProject,
 		"get app " + getTestApp + " --page-token private-cursor", "get app " + getTestApp + " extra",
 		"get projects -o yaml", "get rolebindings", "get projects --unsupported=private", "get apps --project invalid", "get apps -o --help",
+		"describe app/" + getTestApp, "describe env " + getTestEnv + " -o name", "describe envs --app " + getTestApp,
+		"describe env private", "describe env " + getTestEnv + " --profile ../private",
+		"get accounts --account=acc00000000000000009", "get project/", "get accounts --project " + getTestProject,
+		"get account private", "get project " + getTestProject + " --account acc00000000000000009",
+		"get projects --account=", "get accounts --page-token private", "get envs --app " + getTestApp + " --account acc00000000000000009",
 		"get databases", "get db --app " + getTestApp, "get databases --env " + getTestEnv + " --page-size 0",
 		"get secrets --app " + getTestApp, "get configs --env " + getTestEnv + " --include-values",
 		"get secret " + vaultReadTestConfig, "get config " + vaultReadTestConfig + " --env " + getTestEnv,
@@ -135,6 +144,7 @@ func TestGetAndSubcommandHelpNeedsNoSession(t *testing.T) {
 		{"deploy --help", "--intent-file", "profile set"},
 		{"help auth login", "--registration", "spec history"},
 		{"auth status --help", "locally", "secret create"},
+		{"describe env --help", "exact status", "deploy --env"},
 		{"status --help", "--watch", "admin --help"},
 		{"app --help", "app create", "secret list"},
 	} {

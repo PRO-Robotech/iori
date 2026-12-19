@@ -82,6 +82,22 @@ func (table *resourceTable) write(out io.Writer, format string) error {
 	return err
 }
 
+func writeAccountCatalog(out io.Writer, format string, accounts []ioriclient.KanameAccount) error {
+	if format == "json" {
+		if accounts == nil {
+			accounts = []ioriclient.KanameAccount{}
+		}
+		return json.NewEncoder(out).Encode(struct {
+			Accounts []ioriclient.KanameAccount `json:"accounts"`
+		}{Accounts: accounts})
+	}
+	table := resourceTable{kind: "account", header: []string{"NAME", "ID"}}
+	for _, a := range accounts {
+		table.add(a.Name, a.ID)
+	}
+	return table.write(out, format)
+}
+
 func writeProjectCatalog(out io.Writer, format string, projects []ioriclient.KanameProject) error {
 	if format == "json" {
 		if projects == nil {

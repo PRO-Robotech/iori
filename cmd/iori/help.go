@@ -59,6 +59,8 @@ func showHelp(args []string, inside bool, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "Inspect credentials locally. This does not test access to a project or an environment.")
 	case "deploy":
 		fmt.Fprintln(stdout, "Validate the spec before deployment. Save an intent file to resume the same request after an interruption.")
+	case "describe":
+		fmt.Fprintln(stdout, "Show registration, the saved revision, its exact status and next action. Use env/ENV_ID or env ENV_ID.")
 	case "status":
 		fmt.Fprintln(stdout, "Use --watch to wait for a revision. Use --revision N to follow an exact revision.")
 	case "app create", "env create":

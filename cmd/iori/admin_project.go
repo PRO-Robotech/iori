@@ -107,7 +107,7 @@ func executeAdminProject(ctx context.Context, options adminProjectOptions, stdou
 	if name == "" {
 		name = "default"
 	}
-	catalog, err := readProjectCatalog(ctx, name)
+	catalog, err := readProjectCatalog(ctx, name, "")
 	if errors.Is(err, errProjectCatalogFileMode) {
 		return errors.New("project commands require the console's browser login and registration login")
 	}

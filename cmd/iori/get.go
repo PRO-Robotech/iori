@@ -5,10 +5,12 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 
 	"github.com/PRO-Robotech/corelib/ids"
@@ -19,7 +21,10 @@ import (
 
 const getUsage = `Browse the resources available to your current identity.
 
-  iori get projects
+  iori get accounts
+  iori get account ACCOUNT_ID
+  iori get projects [--account ACCOUNT_ID]
+  iori get project PROJECT_ID
   iori get apps --project PROJECT_ID
   iori get app APP_ID
   iori get envs --app APP_ID
@@ -31,11 +36,11 @@ const getUsage = `Browse the resources available to your current identity.
   iori get config CONFIG_ID
 
 Use -o table (default), -o wide, -o name or -o json.
-Use kind/ID for app, env, secret or config returned by -o name.
+Use kind/ID for account, project, app, env, secret or config returned by -o name.
 Use --page-size N and --page-token TOKEN on app, env, secret and config lists.
 Use --profile NAME to select a saved profile outside the admin console.
 
-Projects require both auth login and auth login --registration.
+Accounts and projects require both auth login and auth login --registration.
 Database orders show accepted requests, without provisioning or access status.
 Secret and config reads show metadata only.
 Registration confirms the identity of a resource. To check a running
@@ -45,10 +50,11 @@ func parseGet(args []string, profile string) (command, error) {
 	var cmd command
 	flags := flag.NewFlagSet("get", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
-	var project, app string
+	var account, project, app string
 	flags.StringVar(&cmd.profile, "profile", profile, "profile")
 	flags.StringVar(&cmd.output, "output", "table", "table, wide, name or json")
 	flags.StringVar(&cmd.output, "o", "table", "table, wide, name or json")
+	flags.StringVar(&account, "account", "", "parent account ID")
 	flags.StringVar(&project, "project", "", "parent project ID")
 	flags.StringVar(&app, "app", "", "parent application ID")
 	flags.StringVar(&cmd.envID, "env", "", "parent environment ID")
@@ -87,9 +93,11 @@ func parseGet(args []string, profile string) (command, error) {
 			argsOnly = []string{kind, id}
 		}
 	}
-	var suppliedProject, suppliedApp, suppliedEnv bool
+	var suppliedAccount, suppliedProject, suppliedApp, suppliedEnv bool
 	flags.Visit(func(f *flag.Flag) {
 		switch f.Name {
+		case "account":
+			suppliedAccount = true
 		case "project":
 			suppliedProject = true
 		case "app":
@@ -102,15 +110,23 @@ func parseGet(args []string, profile string) (command, error) {
 		cmd.resourceID = argsOnly[1]
 	}
 	paged := cmd.catalogPage.Size != nil || cmd.catalogPage.Token != nil
-	if len(argsOnly) == 2 && (paged || suppliedProject || suppliedApp || suppliedEnv) {
+	if len(argsOnly) == 2 && (paged || suppliedAccount || suppliedProject || suppliedApp || suppliedEnv) {
 		return cmd, errors.New("a single resource uses only its ID. Parent and page flags apply to lists")
 	}
+	if suppliedAccount && ((argsOnly[0] != "project" && argsOnly[0] != "projects") || !ids.IsValid(account, "acc")) {
+		return cmd, errors.New("use --account ACCOUNT_ID only with iori get projects. Find the ID with iori get accounts")
+	}
 	switch argsOnly[0] {
-	case "projects", "project":
-		if len(argsOnly) != 1 || paged || suppliedProject || suppliedApp || suppliedEnv {
-			return cmd, errors.New("use iori get projects to list the projects available through Kaname")
+	case "accounts", "account":
+		if paged || suppliedProject || suppliedApp || suppliedEnv || (len(argsOnly) == 2 && !ids.IsValid(cmd.resourceID, "acc")) {
+			return cmd, errors.New("use iori get accounts or iori get account ACCOUNT_ID")
 		}
-		cmd.name = "project list"
+		cmd.name = "account list"
+	case "projects", "project":
+		if paged || suppliedProject || suppliedApp || suppliedEnv || (len(argsOnly) == 2 && !ids.IsValid(cmd.resourceID, "prj")) {
+			return cmd, errors.New("use iori get projects [--account ACCOUNT_ID] or iori get project PROJECT_ID")
+		}
+		cmd.name, cmd.parentID = "project list", account
 	case "applications", "application", "apps", "app":
 		if len(argsOnly) == 2 {
 			if !jwsv1.ValidApplicationID(cmd.resourceID) {
@@ -159,8 +175,15 @@ func parseGet(args []string, profile string) (command, error) {
 	return cmd, nil
 }
 
-func runGetProjects(ctx context.Context, cmd command, stdout, stderr io.Writer) int {
-	projects, err := listIoriProjects(ctx, cmd.profile)
+func runGetKanameCatalog(ctx context.Context, cmd command, stdout, stderr io.Writer) int {
+	var accounts []ioriclient.KanameAccount
+	var projects []ioriclient.KanameProject
+	var err error
+	if cmd.name == "account list" {
+		accounts, err = listIoriAccounts(ctx, cmd.profile)
+	} else {
+		projects, err = listIoriProjects(ctx, cmd.profile, cmd.parentID)
+	}
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		switch {
@@ -171,8 +194,37 @@ func runGetProjects(ctx context.Context, cmd command, stdout, stderr io.Writer) 
 		}
 		return ioriclient.ExitCode(err)
 	}
-	if err := writeProjectCatalog(stdout, cmd.output, projects); err != nil {
-		fmt.Fprintln(stderr, "cannot write the Iori project list")
+	// The installed Kaname gateway only exposes authorized lists. Resolve
+	// a point read within that list without a second, broader IAM request.
+	if cmd.resourceID != "" {
+		if cmd.name == "account list" {
+			pos := slices.IndexFunc(accounts, func(a ioriclient.KanameAccount) bool { return a.ID == cmd.resourceID })
+			if pos < 0 {
+				fmt.Fprintln(stderr, "Account not found in your catalog. Use iori get accounts.")
+				return 1
+			}
+			accounts = accounts[pos : pos+1]
+		} else {
+			pos := slices.IndexFunc(projects, func(p ioriclient.KanameProject) bool { return p.ID == cmd.resourceID })
+			if pos < 0 {
+				fmt.Fprintln(stderr, "Project not found in your catalog. Use iori get projects.")
+				return 1
+			}
+			projects = projects[pos : pos+1]
+		}
+	}
+	switch {
+	case cmd.output == "json" && cmd.resourceID != "" && cmd.name == "account list":
+		err = json.NewEncoder(stdout).Encode(accounts[0])
+	case cmd.output == "json" && cmd.resourceID != "":
+		err = json.NewEncoder(stdout).Encode(projects[0])
+	case cmd.name == "account list":
+		err = writeAccountCatalog(stdout, cmd.output, accounts)
+	default:
+		err = writeProjectCatalog(stdout, cmd.output, projects)
+	}
+	if err != nil {
+		fmt.Fprintln(stderr, "cannot write the Kaname catalog")
 		return 1
 	}
 	return 0
