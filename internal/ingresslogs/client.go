@@ -89,18 +89,21 @@ func (c *Client) Read(ctx context.Context, address store.Address, query Query) (
 }
 
 func (c *Client) read(ctx context.Context, address store.Address, query Query, expression string) ([]byte, error) {
-	form := url.Values{
-		"query": {expression}, "start": {time.Unix(query.Start, 0).UTC().Format(time.RFC3339)},
-		"end": {time.Unix(query.End, 0).UTC().Format(time.RFC3339)}, "limit": {strconv.FormatInt(query.Limit, 10)},
-		"timeout": {"1s"}, "allow_partial_response": {"false"},
-	}
-	raw, err := c.transport.PostForm(ctx, form, &observabilityhttp.ApplicationTenant{
+	raw, err := c.transport.PostForm(ctx, queryForm(query, expression), &observabilityhttp.ApplicationTenant{
 		AccountID: address.AccountID, ApplicationID: address.ApplicationID,
 	})
 	if err != nil {
 		return nil, ErrUnavailable
 	}
 	return raw, nil
+}
+
+func queryForm(query Query, expression string) url.Values {
+	return url.Values{
+		"query": {expression}, "start": {time.Unix(query.Start, 0).UTC().Format(time.RFC3339)},
+		"end": {time.Unix(query.End, 0).UTC().Format(time.RFC3339)}, "limit": {strconv.FormatInt(query.Limit, 10)},
+		"timeout": {"1s"}, "allow_partial_response": {"false"},
+	}
 }
 
 func expression(address store.Address) string {

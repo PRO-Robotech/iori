@@ -5,7 +5,11 @@
 package appmetrics
 
 import (
+	"fmt"
+	"net/url"
 	"strconv"
+	"strings"
+	"time"
 
 	"github.com/PRO-Robotech/iori/internal/appmetrics/contract"
 	"github.com/PRO-Robotech/iori/internal/store"
@@ -32,4 +36,27 @@ func expression(query Query, addr store.Address) (string, bool) {
 		selector += `,status_class="5xx"`
 	}
 	return "sum(rate(iori_gateway_http_requests_total{" + selector + "}[5m]))", true
+}
+
+// ValidateQueryForm accepts only the request shapes emitted by Read. It returns
+// the four scope dimensions and the maximum successful reply size, or zero on failure.
+func ValidateQueryForm(form url.Values, now time.Time) (store.Address, int64) {
+	raw := form.Get("query")
+	var address store.Address
+	if _, err := fmt.Sscanf(raw, "sum(rate(iori_gateway_http_requests_total{account_id=%q,project_id=%q,application_id=%q,environment_id=%q",
+		&address.AccountID, &address.ProjectID, &address.ApplicationID, &address.EnvironmentID); err != nil {
+		return store.Address{}, 0
+	}
+	query := Query{Metric: RequestRate}
+	if strings.HasSuffix(raw, `,status_class="5xx"}[5m]))`) {
+		query.Metric = HTTP5xxRate
+	}
+	query.Start, _ = strconv.ParseInt(form.Get("start"), 10, 64)
+	query.End, _ = strconv.ParseInt(form.Get("end"), 10, 64)
+	query.Step, _ = strconv.ParseInt(form.Get("step"), 10, 64)
+	expected, ok := expression(query, address)
+	if !ok || !query.Valid(now) || queryForm(query, expected).Encode() != form.Encode() {
+		return store.Address{}, 0
+	}
+	return address, maxReply
 }

@@ -25,6 +25,7 @@ const (
 
 	maxWorkloadMessage = 4096
 	maxWorkloadLine    = 32 << 10
+	maxWorkloadReply   = maxEvents * maxWorkloadLine
 )
 
 var scopeName = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
@@ -43,7 +44,7 @@ type WorkloadPage struct {
 }
 
 func NewWorkload(queryURL string, credentials *tls.Config) (*Client, error) {
-	return newClient(queryURL, credentials, maxEvents*maxWorkloadLine)
+	return newClient(queryURL, credentials, maxWorkloadReply)
 }
 
 func (source WorkloadSource) ValidDatabase(database string) bool {
@@ -64,16 +65,19 @@ func (c *Client) ReadWorkload(ctx context.Context, address store.Address, source
 		address.AccountID == "" || address.ProjectID == "" || address.ApplicationID == "" || address.EnvironmentID == "" {
 		return nil, ErrUnavailable
 	}
-	expression := scopeExpression(string(source), address)
-	if source == DatabaseLogs {
-		expression += " AND database_id:=" + strconv.Quote(database)
-	}
-	expression += " | fields _time, source, cluster_id, account_id, project_id, application_id, environment_id, database_id, pod_name, container, stream, _msg"
-	raw, err := c.read(ctx, address, query, expression)
+	raw, err := c.read(ctx, address, query, workloadExpression(address, source, database))
 	if err != nil {
 		return nil, err
 	}
 	return projectWorkload(raw, address, source, database, query)
+}
+
+func workloadExpression(address store.Address, source WorkloadSource, database string) string {
+	filter := scopeExpression(string(source), address)
+	if source == DatabaseLogs {
+		filter += " AND database_id:=" + strconv.Quote(database)
+	}
+	return filter + " | fields _time, source, cluster_id, account_id, project_id, application_id, environment_id, database_id, pod_name, container, stream, _msg"
 }
 
 func projectWorkload(raw []byte, address store.Address, source WorkloadSource, database string, query Query) ([]WorkloadEvent, error) {
