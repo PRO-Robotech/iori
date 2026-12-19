@@ -406,11 +406,27 @@ func TestRegistrationHonorsCallerDeadline(t *testing.T) {
 		makeSnapshot(reply, query, time.Now().UTC())
 		return nil
 	}, nil)
+	started := time.Now()
 	ctx, cancel := context.WithTimeout(t.Context(), 150*time.Millisecond)
 	defer cancel()
+	deadline, _ := ctx.Deadline()
 	result, err := client.CheckRegistration(ctx, query)
-	if result != (kanameregistry.Result{}) || err != kanameregistry.ErrUnavailable || ctx.Err() != context.DeadlineExceeded {
-		t.Fatalf("expired call produced a result: %v", err)
+	returnedAt := time.Now()
+	if result != (kanameregistry.Result{}) || err != kanameregistry.ErrUnavailable {
+		t.Fatalf("zero result=%t, error=%v", result == (kanameregistry.Result{}), err)
+	}
+	// The peer's gRPC deadline can fire before the local context timer runs.
+	// Check the return time before waiting for the local cancellation signal.
+	if returnedAt.Before(deadline) || returnedAt.Sub(started) >= callTimeout {
+		t.Fatalf("call took %s, caller budget %s, owner timeout %s", returnedAt.Sub(started), deadline.Sub(started), callTimeout)
+	}
+	select {
+	case <-ctx.Done():
+		if ctx.Err() != context.DeadlineExceeded {
+			t.Fatalf("caller context ended with %v", ctx.Err())
+		}
+	case <-time.After(time.Until(started.Add(callTimeout))):
+		t.Fatal("caller context did not expire within the owner timeout")
 	}
 }
 
