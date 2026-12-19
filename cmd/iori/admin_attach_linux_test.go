@@ -18,6 +18,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 func TestAdminTunnelAttachHidesOnLocalTerminalAndRestoresEcho(t *testing.T) {
@@ -95,6 +97,8 @@ func TestAdminTunnelAttachHidesOnLocalTerminalAndRestoresEcho(t *testing.T) {
 func TestAdminAttachConsoleTerminalEditsCommandsAndProtectsTypeahead(t *testing.T) {
 	const (
 		projectID = "prj0123456789abcdefg"
+		envID     = "ien-0123456789abcdefg"
+		operation = "ior0123456789abcdefg"
 		address   = "synthetic-private@example.test"
 		cursor    = "private-page-cursor"
 		password  = "synthetic-file-value"
@@ -102,6 +106,9 @@ func TestAdminAttachConsoleTerminalEditsCommandsAndProtectsTypeahead(t *testing.
 	)
 	root, port := startAdminTunnelFixture(t, 12*time.Second)
 	master, terminal := openAdminRegistrationTestPTY(t)
+	if err := unix.IoctlSetWinsize(int(terminal.Fd()), unix.TIOCSWINSZ, &unix.Winsize{Row: 24, Col: 160}); err != nil {
+		t.Fatal(err)
+	}
 	original := adminRegistrationTestTermios(t, terminal)
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
@@ -142,10 +149,28 @@ func TestAdminAttachConsoleTerminalEditsCommandsAndProtectsTypeahead(t *testing.
 	// leaves an ordinary command in the batch. The latter stays hidden.
 	writeTerminal("\x1b[200~put private.txt\r" + password + "\r.\rget project " + queuedID + "\rhelp\r\x1b[201~")
 	output.Reset()
-	readAdminRegistrationTestPTY(t, master, &output, "iori> ")
+	readAdminRegistrationTestPTY(t, master, &output, "\r\x1b[2Kiori> ")
 	marker := waitForAdminTerminalFile(t, root, "private.txt")
 	if marker != password+"\n" {
 		t.Fatal("the terminal changed protected file contents")
+	}
+	// Confirm that public arguments are visible before Enter after the
+	// multiline paste. Clear each line so it never reaches the worker.
+	for _, input := range []struct{ line, display string }{
+		{"logs env/" + envID, "logs env/" + envID},
+		{"iori logs build --env " + envID, "iori logs build --env " + envID},
+		{
+			"project grant --project " + projectID + " --confirm " + projectID + " --reservation=" + operation,
+			"project grant --project " + projectID + " --confirm " + projectID + " --reservation=" + operation,
+		},
+		{"project grant --confirm=" + address, "project grant --confirm=*"},
+		{"logs db --env " + envID + " --database=" + password, "logs db --env " + envID + " *"},
+	} {
+		_, _ = transcript.Write(output.Bytes())
+		output.Reset()
+		writeTerminal(input.line)
+		readAdminRegistrationTestPTY(t, master, &output, input.display)
+		writeTerminal("\x15")
 	}
 	writeTerminal("exit\r")
 	select {

@@ -42,7 +42,7 @@ func adminConsoleVisiblePrefix(line []byte) int {
 		case strings.HasPrefix(word, "-"):
 			flag, arg, inline := strings.Cut(word, "=")
 			var ok bool
-			value, ok = adminConsoleEchoFlag(flag, partial && !inline)
+			value, ok = adminConsoleEchoFlag(verb, resource, flag, partial && !inline)
 			if !ok {
 				return offset
 			}
@@ -71,6 +71,15 @@ func adminConsoleVisiblePrefix(line []byte) int {
 				}
 				resource = "-"
 			}
+		case verb == "logs" && resource == "":
+			if id, qualified := strings.CutPrefix(word, "env/"); qualified {
+				if !adminConsoleValue(id, "ien-", partial) {
+					return offset + len("env/")
+				}
+			} else if !adminConsoleWord(word, "env/ app ingress build db", partial) {
+				return offset
+			}
+			resource = word
 		case resource == "" && adminConsoleWord(verb, "account member grant auth app env spec operation secret config image web project workload audit help", false):
 			if !adminConsoleWord(word, adminConsoleSubcommands+" "+adminConsoleVerbs, partial) {
 				return offset
@@ -93,8 +102,22 @@ func adminConsoleWord(word, choices string, partial bool) bool {
 	return false
 }
 
-func adminConsoleEchoFlag(flag string, partial bool) (string, bool) {
-	switch strings.TrimLeft(flag, "-") {
+func adminConsoleEchoFlag(verb, subcommand, flag string, partial bool) (string, bool) {
+	name := strings.TrimLeft(flag, "-")
+	if verb == "project" && subcommand == "grant" {
+		switch name {
+		case "confirm":
+			return "prj", true
+		case "reservation":
+			return "ior", true
+		case "plan":
+			return "", true
+		}
+		if partial && adminConsoleWord(flag, "--confirm --reservation --plan", true) {
+			return "", true
+		}
+	}
+	switch name {
 	case "account":
 		return "acc", true
 	case "project":

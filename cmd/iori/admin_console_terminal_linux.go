@@ -100,6 +100,14 @@ func (t *adminConsoleTerminal) readByte() (byte, error) {
 	return b, nil
 }
 
+func (t *adminConsoleTerminal) inputQueueEmpty() bool {
+	if len(t.queued) != 0 || t.hasReplay {
+		return false
+	}
+	queued, err := unix.IoctlGetInt(int(t.input.Fd()), unix.TIOCINQ)
+	return err == nil && queued == 0
+}
+
 func (t *adminConsoleTerminal) ReadLine(mode string) ([]byte, error) {
 	if err := t.ctx.Err(); err != nil {
 		return nil, err
@@ -107,8 +115,7 @@ func (t *adminConsoleTerminal) ReadLine(mode string) ([]byte, error) {
 	command := mode == adminConsoleCommandFrame
 	// Never display bytes queued before a new command prompt. This includes
 	// additional lines from the same write as a command or private input.
-	queued, err := unix.IoctlGetInt(int(t.input.Fd()), unix.TIOCINQ)
-	visible := command && err == nil && queued == 0 && len(t.queued) == 0 && !t.pasting
+	visible := command && !t.pasting && t.inputQueueEmpty()
 	if command {
 		if !t.pasteEnabled {
 			t.pasteEnabled = true
@@ -157,6 +164,11 @@ func (t *adminConsoleTerminal) ReadLine(mode string) ([]byte, error) {
 			case "\x1b[200~":
 				t.pasting = true
 			case "\x1b[201~":
+				// The preceding pasted line can end in a newline. If only the
+				// end marker reached this prompt, resume echo for fresh typing.
+				if command && t.pasting && used == 0 && t.inputQueueEmpty() {
+					visible = true
+				}
 				t.pasting = false
 			default:
 				if command && !t.pasting {
