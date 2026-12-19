@@ -6,10 +6,14 @@ package ioriclient
 import (
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 
 	iamv1 "github.com/PRO-Robotech/kaname/pkg/api/kaname/cloud/iam/v1"
 )
+
+// ErrObserverPreflightAuthentication identifies a rejected primary Iori credential.
+var ErrObserverPreflightAuthentication = errors.New("Iori observer preflight authentication failed")
 
 // ProjectObserverTarget names one application and its environment.
 type ProjectObserverTarget struct {
@@ -44,6 +48,9 @@ func (c *ChildRegistrationClient) StartTeamProjectObserverGrant(ctx context.Cont
 		return KanameProjectGrantTicket{}, err
 	}
 	if err := target.verify(ctx, iori, subject, accountID, projectID); err != nil {
+		if ExitCode(err) == 3 {
+			err = fmt.Errorf("%w: %w", ErrObserverPreflightAuthentication, err)
+		}
 		return KanameProjectGrantTicket{}, err
 	}
 	return c.startProjectGrant(ctx, subject, target.grant(projectID, userID))
@@ -75,7 +82,8 @@ func (t ProjectObserverTarget) verify(ctx context.Context, iori *Client, subject
 	if app.GetRegistration() != "confirmed" || app.GetAccountId() != account || app.GetProjectId() != project {
 		return inputError("the application must be confirmed in the selected account and project")
 	}
-	view, _, err := bound.GetEnvironment(ctx, t.EnvironmentID)
+	// A restricted environment view still carries the confirmed address.
+	view, _, err := bound.GetEnvironmentForDisplay(ctx, t.EnvironmentID)
 	if err != nil {
 		return err
 	}

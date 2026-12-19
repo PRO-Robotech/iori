@@ -208,7 +208,7 @@ func testTeamObserverGrantCLI(t *testing.T, dir, primaryToken, nativeToken strin
 		case "GET /iori/v1/applications/" + app:
 			fmt.Fprintf(w, `{"id":%q,"accountId":%q,"projectId":%q,"name":"demo","registration":"confirmed","createdAt":"2026-01-01T00:00:00Z"}`, app, adminProjectAccount, getTestProject)
 		case "GET /iori/v1/environments/" + env:
-			fmt.Fprintf(w, `{"environment":{"id":%q,"accountId":%q,"projectId":%q,"applicationId":%q,"name":"demo","registration":"confirmed","createdAt":"2026-01-01T00:00:00Z"},"specState":"absent","writePrecondition":"opaque-write-precondition"}`,
+			fmt.Fprintf(w, `{"environment":{"id":%q,"accountId":%q,"projectId":%q,"applicationId":%q,"name":"demo","registration":"confirmed","createdAt":"2026-01-01T00:00:00Z"},"specState":"restricted"}`,
 				env, adminProjectAccount, getTestProject, app)
 		default:
 			t.Error("unexpected observer Iori request")
@@ -295,5 +295,41 @@ func testTeamObserverGrantCLI(t *testing.T, dir, primaryToken, nativeToken strin
 	}
 	if catalogReads.Load() != 2 || membershipReads.Load() != 1 || creates.Load() != 1 || revokes.Load() != 1 {
 		t.Fatal("observer replay performed another preflight, create, or revoke")
+	}
+
+	for _, tc := range []struct {
+		name, path, token, hint string
+		server                  *atomic.Pointer[http.HandlerFunc]
+	}{
+		{"application", "/iori/v1/applications/" + app, primaryToken, "iori auth login --profile default", iori},
+		{"environment", "/iori/v1/environments/" + env, primaryToken, "iori auth login --profile default", iori},
+		{"membership", "/iam/v1/accounts/" + adminProjectAccount + "/memberships", nativeToken, "iori auth login --registration --profile default", kaname},
+	} {
+		t.Run(tc.name+" authentication", func(t *testing.T) {
+			previous := tc.server.Load()
+			var rejected atomic.Int32
+			var reject http.HandlerFunc = func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodGet || r.URL.Path != tc.path {
+					(*previous)(w, r)
+					return
+				}
+				if !checkBearer(w, r, tc.token) {
+					return
+				}
+				rejected.Add(1)
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = io.WriteString(w, `{"code":16,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"AUTHN_REQUIRED","domain":"iori.kacho.cloud"}]}`)
+			}
+			tc.server.Store(&reject)
+			defer tc.server.Store(previous)
+			args := append([]string(nil), create...)
+			args[11] = filepath.Join(dir, "observer-unauthorized-"+tc.name+".json")
+			var out, diag bytes.Buffer
+			code := run(t.Context(), args, &out, &diag)
+			if code != 3 || out.Len() != 0 || rejected.Load() != 1 || creates.Load() != 1 ||
+				!strings.Contains(diag.String(), tc.hint) || strings.Count(diag.String(), "iori auth login") != 1 {
+				t.Fatalf("unexpected observer authentication exit %d with %d rejections: %s", code, rejected.Load(), &diag)
+			}
+		})
 	}
 }

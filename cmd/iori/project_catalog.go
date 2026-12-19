@@ -55,7 +55,7 @@ func catalogLoginHint(profileName string, err error) error {
 	switch {
 	case errors.Is(err, errProjectCatalogFileMode):
 		return fmt.Errorf("%w. Unset IORI_TOKEN_FILE and IORI_VAULT_* before running iori auth login and iori auth login --registration for the selected profile", err)
-	case errors.Is(err, errProjectCatalogPrimaryLogin):
+	case errors.Is(err, errProjectCatalogPrimaryLogin), errors.Is(err, ioriclient.ErrObserverPreflightAuthentication):
 		return fmt.Errorf("%w. Run iori auth login --profile %s", err, profileName)
 	case ioriclient.ExitCode(err) == 3:
 		return fmt.Errorf("%w. Run iori auth login --registration --profile %s with the current Iori user", err, profileName)

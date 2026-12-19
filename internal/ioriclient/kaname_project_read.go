@@ -164,8 +164,7 @@ func ProjectGrantDetails(binding *iamv1.AccessBinding, projectID, bindingID stri
 		(binding.GetSubjectType() != subjectType || binding.GetSubjectId() != subject.GetId()) {
 		return KanameProjectGrantDetails{}, invalid
 	}
-	if binding.GetRoleId() == ProjectGrantObserverRole &&
-		(binding.GetDeletionProtection() || !validObserverGrantLifecycle(binding)) {
+	if binding.GetRoleId() == ProjectGrantObserverRole && !validObserverGrantLifecycle(binding) {
 		return KanameProjectGrantDetails{}, invalid
 	}
 	targets := binding.GetTarget().GetResources().GetResources()

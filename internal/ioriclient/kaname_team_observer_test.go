@@ -40,7 +40,10 @@ func TestTeamProjectObserverGrantChecksBothConfirmedOwnersBeforeWriting(t *testi
 		want        int
 		wantReads   int32
 	}{
-		{name: "exact pair", wantReads: 2},
+		{name: "exact metadata-only pair", wantReads: 2},
+		{name: "exact full pair", change: func(_ *string, env *string) {
+			*env = strings.TrimSuffix(*env, `,"specState":"restricted"}`) + `,"specState":"absent","writePrecondition":"` + testBase + `"}`
+		}, wantReads: 2},
 		{name: "application pending", change: alterObserverResponse(true, "confirmed", "pending"), want: 2, wantReads: 1},
 		{name: "application account", change: alterObserverResponse(true, projectCreateTestAccount, "acc00000000000000003"), want: 2, wantReads: 1},
 		{name: "application project", change: alterObserverResponse(true, projectCreateTestProject, "prj00000000000000003"), want: 2, wantReads: 1},
@@ -52,13 +55,20 @@ func TestTeamProjectObserverGrantChecksBothConfirmedOwnersBeforeWriting(t *testi
 		{name: "environment project", change: alterObserverResponse(false, projectCreateTestProject, "prj00000000000000003"), want: 2, wantReads: 2},
 		{name: "environment application", change: alterObserverResponse(false, testApp, otherObserverApp), want: 2, wantReads: 2},
 		{name: "environment ID", change: alterObserverResponse(false, testEnv, otherObserverEnv), want: 1, wantReads: 2},
+		{name: "unknown spec state", change: alterObserverResponse(false, "restricted", "unexpected"), want: 1, wantReads: 2},
+		{name: "restricted with write precondition", change: alterObserverResponse(false, `"specState":"restricted"`,
+			`"specState":"restricted","writePrecondition":"`+testBase+`"`), want: 1, wantReads: 2},
+		{name: "restricted with current field", change: alterObserverResponse(false, `"specState":"restricted"`,
+			`"specState":"restricted","current":null`), want: 1, wantReads: 2},
+		{name: "restricted with database targets", change: alterObserverResponse(false, `"specState":"restricted"`,
+			`"specState":"restricted","databaseOrderTargets":[]`), want: 1, wantReads: 2},
 		{name: "different human", credential: "user:" + teamGrantTestRecipient, want: 3},
 		{name: "pending member", memberState: "PENDING", want: 4},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var reads, writes atomic.Int32
 			app := fmt.Sprintf(`{"id":%q,"accountId":%q,"projectId":%q,"name":"demo","registration":"confirmed","createdAt":"2026-11-28T00:00:00Z"}`, testApp, projectCreateTestAccount, projectCreateTestProject)
-			env := fmt.Sprintf(`{"environment":{"id":%q,"accountId":%q,"projectId":%q,"applicationId":%q,"name":"demo","registration":"confirmed","createdAt":"2026-11-28T00:00:00Z"},"specState":"absent","writePrecondition":%q}`, testEnv, projectCreateTestAccount, projectCreateTestProject, testApp, testBase)
+			env := fmt.Sprintf(`{"environment":{"id":%q,"accountId":%q,"projectId":%q,"applicationId":%q,"name":"demo","registration":"confirmed","createdAt":"2026-11-28T00:00:00Z"},"specState":"restricted"}`, testEnv, projectCreateTestAccount, projectCreateTestProject, testApp)
 			if tc.change != nil {
 				tc.change(&app, &env)
 			}
@@ -151,6 +161,7 @@ func TestTeamProjectObserverGrantRejectsForeignReceipts(t *testing.T) {
 		}},
 		{"another binding author", func(_ *operation.Operation, b *iamv1.AccessBinding) { b.GrantedByUserId = "usr00000000000000023" }},
 		{"another role", func(_ *operation.Operation, b *iamv1.AccessBinding) { b.RoleId = ProjectGrantOperatorRole }},
+		{"deletion protection", func(_ *operation.Operation, b *iamv1.AccessBinding) { b.DeletionProtection = true }},
 		{"duplicate targets", func(_ *operation.Operation, b *iamv1.AccessBinding) {
 			b.Target.GetResources().Resources[1] = b.Target.GetResources().Resources[0]
 		}},
@@ -186,6 +197,7 @@ func TestTeamProjectObserverGrantRevokePinsThePreviouslyReadBinding(t *testing.T
 		}},
 		{"different environment", func(b *iamv1.AccessBinding) { b.Target.GetResources().Resources[1].Id = otherObserverEnv }},
 		{"different author", func(b *iamv1.AccessBinding) { b.GrantedByUserId = "usr00000000000000023" }},
+		{"deletion protection", func(b *iamv1.AccessBinding) { b.DeletionProtection = true }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			active := federationTestJSON(t, observerTestBinding(false))
@@ -225,16 +237,17 @@ func TestTeamProjectObserverGrantRevokePinsThePreviouslyReadBinding(t *testing.T
 
 func TestObserverGrantReadableWithOnlyTheExactPair(t *testing.T) {
 	binding := observerTestBinding(false)
+	binding.DeletionProtection = true
 	details, err := ProjectGrantDetails(binding, projectCreateTestProject, grantReadTestBinding)
 	if err != nil || !(ProjectGrantAccounts{}).Allows(details) {
 		t.Fatalf("exact observer grant is unreadable: %v", err)
 	}
 	raw := federationTestJSON(t, binding)
 	client := newProjectCreateTestClient(t, projectCreateTestSubject, func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case teamGrantTestBindingURL:
+		switch r.Method + " " + r.URL.Path {
+		case "GET " + teamGrantTestBindingURL:
 			_, _ = w.Write(raw)
-		case "/iam/v1/projects/" + projectCreateTestProject + "/ioriGrants":
+		case "GET /iam/v1/projects/" + projectCreateTestProject + "/ioriGrants":
 			_ = json.NewEncoder(w).Encode(KanameProjectGrantList{Grants: []KanameProjectGrantDetails{details}})
 		default:
 			t.Error("unexpected read")
@@ -248,6 +261,10 @@ func TestObserverGrantReadableWithOnlyTheExactPair(t *testing.T) {
 	list, err := client.ListKanameProjectGrants(t.Context(), projectCreateTestSubject, projectCreateTestProject)
 	if err != nil || len(list) != 1 || list[0].RoleID != ProjectGrantObserverRole || list[0].observerTarget() != target {
 		t.Fatalf("observer grant list returned %+v, %v", list, err)
+	}
+	ticket, err := client.StartTeamProjectGrantRevoke(t.Context(), projectCreateTestSubject, projectCreateTestProject, grantReadTestBinding)
+	if ticket != (KanameProjectGrantTicket{}) || ExitCode(err) != 2 {
+		t.Fatalf("protected observer grant was eligible for revoke: %+v, %v", ticket, err)
 	}
 	for _, alter := range []func(*iamv1.AccessBinding){
 		func(b *iamv1.AccessBinding) {

@@ -22,6 +22,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
 	iamv1 "github.com/PRO-Robotech/kaname/pkg/api/kaname/cloud/iam/v1"
 	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
 )
 
 const (
@@ -176,6 +177,54 @@ func TestGatewayProjectsOnlyInstalledServiceAccounts(t *testing.T) {
 	upstreams[Catalog] = catalog
 	if invalid, err := New(routeTestHosts, upstreams, proxyAuthorizerFunc(allowProxyRequest)); err == nil || invalid != nil {
 		t.Fatal("gateway accepted a shared reader and controller ID")
+	}
+}
+
+func TestGatewayProjectsProtectedObserverGrantWithExactPair(t *testing.T) {
+	observer := projectGrantsTestBinding()
+	observer.RoleId = ioriclient.ProjectGrantObserverRole
+	observer.GrantedByUserId = "usr00000000000000002"
+	observer.DeletionProtection = true
+	observer.AccessLabels = nil
+	app := &iamv1.ResourceRef{Type: "iori.application", Id: routeTestApplication}
+	env := &iamv1.ResourceRef{Type: "iori.environment", Id: routeTestEnvironment}
+	observer.GetTarget().GetResources().Resources = []*iamv1.ResourceRef{app, env}
+	bindings := []*iamv1.AccessBinding{observer}
+	for i, targets := range [][]*iamv1.ResourceRef{
+		{app},
+		{env, env},
+		{app, {Type: "iori.environment", Id: routeTestApplication}},
+		{app, env, {Type: projectGrantsScope, Id: projectGrantsTestID}},
+	} {
+		binding := proto.CloneOf(observer)
+		binding.Id = "acb0000000000000002" + strconv.Itoa(i)
+		binding.GetTarget().GetResources().Resources = targets
+		bindings = append(bindings, binding)
+	}
+	page := projectGrantsTestPage(t, "", bindings...)
+	upstreams := proxyUpstreams(t, func(backend Backend, w http.ResponseWriter, r *http.Request) {
+		if backend != Catalog || r.Method != http.MethodGet || r.URL.Path != bindingsByScopePath ||
+			r.Header.Get("Authorization") != projectGrantsTestBearer || r.URL.Query().Get("scopeId") != projectGrantsTestID {
+			t.Error("observer grant request did not use the member's scoped Kaname list")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, page)
+	})
+	catalog := policyUser()
+	catalog.actor.Level = 1
+	catalog.actor.SubjectID = "user:" + projectGrantsTestUser
+	g := testGateway(t, routeTestHosts, upstreams, (&Policy{catalog: catalog}).Authorize)
+	w := httptest.NewRecorder()
+	g.ServeHTTP(w, projectGrantsTestRequest())
+	var list ioriclient.KanameProjectGrantList
+	want := ioriclient.KanameProjectGrantDetails{
+		BindingID: observer.Id, ProjectID: projectGrantsTestID, RoleID: ioriclient.ProjectGrantObserverRole,
+		SubjectType: "user", SubjectID: projectGrantsTestUser, TargetType: "resources", Status: "ACTIVE",
+		Targets: []ioriclient.KanameProjectGrantTarget{{Type: app.Type, ID: app.Id}, {Type: env.Type, ID: env.Id}},
+	}
+	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &list) != nil ||
+		!reflect.DeepEqual(list.Grants, []ioriclient.KanameProjectGrantDetails{want}) {
+		t.Fatalf("unexpected observer projection: %d %s", w.Code, w.Body)
 	}
 }
 
