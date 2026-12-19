@@ -1000,6 +1000,17 @@ class Browser:
         require(status == 200 and b"second-factor-setup" in page, "Kaname login page unavailable")
         result = self.submit("login", "login", email=email, password=password)
         require(result["session"]["emailVerified"] is True, "new user is unverified")
+        return result["session"]["assuranceLevel"]
+
+    def sign_in_with_backup_code(self, email, password, code):
+        # Use a fresh sign-in. No recovery material is persisted in the harness or printed.
+        self.submit("logout", "logout")
+        self.cookies.clear()
+        require(self.login(email, password) == "1", "expected password-only sign-in before the second factor")
+        result = self.submit("step-up", "step-up", method="lookup_secret", code=code)
+        session = result.get("session", {})
+        require(session.get("emailVerified") is True and session.get("assuranceLevel") == "2",
+                "backup code did not confirm the verified user at ACR 2")
 
     def enroll_second_factor(self):
         report = self.kaname("second-factor")
@@ -1015,8 +1026,12 @@ class Browser:
         offset = digest[-1] & 15
         code = (int.from_bytes(digest[offset:offset + 4], "big") & 0x7fffffff) % 1000000
         result = self.kaname("second-factor/confirm", {"code": f"{code:06d}", "csrfToken": csrf})
-        require(result["session"]["assuranceLevel"] == "2" and len(result["backupCodes"]) == 10,
-                "second factor enrollment did not reach ACR 2")
+        require(result["session"]["assuranceLevel"] == "2", "second factor enrollment did not reach ACR 2")
+        codes = result.get("backupCodes")
+        require(isinstance(codes, list) and len(codes) == 10 and
+                all(isinstance(value, str) and re.fullmatch(r"[0-9A-HJKMNP-TV-Z]{10}", value) for value in codes) and
+                len(set(codes)) == 10, "expected ten distinct Kaname backup codes")
+        return codes[0]
 
     def approve(self, login_url, terminal_code, portal, *, deadline=None):
         def follow(target, *args, **kwargs):
@@ -2642,7 +2657,10 @@ class Acceptance:
         self.phase("sign in on the public Kaname login page")
         browser.login(email, password)
         self.phase("enroll and verify the Kaname second factor at ACR 2")
-        browser.enroll_second_factor()
+        backup_code = browser.enroll_second_factor()
+        if self.scenario == "worker":
+            self.phase("sign out, sign in again and confirm the second factor with a backup code")
+            browser.sign_in_with_backup_code(email, password, backup_code)
         browser.verified_email = email
 
     @contextmanager

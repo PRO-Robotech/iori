@@ -1846,6 +1846,60 @@ class RevisionWriteTest(unittest.TestCase):
                 self.assertEqual(self.console.command.call_count, 2)
 
 
+class BrowserRecoveryTest(unittest.TestCase):
+    def setUp(self):
+        self.browser = object.__new__(acceptance.Browser)
+        self.steps = Mock()
+        self.browser.cookies = self.steps.cookies
+        self.browser.login = self.steps.login
+        self.browser.submit = self.steps.submit
+        self.browser.login.return_value = "1"
+        self.browser.submit.side_effect = [{}, {"session": {"assuranceLevel": "2", "emailVerified": True}}]
+
+    def recover(self):
+        self.browser.sign_in_with_backup_code("verified", "test-password", "0123456789")
+
+    def test_recovery_requires_a_new_password_login_before_step_up(self):
+        self.recover()
+        self.assertEqual(self.steps.mock_calls, [
+            call.submit("logout", "logout"), call.cookies.clear(), call.login("verified", "test-password"),
+            call.submit("step-up", "step-up", method="lookup_secret", code="0123456789"),
+        ])
+
+    def test_already_elevated_session_does_not_exercise_the_backup_code(self):
+        self.browser.login.return_value = "2"
+        with self.assertRaisesRegex(acceptance.AcceptanceFailure, "password-only"):
+            self.recover()
+        self.browser.submit.assert_called_once_with("logout", "logout")
+
+    def test_step_up_must_confirm_both_acr_and_verified_address(self):
+        for session in ({"assuranceLevel": "1", "emailVerified": True},
+                        {"assuranceLevel": "2", "emailVerified": False}, {}):
+            with self.subTest(session=session):
+                self.browser.submit.side_effect = [{}, {"session": session}]
+                with self.assertRaisesRegex(acceptance.AcceptanceFailure, "ACR 2"):
+                    self.recover()
+
+    def test_ten_unique_backup_codes_are_required_without_echoing_them(self):
+        browser = self.browser
+        seed = base64.b32encode(b"synthetic").decode()
+        browser.submit.side_effect = None
+        browser.submit.return_value = {"secret": seed}
+        values = [f"{number:010d}" for number in range(10)]
+        for codes in (values, [values[0]] * 10, values[1:], ["I" * 10, *values[1:]], None):
+            browser.kaname = Mock(side_effect=[
+                {"totp": {"enrolled": False}}, {"csrfToken": "form"},
+                {"session": {"assuranceLevel": "2"}, "backupCodes": codes},
+            ])
+            with patch.object(acceptance.time, "time", return_value=43), redirect_stdout(io.StringIO()) as output:
+                if codes == values:
+                    self.assertEqual(browser.enroll_second_factor(), values[0])
+                else:
+                    with self.assertRaisesRegex(acceptance.AcceptanceFailure, "^expected ten distinct Kaname backup codes$"):
+                        browser.enroll_second_factor()
+            self.assertEqual(output.getvalue(), "")
+
+
 class RegistrationTest(unittest.TestCase):
     def setUp(self):
         self.address = {"accountId": "account", "projectId": "project", "applicationId": "app", "environmentId": "env"}
