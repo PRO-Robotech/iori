@@ -80,7 +80,7 @@ func project(raw []byte, query Query) ([]Sample, error) {
 		return []Sample{}, nil
 	}
 	series := (*response.Data.Result)[0]
-	if series.Metric == nil || len(*series.Metric) != 0 || series.Values == nil || int64(len(*series.Values)) > query.pointCount() {
+	if series.Metric == nil || len(*series.Metric) != 0 || series.Values == nil || int64(len(*series.Values)) > query.PointCount() {
 		return nil, ErrUnavailable
 	}
 	samples := make([]Sample, 0, len(*series.Values))
@@ -89,8 +89,11 @@ func project(raw []byte, query Query) ([]Sample, error) {
 			return nil, ErrUnavailable
 		}
 		timestamp, err := strconv.ParseInt(string(pair[0]), 10, 64)
-		if err != nil || timestamp < query.Start || timestamp > query.End || (timestamp-query.Start)%query.Step != 0 ||
-			(len(samples) != 0 && timestamp <= samples[len(samples)-1].Timestamp) {
+		var previous int64
+		if len(samples) > 0 {
+			previous = samples[len(samples)-1].Timestamp
+		}
+		if err != nil || !query.Contains(timestamp, previous) {
 			return nil, ErrUnavailable
 		}
 		var valueText string

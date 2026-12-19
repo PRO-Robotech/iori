@@ -20,18 +20,18 @@ import (
 func parseTeamGrant(cmd *command, flags *flag.FlagSet, args []string) (command, error) {
 	bad := fmt.Errorf("invalid arguments. Use iori %s --help", cmd.name)
 	var role, confirm string
-	addTeamFlag(flags, "project", &cmd.parentID)
-	addTeamFlag(flags, "intent-file", &cmd.intentFile)
+	singleStringFlag(flags, "project", &cmd.parentID)
+	singleStringFlag(flags, "intent-file", &cmd.intentFile)
 	if cmd.name == "grant create" {
-		addTeamFlag(flags, "account", &cmd.teamAccount)
-		addTeamFlag(flags, "user", &cmd.resourceID)
-		addTeamFlag(flags, "role", &role)
+		singleStringFlag(flags, "account", &cmd.teamAccount)
+		singleStringFlag(flags, "user", &cmd.resourceID)
+		singleStringFlag(flags, "role", &role)
 	} else {
 		if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
 			cmd.resourceID = strings.TrimPrefix(args[0], "grant/")
 			args = args[1:]
 		}
-		addTeamFlag(flags, "confirm", &confirm)
+		singleStringFlag(flags, "confirm", &confirm)
 	}
 	if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {
 		return *cmd, err

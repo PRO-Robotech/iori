@@ -182,7 +182,7 @@ func TestApplicationMetricsQueryBudgets(t *testing.T) {
 		"over 1441 points": func(q *Query) { q.Step = 59 },
 		"wider window":     func(q *Query) { q.Start-- },
 		"future":           func(q *Query) { q.Start++; q.End++ },
-		"oldest":           func(q *Query) { q.Start -= maxLookbackSeconds; q.End -= maxLookbackSeconds },
+		"oldest":           func(q *Query) { q.Start -= 7 * 24 * 3600; q.End -= 7 * 24 * 3600 },
 		"reverse":          func(q *Query) { q.Start, q.End = q.End, q.Start },
 		"zero step":        func(q *Query) { q.Step = 0 },
 	} {

@@ -21,6 +21,7 @@ import (
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/PRO-Robotech/iori/internal/appmetrics/contract"
 	"github.com/PRO-Robotech/iori/internal/cliwait"
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
 	"github.com/PRO-Robotech/iori/internal/wirejson"
@@ -62,6 +63,7 @@ const usage = `Usage:
   iori audit list --env ID [--page-size N] [--page-token TOKEN]
   iori operation get --id ID
   iori describe env ENV_ID [-o table|json]
+  iori top env ENV_ID [--since 15m | --start UNIX --end UNIX] [--step 1m] [-o table|wide|json]
   iori status --env ID [--revision N] [--watch --timeout 10m]
   iori logs ingress --env ID [--since 5m | --start UNIX --end UNIX] [--limit N]
   iori logs build --env ID [--since 5m | --start UNIX --end UNIX] [--limit N]
@@ -110,6 +112,7 @@ type command struct {
 	logs                                                                     logOptions
 	imageImport                                                              imageImportOptions
 	teamAccount                                                              string
+	metrics                                                                  contract.Query
 	profileUpdate                                                            profileOptions
 }
 
@@ -228,6 +231,8 @@ func runParsedCommand(ctx context.Context, cmd command, stdout, stderr io.Writer
 		result, metadata, err = client.GetEnvironment(ctx, cmd.resourceID)
 	case "assignment get":
 		result, metadata, err = client.GetControllerAssignment(ctx, cmd.envID)
+	case "top":
+		return runTop(ctx, client, cmd, stdout, stderr)
 	case "app list":
 		result, metadata, err = client.ListApplications(ctx, cmd.parentID, cmd.catalogPage)
 	case "env list":
@@ -292,6 +297,16 @@ func runParsedCommand(ctx context.Context, cmd command, stdout, stderr io.Writer
 	return code
 }
 
+func singleStringFlag(flags *flag.FlagSet, name string, dst *string) {
+	flags.Func(name, name, func(s string) error {
+		if *dst != "" || s == "" {
+			return errors.New("expected one nonempty value")
+		}
+		*dst = s
+		return nil
+	})
+}
+
 func parseCommand(args []string) (command, error) {
 	var cmd command
 	if len(args) == 0 || args[0] == "--help" || args[0] == "-h" {
@@ -330,7 +345,7 @@ func parseCommand(args []string) (command, error) {
 	flags.StringVar(&cmd.profile, "profile", profile, "Iori profile")
 	defaultOutput := "json"
 	switch cmd.name {
-	case "account create", "account status", "member invite", "member status", "grant create", "grant revoke", "auth status", "project create", "project status":
+	case "top", "account create", "account status", "member invite", "member status", "grant create", "grant revoke", "auth status", "project create", "project status":
 		defaultOutput = "table"
 	}
 	flags.StringVar(&cmd.output, "output", defaultOutput, "output format")
@@ -338,6 +353,8 @@ func parseCommand(args []string) (command, error) {
 	switch cmd.name {
 	case "account create", "account status", "member invite", "member status":
 		return parseTeamCommand(&cmd, flags, args)
+	case "top":
+		return parseTop(&cmd, flags, args)
 	case "grant create", "grant revoke":
 		return parseTeamGrant(&cmd, flags, args)
 	case "project create":

@@ -90,6 +90,9 @@ func showHelp(args []string, inside bool, stdout, stderr io.Writer) int {
 		}
 	case "project status":
 		fmt.Fprintln(stdout, "Check your original Kaname project creation with a single read. Pending and succeeded return 0. A failed operation prints the receipt and returns its error code.")
+	case "top":
+		fmt.Fprintln(stdout, "Show HTTP requests and 5xx responses per second, each measured over five minutes. Use env/ENV_ID or env ENV_ID.")
+		fmt.Fprintln(stdout, "Default window 15m, step 1m. Use -o wide for UTC history or -o json for both verified series. A dash means no observation at that time.")
 	case "describe":
 		fmt.Fprintln(stdout, "Show registration, the saved revision, its exact status and next action. Use env/ENV_ID or env ENV_ID.")
 	case "status":

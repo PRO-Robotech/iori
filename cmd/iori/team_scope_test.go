@@ -58,7 +58,7 @@ func TestTeamIntentBindsInputsAndActor(t *testing.T) {
 	const op = "iop00000000000000001"
 	cat := &projectCatalog{userID: "usr00000000000000001", registrationOrigin: "https://registration.example.test"}
 	cat.primary.APIURL = "https://api.example.test"
-	cmd := command{name: "member invite", profile: "default", intentFile: t.TempDir() + "/invite.intent"}
+	cmd := command{name: "member invite", profile: "default", intentFile: protectedFixtureDir(t) + "/invite.intent"}
 	open := func(address string) (*teamIntent, error) {
 		return openTeamIntent(t.Context(), cmd, cat, "acc00000000000000001", address)
 	}

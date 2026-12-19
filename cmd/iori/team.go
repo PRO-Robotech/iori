@@ -18,28 +18,18 @@ import (
 	"github.com/PRO-Robotech/iori/internal/trustedfile"
 )
 
-func addTeamFlag(flags *flag.FlagSet, name string, dst *string) {
-	flags.Func(name, name, func(s string) error {
-		if *dst != "" || s == "" {
-			return errors.New("expected one nonempty value")
-		}
-		*dst = s
-		return nil
-	})
-}
-
 func parseTeamCommand(cmd *command, flags *flag.FlagSet, args []string) (command, error) {
 	switch cmd.name {
 	case "member invite":
-		addTeamFlag(flags, "account", &cmd.parentID)
-		addTeamFlag(flags, "email", &cmd.resourceID)
-		addTeamFlag(flags, "email-file", &cmd.valuesFile)
-		addTeamFlag(flags, "intent-file", &cmd.intentFile)
+		singleStringFlag(flags, "account", &cmd.parentID)
+		singleStringFlag(flags, "email", &cmd.resourceID)
+		singleStringFlag(flags, "email-file", &cmd.valuesFile)
+		singleStringFlag(flags, "intent-file", &cmd.intentFile)
 	case "account create":
-		addTeamFlag(flags, "name", &cmd.resourceID)
-		addTeamFlag(flags, "intent-file", &cmd.intentFile)
+		singleStringFlag(flags, "name", &cmd.resourceID)
+		singleStringFlag(flags, "intent-file", &cmd.intentFile)
 	default:
-		addTeamFlag(flags, "operation", &cmd.operationID)
+		singleStringFlag(flags, "operation", &cmd.operationID)
 	}
 	bad := fmt.Errorf("invalid arguments. Use iori %s --help", cmd.name)
 	if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {
