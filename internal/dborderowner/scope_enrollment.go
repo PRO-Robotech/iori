@@ -130,8 +130,9 @@ func (r *ScopeRegistrar) verifyEnrollment(ctx context.Context, enrollment ScopeE
 	return verified, nil
 }
 
-// Retire closes access by this pair after both native logins are disabled and
-// their sessions have ended. The scoped orders and effects are retained.
+// Retire closes access by this pair after verified fencing and session drain.
+// The provider disables its own native logins. The scoped orders and effects
+// are retained.
 func (r *ScopeRegistrar) Retire(ctx context.Context, enrollment ScopeEnrollment, proof []byte) error {
 	return r.change(ctx, enrollment, proof, true, r.verifiers.Retire)
 }
@@ -149,10 +150,15 @@ func (r *ScopeRegistrar) change(ctx context.Context, enrollment ScopeEnrollment,
 	if err != nil {
 		return err
 	}
+	if retire && scopeProviderLoginPattern.MatchString(enrollment.Writer.Name) &&
+		scopeProviderLoginPattern.MatchString(enrollment.Reader.Name) {
+		if err := r.fenceAllocated(ctx, enrollment, deadline); err != nil {
+			return err
+		}
+	}
 	const query = `SELECT iori_db_order.change_scope_enrollment($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`
-	args := append([]any{retire}, scopeArgs(enrollment.Scope)...)
-	args = append(args, enrollment.Generation, enrollment.Writer.OID, enrollment.Writer.Name,
-		enrollment.Reader.OID, enrollment.Reader.Name, fingerprint)
+	args := append([]any{retire}, scopeProviderPairArgs(enrollment)...)
+	args = append(args, fingerprint)
 	_, err = transactWithProof(ctx, r.registry, deadline, func(ctx context.Context, tx pgx.Tx) (struct{}, error) {
 		var outcome string
 		if err := tx.QueryRow(ctx, query, args...).Scan(&outcome); err != nil {

@@ -86,6 +86,7 @@ AS $login$
             AND NOT (login.rolsuper OR login.rolbypassrls OR login.rolcreaterole OR login.rolcreatedb OR login.rolreplication)
             AND (SELECT count(DISTINCT granted.oid) = CASE WHEN $3 = 'writer' THEN 2 ELSE 1 END
                 AND bool_and(membership.inherit_option AND NOT membership.admin_option
+                    AND ($2::text COLLATE "C" !~ '^iori_dbo_[wr]_' OR NOT membership.set_option)
                     AND NOT (granted.rolcanlogin OR granted.rolsuper OR granted.rolbypassrls
                         OR granted.rolcreaterole OR granted.rolcreatedb OR granted.rolreplication)
                     AND CASE $3
@@ -100,19 +101,38 @@ AS $login$
     );
 $login$;
 
+-- Provider installations replace this guard to check current credentials.
+CREATE FUNCTION iori_db_order.scope_provider_active_login(oid, name) RETURNS boolean
+LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp
+AS $provider$
+    SELECT $2::text COLLATE "C" !~ '^iori_dbo_[wr]_';
+$provider$;
+
 CREATE FUNCTION iori_db_order.scope_matches(text, text, text, text, text) RETURNS boolean
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp
 AS $scope$
-    SELECT EXISTS (
+    SELECT NOT pg_catalog.pg_is_in_recovery() AND EXISTS (
         SELECT FROM iori_db_order.runtime_scopes AS enrolled
         JOIN pg_catalog.pg_roles AS login ON login.oid = enrolled.login_oid AND login.rolname = enrolled.login_name
         WHERE login.rolname = session_user AND login.rolcanlogin
             AND (enrolled.installation_id, enrolled.account_id, enrolled.project_id, enrolled.application_id, enrolled.environment_id)
                 = ($1, $2, $3, $4, $5)
             AND NOT EXISTS (SELECT FROM iori_db_order.runtime_scope_retirements AS retired WHERE retired.login_oid = enrolled.login_oid)
+            AND iori_db_order.scope_provider_active_login(login.oid, login.rolname)
             AND (enrolled.login_kind IS NULL OR iori_db_order.scope_login_matches(login.oid, login.rolname, enrolled.login_kind))
     );
 $scope$;
+
+-- The optional provider replaces this guard with exact ledger verification.
+-- Keep its namespace reserved even in installations with only native enrollment.
+CREATE FUNCTION iori_db_order.scope_provider_allows(
+    retire boolean, target_installation text, target_account text, target_project text, target_application text, target_environment text,
+    target_generation bigint, writer_oid oid, writer_name text, reader_oid oid, reader_name text
+) RETURNS boolean
+LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp
+AS $guard$
+    SELECT writer_name COLLATE "C" !~ '^iori_dbo_[wr]_' AND reader_name COLLATE "C" !~ '^iori_dbo_[wr]_';
+$guard$;
 
 -- Only the separate registrar may call this function. The registrar verifies
 -- fresh external evidence for the exact scope, generation, and both native
@@ -129,7 +149,7 @@ DECLARE
     matching_logins integer;
     retired_logins integer;
 BEGIN
-    IF session_user <> 'iori_db_order_scope_registrar' THEN
+    IF session_user <> 'iori_db_order_scope_registrar' OR pg_catalog.pg_is_in_recovery() THEN
         RETURN 'denied';
     END IF;
     IF (retire IS NOT NULL AND target_generation > 0 AND writer_oid <> 0 AND reader_oid <> 0 AND writer_oid <> reader_oid
@@ -147,6 +167,10 @@ BEGIN
     PERFORM pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(pg_catalog.jsonb_build_array(
         'iori/database-order/scope-enrollment/v1', target_installation, target_account, target_project,
         target_application, target_environment)::text, 0));
+    IF NOT iori_db_order.scope_provider_allows(retire, target_installation, target_account, target_project,
+        target_application, target_environment, target_generation, writer_oid, writer_name, reader_oid, reader_name) THEN
+        RETURN 'denied';
+    END IF;
 
     SELECT coalesce(max(s.enrollment_generation), 0) INTO latest_generation
     FROM iori_db_order.runtime_scopes AS s

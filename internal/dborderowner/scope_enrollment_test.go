@@ -223,6 +223,7 @@ func TestDatabaseOrderScopeEnrollmentPostgres(t *testing.T) {
 	check(oldReader.Close(ctx), nil)
 	writer.Close()
 	reader.Close()
+	fixture.awaitScopeSessionsClosed(t, first)
 	check(resumed.Retire(ctx, first, fixtureProof("retire", first)), nil)
 	check(resumed.Retire(ctx, first, fixtureProof("retire", first)), nil)
 	fixture.exec(fixture.dba, `ALTER ROLE `+pgx.Identifier{first.Writer.Name}.Sanitize()+` LOGIN`)
@@ -375,6 +376,30 @@ func (f *enrollmentFixture) pair(scope Scope, generation int64, label string) Sc
 	return ScopeEnrollment{Scope: scope, Generation: generation,
 		Writer: f.login("iori_scope_writer_"+label, "IN ROLE iori_db_order_runtime,iori_db_order_effect_runtime"),
 		Reader: f.login("iori_scope_reader_"+label, "IN ROLE iori_db_order_metadata")}
+}
+
+func (f *enrollmentFixture) awaitScopeSessionsClosed(t *testing.T, pair ScopeEnrollment) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		var active int
+		const query = `SELECT count(*) FROM pg_catalog.pg_stat_activity WHERE usesysid IN ($1,$2)`
+		if err := f.dba.QueryRow(ctx, query, pair.Writer.OID, pair.Reader.OID).Scan(&active); err != nil {
+			t.Fatal(err)
+		}
+		if active == 0 {
+			return
+		}
+		t.Logf("PostgreSQL still reports %d closing scope session(s)", active)
+		select {
+		case <-ctx.Done():
+			t.Fatalf("%d scope session(s) still active after closing the clients", active)
+		case <-ticker.C:
+		}
+	}
 }
 
 func (f *enrollmentFixture) rows(relation string) int {

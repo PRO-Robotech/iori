@@ -110,6 +110,9 @@ var vaultRegistrationReceiptsSQL string
 //go:embed migrations/20261216050000_vault_human_projection.sql
 var vaultHumanProjectionSQL string
 
+//go:embed migrations/20261219010000_database_order_scope_provider.sql
+var databaseOrderScopeProviderSQL string
+
 const (
 	migrationLock                    int64 = 0x694f52494d494752
 	vaultPublishedInventoryVersion         = 20261207130000
@@ -157,6 +160,7 @@ var migrations = []migration{
 	{20261216020000, workloadEnrollmentHistorySQL},
 	{20261216040000, vaultRegistrationReceiptsSQL},
 	{20261216050000, vaultHumanProjectionSQL},
+	{20261219010000, databaseOrderScopeProviderSQL},
 }
 
 // Migrate applies pending embedded schema migrations using an administrative connection.
