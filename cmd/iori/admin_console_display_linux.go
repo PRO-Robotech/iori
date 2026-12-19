@@ -71,12 +71,21 @@ func adminConsoleVisiblePrefix(line []byte) int {
 				}
 				resource = "-"
 			}
-		case verb == "logs" && resource == "":
+		case verb == "top" && resource == "env":
+			if !adminConsoleValue(word, "ien-", partial) {
+				return offset
+			}
+			resource = "-"
+		case (verb == "logs" || verb == "top") && resource == "":
+			choices := "env env/"
+			if verb == "logs" {
+				choices += " app ingress build db"
+			}
 			if id, qualified := strings.CutPrefix(word, "env/"); qualified {
 				if !adminConsoleValue(id, "ien-", partial) {
 					return offset + len("env/")
 				}
-			} else if !adminConsoleWord(word, "env/ app ingress build db", partial) {
+			} else if !adminConsoleWord(word, choices, partial) {
 				return offset
 			}
 			resource = word
@@ -104,6 +113,18 @@ func adminConsoleWord(word, choices string, partial bool) bool {
 
 func adminConsoleEchoFlag(verb, subcommand, flag string, partial bool) (string, bool) {
 	name := strings.TrimLeft(flag, "-")
+	if verb == "auth" && subcommand == "login" && adminConsoleWord(flag, "--acr", partial) {
+		return "number", true
+	}
+	if verb == "logs" && adminConsoleWord(flag, "--source", partial) {
+		return "log-source", true
+	}
+	if verb == "logs" && adminConsoleWord(flag, "--limit", partial) {
+		return "number", true
+	}
+	if (verb == "logs" || verb == "top") && adminConsoleWord(flag, "--since --step", partial) {
+		return "duration", true
+	}
 	if verb == "project" && subcommand == "grant" {
 		switch name {
 		case "confirm":
@@ -172,6 +193,11 @@ func adminConsoleValue(word, kind string, partial bool) bool {
 	switch kind {
 	case "", "hidden":
 		return false
+	case "log-source":
+		return adminConsoleWord(word, "app ingress build db", partial)
+	case "duration":
+		digits := strings.TrimRight(word, "smh")
+		return len(digits) > 0 && len(word)-len(digits) <= 1 && adminConsoleValue(digits, "number", partial)
 	case "format":
 		return adminConsoleWord(word, "table wide name json", partial)
 	case "number":

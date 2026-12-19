@@ -158,6 +158,11 @@ func TestAdminAttachConsoleTerminalEditsCommandsAndProtectsTypeahead(t *testing.
 	// multiline paste. Clear each line so it never reaches the worker.
 	for _, input := range []struct{ line, display string }{
 		{"logs env/" + envID, "logs env/" + envID},
+		{"logs env/" + envID + " --source ingress --limit 20", "logs env/" + envID + " --source ingress --limit 20"},
+		{"top env/" + envID + " --since 15m --step 1m", "top env/" + envID + " --since 15m --step 1m"},
+		{"top env " + envID + " -o wide", "top env " + envID + " -o wide"},
+		{"auth login --registration --acr 2 --no-browser --callback-port 48123", "auth login --registration --acr 2 --no-browser --callback-port 48123"},
+		{"image import --source=" + password, "image import *"},
 		{"iori logs build --env " + envID, "iori logs build --env " + envID},
 		{
 			"project grant --project " + projectID + " --confirm " + projectID + " --reservation=" + operation,
