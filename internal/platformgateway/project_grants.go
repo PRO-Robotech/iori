@@ -58,21 +58,18 @@ func (p *upstreamProxy) serveProjectGrants(w http.ResponseWriter, r *http.Reques
 	ctx, cancel := context.WithTimeout(r.Context(), projectGrantsDeadline)
 	defer cancel()
 	projectID := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, projectGrantsPrefix), projectGrantsSuffix)
-	grants, err := listProjectGrants(ctx, p.transport.reads, p.target, r, projectID)
+	grants, err := listProjectGrants(ctx, p.transport.reads, p.target, r, projectID, p.grantAccounts)
 	if err != nil {
 		writeGatewayFailure(w, route, err)
 		return
 	}
-	grants = slices.DeleteFunc(grants, func(grant ioriclient.KanameProjectGrantDetails) bool {
-		return !p.grantAccounts.Allows(grant)
-	})
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	_ = json.NewEncoder(w).Encode(ioriclient.KanameProjectGrantList{Grants: grants})
 }
 
 func listProjectGrants(ctx context.Context, transport http.RoundTripper, target *url.URL, caller *http.Request,
-	projectID string,
+	projectID string, accounts ioriclient.ProjectGrantAccounts,
 ) ([]ioriclient.KanameProjectGrantDetails, error) {
 	// Kaname checks project viewer using the legacy pair and resolves the list
 	// scope using the dotted pair. Both are derived from the same path segment.
@@ -144,7 +141,7 @@ func listProjectGrants(ctx context.Context, transport http.RoundTripper, target 
 				return nil, ErrUnavailable
 			}
 			seenBindings[id] = true
-			if grant, err := ioriclient.ProjectGrantDetails(binding, projectID, id); err == nil {
+			if grant, err := ioriclient.ProjectGrantDetails(binding, projectID, id); err == nil && accounts.Allows(grant) {
 				grants = append(grants, grant)
 			}
 		}

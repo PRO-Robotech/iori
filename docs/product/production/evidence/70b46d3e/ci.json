@@ -1,0 +1,38 @@
+{
+  "runID": 50522979622,
+  "job_id": 155896719395,
+  "steps": [
+    [
+      "Match the clean rebuild to both CI and the independent candidate archive",
+      "success"
+    ],
+    [
+      "Test the publisher offline and check all seven pinned layouts",
+      "success"
+    ],
+    [
+      "Verify regctl v0.12.0",
+      "success"
+    ],
+    [
+      "Copy the pinned manifests and verify Docker Hub by tag and digest",
+      "success"
+    ],
+    [
+      "Pull every image anonymously by digest and validate the complete OCI content",
+      "success"
+    ]
+  ],
+  "manifest": [
+    "docker.io/prorobotech/iori-adapter@sha256:c878457cb8841843dd46ceb77736701f7eeb665af8e40c32667f1d77b349fc32",
+    "docker.io/prorobotech/iori-admin@sha256:786c8b6b936e1d3b66372db2166694f1cfbd290bd05ca7b22aea57b903fe1d9f",
+    "docker.io/prorobotech/iori-controller@sha256:74b9aec8a0246065db538fc737e81bfbb2ce5d2f3c95c30a5195884fb70e8754",
+    "docker.io/prorobotech/iori-api@sha256:ce3599083c223a7f4c20e50788558ea986f66e389572a347e034f07d6c33a17e",
+    "docker.io/prorobotech/iori-launch-init@sha256:a9330ad04c689165eb4fbe2ad9e8f6309dacd3a91f1cb96b652adf4059c25c2b",
+    "docker.io/prorobotech/iori-vault-projection-owner@sha256:2fd5773ae65ddf4975f32edd20e10665c5af15a7bb733604e566a626c184971d",
+    "docker.io/prorobotech/iori-wal-owner@sha256:f083a1e5334ed869e1d17fba228d948691afe6b75f2854b274b5f1d401ab8175"
+  ],
+  "archive": "6407d5fd2b6d4a8fb739c1fa140baadde310af69fd23c5c701327edd36090ac8",
+  "source": "70b46d3e5982126c26ba71a53a11a569c2746390",
+  "release": "9d20ebe0b6c909cd311b1a3e52b578d9102828d2"
+}

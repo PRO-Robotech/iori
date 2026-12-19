@@ -142,6 +142,43 @@ func TestGatewayProjectsOnlyIoriGrantsAcrossKanamePages(t *testing.T) {
 	}
 }
 
+func TestGatewayProjectsOnlyInstalledServiceAccounts(t *testing.T) {
+	accounts := ioriclient.ProjectGrantAccounts{ReaderID: "sva00000000000000001", ControllerID: "sva00000000000000002"}
+	binding := func(id, subject string) *iamv1.AccessBinding {
+		b := projectGrantsTestBinding()
+		b.Id, b.RoleId = id, ioriclient.ProjectGrantViewerRole
+		b.SubjectType, b.SubjectId = "service_account", subject
+		b.Subjects = []*iamv1.Subject{{Type: iamv1.SubjectType_SUBJECT_TYPE_SERVICE_ACCOUNT, Id: subject}}
+		b.GetTarget().GetResources().Resources = []*iamv1.ResourceRef{{Type: projectGrantsScope, Id: projectGrantsTestID}}
+		return b
+	}
+	reader := binding("acb00000000000000001", accounts.ReaderID)
+	controller := binding("acb00000000000000002", accounts.ControllerID)
+	other := binding("acb00000000000000003", "sva00000000000000003")
+	page := projectGrantsTestPage(t, "", other, reader, controller)
+	upstreams := proxyUpstreams(t, func(_ Backend, w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, page)
+	})
+	catalog := upstreams[Catalog]
+	catalog.GrantAccounts = accounts
+	upstreams[Catalog] = catalog
+	g := testGateway(t, routeTestHosts, upstreams, allowProxyRequest)
+	w := httptest.NewRecorder()
+	g.ServeHTTP(w, projectGrantsTestRequest())
+	var list ioriclient.KanameProjectGrantList
+	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &list) != nil || len(list.Grants) != 2 ||
+		list.Grants[0].SubjectID != accounts.ReaderID || list.Grants[1].SubjectID != accounts.ControllerID ||
+		strings.Contains(w.Body.String(), other.SubjectId) || strings.Contains(w.Body.String(), other.Id) {
+		t.Fatalf("wrong installed project viewers: %d %s", w.Code, w.Body)
+	}
+	catalog.GrantAccounts.ControllerID = accounts.ReaderID
+	upstreams[Catalog] = catalog
+	if invalid, err := New(routeTestHosts, upstreams, proxyAuthorizerFunc(allowProxyRequest)); err == nil || invalid != nil {
+		t.Fatal("gateway accepted a shared reader and controller ID")
+	}
+}
+
 func TestGatewayRejectsBroadOrUnverifiedProjectGrantRequests(t *testing.T) {
 	upstreams := proxyUpstreams(t, func(Backend, http.ResponseWriter, *http.Request) {
 		t.Error("unverified request reached an upstream")
@@ -411,7 +448,7 @@ func TestListProjectGrantsRequiresMatchingTerminalWindow(t *testing.T) {
 					return nil, ErrUnavailable
 				}
 			})
-			got, err := listProjectGrants(t.Context(), transport, endpoint, projectGrantsTestRequest(), projectGrantsTestID)
+			got, err := listProjectGrants(t.Context(), transport, endpoint, projectGrantsTestRequest(), projectGrantsTestID, ioriclient.ProjectGrantAccounts{})
 			if !errors.Is(err, ErrForbidden) || got != nil || calls != tc.wantCalls {
 				t.Fatalf("unconfirmed list returned %v, %v, %d calls", got, err, calls)
 			}
@@ -453,7 +490,7 @@ func TestListProjectGrantsRejectsInvalidKanamePages(t *testing.T) {
 				calls++
 				return response, nil
 			})
-			got, err := listProjectGrants(t.Context(), transport, endpoint, projectGrantsTestRequest(), projectGrantsTestID)
+			got, err := listProjectGrants(t.Context(), transport, endpoint, projectGrantsTestRequest(), projectGrantsTestID, ioriclient.ProjectGrantAccounts{})
 			if !errors.Is(err, ErrUnavailable) || got != nil || calls != len(tc.pages) {
 				t.Fatalf("invalid upstream response was accepted: %v, %v, %d calls", got, err, calls)
 			}
@@ -477,7 +514,7 @@ func TestListProjectGrantsEnforcesScanBudgets(t *testing.T) {
 				cursor := projectGrantsTestToken(calls, routeTestBinding)
 				return projectGrantsTestResponse(projectGrantsTestPage(t, cursor) + tc.padding), nil
 			})
-			got, err := listProjectGrants(t.Context(), transport, endpoint, projectGrantsTestRequest(), projectGrantsTestID)
+			got, err := listProjectGrants(t.Context(), transport, endpoint, projectGrantsTestRequest(), projectGrantsTestID, ioriclient.ProjectGrantAccounts{})
 			if !errors.Is(err, ErrUnavailable) || got != nil || calls != tc.wantCalls {
 				t.Fatalf("scan budget did not fail closed: %v, %v, %d calls", got, err, calls)
 			}
@@ -490,7 +527,7 @@ func TestListProjectGrantsEnforcesScanBudgets(t *testing.T) {
 			t.Error("expired scan reached Kaname")
 			return nil, ErrUnavailable
 		})
-		got, err := listProjectGrants(ctx, transport, endpoint, projectGrantsTestRequest(), projectGrantsTestID)
+		got, err := listProjectGrants(ctx, transport, endpoint, projectGrantsTestRequest(), projectGrantsTestID, ioriclient.ProjectGrantAccounts{})
 		if !errors.Is(err, ErrUnavailable) || got != nil {
 			t.Fatalf("expired scan did not fail closed: %v, %v", got, err)
 		}
@@ -534,7 +571,7 @@ func TestListProjectGrantsConfirmationUsesExistingScanBudgets(t *testing.T) {
 					return nil, ErrUnavailable
 				}
 			})
-			got, err := listProjectGrants(t.Context(), transport, endpoint, projectGrantsTestRequest(), projectGrantsTestID)
+			got, err := listProjectGrants(t.Context(), transport, endpoint, projectGrantsTestRequest(), projectGrantsTestID, ioriclient.ProjectGrantAccounts{})
 			if tc.wantErr == nil {
 				if err != nil || len(got) != 1 || got[0].BindingID != grant.Id || calls != tc.pages+2 {
 					t.Fatalf("bounded confirmation did not return the grant: %v, %v, %d calls", got, err, calls)
@@ -567,7 +604,7 @@ func TestListProjectGrantsConfirmationUsesExistingScanBudgets(t *testing.T) {
 				return nil, ErrUnavailable
 			}
 		})
-		got, err := listProjectGrants(t.Context(), transport, endpoint, projectGrantsTestRequest(), projectGrantsTestID)
+		got, err := listProjectGrants(t.Context(), transport, endpoint, projectGrantsTestRequest(), projectGrantsTestID, ioriclient.ProjectGrantAccounts{})
 		if !errors.Is(err, ErrUnavailable) || got != nil || calls != pages+2 {
 			t.Fatalf("confirmation bypassed cumulative byte limit: %v, %v, %d calls", got, err, calls)
 		}
@@ -586,7 +623,7 @@ func TestListProjectGrantsConfirmationUsesExistingScanBudgets(t *testing.T) {
 			response.StatusCode = http.StatusForbidden
 			return response, nil
 		})
-		got, err := listProjectGrants(ctx, transport, endpoint, projectGrantsTestRequest(), projectGrantsTestID)
+		got, err := listProjectGrants(ctx, transport, endpoint, projectGrantsTestRequest(), projectGrantsTestID, ioriclient.ProjectGrantAccounts{})
 		if !errors.Is(err, ErrUnavailable) || got != nil || calls != 2 {
 			t.Fatalf("confirmation used canceled context: %v, %v, %d calls", got, err, calls)
 		}

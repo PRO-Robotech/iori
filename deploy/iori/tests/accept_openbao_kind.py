@@ -2664,6 +2664,17 @@ class Acceptance:
                 and all(item in rows for item in confirmed),
                 "visible project grants differed from the confirmed Iori reader bindings")
 
+        self.phase("verify read-only project grant recovery before the first reservation")
+        self.ensure_sign_in(console, PORTALS)
+        console.command("project", "grant", "--project", project, "--plan")
+        plan = console.reply_body(timeout=75).splitlines()
+        expected = {("iam.project.view/" + row["subjectId"], "ACTIVE", row["bindingId"], row["roleId"],
+                     "service_account/" + row["subjectId"], "iam.project/" + project) for row in confirmed}
+        require(len(plan) == 4 and plan[0].split() == b"STEP STATE BINDING ID ROLE ID SUBJECT TARGETS".split()
+                and {tuple(line.decode("ascii", "replace").split()) for line in plan[1:-1]} == expected
+                and plan[-1] == f"Check visible bindings with get grants --project {project} -o wide.".encode(),
+                "read-only project grant plan differed from the two confirmed grants")
+
     def verify_worker_assignment(self, console, account, project, app, env, *, active):
         assignment = self.command(console, "read the controller assignment for the worker",
                                   "get", "assignment", "--env", env, "-o", "json", notices=None)

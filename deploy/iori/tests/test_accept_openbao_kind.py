@@ -3385,12 +3385,23 @@ class WorkerExperienceTest(unittest.TestCase):
         rows = [{**grant, "subjectType": "service_account", "targetType": "resources", "status": "ACTIVE"}
                 for grant in grants]
         point_reads = [self.frame(row) for row in rows]
-        self.console.reply_body.side_effect = point_reads + [self.frame({"grants": rows[::-1]})]
+        plan = ("STEP  STATE  BINDING ID  ROLE ID  SUBJECT  TARGETS\n" + "".join(
+            f"iam.project.view/{row['subjectId']} ACTIVE {row['bindingId']} {row['roleId']} "
+            f"service_account/{row['subjectId']} iam.project/{self.project_id}\n" for row in rows)
+            + f"Check visible bindings with get grants --project {self.project_id} -o wide.\n").encode()
+        self.console.reply_body.side_effect = point_reads + [self.frame({"grants": rows[::-1]}), plan]
         with redirect_stdout(io.StringIO()):
             self.runner.verify_project_readers(self.console, self.project_id, grants)
         self.assertEqual(self.console.command.call_args_list,
                          [call("get", "grant", row["bindingId"], "--project", self.project_id, "-o", "json")
-                          for row in rows] + [call("get", "grants", "--project", self.project_id, "-o", "json")])
+                          for row in rows] + [call("get", "grants", "--project", self.project_id, "-o", "json"),
+                                              call("project", "grant", "--project", self.project_id, "--plan")])
+        for wrong in (plan.replace(b"ACTIVE", b"PENDING", 1), plan.replace(rows[1]["bindingId"].encode(),
+                                                                         rows[0]["bindingId"].encode()),
+                      plan + b"unverified continuation\n"):
+            self.console.reply_body.side_effect = point_reads + [self.frame({"grants": rows}), wrong]
+            with redirect_stdout(io.StringIO()), self.assertRaises(acceptance.AcceptanceFailure):
+                self.runner.verify_project_readers(self.console, self.project_id, grants)
         for listing in ({"grants": []}, {"grants": rows[:1]}, {"grants": rows + [rows[0]]},
                         {"grants": [rows[0], rows[0]]}, {"grants": rows, "nextPageToken": "private"},
                         {"grants": [{**rows[0], "projectId": self.default["projectId"]}, rows[1]]},
