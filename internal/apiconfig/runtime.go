@@ -51,11 +51,7 @@ type applicationMetricsConfig struct {
 }
 
 func (c applicationMetricsConfig) load() (*appmetrics.Client, error) {
-	credentials, err := c.TLS.Load()
-	if err != nil {
-		return nil, err
-	}
-	return appmetrics.New(c.QueryRangeURL, credentials)
+	return appmetrics.NewReloading(c.QueryRangeURL, c.TLS.Load)
 }
 
 type ingressLogsConfig struct {
@@ -64,11 +60,11 @@ type ingressLogsConfig struct {
 }
 
 func (c ingressLogsConfig) load() (*ingresslogs.Client, error) {
-	credentials, err := c.TLS.Load()
-	if err != nil {
-		return nil, err
-	}
-	return ingresslogs.New(c.QueryURL, credentials)
+	return ingresslogs.NewReloading(c.QueryURL, c.TLS.Load)
+}
+
+func (c ingressLogsConfig) loadWorkload() (*ingresslogs.Client, error) {
+	return ingresslogs.NewWorkloadReloading(c.QueryURL, c.TLS.Load)
 }
 
 type KanameAdmission struct {
@@ -232,11 +228,7 @@ func (c Config) LoadRuntime() (apiruntime.Config, error) {
 		}
 	}
 	if runtime.WorkloadLogs != nil {
-		credentials, err := runtime.WorkloadLogs.TLS.Load()
-		if err != nil {
-			return apiruntime.Config{}, fmt.Errorf("load runtime.workloadLogs TLS: %w", err)
-		}
-		if result.WorkloadLogs, err = ingresslogs.NewWorkload(runtime.WorkloadLogs.QueryURL, credentials); err != nil {
+		if result.WorkloadLogs, err = runtime.WorkloadLogs.loadWorkload(); err != nil {
 			return apiruntime.Config{}, fmt.Errorf("load runtime.workloadLogs: %w", err)
 		}
 	}

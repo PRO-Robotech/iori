@@ -30,9 +30,17 @@ type Client struct {
 
 // New connects to an installed HTTPS query endpoint using a dedicated mTLS identity.
 func New(queryRangeURL string, credentials *tls.Config) (*Client, error) {
-	transport, err := observabilityhttp.New(observabilityhttp.Config{
-		URL: queryRangeURL, PathSuffix: queryPath, TLS: credentials, ReplyType: "application/json", MaxReplyBytes: maxReply,
-	})
+	return newClient(observabilityhttp.Config{URL: queryRangeURL, TLS: credentials})
+}
+
+// NewReloading refreshes the installed mTLS pair and trust for every connection.
+func NewReloading(queryRangeURL string, loadTLS func() (*tls.Config, error)) (*Client, error) {
+	return newClient(observabilityhttp.Config{URL: queryRangeURL, LoadTLS: loadTLS})
+}
+
+func newClient(config observabilityhttp.Config) (*Client, error) {
+	config.PathSuffix, config.ReplyType, config.MaxReplyBytes = queryPath, "application/json", maxReply
+	transport, err := observabilityhttp.New(config)
 	if err != nil {
 		return nil, err
 	}

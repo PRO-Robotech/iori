@@ -45,7 +45,12 @@ type WorkloadPage struct {
 }
 
 func NewWorkload(queryURL string, credentials *tls.Config) (*Client, error) {
-	return newClient(queryURL, credentials, maxWorkloadReply)
+	return newClient(observabilityhttp.Config{URL: queryURL, TLS: credentials}, maxWorkloadReply)
+}
+
+// NewWorkloadReloading refreshes the installed mTLS pair and trust for every connection.
+func NewWorkloadReloading(queryURL string, loadTLS func() (*tls.Config, error)) (*Client, error) {
+	return newClient(observabilityhttp.Config{URL: queryURL, LoadTLS: loadTLS}, maxWorkloadReply)
 }
 
 func (source WorkloadSource) ValidDatabase(database string) bool {

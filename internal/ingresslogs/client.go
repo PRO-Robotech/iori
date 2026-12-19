@@ -63,13 +63,17 @@ type Client struct {
 }
 
 func New(queryURL string, credentials *tls.Config) (*Client, error) {
-	return newClient(queryURL, credentials, maxReply)
+	return newClient(observabilityhttp.Config{URL: queryURL, TLS: credentials}, maxReply)
 }
 
-func newClient(queryURL string, credentials *tls.Config, maxReplyBytes int64) (*Client, error) {
-	transport, err := observabilityhttp.New(observabilityhttp.Config{
-		URL: queryURL, PathSuffix: queryPath, TLS: credentials, ReplyType: "application/stream+json", MaxReplyBytes: maxReplyBytes,
-	})
+// NewReloading refreshes the installed mTLS pair and trust for every connection.
+func NewReloading(queryURL string, loadTLS func() (*tls.Config, error)) (*Client, error) {
+	return newClient(observabilityhttp.Config{URL: queryURL, LoadTLS: loadTLS}, maxReply)
+}
+
+func newClient(config observabilityhttp.Config, maxReplyBytes int64) (*Client, error) {
+	config.PathSuffix, config.ReplyType, config.MaxReplyBytes = queryPath, "application/stream+json", maxReplyBytes
+	transport, err := observabilityhttp.New(config)
 	if err != nil {
 		return nil, err
 	}
