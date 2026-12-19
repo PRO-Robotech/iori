@@ -28,11 +28,9 @@ func Run(ctx context.Context, read func() (*observationregistry.Registry, error)
 	if read == nil {
 		return errors.New("observation query requires a registry reader")
 	}
-	tlsConfig := readerTLS("/etc/iori/tls/tls.crt", "/etc/iori/tls/tls.key", "/etc/iori/reader/ca.crt")
 	transport := backendTransport()
 	defer transport.CloseIdleConnections()
-	handler := newQueryHandler(read, transport)
-	server := newQueryServer(handler, tlsConfig)
+	server := NewServer(read, transport, "/etc/iori/tls/tls.crt", "/etc/iori/tls/tls.key", "/etc/iori/reader/ca.crt")
 	var config net.ListenConfig
 	listener, err := config.Listen(ctx, "tcp", ":8443")
 	if err != nil {
@@ -40,6 +38,14 @@ func Run(ctx context.Context, read func() (*observationregistry.Registry, error)
 	}
 	defer listener.Close()
 	return serve(ctx, server, listener)
+}
+
+// NewServer configures the private query server with a registry reader, backend
+// transport, and projected mTLS files. The caller serves it over TLS.
+func NewServer(read func() (*observationregistry.Registry, error), transport http.RoundTripper,
+	certFile, keyFile, caFile string,
+) *http.Server {
+	return newQueryServer(newQueryHandler(read, transport), readerTLS(certFile, keyFile, caFile))
 }
 
 func serve(ctx context.Context, server *http.Server, listener net.Listener) error {
