@@ -6,7 +6,7 @@ Iori — API управления приложениями и их окруже�
 |---|---|
 | Выложить приложение, проверить работу и выполнить откат | [Инструкция по деплою](docs/deployment/README.md) |
 | Понять путь от декларации до запущенной ревизии | [Жизненный цикл выкладки (DLC)](docs/deployment/lifecycle.md) |
-| Сверить команды CLI, вызовы API и обработку ошибок | [Контракт CLI](docs/deployment/cli.md) |
+| Сверить команды CLI, вызовы API и обработку ошибок | [Контракт CLI](docs/deployment/cli.md) · [Восстановление регистрации App и Env](docs/product/production/api-contract.md#восстановление-нативной-регистрации) |
 | Собрать контракт и подготовить установку платформы | [Развёртывание платформы](docs/deployment/platform.md) |
 | Сверить точные методы и формы данных | [Production v1](docs/product/production/README.md) |
 | Понять, как Iori подтверждает выкладку и допуск образа | [Проверяемая выкладка](docs/product/production/release-design.md) |

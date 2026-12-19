@@ -21,7 +21,7 @@ project grant --project PROJECT_ID --confirm PROJECT_ID
 app create --project PROJECT_ID --name web --env-name staging --reserve-only --intent-file first-app.intent.json
 ```
 
-Сохраните `operation.id` из квитанции как `RESERVATION_OPERATION_ID`. Назначьте права на зарезервированные ресурсы, дождитесь их подтверждения и продолжите с тем же файлом.
+Сохраните `operation.id` исходной квитанции резерва как `RESERVATION_OPERATION_ID`. Назначьте права на зарезервированные ресурсы, дождитесь их подтверждения и продолжите с тем же файлом.
 
 ```text
 project grant --project PROJECT_ID --confirm PROJECT_ID --reservation RESERVATION_OPERATION_ID
@@ -31,7 +31,9 @@ get envs --app APP_ID
 get assignment --env ENVIRONMENT_ID
 ```
 
-Если назначения ещё нет и поколение равно нулю, выполните подсказанную консолью команду `env assign` с ID установленного контроллера. Проверьте результат через `get assignment --env ENVIRONMENT_ID -o wide`. Далее следуйте [примеру первого запуска worker](cli.md#первый-запуск-worker-в-kind). При задержке выдачи прав используйте [проверку отдельных шагов](cli.md#первый-project-app-и-environment). До завершения регистрации оставайтесь в текущем сеансе.
+Если назначения ещё нет и поколение равно нулю, выполните подсказанную консолью команду `env assign` с ID установленного контроллера. Проверьте результат через `get assignment --env ENVIRONMENT_ID -o wide`. Далее следуйте [примеру первого запуска worker](cli.md#первый-запуск-worker-в-kind). При задержке выдачи прав используйте [проверку отдельных шагов](cli.md#первый-project-app-и-environment).
+
+После закрытия консоли повторите оба входа Kaname под исходным пользователем в том же профиле, затем выполните в `iori>` команду `resume --operation RESERVATION_OPERATION_ID`. Команда читает этапы исходного резерва и сохраняет новый локальный журнал. При потере ответа о выдаче удостоверения workload сохраните журнал и следуйте сообщению команды о проверке исходной операции Kaname. [Восстановление нативной регистрации](../product/production/api-contract.md#восстановление-нативной-регистрации)
 
 ## 1. Выберите приложение и окружение во внешнем профиле
 
