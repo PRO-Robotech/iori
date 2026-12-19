@@ -219,6 +219,8 @@ func adminSession(ctx context.Context, root string, p profile, stdin io.Reader, 
 			args = args[1:]
 		}
 		switch args[0] {
+		case "version", "--version":
+			exit = runVersion(args[1:], mode, stdout, stderr)
 		case "exit":
 			return exit
 		case "help", "--help", "-h":

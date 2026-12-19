@@ -71,7 +71,11 @@ fi
         iori-workload-effect-owner iori-job-effect-owner iori-api iori-placement-owner iori-retired-route-owner \
         iori-route-effect-owner iori-runtime-guard iori-adapter \
         iori-vault-projection-owner iori-workload-profile-owner iori-controller; do
-        GOOS=linux GOARCH=amd64 GOAMD64=v1 go build -buildvcs=false -mod=readonly -trimpath -ldflags=-buildid= \
+        linker_flags=-buildid=
+        if [[ $component == iori ]]; then
+            linker_flags+=" -X main.clientRevision=$revision"
+        fi
+        GOOS=linux GOARCH=amd64 GOAMD64=v1 go build -buildvcs=false -mod=readonly -trimpath -ldflags="$linker_flags" \
             -o "$binaries/$component" "./cmd/$component"
         go version -m "$binaries/$component" | sed '1d' > "$bundle/evidence/$component.go-version-m.txt"
     done

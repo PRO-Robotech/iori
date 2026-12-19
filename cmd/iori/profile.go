@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -121,7 +122,7 @@ func loadProfile(path string) (profile, error) {
 	var configured profile
 	raw, err := ioricred.ReadProfile(path)
 	if err != nil {
-		return configured, err
+		return configured, fmt.Errorf("%w. To use the installed profile, see iori admin attach --help. For direct HTTPS access, see iori profile set --help", err)
 	}
 	data, err := jcs.Transform(raw)
 	if err != nil {

@@ -84,6 +84,10 @@ func showHelp(args []string, mode helpMode, stdout, stderr io.Writer) int {
 	}
 	fmt.Fprintln(stdout, strings.Join(rows, "\n"))
 	switch prefix {
+	case "version":
+		fmt.Fprintln(stdout, "Show the revision, platform and Go version of this CLI without contacting the API. Compare gitCommit with sourceRevision in release.json.")
+	case "profile", "profile set":
+		fmt.Fprintln(stdout, "For direct HTTPS access, use a trusted profile supplied by your operator. To use the installed profile instead, run iori admin attach --help.")
 	case "auth", "auth login":
 		if mode == attachedConsoleHelp {
 			fmt.Fprintf(stdout, "The console uses the installed Iori profile and loopback callback port %d. Open the displayed URL in your browser and confirm the code.\n", adminTunnelCallback)

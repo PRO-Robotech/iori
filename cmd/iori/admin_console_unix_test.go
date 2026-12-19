@@ -222,6 +222,25 @@ func TestAttachedAdminConsoleOnlyAllowsAuditListWithInstalledProfile(t *testing.
 	}
 }
 
+func TestConsoleVersionIsTheInstalledClient(t *testing.T) {
+	for _, key := range []string{"IORI_TOKEN_FILE", vaultTokenFileEnv, vaultAudienceEnv, vaultClientIDEnv} {
+		t.Setenv(key, "")
+		if err := os.Unsetenv(key); err != nil {
+			t.Fatal(err)
+		}
+	}
+	root := protectedFixtureDir(t)
+	for _, ctx := range []context.Context{t.Context(), context.WithValue(t.Context(), adminTunnelWorkspaceKey{}, root)} {
+		var out, diag bytes.Buffer
+		input := strings.NewReader("version\niori version --client -o json\nexit\n")
+		if code := adminSession(ctx, root, profile{}, input, &out, &diag); code != 0 ||
+			!strings.Contains(out.String(), "Iori client: "+clientRevision) ||
+			!strings.Contains(out.String(), `"gitCommit":"`+clientRevision+`"`) {
+			t.Fatalf("code %d output %q error %q", code, &out, &diag)
+		}
+	}
+}
+
 func TestAdminConsoleGetResourceHelp(t *testing.T) {
 	for _, key := range []string{"IORI_TOKEN_FILE", vaultTokenFileEnv, vaultAudienceEnv, vaultClientIDEnv} {
 		t.Setenv(key, "")

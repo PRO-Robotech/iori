@@ -3,8 +3,12 @@
 Укажите в `IORI_BUNDLE` абсолютный путь к проверенному распакованному пакету той же версии, что установлена на площадке. На компьютере клиента начните со справки поставляемого CLI.
 
 ```sh
+"$IORI_BUNDLE/bin/iori" version
+"$IORI_BUNDLE/bin/iori" version --client -o json
 "$IORI_BUNDLE/bin/iori" admin attach --help
 ```
+
+Команда `version` работает без профиля и подключения к сети. Сверьте `clientVersion.gitCommit` с `sourceRevision` из `release.json` проверенного пакета. В приглашении `iori>` выполните `version` ещё раз. В консоли вывод относится к бинарнику в Pod `admin`. Если идентификаторы различаются, для подключения возьмите клиент из пакета установленной ревизии. У локальной сборки без метки выпуска вместо идентификатора отображается `development`.
 
 Для входа через Pod следуйте [инструкции подключения к admin](#работа-через-iori-admin-0). В приглашении `iori>` вводите команды без пути к бинарнику. При прямом доступе к HTTPS API используйте [клиентский профиль](#профиль-и-вход). Формы запросов определены в согласованных [Protobuf](../../proto/kacho/cloud/iori/v1/iori_service.proto), [OpenAPI](../product/production/openapi-v1.yaml) и [контракте API](../product/production/api-contract.md).
 
