@@ -1,0 +1,204 @@
+{
+  "api": {
+    "observability": 5,
+    "private": 5,
+    "public": 30
+  },
+  "archive": {
+    "bytes": 302739996,
+    "name": "iori-components-linux-amd64-a57716f02925559c9116598922d74c6a684b4939.tar.gz",
+    "sha256": "36c45c5b2a7368aab12ac2241fd6b15fc1588c11e1bac3a625d7d2c6c7d0d946"
+  },
+  "ci": 50481025218,
+  "database": {
+    "desired": 2,
+    "leader": "iori-postgres-1",
+    "name": "iori-postgres",
+    "phase": "Cluster in healthy state",
+    "ready": 2,
+    "refs": [
+      {
+        "key": "application.sql",
+        "name": "iori-db-order-bootstrap"
+      },
+      {
+        "key": "observation.sql",
+        "name": "iori-wal-observation-sql"
+      },
+      {
+        "key": "genesis.sql",
+        "name": "iori-wal-genesis-sql"
+      },
+      {
+        "key": "attempts.sql",
+        "name": "iori-vault-route-ledger-init"
+      },
+      {
+        "key": "journal.sql",
+        "name": "iori-vault-projection-ledger-init"
+      },
+      {
+        "key": "contract.sql",
+        "name": "iori-workload-fence-init"
+      },
+      {
+        "key": "contract.sql",
+        "name": "iori-workload-plan-init"
+      },
+      {
+        "key": "contract.sql",
+        "name": "iori-workload-readback-init"
+      }
+    ],
+    "running": [
+      "iori-postgres-1",
+      "iori-postgres-2"
+    ],
+    "sync": {
+      "dataDurability": "required",
+      "failoverQuorum": false,
+      "maxStandbyNamesFromCluster": 1,
+      "method": "first",
+      "number": 1
+    }
+  },
+  "go": {
+    "pass-packages": 106,
+    "pass-subtests": 10992,
+    "pass-tests": 2385,
+    "skip-packages": 22,
+    "skip-subtests": 3,
+    "skip-tests": 140
+  },
+  "helm": [
+    {
+      "chart": "iori-oci-publish-0.2.0",
+      "name": "application-publisher",
+      "namespace": "prt-oci-publish",
+      "revision": "1",
+      "status": "deployed"
+    },
+    {
+      "chart": "iori-cert-manager-0.2.0",
+      "name": "cert-manager",
+      "namespace": "prt-cert-manager",
+      "revision": "1",
+      "status": "deployed"
+    },
+    {
+      "chart": "iori-cnpg-0.2.0",
+      "name": "cnpg",
+      "namespace": "prt-cnpg",
+      "revision": "1",
+      "status": "deployed"
+    },
+    {
+      "chart": "iori-envoy-0.2.0",
+      "name": "envoy",
+      "namespace": "prt-envoy",
+      "revision": "1",
+      "status": "deployed"
+    },
+    {
+      "chart": "iori-0.2.0",
+      "name": "iori",
+      "namespace": "prt-iori",
+      "revision": "1",
+      "status": "deployed"
+    },
+    {
+      "chart": "iori-kyverno-0.2.0",
+      "name": "iori-kyverno",
+      "namespace": "prt-kyverno",
+      "revision": "1",
+      "status": "deployed"
+    },
+    {
+      "chart": "iori-observability-0.2.0",
+      "name": "iori-observability",
+      "namespace": "prt-observability",
+      "revision": "1",
+      "status": "deployed"
+    },
+    {
+      "chart": "iori-kaname-0.2.0",
+      "name": "kaname",
+      "namespace": "prt-kaname",
+      "revision": "1",
+      "status": "deployed"
+    },
+    {
+      "chart": "iori-openbao-0.2.0",
+      "name": "openbao",
+      "namespace": "prt-openbao",
+      "revision": "1",
+      "status": "deployed"
+    },
+    {
+      "chart": "iori-trust-manager-0.2.0",
+      "name": "trust-manager",
+      "namespace": "prt-trust-manager",
+      "revision": "1",
+      "status": "deployed"
+    },
+    {
+      "chart": "iori-zot-0.2.0",
+      "name": "zot",
+      "namespace": "prt-zot",
+      "revision": "1",
+      "status": "deployed"
+    }
+  ],
+  "helmTests": 8,
+  "jobCompletions": 11,
+  "jobs": 8,
+  "kindNamespaceUID": "07d6b2ed-17db-4744-bc65-be0397ed2a89",
+  "launcherDigest": "sha256:4ae5478af46ef6db49b62fa2d40143b9f09e6662eef28ac2e42faccf251315f7",
+  "pkis": {
+    "certificatesReady": {
+      "prt-cnpg": 1,
+      "prt-envoy": 4,
+      "prt-iori": 36,
+      "prt-kaname": 9,
+      "prt-kyverno": 2,
+      "prt-observability": 1,
+      "prt-oci-publish": 2,
+      "prt-openbao": 4,
+      "prt-trust-manager": 1,
+      "prt-zot": 2
+    },
+    "tlsListeners": 19,
+    "trustBundlesSynced": 28,
+    "webhookRoutes": 6
+  },
+  "preStandSuites": 30,
+  "productionApproval": false,
+  "publication": "23ff494b7a1fc01448b51a15c2a5f546f31fa399",
+  "release": "19354131c50821c8579c00dad03f607f69ca361d3999812396390b919fa0a2d2",
+  "restarts": {},
+  "sha256sums": "d2c83bced1ec72dff2b0481d6cb6edc80d61ac683f977bc19afa967c3046e388",
+  "source": "a57716f02925559c9116598922d74c6a684b4939",
+  "tree": "9ea77fd6ac2b4f0e136c85cd83fcc03c7edb81c9",
+  "trustedBuild": false,
+  "wal": [
+    {
+      "active": true,
+      "gen": "1",
+      "name": "iori-mvp",
+      "primary": {
+        "fsync": true,
+        "fullPageWrites": true,
+        "nodeName": "iori-postgres",
+        "recovery": false,
+        "synchronousStandbyNames": "FIRST 1 (\"iori-postgres-2\")"
+      },
+      "primaryAddressMatches": true,
+      "profile": "kind-single-node",
+      "standby": {
+        "applicationName": "iori-postgres-2",
+        "remote": false
+      },
+      "version": 1
+    }
+  ]
+}

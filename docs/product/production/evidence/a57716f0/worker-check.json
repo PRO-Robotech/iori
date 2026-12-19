@@ -1,0 +1,96 @@
+{
+  "grantReadbackAfterRevoke": true,
+  "guardTimingsUs": {
+    "elapsed_us": [
+      5544237,
+      5973882
+    ],
+    "native_observation_us": [
+      5200015,
+      5615376
+    ],
+    "openbao_us": [
+      3499,
+      12551
+    ]
+  },
+  "newPodDenialAfterRevokeVerified": false,
+  "resume503": 2,
+  "revisions": [
+    {
+      "firstPodCreationAfterPollingStartApproxSeconds": 40,
+      "observedReadyAfterLastPodApproxSeconds": 11,
+      "prepareMs": [
+        8447
+      ],
+      "readMs": [
+        0
+      ],
+      "readyLastPodAfterFirstCreationApproxSeconds": 11,
+      "replicas": 1,
+      "revision": 1,
+      "statusPollingMs": 62408,
+      "tokenExchangeMs": [
+        0
+      ]
+    },
+    {
+      "firstPodCreationAfterPollingStartApproxSeconds": 68,
+      "observedReadyAfterLastPodApproxSeconds": 48,
+      "prepareMs": [
+        16288
+      ],
+      "readMs": [
+        5813
+      ],
+      "readyLastPodAfterFirstCreationApproxSeconds": 19,
+      "replicas": 1,
+      "revision": 2,
+      "statusPollingMs": 135058,
+      "tokenExchangeMs": [
+        18
+      ]
+    },
+    {
+      "firstPodCreationAfterPollingStartApproxSeconds": 19,
+      "observedReadyAfterLastPodApproxSeconds": 10,
+      "prepareMs": [
+        15857,
+        16187
+      ],
+      "readMs": [
+        5576,
+        5978
+      ],
+      "readyLastPodAfterFirstCreationApproxSeconds": 39,
+      "replicas": 2,
+      "revision": 3,
+      "statusPollingMs": 67769,
+      "tokenExchangeMs": [
+        10,
+        12
+      ]
+    },
+    {
+      "firstPodCreationAfterPollingStartApproxSeconds": 46,
+      "observedReadyAfterLastPodApproxSeconds": 16,
+      "prepareMs": [
+        9309
+      ],
+      "readMs": [
+        0
+      ],
+      "readyLastPodAfterFirstCreationApproxSeconds": 12,
+      "replicas": 1,
+      "revision": 4,
+      "statusPollingMs": 73895,
+      "tokenExchangeMs": [
+        0
+      ]
+    }
+  ],
+  "runtimeObservations": 6,
+  "serviceAccountCount": 1,
+  "singleInitPodCount": 5,
+  "source": "a57716f02925559c9116598922d74c6a684b4939"
+}

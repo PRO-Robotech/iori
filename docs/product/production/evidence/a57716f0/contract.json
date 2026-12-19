@@ -1,0 +1,156 @@
+{
+  "api": "a00bb161bd5870b28906bc2ac822f9a21b5e2d8b247a1d706fa306845fc2b42a",
+  "observability": {
+    "ApplicationLogs_Read": [
+      "get",
+      "/environments/{environment_id}/applicationLogs"
+    ],
+    "ApplicationMetrics_Read": [
+      "get",
+      "/environments/{environment_id}/metrics"
+    ],
+    "BuildLogs_Read": [
+      "get",
+      "/environments/{environment_id}/buildLogs"
+    ],
+    "DatabaseLogs_Read": [
+      "get",
+      "/environments/{environment_id}/databaseLogs"
+    ],
+    "IngressLogs_Read": [
+      "get",
+      "/environments/{environment_id}/ingressLogs"
+    ]
+  },
+  "private": [
+    "kacho.cloud.iori.v1.InternalControllerService/GetTarget",
+    "kacho.cloud.iori.v1.InternalControllerService/ListAssignedProjects",
+    "kacho.cloud.iori.v1.InternalControllerService/ListTargets",
+    "kacho.cloud.iori.v1.InternalControllerService/ReportAssignmentBarrier",
+    "kacho.cloud.iori.v1.InternalControllerService/ReportStatus"
+  ],
+  "proto": "f580b33735c99ee1b09faa3545fdd8b11b90420639186c3fa13600aeac119738",
+  "public": {
+    "kacho.cloud.iori.v1.ApplicationService/ConfirmRegistration": [
+      "post",
+      "/iori/v1/applications/{application_id}:confirmRegistration"
+    ],
+    "kacho.cloud.iori.v1.ApplicationService/Create": [
+      "post",
+      "/iori/v1/applications"
+    ],
+    "kacho.cloud.iori.v1.ApplicationService/EnrollWorkloadIdentity": [
+      "post",
+      "/iori/v1/applications/{application_id}:enrollWorkloadIdentity"
+    ],
+    "kacho.cloud.iori.v1.ApplicationService/Get": [
+      "get",
+      "/iori/v1/applications/{application_id}"
+    ],
+    "kacho.cloud.iori.v1.ApplicationService/List": [
+      "get",
+      "/iori/v1/applications"
+    ],
+    "kacho.cloud.iori.v1.ConfigService/ConfirmRegistration": [
+      "post",
+      "/iori/v1/configs/{item_id}:confirmRegistration"
+    ],
+    "kacho.cloud.iori.v1.ConfigService/Create": [
+      "post",
+      "/iori/v1/configs"
+    ],
+    "kacho.cloud.iori.v1.ConfigService/Delete": [
+      "delete",
+      "/iori/v1/configs/{config_id}"
+    ],
+    "kacho.cloud.iori.v1.ConfigService/Get": [
+      "get",
+      "/iori/v1/configs/{config_id}"
+    ],
+    "kacho.cloud.iori.v1.ConfigService/List": [
+      "get",
+      "/iori/v1/configs"
+    ],
+    "kacho.cloud.iori.v1.ConfigService/Update": [
+      "patch",
+      "/iori/v1/configs/{config_id}"
+    ],
+    "kacho.cloud.iori.v1.EnvironmentService/AssignController": [
+      "post",
+      "/iori/v1/environments/{environment_id}:assignController"
+    ],
+    "kacho.cloud.iori.v1.EnvironmentService/ConfirmRegistration": [
+      "post",
+      "/iori/v1/environments/{environment_id}:confirmRegistration"
+    ],
+    "kacho.cloud.iori.v1.EnvironmentService/Create": [
+      "post",
+      "/iori/v1/environments"
+    ],
+    "kacho.cloud.iori.v1.EnvironmentService/Get": [
+      "get",
+      "/iori/v1/environments/{environment_id}"
+    ],
+    "kacho.cloud.iori.v1.EnvironmentService/GetControllerAssignment": [
+      "get",
+      "/iori/v1/environments/{environment_id}/controllerAssignment"
+    ],
+    "kacho.cloud.iori.v1.EnvironmentService/GetRevisionStatus": [
+      "get",
+      "/iori/v1/environments/{environment_id}/status"
+    ],
+    "kacho.cloud.iori.v1.EnvironmentService/GetSpecRevision": [
+      "get",
+      "/iori/v1/environments/{environment_id}/specRevisions/{revision}"
+    ],
+    "kacho.cloud.iori.v1.EnvironmentService/List": [
+      "get",
+      "/iori/v1/environments"
+    ],
+    "kacho.cloud.iori.v1.EnvironmentService/ListAuditEvents": [
+      "get",
+      "/iori/v1/environments/{environment_id}/auditEvents"
+    ],
+    "kacho.cloud.iori.v1.EnvironmentService/ListSpecRevisions": [
+      "get",
+      "/iori/v1/environments/{environment_id}/specRevisions"
+    ],
+    "kacho.cloud.iori.v1.EnvironmentService/ReplaceSpec": [
+      "post",
+      "/iori/v1/environments/{environment_id}:replaceSpec"
+    ],
+    "kacho.cloud.iori.v1.EnvironmentService/ValidateSpec": [
+      "post",
+      "/iori/v1/environments/{environment_id}:validateSpec"
+    ],
+    "kacho.cloud.iori.v1.SecretService/ConfirmRegistration": [
+      "post",
+      "/iori/v1/secrets/{item_id}:confirmRegistration"
+    ],
+    "kacho.cloud.iori.v1.SecretService/Create": [
+      "post",
+      "/iori/v1/secrets"
+    ],
+    "kacho.cloud.iori.v1.SecretService/Delete": [
+      "delete",
+      "/iori/v1/secrets/{secret_id}"
+    ],
+    "kacho.cloud.iori.v1.SecretService/Get": [
+      "get",
+      "/iori/v1/secrets/{secret_id}"
+    ],
+    "kacho.cloud.iori.v1.SecretService/List": [
+      "get",
+      "/iori/v1/secrets"
+    ],
+    "kacho.cloud.iori.v1.SecretService/ReadValue": [
+      "post",
+      "/iori/v1/secrets/{secret_id}:readValue"
+    ],
+    "kacho.cloud.iori.v1.SecretService/Update": [
+      "patch",
+      "/iori/v1/secrets/{secret_id}"
+    ]
+  },
+  "revision": "a57716f02925559c9116598922d74c6a684b4939"
+}

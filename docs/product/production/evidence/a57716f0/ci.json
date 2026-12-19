@@ -1,0 +1,60 @@
+{
+  "ref": "23ff494b7a1fc01448b51a15c2a5f546f31fa399",
+  "revision": "a57716f02925559c9116598922d74c6a684b4939",
+  "run": 50481025218,
+  "jobs": [
+    {
+      "id": 155762912467,
+      "name": "Verify source and package",
+      "conclusion": "success",
+      "steps": [
+        "Set up job",
+        "Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+        "Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+        "Run actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e",
+        "Restore the pinned Kaname module and check go.sum",
+        "Verify generated API",
+        "Vet Go packages",
+        "Test Go packages with the race detector",
+        "Test release component tooling",
+        "Verify reproducible component archives",
+        "Post Run actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e",
+        "Post Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+        "Post Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+        "Complete job"
+      ],
+      "tests": "314",
+      "archive": "36c45c5b2a7368aab12ac2241fd6b15fc1588c11e1bac3a625d7d2c6c7d0d946"
+    },
+    {
+      "id": 155766663334,
+      "name": "Publish seven verified Iori images including the launcher",
+      "conclusion": "success",
+      "steps": [
+        "Set up job",
+        "Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+        "Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+        "Run actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e",
+        "Restore the pinned Kaname module and check go.sum",
+        "Match the clean rebuild to both CI and the independent candidate archive",
+        "Test the publisher offline and check all seven pinned layouts",
+        "Verify regctl v0.12.0",
+        "Copy the pinned manifests and verify Docker Hub by tag and digest",
+        "Pull every image anonymously by digest and validate the complete OCI content",
+        "Post Run actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e",
+        "Post Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+        "Post Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+        "Complete job"
+      ],
+      "images": {
+        "iori-adapter": "sha256:8b12240795cdeded8f5ac4cbc970f38a4705a2542edd027f8a09fe5cd22a4c4b",
+        "iori-admin": "sha256:59036cfce89dff9acd0c3ef24f917b0b2b242f08d0a2d1878f7554ff5f76353f",
+        "iori-controller": "sha256:43789ce8355af9feb3d3d1e82d5b224fd7b779bfcd4e6861b5bc50388c027746",
+        "iori-api": "sha256:1918596d11f9330c2d43926a0216589e2e8e7a6cd4bea0ed65f4f2d9cdff0c58",
+        "iori-launch-init": "sha256:4ae5478af46ef6db49b62fa2d40143b9f09e6662eef28ac2e42faccf251315f7",
+        "iori-vault-projection-owner": "sha256:5c1c997cc754828c5d833f47b11bfabd26e7640f00cbfa15a16e5520ca557a69",
+        "iori-wal-owner": "sha256:d389dfc5a040e96377a0aff1993e8c3b05a394c1bf15cb0eab20763411316581"
+      }
+    }
+  ]
+}
