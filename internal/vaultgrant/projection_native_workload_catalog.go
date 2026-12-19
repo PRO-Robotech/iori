@@ -42,6 +42,9 @@ type NativeWorkloadRoutes struct {
 	// Scoped reads have dedicated callbacks so they never invoke a global scan.
 	ListApplication    func(context.Context, NativeWorkloadApplication) (NativeWorkloadPage, error)
 	ApplicationHistory func(context.Context, NativeWorkloadApplication, string) (NativeWorkloadKeyPage, error)
+	// ReadDatabaseTarget verifies the exact installed scope, assignment and
+	// live federation. Only a nil result with no error confirms withdrawal.
+	ReadDatabaseTarget func(context.Context, store.Address) (*ioriv1.ControllerTarget, error)
 }
 
 type NativeWorkloadCandidate struct {

@@ -193,6 +193,8 @@ func NewProjectionAuthorityHandler(authority *ProjectionAuthority, cfg Projectio
 				return nil, invalid
 			}
 			peers[runtime] = struct{}{}
+		} else if routes.ReadDatabaseTarget != nil {
+			return nil, invalid
 		}
 		nativeWorkloads = &routes
 	}
@@ -220,7 +222,7 @@ func (h *projectionAuthorityHandler) ServeHTTP(w http.ResponseWriter, r *http.Re
 	}
 	native := h.isNativeWorkloadPeer(peer)
 	targetReader := h.isWorkloadTargetReader(peer)
-	if targetReader && path != WorkloadTargetPath {
+	if targetReader && path != WorkloadTargetPath && path != DatabaseTargetPath {
 		projectionAuthorityError(w, http.StatusForbidden)
 		return
 	}
@@ -283,6 +285,15 @@ func (h *projectionAuthorityHandler) ServeHTTP(w http.ResponseWriter, r *http.Re
 		}
 		if !native && !targetReader && h.workloads[peer] == nil {
 			projectionAuthorityError(w, http.StatusForbidden)
+			return
+		}
+	case DatabaseTargetPath:
+		if !targetReader {
+			projectionAuthorityError(w, http.StatusForbidden)
+			return
+		}
+		if h.nativeWorkloads.ReadDatabaseTarget == nil {
+			http.NotFound(w, r)
 			return
 		}
 	case PublishedProjectionPath:
@@ -348,6 +359,8 @@ func (h *projectionAuthorityHandler) ServeHTTP(w http.ResponseWriter, r *http.Re
 		h.serveRuntimeBindings(ctx, w, r.TLS, peer, raw)
 	case WorkloadTargetPath:
 		h.serveWorkloadTarget(ctx, w, r.TLS, peer, raw)
+	case DatabaseTargetPath:
+		h.serveDatabaseTarget(ctx, w, r.TLS, raw)
 	case PublishedProjectionPath:
 		h.servePublishedVersions(ctx, w, r.TLS, peer, raw)
 	case ProjectProjectionPath:
@@ -481,7 +494,7 @@ func projectionAuthorityRequestLimit(path string) int {
 		return maxNativeWorkloadCatalogRequest
 	case RuntimeBindingPath:
 		return maxRuntimeBindingRequest
-	case WorkloadTargetPath:
+	case DatabaseTargetPath, WorkloadTargetPath:
 		return maxWorkloadTargetRequest
 	default:
 		return maxRoleOwnerRequest

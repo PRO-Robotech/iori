@@ -21,7 +21,7 @@ import (
 func (s *Service) ReadVaultWorkloadTarget(ctx context.Context, address store.Address,
 	componentID, targetID string,
 ) (*ioriv1.ControllerTarget, error) {
-	return s.readVaultWorkloadTarget(ctx, address, componentID, targetID, nil)
+	return s.readVaultWorkloadTarget(ctx, address, componentID, targetID, nil, false)
 }
 
 // ReadInstallationVaultWorkloadTarget rechecks the exact current assignment
@@ -32,11 +32,23 @@ func (s *Service) ReadInstallationVaultWorkloadTarget(ctx context.Context, pin V
 	if !pin.valid() || !validInstallationWorkloadProject(address) {
 		return nil, apierror.NotFound()
 	}
-	return s.readVaultWorkloadTarget(ctx, address, componentID, pin.TargetID, &pin)
+	return s.readVaultWorkloadTarget(ctx, address, componentID, pin.TargetID, &pin, false)
+}
+
+// ReadInstallationDatabaseTarget is reserved for the metadata broker. A
+// database registration needs the live federated identity and base policy.
+// Ordinary ACL callers retain their narrower projection.
+func (s *Service) ReadInstallationDatabaseTarget(ctx context.Context, pin VaultWorkloadInstallation,
+	address store.Address, componentID string,
+) (*ioriv1.ControllerTarget, error) {
+	if !pin.valid() || !validInstallationWorkloadProject(address) || address.AccountID == pin.ControllerHomeAccountID {
+		return nil, apierror.NotFound()
+	}
+	return s.readVaultWorkloadTarget(ctx, address, componentID, pin.TargetID, &pin, true)
 }
 
 func (s *Service) readVaultWorkloadTarget(ctx context.Context, address store.Address, componentID, targetID string,
-	pin *VaultWorkloadInstallation,
+	pin *VaultWorkloadInstallation, database bool,
 ) (*ioriv1.ControllerTarget, error) {
 	if !s.AssignmentsEnabled() || !validApplicationAddress(applicationAddress(address), address.ApplicationID) ||
 		!environmentIDPattern.MatchString(address.EnvironmentID) || !jwsv1.ValidID(componentID) || !jwsv1.ValidID(targetID) {
@@ -123,6 +135,9 @@ func (s *Service) readVaultWorkloadTarget(ctx context.Context, address store.Add
 		return nil, nil
 	}
 
+	if database {
+		return s.databaseWorkloadTarget(ctx, current, latest, mode, planState, componentID)
+	}
 	reply := &ioriv1.ControllerTarget{
 		Target: controllerTargetSummary(current, latest, mode), PlanState: planState,
 		ProtectedTargetsDigest: latest.TargetsDigest,
@@ -147,5 +162,31 @@ func (s *Service) readVaultWorkloadTarget(ctx context.Context, address store.Add
 		return reply, nil
 	}
 	reply.Current = accepted
+	return reply, nil
+}
+
+func (s *Service) databaseWorkloadTarget(ctx context.Context, current store.AssignmentState, latest *store.AssignmentRecord,
+	mode, planState, componentID string,
+) (*ioriv1.ControllerTarget, error) {
+	if mode != "active" || planState != "usable" || current.Current == nil || latest.Generation != 1 ||
+		len(latest.Targets) != 1 || len(current.RouteRetirements) != 0 || len(current.WorkloadRetirements) != 0 ||
+		current.MoreWorkloadRetirements || current.TrustedBuild.Mode != "base" || current.TrustedBuild.Transition != nil ||
+		current.TrustedBuild.TransitionOpen {
+		return nil, nil
+	}
+	reply, err := controllerTargetMessage(current, latest, mode, planState)
+	if err != nil {
+		return nil, err
+	}
+	components := reply.GetCurrent().GetSpec().GetComponents()
+	if len(components) != 1 || components[0].GetComponentId() != componentID ||
+		(components[0].GetKind() != "worker" && components[0].GetKind() != "web") || components[0].GetRoute() != nil {
+		return nil, nil
+	}
+	identity, err := s.controllerWorkloadIdentity(ctx, current, mode)
+	if err != nil || identity == nil {
+		return nil, err
+	}
+	reply.LiveWorkloadIdentity = identity
 	return reply, nil
 }

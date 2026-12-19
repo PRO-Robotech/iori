@@ -41,6 +41,10 @@ type vaultWorkloadAssignmentReader interface {
 	ReadInstallationVaultWorkloadTarget(context.Context, service.VaultWorkloadInstallation, store.Address, string) (*ioriv1.ControllerTarget, error)
 }
 
+type vaultDatabaseAssignmentReader interface {
+	ReadInstallationDatabaseTarget(context.Context, service.VaultWorkloadInstallation, store.Address, string) (*ioriv1.ControllerTarget, error)
+}
+
 type vaultApplicationWorkloadAssignmentReader interface {
 	ListApplicationVaultWorkloadCandidates(context.Context, service.VaultWorkloadInstallation, store.Address) (service.VaultWorkloadCandidatePage, error)
 }
@@ -69,6 +73,9 @@ func (r nativeWorkloadProjection) routes() (*vaultgrant.NativeWorkloadRoutes, er
 	routes := &vaultgrant.NativeWorkloadRoutes{
 		CallerURI: r.config.CallerURI, ProofCallerURI: r.config.ProofCallerURI, RuntimeCallerURI: r.config.RuntimeCallerURI, TargetID: pin.TargetID, List: r.list, Read: r.read,
 		ListApplication: r.listApplication, ApplicationHistory: r.applicationHistory,
+	}
+	if _, ok := r.assignments.(vaultDatabaseAssignmentReader); ok && r.config.RuntimeCallerURI != "" {
+		routes.ReadDatabaseTarget = r.readDatabaseTarget
 	}
 	if r.historyStore != nil {
 		routes.History = r.history
@@ -188,6 +195,52 @@ func (r nativeWorkloadProjection) read(ctx context.Context, identity vaultgrant.
 			err = vaultkv.ErrUnavailable
 		}
 		return nil, err
+	}
+	return target, nil
+}
+
+// The authenticated proxy supplies only the full address. The chosen
+// identity comes from the registered workload and the independent fence.
+// Controller target permission cannot grant any application database use.
+func (r nativeWorkloadProjection) readDatabaseTarget(ctx context.Context, address store.Address) (*ioriv1.ControllerTarget, error) {
+	reader, ok := r.assignments.(vaultDatabaseAssignmentReader)
+	pin := r.config.Installation
+	if !ok || ctx.Err() != nil || !ids.IsValid(address.AccountID, "acc") || !ids.IsValid(address.ProjectID, "prj") ||
+		!jwsv1.ValidApplicationID(address.ApplicationID) || !jwsv1.ValidEnvironmentID(address.EnvironmentID) ||
+		address.AccountID == pin.ControllerHomeAccountID {
+		return nil, vaultkv.ErrUnavailable
+	}
+	target, err := reader.ReadInstallationDatabaseTarget(ctx, pin, address, r.config.ComponentID)
+	if err != nil || ctx.Err() != nil {
+		return nil, vaultkv.ErrUnavailable
+	}
+	if target == nil {
+		return nil, nil
+	}
+	summary := target.GetTarget()
+	coords := summary.GetAddress()
+	identity := target.GetLiveWorkloadIdentity()
+	expiry := identity.GetExpiresAt()
+	if coords.GetAccountId() != address.AccountID || coords.GetProjectId() != address.ProjectID ||
+		coords.GetApplicationId() != address.ApplicationID || coords.GetEnvironmentId() != address.EnvironmentID ||
+		summary.GetMode() != "active" || target.GetPlanState() != "usable" || summary.GetGeneration() != 1 ||
+		target.GetCurrent().GetRevision() != summary.GetRevision() || len(target.GetProtectedTargets()) != 1 ||
+		target.GetProtectedTargets()[0].GetKind() != "workloads" || target.GetProtectedTargets()[0].GetTargetId() != pin.TargetID ||
+		identity.GetClusterId() != r.cluster || identity.GetAudience() != r.audience || expiry == nil || expiry.CheckValid() != nil ||
+		!time.Now().Before(expiry.AsTime()) {
+		return nil, vaultkv.ErrUnavailable
+	}
+	proof, err := r.observe(ctx, service.VaultWorkloadCandidate{Address: address, Generation: summary.GetGeneration(),
+		Revision: summary.GetRevision(), TargetsDigest: target.GetProtectedTargetsDigest()})
+	if err != nil || ctx.Err() != nil {
+		return nil, vaultkv.ErrUnavailable
+	}
+	if proof == nil {
+		return nil, nil
+	}
+	if proof.Identity.SubjectID != "service_account:"+identity.GetServiceAccountId() || proof.Identity.ClientID != identity.GetClientId() ||
+		!time.Now().Before(expiry.AsTime()) {
+		return nil, vaultkv.ErrUnavailable
 	}
 	return target, nil
 }
