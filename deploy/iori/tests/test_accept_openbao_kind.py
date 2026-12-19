@@ -2829,7 +2829,12 @@ class TeamAccessTest(unittest.TestCase):
     def commands(console):
         return [entry.args for entry in console.command.call_args_list]
 
-    def setup_journey(self, *, invite=None, apps_denial=None):
+    def grant_reply(self, grant):
+        notice = (f"Kaname operation {self.operation}. Check iori get grant/{self.binding}"
+                  f" --project {self.project} --profile default\n").encode()
+        return notice + self.frame({"operationId": self.operation, "grant": grant})
+
+    def setup_journey(self, *, invite=None, apps_denial=None, current_member=None):
         created = {**self.shared, "accountName": ""}
         project_frame = (b"Iori project creation intent team-project.intent.json\n"
                          b"Check the accepted Kaname operation with iori project status --operation "
@@ -2838,12 +2843,13 @@ class TeamAccessTest(unittest.TestCase):
         setup = self.console(self.receipt({"accountId": self.account, "defaultProjectId": self.sibling}, name=self.name),
                              self.team, project_frame, self.shared,
                              {**self.shared, "projectId": self.sibling, "name": "default"}, b"",
-                             invite if invite is not None else self.receipt(self.member, accountId=self.account))
+                             invite if invite is not None else self.receipt(self.member, accountId=self.account),
+                             self.member if current_member is None else current_member)
         baseline = self.console(self.team, self.hidden, self.hidden, {"projects": []})
-        grant = self.console({"operationId": self.operation, "grant": self.active})
+        grant = self.console(self.grant_reply(self.active))
         active = self.console(self.hidden, self.shared, self.hidden, {"projects": [self.shared]},
                               apps_denial if apps_denial is not None else self.denied, self.shared)
-        revoke = self.console(self.active, {"operationId": self.operation, "grant": self.revoked},
+        revoke = self.console(self.active, self.grant_reply(self.revoked),
                               self.active, self.revoked)
         after = self.console(self.shared, self.hidden, self.hidden, {"projects": []}, self.team)
         sessions = (setup, baseline, grant, active, revoke, after)
@@ -2871,6 +2877,7 @@ class TeamAccessTest(unittest.TestCase):
             self.get_project, self.get_sibling, ("put", "team-invite-address"),
             ("member", "invite", "--account", self.account, "--email-file", "team-invite-address",
              "--intent-file", "team-invite.intent.json", "-o", "json"),
+            ("get", "member/" + self.user, "--account", self.account, "-o", "json"),
         ])
         setup.send.assert_called_once_with(self.email + "\n.")
         self.assertNotIn(self.email, repr(setup.command.call_args_list))
@@ -2903,6 +2910,33 @@ class TeamAccessTest(unittest.TestCase):
                 self.assertNotIn(self.email, str(error.exception))
                 self.assertEqual(self.runner.open_console.call_count, 1)
                 self.assertEqual(self.commands(setup)[-1][:2], ("member", "invite"))
+
+    def test_membership_must_still_be_active_and_belong_to_the_invited_user(self):
+        for member in ({**self.member, "state": "PENDING"}, {**self.member, "userId": "usr" + "9" * 17},
+                       {**self.member, "membershipId": "mbr-" + "9" * 17}, {**self.member, "email": self.email}):
+            with self.subTest(fields=set(member)):
+                setup, _, grant, *_ = self.setup_journey(current_member=member)
+                with self.assertRaisesRegex(acceptance.AcceptanceFailure, "unexpected state") as error:
+                    self.run_journey()
+                self.assertNotIn(self.email, str(error.exception))
+                grant.command.assert_not_called()
+                self.assertEqual(self.commands(setup)[-1], ("get", "member/" + self.user, "--account", self.account, "-o", "json"))
+
+    def test_pending_notice_and_success_must_identify_the_same_operation_and_binding(self):
+        notice = (f"Check the original operation with iori member status --operation {self.operation}"
+                  " --profile default\n").encode()
+        reply = notice + self.receipt(self.member, accountId=self.account)
+        self.setup_journey(invite=reply)
+        self.run_journey()
+        wrong = b"iop" + b"9" * 17
+        self.setup_journey(invite=reply.replace(self.operation.encode(), wrong, 1))
+        with self.assertRaisesRegex(acceptance.AcceptanceFailure, "announced operation"):
+            self.run_journey()
+        for original, replacement in ((self.operation.encode(), wrong), (self.binding.encode(), b"acb" + b"9" * 17)):
+            console = self.console(self.grant_reply(self.active).replace(original, replacement, 1))
+            with self.assertRaisesRegex(acceptance.AcceptanceFailure, "invalid team grant mutation receipt"):
+                self.runner.team_grant_change(console, self.create_grant[1:-2], self.project, self.user)
+            self.assertEqual(self.commands(console), [self.create_grant])
 
     def test_invite_timeout_recovers_only_by_its_original_operation(self):
         console = self.console(b"Check the original operation with iori member status --operation "
@@ -2947,7 +2981,7 @@ class TeamAccessTest(unittest.TestCase):
     def test_wrong_grant_target_or_recovery_scope_does_not_identify_a_binding_to_revoke(self):
         foreign = "prj" + "9" * 17
         for response in (
-            {"operationId": self.operation, "grant": {**self.active, "targets": [{"type": "iam.project", "id": foreign}]}},
+            self.grant_reply({**self.active, "targets": [{"type": "iam.project", "id": foreign}]}),
             (f"Kaname operation {self.operation}. Check iori get grant/{self.binding} --project {foreign}"
              " --profile default\nIori request transport is unavailable\n").encode(),
         ):

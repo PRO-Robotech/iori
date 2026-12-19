@@ -94,9 +94,9 @@ func runTeamGrant(ctx context.Context, cmd command, stdout, stderr io.Writer) in
 	if !create && ticket.BindingID != cmd.resourceID {
 		return reportCatalogError(stderr, errTeamIntent)
 	}
-	if cmd.output != "json" || adminTunnelWorkspace(ctx) == "" {
-		printGrantRecovery(stderr, cmd, ticket)
-	}
+	// Publish the durable reference before polling, even when the
+	// interactive user requested a JSON receipt.
+	printGrantRecovery(stderr, cmd, ticket)
 	err = waitKanameOperation(ctx, func(pollCtx context.Context) (bool, error) {
 		if create {
 			return client.PollTeamProjectGrant(pollCtx, subject, cmd.parentID, cmd.resourceID, ticket)
@@ -108,14 +108,12 @@ func runTeamGrant(ctx context.Context, cmd command, stdout, stderr io.Writer) in
 			fmt.Fprintf(stderr, "An exact grant already exists. Check iori get grants --project %s -o wide before issuing another grant.\n", cmd.parentID)
 			return 6
 		}
-		printGrantRecovery(stderr, cmd, ticket)
 		return reportCatalogError(stderr, catalogLoginHint(cmd.profile, err))
 	}
 	// A completed receipt describes a past mutation. Read today's state,
 	// including a possible later revocation, before reporting to the caller.
 	details, err := readTeamGrant(ctx, client, subject, cmd.parentID, ticket.BindingID, create)
 	if err != nil {
-		printGrantRecovery(stderr, cmd, ticket)
 		return reportCatalogError(stderr, catalogLoginHint(cmd.profile, err))
 	}
 	if details.RoleID != ioriclient.ProjectGrantViewerRole || details.SubjectType != "user" || (create && details.SubjectID != cmd.resourceID) {

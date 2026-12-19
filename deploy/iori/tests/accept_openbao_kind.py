@@ -119,6 +119,7 @@ TEAM_ACCOUNT_HIDDEN = b"Account not found in your catalog. Use iori get accounts
 TEAM_PROJECT_HIDDEN = b"Project not found in your catalog. Use iori get projects."
 TEAM_APP_DENIED = b"Iori request failed (HTTP 403, FORBIDDEN_ACTION)"
 TEAM_GRANT_HIDDEN = b"Kaname denied the request"
+TEAM_MEMBER_MISSING = b"Kaname account membership was not found"
 TEAM_RECOVERABLE_READ = {b"context deadline exceeded", b"Iori request transport is unavailable"}
 TEAM_OPERATION_NOTICE = re.compile(
     rb"Check the original operation with iori (account|member) status --operation ("
@@ -2873,13 +2874,18 @@ class Acceptance:
         self.ensure_sign_in(console, PORTALS[:2])
         console.command(kind, *args, "-o", "json")
         lines = team_reply_lines(console.reply_body(timeout=75))
-        if len(lines) == 1:
-            receipt = team_json(lines)
-        else:
+        operation = None
+        if len(lines) > 1:
             notice = TEAM_OPERATION_NOTICE.fullmatch(lines[0])
-            require(len(lines) == 2 and notice is not None and notice[1].decode("ascii") == kind
-                    and lines[1] in TEAM_RECOVERABLE_READ, "team operation did not return a trusted recovery reference")
+            require(len(lines) == 2 and notice is not None and notice[1].decode("ascii") == kind,
+                    "team operation did not return a trusted recovery reference")
             operation = notice[2].decode("ascii")
+            lines = lines[1:]
+        if operation is None or lines[0] not in TEAM_RECOVERABLE_READ:
+            receipt = team_json(lines)
+            require(operation is None or receipt.get("operationId") == operation,
+                    "team receipt changed the announced operation ID")
+        else:
             deadline = time.monotonic() + TEAM_READ_BUDGET
             while True:
                 receipt = self.team_read(console, (kind, "status", "--operation", operation), deadline=deadline)
@@ -2900,19 +2906,18 @@ class Acceptance:
         self.ensure_sign_in(console, PORTALS[:2])
         console.command("grant", *args, "-o", "json")
         lines = team_reply_lines(console.reply_body(timeout=75))
-        if len(lines) == 1:
-            receipt = team_json(lines)
-            operation, details = receipt.get("operationId"), receipt.get("grant")
-            require(catalog_id(operation, TEAM_OPERATION_ID) and isinstance(details, dict)
-                    and set(receipt) == {"operationId", "grant"}, "invalid team grant mutation receipt")
-            observed_binding = details.get("bindingId")
-        else:
-            notice = TEAM_GRANT_NOTICE.fullmatch(lines[0])
-            recoverable = TEAM_RECOVERABLE_READ if revoking else TEAM_RECOVERABLE_READ | {TEAM_GRANT_HIDDEN}
-            require(len(lines) == 2 and notice is not None and notice[3].decode("ascii") == project
-                    and lines[1] in recoverable, "team grant did not return a trusted recovery reference")
-            details = None
-            observed_binding = notice[2].decode("ascii")
+        notice = TEAM_GRANT_NOTICE.fullmatch(lines[0])
+        require(len(lines) == 2 and notice is not None and notice[3].decode("ascii") == project,
+                "team grant did not return a trusted recovery reference")
+        observed_binding = notice[2].decode("ascii")
+        recoverable = TEAM_RECOVERABLE_READ if revoking else TEAM_RECOVERABLE_READ | {TEAM_GRANT_HIDDEN}
+        details = None
+        if lines[1] not in recoverable:
+            receipt = team_json(lines[1:])
+            details = receipt.get("grant")
+            require(receipt.get("operationId") == notice[1].decode("ascii") and isinstance(details, dict)
+                    and set(receipt) == {"operationId", "grant"} and details.get("bindingId") == observed_binding,
+                    "invalid team grant mutation receipt")
         require(catalog_id(observed_binding, r"acb[0-9a-hjkmnp-tv-z]{17}")
                 and (not revoking or observed_binding == binding), "invalid team grant binding ID")
         active = {"bindingId": observed_binding, "projectId": project, "roleId": TEAM_VIEWER_ROLE,
@@ -2986,6 +2991,9 @@ class Acceptance:
             require(catalog_id(membership, r"mbr-[0-9a-hjkmnp-tv-z]{17}")
                     and member == {"membershipId": membership, "accountId": account, "userId": second.principal,
                                    "state": "ACTIVE"}, "existing recipient did not receive the exact active membership")
+            self.phase("confirm the current team membership independently of the invite receipt")
+            self.wait_team_read(console, ("get", "member/" + second.principal, "--account", account),
+                                member, None, TEAM_MEMBER_MISSING)
 
         with self.open_console(attach, recipient_browser, portals=portals) as console:
             self.phase("confirm the second user can see the team account before project access")

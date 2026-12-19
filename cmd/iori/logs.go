@@ -25,7 +25,8 @@ type logOptions struct {
 
 func parseLogsCommand(args []string, profile string) (command, error) {
 	cmd := command{name: "logs"}
-	if len(args) == 0 || args[0] == "--help" || args[0] == "-h" {
+	if len(args) == 0 || args[0] == "--help" || args[0] == "-h" ||
+		(len(args) == 2 && args[0] == "env" && (args[1] == "--help" || args[1] == "-h")) {
 		return cmd, flag.ErrHelp
 	}
 

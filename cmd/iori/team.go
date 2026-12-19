@@ -157,9 +157,9 @@ func runTeamCommand(ctx context.Context, cmd command, stdout, stderr io.Writer) 
 		receipt = teamReceipt{op: r.OperationID, resource: r.ResourceID, related: r.RelatedID, status: "pending"}
 	}
 	if err == nil && receipt.status == "pending" {
-		if cmd.output != "json" || adminTunnelWorkspace(ctx) == "" {
-			fmt.Fprintln(stderr, teamRecovery(cmd, receipt.op))
-		}
+		// The console journal is session-local. Show the operation before
+		// waiting so a disconnected user can resume from a new session.
+		fmt.Fprintln(stderr, teamRecovery(cmd, receipt.op))
 		err = waitKanameOperation(ctx, func(pollCtx context.Context) (bool, error) {
 			var next teamReceipt
 			var e error
@@ -177,9 +177,6 @@ func runTeamCommand(ctx context.Context, cmd command, stdout, stderr io.Writer) 
 			}
 			return receipt.status != "pending", e
 		})
-		if err != nil && receipt.status != "failed" {
-			fmt.Fprintln(stderr, teamRecovery(cmd, receipt.op))
-		}
 	}
 	return printTeamReceipt(ctx, cmd, receipt, err, stdout, stderr)
 }

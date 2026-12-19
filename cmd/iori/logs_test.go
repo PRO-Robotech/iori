@@ -349,6 +349,8 @@ func TestLogsHelp(t *testing.T) {
 		{"help logs", "logs build --env ID -o json"},
 		{"logs -h", "logs env/ID [--source app|ingress|build|db]"},
 		{"help logs env", "logs env/ID --source ingress --limit 20"},
+		{"logs env --help", "logs env/ID --source ingress --limit 20"},
+		{"logs env -h", "logs env/ID --source ingress --limit 20"},
 		{"logs env/private-environment --help", "logs env/ID [--source app|ingress|build|db]"},
 		{"help logs db", "logs env/ID --source db --database orders --since 2m"},
 		{"logs db --help", "logs db --env ID --database orders -o json"},

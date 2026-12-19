@@ -7,6 +7,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -69,7 +70,11 @@ func testTeamGrantCLI(t *testing.T, profile, dir string, hook *atomic.Pointer[ht
 		}
 		return base + `,"done":true,"response":{"@type":"` + prefix + `AccessBinding",` + strings.TrimPrefix(binding(revoke), "{") + "}"
 	}
+	notice := &teamNotice{want: "iori get grant/" + teamBinding}
 	var handler http.HandlerFunc = func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/operations/") && !notice.seen.Load() {
+			t.Error("grant poll started without the binding ID")
+		}
 		switch r.Method + " " + r.URL.Path {
 		case "GET /iam/v1/projects":
 			fmt.Fprintf(w, `{"projects":[{"id":%q,"accountId":%q,"name":"demo"}]}`, adminProjectFixtureID, adminProjectAccount)
@@ -113,13 +118,18 @@ func testTeamGrantCLI(t *testing.T, profile, dir string, hook *atomic.Pointer[ht
 		{create, createOp, "ACTIVE", 0}, {create, createOp, "ACTIVE", 0}, {revoke, revokeOp, "REVOKED", 0}, {revoke, revokeOp, "REVOKED", 0}, {create, createOp, "REVOKED", 6},
 	} {
 		var out, diag bytes.Buffer
-		code := run(t.Context(), append(tc.args, "--profile", profile, "-o", "json"), &out, &diag)
+		ctx := t.Context()
+		if i%2 == 0 {
+			ctx = context.WithValue(ctx, adminTunnelWorkspaceKey{}, dir)
+		}
+		notice.seen.Store(false)
+		code := run(ctx, append(tc.args, "--profile", profile, "-o", "json"), &out, io.MultiWriter(&diag, notice))
 		var reply struct {
 			OperationID string                               `json:"operationId"`
 			Grant       ioriclient.KanameProjectGrantDetails `json:"grant"`
 		}
 		if code != tc.code || json.Unmarshal(out.Bytes(), &reply) != nil || reply.OperationID != tc.op || reply.Grant.Status != tc.status ||
-			reply.Grant.SubjectID != teamCLIConfirmedUser || reply.Grant.BindingID != teamBinding || !strings.Contains(diag.String(), "get grant/"+teamBinding) {
+			reply.Grant.SubjectID != teamCLIConfirmedUser || reply.Grant.BindingID != teamBinding || strings.Count(diag.String(), notice.want) != 1 {
 			t.Fatalf("step %d failed with exit %d, %s", i, code, &diag)
 		}
 	}

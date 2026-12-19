@@ -7,6 +7,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -73,6 +74,20 @@ func testTeamCLI(t *testing.T, profile, dir string, hook *atomic.Pointer[http.Ha
 	}
 }
 
+// The server observes this flag at the first poll. Checking the final
+// output alone cannot distinguish a timely notice from a late one.
+type teamNotice struct {
+	want string
+	seen atomic.Bool
+}
+
+func (n *teamNotice) Write(raw []byte) (int, error) {
+	if strings.Contains(string(raw), n.want) {
+		n.seen.Store(true)
+	}
+	return len(raw), nil
+}
+
 func testTeamActionCLI(t *testing.T, action teamCLIAction, profile, dir string, hook *atomic.Pointer[http.HandlerFunc], lostMembership *atomic.Bool) {
 	t.Helper()
 	scenarios := []string{"resume", "unknown", "denied", "failed"}
@@ -83,6 +98,7 @@ func testTeamActionCLI(t *testing.T, action teamCLIAction, profile, dir string, 
 		t.Run(scenario, func(t *testing.T) {
 			file := filepath.Join(dir, action.kind+"-intent-"+scenario+".json")
 			args := append([]string{action.kind, action.verb, "--profile", profile, "--intent-file", file, "-o", "json"}, action.arguments...)
+			notice := &teamNotice{want: "iori " + action.kind + " status --operation " + action.operation}
 			var posts, reads atomic.Int32
 			var statusPending atomic.Bool
 			var handler http.HandlerFunc = func(w http.ResponseWriter, r *http.Request) {
@@ -107,6 +123,9 @@ func testTeamActionCLI(t *testing.T, action teamCLIAction, profile, dir string, 
 						_, _ = io.WriteString(w, action.pending)
 					}
 				case http.MethodGet + " /operations/" + action.operation:
+					if !notice.seen.Load() {
+						t.Error("operation poll started without a recovery notice")
+					}
 					attempt := reads.Add(1)
 					if r.ContentLength != 0 {
 						t.Error("operation read carried request parameters")
@@ -134,7 +153,15 @@ func testTeamActionCLI(t *testing.T, action teamCLIAction, profile, dir string, 
 			for pass := range 2 {
 				lostMembership.Store(pass > 0)
 				var out, diag bytes.Buffer
-				code := run(t.Context(), args, &out, &diag)
+				ctx := t.Context()
+				if pass == 0 {
+					ctx = context.WithValue(ctx, adminTunnelWorkspaceKey{}, dir)
+				}
+				notice.seen.Store(false)
+				code := run(ctx, args, &out, io.MultiWriter(&diag, notice))
+				if strings.Count(diag.String(), notice.want) > 1 {
+					t.Fatal("duplicate operation recovery notice")
+				}
 				assertTeamCLIPrivate(t, out.String()+diag.String())
 				intent := readTeamCLITestIntent(t, file)
 				switch scenario {
