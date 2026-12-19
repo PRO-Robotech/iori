@@ -139,6 +139,11 @@ func retryablePlanConnection(err error) bool {
 			return false
 		}
 	}
+	// CNPG can create its writer Service after the controller starts.
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) && dnsErr.IsNotFound {
+		return true
+	}
 	var networkErr net.Error
 	return errors.Is(err, context.DeadlineExceeded) || pgconn.Timeout(err) ||
 		(errors.As(err, &networkErr) && networkErr.Timeout()) ||
