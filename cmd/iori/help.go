@@ -9,12 +9,22 @@ import (
 	"strings"
 )
 
+func showParsedHelp(args []string, cmd command, inside bool, stdout, stderr io.Writer) int {
+	if len(args) > 0 && args[0] == "get" {
+		return showGetHelp(cmd.getHelpTopic, inside, stdout, stderr)
+	}
+	return showHelp(args, inside, stdout, stderr)
+}
+
 // Resolve help from the same usage lines that document the runnable
 // commands. Only known command names may be printed, never flag values.
 func showHelp(args []string, inside bool, stdout, stderr io.Writer) int {
 	if len(args) > 0 && args[0] == "get" {
-		fmt.Fprintln(stdout, getHelp(inside))
-		return 0
+		topic := ""
+		if len(args) > 1 && !strings.HasPrefix(args[1], "-") {
+			topic = args[1]
+		}
+		return showGetHelp(topic, inside, stdout, stderr)
 	}
 	prefix := ""
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {

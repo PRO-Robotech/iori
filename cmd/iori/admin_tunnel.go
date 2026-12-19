@@ -374,7 +374,7 @@ func attachedProjectIntent(workspace, selector string) string {
 func runAttachedAdminCommand(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	cmd, err := parseCommand(args)
 	if errors.Is(err, flag.ErrHelp) {
-		return showHelp(args, true, stdout, stderr)
+		return showParsedHelp(args, cmd, true, stdout, stderr)
 	}
 	if err != nil {
 		fmt.Fprintln(stderr, err)

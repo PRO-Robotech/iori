@@ -221,3 +221,33 @@ func TestAttachedAdminConsoleOnlyAllowsAuditListWithInstalledProfile(t *testing.
 		t.Fatalf("unexpected audit console result %d, stdout %q, stderr %q", code, &output, &diagnostics)
 	}
 }
+
+func TestAdminConsoleGetResourceHelp(t *testing.T) {
+	for _, key := range []string{"IORI_TOKEN_FILE", vaultTokenFileEnv, vaultAudienceEnv, vaultClientIDEnv} {
+		t.Setenv(key, "")
+		if err := os.Unsetenv(key); err != nil {
+			t.Fatal(err)
+		}
+	}
+	root := protectedFixtureDir(t)
+	if err := prepareAdminWorkspace(root); err != nil {
+		t.Fatal(err)
+	}
+	for _, ctx := range []context.Context{t.Context(), context.WithValue(t.Context(), adminTunnelWorkspaceKey{}, root)} {
+		for _, tc := range []struct{ line, want string }{
+			{"iori get grants --help", "get grant/BINDING_ID --project PROJECT_ID"},
+			{"help get revisions", "get revision/N --env ENV_ID"},
+			{"get assignment -h", "get assignment/ENV_ID"},
+			{"iori get environments -h", "get envs --app APP_ID"},
+		} {
+			var out, diag bytes.Buffer
+			code := adminSession(ctx, filepath.Join(root, "private"), profile{}, strings.NewReader(tc.line+"\nexit\n"), &out, &diag)
+			if code != 0 || !strings.Contains(out.String(), "\n  "+tc.want+"\n") ||
+				!strings.Contains(out.String(), "The console uses its installed profile.") ||
+				strings.Contains(out.String(), "iori get") || strings.Contains(out.String(), "--profile") ||
+				strings.Contains(out.String(), "get accounts") || strings.Contains(out.String(), "admin attach") {
+				t.Errorf("%q exited %d, stdout %q, stderr %q", tc.line, code, &out, &diag)
+			}
+		}
+	}
+}

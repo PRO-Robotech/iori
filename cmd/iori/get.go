@@ -32,18 +32,21 @@ const getUsage = `Browse the resources available to your current identity.
   iori get envs --app APP_ID
   iori get env ENV_ID
   iori get assignment --env ENV_ID
+  iori get assignment/ENV_ID
   iori get revisions --env ENV_ID
   iori get revision N --env ENV_ID
+  iori get revision/N --env ENV_ID
   iori get databases --env ENV_ID
   iori get secrets --env ENV_ID
   iori get secret SECRET_ID
   iori get configs --env ENV_ID
   iori get config CONFIG_ID
 
-Use -o table (default), -o wide, -o name or -o json.
+Use iori get RESOURCE --help for resource-specific help.
+` + getOutputHelp + `
 Use kind/ID for account, project, grant, app, env, assignment, secret or config returned by -o name.
 Use --page-size N and --page-token TOKEN on app, env, secret and config lists.
-Use --profile NAME to select a saved profile outside the admin console.
+` + getProfileHelp + `
 
 Accounts, projects and grants require both auth login and auth login --registration.
 List the Iori grants visible to you in one project. Use a listed ID or the
@@ -85,6 +88,9 @@ func parseGet(args []string, profile string) (command, error) {
 	// particular page cursors) out of diagnostics for malformed input.
 	for len(args) > 0 {
 		if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {
+			if len(argsOnly) > 0 {
+				cmd.getHelpTopic = argsOnly[0]
+			}
 			return cmd, flag.ErrHelp
 		} else if err != nil {
 			return cmd, errors.New("invalid get option. Use iori get --help for the supported flags")
@@ -133,7 +139,8 @@ func parseGet(args []string, profile string) (command, error) {
 		cmd.resourceID = argsOnly[1]
 	}
 	paged := cmd.catalogPage.Size != nil || cmd.catalogPage.Token != nil
-	if argsOnly[0] == "grants" {
+	kind := getResourceKind(argsOnly[0])
+	if kind == "grants" {
 		if len(argsOnly) != 1 || projectFlags != 1 || !ids.IsValid(project, "prj") ||
 			paged || suppliedAccount || suppliedApp || suppliedEnv {
 			return cmd, errors.New("use iori get grants --project PROJECT_ID. Find the ID with iori get projects")
@@ -141,7 +148,7 @@ func parseGet(args []string, profile string) (command, error) {
 		cmd.name, cmd.parentID = "grant list", project
 		return cmd, nil
 	}
-	if argsOnly[0] == "grant" {
+	if kind == "grant" {
 		if len(argsOnly) != 2 || !ids.IsValid(cmd.resourceID, "acb") || projectFlags != 1 || !ids.IsValid(project, "prj") ||
 			paged || suppliedAccount || suppliedApp || suppliedEnv {
 			return cmd, errors.New("use iori get grant BINDING_ID --project PROJECT_ID with the bindingId from the project grant receipt")
@@ -149,7 +156,7 @@ func parseGet(args []string, profile string) (command, error) {
 		cmd.name, cmd.parentID = "grant get", project
 		return cmd, nil
 	}
-	if argsOnly[0] == "assignment" {
+	if kind == "assignment" {
 		const assignmentUsage = "use iori get assignment --env ENV_ID or iori get assignment/ENV_ID"
 		if paged || suppliedAccount || suppliedProject || suppliedApp {
 			return cmd, errors.New(assignmentUsage)
@@ -167,16 +174,16 @@ func parseGet(args []string, profile string) (command, error) {
 		cmd.name = "assignment get"
 		return cmd, nil
 	}
-	if argsOnly[0] == "revisions" || argsOnly[0] == "revision" {
+	if kind == "revisions" || kind == "revision" {
 		const revisionUsage = "use iori get revisions --env ENV_ID or iori get revision N --env ENV_ID"
 		if envFlags != 1 || !jwsv1.ValidEnvironmentID(cmd.envID) || paged || suppliedAccount || suppliedProject || suppliedApp {
 			return cmd, errors.New(revisionUsage)
 		}
-		if argsOnly[0] == "revisions" && len(argsOnly) == 1 {
+		if kind == "revisions" && len(argsOnly) == 1 {
 			cmd.name = "revision list"
 			return cmd, nil
 		}
-		if argsOnly[0] == "revision" && parseRevisionNumber(cmd.resourceID) > 0 {
+		if kind == "revision" && parseRevisionNumber(cmd.resourceID) > 0 {
 			cmd.name, cmd.revision = "revision get", cmd.resourceID
 			return cmd, nil
 		}
@@ -185,21 +192,21 @@ func parseGet(args []string, profile string) (command, error) {
 	if len(argsOnly) == 2 && (paged || suppliedAccount || suppliedProject || suppliedApp || suppliedEnv) {
 		return cmd, errors.New("a single resource uses only its ID. Parent and page flags apply to lists")
 	}
-	if suppliedAccount && ((argsOnly[0] != "project" && argsOnly[0] != "projects") || !ids.IsValid(account, "acc")) {
+	if suppliedAccount && (kind != "project" || !ids.IsValid(account, "acc")) {
 		return cmd, errors.New("use --account ACCOUNT_ID only with iori get projects. Find the ID with iori get accounts")
 	}
-	switch argsOnly[0] {
-	case "accounts", "account":
+	switch kind {
+	case "account":
 		if paged || suppliedProject || suppliedApp || suppliedEnv || (len(argsOnly) == 2 && !ids.IsValid(cmd.resourceID, "acc")) {
 			return cmd, errors.New("use iori get accounts or iori get account ACCOUNT_ID")
 		}
 		cmd.name = "account list"
-	case "projects", "project":
+	case "project":
 		if paged || suppliedProject || suppliedApp || suppliedEnv || (len(argsOnly) == 2 && !ids.IsValid(cmd.resourceID, "prj")) {
 			return cmd, errors.New("use iori get projects [--account ACCOUNT_ID] or iori get project PROJECT_ID")
 		}
 		cmd.name, cmd.parentID = "project list", account
-	case "applications", "application", "apps", "app":
+	case "app":
 		if len(argsOnly) == 2 {
 			if !jwsv1.ValidApplicationID(cmd.resourceID) {
 				return cmd, errors.New("expected an application ID. Use iori get apps --project PROJECT_ID")
@@ -211,7 +218,7 @@ func parseGet(args []string, profile string) (command, error) {
 			}
 			cmd.name, cmd.parentID = "app list", project
 		}
-	case "environments", "environment", "envs", "env":
+	case "env":
 		if len(argsOnly) == 2 {
 			if !jwsv1.ValidEnvironmentID(cmd.resourceID) {
 				return cmd, errors.New("expected an environment ID. Use iori get envs --app APP_ID")
@@ -223,13 +230,12 @@ func parseGet(args []string, profile string) (command, error) {
 			}
 			cmd.name, cmd.parentID = "env list", app
 		}
-	case "databases", "database", "db":
+	case "database":
 		if len(argsOnly) != 1 || paged || suppliedProject || suppliedApp || !jwsv1.ValidEnvironmentID(cmd.envID) {
 			return cmd, errors.New("use iori get databases --env ENV_ID to list the database orders")
 		}
 		cmd.name, cmd.resourceID = "database list", cmd.envID
-	case "configs", "config", "secrets", "secret":
-		kind := strings.TrimSuffix(argsOnly[0], "s")
+	case "config", "secret":
 		if len(argsOnly) == 2 {
 			if !vaultinput.ValidItemID(kind, cmd.resourceID) {
 				return cmd, fmt.Errorf("expected a %s ID. Use iori get %ss --env ENV_ID", kind, kind)
@@ -245,6 +251,28 @@ func parseGet(args []string, profile string) (command, error) {
 		return cmd, errors.New("unknown resource. Use iori get --help to see available resources")
 	}
 	return cmd, nil
+}
+
+// Keep the singular/plural forms distinct where they select different operations.
+func getResourceKind(resource string) string {
+	switch resource {
+	case "account", "accounts":
+		return "account"
+	case "project", "projects":
+		return "project"
+	case "app", "apps", "application", "applications":
+		return "app"
+	case "env", "envs", "environment", "environments":
+		return "env"
+	case "database", "databases", "db":
+		return "database"
+	case "config", "configs":
+		return "config"
+	case "secret", "secrets":
+		return "secret"
+	default:
+		return resource
+	}
 }
 
 func reportCatalogError(stderr io.Writer, err error) int {
@@ -304,13 +332,4 @@ func runGetKanameCatalog(ctx context.Context, cmd command, stdout, stderr io.Wri
 		return 1
 	}
 	return 0
-}
-
-// The attached console does not require the binary prefix on every line.
-func getHelp(inside bool) string {
-	if inside {
-		text := strings.ReplaceAll(getUsage, "iori ", "")
-		return strings.ReplaceAll(text, "Use --profile NAME to select a saved profile outside the admin console.", "The console uses its installed profile.")
-	}
-	return getUsage
 }

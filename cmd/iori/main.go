@@ -91,7 +91,7 @@ Set IORI_VAULT_CLIENT_ID if the Vault token uses a separate human OAuth client.`
 type command struct {
 	name, profile, output, envID, specFile, revision, operationID, pageToken string
 	intentFile, preconditionFile, fromEnv, parentID, resourceID              string
-	vaultID, vaultName, valuesFile, outFile                                  string
+	vaultID, vaultName, valuesFile, outFile, getHelpTopic                    string
 	reservation                                                              ioriclient.ReservationWrite
 	assignment                                                               ioriclient.AssignmentWrite
 	catalogPage                                                              ioriclient.CatalogPage
@@ -138,7 +138,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 func runStandardCommand(ctx context.Context, args []string, inside bool, stdout, stderr io.Writer) int {
 	cmd, err := parseCommand(args)
 	if errors.Is(err, flag.ErrHelp) {
-		return showHelp(args, inside, stdout, stderr)
+		return showParsedHelp(args, cmd, inside, stdout, stderr)
 	}
 	if err != nil {
 		fmt.Fprintln(stderr, err)
