@@ -177,12 +177,15 @@ def members(source, item):
 
 
 def package(source, item):
-    files = members(source, item)
+    return package_members(item.chart, members(source, item))
+
+
+def package_members(chart, files):
     buf = BytesIO()
     with GzipFile(mode="wb", fileobj=buf, filename="", mtime=0) as gzip:
         with tar_open(mode="w", fileobj=gzip, format=USTAR_FORMAT) as archive:
             for name, content in sorted(files.items()):
-                header = TarInfo(f"{item.chart}/{name}")
+                header = TarInfo(f"{chart}/{name}")
                 header.mode = 0o644
                 header.size = len(content)
                 archive.addfile(header, BytesIO(content))
