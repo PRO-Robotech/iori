@@ -305,7 +305,7 @@ func runParsedCommand(ctx context.Context, cmd command, stdout, stderr io.Writer
 	return code
 }
 
-func singleStringFlag(flags *flag.FlagSet, name string, dst *string) {
+func singleStringFlag(flags *commandFlags, name string, dst *string) {
 	flags.Func(name, name, func(s string) error {
 		if *dst != "" || s == "" {
 			return errors.New("expected one nonempty value")
@@ -322,11 +322,13 @@ func parseCommand(args []string) (command, error) {
 	}
 	cmd.name = args[0]
 	args = args[1:]
+	var parent string
 	switch cmd.name {
 	case "account", "member", "grant", "project", "app", "env", "spec", "audit", "operation", "secret", "config", "auth", "profile", "image":
 		if len(args) == 0 || args[0] == "--help" || args[0] == "-h" {
 			return cmd, flag.ErrHelp
 		}
+		parent = cmd.name
 		cmd.name += " " + args[0]
 		args = args[1:]
 	}
@@ -335,23 +337,12 @@ func parseCommand(args []string) (command, error) {
 		profile = "default"
 	}
 	switch cmd.name {
-	case "get":
-		return parseGet(args, profile)
+	case "get", "describe":
+		return parseGet(args, profile, cmd.name)
 	case "logs":
 		return parseLogsCommand(args, profile)
-	case "describe":
-		query, err := parseGet(args, profile)
-		if errors.Is(err, flag.ErrHelp) {
-			return cmd, flag.ErrHelp
-		}
-		if err != nil || query.name != "env get" || (query.output != "table" && query.output != "json") {
-			return cmd, errors.New("use iori describe env ENV_ID [-o table|json]. Find the ID with iori get envs --app APP_ID")
-		}
-		query.name = "env describe"
-		return query, nil
 	}
-	flags := flag.NewFlagSet(cmd.name, flag.ContinueOnError)
-	flags.SetOutput(io.Discard)
+	flags := newCommandFlags(cmd.name)
 	flags.StringVar(&cmd.profile, "profile", profile, "Iori profile")
 	defaultOutput := "json"
 	switch cmd.name {
@@ -373,12 +364,13 @@ func parseCommand(args []string) (command, error) {
 		return parseProjectStatus(&cmd, flags, args)
 	}
 	if cmd.name == "auth status" {
-		if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {
+		if err := flags.parse(args); err != nil {
 			return cmd, err
-		} else if err != nil || flags.NArg() != 0 || !profileName.MatchString(cmd.profile) || (cmd.output != "table" && cmd.output != "json") {
+		}
+		if !profileName.MatchString(cmd.profile) {
 			return cmd, errors.New("use iori auth status [--profile NAME] [-o table|json]")
 		}
-		return cmd, nil
+		return cmd, flags.validateOutput(cmd.output, "table", "json")
 	}
 	if cmd.name == "auth login" || cmd.name == "profile set" {
 		return parseProfileCommand(&cmd, flags, args)
@@ -441,16 +433,46 @@ func parseCommand(args []string) (command, error) {
 			flags.StringVar(&cmd.specFile, "spec", "", "target declaration file")
 		}
 	default:
-		return cmd, errors.New("unknown Iori command")
+		if parent != "" {
+			return cmd, fmt.Errorf("unknown Iori subcommand. Use iori %s --help", parent)
+		}
+		return cmd, errors.New("unknown Iori command. Use iori --help")
 	}
-	if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {
+	if err := flags.parse(args); err != nil {
 		return cmd, err
-	} else if err != nil || flags.NArg() != 0 || cmd.output != "json" ||
-		(catalogList && cmd.parentID == "") || cmd.pageSize < 0 || cmd.pageSize > 100 || cmd.timeout < 0 ||
-		(cmd.name == "operation get" && cmd.operationID == "") || (requiresEnv && cmd.envID == "") ||
-		((cmd.name == "spec validate" || cmd.name == "deploy" || cmd.name == "promote") && cmd.specFile == "") ||
-		(cmd.name == "spec show" && cmd.revision == "") || (cmd.name == "resume" && cmd.intentFile == "") {
-		return cmd, errors.New("invalid arguments for the Iori command")
+	}
+	if err := flags.validateOutput(cmd.output, "json"); err != nil {
+		return cmd, err
+	}
+	var required string
+	switch {
+	case cmd.name == "app list" && cmd.parentID == "":
+		required = "--project"
+	case cmd.name == "env list" && cmd.parentID == "":
+		required = "--app"
+	case cmd.name == "operation get" && cmd.operationID == "":
+		required = "--id"
+	case requiresEnv && cmd.envID == "":
+		required = "--env"
+	case (cmd.name == "spec validate" || cmd.name == "deploy" || cmd.name == "promote") && cmd.specFile == "":
+		required = "--spec"
+	case (cmd.name == "spec show" || cmd.name == "promote") && cmd.revision == "":
+		required = "--revision"
+	case cmd.name == "promote" && cmd.fromEnv == "":
+		required = "--from-env"
+	case cmd.name == "rollback" && rollbackTo == "":
+		required = "--to"
+	case cmd.name == "resume" && cmd.intentFile == "":
+		required = "--intent-file"
+	}
+	if required != "" {
+		return cmd, flags.argumentError("missing required flag " + required)
+	}
+	if cmd.pageSize < 0 || cmd.pageSize > 100 {
+		return cmd, flags.argumentError("--page-size must be from 0 to 100")
+	}
+	if cmd.timeout < 0 {
+		return cmd, flags.argumentError("--timeout must be nonnegative")
 	}
 	if cmd.name == "audit list" && !validPromotionEnvironmentID(cmd.envID) {
 		return cmd, errors.New("invalid Iori environment ID")

@@ -6,6 +6,7 @@ package main
 import (
 	"errors"
 	"flag"
+	"fmt"
 	"strconv"
 	"strings"
 
@@ -20,7 +21,7 @@ func vaultCommand(name string) (kind, action string, ok bool) {
 	return kind, action, found && (kind == "secret" || kind == "config")
 }
 
-func catalogFlags(flags *flag.FlagSet, page *ioriclient.CatalogPage) {
+func catalogFlags(flags *commandFlags, page *ioriclient.CatalogPage) {
 	flags.Func("page-size", "page size", func(raw string) error {
 		number, err := strconv.ParseInt(raw, 10, 32)
 		if err != nil || number < 0 || number > 100 || strconv.FormatInt(number, 10) != raw {
@@ -36,7 +37,7 @@ func catalogFlags(flags *flag.FlagSet, page *ioriclient.CatalogPage) {
 	})
 }
 
-func parseVaultCommand(cmd *command, flags *flag.FlagSet, args []string, kind, action string) (command, error) {
+func parseVaultCommand(cmd *command, flags *commandFlags, args []string, kind, action string) (command, error) {
 	var version string
 	switch action {
 	case "list", "create":
@@ -57,7 +58,7 @@ func parseVaultCommand(cmd *command, flags *flag.FlagSet, args []string, kind, a
 		}
 	case "read":
 		if kind != "secret" {
-			return *cmd, errors.New("unknown Iori command")
+			return *cmd, errors.New("unknown Iori subcommand. Use iori config --help")
 		}
 		flags.StringVar(&version, "version", "", "exact Secret version")
 		flags.StringVar(&cmd.outFile, "out-file", "", "new protected file for values")
@@ -72,12 +73,13 @@ func parseVaultCommand(cmd *command, flags *flag.FlagSet, args []string, kind, a
 			flags.StringVar(&version, "expected-version", "", "current Vault item version")
 		}
 	default:
-		return *cmd, errors.New("unknown Iori command")
+		return *cmd, fmt.Errorf("unknown Iori subcommand. Use iori %s --help", kind)
 	}
-	if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {
+	if err := flags.parse(args); err != nil {
 		return *cmd, err
-	} else if err != nil || flags.NArg() != 0 || cmd.output != "json" {
-		return *cmd, errors.New("invalid arguments for the Iori Vault command")
+	}
+	if err := flags.validateOutput(cmd.output, "json"); err != nil {
+		return *cmd, err
 	}
 	var emptyFile bool
 	flags.Visit(func(f *flag.Flag) {

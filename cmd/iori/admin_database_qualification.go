@@ -18,15 +18,18 @@ func runDatabaseQualification(ctx context.Context, args []string, stdout, stderr
 		fmt.Fprintln(stderr, "expected iori admin database-qualification install")
 		return 2
 	}
-	flags := flag.NewFlagSet("database-qualification install", flag.ContinueOnError)
-	flags.SetOutput(io.Discard)
+	flags := newCommandFlags("admin database-qualification install")
 	configPath := flags.String("config", "", "trusted installer configuration")
 	evidencePath := flags.String("evidence", "", "signed qualification artifact")
-	if err := flags.Parse(args[1:]); errors.Is(err, flag.ErrHelp) {
+	if err := flags.parse(args[1:]); errors.Is(err, flag.ErrHelp) {
 		fmt.Fprintln(stdout, adminUsage)
 		return 0
-	} else if err != nil || flags.NArg() != 0 || *configPath == "" || *evidencePath == "" {
-		fmt.Fprintln(stderr, "database-qualification install requires --config and --evidence")
+	} else if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 2
+	}
+	if *configPath == "" || *evidencePath == "" {
+		fmt.Fprintln(stderr, flags.argumentError("database-qualification install requires --config and --evidence"))
 		return 2
 	}
 	if err := apiconfig.InstallCNPGQualificationApproval(ctx, *configPath, *evidencePath); err != nil {

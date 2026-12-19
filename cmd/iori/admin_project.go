@@ -54,8 +54,11 @@ func parseAdminProject(args []string) (adminProjectOptions, error) {
 	if len(args) == 0 || args[0] == "--help" || args[0] == "-h" {
 		return options, flag.ErrHelp
 	}
-	flags := flag.NewFlagSet("project "+args[0], flag.ContinueOnError)
-	flags.SetOutput(io.Discard)
+	if args[0] != "grant" && args[0] != "list" {
+		return options, errors.New("use project list or project grant")
+	}
+	flags := newCommandFlags("project " + args[0])
+	flags.help = "project " + args[0] + " --help in the admin console"
 	var confirm string
 	if args[0] == "grant" {
 		options.grant = true
@@ -83,13 +86,9 @@ func parseAdminProject(args []string) (adminProjectOptions, error) {
 			options.application = value
 			return nil
 		})
-	} else if args[0] != "list" {
-		return options, errors.New("use project list or project grant")
 	}
-	if err := flags.Parse(args[1:]); errors.Is(err, flag.ErrHelp) {
+	if err := flags.parse(args[1:]); err != nil {
 		return options, err
-	} else if err != nil || flags.NArg() != 0 {
-		return options, errors.New("invalid project arguments")
 	}
 	if options.plan && options.resume != "" {
 		return options, errors.New("use --plan to inspect or --resume to submit one known unsubmitted step")

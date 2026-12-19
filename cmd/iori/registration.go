@@ -46,7 +46,7 @@ func reportNativeRegistrationFailure(stderr io.Writer, meta ioriclient.ResponseM
 	}
 }
 
-func parseRegistrationCommand(cmd *command, flags *flag.FlagSet, args []string) (command, error) {
+func parseRegistrationCommand(cmd *command, flags *commandFlags, args []string) (command, error) {
 	var input ioriclient.ReservationInput
 	if cmd.name == "app create" {
 		flags.StringVar(&input.ProjectID, "project", "", "Kaname project ID")
@@ -57,10 +57,11 @@ func parseRegistrationCommand(cmd *command, flags *flag.FlagSet, args []string) 
 	flags.StringVar(&input.Name, "name", "", "resource name")
 	flags.StringVar(&cmd.intentFile, "intent-file", "", "reservation recovery file")
 	flags.BoolVar(&cmd.reserveOnly, "reserve-only", false, "return the reserved IDs before registering with Kaname")
-	if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {
+	if err := flags.parse(args); err != nil {
 		return *cmd, err
-	} else if err != nil || flags.NArg() != 0 || cmd.output != "json" {
-		return *cmd, errors.New("invalid arguments for the Iori reservation")
+	}
+	if err := flags.validateOutput(cmd.output, "json"); err != nil {
+		return *cmd, err
 	}
 	var emptyIntentFlag bool
 	flags.Visit(func(f *flag.Flag) {

@@ -31,16 +31,14 @@ func parseLogsCommand(args []string, profile string) (command, error) {
 		return cmd, flag.ErrHelp
 	}
 
-	flags := flag.NewFlagSet("logs", flag.ContinueOnError)
-	flags.SetOutput(io.Discard)
+	flags := newCommandFlags("logs")
 	flags.StringVar(&cmd.profile, "profile", profile, "Iori profile")
 	selection := args[0]
 	flagArgs := args[1:]
 	envID, shortForm := strings.CutPrefix(selection, "env/")
-	invalidArgs := errors.New("invalid arguments for Iori logs. Use iori logs --help")
 	if selection == "env" {
 		if len(flagArgs) == 0 || strings.HasPrefix(flagArgs[0], "-") {
-			return cmd, invalidArgs
+			return cmd, flags.argumentError("logs env requires an environment ID")
 		}
 		envID, shortForm = flagArgs[0], true
 		flagArgs = flagArgs[1:]
@@ -67,10 +65,18 @@ func parseLogsCommand(args []string, profile string) (command, error) {
 	if shortForm || cmd.logs.source == "db" {
 		flags.StringVar(&cmd.logs.database, "database", "", "database name")
 	}
-	if err := flags.Parse(flagArgs); errors.Is(err, flag.ErrHelp) {
+	if err := flags.parse(flagArgs); err != nil {
 		return cmd, err
-	} else if err != nil || flags.NArg() != 0 || cmd.envID == "" || (cmd.output != "json" && !(shortForm && cmd.output == "text")) {
-		return cmd, invalidArgs
+	}
+	formats := []string{"json"}
+	if shortForm {
+		formats = append(formats, "text")
+	}
+	if err := flags.validateOutput(cmd.output, formats...); err != nil {
+		return cmd, err
+	}
+	if cmd.envID == "" {
+		return cmd, flags.argumentError("missing required flag --env")
 	}
 	if !jwsv1.ValidEnvironmentID(cmd.envID) {
 		return cmd, errors.New("invalid Iori environment ID")

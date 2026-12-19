@@ -61,8 +61,8 @@ func parseAdminWorkload(args []string) (adminWorkloadOptions, error) {
 		return options, errors.New("use workload grant or workload revoke")
 	}
 	options.revoke = args[0] == "revoke"
-	flags := flag.NewFlagSet("workload "+args[0], flag.ContinueOnError)
-	flags.SetOutput(io.Discard)
+	flags := newCommandFlags("workload " + args[0])
+	flags.help = "workload " + args[0] + " --help in the admin console"
 	seen := make(map[string]bool)
 	bind := func(name string, into *string) {
 		flags.Func(name, "", func(value string) error {
@@ -82,10 +82,8 @@ func parseAdminWorkload(args []string) (adminWorkloadOptions, error) {
 	bind("config", &config)
 	bind("database", &database)
 	bind("binding", &options.bindingID)
-	if err := flags.Parse(args[1:]); errors.Is(err, flag.ErrHelp) {
+	if err := flags.parse(args[1:]); err != nil {
 		return options, err
-	} else if err != nil || flags.NArg() != 0 {
-		return options, errors.New("invalid workload arguments")
 	}
 	switch {
 	case vaultinput.ValidItemID("secret", secret) && config == "" && database == "":

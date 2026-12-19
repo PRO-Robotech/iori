@@ -7,7 +7,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"strings"
@@ -17,8 +16,8 @@ import (
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
 )
 
-func parseTeamGrant(cmd *command, flags *flag.FlagSet, args []string) (command, error) {
-	bad := fmt.Errorf("invalid arguments. Use iori %s --help", cmd.name)
+func parseTeamGrant(cmd *command, flags *commandFlags, args []string) (command, error) {
+	bad := flags.argumentError("invalid " + cmd.name + " options")
 	var role, confirm string
 	singleStringFlag(flags, "project", &cmd.parentID)
 	singleStringFlag(flags, "intent-file", &cmd.intentFile)
@@ -35,10 +34,13 @@ func parseTeamGrant(cmd *command, flags *flag.FlagSet, args []string) (command, 
 		}
 		singleStringFlag(flags, "confirm", &confirm)
 	}
-	if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {
+	if err := flags.parse(args); err != nil {
 		return *cmd, err
-	} else if err != nil || flags.NArg() != 0 || !profileName.MatchString(cmd.profile) || !ids.IsValid(cmd.parentID, "prj") ||
-		(cmd.output != "table" && cmd.output != "wide" && cmd.output != "json") {
+	}
+	if err := flags.validateOutput(cmd.output, "table", "wide", "json"); err != nil {
+		return *cmd, err
+	}
+	if !profileName.MatchString(cmd.profile) || !ids.IsValid(cmd.parentID, "prj") {
 		return *cmd, bad
 	}
 	if cmd.name == "grant create" {

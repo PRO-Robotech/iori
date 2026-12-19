@@ -8,7 +8,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"mime"
@@ -60,13 +59,17 @@ type imageImportReply struct {
 	Image string `json:"image,omitempty"`
 }
 
-func parseImageImportCommand(cmd *command, flags *flag.FlagSet, args []string) (command, error) {
+func parseImageImportCommand(cmd *command, flags *commandFlags, args []string) (command, error) {
 	options := &cmd.imageImport
 	flags.StringVar(&options.applicationID, "app", "", "target Iori Application ID")
 	flags.StringVar(&options.source, "source", "", "digest-pinned source OCI image")
-	if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {
+	if err := flags.parse(args); err != nil {
 		return *cmd, err
-	} else if err != nil || flags.NArg() != 0 || cmd.output != "json" || !jwsv1.ValidApplicationID(options.applicationID) {
+	}
+	if err := flags.validateOutput(cmd.output, "json"); err != nil {
+		return *cmd, err
+	}
+	if !jwsv1.ValidApplicationID(options.applicationID) {
 		return *cmd, errors.New("image import requires --app APP_ID and --source REGISTRY:PORT/iori/imports/NAME@sha256:DIGEST")
 	}
 	ref, err := spec.ParseImage(options.source)

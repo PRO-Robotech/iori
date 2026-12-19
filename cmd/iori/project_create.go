@@ -8,7 +8,6 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"os"
@@ -18,7 +17,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
 )
 
-func parseProjectCreate(cmd *command, flags *flag.FlagSet, args []string) (command, error) {
+func parseProjectCreate(cmd *command, flags *commandFlags, args []string) (command, error) {
 	for name, target := range map[string]*string{"account": &cmd.parentID, "name": &cmd.resourceID, "intent-file": &cmd.intentFile} {
 		flags.Func(name, name, func(s string) error {
 			if *target != "" || s == "" {
@@ -28,11 +27,13 @@ func parseProjectCreate(cmd *command, flags *flag.FlagSet, args []string) (comma
 			return nil
 		})
 	}
-	if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {
+	if err := flags.parse(args); err != nil {
 		return *cmd, err
-	} else if err != nil || flags.NArg() != 0 || !profileName.MatchString(cmd.profile) ||
-		!ioriclient.ValidKanameProjectCreate(cmd.parentID, cmd.resourceID) ||
-		(cmd.output != "table" && cmd.output != "name" && cmd.output != "json") {
+	}
+	if err := flags.validateOutput(cmd.output, "table", "name", "json"); err != nil {
+		return *cmd, err
+	}
+	if !profileName.MatchString(cmd.profile) || !ioriclient.ValidKanameProjectCreate(cmd.parentID, cmd.resourceID) {
 		return *cmd, errors.New("use iori project create --account ACCOUNT_ID --name NAME [--intent-file PATH] [-o table|name|json]. Find the account with iori get accounts")
 	}
 	return *cmd, nil

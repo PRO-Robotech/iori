@@ -7,7 +7,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"slices"
@@ -18,7 +17,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/trustedfile"
 )
 
-func parseTeamCommand(cmd *command, flags *flag.FlagSet, args []string) (command, error) {
+func parseTeamCommand(cmd *command, flags *commandFlags, args []string) (command, error) {
 	switch cmd.name {
 	case "member invite":
 		singleStringFlag(flags, "account", &cmd.parentID)
@@ -31,11 +30,15 @@ func parseTeamCommand(cmd *command, flags *flag.FlagSet, args []string) (command
 	default:
 		singleStringFlag(flags, "operation", &cmd.operationID)
 	}
-	bad := fmt.Errorf("invalid arguments. Use iori %s --help", cmd.name)
-	if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {
+	bad := flags.argumentError("invalid " + cmd.name + " options")
+	if err := flags.parse(args); err != nil {
 		return *cmd, err
-	} else if err != nil || flags.NArg() != 0 || !profileName.MatchString(cmd.profile) || (cmd.output != "table" && cmd.output != "json") {
-		return *cmd, bad
+	}
+	if err := flags.validateOutput(cmd.output, "table", "json"); err != nil {
+		return *cmd, err
+	}
+	if !profileName.MatchString(cmd.profile) {
+		return *cmd, flags.argumentError("invalid Iori profile name")
 	}
 	switch cmd.name {
 	case "member invite":

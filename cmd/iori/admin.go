@@ -166,8 +166,7 @@ func parseVaultIntentCloseOptions(args []string) (vaultIntentCloseOptions, error
 	if len(args) < 2 || args[0] != "vault-intent" || args[1] != "close" {
 		return opts, errors.New("expected iori admin vault-intent close")
 	}
-	flags := flag.NewFlagSet("vault-intent close", flag.ContinueOnError)
-	flags.SetOutput(io.Discard)
+	flags := newCommandFlags("admin vault-intent close")
 	flags.StringVar(&opts.input.EnvironmentID, "env", "", "exact Environment ID")
 	flags.StringVar(&opts.input.IntentID, "intent", "", "original Vault intent ID")
 	flags.StringVar(&opts.input.Reason, "reason", "", "close reason")
@@ -180,10 +179,11 @@ func parseVaultIntentCloseOptions(args []string) (vaultIntentCloseOptions, error
 	flags.StringVar(&opts.keyFile, "client-key-file", "", "protected client private key")
 	flags.StringVar(&opts.tokenFile, "token-file", "", "protected original operator bearer")
 	flags.BoolVar(&opts.credentialsStdin, "credentials-stdin", false, "read one JSON object containing base64-encoded CA, client certificate, key and operator token")
-	if err := flags.Parse(args[2:]); errors.Is(err, flag.ErrHelp) {
+	if err := flags.parse(args[2:]); err != nil {
 		return opts, err
-	} else if err != nil || flags.NArg() != 0 || opts.origin == "" || opts.peer == "" {
-		return opts, errors.New("invalid iori admin arguments. See iori admin --help.")
+	}
+	if opts.origin == "" || opts.peer == "" {
+		return opts, flags.argumentError("vault-intent close requires --api-url and --peer-uri")
 	}
 	for _, path := range []string{opts.caFile, opts.certFile, opts.keyFile, opts.tokenFile} {
 		if opts.credentialsStdin == (path != "") {

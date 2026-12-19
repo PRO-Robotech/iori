@@ -7,7 +7,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"strconv"
@@ -19,33 +18,26 @@ import (
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 )
 
-func parseTop(cmd *command, flags *flag.FlagSet, args []string) (command, error) {
+func parseTop(cmd *command, flags *commandFlags, args []string) (command, error) {
 	var since, step, start, end string
 	singleStringFlag(flags, "since", &since)
 	singleStringFlag(flags, "step", &step)
 	singleStringFlag(flags, "start", &start)
 	singleStringFlag(flags, "end", &end)
 	bad := errors.New("use iori top env ENV_ID [--since 15m | --start UNIX --end UNIX] [--step 1m] [-o table|wide|json]")
-	var names []string
-	for len(args) > 0 {
-		if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {
-			return *cmd, err
-		} else if err != nil {
-			return *cmd, bad
-		}
-		if flags.NArg() == 0 {
-			break
-		}
-		names = append(names, flags.Arg(0))
-		args = flags.Args()[1:]
+	names, err := flags.parseArgs(args, true)
+	if err != nil {
+		return *cmd, err
+	}
+	if err := flags.validateOutput(cmd.output, "table", "wide", "json"); err != nil {
+		return *cmd, err
 	}
 	if len(names) == 1 {
 		if kind, id, ok := strings.Cut(names[0], "/"); ok {
 			names = []string{kind, id}
 		}
 	}
-	if len(names) != 2 || getResourceKind(names[0]) != "env" || !jwsv1.ValidEnvironmentID(names[1]) || !profileName.MatchString(cmd.profile) ||
-		(cmd.output != "table" && cmd.output != "wide" && cmd.output != "json") {
+	if len(names) != 2 || getResourceKind(names[0]) != "env" || !jwsv1.ValidEnvironmentID(names[1]) || !profileName.MatchString(cmd.profile) {
 		return *cmd, bad
 	}
 	cmd.envID = names[1]

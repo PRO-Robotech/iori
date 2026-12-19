@@ -50,14 +50,17 @@ type credentialProviderAuth struct {
 }
 
 func runKubeletCredentialProvider(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
-	flags := flag.NewFlagSet("kubelet-credential-provider", flag.ContinueOnError)
-	flags.SetOutput(io.Discard)
+	flags := newCommandFlags("kubelet-credential-provider")
 	registryHost := flags.String("registry", "", "exact OCI registry host and optional port")
 	carrierRef := flags.String("carrier-image", "", "digest-pinned carrier image on the same registry")
-	if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {
+	if err := flags.parse(args); errors.Is(err, flag.ErrHelp) {
 		fmt.Fprintln(stdout, credentialProviderUsage)
 		return 0
-	} else if err != nil || flags.NArg() != 0 || !validCredentialRegistry(*registryHost) {
+	} else if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 2
+	}
+	if !validCredentialRegistry(*registryHost) {
 		fmt.Fprintln(stderr, credentialProviderUsage)
 		return 2
 	}

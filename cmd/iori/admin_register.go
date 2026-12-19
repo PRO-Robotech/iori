@@ -29,16 +29,19 @@ var (
 )
 
 func runAdminRegister(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
-	flags := flag.NewFlagSet("admin register", flag.ContinueOnError)
-	flags.SetOutput(io.Discard)
+	flags := newCommandFlags("admin register")
 	email := flags.String("email", "", "email address for the Kaname account")
-	err := flags.Parse(args)
+	err := flags.parse(args)
 	if errors.Is(err, flag.ErrHelp) {
 		fmt.Fprintln(stdout, adminRegisterUsage)
 		return 0
 	}
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 2
+	}
 	address := strings.TrimSpace(*email)
-	if err != nil || flags.NArg() != 0 || len(address) > 254 || !utf8.ValidString(address) ||
+	if len(address) > 254 || !utf8.ValidString(address) ||
 		strings.ContainsRune(address, 0) || !adminRegisterEmail.MatchString(address) {
 		fmt.Fprintln(stderr, "A valid --email is required. See iori admin register --help.")
 		return 2

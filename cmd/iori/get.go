@@ -65,10 +65,9 @@ Use revision/N with the same --env.
 Registration confirms the identity of a resource. To check a running
 revision, use iori status --env ENV_ID.`
 
-func parseGet(args []string, profile string) (command, error) {
+func parseGet(args []string, profile, commandName string) (command, error) {
 	var cmd command
-	flags := flag.NewFlagSet("get", flag.ContinueOnError)
-	flags.SetOutput(io.Discard)
+	flags := newCommandFlags(commandName)
 	var account, project, app string
 	var accountFlags, projectFlags, envFlags int
 	flags.StringVar(&cmd.profile, "profile", profile, "profile")
@@ -91,37 +90,28 @@ func parseGet(args []string, profile string) (command, error) {
 		return nil
 	})
 	catalogFlags(flags, &cmd.catalogPage)
-	var argsOnly []string
-	// Permit flags on either side of the resource and ID. Keep values (in
-	// particular page cursors) out of diagnostics for malformed input.
-	for len(args) > 0 {
-		if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {
-			if len(argsOnly) > 0 {
-				cmd.getHelpTopic = argsOnly[0]
-			}
-			return cmd, flag.ErrHelp
-		} else if err != nil {
-			return cmd, errors.New("invalid get option. Use iori get --help for the supported flags")
+	argsOnly, err := flags.parseArgs(args, true)
+	if err != nil {
+		if errors.Is(err, flag.ErrHelp) && len(argsOnly) > 0 {
+			cmd.getHelpTopic = argsOnly[0]
 		}
-		if flags.NArg() == 0 {
-			break
-		}
-		argsOnly = append(argsOnly, flags.Arg(0))
-		args = flags.Args()[1:]
+		return cmd, err
 	}
 	if len(argsOnly) == 0 {
 		return cmd, flag.ErrHelp
 	}
 	if len(argsOnly) > 2 {
-		return cmd, errors.New("specify one resource type and at most one ID. Use iori get --help")
+		return cmd, flags.argumentError("specify one resource type and at most one ID")
 	}
-	switch cmd.output {
-	case "table", "wide", "name", "json":
-	default:
-		return cmd, errors.New("choose -o table, -o wide, -o name or -o json")
+	formats := []string{"table", "wide", "name", "json"}
+	if commandName == "describe" {
+		formats = []string{"table", "json"}
+	}
+	if err := flags.validateOutput(cmd.output, formats...); err != nil {
+		return cmd, err
 	}
 	if !profileName.MatchString(cmd.profile) {
-		return cmd, errors.New("invalid Iori profile name")
+		return cmd, flags.argumentError("invalid Iori profile name")
 	}
 	var qualifiedName bool
 	if len(argsOnly) == 1 {
@@ -147,6 +137,14 @@ func parseGet(args []string, profile string) (command, error) {
 	}
 	paged := cmd.catalogPage.Size != nil || cmd.catalogPage.Token != nil
 	kind := getResourceKind(argsOnly[0])
+	if commandName == "describe" {
+		if kind != "env" || !jwsv1.ValidEnvironmentID(cmd.resourceID) ||
+			paged || suppliedAccount || suppliedProject || suppliedApp || suppliedEnv {
+			return cmd, flags.argumentError("describe requires an environment ID. Find the ID with iori get envs --app APP_ID")
+		}
+		cmd.name = "env describe"
+		return cmd, nil
+	}
 	if kind == "member" {
 		if len(argsOnly) != 2 || !ids.IsValid(cmd.resourceID, "usr") || accountFlags != 1 || !ids.IsValid(account, "acc") ||
 			paged || suppliedProject || suppliedApp || suppliedEnv {

@@ -32,19 +32,22 @@ The Kind test mailbox assigns and verifies a synthetic email. Enter only the pas
 var errAdminTunnelInput = errors.New("could not send protected input to the Iori admin tunnel")
 
 func runAdminAttach(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) (exit int) {
-	flags := flag.NewFlagSet("admin attach", flag.ContinueOnError)
-	flags.SetOutput(io.Discard)
+	flags := newCommandFlags("admin attach")
 	port := flags.String("port", strconv.Itoa(adminTunnelPort), "local port of the Kubernetes port-forward")
-	err := flags.Parse(args)
-	if errors.Is(err, flag.ErrHelp) || err == nil && flags.NArg() == 2 &&
-		(flags.Arg(0) == "console" || flags.Arg(0) == "register") &&
-		(flags.Arg(1) == "--help" || flags.Arg(1) == "-h") {
+	positionals, err := flags.parseArgs(args, false)
+	if errors.Is(err, flag.ErrHelp) || err == nil && len(positionals) == 2 &&
+		(positionals[0] == "console" || positionals[0] == "register") &&
+		(positionals[1] == "--help" || positionals[1] == "-h") {
 		fmt.Fprintln(stdout, adminAttachUsage)
 		return 0
 	}
-	command, valid := parseAdminTunnelCommand(flags.Args())
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 2
+	}
+	command, valid := parseAdminTunnelCommand(positionals)
 	portNumber, portErr := strconv.ParseUint(*port, 10, 16)
-	if err != nil || !valid || portErr != nil || portNumber == 0 || strconv.FormatUint(portNumber, 10) != *port {
+	if !valid || portErr != nil || portNumber == 0 || strconv.FormatUint(portNumber, 10) != *port {
 		fmt.Fprintln(stderr, adminAttachUsage)
 		return 2
 	}

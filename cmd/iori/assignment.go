@@ -18,17 +18,18 @@ import (
 
 var errAssignmentWait = errors.New("Iori assignment recovery returns the request receipt")
 
-func parseAssignmentCommand(cmd *command, flags *flag.FlagSet, args []string) (command, error) {
+func parseAssignmentCommand(cmd *command, flags *commandFlags, args []string) (command, error) {
 	var input ioriclient.AssignmentInput
 	var generation string
 	flags.StringVar(&input.EnvironmentID, "env", "", "Iori environment ID")
 	flags.StringVar(&input.ControllerSubjectID, "controller", "", "Kaname controller ServiceAccount ID")
 	flags.StringVar(&generation, "expected-generation", "", "current assignment generation, 0 for the first assignment")
 	flags.StringVar(&cmd.intentFile, "intent-file", "", "assignment recovery file")
-	if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {
+	if err := flags.parse(args); err != nil {
 		return *cmd, err
-	} else if err != nil || flags.NArg() != 0 || cmd.output != "json" {
-		return *cmd, errors.New("invalid arguments for the Iori assignment")
+	}
+	if err := flags.validateOutput(cmd.output, "json"); err != nil {
+		return *cmd, err
 	}
 	var emptyIntentFlag bool
 	flags.Visit(func(f *flag.Flag) {

@@ -46,7 +46,7 @@ type storedCredential struct {
 	ExpiresAt    time.Time `json:"expiresAt"`
 }
 
-func parseProfileCommand(cmd *command, flags *flag.FlagSet, args []string) (command, error) {
+func parseProfileCommand(cmd *command, flags *commandFlags, args []string) (command, error) {
 	if cmd.name == "auth login" {
 		flags.StringVar(&cmd.login.acr, "acr", "", "minimum Kaname authentication level")
 		flags.BoolVar(&cmd.login.noBrowser, "no-browser", false, "display the login URL without opening a browser")
@@ -62,10 +62,13 @@ func parseProfileCommand(cmd *command, flags *flag.FlagSet, args []string) (comm
 		flags.BoolVar(&cmd.login.registration, "registration", false, "save the separate Kaname registration credential")
 	} else {
 		if len(args) == 0 {
-			return *cmd, errors.New("Iori profile set requires a profile name")
+			return *cmd, flags.argumentError("profile set requires a profile name")
 		}
 		if args[0] == "--help" || args[0] == "-h" {
 			return *cmd, flag.ErrHelp
+		}
+		if startsFlag(args[0]) {
+			return *cmd, flags.argumentError("profile set requires a profile name before the flags")
 		}
 		cmd.profile, args = args[0], args[1:]
 		flags.StringVar(&cmd.profileUpdate.apiURL, "api-url", "", "Iori API HTTPS origin")
@@ -73,10 +76,14 @@ func parseProfileCommand(cmd *command, flags *flag.FlagSet, args []string) (comm
 		flags.StringVar(&cmd.profileUpdate.caFile, "ca-file", "", "trusted TLS CA PEM")
 		flags.StringVar(&cmd.profileUpdate.trustFile, "trust-file", "", "operator-supplied Kaname trust profile JSON")
 	}
-	if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {
+	if err := flags.parse(args); err != nil {
 		return *cmd, err
-	} else if err != nil || flags.NArg() != 0 || cmd.output != "json" || !profileName.MatchString(cmd.profile) {
-		return *cmd, errors.New("invalid arguments for the Iori command")
+	}
+	if err := flags.validateOutput(cmd.output, "json"); err != nil {
+		return *cmd, err
+	}
+	if !profileName.MatchString(cmd.profile) {
+		return *cmd, flags.argumentError("invalid Iori profile name")
 	}
 	var invalid bool
 	flags.Visit(func(f *flag.Flag) {
@@ -96,7 +103,7 @@ func parseProfileCommand(cmd *command, flags *flag.FlagSet, args []string) (comm
 		invalid = invalid || cmd.login.vault || !acrlevel.Satisfies(cmd.login.acr, registrationACR)
 	}
 	if invalid || (cmd.name == "profile set" && (cmd.profileUpdate.apiURL == "" || cmd.profileUpdate.portalURL == "")) {
-		return *cmd, errors.New("invalid arguments for the Iori command")
+		return *cmd, flags.argumentError("invalid " + cmd.name + " options")
 	}
 	if cmd.login.callbackPort != 0 && !cmd.login.noBrowser {
 		return *cmd, errLoginCallbackRequiresNoBrowser

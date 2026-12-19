@@ -7,7 +7,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 
@@ -16,7 +15,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
 )
 
-func parseProjectStatus(cmd *command, flags *flag.FlagSet, args []string) (command, error) {
+func parseProjectStatus(cmd *command, flags *commandFlags, args []string) (command, error) {
 	flags.Func("operation", "Kaname project creation operation ID", func(value string) error {
 		if cmd.operationID != "" || !ids.IsValid(value, "iop") {
 			return errors.New("expected a single Kaname operation ID")
@@ -24,10 +23,13 @@ func parseProjectStatus(cmd *command, flags *flag.FlagSet, args []string) (comma
 		cmd.operationID = value
 		return nil
 	})
-	if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {
+	if err := flags.parse(args); err != nil {
 		return *cmd, err
-	} else if err != nil || flags.NArg() != 0 || cmd.operationID == "" || !profileName.MatchString(cmd.profile) ||
-		(cmd.output != "table" && cmd.output != "json") {
+	}
+	if err := flags.validateOutput(cmd.output, "table", "json"); err != nil {
+		return *cmd, err
+	}
+	if cmd.operationID == "" || !profileName.MatchString(cmd.profile) {
 		return *cmd, errors.New("use iori project status --operation OPERATION_ID [--profile NAME] [-o table|json]")
 	}
 	return *cmd, nil
