@@ -129,6 +129,10 @@ func completeAdminProjectGrant(ctx context.Context, client *ioriclient.ChildRegi
 				return state.Ticket, false, releaseUnsubmittedAdminProjectGrant(file, err)
 			}
 		}
+		step := adminProjectGrantStep(grant)
+		if projectGrantGuidanceEnabled(ctx) && validAdminProjectGrantStep(step) && ids.IsValid(grant.ProjectID, "prj") {
+			fmt.Fprintln(stderr, "Submitting grant step", step, "for Project", grant.ProjectID)
+		}
 		state.Ticket, err = client.StartProjectGrant(ctx, subject, grant)
 		if err != nil {
 			if code := ioriclient.ExitCode(err); code >= 2 && code <= 6 && ctx.Err() == nil {
@@ -172,16 +176,20 @@ func completeAdminProjectGrant(ctx context.Context, client *ioriclient.ChildRegi
 	return state.Ticket, false, saveAdminProjectGrant(file, state)
 }
 
-// The grants in a single command are submitted one by one. An interrupted
-// console loses its journal before the aggregate receipt can be displayed.
-func reportProjectGrantRecovery(ctx context.Context, out io.Writer, grant ioriclient.KanameProjectGrant, bindingID string) {
+func projectGrantGuidanceEnabled(ctx context.Context) bool {
 	interactive, _ := ctx.Value(reservationGuidanceKey{}).(bool)
-	if !interactive || !ids.IsValid(grant.ProjectID, "prj") || grantRoleName(grant.RoleID) == grant.RoleID {
+	return interactive || adminTunnelWorkspace(ctx) != ""
+}
+
+// The grants in a single command are submitted one by one. An interrupted
+// console can lose its journal before displaying the aggregate receipt.
+func reportProjectGrantRecovery(ctx context.Context, out io.Writer, grant ioriclient.KanameProjectGrant, bindingID string) {
+	if !projectGrantGuidanceEnabled(ctx) || !ids.IsValid(grant.ProjectID, "prj") || grantRoleName(grant.RoleID) == grant.RoleID {
 		return
 	}
 	if bindingID == "" {
 		fmt.Fprintf(out, "Check the role, recipient and targets with get grants --project %s -o wide\n", grant.ProjectID)
-		fmt.Fprintln(out, "An empty list does not resolve the outcome. Do not submit the grant again while it is unknown.")
+		fmt.Fprintln(out, "An empty list does not resolve the outcome. Wait for positive evidence before submitting the grant again.")
 	} else if ids.IsValid(bindingID, "acb") {
 		fmt.Fprintf(out, "Check %s with get grant/%s --project %s\n", grantRoleName(grant.RoleID), bindingID, grant.ProjectID)
 	}

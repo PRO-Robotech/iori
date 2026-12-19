@@ -24,7 +24,11 @@ const adminProjectUsage = `Usage in iori admin console:
   project create --account ACCOUNT_ID --name NAME [--intent-file PATH] [-o table|name|json]
   project status --operation IOP_ID [-o table|json]
   project grant --project PROJECT_ID --confirm PROJECT_ID [--reservation APP_OPERATION_ID]
-  project grant --project PROJECT_ID --confirm PROJECT_ID --reservation ENV_OPERATION_ID --app APP_ID`
+  project grant --project PROJECT_ID --confirm PROJECT_ID --reservation ENV_OPERATION_ID --app APP_ID
+  project grant --project PROJECT_ID --plan [--reservation OPERATION_ID [--app APP_ID]]
+  project grant --project PROJECT_ID --confirm PROJECT_ID --resume ROLE/SUBJECT_ID [--reservation OPERATION_ID [--app APP_ID]]
+
+Use --plan to check the package. Use --resume only for a step you know was never submitted.`
 
 const (
 	adminProjectViewerRole         = ioriclient.ProjectGrantViewerRole
@@ -36,6 +40,8 @@ const (
 
 type adminProjectOptions struct {
 	grant       bool
+	plan        bool
+	resume      string
 	project     string
 	reservation string
 	application string
@@ -53,6 +59,14 @@ func parseAdminProject(args []string) (adminProjectOptions, error) {
 		options.grant = true
 		flags.StringVar(&options.project, "project", "", "exact Kaname Project ID")
 		flags.StringVar(&confirm, "confirm", "", "repeat the exact Project ID to confirm the grant")
+		flags.BoolVar(&options.plan, "plan", false, "show the expected grant package and visible exact bindings")
+		flags.Func("resume", "submit one exact grant step known to be unsubmitted", func(value string) error {
+			if options.resume != "" || !validAdminProjectGrantStep(value) {
+				return errors.New("expected one grant role and subject from the project grant plan")
+			}
+			options.resume = value
+			return nil
+		})
 		flags.Func("reservation", "exact Iori reservation operation", func(value string) error {
 			if !ids.IsValid(value, "ior") {
 				return errors.New("expected a canonical Iori operation ID")
@@ -75,8 +89,16 @@ func parseAdminProject(args []string) (adminProjectOptions, error) {
 	} else if err != nil || flags.NArg() != 0 {
 		return options, errors.New("invalid project arguments")
 	}
-	if options.grant && (!ids.IsValid(options.project, "prj") || confirm != options.project) {
-		return options, errors.New("repeat the same canonical Project ID in --project and --confirm")
+	if options.plan && options.resume != "" {
+		return options, errors.New("use --plan to inspect or --resume to submit one known unsubmitted step")
+	}
+	if options.grant {
+		if !ids.IsValid(options.project, "prj") {
+			return options, errors.New("expected a canonical Project ID in --project")
+		}
+		if (!options.plan || confirm != "") && confirm != options.project {
+			return options, errors.New("repeat the same canonical Project ID in --project and --confirm")
+		}
 	}
 	if options.application != "" && options.reservation == "" {
 		return options, errors.New("--app requires an Environment operation ID in --reservation")
@@ -145,7 +167,11 @@ func executeAdminProject(ctx context.Context, options adminProjectOptions, stdou
 	if err != nil {
 		return err
 	}
-	return applyAdminProjectGrants(ctx, catalog.kaname, catalog.registrationOrigin, state, "user:"+catalog.userID, grants, stdout, stderr)
+	subject := "user:" + catalog.userID
+	if options.plan || options.resume != "" {
+		return recoverAdminProjectGrants(ctx, catalog.kaname, catalog.registrationOrigin, state, subject, options, grants, stdout, stderr)
+	}
+	return applyAdminProjectGrants(ctx, catalog.kaname, catalog.registrationOrigin, state, subject, grants, stdout, stderr)
 }
 
 func adminProjectReadGrants(project, reader, controller string) []ioriclient.KanameProjectGrant {
