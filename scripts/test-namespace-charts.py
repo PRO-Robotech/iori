@@ -8,7 +8,12 @@ from dataclasses import replace
 from hashlib import sha256
 from io import BytesIO
 import json
+import os
+import re
 from pathlib import Path
+from shlex import quote
+from shutil import which
+import socket
 import subprocess
 import sys
 import tarfile
@@ -17,6 +22,7 @@ import unittest
 import yaml
 
 import release_namespace_charts as charts
+from test_namespace_postgres_tls import assert_order_role_tls, prepare_order_role_tls
 
 SOURCE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SOURCE / "deploy/iori/tests"))
@@ -532,6 +538,7 @@ class NamespaceChartTests(unittest.TestCase):
                 self.assertIs(cm["immutable"], True)
                 self.assertTrue(cm["data"][key].strip())
                 self.assertNotIn("helm.sh/hook", cm["metadata"].get("annotations", {}))
+        self.assert_database_order_genesis(docs)
         self.assertEqual(cluster["postgresql"]["synchronous"], {
             "method": "first", "number": 1, "dataDurability": "required", "maxStandbyNamesFromCluster": 1})
         self.assertEqual(docs["WALAdmission", "iori-mvp"]["spec"], {
@@ -575,6 +582,210 @@ class NamespaceChartTests(unittest.TestCase):
                 self.assertNotIn("jwksCaPem", jwt)
                 self.assertEqual(jwt["jwksCaFile"], f"{mount}/kaname-jwks-ca.crt")
                 self.assertEqual(jwt["jwksCaSha256"], sha256(kaname_ca.encode()).hexdigest())
+
+    def assert_database_order_genesis(self, docs):
+        cluster = docs["Cluster", "iori-postgres"]["spec"]
+        controller, = [json.loads(doc["data"]["config.json"]) for (kind, name), doc in docs.items()
+                       if kind == "ConfigMap" and name.startswith("iori-controller-material-")]
+        installed = controller["accountTemplate"]["installationWorkload"]
+        self.assertEqual(installed["databaseOrderRegistry"], {"requiredPlatforms": ["linux/amd64"]})
+        registrar = "iori_db_order_scope_registrar"
+        roles = cluster["managed"]["roles"]
+        role, = [role for role in roles if role["name"] == registrar]
+        self.assertEqual(role, {"name": registrar, "login": True, "inherit": False, "disablePassword": True,
+                                **{attribute: False for attribute in
+                                   ("superuser", "createdb", "createrole", "replication", "bypassrls")}})
+        postgres = cluster["postgresql"]
+        self.assertEqual([line for line in postgres["pg_ident"] if registrar in line],
+                         [f"iori_controller iori_controller {registrar}"])
+        rule, = [line for line in postgres["pg_hba"] if registrar in line]
+        kind, database, users, peer, method, mapping = rule.split()
+        self.assertEqual((kind, database, peer, method, mapping),
+                         ("hostssl", "iori", "${podselector:iori-controller}", "cert", "map=iori_controller"))
+        self.assertIn(registrar, users.split(","))
+        controller, = [selector for selector in cluster["podSelectorRefs"] if selector["name"] == "iori-controller"]
+        labels = {"app.kubernetes.io/name": "iori-controller", "app.kubernetes.io/instance": "iori-controller"}
+        self.assertEqual(controller["selector"], {"matchLabels": labels})
+        conn = docs["ConfigMap", "iori-postgres-clients"]["data"]["config.json"]
+        self.assertIn(labels, json.loads(conn)["clients"])
+        self.assertEqual([line for line in postgres["pg_hba"] if "iori_db_order_" in line and line != rule], [
+            "hostssl iori +iori_db_order_runtime ${podselector:iori-controller} cert map=iori_controller_db_order",
+            "hostssl iori +iori_db_order_metadata ${podselector:iori-proxy} cert map=iori_proxy_db_order",
+        ])
+        self.assertEqual([line for line in postgres["pg_ident"] if "_db_order " in line], [
+            "iori_controller_db_order iori_controller /^iori_dbo_w_[0-9a-f]{48}$",
+            "iori_proxy_db_order iori_proxy /^iori_dbo_r_[0-9a-f]{48}$",
+        ])
+        self.assertTrue({"iori-controller", "iori-proxy"}.issubset(
+            selector["name"] for selector in cluster["podSelectorRefs"]))
+        self.assertNotIn(("ConfigMap", "iori-db-order-install"), docs)
+        self.assertFalse(any(kind == "DatabaseRole" for kind, _ in docs))
+
+        sql = docs["ConfigMap", "iori-db-order-bootstrap"]["data"]["application.sql"]
+        tokens = ("CREATE ROLE iori_db_order_installer NOLOGIN",
+                  f"CREATE ROLE {registrar} LOGIN NOINHERIT",
+                  f"GRANT CONNECT ON DATABASE iori TO {registrar}",
+                  "SET LOCAL ROLE iori_db_order_installer", "CREATE TABLE iori_db_order.runtime_scopes",
+                  "CREATE TABLE iori_db_order.effect_plans", "CREATE POLICY scoped_qualification",
+                  "GRANT USAGE ON SCHEMA iori_db_order TO iori_db_order_scope_registrar",
+                  "CREATE TABLE iori_openbao_lease.generations", "RESET ROLE;",
+                  "FROM iori_db_order_installer CASCADE;")
+        positions = [sql.index(token) for token in tokens]
+        self.assertEqual(positions, sorted(positions))
+        self.assertEqual([line for line in sql.splitlines() if line in ("BEGIN;", "COMMIT;")],
+                         ["BEGIN;", "COMMIT;"])
+
+    def test_iori_order_sql_package_contains_canonical_contracts(self):
+        files = charts.members(SOURCE, PLAN["iori"])
+        owners = SOURCE / "internal/dborderowner"
+        paths = [owners / filename for filename in
+                 ("schema.sql", "effects.sql", "qualification.sql", "scope_enrollment_grants.sql", "scope_provider.sql")]
+        paths.append(SOURCE / "deploy/postgresql/openbao-binding-leases.sql")
+        self.assertEqual({key: data for key, data in files.items()
+                          if key.startswith("files/kind/sql/database-order/")},
+                         {f"files/kind/sql/database-order/{path.name}": path.read_bytes() for path in paths})
+
+    @unittest.skipUnless(os.environ.get("IORI_TEST_POSTGRES_BIN"), "requires an isolated PostgreSQL 18 binary directory")
+    def test_iori_order_sql_on_postgres(self):
+        docs = self.render("iori", values=self.iori_inputs())
+        self.assert_database_order_genesis(docs)
+        cluster = docs["Cluster", "iori-postgres"]["spec"]
+        init = cluster["bootstrap"]["initdb"]
+        sql = docs["ConfigMap", "iori-db-order-bootstrap"]["data"]["application.sql"]
+        binaries = Path(os.environ["IORI_TEST_POSTGRES_BIN"]).resolve(strict=True)
+        directory = Path(self.work.name) / "postgres"
+        directory.mkdir(mode=0o700)
+        data = directory / "data"
+        psql = binaries / "psql"
+        openssl = which("openssl")
+        if not psql.is_file():
+            system_psql = which("psql")
+            self.assertIsNotNone(system_psql, "PostgreSQL 18 psql is required")
+            psql = Path(system_psql)
+
+        env = {key: value for key, value in os.environ.items() if not key.startswith("PG")}
+        env.update(LC_ALL="C", PGCONNECT_TIMEOUT="3", PGPASSFILE=str(directory / "no-passwords"))
+
+        def run(program, *args, sql=None, expected_error=None):
+            result = subprocess.run([str(binaries / program), *args], text=True, input=sql,
+                                    capture_output=True, timeout=30, env=env)
+            if expected_error is not None:
+                self.assertEqual(result.returncode, 3, result.stderr)
+                self.assertIn(expected_error, result.stderr)
+            else:
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            return result.stdout.strip()
+
+        self.assertRegex(run(psql, "--version"), r"^psql \(PostgreSQL\) 18(?:\.|$)")
+        run("initdb", "-D", data, "-U", "postgres", "--auth-local=trust", "--auth-host=reject", "--no-locale")
+        listen = "''"
+        port = "5432"
+        if openssl:
+            tls = prepare_order_role_tls(openssl, data, cluster["postgresql"])
+            listen = "127.0.0.1"
+            with socket.socket() as port_probe:
+                port_probe.bind((listen, 0))
+                port = str(port_probe.getsockname()[1])
+
+        def stop():
+            if (data / "postmaster.pid").is_file():
+                run("pg_ctl", "-D", data, "-m", "immediate", "-w", "-t", "20", "stop")
+
+        self.addCleanup(stop)
+        run("pg_ctl", "-D", data, "-l", directory / "postgres.log", "-w", "-t", "20", "start",
+            "-o", f"-c listen_addresses={listen} -c port={port} -c unix_socket_permissions=0700 "
+                  f"-k {quote(str(directory))}")
+
+        def query(statement, database="iori", *, expected_error=None):
+            return run(psql, "-XwqAt", "-h", directory, "-p", port, "-U", "postgres", "-d", database,
+                       "-v", "ON_ERROR_STOP=1", sql=statement, expected_error=expected_error)
+
+        self.assertEqual(query("SELECT current_setting('server_version_num')::integer / 10000", "postgres"), "18")
+        query("CREATE ROLE iori_migrate LOGIN;\nCREATE DATABASE iori OWNER iori_migrate;", "postgres")
+        query(";\n".join(init["postInitApplicationSQL"]) + ";\n" + sql)
+        privileges = query("""
+            SELECT
+                rolpassword IS NULL
+                AND NOT (rolinherit OR rolsuper OR rolbypassrls OR rolcreaterole OR rolcreatedb OR rolreplication)
+                AND rolcanlogin AND NOT EXISTS (SELECT FROM pg_auth_members WHERE member = registrar.oid)
+                AND has_database_privilege(oid, current_database(), 'CONNECT')
+                AND NOT has_database_privilege(oid, current_database(), 'CREATE, TEMPORARY')
+                AND has_schema_privilege(oid, 'iori_db_order', 'USAGE')
+                AND NOT has_schema_privilege(oid, 'iori_db_order', 'CREATE')
+                AND NOT has_schema_privilege(oid, 'iori_openbao_lease', 'USAGE')
+                AND NOT has_table_privilege(oid, 'iori_db_order.runtime_scopes', 'SELECT, INSERT, UPDATE, DELETE')
+                AND NOT has_table_privilege(oid, 'iori_db_order.orders', 'SELECT, INSERT, UPDATE, DELETE')
+                AND has_function_privilege(oid, 'pg_catalog.pg_control_system()', 'EXECUTE')
+                AND has_function_privilege(oid, 'iori_db_order.change_scope_enrollment(
+                    boolean,text,text,text,text,text,bigint,oid,text,oid,text,text)', 'EXECUTE')
+                AND NOT has_function_privilege('iori_db_order_installer', 'pg_catalog.pg_control_system()',
+                    'EXECUTE WITH GRANT OPTION')
+                AND has_function_privilege('iori_db_order_qualification', 'pg_catalog.pg_control_system()', 'EXECUTE')
+                AND has_function_privilege('iori_db_order_runtime', 'pg_catalog.pg_control_system()', 'EXECUTE')
+                AND has_function_privilege('iori_db_order_metadata', 'pg_catalog.pg_control_system()', 'EXECUTE')
+                AND NOT has_database_privilege('iori_db_order_effect_runtime', current_database(), 'CONNECT')
+                AND NOT has_database_privilege('iori_db_order_installer', current_database(), 'CONNECT')
+                AND NOT EXISTS (SELECT FROM iori_db_order.runtime_scopes)
+                AND NOT EXISTS (SELECT FROM iori_db_order.orders)
+                AND NOT EXISTS (SELECT FROM iori_openbao_lease.generations)
+            FROM pg_authid AS registrar WHERE rolname = 'iori_db_order_scope_registrar';
+        """)
+        self.assertEqual(privileges, "t")
+        # Admission starts only after the API migrator has granted access to
+        # the narrowly scoped local registration resolver. Use its real SQL
+        # role and the same ordered migrations as the compiled API.
+        migrate = SOURCE / "internal/store/migrate.go"
+        embedded = re.findall(r"^//go:embed migrations/([0-9]{14}_[a-z_0-9]+\.sql)$",
+                              migrate.read_text(), re.MULTILINE)
+        self.assertTrue(embedded and embedded == sorted(set(embedded)))
+        self.assertIn("20261219010000_database_order_scope_provider.sql", embedded)
+        provider = (migrate.parent / "migrations" / "20261219010000_database_order_scope_provider.sql").read_text()
+        activate, deactivate = provider.split("-- +goose Down\n", 1)
+        # Roles are cluster-wide. Neither a second database nor its old
+        # split-profile schema alone should opt in to provider grants.
+        query("CREATE DATABASE legacy_iori OWNER iori_migrate;", "postgres")
+        execute = "SET SESSION AUTHORIZATION iori_migrate;\nBEGIN;\n"
+        query(execute + "CREATE SCHEMA iori_db_order;\n" + activate + deactivate + "\nCOMMIT;", "legacy_iori")
+        query(execute + "CREATE TABLE iori_db_order.scope_provider_installation (id int);\n" +
+              activate + "\nCOMMIT;", "legacy_iori", expected_error="invalid database order scope provider")
+        body = "\n".join((migrate.parent / "migrations" / f).read_text().split("-- +goose Down\n", 1)[0]
+                         for f in embedded)
+        query("SET SESSION AUTHORIZATION iori_migrate;\nBEGIN;\n" + body + "\nCOMMIT;")
+        self.assertEqual(query("""
+            SELECT NOT role.rolcanlogin AND NOT role.rolsuper AND NOT role.rolinherit
+                AND NOT role.rolbypassrls AND role.rolcreaterole
+                AND has_schema_privilege(role.oid, 'iori', 'USAGE')
+                AND has_function_privilege(role.oid, 'iori.locate_environment_registration(text)', 'EXECUTE')
+                AND NOT has_table_privilege(role.oid, 'iori.environments', 'SELECT, INSERT, UPDATE, DELETE')
+                AND NOT has_table_privilege('iori_db_order_scope_registrar',
+                                            'iori_db_order.scope_provider_pairs', 'SELECT, INSERT, UPDATE, DELETE')
+                AND NOT EXISTS (SELECT FROM iori_db_order.scope_provider_pairs)
+                AND (SELECT installation_id FROM iori_db_order.scope_provider_installation) = 'iori-mvp'
+            FROM pg_roles role WHERE role.rolname = 'iori_db_order_scope_provider';
+        """), "t")
+        self.assertEqual(query("""
+            SET SESSION AUTHORIZATION iori_db_order_scope_registrar;
+            SELECT outcome FROM iori_db_order.allocate_scope_provider_pair(
+                'iori-mvp', 'account', 'project', 'iap-0123456789abcdefg', 'ien-123456789abcdefgh');
+        """), "denied")
+        self.assertEqual(query("""
+            SET SESSION AUTHORIZATION iori_db_order_scope_registrar;
+            SELECT iori_db_order.change_scope_enrollment(NULL, NULL, NULL, NULL, NULL, NULL,
+                NULL, NULL, NULL, NULL, NULL, NULL);
+        """), "invalid")
+
+        query(execute + deactivate + "\nCOMMIT;")
+        self.assertEqual(query("""
+            SELECT NOT has_schema_privilege('iori_db_order_scope_provider', 'iori', 'USAGE') AND
+                NOT has_function_privilege('iori_db_order_scope_provider',
+                    'iori.locate_environment_registration(text)', 'EXECUTE');
+        """), "t")
+        query(execute + activate + "\nCOMMIT;")
+
+        with self.subTest("database order client certificates"):
+            if not openssl:
+                self.skipTest("requires OpenSSL to issue temporary PostgreSQL test certificates")
+            assert_order_role_tls(self, query, psql, port, tls, env)
 
     def test_iori_rejects_unified_carrier_input_drift(self):
         values = self.iori_inputs()

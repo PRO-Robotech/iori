@@ -16,6 +16,9 @@ imageAdmission:
 # Для нативного Deployment площадка задаёт имя класса и handler своих узлов.
 nativeWorkloadRuntimeClass: {}
 
+databaseOrder:
+  bootstrap: false
+
 postgresql:
   enabled: false
   name: iori-postgres

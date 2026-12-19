@@ -91,7 +91,7 @@ data:
 {{- define "iori.postgresComponentClients" -}}
 {{- dict
     "iori-controller" (dict "certificate" "iori-controller-to-postgres-client" "commonName" "iori_controller"
-                            "users" (list "iori_workload_fence" "iori_workload_plan"))
+                            "users" (list "iori_workload_fence" "iori_workload_plan" "iori_db_order_scope_registrar"))
     "iori-proxy" (dict "certificate" "iori-proxy-to-postgres-client" "commonName" "iori_proxy"
                        "users" (list "iori_vault_projection_proof" "iori_vault_route" "iori_vault_workload_guard"
                                      "iori_workload_fence_reader" "iori_workload_readback"))

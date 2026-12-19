@@ -12,6 +12,8 @@ imageAdmission:
     registrySecrets: []
     registryCredentialHelper: false
 nativeWorkloadRuntimeClass: {}
+databaseOrder:
+  bootstrap: false
 postgresql:
   enabled: false
   name: iori-postgres

@@ -3,12 +3,14 @@
 {{- end -}}
 
 {{- $order := .Values.databaseOrder | default dict -}}
+{{- $unified := include "iori.kindUnifiedWALInstallation" . -}}
 {{- if and (hasKey $order "bootstrap") (not (kindIs "bool" $order.bootstrap)) }}
 {{- fail "databaseOrder.bootstrap must be a boolean" }}
 {{- end }}
 {{- if $order.bootstrap }}
-{{- if or $order.enabled (not .Values.postgresql.enabled) (ne .Release.Namespace "prt-iori") }}
-{{- fail "databaseOrder.bootstrap requires the separate CNPG genesis release in prt-iori" }}
+{{- if not (and .Release.IsInstall (not $order.enabled) .Values.postgresql.enabled
+                (eq .Release.Namespace "prt-iori") (or $unified (eq .Release.Name "iori-postgres"))) }}
+{{- fail "databaseOrder.bootstrap requires a fresh Kind CNPG installation in prt-iori" }}
 {{- end }}
 {{- $cluster := include "iori.kindDatabaseDefinition" . | mustFromJson }}
 {{- if $cluster }}
@@ -35,10 +37,33 @@ data:
     {{- range $name := $groups }}
     CREATE ROLE {{ $name }} NOLOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
     {{- end }}
+    {{- if $unified }}
+    CREATE ROLE iori_db_order_scope_registrar LOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD NULL;
+    GRANT CONNECT ON DATABASE iori TO iori_db_order_scope_registrar, {{ without $groups "iori_db_order_effect_runtime" | join ", " }};
+    {{- else }}
     GRANT CONNECT ON DATABASE iori TO iori_db_order_installer, {{ without $groups "iori_db_order_effect_runtime" | join ", " }};
+    {{- end }}
     GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO iori_db_order_installer WITH GRANT OPTION;
     CREATE SCHEMA iori_db_order AUTHORIZATION iori_db_order_installer;
     CREATE SCHEMA iori_openbao_lease AUTHORIZATION iori_db_order_installer;
     REVOKE ALL ON SCHEMA iori_db_order, iori_openbao_lease FROM PUBLIC;
+    {{- if $unified }}
+    SET LOCAL ROLE iori_db_order_installer;
+    {{- range $name := list "schema.sql" "effects.sql" "qualification.sql" "scope_enrollment_grants.sql" "openbao-binding-leases.sql" }}
+    {{- $path := printf "files/kind/sql/database-order/%s" $name }}
+    {{- $sql := required (printf "missing Kind database order SQL contract %s" $name) ($.Files.Get $path | trim) }}
+    {{- regexReplaceAll `(?m)^(BEGIN|COMMIT);[ \t]*\r?$` $sql "" | trim | nindent 4 }}
+    {{- end }}
+    RESET ROLE;
+    -- Make the WAL identity grants independent of the installer's temporary grant option.
+    GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO iori_db_order_runtime, iori_db_order_metadata,
+        iori_db_order_qualification, iori_db_order_scope_registrar;
+    REVOKE EXECUTE ON FUNCTION pg_catalog.pg_control_system() FROM iori_db_order_installer CASCADE;
+    {{- if not (regexMatch "^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$" $.Values.installationId) }}
+    {{- fail "database order requires a valid installationId" }}
+    {{- end }}
+    SET LOCAL iori.database_order_installation_id = '{{ $.Values.installationId }}';
+    {{- required "missing Kind database order scope provider" ($.Files.Get "files/kind/sql/database-order/scope_provider.sql" | trim) | nindent 4 }}
+    {{- end }}
     COMMIT;
 {{- end }}

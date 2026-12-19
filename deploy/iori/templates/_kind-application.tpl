@@ -253,6 +253,12 @@
 {{- range $name := list "api" "controller-profiles" "assignment-controller" "workload-delivery" "workload-guard"
                         "workload-observation" "vault-projection-proof" "vault-projection-reconcile" "vault-projection-catalog" "vault-route" -}}
   {{- $node := required (printf "missing Kind configuration %s" $name) ($.Files.Get (printf "files/kind/%s.yaml" $name)) | fromYaml -}}
+  {{- if and (eq $name "assignment-controller") (include "iori.kindUnifiedWALInstallation" $) -}}
+    {{- $registry := (get $configs "api" | mustFromJson).platform.registry -}}
+    {{- $profile := get $registry.profiles $registry.defaultProfileId -}}
+    {{- $_ := set $node.accountTemplate.installationWorkload "databaseOrderRegistry"
+          (dict "requiredPlatforms" (required "database registration requires the workload platform profile" $profile.platforms)) -}}
+  {{- end -}}
   {{- $config := include "iori.kindInstallResolve" (dict "node" $node "bindings" $bindings "configs" (dict)) -}}
   {{- $_ := set $configs $name $config -}}
 {{- end -}}

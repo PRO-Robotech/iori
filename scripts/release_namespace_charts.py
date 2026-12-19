@@ -29,6 +29,12 @@ IORI_SQL = {
     "workloadPlansSQL": "20261205075400_workload_plans.sql",
     "workloadReadbackSQL": "20261204090000_workload_readback.sql",
 }
+IORI_DATABASE_ORDER_SQL = (
+    *(Path("internal/dborderowner") / name for name in (
+        "schema.sql", "effects.sql", "qualification.sql", "scope_enrollment_grants.sql", "scope_provider.sql",
+    )),
+    Path("deploy/postgresql/openbao-binding-leases.sql"),
+)
 
 
 @dataclass(frozen=True)
@@ -131,6 +137,8 @@ def members(source, item):
             tree(app / "files", "files")
             for key, filename in IORI_SQL.items():
                 add("files/kind/sql/" + key + ".sql", source / "deploy/postgresql" / filename)
+            for path in IORI_DATABASE_ORDER_SQL:
+                add("files/kind/sql/database-order/" + path.name, source / path)
             add("files/kind/database.yaml", source / VENDOR.parent / "iori-postgres.yaml")
         else:
             put("templates/_observability-backends.tpl", files.pop("templates/backends.yaml"))

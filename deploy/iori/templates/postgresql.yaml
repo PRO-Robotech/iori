@@ -90,13 +90,16 @@
 {{- if $genesis }}
   {{- $roles = append $roles (dict "name" "iori_wal_genesis_consumer" "inherit" false) }}
 {{- end }}
+{{- if and $orderBootstrap $unified }}
+  {{- $roles = append $roles (merge (dict "name" "iori_db_order_scope_registrar" "inherit" false) $restrictedRole) }}
+{{- end }}
 {{- $managedRoles := list }}
 {{- $certificateUsers := list "iori_migrate" }}
 {{- range $role := $roles }}
   {{- $managedRoles = append $managedRoles (merge (dict "login" true "disablePassword" true) $role) }}
   {{- $certificateUsers = append $certificateUsers $role.name }}
 {{- end }}
-{{- if $orderBootstrap }}
+{{- if and $orderBootstrap (not $unified) }}
   {{- $certificateUsers = concat $certificateUsers (list "iori_db_order_installer" "iori_db_order_reader" "iori_db_order_lease" "iori_db_order_lease_manager") }}
 {{- end }}
 {{- $podSelectors := list }}
@@ -116,6 +119,15 @@
     {{- $labels := include "iori.walOwnerLabels" $component | fromJson }}
     {{- $podSelectors = append $podSelectors (dict "name" $component "selector" (dict "matchLabels" $labels)) }}
     {{- $componentHBA = append $componentHBA (printf "hostssl iori %s ${podselector:%s} cert map=%s" (join "," $users) $component $client.commonName) }}
+  {{- end }}
+{{- end }}
+{{- if and $orderBootstrap $unified }}
+  {{- /* Each side must match the component Pod, certificate, SQL group and exact generated login shape. */}}
+  {{- range $component, $side := dict "iori-controller" (list "iori_controller" "runtime" "w") "iori-proxy" (list "iori_proxy" "metadata" "r") }}
+    {{- $cn := index $side 0 }}
+    {{- $map := printf "%s_db_order" $cn }}
+    {{- $componentHBA = append $componentHBA (printf "hostssl iori +iori_db_order_%s ${podselector:%s} cert map=%s" (index $side 1) $component $map) }}
+    {{- $ident = append $ident (printf "%s %s /^iori_dbo_%s_[0-9a-f]{48}$" $map $cn (index $side 2)) }}
   {{- end }}
 {{- end }}
 {{- if has "iori_vault_projection_proof" $certificateUsers }}

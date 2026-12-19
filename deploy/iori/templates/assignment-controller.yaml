@@ -788,8 +788,14 @@ spec:
   {{- fail "assignmentController installationWorkload requires federated installation Projects and one installation-wide owner" -}}
 {{- end -}}
 {{- range $key := keys $workload -}}
-  {{- if not (has $key (list "clusterId" "dormantImage" "kubernetesAudience" "identityTokenFile" "deploymentTokenFile" "nativeAdmission" "ordinaryStatus")) -}}
+  {{- if not (has $key (list "clusterId" "dormantImage" "kubernetesAudience" "identityTokenFile" "deploymentTokenFile" "nativeAdmission" "ordinaryStatus" "databaseOrderRegistry")) -}}
     {{- fail "assignmentController installationWorkload contains an unsupported setting" -}}
+  {{- end -}}
+{{- end -}}
+{{- if hasKey $workload "databaseOrderRegistry" -}}
+  {{- if not (and (include "iori.kindUnifiedWALInstallation" .root) .root.Values.databaseOrder.bootstrap
+                  (deepEqual $workload.databaseOrderRegistry (dict "requiredPlatforms" (list "linux/amd64")))) -}}
+    {{- fail "databaseOrderRegistry requires the unified Kind CNPG installation and its exact platform profile" -}}
   {{- end -}}
 {{- end -}}
 {{- $audience := get $workload "kubernetesAudience" -}}
