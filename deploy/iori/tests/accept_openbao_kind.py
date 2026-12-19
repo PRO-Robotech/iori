@@ -2353,6 +2353,16 @@ class ReplayDeployment:
     principal: str
 
 
+@dataclass(frozen=True)
+class ScaledWorker:
+    address: dict[str, str]
+    image: str
+    first: str
+    scaled: str
+    service_account_uid: str
+    grants: tuple
+
+
 class Acceptance:
     def __init__(self):
         self.stage = "arguments"
@@ -2658,7 +2668,14 @@ class Acceptance:
             project = defaults[0]
             if self.scenario == "worker":
                 project = self.create_worker_project(console, project)
-            return self.deploy(console, project)
+            result = self.deploy(console, project)
+        if self.scenario != "worker":
+            return result
+        require(isinstance(result, ScaledWorker), "missing scaled worker receipt")
+        self.phase("reconnect as the original user without any files from the first admin session")
+        with self.open_console(attach, browser) as console:
+            self.recover_worker(console, result)
+            self.verify_audit(console, result.address, result.first)
 
     def create_worker_project(self, console, default):
         status = self.command(console, "verify the three browser sessions", "auth", "status", "-o", "json",
@@ -2835,7 +2852,7 @@ class Acceptance:
         elif self.scenario == "revocation":
             self.revocation_trial(console, created["initialEnvironment"], image, revision)
         else:
-            self.bindings_trial(console, account, app, env, image, revision)
+            return self.bindings_trial(console, created["initialEnvironment"], image, revision)
         self.verify_audit(console, created["initialEnvironment"], revision)
         if self.scenario == "account-replay":
             return self.verify_deployment_replay(console, created["initialEnvironment"], deployment_receipt)
@@ -4279,7 +4296,8 @@ class Acceptance:
                         seen.add("launcher failed")
         return seen
 
-    def bindings_trial(self, console, account, app, env, image, first):
+    def bindings_trial(self, console, address, image, first):
+        account, app, env = address["accountId"], address["applicationId"], address["environmentId"]
         self.verify_delivery(account, app, env, first, image, bound=False)
         secret, secret_target, secret_grant, _ = self.item(console, env, "secret", "token", 32, 48)
         config, config_target, config_grant, _ = self.item(console, env, "config", "marker", 8, 12)
@@ -4315,6 +4333,19 @@ class Acceptance:
         for kind, target, grant in grants:
             self.verify_existing_grant(console, kind, target, grant)
         self.phase("verified two replacement Pods using the same ServiceAccount and both original grants")
+        # Only public identifiers and grant receipts cross the session boundary.
+        return ScaledWorker(address, image, first, scaled, account_uid,
+                            (("secret", secret["ref"]["id"], secret_grant), ("config", config["ref"]["id"], config_grant)))
+
+    def recover_worker(self, console, worker):
+        address = worker.address
+        account, app, env = address["accountId"], address["applicationId"], address["environmentId"]
+        account_uid, first, scaled, image = worker.service_account_uid, worker.first, worker.scaled, worker.image
+        require(self.service_account_uid(account, app) == account_uid, "reconnection replaced the ServiceAccount")
+        grants = [(kind, ("--app", app, "--env", env, "--" + kind, item), grant)
+                  for kind, item, grant in worker.grants]
+        for kind, target, grant in grants:
+            self.verify_existing_grant(console, kind, target, grant, phase="recover the same " + kind + " grant by Application ID")
         for kind, target, grant in grants:
             receipt = self.command(console, "revoke the exact " + kind + " grant", "workload", "revoke",
                                    *target, "--binding", grant["bindingId"])

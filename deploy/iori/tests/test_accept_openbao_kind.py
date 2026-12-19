@@ -3436,6 +3436,7 @@ class WorkerBindingTrialTest(unittest.TestCase):
 
         console.reply_body.side_effect = [
             *(receipt(grant) for _, _, grant, _ in items),
+            *(receipt(grant) for _, _, grant, _ in items),
             *(receipt({**grant, "status": "REVOKED"}) for _, _, grant, _ in items),
             *(f"Kaname workload binding {grant['bindingId']}\nKaname revoked the exact workload grant\n".encode()
               for _, _, grant, _ in items),
@@ -3444,18 +3445,22 @@ class WorkerBindingTrialTest(unittest.TestCase):
         events.attach_mock(console.command, "command")
         events.attach_mock(runner.write_revision, "write")
         with redirect_stdout(io.StringIO()):
-            runner.bindings_trial(console, account, app, env, image, "1")
+            address = {"accountId": account, "applicationId": app, "environmentId": env}
+            saved = runner.bindings_trial(console, address, image, "1")
+            self.assertNotIn("first.intent.json", repr(saved))
+            runner.recover_worker(console, saved)
 
         reads = [call.command("workload", "grant", *target, "--binding", grant["bindingId"])
                  for _, target, grant, _ in items]
-        revokes = [call.command("workload", "revoke", *target, "--binding", grant["bindingId"])
-                   for _, target, grant, _ in items]
+        def recovered(action):
+            return [call.command("workload", action, "--app", app, *target[2:], "--binding", grant["bindingId"])
+                    for _, target, grant, _ in items]
         self.assertEqual(events.mock_calls, [
             call.write(console, ANY, "deploy", "--env", env, "--spec", "bindings.yaml",
                        intent="bound.intent.json", timeout=110),
             call.write(console, ANY, "deploy", "--env", env, "--spec", "scaled.yaml",
                        intent="scaled.intent.json", timeout=110),
-            *reads, *revokes, *reads,
+            *reads, *recovered("grant"), *recovered("revoke"), *recovered("grant"),
             call.write(console, ANY, "rollback", "--env", env, "--to", "1",
                        intent="revert.intent.json", timeout=105),
         ])
@@ -4024,10 +4029,18 @@ class WorkerExperienceTest(unittest.TestCase):
 
     def test_fresh_worker_deploys_in_the_project_returned_by_create_status_replay_and_catalog(self):
         self.console.reply_body.side_effect = self.project_frames()
+        resumed = Mock(spec=acceptance.AdminStream)
+        self.runner.open_console.side_effect = [nullcontext(self.console), nullcontext(resumed)]
+        self.runner.recover_worker = Mock()
+        self.runner.verify_audit = Mock()
+        scaled = acceptance.ScaledWorker({"applicationId": self.app}, "image", "1", "3", "uid", ())
+        self.runner.deploy.return_value = scaled
         with redirect_stdout(io.StringIO()) as log:
             self.runner.deploy_as_fresh_user("attach", "browser")
         self.runner.register_user.assert_called_once_with("attach", "browser")
-        self.runner.open_console.assert_called_once_with("attach", "browser")
+        self.assertEqual(self.runner.open_console.call_args_list, [call("attach", "browser")] * 2)
+        self.runner.recover_worker.assert_called_once_with(resumed, scaled)
+        self.runner.verify_audit.assert_called_once_with(resumed, scaled.address, scaled.first)
         self.runner.deploy.assert_called_once_with(self.console, self.project)
         list_projects = call("get", "projects", "--account", self.account, "-o", "json")
         self.assertEqual(self.console.command.call_args_list, [
