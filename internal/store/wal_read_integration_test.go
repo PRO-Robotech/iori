@@ -112,4 +112,34 @@ func TestReadEnvironmentReleasesSQLDuringWALApproval(t *testing.T) {
 			}
 		})
 	}
+	t.Run("metadata read does not access spec tables", func(t *testing.T) {
+		reservationFixtureExec(t, admin, `REVOKE SELECT ON iori.spec_revisions, iori.spec_heads FROM iori_runtime`)
+		repo, err := New(pool, environmentReadWALFixture{checkSession: checkSession})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := repo.ReadEnvironment(t.Context(), address); err == nil {
+			t.Fatal("fixture did not restrict access to the saved spec")
+		}
+		env, err := repo.ReadEnvironmentMetadata(t.Context(), address)
+		if err != nil || env.Address != address || env.Name != "legacy-environment" || !env.Confirmed || env.CreatedAt.IsZero() {
+			t.Fatalf("metadata read depended on spec access: environment=%+v error=%v", env, err)
+		}
+		wrongScope := address
+		wrongScope.AccountID = "different-account"
+		if env, err := repo.ReadEnvironmentMetadata(t.Context(), wrongScope); !errors.Is(err, ErrNotFound) || env.Address != (Address{}) {
+			t.Fatalf("metadata read escaped its scope: environment=%+v error=%v", env, err)
+		}
+	})
+	t.Run("metadata read requires WAL confirmation", func(t *testing.T) {
+		refused := errors.New("WAL approval closed")
+		repo, err := New(pool, environmentReadWALFixture{checkSession: checkSession, confirmErr: refused})
+		if err != nil {
+			t.Fatal(err)
+		}
+		env, err := repo.ReadEnvironmentMetadata(t.Context(), address)
+		if !errors.Is(err, ErrWALAuthorityUnavailable) || !errors.Is(err, refused) || env.Address != (Address{}) || env.Name != "" {
+			t.Fatalf("metadata read escaped the WAL refusal: environment=%+v error=%v", env, err)
+		}
+	})
 }

@@ -35,10 +35,11 @@ import (
 )
 
 const (
-	readEnvironment    = "v_readenvironment"
-	writeSpec          = "v_writespec"
-	requestDatabase    = "v_requestdatabase"
-	useImageRepository = "v_useimagerepository"
+	readEnvironment        = "v_readenvironment"
+	readEnvironmentSummary = "v_readenvironmentsummary"
+	writeSpec              = "v_writespec"
+	requestDatabase        = "v_requestdatabase"
+	useImageRepository     = "v_useimagerepository"
 )
 
 var (
@@ -53,6 +54,10 @@ type Repository interface {
 	LocateReceipt(context.Context, string) (*store.ReceiptScope, error)
 	GetReceipt(context.Context, string) (*store.Receipt, error)
 	Replace(context.Context, store.ReplaceRequest, func(*store.Snapshot, *store.Receipt) (store.Decision, error)) (*store.Receipt, error)
+}
+
+type environmentMetadataRepository interface {
+	ReadEnvironmentMetadata(context.Context, store.Address) (store.Environment, error)
 }
 
 // Registration confirms the exact registered hierarchy and active Kaname parents.
@@ -196,11 +201,23 @@ func (s *Service) authorizedEnvironment(ctx context.Context, caller attempt, id,
 	if decision != nil && status.Code(decision) != codes.PermissionDenied {
 		return store.Environment{}, decision
 	}
+	env, err := s.registeredEnvironment(ctx, id, reportWriteProblems && decision == nil)
+	if err != nil {
+		return store.Environment{}, err
+	}
+	if !env.Confirmed {
+		return store.Environment{}, apierror.Detail(codes.FailedPrecondition, "PROVISIONING_INCOMPLETE",
+			"environment registration is incomplete", "complete_registration", false)
+	}
+	return env, decision
+}
+
+func (s *Service) registeredEnvironment(ctx context.Context, id string, allowPending bool) (store.Environment, error) {
 	env, err := s.repo.GetEnvironment(ctx, id)
 	if err != nil {
 		return store.Environment{}, storageError(err)
 	}
-	if !env.Confirmed && (!reportWriteProblems || decision != nil) {
+	if !env.Confirmed && !allowPending {
 		return store.Environment{}, apierror.NotFound()
 	}
 	registered, err := s.registration.Confirmed(ctx, env.Address)
@@ -210,11 +227,58 @@ func (s *Service) authorizedEnvironment(ctx context.Context, caller attempt, id,
 	if !registered {
 		return store.Environment{}, apierror.NotFound()
 	}
-	if !env.Confirmed {
-		return store.Environment{}, apierror.Detail(codes.FailedPrecondition, "PROVISIONING_INCOMPLETE",
-			"environment registration is incomplete", "complete_registration", false)
+	return env, nil
+}
+
+type environmentReadAccess uint8
+
+const (
+	environmentReadDenied environmentReadAccess = iota
+	environmentReadFull
+	environmentReadSummary
+)
+
+// environmentReadPermission applies only to Get and confirmed rows in List.
+func (s *Service) environmentReadPermission(ctx context.Context, caller attempt, id string) (environmentReadAccess, error) {
+	object := "iori_environment:" + id
+	full, err := s.authority.Check(ctx, caller.actor, object, readEnvironment)
+	if err != nil {
+		return environmentReadDenied, err
 	}
-	return env, decision
+	if full {
+		return environmentReadFull, nil
+	}
+	userID, human := strings.CutPrefix(caller.actor.SubjectID, "user:")
+	if !human || userID == "" {
+		return environmentReadDenied, nil
+	}
+	summary, err := s.authority.Check(ctx, caller.actor, object, readEnvironmentSummary)
+	if err != nil || !summary {
+		return environmentReadDenied, err
+	}
+	return environmentReadSummary, nil
+}
+
+func (s *Service) authorizeEnvironmentGet(ctx context.Context, caller attempt, id string) (store.Address, environmentReadAccess, error) {
+	if !environmentIDPattern.MatchString(id) {
+		return store.Address{}, environmentReadDenied, apierror.Field(codes.InvalidArgument, "BAD_REQUEST", "/environmentId", "FORMAT", "invalid environment ID")
+	}
+	permission, err := s.environmentReadPermission(ctx, caller, id)
+	if err != nil {
+		return store.Address{}, environmentReadDenied, authorityErrorFrom(err, apierror.SourceKaname)
+	}
+	if permission == environmentReadDenied {
+		return store.Address{}, environmentReadDenied, apierror.NotFound()
+	}
+	env, err := s.registeredEnvironment(ctx, id, false)
+	if err != nil {
+		return store.Address{}, environmentReadDenied, err
+	}
+	address := env.Address
+	if permission == environmentReadSummary && (address.EnvironmentID != id || !validApplicationAddress(applicationAddress(address), address.ApplicationID)) {
+		return store.Address{}, environmentReadDenied, apierror.NotFound()
+	}
+	return address, permission, nil
 }
 
 func (s *Service) Get(ctx context.Context, request *ioriv1.GetEnvironmentRequest) (*ioriv1.EnvironmentView, error) {
@@ -222,17 +286,20 @@ func (s *Service) Get(ctx context.Context, request *ioriv1.GetEnvironmentRequest
 	if err != nil {
 		return nil, err
 	}
-	env, err := s.authorizedEnvironment(ctx, caller, request.GetEnvironmentId(), readEnvironment, false)
+	address, permission, err := s.authorizeEnvironmentGet(ctx, caller, request.GetEnvironmentId())
 	if err != nil {
 		if s.catalog != nil && status.Code(err) == codes.NotFound {
 			return s.readEnvironmentDraft(ctx, caller, request.GetEnvironmentId())
 		}
 		return nil, err
 	}
-	if err := s.chargeRequest(ctx, caller, env.Address, false); err != nil {
+	if err := s.chargeRequest(ctx, caller, address, false); err != nil {
 		return nil, err
 	}
-	env, current, err := s.repo.ReadEnvironment(ctx, env.Address)
+	if permission == environmentReadSummary {
+		return s.readEnvironmentSummary(ctx, address)
+	}
+	env, current, err := s.repo.ReadEnvironment(ctx, address)
 	if err != nil {
 		return nil, storageError(err)
 	}
@@ -270,6 +337,21 @@ func (s *Service) Get(ctx context.Context, request *ioriv1.GetEnvironmentRequest
 	}
 	result.WritePrecondition = proto.String(key)
 	return result, nil
+}
+
+func (s *Service) readEnvironmentSummary(ctx context.Context, address store.Address) (*ioriv1.EnvironmentView, error) {
+	repo, ok := s.repo.(environmentMetadataRepository)
+	if !ok {
+		return nil, apierror.Dependency()
+	}
+	env, err := repo.ReadEnvironmentMetadata(ctx, address)
+	if err != nil {
+		return nil, storageError(err)
+	}
+	if !env.Confirmed || env.Address != address {
+		return nil, apierror.NotFound()
+	}
+	return &ioriv1.EnvironmentView{Environment: environmentMessage(env), SpecState: proto.String("restricted")}, nil
 }
 
 func (s *Service) readEnvironmentDraft(ctx context.Context, caller attempt, id string) (*ioriv1.EnvironmentView, error) {

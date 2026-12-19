@@ -299,9 +299,12 @@ func (s *Service) canReadListedEnvironment(ctx context.Context, caller attempt, 
 		}
 		return s.catalogPermission(ctx, caller, "iori_application:"+env.Address.ApplicationID, readDraft)
 	}
-	allowed, err := s.catalogPermission(ctx, caller, "iori_environment:"+env.Address.EnvironmentID, readEnvironment)
-	if !allowed || err != nil {
-		return false, err
+	permission, err := s.environmentReadPermission(ctx, caller, env.Address.EnvironmentID)
+	if err != nil {
+		return false, authorityError(err)
+	}
+	if permission == environmentReadDenied {
+		return false, nil
 	}
 	registered, err := s.registration.Confirmed(ctx, env.Address)
 	if err != nil {

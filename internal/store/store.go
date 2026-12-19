@@ -174,6 +174,30 @@ func (s *Store) GetEnvironment(ctx context.Context, environmentID string) (Envir
 	return env, nil
 }
 
+// ReadEnvironmentMetadata reads only the metadata of a confirmed Environment
+// under the same scope and WAL boundary used by ReadEnvironment.
+func (s *Store) ReadEnvironmentMetadata(ctx context.Context, address Address) (Environment, error) {
+	const query = `SELECT e.name, e.created_at
+		FROM iori.environments AS e JOIN iori.applications AS a USING (account_id, project_id, application_id)
+		WHERE (e.account_id, e.project_id, e.application_id, e.environment_id) = ($1, $2, $3, $4)
+		AND e.confirmed AND a.confirmed`
+	var env Environment
+	err := s.scopedWithWAL(ctx, address, pgx.RepeatableRead, pgx.ReadOnly, func(tx pgx.Tx) (bool, error) {
+		err := tx.QueryRow(ctx, query, address.args()...).Scan(&env.Name, &env.CreatedAt)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return false, ErrNotFound
+		}
+		return err == nil, err
+	}, walConfirmation{flushLocal: true, openBeforeAcquire: true})
+	if err != nil {
+		return Environment{}, err
+	}
+	env.Address = address
+	env.Confirmed = true
+	env.CreatedAt = env.CreatedAt.UTC()
+	return env, nil
+}
+
 // ReadEnvironment reads metadata and the revision pointer in a single database snapshot.
 // The external primary approval is obtained before acquiring the serving transaction.
 func (s *Store) ReadEnvironment(ctx context.Context, address Address) (Environment, *Snapshot, error) {
