@@ -138,16 +138,16 @@ func readLocal(path string, limit int64) ([]byte, error) {
 }
 
 func (t tooling) copyAndSign(ctx context.Context, expected subject) (map[string]string, error) {
+	if err := verifyCarrierInput(ctx, expected.digest); err != nil {
+		return nil, err
+	}
 	if err := t.verifyVersion(ctx); err != nil {
 		return nil, err
 	}
-	if err := t.verifyManifest(ctx, expected.source, expected.digest, "source", false); err != nil {
+	if err := t.copyCarrier(ctx, expected); err != nil {
 		return nil, err
 	}
-	if err := t.copyImage(ctx, expected.source, expected.destinationTag, "--all"); err != nil {
-		return nil, err
-	}
-	if err := t.verifyManifest(ctx, expected.image, expected.digest, "Zot", true); err != nil {
+	if err := t.verifyZotManifest(ctx, expected.image, expected.digest); err != nil {
 		return nil, err
 	}
 	bundle, err := t.signAndVerify(ctx, expected)
@@ -158,24 +158,36 @@ func (t tooling) copyAndSign(ctx context.Context, expected subject) (map[string]
 		keyDigestField: hashBytes(t.publicKey), bundleField: string(bundle)}, nil
 }
 
+func (t tooling) copyCarrier(ctx context.Context, expected subject) error {
+	if err := t.inspectManifest(ctx, expected.digest, "carrier OCI", carrierReference); err != nil {
+		return err
+	}
+	// Skopeo применяет политику OCI по полному пути. Имя образа и дайджест закреплены проверкой layout.
+	return t.copyWithPolicy(ctx, "oci", carrierDir, carrierReference, expected.destinationTag, "--preserve-digests")
+}
+
 func (t tooling) copyImage(ctx context.Context, source, destination string, options ...string) error {
-	// The source was authenticated by TLS and its release digest. Allow this
-	// single reference in the copy tool and keep its default policy closed.
+	// Приложения импортируются из разрешённого реестра по TLS и закреплённому дайджесту.
+	options = append(options, "--preserve-digests", "--src-tls-verify=true", "--src-cert-dir", filepath.Dir(sourceCA))
+	return t.copyWithPolicy(ctx, "docker", source, "docker://"+source, destination, options...)
+}
+
+func (t tooling) copyWithPolicy(ctx context.Context, transport, scope, source, destination string, options ...string) error {
 	policy, err := json.Marshal(map[string]any{
 		"default": []map[string]string{{"type": "reject"}},
-		"transports": map[string]any{"docker": map[string]any{
-			source: []map[string]string{{"type": "insecureAcceptAnything"}},
+		"transports": map[string]any{transport: map[string]any{
+			scope: []map[string]string{{"type": "insecureAcceptAnything"}},
 		}},
 	})
 	if err != nil || os.WriteFile(t.path("copy-policy.json"), policy, 0600) != nil {
 		return errors.New("could not pin the copy policy to the authenticated source")
 	}
 	auth := t.path("docker/config.json")
-	args := append([]string{"--tmpdir", t.dir, "--policy", t.path("copy-policy.json"), "copy"}, options...)
-	args = append(args, "--preserve-digests",
-		"--src-tls-verify=true", "--dest-tls-verify=true", "--src-cert-dir", filepath.Dir(sourceCA),
+	args := []string{"--tmpdir", t.dir, "--policy", t.path("copy-policy.json"), "copy"}
+	args = append(args, options...)
+	args = append(args, "--dest-tls-verify=true",
 		"--dest-cert-dir", filepath.Dir(zotCA), "--dest-authfile", auth,
-		"docker://"+source, "docker://"+destination)
+		source, "docker://"+destination)
 	_, err = t.command(ctx, "copy the exact image to Zot", t.skopeo, 0, args...)
 	return err
 }
@@ -230,7 +242,7 @@ func (t tooling) verifyPublished(ctx context.Context, expected subject, bundle [
 	if err := t.verifyVersion(ctx); err != nil {
 		return err
 	}
-	if err := t.verifyManifest(ctx, expected.image, expected.digest, "Zot", true); err != nil {
+	if err := t.verifyZotManifest(ctx, expected.image, expected.digest); err != nil {
 		return err
 	}
 	if err := os.WriteFile(t.path("signature.json"), bundle, 0600); err != nil {
@@ -247,14 +259,13 @@ func (t tooling) verifyVersion(ctx context.Context) error {
 	return nil
 }
 
-func (t tooling) verifyManifest(ctx context.Context, image, digest, label string, zot bool) error {
-	ca := sourceCA
-	options := []string{"inspect", "--raw", "--tls-verify=true"}
-	if zot {
-		ca = zotCA
-		options = append(options, "--authfile", t.path("docker/config.json"))
-	}
-	options = append(options, "--cert-dir", filepath.Dir(ca), "docker://"+image)
+func (t tooling) verifyZotManifest(ctx context.Context, image, digest string) error {
+	return t.inspectManifest(ctx, digest, "Zot", "--tls-verify=true", "--authfile", t.path("docker/config.json"),
+		"--cert-dir", filepath.Dir(zotCA), "docker://"+image)
+}
+
+func (t tooling) inspectManifest(ctx context.Context, digest, label string, args ...string) error {
+	options := append([]string{"inspect", "--raw"}, args...)
 	raw, err := t.command(ctx, "read the "+label+" image manifest", t.skopeo, maxManifest, options...)
 	if err != nil {
 		return err

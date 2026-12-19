@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import sys
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import ANY, Mock, call, patch
@@ -697,10 +698,58 @@ class PublicGatewayTest(unittest.TestCase):
                     acceptance.verify_public_gateway(self.runner)
 
 
+class CarrierReceiptTest(unittest.TestCase):
+    def setUp(self):
+        scratch = TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.package = Path(scratch.name)
+        digest = "sha256:" + "b" * 64
+        self.image = "zot.prt-zot.svc.cluster.local:5000/iori/system/iori-launch-init@" + digest
+        raw = json.dumps({"components": {"iori-launch-init": {"path": "oci/iori-launch-init", "digest": digest}}}).encode()
+        (self.package / "release.json").write_bytes(raw)
+        (self.package / "SHA256SUMS").write_text(hashlib.sha256(raw).hexdigest() + "  release.json\n")
+        self.objects = {}
+        for name, data in [
+            ("iori-launch-publisher-config", {"install.json": '{"version":1,"action":"install-binary"}',
+             "publish.json": json.dumps({"version": 1, "action": "publish", "carrierDigest": digest, "apiServiceIp": "10.96.0.1"})}),
+            ("iori-launch-publisher", {"carrier-image": self.image, "publisher-public.pem": "fixture",
+             "publisher-key.sha256": hashlib.sha256(b"fixture").hexdigest(), "signature-bundle.json": "signed"}),
+        ]:
+            self.objects[name] = {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {
+                "namespace": "prt-zot", "name": name, "uid": "9fe530fd-8198-4f8c-93cf-27b8ca685de4",
+                "labels": {"app.kubernetes.io/managed-by": "Helm"},
+                "annotations": {"meta.helm.sh/release-name": "zot", "meta.helm.sh/release-namespace": "prt-zot"}},
+                "immutable": True, "data": data}
+
+    def read(self, *args):
+        self.assertEqual(args[:-1], ("-n", "prt-zot", "get", "configmap"))
+        return self.objects[args[-1]]
+
+    def test_publication_requires_the_local_input_and_exact_receipt(self):
+        self.assertEqual(acceptance.verify_carrier_publication(self.read, self.package), self.image)
+        for name, change in [
+            ("iori-launch-publisher-config", lambda v: v["data"].update({"source-ca.crt": "unexpected"})),
+            ("iori-launch-publisher-config", lambda v: v["data"].update({"publish.json": '{"source":"remote"}'})),
+            ("iori-launch-publisher-config", lambda v: v["metadata"]["annotations"].update({"meta.helm.sh/release-name": "other"})),
+            ("iori-launch-publisher", lambda v: v.update(immutable=False)),
+            ("iori-launch-publisher", lambda v: v["data"].update({"publisher-key.sha256": "0" * 64})),
+            ("iori-launch-publisher", lambda v: v["data"].update({"carrier-image": self.image[:-1] + "0"})),
+            ("iori-launch-publisher", lambda v: v["data"].update({"signature-bundle.json": ""})),
+        ]:
+            with self.subTest(name=name), patch.dict(self.objects, {name: deepcopy(self.objects[name])}):
+                change(self.objects[name])
+                with self.assertRaises(acceptance.AcceptanceFailure):
+                    acceptance.verify_carrier_publication(self.read, self.package)
+        (self.package / "release.json").write_bytes(b"{}")
+        with self.assertRaisesRegex(acceptance.AcceptanceFailure, "checksum"):
+            acceptance.verify_carrier_publication(self.read, self.package)
+
+
 class WorkerSpecTest(unittest.TestCase):
     def test_delivery_reads_only_the_ready_replica_of_the_bound_revision(self):
         check = acceptance.Acceptance()
         check.kubectl = ("kubectl",)
+        check.carrier = "zot.prt-zot.svc.cluster.local:5000/iori/system/iori-launch-init@sha256:" + "b" * 64
 
         def pod(name, revision="2", generation="1", env="env", phase="Running", ready="True"):
             return {
@@ -714,11 +763,16 @@ class WorkerSpecTest(unittest.TestCase):
                 "spec": {"serviceAccountName": "app", "automountServiceAccountToken": False,
                          "volumes": [{"name": "iori-delivery-input",
                                      "projected": {"sources": [{"serviceAccountToken": {}}]}}],
-                         "initContainers": [{"name": "iori-delivery", "volumeMounts": [{"name": "iori-delivery-input"}]}],
+                         "initContainers": [
+                             {"name": "iori-launch-init", "image": check.carrier, "command": ["/iori-launch"], "args": ["--install"]},
+                             {"name": "iori-delivery", "image": check.carrier, "command": ["/iori-launch"],
+                              "args": ["--prepare-values", "/run/iori/delivery/delivery.json", "sha256:" + "a" * 64],
+                              "volumeMounts": [{"name": "iori-delivery-input"}]}],
                          "containers": [{"name": "app", "image": "image"}]},
                 "status": {"phase": phase, "conditions": [{"type": "Ready", "status": ready}],
-                           "initContainerStatuses": [{"name": "iori-delivery",
-                                                       "state": {"terminated": {"exitCode": 0}}}]},
+                           "initContainerStatuses": [{"name": c, "imageID": check.carrier,
+                                                       "state": {"terminated": {"exitCode": 0}}}
+                                                      for c in ("iori-launch-init", "iori-delivery")]},
             }
 
         items = [pod("old", revision="1"), pod("superseded", generation="2"), pod("elsewhere", env="other"),
@@ -743,6 +797,10 @@ class WorkerSpecTest(unittest.TestCase):
                 lambda p: p["spec"]["containers"][0].update(volumeMounts=[{"name": "iori-delivery-input"}]),
                 lambda p: p["status"]["conditions"][0].update(status="False"),
                 lambda p: p["status"]["initContainerStatuses"][0]["state"]["terminated"].update(exitCode=1),
+                lambda p: p["status"]["initContainerStatuses"][1].update(imageID="other"),
+                lambda p: p["status"]["initContainerStatuses"].pop(0),
+                lambda p: p["spec"]["initContainers"][0].update(image="other"),
+                lambda p: p["spec"]["initContainers"][1]["args"].pop(),
             ):
                 items[-1] = pod("second")
                 change(items[-1])
@@ -2950,6 +3008,7 @@ class AcceptanceInputTest(unittest.TestCase):
         with (
             redirect_stdout(io.StringIO()),
             patch.object(acceptance, "output", checks.output),
+            patch.object(acceptance, "verify_carrier_publication", checks.carrier),
             patch.object(acceptance, "verify_installed_certificates", checks.certificates),
             patch.object(acceptance, "verify_public_gateway", checks.public_gateway),
             patch.object(acceptance, "verify_admission_transport", checks.admission),
@@ -2964,6 +3023,7 @@ class AcceptanceInputTest(unittest.TestCase):
             call.output("helm", "--kube-context", "kind-isolated", "list", "-A", "-o", "json"),
             *(call.output(*kubectl, "-n", ns, "get", "job.batch", name, "-o", "json")
               for ns, name, *_ in acceptance.INSTALL_JOBS),
+            call.carrier(runner.read_kube, Path("/fixture")),
             call.output(*kubectl, "get", "certificates.cert-manager.io,issuers.cert-manager.io", "-A", "-o", "json"),
             call.certificates([]),
             call.public_gateway(runner),
@@ -3044,6 +3104,7 @@ class AcceptanceInputTest(unittest.TestCase):
                     for ns, names in acceptance.RELEASES.items() for name in names]
         with (redirect_stdout(io.StringIO()),
               patch.object(acceptance, "output", side_effect=[b"kind-isolated\n", json.dumps(releases).encode()]),
+              patch.object(acceptance, "verify_carrier_publication"),
               patch.object(acceptance, "verify_public_gateway"),
               patch.object(acceptance, "verify_admission_transport") as admission,
               patch.object(acceptance, "admission_readiness") as readiness,

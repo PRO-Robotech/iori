@@ -1328,6 +1328,47 @@ def public_gateway_object(obj, version, kind, namespace, name, release=None):
     return meta
 
 
+def verify_carrier_publication(read, package):
+    """Bind the pre-verified package to the immutable Zot input and publication receipt."""
+    raw = (package / "release.json").read_bytes()
+    sums = (package / "SHA256SUMS").read_text(encoding="utf-8").splitlines()
+    require([line for line in sums if line.endswith("  release.json")] ==
+            [hashlib.sha256(raw).hexdigest() + "  release.json"], "unexpected release.json checksum")
+    component = json.loads(raw, object_pairs_hook=unique_json_object)["components"]["iori-launch-init"]
+    digest = component.get("digest")
+    require(component.get("path") == "oci/iori-launch-init" and isinstance(digest, str)
+            and re.fullmatch(r"sha256:[0-9a-f]{64}", digest), "invalid packaged carrier manifest reference")
+    image = "zot.prt-zot.svc.cluster.local:5000/iori/system/iori-launch-init@" + digest
+
+    def record(name):
+        obj = read("-n", "prt-zot", "get", "configmap", name)
+        meta = obj.get("metadata", {})
+        annotations = meta.get("annotations", {})
+        require(obj.get("apiVersion") == "v1" and obj.get("kind") == "ConfigMap" and obj.get("immutable") is True
+                and not obj.get("binaryData") and meta.get("name") == name and meta.get("namespace") == "prt-zot"
+                and managed_https_uid(meta.get("uid")) and not meta.get("deletionTimestamp") and not meta.get("ownerReferences")
+                and meta.get("labels", {}).get("app.kubernetes.io/managed-by") == "Helm"
+                and annotations.get("meta.helm.sh/release-name") == "zot"
+                and annotations.get("meta.helm.sh/release-namespace") == "prt-zot",
+                "unexpected Zot publication record owner or immutability")
+        return obj.get("data", {})
+
+    configuration = record("iori-launch-publisher-config")
+    require(set(configuration) == {"install.json", "publish.json"}
+            and json.loads(configuration["install.json"], object_pairs_hook=unique_json_object)
+            == {"version": 1, "action": "install-binary"}
+            and json.loads(configuration["publish.json"], object_pairs_hook=unique_json_object)
+            == {"version": 1, "action": "publish", "carrierDigest": digest, "apiServiceIp": "10.96.0.1"},
+            "Zot publisher input differs from the packaged local carrier")
+    receipt = record("iori-launch-publisher")
+    key = receipt.get("publisher-public.pem", "")
+    require(set(receipt) == {"carrier-image", "publisher-public.pem", "publisher-key.sha256", "signature-bundle.json"}
+            and receipt["carrier-image"] == image and key and receipt["signature-bundle.json"]
+            and receipt["publisher-key.sha256"] == hashlib.sha256(key.encode()).hexdigest(),
+            "Zot carrier publication differs from the packaged manifest or signer")
+    return image
+
+
 def verify_public_gateway_mounts(container, expected):
     mounts = container.get("volumeMounts", [])
     require(len(mounts) == len(expected)
@@ -2221,7 +2262,7 @@ class Acceptance:
         self.phase("verify the isolated Kind context")
         current = output("kubectl", "config", "current-context").rstrip(b"\r\n")
         require(current == context.encode(), "requested context differs from kubectl current-context")
-        self.phase("verify the ten installed Helm releases, one per platform namespace")
+        self.phase(f"verify {len(RELEASES)} installed Helm releases, one per platform namespace")
         releases = json.loads(output("helm", "--kube-context", context, "list", "-A", "-o", "json"))
         expected = {(namespace, name, "deployed") for namespace, names in RELEASES.items() for name in names}
         actual = {(release["namespace"], release["name"], release["status"]) for release in releases}
@@ -2229,6 +2270,8 @@ class Acceptance:
         require(all(str(release.get("revision")) == "1" for release in releases), "expected first Helm revisions")
         self.phase(f"verify {len(INSTALL_JOBS)} completed installation Jobs and their Helm owners")
         self.verify_install_jobs()
+        self.phase("match the packaged carrier to the Zot publisher input and sealed receipt")
+        self.carrier = verify_carrier_publication(self.read_kube, client.parent.parent)
         self.verify_certificate_inventory(managed_https_routes)
         self.phase("verify the public gateway replicas, sealed OAuth receipts and accepted TLS routes")
         verify_public_gateway(self)
@@ -3184,16 +3227,23 @@ class Acceptance:
                     or not any(c.get("type") == "Ready" and c.get("status") == "True"
                                for c in status.get("conditions", []))):
                 continue
-            init = status.get("initContainerStatuses", [])
-            if not any(c["name"] == "iori-delivery" and c["state"].get("terminated", {}).get("exitCode") == 0
-                       for c in init):
-                continue
             require(annotations.get("iori.pro-robotech.io/vault-delivery") == "kaname-jwt"
                     and spec.get("automountServiceAccountToken") is False
                     and not any("secret" in v for v in spec.get("volumes", [])), "unexpected delivery route")
             digest = annotations.get("iori.pro-robotech.io/delivery-material-digest", "")
             config = annotations.get("iori.pro-robotech.io/delivery-config-map")
             require(config and re.fullmatch(r"sha256:[0-9a-f]{64}", digest), "missing delivery material identity")
+            expected = [("iori-launch-init", ["--install"]),
+                        ("iori-delivery", ["--prepare-values", "/run/iori/delivery/delivery.json", digest])]
+            init = spec.get("initContainers", [])
+            completed = status.get("initContainerStatuses", [])
+            require(len(init) == len(completed) == len(expected)
+                    and all(c.get("name") == name and c.get("image") == self.carrier
+                            and c.get("command") == ["/iori-launch"] and c.get("args") == args
+                            for c, (name, args) in zip(init, expected))
+                    and {c.get("name") for c in completed} == {name for name, _ in expected}
+                    and all(c.get("imageID") == self.carrier and c.get("state", {}).get("terminated", {}).get("exitCode") == 0
+                            for c in completed), "delivery init containers did not run the packaged carrier successfully")
             materials.add((config, digest))
             inputs = {v["name"] for v in spec.get("volumes", [])
                       if any("serviceAccountToken" in src for src in v.get("projected", {}).get("sources", []))}

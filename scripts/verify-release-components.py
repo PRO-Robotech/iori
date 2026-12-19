@@ -452,7 +452,8 @@ def verify_site_assets(root, assets, checksums, version):
     if version >= 58:
         verify_kind_test_charts(root, checksums)
     if version >= 59:
-        for path, expected_digest in HELM_INVENTORY["V59_BUILD_REGISTRY_SHA256"].items():
+        pins = "V60_BUILD_REGISTRY_SHA256" if version >= 60 else "V59_BUILD_REGISTRY_SHA256"
+        for path, expected_digest in HELM_INVENTORY[pins].items():
             require(checksums.get(path) == expected_digest, f"unexpected Kind build registry input digest: {path}")
     for name, entry in assets.items():
         require(isinstance(entry, dict) and set(entry) == {"path", "sha256"},

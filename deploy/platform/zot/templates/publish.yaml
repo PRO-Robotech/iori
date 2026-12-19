@@ -11,30 +11,8 @@
     {{- fail "launch-publisher adapter and tooling images must be pinned by digest" -}}
   {{- end -}}
 {{- end -}}
-{{- $source := required "launch-publisher.source.image is required" .Values.source.image -}}
-{{- if not (regexMatch `^[a-z0-9.-]+:[1-9][0-9]{0,4}/iori/iori-launch-init@sha256:[a-f0-9]{64}$` $source) -}}
-  {{- fail "launch-publisher requires the exact digest-pinned carrier in a trusted bootstrap OCI registry" -}}
-{{- end -}}
-{{- $authority := first (splitList "/" $source) -}}
-{{- $host := first (splitList ":" $authority) -}}
-{{- $sourcePort := last (splitList ":" $authority) | int -}}
-{{- if or (eq $authority "zot.prt-zot.svc.cluster.local:5000") (gt $sourcePort 65535) -}}
-  {{- fail "launch-publisher requires a separate bootstrap registry and a valid TLS port" -}}
-{{- end -}}
-{{- $sourceIP := required "launch-publisher.source.ip requires the bootstrap registry's egress IP" .Values.source.ip -}}
+{{- $digest := include "iori.zot.carrierDigest" . -}}
 {{- $ipv4 := `^((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])$` -}}
-{{- $sourceIsIP := regexMatch $ipv4 $host -}}
-{{- if and (regexMatch `^[0-9.]+$` $host) (not $sourceIsIP) -}}
-  {{- fail "launch-publisher requires a valid IPv4 address in the bootstrap registry reference" -}}
-{{- end -}}
-{{- if and $sourceIsIP (ne $host $sourceIP) -}}
-  {{- fail "launch-publisher.source.ip must match the literal registry IP in source.image" -}}
-{{- end -}}
-{{- $sourceCA := required "launch-publisher.source.caPEM is required" .Values.source.caPEM -}}
-{{- $certificatePEM := `-----BEGIN CERTIFICATE-----\r?\n([A-Za-z0-9+/=]+\r?\n)+-----END CERTIFICATE-----` -}}
-{{- if not (regexMatch (printf `^(%s[ \t\r\n]*)+$` $certificatePEM) (trim $sourceCA)) -}}
-  {{- fail "launch-publisher.source.caPEM must contain the bootstrap registry's public PEM CA" -}}
-{{- end -}}
 {{- $pki := include "iori.platform.pki" . | mustFromJson -}}
 {{- range $key := list "root.crt" "image-signing.ca.crt" -}}
   {{- if not (hasKey $pki $key) -}}
@@ -76,7 +54,7 @@
 {{- if ne (len $apiBackends) 1 -}}
   {{- fail "launch-publisher requires exactly one Ready Kubernetes Service backend" -}}
 {{- end -}}
-{{- $targets := list (dict "ip" $sourceIP "port" $sourcePort) (dict "ip" $apiIP "port" 443)
+{{- $targets := list (dict "ip" $apiIP "port" 443)
                       (dict "ip" (first (keys $apiBackends)) "port" $apiPort) -}}
 {{- $egress := list -}}
 {{- range $target := $targets -}}
@@ -108,8 +86,7 @@ metadata:
 immutable: true
 data:
   install.json: {{ dict "version" 1 "action" "install-binary" | mustToJson | quote }}
-  publish.json: {{ dict "version" 1 "action" "publish" "source" $source "apiServiceIp" $apiIP | mustToJson | quote }}
-  source-ca.crt: {{ $sourceCA | quote }}
+  publish.json: {{ dict "version" 1 "action" "publish" "carrierDigest" $digest "apiServiceIp" $apiIP | mustToJson | quote }}
 ---
 apiVersion: v1
 kind: ServiceAccount
@@ -180,10 +157,6 @@ spec:
       automountServiceAccountToken: false
       enableServiceLinks: false
       restartPolicy: Never
-      {{- if not $sourceIsIP }}
-      hostAliases:
-        - {ip: {{ $sourceIP | quote }}, hostnames: [{{ $host | quote }}]}
-      {{- end }}
       nodeSelector: {kubernetes.io/os: linux, kubernetes.io/arch: amd64}
       securityContext:
         runAsNonRoot: true
@@ -219,7 +192,7 @@ spec:
             limits: {cpu: 500m, memory: 384Mi}
           volumeMounts:
             - {name: config, mountPath: /inputs/config, readOnly: true}
-            - {name: source-ca, mountPath: /inputs/source, readOnly: true}
+            - {name: carrier, mountPath: /inputs/carrier, readOnly: true, recursiveReadOnly: Enabled}
             - {name: zot-ca, mountPath: /inputs/zot, readOnly: true}
             - {name: signer, mountPath: /inputs/signer, readOnly: true}
             - {name: signer-trust, mountPath: /inputs/signer-trust, readOnly: true}
@@ -232,10 +205,10 @@ spec:
             name: {{ $name }}-config
             defaultMode: 0440
             items: [{key: install.json, path: install.json}, {key: publish.json, path: publish.json}]
-        - name: source-ca
-          configMap:
-            name: {{ $name }}-config
-            items: [{key: source-ca.crt, path: ca.crt}]
+        - name: carrier
+          hostPath:
+            type: Directory
+            path: /opt/iori/oci/iori-launch-init
         - name: zot-ca
           configMap:
             name: trust-zot-server

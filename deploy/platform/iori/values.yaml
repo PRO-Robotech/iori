@@ -173,6 +173,7 @@ kindApplication:
   enabled: true
   sourceRevision: ''
   kanameImage: ''
+  carrierDigest: ''
   images: {}
   unifiedInstallation: true
   nodeName: iori-rollout-control-plane

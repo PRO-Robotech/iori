@@ -264,7 +264,7 @@ def main():
     for path, expected in HELM_INVENTORY["KIND_HOOK_CHARTS"].items():
         if site[path]["sha256"] != expected:
             raise ValueError(f"unexpected Kind chart digest: {path}")
-    for path, expected in HELM_INVENTORY["V59_BUILD_REGISTRY_SHA256"].items():
+    for path, expected in HELM_INVENTORY["V60_BUILD_REGISTRY_SHA256"].items():
         if site[path]["sha256"] != expected:
             raise ValueError(f"unexpected Kind build registry input digest: {path}")
     HELM_INVENTORY["verify_kaname_runtime_patch"](

@@ -1,0 +1,50 @@
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+networking:
+  apiServerAddress: 127.0.0.1
+  podSubnet: 10.244.0.0/16
+  serviceSubnet: 10.96.0.0/16
+containerdConfigPatches:
+  - |-
+    [plugins."io.containerd.cri.v1.images".registry]
+      config_path = "/etc/kubernetes/iori-registry/registries:/etc/containerd/certs.d"
+nodes:
+  - role: control-plane
+    image: kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
+    extraMounts:
+      # Public trust for the staging registry sits beside the unpacked release.
+      - hostPath: ../../../../certs.d
+        containerPath: /etc/containerd/certs.d
+        readOnly: true
+      # The node uses Zot both as registry and as HTTPS bearer-token realm.
+      - hostPath: ./node/hosts
+        containerPath: /etc/hosts
+        readOnly: true
+      - hostPath: ./node
+        containerPath: /etc/kubernetes/iori-registry
+        readOnly: true
+      - hostPath: ../../../bin
+        containerPath: /opt/iori/bin
+        readOnly: true
+    kubeadmConfigPatches:
+      - |-
+        apiVersion: kubeadm.k8s.io/v1beta4
+        kind: InitConfiguration
+        # Load pinned control-plane and kubeadm addon images from the build registry.
+        patches:
+          directory: /etc/kubernetes/iori-registry/bootstrap
+        # The first RBAC request races the cold pull of the static API Pod.
+        timeouts:
+          kubernetesAPICall: 4m0s
+        nodeRegistration:
+          kubeletExtraArgs:
+            - name: image-credential-provider-bin-dir
+              value: /opt/iori/bin
+            - name: image-credential-provider-config
+              value: /etc/kubernetes/iori-registry/credentials.json
+      - |-
+        apiVersion: kubelet.config.k8s.io/v1beta1
+        kind: KubeletConfiguration
+        imagePullCredentialsVerificationPolicy: AlwaysVerify
+        serializeImagePulls: false
+        maxParallelImagePulls: 3

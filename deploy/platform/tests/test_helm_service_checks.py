@@ -4,9 +4,9 @@
 
 """Render the installed-chart packages and check the Helm hook selection offline."""
 
-from base64 import b64encode
 from copy import deepcopy
 from io import BytesIO
+import json
 import os
 from pathlib import Path
 import shutil
@@ -30,10 +30,6 @@ sys.path.insert(0, str(REPO / "scripts"))
 import proxy as fixture  # noqa: E402
 import trust_manager_fixture  # noqa: E402
 import release_namespace_charts as charts  # noqa: E402
-
-
-def pem(label):
-    return f"-----BEGIN CERTIFICATE-----\n{b64encode(label.encode()).decode()}\n-----END CERTIFICATE-----\n"
 
 
 class StandaloneAcceptanceTest(unittest.TestCase):
@@ -106,14 +102,10 @@ class ServiceHooksTest(unittest.TestCase):
 
         cls.rendered = {}
         cls.digest = "sha256:" + "b" * 64
-        source_ca = Path(cls.work.name) / "source-ca.crt"
-        source_ca.write_text(pem("source"))
         overrides = {
             "openbao": ["--set-string", f"openbao.ioriAdapterImage={fixture.IMAGE}",
                         "--set-string", f"runtime.image={fixture.IMAGE}", "--set-string", f"runtime.controllerImage={fixture.IMAGE}"],
-            "zot": ["--set-string", f"source.image=source.test:5443/iori/iori-launch-init@{cls.digest}",
-                    "--set-string", "source.ip=172.18.0.10", "--set-file", f"source.caPEM={source_ca}",
-                    "--set-string", f"toolingImage={fixture.IMAGE}"],
+            "zot": ["--set-string", f"carrierDigest={cls.digest}", "--set-string", f"toolingImage={fixture.IMAGE}"],
         }
         for item in charts.installations(REPO):
             if item.release not in CHECKS:
@@ -125,14 +117,72 @@ class ServiceHooksTest(unittest.TestCase):
                         raise AssertionError(f"the packaged {vendor} dependency changed")
             chart = Path(cls.work.name) / item.archive
             chart.write_bytes(data)
-            result = subprocess.run(["helm", "template", item.release, str(chart), "--namespace", item.namespace,
-                                     "--dry-run=server", "--disable-openapi-validation", "--kubeconfig", str(cls.kubeconfig),
-                                     "--set-string", f"adapterImage={fixture.IMAGE}", *overrides[item.release]],
+            command = ["helm", "template", item.release, str(chart), "--namespace", item.namespace,
+                       "--dry-run=server", "--disable-openapi-validation", "--kubeconfig", str(cls.kubeconfig),
+                       "--set-string", f"adapterImage={fixture.IMAGE}", *overrides[item.release]]
+            if item.release == "zot":
+                cls.zot_command = command
+            result = subprocess.run(command,
                                     env={**os.environ, "KUBECONFIG": "/dev/null", "KACHO_REMOTE_KUBECONFIG": "/dev/null"},
                                     text=True, capture_output=True, timeout=30, check=False)
             if result.returncode:
                 raise RuntimeError(result.stderr)
             cls.rendered[item.release] = [resource for resource in yaml.safe_load_all(result.stdout) if resource]
+
+    def test_only_the_launch_publisher_can_read_the_packaged_oci_layout(self):
+        site = REPO / charts.VENDOR.parent
+        node, = yaml.safe_load((site / "kind-openbao.yaml").read_text())["nodes"]
+        path = "/opt/iori/oci/iori-launch-init"
+        mount, = [m for m in node["extraMounts"] if m["containerPath"] == path]
+        self.assertEqual(mount, {"hostPath": "../../../oci/iori-launch-init", "containerPath": path, "readOnly": True})
+        self.assertEqual((site / mount["hostPath"]).resolve(), REPO / "oci/iori-launch-init")
+        docs = {(r["kind"], r["metadata"]["name"]): r for r in self.rendered["zot"]}
+        name = "iori-launch-publisher"
+        config = docs["ConfigMap", name + "-config"]
+        self.assertTrue(config["immutable"])
+        self.assertEqual(set(config["data"]), {"install.json", "publish.json"})
+        self.assertEqual(json.loads(config["data"]["publish.json"]), {
+            "version": 1, "action": "publish", "carrierDigest": self.digest, "apiServiceIp": "10.96.0.1"})
+        job = docs["Job", name]["spec"]["template"]["spec"]
+        self.assertNotIn("hostAliases", job)
+        self.assertEqual(job["serviceAccountName"], name)
+        self.assertIs(job["automountServiceAccountToken"], False)
+        self.assertEqual([v for v in job["volumes"] if "hostPath" in v],
+                         [{"name": "carrier", "hostPath": {"path": path, "type": "Directory"}}])
+        readers = [(c["name"], m) for c in job["initContainers"] + job["containers"]
+                   for m in c["volumeMounts"] if m["name"] == "carrier"]
+        self.assertEqual(readers, [("publisher", {"name": "carrier", "mountPath": "/inputs/carrier",
+                                                 "readOnly": True, "recursiveReadOnly": "Enabled"})])
+        self.assertEqual([key for key, r in docs.items() if path in json.dumps(r)], [("Job", name)])
+        rules = docs["NetworkPolicy", name]["spec"]
+        self.assertEqual(rules["ingress"], [])
+        self.assertEqual(len(rules["egress"]), 4)
+        self.assertCountEqual(rules["egress"], [
+            {"to": [{"ipBlock": {"cidr": "10.96.0.1/32"}}], "ports": [{"protocol": "TCP", "port": 443}]},
+            {"to": [{"ipBlock": {"cidr": "172.18.0.2/32"}}], "ports": [{"protocol": "TCP", "port": 6443}]},
+            {"to": [{"podSelector": {"matchLabels": {"app.kubernetes.io/name": "zot",
+                                                    "app.kubernetes.io/instance": "zot"}}}],
+             "ports": [{"protocol": "TCP", "port": 5000}]},
+            {"to": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "kube-system"}},
+                     "podSelector": {"matchLabels": {"k8s-app": "kube-dns"}}}],
+             "ports": [{"protocol": "UDP", "port": 53}, {"protocol": "TCP", "port": 53}]},
+        ])
+
+    def test_zot_rejects_malformed_pins_and_network_fallback(self):
+        for value, reason in [
+            ("carrierDigest=", "carrierDigest must be"),
+            ("carrierDigest=sha256:" + "A" * 64, "carrierDigest must be"),
+            ("carrierDigest=sha256:" + "b" * 63, "carrierDigest must be"),
+            ("carrierDigest=registry.example/iori/iori-launch-init@" + self.digest, "carrierDigest must be"),
+            ("source.ip=172.18.0.10", "accepts only the OCI layout"),
+            ("carrierImage=external.example:5443/demo@" + self.digest, "accepts only the OCI layout"),
+        ]:
+            with self.subTest(value=value):
+                result = subprocess.run([*self.zot_command, "--set-string", value],
+                                        env={**os.environ, "KUBECONFIG": "/dev/null", "KACHO_REMOTE_KUBECONFIG": "/dev/null"},
+                                        text=True, capture_output=True, timeout=30, check=False)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(reason, result.stderr)
 
     def test_pins_test_hooks_and_limits_inputs_and_network(self):
         expected_args = {"iori-openbao-https-health": ["openbao"], "iori-zot-anonymous-authentication": ["zot-anonymous"],

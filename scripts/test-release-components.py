@@ -217,6 +217,11 @@ class HelmAssetInventoryTest(unittest.TestCase):
                 f'helm install --create-namespace --wait --timeout {item["timeout"]} {item["release"]} '
                 f'../../{archive.removeprefix("deploy/")} -n {item["namespace"]}'))
         self.assertEqual(len(HELM_INVENTORY["V60_PLATFORM_CHARTS"]), 11)
+        self.assertIn('carrierDigest="$IORI_CARRIER_DIGEST"', commands[4])
+        self.assertNotIn("source.", commands[4])
+        self.assertIn('kindApplication.carrierDigest="$IORI_CARRIER_DIGEST"', commands[-1])
+        self.assertNotIn("kindApplication.images.carrier", commands[-1])
+        self.assertIn('source.registry="$IORI_BOOTSTRAP_REGISTRY"', commands[-2])
         for replacement in (commands[1], commands[0] + " --set debug=true", "", commands[0] + "\n" + commands[0]):
             with self.subTest(replacement=replacement), self.assertRaises(ValueError):
                 HELM_INVENTORY["kind_runbook"](instructions.replace(commands[0], replacement, 1),
@@ -506,6 +511,8 @@ class ReleaseComponentsTest(unittest.TestCase):
             REVISION, self.metadata["components"], 59,
         )
         self.replace_site_asset(HELM_INVENTORY["KIND_RUNBOOK"], previous.encode("utf-8"))
+        self.replace_site_asset("deploy/kind-mvp/prerequisites/kind-openbao.yaml",
+                                (SCRIPTS / "testdata/kind-v59-openbao.yaml").read_bytes())
         self.metadata["version"] = 59
         self.update_bundle()
 
@@ -2100,7 +2107,12 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertNotIn("--post-renderer", book)
         for variable, image in HELM_INVENTORY["KIND_IMAGES"].items():
             digest = self.metadata["components"][image]["digest"]
-            self.assertEqual(book.count(f"| `{variable}` | `iori/{image}@{digest}` |"), 1)
+            if image == "iori-launch-init":
+                self.assertEqual(book.count(f"| `IORI_CARRIER_DIGEST` | `{digest}` |"), 1)
+                self.assertNotIn("IORI_CARRIER_IMAGE", book)
+                self.assertEqual(book.count('carrierDigest="$IORI_CARRIER_DIGEST"'), 2)
+            else:
+                self.assertEqual(book.count(f"| `{variable}` | `iori/{image}@{digest}` |"), 1)
         self.assert_installation_links(path, self.bundle / "deploy/iori/README.md",
                                        *sorted((providers / "helm").glob("*/README.md")),
                                        providers / "kaname/README.md")
@@ -2110,6 +2122,7 @@ class ReleaseComponentsTest(unittest.TestCase):
             *((path, "unexpected namespace chart digest") for path in HELM_INVENTORY["V60_PLATFORM_CHARTS"]),
             ("deploy/platform/installations.json", "unexpected namespace installation plan"),
             ("deploy/platform/kyverno/registry-helper.yaml", "unexpected Kyverno registry helper values"),
+            ("deploy/kind-mvp/prerequisites/kind-openbao.yaml", "unexpected Kind build registry input digest"),
         ]:
             with self.subTest(path=name):
                 original = (self.bundle / name).read_bytes()
@@ -2137,6 +2150,8 @@ class ReleaseComponentsTest(unittest.TestCase):
             (b" --no-hooks ", b" "),
             (b" --server-side=false ", b" "),
             (b" -f ../../platform/kyverno/registry-helper.yaml ", b" "),
+            (b' --set-string carrierDigest="$IORI_CARRIER_DIGEST"', b' --set-string source.image="$IORI_CARRIER_IMAGE"'),
+            (b' kindApplication.carrierDigest="$IORI_CARRIER_DIGEST"', b' kindApplication.carrierDigest="unrelated"'),
         ):
             with self.subTest(old=old):
                 changed = book.replace(old, replacement, 1)

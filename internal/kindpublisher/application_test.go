@@ -54,8 +54,9 @@ func TestApplicationImageRequiresCanonicalScopeAndPinnedImport(t *testing.T) {
 		}},
 		{"source includes scheme", func(c *ApplicationConfig) { c.Source = "https://" + c.Source }},
 		{"carrier source", func(c *ApplicationConfig) {
-			c.Source = strings.Replace(c.Source, fixtureRepository, sourceRepository, 1)
+			c.Source = strings.Replace(c.Source, fixtureRepository, "iori/iori-launch-init", 1)
 		}},
+		{"local carrier reference", func(c *ApplicationConfig) { c.Source = carrierReference }},
 		{"nested import", func(c *ApplicationConfig) {
 			c.Source = strings.Replace(c.Source, fixtureRepository, fixtureRepository+"/sub", 1)
 		}},
@@ -263,11 +264,20 @@ esac
 			}
 			steps := strings.Split(strings.TrimSpace(string(trace)), "\n")
 			if len(steps) != 8 || !strings.Contains(steps[1], "--src-no-creds --remove-signatures --preserve-digests") ||
+				!strings.Contains(steps[1], "--src-tls-verify=true --src-cert-dir /inputs/source") ||
 				!strings.HasSuffix(steps[1], "docker://"+expected.source+" docker://"+expected.image) ||
 				!strings.HasPrefix(steps[3], "import-key-pair ") || !strings.Contains(steps[4], applicationAnnotation+"="+expected.image) ||
 				!strings.HasPrefix(steps[5], "verify ") || !strings.HasPrefix(steps[6], "verify-blob-attestation ") ||
 				!strings.HasPrefix(steps[7], "inspect --raw ") || !strings.HasSuffix(steps[7], "docker://"+expected.image) {
 				t.Fatal("publication did not copy, sign and read back the exact expected reference")
+			}
+			policy, err := os.ReadFile(tools.path("copy-policy.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantPolicy := fmt.Sprintf(`{"default":[{"type":"reject"}],"transports":{"docker":{%q:[{"type":"insecureAcceptAnything"}]}}}`, expected.source)
+			if string(policy) != wantPolicy {
+				t.Fatalf("unexpected application copy policy: %s", policy)
 			}
 		})
 	}

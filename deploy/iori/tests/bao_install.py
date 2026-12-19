@@ -57,7 +57,8 @@ IMAGES = {
 }
 
 
-CARRIER = "zot.prt-zot.svc.cluster.local:5000/iori/system/iori-launch-init@" + IMAGES["carrier"].split("@")[1]
+CARRIER_DIGEST = IMAGES["carrier"].split("@")[1]
+CARRIER = f"zot.prt-zot.svc.cluster.local:5000/iori/system/iori-launch-init@{CARRIER_DIGEST}"
 SIGNER = "-----BEGIN PUBLIC KEY-----\nZml4dHVyZQ==\n-----END PUBLIC KEY-----\n"
 APPLICATION_SIGNER = "-----BEGIN PUBLIC KEY-----\nYXBw\n-----END PUBLIC KEY-----\n"
 

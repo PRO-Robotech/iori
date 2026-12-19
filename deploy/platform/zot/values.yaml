@@ -2,10 +2,7 @@ certificateProfile: full
 adapterImage: ''
 toolingImage: ''
 imagePullSecrets: []
-source:
-  image: ''
-  ip: ''
-  caPEM: ''
+carrierDigest: ''
 zot:
   fullnameOverride: zot
   replicaCount: 1

@@ -27,7 +27,6 @@ import (
 
 	"github.com/PRO-Robotech/iori/internal/adapterstage"
 	"github.com/PRO-Robotech/iori/internal/kindidentity"
-	"github.com/PRO-Robotech/iori/internal/spec"
 )
 
 const (
@@ -35,7 +34,9 @@ const (
 	publicationName  = "iori-launch-publisher"
 	destinationHost  = "zot.prt-zot.svc.cluster.local:5000"
 	destinationRepo  = destinationHost + "/iori/system/iori-launch-init"
-	sourceRepository = "iori/iori-launch-init"
+	carrierDir       = "/inputs/carrier"
+	carrierName      = "iori-launch-init"
+	carrierReference = "oci:" + carrierDir + ":" + carrierName
 	workMount        = "/work"
 	adapterPath      = workMount + "/iori-adapter"
 	privateKeyPath   = "/inputs/signer/tls.key"
@@ -53,15 +54,40 @@ const (
 	bundleMedia      = "application/vnd.dev.sigstore.bundle.v0.3+json"
 )
 
-var projectedJWT = regexp.MustCompile(`^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$`)
+var (
+	projectedJWT  = regexp.MustCompile(`^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$`)
+	carrierSHA256 = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
+)
 
-// Config contains the approved OCI source and live Kubernetes Service. The
-// destination is fixed by the installation's carrier and publisher profile.
+// Config фиксирует дайджест OCI-манифеста и IP-адрес Kubernetes Service.
 type Config struct {
-	Version      int    `json:"version"`
-	Action       string `json:"action"`
-	Source       string `json:"source,omitempty"`
-	APIServiceIP string `json:"apiServiceIp,omitempty"`
+	Version       int    `json:"version"`
+	Action        string `json:"action"`
+	CarrierDigest string `json:"carrierDigest,omitempty"`
+	APIServiceIP  string `json:"apiServiceIp,omitempty"`
+}
+
+func (cfg *Config) UnmarshalJSON(raw []byte) error {
+	type fields Config
+	var wire struct {
+		fields
+		Digest json.RawMessage `json:"carrierDigest"`
+	}
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&wire); err != nil {
+		return err
+	}
+	if wire.Digest != nil {
+		if wire.Action == "install-binary" {
+			return errors.New("launch publisher binary staging requires its own configuration")
+		}
+		if err := json.Unmarshal(wire.Digest, &wire.CarrierDigest); err != nil {
+			return err
+		}
+	}
+	*cfg = Config(wire.fields)
+	return nil
 }
 
 func Run(ctx context.Context, cfg Config) error {
@@ -70,7 +96,7 @@ func Run(ctx context.Context, cfg Config) error {
 	}
 	switch cfg.Action {
 	case "install-binary":
-		if cfg.Source != "" || cfg.APIServiceIP != "" {
+		if cfg.CarrierDigest != "" || cfg.APIServiceIP != "" {
 			return errors.New("launch publisher binary staging requires its own configuration")
 		}
 		return adapterstage.Install(workMount)
@@ -96,14 +122,13 @@ type subject struct {
 }
 
 func (cfg Config) subject() (subject, error) {
-	image, err := spec.ParseImage(cfg.Source)
 	ip, ipErr := netip.ParseAddr(cfg.APIServiceIP)
-	if err != nil || image.Repository != sourceRepository || image.Registry == destinationHost ||
+	if !carrierSHA256.MatchString(cfg.CarrierDigest) ||
 		ipErr != nil || ip.String() != cfg.APIServiceIP || ip.IsLoopback() || ip.IsUnspecified() || ip.IsMulticast() || ip.Zone() != "" {
 		return subject{}, errors.New("invalid digest-pinned carrier source or Kubernetes Service pin")
 	}
-	return subject{source: cfg.Source, digest: image.Digest, image: destinationRepo + "@" + image.Digest,
-		destinationTag: destinationRepo + ":carrier-" + strings.TrimPrefix(image.Digest, "sha256:")}, nil
+	return subject{digest: cfg.CarrierDigest, image: destinationRepo + "@" + cfg.CarrierDigest,
+		destinationTag: destinationRepo + ":carrier-" + strings.TrimPrefix(cfg.CarrierDigest, "sha256:")}, nil
 }
 
 func publish(ctx context.Context, destination *destination, expected subject) error {

@@ -12,13 +12,20 @@
                 (eq (get $a "meta.helm.sh/release-namespace") $ns)) -}}
   {{- fail (printf "missing immutable public record %s/%s" $ns .name) -}}
 {{- end -}}
-{{- $cm.data | mustToJson -}}
+{{- if .dataKey -}}
+  {{- get ($cm.data | default dict) .dataKey -}}
+{{- else -}}
+  {{- $cm.data | mustToJson -}}
+{{- end -}}
 {{- end -}}
 
 {{/* The publisher seals its receipt only after verifying both Zot and the offline signature. */}}
 {{- define "iori.kindCarrier" -}}
+{{- $digest := .digest -}}
+{{- if not (and (kindIs "string" $digest) (regexMatch `^sha256:[a-f0-9]{64}$` $digest)) -}}
+  {{- fail "Kind requires kindApplication.carrierDigest as a lowercase SHA-256 digest" -}}
+{{- end -}}
 {{- $record := include "iori.kindPublicConfig" (dict "namespace" "prt-zot" "name" "iori-launch-publisher" "release" (ternary "zot" "iori-launch-publisher" .unified)) | mustFromJson -}}
-{{- $digest := last (splitList "@" .source) -}}
 {{- $target := printf "zot.prt-zot.svc.cluster.local:5000/iori/system/iori-launch-init@%s" $digest -}}
 {{- $public := get $record "publisher-public.pem" -}}
 {{- $raw := get $record "signature-bundle.json" -}}
@@ -161,19 +168,58 @@
   {{- fail "Kind requires the Kaname publication image with the approved digest" -}}
 {{- end -}}
 {{- $_ := set $bindings "kaname.image" $release.kanameImage -}}
-{{- if not (and (eq (len $release.images) 7) (regexMatch "^[0-9a-f]{40}$" $release.sourceRevision)) -}}
-  {{- fail "Kind requires a complete release with one source revision and seven image digests" -}}
+{{- $images := dict "api" "api" "controller" "controller" "admin" "admin"
+                    "adapter" "adapter" "projection" "vault-projection-owner" "wal" "wal-owner" -}}
+{{- if not $unified -}}
+  {{- $_ := set $images "carrier" "launch-init" -}}
 {{- end -}}
-{{- range $key, $name := dict "api" "api" "controller" "controller" "admin" "admin" "carrier" "launch-init"
-                              "adapter" "adapter" "projection" "vault-projection-owner" "wal" "wal-owner" -}}
+{{- if not (and (kindIs "map" $release.images) (eq (len $release.images) (len $images))
+                (kindIs "string" $release.sourceRevision) (regexMatch "^[0-9a-f]{40}$" $release.sourceRevision)) -}}
+  {{- fail (printf "Kind requires a complete release with one source revision and %s image digests" (ternary "six" "seven" $unified)) -}}
+{{- end -}}
+{{- range $key, $name := $images -}}
   {{- $image := get $release.images $key -}}
-  {{- if not (regexMatch (printf "^[^@[:space:]]+/iori-%s@sha256:[0-9a-f]{64}$" $name) $image) -}}
+  {{- if not (and (kindIs "string" $image) (regexMatch (printf "^[^@[:space:]]+/iori-%s@sha256:[0-9a-f]{64}$" $name) $image)) -}}
     {{- fail (printf "Kind requires an immutable iori-%s image" $name) -}}
   {{- end -}}
   {{- $_ := set $bindings (printf "images.%s" $key) $image -}}
 {{- end -}}
-{{- $carrier := include "iori.kindCarrier" (dict "source" $release.images.carrier "unified" $unified) | mustFromJson -}}
-{{- $_ := set $bindings "network.importRegistry" (first (splitList "/" $release.images.carrier)) -}}
+{{- $carrierDigest := $release.carrierDigest | default "" -}}
+{{- if not $unified -}}
+  {{- $carrierDigest = last (splitList "@" $release.images.carrier) -}}
+{{- end -}}
+{{- $carrier := include "iori.kindCarrier" (dict "digest" $carrierDigest "unified" $unified) | mustFromJson -}}
+{{- if $unified -}}
+  {{- $import := include "iori.kindPublicConfig" (dict "namespace" "prt-oci-publish" "name" "application-publisher-config"
+                       "release" "application-publisher" "dataKey" "server.json") | mustFromJson -}}
+  {{- if not (kindIs "map" $import) -}}
+    {{- fail "application-publisher server.json must be an object" -}}
+  {{- end -}}
+  {{- $registry := get $import "registry" -}}
+  {{- if not (and (kindIs "string" $registry) (regexMatch (printf `^(%s\.){3}%s:[1-9][0-9]{0,4}$` $octet $octet) $registry)) -}}
+    {{- fail "application-publisher registry must be a literal IPv4:port authority" -}}
+  {{- end -}}
+  {{- $hostPort := splitList ":" $registry -}}
+  {{- $registryIP := first $hostPort -}}
+  {{- $registryPort := last $hostPort | int -}}
+  {{- if or (gt $registryPort 65535) (regexMatch $localIP $registryIP) -}}
+    {{- fail "application-publisher registry requires a reachable IPv4 authority with a valid port" -}}
+  {{- end -}}
+  {{/* Kind pins Zot to 10.96.0.50 in its node hosts and in the Zot Service. */}}
+  {{- if or (eq $registryIP $ip) (eq $registryIP "10.244.0.1") (eq $registryIP "10.96.0.50")
+            (and (eq $registryIP $backend) (eq $registryPort (int $api.apiEndpointPort))) -}}
+    {{- fail "application-publisher registry must be separate from Kubernetes and Zot" -}}
+  {{- end -}}
+  {{- $adapter := get $import "adapterImage" -}}
+  {{- $endpoint := get $import "apiEndpoint" -}}
+  {{- if not (and (kindIs "string" $adapter) (eq $adapter $release.images.adapter)
+                  (kindIs "string" $endpoint) (eq $endpoint (printf "%s:%d" $backend (int $api.apiEndpointPort)))) -}}
+    {{- fail "application-publisher server.json does not match the installed adapter and API endpoint" -}}
+  {{- end -}}
+  {{- $_ := set $bindings "network.importRegistry" $registry -}}
+{{- else -}}
+  {{- $_ := set $bindings "network.importRegistry" (first (splitList "/" $release.images.carrier)) -}}
+{{- end -}}
 {{- $publisher := include "iori.kindPublicConfig" (dict "namespace" "prt-oci-publish" "name" "application-publisher-public" "release" (ternary "application-publisher" "bao-certificates" $unified)) | mustFromJson -}}
 {{- $public := get $publisher "publisher-public.pem" -}}
 {{- if not (and (eq (len $publisher) 1) (ne (trim $public) (trim $carrier.publicKey))

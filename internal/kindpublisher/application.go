@@ -111,13 +111,13 @@ func (t tooling) publishApplication(ctx context.Context, expected subject) error
 	if err := t.copyImage(ctx, expected.source, expected.image, "--src-no-creds", "--remove-signatures"); err != nil {
 		return err
 	}
-	if err := t.verifyManifest(ctx, expected.image, expected.digest, "Zot", true); err != nil {
+	if err := t.verifyZotManifest(ctx, expected.image, expected.digest); err != nil {
 		return err
 	}
 	if _, err := t.signAndVerify(ctx, expected); err != nil {
 		return err
 	}
-	return t.verifyManifest(ctx, expected.image, expected.digest, "Zot", true)
+	return t.verifyZotManifest(ctx, expected.image, expected.digest)
 }
 
 func validateApplicationToken(token []byte, serviceAccount string) error {

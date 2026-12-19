@@ -23,6 +23,10 @@ nodes:
       - hostPath: ./node
         containerPath: /etc/kubernetes/iori-registry
         readOnly: true
+      # Only the fixed carrier layout is visible to the Zot publisher.
+      - hostPath: ../../../oci/iori-launch-init
+        containerPath: /opt/iori/oci/iori-launch-init
+        readOnly: true
       - hostPath: ../../../bin
         containerPath: /opt/iori/bin
         readOnly: true

@@ -2,11 +2,7 @@
 {{- if not (and (kindIs "string" $image) (regexMatch `^[^@[:space:]]+/iori-adapter@sha256:[a-f0-9]{64}$` $image)) -}}
   {{- fail "Zot acceptance requires adapterImage pinned by digest" -}}
 {{- end -}}
-{{- $carrier := .Values.source.image -}}
-{{- if not (and (kindIs "string" $carrier) (regexMatch `^[^@[:space:]]+/iori/iori-launch-init@sha256:[a-f0-9]{64}$` $carrier)) -}}
-  {{- fail "Zot acceptance requires source.image pointing to the exact digest-pinned carrier" -}}
-{{- end -}}
-{{- $digest := last (splitList "@" $carrier) -}}
+{{- $digest := include "iori.zot.carrierDigest" . -}}
 {{- $labels := dict "app.kubernetes.io/name" "iori-zot-acceptance" "app.kubernetes.io/instance" .Release.Name -}}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy

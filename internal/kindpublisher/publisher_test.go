@@ -13,13 +13,130 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"io"
 	"math/big"
+	"os"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/kindidentity"
 )
+
+func TestCarrierPublisherUsesOnlyThePinnedLocalLayout(t *testing.T) {
+	digest := "sha256:" + strings.Repeat("a", 64)
+	for _, tc := range []struct {
+		name  string
+		field string
+		want  bool
+	}{
+		{name: "release digest", field: `"carrierDigest":"` + digest + `"`, want: true},
+		{name: "remote source", field: `"source":"bootstrap.fixture.test:5055/iori/iori-launch-init@` + digest + `"`},
+		{name: "local path override", field: `"source":"oci:/tmp/other:iori-launch-init"`},
+		{name: "upper-case digest", field: `"carrierDigest":"sha256:` + strings.Repeat("A", 64) + `"`},
+		{name: "malformed digest", field: `"carrierDigest":"` + digest + `/../"`},
+		{name: "missing digest", field: `"carrierDigest":""`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dec := json.NewDecoder(strings.NewReader(`{"version":1,"action":"publish","apiServiceIp":"10.96.0.1",` + tc.field + `}`))
+			dec.DisallowUnknownFields()
+			var cfg Config
+			err := dec.Decode(&cfg)
+			if err == nil && dec.Decode(new(any)) != io.EOF {
+				t.Fatal("configuration test input contains trailing JSON")
+			}
+			var expected subject
+			if err == nil {
+				expected, err = cfg.subject()
+			}
+			if (err == nil) != tc.want {
+				t.Fatalf("want accepted=%t, got %v", tc.want, err)
+			}
+			if tc.want && (expected.image != destinationRepo+"@"+digest || expected.destinationTag != destinationRepo+":carrier-"+strings.Repeat("a", 64)) {
+				t.Fatalf("unexpected publication subject %+v", expected)
+			}
+		})
+	}
+}
+
+func TestCarrierPublisherBinaryConfigForbidsDigest(t *testing.T) {
+	const config = `{"version":1,"action":"install-binary"`
+	for _, field := range []string{`""`, `null`, `"sha256:` + strings.Repeat("a", 64) + `"`} {
+		var cfg Config
+		if err := json.Unmarshal([]byte(config+`,"carrierDigest":`+field+`}`), &cfg); err == nil {
+			t.Fatalf("install-binary accepted carrierDigest=%s", field)
+		}
+	}
+	var cfg Config
+	if err := json.Unmarshal([]byte(config+`}`), &cfg); err != nil || cfg.Action != "install-binary" {
+		t.Fatalf("install-binary without a digest did not decode: %v", err)
+	}
+}
+
+func TestCarrierSkopeoUsesExactLocalOCIPolicy(t *testing.T) {
+	const manifest = `{"schemaVersion":2}`
+	for _, tc := range []struct {
+		name, inspected string
+	}{
+		{"pinned manifest", manifest},
+		{"different manifest", `{"schemaVersion":1}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			tools := tooling{dir: dir, skopeo: dir + "/skopeo", env: []string{"PATH=/usr/bin:/bin"}}
+			for name, raw := range map[string]string{
+				"manifest": tc.inspected,
+				"skopeo": `#!/bin/sh
+printf '%s\n' "$*" >> trace
+case "$1" in
+  inspect) cat manifest;;
+  --tmpdir) exit 0;;
+  *) exit 1;;
+esac
+`,
+			} {
+				if err := os.WriteFile(tools.path(name), []byte(raw), 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			expected, err := (Config{CarrierDigest: "sha256:" + hashBytes([]byte(manifest)), APIServiceIP: "10.96.0.1"}).subject()
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = tools.copyCarrier(t.Context(), expected)
+			wantCopy := tc.inspected == manifest
+			if (err == nil) != wantCopy {
+				t.Fatalf("want copied=%t, got %v", wantCopy, err)
+			}
+			trace, err := os.ReadFile(tools.path("trace"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			steps := strings.Split(strings.TrimSpace(string(trace)), "\n")
+			if steps[0] != "inspect --raw oci:/inputs/carrier:iori-launch-init" {
+				t.Fatalf("unexpected Skopeo inspect command: %s", steps[0])
+			}
+			if !wantCopy {
+				if len(steps) != 1 {
+					t.Fatal("Skopeo copy ran after a manifest mismatch")
+				}
+				return
+			}
+			if len(steps) != 2 || !strings.Contains(steps[1], "copy --preserve-digests --dest-tls-verify=true "+
+				"--dest-cert-dir /inputs/zot --dest-authfile "+tools.path("docker/config.json")) ||
+				!strings.HasSuffix(steps[1], " oci:/inputs/carrier:iori-launch-init docker://"+expected.destinationTag) {
+				t.Fatalf("unexpected Skopeo copy command: %v", steps)
+			}
+			policy, err := os.ReadFile(tools.path("copy-policy.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(policy) != `{"default":[{"type":"reject"}],"transports":{"oci":{"/inputs/carrier":[{"type":"insecureAcceptAnything"}]}}}` {
+				t.Fatalf("unexpected carrier copy policy: %s", policy)
+			}
+		})
+	}
+}
 
 func TestPublishersValidateSeparateCertManagerSigningIdentities(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
@@ -135,8 +252,9 @@ func TestPublishersValidateSeparateCertManagerSigningIdentities(t *testing.T) {
 }
 
 func TestCarrierReceiptRequiresScopedDigestAndKeyOnlyBundle(t *testing.T) {
+	foreign := "bootstrap.fixture.test:5055/iori/iori-launch-init@sha256:" + strings.Repeat("a", 64)
 	cfg := Config{Version: 1, Action: "publish", APIServiceIP: "10.96.0.1",
-		Source: "bootstrap.fixture.test:5055/iori/iori-launch-init@sha256:" + strings.Repeat("a", 64)}
+		CarrierDigest: "sha256:" + strings.Repeat("a", 64)}
 	expected, err := cfg.subject()
 	if err != nil {
 		t.Fatal(err)
@@ -158,7 +276,7 @@ func TestCarrierReceiptRequiresScopedDigestAndKeyOnlyBundle(t *testing.T) {
 		name   string
 		change func(map[string]string)
 	}{
-		{"foreign image", func(items map[string]string) { items[imageField] = cfg.Source }},
+		{"foreign image", func(items map[string]string) { items[imageField] = foreign }},
 		{"foreign signer", func(items map[string]string) { items[publicKeyField] = "foreign" }},
 		{"extra receipt field", func(items map[string]string) { items["extra"] = "foreign" }},
 		{"external transparency log", func(items map[string]string) {
@@ -185,7 +303,7 @@ func TestCarrierReceiptRequiresScopedDigestAndKeyOnlyBundle(t *testing.T) {
 	if err != nil || !matchesRegistrySignature(reply, expected) {
 		t.Fatal("an exact destination signature was rejected")
 	}
-	if matchesRegistrySignature([]byte(strings.ReplaceAll(string(reply), expected.image, cfg.Source)), expected) {
+	if matchesRegistrySignature([]byte(strings.ReplaceAll(string(reply), expected.image, foreign)), expected) {
 		t.Fatal("an upstream signature over a different registry identity was accepted")
 	}
 }

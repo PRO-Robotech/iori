@@ -29,6 +29,8 @@ PLAN = {item.domain: item for item in charts.installations(SOURCE)}
 VENDOR = SOURCE / charts.VENDOR
 IMAGE = fixture.IMAGE
 REGISTRY = "172.18.0.1:30555"
+IMPORT_REGISTRY = "192.0.2.17:5443"
+IMPORT_CONFIG = "/api/v1/namespaces/prt-oci-publish/configmaps/application-publisher-config"
 TRUST_MANAGER_NAMESPACE = "prt-trust-manager"
 TRUST_MANAGER_IMAGE = (f"{REGISTRY}/iori/upstream/quay.io/jetstack/trust-manager"
                        "@sha256:5540fc21fd49a048fae2eab303ee35425497f936838f7d9cd91cc01430c21a45")
@@ -432,6 +434,13 @@ class NamespaceChartTests(unittest.TestCase):
         installed.public_map("prt-zot", "iori-launch-publisher", "zot", applications.carrier_record())
         installed.public_map("prt-oci-publish", "application-publisher-public", "application-publisher",
                              {"publisher-public.pem": applications.APPLICATION_SIGNER})
+        docs["/api/v1/namespaces/prt-zot/services/zot"] = service("prt-zot", "zot", "10.96.0.50", 5000, "zot", "zot")
+        publisher = self.render("oci-publish", values={
+            "adapterImage": applications.IMAGES["adapter"], "toolingImage": IMAGE,
+            "source": {"registry": IMPORT_REGISTRY, "caPEM": pem("import-only CA")},
+        })
+        installed.public_map("prt-oci-publish", "application-publisher-config", "application-publisher",
+                             publisher["ConfigMap", "application-publisher-config"]["data"])
         jwt, _ = fixture.projection_jwt_inputs(applications.INSTALLATION)
         jwt["openbao-pki.uid"] = self.pki["metadata"]["uid"]
         jwt["openbao-pki.sha256"] = self.pki["metadata"]["annotations"]["iori.pro-robotech.io/openbao-pki-sha256"]
@@ -458,9 +467,11 @@ class NamespaceChartTests(unittest.TestCase):
         installed.public_map("prt-openbao", "openbao-iori-jwt-bootstrap", "openbao", jwt, annotations)
         self.assertFalse([path for path in docs if "/namespaces/prt-iori/" in path])
         self.server.requests = []
-        return {"adapterImage": applications.IMAGES["adapter"],
-                "kindApplication": {"sourceRevision": fixture.REVISION, "images": applications.IMAGES,
-                                    "kanameImage": applications.KANAME_IMAGE}}
+        return {"adapterImage": applications.IMAGES["adapter"], "kindApplication": {
+            "sourceRevision": fixture.REVISION,
+            "images": {name: image for name, image in applications.IMAGES.items() if name != "carrier"},
+            "carrierDigest": applications.CARRIER_DIGEST, "kanameImage": applications.KANAME_IMAGE,
+        }}
 
     def test_kind_control_plane_resolves_service_names_before_search_suffixes(self):
         docs = self.render("iori", values=self.iori_inputs())
@@ -477,6 +488,12 @@ class NamespaceChartTests(unittest.TestCase):
 
     def test_iori(self):
         docs = self.render("iori", values=self.iori_inputs())
+        self.assertIn(IMPORT_CONFIG, self.server.requests)
+        api_config = json.loads(docs["ConfigMap", "iori-api-config"]["data"]["config.json"])
+        self.assertEqual(api_config["runtime"]["imagePipeline"]["registry"], IMPORT_REGISTRY)
+        self.assertNotIn(base64.b64encode(b"import-only CA").decode(), json.dumps(list(docs.values())))
+        image_policy = docs["ImageValidatingPolicy", "iori-base-signed-images"]["spec"]
+        self.assertIn(applications.CARRIER, image_policy["validations"][-1]["expression"])
         profile = self.inventory["prt-iori"]["certificates"]
         self.assertEqual(len(profile), 36)
         self.assertEqual(len(self.full_inventory["prt-iori"]["certificates"]) - len(profile), 16)
@@ -558,6 +575,42 @@ class NamespaceChartTests(unittest.TestCase):
                 self.assertNotIn("jwksCaPem", jwt)
                 self.assertEqual(jwt["jwksCaFile"], f"{mount}/kaname-jwks-ca.crt")
                 self.assertEqual(jwt["jwksCaSha256"], sha256(kaname_ca.encode()).hexdigest())
+
+    def test_iori_rejects_unified_carrier_input_drift(self):
+        values = self.iori_inputs()
+        application = values["kindApplication"]
+        for override, reason in (
+            ({"carrierDigest": "sha256:" + "A" * 64}, "requires kindApplication.carrierDigest"),
+            ({"carrierDigest": "sha256:" + "a" * 64}, "invalid Kind carrier publication"),
+            ({"images": applications.IMAGES}, "six image digests"),
+        ):
+            with self.subTest(override=tuple(override), reason=reason):
+                self.render("iori", values=values | {"kindApplication": application | override}, error=reason)
+
+    def test_iori_rejects_untrusted_import_publication(self):
+        values = self.iori_inputs()
+        published = self.server.documents[IMPORT_CONFIG]
+        owner = published["metadata"]["annotations"]
+        owner["meta.helm.sh/release-name"] = "another-publisher"
+        self.render("iori", values=values, error="missing immutable public record prt-oci-publish/application-publisher-config")
+        owner["meta.helm.sh/release-name"] = "application-publisher"
+        published["immutable"] = False
+        self.render("iori", values=values, error="missing immutable public record prt-oci-publish/application-publisher-config")
+        published["immutable"] = True
+
+        config = json.loads(published["data"]["server.json"])
+        for field, value, reason in (
+            ("registry", "import.example.test:5443", "literal IPv4:port authority"),
+            ("registry", "192.0.2.17:65536", "reachable IPv4 authority with a valid port"),
+            ("registry", "127.0.0.1:5443", "reachable IPv4 authority with a valid port"),
+            ("registry", "10.96.0.50:5000", "separate from Kubernetes and Zot"),
+            ("registry", f"{applications.API_BACKEND}:6443", "separate from Kubernetes and Zot"),
+            ("apiEndpoint", "172.19.0.3:6443", "does not match the installed adapter and API endpoint"),
+            ("adapterImage", IMAGE, "does not match the installed adapter and API endpoint"),
+        ):
+            with self.subTest(field=field, value=value):
+                published["data"]["server.json"] = json.dumps(config | {field: value})
+                self.render("iori", values=values, error=reason)
 
     def assert_issued_certificates(self, docs, profile):
         certificates = {name for (kind, name), resource in docs.items()
@@ -919,10 +972,7 @@ class NamespaceChartTests(unittest.TestCase):
         self.assertEqual(sum(1 for kind, _ in docs if kind == "Deployment"), 4)
 
     def test_zot(self):
-        carrier = REGISTRY + "/iori/iori-launch-init@sha256:" + "c" * 64
-        docs = self.render("zot", values={
-            "source": {"ip": REGISTRY.split(":")[0], "image": carrier, "caPEM": pem("registry")},
-            "toolingImage": IMAGE, "zot": {"ioriAdapterImage": IMAGE, "ioriCarrierImage": carrier}})
+        docs = self.render("zot", values={"carrierDigest": "sha256:" + "c" * 64, "toolingImage": IMAGE})
         self.assertIn(("Service", "zot"), docs)
         self.assertIn(("Job", "iori-launch-publisher"), docs)
         self.assertIn(("DaemonSet", "iori-kind-zot-trust"), docs)
