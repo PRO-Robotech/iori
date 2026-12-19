@@ -76,7 +76,7 @@ func TestGatewayEnrollmentTargetsValidateAllBindings(t *testing.T) {
 }
 
 func TestGatewayEnrollmentImagePaths(t *testing.T) {
-	root := t.TempDir()
+	root := protectedFixtureDir(t)
 	for _, dir := range []string{gatewayEnrollmentDir, gatewayEnrollmentKubernetes, filepath.Dir(platformsecrets.OAuthEnrollmentAgentSocket)} {
 		if !strings.HasPrefix(dir, "/run/iori/") || filepath.Clean(dir) != dir {
 			t.Fatalf("gateway mount traverses an unexpected parent: %s", dir)

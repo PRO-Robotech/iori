@@ -234,16 +234,3 @@ func writeFile(t *testing.T, directory, name string, data []byte, mode os.FileMo
 	}
 	return path
 }
-
-func protectedFixtureDir(t *testing.T) string {
-	t.Helper()
-	path := t.TempDir()
-	if err := os.Chmod(path, 0700); err != nil {
-		t.Fatal(err)
-	}
-	physical, err := filepath.EvalSymlinks(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return physical
-}

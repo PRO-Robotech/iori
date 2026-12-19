@@ -89,7 +89,7 @@ func TestGenesisIntakeRequiresExactKindInstallAndHelmDigest(t *testing.T) {
 
 func writeGenesisFixture(t *testing.T, data []byte) string {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "wal-genesis.json")
+	path := filepath.Join(protectedFixtureDir(t), "wal-genesis.json")
 	if err := os.WriteFile(path, data, 0o600); err != nil {
 		t.Fatal(err)
 	}
