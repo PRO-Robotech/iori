@@ -144,7 +144,8 @@ func TestAdminInteractiveHandshakeIsExactAndPresentationOnly(t *testing.T) {
 		line      string
 		ok, human bool
 	}{
-		{"console\n", true, false}, {"console --interactive\n", true, true}, {"console --interactive --profile alt\n", false, false},
+		{"console\n", true, false}, {"console --interactive\n", true, true}, {"console --terminal-v1\n", true, true},
+		{"console --terminal-v2\n", false, false}, {"console --interactive --profile alt\n", false, false},
 		{"console  --interactive\n", false, false}, {"register --test-mailbox --interactive\n", false, false},
 		{"register --test-mailbox\n", true, false}, {"console --interactive\r\n", false, false},
 	} {

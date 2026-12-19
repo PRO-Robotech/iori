@@ -9,7 +9,13 @@ import (
 	"context"
 	"io"
 	"net"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
 	"strconv"
+	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -84,4 +90,237 @@ func TestAdminTunnelAttachHidesOnLocalTerminalAndRestoresEcho(t *testing.T) {
 		t.Fatal("attach did not restore the original terminal settings")
 	}
 	assertAdminRegistrationSecretsRedacted(t, &transcript, &bytes.Buffer{})
+}
+
+func TestAdminAttachConsoleTerminalEditsCommandsAndProtectsTypeahead(t *testing.T) {
+	const (
+		projectID = "prj0123456789abcdefg"
+		address   = "synthetic-private@example.test"
+		cursor    = "private-page-cursor"
+		password  = "synthetic-file-value"
+		queuedID  = "prj00000000000000001"
+	)
+	root, port := startAdminTunnelFixture(t, 12*time.Second)
+	master, terminal := openAdminRegistrationTestPTY(t)
+	original := adminRegistrationTestTermios(t, terminal)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	var stdout bytes.Buffer
+	finished := make(chan int, 1)
+	go func() {
+		finished <- runAdminAttach(ctx, []string{"--port", port, "console"}, terminal, &stdout, terminal)
+	}()
+	var output bytes.Buffer
+	var transcript bytes.Buffer
+	readAdminRegistrationTestPTY(t, master, &output, "iori> ")
+	assertAdminRegistrationTestEchoDisabled(t, terminal)
+	writeTerminal := func(line string) {
+		t.Helper()
+		if _, err := io.WriteString(master, line); err != nil {
+			t.Fatal("could not write terminal input")
+		}
+	}
+	// Repair a typo in the middle, then delete a typo at the end. Reading
+	// this before Enter verifies that the editor displays as the user types.
+	writeTerminal("get " + "projct" + "\x1b[D\x1b[De\x1b[F " + projectID + "q\x7f")
+	readAdminRegistrationTestPTY(t, master, &output, "get project "+projectID)
+	// A cursor passed as an inline option never becomes terminal output.
+	writeTerminal(" --page-token=" + cursor)
+	readAdminRegistrationTestPTY(t, master, &output, "--page-token=*")
+	_, _ = transcript.Write(output.Bytes())
+	writeTerminal("\r")
+	output.Reset()
+	readAdminRegistrationTestPTY(t, master, &output, "\niori> ")
+	_, _ = transcript.Write(output.Bytes())
+	writeTerminal("member invite --email=" + address)
+	readAdminRegistrationTestPTY(t, master, &transcript, "member invite --email=*")
+	writeTerminal("\r")
+	output.Reset()
+	readAdminRegistrationTestPTY(t, master, &output, "\niori> ")
+	_, _ = transcript.Write(output.Bytes())
+	// One write starts a file, supplies the contents and terminator, then
+	// leaves an ordinary command in the batch. The latter stays hidden.
+	writeTerminal("\x1b[200~put private.txt\r" + password + "\r.\rget project " + queuedID + "\rhelp\r\x1b[201~")
+	output.Reset()
+	readAdminRegistrationTestPTY(t, master, &output, "iori> ")
+	marker := waitForAdminTerminalFile(t, root, "private.txt")
+	if marker != password+"\n" {
+		t.Fatal("the terminal changed protected file contents")
+	}
+	writeTerminal("exit\r")
+	select {
+	case exit := <-finished:
+		if exit != 0 {
+			t.Fatalf("the terminal console exited %d after help and exit", exit)
+		}
+	case <-ctx.Done():
+		t.Fatal("the terminal console did not finish")
+	}
+	readAdminRegistrationTestPTY(t, master, &output, "\x1b[?2004l")
+	_, _ = transcript.Write(output.Bytes())
+	for _, private := range []string{password, address, cursor, queuedID} {
+		if bytes.Contains(transcript.Bytes(), []byte(private)) || bytes.Contains(stdout.Bytes(), []byte(private)) {
+			t.Fatal("the console exposed protected input")
+		}
+	}
+	if strings.Contains(stdout.String(), "get project "+projectID) || strings.ContainsRune(stdout.String(), '\x00') ||
+		!strings.Contains(stdout.String(), "Enter file contents") {
+		t.Fatal("the terminal editor contaminated or replaced worker stdout")
+	}
+	if after := adminRegistrationTestTermios(t, terminal); after != original {
+		t.Fatal("the console did not restore the original terminal settings")
+	}
+	waitAdminTunnelWorkspaceClean(t, root)
+}
+
+func waitForAdminTerminalFile(t *testing.T, root, name string) string {
+	t.Helper()
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		paths, err := filepath.Glob(filepath.Join(root, "tunnel-*", "session-*", name))
+		if err == nil && len(paths) == 1 {
+			if data, err := os.ReadFile(paths[0]); err == nil && len(data) != 0 {
+				return string(data)
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("the terminal did not supply the protected file")
+	return ""
+}
+
+func TestAdminAttachConsoleTerminalRestoresOnFailure(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		finish func(context.CancelFunc, net.Conn)
+		exit   int
+	}{
+		{"interrupted", func(cancel context.CancelFunc, _ net.Conn) { cancel() }, 130},
+		{"disconnected", func(_ context.CancelFunc, conn net.Conn) { _ = conn.Close() }, 3},
+		{"duplicate request", func(_ context.CancelFunc, conn net.Conn) {
+			_, _ = io.WriteString(conn, "\x00"+adminConsoleCommandFrame)
+		}, 3},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			listener, err := net.Listen("tcp4", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer listener.Close()
+			master, terminal := openAdminRegistrationTestPTY(t)
+			original := adminRegistrationTestTermios(t, terminal)
+			ctx, cancel := context.WithTimeout(t.Context(), 7*time.Second)
+			defer cancel()
+			finished := make(chan int, 1)
+			port := strconv.Itoa(listener.Addr().(*net.TCPAddr).Port)
+			var stdout bytes.Buffer
+			go func() {
+				finished <- runAdminAttach(ctx, []string{"--port", port, "console"}, terminal, &stdout, terminal)
+			}()
+			conn, err := listener.Accept()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+			header, err := bufio.NewReader(conn).ReadString('\n')
+			if err != nil || header != "console --terminal-v1\n" {
+				t.Fatal("expected the terminal console handshake")
+			}
+			// Command output resembling both a prompt and a reserved frame
+			// cannot request public input. Queue data before the real request.
+			if _, err := (&adminTunnelOutput{conn}).Write([]byte("iori> \x00command\n")); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := io.WriteString(master, "get project prj00000000000000001"); err != nil {
+				t.Fatal(err)
+			}
+			for _, fragment := range []string{"\x00com", "mand\n"} {
+				if _, err := io.WriteString(conn, fragment); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var transcript bytes.Buffer
+			readAdminRegistrationTestPTY(t, master, &transcript, "iori> ")
+			assertAdminRegistrationTestEchoDisabled(t, terminal)
+			test.finish(cancel, conn)
+			select {
+			case exit := <-finished:
+				if exit != test.exit {
+					t.Fatalf("attach exited %d, want %d", exit, test.exit)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("attach did not finish")
+			}
+			readAdminRegistrationTestPTY(t, master, &transcript, "\x1b[?2004l")
+			if strings.Contains(transcript.String(), "prj00000000000000001") ||
+				stdout.String() != "iori> \\x00command\n" || bytes.Count(transcript.Bytes(), []byte("iori> ")) != 1 {
+				t.Fatal("untrusted output or buffered input reached the command editor")
+			}
+			if after := adminRegistrationTestTermios(t, terminal); after != original {
+				t.Fatal("attach did not restore the original terminal settings")
+			}
+		})
+	}
+}
+
+func TestAdminAttachConsoleTerminalInterrupt(t *testing.T) {
+	const childPort = "IORI_ADMIN_CONSOLE_TEST_PORT"
+	if port := os.Getenv(childPort); port != "" {
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+		defer stop()
+		os.Exit(runAdminAttach(ctx, []string{"--port", port, "console"}, os.Stdin, io.Discard, os.Stderr))
+	}
+	listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	_ = listener.SetDeadline(time.Now().Add(5 * time.Second))
+	master, terminal := openAdminRegistrationTestPTY(t)
+	original := adminRegistrationTestTermios(t, terminal)
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	child := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestAdminAttachConsoleTerminalInterrupt$")
+	child.Env = append(os.Environ(), childPort+"="+strconv.Itoa(listener.Addr().(*net.TCPAddr).Port))
+	child.Stdin, child.Stderr = terminal, terminal
+	child.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true, Ctty: 0}
+	if err := child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	finished := make(chan error, 1)
+	go func() { finished <- child.Wait() }()
+	conn, err := listener.AcceptTCP()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	reader := bufio.NewReader(conn)
+	if header, err := reader.ReadString('\n'); err != nil || header != "console --terminal-v1\n" {
+		t.Fatal("expected the terminal console handshake")
+	}
+	if _, err := io.WriteString(conn, "\x00"+adminConsolePrivateFrame); err != nil {
+		t.Fatal(err)
+	}
+	var transcript bytes.Buffer
+	assertAdminRegistrationTestEchoDisabled(t, terminal)
+	if _, err := io.WriteString(master, "unsubmitted-private-input\x03"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-finished:
+		if exit, ok := err.(*exec.ExitError); !ok || exit.ExitCode() != 130 {
+			t.Fatalf("Ctrl-C did not cancel the terminal console with exit 130: %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("the terminal console did not react to Ctrl-C")
+	}
+	readAdminRegistrationTestPTY(t, master, &transcript, "The console session ended")
+	if strings.Contains(transcript.String(), "unsubmitted-private-input") {
+		t.Fatal("the interrupted input appeared in the terminal")
+	}
+	if after := adminRegistrationTestTermios(t, terminal); after != original {
+		t.Fatal("Ctrl-C did not restore the original terminal settings")
+	}
 }

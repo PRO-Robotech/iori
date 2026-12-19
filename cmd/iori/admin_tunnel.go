@@ -38,9 +38,16 @@ const (
 )
 
 type adminTunnelWorkspaceKey struct{}
+type adminConsoleInputKey struct{}
+
+const (
+	adminConsoleCommandFrame = "command\n"
+	adminConsolePrivateFrame = "private\n"
+)
 
 type adminTunnelCommand struct {
 	interactive bool
+	terminal    bool
 	email       string
 	testMailbox bool
 }
@@ -71,6 +78,9 @@ func readAdminTunnelCommand(r *bufio.Reader) (adminTunnelCommand, []byte, bool) 
 	if string(line) == "console --interactive\n" {
 		return adminTunnelCommand{interactive: true}, line, true
 	}
+	if string(line) == "console --terminal-v1\n" {
+		return adminTunnelCommand{interactive: true, terminal: true}, line, true
+	}
 	command, ok := parseAdminTunnelCommand(strings.Fields(string(line)))
 	if !ok || string(line) != command.line() {
 		return adminTunnelCommand{}, nil, false
@@ -83,6 +93,9 @@ func (c adminTunnelCommand) line() string {
 		return "register --test-mailbox\n"
 	}
 	if c.email == "" {
+		if c.terminal {
+			return "console --terminal-v1\n"
+		}
 		if c.interactive {
 			return "console --interactive\n"
 		}
@@ -188,7 +201,7 @@ func handleAdminTunnel(ctx context.Context, conn net.Conn, root string, timeout 
 	defer stop()
 	_ = conn.SetReadDeadline(time.Now().Add(adminTunnelHandshake))
 	input := bufio.NewReaderSize(conn, adminTunnelCommandLimit)
-	_, command, ok := readAdminTunnelCommand(input)
+	session, command, ok := readAdminTunnelCommand(input)
 	if !ok {
 		_, _ = io.WriteString(conn, "Invalid Iori admin tunnel command.\n")
 		writeAdminTunnelExit(conn, 2)
@@ -212,7 +225,12 @@ func handleAdminTunnel(ctx context.Context, conn net.Conn, root string, timeout 
 	defer stopInput()
 	child := createWorker(ctx, workspace)
 	child.Stdin = readInput
-	output := &adminTunnelOutput{conn}
+	var output io.Writer = &adminTunnelOutput{conn}
+	if session.terminal {
+		// The terminal worker escapes its own text. Only its input requests
+		// and this listener's exit status may contain an unescaped zero byte.
+		output = conn
+	}
 	child.Stdout, child.Stderr = output, output
 	err = child.Start()
 	_ = readInput.Close()
@@ -302,8 +320,8 @@ func forwardAdminTunnelInput(input io.Reader, pipe *os.File, command []byte, can
 	}
 }
 
-// A zero byte on output introduces the child exit status. Reserve that byte
-// even if a future console command writes binary output to the stream.
+// A zero byte on output introduces a control frame. Escape it in ordinary
+// output even if a future console command writes binary data.
 type adminTunnelOutput struct{ io.Writer }
 
 func (w *adminTunnelOutput) Write(data []byte) (int, error) {
@@ -338,7 +356,20 @@ func runAdminTunnelWorker(ctx context.Context, stdin io.Reader, stdout, stderr i
 	}
 	ctx = context.WithValue(ctx, adminTunnelWorkspaceKey{}, workspace)
 	ctx = context.WithValue(ctx, reservationGuidanceKey{}, command.interactive)
+	ctx, stdout, stderr = adminConsoleTunnelOutput(ctx, command, stdout, stderr)
 	return runAdminConsole(ctx, nil, input, stdout, stderr)
+}
+
+func adminConsoleTunnelOutput(ctx context.Context, command adminTunnelCommand, stdout, stderr io.Writer) (context.Context, io.Writer, io.Writer) {
+	if !command.terminal {
+		return ctx, stdout, stderr
+	}
+	request := func(frame string) error {
+		_, err := io.WriteString(stderr, "\x00"+frame)
+		return err
+	}
+	ctx = context.WithValue(ctx, adminConsoleInputKey{}, request)
+	return ctx, &adminTunnelOutput{stdout}, &adminTunnelOutput{stderr}
 }
 
 func adminTunnelWorkspace(ctx context.Context) string {

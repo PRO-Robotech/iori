@@ -192,8 +192,13 @@ func adminSession(ctx context.Context, root string, p profile, stdin io.Reader, 
 	ctx = context.WithValue(ctx, vaultRecoveryPolicyKey{}, adminVaultRecovery)
 	fmt.Fprintln(stderr, adminConsoleUsage)
 	input := bufio.NewReaderSize(stdin, 16<<10)
+	requestInput, _ := ctx.Value(adminConsoleInputKey{}).(func(string) error)
 	for ctx.Err() == nil {
-		fmt.Fprint(stderr, "iori> ")
+		if requestInput == nil {
+			fmt.Fprint(stderr, "iori> ")
+		} else if requestInput(adminConsoleCommandFrame) != nil {
+			return 3
+		}
 		line, err := input.ReadSlice('\n')
 		if err != nil && !(err == io.EOF && len(line) > 0) {
 			if err == io.EOF {
@@ -314,7 +319,13 @@ func adminPut(ctx context.Context, stdin io.Reader, input *bufio.Reader, path st
 	fmt.Fprintln(stderr, "Enter file contents. Finish with a single dot on its own line.")
 	var data []byte
 	defer func() { clear(data) }()
+	requestInput, _ := ctx.Value(adminConsoleInputKey{}).(func(string) error)
 	for ctx.Err() == nil {
+		if requestInput != nil {
+			if err := requestInput(adminConsolePrivateFrame); err != nil {
+				return err
+			}
+		}
 		line, err := input.ReadSlice('\n')
 		if err != nil && !errors.Is(err, bufio.ErrBufferFull) {
 			return err

@@ -1,0 +1,164 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package main
+
+import "strings"
+
+const adminConsoleVerbs = "help --help -h exit put get describe top account member grant auth app env spec operation status logs deploy rollback promote resume secret config image web project workload audit"
+const adminConsoleSubcommands = "create status invite revoke login list get assign validate history show update delete import grant probe resume --help -h"
+const adminConsoleGetResources = "account accounts member project projects grant grants app apps application applications env envs environment environments assignment revision revisions database databases db secret secrets config configs"
+
+// Echo known CLI syntax and typed resource IDs. Free-form arguments and
+// sensitive values (for example --email and --page-token) remain hidden.
+func adminConsoleVisiblePrefix(line []byte) int {
+	text := string(line)
+	var verb, resource, value string
+	var offset int
+	for offset < len(text) {
+		if text[offset] == ' ' || text[offset] == '\t' {
+			offset++
+			continue
+		}
+		end := strings.IndexAny(text[offset:], " \t")
+		if end == -1 {
+			end = len(text) - offset
+		}
+		word := text[offset : offset+end]
+		partial := offset+end == len(text)
+		switch {
+		case verb == "":
+			if !adminConsoleWord(word, "iori "+adminConsoleVerbs, partial) {
+				return offset
+			}
+			if word != "iori" {
+				verb = word
+			}
+		case value != "":
+			if !adminConsoleValue(word, value, partial) {
+				return offset
+			}
+			value = ""
+		case strings.HasPrefix(word, "-"):
+			flag, arg, inline := strings.Cut(word, "=")
+			var ok bool
+			value, ok = adminConsoleEchoFlag(flag, partial && !inline)
+			if !ok {
+				return offset
+			}
+			if inline {
+				if !adminConsoleValue(arg, value, partial) {
+					return offset + len(flag) + 1
+				}
+				value = ""
+			}
+		case verb == "get" || verb == "describe":
+			if resource != "" {
+				if !adminConsoleValue(word, adminConsoleResourceID(resource), partial) {
+					return offset
+				}
+				resource = "-"
+				break
+			}
+			kind, id, qualified := strings.Cut(word, "/")
+			if !adminConsoleWord(kind, adminConsoleGetResources, partial && !qualified) {
+				return offset
+			}
+			resource = kind
+			if qualified {
+				if !adminConsoleValue(id, adminConsoleResourceID(kind), partial) {
+					return offset + len(kind) + 1
+				}
+				resource = "-"
+			}
+		case resource == "" && adminConsoleWord(verb, "account member grant auth app env spec operation secret config image web project workload audit help", false):
+			if !adminConsoleWord(word, adminConsoleSubcommands+" "+adminConsoleVerbs, partial) {
+				return offset
+			}
+			resource = word
+		default:
+			return offset
+		}
+		offset += end
+	}
+	return offset
+}
+
+func adminConsoleWord(word, choices string, partial bool) bool {
+	for _, candidate := range strings.Fields(choices) {
+		if candidate == word || partial && strings.HasPrefix(candidate, word) {
+			return true
+		}
+	}
+	return false
+}
+
+func adminConsoleEchoFlag(flag string, partial bool) (string, bool) {
+	switch strings.TrimLeft(flag, "-") {
+	case "account":
+		return "acc", true
+	case "project":
+		return "prj", true
+	case "app":
+		return "iap-", true
+	case "env", "from-env":
+		return "ien-", true
+	case "binding":
+		return "acb", true
+	case "operation":
+		return "iop", true
+	case "id":
+		return "ior", true
+	case "revision", "to", "page-size", "callback-port":
+		return "number", true
+	case "o", "output":
+		return "format", true
+	case "help", "h", "wait", "watch", "no-browser", "registration", "vault":
+		return "", true
+	case "email", "page-token":
+		return "hidden", true
+	}
+	return "", partial && adminConsoleWord(flag, "--account --project --app --env --from-env --binding --operation --id --revision --to --page-size --callback-port -o --output -h --help --wait --watch --no-browser --registration --vault --email --page-token", true)
+}
+
+func adminConsoleResourceID(kind string) string {
+	switch getResourceKind(kind) {
+	case "account":
+		return "acc"
+	case "member":
+		return "usr"
+	case "project":
+		return "prj"
+	case "grant":
+		return "acb"
+	case "app":
+		return "iap-"
+	case "env", "assignment":
+		return "ien-"
+	case "revision":
+		return "number"
+	case "secret":
+		return "ise-"
+	case "config":
+		return "icf-"
+	}
+	return ""
+}
+
+func adminConsoleValue(word, kind string, partial bool) bool {
+	switch kind {
+	case "", "hidden":
+		return false
+	case "format":
+		return adminConsoleWord(word, "table wide name json", partial)
+	case "number":
+		return len(word) <= 19 && strings.IndexFunc(word, func(r rune) bool { return r < '0' || r > '9' }) < 0
+	default:
+		if partial && strings.HasPrefix(kind, word) {
+			return true
+		}
+		body, ok := strings.CutPrefix(word, kind)
+		return ok && (len(body) == 17 || partial && len(body) < 17) &&
+			strings.IndexFunc(body, func(r rune) bool { return !strings.ContainsRune("0123456789abcdefghjkmnpqrstvwxyz", r) }) < 0
+	}
+}

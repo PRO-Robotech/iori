@@ -42,7 +42,8 @@ func TestAdminTunnelWorkerSubprocess(t *testing.T) {
 		os.Exit(3)
 	}
 	ctx := context.WithValue(context.Background(), adminTunnelWorkspaceKey{}, workspace)
-	os.Exit(adminSession(ctx, workspace, profile{}, input, os.Stdout, os.Stderr))
+	ctx, stdout, stderr := adminConsoleTunnelOutput(ctx, command, os.Stdout, os.Stderr)
+	os.Exit(adminSession(ctx, workspace, profile{}, input, stdout, stderr))
 }
 
 func TestAdminTunnelRegistersOverAPipeThenStartsCleanConsole(t *testing.T) {

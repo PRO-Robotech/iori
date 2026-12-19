@@ -13,6 +13,7 @@ import (
 	"io"
 	"net"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
@@ -23,7 +24,7 @@ const adminAttachUsage = `Usage:
   iori admin attach --port PORT register --test-mailbox
   iori admin attach --port PORT console
 
-Connects to a local Kubernetes port-forward. Terminal input is hidden.
+Connects to a local Kubernetes port-forward. The terminal shows ordinary console commands and hides private input.
 The Kind test mailbox assigns and verifies a synthetic email. Enter only the password.`
 
 var errAdminTunnelInput = errors.New("could not send protected input to the Iori admin tunnel")
@@ -47,14 +48,26 @@ func runAdminAttach(ctx context.Context, args []string, stdin io.Reader, stdout,
 	}
 	ctx, cancel := context.WithTimeout(ctx, adminTunnelTimeout)
 	defer cancel()
-	input, restore, err := protectAdminRegistrationInput(ctx, stdin)
+	isConsole := command.email == "" && !command.testMailbox
+	var terminal adminAttachTerminal
+	if isConsole {
+		terminal, err = openAdminConsoleTerminal(ctx, stdin, stderr)
+	}
+	var input io.Reader
+	var restore func() error
+	if terminal != nil {
+		restore = terminal.Restore
+		command.terminal = true
+	} else if err == nil {
+		input, restore, err = protectAdminRegistrationInput(ctx, stdin)
+	}
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 3
 	}
 	var inputDone <-chan struct{}
 	if restore != nil {
-		command.interactive = command.email == "" && !command.testMailbox
+		command.interactive = isConsole
 		defer func() {
 			cancel()
 			if inputDone != nil {
@@ -89,9 +102,33 @@ func runAdminAttach(ctx context.Context, args []string, stdin io.Reader, stdout,
 	inputErrors := make(chan error, 1)
 	readInputDone := make(chan struct{})
 	inputDone = readInputDone
+	requests := make(chan string, 1)
+	var inputState atomic.Int32
+	var onRequest func(string) error
+	if terminal != nil {
+		onRequest = func(mode string) error {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if !inputState.CompareAndSwap(adminInputIdle, adminInputRequested) {
+				if inputState.Load() == adminInputEnded {
+					// A trailing prompt can race the worker's discovery of EOF.
+					return nil
+				}
+				return errAdminTunnelInput
+			}
+			requests <- mode
+			return nil
+		}
+	}
 	go func() {
 		defer close(readInputDone)
-		_, err := io.Copy(adminAttachInput{conn}, input)
+		var err error
+		if terminal == nil {
+			_, err = io.Copy(adminAttachInput{conn}, input)
+		} else {
+			err = sendAdminConsoleInput(ctx, conn, terminal, requests, &inputState)
+		}
 		if err == nil {
 			_, err = conn.Write([]byte{0})
 		}
@@ -100,11 +137,11 @@ func runAdminAttach(ctx context.Context, args []string, stdin io.Reader, stdout,
 			_ = conn.Close()
 		}
 	}()
-	exit, err = readAdminTunnelOutput(conn, stdout)
+	exit, err = readAdminTunnelFrames(conn, stdout, onRequest)
 	if err == nil {
 		return exit
 	}
-	if command.email == "" && !command.testMailbox {
+	if isConsole {
 		fmt.Fprintln(stderr, "The console session ended. Its files and sign-in are not available in a new session. Check the original operation before repeating a write.")
 		fmt.Fprintln(stderr, "After signing in again, use project status --operation IOP_ID for a project or operation get --id IOR_ID for an Iori operation. Without a project operation ID, check get projects --account ACCOUNT_ID.")
 	}
@@ -120,6 +157,48 @@ func runAdminAttach(ctx context.Context, args []string, stdin io.Reader, stdout,
 	return 3
 }
 
+type adminAttachTerminal interface {
+	ReadLine(mode string) ([]byte, error)
+	Restore() error
+}
+
+const (
+	adminInputIdle int32 = iota
+	adminInputRequested
+	adminInputEnded
+)
+
+func sendAdminConsoleInput(ctx context.Context, conn io.Writer, terminal adminAttachTerminal, requests <-chan string, inputState *atomic.Int32) error {
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case mode := <-requests:
+			line, err := terminal.ReadLine(mode)
+			if err != nil && err != io.EOF {
+				return err
+			}
+			if err == io.EOF {
+				inputState.Store(adminInputEnded)
+			} else {
+				// The worker can request the next line as soon as it receives
+				// this one, including before Write returns on the client.
+				inputState.Store(adminInputIdle)
+			}
+			if len(line) != 0 {
+				_, writeErr := (adminAttachInput{conn}).Write(line)
+				clear(line)
+				if writeErr != nil {
+					return writeErr
+				}
+			}
+			if err == io.EOF {
+				return nil
+			}
+		}
+	}
+}
+
 type adminAttachInput struct{ io.Writer }
 
 func (w adminAttachInput) Write(data []byte) (int, error) {
@@ -130,28 +209,43 @@ func (w adminAttachInput) Write(data []byte) (int, error) {
 }
 
 func readAdminTunnelOutput(input io.Reader, stdout io.Writer) (int, error) {
-	var data [4096]byte
+	return readAdminTunnelFrames(input, stdout, nil)
+}
+
+func readAdminTunnelFrames(input io.Reader, stdout io.Writer, request func(string) error) (int, error) {
+	reader := bufio.NewReader(input)
 	for {
-		n, err := input.Read(data[:])
-		output, status, found := bytes.Cut(data[:n], []byte{0})
-		if _, writeErr := stdout.Write(output); writeErr != nil {
-			return 0, writeErr
+		if _, err := reader.Peek(1); err != nil {
+			return 0, err
 		}
-		if found {
-			reader := bufio.NewReaderSize(io.MultiReader(bytes.NewReader(status), input), 16)
-			line, err := reader.ReadSlice('\n')
-			if err != nil {
+		data, _ := reader.Peek(reader.Buffered())
+		output, _, framed := bytes.Cut(data, []byte{0})
+		if len(output) != 0 {
+			if _, err := stdout.Write(output); err != nil {
 				return 0, err
 			}
-			value := string(line[:len(line)-1])
-			exit, err := strconv.ParseUint(value, 10, 8)
-			if err != nil || strconv.FormatUint(exit, 10) != value {
-				return 0, errors.New("invalid admin tunnel exit status")
-			}
-			return int(exit), nil
+			_, _ = reader.Discard(len(output))
 		}
+		if !framed {
+			continue
+		}
+		_, _ = reader.Discard(1)
+		line, err := reader.ReadSlice('\n')
 		if err != nil {
 			return 0, err
 		}
+		frame := string(line)
+		if request != nil && (frame == adminConsoleCommandFrame || frame == adminConsolePrivateFrame) {
+			if err := request(frame); err != nil {
+				return 0, err
+			}
+			continue
+		}
+		value := frame[:len(frame)-1]
+		exit, err := strconv.ParseUint(value, 10, 8)
+		if err != nil || strconv.FormatUint(exit, 10) != value {
+			return 0, errors.New("invalid admin tunnel exit status")
+		}
+		return int(exit), nil
 	}
 }
