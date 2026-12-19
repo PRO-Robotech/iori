@@ -138,9 +138,6 @@ func readLocal(path string, limit int64) ([]byte, error) {
 }
 
 func (t tooling) copyAndSign(ctx context.Context, expected subject) (map[string]string, error) {
-	if err := verifyCarrierInput(ctx, expected.digest); err != nil {
-		return nil, err
-	}
 	if err := t.verifyVersion(ctx); err != nil {
 		return nil, err
 	}

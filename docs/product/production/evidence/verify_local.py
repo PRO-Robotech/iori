@@ -70,9 +70,9 @@ class CandidatePin:
         }
 
 
-# Authenticate the exact verifier executed from this checkout. The v60 change
-# adds one component inventory entry. The pinned v58 and v59 claims are unchanged.
-HELPER_SHA256 = "9f0c459e4f7fcb1ae6ffda3211067c431c796aaf9f98b9119f60598205f83def"
+# Authenticate the exact verifier executed from this checkout. The v61 profile
+# keeps the v60 component set. Pinned v58 and v59 claims remain unchanged.
+HELPER_SHA256 = "7f9ef8656f7788b4f60f4e44bef7fdb8ec5946a5d03a85583780f4535ba20716"
 
 
 BC521284 = CandidatePin(

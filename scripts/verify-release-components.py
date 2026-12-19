@@ -126,6 +126,7 @@ IMAGES = {
     58: (*V32_IMAGES, "iori-admin"),
     59: (*V32_IMAGES, "iori-admin"),
     60: (*V32_IMAGES, "iori-admin"),
+    61: (*V32_IMAGES, "iori-admin"),
 }
 V7_NATIVE_COMPONENTS = ("iori", "iori-admin", "iori-launch")
 V17_NATIVE_COMPONENTS = (*V7_NATIVE_COMPONENTS, "iori-runtime-guard")
@@ -170,6 +171,7 @@ NATIVE_COMPONENTS = {
     58: ("iori", "iori-launch", "iori-runtime-guard"),
     59: ("iori", "iori-launch", "iori-runtime-guard"),
     60: ("iori", "iori-launch", "iori-runtime-guard"),
+    61: ("iori", "iori-launch", "iori-runtime-guard"),
 }
 KANAME_CONTRACTS = {
     "kanameCatalog": "contracts/kaname-catalog.iam.yaml",
@@ -438,7 +440,7 @@ def verify_site_assets(root, assets, checksums, version):
         helm_directories = (*helm_directories, *V38_HELM_SITE_DIRECTORIES)
     if version >= 60:
         helm_directories = (*helm_directories, HELM_INVENTORY["V60_PLATFORM"])
-        for path, digest in HELM_INVENTORY["V60_PLATFORM_CHARTS"].items():
+        for path, digest in HELM_INVENTORY["PLATFORM_CHARTS_SHA256"][version].items():
             require(checksums.get(path) == digest, f"unexpected namespace chart digest: {path}")
         require(checksums.get("deploy/platform/installations.json") == HELM_INVENTORY["V60_INSTALLATIONS_SHA256"],
                 "unexpected namespace installation plan")
@@ -452,8 +454,7 @@ def verify_site_assets(root, assets, checksums, version):
     if version >= 58:
         verify_kind_test_charts(root, checksums)
     if version >= 59:
-        pins = "V60_BUILD_REGISTRY_SHA256" if version >= 60 else "V59_BUILD_REGISTRY_SHA256"
-        for path, expected_digest in HELM_INVENTORY[pins].items():
+        for path, expected_digest in HELM_INVENTORY["KIND_BUILD_REGISTRY_SHA256"][version].items():
             require(checksums.get(path) == expected_digest, f"unexpected Kind build registry input digest: {path}")
     for name, entry in assets.items():
         require(isinstance(entry, dict) and set(entry) == {"path", "sha256"},

@@ -202,9 +202,13 @@ V59_BUILD_REGISTRY_SHA256 = {
     f"{PREREQUISITES}/helm/release-authority/templates/authority.yaml": "32e92c8aeaeba4f434be20c4fb1ec06563e298f0f05e5278b1ae734f090ab91c",
     f"{PREREQUISITES}/helm/release-authority/values.yaml": "bb84694faa6e0bf05383112ba5e267260218eb023b419012f786702efb35e2e4",
 }
-V60_BUILD_REGISTRY_SHA256 = {
-    **V59_BUILD_REGISTRY_SHA256,
-    f"{PREREQUISITES}/kind-openbao.yaml": "d861194041630edf62665989a6864904510975669ddf9206dfdd8b498eae532e",
+KIND_BUILD_REGISTRY_SHA256 = {
+    59: V59_BUILD_REGISTRY_SHA256,
+    60: V59_BUILD_REGISTRY_SHA256,
+    61: {
+        **V59_BUILD_REGISTRY_SHA256,
+        f"{PREREQUISITES}/kind-openbao.yaml": "d861194041630edf62665989a6864904510975669ddf9206dfdd8b498eae532e",
+    },
 }
 V58_HELM_ADDITIONS = (
     *(name for name in KIND_HOOK_CHARTS if "/acceptance/" in name),
@@ -248,7 +252,12 @@ KIND_KUBELET_CONFIG = f"{PREREQUISITES}/node/credentials.json"
 KIND_RUNBOOK = "docs/deployment/openbao-kind.md"
 V59_KIND_INSTALL_COUNT = 44
 V60_KIND_INSTALL_COUNT = 11
-V60_KIND_INSTALL_PLAN_SHA256 = "f45a85ac3238d6d70c146cdbb584ef2ce090df56cb1b22875d7ffed912fda68b"
+# After reviewing an intentional install input change, update the corresponding pin with kind_install_plan_sha256.
+KIND_INSTALL_PLAN_SHA256 = {
+    59: "8645cff521bf4e8dee9cbed77bdba3597446eee1d9c642e5b1ec5f0728791503",
+    60: "5dee57a9b37f0ac48b8ad7f06d28947a4c7e49cec7d84e763ba7b41407d0cb1c",
+    61: "f45a85ac3238d6d70c146cdbb584ef2ce090df56cb1b22875d7ffed912fda68b",
+}
 V60_PLATFORM = "deploy/platform"
 V60_INSTALLATIONS_SHA256 = "b89b299c70ab13e5eeb1fe24333dc0f7644c51141b3d1aa4592f73a634b803a7"
 V60_HELPER_SHA256 = "4c3aa693d6bcf54a07d5e31f85a36729b14715a886a5845ac91e8a9df85ea0a0"
@@ -257,17 +266,24 @@ V60_PLATFORM_CHARTS = {
     "deploy/platform/helm/iori-trust-manager-0.2.0.tgz": "ebee726da38daab5a0b5748066059b27aaa49dc7d4d02292050e593733e8d184",
     "deploy/platform/helm/iori-openbao-0.2.0.tgz": "14b53569a76a06d45c70d37def57d1f7892e5f72d377c3e8c1809139bf92c2e4",
     "deploy/platform/helm/iori-cnpg-0.2.0.tgz": "fcf73cfd424a33fd56b825aa14bf967dc4d38d209221a6d568a7ffc4150c934b",
-    "deploy/platform/helm/iori-zot-0.2.0.tgz": "afc04b9bd53b38b7a023a73d20e2abfbdf6ffd8341ef92736d0b322331ae937d",
+    "deploy/platform/helm/iori-zot-0.2.0.tgz": "e6cdc7eeac9e6e184483eaefe5df82b4106ccc572c9092161826703f2847ee51",
     "deploy/platform/helm/iori-envoy-0.2.0.tgz": "edbf149831f3c6f7a13d552460a3eaf78db490052d7fca7706efd1fe0b1ba5ac",
     "deploy/platform/helm/iori-observability-0.2.0.tgz": "5fbb8fe69d6f11e32d6d3b5f66ed6d13ad4f86301cca1d5c8a93f6e33bb56e8d",
     "deploy/platform/helm/iori-kyverno-0.2.0.tgz": "4b505b1d5f45077d5201370afb3a71b43b2e1ba22241ae86396037b3d7065419",
     "deploy/platform/helm/iori-kaname-0.2.0.tgz": "e001cebb085e1c94a896a40affa251bab44161f1a23151ea4d76c6dfbf739aa8",
     "deploy/platform/helm/iori-oci-publish-0.2.0.tgz": "ea0b1e7e22a86cdf9c48e84a73c7ef7c5f5b82a56159edf9324d5142654aa56f",
-    "deploy/platform/helm/iori-0.2.0.tgz": "c763c9a4465ba04ca3fbbc663ed308c61f4d1289260e5fc7959aa0da155293b9"
+    "deploy/platform/helm/iori-0.2.0.tgz": "b22d56b2685467e1f1a53b6b6f08a5bda917795ceb203ce319c5f1d3c01ad4d4",
+}
+PLATFORM_CHARTS_SHA256 = {
+    60: V60_PLATFORM_CHARTS,
+    61: {
+        **V60_PLATFORM_CHARTS,
+        "deploy/platform/helm/iori-zot-0.2.0.tgz": "afc04b9bd53b38b7a023a73d20e2abfbdf6ffd8341ef92736d0b322331ae937d",
+        "deploy/platform/helm/iori-0.2.0.tgz": "c763c9a4465ba04ca3fbbc663ed308c61f4d1289260e5fc7959aa0da155293b9",
+    },
 }
 V60_TRUST_MANAGER = ("quay.io/jetstack/trust-manager", "783afe31d39f122a811b96ac3aedab9f358488088df21622ae5b057b4a38b5c2")
 V60_HELM_ADDITIONS = (
-    f"{PREREQUISITES}/kaname/README.md.in",
     "deploy/iori/tests/trust_manager_fixture.py",
     "deploy/iori/templates/_ca-projections.tpl",
     f"{PREREQUISITES}/helm/trust-manager-v0.26.0.tgz",
@@ -279,8 +295,7 @@ V60_HELM_ADDITIONS = (
     "deploy/platform/tests/helm_service_checks.py",
     "docs/deployment/openbao-bootstrap-calls.md",
 )
-# After reviewing an intentional install input change, update this pin with kind_install_plan_sha256.
-V59_KIND_INSTALL_PLAN_SHA256 = "8645cff521bf4e8dee9cbed77bdba3597446eee1d9c642e5b1ec5f0728791503"
+V61_HELM_ADDITIONS = (f"{PREREQUISITES}/kaname/README.md.in",)
 V53_HELM_ADDITIONS = (
     KIND_RUNBOOK,
     "docs/deployment/cli.md",
@@ -421,8 +436,9 @@ def bind_kind_image_table(instructions, components, *, local_carrier):
     return instructions
 
 
-def kind_install_plan_sha256(instructions, install_count=V59_KIND_INSTALL_COUNT):
+def kind_install_plan_sha256(instructions, version=59):
     """Hash the install commands and image inputs, normalizing only generated digests and revision."""
+    install_count = V60_KIND_INSTALL_COUNT if version >= 60 else V59_KIND_INSTALL_COUNT
     inputs = instructions.partition("<!-- package:inputs -->")[2].partition("<!-- package:end -->")[0]
     heading = "\n## Последовательность установки\n"
     section = inputs.partition(heading)[2].partition("\n## ")[0]
@@ -441,8 +457,7 @@ def kind_install_plan_sha256(instructions, install_count=V59_KIND_INSTALL_COUNT)
         raise ValueError("expected one Kind source revision in the Helm install plan")
     rows = re.findall(r"^\| `(?:IORI_[A-Z_]+_IMAGE|IORI_CARRIER_DIGEST|KANAME_IMAGE)` \| [^\n]+ \|$", inputs, re.MULTILINE)
     neutral_components = {image: {"digest": "sha256:" + "0" * 64} for image in KIND_IMAGES.values()}
-    table = bind_kind_image_table("\n".join(rows) + "\n", neutral_components,
-                                  local_carrier=install_count == V60_KIND_INSTALL_COUNT)
+    table = bind_kind_image_table("\n".join(rows) + "\n", neutral_components, local_carrier=version >= 61)
     return hashlib.sha256((table + "\n" + normalized).encode("utf-8")).hexdigest()
 
 
@@ -481,8 +496,7 @@ def verify_kind_provider_images(root, instructions, version=59):
         if (len(matches) != 1 or matches[0].count(argument) != 1
                 or matches[0].count(f"{field}.registry=" if release == "iori-kyverno" else f"{field}=") != 1):
             raise ValueError(f"unexpected Kind mirror argument for {role}")
-    expected = V60_KIND_INSTALL_PLAN_SHA256 if unified else V59_KIND_INSTALL_PLAN_SHA256
-    if kind_install_plan_sha256(instructions, V60_KIND_INSTALL_COUNT if unified else V59_KIND_INSTALL_COUNT) != expected:
+    if kind_install_plan_sha256(instructions, version) != KIND_INSTALL_PLAN_SHA256[version]:
         raise ValueError("unexpected Kind Helm install plan digest")
 
 
@@ -514,7 +528,7 @@ def kind_runbook(document, revision, components, version):
     ):
         raise ValueError(f"expected the {install_count} ordered Kind installs")
     if version >= 60:
-        if kind_install_plan_sha256(document, install_count) != V60_KIND_INSTALL_PLAN_SHA256:
+        if kind_install_plan_sha256(document, version) != KIND_INSTALL_PLAN_SHA256[version]:
             raise ValueError("unexpected Kind Helm install plan digest")
     elif version >= 54:
         chart = kaname_installation_for_version(version).removeprefix(f"{PREREQUISITES}/")
@@ -547,7 +561,7 @@ def kind_runbook(document, revision, components, version):
                     or '--set-string ioriAdapterImage="$IORI_ADAPTER_IMAGE"' not in matches[0]
                     or (service == "zot" and '--set-string ioriCarrierImage="$IORI_CARRIER_IMAGE"' not in matches[0])):
                 raise ValueError(f"Kind instructions must install the pinned {service} acceptance chart")
-    body = bind_kind_image_table(body, components, local_carrier=version >= 60)
+    body = bind_kind_image_table(body, components, local_carrier=version >= 61)
     body, count = re.subn(r"kindApplication\.sourceRevision=[a-f0-9]{40}\b",
                           "kindApplication.sourceRevision=" + revision, body)
     if count != 1:
@@ -992,7 +1006,9 @@ def helm_assets_for_version(version):
     if version >= 59:
         assets += V59_HELM_ADDITIONS
     if version >= 60:
-        assets += V60_HELM_ADDITIONS + tuple(V60_PLATFORM_CHARTS)
+        assets += V60_HELM_ADDITIONS + tuple(PLATFORM_CHARTS_SHA256[version])
+    if version >= 61:
+        assets += V61_HELM_ADDITIONS
     if version >= 53 and len(assets) != len(set(assets)):
         raise ValueError("duplicate release Helm asset")
     return assets

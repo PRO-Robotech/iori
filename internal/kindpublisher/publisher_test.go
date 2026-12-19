@@ -13,6 +13,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"io"
 	"math/big"
 	"os"
@@ -56,6 +57,13 @@ func TestCarrierPublisherUsesOnlyThePinnedLocalLayout(t *testing.T) {
 				t.Fatalf("unexpected publication subject %+v", expected)
 			}
 		})
+	}
+}
+
+func TestPublisherValidatesLocalImageBeforeLookingForAnExistingReceipt(t *testing.T) {
+	cfg := Config{Version: 1, Action: "publish", APIServiceIP: "10.96.0.1", CarrierDigest: "sha256:" + strings.Repeat("0", 64)}
+	if err := Run(t.Context(), cfg); !errors.Is(err, errCarrierInput) {
+		t.Fatalf("expected invalid input before any interaction with Kubernetes, got %v", err)
 	}
 }
 

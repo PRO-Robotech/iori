@@ -55,8 +55,9 @@ const (
 )
 
 var (
-	projectedJWT  = regexp.MustCompile(`^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$`)
-	carrierSHA256 = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
+	errCarrierInput = errors.New("invalid local carrier input")
+	projectedJWT    = regexp.MustCompile(`^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$`)
+	carrierSHA256   = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 )
 
 // Config фиксирует дайджест OCI-манифеста и IP-адрес Kubernetes Service.
@@ -104,6 +105,11 @@ func Run(ctx context.Context, cfg Config) error {
 		expected, err := cfg.subject()
 		if err != nil {
 			return err
+		}
+		// A retry may find a sealed receipt. It must still verify the local
+		// release before using the Kubernetes or Zot identity.
+		if err := verifyCarrierInput(ctx, expected.digest); err != nil {
+			return errors.Join(errCarrierInput, err)
 		}
 		destination, err := openDestination(cfg.APIServiceIP)
 		if err != nil {

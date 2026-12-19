@@ -3242,7 +3242,8 @@ class Acceptance:
                             and c.get("command") == ["/iori-launch"] and c.get("args") == args
                             for c, (name, args) in zip(init, expected))
                     and {c.get("name") for c in completed} == {name for name, _ in expected}
-                    and all(c.get("imageID") == self.carrier and c.get("state", {}).get("terminated", {}).get("exitCode") == 0
+                    and all(c.get("imageID", "").removeprefix("docker-pullable://") == self.carrier
+                            and c.get("state", {}).get("terminated", {}).get("exitCode") == 0
                             for c in completed), "delivery init containers did not run the packaged carrier successfully")
             materials.add((config, digest))
             inputs = {v["name"] for v in spec.get("volumes", [])

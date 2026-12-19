@@ -16,7 +16,7 @@ import tarfile
 
 HELM_INVENTORY = runpy.run_path(str(Path(__file__).resolve().with_name("release_helm_assets.py")))
 PLATFORM_CHARTS = runpy.run_path(str(Path(__file__).resolve().with_name("release_namespace_charts.py")))
-RELEASE_VERSION = 60
+RELEASE_VERSION = 61
 HELM_ASSETS = HELM_INVENTORY["helm_assets_for_version"](RELEASE_VERSION)
 HELM_EXECUTABLES = (*HELM_INVENTORY["HELM_EXECUTABLES"], *HELM_INVENTORY.get("V38_HELM_EXECUTABLES", ()))
 
@@ -245,7 +245,7 @@ def main():
     created = datetime.datetime.fromtimestamp(epoch, tz=datetime.timezone.utc).isoformat().replace("+00:00", "Z")
 
     kubelet_config = HELM_INVENTORY["KIND_KUBELET_CONFIG"]
-    charts = HELM_INVENTORY["V60_PLATFORM_CHARTS"]
+    charts = HELM_INVENTORY["PLATFORM_CHARTS_SHA256"][RELEASE_VERSION]
     site = {name: copy_evidence(source, bundle, name, name) for name in SITE_ASSETS
             if name != kubelet_config and name not in charts}
     for item in PLATFORM_CHARTS["installations"](source):
@@ -264,7 +264,7 @@ def main():
     for path, expected in HELM_INVENTORY["KIND_HOOK_CHARTS"].items():
         if site[path]["sha256"] != expected:
             raise ValueError(f"unexpected Kind chart digest: {path}")
-    for path, expected in HELM_INVENTORY["V60_BUILD_REGISTRY_SHA256"].items():
+    for path, expected in HELM_INVENTORY["KIND_BUILD_REGISTRY_SHA256"][RELEASE_VERSION].items():
         if site[path]["sha256"] != expected:
             raise ValueError(f"unexpected Kind build registry input digest: {path}")
     HELM_INVENTORY["verify_kaname_runtime_patch"](

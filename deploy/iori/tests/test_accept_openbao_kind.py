@@ -787,6 +787,7 @@ class WorkerSpecTest(unittest.TestCase):
             log.assert_called_once_with("kubectl", "logs", "-n", "account", "current", "-c", "app", "--tail=8")
 
             items.append(pod("second"))
+            items[-1]["status"]["initContainerStatuses"][0]["imageID"] = "docker-pullable://" + check.carrier
             expected = frozenset(("uid-current", "uid-second"))
             self.assertEqual(check.verify_delivery("account", "app", "env", "2", "image", replicas=2), expected)
             for change in (
@@ -798,6 +799,8 @@ class WorkerSpecTest(unittest.TestCase):
                 lambda p: p["status"]["conditions"][0].update(status="False"),
                 lambda p: p["status"]["initContainerStatuses"][0]["state"]["terminated"].update(exitCode=1),
                 lambda p: p["status"]["initContainerStatuses"][1].update(imageID="other"),
+                lambda p: p["status"]["initContainerStatuses"][1].update(imageID="docker-pullable://other@" + check.carrier.split("@")[1]),
+                lambda p: p["status"]["initContainerStatuses"][1].update(imageID=check.carrier.split("@")[1]),
                 lambda p: p["status"]["initContainerStatuses"].pop(0),
                 lambda p: p["spec"]["initContainers"][0].update(image="other"),
                 lambda p: p["spec"]["initContainers"][1]["args"].pop(),
