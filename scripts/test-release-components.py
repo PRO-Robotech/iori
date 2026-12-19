@@ -41,6 +41,7 @@ V57_KANAME_INSTALLATION = "deploy/kind-mvp/prerequisites/helm/kaname-installatio
 V59_KANAME_INSTALLATION = "deploy/kind-mvp/prerequisites/helm/kaname-installation-0.1.20.tgz"
 PLATFORM_KANAME_CHART = "deploy/platform/helm/iori-kaname-0.2.0.tgz"
 # Canonical namespace package from v67 source commit 4ae1f0153938b357f0b920c81ab57b958ed1a277.
+V67_PLATFORM_IORI = SCRIPTS / "testdata/iori-v67-0.2.0.tgz"
 V67_PLATFORM_KANAME = SCRIPTS / "testdata/iori-kaname-v67-0.2.0.tgz"
 V68_PLATFORM_KANAME = SCRIPTS / "testdata/iori-kaname-v68-0.2.0.tgz"
 MANAGED_HTTPS_ISSUER_CHART = "deploy/kind-mvp/prerequisites/helm/managed-https-issuer"
@@ -346,11 +347,15 @@ class HelmAssetInventoryTest(unittest.TestCase):
         inventory = HELM_INVENTORY["helm_assets_for_version"]
         self.assertEqual(inventory(68), inventory(67))
 
-    def test_v69_pins_the_kaname_parent_and_scoped_cnpg_audit(self):
+    def test_v69_pins_both_application_charts_and_scoped_cnpg_audit(self):
         charts = HELM_INVENTORY["PLATFORM_CHARTS_SHA256"]
         self.assertEqual(charts[69].keys(), charts[68].keys())
         self.assertEqual({path for path, digest in charts[69].items() if digest != charts[68][path]},
-                         {PLATFORM_KANAME_CHART})
+                         {PLATFORM_KANAME_CHART, HELM_INVENTORY["UNIFIED_IORI_CHART"]})
+        iori = HELM_INVENTORY["UNIFIED_IORI_CHART"]
+        self.assertEqual(charts[69][iori], "f9238343b3a81ec9879e5649cd0e56453684a71990ef61dae801300983edb7ed")
+        self.assertEqual(hashlib.sha256(V67_PLATFORM_IORI.read_bytes()).hexdigest(), charts[67][iori])
+        self.assertEqual(charts[67][iori], charts[68][iori])
         self.assertEqual(charts[69][PLATFORM_KANAME_CHART],
                          "3a5ec98c8610b9cfd451e36b2ef1f5071461a3a331d3aa51160d5bbd1df2c39a")
         for name in ("KIND_INSTALL_PLAN_SHA256",
@@ -654,6 +659,7 @@ class ReleaseComponentsTest(unittest.TestCase):
     def downgrade_to_v68(self):
         self.restore_pre_audit_kind()
         self.assertEqual(self.metadata["version"], 69)
+        self.replace_site_asset(HELM_INVENTORY["UNIFIED_IORI_CHART"], V67_PLATFORM_IORI.read_bytes())
         self.replace_site_asset(PLATFORM_KANAME_CHART, V68_PLATFORM_KANAME.read_bytes())
         self.metadata["version"] = 68
         self.update_bundle()
@@ -661,6 +667,7 @@ class ReleaseComponentsTest(unittest.TestCase):
     def downgrade_to_v67(self):
         self.assertEqual(self.metadata["version"], 69)
         self.restore_pre_audit_kind()
+        self.replace_site_asset(HELM_INVENTORY["UNIFIED_IORI_CHART"], V67_PLATFORM_IORI.read_bytes())
         self.replace_site_asset(PLATFORM_KANAME_CHART, V67_PLATFORM_KANAME.read_bytes())
         self.metadata["version"] = 67
         self.update_bundle()
@@ -2441,6 +2448,12 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.replace_site_asset(path, (SCRIPTS / "testdata/kind-v59-openbao.yaml").read_bytes())
         self.update_bundle()
         self.assertIn(f"unexpected Kind build registry input digest: {path}", self.verify().stderr)
+
+    def test_v69_rejects_the_pre_gateway_recipient_iori_chart(self):
+        path = HELM_INVENTORY["UNIFIED_IORI_CHART"]
+        self.replace_site_asset(path, V67_PLATFORM_IORI.read_bytes())
+        self.update_bundle()
+        self.assertIn(f"unexpected namespace chart digest: {path}", self.verify().stderr)
 
     def test_v69_rejects_the_v68_kaname_parent_chart(self):
         self.replace_site_asset(PLATFORM_KANAME_CHART, V68_PLATFORM_KANAME.read_bytes())

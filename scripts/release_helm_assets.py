@@ -356,6 +356,7 @@ PLATFORM_CHARTS_SHA256 = {
     68: V68_PLATFORM_CHARTS,
     69: {
         **V68_PLATFORM_CHARTS,
+        UNIFIED_IORI_CHART: "f9238343b3a81ec9879e5649cd0e56453684a71990ef61dae801300983edb7ed",
         "deploy/platform/helm/iori-kaname-0.2.0.tgz": "3a5ec98c8610b9cfd451e36b2ef1f5071461a3a331d3aa51160d5bbd1df2c39a",
     },
 }
