@@ -100,7 +100,7 @@ func (c *Coordinator) Discover(ctx context.Context) ([]SourceOrder, error) {
 	return c.target.discover(ctx)
 }
 
-func (t orderTarget) discover(ctx context.Context) ([]SourceOrder, error) {
+func (t orderTarget) read(ctx context.Context) (*ioriv1.ControllerTarget, error) {
 	if ctx == nil || ctx.Err() != nil {
 		return nil, dborderowner.ErrUnavailable
 	}
@@ -120,6 +120,14 @@ func (t orderTarget) discover(ctx context.Context) ([]SourceOrder, error) {
 		}
 	}
 	if err := t.checkController(); err != nil {
+		return nil, err
+	}
+	return target, nil
+}
+
+func (t orderTarget) discover(ctx context.Context) ([]SourceOrder, error) {
+	target, err := t.read(ctx)
+	if err != nil {
 		return nil, err
 	}
 	return projectTarget(target, t.scope, "service_account:"+t.controllerID, t.installation)

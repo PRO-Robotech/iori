@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"fmt"
 
+	"github.com/PRO-Robotech/iori/internal/fenceproof"
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
 	"github.com/PRO-Robotech/iori/internal/ownercontrol"
 	"github.com/PRO-Robotech/iori/internal/rolloutsampler"
@@ -26,6 +27,11 @@ import (
 type InstallationWorkloadFactory struct {
 	ProvisionIdentity func(ctx context.Context, query kubeobserve.WorkloadIdentityQuery, authorize func(context.Context) error) (kubeobserve.ProfileIdentityQuery, error)
 	Build             func(ctx context.Context, scope ownercontrol.Scope, componentID string, identity kubeobserve.ProfileIdentityQuery) (InstallationWorkloadEnrollment, error)
+
+	// ReconcileDatabaseScope optionally registers an existing Environment.
+	// The controller calls it serially and independently of workload effects.
+	// It must be idempotent and honor context cancellation.
+	ReconcileDatabaseScope func(context.Context, fenceproof.Address) error
 }
 
 // InstallationWorkloadEnrollment supplies one slot and its exact owner.

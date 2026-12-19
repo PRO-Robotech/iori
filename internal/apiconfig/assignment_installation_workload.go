@@ -33,13 +33,14 @@ const assignmentWorkloadEnvironmentLabel = "iori.pro-robotech.io/environment-id"
 // The installation supplies the dormant image, Kubernetes trust and exact
 // owner materials once. The native lifetimes and name come from each target.
 type assignmentControllerInstallationWorkload struct {
-	ClusterID           string                           `json:"clusterId"`
-	DormantImage        string                           `json:"dormantImage"`
-	KubernetesAudience  string                           `json:"kubernetesAudience"`
-	IdentityTokenFile   string                           `json:"identityTokenFile"`
-	DeploymentTokenFile string                           `json:"deploymentTokenFile"`
-	NativeAdmission     *assignmentNativeCreateAdmission `json:"nativeAdmission,omitempty"`
-	OrdinaryStatus      *assignmentInstallationStatus    `json:"ordinaryStatus,omitempty"`
+	DatabaseOrderRegistry *assignmentDatabaseOrderRegistry `json:"databaseOrderRegistry,omitempty"`
+	ClusterID             string                           `json:"clusterId"`
+	DormantImage          string                           `json:"dormantImage"`
+	KubernetesAudience    string                           `json:"kubernetesAudience"`
+	IdentityTokenFile     string                           `json:"identityTokenFile"`
+	DeploymentTokenFile   string                           `json:"deploymentTokenFile"`
+	NativeAdmission       *assignmentNativeCreateAdmission `json:"nativeAdmission,omitempty"`
+	OrdinaryStatus        *assignmentInstallationStatus    `json:"ordinaryStatus,omitempty"`
 }
 
 type assignmentInstallationStatus struct {
@@ -226,8 +227,13 @@ func (w *loadedAssignmentInstallationWorkload) factory(ctx context.Context, cfg 
 				deploymentUID, w.materialCreates.Begin)
 		}
 	}
+	reconcileDatabase, err := w.databaseOrderReconciler(cfg, transport, targets)
+	if err != nil {
+		return assignmentcontroller.InstallationWorkloadFactory{}, err
+	}
 	return assignmentcontroller.InstallationWorkloadFactory{
-		ProvisionIdentity: provisioner.Ensure,
+		ReconcileDatabaseScope: reconcileDatabase,
+		ProvisionIdentity:      provisioner.Ensure,
 		Build: func(ctx context.Context, scope ownercontrol.Scope, component string, identity kubeobserve.ProfileIdentityQuery,
 		) (assignmentcontroller.InstallationWorkloadEnrollment, error) {
 			var empty assignmentcontroller.InstallationWorkloadEnrollment

@@ -66,12 +66,13 @@ type installationWorkerEvent struct {
 }
 
 type installationScheduler struct {
-	targets       map[string]*queuedInstallationTarget
-	apps          map[installationApplication]bool
-	preparing     map[string]bool
-	sequence      uint64
-	refreshTurns  int
-	rediscovering installationApplication
+	targets        map[string]*queuedInstallationTarget
+	apps           map[installationApplication]bool
+	preparing      map[string]bool
+	sequence       uint64
+	refreshTurns   int
+	rediscovering  installationApplication
+	databaseScopes *installationDatabaseScopeWorker
 }
 
 func (c *Controller) runNativeInstallation(ctx context.Context, interval time.Duration, emit func(Event), observe func(error)) error {
@@ -86,9 +87,13 @@ func (c *Controller) runNativeInstallation(ctx context.Context, interval time.Du
 	events := make(chan installationWorkerEvent, 2*installationWorkers)
 	workers.Go(func() { c.listNativeInstallation(ctx, interval, listings) })
 	scheduler := installationScheduler{
-		targets:   make(map[string]*queuedInstallationTarget),
-		apps:      make(map[installationApplication]bool),
-		preparing: make(map[string]bool),
+		targets:        make(map[string]*queuedInstallationTarget),
+		apps:           make(map[installationApplication]bool),
+		preparing:      make(map[string]bool),
+		databaseScopes: newInstallationDatabaseScopeWorker(c.account.workloadFactory.ReconcileDatabaseScope),
+	}
+	if scheduler.databaseScopes != nil {
+		workers.Go(func() { scheduler.databaseScopes.run(ctx) })
 	}
 
 	available := false
@@ -472,6 +477,7 @@ func (s *installationScheduler) accept(now time.Time, candidates []targetCandida
 			delete(s.targets, id)
 		}
 	}
+	s.databaseScopes.accept(now, candidates)
 	return nil
 }
 
