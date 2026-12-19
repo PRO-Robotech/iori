@@ -15,6 +15,19 @@
       <p><label>Пароль <input name="password" type="password" autocomplete="current-password" required></label></p>
       <p id="otp-field"><label>Код приложения-аутентификатора (если настроено) <input name="otp" type="password" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}"></label></p>
       <button id="credentials-submit" type="submit">Войти</button>
+      <button id="forgot-password" type="button" hidden>Забыли пароль?</button>
+    </form>
+    <form id="password-recovery" method="post" hidden>
+      <p><label>Электронная почта <input name="email" type="email" autocomplete="username" required></label></p>
+      <fieldset id="recovery-fields" hidden disabled>
+        <legend>Новый пароль</legend>
+        <p><label>Код из письма <input name="code" type="password" autocomplete="off" required></label></p>
+        <p><label>Новый пароль <input name="newPassword" type="password" autocomplete="new-password" required></label></p>
+        <p><label>Повторите пароль <input name="confirmPassword" type="password" autocomplete="new-password" required></label></p>
+      </fieldset>
+      <button id="recovery-submit" type="submit">Запросить код</button>
+      <button id="recovery-again" type="button" hidden>Другой адрес или новый код</button>
+      <button id="recovery-cancel" type="button">Вернуться ко входу</button>
     </form>
     <form id="verification" method="post" hidden>
       <p><label>Код из письма <input name="code" autocomplete="one-time-code" required></label></p>
@@ -31,8 +44,9 @@
         <p>Добавьте Kaname в приложении-аутентификаторе. Выберите ручной ввод ключа и тип «По времени».</p>
         <p>Ключ для настройки <code id="totp-secret"></code></p>
       </section>
-      <p><label>Текущий код из приложения <input name="code" type="password" inputmode="numeric" autocomplete="off" pattern="[0-9]{6}" maxlength="6" required></label></p>
+      <p><label><span id="factor-label">Текущий код из приложения</span> <input name="code" type="password" inputmode="numeric" autocomplete="off" maxlength="6" required></label></p>
       <button type="submit">Подтвердить код</button>
+      <button id="switch-factor" type="button" hidden>Использовать резервный код</button>
     </form>
     <section id="backup-codes" hidden>
       <h2>Резервные коды восстановления</h2>

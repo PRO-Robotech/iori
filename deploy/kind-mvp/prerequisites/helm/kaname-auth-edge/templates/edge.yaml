@@ -133,7 +133,7 @@ spec:
     - matches:
         - method: GET
           path: {type: Exact, value: /iam/v1/auth/csrf}
-        {{- range $verb := list "register" "login" "verify-email" "verify-email/confirm" "logout" }}
+        {{- range $verb := list "register" "login" "verify-email" "verify-email/confirm" "recovery" "recovery/complete" "logout" }}
         - method: POST
           path: {type: Exact, value: {{ printf "/iam/v1/auth/%s" $verb | quote }}}
         {{- end }}

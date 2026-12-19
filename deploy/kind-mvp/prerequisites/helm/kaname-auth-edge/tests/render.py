@@ -36,6 +36,8 @@ PROTECTED = {
     ("POST", "/iam/v1/auth/login"),
     ("POST", "/iam/v1/auth/verify-email"),
     ("POST", "/iam/v1/auth/verify-email/confirm"),
+    ("POST", "/iam/v1/auth/recovery"),
+    ("POST", "/iam/v1/auth/recovery/complete"),
     ("POST", "/iam/v1/auth/logout"),
 }
 ISSUING = {
