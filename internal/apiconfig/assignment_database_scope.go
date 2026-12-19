@@ -106,10 +106,10 @@ func (w *loadedAssignmentInstallationWorkload) openDatabaseOrderScope(cfg assign
 		if err != nil {
 			return empty, err
 		}
-		if runtime.Owner.Targets != nil {
-			return empty, dborderowner.ErrInvalid
+		runtime, err = w.bindAssignmentDatabaseAuthorities(preparing, *registry, binding, runtime)
+		if err != nil {
+			return empty, err
 		}
-		runtime.Owner.Targets = registry.Targets
 		if leaseLimit.Before(expires) {
 			expires = leaseLimit
 		}
