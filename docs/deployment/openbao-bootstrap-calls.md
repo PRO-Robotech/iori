@@ -251,6 +251,8 @@ Envoy передаёт эти публичные маршруты в `Service/io
 | Каталог Kaname | HTTPS к `kaname.prt-kaname.svc.cluster.local:9098`. |
 | Проверка доступа gateway | Внутренний IAM gRPC на `kaname-internal.prt-kaname.svc.cluster.local:9091` и HTTPS introspection на `:9097/internal/tokens/introspect` с отдельной клиентской TLS-идентичностью. Проверки API Iori и каталога имеют разные `aud` и client ID. |
 
+В родительском чарте Kaname из пакета v68 параметр `authEdge.projectCreationEnabled` включает точный `POST /iam/v1/projects` для запросов с `Content-Type: application/json` и Bearer-токеном, а также `GET /operations/<id>` для идентификаторов операций Kaname с префиксом `iop`. Для включения нужны `authEdge.enabled` и `authEdge.catalogReadsEnabled`. При отключении создания проектов чтение операции остаётся доступно, если включён профиль регистрации дочерних ресурсов, членства или выдачи прав на Project. [Шаблон HTTPRoute](../../deploy/platform/kaname/templates/auth-edge.yaml).
+
 ## Как активируется вход пользователей в OpenBao
 
 [openbao-authorization-controller](../../internal/kindidentity/bao_authorization.go) — установочный Job в `prt-openbao`. Вход для workload и параметры двух JWT-методов создаются раньше при инициализации OpenBao. Для пользовательской роли нужен ID зарегистрированного клиента `vault`.

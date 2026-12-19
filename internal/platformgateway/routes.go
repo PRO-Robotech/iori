@@ -199,6 +199,7 @@ var kanameIssuer = routeGroup{backend: Issuer, rules: []routeRule{
 var kanameCatalog = routeGroup{backend: Catalog, protected: true, rules: []routeRule{
 	exact(http.MethodGet, "/iam/v1/me", "AuthorizeService_WhoAmI"),
 	exact(http.MethodGet, "/iam/v1/projects", "KanameCatalog_ListProjects"),
+	exact(http.MethodPost, "/iam/v1/projects", "ProjectService_Create"),
 	exact(http.MethodPost, "/iam/v1/memberships", "MembershipService_Create"),
 	exact(http.MethodGet, "/iam/v1/me/memberships", "MembershipService_ListMine"),
 	exact(http.MethodPost, "/iam/v1/childRegistrations:register", "ChildRegistrationService_Register"),

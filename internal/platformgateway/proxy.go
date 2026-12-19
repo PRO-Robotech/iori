@@ -391,7 +391,7 @@ func writeGatewayFailure(w http.ResponseWriter, route Route, err error) {
 	case errors.Is(err, ErrStepUp):
 		classified = apierror.InsufficientAuthentication()
 		acr := "1"
-		if route.Backend == Catalog {
+		if route.Backend == Catalog && route.Name != "ProjectService_Create" {
 			acr = "2"
 		}
 		w.Header().Set("WWW-Authenticate", `Bearer error="insufficient_user_authentication", acr_values="`+acr+`"`)

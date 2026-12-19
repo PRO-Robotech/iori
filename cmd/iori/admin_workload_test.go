@@ -222,7 +222,7 @@ func TestAdminWorkloadGrantReadOutcomes(t *testing.T) {
 func TestAdminWorkloadGrantOperationDeadlineIsDistinct(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		started := time.Now()
-		err := waitAdminProjectGrant(t.Context(), func(context.Context) (bool, error) {
+		err := waitKanameOperation(t.Context(), func(context.Context) (bool, error) {
 			return false, nil
 		})
 		var timeout *adminProjectPollTimeoutError
@@ -232,7 +232,7 @@ func TestAdminWorkloadGrantOperationDeadlineIsDistinct(t *testing.T) {
 
 		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 		defer cancel()
-		err = waitAdminProjectGrant(ctx, func(context.Context) (bool, error) {
+		err = waitKanameOperation(ctx, func(context.Context) (bool, error) {
 			return false, nil
 		})
 		if errors.As(err, &timeout) || !errors.Is(err, context.DeadlineExceeded) {

@@ -39,6 +39,9 @@ V55_KANAME_INSTALLATION = "deploy/kind-mvp/prerequisites/helm/kaname-installatio
 V56_KANAME_INSTALLATION = "deploy/kind-mvp/prerequisites/helm/kaname-installation-0.1.15.tgz"
 V57_KANAME_INSTALLATION = "deploy/kind-mvp/prerequisites/helm/kaname-installation-0.1.19.tgz"
 V59_KANAME_INSTALLATION = "deploy/kind-mvp/prerequisites/helm/kaname-installation-0.1.20.tgz"
+PLATFORM_KANAME_CHART = "deploy/platform/helm/iori-kaname-0.2.0.tgz"
+# Canonical namespace package from v67 source commit 4ae1f0153938b357f0b920c81ab57b958ed1a277.
+V67_PLATFORM_KANAME = SCRIPTS / "testdata/iori-kaname-v67-0.2.0.tgz"
 MANAGED_HTTPS_ISSUER_CHART = "deploy/kind-mvp/prerequisites/helm/managed-https-issuer"
 KANAME_RUNTIME_BUILDER = "scripts/build-kind-kaname-oci.py"
 KANAME_RUNTIME_PATCH = "deploy/kind-mvp/prerequisites/kaname-runtime/patches/openbao-private-material.patch"
@@ -271,6 +274,7 @@ class HelmAssetInventoryTest(unittest.TestCase):
             (64, "dce1c07deced89fb9019c449c882334dd03dca37609cc0c39c5da8f8f5a30abd"),
             (65, "0a7eda56779102e93c16c31eef5ff3cc2b6c6a4c0ccb5924c5e73dfe480ccc57"),
             (66, "08339afa8de7570bc9056dc926bb3cbba4c05713467089a4529fe8c35b430f62"),
+            (67, "8d37858801a06491946cf18284b2e59ecfc23eebb5451fbbe1818f5f92331c91"),
         ):
             with self.subTest(version=version):
                 manifest = "".join(f"{digest}  {path}\n" for path, digest in sorted(charts[version].items()))
@@ -324,6 +328,22 @@ class HelmAssetInventoryTest(unittest.TestCase):
         self.assertEqual(pins[67].keys(), pins[66].keys())
         changed = {name for name, digest in pins[67].items() if digest != pins[66][name]}
         self.assertEqual(changed, {"scope_provider.sql"})
+        manifest = "".join(f"{digest}  {name}\n" for name, digest in sorted(pins[67].items()))
+        self.assertEqual(hashlib.sha256(manifest.encode("ascii")).hexdigest(),
+                         "49407f0bfc9240fe39fc6c55ea0c15625302a9e84d1cf7150ae04f96495e6079")
+
+    def test_v68_repins_only_the_kaname_parent_chart(self):
+        charts = HELM_INVENTORY["PLATFORM_CHARTS_SHA256"]
+        self.assertEqual(charts[68].keys(), charts[67].keys())
+        self.assertEqual({path for path, digest in charts[68].items() if digest != charts[67][path]},
+                         {PLATFORM_KANAME_CHART})
+        self.assertEqual(charts[68][PLATFORM_KANAME_CHART],
+                         "bf3a620915c5b48754443ab13498de80282b10ac72d817db7b234b1dc59f4346")
+        for name in ("KIND_INSTALL_PLAN_SHA256", "KIND_BUILD_REGISTRY_SHA256",
+                     "OPENBAO_BINDING_LEASE_SQL_SHA256", "DATABASE_ORDER_SCOPE_SQL_SHA256"):
+            self.assertEqual(HELM_INVENTORY[name][68], HELM_INVENTORY[name][67])
+        inventory = HELM_INVENTORY["helm_assets_for_version"]
+        self.assertEqual(inventory(68), inventory(67))
 
     def test_v52_registers_the_iori_and_openbao_jwt_sources(self):
         jwt_root = "deploy/kind-mvp/prerequisites/helm/openbao-jwt-bootstrap"
@@ -365,7 +385,7 @@ class HelmAssetInventoryTest(unittest.TestCase):
             "deploy/kind-mvp/prerequisites/kaname/patches/private-agent-socket.patch",
             "deploy/kind-mvp/prerequisites/kaname/templates/bao-private-agent.yaml",
         })
-        for version in range(52, 68):
+        for version in range(52, 69):
             with self.subTest(version=version):
                 self.assertIn(KANAME_RUNTIME_BUILDER, inventory(version))
 
@@ -594,9 +614,15 @@ class ReleaseComponentsTest(unittest.TestCase):
                          "02a4d3cf2d2f07699d02e286af26e715d06309a313358ca3f277728700175444")
         return previous
 
+    def downgrade_to_v67(self):
+        self.assertEqual(self.metadata["version"], 68)
+        self.replace_site_asset(PLATFORM_KANAME_CHART, V67_PLATFORM_KANAME.read_bytes())
+        self.metadata["version"] = 67
+        self.update_bundle()
+
     def downgrade_to_v59(self):
         version = self.metadata["version"]
-        self.assertIn(version, (60, 61, 62, 63, 64, 65, 66, 67))
+        self.assertIn(version, (60, 61, 62, 63, 64, 65, 66, 67, 68))
         if version >= 62:
             self.remove_last_migration(DATABASE_ORDER_SCOPE_PROVIDER_MIGRATION, "databaseOrderScopeProviderSQL")
         inventory = HELM_INVENTORY["helm_assets_for_version"]
@@ -2184,17 +2210,22 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertEqual(patch.splitlines().count(b"+++ b/internal/migrations/20261217140000_authority_ticket_receipts.sql"), 1)
         self.assertIn(f"Kaname runtime patch SHA-256 {hashlib.sha256(patch).hexdigest()}", provenance)
 
-    def test_v67_namespace_charts_are_pinned_and_every_documented_path_exists(self):
-        self.assertEqual(self.metadata["version"], 67)
+    def test_v68_namespace_charts_are_pinned_and_every_documented_path_exists(self):
+        self.assertEqual(self.metadata["version"], 68)
         verified = self.verify()
         self.assertEqual(verified.returncode, 0, verified.stderr)
         rendered = self.render()
         self.assertEqual(rendered.returncode, 0, rendered.stderr)
-        charts = HELM_INVENTORY["PLATFORM_CHARTS_SHA256"][67]
+        charts = HELM_INVENTORY["PLATFORM_CHARTS_SHA256"][68]
         self.assertEqual(len(charts), 11)
         for name, digest in charts.items():
             self.assertEqual(hashlib.sha256((self.bundle / name).read_bytes()).hexdigest(), digest)
             self.assertEqual(self.metadata["siteAssets"][name], {"path": name, "sha256": digest})
+        with tarfile.open(self.bundle / PLATFORM_KANAME_CHART, "r:gz") as archive:
+            for name in ("templates/auth-edge.yaml", "values.yaml"):
+                with archive.extractfile(f"iori-kaname/{name}") as packaged:
+                    source = SCRIPTS.parent / "deploy/platform/kaname" / name
+                    self.assertEqual(packaged.read(), source.read_bytes())
         chart = self.bundle / HELM_INVENTORY["UNIFIED_IORI_CHART"]
         with tarfile.open(chart, "r:gz") as archive:
             with archive.extractfile("iori/templates/assignment-controller.yaml") as packaged:
@@ -2237,10 +2268,10 @@ class ReleaseComponentsTest(unittest.TestCase):
                                        *sorted((providers / "helm").glob("*/README.md")),
                                        providers / "kaname/README.md")
 
-    def test_v67_pins_the_database_order_sql_from_its_canonical_sources(self):
+    def test_v68_pins_the_database_order_sql_from_its_canonical_sources(self):
         chart = self.bundle / HELM_INVENTORY["UNIFIED_IORI_CHART"]
         pins = {
-            **HELM_INVENTORY["DATABASE_ORDER_SCOPE_SQL_SHA256"][67],
+            **HELM_INVENTORY["DATABASE_ORDER_SCOPE_SQL_SHA256"][68],
             **HELM_INVENTORY["V63_DATABASE_ORDER_WAL_SQL_SHA256"],
         }
         with tarfile.open(chart, mode="r:gz") as archive:
@@ -2256,7 +2287,7 @@ class ReleaseComponentsTest(unittest.TestCase):
                         self.assertEqual(self.metadata["siteAssets"][path], {"path": path, "sha256": digest})
 
             path = HELM_INVENTORY["OPENBAO_BINDING_LEASE_SQL"]
-            digest = HELM_INVENTORY["OPENBAO_BINDING_LEASE_SQL_SHA256"][67]
+            digest = HELM_INVENTORY["OPENBAO_BINDING_LEASE_SQL_SHA256"][68]
             source = (SCRIPTS.parent / path).read_bytes()
             member = f"iori/files/kind/sql/database-order/{Path(path).name}"
             with archive.extractfile(member) as packaged:
@@ -2266,11 +2297,12 @@ class ReleaseComponentsTest(unittest.TestCase):
             self.assertEqual(self.metadata["siteAssets"][path], {"path": path, "sha256": digest})
 
         verify = HELM_INVENTORY["verify_database_order_sql"]
+        verify(self.bundle, 68)
         verify(self.bundle, 67)
         with self.assertRaisesRegex(ValueError, r"unexpected database order bootstrap SQL digest: .*/scope_provider\.sql"):
             verify(self.bundle, 66)
 
-    def test_v67_rejects_the_rechecksummed_openbao_binding_lease_sql_source(self):
+    def test_v68_rejects_the_rechecksummed_openbao_binding_lease_sql_source(self):
         path = HELM_INVENTORY["OPENBAO_BINDING_LEASE_SQL"]
         self.replace_site_asset(path, (self.bundle / path).read_bytes() + b"\n")
         self.update_bundle()
@@ -2326,8 +2358,8 @@ class ReleaseComponentsTest(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(f"missing packaged Kind instruction {reason}", result.stderr)
 
-    def test_v67_rechecksummed_chart_plan_or_kyverno_helper_is_rejected(self):
-        charts = HELM_INVENTORY["PLATFORM_CHARTS_SHA256"][67]
+    def test_v68_rechecksummed_chart_plan_or_kyverno_helper_is_rejected(self):
+        charts = HELM_INVENTORY["PLATFORM_CHARTS_SHA256"][68]
         for name, expected in [
             *((path, "unexpected namespace chart digest") for path in charts),
             ("deploy/platform/installations.json", "unexpected namespace installation plan"),
@@ -2341,19 +2373,48 @@ class ReleaseComponentsTest(unittest.TestCase):
                 self.assertIn(expected, self.verify().stderr)
                 self.replace_site_asset(name, original)
 
-    def test_v67_rejects_the_archived_package_versions_and_kind_profile(self):
+    def test_v68_rejects_the_archived_package_versions_and_kind_profile(self):
         charts = HELM_INVENTORY["PLATFORM_CHARTS_SHA256"]
-        for archived_version in (60, 61, 62, 63, 64, 65, 66):
+        for archived_version in range(60, 68):
             with self.subTest(version=archived_version):
-                chart = next(path for path, pin in charts[archived_version].items() if charts[67][path] != pin)
+                chart = next(path for path, pin in charts[archived_version].items() if charts[68][path] != pin)
                 self.metadata["version"] = archived_version
                 self.update_bundle()
                 self.assertIn(f"unexpected namespace chart digest: {chart}", self.verify().stderr)
-        self.metadata["version"] = 67
+        self.metadata["version"] = 68
         path = "deploy/kind-mvp/prerequisites/kind-openbao.yaml"
         self.replace_site_asset(path, (SCRIPTS / "testdata/kind-v59-openbao.yaml").read_bytes())
         self.update_bundle()
         self.assertIn(f"unexpected Kind build registry input digest: {path}", self.verify().stderr)
+
+    def test_v68_rejects_the_v67_kaname_parent_chart(self):
+        self.replace_site_asset(PLATFORM_KANAME_CHART, V67_PLATFORM_KANAME.read_bytes())
+        self.update_bundle()
+        self.assertIn(f"unexpected namespace chart digest: {PLATFORM_KANAME_CHART}", self.verify().stderr)
+
+    def test_v67_archive_opens_with_its_pinned_kaname_parent_chart(self):
+        self.downgrade_to_v67()
+        archive = self.root / "release-v67.tar.gz"
+        with tarfile.open(archive, "w:gz") as packaged:
+            for path in sorted(self.bundle.iterdir()):
+                packaged.add(path, arcname=path.name)
+        args = argparse.Namespace(
+            archive=archive, destination=self.root / "installed", revision=REVISION,
+            archive_sha256=hashlib.sha256(archive.read_bytes()).hexdigest(),
+        )
+        opener = runpy.run_path(str(SCRIPTS / "open-release-archive.py"))["open_bundle"]
+
+        def verify(open_args, bundle):
+            verified = self.run_script("verify-release-components.py", bundle, "--revision", open_args.revision)
+            self.assertEqual(verified.returncode, 0, verified.stderr)
+
+        with patch.dict(opener.__globals__, {"verify_signature": verify}):
+            self.assertEqual(opener(args), args.destination)
+        self.assertEqual((args.destination / PLATFORM_KANAME_CHART).read_bytes(),
+                         V67_PLATFORM_KANAME.read_bytes())
+        self.release = args.destination / "release.json"
+        rendered = self.render()
+        self.assertEqual(rendered.returncode, 0, rendered.stderr)
 
     def test_v63_rejects_missing_or_misdirected_service_checks(self):
         name = HELM_INVENTORY["KIND_RUNBOOK"]
@@ -2620,8 +2681,8 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.update_bundle()
         self.assertIn("unexpected Kind chart digest", self.verify().stderr)
 
-    def test_v67_requires_one_combined_acceptance_for_all_seven_scenarios(self):
-        self.assertEqual(self.metadata["version"], 67)
+    def test_v68_requires_one_combined_acceptance_for_all_seven_scenarios(self):
+        self.assertEqual(self.metadata["version"], 68)
         source = (self.bundle / "deploy/iori/tests/accept_openbao_kind.py").read_text(encoding="utf-8")
         scenarios, = (statement.value for statement in ast.parse(source).body
                       if isinstance(statement, ast.Assign) and any(isinstance(target, ast.Name)
@@ -3535,7 +3596,7 @@ class ReleaseComponentsTest(unittest.TestCase):
                 self.assertRegex(result.stderr, "invalid native component metadata|release evidence does not match bundle")
 
     def test_rejects_unknown_or_noninteger_versions(self):
-        for version in (68, "67", 67.0, True):
+        for version in (69, "68", 68.0, True):
             with self.subTest(version=version):
                 self.metadata["version"] = version
                 self.update_bundle()
@@ -5188,8 +5249,12 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertEqual(self.metadata["version"], 53)
         self.assert_signed_evidence_requires_component(V41_COMPONENTS)
 
+    def test_v68_signed_evidence_keeps_the_v67_component_set(self):
+        self.assertEqual(self.metadata["version"], 68)
+        self.assert_signed_evidence_requires_component(V41_COMPONENTS)
+
     def test_v67_signed_evidence_keeps_the_v66_component_set(self):
-        self.assertEqual(self.metadata["version"], 67)
+        self.downgrade_to_v67()
         self.assert_signed_evidence_requires_component(V41_COMPONENTS)
 
     def test_v59_signed_evidence_keeps_the_v58_component_set(self):

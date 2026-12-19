@@ -102,6 +102,7 @@ var primaryPermissions = map[string]permission{
 var catalogPermissions = map[string]permission{
 	"AuthorizeService_WhoAmI":           {source: serviceDecision, level: 1},
 	"KanameCatalog_ListProjects":        {source: serviceDecision, level: 1},
+	"ProjectService_Create":             exactPermission(bodyParent, "account", "editor", ""),
 	"MembershipService_Create":          {source: bodyParent, kind: "account", relation: "editor", level: 2},
 	"MembershipService_ListMine":        {source: serviceDecision, level: 1},
 	"ChildRegistrationService_Register": exactPermission(bodyParent, "project", "admin", ""),
@@ -277,6 +278,8 @@ func readParent(route Route, r *http.Request) (string, error) {
 		msg = &ioriv1.CreateEnvironmentRequest{}
 	case "SecretService_Create", "ConfigService_Create":
 		msg = &ioriv1.CreateVaultItemRequest{}
+	case "ProjectService_Create":
+		msg = &iamv1.CreateProjectRequest{}
 	case "MembershipService_Create":
 		msg = &iamv1.CreateMembershipRequest{}
 	case "ServiceAccountService_Create":
@@ -299,6 +302,8 @@ func readParent(route Route, r *http.Request) (string, error) {
 		return req.GetApplicationId(), nil
 	case *ioriv1.CreateVaultItemRequest:
 		return req.GetEnvironmentId(), nil
+	case *iamv1.CreateProjectRequest:
+		return req.GetAccountId(), nil
 	case *iamv1.CreateMembershipRequest:
 		return req.GetAccountId(), nil
 	case *iamv1.CreateServiceAccountRequest:

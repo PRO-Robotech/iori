@@ -776,7 +776,8 @@ class BaoInstallTests(CNPGMutualTLS):
             ("GET", "/iam/v1/auth/csrf"), ("POST", "/iam/v1/auth/login"), ("POST", "/iam/v1/auth/step-up"),
             ("POST", "/iam/v1/auth/recovery"), ("POST", "/iam/v1/auth/recovery/complete"),
             ("GET", "/.well-known/oauth-authorization-server"), ("GET", "/iam/v1/authorize"), ("POST", "/iam/v1/token"),
-            ("GET", "/iam/v1/me"), ("GET", "/iam/v1/projects"), ("POST", "/iam/v1/memberships"),
+            ("GET", "/iam/v1/me"), ("GET", "/iam/v1/projects"), ("POST", "/iam/v1/projects"),
+            ("GET", "^/operations/iop[0-9a-hjkmnp-tv-z]{17}$"), ("POST", "/iam/v1/memberships"),
             ("POST", "/iam/v1/childRegistrations:register"), ("POST", "/iam/v1/serviceAccounts"),
             ("POST", "/iam/v1/accessBindings"),
         }.issubset(proxied))

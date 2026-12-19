@@ -121,6 +121,7 @@ authEdge:
   hostname: kaname.prt-kaname.svc.cluster.local
   port: 9096
   catalogReadsEnabled: true
+  projectCreationEnabled: true
   childRegistrationEnabled: true
   membership:
     enabled: true

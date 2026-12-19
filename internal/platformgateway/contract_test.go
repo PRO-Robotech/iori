@@ -6,10 +6,13 @@ package platformgateway
 import (
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 
+	authzv1 "github.com/PRO-Robotech/corelib/api/corelib/authz/v1"
 	operation "github.com/PRO-Robotech/corelib/api/corelib/operation"
+	iamv1 "github.com/PRO-Robotech/kaname/pkg/api/kaname/cloud/iam/v1"
 	"go.yaml.in/yaml/v3"
 	httpannotations "google.golang.org/genproto/googleapis/api/annotations"
 	"google.golang.org/protobuf/proto"
@@ -132,6 +135,28 @@ func TestIoriRoutesFollowProtobufHTTPBindings(t *testing.T) {
 	}
 	if count != 32 {
 		t.Errorf("checked %d bindings, want 30 Iori and 2 shared operation bindings", count)
+	}
+}
+
+func TestProjectCreateFollowsKanameProtobufContract(t *testing.T) {
+	method := iamv1.File_kaname_cloud_iam_v1_project_service_proto.Services().ByName("ProjectService").Methods().ByName("Create")
+	if method.Input() != (&iamv1.CreateProjectRequest{}).ProtoReflect().Descriptor() ||
+		method.Output() != (&operation.Operation{}).ProtoReflect().Descriptor() {
+		t.Fatal("Kaname project create request or operation type changed")
+	}
+	options := method.Options()
+	binding, _ := proto.GetExtension(options, httpannotations.E_Http).(*httpannotations.HttpRule)
+	if binding.GetPost() != "/iam/v1/projects" || binding.GetBody() != "*" || len(binding.GetAdditionalBindings()) != 0 {
+		t.Fatalf("unexpected Kaname project create HTTP binding: %v", binding)
+	}
+	const routeName = "ProjectService_Create"
+	assertMatchedRoute(t, routeTestHosts.Kaname, http.MethodPost, binding.GetPost(), Route{Backend: Catalog, Protected: true, Name: routeName})
+	scope, _ := proto.GetExtension(options, authzv1.E_ScopeExtractor).(*authzv1.ScopeExtractor)
+	rule := catalogPermissions[routeName]
+	if rule.source != bodyParent || rule.kind != scope.GetObjectType() || scope.GetFromRequestField() != "account_id" ||
+		scope.GetObjectTypeFromRequestField() != "" || rule.relation != proto.GetExtension(options, authzv1.E_RequiredRelation) ||
+		strconv.Itoa(rule.level) != proto.GetExtension(options, authzv1.E_RequiredAcrMin) {
+		t.Fatalf("gateway project create policy differs from Kaname: %+v", rule)
 	}
 }
 

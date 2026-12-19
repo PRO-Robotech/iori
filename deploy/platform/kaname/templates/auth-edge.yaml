@@ -1,6 +1,6 @@
 {{- $edge := .Values.authEdge -}}
 {{- if $edge -}}
-{{- if omit $edge "enabled" "hostname" "port" "catalogReadsEnabled" "childRegistrationEnabled" "membership" "projectGrants" }}
+{{- if omit $edge "enabled" "hostname" "port" "catalogReadsEnabled" "projectCreationEnabled" "childRegistrationEnabled" "membership" "projectGrants" }}
   {{- fail "kaname-auth-edge accepts only hostname, port and route profile settings." }}
 {{- end }}
 {{- if not (kindIs "bool" $edge.enabled) }}
@@ -8,6 +8,12 @@
 {{- end }}
 {{- if not (kindIs "bool" $edge.catalogReadsEnabled) }}
   {{- fail "kaname-auth-edge.catalogReadsEnabled must be a boolean" }}
+{{- end }}
+{{- if not (kindIs "bool" $edge.projectCreationEnabled) }}
+  {{- fail "kaname-auth-edge.projectCreationEnabled must be a boolean" }}
+{{- end }}
+{{- if and $edge.projectCreationEnabled (not (and $edge.enabled $edge.catalogReadsEnabled)) }}
+  {{- fail "kaname-auth-edge.projectCreationEnabled requires the enabled Auth Edge and catalogReadsEnabled" }}
 {{- end }}
 {{- if not (kindIs "bool" $edge.childRegistrationEnabled) }}
   {{- fail "kaname-auth-edge.childRegistrationEnabled must be a boolean" }}
@@ -143,6 +149,13 @@ spec:
         - method: GET
           path: {type: Exact, value: /iam/v1/projects}
         {{- end }}
+        {{- if $edge.projectCreationEnabled }}
+        - method: POST
+          path: {type: Exact, value: /iam/v1/projects}
+          headers:
+            - {type: Exact, name: Content-Type, value: application/json}
+            - {type: RegularExpression, name: Authorization, value: '(?i)^bearer [A-Za-z0-9._~-]+$'}
+        {{- end }}
         {{- if $membership.enabled }}
         - method: POST
           path: {type: Exact, value: /iam/v1/memberships}
@@ -168,7 +181,7 @@ spec:
           headers:
             - {type: RegularExpression, name: Authorization, value: '(?i)^bearer [A-Za-z0-9._~-]+$'}
         {{- end }}
-        {{- if or $stepUp $edge.childRegistrationEnabled }}
+        {{- if or $stepUp $edge.childRegistrationEnabled $edge.projectCreationEnabled }}
         - method: GET
           path: {type: RegularExpression, value: '^/operations/iop[0-9a-hjkmnp-tv-z]{17}$'}
         {{- end }}

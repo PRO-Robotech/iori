@@ -25,7 +25,7 @@ import (
 
 const adminProjectPollTimeout = 25 * time.Second
 
-var errAdminProjectPollDeadline = errors.New("Kaname project grant polling deadline")
+var errAdminProjectPollDeadline = errors.New("Kaname operation polling deadline")
 
 type adminProjectPollTimeoutError struct{ error }
 
@@ -157,7 +157,7 @@ func completeAdminProjectGrant(ctx context.Context, client *ioriclient.ChildRegi
 	if state.Done {
 		return state.Ticket, true, nil
 	}
-	if err := waitAdminProjectGrant(ctx, func(ctx context.Context) (bool, error) {
+	if err := waitKanameOperation(ctx, func(ctx context.Context) (bool, error) {
 		return client.PollProjectGrant(ctx, subject, grant, state.Ticket)
 	}); err != nil {
 		return state.Ticket, false, err
@@ -173,7 +173,7 @@ func releaseUnsubmittedAdminProjectGrant(file string, cause error) error {
 	return cause
 }
 
-func waitAdminProjectGrant(ctx context.Context, poll func(context.Context) (bool, error)) (err error) {
+func waitKanameOperation(ctx context.Context, poll func(context.Context) (bool, error)) (err error) {
 	ctx, cancel := context.WithTimeoutCause(ctx, adminProjectPollTimeout, errAdminProjectPollDeadline)
 	defer cancel()
 	defer func() {

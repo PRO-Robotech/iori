@@ -20,7 +20,7 @@ func showHelp(args []string, inside bool, stdout, stderr io.Writer) int {
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
 		prefix = args[0]
 		switch args[0] {
-		case "profile", "auth", "app", "env", "spec", "audit", "operation", "image", "secret", "config", "logs":
+		case "profile", "auth", "project", "app", "env", "spec", "audit", "operation", "image", "secret", "config", "logs":
 			if len(args) > 1 && !strings.HasPrefix(args[1], "-") {
 				prefix += " " + args[1]
 			}
@@ -59,6 +59,8 @@ func showHelp(args []string, inside bool, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "Inspect credentials locally. This does not test access to a project or an environment.")
 	case "deploy":
 		fmt.Fprintln(stdout, "Validate the spec before deployment. Save an intent file to resume the same request after an interruption.")
+	case "project", "project create":
+		fmt.Fprintln(stdout, "Select an account with get accounts. Repeat the same command and intent file to check an accepted operation without submitting it again.")
 	case "describe":
 		fmt.Fprintln(stdout, "Show registration, the saved revision, its exact status and next action. Use env/ENV_ID or env ENV_ID.")
 	case "status":

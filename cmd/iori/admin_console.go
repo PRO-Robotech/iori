@@ -246,7 +246,13 @@ func adminSession(ctx context.Context, root string, p profile, stdin io.Reader, 
 			}
 			exit = runAdminWeb(ctx, args[1:], stdout, stderr)
 		case "project":
-			exit = runAdminProject(ctx, args[1:], stdout, stderr)
+			if len(args) < 2 || args[1] != "create" {
+				exit = runAdminProject(ctx, args[1:], stdout, stderr)
+			} else if attached {
+				exit = runAttachedAdminCommand(ctx, args, stdout, stderr)
+			} else {
+				exit = runStandardCommand(ctx, args, true, stdout, stderr)
+			}
 		case "workload":
 			if !attached {
 				fmt.Fprintln(stderr, "Workload commands require iori admin attach console.")

@@ -12,6 +12,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -24,7 +25,7 @@ type policyAuthority struct {
 	authError, checkError error
 	token                 string
 	queries               []string
-	allow                 string
+	allow, allowObject    string
 }
 
 func policyUser() *policyAuthority {
@@ -40,7 +41,7 @@ func (a *policyAuthority) Check(ctx context.Context, actor access.Actor, object,
 		return false, errors.New("unbound permission check")
 	}
 	a.queries = append(a.queries, object+"#"+relation)
-	return relation == a.allow, a.checkError
+	return relation == a.allow && (a.allowObject == "" || object == a.allowObject), a.checkError
 }
 
 func TestProtectedMethodPolicyCoverage(t *testing.T) {
@@ -171,6 +172,96 @@ func TestVisibleEnvironmentDefersRegistrationToIori(t *testing.T) {
 		if w.Code != http.StatusNotFound || w.Body.String() == "canonical" {
 			t.Fatal("invisible environment reached the upstream")
 		}
+	}
+}
+
+func TestGatewayProjectCreationRequiresEditorOnBodyAccount(t *testing.T) {
+	const (
+		path    = "/iam/v1/projects"
+		account = "acc00000000000000001"
+		foreign = "acc00000000000000002"
+		bearer  = "Bearer synthetic-catalog-token"
+		body    = `{"accountId":"` + account + `","name":"test-project","description":"Demo","labels":{"team":"platform"}}`
+		result  = `{"id":"iop00000000000000006","done":true}`
+	)
+	var calls atomic.Int32
+	upstreams := proxyUpstreams(t, func(backend Backend, w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		raw, err := io.ReadAll(r.Body)
+		if err != nil || string(raw) != body || backend != Catalog || r.Method != http.MethodPost ||
+			r.RequestURI != path || r.Host != routeTestHosts.Kaname ||
+			r.Header.Get("Authorization") != bearer || r.Header.Get("Content-Type") != "application/json" {
+			t.Error("Kaname did not receive the original authorized project request")
+		}
+		if r.Header.Get("X-Kacho-Principal-Id") != "" || r.Header.Get("Cookie") != "" {
+			t.Error("Kaname received caller-supplied identity headers")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, result)
+	})
+	for _, tc := range []struct {
+		name, body, accountID string
+		edit                  func(*policyAuthority, *http.Request)
+		status                int
+	}{
+		{"editor at first factor", body, account, nil, http.StatusOK},
+		{"editor at second factor", body, account, func(a *policyAuthority, _ *http.Request) { a.actor.Level = 2 }, http.StatusOK},
+		{"viewer", body, account, func(a *policyAuthority, _ *http.Request) { a.allow = "viewer" }, http.StatusForbidden},
+		{"foreign account", `{"accountId":"` + foreign + `","name":"test-project"}`, foreign, nil, http.StatusForbidden},
+		{"no bearer", body, "", func(_ *policyAuthority, r *http.Request) { r.Header.Del("Authorization") }, http.StatusUnauthorized},
+		{"wrong audience", body, "", func(a *policyAuthority, _ *http.Request) { a.authError = access.ErrUnauthenticated }, http.StatusUnauthorized},
+		{"service account", body, "", func(a *policyAuthority, _ *http.Request) { a.actor.SubjectID = "service_account:sva1" }, http.StatusUnauthorized},
+		{"controller", body, "", func(a *policyAuthority, _ *http.Request) { a.actor.InstallationController = true }, http.StatusUnauthorized},
+		{"no interactive factor", body, "", func(a *policyAuthority, _ *http.Request) { a.actor.Level = 0 }, http.StatusUnauthorized},
+		{"permission unavailable", body, account, func(a *policyAuthority, _ *http.Request) { a.checkError = access.ErrUnavailable }, http.StatusServiceUnavailable},
+		{"missing account", `{"name":"test-project"}`, "", nil, http.StatusBadRequest},
+		{"mismatched request type", `{"accountId":"` + account + `","userId":"usr1"}`, "", nil, http.StatusBadRequest},
+		{"ambiguous parent", `{"accountId":"` + account + `","account_id":"` + foreign + `"}`, "", nil, http.StatusBadRequest},
+		{"query parent", body, "", func(_ *policyAuthority, r *http.Request) { r.URL.RawQuery = "accountId=" + foreign }, http.StatusBadRequest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, primary := policyUser(), policyUser()
+			a.actor.Level, a.allow, a.allowObject = 1, "editor", "account:"+account
+			g, err := New(routeTestHosts, upstreams, &Policy{primary: primary, catalog: a})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(g.CloseIdleConnections)
+			r := gatewayTestRequest(http.MethodPost, routeTestHosts.Kaname, path, strings.NewReader(tc.body))
+			r.Header.Set("Authorization", bearer)
+			r.Header.Set("Content-Type", "application/json")
+			r.Header.Set("Cookie", "kaname_session=untrusted")
+			r.Header.Set("X-Kacho-Principal-Id", "usr-untrusted")
+			if tc.edit != nil {
+				tc.edit(a, r)
+			}
+			prior := calls.Load()
+			w := httptest.NewRecorder()
+			g.ServeHTTP(w, r)
+			if w.Code != tc.status {
+				t.Fatalf("project create response = %d, want %d", w.Code, tc.status)
+			}
+			if tc.status == http.StatusOK {
+				if calls.Load() != prior+1 || w.Body.String() != result {
+					t.Fatal("gateway did not relay the original Kaname operation")
+				}
+			} else if calls.Load() != prior {
+				t.Fatal("a rejected project request reached an upstream")
+			}
+			if a.token != strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ") || primary.token != "" {
+				t.Fatal("gateway did not authenticate the original bearer using the catalog authority")
+			}
+			var wantQueries []string
+			if tc.accountID != "" {
+				wantQueries = []string{"account:" + tc.accountID + "#editor"}
+			}
+			if !slices.Equal(a.queries, wantQueries) {
+				t.Fatalf("permission checks = %v, want %v", a.queries, wantQueries)
+			}
+			if a.actor.Level == 0 && w.Header().Get("WWW-Authenticate") != `Bearer error="insufficient_user_authentication", acr_values="1"` {
+				t.Fatal("gateway challenged for the wrong project creation authentication level")
+			}
+		})
 	}
 }
 

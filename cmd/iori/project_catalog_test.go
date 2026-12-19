@@ -51,16 +51,32 @@ func TestIoriProjectCatalogUsesOnlyTheSelectedUsersRegistration(t *testing.T) {
 	const partnerAccount = "acc00000000000000009"
 	const partnerProject = "prj00000000000000009"
 	var registrationToken atomic.Pointer[string]
+	var projectCreate atomic.Pointer[http.HandlerFunc]
+	var lostMembership atomic.Bool
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests.Add(1)
-		if r.Method != http.MethodGet || r.Header.Get("Authorization") != "Bearer "+*registrationToken.Load() || r.Header.Get("Cookie") != "" {
+		if r.Header.Get("Authorization") != "Bearer "+*registrationToken.Load() || r.Header.Get("Cookie") != "" {
 			t.Error("project catalog did not use a read authenticated as the current Kaname user")
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
+		if handler := projectCreate.Load(); handler != nil && r.URL.Path != "/iam/v1/me" {
+			(*handler)(w, r)
+			return
+		}
+		if r.Method != http.MethodGet {
+			t.Error("unexpected write outside project creation")
+			w.WriteHeader(400)
+			return
+		}
 		switch r.URL.Path {
 		case "/iam/v1/me":
+			if lostMembership.Load() {
+				t.Error("resume incorrectly required the account catalog after a membership change")
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
 			user := adminProjectUserID
 			if foreignUser.Load() {
 				user = otherUser
@@ -292,6 +308,9 @@ func TestIoriProjectCatalogUsesOnlyTheSelectedUsersRegistration(t *testing.T) {
 		if err := writeProjectCatalog(&out, "table", projects); err != nil || !strings.Contains(out.String(), partnerAccount) || strings.Contains(out.String(), accountName) {
 			t.Fatal("expected only the disclosed account ID for a directly shared project")
 		}
+	})
+	t.Run("project creation recovers the same operation", func(t *testing.T) {
+		testProjectCreationCLI(t, name, dir, &projectCreate, &lostMembership)
 	})
 	t.Run("Kaname response for another user stops account lookup", func(t *testing.T) {
 		before := requests.Load()

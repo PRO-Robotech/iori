@@ -422,6 +422,54 @@ class NamespaceChartTests(unittest.TestCase):
         self.assertIn(("ConfigMap", "kaname-authority-delivery"), docs)
         self.assert_gateway_backends(docs, "kaname")
 
+    def test_kaname_project_creation_and_operation_routes_follow_the_profile(self):
+        route = ("HTTPRoute", "kaname-auth-edge")
+        projects = {"type": "Exact", "value": "/iam/v1/projects"}
+        list_projects = {"method": "GET", "path": projects}
+        create_project = {
+            "method": "POST", "path": projects,
+            "headers": [
+                {"type": "Exact", "name": "Content-Type", "value": "application/json"},
+                {"type": "RegularExpression", "name": "Authorization", "value": "(?i)^bearer [A-Za-z0-9._~-]+$"},
+            ],
+        }
+        get_operation = {"method": "GET", "path": {
+            "type": "RegularExpression", "value": "^/operations/iop[0-9a-hjkmnp-tv-z]{17}$",
+        }}
+        isolated = {
+            "childRegistrationEnabled": False, "membership": {"enabled": False}, "projectGrants": {"enabled": False},
+        }
+        profiles = (
+            ("project creation only", isolated, [list_projects, create_project, get_operation]),
+            ("catalog reads only", {**isolated, "projectCreationEnabled": False}, [list_projects]),
+            ("child registration", {**isolated, "projectCreationEnabled": False, "childRegistrationEnabled": True},
+             [list_projects, get_operation]),
+            ("all native routes disabled", {**isolated, "projectCreationEnabled": False, "catalogReadsEnabled": False}, []),
+        )
+        for name, edge, expected in profiles:
+            with self.subTest(profile=name):
+                docs = self.render("kaname", values={"kaname": {"image": IMAGE}, "authEdge": edge})
+                self.assert_gateway_backends(docs, "kaname")
+                matches = [match for rule in docs[route]["spec"]["rules"] for match in rule["matches"]
+                           if any(path in match["path"]["value"] for path in ("/iam/v1/projects", "/operations"))]
+                self.assertCountEqual(matches, expected)
+
+        docs = self.render("kaname", values={"kaname": {"image": IMAGE}, "authEdge": {
+            **isolated, "enabled": False, "catalogReadsEnabled": False, "projectCreationEnabled": False,
+        }})
+        self.assertNotIn(route, docs)
+        self.assertFalse(any(kind == "HTTPRouteFilter" and name.startswith("kaname-auth-edge-") for kind, name in docs))
+
+    def test_kaname_project_creation_requires_boolean_flag_and_enabled_catalog(self):
+        requirements = "kaname-auth-edge.projectCreationEnabled requires the enabled Auth Edge and catalogReadsEnabled"
+        for edge, error in (
+            ({"projectCreationEnabled": "true"}, "kaname-auth-edge.projectCreationEnabled must be a boolean"),
+            ({"enabled": False}, requirements),
+            ({"catalogReadsEnabled": False}, requirements),
+        ):
+            with self.subTest(edge=edge):
+                self.render("kaname", values={"kaname": {"image": IMAGE}, "authEdge": edge}, error=error)
+
     def iori_inputs(self):
         docs = self.server.documents
         installed = applications.BaoInstallTests()

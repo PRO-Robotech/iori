@@ -105,6 +105,28 @@ iori get databases --env ENV_ID -o wide
 
 В `get databases` одна строка соответствует принятой заявке PostgreSQL в текущей декларации. `REQUEST ID` берётся из `databaseRequests[].id`, `SOURCE ID` возвращает сервер для регистрации источника, `CLASS` задаёт класс обслуживания. Если для принятой заявки нет однозначной цели регистрации, команда завершится ошибкой. Строка в каталоге сама по себе не подтверждает готовность PostgreSQL или доступ приложения. При ошибке `DATABASE_REQUESTS_IMMUTABLE` сохраните все показанные пары `REQUEST ID` и `CLASS` в следующей декларации, затем повторите `iori spec validate --env ENV_ID --spec iori.yaml`.
 
+### Создание проекта в Kaname
+
+Для первого приложения подойдёт личный проект `default`. Если нужна отдельная область для команды, после двух входов выберите аккаунт из `get accounts`. Подставьте его ID вместо `ACCOUNT_ID`. В примере `store` — имя нового проекта, `store.intent.json` — новый файл в вашем закрытом рабочем каталоге.
+
+```sh
+iori get accounts
+iori project create --account ACCOUNT_ID --name store --intent-file store.intent.json
+iori get projects --account ACCOUNT_ID
+iori get project PROJECT_ID -o json
+```
+
+Успешная команда показывает `succeeded`, ID проекта `prj…`, ID аккаунта и ID операции Kaname `iop…`. Подставьте полученный `prj…` в последнюю команду. Для автоматизации `-o json` возвращает квитанцию с `operationId`, `projectId` и `result`, а `-o name` выводит `project/prj…`. Видимость в списке и права на следующий шаг проверяются отдельно. Создание проекта не выдаёт контроллеру доступ к создаваемым приложениям.
+
+| Что произошло | Что делать |
+|---|---|
+| Ответ прервался после получения ID операции | Повторите ту же команду с исходным файлом. CLI сверит профиль и пользователя, затем прочитает ту же операцию по ID. Kaname проверяет право автора прочитать операцию, даже если список доступных аккаунтов уже изменился. |
+| Код `10` и сообщение о неизвестном исходе без ID | Посмотрите `iori get projects --account ACCOUNT_ID` и сохраните журнал для сверки. Совпадение имени само по себе не подтверждает вашу операцию. Не отправляйте вторую заявку до выяснения исхода. |
+| Имя занято, код `6` | Проверьте список. Для другого проекта выберите новое имя и новый файл намерения. |
+| Нет права создать проект, код `4` | Используйте доступный проект либо обратитесь к владельцу аккаунта. После подтверждённого отказа для новой попытки нужен отдельный файл. |
+
+Если не указывать `--intent-file`, CLI выбирает файл в каталоге состояния по профилю, адресам сервисов, пользователю, аккаунту и имени проекта. Повтор команды с теми же параметрами и журналом не отправляет второй запрос создания. Возобновление выполняет сама команда `project create`. В `admin attach` журнал находится в каталоге сеанса и удаляется при его закрытии. До выхода сохраните ID операции и ресурса. Новый сеанс не может продолжить работу по удалённому файлу.
+
 ### Интерактивный вход
 
 `iori auth login` открывает браузерный вход через `iori-portal`. Портал использует зарегистрированный confidential-клиент Kaname, `authorization_code`, отдельный PKCE S256 и точно утверждённый HTTPS callback. При первом `login_required` портал переводит браузер на `/login` издателя Kaname и строит новый запрос авторизации для той же CLI-сессии. Для указанного `--acr` Kaname выдаёт удостоверение требуемого или более высокого уровня. Если текущий уровень ниже, завершите повышение уровня у Kaname и запустите новую церемонию. [Установка портала](platform.md#портал-браузерного-входа) · [OAuth-церемония Kaname](https://github.com/PRO-Robotech/kaname/blob/979a77fc8f713938e019e0b34ee5e5b16e853ab3/docs/content/api/oauth-ceremony.mdx#L14-L44)
@@ -398,6 +420,9 @@ web check --env ENVIRONMENT_ID
 
 | Команда | Запрос и результат |
 |---|---|
+| `iori get accounts` | Kaname `GET /iam/v1/me`. Вывод ограничен именами и ID аккаунтов вошедшего пользователя. |
+| `iori get projects [--account ID]` | Kaname `GET /iam/v1/projects` с необязательным фильтром `accountId`. Показывает доступные пользователю проекты. |
+| `iori project create --account ID --name NAME` | Kaname `POST /iam/v1/projects`, затем при необходимости `GET /operations/{iop…}` от того же пользователя. |
 | `iori app list --project ID` | `GET /applications?projectId=ID`. Возвращает разрешённую страницу `ListApplicationsResponse`. `--page-size N` передаёт `pageSize`, `--page-token TOKEN` — `pageToken`. Отсутствие `nextPageToken` завершает список. |
 | `iori env list --app ID` | `GET /environments?applicationId=ID`. Возвращает разрешённую страницу `ListEnvironmentsResponse`. `--page-size N` передаёт `pageSize`, `--page-token TOKEN` — `pageToken`. Отсутствие `nextPageToken` завершает список. |
 | `iori app create --project ID --name NAME --env-name NAME` | `POST /applications` с `projectId`, `name`, `initialEnvironmentName`. В `ApplicationReservationReceipt` доступны `.application.applicationId` и `.initialEnvironment.environmentId`. С `--reserve-only` CLI возвращает эту квитанцию. При настроенной регистрации обычный вызов продолжает регистрацию приложения и окружения, затем подключает федерацию, если она настроена. |

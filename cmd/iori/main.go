@@ -37,6 +37,7 @@ const usage = `Usage:
   iori get app APP_ID | iori get env ENV_ID [-o table|wide|name|json]
   iori get databases|secrets|configs --env ENV_ID [-o table|wide|name|json]
   iori get secret SECRET_ID | iori get config CONFIG_ID [-o table|wide|name|json]
+  iori project create --account ACCOUNT_ID --name NAME [--intent-file PATH] [-o table|name|json]
   iori app list --project ID [--page-size N] [--page-token TOKEN] [--output json]
   iori env list --app ID [--page-size N] [--page-token TOKEN] [--output json]
   iori app create --project ID [--name NAME] [--env-name NAME] [--intent-file PATH] [--reserve-only]
@@ -142,6 +143,8 @@ func runStandardCommand(ctx context.Context, args []string, inside bool, stdout,
 
 func runParsedCommand(ctx context.Context, cmd command, stdout, stderr io.Writer) int {
 	switch cmd.name {
+	case "project create":
+		return runProjectCreate(ctx, cmd, stdout, stderr)
 	case "account list", "project list":
 		return runGetKanameCatalog(ctx, cmd, stdout, stderr)
 	case "env describe":
@@ -270,7 +273,7 @@ func parseCommand(args []string) (command, error) {
 	cmd.name = args[0]
 	args = args[1:]
 	switch cmd.name {
-	case "app", "env", "spec", "audit", "operation", "secret", "config", "auth", "profile", "logs", "image":
+	case "project", "app", "env", "spec", "audit", "operation", "secret", "config", "auth", "profile", "logs", "image":
 		if len(args) == 0 || args[0] == "--help" || args[0] == "-h" {
 			return cmd, flag.ErrHelp
 		}
@@ -299,11 +302,14 @@ func parseCommand(args []string) (command, error) {
 	flags.SetOutput(io.Discard)
 	flags.StringVar(&cmd.profile, "profile", profile, "Iori profile")
 	defaultOutput := "json"
-	if cmd.name == "auth status" {
+	if cmd.name == "auth status" || cmd.name == "project create" {
 		defaultOutput = "table"
 	}
 	flags.StringVar(&cmd.output, "output", defaultOutput, "output format")
 	flags.StringVar(&cmd.output, "o", defaultOutput, "output format")
+	if cmd.name == "project create" {
+		return parseProjectCreate(&cmd, flags, args)
+	}
 	if cmd.name == "auth status" {
 		if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {
 			return cmd, err

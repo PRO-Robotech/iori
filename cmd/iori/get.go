@@ -175,6 +175,17 @@ func parseGet(args []string, profile string) (command, error) {
 	return cmd, nil
 }
 
+func reportCatalogError(stderr io.Writer, err error) int {
+	fmt.Fprintln(stderr, err)
+	switch {
+	case errors.Is(err, errProjectCatalogFileMode):
+		return 2
+	case errors.Is(err, errProjectCatalogPrimaryLogin):
+		return 3
+	}
+	return ioriclient.ExitCode(err)
+}
+
 func runGetKanameCatalog(ctx context.Context, cmd command, stdout, stderr io.Writer) int {
 	var accounts []ioriclient.KanameAccount
 	var projects []ioriclient.KanameProject
@@ -185,14 +196,7 @@ func runGetKanameCatalog(ctx context.Context, cmd command, stdout, stderr io.Wri
 		projects, err = listIoriProjects(ctx, cmd.profile, cmd.parentID)
 	}
 	if err != nil {
-		fmt.Fprintln(stderr, err)
-		switch {
-		case errors.Is(err, errProjectCatalogFileMode):
-			return 2
-		case errors.Is(err, errProjectCatalogPrimaryLogin):
-			return 3
-		}
-		return ioriclient.ExitCode(err)
+		return reportCatalogError(stderr, err)
 	}
 	// The installed Kaname gateway only exposes authorized lists. Resolve
 	// a point read within that list without a second, broader IAM request.
