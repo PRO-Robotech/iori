@@ -372,6 +372,12 @@ https://iori-workload-fence-readback.prt-iori.svc.cluster.local
   {{- $guardLabels = include "iori.workloadGuardLabels" . | fromJson -}}
   {{- $profiles = append $profiles $guard -}}
 {{- end -}}
+{{- $database := dict -}}
+{{- $databaseValues := .Values.proxy.databaseWorkload | default dict -}}
+{{- if $databaseValues.enabled -}}
+  {{- $database = include "iori.databaseWorkloadProfile" (dict "root" . "guard" $guard) | mustFromJson -}}
+  {{- $_ := set $guard.config.nativeObservation "databaseMounts" (list "iori-database") -}}
+{{- end -}}
 {{- $delivery := dict -}}
 {{- $deliveryLabels := dict -}}
 {{- if .Values.proxy.workloadDelivery.enabled -}}
@@ -489,7 +495,9 @@ https://iori-workload-fence-readback.prt-iori.svc.cluster.local
   {{- $sources := include "iori.privateAdapterSources" (dict "profile" $profile "material" $material) | fromJsonArray -}}
   {{- $volumes = append $volumes (dict "name" $mode "projected" (dict "defaultMode" 288 "sources" $sources)) -}}
   {{- $mounts = append $mounts (dict "name" $mode "mountPath" $profile.mount "readOnly" true) -}}
-  {{- $listeners = append $listeners (dict "name" $mode "mode" $mode "configFile" (printf "%s/config.json" $profile.mount)) -}}
+  {{- if not (and $database (eq $mode "openbao-workload")) -}}
+    {{- $listeners = append $listeners (dict "name" $mode "mode" $mode "configFile" (printf "%s/config.json" $profile.mount)) -}}
+  {{- end -}}
   {{- $ports = append $ports (dict "name" $portName "containerPort" $port "protocol" "TCP") -}}
   {{- $portNames = append $portNames $portName -}}
   {{- $pullSecrets = concat $pullSecrets ($profile.imagePullSecrets | default list) -}}
@@ -510,6 +518,22 @@ spec:
   selector: {{ $selector | toYaml | nindent 4 }}
   ports:
     - {name: https, port: 443, targetPort: {{ $portName }}, protocol: TCP}
+    {{- if and $database (eq $mode "openbao-workload") }}
+    - {name: db-metadata, port: {{ $database.port }}, targetPort: db-metadata, protocol: TCP}
+    {{- end }}
+{{- end -}}
+{{- if $database -}}
+  {{- $_ := include "iori.baoProxyListenerLeaf" (dict "profile" $database "listen" $database.config.metadataListen) -}}
+  {{- $mode := $database.mode -}}
+  {{- $material := include "iori.privateAdapterMaterial" $database | fromJson -}}
+  {{- $sources := include "iori.privateAdapterSources" (dict "profile" $database "material" $material) | fromJsonArray -}}
+  {{- $volumes = append $volumes (dict "name" $mode "projected" (dict "defaultMode" 288 "sources" $sources)) -}}
+  {{- $mounts = append $mounts (dict "name" $mode "mountPath" $database.mount "readOnly" true) -}}
+  {{- $listeners = append $listeners (dict "name" $mode "mode" $mode "configFile" (printf "%s/config.json" $database.mount)) -}}
+  {{- $ports = append $ports (dict "name" "db-metadata" "containerPort" ($database.port | int) "protocol" "TCP") -}}
+  {{- $egress = concat $egress $database.egress }}
+---
+{{ include "iori.privateAdapterMaterialResource" (dict "material" $material "namespace" $namespace) }}
 {{- end -}}
 {{- if $observation -}}
   {{- if $openBao -}}
@@ -638,6 +662,16 @@ spec:
             matchLabels: {{ ($deliveryLabels | default $guardLabels) | toYaml | nindent 14 }}
       ports: [{protocol: TCP, port: workload-guard}]
     {{- end }}
+    {{- if $database }}
+    - from:
+        - podSelector:
+            matchLabels: {app.kubernetes.io/name: iori-api, app.kubernetes.io/instance: iori-api}
+        - podSelector:
+            matchLabels: {app.kubernetes.io/name: iori-controller, app.kubernetes.io/instance: iori-controller}
+        - podSelector:
+            matchLabels: {{ $guardLabels | toYaml | nindent 14 }}
+      ports: [{protocol: TCP, port: db-metadata}]
+    {{- end }}
     {{- if $delivery }}
     - from:
         - namespaceSelector: {}
@@ -725,6 +759,12 @@ spec:
           {{- if (.Values.kindApplication | default dict).enabled }}
           env:
             - {name: IORI_WORKLOAD_GUARD_TIMING, value: "1"}
+            {{- if $database }}
+            - name: IORI_PROXY_POD_NAME
+              valueFrom: {fieldRef: {fieldPath: metadata.name}}
+            - name: IORI_PROXY_POD_UID
+              valueFrom: {fieldRef: {fieldPath: metadata.uid}}
+            {{- end }}
           {{- end }}
           ports: {{ $ports | toYaml | nindent 12 }}
           startupProbe:

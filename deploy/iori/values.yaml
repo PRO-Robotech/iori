@@ -123,6 +123,11 @@ proxy:
     configurationJSON: ""
     materialFiles: {}
     materialBinaryFiles: {}
+  # The provider, lease owner and metadata callers must already have the
+  # dedicated identities and permissions required by the database profile.
+  databaseWorkload:
+    enabled: false
+    componentId: ""
   workloadGuard:
     enabled: false
     planPolicyCallerUri: ""

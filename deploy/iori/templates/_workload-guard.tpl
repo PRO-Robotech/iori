@@ -8,6 +8,9 @@
 {{- $guard := .Values.proxy.workloadGuard -}}
 {{- $plan := $guard.planPolicyCallerUri -}}
 {{- $target := $guard.targetCallerUri -}}
+{{- if (.Values.proxy.databaseWorkload | default dict).enabled -}}
+  {{- $target = "spiffe://iori-kind.local/ns/prt-iori/sa/iori-proxy-to-database-target" -}}
+{{- end -}}
 {{- $peerPattern := `^spiffe://[a-z0-9._-]{1,255}(/[A-Za-z0-9._-]+)+$` -}}
 {{- range $key, $uri := dict "planPolicyCallerUri" $plan "targetCallerUri" $target -}}
   {{- if not (and (kindIs "string" $uri) (le (len $uri) 2048)
@@ -56,7 +59,7 @@ https://iori-workload-delivery-owner.prt-iori.svc.cluster.local
   {{- end -}}
   {{- $_ := set $peer "origin" $transportOrigin -}}
 {{- end -}}
-{{- range $key := list "targetId" "kubernetes" "planDatabase" "wal" "deliveryOrigin" "vaultProfileDigest" -}}
+{{- range $key := list "targetId" "kubernetes" "planDatabase" "wal" "deliveryOrigin" "vaultProfileDigest" "databaseMounts" -}}
   {{- if hasKey $native $key -}}
     {{- fail (printf "Helm supplies nativeObservation.%s for the Kind workload guard" $key) -}}
   {{- end -}}
@@ -221,9 +224,13 @@ https://iori-workload-delivery-owner.prt-iori.svc.cluster.local
   {{- $witness := include "iori.baoAdapterDatabase" (dict "root" . "role" "workload-fence-reader" "mount" $mount "leaf" "witness-postgres" "sharedCA" true) | fromJson -}}
   {{- $_ := set $files "attempt.dsn" $attempt.dsn -}}
   {{- $_ := set $files "witness.dsn" $witness.dsn -}}
+  {{- $targetLeaf := "iori-proxy-to-api-client" -}}
+  {{- if (.Values.proxy.databaseWorkload | default dict).enabled -}}
+    {{- $targetLeaf = "iori-proxy-to-database-target-client" -}}
+  {{- end -}}
   {{- $tls := include "iori.baoProxyTLS" (dict "root" .
        "leaves" (dict "tls" "iori-proxy-server" "guard-to-fence" "iori-proxy-internal-client" "guard-to-policy" "iori-proxy-internal-client"
-                      "guard-to-target" "iori-proxy-to-api-client" "guard-to-wal" "iori-proxy-internal-client" "proxy-to-kaname" "iori-proxy-to-kaname-client")
+                      "guard-to-target" $targetLeaf "guard-to-wal" "iori-proxy-internal-client" "proxy-to-kaname" "iori-proxy-to-kaname-client")
        "authorities" (dict "client-ca.crt" "proxy-client" "backend-servers-ca.crt" "backend-servers"
                            "delivery-ca.crt" "backend-servers" "kaname-ca.crt" "kaname-server")) | fromJsonArray -}}
   {{- range $source := $tls -}}

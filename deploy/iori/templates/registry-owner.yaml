@@ -131,6 +131,13 @@
 {{- if and $delivery.enabled (not (and $proxy.enabled $guard.enabled)) -}}
 {{- fail "proxy.workloadDelivery requires the native proxy.workloadGuard profile" -}}
 {{- end -}}
+{{- $database := $proxy.databaseWorkload | default dict -}}
+{{- if or (not (kindIs "map" $database)) (and (hasKey $database "enabled") (not (kindIs "bool" $database.enabled))) -}}
+{{- fail "proxy.databaseWorkload.enabled must be a boolean" -}}
+{{- end -}}
+{{- if and $database.enabled (not (.Values.kindApplication | default dict).enabled) -}}
+{{- fail "proxy.databaseWorkload requires the unified Kind application profile" -}}
+{{- end -}}
 {{- if $proxy.enabled -}}
 {{- include "iori.proxy" . }}
 {{- else if $owner.enabled -}}

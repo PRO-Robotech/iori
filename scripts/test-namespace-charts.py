@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tarfile
 import unittest
+from unittest.mock import patch
 
 import yaml
 
@@ -588,6 +589,113 @@ class NamespaceChartTests(unittest.TestCase):
                     {"name": "attempts", "value": "2"},
                     {"name": "use-vc"},
                 ]})
+
+    def test_iori_database_workload_is_opt_in_and_reuses_the_workload_service(self):
+        values = self.iori_inputs()
+        baseline = self.render("iori", values=values)
+        mode = "openbao-database-workload"
+        service_key = ("Service", "iori-vault-workload-route")
+        guard_port = {"name": "https", "port": 443, "targetPort": "workload-guard", "protocol": "TCP"}
+        self.assertEqual(baseline[service_key]["spec"]["ports"], [guard_port])
+        values["proxy"] = {"databaseWorkload": {"enabled": True, "componentId": "app"}}
+        self.render("iori", values=values, error="requires the installed immutable iori-database-workload-public")
+        ns = "/api/v1/namespaces/prt-iori/configmaps/"
+        self.server.documents[ns + "iori-database-workload-public"] = publication(
+            "prt-iori", "database-platform", "iori-database-workload-public",
+            {name: pem(name) for name in ("declaration.crt", "provisioner.crt", "verifier-leaf.crt", "provider-server.crt",
+                                         "lease-server.crt", "openbao-server-chain.crt")})
+        self.render("iori", values=values, error="requires the ready D5 lease key receipt")
+        receipt = publication("prt-iori", "database-platform", "iori-d5-lease-key",
+                              {"phase": "ready", "ed25519": "a" * 42 + "A"})
+        receipt["metadata"]["annotations"]["iori.pro-robotech.io/installation-id"] = applications.INSTALLATION
+        self.server.documents[ns + "iori-d5-lease-key"] = receipt
+        docs = self.render("iori", values=values)
+
+        # The opt-in adds a port to the installed private Service and does
+        # not introduce Kubernetes permissions or provision more workloads.
+        stable_kinds = {"Service", "Deployment", "Job", "Secret", "Role", "RoleBinding", "ClusterRole", "ClusterRoleBinding"}
+        self.assertEqual({key for key in docs if key[0] in stable_kinds},
+                         {key for key in baseline if key[0] in stable_kinds})
+        for key in docs:
+            if key[0] in {"Role", "RoleBinding", "ClusterRole", "ClusterRoleBinding"}:
+                self.assertEqual(docs[key], baseline[key])
+        self.assertEqual(docs[service_key]["spec"]["ports"], [guard_port, {
+            "name": "db-metadata", "port": 19443, "targetPort": "db-metadata", "protocol": "TCP",
+        }])
+        spec = docs["Deployment", "iori-proxy"]["spec"]["template"]["spec"]
+        container, = spec["containers"]
+        mounts = {mount["name"]: mount["mountPath"] for mount in container["volumeMounts"]}
+        volumes = {volume["name"]: volume for volume in spec["volumes"]}
+        self.assertEqual([entry for entry in container["env"] if entry["name"].startswith("IORI_PROXY_POD_")], [
+            {"name": "IORI_PROXY_POD_NAME", "valueFrom": {"fieldRef": {"fieldPath": "metadata.name"}}},
+            {"name": "IORI_PROXY_POD_UID", "valueFrom": {"fieldRef": {"fieldPath": "metadata.uid"}}},
+        ])
+        listeners = json.loads(docs["ConfigMap", volumes["proxy-config"]["configMap"]["name"]]["data"]["config.json"])["listeners"]
+        self.assertNotIn("openbao-workload", {listener["mode"] for listener in listeners})
+        profile, = [listener for listener in listeners if listener["mode"] == mode]
+        self.assertEqual(profile["configFile"], f"{mounts[mode]}/config.json")
+
+        def projected_config(name):
+            sources = volumes[name]["projected"]["sources"]
+            return json.loads(docs["ConfigMap", sources[0]["configMap"]["name"]]["data"]["config.json"])
+
+        guard = projected_config("openbao-workload")
+        config = projected_config(mode)
+        self.assertEqual(config["guardConfigFile"], f'{mounts["openbao-workload"]}/config.json')
+        self.assertEqual(guard["listen"]["address"], ":15443")
+        self.assertEqual(config["metadataListen"]["address"], ":19443")
+        self.assertEqual(guard["nativeObservation"]["databaseMounts"], ["iori-database"])
+        delivery = projected_config("workload-delivery")
+        self.assertEqual(delivery["nativeObservation"]["databaseMounts"], ["iori-database"])
+        api = json.loads(docs["ConfigMap", "iori-api-config"]["data"]["config.json"])
+        native = api["vaultProjectionAuthority"]["nativeWorkloads"]
+        target_uri = "spiffe://iori-kind.local/ns/prt-iori/sa/iori-proxy-to-database-target"
+        self.assertEqual(native["runtimeCallerUri"], target_uri)
+        self.assertNotIn(target_uri, (native["callerUri"], native["proofCallerUri"]))
+        default_guard_secrets = applications.secret_sources(
+            baseline["Deployment", "iori-proxy"]["spec"]["template"]["spec"], "openbao-workload")
+        guard_secrets = applications.secret_sources(spec, "openbao-workload")
+        target_secret = "tls-iori-proxy-to-database-target-client"
+        self.assertNotIn(target_secret, default_guard_secrets)
+        self.assertNotIn("tls-iori-proxy-to-api-client", guard_secrets)
+        self.assertEqual(guard_secrets[target_secret], [
+            {"key": "tls.crt", "path": "guard-to-target.crt"},
+            {"key": "tls.key", "path": "guard-to-target.key"},
+        ])
+        self.assertEqual(api["platform"]["references"]["databases"], {"emptyCatalog": True})
+        self.assertEqual({key: config[key] for key in ("modelRevision", "modelDigest")},
+                         {key: api["runtime"]["registration"][key] for key in ("modelRevision", "modelDigest")})
+        sources = volumes[mode]["projected"]["sources"]
+        tokens = {source["serviceAccountToken"]["path"]: source["serviceAccountToken"]
+                  for source in sources if "serviceAccountToken" in source}
+        self.assertEqual(tokens, {
+            "kube-token": {"expirationSeconds": 600, "path": "kube-token"},
+            **{f"{role}-probe-token": {"expirationSeconds": 600, "path": f"{role}-probe-token",
+                                      "audience": f"iori://kind/iori-database-{role}-probe"}
+               for role in ("binding", "data")},
+        })
+        identities = applications.secret_sources(spec, mode)
+        self.assertEqual(len(identities), 7)
+        self.assertIn("tls-iori-proxy-server", identities)
+        self.assertNotIn("tls-iori-database-lease-server", identities)
+        ingress = docs["NetworkPolicy", "iori-proxy"]["spec"]["ingress"]
+        rule, = [rule for rule in ingress if rule["ports"] == [{"protocol": "TCP", "port": "db-metadata"}]]
+        self.assertEqual({peer["podSelector"]["matchLabels"]["app.kubernetes.io/name"] for peer in rule["from"]},
+                         {"iori-api", "iori-controller", "iori-proxy"})
+
+        original_members = charts.members
+        for caller in ("callerUri", "proofCallerUri"):
+            def members_with_collision(source, item):
+                members = original_members(source, item)
+                name = "files/kind/api.yaml"
+                profile = yaml.safe_load(members[name])
+                profile["vaultProjectionAuthority"]["nativeWorkloads"][caller] = target_uri
+                members[name] = yaml.safe_dump(profile).encode()
+                return members
+
+            with self.subTest(caller=caller), patch.object(charts, "members", side_effect=members_with_collision):
+                self.render("iori", values=values,
+                            error="runtime readers require identities separate from existing API projection callers")
 
     def test_iori(self):
         docs = self.render("iori", values=self.iori_inputs())
