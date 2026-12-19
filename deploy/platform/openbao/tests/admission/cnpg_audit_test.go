@@ -112,6 +112,7 @@ func cnpgAuditAttributes(t *testing.T, req *http.Request, actor user.Info) autho
 func assertCNPGAuditDenialStages(t *testing.T, req *http.Request, attrs authorizer.AttributesRecord, kind string, cfg audit.RequestAuditConfig) {
 	t.Helper()
 	const auditID = "12345678-1234-4234-8234-123456789abc"
+	const annotation = "cnpg-writer.iori.example/synthetic-proof"
 	var output bytes.Buffer
 	ctx := audit.WithAuditContext(t.Context())
 	audit.WithAuditID(ctx, auditID)
@@ -119,7 +120,8 @@ func assertCNPGAuditDenialStages(t *testing.T, req *http.Request, attrs authoriz
 	if err := ac.Init(cfg, auditlog.NewBackend(&output, auditlog.FormatJson, auditv1.SchemeGroupVersion)); err != nil {
 		t.Fatal(err)
 	}
-	audit.LogRequestMetadata(ctx, req, time.Now(), attrs)
+	started := time.Now().UTC().Truncate(time.Microsecond)
+	audit.LogRequestMetadata(ctx, req, started, attrs)
 	if !ac.ProcessEventStage(ctx, auditapi.StageRequestReceived) {
 		t.Fatal("audit backend rejected RequestReceived")
 	}
@@ -133,6 +135,7 @@ func assertCNPGAuditDenialStages(t *testing.T, req *http.Request, attrs authoriz
 		"spec":     map[string]any{"marker": "synthetic CNPG input"},
 	}}
 	audit.LogRequestObject(ctx, draft, version, version.WithResource(attrs.Resource), "", unstructuredscheme.NewUnstructuredNegotiatedSerializer())
+	audit.AddAuditAnnotation(ctx, annotation, "synthetic")
 	denial := &metav1.Status{Status: metav1.StatusFailure, Reason: metav1.StatusReasonForbidden, Code: http.StatusForbidden, Message: "synthetic denial"}
 	audit.LogResponseObject(ctx, denial, metav1.Unversioned, audit.Codecs)
 	if !ac.ProcessEventStage(ctx, auditapi.StageResponseComplete) {
@@ -152,17 +155,20 @@ func assertCNPGAuditDenialStages(t *testing.T, req *http.Request, attrs authoriz
 		if event.APIVersion != auditv1.SchemeGroupVersion.String() || event.Kind != "Event" || event.AuditID != auditID ||
 			event.Stage != stage || event.Level != auditv1.LevelRequestResponse || event.Verb != "create" ||
 			event.RequestURI != req.URL.RequestURI() || event.User.Username != attrs.User.GetName() || event.User.UID != attrs.User.GetUID() ||
+			!reflect.DeepEqual(event.User.Groups, attrs.User.GetGroups()) || !event.RequestReceivedTimestamp.Time.Equal(started) ||
 			event.ObjectRef == nil || event.ObjectRef.Namespace != attrs.Namespace || event.ObjectRef.APIGroup != attrs.APIGroup ||
 			event.ObjectRef.APIVersion != attrs.APIVersion || event.ObjectRef.Resource != attrs.Resource || event.ObjectRef.Subresource != "" {
 			t.Fatalf("%s identity or target changed: %s", stage, lines[i])
 		}
 		if stage == auditv1.StageRequestReceived {
-			if event.RequestObject != nil || event.ResponseStatus != nil || event.ResponseObject != nil {
-				t.Fatalf("RequestReceived already contains request or response bodies: %s", lines[i])
+			if !event.StageTimestamp.Time.Equal(started) || event.ObjectRef.Name != "" || event.ObjectRef.UID != "" ||
+				event.Annotations[annotation] != "" || event.RequestObject != nil || event.ResponseStatus != nil || event.ResponseObject != nil {
+				t.Fatalf("RequestReceived has fields from a later stage: %s", lines[i])
 			}
 			continue
 		}
-		if event.ObjectRef.Name != draft.GetName() || event.RequestObject == nil || event.ResponseStatus == nil || event.ResponseObject == nil {
+		if event.StageTimestamp.Time.Before(started) || event.ObjectRef.Name != draft.GetName() || event.Annotations[annotation] != "synthetic" ||
+			event.RequestObject == nil || event.ResponseStatus == nil || event.ResponseObject == nil {
 			t.Fatalf("ResponseComplete lost the exact object or denial: %s", lines[i])
 		}
 		var object unstructured.Unstructured

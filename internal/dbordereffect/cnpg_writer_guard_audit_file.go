@@ -11,7 +11,6 @@ import (
 	"encoding/json"
 	"net/url"
 	"path/filepath"
-	"slices"
 	"strings"
 	"time"
 
@@ -33,11 +32,11 @@ type CNPGWriterGuardAuditCutQuery struct {
 
 // CNPGWriterGuardAuditCut authenticates a newline-terminated prefix of the
 // enrolled API-server lifetime's native audit JSONL. Coverage includes all
-// ResponseComplete candidates for the query, including competing or denied
-// requests. The audit authority must establish continuous, complete history
-// before signing, including through the skew allowance on either end of the
-// probe. A timestamp or the presence of one matching line does not close the
-// window.
+// RequestReceived and ResponseComplete stages of the candidates for the query,
+// including competing or denied requests. The audit authority must establish
+// continuous, complete history before signing, including through the skew
+// allowance on either end of the probe. A timestamp or the presence of one
+// matching line does not close the window.
 type CNPGWriterGuardAuditCut struct {
 	Query          CNPGWriterGuardAuditCutQuery
 	CoveredFrom    time.Time
@@ -111,7 +110,10 @@ func NewCNPGWriterGuardAuditFile(cfg CNPGWriterGuardAuditFileConfig) (ReadCNPGWr
 			sha256.Sum256(raw[:cut.PrefixBytes]) != cut.PrefixSHA256 {
 			return empty, dborderowner.ErrUnavailable
 		}
-		events, err := cnpgWriterGuardAuditCandidates(ctx, raw[:cut.PrefixBytes], query.AuditID, manager)
+		selector := cnpgNativeAuditSelector{namespace: cfg.Namespace.Namespace, auditID: query.AuditID, manager: manager,
+			coveredFrom: cut.CoveredFrom, coveredThrough: cut.CoveredThrough,
+			windowFrom: query.StartedAt.Add(-cnpgAuditClockSkew), windowThrough: query.FinishedAt.Add(cnpgAuditClockSkew)}
+		events, err := selector.candidates(ctx, raw[:cut.PrefixBytes])
 		if err != nil {
 			return empty, err
 		}
@@ -156,38 +158,4 @@ func cnpgWriterGuardAuditManager(query CNPGWriterGuardProbeAuditQuery) string {
 		return ""
 	}
 	return manager
-}
-
-func cnpgWriterGuardAuditCandidates(ctx context.Context, raw []byte, auditID, manager string) ([][]byte, error) {
-	var events [][]byte
-	for len(raw) > 0 && ctx.Err() == nil {
-		line, rest, complete := bytes.Cut(raw, []byte{'\n'})
-		if !complete {
-			return nil, dborderowner.ErrUnavailable
-		}
-		event := jsonObject(line)
-		if event["apiVersion"] != "audit.k8s.io/v1" || event["kind"] != "Event" {
-			return nil, dborderowner.ErrUnavailable
-		}
-		switch event["stage"] {
-		case "ResponseComplete":
-			id, _ := event["auditID"].(string)
-			requestURI, _ := event["requestURI"].(string)
-			uri, err := url.ParseRequestURI(requestURI)
-			if id == "" || err != nil {
-				return nil, dborderowner.ErrUnavailable
-			}
-			if id == auditID || slices.Contains(uri.Query()["fieldManager"], manager) {
-				events = append(events, bytes.Clone(line))
-			}
-		case "RequestReceived", "ResponseStarted", "Panic":
-		default:
-			return nil, dborderowner.ErrUnavailable
-		}
-		raw = rest
-	}
-	if ctx.Err() != nil {
-		return nil, dborderowner.ErrUnavailable
-	}
-	return events, nil
 }

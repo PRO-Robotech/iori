@@ -12,6 +12,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/json"
+	"maps"
 	"os"
 	"path/filepath"
 	"testing"
@@ -24,7 +25,8 @@ func TestCNPGNativeAuditSourceFeedsCreateObservation(t *testing.T) {
 	f := newObserverFixture(t)
 	f.event["requestObject"] = jsonObject(fixtureBody(f.target, `{"instances":1}`))
 	complete := encodeCNPGNativeAuditTestEvent(t, f.event)
-	configuration, _ := cnpgNativeAuditTestConfig(t, f.target.NamespaceTarget, cnpgNativeAuditTestPrefix(complete))
+	opening := encodeCNPGNativeAuditTestEvent(t, cnpgNativeAuditTestOpening(f.event))
+	configuration, _ := cnpgNativeAuditTestConfig(t, f.target.NamespaceTarget, cnpgNativeAuditTestPrefix(opening, complete))
 	source, err := NewCNPGNativeAuditSource(configuration)
 	if err != nil {
 		t.Fatal(err)
@@ -47,14 +49,20 @@ func TestCNPGNativeAuditSourceKeepsCreateCandidatesByEitherSelector(t *testing.T
 		CNPGAttemptID: f.record.Dispatch.Permit.CNPGAttemptID}
 	f.event["responseStatus"] = map[string]int{"code": 403}
 	delete(f.event, "responseObject")
+	managerOpening := encodeCNPGNativeAuditTestEvent(t, cnpgNativeAuditTestOpening(f.event))
 	manager := encodeCNPGNativeAuditTestEvent(t, f.event)
 	f.event["auditID"] = uid(943)
 	f.event["requestURI"] = cnpgNativeAuditNamespacePath(query.Target.Namespace) + query.Target.Resource + "?" + cnpgCreateQuery(uid(942))
+	annotationOpening := encodeCNPGNativeAuditTestEvent(t, cnpgNativeAuditTestOpening(f.event))
 	annotation := encodeCNPGNativeAuditTestEvent(t, f.event)
 	delete(f.event, "annotations")
 	f.event["auditID"] = uid(944)
-	unrelated := encodeCNPGNativeAuditTestEvent(t, f.event)
-	configuration, _ := cnpgNativeAuditTestConfig(t, query.Target.NamespaceTarget, cnpgNativeAuditTestPrefix(manager, unrelated, annotation))
+	unrelatedOpening := encodeCNPGNativeAuditTestEvent(t, cnpgNativeAuditTestOpening(f.event))
+	f.event["auditID"] = uid(945)
+	f.event["requestURI"] = cnpgNativeAuditNamespacePath(query.Target.Namespace) + "databases?" + cnpgCreateQuery(query.CNPGAttemptID)
+	otherCollectionOpening := encodeCNPGNativeAuditTestEvent(t, cnpgNativeAuditTestOpening(f.event))
+	configuration, _ := cnpgNativeAuditTestConfig(t, query.Target.NamespaceTarget,
+		cnpgNativeAuditTestPrefix(annotationOpening, managerOpening, unrelatedOpening, otherCollectionOpening, manager, annotation))
 	source, err := NewCNPGNativeAuditSource(configuration)
 	if err != nil {
 		t.Fatal(err)
@@ -69,15 +77,21 @@ func TestCNPGNativeAuditSourceKeepsCreateCandidatesByEitherSelector(t *testing.T
 func TestCNPGNativeAuditSourceKeepsQualificationCandidatesByEitherSelector(t *testing.T) {
 	query := cnpgNativeAuditTestQualificationQuery()
 	event := cnpgNativeAuditTestQualificationEvent(query)
+	opening := encodeCNPGNativeAuditTestEvent(t, cnpgNativeAuditTestOpening(event))
 	complete := encodeCNPGNativeAuditTestEvent(t, event)
 	event["auditID"] = uid(953)
 	event["responseStatus"] = map[string]int{"code": 403}
 	delete(event, "responseObject")
+	managerOpening := encodeCNPGNativeAuditTestEvent(t, cnpgNativeAuditTestOpening(event))
 	manager := encodeCNPGNativeAuditTestEvent(t, event)
-	event["level"], event["requestURI"] = "Metadata", "/api/v1/namespaces/db-infra/secrets"
+	event["auditID"], event["level"], event["requestURI"] = uid(954), "Metadata", "/api/v1/namespaces/db-infra/secrets"
 	delete(event, "requestObject")
 	unrelated := encodeCNPGNativeAuditTestEvent(t, event)
-	prefix := cnpgNativeAuditTestPrefix(unrelated, complete, manager)
+	oldQuery := query
+	oldQuery.AuditID, oldQuery.StartedAt, oldQuery.FinishedAt = uid(955), query.StartedAt.Add(-time.Minute), query.FinishedAt.Add(-time.Minute)
+	old := cnpgNativeAuditTestQualificationEvent(oldQuery)
+	prefix := cnpgNativeAuditTestPrefix(encodeCNPGNativeAuditTestEvent(t, cnpgNativeAuditTestOpening(old)), encodeCNPGNativeAuditTestEvent(t, old),
+		unrelated, managerOpening, opening, complete, manager)
 	configuration, _ := cnpgNativeAuditTestConfig(t, query.Target.NamespaceTarget, prefix)
 	// The next event may be in progress after the authority has closed this cut.
 	if err := os.WriteFile(configuration.Path, append(bytes.Clone(prefix), []byte(`{"kind":"Event"`)...), 0600); err != nil {
@@ -98,37 +112,37 @@ func TestCNPGNativeAuditSourceRejectsIncompleteOrCrossScopeEvidence(t *testing.T
 	query := cnpgNativeAuditTestQualificationQuery()
 	for _, tc := range []struct {
 		name  string
-		amend func(*testing.T, map[string]any, []byte) []byte
+		amend func(*testing.T, map[string]any, []byte, []byte) []byte
 	}{
-		{"partial line", func(_ *testing.T, _ map[string]any, original []byte) []byte { return original }},
-		{"duplicate header", func(_ *testing.T, _ map[string]any, original []byte) []byte {
-			return cnpgNativeAuditTestPrefix(append([]byte(`{"auditID":"other",`), original[1:]...))
+		{"partial line", func(_ *testing.T, _ map[string]any, _, complete []byte) []byte { return complete }},
+		{"duplicate header", func(_ *testing.T, _ map[string]any, opening, complete []byte) []byte {
+			return cnpgNativeAuditTestPrefix(opening, append([]byte(`{"auditID":"other",`), complete[1:]...))
 		}},
-		{"match outside audited collection", func(t *testing.T, event map[string]any, original []byte) []byte {
+		{"match outside audited collection", func(t *testing.T, event map[string]any, opening, complete []byte) []byte {
 			event["requestURI"] = "/api/v1/namespaces/db-infra/secrets"
 			event["requestObject"] = map[string]any{"apiVersion": "v1", "kind": "Secret", "data": map[string]string{"value": "fixture-only"}}
-			return cnpgNativeAuditTestPrefix(original, encodeCNPGNativeAuditTestEvent(t, event))
+			return cnpgNativeAuditTestPrefix(opening, complete, encodeCNPGNativeAuditTestEvent(t, event))
 		}},
-		{"foreign body on the native path", func(t *testing.T, event map[string]any, _ []byte) []byte {
+		{"foreign body on the native path", func(t *testing.T, event map[string]any, opening, _ []byte) []byte {
 			event["requestObject"] = map[string]any{"apiVersion": "v1", "kind": "Secret", "data": map[string]string{"value": "fixture-only"}}
-			return cnpgNativeAuditTestPrefix(encodeCNPGNativeAuditTestEvent(t, event))
+			return cnpgNativeAuditTestPrefix(opening, encodeCNPGNativeAuditTestEvent(t, event))
 		}},
-		{"explicit Kubernetes truncation", func(t *testing.T, event map[string]any, _ []byte) []byte {
+		{"explicit Kubernetes truncation", func(t *testing.T, event map[string]any, opening, _ []byte) []byte {
 			event["annotations"] = map[string]string{"audit.k8s.io/truncated": "true"}
-			return cnpgNativeAuditTestPrefix(encodeCNPGNativeAuditTestEvent(t, event))
+			return cnpgNativeAuditTestPrefix(opening, encodeCNPGNativeAuditTestEvent(t, event))
 		}},
-		{"missing request body on success", func(t *testing.T, event map[string]any, _ []byte) []byte {
+		{"missing request body on success", func(t *testing.T, event map[string]any, opening, _ []byte) []byte {
 			delete(event, "requestObject")
-			return cnpgNativeAuditTestPrefix(encodeCNPGNativeAuditTestEvent(t, event))
+			return cnpgNativeAuditTestPrefix(opening, encodeCNPGNativeAuditTestEvent(t, event))
 		}},
-		{"unfinished replay", func(t *testing.T, event map[string]any, original []byte) []byte {
-			event["stage"], event["auditID"] = "RequestReceived", uid(954)
-			return cnpgNativeAuditTestPrefix(original, encodeCNPGNativeAuditTestEvent(t, event))
+		{"unfinished replay", func(t *testing.T, event map[string]any, opening, complete []byte) []byte {
+			event["auditID"] = uid(954)
+			return cnpgNativeAuditTestPrefix(opening, complete, encodeCNPGNativeAuditTestEvent(t, cnpgNativeAuditTestOpening(event)))
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			event := cnpgNativeAuditTestQualificationEvent(query)
-			prefix := tc.amend(t, event, encodeCNPGNativeAuditTestEvent(t, event))
+			prefix := tc.amend(t, event, encodeCNPGNativeAuditTestEvent(t, cnpgNativeAuditTestOpening(event)), encodeCNPGNativeAuditTestEvent(t, event))
 			configuration, _ := cnpgNativeAuditTestConfig(t, query.Target.NamespaceTarget, prefix)
 			source, err := NewCNPGNativeAuditSource(configuration)
 			if err != nil {
@@ -141,9 +155,82 @@ func TestCNPGNativeAuditSourceRejectsIncompleteOrCrossScopeEvidence(t *testing.T
 	}
 }
 
+func TestCNPGNativeAuditRequiresUnambiguousStages(t *testing.T) {
+	query := cnpgNativeAuditTestQualificationQuery()
+	cut := CNPGNativeAuditCut{Query: CNPGNativeAuditCutQuery{Qualification: query},
+		CoveredFrom: query.StartedAt.Add(-cnpgAuditClockSkew), CoveredThrough: query.FinishedAt.Add(cnpgAuditClockSkew)}
+	for _, tc := range []struct {
+		name   string
+		stages func(opening, completed map[string]any) []map[string]any
+	}{
+		{"completion only", func(_, completed map[string]any) []map[string]any { return []map[string]any{completed} }},
+		{"opening only", func(opening, _ map[string]any) []map[string]any { return []map[string]any{opening} }},
+		{"reversed stage order", func(opening, completed map[string]any) []map[string]any {
+			return []map[string]any{completed, opening}
+		}},
+		{"duplicate opening", func(opening, completed map[string]any) []map[string]any {
+			return []map[string]any{opening, opening, completed}
+		}},
+		{"duplicate completion", func(opening, completed map[string]any) []map[string]any {
+			return []map[string]any{opening, completed, completed}
+		}},
+		{"reused Audit-ID in another namespace", func(opening, completed map[string]any) []map[string]any {
+			other := maps.Clone(opening)
+			other["requestURI"] = "/apis/postgresql.cnpg.io/v1/namespaces/elsewhere/clusters"
+			return []map[string]any{opening, completed, other}
+		}},
+		{"old opening for reused Audit-ID", func(opening, completed map[string]any) []map[string]any {
+			opening["requestReceivedTimestamp"], opening["stageTimestamp"] = query.StartedAt.Add(-time.Hour), query.StartedAt.Add(-time.Hour)
+			return []map[string]any{opening, completed}
+		}},
+		{"different Audit-ID at opening", func(opening, completed map[string]any) []map[string]any {
+			opening["auditID"] = uid(956)
+			return []map[string]any{opening, completed}
+		}},
+		{"different exact URI at opening", func(opening, completed map[string]any) []map[string]any {
+			opening["requestURI"] = query.RequestURI + "&extra=true"
+			return []map[string]any{opening, completed}
+		}},
+		{"different authenticated identity at opening", func(opening, completed map[string]any) []map[string]any {
+			opening["user"] = map[string]any{"username": "synthetic-writer", "uid": "another-uid", "groups": []string{"system:authenticated"}}
+			return []map[string]any{opening, completed}
+		}},
+		{"different resource identity at opening", func(opening, completed map[string]any) []map[string]any {
+			opening["objectRef"].(map[string]any)["namespace"] = "somewhere-else"
+			return []map[string]any{opening, completed}
+		}},
+		{"completion timestamp before opening", func(opening, completed map[string]any) []map[string]any {
+			completed["stageTimestamp"] = query.StartedAt.Add(-time.Nanosecond)
+			return []map[string]any{opening, completed}
+		}},
+		{"panic with scope known only by Audit-ID", func(opening, completed map[string]any) []map[string]any {
+			panicked := maps.Clone(completed)
+			panicked["stage"], panicked["requestURI"] = "Panic", "/apis/postgresql.cnpg.io/v1/namespaces/db-infra/clusters"
+			return []map[string]any{opening, panicked, completed}
+		}},
+		{"response started for short request", func(opening, completed map[string]any) []map[string]any {
+			started := maps.Clone(completed)
+			started["stage"] = "ResponseStarted"
+			return []map[string]any{opening, started, completed}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			completed := cnpgNativeAuditTestQualificationEvent(query)
+			var encoded [][]byte
+			for _, event := range tc.stages(cnpgNativeAuditTestOpening(completed), completed) {
+				encoded = append(encoded, encodeCNPGNativeAuditTestEvent(t, event))
+			}
+			if events, err := cnpgNativeAuditCandidates(t.Context(), cnpgNativeAuditTestPrefix(encoded...), cut); err != dborderowner.ErrUnavailable || len(events) != 0 {
+				t.Fatalf("ambiguous stages returned %d events: %v", len(events), err)
+			}
+		})
+	}
+}
+
 func TestCNPGNativeAuditSourceRequiresOriginalActiveFileAndFreshCut(t *testing.T) {
 	query := cnpgNativeAuditTestQualificationQuery()
-	prefix := cnpgNativeAuditTestPrefix(encodeCNPGNativeAuditTestEvent(t, cnpgNativeAuditTestQualificationEvent(query)))
+	event := cnpgNativeAuditTestQualificationEvent(query)
+	prefix := cnpgNativeAuditTestPrefix(encodeCNPGNativeAuditTestEvent(t, cnpgNativeAuditTestOpening(event)), encodeCNPGNativeAuditTestEvent(t, event))
 	for _, tc := range []struct {
 		name  string
 		amend func(*testing.T, *CNPGNativeAuditSourceConfig, ed25519.PrivateKey)
@@ -260,9 +347,27 @@ func cnpgNativeAuditTestQualificationEvent(query CNPGQualificationAuditQuery) ma
 	return map[string]any{"apiVersion": "audit.k8s.io/v1", "kind": "Event", "level": "RequestResponse", "stage": "ResponseComplete",
 		"verb": "create", "auditID": query.AuditID, "requestURI": query.RequestURI,
 		"requestReceivedTimestamp": query.StartedAt, "stageTimestamp": query.FinishedAt,
+		"user": map[string]any{"username": "synthetic-writer", "uid": "synthetic-uid", "groups": []string{"system:authenticated"}},
+		"objectRef": map[string]any{"namespace": query.Target.Namespace, "apiGroup": cnpgGroup, "apiVersion": cnpgVersion,
+			"resource": query.Target.Resource, "name": query.Target.Name},
 		"requestObject":  jsonObject(fixtureBody(query.Target, `{"instances":1}`)),
 		"responseObject": jsonObject(fixtureBody(query.Target, `{"instances":1}`)),
 		"responseStatus": map[string]int{"code": 201}}
+}
+
+func cnpgNativeAuditTestOpening(completed map[string]any) map[string]any {
+	received := maps.Clone(completed)
+	received["stage"], received["stageTimestamp"] = "RequestReceived", received["requestReceivedTimestamp"]
+	for _, key := range []string{"requestObject", "responseObject", "responseStatus", "annotations", "impersonatedUser", "authenticationMetadata"} {
+		delete(received, key)
+	}
+	ref, _ := received["objectRef"].(map[string]any)
+	ref = maps.Clone(ref)
+	for _, key := range []string{"name", "uid", "resourceVersion"} {
+		delete(ref, key)
+	}
+	received["objectRef"] = ref
+	return received
 }
 
 func encodeCNPGNativeAuditTestEvent(t *testing.T, object map[string]any) []byte {

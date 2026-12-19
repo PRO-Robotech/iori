@@ -10,8 +10,10 @@ import (
 	"io"
 	"net/url"
 	"path"
+	"reflect"
 	"slices"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
@@ -19,17 +21,41 @@ import (
 
 func cnpgNativeAuditCandidates(ctx context.Context, raw []byte, cut CNPGNativeAuditCut) ([][]byte, error) {
 	create, qualify := cut.Query.Create, cut.Query.Qualification
-	target, manager := qualify.Target, cnpgNativeQualificationAuditManager(qualify)
-	var annotation string
-	if create != (CNPGCreateAuditQuery{}) {
-		target, manager = create.Target, cnpgCreateFieldManagerPrefix+create.CNPGAttemptID
-		annotation = create.WebhookName + "/" + AuditAnnotationKeyForRequest(create.AdmissionUID)
+	selector := cnpgNativeAuditSelector{
+		coveredFrom: cut.CoveredFrom, coveredThrough: cut.CoveredThrough,
 	}
-	namespacePath := cnpgNativeAuditNamespacePath(target.Namespace)
-	targetPath := namespacePath + target.Resource
-	type exchange struct{ id, uri string }
-	pending := make(map[exchange]int)
-	var events [][]byte
+	if create == (CNPGCreateAuditQuery{}) {
+		selector.namespace = qualify.Target.Namespace
+		selector.auditID = qualify.AuditID
+		selector.manager = cnpgNativeQualificationAuditManager(qualify)
+		selector.windowFrom = qualify.StartedAt.Add(-cnpgAuditClockSkew)
+		selector.windowThrough = qualify.FinishedAt.Add(cnpgAuditClockSkew)
+	} else {
+		selector.namespace = create.Target.Namespace
+		selector.manager = cnpgCreateFieldManagerPrefix + create.CNPGAttemptID
+		selector.managerResource = create.Target.Resource
+		selector.annotation = create.WebhookName + "/" + AuditAnnotationKeyForRequest(create.AdmissionUID)
+	}
+	return selector.candidates(ctx, raw)
+}
+
+type cnpgNativeAuditSelector struct {
+	namespace, auditID, manager, annotation string
+	managerResource                         string
+	coveredFrom, coveredThrough             time.Time
+	windowFrom, windowThrough               time.Time
+}
+
+type cnpgNativeAuditExchange struct {
+	received, completed []byte
+	resource            string
+	selected, invalid   bool
+}
+
+func (s cnpgNativeAuditSelector) candidates(ctx context.Context, raw []byte) ([][]byte, error) {
+	namespacePath := cnpgNativeAuditNamespacePath(s.namespace)
+	exchanges := make(map[string]*cnpgNativeAuditExchange)
+	var completed []*cnpgNativeAuditExchange
 	for len(raw) > 0 && ctx.Err() == nil {
 		line, rest, complete := bytes.Cut(raw, []byte{'\n'})
 		if !complete {
@@ -44,44 +70,65 @@ func cnpgNativeAuditCandidates(ctx context.Context, raw []byte, cut CNPGNativeAu
 		if err != nil {
 			return nil, dborderowner.ErrUnavailable
 		}
+		resource, inNamespace := strings.CutPrefix(path.Clean(uri.Path), namespacePath)
+		inScope := inNamespace && slices.Contains([]string{"clusters", "databases", "databaseroles"}, resource) && header.verb == "create"
 		options, err := url.ParseQuery(uri.RawQuery)
-		_, annotated := header.annotations[annotation]
-		targetRoute := path.Clean(uri.Path) == targetPath
-		matched := (annotation != "" && annotated) || (qualify.AuditID != "" && header.id == qualify.AuditID) ||
-			(annotation == "" || targetRoute) && slices.Contains(options["fieldManager"], manager)
-		if err != nil && (matched || targetRoute) {
+		_, annotated := header.annotations[s.annotation]
+		managerScope := inScope && (s.managerResource == "" || s.managerResource == resource)
+		selected := (s.annotation != "" && annotated) || (s.auditID != "" && header.id == s.auditID) ||
+			(managerScope && slices.Contains(options["fieldManager"], s.manager))
+		if err != nil && (selected || managerScope) {
 			return nil, dborderowner.ErrUnavailable
 		}
-		if !matched {
-			continue
+		// Admission annotations can first appear at completion. Keep the stage
+		// history by Audit-ID even when an earlier line did not match the query.
+		exchange := exchanges[header.id]
+		if exchange == nil {
+			exchange = &cnpgNativeAuditExchange{}
+			exchanges[header.id] = exchange
 		}
-		// A collision outside the enrolled CREATE collections makes the read
-		// ambiguous. Its body may contain unrelated data, so return no records.
-		resource, inNamespace := strings.CutPrefix(uri.Path, namespacePath)
-		if uri.IsAbs() || uri.Host != "" || !inNamespace || !slices.Contains([]string{"clusters", "databases", "databaseroles"}, resource) ||
-			header.verb != "create" {
-			return nil, dborderowner.ErrUnavailable
-		}
-		key := exchange{header.id, header.uri}
+		exchange.selected = exchange.selected || selected
+		exchange.invalid = exchange.invalid || !inScope || uri.IsAbs() || uri.Host != "" || uri.Path != namespacePath+resource
 		switch header.stage {
 		case "RequestReceived":
-			pending[key]++
+			exchange.invalid = exchange.invalid || exchange.received != nil || exchange.completed != nil
+			exchange.received = line
 		case "ResponseComplete":
-			if !completeCNPGNativeAuditEvent(line, header, resource, cut) {
-				return nil, dborderowner.ErrUnavailable
+			exchange.invalid = exchange.invalid || exchange.received == nil || exchange.completed != nil
+			if exchange.completed == nil {
+				completed = append(completed, exchange)
 			}
-			if pending[key] > 1 {
-				pending[key]--
-			} else {
-				delete(pending, key)
-			}
-			events = append(events, line)
+			exchange.completed, exchange.resource = line, resource
 		case "Panic", "ResponseStarted":
+			exchange.invalid = true
+		}
+	}
+	for _, exchange := range exchanges {
+		if exchange.selected && (exchange.invalid || exchange.completed == nil) {
 			return nil, dborderowner.ErrUnavailable
 		}
 	}
-	if len(pending) != 0 || ctx.Err() != nil {
-		return nil, dborderowner.ErrUnavailable
+	var events [][]byte
+	for _, exchange := range completed {
+		if !exchange.selected {
+			continue
+		}
+		if ctx.Err() != nil {
+			return nil, dborderowner.ErrUnavailable
+		}
+		started, finished := s.pairTimestamps(exchange)
+		if started.IsZero() {
+			return nil, dborderowner.ErrUnavailable
+		}
+		// A certified prefix can also contain earlier requests. A request is
+		// outside the probe window only once its complete interval is known.
+		if !s.windowFrom.IsZero() && (finished.Before(s.windowFrom) || started.After(s.windowThrough)) {
+			continue
+		}
+		if started.Before(s.coveredFrom) || finished.After(s.coveredThrough) {
+			return nil, dborderowner.ErrUnavailable
+		}
+		events = append(events, exchange.completed)
 	}
 	// Only scoped records leave the read, with the original JSON event bytes.
 	for i, event := range events {
@@ -94,6 +141,53 @@ func cnpgNativeAuditCandidates(ctx context.Context, raw []byte, cut CNPGNativeAu
 		return nil, dborderowner.ErrUnavailable
 	}
 	return events, nil
+}
+
+func (s cnpgNativeAuditSelector) pairTimestamps(exchange *cnpgNativeAuditExchange) (time.Time, time.Time) {
+	received := jsonObject(exchange.received)
+	completed := completeCNPGNativeAuditEvent(exchange.completed, exchange.resource)
+	if received == nil || completed == nil || received["requestObject"] != nil || received["responseObject"] != nil || received["responseStatus"] != nil {
+		return time.Time{}, time.Time{}
+	}
+	annotations, _ := received["annotations"].(map[string]any)
+	if _, truncated := annotations["audit.k8s.io/truncated"]; truncated {
+		return time.Time{}, time.Time{}
+	}
+	for _, key := range []string{"requestURI", "level", "user", "sourceIPs", "userAgent"} {
+		if !reflect.DeepEqual(received[key], completed[key]) {
+			return time.Time{}, time.Time{}
+		}
+	}
+	// The impersonation filter and the request decoder run after RequestReceived.
+	for _, key := range []string{"impersonatedUser", "authenticationMetadata"} {
+		if received[key] != nil && !reflect.DeepEqual(received[key], completed[key]) {
+			return time.Time{}, time.Time{}
+		}
+	}
+	actor, _ := received["user"].(map[string]any)
+	username, _ := actor["username"].(string)
+	ref, _ := received["objectRef"].(map[string]any)
+	finalRef, _ := completed["objectRef"].(map[string]any)
+	if username == "" || ref["namespace"] != s.namespace || ref["apiGroup"] != cnpgGroup || ref["apiVersion"] != cnpgVersion ||
+		ref["resource"] != exchange.resource || !emptyString(ref["subresource"]) || !emptyString(finalRef["subresource"]) {
+		return time.Time{}, time.Time{}
+	}
+	for _, key := range []string{"namespace", "apiGroup", "apiVersion", "resource"} {
+		if ref[key] != finalRef[key] {
+			return time.Time{}, time.Time{}
+		}
+	}
+	for _, key := range []string{"name", "uid", "resourceVersion"} {
+		if !emptyString(ref[key]) && !reflect.DeepEqual(ref[key], finalRef[key]) {
+			return time.Time{}, time.Time{}
+		}
+	}
+	started := auditTime(received["requestReceivedTimestamp"])
+	finished := auditTime(completed["stageTimestamp"])
+	if !started.Equal(auditTime(received["stageTimestamp"])) || !started.Equal(auditTime(completed["requestReceivedTimestamp"])) || finished.Before(started) {
+		return time.Time{}, time.Time{}
+	}
+	return started, finished
 }
 
 type cnpgNativeAuditHeader struct {
@@ -147,41 +241,43 @@ func readCNPGNativeAuditHeader(raw []byte) (cnpgNativeAuditHeader, bool) {
 		slices.Contains([]string{"RequestReceived", "ResponseStarted", "ResponseComplete", "Panic"}, header.stage)
 }
 
-func completeCNPGNativeAuditEvent(raw []byte, header cnpgNativeAuditHeader, resource string, cut CNPGNativeAuditCut) bool {
-	if _, truncated := header.annotations["audit.k8s.io/truncated"]; truncated {
-		return false
-	}
+func completeCNPGNativeAuditEvent(raw []byte, resource string) map[string]any {
 	var bodyTypes struct {
 		RequestObject  *cnpgNativeAuditBodyType `json:"requestObject"`
 		ResponseObject *cnpgNativeAuditBodyType `json:"responseObject"`
 	}
 	if json.Unmarshal(raw, &bodyTypes) != nil || !bodyTypes.RequestObject.safe(resource, false) ||
 		!bodyTypes.ResponseObject.safe(resource, true) {
-		return false
+		return nil
 	}
 	event := jsonObject(raw)
-	started, completed := auditTime(event["requestReceivedTimestamp"]), auditTime(event["stageTimestamp"])
-	if started.Before(cut.CoveredFrom) || completed.Before(started) || completed.After(cut.CoveredThrough) {
-		return false
+	annotations, _ := event["annotations"].(map[string]any)
+	if _, truncated := annotations["audit.k8s.io/truncated"]; truncated {
+		return nil
 	}
 	request, response := event["requestObject"], event["responseObject"]
 	status, _ := event["responseStatus"].(map[string]any)
 	number, _ := status["code"].(json.Number)
 	code, err := number.Int64()
 	if err != nil || code < 100 || code > 599 {
-		return false
+		return nil
 	}
 	switch event["level"] {
 	case "Metadata":
-		return request == nil && response == nil
+		if request == nil && response == nil {
+			return event
+		}
 	case "Request":
-		return response == nil && cnpgNativeAuditBody(request, resource, false)
+		if response == nil && cnpgNativeAuditBody(request, resource, false) {
+			return event
+		}
 	case "RequestResponse":
-		return (code != 201 || request != nil && response != nil) &&
-			cnpgNativeAuditBody(request, resource, false) && cnpgNativeAuditBody(response, resource, true)
-	default:
-		return false
+		if (code != 201 || request != nil && response != nil) && cnpgNativeAuditBody(request, resource, false) &&
+			cnpgNativeAuditBody(response, resource, true) {
+			return event
+		}
 	}
+	return nil
 }
 
 type cnpgNativeAuditBodyType struct {

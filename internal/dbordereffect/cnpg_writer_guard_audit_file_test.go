@@ -11,7 +11,6 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
-	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -31,14 +30,30 @@ func TestCNPGWriterGuardAuditFileReturnsEveryCandidateFromItsCut(t *testing.T) {
 	nonce, _ := strings.CutPrefix(manager, cnpgCreateFieldManagerPrefix)
 	query.Target.Name = cnpgWriterGuardProbeName(nonce)
 	query.RequestURI = CNPGWriterGuardProbeRequestURI(query.Target, nonce)
-	matched := cnpgWriterGuardAuditFileEvent("ResponseComplete", query.AuditID, query.RequestURI)
-	wrongURI := cnpgWriterGuardAuditFileEvent("ResponseComplete", query.AuditID, "/api/v1/namespaces")
-	wrongID := cnpgWriterGuardAuditFileEvent("ResponseComplete", "other-id",
-		"/api/v1/namespaces?fieldManager=other&fieldManager="+strings.Replace(manager, "iori", "%69ori", 1))
-	ignored := cnpgWriterGuardAuditFileEvent("ResponseComplete", "other-id", "/api/v1/namespaces?fieldManager="+manager+"-other")
-	opening := cnpgWriterGuardAuditFileEvent("RequestReceived", query.AuditID, query.RequestURI)
-
-	prefix := bytes.Join([][]byte{opening, matched, ignored, wrongURI, wrongID, nil}, []byte{'\n'})
+	matchedEvent := cnpgWriterGuardAuditFileEvent(query)
+	matched := encodeCNPGNativeAuditTestEvent(t, matchedEvent)
+	opening := encodeCNPGNativeAuditTestEvent(t, cnpgNativeAuditTestOpening(matchedEvent))
+	competingQuery := query
+	competingQuery.Target.Kind, competingQuery.Target.Resource = "Cluster", "clusters"
+	competingQuery.RequestURI = cnpgNativeAuditNamespacePath(query.Target.Namespace) + "clusters?fieldManager=other&fieldManager=" +
+		strings.Replace(manager, "iori", "%69ori", 1)
+	competingQuery.AuditID = uid(920)
+	competingEvent := cnpgWriterGuardAuditFileEvent(competingQuery)
+	competingEvent["user"] = map[string]any{"username": "another-writer", "uid": "other-uid"}
+	competing := encodeCNPGNativeAuditTestEvent(t, competingEvent)
+	competingOpening := encodeCNPGNativeAuditTestEvent(t, cnpgNativeAuditTestOpening(competingEvent))
+	foreignQuery := query
+	foreignQuery.Target.Namespace = "other-namespace"
+	foreignQuery.RequestURI = strings.Replace(query.RequestURI, query.Target.Namespace, foreignQuery.Target.Namespace, 1)
+	foreignQuery.AuditID = uid(924)
+	foreignEvent := cnpgWriterGuardAuditFileEvent(foreignQuery)
+	foreignOpening := encodeCNPGNativeAuditTestEvent(t, cnpgNativeAuditTestOpening(foreignEvent))
+	ignored := encodeCNPGNativeAuditTestEvent(t, foreignEvent)
+	oldQuery := query
+	oldQuery.AuditID, oldQuery.StartedAt, oldQuery.FinishedAt = uid(925), query.StartedAt.Add(-time.Minute), query.FinishedAt.Add(-time.Minute)
+	old := cnpgWriterGuardAuditFileEvent(oldQuery)
+	prefix := cnpgNativeAuditTestPrefix(encodeCNPGNativeAuditTestEvent(t, cnpgNativeAuditTestOpening(old)), encodeCNPGNativeAuditTestEvent(t, old),
+		competingOpening, opening, foreignOpening, matched, competing)
 	file := append(bytes.Clone(prefix), ignored...)
 	cfg, key := cnpgWriterGuardAuditFileConfig(t, query, file)
 	cfg.ReadCut = func(_ context.Context, challenged CNPGWriterGuardAuditCutQuery) (CNPGWriterGuardAuditCut, []byte, error) {
@@ -49,10 +64,10 @@ func TestCNPGWriterGuardAuditFileReturnsEveryCandidateFromItsCut(t *testing.T) {
 		t.Fatal(err)
 	}
 	got, err := read(t.Context(), query)
-	if err != nil || got.APIServer != query.APIServer || got.Namespace != query.Target.NamespaceTarget || len(got.Events) != 3 {
+	if err != nil || got.APIServer != query.APIServer || got.Namespace != query.Target.NamespaceTarget || len(got.Events) != 2 {
 		t.Fatalf("cut returned %d matches or lost its enrollment: %v", len(got.Events), err)
 	}
-	for i, expected := range [][]byte{matched, wrongURI, wrongID} {
+	for i, expected := range [][]byte{matched, competing} {
 		if !bytes.Equal(got.Events[i], expected) {
 			t.Fatalf("match %d changed or was skipped", i)
 		}
@@ -61,8 +76,10 @@ func TestCNPGWriterGuardAuditFileReturnsEveryCandidateFromItsCut(t *testing.T) {
 
 func TestCNPGWriterGuardAuditFileRejectsUntrustedCuts(t *testing.T) {
 	query, _ := cnpgWriterGuardAuditFileQuery()
-	event := cnpgWriterGuardAuditFileEvent("ResponseComplete", query.AuditID, query.RequestURI)
-	prefix := append(bytes.Clone(event), '\n')
+	completed := cnpgWriterGuardAuditFileEvent(query)
+	opening := encodeCNPGNativeAuditTestEvent(t, cnpgNativeAuditTestOpening(completed))
+	event := encodeCNPGNativeAuditTestEvent(t, completed)
+	prefix := cnpgNativeAuditTestPrefix(opening, event)
 	for _, tc := range []struct {
 		name   string
 		file   []byte
@@ -101,8 +118,10 @@ func TestCNPGWriterGuardAuditFileRejectsUntrustedCuts(t *testing.T) {
 
 func TestCNPGWriterGuardAuditFileRejectsInvalidEvidence(t *testing.T) {
 	query, _ := cnpgWriterGuardAuditFileQuery()
-	event := cnpgWriterGuardAuditFileEvent("ResponseComplete", query.AuditID, query.RequestURI)
-	prefix := append(bytes.Clone(event), '\n')
+	completed := cnpgWriterGuardAuditFileEvent(query)
+	opening := encodeCNPGNativeAuditTestEvent(t, cnpgNativeAuditTestOpening(completed))
+	event := encodeCNPGNativeAuditTestEvent(t, completed)
+	prefix := cnpgNativeAuditTestPrefix(opening, event)
 	ambiguous := append([]byte(`{"auditID":"competing",`), event[1:]...)
 	for _, tc := range []struct {
 		name             string
@@ -112,7 +131,9 @@ func TestCNPGWriterGuardAuditFileRejectsInvalidEvidence(t *testing.T) {
 	}{
 		{name: "wrong signature", prefix: prefix, corruptSignature: true, want: dborderowner.ErrDenied},
 		{name: "unterminated signed prefix", prefix: event, want: dborderowner.ErrUnavailable},
-		{name: "ambiguous signed JSON", prefix: bytes.Join([][]byte{event, ambiguous, nil}, []byte{'\n'}),
+		{name: "completion without opening", prefix: cnpgNativeAuditTestPrefix(event), want: dborderowner.ErrUnavailable},
+		{name: "opening without completion", prefix: cnpgNativeAuditTestPrefix(opening), want: dborderowner.ErrUnavailable},
+		{name: "ambiguous signed JSON", prefix: cnpgNativeAuditTestPrefix(opening, ambiguous),
 			want: dborderowner.ErrUnavailable},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -151,10 +172,11 @@ func cnpgWriterGuardAuditFileQuery() (CNPGWriterGuardProbeAuditQuery, string) {
 	}, cnpgCreateFieldManagerPrefix + nonce
 }
 
-func cnpgWriterGuardAuditFileEvent(stage, id, uri string) []byte {
-	raw, _ := json.Marshal(map[string]string{"apiVersion": "audit.k8s.io/v1", "kind": "Event", "level": "RequestResponse",
-		"stage": stage, "auditID": id, "requestURI": uri})
-	return raw
+func cnpgWriterGuardAuditFileEvent(query CNPGWriterGuardProbeAuditQuery) map[string]any {
+	event := cnpgNativeAuditTestQualificationEvent(query.CNPGQualificationAuditQuery)
+	event["responseStatus"] = map[string]any{"code": 403, "status": "Failure", "reason": "Forbidden"}
+	event["responseObject"] = map[string]any{"apiVersion": "v1", "kind": "Status", "code": 403, "status": "Failure", "reason": "Forbidden"}
+	return event
 }
 
 func cnpgWriterGuardAuditFileConfig(t *testing.T, query CNPGWriterGuardProbeAuditQuery, raw []byte) (CNPGWriterGuardAuditFileConfig, ed25519.PrivateKey) {
