@@ -6,6 +6,7 @@ package apiconfig
 import (
 	"context"
 	"slices"
+	"strings"
 
 	"github.com/PRO-Robotech/iori/internal/vaultgrant"
 	"github.com/PRO-Robotech/iori/internal/vaultprojection"
@@ -13,6 +14,12 @@ import (
 
 type nativeWorkloadKeyReader interface {
 	ReadNativeWorkloadKeys(context.Context, string) (vaultgrant.NativeWorkloadKeyPage, error)
+}
+
+type nativeWorkloadInventoryReader interface {
+	nativeWorkloadCatalogReader
+	nativeWorkloadKeyReader
+	nativeApplicationWorkloadReader
 }
 
 type nativeWorkloadKeyGroup struct {
@@ -27,14 +34,15 @@ type nativeWorkloadKeyHistory struct {
 	base               vaultprojection.DesiredSource
 	groups             map[string]*nativeWorkloadKeyGroup
 	catalog            nativeWorkloadCatalogReader
+	applications       nativeApplicationWorkloadReader
 	memberships        map[string]nativeWorkloadMembership
 	applicationCursors []string
 }
 
-func loadNativeWorkloadKeyHistory(ctx context.Context, reader nativeWorkloadKeyReader, active, actors map[string]string,
+func loadNativeWorkloadKeyHistory(ctx context.Context, reader nativeWorkloadInventoryReader, scan nativeWorkloadScan, actors map[string]string,
 ) (*nativeWorkloadKeyHistory, map[string]string, map[string][]string, error) {
-	history := &nativeWorkloadKeyHistory{reader: reader}
-	current, retired, err := history.load(ctx, active, actors)
+	history := &nativeWorkloadKeyHistory{reader: reader, applications: reader, memberships: scan.memberships}
+	current, retired, err := history.load(ctx, scan.clients, actors)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -125,10 +133,22 @@ func (h *nativeWorkloadKeyHistory) readInventory(ctx context.Context, key vaultp
 		return base.ReadDesired(ctx, key)
 	}
 	desired := vaultprojection.Desired{Key: key, WorkloadClientID: group.latest.ClientID}
+	membership := h.memberships[key.SubjectID]
+	var application nativeApplicationWorkloads
+	if h.applicationCursors == nil {
+		// The global scan detects conflicting installations. PostgreSQL
+		// binds the service account and every OAuth key to one Application
+		// for their lifetime, so subsequent checks can read that exact scope.
+		latest := group.latest
+		application = nativeApplicationWorkloads{reader: h.applications, subject: key.SubjectID, app: vaultgrant.NativeWorkloadApplication{
+			AccountID: latest.AccountID, ProjectID: latest.ProjectID, ApplicationID: latest.ApplicationID,
+		}}
+	}
 	if !group.withdrawn {
 		var err error
-		if h.catalog != nil && h.applicationCursors == nil {
-			if err := h.memberships[key.SubjectID].verify(ctx, h.catalog, key.SubjectID); err != nil {
+		if h.applicationCursors == nil {
+			membership.cursor = ""
+			if err := membership.verify(ctx, application, key.SubjectID); err != nil {
 				return vaultprojection.Desired{}, err
 			}
 		}
@@ -138,8 +158,8 @@ func (h *nativeWorkloadKeyHistory) readInventory(ctx context.Context, key vaultp
 		}
 		// Recheck application membership after deriving desired state. A new
 		// environment can share the same enrollment without changing key history.
-		if h.catalog != nil && h.applicationCursors != nil {
-			if err := h.memberships[key.SubjectID].verify(ctx, h.catalog, key.SubjectID); err != nil {
+		if h.applicationCursors != nil {
+			if err := membership.verify(ctx, h.catalog, key.SubjectID); err != nil {
 				return vaultprojection.Desired{}, err
 			}
 		}
@@ -148,27 +168,36 @@ func (h *nativeWorkloadKeyHistory) readInventory(ctx context.Context, key vaultp
 		if err := h.verifyApplicationHistory(ctx, group); err != nil {
 			return vaultprojection.Desired{}, err
 		}
-	} else if err := h.verifySubjectHistory(ctx, key.SubjectID, group); err != nil {
+	} else if err := group.verifyScopedHistory(ctx, application); err != nil {
 		return vaultprojection.Desired{}, err
 	}
 	desired.RetiredWorkloadClientIDs = slices.Clone(group.retired)
 	return desired, nil
 }
 
-func (h *nativeWorkloadKeyHistory) verifySubjectHistory(ctx context.Context, subject string, group *nativeWorkloadKeyGroup) error {
-	// Re-read just the pages containing this subject. Each row carries the
-	// current selection, even when a newly selected key falls on another page.
-	for cursor, expected := range group.byCursor {
-		page, err := h.reader.ReadNativeWorkloadKeys(ctx, cursor)
-		if err != nil || ctx.Err() != nil {
-			return vaultprojection.ErrProjectionUnavailable
-		}
-		actual := slices.DeleteFunc(page.Entries, func(entry vaultgrant.NativeWorkloadKey) bool { return entry.SubjectID != subject })
-		if !slices.Equal(expected, actual) {
-			return vaultprojection.ErrProjectionUnavailable
-		}
+func (g *nativeWorkloadKeyGroup) verifyScopedHistory(ctx context.Context, application nativeApplicationWorkloads) error {
+	// The global and application pages have different boundaries. Compare
+	// all rows and read through the last cursor, including a final empty page.
+	var expected []vaultgrant.NativeWorkloadKey
+	for _, rows := range g.byCursor {
+		expected = append(expected, rows...)
 	}
-	return nil
+	slices.SortFunc(expected, func(a, b vaultgrant.NativeWorkloadKey) int { return strings.Compare(a.ClientID, b.ClientID) })
+	for cursor := ""; ; {
+		page, err := application.ReadNativeWorkloadKeys(ctx, cursor)
+		size := len(page.Entries)
+		if err != nil || ctx.Err() != nil || size > len(expected) || !slices.Equal(expected[:size], page.Entries) {
+			return vaultprojection.ErrProjectionUnavailable
+		}
+		expected = expected[size:]
+		if page.NextClientID == "" && len(expected) == 0 {
+			return nil
+		}
+		if size == 0 || page.NextClientID <= cursor || page.NextClientID != page.Entries[size-1].ClientID {
+			return vaultprojection.ErrProjectionUnavailable
+		}
+		cursor = page.NextClientID
+	}
 }
 
 // Recheck every application history page, including a final empty page at a

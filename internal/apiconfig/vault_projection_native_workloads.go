@@ -132,18 +132,17 @@ func (c *vaultProjectionOwnerConfig) openNativeWorkloadSlots(ctx context.Context
 	return slots, images.Close, nil
 }
 
-func (c *vaultProjectionOwnerConfig) discoverNativeWorkloads(ctx context.Context, catalog *vaultgrant.NativeWorkloadCatalogClient,
+func (c *vaultProjectionOwnerConfig) discoverNativeWorkloads(ctx context.Context, catalog nativeWorkloadInventoryReader,
 ) (nativeWorkloadScan, error) {
 	scan, err := scanNativeWorkloads(ctx, catalog, c.NativeWorkloads.ClusterID, c.Vault.SubjectEntityIDs)
 	if err != nil {
 		return nativeWorkloadScan{}, err
 	}
-	history, current, retired, err := loadNativeWorkloadKeyHistory(ctx, catalog, scan.clients, c.Vault.SubjectEntityIDs)
+	history, current, retired, err := loadNativeWorkloadKeyHistory(ctx, catalog, scan, c.Vault.SubjectEntityIDs)
 	if err != nil {
 		return nativeWorkloadScan{}, err
 	}
 	c.nativeKeyHistory = history
-	history.catalog, history.memberships = catalog, scan.memberships
 	c.Vault.workloadClients, c.Vault.retiredWorkloadClients = current, retired
 	return scan, nil
 }

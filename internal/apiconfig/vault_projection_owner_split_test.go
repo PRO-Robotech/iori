@@ -77,22 +77,15 @@ func TestHumanPassReconcilesEveryRetainedEnrollmentWithoutWorkloadKeys(t *testin
 }
 
 func TestWorkloadPassResolvesWithdrawnKeysOutsideTheActorCatalog(t *testing.T) {
-	const (
-		subject = "service_account:sva00000000000000001"
-		client  = "soc00000000000000002"
-		retired = "soc00000000000000001"
-	)
+	reader, apps := nativeACLWriterFixture(t, 1)
+	app := apps[0]
+	identity := app.candidates.Candidates[0].Identity
+	subject, client := identity.SubjectID, identity.ClientID
+	retired := app.history[""].Entries[0].ClientID
+	setWriterSelection(reader.history, "")
+	setWriterSelection(app.history, "")
 	config := splitProjectionTestConfig()
-	keys := []vaultgrant.NativeWorkloadKey{
-		{AccountID: "account", ProjectID: "project", ApplicationID: "app", SubjectID: subject, ClientID: retired, Generation: 1, Retired: true},
-		{AccountID: "account", ProjectID: "project", ApplicationID: "app", SubjectID: subject, ClientID: client, Generation: 2, Retired: true},
-	}
-	reads := 0
-	keyReader := nativeKeyReadFunc(func(context.Context, string) (vaultgrant.NativeWorkloadKeyPage, error) {
-		reads++
-		return vaultgrant.NativeWorkloadKeyPage{Entries: slices.Clone(keys)}, nil
-	})
-	history, clients, retiredClients, err := loadNativeWorkloadKeyHistory(t.Context(), keyReader, nil, nil)
+	history, clients, retiredClients, err := loadNativeWorkloadKeyHistory(t.Context(), reader, nativeWorkloadScan{}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -114,8 +107,10 @@ func TestWorkloadPassResolvesWithdrawnKeysOutsideTheActorCatalog(t *testing.T) {
 	if err := writer.ReconcileCatalog(t.Context(), catalog); !errors.Is(err, vaultprojection.ErrProjectionUnavailable) {
 		t.Fatalf("unexpected journal result: %v", err)
 	}
-	if !slices.Equal(journal.subjects, []string{subject}) || reads != 2 || !slices.Equal(retiredClients[subject], []string{retired}) {
-		t.Fatalf("withdrawn workload was not reconciled with its retired policy: %v, %d reads, %v", journal.subjects, reads, retiredClients)
+	if !slices.Equal(journal.subjects, []string{subject}) || reader.globalHistoryCalls != 2 ||
+		!slices.Equal(app.historyCalls, []string{"", retired, client}) || !slices.Equal(retiredClients[subject], []string{retired}) {
+		t.Fatalf("withdrawn workload was not reconciled with its retired policy: %v, %d global reads, scoped %v, retired %v",
+			journal.subjects, reader.globalHistoryCalls, app.historyCalls, retiredClients)
 	}
 	config.WorkloadClients = map[string]string{"user:usr00000000000000001": client}
 	config.RetiredWorkloadClients = nil
