@@ -31,6 +31,8 @@ type loginOptions struct {
 	registration bool
 }
 
+var errLoginCallbackRequiresNoBrowser = errors.New("Iori login --callback-port requires --no-browser")
+
 type profileOptions struct {
 	apiURL, portalURL, caFile, trustFile string
 }
@@ -97,7 +99,7 @@ func parseProfileCommand(cmd *command, flags *flag.FlagSet, args []string) (comm
 		return *cmd, errors.New("invalid arguments for the Iori command")
 	}
 	if cmd.login.callbackPort != 0 && !cmd.login.noBrowser {
-		return *cmd, errors.New("Iori login --callback-port requires --no-browser")
+		return *cmd, errLoginCallbackRequiresNoBrowser
 	}
 	return *cmd, nil
 }

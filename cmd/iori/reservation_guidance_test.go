@@ -130,7 +130,7 @@ func TestAdminHelpExplainsReservationContinuation(t *testing.T) {
 		t.Run(topic.name, func(t *testing.T) {
 			args := []string{topic.name, "create"}
 			var out, stderr bytes.Buffer
-			if code := showHelp(args, true, &out, &stderr); code != 0 || stderr.Len() != 0 {
+			if code := showHelp(args, attachedConsoleHelp, &out, &stderr); code != 0 || stderr.Len() != 0 {
 				t.Fatalf("admin help exit %d, stderr %q", code, &stderr)
 			}
 			for _, hint := range []string{
@@ -142,7 +142,7 @@ func TestAdminHelpExplainsReservationContinuation(t *testing.T) {
 				}
 			}
 			out.Reset()
-			if code := showHelp(args, false, &out, &stderr); code != 0 || strings.Contains(out.String(), "project grant") {
+			if code := showHelp(args, localHelp, &out, &stderr); code != 0 || strings.Contains(out.String(), "project grant") {
 				t.Fatalf("ordinary help exit %d, stdout %q", code, &out)
 			}
 		})

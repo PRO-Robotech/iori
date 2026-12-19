@@ -140,9 +140,9 @@ func TestTopSyntaxAndHelp(t *testing.T) {
 			t.Errorf("accepted %q", arg)
 		}
 	}
-	for _, inside := range []bool{false, true} {
+	for _, mode := range []helpMode{localHelp, consoleHelp} {
 		var out, diag bytes.Buffer
-		if code := runStandardCommand(t.Context(), []string{"top", "env", "--help"}, inside, &out, &diag); code != 0 || !strings.Contains(out.String(), "top env ENV_ID") || !strings.Contains(out.String(), "5xx") || strings.Contains(out.String(), "iori top") == inside {
+		if code := runStandardCommand(t.Context(), []string{"top", "env", "--help"}, mode, &out, &diag); code != 0 || !strings.Contains(out.String(), "top env ENV_ID") || !strings.Contains(out.String(), "5xx") || strings.Contains(out.String(), "iori top") != (mode == localHelp) {
 			t.Fatalf("help %d %s %s", code, &out, &diag)
 		}
 	}

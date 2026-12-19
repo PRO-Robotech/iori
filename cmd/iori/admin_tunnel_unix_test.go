@@ -249,13 +249,15 @@ func TestAdminTunnelConsoleCannotAccessExternalPaths(t *testing.T) {
 		"secret create --env " + reservationEnv + " --values-file ../value.json",
 		"auth login --profile another",
 		"auth login --no-browser --callback-port 49152",
+		"auth login --callback-port 49152",
 		"admin vault-intent close",
 		"exit",
 	}, "\n") + "\n"
 	exit := runAdminAttach(t.Context(), []string{"--port", port, "console"}, strings.NewReader(commands), &output, &diagnostics)
 	if exit != 2 || strings.Count(output.String(), "files in the current session only") != 2 ||
-		!strings.Contains(output.String(), "uses the installed Iori profile") ||
-		!strings.Contains(output.String(), "requires loopback callback port 48123") ||
+		!strings.Contains(output.String(), "uses the installed Iori profile. Omit --profile.") ||
+		strings.Count(output.String(), "requires loopback callback port 48123. Omit --callback-port") != 2 ||
+		strings.Contains(output.String(), "requires --no-browser") ||
 		!strings.Contains(output.String(), "Unknown console command") {
 		t.Fatal("attached console accepted a filesystem escape or an operator command")
 	}

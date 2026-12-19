@@ -94,7 +94,8 @@ func TestGetHelpCatalogAndUnknownTopics(t *testing.T) {
 }
 
 func TestEnvironmentHelpLinksLogsAndMetrics(t *testing.T) {
-	for _, inside := range []bool{false, true} {
+	for _, mode := range []helpMode{localHelp, consoleHelp} {
+		inside := mode != localHelp
 		prefix := "iori "
 		if inside {
 			prefix = ""
@@ -108,7 +109,7 @@ func TestEnvironmentHelpLinksLogsAndMetrics(t *testing.T) {
 			{"top --help", []string{prefix + "get envs --app APP_ID", "HTTP requests and 5xx responses"}},
 		} {
 			var out, diag bytes.Buffer
-			code := runStandardCommand(t.Context(), strings.Fields(tc.line), inside, &out, &diag)
+			code := runStandardCommand(t.Context(), strings.Fields(tc.line), mode, &out, &diag)
 			if code != 0 || diag.Len() != 0 || inside && strings.Contains(out.String(), "iori ") {
 				t.Fatalf("%q with inside=%t exited %d, stdout %q, stderr %q", tc.line, inside, code, &out, &diag)
 			}

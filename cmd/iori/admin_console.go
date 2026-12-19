@@ -182,7 +182,9 @@ func adminSession(ctx context.Context, root string, p profile, stdin io.Reader, 
 		return unavailable()
 	}
 	attached := adminTunnelWorkspace(ctx) != ""
+	mode := consoleHelp
 	if attached {
+		mode = attachedConsoleHelp
 		ctx = context.WithValue(ctx, adminTunnelWorkspaceKey{}, session)
 	} else if file, ok := stdin.(*os.File); ok {
 		if info, err := file.Stat(); err == nil && info.Mode()&os.ModeCharDevice != 0 {
@@ -224,7 +226,7 @@ func adminSession(ctx context.Context, root string, p profile, stdin io.Reader, 
 				switch args[1] {
 				case "project":
 					if len(args) > 2 && (args[2] == "create" || args[2] == "status") {
-						exit = showHelp(args[1:], true, stdout, stderr)
+						exit = showHelp(args[1:], mode, stdout, stderr)
 						continue
 					}
 					fmt.Fprintln(stdout, adminProjectUsage)
@@ -242,7 +244,7 @@ func adminSession(ctx context.Context, root string, p profile, stdin io.Reader, 
 					}
 					exit = 0
 				default:
-					exit = showHelp(args[1:], true, stdout, stderr)
+					exit = showHelp(args[1:], mode, stdout, stderr)
 				}
 				continue
 			}
@@ -251,7 +253,7 @@ func adminSession(ctx context.Context, root string, p profile, stdin io.Reader, 
 				fmt.Fprintln(stdout, adminWorkloadUsage)
 				fmt.Fprintln(stdout, adminWebUsage)
 			}
-			exit = showHelp(nil, true, stdout, stderr)
+			exit = showHelp(nil, mode, stdout, stderr)
 		case "web":
 			if !attached {
 				fmt.Fprintln(stderr, "Web commands require iori admin attach console.")
@@ -265,7 +267,7 @@ func adminSession(ctx context.Context, root string, p profile, stdin io.Reader, 
 			} else if attached {
 				exit = runAttachedAdminCommand(ctx, args, stdout, stderr)
 			} else {
-				exit = runStandardCommand(ctx, args, true, stdout, stderr)
+				exit = runStandardCommand(ctx, args, mode, stdout, stderr)
 			}
 		case "workload":
 			if !attached {
@@ -296,7 +298,7 @@ func adminSession(ctx context.Context, root string, p profile, stdin io.Reader, 
 			if attached {
 				exit = runAttachedAdminCommand(ctx, args, stdout, stderr)
 			} else {
-				exit = runStandardCommand(ctx, args, true, stdout, stderr)
+				exit = runStandardCommand(ctx, args, mode, stdout, stderr)
 			}
 		default:
 			fmt.Fprintln(stderr, "Unknown console command. Use help for the Iori commands.")

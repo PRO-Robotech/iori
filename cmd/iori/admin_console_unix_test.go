@@ -253,6 +253,38 @@ func TestAdminConsoleGetResourceHelp(t *testing.T) {
 	}
 }
 
+func TestAttachedAdminConsoleAuthHelpUsesInstalledLoginSettings(t *testing.T) {
+	for _, key := range []string{"IORI_TOKEN_FILE", vaultTokenFileEnv, vaultAudienceEnv, vaultClientIDEnv} {
+		t.Setenv(key, "")
+		if err := os.Unsetenv(key); err != nil {
+			t.Fatal(err)
+		}
+	}
+	root := protectedFixtureDir(t)
+	ctx := context.WithValue(t.Context(), adminTunnelWorkspaceKey{}, root)
+	ctx = context.WithValue(ctx, reservationGuidanceKey{}, true)
+	for _, line := range []string{"help", "help auth", "help auth login", "auth login --help"} {
+		t.Run(line, func(t *testing.T) {
+			var out, diagnostics bytes.Buffer
+			exit := adminSession(ctx, root, profile{}, strings.NewReader(line+"\nexit\n"), &out, &diagnostics)
+			help := out.String()
+			if exit != 0 || !strings.Contains(help, "  auth login [--vault | --registration] [--acr ACR]\n") ||
+				strings.Contains(help, "--profile") || strings.Contains(help, "--no-browser") || strings.Contains(help, "--callback-port") {
+				t.Fatalf("incorrect attached help, exit %d, stdout %q, stderr %q", exit, help, &diagnostics)
+			}
+			if line != "help" && (!strings.Contains(help, "installed Iori profile and loopback callback port 48123") ||
+				!strings.Contains(help, "auth login --registration --acr 2") || !strings.Contains(help, "auth login --vault --acr 2")) {
+				t.Fatalf("attached login help omitted a setting or documented command: %q", help)
+			}
+		})
+	}
+	var external bytes.Buffer
+	if exit := run(t.Context(), []string{"auth", "login", "--help"}, &external, io.Discard); exit != 0 ||
+		!strings.Contains(external.String(), "--profile NAME") || !strings.Contains(external.String(), "--no-browser [--callback-port PORT]") {
+		t.Fatalf("local login help lost its profile or callback flags: %q", &external)
+	}
+}
+
 func TestAttachedAdminConsoleLogsHelpAndProfile(t *testing.T) {
 	for _, key := range []string{"IORI_TOKEN_FILE", vaultTokenFileEnv, vaultAudienceEnv, vaultClientIDEnv} {
 		t.Setenv(key, "")

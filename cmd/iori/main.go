@@ -30,8 +30,8 @@ import (
 
 const usage = `Usage:
   iori profile set NAME --api-url HTTPS_ORIGIN --portal-url HTTPS_ORIGIN [--ca-file PATH] [--trust-file PATH]
-  iori auth login [--vault | --registration] [--profile NAME] [--acr ACR] [--no-browser [--callback-port PORT]]
-  iori auth status [--profile NAME] [-o table|json]
+  iori auth login [--vault | --registration]` + profileSelectionUsage + ` [--acr ACR]` + manualCallbackUsage + `
+  iori auth status` + profileSelectionUsage + ` [-o table|json]
   iori get accounts | iori get projects [--account ACCOUNT_ID] [-o table|wide|name|json]
   iori get account ACCOUNT_ID | iori get project PROJECT_ID [-o table|wide|name|json]
   iori get member USER_ID --account ACCOUNT_ID [-o table|wide|name|json]
@@ -53,7 +53,7 @@ const usage = `Usage:
   iori grant create --account ACCOUNT_ID --project PROJECT_ID --user USER_ID --role iori.observer --app APP_ID --env ENV_ID [--intent-file PATH] [-o table|wide|json]
   iori grant revoke BINDING_ID --project PROJECT_ID --confirm BINDING_ID [--intent-file PATH] [-o table|wide|json]
   iori project create --account ACCOUNT_ID --name NAME [--intent-file PATH] [-o table|name|json]
-  iori project status --operation OPERATION_ID [--profile NAME] [-o table|json]
+  iori project status --operation OPERATION_ID` + profileSelectionUsage + ` [-o table|json]
   iori app list --project ID [--page-size N] [--page-token TOKEN] [--output json]
   iori env list --app ID [--page-size N] [--page-token TOKEN] [--output json]
   iori app create --project ID [--name NAME] [--env-name NAME] [--intent-file PATH] [--reserve-only]
@@ -134,7 +134,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if len(args) > 0 {
 		switch args[0] {
 		case "help":
-			return showHelp(args[1:], false, stdout, stderr)
+			return showHelp(args[1:], localHelp, stdout, stderr)
 		case "admin":
 			return runAdmin(ctx, args[1:], os.Stdin, stdout, stderr)
 		case "kubelet-credential-provider":
@@ -143,13 +143,13 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			return runInstallKyvernoRegistryHelper(args[1:], stderr)
 		}
 	}
-	return runStandardCommand(ctx, args, false, stdout, stderr)
+	return runStandardCommand(ctx, args, localHelp, stdout, stderr)
 }
 
-func runStandardCommand(ctx context.Context, args []string, inside bool, stdout, stderr io.Writer) int {
+func runStandardCommand(ctx context.Context, args []string, mode helpMode, stdout, stderr io.Writer) int {
 	cmd, err := parseCommand(args)
 	if errors.Is(err, flag.ErrHelp) {
-		return showParsedHelp(args, cmd, inside, stdout, stderr)
+		return showParsedHelp(args, cmd, mode, stdout, stderr)
 	}
 	if err != nil {
 		fmt.Fprintln(stderr, err)

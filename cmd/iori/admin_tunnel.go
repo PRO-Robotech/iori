@@ -405,14 +405,18 @@ func attachedProjectIntent(workspace, selector string) string {
 func runAttachedAdminCommand(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	cmd, err := parseCommand(args)
 	if errors.Is(err, flag.ErrHelp) {
-		return showParsedHelp(args, cmd, true, stdout, stderr)
+		return showParsedHelp(args, cmd, attachedConsoleHelp, stdout, stderr)
 	}
-	if err != nil {
+	if err != nil && !errors.Is(err, errLoginCallbackRequiresNoBrowser) {
 		fmt.Fprintln(stderr, err)
 		return 2
 	}
 	if cmd.profile != "default" {
-		fmt.Fprintln(stderr, "The attached console uses the installed Iori profile.")
+		message := "The attached console uses the installed Iori profile."
+		if cmd.name == "auth login" {
+			message += " Omit --profile."
+		}
+		fmt.Fprintln(stderr, message)
 		return 2
 	}
 	setAttachedIntent(adminTunnelWorkspace(ctx), &cmd)
@@ -423,8 +427,8 @@ func runAttachedAdminCommand(ctx context.Context, args []string, stdout, stderr 
 		}
 	}
 	if cmd.name == "auth login" {
-		if cmd.login.callbackPort != 0 && cmd.login.callbackPort != adminTunnelCallback {
-			fmt.Fprintln(stderr, "Attached browser login requires loopback callback port 48123.")
+		if err != nil || (cmd.login.callbackPort != 0 && cmd.login.callbackPort != adminTunnelCallback) {
+			fmt.Fprintf(stderr, "Attached browser login requires loopback callback port %d. Omit --callback-port to use it automatically.\n", adminTunnelCallback)
 			return 2
 		}
 		cmd.login.noBrowser = true

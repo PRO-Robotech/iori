@@ -9,16 +9,30 @@ import (
 	"strings"
 )
 
-func showParsedHelp(args []string, cmd command, inside bool, stdout, stderr io.Writer) int {
+type helpMode uint8
+
+const (
+	localHelp helpMode = iota
+	consoleHelp
+	attachedConsoleHelp
+)
+
+const (
+	profileSelectionUsage = " [--profile NAME]"
+	manualCallbackUsage   = " [--no-browser [--callback-port PORT]]"
+)
+
+func showParsedHelp(args []string, cmd command, mode helpMode, stdout, stderr io.Writer) int {
 	if len(args) > 0 && args[0] == "get" {
-		return showGetHelp(cmd.getHelpTopic, inside, stdout, stderr)
+		return showGetHelp(cmd.getHelpTopic, mode != localHelp, stdout, stderr)
 	}
-	return showHelp(args, inside, stdout, stderr)
+	return showHelp(args, mode, stdout, stderr)
 }
 
 // Resolve help from the same usage lines that document the runnable
 // commands. Only known command names may be printed, never flag values.
-func showHelp(args []string, inside bool, stdout, stderr io.Writer) int {
+func showHelp(args []string, mode helpMode, stdout, stderr io.Writer) int {
+	inside := mode != localHelp
 	if len(args) > 0 && args[0] == "get" {
 		topic := ""
 		if len(args) > 1 && !strings.HasPrefix(args[1], "-") {
@@ -55,6 +69,10 @@ func showHelp(args []string, inside bool, stdout, stderr io.Writer) int {
 		if prefix != "" && command != prefix && !strings.HasPrefix(command, prefix+" ") {
 			continue
 		}
+		if mode == attachedConsoleHelp {
+			command = strings.ReplaceAll(command, profileSelectionUsage, "")
+			command = strings.TrimSuffix(command, manualCallbackUsage)
+		}
 		if inside {
 			line = "  " + strings.ReplaceAll(command, "iori ", "")
 		}
@@ -67,7 +85,13 @@ func showHelp(args []string, inside bool, stdout, stderr io.Writer) int {
 	fmt.Fprintln(stdout, strings.Join(rows, "\n"))
 	switch prefix {
 	case "auth", "auth login":
-		fmt.Fprintln(stdout, "Sign in first. Use --registration with the same user for projects and app registration. Use --vault for secrets and configs.")
+		if mode == attachedConsoleHelp {
+			fmt.Fprintf(stdout, "The console uses the installed Iori profile and loopback callback port %d. Open the displayed URL in your browser and confirm the code.\n", adminTunnelCallback)
+			fmt.Fprintln(stdout, "Run auth login --acr 2 first. Use auth login --registration --acr 2 with the same user for projects and app registration.")
+			fmt.Fprintln(stdout, "Use auth login --vault --acr 2 for secrets and configs.")
+		} else {
+			fmt.Fprintln(stdout, "Sign in first. Use --registration with the same user for projects and app registration. Use --vault for secrets and configs.")
+		}
 	case "auth status":
 		fmt.Fprintln(stdout, "Inspect credentials locally. This does not test access to a project or an environment.")
 	case "deploy":
