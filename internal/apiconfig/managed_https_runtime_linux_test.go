@@ -482,6 +482,8 @@ func managedHTTPSFixtureKube(t *testing.T, native kubeobserve.WorkloadCreationRe
 		kubeobserve.WorkloadSlotServiceAccountUIDAnnotation: native.ServiceAccountUID,
 	}
 	objects := map[string]map[string]any{
+		"/api/v1/namespaces/prt-cnpg": {"apiVersion": "v1", "kind": "Namespace",
+			"metadata": metadata("", "prt-cnpg", databaseInstallationFixtureNamespaceUID), "status": map[string]string{"phase": "Active"}},
 		"/api/v1/namespaces/prt-iori/serviceaccounts/iori-controller":      serviceAccount("prt-iori", "iori-controller", managedHTTPSFixtureWriter),
 		"/api/v1/namespaces/prt-cert-manager/serviceaccounts/cert-manager": serviceAccount("prt-cert-manager", "cert-manager", managedHTTPSFixtureCert),
 		ns + "/serviceaccounts/" + app:                                     serviceAccount(object.Namespace, app, native.ServiceAccountUID),

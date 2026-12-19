@@ -80,6 +80,14 @@ AS $caller$
     SELECT session_user = 'iori_db_order_scope_registrar' AND NOT pg_catalog.pg_is_in_recovery();
 $caller$;
 
+CREATE FUNCTION iori_db_order.scope_provider_installation_matches(target_installation text) RETURNS boolean
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp
+AS $installation$
+    SELECT iori_db_order.scope_provider_caller()
+        AND EXISTS (SELECT FROM iori_db_order.scope_provider_installation AS installation
+            WHERE installation.singleton AND installation.installation_id = target_installation);
+$installation$;
+
 CREATE FUNCTION iori_db_order.scope_provider_environment(
     target_installation text, target_account text, target_project text, target_application text, target_environment text
 ) RETURNS boolean
@@ -377,6 +385,7 @@ AS $guard$
 $guard$;
 
 REVOKE ALL ON FUNCTION iori_db_order.scope_provider_caller(),
+    iori_db_order.scope_provider_installation_matches(text),
     iori_db_order.scope_provider_environment(text, text, text, text, text),
     iori_db_order.scope_provider_login_matches(oid, name, text, boolean, boolean),
     iori_db_order.allocate_scope_provider_pair(text, text, text, text, text),
@@ -385,6 +394,7 @@ REVOKE ALL ON FUNCTION iori_db_order.scope_provider_caller(),
     FROM PUBLIC, iori_db_order_runtime, iori_db_order_effect_runtime, iori_db_order_metadata;
 
 ALTER FUNCTION iori_db_order.scope_provider_caller() OWNER TO iori_db_order_scope_provider;
+ALTER FUNCTION iori_db_order.scope_provider_installation_matches(text) OWNER TO iori_db_order_scope_provider;
 ALTER FUNCTION iori_db_order.scope_provider_environment(text, text, text, text, text) OWNER TO iori_db_order_scope_provider;
 ALTER FUNCTION iori_db_order.scope_provider_login_matches(oid, name, text, boolean, boolean) OWNER TO iori_db_order_scope_provider;
 ALTER FUNCTION iori_db_order.allocate_scope_provider_pair(text, text, text, text, text) OWNER TO iori_db_order_scope_provider;
@@ -393,7 +403,8 @@ ALTER FUNCTION iori_db_order.confirm_scope_provider_pair(text, text, text, text,
 ALTER FUNCTION iori_db_order.fence_scope_provider_pair(text, text, text, text, text, bigint, oid, text, oid, text)
     OWNER TO iori_db_order_scope_provider;
 
-GRANT EXECUTE ON FUNCTION iori_db_order.allocate_scope_provider_pair(text, text, text, text, text),
+GRANT EXECUTE ON FUNCTION iori_db_order.scope_provider_installation_matches(text),
+    iori_db_order.allocate_scope_provider_pair(text, text, text, text, text),
     iori_db_order.confirm_scope_provider_pair(text, text, text, text, text, bigint, oid, text, oid, text),
     iori_db_order.fence_scope_provider_pair(text, text, text, text, text, bigint, oid, text, oid, text)
     TO iori_db_order_scope_registrar;

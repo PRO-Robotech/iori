@@ -242,6 +242,15 @@
 {{- $bindings | mustToJson -}}
 {{- end -}}
 
+{{- define "iori.kindCNPGInfrastructureNamespaceUID" -}}
+{{- $namespace := lookup "v1" "Namespace" "" "prt-cnpg" | default dict -}}
+{{- if ne (dig "status" "phase" "" $namespace) "Active" -}}
+  {{- fail "database registration requires the live Active Namespace prt-cnpg" -}}
+{{- end -}}
+{{- $uidPattern := `^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$` -}}
+{{- include "iori.kindWALPlacementUID" (dict "object" $namespace "kind" "Namespace" "name" "prt-cnpg" "namespace" "" "uidPattern" $uidPattern) -}}
+{{- end -}}
+
 {{- define "iori.kindApplicationValues" -}}
 {{- if not (and .Release.IsInstall (eq .Release.Name "iori") (eq .Release.Namespace "prt-iori")
                 (eq .Values.installationId "iori-mvp") (not .Values.postgresql.enabled) (not .Values.walAdmission.enabled)
@@ -256,8 +265,10 @@
   {{- if and (eq $name "assignment-controller") (include "iori.kindUnifiedWALInstallation" $) -}}
     {{- $registry := (get $configs "api" | mustFromJson).platform.registry -}}
     {{- $profile := get $registry.profiles $registry.defaultProfileId -}}
+    {{- $infraNamespaceUID := include "iori.kindCNPGInfrastructureNamespaceUID" $ -}}
     {{- $_ := set $node.accountTemplate.installationWorkload "databaseOrderRegistry"
-          (dict "requiredPlatforms" (required "database registration requires the workload platform profile" $profile.platforms)) -}}
+          (dict "infraNamespaceUid" $infraNamespaceUID
+                "requiredPlatforms" (required "database registration requires the workload platform profile" $profile.platforms)) -}}
   {{- end -}}
   {{- $config := include "iori.kindInstallResolve" (dict "node" $node "bindings" $bindings "configs" (dict)) -}}
   {{- $_ := set $configs $name $config -}}

@@ -37,6 +37,8 @@ IMAGE = fixture.IMAGE
 REGISTRY = "172.18.0.1:30555"
 IMPORT_REGISTRY = "192.0.2.17:5443"
 IMPORT_CONFIG = "/api/v1/namespaces/prt-oci-publish/configmaps/application-publisher-config"
+CNPG_NAMESPACE_PATH = "/api/v1/namespaces/prt-cnpg"
+CNPG_NAMESPACE_UID = "13651b25-4f9a-4735-bfd2-c5bd0e12e562"
 TRUST_MANAGER_NAMESPACE = "prt-trust-manager"
 TRUST_MANAGER_IMAGE = (f"{REGISTRY}/iori/upstream/quay.io/jetstack/trust-manager"
                        "@sha256:5540fc21fd49a048fae2eab303ee35425497f936838f7d9cd91cc01430c21a45")
@@ -161,6 +163,12 @@ class NamespaceChartTests(unittest.TestCase):
         docs = self.server.documents = fixture.kube_documents()
         docs.pop(fixture.ZOT_CA_PATH)
         docs["/version"] = {"major": "1", "minor": "37", "gitVersion": "v1.37.0"}
+        docs["/api/v1"]["resources"].extend(fixture.discovery("v1", [("namespaces", "Namespace", False)])["resources"])
+        docs[CNPG_NAMESPACE_PATH] = {
+            "apiVersion": "v1", "kind": "Namespace",
+            "metadata": {"name": "prt-cnpg", "uid": CNPG_NAMESPACE_UID},
+            "status": {"phase": "Active"},
+        }
         for group, resources in {
             "apps/v1": [("daemonsets", "DaemonSet", True)],
             "admissionregistration.k8s.io/v1": [
@@ -583,12 +591,40 @@ class NamespaceChartTests(unittest.TestCase):
                 self.assertEqual(jwt["jwksCaFile"], f"{mount}/kaname-jwks-ca.crt")
                 self.assertEqual(jwt["jwksCaSha256"], sha256(kaname_ca.encode()).hexdigest())
 
+    def test_iori_database_order_registry_uses_live_cnpg_namespace(self):
+        values = self.iori_inputs()
+        override = {"accountTemplate": {"installationWorkload": {"databaseOrderRegistry": {
+            "infraNamespaceUid": "8b03c70c-2b04-4610-925a-5be3818e4cd6",
+        }}}}
+        values["assignmentController"] = {"materialFiles": {"config.json": json.dumps(override)}}
+        self.assert_database_order_genesis(self.render("iori", values=values))
+        self.assertIn(CNPG_NAMESPACE_PATH, self.server.requests)
+
+        docs = self.server.documents
+        namespace = docs.pop(CNPG_NAMESPACE_PATH)
+        metadata = namespace["metadata"]
+        self.render("iori", values=values, error="live Active Namespace prt-cnpg")
+        for change in (
+            {"kind": "ConfigMap"},
+            {"apiVersion": "v2"},
+            {"metadata": metadata | {"name": "another-namespace"}},
+            {"metadata": metadata | {"uid": CNPG_NAMESPACE_UID.upper()}},
+            {"metadata": metadata | {"uid": "invalid-uid"}},
+            {"metadata": metadata | {"deletionTimestamp": "2026-12-19T01:00:00Z"}},
+            {"status": {"phase": "Terminating"}},
+        ):
+            with self.subTest(change=change):
+                docs[CNPG_NAMESPACE_PATH] = namespace | change
+                self.render("iori", values=values, error="Namespace prt-cnpg")
+
     def assert_database_order_genesis(self, docs):
         cluster = docs["Cluster", "iori-postgres"]["spec"]
         controller, = [json.loads(doc["data"]["config.json"]) for (kind, name), doc in docs.items()
                        if kind == "ConfigMap" and name.startswith("iori-controller-material-")]
         installed = controller["accountTemplate"]["installationWorkload"]
-        self.assertEqual(installed["databaseOrderRegistry"], {"requiredPlatforms": ["linux/amd64"]})
+        self.assertEqual(installed["databaseOrderRegistry"], {
+            "infraNamespaceUid": CNPG_NAMESPACE_UID, "requiredPlatforms": ["linux/amd64"],
+        })
         registrar = "iori_db_order_scope_registrar"
         roles = cluster["managed"]["roles"]
         role, = [role for role in roles if role["name"] == registrar]
@@ -659,6 +695,36 @@ class NamespaceChartTests(unittest.TestCase):
                                      definition, re.MULTILINE)
                 self.assertEqual(columns, ["openbao_generation", "openbao_namespace_id", "openbao_mount_accessor"])
                 self.assertIn(f"CONSTRAINT {enrollment_check} CHECK (", definition)
+
+    def test_iori_database_offer_is_confined_to_controller_and_infrastructure(self):
+        docs = self.render("iori", values=self.iori_inputs())
+        pod = docs["Deployment", "iori-controller"]["spec"]["template"]["spec"]
+        volume, = [v for v in pod["volumes"] if v["name"] == "controller-kubernetes"]
+        sources = volume["projected"]["sources"]
+        audience = "iori://kind/iori-database-offer-reader"
+        self.assertIn({"serviceAccountToken": {"path": "database-offer-token", "expirationSeconds": 600,
+                                             "audience": audience}}, sources)
+        self.assertIn({"configMap": {"name": "trust-openbao-root",
+                                     "items": [{"key": "ca.crt", "path": "openbao-root.crt"}]}}, sources)
+        self.assertEqual(sum(json.dumps(doc).count(audience) for doc in docs.values()), 1)
+        consumers = [(container["name"], mount["mountPath"], mount.get("readOnly"))
+                     for container in pod["containers"] + pod.get("initContainers", [])
+                     for mount in container.get("volumeMounts", []) if mount["name"] == volume["name"]]
+        self.assertEqual(consumers, [(pod["containers"][0]["name"], "/var/run/iori/kubernetes", True)])
+        webhook = docs["ValidatingWebhookConfiguration", "iori-controller-cnpg-create"]
+        native = docs["ValidatingWebhookConfiguration", "iori-controller-native-create"]
+        self.assertEqual(webhook["metadata"]["annotations"]["cert-manager.io/inject-ca-from"],
+                         native["metadata"]["annotations"]["cert-manager.io/inject-ca-from"])
+        hook, = webhook["webhooks"]
+        self.assertEqual(hook, {
+            "name": "cnpg-create.iori.pro-robotech.io", "admissionReviewVersions": ["v1"],
+            "failurePolicy": "Fail", "matchPolicy": "Exact", "sideEffects": "NoneOnDryRun", "timeoutSeconds": 5,
+            "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "prt-cnpg"}},
+            "clientConfig": {"service": {"namespace": "prt-iori", "name": "iori-controller-native-create",
+                                         "port": 443, "path": "/validate-cnpg-create"}},
+            "rules": [{"operations": ["CREATE"], "apiGroups": ["postgresql.cnpg.io"], "apiVersions": ["v1"],
+                       "resources": ["clusters", "databases", "databaseroles"], "scope": "Namespaced"}],
+        })
 
     def test_iori_order_sql_package_contains_canonical_contracts(self):
         item = PLAN["iori"]
@@ -933,6 +999,12 @@ class NamespaceChartTests(unittest.TestCase):
             grants = [rule["ports"] for rule in spec[direction] if target in rule.get(key, [])]
             self.assertEqual(grants, [[{"protocol": "TCP", "port": 8200}]])
 
+        controller_labels = {"app.kubernetes.io/name": "iori-controller", "app.kubernetes.io/instance": "iori-controller"}
+        controller = iori["Deployment", "iori-controller"]["spec"]["template"]
+        self.assertLessEqual(controller_labels.items(), controller["metadata"]["labels"].items())
+        self.assertEqual(controller["spec"]["serviceAccountName"], "iori-controller")
+        assert_path(iori, "iori-controller", "egress", controller_labels, "prt-openbao", server_labels)
+        assert_path(bao, "openbao-iori-ingress", "ingress", server_labels, "prt-iori", controller_labels)
         assert_path(iori, "iori-gateway", "egress", gateway_labels, "prt-openbao", server_labels)
         assert_path(bao, "openbao-iori-ingress", "ingress", server_labels, "prt-iori", gateway_labels)
         self.assertNotIn("iori-oauth-initializer", json.dumps(bao["NetworkPolicy", "openbao-iori-ingress"]))
@@ -1169,6 +1241,9 @@ class NamespaceChartTests(unittest.TestCase):
     def test_cnpg(self):
         docs = self.render("cnpg")
         self.assertIn(("Deployment", "cnpg"), docs)
+        operator = docs["Deployment", "cnpg"]["spec"]["template"]["spec"]["containers"][0]
+        scopes = [item["value"] for item in operator["env"] if item["name"] == "WATCH_NAMESPACE"]
+        self.assertEqual(scopes, ["prt-iori,prt-kaname,prt-cnpg"])
         self.assertIn(("Certificate", "tls-cnpg-webhook-server"), docs)
 
     def test_public_trust_rejects_foreign_owner_and_issuer(self):

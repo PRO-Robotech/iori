@@ -8,10 +8,10 @@ cloudnative-pg:
   config:
     clusterWide: true
     data:
-      WATCH_NAMESPACE: prt-iori,prt-kaname
+      WATCH_NAMESPACE: prt-iori,prt-kaname,prt-cnpg
   additionalEnv:
     - name: WATCH_NAMESPACE
-      value: prt-iori,prt-kaname
+      value: prt-iori,prt-kaname,prt-cnpg
     - name: WEBHOOK_CERT_DIR
       value: /run/secrets/cnpg.io/webhook-external
     - name: MANAGE_WEBHOOK_CONFIGURATIONS

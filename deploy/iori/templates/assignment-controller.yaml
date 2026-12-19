@@ -67,6 +67,7 @@
 {{- $hasAccountTemplate := hasKey $config "accountTemplate" -}}
 {{- $installationKubeAudience := "" -}}
 {{- $ordinaryWorkloadStatus := false -}}
+{{- $databaseOfferReader := false -}}
 {{- $localWorkloadPlan := false -}}
 {{- $prepareDeliveryMaterial := false -}}
 {{- $nativeCreate := dict -}}
@@ -113,6 +114,7 @@
         "kanameIssuer" $fedIssuer "iori" $iori "mount" $mount "materialFiles" $availableMaterial "proxyEndpoints" $baoMaterials.proxyEndpoints "root" .) -}}
       {{- $workload := get $account "installationWorkload" -}}
       {{- $ordinaryWorkloadStatus = hasKey $workload "ordinaryStatus" -}}
+      {{- $databaseOfferReader = hasKey $workload "databaseOrderRegistry" -}}
       {{- if hasKey $workload "nativeAdmission" -}}
         {{- $nativeCreate = include "iori.controllerNativeCreate" (dict
           "config" $workload.nativeAdmission "values" $profile.nativeAdmission "mount" $mount) | mustFromJson -}}
@@ -313,6 +315,17 @@ spec:
   {{- end }}
   egress:
     {{- $egress | toYaml | nindent 4 }}
+    {{- if $databaseOfferReader }}
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: prt-openbao}
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: openbao
+              app.kubernetes.io/instance: openbao
+              component: server
+      ports: [{protocol: TCP, port: 8200}]
+    {{- end }}
     {{- if $managedHTTPS }}
     - to:
         - namespaceSelector:
@@ -370,6 +383,38 @@ spec:
   selector: {{ $labels | toYaml | nindent 4 }}
   ports:
     - {name: https, protocol: TCP, port: 443, targetPort: native-create}
+{{- if $databaseOfferReader }}
+---
+# A separate registration pins the infrastructure namespace. Never route
+# bootstrap of the platform clusters in prt-iori and prt-kaname here.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingWebhookConfiguration
+metadata:
+  name: {{ printf "%s-cnpg-create" $name }}
+  annotations:
+    cert-manager.io/inject-ca-from: {{ $certificate | quote }}
+webhooks:
+  - name: cnpg-create.iori.pro-robotech.io
+    admissionReviewVersions: [v1]
+    sideEffects: NoneOnDryRun
+    failurePolicy: Fail
+    matchPolicy: Exact
+    timeoutSeconds: 5
+    namespaceSelector:
+      matchLabels: {kubernetes.io/metadata.name: prt-cnpg}
+    clientConfig:
+      service:
+        name: {{ $webhook }}
+        namespace: {{ .Release.Namespace | quote }}
+        path: /validate-cnpg-create
+        port: 443
+    rules:
+      - operations: [CREATE]
+        apiGroups: [postgresql.cnpg.io]
+        apiVersions: [v1]
+        resources: [clusters, databases, databaseroles]
+        scope: Namespaced
+{{- end }}
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingWebhookConfiguration
@@ -698,6 +743,13 @@ spec:
                   {{- with $installationKubeAudience }}
                   audience: {{ . | quote }}
                   {{- end }}
+              {{- if $databaseOfferReader }}
+              - serviceAccountToken:
+                  path: database-offer-token
+                  expirationSeconds: 600
+                  audience: iori://kind/iori-database-offer-reader
+              {{- include "iori.caBundleSources" (dict "openbao-root.crt" "root.crt") | fromJsonArray | toYaml | nindent 14 }}
+              {{- end }}
               {{- if $installationKubeAudience }}
               {{- range $path := list "identity-token" "deployment-token" "effect-token" }}
               - serviceAccountToken:
@@ -794,7 +846,8 @@ spec:
 {{- end -}}
 {{- if hasKey $workload "databaseOrderRegistry" -}}
   {{- if not (and (include "iori.kindUnifiedWALInstallation" .root) .root.Values.databaseOrder.bootstrap
-                  (deepEqual $workload.databaseOrderRegistry (dict "requiredPlatforms" (list "linux/amd64")))) -}}
+                  (deepEqual $workload.databaseOrderRegistry (dict "requiredPlatforms" (list "linux/amd64")
+                      "infraNamespaceUid" (include "iori.kindCNPGInfrastructureNamespaceUID" .root)))) -}}
     {{- fail "databaseOrderRegistry requires the unified Kind CNPG installation and its exact platform profile" -}}
   {{- end -}}
 {{- end -}}

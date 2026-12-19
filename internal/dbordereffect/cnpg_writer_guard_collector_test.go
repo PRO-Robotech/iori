@@ -53,6 +53,37 @@ func TestCNPGWriterGuardCollectorCertifiesNativeDenial(t *testing.T) {
 	}
 }
 
+func TestCNPGWriterGuardCollectorEnrollsOnlyTheInstalledCrossNamespaceWriter(t *testing.T) {
+	for _, tc := range []struct {
+		name, target, writer, qualifierNamespace string
+		wantError                                error
+	}{
+		{"installed controller", "prt-cnpg", "system:serviceaccount:prt-iori:iori-controller", "prt-cnpg", nil},
+		{"different target", "db-infra", "system:serviceaccount:prt-iori:iori-controller", "db-infra", dborderowner.ErrInvalid},
+		{"different controller", "prt-cnpg", "system:serviceaccount:prt-iori:other-controller", "prt-cnpg", dborderowner.ErrInvalid},
+		{"cross-namespace qualifier", "prt-cnpg", "system:serviceaccount:prt-iori:iori-controller", "prt-iori", dborderowner.ErrInvalid},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newCNPGWriterGuardCollectorFixture(t)
+			cfg := f.cfg
+			cfg.Namespace.Namespace = tc.target
+			cfg.Writer.Username = tc.writer
+			cfg.Qualifier.Username = "system:serviceaccount:" + tc.qualifierNamespace + ":qualifier"
+			profile := cfg.Renderer.profile
+			profile.Namespace, profile.Writer = cfg.Namespace, cfg.Writer
+			renderer, err := NewCNPGOrderPlanRenderer(CNPGOrderPlanConfig{Profile: profile,
+				ApprovedDirectory: cfg.Renderer.directory, ApprovalKey: cfg.Renderer.approvalKey})
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg.Renderer = renderer
+			if _, err := NewCNPGWriterGuardCollector(cfg); !errors.Is(err, tc.wantError) {
+				t.Fatalf("collector enrollment returned %v, want %v", err, tc.wantError)
+			}
+		})
+	}
+}
+
 func TestCNPGWriterGuardCollectorRefusesUnknownOrChangedFence(t *testing.T) {
 	t.Run("initial signed evidence missing", func(t *testing.T) {
 		f := newCNPGWriterGuardCollectorFixture(t)

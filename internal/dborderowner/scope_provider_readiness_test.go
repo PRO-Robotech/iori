@@ -7,45 +7,102 @@ import "testing"
 
 func TestDatabaseOrderScopeProviderReadinessPostgres(t *testing.T) {
 	f := newEnrollmentFixture(t)
+	installation := enrollmentTestScope(91).InstallationID
 	registrar := f.pool(scopeRegistrarLogin)
 	wal := new(providerTestWAL)
-	check := func(t *testing.T, want error) {
+	check := func(t *testing.T, phase string) {
 		t.Helper()
-		providerTestError(t, ConfirmScopeProviderReadiness(t.Context(), registrar, wal), want)
+		err := ConfirmScopeProviderReadiness(t.Context(), registrar, wal, installation)
+		if phase == "" {
+			providerTestError(t, err, nil)
+			return
+		}
+		providerTestError(t, err, ErrUnavailable)
+		if err.Error() != ErrUnavailable.Error()+": "+phase {
+			t.Fatalf("readiness did not report only its failed phase %q: %v", phase, err)
+		}
 	}
 
-	check(t, ErrUnavailable)
-	installScopeProviderFixture(f, enrollmentTestScope(91).InstallationID)
+	const privilegePhase = "check database order provider privileges"
+	const installationPhase = "match database order installation"
+	check(t, privilegePhase)
+	installScopeProviderFixture(f, installation)
 	f.logins = append(f.logins, "iori_db_order_scope_provider")
 
 	t.Run("ready before the first assignment", func(t *testing.T) {
-		check(t, nil)
+		check(t, "")
 	})
 	t.Run("requires approval and confirmation from the WAL authority", func(t *testing.T) {
+		t.Cleanup(func() {
+			wal.noApproval.Store(false)
+			wal.unavailable.Store(false)
+		})
 		wal.noApproval.Store(true)
-		check(t, ErrUnavailable)
+		check(t, "open database order WAL snapshot")
 		wal.noApproval.Store(false)
 		wal.unavailable.Store(true)
-		check(t, ErrUnavailable)
+		check(t, "confirm database order WAL snapshot")
 		wal.unavailable.Store(false)
-		check(t, nil)
+		check(t, "")
 	})
 	t.Run("requires the registrar login", func(t *testing.T) {
-		providerTestError(t, ConfirmScopeProviderReadiness(t.Context(), f.pool("iori_scope_fixture_installer"), wal), ErrInvalid)
+		providerTestError(t, ConfirmScopeProviderReadiness(t.Context(), f.pool("iori_scope_fixture_installer"), wal, installation), ErrInvalid)
+	})
+	t.Run("requires a canonical installation ID", func(t *testing.T) {
+		providerTestError(t, ConfirmScopeProviderReadiness(t.Context(), registrar, wal, ""), ErrInvalid)
+	})
+	setInstallation := func(value string) {
+		t.Helper()
+		_, err := f.dba.Exec(t.Context(), `INSERT INTO iori_db_order.scope_provider_installation (singleton, installation_id)
+			VALUES (true, $1) ON CONFLICT (singleton) DO UPDATE SET installation_id = EXCLUDED.installation_id`, value)
+		providerTestError(t, err, nil)
+	}
+	t.Run("requires the bootstrap record", func(t *testing.T) {
+		t.Cleanup(func() { setInstallation(installation) })
+		f.exec(f.dba, `DELETE FROM iori_db_order.scope_provider_installation`)
+		check(t, installationPhase)
+		if count := f.rows("scope_provider_installation"); count != 0 {
+			t.Errorf("readiness recreated the bootstrap record")
+		}
+	})
+	t.Run("requires the exact bootstrap installation", func(t *testing.T) {
+		t.Cleanup(func() { setInstallation(installation) })
+		const otherInstallation = "other-installation"
+		setInstallation(otherInstallation)
+		check(t, installationPhase)
+		var recorded string
+		err := f.dba.QueryRow(t.Context(), `SELECT installation_id FROM iori_db_order.scope_provider_installation`).Scan(&recorded)
+		providerTestError(t, err, nil)
+		if recorded != otherInstallation {
+			t.Errorf("readiness changed the bootstrap installation to %q", recorded)
+		}
+	})
+	t.Run("installation check requires the registrar session", func(t *testing.T) {
+		var matches, installerCanExecute, registrarCanRead bool
+		const query = `SELECT iori_db_order.scope_provider_installation_matches($1),
+			pg_catalog.has_function_privilege('iori_scope_fixture_installer', 'iori_db_order.scope_provider_installation_matches(text)', 'EXECUTE'),
+			pg_catalog.has_table_privilege('iori_db_order_scope_registrar', 'iori_db_order.scope_provider_installation', 'SELECT')`
+		err := f.dba.QueryRow(t.Context(), query, installation).Scan(&matches, &installerCanExecute, &registrarCanRead)
+		providerTestError(t, err, nil)
+		if matches || installerCanExecute || registrarCanRead {
+			t.Errorf("installation check permissions expanded: non-registrar matched=%t, installer can execute=%t, registrar can read=%t",
+				matches, installerCanExecute, registrarCanRead)
+		}
 	})
 
 	const registrarGrant = " TO iori_db_order_scope_registrar"
 	const registrarRevoke = " FROM iori_db_order_scope_registrar"
-	for _, fn := range []string{
-		"allocate_scope_provider_pair(text,text,text,text,text)",
-		"confirm_scope_provider_pair(text,text,text,text,text,bigint,oid,text,oid,text)",
-		"change_scope_enrollment(boolean,text,text,text,text,text,bigint,oid,text,oid,text,text)",
+	for _, tc := range []struct{ function, phase string }{
+		{"allocate_scope_provider_pair(text,text,text,text,text)", privilegePhase},
+		{"confirm_scope_provider_pair(text,text,text,text,text,bigint,oid,text,oid,text)", privilegePhase},
+		{"scope_provider_installation_matches(text)", privilegePhase},
+		{"change_scope_enrollment(boolean,text,text,text,text,text,bigint,oid,text,oid,text,text)", "connect database order registrar"},
 	} {
-		t.Run(fn, func(t *testing.T) {
-			execute := "EXECUTE ON FUNCTION iori_db_order." + fn
+		t.Run(tc.function, func(t *testing.T) {
+			execute := "EXECUTE ON FUNCTION iori_db_order." + tc.function
 			f.exec(f.dba, "REVOKE "+execute+registrarRevoke)
 			t.Cleanup(func() { f.exec(f.dba, "GRANT "+execute+registrarGrant) })
-			check(t, ErrUnavailable)
+			check(t, tc.phase)
 		})
 	}
 
@@ -81,11 +138,11 @@ func TestDatabaseOrderScopeProviderReadinessPostgres(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			f.exec(f.dba, test.change)
 			t.Cleanup(func() { f.exec(f.dba, test.restore) })
-			check(t, ErrUnavailable)
+			check(t, privilegePhase)
 		})
 	}
 
-	check(t, nil)
+	check(t, "")
 	for _, relation := range []string{"scope_provider_pairs", "runtime_scopes", "runtime_scope_retirements"} {
 		if count := f.rows(relation); count != 0 {
 			t.Errorf("readiness wrote %d rows to %s", count, relation)

@@ -118,7 +118,10 @@ type Config struct {
 	dispatches      *cnpgCreateDispatches
 }
 
-type handler struct{ cfg Config }
+type handler struct {
+	cfg    Config
+	closed bool
+}
 
 // New constructs a fail-closed validating AdmissionReview v1 handler. Its
 // webhook configuration requires sideEffects NoneOnDryRun and failurePolicy Fail.
@@ -132,7 +135,7 @@ func New(cfg Config) (http.Handler, error) {
 		cfg.VerifyNamespace == nil || cfg.ResolvePlan == nil || cfg.SignPermit == nil || cfg.Consume == nil {
 		return nil, errors.New("invalid CNPG CREATE admission installation")
 	}
-	return &handler{cfg}, nil
+	return &handler{cfg: cfg}, nil
 }
 
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -187,7 +190,7 @@ func (h *handler) validTransport(state *tls.ConnectionState) bool {
 	if state == nil || state.Version < tls.VersionTLS12 || !state.HandshakeComplete {
 		return false
 	}
-	if h.cfg.dispatches != nil {
+	if h.closed || h.cfg.dispatches != nil {
 		return true
 	}
 	if !ownerhttp.PeerValidAt(*state, time.Now()) {
@@ -209,13 +212,13 @@ func (h *handler) evaluate(ctx context.Context, uid string, request map[string]a
 	if !ok {
 		return rejected(uid, http.StatusBadRequest, "BadRequest", "invalid CNPG CREATE object")
 	}
+	// A server-only dispatch exists only for the writer's one-shot POST.
+	// The writer guard's negative dry-run must observe the same denial at startup.
+	if h.closed || (dryRun && h.cfg.dispatches != nil) {
+		return evidenceFailure(uid, dborderowner.ErrDenied)
+	}
 	var dispatch *cnpgCreateDispatch
 	if gate := h.cfg.dispatches; gate != nil {
-		// A real native dispatch exists only for the writer's one-shot POST.
-		// The guard's separate negative dry-run remains a Forbidden response.
-		if dryRun {
-			return evidenceFailure(uid, dborderowner.ErrDenied)
-		}
 		user, _ := request["userInfo"].(map[string]any)
 		dispatch = gate.match(target, body, attemptID, user)
 		if dispatch == nil {

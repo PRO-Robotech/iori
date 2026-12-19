@@ -9,38 +9,58 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/store"
 )
 
 // ConfirmScopeProviderReadiness verifies the registrar's ability to provision
-// and enroll a scoped role pair on the WAL-confirmed primary. It reads only
-// catalog metadata and requires neither a scope assignment nor existing logins.
-func ConfirmScopeProviderReadiness(ctx context.Context, db *pgxpool.Config, wal store.WALAuthority) error {
-	if ctx == nil || db == nil || db.ConnConfig == nil || db.ConnConfig.User != scopeRegistrarLogin || db.ConnConfig.Password != "" || wal == nil {
+// and enroll a scoped role pair for the installed registry. It checks the
+// catalog and installation marker in one read-only, WAL-confirmed snapshot.
+func ConfirmScopeProviderReadiness(ctx context.Context, db *pgxpool.Config, wal store.WALAuthority, installation string) error {
+	if ctx == nil || db == nil || db.ConnConfig == nil || db.ConnConfig.User != scopeRegistrarLogin ||
+		db.ConnConfig.Password != "" || wal == nil || !jwsv1.ValidID(installation) {
 		return ErrInvalid
 	}
 	registry, err := openRegistry(ctx, db, Config{}, wal, checkScopeRegistrarRole)
 	if err != nil {
-		return ErrUnavailable
+		return store.WrapPostgresStartupError(ErrUnavailable, "connect database order registrar", err)
 	}
 	defer registry.Close()
 
-	err = store.WithWAL(ctx, registry.pool, wal, pgx.ReadCommitted, pgx.ReadOnly, func(tx pgx.Tx) (bool, error) {
+	phase := "open database order WAL snapshot"
+	err = store.WithWAL(ctx, registry.pool, wal, pgx.RepeatableRead, pgx.ReadOnly, func(tx pgx.Tx) (bool, error) {
+		phase = "check database order provider privileges"
 		var ready bool
-		if err := tx.QueryRow(ctx, scopeProviderReadinessSQL).Scan(&ready); err != nil || !ready {
+		if err := tx.QueryRow(ctx, scopeProviderReadinessSQL).Scan(&ready); err != nil {
+			return false, err
+		}
+		if !ready {
 			return false, ErrUnavailable
 		}
+		phase = "match database order installation"
+		var matches bool
+		const match = `SELECT iori_db_order.scope_provider_installation_matches($1)`
+		if err := tx.QueryRow(ctx, match, installation).Scan(&matches); err != nil {
+			return false, err
+		}
+		if !matches {
+			return false, ErrUnavailable
+		}
+		phase = "confirm database order WAL snapshot"
 		return true, nil
 	})
-	if err != nil || ctx.Err() != nil {
-		return ErrUnavailable
+	if err == nil {
+		err = ctx.Err()
+	}
+	if err != nil {
+		return store.WrapPostgresStartupError(ErrUnavailable, phase, err)
 	}
 	return nil
 }
 
 // These are the catalog prerequisites of allocate_scope_provider_pair,
-// scope_provider_login_matches and change_scope_enrollment. No provider
-// functions are called, because they need an exact registered Environment.
+// scope_provider_login_matches and change_scope_enrollment. The installation
+// check has its own Boolean function and requires no Environment.
 const scopeProviderReadinessSQL = `WITH role_groups AS (
 	SELECT g.oid, g.rolname = 'iori_db_order_metadata' AS reader,
 		pg_catalog.has_database_privilege(g.oid, current_database(), 'CONNECT') AS can_connect,
@@ -69,6 +89,8 @@ SELECT EXISTS (
 		pg_catalog.to_regprocedure('iori_db_order.confirm_scope_provider_pair(text,text,text,text,text,bigint,oid,text,oid,text)')
 	JOIN pg_catalog.pg_proc AS enroll ON enroll.oid =
 		pg_catalog.to_regprocedure('iori_db_order.change_scope_enrollment(boolean,text,text,text,text,text,bigint,oid,text,oid,text,text)')
+	JOIN pg_catalog.pg_proc AS installation_match ON installation_match.oid =
+		pg_catalog.to_regprocedure('iori_db_order.scope_provider_installation_matches(text)')
 	WHERE provider.rolname = 'iori_db_order_scope_provider' AND provider.rolcreaterole
 		AND NOT pg_catalog.pg_is_in_recovery() AND pg_catalog.current_setting('transaction_read_only') = 'on'
 		AND NOT (provider.rolcanlogin OR provider.rolinherit OR provider.rolsuper OR provider.rolbypassrls
@@ -77,9 +99,12 @@ SELECT EXISTS (
 		AND allocate.prokind = 'f' AND allocate.prosecdef AND allocate.proowner = provider.oid
 		AND confirm.prokind = 'f' AND confirm.prosecdef AND confirm.proowner = provider.oid
 		AND enroll.prokind = 'f' AND enroll.prosecdef AND enroll.proowner = registry.nspowner
+		AND installation_match.prokind = 'f' AND installation_match.prosecdef
+		AND installation_match.provolatile = 's' AND installation_match.proowner = provider.oid
 		AND pg_catalog.has_function_privilege(session_user, allocate.oid, 'EXECUTE')
 		AND pg_catalog.has_function_privilege(session_user, confirm.oid, 'EXECUTE')
 		AND pg_catalog.has_function_privilege(session_user, enroll.oid, 'EXECUTE')
+		AND pg_catalog.has_function_privilege(session_user, installation_match.oid, 'EXECUTE')
 		AND pg_catalog.has_schema_privilege(provider.oid, registry.oid, 'USAGE')
 		AND pg_catalog.has_schema_privilege(provider.oid, app.oid, 'USAGE')
 		AND pg_catalog.has_function_privilege(provider.oid, resolver.oid, 'EXECUTE')

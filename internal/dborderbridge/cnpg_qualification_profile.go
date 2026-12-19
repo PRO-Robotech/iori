@@ -193,14 +193,14 @@ func (r *CNPGQualificationProfileReader) Read(ctx context.Context) (dbordereffec
 	if err != nil {
 		return empty, err
 	}
-	writer, writerOK := qualificationServiceAccount(ns, profile.Writer)
+	writerNamespace, writer, writerOK := dbordereffect.CNPGWriterServiceAccount(ns, profile.Writer)
 	actor, _ := qualificationServiceAccount(ns, cfg.Actor)
-	if profile.Namespace != cfg.Namespace || !writerOK || writer == actor || profile.Writer.UID == cfg.Actor.UID {
+	if profile.Namespace != cfg.Namespace || !writerOK || profile.Writer.Username == cfg.Actor.Username || profile.Writer.UID == cfg.Actor.UID {
 		return empty, dborderowner.ErrDenied
 	}
 	resources := []qualificationResource{
 		{"v1", "ServiceAccount", "serviceaccounts", ns, actor, cfg.Actor.UID},
-		{"v1", "ServiceAccount", "serviceaccounts", ns, writer, profile.Writer.UID},
+		{"v1", "ServiceAccount", "serviceaccounts", writerNamespace, writer, profile.Writer.UID},
 		{qualificationAdmission, "ValidatingAdmissionPolicyBinding", "validatingadmissionpolicybindings", "", cfg.GuardName, ""},
 		{qualificationRBAC, "Role", "roles", ns, cfg.GuardName, ""},
 		{qualificationRBAC, "RoleBinding", "rolebindings", ns, cfg.GuardName, ""},

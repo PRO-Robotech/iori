@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/assignmentcontroller"
+	"github.com/PRO-Robotech/iori/internal/dbordereffect"
 	"github.com/PRO-Robotech/iori/internal/effectreadback"
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
@@ -62,6 +63,7 @@ type loadedAssignmentInstallationWorkload struct {
 	updates              *nativeUpdateRegistry
 	materialCreates      *nativeadmission.MaterialCreateRegistry
 	managedHTTPSRuntime  *assignmentManagedHTTPSRuntime
+	databaseAdmission    *dbordereffect.CNPGInstallationAdmission
 	deploymentCredential kubeobserve.CredentialProvider
 	effectCredential     kubeobserve.CredentialProvider
 	federationCredential kubeobserve.CredentialProvider

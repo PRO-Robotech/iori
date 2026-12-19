@@ -340,6 +340,13 @@ openbao:
                     kubernetes.io/metadata.name: prt-iori
                 podSelector:
                   matchLabels:
+                    app.kubernetes.io/name: iori-controller
+                    app.kubernetes.io/instance: iori-controller
+              - namespaceSelector:
+                  matchLabels:
+                    kubernetes.io/metadata.name: prt-iori
+                podSelector:
+                  matchLabels:
                     app.kubernetes.io/name: iori-gateway
                     app.kubernetes.io/instance: iori-gateway
               - namespaceSelector:

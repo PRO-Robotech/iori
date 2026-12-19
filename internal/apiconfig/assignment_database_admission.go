@@ -1,0 +1,56 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package apiconfig
+
+import (
+	"context"
+	"errors"
+
+	"github.com/PRO-Robotech/iori/internal/dbordereffect"
+	"github.com/PRO-Robotech/iori/internal/dborderowner"
+	"github.com/PRO-Robotech/iori/internal/kubeobserve"
+)
+
+const databaseInfrastructureNamespace = "prt-cnpg"
+
+type databaseInstallationIdentity interface {
+	CheckNamespace(context.Context, string, string, kubeobserve.UID) error
+	CheckServiceAccount(context.Context, string, string, kubeobserve.UID) error
+}
+
+// Kubernetes assigns the writer UID when Helm creates the controller's
+// ServiceAccount. Verify it in the API, bracketed by live reads of the exact
+// infrastructure namespace lifetime pinned by Helm before this release.
+func (w *loadedAssignmentInstallationWorkload) openCNPGInstallationAdmission(ctx context.Context, installation string, identities databaseInstallationIdentity) (*dbordereffect.CNPGInstallationAdmission, error) {
+	if w.config.DatabaseOrderRegistry == nil || w.effectCredential == nil || identities == nil || ctx == nil || ctx.Err() != nil {
+		return nil, dborderowner.ErrInvalid
+	}
+	target := dbordereffect.NamespaceTarget{
+		Scope: dborderowner.Scope{InstallationID: installation}, ClusterID: w.config.ClusterID,
+		Namespace: databaseInfrastructureNamespace, NamespaceUID: w.config.DatabaseOrderRegistry.InfraNamespaceUID,
+	}
+	token, err := w.effectCredential(ctx)
+	if err != nil {
+		return nil, errors.New("could not load the CNPG writer Pod credential")
+	}
+	actor, err := kubeobserve.ManagedHTTPSProjectedWriter(token)
+	scope := w.tokenScope
+	if err != nil || scope.namespace != "prt-iori" || scope.serviceAccount != "iori-controller" ||
+		actor.Username != scope.writerUsername() || actor.PodUID != scope.podUID || actor.PodName != scope.podName {
+		return nil, errors.New("CNPG writer identity does not match this controller Pod")
+	}
+	writer := dbordereffect.WriterIdentity{Username: actor.Username, UID: actor.UID}
+	admission, err := dbordereffect.NewCNPGInstallationAdmission(target, writer)
+	if err != nil {
+		return nil, err
+	}
+	namespaceCurrent := func() bool {
+		return ctx.Err() == nil && identities.CheckNamespace(ctx, target.ClusterID, target.Namespace, kubeobserve.UID(target.NamespaceUID)) == nil
+	}
+	if !namespaceCurrent() || identities.CheckServiceAccount(ctx, actor.Namespace, actor.ServiceAccount, kubeobserve.UID(actor.UID)) != nil ||
+		!namespaceCurrent() || ctx.Err() != nil {
+		return nil, errors.New("could not confirm the CNPG infrastructure namespace and controller ServiceAccount lifetimes")
+	}
+	return admission, nil
+}

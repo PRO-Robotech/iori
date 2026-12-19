@@ -19,6 +19,7 @@ import (
 )
 
 type assignmentDatabaseOrderRegistry struct {
+	InfraNamespaceUID string   `json:"infraNamespaceUid"`
 	RequiredPlatforms []string `json:"requiredPlatforms"`
 }
 

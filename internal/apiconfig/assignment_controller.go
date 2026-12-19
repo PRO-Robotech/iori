@@ -350,9 +350,14 @@ func OpenAssignmentController(ctx context.Context, path string, installationProb
 	}
 	var run AssignmentControllerPoll
 	if workload != nil {
-		run = func(ctx context.Context, emit func(assignmentcontroller.Event), observe func(error)) error {
-			return controller.RunInstallation(ctx, cfg.PollInterval.Value(), emit, observe)
+		checks, err := workload.databaseInstallation(cfg)
+		if err != nil {
+			closeAll()
+			return nil, err
 		}
+		run = checks.gate(func(ctx context.Context, emit func(assignmentcontroller.Event), observe func(error)) error {
+			return controller.RunInstallation(ctx, cfg.PollInterval.Value(), emit, observe)
+		}, cfg.PollInterval.Value())
 	}
 	started = true
 	return &AssignmentControllerRuntime{Poll: poll, Run: run, Interval: cfg.PollInterval.Value(), Admission: admission, Close: closeAll}, nil

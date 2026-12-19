@@ -45,15 +45,7 @@ func OpenNativeDatabaseInstallationDirectory(cfg NativeDatabaseInstallationDirec
 		return nil, err
 	}
 	server.Handler, err = cfg.handler(func(ctx context.Context) error {
-		database, err := cfg.ControllerDatabase.Load()
-		if err != nil {
-			return dborderowner.ErrUnavailable
-		}
-		registry, err := assignmentRegistrarDatabase(database)
-		if err != nil {
-			return dborderowner.ErrUnavailable
-		}
-		return dborderowner.ConfirmScopeProviderReadiness(ctx, registry, cfg.WAL)
+		return checkDatabaseRegistrar(ctx, cfg.ControllerDatabase, cfg.WAL, cfg.InstallationID)
 	})
 	if err != nil {
 		return nil, err

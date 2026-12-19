@@ -23,12 +23,24 @@ import (
 )
 
 func TestCNPGQualificationProfileReadsLiveKubernetes(t *testing.T) {
+	t.Run("same namespace", func(t *testing.T) {
+		checkCNPGQualificationProfileRead(t, "db-infra", "db-infra", "effect-writer")
+	})
+	t.Run("installed controller", func(t *testing.T) {
+		checkCNPGQualificationProfileRead(t, "prt-cnpg", "prt-iori", "iori-controller")
+	})
+}
+
+func checkCNPGQualificationProfileRead(t *testing.T, namespace, writerNamespace, writerName string) {
+	t.Helper()
 	plan, draft := nativePlanFixture(t)
 	profile := plan.CNPG.Profile
 	profile.AdmissionProfileDigest = ""
+	profile.Namespace.Namespace = namespace
+	profile.Writer.Username = "system:serviceaccount:" + writerNamespace + ":" + writerName
 	cfg := CNPGQualificationProfileConfig{
 		Timeout: 5 * time.Second, Credentials: func(context.Context) (string, error) { return "read-only-fixture", nil },
-		Namespace: profile.Namespace, Actor: dbordereffect.WriterIdentity{Username: "system:serviceaccount:db-infra:qualifier", UID: nativePlanUID(20)},
+		Namespace: profile.Namespace, Actor: dbordereffect.WriterIdentity{Username: "system:serviceaccount:" + namespace + ":qualifier", UID: nativePlanUID(20)},
 		ProfileConfigMap: "database-profile", ProfileConfigMapUID: nativePlanUID(21), GuardName: "cnpg-dry-run",
 		LiveWebhookConfig: "iori-live", CNPGValidatingWebhookConfig: "cnpg-validators", CNPGMutatingWebhookConfig: "cnpg-mutators",
 		OperatorNamespace: "cnpg", OperatorDeployment: "operator", OperatorContainer: "manager",
@@ -50,7 +62,7 @@ func TestCNPGQualificationProfileReadsLiveKubernetes(t *testing.T) {
 	}
 
 	ns := cfg.Namespace.Namespace
-	namespace := add("v1", "namespaces", "Namespace", "", ns, cfg.Namespace.NamespaceUID,
+	namespaceObject := add("v1", "namespaces", "Namespace", "", ns, cfg.Namespace.NamespaceUID,
 		map[string]any{"status": map[string]string{"phase": "Active"}})
 	raw, err := json.Marshal(profile)
 	if err != nil {
@@ -63,7 +75,7 @@ func TestCNPGQualificationProfileReadsLiveKubernetes(t *testing.T) {
 	add(qualificationAdmission, "validatingadmissionpolicybindings", "ValidatingAdmissionPolicyBinding", "", cfg.GuardName, nativePlanUID(23),
 		map[string]any{"spec": map[string]any{"policyName": cfg.GuardName, "validationActions": []string{"Deny", "Audit"}}})
 	add("v1", "serviceaccounts", "ServiceAccount", ns, "qualifier", cfg.Actor.UID, nil)
-	add("v1", "serviceaccounts", "ServiceAccount", ns, "effect-writer", profile.Writer.UID, nil)
+	writer := add("v1", "serviceaccounts", "ServiceAccount", writerNamespace, writerName, profile.Writer.UID, nil)
 	add(qualificationRBAC, "roles", "Role", ns, cfg.GuardName, nativePlanUID(24), nil)
 	add(qualificationRBAC, "rolebindings", "RoleBinding", ns, cfg.GuardName, nativePlanUID(25), nil)
 	add(qualificationAdmission, "validatingwebhookconfigurations", "ValidatingWebhookConfiguration", "", cfg.LiveWebhookConfig, nativePlanUID(26), nil)
@@ -141,13 +153,22 @@ func TestCNPGQualificationProfileReadsLiveKubernetes(t *testing.T) {
 		t.Fatal(err)
 	}
 	initial, err := reader.Read(t.Context())
-	if err != nil || initial.AdmissionProfileDigest == "" || initial.Namespace != profile.Namespace {
+	if err != nil || initial.AdmissionProfileDigest == "" || initial.Namespace != profile.Namespace || initial.Writer != profile.Writer {
 		t.Fatalf("native profile not observed: %+v (%v)", initial, err)
 	}
 	repeat, err := reader.Read(t.Context())
 	if err != nil || repeat != initial {
 		t.Fatalf("unchanged Kubernetes enrollment moved: %+v (%v)", repeat, err)
 	}
+	mu.Lock()
+	writer["metadata"].(map[string]any)["uid"] = nativePlanUID(51)
+	mu.Unlock()
+	if _, err := reader.Read(t.Context()); !errors.Is(err, dborderowner.ErrDenied) {
+		t.Fatalf("read accepted a replacement writer ServiceAccount: %v", err)
+	}
+	mu.Lock()
+	writer["metadata"].(map[string]any)["uid"] = profile.Writer.UID
+	mu.Unlock()
 	if got, err := reader.ReadServerTLSSecretUID(t.Context(), enrolled, draft.Order); err != nil || got != leafUID {
 		t.Fatalf("read failed to confirm the two distinct Secret lifetimes: %v", err)
 	}
@@ -178,7 +199,7 @@ func TestCNPGQualificationProfileReadsLiveKubernetes(t *testing.T) {
 		t.Fatalf("active admission generation absent from fingerprint: %+v (%v)", rotated, err)
 	}
 	mu.Lock()
-	namespace["metadata"].(map[string]any)["uid"] = nativePlanUID(50)
+	namespaceObject["metadata"].(map[string]any)["uid"] = nativePlanUID(50)
 	mu.Unlock()
 	if _, err := reader.Read(t.Context()); err == nil {
 		t.Fatal("read accepted a replacement namespace")

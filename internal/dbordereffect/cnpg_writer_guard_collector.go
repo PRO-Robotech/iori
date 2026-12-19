@@ -73,9 +73,9 @@ type CNPGWriterGuardCollector struct {
 func NewCNPGWriterGuardCollector(cfg CNPGWriterGuardCollectorConfig) (*CNPGWriterGuardCollector, error) {
 	guard := CNPGWriterGuardConfig{Namespace: cfg.Namespace, Writer: cfg.Writer, APIServer: cfg.APIServer, VWCName: cfg.VWCName,
 		WebhookName: cfg.WebhookName, Endpoint: cfg.Endpoint, Qualifier: cfg.Qualifier, Timeout: cfg.Timeout, ReadVWC: cfg.ReadVWC}
+	_, _, validWriter := CNPGWriterServiceAccount(cfg.Namespace.Namespace, cfg.Writer)
 	if !validCNPGWriterGuardEnrollment(guard) || cfg.Renderer == nil || cfg.Renderer.profile.Namespace != cfg.Namespace ||
-		cfg.Renderer.profile.Writer != cfg.Writer || !qualifiedCNPGActor(cfg.Writer, cfg.Namespace.Namespace) ||
-		strings.HasSuffix(cfg.Writer.Username, ":default") || cfg.Writer.UID == cfg.Namespace.NamespaceUID || cfg.CAFile == "" ||
+		cfg.Renderer.profile.Writer != cfg.Writer || !validWriter || cfg.Writer.UID == cfg.Namespace.NamespaceUID || cfg.CAFile == "" ||
 		!validIssuanceSigningKey(cfg.SigningKey) || len(cfg.FencePublicKey) != ed25519.PublicKeySize ||
 		bytes.Equal(cfg.FencePublicKey, make([]byte, ed25519.PublicKeySize)) ||
 		bytes.Equal(cfg.FencePublicKey, cfg.SigningKey.Public().(ed25519.PublicKey)) ||
@@ -90,6 +90,26 @@ func NewCNPGWriterGuardCollector(cfg CNPGWriterGuardCollectorConfig) (*CNPGWrite
 	return &CNPGWriterGuardCollector{guard: CNPGWriterGuard{cfg: guard}, renderer: cfg.Renderer, client: client,
 		signingKey: bytes.Clone(cfg.SigningKey), fenceKey: bytes.Clone(cfg.FencePublicKey), credentials: cfg.Credentials,
 		verifyNamespace: cfg.VerifyNamespace, readFence: cfg.ReadFence, readAudit: cfg.ReadAudit}, nil
+}
+
+// CNPGWriterServiceAccount locates the ServiceAccount enrolled as the writer.
+// The platform controller in prt-iori is the only cross-namespace writer for prt-cnpg.
+func CNPGWriterServiceAccount(targetNamespace string, writer WriterIdentity) (namespace, name string, ok bool) {
+	if !dnsLabel.MatchString(targetNamespace) {
+		return "", "", false
+	}
+	namespace = targetNamespace
+	if targetNamespace == "prt-cnpg" && writer.Username == "system:serviceaccount:prt-iori:iori-controller" {
+		namespace = "prt-iori"
+	}
+	if !qualifiedCNPGActor(writer, namespace) {
+		return "", "", false
+	}
+	name = strings.TrimPrefix(writer.Username, "system:serviceaccount:"+namespace+":")
+	if name == "default" {
+		return "", "", false
+	}
+	return namespace, name, true
 }
 
 // Collect brackets a single native dry-run denial and its audit evidence with

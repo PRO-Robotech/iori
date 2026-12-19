@@ -44,6 +44,7 @@ func planDatabaseEnrollmentIssuers() (databaseEnrollmentIssuers, error) {
 	}
 	policies := reads()
 	policies[rolePath] = databaseEnrollmentACL{Capabilities: []string{"list"}}
+	policies[rolePath+"/"+DatabaseOfferReaderRole] = databaseEnrollmentRead()
 	policies[managedRole] = databaseEnrollmentRead()
 	policies[managedPolicy] = databaseEnrollmentWrite(map[string][]any{"policy": {}, "cas": {"-1"}, "cas_required": {true}})
 
@@ -121,7 +122,10 @@ func (b baoClient) configureDatabaseEnrollmentDelegationIssuer(ctx context.Conte
 			return err
 		}
 	}
-	return b.checkDatabaseEnrollmentIssuers(ctx, token, issuers)
+	if err := b.checkDatabaseEnrollmentIssuers(ctx, token, issuers); err != nil {
+		return err
+	}
+	return b.configureDatabaseOfferReader(ctx, token, issuers)
 }
 
 // IssueBaoDatabaseEnrollmentDelegation creates the exact authorization records
@@ -319,7 +323,8 @@ func (b baoClient) checkNoDatabaseEnrollmentPolicyBinding(ctx context.Context, t
 	}
 	for _, key := range keys {
 		name, _ := key.(string)
-		if name != DatabaseEnrollmentPolicyIssuerRole && name != DatabaseEnrollmentRoleIssuerRole && !databaseEnrollmentManagedRoleName.MatchString(name) &&
+		if name != DatabaseEnrollmentPolicyIssuerRole && name != DatabaseEnrollmentRoleIssuerRole && name != DatabaseOfferReaderRole &&
+			!databaseEnrollmentManagedRoleName.MatchString(name) &&
 			!databaseDataProbeRoleName.MatchString(name) && !databaseBindingReadRoleName.MatchString(name) && !databaseBindingIssueRoleName.MatchString(name) {
 			return errors.New("unexpected role in the OpenBao database authorization catalog")
 		}
@@ -327,6 +332,9 @@ func (b baoClient) checkNoDatabaseEnrollmentPolicyBinding(ctx context.Context, t
 		policies, ok := role["token_policies"].([]any)
 		if err != nil || !ok {
 			return errors.Join(errors.New("could not read an OpenBao database role policy binding"), err)
+		}
+		if name == DatabaseOfferReaderRole && !matchesDatabaseOfferReaderRole(role) {
+			return errors.New("OpenBao database offer reader role differs from the exact plan")
 		}
 		if slices.Contains(policies, any(policyName)) {
 			return errors.New("OpenBao database policy already has a role binding")

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/assignmentcontroller"
+	"github.com/PRO-Robotech/iori/internal/dbordereffect"
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
 	"github.com/PRO-Robotech/iori/internal/launchadmission"
 	"github.com/PRO-Robotech/iori/internal/nativeadmission"
@@ -119,6 +120,16 @@ func (w *loadedAssignmentInstallationWorkload) openNativeWorkloadAdmission(cfg a
 		}
 		handler = mountEffectReaderPath(handler, launchadmission.MutatePath, launch)
 		handler = mountEffectReaderPath(handler, launchadmission.ValidatePath, withDeploymentPodApproval(launch))
+	}
+	if w.config.DatabaseOrderRegistry != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), admissionTimeout)
+		defer cancel()
+		admission, err := w.openCNPGInstallationAdmission(ctx, cfg.InstallationID, parent)
+		if err != nil {
+			return nil, err
+		}
+		handler = mountEffectReaderPath(handler, dbordereffect.AdmissionPath, admission)
+		w.databaseAdmission = admission
 	}
 	if profile.ManagedHTTPS != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), admissionTimeout)
