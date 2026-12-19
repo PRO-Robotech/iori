@@ -120,7 +120,6 @@ TEAM_READ_BUDGET = 45
 TEAM_OPERATION_ID = r"iop[0-9a-hjkmnp-tv-z]{17}"
 TEAM_ACCOUNT_HIDDEN = b"Account not found in your catalog. Use iori get accounts."
 TEAM_PROJECT_HIDDEN = b"Project not found in your catalog. Use iori get projects."
-TEAM_APP_DENIED = b"Iori request failed (HTTP 403, FORBIDDEN_ACTION)"
 TEAM_GRANT_HIDDEN = b"Kaname denied the request"
 TEAM_MEMBER_MISSING = b"Kaname account membership was not found"
 TEAM_TOP_HIDDEN_HINT = (b"Check the environment with iori get env ENV_ID and confirm that HTTP metrics "
@@ -768,9 +767,11 @@ class AdminStream:
     def __init__(self, process):
         self.process = process
         self.buffer = bytearray()
+        self.at_prompt = False
         os.set_blocking(process.stdin.fileno(), False)
 
     def send(self, text, timeout=15):
+        self.at_prompt = False
         descriptor = self.process.stdin.fileno()
         pending = memoryview((text + "\n").encode())
         deadline = time.monotonic() + timeout
@@ -800,6 +801,7 @@ class AdminStream:
                 require(match.end() <= CLI_REPLY_LIMIT, "CLI reply exceeded its size limit")
                 frame = bytes(self.buffer[:match.end()])
                 del self.buffer[:match.end()]
+                self.at_prompt = pattern is CONSOLE_PROMPT and not self.buffer
                 return frame
             require(len(self.buffer) < CLI_REPLY_LIMIT, "CLI reply exceeded its size limit")
             message = "timed out waiting for the CLI reply"
@@ -2651,13 +2653,25 @@ class Acceptance:
         with running((*attach, "console")) as process:
             console = AdminStream(process)
             console.expect(CONSOLE_PROMPT)
-            for name, origin in portals:
-                self.phase("approve OAuth and PKCE sign-in for the " + name + " portal")
-                self.sign_in(console, name, origin)
-            yield console
-            self.phase("close the private admin console")
-            console.command("exit")
-            console.wait()
+            def close_console(failed):
+                # At the prompt the child accepts an explicit exit. Wait for the
+                # tunnel to remove the workspace and release its single slot
+                # before the next user connects, even after a failed assertion.
+                if failed and not console.at_prompt:
+                    return
+                self.phase("close the private admin console")
+                console.command("exit")
+                if failed:
+                    # An explicit exit returns the status of the last command.
+                    process.wait(timeout=10)
+                else:
+                    console.wait()
+
+            with self.checked_cleanup(close_console):
+                for name, origin in portals:
+                    self.phase("approve OAuth and PKCE sign-in for the " + name + " portal")
+                    self.sign_in(console, name, origin)
+                yield console
 
     def deploy_as_fresh_user(self, attach, browser):
         self.register_user(attach, browser)
@@ -2989,7 +3003,7 @@ class Acceptance:
             if args[0] == "top" and missing == TARGET_NOT_FOUND:
                 require(lines[-1] == TEAM_TOP_HIDDEN_HINT, "unexpected guidance after a team metrics denial")
                 lines.pop()
-            require(len(lines) == 1 or (missing in (TEAM_APP_DENIED, TARGET_NOT_FOUND) and len(lines) == 2
+            require(len(lines) == 1 or (missing == TARGET_NOT_FOUND and len(lines) == 2
                                        and REQUEST_ID_NOTICE.fullmatch(lines[1])),
                     "unexpected output alongside a team access denial")
             return None
@@ -3164,14 +3178,27 @@ class Acceptance:
             (("logs", target, "--source", "ingress", *window, "--limit", "1"), ingress),
         )
 
+    def verify_team_applications(self, console, project, expected):
+        # A viewer can query a registered project. Each Application is filtered
+        # separately. Neither hidden rows nor a continuation token may leak.
+        listing = self.team_read(console, ("get", "apps", "--project", project, "--page-size", "1"))
+        require(listing == {"applications": expected}, "team application catalog exposed or omitted a row or cursor")
+
     def verify_team_observer(self, attach, owner_browser, recipient_browser, shared, sibling, viewer, reads, env,
-                             foreign_env):
+                             foreign_env, application):
         portals = PORTALS[:2]
         account, project, user = shared["accountId"], shared["projectId"], viewer["subjectId"]
         app, env_id = env["applicationId"], env["id"]
         targets = [{"type": "iori.application", "id": app}, {"type": "iori.environment", "id": env_id}]
-        observer, failure_stage = None, None
-        try:
+        observer = None
+
+        def revoke(_failed):
+            if observer is not None:
+                with self.open_console(attach, owner_browser, portals=portals) as console:
+                    self.phase("read and revoke only the confirmed observer binding")
+                    self.revoke_team_grant(console, observer, "observe-revoke.json")
+
+        with self.checked_cleanup(revoke):
             with self.open_console(attach, owner_browser, portals=portals) as console:
                 self.phase("grant the recipient observer access to the exact team application and environment")
                 observer = self.team_grant_change(console, ("create", "--account", account, "--project", project,
@@ -3192,20 +3219,14 @@ class Acceptance:
                     self.phase("confirm observer restrictions with " + " ".join(args[:2]))
                     require(self.team_read(console, args, missing=TARGET_NOT_FOUND) is None,
                             "observer accessed restricted or out-of-scope data")
-        except BaseException:
-            failure_stage = self.stage
-            raise
-        finally:
-            if observer is not None:
-                with self.open_console(attach, owner_browser, portals=portals) as console:
-                    self.phase("read and revoke only the confirmed observer binding")
-                    self.revoke_team_grant(console, observer, "observe-revoke.json")
-                if failure_stage is not None:
-                    self.stage = failure_stage
+                self.phase("confirm only the authorized application is visible after denied observer operations")
+                self.verify_team_applications(console, project, [application])
         with self.open_console(attach, recipient_browser, portals=portals) as console:
             for args, active in reads:
                 self.phase("confirm observer revocation with " + " ".join(args[:2]))
                 self.wait_team_read(console, args, None, active, TARGET_NOT_FOUND)
+            self.phase("confirm the application is hidden again after observer revocation")
+            self.verify_team_applications(console, project, [])
             self.verify_team_projects(console, account, shared, sibling, visible=True, converging=False)
 
     def verify_team_projects(self, console, account, shared, sibling, *, visible, converging):
@@ -3278,8 +3299,15 @@ class Acceptance:
             self.wait_team_read(console, ("get", "account", account), team, None, TEAM_ACCOUNT_HIDDEN)
             self.verify_team_projects(console, account, shared, sibling, visible=False, converging=False)
 
-        grant, failure_stage = None, None
-        try:
+        grant = None
+
+        def revoke(_failed):
+            if grant is not None:
+                with self.open_console(attach, owner_browser, portals=portals) as console:
+                    self.phase("read and revoke only the confirmed project viewer binding")
+                    self.revoke_team_grant(console, grant, "team-revoke.intent.json")
+
+        with self.checked_cleanup(revoke):
             with self.open_console(attach, owner_browser) as console:
                 application, environment = self.create_team_observer_environment(console, account, project, first.principal)
                 self.phase("grant the second user one project viewer binding")
@@ -3288,29 +3316,18 @@ class Acceptance:
                                                "--intent-file", "team-view.intent.json"), project, second.principal)
             with self.open_console(attach, recipient_browser, portals=portals) as console:
                 self.verify_team_projects(console, account, shared, sibling, visible=True, converging=True)
-                self.phase("confirm the recipient's viewer grant cannot list applications")
-                require(self.team_read(console, ("get", "apps", "--project", project, "--page-size", "1"),
-                                       missing=TEAM_APP_DENIED) is None,
-                        "a project viewer could list applications")
-                require(self.team_read(console, ("get", "project", project)) == shared,
-                        "application listing denial changed the recipient's project visibility")
+                self.phase("confirm the registered application is hidden from the project viewer")
+                self.verify_team_applications(console, project, [])
                 reads = self.team_observer_reads(application, environment)
                 for args, _ in reads:
                     self.phase("confirm viewer-only denial with " + " ".join(args[:2]))
                     require(self.team_read(console, args, missing=TARGET_NOT_FOUND) is None,
                             "project viewer received observer access before the grant")
+                self.phase("confirm project visibility after the viewer-only denials")
+                require(self.team_read(console, ("get", "project", project)) == shared,
+                        "access denials changed the recipient's project visibility")
             self.verify_team_observer(attach, owner_browser, recipient_browser, shared, sibling, grant, reads,
-                                      environment, first.address["environmentId"])
-        except BaseException:
-            failure_stage = self.stage
-            raise
-        finally:
-            if grant is not None:
-                with self.open_console(attach, owner_browser, portals=portals) as console:
-                    self.phase("read and revoke only the confirmed project viewer binding")
-                    self.revoke_team_grant(console, grant, "team-revoke.intent.json")
-                if failure_stage is not None:
-                    self.stage = failure_stage
+                                      environment, first.address["environmentId"], application)
 
         with self.open_console(attach, recipient_browser, portals=portals) as console:
             self.verify_team_projects(console, account, shared, sibling, visible=False, converging=True)
@@ -4070,7 +4087,7 @@ class Acceptance:
             else:
                 print("RECOVERY unbound rollback ready on the original ServiceAccount", flush=True)
 
-        with self.revocation_cleanup(rollback):
+        with self.checked_cleanup(rollback):
             baseline = worker_spec(image, bindings=bindings)
             revision = self.commit_revocation_spec(console, address, baseline, first, "revocation-baseline")
             self.read_revocation_spec(console, address, revision, baseline)
@@ -4083,7 +4100,7 @@ class Acceptance:
                     console, address, spec, grants, kind, other, revision, pods, uid)
 
     @contextmanager
-    def revocation_cleanup(self, recover):
+    def checked_cleanup(self, recover):
         failed = False
         try:
             yield
@@ -4164,7 +4181,7 @@ class Acceptance:
             self.verify_existing_grant(console, other, *grants[other])
             self.verify_revoked_grant(console, kind, target, original)
 
-        with self.revocation_cleanup(restore):
+        with self.checked_cleanup(restore):
             confirm_revocation("revoke only the " + kind + " grant")
             revoked = True
             self.verify_revoked_grant(console, kind, target, original)

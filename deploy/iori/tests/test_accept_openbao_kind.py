@@ -915,12 +915,62 @@ class WorkerSpecTest(unittest.TestCase):
         self.assertEqual(command, acceptance.readiness_listener(""))
 
 
+class PrivateConsoleCleanupTest(unittest.TestCase):
+    def test_failed_assertion_releases_the_session_only_at_an_idle_prompt(self):
+        for prompt in (True, False):
+            process, console = Mock(), Mock()
+            console.at_prompt = prompt
+            process.wait.return_value = 4
+            runner = acceptance.Acceptance()
+            with self.subTest(prompt=prompt), redirect_stdout(io.StringIO()), \
+                    patch.object(acceptance, "running", return_value=nullcontext(process)), \
+                    patch.object(acceptance, "AdminStream", return_value=console):
+                with self.assertRaisesRegex(acceptance.AcceptanceFailure, "first failure"):
+                    with runner.open_console(("client",), object(), portals=()):
+                        runner.phase("check recipient")
+                        raise acceptance.AcceptanceFailure("first failure")
+                self.assertEqual(runner.stage, "check recipient")
+                if prompt:
+                    console.command.assert_called_once_with("exit")
+                    process.wait.assert_called_once_with(timeout=10)
+                else:
+                    console.command.assert_not_called()
+                    process.wait.assert_not_called()
+
+    def test_cleanup_failure_never_replaces_the_original_denial_or_prints_untrusted_text(self):
+        runner = acceptance.Acceptance()
+
+        def revoke(_failed):
+            runner.phase("revoke viewer")
+            raise ValueError("private material")
+
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors:
+            with self.assertRaisesRegex(acceptance.AcceptanceFailure, "hidden application"):
+                with runner.checked_cleanup(revoke):
+                    runner.phase("verify viewer")
+                    raise acceptance.AcceptanceFailure("hidden application")
+        self.assertEqual(runner.stage, "verify viewer")
+        self.assertEqual(errors.getvalue(), "RECOVERY FAILED revoke viewer ValueError\n")
+        with self.assertRaises(ValueError), redirect_stdout(io.StringIO()):
+            with runner.checked_cleanup(revoke):
+                pass
+
+
 class AdminStreamTest(unittest.TestCase):
     revision_intent = b"Iori intent file /work/tunnel-20/session-30/bound.intent.json\n"
     revision_503 = b"Iori request failed (HTTP 503, DEPENDENCY_UNAVAILABLE)\n"
     request_id = b"Iori request ID 00000000-0000-4000-8000-000000000027\n"
     binding_id = "acb00000000000000001"
     binding_notice = b"Kaname workload binding " + binding_id.encode() + b"\n"
+
+    def test_an_input_request_is_not_an_idle_prompt(self):
+        stream, writer = self.stream()
+        writer.write(b"iori> ")
+        stream.expect(acceptance.CONSOLE_PROMPT)
+        self.assertTrue(stream.at_prompt)
+        writer.write(b"Kaname password required on stdin.\n")
+        stream.expect(acceptance.PASSWORD_PROMPT)
+        self.assertFalse(stream.at_prompt)
 
     def test_grant_failures_identify_only_the_failed_step(self):
         for marker, expected in acceptance.GRANT_FAILURES.items():
@@ -2690,7 +2740,7 @@ class WebObservationTest(unittest.TestCase):
         commands, probes = self.verify_probe(frames, expected_error="did not contain the HTTPS observation probe")
         self.assertEqual((len(commands), probes), (2 * acceptance.WEB_OBSERVATION_ATTEMPTS, acceptance.WEB_OBSERVATION_ATTEMPTS))
         first = self.start + 15
-        for frame, error in ((acceptance.TEAM_APP_DENIED + b"\n", "denied the console action"),
+        for frame, error in ((b"Iori request failed (HTTP 403, FORBIDDEN_ACTION)\n", "denied the console action"),
                              (acceptance.TARGET_NOT_FOUND + b"\n", "HTTP 404"),
                              (acceptance.REVISION_DEPENDENCY_UNAVAILABLE + b"\n", "HTTP 503"),
                              (b'{"private-name":1}\nprivate-output\n', "one JSON"),
@@ -2989,7 +3039,7 @@ class TeamAccessTest(unittest.TestCase):
     name = "iori-accept-team-" + "5" * 16
     email = "iori-" + "a" * 32 + "@kaname-helm.test"
     hidden = acceptance.TEAM_PROJECT_HIDDEN + b"\n"
-    denied = acceptance.TEAM_APP_DENIED + b"\n" + AdminStreamTest.request_id
+    denied = b"Iori request failed (HTTP 403, FORBIDDEN_ACTION)\n" + AdminStreamTest.request_id
     target_hidden = acceptance.TARGET_NOT_FOUND + b"\n" + AdminStreamTest.request_id
     get_project = ("get", "project", project, "-o", "json")
     get_sibling = ("get", "project", sibling, "-o", "json")
@@ -3090,7 +3140,7 @@ class TeamAccessTest(unittest.TestCase):
                             f"Check {role} with get grant/{binding} --project {self.project}\n"))
         return "".join(notices).encode() + self.frame({"grants": grants})
 
-    def setup_journey(self, *, invite=None, apps_denial=None, current_member=None, observer_env=None):
+    def setup_journey(self, *, invite=None, viewer_apps=None, current_member=None, observer_env=None):
         created = {**self.shared, "accountName": ""}
         project_frame = (b"Iori project creation intent team-project.intent.json\n"
                          b"Check the accepted Kaname operation with iori project status --operation "
@@ -3123,14 +3173,14 @@ class TeamAccessTest(unittest.TestCase):
         grant = self.console(service_grants, reservation, app_grants, registration, registration, self.application,
                              {"environment": self.environment, "specState": "absent"}, status, self.grant_reply(self.active))
         active = self.console(self.hidden, self.shared, self.hidden, {"projects": [self.shared]},
-                              apps_denial if apps_denial is not None else self.denied, self.shared, *self.observer_denials)
+                              viewer_apps if viewer_apps is not None else {"applications": []}, *self.observer_denials, self.shared)
         give_observer = self.console(self.grant_reply(self.observer), acceptance.TEAM_GRANT_HIDDEN + b"\n",
                                      {**self.observer, "targets": self.targets[::-1]})
         use_observer = self.console(self.target_hidden, observer_env if observer_env is not None else self.restricted,
-                                    *self.observer_replies[1:], *[self.target_hidden] * 5)
+                                    *self.observer_replies[1:], *[self.target_hidden] * 5, {"applications": [self.application]})
         stop_observer = self.console(self.observer, self.grant_reply(self.observer_revoked), self.observer,
                                      self.observer_revoked)
-        after_observer = self.console(self.restricted, *self.observer_denials,
+        after_observer = self.console(self.restricted, *self.observer_denials, {"applications": []},
                                       self.shared, self.hidden, {"projects": [self.shared]})
         revoke = self.console(self.active, self.grant_reply(self.revoked),
                               self.active, self.revoked)
@@ -3138,7 +3188,7 @@ class TeamAccessTest(unittest.TestCase):
         self.observer_sessions = (give_observer, use_observer, stop_observer, after_observer)
         # A failed recipient check still enters the grant owner's cleanup session.
         sessions = [setup, baseline, grant, active]
-        if apps_denial is None:
+        if viewer_apps is None:
             sessions.extend((give_observer, use_observer, stop_observer))
             if observer_env is None:
                 sessions.append(after_observer)
@@ -3185,29 +3235,29 @@ class TeamAccessTest(unittest.TestCase):
             ("status", "--env", self.env, "-o", "json"), self.create_grant,
         ])
         self.assertEqual(self.commands(active), [self.get_project, self.get_project, self.get_sibling,
-                                                self.get_catalog, self.get_apps, self.get_project, *self.observer_commands])
+                                                self.get_catalog, self.get_apps, *self.observer_commands, self.get_project])
         self.assertEqual(self.commands(give), [self.create_observer, self.get_observer, self.get_observer])
         self.assertEqual(self.commands(use), [self.observer_commands[0], *self.observer_commands,
                                              ("put", "observer-probe.json"), ("spec", "history", "--env", self.env, "-o", "json"),
                                              ("get", "secrets", "--env", self.env, "-o", "json"),
                                              ("get", "configs", "--env", self.env, "-o", "json"),
                                              ("get", "env/" + self.first.address["environmentId"], "-o", "json"),
-                                             ("spec", "validate", "--env", self.env, "--spec", "observer-probe.json", "-o", "json")])
+                                             ("spec", "validate", "--env", self.env, "--spec", "observer-probe.json", "-o", "json"), self.get_apps])
         self.assertEqual(self.commands(stop), [self.get_observer, self.revoke_observer, self.get_observer, self.get_observer])
-        self.assertEqual(self.commands(observer_after), [self.observer_commands[0], *self.observer_commands,
+        self.assertEqual(self.commands(observer_after), [self.observer_commands[0], *self.observer_commands, self.get_apps,
                                                         self.get_project, self.get_sibling, self.get_catalog])
         self.assertEqual(self.commands(revoke), [self.get_grant, self.revoke_grant, self.get_grant, self.get_grant])
         self.assertEqual(self.commands(after), [self.get_project, self.get_project, self.get_sibling,
                                                self.get_catalog, ("get", "account", self.account, "-o", "json")])
 
     def test_revoke_still_confirms_the_binding_when_grantee_has_extra_access(self):
-        _, _, _, active, revoke, after = self.setup_journey(apps_denial={"applications": []})
-        with self.assertRaisesRegex(acceptance.AcceptanceFailure, "project viewer could list applications"):
+        _, _, _, active, revoke, after = self.setup_journey(viewer_apps={"applications": [self.application]})
+        with self.assertRaisesRegex(acceptance.AcceptanceFailure, "application catalog exposed"):
             self.run_journey()
         self.assertEqual(self.commands(active)[-1], self.get_apps)
         self.assertEqual(self.commands(revoke), [self.get_grant, self.revoke_grant, self.get_grant, self.get_grant])
         after.command.assert_not_called()
-        self.assertEqual(self.runner.stage, "confirm the recipient's viewer grant cannot list applications")
+        self.assertEqual(self.runner.stage, "confirm the registered application is hidden from the project viewer")
 
     def test_observer_cannot_receive_a_spec_or_environment_write_precondition(self):
         for extra in ({"spec": {"private": True}}, {"writePrecondition": "private-token"},
@@ -3335,13 +3385,14 @@ class TeamAccessTest(unittest.TestCase):
                     self.runner.team_grant_change(console, self.create_grant[1:-2], self.project, self.user)
                 self.assertEqual(self.commands(console), [self.create_grant])
 
-    def test_recipient_access_requires_exact_denial_and_exact_project_scope(self):
-        for reply in (acceptance.TARGET_NOT_FOUND + b"\n", self.denied + b"unexpected\n",
-                      b"Iori request failed (HTTP 503, DEPENDENCY_UNAVAILABLE)\n"):
+    def test_recipient_access_requires_exact_empty_catalog_and_exact_project_scope(self):
+        for reply in (self.target_hidden, self.denied, self.denied + b"unexpected\n",
+                      b"Iori request failed (HTTP 503, DEPENDENCY_UNAVAILABLE)\n", {},
+                      {"applications": [], "nextPageToken": "private-token"}, {"applications": [self.application]}):
             with self.subTest():
                 console = self.console(reply)
                 with self.assertRaises(acceptance.AcceptanceFailure):
-                    self.runner.team_read(console, self.get_apps[:-2], missing=acceptance.TEAM_APP_DENIED)
+                    self.runner.verify_team_applications(console, self.project, [])
                 self.assertEqual(self.commands(console), [self.get_apps])
         console = self.console(self.shared, {**self.shared, "projectId": self.sibling})
         with redirect_stdout(io.StringIO()), self.assertRaisesRegex(acceptance.AcceptanceFailure, "neighboring"):
