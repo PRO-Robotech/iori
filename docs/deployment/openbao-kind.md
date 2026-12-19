@@ -4,6 +4,23 @@
 
 Пакет v61 собран из `80e00abc194b397d182fbfac31adc87af7adcf99`. SHA-256 файла `SHA256SUMS` равен `13f7e97d0c4147d71982fa57ea9f5b7cfee51e001b9cf91014922105c7d620a1`. Ведомость содержит 583 файла. В инструкции 11 команд Helm, по одному релизу на пространство имён. Единственный источник публичных CA платформы находится в `prt-trust-manager`. Служебный образ берётся из локального каталога OCI. Чистая установка этой ревизии не подтверждена. После последней установки разрешена только приёмка.
 
+## Шесть образов Iori из Docker Hub
+
+Для ревизии `80e00abc` [CI Iori](../../.github/workflows/ci.yml) собирает и проверяет исходный коммит `80e00abc194b397d182fbfac31adc87af7adcf99`. Отправка ветки `codex/iori-dockerhub-80e00abc` запускает публикацию после тестов и двух совпавших сборок. Для запросов на слияние и ветки `main` публикация отключена. Задание публикации проверяет SHA-256 архива `a61a979b378f29d41173e61bca7d00f7089f64ccc498e48ffa6f0e78e04b141c` до входа в Docker Hub. Только шаг отправки получает `DOCKERHUB_USERNAME` и `DOCKERHUB_TOKEN` из GitHub Actions.
+
+После успешного задания `Publish six verified Kind images` используйте приведённые ниже полные ссылки для всех установок. Они заменяют шесть соответствующих ссылок вида `iori/…` из таблицы пакета. До создания узла проверьте доступность Docker Hub для анонимного чтения из сети Kind. При повторном запуске CI пропускает уже опубликованные образы с совпадающим дайджестом. Если тег с полным SHA занят другим манифестом, задание останавливается.
+
+```sh
+IORI_ADAPTER_IMAGE=docker.io/prorobotech/iori-adapter@sha256:c13e4925970fb774074546a4c1e4c67277114604307d891712ceb2b62c431acd
+IORI_ADMIN_IMAGE=docker.io/prorobotech/iori-admin@sha256:a08f53421fe4c24e92271173b912b348e0993b969999a0ba43dc66ae5c7a63da
+IORI_CONTROLLER_IMAGE=docker.io/prorobotech/iori-controller@sha256:d111a2758d7e243ff788b0c03a0c15ce71b1fde25ca9181f8bb7fae893c0ec2d
+IORI_API_IMAGE=docker.io/prorobotech/iori-api@sha256:d28153076267810883fe57874f528e1114c005b1775a349ae4c2d657476d602b
+IORI_PROJECTION_IMAGE=docker.io/prorobotech/iori-vault-projection-owner@sha256:e0f66d85945d9aa6b7559f709a68ba6d63bfd05d9b60895fe4baaf488b671054
+IORI_WAL_IMAGE=docker.io/prorobotech/iori-wal-owner@sha256:c91e872f126587b8f66e1d5ced0ced4b5ed1b0a0324e51b0da6791677722f9b8
+```
+
+Остальные входы сохраняются. В `IORI_BOOTSTRAP_REGISTRY` остаётся адрес сборочного TLS-реестра для зависимостей и тестового импорта. Kind берёт `iori-launch-init` из каталога OCI проверенного пакета.
+
 ## Входы установки
 
 <!-- package:inputs -->
