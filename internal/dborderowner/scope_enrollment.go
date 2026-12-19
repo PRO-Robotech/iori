@@ -67,7 +67,7 @@ type ScopeRegistrar struct {
 func OpenScopeRegistrar(ctx context.Context, configuration *pgxpool.Config, installationID string, wal store.WALAuthority,
 	verifiers ScopeEnrollmentVerifiers,
 ) (*ScopeRegistrar, error) {
-	if configuration == nil || configuration.ConnConfig.Password != "" || !jwsv1.ValidID(installationID) ||
+	if ctx == nil || configuration == nil || configuration.ConnConfig == nil || configuration.ConnConfig.Password != "" || !jwsv1.ValidID(installationID) ||
 		verifiers.ConfirmEnvironment == nil || verifiers.Enroll == nil || verifiers.Retire == nil {
 		return nil, ErrInvalid
 	}
@@ -113,6 +113,31 @@ func (r *ScopeRegistrar) Enroll(ctx context.Context, enrollment ScopeEnrollment,
 	return r.change(ctx, enrollment, proof, false, r.verifyEnrollment)
 }
 
+// ConfirmEnrolled replays the exact enrollment check in a read-only
+// transaction. An active pair returns success without a write. PostgreSQL
+// rejects any attempt to insert a missing enrollment. Read Committed lets
+// the function observe changes committed before it acquires the lifecycle lock.
+func (r *ScopeRegistrar) ConfirmEnrolled(ctx context.Context, enrollment ScopeEnrollment, proof []byte) error {
+	fingerprint, deadline, err := r.scopeEnrollmentEvidence(ctx, enrollment, proof, r.verifyEnrollment)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+	var outcome error
+	err = store.WithWAL(ctx, r.registry.pool, r.registry.wal, pgx.ReadCommitted, pgx.ReadOnly, func(tx pgx.Tx) (bool, error) {
+		outcome = changeScopeEnrollment(ctx, tx, enrollment, false, fingerprint)
+		if confirmRegistryOutcome(outcome) {
+			return true, nil
+		}
+		return false, outcome
+	})
+	if err != nil || ctx.Err() != nil || !time.Now().Before(deadline) {
+		return ErrUnavailable
+	}
+	return outcome
+}
+
 func (r *ScopeRegistrar) verifyEnrollment(ctx context.Context, enrollment ScopeEnrollment, proof []byte) (ProofVerification, error) {
 	verified, err := r.verifiers.Enroll(ctx, enrollment, proof)
 	if err != nil || verified.ValidUntil.IsZero() {
@@ -138,15 +163,7 @@ func (r *ScopeRegistrar) Retire(ctx context.Context, enrollment ScopeEnrollment,
 }
 
 func (r *ScopeRegistrar) change(ctx context.Context, enrollment ScopeEnrollment, proof []byte, retire bool, verify VerifyScopeEnrollment) error {
-	if !enrollment.valid() {
-		return ErrInvalid
-	}
-	if enrollment.Scope.InstallationID != r.installationID {
-		return ErrDenied
-	}
-	fingerprint, deadline, err := verifyMutationEvidence(ctx, proof, func(evidence []byte) (ProofVerification, error) {
-		return verify(ctx, enrollment, evidence)
-	})
+	fingerprint, deadline, err := r.scopeEnrollmentEvidence(ctx, enrollment, proof, verify)
 	if err != nil {
 		return err
 	}
@@ -156,24 +173,42 @@ func (r *ScopeRegistrar) change(ctx context.Context, enrollment ScopeEnrollment,
 			return err
 		}
 	}
+	_, err = transactWithProof(ctx, r.registry, deadline, func(ctx context.Context, tx pgx.Tx) (struct{}, error) {
+		return struct{}{}, changeScopeEnrollment(ctx, tx, enrollment, retire, fingerprint)
+	})
+	return err
+}
+
+func (r *ScopeRegistrar) scopeEnrollmentEvidence(ctx context.Context, enrollment ScopeEnrollment, proof []byte,
+	verify VerifyScopeEnrollment,
+) (string, time.Time, error) {
+	if ctx == nil || !enrollment.valid() {
+		return "", time.Time{}, ErrInvalid
+	}
+	if enrollment.Scope.InstallationID != r.installationID {
+		return "", time.Time{}, ErrDenied
+	}
+	return verifyMutationEvidence(ctx, proof, func(evidence []byte) (ProofVerification, error) {
+		return verify(ctx, enrollment, evidence)
+	})
+}
+
+func changeScopeEnrollment(ctx context.Context, tx pgx.Tx, enrollment ScopeEnrollment, retire bool, fingerprint string) error {
 	const query = `SELECT iori_db_order.change_scope_enrollment($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`
 	args := append([]any{retire}, scopeProviderPairArgs(enrollment)...)
 	args = append(args, fingerprint)
-	_, err = transactWithProof(ctx, r.registry, deadline, func(ctx context.Context, tx pgx.Tx) (struct{}, error) {
-		var outcome string
-		if err := tx.QueryRow(ctx, query, args...).Scan(&outcome); err != nil {
-			return struct{}{}, ErrUnavailable
-		}
-		switch outcome {
-		case "ok":
-			return struct{}{}, nil
-		case "denied":
-			return struct{}{}, ErrDenied
-		case "conflict":
-			return struct{}{}, ErrConflict
-		default:
-			return struct{}{}, ErrUnavailable
-		}
-	})
-	return err
+	var outcome string
+	if err := tx.QueryRow(ctx, query, args...).Scan(&outcome); err != nil {
+		return ErrUnavailable
+	}
+	switch outcome {
+	case "ok":
+		return nil
+	case "denied":
+		return ErrDenied
+	case "conflict":
+		return ErrConflict
+	default:
+		return ErrUnavailable
+	}
 }

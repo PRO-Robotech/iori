@@ -32,15 +32,23 @@ type InstallationRegistry struct {
 	Targets        TargetReader
 }
 
-// No credential or raw proof is persisted. The registry stores a digest of
-// exactly the authenticated target and the allocated native role pair.
-type installationRegistryBinding struct {
+// InstallationScopeBinding identifies the authenticated assignment and native
+// workload federation observation used to enroll an Environment. ExpiresAt
+// bounds the freshness of that observation.
+type InstallationScopeBinding struct {
 	Scope                                                dborderowner.Scope
 	ControllerID, HomeAccountID                          string
 	ClusterID, VaultAudience, ServiceAccountID, ClientID string
 	Generation, Revision                                 int64
 	SpecDigest, TargetsDigest                            string
 	ExpiresAt                                            time.Time
+}
+
+// ConfirmedScopeEnrollment binds the WAL-confirmed native SQL pair to the
+// exact live assignment and workload federation identity used to enroll it.
+type ConfirmedScopeEnrollment struct {
+	Enrollment dborderowner.ScopeEnrollment
+	Binding    InstallationScopeBinding
 }
 
 // ReadTarget returns the live canonical target and its confirmed federation
@@ -71,14 +79,14 @@ func (r InstallationRegistry) ReadTarget(ctx context.Context, scope dborderowner
 	return target, nil
 }
 
-func (r InstallationRegistry) observe(ctx context.Context, scope dborderowner.Scope) (installationRegistryBinding, error) {
+func (r InstallationRegistry) observe(ctx context.Context, scope dborderowner.Scope) (InstallationScopeBinding, error) {
 	target, err := r.ReadTarget(ctx, scope)
 	if err != nil {
-		return installationRegistryBinding{}, err
+		return InstallationScopeBinding{}, err
 	}
 	identity := target.GetLiveWorkloadIdentity()
 	expiry := identity.GetExpiresAt()
-	return installationRegistryBinding{
+	return InstallationScopeBinding{
 		Scope: scope, ControllerID: r.ControllerID, HomeAccountID: r.HomeAccountID,
 		ClusterID: r.ClusterID, VaultAudience: r.VaultAudience,
 		ServiceAccountID: identity.GetServiceAccountId(), ClientID: identity.GetClientId(),
@@ -87,7 +95,7 @@ func (r InstallationRegistry) observe(ctx context.Context, scope dborderowner.Sc
 	}, nil
 }
 
-func (b installationRegistryBinding) evidence(pair dborderowner.ScopeEnrollment) ([]byte, error) {
+func (b InstallationScopeBinding) evidence(pair dborderowner.ScopeEnrollment) ([]byte, error) {
 	writer, reader, err := dborderowner.ScopeProviderLoginNames(b.Scope, pair.Generation)
 	if err != nil || pair.Scope != b.Scope || writer != pair.Writer.Name || reader != pair.Reader.Name ||
 		pair.Reader.OID == 0 || pair.Writer.OID == 0 || pair.Writer.OID == pair.Reader.OID {
@@ -95,14 +103,14 @@ func (b installationRegistryBinding) evidence(pair dborderowner.ScopeEnrollment)
 	}
 	return json.Marshal(struct {
 		Domain  string
-		Binding installationRegistryBinding
+		Binding InstallationScopeBinding
 		Pair    dborderowner.ScopeEnrollment
 	}{"iori/database-order/installation-registration/v1", b, pair})
 }
 
 type confirmAllocatedPair func(context.Context, dborderowner.ScopeEnrollment) (bool, error)
 
-func (r InstallationRegistry) verifiers(binding installationRegistryBinding, confirm confirmAllocatedPair) dborderowner.ScopeEnrollmentVerifiers {
+func (r InstallationRegistry) verifiers(binding InstallationScopeBinding, confirm confirmAllocatedPair) dborderowner.ScopeEnrollmentVerifiers {
 	return dborderowner.ScopeEnrollmentVerifiers{
 		ConfirmEnvironment: func(ctx context.Context, scope dborderowner.Scope) (time.Time, error) {
 			if binding.Scope != scope {
@@ -141,10 +149,20 @@ func (r InstallationRegistry) verifiers(binding installationRegistryBinding, con
 // Reconcile prepares the registration for an assigned Environment. It cannot
 // authorize a Database order, grant access to a workload or retire an owner.
 func (r InstallationRegistry) Reconcile(ctx context.Context, address store.Address, config *pgxpool.Config, wal store.WALAuthority) error {
+	_, err := r.ReconcileEnrollment(ctx, address, config, wal)
+	return err
+}
+
+// ReconcileEnrollment returns the original observation and the exact enrolled
+// SQL pair after a separate, current readback of the pair and target. The
+// caller's context bounds registration. Binding.ExpiresAt bounds the result.
+func (r InstallationRegistry) ReconcileEnrollment(ctx context.Context, address store.Address, config *pgxpool.Config,
+	wal store.WALAuthority,
+) (ConfirmedScopeEnrollment, error) {
 	scope := dborderowner.Scope{InstallationID: r.InstallationID, Address: address}
 	binding, err := r.observe(ctx, scope)
 	if err != nil {
-		return err
+		return ConfirmedScopeEnrollment{}, err
 	}
 	ctx, cancel := context.WithDeadline(ctx, binding.ExpiresAt)
 	defer cancel()
@@ -154,16 +172,43 @@ func (r InstallationRegistry) Reconcile(ctx context.Context, address store.Addre
 	})
 	registrar, err = dborderowner.OpenScopeRegistrar(ctx, config, r.InstallationID, wal, verifiers)
 	if err != nil {
-		return err
+		return ConfirmedScopeEnrollment{}, err
 	}
 	defer registrar.Close()
-	pair, err := registrar.Allocate(ctx, scope)
+	return r.enrollScope(ctx, binding, registrar)
+}
+
+type installationScopeRegistrar interface {
+	Allocate(context.Context, dborderowner.Scope) (dborderowner.ScopeEnrollment, error)
+	Enroll(context.Context, dborderowner.ScopeEnrollment, []byte) error
+	ConfirmEnrolled(context.Context, dborderowner.ScopeEnrollment, []byte) error
+}
+
+func (r InstallationRegistry) enrollScope(ctx context.Context, binding InstallationScopeBinding, registrar installationScopeRegistrar,
+) (ConfirmedScopeEnrollment, error) {
+	pair, err := registrar.Allocate(ctx, binding.Scope)
 	if err != nil {
-		return err
+		return ConfirmedScopeEnrollment{}, err
 	}
 	proof, err := binding.evidence(pair)
 	if err != nil {
-		return err
+		return ConfirmedScopeEnrollment{}, err
 	}
-	return registrar.Enroll(ctx, pair, proof)
+	if err := registrar.Enroll(ctx, pair, proof); err != nil {
+		return ConfirmedScopeEnrollment{}, err
+	}
+	if err := registrar.ConfirmEnrolled(ctx, pair, proof); err != nil {
+		return ConfirmedScopeEnrollment{}, err
+	}
+	current, err := r.observe(ctx, binding.Scope)
+	if err != nil {
+		return ConfirmedScopeEnrollment{}, err
+	}
+	if current != binding {
+		return ConfirmedScopeEnrollment{}, dborderowner.ErrDenied
+	}
+	if ctx.Err() != nil || !time.Now().Before(binding.ExpiresAt) {
+		return ConfirmedScopeEnrollment{}, dborderowner.ErrUnavailable
+	}
+	return ConfirmedScopeEnrollment{Enrollment: pair, Binding: binding}, nil
 }

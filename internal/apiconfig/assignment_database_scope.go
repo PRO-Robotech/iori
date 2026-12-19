@@ -61,7 +61,10 @@ func (w *loadedAssignmentInstallationWorkload) databaseOrderReconciler(cfg assig
 		if err != nil {
 			return err
 		}
-		return registry.Reconcile(ctx, store.Address(address), registrar, w.embedded.wal)
+		// This callback is a bounded registration attempt. The confirmed pair
+		// and binding are the inputs for a separate assignment lifetime.
+		_, err = registry.ReconcileEnrollment(ctx, store.Address(address), registrar, w.embedded.wal)
+		return err
 	}, nil
 }
 

@@ -4,8 +4,10 @@
 package dborderbridge
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 
@@ -121,4 +123,143 @@ func TestInstallationRegistryRechecksBoundRolePairAndAssignment(t *testing.T) {
 	if expiry, err := v.ConfirmEnvironment(ctx, pair.Scope); err != nil || !expiry.IsZero() {
 		t.Fatal("an explicit denial was not preserved")
 	}
+}
+
+func TestInstallationRegistryReturnsOnlyReconfirmedEnrollment(t *testing.T) {
+	fullAttempt := []string{"allocate", "enroll", "confirm"}
+	for _, tc := range []struct {
+		name         string
+		allocation   func(*dborderowner.ScopeEnrollment)
+		afterConfirm func(*installationTargetFixture)
+		cancel       bool
+		failAt       string
+		failure      error
+		want         error
+		steps        []string
+		readback     bool
+	}{
+		{name: "exact pair and live assignment", steps: fullAttempt, readback: true},
+		{name: "allocation failed", failAt: "allocate", failure: dborderowner.ErrUnavailable, want: dborderowner.ErrUnavailable,
+			steps: fullAttempt[:1]},
+		{name: "foreign allocated scope", allocation: func(p *dborderowner.ScopeEnrollment) { p.Scope.Address.ProjectID = "foreign" },
+			want: dborderowner.ErrDenied, steps: fullAttempt[:1]},
+		{name: "login names from another generation", allocation: func(p *dborderowner.ScopeEnrollment) { p.Generation++ },
+			want: dborderowner.ErrDenied, steps: fullAttempt[:1]},
+		{name: "SQL enrollment failed", failAt: "enroll", failure: dborderowner.ErrDenied, want: dborderowner.ErrDenied,
+			steps: fullAttempt[:2]},
+		{name: "readback saw a different enrollment generation", failAt: "confirm", failure: dborderowner.ErrConflict,
+			want: dborderowner.ErrConflict, steps: fullAttempt},
+		{name: "readback lost WAL confirmation", failAt: "confirm", failure: dborderowner.ErrUnavailable,
+			want: dborderowner.ErrUnavailable, steps: fullAttempt},
+		{name: "workload ServiceAccount rotated", afterConfirm: func(f *installationTargetFixture) {
+			f.target.LiveWorkloadIdentity.ServiceAccountId = "sva00000000000000002"
+		}, want: dborderowner.ErrDenied, steps: fullAttempt, readback: true},
+		{name: "workload OAuth client rotated", afterConfirm: func(f *installationTargetFixture) {
+			f.target.LiveWorkloadIdentity.ClientId = "soc00000000000000002"
+		}, want: dborderowner.ErrDenied, steps: fullAttempt, readback: true},
+		{name: "assignment generation changed", afterConfirm: func(f *installationTargetFixture) {
+			f.target.Target.Generation++
+			f.target.TrustedBuildState.AssignmentGeneration = f.target.Target.Generation
+		}, want: dborderowner.ErrDenied, steps: fullAttempt, readback: true},
+		{name: "assignment is withdrawn", afterConfirm: func(f *installationTargetFixture) {
+			f.targetErr = status.Error(codes.PermissionDenied, "withdrawn")
+		}, want: dborderowner.ErrDenied, steps: fullAttempt, readback: true},
+		{name: "target authority became unavailable", afterConfirm: func(f *installationTargetFixture) {
+			f.targetErr = status.Error(codes.Unavailable, "target unavailable")
+		}, want: dborderowner.ErrUnavailable, steps: fullAttempt, readback: true},
+		{name: "federation observation expired", afterConfirm: func(f *installationTargetFixture) {
+			f.target.LiveWorkloadIdentity.ExpiresAt = timestamppb.New(time.Now().Add(-time.Minute))
+		}, want: dborderowner.ErrDenied, steps: fullAttempt, readback: true},
+		{name: "registration context canceled", cancel: true, want: dborderowner.ErrUnavailable, steps: fullAttempt},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, target, pair := registryFixture(t)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			binding, err := r.observe(ctx, pair.Scope)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.allocation != nil {
+				tc.allocation(&pair)
+			}
+			registrar := &installationScopeRegistrarFixture{t: t, binding: binding, pair: pair, failAt: tc.failAt, failure: tc.failure,
+				afterConfirm: func() {
+					if tc.afterConfirm != nil {
+						tc.afterConfirm(target)
+					}
+					if tc.cancel {
+						cancel()
+					}
+				}}
+			got, err := r.enrollScope(ctx, binding, registrar)
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("registration error = %v, want %v", err, tc.want)
+			}
+			if !slices.Equal(registrar.steps, tc.steps) {
+				t.Fatalf("unexpected registration calls %v, want %v", registrar.steps, tc.steps)
+			}
+			reads := []string{"target"}
+			if tc.readback {
+				reads = append(reads, "target")
+			}
+			if !slices.Equal(target.calls, reads) {
+				t.Fatalf("unexpected target reads %v, want %v", target.calls, reads)
+			}
+			if tc.want == nil {
+				if got != (ConfirmedScopeEnrollment{Enrollment: pair, Binding: binding}) || !time.Now().Before(got.Binding.ExpiresAt) {
+					t.Fatalf("lost verified enrollment or observation %+v", got)
+				}
+			} else if got != (ConfirmedScopeEnrollment{}) {
+				t.Fatalf("returned an enrollment on failed confirmation: %+v", got)
+			}
+		})
+	}
+}
+
+type installationScopeRegistrarFixture struct {
+	t            *testing.T
+	binding      InstallationScopeBinding
+	pair         dborderowner.ScopeEnrollment
+	steps        []string
+	failAt       string
+	failure      error
+	afterConfirm func()
+}
+
+func (f *installationScopeRegistrarFixture) Allocate(_ context.Context, asked dborderowner.Scope) (dborderowner.ScopeEnrollment, error) {
+	f.t.Helper()
+	if asked != f.binding.Scope {
+		f.t.Fatalf("allocation requested for another scope: %+v", asked)
+	}
+	return f.pair, f.step("allocate")
+}
+
+func (f *installationScopeRegistrarFixture) Enroll(_ context.Context, pair dborderowner.ScopeEnrollment, proof []byte) error {
+	f.t.Helper()
+	f.checkEvidence(pair, proof)
+	return f.step("enroll")
+}
+
+func (f *installationScopeRegistrarFixture) ConfirmEnrolled(_ context.Context, pair dborderowner.ScopeEnrollment, proof []byte) error {
+	f.t.Helper()
+	f.checkEvidence(pair, proof)
+	f.afterConfirm()
+	return f.step("confirm")
+}
+
+func (f *installationScopeRegistrarFixture) checkEvidence(pair dborderowner.ScopeEnrollment, proof []byte) {
+	f.t.Helper()
+	want, err := f.binding.evidence(f.pair)
+	if err != nil || pair != f.pair || !bytes.Equal(want, proof) {
+		f.t.Fatalf("registry received a pair or proof outside the original observation: %+v, %v", pair, err)
+	}
+}
+
+func (f *installationScopeRegistrarFixture) step(name string) error {
+	f.steps = append(f.steps, name)
+	if name == f.failAt {
+		return f.failure
+	}
+	return nil
 }
