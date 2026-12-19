@@ -13,14 +13,18 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
+	"github.com/PRO-Robotech/iori/internal/apierror"
 	"github.com/PRO-Robotech/iori/internal/controllertransport"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
 var (
-	targetEnvironment = regexp.MustCompile(`^ien-[0-9a-hjkmnp-tv-z]{17}$`)
-	targetApplication = regexp.MustCompile(`^iap-[0-9a-hjkmnp-tv-z]{17}$`)
+	// This private sentinel never contains peer error details. It is only
+	// produced on a failed, empty V20 read in native discovery.
+	errDiscoveryConflict = status.Error(codes.Aborted, "private GetTarget failed")
+	targetEnvironment    = regexp.MustCompile(`^ien-[0-9a-hjkmnp-tv-z]{17}$`)
+	targetApplication    = regexp.MustCompile(`^iap-[0-9a-hjkmnp-tv-z]{17}$`)
 )
 
 // Config binds the trusted executor to one private Iori gRPC origin and peer.
@@ -164,6 +168,11 @@ func (c *Client) getTarget(ctx context.Context, environmentID string, typedError
 	if err != nil {
 		if typedErrors {
 			return nil, controllertransport.RedactStatus(err, "private GetTarget failed")
+		}
+		if target == nil && bounded && discoveryRead(ctx) {
+			if rpc, ok := err.(interface{ GRPCStatus() *status.Status }); ok && apierror.IsAssignmentConflict(rpc.GRPCStatus()) {
+				return nil, errDiscoveryConflict
+			}
 		}
 		return nil, status.Error(status.Code(err), "private GetTarget failed")
 	}

@@ -12,10 +12,12 @@ import (
 	"testing"
 	"time"
 
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/PRO-Robotech/iori/internal/apierror"
 	"github.com/PRO-Robotech/iori/internal/effectreadback"
 	"github.com/PRO-Robotech/iori/internal/spec"
 	"github.com/PRO-Robotech/iori/internal/store"
@@ -167,6 +169,21 @@ func TestAuthorityChecksFreshAssignmentAndApprovedRender(t *testing.T) {
 	}
 }
 
+type discoverySlotRPC struct {
+	ioriv1.InternalControllerServiceClient
+	initial, after  *ioriv1.ControllerTarget
+	failure, second error
+	calls           int
+}
+
+func (r *discoverySlotRPC) GetTarget(_ context.Context, _ *ioriv1.GetTargetRequest, _ ...grpc.CallOption) (*ioriv1.ControllerTarget, error) {
+	r.calls++
+	if r.calls == 1 {
+		return r.initial, r.failure
+	}
+	return r.after, r.second
+}
+
 func TestInstallationWorkloadAuthorityPinsHomeAndExactTarget(t *testing.T) {
 	const controller, home = "controller", "installation-account"
 	key := workloadfence.Key{InstallationID: "fixture", OwnerID: "owner", TargetID: "workload-slot",
@@ -215,6 +232,99 @@ func TestInstallationWorkloadAuthorityPinsHomeAndExactTarget(t *testing.T) {
 		}
 	}
 	check(key, pair, nil)
+	t.Run("only an authenticated empty V20 conflict can be confirmed inside a bounded slot read", func(t *testing.T) {
+		conflict := apierror.Detail(codes.Aborted, "ASSIGNMENT_CONFLICT", "private details", "reread_target", false)
+		next := proto.CloneOf(live)
+		next.Target.Mode, next.Target.Revision, next.Current.Revision = "active", proto.Int64(2), 2
+		for _, tc := range []struct {
+			name                      string
+			initial, after            *ioriv1.ControllerTarget
+			failure, second           error
+			ordinary, open, unbounded bool
+			calls                     int
+			want                      error
+			advanced                  bool
+		}{
+			{name: "confirmed", failure: conflict, after: next, calls: 2, want: workloadfence.ErrStale, advanced: true},
+			{name: "same revision cannot proceed", failure: conflict, after: live, calls: 2, want: workloadfence.ErrStale},
+			{name: "second conflict", failure: conflict, second: conflict, calls: 2, want: workloadfence.ErrUnavailable},
+			{name: "revoked", failure: conflict, second: status.Error(codes.PermissionDenied, "revoked"), calls: 2, want: workloadfence.ErrDenied},
+			{name: "bare", failure: status.Error(codes.Aborted, "conflict"), calls: 1, want: workloadfence.ErrUnavailable},
+			{name: "other action", failure: apierror.Detail(codes.Aborted, "ASSIGNMENT_CONFLICT", "other", "retry_same_request", false), calls: 1, want: workloadfence.ErrUnavailable},
+			{name: "partial", initial: live, failure: conflict, calls: 1, want: workloadfence.ErrUnavailable},
+			{name: "effect", ordinary: true, failure: conflict, calls: 1, want: workloadfence.ErrUnavailable},
+			{name: "open", open: true, failure: conflict, calls: 1, want: workloadfence.ErrUnavailable},
+			{name: "unbounded", unbounded: true, failure: conflict, calls: 1, want: workloadfence.ErrUnavailable},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				rpc := &discoverySlotRPC{initial: tc.initial, after: tc.after, failure: tc.failure, second: tc.second}
+				cfg := config
+				cfg.Targets = &Client{controllerID: controller, accountID: home, targets: rpc, timeout: time.Second}
+				gate, err := NewAuthority(cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				ctx := context.Background()
+				if !tc.unbounded {
+					var cancel context.CancelFunc
+					ctx, cancel = context.WithTimeout(t.Context(), time.Second)
+					defer cancel()
+				}
+				if !tc.ordinary {
+					ctx = WithInstallationDiscoveryReadRetries(ctx)
+				}
+				action := workloadfence.PrepareGate
+				if tc.open {
+					action = workloadfence.OpenGate
+				}
+				err = gate.AuthorizeGate(ctx, action, key, pair, controller)
+				observed := DiscoverySlotAdvance(err)
+				if !errors.Is(err, tc.want) || rpc.calls != tc.calls || (observed != nil) != tc.advanced || (tc.advanced && !proto.Equal(observed, next)) {
+					t.Fatalf("gate failure %v, calls %d, observed advance %t", err, rpc.calls, observed != nil)
+				}
+			})
+		}
+	})
+	t.Run("advance is local discovery evidence only", func(t *testing.T) {
+		defer func() { reader.reply = live }()
+		next := proto.CloneOf(live)
+		next.Target.Mode, next.Target.Revision, next.Current.Revision = "active", proto.Int64(2), 2
+		reader.reply = next
+		ctx := WithInstallationDiscoveryReadRetries(t.Context())
+		failed := authority.AuthorizeGate(ctx, workloadfence.PrepareGate, key, pair, controller)
+		if !errors.Is(failed, workloadfence.ErrStale) || failed.Error() != workloadfence.ErrStale.Error() ||
+			!proto.Equal(DiscoverySlotAdvance(failed), next) || DiscoverySlotAdvance(errors.Join(failed, workloadfence.ErrDenied)) != nil {
+			t.Fatal("only an unambiguous stale discovery check can carry the isolated target")
+		}
+		copy := DiscoverySlotAdvance(failed)
+		copy.Target.Mode = "other"
+		if !proto.Equal(DiscoverySlotAdvance(failed), next) {
+			t.Fatal("shared discovery snapshot")
+		}
+		for _, ordinary := range []error{
+			authority.AuthorizeGate(t.Context(), workloadfence.PrepareGate, key, pair, controller),
+			authority.AuthorizeGate(ctx, workloadfence.OpenGate, key, pair, controller),
+		} {
+			if ordinary != workloadfence.ErrStale || DiscoverySlotAdvance(ordinary) != nil {
+				t.Fatal("advance escaped read-only discovery")
+			}
+		}
+		for name, change := range map[string]func(*ioriv1.ControllerTarget){
+			"generation": func(v *ioriv1.ControllerTarget) { v.Target.Generation++ },
+			"digest":     func(v *ioriv1.ControllerTarget) { v.ProtectedTargetsDigest = "sha256:" + strings.Repeat("f", 64) },
+			"pending":    func(v *ioriv1.ControllerTarget) { v.Target.Mode = "pending_barrier" },
+			"plan":       func(v *ioriv1.ControllerTarget) { v.PlanState = "expired" },
+			"snapshot":   func(v *ioriv1.ControllerTarget) { v.Current.Revision = 1 },
+			"scope":      func(v *ioriv1.ControllerTarget) { v.Target.Address.AccountId = "other" },
+		} {
+			reader.reply = proto.CloneOf(next)
+			change(reader.reply)
+			got := authority.AuthorizeGate(ctx, workloadfence.PrepareGate, key, pair, controller)
+			if got == nil || DiscoverySlotAdvance(got) != nil {
+				t.Errorf("%s yielded an advance", name)
+			}
+		}
+	})
 
 	reader.Account = "different-home"
 	check(key, pair, workloadfence.ErrDenied)

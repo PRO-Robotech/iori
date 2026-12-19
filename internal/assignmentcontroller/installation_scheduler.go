@@ -6,9 +6,12 @@ package assignmentcontroller
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"sync"
 	"time"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/PRO-Robotech/iori/internal/controllertarget"
@@ -170,6 +173,7 @@ func (c *Controller) runNativeInstallation(ctx context.Context, interval time.Du
 			}
 			if ctx.Err() == nil && (listing.err != nil || (listing.validation && available)) {
 				observe(listing.err)
+				logNativeDiscovery(ctx, listing)
 			}
 		}
 		if timer != nil {
@@ -177,6 +181,36 @@ func (c *Controller) runNativeInstallation(ctx context.Context, interval time.Du
 		}
 	}
 	return nil
+}
+
+// Distinguish a failing readiness walk from a worker deferral. Neither
+// target contents nor underlying transport errors belong in this record.
+func logNativeDiscovery(ctx context.Context, listing installationListing) {
+	fields := []any{"validation", listing.validation, "replacement", listing.replaced}
+	if listing.err == nil {
+		slog.InfoContext(ctx, "installation discovery confirmed", fields...)
+		return
+	}
+	reason := "unconfirmed"
+	switch {
+	case errors.Is(listing.err, context.DeadlineExceeded), status.Code(listing.err) == codes.DeadlineExceeded:
+		reason = "deadline"
+	case status.Code(listing.err) == codes.PermissionDenied, status.Code(listing.err) == codes.Unauthenticated:
+		reason = "access"
+	case status.Code(listing.err) == codes.Unavailable:
+		reason = "dependency"
+	case errors.Is(listing.err, errRecoveryRequired):
+		reason = "receipt"
+	case errors.Is(listing.err, workloadfence.ErrStale):
+		reason = "stale_slot"
+	case errors.Is(listing.err, errTargetChanged):
+		reason = "target_changed"
+	case errors.Is(listing.err, errInstallationEnrollment):
+		reason = "enrollment"
+	case errors.Is(listing.err, errOwnerResponse):
+		reason = "owner_response"
+	}
+	slog.WarnContext(ctx, "installation discovery failed", append(fields, "reason", reason)...)
 }
 
 func (c *Controller) runNativeTarget(ctx context.Context, interval time.Duration,
@@ -415,6 +449,30 @@ func (c *Controller) confirmNativeDiscovery(ctx context.Context, candidate targe
 	request.ComponentID = owner.OrdinaryWorkloadComponentID
 	identity, err := ownerCall[ownercontrol.WorkloadSlotIdentity](ctx, owner, request, "slot")
 	if err != nil {
+		// The target can advance inside either protected GetTarget around
+		// the native slot GET. A stale owner error alone proves nothing.
+		// Require a separate authenticated recheck of the full new target
+		// and carry the old receipt into the one permitted replacement walk.
+		if allowAdvance && ctx.Err() == nil {
+			if observed := controllertarget.DiscoverySlotAdvance(err); observed != nil {
+				checkErr := recheck(ctx, enrollment, live)
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				// A conflict without a matching snapshot is terminal here.
+				// Never pass a second bare ABORTED to the restart classifier.
+				if advance, ok := checkErr.(*controllerTargetRevisionConflict); ok {
+					if proto.Equal(observed, advance.confirmed.target) {
+						advance.receipt = &receipt
+						return advance
+					}
+					return advance.Unwrap()
+				}
+				if checkErr != nil {
+					return checkErr
+				}
+			}
+		}
 		return err
 	}
 	if identity != ownercontrol.WorkloadSlotIdentity(receipt.Object) {

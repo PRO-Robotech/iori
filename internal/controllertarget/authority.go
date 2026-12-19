@@ -286,7 +286,14 @@ func (a *Authority) freshTarget(ctx context.Context, action workloadfence.GateAc
 			return nil, nil, workloadfence.ErrDenied
 		}
 	}
+	discovery := discoveryRead(ctx) && action == workloadfence.PrepareGate && a.cfg.ControllerHomeAccountID != ""
 	target, err := a.cfg.Targets.GetTarget(ctx, key.Address.EnvironmentID)
+	conflict := discovery && err == errDiscoveryConflict && target == nil && ctx.Err() == nil
+	if conflict {
+		// V20 changed while Iori was answering. Read the committed snapshot
+		// once under the original discovery deadline, for comparison only.
+		target, err = a.cfg.Targets.GetTarget(ctx, key.Address.EnvironmentID)
+	}
 	if err != nil || ctx.Err() != nil {
 		switch status.Code(err) {
 		case codes.PermissionDenied, codes.NotFound, codes.Unauthenticated:
@@ -301,8 +308,16 @@ func (a *Authority) freshTarget(ctx context.Context, action workloadfence.GateAc
 		ApplicationID: address.GetApplicationId(), EnvironmentID: address.GetEnvironmentId()}) != key.Address {
 		return nil, nil, workloadfence.ErrUnavailable
 	}
-	if summary.GetGeneration() != pair.Generation || summary.GetRevision() != pair.Revision ||
+	if conflict || summary.GetGeneration() != pair.Generation || summary.GetRevision() != pair.Revision ||
 		target.GetProtectedTargetsDigest() != pair.TargetsDigest || target.GetPlanState() != "usable" {
+		// Only a successful GetTarget during installation discovery can
+		// expose an advanced snapshot to the scheduler. This remains a
+		// failed gate and cannot authorize the original read or any effect.
+		if discovery && summary.GetMode() == "active" && summary.GetGeneration() == pair.Generation &&
+			summary.GetRevision() > pair.Revision && target.GetCurrent().GetRevision() == summary.GetRevision() &&
+			target.GetProtectedTargetsDigest() == pair.TargetsDigest && target.GetPlanState() == "usable" {
+			return nil, nil, &discoverySlotAdvance{seen: proto.CloneOf(target)}
+		}
 		return nil, nil, workloadfence.ErrStale
 	}
 	if summary.GetMode() != "active" && !(action == workloadfence.PrepareGate && summary.GetMode() == "pending_barrier") {

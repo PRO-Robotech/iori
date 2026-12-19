@@ -7,7 +7,9 @@ package assignmentcontroller
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -23,8 +25,12 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/PRO-Robotech/iori/internal/apierror"
+	"github.com/PRO-Robotech/iori/internal/controllertarget"
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
 	"github.com/PRO-Robotech/iori/internal/ownercontrol"
+	"github.com/PRO-Robotech/iori/internal/store"
+	"github.com/PRO-Robotech/iori/internal/workloadeffectapi"
+	"github.com/PRO-Robotech/iori/internal/workloadfence"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
@@ -193,10 +199,15 @@ func TestNativeInstallationDiscoveryRestartsOnlyForAnActiveRevision(t *testing.T
 		name         string
 		opening      error
 		nextGet      error
+		recheckErr   error
+		swapReceipt  bool
 		changeTarget func(*ioriv1.ControllerTarget)
 		changeList   func(*ioriv1.ControllerTargetSummary) *ioriv1.ControllerTargetSummary
 		ownerUID     string
 		ownerError   error
+		slotAdvance  bool
+		slotAgain    bool
+		slotChanged  bool
 		deadline     bool
 		restart      bool
 		readOldUntil int
@@ -210,6 +221,19 @@ func TestNativeInstallationDiscoveryRestartsOnlyForAnActiveRevision(t *testing.T
 		{name: "newer snapshot after owner readback", readOldUntil: 2, restart: true},
 		{name: "newer snapshot followed by another revision", readOldUntil: 2, restart: true, replacement: 3, want: errTargetChanged},
 		{name: "abort from owner", ownerError: conflict, want: conflict},
+		{name: "bare owner stale is not a revision observation", ownerError: workloadfence.ErrStale, readOldUntil: 2, want: workloadfence.ErrStale},
+		{name: "new target inside authorized slot read", slotAdvance: true, readOldUntil: 2, restart: true},
+		{name: "slot and coordinator disagree", slotAdvance: true, readOldUntil: 2, slotChanged: true, want: errTargetChanged},
+		{name: "slot advance recheck loses access", slotAdvance: true, readOldUntil: 2, recheckErr: revoked, want: revoked},
+		{name: "slot advance recheck deadline", slotAdvance: true, readOldUntil: 2, recheckErr: context.DeadlineExceeded, want: context.DeadlineExceeded},
+		{name: "slot advance recheck conflict is terminal", slotAdvance: true, readOldUntil: 2, recheckErr: conflict, want: conflict},
+		{name: "slot and durable UID replaced together", slotAdvance: true, readOldUntil: 2, swapReceipt: true, restart: true, want: errRecoveryRequired},
+		{name: "new target inside slot followed by revoked access", slotAdvance: true, readOldUntil: 2, nextGet: revoked, restart: true, want: revoked},
+		{name: "slot replacement does not match receipt", slotAdvance: true, readOldUntil: 2, ownerUID: "replacement", restart: true, want: errOwnerResponse},
+		{name: "slot snapshot does not authorize second advance", slotAdvance: true, readOldUntil: 2, replacement: 3, restart: true, want: errTargetChanged},
+		{name: "second owner failure is terminal", slotAdvance: true, readOldUntil: 2, slotAgain: true, restart: true, want: workloadfence.ErrStale},
+		{name: "slot loses enrollment", slotAdvance: true, readOldUntil: 2, want: errTargetChanged,
+			changeTarget: func(target *ioriv1.ControllerTarget) { target.LiveWorkloadIdentity = nil }},
 		{name: "foreign domain", opening: wrongDomain.Err(), want: wrongDomain.Err()},
 		{name: "other action", opening: wrongAction, want: wrongAction},
 		{name: "retryable abort", opening: retryable, want: retryable},
@@ -273,12 +297,59 @@ func TestNativeInstallationDiscoveryRestartsOnlyForAnActiveRevision(t *testing.T
 				olderTarget.LiveWorkloadIdentity = proto.CloneOf(newTarget.LiveWorkloadIdentity)
 				var projectTokens, targetTokens []string
 				var walks, initialReads int
+				if tc.slotAdvance {
+					f.editEnrollment = func(prepared *InstallationWorkloadEnrollment) {
+						if walks > 1 && !tc.slotAgain {
+							return
+						}
+						owner := prepared.Owner
+						key := workloadfence.Key{InstallationID: owner.InstallationID, OwnerID: "owner", TargetID: owner.Target.TargetID, Address: store.Address(owner.Address)}
+						config := workloadeffectapi.Config{ControllerID: owner.ControllerID, ComponentID: owner.OrdinaryWorkloadComponentID}
+						local, err := workloadeffectapi.NewLocal(config, key, func(callCtx context.Context, got workloadfence.Pair) (workloadeffectapi.Owner, workloadeffectapi.Previewer, func(), error) {
+							if walks > 1 {
+								return nil, nil, nil, workloadfence.ErrStale
+							}
+							want := workloadfence.Pair{Generation: 1, Revision: 1, TargetsDigest: f.live.GetProtectedTargetsDigest()}
+							if got != want {
+								t.Errorf("local read-slot pair %+v, want %+v", got, want)
+								return nil, nil, nil, workloadfence.ErrInvalid
+							}
+							return nil, nil, nil, checkAdvancedSlot(t, callCtx, f, owner, key, got, newTarget, tc.slotChanged)
+						})
+						if err != nil {
+							t.Errorf("bind local control: %v", err)
+							return
+						}
+						prepared.Owner.Transport = local
+					}
+				}
 				f.reader.listProjects = func(_ context.Context, request *ioriv1.ListAssignedProjectsRequest) (*ioriv1.ListAssignedProjectsResponse, error) {
 					token := request.GetPageToken()
 					projectTokens = append(projectTokens, token)
 					switch token {
 					case "":
 						walks++
+						if walks == 2 && tc.swapReceipt {
+							owner := f.enrollment.Owners[0]
+							path := initialSlotReceiptPath(f.directory, owner.Scope)
+							var receipt InitialSlotReceipt
+							raw, err := os.ReadFile(path)
+							if err != nil || json.Unmarshal(raw, &receipt) != nil {
+								t.Errorf("read fixture receipt: %v", err)
+								return nil, errJournal
+							}
+							f.ownerUID, receipt.Native.Object.UID = "deployment-b", "deployment-b"
+							raw, err = json.Marshal(receipt)
+							if err != nil || os.WriteFile(path, raw, 0600) != nil {
+								t.Error("replace fixture receipt")
+								return nil, errJournal
+							}
+							pair := workloadfence.Pair{Generation: 1, Revision: 2, TargetsDigest: receipt.TargetsDigest}
+							if got, err := ReadInitialSlotReceipt(f.directory, owner.Scope, owner.OrdinaryWorkloadComponentID, pair); err != nil || got != receipt.Native {
+								t.Errorf("replacement must be valid by itself: %v", err)
+								return nil, errJournal
+							}
+						}
 						return &ioriv1.ListAssignedProjectsResponse{NextPageToken: proto.String("project-page")}, nil
 					case "project-page":
 						return &ioriv1.ListAssignedProjectsResponse{ProjectIds: []string{f.enrollment.Address.ProjectID}}, nil
@@ -318,6 +389,9 @@ func TestNativeInstallationDiscoveryRestartsOnlyForAnActiveRevision(t *testing.T
 						}
 						if initialReads <= tc.readOldUntil {
 							return proto.CloneOf(olderTarget), nil
+						}
+						if tc.recheckErr != nil {
+							return nil, tc.recheckErr
 						}
 					}
 					if walks > 1 && tc.deadline {
@@ -361,7 +435,7 @@ func TestNativeInstallationDiscoveryRestartsOnlyForAnActiveRevision(t *testing.T
 				} else {
 					if result.err == nil || len(result.targets) != 0 ||
 						(!errors.Is(result.err, tc.want) && status.Convert(result.err).String() != status.Convert(tc.want).String()) {
-						t.Fatalf("validation returned %+v, want %v", result, tc.want)
+						t.Fatalf("validation returned %v, want %v", result.err, tc.want)
 					}
 				}
 				if tc.deadline && time.Since(now) != installationDiscoveryRefresh {
@@ -373,4 +447,35 @@ func TestNativeInstallationDiscoveryRestartsOnlyForAnActiveRevision(t *testing.T
 			})
 		})
 	}
+}
+
+// This test crosses the real local GetTarget gate with a protected newer
+// snapshot, before the coordinator rechecks that same assignment itself.
+func checkAdvancedSlot(t *testing.T, ctx context.Context, f *installationWorkloadFixture, owner Owner, key workloadfence.Key,
+	got workloadfence.Pair, target *ioriv1.ControllerTarget, change bool,
+) error {
+	t.Helper()
+	reader := *f.reader
+	reader.get = func(context.Context, string) (*ioriv1.ControllerTarget, error) {
+		seen := proto.CloneOf(target)
+		if change {
+			seen.Current.SpecDigest = testWorkloadDigest("9")
+		}
+		return seen, nil
+	}
+	controller, home := reader.BoundController()
+	unused := struct {
+		controllertarget.PlanReader
+		controllertarget.Renderer
+	}{}
+	authority, err := controllertarget.NewAuthority(controllertarget.AuthorityConfig{
+		Key: key, Targets: &reader, ControllerID: controller, ControllerHomeAccountID: home, ComponentID: owner.OrdinaryWorkloadComponentID,
+		Plans: unused, Renderer: unused, Object: workloadfence.Object{Namespace: key.Address.AccountID, NamespaceUID: string(f.identity.NamespaceUID),
+			ClusterID: f.identity.ClusterID, Name: key.Address.EnvironmentID, UID: "deployment-a"},
+	})
+	if err != nil {
+		t.Errorf("fixture authority: %v", err)
+		return err
+	}
+	return authority.AuthorizeGate(ctx, workloadfence.PrepareGate, key, got, controller)
 }

@@ -20,6 +20,7 @@ import (
 type controllerTargetRevisionConflict struct {
 	error
 	confirmed snapshot
+	receipt   *kubeobserve.WorkloadCreationReceipt
 }
 
 func (e *controllerTargetRevisionConflict) Unwrap() error { return e.error }
@@ -52,7 +53,7 @@ func nativeDiscoveryAdvanceFor(candidate targetCandidate, err error) *nativeDisc
 		candidate.version().Generation != 1 || candidate.version().Revision <= 0 || !errors.As(err, &conflict) {
 		return nil
 	}
-	return &nativeDiscoveryAdvance{candidate: candidate, confirmed: conflict.confirmed}
+	return &nativeDiscoveryAdvance{candidate: candidate, confirmed: conflict.confirmed, receipt: conflict.receipt}
 }
 
 func (a *nativeDiscoveryAdvance) validUntil(deadline time.Time) time.Time {
