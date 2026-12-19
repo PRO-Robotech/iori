@@ -8,6 +8,7 @@ import argparse
 import hashlib
 import json
 from pathlib import Path, PurePosixPath
+import posixpath
 import re
 import runpy
 import stat
@@ -578,6 +579,24 @@ def verify_migrations(root, migrations, checksums, version):
         verify_evidence(entry, f"migrations/{filename}", checksums)
 
 
+def verify_kind_runbook_links(root, instructions, checksums):
+    """Resolve installation links against the packaged files before publication."""
+    guide = PurePosixPath(HELM_INVENTORY["KIND_RUNBOOK"])
+    anchors = {}
+    for link in re.findall(r"\]\(([^)]+)\)", instructions):
+        if link.startswith(("https://", "http://")):
+            continue
+        target, _, anchor = link.partition("#")
+        name = posixpath.normpath(guide.parent / target if target else guide)
+        require(name in checksums, f"missing packaged Kind instruction target: {link}")
+        if anchor and name.endswith(".md"):
+            if name not in anchors:
+                content = (root / name).read_text(encoding="utf-8")
+                headings = re.findall(r"^#{1,6} (.+)$", content, re.MULTILINE)
+                anchors[name] = {re.sub(r"[^\w -]", "", text.lower()).replace(" ", "-") for text in headings}
+            require(anchor in anchors[name], f"missing packaged Kind instruction heading: {link}")
+
+
 def verify(root, revision):
     require(root.is_dir() and not root.is_symlink(), "bundle must be a directory")
     checksums = verify_checksums(root)
@@ -630,6 +649,8 @@ def verify(root, revision):
         require(instructions == expected.encode("utf-8"), "Kind instructions must match the release revision and images")
         if version >= 59:
             HELM_INVENTORY["verify_kind_provider_images"](root, instructions.decode("utf-8"), version)
+        if version >= 61:
+            verify_kind_runbook_links(root, instructions.decode("utf-8"), checksums)
     return components
 
 

@@ -2139,6 +2139,23 @@ class ReleaseComponentsTest(unittest.TestCase):
                                        *sorted((providers / "helm").glob("*/README.md")),
                                        providers / "kaname/README.md")
 
+    def test_v61_verifier_rejects_missing_packaged_runbook_links(self):
+        name = HELM_INVENTORY["KIND_RUNBOOK"]
+        original = (self.bundle / name).read_bytes()
+        for link, reason in (
+            ("../product/production/kaname-adapter.md", "target"),
+            ("#unknown-heading", "heading"),
+            ("cli.md#unknown-heading", "heading"),
+            ("../../../outside.md", "target"),
+        ):
+            with self.subTest(link=link):
+                self.replace_site_asset(name, original.replace(
+                    b"<!-- package:end -->", f"[test]({link})\n\n<!-- package:end -->".encode()))
+                self.update_bundle()
+                result = self.verify()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f"missing packaged Kind instruction {reason}", result.stderr)
+
     def test_v61_rechecksummed_chart_plan_or_kyverno_helper_is_rejected(self):
         charts = HELM_INVENTORY["PLATFORM_CHARTS_SHA256"][61]
         for name, expected in [
