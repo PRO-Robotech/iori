@@ -160,7 +160,8 @@ func (c databaseWorkloadConfiguration) issueMetadata(ctx context.Context, guard 
 	if !databaseProviderCurrent(ctx, p.ValidUntil) || read.Scope != s.Scope || read.Vault != s.Vault || read.Version != "1" {
 		return none, dborderowner.ErrUnavailable
 	}
-	trust, err := c.Data.trust(guard.Vault)
+	budget := guard.Timeout.Value()
+	trust, err := c.Data.trust(ctx, guard.Vault, budget)
 	if err != nil {
 		return none, dborderowner.ErrUnavailable
 	}
@@ -177,7 +178,6 @@ func (c databaseWorkloadConfiguration) issueMetadata(ctx context.Context, guard 
 	}
 	defer credentials.Close()
 	entries := []dborderowner.OpenBaoBindingIssuerEnrollment{pin.Enrollment.Enrollment}
-	budget := guard.Timeout.Value()
 	fence, err := dborderowner.NewOpenBaoBindingFence(dborderowner.OpenBaoBindingFenceConfig{
 		Reader: dborderowner.OpenBaoBindingEnrollmentReaderConfig{
 			Scope: s.Scope, Vault: s.Vault, VaultPathPrefix: prefix, RootCAs: trust.roots, ServerSPKISHA256: trust.serverPin, Timeout: budget,

@@ -75,14 +75,14 @@ func OpenConfiguredDatabaseWorkload(ctx context.Context, path string) (*http.Ser
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	runtime, err := c.runtime(guard)
+	runtime, err := c.runtime(ctx, guard)
 	if err != nil {
 		return nil, nil, nil, err
 	}
 	return openLoadedDatabaseWorkloadListeners(ctx, guard, runtime)
 }
 
-func (c databaseWorkloadConfiguration) runtime(guard vaultWorkloadRouteConfiguration) (DatabaseWorkloadRuntime, error) {
+func (c databaseWorkloadConfiguration) runtime(ctx context.Context, guard vaultWorkloadRouteConfiguration) (DatabaseWorkloadRuntime, error) {
 	var none DatabaseWorkloadRuntime
 	if c.InstallationID == "" || c.InstallationID != guard.InstallationID || guard.NativeObservation == nil ||
 		len(guard.NativeObservation.DatabaseMounts) != 1 || guard.Listen.Address == c.MetadataListen.Address ||
@@ -108,7 +108,7 @@ func (c databaseWorkloadConfiguration) runtime(guard vaultWorkloadRouteConfigura
 		return none, dborderowner.ErrInvalid
 	}
 	c.Data.Lease.PeerSPKISHA256 = hex.EncodeToString(pin[:])
-	openData, err := c.Data.profile(guard)
+	openData, err := c.Data.profile(ctx, guard)
 	if err != nil {
 		return none, err
 	}
