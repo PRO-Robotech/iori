@@ -24,7 +24,7 @@ import (
 const (
 	EnrollWorkloadIdentityRPC     = "kacho.cloud.iori.v1.ApplicationService.EnrollWorkloadIdentity"
 	ResultWorkloadEnrolled        = "enrolled"
-	workloadEnrollmentRuleVersion = 1
+	workloadEnrollmentRuleVersion = 2
 )
 
 var (
@@ -36,10 +36,15 @@ var (
 // It is a desired binding. A consumer must prove the live federation,
 // workload, authorization and assignment before issuing a Vault effect.
 type WorkloadEnrollment struct {
-	Address                                                  Address
-	ClusterID, ServiceAccountID, ClientID, KanameOperationID string
-	Audience                                                 string
-	ExpiresAt, NativeSourceVersion                           time.Time
+	Address                   Address
+	ClusterID                 string
+	ServiceAccountID          string
+	ServiceAccountOperationID string // Kaname operation that created the service account.
+	ClientID                  string
+	KanameOperationID         string
+	Audience                  string
+	ExpiresAt                 time.Time
+	NativeSourceVersion       time.Time
 }
 
 type WorkloadEnrollmentRequest struct {
@@ -55,7 +60,7 @@ type WorkloadEnrollmentRequest struct {
 // operation together. The caller must first check current authorization and
 // validate the referenced Kaname operation under that caller's authority.
 func (s *Store) EnrollWorkloadIdentity(ctx context.Context, request WorkloadEnrollmentRequest) (*Receipt, error) {
-	if !request.valid() || request.OperationID == "" || request.RequestID == "" {
+	if !request.valid() || !ids.IsValid(request.OperationID, "ior") || request.RequestID == "" {
 		return nil, ErrWorkloadEnrollmentInvalid
 	}
 	enrollment := request.Enrollment
@@ -90,9 +95,9 @@ func (s *Store) EnrollWorkloadIdentity(ctx context.Context, request WorkloadEnro
 		if err := writeReceipt(ctx, tx, *receipt, request.RequestID, nil); err != nil {
 			return false, err
 		}
-		const query = `SELECT iori.record_workload_enrollment($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`
+		const query = `SELECT iori.record_workload_enrollment($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`
 		_, err = tx.Exec(ctx, query, address.AccountID, address.ProjectID, address.ApplicationID,
-			enrollment.ClusterID, enrollment.ServiceAccountID, enrollment.ClientID,
+			enrollment.ClusterID, enrollment.ServiceAccountID, enrollment.ServiceAccountOperationID, enrollment.ClientID,
 			enrollment.KanameOperationID, enrollment.Audience, enrollment.ExpiresAt.UTC(), enrollment.NativeSourceVersion.UTC(),
 			request.ExpectedClientID, receipt.ID)
 		return true, workloadEnrollmentWriteError(err)
@@ -129,7 +134,8 @@ func (s *Store) FindWorkloadEnrollmentReceipt(ctx context.Context, request Workl
 	return receipt, nil
 }
 
-const workloadEnrollmentReadQuery = `SELECT b.service_account_id, e.client_id, e.kaname_operation_id, e.audience, e.expires_at, e.native_source_version
+const workloadEnrollmentReadQuery = `SELECT b.service_account_id, b.service_account_operation_id, e.client_id, e.kaname_operation_id,
+		e.audience, e.expires_at, e.native_source_version, e.operation_id
 		FROM iori.workload_enrollments e
 		JOIN iori.workload_enrollment_subjects b USING (account_id, project_id, application_id)
 		JOIN iori.applications a USING (account_id, project_id, application_id)
@@ -142,19 +148,12 @@ func (s *Store) ReadWorkloadEnrollment(ctx context.Context, address Address, clu
 	if !validWorkloadEnrollmentAddress(address, clusterID) {
 		return nil, ErrWorkloadEnrollmentInvalid
 	}
-	return s.readWorkloadEnrollment(ctx, address, clusterID, workloadEnrollmentReadQuery+` ORDER BY e.generation DESC LIMIT 1`)
+	enrollment, _, err := s.readWorkloadEnrollment(ctx, address, clusterID, workloadEnrollmentReadQuery+` ORDER BY e.generation DESC LIMIT 1`)
+	return enrollment, err
 }
 
-// ReadOwnedWorkloadEnrollment returns the current selection for the given Iori
-// enrollment receipt and original human creator. The caller checks current IAM
-// authorization before reading it.
-func (s *Store) ReadOwnedWorkloadEnrollment(ctx context.Context, address Address, clusterID, operationID string, creator Creator) (*WorkloadEnrollment, error) {
-	if !validWorkloadEnrollmentAddress(address, clusterID) || !ids.IsValid(operationID, "ior") || !validWorkloadEnrollmentCreator(creator) {
-		return nil, nil
-	}
-	// Any newer generation supersedes this receipt, regardless of its version.
-	const query = workloadEnrollmentReadQuery + `
-		  AND e.operation_id = $5
+// Any newer generation supersedes the receipt, regardless of its eligibility.
+const ownedWorkloadEnrollmentReadQuery = workloadEnrollmentReadQuery + `
 		  AND NOT EXISTS (
 			SELECT 1 FROM iori.workload_enrollments AS newer
 			WHERE (newer.account_id, newer.project_id, newer.application_id, newer.cluster_id) =
@@ -165,21 +164,48 @@ func (s *Store) ReadOwnedWorkloadEnrollment(ctx context.Context, address Address
 			SELECT 1 FROM iori.operation_receipts AS r
 			WHERE (r.account_id, r.project_id, r.application_id, r.environment_id, r.operation_id) =
 				(e.account_id, e.project_id, e.application_id, e.environment_id, e.operation_id)
-			  AND (r.subject_id, r.subject_kind, r.client_id) = ($6, $7, $8)
+			  AND (r.subject_id, r.subject_kind, r.client_id) = ($5, $6, $7)
 			  AND (r.subject_id, r.subject_kind, r.client_id) = (a.creator_id, a.creator_kind, a.creator_client_id)
-			  AND r.rpc = $9 AND r.result = $10 AND r.audience = $11
+			  AND r.rpc = $8 AND r.result = $9 AND r.audience = $10
 		  )`
-	return s.readWorkloadEnrollment(ctx, address, clusterID, query, operationID,
-		creator.SubjectID, creator.SubjectKind, creator.ClientID, EnrollWorkloadIdentityRPC, ResultWorkloadEnrolled, PublicAudience)
+
+// ReadOwnedWorkloadEnrollment returns the current selection for the given Iori
+// enrollment receipt and original human creator. The caller checks current IAM
+// authorization before reading it.
+func (s *Store) ReadOwnedWorkloadEnrollment(ctx context.Context, address Address, clusterID, operationID string, creator Creator) (*WorkloadEnrollment, error) {
+	if !validWorkloadEnrollmentAddress(address, clusterID) || !ids.IsValid(operationID, "ior") || !validWorkloadEnrollmentCreator(creator) {
+		return nil, nil
+	}
+	const query = ownedWorkloadEnrollmentReadQuery + ` AND e.operation_id = $11`
+	enrollment, _, err := s.readWorkloadEnrollment(ctx, address, clusterID, query,
+		creator.SubjectID, creator.SubjectKind, creator.ClientID, EnrollWorkloadIdentityRPC, ResultWorkloadEnrolled, PublicAudience, operationID)
+	return enrollment, err
 }
 
-func (s *Store) readWorkloadEnrollment(ctx context.Context, address Address, clusterID, query string, args ...any) (*WorkloadEnrollment, error) {
+// ReadCurrentOwnedWorkloadEnrollment returns the unexpired current selection
+// and its Iori receipt ID for the original human creator. The caller checks
+// current IAM authorization before reading it.
+func (s *Store) ReadCurrentOwnedWorkloadEnrollment(ctx context.Context, address Address, clusterID string, creator Creator) (*WorkloadEnrollment, string, error) {
+	if !validWorkloadEnrollmentAddress(address, clusterID) || !validWorkloadEnrollmentCreator(creator) {
+		return nil, "", nil
+	}
+	const query = ownedWorkloadEnrollmentReadQuery + ` AND e.expires_at > pg_catalog.clock_timestamp()`
+	enrollment, operationID, err := s.readWorkloadEnrollment(ctx, address, clusterID, query,
+		creator.SubjectID, creator.SubjectKind, creator.ClientID, EnrollWorkloadIdentityRPC, ResultWorkloadEnrolled, PublicAudience)
+	if enrollment != nil && !time.Now().Before(enrollment.ExpiresAt) {
+		return nil, "", nil
+	}
+	return enrollment, operationID, err
+}
+
+func (s *Store) readWorkloadEnrollment(ctx context.Context, address Address, clusterID, query string, args ...any) (*WorkloadEnrollment, string, error) {
 	enrollment := &WorkloadEnrollment{Address: address, ClusterID: clusterID}
+	var operationID string
 	params := append([]any{address.AccountID, address.ProjectID, address.ApplicationID, clusterID}, args...)
 	err := s.protected(ctx, address, pgx.RepeatableRead, pgx.ReadOnly, func(tx pgx.Tx) (bool, error) {
 		err := tx.QueryRow(ctx, query, params...).Scan(
-			&enrollment.ServiceAccountID, &enrollment.ClientID, &enrollment.KanameOperationID, &enrollment.Audience,
-			&enrollment.ExpiresAt, &enrollment.NativeSourceVersion)
+			&enrollment.ServiceAccountID, &enrollment.ServiceAccountOperationID, &enrollment.ClientID, &enrollment.KanameOperationID,
+			&enrollment.Audience, &enrollment.ExpiresAt, &enrollment.NativeSourceVersion, &operationID)
 		if errors.Is(err, pgx.ErrNoRows) {
 			enrollment = nil
 			return true, nil
@@ -187,14 +213,17 @@ func (s *Store) readWorkloadEnrollment(ctx context.Context, address Address, clu
 		if err != nil {
 			return false, fmt.Errorf("read workload enrollment: %w", err)
 		}
+		if !ids.IsValid(operationID, "ior") || !enrollment.validKanameOperationIDs() {
+			return false, errors.New("invalid workload enrollment operation IDs")
+		}
 		enrollment.ExpiresAt = enrollment.ExpiresAt.UTC()
 		enrollment.NativeSourceVersion = enrollment.NativeSourceVersion.UTC()
 		return true, nil
 	})
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	return enrollment, nil
+	return enrollment, operationID, nil
 }
 
 func validWorkloadEnrollmentAddress(a Address, clusterID string) bool {
@@ -207,10 +236,15 @@ func validWorkloadEnrollmentCreator(creator Creator) bool {
 	return present && jwsv1.ValidID(user) && creator.SubjectKind == "user" && jwsv1.ValidID(creator.ClientID)
 }
 
+func (e WorkloadEnrollment) validKanameOperationIDs() bool {
+	return ids.IsValid(e.ServiceAccountOperationID, "iop") && ids.IsValid(e.KanameOperationID, "iop") &&
+		e.ServiceAccountOperationID != e.KanameOperationID
+}
+
 func (r WorkloadEnrollmentRequest) valid() bool {
 	e := r.Enrollment
 	return validWorkloadEnrollmentAddress(e.Address, e.ClusterID) &&
-		ids.IsValid(e.ServiceAccountID, "sva") && ids.IsValid(e.ClientID, "soc") && ids.IsValid(e.KanameOperationID, "iop") &&
+		ids.IsValid(e.ServiceAccountID, "sva") && ids.IsValid(e.ClientID, "soc") && e.validKanameOperationIDs() &&
 		r.ExpectedClientID != e.ClientID && (r.ExpectedClientID == "" || ids.IsValid(r.ExpectedClientID, "soc")) &&
 		len(e.Audience) <= 512 && workloaddelivery.ValidSubjectTokenAudience(e.Audience) &&
 		registrationversion.Valid(e.NativeSourceVersion) && registrationversion.Valid(e.ExpiresAt) &&
@@ -232,9 +266,9 @@ func (r WorkloadEnrollmentRequest) checkRegistration(registration Registration) 
 
 func (r WorkloadEnrollmentRequest) digest() [32]byte {
 	e := r.Enrollment
-	return sha256.Sum256([]byte(strings.Join([]string{"iori/workload-enrollment/v1",
+	return sha256.Sum256([]byte(strings.Join([]string{"iori/workload-enrollment/v2",
 		e.Address.AccountID, e.Address.ProjectID, e.Address.ApplicationID, e.ClusterID,
-		e.ServiceAccountID, e.ClientID, e.KanameOperationID, e.Audience,
+		e.ServiceAccountID, e.ServiceAccountOperationID, e.ClientID, e.KanameOperationID, e.Audience,
 		registrationversion.Format(e.ExpiresAt), registrationversion.Format(e.NativeSourceVersion), r.ExpectedClientID,
 	}, "\x00")))
 }
@@ -262,12 +296,13 @@ func workloadEnrollmentWriteError(err error) error {
 	var pgErr *pgconn.PgError
 	if errors.As(err, &pgErr) {
 		switch pgErr.ConstraintName {
-		case "workload_enrollment_expiry":
+		case "workload_enrollment_expiry", "workload_enrollment_distinct_operations":
 			return ErrWorkloadEnrollmentInvalid
 		case "workload_enrollment_registration":
 			return ErrProofConflict
 		case "workload_enrollment_cas", "workload_enrollment_service_account_unique",
-			"workload_enrollment_subject_match", "workload_enrollment_client_unique", "workload_enrollment_issue_unique":
+			"workload_enrollment_subject_match", "workload_enrollment_service_account_operation_unique",
+			"workload_enrollment_client_unique", "workload_enrollment_issue_unique":
 			return ErrWorkloadEnrollmentConflict
 		}
 	}

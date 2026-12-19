@@ -100,6 +100,10 @@ func TestWorkloadEnrollmentStore(t *testing.T) {
 		first.OperationID, first.Creator); !errors.Is(err, ErrWALUnavailable) || selected != nil {
 		t.Fatalf("exposed an owned selection before WAL confirmation: %+v, %v", selected, err)
 	}
+	if selected, operationID, err := failing.ReadCurrentOwnedWorkloadEnrollment(ctx, first.Enrollment.Address,
+		first.Enrollment.ClusterID, first.Creator); !errors.Is(err, ErrWALUnavailable) || selected != nil || operationID != "" {
+		t.Fatalf("exposed a current owned selection before WAL confirmation: %+v, %q, %v", selected, operationID, err)
+	}
 	if selected, err := repo.ReadOwnedWorkloadEnrollment(ctx, first.Enrollment.Address, first.Enrollment.ClusterID,
 		first.OperationID, first.Creator); err != nil || selected == nil || *selected != first.Enrollment {
 		t.Fatalf("did not return the original owned selection: %+v, %v", selected, err)
@@ -110,6 +114,19 @@ func TestWorkloadEnrollmentStore(t *testing.T) {
 	if _, err := repo.FindWorkloadEnrollmentReceipt(ctx, altered); !errors.Is(err, ErrIdempotencyConflict) {
 		t.Fatalf("accepted changed audience on replay: %v", err)
 	}
+	altered = retry
+	altered.Enrollment.ServiceAccountOperationID = ids.NewID("iop")
+	if receipt, err := repo.FindWorkloadEnrollmentReceipt(ctx, altered); !errors.Is(err, ErrIdempotencyConflict) || receipt != nil {
+		t.Fatalf("accepted changed service account operation on replay: %+v, %v", receipt, err)
+	}
+	if receipt, err := repo.EnrollWorkloadIdentity(ctx, altered); !errors.Is(err, ErrIdempotencyConflict) || receipt != nil {
+		t.Fatalf("accepted changed service account operation in a replayed enrollment: %+v, %v", receipt, err)
+	}
+	altered = nextWorkloadEnrollment(first)
+	altered.Enrollment.ServiceAccountOperationID = ids.NewID("iop")
+	if receipt, err := repo.EnrollWorkloadIdentity(ctx, altered); !errors.Is(err, ErrWorkloadEnrollmentConflict) || receipt != nil {
+		t.Fatalf("allowed changing the creation operation for the same service account: %+v, %v", receipt, err)
+	}
 	otherCL := nextWorkloadEnrollment(first)
 	otherCL.Enrollment.ClusterID = "workload-cluster02"
 	otherCL.ExpectedClientID = ""
@@ -118,16 +135,16 @@ func TestWorkloadEnrollmentStore(t *testing.T) {
 	}
 	otherApp, confirmOtherApp := reserveWorkloadEnrollmentApplication(t, repo)
 	confirmOtherApp()
-	for _, candidate := range []WorkloadEnrollment{
-		{ServiceAccountID: first.Enrollment.ServiceAccountID, ClientID: otherApp.Enrollment.ClientID, KanameOperationID: otherApp.Enrollment.KanameOperationID},
-		{ServiceAccountID: otherApp.Enrollment.ServiceAccountID, ClientID: first.Enrollment.ClientID, KanameOperationID: otherApp.Enrollment.KanameOperationID},
-		{ServiceAccountID: otherApp.Enrollment.ServiceAccountID, ClientID: otherApp.Enrollment.ClientID, KanameOperationID: first.Enrollment.KanameOperationID},
+	for name, reuseField := range map[string]func(*WorkloadEnrollment){
+		"service account":    func(e *WorkloadEnrollment) { e.ServiceAccountID = first.Enrollment.ServiceAccountID },
+		"creation operation": func(e *WorkloadEnrollment) { e.ServiceAccountOperationID = first.Enrollment.ServiceAccountOperationID },
+		"client":             func(e *WorkloadEnrollment) { e.ClientID = first.Enrollment.ClientID },
+		"issuance operation": func(e *WorkloadEnrollment) { e.KanameOperationID = first.Enrollment.KanameOperationID },
 	} {
 		reuse := otherApp
-		reuse.Enrollment.ServiceAccountID, reuse.Enrollment.ClientID, reuse.Enrollment.KanameOperationID =
-			candidate.ServiceAccountID, candidate.ClientID, candidate.KanameOperationID
+		reuseField(&reuse.Enrollment)
 		if _, err := repo.EnrollWorkloadIdentity(ctx, reuse); !errors.Is(err, ErrWorkloadEnrollmentConflict) {
-			t.Fatalf("reused one application's identity in another tenant: %v", err)
+			t.Fatalf("reused another tenant's %s: %v", name, err)
 		}
 	}
 	if _, err := repo.EnrollWorkloadIdentity(ctx, otherApp); err != nil {
@@ -226,6 +243,13 @@ func testOwnedWorkloadEnrollment(t *testing.T, repo *Store, admin *pgxpool.Pool,
 		selected == nil || *selected != latest.Enrollment {
 		t.Fatalf("read wrong current owned enrollment: %+v, %v", selected, err)
 	}
+	for _, request := range []WorkloadEnrollmentRequest{latest, otherCluster, otherApp} {
+		selected, operationID, err := repo.ReadCurrentOwnedWorkloadEnrollment(ctx, request.Enrollment.Address,
+			request.Enrollment.ClusterID, request.Creator)
+		if err != nil || selected == nil || *selected != request.Enrollment || operationID != request.OperationID {
+			t.Fatalf("read wrong owned enrollment without receipt ID: %+v, %q, %v", selected, operationID, err)
+		}
+	}
 
 	wrongAccount, wrongProject, wrongApplication := address, address, address
 	wrongAccount.AccountID = otherApp.Enrollment.Address.AccountID
@@ -241,6 +265,7 @@ func testOwnedWorkloadEnrollment(t *testing.T, repo *Store, admin *pgxpool.Pool,
 		clusterID, operationID string
 		creator                Creator
 	}{
+		{"empty operation ID", address, clusterID, "", latest.Creator},
 		{"superseded receipt", address, clusterID, first.OperationID, latest.Creator},
 		{"missing receipt", address, clusterID, rejected.OperationID, latest.Creator},
 		{"Kaname operation", address, clusterID, latest.Enrollment.KanameOperationID, latest.Creator},
@@ -259,6 +284,25 @@ func testOwnedWorkloadEnrollment(t *testing.T, repo *Store, admin *pgxpool.Pool,
 				tc.creator); err != nil || selected != nil {
 				t.Fatalf("unexpected owned enrollment: %+v, %v", selected, err)
 			}
+		})
+	}
+	for _, tc := range []struct {
+		name      string
+		address   Address
+		clusterID string
+		creator   Creator
+	}{
+		{"foreign tenant", otherApp.Enrollment.Address, clusterID, latest.Creator},
+		{"account", wrongAccount, clusterID, latest.Creator},
+		{"project", wrongProject, clusterID, latest.Creator},
+		{"application", wrongApplication, clusterID, latest.Creator},
+		{"absent cluster", address, "unregistered-cluster", latest.Creator},
+		{"subject", address, clusterID, wrongUser},
+		{"kind", address, clusterID, wrongKind},
+		{"client", address, clusterID, wrongClient},
+	} {
+		t.Run("current/"+tc.name, func(t *testing.T) {
+			assertNoCurrentOwnedWorkloadEnrollment(t, repo, tc.address, tc.clusterID, tc.creator)
 		})
 	}
 
@@ -281,7 +325,45 @@ func testOwnedWorkloadEnrollment(t *testing.T, repo *Store, admin *pgxpool.Pool,
 				t.Fatalf("returned a selection after its current generation diverged from registration: %+v, %v", selected, err)
 			}
 		}
+		assertNoCurrentOwnedWorkloadEnrollment(t, repo, address, clusterID, latest.Creator)
 	})
+	t.Run("expired_generation", func(t *testing.T) {
+		const query = `UPDATE iori.workload_enrollments SET expires_at=$1 WHERE operation_id=$2`
+		updateFixtureValue(t, admin, query, time.Now().UTC().Add(-time.Minute), latest.Enrollment.ExpiresAt, latest.OperationID)
+		assertNoCurrentOwnedWorkloadEnrollment(t, repo, address, clusterID, latest.Creator)
+		if selected, err := repo.ReadWorkloadEnrollment(t.Context(), address, clusterID); err != nil || selected == nil ||
+			selected.ClientID != latest.Enrollment.ClientID || time.Now().Before(selected.ExpiresAt) {
+			t.Fatalf("expired generation lost its CAS base: %+v, %v", selected, err)
+		}
+	})
+	t.Run("receipt_client_no_fallback", func(t *testing.T) {
+		const query = `UPDATE iori.operation_receipts SET client_id=$1 WHERE operation_id=$2`
+		updateFixtureValue(t, admin, query, wrongClient.ClientID, latest.Creator.ClientID, latest.OperationID)
+		assertNoCurrentOwnedWorkloadEnrollment(t, repo, address, clusterID, latest.Creator)
+		assertNoCurrentOwnedWorkloadEnrollment(t, repo, address, clusterID, wrongClient)
+	})
+}
+
+func assertNoCurrentOwnedWorkloadEnrollment(t *testing.T, repo *Store, address Address, clusterID string, creator Creator) {
+	t.Helper()
+	if selected, operationID, err := repo.ReadCurrentOwnedWorkloadEnrollment(t.Context(), address, clusterID, creator); err != nil ||
+		selected != nil || operationID != "" {
+		t.Fatalf("unexpected current owned enrollment: %+v, %q, %v", selected, operationID, err)
+	}
+}
+
+func updateFixtureValue(t *testing.T, admin *pgxpool.Pool, query string, newValue, oldValue any, operationID string) {
+	t.Helper()
+	update := func(value any) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if updated, err := admin.Exec(ctx, query, value, operationID); err != nil || updated.RowsAffected() != 1 {
+			t.Fatalf("update fixture for operation %s: %v", operationID, err)
+		}
+	}
+	update(newValue)
+	t.Cleanup(func() { update(oldValue) })
 }
 
 func testInstallationWorkloadEnrollmentHistory(t *testing.T, repo, failing *Store, admin, runtime *pgxpool.Pool,
@@ -591,7 +673,8 @@ func reserveWorkloadEnrollmentApplication(t *testing.T, repo *Store) (WorkloadEn
 		Enrollment: WorkloadEnrollment{
 			Address: address, ClusterID: "workload-cluster01",
 			ServiceAccountID: ids.NewID("sva"), ClientID: ids.NewID("soc"), KanameOperationID: ids.NewID("iop"),
-			Audience: "https://vault.example.test/workload", NativeSourceVersion: version, ExpiresAt: version.Add(time.Hour),
+			ServiceAccountOperationID: ids.NewID("iop"),
+			Audience:                  "https://vault.example.test/workload", NativeSourceVersion: version, ExpiresAt: version.Add(time.Hour),
 		},
 		Creator: creator, OwnerAccountID: address.AccountID,
 		OperationID: ids.NewID("ior"), Key: ids.NewID("ior"), RequestID: "enroll",

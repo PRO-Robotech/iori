@@ -43,14 +43,17 @@ ALTER TABLE iori.operation_receipts
     );
 
 -- Each Kaname service account belongs to one Application for the lifetime of
--- that account. Multiple cluster placements retain the same Application owner.
+-- that account. Multiple cluster placements retain the same Application owner
+-- and the operation that created its service account.
 CREATE TABLE iori.workload_enrollment_subjects (
     account_id text NOT NULL,
     project_id text NOT NULL,
     application_id text NOT NULL,
     service_account_id text NOT NULL CHECK (service_account_id ~ '^sva[0-9a-hjkmnp-tv-z]{17}$'),
+    service_account_operation_id text NOT NULL CHECK (service_account_operation_id ~ '^iop[0-9a-hjkmnp-tv-z]{17}$'),
     PRIMARY KEY (account_id, project_id, application_id),
     CONSTRAINT workload_enrollment_service_account_unique UNIQUE (service_account_id),
+    CONSTRAINT workload_enrollment_service_account_operation_unique UNIQUE (service_account_operation_id),
     FOREIGN KEY (account_id, project_id, application_id)
         REFERENCES iori.applications (account_id, project_id, application_id) ON DELETE RESTRICT
 );
@@ -66,7 +69,7 @@ CREATE TABLE iori.workload_enrollments (
     audience text NOT NULL CHECK (octet_length(audience) BETWEEN 1 AND 512 AND audience !~ '[[:space:][:cntrl:]]'),
     expires_at timestamptz NOT NULL CHECK (isfinite(expires_at)),
     native_source_version timestamptz NOT NULL CHECK (isfinite(native_source_version)),
-    operation_id text NOT NULL UNIQUE,
+    operation_id text NOT NULL UNIQUE CHECK (operation_id ~ '^ior[0-9a-hjkmnp-tv-z]{17}$'),
     environment_id text GENERATED ALWAYS AS (''::text) STORED,
     PRIMARY KEY (account_id, project_id, application_id, cluster_id, generation),
     CONSTRAINT workload_enrollment_client_unique UNIQUE (client_id),
@@ -96,7 +99,7 @@ GRANT SELECT ON iori.workload_enrollment_subjects, iori.workload_enrollments TO 
 -- +goose StatementBegin
 CREATE FUNCTION iori.record_workload_enrollment(
     wanted_account text, wanted_project text, wanted_application text, wanted_cluster text,
-    wanted_service_account text, wanted_client text, wanted_kaname_operation text, wanted_audience text,
+    wanted_service_account text, wanted_service_account_operation text, wanted_client text, wanted_kaname_operation text, wanted_audience text,
     wanted_expiry timestamptz, wanted_native_source_version timestamptz, expected_client text, wanted_operation text
 )
 RETURNS void LANGUAGE plpgsql VOLATILE STRICT SECURITY DEFINER SET search_path = pg_catalog
@@ -136,6 +139,10 @@ BEGIN
     IF NOT isfinite(wanted_expiry) OR wanted_expiry <= clock_timestamp() THEN
         RAISE check_violation USING CONSTRAINT = 'workload_enrollment_expiry', MESSAGE = 'workload enrollment has expired';
     END IF;
+    IF wanted_service_account_operation = wanted_kaname_operation THEN
+        RAISE check_violation USING CONSTRAINT = 'workload_enrollment_distinct_operations',
+            MESSAGE = 'service account creation and key issuance require distinct Kaname operations';
+    END IF;
 
     SELECT e.client_id, e.generation INTO previous_client, previous_generation
     FROM iori.workload_enrollments AS e
@@ -146,12 +153,12 @@ BEGIN
         RAISE check_violation USING CONSTRAINT = 'workload_enrollment_cas', MESSAGE = 'workload enrollment CAS failed';
     END IF;
 
-    INSERT INTO iori.workload_enrollment_subjects (account_id, project_id, application_id, service_account_id)
-    VALUES (wanted_account, wanted_project, wanted_application, wanted_service_account)
+    INSERT INTO iori.workload_enrollment_subjects (account_id, project_id, application_id, service_account_id, service_account_operation_id)
+    VALUES (wanted_account, wanted_project, wanted_application, wanted_service_account, wanted_service_account_operation)
     ON CONFLICT (account_id, project_id, application_id) DO NOTHING;
     IF NOT EXISTS (SELECT 1 FROM iori.workload_enrollment_subjects AS b
-        WHERE (b.account_id, b.project_id, b.application_id, b.service_account_id) =
-            (wanted_account, wanted_project, wanted_application, wanted_service_account)) THEN
+        WHERE (b.account_id, b.project_id, b.application_id, b.service_account_id, b.service_account_operation_id) =
+            (wanted_account, wanted_project, wanted_application, wanted_service_account, wanted_service_account_operation)) THEN
         RAISE check_violation USING CONSTRAINT = 'workload_enrollment_subject_match',
             MESSAGE = 'workload enrollment conflicts with the Application service account';
     END IF;
@@ -166,9 +173,9 @@ BEGIN
 END;
 $function$;
 -- +goose StatementEnd
-REVOKE ALL ON FUNCTION iori.record_workload_enrollment(text, text, text, text, text, text, text, text, timestamptz, timestamptz, text, text)
+REVOKE ALL ON FUNCTION iori.record_workload_enrollment(text, text, text, text, text, text, text, text, text, timestamptz, timestamptz, text, text)
     FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION iori.record_workload_enrollment(text, text, text, text, text, text, text, text, timestamptz, timestamptz, text, text)
+GRANT EXECUTE ON FUNCTION iori.record_workload_enrollment(text, text, text, text, text, text, text, text, text, timestamptz, timestamptz, text, text)
     TO iori_runtime;
 
 -- The receipt and the binding must commit together. The binding's foreign key
@@ -205,7 +212,7 @@ SET LOCAL ROLE iori_owner;
 LOCK TABLE iori.operation_receipts IN ACCESS EXCLUSIVE MODE NOWAIT;
 DROP TRIGGER require_workload_enrollment ON iori.operation_receipts;
 DROP FUNCTION iori.require_workload_enrollment();
-DROP FUNCTION iori.record_workload_enrollment(text, text, text, text, text, text, text, text, timestamptz, timestamptz, text, text);
+DROP FUNCTION iori.record_workload_enrollment(text, text, text, text, text, text, text, text, text, timestamptz, timestamptz, text, text);
 DROP TABLE iori.workload_enrollments;
 DROP TABLE iori.workload_enrollment_subjects;
 
