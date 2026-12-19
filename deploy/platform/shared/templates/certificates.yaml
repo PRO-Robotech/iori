@@ -5,15 +5,18 @@
   {{- fail "bao-certificates requires an inventoried downstream namespace" -}}
 {{- end -}}
 {{- $selection := .Values.certificateProfile -}}
-{{- if not (and (kindIs "string" $selection) (has $selection (list "full" "iori-base"))) -}}
-  {{- fail "bao-certificates.certificateProfile must be full or iori-base" -}}
+{{- if not (and (kindIs "string" $selection) (has $selection (list "full" "iori-base" "iori-database"))) -}}
+  {{- fail "bao-certificates.certificateProfile must be full or iori-base or iori-database" -}}
 {{- end -}}
 {{- $base := eq $selection "iori-base" -}}
-{{- if and $base (ne $namespace "prt-iori") -}}
-  {{- fail "bao-certificates.certificateProfile=iori-base requires prt-iori" -}}
+{{- $database := eq $selection "iori-database" -}}
+{{- if and (or $base $database) (ne $namespace "prt-iori") -}}
+  {{- fail (printf "bao-certificates.certificateProfile=%s requires prt-iori" $selection) -}}
 {{- end -}}
 {{- $roles := keys $profile.certificates | sortAlpha -}}
-{{- if $base -}}
+{{- if $database -}}
+  {{- $roles = include "iori.certificates.ioriDatabaseRoles" (dict "root" . "certificates" $profile.certificates) | mustFromJson -}}
+{{- else if $base -}}
   {{- $roles = include "iori.certificates.ioriBaseRoles" (dict "root" . "certificates" $profile.certificates) | mustFromJson -}}
 {{- end -}}
 {{- $image := .Values.adapterImage -}}
@@ -223,7 +226,7 @@ spec:
           args:
             - verify-bao-certificates
             - {{ $namespace | quote }}
-            {{- if $base }}
+            {{- if or $base $database }}
             - {{ $selection | quote }}
             - {{ join "\n" $roles | sha256sum | quote }}
             {{- end }}

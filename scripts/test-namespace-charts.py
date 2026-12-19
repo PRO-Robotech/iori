@@ -158,6 +158,14 @@ class NamespaceChartTests(unittest.TestCase):
         cls.inventory = {**cls.full_inventory, "prt-iori": {
             **profile, "certificates": {role: profile["certificates"][role] for role in iori_roles},
         }}
+        database_roles = [*iori_roles, "d5-lease-client", "d5-lease-server", "d5-signer-wal",
+                          "iori-controller-database-provider-server", "iori-postgres-db-order-lease",
+                          "iori-proxy-to-database-binding-lease-client", "iori-proxy-to-database-data-lease-client",
+                          "iori-proxy-to-database-metadata-client", "iori-proxy-to-database-target-client",
+                          "iori-proxy-to-kaname-registration-client"]
+        cls.database_inventory = {**cls.full_inventory, "prt-iori": {
+            **profile, "certificates": {role: profile["certificates"][role] for role in database_roles},
+        }}
 
     def setUp(self):
         self.server.requests = []
@@ -272,8 +280,8 @@ class NamespaceChartTests(unittest.TestCase):
                    *(f"iori-api-oauth-{purpose}" for purpose in ("primary", "registration", "vault"))}
         self.assertFalse({name for kind, name in resources if kind == "Job"} & removed)
         if domain not in ("cert-manager", "trust-manager"):
-            full = domain == "iori" and (values or {}).get("certificateProfile") == "full"
-            inventory = self.full_inventory if full else self.inventory
+            profile = (values or {}).get("certificateProfile") if domain in {"iori", "openbao"} else None
+            inventory = {"full": self.full_inventory, "iori-database": self.database_inventory}.get(profile, self.inventory)
             self.assert_trust_target_writer(resources, item.namespace, inventory)
             if domain in CERTIFICATE_VERIFY_RELEASES:
                 self.assert_verifier_ca_projections(resources[verify], item.namespace, inventory)
@@ -607,9 +615,21 @@ class NamespaceChartTests(unittest.TestCase):
         values["proxy"] = {"databaseWorkload": {"enabled": True, "componentId": "app"}}
         self.render("iori", values=values, error="requires openBaoBindingLease.enabled in the same Kind installation")
         values["openBaoBindingLease"] = {"enabled": True}
+        self.render("iori", values=values, error="openBaoBindingLease requires certificateProfile=iori-database")
+        values["certificateProfile"] = "iori-database"
+        self.render("iori", values=values, error="unexpected public CA keys")
+        public = install_pki(self.server.documents, self.database_inventory)
+        self.assertEqual(set(public["data"]) - set(self.pki["data"]), {"d5-lease-client.ca.crt"})
+        public["metadata"]["annotations"]["iori.pro-robotech.io/certificate-profile"] = "iori-database"
         baseline = self.render("iori", values={key: value for key, value in values.items() if key != "proxy"})
         docs = self.render("iori", values=values)
 
+        database_certificates = self.database_inventory["prt-iori"]["certificates"]
+        self.assert_issued_certificates(docs, database_certificates)
+        self.assertEqual(len(database_certificates), 46)
+        verify, = docs["Job", "bao-certificates-verify"]["spec"]["template"]["spec"]["containers"]
+        self.assertEqual(verify["args"], ["verify-bao-certificates", "prt-iori", "iori-database",
+                                          sha256("\n".join(sorted(database_certificates)).encode()).hexdigest()])
         # The opt-in adds a port to the installed private Service and does
         # not introduce Kubernetes permissions or provision more workloads.
         stable_kinds = {"Service", "Deployment", "Job", "Secret", "Role", "RoleBinding", "ClusterRole", "ClusterRoleBinding"}
@@ -683,6 +703,25 @@ class NamespaceChartTests(unittest.TestCase):
             "tls-iori-proxy-server", "tls-iori-proxy-internal-client", "tls-iori-proxy-to-kaname-client",
         })
         self.assertNotIn("tls-iori-database-lease-server", identities)
+        self.assertNotIn("tls-iori-controller-database-provider-server", identities)
+        self.assertNotIn("iori-database-workload-public", json.dumps(volumes[mode]))
+        self.assertEqual(config["servingPinsDirectory"], mounts[mode])
+        self.assertNotIn("providerCertificateFile", config)
+        self.assertNotIn("servingCertificateFile", config["data"]["lease"])
+        pin_maps = {"iori-certificates-public": ["iori-api-to-proxy-client", "iori-controller-to-proxy-client"],
+                    "iori-d5-certificates-public": ["iori-proxy-to-database-metadata-client",
+                                                    "iori-controller-database-provider-server", "d5-lease-server"]}
+        for name, roles in pin_maps.items():
+            self.assertIn(("ConfigMap", name), docs)
+            projection, = [s["configMap"] for s in sources if s.get("configMap", {}).get("name") == name]
+            self.assertEqual(projection["items"], [{"key": f"{role}.spki.sha256", "path": f"{role}.spki.sha256"}
+                                                   for role in roles])
+        callers = ["iori-api-to-proxy-client", "iori-controller-to-proxy-client", "iori-proxy-to-database-metadata-client"]
+        self.assertEqual(config["metadataPeers"], [
+            {"role": role, "uri": database_certificates[identity]["uris"][0],
+             "spkiSha256File": f"{mounts[mode]}/{identity}.spki.sha256"}
+            for role, identity in zip(("declaration", "workload-provisioner", "workload-verifier"), callers)
+        ])
         for role in ("binding", "data"):
             certificate = f"tls-iori-proxy-to-database-{role}-lease-client"
             self.assertEqual(identities[certificate], [
@@ -1247,7 +1286,7 @@ class NamespaceChartTests(unittest.TestCase):
     def test_iori_full_certificate_profile(self):
         full_pki = install_pki(self.server.documents, self.full_inventory)
         self.assertEqual(len(full_pki["data"]), 33)
-        # The unified Kind application requires iori-base. Exercise full certificate issuance independently.
+        # The unified profiles exclude unused roles. Exercise full issuance independently.
         docs = self.render("iori", values={
             "certificateProfile": "full",
             "kindApplication": {"enabled": False, "unifiedInstallation": False},

@@ -277,7 +277,13 @@
 {{- $overlay := include "iori.kindInstallResolve" (dict "node" $values "bindings" $bindings "configs" $configs) | mustFromJson -}}
 {{- $result := mergeOverwrite (deepCopy .Values) $overlay -}}
 {{- if include "iori.kindUnifiedWALInstallation" . -}}
-  {{- if or (ne .Values.adapterImage .Values.kindApplication.images.adapter) (ne .Values.certificateProfile "iori-base") -}}
+  {{- if and ($result.openBaoBindingLease | default dict).enabled (ne .Values.certificateProfile "iori-database") -}}
+    {{- fail "openBaoBindingLease requires certificateProfile=iori-database in the unified installation" -}}
+  {{- end -}}
+  {{- if and (eq .Values.certificateProfile "iori-database") (not ($result.openBaoBindingLease | default dict).enabled) -}}
+    {{- fail "certificateProfile=iori-database requires openBaoBindingLease.enabled" -}}
+  {{- end -}}
+  {{- if or (ne .Values.adapterImage .Values.kindApplication.images.adapter) (not (has .Values.certificateProfile (list "iori-base" "iori-database"))) -}}
     {{- fail "Iori requires the same pinned adapter for its platform Jobs and the application" -}}
   {{- end -}}
   {{- $_ := set $result.kindApplication "deliveryProfile" (get $bindings "workload.profileDigest") -}}
