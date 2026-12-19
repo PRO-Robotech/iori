@@ -22,12 +22,13 @@ import (
 // then binds the Kubernetes webhook, CNPG and OpenBao ports to that same
 // journal. The caller owns TLS listeners and the controller target connection.
 type NativeOwnerConfig struct {
-	Database     *pgxpool.Config
-	Registry     dborderowner.Config
-	WAL          store.WALAuthority
-	Proof        NativeProofAuthorities
-	MaxPermit    time.Duration
-	ControllerID string
+	Database      *pgxpool.Config
+	Registry      dborderowner.Config
+	WAL           store.WALAuthority
+	Proof         NativeProofAuthorities
+	EffectSigning *NativeEffectSigningConfig
+	MaxPermit     time.Duration
+	ControllerID  string
 	// ControllerHomeAccountID and InstallationWorkload enable discovery from
 	// the enrolled installation controller. Registry.Scope remains the tenant.
 	ControllerHomeAccountID string
@@ -96,6 +97,11 @@ func OpenNativeOwner(ctx context.Context, config NativeOwnerConfig) (*NativeOwne
 	if err != nil {
 		return nil, err
 	}
+	signing, err := configureNativeEffectSigning(ctx, &config, cnpg.proofSettings())
+	if err != nil {
+		return nil, err
+	}
+	cnpg.CNPG, cnpg.Proof = config.CNPG, config.Proof
 	if config.SignPublication == nil {
 		return nil, dborderowner.ErrInvalid
 	}
@@ -117,7 +123,7 @@ func OpenNativeOwner(ctx context.Context, config NativeOwnerConfig) (*NativeOwne
 	if err != nil {
 		return nil, err
 	}
-	runtime, err := openNativeOwner(config, ports, plan)
+	runtime, err := openNativeOwner(config, ports, plan, signing)
 	if err != nil {
 		ports.registry.Close()
 		return nil, err
@@ -134,15 +140,20 @@ func (config NativeOwnerConfig) coordinatorConfig() Config {
 	}
 }
 
-func openNativeOwner(config NativeOwnerConfig, ports *nativeCNPGPorts, plan *NativePlan) (*NativeOwner, error) {
+func openNativeOwner(config NativeOwnerConfig, ports *nativeCNPGPorts, plan *NativePlan, signing *nativeEffectSigning) (*NativeOwner, error) {
 	registry, fence := ports.registry, ports.fence
+	var checks *nativeEffectChecks
+	if signing != nil {
+		checks = &signing.checks
+		checks.bindCNPG(ports, plan)
+	}
 	baoConfig := config.OpenBao
 	readMaterial, err := plan.MaterialReader(NativePlanJournal{ReadOrder: registry.Find, ReadFrozenPlan: fence.FindFrozenPlan})
 	if err != nil {
 		return nil, err
 	}
 	baoConfig.Material.ReadOrder = readMaterial
-	bao, err := openNativeOpenBao(baoConfig, config.Registry, registry, fence, plan)
+	bao, err := openNativeOpenBao(baoConfig, config.Registry, registry, fence, plan, checks)
 	if err != nil {
 		return nil, err
 	}
@@ -164,7 +175,7 @@ func openNativeOwner(config NativeOwnerConfig, ports *nativeCNPGPorts, plan *Nat
 
 func openNativeCNPG(cfg NativeCNPGAuthorities, fence *dborderowner.EffectFence, plan *NativePlan,
 	resolveTarget dbordereffect.ResolveCreatePlan,
-) (*dbordereffect.CNPGReconciler, http.Handler, error) {
+) (*dbordereffect.CNPGReconciler, *dbordereffect.CNPGCreateObserver, http.Handler, error) {
 	admission := cfg.Admission
 	admission.VerifyNamespace, admission.ResolvePlan = cfg.Writer.VerifyNamespace, resolveTarget
 	admission.Consume = func(ctx context.Context, claim dbordereffect.CreateClaim, signed dbordereffect.SignedCreatePermit) (dborderowner.EffectDispatch, error) {
@@ -172,7 +183,7 @@ func openNativeCNPG(cfg NativeCNPGAuthorities, fence *dborderowner.EffectFence, 
 	}
 	handler, err := dbordereffect.New(admission)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	writerCfg, observerCfg := cfg.Writer, cfg.Observer
 	writerCfg.ConfirmGuard = cfg.Guard.Confirm
@@ -181,19 +192,19 @@ func openNativeCNPG(cfg NativeCNPGAuthorities, fence *dborderowner.EffectFence, 
 	writerCfg.ResolvePlan, observerCfg.ResolvePlan = resolveTarget, resolveTarget
 	writer, err := dbordereffect.NewCNPGCreateClient(writerCfg)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	observer, err := dbordereffect.NewCNPGCreateObserver(observerCfg)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	reconciler, err := dbordereffect.NewCNPGReconciler(dbordereffect.CNPGReconcilerConfig{Writer: writer, Observer: observer, Journal: fence,
 		ResolveObjects: plan.ResolveObjects, SignOutcome: cfg.SignOutcome, SignResources: cfg.SignResources})
-	return reconciler, handler, err
+	return reconciler, observer, handler, err
 }
 
 func openNativeOpenBao(cfg NativeOpenBaoAuthorities, owner dborderowner.Config, registry *dborderowner.Store,
-	fence *dborderowner.EffectFence, plan *NativePlan,
+	fence *dborderowner.EffectFence, plan *NativePlan, checks *nativeEffectChecks,
 ) (*dbordereffect.OpenBaoBindingReconciler, error) {
 	brokerCfg, audit := cfg.Broker, cfg.NativeIssuer.Audit
 	cfg.Enrollment.EnvironmentScoped = owner.EnvironmentScoped
@@ -234,6 +245,12 @@ func openNativeOpenBao(cfg NativeOpenBaoAuthorities, owner dborderowner.Config, 
 	observer, err := openNativeBindingObserver(cfg, registry, fence, material, nativeIssuer)
 	if err != nil {
 		return nil, err
+	}
+	if checks != nil {
+		checks.observeBinding = observer.ObserveApplied
+		checks.bindingMaterial = func(ctx context.Context, claim dbordereffect.OpenBaoBindingClaim) (dbordereffect.CNPGMaterialSourceProof, error) {
+			return material.VerifyClaim(ctx, broker, claim)
+		}
 	}
 	return dbordereffect.NewOpenBaoBindingReconciler(broker, material, observer, cfg.SignOutcome)
 }

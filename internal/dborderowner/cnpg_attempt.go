@@ -202,6 +202,20 @@ func cnpgCreateUndispatched(ctx context.Context, tx pgx.Tx, accepted AcceptedOrd
 	}
 }
 
+func confirmReservedCNPGCreate(ctx context.Context, tx pgx.Tx, accepted AcceptedOrder, frozen FrozenEffectPlan, request EffectRequest) error {
+	attempt, err := readCNPGCreateAttempt(ctx, tx, accepted, frozen, request.Intent.Operation)
+	if errors.Is(err, ErrNotFound) {
+		return ErrDenied
+	}
+	if err != nil {
+		return err
+	}
+	if attempt.CNPGAttemptID != request.CNPGAttemptID || attempt.Intent != request.Intent || !attempt.RetiredAt.IsZero() {
+		return ErrDenied
+	}
+	return nil
+}
+
 func readCNPGCreateAttempt(ctx context.Context, tx pgx.Tx, accepted AcceptedOrder, frozen FrozenEffectPlan,
 	operation EffectOperation,
 ) (cnpgCreateAttemptRecord, error) {

@@ -280,19 +280,9 @@ func (f *EffectFence) lockOpenBinding(ctx context.Context, tx pgx.Tx, intent Eff
 	if err != nil {
 		return AcceptedOrder{}, FrozenEffectPlan{}, err
 	}
-	closed, err := effectClosedAt(ctx, tx, accepted)
+	frozen, err := openEffectPlan(ctx, tx, accepted, intent, fingerprint)
 	if err != nil {
 		return AcceptedOrder{}, FrozenEffectPlan{}, err
-	}
-	if !closed.IsZero() {
-		return AcceptedOrder{}, FrozenEffectPlan{}, ErrDenied
-	}
-	frozen, err := readFrozenEffectPlan(ctx, tx, accepted)
-	if err != nil {
-		return AcceptedOrder{}, FrozenEffectPlan{}, err
-	}
-	if frozen.Digest != fingerprint || !frozen.Plan.matches(intent) {
-		return AcceptedOrder{}, FrozenEffectPlan{}, ErrDenied
 	}
 	if err := f.bindingPrerequisites(ctx, tx, accepted); err != nil {
 		return AcceptedOrder{}, FrozenEffectPlan{}, err

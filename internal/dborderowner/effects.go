@@ -361,19 +361,12 @@ func (f *EffectFence) Consume(ctx context.Context, permit EffectPermit, request 
 		if err != nil {
 			return EffectDispatch{}, err
 		}
-		closed, err := effectClosedAt(ctx, tx, accepted)
-		if err != nil {
-			return EffectDispatch{}, err
-		}
-		if !closed.IsZero() || !time.Now().Before(permit.ExpiresAt) {
+		if !time.Now().Before(permit.ExpiresAt) {
 			return EffectDispatch{}, ErrDenied
 		}
-		frozen, err := readFrozenEffectPlan(ctx, tx, accepted)
+		frozen, err := openEffectPlan(ctx, tx, accepted, permit.Intent, fingerprint)
 		if err != nil {
 			return EffectDispatch{}, err
-		}
-		if frozen.Digest != fingerprint || !frozen.Plan.matches(permit.Intent) {
-			return EffectDispatch{}, ErrDenied
 		}
 		var issuance bindingIssuanceRecord
 		if permit.Intent.Operation == CreateBinding {
@@ -393,17 +386,8 @@ func (f *EffectFence) Consume(ctx context.Context, permit EffectPermit, request 
 			if issuance.ExpiresAt.Before(deadline) {
 				deadline = issuance.ExpiresAt
 			}
-		} else {
-			attempt, err := readCNPGCreateAttempt(ctx, tx, accepted, frozen, permit.Intent.Operation)
-			if errors.Is(err, ErrNotFound) {
-				return EffectDispatch{}, ErrDenied
-			}
-			if err != nil {
-				return EffectDispatch{}, err
-			}
-			if attempt.CNPGAttemptID != request.CNPGAttemptID || attempt.Intent != permit.Intent || !attempt.RetiredAt.IsZero() {
-				return EffectDispatch{}, ErrDenied
-			}
+		} else if err := confirmReservedCNPGCreate(ctx, tx, accepted, frozen, request); err != nil {
+			return EffectDispatch{}, err
 		}
 		const insert = `INSERT INTO iori_db_order.effect_dispatches (` + scopeColumns + `, attempt_id, operation,
 			provider_plan_digest, target_digest, plan_digest, principal, principal_uid, permit_id, request_id, expires_at, proof_digest,

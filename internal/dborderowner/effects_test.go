@@ -89,12 +89,18 @@ func TestDatabaseOrderEffectFencePostgres(t *testing.T) {
 	}
 	_, err = consume(permit, request)
 	check(err, ErrNotFound)
+	check(gate.ConfirmPermitRequest(ctx, request), ErrNotFound)
 	if frozen, err := gate.FreezePlan(ctx, order); err != nil || frozen.Digest != permit.Intent.ProviderPlanDigest || frozen.FrozenAt.IsZero() {
 		t.Fatalf("cannot bootstrap the installed plan: %+v (%v)", frozen, err)
 	}
 	_, err = consume(permit, request)
 	check(err, ErrDenied)
+	check(gate.ConfirmPermitRequest(ctx, request), ErrDenied)
 	reserveCNPGTest(t, gate, permit)
+	check(gate.ConfirmPermitRequest(ctx, request), nil)
+	rotatedAttempt := request
+	rotatedAttempt.CNPGAttemptID = effectTestUID(15)
+	check(gate.ConfirmPermitRequest(ctx, rotatedAttempt), ErrDenied)
 	for _, change := range []func(*EffectRequest){
 		func(r *EffectRequest) { r.RequestID = effectTestUID(15) },
 		func(r *EffectRequest) { r.CNPGAttemptID = effectTestUID(16) },
@@ -164,10 +170,12 @@ func TestDatabaseOrderEffectFencePostgres(t *testing.T) {
 	}
 	_, err = consume(permit, request)
 	check(err, ErrConflict)
+	check(gate.ConfirmPermitRequest(ctx, request), ErrConflict)
 	closure, err := gate.Close(ctx, order, fixtureProof("close", order))
 	if err != nil || closure.Drained() || len(closure.Unresolved) != 1 || closure.Unresolved[0] != winner.dispatch {
 		t.Fatalf("closure lost an unresolved dispatch: %+v (%v)", closure, err)
 	}
+	check(gate.ConfirmPermitRequest(ctx, request), ErrDenied)
 	blocked := effectPermit(order, CreateBinding, 18)
 	_, err = consume(blocked, EffectRequest{Intent: blocked.Intent, RequestID: effectTestUID(19)})
 	check(err, ErrDenied)

@@ -125,14 +125,18 @@ func (config NativeCNPGOwnerConfig) proofVerifier(publication bool) (*dborderpro
 	if _, ok := config.Proof.Keys[dborderproof.PublicationRole]; publication && !ok {
 		return nil, dborderowner.ErrInvalid
 	}
+	return dborderproof.NewVerifier(config.proofSettings(), config.Proof.Keys, config.Proof.Checks)
+}
+
+func (config NativeCNPGOwnerConfig) proofSettings() dborderproof.Settings {
 	cnpg, bao := config.CNPG.Writer.Writer, config.OpenBaoPlan.Identity
-	return dborderproof.NewVerifier(dborderproof.Settings{
+	return dborderproof.Settings{
 		Scope: config.Registry.Scope, Audience: config.Proof.Audience, ControllerSubjectID: "service_account:" + config.ControllerID,
 		CNPGWriter:    dborderproof.Principal{Name: cnpg.Username, UID: cnpg.UID},
 		BindingWriter: dborderproof.Principal{Name: bao.Principal, UID: bao.UID},
 		ClusterID:     config.Registry.ClusterID, NamespaceUID: config.Registry.NamespaceUID, Vault: config.Registry.Vault,
 		EnvironmentScoped: config.Registry.EnvironmentScoped,
-	}, config.Proof.Keys, config.Proof.Checks)
+	}
 }
 
 type nativeCNPGPorts struct {
@@ -140,6 +144,7 @@ type nativeCNPGPorts struct {
 	fence           *dborderowner.EffectFence
 	effectsRegistry *dborderowner.EffectRegistry
 	reconciler      *dbordereffect.CNPGReconciler
+	observer        *dbordereffect.CNPGCreateObserver
 	admission       http.Handler
 	target          orderTarget
 }
@@ -186,9 +191,9 @@ func openNativeCNPGPorts(ctx context.Context, cnpg NativeCNPGAuthorities, regist
 	if err != nil {
 		return nil, err
 	}
-	reconciler, admission, err := openNativeCNPG(cnpg, fence, plan, resolveTarget)
+	reconciler, observer, admission, err := openNativeCNPG(cnpg, fence, plan, resolveTarget)
 	if err != nil {
 		return nil, err
 	}
-	return &nativeCNPGPorts{registry: registry, fence: fence, effectsRegistry: effects, reconciler: reconciler, admission: admission}, nil
+	return &nativeCNPGPorts{registry: registry, fence: fence, effectsRegistry: effects, reconciler: reconciler, observer: observer, admission: admission}, nil
 }

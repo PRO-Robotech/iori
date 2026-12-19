@@ -20,7 +20,8 @@ import (
 	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
 )
 
-const maxValidity = 30 * time.Second
+// MaxValidity caps the lifetime of any database order proof.
+const MaxValidity = 30 * time.Second
 
 type claims struct {
 	Issuer      string             `json:"iss"`
@@ -46,7 +47,7 @@ func sign(ctx context.Context, signer *Signer, role Role, expected evidence, val
 	if signer.role != role || !valid || expected.fact == "" || (nativeRole(role) && expected.correlation == "") {
 		return nil, dborderowner.ErrDenied
 	}
-	ctx, cancel := context.WithTimeout(ctx, maxValidity)
+	ctx, cancel := context.WithTimeout(ctx, MaxValidity)
 	defer cancel()
 	allowed, until, err := check(ctx)
 	now := time.Now().UTC()
@@ -59,7 +60,7 @@ func sign(ctx context.Context, signer *Signer, role Role, expected evidence, val
 	if !validTime(until) {
 		return nil, dborderowner.ErrUnavailable
 	}
-	expires := earlier(until, now.Add(maxValidity))
+	expires := earlier(until, now.Add(MaxValidity))
 	if role == PublicationRole && signer.settings.EnvironmentScoped {
 		deadline, _ := ctx.Deadline()
 		expires = earlier(expires, deadline)
@@ -122,7 +123,7 @@ func verify(ctx context.Context, verifier *Verifier, role Role, raw []byte, expe
 	}
 	now := time.Now()
 	issued, expires := proofTime(c.IssuedAt), proofTime(c.ExpiresAt)
-	if issued.IsZero() || issued.After(now) || !now.Before(expires) || !issued.Before(expires) || expires.Sub(issued) > maxValidity ||
+	if issued.IsZero() || issued.After(now) || !now.Before(expires) || !issued.Before(expires) || expires.Sub(issued) > MaxValidity ||
 		(role == PermitRole && !expires.Equal(expected.permitExpires)) {
 		return none, nil
 	}

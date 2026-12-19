@@ -176,6 +176,11 @@ func (g *CNPGWriterGuard) APIServer() CNPGWriterGuardAPIServer {
 	return g.cfg.APIServer
 }
 
+// UsesLeaseKey keeps other proof roles independent from this guard's signer.
+func (g *CNPGWriterGuard) UsesLeaseKey(key ed25519.PublicKey) bool {
+	return g != nil && g.cfg.LeasePublicKey.Equal(key)
+}
+
 // CoversWriter checks the native write destination and the observer's audit selector.
 func (g *CNPGWriterGuard) CoversWriter(writer CNPGCreateClientConfig, webhookName string) bool {
 	return g != nil && g.coversNamespace(writer.Namespace) && g.cfg.Writer == writer.Writer &&
