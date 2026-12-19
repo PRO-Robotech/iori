@@ -99,7 +99,7 @@ func adminProjectGrantFile(dir, origin, subject string, grant ioriclient.KanameP
 func applyAdminProjectGrant(ctx context.Context, client *ioriclient.ChildRegistrationClient, subject string,
 	grant ioriclient.KanameProjectGrant, file string, stderr io.Writer,
 ) (ioriclient.KanameProjectGrantTicket, error) {
-	ticket, alreadyDone, err := completeAdminProjectGrant(ctx, client, subject, grant, file, stderr, nil)
+	ticket, alreadyDone, err := completeAdminProjectGrant(ctx, client, subject, grant, file, stderr, nil, nil)
 	if err == nil && alreadyDone {
 		err = client.VerifyProjectGrant(ctx, subject, grant, ticket.BindingID)
 	}
@@ -111,7 +111,13 @@ func applyAdminProjectGrant(ctx context.Context, client *ioriclient.ChildRegistr
 func completeAdminProjectGrant(ctx context.Context, client *ioriclient.ChildRegistrationClient, subject string,
 	grant ioriclient.KanameProjectGrant, file string, stderr io.Writer,
 	registerDatabase func(context.Context) (*adminDatabaseGrantRegistration, error),
+	reportRecovery func(bindingID string),
 ) (ticket ioriclient.KanameProjectGrantTicket, alreadyDone bool, err error) {
+	if reportRecovery == nil {
+		reportRecovery = func(bindingID string) {
+			reportProjectGrantRecovery(ctx, stderr, grant, bindingID)
+		}
+	}
 	var state adminProjectGrantState
 	marker, err := json.Marshal(state)
 	if err != nil {
@@ -138,11 +144,11 @@ func completeAdminProjectGrant(ctx context.Context, client *ioriclient.ChildRegi
 			if code := ioriclient.ExitCode(err); code >= 2 && code <= 6 && ctx.Err() == nil {
 				return state.Ticket, false, releaseUnsubmittedAdminProjectGrant(file, err)
 			}
-			reportProjectGrantRecovery(ctx, stderr, grant, "")
+			reportRecovery("")
 			return state.Ticket, false, errors.Join(err, errors.New("verify the exact grant in Kaname before attempting it again"))
 		}
 		fmt.Fprintln(stderr, "Kaname project grant operation", state.Ticket.OperationID)
-		reportProjectGrantRecovery(ctx, stderr, grant, state.Ticket.BindingID)
+		reportRecovery(state.Ticket.BindingID)
 		if err := saveAdminProjectGrant(file, state); err != nil {
 			return state.Ticket, false, err
 		}
@@ -152,11 +158,11 @@ func completeAdminProjectGrant(ctx context.Context, client *ioriclient.ChildRegi
 			return state.Ticket, false, err
 		}
 		if !ids.IsValid(state.Ticket.OperationID, "iop") || !ids.IsValid(state.Ticket.BindingID, "acb") {
-			reportProjectGrantRecovery(ctx, stderr, grant, "")
+			reportRecovery("")
 			return state.Ticket, false, errors.New("the earlier grant outcome is unknown, verify the exact grant in Kaname before creating another")
 		}
 		if !state.Done {
-			reportProjectGrantRecovery(ctx, stderr, grant, state.Ticket.BindingID)
+			reportRecovery(state.Ticket.BindingID)
 		}
 		if registerDatabase != nil && !state.DatabaseRegistration.matches(grant) {
 			return state.Ticket, false, errAdminDatabaseGrantRegistration

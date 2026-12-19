@@ -102,6 +102,49 @@ func TestWorkloadRecoverySelectsOneApplicationWithoutSessionFiles(t *testing.T) 
 	}
 }
 
+func TestWorkloadGrantRecoveryCommandUsesOnlyTheExactBindingAndPublicIDs(t *testing.T) {
+	const (
+		app        = "iap-00000000000000001"
+		env        = "ien-00000000000000001"
+		binding    = "acb00000000000000001"
+		intentFile = "private-original.intent.json"
+	)
+	attached := context.WithValue(t.Context(), adminTunnelWorkspaceKey{}, t.TempDir())
+	ctx := context.WithValue(attached, reservationGuidanceKey{}, true)
+	for _, target := range []string{"--secret ise-00000000000000001", "--config icf-00000000000000001", "--database notes-db"} {
+		options, err := parseAdminWorkload(strings.Fields("grant --app-intent " + intentFile + " --env " + env + " " + target))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var diagnostics bytes.Buffer
+		reportWorkloadGrantRecovery(attached, &diagnostics, options, app, binding)
+		if diagnostics.Len() != 0 {
+			t.Fatal("changed the scripted console reply")
+		}
+		reportWorkloadGrantRecovery(ctx, &diagnostics, options, app, "")
+		if diagnostics.Len() != 0 {
+			t.Fatal("disclosed a recovery command without a confirmed binding ID")
+		}
+		reportWorkloadGrantRecovery(ctx, &diagnostics, options, app, binding)
+		lines := strings.Split(diagnostics.String(), "\n")
+		if len(lines) < 3 || strings.Contains(diagnostics.String(), intentFile) {
+			t.Fatal("missing recovery command or exposed the original session file")
+		}
+		command := strings.Fields(lines[1])
+		if len(command) < 2 || command[0] != "workload" {
+			t.Fatalf("expected a command for the attached console, got %q", lines[1])
+		}
+		recovery, err := parseAdminWorkload(command[1:])
+		if err != nil || recovery.revoke || recovery.bindingID != binding || recovery.intentFile != "" ||
+			recovery.appID != app || recovery.envID != env || recovery.itemKind != options.itemKind || recovery.itemID != options.itemID {
+			t.Fatalf("recovery command does not read the exact binding for the original target: %q", lines[1])
+		}
+		if strings.Contains(diagnostics.String(), "registration version requires the console session") != (recovery.itemKind == "database") {
+			t.Fatal("the recovery command did not distinguish the session-local database version")
+		}
+	}
+}
+
 func TestAdminWorkloadRejectsFilesOutsideAttachedSession(t *testing.T) {
 	workspace := t.TempDir()
 	ctx := context.WithValue(t.Context(), adminTunnelWorkspaceKey{}, workspace)
@@ -405,7 +448,18 @@ func TestAdminDatabaseWorkloadGrantRecoversOriginalRegistrationAndBinding(t *tes
 	}))
 	t.Cleanup(server.Close)
 	dir := protectedFixtureDir(t)
+	const app = "iap-00000000000000001"
+	ctx := context.WithValue(t.Context(), reservationGuidanceKey{}, true)
+	var diagnostics bytes.Buffer
+	var checkedBeforePoll bool
+	wantCheck := "workload grant --app " + app + " --env " + environment + " --database notes-db --binding " + bindingID
 	client := adminWorkloadTestClient(t, server, dir, func(context.Context) (ioriclient.Credential, error) {
+		if grants.Load() == 1 && !checkedBeforePoll {
+			checkedBeforePoll = true
+			if !strings.Contains(diagnostics.String(), wantCheck) {
+				t.Error("the server can be polled before the exact read command is printed")
+			}
+		}
 		return ioriclient.Credential{SubjectID: subject, ClientID: "fixture-client", Bearer: bearer}, nil
 	})
 	file, err := adminProjectGrantFile(dir, server.URL, subject, grant)
@@ -417,17 +471,21 @@ func TestAdminDatabaseWorkloadGrantRecoversOriginalRegistrationAndBinding(t *tes
 		return &adminDatabaseGrantRegistration{SourceID: source, Version: version}, err
 	}
 	complete := func() (ioriclient.KanameProjectGrantTicket, bool, error) {
-		return completeAdminProjectGrant(t.Context(), client, subject, grant, file, io.Discard, register)
+		options := adminWorkloadOptions{envID: environment, itemKind: "database", itemID: "notes-db"}
+		reportRecovery := func(bindingID string) {
+			reportWorkloadGrantRecovery(ctx, &diagnostics, options, app, bindingID)
+		}
+		return completeAdminProjectGrant(ctx, client, subject, grant, file, &diagnostics, register, reportRecovery)
 	}
 	if ticket, _, err := complete(); !errors.Is(err, ioriclient.ErrAmbiguous) || ticket.BindingID != "" ||
-		registrations.Load() != 1 || grants.Load() != 0 || bindingReads.Load() != 0 {
+		registrations.Load() != 1 || grants.Load() != 0 || bindingReads.Load() != 0 || diagnostics.Len() != 0 {
 		t.Fatalf("a lost registration response yielded a grant or another request: %v", err)
 	}
 	if _, err := os.Stat(file); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("a registration failure retained a claim on an unsubmitted access binding")
 	}
 	ticket, done, err := complete()
-	if err != nil || done || ticket.BindingID != bindingID || ticket.OperationID != operationID {
+	if err != nil || done || ticket.BindingID != bindingID || ticket.OperationID != operationID || !checkedBeforePoll {
 		t.Fatalf("a deliberate repeat failed to recover the original registration: %v", err)
 	}
 	confirm := func() (string, error) {
@@ -563,7 +621,7 @@ func TestAdminWorkloadCompletedGrantResumesWithExactGET(t *testing.T) {
 		t.Fatal(err)
 	}
 	for attempt := range 2 {
-		got, alreadyDone, err := completeAdminProjectGrant(t.Context(), client, subject, grant, file, io.Discard, nil)
+		got, alreadyDone, err := completeAdminProjectGrant(t.Context(), client, subject, grant, file, io.Discard, nil, nil)
 		if err != nil || !alreadyDone || got != ticket || reads.Load() != int32(attempt) {
 			t.Fatalf("completed operation was not reused before the binding GET: %v", err)
 		}

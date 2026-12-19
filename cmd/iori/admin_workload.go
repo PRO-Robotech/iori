@@ -34,7 +34,8 @@ const adminWorkloadUsage = `Usage in iori admin attach console:
   workload revoke (--app APP_ID | --app-intent FILE) --env ENV_ID (--secret SECRET_ID | --config CONFIG_ID | --database REQUEST_ID) --binding BINDING_ID
 Use --app to recover the current identity as the original creator after reconnecting.
 Use --app-intent to pin the original enrollment in the current session.
-Use --binding with grant to confirm an existing binding.
+In an interactive session, save the check command printed before confirmation.
+Use --binding with grant to check that exact binding.
 Recover the PostgreSQL registration version with --binding in the console that submitted the grant.
 Sign in with auth login --acr 2 and auth login --registration --acr 2.`
 
@@ -265,7 +266,14 @@ func executeAdminWorkload(ctx context.Context, primary profile, options adminWor
 				return &adminDatabaseGrantRegistration{SourceID: source, Version: version}, nil
 			}
 		}
-		ticket, _, err = completeAdminProjectGrant(ctx, kaname, actor.SubjectID, grant, file, stderr, registerDatabase)
+		appID := options.appID
+		if record.Receipt != nil {
+			appID = record.Receipt.ReservationTarget.ApplicationID
+		}
+		reportRecovery := func(bindingID string) {
+			reportWorkloadGrantRecovery(ctx, stderr, options, appID, bindingID)
+		}
+		ticket, _, err = completeAdminProjectGrant(ctx, kaname, actor.SubjectID, grant, file, stderr, registerDatabase, reportRecovery)
 		if err != nil {
 			if ticket.BindingID != "" {
 				fmt.Fprintln(stderr, "Kaname workload binding", ticket.BindingID)
@@ -308,6 +316,18 @@ func executeAdminWorkload(ctx context.Context, primary profile, options adminWor
 		BindingID: ticket.BindingID, OperationID: ticket.OperationID, Status: status, ProjectID: grant.ProjectID,
 		EnvironmentID: options.envID, ServiceAccountID: grant.Subject.GetId(), RoleID: grant.RoleID, Target: grant.Targets[0], DatabaseVersion: databaseVersion,
 	})
+}
+
+func reportWorkloadGrantRecovery(ctx context.Context, out io.Writer, options adminWorkloadOptions, appID, bindingID string) {
+	interactive, _ := ctx.Value(reservationGuidanceKey{}).(bool)
+	if !interactive || !jwsv1.ValidApplicationID(appID) || !ids.IsValid(bindingID, "acb") {
+		return
+	}
+	fmt.Fprintln(out, "Save this command to check the exact workload binding after an interruption.")
+	fmt.Fprintf(out, "  workload grant --app %s --env %s --%s %s --binding %s\n", appID, options.envID, options.itemKind, options.itemID, bindingID)
+	if options.itemKind == "database" {
+		fmt.Fprintln(out, "Recovering the PostgreSQL registration version requires the console session that submitted the grant.")
+	}
 }
 
 func reportWorkloadRevokeRecovery(ctx context.Context, out io.Writer, options adminWorkloadOptions,
