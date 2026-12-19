@@ -8,9 +8,12 @@
 
 Откройте корень репозитория в Bash. Нужны Go 1.26.12, Python 3, `mktemp`, `cmp` и `sha256sum`. Скрипт берёт proto Kaname из версии Go-модуля в `go.mod` и проверяет исходные байты ZIP в свежем кэше по `go.sum`. Используйте доверенный Go-прокси вашей площадки. [Версии Go-модулей](../../go.mod) · [Скрипт сборки](../../scripts/build-proto.sh)
 
+Для воспроизводимой сборки v61 используйте [сохранённое дерево Kaname](../../.github/inputs/kaname-f564026b-source.tar). Коммит `f564026b` недоступен через публичный Go proxy. [Подготовка модуля](../../.github/scripts/prepare-kaname-module.sh) требует Git, GNU tar и Info-ZIP `zip`. Она сверяет архив, commit, дерево и обе суммы `go.sum`. Только этот модуль читается из временного файлового прокси. Обычные настройки Go остаются без изменений. В CI этот шаг выполняется отдельно в каждом задании до сборки. При работе с отдельным checkout коммита `80e00abc` запускайте скрипт из ветки поставки, оставив рабочим каталогом корень исходников Iori.
+
 ```bash
 (
   set -euo pipefail
+  bash .github/scripts/prepare-kaname-module.sh
   iori_contract_tmp=$(mktemp -d)
   GOWORK=off go list -mod=readonly -m github.com/PRO-Robotech/corelib github.com/PRO-Robotech/kaname
   GOWORK=off go test -mod=readonly ./internal/cmd/protocontract
@@ -24,7 +27,7 @@
 )
 ```
 
-Ожидайте `corelib v1.16.3`, Kaname `v0.0.0-20261215183205-f564026b1a97` для пакета Iori формата `52`, успешную проверку `protocontract` и совпадение каждой пары дескрипторов. Дескриптор Iori объединяет свои `.proto`, используемые контракты Kaname и общие дескрипторы corelib. Отдельный `kaname-registration` закрепляет контракт чтения регистрации для установки. Сверяйте **35 RPC Iori, 30 публичных HTTP-привязок, 5 приватных gRPC и 17 мутаций**. Пять HTTP-запросов к метрикам и журналам идут сверх этих 30 привязок. Общий `corelib.operation.OperationService` учитывается отдельно. [Владение protobuf](../product/production/README.md#владение-protobuf-и-сборка) · [OpenAPI v1](../product/production/openapi-v1.yaml)
+Ожидайте `corelib v1.16.3`, Kaname `v0.0.0-20261215183205-f564026b1a97` для пакета Iori формата `61`, успешную проверку `protocontract` и совпадение каждой пары дескрипторов. Дескриптор Iori объединяет свои `.proto`, используемые контракты Kaname и общие дескрипторы corelib. Отдельный `kaname-registration` закрепляет контракт чтения регистрации для установки. Сверяйте **35 RPC Iori, 30 публичных HTTP-привязок, 5 приватных gRPC и 17 мутаций**. Пять HTTP-запросов к метрикам и журналам идут сверх этих 30 привязок. Общий `corelib.operation.OperationService` учитывается отдельно. [Владение protobuf](../product/production/README.md#владение-protobuf-и-сборка) · [OpenAPI v1](../product/production/openapi-v1.yaml)
 
 Дескриптор поставки включает `google.rpc.Status` и типы подробностей ошибки, включая `google.rpc.ErrorInfo` и `google.rpc.BadRequest`. Клиенты, которые читают набор дескрипторов во время выполнения, могут декодировать причину отказа и указания по повтору из `grpc-status-details-bin`.
 

@@ -31,10 +31,18 @@ jobs:
         with:
           ref: ${{ env.SOURCE_REVISION }}
           persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          path: .ci-inputs
+          sparse-checkout: .github
+          persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
         with:
           go-version: '1.26.12'
           cache: false
+
+      - name: Restore the pinned Kaname module and check go.sum
+        run: bash .ci-inputs/.github/scripts/prepare-kaname-module.sh
 
       - name: Verify generated API
         run: ./scripts/generate-api.sh --check
@@ -110,7 +118,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-          sparse-checkout: .github/scripts
+          sparse-checkout: .github
       # Only the checksum crosses jobs. The full release also contains non-Hub images.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -121,6 +129,9 @@ jobs:
         with:
           go-version: '1.26.12'
           cache: false
+      - name: Restore the pinned Kaname module and check go.sum
+        working-directory: candidate
+        run: bash ../.github/scripts/prepare-kaname-module.sh
       - name: Match the clean rebuild to both CI and the independent candidate archive
         working-directory: candidate
         env:
