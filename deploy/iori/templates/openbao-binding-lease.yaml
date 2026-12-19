@@ -57,10 +57,8 @@
 {{- $extraIngress := list -}}
 {{- if $unified -}}
   {{- $readerPinFile = printf "%s/d5-lease-client.spki.sha256" $mount -}}
-  {{- $projected = append $projected (dict "configMap" (dict "name" "iori-d5-certificates-public" "items"
-        (list (dict "key" "d5-lease-client.spki.sha256" "path" "d5-lease-client.spki.sha256")))) -}}
+  {{- $items := list (dict "key" "d5-lease-client.spki.sha256" "path" "d5-lease-client.spki.sha256") -}}
   {{- if (.Values.proxy.databaseWorkload | default dict).enabled -}}
-    {{- $items := list -}}
     {{- range $field, $id := dict "workloadBindingCaller" "iori-proxy-to-database-binding-lease-client"
                                  "dataCaller" "iori-proxy-to-database-data-lease-client" -}}
       {{- $key := printf "%s.spki.sha256" $id -}}
@@ -68,10 +66,10 @@
       {{- $_ := set $config $field (dict "uri" $uri "spkiSha256File" (printf "%s/%s" $mount $key)) -}}
       {{- $items = append $items (dict "key" $key "path" $key) -}}
     {{- end -}}
-    {{- $projected = append $projected (dict "configMap" (dict "name" "iori-d5-proxy-lease-public" "items" $items)) -}}
     {{- $proxy := dict "podSelector" (dict "matchLabels" (include "iori.workloadGuardLabels" . | fromJson)) -}}
     {{- $extraIngress = list (dict "from" (list $proxy) "ports" (list (dict "protocol" "TCP" "port" 8443))) -}}
   {{- end -}}
+  {{- $projected = append $projected (dict "configMap" (dict "name" "iori-d5-certificates-public" "items" $items)) -}}
 {{- else -}}
   {{- $pins := include "iori.d5CertificatePins" . | fromJson -}}
   {{- $readerPin = get $pins "d5-lease-client.spki.sha256" -}}

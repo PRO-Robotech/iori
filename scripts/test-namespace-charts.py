@@ -722,7 +722,8 @@ class NamespaceChartTests(unittest.TestCase):
                 "spkiSha256File": f"{signer_mount}/{pin}",
             })
         pins, = [source["configMap"]["items"] for source in signer_sources
-                 if source.get("configMap", {}).get("name") == "iori-d5-proxy-lease-public"]
+                 if source.get("configMap", {}).get("name") == "iori-d5-certificates-public"]
+        projected_pins.append({"key": "d5-lease-client.spki.sha256", "path": "d5-lease-client.spki.sha256"})
         self.assertCountEqual(pins, projected_pins)
         self.assertFalse({source["secret"]["name"] for source in signer_sources if "secret" in source}
                          & {"tls-iori-proxy-to-database-binding-lease-client", "tls-iori-proxy-to-database-data-lease-client"})

@@ -73,7 +73,7 @@ func TestBaoChartMatchesSigningRoles(t *testing.T) {
 		if c.Algorithm != algorithm {
 			t.Errorf("unexpected private key algorithm for %s", role.name)
 		}
-		if c.Persistent != (strings.HasPrefix(role.name, "d5-") || role.codeSigning || role.ed25519 || role.authority == "proxy-client" || role.authority == "projection-client" || role.name == "kaname-server" || role.name == "kaname-bootstrap-signer" || role.name == "openbao-server") {
+		if c.Persistent != (strings.HasPrefix(role.name, "d5-") || role.d5Pin || role.codeSigning || role.ed25519 || role.authority == "proxy-client" || role.authority == "projection-client" || role.name == "kaname-server" || role.name == "kaname-bootstrap-signer" || role.name == "openbao-server") {
 			t.Errorf("unexpected key rotation policy for %s", role.name)
 		}
 		expectedSecret := map[string]string{

@@ -222,8 +222,8 @@ func TestBaoCertificateProjection(t *testing.T) {
 				t.Fatal("expected four component SPKIs and four public signing keys")
 			}
 			d5Pins := publications[d5CertificatePublicMap]
-			if len(d5Pins) != 6 || !validD5CertificatePins(d5Pins) {
-				t.Fatal("expected six D5 transport pins")
+			if len(d5Pins) != 8 || !validD5CertificatePins(d5Pins) {
+				t.Fatal("expected eight D5 transport pins")
 			}
 			t.Run("Iori base verifies every installed role before publishing pins", func(t *testing.T) {
 				checksum := digest([]byte(strings.Join(ioriBaseCertificateRoles[:], "\n")))
@@ -276,6 +276,17 @@ func TestBaoCertificateProjection(t *testing.T) {
 					}
 				}
 			})
+			bindingPin := "iori-proxy-to-database-binding-lease-client.spki.sha256"
+			dataPin := "iori-proxy-to-database-data-lease-client.spki.sha256"
+			wrongProxy := maps.Clone(d5Pins)
+			wrongProxy[bindingPin] = wrongProxy[dataPin]
+			if validD5CertificatePins(wrongProxy) {
+				t.Fatal("accepted a single key for the binding and data lease callers")
+			}
+			delete(wrongProxy, bindingPin)
+			if validD5CertificatePins(wrongProxy) {
+				t.Fatal("accepted missing binding lease caller")
+			}
 			wrongD5 := maps.Clone(d5Pins)
 			wrongD5["d5-signer-wal.spki.sha256"] = wrongD5["d5-reference-wal.spki.sha256"]
 			if validD5CertificatePins(wrongD5) {

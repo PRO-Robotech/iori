@@ -11,7 +11,8 @@
 
 {{- define "iori.d5CertificatePins" -}}
 {{- include "iori.baoPinRecord" (dict "namespace" "prt-iori" "name" "iori-d5-certificates-public"
-      "tls" (list "d5-reference-api-client" "d5-lease-server" "d5-lease-client" "d5-reference-wal" "d5-signer-wal" "d5-manager-wal")
+      "tls" (list "d5-reference-api-client" "d5-lease-server" "d5-lease-client" "d5-reference-wal" "d5-signer-wal" "d5-manager-wal"
+                  "iori-proxy-to-database-binding-lease-client" "iori-proxy-to-database-data-lease-client")
       "signing" (list)) -}}
 {{- end -}}
 

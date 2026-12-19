@@ -354,6 +354,7 @@ data:
         inventory = self.inventory[IORI_NAMESPACE]["certificates"]
         omitted = {name for name in inventory if name.startswith(("d5-", "iori-postgres-db-order-"))}
         omitted.update(("controller-owner-control", "controller-plan-owner", "iori-postgres-vault-projection-proof"))
+        omitted.update(("iori-proxy-to-database-binding-lease-client", "iori-proxy-to-database-data-lease-client"))
         roles = sorted(inventory.keys() - omitted)
         self.assertEqual(len(roles), 36)
         identities = [f"bao-{role}" for role in roles]
@@ -614,20 +615,30 @@ data:
             self.assertEqual(set(certs[name]["usages"]), {"digital signature", usage})
 
     def test_operator_webhooks_use_only_their_namespaced_openbao_issuers(self):
-        for ns in ("prt-kyverno", "prt-cnpg", "prt-observability"):
+        roles = {
+            "prt-kyverno": {"kyverno-admission", "kyverno-cleanup"},
+            "prt-cnpg": {"cnpg-webhook"},
+            "prt-observability": {"victoria-webhook", "iori-observability-query-server"},
+        }
+        for ns, expected in roles.items():
             with self.subTest(namespace=ns):
                 profile = self.render(ns)
                 requests = self.inventory[ns]["certificates"]
+                self.assertEqual(set(requests), expected)
                 self.assertEqual({name for kind, name in profile if kind == "Issuer"},
                                  {"bao-" + role for role in requests})
                 for role, request in requests.items():
                     issuer = profile["Issuer", "bao-" + role]["spec"]["vault"]
-                    self.assertEqual(issuer["path"], "pki-" + role + "/sign/" + role)
+                    # The query service is a backend, independent of the operator webhook CA.
+                    query = role == "iori-observability-query-server"
+                    authority = "backend-servers" if query else role
+                    self.assertEqual(request["authority"], authority)
+                    self.assertEqual(issuer["path"], f"pki-{authority}/sign/{role}")
                     identity = issuer["auth"]["kubernetes"]
                     self.assertEqual(identity["serviceAccountRef"]["name"], "bao-" + role)
                     self.assertEqual(identity["role"], "bao-" + role)
                     leaf = profile["Certificate", request["certificateName"]]["spec"]
-                    self.assertEqual(leaf["secretName"], request["secretName"])
+                    self.assertEqual(leaf["secretName"], "tls-" + role if query else request["secretName"])
                     self.assertEqual(leaf["issuerRef"]["name"], "bao-" + role)
                     self.assertEqual(leaf["usages"], ["digital signature", "server auth"])
                     self.assertEqual(leaf["dnsNames"], request["dnsNames"])

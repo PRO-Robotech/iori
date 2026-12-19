@@ -240,10 +240,14 @@ type baoAuditTestRole struct {
 }
 
 var baoAuditTestRoles = map[string]baoAuditTestRole{
-	"bao-d5-reference-server":                      {"bao-d5-reference-server", "bao-d5-reference-server", "prt-iori", "vault://prt-iori/bao-d5-reference-server", 60},
-	"bao-d5-reference-api-client":                  {"bao-d5-reference-api-client", "bao-d5-reference-api-client", "prt-iori", "vault://prt-iori/bao-d5-reference-api-client", 60},
-	"bao-d5-lease-server":                          {"bao-d5-lease-server", "bao-d5-lease-server", "prt-iori", "vault://prt-iori/bao-d5-lease-server", 60},
-	"bao-d5-lease-client":                          {"bao-d5-lease-client", "bao-d5-lease-client", "prt-iori", "vault://prt-iori/bao-d5-lease-client", 60},
+	"bao-d5-reference-server":     {"bao-d5-reference-server", "bao-d5-reference-server", "prt-iori", "vault://prt-iori/bao-d5-reference-server", 60},
+	"bao-d5-reference-api-client": {"bao-d5-reference-api-client", "bao-d5-reference-api-client", "prt-iori", "vault://prt-iori/bao-d5-reference-api-client", 60},
+	"bao-d5-lease-server":         {"bao-d5-lease-server", "bao-d5-lease-server", "prt-iori", "vault://prt-iori/bao-d5-lease-server", 60},
+	"bao-d5-lease-client":         {"bao-d5-lease-client", "bao-d5-lease-client", "prt-iori", "vault://prt-iori/bao-d5-lease-client", 60},
+
+	"bao-iori-proxy-to-database-binding-lease-client": {"bao-iori-proxy-to-database-binding-lease-client", "bao-iori-proxy-to-database-binding-lease-client", "prt-iori", "vault://prt-iori/bao-iori-proxy-to-database-binding-lease-client", 60},
+	"bao-iori-proxy-to-database-data-lease-client":    {"bao-iori-proxy-to-database-data-lease-client", "bao-iori-proxy-to-database-data-lease-client", "prt-iori", "vault://prt-iori/bao-iori-proxy-to-database-data-lease-client", 60},
+
 	"bao-d5-reference-wal":                         {"bao-d5-reference-wal", "bao-d5-reference-wal", "prt-iori", "vault://prt-iori/bao-d5-reference-wal", 60},
 	"bao-d5-signer-wal":                            {"bao-d5-signer-wal", "bao-d5-signer-wal", "prt-iori", "vault://prt-iori/bao-d5-signer-wal", 60},
 	"bao-d5-manager-wal":                           {"bao-d5-manager-wal", "bao-d5-manager-wal", "prt-iori", "vault://prt-iori/bao-d5-manager-wal", 60},

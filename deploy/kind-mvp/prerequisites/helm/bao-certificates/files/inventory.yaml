@@ -265,6 +265,20 @@ prt-iori:
       persistent: true
       uris:
         - spiffe://iori-kind.local/database-reference/lease
+    iori-proxy-to-database-binding-lease-client:
+      certificateName: tls-iori-proxy-to-database-binding-lease-client
+      authority: d5-lease-client
+      usage: client auth
+      persistent: true
+      uris:
+        - spiffe://iori-kind.local/ns/prt-iori/sa/iori-proxy-to-database-binding-lease
+    iori-proxy-to-database-data-lease-client:
+      certificateName: tls-iori-proxy-to-database-data-lease-client
+      authority: d5-lease-client
+      usage: client auth
+      persistent: true
+      uris:
+        - spiffe://iori-kind.local/ns/prt-iori/sa/iori-proxy-to-database-data-lease
     d5-reference-wal:
       certificateName: tls-iori-database-reference-to-proxy-client
       authority: proxy-client

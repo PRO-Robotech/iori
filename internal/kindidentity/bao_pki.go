@@ -125,6 +125,8 @@ var kindPKIRoles = [...]kindPKIRole{
 	{name: "d5-reference-api-client", namespace: "prt-iori", authority: "d5-reference-client", uri: "spiffe://iori-kind.local/api/database-reference", d5Pin: true},
 	{name: "d5-lease-server", namespace: "prt-iori", authority: "backend-servers", dns: []string{"iori-openbao-binding-lease.prt-iori.svc.cluster.local"}, uri: "spiffe://iori-kind.local/owners/iori-openbao-binding-lease", d5Pin: true},
 	{name: "d5-lease-client", namespace: "prt-iori", authority: "d5-lease-client", uri: "spiffe://iori-kind.local/database-reference/lease", d5Pin: true},
+	{name: "iori-proxy-to-database-binding-lease-client", namespace: "prt-iori", authority: "d5-lease-client", uri: "spiffe://iori-kind.local/ns/prt-iori/sa/iori-proxy-to-database-binding-lease", d5Pin: true},
+	{name: "iori-proxy-to-database-data-lease-client", namespace: "prt-iori", authority: "d5-lease-client", uri: "spiffe://iori-kind.local/ns/prt-iori/sa/iori-proxy-to-database-data-lease", d5Pin: true},
 	{name: "d5-reference-wal", namespace: "prt-iori", authority: "proxy-client", uri: "spiffe://iori-kind.local/ns/prt-iori/sa/iori-database-reference-owner", d5Pin: true},
 	{name: "d5-signer-wal", namespace: "prt-iori", authority: "proxy-client", uri: "spiffe://iori-kind.local/ns/prt-iori/sa/iori-openbao-binding-lease", d5Pin: true},
 	{name: "d5-manager-wal", namespace: "prt-iori", authority: "proxy-client", uri: "spiffe://iori-kind.local/ns/prt-iori/sa/iori-openbao-binding-lease-manager", d5Pin: true},
