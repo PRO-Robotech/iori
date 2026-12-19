@@ -84,15 +84,39 @@ func (r InstallationRegistry) observe(ctx context.Context, scope dborderowner.Sc
 	if err != nil {
 		return InstallationScopeBinding{}, err
 	}
+	return r.binding(scope, target), nil
+}
+
+func (r InstallationRegistry) binding(scope dborderowner.Scope, target *ioriv1.ControllerTarget) InstallationScopeBinding {
 	identity := target.GetLiveWorkloadIdentity()
-	expiry := identity.GetExpiresAt()
 	return InstallationScopeBinding{
 		Scope: scope, ControllerID: r.ControllerID, HomeAccountID: r.HomeAccountID,
 		ClusterID: r.ClusterID, VaultAudience: r.VaultAudience,
 		ServiceAccountID: identity.GetServiceAccountId(), ClientID: identity.GetClientId(),
 		Generation: target.GetTarget().GetGeneration(), Revision: target.GetCurrent().GetRevision(),
-		SpecDigest: target.GetCurrent().GetSpecDigest(), TargetsDigest: target.GetProtectedTargetsDigest(), ExpiresAt: expiry.AsTime(),
-	}, nil
+		SpecDigest: target.GetCurrent().GetSpecDigest(), TargetsDigest: target.GetProtectedTargetsDigest(), ExpiresAt: identity.GetExpiresAt().AsTime(),
+	}
+}
+
+// ReadBoundTarget checks that a live target still covers the original owner
+// lease. A renewed observation can cover that lease without extending it.
+func (r InstallationRegistry) ReadBoundTarget(ctx context.Context, binding InstallationScopeBinding) (*ioriv1.ControllerTarget, error) {
+	target, err := r.ReadTarget(ctx, binding.Scope)
+	if err != nil {
+		return nil, err
+	}
+	if !binding.coversLease(r.binding(binding.Scope, target)) {
+		return nil, dborderowner.ErrDenied
+	}
+	return target, nil
+}
+
+func (b InstallationScopeBinding) coversLease(current InstallationScopeBinding) bool {
+	if !time.Now().Before(b.ExpiresAt) || current.ExpiresAt.Before(b.ExpiresAt) {
+		return false
+	}
+	current.ExpiresAt = b.ExpiresAt
+	return current == b
 }
 
 func (b InstallationScopeBinding) evidence(pair dborderowner.ScopeEnrollment) ([]byte, error) {
@@ -166,16 +190,50 @@ func (r InstallationRegistry) ReconcileEnrollment(ctx context.Context, address s
 	}
 	ctx, cancel := context.WithDeadline(ctx, binding.ExpiresAt)
 	defer cancel()
-	var registrar *dborderowner.ScopeRegistrar
-	verifiers := r.verifiers(binding, func(ctx context.Context, pair dborderowner.ScopeEnrollment) (bool, error) {
-		return registrar.ConfirmAllocated(ctx, pair)
-	})
-	registrar, err = dborderowner.OpenScopeRegistrar(ctx, config, r.InstallationID, wal, verifiers)
+	registrar, err := r.openRegistrar(ctx, binding, config, wal)
 	if err != nil {
 		return ConfirmedScopeEnrollment{}, err
 	}
 	defer registrar.Close()
 	return r.enrollScope(ctx, binding, registrar)
+}
+
+// ConfirmEnrollment checks the current target, the native logins and the WAL
+// enrollment of a running session. It never allocates a replacement pair.
+func (r InstallationRegistry) ConfirmEnrollment(ctx context.Context, enrollment ConfirmedScopeEnrollment,
+	config *pgxpool.Config, wal store.WALAuthority,
+) error {
+	binding, err := r.observe(ctx, enrollment.Binding.Scope)
+	if err != nil {
+		return err
+	}
+	if !enrollment.Binding.coversLease(binding) {
+		return dborderowner.ErrDenied
+	}
+	proof, err := binding.evidence(enrollment.Enrollment)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithDeadline(ctx, enrollment.Binding.ExpiresAt)
+	defer cancel()
+	registrar, err := r.openRegistrar(ctx, binding, config, wal)
+	if err != nil {
+		return err
+	}
+	defer registrar.Close()
+	return registrar.ConfirmEnrolled(ctx, enrollment.Enrollment, proof)
+}
+
+func (r InstallationRegistry) openRegistrar(ctx context.Context, binding InstallationScopeBinding, config *pgxpool.Config,
+	wal store.WALAuthority,
+) (*dborderowner.ScopeRegistrar, error) {
+	var registrar *dborderowner.ScopeRegistrar
+	verifiers := r.verifiers(binding, func(ctx context.Context, pair dborderowner.ScopeEnrollment) (bool, error) {
+		return registrar.ConfirmAllocated(ctx, pair)
+	})
+	var err error
+	registrar, err = dborderowner.OpenScopeRegistrar(ctx, config, r.InstallationID, wal, verifiers)
+	return registrar, err
 }
 
 type installationScopeRegistrar interface {

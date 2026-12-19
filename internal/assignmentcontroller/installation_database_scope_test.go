@@ -299,3 +299,157 @@ func TestInstallationDatabaseScopeIsOptional(t *testing.T) {
 		t.Fatal("omitting database scope callback prevented workload scheduling")
 	}
 }
+
+func TestInstallationDatabaseOwnerLeaseHandoffAndShutdown(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		first, waiting := databaseScopeTestCandidate(1, 1, 1), databaseScopeTestCandidate(2, 1, 1)
+		worker := newInstallationDatabaseScopeWorker(func(_ context.Context, address fenceproof.Address) error {
+			if address != waiting.address() {
+				t.Errorf("unexpected passive registration for %v", address)
+			}
+			return nil
+		})
+		candidates := []targetCandidate{first, waiting}
+		now := time.Now()
+		lease := now.Add(installationDatabaseScopeTimeout + time.Second)
+		calls := make(chan fenceproof.Address, 4)
+		canceled := make(chan error, 2)
+		releaseFirst, releaseSecond := make(chan struct{}), make(chan struct{})
+		unblockFirst, unblockSecond := sync.OnceFunc(func() { close(releaseFirst) }), sync.OnceFunc(func() { close(releaseSecond) })
+		defer unblockFirst()
+		defer unblockSecond()
+		worker.open = func(attempt context.Context, address fenceproof.Address, generation, revision int64) (InstallationDatabaseSession, error) {
+			expiry, release := lease, releaseFirst
+			if address == waiting.address() {
+				expiry, release = lease.Add(time.Minute), releaseSecond
+			}
+			return InstallationDatabaseSession{ValidUntil: expiry, Run: func(owner context.Context) error {
+				deadline, _ := owner.Deadline()
+				if generation != 1 || revision != 1 || attempt.Err() != context.Canceled || owner.Err() != nil || !deadline.Equal(expiry) {
+					t.Error("owner inherited the registration attempt or lost the exact assignment lease")
+				}
+				calls <- address
+				<-owner.Done()
+				canceled <- owner.Err()
+				<-release
+				return owner.Err()
+			}}, nil
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			worker.run(ctx)
+		}()
+		worker.accept(now, candidates)
+		if address := <-calls; address != first.address() {
+			t.Fatalf("first owner = %v", address)
+		}
+		time.Sleep(installationDatabaseScopeTimeout)
+		worker.accept(time.Now(), candidates)
+		synctest.Wait()
+		if len(canceled) != 0 || len(calls) != 0 {
+			t.Fatal("an unchanged inventory or the registration timeout interrupted the owner")
+		}
+		time.Sleep(time.Second)
+		if err := <-canceled; err != context.DeadlineExceeded {
+			t.Fatalf("first owner stop = %v", err)
+		}
+		worker.accept(time.Now(), candidates)
+		synctest.Wait()
+		if len(calls) != 0 {
+			t.Fatal("another owner started before the expired owner drained")
+		}
+		unblockFirst()
+		if address := <-calls; address != waiting.address() {
+			t.Fatalf("owner after lease expiry = %v, want waiting scope", address)
+		}
+		cancel()
+		if err := <-canceled; err != context.Canceled {
+			t.Fatalf("second owner stop = %v", err)
+		}
+		synctest.Wait()
+		select {
+		case <-done:
+			t.Fatal("installation returned before its last database owner drained")
+		default:
+		}
+		unblockSecond()
+		<-done
+	})
+}
+
+func TestInstallationDatabaseOwnerDropsStaleRegistrationAndDrainsOnAssignmentChanges(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		first := databaseScopeTestCandidate(1, 1, 1)
+		revised := databaseScopeTestCandidate(1, 1, 2)
+		replaced := databaseScopeTestCandidate(1, 2, 2)
+		worker := newInstallationDatabaseScopeWorker(func(context.Context, fenceproof.Address) error {
+			t.Error("a replacement registered while its old scope was draining")
+			return nil
+		})
+		prepared := make(chan pair, 5)
+		started := make(chan pair, 5)
+		stopped := make(chan pair, 5)
+		unblockRegistration := make(chan struct{})
+		unblockRevision := make(chan struct{})
+		finishRegistration, finishRevision := sync.OnceFunc(func() { close(unblockRegistration) }), sync.OnceFunc(func() { close(unblockRevision) })
+		defer finishRegistration()
+		defer finishRevision()
+		var attempts int
+		worker.open = func(ctx context.Context, _ fenceproof.Address, generation, revision int64) (InstallationDatabaseSession, error) {
+			version := pair{Generation: generation, Revision: revision}
+			prepared <- version
+			attempts++
+			if attempts == 1 {
+				<-ctx.Done()
+				<-unblockRegistration
+			}
+			return InstallationDatabaseSession{ValidUntil: time.Now().Add(time.Minute), Run: func(owner context.Context) error {
+				started <- version
+				<-owner.Done()
+				stopped <- version
+				if version == revised.version() {
+					<-unblockRevision
+				}
+				return nil
+			}}, nil
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			worker.run(ctx)
+		}()
+		worker.accept(time.Now(), []targetCandidate{first})
+		if version := <-prepared; version != first.version() {
+			t.Fatalf("initial preparation = %+v", version)
+		}
+		worker.accept(time.Now(), []targetCandidate{revised})
+		finishRegistration()
+		if version := <-started; version != revised.version() {
+			t.Fatalf("stale registration started owner %+v", version)
+		}
+		<-prepared
+		worker.accept(time.Now(), []targetCandidate{replaced})
+		if version := <-stopped; version != revised.version() {
+			t.Fatalf("generation change stopped %+v", version)
+		}
+		synctest.Wait()
+		if len(prepared) != 0 || len(started) != 0 {
+			t.Fatal("replacement raced the drain")
+		}
+		finishRevision()
+		if version := <-started; version != replaced.version() {
+			t.Fatalf("replacement started %+v", version)
+		}
+		worker.accept(time.Now(), nil)
+		if version := <-stopped; version != replaced.version() {
+			t.Fatalf("withdrawal stopped %+v", version)
+		}
+		cancel()
+		<-done
+	})
+}

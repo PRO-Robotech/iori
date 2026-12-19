@@ -12,8 +12,10 @@ import (
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/assignmentcontroller"
+	"github.com/PRO-Robotech/iori/internal/dborderbridge"
 	"github.com/PRO-Robotech/iori/internal/dbordereffect"
 	"github.com/PRO-Robotech/iori/internal/effectreadback"
+	"github.com/PRO-Robotech/iori/internal/fenceproof"
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
@@ -64,6 +66,7 @@ type loadedAssignmentInstallationWorkload struct {
 	materialCreates      *nativeadmission.MaterialCreateRegistry
 	managedHTTPSRuntime  *assignmentManagedHTTPSRuntime
 	databaseAdmission    *dbordereffect.CNPGInstallationAdmission
+	databaseOrderRuntime AssignmentDatabaseOrderRuntimeFactory
 	deploymentCredential kubeobserve.CredentialProvider
 	effectCredential     kubeobserve.CredentialProvider
 	federationCredential kubeobserve.CredentialProvider
@@ -229,12 +232,27 @@ func (w *loadedAssignmentInstallationWorkload) factory(ctx context.Context, cfg 
 				deploymentUID, w.materialCreates.Begin)
 		}
 	}
-	reconcileDatabase, err := w.databaseOrderReconciler(cfg, transport, targets)
+	registry, err := w.databaseOrderRegistry(cfg, transport, targets)
 	if err != nil {
 		return assignmentcontroller.InstallationWorkloadFactory{}, err
 	}
+	var reconcileDatabase func(context.Context, fenceproof.Address) error
+	var openDatabase func(context.Context, fenceproof.Address, int64, int64) (assignmentcontroller.InstallationDatabaseSession, error)
+	if registry != nil {
+		enroll := func(ctx context.Context, address fenceproof.Address) (dborderbridge.ConfirmedScopeEnrollment, error) {
+			return w.reconcileDatabaseOrderScope(ctx, registry, address)
+		}
+		reconcileDatabase = func(ctx context.Context, address fenceproof.Address) error {
+			_, err := enroll(ctx, address)
+			return err
+		}
+		if w.databaseOrderRuntime != nil {
+			openDatabase = w.openDatabaseOrderScope(cfg, registry, enroll)
+		}
+	}
 	return assignmentcontroller.InstallationWorkloadFactory{
 		ReconcileDatabaseScope: reconcileDatabase,
+		OpenDatabaseScope:      openDatabase,
 		ProvisionIdentity:      provisioner.Ensure,
 		Build: func(ctx context.Context, scope ownercontrol.Scope, component string, identity kubeobserve.ProfileIdentityQuery,
 		) (assignmentcontroller.InstallationWorkloadEnrollment, error) {

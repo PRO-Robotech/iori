@@ -13,6 +13,7 @@ import (
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
@@ -65,6 +66,47 @@ func TestInstallationRegistryRequiresExactLiveFederation(t *testing.T) {
 			tc.edit(f)
 			if _, err := r.observe(t.Context(), pair.Scope); err == nil {
 				t.Fatal("accepted incomplete or mismatched target")
+			}
+		})
+	}
+}
+
+func TestInstallationRegistryKeepsOwnerOnExactConfirmedAssignment(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		edit func(*ioriv1.ControllerTarget, InstallationScopeBinding)
+		want error
+	}{
+		{"renewed identity", func(target *ioriv1.ControllerTarget, binding InstallationScopeBinding) {
+			target.LiveWorkloadIdentity.ExpiresAt = timestamppb.New(binding.ExpiresAt.Add(time.Minute))
+		}, nil},
+		{"shorter identity lease", func(target *ioriv1.ControllerTarget, binding InstallationScopeBinding) {
+			target.LiveWorkloadIdentity.ExpiresAt = timestamppb.New(binding.ExpiresAt.Add(-time.Second))
+		}, dborderowner.ErrDenied},
+		{"changed identity client", func(target *ioriv1.ControllerTarget, _ InstallationScopeBinding) {
+			target.LiveWorkloadIdentity.ClientId = "soc00000000000000002"
+		}, dborderowner.ErrDenied},
+		{"new revision", func(target *ioriv1.ControllerTarget, binding InstallationScopeBinding) {
+			target.Target.Revision = proto.Int64(binding.Revision + 1)
+			target.Current.Revision = binding.Revision + 1
+		}, dborderowner.ErrDenied},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			registry, fixture, pair := registryFixture(t)
+			binding, err := registry.observe(t.Context(), pair.Scope)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tc.edit(fixture.target, binding)
+			target, err := registry.ReadBoundTarget(t.Context(), binding)
+			if !errors.Is(err, tc.want) || (target == nil) != (tc.want != nil) {
+				t.Fatalf("bound target = %v, error = %v", target != nil, err)
+			}
+			if tc.want != nil {
+				confirmed := ConfirmedScopeEnrollment{Enrollment: pair, Binding: binding}
+				if err := registry.ConfirmEnrollment(t.Context(), confirmed, nil, nil); !errors.Is(err, tc.want) {
+					t.Fatalf("changed authority reached registrar: %v", err)
+				}
 			}
 		})
 	}

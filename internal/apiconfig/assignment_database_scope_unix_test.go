@@ -69,7 +69,7 @@ func TestDatabaseRegistryBeforeFirstWorkload(t *testing.T) {
 	w.embedded.pin.Target.TargetID = owner.TargetID
 	transport := controllerclient.Config{ControllerID: cfg.Iori.ControllerID, AccountID: cfg.Iori.AccountID}
 	targets := databaseStartupTargets{controller: transport.ControllerID, home: transport.AccountID}
-	if reconcile, err := w.databaseOrderReconciler(cfg, transport, targets); err != nil || reconcile == nil {
+	if registry, err := w.databaseOrderRegistry(cfg, transport, targets); err != nil || registry == nil {
 		t.Fatalf("installed controller could not register before its first tenant: %v", err)
 	}
 	for _, tc := range []struct{ name, cluster, controller, home string }{
@@ -82,7 +82,7 @@ func TestDatabaseRegistryBeforeFirstWorkload(t *testing.T) {
 			other := w
 			other.config.ClusterID = tc.cluster
 			reader := databaseStartupTargets{controller: tc.controller, home: tc.home}
-			if reconcile, err := other.databaseOrderReconciler(cfg, transport, reader); err == nil || reconcile != nil {
+			if registry, err := other.databaseOrderRegistry(cfg, transport, reader); err == nil || registry != nil {
 				t.Fatal("foreign or incomplete federation accepted at startup")
 			}
 		})

@@ -5,22 +5,33 @@ package apiconfig
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/PRO-Robotech/iori/internal/dborderbridge"
 	"github.com/PRO-Robotech/iori/internal/dbordereffect"
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
+	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
+
+// AssignmentDatabaseOrderRuntimeFactory supplies scoped effect authorities
+// for a confirmed enrollment. It uses ctx only to prepare the configuration.
+// The installation supplies Targets, PostgreSQL, WAL, CNPG writer credentials
+// and the shared CNPG admission listener.
+type AssignmentDatabaseOrderRuntimeFactory func(ctx context.Context, enrollment dborderbridge.ConfirmedScopeEnrollment) (NativeDatabaseOrderRuntime, time.Time, error)
 
 // The installation supplies this session after confirming the current scope
 // enrollment. Its context is canceled on withdrawal or replacement. A new
 // session can take over after the previous call has returned and drained.
 type assignmentDatabaseOwnerSession struct {
 	Enrollment dborderowner.ScopeEnrollment
+	Binding    dborderbridge.InstallationScopeBinding
 	ValidUntil time.Time
 	Runtime    NativeDatabaseOrderRuntime
 }
@@ -49,7 +60,7 @@ func (w *loadedAssignmentInstallationWorkload) runDatabaseOrderOwner(ctx context
 		Workload: owner.InstallationWorkload, Targets: owner.Targets,
 	}
 	read, endRead := context.WithTimeout(ctx, runtime.DiscoveryTimeout)
-	target, err := registry.ReadTarget(read, scope)
+	_, err = registry.ReadBoundTarget(read, session.Binding)
 	if err == nil {
 		err = read.Err()
 	}
@@ -57,9 +68,37 @@ func (w *loadedAssignmentInstallationWorkload) runDatabaseOrderOwner(ctx context
 	if err != nil {
 		return err
 	}
-	ctx, cancelIdentity := context.WithDeadline(ctx, target.GetLiveWorkloadIdentity().GetExpiresAt().AsTime())
-	defer cancelIdentity()
+	ctx, stop := context.WithCancel(ctx)
+	defer stop()
+	runtime.Owner.Targets = &assignmentDatabaseSessionTargets{registry: registry, binding: session.Binding, lifetime: ctx, stop: stop}
 	return runNativeDatabaseOrderOwner(ctx, runtime, w.databaseAdmission)
+}
+
+// Native reconciliation and admission make their own target reads. Constrain
+// each to the confirmed assignment even before discovery sees a newer listing.
+type assignmentDatabaseSessionTargets struct {
+	registry dborderbridge.InstallationRegistry
+	binding  dborderbridge.InstallationScopeBinding
+	lifetime context.Context
+	stop     context.CancelFunc
+}
+
+func (t *assignmentDatabaseSessionTargets) BoundController() (string, string) {
+	return t.registry.Targets.BoundController()
+}
+
+func (t *assignmentDatabaseSessionTargets) GetTarget(ctx context.Context, environment string) (*ioriv1.ControllerTarget, error) {
+	if environment != t.binding.Scope.Address.EnvironmentID || t.lifetime.Err() != nil {
+		return nil, status.Error(codes.PermissionDenied, "database owner session cannot read this target")
+	}
+	target, err := t.registry.ReadBoundTarget(ctx, t.binding)
+	if errors.Is(err, dborderowner.ErrDenied) {
+		t.stop()
+	}
+	if t.lifetime.Err() != nil {
+		return nil, status.Error(codes.PermissionDenied, "database owner session has ended")
+	}
+	return target, err
 }
 
 func (w *loadedAssignmentInstallationWorkload) databaseOrderOwnerRuntime(cfg assignmentControllerConfig,
@@ -71,15 +110,15 @@ func (w *loadedAssignmentInstallationWorkload) databaseOrderOwnerRuntime(cfg ass
 		return empty, dborderowner.ErrUnavailable
 	}
 	if !validDatabaseMetadataScope(scope) || scope.InstallationID != cfg.InstallationID || scope.Address.AccountID == cfg.Iori.AccountID ||
-		session.Enrollment.Scope != scope {
+		session.Enrollment.Scope != scope || session.Binding.Scope != scope {
 		return empty, dborderowner.ErrDenied
 	}
 	runtime := session.Runtime
 	owner := &runtime.Owner
-	if runtime.Admission != (ControllerListener{}) || owner.Database != nil || owner.WAL != nil || owner.CNPG.Writer.Credentials != nil {
+	if runtime.Admission != (ControllerListener{}) || runtime.Provider != nil || owner.Database != nil || owner.WAL != nil || owner.CNPG.Writer.Credentials != nil {
 		return empty, dborderowner.ErrInvalid
 	}
-	if !time.Now().Before(session.ValidUntil) || owner.Targets == nil {
+	if !time.Now().Before(session.ValidUntil) || session.ValidUntil.After(session.Binding.ExpiresAt) || owner.Targets == nil {
 		return empty, dborderowner.ErrUnavailable
 	}
 	profile := w.config.DatabaseOrderRegistry

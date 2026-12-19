@@ -17,10 +17,49 @@ import (
 
 	"github.com/PRO-Robotech/iori/internal/dborderbridge"
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
+	"github.com/PRO-Robotech/iori/internal/fenceproof"
 	"github.com/PRO-Robotech/iori/internal/walauthority"
 	"github.com/PRO-Robotech/iori/internal/workloadplanapproval"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
+
+func TestConfirmedAssignmentStartsBoundNativeOwner(t *testing.T) {
+	f := newAssignmentDatabaseOwnerFixture(t)
+	f.cfg.PollInterval, f.cfg.Timeout = Duration(time.Second), Duration(time.Second)
+	f.session.Binding.Generation, f.session.Binding.Revision = 1, 2
+	confirmed := dborderbridge.ConfirmedScopeEnrollment{Binding: f.session.Binding, Enrollment: f.session.Enrollment}
+	reader, runtime := f.targets, f.session.Runtime
+	runtime.Owner.Targets = nil
+	registry := &dborderbridge.InstallationRegistry{InstallationID: f.cfg.InstallationID, Targets: reader}
+	attempt, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	address := fenceproof.Address(f.scope.Address)
+	open := f.workload.openDatabaseOrderScope(f.cfg, registry, func(ctx context.Context, got fenceproof.Address) (dborderbridge.ConfirmedScopeEnrollment, error) {
+		if ctx != attempt || got != address {
+			t.Fatal("scope did not reach the bounded enrollment callback")
+		}
+		return confirmed, nil
+	})
+	buildCalls := 0
+	f.workload.databaseOrderRuntime = func(ctx context.Context, got dborderbridge.ConfirmedScopeEnrollment) (NativeDatabaseOrderRuntime, time.Time, error) {
+		if ctx != attempt || got != confirmed {
+			t.Fatal("runtime builder lost the confirmed enrollment")
+		}
+		buildCalls++
+		return runtime, f.session.ValidUntil.Add(time.Hour), nil
+	}
+	if stale, err := open(attempt, address, 1, 1); !errors.Is(err, dborderowner.ErrDenied) || stale.Run != nil || buildCalls != 0 {
+		t.Fatalf("stale listing reached runtime factory: %v", err)
+	}
+	owner, err := open(attempt, address, 1, 2)
+	if err != nil || buildCalls != 1 || !owner.ValidUntil.Equal(f.session.Binding.ExpiresAt) {
+		t.Fatalf("confirmed enrollment did not open a bounded owner: %v", err)
+	}
+	cancel()
+	if err := owner.Run(t.Context()); !errors.Is(err, dborderowner.ErrDenied) || f.targets.calls != 1 {
+		t.Fatalf("real owner did not recheck revoked access independently of the canceled registration context: %v", err)
+	}
+}
 
 func TestAssignmentDatabaseOwnerUsesInstalledWriterSession(t *testing.T) {
 	f := newAssignmentDatabaseOwnerFixture(t)
@@ -76,6 +115,9 @@ func TestAssignmentDatabaseOwnerRejectsForeignSessions(t *testing.T) {
 		{"foreign registry scope", func(f *assignmentDatabaseOwnerFixture) {
 			f.session.Runtime.Owner.Registry.Scope.Address.EnvironmentID = "ien-00000000000000002"
 		}, dborderowner.ErrDenied},
+		{"foreign registration binding", func(f *assignmentDatabaseOwnerFixture) {
+			f.session.Binding.Scope.Address.EnvironmentID = "ien-00000000000000002"
+		}, dborderowner.ErrDenied},
 		{"foreign writer namespace lifetime", func(f *assignmentDatabaseOwnerFixture) {
 			f.session.Runtime.Owner.CNPG.Writer.Namespace.NamespaceUID = "00000000-0000-4000-8000-000000000004"
 		}, dborderowner.ErrDenied},
@@ -94,6 +136,12 @@ func TestAssignmentDatabaseOwnerRejectsForeignSessions(t *testing.T) {
 		{"external admission listener", func(f *assignmentDatabaseOwnerFixture) {
 			f.session.Runtime.Admission.Address = "127.0.0.1:9444"
 		}, dborderowner.ErrInvalid},
+		{"provider listener", func(f *assignmentDatabaseOwnerFixture) {
+			f.session.Runtime.Provider = &NativeDatabaseProviderRuntime{}
+		}, dborderowner.ErrInvalid},
+		{"lease outlives enrollment", func(f *assignmentDatabaseOwnerFixture) {
+			f.session.ValidUntil = f.session.Binding.ExpiresAt.Add(time.Second)
+		}, dborderowner.ErrUnavailable},
 		{"expired session", func(f *assignmentDatabaseOwnerFixture) { f.session.ValidUntil = time.Now().Add(-time.Minute) }, dborderowner.ErrUnavailable},
 		{"missing mounted admission", func(f *assignmentDatabaseOwnerFixture) { f.workload.databaseAdmission = nil }, dborderowner.ErrUnavailable},
 	} {
@@ -148,9 +196,11 @@ func newAssignmentDatabaseOwnerFixture(t *testing.T) *assignmentDatabaseOwnerFix
 		TargetID: workload.owner.TargetID, ComponentID: workload.owner.WorkloadComponentID, RequiredPlatforms: []string{"linux/amd64"},
 	}
 	runtime.Owner.Registry = dborderowner.Config{Scope: scope, ClusterID: namespace.ClusterID, NamespaceUID: namespace.NamespaceUID, EnvironmentScoped: true}
+	expires := time.Now().Add(time.Minute)
 	return &assignmentDatabaseOwnerFixture{t: t, workload: workload, scope: scope, targets: targets,
 		cfg: assignmentControllerConfig{InstallationID: scope.InstallationID, Iori: assignmentControllerIori{ControllerID: controller, AccountID: home}},
-		session: assignmentDatabaseOwnerSession{Runtime: runtime, ValidUntil: time.Now().Add(time.Minute),
+		session: assignmentDatabaseOwnerSession{Runtime: runtime, ValidUntil: expires,
+			Binding: dborderbridge.InstallationScopeBinding{Scope: scope, ExpiresAt: expires},
 			Enrollment: dborderowner.ScopeEnrollment{Scope: scope, Generation: 1,
 				Writer: dborderowner.ScopeLogin{Name: writer, OID: 10}, Reader: dborderowner.ScopeLogin{Name: reader, OID: 20}}},
 	}

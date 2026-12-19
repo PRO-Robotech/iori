@@ -20,9 +20,10 @@ const (
 
 type installationDatabaseScopeEntry struct {
 	address    fenceproof.Address
-	generation int64
-	due        time.Time // Zero once registration succeeds for this lifetime.
+	version    pair
+	due        time.Time
 	retryDelay time.Duration
+	registered bool
 }
 
 // The scheduler publishes one current inventory and coalesces wakeups. Each
@@ -30,6 +31,7 @@ type installationDatabaseScopeEntry struct {
 // cannot satisfy a removal and reappearance that happened while it was running.
 type installationDatabaseScopeWorker struct {
 	reconcile func(context.Context, fenceproof.Address) error
+	open      func(context.Context, fenceproof.Address, int64, int64) (InstallationDatabaseSession, error)
 	wake      chan struct{}
 
 	mu       sync.Mutex
@@ -37,6 +39,9 @@ type installationDatabaseScopeWorker struct {
 	listedAt time.Time
 	running  *installationDatabaseScopeEntry
 	cancel   context.CancelFunc
+	serving  *installationDatabaseScopeEntry
+	revoke   context.CancelFunc
+	owners   sync.WaitGroup
 }
 
 func newInstallationDatabaseScopeWorker(reconcile func(context.Context, fenceproof.Address) error) *installationDatabaseScopeWorker {
@@ -60,17 +65,24 @@ func (w *installationDatabaseScopeWorker) accept(now time.Time, candidates []tar
 		if !candidate.foreign || candidate.summary.GetMode() != activeMode || candidate.summary.GetRevision() <= 0 {
 			continue
 		}
-		address, generation := candidate.address(), candidate.summary.GetGeneration()
+		address, version := candidate.address(), candidate.version()
 		entry := w.latest[address]
-		if entry == nil || entry.generation != generation {
-			entry = &installationDatabaseScopeEntry{address: address, generation: generation, due: now}
+		if entry == nil || entry.version.Generation != version.Generation || (w.open != nil && entry.version != version) {
+			entry = &installationDatabaseScopeEntry{address: address, version: version, due: now}
 		}
 		latest[address] = entry
 	}
 	if w.running != nil && latest[w.running.address] != w.running {
 		w.cancel()
 	}
+	if w.serving != nil && latest[w.serving.address] != w.serving {
+		w.revoke()
+	}
 	w.latest, w.listedAt = latest, now
+	w.signal()
+}
+
+func (w *installationDatabaseScopeWorker) signal() {
 	select {
 	case w.wake <- struct{}{}:
 	default:
@@ -78,8 +90,9 @@ func (w *installationDatabaseScopeWorker) accept(now time.Time, candidates []tar
 }
 
 func (w *installationDatabaseScopeWorker) run(ctx context.Context) {
+	defer w.owners.Wait()
 	for ctx.Err() == nil {
-		entry, attempt := w.next(ctx)
+		entry, attempt, acquire := w.next(ctx)
 		if entry == nil {
 			select {
 			case <-ctx.Done():
@@ -87,22 +100,32 @@ func (w *installationDatabaseScopeWorker) run(ctx context.Context) {
 			}
 			continue
 		}
+		var session InstallationDatabaseSession
 		err := attempt.Err()
 		if err == nil {
-			err = w.reconcile(attempt, entry.address)
+			if acquire {
+				session, err = w.open(attempt, entry.address, entry.version.Generation, entry.version.Revision)
+			} else {
+				err = w.reconcile(attempt, entry.address)
+			}
 		}
-		if w.finish(ctx, entry, err != nil || attempt.Err() != nil) {
+		if w.finish(ctx, entry, session, acquire, err != nil || attempt.Err() != nil) {
 			slog.WarnContext(ctx, "installation database scope reconciliation failed")
 		}
 	}
 }
 
-func (w *installationDatabaseScopeWorker) next(ctx context.Context) (*installationDatabaseScopeEntry, context.Context) {
+func (w *installationDatabaseScopeWorker) next(ctx context.Context) (*installationDatabaseScopeEntry, context.Context, bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	var selected *installationDatabaseScopeEntry
 	for _, entry := range w.latest {
 		if entry.due.IsZero() || entry.due.After(w.listedAt) {
+			continue
+		}
+		// Other environments can register while one owner occupies the slot.
+		// An environment being drained cannot register the next lifetime.
+		if w.serving != nil && (entry.registered || entry.address.EnvironmentID == w.serving.address.EnvironmentID) {
 			continue
 		}
 		// Oldest due first, including environments waiting for their first
@@ -113,14 +136,16 @@ func (w *installationDatabaseScopeWorker) next(ctx context.Context) (*installati
 		}
 	}
 	if selected == nil {
-		return nil, nil
+		return nil, nil, false
 	}
 	attempt, cancel := context.WithTimeout(ctx, installationDatabaseScopeTimeout)
 	w.running, w.cancel = selected, cancel
-	return selected, attempt
+	return selected, attempt, w.open != nil && w.serving == nil
 }
 
-func (w *installationDatabaseScopeWorker) finish(ctx context.Context, entry *installationDatabaseScopeEntry, failed bool) bool {
+func (w *installationDatabaseScopeWorker) finish(ctx context.Context, entry *installationDatabaseScopeEntry,
+	session InstallationDatabaseSession, acquire, failed bool,
+) bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.cancel()
@@ -128,11 +153,52 @@ func (w *installationDatabaseScopeWorker) finish(ctx context.Context, entry *ins
 	if ctx.Err() != nil || w.latest[entry.address] != entry {
 		return false
 	}
-	if !failed {
-		entry.due = time.Time{}
-		return false
+	if failed || (acquire && (session.Run == nil || !time.Now().Before(session.ValidUntil))) {
+		entry.backoff()
+		return true
 	}
+	entry.registered = true
+	if w.open == nil {
+		entry.due = time.Time{}
+	}
+	if acquire {
+		lifetime, revoke := context.WithDeadline(ctx, session.ValidUntil)
+		w.serving, w.revoke = entry, revoke
+		w.owners.Go(func() {
+			w.serve(lifetime, revoke, entry, session.Run)
+		})
+	}
+	return false
+}
+
+func (w *installationDatabaseScopeWorker) serve(ctx context.Context, cancel context.CancelFunc,
+	entry *installationDatabaseScopeEntry, run func(context.Context) error,
+) {
+	if ctx.Err() == nil {
+		_ = run(ctx)
+	}
+	stop := ctx.Err()
+	cancel()
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.serving, w.revoke = nil, nil
+	if w.latest[entry.address] == entry {
+		// An unchanged scope goes behind any environment already waiting.
+		// A worker that returned before expiry waits for a later inventory
+		// and backs off, even when the runtime returned no error.
+		if stop == context.DeadlineExceeded {
+			entry.retryDelay, entry.due = 0, time.Now()
+		} else {
+			entry.backoff()
+			if stop == nil {
+				slog.WarnContext(ctx, "installation database owner stopped before its lease expired")
+			}
+		}
+	}
+	w.signal()
+}
+
+func (entry *installationDatabaseScopeEntry) backoff() {
 	entry.retryDelay = min(max(2*entry.retryDelay, installationDatabaseScopeRetryDelay), installationDatabaseScopeRetryCap)
 	entry.due = time.Now().Add(entry.retryDelay)
-	return true
 }

@@ -8,10 +8,14 @@ import (
 	"crypto/x509"
 	"errors"
 	"slices"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"golang.org/x/sync/errgroup"
 
+	"github.com/PRO-Robotech/iori/internal/assignmentcontroller"
 	"github.com/PRO-Robotech/iori/internal/dborderbridge"
+	"github.com/PRO-Robotech/iori/internal/dborderowner"
 	"github.com/PRO-Robotech/iori/internal/fenceproof"
 	"github.com/PRO-Robotech/iori/internal/store"
 	"github.com/PRO-Robotech/iori/internal/workloadfederation"
@@ -23,9 +27,9 @@ type assignmentDatabaseOrderRegistry struct {
 	RequiredPlatforms []string `json:"requiredPlatforms"`
 }
 
-func (w *loadedAssignmentInstallationWorkload) databaseOrderReconciler(cfg assignmentControllerConfig, transport controllerclient.Config,
+func (w *loadedAssignmentInstallationWorkload) databaseOrderRegistry(cfg assignmentControllerConfig, transport controllerclient.Config,
 	targets workloadfederation.ActiveTargetReader,
-) (func(context.Context, fenceproof.Address) error, error) {
+) (*dborderbridge.InstallationRegistry, error) {
 	profile := w.config.DatabaseOrderRegistry
 	if profile == nil {
 		return nil, nil
@@ -44,28 +48,104 @@ func (w *loadedAssignmentInstallationWorkload) databaseOrderReconciler(cfg assig
 		preparation.clusterID == "" || preparation.clusterID != w.config.ClusterID || preparation.material.VaultAudience == "" {
 		return nil, errors.New("database registry controller or federation binding mismatch")
 	}
-	registry := dborderbridge.InstallationRegistry{
+	return &dborderbridge.InstallationRegistry{
 		InstallationID: cfg.InstallationID, ControllerID: controller, HomeAccountID: home, ClusterID: w.config.ClusterID,
 		VaultAudience: preparation.material.VaultAudience, Targets: reader, Workload: dborderbridge.InstallationWorkloadTarget{
 			TargetID: w.owner.TargetID, ComponentID: w.owner.WorkloadComponentID, RequiredPlatforms: slices.Clone(profile.RequiredPlatforms),
 		},
-	}
+	}, nil
+}
+
+func (w *loadedAssignmentInstallationWorkload) databaseOrderRegistrar() (*pgxpool.Config, error) {
 	// The same component certificate is mapped to a separate, non-inheriting
 	// registrar login. Load the projected key pair afresh for each operation.
-	return func(ctx context.Context, address fenceproof.Address) error {
-		database, err := w.embedded.effect.Database.Load()
+	database, err := w.embedded.effect.Database.Load()
+	if err != nil {
+		return nil, err
+	}
+	return assignmentRegistrarDatabase(database)
+}
+
+func (w *loadedAssignmentInstallationWorkload) reconcileDatabaseOrderScope(ctx context.Context, registry *dborderbridge.InstallationRegistry,
+	address fenceproof.Address,
+) (dborderbridge.ConfirmedScopeEnrollment, error) {
+	database, err := w.databaseOrderRegistrar()
+	if err != nil {
+		return dborderbridge.ConfirmedScopeEnrollment{}, err
+	}
+	return registry.ReconcileEnrollment(ctx, store.Address(address), database, w.embedded.wal)
+}
+
+func (w *loadedAssignmentInstallationWorkload) openDatabaseOrderScope(cfg assignmentControllerConfig, registry *dborderbridge.InstallationRegistry,
+	reconcile func(context.Context, fenceproof.Address) (dborderbridge.ConfirmedScopeEnrollment, error),
+) func(context.Context, fenceproof.Address, int64, int64) (assignmentcontroller.InstallationDatabaseSession, error) {
+	return func(ctx context.Context, address fenceproof.Address, generation, revision int64) (assignmentcontroller.InstallationDatabaseSession, error) {
+		var empty assignmentcontroller.InstallationDatabaseSession
+		confirmed, err := reconcile(ctx, address)
 		if err != nil {
-			return err
+			return empty, err
 		}
-		registrar, err := assignmentRegistrarDatabase(database)
+		binding := confirmed.Binding
+		scope := dborderowner.Scope{InstallationID: registry.InstallationID, Address: store.Address(address)}
+		if binding.Scope != scope || confirmed.Enrollment.Scope != scope || binding.Generation != generation || binding.Revision != revision {
+			return empty, dborderowner.ErrDenied
+		}
+		runtime, expires, err := w.databaseOrderRuntime(ctx, confirmed)
 		if err != nil {
-			return err
+			return empty, err
 		}
-		// This callback is a bounded registration attempt. The confirmed pair
-		// and binding are the inputs for a separate assignment lifetime.
-		_, err = registry.ReconcileEnrollment(ctx, store.Address(address), registrar, w.embedded.wal)
-		return err
-	}, nil
+		if runtime.Owner.Targets != nil {
+			return empty, dborderowner.ErrInvalid
+		}
+		runtime.Owner.Targets = registry.Targets
+		if binding.ExpiresAt.Before(expires) {
+			expires = binding.ExpiresAt
+		}
+		if ctx.Err() != nil || !time.Now().Before(expires) {
+			return empty, dborderowner.ErrUnavailable
+		}
+		return assignmentcontroller.InstallationDatabaseSession{ValidUntil: expires, Run: func(lifetime context.Context) error {
+			session := assignmentDatabaseOwnerSession{Enrollment: confirmed.Enrollment, Binding: binding, ValidUntil: expires, Runtime: runtime}
+			running, stop := context.WithCancel(lifetime)
+			defer stop()
+			group, running := errgroup.WithContext(running)
+			group.Go(func() error {
+				defer stop()
+				return w.runDatabaseOrderOwner(running, cfg, scope, session)
+			})
+			group.Go(func() error {
+				return confirmAssignmentDatabaseSession(running, cfg.PollInterval.Value(), cfg.Timeout.Value(), func(read context.Context) error {
+					database, err := w.databaseOrderRegistrar()
+					if err != nil {
+						return err
+					}
+					return registry.ConfirmEnrollment(read, confirmed, database, w.embedded.wal)
+				})
+			})
+			return group.Wait()
+		}}, nil
+	}
+}
+
+func confirmAssignmentDatabaseSession(ctx context.Context, interval, budget time.Duration, confirm func(context.Context) error) error {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-ticker.C:
+			read, cancel := context.WithTimeout(ctx, budget)
+			err := confirm(read)
+			if err == nil {
+				err = read.Err()
+			}
+			cancel()
+			if err != nil {
+				return err
+			}
+		}
+	}
 }
 
 func assignmentRegistrarDatabase(config *pgxpool.Config) (*pgxpool.Config, error) {

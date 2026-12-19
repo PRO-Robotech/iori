@@ -170,6 +170,24 @@ type AssignmentControllerRuntime struct {
 // credential issuance independently of Iori. An enrolled Account starts the
 // same discovery loop even when it has no Projects with assignments yet.
 func OpenAssignmentController(ctx context.Context, path string, installationProbe bool) (*AssignmentControllerRuntime, error) {
+	return openAssignmentController(ctx, path, installationProbe, nil)
+}
+
+// OpenAssignmentControllerWithDatabaseOrders connects an installed database
+// provider to the native installation poll. The factory supplies trusted
+// effect authorities for each confirmed scope and a finite runtime lease.
+func OpenAssignmentControllerWithDatabaseOrders(ctx context.Context, path string, installationProbe bool,
+	build AssignmentDatabaseOrderRuntimeFactory,
+) (*AssignmentControllerRuntime, error) {
+	if build == nil {
+		return nil, errors.New("assignment controller requires a database order runtime factory")
+	}
+	return openAssignmentController(ctx, path, installationProbe, build)
+}
+
+func openAssignmentController(ctx context.Context, path string, installationProbe bool,
+	build AssignmentDatabaseOrderRuntimeFactory,
+) (*AssignmentControllerRuntime, error) {
 	raw, err := readMaterial(path, 4<<20, false)
 	if err != nil {
 		return nil, errors.New("could not read trusted assignment controller configuration")
@@ -187,6 +205,10 @@ func OpenAssignmentController(ctx context.Context, path string, installationProb
 	if cfg.Version != 1 || !installationIDPattern.MatchString(cfg.InstallationID) ||
 		budget <= 0 || budget > 30*time.Second || cfg.PollInterval.Value() < time.Second || cfg.PollInterval.Value() > time.Minute {
 		return nil, errors.New("invalid assignment controller startup configuration")
+	}
+	if build != nil && (cfg.ColdStart || cfg.AccountTemplate == nil || cfg.AccountTemplate.InstallationWorkload == nil ||
+		cfg.AccountTemplate.InstallationWorkload.DatabaseOrderRegistry == nil) {
+		return nil, errors.New("database order runtime requires the installed assignment database registry")
 	}
 	if cfg.ColdStart {
 		return cfg.openColdStart(ctx, budget, installationProbe)
@@ -232,6 +254,7 @@ func OpenAssignmentController(ctx context.Context, path string, installationProb
 	var closeInstallationWorkload func()
 	started := false
 	if workload != nil {
+		workload.databaseOrderRuntime = build
 		closeInstallationWorkload = sync.OnceFunc(workload.embedded.close)
 		defer func() {
 			if !started {

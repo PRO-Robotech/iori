@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"time"
 
 	"github.com/PRO-Robotech/iori/internal/fenceproof"
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
@@ -32,6 +33,17 @@ type InstallationWorkloadFactory struct {
 	// The controller calls it serially and independently of workload effects.
 	// It must be idempotent and honor context cancellation.
 	ReconcileDatabaseScope func(context.Context, fenceproof.Address) error
+
+	// OpenDatabaseScope reconfirms enrollment and prepares a scoped owner.
+	// Its operation context ends before Run starts on the installation lease.
+	OpenDatabaseScope func(context.Context, fenceproof.Address, int64, int64) (InstallationDatabaseSession, error)
+}
+
+// InstallationDatabaseSession occupies the installation's single database
+// admission slot until Run returns, including after its context is canceled.
+type InstallationDatabaseSession struct {
+	ValidUntil time.Time
+	Run        func(context.Context) error
 }
 
 // InstallationWorkloadEnrollment supplies one slot and its exact owner.

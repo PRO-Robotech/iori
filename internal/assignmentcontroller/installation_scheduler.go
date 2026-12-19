@@ -96,6 +96,7 @@ func (c *Controller) runNativeInstallation(ctx context.Context, interval time.Du
 		databaseScopes: newInstallationDatabaseScopeWorker(c.account.workloadFactory.ReconcileDatabaseScope),
 	}
 	if scheduler.databaseScopes != nil {
+		scheduler.databaseScopes.open = c.account.workloadFactory.OpenDatabaseScope
 		workers.Go(func() { scheduler.databaseScopes.run(ctx) })
 	}
 
