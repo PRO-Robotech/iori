@@ -160,6 +160,26 @@ func TestProjectCreateFollowsKanameProtobufContract(t *testing.T) {
 	}
 }
 
+func TestProjectGrantListUsesPinnedKanameScopeContract(t *testing.T) {
+	method := iamv1.File_kaname_cloud_iam_v1_access_binding_service_proto.Services().ByName("AccessBindingService").Methods().ByName("ListByScope")
+	options := method.Options()
+	binding, _ := proto.GetExtension(options, httpannotations.E_Http).(*httpannotations.HttpRule)
+	scope, _ := proto.GetExtension(options, authzv1.E_ScopeExtractor).(*authzv1.ScopeExtractor)
+	if binding.GetGet() != bindingsByScopePath || method.Output() != (&iamv1.ListAccessBindingsResponse{}).ProtoReflect().Descriptor() ||
+		scope.GetObjectType() != "project" || scope.GetFromRequestField() != "resource_id" ||
+		scope.GetObjectTypeFromRequestField() != "resource_type" || proto.GetExtension(options, authzv1.E_RequiredRelation) != "viewer" ||
+		strconv.Itoa(catalogPermissions[projectGrantsRoute].level) != proto.GetExtension(options, authzv1.E_RequiredAcrMin) {
+		t.Fatalf("unexpected native project binding list contract: %v", method.FullName())
+	}
+	fields := method.Input().Fields()
+	for _, name := range []string{"resourceType", "resourceId", "scopeType", "scopeId", "pageSize", "pageToken"} {
+		if fields.ByJSONName(name) == nil {
+			t.Errorf("Kaname scope list no longer accepts %q", name)
+		}
+	}
+	assertUnmatchedRoute(t, routeTestHosts.Kaname, http.MethodGet, bindingsByScopePath)
+}
+
 func httpBinding(t *testing.T, rule *httpannotations.HttpRule) (string, string) {
 	t.Helper()
 	switch pattern := rule.GetPattern().(type) {

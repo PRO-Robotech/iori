@@ -134,9 +134,11 @@ func completeAdminProjectGrant(ctx context.Context, client *ioriclient.ChildRegi
 			if code := ioriclient.ExitCode(err); code >= 2 && code <= 6 && ctx.Err() == nil {
 				return state.Ticket, false, releaseUnsubmittedAdminProjectGrant(file, err)
 			}
+			reportProjectGrantRecovery(ctx, stderr, grant, "")
 			return state.Ticket, false, errors.Join(err, errors.New("verify the exact grant in Kaname before attempting it again"))
 		}
 		fmt.Fprintln(stderr, "Kaname project grant operation", state.Ticket.OperationID)
+		reportProjectGrantRecovery(ctx, stderr, grant, state.Ticket.BindingID)
 		if err := saveAdminProjectGrant(file, state); err != nil {
 			return state.Ticket, false, err
 		}
@@ -146,7 +148,11 @@ func completeAdminProjectGrant(ctx context.Context, client *ioriclient.ChildRegi
 			return state.Ticket, false, err
 		}
 		if !ids.IsValid(state.Ticket.OperationID, "iop") || !ids.IsValid(state.Ticket.BindingID, "acb") {
+			reportProjectGrantRecovery(ctx, stderr, grant, "")
 			return state.Ticket, false, errors.New("the earlier grant outcome is unknown, verify the exact grant in Kaname before creating another")
+		}
+		if !state.Done {
+			reportProjectGrantRecovery(ctx, stderr, grant, state.Ticket.BindingID)
 		}
 		if registerDatabase != nil && !state.DatabaseRegistration.matches(grant) {
 			return state.Ticket, false, errAdminDatabaseGrantRegistration
@@ -164,6 +170,21 @@ func completeAdminProjectGrant(ctx context.Context, client *ioriclient.ChildRegi
 	}
 	state.Done = true
 	return state.Ticket, false, saveAdminProjectGrant(file, state)
+}
+
+// The grants in a single command are submitted one by one. An interrupted
+// console loses its journal before the aggregate receipt can be displayed.
+func reportProjectGrantRecovery(ctx context.Context, out io.Writer, grant ioriclient.KanameProjectGrant, bindingID string) {
+	interactive, _ := ctx.Value(reservationGuidanceKey{}).(bool)
+	if !interactive || !ids.IsValid(grant.ProjectID, "prj") || grantRoleName(grant.RoleID) == grant.RoleID {
+		return
+	}
+	if bindingID == "" {
+		fmt.Fprintf(out, "Check the role, recipient and targets with get grants --project %s -o wide\n", grant.ProjectID)
+		fmt.Fprintln(out, "An empty list does not resolve the outcome. Do not submit the grant again while it is unknown.")
+	} else if ids.IsValid(bindingID, "acb") {
+		fmt.Fprintf(out, "Check %s with get grant/%s --project %s\n", grantRoleName(grant.RoleID), bindingID, grant.ProjectID)
+	}
 }
 
 func releaseUnsubmittedAdminProjectGrant(file string, cause error) error {

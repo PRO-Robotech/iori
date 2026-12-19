@@ -153,7 +153,7 @@ func TestProjectGrantDetailsAcceptsTheWriterRoleShapes(t *testing.T) {
 			binding.SubjectType, binding.SubjectId = "", ""
 			for _, status := range []iamv1.AccessBinding_Status{iamv1.AccessBinding_ACTIVE, iamv1.AccessBinding_PENDING, iamv1.AccessBinding_REVOKED} {
 				binding.Status = status
-				details, err := projectGrantDetails(binding, projectCreateTestProject, grantReadTestBinding)
+				details, err := ProjectGrantDetails(binding, projectCreateTestProject, grantReadTestBinding)
 				if err != nil || details.Status != status.String() || details.RoleID != tc.role ||
 					details.SubjectID != binding.Subjects[0].GetId() || len(details.Targets) != len(tc.targets) {
 					t.Fatalf("writer's grant did not verify: %+v, %v", details, err)
@@ -222,7 +222,7 @@ func TestProjectGrantDetailsRejectsOutOfScopeBindings(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			binding := projectReadTestBinding(ProjectGrantOperatorRole, user, app, env)
 			tc.alter(binding)
-			details, err := projectGrantDetails(binding, projectCreateTestProject, grantReadTestBinding)
+			details, err := ProjectGrantDetails(binding, projectCreateTestProject, grantReadTestBinding)
 			if err == nil || ExitCode(err) != 1 || details.BindingID != "" || details.SubjectID != "" || len(details.Targets) != 0 {
 				t.Fatalf("binding outside the Iori grant shapes was displayed: %+v, %v", details, err)
 			}

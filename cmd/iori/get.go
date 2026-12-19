@@ -25,11 +25,13 @@ const getUsage = `Browse the resources available to your current identity.
   iori get account ACCOUNT_ID
   iori get projects [--account ACCOUNT_ID]
   iori get project PROJECT_ID
+  iori get grants --project PROJECT_ID
   iori get grant BINDING_ID --project PROJECT_ID
   iori get apps --project PROJECT_ID
   iori get app APP_ID
   iori get envs --app APP_ID
   iori get env ENV_ID
+  iori get assignment --env ENV_ID
   iori get revisions --env ENV_ID
   iori get revision N --env ENV_ID
   iori get databases --env ENV_ID
@@ -39,13 +41,16 @@ const getUsage = `Browse the resources available to your current identity.
   iori get config CONFIG_ID
 
 Use -o table (default), -o wide, -o name or -o json.
-Use kind/ID for account, project, grant, app, env, secret or config returned by -o name.
+Use kind/ID for account, project, grant, app, env, assignment, secret or config returned by -o name.
 Use --page-size N and --page-token TOKEN on app, env, secret and config lists.
 Use --profile NAME to select a saved profile outside the admin console.
 
 Accounts, projects and grants require both auth login and auth login --registration.
-Use the bindingId from the project grant receipt. Grant status describes the
-recorded assignment.
+List the Iori grants visible to you in one project. Use a listed ID or the
+bindingId from the project grant receipt for a single grant. Its status
+describes the recorded assignment. Check effective access as the recipient.
+The controller assignment shows the latest requested generation and its state.
+Use -o wide to see the previous active controller during pending_barrier.
 Database orders show accepted requests, without provisioning or access status.
 Secret and config reads show metadata only.
 Use -o wide to see the revision digest and environment ID.
@@ -104,9 +109,11 @@ func parseGet(args []string, profile string) (command, error) {
 	if !profileName.MatchString(cmd.profile) {
 		return cmd, errors.New("invalid Iori profile name")
 	}
+	var qualifiedName bool
 	if len(argsOnly) == 1 {
 		if kind, id, found := strings.Cut(argsOnly[0], "/"); found {
 			argsOnly = []string{kind, id}
+			qualifiedName = true
 		}
 	}
 	var suppliedAccount, suppliedProject, suppliedApp, suppliedEnv bool
@@ -126,12 +133,38 @@ func parseGet(args []string, profile string) (command, error) {
 		cmd.resourceID = argsOnly[1]
 	}
 	paged := cmd.catalogPage.Size != nil || cmd.catalogPage.Token != nil
+	if argsOnly[0] == "grants" {
+		if len(argsOnly) != 1 || projectFlags != 1 || !ids.IsValid(project, "prj") ||
+			paged || suppliedAccount || suppliedApp || suppliedEnv {
+			return cmd, errors.New("use iori get grants --project PROJECT_ID. Find the ID with iori get projects")
+		}
+		cmd.name, cmd.parentID = "grant list", project
+		return cmd, nil
+	}
 	if argsOnly[0] == "grant" {
 		if len(argsOnly) != 2 || !ids.IsValid(cmd.resourceID, "acb") || projectFlags != 1 || !ids.IsValid(project, "prj") ||
 			paged || suppliedAccount || suppliedApp || suppliedEnv {
 			return cmd, errors.New("use iori get grant BINDING_ID --project PROJECT_ID with the bindingId from the project grant receipt")
 		}
 		cmd.name, cmd.parentID = "grant get", project
+		return cmd, nil
+	}
+	if argsOnly[0] == "assignment" {
+		const assignmentUsage = "use iori get assignment --env ENV_ID or iori get assignment/ENV_ID"
+		if paged || suppliedAccount || suppliedProject || suppliedApp {
+			return cmd, errors.New(assignmentUsage)
+		}
+		switch {
+		case qualifiedName && envFlags == 0:
+			cmd.envID = cmd.resourceID
+		case len(argsOnly) == 1 && envFlags == 1:
+		default:
+			return cmd, errors.New(assignmentUsage)
+		}
+		if !jwsv1.ValidEnvironmentID(cmd.envID) {
+			return cmd, errors.New(assignmentUsage)
+		}
+		cmd.name = "assignment get"
 		return cmd, nil
 	}
 	if argsOnly[0] == "revisions" || argsOnly[0] == "revision" {

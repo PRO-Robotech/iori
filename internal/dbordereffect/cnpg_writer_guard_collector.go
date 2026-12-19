@@ -38,8 +38,12 @@ type ReadCNPGWriterGuardProbeAudit func(context.Context, CNPGWriterGuardProbeAud
 // boundary. Credentials supplies the original writer's scoped short-lived
 // bearer there. ReadVWC and VerifyNamespace use independent read identities.
 // The operational authority and authenticated audit sink are separate ports.
+// Profile supplies the sentinel shape without an order or an approval file.
+// The Kind writer can use CNPGWriterGuardTarget to share the installation target
+// with the consumer of the lease.
 type CNPGWriterGuardCollectorConfig struct {
-	Renderer        *CNPGOrderPlanRenderer
+	Profile         CNPGOrderPlanProfile
+	PlanApprovalKey ed25519.PublicKey
 	Namespace       NamespaceTarget
 	Writer          WriterIdentity
 	APIServer       CNPGWriterGuardAPIServer
@@ -60,7 +64,7 @@ type CNPGWriterGuardCollectorConfig struct {
 
 type CNPGWriterGuardCollector struct {
 	guard           CNPGWriterGuard
-	renderer        *CNPGOrderPlanRenderer
+	profile         CNPGOrderPlanProfile
 	client          *http.Client
 	signingKey      ed25519.PrivateKey
 	fenceKey        ed25519.PublicKey
@@ -74,12 +78,13 @@ func NewCNPGWriterGuardCollector(cfg CNPGWriterGuardCollectorConfig) (*CNPGWrite
 	guard := CNPGWriterGuardConfig{Namespace: cfg.Namespace, Writer: cfg.Writer, APIServer: cfg.APIServer, VWCName: cfg.VWCName,
 		WebhookName: cfg.WebhookName, Endpoint: cfg.Endpoint, Qualifier: cfg.Qualifier, Timeout: cfg.Timeout, ReadVWC: cfg.ReadVWC}
 	_, _, validWriter := CNPGWriterServiceAccount(cfg.Namespace.Namespace, cfg.Writer)
-	if !validCNPGWriterGuardEnrollment(guard) || cfg.Renderer == nil || cfg.Renderer.profile.Namespace != cfg.Namespace ||
-		cfg.Renderer.profile.Writer != cfg.Writer || !validWriter || cfg.Writer.UID == cfg.Namespace.NamespaceUID || cfg.CAFile == "" ||
+	if !validCNPGWriterGuardEnrollment(guard) || cfg.Profile.Namespace != cfg.Namespace || cfg.Profile.Writer != cfg.Writer ||
+		!cfg.Profile.validSettings() || !validWriter || cfg.CAFile == "" ||
 		!validIssuanceSigningKey(cfg.SigningKey) || len(cfg.FencePublicKey) != ed25519.PublicKeySize ||
 		bytes.Equal(cfg.FencePublicKey, make([]byte, ed25519.PublicKeySize)) ||
 		bytes.Equal(cfg.FencePublicKey, cfg.SigningKey.Public().(ed25519.PublicKey)) ||
-		bytes.Equal(cfg.Renderer.approvalKey, cfg.SigningKey.Public().(ed25519.PublicKey)) ||
+		len(cfg.PlanApprovalKey) != ed25519.PublicKeySize || bytes.Equal(cfg.PlanApprovalKey, make([]byte, ed25519.PublicKeySize)) ||
+		bytes.Equal(cfg.PlanApprovalKey, cfg.SigningKey.Public().(ed25519.PublicKey)) || bytes.Equal(cfg.PlanApprovalKey, cfg.FencePublicKey) ||
 		cfg.Credentials == nil || cfg.VerifyNamespace == nil || cfg.ReadFence == nil || cfg.ReadAudit == nil {
 		return nil, dborderowner.ErrInvalid
 	}
@@ -87,7 +92,7 @@ func NewCNPGWriterGuardCollector(cfg CNPGWriterGuardCollectorConfig) (*CNPGWrite
 	if err != nil {
 		return nil, err
 	}
-	return &CNPGWriterGuardCollector{guard: CNPGWriterGuard{cfg: guard}, renderer: cfg.Renderer, client: client,
+	return &CNPGWriterGuardCollector{guard: CNPGWriterGuard{cfg: guard}, profile: cfg.Profile, client: client,
 		signingKey: bytes.Clone(cfg.SigningKey), fenceKey: bytes.Clone(cfg.FencePublicKey), credentials: cfg.Credentials,
 		verifyNamespace: cfg.VerifyNamespace, readFence: cfg.ReadFence, readAudit: cfg.ReadAudit}, nil
 }
@@ -99,7 +104,7 @@ func CNPGWriterServiceAccount(targetNamespace string, writer WriterIdentity) (na
 		return "", "", false
 	}
 	namespace = targetNamespace
-	if targetNamespace == "prt-cnpg" && writer.Username == "system:serviceaccount:prt-iori:iori-controller" {
+	if targetNamespace == cnpgInfrastructureNamespace && writer.Username == cnpgInstallationWriter {
 		namespace = "prt-iori"
 	}
 	if !qualifiedCNPGActor(writer, namespace) {
@@ -112,10 +117,9 @@ func CNPGWriterServiceAccount(targetNamespace string, writer WriterIdentity) (na
 	return namespace, name, true
 }
 
-// Collect brackets a single native dry-run denial and its audit evidence with
-// current VWC and challenged operator-fence reads. It returns the signed lease
-// used by EncodeCNPGWriterGuardLease. The probe neither accepts an outside body
-// nor reserves a live CNPG CREATE attempt.
+// Collect brackets three native dry-run denials and their audit evidence with
+// current VWC and challenged operator-fence reads. It constructs sentinel
+// objects internally without reserving a live CNPG CREATE attempt.
 func (c *CNPGWriterGuardCollector) Collect(ctx context.Context) (CNPGSignedWriterGuardLease, error) {
 	var empty CNPGSignedWriterGuardLease
 	if c == nil || c.client == nil || ctx == nil || ctx.Err() != nil {
@@ -136,11 +140,12 @@ func (c *CNPGWriterGuardCollector) Collect(ctx context.Context) (CNPGSignedWrite
 	if err := c.verifyNamespace(ctx, c.guard.cfg.Namespace); err != nil || ctx.Err() != nil {
 		return empty, dborderowner.ErrUnavailable
 	}
-	probe, err := c.captureProbe(ctx)
+	probes, err := c.captureProbes(ctx)
 	if err != nil {
 		return empty, err
 	}
-	current, err := c.currentRevision(ctx, probe.StartedAt)
+	first, last := probes[0], probes[len(probes)-1]
+	current, err := c.currentRevision(ctx, first.StartedAt)
 	if err != nil {
 		return empty, err
 	}
@@ -155,10 +160,10 @@ func (c *CNPGWriterGuardCollector) Collect(ctx context.Context) (CNPGSignedWrite
 		return empty, err
 	}
 	if after.Interval != before.Interval || after.Query.Challenge == before.Query.Challenge || after.ObservedAt.Before(before.ObservedAt) ||
-		before.ObservedAt.After(probe.StartedAt.Add(cnpgAuditClockSkew)) || after.ObservedAt.Before(probe.FinishedAt.Add(-cnpgAuditClockSkew)) {
+		before.ObservedAt.After(first.StartedAt.Add(cnpgAuditClockSkew)) || after.ObservedAt.Before(last.FinishedAt.Add(-cnpgAuditClockSkew)) {
 		return empty, dborderowner.ErrDenied
 	}
-	return c.signLease(ctx, current, after.Interval, probe)
+	return c.signLease(ctx, current, after.Interval, probes)
 }
 
 func (c *CNPGWriterGuardCollector) currentRevision(ctx context.Context, activeBy time.Time) (CNPGWriterGuardRevision, error) {
@@ -169,26 +174,54 @@ func (c *CNPGWriterGuardCollector) currentRevision(ctx context.Context, activeBy
 	return c.guard.verifyVWC(raw, activeBy)
 }
 
-func (c *CNPGWriterGuardCollector) captureProbe(ctx context.Context) (CNPGWriterGuardProbe, error) {
+func (c *CNPGWriterGuardCollector) captureProbes(ctx context.Context) ([cnpgWriterGuardProbeCount]CNPGWriterGuardProbe, error) {
+	var probes [cnpgWriterGuardProbeCount]CNPGWriterGuardProbe
+	config := c.guard.cfg
+	token, err := c.credentials(ctx, config.Namespace, config.Writer)
+	if err != nil || ctx.Err() != nil || len(token) > maxCNPGWriterBearerBytes || !cnpgWriterBearer.MatchString(token) {
+		return probes, dborderowner.ErrUnavailable
+	}
+	for i, kind := range cnpgWriterGuardProbeKinds {
+		var spec map[string]any
+		switch kind {
+		case "Cluster":
+			spec = c.profile.clusterSpec()
+		case "Database":
+			spec = cnpgOrderDatabaseSpec(probes[0].Target.Name)
+		case "DatabaseRole":
+			spec = cnpgOrderRoleSpec(probes[0].Target.Name, cnpgMigrationUser)
+		}
+		probes[i], err = c.captureProbe(ctx, token, kind, spec)
+		if err != nil {
+			return probes, err
+		}
+	}
+	// Each audit authority cut covers the end of its probe plus clock skew.
+	// Start every probe before requesting the cuts so those windows can overlap.
+	for i := range probes {
+		if err := c.attachProbeAudit(ctx, &probes[i]); err != nil {
+			return probes, err
+		}
+	}
+	if !c.guard.validProbes(probes) {
+		return probes, dborderowner.ErrDenied
+	}
+	return probes, nil
+}
+
+func (c *CNPGWriterGuardCollector) captureProbe(ctx context.Context, token, kind string, spec map[string]any) (CNPGWriterGuardProbe, error) {
 	var empty CNPGWriterGuardProbe
 	config := c.guard.cfg
 	nonce, err := uuid.NewRandom()
 	if err != nil {
 		return empty, dborderowner.ErrUnavailable
 	}
-	nameDigest := strings.TrimPrefix(domainDigest("iori/database/cnpg/writer-guard-probe-name/v1", []byte(nonce.String())), "sha256:")
-	// A Cluster name outside the order grammar is valid for CNPG and the Iori
-	// resolver denies it before opening an approval artifact.
-	target := CreateTarget{NamespaceTarget: config.Namespace, Kind: "Cluster", Resource: "clusters", Name: "iori-writer-guard-" + nameDigest[:24]}
+	target := CreateTarget{NamespaceTarget: config.Namespace, Kind: kind, Resource: cnpgResource(kind), Name: cnpgWriterGuardProbeName(nonce.String())}
 	uri := CNPGWriterGuardProbeRequestURI(target, nonce.String())
 	body, err := json.Marshal(map[string]any{"apiVersion": cnpgGroup + "/" + cnpgVersion, "kind": target.Kind,
-		"metadata": map[string]any{"name": target.Name, "namespace": target.Namespace}, "spec": c.renderer.clusterSpec()})
+		"metadata": map[string]any{"name": target.Name, "namespace": target.Namespace}, "spec": spec})
 	if err != nil || uri == "" || len(body) > maxReviewSize {
 		return empty, dborderowner.ErrInvalid
-	}
-	token, err := c.credentials(ctx, config.Namespace, config.Writer)
-	if err != nil || ctx.Err() != nil || len(token) > maxCNPGWriterBearerBytes || !cnpgWriterBearer.MatchString(token) {
-		return empty, dborderowner.ErrUnavailable
 	}
 	started := time.Now().UTC()
 	auditID, response, err := postCNPGDryRun(ctx, c.client, config.APIServer.Origin, uri, body, token, http.StatusForbidden)
@@ -196,31 +229,37 @@ func (c *CNPGWriterGuardCollector) captureProbe(ctx context.Context) (CNPGWriter
 	if err != nil || ctx.Err() != nil || auditID == nonce.String() {
 		return empty, dborderowner.ErrUnavailable
 	}
-	query := CNPGQualificationAuditQuery{Target: target, RequestURI: uri, AuditID: auditID, StartedAt: started, FinishedAt: finished}
+	if !c.guard.matchesProbeResponse(jsonObject(response)) {
+		return empty, dborderowner.ErrDenied
+	}
+	return CNPGWriterGuardProbe{Target: target, Nonce: nonce.String(), RequestURI: uri, AuditID: auditID, HTTPStatus: http.StatusForbidden,
+		StartedAt: started, FinishedAt: finished, Request: body, Response: response}, nil
+}
+
+func (c *CNPGWriterGuardCollector) attachProbeAudit(ctx context.Context, probe *CNPGWriterGuardProbe) error {
+	config := c.guard.cfg
+	query := CNPGQualificationAuditQuery{Target: probe.Target, RequestURI: probe.RequestURI, AuditID: probe.AuditID,
+		StartedAt: probe.StartedAt, FinishedAt: probe.FinishedAt}
 	batch, err := c.readAudit(ctx, CNPGWriterGuardProbeAuditQuery{APIServer: config.APIServer, CNPGQualificationAuditQuery: query})
 	if err != nil || ctx.Err() != nil || batch.APIServer != config.APIServer || batch.Namespace != config.Namespace ||
 		len(batch.Events) != 1 || len(batch.Events[0]) > maxReviewSize {
-		return empty, dborderowner.ErrUnavailable
+		return dborderowner.ErrUnavailable
 	}
-	probe := CNPGWriterGuardProbe{Target: target, Nonce: nonce.String(), RequestURI: uri, AuditID: auditID, HTTPStatus: http.StatusForbidden,
-		StartedAt: started, FinishedAt: finished, Request: body, Response: response, Audit: bytes.Clone(batch.Events[0])}
-	if !c.guard.validProbe(probe) {
-		return empty, dborderowner.ErrDenied
-	}
-	return probe, nil
+	probe.Audit = bytes.Clone(batch.Events[0])
+	return nil
 }
 
 func (c *CNPGWriterGuardCollector) signLease(ctx context.Context, revision CNPGWriterGuardRevision, interval CNPGWriterGuardFenceInterval,
-	probe CNPGWriterGuardProbe,
+	probes [cnpgWriterGuardProbeCount]CNPGWriterGuardProbe,
 ) (CNPGSignedWriterGuardLease, error) {
 	config := c.guard.cfg
-	validUntil := probe.FinishedAt.Add(cnpgWriterGuardMaxLease)
+	validUntil := probes[0].FinishedAt.Add(cnpgWriterGuardMaxLease)
 	if interval.ValidUntil.Before(validUntil) {
 		validUntil = interval.ValidUntil
 	}
 	lease := CNPGWriterGuardLease{Mechanism: interval.Mechanism, ID: interval.ID, Namespace: config.Namespace, Writer: config.Writer,
 		APIServer: config.APIServer, Revision: revision, WebhookName: config.WebhookName, ActiveSince: interval.ActiveSince,
-		IssuedAt: time.Now().UTC(), ValidUntil: validUntil, Probe: probe}
+		IssuedAt: time.Now().UTC(), ValidUntil: validUntil, Probes: probes}
 	deadline := validUntil.Add(-cnpgAuditClockSkew)
 	if ctx.Err() != nil || !validCNPGWriterGuardInterval(lease, deadline, lease.IssuedAt) {
 		return CNPGSignedWriterGuardLease{}, dborderowner.ErrUnavailable

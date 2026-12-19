@@ -251,10 +251,13 @@ func (description environmentDescription) nextActionHint() string {
 	case "resume_registration":
 		return "Finish registration with iori resume --intent-file PATH using the original intent."
 	case "deploy":
-		return fmt.Sprintf("Deploy a spec with iori deploy --env %s --spec FILE.", id)
+		return fmt.Sprintf("Check iori get assignment --env %s before deploying with iori deploy --env %s --spec FILE.", id, id)
 	case "wait":
 		return fmt.Sprintf("Watch this revision with iori status --env %s --revision %d --watch.", id, description.Revision)
 	case "contact_platform_operator":
+		if description.State == "unassigned" {
+			return fmt.Sprintf("Check iori get assignment --env %s -o wide. If you cannot assign the controller, contact the platform operator with the environment ID and revision.", id)
+		}
 		return "Contact the platform operator with the environment ID and revision."
 	case "fix_spec":
 		return fmt.Sprintf("Review the saved spec with iori spec show --env %s --revision %d.", id, description.Revision)

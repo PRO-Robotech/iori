@@ -68,7 +68,7 @@ type CNPGWriterGuardAuditFileConfig struct {
 // records in the protected local file. Appends beyond the signed prefix do not
 // change the cut. An unreadable, oversized or different prefix fails closed.
 func NewCNPGWriterGuardAuditFile(cfg CNPGWriterGuardAuditFileConfig) (ReadCNPGWriterGuardProbeAudit, error) {
-	if !cfg.APIServer.valid() || !observedNamespaceValid(cfg.Namespace) ||
+	if !cfg.APIServer.valid() || !cnpgWriterGuardNamespaceValid(cfg.Namespace) ||
 		!filepath.IsAbs(cfg.Path) || filepath.Clean(cfg.Path) != cfg.Path || cfg.Path == "/" ||
 		len(cfg.Path) > 4096 || strings.IndexByte(cfg.Path, 0) >= 0 ||
 		len(cfg.CutPublicKey) != ed25519.PublicKeySize || bytes.Equal(cfg.CutPublicKey, make([]byte, ed25519.PublicKeySize)) ||

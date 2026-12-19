@@ -41,8 +41,12 @@ func (g *CNPGWriterGuard) matchesProbeAudit(probe CNPGWriterGuardProbe) bool {
 	}
 	response := jsonObject(probe.Response)
 	status, _ := audit["responseStatus"].(map[string]any)
-	return response["apiVersion"] == "v1" && response["kind"] == "Status" && g.matchesDenial(response) &&
+	return g.matchesProbeResponse(response) &&
 		g.matchesDenial(status) && reflect.DeepEqual(response, audit["responseObject"])
+}
+
+func (g *CNPGWriterGuard) matchesProbeResponse(status map[string]any) bool {
+	return status["apiVersion"] == "v1" && status["kind"] == "Status" && g.matchesDenial(status)
 }
 
 func (g *CNPGWriterGuard) matchesDenial(status map[string]any) bool {

@@ -1,0 +1,12 @@
+apiVersion: audit.k8s.io/v1
+kind: Policy
+# Keep both sides of a CREATE and all competing and denied attempts. The
+# reader requires complete, untruncated events from this namespace only.
+rules:
+  - level: RequestResponse
+    verbs: ["create"]
+    namespaces: ["prt-cnpg"]
+    resources:
+      - group: postgresql.cnpg.io
+        resources: ["clusters", "databases", "databaseroles"]
+  - level: None

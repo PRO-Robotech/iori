@@ -33,9 +33,11 @@ const usage = `Usage:
   iori auth status [--profile NAME] [-o table|json]
   iori get accounts | iori get projects [--account ACCOUNT_ID] [-o table|wide|name|json]
   iori get account ACCOUNT_ID | iori get project PROJECT_ID [-o table|wide|name|json]
+  iori get grants --project PROJECT_ID [-o table|wide|name|json]
   iori get grant BINDING_ID --project PROJECT_ID [-o table|wide|name|json]
   iori get apps --project PROJECT_ID | iori get envs --app APP_ID [-o table|wide|name|json]
   iori get app APP_ID | iori get env ENV_ID [-o table|wide|name|json]
+  iori get assignment --env ENV_ID [-o table|wide|name|json]
   iori get revisions --env ENV_ID [-o table|wide|name|json]
   iori get revision N --env ENV_ID [-o table|wide|name|json]
   iori get databases|secrets|configs --env ENV_ID [-o table|wide|name|json]
@@ -153,7 +155,7 @@ func runParsedCommand(ctx context.Context, cmd command, stdout, stderr io.Writer
 		return runProjectStatus(ctx, cmd, stdout, stderr)
 	case "account list", "project list":
 		return runGetKanameCatalog(ctx, cmd, stdout, stderr)
-	case "grant get":
+	case "grant get", "grant list":
 		return runGetProjectGrant(ctx, cmd, stdout, stderr)
 	case "env describe":
 		return runDescribeEnvironment(ctx, cmd, stdout, stderr)
@@ -213,6 +215,8 @@ func runParsedCommand(ctx context.Context, cmd command, stdout, stderr io.Writer
 		result, metadata, err = client.GetApplication(ctx, cmd.resourceID)
 	case "env get", "database list":
 		result, metadata, err = client.GetEnvironment(ctx, cmd.resourceID)
+	case "assignment get":
+		result, metadata, err = client.GetControllerAssignment(ctx, cmd.envID)
 	case "app list":
 		result, metadata, err = client.ListApplications(ctx, cmd.parentID, cmd.catalogPage)
 	case "env list":
@@ -256,6 +260,8 @@ func runParsedCommand(ctx context.Context, cmd command, stdout, stderr io.Writer
 	if result != nil {
 		var writeErr error
 		switch cmd.name {
+		case "assignment get":
+			writeErr = writeAssignmentCatalog(stdout, cmd.output, result.(*ioriv1.AssignmentView))
 		case "database list":
 			writeErr = writeDatabaseOrderCatalog(stdout, cmd.output, result.(*ioriv1.EnvironmentView))
 			if errors.Is(writeErr, errDatabaseOrderTargets) {

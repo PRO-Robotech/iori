@@ -73,6 +73,8 @@ func TestAdminProjectRequiresExactConfirmationAndAllowedArguments(t *testing.T) 
 
 func TestAdminProjectListsVisibleProjectsAndReusesVerifiedGrantReceipt(t *testing.T) {
 	var posts, polls, reads atomic.Int32
+	var noticeSeen atomic.Bool
+	const recovery = "get grant/" + adminProjectBinding + " --project " + adminProjectFixtureID
 	grants := adminProjectReadGrants(adminProjectFixtureID, adminProjectReader, adminProjectControl)
 	if len(grants) != 2 || grants[0].RoleID != adminProjectViewerRole || grants[1].RoleID != adminProjectViewerRole ||
 		grants[0].Subject.GetId() != adminProjectReader || grants[1].Subject.GetId() != adminProjectControl ||
@@ -148,7 +150,13 @@ func TestAdminProjectListsVisibleProjectsAndReusesVerifiedGrantReceipt(t *testin
 			}
 			_, _ = w.Write(pending)
 		case "/operations/" + adminProjectOperation:
-			polls.Add(1)
+			if !noticeSeen.Load() {
+				t.Error("polled the project operation before displaying its recovery command")
+			}
+			if polls.Add(1) == 1 {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
 			_, _ = w.Write(done)
 		case "/iam/v1/accessBindings/" + adminProjectBinding:
 			reads.Add(1)
@@ -181,15 +189,58 @@ func TestAdminProjectListsVisibleProjectsAndReusesVerifiedGrantReceipt(t *testin
 		projects[0].ID != adminProjectFixtureID || projects[0].AccountID != adminProjectAccount {
 		t.Fatalf("incomplete identity-scoped project catalog: %v", err)
 	}
+	ctx := context.WithValue(t.Context(), reservationGuidanceKey{}, true)
+	var attemptOut, notices bytes.Buffer
+	writer := grantRecoveryCapture{Writer: &notices, command: recovery, seen: &noticeSeen}
+	if err := applyAdminProjectGrants(ctx, client, server.URL, dir, adminProjectSubject, grants[:1], &attemptOut, writer); err == nil ||
+		!noticeSeen.Load() || attemptOut.Len() != 0 || strings.Contains(notices.String(), adminProjectToken) {
+		t.Fatalf("interrupted grant was reported as complete or cannot be checked: %v", err)
+	}
 	for range 2 {
 		var stdout, stderr bytes.Buffer
 		if err := applyAdminProjectGrants(t.Context(), client, server.URL, dir, adminProjectSubject, grants[:1], &stdout, &stderr); err != nil ||
+			strings.Contains(stderr.String(), recovery) ||
 			!strings.Contains(stdout.String(), adminProjectBinding) || strings.Contains(stdout.String()+stderr.String(), adminProjectToken) {
 			t.Fatalf("exact grant receipt did not complete safely: %v", err)
 		}
 	}
-	if posts.Load() != 1 || polls.Load() != 1 || reads.Load() != 1 {
+	if posts.Load() != 1 || polls.Load() != 2 || reads.Load() != 1 {
 		t.Fatal("the repeated command did not reuse the exact existing grant")
+	}
+}
+
+type grantRecoveryCapture struct {
+	io.Writer
+	command string
+	seen    *atomic.Bool
+}
+
+func (w grantRecoveryCapture) Write(p []byte) (int, error) {
+	if bytes.Contains(p, []byte(w.command)) {
+		w.seen.Store(true)
+	}
+	return w.Writer.Write(p)
+}
+
+func TestProjectGrantGuidanceOnlyForVisibleIoriGrantShapes(t *testing.T) {
+	ctx := context.WithValue(t.Context(), reservationGuidanceKey{}, true)
+	grant := ioriclient.KanameProjectGrant{RoleID: adminProjectViewerRole, ProjectID: adminProjectFixtureID}
+	var out bytes.Buffer
+	reportProjectGrantRecovery(t.Context(), &out, grant, adminProjectBinding)
+	reportProjectGrantRecovery(ctx, &out, grant, "private\n")
+	bad := grant
+	bad.ProjectID = "private\n"
+	reportProjectGrantRecovery(ctx, &out, bad, "")
+	bad = grant
+	bad.RoleID = "rol194df6dc521732ed8" // iori.workload_use has a distinct read path.
+	reportProjectGrantRecovery(ctx, &out, bad, adminProjectBinding)
+	if out.Len() != 0 {
+		t.Fatalf("unexpected recovery advice: %q", &out)
+	}
+	reportProjectGrantRecovery(ctx, &out, grant, "")
+	if !strings.Contains(out.String(), "get grants --project "+grant.ProjectID+" -o wide") ||
+		!strings.Contains(out.String(), "An empty list does not resolve the outcome") {
+		t.Fatalf("missing recovery advice: %q", &out)
 	}
 }
 

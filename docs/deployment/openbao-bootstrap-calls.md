@@ -253,6 +253,8 @@ Envoy передаёт эти публичные маршруты в `Service/io
 
 В родительском чарте Kaname из пакета v68 параметр `authEdge.projectCreationEnabled` включает точный `POST /iam/v1/projects` для запросов с `Content-Type: application/json` и Bearer-токеном, а также `GET /operations/<id>` для идентификаторов операций Kaname с префиксом `iop`. Для включения нужны `authEdge.enabled` и `authEdge.catalogReadsEnabled`. При отключении создания проектов чтение операции остаётся доступно, если включён профиль регистрации дочерних ресурсов, членства или выдачи прав на Project. [Шаблон HTTPRoute](../../deploy/platform/kaname/templates/auth-edge.yaml).
 
+В пакете v69 профиль `authEdge.projectGrants.enabled` добавляет в HTTPRoute чтение `GET /iam/v1/projects/{projectId}/ioriGrants`. Envoy требует Origin профиля Kaname и Bearer. Iori Gateway обращается к `GET /iam/v1/accessBindings:listByScope` от имени текущего пользователя. Из единственного ID проекта он формирует область `iam.project` и ресурс `project`. В ответ попадают только видимые назначения ролей, которые создаёт `project grant`. Метки, идентификаторы страниц Kaname и другие роли в CLI не передаются. Прямой доступ к методу перечисления Kaname через этот маршрут закрыт.
+
 ## Как активируется вход пользователей в OpenBao
 
 [openbao-authorization-controller](../../internal/kindidentity/bao_authorization.go) — установочный Job в `prt-openbao`. Вход для workload и параметры двух JWT-методов создаются раньше при инициализации OpenBao. Для пользовательской роли нужен ID зарегистрированного клиента `vault`.

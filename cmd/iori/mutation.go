@@ -88,6 +88,7 @@ func runMutation(ctx context.Context, cmd command, stdout, stderr io.Writer) int
 	if err == nil && cmd.wait {
 		address := result.receipt.GetAddress()
 		revision := result.receipt.GetRevision()
+		reportRevisionWaitGuidance(ctx, stderr, result.operation.GetId(), address.GetEnvironmentId(), revision)
 		var previous string
 		waited, waitErr := cliwait.Wait(ctx, session.client, address.GetEnvironmentId(), &revision, cliwait.Options{
 			Timeout: cmd.timeout, ExpectedAddress: address,

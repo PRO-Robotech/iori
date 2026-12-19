@@ -39,6 +39,12 @@ func (c *ChildRegistrationClient) nativeKanameJSON(ctx context.Context, method, 
 func nativeKanameRequestJSON(ctx context.Context, endpoint url.URL, transport *http.Transport,
 	method, path string, body []byte, bearer string, limit int,
 ) ([]byte, ResponseMeta, error) {
+	return nativeKanameRequestJSONWithOrigin(ctx, endpoint, transport, method, path, body, bearer, "", limit)
+}
+
+func nativeKanameRequestJSONWithOrigin(ctx context.Context, endpoint url.URL, transport *http.Transport,
+	method, path string, body []byte, bearer, origin string, limit int,
+) ([]byte, ResponseMeta, error) {
 	endpoint.Path = path
 	req, err := http.NewRequestWithContext(ctx, method, endpoint.String(), bytes.NewReader(body))
 	if err != nil {
@@ -48,6 +54,9 @@ func nativeKanameRequestJSON(ctx context.Context, endpoint url.URL, transport *h
 	req.Close = true
 	req.Header.Set("Authorization", "Bearer "+bearer)
 	req.Header.Set("Accept", "application/json")
+	if origin != "" {
+		req.Header.Set("Origin", origin)
+	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}

@@ -87,7 +87,8 @@ func loadNativeCNPGWriterGuard(path string, cnpg dborderbridge.NativeCNPGAuthori
 		return nil, err
 	}
 	return dbordereffect.NewCNPGWriterGuard(dbordereffect.CNPGWriterGuardConfig{
-		Namespace: writer.Namespace, Writer: writer.Writer, APIServer: server, VWCName: cfg.VWCName, WebhookName: webhook,
+		Namespace: dbordereffect.CNPGWriterGuardTarget(writer.Namespace, writer.Writer), Writer: writer.Writer,
+		APIServer: server, VWCName: cfg.VWCName, WebhookName: webhook,
 		Endpoint: dbordereffect.CNPGWriterGuardWebhookEndpoint{URL: cfg.Endpoint.URL, ServiceNamespace: cfg.Endpoint.ServiceNamespace,
 			ServiceName: cfg.Endpoint.ServiceName, ServicePort: uint16(cfg.Endpoint.ServicePort), CABundleSHA256: caPin},
 		Qualifier:      dbordereffect.WriterIdentity{Username: cfg.Qualifier.Username, UID: cfg.Qualifier.UID},
@@ -137,7 +138,7 @@ func loadCNPGWriterGuardCollector(cfg dbordereffect.CNPGWriterGuardCollectorConf
 	}
 	cutKey, err := decodeProofKey(file.CutPublicKey)
 	if err != nil || file.Version != 1 || !validMaterialPath(file.AuditFile) || file.AuditFile == path ||
-		cutKey.Equal(cfg.FencePublicKey) || cutKey.Equal(cfg.SigningKey.Public()) {
+		cutKey.Equal(cfg.FencePublicKey) || cutKey.Equal(cfg.SigningKey.Public()) || cutKey.Equal(cfg.PlanApprovalKey) {
 		return nil, dborderowner.ErrInvalid
 	}
 	cfg.ReadAudit, err = dbordereffect.NewCNPGWriterGuardAuditFile(dbordereffect.CNPGWriterGuardAuditFileConfig{

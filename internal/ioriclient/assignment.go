@@ -14,10 +14,62 @@ import (
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/PRO-Robotech/iori/internal/wirejson"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
 const assignmentReceiptType = "type.googleapis.com/kacho.cloud.iori.v1.AssignmentReceipt"
+
+// GetControllerAssignment reads the current assignment for one exact environment.
+func (c *Client) GetControllerAssignment(ctx context.Context, envID string) (*ioriv1.AssignmentView, ResponseMeta, error) {
+	if !environmentID.MatchString(envID) {
+		return nil, ResponseMeta{}, inputError("invalid Iori environment ID")
+	}
+	raw, meta, err := c.do(ctx, http.MethodGet, environmentsPath+envID+"/controllerAssignment", nil, nil, "")
+	if err != nil {
+		return nil, meta, err
+	}
+	view := new(ioriv1.AssignmentView)
+	if wirejson.Validate(raw, view.ProtoReflect().Descriptor()) != nil || wireJSON.Unmarshal(raw, view) != nil ||
+		!validAssignmentView(view, envID) {
+		return nil, meta, protocolError("invalid Iori controller assignment response")
+	}
+	return view, meta, nil
+}
+
+func validAssignmentView(view *ioriv1.AssignmentView, envID string) bool {
+	address := view.GetAddress()
+	if !completeAddress(address) || address.GetEnvironmentId() != envID || view.LastGeneration == nil {
+		return false
+	}
+	generation := view.GetLastGeneration()
+	pending, active := view.GetPending(), view.GetActive()
+	if view.GetState() == "not_requested" {
+		return generation == 0 && pending == nil && active == nil && view.PlanState == nil && view.ProtectedTargetsDigest == nil
+	}
+	if generation <= 0 || !specDigest.MatchString(view.GetProtectedTargetsDigest()) ||
+		(view.GetPlanState() != "usable" && view.GetPlanState() != "outdated") {
+		return false
+	}
+	if active != nil && (!validAssignmentEntry(active) || active.GetActivatedAt().CheckValid() != nil ||
+		active.GetActivatedAt().GetNanos()%1_000_000 != 0 || active.GetActivatedAt().AsTime().Before(active.GetRequestedAt().AsTime())) {
+		return false
+	}
+	switch view.GetState() {
+	case "pending_barrier":
+		return validAssignmentEntry(pending) && pending.GetActivatedAt() == nil && pending.GetGeneration() == generation &&
+			active.GetGeneration() < generation
+	case "active":
+		return pending == nil && active.GetGeneration() == generation
+	default:
+		return false
+	}
+}
+
+func validAssignmentEntry(entry *ioriv1.AssignmentEntry) bool {
+	return entry.GetGeneration() > 0 && kanameID.MatchString(entry.GetControllerSubjectId()) &&
+		entry.GetRequestedAt().CheckValid() == nil && !entry.GetRequestedAt().AsTime().IsZero() && entry.GetRequestedAt().GetNanos()%1_000_000 == 0
+}
 
 type AssignmentInput struct {
 	EnvironmentID       string `json:"environmentId"`

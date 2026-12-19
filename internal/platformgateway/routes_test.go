@@ -82,6 +82,7 @@ func TestKanamePublishedRoutes(t *testing.T) {
 
 		{http.MethodGet, "/iam/v1/me", "AuthorizeService_WhoAmI", Catalog},
 		{http.MethodGet, "/iam/v1/projects", "KanameCatalog_ListProjects", Catalog},
+		{http.MethodGet, projectGrantsTestPath, projectGrantsRoute, Catalog},
 		{http.MethodPost, "/iam/v1/projects", "ProjectService_Create", Catalog},
 		{http.MethodPost, "/iam/v1/memberships", "MembershipService_Create", Catalog},
 		{http.MethodGet, "/iam/v1/me/memberships", "MembershipService_ListMine", Catalog},

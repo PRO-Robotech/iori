@@ -54,8 +54,14 @@ type Upstream struct {
 // Gateway serves the allowlisted Iori and Kaname surfaces behind Envoy.
 type Gateway struct {
 	hosts     Hosts
-	upstreams map[Backend]*httputil.ReverseProxy
+	upstreams map[Backend]*upstreamProxy
 	authorize Authorizer
+}
+
+type upstreamProxy struct {
+	*httputil.ReverseProxy
+	target    *url.URL
+	transport *upstreamTransport
 }
 
 type requestRouteKey struct{}
@@ -83,7 +89,7 @@ func New(hosts Hosts, upstreams map[Backend]Upstream, authorize Authorizer) (*Ga
 	if len(upstreams) != len(backends) {
 		return nil, errors.New("platform gateway requires exactly four upstreams")
 	}
-	gateway := &Gateway{hosts: hosts, upstreams: make(map[Backend]*httputil.ReverseProxy, len(backends)), authorize: authorize}
+	gateway := &Gateway{hosts: hosts, upstreams: make(map[Backend]*upstreamProxy, len(backends)), authorize: authorize}
 	for _, backend := range backends {
 		proxy, err := newUpstreamProxy(upstreams[backend], backend)
 		if err != nil {
@@ -107,7 +113,7 @@ func validGatewayHosts(hosts Hosts) bool {
 	return strings.HasSuffix(hosts.Kaname, ":9096")
 }
 
-func newUpstreamProxy(upstream Upstream, backend Backend) (*httputil.ReverseProxy, error) {
+func newUpstreamProxy(upstream Upstream, backend Backend) (*upstreamProxy, error) {
 	normalized, err := ioriclient.NormalizeOrigin(upstream.Origin)
 	if err != nil {
 		return nil, errors.New("upstream requires an HTTPS origin")
@@ -152,8 +158,9 @@ func newUpstreamProxy(upstream Upstream, backend Backend) (*httputil.ReverseProx
 	}
 	writes := transport.Clone()
 	writes.DisableKeepAlives = true
-	return &httputil.ReverseProxy{
-		Transport: &upstreamTransport{reads: transport, writes: writes},
+	exchange := &upstreamTransport{reads: transport, writes: writes}
+	proxy := &httputil.ReverseProxy{
+		Transport: exchange,
 		ErrorLog:  log.New(io.Discard, "", 0),
 		Rewrite: func(p *httputil.ProxyRequest) {
 			p.SetURL(target)
@@ -177,7 +184,8 @@ func newUpstreamProxy(upstream Upstream, backend Backend) (*httputil.ReverseProx
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, _ error) {
 			writeGatewayFailure(w, routeFromContext(r.Context()), ErrUnavailable)
 		},
-	}, nil
+	}
+	return &upstreamProxy{ReverseProxy: proxy, target: target, transport: exchange}, nil
 }
 
 type upstreamTransport struct {
@@ -220,6 +228,10 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeGatewayFailure(w, route, err)
 		return
 	}
+	if route.Name == projectGrantsRoute && !validProjectGrantsRequest(r, headers) {
+		writeGatewayFailure(w, route, ErrInvalidRequest)
+		return
+	}
 	forward := r.WithContext(context.WithValue(r.Context(), requestRouteKey{}, route))
 	forward.Header = headers
 	forward.Trailer = nil
@@ -229,13 +241,18 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	g.upstreams[route.Backend].ServeHTTP(w, forward)
+	upstream := g.upstreams[route.Backend]
+	if route.Name == projectGrantsRoute {
+		upstream.serveProjectGrants(w, forward, route)
+		return
+	}
+	upstream.ServeHTTP(w, forward)
 }
 
 // CloseIdleConnections releases the private connections held between requests.
 func (g *Gateway) CloseIdleConnections() {
 	for _, proxy := range g.upstreams {
-		proxy.Transport.(*upstreamTransport).CloseIdleConnections()
+		proxy.transport.CloseIdleConnections()
 	}
 }
 
@@ -391,7 +408,7 @@ func writeGatewayFailure(w http.ResponseWriter, route Route, err error) {
 	case errors.Is(err, ErrStepUp):
 		classified = apierror.InsufficientAuthentication()
 		acr := "1"
-		if route.Backend == Catalog && route.Name != "ProjectService_Create" {
+		if route.Backend == Catalog && route.Name != "ProjectService_Create" && route.Name != projectGrantsRoute {
 			acr = "2"
 		}
 		w.Header().Set("WWW-Authenticate", `Bearer error="insufficient_user_authentication", acr_values="`+acr+`"`)

@@ -2583,6 +2583,8 @@ class Acceptance:
         destination = None
         if self.scenario == "promote":
             destination = self.create_destination(console, account, project_id, app, env)
+        if self.scenario == "worker":
+            self.verify_worker_assignment(console, account, project_id, app, env, active=False)
         assignment = self.assign_initial_environment(console, account, project_id, app, env)
         if self.scenario == "account-replay":
             self.verify_undeclared(console, assignment["operation"]["response"]["address"])
@@ -2612,6 +2614,7 @@ class Acceptance:
         revision = deployment_receipt["revision"]
         self.observe(console, env, revision)
         if self.scenario == "worker":
+            self.verify_worker_assignment(console, account, project_id, app, env, active=True)
             self.verify_worker_catalog(console, account, project_id, app, env, revision)
 
         self.phase("verify the Deployment, workload identity, and available replica")
@@ -2638,6 +2641,7 @@ class Acceptance:
     def verify_project_readers(self, console, project, grants):
         # A binding is a grant record. The follow-up app registration and
         # deployment exercise the effective permissions separately.
+        confirmed = []
         for grant in grants:
             binding = grant["bindingId"]
             target = [{"type": "iam.project", "id": project}]
@@ -2650,6 +2654,30 @@ class Acceptance:
                                 "subjectType": "service_account", "subjectId": grant["subjectId"],
                                 "targetType": "resources", "targets": target, "status": "ACTIVE"},
                     "project viewer grant did not match the verified receipt")
+            confirmed.append(details)
+        # This is a new project. No application grants have been issued yet.
+        listing = self.command(console, "find both Iori reader grants in the new project",
+                               "get", "grants", "--project", project, "-o", "json", notices=None)
+        rows = listing.get("grants")
+        require(set(listing) == {"grants"} and isinstance(rows, list) and len(rows) == len(confirmed)
+                and len({item["bindingId"] for item in confirmed}) == len(confirmed)
+                and all(item in rows for item in confirmed),
+                "visible project grants differed from the confirmed Iori reader bindings")
+
+    def verify_worker_assignment(self, console, account, project, app, env, *, active):
+        assignment = self.command(console, "read the controller assignment for the worker",
+                                  "get", "assignment", "--env", env, "-o", "json", notices=None)
+        address = {"accountId": account, "projectId": project, "applicationId": app, "environmentId": env}
+        if not active:
+            require(assignment == {"address": address, "state": "not_requested", "lastGeneration": "0"},
+                    "new worker environment already has an assignment")
+            return
+        accepted = assignment.get("active")
+        require(assignment.get("address") == address and assignment.get("state") == "active"
+                and assignment.get("lastGeneration") == "1" and "pending" not in assignment
+                and isinstance(accepted, dict) and accepted.get("generation") == "1"
+                and accepted.get("controllerSubjectId") == KIND_CONTROLLER and accepted.get("activatedAt"),
+                "ready worker did not use its original controller assignment")
 
     def verify_worker_catalog(self, console, account, project, app, env, revision):
         scope = {"accountId": account, "projectId": project, "registration": "confirmed"}
@@ -2677,6 +2705,19 @@ class Acceptance:
                 and description.get("result") == "ready" and description.get("nextAction") == "none"
                 and description.get("components") == [{"id": "app", "kind": "worker", "state": "ready"}],
                 "environment description did not confirm the Ready worker revision")
+
+        history = self.command(console, "list the worker revision metadata", "get", "revisions",
+                               "--env", env, "-o", "json", notices=None)
+        entry = self.command(console, "read the exact worker revision metadata", "get", "revision/" + revision,
+                             "--env", env, "-o", "json", notices=None)
+        require(set(entry) == {"environmentId", "revision", "createdAt", "specDigest"}
+                and entry["environmentId"] == env and entry["revision"] == revision
+                and isinstance(entry["createdAt"], str)
+                and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?Z",
+                                 entry["createdAt"])
+                and isinstance(entry["specDigest"], str) and re.fullmatch(r"sha256:[0-9a-f]{64}", entry["specDigest"])
+                and history == {"revisions": [entry]},
+                "worker revision catalog differed from the exact first revision")
 
     def account_replay(self, attach, browser_settings):
         first_browser = Browser(*browser_settings)

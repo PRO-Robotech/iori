@@ -91,11 +91,37 @@ func TestCNPGWriterGuardRejectsUnfencedOrUncorrelatedProbe(t *testing.T) {
 		{"different writer UID", func(f *cnpgWriterGuardFixture) { f.lease.Writer.UID = uid(804) }},
 		{"lease expired within skew", func(f *cnpgWriterGuardFixture) { f.lease.ValidUntil = time.Now().Add(time.Second) }},
 		{"unbounded deadline", func(f *cnpgWriterGuardFixture) { f.lease.ValidUntil = time.Now().Add(3 * time.Minute) }},
-		{"probe predates active fence", func(f *cnpgWriterGuardFixture) { f.lease.ActiveSince = f.lease.Probe.FinishedAt }},
-		{"missing audit", func(f *cnpgWriterGuardFixture) { f.lease.Probe.Audit = nil }},
-		{"wrong native audit ID", func(f *cnpgWriterGuardFixture) { f.lease.Probe.AuditID = uid(805) }},
+		{"probe predates active fence", func(f *cnpgWriterGuardFixture) { f.lease.ActiveSince = f.lease.Probes[0].FinishedAt }},
+		{"just a Cluster denial", func(f *cnpgWriterGuardFixture) { clear(f.lease.Probes[1:]) }},
+		{"missing DatabaseRole audit", func(f *cnpgWriterGuardFixture) { f.lease.Probes[2].Audit = nil }},
+		{"duplicated type", func(f *cnpgWriterGuardFixture) {
+			probe, duplicate := &f.lease.Probes[2], f.lease.Probes[1]
+			probe.Target.Kind, probe.Target.Resource = duplicate.Target.Kind, duplicate.Target.Resource
+			probe.RequestURI = CNPGWriterGuardProbeRequestURI(probe.Target, probe.Nonce)
+			probe.Request = fixtureBody(probe.Target, `{"instance":"synthetic"}`)
+			event := jsonObject(probe.Audit)
+			event["objectRef"].(map[string]any)["resource"] = probe.Target.Resource
+			event["requestURI"], event["requestObject"] = probe.RequestURI, json.RawMessage(probe.Request)
+			probe.Audit = f.encode(event)
+		}},
+		{"reused native audit ID", func(f *cnpgWriterGuardFixture) {
+			probe := &f.lease.Probes[2]
+			probe.AuditID = f.lease.Probes[0].AuditID
+			event := jsonObject(probe.Audit)
+			event["auditID"] = probe.AuditID
+			probe.Audit = f.encode(event)
+		}},
+		{"overlapping request intervals", func(f *cnpgWriterGuardFixture) {
+			probe := &f.lease.Probes[1]
+			probe.StartedAt = f.lease.Probes[0].StartedAt
+			event := jsonObject(probe.Audit)
+			event["requestReceivedTimestamp"] = probe.StartedAt
+			probe.Audit = f.encode(event)
+		}},
+		{"missing audit", func(f *cnpgWriterGuardFixture) { f.lease.Probes[0].Audit = nil }},
+		{"wrong native audit ID", func(f *cnpgWriterGuardFixture) { f.lease.Probes[0].AuditID = uid(805) }},
 		{"missing dry-run", func(f *cnpgWriterGuardFixture) {
-			f.lease.Probe.RequestURI = strings.Replace(f.lease.Probe.RequestURI, "dryRun=All&", "", 1)
+			f.lease.Probes[0].RequestURI = strings.Replace(f.lease.Probes[0].RequestURI, "dryRun=All&", "", 1)
 		}},
 		{"impersonated probe", func(f *cnpgWriterGuardFixture) {
 			f.amendAudit(func(e map[string]any) { e["impersonatedUser"] = e["user"] })
@@ -104,8 +130,8 @@ func TestCNPGWriterGuardRejectsUnfencedOrUncorrelatedProbe(t *testing.T) {
 			f.amendAudit(func(e map[string]any) { delete(e, "responseObject") })
 		}},
 		{"foreign denying webhook", func(f *cnpgWriterGuardFixture) {
-			f.lease.Probe.Response = []byte(strings.ReplaceAll(string(f.lease.Probe.Response), f.cfg.WebhookName, "other.example"))
-			f.lease.Probe.Audit = []byte(strings.ReplaceAll(string(f.lease.Probe.Audit), f.cfg.WebhookName, "other.example"))
+			f.lease.Probes[0].Response = []byte(strings.ReplaceAll(string(f.lease.Probes[0].Response), f.cfg.WebhookName, "other.example"))
+			f.lease.Probes[0].Audit = []byte(strings.ReplaceAll(string(f.lease.Probes[0].Audit), f.cfg.WebhookName, "other.example"))
 		}},
 		{"stale audit event", func(f *cnpgWriterGuardFixture) {
 			f.amendAudit(func(e map[string]any) { e["requestReceivedTimestamp"] = time.Now().Add(-time.Hour) })
@@ -321,19 +347,24 @@ func newCNPGWriterGuardFixture(t *testing.T) *cnpgWriterGuardFixture {
 	f.lease = CNPGWriterGuardLease{Mechanism: CNPGWriterGuardOperationalFence, ID: uid(815), Namespace: f.cfg.Namespace, Writer: f.cfg.Writer,
 		APIServer: f.cfg.APIServer, WebhookName: f.cfg.WebhookName, ActiveSince: now.Add(-time.Minute), IssuedAt: now, ValidUntil: now.Add(time.Minute)}
 	f.bindRevision()
-	probe := CNPGWriterGuardProbe{Target: target, Nonce: uid(816), AuditID: uid(817), HTTPStatus: http.StatusForbidden,
-		StartedAt: now.Add(-5 * time.Second), FinishedAt: now.Add(-4 * time.Second), Request: fixtureBody(target, `{"instance":"synthetic"}`)}
-	probe.RequestURI = CNPGWriterGuardProbeRequestURI(target, probe.Nonce)
-	denial := map[string]any{"status": "Failure", "code": 403, "reason": "Forbidden",
-		"message": `admission webhook "create.iori.test" denied the request: CNPG CREATE was not authorized`}
-	probe.Response = f.encode(map[string]any{"apiVersion": "v1", "kind": "Status", "status": denial["status"], "code": denial["code"],
-		"reason": denial["reason"], "message": denial["message"]})
-	probe.Audit = f.encode(map[string]any{"apiVersion": "audit.k8s.io/v1", "kind": "Event", "stage": "ResponseComplete", "level": "RequestResponse",
-		"verb": "create", "auditID": probe.AuditID, "requestURI": probe.RequestURI, "requestReceivedTimestamp": probe.StartedAt, "stageTimestamp": probe.FinishedAt,
-		"user": map[string]string{"username": f.cfg.Writer.Username, "uid": f.cfg.Writer.UID}, "responseStatus": denial,
-		"objectRef":     map[string]string{"namespace": target.Namespace, "name": target.Name, "resource": target.Resource, "apiGroup": cnpgGroup, "apiVersion": cnpgVersion},
-		"requestObject": json.RawMessage(probe.Request), "responseObject": json.RawMessage(probe.Response)})
-	f.lease.Probe = probe
+	for i, kind := range cnpgWriterGuardProbeKinds {
+		probe := CNPGWriterGuardProbe{Target: target, Nonce: uid(816 + i*2), AuditID: uid(817 + i*2), HTTPStatus: http.StatusForbidden,
+			StartedAt: now.Add(time.Duration(-6+i*2) * time.Second)}
+		probe.FinishedAt = probe.StartedAt.Add(time.Second)
+		probe.Target.Kind, probe.Target.Resource, probe.Target.Name = kind, cnpgResource(kind), cnpgWriterGuardProbeName(probe.Nonce)
+		probe.Request = fixtureBody(probe.Target, `{"instance":"synthetic"}`)
+		probe.RequestURI = CNPGWriterGuardProbeRequestURI(probe.Target, probe.Nonce)
+		denial := map[string]any{"status": "Failure", "code": 403, "reason": "Forbidden",
+			"message": `admission webhook "create.iori.test" denied the request: CNPG CREATE was not authorized`}
+		probe.Response = f.encode(map[string]any{"apiVersion": "v1", "kind": "Status", "status": denial["status"], "code": denial["code"],
+			"reason": denial["reason"], "message": denial["message"]})
+		probe.Audit = f.encode(map[string]any{"apiVersion": "audit.k8s.io/v1", "kind": "Event", "stage": "ResponseComplete", "level": "RequestResponse",
+			"verb": "create", "auditID": probe.AuditID, "requestURI": probe.RequestURI, "requestReceivedTimestamp": probe.StartedAt, "stageTimestamp": probe.FinishedAt,
+			"user": map[string]string{"username": f.cfg.Writer.Username, "uid": f.cfg.Writer.UID}, "responseStatus": denial,
+			"objectRef":     map[string]string{"namespace": probe.Target.Namespace, "name": probe.Target.Name, "resource": probe.Target.Resource, "apiGroup": cnpgGroup, "apiVersion": cnpgVersion},
+			"requestObject": json.RawMessage(probe.Request), "responseObject": json.RawMessage(probe.Response)})
+		f.lease.Probes[i] = probe
+	}
 	return f
 }
 
@@ -363,9 +394,9 @@ func (f *cnpgWriterGuardFixture) readVWC(_ context.Context, query CNPGWriterGuar
 }
 
 func (f *cnpgWriterGuardFixture) amendAudit(amend func(map[string]any)) {
-	event := jsonObject(f.lease.Probe.Audit)
+	event := jsonObject(f.lease.Probes[0].Audit)
 	amend(event)
-	f.lease.Probe.Audit = f.encode(event)
+	f.lease.Probes[0].Audit = f.encode(event)
 }
 
 func (f *cnpgWriterGuardFixture) encode(object any) []byte {

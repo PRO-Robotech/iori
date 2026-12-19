@@ -71,23 +71,18 @@ func TestCNPGWriterGuardCollectorLoadsIndependentAuditEnrollment(t *testing.T) {
 	dir := protectedFixtureDir(t)
 	writer := databaseOrderGuardWriter(t, dir)
 	approval, _ := databaseOrderGuardKey(t)
-	renderer, err := dbordereffect.NewCNPGOrderPlanRenderer(dbordereffect.CNPGOrderPlanConfig{
-		ApprovedDirectory: dir, ApprovalKey: approval, Profile: dbordereffect.CNPGOrderPlanProfile{
-			Namespace: writer.Namespace, Writer: writer.Writer, StorageClass: "fixture-path", StorageGiB: 4,
-			OperatorImage:          "ghcr.io/cloudnative-pg/cloudnative-pg:1.31.0@sha256:" + strings.Repeat("a", 64),
-			PostgresImage:          "ghcr.io/cloudnative-pg/postgresql:18.5@sha256:" + strings.Repeat("b", 64),
-			AdmissionProfileDigest: "sha256:" + strings.Repeat("c", 64),
-			CPURequestMilli:        250, CPULimitMilli: 1000, MemoryRequestMiB: 256, MemoryLimitMiB: 1024,
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
+	profile := dbordereffect.CNPGOrderPlanProfile{
+		Namespace: writer.Namespace, Writer: writer.Writer, StorageClass: "fixture-path", StorageGiB: 4,
+		OperatorImage:          "ghcr.io/cloudnative-pg/cloudnative-pg:1.31.0@sha256:" + strings.Repeat("a", 64),
+		PostgresImage:          "ghcr.io/cloudnative-pg/postgresql:18.5@sha256:" + strings.Repeat("b", 64),
+		AdmissionProfileDigest: "sha256:" + strings.Repeat("c", 64),
+		CPURequestMilli:        250, CPULimitMilli: 1000, MemoryRequestMiB: 256, MemoryLimitMiB: 1024,
 	}
 	fence, _ := databaseOrderGuardKey(t)
 	lease, signingKey := databaseOrderGuardKey(t)
 	cut, _ := databaseOrderGuardKey(t)
 	cfg := dbordereffect.CNPGWriterGuardCollectorConfig{
-		Renderer: renderer, Namespace: writer.Namespace, Writer: writer.Writer, CAFile: writer.CAFile, Timeout: time.Second,
+		Profile: profile, PlanApprovalKey: approval, Namespace: writer.Namespace, Writer: writer.Writer, CAFile: writer.CAFile, Timeout: time.Second,
 		APIServer: dbordereffect.CNPGWriterGuardAPIServer{
 			Origin: writer.Origin, UID: "00000000-0000-4000-8000-000000000003", SPKISHA256: writer.ServerSPKISHA256,
 		},
@@ -130,7 +125,7 @@ func TestCNPGWriterGuardCollectorLoadsIndependentAuditEnrollment(t *testing.T) {
 	if _, err := loadCNPGWriterGuardCollector(cfg, path, nil); !errors.Is(err, dborderowner.ErrInvalid) {
 		t.Fatalf("loaded the collector without a challenged audit authority: %v", err)
 	}
-	for _, reused := range []ed25519.PublicKey{fence, lease} {
+	for _, reused := range []ed25519.PublicKey{fence, lease, approval} {
 		if _, err := loadCNPGWriterGuardCollector(cfg, writeAuditEnrollment(reused), readCut); !errors.Is(err, dborderowner.ErrInvalid) {
 			t.Fatalf("reused an operator key as the independent audit authority: %v", err)
 		}

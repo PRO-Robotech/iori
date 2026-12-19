@@ -30,7 +30,13 @@ const (
 	cnpgWriterGuardMaxLease         = 2 * time.Minute
 	cnpgWriterGuardMaxExchange      = 30 * time.Second
 	cnpgWriterGuardMaxEvidence      = 5 << 20
+	cnpgWriterGuardProbeCount       = 3
+
+	cnpgInfrastructureNamespace = "prt-cnpg"
+	cnpgInstallationWriter      = "system:serviceaccount:prt-iori:iori-controller"
 )
+
+var cnpgWriterGuardProbeKinds = [cnpgWriterGuardProbeCount]string{"Cluster", "Database", "DatabaseRole"}
 
 // CNPGWriterGuardAPIServer pins a direct Kubernetes HTTPS route and serving
 // key to the independently enrolled lifetime UID of one kube-apiserver. The
@@ -76,9 +82,8 @@ type CNPGWriterGuardProbe struct {
 }
 
 // CNPGWriterGuardLease attests an external operational fence. The owner that
-// controls the complete admission path signs after the probe while the named
-// interval is active. ActiveSince is the start of continuous frozen coverage.
-// A Kubernetes VWC observation alone cannot establish this lease.
+// controls the complete admission path signs after proving a denial for each
+// of Cluster, Database and DatabaseRole within the same active interval.
 type CNPGWriterGuardLease struct {
 	Mechanism   string
 	ID          string
@@ -90,7 +95,7 @@ type CNPGWriterGuardLease struct {
 	ActiveSince time.Time
 	IssuedAt    time.Time
 	ValidUntil  time.Time
-	Probe       CNPGWriterGuardProbe
+	Probes      [cnpgWriterGuardProbeCount]CNPGWriterGuardProbe
 }
 
 type CNPGSignedWriterGuardLease struct {
@@ -131,7 +136,7 @@ func NewCNPGWriterGuard(cfg CNPGWriterGuardConfig) (*CNPGWriterGuard, error) {
 }
 
 func validCNPGWriterGuardEnrollment(cfg CNPGWriterGuardConfig) bool {
-	if !observedNamespaceValid(cfg.Namespace) || !principal.MatchString(cfg.Writer.Username) || !jwsv1.ValidJTI(cfg.Writer.UID) ||
+	if !cnpgWriterGuardTargetValid(cfg.Namespace, cfg.Writer) ||
 		!cfg.APIServer.valid() || !objectName(cfg.VWCName) || !validCNPGWriterGuardWebhookName(cfg.WebhookName) || !cfg.Endpoint.valid() ||
 		cfg.ReadVWC == nil || cfg.Timeout <= 0 || cfg.Timeout > cnpgWriterGuardMaxExchange {
 		return false
@@ -140,6 +145,27 @@ func validCNPGWriterGuardEnrollment(cfg CNPGWriterGuardConfig) bool {
 	return qualifier == (WriterIdentity{}) || qualifiedCNPGActor(qualifier, cfg.Namespace.Namespace) &&
 		!strings.HasSuffix(qualifier.Username, ":default") && qualifier.Username != cfg.Writer.Username &&
 		qualifier.UID != cfg.Writer.UID && qualifier.UID != cfg.Namespace.NamespaceUID
+}
+
+// CNPGWriterGuardTarget returns the installation-wide guard target for the Kind
+// controller. The protected webhook covers its entire infrastructure namespace.
+// Tenant scopes still bind the distinct order authorization and execution.
+func CNPGWriterGuardTarget(target NamespaceTarget, writer WriterIdentity) NamespaceTarget {
+	if target.Namespace == cnpgInfrastructureNamespace && writer.Username == cnpgInstallationWriter && observedNamespaceValid(target) {
+		return cnpgInstallationNamespace(target)
+	}
+	return target
+}
+
+func cnpgWriterGuardNamespaceValid(target NamespaceTarget) bool {
+	return observedNamespaceValid(target) || target.Namespace == cnpgInfrastructureNamespace &&
+		target == cnpgInstallationNamespace(target) && jwsv1.ValidID(target.Scope.InstallationID) &&
+		jwsv1.ValidID(target.ClusterID) && jwsv1.ValidJTI(target.NamespaceUID)
+}
+
+func cnpgWriterGuardTargetValid(target NamespaceTarget, writer WriterIdentity) bool {
+	return cnpgWriterGuardNamespaceValid(target) && principal.MatchString(writer.Username) && jwsv1.ValidJTI(writer.UID) &&
+		writer.UID != target.NamespaceUID && (target != cnpgInstallationNamespace(target) || writer.Username == cnpgInstallationWriter)
 }
 
 // APIServer returns the authority the native writer must also pin.
@@ -152,34 +178,49 @@ func (g *CNPGWriterGuard) APIServer() CNPGWriterGuardAPIServer {
 
 // CoversWriter checks the native write destination and the observer's audit selector.
 func (g *CNPGWriterGuard) CoversWriter(writer CNPGCreateClientConfig, webhookName string) bool {
-	return g != nil && g.cfg.Namespace == writer.Namespace && g.cfg.Writer == writer.Writer &&
+	return g != nil && g.coversNamespace(writer.Namespace) && g.cfg.Writer == writer.Writer &&
 		g.cfg.APIServer.Origin == writer.Origin && g.cfg.APIServer.SPKISHA256 == writer.ServerSPKISHA256 &&
 		g.cfg.WebhookName == webhookName
 }
 
+func (g *CNPGWriterGuard) coversNamespace(namespace NamespaceTarget) bool {
+	return namespace == g.cfg.Namespace || CNPGWriterGuardTarget(namespace, g.cfg.Writer) == g.cfg.Namespace
+}
+
 // CNPGWriterGuardLeaseProofBody gives the installation signatory its exact
 // domain-separated Ed25519 message. The signatory must enforce the operational
-// fence and collect the native probe before signing.
+// fence and collect all three native probes before signing.
 func CNPGWriterGuardLeaseProofBody(lease CNPGWriterGuardLease) ([]byte, error) {
-	if len(lease.Probe.Request) > maxReviewSize || len(lease.Probe.Response) > maxReviewSize || len(lease.Probe.Audit) > maxReviewSize {
-		return nil, dborderowner.ErrInvalid
-	}
 	lease.ActiveSince, lease.IssuedAt, lease.ValidUntil = lease.ActiveSince.UTC(), lease.IssuedAt.UTC(), lease.ValidUntil.UTC()
-	lease.Probe.StartedAt, lease.Probe.FinishedAt = lease.Probe.StartedAt.UTC(), lease.Probe.FinishedAt.UTC()
+	for i := range lease.Probes {
+		probe := &lease.Probes[i]
+		if !boundedCNPGWriterGuardProbe(*probe) {
+			return nil, dborderowner.ErrInvalid
+		}
+		probe.StartedAt, probe.FinishedAt = probe.StartedAt.UTC(), probe.FinishedAt.UTC()
+	}
 	raw, err := json.Marshal(lease)
 	if err != nil || len(raw) > cnpgWriterGuardMaxEvidence {
 		return nil, dborderowner.ErrInvalid
 	}
-	return append([]byte("iori/database/cnpg/writer-admission-guard-lease/v1\x00"), raw...), nil
+	return append([]byte("iori/database/cnpg/writer-admission-guard-lease/v2\x00"), raw...), nil
 }
 
 // EncodeCNPGWriterGuardLease prepares the canonical signed file artifact.
 func EncodeCNPGWriterGuardLease(signed CNPGSignedWriterGuardLease) ([]byte, error) {
-	if len(signed.Signature) != ed25519.SignatureSize || len(signed.Lease.Probe.Request) > maxReviewSize ||
-		len(signed.Lease.Probe.Response) > maxReviewSize || len(signed.Lease.Probe.Audit) > maxReviewSize {
+	if len(signed.Signature) != ed25519.SignatureSize {
 		return nil, dborderowner.ErrInvalid
 	}
+	for _, probe := range signed.Lease.Probes {
+		if !boundedCNPGWriterGuardProbe(probe) {
+			return nil, dborderowner.ErrInvalid
+		}
+	}
 	return encodeCNPGQualification(signed, cnpgWriterGuardMaxEvidence)
+}
+
+func boundedCNPGWriterGuardProbe(probe CNPGWriterGuardProbe) bool {
+	return len(probe.Request) <= maxReviewSize && len(probe.Response) <= maxReviewSize && len(probe.Audit) <= maxReviewSize
 }
 
 // Confirm implements ConfirmCNPGAdmissionGuard. The caller must bound the
@@ -187,7 +228,7 @@ func EncodeCNPGWriterGuardLease(signed CNPGSignedWriterGuardLease) ([]byte, erro
 // before reconfiguration because a client deadline cannot stop a request
 // already being processed inside kube-apiserver.
 func (g *CNPGWriterGuard) Confirm(ctx context.Context, namespace NamespaceTarget, writer WriterIdentity) (time.Time, error) {
-	if g == nil || ctx == nil || ctx.Err() != nil || namespace != g.cfg.Namespace || writer != g.cfg.Writer {
+	if g == nil || ctx == nil || ctx.Err() != nil || !g.coversNamespace(namespace) || writer != g.cfg.Writer {
 		return time.Time{}, dborderowner.ErrUnavailable
 	}
 	ctx, cancel := context.WithTimeout(ctx, g.cfg.Timeout)
@@ -199,13 +240,13 @@ func (g *CNPGWriterGuard) Confirm(ctx context.Context, namespace NamespaceTarget
 	lease := signed.Lease
 	deadline := lease.ValidUntil.Add(-cnpgAuditClockSkew)
 	now := time.Now()
-	if lease.Mechanism != CNPGWriterGuardOperationalFence || !jwsv1.ValidJTI(lease.ID) || lease.Namespace != namespace || lease.Writer != writer ||
+	if lease.Mechanism != CNPGWriterGuardOperationalFence || !jwsv1.ValidJTI(lease.ID) || lease.Namespace != g.cfg.Namespace || lease.Writer != writer ||
 		lease.APIServer != g.cfg.APIServer || lease.Revision.Name != g.cfg.VWCName || lease.WebhookName != g.cfg.WebhookName ||
 		!validCNPGWriterGuardInterval(lease, deadline, now) {
 		return time.Time{}, dborderowner.ErrDenied
 	}
 	message, err := CNPGWriterGuardLeaseProofBody(lease)
-	if err != nil || !ed25519.Verify(g.cfg.LeasePublicKey, message, signed.Signature) || !g.validProbe(lease.Probe) {
+	if err != nil || !ed25519.Verify(g.cfg.LeasePublicKey, message, signed.Signature) || !g.validProbes(lease.Probes) {
 		return time.Time{}, dborderowner.ErrDenied
 	}
 	ctx, cancelDeadline := context.WithDeadline(ctx, deadline)
@@ -234,31 +275,55 @@ func (g *CNPGWriterGuard) readCurrentVWC(ctx context.Context) ([]byte, error) {
 }
 
 func validCNPGWriterGuardInterval(lease CNPGWriterGuardLease, deadline, now time.Time) bool {
-	probe := lease.Probe
-	return !lease.ActiveSince.IsZero() && !probe.StartedAt.Before(lease.ActiveSince) && !probe.FinishedAt.Before(probe.StartedAt) &&
-		probe.FinishedAt.Sub(probe.StartedAt) <= cnpgWriterGuardMaxExchange && !lease.IssuedAt.Before(probe.FinishedAt) &&
-		!lease.IssuedAt.After(now) && now.Before(deadline) && lease.ValidUntil.Sub(probe.FinishedAt) <= cnpgWriterGuardMaxLease
+	first := lease.Probes[0]
+	finished := lease.ActiveSince
+	for _, probe := range lease.Probes {
+		if probe.StartedAt.IsZero() || probe.StartedAt.Before(finished) || probe.FinishedAt.Before(probe.StartedAt) {
+			return false
+		}
+		finished = probe.FinishedAt
+	}
+	return !lease.ActiveSince.IsZero() && finished.Sub(first.StartedAt) <= cnpgWriterGuardMaxExchange &&
+		!lease.IssuedAt.Before(finished) && !lease.IssuedAt.After(now) && now.Before(deadline) &&
+		lease.ValidUntil.Sub(first.FinishedAt) <= cnpgWriterGuardMaxLease
 }
 
 // CNPGWriterGuardProbeRequestURI is the literal native dry-run URI for the
 // installed writer. The request must carry the original actor credential and
 // the only request verb is POST. Use a new nonce and an unapproved CNPG body.
 func CNPGWriterGuardProbeRequestURI(target CreateTarget, nonce string) string {
-	if !observedNamespaceValid(target.NamespaceTarget) || !objectName(target.Name) || target.Resource == "" ||
+	if !cnpgWriterGuardNamespaceValid(target.NamespaceTarget) || !objectName(target.Name) || target.Resource == "" ||
 		cnpgResource(target.Kind) != target.Resource || !jwsv1.ValidJTI(nonce) {
 		return ""
 	}
 	return "/apis/" + cnpgGroup + "/" + cnpgVersion + "/namespaces/" + target.Namespace + "/" + target.Resource + "?dryRun=All&" + cnpgCreateQuery(nonce)
 }
 
+func (g *CNPGWriterGuard) validProbes(probes [cnpgWriterGuardProbeCount]CNPGWriterGuardProbe) bool {
+	seen := make(map[string]bool, 2*len(probes))
+	for i, probe := range probes {
+		if probe.Target.Kind != cnpgWriterGuardProbeKinds[i] || seen[probe.Nonce] || seen[probe.AuditID] || !g.validProbe(probe) {
+			return false
+		}
+		seen[probe.Nonce], seen[probe.AuditID] = true, true
+	}
+	return true
+}
+
 func (g *CNPGWriterGuard) validProbe(probe CNPGWriterGuardProbe) bool {
 	uri := CNPGWriterGuardProbeRequestURI(probe.Target, probe.Nonce)
 	if probe.Target.NamespaceTarget != g.cfg.Namespace || uri == "" || probe.RequestURI != uri ||
-		!jwsv1.ValidJTI(probe.AuditID) || probe.AuditID == probe.Nonce || probe.HTTPStatus != http.StatusForbidden {
+		probe.Target.Name != cnpgWriterGuardProbeName(probe.Nonce) || !jwsv1.ValidJTI(probe.AuditID) ||
+		probe.AuditID == probe.Nonce || probe.HTTPStatus != http.StatusForbidden {
 		return false
 	}
 	if _, ok := cnpgCreateSubmissionDigest(probe.Target, probe.Request); !ok {
 		return false
 	}
 	return g.matchesProbeAudit(probe)
+}
+
+func cnpgWriterGuardProbeName(nonce string) string {
+	digest := strings.TrimPrefix(domainDigest("iori/database/cnpg/writer-guard-probe-name/v1", []byte(nonce)), "sha256:")
+	return "iori-writer-guard-" + digest[:24]
 }

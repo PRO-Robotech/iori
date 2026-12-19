@@ -3348,7 +3348,34 @@ class WorkerExperienceTest(unittest.TestCase):
         description = {"environment": env, "revision": self.revision, "desiredRevision": self.revision,
                        "specState": "present", "state": "ready", "result": "ready", "nextAction": "none",
                        "observedAt": self.expires, "components": [{"id": "app", "kind": "worker", "state": "ready"}]}
-        return [{"applications": [app]}, {"environments": [env]}, description]
+        entry = {"environmentId": self.env, "revision": self.revision, "createdAt": self.expires,
+                 "specDigest": "sha256:" + "1" * 64}
+        return [{"applications": [app]}, {"environments": [env]}, description, {"revisions": [dict(entry)]}, entry]
+
+    def test_worker_assignment_reads_pin_the_address_generation_and_active_controller(self):
+        address = {"accountId": self.account, "projectId": self.project_id, "applicationId": self.app,
+                   "environmentId": self.env}
+        empty = {"address": address, "state": "not_requested", "lastGeneration": "0"}
+        controller = {"generation": "1", "controllerSubjectId": acceptance.KIND_CONTROLLER,
+                      "requestedAt": self.expires, "activatedAt": self.expires}
+        current = {"address": address, "state": "active", "lastGeneration": "1", "active": controller}
+
+        def verify(reply, active):
+            self.console.reply_body.side_effect = [self.frame(reply)]
+            with redirect_stdout(io.StringIO()):
+                self.runner.verify_worker_assignment(self.console, self.account, self.project_id, self.app, self.env,
+                                                     active=active)
+
+        verify(empty, False)
+        verify(current, True)
+        self.assertEqual(self.console.command.call_args_list,
+                         [call("get", "assignment", "--env", self.env, "-o", "json")] * 2)
+        for row, active in ((current, False), (empty, True), ({**current, "lastGeneration": "2"}, True),
+                            ({**current, "address": {**address, "projectId": self.default["projectId"]}}, True),
+                            ({**current, "active": {**controller, "controllerSubjectId": "other"}}, True),
+                            ({**current, "pending": controller}, True), ({**current, "state": "pending_barrier"}, True)):
+            with self.subTest(row=row, active=active), self.assertRaises(acceptance.AcceptanceFailure):
+                verify(row, active)
 
     def test_worker_reads_the_exact_viewer_grants(self):
         grants = [{"projectId": self.project_id, "bindingId": "acb" + str(n) * 17,
@@ -3357,12 +3384,21 @@ class WorkerExperienceTest(unittest.TestCase):
                   for n, subject in enumerate((acceptance.REGISTRATION_READER, acceptance.KIND_CONTROLLER), 1)]
         rows = [{**grant, "subjectType": "service_account", "targetType": "resources", "status": "ACTIVE"}
                 for grant in grants]
-        self.console.reply_body.side_effect = [self.frame(row) for row in rows]
+        point_reads = [self.frame(row) for row in rows]
+        self.console.reply_body.side_effect = point_reads + [self.frame({"grants": rows[::-1]})]
         with redirect_stdout(io.StringIO()):
             self.runner.verify_project_readers(self.console, self.project_id, grants)
         self.assertEqual(self.console.command.call_args_list,
                          [call("get", "grant", row["bindingId"], "--project", self.project_id, "-o", "json")
-                          for row in rows])
+                          for row in rows] + [call("get", "grants", "--project", self.project_id, "-o", "json")])
+        for listing in ({"grants": []}, {"grants": rows[:1]}, {"grants": rows + [rows[0]]},
+                        {"grants": [rows[0], rows[0]]}, {"grants": rows, "nextPageToken": "private"},
+                        {"grants": [{**rows[0], "projectId": self.default["projectId"]}, rows[1]]},
+                        {"grants": [rows[0], {**rows[1], "labels": {"private": "hidden"}}]}):
+            with self.subTest(listing=listing), redirect_stdout(io.StringIO()):
+                self.console.reply_body.side_effect = point_reads + [self.frame(listing)]
+                with self.assertRaises(acceptance.AcceptanceFailure):
+                    self.runner.verify_project_readers(self.console, self.project_id, grants)
         for key, other in (("projectId", self.default["projectId"]), ("roleId", "unrelated"),
                            ("status", "REVOKED"), ("subjectId", acceptance.KIND_CONTROLLER),
                            ("bindingId", grants[1]["bindingId"]), ("subjectType", "user"),
@@ -3383,6 +3419,8 @@ class WorkerExperienceTest(unittest.TestCase):
             call("get", "apps", "--project", self.project_id, "-o", "json"),
             call("get", "envs", "--app", self.app, "-o", "json"),
             call("describe", "env", self.env, "-o", "json"),
+            call("get", "revisions", "--env", self.env, "-o", "json"),
+            call("get", "revision/" + self.revision, "--env", self.env, "-o", "json"),
         ])
 
     def test_worker_read_back_rejects_substituted_parent_resource_registration_or_readiness(self):
@@ -3394,6 +3432,9 @@ class WorkerExperienceTest(unittest.TestCase):
             (2, ("environment", "id"), "ien-" + "9" * 17),
             (2, ("revision",), "2"), (2, ("desiredRevision",), "2"), (2, ("result",), "wait"),
             (2, ("components", 0, "state"), "pending"),
+            (3, ("revisions",), []), (3, ("revisions", 0, "specDigest"), "sha256:" + "2" * 64),
+            (3, ("nextPageToken",), "private-response"), (4, ("revision",), "2"),
+            (4, ("environmentId",), "ien-" + "9" * 17), (4, ("spec",), "private-response"),
         ):
             with self.subTest(path=path):
                 frames = self.worker_frames()

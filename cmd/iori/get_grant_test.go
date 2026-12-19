@@ -78,15 +78,72 @@ func TestProjectGrantOutput(t *testing.T) {
 				t.Fatalf("unexpected JSON projection %q", out.String())
 			}
 		default:
-			for _, cell := range []string{"STATUS", "TARGET TYPE", grant.Status, grant.BindingID, grant.RoleID,
-				grant.SubjectType, grant.SubjectID, grant.TargetType, "iori.application/" + getTestApp, "iori.environment/" + getTestEnv} {
+			for _, cell := range []string{"STATUS", "ROLE", grant.Status, grant.BindingID, "iori.operator",
+				grant.SubjectType + "/" + grant.SubjectID, "iori.application/" + getTestApp, "iori.environment/" + getTestEnv} {
 				if !strings.Contains(out.String(), cell) {
 					t.Fatalf("missing %q in %s output %q", cell, format, out.String())
 				}
 			}
-			if strings.Contains(out.String(), grant.ProjectID) != (format == "wide") {
-				t.Fatalf("unexpected Project ID display in %s", format)
+			for _, extra := range []string{"ROLE ID", grant.RoleID, "TARGET TYPE", grant.TargetType, grant.ProjectID} {
+				if strings.Contains(out.String(), extra) != (format == "wide") {
+					t.Fatalf("unexpected %s display in %s", extra, format)
+				}
 			}
+		}
+	}
+}
+
+func TestGetGrantsRequiresOnlyOneProject(t *testing.T) {
+	scope := " --project " + getTestProject
+	for _, args := range []string{"get grants" + scope, "get" + scope + " grants -o wide", "get -o json grants --project=" + getTestProject} {
+		cmd, err := parseCommand(strings.Fields(args))
+		if err != nil || cmd.name != "grant list" || cmd.resourceID != "" || cmd.parentID != getTestProject {
+			t.Fatalf("%q: %+v %v", args, cmd, err)
+		}
+	}
+	for _, extra := range []string{scope, " --project=", " --account=", " --app=", " --env=", " --page-size 1",
+		" --page-token private", " " + getGrantTestBinding, " -o yaml"} {
+		var out, diag bytes.Buffer
+		args := strings.Fields("get grants" + scope + extra)
+		if code := run(t.Context(), args, &out, &diag); code != 2 || out.Len() != 0 || diag.Len() == 0 || strings.Contains(diag.String(), "private") {
+			t.Fatalf("unsafe grant options %q returned %d, %q, %q", extra, code, &out, &diag)
+		}
+	}
+}
+
+func TestProjectGrantListOutput(t *testing.T) {
+	var out bytes.Buffer
+	for format, expected := range map[string]string{
+		"name": "", "json": "{\"grants\":[]}\n", "table": "No grants found.\n", "wide": "No grants found.\n",
+	} {
+		out.Reset()
+		if err := writeProjectGrantList(&out, format, nil); err != nil || out.String() != expected {
+			t.Fatalf("empty %s: %q, %v", format, &out, err)
+		}
+	}
+	for id, name := range map[string]string{
+		ioriclient.ProjectGrantViewerRole:         "iam.project.view",
+		ioriclient.ProjectGrantControllerRole:     "iori.controller",
+		ioriclient.ProjectGrantOperatorRole:       "iori.operator",
+		ioriclient.ProjectGrantImageUserRole:      "iori.image_user",
+		ioriclient.ProjectGrantImagePublisherRole: "iori.image_publisher",
+	} {
+		if grantRoleName(id) != name {
+			t.Errorf("role %s should be %s", id, name)
+		}
+	}
+	grants := []ioriclient.KanameProjectGrantDetails{
+		{BindingID: getGrantTestBinding, Status: "ACTIVE", RoleID: ioriclient.ProjectGrantViewerRole},
+		{BindingID: "acb00000000000000002", Status: "PENDING", RoleID: ioriclient.ProjectGrantImageUserRole},
+	}
+	out.Reset()
+	if err := writeProjectGrantList(&out, "name", grants); err != nil || out.String() != "grant/"+grants[0].BindingID+"\ngrant/"+grants[1].BindingID+"\n" {
+		t.Fatalf("name output: %q, %v", &out, err)
+	}
+	for _, name := range strings.Fields(out.String()) {
+		cmd, err := parseCommand([]string{"get", name, "--project", getTestProject})
+		if err != nil || cmd.name != "grant get" || "grant/"+cmd.resourceID != name {
+			t.Fatalf("unusable grant name %q", name)
 		}
 	}
 }

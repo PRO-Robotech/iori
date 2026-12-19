@@ -4,7 +4,10 @@
 package ioriclient
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"io"
 	"net/http"
 
 	"github.com/PRO-Robotech/corelib/ids"
@@ -17,6 +20,7 @@ const (
 	ProjectGrantControllerRole     = "rol862867c9af78ae1ff"
 	ProjectGrantImageUserRole      = "rol125f4a663a1b4206d"
 	ProjectGrantImagePublisherRole = "role154357b4cfd85be9"
+	projectGrantListReplyLimit     = 2 << 20
 )
 
 // KanameProjectGrantDetails is the public projection of an exact Iori grant.
@@ -36,6 +40,49 @@ type KanameProjectGrantTarget struct {
 	ID   string `json:"id"`
 }
 
+// KanameProjectGrantList is the projected response from the Iori gateway.
+type KanameProjectGrantList struct {
+	Grants []KanameProjectGrantDetails `json:"grants"`
+}
+
+// ListKanameProjectGrants returns the Iori grants Kaname lets the caller see on
+// one project. The gateway applies the same projection as the exact read.
+func (c *ChildRegistrationClient) ListKanameProjectGrants(ctx context.Context, subject, projectID string) ([]KanameProjectGrantDetails, error) {
+	if !ids.IsValid(projectID, "prj") {
+		return nil, inputError("expected a canonical Kaname project ID")
+	}
+	ctx, cancel := context.WithTimeout(ctx, defaultRequestTimeout)
+	defer cancel()
+	credential, err := c.nativeKanameCredential(ctx, subject)
+	if err != nil {
+		return nil, err
+	}
+	path := "/iam/v1/projects/" + projectID + "/ioriGrants"
+	raw, _, err := nativeKanameRequestJSONWithOrigin(ctx, c.origin, c.transport, http.MethodGet, path, nil,
+		credential.Bearer, c.origin.String(), projectGrantListReplyLimit)
+	if err != nil {
+		return nil, err
+	}
+	var list KanameProjectGrantList
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	invalid := protocolError("invalid Iori project grants response")
+	if err := decoder.Decode(&list); err != nil || list.Grants == nil {
+		return nil, invalid
+	}
+	if _, err := decoder.Token(); err != io.EOF {
+		return nil, invalid
+	}
+	seen := make(map[string]bool, len(list.Grants))
+	for _, grant := range list.Grants {
+		if seen[grant.BindingID] || !grant.matchesProject(projectID) {
+			return nil, invalid
+		}
+		seen[grant.BindingID] = true
+	}
+	return list.Grants, nil
+}
+
 // GetKanameProjectGrant reads the binding named by a project grant receipt.
 func (c *ChildRegistrationClient) GetKanameProjectGrant(ctx context.Context, subject, projectID, bindingID string) (KanameProjectGrantDetails, error) {
 	if !ids.IsValid(projectID, "prj") || !ids.IsValid(bindingID, "acb") {
@@ -45,19 +92,15 @@ func (c *ChildRegistrationClient) GetKanameProjectGrant(ctx context.Context, sub
 	if err := c.projectRequest(ctx, http.MethodGet, projectBindingPath+"/"+bindingID, nil, nil, subject, projectReadLimit, &binding); err != nil {
 		return KanameProjectGrantDetails{}, err
 	}
-	return projectGrantDetails(&binding, projectID, bindingID)
+	return ProjectGrantDetails(&binding, projectID, bindingID)
 }
 
-func projectGrantDetails(binding *iamv1.AccessBinding, projectID, bindingID string) (KanameProjectGrantDetails, error) {
+// ProjectGrantDetails projects a single exact Iori binding returned by Kaname.
+func ProjectGrantDetails(binding *iamv1.AccessBinding, projectID, bindingID string) (KanameProjectGrantDetails, error) {
 	invalid := protocolError("Kaname did not return a readable Iori project grant")
 	if binding.GetId() != bindingID || binding.GetScopeType() != projectScope || binding.GetScopeId() != projectID ||
 		binding.GetSystem() || binding.GetGrantedRelation() != "" || binding.GetExpiresAt() != nil ||
 		len(binding.GetSubjects()) != 1 {
-		return KanameProjectGrantDetails{}, invalid
-	}
-	switch binding.GetStatus() {
-	case iamv1.AccessBinding_PENDING, iamv1.AccessBinding_ACTIVE, iamv1.AccessBinding_REVOKED:
-	default:
 		return KanameProjectGrantDetails{}, invalid
 	}
 	subject := binding.GetSubjects()[0]
@@ -65,14 +108,11 @@ func projectGrantDetails(binding *iamv1.AccessBinding, projectID, bindingID stri
 	switch subject.GetType() {
 	case iamv1.SubjectType_SUBJECT_TYPE_USER:
 		// project grant issues the human roles to the same user that creates the binding.
-		if !ids.IsValid(subject.GetId(), "usr") || subject.GetId() != binding.GetGrantedByUserId() {
+		if subject.GetId() != binding.GetGrantedByUserId() {
 			return KanameProjectGrantDetails{}, invalid
 		}
 		subjectType = "user"
 	case iamv1.SubjectType_SUBJECT_TYPE_SERVICE_ACCOUNT:
-		if !ids.IsValid(subject.GetId(), "sva") {
-			return KanameProjectGrantDetails{}, invalid
-		}
 		subjectType = "service_account"
 	default:
 		return KanameProjectGrantDetails{}, invalid
@@ -82,7 +122,7 @@ func projectGrantDetails(binding *iamv1.AccessBinding, projectID, bindingID stri
 		return KanameProjectGrantDetails{}, invalid
 	}
 	targets := binding.GetTarget().GetResources().GetResources()
-	if !projectGrantTargetsMatch(binding.GetRoleId(), projectID, subject.GetType(), targets) {
+	if len(targets) == 0 || len(targets) > 2 {
 		return KanameProjectGrantDetails{}, invalid
 	}
 	details := KanameProjectGrantDetails{
@@ -93,27 +133,38 @@ func projectGrantDetails(binding *iamv1.AccessBinding, projectID, bindingID stri
 	for _, target := range targets {
 		details.Targets = append(details.Targets, KanameProjectGrantTarget{Type: target.GetType(), ID: target.GetId()})
 	}
+	if !details.matchesProject(projectID) {
+		return KanameProjectGrantDetails{}, invalid
+	}
 	return details, nil
 }
 
-func projectGrantTargetsMatch(roleID, projectID string, subjectType iamv1.SubjectType, targets []*iamv1.ResourceRef) bool {
-	user := subjectType == iamv1.SubjectType_SUBJECT_TYPE_USER
-	serviceAccount := subjectType == iamv1.SubjectType_SUBJECT_TYPE_SERVICE_ACCOUNT
+func (g KanameProjectGrantDetails) matchesProject(projectID string) bool {
+	if !ids.IsValid(g.BindingID, "acb") || g.ProjectID != projectID || g.TargetType != "resources" || len(g.Targets) == 0 || len(g.Targets) > 2 {
+		return false
+	}
+	switch g.Status {
+	case "PENDING", "ACTIVE", "REVOKED":
+	default:
+		return false
+	}
+	user := g.SubjectType == "user" && ids.IsValid(g.SubjectID, "usr")
+	serviceAccount := g.SubjectType == "service_account" && ids.IsValid(g.SubjectID, "sva")
 	app, env, project := 0, 0, 0
-	for _, target := range targets {
-		switch target.GetType() {
+	for _, target := range g.Targets {
+		switch target.Type {
 		case "iori.application":
-			if !applicationID.MatchString(target.GetId()) {
+			if !applicationID.MatchString(target.ID) {
 				return false
 			}
 			app++
 		case "iori.environment":
-			if !environmentID.MatchString(target.GetId()) {
+			if !environmentID.MatchString(target.ID) {
 				return false
 			}
 			env++
 		case projectScope:
-			if target.GetId() != projectID {
+			if target.ID != projectID {
 				return false
 			}
 			project++
@@ -121,15 +172,15 @@ func projectGrantTargetsMatch(roleID, projectID string, subjectType iamv1.Subjec
 			return false
 		}
 	}
-	switch roleID {
+	switch g.RoleID {
 	case ProjectGrantViewerRole:
-		return serviceAccount && project == 1 && len(targets) == 1
+		return serviceAccount && project == 1 && len(g.Targets) == 1
 	case ProjectGrantControllerRole:
-		return serviceAccount && env == 1 && len(targets) == 1
+		return serviceAccount && env == 1 && len(g.Targets) == 1
 	case ProjectGrantOperatorRole:
 		return user && env == 1 && project == 0 && app <= 1
 	case ProjectGrantImageUserRole, ProjectGrantImagePublisherRole:
-		return user && app == 1 && len(targets) == 1
+		return user && app == 1 && len(g.Targets) == 1
 	default:
 		return false
 	}

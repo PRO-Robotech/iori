@@ -102,6 +102,7 @@ var primaryPermissions = map[string]permission{
 var catalogPermissions = map[string]permission{
 	"AuthorizeService_WhoAmI":           {source: serviceDecision, level: 1},
 	"KanameCatalog_ListProjects":        {source: serviceDecision, level: 1},
+	projectGrantsRoute:                  {source: serviceDecision, level: 1}, // Kaname checks the project and binding visibility per page.
 	"ProjectService_Create":             exactPermission(bodyParent, "account", "editor", ""),
 	"MembershipService_Create":          {source: bodyParent, kind: "account", relation: "editor", level: 2},
 	"MembershipService_ListMine":        {source: serviceDecision, level: 1},

@@ -47,6 +47,40 @@ nodes:
             - name: image-credential-provider-config
               value: /etc/kubernetes/iori-registry/credentials.json
       - |-
+        apiVersion: kubeadm.k8s.io/v1beta4
+        kind: ClusterConfiguration
+        apiServer:
+          extraArgs:
+            - name: audit-policy-file
+              value: /etc/kubernetes/iori-cnpg-audit.yaml
+            - name: audit-log-path
+              value: /var/log/iori-cnpg-audit/private/events.jsonl
+            - name: audit-log-format
+              value: json
+            - name: audit-log-version
+              value: audit.k8s.io/v1
+            - name: audit-log-mode
+              value: blocking-strict
+            - name: audit-log-truncate-enabled
+              value: "false"
+            - name: audit-log-maxsize
+              value: "32"
+            - name: audit-log-maxbackup
+              value: "2"
+            - name: audit-log-maxage
+              value: "1"
+          extraVolumes:
+            - name: iori-cnpg-policy
+              hostPath: /etc/kubernetes/iori-registry/cnpg-audit-policy.yaml
+              mountPath: /etc/kubernetes/iori-cnpg-audit.yaml
+              readOnly: true
+              pathType: File
+            - name: iori-cnpg-events
+              hostPath: /var/log/iori-cnpg-audit
+              mountPath: /var/log/iori-cnpg-audit
+              readOnly: false
+              pathType: DirectoryOrCreate
+      - |-
         apiVersion: kubelet.config.k8s.io/v1beta1
         kind: KubeletConfiguration
         imagePullCredentialsVerificationPolicy: AlwaysVerify

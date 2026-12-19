@@ -216,3 +216,16 @@ func describeTestRun(t *testing.T, format, environment, status string, httpStatu
 	}
 	return out.String(), diagnostics.String(), code
 }
+
+func TestDescribeAssignmentGuidanceIsReadOnly(t *testing.T) {
+	for _, action := range []string{"contact_platform_operator", "deploy"} {
+		d := environmentDescription{NextAction: action, Environment: describedEnvironment{ID: getTestEnv}}
+		if action == "contact_platform_operator" {
+			d.State = "unassigned"
+		}
+		hint := d.nextActionHint()
+		if !strings.Contains(hint, "iori get assignment --env "+getTestEnv) || strings.Contains(hint, "env assign ") {
+			t.Fatalf("missing scoped assignment check for %s: %q", action, hint)
+		}
+	}
+}

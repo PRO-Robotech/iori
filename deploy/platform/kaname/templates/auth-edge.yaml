@@ -203,11 +203,14 @@ spec:
     {{- if $projectGrants.enabled }}
     - name: project-grants
       matches:
+        {{- range $path := list "^/iam/v1/accessBindings/acb[0-9a-hjkmnp-tv-z]{17}$"
+              "^/iam/v1/projects/prj[0-9a-hjkmnp-tv-z]{17}/ioriGrants$" }}
         - method: GET
-          path: {type: RegularExpression, value: '^/iam/v1/accessBindings/acb[0-9a-hjkmnp-tv-z]{17}$'}
+          path: {type: RegularExpression, value: {{ $path | quote }}}
           headers:
             - {type: Exact, name: Origin, value: {{ $origin | quote }}}
             - {type: RegularExpression, name: Authorization, value: '(?i)^bearer [A-Za-z0-9._~-]+$'}
+        {{- end }}
         {{- range $route := list (dict "type" "Exact" "value" "/iam/v1/accessBindings")
               (dict "type" "RegularExpression" "value" `^/iam/v1/accessBindings/acb[0-9a-hjkmnp-tv-z]{17}:revoke$`) }}
         - method: POST

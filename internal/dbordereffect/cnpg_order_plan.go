@@ -108,13 +108,8 @@ func NewCNPGOrderPlanRenderer(cfg CNPGOrderPlanConfig) (*CNPGOrderPlanRenderer, 
 // CNPGOrderPlanProfileDigest fingerprints the complete canonical profile used
 // by a renderer or independently observed by the qualification authority.
 func CNPGOrderPlanProfileDigest(p CNPGOrderPlanProfile) (string, error) {
-	operatorTag, operatorOK := cnpgOrderPlanImageTag(p.OperatorImage)
-	postgresTag, postgresOK := cnpgOrderPlanImageTag(p.PostgresImage)
 	if !observedNamespaceValid(p.Namespace) || !principal.MatchString(p.Writer.Username) || !jwsv1.ValidJTI(p.Writer.UID) ||
-		!operatorOK || operatorTag != cnpgOrderPlanVersion || !postgresOK || !cnpgPostgresImageTag.MatchString(postgresTag) ||
-		!workloaddelivery.ValidMaterialDigest(p.AdmissionProfileDigest) || !objectName(p.StorageClass) || p.StorageGiB == 0 ||
-		p.CPURequestMilli == 0 || p.CPULimitMilli < p.CPURequestMilli || p.MemoryRequestMiB == 0 || p.MemoryLimitMiB < p.MemoryRequestMiB ||
-		(p.AccountCA != (CNPGAccountCAEnrollment{}) && !p.AccountCA.valid(p.Namespace)) {
+		!p.validSettings() {
 		return "", dborderowner.ErrInvalid
 	}
 	encoded, err := json.Marshal(p)
@@ -122,6 +117,15 @@ func CNPGOrderPlanProfileDigest(p CNPGOrderPlanProfile) (string, error) {
 		return "", dborderowner.ErrInvalid
 	}
 	return domainDigest("iori/database/cnpg/postgres-small-profile/v1", encoded), nil
+}
+
+func (p CNPGOrderPlanProfile) validSettings() bool {
+	operatorTag, operatorOK := cnpgOrderPlanImageTag(p.OperatorImage)
+	postgresTag, postgresOK := cnpgOrderPlanImageTag(p.PostgresImage)
+	return operatorOK && operatorTag == cnpgOrderPlanVersion && postgresOK && cnpgPostgresImageTag.MatchString(postgresTag) &&
+		workloaddelivery.ValidMaterialDigest(p.AdmissionProfileDigest) && objectName(p.StorageClass) && p.StorageGiB > 0 &&
+		p.CPURequestMilli > 0 && p.CPULimitMilli >= p.CPURequestMilli && p.MemoryRequestMiB > 0 && p.MemoryLimitMiB >= p.MemoryRequestMiB &&
+		(p.AccountCA == (CNPGAccountCAEnrollment{}) || p.AccountCA.valid(p.Namespace))
 }
 
 func cnpgOrderPlanImageTag(image string) (string, bool) {
@@ -170,7 +174,7 @@ func (r *CNPGOrderPlanRenderer) draft(order dborderowner.EffectOrder, tlsSecretU
 			ClusterName: cluster, DatabaseName: cluster + cnpgDatabaseSuffix, RuntimeRoleName: cluster + cnpgRuntimeSuffix,
 			Database: cnpgApplicationDB, DatabaseOwner: cnpgMigrationUser, RuntimeRole: cnpgRuntimeUser,
 		}}
-	clusterSpec := r.clusterSpec()
+	clusterSpec := r.profile.clusterSpec()
 	var trustAnnotation string
 	if r.profile.AccountCA != (CNPGAccountCAEnrollment{}) {
 		trust, err := CNPGAccountServerTrustCoordinates(r.profile, order)
@@ -218,8 +222,7 @@ func (r *CNPGOrderPlanRenderer) draft(order dborderowner.EffectOrder, tlsSecretU
 	return draft, nil
 }
 
-func (r *CNPGOrderPlanRenderer) clusterSpec() map[string]any {
-	p := r.profile
+func (p CNPGOrderPlanProfile) clusterSpec() map[string]any {
 	return map[string]any{"imageName": p.PostgresImage, "instances": 1, "enableSuperuserAccess": false,
 		"bootstrap": map[string]any{"initdb": map[string]string{"database": "bootstrap", "owner": "bootstrap_owner",
 			"encoding": "UTF8", "localeCollate": "C", "localeCType": "C"}},

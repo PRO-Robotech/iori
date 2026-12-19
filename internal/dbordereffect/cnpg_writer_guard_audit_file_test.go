@@ -25,6 +25,12 @@ import (
 
 func TestCNPGWriterGuardAuditFileReturnsEveryCandidateFromItsCut(t *testing.T) {
 	query, manager := cnpgWriterGuardAuditFileQuery()
+	query.Target.NamespaceTarget = cnpgInstallationNamespace(query.Target.NamespaceTarget)
+	query.Target.Namespace = cnpgInfrastructureNamespace
+	query.Target.Kind, query.Target.Resource = "DatabaseRole", "databaseroles"
+	nonce, _ := strings.CutPrefix(manager, cnpgCreateFieldManagerPrefix)
+	query.Target.Name = cnpgWriterGuardProbeName(nonce)
+	query.RequestURI = CNPGWriterGuardProbeRequestURI(query.Target, nonce)
 	matched := cnpgWriterGuardAuditFileEvent("ResponseComplete", query.AuditID, query.RequestURI)
 	wrongURI := cnpgWriterGuardAuditFileEvent("ResponseComplete", query.AuditID, "/api/v1/namespaces")
 	wrongID := cnpgWriterGuardAuditFileEvent("ResponseComplete", "other-id",

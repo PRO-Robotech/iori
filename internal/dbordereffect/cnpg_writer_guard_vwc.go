@@ -122,7 +122,7 @@ func cnpgWriterGuardVWCRevision(object map[string]any) (CNPGWriterGuardRevision,
 }
 
 func (g *CNPGWriterGuard) matchesVWC(raw []byte, lease CNPGWriterGuardLease) bool {
-	revision, err := g.verifyVWC(raw, lease.Probe.StartedAt)
+	revision, err := g.verifyVWC(raw, lease.Probes[0].StartedAt)
 	return err == nil && revision == lease.Revision
 }
 

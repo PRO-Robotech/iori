@@ -42,11 +42,15 @@ func TestGetGrantCLIAndAttachedAdminUseVerifiedUser(t *testing.T) {
 	}
 
 	var calls atomic.Int32
-	var denied atomic.Bool
+	var denied, listing atomic.Bool
 	var registrationToken atomic.Pointer[string]
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
-		if r.Method != http.MethodGet || r.URL.RequestURI() != "/iam/v1/accessBindings/"+getGrantTestBinding ||
+		wantPath := "/iam/v1/accessBindings/" + getGrantTestBinding
+		if listing.Load() {
+			wantPath = "/iam/v1/projects/" + getTestProject + "/ioriGrants"
+		}
+		if r.Method != http.MethodGet || r.URL.RequestURI() != wantPath ||
 			r.Header.Get("Origin") != "https://"+r.Host || r.Header.Get("Cookie") != "" ||
 			r.Header.Get("Authorization") != "Bearer "+*registrationToken.Load() || r.ContentLength != 0 {
 			t.Error("grant command used an unexpected request")
@@ -57,6 +61,12 @@ func TestGetGrantCLIAndAttachedAdminUseVerifiedUser(t *testing.T) {
 		if denied.Load() {
 			w.WriteHeader(http.StatusForbidden)
 			_, _ = io.WriteString(w, `{"message":"private@example.invalid"}`)
+			return
+		}
+		if listing.Load() {
+			fmt.Fprintf(w, `{"grants":[{"bindingId":%q,"projectId":%q,"roleId":%q,"subjectType":"service_account",`+
+				`"subjectId":%q,"targetType":"resources","targets":[{"type":"iam.project","id":%q}],"status":"ACTIVE"}]}`,
+				getGrantTestBinding, getTestProject, adminProjectViewerRole, adminProjectReader, getTestProject)
 			return
 		}
 		fmt.Fprintf(w, `{"id":%q,"scopeType":"iam.project","scopeId":%q,"roleId":%q,"status":"ACTIVE",`+
@@ -156,10 +166,26 @@ func TestGetGrantCLIAndAttachedAdminUseVerifiedUser(t *testing.T) {
 		t.Fatal("attached command did not respect Kaname's denial")
 	}
 	diag.Reset()
+	listing.Store(true)
+	listArgs := []string{"get", "grants", "--project", getTestProject, "-o", "json"}
+	if code := runAttachedAdminCommand(ctx, listArgs, &out, &diag); code != 4 || calls.Load() != 4 || out.Len() != 0 ||
+		strings.Contains(diag.String(), "private") {
+		t.Fatal("attached list did not respect Kaname's denial")
+	}
+	denied.Store(false)
+	diag.Reset()
+	if code := runAttachedAdminCommand(ctx, listArgs, &out, &diag); code != 0 || calls.Load() != 5 || diag.Len() != 0 ||
+		out.String() != `{"grants":[`+strings.TrimSpace(cliJSON)+"]}\n" {
+		t.Fatalf("attached list differed from the scoped project grant, code %d, diagnostic %q", code, &diag)
+	}
+	out.Reset()
 	writeLogin(nativePath, native, "usr00000000000000002")
-	if code := runAttachedAdminCommand(ctx, args, &out, &diag); code != 3 || calls.Load() != 3 || out.Len() != 0 ||
-		!strings.Contains(diag.String(), "auth login --registration") {
-		t.Fatal("attached command accepted another user's registration login")
+	for _, command := range [][]string{args, listArgs} {
+		diag.Reset()
+		if code := runAttachedAdminCommand(ctx, command, &out, &diag); code != 3 || calls.Load() != 5 || out.Len() != 0 ||
+			!strings.Contains(diag.String(), "auth login --registration") {
+			t.Fatal("attached command accepted another user's registration login")
+		}
 	}
 }
 

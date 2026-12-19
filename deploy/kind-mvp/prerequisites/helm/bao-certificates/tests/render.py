@@ -241,7 +241,33 @@ data:
         node, = config["nodes"]
         self.assertEqual(node["image"], CONSUMER_NODE_IMAGE)
         patches = {item["kind"]: item for item in map(yaml.safe_load, node["kubeadmConfigPatches"])}
-        self.assertEqual(set(patches), {"InitConfiguration", "KubeletConfiguration"})
+        self.assertEqual(set(patches), {"InitConfiguration", "ClusterConfiguration", "KubeletConfiguration"})
+        self.assertEqual(len(patches), len(node["kubeadmConfigPatches"]))
+        audit = patches["ClusterConfiguration"]
+        self.assertEqual(set(audit), {"apiVersion", "kind", "apiServer"})
+        self.assertEqual(audit["apiVersion"], "kubeadm.k8s.io/v1beta4")
+        self.assertEqual(set(audit["apiServer"]), {"extraArgs", "extraVolumes"})
+        args = audit["apiServer"]["extraArgs"]
+        self.assertEqual(len(args), len({item["name"] for item in args}))
+        self.assertEqual({item["name"]: item["value"] for item in args}, {
+            "audit-policy-file": "/etc/kubernetes/iori-cnpg-audit.yaml",
+            "audit-log-path": "/var/log/iori-cnpg-audit/private/events.jsonl",
+            "audit-log-format": "json", "audit-log-version": "audit.k8s.io/v1",
+            "audit-log-mode": "blocking-strict", "audit-log-truncate-enabled": "false",
+            "audit-log-maxsize": "32", "audit-log-maxbackup": "2", "audit-log-maxage": "1",
+        })
+        self.assertEqual(audit["apiServer"]["extraVolumes"], [
+            {"name": "iori-cnpg-policy", "hostPath": "/etc/kubernetes/iori-registry/cnpg-audit-policy.yaml",
+             "mountPath": "/etc/kubernetes/iori-cnpg-audit.yaml", "readOnly": True, "pathType": "File"},
+            {"name": "iori-cnpg-events", "hostPath": "/var/log/iori-cnpg-audit",
+             "mountPath": "/var/log/iori-cnpg-audit", "readOnly": False, "pathType": "DirectoryOrCreate"},
+        ])
+        policy = yaml.safe_load((site / "node/cnpg-audit-policy.yaml").read_text())
+        self.assertEqual(policy, {"apiVersion": "audit.k8s.io/v1", "kind": "Policy", "rules": [
+            {"level": "RequestResponse", "verbs": ["create"], "namespaces": ["prt-cnpg"], "resources": [
+                {"group": "postgresql.cnpg.io", "resources": ["clusters", "databases", "databaseroles"]}]},
+            {"level": "None"},
+        ]})
         self.assertFalse(any("admission" in mount["containerPath"] for mount in node["extraMounts"]))
         kubelet = patches["KubeletConfiguration"]
         self.assertEqual(kubelet["imagePullCredentialsVerificationPolicy"], "AlwaysVerify")

@@ -64,6 +64,18 @@ func reportReservationGuidance(ctx context.Context, stderr io.Writer, journal *c
 	fmt.Fprintln(stderr, "If credentials expire, sign in again with the original user and the same primary and registration OAuth clients.")
 }
 
+// The caller has verified the receipt and recorded it before starting a wait.
+func reportRevisionWaitGuidance(ctx context.Context, stderr io.Writer, operationID, environmentID string, revision int64) {
+	interactive, _ := ctx.Value(reservationGuidanceKey{}).(bool)
+	if !interactive || !ids.IsValid(operationID, "ior") || !jwsv1.ValidEnvironmentID(environmentID) || revision <= 0 {
+		return
+	}
+	fmt.Fprintf(stderr, "Iori accepted operation %s for environment %s at revision %d.\n"+
+		"If the console disconnects, sign in again as the same user and run these commands.\n"+
+		"  operation get --id %s\n  status --env %s --revision %d\n",
+		operationID, environmentID, revision, operationID, environmentID, revision)
+}
+
 // A repeated confirmation is not evidence that the environment still
 // needs assignment. Only suggest the initial, generation-checked request.
 func reportFirstAssignment(ctx context.Context, out io.Writer, record cliintent.Record) {
@@ -84,6 +96,7 @@ func reportFirstAssignment(ctx context.Context, out io.Writer, record cliintent.
 	if !jwsv1.ValidEnvironmentID(env) || !ids.IsValid(controller, "sva") {
 		return
 	}
+	fmt.Fprintf(out, "Check the current assignment with get assignment --env %s\n", env)
 	fmt.Fprintln(out, "If this environment is still unassigned, run the following command to select the installed controller.")
 	fmt.Fprintf(out, "  env assign --env %s --controller %s --expected-generation 0\n", env, controller)
 }
@@ -98,6 +111,7 @@ func reservationGrantCommand(project, operation, app string) string {
 
 func showReservationHelp(stdout io.Writer, command string) {
 	fmt.Fprintln(stdout, "Sign in to the primary and registration portals as the same user. Save the reservation with --reserve-only and --intent-file NAME in this console.")
+	fmt.Fprintln(stdout, "Before reserving, sign in as the Project owner or administrator who will complete the grants. Another user cannot use your reservation receipt.")
 	if command == "app create" {
 		fmt.Fprintln(stdout, "For a first App, a Project owner or administrator prepares the registration reader and controller with project grant --project PROJECT_ID --confirm PROJECT_ID.")
 	}

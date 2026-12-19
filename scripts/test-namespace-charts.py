@@ -422,6 +422,28 @@ class NamespaceChartTests(unittest.TestCase):
         self.assertIn(("ConfigMap", "kaname-authority-delivery"), docs)
         self.assert_gateway_backends(docs, "kaname")
 
+    def test_project_grant_reads_are_exact_and_use_the_application_gateway(self):
+        for enabled in (True, False):
+            with self.subTest(enabled=enabled):
+                docs = self.render("kaname", values={"kaname": {"image": IMAGE},
+                                                    "authEdge": {"projectGrants": {"enabled": enabled}}})
+                self.assert_gateway_backends(docs, "kaname")
+                rules = docs["HTTPRoute", "kaname-auth-edge"]["spec"]["rules"]
+                reads = [(rule.get("name"), match) for rule in rules for match in rule["matches"]
+                         if match["method"] == "GET" and any(value in match["path"]["value"]
+                                                           for value in ("accessBindings", "ioriGrants"))]
+                headers = [
+                    {"type": "Exact", "name": "Origin", "value": "https://kaname.prt-kaname.svc.cluster.local:9096"},
+                    {"type": "RegularExpression", "name": "Authorization", "value": "(?i)^bearer [A-Za-z0-9._~-]+$"},
+                ]
+                expected = [("project-grants", {"method": "GET", "path": {"type": "RegularExpression", "value": path},
+                                                "headers": headers})
+                            for path in ("^/iam/v1/accessBindings/acb[0-9a-hjkmnp-tv-z]{17}$",
+                                         "^/iam/v1/projects/prj[0-9a-hjkmnp-tv-z]{17}/ioriGrants$")]
+                self.assertCountEqual(reads, expected if enabled else [])
+                self.assertFalse(any("ioriGrants" in match["path"]["value"] and match["method"] != "GET"
+                                     for rule in rules for match in rule["matches"]))
+
     def test_kaname_project_creation_and_operation_routes_follow_the_profile(self):
         route = ("HTTPRoute", "kaname-auth-edge")
         projects = {"type": "Exact", "value": "/iam/v1/projects"}

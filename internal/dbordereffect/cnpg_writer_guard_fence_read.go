@@ -55,7 +55,7 @@ type ReadCNPGWriterGuardFence func(context.Context, CNPGWriterGuardFenceQuery) (
 func CNPGWriterGuardFenceProofBody(observation CNPGWriterGuardFenceObservation) ([]byte, error) {
 	query, interval := observation.Query, observation.Interval
 	revision := query.Revision
-	if !observedNamespaceValid(query.Namespace) || !principal.MatchString(query.Writer.Username) || !jwsv1.ValidJTI(query.Writer.UID) ||
+	if !cnpgWriterGuardTargetValid(query.Namespace, query.Writer) ||
 		!query.APIServer.valid() || !objectName(revision.Name) || !jwsv1.ValidJTI(revision.UID) || revision.Generation <= 0 ||
 		!jwsv1.ValidID(revision.ResourceVersion) || !workloaddelivery.ValidMaterialDigest(revision.Digest) ||
 		!validCNPGWriterGuardWebhookName(query.WebhookName) || !jwsv1.ValidJTI(query.Challenge) ||

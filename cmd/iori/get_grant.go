@@ -19,11 +19,23 @@ func runGetProjectGrant(ctx context.Context, cmd command, stdout, stderr io.Writ
 		return reportCatalogError(stderr, catalogLoginHint(cmd.profile, err))
 	}
 	defer catalog.kaname.CloseIdleConnections()
-	grant, err := catalog.kaname.GetKanameProjectGrant(ctx, "user:"+catalog.userID, cmd.parentID, cmd.resourceID)
+	subject := "user:" + catalog.userID
+	if cmd.name == "grant list" {
+		grants, err := catalog.kaname.ListKanameProjectGrants(ctx, subject, cmd.parentID)
+		if err != nil {
+			return reportCatalogError(stderr, catalogLoginHint(cmd.profile, err))
+		}
+		return reportGrantOutput(stderr, writeProjectGrantList(stdout, cmd.output, grants))
+	}
+	grant, err := catalog.kaname.GetKanameProjectGrant(ctx, subject, cmd.parentID, cmd.resourceID)
 	if err != nil {
 		return reportCatalogError(stderr, catalogLoginHint(cmd.profile, err))
 	}
-	if err := writeProjectGrant(stdout, cmd.output, grant); err != nil {
+	return reportGrantOutput(stderr, writeProjectGrant(stdout, cmd.output, grant))
+}
+
+func reportGrantOutput(stderr io.Writer, err error) int {
+	if err != nil {
 		fmt.Fprintln(stderr, "cannot write the Iori project grant")
 		return 1
 	}
@@ -34,16 +46,53 @@ func writeProjectGrant(out io.Writer, format string, grant ioriclient.KanameProj
 	if format == "json" {
 		return json.NewEncoder(out).Encode(grant)
 	}
-	targets := make([]string, 0, len(grant.Targets))
-	for _, target := range grant.Targets {
-		targets = append(targets, target.Type+"/"+target.ID)
+	return writeGrantTable(out, format, []ioriclient.KanameProjectGrantDetails{grant})
+}
+
+func writeProjectGrantList(out io.Writer, format string, grants []ioriclient.KanameProjectGrantDetails) error {
+	if format == "json" {
+		if grants == nil {
+			grants = []ioriclient.KanameProjectGrantDetails{}
+		}
+		return json.NewEncoder(out).Encode(struct {
+			Grants []ioriclient.KanameProjectGrantDetails `json:"grants"`
+		}{Grants: grants})
 	}
-	table := resourceTable{kind: "grant", header: []string{"STATUS", "ID", "ROLE ID", "SUBJECT TYPE", "SUBJECT ID", "TARGET TYPE", "TARGETS"}}
-	row := []string{grant.Status, grant.BindingID, grant.RoleID, grant.SubjectType, grant.SubjectID, grant.TargetType, strings.Join(targets, ", ")}
+	return writeGrantTable(out, format, grants)
+}
+
+func writeGrantTable(out io.Writer, format string, grants []ioriclient.KanameProjectGrantDetails) error {
+	table := resourceTable{kind: "grant", header: []string{"STATUS", "ID", "ROLE", "SUBJECT", "TARGETS"}}
 	if format == "wide" {
-		table.header = append(table.header, "PROJECT ID")
-		row = append(row, grant.ProjectID)
+		table.header = append(table.header, "ROLE ID", "TARGET TYPE", "PROJECT ID")
 	}
-	table.add(row...)
+	for _, grant := range grants {
+		targets := make([]string, 0, len(grant.Targets))
+		for _, target := range grant.Targets {
+			targets = append(targets, target.Type+"/"+target.ID)
+		}
+		row := []string{grant.Status, grant.BindingID, grantRoleName(grant.RoleID),
+			grant.SubjectType + "/" + grant.SubjectID, strings.Join(targets, ", ")}
+		if format == "wide" {
+			row = append(row, grant.RoleID, grant.TargetType, grant.ProjectID)
+		}
+		table.add(row...)
+	}
 	return table.write(out, format)
+}
+
+func grantRoleName(id string) string {
+	switch id {
+	case ioriclient.ProjectGrantViewerRole:
+		return "iam.project.view"
+	case ioriclient.ProjectGrantControllerRole:
+		return "iori.controller"
+	case ioriclient.ProjectGrantOperatorRole:
+		return "iori.operator"
+	case ioriclient.ProjectGrantImageUserRole:
+		return "iori.image_user"
+	case ioriclient.ProjectGrantImagePublisherRole:
+		return "iori.image_publisher"
+	}
+	return id
 }
