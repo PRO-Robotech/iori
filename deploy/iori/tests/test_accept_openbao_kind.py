@@ -2642,8 +2642,13 @@ class WebObservationTest(unittest.TestCase):
         owner = "usr" + "1" * 17
         registry = "192.0.2.1:5050"
         image = f"zot.prt-zot.svc.cluster.local:5000/iori/apps/{account}--{app}@{acceptance.ALPINE_DIGEST}"
-        for grantee, signed_in, error in ((owner, owner, None), ("private-other", owner, "scoped operator grant"),
-                                          (owner, "private-other", "signed in as the web owner")):
+        pair = [{"type": "iori.application", "id": app}, {"type": "iori.environment", "id": self.env}]
+        for grantee, signed_in, targets, error in (
+                (owner, owner, pair, None),
+                ("private-other", owner, pair, "scoped operator grant"),
+                (owner, owner, pair[:1], "scoped operator grant"),
+                (owner, owner, [pair[0], {**pair[1], "id": "ien-" + "9" * 17}], "scoped operator grant"),
+                (owner, "private-other", pair, "signed in as the web owner")):
             with self.subTest(error=error), redirect_stdout(io.StringIO()):
                 runner, console = acceptance.Acceptance(), Mock()
                 runner.scenario, runner.registry = "web", registry
@@ -2660,7 +2665,8 @@ class WebObservationTest(unittest.TestCase):
                                 for subject in (acceptance.REGISTRATION_READER, acceptance.KIND_CONTROLLER)]},
                     {"operation": {"id": "reservation", "response": {"application": address, "initialEnvironment": address}}},
                     {"grants": [{"bindingId": "fixture", "roleId": role, "projectId": project, "subjectId": grantee,
-                                 "targets": [{"type": "iori.application", "id": app}]}
+                                 "targets": targets if acceptance.PROJECT_GRANT_ROLES[role] == "iori.operator" else
+                                            pair[1:] if acceptance.PROJECT_GRANT_ROLES[role] == "iori.controller" else pair[:1]}
                                 for role in acceptance.APPLICATION_ROLES]},
                     {"image": image},
                     {"profile": "default", "verification": "local", "iori": {"subjectId": "user:" + signed_in,

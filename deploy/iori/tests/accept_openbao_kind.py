@@ -2805,7 +2805,8 @@ class Acceptance:
                 owner = self.verify_replace_receipt(deployment_receipt, address, revision, "saved")["principalId"]
                 operator, = (entry for entry in grants if PROJECT_GRANT_ROLES[entry["roleId"]] == "iori.operator")
                 require(operator.get("projectId") == project_id and operator.get("subjectId") == owner
-                        and operator.get("targets") == [{"type": "iori.application", "id": app}],
+                        and operator.get("targets") == [{"type": "iori.application", "id": app},
+                                                       {"type": "iori.environment", "id": env}],
                         "web deployment owner did not receive the scoped operator grant")
                 session = self.command(console, "confirm the browser user who will read ingress logs and metrics",
                                        "auth", "status", "-o", "json", notices=None)
