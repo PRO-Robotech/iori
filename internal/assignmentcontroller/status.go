@@ -170,7 +170,19 @@ func (j *Journal) sendStatus(ctx context.Context, reporter StatusReporter, enrol
 	if err := ctx.Err(); err != nil {
 		return nil, statusSent, err
 	}
+	timing := enrollment.installationTiming
+	var started time.Time
+	if timing != nil {
+		started = time.Now()
+		if timing.reportCount == 0 {
+			timing.reportStartedAt = started
+		}
+		timing.reportCount++
+	}
 	op, sendErr := reporter.ReportStatus(ctx, request, saved.Pending.Key)
+	if timing != nil {
+		timing.reportRPC += time.Since(started)
+	}
 	if ctx.Err() != nil {
 		return nil, statusSent, ctx.Err()
 	}
@@ -212,10 +224,15 @@ func (j *Journal) sendStatus(ctx context.Context, reporter StatusReporter, enrol
 	if sendErr != nil || saved.Pair != current || receipt.GetResult() == store.ResultAcceptedHistory {
 		return nil, progress, sendErr
 	}
-	// A replay can be accepted before the next observation starts. Signal
-	// only the frozen report verified against this receipt, after fsync.
-	if progress == statusSent && enrollment.observeReady != nil && len(report.GetComponents()) == 1 && report.GetComponents()[0].GetState() == "ready" {
-		enrollment.observeReady(current, saved.ObservedAt)
+	if progress == statusSent {
+		if timing != nil {
+			timing.reportAcceptedAt = time.Now()
+		}
+		// A replay can be accepted before the next observation starts. Signal
+		// only the frozen report verified against this receipt, after fsync.
+		if enrollment.observeReady != nil && len(report.GetComponents()) == 1 && report.GetComponents()[0].GetState() == "ready" {
+			enrollment.observeReady(current, saved.ObservedAt)
+		}
 	}
 	return receipt, progress, nil
 }

@@ -120,6 +120,13 @@ type installationAttempt struct {
 	hint            targetCandidate
 	retryAfter      time.Time
 	readyObservedAt time.Time
+	failed          bool
+}
+
+type installationAttemptTiming struct {
+	dispatchedAt, effectsStartedAt, reportStartedAt, reportAcceptedAt time.Time
+	enrollment, effects, observation, reportRPC                       time.Duration
+	reportCount                                                       int
 }
 
 func (candidate targetCandidate) version() pair {
@@ -297,23 +304,48 @@ func (c *Controller) attemptInstallationTarget(ctx context.Context, interval tim
 			readyObservedAt = observedAt
 		}
 	}
-	c.reconcileTarget(ctx, target.enrollment, emit)
+	reconcileErr := c.reconcileTarget(ctx, target.enrollment, emit)
 	hint := target.candidate
 	ready := !readyObservedAt.IsZero()
-	// Listing is a scheduling hint, never authority for the observed revision.
-	// Do not conflate this interval with the time since the user submitted a spec.
-	if !hint.listedAt.IsZero() && ctx.Err() == nil {
-		slog.InfoContext(ctx, "installation target timing",
-			"environment", target.enrollment.Address.EnvironmentID,
-			"listed_generation", hint.version().Generation, "listed_revision", hint.version().Revision,
-			"priority", priority, "listed_to_start_ms", started.Sub(hint.listedAt).Milliseconds(),
-			"reconcile_ms", time.Since(started).Milliseconds(), "ready_report_accepted", ready)
-	}
-	attempt := installationAttempt{hint: hint, readyObservedAt: readyObservedAt}
+	logInstallationTargetTiming(ctx, hint, priority, started, ready, reconcileErr != nil, target.enrollment.installationTiming)
+	attempt := installationAttempt{hint: hint, readyObservedAt: readyObservedAt, failed: reconcileErr != nil}
 	if recent.record(hint, ready) && target.enrollment.installationStatus != nil && target.enrollment.StatusReporter != nil {
 		attempt.retryAfter = time.Now().Add(interval)
 	}
 	return attempt
+}
+
+func logInstallationTargetTiming(ctx context.Context, hint targetCandidate, priority bool, started time.Time,
+	ready, failed bool, timing *installationAttemptTiming,
+) {
+	// Listing is a scheduling hint, never authority for the observed revision.
+	// Do not conflate this interval with the time since the user submitted a spec.
+	if hint.listedAt.IsZero() || ctx.Err() != nil {
+		return
+	}
+	fields := []any{"environment", hint.address().EnvironmentID,
+		"listed_generation", hint.version().Generation, "listed_revision", hint.version().Revision,
+		"priority", priority, "ready_report_accepted", ready}
+	if !started.IsZero() {
+		fields = append(fields, "listed_to_start_ms", started.Sub(hint.listedAt).Milliseconds(),
+			"reconcile_ms", time.Since(started).Milliseconds())
+	}
+	if timing != nil {
+		fields = append(fields, "listed_to_dispatch_ms", timing.dispatchedAt.Sub(hint.listedAt).Milliseconds(),
+			"enrollment_ms", timing.enrollment.Milliseconds(), "reconcile_started", !started.IsZero(), "failed", failed)
+		if !timing.effectsStartedAt.IsZero() {
+			fields = append(fields, "pre_effect_checks_ms", timing.effectsStartedAt.Sub(started).Milliseconds(),
+				"effects_ms", timing.effects.Milliseconds(), "observation_ms", timing.observation.Milliseconds())
+		}
+		if timing.reportCount != 0 {
+			fields = append(fields, "report_count", timing.reportCount, "report_rpc_ms", timing.reportRPC.Milliseconds(),
+				"report_started_after_dispatch_ms", timing.reportStartedAt.Sub(timing.dispatchedAt).Milliseconds())
+		}
+		if !timing.reportAcceptedAt.IsZero() {
+			fields = append(fields, "report_accepted_after_dispatch_ms", timing.reportAcceptedAt.Sub(timing.dispatchedAt).Milliseconds())
+		}
+	}
+	slog.InfoContext(ctx, "installation target timing", fields...)
 }
 
 func nextInstallationUpdate(hints []targetCandidate, attempts map[string]installationAttempt, now time.Time) (targetCandidate, bool) {

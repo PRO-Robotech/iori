@@ -46,7 +46,14 @@ func (c *Controller) reportObservations(ctx context.Context, enrollment Enrollme
 			enrollment.OrdinaryStatus = []OrdinaryStatusProfile{profile}
 		}
 	}
+	var observationStarted time.Time
+	if enrollment.installationTiming != nil {
+		observationStarted = time.Now()
+	}
 	at, workloads, ready, observationErr := c.collectWorkloadRows(ctx, enrollment, fresh.target)
+	if timing := enrollment.installationTiming; timing != nil {
+		timing.observation = time.Since(observationStarted)
+	}
 	observationErr = errors.Join(profileErr, observationErr)
 	if err := ctx.Err(); err != nil {
 		return err

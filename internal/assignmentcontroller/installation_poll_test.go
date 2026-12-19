@@ -173,6 +173,48 @@ func TestInstallationTimingMeasuresListingAndAttemptSeparately(t *testing.T) {
 	}
 }
 
+func TestNativeInstallationTimingIncludesFailedEnrollment(t *testing.T) {
+	var log bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&log, nil)))
+	defer slog.SetDefault(previous)
+	enrollmentErr := errors.New("sensitive enrollment response")
+	synctest.Test(t, func(t *testing.T) {
+		listed := time.Now()
+		reader := &installationDiscoveryFixture{account: "account"}
+		reader.get = func(context.Context, string) (*ioriv1.ControllerTarget, error) {
+			time.Sleep(3 * time.Second)
+			return nil, enrollmentErr
+		}
+		controller := &Controller{reader: reader, account: &accountDiscovery{
+			installation: reader,
+			template:     Enrollment{Address: fenceproof.Address{AccountID: reader.account}, Owners: []Owner{{}}},
+		}}
+		target := targetCandidate{listedAt: listed, summary: pollTestRow(1, 3), foreign: true}
+		target.summary.Address.AccountId = "other-account"
+		time.Sleep(7 * time.Second)
+		result := controller.runNativeTarget(t.Context(), time.Second, target, false, func() {})
+		if len(result.events) != 1 || !errors.Is(result.events[0].Err, enrollmentErr) {
+			t.Fatal("the failed enrollment did not emit its reconciliation event")
+		}
+	})
+	var got map[string]any
+	if err := json.Unmarshal(log.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	delete(got, slog.TimeKey)
+	want := map[string]any{
+		slog.LevelKey: "INFO", slog.MessageKey: "installation target timing",
+		"environment":       pollTestRow(1, 3).GetAddress().GetEnvironmentId(),
+		"listed_generation": float64(1), "listed_revision": float64(3), "priority": false,
+		"listed_to_dispatch_ms": float64(7000), "enrollment_ms": float64(3000),
+		"ready_report_accepted": false, "reconcile_started": false, "failed": true,
+	}
+	if !maps.Equal(got, want) {
+		t.Errorf("unexpected native installation timing fields: %v", got)
+	}
+}
+
 func TestInstallationBatchCancelsScannerAndReleasesWaitingOwners(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())

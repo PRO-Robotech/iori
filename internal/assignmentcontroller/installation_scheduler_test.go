@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"google.golang.org/grpc/codes"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/PRO-Robotech/iori/internal/apierror"
 	"github.com/PRO-Robotech/iori/internal/statusevidence"
@@ -204,6 +205,105 @@ func TestInstallationSchedulerDiscardsSupersededCompletionAndPinsEnvironmentOwne
 	foreign.summary.Address.AccountId = "foreign-account"
 	if err := scheduler.accept(at, []targetCandidate{foreign}); !errors.Is(err, errAssignedProjects) {
 		t.Fatal("schedule accepted conflicting ownership of one durable Environment")
+	}
+}
+
+func TestInstallationSchedulerKeepsReadyActivationUntilRefresh(t *testing.T) {
+	for _, ordering := range []struct {
+		name         string
+		listingFirst bool
+	}{
+		{name: "listing before completion", listingFirst: true},
+		{name: "completion before listing"},
+	} {
+		t.Run(ordering.name, func(t *testing.T) {
+			for _, test := range []struct {
+				name        string
+				failed      bool
+				unconfirmed bool
+				stale       bool
+				changed     bool
+				longPoll    bool
+			}{
+				{name: "confirmed same activation"},
+				{name: "report unconfirmed", unconfirmed: true},
+				{name: "later reconciliation step failed", failed: true},
+				{name: "refresh already due", stale: true},
+				{name: "superseding revision", changed: true},
+				{name: "poll interval exceeds remaining freshness", longPoll: true},
+			} {
+				t.Run(test.name, func(t *testing.T) {
+					at := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+					scheduler := installationScheduler{
+						targets:   make(map[string]*queuedInstallationTarget),
+						apps:      make(map[installationApplication]bool),
+						preparing: make(map[string]bool),
+					}
+					pending := targetCandidate{summary: pollTestRow(1, 1), foreign: true}
+					pending.summary.Mode = pendingMode
+					active := targetCandidate{summary: proto.CloneOf(pending.summary), foreign: true}
+					active.summary.Mode = activeMode
+					if test.changed {
+						active.summary.Revision = proto.Int64(2)
+					}
+					if err := scheduler.accept(at, []targetCandidate{pending}); err != nil {
+						t.Fatal(err)
+					}
+					queued, _ := scheduler.next(at)
+					scheduler.start(queued, at)
+					observed := at.Add(time.Second)
+					now := at.Add(2 * time.Second)
+					if test.stale {
+						now = observed.Add(installationStatusRefresh)
+					}
+					attempt := installationAttempt{hint: pending, readyObservedAt: observed, failed: test.failed}
+					if test.unconfirmed {
+						attempt.readyObservedAt = time.Time{}
+					}
+					interval := time.Second
+					if test.longPoll {
+						interval = statusevidence.Freshness
+					}
+					if !ordering.listingFirst {
+						scheduler.finish(now, interval, attempt)
+					}
+					if err := scheduler.accept(now, []targetCandidate{active}); err != nil {
+						t.Fatal(err)
+					}
+					if ordering.listingFirst {
+						if next, _ := scheduler.next(now); next != nil {
+							t.Fatal("active target started while pending attempt still held the application")
+						}
+						scheduler.finish(now, interval, attempt)
+					}
+					next, due := scheduler.next(now)
+					if test.failed || test.unconfirmed || test.stale || test.changed || test.longPoll {
+						if next != queued || next.hint.version() != active.version() || !next.readyObservedAt.IsZero() {
+							t.Fatal("active target did not get its own reconciliation")
+						}
+						return
+					}
+					if next != nil {
+						t.Fatal("activation scheduled another attempt before refresh")
+					}
+					if !due.Equal(observed.Add(installationStatusRefresh)) || !queued.readyObservedAt.Equal(observed) {
+						t.Fatalf("wrong refresh time %s for observation at %s", due, observed)
+					}
+					newTarget := targetCandidate{summary: pollTestRow(2, 1), foreign: true}
+					if err := scheduler.accept(now, []targetCandidate{active, newTarget}); err != nil {
+						t.Fatal(err)
+					}
+					next, _ = scheduler.next(now)
+					if next == nil || next.hint.address() != newTarget.address() {
+						t.Fatal("an independent application could not start before the regular refresh")
+					}
+					scheduler.start(next, now)
+					if next, _ := scheduler.next(due); next != queued || next.hint.summary.GetMode() != activeMode {
+						t.Fatal("regular refresh did not start with the active listing")
+					}
+				})
+			}
+		})
 	}
 }
 

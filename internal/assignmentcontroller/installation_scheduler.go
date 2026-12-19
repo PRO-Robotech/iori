@@ -45,6 +45,8 @@ type installationListing struct {
 	replaced   bool
 	deadline   time.Time
 	advance    *nativeDiscoveryAdvance
+	listTime   time.Duration
+	checkTime  time.Duration
 }
 
 type queuedInstallationTarget struct {
@@ -52,6 +54,7 @@ type queuedInstallationTarget struct {
 	sequence        uint64
 	due             time.Time
 	readyObservedAt time.Time
+	activationReady bool
 	retries         int
 	running         bool
 	runningRefresh  bool
@@ -187,7 +190,10 @@ func (c *Controller) runNativeInstallation(ctx context.Context, interval time.Du
 // Distinguish a failing readiness walk from a worker deferral. Neither
 // target contents nor underlying transport errors belong in this record.
 func logNativeDiscovery(ctx context.Context, listing installationListing) {
-	fields := []any{"validation", listing.validation, "replacement", listing.replaced}
+	fields := []any{"validation", listing.validation, "replacement", listing.replaced, "list_ms", listing.listTime.Milliseconds()}
+	if listing.validation {
+		fields = append(fields, "validation_ms", listing.checkTime.Milliseconds())
+	}
 	if listing.err == nil {
 		slog.InfoContext(ctx, "installation discovery confirmed", fields...)
 		return
@@ -218,18 +224,20 @@ func (c *Controller) runNativeTarget(ctx context.Context, interval time.Duration
 	hint targetCandidate, refresh bool, prepared func(),
 ) installationCompletion {
 	result := installationCompletion{attempt: installationAttempt{hint: hint}}
+	timing := &installationAttemptTiming{dispatchedAt: time.Now()}
 	enrollment, ready, err := c.enrollCandidate(ctx, hint)
+	timing.enrollment = time.Since(timing.dispatchedAt)
 	prepared()
-	if err != nil {
-		if ctx.Err() == nil {
-			result.events = append(result.events, hint.failure(err))
-		}
-		return result
-	}
-	if ready {
+	if err == nil && ready {
+		enrollment.installationTiming = timing
 		result.attempt = c.attemptInstallationTarget(ctx, interval, enrolledTarget{hint, enrollment}, refresh, nil, func(event Event) {
 			result.events = append(result.events, event)
 		})
+	} else {
+		if err != nil && ctx.Err() == nil {
+			result.events = append(result.events, hint.failure(err))
+		}
+		logInstallationTargetTiming(ctx, hint, refresh, time.Time{}, false, err != nil, timing)
 	}
 	return result
 }
@@ -251,12 +259,14 @@ func (c *Controller) listNativeInstallation(ctx context.Context, interval time.D
 	for ctx.Err() == nil {
 		started := time.Now()
 		listing := c.collectNativeListing(ctx, interval, false)
+		listing.listTime = time.Since(started)
 		if ctx.Err() != nil || !send(listing) {
 			return
 		}
 		if listing.err != nil {
 			refreshAt = time.Time{}
 		} else if !time.Now().Before(refreshAt) {
+			checking := time.Now()
 			validation := c.validateNativeListing(ctx, listing.targets, nil)
 			if ctx.Err() != nil {
 				return
@@ -271,6 +281,7 @@ func (c *Controller) listNativeInstallation(ctx context.Context, interval time.D
 					validation = c.restartNativeListing(ctx, interval, deadline, listing.targets, validation.advance)
 				}
 			}
+			validation.listTime, validation.checkTime = listing.listTime, time.Since(checking)
 			if !send(validation) {
 				return
 			}
@@ -522,8 +533,15 @@ func (s *installationScheduler) accept(now time.Time, candidates []targetCandida
 			target = &queuedInstallationTarget{hint: candidate, sequence: s.sequence, due: now}
 			s.targets[id] = target
 		} else if candidate.version().advances(target.hint.version()) || candidate.summary.GetMode() != target.hint.summary.GetMode() {
-			target.hint, target.due, target.retries = candidate, now, 0
-			target.readyObservedAt = time.Time{}
+			// The worker can verify a Ready receipt before this LIST reflects
+			// the barrier it accepted. Retain the scheduled refresh for that
+			// exact activation until the regular refresh is due.
+			if !target.activationReady || !beforeInstallationRefresh(now, target.due, target.readyObservedAt) ||
+				!installationActivation(target.hint, candidate) {
+				target.due, target.retries = now, 0
+				target.readyObservedAt = time.Time{}
+			}
+			target.hint, target.activationReady = candidate, false
 		} else if !target.running && now.Before(target.due) {
 			// Once work is due, retain the earliest listing for its wait
 			// measurement. Refresh the baseline between attempts.
@@ -542,6 +560,16 @@ func (s *installationScheduler) accept(now time.Time, candidates []targetCandida
 
 func (t *queuedInstallationTarget) refreshing(now time.Time) bool {
 	return !t.readyObservedAt.IsZero() && now.Before(t.readyObservedAt.Add(statusevidence.Freshness))
+}
+
+func installationActivation(before, after targetCandidate) bool {
+	return before.foreign == after.foreign && after.summary.GetMode() == activeMode &&
+		nativePendingSummaryAdvanced(before.summary, after.summary)
+}
+
+func beforeInstallationRefresh(now, due, observed time.Time) bool {
+	return !observed.IsZero() && now.Before(observed.Add(installationStatusRefresh)) &&
+		due.Before(observed.Add(statusevidence.Freshness))
 }
 
 func (s *installationScheduler) next(now time.Time) (*queuedInstallationTarget, time.Time) {
@@ -622,15 +650,24 @@ func (s *installationScheduler) finish(now time.Time, interval time.Duration, at
 		delete(s.targets, address.EnvironmentID)
 		return
 	}
-	if target.hint.version() != attempt.hint.version() || target.hint.summary.GetMode() != attempt.hint.summary.GetMode() {
+	if target.hint.version() != attempt.hint.version() {
 		return
 	}
-	if !attempt.readyObservedAt.IsZero() {
-		target.readyObservedAt = attempt.readyObservedAt
-		target.due = now.Add(max(interval, attempt.readyObservedAt.Add(installationStatusRefresh).Sub(now)))
+	observed := attempt.readyObservedAt
+	refreshDue := now.Add(max(interval, observed.Add(installationStatusRefresh).Sub(now)))
+	activationReady := !attempt.failed && beforeInstallationRefresh(now, refreshDue, observed)
+	if target.hint.summary.GetMode() != attempt.hint.summary.GetMode() &&
+		(!activationReady || !installationActivation(attempt.hint, target.hint)) {
+		return
+	}
+	if !observed.IsZero() {
+		target.readyObservedAt = observed
+		target.due = refreshDue
+		target.activationReady = activationReady && target.hint.summary.GetMode() == pendingMode
 		target.retries = 0
 		return
 	}
+	target.activationReady = false
 
 	// A terminal or temporarily unavailable target can retry at its own
 	// cadence without keeping an effects worker or jumping ahead of peers.

@@ -62,6 +62,7 @@ type Enrollment struct {
 	installationInitialWorkload bool
 	installationStatus          *InstallationWorkloadStatus
 	installationManagedHTTPS    *InstallationManagedHTTPS
+	installationTiming          *installationAttemptTiming
 	releaseInstallationOwner    func()
 	observeReady                func(pair, time.Time)
 }
@@ -276,17 +277,18 @@ func (c *Controller) discoverTargets(ctx context.Context, emit func(Event), obse
 	return discovered
 }
 
-func (c *Controller) reconcileTarget(ctx context.Context, enrollment Enrollment, emit func(Event)) {
+func (c *Controller) reconcileTarget(ctx context.Context, enrollment Enrollment, emit func(Event)) error {
 	if enrollment.releaseInstallationOwner != nil {
 		defer enrollment.releaseInstallationOwner()
 	}
-	if ctx.Err() != nil {
-		return
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	p, completed, err := c.reconcile(ctx, enrollment)
 	if completed || err != nil {
 		emit(Event{Address: enrollment.Address, Generation: p.Generation, Revision: p.Revision, Err: err})
 	}
+	return err
 }
 
 type projectTargets struct {
@@ -810,6 +812,9 @@ func (c *Controller) applyActiveRevision(ctx context.Context, enrollment Enrollm
 	if fresh.target.GetCurrent().GetSpec() == nil {
 		return errTargetChanged
 	}
+	if timing := enrollment.installationTiming; timing != nil {
+		timing.effectsStartedAt = time.Now()
+	}
 	outcomes, jobErr := reconcileJobs(ctx, fresh.target, enrollment)
 	if err := ctx.Err(); err != nil {
 		return errors.Join(jobErr, err)
@@ -823,6 +828,9 @@ func (c *Controller) applyActiveRevision(ctx context.Context, enrollment Enrollm
 		enrollment.installationManagedHTTPS = nil
 	}
 	routedErr := c.journal.reconcileRoutedBootstrap(ctx, fresh.target, enrollment, c.now)
+	if timing := enrollment.installationTiming; timing != nil {
+		timing.effects = time.Since(timing.effectsStartedAt)
+	}
 	reportErr := c.reportObservations(ctx, enrollment, fresh, outcomes)
 	return errors.Join(jobErr, workloadErr, routedErr, reportErr)
 }

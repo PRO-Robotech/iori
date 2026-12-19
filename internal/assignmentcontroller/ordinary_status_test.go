@@ -44,6 +44,8 @@ func TestOrdinaryStatusSignalsPriorityCompletionOnlyForAcceptedReadiness(t *test
 			}
 			signals := 0
 			f.enrollment.observeReady = func(pair, time.Time) { signals++ }
+			timing := &installationAttemptTiming{dispatchedAt: time.Now()}
+			f.enrollment.installationTiming = timing
 			f.enrollment.StatusReporter = statusReportFunc(func(_ context.Context, request *ioriv1.ReportStatusRequest, _ string) (*operation.Operation, error) {
 				if tc.sendErr != nil {
 					return nil, tc.sendErr
@@ -54,6 +56,10 @@ func TestOrdinaryStatusSignalsPriorityCompletionOnlyForAcceptedReadiness(t *test
 			f.poll(tc.sendErr)
 			if signals != tc.wantSignals {
 				t.Fatalf("readiness completion signaled %d times, want %d", signals, tc.wantSignals)
+			}
+			if timing.reportCount != 1 || timing.reportStartedAt.Before(timing.dispatchedAt) ||
+				timing.reportAcceptedAt.IsZero() == (tc.result == store.ResultAccepted) {
+				t.Fatalf("incorrect timing for status acknowledgement: %+v", timing)
 			}
 		})
 	}
