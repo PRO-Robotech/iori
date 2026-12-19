@@ -21,6 +21,8 @@ func (w *loadedAssignmentInstallationWorkload) publishManagedHTTPSObservation(ct
 		return kubeobserve.ErrManagedHTTPSPending
 	}
 	binding := *observation.AccessLogBinding
+	// Verify exactly the binding submitted to the registry on every attempt.
+	observation.AccessLogBinding = &binding
 	basis := workload.Traffic
 	profile := runtime.authority.profile
 	if binding.InstallationID != workload.Scope.InstallationID || binding.InstallationID != profile.InstallationID ||
