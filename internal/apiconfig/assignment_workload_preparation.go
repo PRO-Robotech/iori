@@ -42,6 +42,9 @@ type assignmentWorkloadPlanPreparation struct {
 }
 
 type loadedWorkloadPlanPreparation struct {
+	// The installation cluster is known before a tenant exists. Identity in
+	// material is bound later by scopedPlanMaterial for each application.
+	clusterID          string
 	material           workloadplanapproval.MaterialConfig
 	policy             workloadplanapproval.PolicyReader
 	database           referencemeta.DatabaseWorkloadReader
@@ -110,7 +113,7 @@ func (p assignmentWorkloadPlanPreparation) load(installation string, a workloadP
 	if err != nil {
 		return nil, err
 	}
-	return &loadedWorkloadPlanPreparation{policy: policy, database: database, pin: pin, material: workloadplanapproval.MaterialConfig{
+	return &loadedWorkloadPlanPreparation{clusterID: a.ClusterID, policy: policy, database: database, pin: pin, material: workloadplanapproval.MaterialConfig{
 		ProfileDigest: p.ProfileDigest, SubjectTokenAudience: p.SubjectTokenAudience, FederationTokenAudience: a.Issuer,
 		KanameOrigin: kaname, Vault: vault, VaultAudience: p.VaultAudience, OwnerOrigin: owner, OwnerCA: ca,
 		OwnerCADigest: a.ProtectedOwnerCADigest, Reader: reader, DatabaseMounts: slices.Clone(p.DatabaseMounts),

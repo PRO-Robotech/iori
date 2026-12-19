@@ -39,14 +39,14 @@ func (w *loadedAssignmentInstallationWorkload) databaseOrderReconciler(cfg assig
 		return nil, errors.New("database registry requires the installed native controller and ordinary workload profile")
 	}
 	controller, home := reader.BoundController()
-	material := w.embedded.local.preparation.material
+	preparation := w.embedded.local.preparation
 	if controller == "" || controller != transport.ControllerID || home == "" || home != transport.AccountID ||
-		material.Identity.ClusterID == "" || material.Identity.ClusterID != w.config.ClusterID || material.VaultAudience == "" {
+		preparation.clusterID == "" || preparation.clusterID != w.config.ClusterID || preparation.material.VaultAudience == "" {
 		return nil, errors.New("database registry controller or federation binding mismatch")
 	}
 	registry := dborderbridge.InstallationRegistry{
 		InstallationID: cfg.InstallationID, ControllerID: controller, HomeAccountID: home, ClusterID: w.config.ClusterID,
-		VaultAudience: material.VaultAudience, Targets: reader, Workload: dborderbridge.InstallationWorkloadTarget{
+		VaultAudience: preparation.material.VaultAudience, Targets: reader, Workload: dborderbridge.InstallationWorkloadTarget{
 			TargetID: w.owner.TargetID, ComponentID: w.owner.WorkloadComponentID, RequiredPlatforms: slices.Clone(profile.RequiredPlatforms),
 		},
 	}

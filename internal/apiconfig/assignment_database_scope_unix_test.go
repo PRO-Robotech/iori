@@ -6,11 +6,88 @@
 package apiconfig
 
 import (
+	"context"
+	"crypto/sha256"
 	"fmt"
+	"os"
+	"strings"
 	"testing"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/PRO-Robotech/iori/internal/kubeobserve"
+	"github.com/PRO-Robotech/iori/internal/walauthority"
+	"github.com/PRO-Robotech/iori/internal/workloadfederation"
+	"github.com/PRO-Robotech/iori/pkg/controllerclient"
 )
+
+type databaseStartupTargets struct {
+	workloadfederation.ActiveTargetReader // No application exists at installation time.
+	controller, home                      string
+}
+
+func (t databaseStartupTargets) BoundController() (string, string) { return t.controller, t.home }
+
+func TestDatabaseRegistryBeforeFirstWorkload(t *testing.T) {
+	cfg := installationWorkloadConfigFixture(t)
+	profile := *cfg.AccountTemplate.InstallationWorkload
+	profile.NativeAdmission = &assignmentNativeCreateAdmission{}
+	profile.DatabaseOrderRegistry = &assignmentDatabaseOrderRegistry{RequiredPlatforms: []string{"linux/amd64"}}
+	owner := cfg.AccountTemplate.Owners[0]
+	kube := cfg.Iori.FederatedCredential.Kubernetes
+	ca, err := os.ReadFile(kube.CAFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	issuer := cfg.Iori.FederatedCredential.Issuance.Origin
+	authority := workloadPlanMaterialAuthority{
+		ClusterID: profile.ClusterID, Kubernetes: workloadKubernetesReader{Origin: kube.Origin, CAFile: kube.CAFile},
+		KanameOrigin: issuer, Issuer: issuer, VaultOrigin: "https://vault.fixture.test", IoriKVMount: "managed",
+		ProtectedOwnerOrigin: "https://delivery.fixture.test", ProtectedOwnerCADigest: fmt.Sprintf("sha256:%x", sha256.Sum256(ca)),
+	}
+	plan := assignmentWorkloadPlanPreparation{
+		ProfileDigest: "sha256:" + strings.Repeat("a", 64), SubjectTokenAudience: "urn:iori:workload",
+		VaultAudience: "https://vault.fixture.test/workload", ProtectedOwnerCAFile: kube.CAFile,
+		PolicyOwner: owner.EmbeddedWorkload.PlanOwner,
+	}
+	claims := &controllerEndpointClaims{origins: map[string]bool{}, identities: map[string]bool{}}
+	prepared, err := plan.load(cfg.InstallationID, authority, cfg.Timeout.Value(), claims, func(context.Context) (string, error) {
+		t.Fatal("installation attempted a per-application credential read")
+		return "", nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if prepared.material.Identity != (kubeobserve.ProfileIdentityQuery{}) {
+		t.Fatal("an unenrolled application acquired an identity during startup")
+	}
+	w := loadedAssignmentInstallationWorkload{
+		config: profile, owner: owner, embedded: &loadedAssignmentEmbeddedWorkload{
+			local: &loadedAssignmentLocalPlan{preparation: prepared}, wal: &walauthority.Client{},
+		},
+	}
+	w.embedded.pin.Target.TargetID = owner.TargetID
+	transport := controllerclient.Config{ControllerID: cfg.Iori.ControllerID, AccountID: cfg.Iori.AccountID}
+	targets := databaseStartupTargets{controller: transport.ControllerID, home: transport.AccountID}
+	if reconcile, err := w.databaseOrderReconciler(cfg, transport, targets); err != nil || reconcile == nil {
+		t.Fatalf("installed controller could not register before its first tenant: %v", err)
+	}
+	for _, tc := range []struct{ name, cluster, controller, home string }{
+		{"foreign cluster", "another-cluster", targets.controller, targets.home},
+		{"missing cluster", "", targets.controller, targets.home},
+		{"foreign controller", profile.ClusterID, "other", targets.home},
+		{"foreign home", profile.ClusterID, targets.controller, "other"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			other := w
+			other.config.ClusterID = tc.cluster
+			reader := databaseStartupTargets{controller: tc.controller, home: tc.home}
+			if reconcile, err := other.databaseOrderReconciler(cfg, transport, reader); err == nil || reconcile != nil {
+				t.Fatal("foreign or incomplete federation accepted at startup")
+			}
+		})
+	}
+}
 
 func TestAssignmentRegistrarDatabaseUsesOnlyControllerCredential(t *testing.T) {
 	issuer := newDatabaseReferenceTestAuthority(t)
