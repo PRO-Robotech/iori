@@ -214,6 +214,9 @@ func (w *loadedAssignmentInstallationWorkload) databaseOrderOwnerRuntime(ctx con
 		}
 		return token, nil
 	}
+	if err := w.bindDatabaseDirectoryWriter(cfg, &runtime); err != nil {
+		return empty, err
+	}
 	if w.databaseOrderAudit != nil {
 		if err := w.databaseOrderAudit.bind(ctx, &runtime); err != nil {
 			return empty, err

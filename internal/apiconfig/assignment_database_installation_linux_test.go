@@ -7,19 +7,127 @@ package apiconfig
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
+	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"net/http"
+	"net/http/httptest"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/assignmentcontroller"
+	"github.com/PRO-Robotech/iori/internal/dborderbridge"
 	"github.com/PRO-Robotech/iori/internal/dbordereffect"
+	"github.com/PRO-Robotech/iori/internal/dborderowner"
 	"github.com/PRO-Robotech/iori/internal/nativeadmission"
+	"github.com/PRO-Robotech/iori/internal/walauthority"
 )
 
 const databaseInstallationFixtureNamespaceUID = "afeea304-a7d9-4156-9186-fc31121e0c95"
+
+func TestAssignmentDatabaseDirectoryStartsBeforeTheFirstWriter(t *testing.T) {
+	f := newManagedHTTPSRuntimeFixture(t)
+	w := f.workload
+	if server, err := w.openAssignmentDatabaseDirectory(t.Context(), f.config, nil, nil); err != nil || server != nil {
+		t.Fatalf("unconfigured directory opened: %v", err)
+	}
+	w.config.DatabaseOrderRegistry = &assignmentDatabaseOrderRegistry{InfraNamespaceUID: databaseInstallationFixtureNamespaceUID}
+	admission, err := w.openNativeWorkloadAdmission(f.config, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := protectedFixtureDir(t)
+	kube := databaseOrderGuardWriter(t, dir)
+	w.embedded.effect.Kubernetes = effectKubernetes{Origin: w.identity.Origin, CAFile: kube.CAFile}
+	w.embedded.effect.Database = Database{DSNFile: filepath.Join(dir, "controller.dsn"), CAFile: kube.CAFile}
+	w.embedded.wal = &walauthority.Client{}
+	leaseKey, _ := databaseOrderGuardKey(t)
+	caPin := sha256.Sum256([]byte("webhook CA"))
+	guardPath := writeFile(t, dir, "guard.json", directoryWireJSON(t, map[string]any{
+		"version": 1, "apiServerUid": "00000000-0000-4000-8000-000000000003", "validatingWebhookConfiguration": "iori-cnpg-create",
+		"timeout": "1s", "vwcReadTokenFile": filepath.Join(dir, "vwc-reader.token"), "leaseFile": filepath.Join(dir, "guard.lease"),
+		"leasePublicKey": base64.RawURLEncoding.EncodeToString(leaseKey),
+		"endpoint": nativeCNPGGuardEndpoint{
+			ServiceNamespace: "prt-iori", ServiceName: "admission", ServicePort: 443, CABundleSHA256: hex.EncodeToString(caPin[:]),
+		},
+	}), 0600)
+	cfg := f.config
+	cfg.Timeout = Duration(time.Second)
+	var configured *http.Server
+	_, transport, _, _ := directoryWireTLS(t, func(provider NativeDatabaseProviderRuntime) http.Handler {
+		cfg.DatabaseOrderDirectory = &assignmentDatabaseOrderDirectory{
+			Listen: provider.Listen, PeerURI: provider.PeerURI, PeerSPKISHA256: hex.EncodeToString(provider.PeerSPKI[:]),
+			GuardConfigFile: guardPath, CNPGWebhookName: "create.iori.example", KubernetesSPKISHA256: hex.EncodeToString(kube.ServerSPKISHA256[:]),
+		}
+		checks := &databaseInstallationChecks{bao: func(context.Context) (time.Time, error) {
+			t.Error("profile request ran an offer check")
+			return time.Time{}, dborderowner.ErrUnavailable
+		}}
+		configured, err = w.openAssignmentDatabaseDirectory(t.Context(), cfg, checks, admission)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return configured.Handler
+	})
+	if configured.TLSConfig.ClientAuth != tls.RequireAndVerifyClientCert || configured.TLSConfig.MinVersion != tls.VersionTLS13 ||
+		configured.Addr == admission.Addr || w.databaseWriterSessions == nil {
+		t.Fatal("database directory lacks its separate authenticated listener or writer lookup")
+	}
+	source := newNativeProviderSourceFixture(t)
+	read, err := newDatabaseProviderProfileClient(cfg.InstallationID, transport)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := read(t.Context(), source.selection); !errors.Is(err, dborderowner.ErrNotFound) {
+		t.Fatalf("profile without a writer returned %v", err)
+	}
+	req := httptest.NewRequest(http.MethodPost, databaseProviderProfilePath, nil)
+	res := httptest.NewRecorder()
+	admission.Handler.ServeHTTP(res, req)
+	if res.Code != http.StatusNotFound {
+		t.Fatalf("database profile exposed on admission: %d", res.Code)
+	}
+}
+
+func TestAssignmentDatabaseDirectoryBindsScopedWriterProbe(t *testing.T) {
+	f := newAssignmentDatabaseOwnerFixture(t)
+	w, cfg := f.workload, f.cfg
+	pin := sha256.Sum256([]byte("kubernetes API"))
+	cfg.DatabaseOrderDirectory = &assignmentDatabaseOrderDirectory{
+		Listen:  ControllerListener{Address: ":9444", CertificateFile: "/tls/directory.crt", KeyFile: "/tls/directory.key", ClientCAFile: "/tls/metadata-ca.crt"},
+		PeerURI: "spiffe://owner.example/metadata", PeerSPKISHA256: hex.EncodeToString(pin[:]),
+		GuardConfigFile: "/etc/iori/cnpg-guard.json", CNPGWebhookName: "create.iori.example", KubernetesSPKISHA256: hex.EncodeToString(pin[:]),
+	}
+	var err error
+	w.databaseWriterSessions, err = newActiveDatabaseWriterSessions(cfg.InstallationID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtime := f.session.Runtime
+	if err := w.bindDatabaseDirectoryWriter(cfg, &runtime); !errors.Is(err, dborderowner.ErrInvalid) {
+		t.Fatalf("unobserved writer was accepted: %v", err)
+	}
+	runtime.ProviderProbe = &dborderbridge.NativeDatabaseProviderProbeConfig{}
+	runtime.Owner.CNPG.Writer.ServerSPKISHA256 = pin
+	runtime.Owner.CNPG.Observer.WebhookName = cfg.DatabaseOrderDirectory.CNPGWebhookName
+	runtime.GuardConfigFile = "/etc/iori/other-guard.json"
+	if err := w.bindDatabaseDirectoryWriter(cfg, &runtime); !errors.Is(err, dborderowner.ErrDenied) {
+		t.Fatalf("another CNPG guard was accepted: %v", err)
+	}
+	runtime.GuardConfigFile = ""
+	if err := w.bindDatabaseDirectoryWriter(cfg, &runtime); err != nil || runtime.ProviderProbe != nil ||
+		runtime.activeWriter == nil || runtime.activeWriter.sessions != w.databaseWriterSessions ||
+		runtime.GuardConfigFile != cfg.DatabaseOrderDirectory.GuardConfigFile {
+		t.Fatalf("writer did not receive the installation's guard and lookup slot: %v", err)
+	}
+	if _, err := w.databaseWriterSessions.resolve(t.Context(), f.scope); !errors.Is(err, dborderowner.ErrNotFound) {
+		t.Fatalf("preparing a writer exposed the unactivated profile: %v", err)
+	}
+}
 
 func TestDatabaseInstallationAdmissionMountsWithLiveNamespaceAndWriter(t *testing.T) {
 	f := newManagedHTTPSRuntimeFixture(t)

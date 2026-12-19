@@ -23,8 +23,25 @@ type databaseInstallationIdentity interface {
 // ServiceAccount. Verify it in the API, bracketed by live reads of the exact
 // infrastructure namespace lifetime pinned by Helm before this release.
 func (w *loadedAssignmentInstallationWorkload) openCNPGInstallationAdmission(ctx context.Context, installation string, identities databaseInstallationIdentity) (*dbordereffect.CNPGInstallationAdmission, error) {
+	target, writer, err := w.confirmCNPGInstallationWriter(ctx, installation, identities)
+	if err != nil {
+		return nil, err
+	}
+	admission, err := dbordereffect.NewCNPGInstallationAdmission(target, writer)
+	if err != nil {
+		return nil, err
+	}
+	w.databaseAdmissionWriter = writer
+	return admission, nil
+}
+
+func (w *loadedAssignmentInstallationWorkload) confirmCNPGInstallationWriter(ctx context.Context, installation string,
+	identities databaseInstallationIdentity,
+) (dbordereffect.NamespaceTarget, dbordereffect.WriterIdentity, error) {
+	var noTarget dbordereffect.NamespaceTarget
+	var noWriter dbordereffect.WriterIdentity
 	if w.config.DatabaseOrderRegistry == nil || w.effectCredential == nil || identities == nil || ctx == nil || ctx.Err() != nil {
-		return nil, dborderowner.ErrInvalid
+		return noTarget, noWriter, dborderowner.ErrInvalid
 	}
 	target := dbordereffect.NamespaceTarget{
 		Scope: dborderowner.Scope{InstallationID: installation}, ClusterID: w.config.ClusterID,
@@ -32,21 +49,16 @@ func (w *loadedAssignmentInstallationWorkload) openCNPGInstallationAdmission(ctx
 	}
 	actor, _, err := w.assignmentDatabaseWriterActor(ctx)
 	if err != nil {
-		return nil, err
-	}
-	writer := dbordereffect.WriterIdentity{Username: actor.Username, UID: actor.UID}
-	admission, err := dbordereffect.NewCNPGInstallationAdmission(target, writer)
-	if err != nil {
-		return nil, err
+		return noTarget, noWriter, err
 	}
 	namespaceCurrent := func() bool {
 		return ctx.Err() == nil && identities.CheckNamespace(ctx, target.ClusterID, target.Namespace, kubeobserve.UID(target.NamespaceUID)) == nil
 	}
 	if !namespaceCurrent() || identities.CheckServiceAccount(ctx, actor.Namespace, actor.ServiceAccount, kubeobserve.UID(actor.UID)) != nil ||
 		!namespaceCurrent() || ctx.Err() != nil {
-		return nil, errors.New("could not confirm the CNPG infrastructure namespace and controller ServiceAccount lifetimes")
+		return noTarget, noWriter, errors.New("could not confirm the CNPG infrastructure namespace and controller ServiceAccount lifetimes")
 	}
-	return admission, nil
+	return target, dbordereffect.WriterIdentity{Username: actor.Username, UID: actor.UID}, nil
 }
 
 // The projected credential stays inside the installation owner. Its

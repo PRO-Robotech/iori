@@ -29,18 +29,19 @@ import (
 )
 
 type assignmentControllerConfig struct {
-	Version            int                                   `json:"version"`
-	InstallationID     string                                `json:"installationId"`
-	ColdStart          bool                                  `json:"coldStart,omitempty"`
-	StateDirectory     string                                `json:"stateDirectory"`
-	PollInterval       Duration                              `json:"pollInterval"`
-	Timeout            Duration                              `json:"timeout"`
-	Iori               assignmentControllerIori              `json:"iori"`
-	Proofs             AssignmentProof                       `json:"proofs"`
-	Environments       []assignmentControllerEnvironment     `json:"environments"`
-	ProjectTemplates   []assignmentControllerProjectTemplate `json:"projectTemplates,omitempty"`
-	AccountTemplate    *assignmentControllerAccountTemplate  `json:"accountTemplate,omitempty"`
-	DatabaseOrderAudit *assignmentDatabaseOrderAudit         `json:"databaseOrderAudit,omitempty"`
+	Version                int                                   `json:"version"`
+	InstallationID         string                                `json:"installationId"`
+	ColdStart              bool                                  `json:"coldStart,omitempty"`
+	StateDirectory         string                                `json:"stateDirectory"`
+	PollInterval           Duration                              `json:"pollInterval"`
+	Timeout                Duration                              `json:"timeout"`
+	Iori                   assignmentControllerIori              `json:"iori"`
+	Proofs                 AssignmentProof                       `json:"proofs"`
+	Environments           []assignmentControllerEnvironment     `json:"environments"`
+	ProjectTemplates       []assignmentControllerProjectTemplate `json:"projectTemplates,omitempty"`
+	AccountTemplate        *assignmentControllerAccountTemplate  `json:"accountTemplate,omitempty"`
+	DatabaseOrderAudit     *assignmentDatabaseOrderAudit         `json:"databaseOrderAudit,omitempty"`
+	DatabaseOrderDirectory *assignmentDatabaseOrderDirectory     `json:"databaseOrderDirectory,omitempty"`
 
 	configFile string
 }
@@ -156,14 +157,15 @@ type controllerEndpointClaims struct {
 // returns an error when the installed runtime cannot continue.
 type AssignmentControllerPoll func(context.Context, func(assignmentcontroller.Event), func(error)) error
 
-// AssignmentControllerRuntime owns the polling clients and the optional native
-// admission listener. Drain the listener before closing the upstream clients.
+// AssignmentControllerRuntime owns the polling clients and optional native
+// listeners. Drain the listeners before closing the upstream clients.
 type AssignmentControllerRuntime struct {
-	Poll      AssignmentControllerPoll
-	Run       AssignmentControllerPoll
-	Interval  time.Duration
-	Admission *http.Server
-	Close     func()
+	Poll              AssignmentControllerPoll
+	Run               AssignmentControllerPoll
+	Interval          time.Duration
+	Admission         *http.Server
+	DatabaseDirectory *http.Server
+	Close             func()
 }
 
 // OpenAssignmentController loads the operator's enrollment. Reconciliation
@@ -207,9 +209,15 @@ func openAssignmentController(ctx context.Context, path string, installationProb
 		budget <= 0 || budget > 30*time.Second || cfg.PollInterval.Value() < time.Second || cfg.PollInterval.Value() > time.Minute {
 		return nil, errors.New("invalid assignment controller startup configuration")
 	}
-	if (build != nil || cfg.DatabaseOrderAudit != nil) && (cfg.ColdStart || cfg.AccountTemplate == nil || cfg.AccountTemplate.InstallationWorkload == nil ||
-		cfg.AccountTemplate.InstallationWorkload.DatabaseOrderRegistry == nil) {
+	if (build != nil || cfg.DatabaseOrderAudit != nil || cfg.DatabaseOrderDirectory != nil) &&
+		(cfg.ColdStart || cfg.AccountTemplate == nil || cfg.AccountTemplate.InstallationWorkload == nil ||
+			cfg.AccountTemplate.InstallationWorkload.DatabaseOrderRegistry == nil) {
 		return nil, errors.New("database order runtime requires the installed assignment database registry")
+	}
+	if cfg.DatabaseOrderDirectory != nil {
+		if _, _, err := cfg.DatabaseOrderDirectory.pins(); err != nil {
+			return nil, err
+		}
 	}
 	if cfg.DatabaseOrderAudit != nil && build == nil {
 		return nil, errors.New("database order audit requires the installed native database order factory")
@@ -264,15 +272,15 @@ func openAssignmentController(ctx context.Context, path string, installationProb
 				closeInstallationWorkload()
 			}
 		}()
-		if build != nil {
+		if build != nil || cfg.DatabaseOrderDirectory != nil {
 			if workload.embedded.local == nil {
 				return nil, errors.New("database order runtime requires installed local workload preparation")
 			}
 			if _, err := workload.embedded.local.preparation.assignmentDatabasePrimaryVault(); err != nil {
 				return nil, fmt.Errorf("database order runtime requires the installed database binding authority and mount: %w", err)
 			}
-			workload.databaseOrderRuntime = build
 		}
+		workload.databaseOrderRuntime = build
 		federation := *cfg.Iori.FederatedCredential
 		federation.Kubernetes.apiCredential = workload.federationCredential
 		cfg.Iori.FederatedCredential = &federation
@@ -384,8 +392,14 @@ func openAssignmentController(ctx context.Context, path string, installationProb
 		return nil
 	}
 	var run AssignmentControllerPoll
+	var directory *http.Server
 	if workload != nil {
 		checks, err := workload.databaseInstallation(cfg)
+		if err != nil {
+			closeAll()
+			return nil, err
+		}
+		directory, err = workload.openAssignmentDatabaseDirectory(ctx, cfg, checks, admission)
 		if err != nil {
 			closeAll()
 			return nil, err
@@ -395,7 +409,10 @@ func openAssignmentController(ctx context.Context, path string, installationProb
 		}, cfg.PollInterval.Value())
 	}
 	started = true
-	return &AssignmentControllerRuntime{Poll: poll, Run: run, Interval: cfg.PollInterval.Value(), Admission: admission, Close: closeAll}, nil
+	return &AssignmentControllerRuntime{
+		Poll: poll, Run: run, Interval: cfg.PollInterval.Value(), Admission: admission,
+		DatabaseDirectory: directory, Close: closeAll,
+	}, nil
 }
 
 func (cfg assignmentControllerConfig) openColdStart(ctx context.Context, budget time.Duration, installationProbe bool) (*AssignmentControllerRuntime, error) {

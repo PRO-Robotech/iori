@@ -24,10 +24,13 @@ import (
 // provider. Its webhook and polling worker use the same enrolled order fence.
 // Qualification, metadata readers, and Iori's API have separate lifetimes.
 type NativeDatabaseOrderRuntime struct {
-	Owner            dborderbridge.NativeOwnerConfig
-	Admission        ControllerListener // Uses only the serving address, certificate and key.
-	OrderAdmission   *ownerhttp.Config  // The separate signer for durable order admission.
-	Provider         *NativeDatabaseProviderRuntime
+	Owner          dborderbridge.NativeOwnerConfig
+	Admission      ControllerListener // Uses only the serving address, certificate and key.
+	OrderAdmission *ownerhttp.Config  // The separate signer for durable order admission.
+	Provider       *NativeDatabaseProviderRuntime
+	// ProviderProbe supplies scoped native observations for an installation
+	// directory. The installation owns the listener and writer registration.
+	ProviderProbe    *dborderbridge.NativeDatabaseProviderProbeConfig
 	GuardConfigFile  string // Trusted writer guard configuration, or supply Owner.CNPG.Guard.
 	PollInterval     time.Duration
 	DiscoveryTimeout time.Duration
@@ -53,7 +56,7 @@ func runNativeDatabaseOrderOwner(ctx context.Context, config NativeDatabaseOrder
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if installed != nil && config.Provider != nil {
+	if config.ProviderProbe != nil || (installed != nil && config.Provider != nil) {
 		return dborderowner.ErrInvalid
 	}
 	if config.activeWriter != nil && (installed == nil || !config.Owner.Registry.EnvironmentScoped) {
@@ -97,6 +100,8 @@ func runNativeDatabaseOrderOwner(ctx context.Context, config NativeDatabaseOrder
 		}
 		defer providerListener.Close()
 		owner, probe, err = dborderbridge.OpenNativeOwnerWithProviderProbe(ctx, config.Owner, provider.Probe)
+	} else if config.activeWriter != nil {
+		owner, _, err = dborderbridge.OpenNativeOwnerWithProviderProbe(ctx, config.Owner, config.activeWriter.probe)
 	} else {
 		owner, err = dborderbridge.OpenNativeOwner(ctx, config.Owner)
 	}

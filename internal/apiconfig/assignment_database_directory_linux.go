@@ -1,0 +1,91 @@
+//go:build linux
+
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package apiconfig
+
+import (
+	"context"
+	"crypto/sha256"
+	"errors"
+	"net/http"
+	"time"
+
+	"github.com/PRO-Robotech/iori/internal/dborderbridge"
+	"github.com/PRO-Robotech/iori/internal/dbordereffect"
+	"github.com/PRO-Robotech/iori/internal/dborderowner"
+	"github.com/PRO-Robotech/iori/internal/kubeobserve"
+)
+
+func (w *loadedAssignmentInstallationWorkload) openAssignmentDatabaseDirectory(ctx context.Context, cfg assignmentControllerConfig,
+	checks *databaseInstallationChecks, admission *http.Server,
+) (*http.Server, error) {
+	profile := cfg.DatabaseOrderDirectory
+	if profile == nil {
+		return nil, nil
+	}
+	if checks == nil || admission == nil || w.databaseAdmission == nil || profile.Listen.Address == admission.Addr {
+		return nil, errors.New("assignment database order directory requires a separate listener and installed CNPG admission")
+	}
+	peerPin, kubePin, err := profile.pins()
+	if err != nil {
+		return nil, err
+	}
+	sessions, err := newActiveDatabaseWriterSessions(cfg.InstallationID)
+	if err != nil {
+		return nil, err
+	}
+	identities, err := kubeobserve.NewProfileIdentityReader(w.identity)
+	if err != nil {
+		return nil, err
+	}
+	startup, cancel := context.WithTimeout(ctx, cfg.Timeout.Value())
+	defer cancel()
+	target, writer, err := w.confirmCNPGInstallationWriter(startup, cfg.InstallationID, identities)
+	if err != nil {
+		return nil, err
+	}
+	if writer != w.databaseAdmissionWriter {
+		return nil, errors.New("assignment database directory writer differs from installed CNPG admission")
+	}
+	kube := w.embedded.effect.Kubernetes
+	guard, err := loadNativeCNPGWriterGuard(profile.GuardConfigFile, dborderbridge.NativeCNPGAuthorities{
+		Writer: dbordereffect.CNPGCreateClientConfig{
+			Origin: kube.Origin, CAFile: kube.CAFile, ServerSPKISHA256: kubePin, Namespace: target, Writer: writer,
+		},
+		Observer: dbordereffect.CNPGCreateObserverConfig{WebhookName: profile.CNPGWebhookName},
+	})
+	if err != nil {
+		return nil, err
+	}
+	server, err := OpenNativeDatabaseInstallationDirectory(NativeDatabaseInstallationDirectory{
+		InstallationID: cfg.InstallationID, ControllerDatabase: w.embedded.effect.Database, WAL: w.embedded.wal,
+		Provider: NativeDatabaseProviderRuntime{
+			Listen: profile.Listen, PeerURI: profile.PeerURI, PeerSPKI: peerPin,
+			VaultAudience: w.embedded.local.preparation.material.VaultAudience,
+		},
+		CheckOpenBao: checks.bao, ResolveWriter: sessions.resolve,
+		CheckCNPG: func(ctx context.Context, _ dborderowner.Scope) (time.Time, error) {
+			liveTarget, liveWriter, err := w.confirmCNPGInstallationWriter(ctx, cfg.InstallationID, identities)
+			if err != nil || liveTarget != target || liveWriter != writer {
+				return time.Time{}, dborderowner.ErrUnavailable
+			}
+			return guard.Confirm(ctx, target, writer)
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+	admissionCertificate, err := admission.TLSConfig.GetCertificate(nil)
+	if err != nil {
+		return nil, err
+	}
+	admissionPin := sha256.Sum256(admissionCertificate.Leaf.RawSubjectPublicKeyInfo)
+	directoryPin := sha256.Sum256(server.TLSConfig.Certificates[0].Leaf.RawSubjectPublicKeyInfo)
+	if admissionPin == directoryPin || admissionPin == peerPin {
+		return nil, errors.New("assignment database order directory requires identities distinct from CNPG admission")
+	}
+	w.databaseWriterSessions = sessions
+	return server, nil
+}

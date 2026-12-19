@@ -61,3 +61,24 @@ func TestSeparateControllerModesUseTheirOwnConfiguration(t *testing.T) {
 		})
 	}
 }
+
+func TestReconcileRejectsUnenrolledOrIncompleteDatabaseDirectory(t *testing.T) {
+	for _, tc := range []struct {
+		body string
+		want string
+	}{
+		{`"databaseOrderDirectory":{}`, "requires the installed assignment database registry"},
+		{`"databaseOrderDirectory":{},"accountTemplate":{"installationWorkload":{"databaseOrderRegistry":{}}}`, "invalid assignment database order directory configuration"},
+	} {
+		path := filepath.Join(t.TempDir(), "controller.json")
+		config := `{"version":1,"installationId":"installation","timeout":"1s","pollInterval":"1s",` + tc.body + `}`
+		if err := os.WriteFile(path, []byte(config), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var stderr bytes.Buffer
+		if code := dispatch(t.Context(), []string{"reconcile", "--config", path}, &bytes.Buffer{}, &stderr); code != 1 ||
+			!strings.Contains(stderr.String(), tc.want) {
+			t.Fatalf("dispatch returned %d, %q, want %q", code, stderr.String(), tc.want)
+		}
+	}
+}

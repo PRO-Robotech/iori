@@ -11,6 +11,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
@@ -145,18 +146,36 @@ func reconcile(ctx context.Context, path, readinessPath, installationPath string
 		return err
 	}
 	defer runtime.Close()
-	if runtime.Admission == nil {
+	if runtime.Admission == nil && runtime.DatabaseDirectory == nil {
 		return reconcileLoop(ctx, runtime, readinessPath, installationPath)
 	}
-
-	listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp", runtime.Admission.Addr)
-	if err != nil {
-		return fmt.Errorf("could not bind the native create admission listener: %w", err)
+	listeners := []struct {
+		name   string
+		server *http.Server
+		bound  net.Listener
+	}{
+		{name: "native create admission", server: runtime.Admission},
+		{name: "database order directory", server: runtime.DatabaseDirectory},
+	}
+	for i := range listeners {
+		endpoint := &listeners[i]
+		if endpoint.server == nil {
+			continue
+		}
+		endpoint.bound, err = (&net.ListenConfig{}).Listen(ctx, "tcp", endpoint.server.Addr)
+		if err != nil {
+			return fmt.Errorf("could not bind the %s listener: %w", endpoint.name, err)
+		}
+		defer endpoint.bound.Close()
 	}
 	group, runCtx := errgroup.WithContext(ctx)
-	group.Go(func() error {
-		return apiserver.ServeBoundOwner(runCtx, listener, runtime.Admission, "native create admission")
-	})
+	for _, endpoint := range listeners {
+		if endpoint.bound != nil {
+			group.Go(func() error {
+				return apiserver.ServeBoundOwner(runCtx, endpoint.bound, endpoint.server, endpoint.name)
+			})
+		}
+	}
 	group.Go(func() error {
 		return reconcileLoop(runCtx, runtime, readinessPath, installationPath)
 	})

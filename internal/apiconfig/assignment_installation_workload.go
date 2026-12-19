@@ -57,22 +57,24 @@ func (s assignmentInstallationStatus) loadTransports(readbackBudget time.Duratio
 }
 
 type loadedAssignmentInstallationWorkload struct {
-	config               assignmentControllerInstallationWorkload
-	owner                assignmentControllerOwner
-	embedded             *loadedAssignmentEmbeddedWorkload
-	identity             kubeobserve.ProfileIdentityConfig
-	tokenScope           installationKubernetesTokenScope
-	updates              *nativeUpdateRegistry
-	materialCreates      *nativeadmission.MaterialCreateRegistry
-	managedHTTPSRuntime  *assignmentManagedHTTPSRuntime
-	databaseAdmission    *dbordereffect.CNPGInstallationAdmission
-	databaseOrderRuntime AssignmentDatabaseOrderRuntimeFactory
-	databaseOrderAudit   *assignmentDatabaseOrderAuditReader
-	deploymentCredential kubeobserve.CredentialProvider
-	effectCredential     kubeobserve.CredentialProvider
-	federationCredential kubeobserve.CredentialProvider
-	statusObserver       ownerhttp.Config
-	statusReadback       *effectreadback.WorkloadSnapshotClient
+	config                  assignmentControllerInstallationWorkload
+	owner                   assignmentControllerOwner
+	embedded                *loadedAssignmentEmbeddedWorkload
+	identity                kubeobserve.ProfileIdentityConfig
+	tokenScope              installationKubernetesTokenScope
+	updates                 *nativeUpdateRegistry
+	materialCreates         *nativeadmission.MaterialCreateRegistry
+	managedHTTPSRuntime     *assignmentManagedHTTPSRuntime
+	databaseAdmission       *dbordereffect.CNPGInstallationAdmission
+	databaseAdmissionWriter dbordereffect.WriterIdentity
+	databaseOrderRuntime    AssignmentDatabaseOrderRuntimeFactory
+	databaseOrderAudit      *assignmentDatabaseOrderAuditReader
+	databaseWriterSessions  *activeDatabaseWriterSessions
+	deploymentCredential    kubeobserve.CredentialProvider
+	effectCredential        kubeobserve.CredentialProvider
+	federationCredential    kubeobserve.CredentialProvider
+	statusObserver          ownerhttp.Config
+	statusReadback          *effectreadback.WorkloadSnapshotClient
 }
 
 func (cfg assignmentControllerConfig) loadInstallationWorkload(ctx context.Context, iori controllerEndpointPin,
