@@ -46,11 +46,13 @@ func serviceAccount(name string) nativeObject {
 }
 
 func (cfg Config) job(order applicationpublish.Order, name, accountUID string) nativeObject {
-	const trust = "bao-certificates-trust"
 	const work = "/work"
 	item := func(key, path string) fields { return fields{"key": key, "path": path} }
 	configVolume := func(name, config string, items ...fields) fields {
 		return fields{"name": name, "configMap": fields{"name": config, "defaultMode": 0444, "items": items}}
+	}
+	trustSource := func(name, path string) fields {
+		return fields{"configMap": fields{"name": name, "items": []fields{item("ca.crt", path)}}}
 	}
 	mount := func(name, path string) fields {
 		return fields{"name": name, "mountPath": path, "readOnly": true}
@@ -89,10 +91,13 @@ func (cfg Config) job(order applicationpublish.Order, name, accountUID string) n
 		},
 		"volumes": []fields{
 			configVolume("source-ca", "application-publisher-config", item("source-ca.crt", "ca.crt")),
-			configVolume("zot-ca", trust, item("zot-server.ca.crt", "ca.crt")),
+			configVolume("zot-ca", "trust-zot-server", item("ca.crt", "ca.crt")),
 			{"name": "signer", "secret": fields{"secretName": "tls-application-publisher", "defaultMode": 0440,
 				"items": []fields{item("tls.key", "tls.key"), item("tls.crt", "tls.crt")}}},
-			configVolume("signer-trust", trust, item("root.crt", "root.crt"), item("image-signing.ca.crt", "ca.crt")),
+			{"name": "signer-trust", "projected": fields{"defaultMode": 0444, "sources": []fields{
+				trustSource("trust-openbao-root", "root.crt"),
+				trustSource("trust-image-signing", "ca.crt"),
+			}}},
 			{"name": "zot-identity", "projected": fields{"defaultMode": 0440, "sources": []fields{
 				{"serviceAccountToken": fields{"path": "token", "audience": "https://" + applicationpublish.Destination + "/publisher",
 					"expirationSeconds": 600}},

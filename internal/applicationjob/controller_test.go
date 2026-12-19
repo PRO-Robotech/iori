@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -206,6 +207,22 @@ func checkWorker(t *testing.T, cfg Config, job nativeObject, order applicationpu
 	if len(volumes) != 6 {
 		t.Fatal("unexpected worker volumes")
 	}
+	// Check the Kubernetes wire format independently of the worker builder.
+	// Trust-manager publishes one ca.crt per Bundle in prt-oci-publish.
+	var wantTrust []any
+	if err := json.Unmarshal([]byte(`[
+        {"name":"zot-ca","configMap":{"name":"trust-zot-server","defaultMode":292,
+            "items":[{"key":"ca.crt","path":"ca.crt"}]}},
+        {"name":"signer-trust","projected":{"defaultMode":292,"sources":[
+            {"configMap":{"name":"trust-openbao-root","items":[{"key":"ca.crt","path":"root.crt"}]}},
+            {"configMap":{"name":"trust-image-signing","items":[{"key":"ca.crt","path":"ca.crt"}]}}
+        ]}}
+    ]`), &wantTrust); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual([]any{volumes[1], volumes[3]}, wantTrust) {
+		t.Fatal("worker must isolate Zot transport trust and both signing chain inputs")
+	}
 	token := volumes[4].(fields)["projected"].(fields)["sources"].([]any)[0].(fields)["serviceAccountToken"].(fields)
 	signer := volumes[2].(fields)["secret"].(fields)
 	if token["audience"] != "https://zot.prt-zot.svc.cluster.local:5000/publisher" || token["path"] != "token" ||
@@ -240,6 +257,14 @@ func TestApplicationJobRejectsInvalidOrdersAndCollisions(t *testing.T) {
 		{"Job owned elsewhere", func(o nativeObject) nativeObject {
 			if o.Kind == "Job" {
 				o.Metadata.OwnerReferences = []json.RawMessage{[]byte(`{"name":"foreign"}`)}
+			}
+			return o
+		}},
+		{"Job with another signing issuer", func(o nativeObject) nativeObject {
+			if o.Kind == "Job" {
+				pod := o.Spec["template"].(fields)["spec"].(fields)
+				trust := pod["volumes"].([]any)[3].(fields)["projected"].(fields)
+				trust["sources"].([]any)[1].(fields)["configMap"].(fields)["name"] = "trust-zot-server"
 			}
 			return o
 		}},
