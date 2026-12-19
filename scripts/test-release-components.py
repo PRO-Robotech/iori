@@ -639,6 +639,15 @@ class ReleaseComponentsTest(unittest.TestCase):
         policy = HELM_INVENTORY["KIND_CNPG_AUDIT_POLICY"]
         (self.bundle / policy).unlink()
         del self.metadata["siteAssets"][policy]
+        # The older runbooks had no audit-policy file or instructions.
+        runbook = HELM_INVENTORY["KIND_RUNBOOK"]
+        instructions = (self.bundle / runbook).read_bytes()
+        section = "#### Аудит создания ресурсов PostgreSQL в v69\n".encode()
+        self.assertEqual(instructions.count(section), 1)
+        before, rest = instructions.split(section)
+        removed, after = rest.split(b"\n#### ", 1)
+        self.assertIn(policy.encode(), removed)
+        self.replace_site_asset(runbook, before + b"#### " + after)
         self.replace_site_asset("deploy/kind-mvp/prerequisites/kind-openbao.yaml",
                                 (SCRIPTS / "testdata/kind-v61-openbao.yaml").read_bytes())
 
