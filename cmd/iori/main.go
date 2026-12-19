@@ -18,6 +18,7 @@ import (
 	"syscall"
 	"time"
 
+	operation "github.com/PRO-Robotech/corelib/api/corelib/operation"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 
@@ -65,10 +66,10 @@ const usage = `Usage:
   iori spec history --env ID [--page-size N] [--page-token TOKEN]
   iori spec show --env ID --revision N
   iori audit list --env ID [--page-size N] [--page-token TOKEN]
-  iori operation get --id ID
+  iori operation get --id ID [-o table|wide|json]
   iori describe env ENV_ID [-o table|json]
   iori top env ENV_ID [--since 15m | --start UNIX --end UNIX] [--step 1m] [-o table|wide|json]
-  iori status --env ID [--revision N] [--watch --timeout 10m]
+  iori status --env ID [--revision N] [--watch --timeout 10m] [-o table|wide|json]
 ` + logsUsage + `
   iori deploy --env ID --spec FILE [--intent-file PATH] [--write-precondition-file PATH] [--wait --timeout 10m]
   iori rollback --env ID --to N [--intent-file PATH] [--wait --timeout 10m]
@@ -294,6 +295,10 @@ func runParsedCommand(ctx context.Context, cmd command, stdout, stderr io.Writer
 			}
 		case "app get", "env get", "app list", "env list":
 			writeErr = writeCatalogResult(stdout, stderr, cmd, result)
+		case "status":
+			writeErr = writeStatus(stdout, cmd.output, result.(*ioriv1.RevisionStatus))
+		case "operation get":
+			writeErr = writeOperation(stdout, cmd.output, result.(*operation.Operation))
 		default:
 			writeErr = writeResult(stdout, cmd.name, result)
 		}
@@ -441,7 +446,11 @@ func parseCommand(args []string) (command, error) {
 	if err := flags.parse(args); err != nil {
 		return cmd, err
 	}
-	if err := flags.validateOutput(cmd.output, "json"); err != nil {
+	formats := []string{"json"}
+	if cmd.name == "status" || cmd.name == "operation get" {
+		formats = []string{"table", "wide", "json"}
+	}
+	if err := flags.validateOutput(cmd.output, formats...); err != nil {
 		return cmd, err
 	}
 	var required string

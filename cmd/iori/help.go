@@ -142,8 +142,12 @@ func showHelp(args []string, mode helpMode, stdout, stderr io.Writer) int {
 	case "describe":
 		fmt.Fprintln(stdout, "Show registration, the saved revision, its exact status and next action. Use env/ENV_ID or env ENV_ID.")
 		showEnvDiagnosticsHelp(stdout, inside)
+	case "operation", "operation get":
+		fmt.Fprintln(stdout, "Read the receipt for a completed Iori operation. Use -o table to see its target and revision. Check a saved revision with status --env ENV_ID --revision N.")
 	case "status":
 		fmt.Fprintln(stdout, "Use --watch to wait for a revision. Use --revision N to follow an exact revision.")
+		fmt.Fprintln(stdout, "Use -o table for the revision and first reported reason, or -o wide for the desired revision and next action.")
+		fmt.Fprintln(stdout, "Use describe env ENV_ID for current environment diagnostics. Use -o json for details about the selected revision.")
 	case "app create", "env create":
 		fmt.Fprintln(stdout, "A configured registration profile continues registration after reservation. Use --reserve-only to stop after reservation.")
 		if inside {
