@@ -119,10 +119,13 @@ true
   {{- $sources = concat $db.sources (include "iori.baoProxyTLS" (dict "root" .
        "leaves" (dict "tls" "iori-proxy-server" "route-to-proof" "iori-proxy-internal-client" "route-to-wal" "iori-proxy-internal-client" "proxy-to-kaname" "iori-proxy-to-kaname-client")
        "authorities" (dict "client-ca.crt" "proxy-client" "backend-servers-ca.crt" "backend-servers" "kaname-ca.crt" "kaname-server")) | fromJsonArray) -}}
-  {{- $sources = append $sources (dict "configMap" (dict "name" $agent.configMap.metadata.name "items" (list (dict "key" "ca.crt" "path" "openbao-ca.crt")))) -}}
 {{- else -}}
-{{- $sources = include "iori.adapterPostgresProjection" (dict "root" . "connection" "route" "mount" $mount) | fromJsonArray -}}
-{{- $sources = append $sources (dict "configMap" (dict "name" $agent.configMap.metadata.name "items" (list (dict "key" "ca.crt" "path" "openbao-ca.crt")))) -}}
+  {{- $sources = include "iori.adapterPostgresProjection" (dict "root" . "connection" "route" "mount" $mount) | fromJsonArray -}}
+{{- end -}}
+{{- if (.Values.kindApplication | default dict).enabled -}}
+  {{- $sources = concat $sources (include "iori.caIssuerSources" (dict "openbao-ca.crt" "openbao-server") | fromJsonArray) -}}
+{{- else -}}
+  {{- $sources = append $sources (dict "configMap" (dict "name" $agent.configMap.metadata.name "items" (list (dict "key" "ca.crt" "path" "openbao-ca.crt")))) -}}
 {{- end -}}
 {{- if $cliLogin -}}
   {{- range $mode := list "primary" "vault" -}}

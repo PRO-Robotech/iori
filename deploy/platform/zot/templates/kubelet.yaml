@@ -46,12 +46,14 @@ spec:
             - {name: publication, mountPath: /run/iori-zot-trust}
       volumes:
         - name: issuer
-          configMap:
-            name: bao-certificates-trust
-            optional: true
-            items:
-              - {key: zot-server.ca.crt, path: ca.crt}
-              - {key: root.crt, path: root.crt}
+          projected:
+            sources:
+              - configMap:
+                  name: trust-zot-server
+                  items: [{key: ca.crt, path: ca.crt}]
+              - configMap:
+                  name: trust-openbao-root
+                  items: [{key: ca.crt, path: root.crt}]
         - name: publication
           hostPath: {type: DirectoryOrCreate, path: /run/iori-zot-trust}
 ---

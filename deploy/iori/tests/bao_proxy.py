@@ -41,7 +41,7 @@ class BaoProxyTests(BaoMaterialTests, BaoOAuthTests):
         self.assertEqual(set(registry), {"config.json", "zot-ca.crt"})
         registry_files = self.projected_files(sources)
         self.assert_tls_aliases(registry_files, "tls-iori-proxy-server", "tls")
-        self.assertEqual(registry_files["client-ca.crt"], ("configMap", "bao-certificates-trust", "proxy-client.ca.crt"))
+        self.assertEqual(registry_files["client-ca.crt"], ("configMap", "trust-proxy-client", "ca.crt"))
         zot = json.loads(registry["config.json"])["upstream"]
         self.assertEqual(zot["bearerTokenFile"], "/var/run/iori/registry-owner/zot-registry-token")
 
@@ -52,7 +52,7 @@ class BaoProxyTests(BaoMaterialTests, BaoOAuthTests):
         self.assert_tls_aliases(fence_files, PROXY_POSTGRES_CERTIFICATE, "postgres-client")
         fence_config = json.loads(fence["config.json"])["fence"]
         self.assertEqual(fence_config["wal"]["owner"]["peerUri"], PROXY_SERVER_URI)
-        self.assertEqual(fence_files["postgres-ca.crt"], ("configMap", "bao-certificates-trust", "iori-postgres.anchor.crt"))
+        self.assertEqual(fence_files["postgres-ca.crt"], ("configMap", "trust-iori-postgres-anchor", "ca.crt"))
         database = urlsplit(fence["fence.dsn"])
         self.assertEqual(database.username, "iori_workload_fence_reader")
         self.assertEqual(database.hostname, "iori-postgres-rw.prt-iori.svc")

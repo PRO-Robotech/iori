@@ -257,8 +257,13 @@ class BaoInstallTests(CNPGMutualTLS):
         agent, = [container for container in spec["initContainers"] if container["name"] == "openbao-agent"]
         self.assertNotIn("restartPolicy", agent)
         self.assertEqual(agent["image"], OPENBAO_IMAGE)
-        config = docs["ConfigMap", named["openbao-agent"]["configMap"]["name"]]
+        hcl_source, ca_source = named["openbao-agent"]["projected"]["sources"]
+        self.assertEqual(hcl_source["configMap"]["items"], [{"key": "agent.hcl", "path": "agent.hcl"}])
+        self.assertEqual(ca_source, {"configMap": {"name": "trust-openbao-server",
+                                                  "items": [{"key": "ca.crt", "path": "ca.crt"}]}})
+        config = docs["ConfigMap", hcl_source["configMap"]["name"]]
         self.assertTrue(config["immutable"])
+        self.assertEqual(set(config["data"]), {"agent.hcl"})
         hcl = config["data"]["agent.hcl"]
         self.assertIn(f'role = "{role}"', hcl)
         self.assertIn('perms = "0400"', hcl)
@@ -352,6 +357,13 @@ class BaoInstallTests(CNPGMutualTLS):
                 self.assertEqual(workload["containers"][0]["image"], IMAGES[image])
                 self.assertFalse(workload["automountServiceAccountToken"])
                 self.assertEqual(docs[kind, name]["metadata"]["namespace"], OPENBAO_NAMESPACE if name == CONTROLLER else NAMESPACE)
+                if name != CONTROLLER:
+                    for volume in workload["volumes"]:
+                        sources = [volume, *volume.get("projected", {}).get("sources", [])]
+                        for source in sources:
+                            self.assertNotEqual(source.get("configMap", {}).get("name"), "bao-certificates-trust")
+                            if source.get("configMap", {}).get("name", "").startswith("trust-"):
+                                self.assertEqual({item["key"] for item in source["configMap"]["items"]}, {"ca.crt"})
 
         api = pod(docs, "Deployment", "iori-api")
         hcl = self.assert_key_agent(docs, api, "iori-reader")
@@ -526,8 +538,7 @@ class BaoInstallTests(CNPGMutualTLS):
         sources = volume["projected"]["sources"]
         self.assertFalse(any(source.get("secret", {}).get("optional", False) for source in sources))
         self.assertIn(fixture.PROXY_POSTGRES_CERTIFICATE, secret_sources(proxy, "openbao-user"))
-        agent_volume = next(v for v in proxy["volumes"] if v["name"] == "openbao-agent")
-        self.assertIn({"configMap": {"name": agent_volume["configMap"]["name"],
+        self.assertIn({"configMap": {"name": "trust-openbao-server",
                                                    "items": [{"key": "ca.crt", "path": "openbao-ca.crt"}]}}, sources)
         self.assertNotIn(("Secret", "iori-vault-request-key"), docs)
         self.assertNotIn(("Secret", KIND_RUNTIME_SECRET), docs)
@@ -580,10 +591,21 @@ class BaoInstallTests(CNPGMutualTLS):
         self.assertTrue(main["securityContext"]["readOnlyRootFilesystem"])
         self.assertEqual(admin["initContainers"][0]["command"], ["/iori", "admin", "init-workspace"])
         self.assertEqual(admin["volumes"][0]["emptyDir"], {"medium": "Memory", "sizeLimit": "16Mi"})
-        self.assertFalse(any("secret" in v or "projected" in v for v in admin["volumes"]))
-        mailbox_ca = next(v["configMap"] for v in admin["volumes"] if v["name"] == "mailbox-ca")
-        self.assertEqual(mailbox_ca, {"name": "bao-certificates-trust", "defaultMode": 0o444, "optional": True,
-                                      "items": [{"key": "kaname-server.ca.crt", "path": "kaname-server.ca.crt"}]})
+        admin_volumes = volumes(admin)
+        self.assertFalse(any("secret" in volume for volume in admin_volumes.values()))
+        public_volume = admin_volumes["public"]["projected"]
+        self.assertEqual(public_volume["defaultMode"], 0o444)
+        self.assertCountEqual(public_volume["sources"], [
+            {"configMap": {"name": "iori-admin-workload-public",
+                           "items": [{"key": "workload.pem", "path": "workload.pem"}]}},
+            *[{"configMap": {"name": f"trust-{authority}", "items": [{"key": "ca.crt", "path": path}]}}
+              for authority, path in (("openbao-root", "managed-https-root.crt"), ("kaname-server", "kaname-ca.crt"),
+                                      ("public-gateway", "public-gateway-ca.crt"))],
+        ])
+        self.assertEqual(admin_volumes["mailbox-ca"]["configMap"], {
+            "name": "trust-kaname-server", "defaultMode": 0o444, "optional": True,
+            "items": [{"key": "ca.crt", "path": "kaname-server.ca.crt"}],
+        })
         self.assertIn({"name": "mailbox-ca", "mountPath": "/etc/iori-admin-mailbox", "readOnly": True},
                       main["volumeMounts"])
         env = {entry["name"]: entry["value"] for entry in main["env"] if "value" in entry}
@@ -597,11 +619,9 @@ class BaoInstallTests(CNPGMutualTLS):
         self.assertEqual(main["volumeMounts"][0]["subPath"], "private")
         refs = [entry["valueFrom"]["configMapKeyRef"] for entry in main["env"] if "valueFrom" in entry]
         self.assertEqual(refs, [{"name": f"iori-api-oauth-{mode}-receipt", "key": "client-id"} for mode in PURPOSES])
-        public = docs["ConfigMap", "iori-admin-public"]
+        public = docs["ConfigMap", "iori-admin-workload-public"]
         self.assertTrue(public["immutable"])
-        self.assertEqual(set(public["data"]),
-                         {"kaname-ca.crt", "managed-https-root.crt", "public-gateway-ca.crt", "workload.pem"})
-        self.assertEqual(public["data"]["managed-https-root.crt"], route_ca)
+        self.assertEqual(set(public["data"]), {"workload.pem"})
         egress = docs["NetworkPolicy", "iori-admin"]["spec"]["egress"]
         self.assertEqual([[port["port"] for port in rule["ports"]] for rule in egress],
                          [[10443, 9096], [9097], [8025], [10443], [10443], [53, 53]])
@@ -658,10 +678,9 @@ class BaoInstallTests(CNPGMutualTLS):
         self.assertEqual(policy["validation"]["hostname"], gateway_hostname)
         self.assertEqual(policy["validation"]["subjectAltNames"], [{"type": "Hostname", "hostname": gateway_hostname}])
         authority, = policy["validation"]["caCertificateRefs"]
-        self.assertEqual((authority["group"], authority["kind"]), ("", "ConfigMap"))
-        ca = docs["ConfigMap", authority["name"]]
-        self.assertTrue(ca["immutable"])
-        self.assertEqual(ca["data"], {"ca.crt": backend_ca})
+        self.assertEqual(authority, {"group": "", "kind": "ConfigMap", "name": "trust-backend-servers"})
+        self.assertNotIn(("ConfigMap", authority["name"]), docs)
+        self.assertNotIn(("ConfigMap", "iori-gateway-backend-ca"), docs)
         grant = docs["ReferenceGrant", "kaname-to-iori-gateway"]
         self.assertEqual(grant["metadata"]["namespace"], "prt-iori")
         self.assertEqual(grant["spec"], {
@@ -792,7 +811,10 @@ class BaoInstallTests(CNPGMutualTLS):
             "vaultPkiMount": "pki-managed-https", "vaultAuthMount": "/v1/auth/k8s-managed-https",
             "createWitness": True, "routeCaFile": "/var/run/iori/controller/managed-https-route-ca.crt",
         }})
-        self.assertEqual(material["data"]["managed-https-route-ca.crt"], OPENBAO_CA)
+        self.assertNotIn("managed-https-route-ca.crt", material["data"])
+        self.assertIn({"configMap": {"name": "trust-openbao-root",
+                                     "items": [{"key": "ca.crt", "path": "managed-https-route-ca.crt"}]}},
+                      volumes(assignment)["material"]["projected"]["sources"])
         self.assertEqual(sum(len(docs[kind, NATIVE_SERVICE]["webhooks"]) for kind in
                              ("ValidatingWebhookConfiguration", "MutatingWebhookConfiguration")), 6)
         embedded = account["owners"][0]["embeddedWorkload"]

@@ -121,14 +121,16 @@ openbao:
             - key: tls.key
               path: tls.key
       - name: openbao-pki
-        configMap:
-          name: openbao-pki
-          optional: true
-          items:
-            - key: root.crt
-              path: root.crt
-            - key: openbao-server.ca.crt
-              path: openbao-server.issuer.crt
+        projected:
+          sources:
+            - configMap:
+                name: trust-openbao-root
+                optional: true
+                items: [{key: ca.crt, path: root.crt}]
+            - configMap:
+                name: trust-openbao-server
+                optional: true
+                items: [{key: ca.crt, path: openbao-server.issuer.crt}]
       - name: openbao-listener
         emptyDir:
           medium: Memory

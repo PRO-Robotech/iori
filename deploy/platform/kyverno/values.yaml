@@ -25,8 +25,14 @@ kyverno:
           value: /run/iori/registry-helper:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
     extraVolumes:
       - name: iori-zot-admission-ca
-        configMap:
-          name: iori-zot-admission-ca
+        projected:
+          sources:
+            - configMap:
+                name: iori-zot-admission-ca
+                items: [{key: docker-config.json, path: docker-config.json}]
+            - configMap:
+                name: trust-zot-server
+                items: [{key: ca.crt, path: ca.crt}]
       - name: iori-zot-helper
         emptyDir:
           sizeLimit: 128Mi

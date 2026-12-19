@@ -66,15 +66,21 @@ data:
 {{- printf "postgresql://%s@%s:5432/iori?sslmode=verify-full&sslcert=%s/postgres-client.crt&sslkey=%s/postgres-client.key" .user .host .mount .mount -}}
 {{- end -}}
 
+{{- define "iori.postgresCASource" -}}
+{{- if .projected -}}
+  {{- first (include "iori.caBundleSources" (dict .path (printf "%s.anchor.crt" .cluster)) | fromJsonArray) | mustToJson -}}
+{{- else -}}
+  {{- dict "secret" (dict "name" (printf "%s-ca" .cluster) "items" (list (dict "key" "ca.crt" "path" .path))) | mustToJson -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "iori.apiPostgresSources" -}}
 - configMap:
     name: iori-api-postgres-connections
     items:
       - {key: {{ .dsn }}, path: {{ .dsn }}}
-- secret:
-    name: iori-postgres-ca
-    items:
-      - {key: ca.crt, path: {{ .ca }}}
+{{- include "iori.postgresCASource" (dict "projected" (include "iori.useProjectedPins" .root) "cluster" "iori-postgres" "path" .ca)
+      | mustFromJson | list | toYaml | nindent 0 }}
 - secret:
     name: {{ .certificate }}
     items:
@@ -125,7 +131,7 @@ data:
 {{- end -}}
 {{- $sources := include "iori.baoProxyTLS" (dict "root" $root "leaves" (dict $leaf $certificate)) | fromJsonArray -}}
 {{- if not .sharedCA -}}
-  {{- $sources = append $sources (dict "configMap" (dict "name" "bao-certificates-trust" "items" (list (dict "key" "iori-postgres.anchor.crt" "path" "postgres-ca.crt")))) -}}
+  {{- $sources = concat $sources (include "iori.caBundleSources" (dict "postgres-ca.crt" "iori-postgres.anchor.crt") | fromJsonArray) -}}
 {{- end -}}
 {{- dict "dsn" $dsn "sources" $sources | mustToJson -}}
 {{- end -}}
@@ -166,8 +172,9 @@ data:
 {{- end -}}
 {{- $sources := prepend $source.sources (dict "configMap" (dict "name" $name "items" (list (dict "key" $key "path" $profile.path)))) -}}
 {{- if not .sharedCA -}}
-  {{- $sources = append $sources (dict "secret" (dict "name" "iori-postgres-ca"
-      "items" (list (dict "key" "ca.crt" "path" "postgres-ca.crt")))) -}}
+  {{- $ca := include "iori.postgresCASource" (dict "projected" (include "iori.useProjectedPins" .root)
+                    "cluster" "iori-postgres" "path" "postgres-ca.crt") | mustFromJson -}}
+  {{- $sources = append $sources $ca -}}
 {{- end -}}
 {{- $sources | toJson -}}
 {{- end -}}

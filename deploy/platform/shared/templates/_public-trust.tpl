@@ -1,34 +1,62 @@
-{{- define "iori.platform.publicPKI" -}}
-{{- $pkiKeys := . -}}
-{{- $bundles := dict -}}
-{{- $bundleKeys := dict "openbao-ca" (list "ca.crt") "openbao-pki" $pkiKeys -}}
-{{- range $name, $keys := $bundleKeys -}}
-  {{- $ca := lookup "v1" "ConfigMap" "prt-openbao" $name | default dict -}}
-  {{- $metadata := $ca.metadata | default dict -}}
-  {{- $annotations := $metadata.annotations | default dict -}}
-  {{- $labels := $metadata.labels | default dict -}}
-  {{- if not (and $ca.immutable (eq $metadata.name $name) (eq $metadata.namespace "prt-openbao")
-                  (not $metadata.deletionTimestamp) $metadata.uid $metadata.resourceVersion (empty $metadata.ownerReferences)
-                  (eq (get $annotations "meta.helm.sh/release-name") "openbao")
-                  (eq (get $annotations "meta.helm.sh/release-namespace") "prt-openbao")
-                  (eq (get $labels "app.kubernetes.io/managed-by") "Helm") (empty $ca.binaryData)) -}}
-    {{- fail (printf "ConfigMap prt-openbao/%s must be immutable and owned by Helm release openbao" $name) -}}
-  {{- end -}}
-  {{- $data := $ca.data | default dict -}}
-  {{- if ne (len $data) (len $keys) -}}
-    {{- fail (printf "ConfigMap prt-openbao/%s has unexpected public CA keys" $name) -}}
-  {{- end -}}
-  {{- range $key := $keys -}}
-    {{- if not (regexMatch `^(-----BEGIN CERTIFICATE-----\r?\n([A-Za-z0-9+/=]+\r?\n)+-----END CERTIFICATE-----[ \t\r\n]*)+$` (get $data $key | trim)) -}}
-      {{- fail (printf "ConfigMap prt-openbao/%s requires a public PEM certificate in %s" $name $key) -}}
-    {{- end -}}
-  {{- end -}}
-  {{- $_ := set $bundles $name $data -}}
+{{/* An Issuer needs a PEM at install time, before its own namespace has
+     any targets. Use the established Bundle in prt-openbao and match it to
+     the sealed source. Never fall back to the catalogue on a missing target. */}}
+{{- define "iori.trust.source" -}}
+{{- $cm := lookup "v1" "ConfigMap" "prt-trust-manager" "openbao-trust-source" | default dict -}}
+{{- $m := $cm.metadata | default dict -}}
+{{- $ann := $m.annotations | default dict -}}
+{{- $labels := $m.labels | default dict -}}
+{{- if not (and $cm.immutable (eq $m.name "openbao-trust-source") (eq $m.namespace "prt-trust-manager")
+                $m.uid $m.resourceVersion (not $m.deletionTimestamp) (empty $m.ownerReferences) (empty $cm.binaryData)
+                (eq (get $labels "app.kubernetes.io/managed-by") "Helm")
+                (eq (get $ann "meta.helm.sh/release-name") "trust-manager")
+                (eq (get $ann "meta.helm.sh/release-namespace") "prt-trust-manager")) -}}
+  {{- fail "openbao-trust-source must be immutable and owned by Helm release trust-manager" -}}
 {{- end -}}
-{{- $pki := get $bundles "openbao-pki" -}}
-{{- $transportCA := get (get $bundles "openbao-ca") "ca.crt" -}}
-{{- if ne $transportCA (get $pki "openbao-server.ca.crt") -}}
-  {{- fail "OpenBao service trust must match the platform openbao-server issuing CA" -}}
+{{- if or (not $cm.data) (ne (get $ann "iori.pro-robotech.io/openbao-pki-uid") $m.uid)
+          (ne (get $ann "iori.pro-robotech.io/openbao-pki-sha256") (mustToJson $cm.data | sha256sum)) -}}
+  {{- fail "OpenBao trust source UID or digest does not match its sealed contents" -}}
+{{- end -}}
+{{- $cm.data | mustToJson -}}
+{{- end -}}
+
+{{- define "iori.trust.target" -}}
+{{- $name := include "iori.trust.name" .key -}}
+{{- $cm := lookup "v1" "ConfigMap" "prt-openbao" $name | default dict -}}
+{{- $m := $cm.metadata | default dict -}}
+{{- $labels := $m.labels | default dict -}}
+{{- $annotations := $m.annotations | default dict -}}
+{{- $owners := $m.ownerReferences | default list -}}
+{{- $owner := first $owners | default dict -}}
+{{- $data := $cm.data | default dict -}}
+{{- $pem := get $data "ca.crt" -}}
+{{- if not (and (eq $m.name $name) (eq $m.namespace "prt-openbao") $m.uid $m.resourceVersion
+                (not $m.deletionTimestamp) (empty $cm.binaryData) (not $cm.immutable)
+                (eq (len $owners) 1) (eq $owner.kind "Bundle") (eq $owner.apiVersion "trust.cert-manager.io/v1alpha1")
+                (eq $owner.name $name) $owner.uid $owner.controller $owner.blockOwnerDeletion
+                (eq (get $labels "trust.cert-manager.io/bundle") $name)
+                (eq (len $data) 1) (kindIs "string" $pem) (eq (get $annotations "trust.cert-manager.io/hash") (sha256sum $pem))) -}}
+  {{- fail (printf "expected the current trust-manager Bundle target prt-openbao/%s" $name) -}}
+{{- end -}}
+{{- if not (and (regexMatch `^-----BEGIN CERTIFICATE-----\n([A-Za-z0-9+/=]+\n)+-----END CERTIFICATE-----\n$` $pem)
+                (eq $pem (get .source .key))) -}}
+  {{- fail (printf "Bundle %s does not match the single sealed CA for %s" $name .key) -}}
+{{- end -}}
+{{- $pem -}}
+{{- end -}}
+
+{{- define "iori.trust.pem" -}}
+{{- include "iori.trust.target" (dict "key" . "source" (include "iori.trust.source" . | mustFromJson)) -}}
+{{- end -}}
+
+{{- define "iori.platform.publicPKI" -}}
+{{- $source := include "iori.trust.source" . | mustFromJson -}}
+{{- if not (deepEqual (keys $source | sortAlpha) (sortAlpha .)) -}}
+  {{- fail "openbao-trust-source has unexpected public CA keys" -}}
+{{- end -}}
+{{- $pki := dict -}}
+{{- range $key := . -}}
+  {{- $_ := set $pki $key (include "iori.trust.target" (dict "key" $key "source" $source)) -}}
 {{- end -}}
 {{- $pki | mustToJson -}}
 {{- end -}}

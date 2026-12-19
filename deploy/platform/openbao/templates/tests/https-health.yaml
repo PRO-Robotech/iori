@@ -64,5 +64,5 @@ spec:
   volumes:
     - name: ca
       configMap:
-        name: openbao-pki
-        items: [{key: root.crt, path: ca.crt}]
+        name: trust-openbao-root
+        items: [{key: ca.crt, path: ca.crt}]

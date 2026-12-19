@@ -1,0 +1,66 @@
+{{- $distribution := include "iori.trust.distribution" . | mustFromJson -}}
+{{- $targets := dict "bao-certificates-trust" (list "prt-kaname") -}}
+{{- range $key, $namespaces := $distribution -}}
+  {{- $_ := set $targets (include "iori.trust.name" $key) $namespaces -}}
+{{- end -}}
+{{- $namespaces := keys (.Files.Get "files/platform/inventory.yaml" | fromYaml) | sortAlpha -}}
+{{/* The source exists before OpenBao is installed. Even an unrelated
+     ConfigMap writer must not replace a CA behind a mounted volume. */}}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: iori-public-trust
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    matchPolicy: Exact
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE, DELETE]
+        resources: [configmaps]
+        scope: Namespaced
+  matchConditions:
+    - name: trust-source-or-known-bundle
+      expression: >-
+        (request.namespace == 'prt-trust-manager' &&
+         (request.operation == 'DELETE' ? oldObject.metadata.name : object.metadata.name) == 'openbao-trust-source') ||
+        (request.namespace in {{ $namespaces | toJson }} &&
+         (request.operation == 'DELETE' ? oldObject.metadata.name : object.metadata.name) in {{ keys $targets | sortAlpha | toJson }})
+  variables:
+    - name: source
+      expression: "request.namespace == 'prt-trust-manager'"
+    - name: terminating
+      expression: "request.operation == 'DELETE' && namespaceObject != null && namespaceObject.status.phase == 'Terminating'"
+  validations:
+    - expression: >-
+        !variables.source || variables.terminating ||
+        (request.operation == 'UPDATE' &&
+         request.userInfo.username == 'system:serviceaccount:prt-openbao:openbao' &&
+         (!has(oldObject.immutable) || !oldObject.immutable) &&
+         (!has(oldObject.data) || size(oldObject.data) == 0) &&
+         has(object.immutable) && object.immutable && has(object.data) &&
+         size(object.data) == {{ len $distribution }} &&
+         {{- range $key := keys $distribution | sortAlpha }}
+         '{{ $key }}' in object.data &&
+         {{- end }}
+         (!has(object.binaryData) || size(object.binaryData) == 0) &&
+         (!has(object.metadata.ownerReferences) || size(object.metadata.ownerReferences) == 0) &&
+         has(object.metadata.annotations) &&
+         'iori.pro-robotech.io/openbao-pki-uid' in object.metadata.annotations &&
+         'iori.pro-robotech.io/openbao-pki-sha256' in object.metadata.annotations)
+      reason: Forbidden
+      message: Only the OpenBao bootstrap may seal the reserved public CA catalogue.
+    - expression: >-
+        variables.source || variables.terminating ||
+        request.userInfo.username == 'system:serviceaccount:prt-trust-manager:trust-manager'
+      reason: Forbidden
+      message: Only trust-manager may reconcile the platform CA targets.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: iori-public-trust
+spec:
+  policyName: iori-public-trust
+  validationActions: [Deny]

@@ -66,7 +66,7 @@ assignmentController:
     enabled: true
   managedHTTPS:
     createWitness: true
-    routeCA: {configMap: bao-certificates-trust, key: root.crt}
+    routeCA: {configMap: trust-openbao-root, key: ca.crt}
   nativeAdmission:
     apiServerCIDR: {$ref: network.nativeAdmissionCIDR}
   federationAPIServer:
@@ -150,7 +150,5 @@ vaultRoute:
 
 portalEdge:
   enabled: true
-  backendCAConfigMap: iori-gateway-backend-ca
-  materials:
-    backendCA: {$ref: trust.backend}
+  backendCAConfigMap: trust-backend-servers
   backendHostname: iori-gateway.prt-iori.svc.cluster.local

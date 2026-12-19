@@ -1,0 +1,35 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: openbao-trust-source
+  namespace: prt-trust-manager
+  labels:
+    app.kubernetes.io/managed-by: Helm
+  annotations:
+    meta.helm.sh/release-name: trust-manager
+    meta.helm.sh/release-namespace: prt-trust-manager
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: openbao-trust-source
+  namespace: prt-trust-manager
+rules:
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [openbao-trust-source]
+    verbs: [get, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: openbao-trust-source
+  namespace: prt-trust-manager
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: openbao-trust-source
+subjects:
+  - kind: ServiceAccount
+    name: openbao
+    namespace: prt-openbao

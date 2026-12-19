@@ -65,13 +65,14 @@ gateway-helm:
               mountPath: /run/iori/envoy-hmac
       extraVolumes:
         - name: openbao-agent
-          configMap:
-            name: bao-agent-keys-envoy-reader
-            items:
-              - key: agent.hcl
-                path: agent.hcl
-              - key: ca.crt
-                path: ca.crt
+          projected:
+            sources:
+              - configMap:
+                  name: bao-agent-keys-envoy-reader
+                  items: [{key: agent.hcl, path: agent.hcl}]
+              - configMap:
+                  name: trust-openbao-server
+                  items: [{key: ca.crt, path: ca.crt}]
         - name: openbao-identity
           projected:
             defaultMode: 288

@@ -165,6 +165,10 @@ true
   {{- fail "vaultProjection reads certificate authentication from the installed OpenBao profile and forbids static token files" -}}
 {{- end -}}
 {{- $jwt := $vault.openBao -}}
+{{- $projectedJWKSCA := include "iori.useProjectedPins" $ -}}
+{{- if or (hasKey $jwt "jwksCaFile") (hasKey $jwt "jwksCaSha256") (and $projectedJWKSCA (hasKey $jwt "jwksCaPem")) -}}
+  {{- fail "vaultProjection JWKS CA file and digest must come from the installed Kaname trust" -}}
+{{- end -}}
 {{- if not (and (eq (default "" $vault.namespace) "") (eq $jwt.authMount "iori-kind") (eq $jwt.role "kaname")
                  (kindIs "string" $jwt.revisionDigest) (regexMatch `^sha256:[a-f0-9]{64}$` $jwt.revisionDigest)
                  (eq $vault.profileDigest $public.profileDigest)) -}}
@@ -186,6 +190,9 @@ true
     {{- fail (printf "vaultProjection.%s openBao.%s differs from the installed OpenBao JWT profile" $mode $field) -}}
   {{- end -}}
   {{- $_ := set $jwt $field $value -}}
+{{- end -}}
+{{- if $projectedJWKSCA -}}
+  {{- $_ := set $jwt "jwksCaFile" (printf "%s/kaname-jwks-ca.crt" $mount) -}}
 {{- end -}}
 {{- $_ := set $vault "openBaoReadbackFile" "/run/iori/openbao-readback/profile.json" -}}
 {{- $_ := set $vault "openBaoReadbackSubjects" $subjects -}}
@@ -335,7 +342,11 @@ true
   {{- end -}}
   {{- $_ := set $config "catalogFile" (printf "%s/catalog.json" $mount) -}}
 {{- end -}}
-{{- $_ := set $files "openbao-ca.crt" (get $readback.trust "openbao-ca.crt") -}}
+{{- if ($.Values.kindApplication | default dict).enabled -}}
+  {{- $sources = concat $sources (include "iori.caIssuerSources" (dict "openbao-ca.crt" "openbao-server") | fromJsonArray) -}}
+{{- else -}}
+  {{- $_ := set $files "openbao-ca.crt" (get $readback.trust "openbao-ca.crt") -}}
+{{- end -}}
 {{- $egressPeers := $input.additionalEgressPeers -}}
 {{- if $zot -}}
   {{- $files = mergeOverwrite $files $zot.files -}}
@@ -369,6 +380,9 @@ true
 {{- $leaves := dict -}}
 {{- $keys := dict -}}
 {{- $authorities := dict "projection-client.ca.crt" "projection-client" "backend-servers-ca.crt" "backend-servers" -}}
+{{- if include "iori.useProjectedPins" $root -}}
+  {{- $_ := set $authorities "kaname-jwks-ca.crt" "kaname-server" -}}
+{{- end -}}
 {{- range $field, $purpose := dict "metadata" "metadata" "profileRead" "profile" -}}
   {{- $name := printf "iori-projection-%s-%s" $mode $purpose -}}
   {{- $role := get $.roles $field -}}

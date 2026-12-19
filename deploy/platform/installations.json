@@ -9,6 +9,15 @@
     }
   },
   {
+    "namespace": "prt-trust-manager",
+    "release": "trust-manager",
+    "chart": "iori-trust-manager",
+    "timeout": "5m",
+    "dependencies": {
+      "trust-manager-v0.26.0.tgz": "9230abdfe42580c7dd2996432d1bf6a2521b659a7f38e26c3b9a91e8033ea5b6"
+    }
+  },
+  {
     "namespace": "prt-openbao",
     "release": "openbao",
     "chart": "iori-openbao",

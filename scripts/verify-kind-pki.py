@@ -7,6 +7,7 @@ import argparse
 import base64
 from collections import Counter
 from datetime import datetime, timezone
+from hashlib import sha256
 import http.client
 import json
 import os
@@ -42,6 +43,32 @@ SAN_FIELDS = (
 )
 BOOTSTRAP = ("prt-openbao", "tls-openbao-bootstrap-ca")
 INITIAL_SERVER = ("prt-openbao", "tls-openbao-bootstrap-server")
+TRUST_MANAGER = "trust-manager"
+TRUST_NAMESPACE = "prt-trust-manager"
+TRUST_SOURCE = "openbao-trust-source"
+BUNDLE_API = "trust.cert-manager.io/v1alpha1"
+BUNDLE_LABEL = "trust.cert-manager.io/bundle"
+BUNDLE_HASH = "trust.cert-manager.io/hash"
+WEBHOOK_DNS = f"{TRUST_MANAGER}.{TRUST_NAMESPACE}.svc"
+WEBHOOK_PATH = "/validate-trust-cert-manager-io-v1alpha1-bundle"
+CERT_MANAGER = "system:serviceaccount:prt-cert-manager:cert-manager"
+# The packaged inventory is the expected policy, independently of the live Bundle specs.
+NAMESPACE_AUTHORITIES = {
+    "prt-cnpg": "cnpg-webhook",
+    "prt-kyverno": "kyverno-admission kyverno-cleanup zot-server",
+    "prt-observability": "victoria-webhook",
+    "prt-zot": "image-signing zot-server",
+    "prt-oci-publish": "application-publisher-client application-publisher-server image-signing zot-server",
+    "prt-envoy": "envoy-control public-gateway",
+    "prt-iori": (
+        "application-publisher-client application-publisher-server backend-servers candidate-client "
+        "controller-client d5-binding-client d5-lease-client d5-reference-client iori-postgres iori-signing "
+        "kaname-internal kaname-login-edge kaname-server native-admission-server operator-client "
+        "owner-control-client plan-owner-client projection-client proxy-client public-gateway zot-server"
+    ),
+    "prt-kaname": "kaname-bootstrap-signer kaname-internal kaname-login-edge kaname-postgres kaname-server",
+    "prt-openbao": "backend-servers kaname-server",
+}
 IORI_NAMESPACE = "prt-iori"
 MANAGED_ISSUER_NAMESPACE = "prt-openbao"
 MANAGED_ISSUER_SERVICE = "iori-managed-https-issuer-owner"
@@ -121,6 +148,159 @@ def current_ca(ca, root, now):
     require(ca.not_valid_before_utc <= now < ca.not_valid_after_utc and role_of(ca) == "ca", "invalid issuer")
 
 
+def openbao_bundle_plan():
+    plan = {
+        "trust-openbao-root": ("root.crt", "ca.crt", set(NAMESPACE_AUTHORITIES)),
+        "trust-openbao-server": ("openbao-server.ca.crt", "ca.crt", set(NAMESPACE_AUTHORITIES)),
+        # Compatibility volume used by the archived Kaname chart.
+        "bao-certificates-trust": ("kaname-postgres.ca.crt", "kaname-postgres.ca.crt", {"prt-kaname"}),
+    }
+    for namespace, authorities in NAMESPACE_AUTHORITIES.items():
+        for authority in authorities.split():
+            _, _, destinations = plan.setdefault(
+                "trust-" + authority, (authority + ".ca.crt", "ca.crt", {"prt-openbao"}))
+            destinations.add(namespace)
+            if authority.endswith("-postgres"):
+                _, _, anchors = plan.setdefault(
+                    "trust-" + authority + "-anchor", (authority + ".anchor.crt", "ca.crt", {"prt-openbao"}))
+                anchors.add(namespace)
+    return plan
+
+
+def live_object(obj, api_version, kind, namespace, name):
+    meta = obj["metadata"]
+    require(obj.get("apiVersion") == api_version and obj.get("kind") == kind and
+            meta.get("name") == name and (meta.get("namespace") or None) == namespace and
+            meta.get("uid") and meta.get("resourceVersion") and not meta.get("deletionTimestamp"),
+            f"{namespace or 'cluster'}/{name}: unexpected live {kind} identity")
+    return meta
+
+
+def require_helm_owner(meta, release, namespace):
+    annotations = meta.get("annotations", {})
+    require(meta.get("labels", {}).get("app.kubernetes.io/managed-by") == "Helm" and
+            annotations.get("meta.helm.sh/release-name") == release and
+            annotations.get("meta.helm.sh/release-namespace") == namespace and not meta.get("ownerReferences"),
+            f"{meta['name']}: unexpected Helm owner")
+
+
+def current_condition(obj, name, reason=None):
+    meta = obj["metadata"]
+    generation = meta.get("generation")
+    conditions = [condition for condition in obj.get("status", {}).get("conditions", [])
+                  if condition.get("type") == name]
+    require(type(generation) is int and generation > 0 and len(conditions) == 1 and
+            conditions[0].get("observedGeneration") == generation and conditions[0].get("status") == "True" and
+            (reason is None or conditions[0].get("reason") == reason),
+            f"{meta['name']}: no current {name} condition")
+
+
+def go_json_digest(data):
+    # encoding/json uses UTF-8 but escapes HTML delimiters and the two JavaScript line separators.
+    escaped = json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(",", ":")).translate(
+        str.maketrans({"<": r"\u003c", ">": r"\u003e", "&": r"\u0026", "\u2028": r"\u2028", "\u2029": r"\u2029"}))
+    return sha256(escaped.encode()).hexdigest()
+
+
+def single_pem_certificate(pem, name):
+    certs = x509.load_pem_x509_certificates(pem)
+    require(len(certs) == 1 and certs[0].public_bytes(Encoding.PEM) == pem,
+            f"{name}: expected one canonical PEM certificate")
+    return certs[0]
+
+
+def verify_trust_catalogue(public, expected_keys):
+    meta = live_object(public, "v1", "ConfigMap", TRUST_NAMESPACE, TRUST_SOURCE)
+    require_helm_owner(meta, TRUST_MANAGER, TRUST_NAMESPACE)
+    require(public.get("immutable") is True and not public.get("binaryData"), "mutable or binary OpenBao PKI")
+    data = public["data"]
+    require(data.keys() == expected_keys and all(isinstance(pem, str) for pem in data.values()),
+            "unexpected OpenBao trust source keys")
+    annotations = meta["annotations"]
+    require(annotations.get("iori.pro-robotech.io/openbao-pki-uid") == meta["uid"] and
+            annotations.get("iori.pro-robotech.io/openbao-pki-sha256") == go_json_digest(data),
+            "OpenBao trust source UID or digest differs")
+    certs = {name: single_pem_certificate(pem.encode(), name) for name, pem in data.items()}
+    now = datetime.now(timezone.utc)
+    root = certs["root.crt"]
+    current_ca(root, root, now)
+    check_names(root, {"commonName": "Iori Kind Root CA"})
+    keys = {public_key(root)}
+    for name, cert in certs.items():
+        if name.endswith(".anchor.crt"):
+            current_ca(cert, cert, now)
+            issuer = certs[name.removesuffix(".anchor.crt") + ".ca.crt"]
+            require(cert.subject == issuer.subject and public_key(cert) == public_key(issuer) and
+                    extension(cert, x509.SubjectKeyIdentifier) == extension(issuer, x509.SubjectKeyIdentifier) and
+                    issuer.not_valid_before_utc <= cert.not_valid_before_utc < cert.not_valid_after_utc
+                    < issuer.not_valid_after_utc, f"{name}: unexpected PostgreSQL anchor")
+        elif name != "root.crt":
+            current_ca(cert, root, now)
+            check_names(cert, {"commonName": f"Iori Kind {name.removesuffix('.ca.crt')} CA"})
+            key = public_key(cert)
+            require(key not in keys, f"{name}: OpenBao issuing key is shared")
+            keys.add(key)
+    return data
+
+
+def require_inventory(found, expected, name):
+    require(found == expected, f"{name} inventory differs: missing {sorted(expected - found)}, "
+            f"unexpected {sorted(found - expected)}")
+
+
+def verify_trust_distribution(read):
+    plan = openbao_bundle_plan()
+    public = read("configmap", TRUST_SOURCE, "-n", TRUST_NAMESPACE)
+    data = verify_trust_catalogue(public, {source for source, _, _ in plan.values()})
+    bundles = {}
+    for obj in read("bundles.trust.cert-manager.io")["items"]:
+        name = obj["metadata"]["name"]
+        require(name not in bundles, f"{name}: duplicate Bundle")
+        bundles[name] = obj
+    require_inventory(bundles.keys(), plan.keys(), "Bundle")
+    targets = {}
+    for name, (source, key, destinations) in plan.items():
+        obj = bundles[name]
+        meta = live_object(obj, BUNDLE_API, "Bundle", None, name)
+        require_helm_owner(meta, "openbao", "prt-openbao")
+        require(obj["spec"] == {
+            "sources": [{"configMap": {"name": TRUST_SOURCE, "key": source}}],
+            "target": {"configMap": {"key": key}, "namespaceSelector": {"matchExpressions": [
+                {"key": "kubernetes.io/metadata.name", "operator": "In", "values": sorted(destinations)},
+            ]}},
+        }, f"{name}: unexpected Bundle source or destination spec")
+        current_condition(obj, "Synced", "Synced")
+        owner = {"apiVersion": BUNDLE_API, "kind": "Bundle", "name": name, "uid": meta["uid"],
+                 "controller": True, "blockOwnerDeletion": True}
+        for namespace in destinations:
+            targets[namespace, name] = (owner, key, data[source])
+
+    seen = set()
+    for obj in read("configmaps", "-A")["items"]:
+        meta = obj["metadata"]
+        namespace, name = meta["namespace"], meta["name"]
+        address = namespace, name
+        require(address not in {("prt-openbao", "openbao-pki"), ("prt-openbao", "openbao-ca")},
+                f"{namespace}/{name}: legacy OpenBao CA ConfigMap still exists")
+        owners = meta.get("ownerReferences", [])
+        labels = meta.get("labels", {})
+        if not (name in plan or name.startswith("trust-") or BUNDLE_LABEL in labels or any(
+                owner.get("kind") == "Bundle" and owner.get("apiVersion", "").startswith("trust.cert-manager.io/")
+                for owner in owners)):
+            continue
+        require(address in targets and address not in seen, f"{namespace}/{name}: unexpected or duplicate Bundle target")
+        owner, key, pem = targets[address]
+        live_object(obj, "v1", "ConfigMap", namespace, name)
+        require(not obj.get("immutable") and not obj.get("binaryData") and owners == [owner] and
+                labels.get(BUNDLE_LABEL) == name and obj.get("data") == {key: pem} and
+                meta.get("annotations", {}).get(BUNDLE_HASH) == sha256(pem.encode()).hexdigest(),
+                f"{namespace}/{name}: Bundle target owner, key, bytes or digest differs")
+        seen.add(address)
+    require_inventory(seen, targets.keys(), "Bundle ConfigMap")
+    print(f"PASS sealed OpenBao trust catalogue, {len(bundles)} Bundles and {len(seen)} exact ConfigMaps")
+    return public
+
+
 def verify(objects, requests, public, managed=None):
     system = KIND["verify_installed_certificates"](objects, managed)
     require(public.get("immutable") is True, "mutable OpenBao PKI")
@@ -170,6 +350,116 @@ def verify(objects, requests, public, managed=None):
     require(count == {"client": 32, "server": 18, "peer": 3, "signer": 7, "ca": 1}, "unexpected certificate roles")
     print("PASS 61 signed requests, 61 distinct keys, 24 intermediates, 59 OpenBao leaves and 2 bootstrap certificates")
     return leaves, root
+
+
+def trust_manager_certificate(objects, requests):
+    profile = {}
+    for obj in objects:
+        if obj["metadata"].get("namespace") != TRUST_NAMESPACE:
+            continue
+        kind = obj.get("kind")
+        require(kind in {"Issuer", "Certificate"} and kind not in profile, "unexpected trust-manager PKI inventory")
+        meta = live_object(obj, "cert-manager.io/v1", kind, TRUST_NAMESPACE, TRUST_MANAGER)
+        require_helm_owner(meta, TRUST_MANAGER, TRUST_NAMESPACE)
+        current_condition(obj, "Ready")
+        profile[kind] = obj
+    require(profile.keys() == {"Issuer", "Certificate"}, "expected one trust-manager Issuer and Certificate")
+    certificate = profile["Certificate"]
+    ref = {"name": TRUST_MANAGER, "kind": "Issuer", "group": "cert-manager.io"}
+    status = certificate["status"]
+    revision = status.get("revision")
+    require(type(revision) is int and revision > 0, "missing current trust-manager Certificate revision")
+    uid = certificate["metadata"]["uid"]
+    candidates = [
+        req for req in requests if req["metadata"].get("namespace") == TRUST_NAMESPACE and
+        req["metadata"].get("annotations", {}).get("cert-manager.io/certificate-revision") == str(revision) and
+        any(owner.get("uid") == uid for owner in req["metadata"].get("ownerReferences", []))
+    ]
+    require(len(candidates) == 1, "missing or duplicate current trust-manager CertificateRequest")
+    request = candidates[0]
+    meta = live_object(request, "cert-manager.io/v1", "CertificateRequest", TRUST_NAMESPACE, request["metadata"]["name"])
+    require(meta["ownerReferences"] == [{"apiVersion": "cert-manager.io/v1", "kind": "Certificate",
+                                       "name": TRUST_MANAGER, "uid": uid, "controller": True, "blockOwnerDeletion": True}]
+            and meta["annotations"].get("cert-manager.io/certificate-name") == TRUST_MANAGER and
+            request["spec"].get("issuerRef") == ref and request["spec"].get("username") == CERT_MANAGER and
+            not request["spec"].get("isCA"), "trust-manager CertificateRequest owner, issuer or requester differs")
+    request_status = request["status"]
+    conditions = request_status.get("conditions", [])
+    by_type = {condition["type"]: condition for condition in conditions}
+    require(len(by_type) == len(conditions) and by_type.get("Approved", {}).get("status") == "True" and
+            by_type.get("Ready", {}).get("status") == "True" and by_type["Ready"].get("reason") == "Issued" and
+            not {"Denied", "InvalidRequest"}.intersection(by_type),
+            "trust-manager CertificateRequest is not approved and issued")
+    pem = base64.b64decode(request_status["certificate"], validate=True)
+    require(base64.b64decode(request_status["ca"], validate=True) == pem,
+            "trust-manager self-signed CertificateRequest CA differs from its leaf")
+    leaf = single_pem_certificate(pem, TRUST_MANAGER)
+    csr = x509.load_pem_x509_csr(base64.b64decode(request["spec"]["request"], validate=True))
+    require(csr.is_signature_valid and public_key(csr) == public_key(leaf), "invalid trust-manager CSR or key mismatch")
+    names = {"commonName": WEBHOOK_DNS, "dnsNames": [WEBHOOK_DNS]}
+    check_names(csr, names)
+    check_names(leaf, names)
+    leaf.verify_directly_issued_by(leaf)
+    now = datetime.now(timezone.utc)
+    constraints = extension(leaf, x509.BasicConstraints)
+    usage = extension(leaf, x509.KeyUsage)
+    eku = extension(leaf, x509.ExtendedKeyUsage, [])
+    require((not constraints or not constraints.ca) and usage and usage.digital_signature and not usage.key_cert_sign and
+            (not eku or set(eku) == {EKU.SERVER_AUTH}) and leaf.not_valid_before_utc <= now < leaf.not_valid_after_utc and
+            leaf.not_valid_before_utc == datetime.fromisoformat(status["notBefore"].replace("Z", "+00:00")) and
+            leaf.not_valid_after_utc == datetime.fromisoformat(status["notAfter"].replace("Z", "+00:00")),
+            "trust-manager leaf usages, validity or Certificate status differ")
+    return leaf
+
+
+def verify_trust_manager_webhook(kube, read, objects, requests, public, leaves):
+    leaf = trust_manager_certificate(objects, requests)
+    key = public_key(leaf)
+    require(all(key != public_key(cert) for cert in leaves.values()) and
+            all(key != public_key(x509.load_pem_x509_certificate(pem.encode())) for pem in public["data"].values()),
+            "trust-manager webhook key is shared with OpenBao PKI")
+    service = read("service", TRUST_MANAGER, "-n", TRUST_NAMESPACE)
+    meta = live_object(service, "v1", "Service", TRUST_NAMESPACE, TRUST_MANAGER)
+    require_helm_owner(meta, TRUST_MANAGER, TRUST_NAMESPACE)
+    spec = service["spec"]
+    require(spec.get("type") == "ClusterIP" and spec.get("clusterIP") not in (None, "", "None") and
+            not spec.get("externalIPs") and not spec.get("externalName") and spec.get("selector") == {"app": TRUST_MANAGER} and
+            spec.get("ports") == [{"name": "webhook", "port": 443, "targetPort": 6443, "protocol": "TCP"}],
+            "unexpected trust-manager webhook Service")
+    config = read("validatingwebhookconfigurations.admissionregistration.k8s.io", TRUST_MANAGER)
+    meta = live_object(config, "admissionregistration.k8s.io/v1", "ValidatingWebhookConfiguration", None, TRUST_MANAGER)
+    require_helm_owner(meta, TRUST_MANAGER, TRUST_NAMESPACE)
+    require(meta["annotations"].get("cert-manager.io/inject-ca-from-secret") == f"{TRUST_NAMESPACE}/trust-manager-tls" and
+            "cert-manager.io/inject-ca-from" not in meta["annotations"] and
+            "cert-manager.io/inject-apiserver-ca" not in meta["annotations"] and
+            len(config.get("webhooks", [])) == 1, "unexpected trust-manager webhook CA source or inventory")
+    hook = config["webhooks"][0]
+    client = hook["clientConfig"]
+    target = client.get("service", {})
+    rule = {"apiGroups": ["trust.cert-manager.io"], "apiVersions": ["v1alpha1"], "resources": ["bundles"],
+            "operations": ["CREATE", "UPDATE"]}
+    actual_rules = [{name: value for name, value in entry.items() if (name, value) != ("scope", "*")}
+                    for entry in hook.get("rules", [])]
+    require(hook.get("name") == "trust.cert-manager.io" and hook.get("failurePolicy") == "Fail" and
+            hook.get("sideEffects") == "None" and hook.get("admissionReviewVersions") == ["v1"] and actual_rules == [rule] and
+            not any(hook.get(field) for field in ("namespaceSelector", "objectSelector", "matchConditions")) and
+            client.keys() == {"service", "caBundle"} and {"port": 443, **target} ==
+            {"namespace": TRUST_NAMESPACE, "name": TRUST_MANAGER, "path": WEBHOOK_PATH, "port": 443},
+            "unexpected trust-manager validating webhook policy or service reference")
+    pem = leaf.public_bytes(Encoding.PEM)
+    require(base64.b64decode(client["caBundle"], validate=True) == pem,
+            "trust-manager webhook caBundle differs from its current self-signed certificate")
+
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    context.hostname_checks_common_name = False
+    context.load_verify_locations(cadata=pem.decode("ascii"))
+    with KIND["port_forward"](kube, TRUST_NAMESPACE, f"svc/{TRUST_MANAGER}", 443) as port, \
+            socket.create_connection(("127.0.0.1", port), timeout=10) as tcp, \
+            context.wrap_socket(tcp, server_hostname=WEBHOOK_DNS) as conn:
+        require(conn.getpeercert(binary_form=True) == leaf.public_bytes(Encoding.DER),
+                "trust-manager webhook did not serve its current self-signed certificate")
+    print("PASS trust-manager Ready Issuer and Certificate, validating webhook CA and live Service TLS")
 
 
 def probe(kube, leaves, root, ns, name, remote, path, status):
@@ -320,13 +610,14 @@ def main():
 
     objects = read("certificates.cert-manager.io,issuers.cert-manager.io", "-A")["items"]
     requests = read("certificaterequests.cert-manager.io", "-A")["items"]
-    public = read("configmap", "openbao-pki", "-n", "prt-openbao")
+    public = verify_trust_distribution(read)
     if args.managed_https_route:
         managed = KIND["expected_managed_https_certificates"](read, args.managed_https_route)
         leaves, root = verify(objects, requests, public, managed)
         print(f"PASS {len(managed)} managed HTTPS Issuer and Certificate bindings")
     else:
         leaves, root = verify(objects, requests, public)
+    verify_trust_manager_webhook(kube, read, objects, requests, public, leaves)
     probe(kube, leaves, root, "prt-openbao", "openbao", 8200, "/v1/sys/health", 200)
     for path, status in (("/readyz", 200), ("/v2/_catalog", 401), ("/v2/", 401)):
         probe(kube, leaves, root, "prt-zot", "zot", 5000, path, status)

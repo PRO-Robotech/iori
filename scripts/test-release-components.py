@@ -200,23 +200,23 @@ class HelmAssetInventoryTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "expected the 44 Kind Helm installs in one shell block"):
             digest(extra)
 
-    def test_v60_installation_plan_pins_ten_distinct_namespaces_and_release_inputs(self):
+    def test_v60_installation_plan_pins_eleven_distinct_namespaces_and_release_inputs(self):
         instructions = (SCRIPTS.parent / HELM_INVENTORY["KIND_RUNBOOK"]).read_text(encoding="utf-8")
         components = {name: {"digest": "sha256:" + "f" * 64} for name in HELM_INVENTORY["KIND_IMAGES"].values()}
         book = HELM_INVENTORY["kind_runbook"](instructions, REVISION, components, 60)
         digest = HELM_INVENTORY["kind_install_plan_sha256"]
-        self.assertEqual(digest(book, 10), HELM_INVENTORY["V60_KIND_INSTALL_PLAN_SHA256"])
+        self.assertEqual(digest(book, 11), HELM_INVENTORY["V60_KIND_INSTALL_PLAN_SHA256"])
         commands = [line for line in book.splitlines() if line.startswith("helm install ")]
         installs = json.loads((SCRIPTS.parent / "deploy/platform/installations.json").read_bytes())
-        self.assertEqual(len(installs), 10)
-        self.assertEqual(len({item["namespace"] for item in installs}), 10)
+        self.assertEqual(len(installs), 11)
+        self.assertEqual(len({item["namespace"] for item in installs}), 11)
         for item, command in zip(installs, commands, strict=True):
             archive = f'deploy/platform/helm/{item["chart"]}-0.2.0.tgz'
             self.assertIn(archive, HELM_INVENTORY["V60_PLATFORM_CHARTS"])
             self.assertTrue(command.startswith(
                 f'helm install --create-namespace --wait --timeout {item["timeout"]} {item["release"]} '
                 f'../../{archive.removeprefix("deploy/")} -n {item["namespace"]}'))
-        self.assertEqual(len(HELM_INVENTORY["V60_PLATFORM_CHARTS"]), 10)
+        self.assertEqual(len(HELM_INVENTORY["V60_PLATFORM_CHARTS"]), 11)
         for replacement in (commands[1], commands[0] + " --set debug=true", "", commands[0] + "\n" + commands[0]):
             with self.subTest(replacement=replacement), self.assertRaises(ValueError):
                 HELM_INVENTORY["kind_runbook"](instructions.replace(commands[0], replacement, 1),
@@ -2071,7 +2071,7 @@ class ReleaseComponentsTest(unittest.TestCase):
             self.assertEqual(hashlib.sha256((self.bundle / name).read_bytes()).hexdigest(), digest)
         path = self.bundle / HELM_INVENTORY["KIND_RUNBOOK"]
         book = path.read_text(encoding="utf-8")
-        self.assertEqual(book.count("helm install --create-namespace --wait "), 10)
+        self.assertEqual(book.count("helm install --create-namespace --wait "), 11)
         self.assertIn("kindApplication.sourceRevision=" + REVISION, book)
         self.assertNotIn("--post-renderer", book)
         for variable, image in HELM_INVENTORY["KIND_IMAGES"].items():

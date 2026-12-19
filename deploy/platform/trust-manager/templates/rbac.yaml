@@ -1,0 +1,70 @@
+{{- if or (ne .Release.Name "trust-manager") (ne .Release.Namespace "prt-trust-manager") }}
+  {{- fail "iori-trust-manager requires the trust-manager release in prt-trust-manager" }}
+{{- end }}
+{{- $vendor := (index .Subcharts "trust-manager").Values }}
+{{- if or (ne $vendor.namespace "prt-trust-manager") (ne $vendor.nameOverride "trust-manager")
+          (ne $vendor.app.trust.namespace "prt-trust-manager")
+          (ne $vendor.serviceAccount.name "trust-manager") (not $vendor.serviceAccount.create) }}
+  {{- fail "trust-manager requires its fixed deployment, service account and trust namespace" }}
+{{- end }}
+{{- if or $vendor.global.rbac.create $vendor.global.rbac.aggregateClusterRoles $vendor.secretTargets.enabled
+          $vendor.secretTargets.authorizedSecretsAll $vendor.secretTargets.authorizedSecrets $vendor.defaultPackage.enabled
+          $vendor.app.leaderElection.enabled $vendor.app.webhook.tls.helmCert.enabled
+          $vendor.app.webhook.tls.approverPolicy.enabled (not $vendor.filterNonCACerts.enabled)
+          (not $vendor.filterExpiredCertificates.enabled) }}
+  {{- fail "trust-manager requires restricted RBAC, source-only Secret access, filtered CAs and a cert-manager webhook" }}
+{{- end }}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: trust-manager
+rules:
+  - apiGroups: [""]
+    resources: [configmaps, namespaces]
+    verbs: [get, list, watch]
+  - apiGroups: [trust.cert-manager.io]
+    resources: [bundles]
+    verbs: [get, list, watch]
+  - apiGroups: [trust.cert-manager.io]
+    resources: [bundles/status]
+    verbs: [patch]
+  - apiGroups: ["", events.k8s.io]
+    resources: [events]
+    verbs: [create, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: trust-manager
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: trust-manager
+subjects:
+  - kind: ServiceAccount
+    name: trust-manager
+    namespace: prt-trust-manager
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: trust-manager
+  namespace: prt-trust-manager
+rules:
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: trust-manager
+  namespace: prt-trust-manager
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: trust-manager
+subjects:
+  - kind: ServiceAccount
+    name: trust-manager
+    namespace: prt-trust-manager

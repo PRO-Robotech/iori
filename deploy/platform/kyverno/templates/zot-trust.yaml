@@ -1,26 +1,6 @@
-{{- define "provider-materials.zotPublicCA" -}}
-{{- $trust := lookup "v1" "ConfigMap" "prt-zot" "bao-certificates-trust" | default dict -}}
-{{- $metadata := $trust.metadata | default dict -}}
-{{- $labels := $metadata.labels | default dict -}}
-{{- $annotations := $metadata.annotations | default dict -}}
-{{- if not (and $trust.immutable (eq $metadata.name "bao-certificates-trust") (eq $metadata.namespace "prt-zot")
-                (not $metadata.deletionTimestamp) (empty $metadata.ownerReferences)
-                (eq (get $labels "app.kubernetes.io/managed-by") "Helm")
-                (eq (get $annotations "meta.helm.sh/release-name") "zot")
-                (eq (get $annotations "meta.helm.sh/release-namespace") "prt-zot") (empty $trust.binaryData)) -}}
-  {{- fail "Zot workload identity requires immutable ConfigMap prt-zot/bao-certificates-trust from Helm release zot." -}}
-{{- end -}}
-{{- $certificate := get ($trust.data | default dict) "zot-server.ca.crt" | trim -}}
-{{- if not (regexMatch `^(-----BEGIN CERTIFICATE-----\r?\n([A-Za-z0-9+/=]+\r?\n)+-----END CERTIFICATE-----[ \t\r\n]*)+$` $certificate) -}}
-  {{- fail "ConfigMap prt-zot/bao-certificates-trust requires a public PEM CA in zot-server.ca.crt." -}}
-{{- end -}}
-{{- printf "%s\n" $certificate -}}
-{{- end -}}
-
 {{- if ne .Release.Namespace "prt-kyverno" -}}
 {{- fail "Install the Kyverno materials in prt-kyverno." -}}
 {{- end -}}
-{{- $certificate := include "provider-materials.zotPublicCA" . -}}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -28,5 +8,4 @@ metadata:
   namespace: {{ .Release.Namespace }}
 immutable: true
 data:
-  ca.crt: {{ $certificate | quote }}
   docker-config.json: {{ dict "credHelpers" (dict "zot.prt-zot.svc.cluster.local:5000" "iori-zot") | toJson | quote }}

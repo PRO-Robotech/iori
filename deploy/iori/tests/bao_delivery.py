@@ -37,6 +37,7 @@ class BaoDelivery(fixture.ProxyRenderTests):
         (cls.chart / "Chart.yaml").write_text("apiVersion: v2\nname: delivery\nversion: 0.1.0\n")
         for helper in (fixture.CHART / "templates").glob("_*.tpl"):
             copy2(helper, templates / helper.name)
+        copy2(fixture.CHART / "templates/wal/_genesis.tpl", templates / "_genesis.tpl")
         (templates / "delivery.yaml").write_text('''
 {{- $profile := include "iori.workloadDeliveryProfile" (dict "root" . "guard" (dict "config" .Values.fixtureGuard)) | fromJson -}}
 {{- $material := include "iori.privateAdapterMaterial" $profile | fromJson -}}
@@ -139,12 +140,10 @@ spec:
         self.assert_tls_aliases(files, "tls-iori-proxy-to-kaname-client", "proxy-to-kaname")
         self.assert_tls_aliases(files, "tls-iori-proxy-internal-client", "guard")
         self.assertEqual(files["proof.seed"], ("secret", "tls-iori-proxy-delivery-signer", "tls.key"))
-        self.assertEqual([source["configMap"] for source in sources if "configMap" in source], [{
-            "name": "bao-certificates-trust", "items": [
-                {"key": "backend-servers.ca.crt", "path": "guard-ca.crt"},
-                {"key": "kaname-server.ca.crt", "path": "kaname-ca.crt"},
-            ],
-        }])
+        self.assertEqual([source["configMap"] for source in sources if "configMap" in source], [
+            {"name": "trust-backend-servers", "items": [{"key": "ca.crt", "path": "guard-ca.crt"}]},
+            {"name": "trust-kaname-server", "items": [{"key": "ca.crt", "path": "kaname-ca.crt"}]},
+        ])
         config = json.loads(config_map["data"]["config.json"])
         self.assertEqual(config["listen"], {"certificateFile": f"{MOUNT}/tls.crt", "keyFile": f"{MOUNT}/tls.key"})
         self.assertEqual(config["kaname"]["tls"], {

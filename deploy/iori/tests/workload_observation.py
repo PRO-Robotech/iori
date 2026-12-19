@@ -50,7 +50,7 @@ class WorkloadObservationRenderTests(fixture.ProxyRenderTests):
             ("sampler", "iori-workload-observer", 17443, "workload-sample", [CONTROLLER_URI]),
             ("readback", "iori-workload-readback", 18443, "workload-status", [API_URI, CONTROLLER_URI]),
         ):
-            self.assertEqual(files[role + "-client-ca.crt"], ("configMap", "bao-certificates-trust", "proxy-client.ca.crt"))
+            self.assertEqual(files[role + "-client-ca.crt"], ("configMap", "trust-proxy-client", "ca.crt"))
             self.assertNotIn(role + ".key", material)
             listener = installed[role]
             self.assertEqual(listener["callerUris"], peers)

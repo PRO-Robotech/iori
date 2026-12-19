@@ -67,7 +67,7 @@ class BaoMaterialTests(api_postgres.APIPostgresRenderTests):
         self.assert_tls_aliases(files, "tls-iori-api-to-proxy-client", "api-to-fence", "api-to-proof",
                                 "api-to-registry", "api-to-route", "api-to-wal", "workload-readback-client")
         self.assert_tls_aliases(files, "tls-iori-api-to-kaname-client", "api-to-kaname")
-        self.assertEqual(files["maintenance-client-ca.crt"], ("configMap", "bao-certificates-trust", "operator-client.ca.crt"))
+        self.assertEqual(files["maintenance-client-ca.crt"], ("configMap", "trust-operator-client", "ca.crt"))
         self.assertEqual(files["postgres-client.key"], ("secret", "tls-iori-api-to-postgres-client", "tls.key"))
         self.assertEqual({name for kind, name, _ in files.values() if kind == "secret"}, {
             "tls-iori-api-server", "tls-iori-api-to-proxy-client", "tls-iori-api-to-kaname-client",

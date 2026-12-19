@@ -2,9 +2,13 @@
 # Copyright (c) PRO-Robotech
 # SPDX-License-Identifier: Apache-2.0
 
-"""Test the Kind listener acceptance without Kubernetes or network access."""
+"""Test Kind PKI and listener acceptance without Kubernetes or network access."""
 
+import base64
 from contextlib import contextmanager, nullcontext, redirect_stdout
+from copy import deepcopy
+from datetime import datetime, timedelta, timezone
+from hashlib import sha256
 import importlib.util
 import io
 import json
@@ -12,6 +16,12 @@ from pathlib import Path
 import ssl
 import unittest
 from unittest import mock
+
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.serialization import Encoding
+from cryptography.x509.oid import NameOID
 
 SPEC = importlib.util.spec_from_file_location("verify_kind_pki", Path(__file__).with_name("verify-kind-pki.py"))
 PKI = importlib.util.module_from_spec(SPEC)
@@ -269,13 +279,264 @@ class NativeAdmissionBundleTest(unittest.TestCase):
         self.assertIn("all six Iori admission routes", log.getvalue())
 
 
+def helm_resource(kind, api_version, name, namespace, release, release_namespace):
+    return {"kind": kind, "apiVersion": api_version, "metadata": {
+        "name": name, "uid": f"{name}-uid", "resourceVersion": "1", "generation": 1,
+        **({"namespace": namespace} if namespace else {}),
+        "annotations": {"meta.helm.sh/release-name": release, "meta.helm.sh/release-namespace": release_namespace},
+        "labels": {"app.kubernetes.io/managed-by": "Helm"},
+    }}
+
+
+def certificate(key, name, *, ca=True, issuer=None, issuer_key=None, lifetime=24):
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, name)])
+    builder = (x509.CertificateBuilder()
+               .subject_name(subject).issuer_name(issuer.subject if issuer else subject)
+               .public_key(key.public_key()).serial_number(x509.random_serial_number())
+               .not_valid_before(now - timedelta(minutes=2)).not_valid_after(now + timedelta(hours=lifetime))
+               .add_extension(x509.BasicConstraints(ca=ca, path_length=None), critical=True)
+               .add_extension(x509.SubjectKeyIdentifier.from_public_key(key.public_key()), critical=False)
+               .add_extension(x509.KeyUsage(digital_signature=not ca, content_commitment=False,
+                                            key_encipherment=not ca, data_encipherment=False, key_agreement=False,
+                                            key_cert_sign=ca, crl_sign=ca, encipher_only=False, decipher_only=False),
+                              critical=True))
+    if not ca:
+        builder = builder.add_extension(x509.SubjectAlternativeName([x509.DNSName(name)]), critical=False)
+    return builder.sign(issuer_key or key, hashes.SHA256())
+
+
+class TrustDistributionTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        plan = PKI.openbao_bundle_plan()
+        public = helm_resource("ConfigMap", "v1", PKI.TRUST_SOURCE, PKI.TRUST_NAMESPACE, PKI.TRUST_MANAGER, PKI.TRUST_NAMESPACE)
+        root_key = ec.generate_private_key(ec.SECP256R1())
+        root = certificate(root_key, "Iori Kind Root CA", lifetime=72)
+        data = {"root.crt": root.public_bytes(Encoding.PEM).decode()}
+        for source in sorted({source for source, _, _ in plan.values() if source.endswith(".ca.crt")}):
+            key = ec.generate_private_key(ec.SECP256R1())
+            authority = source.removesuffix(".ca.crt")
+            name = f"Iori Kind {authority} CA"
+            data[source] = certificate(key, name, issuer=root, issuer_key=root_key, lifetime=48).public_bytes(Encoding.PEM).decode()
+            if authority.endswith("-postgres"):
+                data[f"{authority}.anchor.crt"] = certificate(key, name).public_bytes(Encoding.PEM).decode()
+        public.update(immutable=True, data=data)
+        public["metadata"]["annotations"].update({
+            "iori.pro-robotech.io/openbao-pki-uid": public["metadata"]["uid"],
+            "iori.pro-robotech.io/openbao-pki-sha256": PKI.go_json_digest(data),
+        })
+        cls.documents = {("configmap", PKI.TRUST_SOURCE, "-n", PKI.TRUST_NAMESPACE): public,
+                         ("bundles.trust.cert-manager.io",): {"items": []},
+                         ("configmaps", "-A"): {"items": [public]}}
+        for name, (source, key, destinations) in sorted(plan.items()):
+            bundle = helm_resource("Bundle", PKI.BUNDLE_API, name, None, "openbao", "prt-openbao")
+            bundle.update(spec={"sources": [{"configMap": {"name": PKI.TRUST_SOURCE, "key": source}}],
+                                "target": {"configMap": {"key": key}, "namespaceSelector": {"matchExpressions": [
+                                    {"key": "kubernetes.io/metadata.name", "operator": "In", "values": sorted(destinations)},
+                                ]}}},
+                          status={"conditions": [{"type": "Synced", "status": "True", "reason": "Synced", "observedGeneration": 1}]})
+            cls.documents["bundles.trust.cert-manager.io",]["items"].append(bundle)
+            for namespace in sorted(destinations):
+                cls.documents["configmaps", "-A"]["items"].append({
+                    "apiVersion": "v1", "kind": "ConfigMap", "data": {key: data[source]},
+                    "metadata": {"name": name, "namespace": namespace, "uid": f"{name}-{namespace}-uid", "resourceVersion": "2",
+                                 "ownerReferences": [{"apiVersion": PKI.BUNDLE_API, "kind": "Bundle", "name": name,
+                                                      "uid": bundle["metadata"]["uid"], "controller": True,
+                                                      "blockOwnerDeletion": True}],
+                                 "labels": {PKI.BUNDLE_LABEL: name},
+                                 "annotations": {PKI.BUNDLE_HASH: sha256(data[source].encode()).hexdigest()}},
+                })
+
+    def test_bundle_plan_matches_the_packaged_inventory(self):
+        import yaml
+
+        path = Path(__file__).resolve().parents[1] / "deploy/kind-mvp/prerequisites/helm/bao-certificates/files/inventory.yaml"
+        inventory = yaml.safe_load(path.read_text())
+        expected = {"bao-certificates-trust": ("kaname-postgres.ca.crt", "kaname-postgres.ca.crt", {"prt-kaname"})}
+        for namespace, profile in inventory.items():
+            authorities = {"openbao-server", *profile.get("peerTrust", ()),
+                           *(cert["authority"] for cert in profile["certificates"].values())}
+            if namespace == "prt-iori":
+                authorities.add("operator-client")
+            if namespace in {"prt-iori", "prt-kyverno"}:
+                authorities.add("zot-server")
+            keys = {"trust-openbao-root": "root.crt"}
+            for authority in authorities:
+                keys["trust-" + authority] = authority + ".ca.crt"
+                if authority.endswith("-postgres"):
+                    keys["trust-" + authority + "-anchor"] = authority + ".anchor.crt"
+            for name, source in keys.items():
+                _, _, consumers = expected.setdefault(name, (source, "ca.crt", {"prt-openbao"}))
+                consumers.add(namespace)
+        self.assertEqual(PKI.openbao_bundle_plan(), expected)
+
+    def test_matches_go_json_encoding(self):
+        expected = b'{"a":"' + "é".encode() + br'\u2028\u2029","z":"\u003c\u0026\u003e\n"}'
+        self.assertEqual(PKI.go_json_digest({"z": "<&>\n", "a": "é\u2028\u2029"}), sha256(expected).hexdigest())
+
+    def test_verifies_all_bundles_and_targets_without_secret_reads(self):
+        read = mock.Mock(side_effect=lambda *args: self.documents[args])
+        with redirect_stdout(io.StringIO()) as log:
+            result = PKI.verify_trust_distribution(read)
+        read.assert_has_calls([mock.call("configmap", PKI.TRUST_SOURCE, "-n", PKI.TRUST_NAMESPACE),
+                               mock.call("bundles.trust.cert-manager.io"), mock.call("configmaps", "-A")])
+        self.assertEqual(read.call_count, 3)
+        self.assertIs(result, self.documents["configmap", PKI.TRUST_SOURCE, "-n", PKI.TRUST_NAMESPACE])
+        self.assertIn("34 Bundles", log.getvalue())
+
+    def test_rejects_stale_or_broadened_config(self):
+        for case in ("source UID", "source digest", "extra source", "legacy source", "stale Synced",
+                     "different selector", "extra Bundle", "other owner", "other bytes", "extra key",
+                     "other namespace", "missing ConfigMap", "unrecognized target"):
+            with self.subTest(case=case), self.assertRaises(FAILURE):
+                documents = deepcopy(self.documents)
+                public, bundles, targets = documents.values()
+                bundle, target = bundles["items"][0], targets["items"][1]
+                if case == "source UID":
+                    public["metadata"]["annotations"]["iori.pro-robotech.io/openbao-pki-uid"] = "old"
+                elif case == "source digest":
+                    public["metadata"]["annotations"]["iori.pro-robotech.io/openbao-pki-sha256"] = "0" * 64
+                elif case == "extra source":
+                    public["data"]["extra.ca.crt"] = public["data"]["root.crt"]
+                elif case == "legacy source":
+                    targets["items"].append({"metadata": {"name": "openbao-pki", "namespace": "prt-openbao"}})
+                elif case == "stale Synced":
+                    bundle["metadata"]["generation"] += 1
+                elif case == "different selector":
+                    bundle["spec"]["target"]["namespaceSelector"]["matchExpressions"][0]["values"].append("default")
+                elif case == "extra Bundle":
+                    bundles["items"].append({"metadata": {"name": "foreign"}})
+                elif case == "other owner":
+                    target["metadata"]["ownerReferences"][0]["uid"] = "different"
+                elif case == "other bytes":
+                    pem = public["data"]["root.crt"]
+                    target["data"] = dict.fromkeys(target["data"], pem)
+                    target["metadata"]["annotations"][PKI.BUNDLE_HASH] = sha256(pem.encode()).hexdigest()
+                elif case == "extra key":
+                    target["data"]["surplus"] = "any"
+                elif case == "other namespace":
+                    target["metadata"]["namespace"] = "default"
+                elif case == "missing ConfigMap":
+                    targets["items"].pop(1)
+                else:
+                    target["metadata"]["name"] = "foreign-label-target"
+                PKI.verify_trust_distribution(lambda *args: documents[args])
+
+
+class TrustManagerWebhookTest(unittest.TestCase):
+    def setUp(self):
+        name, namespace = PKI.TRUST_MANAGER, PKI.TRUST_NAMESPACE
+        key = ec.generate_private_key(ec.SECP256R1())
+        self.leaf = certificate(key, PKI.WEBHOOK_DNS, ca=False)
+        csr = (x509.CertificateSigningRequestBuilder().subject_name(self.leaf.subject)
+               .add_extension(x509.SubjectAlternativeName([x509.DNSName(PKI.WEBHOOK_DNS)]), critical=False)
+               .sign(key, hashes.SHA256()))
+        ref = {"name": name, "kind": "Issuer", "group": "cert-manager.io"}
+        status = {"conditions": [{"type": "Ready", "status": "True", "observedGeneration": 1}]}
+        self.issuer = helm_resource("Issuer", "cert-manager.io/v1", name, namespace, name, namespace)
+        self.issuer.update(spec={"selfSigned": {}}, status=deepcopy(status))
+        self.certificate = helm_resource("Certificate", "cert-manager.io/v1", name, namespace, name, namespace)
+        self.certificate.update(spec={"commonName": PKI.WEBHOOK_DNS, "dnsNames": [PKI.WEBHOOK_DNS],
+                                      "secretName": "trust-manager-tls", "issuerRef": ref},
+                                status={**status, "revision": 2, "notBefore": self.leaf.not_valid_before_utc.isoformat(),
+                                        "notAfter": self.leaf.not_valid_after_utc.isoformat()})
+        pem = base64.b64encode(self.leaf.public_bytes(Encoding.PEM)).decode()
+        self.request = {
+            "apiVersion": "cert-manager.io/v1", "kind": "CertificateRequest",
+            "metadata": {"name": "trust-manager-2", "namespace": namespace, "uid": "request-uid", "resourceVersion": "2",
+                         "annotations": {"cert-manager.io/certificate-name": name, "cert-manager.io/certificate-revision": "2"},
+                         "ownerReferences": [{"apiVersion": "cert-manager.io/v1", "kind": "Certificate", "name": name,
+                                              "uid": self.certificate["metadata"]["uid"], "controller": True,
+                                              "blockOwnerDeletion": True}]},
+            "spec": {"issuerRef": dict(ref), "username": PKI.CERT_MANAGER,
+                     "request": base64.b64encode(csr.public_bytes(Encoding.PEM)).decode()},
+            "status": {"certificate": pem, "ca": pem, "conditions": [
+                {"type": "Ready", "status": "True", "reason": "Issued"}, {"type": "Approved", "status": "True"},
+            ]},
+        }
+        self.service = helm_resource("Service", "v1", name, namespace, name, namespace)
+        self.service["spec"] = {"type": "ClusterIP", "clusterIP": "10.96.0.53", "selector": {"app": name},
+                                "ports": [{"name": "webhook", "port": 443, "targetPort": 6443, "protocol": "TCP"}]}
+        self.config = helm_resource("ValidatingWebhookConfiguration", "admissionregistration.k8s.io/v1",
+                                    name, None, name, namespace)
+        self.config["metadata"]["annotations"]["cert-manager.io/inject-ca-from-secret"] = f"{namespace}/trust-manager-tls"
+        self.hook = {"name": "trust.cert-manager.io", "failurePolicy": "Fail", "sideEffects": "None",
+                     "admissionReviewVersions": ["v1"], "rules": [{"apiGroups": ["trust.cert-manager.io"],
+                                                                 "apiVersions": ["v1alpha1"], "resources": ["bundles"],
+                                                                 "operations": ["CREATE", "UPDATE"], "scope": "*"}],
+                     "clientConfig": {"caBundle": pem, "service": {"name": name, "namespace": namespace,
+                                                                  "path": PKI.WEBHOOK_PATH, "port": 443}}}
+        self.config["webhooks"] = [self.hook]
+        self.read = mock.Mock(side_effect=lambda resource, *_: self.service if resource == "service" else self.config)
+        self.forward = mock.Mock(return_value=nullcontext(58200))
+        self.enterContext(mock.patch.dict(PKI.KIND, port_forward=self.forward))
+        self.connect = self.enterContext(mock.patch.object(PKI.socket, "create_connection", return_value=nullcontext("tcp")))
+        self.context = self.enterContext(mock.patch.object(PKI.ssl, "SSLContext")).return_value
+        self.conn = mock.Mock(getpeercert=mock.Mock(return_value=self.leaf.public_bytes(Encoding.DER)))
+        self.context.wrap_socket.return_value = nullcontext(self.conn)
+        self.log = self.enterContext(redirect_stdout(io.StringIO()))
+
+    def verify(self, *, requests=None, leaves=None):
+        PKI.verify_trust_manager_webhook(KUBE, self.read, [self.issuer, self.certificate],
+                                         [self.request] if requests is None else requests, {"data": {}}, leaves or {})
+
+    def test_verifies_ready_certificates_ca_bundle_and_serving_tls(self):
+        self.verify()
+        self.read.assert_has_calls([mock.call("service", PKI.TRUST_MANAGER, "-n", PKI.TRUST_NAMESPACE),
+                                    mock.call("validatingwebhookconfigurations.admissionregistration.k8s.io", PKI.TRUST_MANAGER)])
+        self.assertEqual(self.read.call_count, 2)
+        self.forward.assert_called_once_with(KUBE, PKI.TRUST_NAMESPACE, "svc/trust-manager", 443)
+        self.connect.assert_called_once_with(("127.0.0.1", 58200), timeout=10)
+        self.context.wrap_socket.assert_called_once_with("tcp", server_hostname=PKI.WEBHOOK_DNS)
+        self.context.load_verify_locations.assert_called_once_with(cadata=self.leaf.public_bytes(Encoding.PEM).decode())
+        self.assertIn("live Service TLS", self.log.getvalue())
+
+    def test_rejects_duplicate_current_request(self):
+        with self.assertRaisesRegex(FAILURE, "duplicate current trust-manager CertificateRequest"):
+            self.verify(requests=[self.request, deepcopy(self.request)])
+        self.read.assert_not_called()
+
+    def test_rejects_wrong_issuer_binding_or_stale_certificate(self):
+        self.request["spec"]["issuerRef"]["name"] = "foreign"
+        with self.assertRaisesRegex(FAILURE, "CertificateRequest owner, issuer or requester differs"):
+            self.verify()
+        self.request["spec"]["issuerRef"]["name"] = PKI.TRUST_MANAGER
+        self.certificate["metadata"]["generation"] += 1
+        with self.assertRaisesRegex(FAILURE, "no current Ready condition"):
+            self.verify()
+        self.read.assert_not_called()
+
+    def test_rejects_shared_openbao_key(self):
+        with self.assertRaisesRegex(FAILURE, "key is shared with OpenBao PKI"):
+            self.verify(leaves={("prt-openbao", "server"): self.leaf})
+        self.read.assert_not_called()
+
+    def test_rejects_other_service_or_webhook_ca(self):
+        self.service["spec"]["selector"]["app"] = "foreign"
+        with self.assertRaisesRegex(FAILURE, "unexpected trust-manager webhook Service"):
+            self.verify()
+        self.service["spec"]["selector"]["app"] = PKI.TRUST_MANAGER
+        self.hook["clientConfig"]["caBundle"] = base64.b64encode(b"foreign certificate").decode()
+        with self.assertRaisesRegex(FAILURE, "caBundle differs"):
+            self.verify()
+        self.forward.assert_not_called()
+
+    def test_rejects_unexpected_live_leaf(self):
+        self.conn.getpeercert.return_value = b"foreign certificate"
+        with self.assertRaisesRegex(FAILURE, "did not serve its current self-signed certificate"):
+            self.verify()
+
+
 class MainTest(unittest.TestCase):
     def test_default_run_keeps_public_certificate_and_service_checks(self):
         leaves, root = object(), object()
         with (
             mock.patch.object(PKI.sys, "argv", ["verify-kind-pki.py", "--context", "kind-example"]),
-            mock.patch.object(PKI, "output", side_effect=[b"kind-example\n", b'{"items": []}', b'{"items": []}', b'{}',
+            mock.patch.object(PKI, "output", side_effect=[b"kind-example\n", b'{"items": []}', b'{"items": []}',
                                                          json.dumps({"items": [pod("api-a")]}).encode()]) as output,
+            mock.patch.object(PKI, "verify_trust_distribution", return_value={}) as distribution,
+            mock.patch.object(PKI, "verify_trust_manager_webhook") as webhook,
             mock.patch.object(PKI, "verify", return_value=(leaves, root)) as verify,
             mock.patch.object(PKI, "probe") as services,
             mock.patch.object(PKI, "verify_iori_listeners") as listeners,
@@ -286,6 +547,8 @@ class MainTest(unittest.TestCase):
             PKI.main()
 
         verify.assert_called_once_with([], [], {})
+        distribution.assert_called_once_with(mock.ANY)
+        webhook.assert_called_once_with(KUBE, mock.ANY, [], [], {}, leaves)
         self.assertEqual(services.call_args_list, [
             mock.call(KUBE, leaves, root, "prt-openbao", "openbao", 8200, "/v1/sys/health", 200),
             mock.call(KUBE, leaves, root, "prt-zot", "zot", 5000, "/readyz", 200),
@@ -299,7 +562,6 @@ class MainTest(unittest.TestCase):
             mock.call("kubectl", "config", "current-context"),
             mock.call(*KUBE, "get", "certificates.cert-manager.io,issuers.cert-manager.io", "-A", "-o", "json", timeout=40),
             mock.call(*KUBE, "get", "certificaterequests.cert-manager.io", "-A", "-o", "json", timeout=40),
-            mock.call(*KUBE, "get", "configmap", "openbao-pki", "-n", "prt-openbao", "-o", "json", timeout=40),
             mock.call(*KUBE, "get", "pods", "-n", NAMESPACE, "-o", "json", timeout=40),
         ])
 
@@ -310,7 +572,9 @@ class MainTest(unittest.TestCase):
         argv = ["verify-kind-pki.py", "--context", "kind-example", "--managed-https-route", target]
         with (
             mock.patch.object(PKI.sys, "argv", argv),
-            mock.patch.object(PKI, "output", side_effect=[b"kind-example\n", b'{"items": []}', b'{"items": []}', b'{}']),
+            mock.patch.object(PKI, "output", side_effect=[b"kind-example\n", b'{"items": []}', b'{"items": []}']),
+            mock.patch.object(PKI, "verify_trust_distribution", return_value={}),
+            mock.patch.object(PKI, "verify_trust_manager_webhook"),
             mock.patch.dict(PKI.KIND, {"expected_managed_https_certificates": mock.Mock(return_value=managed)}),
             mock.patch.object(PKI, "verify", return_value=(leaves, root)) as verify,
             mock.patch.object(PKI, "probe"),

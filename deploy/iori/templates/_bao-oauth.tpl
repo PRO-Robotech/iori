@@ -89,7 +89,8 @@ listener "unix" {
 {{- $profiles := .profiles -}}
 {{- $namespace := $root.Release.Namespace -}}
 {{- $account := "kacho-iori-gateway" -}}
-{{- $configData := dict "agent.hcl" (include "iori.apiBaoOAuthAgentHCL" .) "ca.crt" (include "iori.openBaoAgentCA" $root) -}}
+{{- $_ := include "iori.openBaoAgentCA" $root -}}
+{{- $configData := dict "agent.hcl" (include "iori.apiBaoOAuthAgentHCL" .) -}}
 {{- $agentConfig := printf "%s-agent-%s" $account (toJson $configData | sha256sum | trunc 12) -}}
 {{- $names := list -}}
 {{- $enrollmentEgress := (get .init $profiles.primary.name).egress -}}
@@ -320,13 +321,8 @@ spec:
           projected:
             defaultMode: 0440
             sources:
-              - configMap:
-                  name: bao-certificates-trust
-                  items:
-                    - {key: backend-servers.ca.crt, path: backend-ca.crt}
-                    - {key: kaname-server.ca.crt, path: kaname-ca.crt}
-                    - {key: kaname-internal.ca.crt, path: iam-ca.crt}
-                    - {key: kaname-login-edge.ca.crt, path: login-ca.crt}
+              {{- include "iori.caIssuerSources" (dict "backend-ca.crt" "backend-servers" "kaname-ca.crt" "kaname-server"
+                    "iam-ca.crt" "kaname-internal" "login-ca.crt" "kaname-login-edge") | fromJsonArray | toYaml | nindent 14 }}
               {{- range $peer, $role := dict "server" "iori-gateway-server" "login" "iori-gateway-to-kaname-login-client" "iam" "iori-gateway-to-kaname-client" }}
               - secret:
                   name: {{ include "iori.baoCertificateSecret" $role }}
@@ -347,9 +343,7 @@ spec:
               - configMap:
                   name: {{ $settingsName }}
               {{- if $install }}
-              - configMap:
-                  name: bao-certificates-trust
-                  items: [{key: kaname-server.ca.crt, path: kaname-ca.pem}]
+              {{- include "iori.caIssuerSources" (dict "kaname-ca.pem" "kaname-server") | fromJsonArray | toYaml | nindent 14 }}
               - secret:
                   name: {{ include "iori.baoCertificateSecret" "iori-oauth-mint" }}
                   items: [{key: tls.crt, path: mint.crt}, {key: tls.key, path: mint.key}]
@@ -358,8 +352,12 @@ spec:
                   items: [{key: tls.crt, path: edge.crt}, {key: tls.key, path: edge.key}]
               {{- end }}
         - name: agent-config
-          configMap:
-            name: {{ $agentConfig }}
+          projected:
+            sources:
+              - configMap:
+                  name: {{ $agentConfig }}
+                  items: [{key: agent.hcl, path: agent.hcl}]
+              {{- include "iori.caIssuerSources" (dict "ca.crt" "openbao-server") | fromJsonArray | toYaml | nindent 14 }}
         - name: agent-socket
           emptyDir: {medium: Memory, sizeLimit: 1Mi}
         - name: agent-auth

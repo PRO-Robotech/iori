@@ -50,11 +50,14 @@ class BaoProjectionTests(BaoOAuthTests):
                 self.assertEqual(vault["openBaoReadbackFile"], "/run/iori/openbao-readback/profile.json")
                 self.assertEqual(vault["openBaoReadbackSubjects"], [])
                 self.assertEqual(vault["openBao"]["humanTokenPolicies"]["clientId"], "")
+                self.assertIn("jwksCaPem", vault["openBao"])
+                self.assertNotIn("jwksCaFile", vault["openBao"])
+                self.assertNotIn("jwksCaSha256", vault["openBao"])
                 files = self.projected_files(sources)
                 prefix = f"/run/iori/vault-projection-{mode}"
                 self.assertEqual(vault["openBaoCertificateAuth"]["issuerCAFile"], prefix + "/projection-client.ca.crt")
                 self.assertEqual(files["projection-client.ca.crt"], (
-                    "configMap", "bao-certificates-trust", "projection-client.ca.crt",
+                    "configMap", "trust-projection-client", "ca.crt",
                 ))
                 for field, purpose in (("metadata", "metadata"), ("profileRead", "profile")):
                     role = f"iori-projection-{mode}-{purpose}"

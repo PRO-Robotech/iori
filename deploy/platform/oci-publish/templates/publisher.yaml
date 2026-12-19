@@ -1,6 +1,5 @@
 {{- $name := "application-publisher" -}}
 {{- $namespace := "prt-oci-publish" -}}
-{{- $trustName := "bao-certificates-trust" -}}
 {{- if not (and (eq .Release.Name $name) (eq .Release.Namespace $namespace)) -}}
   {{- fail "Application publication requires the application-publisher release in prt-oci-publish" -}}
 {{- end -}}
@@ -40,7 +39,7 @@
 {{- range $key := list "root.crt" "image-signing.ca.crt" "application-publisher-server.ca.crt"
                        "application-publisher-client.ca.crt" "zot-server.ca.crt" -}}
   {{- if not (regexMatch (printf `^%s$` $certificatePEM) (get $pki $key | trim)) -}}
-    {{- fail (printf "application-publisher requires one public PEM certificate in bao-certificates-trust/%s" $key) -}}
+    {{- fail (printf "application-publisher requires one public PEM certificate from the trust-manager Bundle for %s" $key) -}}
   {{- end -}}
 {{- end -}}
 
@@ -271,9 +270,9 @@ spec:
             items: [{key: tls.crt, path: tls.crt}, {key: tls.key, path: tls.key}]
         - name: client
           configMap:
-            name: {{ $trustName }}
+            name: trust-application-publisher-client
             defaultMode: 0440
-            items: [{key: application-publisher-client.ca.crt, path: ca.crt}]
+            items: [{key: ca.crt, path: ca.crt}]
 ---
 apiVersion: v1
 kind: Service

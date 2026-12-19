@@ -31,6 +31,8 @@ class ObservabilityBootstrapTests(unittest.TestCase):
     setUpClass = classmethod(RENDER.setUpClass.__func__)
     setUp = RENDER.setUp
     render = RENDER.render
+    assert_trust_target_writer = RENDER.assert_trust_target_writer
+    assert_rbac_binding = RENDER.assert_rbac_binding
 
     def test_cold_install_creates_backends_after_operator_readiness(self):
         docs = self.render("observability")

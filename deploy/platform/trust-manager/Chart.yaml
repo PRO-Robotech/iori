@@ -1,0 +1,9 @@
+apiVersion: v2
+name: iori-trust-manager
+type: application
+version: 0.2.0
+description: Iori platform trust distribution for prt-trust-manager
+dependencies:
+- name: trust-manager
+  version: v0.26.0
+  repository: ''

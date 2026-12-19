@@ -1,8 +1,12 @@
 {{/* Only public configuration passes through Helm. Certificate private keys
      are mounted by name, without fetching any Secret into the release. */}}
 {{- define "iori.baoTrustData" -}}
-{{- if include "iori.useProjectedPins" . -}}
-  {{- include "iori.platform.pki" . -}}
+{{- if include "iori.useProjectedPins" .root -}}
+  {{- $values := dict -}}
+  {{- range $key := uniq .keys -}}
+    {{- $_ := set $values $key (include "iori.trust.pem" $key) -}}
+  {{- end -}}
+  {{- $values | mustToJson -}}
 {{- else -}}
 {{- $cm := lookup "v1" "ConfigMap" "prt-iori" "bao-certificates-trust" | default dict -}}
 {{- $m := $cm.metadata | default dict -}}
@@ -20,9 +24,10 @@
 {{- end -}}
 
 {{- define "iori.apiBaoTrust" -}}
-{{- $data := include "iori.baoTrustData" . | mustFromJson -}}
+{{- $authorities := include "iori.apiBaoAuthorities" . | mustFromJson -}}
+{{- $data := include "iori.baoTrustData" (dict "root" . "keys" (include "iori.caIssuerKeys" $authorities | fromJsonArray)) | mustFromJson -}}
 {{- $trust := dict -}}
-{{- range $path, $authority := (include "iori.apiBaoAuthorities" . | fromJson) -}}
+{{- range $path, $authority := $authorities -}}
   {{- $key := printf "%s.ca.crt" $authority -}}
   {{- $value := get $data $key -}}
   {{- if not (and (kindIs "string" $value) (regexMatch `^-----BEGIN CERTIFICATE-----\r?\n([A-Za-z0-9+/=]+\r?\n)+-----END CERTIFICATE-----[ \t\r\n]*$` $value)) -}}
@@ -87,12 +92,7 @@
       {{- if hasKey .Values.api.materialFiles "controller-profiles.json" }}
       - {key: controller-profiles.json, path: controller-profiles.json}
       {{- end }}
-- configMap:
-    name: bao-certificates-trust
-    items:
-      {{- range $path, $authority := (include "iori.apiBaoAuthorities" . | fromJson) }}
-      - {key: {{ $authority }}.ca.crt, path: {{ $path }}}
-      {{- end }}
+{{ include "iori.caIssuerSources" (include "iori.apiBaoAuthorities" . | fromJson) | fromJsonArray | toYaml }}
 {{- range $file, $leaf := (include "iori.apiBaoLeaves" . | fromJson) }}
 - secret:
     name: {{ include "iori.baoCertificateSecret" $leaf }}

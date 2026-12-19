@@ -269,12 +269,12 @@ spec:
                   items:
                     - {key: client-id, path: kaname-portal-client-id}
               {{- end }}
-              {{- include "iori.apiPostgresSources" (dict "dsn" "runtime.dsn" "ca" "pg-ca.crt" "certificate" (include "iori.baoCertificateSecret" "iori-postgres-api")) | nindent 14 }}
+              {{- include "iori.apiPostgresSources" (dict "root" . "dsn" "runtime.dsn" "ca" "pg-ca.crt" "certificate" (include "iori.baoCertificateSecret" "iori-postgres-api")) | nindent 14 }}
         - name: migration-material
           projected:
             defaultMode: 288
             sources:
-              {{- include "iori.apiPostgresSources" (dict "dsn" "dsn" "ca" "ca.crt" "certificate" (include "iori.baoCertificateSecret" "iori-postgres-migrate")) | nindent 14 }}
+              {{- include "iori.apiPostgresSources" (dict "root" . "dsn" "dsn" "ca" "ca.crt" "certificate" (include "iori.baoCertificateSecret" "iori-postgres-migrate")) | nindent 14 }}
 {{- range $lanes }}
 ---
 apiVersion: v1

@@ -127,7 +127,12 @@
         {{- end -}}
         {{- $managedHTTPS = include "iori.controllerManagedHTTPS" (dict
           "root" . "config" $workload.nativeAdmission.managedHTTPS "values" $managedHTTPSValues "mount" $mount) | mustFromJson -}}
-        {{- $_ := set $baoMaterials.public "managed-https-route-ca.crt" $managedHTTPS.routeCA -}}
+        {{- if (.Values.kindApplication | default dict).enabled -}}
+          {{- $_ := set $baoMaterials "sources" (concat $baoMaterials.sources
+                (include "iori.caBundleSources" (dict "managed-https-route-ca.crt" "root.crt") | fromJsonArray)) -}}
+        {{- else -}}
+          {{- $_ := set $baoMaterials.public "managed-https-route-ca.crt" $managedHTTPS.routeCA -}}
+        {{- end -}}
       {{- end -}}
     {{- end -}}
   {{- end -}}
@@ -675,9 +680,9 @@ spec:
                   name: {{ $material | quote }}
               {{- $baoMaterials.sources | toYaml | nindent 14 }}
         {{- if $workloadJournal }}
-        {{- include "iori.assignmentBaoJournalVolume" (dict "name" "workload-journal" "dsn" "dsn") | nindent 8 }}
+        {{- include "iori.assignmentBaoJournalVolume" (dict "root" . "name" "workload-journal" "dsn" "dsn") | nindent 8 }}
         {{- if $localWorkloadPlan }}
-        {{- include "iori.assignmentBaoJournalVolume" (dict "name" "workload-plan-journal" "dsn" "plan.dsn") | nindent 8 }}
+        {{- include "iori.assignmentBaoJournalVolume" (dict "root" . "name" "workload-plan-journal" "dsn" "plan.dsn") | nindent 8 }}
         {{- end }}
         {{- end }}
         - name: controller-kubernetes
@@ -1097,13 +1102,13 @@ spec:
 {{- end -}}
 {{- $routeCA := "" -}}
 {{- if (.root.Values.kindApplication | default dict).enabled -}}
-  {{- if or (not (deepEqual $trust (dict "configMap" "bao-certificates-trust" "key" "root.crt"))) $claim
+  {{- if or (not (deepEqual $trust (dict "configMap" (include "iori.caBundleName" "root.crt") "key" "ca.crt"))) $claim
             (ne $envoy "prt-envoy") (ne $cluster "cluster.local") $external (ne $controller "gateway.envoyproxy.io/prt-envoy")
             (ne $class "envoy") (ne $saNamespace "prt-cert-manager") (ne $sa "cert-manager")
             (ne $vault "https://openbao.prt-openbao.svc.cluster.local:8200") -}}
     {{- fail "Kind managed HTTPS requires the installed Envoy, OpenBao trust root, cert-manager and private creation witness" -}}
   {{- end -}}
-  {{- $bundle := include "iori.baoTrustData" .root | mustFromJson -}}
+  {{- $bundle := include "iori.baoTrustData" (dict "root" .root "keys" (list "root.crt")) | mustFromJson -}}
   {{- $routeCA = get $bundle "root.crt" -}}
   {{- if not (and (kindIs "string" $routeCA) (regexMatch "^-----BEGIN CERTIFICATE-----\r?\n([A-Za-z0-9+/=]+\r?\n)+-----END CERTIFICATE-----[ \t\r\n]*$" $routeCA)) -}}
     {{- fail "Kind managed HTTPS requires the OpenBao signing root in bao-certificates-trust/root.crt" -}}

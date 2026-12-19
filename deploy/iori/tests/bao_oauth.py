@@ -4,6 +4,7 @@
 from copy import deepcopy
 from hashlib import sha256
 import json
+from pathlib import Path
 import re
 import unittest
 from uuid import NAMESPACE_DNS, uuid5
@@ -38,11 +39,64 @@ class BaoOAuthTests(fixture.ProxyRenderTests):
         return {purpose: json.loads(config["data"][f"{purpose}.json"]) for purpose in PURPOSES}, sources
 
     def assert_install_sources(self, sources):
-        self.assertEqual(sources[1], {"configMap": {"name": "bao-certificates-trust", "items": [
-            {"key": "kaname-server.ca.crt", "path": "kaname-ca.pem"},
+        self.assertEqual(sources[1], {"configMap": {"name": "trust-kaname-server", "items": [
+            {"key": "ca.crt", "path": "kaname-ca.pem"},
         ]}})
         self.assertEqual({source["secret"]["name"] for source in sources[2:]}, ENROLLMENT_TLS)
         self.assertEqual(len(sources), 4)
+
+    def test_unified_jwt_bootstrap_verifies_trust_source_and_reconstructs_config(self):
+        from cold_install_values import OPENBAO_CA
+
+        chart = Path(self.work.name) / "jwt-trust-projection"
+        chart.mkdir()
+        (chart / "Chart.yaml").write_text("apiVersion: v2\nname: jwt-trust-projection\nversion: 0.1.0\n")
+        templates = chart / "templates"
+        templates.mkdir()
+        for name in ("_vault-projection-readback.tpl", "_bao-api-materials.tpl", "wal/_genesis.tpl"):
+            (templates / Path(name).name).write_text((fixture.CHART / "templates" / name).read_text())
+        (templates / "jwt.yaml").write_text('''
+{{- define "iori.trust.pem" -}}
+{{- if ne . "kaname-server.ca.crt" }}{{ fail "wrong issuer" }}{{ end -}}
+{{- __FIXTURE_PEM__ -}}
+{{- end -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: jwt-profile
+data:
+  config.json: {{ get (include "iori.baoJWTBootstrap" (dict "root" .) | mustFromJson).data "jwt-config.json" | quote }}
+'''.replace("__FIXTURE_PEM__", json.dumps(OPENBAO_CA)))
+        values = {"kindApplication": {"enabled": True, "unifiedInstallation": True}}
+        source_uid = "a892ad44-dc87-46df-b874-70c078c737df"
+
+        def public_record(namespace, name, release, uid, data):
+            self.server.documents[f"/api/v1/namespaces/{namespace}/configmaps/{name}"] = {
+                "apiVersion": "v1", "kind": "ConfigMap", "immutable": True, "data": data,
+                "metadata": {"name": name, "namespace": namespace, "uid": uid, "resourceVersion": "1",
+                             "labels": {"app.kubernetes.io/managed-by": "Helm"},
+                             "annotations": {"meta.helm.sh/release-name": release,
+                                             "meta.helm.sh/release-namespace": namespace}},
+            }
+
+        public_record("prt-trust-manager", "openbao-trust-source", "trust-manager", source_uid,
+                      {"kaname-server.ca.crt": OPENBAO_CA})
+        config = json.dumps({
+            "bound_issuer": fixture.KANAME, "default_role": "", "jwks_ca_pem": OPENBAO_CA,
+            "jwks_url": fixture.KANAME_JWKS, "jwt_supported_algs": "ES256",
+        }, sort_keys=True, separators=(",", ":"))
+        data = {"openbao-pki.uid": source_uid, "kaname-ca.sha256": sha256(OPENBAO_CA.encode()).hexdigest(),
+                "jwt-config.sha256": sha256(config.encode()).hexdigest()}
+        jwt_uid = "6c3de9eb-1f9b-4f8e-86a1-ce17cec82e73"
+        public_record("prt-openbao", "openbao-iori-jwt-bootstrap", "openbao", jwt_uid, data)
+        docs = self.render(values, release="iori", chart=chart)
+        self.assertEqual(docs["ConfigMap", "jwt-profile"]["data"]["config.json"], config)
+        self.assertNotIn("/api/v1/namespaces/prt-openbao/configmaps/openbao-pki", self.server.requests)
+        for key, changed in (("openbao-pki.uid", jwt_uid), ("kaname-ca.sha256", "0" * 64), ("jwt-config.sha256", "0" * 64)):
+            with self.subTest(key=key):
+                public_record("prt-openbao", "openbao-iori-jwt-bootstrap", "openbao", jwt_uid, {**data, key: changed})
+                self.render(values, release="iori", chart=chart,
+                            expected="OpenBao JWT profile does not match its immutable trust source and configuration digests")
 
     def test_gateway_initializes_three_profiles_with_isolated_permissions(self):
         values = self.oauth_values()
@@ -104,19 +158,22 @@ class BaoOAuthTests(fixture.ProxyRenderTests):
             "audience": "iori://kind/iori-oauth-initializer", "expirationSeconds": 600, "path": "token",
         }}])
         self.assertEqual(volumes["agent-socket"]["emptyDir"]["medium"], "Memory")
-        hcl = docs["ConfigMap", volumes["agent-config"]["configMap"]["name"]]["data"]["agent.hcl"]
+        hcl_source, ca_source = volumes["agent-config"]["projected"]["sources"]
+        self.assertEqual(hcl_source["configMap"]["items"], [{"key": "agent.hcl", "path": "agent.hcl"}])
+        self.assertEqual(ca_source, {"configMap": {"name": "trust-openbao-server",
+                                                  "items": [{"key": "ca.crt", "path": "ca.crt"}]}})
+        agent_config = docs["ConfigMap", hcl_source["configMap"]["name"]]["data"]
+        self.assertEqual(set(agent_config), {"agent.hcl"})
+        hcl = agent_config["agent.hcl"]
         for setting in (f'address = "{SOCKET}"', 'socket_mode = "0600"', 'use_auto_auth_token = "force"'):
             self.assertIn(setting, hcl)
 
         gateway = volumes["gateway"]["projected"]
         self.assertEqual(gateway["defaultMode"], 0o440)
         self.assertCountEqual(gateway["sources"], [
-            {"configMap": {"name": "bao-certificates-trust", "items": [
-                {"key": "backend-servers.ca.crt", "path": "backend-ca.crt"},
-                {"key": "kaname-server.ca.crt", "path": "kaname-ca.crt"},
-                {"key": "kaname-internal.ca.crt", "path": "iam-ca.crt"},
-                {"key": "kaname-login-edge.ca.crt", "path": "login-ca.crt"},
-            ]}},
+            *[{"configMap": {"name": f"trust-{authority}", "items": [{"key": "ca.crt", "path": path}]}}
+              for authority, path in (("backend-servers", "backend-ca.crt"), ("kaname-server", "kaname-ca.crt"),
+                                      ("kaname-internal", "iam-ca.crt"), ("kaname-login-edge", "login-ca.crt"))],
             *[{"secret": {"name": name, "items": [
                 {"key": "tls.crt", "path": f"{peer}.crt"}, {"key": "tls.key", "path": f"{peer}.key"},
             ]}} for peer, name in (("server", "tls-iori-gateway-server"),

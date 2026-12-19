@@ -243,24 +243,31 @@ V51_MAILBOX_FORWARD = f"{PREREQUISITES}/helm/kaname-test-mailbox/templates/port-
 KIND_KUBELET_CONFIG = f"{PREREQUISITES}/node/credentials.json"
 KIND_RUNBOOK = "docs/deployment/openbao-kind.md"
 V59_KIND_INSTALL_COUNT = 44
-V60_KIND_INSTALL_COUNT = 10
-V60_KIND_INSTALL_PLAN_SHA256 = "52fb3bb4bd3e3b9a82cf643ec6217f8ee99a38f51bd96283890f2bca1e8044f1"
+V60_KIND_INSTALL_COUNT = 11
+V60_KIND_INSTALL_PLAN_SHA256 = "4e04e44e20cc7090ff08afb04226a7c7c303cc6001695631ae7a624d32a03d59"
 V60_PLATFORM = "deploy/platform"
-V60_INSTALLATIONS_SHA256 = "2b2bafed6386f1f46d8cd026c931b9145128cd8fca46ed5e328464cbd8c99dc3"
+V60_INSTALLATIONS_SHA256 = "b89b299c70ab13e5eeb1fe24333dc0f7644c51141b3d1aa4592f73a634b803a7"
 V60_HELPER_SHA256 = "4c3aa693d6bcf54a07d5e31f85a36729b14715a886a5845ac91e8a9df85ea0a0"
 V60_PLATFORM_CHARTS = {
     "deploy/platform/helm/iori-cert-manager-0.2.0.tgz": "4bf9944c4a23b57e0fa343a848ca67758cd6e6ca4ed2caac9b005519aa7e578f",
-    "deploy/platform/helm/iori-openbao-0.2.0.tgz": "0726fe58608266dd28bc2b03e22a83bd2546c3b670e99270c9a27568b40d906c",
-    "deploy/platform/helm/iori-cnpg-0.2.0.tgz": "b0227fdfc33329efc0636b2884760604fc5ac4941360f6234a9f4a936cef9666",
-    "deploy/platform/helm/iori-zot-0.2.0.tgz": "0df1f8c2d4f4d4a5bde7b9f6ed874a2d58e44bcb534d3983c9a0ab4fa8bc807f",
-    "deploy/platform/helm/iori-envoy-0.2.0.tgz": "04d2daa763f82f11cd22613a8c9e57bc8bec7e13f759abc96c04ade473291b15",
-    "deploy/platform/helm/iori-observability-0.2.0.tgz": "ffe2f08b97c18009a0ad0c0b98084e21199e3f2d786a67fb94259576afd9a5af",
-    "deploy/platform/helm/iori-kyverno-0.2.0.tgz": "da0d3c2bff1371c06e38b02e05252b08a87ad54296861cc0694c3cdd790719b5",
-    "deploy/platform/helm/iori-kaname-0.2.0.tgz": "e08998b8c8553c35da6c8cbc272883d04471a0f7d1f084fcd590e31c1a52ddbe",
-    "deploy/platform/helm/iori-oci-publish-0.2.0.tgz": "1c256436f8317a4d821cd4430a18a0be5a78a45aa97fb10ff9ed8ffedf4e40f9",
-    "deploy/platform/helm/iori-0.2.0.tgz": "d53de746e8b0626095ab645c8bb3a7b5f8ffab23aede78bb8e77ffb782e443de"
+    "deploy/platform/helm/iori-trust-manager-0.2.0.tgz": "c5d6f6141ee9e116441d20fd9f8941b86e08aa9a36b7cf5588f8c7abb9b700a4",
+    "deploy/platform/helm/iori-openbao-0.2.0.tgz": "4fd73ac23d9c83c4fa73e98164b5760a32f32ae5f618f68d648e95bcbdd9f508",
+    "deploy/platform/helm/iori-cnpg-0.2.0.tgz": "9b46fc7df4e1de53c5e0b011b92d7733fdd080f993c2f32ec6aa608d97df17ca",
+    "deploy/platform/helm/iori-zot-0.2.0.tgz": "075542a200723c0e79572fcf0b1d46761475c53ddbb750832efe3207ed0d24cf",
+    "deploy/platform/helm/iori-envoy-0.2.0.tgz": "6d6eac16a90b171e6107cd8c378f68a0117f9defa40e29c12a514c54354184c9",
+    "deploy/platform/helm/iori-observability-0.2.0.tgz": "3e3adbee45baf9296e7c2b1b4f67c570f134cedcecea25e89e365c2d2cd0834d",
+    "deploy/platform/helm/iori-kyverno-0.2.0.tgz": "32b8481ad14ca6fa867b4f93c219ac96f84bdafe5798241673d4c8e060949fe8",
+    "deploy/platform/helm/iori-kaname-0.2.0.tgz": "a7dbfc373c33d5b0c1ce92cef2415801ce73b10e77074f032abae08c358aa9ed",
+    "deploy/platform/helm/iori-oci-publish-0.2.0.tgz": "74ac736a1a8b5027fe6192b727a6231e1def3c2dcbd4d152a591b53cbe6bcde0",
+    "deploy/platform/helm/iori-0.2.0.tgz": "8858dacbe3cca037eac838015b235facc1a9fb0e0725edb194237b34d9093724"
 }
+V60_TRUST_MANAGER = ("quay.io/jetstack/trust-manager", "783afe31d39f122a811b96ac3aedab9f358488088df21622ae5b057b4a38b5c2")
 V60_HELM_ADDITIONS = (
+    "deploy/iori/tests/trust_manager_fixture.py",
+    "deploy/iori/templates/_ca-projections.tpl",
+    f"{PREREQUISITES}/helm/trust-manager-v0.26.0.tgz",
+    f"{PREREQUISITES}/upstream/trust-manager.index.json",
+    f"{PREREQUISITES}/upstream/trust-manager.manifest.json",
     "deploy/platform/installations.json",
     "deploy/platform/kyverno/registry-helper.yaml",
     "deploy/platform/helm-service-acceptance.md",
@@ -352,7 +359,10 @@ def verify_kind_kubeadm_image(site, role, source, image):
 
 def verify_kind_upstream_images(root, instructions, installs):
     site = root / PREREQUISITES
-    for role, (source, pin) in KIND_UPSTREAM.items():
+    roots = dict(KIND_UPSTREAM)
+    if installs is None:
+        roots["trust-manager"] = V60_TRUST_MANAGER
+    for role, (source, pin) in roots.items():
         digest, target = kind_oci_manifest(site, role, pin)
         image = f"172.18.0.1:30555/iori/upstream/{source}@{target}"
         if role in KIND_KUBEADM_TARGETS:

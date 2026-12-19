@@ -1,30 +1,34 @@
-{{- $name := "bao-cnpg-profile" -}}
 {{- $namespace := .Release.Namespace -}}
-{{- $applications := dict "prt-iori" "iori" "prt-kaname" "kaname" -}}
-{{- $owners := dict "prt-iori" "iori_migrate" "prt-kaname" "kaname_migrator" -}}
-{{- $app := get $applications $namespace -}}
-{{- if not (and (eq .Release.Name $app) $app .Release.IsInstall) -}}
-{{- fail "bao-cnpg-profile requires the namespace release in prt-iori or prt-kaname" -}}
+{{- $profiles := dict "prt-iori" (dict "app" "iori" "owner" "iori_migrate")
+                      "prt-kaname" (dict "app" "kaname" "owner" "kaname_migrator") -}}
+{{- $profile := get $profiles $namespace | default dict -}}
+{{- if not (and $profile (eq .Release.Name $profile.app) .Release.IsInstall) -}}
+{{- fail "the public CNPG profile requires the namespace release in prt-iori or prt-kaname" -}}
 {{- end -}}
-{{- $image := .Values.adapterImage -}}
-{{- if not (and (kindIs "string" $image) (regexMatch `^[^@[:space:]]+@sha256:[a-f0-9]{64}$` $image)) -}}
-{{- fail "bao-cnpg-profile.adapterImage must be pinned by sha256 digest" -}}
-{{- end -}}
-{{- $owner := get $owners $namespace -}}
-{{- $ownerObject := printf "%s-cnpg-owner" $app -}}
-{{- $caObject := printf "%s-postgres-ca" $app -}}
-{{- $issuerKey := printf "%s-postgres.ca.crt" $app -}}
-{{- $anchorKey := printf "%s-postgres.anchor.crt" $app -}}
-{{- $trustName := "bao-certificates-trust" -}}
-{{- $data := include "iori.platform.pki" . | mustFromJson -}}
-{{- range $key := list "root.crt" $issuerKey $anchorKey -}}
-  {{- $certificate := get $data $key -}}
-  {{- if not (and (kindIs "string" $certificate) (regexMatch `^-----BEGIN CERTIFICATE-----\n([A-Za-z0-9+/=]+\n)+-----END CERTIFICATE-----\n$` $certificate)) -}}
-    {{- fail (printf "ConfigMap %s/%s is missing a single public certificate for %s" $namespace $trustName $key) -}}
-  {{- end -}}
-{{- end -}}
-{{- $policy := printf "%s-%s" $name $namespace -}}
-{{- $principal := printf "system:serviceaccount:%s:%s" $namespace $name -}}
+{{- $app := $profile.app -}}
+{{- $ownerName := printf "%s-cnpg-owner" $app -}}
+{{- $owner := $profile.owner | b64enc -}}
+{{- $policy := printf "bao-cnpg-profile-%s" $namespace -}}
+{{- /* Keep the owner on Helm uninstall. Namespace teardown may delete it
+       even while the cluster-scoped guard is installed. */}}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ $ownerName }}
+  namespace: {{ $namespace }}
+  labels:
+    app.kubernetes.io/managed-by: Helm
+  annotations:
+    meta.helm.sh/release-name: {{ $app }}
+    meta.helm.sh/release-namespace: {{ $namespace }}
+    helm.sh/resource-policy: keep
+    cnpg.io/passwordPassthrough: "enabled"
+type: kubernetes.io/basic-auth
+immutable: true
+data:
+  username: {{ $owner | quote }}
+  password: ""
+---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
@@ -36,47 +40,43 @@ spec:
     resourceRules:
       - apiGroups: [""]
         apiVersions: [v1]
-        operations: [CREATE, UPDATE]
+        operations: [CREATE, UPDATE, DELETE]
         resources: [secrets]
         scope: Namespaced
   matchConditions:
-    - name: publisher-or-protected-object
+    - name: cnpg-profile-owner
       expression: >-
-        request.userInfo.username == '{{ $principal }}' ||
-        (request.namespace == '{{ $namespace }}' && object.metadata.name in ['{{ $ownerObject }}', '{{ $caObject }}'])
+        request.namespace == '{{ $namespace }}' &&
+        (request.operation == 'DELETE' ? oldObject.metadata.name : object.metadata.name) == '{{ $ownerName }}'
   validations:
     - expression: >-
-        request.namespace == '{{ $namespace }}' &&
-        object.metadata.namespace == '{{ $namespace }}' &&
-        object.metadata.name in ['{{ $ownerObject }}', '{{ $caObject }}'] &&
-        (request.operation == 'UPDATE' || request.userInfo.username == '{{ $principal }}') &&
-        (!has(object.metadata.generateName) || object.metadata.generateName == '') &&
-        (!has(object.metadata.ownerReferences) || size(object.metadata.ownerReferences) == 0) &&
-        (!has(object.metadata.finalizers) || size(object.metadata.finalizers) == 0) &&
-        has(object.metadata.labels) && size(object.metadata.labels) == 1 &&
-        'app.kubernetes.io/managed-by' in object.metadata.labels &&
-        object.metadata.labels['app.kubernetes.io/managed-by'] == '{{ $name }}' &&
-        has(object.immutable) && object.immutable &&
-        (!has(object.stringData) || size(object.stringData) == 0) && has(object.data)
-      message: The CNPG publisher may create only the two immutable public bootstrap objects.
+        request.operation != 'DELETE' ||
+        (namespaceObject != null && namespaceObject.status.phase == 'Terminating')
+      message: The CNPG owner object may be deleted only during namespace termination.
       reason: Forbidden
     - expression: >-
-        object.metadata.name != '{{ $ownerObject }}' ||
-        (object.type == 'kubernetes.io/basic-auth' && size(object.data) == 2 &&
-         'username' in object.data && 'password' in object.data &&
-         dyn(object.data['username']) == '{{ $owner | b64enc }}' &&
-         dyn(object.data['password']) == '' &&
-         has(object.metadata.annotations) && size(object.metadata.annotations) == 1 &&
+        request.operation == 'DELETE' ||
+        (object.metadata.namespace == '{{ $namespace }}' && object.metadata.name == '{{ $ownerName }}' &&
+         (!has(object.metadata.generateName) || object.metadata.generateName == '') &&
+         (!has(object.metadata.ownerReferences) || size(object.metadata.ownerReferences) == 0) &&
+         (!has(object.metadata.finalizers) || size(object.metadata.finalizers) == 0) &&
+         has(object.metadata.labels) &&
+         object.metadata.labels == {'app.kubernetes.io/managed-by': 'Helm'} &&
+         has(object.metadata.annotations) && size(object.metadata.annotations) == 4 &&
+         'meta.helm.sh/release-name' in object.metadata.annotations &&
+         object.metadata.annotations['meta.helm.sh/release-name'] == '{{ $app }}' &&
+         'meta.helm.sh/release-namespace' in object.metadata.annotations &&
+         object.metadata.annotations['meta.helm.sh/release-namespace'] == '{{ $namespace }}' &&
+         'helm.sh/resource-policy' in object.metadata.annotations &&
+         object.metadata.annotations['helm.sh/resource-policy'] == 'keep' &&
          'cnpg.io/passwordPassthrough' in object.metadata.annotations &&
-         object.metadata.annotations['cnpg.io/passwordPassthrough'] == 'enabled')
-      message: The CNPG owner object must contain only its public username and the empty password field.
-      reason: Forbidden
-    - expression: >-
-        object.metadata.name != '{{ $caObject }}' ||
-        (object.type == 'Opaque' && size(object.data) == 1 &&
-         'ca.crt' in object.data && dyn(object.data['ca.crt']) == '{{ get $data $anchorKey | b64enc }}' &&
-         (!has(object.metadata.annotations) || size(object.metadata.annotations) == 0))
-      message: The CNPG CA object must contain only the selected public PostgreSQL trust anchor.
+         object.metadata.annotations['cnpg.io/passwordPassthrough'] == 'enabled' &&
+         has(object.immutable) && object.immutable &&
+         (!has(object.stringData) || size(object.stringData) == 0) &&
+         object.type == 'kubernetes.io/basic-auth' && has(object.data) &&
+         size(object.data) == 2 && 'username' in object.data && 'password' in object.data &&
+         dyn(object.data['username']) == '{{ $owner }}' && dyn(object.data['password']) == '')
+      message: The immutable CNPG owner object must retain its Helm owner, public username and empty password field.
       reason: Forbidden
 ---
 apiVersion: admissionregistration.k8s.io/v1
@@ -86,100 +86,3 @@ metadata:
 spec:
   policyName: {{ $policy }}
   validationActions: [Deny]
----
-apiVersion: v1
-kind: ServiceAccount
-metadata:
-  name: {{ $name }}
-  namespace: {{ $namespace }}
-automountServiceAccountToken: false
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: Role
-metadata:
-  name: {{ $name }}
-  namespace: {{ $namespace }}
-rules:
-  - apiGroups: [""]
-    resources: [secrets]
-    resourceNames: [{{ $ownerObject }}, {{ $caObject }}]
-    verbs: [get]
-  - apiGroups: [""]
-    resources: [secrets]
-    verbs: [create]
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: RoleBinding
-metadata:
-  name: {{ $name }}
-  namespace: {{ $namespace }}
-subjects:
-  - kind: ServiceAccount
-    name: {{ $name }}
-    namespace: {{ $namespace }}
-roleRef:
-  apiGroup: rbac.authorization.k8s.io
-  kind: Role
-  name: {{ $name }}
----
-apiVersion: batch/v1
-kind: Job
-metadata:
-  name: {{ $name }}
-  namespace: {{ $namespace }}
-spec:
-  activeDeadlineSeconds: 180
-  backoffLimit: 0
-  template:
-    spec:
-      serviceAccountName: {{ $name }}
-      automountServiceAccountToken: false
-      enableServiceLinks: false
-      restartPolicy: Never
-      securityContext:
-        runAsNonRoot: true
-        runAsUser: 65532
-        runAsGroup: 65532
-        fsGroup: 65532
-        seccompProfile:
-          type: RuntimeDefault
-      containers:
-        - name: publish
-          image: {{ $image | quote }}
-          args: [publish-cnpg-profile, {{ $namespace | quote }}]
-          securityContext:
-            allowPrivilegeEscalation: false
-            readOnlyRootFilesystem: true
-            capabilities:
-              drop: [ALL]
-          resources:
-            requests:
-              cpu: 20m
-              memory: 32Mi
-            limits:
-              cpu: 200m
-              memory: 64Mi
-          volumeMounts:
-            - name: publisher-api
-              mountPath: /var/run/iori/kind-identity/kubernetes
-              readOnly: true
-            - name: public-trust
-              mountPath: /var/run/iori/bao-cnpg-profile
-              readOnly: true
-      volumes:
-        - name: publisher-api
-          projected:
-            defaultMode: 0440
-            sources:
-              - serviceAccountToken: {path: token, expirationSeconds: 600}
-              - configMap:
-                  name: kube-root-ca.crt
-                  items:
-                    - {key: ca.crt, path: ca.crt}
-        - name: public-trust
-          configMap:
-            name: {{ $trustName }}
-            items:
-              - {key: root.crt, path: root.crt}
-              - {key: {{ $issuerKey }}, path: issuer.crt}
-              - {key: {{ $anchorKey }}, path: anchor.crt}

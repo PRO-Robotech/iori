@@ -1,6 +1,52 @@
 # Кто вызывает API при установке Iori на Kind
 
-В [инструкции установки](openbao-kind.md) приведены команды Helm. Здесь указаны обращения самих компонентов. Вручную повторять эти вызовы не требуется. Методы и пути относятся к установке из комплекта v60 с OpenBao 2.7.3. Ссылки на исходный код и шаблоны открываются в дереве Iori на ревизии пакета. В путях OpenBao префикс `/v1` относится к HTTP API, а `/v1` на конце некоторых логических имён обозначает версию формата Iori.
+Команды Helm приведены в [инструкции установки](openbao-kind.md). Здесь описаны вызовы, предусмотренные текущими шаблонами Kind и кодом адаптера для OpenBao 2.7.3. Измерения раннего прогона вынесены отдельно. В путях OpenBao префикс `/v1` относится к HTTP API, а `/v1` на конце некоторых логических имён обозначает версию формата Iori.
+
+## Как создаётся и распространяется доверие OpenBao
+
+[Порядок релизов](../../scripts/release_namespace_charts.py) начинается с `cert-manager`, `trust-manager` и `openbao`. Релиз `trust-manager` заранее резервирует пустую ConfigMap `prt-trust-manager/openbao-trust-source` с владельцем Helm. Релиз OpenBao определяет PKI и правила её распространения. Потребители устанавливаются после него. [Шаблон резервации](../../deploy/platform/trust-manager/templates/openbao-trust-source.yaml), [шаблон Bundle](../../deploy/platform/openbao/templates/trust-bundles.yaml).
+
+### OpenBao postStart и исходный каталог CA
+
+`openbao-post-start` работает в контейнере OpenBao. Локальное HTTPS-соединение идёт на `127.0.0.1:8216` с проверкой имени OpenBao по начальному CA. Для Kubernetes API используются отдельно доверенный CA и токен ServiceAccount `prt-openbao/openbao`. Cert-manager до первого запуска OpenBao выпускает начальный CA и серверный сертификат через локальные `Issuer`. Начальная пара хранится в Secret, а публичный каталог PKI появляется после инициализации. [Слушатели OpenBao](../../deploy/platform/openbao/values.yaml), [bootstrap-сертификаты](../../deploy/platform/openbao/templates/bootstrap-certificates.yaml), [код postStart](../../internal/kindidentity/shamir.go).
+
+| Вызов | Действие |
+|---|---|
+| OpenBao `GET /v1/sys/seal-status` | Читает статус перед начальной записью и проверяет состояние после unseal. |
+| Kubernetes `GET` и `PATCH /api/v1/namespaces/prt-openbao/secrets/openbao-shamir` | Проверяет и фиксирует попытку инициализации с привязкой к UID и `resourceVersion`. Для первичной резервации выполняет `POST /api/v1/namespaces/prt-openbao/secrets`, ограниченный admission-политикой. |
+| OpenBao `PUT /v1/sys/init`, `PUT /v1/sys/unseal` | `sys/init` выдаёт пять долей Shamir с порогом три. Bootstrap сохраняет их в `openbao-shamir` и передаёт необходимое число долей локальному OpenBao. При неопределённом исходе `sys/init` запуск останавливается с записанной попыткой. При обычном перезапуске используется исходный завершённый Secret с идентификатором `cluster_id` OpenBao в аннотации. |
+| OpenBao `POST /v1/sys/mounts/<mount>`, `POST /v1/pki-root/root/generate/internal` и операции промежуточных CA | Создаёт корень и выделенные центры. Промежуточные CA генерируются через `POST /v1/pki-<issuer>/intermediate/generate/internal`, подписываются через `POST /v1/pki-root/issuer/<id>/sign-intermediate` и устанавливаются через `POST /v1/pki-<issuer>/intermediate/set-signed`. Bootstrap сверяет публичные ключи, цепочки и ограничения CA. Закрытые ключи PKI остаются в OpenBao. |
+| Kubernetes `GET` и `PATCH /api/v1/namespaces/prt-trust-manager/configmaps/openbao-trust-source` | Заполняет заранее созданную ConfigMap единственным полным набором CA, фиксирует её неизменяемость и подтверждает результат через GET. OpenBao имеет только `get` и `patch` этого имени в `prt-trust-manager`. |
+| OpenBao `POST /v1/auth/token/revoke-self` | Отзывает начальный root-токен. Он не записывается в Kubernetes. После успешной настройки и отзыва postStart завершает запись состояния Shamir. |
+
+Источником служит только `prt-trust-manager/openbao-trust-source`. В `prt-openbao` больше нет ConfigMap `openbao-pki` и `openbao-ca`. Каталог содержит ровно 33 поля `data`, включая `root.crt`, отдельные `<issuer>.ca.crt` и два PostgreSQL `<issuer>.anchor.crt`. `PATCH` допускается для пустого резерва с ожидаемым владельцем Helm, прежним UID и текущей `resourceVersion`. Он одновременно устанавливает `immutable: true`, аннотацию `iori.pro-robotech.io/openbao-pki-uid` с UID объекта и `iori.pro-robotech.io/openbao-pki-sha256` с SHA-256 сериализованной JSON-карты PEM. При чтении проверяются владелец, UID, отпечаток и сертификаты. При активном namespace admission-политика запрещает удаление и пересоздание источника и допускает только начальную запись от OpenBao. Для целевых ConfigMap она разрешает запись только от trust-manager. Отдельная неизменяемая квитанция `prt-openbao/openbao-iori-jwt-bootstrap` сохраняет UID и отпечаток каталога, отпечаток CA Kaname и параметры сверки JWT без копии PEM. [Публикация и проверка каталога](../../internal/kindidentity/shamir_ca.go), [правила admission](../../deploy/platform/openbao/templates/trust-guard.yaml), [квитанция JWT](../../internal/kindidentity/bao_login_public.go).
+
+### Cert-manager и выпуск конечных сертификатов
+
+Для обычных платформенных сертификатов Helm через `lookup` читает исходный каталог и целевые ConfigMap в `prt-openbao`. Шаблон сверяет UID и отпечаток каталога, владельца Bundle, его хеш и точное совпадение PEM с одним полем источника. Из `trust-openbao-server` он берёт CA для `spec.vault.caBundle` локального `Issuer`. Так `Issuer` получает доверие к рабочему OpenBao на `:8200` ещё при установке релиза, до появления копий CA в своём namespace. Для самого рабочего сертификата OpenBao `Issuer` использует отдельный listener `:8215` и начальный TLS CA. [Проверка Helm `lookup`](../../deploy/platform/shared/templates/_public-trust.tpl), [профили Issuer](../../deploy/platform/shared/templates/certificates.yaml), [сертификаты OpenBao](../../deploy/platform/openbao/templates/working-certificates.yaml).
+
+Cert-manager создаёт ключ и CSR. Через `POST /api/v1/namespaces/<namespace>/serviceaccounts/bao-<role>/token` он получает временный JWT конкретной роли. OpenBao проверяет его через Kubernetes TokenReview при входе в `/v1/auth/k8s-kind/login` и выдаёт токен с разрешением на `/v1/pki-<issuer>/sign/<role>`. Cert-manager отправляет CSR на этот путь и сохраняет выданный сертификат вместе с ключом в TLS Secret данного профиля. Для вебхуков CA injector заполняет `clientConfig.caBundle` по аннотации соответствующего объекта. Для вебхука самого trust-manager используется его собственный `SelfSigned` Issuer и `Secret/trust-manager-tls` в `prt-trust-manager`. [Профили TLS](../../deploy/platform/shared/templates/certificates.yaml), [настройка trust-manager](../../deploy/platform/trust-manager/values.yaml).
+
+### Trust-manager и 34 Bundle
+
+OpenBao определяет 33 отдельных Bundle по полям каталога. Для `root.crt` цель называется `trust-openbao-root`, для `<issuer>.ca.crt` — `trust-<issuer>`, для `<issuer>.anchor.crt` — `trust-<issuer>-anchor`. В каждой целевой ConfigMap один `ca.crt`, а выбор namespace задан явно. Тридцать четвёртый Bundle сохраняет контракт закреплённого дочернего чарта Kaname. Только в `prt-kaname` он создаёт `bao-certificates-trust` с единственным ключом `kaname-postgres.ca.crt`. Источник этого ключа тот же, что у обычного `trust-kaname-postgres`. [Шаблоны Bundle и выбора namespace](../../deploy/platform/openbao/templates/trust-bundles.yaml), [правило формирования целей](../../deploy/platform/shared/templates/_trust-manager.tpl), [патч PostgreSQL Kaname](../../deploy/kind-mvp/prerequisites/kaname/patches/postgres-mtls.patch).
+
+ServiceAccount trust-manager читает ConfigMap, Namespace и Bundle, обновляет статус Bundle и публикует события. Права на запись ограничены именованными ConfigMap в тех namespace, где чарт создаёт `RoleBinding`. Контроллер применяет `PATCH /api/v1/namespaces/<namespace>/configmaps/<bundle>` с Server-Side Apply. Если цель ещё отсутствует, Kubernetes проверяет также `create` того же имени из URL. Права на `bundles/finalizers` выданы только для 34 конкретных Bundle, чтобы установить ссылку владельца с `blockOwnerDeletion`. Контроллер отбрасывает просроченные сертификаты и сертификаты без признаков CA. Системный набор корней и цели типа Secret отключены, чтение Secret ограничено собственным namespace trust-manager. [Настройки и RBAC](../../deploy/platform/trust-manager/templates/rbac.yaml), [права целей](../../deploy/platform/shared/templates/_trust-manager.tpl).
+
+### Четыре публичных CA Secret для PostgreSQL и Kyverno
+
+CloudNativePG и вебхуки Kyverno ожидают доверенный CA в Secret. Вместо выдачи trust-manager доступа к Secret приложений эту доставку выполняет существующий Deployment `openbao-platform-controller`. Он читает 33 проекции из Bundle и сверяет общий SHA-256 с `openbao-iori-jwt-bootstrap` до проверки цепочек и публикации хотя бы одной цели. Для PostgreSQL контроллер сверяет, что самоподписанный trust anchor имеет тот же ключ, что и соответствующий издатель под корнем OpenBao. Для двух вебхуков Kyverno он проверяет раздельные CA. [Проекции Deployment](../../deploy/platform/openbao/templates/platform-controller.yaml), [проверка и публикация CA](../../internal/kindidentity/consumer_ca.go).
+
+| Namespace | Имя Secret | Поле `data` |
+|---|---|---|
+| `prt-iori` | `iori-postgres-ca` | `ca.crt` |
+| `prt-kaname` | `kaname-postgres-ca` | `ca.crt` |
+| `prt-kyverno` | `iori-kyverno-svc.prt-kyverno.svc.kyverno-tls-ca` | `tls.crt` |
+| `prt-kyverno` | `kyverno-cleanup-controller.prt-kyverno.svc.kyverno-tls-ca` | `tls.crt` |
+
+Контроллер через `GET /api/v1/namespaces/<namespace>` проверяет, что конкретный namespace существует и имеет фазу `Active`. После `GET /api/v1/namespaces/<namespace>/secrets/<name>` именованный SSA `PATCH` допускается только при подтверждённом 404. Следующий GET сверяет владельца, неизменяемость и точное содержимое публичного `Opaque` Secret. Совпадающие объекты сохраняются как есть, расхождение останавливает проверку. Роль разрешает `get`, `create` и `patch` только этих имён, без `list`, `watch`, `delete` или создания через POST коллекции. Эти четыре объекта содержат только сертификаты CA. `openbao-platform-controller` продолжает аудит ролей OpenBao и сообщает готовность после проверки обеих частей. Вместо прежних Job публикации профилей работает этот цикл сверки. [Ограничение Role](../../deploy/platform/shared/templates/consumer-ca.yaml), [цикл контроллера](../../cmd/iori-adapter/bao_controller.go).
+
+Три обычных Job `bao-certificates-verify` остаются в `prt-kaname`, `prt-oci-publish` и `prt-iori`. Они получают открытые части сертификатов и CA из проекций, проверяют профиль и публикуют через `GET` → `PATCH` → `GET` закреплённые открытые данные. Kaname получает отпечатки bootstrap-ключа и TLS сервера, издатель — свой открытый ключ, Iori — пины сертификатов и проекции, в полном профиле также пины D5. Отдельный одноимённый Job релиза OpenBao выполняется как Helm `post-install` hook и проверяет собственный TLS bootstrap. [Обычные Job](../../deploy/platform/shared/templates/certificates.yaml), [валидация сертификатов](../../internal/kindidentity/bao_verify.go), [hook OpenBao](../../deploy/platform/openbao/templates/working-certificates.yaml).
 
 ## Как Kubernetes вызывает вебхук
 
@@ -81,7 +127,11 @@ Kubernetes передаёт в `POST` объект `AdmissionReview`. Поле `
 | Первое создание | `Ensure` с `ModeBootstrap` → `crypto/rand.Read` → `agentStore.Create` → `readCurrent` | Перед вызовом ещё раз сверяются UID Deployment и состояние ConfigMap. Создаётся только подтверждённо отсутствующий ключ. При сбое записи следующий шаг — контрольное чтение. |
 | Завершение | `confirmPlatformKeyState` → `readPlatformKeyState` | После изменения состояние должно быть неизменяемым, с прежним UID и новой `resourceVersion`. Так разрешается и ситуация, когда Kubernetes сохранил отметку, а клиент потерял ответ. |
 
-Обе команды адаптера ограничены четырьмя минутами каждая. Внутри инициализации на ожидание Agent отведена минута. На одно обращение к локальному прокси отведено до десяти секунд, из них до трёх секунд на подключение к сокету. У Job общий предел 600 секунд и `backoffLimit: 2`. Это предельные сроки. В чистом запуске `e2ef7c2a` все три Job завершились с `2/2`, без неудачных попыток и без перезапуска `initializer`. Время Job включает оба Pod, запуск Agent и ожидания Kubernetes.
+Обе команды адаптера ограничены четырьмя минутами каждая. Внутри инициализации на ожидание Agent отведена минута. На одно обращение к локальному прокси отведено до десяти секунд, из них до трёх секунд на подключение к сокету. У Job общий предел 600 секунд и `backoffLimit: 2`.
+
+### Исторические измерения комплекта `e2ef7c2a`
+
+В том чистом запуске все три Job завершились с `2/2`, без неудачных попыток и без перезапуска `initializer`. Время Job включает оба Pod, запуск Agent и ожидания Kubernetes. Результаты относятся к комплекту `e2ef7c2a`. [История приёмки на Kind](openbao-kind.md#чистый-kind-с-пакетом-e2ef7c2a).
 
 | Релиз | Полное время Job | Первый `initializer` | Второй `initializer` |
 |---|---:|---:|---:|
@@ -127,28 +177,45 @@ Kubernetes передаёт в `POST` объект `AdmissionReview`. Поле `
 
 Для проверки достаточно `kubectl -n prt-iori get job bao-agent-keys` и `kubectl -n prt-iori get configmap bao-agent-keys-state -o jsonpath='{.immutable} {.data.phase} {.data.format}'`. Ожидаются `2/2` и `true ready 1`. Повторите чтение в `prt-envoy` и `prt-kaname`. Содержимое ключей, JWT и файлы Agent для такой проверки не требуются.
 
-### Регистрация трёх клиентов Kaname
+## Как `iori-gateway` регистрирует три OAuth-клиента Kaname
 
-Все три Job выполняют [portal-enroll](../../internal/apiconfig/portal_enrollment.go) и входят в OpenBao под ролью `iori-oauth-initializer`. Разделение клиентов обеспечивает раздельные получатели токенов и адреса возврата. Профили не создают отдельных пользователей.
+Регистрация выполняется при запуске двух реплик StatefulSet `prt-iori/iori-gateway` с политикой `OrderedReady`. Прежние три Job `iori-api-oauth-primary`, `iori-api-oauth-registration` и `iori-api-oauth-vault` удалены. Их имена сохранились в ConfigMap квитанций с суффиксом `-receipt`. Каждый клиент получает собственный адрес возврата и профиль аудитории. [Шаблон StatefulSet](../../deploy/iori/templates/_bao-oauth.tpl).
 
-| Job | Клиент в Kaname | Ожидаемый `aud` |
-|---|---|---|
-| `iori-api-oauth-primary` | `iori-cli-primary` | `https://iori-api.prt-iori.svc.cluster.local` |
-| `iori-api-oauth-registration` | `iori-cli-registration` | `https://kaname.prt-kaname.svc.cluster.local:9096` |
-| `iori-api-oauth-vault` | `iori-cli-vault` | `https://openbao.prt-openbao.svc.cluster.local:8200` |
+| Назначение | Клиент в Kaname | Origin портала для `/cli/v1/oauth/callback` | Ожидаемый `aud` |
+|---|---|---|---|
+| `primary` | `iori-cli-primary` | `https://iori-api.prt-iori.svc.cluster.local` | `https://iori-api.prt-iori.svc.cluster.local` |
+| `registration` | `iori-cli-registration` | `https://iori-registration-login.prt-iori.svc.cluster.local` | `https://kaname.prt-kaname.svc.cluster.local:9096` |
+| `vault` | `iori-cli-vault` | `https://iori-vault-portal.prt-iori.svc.cluster.local` | `https://openbao.prt-openbao.svc.cluster.local:8200` |
 
-На первой установке `registration` и `vault` ждут поле `binding` завершённой квитанции `primary`. После этого они могут выполняться параллельно. Общая служебная идентичность Kaname успевает инициализироваться в одном процессе. Все три проверяют наличие потребителя `prt-iori/iori-api`. На этом этапе конечные пользователи ещё не входят в CLI.
+1. Init-контейнер `prepare-gateway` под ServiceAccount `kacho-iori-gateway` через `GET /apis/apps/v1/namespaces/prt-iori/deployments/iori-api` дожидается реплики текущего поколения API и подготавливает бинарный файл адаптера. Готовность приложения этому шагу не нужна. [Команда адаптера](../../cmd/iori-adapter/main.go), [проверка потребителя](../../internal/kindidentity/bao_initializer.go).
+2. Init-контейнер `gateway-oauth` запускает краткоживущий OpenBao Agent и обрабатывает `primary`, затем `registration`, затем `vault`. Agent по TLS входит в `/v1/auth/k8s-kind/login` под ролью `iori-oauth-initializer` с JWT `iori://kind/iori-oauth-initializer` и добавляет токен OpenBao к запросам через локальный Unix-сокет с режимом `0600`. Для работы с Kubernetes используется отдельный JWT. После трёх профилей адаптер завершает Agent и очищает сокет. [Код последовательного запуска](../../internal/apiconfig/gateway_bootstrap.go), [конфигурация Agent](../../deploy/iori/templates/_bao-oauth.tpl).
+3. Для каждого назначения чарт отдельно выбирает `install` или `verify` по состоянию квитанции. При смешанном состоянии завершённые профили проверяются, остальные могут пройти установку либо завершить уже сохранённую попытку. Если на момент рендера все квитанции неизменяемы, учётные данные TLS для регистрации вообще не монтируются. При перезапуске Pod первоначального релиза сохранённая квитанция переводит код на проверку и в профиле `install`. Вторая реплика стартует после готовности первой и проверяет те же записи. [Выбор режима](../../deploy/iori/templates/_bao-oauth.tpl), [проверка квитанции](../../internal/kubeobserve/portal_enrollment_bao.go).
+4. Контейнер `public-gateway` получает TLS-пары и публичные `primary.id` и `registration.id` из проекций. Ключи регистрации, секреты OAuth-клиентов, сокет Agent и токены Kubernetes в рабочий контейнер не монтируются. Слушатель TLS открывается после проверки сертификатов и обоих ID. [Проекции StatefulSet](../../deploy/iori/templates/_bao-oauth.tpl), [запуск gateway](../../internal/platformgateway/runtime.go).
 
-В [протоколе регистрации](../../internal/kubeobserve/portal_enrollment_bao.go) для назначения `<purpose>` используются ConfigMap `prt-iori/iori-api-oauth-<purpose>-receipt` и записи OpenBao `prt-iori/cli-oauth/<purpose>/v1/claim` и `.../credentials`. Обращения к KV используют те же HTTP-префиксы `metadata` и `data`, что и для ключей Kaname.
+### Какие запросы выполняет регистрация
 
-1. Через GET проверяются квитанция Kubernetes и существующие записи KV. При чистом старте обе записи должны отсутствовать.
-2. По mTLS на `kaname-internal.prt-kaname.svc.cluster.local:9091` вызывается gRPC `/kaname.cloud.iam.v1.InternalBootstrapTokenService/MintBootstrapToken`. Затем [проверяется служебный субъект](../../internal/kanameauthority/interactive_client_identity.go) через `GET https://kaname.prt-kaname.svc.cluster.local:9098/iam/v1/me`.
-3. Идентификатор попытки записывается через PUT и проверяется через GET ConfigMap. В OpenBao создаётся `claim` с `cas=0`. Попытка связывается с UID ConfigMap, установкой, профилем клиента и адресом возврата. Перед созданием клиента перепроверяются обе записи.
+Для назначения `<purpose>` используются `GET` и `PUT /api/v1/namespaces/prt-iori/configmaps/iori-api-oauth-<purpose>-receipt`. В OpenBao используются `GET /v1/platform-secrets/metadata/<K>`, `GET /v1/platform-secrets/data/<K>` и `POST /v1/platform-secrets/data/<K>` для двух путей `<K>` — `prt-iori/cli-oauth/<purpose>/v1/claim` и `prt-iori/cli-oauth/<purpose>/v1/credentials`. [Протокол регистрации](../../internal/kubeobserve/portal_enrollment_bao.go), [клиент KV OAuth](../../internal/platformsecrets/oauth.go).
+
+1. При чистом старте init-контейнер сначала проверяет пустую квитанцию и подтверждённое отсутствие обеих записей KV.
+2. По mTLS на `kaname-internal.prt-kaname.svc.cluster.local:9091` вызывается gRPC `/kaname.cloud.iam.v1.InternalBootstrapTokenService/MintBootstrapToken`. Затем `GET https://kaname.prt-kaname.svc.cluster.local:9098/iam/v1/me` подтверждает служебный субъект токена по отдельному TLS-каналу. [Получение и проверка токена](../../internal/kanameauthority/interactive_client_identity.go).
+3. Идентификатор попытки записывается через PUT с текущей `resourceVersion` и проверяется через GET квитанции. В OpenBao создаётся `claim` с `cas=0`. Попытка связывается с UID ConfigMap, установкой, профилем клиента и адресом возврата. Перед созданием клиента init-контейнер снова проверяет обе записи.
 4. [Клиент Kaname](../../internal/kanameauthority/interactive_client.go) ровно один раз для этой попытки вызывает gRPC `/kaname.cloud.iam.v1.InternalInteractiveClientService/Create`. Передаются имя, redirect URI и метки. Основной профиль использует аудиторию по умолчанию, два других выбирают её явно. Ответ проверяется вызовом `/kaname.cloud.iam.v1.InternalInteractiveClientService/Get` по ID созданного ресурса.
-5. Выданные Kaname реквизиты клиента сохраняются в `credentials` с `cas=0`. Если контрольное чтение подтверждает отсутствие записи, Job может один раз повторить запись тех же байтов в KV. Вызов Create в Kaname при этом не повторяется. После контрольного чтения Job через PUT закрывает ConfigMap для изменений и подтверждает её через GET. Открытые поля — `attempt`, `binding`, `resource-id`, `client-id`. Секрет клиента хранится в OpenBao.
-6. При повторном запуске сверяются квитанция и KV. Если реквизиты уже сохранены, можно завершить публикацию квитанции. Если после резервирования результат Create неизвестен, а реквизитов нет, регистрация останавливается для восстановления. Слепого повторного Create нет.
+5. Выданные Kaname реквизиты клиента сохраняются в `credentials` с `cas=0`. Если контрольное чтение подтверждает отсутствие записи, адаптер может один раз повторить запись тех же байтов в KV. После контрольного чтения он через PUT устанавливает `immutable: true` у квитанции и подтверждает запись через GET. Квитанция содержит `attempt`, `binding`, `resource-id` и `client-id`. Секрет клиента хранится в OpenBao.
+6. При повторном запуске адаптер сверяет квитанцию и KV. Если сохранены реквизиты той же попытки, режим `install` может завершить публикацию квитанции. При неизвестном результате Create без сохранённых реквизитов адаптер останавливается для сверки исходной попытки. Повторный запуск не вызывает Create для зарезервированной попытки. Диагностика сообщает назначение и безопасный код этапа, без реквизитов и ответов внешних служб. [Обработка неопределённого исхода](../../internal/apiconfig/gateway_bootstrap.go), [фазы регистрации](../../internal/kubeobserve/portal_enrollment_bao.go).
 
-### Активация входа пользователей в OpenBao
+### Куда направляет запросы готовый gateway
+
+Envoy передаёт эти публичные маршруты в `Service/iori-gateway:443` по HTTPS. Сетевые правила разрешают вход в gateway от Pod публичного Envoy, а в `iori-api` на публичный порт приложений — от Pod `iori-gateway`. Gateway проверяет разрешённые хосты и маршруты и сохраняет внешний `Host` для OAuth. Для входа пользователей он передаёт только проверенный адрес клиента из `X-Iori-Gateway-Client-IP`, который устанавливает Envoy. [Маршруты Iori](../../deploy/iori/templates/portal-edge.yaml), [маршруты Kaname](../../deploy/platform/kaname/templates/auth-edge.yaml), [обработка HTTP](../../internal/platformgateway/proxy.go).
+
+| Назначение | Соединение от gateway |
+|---|---|
+| API Iori, включая порталы CLI | HTTPS к `iori-api.prt-iori.svc.cluster.local:443` с CA `backend-servers`. |
+| Вход Kaname | mTLS к `kaname-internal.prt-kaname.svc.cluster.local:9100` с выделенной идентичностью для Login. |
+| OAuth discovery, authorize и token | HTTPS к `kaname.prt-kaname.svc.cluster.local:9096`. |
+| Каталог Kaname | HTTPS к `kaname.prt-kaname.svc.cluster.local:9098`. |
+| Проверка доступа gateway | Внутренний IAM gRPC на `kaname-internal.prt-kaname.svc.cluster.local:9091` и HTTPS introspection на `:9097/internal/tokens/introspect` с отдельной клиентской TLS-идентичностью. Проверки API Iori и каталога имеют разные `aud` и client ID. |
+
+## Как активируется вход пользователей в OpenBao
 
 [openbao-authorization-controller](../../internal/kindidentity/bao_authorization.go) — установочный Job в `prt-openbao`. Вход для workload и параметры двух JWT-методов создаются раньше при инициализации OpenBao. Для пользовательской роли нужен ID зарегистрированного клиента `vault`.
 
@@ -161,4 +228,4 @@ Kubernetes передаёт в `POST` объект `AdmissionReview`. Поле `
 5. [Проверка профиля политик](../../internal/kindidentity/bao_projection_readback.go) читает `GET /v1/sys/mounts/auth/<mount>`. Для четырёх служебных ролей сверяются `GET /v1/auth/iori-projection-cert/certs/<role>`, `GET /v1/sys/policies/acl/<role>` и `GET /v1/identity/entity/name/<role>`. После перепроверки входных ConfigMap Job впервые публикует через PATCH и контрольный GET открытый профиль `prt-iori/openbao-iori-projection-cert-profile`. Совпадающий неизменяемый профиль повторно не записывается.
 6. Во время работы [защищённый маршрут](../../internal/vaultpath/openbao.go) передаёт в OpenBao JWT пользователя вместе с запросом к KV через inline authentication для `auth/iori-kind/login`, роль `kaname`. Права на конкретные объекты проверяются отдельно.
 
-Эти Job не входят в запуск каждой новой реплики. Установочный профиль отличает первичное создание от повторной проверки. Отдельного решения требуют автоматическое восстановление потерянного одноразового ответа Kaname и ротация уже используемых платформенных ключей.
+Установочный Job активации ждёт завершённую квитанцию `vault` и пины Iori. При запуске новой реплики `iori-gateway` повторяется проверка OAuth-регистрации через init-контейнер, а состояние пользовательской роли OpenBao остаётся привязано к опубликованной квитанции.

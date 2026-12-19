@@ -186,12 +186,7 @@
 {{- end -}}
 {{- $trust := include "iori.assignmentBaoTrust" (dict "root" $root "authorities" $authorities) | fromJson -}}
 {{- $files := merge (deepCopy $public) $trust -}}
-{{- $sources := list -}}
-{{- $items := list -}}
-{{- range $file, $authority := $authorities -}}
-  {{- $items = append $items (dict "key" (printf "%s.ca.crt" $authority) "path" $file) -}}
-{{- end -}}
-{{- $sources = append $sources (dict "configMap" (dict "name" "bao-certificates-trust" "items" $items)) -}}
+{{- $sources := include "iori.caIssuerSources" $authorities | fromJsonArray -}}
 {{- range $file, $leaf := $leaves -}}
   {{- $items := list -}}
   {{- $secretName := include "iori.baoCertificateSecret" $leaf -}}
@@ -275,7 +270,7 @@
 {{- end -}}
 
 {{- define "iori.assignmentBaoTrust" -}}
-{{- $bundle := include "iori.baoTrustData" .root | mustFromJson -}}
+{{- $bundle := include "iori.baoTrustData" (dict "root" .root "keys" (include "iori.caIssuerKeys" .authorities | fromJsonArray)) | mustFromJson -}}
 {{- $files := dict -}}
 {{- range $path, $authority := .authorities -}}
   {{- $key := printf "%s.ca.crt" $authority -}}
@@ -325,9 +320,8 @@
       - configMap:
           name: iori-controller-postgres-connections
           items: [{key: {{ .dsn }}, path: {{ .dsn }}}]
-      - secret:
-          name: iori-postgres-ca
-          items: [{key: ca.crt, path: ca.crt}]
+      {{- include "iori.postgresCASource" (dict "projected" (include "iori.useProjectedPins" .root) "cluster" "iori-postgres" "path" "ca.crt")
+            | mustFromJson | list | toYaml | nindent 6 }}
       - secret:
           name: {{ include "iori.baoCertificateSecret" $client.certificate }}
           items: [{key: tls.crt, path: postgres-client.crt}, {key: tls.key, path: postgres-client.key}]

@@ -55,18 +55,15 @@
   {{- $sources = append $sources (dict "secret" (dict "name" (include "iori.baoCertificateSecret" $role) "items" (list (dict "key" "tls.key" "path" $path)))) -}}
 {{- end -}}
 {{- if .authorities -}}
-  {{- $name := "bao-certificates-trust" -}}
-  {{- $trust := include "iori.baoTrustData" .root | mustFromJson -}}
-  {{- $items := list -}}
+  {{- $trust := include "iori.baoTrustData" (dict "root" .root "keys" (include "iori.caIssuerKeys" .authorities | fromJsonArray)) | mustFromJson -}}
   {{- range $path, $authority := .authorities -}}
     {{- $key := printf "%s.ca.crt" $authority -}}
     {{- $pem := get $trust $key -}}
     {{- if not (and (kindIs "string" $pem) (regexMatch `^(-----BEGIN CERTIFICATE-----\r?\n([A-Za-z0-9+/=]+\r?\n)+-----END CERTIFICATE-----[ \t\r\n]*)+$` (trim $pem))) -}}
       {{- fail (printf "OpenBao proxy requires public issuer certificates in bao-certificates-trust/%s" $key) -}}
     {{- end -}}
-    {{- $items = append $items (dict "key" $key "path" $path) -}}
   {{- end -}}
-  {{- $sources = append $sources (dict "configMap" (dict "name" $name "items" $items)) -}}
+  {{- $sources = concat $sources (include "iori.caIssuerSources" .authorities | fromJsonArray) -}}
 {{- end -}}
 {{- $sources | toJson -}}
 {{- end -}}

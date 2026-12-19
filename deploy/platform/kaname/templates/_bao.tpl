@@ -49,8 +49,14 @@
 
 {{- define "kaname-installation.kindBaoVolumes" -}}
 - name: bao-agent-config
-  configMap:
-    name: kaname-bao-agent-config
+  projected:
+    sources:
+      - configMap:
+          name: kaname-bao-agent-config
+          items: [{key: agent.hcl, path: agent.hcl}]
+      - configMap:
+          name: trust-openbao-server
+          items: [{key: ca.crt, path: ca.crt}]
 - name: bao-agent-auth
   projected:
     defaultMode: 0440
@@ -69,7 +75,7 @@
           name: kaname-bao-private-agent-config
           items: [{key: agent.hcl, path: agent.hcl}]
       - configMap:
-          name: kaname-bao-agent-config
+          name: trust-openbao-server
           items: [{key: ca.crt, path: ca.crt}]
 - name: bao-private-agent-auth
   projected:
@@ -82,9 +88,9 @@
   emptyDir: {sizeLimit: 128Mi}
 - name: tls-login-edge-ca
   configMap:
-    name: bao-certificates-trust
+    name: trust-kaname-login-edge
     items:
-      - {key: kaname-login-edge.ca.crt, path: ca.crt}
+      - {key: ca.crt, path: ca.crt}
 {{- end -}}
 
 {{- define "kaname-installation.kindTLSVolumeSource" -}}
@@ -97,7 +103,7 @@ projected:
           - {key: tls.crt, path: tls.crt}
           - {key: tls.key, path: tls.key}
     - configMap:
-        name: bao-certificates-trust
+        name: {{ include "iori.trust.name" .caKey }}
         items:
-          - {key: {{ .caKey }}, path: ca.crt}
+          - {key: ca.crt, path: ca.crt}
 {{- end -}}

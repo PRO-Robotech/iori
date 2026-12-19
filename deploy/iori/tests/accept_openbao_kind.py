@@ -37,6 +37,7 @@ from urllib import parse, request
 
 RELEASES = {
     "prt-cert-manager": ("cert-manager",),
+    "prt-trust-manager": ("trust-manager",),
     "prt-openbao": ("openbao",),
     "prt-cnpg": ("cnpg",),
     "prt-zot": ("zot",),
@@ -58,10 +59,7 @@ def installation_job(namespace, name, count=1):
 # post-install hooks separately and deletes their Pods as part of the hook policy.
 INSTALL_JOBS = (
     installation_job("prt-openbao", "openbao-authorization-controller"),
-    *(installation_job(ns, "bao-certificates-verify") for ns in RELEASES
-      if ns not in ("prt-cert-manager", "prt-openbao")),
-    *(installation_job(ns, "bao-cnpg-profile") for ns in ("prt-kaname", "prt-iori")),
-    installation_job("prt-kyverno", "bao-kyverno-profile"),
+    *(installation_job(ns, "bao-certificates-verify") for ns in ("prt-kaname", "prt-oci-publish", "prt-iori")),
     installation_job("prt-kaname", "iori-kind-identity"),
     *(installation_job(namespace, "bao-agent-keys", 2)
       for namespace in ("prt-envoy", "prt-kaname", "prt-iori")),
@@ -984,20 +982,49 @@ def managed_https_address(raw):
     return tuple(parts)
 
 
+def verified_bundle_ca(source, target, namespace, name, key):
+    """Only published Bundle bytes may establish trust for acceptance traffic."""
+    sm = source.get("metadata", {})
+    ann = sm.get("annotations", {})
+    data = source.get("data", {})
+    original = json.dumps(data, separators=(",", ":"), sort_keys=True).encode("ascii")
+    require(source.get("kind") == "ConfigMap" and source.get("apiVersion") == "v1"
+            and source.get("immutable") is True and not source.get("binaryData")
+            and sm.get("name") == "openbao-trust-source" and sm.get("namespace") == "prt-trust-manager"
+            and managed_https_uid(sm.get("uid")) and sm.get("resourceVersion")
+            and not sm.get("deletionTimestamp") and not sm.get("ownerReferences")
+            and sm.get("labels", {}).get("app.kubernetes.io/managed-by") == "Helm"
+            and ann.get("meta.helm.sh/release-name") == "trust-manager"
+            and ann.get("meta.helm.sh/release-namespace") == "prt-trust-manager"
+            and ann.get("iori.pro-robotech.io/openbao-pki-uid") == sm.get("uid")
+            and ann.get("iori.pro-robotech.io/openbao-pki-sha256") == hashlib.sha256(original).hexdigest(),
+            "expected the sealed trust-manager source for OpenBao")
+    meta = target.get("metadata", {})
+    owners = meta.get("ownerReferences", [])
+    owner = owners[0] if len(owners) == 1 else {}
+    pem = target.get("data", {}).get("ca.crt")
+    require(target.get("kind") == "ConfigMap" and target.get("apiVersion") == "v1"
+            and not target.get("immutable") and not target.get("binaryData") and not meta.get("deletionTimestamp")
+            and meta.get("name") == name and meta.get("namespace") == namespace
+            and managed_https_uid(meta.get("uid")) and meta.get("resourceVersion")
+            and meta.get("labels", {}).get("trust.cert-manager.io/bundle") == name
+            and owner.get("apiVersion") == "trust.cert-manager.io/v1alpha1" and owner.get("kind") == "Bundle"
+            and owner.get("name") == name and managed_https_uid(owner.get("uid"))
+            and owner.get("controller") is True and owner.get("blockOwnerDeletion") is True
+            and isinstance(pem, str) and pem == data.get(key) and len(target["data"]) == 1
+            and MANAGED_HTTPS_PEM.fullmatch(pem.strip().encode("ascii"))
+            and meta.get("annotations", {}).get("trust.cert-manager.io/hash") == hashlib.sha256(pem.encode()).hexdigest(),
+            f"expected the verified public CA in {namespace}/{name}")
+    return pem
+
+
+def read_bundle_ca(read, namespace, name, key):
+    return verified_bundle_ca(read("configmap", "openbao-trust-source", "-n", "prt-trust-manager"),
+                              read("configmap", name, "-n", namespace), namespace, name, key)
+
+
 def expected_managed_https_certificates(read, targets):
-    public = read("configmap", "openbao-ca", "-n", "prt-openbao")
-    transport = public["data"]["ca.crt"]
-    meta = public["metadata"]
-    require(public.get("immutable") is True and not meta.get("deletionTimestamp") and not public.get("binaryData")
-            and meta.get("name") == "openbao-ca" and meta.get("namespace") == "prt-openbao"
-            and meta.get("labels", {}).get("app.kubernetes.io/managed-by") == "Helm"
-            and meta.get("annotations", {}).get("meta.helm.sh/release-name") == "openbao"
-            and meta.get("annotations", {}).get("meta.helm.sh/release-namespace") == "prt-openbao"
-            and set(public["data"]) == {"ca.crt"} and isinstance(transport, str) and transport.startswith("-----BEGIN CERTIFICATE-----"),
-            "expected the immutable Helm-installed OpenBao transport CA")
-    anchors = read("configmap", "openbao-pki", "-n", "prt-openbao")
-    require(anchors.get("immutable") is True and not anchors["metadata"].get("deletionTimestamp")
-            and anchors["data"].get("openbao-server.ca.crt") == transport, "OpenBao transport CA differs from the platform CA")
+    transport = read_bundle_ca(read, "prt-openbao", "trust-openbao-server", "openbao-server.ca.crt")
     expected = {}
     for raw in targets:
         account, project, app, env = managed_https_address(raw)
@@ -1307,10 +1334,10 @@ def verify_public_gateway_runtime_projection(volume):
     require(set(volume) == {"name", "projected"}, "public gateway runtime requires its projected volume")
     sources = volume["projected"].get("sources", [])
     expected = {
-        ("configMap", "bao-certificates-trust"): {
-            "backend-servers.ca.crt": "backend-ca.crt", "kaname-server.ca.crt": "kaname-ca.crt",
-            "kaname-internal.ca.crt": "iam-ca.crt", "kaname-login-edge.ca.crt": "login-ca.crt",
-        },
+        ("configMap", "trust-backend-servers"): {"ca.crt": "backend-ca.crt"},
+        ("configMap", "trust-kaname-server"): {"ca.crt": "kaname-ca.crt"},
+        ("configMap", "trust-kaname-internal"): {"ca.crt": "iam-ca.crt"},
+        ("configMap", "trust-kaname-login-edge"): {"ca.crt": "login-ca.crt"},
         ("secret", "tls-iori-gateway-server"): {"tls.crt": "server.crt", "tls.key": "server.key"},
         ("secret", "tls-iori-gateway-to-kaname-client"): {"tls.crt": "iam.crt", "tls.key": "iam.key"},
         ("secret", "tls-iori-gateway-to-kaname-login-client"): {"tls.crt": "login.crt", "tls.key": "login.key"},
@@ -1493,7 +1520,7 @@ def verify_public_gateway_routes(read):
     hostname = f"{PUBLIC_GATEWAY}.prt-iori.svc.cluster.local"
     require(targets == [{"group": "", "kind": "Service", "name": PUBLIC_GATEWAY, "sectionName": "public"}]
             and tls.get("hostname") == hostname and tls.get("subjectAltNames") == [{"type": "Hostname", "hostname": hostname}]
-            and tls.get("caCertificateRefs") == [{"group": "", "kind": "ConfigMap", "name": "iori-gateway-backend-ca"}]
+            and tls.get("caCertificateRefs") == [{"group": "", "kind": "ConfigMap", "name": "trust-backend-servers"}]
             and not tls.get("wellKnownCACertificates"),
             "public gateway BackendTLSPolicy has an unexpected target or trust profile")
     ancestors = policy.get("status", {}).get("ancestors", [])
@@ -1682,14 +1709,46 @@ def verify_managed_https_issuance(certificate, issued, requester):
         raise AcceptanceFailure("managed HTTPS issuance has invalid public certificate encoding") from None
 
 
+def verify_trust_manager_identity(pair):
+    dns = "trust-manager.prt-trust-manager.svc"
+    require(len(pair) == 2 and {item["kind"] for item in pair} == {"Issuer", "Certificate"},
+            "expected exactly the trust-manager webhook issuer and certificate")
+    for obj in pair:
+        meta, spec = obj["metadata"], obj["spec"]
+        labels, annotations = meta.get("labels", {}), meta.get("annotations", {})
+        require(obj.get("apiVersion") == "cert-manager.io/v1" and meta.get("name") == "trust-manager"
+                and meta.get("namespace") == "prt-trust-manager" and not meta.get("deletionTimestamp")
+                and labels.get("app.kubernetes.io/managed-by") == "Helm"
+                and annotations.get("meta.helm.sh/release-name") == "trust-manager"
+                and annotations.get("meta.helm.sh/release-namespace") == "prt-trust-manager"
+                and any(c["type"] == "Ready" and c["status"] == "True"
+                        and c.get("observedGeneration", meta["generation"]) == meta["generation"]
+                        for c in obj.get("status", {}).get("conditions", [])),
+                "expected a current Helm-owned trust-manager webhook identity")
+        if obj["kind"] == "Issuer":
+            require(spec == {"selfSigned": {}}, "unexpected trust-manager webhook issuer")
+        else:
+            require(spec.get("secretName") == "trust-manager-tls" and spec.get("commonName") == dns
+                    and spec.get("dnsNames") == [dns] and spec.get("revisionHistoryLimit") == 1
+                    and spec.get("issuerRef") == {"name": "trust-manager", "kind": "Issuer", "group": "cert-manager.io"}
+                    and not any(spec.get(k) for k in ("isCA", "ipAddresses", "uris", "emailAddresses", "otherNames"))
+                    and spec.get("privateKey", {}).get("rotationPolicy") == "Always"
+                    and spec.get("secretTemplate", {}).get("annotations") == {"cert-manager.io/allow-direct-injection": "true"}
+                    and set(spec.get("usages", ())) <= {"digital signature", "key encipherment", "server auth"},
+                    "unexpected trust-manager webhook certificate profile")
+
+
 def verify_installed_certificates(items, managed=None):
     counts = {"prt-iori": 36, "prt-kaname": 9, "prt-openbao": 4, "prt-envoy": 4,
               "prt-cnpg": 1, "prt-zot": 2, "prt-oci-publish": 2, "prt-observability": 1, "prt-kyverno": 2}
     issuers, references, leaves, outputs = set(), set(), set(), set()
-    system, dynamic = [], []
+    system, dynamic, trust_manager = [], [], []
     for obj in items:
         meta, spec = obj["metadata"], obj["spec"]
         ns, name = meta["namespace"], meta["name"]
+        if ns == "prt-trust-manager":
+            trust_manager.append(obj)
+            continue
         if ns not in counts:
             require(managed, "unexpected namespace in certificate inventory")
             dynamic.append(obj)
@@ -1722,6 +1781,7 @@ def verify_installed_certificates(items, managed=None):
             require((ns, name) == ("prt-openbao", "tls-openbao-bootstrap-ca"), "unexpected certificate authority")
             role = "ca"
         require(name.startswith("tls-") and name.endswith("-" + role), f"{ns}/{name} differs from its certificate usage")
+    verify_trust_manager_identity(trust_manager)
     require(not any(counts.values()) and len(leaves) == len(outputs) == len(issuers) == 61 and issuers == references,
             "unexpected certificate, output or issuer inventory")
     require(len(system) == 2 * len(leaves) and certificate_bindings_digest(system) == CERTIFICATE_BINDINGS_SHA256,
@@ -1929,8 +1989,7 @@ def verify_admission_transport(runner):
         read("-n", "prt-openbao", "get", "daemonsets.apps")["items"],
     )
     verify_admission_network(read("-n", "prt-iori", "get", "networkpolicy", "iori-controller")["spec"])
-    trust = read("-n", "prt-iori", "get", "configmap", "bao-certificates-trust")
-    root = trust["data"]["root.crt"]
+    root = read_bundle_ca(lambda *args: read("get", *args), "prt-iori", "trust-openbao-root", "root.crt")
     configs = [read("get", kind.lower() + "s.admissionregistration.k8s.io", ADMISSION_SERVICE)
                for kind in ADMISSION_PATHS]
     verify_admission_bundles(configs, root)
@@ -2159,7 +2218,7 @@ class Acceptance:
         releases = json.loads(output("helm", "--kube-context", context, "list", "-A", "-o", "json"))
         expected = {(namespace, name, "deployed") for namespace, names in RELEASES.items() for name in names}
         actual = {(release["namespace"], release["name"], release["status"]) for release in releases}
-        require(len(releases) == len(RELEASES) == 10 and actual == expected, "expected release inventory is not deployed")
+        require(len(releases) == len(RELEASES) == 11 and actual == expected, "expected release inventory is not deployed")
         require(all(str(release.get("revision")) == "1" for release in releases), "expected first Helm revisions")
         self.phase(f"verify {len(INSTALL_JOBS)} completed installation Jobs and their Helm owners")
         self.verify_install_jobs()
@@ -2182,8 +2241,9 @@ class Acceptance:
             stack.enter_context(port_forward(*admin, CALLBACK_PORT, CALLBACK_PORT))
             iori_port = stack.enter_context(port_forward(*gateway, 443))
             kaname_port = stack.enter_context(port_forward(*gateway, 9096))
-            public = self.read_kube("-n", "prt-iori", "get", "configmap", "iori-admin-public")
-            browser_settings = (public["data"]["public-gateway-ca.crt"], iori_port, kaname_port)
+            ca = read_bundle_ca(lambda *args: self.read_kube("get", *args), "prt-iori",
+                                "trust-public-gateway", "public-gateway.ca.crt")
+            browser_settings = (ca, iori_port, kaname_port)
             attach = (str(client), "admin", "attach", "--port", str(admin_port))
             scenarios = ACCEPTANCE_SCENARIOS if scenario == "all" else (scenario,)
             for current in scenarios:
@@ -2206,7 +2266,7 @@ class Acceptance:
         print("PASS OpenBao Kind acceptance", flush=True)
 
     def verify_certificate_inventory(self, managed_https_routes):
-        self.phase("verify 61 ready certificates and issuers, including 36 in prt-iori and 9 in prt-kaname")
+        self.phase("verify 61 platform certificate pairs and the separate trust-manager webhook identity")
         certificates = self.read_kube("get", "certificates.cert-manager.io,issuers.cert-manager.io", "-A")["items"]
         if managed_https_routes:
             managed = expected_managed_https_certificates(lambda *args: self.read_kube("get", *args), managed_https_routes)
@@ -2589,13 +2649,7 @@ class Acceptance:
         dns = route + MANAGED_HTTPS_ENVOY_DNS
         require(self.confirmed_managed_https_routes.get(address, dns) == dns,
                 "managed HTTPS hostname changed for the same address")
-        platform = read("configmap", "openbao-pki", "-n", "prt-openbao", stage="trust")
-        trust = read("configmap", "bao-certificates-trust", "-n", "prt-iori", stage="trust")
-        root = platform["data"]["root.crt"]
-        require(platform.get("immutable") is True and not platform["metadata"].get("deletionTimestamp")
-                and trust.get("immutable") is True and not trust["metadata"].get("deletionTimestamp")
-                and trust["data"].get("root.crt") == root and MANAGED_HTTPS_PEM.fullmatch(root.strip().encode("ascii")),
-                "managed HTTPS trust does not match the immutable public OpenBao root")
+        root = read_bundle_ca(lambda *args: read(*args, stage="trust"), "prt-iori", "trust-openbao-root", "root.crt")
         requester = read("serviceaccount", "cert-manager", "-n", "prt-cert-manager", stage="certificate_requester")
         requester_meta = requester["metadata"]
         require(requester.get("kind") == "ServiceAccount" and requester_meta.get("namespace") == "prt-cert-manager"

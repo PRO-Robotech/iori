@@ -148,7 +148,6 @@
   {{- $_ := set $bindings (printf "openBao.%s" $key) $value -}}
 {{- end -}}
 {{- $trust := include "iori.apiBaoTrust" . | mustFromJson -}}
-{{- $_ := set $bindings "trust.backend" (get $trust "backend-servers-ca.crt") -}}
 {{- $deliveryCA := printf "sha256:%s" (sha256sum (get $trust "backend-servers-ca.crt")) -}}
 {{- $_ := set $bindings "pins.workloadDeliveryCA" $deliveryCA -}}
 {{- $descriptor := required "missing public registration descriptor" (.Files.Get "files/kind/kaname-registration.pb") -}}

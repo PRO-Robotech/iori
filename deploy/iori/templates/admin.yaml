@@ -21,6 +21,7 @@
 {{- end -}}
 {{- $labels := include "iori.adminLabels" . | fromJson -}}
 {{- $tunnel := (.Values.kindApplication | default dict).enabled | default false -}}
+{{- $publicName := ternary "iori-admin-workload-public" "iori-admin-public" $tunnel -}}
 {{- $roleName := ternary "iori-admin-session" "iori-admin-exec" $tunnel -}}
 {{- if not (and (kindIs "map" $admin.userScenarios) (kindIs "bool" $admin.userScenarios.enabled) (eq (len $admin.userScenarios) 1)) -}}
   {{- fail "admin.userScenarios accepts only a boolean enabled flag" -}}
@@ -29,6 +30,7 @@
 {{- $login := dict -}}
 {{- $network := dict -}}
 {{- $public := dict -}}
+{{- $publicCAs := dict "public-gateway-ca.crt" "public-gateway.ca.crt" "kaname-ca.crt" "kaname-server.ca.crt" -}}
 {{- $vars := dict -}}
 {{- if $users -}}
   {{- $login = include "iori.apiCLILogin" . | fromJson -}}
@@ -91,7 +93,7 @@
     {{- if not (regexMatch `^(-----BEGIN CERTIFICATE-----\n[A-Za-z0-9+/=\n]+\n-----END CERTIFICATE-----\n?)+$` $pem) -}}
       {{- fail (printf "admin requires only public certificates in %s" $key) -}}
     {{- end -}}
-    {{- $_ := set $public $key $pem -}}
+    {{- if not $tunnel -}}{{- $_ := set $public $key $pem -}}{{- end -}}
   {{- end -}}
   {{- $vars = dict "CA_FILE" "/etc/iori-admin/public-gateway-ca.crt" "KANAME_CA_FILE" "/etc/iori-admin/kaname-ca.crt"
                   "READER_ID" "svadb6b252c4ed0dc58f" "CONTROLLER_ID" $controllerID
@@ -104,7 +106,7 @@
   {{- if $tunnel -}}
     {{- $bundle := dict -}}
     {{- if include "iori.useProjectedPins" . -}}
-      {{- $bundle = include "iori.baoTrustData" . | mustFromJson -}}
+      {{- $bundle = include "iori.baoTrustData" (dict "root" . "keys" (list "root.crt")) | mustFromJson -}}
     {{- else -}}
       {{- $bundle = include "iori.kindPublicConfig" (dict "namespace" "prt-iori" "name" "bao-certificates-trust" "release" "bao-certificates") | mustFromJson -}}
     {{- end -}}
@@ -112,14 +114,14 @@
     {{- if not (and (kindIs "string" $routeCA) (regexMatch "^-----BEGIN CERTIFICATE-----\r?\n([A-Za-z0-9+/=]+\r?\n)+-----END CERTIFICATE-----[ \t\r\n]*$" $routeCA)) -}}
       {{- fail "Kind admin requires the OpenBao signing root in bao-certificates-trust/root.crt" -}}
     {{- end -}}
-    {{- $_ := set $public "managed-https-root.crt" $routeCA -}}
+    {{- $_ := set $publicCAs "managed-https-root.crt" "root.crt" -}}
     {{- $_ := set $vars "ROUTE_CA_FILE" "/etc/iori-admin/managed-https-root.crt" -}}
     {{- $_ := set $vars "INSTALLATION_ID" .Values.installationId -}}
   {{- end -}}
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: iori-admin-public
+  name: {{ $publicName }}
   namespace: prt-iori
 immutable: true
 data: {{ $public | toYaml | nindent 2 }}
@@ -178,14 +180,26 @@ spec:
         - name: workspace
           emptyDir: {medium: Memory, sizeLimit: 16Mi}
         - name: public
-          configMap: {name: iori-admin-public, defaultMode: 0444}
+          {{- if $tunnel }}
+          projected:
+            defaultMode: 0444
+            sources:
+              - configMap:
+                  name: {{ $publicName }}
+                  items: [{key: workload.pem, path: workload.pem}]
+              {{- include "iori.caBundleSources" $publicCAs | fromJsonArray | toYaml | nindent 14 }}
+          {{- else }}
+          configMap:
+            name: {{ $publicName }}
+            defaultMode: 0444
+          {{- end }}
         - name: mailbox-ca
           configMap:
-            name: bao-certificates-trust
+            name: {{ include "iori.caBundleName" "kaname-server.ca.crt" }}
             defaultMode: 0444
             optional: true
             items:
-              - {key: kaname-server.ca.crt, path: kaname-server.ca.crt}
+              - {key: ca.crt, path: kaname-server.ca.crt}
       {{- end }}
       nodeSelector:
         kubernetes.io/os: linux
@@ -205,7 +219,7 @@ spec:
           {{- if $users }}
           volumeMounts:
             - {name: workspace, mountPath: /work, subPath: private}
-            {{- range $file, $_ := $public }}
+            {{- range $file := concat (keys $public) (keys $publicCAs) | sortAlpha }}
             - {name: public, mountPath: {{ printf "/etc/iori-admin/%s" $file | quote }}, subPath: {{ $file | quote }}, readOnly: true}
             {{- end }}
             - {name: mailbox-ca, mountPath: /etc/iori-admin-mailbox, readOnly: true}

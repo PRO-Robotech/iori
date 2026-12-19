@@ -1,0 +1,41 @@
+global:
+  rbac:
+    create: false
+    aggregateClusterRoles: false
+
+trust-manager:
+  namespace: prt-trust-manager
+  nameOverride: trust-manager
+  replicaCount: 1
+  image:
+    repository: 172.18.0.1:30555/iori/upstream/quay.io/jetstack/trust-manager
+    digest: sha256:5540fc21fd49a048fae2eab303ee35425497f936838f7d9cd91cc01430c21a45
+  nodeSelector:
+    kubernetes.io/os: linux
+    kubernetes.io/arch: amd64
+  automountServiceAccountToken: true
+  serviceAccount:
+    create: true
+    name: trust-manager
+    automountServiceAccountToken: false
+  secretTargets:
+    enabled: false
+    authorizedSecretsAll: false
+    authorizedSecrets: []
+  defaultPackage:
+    enabled: false
+  filterNonCACerts:
+    enabled: true
+  filterExpiredCertificates:
+    enabled: true
+  app:
+    leaderElection:
+      enabled: false
+    trust:
+      namespace: prt-trust-manager
+    webhook:
+      tls:
+        helmCert:
+          enabled: false
+        approverPolicy:
+          enabled: false

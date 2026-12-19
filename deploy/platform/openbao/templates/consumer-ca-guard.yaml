@@ -1,0 +1,66 @@
+{{- /* Install the guard before any consumer Role can authorize a write.
+       A second server-side apply after a racing create is an UPDATE and
+       must never overwrite an existing CA. */ -}}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: openbao-consumer-cas
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    matchPolicy: Exact
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE, DELETE]
+        resources: [secrets]
+        scope: Namespaced
+  matchConditions:
+    - name: ca-manager-or-public-ca
+      expression: >-
+        request.userInfo.username == 'system:serviceaccount:prt-openbao:openbao-platform-controller' ||
+        (request.namespace in ['prt-iori','prt-kaname','prt-kyverno'] &&
+         (request.operation == 'DELETE' ? oldObject.metadata.name : object.metadata.name) in
+          ['iori-postgres-ca','kaname-postgres-ca','iori-kyverno-svc.prt-kyverno.svc.kyverno-tls-ca',
+           'kyverno-cleanup-controller.prt-kyverno.svc.kyverno-tls-ca'])
+  variables:
+    - name: name
+      expression: "request.operation == 'DELETE' ? oldObject.metadata.name : object.metadata.name"
+    - name: manager
+      expression: "request.userInfo.username == 'system:serviceaccount:prt-openbao:openbao-platform-controller'"
+    - name: destination
+      expression: >-
+        (request.namespace == 'prt-iori' && variables.name == 'iori-postgres-ca') ||
+        (request.namespace == 'prt-kaname' && variables.name == 'kaname-postgres-ca') ||
+        (request.namespace == 'prt-kyverno' && variables.name in
+          ['iori-kyverno-svc.prt-kyverno.svc.kyverno-tls-ca',
+           'kyverno-cleanup-controller.prt-kyverno.svc.kyverno-tls-ca'])
+    - name: key
+      expression: "request.namespace == 'prt-kyverno' ? 'tls.crt' : 'ca.crt'"
+  validations:
+    - expression: >-
+        (!variables.manager && !variables.destination) ||
+        (request.operation == 'DELETE' && !variables.manager && namespaceObject != null &&
+         namespaceObject.status.phase == 'Terminating') ||
+        (request.operation == 'CREATE' && variables.manager && variables.destination &&
+         object.metadata.namespace == request.namespace &&
+         (!has(object.metadata.generateName) || object.metadata.generateName == '') &&
+         (!has(object.metadata.ownerReferences) || size(object.metadata.ownerReferences) == 0) &&
+         (!has(object.metadata.finalizers) || size(object.metadata.finalizers) == 0) &&
+         (!has(object.metadata.annotations) || size(object.metadata.annotations) == 0) &&
+         has(object.metadata.labels) &&
+         object.metadata.labels == {'app.kubernetes.io/managed-by': 'openbao-platform-controller'} &&
+         has(object.immutable) && object.immutable && object.type == 'Opaque' &&
+         (!has(object.stringData) || size(object.stringData) == 0) && has(object.data) &&
+         size(object.data) == 1 && variables.key in object.data &&
+         size(dyn(object.data[variables.key])) > 0)
+      message: Only the OpenBao platform controller can create an immutable public CA for CNPG or Kyverno.
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: openbao-consumer-cas
+spec:
+  policyName: openbao-consumer-cas
+  validationActions: [Deny]

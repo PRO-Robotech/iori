@@ -23,23 +23,6 @@
 {{- if and $envoy (hasSuffix "@sha256:2a44052a88f02ae07e693543b19f88a8b800e6487433b9ec63d3eefff05cf9fd" $envoyImage) -}}
   {{- fail "gateway-helm.global.images.envoyGateway.image must support the Envoy HMAC file" -}}
 {{- end -}}
-{{- $ca := lookup "v1" "ConfigMap" "prt-openbao" "openbao-ca" | default dict -}}
-{{- $caMeta := $ca.metadata | default dict -}}
-{{- $caAnnotations := $caMeta.annotations | default dict -}}
-{{- $caLabels := $caMeta.labels | default dict -}}
-{{- if not (and $ca.immutable (eq $caMeta.name "openbao-ca") (eq $caMeta.namespace "prt-openbao")
-                (not $caMeta.deletionTimestamp) (empty $caMeta.ownerReferences) (empty $ca.binaryData)
-                (eq (get $caAnnotations "meta.helm.sh/release-name") "openbao")
-                (eq (get $caAnnotations "meta.helm.sh/release-namespace") "prt-openbao")
-                (eq (get $caLabels "app.kubernetes.io/managed-by") "Helm")) -}}
-  {{- fail "ConfigMap prt-openbao/openbao-ca must be immutable and owned by Helm release openbao" -}}
-{{- end -}}
-{{- $caData := $ca.data | default dict -}}
-{{- $pem := get $caData "ca.crt" -}}
-{{- if not (and (eq (len $caData) 1) (kindIs "string" $pem)
-                (regexMatch `^(-----BEGIN CERTIFICATE-----\r?\n([A-Za-z0-9+/=]+\r?\n)+-----END CERTIFICATE-----[ \t\r\n]*)+$` (trim $pem))) -}}
-  {{- fail "ConfigMap prt-openbao/openbao-ca must contain only public PEM ca.crt" -}}
-{{- end -}}
 {{- $state := lookup "v1" "ConfigMap" $namespace $stateName | default dict -}}
 {{- if $state -}}
   {{- $metadata := $state.metadata | default dict -}}
@@ -83,7 +66,6 @@ metadata:
   namespace: {{ $namespace }}
 immutable: true
 data:
-  ca.crt: {{ $pem | quote }}
   {{- if $envoy }}
   envoy-image: {{ $envoyImage | quote }}
   {{- end }}
@@ -129,7 +111,6 @@ metadata:
   namespace: {{ $namespace }}
 immutable: true
 data:
-  ca.crt: {{ $pem | quote }}
   agent.hcl: |
     log_level = "warn"
     exit_after_auth = true
@@ -346,8 +327,14 @@ spec:
             medium: Memory
             sizeLimit: 1Mi
         - name: agent-config
-          configMap:
-            name: {{ $configName }}
+          projected:
+            sources:
+              - configMap:
+                  name: {{ $configName }}
+                  items: [{key: agent.hcl, path: agent.hcl}]
+              - configMap:
+                  name: trust-openbao-server
+                  items: [{key: ca.crt, path: ca.crt}]
         - name: agent-auth
           projected:
             defaultMode: 0440

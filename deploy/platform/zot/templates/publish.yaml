@@ -1,6 +1,5 @@
 {{- $name := "iori-launch-publisher" -}}
 {{- $signer := "tls-launch-publisher" -}}
-{{- $signerTrust := "bao-certificates-trust" -}}
 {{- $namespace := "prt-zot" -}}
 {{- if not (and .Release.IsInstall (eq .Release.Name "zot") (eq .Release.Namespace $namespace)) -}}
   {{- fail "Carrier publication requires a fresh zot release in prt-zot" -}}
@@ -39,7 +38,7 @@
 {{- $pki := include "iori.platform.pki" . | mustFromJson -}}
 {{- range $key := list "root.crt" "image-signing.ca.crt" -}}
   {{- if not (regexMatch (printf `^%s$` $certificatePEM) (get $pki $key | trim)) -}}
-    {{- fail (printf "launch-publisher requires one public PEM certificate in bao-certificates-trust/%s" $key) -}}
+    {{- fail (printf "launch-publisher requires one public PEM certificate from the trust-manager Bundle for %s" $key) -}}
   {{- end -}}
 {{- end -}}
 {{- $kube := lookup "v1" "Service" "default" "kubernetes" -}}
@@ -239,7 +238,7 @@ spec:
             items: [{key: source-ca.crt, path: ca.crt}]
         - name: zot-ca
           configMap:
-            name: zot-ca
+            name: trust-zot-server
             items: [{key: ca.crt, path: ca.crt}]
         - name: signer
           secret:
@@ -247,9 +246,14 @@ spec:
             defaultMode: 0440
             items: [{key: tls.key, path: tls.key}, {key: tls.crt, path: tls.crt}]
         - name: signer-trust
-          configMap:
-            name: {{ $signerTrust }}
-            items: [{key: root.crt, path: root.crt}, {key: image-signing.ca.crt, path: ca.crt}]
+          projected:
+            sources:
+              - configMap:
+                  name: trust-openbao-root
+                  items: [{key: ca.crt, path: root.crt}]
+              - configMap:
+                  name: trust-image-signing
+                  items: [{key: ca.crt, path: ca.crt}]
         - name: zot-identity
           projected:
             defaultMode: 0440

@@ -1,0 +1,69 @@
+{{- $targets := include "iori.trust.distribution" . | mustFromJson -}}
+{{- $names := list -}}
+{{- range $key, $namespaces := $targets -}}
+{{- $name := include "iori.trust.name" $key -}}
+{{- $names = append $names $name }}
+---
+apiVersion: trust.cert-manager.io/v1alpha1
+kind: Bundle
+metadata:
+  name: {{ $name }}
+spec:
+  sources:
+    - configMap:
+        name: openbao-trust-source
+        key: {{ $key }}
+  target:
+    configMap:
+      key: ca.crt
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: In
+          values: {{ $namespaces | toJson }}
+{{- end }}
+---
+{{/* The pinned Kaname dependency consumes this exact ConfigMap and key. */}}
+{{- $names = append $names "bao-certificates-trust" }}
+apiVersion: trust.cert-manager.io/v1alpha1
+kind: Bundle
+metadata:
+  name: bao-certificates-trust
+spec:
+  sources:
+    - configMap:
+        name: openbao-trust-source
+        key: kaname-postgres.ca.crt
+  target:
+    configMap:
+      key: kaname-postgres.ca.crt
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: In
+          values: [prt-kaname]
+---
+{{/* The vendor sets blockOwnerDeletion on Bundle-owned targets. Kubernetes
+     checks update access on the precise owner's finalizers subresource. */}}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: trust-manager-platform-owners
+rules:
+  - apiGroups: [trust.cert-manager.io]
+    resources: [bundles/finalizers]
+    verbs: [update]
+    resourceNames: {{ $names | sortAlpha | toJson }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: trust-manager-platform-owners
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: trust-manager-platform-owners
+subjects:
+  - {kind: ServiceAccount, name: trust-manager, namespace: prt-trust-manager}
+---
+{{ include "iori.trust.writers" . }}

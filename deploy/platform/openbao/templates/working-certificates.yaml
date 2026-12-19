@@ -152,20 +152,19 @@ spec:
             defaultMode: 0444
             sources:
               - configMap:
-                  name: openbao-pki
-                  items:
-                    - {key: root.crt, path: root.crt}
-                    {{- range $roles }}
-                    - {key: {{ .authority }}.ca.crt, path: {{ .name }}.issuer.crt}
-                    {{- end }}
+                  name: trust-openbao-root
+                  items: [{key: ca.crt, path: root.crt}]
+              {{- range $roles }}
               - configMap:
-                  name: openbao-ca
-                  items:
-                    - {key: ca.crt, path: openbao-transport.ca.crt}
+                  name: trust-{{ .authority }}
+                  items: [{key: ca.crt, path: {{ .name }}.issuer.crt}]
+              {{- end }}
               - configMap:
-                  name: openbao-bootstrap-ca
-                  items:
-                    - {key: ca.crt, path: openbao-bootstrap-ca.crt}
+                  name: trust-openbao-server
+                  items: [{key: ca.crt, path: openbao-transport.ca.crt}]
+              - secret:
+                  name: iori-kind-openbao-ca
+                  items: [{key: tls.crt, path: openbao-bootstrap-ca.crt}]
               - secret:
                   name: openbao-tls
                   items:

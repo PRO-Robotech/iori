@@ -257,14 +257,17 @@ spec:
                   items: [{key: ca.crt, path: ca.crt}]
         - name: openbao-trust
           configMap:
-            name: openbao-pki
-            items: [{key: openbao-server.ca.crt, path: ca.crt}]
+            name: trust-openbao-server
+            items: [{key: ca.crt, path: ca.crt}]
         - name: openbao-pki
-          configMap:
-            name: openbao-pki
-            items:
-              - {key: root.crt, path: root.crt}
-              - {key: controller-client.ca.crt, path: controller-client.ca.crt}
+          projected:
+            sources:
+              - configMap:
+                  name: trust-openbao-root
+                  items: [{key: ca.crt, path: root.crt}]
+              - configMap:
+                  name: trust-controller-client
+                  items: [{key: ca.crt, path: controller-client.ca.crt}]
         - name: state
           persistentVolumeClaim:
             claimName: {{ $pvc }}

@@ -756,8 +756,8 @@ class ProxyRenderTests(unittest.TestCase):
         self.assertIn({"secret": {"name": certificate, "items": [
             {"key": "tls.crt", "path": leaf + ".crt"}, {"key": "tls.key", "path": leaf + ".key"},
         ]}}, sources)
-        self.assertIn({"configMap": {"name": "bao-certificates-trust",
-                                  "items": [{"key": "iori-postgres.anchor.crt", "path": "postgres-ca.crt"}]}}, sources)
+        self.assertIn({"configMap": {"name": "trust-iori-postgres-anchor",
+                                  "items": [{"key": "ca.crt", "path": "postgres-ca.crt"}]}}, sources)
 
     def assert_postgres_projection(self, sources, connection, user, path, mount, leaf="postgres-client", ca=True):
         key = f"{connection}.dsn"
@@ -992,7 +992,7 @@ class ProxyRenderTests(unittest.TestCase):
         self.assertNotIn("tls-iori-wal-genesis-to-postgres-client", reader)
         self.assertIn("tls-iori-wal-genesis-to-postgres-client", genesis)
         config = refs("material", "configMap")
-        self.assertEqual(config["bao-certificates-trust"], [{"key": "proxy-client.ca.crt", "path": "client-ca.crt"}])
+        self.assertEqual(config["trust-proxy-client"], [{"key": "ca.crt", "path": "client-ca.crt"}])
         material, = [name for name in config if name.startswith("iori-wal-owner-config-")]
         self.assertEqual(config[material], [{"key": "config.json", "path": "config.json"}])
         self.assertEqual(refs("genesis-material", "configMap")[material], [{"key": "genesis.json", "path": "config.json"}])
@@ -1338,6 +1338,46 @@ class ProxyRenderTests(unittest.TestCase):
         native = api["vaultProjectionAuthority"]["nativeWorkloads"]
         self.assertEqual(native["runtimeCallerUri"], separate_target)
         self.assertEqual(native["proofCallerUri"], PROXY_TO_API_URI)
+
+    def test_platform_zot_reader_projects_the_named_bundle(self):
+        chart = Path(self.work.name) / "zot-trust-projection"
+        chart.mkdir()
+        (chart / "Chart.yaml").write_text("apiVersion: v2\nname: zot-trust-projection\nversion: 0.1.0\n")
+        templates = chart / "templates"
+        templates.mkdir()
+        for name in ("_private-adapter.tpl", "_ca-projections.tpl", "_bao-api-materials.tpl", "wal/_genesis.tpl"):
+            (templates / Path(name).name).write_text((CHART / "templates" / name).read_text())
+        (templates / "zot.yaml").write_text('''
+{{- define "iori.trust.pem" -}}
+{{- if ne . "zot-server.ca.crt" -}}
+  {{- fail "expected the Zot server CA inventory key" -}}
+{{- end -}}
+{{- toString . -}}
+{{- end -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: zot-reader
+data:
+  profile.json: {{ include "iori.nativeZotRegistry" (dict "root" . "mount" "/run/registry" "namespace" "prt-iori") | quote }}
+''')
+        values = {
+            "kindApplication": {"enabled": True, "unifiedInstallation": True},
+        }
+        del self.server.documents[ZOT_CA_PATH]
+        docs = self.render(values, release="iori", chart=chart)
+        data = docs["ConfigMap", "zot-reader"]["data"]
+        self.assertNotIn("-----BEGIN CERTIFICATE-----", data["profile.json"])
+        self.assertEqual(json.loads(data["profile.json"]), {
+            "config": {"origin": ZOT_ORIGIN, "caFile": "/run/registry/zot-ca.crt",
+                       "bearerTokenFile": "/run/registry/zot-registry-token"},
+            "files": {},
+            "projectedSources": [
+                {"configMap": {"name": "trust-zot-server", "items": [{"key": "ca.crt", "path": "zot-ca.crt"}]}},
+                ZOT_TOKEN,
+            ],
+        })
+        self.assertNotIn(ZOT_CA_PATH, self.server.requests)
 
     def test_native_workload_profiles_project_distinct_zot_token_paths(self):
         values = self.install_vault_fixture(workload_contracts=True, workload_guard=True)

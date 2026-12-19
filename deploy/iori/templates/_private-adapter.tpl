@@ -2,6 +2,12 @@
 {{- if ne .namespace "prt-iori" -}}
 {{- fail "the installed Zot reader identities require the prt-iori namespace" -}}
 {{- end -}}
+{{- $files := dict -}}
+{{- $sources := list -}}
+{{- if include "iori.useProjectedPins" .root -}}
+  {{- $_ := include "iori.trust.pem" "zot-server.ca.crt" -}}
+  {{- $sources = include "iori.caIssuerSources" (dict "zot-ca.crt" "zot-server") | fromJsonArray -}}
+{{- else -}}
 {{- $ca := lookup "v1" "ConfigMap" "prt-zot" "zot-ca" -}}
 {{- if not (and $ca (eq $ca.apiVersion "v1") (eq $ca.kind "ConfigMap") (kindIs "bool" $ca.immutable) $ca.immutable
                  (eq $ca.metadata.name "zot-ca") (eq $ca.metadata.namespace "prt-zot") (not $ca.metadata.deletionTimestamp)
@@ -14,10 +20,12 @@
 {{- if not (and (eq (len ($ca.data | default dict)) 1) (not $ca.binaryData) (kindIs "string" $trust) (not (empty (trim $trust)))) -}}
 {{- fail "the Zot CA must contain only ca.crt" -}}
 {{- end -}}
+{{- $_ := set $files "zot-ca.crt" $trust -}}
+{{- end -}}
 {{- $origin := "https://zot.prt-zot.svc.cluster.local:5000" -}}
 {{- $path := "zot-registry-token" -}}
 {{- dict "config" (dict "origin" $origin "caFile" (printf "%s/zot-ca.crt" .mount) "bearerTokenFile" (printf "%s/%s" .mount $path))
-       "files" (dict "zot-ca.crt" $trust) "projectedSources" (list (dict "serviceAccountToken"
+       "files" $files "projectedSources" (append $sources (dict "serviceAccountToken"
            (dict "audience" (printf "%s/registry-read" $origin) "expirationSeconds" 600 "path" $path))) | toJson -}}
 {{- end -}}
 

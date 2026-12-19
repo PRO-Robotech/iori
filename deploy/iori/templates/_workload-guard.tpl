@@ -132,10 +132,8 @@ https://iori-workload-delivery-owner.prt-iori.svc.cluster.local
 {{- end -}}
 {{- $openbao := "https://openbao.prt-openbao.svc.cluster.local:8200" -}}
 {{- $audience := printf "%s/workload" $openbao -}}
-{{- $baoCA := include "iori.vaultProjectionReadbackSource" (dict "kind" "ConfigMap" "name" "openbao-ca" "release" "openbao"
-    "keys" (list "ca.crt")) | fromJson -}}
-{{- $bootstrap := include "iori.vaultProjectionReadbackSource" (dict "kind" "ConfigMap" "name" "openbao-iori-jwt-bootstrap" "release" "openbao"
-    "keys" (list "jwt-config.json" "jwt-workload-role.json")) | fromJson -}}
+{{- $baoCA := include "iori.projectionOpenBaoCA" . -}}
+{{- $bootstrap := include "iori.baoJWTBootstrap" (dict "root" . "keys" (list "jwt-workload-role.json")) | mustFromJson -}}
 {{- $issuer := dig "bound_issuer" "" (mustFromJson (get $bootstrap.data "jwt-config.json")) -}}
 {{- $installedRole := mustFromJson (get $bootstrap.data "jwt-workload-role.json") -}}
 {{- if not (and $issuer (eq (get $installedRole "bound_audiences") $audience)
@@ -242,7 +240,12 @@ https://iori-workload-delivery-owner.prt-iori.svc.cluster.local
 {{- end -}}
 {{- $files = mergeOverwrite $files $zot.files -}}
 {{- $_ := set $cfg "nativeObservation" (include "iori.nativeWorkloadObservation" (dict "root" . "config" $cfg.nativeObservation "mount" $mount "wal" $cfg.wal) | fromJson) -}}
-{{- $_ := set $files "openbao-ca.crt" (get $baoCA.data "ca.crt") -}}
+{{- if (.Values.kindApplication | default dict).enabled -}}
+  {{- $sources = concat $sources (include "iori.caIssuerSources" (dict "openbao-ca.crt" "openbao-server") | fromJsonArray) -}}
+  {{- $paths = append $paths "openbao-ca.crt" -}}
+{{- else -}}
+  {{- $_ := set $files "openbao-ca.crt" $baoCA -}}
+{{- end -}}
 {{- $materialConfig := deepCopy $cfg -}}
 {{- $_ := unset $materialConfig.nativeObservation.registry "bearerTokenFile" -}}
 {{- include "iori.nativeWorkloadMaterialPaths" (dict "value" $materialConfig "mount" $mount

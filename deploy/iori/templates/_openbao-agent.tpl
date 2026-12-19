@@ -16,6 +16,9 @@ ghcr.io/openbao/openbao:2.7.3@sha256:b9418c63e2185157d8ee8689a8a93265d5aadad677d
 {{- end -}}
 
 {{- define "iori.openBaoAgentCA" -}}
+{{- if include "iori.useProjectedPins" . -}}
+  {{- include "iori.trust.pem" "openbao-server.ca.crt" -}}
+{{- else -}}
 {{- $ca := lookup "v1" "ConfigMap" "prt-openbao" "openbao-ca" | default dict -}}
 {{- $meta := $ca.metadata | default dict -}}
 {{- $annotations := $meta.annotations | default dict -}}
@@ -34,6 +37,7 @@ ghcr.io/openbao/openbao:2.7.3@sha256:b9418c63e2185157d8ee8689a8a93265d5aadad677d
   {{- fail "ConfigMap prt-openbao/openbao-ca must contain only public PEM ca.crt" -}}
 {{- end -}}
 {{- $pem -}}
+{{- end -}}
 {{- end -}}
 
 {{- define "iori.openBaoAgentHCL" -}}
@@ -100,12 +104,17 @@ template {
 {{- end -}}
 {{- $mount := include "iori.openBaoKeysMount" . -}}
 {{- $hcl := include "iori.openBaoAgentHCL" . -}}
-{{- $data := dict "agent.hcl" $hcl "ca.crt" (include "iori.openBaoAgentCA" .root) -}}
+{{- $ca := include "iori.openBaoAgentCA" .root -}}
+{{- $platform := (.root.Values.kindApplication | default dict).enabled | default false -}}
+{{- $data := dict "agent.hcl" $hcl -}}
+{{- if not $platform -}}
+  {{- $_ := set $data "ca.crt" $ca -}}
+{{- end -}}
 {{- $name := printf "%s-agent-%s" .role (toJson $data | sha256sum | trunc 12) -}}
 {{- $configMap := dict "apiVersion" "v1" "kind" "ConfigMap" "metadata" (dict "name" $name "namespace" $namespace)
                        "immutable" true "data" $data -}}
 {{- $container := include "iori.openBaoAgentContainer" (dict "root" .root "mount" $mount "oauth" (.oauth | default dict)) | fromYaml -}}
-{{- $volumes := include "iori.openBaoAgentVolumes" (dict "name" $name "role" .role "oauth" (.oauth | default dict)) | fromYamlArray -}}
+{{- $volumes := include "iori.openBaoAgentVolumes" (dict "name" $name "role" .role "oauth" (.oauth | default dict) "platform" $platform) | fromYamlArray -}}
 {{- dict "configMap" $configMap "container" $container "volumes" $volumes
         "mount" (dict "name" "openbao-keys" "mountPath" $mount "readOnly" true) | toJson -}}
 {{- end -}}
@@ -137,11 +146,20 @@ volumeMounts:
 
 {{- define "iori.openBaoAgentVolumes" -}}
 - name: openbao-agent
+  {{- if .platform }}
+  projected:
+    sources:
+      - configMap:
+          name: {{ .name | quote }}
+          items: [{key: agent.hcl, path: agent.hcl}]
+      {{- include "iori.caIssuerSources" (dict "ca.crt" "openbao-server") | fromJsonArray | toYaml | nindent 6 }}
+  {{- else }}
   configMap:
     name: {{ .name | quote }}
     items:
       - {key: agent.hcl, path: agent.hcl}
       - {key: ca.crt, path: ca.crt}
+  {{- end }}
 - name: openbao-identity
   projected:
     defaultMode: 288

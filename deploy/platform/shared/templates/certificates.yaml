@@ -12,8 +12,6 @@
 {{- if and $base (ne $namespace "prt-iori") -}}
   {{- fail "bao-certificates.certificateProfile=iori-base requires prt-iori" -}}
 {{- end -}}
-{{- $trustName := "bao-certificates-trust" -}}
-{{- $profileAnnotation := "iori.pro-robotech.io/certificate-profile" -}}
 {{- $roles := keys $profile.certificates | sortAlpha -}}
 {{- if $base -}}
   {{- $baseRoles := .Files.Get "files/platform/iori-base.yaml" | fromYamlArray -}}
@@ -54,29 +52,7 @@
 {{- else if eq $namespace "prt-oci-publish" -}}
   {{- $publications = list "application-publisher-public" -}}
 {{- end -}}
-{{- $trustRoles := $profile.peerTrust -}}
-{{- range $role := $roles -}}
-  {{- $trustRoles = append $trustRoles (get $profile.certificates $role).authority | uniq | sortAlpha -}}
-{{- end -}}
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: {{ $trustName }}
-  namespace: {{ $namespace }}
-  {{- if $base }}
-  annotations:
-    {{ $profileAnnotation }}: {{ $selection | quote }}
-  {{- end }}
-immutable: true
-data:
-  root.crt: {{ get $pki "root.crt" | quote }}
-  {{- range $role := $trustRoles }}
-  {{- $key := printf "%s.ca.crt" $role }}
-  {{ $key }}: {{ get $pki $key | quote }}
-  {{- if hasSuffix "-postgres" $role }}
-  {{ $role }}.anchor.crt: {{ get $pki (printf "%s.anchor.crt" $role) | quote }}
-  {{- end }}
-  {{- end }}
+{{ include "iori.trust.writers" . }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
@@ -218,7 +194,6 @@ roleRef:
   kind: Role
   name: {{ $verifyName }}
 ---
-{{ end -}}
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -292,18 +267,16 @@ spec:
             defaultMode: 0444
             sources:
               - configMap:
-                  name: {{ $trustName }}
-                  items:
-                    - key: root.crt
-                      path: root.crt
-                    {{- range $role := $roles }}
-                    - key: {{ (get $profile.certificates $role).authority }}.ca.crt
-                      path: {{ $role }}.issuer.crt
-                    {{- end }}
+                  name: trust-openbao-root
+                  items: [{key: ca.crt, path: root.crt}]
               {{- range $role := $roles }}
+              - configMap:
+                  name: trust-{{ (get $profile.certificates $role).authority }}
+                  items: [{key: ca.crt, path: {{ $role }}.issuer.crt}]
               - secret:
                   name: {{ get $secretNames $role }}
                   items:
                     - key: tls.crt
                       path: {{ $role }}.crt
               {{- end }}
+{{ end -}}

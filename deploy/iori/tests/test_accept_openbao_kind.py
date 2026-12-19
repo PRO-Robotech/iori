@@ -17,6 +17,7 @@ import unittest
 from unittest.mock import ANY, Mock, call, patch
 
 import accept_openbao_kind as acceptance
+import trust_manager_fixture as trust
 
 
 def installed_profile():
@@ -58,6 +59,16 @@ def installed_profile():
     add("prt-openbao", "iori-kind-" + listener["issuer"], {"ca": {"secretName": "iori-kind-openbao-ca"}},
         "tls-openbao-bootstrap-server", commonName=listener["commonName"], dnsNames=listener["dns"],
         secretName=listener["secretName"], usages=["digital signature", "server auth"])
+    dns = "trust-manager.prt-trust-manager.svc"
+    add("prt-trust-manager", "trust-manager", {"selfSigned": {}}, "trust-manager",
+        commonName=dns, dnsNames=[dns], secretName="trust-manager-tls", privateKey={"rotationPolicy": "Always"},
+        revisionHistoryLimit=1, secretTemplate={"annotations": {"cert-manager.io/allow-direct-injection": "true"}})
+    for obj in items[-2:]:
+        obj["apiVersion"] = "cert-manager.io/v1"
+        obj["metadata"].update(labels={"app.kubernetes.io/managed-by": "Helm"},
+                               annotations={"meta.helm.sh/release-name": "trust-manager",
+                                            "meta.helm.sh/release-namespace": "prt-trust-manager"})
+    items[-1]["spec"]["issuerRef"].update(kind="Issuer", group="cert-manager.io")
     return items
 
 
@@ -237,6 +248,27 @@ class AdmissionTransportTest(unittest.TestCase):
             acceptance.verify_admission_control_plane([pod], [])
 
 
+TRUST_SOURCE_READ = ("configmap", "openbao-trust-source", "-n", "prt-trust-manager")
+TRUST_ROOT_READ = ("configmap", "trust-openbao-root", "-n", "prt-iori")
+TRUST_GATEWAY_READ = ("configmap", "trust-public-gateway", "-n", "prt-iori")
+TRUST_SERVER_READ = ("configmap", "trust-openbao-server", "-n", "prt-openbao")
+BROWSER_CA = "-----BEGIN CERTIFICATE-----\nZ2F0ZXdheQ==\n-----END CERTIFICATE-----\n"
+
+
+def bundle_documents():
+    docs = {}
+    trust.install(docs, "00000000-0000-4000-8000-000000000003", {
+        "openbao-server.ca.crt": "-----BEGIN CERTIFICATE-----\nY2E=\n-----END CERTIFICATE-----\n",
+        "root.crt": "-----BEGIN CERTIFICATE-----\ncm9vdA==\n-----END CERTIFICATE-----\n",
+        "public-gateway.ca.crt": BROWSER_CA,
+    })
+    result = {TRUST_SOURCE_READ: docs[trust.SOURCE]}
+    for args in (TRUST_SERVER_READ, TRUST_ROOT_READ, TRUST_GATEWAY_READ):
+        target = result[args] = docs[trust.TARGETS + args[1]]
+        target["metadata"]["namespace"] = args[3]
+    return result
+
+
 def managed_https_profile():
     account, project, app, env = "acc" + "1" * 17, "prj" + "2" * 17, "iap-" + "3" * 17, "ien-" + "4" * 17
     route = "iori-web-6b771112c5754e97d1ad9f94a5f0b6aa"
@@ -244,15 +276,7 @@ def managed_https_profile():
     deployment_uid = "00000000-0000-4000-8000-000000000002"
     ca = "-----BEGIN CERTIFICATE-----\nY2E=\n-----END CERTIFICATE-----\n"
     documents = {
-        ("configmap", "openbao-ca", "-n", "prt-openbao"):
-            {"metadata": {"name": "openbao-ca", "namespace": "prt-openbao",
-                          "labels": {"app.kubernetes.io/managed-by": "Helm"},
-                          "annotations": {"meta.helm.sh/release-name": "openbao",
-                                          "meta.helm.sh/release-namespace": "prt-openbao"}},
-             "immutable": True, "data": {"ca.crt": ca}},
-        ("configmap", "openbao-pki", "-n", "prt-openbao"):
-            {"metadata": {"name": "openbao-pki", "namespace": "prt-openbao"},
-             "immutable": True, "data": {"openbao-server.ca.crt": ca}},
+        **bundle_documents(),
         ("namespace", account): {"apiVersion": "v1", "kind": "Namespace", "status": {"phase": "Active"},
                                   "metadata": {"name": account, "uid": namespace_uid}},
         ("deployment", env, "-n", account): {"apiVersion": "apps/v1", "kind": "Deployment",
@@ -329,7 +353,7 @@ class CertificateInventoryTest(unittest.TestCase):
     def test_separates_only_the_exact_expected_managed_pair(self):
         target, documents, pair = managed_https_profile()
         expected = acceptance.expected_managed_https_certificates(lambda *args: documents[args], [target])
-        self.assertEqual(acceptance.verify_installed_certificates([*pair, *self.items], expected), self.items)
+        self.assertEqual(acceptance.verify_installed_certificates([*pair, *self.items], expected), self.items[:-2])
         with self.assertRaisesRegex(acceptance.AcceptanceFailure, "unexpected namespace"):
             acceptance.verify_installed_certificates([*self.items, *pair])
         for dynamic in ([], list(pair[:1]), [*pair, pair[0]], [*pair, pair[1]]):
@@ -365,8 +389,12 @@ class CertificateInventoryTest(unittest.TestCase):
     def test_rejects_unverified_ca_and_foreign_workload_lifetimes(self):
         target, documents, _ = managed_https_profile()
         for key, alter in (
-            (("configmap", "openbao-ca", "-n", "prt-openbao"), lambda obj: obj.update(immutable=False)),
-            (("configmap", "openbao-pki", "-n", "prt-openbao"), lambda obj: obj["data"].update({"openbao-server.ca.crt": "other"})),
+            (TRUST_SOURCE_READ, lambda obj: obj.update(immutable=False)),
+            (TRUST_SERVER_READ, lambda obj: obj["metadata"]["ownerReferences"][0].update(controller=False)),
+            (TRUST_SERVER_READ, lambda obj: obj["metadata"]["ownerReferences"][0].update(name="trust-elsewhere")),
+            (TRUST_SERVER_READ, lambda obj: obj.update(binaryData={"unexpected": "eA=="})),
+            (TRUST_SERVER_READ, lambda obj: obj["data"].update(other="not a second CA")),
+            (TRUST_SOURCE_READ, lambda obj: obj["data"].update({"openbao-server.ca.crt": "other"})),
             (next(key for key in documents if key[0] == "namespace"), lambda obj: obj["status"].update(phase="Terminating")),
             (next(key for key in documents if key[0] == "deployment"),
              lambda obj: obj["spec"]["template"]["spec"].update(serviceAccountName="foreign")),
@@ -413,6 +441,18 @@ class CertificateInventoryTest(unittest.TestCase):
         leaf["spec"]["secretName"] = leaf["metadata"]["name"]
         with self.assertRaises(acceptance.AcceptanceFailure):
             acceptance.verify_installed_certificates(self.items)
+
+    def test_webhook_identity_cannot_extend_the_platform_pki(self):
+        for patch in ({"dnsNames": ["other.svc"]}, {"uris": ["spiffe://elsewhere"]}, {"isCA": True},
+                      {"secretName": "tls-kaname-server"}, {"issuerRef": {"name": "other"}},
+                      {"privateKey": {"rotationPolicy": "Never"}}, {"usages": ["client auth"]}):
+            altered = deepcopy(self.items)
+            altered[-1]["spec"].update(patch)
+            with self.subTest(patch=patch), self.assertRaises(acceptance.AcceptanceFailure):
+                acceptance.verify_installed_certificates(altered)
+        for bad in (self.items[:-1], self.items + self.items[-2:], self.items[2:]):
+            with self.assertRaises(acceptance.AcceptanceFailure):
+                acceptance.verify_installed_certificates(bad)
 
     def test_inventory_and_current_readiness(self):
         acceptance.verify_installed_certificates(self.items)
@@ -497,9 +537,10 @@ class PublicGatewayTest(unittest.TestCase):
                 "containers": [{"name": "iori-gateway", "args": ["public-gateway"],
                                 "volumeMounts": [mount("gateway", "/var/run/iori/gateway", True)]}],
                 "volumes": [{"name": "gateway", "projected": {"sources": [
-                    source("configMap", "bao-certificates-trust",
-                           **{"backend-servers.ca.crt": "backend-ca.crt", "kaname-server.ca.crt": "kaname-ca.crt",
-                              "kaname-internal.ca.crt": "iam-ca.crt", "kaname-login-edge.ca.crt": "login-ca.crt"}),
+                    source("configMap", "trust-backend-servers", **{"ca.crt": "backend-ca.crt"}),
+                    source("configMap", "trust-kaname-server", **{"ca.crt": "kaname-ca.crt"}),
+                    source("configMap", "trust-kaname-internal", **{"ca.crt": "iam-ca.crt"}),
+                    source("configMap", "trust-kaname-login-edge", **{"ca.crt": "login-ca.crt"}),
                     source("secret", "tls-iori-gateway-server", **{"tls.crt": "server.crt", "tls.key": "server.key"}),
                     source("secret", "tls-iori-gateway-to-kaname-client", **{"tls.crt": "iam.crt", "tls.key": "iam.key"}),
                     source("secret", "tls-iori-gateway-to-kaname-login-client", **{"tls.crt": "login.crt", "tls.key": "login.key"}),
@@ -560,7 +601,7 @@ class PublicGatewayTest(unittest.TestCase):
         self.policy = self.resource("BackendTLSPolicy", "iori-gateway", "prt-iori", "iori", 22, {
             "targetRefs": [{"group": "", "kind": "Service", "name": "iori-gateway", "sectionName": "public"}],
             "validation": {"hostname": hostname, "subjectAltNames": [{"type": "Hostname", "hostname": hostname}],
-                           "caCertificateRefs": [{"group": "", "kind": "ConfigMap", "name": "iori-gateway-backend-ca"}]},
+                           "caCertificateRefs": [{"group": "", "kind": "ConfigMap", "name": "trust-backend-servers"}]},
         }, self.version)
         self.documents["get", "backendtlspolicies." + self.group, "iori-gateway", "-n", "prt-iori"] = self.policy
         self.policy["status"] = {"ancestors": []}
@@ -1739,9 +1780,7 @@ class ManagedHTTPSProbeTest(unittest.TestCase):
                                  "ports": [{"port": 443, "protocol": "TCP", "targetPort": 10443}]}}
         account = self.address["accountId"]
         self.requests = [("certificaterequests.cert-manager.io", self.route + "-tls-7", "-n", account)]
-        self.documents[("configmap", "openbao-pki", "-n", "prt-openbao")]["data"]["root.crt"] = self.root
         self.documents.update({
-            ("configmap", "bao-certificates-trust", "-n", "prt-iori"): {"immutable": True, "metadata": {}, "data": {"root.crt": self.root}},
             ("serviceaccount", "cert-manager", "-n", "prt-cert-manager"): {"kind": "ServiceAccount", "metadata": {
                 "name": "cert-manager", "namespace": "prt-cert-manager", "uid": self.requester_uid}},
             ("gatewayclasses.gateway.networking.k8s.io", "envoy"): self.gateway,
@@ -2094,7 +2133,7 @@ class ManagedHTTPSProbeTest(unittest.TestCase):
             lambda: self.issued["spec"].update(uid=self.service["metadata"]["uid"]),
             lambda: self.issued["metadata"]["annotations"].update({"cert-manager.io/certificate-revision": "1"}),
             lambda: self.issued["status"]["conditions"].append({"type": "Denied", "status": "True"}),
-            lambda: self.documents[("configmap", "openbao-pki", "-n", "prt-openbao")]["data"].update({"root.crt": "other"}),
+            lambda: self.documents[TRUST_SOURCE_READ]["data"].update({"root.crt": "other"}),
         ):
             with self.subTest(mutate=mutate):
                 self.setUp()
@@ -2826,9 +2865,9 @@ class AcceptanceInputTest(unittest.TestCase):
         ]
 
     def test_install_jobs_reject_failure_target_foreign_owner_and_partial_completion(self):
-        self.assertEqual(len(acceptance.INSTALL_JOBS), 16)
-        self.assertEqual(len(acceptance.RELEASES), 10)
-        self.assertEqual(len({(ns, job) for ns, job, *_ in acceptance.INSTALL_JOBS}), 16)
+        self.assertEqual(len(acceptance.INSTALL_JOBS), 8)
+        self.assertEqual(len(acceptance.RELEASES), 11)
+        self.assertEqual(len({(ns, job) for ns, job, *_ in acceptance.INSTALL_JOBS}), 8)
         for ns, _, owner, release, _ in acceptance.INSTALL_JOBS:
             self.assertEqual(owner, ns)
             self.assertEqual(acceptance.RELEASES[ns], (release,))
@@ -2891,7 +2930,7 @@ class AcceptanceInputTest(unittest.TestCase):
         checks = Mock()
         checks.output.side_effect = [b"kind-isolated\n", json.dumps(releases).encode(),
                                      *(json.dumps(job).encode() for job in self.completed_jobs()), b'{"items":[]}',
-                                     b'{"data":{"public-gateway-ca.crt":"public CA"}}']
+                                     *(json.dumps(bundle_documents()[k]).encode() for k in (TRUST_SOURCE_READ, TRUST_GATEWAY_READ))]
         checks.forward.side_effect = [nullcontext(port) for port in (1234, acceptance.CALLBACK_PORT, 443, 9096)]
         with (
             redirect_stdout(io.StringIO()),
@@ -2919,10 +2958,11 @@ class AcceptanceInputTest(unittest.TestCase):
             call.forward(kubectl, "prt-iori", "pod/iori-admin-0", callback, callback),
             call.forward(kubectl, "prt-envoy", "svc/public-gw-envoy", 443),
             call.forward(kubectl, "prt-envoy", "svc/public-gw-envoy", 9096),
-            call.output(*kubectl, "-n", "prt-iori", "get", "configmap", "iori-admin-public", "-o", "json"),
+            call.output(*kubectl, "get", *TRUST_SOURCE_READ, "-o", "json"),
+            call.output(*kubectl, "get", *TRUST_GATEWAY_READ, "-o", "json"),
         ])
         runner.account_replay.assert_called_once_with(
-            ("/fixture/bin/iori", "admin", "attach", "--port", "1234"), ("public CA", 443, 9096),
+            ("/fixture/bin/iori", "admin", "attach", "--port", "1234"), (BROWSER_CA, 443, 9096),
         )
 
     def test_admission_readiness_detects_recovery_between_checks_and_replacement(self):
@@ -2975,7 +3015,7 @@ class AcceptanceInputTest(unittest.TestCase):
         self.assertEqual(parsed[3:], ("all", (prior, web)))
         runner = acceptance.Acceptance()
         runner.verify_install_jobs = Mock()
-        runner.read_kube = Mock(return_value={"data": {"public-gateway-ca.crt": "public CA"}})
+        runner.read_kube = Mock(side_effect=lambda *args: bundle_documents()[args[1:]])
         events = []
         runner.verify_certificate_inventory = Mock(side_effect=lambda targets: events.append(("inventory", targets)))
 

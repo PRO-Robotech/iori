@@ -75,7 +75,7 @@ spec:
   volumes:
     - name: ca
       configMap:
-        name: zot-ca
+        name: trust-zot-server
         items: [{key: ca.crt, path: ca.crt}]
     {{- if $check.reader }}
     - name: identity

@@ -103,7 +103,7 @@ spec:
             items: [{key: agent.hcl, path: agent.hcl}]
         - name: openbao-trust
           configMap:
-            name: openbao-ca
+            name: trust-openbao-server
             items: [{key: ca.crt, path: ca.crt}]
         - name: agent-auth
           projected:
@@ -128,13 +128,14 @@ spec:
             defaultMode: 0440
             sources:
               - configMap:
-                  name: openbao-ca
+                  name: trust-openbao-server
                   items: [{key: ca.crt, path: openbao-ca.crt}]
               - configMap:
-                  name: openbao-pki
-                  items:
-                    - {key: kaname-server.ca.crt, path: kaname-server.ca.crt}
-                    - {key: projection-client.ca.crt, path: projection-client.ca.crt}
+                  name: trust-kaname-server
+                  items: [{key: ca.crt, path: kaname-server.ca.crt}]
+              - configMap:
+                  name: trust-projection-client
+                  items: [{key: ca.crt, path: projection-client.ca.crt}]
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy

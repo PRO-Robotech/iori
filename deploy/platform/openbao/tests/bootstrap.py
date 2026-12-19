@@ -46,12 +46,17 @@ class OpenBaoBootstrapTest(unittest.TestCase):
         if sha256(ARCHIVE.read_bytes()).hexdigest() != ARCHIVE_DIGEST:
             raise AssertionError("vendor dependency archive differs from the pinned input")
         shutil.copyfile(ARCHIVE, charts / ARCHIVE.name)
+        inventory = cls.chart / "files/platform/inventory.yaml"
+        inventory.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ARCHIVE.parent / "bao-certificates/files/inventory.yaml", inventory)
+        shutil.copyfile(DEPLOY / "platform/shared/templates/_trust-manager.tpl", cls.chart / "templates/_trust-manager.tpl")
 
     def setUp(self):
         self.server.requests = []
         self.server.documents = fixture.kube_documents()
         self.server.documents["/version"] = {"major": "1", "minor": "37", "gitVersion": "v1.37.0"}
         extra_groups = {
+            "trust.cert-manager.io/v1alpha1": [("bundles", "Bundle", False)],
             "discovery.k8s.io/v1": [("endpointslices", "EndpointSlice", True)],
             "batch/v1": [("jobs", "Job", True)],
         }
@@ -120,7 +125,12 @@ class OpenBaoBootstrapTest(unittest.TestCase):
         mounts = {volume["name"]: volume for volume in pod["volumes"]}
         self.assertEqual(mounts["mvp-tls"]["secret"]["secretName"], bootstrap["secretName"])
         self.assertTrue(mounts["openbao-issued"]["secret"]["optional"])
-        self.assertTrue(mounts["openbao-pki"]["configMap"]["optional"])
+        self.assertEqual(mounts["openbao-pki"]["projected"]["sources"], [
+            {"configMap": {"name": "trust-openbao-root", "optional": True,
+                           "items": [{"key": "ca.crt", "path": "root.crt"}]}},
+            {"configMap": {"name": "trust-openbao-server", "optional": True,
+                           "items": [{"key": "ca.crt", "path": "openbao-server.issuer.crt"}]}},
+        ])
         server, = [container for container in pod["containers"] if container["name"] == "openbao"]
         self.assertEqual(server["lifecycle"]["postStart"]["exec"]["command"][-1], "openbao-post-start")
         for name, role, authority, port, trust in [
@@ -214,7 +224,7 @@ class OpenBaoBootstrapTest(unittest.TestCase):
         self.assertEqual(container["ports"], [{"name": "https", "containerPort": 8443, "protocol": "TCP"}])
         volumes = {v["name"]: v for v in pod["volumes"]}
         self.assertEqual(volumes["openbao-trust"]["configMap"], {
-            "name": "openbao-pki", "items": [{"key": "openbao-server.ca.crt", "path": "ca.crt"}],
+            "name": "trust-openbao-server", "items": [{"key": "ca.crt", "path": "ca.crt"}],
         })
         self.assertEqual(volumes["state"]["persistentVolumeClaim"], {"claimName": owner + "-state"})
         self.assertFalse([name for kind, name in docs if kind == "ValidatingWebhookConfiguration"])
@@ -245,10 +255,8 @@ class OpenBaoBootstrapTest(unittest.TestCase):
             "policyName": POLICY, "validationActions": ["Deny"],
         })
         for name in ("openbao-ca", "openbao-bootstrap-ca", "openbao-pki"):
-            cm = docs["ConfigMap", name]
-            self.assertFalse(cm.get("immutable"))
-            self.assertFalse(cm.get("data"))
-            self.assertEqual(cm["metadata"]["annotations"]["meta.helm.sh/release-name"], RELEASE)
+            self.assertNotIn(("ConfigMap", name), docs)
+        self.assertFalse(any("configmaps" in r["resources"] for r in docs["Role", "openbao-shamir"]["rules"]))
 
     def test_openbao_owns_authorization_job_and_waits_before_agent(self):
         docs = self.render()
@@ -315,7 +323,9 @@ class OpenBaoBootstrapTest(unittest.TestCase):
                          "annotations": {"meta.helm.sh/release-name": "foreign", "meta.helm.sh/release-namespace": NAMESPACE},
                          "labels": {"app.kubernetes.io/managed-by": "Helm"}},
         }
-        self.render(error="without its OpenBao materials owner")
+        self.server.requests = []
+        self.render()
+        self.assertNotIn(CA_PATH, self.server.requests)
 
 
 if __name__ == "__main__":

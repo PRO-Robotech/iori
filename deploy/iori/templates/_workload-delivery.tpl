@@ -112,8 +112,7 @@
                 (eq $guard.callerUri "spiffe://iori-kind.local/ns/prt-iori/sa/iori-proxy-internal")) -}}
   {{- fail "OpenBao workload delivery requires the inventoried guard caller and the canonical Kaname issuer" -}}
 {{- end -}}
-{{- $jwt := include "iori.vaultProjectionReadbackSource" (dict "kind" "ConfigMap" "name" "openbao-iori-jwt-bootstrap"
-    "release" "openbao" "keys" (list "jwt-config.json" "kaname-ca.crt")) | fromJson -}}
+{{- $jwt := include "iori.baoJWTBootstrap" (dict "root" $root) | mustFromJson -}}
 {{- $expectedIssuer := mustFromJson (get $jwt.data "jwt-config.json") -}}
 {{- $trust := include "iori.apiBaoTrust" $root | fromJson -}}
 {{- $kanameCA := get $trust "kaname-ca.crt" | trim -}}

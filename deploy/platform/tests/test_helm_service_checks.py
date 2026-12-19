@@ -28,14 +28,8 @@ AUDIENCE = "https://zot.prt-zot.svc.cluster.local:5000/acceptance"
 sys.path.insert(0, str(REPO / "deploy/iori/tests"))
 sys.path.insert(0, str(REPO / "scripts"))
 import proxy as fixture  # noqa: E402
+import trust_manager_fixture  # noqa: E402
 import release_namespace_charts as charts  # noqa: E402
-
-
-def configmap(name, data):
-    return {"apiVersion": "v1", "kind": "ConfigMap", "immutable": True, "data": data,
-            "metadata": {"name": name, "namespace": "prt-openbao", "uid": fixture.UID, "resourceVersion": "1",
-                         "labels": {"app.kubernetes.io/managed-by": "Helm"},
-                         "annotations": {"meta.helm.sh/release-name": "openbao", "meta.helm.sh/release-namespace": "prt-openbao"}}}
 
 
 def pem(label):
@@ -63,6 +57,7 @@ class ServiceHooksTest(unittest.TestCase):
         for group, members in {
             "apps/v1": [("daemonsets", "DaemonSet", True)],
             "batch/v1": [("jobs", "Job", True)],
+            "trust.cert-manager.io/v1alpha1": [("bundles", "Bundle", False)],
             "discovery.k8s.io/v1": [("endpointslices", "EndpointSlice", True)],
             "gateway.networking.k8s.io/v1": [("gatewayclasses", "GatewayClass", False)],
             "apiextensions.k8s.io/v1": [("customresourcedefinitions", "CustomResourceDefinition", False)],
@@ -103,9 +98,7 @@ class ServiceHooksTest(unittest.TestCase):
         keys = {"root.crt", "operator-client.ca.crt"} | {f"{authority}.ca.crt" for authority in authorities}
         keys |= {f"{authority}.anchor.crt" for authority in authorities if authority.endswith("-postgres")}
         pki = {key: pem(key) for key in keys}
-        public = "/api/v1/namespaces/prt-openbao/configmaps/"
-        docs[public + "openbao-pki"] = configmap("openbao-pki", pki)
-        docs[public + "openbao-ca"] = configmap("openbao-ca", {"ca.crt": pki["openbao-server.ca.crt"]})
+        trust_manager_fixture.install(docs, fixture.UID, pki)
 
         cls.rendered = {}
         cls.digest = "sha256:" + "b" * 64
@@ -160,7 +153,7 @@ class ServiceHooksTest(unittest.TestCase):
                     self.assertEqual(container["securityContext"], {"allowPrivilegeEscalation": False, "readOnlyRootFilesystem": True,
                                                                    "capabilities": {"drop": ["ALL"]}})
                     reader = name == "iori-zot-carrier-read"
-                    trust, key = ("openbao-pki", "root.crt") if release == "openbao" else ("zot-ca", "ca.crt")
+                    trust, key = ("trust-openbao-root" if release == "openbao" else "trust-zot-server"), "ca.crt"
                     volumes = [{"name": "ca", "configMap": {"name": trust, "items": [{"key": key, "path": "ca.crt"}]}}]
                     if reader:
                         volumes.append({"name": "identity", "projected": {"defaultMode": 0o440, "sources": [{"serviceAccountToken": {

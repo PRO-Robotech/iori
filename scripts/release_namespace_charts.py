@@ -16,7 +16,7 @@ from tarfile import TarInfo, USTAR_FORMAT, open as tar_open
 PLATFORM = Path("deploy/platform")
 VENDOR = Path("deploy/kind-mvp/prerequisites/helm")
 DOMAINS = (
-    "cert-manager", "openbao", "cnpg", "zot", "envoy",
+    "cert-manager", "trust-manager", "openbao", "cnpg", "zot", "envoy",
     "observability", "kyverno", "kaname", "oci-publish", "iori",
 )
 CHART_VERSION = "0.2.0"
@@ -136,17 +136,21 @@ def members(source, item):
             put("templates/_observability-backends.tpl", files.pop("templates/backends.yaml"))
             tree(app / "config", "config")
 
-    if item.domain not in ("cert-manager", "openbao"):
+    if item.domain not in ("cert-manager", "trust-manager"):
+        add("templates/platform/_trust-manager.tpl", source / PLATFORM / "shared/templates/_trust-manager.tpl")
+        add("files/platform/inventory.yaml", source / VENDOR / "bao-certificates/files/inventory.yaml")
+    if item.domain not in ("cert-manager", "trust-manager", "openbao"):
         common = source / PLATFORM / "shared/templates"
         templates = ["_public-trust.tpl", "certificates.yaml"]
+        if item.domain in ("kaname", "iori", "kyverno"):
+            templates.append("consumer-ca.yaml")
         if item.domain in ("kaname", "iori"):
             templates.append("cnpg-profile.yaml")
         if item.domain in ("kaname", "iori", "envoy"):
             templates.append("initialize-keys.yaml")
         for name in templates:
             add("templates/platform/" + name, common / name)
-        for name in ("inventory.yaml", "iori-base.yaml"):
-            add("files/platform/" + name, source / VENDOR / "bao-certificates/files" / name)
+        add("files/platform/iori-base.yaml", source / VENDOR / "bao-certificates/files/iori-base.yaml")
 
     if item.domain == "kaname":
         for name in ("iori.iam.yaml", "iori-installation.iam.yaml", "iori-controller.iam.yaml"):

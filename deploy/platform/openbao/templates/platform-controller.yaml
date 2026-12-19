@@ -33,6 +33,8 @@ listener "unix" {
 }
 {{- end -}}
 {{- $name := "openbao-platform-controller" -}}
+{{- $apiBackend := include "iori.platform.openbao.controlPlaneBackend" $name | mustFromJson -}}
+{{- $consumerTrust := keys (include "iori.trust.distribution" . | mustFromJson) | sortAlpha -}}
 {{- $namespace := "prt-openbao" -}}
 {{- $image := .Values.adapterImage -}}
 {{- if not (and (kindIs "string" $image) (regexMatch `^[^@[:space:]]+@sha256:[a-f0-9]{64}$` $image)) -}}
@@ -73,6 +75,27 @@ metadata:
   name: {{ $name }}
   namespace: {{ $namespace }}
 automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: openbao-public-ca-namespaces
+rules:
+  - apiGroups: [""]
+    resources: [namespaces]
+    resourceNames: [prt-iori, prt-kaname, prt-kyverno]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: openbao-public-ca-namespaces
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: openbao-public-ca-namespaces
+subjects:
+  - {kind: ServiceAccount, name: {{ $name }}, namespace: {{ $namespace }}}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -137,7 +160,7 @@ spec:
         - name: controller
           image: {{ $image | quote }}
           imagePullPolicy: IfNotPresent
-          args: [{{ $name }}]
+          args: [{{ $name }}, {{ $apiBackend.origin | quote }}]
           ports:
             - name: http
               containerPort: 8080
@@ -162,12 +185,34 @@ spec:
               cpu: 250m
               memory: 128Mi
           volumeMounts:
+            - {name: ca-api, mountPath: /var/run/iori/kind-identity/kubernetes, readOnly: true}
+            - {name: consumer-ca, mountPath: /var/run/iori/consumer-ca, readOnly: true}
             {{- range $agent := $agents }}
             - name: {{ $agent.socketVolume }}
               mountPath: {{ $agent.socketPath }}
               readOnly: true
             {{- end }}
       volumes:
+        - name: ca-api
+          projected:
+            defaultMode: 0440
+            sources:
+              - serviceAccountToken: {expirationSeconds: 600, path: token}
+              - configMap:
+                  name: kube-root-ca.crt
+                  items: [{key: ca.crt, path: ca.crt}]
+        - name: consumer-ca
+          projected:
+            defaultMode: 0444
+            sources:
+              - configMap:
+                  name: openbao-iori-jwt-bootstrap
+                  items: [{key: openbao-pki.sha256, path: openbao-pki.sha256}]
+              {{- range $key := $consumerTrust }}
+              - configMap:
+                  name: {{ include "iori.trust.name" $key }}
+                  items: [{key: ca.crt, path: {{ $key }}}]
+              {{- end }}
         - name: agent-config
           configMap:
             name: {{ $agentConfig }}
@@ -178,7 +223,7 @@ spec:
                 path: role-writer.hcl
         - name: openbao-trust
           configMap:
-            name: openbao-ca
+            name: trust-openbao-server
             items:
               - key: ca.crt
                 path: ca.crt
@@ -208,6 +253,8 @@ spec:
   policyTypes: [Ingress, Egress]
   ingress: []
   egress:
+    - to: [{ipBlock: {cidr: {{ printf "%s/32" $apiBackend.address | quote }}}}]
+      ports: [{protocol: TCP, port: {{ $apiBackend.port }}}]
     - to:
         - podSelector:
             matchLabels:

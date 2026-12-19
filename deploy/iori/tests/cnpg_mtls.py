@@ -304,7 +304,7 @@ class CNPGMutualTLS(fixture.ProxyRenderTests):
         material = next(volume for volume in pod["volumes"] if volume["name"] == "material")
         files = self.projected_files(material["projected"]["sources"])
         self.assert_tls_aliases(files, "tls-iori-proxy-server", "tls")
-        self.assertEqual(files["client-ca.crt"], ("configMap", "bao-certificates-trust", "proxy-client.ca.crt"))
+        self.assertEqual(files["client-ca.crt"], ("configMap", "trust-proxy-client", "ca.crt"))
         for field, wrong_value in (("spkiSha256", "f" * 64),
                                    ("uri", callers["leaseManager"]["uri"].replace("iori-kind.local", "fixture.test"))):
             with self.subTest(field=field):
@@ -424,7 +424,7 @@ class CNPGMutualTLS(fixture.ProxyRenderTests):
         })
         for purpose, role in roles.items():
             self.assertEqual(config["orders"][0][purpose]["certificateCommonName"], role)
-        self.assertEqual(reader_files["d5-binding-client-ca.crt"], "bao-certificates-trust")
+        self.assertEqual(reader_files["d5-binding-client-ca.crt"], "trust-d5-binding-client")
         self.assertEqual(reader_files["openbao-serving.crt"], reader_files["lease-serving.crt"])
 
         cert_path = f"/apis/cert-manager.io/v1/namespaces/{fixture.NAMESPACE}/certificates/tls-{roles['issue']}"

@@ -25,7 +25,6 @@ INVENTORY = SOURCE / "helm/bao-certificates/files/inventory.yaml"
 NAMESPACE = "prt-kaname"
 SERVICE_PATH = "/api/v1/namespaces/default/services/kubernetes"
 ENDPOINT_PATH = "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices/kubernetes"
-OPENBAO_PATH = "/api/v1/namespaces/prt-openbao/configmaps/"
 IDENTITY = "iori-kind-identity"
 RECEIPT = "kaname-publication-receipt"
 PROFILE = "kaname.cloud/publication-profile"
@@ -36,6 +35,7 @@ DEPLOYMENT_PATH = f"/apis/apps/v1/namespaces/{NAMESPACE}/deployments/kaname"
 sys.path.insert(0, str(DEPLOY / "iori/tests"))
 sys.path.insert(0, str(REPO / "scripts"))
 import proxy as fixture  # noqa: E402
+import trust_manager_fixture as trust  # noqa: E402
 import release_namespace_charts as charts  # noqa: E402
 
 
@@ -60,6 +60,12 @@ class KanameReleaseTest(unittest.TestCase):
         item = next(item for item in charts.installations(REPO) if item.namespace == NAMESPACE)
         cls.chart = Path(cls.work.name) / item.archive
         cls.chart.write_bytes(charts.package(REPO, item))
+
+        cls.cnpg = Path(cls.work.name) / "cnpg-profile"
+        (cls.cnpg / "templates").mkdir(parents=True)
+        (cls.cnpg / "Chart.yaml").write_text("apiVersion: v2\nname: cnpg-profile\nversion: 0.1.0\n")
+        name = "cnpg-profile.yaml"
+        shutil.copyfile(DEPLOY / "platform/shared/templates" / name, cls.cnpg / "templates" / name)
 
         cls.consumer = Path(cls.work.name) / "iori-pins"
         templates = cls.consumer / "templates"
@@ -113,18 +119,25 @@ data:
         keys = {"root.crt", "operator-client.ca.crt"} | {f"{a}.ca.crt" for a in authorities}
         keys |= {f"{a}.anchor.crt" for a in authorities if a.endswith("-postgres")}
         bundle = {key: pem(key) for key in keys}
-        for name, data in (("openbao-pki", bundle), ("openbao-ca", {"ca.crt": bundle["openbao-server.ca.crt"]})):
-            docs[OPENBAO_PATH + name] = published_map("prt-openbao", name, "openbao", data)
+        trust.install(docs, fixture.UID, bundle)
 
-    def render(self, *args, release="kaname", namespace=NAMESPACE, error=None):
+    def render(self, *args, release="kaname", namespace=NAMESPACE, chart=None, error=None):
+        app = {"prt-iori": "iori", "prt-kaname": "kaname"}.get(namespace)
+        expected_names = {f"{app}-cnpg-owner"} if app == release else set()
+        secret_paths = {f"/api/v1/namespaces/{namespace}/secrets/{name}" for name in expected_names}
+        before = len(self.server.requests)
         result = subprocess.run([
-            "helm", "template", release, str(self.chart), "-n", namespace, "--kube-version", "1.36.1",
+            "helm", "template", release, str(chart or self.chart), "-n", namespace, "--kube-version", "1.36.1",
             "--dry-run=server", "--disable-openapi-validation", "--kubeconfig", str(self.kubeconfig),
             "--set-string", f"adapterImage={fixture.IMAGE}",
             "--set-string", f"kaname.image={fixture.IMAGE}",
             "--set", "authEdge.enabled=true", "--set", "mailbox.enabled=true", *args,
         ], env={**os.environ, "KUBECONFIG": "/dev/null", "KACHO_REMOTE_KUBECONFIG": "/dev/null"},
             text=True, capture_output=True, timeout=30, check=False)
+        # The dry-run Helm installer can check ownership of each rendered Secret.
+        requests = [path for path in self.server.requests[before:] if "secrets" in path.split("/")]
+        self.assertLessEqual(set(requests), secret_paths)
+        self.assertEqual(len(requests), len(set(requests)))
         if error is not None:
             self.assertNotEqual(result.returncode, 0)
             self.assertIn(error, result.stderr)
@@ -133,8 +146,19 @@ data:
         rendered = [resource for resource in yaml.safe_load_all(result.stdout) if resource]
         docs = {(resource["kind"], resource["metadata"]["name"]): resource for resource in rendered}
         self.assertEqual(len(docs), len(rendered))
-        self.assertFalse([name for kind, name in docs if kind == "Secret"])
-        self.assertFalse([path for path in self.server.requests if "secrets" in path.split("/")])
+        secrets = {name: obj for (kind, name), obj in docs.items() if kind == "Secret"}
+        self.assertEqual(set(secrets), expected_names)
+        owner = {"iori": "iori_migrate", "kaname": "kaname_migrator"}[app]
+        owner_name = f"{app}-cnpg-owner"
+        self.assertEqual(secrets[owner_name], {
+            "apiVersion": "v1", "kind": "Secret", "metadata": {
+                "name": owner_name, "namespace": namespace, "labels": {"app.kubernetes.io/managed-by": "Helm"},
+                "annotations": {"meta.helm.sh/release-name": app, "meta.helm.sh/release-namespace": namespace,
+                                "helm.sh/resource-policy": "keep", "cnpg.io/passwordPassthrough": "enabled"},
+            },
+            "type": "kubernetes.io/basic-auth", "immutable": True,
+            "data": {"username": b64encode(owner.encode()).decode(), "password": ""},
+        })
         return docs
 
     def test_fresh_release_gates_start_on_same_release_publications(self):
@@ -143,7 +167,8 @@ data:
         self.assertIn(("StatefulSet", "kaname-mailbox"), docs)
         self.assertIn(("HTTPRoute", "kaname-auth-edge"), docs)
         self.assertIn(("Job", "bao-agent-keys"), docs)
-        self.assertIn(("Job", "bao-cnpg-profile"), docs)
+        for kind in ("Job", "ServiceAccount", "Role", "RoleBinding"):
+            self.assertNotIn((kind, "bao-cnpg-profile"), docs)
         self.assertIn(("Job", "bao-certificates-verify"), docs)
         for name in (IDENTITY, "bao-certificates-public", "kaname-server-public", RECEIPT):
             self.assertNotIn("data", docs["ConfigMap", name])
@@ -184,6 +209,118 @@ data:
         authority = docs["ConfigMap", "kaname-authority-delivery"]["data"]
         for name in ("iori.iam.yaml", "iori-installation.iam.yaml", "iori-controller.iam.yaml"):
             self.assertEqual(authority[name], (DEPLOY / "kaname" / name).read_text())
+
+    def test_runtime_projects_individual_ca_bundles_at_the_existing_paths(self):
+        docs = self.render()
+        pod = docs["Deployment", "kaname"]["spec"]["template"]["spec"]
+        volumes = {volume["name"]: volume for volume in pod["volumes"]}
+        stages = {stage["name"]: stage for stage in pod["initContainers"]}
+        for volume, config, agent, directory in (
+            ("bao-agent-config", "kaname-bao-agent-config", "openbao-agent", "/etc/iori/bao-agent"),
+            ("bao-private-agent-config", "kaname-bao-private-agent-config", "openbao-private-agent",
+             "/etc/iori/bao-private-agent"),
+        ):
+            with self.subTest(volume=volume):
+                self.assertEqual(volumes[volume]["projected"]["sources"], [
+                    {"configMap": {"name": config, "items": [{"key": "agent.hcl", "path": "agent.hcl"}]}},
+                    {"configMap": {"name": "trust-openbao-server", "items": [{"key": "ca.crt", "path": "ca.crt"}]}},
+                ])
+                files = docs["ConfigMap", config]["data"]
+                self.assertEqual(set(files), {"agent.hcl"})
+                self.assertIn(f'ca_cert = "{directory}/ca.crt"', files["agent.hcl"])
+                self.assertIn({"name": volume, "mountPath": directory, "readOnly": True},
+                              stages[agent]["volumeMounts"])
+
+        for volume, secret, trust in (
+            ("tls-server", "tls-kaname-server", "trust-kaname-server"),
+            ("tls-client", "tls-kaname-client", "trust-kaname-internal"),
+        ):
+            with self.subTest(volume=volume):
+                self.assertEqual(volumes[volume]["projected"], {"defaultMode": 0o440, "sources": [
+                    {"secret": {"name": secret, "items": [{"key": "tls.crt", "path": "tls.crt"},
+                                                          {"key": "tls.key", "path": "tls.key"}]}},
+                    {"configMap": {"name": trust, "items": [{"key": "ca.crt", "path": "ca.crt"}]}},
+                ]})
+        self.assertEqual(volumes["tls-login-edge-ca"]["configMap"], {
+            "name": "trust-kaname-login-edge", "items": [{"key": "ca.crt", "path": "ca.crt"}],
+        })
+
+        main, = pod["containers"]
+        for volume, path in (
+            ("tls-server", "/etc/kaname/tls/server"), ("tls-client", "/etc/kaname/tls/client"),
+            ("tls-login-edge-ca", "/etc/kaname/tls/login-edge"), ("postgres-ca", "/etc/kaname/postgres-ca"),
+        ):
+            mounts = [mount for mount in main["volumeMounts"] if mount["name"] == volume]
+            self.assertEqual(mounts, [{"name": volume, "mountPath": path, "readOnly": True}])
+
+        # The pinned Kaname PostgreSQL mTLS patch consumes one named key.
+        self.assertEqual(volumes["postgres-ca"]["configMap"], {
+            "name": "bao-certificates-trust", "items": [{"key": "kaname-postgres.ca.crt", "path": "ca.crt"}],
+        })
+        consumers = [volume["name"] for volume in volumes.values()
+                     if volume.get("configMap", {}).get("name") == "bao-certificates-trust" or
+                     any(item.get("configMap", {}).get("name") == "bao-certificates-trust"
+                         for item in volume.get("projected", {}).get("sources", []))]
+        self.assertEqual(consumers, ["postgres-ca"])
+
+    def test_cnpg_profile_renders_only_the_owner_and_its_guard_in_each_parent_release(self):
+        for app in ("iori", "kaname"):
+            with self.subTest(app=app):
+                namespace, owner_name = f"prt-{app}", f"{app}-cnpg-owner"
+                policy_name = f"bao-cnpg-profile-{namespace}"
+                before = len(self.server.requests)
+                docs = self.render(chart=self.cnpg, release=app, namespace=namespace)
+                self.assertFalse([path for path in self.server.requests[before:] if "configmaps" in path.split("/")])
+                self.assertEqual(set(docs), {("Secret", owner_name), ("ValidatingAdmissionPolicy", policy_name),
+                                             ("ValidatingAdmissionPolicyBinding", policy_name)})
+                policy = docs["ValidatingAdmissionPolicy", policy_name]["spec"]
+                self.assertEqual(policy["failurePolicy"], "Fail")
+                self.assertEqual(policy["matchConstraints"], {"matchPolicy": "Exact", "resourceRules": [{
+                    "apiGroups": [""], "apiVersions": ["v1"], "operations": ["CREATE", "UPDATE", "DELETE"],
+                    "resources": ["secrets"], "scope": "Namespaced",
+                }]})
+                self.assertEqual(policy["matchConditions"], [{"name": "cnpg-profile-owner", "expression":
+                    f"request.namespace == '{namespace}' && "
+                    f"(request.operation == 'DELETE' ? oldObject.metadata.name : object.metadata.name) == '{owner_name}'"}])
+                self.assertEqual(docs["ValidatingAdmissionPolicyBinding", policy_name]["spec"],
+                                 {"policyName": policy_name, "validationActions": ["Deny"]})
+                delete, content = policy["validations"]
+                self.assertEqual(delete["expression"], "request.operation != 'DELETE' || "
+                                 "(namespaceObject != null && namespaceObject.status.phase == 'Terminating')")
+                self.assertEqual(delete["reason"], "Forbidden")
+                self.assertEqual(content["reason"], "Forbidden")
+                expression = content["expression"]
+                owner_b64 = docs["Secret", owner_name]["data"]["username"]
+                for expected in (
+                    "object.type == 'kubernetes.io/basic-auth'", "has(object.immutable) && object.immutable",
+                    "size(object.data) == 2", f"dyn(object.data['username']) == '{owner_b64}'",
+                    "dyn(object.data['password']) == ''", "object.metadata.annotations['cnpg.io/passwordPassthrough'] == 'enabled'",
+                    "object.metadata.labels == {'app.kubernetes.io/managed-by': 'Helm'}",
+                    f"object.metadata.annotations['meta.helm.sh/release-name'] == '{app}'",
+                    f"object.metadata.annotations['meta.helm.sh/release-namespace'] == '{namespace}'",
+                    "object.metadata.annotations['helm.sh/resource-policy'] == 'keep'",
+                    "size(object.metadata.annotations) == 4",
+                ):
+                    self.assertIn(expected, expression)
+                self.assertNotIn("request.userInfo", str(policy))
+                self.assertNotIn("postgres-ca", str(policy))
+        self.render(chart=self.cnpg, release="kaname", namespace="prt-iori", error="requires the namespace release")
+
+    def test_cnpg_profile_uses_helm_ownership_for_the_existing_owner_object(self):
+        name = "kaname-cnpg-owner"
+        path = f"/api/v1/namespaces/{NAMESPACE}/secrets/{name}"
+        existing = deepcopy(self.render(chart=self.cnpg)["Secret", name])
+        existing["metadata"].update(uid=fixture.UID, resourceVersion="1")
+        self.server.documents[path] = existing
+        self.render(chart=self.cnpg)
+        existing["metadata"]["annotations"]["meta.helm.sh/release-name"] = "foreign"
+        self.render(chart=self.cnpg, error="invalid ownership metadata")
+
+    def test_auth_edge_uses_the_fixed_gateway_origin(self):
+        for key, value in (("port", "443"), ("hostname", "other.example.org")):
+            with self.subTest(key=key):
+                self.render("--set-string", f"authEdge.{key}={value}",
+                            error="the public application gateway requires kaname.prt-kaname.svc.cluster.local:9096")
 
     def test_wrong_release_and_missing_live_backend_are_rejected(self):
         self.render(release="foreign", error="prt-kaname")

@@ -401,7 +401,7 @@
 {{- define "iori.walReadSources" -}}
 {{- $sources := list (dict "serviceAccountToken" (dict "expirationSeconds" 600 "path" "token"))
          (dict "configMap" (dict "name" "kube-root-ca.crt" "items" (list (dict "key" "ca.crt" "path" "kube-ca.crt"))))
-         (dict "secret" (dict "name" (printf "%s-ca" .cluster) "items" (list (dict "key" "ca.crt" "path" "postgres-ca.crt")))) -}}
+         (include "iori.postgresCASource" (dict "projected" .unifiedInstallation "cluster" .cluster "path" "postgres-ca.crt") | mustFromJson) -}}
 {{- $phase := .postgresConnectionPhase | default "runtime" -}}
 {{- $connections := list (dict "key" (printf "%s-primary.dsn" $phase) "path" "primary.dsn")
                          (dict "key" (printf "%s-standby.dsn" $phase) "path" "standby.dsn") -}}
