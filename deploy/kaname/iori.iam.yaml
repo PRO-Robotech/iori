@@ -1,6 +1,6 @@
 apiVersion: iam/v1
 module: iori
-revision: 11
+revision: 12
 resources:
   - name: application
     objectType: iori_application
@@ -38,6 +38,7 @@ resources:
       - {name: readControllerTarget, class: readcontrollertarget, from: [parent], subjects: [service_account]}
       - {name: readDatabaseLogs, class: readdatabaselogs, from: [parent], subjects: [user]}
       - {name: readEnvironment, class: readenvironment, from: [parent]}
+      - {name: readEnvironmentSummary, class: readenvironmentsummary, from: [parent], subjects: [user]}
       - {name: readIngressLogs, class: readingresslogs, from: [parent], subjects: [user]}
       - {name: readRevisionStatus, class: readrevisionstatus, from: [parent]}
       - {name: readSpecHistory, class: readspechistory, from: [parent]}
@@ -115,6 +116,16 @@ roles:
             classes: [deletesecret, readsecret, readsecretvalue, updatesecret, usesecret]
           - resources: [config]
             classes: [deleteconfig, readconfig, readconfigvalues, updateconfig, useconfig]
+  - id: iori.observer
+    description: Observe selected applications and environments
+    tier: {tierType: iam.cluster, tierId: cluster_root}
+    rules:
+      - module: iori
+        resources: [application]
+        classes: [listenvironments, readapplication]
+      - module: iori
+        resources: [environment]
+        classes: [readassignment, readenvironmentsummary, readingresslogs, readrevisionstatus]
   - id: iori.image_user
     description: Use images from a selected application repository
     tier: {tierType: iam.cluster, tierId: cluster_root}

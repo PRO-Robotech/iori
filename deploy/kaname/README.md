@@ -1,6 +1,6 @@
 # Каталог Iori для Kaname
 
-[`iori.iam.yaml`](iori.iam.yaml) — документ доставки модуля `iori` редакции 10.
+[`iori.iam.yaml`](iori.iam.yaml) — документ доставки модуля `iori` редакции 12.
 Он объявляет каталог действий и системные роли Iori. [`policy-targets.json`](policy-targets.json)
 содержит публичные и приватные RPC, точные типы целей и дополнительные
 проверки по [контракту API](../../docs/product/production/api-contract.md) и
@@ -107,6 +107,7 @@ Environment. При потере ответа повторите ту же ко�
 | Роль | Канонический `roleId` | Субъект и элементы `target.resources.resources` |
 |---|---|---|
 | `iori.operator` | `role02c272c55c094e54` | Пользователь. `iori.application:APP_ID` и `iori.environment:ENV_ID`. |
+| `iori.observer` | `rol3fefd7d72cd8f3a8b` | Пользователь. `iori.application:APP_ID` и `iori.environment:ENV_ID` того же приложения. |
 | `iori.image_user` | `rol125f4a663a1b4206d` | Пользователь или CI. `iori.application:APP_ID`. |
 | `iori.image_publisher` | `role154357b4cfd85be9` | Пользователь. `iori.application:APP_ID`. |
 | `iori.workload_use` | `rol194df6dc521732ed8` | Федеративный ServiceAccount приложения. Конкретный `iori.secret:SECRET_ID` или `iori.config:CONFIG_ID`. |
@@ -118,6 +119,36 @@ Environment. При потере ответа повторите ту же ко�
 выбранного Environment, включая созданные позже. Для чтения Project
 контроллер получает отдельную точную выдачу `iam.project.view`, как и читатель
 регистрации.
+
+Для `iori.observer` владелец Project создаёт явную привязку к зарегистрированным
+Application и одному его Environment в этом Project. Укажите пользователя в
+`subjects[]` и оба объекта в `target.resources.resources`.
+
+```json
+{
+  "roleId": "rol3fefd7d72cd8f3a8b",
+  "subjects": [{"type": "SUBJECT_TYPE_USER", "id": "USER_ID"}],
+  "scopeType": "iam.project",
+  "scopeId": "PROJECT_ID",
+  "target": {
+    "resources": {
+      "resources": [
+        {"type": "iori.application", "id": "APP_ID"},
+        {"type": "iori.environment", "id": "ENV_ID"}
+      ]
+    }
+  }
+}
+```
+
+На указанном Application роль даёт `readapplication` и `listenvironments`.
+В списке Iori проверяет право чтения отдельно на каждом Environment.
+На указанном Environment роль даёт `readenvironmentsummary`, `readassignment`,
+`readrevisionstatus` и `readingresslogs`. `readenvironmentsummary` открывает
+метаданные подтверждённого Environment в списке и при точечном чтении.
+Текущая декларация, идентификаторы заказов базы и предпосылка записи выдаются
+по `readenvironment`. История декларации, журналы workload и базы, аудит,
+Secret, Config и операции записи требуют отдельных прав.
 
 Для образа из управляемого репозитория приложения выдайте `iori.image_user`
 на точный Application. Kaname проверяет `useImageRepository` для исходного

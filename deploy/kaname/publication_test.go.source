@@ -60,6 +60,8 @@ type openAPIOperation struct {
 	Project       string `yaml:"x-kaname-project-relation"`
 	ProjectField  string `yaml:"x-kaname-project-field"`
 	Item          string `yaml:"x-kaname-item-action"`
+	ItemSummary   string `yaml:"x-kaname-item-summary-action"`
+	Summary       string `yaml:"x-kaname-summary-action"`
 	DraftCreator  string `yaml:"x-kaname-draft-owner-relation"`
 	DraftSupport  string `yaml:"x-kaname-draft-support-relation"`
 	IncludeValues string `yaml:"x-kaname-include-values-action"`
@@ -109,8 +111,8 @@ func TestIoriPublication(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if revision, declared := module.Revision(); !declared || revision != 11 || module.Module != "iori" {
-		t.Fatalf("expected Iori delivery revision 11, got module %q revision %d", module.Module, revision)
+	if revision, declared := module.Revision(); !declared || revision != 12 || module.Module != "iori" {
+		t.Fatalf("expected Iori delivery revision 12, got module %q revision %d", module.Module, revision)
 	}
 	rowset, err := modulecatalog.RowsOf(module)
 	if err != nil {
@@ -185,8 +187,8 @@ func checkDeclaredRoles(t *testing.T, module *manifest.Manifest, rows modulecata
 		t.Fatal(err)
 	}
 	roles, skipped, err := moduleroles.CompileClusterRoles(module, "iori", rights)
-	if err != nil || skipped != 0 || len(roles) != 5 {
-		t.Fatalf("expected five compiled Iori system roles, got %d and skipped %d: %v", len(roles), skipped, err)
+	if err != nil || skipped != 0 || len(roles) != 6 {
+		t.Fatalf("expected six compiled Iori system roles, got %d and skipped %d: %v", len(roles), skipped, err)
 	}
 	byName := make(map[domain.RoleName]domain.Role, len(roles))
 	for _, role := range roles {
@@ -218,6 +220,17 @@ func checkDeclaredRoles(t *testing.T, module *manifest.Manifest, rows modulecata
 			{Resources: []string{"config"}, Verbs: []string{"deleteconfig", "readconfig", "readconfigvalues", "updateconfig", "useconfig"}},
 		}},
 	})
+	observer := byName["iori.observer"]
+	if observer.ID != "rol3fefd7d72cd8f3a8b" {
+		t.Fatalf("unexpected canonical observer role ID %q", observer.ID)
+	}
+	checkRules(observer, []domain.Rule{
+		{Module: "iori", Resources: []string{"application"}, Verbs: []string{"listenvironments", "readapplication"}},
+		{Module: "iori", Resources: []string{"environment"}, Verbs: []string{"readassignment", "readenvironmentsummary", "readingresslogs", "readrevisionstatus"}},
+	})
+	t.Run("observer binding stays on the selected application and environment", func(t *testing.T) {
+		checkObserverBinding(t, observer, model, live)
+	})
 	imageUser := byName["iori.image_user"]
 	if imageUser.ID != "rol125f4a663a1b4206d" {
 		t.Fatalf("unexpected canonical image user role ID %q", imageUser.ID)
@@ -247,6 +260,59 @@ func checkDeclaredRoles(t *testing.T, module *manifest.Manifest, rows modulecata
 	checkRules(controller, []domain.Rule{
 		{Module: "iori", Resources: []string{"environment"}, Verbs: []string{"readcontrollertarget", "reportassignmentbarrier", "reportstatus"}},
 	})
+}
+
+func checkObserverBinding(t *testing.T, role domain.Role, model string, live catalog.Rows) {
+	t.Helper()
+	compiler, err := granteffect.New(model, catalog.Halves{Live: live})
+	if err != nil {
+		t.Fatal(err)
+	}
+	app := domain.ResourceRef{Type: "iori.application", ID: "iap-00000000000000001"}
+	env := domain.ResourceRef{Type: "iori.environment", ID: "ien-00000000000000001"}
+	scope := domain.ScopeAnchor{Type: "project", ID: "prj00000000000000001"}
+	binding := compiler.Compile(granteffect.Binding{
+		SourceID: "observer", Role: role, Scope: scope,
+		Target:    domain.AccessTarget{Resources: []domain.ResourceRef{app, env}},
+		Recipient: domain.Subject{Type: domain.SubjectTypeUser, ID: "usr00000000000000001"},
+	})
+	if !binding.Complete() {
+		t.Fatalf("incomplete observer binding effects: %+v", binding.Obligations())
+	}
+	targets := map[string]string{"iori_application": app.ID, "iori_environment": env.ID}
+	allowed := map[verbKey]bool{
+		{"iori_application", "listenvironments"}:       false,
+		{"iori_application", "readapplication"}:        false,
+		{"iori_environment", "readassignment"}:         false,
+		{"iori_environment", "readenvironmentsummary"}: false,
+		{"iori_environment", "readingresslogs"}:        false,
+		{"iori_environment", "readrevisionstatus"}:     false,
+	}
+	for _, effect := range binding.Effects() {
+		id, ok := targets[effect.Type]
+		if !ok || effect.Kind != granteffect.Use || len(effect.Constraints) != 1 {
+			t.Fatalf("unexpected observer binding effect: %+v", effect)
+		}
+		c := effect.Constraints[0]
+		if c.Type != effect.Type || len(c.Path) != 0 || c.Within == nil || *c.Within != scope ||
+			c.Region.Objects.Kind != grantcoverage.ObjectIDs || !slices.Equal(c.Region.Objects.IDs, []string{id}) {
+			t.Fatalf("observer binding effect escapes %s:%s: %+v", effect.Type, id, c)
+		}
+		if effect.Action.Kind == grantcoverage.Relation && (effect.Action.Name == "editor" || effect.Action.Name == "viewer") {
+			// Kaname also derives these legacy relations on each exact object.
+			continue
+		}
+		key := verbKey{effect.Type, effect.Action.Name}
+		if _, ok := allowed[key]; !ok || effect.Action.Kind != grantcoverage.Verb {
+			t.Fatalf("unexpected observer binding action: %+v", effect)
+		}
+		allowed[key] = true
+	}
+	for key, found := range allowed {
+		if !found {
+			t.Errorf("observer binding misses %s on %s", key.action, key.objectType)
+		}
+	}
 }
 
 func checkWorkloadUseBinding(t *testing.T, role domain.Role, model string, live catalog.Rows) {
@@ -432,6 +498,12 @@ func checkOpenAPI(t *testing.T, policy policyDocument, api openAPIDocument) {
 		if want := contexts["new_database_request"].Action; op.DatabaseOrder != want {
 			t.Errorf("%s OpenAPI database request action = %q, policy = %q", row.RPC, op.DatabaseOrder, want)
 		}
+		if want := contexts["item_summary"].Action; op.ItemSummary != want {
+			t.Errorf("%s OpenAPI item summary action = %q, policy = %q", row.RPC, op.ItemSummary, want)
+		}
+		if want := contexts["summary"].Action; op.Summary != want {
+			t.Errorf("%s OpenAPI summary action = %q, policy = %q", row.RPC, op.Summary, want)
+		}
 		for _, ext := range []struct{ action, context string }{
 			{op.Item, "item"}, {op.DraftCreator, "draft_creator"}, {op.DraftSupport, "draft_support"},
 			{op.IncludeValues, "include_values"},
@@ -463,10 +535,12 @@ func checkContextualTargets(t *testing.T, policy policyDocument) {
 		"ApplicationService/EnrollWorkloadIdentity": {{"reservation_initiator", "project", "admin"}},
 		"EnvironmentService/List": {
 			{"item", "iori_environment", "readEnvironment"},
+			{"item_summary", "iori_environment", "readEnvironmentSummary"},
 			{"draft_creator", "iori_application", "readDraft"},
 			{"draft_support", "iori_application", "supportDraft"},
 		},
 		"EnvironmentService/Get": {
+			{"summary", "iori_environment", "readEnvironmentSummary"},
 			{"draft_creator", "iori_application", "readDraft"},
 			{"draft_support", "iori_application", "supportDraft"},
 		},
@@ -606,7 +680,7 @@ func checkCatalog(t *testing.T, module *manifest.Manifest, rows modulecatalog.De
 				subjects = []string{"user", "service_account"}
 			case "readControllerTarget", "reportAssignmentBarrier", "reportStatus", "useDatabase":
 				subjects = []string{"service_account"}
-			case "readIngressLogs", "readBuildLogs", "readApplicationLogs", "readDatabaseLogs", "publishImageRepository":
+			case "readEnvironmentSummary", "readIngressLogs", "readBuildLogs", "readApplicationLogs", "readDatabaseLogs", "publishImageRepository":
 				subjects = []string{"user"}
 			}
 			declaredSubjects := verb.Subjects
