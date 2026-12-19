@@ -12,8 +12,6 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-
-	"github.com/PRO-Robotech/iori/internal/store"
 )
 
 //go:embed scope_directory.sql
