@@ -2501,6 +2501,200 @@ class ManagedHTTPSProbeTest(unittest.TestCase):
             self.assertEqual(self.runner.confirmed_managed_https_routes, {})
 
 
+class WebObservationTest(unittest.TestCase):
+    start = 1700000000
+    env = "ien-" + "1" * 17
+    dns = "fixture-route.example.test"
+
+    def ingress_event(self, elapsed=0, **fields):
+        stamp = acceptance.datetime.fromtimestamp(self.start + elapsed, acceptance.timezone.utc)
+        return {"timestamp": stamp.strftime("%Y-%m-%dT%H:%M:%S.123456789Z"), "method": "GET", "status": 200,
+                "durationMs": 4, "bytesReceived": 0, "bytesSent": len(acceptance.WEB_OBSERVATION_BODY), **fields}
+
+    def ingress_page(self, end, *events):
+        return {"start": self.start, "end": end, "limit": acceptance.WEB_OBSERVATION_LOG_LIMIT, "events": list(events)}
+
+    def metrics(self, end, requests=(), errors=()):
+        return {"environmentId": self.env, "series": [
+            {"metric": metric, "start": self.start, "end": end, "step": acceptance.WEB_OBSERVATION_STEP,
+             "samples": [{"timestamp": self.start + elapsed, "value": value} for elapsed, value in samples]}
+            for metric, samples in (("request-rate", requests), ("http-5xx-rate", errors))
+        ]}
+
+    def test_ingress_ignores_ready_responses_and_events_outside_the_probe_intervals(self):
+        end = self.start + 30
+        second = acceptance.NANOSECONDS_PER_SECOND
+        probes = [(self.start * second + 100_000_000, (self.start + 2) * second),
+                  ((self.start + 15) * second, (self.start + 17) * second)]
+        other = [self.ingress_event(bytesSent=len(b"iori-ready")), self.ingress_event(5),
+                 self.ingress_event(timestamp="2023-11-14T22:13:20.01Z"),
+                 self.ingress_event(15, method="POST"), self.ingress_event(15, status=201),
+                 self.ingress_event(15, bytesReceived=1)]
+        for events in ([], other):
+            self.assertIsNone(acceptance.web_probe_ingress_time(self.ingress_page(end, *events), self.start, end, probes))
+        self.assertEqual(acceptance.web_probe_ingress_time(self.ingress_page(end, *other, self.ingress_event(16)),
+                                                         self.start, end, probes), self.start + 16)
+        for bad in (self.ingress_event(-1), self.ingress_event(30), self.ingress_event(durationMs=True),
+                    self.ingress_event(timestamp="2023-99-23T22:13:20Z"), self.ingress_event(podName="private-pod")):
+            with self.subTest(bad=bad), self.assertRaises(acceptance.AcceptanceFailure):
+                acceptance.web_probe_ingress_time(self.ingress_page(end, self.ingress_event(), bad), self.start, end, probes)
+
+    def test_metrics_require_a_positive_rate_and_measured_zero_at_the_same_new_point(self):
+        end = self.start + 30
+        valid = self.metrics(end, [(15, 0.25)], [(15, 0)])
+        for response in (self.metrics(end), self.metrics(end, [(15, 1)]), self.metrics(end, [(15, 0)], [(15, 0)]),
+                         self.metrics(end, [(15, 1)], [(30, 0)]), self.metrics(end, [(15, 1)], [(15, 1)]),
+                         self.metrics(end, [(0, 1)], [(0, 0)])):
+            self.assertFalse(acceptance.web_probe_metrics(response, self.env, self.start, end, self.start))
+        self.assertTrue(acceptance.web_probe_metrics(valid, self.env, self.start, end, self.start))
+        self.assertFalse(acceptance.web_probe_metrics(valid, self.env, self.start, end, self.start + 15))
+        for response in ({**valid, "environmentId": "private-other-environment"},
+                         self.metrics(end, [(14, 0.25)], [(15, 0)]), self.metrics(end, [(15, 0.25)], [(15, False)]),
+                         self.metrics(end, [(15, float("inf"))], [(15, 0)]),
+                         self.metrics(end, [(15, 1), (15, 1)], [(15, 0)])):
+            with self.subTest(response=response), self.assertRaises(acceptance.AcceptanceFailure):
+                acceptance.web_probe_metrics(response, self.env, self.start, end, self.start)
+
+    def verify_probe(self, frames, *, expected_error=None, probe_body=None):
+        runner, console, connection = acceptance.Acceptance(), Mock(), Mock()
+        runner.ensure_sign_in = Mock()
+        console.reply_body.side_effect = [frame if isinstance(frame, bytes) else json.dumps(frame).encode() + b"\n"
+                                          for frame in frames]
+        connect = Mock(return_value=connection)
+        elapsed = 0
+
+        def sleep(seconds):
+            nonlocal elapsed
+            self.assertEqual(seconds, acceptance.WEB_OBSERVATION_STEP)
+            elapsed += seconds
+
+        body = acceptance.WEB_OBSERVATION_BODY if probe_body is None else probe_body
+        response = Mock(status=200, read=Mock(return_value=body))
+        with (patch.object(acceptance.http.client, "HTTPResponse", return_value=nullcontext(response)),
+              patch.object(acceptance.time, "monotonic", side_effect=lambda: elapsed),
+              patch.object(acceptance.time, "time", side_effect=lambda: self.start + elapsed),
+              patch.object(acceptance.time, "time_ns", side_effect=lambda: (self.start + elapsed) * 1_000_000_000),
+              patch.object(acceptance.time, "sleep", side_effect=sleep), redirect_stdout(io.StringIO()) as log):
+            if expected_error:
+                with self.assertRaisesRegex(acceptance.AcceptanceFailure, expected_error) as failure:
+                    runner.verify_web_observation(console, self.env, connect, 43210, self.dns)
+                self.assertNotIn("private-", str(failure.exception))
+            else:
+                runner.verify_web_observation(console, self.env, connect, 43210, self.dns)
+        self.assertNotIn(self.env, log.getvalue())
+        self.assertNotIn(self.dns, log.getvalue())
+        self.assertNotIn("private-", log.getvalue())
+        wire = f"GET /observe HTTP/1.1\r\nHost: {self.dns}\r\nConnection: close\r\n\r\n".encode()
+        self.assertEqual(connection.sendall.call_args_list, [call(wire)] * connect.call_count)
+        self.assertTrue(all(entry.args[1] == 43210 and 0 < entry.args[2] <= 10 for entry in connect.call_args_list))
+        self.assertTrue(all(entry.args == (console, acceptance.PORTALS[:1]) for entry in runner.ensure_sign_in.call_args_list))
+        return [entry.args for entry in console.command.call_args_list], connect.call_count
+
+    def test_observation_uses_the_paired_cli_commands_after_separate_https_requests(self):
+        first, second = self.start + 15, self.start + 30
+        frames = [self.ingress_page(first), self.metrics(first),
+                  self.ingress_page(second, self.ingress_event(15)), self.metrics(second, [(30, 0.2)], [(30, 0)])]
+        commands, probes = self.verify_probe(frames)
+        self.assertEqual(probes, 2)
+        expected = []
+        for end in (first, second):
+            args = ("env/" + self.env, "--start", str(self.start), "--end", str(end))
+            target, *window = args
+            expected.extend([("logs", target, "--source", "ingress", *window, "--limit", "20", "-o", "json"),
+                             ("top", *args, "--step", "15s", "-o", "json")])
+        self.assertEqual(commands, expected)
+
+    def test_only_short_web_reads_observations_inside_the_verified_envoy_forward(self):
+        route = "iori-web-" + "1" * 32
+        dns = route + acceptance.MANAGED_HTTPS_ENVOY_DNS
+        address = {key: prefix + "1" * 17 for key, prefix in
+                   zip(acceptance.ADDRESS_KEYS, ("acc", "prj", "iap-", "ien-"))}
+        for scenario in ("web", "web-update", "account-replay"):
+            with self.subTest(scenario=scenario):
+                runner, timeline, console, pod = acceptance.Acceptance(), Mock(), Mock(), Mock()
+                runner.scenario = scenario
+                runner.kubectl = ("kubectl",)
+                runner.wait_managed_https = Mock(return_value=(route, "root", b"leaf"))
+                runner.verify_web_observation = timeline.observe
+                runner.command = timeline.command
+                timeline.command.return_value = {"url": "https://" + dns + "/ready", "revision": "1", "httpStatus": 200}
+                tcp, tls, context = Mock(), Mock(), Mock()
+                tls.getpeercert.side_effect = lambda binary_form=False: (
+                    b"leaf" if binary_form else {"subjectAltName": (("DNS", dns),)})
+                context.wrap_socket.return_value = nullcontext(tls)
+                response = Mock(status=200, read=Mock(return_value=b"iori-ready"))
+                timeline.attach_mock(response.begin, "begin_response")
+                with (patch.object(acceptance, "port_forward", return_value=nullcontext(43210)),
+                      patch.object(acceptance.socket, "create_connection", return_value=nullcontext(tcp)),
+                      patch.object(acceptance.ssl, "SSLContext", return_value=context),
+                      patch.object(acceptance.http.client, "HTTPResponse", return_value=nullcontext(response)),
+                      redirect_stdout(io.StringIO())):
+                    runner.verify_managed_https(console, address, "1", b"iori-ready", pod)
+                expected = [call.begin_response()] * 3
+                if scenario == "web":
+                    expected.append(call.observe(console, self.env, ANY, 43210, dns))
+                expected.append(call.command(console, ANY, "web", "check", "--env", self.env))
+                self.assertEqual(timeline.mock_calls, expected)
+
+    def test_short_web_requires_the_operator_and_browser_session_to_match_the_deployment_owner(self):
+        account, project, app = (prefix + "1" * 17 for prefix in ("acc", "prj", "iap-"))
+        address = dict(zip(acceptance.ADDRESS_KEYS, (account, project, app, self.env)))
+        owner = "usr" + "1" * 17
+        registry = "192.0.2.1:5050"
+        image = f"zot.prt-zot.svc.cluster.local:5000/iori/apps/{account}--{app}@{acceptance.ALPINE_DIGEST}"
+        for grantee, signed_in, error in ((owner, owner, None), ("private-other", owner, "scoped operator grant"),
+                                          (owner, "private-other", "signed in as the web owner")):
+            with self.subTest(error=error), redirect_stdout(io.StringIO()):
+                runner, console = acceptance.Acceptance(), Mock()
+                runner.scenario, runner.registry = "web", registry
+                runner.register_reservation, runner.assign_initial_environment, runner.observe = Mock(), Mock(), Mock()
+                runner.validate_spec = Mock(return_value={"valid": True})
+                runner.write_revision = Mock(return_value={"revision": "1"})
+                runner.verify_replace_receipt = Mock(return_value={"principalId": owner})
+                runner.read_kube = Mock(return_value={"status": {"availableReplicas": 1}, "spec": {"template": {
+                    "spec": {"serviceAccountName": app, "containers": [{"image": image}]},
+                }}})
+                runner.verify_web, runner.verify_managed_https, runner.verify_audit = Mock(), Mock(), Mock()
+                runner.command = Mock(side_effect=[
+                    {"grants": [{"projectId": project, "bindingId": "fixture", "subjectId": subject}
+                                for subject in (acceptance.REGISTRATION_READER, acceptance.KIND_CONTROLLER)]},
+                    {"operation": {"id": "reservation", "response": {"application": address, "initialEnvironment": address}}},
+                    {"grants": [{"bindingId": "fixture", "roleId": role, "projectId": project, "subjectId": grantee,
+                                 "targets": [{"type": "iori.application", "id": app}]}
+                                for role in acceptance.APPLICATION_ROLES]},
+                    {"image": image},
+                    {"profile": "default", "verification": "local", "iori": {"subjectId": "user:" + signed_in,
+                                                                            "source": "browser", "state": "verified", "acr": "2"}},
+                ])
+                if error:
+                    with self.assertRaisesRegex(acceptance.AcceptanceFailure, error):
+                        runner.deploy(console, address)
+                    runner.verify_managed_https.assert_not_called()
+                else:
+                    runner.deploy(console, address)
+                    console.put.assert_called_once_with("spec.yaml", acceptance.web_spec(image, observation=True))
+                    runner.verify_managed_https.assert_called_once_with(console, address, "1", b"iori-ready",
+                                                                        runner.verify_web.return_value)
+
+    def test_empty_data_exhausts_only_the_bounded_requests_and_access_errors_stop_immediately(self):
+        frames = []
+        for count in range(1, acceptance.WEB_OBSERVATION_ATTEMPTS + 1):
+            end = self.start + count * acceptance.WEB_OBSERVATION_STEP
+            frames.extend([self.ingress_page(end, self.ingress_event(bytesSent=len(b"iori-ready"))), self.metrics(end)])
+        commands, probes = self.verify_probe(frames, expected_error="did not contain the HTTPS observation probe")
+        self.assertEqual((len(commands), probes), (2 * acceptance.WEB_OBSERVATION_ATTEMPTS, acceptance.WEB_OBSERVATION_ATTEMPTS))
+        first = self.start + 15
+        for frame, error in ((acceptance.TEAM_APP_DENIED + b"\n", "denied the console action"),
+                             (acceptance.TARGET_NOT_FOUND + b"\n", "HTTP 404"),
+                             (acceptance.REVISION_DEPENDENCY_UNAVAILABLE + b"\n", "HTTP 503"),
+                             (b'{"private-name":1}\nprivate-output\n', "one JSON"),
+                             (b'{"private-name":1,"private-name":2}\n', "duplicate fields")):
+            commands, probes = self.verify_probe([self.ingress_page(first), frame], expected_error=error)
+            self.assertEqual((len(commands), probes), (2, 1))
+        commands, probes = self.verify_probe([], expected_error="did not return its expected response", probe_body=b"iori-ready")
+        self.assertEqual((commands, probes), ([], 1))
+
+
 class AccountReplayTest(unittest.TestCase):
     attach = ("/fixture/bin/iori", "admin", "attach", "--port", "17240")
     settings = ("public CA", 443, 9096)

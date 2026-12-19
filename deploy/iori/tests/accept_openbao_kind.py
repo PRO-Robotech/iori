@@ -1035,7 +1035,16 @@ class Browser:
         require(follow(callback)[0] == 200, "loopback OAuth callback failed")
 
 
-def readiness_listener(marker, port=8080):
+WEB_OBSERVATION_PATH = "/observe"
+WEB_OBSERVATION_BODY = b"iori-observation-probe-response"
+WEB_OBSERVATION_STEP = 15
+WEB_OBSERVATION_ATTEMPTS = 4
+WEB_OBSERVATION_TIMEOUT = 90
+WEB_OBSERVATION_LOG_LIMIT = 20
+NANOSECONDS_PER_SECOND = 1_000_000_000
+
+
+def readiness_listener(marker, port=8080, *, observation=False):
     # Keep one socket open for concurrent kubelet and acceptance requests.
     # The pinned Alpine BusyBox lacks httpd. Hand each connection to a fixed
     # parser with a deadline. No part of a request becomes a command or log.
@@ -1043,11 +1052,20 @@ def readiness_listener(marker, port=8080):
         raise ValueError("invalid readiness marker")
     if port not in (8080, 8081):
         raise ValueError("invalid fixture port")
+    path = r"\/ready"
+    reply = r"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}"
+    printf_args = f'"{reply.format(len(marker), marker)}"'
+    choose_body = ""
+    if observation:
+        path = r"\/(ready|" + WEB_OBSERVATION_PATH[1:] + ")"
+        body = WEB_OBSERVATION_BODY.decode("ascii")
+        choose_body = f'NR == 1 {{ body = $2 == "{WEB_OBSERVATION_PATH}" ? "{body}" : "{marker}" }} '
+        printf_args = f'"{reply.format("%d", "%s")}", length(body), body'
     parser = (
-        r'NR == 1 && $0 !~ /^GET \/ready HTTP\/1\.[01]\r$/ { exit 1 } '
-        r'NR > 32 || length($0) > 4096 { exit 1 } '
-        r'$0 == "\r" { printf "HTTP/1.1 200 OK\r\n'
-        rf'Content-Length: {len(marker)}\r\nConnection: close\r\n\r\n{marker}"; exit }}'
+        rf'NR == 1 && $0 !~ /^GET {path} HTTP\/1\.[01]\r$/ {{ exit 1 }} '
+        + choose_body
+        + r'NR > 32 || length($0) > 4096 { exit 1 } '
+        + rf'$0 == "\r" {{ printf {printf_args}; exit }}'
     )
     return ["/usr/bin/nc", "-lk", "-p", str(port), "-e", "/bin/busybox", "timeout", "3",
             "/bin/busybox", "awk", parser]
@@ -1070,15 +1088,79 @@ def worker_spec(image, *, bindings=None, replicas=1):
     return {"schemaVersion": "1", "components": [worker]}
 
 
-def web_spec(image, *, updated=False):
+def web_spec(image, *, updated=False, observation=False):
     marker = "iori-next2" if updated else "iori-ready"
     port = 8081 if updated else 8080
-    command, *args = readiness_listener(marker, port)
+    command, *args = readiness_listener(marker, port, observation=observation)
     return {"schemaVersion": "1", "components": [{
         "componentId": "app", "kind": "web", "replicas": 1, "image": image, "containerPort": port,
         "readinessProbe": {"port": port, "path": "/ready"},
         "command": {"values": [command]}, "args": {"values": args},
     }]}
+
+
+def web_probe_ingress_time(page, start, end, probes):
+    events = page.get("events")
+    require(set(page) == {"start", "end", "limit", "events"}
+            and all(type(page[key]) is int and page[key] == expected
+                    for key, expected in (("start", start), ("end", end), ("limit", WEB_OBSERVATION_LOG_LIMIT)))
+            and isinstance(events, list) and len(events) <= WEB_OBSERVATION_LOG_LIMIT,
+            "ingress logs did not describe the requested window")
+    matched = []
+    for event in events:
+        require(isinstance(event, dict)
+                and set(event) == {"timestamp", "method", "status", "durationMs", "bytesReceived", "bytesSent"},
+                "ingress logs did not contain the redacted event fields")
+        timestamp = event["timestamp"]
+        stamp = re.fullmatch(r"([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(?:\.([0-9]{1,9}))?Z",
+                             timestamp) if isinstance(timestamp, str) else None
+        require(stamp is not None, "ingress logs did not contain a UTC event time")
+        try:
+            when = int(datetime.fromisoformat(stamp[1] + "+00:00").timestamp())
+        except ValueError:
+            raise AcceptanceFailure("ingress logs did not contain a valid event time") from None
+        require(start <= when < end and all(type(event[key]) is int and event[key] >= 0
+                                             for key in ("status", "durationMs", "bytesReceived", "bytesSent"))
+                and (event["status"] == 0 or 100 <= event["status"] <= 599)
+                and event["method"] in ("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE",
+                                        "OPTIONS", "CONNECT", "TRACE", "OTHER"),
+                "ingress logs did not contain a valid event in the requested window")
+        # The CLI omits request paths. The probe body has a different size
+        # from /ready, and only the times of the actual probe GETs qualify.
+        event_ns = when * NANOSECONDS_PER_SECOND + int((stamp[2] or "").ljust(9, "0"))
+        if (event["method"] == "GET" and event["status"] == 200 and event["bytesReceived"] == 0
+                and event["bytesSent"] == len(WEB_OBSERVATION_BODY)
+                and any(sent <= event_ns < completed for sent, completed in probes)):
+            matched.append(when)
+    return min(matched, default=None)
+
+
+def web_probe_metrics(receipt, env, start, end, after):
+    series = receipt.get("series")
+    require(set(receipt) == {"environmentId", "series"} and receipt["environmentId"] == env
+            and isinstance(series, list) and len(series) == 2,
+            "top did not report both series for the requested environment")
+    positive_requests, zero_errors = set(), set()
+    for metric, entry in zip(("request-rate", "http-5xx-rate"), series):
+        require(isinstance(entry, dict) and set(entry) == {"metric", "start", "end", "step", "samples"}
+                and entry["metric"] == metric
+                and all(type(entry[key]) is int and entry[key] == expected for key, expected in (
+                    ("start", start), ("end", end), ("step", WEB_OBSERVATION_STEP)))
+                and isinstance(entry["samples"], list), "top changed the requested metric or time grid")
+        previous = start - 1
+        for sample in entry["samples"]:
+            require(isinstance(sample, dict) and set(sample) == {"timestamp", "value"}, "invalid top sample")
+            when, value = sample["timestamp"], sample["value"]
+            require(type(when) is int and previous < when <= end and (when - start) % WEB_OBSERVATION_STEP == 0
+                    and type(value) in (int, float) and 0 <= value <= sys.float_info.max,
+                    "top returned an invalid sample on the requested time grid")
+            previous = when
+            if when > after:
+                if metric == "request-rate" and value > 0:
+                    positive_requests.add(when)
+                if metric == "http-5xx-rate" and value == 0:
+                    zero_errors.add(when)
+    return bool(positive_requests & zero_errors)
 
 
 # Pin the public names, peers and signing roles. The local test derives this
@@ -2698,7 +2780,8 @@ class Acceptance:
 
         self.phase("stage the application in the private console")
         web = self.scenario in ("web", "web-update", "account-replay")
-        console.put("spec.yaml", web_spec(image) if web else worker_spec(image))
+        observation = self.scenario == "web"
+        console.put("spec.yaml", web_spec(image, observation=observation) if web else worker_spec(image))
         spec = ("--env", env, "--spec", "spec.yaml")
         valid = self.validate_spec(console, "validate the application specification and image", *spec)
         require(valid["valid"] is True, "invalid application specification")
@@ -2717,6 +2800,20 @@ class Acceptance:
                 and any(container["image"] == image for container in template["containers"]),
                 "Deployment read-back differs from the accepted application")
         if web:
+            if observation:
+                address = created["initialEnvironment"]
+                owner = self.verify_replace_receipt(deployment_receipt, address, revision, "saved")["principalId"]
+                operator, = (entry for entry in grants if PROJECT_GRANT_ROLES[entry["roleId"]] == "iori.operator")
+                require(operator.get("projectId") == project_id and operator.get("subjectId") == owner
+                        and operator.get("targets") == [{"type": "iori.application", "id": app}],
+                        "web deployment owner did not receive the scoped operator grant")
+                session = self.command(console, "confirm the browser user who will read ingress logs and metrics",
+                                       "auth", "status", "-o", "json", notices=None)
+                primary = session.get("iori")
+                require(session.get("profile") == "default" and session.get("verification") == "local"
+                        and isinstance(primary, dict) and primary.get("subjectId") == "user:" + owner
+                        and primary.get("source") == "browser" and primary.get("state") == "verified"
+                        and primary.get("acr") in ("2", "3"), "observability console is not signed in as the web owner")
             pod = self.verify_web(account, app, env, revision, image)
             self.verify_managed_https(console, created["initialEnvironment"], revision, b"iori-ready", pod)
         elif destination is not None:
@@ -3439,6 +3536,8 @@ class Acceptance:
                         response.begin()
                         require(response.status == 200 and response.read(len(marker) + 1) == marker,
                                 "managed HTTPS response did not match this revision")
+                if self.scenario == "web":
+                    self.verify_web_observation(console, address["environmentId"], connect, port, dns)
         except (OSError, http.client.HTTPException) as error:
             raise AcceptanceFailure("managed HTTPS transport failed: " + type(error).__name__) from None
         checked = self.command(console, "check the live application URL from the private console",
@@ -3449,6 +3548,59 @@ class Acceptance:
         if scope not in self.confirmed_managed_https_routes:
             self.confirmed_managed_https_routes[scope] = dns
             print("MANAGED_HTTPS_ROUTE", scope, dns, flush=True)
+
+    def web_observation_read(self, console, deadline, *args):
+        message = "timed out reading the web observations from Iori"
+        self.ensure_sign_in(console, PORTALS[:1], deadline=deadline)
+        console.command(*args, "-o", "json", timeout=min(15, seconds_left(deadline, message)))
+        body = console.reply_body(timeout=seconds_left(deadline, message))
+        lines = body.split(b"\n")
+        if lines[0] == TARGET_NOT_FOUND:
+            raise AcceptanceFailure("web observation endpoint or environment was not found (HTTP 404, TARGET_NOT_FOUND)")
+        if lines[0] == REVISION_DEPENDENCY_UNAVAILABLE:
+            raise AcceptanceFailure("web observation dependency is unavailable (HTTP 503, DEPENDENCY_UNAVAILABLE)")
+        if lines[0] in CONSOLE_FAILURES:
+            raise AcceptanceFailure(CONSOLE_FAILURES[lines[0]])
+        require(len(lines) == 2 and lines[1] == b"" and lines[0].startswith(b"{") and lines[0].endswith(b"}"),
+                "expected one JSON web observation response from the console")
+        return console_json_object(lines[0])
+
+    def verify_web_observation(self, console, env, connect, port, dns):
+        self.phase("match HTTPS traffic to scoped ingress logs and request rates")
+        deadline = time.monotonic() + WEB_OBSERVATION_TIMEOUT
+        message = "timed out waiting for the HTTPS ingress log and request rates"
+        wire = f"GET {WEB_OBSERVATION_PATH} HTTP/1.1\r\nHost: {dns}\r\nConnection: close\r\n\r\n".encode("ascii")
+        target = "env/" + env
+        probes = []
+        for _ in range(WEB_OBSERVATION_ATTEMPTS):
+            with ExitStack() as stack:
+                conn = connect(stack, port, min(10, seconds_left(deadline, message)))
+                sent = time.time_ns()
+                conn.sendall(wire)
+                with http.client.HTTPResponse(conn) as response:
+                    response.begin()
+                    require(response.status == 200 and response.read(len(WEB_OBSERVATION_BODY) + 1) == WEB_OBSERVATION_BODY,
+                            "HTTPS observation probe did not return its expected response")
+                # The collector preserves the CRI log time. Allow the next
+                # second for Envoy to finish writing after the response.
+                probes.append((sent, time.time_ns() + NANOSECONDS_PER_SECOND))
+
+            # Vector batches for 1s, the collector exports every 5s and the
+            # first range point after the request is 15s from the start.
+            time.sleep(min(WEB_OBSERVATION_STEP, seconds_left(deadline, message)))
+            start, end = probes[0][0] // NANOSECONDS_PER_SECOND, int(time.time())
+            window = ("--start", str(start), "--end", str(end))
+            page = self.web_observation_read(console, deadline, "logs", target, "--source", "ingress", *window,
+                                             "--limit", str(WEB_OBSERVATION_LOG_LIMIT))
+            observed = web_probe_ingress_time(page, start, end, probes)
+            receipt = self.web_observation_read(console, deadline, "top", target, *window,
+                                                "--step", f"{WEB_OBSERVATION_STEP}s")
+            rates = web_probe_metrics(receipt, env, start, end, observed if observed is not None else start)
+            if observed is not None and rates:
+                self.phase("verified the HTTPS ingress event, positive request rate and measured zero HTTP 5xx rate")
+                return
+        require(observed is not None, "the bounded ingress log queries did not contain the HTTPS observation probe")
+        raise AcceptanceFailure("no fresh top sample paired positive requests with a measured zero HTTP 5xx rate")
 
     def create_destination(self, console, account, project, app, source):
         op = self.command(console, "reserve a second environment", "env", "create", "--app", app, "--name", "production",
