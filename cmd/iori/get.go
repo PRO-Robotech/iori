@@ -23,6 +23,8 @@ const getUsage = `Browse the resources available to your current identity.
 
   iori get accounts
   iori get account ACCOUNT_ID
+  iori get member USER_ID --account ACCOUNT_ID
+  iori get member/USER_ID --account ACCOUNT_ID
   iori get projects [--account ACCOUNT_ID]
   iori get project PROJECT_ID
   iori get grants --project PROJECT_ID
@@ -44,11 +46,13 @@ const getUsage = `Browse the resources available to your current identity.
 
 Use iori get RESOURCE --help for resource-specific help.
 ` + getOutputHelp + `
-Use kind/ID for account, project, grant, app, env, assignment, secret or config returned by -o name.
+Use kind/ID for account, member, project, grant, app, env, assignment, secret or config returned by -o name.
 Use --page-size N and --page-token TOKEN on app, env, secret and config lists.
 ` + getProfileHelp + `
 
-Accounts, projects and grants require both auth login and auth login --registration.
+Accounts, members, projects and grants require both auth login and auth login --registration.
+Read the current membership of one invited user in the same account. Use the
+userId from the invitation receipt and keep --account when using member/USER_ID.
 List the Iori grants visible to you in one project. Use a listed ID or the
 bindingId from the project grant receipt for a single grant. Its status
 describes the recorded assignment. Check effective access as the recipient.
@@ -66,11 +70,15 @@ func parseGet(args []string, profile string) (command, error) {
 	flags := flag.NewFlagSet("get", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	var account, project, app string
-	var projectFlags, envFlags int
+	var accountFlags, projectFlags, envFlags int
 	flags.StringVar(&cmd.profile, "profile", profile, "profile")
 	flags.StringVar(&cmd.output, "output", "table", "table, wide, name or json")
 	flags.StringVar(&cmd.output, "o", "table", "table, wide, name or json")
-	flags.StringVar(&account, "account", "", "parent account ID")
+	flags.Func("account", "parent account ID", func(value string) error {
+		account = value
+		accountFlags++
+		return nil
+	})
 	flags.Func("project", "parent project ID", func(value string) error {
 		project = value
 		projectFlags++
@@ -122,11 +130,10 @@ func parseGet(args []string, profile string) (command, error) {
 			qualifiedName = true
 		}
 	}
-	var suppliedAccount, suppliedProject, suppliedApp, suppliedEnv bool
+	suppliedAccount := accountFlags > 0
+	var suppliedProject, suppliedApp, suppliedEnv bool
 	flags.Visit(func(f *flag.Flag) {
 		switch f.Name {
-		case "account":
-			suppliedAccount = true
 		case "project":
 			suppliedProject = true
 		case "app":
@@ -140,6 +147,14 @@ func parseGet(args []string, profile string) (command, error) {
 	}
 	paged := cmd.catalogPage.Size != nil || cmd.catalogPage.Token != nil
 	kind := getResourceKind(argsOnly[0])
+	if kind == "member" {
+		if len(argsOnly) != 2 || !ids.IsValid(cmd.resourceID, "usr") || accountFlags != 1 || !ids.IsValid(account, "acc") ||
+			paged || suppliedProject || suppliedApp || suppliedEnv {
+			return cmd, errors.New("use iori get member USER_ID --account ACCOUNT_ID with the userId from the invitation receipt")
+		}
+		cmd.name, cmd.parentID = "member get", account
+		return cmd, nil
+	}
 	if kind == "grants" {
 		if len(argsOnly) != 1 || projectFlags != 1 || !ids.IsValid(project, "prj") ||
 			paged || suppliedAccount || suppliedApp || suppliedEnv {
@@ -193,7 +208,7 @@ func parseGet(args []string, profile string) (command, error) {
 		return cmd, errors.New("a single resource uses only its ID. Parent and page flags apply to lists")
 	}
 	if suppliedAccount && (kind != "project" || !ids.IsValid(account, "acc")) {
-		return cmd, errors.New("use --account ACCOUNT_ID only with iori get projects. Find the ID with iori get accounts")
+		return cmd, errors.New("use --account ACCOUNT_ID with iori get projects or iori get member USER_ID. Find the ID with iori get accounts")
 	}
 	switch kind {
 	case "account":

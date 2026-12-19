@@ -26,6 +26,17 @@ Usage:
 Examples:
   iori get accounts -o name
   iori get account/ACCOUNT_ID -o json`,
+	"member": `Show the current membership of one user in one account.
+Sign in as the same user with iori auth login and iori auth login --registration.
+Use the accountId and userId from the invitation receipt. Check for ACTIVE before granting project access.
+
+Usage:
+  iori get member USER_ID --account ACCOUNT_ID
+  iori get member/USER_ID --account ACCOUNT_ID
+
+Examples:
+  iori get member USER_ID --account ACCOUNT_ID -o wide
+  iori get member/USER_ID --account ACCOUNT_ID -o json`,
 	"project": `List the projects visible to you or show one by ID.
 Sign in as the same user with iori auth login and iori auth login --registration.
 To filter the list by account, find ACCOUNT_ID with iori get accounts.

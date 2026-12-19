@@ -77,6 +77,7 @@ func showHelp(args []string, inside bool, stdout, stderr io.Writer) int {
 	case "member", "member invite":
 		fmt.Fprintln(stdout, "Invite one person to the selected account. Sign in with auth login and auth login --registration at ACR 2. Grant project access separately.")
 		fmt.Fprintln(stdout, "Use --email-file for a private single-line address. Reuse the same intent to read the original operation. A new invitation can extend the expiry and send another email.")
+		fmt.Fprintln(stdout, "Use get member USER_ID --account ACCOUNT_ID with the IDs from the receipt to check current membership.")
 		if inside {
 			fmt.Fprintln(stdout, "Use put address to enter the email privately. Then run member invite --account ACCOUNT_ID --email-file address.")
 		}
@@ -85,6 +86,9 @@ func showHelp(args []string, inside bool, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "Inspect access with get grants --project PROJECT_ID -o wide. After a change, use get grant/BINDING_ID --project PROJECT_ID. Reuse the same intent to recover an interrupted operation.")
 	case "account status", "member status":
 		fmt.Fprintln(stdout, "Read your original Kaname operation once. Sign in again as the same user after reconnecting. The result records the state when the operation finished.")
+		if prefix == "member status" {
+			fmt.Fprintln(stdout, "Use get member USER_ID --account ACCOUNT_ID with the IDs from the receipt to check current membership.")
+		}
 	case "project", "project create":
 		fmt.Fprintln(stdout, "Select an account with get accounts. Reuse the original intent file to check an accepted operation without submitting it again.")
 		if inside {

@@ -17,6 +17,7 @@ func TestGetResourceHelp(t *testing.T) {
 		paging    bool
 	}{
 		{[]string{"account", "accounts"}, "accounts\naccount ACCOUNT_ID\naccount/ACCOUNT_ID", false},
+		{[]string{"member", "member/usr00000000000000001"}, "member USER_ID --account ACCOUNT_ID\nmember/USER_ID --account ACCOUNT_ID", false},
 		{[]string{"project", "projects"}, "projects [--account ACCOUNT_ID]\nproject PROJECT_ID\nproject/PROJECT_ID", false},
 		{[]string{"grant", "grants"}, "grants --project PROJECT_ID\ngrant BINDING_ID --project PROJECT_ID\ngrant/BINDING_ID --project PROJECT_ID", false},
 		{[]string{"app", "apps", "application", "applications"}, "apps --project PROJECT_ID\napp APP_ID\napp/APP_ID", true},
@@ -56,6 +57,7 @@ func checkGetHelpExamples(t *testing.T, examples string) {
 	}
 	values := strings.NewReplacer(
 		"ACCOUNT_ID", "acc00000000000000001", "PROJECT_ID", getTestProject,
+		"USER_ID", "usr00000000000000001",
 		"APP_ID", getTestApp, "ENV_ID", getTestEnv, "BINDING_ID", getGrantTestBinding,
 		"SECRET_ID", vaultReadTestSecret, "CONFIG_ID", vaultReadTestConfig,
 	)
@@ -76,7 +78,7 @@ func TestGetHelpCatalogAndUnknownTopics(t *testing.T) {
 		if code := run(t.Context(), strings.Fields(line), &out, &diag); code != 0 || diag.Len() != 0 {
 			t.Fatalf("%q exited %d, stderr %q", line, code, &diag)
 		}
-		for _, form := range []string{"accounts", "grants --project PROJECT_ID", "assignment/ENV_ID", "revision/N --env ENV_ID", "config CONFIG_ID"} {
+		for _, form := range []string{"accounts", "member USER_ID --account ACCOUNT_ID", "member/USER_ID --account ACCOUNT_ID", "grants --project PROJECT_ID", "assignment/ENV_ID", "revision/N --env ENV_ID", "config CONFIG_ID"} {
 			if !strings.Contains(out.String(), "\n  iori get "+form+"\n") {
 				t.Errorf("%q did not contain %q", line, form)
 			}

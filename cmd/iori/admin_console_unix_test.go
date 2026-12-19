@@ -236,6 +236,7 @@ func TestAdminConsoleGetResourceHelp(t *testing.T) {
 	for _, ctx := range []context.Context{t.Context(), context.WithValue(t.Context(), adminTunnelWorkspaceKey{}, root)} {
 		for _, tc := range []struct{ line, want string }{
 			{"iori get grants --help", "get grant/BINDING_ID --project PROJECT_ID"},
+			{"get member --help", "get member/USER_ID --account ACCOUNT_ID"},
 			{"help get revisions", "get revision/N --env ENV_ID"},
 			{"get assignment -h", "get assignment/ENV_ID"},
 			{"iori get environments -h", "get envs --app APP_ID"},

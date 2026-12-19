@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/mail"
+	"net/url"
 	"regexp"
 	"strings"
 	"unicode"
@@ -32,6 +33,7 @@ var (
 	ErrKanameMembershipInviteRejected = errors.New("Kaname membership invitation was rejected")
 	// ErrKanameMembershipInviteUncertain means the POST outcome requires reconciliation.
 	ErrKanameMembershipInviteUncertain = errors.New("Kaname membership invitation outcome is unknown")
+	errKanameMembershipNotFound        = errors.New("Kaname account membership was not found")
 
 	membershipID = regexp.MustCompile(`^` + ids.PrefixMembershipHyphen + `-[0-9a-hjkmnp-tv-z]{17}$`)
 	// The Kaname invite API validates a bare email with this syntax and a 254-byte limit.
@@ -46,8 +48,8 @@ const (
 	KanameMembershipFailed    KanameMembershipStatus = "failed"
 )
 
-// KanameMembership is the result of a successful invitation operation.
-// State describes membership at the time of that result.
+// KanameMembership is the caller-visible status of one account membership.
+// In an invitation ticket, State is the snapshot taken when the operation finished.
 type KanameMembership struct {
 	MembershipID string `json:"membershipId"`
 	AccountID    string `json:"accountId"`
@@ -61,6 +63,41 @@ type KanameMembershipTicket struct {
 	AccountID   string                 `json:"accountId"`
 	Status      KanameMembershipStatus `json:"status"`
 	Result      *KanameMembership      `json:"result,omitempty"`
+}
+
+// GetKanameMembership reads the current membership of one user in one account.
+func (c *ChildRegistrationClient) GetKanameMembership(ctx context.Context, subject, accountID, userID string) (KanameMembership, error) {
+	if !validProjectCreateSubject(subject) || !ids.IsValid(accountID, "acc") || !ids.IsValid(userID, "usr") {
+		return KanameMembership{}, inputError("expected a canonical Kaname account and user")
+	}
+	query := url.Values{"filter": {`userId="` + userID + `"`}, "pageSize": {"2"}}
+	var list iamv1.ListMembershipsResponse
+	if err := c.projectRequest(ctx, http.MethodGet, "/iam/v1/accounts/"+accountID+"/memberships", query, nil,
+		subject, projectReadLimit, &list); err != nil {
+		return KanameMembership{}, err
+	}
+	invalid := protocolError("Kaname did not return the requested account membership")
+	if list.GetNextPageToken() != "" || len(list.GetMemberships()) > 1 {
+		return KanameMembership{}, invalid
+	}
+	if len(list.GetMemberships()) == 0 {
+		return KanameMembership{}, &requestError{message: errKanameMembershipNotFound.Error(), code: 5, cause: errKanameMembershipNotFound}
+	}
+	member := list.GetMemberships()[0]
+	if member.GetAccountId() != accountID || member.GetUserId() != userID || !validKanameMembership(member) {
+		return KanameMembership{}, invalid
+	}
+	return kanameMembershipDetails(member), nil
+}
+
+func validKanameMembership(member *iamv1.Membership) bool {
+	return membershipID.MatchString(member.GetId()) && (member.GetState() == iamv1.Membership_PENDING || member.GetState() == iamv1.Membership_ACTIVE)
+}
+
+func kanameMembershipDetails(member *iamv1.Membership) KanameMembership {
+	return KanameMembership{
+		MembershipID: member.GetId(), AccountID: member.GetAccountId(), UserID: member.GetUserId(), State: member.GetState().String(),
+	}
 }
 
 // ValidKanameMembershipInvite checks the account and bare email used for an invitation.
@@ -164,16 +201,14 @@ func verifyKanameMembershipInvite(op *operation.Operation, subject string, expec
 	}
 	var membership iamv1.Membership
 	if op.GetResponse().GetTypeUrl() != membershipCreateResponse || op.GetResponse().UnmarshalTo(&membership) != nil ||
-		membership.GetAccountId() != ticket.AccountID || !membershipID.MatchString(membership.GetId()) || !ids.IsValid(membership.GetUserId(), "usr") ||
-		(membership.GetState() != iamv1.Membership_PENDING && membership.GetState() != iamv1.Membership_ACTIVE) {
+		membership.GetAccountId() != ticket.AccountID || !ids.IsValid(membership.GetUserId(), "usr") || !validKanameMembership(&membership) {
 		return ticket, invalid
 	}
 	// The transaction can find a user created concurrently with admission.
 	// The completed Membership carries the confirmed user ID in either case.
 	ticket.Status = KanameMembershipSucceeded
-	ticket.Result = &KanameMembership{
-		MembershipID: membership.GetId(), AccountID: membership.GetAccountId(), UserID: membership.GetUserId(), State: membership.GetState().String(),
-	}
+	details := kanameMembershipDetails(&membership)
+	ticket.Result = &details
 	return ticket, nil
 }
 

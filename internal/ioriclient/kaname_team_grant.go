@@ -5,8 +5,8 @@ package ioriclient
 
 import (
 	"context"
+	"errors"
 	"net/http"
-	"net/url"
 
 	operation "github.com/PRO-Robotech/corelib/api/corelib/operation"
 	"github.com/PRO-Robotech/corelib/ids"
@@ -35,8 +35,12 @@ func (c *ChildRegistrationClient) StartTeamProjectGrant(ctx context.Context, sub
 	if !visible {
 		return KanameProjectGrantTicket{}, &requestError{message: "Kaname project is not visible in the selected account", code: 5}
 	}
-	if err := c.verifyTeamGrantMembership(ctx, subject, accountID, userID); err != nil {
+	member, err := c.GetKanameMembership(ctx, subject, accountID, userID)
+	if err != nil && !errors.Is(err, errKanameMembershipNotFound) {
 		return KanameProjectGrantTicket{}, err
+	}
+	if member.State != iamv1.Membership_ACTIVE.String() {
+		return KanameProjectGrantTicket{}, &requestError{message: "the selected user must have active Kaname account membership", code: 4}
 	}
 	grant := KanameProjectGrant{
 		ProjectID: projectID, RoleID: ProjectGrantViewerRole,
@@ -44,35 +48,6 @@ func (c *ChildRegistrationClient) StartTeamProjectGrant(ctx context.Context, sub
 		Targets: []*iamv1.ResourceRef{{Type: projectScope, Id: projectID}},
 	}
 	return c.StartProjectGrant(ctx, subject, grant)
-}
-
-func (c *ChildRegistrationClient) verifyTeamGrantMembership(ctx context.Context, subject, accountID, userID string) error {
-	query := url.Values{"filter": {`userId="` + userID + `"`}, "pageSize": {"2"}}
-	var list iamv1.ListMembershipsResponse
-	if err := c.projectRequest(ctx, http.MethodGet, "/iam/v1/accounts/"+accountID+"/memberships", query, nil,
-		subject, projectReadLimit, &list); err != nil {
-		return err
-	}
-	invalid := protocolError("Kaname did not return the requested account membership")
-	if list.GetNextPageToken() != "" || len(list.GetMemberships()) > 1 {
-		return invalid
-	}
-	required := &requestError{message: "the selected user must have active Kaname account membership", code: 4}
-	if len(list.GetMemberships()) == 0 {
-		return required
-	}
-	membership := list.GetMemberships()[0]
-	if !membershipID.MatchString(membership.GetId()) || membership.GetUserId() != userID || membership.GetAccountId() != accountID {
-		return invalid
-	}
-	switch membership.GetState() {
-	case iamv1.Membership_ACTIVE:
-		return nil
-	case iamv1.Membership_PENDING:
-		return required
-	default:
-		return invalid
-	}
 }
 
 func validTeamProjectGrant(subject, projectID, userID string) bool {

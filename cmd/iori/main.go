@@ -34,6 +34,8 @@ const usage = `Usage:
   iori auth status [--profile NAME] [-o table|json]
   iori get accounts | iori get projects [--account ACCOUNT_ID] [-o table|wide|name|json]
   iori get account ACCOUNT_ID | iori get project PROJECT_ID [-o table|wide|name|json]
+  iori get member USER_ID --account ACCOUNT_ID [-o table|wide|name|json]
+  iori get member/USER_ID --account ACCOUNT_ID [-o table|wide|name|json]
   iori get grants --project PROJECT_ID [-o table|wide|name|json]
   iori get grant BINDING_ID --project PROJECT_ID [-o table|wide|name|json]
   iori get apps --project PROJECT_ID | iori get envs --app APP_ID [-o table|wide|name|json]
@@ -164,6 +166,8 @@ func runParsedCommand(ctx context.Context, cmd command, stdout, stderr io.Writer
 		return runProjectStatus(ctx, cmd, stdout, stderr)
 	case "account list", "project list":
 		return runGetKanameCatalog(ctx, cmd, stdout, stderr)
+	case "member get":
+		return runGetAccountMember(ctx, cmd, stdout, stderr)
 	case "grant create", "grant revoke":
 		return runTeamGrant(ctx, cmd, stdout, stderr)
 	case "grant get", "grant list":
