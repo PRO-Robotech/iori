@@ -410,8 +410,13 @@ describe env ENVIRONMENT_ID
 
 ```text
 status --env ENVIRONMENT_ID --revision N
-spec history --env ENVIRONMENT_ID
+get revisions --env ENVIRONMENT_ID -o wide
+get revision N --env ENVIRONMENT_ID -o json
 ```
+
+`get revisions` показывает сохранённые ревизии от новых к старым. Используйте `-o wide` для digest и ID окружения. В `-o json` список находится в массиве `revisions`, а чтение одной ревизии возвращает объект. `-o name` выдаёт `revision/N`, который можно передать в `get revision/N --env ENVIRONMENT_ID` с тем же окружением.
+
+Обе команды используют право чтения истории спецификации. В выводе только номер, время сохранения, а в расширенных форматах также ID окружения и digest. Для чтения самой декларации используйте `spec show --env ENVIRONMENT_ID --revision N`. Список автоматически читает до 100 страниц за одну минуту. При превышении ограничения или сбое страницы команда завершится с ошибкой до вывода. Для ручного чтения страниц доступна `spec history --env ENVIRONMENT_ID`.
 
 Если ожидание закончилось раньше запуска, сначала проверьте `status`. При неопределённом результате отправки используйте `resume --intent-file worker.intent.json` в этом сеансе. Пользовательскую базу данных и HTTPS-маршрут этот пример не проверяет.
 

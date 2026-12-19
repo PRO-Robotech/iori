@@ -30,6 +30,8 @@ const getUsage = `Browse the resources available to your current identity.
   iori get app APP_ID
   iori get envs --app APP_ID
   iori get env ENV_ID
+  iori get revisions --env ENV_ID
+  iori get revision N --env ENV_ID
   iori get databases --env ENV_ID
   iori get secrets --env ENV_ID
   iori get secret SECRET_ID
@@ -46,6 +48,8 @@ Use the bindingId from the project grant receipt. Grant status describes the
 recorded assignment.
 Database orders show accepted requests, without provisioning or access status.
 Secret and config reads show metadata only.
+Use -o wide to see the revision digest and environment ID.
+Use revision/N with the same --env.
 Registration confirms the identity of a resource. To check a running
 revision, use iori status --env ENV_ID.`
 
@@ -54,7 +58,7 @@ func parseGet(args []string, profile string) (command, error) {
 	flags := flag.NewFlagSet("get", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	var account, project, app string
-	var projectFlags int
+	var projectFlags, envFlags int
 	flags.StringVar(&cmd.profile, "profile", profile, "profile")
 	flags.StringVar(&cmd.output, "output", "table", "table, wide, name or json")
 	flags.StringVar(&cmd.output, "o", "table", "table, wide, name or json")
@@ -65,7 +69,11 @@ func parseGet(args []string, profile string) (command, error) {
 		return nil
 	})
 	flags.StringVar(&app, "app", "", "parent application ID")
-	flags.StringVar(&cmd.envID, "env", "", "parent environment ID")
+	flags.Func("env", "parent environment ID", func(value string) error {
+		cmd.envID = value
+		envFlags++
+		return nil
+	})
 	catalogFlags(flags, &cmd.catalogPage)
 	var argsOnly []string
 	// Permit flags on either side of the resource and ID. Keep values (in
@@ -125,6 +133,21 @@ func parseGet(args []string, profile string) (command, error) {
 		}
 		cmd.name, cmd.parentID = "grant get", project
 		return cmd, nil
+	}
+	if argsOnly[0] == "revisions" || argsOnly[0] == "revision" {
+		const revisionUsage = "use iori get revisions --env ENV_ID or iori get revision N --env ENV_ID"
+		if envFlags != 1 || !jwsv1.ValidEnvironmentID(cmd.envID) || paged || suppliedAccount || suppliedProject || suppliedApp {
+			return cmd, errors.New(revisionUsage)
+		}
+		if argsOnly[0] == "revisions" && len(argsOnly) == 1 {
+			cmd.name = "revision list"
+			return cmd, nil
+		}
+		if argsOnly[0] == "revision" && parseRevisionNumber(cmd.resourceID) > 0 {
+			cmd.name, cmd.revision = "revision get", cmd.resourceID
+			return cmd, nil
+		}
+		return cmd, errors.New(revisionUsage)
 	}
 	if len(argsOnly) == 2 && (paged || suppliedAccount || suppliedProject || suppliedApp || suppliedEnv) {
 		return cmd, errors.New("a single resource uses only its ID. Parent and page flags apply to lists")

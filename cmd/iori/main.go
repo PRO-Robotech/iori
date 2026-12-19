@@ -36,6 +36,8 @@ const usage = `Usage:
   iori get grant BINDING_ID --project PROJECT_ID [-o table|wide|name|json]
   iori get apps --project PROJECT_ID | iori get envs --app APP_ID [-o table|wide|name|json]
   iori get app APP_ID | iori get env ENV_ID [-o table|wide|name|json]
+  iori get revisions --env ENV_ID [-o table|wide|name|json]
+  iori get revision N --env ENV_ID [-o table|wide|name|json]
   iori get databases|secrets|configs --env ENV_ID [-o table|wide|name|json]
   iori get secret SECRET_ID | iori get config CONFIG_ID [-o table|wide|name|json]
   iori project create --account ACCOUNT_ID --name NAME [--intent-file PATH] [-o table|name|json]
@@ -176,8 +178,8 @@ func runParsedCommand(ctx context.Context, cmd command, stdout, stderr io.Writer
 	}
 	var revision *int64
 	if cmd.revision != "" {
-		number, err := strconv.ParseInt(cmd.revision, 10, 64)
-		if err != nil || number < 1 || strconv.FormatInt(number, 10) != cmd.revision {
+		number := parseRevisionNumber(cmd.revision)
+		if number == 0 {
 			fmt.Fprintln(stderr, "invalid Iori revision")
 			return 2
 		}
@@ -217,6 +219,8 @@ func runParsedCommand(ctx context.Context, cmd command, stdout, stderr io.Writer
 		result, metadata, err = client.ListEnvironments(ctx, cmd.parentID, cmd.catalogPage)
 	case "spec validate":
 		result, metadata, err = client.ValidateSpec(ctx, cmd.envID, spec)
+	case "revision list", "revision get":
+		return runGetRevisions(ctx, client, cmd, revision, stdout, stderr)
 	case "spec history":
 		result, metadata, err = client.ListSpecRevisions(ctx, cmd.envID, int32(cmd.pageSize), cmd.pageToken)
 	case "spec show":
@@ -414,8 +418,8 @@ func parseCommand(args []string) (command, error) {
 		return cmd, errors.New("an explicit Iori file flag requires a path")
 	}
 	if cmd.name == "rollback" {
-		number, err := strconv.ParseInt(rollbackTo, 10, 64)
-		if err != nil || number < 1 || strconv.FormatInt(number, 10) != rollbackTo {
+		number := parseRevisionNumber(rollbackTo)
+		if number == 0 {
 			return cmd, errors.New("invalid Iori rollback revision")
 		}
 		cmd.rollbackTo = number
@@ -424,13 +428,21 @@ func parseCommand(args []string) (command, error) {
 		if !validPromotionEnvironmentID(cmd.fromEnv) || !validPromotionEnvironmentID(cmd.envID) || cmd.fromEnv == cmd.envID {
 			return cmd, errors.New("Iori promotion requires two different environment IDs")
 		}
-		number, err := strconv.ParseInt(cmd.revision, 10, 64)
-		if err != nil || number < 1 || strconv.FormatInt(number, 10) != cmd.revision {
+		number := parseRevisionNumber(cmd.revision)
+		if number == 0 {
 			return cmd, errors.New("invalid Iori promotion source revision")
 		}
 		cmd.sourceRevision = number
 	}
 	return cmd, nil
+}
+
+func parseRevisionNumber(raw string) int64 {
+	number, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || number < 1 || strconv.FormatInt(number, 10) != raw {
+		return 0
+	}
+	return number
 }
 
 func readSpec(path string) (*ioriv1.ApplicationSpec, error) {
