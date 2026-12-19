@@ -1,10 +1,8 @@
 # Iori и OpenBao на чистом Kind
 
-## Установка с локальным служебным образом
+## Статус ревизии `80e00abc`
 
-В этой редакции Kind читает `iori-launch-init` из проверенного архива. Профиль установки и инструкция собраны для одного и того же комплекта. Выполняйте команды из распакованного архива после сверки подписи и описи. Переменные с digest и исходной ревизией подставляются при сборке. Чистая установка этой редакции ещё не подтверждена.
-
-У предварительной сборки `fff80aae` ранее было 582 файла, SHA-256 её описи равен `3451cd85459a8c4bc61ec4398faaad5505bec82ba23ff2859a5509980477b7fe`. Эта сборка загружает служебный образ по сети и требует своей инструкции. Стенд устанавливается 11 командами Helm, по одному релизу на namespace. Единственный источник публичных CA платформы находится в `prt-trust-manager`. После последнего install разрешена только приёмка.
+Пакет v61 собран из `80e00abc194b397d182fbfac31adc87af7adcf99`. SHA-256 файла `SHA256SUMS` равен `13f7e97d0c4147d71982fa57ea9f5b7cfee51e001b9cf91014922105c7d620a1`. Ведомость содержит 583 файла. В инструкции 11 команд Helm, по одному релизу на пространство имён. Единственный источник публичных CA платформы находится в `prt-trust-manager`. Служебный образ берётся из локального каталога OCI. Чистая установка этой ревизии не подтверждена. После последней установки разрешена только приёмка.
 
 ## Входы установки
 
@@ -28,13 +26,13 @@
 | Переменная | Образ или digest linux/amd64 |
 |---|---|
 | `IORI_ENVOY_GATEWAY_IMAGE` | `iori/iori-envoy-gateway@sha256:002f05b7b626289908cdeeac46229dd9070d0247bb5274031af0200da238b632` |
-| `IORI_ADAPTER_IMAGE` | `iori/iori-adapter@sha256:8410482d8e11fb8f222d8b3c116bf9ea6c4525b6a49b65f5ec19c78c62efc88c` |
-| `IORI_ADMIN_IMAGE` | `iori/iori-admin@sha256:a8394056a7345c66889a7aebd813b94e86c716b5c01b2b4cb3bffbccd0096237` |
-| `IORI_CONTROLLER_IMAGE` | `iori/iori-controller@sha256:761d373331bfe92a85688aa43509a2f93268e9bcdf46b4c052f3fe6b34d6573a` |
-| `IORI_API_IMAGE` | `iori/iori-api@sha256:50ad9636057a99653048fb8c1924d56d9f054e45917c879157a4d00336b41c9b` |
-| `IORI_PROJECTION_IMAGE` | `iori/iori-vault-projection-owner@sha256:67ca384abd115a40178938a5eec2532ea6371745d9992be4d63eb3ab9366db1a` |
-| `IORI_CARRIER_DIGEST` | `sha256:56d054d43bafeb2c7328e23f79aadfd97a43e05dc335f6b03bca1b3ca70c056a` |
-| `IORI_WAL_IMAGE` | `iori/iori-wal-owner@sha256:05214b3a816c430fa0fc1854c2bc2ef2c8b7d1bfc3859eacb71e9146e153e667` |
+| `IORI_ADAPTER_IMAGE` | `iori/iori-adapter@sha256:c13e4925970fb774074546a4c1e4c67277114604307d891712ceb2b62c431acd` |
+| `IORI_ADMIN_IMAGE` | `iori/iori-admin@sha256:a08f53421fe4c24e92271173b912b348e0993b969999a0ba43dc66ae5c7a63da` |
+| `IORI_CONTROLLER_IMAGE` | `iori/iori-controller@sha256:d111a2758d7e243ff788b0c03a0c15ce71b1fde25ca9181f8bb7fae893c0ec2d` |
+| `IORI_API_IMAGE` | `iori/iori-api@sha256:d28153076267810883fe57874f528e1114c005b1775a349ae4c2d657476d602b` |
+| `IORI_PROJECTION_IMAGE` | `iori/iori-vault-projection-owner@sha256:e0f66d85945d9aa6b7559f709a68ba6d63bfd05d9b60895fe4baaf488b671054` |
+| `IORI_CARRIER_DIGEST` | `sha256:7d503487a326d9cc7b9115cc9cccb898445ab13ca80ff302631552dcf7f4f329` |
+| `IORI_WAL_IMAGE` | `iori/iori-wal-owner@sha256:c91e872f126587b8f66e1d5ced0ced4b5ed1b0a0324e51b0da6791677722f9b8` |
 | `IORI_PUBLISHER_TOOLING_IMAGE` | `iori/iori-launch-init-publisher-tools@sha256:9175dca89d06299c41885ba7d1c20d6e7038acb91258e98ad6153a341cb38545` |
 | `KANAME_IMAGE` | `iori/kaname@sha256:2dfd5b57be4193df7e5e73632545eab75c3c5ff0718a9f7af9ea5e27b76053ef` |
 
@@ -104,7 +102,7 @@ helm install --create-namespace --wait --timeout 10m iori-observability ../../pl
 helm install --create-namespace --wait --timeout 15m iori-kyverno ../../platform/helm/iori-kyverno-0.2.0.tgz -n prt-kyverno -f ../../platform/kyverno/registry-helper.yaml --set-string adapterImage="$IORI_ADAPTER_IMAGE" --set-string "kyverno.admissionController.extraInitContainers[0].image=$IORI_ADMIN_IMAGE"
 helm install --create-namespace --wait --timeout 15m kaname ../../platform/helm/iori-kaname-0.2.0.tgz -n prt-kaname --wait-for-jobs --set-string adapterImage="$IORI_ADAPTER_IMAGE" --set-string kaname.image="$KANAME_IMAGE"
 helm install --create-namespace --wait --timeout 10m application-publisher ../../platform/helm/iori-oci-publish-0.2.0.tgz -n prt-oci-publish --wait-for-jobs --set-string adapterImage="$IORI_ADAPTER_IMAGE" --set-string toolingImage="$IORI_PUBLISHER_TOOLING_IMAGE" --set-string source.registry="$IORI_BOOTSTRAP_REGISTRY" --set-file source.caPEM="$IORI_BOOTSTRAP_REGISTRY_CA"
-helm install --create-namespace --wait --timeout 15m iori ../../platform/helm/iori-0.2.0.tgz -n prt-iori --wait-for-jobs --set-string adapterImage="$IORI_ADAPTER_IMAGE" --set-string kindApplication.sourceRevision=fff80aaea35554f0b0e596c91adf361e5a5dc7b1 --set-string kindApplication.images.api="$IORI_API_IMAGE" --set-string kindApplication.images.controller="$IORI_CONTROLLER_IMAGE" --set-string kindApplication.images.adapter="$IORI_ADAPTER_IMAGE" --set-string kindApplication.images.admin="$IORI_ADMIN_IMAGE" --set-string kindApplication.images.projection="$IORI_PROJECTION_IMAGE" --set-string kindApplication.carrierDigest="$IORI_CARRIER_DIGEST" --set-string kindApplication.images.wal="$IORI_WAL_IMAGE" --set-string kindApplication.kanameImage="$KANAME_IMAGE"
+helm install --create-namespace --wait --timeout 15m iori ../../platform/helm/iori-0.2.0.tgz -n prt-iori --wait-for-jobs --set-string adapterImage="$IORI_ADAPTER_IMAGE" --set-string kindApplication.sourceRevision=80e00abc194b397d182fbfac31adc87af7adcf99 --set-string kindApplication.images.api="$IORI_API_IMAGE" --set-string kindApplication.images.controller="$IORI_CONTROLLER_IMAGE" --set-string kindApplication.images.adapter="$IORI_ADAPTER_IMAGE" --set-string kindApplication.images.admin="$IORI_ADMIN_IMAGE" --set-string kindApplication.images.projection="$IORI_PROJECTION_IMAGE" --set-string kindApplication.carrierDigest="$IORI_CARRIER_DIGEST" --set-string kindApplication.images.wal="$IORI_WAL_IMAGE" --set-string kindApplication.kanameImage="$KANAME_IMAGE"
 ```
 
 Перед завершением установки `trust-manager` Helm ждёт проверочный Pod `trust-manager-startupapicheck`. Штатная проверка `/readyz` обращается к самому Pod контроллера. Для следующего релиза нужен доступ через `trust-manager.prt-trust-manager.svc:443`. Поэтому проверочный Pod сверяет предъявленный TLS-сертификат с публичным `tls.crt` и отправляет напрямую вебхуку пробный `AdmissionReview` с `dryRun: true` для `trust-openbao-root`. Он проверяет разрешение и UID ответа, не создаёт Bundle и не получает токен ServiceAccount, закрытый ключ или права Kubernetes. На повторные попытки при временной сетевой ошибке отведено 60 секунд. Helm удаляет Pod при успехе и оставляет его для диагностики при отказе. Прохождение запроса от API-сервера и синхронизацию Bundle проверяют при установке OpenBao и при приёмке.
