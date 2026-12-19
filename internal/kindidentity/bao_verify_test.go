@@ -9,12 +9,15 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"maps"
 	"math/big"
 	"net"
+	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -225,7 +228,7 @@ func TestBaoCertificateProjection(t *testing.T) {
 				t.Fatal("expected four component SPKIs and four public signing keys")
 			}
 			d5Pins := publications[d5CertificatePublicMap]
-			if len(d5Pins) != 10 || !validD5CertificatePins(d5Pins) {
+			if len(d5Pins) != 10 || !validD5CertificatePins(d5Pins, "") {
 				t.Fatal("expected ten D5 transport pins")
 			}
 			t.Run("Iori base verifies every installed role before publishing pins", func(t *testing.T) {
@@ -279,20 +282,23 @@ func TestBaoCertificateProjection(t *testing.T) {
 					}
 				}
 			})
+			t.Run("Iori database verifies the exact certificate projections before publishing", func(t *testing.T) {
+				verifyIoriDatabaseProjection(t, public, publications, now)
+			})
 			bindingPin := "iori-proxy-to-database-binding-lease-client.spki.sha256"
 			dataPin := "iori-proxy-to-database-data-lease-client.spki.sha256"
 			wrongProxy := maps.Clone(d5Pins)
 			wrongProxy[bindingPin] = wrongProxy[dataPin]
-			if validD5CertificatePins(wrongProxy) {
+			if validD5CertificatePins(wrongProxy, "") {
 				t.Fatal("accepted a single key for the binding and data lease callers")
 			}
 			delete(wrongProxy, bindingPin)
-			if validD5CertificatePins(wrongProxy) {
+			if validD5CertificatePins(wrongProxy, "") {
 				t.Fatal("accepted missing binding lease caller")
 			}
 			wrongD5 := maps.Clone(d5Pins)
 			wrongD5["d5-signer-wal.spki.sha256"] = wrongD5["d5-reference-wal.spki.sha256"]
-			if validD5CertificatePins(wrongD5) {
+			if validD5CertificatePins(wrongD5, "") {
 				t.Fatal("accepted the same key for distinct D5 transport identities")
 			}
 			for _, change := range []func(map[string]string){
@@ -359,6 +365,142 @@ func TestBaoCertificateProjection(t *testing.T) {
 		if _, err := verifiedPublications(ns, "", "", now, read); err == nil {
 			t.Fatalf("wrong boundary accepted for %s", ns)
 		}
+	}
+}
+
+func verifyIoriDatabaseProjection(t *testing.T, public map[string]string, full map[string]map[string]string, now time.Time) {
+	t.Helper()
+	const ns, profile = "prt-iori", "iori-database"
+	names := slices.Concat(ioriBaseCertificateRoles[:], kindDatabaseTestRoles)
+	slices.Sort(names)
+	checksum := digest([]byte(strings.Join(names, "\n")))
+	projected := map[string]string{"root.crt": public["root.crt"]}
+	for _, name := range names {
+		projected[name+".crt"] = public[name+".crt"]
+		projected[name+".issuer.crt"] = public[name+".issuer.crt"]
+	}
+	read := func(name string) ([]byte, error) {
+		if value := projected[name]; value != "" {
+			return []byte(value), nil
+		}
+		return nil, errors.New("missing public file")
+	}
+	database, err := verifiedPublications(ns, profile, checksum, now, read)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(database) != 3 || len(database[ioriPublicMap]) != 8 || !maps.Equal(database[ioriPublicMap], full[ioriPublicMap]) ||
+		!maps.Equal(database[projectionPublicMap], full[projectionPublicMap]) {
+		t.Fatal("expected all eight Iori public keys and the same projection pins")
+	}
+	databasePins, fullPins := database[d5CertificatePublicMap], full[d5CertificatePublicMap]
+	want := make(map[string]string)
+	for _, role := range []string{"d5-lease-client", "d5-lease-server", "d5-signer-wal", "iori-controller-database-provider-server",
+		"iori-proxy-to-database-binding-lease-client", "iori-proxy-to-database-data-lease-client", "iori-proxy-to-database-metadata-client"} {
+		key := role + ".spki.sha256"
+		if fullPins[key] == "" {
+			t.Fatalf("test projection lacks %s", key)
+		}
+		want[key] = fullPins[key]
+	}
+	if !maps.Equal(databasePins, want) {
+		t.Fatal("database published an incorrect set of D5 certificate pins")
+	}
+	duplicated := slices.Concat(names, names[:1])
+	slices.Sort(duplicated)
+	altered := slices.Clone(names)
+	altered[0] = "d5-reference-wal"
+	slices.Sort(altered)
+	for _, tc := range []struct{ namespace, profile, checksum string }{
+		{ns, profile, ""},
+		{ns, profile, digest([]byte(strings.Join(duplicated, "\n")))},
+		{ns, profile, digest([]byte(strings.Join(altered, "\n")))},
+		{ns, profile, digest([]byte(strings.Join(ioriBaseCertificateRoles[:], "\n")))},
+		{ns, "full", checksum},
+		{"prt-kaname", profile, checksum},
+	} {
+		if out, err := verifiedPublications(tc.namespace, tc.profile, tc.checksum, now, func(name string) ([]byte, error) {
+			t.Fatalf("invalid profile tried to read %s", name)
+			return nil, nil
+		}); err == nil || len(out) != 0 {
+			t.Errorf("accepted inconsistent profile or allowlist in %s", tc.namespace)
+		}
+	}
+	if out, err := verifiedPublications(ns, "", "", now, read); err == nil || len(out) != 0 {
+		t.Fatal("full verifier accepted the database-only projection")
+	}
+	for missing := range projected {
+		out, err := verifiedPublications(ns, profile, checksum, now, func(name string) ([]byte, error) {
+			if name == missing {
+				return nil, errors.New("missing public file")
+			}
+			return read(name)
+		})
+		if err == nil || len(out) != 0 {
+			t.Errorf("database published pins without %s", missing)
+		}
+	}
+	projected["iori-proxy-to-database-metadata-client.crt"] = projected["d5-signer-wal.crt"]
+	if out, err := verifiedPublications(ns, profile, checksum, now, read); err == nil || len(out) != 0 {
+		t.Fatal("database accepted a substituted certificate from the same issuer")
+	}
+	checkD5PinPublicationProfiles(t, databasePins, fullPins)
+}
+
+func checkD5PinPublicationProfiles(t *testing.T, database, full map[string]string) {
+	t.Helper()
+	const databaseProfile = "iori-database"
+	const bindingPin = "iori-proxy-to-database-binding-lease-client.spki.sha256"
+	const dataPin = "iori-proxy-to-database-data-lease-client.spki.sha256"
+	duplicate := maps.Clone(database)
+	duplicate[bindingPin] = duplicate[dataPin]
+	missing := maps.Clone(database)
+	delete(missing, bindingPin)
+	substituted := maps.Clone(missing)
+	substituted["d5-reference-wal.spki.sha256"] = full["d5-reference-wal.spki.sha256"]
+	for _, tc := range []struct {
+		name, profile string
+		pins          map[string]string
+		valid         bool
+	}{
+		{"full", "", full, true},
+		{"database", databaseProfile, database, true},
+		{"base", "iori-base", nil, false},
+		{"unknown profile", "unknown", database, false},
+		{"database pins in full", "", database, false},
+		{"full pins in database", databaseProfile, full, false},
+		{"duplicate pin", databaseProfile, duplicate, false},
+		{"missing pin", databaseProfile, missing, false},
+		{"unexpected pin replacing required name", databaseProfile, substituted, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const path = "/api/v1/namespaces/prt-iori/configmaps/iori-d5-certificates-public"
+			cm := publishedConfigMap{APIVersion: "v1", Kind: "ConfigMap", Immutable: true, Data: tc.pins,
+				Metadata: configMetadata{Name: d5CertificatePublicMap, Namespace: "prt-iori", UID: "1", ResourceVersion: "1",
+					Labels:      map[string]string{"app.kubernetes.io/managed-by": "Helm"},
+					Annotations: map[string]string{"meta.helm.sh/release-name": "iori", "meta.helm.sh/release-namespace": "prt-iori"},
+				},
+			}
+			body, err := json.Marshal(cm)
+			if err != nil {
+				t.Fatal(err)
+			}
+			calls := 0
+			api := kubernetesAPI{
+				origin: url.URL{Scheme: "https", Host: "192.0.2.10:6443"},
+				client: &http.Client{Transport: authorizationReceiptTransport(func(req *http.Request) (*http.Response, error) {
+					calls++
+					if !tc.valid || req.Method != http.MethodGet || req.URL.Path != path {
+						t.Fatalf("unexpected publication request %s %s", req.Method, req.URL.Path)
+					}
+					return authorizationReceiptHTTP(http.StatusOK, string(body), req), nil
+				})},
+			}
+			err = api.publishProfilePublicTrust(t.Context(), d5CertificatePublicMap, tc.pins, tc.profile)
+			if tc.valid && (err != nil || calls != 1) || !tc.valid && (err == nil || calls != 0) {
+				t.Fatalf("checked profile %q with %d requests and result %v", tc.profile, calls, err)
+			}
+		})
 	}
 }
 

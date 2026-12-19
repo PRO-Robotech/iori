@@ -135,7 +135,7 @@ func VerifyBaoCertificates(ctx context.Context, namespace, profile, rolesSHA256 
 	}
 	defer api.client.CloseIdleConnections()
 	for name, data := range publications {
-		if err := api.publishPublicTrust(ctx, name, data); err != nil {
+		if err := api.publishProfilePublicTrust(ctx, name, data, profile); err != nil {
 			return err
 		}
 	}
@@ -252,7 +252,7 @@ func verifiedPublications(ns, profile, rolesSHA256 string, now time.Time, read f
 				return nil, errors.New("unexpected D5 certificate pins in the Iori base profile")
 			}
 		} else {
-			if !validD5CertificatePins(d5Pins) {
+			if !validD5CertificatePins(d5Pins, profile) {
 				return nil, errors.New("invalid D5 certificate pin inventory for Iori")
 			}
 			out[d5CertificatePublicMap] = d5Pins
@@ -297,10 +297,14 @@ func validIoriPins(data map[string]string) bool {
 	return len(data) == len(seen) && len(seen) != 0
 }
 
-func validD5CertificatePins(data map[string]string) bool {
+func validD5CertificatePins(data map[string]string, profile string) bool {
+	selected, ok := certificateVerificationProfile(profile)
+	if !ok || selected == baseKindPKIProfile {
+		return false
+	}
 	seen := make(map[string]bool)
-	for _, role := range kindPKIRoles {
-		if !role.d5Pin {
+	for _, role := range selected.roles() {
+		if role.namespace != "prt-iori" || !role.d5Pin {
 			continue
 		}
 		hash := data[role.name+".spki.sha256"]
@@ -309,17 +313,27 @@ func validD5CertificatePins(data map[string]string) bool {
 		}
 		seen[hash] = true
 	}
-	return len(seen) == len(data)
+	return len(seen) == len(data) && len(seen) != 0
+}
+
+func certificateVerificationProfile(profile string) (kindPKIProfile, bool) {
+	switch profile {
+	case "":
+		return fullKindPKIProfile, true
+	case ioriBaseCertificateProfile:
+		return baseKindPKIProfile, true
+	case ioriDatabaseCertificateProfile:
+		return databaseKindPKIProfile, true
+	default:
+		return 0, false
+	}
 }
 
 func baoCertificateVerificationRoles(ns, profile, rolesSHA256 string) ([]kindPKIRole, error) {
-	base := profile == ioriBaseCertificateProfile && ns == "prt-iori"
-	if !base && (profile != "" || rolesSHA256 != "") {
+	selected, ok := certificateVerificationProfile(profile)
+	if !ok || (selected == fullKindPKIProfile && rolesSHA256 != "") ||
+		(selected != fullKindPKIProfile && ns != "prt-iori") {
 		return nil, errors.New("unsupported OpenBao certificate profile for the namespace")
-	}
-	selected := fullKindPKIProfile
-	if base {
-		selected = baseKindPKIProfile
 	}
 	var roles []kindPKIRole
 	for _, role := range selected.roles() {
@@ -330,14 +344,20 @@ func baoCertificateVerificationRoles(ns, profile, rolesSHA256 string) ([]kindPKI
 	if len(roles) == 0 {
 		return nil, errors.New("unsupported OpenBao certificate namespace")
 	}
-	if base {
+	if selected != fullKindPKIProfile {
 		names := make([]string, 0, len(roles))
 		for _, role := range roles {
 			names = append(names, role.name)
 		}
 		slices.Sort(names)
-		if !slices.Equal(names, ioriBaseCertificateRoles[:]) || rolesSHA256 != digest([]byte(strings.Join(names, "\n"))) {
-			return nil, errors.New("OpenBao certificate roles mismatch for the Iori base profile")
+		names = slices.Compact(names)
+		expected := ioriBaseCertificateRoles[:]
+		if selected == databaseKindPKIProfile {
+			expected = slices.Concat(expected, ioriDatabaseAdditionalCertificateRoles[:])
+			slices.Sort(expected)
+		}
+		if len(names) != len(roles) || !slices.Equal(names, expected) || rolesSHA256 != digest([]byte(strings.Join(names, "\n"))) {
+			return nil, fmt.Errorf("OpenBao certificate roles mismatch for %s", profile)
 		}
 	}
 	return roles, nil

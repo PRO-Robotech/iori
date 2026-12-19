@@ -146,6 +146,10 @@ func validateTrustManagerPKI(pki publishedConfigMap, profile kindPKIProfile) err
 }
 
 func (api *kubernetesAPI) publishPublicTrust(ctx context.Context, name string, data map[string]string) error {
+	return api.publishProfilePublicTrust(ctx, name, data, "")
+}
+
+func (api *kubernetesAPI) publishProfilePublicTrust(ctx context.Context, name string, data map[string]string, profile string) error {
 	if name == kanamePublicMap {
 		if len(data) != 1 || !kanamePublicDigestPattern.MatchString(data[kanamePublicDigest]) {
 			return errors.New("invalid public Kaname key digest")
@@ -163,7 +167,7 @@ func (api *kubernetesAPI) publishPublicTrust(ctx context.Context, name string, d
 			return errors.New("invalid OpenBao profile receipt")
 		}
 	} else if name == d5CertificatePublicMap {
-		if !validD5CertificatePins(data) {
+		if !validD5CertificatePins(data, profile) {
 			return errors.New("invalid public D5 certificate pins")
 		}
 	} else if name == ioriPublicMap {
