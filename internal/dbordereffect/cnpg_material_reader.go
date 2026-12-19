@@ -6,10 +6,7 @@ package dbordereffect
 import (
 	"context"
 	"crypto/x509"
-	"io"
-	"mime"
 	"net/http"
-	"strings"
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
@@ -36,8 +33,8 @@ type CNPGMaterialReaderConfig struct {
 }
 
 type CNPGMaterialReader struct {
-	cfg    CNPGMaterialReaderConfig
-	client *http.Client
+	cfg  CNPGMaterialReaderConfig
+	kube cnpgReadClient
 }
 
 func NewCNPGMaterialReader(cfg CNPGMaterialReaderConfig) (*CNPGMaterialReader, error) {
@@ -57,7 +54,7 @@ func NewCNPGMaterialReader(cfg CNPGMaterialReaderConfig) (*CNPGMaterialReader, e
 	if err != nil {
 		return nil, dborderowner.ErrInvalid
 	}
-	return &CNPGMaterialReader{cfg: cfg, client: client}, nil
+	return &CNPGMaterialReader{cfg: cfg, kube: cnpgReadClient{origin: cfg.APIServer.Origin, client: client}}, nil
 }
 
 func validCNPGMaterialTarget(q CNPGMaterialQuery, accountCA CNPGAccountCAEnrollment) bool {
@@ -81,7 +78,7 @@ func validCNPGMaterialTarget(q CNPGMaterialQuery, accountCA CNPGAccountCAEnrollm
 // authority. The authority independently authenticates and protects writers.
 func (r *CNPGMaterialReader) ReadCurrent(ctx context.Context, q CNPGMaterialQuery) (CNPGMaterialCurrent, error) {
 	var empty CNPGMaterialCurrent
-	if r == nil || r.client == nil || ctx == nil || q != r.cfg.Target {
+	if r == nil || r.kube.client == nil || ctx == nil || q != r.cfg.Target {
 		return empty, dborderowner.ErrInvalid
 	}
 	ctx, cancel := context.WithTimeout(ctx, r.cfg.Timeout)
@@ -137,7 +134,7 @@ func (r *CNPGMaterialReader) ReadCurrent(ctx context.Context, q CNPGMaterialQuer
 		}
 		uids = append(uids, tls.Revision.Item.UID)
 	}
-	if !distinctMaterialUIDs(uids...) || !r.liveNamespace(ctx, token) {
+	if !distinctMaterialUIDs(uids...) || !r.kube.confirmsNamespace(ctx, token, q.Namespace) {
 		return empty, ErrUnresolvedCNPGMaterial
 	}
 	measuredAt := time.Now()
@@ -154,7 +151,7 @@ func (r *CNPGMaterialReader) ReadCurrent(ctx context.Context, q CNPGMaterialQuer
 // resourceVersion at which the authority verified provenance for each Secret.
 func (r *CNPGMaterialReader) ReadSecrets(ctx context.Context, q CNPGMaterialSecretQuery) (CNPGMaterialSecrets, error) {
 	var empty CNPGMaterialSecrets
-	if r == nil || r.client == nil || ctx == nil || !r.matchesSecretQuery(q) {
+	if r == nil || r.kube.client == nil || ctx == nil || !r.matchesSecretQuery(q) {
 		return empty, dborderowner.ErrInvalid
 	}
 	ctx, cancel := context.WithTimeout(ctx, r.cfg.Timeout)
@@ -205,7 +202,7 @@ func (r *CNPGMaterialReader) ReadSecrets(ctx context.Context, q CNPGMaterialSecr
 			return empty, ErrUnresolvedCNPGMaterial
 		}
 	}
-	if !r.liveNamespace(ctx, token) {
+	if !r.kube.confirmsNamespace(ctx, token, q.Namespace) {
 		return empty, ErrUnresolvedCNPGMaterial
 	}
 	result.Query, result.Reader, result.MeasuredAt = q, r.cfg.Reader, time.Now()
@@ -244,69 +241,19 @@ func (r *CNPGMaterialReader) authenticate(ctx context.Context) (string, error) {
 	if err != nil || ctx.Err() != nil || len(token) > maxCNPGWriterBearerBytes || !cnpgWriterBearer.MatchString(token) {
 		return "", ErrUnresolvedCNPGMaterial
 	}
-	const path = "/apis/authentication.k8s.io/v1/selfsubjectreviews"
-	const body = `{"apiVersion":"authentication.k8s.io/v1","kind":"SelfSubjectReview"}`
-	review := r.exchange(ctx, token, http.MethodPost, path, strings.NewReader(body), http.StatusCreated)
-	status, _ := review["status"].(map[string]any)
-	identity, _ := status["userInfo"].(map[string]any)
-	if review["apiVersion"] != "authentication.k8s.io/v1" || review["kind"] != "SelfSubjectReview" ||
-		identity["username"] != r.cfg.Reader.Username || identity["uid"] != r.cfg.Reader.UID || !r.liveNamespace(ctx, token) {
+	if !r.kube.confirmsIdentity(ctx, token, r.cfg.Reader) || !r.kube.confirmsNamespace(ctx, token, r.cfg.Target.Namespace) {
 		return "", ErrUnresolvedCNPGMaterial
 	}
 	return token, nil
 }
 
-func (r *CNPGMaterialReader) liveNamespace(ctx context.Context, token string) bool {
-	ns := r.cfg.Target.Namespace
-	object := r.exchange(ctx, token, http.MethodGet, "/api/v1/namespaces/"+ns.Namespace, nil, http.StatusOK)
-	item := CNPGMaterialItem{Name: ns.Namespace, UID: ns.NamespaceUID}
-	_, ok := decodeCNPGMaterialObject(object, "v1", "Namespace", "", item)
-	status, _ := object["status"].(map[string]any)
-	return ok && status["phase"] == "Active" && ctx.Err() == nil
-}
-
 func (r *CNPGMaterialReader) readObject(ctx context.Context, token, kind string, item CNPGMaterialItem) (CNPGMaterialObject, map[string]any, error) {
 	namespace := r.cfg.Target.Namespace.Namespace
 	path := "/apis/" + cnpgMaterialAPIVersion + "/namespaces/" + namespace + "/" + cnpgResource(kind) + "/" + item.Name
-	object := r.exchange(ctx, token, http.MethodGet, path, nil, http.StatusOK)
+	object := r.kube.object(ctx, token, http.MethodGet, path, nil, http.StatusOK)
 	snapshot, ok := decodeCNPGMaterialObject(object, cnpgMaterialAPIVersion, kind, namespace, item)
 	if !ok || snapshot.Generation <= 0 {
 		return CNPGMaterialObject{}, nil, ErrUnresolvedCNPGMaterial
 	}
 	return snapshot, object, nil
-}
-
-// A GET without resourceVersion asks kube-apiserver for its most recent state.
-// Comparing the returned opaque resourceVersion avoids asking for an old
-// cached revision or relying on ordering between resourceVersions.
-func (r *CNPGMaterialReader) exchange(ctx context.Context, token, method, path string, body io.Reader, wantStatus int) map[string]any {
-	req, err := http.NewRequestWithContext(ctx, method, r.cfg.APIServer.Origin+path, body)
-	if err != nil {
-		return nil
-	}
-	req.Header.Set("Accept", "application/json")
-	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("Cache-Control", "no-store")
-	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
-		req.GetBody = nil
-	}
-	response, err := r.client.Do(req)
-	if err != nil {
-		return nil
-	}
-	defer response.Body.Close()
-	media, params, err := mime.ParseMediaType(response.Header.Get("Content-Type"))
-	charset, hasCharset := params["charset"]
-	if response.StatusCode != wantStatus || err != nil || media != "application/json" ||
-		(hasCharset && !strings.EqualFold(charset, "utf-8")) || len(response.Header.Values("Content-Type")) != 1 ||
-		len(response.Header.Values("Content-Encoding")) != 0 || response.ContentLength > maxReviewSize {
-		return nil
-	}
-	raw, err := io.ReadAll(io.LimitReader(response.Body, maxReviewSize+1))
-	defer clear(raw)
-	if err != nil || ctx.Err() != nil {
-		return nil
-	}
-	return jsonObject(raw)
 }

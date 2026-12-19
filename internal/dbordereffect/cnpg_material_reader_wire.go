@@ -201,7 +201,7 @@ func (r *CNPGMaterialReader) readSecret(ctx context.Context, token string, purpo
 	path := "/api/v1/namespaces/" + namespace + "/secrets/" + expected.Item.Name
 	// PartialObjectMetadata omits the native Secret type. The full response
 	// stays in the reader even for the metadata-only authority observation.
-	object := r.exchange(ctx, token, http.MethodGet, path, nil, http.StatusOK)
+	object := r.kube.object(ctx, token, http.MethodGet, path, nil, http.StatusOK)
 	snapshot, ok := decodeCNPGMaterialObject(object, "v1", "Secret", namespace, expected.Item)
 	if !ok || (expected.ResourceVersion != "" && snapshot.Revision.ResourceVersion != expected.ResourceVersion) {
 		return empty, nil, ErrUnresolvedCNPGMaterial
