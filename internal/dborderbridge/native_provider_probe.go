@@ -75,26 +75,38 @@ func nativeDatabaseProviderProbe(scope dborderowner.Scope, checkWriter func(cont
 		if class != spec.DatabaseClassPostgresSmall {
 			return time.Time{}, nil
 		}
-		started := time.Now()
-		ctx, cancel := context.WithDeadline(ctx, started.Add(dborderowner.DatabaseProviderProbeLifetime))
-		defer cancel()
-		group, checks := errgroup.WithContext(ctx)
-		group.Go(func() error { return checkWriter(checks, scope) })
-		var cnpgUntil, baoUntil time.Time
-		group.Go(func() (err error) { cnpgUntil, err = checkCNPG(checks); return err })
-		group.Go(func() (err error) { baoUntil, err = checkOpenBao(checks); return err })
-		until, _ := ctx.Deadline()
-		if err := group.Wait(); err != nil || ctx.Err() != nil {
-			return time.Time{}, dborderowner.ErrUnavailable
-		}
-		for _, confirmed := range [...]time.Time{cnpgUntil, baoUntil} {
-			if confirmed.Before(until) {
-				until = confirmed
-			}
-		}
-		if !time.Now().Before(until) {
-			return time.Time{}, dborderowner.ErrUnavailable
-		}
-		return until.UTC(), nil
+		return CheckDatabaseProviderComponents(ctx, func(ctx context.Context) error { return checkWriter(ctx, scope) }, checkCNPG, checkOpenBao)
 	}
+}
+
+// CheckDatabaseProviderComponents joins independent, live installation
+// checks or the stricter checks for an enrolled writer. The caller selects
+// the credentials from its own installation before starting these reads.
+func CheckDatabaseProviderComponents(ctx context.Context, checkRegistry func(context.Context) error,
+	checkCNPG, checkOpenBao func(context.Context) (time.Time, error),
+) (time.Time, error) {
+	if ctx == nil || ctx.Err() != nil || checkRegistry == nil || checkCNPG == nil || checkOpenBao == nil {
+		return time.Time{}, dborderowner.ErrUnavailable
+	}
+	started := time.Now()
+	ctx, cancel := context.WithDeadline(ctx, started.Add(dborderowner.DatabaseProviderProbeLifetime))
+	defer cancel()
+	group, checks := errgroup.WithContext(ctx)
+	group.Go(func() error { return checkRegistry(checks) })
+	var cnpgUntil, baoUntil time.Time
+	group.Go(func() (err error) { cnpgUntil, err = checkCNPG(checks); return err })
+	group.Go(func() (err error) { baoUntil, err = checkOpenBao(checks); return err })
+	until, _ := ctx.Deadline()
+	if err := group.Wait(); err != nil || ctx.Err() != nil {
+		return time.Time{}, dborderowner.ErrUnavailable
+	}
+	for _, confirmed := range [...]time.Time{cnpgUntil, baoUntil} {
+		if confirmed.Before(until) {
+			until = confirmed
+		}
+	}
+	if !time.Now().Before(until) {
+		return time.Time{}, dborderowner.ErrUnavailable
+	}
+	return until.UTC(), nil
 }

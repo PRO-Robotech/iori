@@ -1,0 +1,102 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package dborderowner
+
+import (
+	"context"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/PRO-Robotech/iori/internal/store"
+)
+
+// ConfirmScopeProviderReadiness verifies the registrar's ability to provision
+// and enroll a scoped role pair on the WAL-confirmed primary. It reads only
+// catalog metadata and requires neither a scope assignment nor existing logins.
+func ConfirmScopeProviderReadiness(ctx context.Context, db *pgxpool.Config, wal store.WALAuthority) error {
+	if ctx == nil || db == nil || db.ConnConfig == nil || db.ConnConfig.User != scopeRegistrarLogin || db.ConnConfig.Password != "" || wal == nil {
+		return ErrInvalid
+	}
+	registry, err := openRegistry(ctx, db, Config{}, wal, checkScopeRegistrarRole)
+	if err != nil {
+		return ErrUnavailable
+	}
+	defer registry.Close()
+
+	err = store.WithWAL(ctx, registry.pool, wal, pgx.ReadCommitted, pgx.ReadOnly, func(tx pgx.Tx) (bool, error) {
+		var ready bool
+		if err := tx.QueryRow(ctx, scopeProviderReadinessSQL).Scan(&ready); err != nil || !ready {
+			return false, ErrUnavailable
+		}
+		return true, nil
+	})
+	if err != nil || ctx.Err() != nil {
+		return ErrUnavailable
+	}
+	return nil
+}
+
+// These are the catalog prerequisites of allocate_scope_provider_pair,
+// scope_provider_login_matches and change_scope_enrollment. No provider
+// functions are called, because they need an exact registered Environment.
+const scopeProviderReadinessSQL = `WITH role_groups AS (
+	SELECT g.oid, g.rolname = 'iori_db_order_metadata' AS reader,
+		pg_catalog.has_database_privilege(g.oid, current_database(), 'CONNECT') AS can_connect,
+		pg_catalog.has_function_privilege(g.oid, 'pg_catalog.pg_control_system()', 'EXECUTE') AS can_sample_wal
+	FROM pg_catalog.pg_roles AS g
+	WHERE g.rolname IN ('iori_db_order_runtime', 'iori_db_order_effect_runtime', 'iori_db_order_metadata')
+		AND NOT (g.rolcanlogin OR g.rolinherit OR g.rolsuper OR g.rolbypassrls
+			OR g.rolcreaterole OR g.rolcreatedb OR g.rolreplication)
+		AND NOT EXISTS (SELECT FROM pg_catalog.pg_auth_members AS parent WHERE parent.member = g.oid)
+		AND NOT pg_catalog.has_database_privilege(g.oid, current_database(), 'CREATE, TEMPORARY')
+		AND NOT pg_catalog.has_schema_privilege(g.oid, 'iori_db_order', 'CREATE')
+)
+SELECT EXISTS (
+	SELECT FROM pg_catalog.pg_roles AS provider
+	JOIN pg_catalog.pg_namespace AS registry ON registry.nspname = 'iori_db_order'
+	-- The registrar cannot resolve names through the application schema.
+	-- Catalog OIDs let it verify the definer's privileges without schema access.
+	JOIN pg_catalog.pg_namespace AS app ON app.nspname = 'iori'
+	JOIN pg_catalog.pg_proc AS resolver ON resolver.pronamespace = app.oid
+		AND resolver.proname = 'locate_environment_registration'
+		AND resolver.pronargs = 1 AND resolver.proargtypes[0] = 'pg_catalog.text'::pg_catalog.regtype
+		AND resolver.prokind = 'f' AND resolver.prosecdef
+	JOIN pg_catalog.pg_proc AS allocate ON allocate.oid =
+		pg_catalog.to_regprocedure('iori_db_order.allocate_scope_provider_pair(text,text,text,text,text)')
+	JOIN pg_catalog.pg_proc AS confirm ON confirm.oid =
+		pg_catalog.to_regprocedure('iori_db_order.confirm_scope_provider_pair(text,text,text,text,text,bigint,oid,text,oid,text)')
+	JOIN pg_catalog.pg_proc AS enroll ON enroll.oid =
+		pg_catalog.to_regprocedure('iori_db_order.change_scope_enrollment(boolean,text,text,text,text,text,bigint,oid,text,oid,text,text)')
+	WHERE provider.rolname = 'iori_db_order_scope_provider' AND provider.rolcreaterole
+		AND NOT pg_catalog.pg_is_in_recovery() AND pg_catalog.current_setting('transaction_read_only') = 'on'
+		AND NOT (provider.rolcanlogin OR provider.rolinherit OR provider.rolsuper OR provider.rolbypassrls
+			OR provider.rolcreatedb OR provider.rolreplication)
+		AND NOT EXISTS (SELECT FROM pg_catalog.pg_auth_members AS membership WHERE membership.roleid = provider.oid)
+		AND allocate.prokind = 'f' AND allocate.prosecdef AND allocate.proowner = provider.oid
+		AND confirm.prokind = 'f' AND confirm.prosecdef AND confirm.proowner = provider.oid
+		AND enroll.prokind = 'f' AND enroll.prosecdef AND enroll.proowner = registry.nspowner
+		AND pg_catalog.has_function_privilege(session_user, allocate.oid, 'EXECUTE')
+		AND pg_catalog.has_function_privilege(session_user, confirm.oid, 'EXECUTE')
+		AND pg_catalog.has_function_privilege(session_user, enroll.oid, 'EXECUTE')
+		AND pg_catalog.has_schema_privilege(provider.oid, registry.oid, 'USAGE')
+		AND pg_catalog.has_schema_privilege(provider.oid, app.oid, 'USAGE')
+		AND pg_catalog.has_function_privilege(provider.oid, resolver.oid, 'EXECUTE')
+		AND pg_catalog.has_table_privilege(provider.oid, 'iori_db_order.scope_provider_installation', 'SELECT')
+		AND pg_catalog.has_table_privilege(provider.oid, 'iori_db_order.scope_provider_pairs', 'SELECT')
+		AND pg_catalog.has_table_privilege(provider.oid, 'iori_db_order.scope_provider_pairs', 'INSERT')
+		AND pg_catalog.has_table_privilege(provider.oid, 'iori_db_order.scope_provider_enrollments', 'SELECT')
+		AND pg_catalog.has_table_privilege(provider.oid, 'iori_db_order.scope_provider_passwordless', 'SELECT')
+		AND pg_catalog.has_table_privilege(enroll.proowner, 'iori_db_order.scope_provider_pairs', 'SELECT')
+		AND pg_catalog.has_function_privilege(enroll.proowner, confirm.oid, 'EXECUTE')
+		AND (SELECT count(*) = 3
+			AND pg_catalog.bool_or(can_connect) FILTER (WHERE reader)
+			AND pg_catalog.bool_or(can_sample_wal) FILTER (WHERE reader)
+			AND pg_catalog.bool_or(can_connect) FILTER (WHERE NOT reader)
+			AND pg_catalog.bool_or(can_sample_wal) FILTER (WHERE NOT reader)
+			FROM role_groups AS g
+			WHERE EXISTS (SELECT FROM pg_catalog.pg_auth_members AS membership
+				WHERE membership.roleid = g.oid AND membership.member = provider.oid
+					AND membership.admin_option AND NOT membership.inherit_option AND NOT membership.set_option))
+)`

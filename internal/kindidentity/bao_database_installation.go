@@ -14,6 +14,11 @@ const (
 	databaseRoleIssuerTokenPath   = "/var/run/iori/bao-database-auth/role-token"
 )
 
+type databasePlatformCredentials struct {
+	policyIssuer, roleIssuer, pkiReader string
+	expiresAt                           time.Time
+}
+
 func openDatabasePlatformTokens() (*BaoDatabaseEnrollmentTokenSource, error) {
 	ca, err := readProjected(caPath)
 	if err != nil {
@@ -33,56 +38,82 @@ func verifyDatabasePlatformInstallation(ctx context.Context, anchors map[string]
 		return err
 	}
 	defer tokens.Close()
+	credentials, err := tokens.databasePlatformCredentials(ctx, DatabaseDataPKIReaderTokenPath, DatabaseDataPKIWriterTokenPath)
+	if err != nil {
+		return err
+	}
 	client, err := newConsumerServingCAClient([]byte(anchors[consumerCAServingAnchor]))
 	if err != nil {
 		return err
 	}
 	defer client.CloseIdleConnections()
 	b := baoClient{origin: platformLoginOrigin, http: client}
-	_, err = b.databasePlatformAuthority(ctx, tokens, anchors, DatabaseDataPKIReaderTokenPath, DatabaseDataPKIWriterTokenPath)
-	return err
+	if _, err := b.verifyDatabasePlatformReader(ctx, anchors, credentials.pkiReader, credentials.expiresAt); err != nil {
+		return err
+	}
+	return b.verifyDatabasePlatformEnrollment(ctx, credentials)
 }
 
 // Verify every projection against the controller Pod and the same
-// ServiceAccount UID. Only the read credential is used to log in.
-func (s *BaoDatabaseEnrollmentTokenSource) databasePlatformReader(ctx context.Context,
+// ServiceAccount UID before using any credential for the platform audit.
+func (s *BaoDatabaseEnrollmentTokenSource) databasePlatformCredentials(ctx context.Context,
 	readerPath, writerPath string,
-) (string, time.Time, error) {
+) (databasePlatformCredentials, error) {
+	var credentials databasePlatformCredentials
 	_, base, err := s.readToken(ctx, s.apiTokenPath, s.apiAudience)
 	if err != nil {
-		return "", time.Time{}, err
+		return credentials, err
 	}
-	var reader string
-	until := time.Unix(base.expiresAt, 0)
-	for _, projection := range [...]struct{ role, path string }{
-		{DatabaseEnrollmentPolicyIssuerRole, s.policyTokenPath},
-		{DatabaseEnrollmentRoleIssuerRole, s.roleTokenPath},
-		{DatabaseDataPKIWriterRole, writerPath},
-		{DatabaseDataPKIReaderRole, readerPath},
+	credentials.expiresAt = time.Unix(base.expiresAt, 0)
+	for _, projection := range [...]struct {
+		role, path string
+		credential *string
+	}{
+		{DatabaseEnrollmentPolicyIssuerRole, s.policyTokenPath, &credentials.policyIssuer},
+		{DatabaseEnrollmentRoleIssuerRole, s.roleTokenPath, &credentials.roleIssuer},
+		{DatabaseDataPKIWriterRole, writerPath, nil},
+		{DatabaseDataPKIReaderRole, readerPath, &credentials.pkiReader},
 	} {
 		token, claims, err := s.readToken(ctx, projection.path, (FoundationRole{Name: projection.role}).Audience())
 		if err != nil || claims.accountUID != base.accountUID || claims.expiresAt-claims.issuedAt > databaseKubernetesTokenLifetime {
-			return "", time.Time{}, errDatabaseKubernetesToken
+			return databasePlatformCredentials{}, errDatabaseKubernetesToken
 		}
-		until = earlierDatabaseEnrollmentDeadline(until, time.Unix(claims.expiresAt, 0))
-		if projection.role == DatabaseDataPKIReaderRole {
-			reader = token
+		credentials.expiresAt = earlierDatabaseEnrollmentDeadline(credentials.expiresAt, time.Unix(claims.expiresAt, 0))
+		if projection.credential != nil {
+			*projection.credential = token
 		}
 	}
-	if err := checkDatabaseEnrollmentDeadline(ctx, until); err != nil {
-		return "", time.Time{}, err
+	if err := checkDatabaseEnrollmentDeadline(ctx, credentials.expiresAt); err != nil {
+		return databasePlatformCredentials{}, err
 	}
-	return reader, until, nil
+	return credentials, nil
 }
 
-func (b baoClient) databasePlatformAuthority(ctx context.Context, s *BaoDatabaseEnrollmentTokenSource,
-	anchors map[string]string, readerPath, writerPath string,
-) (databaseDataPKIRootAuthorization, error) {
-	credential, until, err := s.databasePlatformReader(ctx, readerPath, writerPath)
+// Both issuers can read the exact policies and roles that enable delegation
+// within the installation's database namespace.
+func (b baoClient) verifyDatabasePlatformEnrollment(ctx context.Context, credentials databasePlatformCredentials) error {
+	issuers, err := planDatabaseEnrollmentIssuers()
 	if err != nil {
-		return databaseDataPKIRootAuthorization{}, err
+		return err
 	}
-	return b.verifyDatabasePlatformReader(ctx, anchors, credential, until)
+	policyToken, policyExpiry, err := b.loginDatabaseEnrollmentRole(ctx, issuers.policy, credentials.policyIssuer, credentials.expiresAt)
+	if err != nil {
+		return err
+	}
+	until := earlierDatabaseEnrollmentDeadline(credentials.expiresAt, policyExpiry)
+	roleToken, roleExpiry, err := b.loginDatabaseEnrollmentRole(ctx, issuers.binding, credentials.roleIssuer, until)
+	if err != nil {
+		return err
+	}
+	until = earlierDatabaseEnrollmentDeadline(until, roleExpiry)
+	ctx, cancel := context.WithDeadline(ctx, until)
+	defer cancel()
+	for _, token := range [...]string{policyToken, roleToken} {
+		if err := b.checkDatabaseEnrollmentIssuers(ctx, token, issuers); err != nil {
+			return err
+		}
+	}
+	return checkDatabaseEnrollmentDeadline(ctx, until)
 }
 
 func (b baoClient) verifyDatabasePlatformReader(ctx context.Context, anchors map[string]string, credential string, until time.Time,

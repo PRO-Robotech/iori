@@ -240,6 +240,12 @@ func (b baoClient) loginDatabaseEnrollment(ctx context.Context, kubernetesJWT Da
 	if err != nil || checkDatabaseEnrollmentDeadline(ctx, until) != nil {
 		return "", time.Time{}, errors.New("OpenBao database enrollment requires fresh Kubernetes login authorization")
 	}
+	return b.loginDatabaseEnrollmentRole(ctx, role, credential, until)
+}
+
+func (b baoClient) loginDatabaseEnrollmentRole(ctx context.Context, role DatabaseEnrollmentKubernetesRole,
+	credential string, until time.Time,
+) (string, time.Time, error) {
 	ctx, cancel := context.WithDeadline(ctx, until)
 	defer cancel()
 	actor, actorErr := kubeobserve.ManagedHTTPSProjectedWriter(credential)

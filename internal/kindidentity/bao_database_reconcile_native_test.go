@@ -142,6 +142,21 @@ func TestOpenBaoNativeDatabaseKubernetesReconcile(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	// Before any child exists the platform can verify both issuers with
+	// their own projected credentials. No tenant assignment is available.
+	platform := databasePlatformCredentials{
+		policyIssuer: tokens[issuers.policy.Audience], roleIssuer: tokens[issuers.binding.Audience],
+		expiresAt: time.Now().Add(10 * time.Second),
+	}
+	if err := bao.verifyDatabasePlatformEnrollment(ctx, platform); err != nil {
+		t.Fatalf("platform could not verify parent enrollment before the first order: %v", err)
+	}
+	if n := reviews.Swap(0); n != 2 {
+		t.Fatalf("expected one TokenReview for each parent issuer, got %d", n)
+	}
+	if found, err := bao.readDatabaseEnrollmentRecord(ctx, root, databaseEnrollmentNamespacePath(names.Namespace)); err != nil || found != nil {
+		t.Fatalf("the readiness audit must leave the child namespace absent: %v", err)
+	}
 	write(namespaced+"sys/namespaces/iori-db-foreign", map[string]string{})
 
 	dangling := desired
