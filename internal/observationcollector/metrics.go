@@ -158,6 +158,7 @@ func (c *collector) runMetrics(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			c.retryWaiting(ctx)
 			c.flushMetrics(ctx)
 			c.reportDrops()
 		}

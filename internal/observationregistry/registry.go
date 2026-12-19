@@ -269,6 +269,18 @@ func (r *Registry) LookupRoute(digest, gatewayNamespace, gatewayName, routeNames
 	return Route{ManagedHTTPSAccessLogBinding: record.binding(digest), Tenant: tenant}, true
 }
 
+// UnseenDigest distinguishes a potentially delayed publication from a
+// mismatch against a live record or an irrevocably retired binding. An
+// unknown digest does not authorize attribution of any event.
+func (r *Registry) UnseenDigest(digest string) bool {
+	if r == nil || !r.initialized() || !validDigest(digest) {
+		return false
+	}
+	_, active := r.data.Routes[digest]
+	_, retired := r.data.Revoked[digest]
+	return !active && !retired
+}
+
 // LookupTenant resolves the durable tenant for an already authorized Account
 // and Application, including historical logs after all their routes retire.
 func (r *Registry) LookupTenant(accountID, applicationID string) (Tenant, bool) {

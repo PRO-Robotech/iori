@@ -47,6 +47,7 @@ type collector struct {
 	// Order registry reads with metric mutations. An older flush snapshot
 	// must never retire an observation already accepted by a newer snapshot.
 	snapshotMu sync.Mutex
+	waiting    []incomingEvent
 	counters   counterStore
 	dropped    struct {
 		invalid, unbound, logs, metrics atomic.Uint64
@@ -188,8 +189,8 @@ func (c *collector) accept(body []byte) (map[observationregistry.Tenant]*logGrou
 	if err != nil || registry == nil {
 		return nil, false
 	}
-	groups := make(map[observationregistry.Tenant]*logGroup)
-	observations := make([]metricObservation, 0)
+	now := c.clock()
+	batch := newDelivery()
 	for line := range bytes.Lines(body) {
 		event, ok := parseEvent(line)
 		if !ok {
@@ -198,27 +199,40 @@ func (c *collector) accept(body []byte) (map[observationregistry.Tenant]*logGrou
 		}
 		route, ok := event.route.lookup(registry)
 		if !ok {
-			c.dropped.unbound.Add(1)
+			c.deferUnseen(now, registry, event)
 			continue
 		}
-		entry := event.logEntry(route)
-		group := groups[route.Tenant]
-		if group == nil {
-			group = &logGroup{tenant: route.Tenant}
-			groups[route.Tenant] = group
-		}
-		if err := json.NewEncoder(&group.body).Encode(entry); err != nil {
-			c.dropped.logs.Add(1)
-		} else {
-			group.events++
-		}
-		observations = append(observations, metricObservation{
-			key:   metricKey{scope: entry.scope, instance: entry.Instance},
-			route: event.route, statusClass: int(event.status / 100),
-		})
+		c.appendVerified(batch, event, route)
 	}
-	c.dropped.metrics.Add(c.counters.record(c.clock(), registry, observations))
-	return groups, true
+	c.dropped.metrics.Add(c.counters.record(now, registry, batch.counters))
+	return batch.logs, true
+}
+
+type delivery struct {
+	logs     map[observationregistry.Tenant]*logGroup
+	counters []metricObservation
+}
+
+func newDelivery() *delivery {
+	return &delivery{logs: make(map[observationregistry.Tenant]*logGroup)}
+}
+
+func (c *collector) appendVerified(batch *delivery, event incomingEvent, route observationregistry.Route) {
+	entry := event.logEntry(route)
+	group := batch.logs[route.Tenant]
+	if group == nil {
+		group = &logGroup{tenant: route.Tenant}
+		batch.logs[route.Tenant] = group
+	}
+	if err := json.NewEncoder(&group.body).Encode(entry); err != nil {
+		c.dropped.logs.Add(1)
+	} else {
+		group.events++
+	}
+	batch.counters = append(batch.counters, metricObservation{
+		key:   metricKey{scope: entry.scope, instance: entry.Instance},
+		route: event.route, statusClass: int(event.status / 100),
+	})
 }
 
 type logGroup struct {
