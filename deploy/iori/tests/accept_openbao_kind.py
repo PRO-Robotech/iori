@@ -3153,6 +3153,7 @@ class Acceptance:
         self.phase("verified catalog mutations and values reads in the audit trail")
 
     def bindings_trial(self, console, account, app, env, image, first):
+        self.verify_delivery(account, app, env, first, image, bound=False)
         secret, secret_target, secret_grant, _ = self.item(console, env, "secret", "token", 32, 48)
         config, config_target, config_grant, _ = self.item(console, env, "config", "marker", 8, 12)
         require(secret_grant["serviceAccountId"] == config_grant["serviceAccountId"]
@@ -3196,6 +3197,8 @@ class Acceptance:
                                        "--to", first, intent="revert.intent.json", timeout=105)["revision"]
         require(int(rollback) == int(scaled) + 1, "rollback did not create a new revision")
         self.observe(console, env, rollback)
+        self.verify_delivery(account, app, env, rollback, image, bound=False)
+        require(self.service_account_uid(account, app) == account_uid, "rollback replaced the ServiceAccount")
 
     def service_account_uid(self, account, app):
         metadata = self.read_kube("-n", account, "get", "serviceaccount", app)["metadata"]
@@ -3210,8 +3213,9 @@ class Acceptance:
                 ("bindingId", "serviceAccountId", "roleId", "environmentId", "projectId", "target")),
                 "the workload grant changed during scaling")
 
-    def verify_delivery(self, account, app, env, revision, image, *, replicas=1):
-        self.phase("verify delivery identity and version 1 consumption")
+    def verify_delivery(self, account, app, env, revision, image, *, replicas=1, bound=True):
+        self.phase("verify federated delivery with version 1 bindings" if bound else
+                   "verify federated launch without bindings")
         pods = self.read_kube("-n", account, "get", "pods")["items"]
         delivered, materials = set(), set()
         for pod in pods:
@@ -3233,32 +3237,44 @@ class Acceptance:
             digest = annotations.get("iori.pro-robotech.io/delivery-material-digest", "")
             config = annotations.get("iori.pro-robotech.io/delivery-config-map")
             require(config and re.fullmatch(r"sha256:[0-9a-f]{64}", digest), "missing delivery material identity")
-            expected = [("iori-launch-init", ["--install"]),
-                        ("iori-delivery", ["--prepare-values", "/run/iori/delivery/delivery.json", digest])]
             init = spec.get("initContainers", [])
             completed = status.get("initContainerStatuses", [])
-            require(len(init) == len(completed) == len(expected)
-                    and all(c.get("name") == name and c.get("image") == self.carrier
-                            and c.get("command") == ["/iori-launch"] and c.get("args") == args
-                            for c, (name, args) in zip(init, expected))
-                    and {c.get("name") for c in completed} == {name for name, _ in expected}
-                    and all(c.get("imageID", "").removeprefix("docker-pullable://") == self.carrier
-                            and c.get("state", {}).get("terminated", {}).get("exitCode") == 0
-                            for c in completed), "delivery init containers did not run the packaged carrier successfully")
+            require(len(init) == len(completed) == 1
+                    and init[0].get("name") == completed[0].get("name") == "iori-launch-init"
+                    and init[0].get("image") == self.carrier and init[0].get("command") == ["/iori-launch"]
+                    and init[0].get("args") == ["--install", "--prepare-values",
+                                               "/run/iori/delivery/delivery.json", digest]
+                    and completed[0].get("imageID", "").removeprefix("docker-pullable://") == self.carrier
+                    and completed[0].get("state", {}).get("terminated", {}).get("exitCode") == 0,
+                    "the single launcher init did not run the packaged carrier successfully")
             materials.add((config, digest))
-            inputs = {v["name"] for v in spec.get("volumes", [])
-                      if any("serviceAccountToken" in src for src in v.get("projected", {}).get("sources", []))}
-            recipients = [c["name"] for c in spec.get("initContainers", []) + spec["containers"]
-                          if any(m["name"] in inputs for m in c.get("volumeMounts", []))]
-            require(inputs == {"iori-delivery-input"} and recipients == ["iori-delivery"],
-                    "the workload token must be isolated to the delivery init container")
+            profile = annotations.get("iori.pro-robotech.io/delivery-token-audience")
+            federation = annotations.get("iori.pro-robotech.io/delivery-federation-token-audience")
+            projections = [(v["name"], src["serviceAccountToken"]) for v in spec.get("volumes", [])
+                           for src in v.get("projected", {}).get("sources", []) if "serviceAccountToken" in src]
+            require(profile and profile != federation and federation == KANAME and projections == [
+                ("iori-delivery-input", {"path": "token", "audience": profile, "expirationSeconds": 600}),
+                ("iori-delivery-input", {"path": "federation-token", "audience": KANAME, "expirationSeconds": 600}),
+            ], "missing or unexpected ServiceAccount projections")
             workers = [c for c in spec["containers"] if c["image"] == image]
-            require(len(workers) == 1, "expected the worker container in the delivered Pod")
+            require(len(workers) == len(spec["containers"]) == 1 and not spec.get("ephemeralContainers"),
+                    "expected just the worker container in the delivered Pod")
             worker = workers[0]
+            def mounts(container):
+                return sorted((m.get("name"), m.get("mountPath"), m.get("readOnly", False))
+                              for m in container.get("volumeMounts", []))
+            require(mounts(init[0]) == [("iori-delivery-input", "/run/iori/delivery", True),
+                                        ("launcher-bin", "/out", False), ("vault-secrets", "/vault/secrets", False)]
+                    and mounts(worker) == [("launcher-bin", "/opt/iori-launch-bin", True),
+                                           ("vault-secrets", "/vault/secrets", True)]
+                    and worker.get("command") == ["/opt/iori-launch-bin/iori-launch"]
+                    and (("--value-file" in worker.get("args", [])) == bound),
+                    "the launcher must isolate the token projections and wrap the approved application")
             require(all(e["name"] not in ("SMOKE_SECRET", "SMOKE_CONFIG") for e in worker.get("env", [])),
                     "a binding surfaced in the Pod specification")
-            logs = output(*self.kubectl, "logs", "-n", account, metadata["name"], "-c", worker["name"], "--tail=8")
-            require(b"iori-bindings-ok" in logs.splitlines(), "worker did not verify version 1 of both bindings")
+            if bound:
+                logs = output(*self.kubectl, "logs", "-n", account, metadata["name"], "-c", worker["name"], "--tail=8")
+                require(b"iori-bindings-ok" in logs.splitlines(), "worker did not verify version 1 of both bindings")
             uid = metadata.get("uid")
             require(uid and uid not in delivered, "missing or duplicate Pod UID")
             delivered.add(uid)

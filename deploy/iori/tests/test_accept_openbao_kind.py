@@ -759,20 +759,30 @@ class WorkerSpecTest(unittest.TestCase):
                                              "iori.pro-robotech.io/assignment-generation": generation,
                                              "iori.pro-robotech.io/delivery-material-digest": "sha256:" + "a" * 64,
                                              "iori.pro-robotech.io/delivery-config-map": "config",
+                                             "iori.pro-robotech.io/delivery-token-audience": "profile",
+                                             "iori.pro-robotech.io/delivery-federation-token-audience": acceptance.KANAME,
                                              "iori.pro-robotech.io/vault-delivery": "kaname-jwt"}},
                 "spec": {"serviceAccountName": "app", "automountServiceAccountToken": False,
                          "volumes": [{"name": "iori-delivery-input",
-                                     "projected": {"sources": [{"serviceAccountToken": {}}]}}],
-                         "initContainers": [
-                             {"name": "iori-launch-init", "image": check.carrier, "command": ["/iori-launch"], "args": ["--install"]},
-                             {"name": "iori-delivery", "image": check.carrier, "command": ["/iori-launch"],
-                              "args": ["--prepare-values", "/run/iori/delivery/delivery.json", "sha256:" + "a" * 64],
-                              "volumeMounts": [{"name": "iori-delivery-input"}]}],
-                         "containers": [{"name": "app", "image": "image"}]},
+                                      "projected": {"sources": [
+                                          {"serviceAccountToken": {"path": "token", "audience": "profile", "expirationSeconds": 600}},
+                                          {"serviceAccountToken": {"path": "federation-token", "audience": acceptance.KANAME,
+                                                                   "expirationSeconds": 600}}]}}],
+                         "initContainers": [{"name": "iori-launch-init", "image": check.carrier, "command": ["/iori-launch"],
+                                             "args": ["--install", "--prepare-values", "/run/iori/delivery/delivery.json",
+                                                      "sha256:" + "a" * 64],
+                                             "volumeMounts": [
+                                                 {"name": "launcher-bin", "mountPath": "/out"},
+                                                 {"name": "iori-delivery-input", "mountPath": "/run/iori/delivery", "readOnly": True},
+                                                 {"name": "vault-secrets", "mountPath": "/vault/secrets"}]}],
+                         "containers": [{"name": "app", "image": "image", "command": ["/opt/iori-launch-bin/iori-launch"],
+                                         "args": ["--value-file", "SMOKE_CONFIG=1:/vault/secrets/prepared/config", "--", "/app"],
+                                         "volumeMounts": [
+                                             {"name": "launcher-bin", "mountPath": "/opt/iori-launch-bin", "readOnly": True},
+                                             {"name": "vault-secrets", "mountPath": "/vault/secrets", "readOnly": True}]}]},
                 "status": {"phase": phase, "conditions": [{"type": "Ready", "status": ready}],
-                           "initContainerStatuses": [{"name": c, "imageID": check.carrier,
-                                                       "state": {"terminated": {"exitCode": 0}}}
-                                                      for c in ("iori-launch-init", "iori-delivery")]},
+                           "initContainerStatuses": [{"name": "iori-launch-init", "imageID": check.carrier,
+                                                       "state": {"terminated": {"exitCode": 0}}}]},
             }
 
         items = [pod("old", revision="1"), pod("superseded", generation="2"), pod("elsewhere", env="other"),
@@ -783,6 +793,12 @@ class WorkerSpecTest(unittest.TestCase):
                 check.verify_delivery("account", "app", "env", "2", "image")
             log.assert_not_called()
             items.append(pod("current"))
+            items[-1]["spec"]["containers"][0]["args"] = ["--", "/bin/sleep", "3600"]
+            check.verify_delivery("account", "app", "env", "2", "image", bound=False)
+            log.assert_not_called()
+            with self.assertRaises(acceptance.AcceptanceFailure):
+                check.verify_delivery("account", "app", "env", "2", "image")
+            items[-1] = pod("current")
             check.verify_delivery("account", "app", "env", "2", "image")
             log.assert_called_once_with("kubectl", "logs", "-n", "account", "current", "-c", "app", "--tail=8")
 
@@ -798,12 +814,19 @@ class WorkerSpecTest(unittest.TestCase):
                 lambda p: p["spec"]["containers"][0].update(volumeMounts=[{"name": "iori-delivery-input"}]),
                 lambda p: p["status"]["conditions"][0].update(status="False"),
                 lambda p: p["status"]["initContainerStatuses"][0]["state"]["terminated"].update(exitCode=1),
-                lambda p: p["status"]["initContainerStatuses"][1].update(imageID="other"),
-                lambda p: p["status"]["initContainerStatuses"][1].update(imageID="docker-pullable://other@" + check.carrier.split("@")[1]),
-                lambda p: p["status"]["initContainerStatuses"][1].update(imageID=check.carrier.split("@")[1]),
+                lambda p: p["status"]["initContainerStatuses"][0].update(imageID="other"),
+                lambda p: p["status"]["initContainerStatuses"][0].update(imageID="docker-pullable://other@" + check.carrier.split("@")[1]),
+                lambda p: p["status"]["initContainerStatuses"][0].update(imageID=check.carrier.split("@")[1]),
                 lambda p: p["status"]["initContainerStatuses"].pop(0),
                 lambda p: p["spec"]["initContainers"][0].update(image="other"),
-                lambda p: p["spec"]["initContainers"][1]["args"].pop(),
+                lambda p: p["spec"]["initContainers"][0]["args"].pop(),
+                lambda p: p["spec"]["initContainers"].append({"name": "iori-delivery"}),
+                lambda p: p["spec"]["initContainers"][0]["volumeMounts"][1].update(readOnly=False),
+                lambda p: p["spec"]["containers"][0]["volumeMounts"][1].update(readOnly=False),
+                lambda p: p["spec"]["containers"][0].update(command=["/app"]),
+                lambda p: p["spec"]["volumes"][0]["projected"]["sources"].pop(),
+                lambda p: p["spec"]["volumes"][0]["projected"]["sources"][1]["serviceAccountToken"].update(audience="profile"),
+                lambda p: p["metadata"]["annotations"].update({"iori.pro-robotech.io/delivery-federation-token-audience": "other"}),
             ):
                 items[-1] = pod("second")
                 change(items[-1])

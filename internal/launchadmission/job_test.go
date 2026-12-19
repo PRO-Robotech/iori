@@ -6,6 +6,7 @@ package launchadmission
 import (
 	"encoding/json"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 
@@ -120,7 +121,8 @@ func TestDeploymentApprovalRejectsProtectedJobOwner(t *testing.T) {
 	final.Metadata.Owners[0].APIVersion, final.Metadata.Owners[0].Kind = "apps/v1", "ReplicaSet"
 	final.Spec.RestartPolicy = "Always"
 	delete(final.Metadata.Annotations, workloaddelivery.DurableJobPrepareAnnotation)
-	final.Spec.InitContainers[1].Args = approval.deliveryArgs()
+	installer := &final.Spec.InitContainers[0]
+	installer.Args = installer.Args[:len(installer.Args)-1]
 	if out := call(t, deploymentHandler, "/validate", namedDirectRequest(final)); !out.Allowed {
 		t.Fatalf("existing Deployment profile rejected its ReplicaSet Pod: %+v", out)
 	}
@@ -199,31 +201,29 @@ func TestProtectedJobAdmissionRequiresDurablePrepare(t *testing.T) {
 	creator := installedJobCreator(approval)
 	base := protectedJobPod(approval)
 	admitted := injectProtectedJobPod(t, handler, approval, base)
-	args := admitted.Spec.InitContainers[1].Args
-	if len(args) != 4 || args[0] != "--prepare-values" || args[1] != workloaddelivery.ConfigFile || args[2] != approval.MaterialDigest ||
-		args[3] != workloaddelivery.DurableJobPrepareArg {
-		t.Fatalf("durable Prepare requirement missing from injected argv: %q", args)
+	wantArgs := []string{"--install", "--prepare-values", workloaddelivery.ConfigFile, approval.MaterialDigest, workloaddelivery.DurableJobPrepareArg}
+	if len(admitted.Spec.InitContainers) != 1 || !slices.Equal(admitted.Spec.InitContainers[0].Args, wantArgs) {
+		t.Fatalf("expected one Job init with durable Prepare: %+v", admitted.Spec.InitContainers)
 	}
 	for _, test := range []struct {
 		name string
 		edit func(*pod)
 		hook string
 	}{
-		{name: "legacy template at mutation", hook: "/mutate", edit: func(p *pod) {
+		{name: "missing durable annotation at mutation", hook: "/mutate", edit: func(p *pod) {
 			delete(p.Metadata.Annotations, workloaddelivery.DurableJobPrepareAnnotation)
-			p.Spec.InitContainers = p.Spec.InitContainers[:1]
 		}},
-		{name: "legacy template at validation", hook: "/validate", edit: func(p *pod) {
+		{name: "missing durable annotation at validation", hook: "/validate", edit: func(p *pod) {
 			delete(p.Metadata.Annotations, workloaddelivery.DurableJobPrepareAnnotation)
 		}},
 		{name: "unsupported sealed version", hook: "/validate", edit: func(p *pod) {
 			p.Metadata.Annotations[workloaddelivery.DurableJobPrepareAnnotation] = "v2"
 		}},
-		{name: "old delivery init at mutation", hook: "/mutate", edit: func(p *pod) {
-			p.Spec.InitContainers[1].Args = p.Spec.InitContainers[1].Args[:3]
+		{name: "missing durable argument at mutation", hook: "/mutate", edit: func(p *pod) {
+			p.Spec.InitContainers[0].Args = p.Spec.InitContainers[0].Args[:4]
 		}},
-		{name: "old delivery init at validation", hook: "/validate", edit: func(p *pod) {
-			p.Spec.InitContainers[1].Args = p.Spec.InitContainers[1].Args[:3]
+		{name: "missing durable argument at validation", hook: "/validate", edit: func(p *pod) {
+			p.Spec.InitContainers[0].Args = p.Spec.InitContainers[0].Args[:4]
 		}},
 	} {
 		t.Run(test.name, func(t *testing.T) {

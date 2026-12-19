@@ -523,15 +523,20 @@ func provenanceAdmit(t *testing.T, pod map[string]any, carrier string, approval 
 		Value    any
 	}
 	if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &review) != nil || !review.Response.Allowed ||
-		json.Unmarshal(review.Response.Patch, &patches) != nil || len(patches) != 4 {
+		json.Unmarshal(review.Response.Patch, &patches) != nil || len(patches) != 7 {
 		t.Fatalf("native fixture mutation failed: %s", response.Body.String())
 	}
 	spec := pod["spec"].(map[string]any)
 	app := spec["containers"].([]any)[0].(map[string]any)
+	installer := spec["initContainers"].([]any)[0].(map[string]any)
 	for _, patch := range patches {
 		switch patch.Path {
-		case "/spec/initContainers/-":
-			spec["initContainers"] = append(spec["initContainers"].([]any), patch.Value)
+		case "/spec/initContainers/0/command":
+			installer["command"] = patch.Value
+		case "/spec/initContainers/0/args":
+			installer["args"] = patch.Value
+		case "/spec/initContainers/0/volumeMounts/-":
+			installer["volumeMounts"] = append(installer["volumeMounts"].([]any), patch.Value)
 		case "/spec/volumes/-":
 			spec["volumes"] = append(spec["volumes"].([]any), patch.Value)
 		case "/spec/containers/0/volumeMounts/-":

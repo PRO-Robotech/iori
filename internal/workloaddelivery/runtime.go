@@ -33,7 +33,6 @@ const (
 	FederationAudienceAnnotation = "iori.pro-robotech.io/delivery-federation-token-audience"
 	ModeKanameJWT                = "kaname-jwt"
 
-	ContainerName           = "iori-delivery"
 	InputVolume             = "iori-delivery-input"
 	InputMount              = "/run/iori/delivery"
 	ConfigFileName          = "delivery.json"
@@ -50,6 +49,16 @@ const (
 	OutputMount             = "/vault/secrets"
 	OutputDirectory         = OutputMount + "/prepared"
 )
+
+// InstallPrepareArgs is the complete argv after /iori-launch in the single
+// admitted init container. The sealed workload template only asks for --install.
+func InstallPrepareArgs(digest string, durableJob bool) []string {
+	args := []string{"--install", "--prepare-values", ConfigFile, digest}
+	if durableJob {
+		args = append(args, DurableJobPrepareArg)
+	}
+	return args
+}
 
 // MaterialDigest binds the exact config and trust bytes selected by the
 // approved plan. Kubelet's per-Pod UID and token are outside this material.

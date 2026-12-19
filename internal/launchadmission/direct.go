@@ -229,36 +229,41 @@ func (p pod) checkDirect(carrierImage string, approval DirectApproval, mutate bo
 	if !p.workloadIsolated() || spec.HostNetwork || !isFalse(spec.EnableLinks) ||
 		spec.RuntimeClass != approval.RuntimeClassName || seccomp != "RuntimeDefault" ||
 		spec.SecurityContext.FSGroup != approval.RunAsGroup || len(spec.ResourceClaims) != 0 ||
-		len(spec.Containers) != 1 || len(spec.InitContainers) < 1 || len(spec.InitContainers) > 2 {
+		len(spec.Containers) != 1 || len(spec.InitContainers) != 1 {
 		return nil, errors.New("Pod isolation or container topology does not match the direct workload profile")
 	}
 	app, installer := spec.Containers[0], spec.InitContainers[0]
 	if !app.app() || app.Image != approval.ApplicationImage || !slices.Equal(app.Args, approval.ApplicationArgs) ||
 		!app.directProcess(seccomp) || !directReadiness(app.ReadinessProbe) ||
 		app.SecurityContext.User != approval.RunAsUser || app.SecurityContext.Group != approval.RunAsGroup ||
-		installer.Name != carrierName || !installer.installer(carrierImage, seccomp) ||
+		installer.Name != carrierName || installer.Image != carrierImage ||
 		installer.SecurityContext.User != approval.RunAsUser || installer.SecurityContext.Group != approval.RunAsGroup ||
-		!installer.directProcess(seccomp) || len(installer.ReadinessProbe) != 0 ||
-		!directMounts(installer, directMount{launcherVolume, carrierPath, false}) {
+		!installer.directProcess(seccomp) || len(installer.ReadinessProbe) != 0 {
 		return nil, errors.New("application or launcher installer does not match the direct workload profile")
 	}
 
+	installMount := directMount{launcherVolume, carrierPath, false}
 	launcherMount := directMount{launcherVolume, launcherPath, true}
 	outputMount := directMount{workloaddelivery.OutputVolume, workloaddelivery.OutputMount, true}
 	input := directInputVolume(approval)
 	output := directOutputVolume()
-	if !mutate || len(spec.InitContainers) == 2 {
-		if len(spec.InitContainers) != 2 || !directVolumes(spec.Volumes, input, output) ||
+	args := workloaddelivery.InstallPrepareArgs(approval.MaterialDigest, approval.Job != nil)
+	combined := slices.Equal(installer.Command, []string{"/iori-launch"}) && slices.Equal(installer.Args, args)
+	if !mutate || combined {
+		if !combined || !directVolumes(spec.Volumes, input, output) ||
 			!directMounts(app, launcherMount, outputMount) ||
-			!spec.InitContainers[1].directDelivery(carrierImage, seccomp, app.SecurityContext, approval) {
+			!directMounts(installer, installMount,
+				directMount{workloaddelivery.InputVolume, workloaddelivery.InputMount, true},
+				directMount{workloaddelivery.OutputVolume, workloaddelivery.OutputMount, false}) {
 			return nil, errors.New("direct workload delivery mutation is missing or invalid")
 		}
 		return nil, nil
 	}
-	if !directVolumes(spec.Volumes) || !directMounts(app, launcherMount) {
-		return nil, errors.New("direct workload base Pod must only mount the launcher")
+	if !installer.installer(carrierImage, seccomp) ||
+		!directVolumes(spec.Volumes) || !directMounts(app, launcherMount) || !directMounts(installer, installMount) {
+		return nil, errors.New("direct workload base Pod must only install and mount the launcher")
 	}
-	return directPatch(carrierImage, app.SecurityContext, approval, input, output), nil
+	return directPatch(args, input, output), nil
 }
 
 func (c container) directProcess(seccomp string) bool {
@@ -310,21 +315,4 @@ func directReadiness(probe map[string]json.RawMessage) bool {
 	}
 	return json.Unmarshal(probe["httpGet"], &get) == nil && get != nil &&
 		get.Host == "" && (get.Scheme == "" || get.Scheme == "HTTP") && len(get.Headers) == 0
-}
-
-func (c container) directDelivery(carrierImage, seccomp string, identity securityContext, approval DirectApproval) bool {
-	return c.Name == workloaddelivery.ContainerName && c.Image == carrierImage &&
-		slices.Equal(c.Command, []string{"/iori-launch"}) && slices.Equal(c.Args, approval.deliveryArgs()) &&
-		c.directProcess(seccomp) && len(c.ReadinessProbe) == 0 &&
-		c.SecurityContext.User == identity.User && c.SecurityContext.Group == identity.Group &&
-		directMounts(c, directMount{workloaddelivery.InputVolume, workloaddelivery.InputMount, true},
-			directMount{workloaddelivery.OutputVolume, workloaddelivery.OutputMount, false})
-}
-
-func (a DirectApproval) deliveryArgs() []string {
-	args := []string{"--prepare-values", workloaddelivery.ConfigFile, a.MaterialDigest}
-	if a.Job != nil {
-		args = append(args, workloaddelivery.DurableJobPrepareArg)
-	}
-	return args
 }

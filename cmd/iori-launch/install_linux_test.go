@@ -4,10 +4,62 @@
 package main
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+
+	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
 )
+
+func TestSingleInstaller(t *testing.T) {
+	digest := "sha256:" + strings.Repeat("a", 64)
+	args := []string{"--install", "--prepare-values", "/run/iori/delivery/delivery.json", digest}
+	var calls string
+	var installErr, prepareErr error
+	install := func() error {
+		calls += "I"
+		return installErr
+	}
+	prepare := func(got string, durable bool) error {
+		if got != digest {
+			t.Fatal("unexpected material digest")
+		}
+		if durable {
+			calls += "J"
+		} else {
+			calls += "D"
+		}
+		return prepareErr
+	}
+	check := func(argv []string, expected string, wantErr error) {
+		t.Helper()
+		calls = ""
+		if err := runInstaller(argv, install, prepare); err != wantErr || calls != expected {
+			t.Errorf("installer %v called %q, returned %v, want %q, %v", argv, calls, err, expected, wantErr)
+		}
+	}
+	check(args[:1], "I", nil)
+	check(args, "ID", nil)
+	check(append(args, "--durable-job-prepare-v1"), "IJ", nil)
+	installErr = errors.New("installation failed")
+	check(args, "I", installErr)
+	installErr = nil
+	prepareErr = errDelivery
+	check(args, "ID", prepareErr)
+	prepareErr = nil
+	check(args, "ID", nil)
+	for _, invalid := range [][]string{
+		nil, args[1:], args[:2], args[:3],
+		{"--install", "--prepare-values", "/other", digest},
+		{"--install", "--prepare-values", workloaddelivery.ConfigFile, "sha256:missing"},
+		{"--install", "--unexpected", workloaddelivery.ConfigFile, digest},
+		append(args, "--unknown"), append(args, "--durable-job-prepare-v1", "--durable-job-prepare-v1"),
+	} {
+		check(invalid, "", errDeliveryConfig)
+	}
+}
 
 func TestInstallLauncher(t *testing.T) {
 	const executable = "launcher from the pinned image"

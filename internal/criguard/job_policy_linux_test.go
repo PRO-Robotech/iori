@@ -4,6 +4,7 @@
 package criguard
 
 import (
+	"encoding/json"
 	"errors"
 	"maps"
 	"net/http"
@@ -49,11 +50,47 @@ func TestTerminalJobPolicyRequiresTrustedExactProtectedController(t *testing.T) 
 			template := f.job["spec"].(map[string]any)["template"].(map[string]any)
 			delete(template["metadata"].(map[string]any)["annotations"].(map[string]string), workloaddelivery.DurableJobPrepareAnnotation)
 		}},
-		{name: "Prepare init argv missing v1", wantJobRead: true, wantErr: ErrCreateDenied, modify: func(f *policyTestFixture) {
-			f.pod.Spec.InitContainers[1].Args = f.pod.Spec.InitContainers[1].Args[:3]
+		{name: "installer argv missing durable Prepare", wantJobRead: true, wantErr: ErrCreateDenied, modify: func(f *policyTestFixture) {
+			f.pod.Spec.InitContainers[0].Args = f.pod.Spec.InitContainers[0].Args[:4]
+		}},
+		{name: "separate delivery init", wantJobRead: true, wantErr: ErrCreateDenied, modify: func(f *policyTestFixture) {
+			f.pod.Spec.InitContainers = append(f.pod.Spec.InitContainers, policyContainer{Name: "iori-delivery"})
+		}},
+		{name: "application mounts the projected input", wantJobRead: true, wantErr: ErrCreateDenied, modify: func(f *policyTestFixture) {
+			app := &f.pod.Spec.Containers[0]
+			app.VolumeMounts = append(app.VolumeMounts, f.pod.Spec.InitContainers[0].VolumeMounts[1])
+		}},
+		{name: "installer input mount writable", wantJobRead: true, wantErr: ErrCreateDenied, modify: func(f *policyTestFixture) {
+			f.pod.Spec.InitContainers[0].VolumeMounts[1].ReadOnly = false
+		}},
+		{name: "installer launcher mount read-only", wantJobRead: true, wantErr: ErrCreateDenied, modify: func(f *policyTestFixture) {
+			f.pod.Spec.InitContainers[0].VolumeMounts[0].ReadOnly = true
+		}},
+		{name: "installer output mounted through a subpath", wantJobRead: true, wantErr: ErrCreateDenied, modify: func(f *policyTestFixture) {
+			f.pod.Spec.InitContainers[0].VolumeMounts[2].SubPath = "other"
+		}},
+		{name: "installer input is not projected", wantJobRead: true, wantErr: ErrCreateDenied, modify: func(f *policyTestFixture) {
+			delete(f.pod.Spec.Volumes[1], "projected")
+			f.pod.Spec.Volumes[1]["emptyDir"] = json.RawMessage(`{}`)
+		}},
+		{name: "application launcher mount writable", wantJobRead: true, wantErr: ErrCreateDenied, modify: func(f *policyTestFixture) {
+			f.pod.Spec.Containers[0].VolumeMounts[0].ReadOnly = false
 		}},
 		{name: "application output mount writable", wantJobRead: true, wantErr: ErrCreateDenied, modify: func(f *policyTestFixture) {
-			f.pod.Spec.Containers[0].VolumeMounts[0].ReadOnly = false
+			f.pod.Spec.Containers[0].VolumeMounts[1].ReadOnly = false
+		}},
+		{name: "application launcher volume contains a secret", wantJobRead: true, wantErr: ErrCreateDenied, modify: func(f *policyTestFixture) {
+			delete(f.pod.Spec.Volumes[0], "emptyDir")
+			f.pod.Spec.Volumes[0]["secret"] = json.RawMessage(`{"secretName":"unapproved"}`)
+		}},
+		{name: "token automount left implicit", wantJobRead: true, wantErr: ErrCreateDenied, modify: func(f *policyTestFixture) {
+			f.pod.Spec.AutomountServiceAccountToken = nil
+		}},
+		{name: "shared process namespace", wantJobRead: true, wantErr: ErrCreateDenied, modify: func(f *policyTestFixture) {
+			f.pod.Spec.ShareProcessNamespace = true
+		}},
+		{name: "installer writes the receipt as another user", wantJobRead: true, wantErr: ErrCreateDenied, modify: func(f *policyTestFixture) {
+			f.pod.Spec.InitContainers[0].SecurityContext.RunAsUser++
 		}},
 		{name: "material differs from sealed Job", wantJobRead: true, wantErr: ErrCreateDenied, modify: func(f *policyTestFixture) {
 			f.pod.Metadata.Annotations[workloaddelivery.MaterialDigestAnnotation] = "sha256:" + strings.Repeat("f", 64)
@@ -98,6 +135,7 @@ func setTerminalJobPolicyFixture(f *policyTestFixture) {
 	const podUID = "88888888-aabb-4ccc-9ddd-eeeeeeeeeeee"
 	f.pod.Metadata.UID, f.sandbox.Uid, f.request.SandboxConfig.Metadata.Uid = podUID, podUID, podUID
 	f.pod.Spec.RuntimeClassName, f.pod.Spec.RestartPolicy = guardExecClass, "Never"
+	f.pod.Spec.AutomountServiceAccountToken = new(bool)
 	f.jobPath = "/apis/batch/v1/namespaces/account/jobs/" + name
 	digest := "sha256:" + strings.Repeat("a", 64)
 	annotations := map[string]string{
@@ -111,20 +149,33 @@ func setTerminalJobPolicyFixture(f *policyTestFixture) {
 	}
 	f.pod.Metadata.Annotations = maps.Clone(annotations)
 	const carrierImage = "registry.example/launcher@" + "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-	installer := policyContainer{Name: "iori-launch-init", Image: carrierImage, Command: []string{"/iori-launch"}, Args: []string{"--install"}}
-	prepare := policyContainer{Name: workloaddelivery.ContainerName, Image: carrierImage, Command: []string{"/iori-launch"},
-		Args:         []string{"--prepare-values", workloaddelivery.ConfigFile, digest, workloaddelivery.DurableJobPrepareArg},
-		VolumeMounts: []policyMount{{Name: workloaddelivery.OutputVolume, Path: workloaddelivery.OutputMount}},
+	appSecurity := policyContainerSecurity{
+		RunAsUser: 10001, RunAsGroup: 10001, RunAsNonRoot: true, ReadOnlyRootFilesystem: true,
+		AllowPrivilegeEscalation: new(bool),
 	}
-	prepare.SecurityContext.RunAsUser = 10001
-	f.pod.Spec.InitContainers = []policyContainer{installer, prepare}
+	appSecurity.Capabilities.Drop = []string{"ALL"}
+	installer := policyContainer{
+		Name: "iori-launch-init", Image: carrierImage, Command: []string{"/iori-launch"}, Args: []string{"--install"},
+		SecurityContext: appSecurity, VolumeMounts: []policyMount{{Name: "launcher-bin", Path: "/out"}},
+	}
+	combined := installer
+	combined.Args = []string{"--install", "--prepare-values", workloaddelivery.ConfigFile, digest, workloaddelivery.DurableJobPrepareArg}
+	combined.VolumeMounts = append(slices.Clone(installer.VolumeMounts),
+		policyMount{Name: workloaddelivery.InputVolume, Path: workloaddelivery.InputMount, ReadOnly: true},
+		policyMount{Name: workloaddelivery.OutputVolume, Path: workloaddelivery.OutputMount})
+	f.pod.Spec.InitContainers = []policyContainer{combined}
 	app := &f.pod.Spec.Containers[0]
 	app.Command = []string{"/opt/iori-launch-bin/iori-launch"}
-	app.SecurityContext.RunAsUser = 10001
-	app.VolumeMounts = []policyMount{{Name: workloaddelivery.OutputVolume, Path: workloaddelivery.OutputMount, ReadOnly: true}}
-	f.pod.Spec.Volumes = []policyVolume{{Name: workloaddelivery.OutputVolume, EmptyDir: &struct {
-		Medium string `json:"medium"`
-	}{Medium: "Memory"}}}
+	app.SecurityContext = appSecurity
+	app.VolumeMounts = []policyMount{{Name: "launcher-bin", Path: "/opt/iori-launch-bin", ReadOnly: true}}
+	sealedApp := *app
+	app.VolumeMounts = append(slices.Clone(app.VolumeMounts),
+		policyMount{Name: workloaddelivery.OutputVolume, Path: workloaddelivery.OutputMount, ReadOnly: true})
+	f.pod.Spec.Volumes = []policyVolume{
+		{"name": json.RawMessage(`"launcher-bin"`), "emptyDir": json.RawMessage(`{}`)},
+		{"name": json.RawMessage(`"iori-delivery-input"`), "projected": json.RawMessage(`{"defaultMode":288,"sources":[]}`)},
+		{"name": json.RawMessage(`"vault-secrets"`), "emptyDir": json.RawMessage(`{"medium":"Memory","sizeLimit":"64Mi"}`)},
+	}
 	f.job = map[string]any{
 		"apiVersion": "batch/v1", "kind": "Job", "metadata": map[string]any{
 			"name": name, "namespace": "account", "uid": terminalJobTestUID, "finalizers": []string{kubeobserve.JobRetentionFinalizer},
@@ -136,7 +187,7 @@ func setTerminalJobPolicyFixture(f *policyTestFixture) {
 				"restartPolicy": "Never", "runtimeClassName": guardExecClass,
 				"serviceAccountName": f.pod.Spec.ServiceAccountName, "automountServiceAccountToken": false,
 				"initContainers": []policyContainer{installer},
-				"containers":     []policyContainer{*app},
+				"containers":     []policyContainer{sealedApp},
 			},
 		}},
 	}

@@ -118,22 +118,15 @@ func (m directMount) kubeObject() map[string]any {
 	return map[string]any{"name": m.name, "mountPath": m.path, "readOnly": m.readOnly}
 }
 
-func directPatch(carrierImage string, identity securityContext, approval DirectApproval, input, output directVolume) []patchOperation {
+func directPatch(args []string, input, output directVolume) []patchOperation {
 	inputMount := directMount{workloaddelivery.InputVolume, workloaddelivery.InputMount, true}
 	outputMount := directMount{workloaddelivery.OutputVolume, workloaddelivery.OutputMount, false}
-	delivery := map[string]any{
-		"name": workloaddelivery.ContainerName, "image": carrierImage,
-		"command": []string{"/iori-launch"}, "args": approval.deliveryArgs(),
-		"securityContext": map[string]any{
-			"runAsUser": identity.User, "runAsGroup": identity.Group, "runAsNonRoot": true,
-			"allowPrivilegeEscalation": false, "readOnlyRootFilesystem": true,
-			"capabilities": map[string]any{"drop": []string{"ALL"}},
-		},
-		"volumeMounts": []any{inputMount.kubeObject(), outputMount.kubeObject()},
-	}
 	appMount := directMount{workloaddelivery.OutputVolume, workloaddelivery.OutputMount, true}
 	return []patchOperation{
-		{Op: "add", Path: "/spec/initContainers/-", Value: delivery},
+		{Op: "add", Path: "/spec/initContainers/0/command", Value: []string{"/iori-launch"}},
+		{Op: "add", Path: "/spec/initContainers/0/args", Value: args},
+		{Op: "add", Path: "/spec/initContainers/0/volumeMounts/-", Value: inputMount.kubeObject()},
+		{Op: "add", Path: "/spec/initContainers/0/volumeMounts/-", Value: outputMount.kubeObject()},
 		{Op: "add", Path: "/spec/volumes/-", Value: input.kubeObject()},
 		{Op: "add", Path: "/spec/volumes/-", Value: output.kubeObject()},
 		{Op: "add", Path: "/spec/containers/0/volumeMounts/-", Value: appMount.kubeObject()},

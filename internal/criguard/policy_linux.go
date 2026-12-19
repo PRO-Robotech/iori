@@ -309,14 +309,27 @@ type policyMetadata struct {
 }
 
 type policyContainer struct {
-	Name            string        `json:"name"`
-	Image           string        `json:"image"`
-	Command         []string      `json:"command"`
-	Args            []string      `json:"args"`
-	VolumeMounts    []policyMount `json:"volumeMounts"`
-	SecurityContext struct {
-		RunAsUser int64 `json:"runAsUser"`
-	} `json:"securityContext"`
+	Name            string                  `json:"name"`
+	Image           string                  `json:"image"`
+	Command         []string                `json:"command"`
+	Args            []string                `json:"args"`
+	VolumeMounts    []policyMount           `json:"volumeMounts"`
+	VolumeDevices   []json.RawMessage       `json:"volumeDevices"`
+	SecurityContext policyContainerSecurity `json:"securityContext"`
+}
+
+type policyContainerSecurity struct {
+	RunAsUser                int64  `json:"runAsUser"`
+	RunAsGroup               int64  `json:"runAsGroup"`
+	RunAsNonRoot             bool   `json:"runAsNonRoot"`
+	ReadOnlyRootFilesystem   bool   `json:"readOnlyRootFilesystem"`
+	Privileged               bool   `json:"privileged"`
+	AllowPrivilegeEscalation *bool  `json:"allowPrivilegeEscalation"`
+	ProcMount                string `json:"procMount"`
+	Capabilities             struct {
+		Add  []string `json:"add"`
+		Drop []string `json:"drop"`
+	} `json:"capabilities"`
 }
 
 type policyPod struct {
@@ -328,15 +341,19 @@ type policyPod struct {
 		OwnerReferences []policyOwnerReference `json:"ownerReferences,omitempty"`
 	} `json:"metadata"`
 	Spec struct {
-		NodeName            string            `json:"nodeName"`
-		ServiceAccountName  string            `json:"serviceAccountName"`
-		RuntimeClassName    string            `json:"runtimeClassName"`
-		RestartPolicy       string            `json:"restartPolicy,omitempty"`
-		HostNetwork         bool              `json:"hostNetwork"`
-		Containers          []policyContainer `json:"containers"`
-		InitContainers      []policyContainer `json:"initContainers"`
-		EphemeralContainers []policyContainer `json:"ephemeralContainers"`
-		Volumes             []policyVolume    `json:"volumes"`
+		NodeName                     string            `json:"nodeName"`
+		ServiceAccountName           string            `json:"serviceAccountName"`
+		RuntimeClassName             string            `json:"runtimeClassName"`
+		RestartPolicy                string            `json:"restartPolicy,omitempty"`
+		AutomountServiceAccountToken *bool             `json:"automountServiceAccountToken"`
+		HostNetwork                  bool              `json:"hostNetwork"`
+		HostPID                      bool              `json:"hostPID"`
+		HostIPC                      bool              `json:"hostIPC"`
+		ShareProcessNamespace        bool              `json:"shareProcessNamespace"`
+		Containers                   []policyContainer `json:"containers"`
+		InitContainers               []policyContainer `json:"initContainers"`
+		EphemeralContainers          []policyContainer `json:"ephemeralContainers"`
+		Volumes                      []policyVolume    `json:"volumes"`
 	} `json:"spec"`
 	Status struct {
 		QoSClass podCgroupQoS `json:"qosClass"`

@@ -20,6 +20,13 @@ import (
 
 var terminalJobName = regexp.MustCompile(`^iori-job-[0-9a-f]{52}$`)
 
+const (
+	jobLauncherInstaller = "iori-launch-init"
+	jobLauncherVolume    = "launcher-bin"
+	jobLauncherInstall   = "/out"
+	jobLauncherMount     = "/opt/iori-launch-bin"
+)
+
 type policyOwnerReference struct {
 	APIVersion string          `json:"apiVersion"`
 	Kind       string          `json:"kind"`
@@ -124,59 +131,88 @@ type policyMount struct {
 	SubPath     string `json:"subPath"`
 	SubPathExpr string `json:"subPathExpr"`
 	Propagation string `json:"mountPropagation"`
+	Recursive   string `json:"recursiveReadOnly"`
 }
 
-type policyVolume struct {
-	Name     string `json:"name"`
-	EmptyDir *struct {
-		Medium string `json:"medium"`
-	} `json:"emptyDir"`
-}
+type policyVolume map[string]json.RawMessage
 
 func (pod policyPod) matchesPrepareContainers(sealedApp, sealedInstaller policyContainer, materialDigest string) bool {
-	if len(pod.Spec.Containers) != 1 || len(pod.Spec.InitContainers) != 2 || len(pod.Spec.EphemeralContainers) != 0 {
+	specification := pod.Spec
+	if len(specification.Containers) != 1 || len(specification.InitContainers) != 1 || len(specification.EphemeralContainers) != 0 ||
+		specification.AutomountServiceAccountToken == nil || *specification.AutomountServiceAccountToken ||
+		specification.HostNetwork || specification.HostPID || specification.HostIPC || specification.ShareProcessNamespace {
 		return false
 	}
-	app, installer, prepare := pod.Spec.Containers[0], pod.Spec.InitContainers[0], pod.Spec.InitContainers[1]
+	app, installer := specification.Containers[0], specification.InitContainers[0]
 	uid := sealedApp.SecurityContext.RunAsUser
 	_, carrierErr := spec.ParseImage(sealedInstaller.Image)
-	if carrierErr != nil || uid <= 0 || uid > math.MaxUint32 || app.SecurityContext.RunAsUser != uid || prepare.SecurityContext.RunAsUser != uid ||
+	if carrierErr != nil || uid <= 0 || uid > math.MaxUint32 || sealedInstaller.SecurityContext.RunAsUser != uid ||
+		!app.SecurityContext.matchesPrepareSecurity(sealedApp.SecurityContext) ||
+		!installer.SecurityContext.matchesPrepareSecurity(sealedInstaller.SecurityContext) ||
 		app.Name != managedContainerName || app.Image != sealedApp.Image ||
 		!slices.Equal(app.Command, sealedApp.Command) || !slices.Equal(app.Args, sealedApp.Args) ||
-		sealedInstaller.Name != "iori-launch-init" || installer.Name != sealedInstaller.Name ||
+		sealedInstaller.Name != jobLauncherInstaller || installer.Name != sealedInstaller.Name ||
 		installer.Image != sealedInstaller.Image || !slices.Equal(sealedInstaller.Command, []string{"/iori-launch"}) ||
 		!slices.Equal(sealedInstaller.Args, []string{"--install"}) ||
-		!slices.Equal(installer.Command, sealedInstaller.Command) || !slices.Equal(installer.Args, sealedInstaller.Args) ||
-		prepare.Name != workloaddelivery.ContainerName || prepare.Image != sealedInstaller.Image ||
-		!slices.Equal(prepare.Command, []string{"/iori-launch"}) ||
-		!slices.Equal(prepare.Args, []string{"--prepare-values", workloaddelivery.ConfigFile, materialDigest, workloaddelivery.DurableJobPrepareArg}) ||
-		!app.hasPrepareMount(true) || !prepare.hasPrepareMount(false) ||
-		slices.ContainsFunc(installer.VolumeMounts, func(m policyMount) bool { return m.Name == workloaddelivery.OutputVolume }) {
+		!slices.Equal(installer.Command, sealedInstaller.Command) ||
+		!slices.Equal(installer.Args, workloaddelivery.InstallPrepareArgs(materialDigest, true)) {
 		return false
 	}
-	var found bool
-	for _, v := range pod.Spec.Volumes {
-		if v.Name != workloaddelivery.OutputVolume {
-			continue
-		}
-		if found || v.EmptyDir == nil || v.EmptyDir.Medium != "Memory" {
-			return false
-		}
-		found = true
-	}
-	return found
+	launcherRead := policyMount{Name: jobLauncherVolume, Path: jobLauncherMount, ReadOnly: true}
+	launcherWrite := policyMount{Name: jobLauncherVolume, Path: jobLauncherInstall}
+	input := policyMount{Name: workloaddelivery.InputVolume, Path: workloaddelivery.InputMount, ReadOnly: true}
+	outputRead := policyMount{Name: workloaddelivery.OutputVolume, Path: workloaddelivery.OutputMount, ReadOnly: true}
+	outputWrite := policyMount{Name: workloaddelivery.OutputVolume, Path: workloaddelivery.OutputMount}
+	return sealedApp.hasExactMounts(launcherRead) && sealedInstaller.hasExactMounts(launcherWrite) &&
+		app.hasExactMounts(launcherRead, outputRead) && installer.hasExactMounts(launcherWrite, input, outputWrite) &&
+		matchesPrepareVolumes(specification.Volumes)
 }
 
-func (c policyContainer) hasPrepareMount(readOnly bool) bool {
-	var found bool
-	for _, m := range c.VolumeMounts {
-		if m.Name != workloaddelivery.OutputVolume && m.Path != workloaddelivery.OutputMount {
-			continue
-		}
-		if found || m != (policyMount{Name: workloaddelivery.OutputVolume, Path: workloaddelivery.OutputMount, ReadOnly: readOnly}) {
+func (c policyContainer) hasExactMounts(expected ...policyMount) bool {
+	if len(c.VolumeMounts) != len(expected) || len(c.VolumeDevices) != 0 {
+		return false
+	}
+	for _, mount := range expected {
+		if !slices.ContainsFunc(c.VolumeMounts, func(actual policyMount) bool {
+			return actual.Name == mount.Name && actual.Path == mount.Path && actual.ReadOnly == mount.ReadOnly &&
+				actual.SubPath == "" && actual.SubPathExpr == "" && (actual.Propagation == "" || actual.Propagation == "None") &&
+				(actual.Recursive == "" || actual.Recursive == "Disabled")
+		}) {
 			return false
 		}
-		found = true
 	}
-	return found
+	return true
+}
+
+func matchesPrepareVolumes(volumes []policyVolume) bool {
+	if len(volumes) != 3 {
+		return false
+	}
+	launcher := prepareVolume(volumes, jobLauncherVolume, "emptyDir")
+	input := prepareVolume(volumes, workloaddelivery.InputVolume, "projected")
+	output := prepareVolume(volumes, workloaddelivery.OutputVolume, "emptyDir")
+	return launcher != nil && len(launcher) == 0 && input != nil && len(output) == 2 &&
+		string(output["medium"]) == `"Memory"` && string(output["sizeLimit"]) == `"64Mi"`
+}
+
+func prepareVolume(volumes []policyVolume, name, source string) map[string]json.RawMessage {
+	for _, volume := range volumes {
+		var observedName string
+		if len(volume) != 2 || json.Unmarshal(volume["name"], &observedName) != nil || observedName != name {
+			continue
+		}
+		var fields map[string]json.RawMessage
+		if json.Unmarshal(volume[source], &fields) == nil {
+			return fields
+		}
+	}
+	return nil
+}
+
+func (s policyContainerSecurity) matchesPrepareSecurity(sealed policyContainerSecurity) bool {
+	return s.RunAsUser == sealed.RunAsUser && s.RunAsGroup > 0 && s.RunAsGroup == sealed.RunAsGroup &&
+		s.RunAsNonRoot && s.ReadOnlyRootFilesystem && !s.Privileged &&
+		s.AllowPrivilegeEscalation != nil && !*s.AllowPrivilegeEscalation &&
+		(s.ProcMount == "" || s.ProcMount == "Default") &&
+		len(s.Capabilities.Add) == 0 && slices.Contains(s.Capabilities.Drop, "ALL")
 }

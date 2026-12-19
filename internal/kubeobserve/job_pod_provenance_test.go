@@ -380,7 +380,7 @@ func admittedJobPodFixture(t *testing.T) (JobPodProvenanceQuery, []provenanceRes
 	responses[2].body = strings.NewReplacer(`"apps/v1"`, `"batch/v1"`, `"ReplicaSet"`, `"Job"`,
 		`"owner-a"`, fmt.Sprintf(`%q`, query.JobName), `"owner-uid"`, fmt.Sprintf(`%q`, jobProvenanceUID),
 		`"metadata":{`, `"metadata":{`+jobTrackingMetadata,
-		`"status":{}`, `"status":{"phase":"Pending","initContainerStatuses":[{"name":"iori-delivery","ready":false,"restartCount":0,"state":{"running":{}}}]}`).Replace(responses[2].body)
+		`"status":{}`, `"status":{"phase":"Pending","initContainerStatuses":[{"name":"iori-launch-init","ready":false,"restartCount":0,"state":{"running":{}}}]}`).Replace(responses[2].body)
 	digest, err := admittedJobCreateDigest(responses[2].body)
 	if err != nil {
 		t.Fatal(err)

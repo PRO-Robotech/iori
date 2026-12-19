@@ -58,6 +58,29 @@ func TestDirectAdmissionInjectsOnlyApprovedInputs(t *testing.T) {
 	}
 }
 
+func TestDirectAdmissionNormalizesInstallerInvocation(t *testing.T) {
+	approval := testDirectApproval()
+	h := newDirectHandler(t, "", approval)
+	for _, tc := range []struct {
+		name          string
+		command, args []string
+	}{
+		{name: "image entrypoint"},
+		{name: "complete command", command: []string{"/iori-launch", "--install"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := directPodFixture(approval)
+			base.Spec.InitContainers[0].Command = tc.command
+			base.Spec.InitContainers[0].Args = tc.args
+			final := injectDirectPod(t, h, base)
+			checkDirectProjection(t, final, approval)
+			if out := call(t, h, "/validate", namedDirectRequest(final)); !out.Allowed {
+				t.Fatalf("normalized installer was rejected: %+v", out)
+			}
+		})
+	}
+}
+
 func TestFederatedAdmissionBindsPrivateTokenProjections(t *testing.T) {
 	approval := testDirectApproval()
 	approval.FederationTokenAudience, approval.VaultAudience = "https://kaname.test/federation", "https://vault.test"
@@ -124,7 +147,7 @@ func TestFederatedAdmissionBindsPrivateTokenProjections(t *testing.T) {
 			replaceDirectProjection("metadata.name", "metadata.namespace")(p)
 		}},
 		{"application reads federation token", func(_ *testing.T, p *pod) {
-			p.Spec.Containers[0].Mounts[1] = p.Spec.InitContainers[1].Mounts[0]
+			p.Spec.Containers[0].Mounts[1] = p.Spec.InitContainers[0].Mounts[1]
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -168,6 +191,7 @@ func TestDirectAdmissionWithNoValueArguments(t *testing.T) {
 		t.Fatalf("direct deployment with no bindings was rejected: %+v", mutation)
 	}
 	prepared := applyDirectPatch(t, base, mutation.Patch)
+	checkDirectProjection(t, prepared, approval)
 	approved := namedDirectRequest(prepared)
 	if !call(t, h, "/validate", approved).Allowed {
 		t.Fatal("final direct Pod was rejected")
@@ -183,24 +207,24 @@ func TestDirectAdmissionWithNoValueArguments(t *testing.T) {
 
 func checkDirectProjection(t *testing.T, p pod, approval DirectApproval) {
 	t.Helper()
-	if len(p.Spec.InitContainers) != 2 || len(p.Spec.Containers) != 1 || len(p.Spec.Volumes) != 3 {
+	if len(p.Spec.InitContainers) != 1 || len(p.Spec.Containers) != 1 || len(p.Spec.Volumes) != 3 {
 		t.Fatalf("unexpected direct Pod topology: %+v", p.Spec)
 	}
-	installer, delivery := p.Spec.InitContainers[0], p.Spec.InitContainers[1]
+	installer := p.Spec.InitContainers[0]
 	app := p.Spec.Containers[0]
-	if delivery.Name != "iori-delivery" || delivery.Image != testCarrier ||
-		!slices.Equal(delivery.Command, []string{"/iori-launch"}) ||
-		!slices.Equal(delivery.Args, []string{"--prepare-values", "/run/iori/delivery/delivery.json", approval.MaterialDigest}) ||
-		delivery.SecurityContext.User != app.SecurityContext.User ||
-		delivery.SecurityContext.Group != app.SecurityContext.Group {
-		t.Fatal("injected delivery process differs from the approved invocation and identity")
+	if installer.Name != "iori-launch-init" || installer.Image != testCarrier ||
+		!slices.Equal(installer.Command, []string{"/iori-launch"}) ||
+		!slices.Equal(installer.Args, []string{"--install", "--prepare-values", "/run/iori/delivery/delivery.json", approval.MaterialDigest}) ||
+		installer.SecurityContext.User != app.SecurityContext.User ||
+		installer.SecurityContext.Group != app.SecurityContext.Group {
+		t.Fatal("injected installer differs from the approved invocation and identity")
 	}
 	for _, target := range []struct {
 		container  container
 		wantMounts []volumeMount
 	}{
-		{installer, []volumeMount{{Name: "launcher-bin", Path: "/out"}}},
-		{delivery, []volumeMount{
+		{installer, []volumeMount{
+			{Name: "launcher-bin", Path: "/out"},
 			{Name: "iori-delivery-input", Path: "/run/iori/delivery", ReadOnly: boolValue(true)},
 			{Name: "vault-secrets", Path: "/vault/secrets", ReadOnly: boolValue(false)},
 		}},
@@ -272,6 +296,11 @@ func TestDirectAdmissionRejectsChangesToInstalledProfile(t *testing.T) {
 		{"different app image", func(p *pod) { p.Spec.Containers[0].Image = testAgent }},
 		{"different app argv", func(p *pod) { p.Spec.Containers[0].Args[1] = "DATABASE_URL=7:/vault/secrets/db.json" }},
 		{"different app uid", func(p *pod) { p.Spec.Containers[0].SecurityContext.User++ }},
+		{"extra init container", func(p *pod) {
+			extra := p.Spec.InitContainers[0]
+			extra.Name = "extra"
+			p.Spec.InitContainers = append(p.Spec.InitContainers, extra)
+		}},
 		{"extra installer mount", func(p *pod) {
 			p.Spec.InitContainers[0].Mounts = append(p.Spec.InitContainers[0].Mounts, volumeMount{Name: launcherVolume, Path: secretsPath})
 		}},
@@ -295,21 +324,23 @@ func TestDirectAdmissionRejectsChangedInjection(t *testing.T) {
 		edit func(*pod)
 	}{
 		{"app reads issuer files", func(p *pod) {
-			p.Spec.Containers[0].Mounts[1] = p.Spec.InitContainers[1].Mounts[0]
+			p.Spec.Containers[0].Mounts[1] = p.Spec.InitContainers[0].Mounts[1]
 		}},
 		{"app can rewrite output", func(p *pod) { p.Spec.Containers[0].Mounts[1].ReadOnly = boolValue(false) }},
-		{"installer reads issuer files", func(p *pod) {
-			p.Spec.InitContainers[0].Mounts = append(p.Spec.InitContainers[0].Mounts, p.Spec.InitContainers[1].Mounts[0])
+		{"installer launcher mount is read-only", func(p *pod) {
+			p.Spec.InitContainers[0].Mounts[0].ReadOnly = boolValue(true)
 		}},
-		{"installer sees output", func(p *pod) {
-			p.Spec.InitContainers[0].Mounts = append(p.Spec.InitContainers[0].Mounts, p.Spec.InitContainers[1].Mounts[1])
+		{"installer writes issuer files", func(p *pod) { p.Spec.InitContainers[0].Mounts[1].ReadOnly = boolValue(false) }},
+		{"installer output is read-only", func(p *pod) { p.Spec.InitContainers[0].Mounts[2].ReadOnly = boolValue(true) }},
+		{"installer output is a subpath", func(p *pod) { p.Spec.InitContainers[0].Mounts[2].SubPath = "prepared" }},
+		{"installer command relies on image entrypoint", func(p *pod) { p.Spec.InitContainers[0].Command = nil }},
+		{"installer skips Prepare", func(p *pod) { p.Spec.InitContainers[0].Args = []string{"--install"} }},
+		{"installer config path", func(p *pod) {
+			p.Spec.InitContainers[0].Args[2] = "/run/other.json"
 		}},
-		{"delivery writes issuer files", func(p *pod) { p.Spec.InitContainers[1].Mounts[0].ReadOnly = boolValue(false) }},
-		{"delivery output is a subpath", func(p *pod) { p.Spec.InitContainers[1].Mounts[1].SubPath = "prepared" }},
-		{"delivery config path", func(p *pod) { p.Spec.InitContainers[1].Args[1] = "/run/other.json" }},
-		{"delivery digest", func(p *pod) { p.Spec.InitContainers[1].Args[2] = approval.LaunchPlanDigest }},
-		{"delivery account", func(p *pod) { p.Spec.InitContainers[1].SecurityContext.Group++ }},
-		{"delivery sidecar", func(p *pod) { p.Spec.InitContainers[1].RestartPolicy = "Always" }},
+		{"installer digest", func(p *pod) { p.Spec.InitContainers[0].Args[3] = approval.LaunchPlanDigest }},
+		{"installer account", func(p *pod) { p.Spec.InitContainers[0].SecurityContext.Group++ }},
+		{"installer sidecar", func(p *pod) { p.Spec.InitContainers[0].RestartPolicy = "Always" }},
 		{"unbounded output", func(p *pod) { p.Spec.Volumes[2]["emptyDir"] = json.RawMessage(`{"medium":"Memory"}`) }},
 		{"non-memory output", func(p *pod) { p.Spec.Volumes[2]["emptyDir"] = json.RawMessage(`{"medium":"","sizeLimit":"64Mi"}`) }},
 		{"wrong token audience", replaceDirectProjection(approval.SubjectTokenAudience, "urn:other")},
@@ -515,13 +546,17 @@ func injectDirectPod(t *testing.T, h http.Handler, p pod) pod {
 	return applyDirectPatch(t, p, out.Patch)
 }
 
-func applyDirectPatch(t *testing.T, p pod, raw []byte) pod {
+func applyDirectPatch(t *testing.T, base pod, raw []byte) pod {
 	t.Helper()
+	p, ok := decodePod(testRequest(base).Object, base.Metadata.Namespace)
+	if !ok {
+		t.Fatal("could not copy the base Pod for mutation")
+	}
 	var patch []struct {
 		Op, Path string
 		Value    json.RawMessage
 	}
-	if err := json.Unmarshal(raw, &patch); err != nil || len(patch) != 4 {
+	if err := json.Unmarshal(raw, &patch); err != nil || len(patch) != 7 {
 		t.Fatalf("unexpected direct Pod patch: %s (%v)", raw, err)
 	}
 	for _, op := range patch {
@@ -530,10 +565,14 @@ func applyDirectPatch(t *testing.T, p pod, raw []byte) pod {
 		}
 		var err error
 		switch op.Path {
-		case "/spec/initContainers/-":
-			var delivery container
-			err = json.Unmarshal(op.Value, &delivery)
-			p.Spec.InitContainers = append(p.Spec.InitContainers, delivery)
+		case "/spec/initContainers/0/command":
+			err = json.Unmarshal(op.Value, &p.Spec.InitContainers[0].Command)
+		case "/spec/initContainers/0/args":
+			err = json.Unmarshal(op.Value, &p.Spec.InitContainers[0].Args)
+		case "/spec/initContainers/0/volumeMounts/-":
+			var m volumeMount
+			err = json.Unmarshal(op.Value, &m)
+			p.Spec.InitContainers[0].Mounts = append(p.Spec.InitContainers[0].Mounts, m)
 		case "/spec/volumes/-":
 			var v volume
 			err = json.Unmarshal(op.Value, &v)

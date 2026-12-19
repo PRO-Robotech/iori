@@ -10,11 +10,31 @@ import (
 	"errors"
 	"io"
 	"os"
+	"slices"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
 )
 
 const installName = "iori-launch"
+
+func runInstaller(args []string, install func() error, prepare func(string, bool) error) error {
+	if len(args) == 1 && args[0] == "--install" {
+		return install()
+	}
+	durableJob := len(args) == 5
+	if len(args) < 4 || !workloaddelivery.ValidMaterialDigest(args[3]) ||
+		!slices.Equal(args, workloaddelivery.InstallPrepareArgs(args[3], durableJob)) {
+		return errDeliveryConfig
+	}
+	// A failed attempt can leave an installed binary. Verify it again on retry
+	// and always repeat authorization before accepting any prepared values.
+	if err := install(); err != nil {
+		return err
+	}
+	return prepare(args[3], durableJob)
+}
 
 func installSelf() error {
 	binary, err := os.Open("/proc/self/exe")

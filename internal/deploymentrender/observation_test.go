@@ -216,18 +216,23 @@ func mutateApprovedDelivery(t *testing.T, pod map[string]any, launch *ApprovedLa
 		Op, Path string
 		Value    any
 	}
-	if err := json.Unmarshal(review.Response.Patch, &patches); err != nil || len(patches) != 4 {
+	if err := json.Unmarshal(review.Response.Patch, &patches); err != nil || len(patches) != 7 {
 		t.Fatalf("invalid direct mutation patch: %s", review.Response.Patch)
 	}
 	spec := pod["spec"].(map[string]any)
 	app := spec["containers"].([]any)[0].(map[string]any)
+	installer := spec["initContainers"].([]any)[0].(map[string]any)
 	for _, patch := range patches {
 		if patch.Op != "add" {
 			t.Fatalf("unexpected direct mutation operation: %s", patch.Op)
 		}
 		switch patch.Path {
-		case "/spec/initContainers/-":
-			spec["initContainers"] = append(spec["initContainers"].([]any), patch.Value)
+		case "/spec/initContainers/0/command":
+			installer["command"] = patch.Value
+		case "/spec/initContainers/0/args":
+			installer["args"] = patch.Value
+		case "/spec/initContainers/0/volumeMounts/-":
+			installer["volumeMounts"] = append(installer["volumeMounts"].([]any), patch.Value)
 		case "/spec/volumes/-":
 			spec["volumes"] = append(spec["volumes"].([]any), patch.Value)
 		case "/spec/containers/0/volumeMounts/-":

@@ -33,15 +33,11 @@ var (
 	errDelivery       = errors.New("protected workload value delivery failed")
 )
 
-func prepareValueFiles(args []string) error {
-	durableJob := len(args) == 3 && args[2] == workloaddelivery.DurableJobPrepareArg
-	if (len(args) != 2 && !durableJob) || args[0] != workloaddelivery.ConfigFile || !workloaddelivery.ValidMaterialDigest(args[1]) {
-		return errDeliveryConfig
-	}
+func prepareValueFiles(digest string, durableJob bool) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, unix.SIGTERM)
 	defer stop()
 
-	raw, err := readDeliveryInput(args[0], workloaddelivery.MaxFileConfigBytes)
+	raw, err := readDeliveryInput(workloaddelivery.ConfigFile, workloaddelivery.MaxFileConfigBytes)
 	if err != nil {
 		return errDeliveryConfig
 	}
@@ -51,12 +47,12 @@ func prepareValueFiles(args []string) error {
 		return errDeliveryConfig
 	}
 	if config.Protected != nil {
-		return prepareProtectedValueFiles(ctx, config, raw, args[1], durableJob)
+		return prepareProtectedValueFiles(ctx, config, raw, digest, durableJob)
 	}
 	if durableJob {
 		return errDeliveryConfig
 	}
-	trust, err := readDeliveryTrust(config, raw, args[1])
+	trust, err := readDeliveryTrust(config, raw, digest)
 	if err != nil {
 		return err
 	}

@@ -10,7 +10,6 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
-	"slices"
 	"testing"
 
 	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
@@ -35,10 +34,7 @@ func TestResolveDirectDeploymentApproval(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	prepared := p
-	prepared.Spec.Containers = slices.Clone(p.Spec.Containers)
-	prepared.Metadata.Owners = slices.Clone(p.Metadata.Owners)
-	final := applyDirectPatch(t, prepared, raw)
+	final := applyDirectPatch(t, p, raw)
 	requestFor := func(p pod) request {
 		req := testRequest(p)
 		req.Namespace, req.Name = p.Metadata.Namespace, p.Metadata.Name

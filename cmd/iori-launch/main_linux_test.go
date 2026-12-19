@@ -175,7 +175,8 @@ func TestParseArgsRequiresCanonicalPhysicalVersionForEachBinding(t *testing.T) {
 func TestLaunchCLIFailsClosedForMalformedArgv(t *testing.T) {
 	directory := t.TempDir()
 	const marker = "sensitive-diagnostic-marker"
-	for _, argv := range [][]string{nil, {marker}, {"--"}, {"--", "", marker}, {"--value-file=" + marker, "--", marker}} {
+	for _, argv := range [][]string{nil, {marker}, {"--"}, {"--", "", marker}, {"--value-file=" + marker, "--", marker},
+		{"--prepare-values", "/run/iori/delivery/delivery.json", marker}} {
 		cmd := launcherCommand(t, directory, append([]string{"--fixture-cli"}, argv...)...)
 		requireLaunchFailure(t, cmd, "invalid launch arguments", marker)
 	}
