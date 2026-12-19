@@ -11,7 +11,10 @@ import (
 
 const logsWindowUsage = " [--since 5m | --start UNIX --end UNIX] [--limit N]"
 
-const logsUsage = `  iori logs env/ID [--source app|ingress|build|db] [--database NAME]` + logsWindowUsage + ` [-o text|json]
+const logsEnvironmentUsage = " [--source app|ingress|build|db] [--database NAME]" + logsWindowUsage + " [-o text|json]"
+
+const logsUsage = `  iori logs env ID` + logsEnvironmentUsage + `
+  iori logs env/ID` + logsEnvironmentUsage + `
   iori logs app --env ID` + logsWindowUsage + `
   iori logs ingress --env ID` + logsWindowUsage + `
   iori logs build --env ID` + logsWindowUsage + `
@@ -36,11 +39,11 @@ func showLogsHelp(args []string, inside bool, stdout, stderr io.Writer) int {
 	fmt.Fprintln(stdout, "Usage:")
 	for line := range strings.SplitSeq(logsUsage, "\n") {
 		form := strings.TrimPrefix(line, "  iori logs ")
-		if topic == "" || strings.HasPrefix(form, "env/") || strings.HasPrefix(form, topic+" ") {
+		if topic == "" || strings.HasPrefix(form, "env ") || strings.HasPrefix(form, "env/") || strings.HasPrefix(form, topic+" ") {
 			fmt.Fprintln(stdout, "  "+prefix+"logs "+form)
 		}
 	}
-	fmt.Fprintln(stdout, "\nThe env/ID form defaults to app logs and text output. Use -o json or --output json for the API page.")
+	fmt.Fprintln(stdout, "\nThe env ID and env/ID forms default to app logs and text output. Use -o json or --output json for the API page.")
 	fmt.Fprintln(stdout, "The source --env ID form always prints JSON. Database logs require --database NAME.")
 	fmt.Fprintln(stdout, "Use --since up to 15m (default 5m), or supply both Unix-second bounds. The end is exclusive.")
 	fmt.Fprintln(stdout, "Use --limit from 1 to 100 (default 100).")
@@ -58,9 +61,9 @@ func showLogsHelp(args []string, inside bool, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "  %slogs env/ID --source %s%s --since 2m\n", prefix, topic, database)
 		fmt.Fprintf(stdout, "  %slogs %s --env ID%s -o json\n", prefix, topic, database)
 	} else {
-		fmt.Fprintf(stdout, "  %slogs env/ID --since 2m\n", prefix)
+		fmt.Fprintf(stdout, "  %slogs env ID --since 2m\n", prefix)
 		fmt.Fprintf(stdout, "  %slogs env/ID --source ingress --limit 20\n", prefix)
-		fmt.Fprintf(stdout, "  %slogs env/ID --source db --database orders -o json\n", prefix)
+		fmt.Fprintf(stdout, "  %slogs env ID --source db --database orders -o json\n", prefix)
 		if !shortForm {
 			fmt.Fprintf(stdout, "  %slogs build --env ID -o json\n", prefix)
 		}

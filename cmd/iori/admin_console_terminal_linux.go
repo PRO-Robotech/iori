@@ -162,7 +162,7 @@ func (t *adminConsoleTerminal) ReadLine(mode string) ([]byte, error) {
 			}
 			switch string(sequence) {
 			case "\x1b[200~":
-				t.pasting = true
+				t.pasting, visible = true, false
 			case "\x1b[201~":
 				// The preceding pasted line can end in a newline. If only the
 				// end marker reached this prompt, resume echo for fresh typing.

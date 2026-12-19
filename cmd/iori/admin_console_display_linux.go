@@ -4,6 +4,8 @@
 package main
 
 import (
+	"math"
+	"strconv"
 	"strings"
 
 	"github.com/PRO-Robotech/corelib/ids"
@@ -76,7 +78,7 @@ func adminConsoleVisiblePrefix(line []byte) int {
 				}
 				resource = "-"
 			}
-		case verb == "top" && resource == "env":
+		case (verb == "logs" || verb == "top") && resource == "env":
 			if !adminConsoleValue(word, "ien-", partial) {
 				return offset
 			}
@@ -141,6 +143,17 @@ func adminConsoleEchoFlag(verb, subcommand, flag string, partial bool) (string, 
 	if (verb == "logs" || verb == "top") && adminConsoleWord(flag, "--since --step", partial) {
 		return "duration", true
 	}
+	if verb == "env" && subcommand == "assign" {
+		switch {
+		case adminConsoleWord(flag, "--controller", partial):
+			return "controller-id", true
+		case adminConsoleWord(flag, "--expected-generation", partial):
+			return "assignment-generation", true
+		}
+	}
+	if (verb == "app" || verb == "env") && subcommand == "create" && adminConsoleWord(flag, "--reserve-only", partial) {
+		return "", true
+	}
 	if verb == "grant" {
 		switch {
 		case subcommand == "create" && adminConsoleWord(flag, "--user", partial):
@@ -152,6 +165,9 @@ func adminConsoleEchoFlag(verb, subcommand, flag string, partial bool) (string, 
 		}
 	}
 	if verb == "project" && subcommand == "grant" {
+		if adminConsoleWord(flag, "--resume", partial) {
+			return "project-grant-step", true
+		}
 		switch name {
 		case "confirm":
 			return "prj", true
@@ -225,6 +241,13 @@ func adminConsoleValue(word, kind string, partial bool) bool {
 		return validTeamGrantRole(word)
 	case "grant-binding":
 		return ids.IsValid(word, "acb")
+	case "controller-id":
+		return ids.IsValid(word, "sva")
+	case "assignment-generation":
+		generation, err := strconv.ParseInt(word, 10, 64)
+		return err == nil && generation >= 0 && generation < math.MaxInt64 && strconv.FormatInt(generation, 10) == word
+	case "project-grant-step":
+		return validAdminProjectGrantStep(word)
 	case "log-source":
 		return adminConsoleWord(word, "app ingress build db", partial)
 	case "duration":

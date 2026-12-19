@@ -96,19 +96,23 @@ func TestAdminTunnelAttachHidesOnLocalTerminalAndRestoresEcho(t *testing.T) {
 
 func TestAdminAttachConsoleTerminalEditsCommandsAndProtectsTypeahead(t *testing.T) {
 	const (
-		accountID = "acc00000000000000001"
-		userID    = "usr00000000000000001"
-		bindingID = "acb00000000000000001"
-		badUser   = "usrzzzzzzzzzzzzzzzzl"
-		badGrant  = "acbzzzzzzzzzzzzzzzzl"
-		badRole   = "iam.project.viewer"
-		projectID = "prj0123456789abcdefg"
-		envID     = "ien-0123456789abcdefg"
-		operation = "ior0123456789abcdefg"
-		address   = "synthetic-private@example.test"
-		cursor    = "private-page-cursor"
-		password  = "synthetic-file-value"
-		queuedID  = "prj00000000000000001"
+		accountID    = "acc00000000000000001"
+		userID       = "usr00000000000000001"
+		bindingID    = "acb00000000000000001"
+		badUser      = "usrzzzzzzzzzzzzzzzzl"
+		badGrant     = "acbzzzzzzzzzzzzzzzzl"
+		badRole      = "iam.project.viewer"
+		projectID    = "prj0123456789abcdefg"
+		appID        = "iap-0123456789abcdefg"
+		envID        = "ien-0123456789abcdefg"
+		controllerID = "sva00000000000000001"
+		operation    = "ior0123456789abcdefg"
+		address      = "synthetic-private@example.test"
+		cursor       = "private-page-cursor"
+		password     = "synthetic-file-value"
+		intent       = "private-assignment.json"
+		queuedID     = "prj00000000000000001"
+		pastedEnv    = "ien-00000000000000001"
 	)
 	root, port := startAdminTunnelFixture(t, 12*time.Second)
 	master, terminal := openAdminRegistrationTestPTY(t)
@@ -145,6 +149,10 @@ func TestAdminAttachConsoleTerminalEditsCommandsAndProtectsTypeahead(t *testing.
 	output.Reset()
 	readAdminRegistrationTestPTY(t, master, &output, "\niori> ")
 	_, _ = transcript.Write(output.Bytes())
+	writeTerminal("\x1b[200~logs env " + pastedEnv + " --help\x1b[201~\r")
+	output.Reset()
+	readAdminRegistrationTestPTY(t, master, &output, "\niori> ")
+	_, _ = transcript.Write(output.Bytes())
 	writeTerminal("member invite --email=" + address)
 	readAdminRegistrationTestPTY(t, master, &transcript, "member invite --email=*")
 	writeTerminal("\r")
@@ -164,18 +172,27 @@ func TestAdminAttachConsoleTerminalEditsCommandsAndProtectsTypeahead(t *testing.
 	// each line so it never reaches the worker.
 	grantCreate := "grant create --account " + accountID + " --project " + projectID
 	grantRevoke := "grant revoke " + bindingID + " --project " + projectID
+	projectGrant := "project grant --project " + projectID + " --confirm " + projectID
+	assign := "env assign --env " + envID
 	for _, input := range []struct{ line, display string }{
 		{"logs env/" + envID, "logs env/" + envID},
 		{"logs env/" + envID + " --source ingress --limit 20", "logs env/" + envID + " --source ingress --limit 20"},
+		{"logs env " + envID + " --source build --limit 20", "logs env " + envID + " --source build --limit 20"},
 		{"top env/" + envID + " --since 15m --step 1m", "top env/" + envID + " --since 15m --step 1m"},
 		{"top env " + envID + " -o wide", "top env " + envID + " -o wide"},
 		{"auth login --registration --acr 2 --no-browser --callback-port 48123", "auth login --registration --acr 2 --no-browser --callback-port 48123"},
 		{"image import --source=" + password, "image import *"},
 		{"iori logs build --env " + envID, "iori logs build --env " + envID},
-		{
-			"project grant --project " + projectID + " --confirm " + projectID + " --reservation=" + operation,
-			"project grant --project " + projectID + " --confirm " + projectID + " --reservation=" + operation,
-		},
+		{projectGrant + " --reservation=" + operation, projectGrant + " --reservation=" + operation},
+		{projectGrant + " --resume iam.project.view/" + controllerID, projectGrant + " --resume iam.project.view/" + controllerID},
+		{projectGrant + " --resume=iori.controller/" + userID, projectGrant + " --resume=*"},
+		{assign + " --controller " + controllerID + " --expected-generation 0", assign + " --controller " + controllerID + " --expected-generation 0"},
+		{assign + " --controller=" + address, assign + " --controller=*"},
+		{assign + " --controller=" + controllerID + " --expected-generation=0 --intent-file=" + intent,
+			assign + " --controller=" + controllerID + " --expected-generation=0 *"},
+		{"app create --project " + projectID + " --reserve-only", "app create --project " + projectID + " --reserve-only"},
+		{"env create --app " + appID + " --reserve-only", "env create --app " + appID + " --reserve-only"},
+		{"env create --app " + appID + " --reserve-only=" + password, "env create --app " + appID + " --reserve-only=*"},
 		{grantCreate + " --user " + userID + " --role iam.project.view", grantCreate + " --user " + userID + " --role iam.project.view"},
 		{"grant create --role=iam.project.view --user=" + userID, "grant create --role=iam.project.view --user=" + userID},
 		{grantRevoke + " --confirm " + bindingID, grantRevoke + " --confirm " + bindingID},
@@ -210,7 +227,8 @@ func TestAdminAttachConsoleTerminalEditsCommandsAndProtectsTypeahead(t *testing.
 	}
 	readAdminRegistrationTestPTY(t, master, &output, "\x1b[?2004l")
 	_, _ = transcript.Write(output.Bytes())
-	for _, private := range []string{password, address, cursor, queuedID, badUser[:len(badUser)-1], badGrant[:len(badGrant)-1], badRole, "iori.operator"} {
+	for _, private := range []string{password, address, cursor, queuedID, pastedEnv, intent, "iori.controller/" + userID,
+		badUser[:len(badUser)-1], badGrant[:len(badGrant)-1], badRole, "iori.operator"} {
 		if bytes.Contains(transcript.Bytes(), []byte(private)) || bytes.Contains(stdout.Bytes(), []byte(private)) {
 			t.Fatal("the console exposed protected input")
 		}
@@ -223,6 +241,41 @@ func TestAdminAttachConsoleTerminalEditsCommandsAndProtectsTypeahead(t *testing.
 		t.Fatal("the console did not restore the original terminal settings")
 	}
 	waitAdminTunnelWorkspaceClean(t, root)
+}
+
+func TestAdminConsoleVisibleRegistrationValues(t *testing.T) {
+	const user = "usr00000000000000001"
+	const controller = "sva00000000000000001"
+	for _, tc := range []struct {
+		line string
+		want string
+	}{
+		{"project grant --resume iam.project.view/" + controller, "project grant --resume iam.project.view/" + controller},
+		{"project grant --resume=iori.controller/" + controller, "project grant --resume=iori.controller/" + controller},
+		{"project grant --resume iori.operator/" + user, "project grant --resume iori.operator/" + user},
+		{"project grant --resume=iori.image_user/" + user, "project grant --resume=iori.image_user/" + user},
+		{"project grant --resume iori.image_publisher/" + user, "project grant --resume iori.image_publisher/" + user},
+		{"project grant --resume=iori.operator/" + controller, "project grant --resume="},
+		{"project grant --resume iam.project.view/" + user, "project grant --resume "},
+		{"project grant --resume=iori.impostor/" + user, "project grant --resume="},
+		{"project grant --resume=iam.project.view/" + controller[:len(controller)-1], "project grant --resume="},
+		{"project grant --resume=iori.controller/" + controller + "/private", "project grant --resume="},
+		{"env assign --controller sva-controller-a", "env assign --controller "},
+		{"env assign --controller=" + controller[:len(controller)-1], "env assign --controller="},
+		{"env assign --controller=" + user, "env assign --controller="},
+		{"app create --controller=" + controller, "app create "},
+		{"env assign --expected-generation 12", "env assign --expected-generation 12"},
+		{"env assign --expected-generation 9223372036854775807", "env assign --expected-generation "},
+		{"env assign --expected-generation=-1", "env assign --expected-generation="},
+		{"env assign --expected-generation=00", "env assign --expected-generation="},
+		{"env assign --expected-generation=private", "env assign --expected-generation="},
+		{"env assign --reserve-only", "env assign "},
+	} {
+		visible := adminConsoleVisiblePrefix([]byte(tc.line))
+		if got := tc.line[:visible]; got != tc.want {
+			t.Errorf("visible prefix for %q = %q, want %q", tc.line, got, tc.want)
+		}
+	}
 }
 
 func waitForAdminTerminalFile(t *testing.T, root, name string) string {

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
+	"github.com/PRO-Robotech/iori/internal/jwsv1"
 )
 
 type logOptions struct {
@@ -34,7 +35,16 @@ func parseLogsCommand(args []string, profile string) (command, error) {
 	flags.SetOutput(io.Discard)
 	flags.StringVar(&cmd.profile, "profile", profile, "Iori profile")
 	selection := args[0]
+	flagArgs := args[1:]
 	envID, shortForm := strings.CutPrefix(selection, "env/")
+	invalidArgs := errors.New("invalid arguments for Iori logs. Use iori logs --help")
+	if selection == "env" {
+		if len(flagArgs) == 0 || strings.HasPrefix(flagArgs[0], "-") {
+			return cmd, invalidArgs
+		}
+		envID, shortForm = flagArgs[0], true
+		flagArgs = flagArgs[1:]
+	}
 	defaultOutput := "json"
 	switch {
 	case shortForm:
@@ -45,7 +55,7 @@ func parseLogsCommand(args []string, profile string) (command, error) {
 		cmd.logs.source = selection
 		flags.StringVar(&cmd.envID, "env", "", "environment ID")
 	default:
-		return cmd, errors.New("use iori logs env/ID or iori logs app|ingress|build|db --env ID")
+		return cmd, errors.New("use iori logs env ID, iori logs env/ID or iori logs app|ingress|build|db --env ID")
 	}
 	flags.StringVar(&cmd.output, "output", defaultOutput, "output format")
 	flags.StringVar(&cmd.output, "o", defaultOutput, "output format")
@@ -57,10 +67,13 @@ func parseLogsCommand(args []string, profile string) (command, error) {
 	if shortForm || cmd.logs.source == "db" {
 		flags.StringVar(&cmd.logs.database, "database", "", "database name")
 	}
-	if err := flags.Parse(args[1:]); errors.Is(err, flag.ErrHelp) {
+	if err := flags.Parse(flagArgs); errors.Is(err, flag.ErrHelp) {
 		return cmd, err
 	} else if err != nil || flags.NArg() != 0 || cmd.envID == "" || (cmd.output != "json" && !(shortForm && cmd.output == "text")) {
-		return cmd, errors.New("invalid arguments for Iori logs. Use iori logs --help")
+		return cmd, invalidArgs
+	}
+	if !jwsv1.ValidEnvironmentID(cmd.envID) {
+		return cmd, errors.New("invalid Iori environment ID")
 	}
 	if !validLogSource(cmd.logs.source) {
 		return cmd, errors.New("Iori logs source must be app, ingress, build or db")
@@ -145,7 +158,7 @@ func runLogs(ctx context.Context, cmd command, stdout, stderr io.Writer) int {
 		return ioriclient.ExitCode(err)
 	}
 	if cmd.output == "text" {
-		err = writeLogText(stdout, result)
+		err = writeLogText(stdout, stderr, result)
 	} else {
 		err = json.NewEncoder(stdout).Encode(result)
 	}
@@ -156,9 +169,10 @@ func runLogs(ctx context.Context, cmd command, stdout, stderr io.Writer) int {
 	return 0
 }
 
-func writeLogText(w io.Writer, result any) error {
+func writeLogText(w, diagnostics io.Writer, result any) error {
 	// Quote remote strings so each event occupies one terminal line, even when
 	// the payload contains newlines, terminal controls, or Unicode formatting characters.
+	var count, limit int
 	switch page := result.(type) {
 	case *ioriclient.LogPage[ioriclient.IngressLogEvent]:
 		for _, event := range page.Events {
@@ -168,9 +182,7 @@ func writeLogText(w io.Writer, result any) error {
 				return err
 			}
 		}
-		if len(page.Events) != 0 {
-			return nil
-		}
+		count, limit = len(page.Events), page.Limit
 	case *ioriclient.LogPage[ioriclient.WorkloadLogEvent]:
 		for _, event := range page.Events {
 			_, err := fmt.Fprintf(w, "%s pod=%q container=%q stream=%q %q\n",
@@ -179,12 +191,18 @@ func writeLogText(w io.Writer, result any) error {
 				return err
 			}
 		}
-		if len(page.Events) != 0 {
-			return nil
-		}
+		count, limit = len(page.Events), page.Limit
 	default:
 		return errors.New("unsupported Iori log response")
 	}
-	_, err := fmt.Fprintln(w, "No log events in the requested window.")
-	return err
+	switch {
+	case count == 0:
+		_, err := fmt.Fprintln(w, "No log events in the requested window.")
+		return err
+	case count == limit:
+		_, err := fmt.Fprintf(diagnostics, "Log event limit reached (%d). Narrow the window with a shorter --since or a smaller interval between --start and --end.\n", limit)
+		return err
+	default:
+		return nil
+	}
 }

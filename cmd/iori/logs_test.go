@@ -186,6 +186,11 @@ func TestLogsRejectInvalidArgumentsBeforeNetwork(t *testing.T) {
 		{"short tail", []string{"env/" + logEnvironment, "--tail=5"}},
 		{"short query", []string{"env/" + logEnvironment, "--query=*"}},
 		{"short invalid format", []string{"env/" + logEnvironment, "-o", "yaml"}},
+		{"separate missing env", []string{"env"}},
+		{"separate missing env before flag", []string{"env", "--source", "build"}},
+		{"separate invalid env", []string{"env", "private-path/query"}},
+		{"separate repeated env", []string{"env", logEnvironment, "--env", logEnvironment}},
+		{"separate extra positional", []string{"env", logEnvironment, "private-path/query"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var out, diagnostics bytes.Buffer
@@ -290,26 +295,32 @@ func TestLogsShortFormOutputAndProtocol(t *testing.T) {
 					"start": 1700000000, "end": 1700000001, "limit": 2, "events": []any{event},
 				})
 			}))
-			args := []string{"logs", "env/" + logEnvironment, "--start", "1700000000", "--end", "1700000001", "--limit", "2"}
-			var out, diagnostics bytes.Buffer
-			if code := run(t.Context(), append(args, tc.args...), &out, &diagnostics); code != 0 || diagnostics.Len() != 0 || requests.Load() != 1 {
-				t.Fatalf("exit %d, requests %d, stdout %q, stderr %q", code, requests.Load(), &out, &diagnostics)
-			}
-			if tc.wantText != "" {
-				if out.String() != tc.wantText {
-					t.Fatalf("text output = %q, want %q", &out, tc.wantText)
+			for _, selection := range [][]string{{"env/" + logEnvironment}, {"env", logEnvironment}} {
+				var out, diagnostics bytes.Buffer
+				args := append([]string{"logs"}, selection...)
+				args = append(args, "--start", "1700000000", "--end", "1700000001", "--limit", "2")
+				if code := run(t.Context(), append(args, tc.args...), &out, &diagnostics); code != 0 || diagnostics.Len() != 0 {
+					t.Fatalf("%v exited %d, stdout %q, stderr %q", selection, code, &out, &diagnostics)
 				}
-				return
+				if tc.wantText != "" {
+					if out.String() != tc.wantText {
+						t.Fatalf("%v text output = %q, want %q", selection, &out, tc.wantText)
+					}
+					continue
+				}
+				var page struct {
+					Start  int64
+					End    int64
+					Limit  int
+					Events []map[string]any
+				}
+				if json.Unmarshal(out.Bytes(), &page) != nil || page.Start != 1700000000 || page.End != 1700000001 ||
+					page.Limit != 2 || len(page.Events) != 1 || len(page.Events[0]) != 5 || page.Events[0]["message"] != message {
+					t.Fatalf("%v unexpected JSON output: %q", selection, &out)
+				}
 			}
-			var page struct {
-				Start  int64
-				End    int64
-				Limit  int
-				Events []map[string]any
-			}
-			if json.Unmarshal(out.Bytes(), &page) != nil || page.Start != 1700000000 || page.End != 1700000001 ||
-				page.Limit != 2 || len(page.Events) != 1 || len(page.Events[0]) != 5 || page.Events[0]["message"] != message {
-				t.Fatalf("unexpected JSON output: %q", &out)
+			if requests.Load() != 2 {
+				t.Fatalf("both short forms must make one request each, got %d", requests.Load())
 			}
 		})
 	}
@@ -327,6 +338,7 @@ func TestLogsEmptyResponses(t *testing.T) {
 	}{
 		{"workload", []string{"env/" + logEnvironment}, "No log events in the requested window.\n"},
 		{"ingress", []string{"env/" + logEnvironment, "--source", "ingress"}, "No log events in the requested window.\n"},
+		{"separate", []string{"env", logEnvironment}, "No log events in the requested window.\n"},
 		{"short JSON", []string{"env/" + logEnvironment, "--output=json"}, emptyPage},
 		{"legacy JSON", []string{"app", "--env", logEnvironment}, emptyPage},
 	} {
@@ -335,6 +347,41 @@ func TestLogsEmptyResponses(t *testing.T) {
 			args := append([]string{"logs"}, tc.args...)
 			args = append(args, "--start", "1700000000", "--end", "1700000001")
 			if code := run(t.Context(), args, &out, &diagnostics); code != 0 || diagnostics.Len() != 0 || out.String() != tc.want {
+				t.Fatalf("exit %d, stdout %q, stderr %q", code, &out, &diagnostics)
+			}
+		})
+	}
+}
+
+func TestLogsEventLimitNotice(t *testing.T) {
+	const workloadPage = `{"start":1700000000,"end":1700000001,"limit":1,"events":[{"timestamp":"2023-11-14T22:13:20Z","podName":"worker","container":"processor","stream":"stdout","message":"ready"}]}` + "\n"
+	const ingressPage = `{"start":1700000000,"end":1700000001,"limit":1,"events":[{"timestamp":"2023-11-14T22:13:20Z","method":"GET","status":200,"durationMs":1,"bytesReceived":0,"bytesSent":1}]}` + "\n"
+	const workloadText = "2023-11-14T22:13:20Z pod=\"worker\" container=\"processor\" stream=\"stdout\" \"ready\"\n"
+	const ingressText = "2023-11-14T22:13:20Z method=\"GET\" status=200 duration=1ms received=0B sent=1B\n"
+	const notice = "Log event limit reached (1). Narrow the window with a shorter --since or a smaller interval between --start and --end.\n"
+	configureReadCommandFixture(t, protectedFixtureDir(t), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == logEnvPath+"ingressLogs" {
+			fmt.Fprint(w, ingressPage)
+			return
+		}
+		fmt.Fprint(w, workloadPage)
+	}))
+	for _, tc := range []struct {
+		name string
+		args []string
+		out  string
+		hint string
+	}{
+		{"text workload", []string{"env", logEnvironment}, workloadText, notice},
+		{"text ingress", []string{"env/" + logEnvironment, "--source", "ingress"}, ingressText, notice},
+		{"JSON environment", []string{"env", logEnvironment, "-o", "json"}, workloadPage, ""},
+		{"legacy JSON", []string{"ingress", "--env", logEnvironment}, ingressPage, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out, diagnostics bytes.Buffer
+			args := append([]string{"logs"}, tc.args...)
+			args = append(args, "--start", "1700000000", "--end", "1700000001", "--limit", "1")
+			if code := run(t.Context(), args, &out, &diagnostics); code != 0 || out.String() != tc.out || diagnostics.String() != tc.hint {
 				t.Fatalf("exit %d, stdout %q, stderr %q", code, &out, &diagnostics)
 			}
 		})
@@ -351,6 +398,7 @@ func TestLogsHelp(t *testing.T) {
 		{"help logs env", "logs env/ID --source ingress --limit 20"},
 		{"logs env --help", "logs env/ID --source ingress --limit 20"},
 		{"logs env -h", "logs env/ID --source ingress --limit 20"},
+		{"logs env " + logEnvironment + " --help", "logs env ID --source db --database orders -o json"},
 		{"logs env/private-environment --help", "logs env/ID [--source app|ingress|build|db]"},
 		{"help logs db", "logs env/ID --source db --database orders --since 2m"},
 		{"logs db --help", "logs db --env ID --database orders -o json"},
@@ -359,7 +407,9 @@ func TestLogsHelp(t *testing.T) {
 			var out, diagnostics bytes.Buffer
 			code := run(t.Context(), strings.Fields(tc.line), &out, &diagnostics)
 			if code != 0 || diagnostics.Len() != 0 || !strings.Contains(out.String(), "iori "+tc.want) ||
-				!strings.Contains(out.String(), "--profile NAME") || strings.Contains(out.String(), "private-environment") {
+				!strings.Contains(out.String(), "iori logs env ID [--source app|ingress|build|db]") ||
+				!strings.Contains(out.String(), "--profile NAME") || strings.Contains(out.String(), "private-environment") ||
+				strings.Contains(out.String(), logEnvironment) {
 				t.Fatalf("exit %d, stdout %q, stderr %q", code, &out, &diagnostics)
 			}
 		})
