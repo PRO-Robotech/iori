@@ -569,7 +569,7 @@ class NamespaceChartTests(unittest.TestCase):
         self.assert_issued_certificates(docs, self.full_inventory["prt-iori"]["certificates"])
         self.assertIn(("ConfigMap", "iori-d5-certificates-public"), docs)
 
-    def test_openbao(self):
+    def render_openbao(self):
         docs = self.server.documents
         expected_bundles = trust_bundle_plan(self.inventory)
         del docs[trust.SOURCE]
@@ -578,8 +578,39 @@ class NamespaceChartTests(unittest.TestCase):
         docs["/api/v1/namespaces/prt-cert-manager/serviceaccounts/cert-manager"] = {
             "apiVersion": "v1", "kind": "ServiceAccount",
             "metadata": {"namespace": "prt-cert-manager", "name": "cert-manager", "uid": fixture.UID}}
-        docs = self.render("openbao", values={"openbao": {"ioriAdapterImage": IMAGE},
-                                             "runtime": {"image": IMAGE, "controllerImage": IMAGE}})
+        return self.render("openbao", values={"openbao": {"ioriAdapterImage": IMAGE},
+                                              "runtime": {"image": IMAGE, "controllerImage": IMAGE}})
+
+    def test_gateway_oauth_network_path(self):
+        iori = self.render("iori", values=self.iori_inputs())
+        bao = self.render_openbao()
+        gateway = iori["StatefulSet", "iori-gateway"]["spec"]["template"]
+        server = bao["StatefulSet", "openbao"]["spec"]["template"]
+        self.assertEqual(gateway["spec"]["serviceAccountName"], "kacho-iori-gateway")
+        self.assertIn("gateway-oauth", {item["name"] for item in gateway["spec"]["initContainers"]})
+        gateway_labels = {"app.kubernetes.io/name": "iori-gateway", "app.kubernetes.io/instance": "iori-gateway"}
+        server_labels = {"app.kubernetes.io/name": "openbao", "app.kubernetes.io/instance": "openbao",
+                         "component": "server"}
+        for labels, pod in ((gateway_labels, gateway), (server_labels, server)):
+            self.assertLessEqual(labels.items(), pod["metadata"]["labels"].items())
+
+        def assert_path(doc, policy, direction, local, peer_namespace, remote):
+            spec = doc["NetworkPolicy", policy]["spec"]
+            self.assertEqual(spec["podSelector"], {"matchLabels": local})
+            self.assertIn(direction.title(), spec["policyTypes"])
+            target = {"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": peer_namespace}},
+                      "podSelector": {"matchLabels": remote}}
+            key = "from" if direction == "ingress" else "to"
+            grants = [rule["ports"] for rule in spec[direction] if target in rule.get(key, [])]
+            self.assertEqual(grants, [[{"protocol": "TCP", "port": 8200}]])
+
+        assert_path(iori, "iori-gateway", "egress", gateway_labels, "prt-openbao", server_labels)
+        assert_path(bao, "openbao-iori-ingress", "ingress", server_labels, "prt-iori", gateway_labels)
+        self.assertNotIn("iori-oauth-initializer", json.dumps(bao["NetworkPolicy", "openbao-iori-ingress"]))
+
+    def test_openbao(self):
+        expected_bundles = trust_bundle_plan(self.inventory)
+        docs = self.render_openbao()
         self.assertIn(("StatefulSet", "openbao"), docs)
         for name in ("openbao-ca", "openbao-pki", "openbao-bootstrap-ca"):
             self.assertNotIn(("ConfigMap", name), docs)

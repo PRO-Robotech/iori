@@ -201,7 +201,12 @@ func gatewayEnrollmentFailure(ctx context.Context, purpose platformsecrets.OAuth
 	// A deadline or stopped Agent can coincide with a Create that reached
 	// Kaname. Retain the phase so the operator can reconcile the attempt.
 	if phase != kubeobserve.PortalEnrollmentUnclassified && purpose.Valid() {
-		failure := fmt.Errorf("gateway OAuth enrollment failed for %s: %w", purpose, phase)
+		var diagnostic error = phase
+		var access portalOpenBaoAccessFailure
+		if phase == kubeobserve.PortalEnrollmentOpenBaoAccess && errors.As(err, &access) {
+			diagnostic = access
+		}
+		failure := fmt.Errorf("gateway OAuth enrollment failed for %s: %w", purpose, diagnostic)
 		if canceled != nil {
 			return errors.Join(failure, canceled)
 		}

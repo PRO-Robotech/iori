@@ -310,6 +310,26 @@ func TestGatewayEnrollmentRetainsCreateReconciliationOnCancellation(t *testing.T
 	}
 }
 
+func TestGatewayEnrollmentAllowsOnlyTypedOpenBaoReadinessDiagnostic(t *testing.T) {
+	const private = "http://localhost/private-identity?token=fixture-token"
+	for _, tc := range []struct {
+		name, suffix string
+		cause        error
+	}{
+		{"typed readiness failure", " (Agent readiness: http-403)", portalOpenBaoAccessFailure{reason: platformsecrets.OAuthAgentForbidden}},
+		{"unknown readiness failure", "", portalOpenBaoAccessFailure{reason: platformsecrets.OAuthAgentReadinessReason(255)}},
+		{"untyped readiness text", "", fmt.Errorf("Agent readiness: http-403: %w", kubeobserve.PortalEnrollmentOpenBaoAccess)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := gatewayEnrollmentFailure(t.Context(), platformsecrets.OAuthPrimary, errors.Join(errors.New(private), tc.cause))
+			want := "gateway OAuth enrollment failed for primary: " + kubeobserve.PortalEnrollmentOpenBaoAccess.Error() + tc.suffix
+			if !errors.Is(err, kubeobserve.PortalEnrollmentOpenBaoAccess) || err.Error() != want {
+				t.Fatal("gateway lost the phase or emitted a diagnostic outside the allowlist")
+			}
+		})
+	}
+}
+
 func gatewayTestTargets() []gatewayEnrollmentTarget {
 	targets := make([]gatewayEnrollmentTarget, 0, len(gatewayEnrollmentProfiles))
 	for _, profile := range gatewayEnrollmentProfiles {

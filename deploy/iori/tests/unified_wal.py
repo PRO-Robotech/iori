@@ -105,12 +105,29 @@ class UnifiedWALRender(proxy.ProxyRenderTests):
         guards = ["iori-kind-wal-genesis", "iori-kind-wal-genesis-intake"]
         if api:
             guards.append("iori-kind-database-clients")
+        # A missing required parameter must never block an unrelated update.
+        # Kubernetes selects the policy and binding before loading parameters
+        # and only then evaluates CEL matchConditions.
+        guarded = {
+            "iori-kind-wal-genesis": ("waladmissions", "iori-mvp"),
+            "iori-kind-wal-genesis-intake": ("configmaps", "iori-wal-genesis-intake"),
+            "iori-kind-database-clients": ("networkpolicies", "iori-postgres-clients"),
+        }
         for guard in guards:
             policy = docs["ValidatingAdmissionPolicy", guard]["spec"]
             binding = docs["ValidatingAdmissionPolicyBinding", guard]["spec"]
             self.assertEqual(policy["failurePolicy"], "Fail")
             self.assertEqual(binding["validationActions"], ["Deny"])
             self.assertEqual(binding["paramRef"]["parameterNotFoundAction"], "Deny")
+            constraints = policy["matchConstraints"]
+            self.assertEqual(constraints["namespaceSelector"], {
+                "matchLabels": {"kubernetes.io/metadata.name": proxy.NAMESPACE},
+            })
+            rule, = constraints["resourceRules"]
+            resource, name = guarded[guard]
+            self.assertEqual(rule["resources"], [resource])
+            self.assertEqual(rule["resourceNames"], [name])
+            self.assertEqual(rule["operations"], ["UPDATE"])
 
 
 if __name__ == "__main__":

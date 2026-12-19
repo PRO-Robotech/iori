@@ -5,14 +5,19 @@ package platformsecrets
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/PRO-Robotech/iori/internal/kanameauthority"
 )
@@ -179,4 +184,71 @@ func TestOAuthAgentWaitsForReadOnlyAutoAuth(t *testing.T) {
 	if err := store.AwaitReady(t.Context()); err != nil || requests.Load() != 3 {
 		t.Fatalf("Agent readiness did not wait for a confirmed exact read: %v", err)
 	}
+}
+
+func TestOAuthAgentReadinessReportsOnlyAllowlistedCauses(t *testing.T) {
+	const private = "fixture-private-identity-token"
+	for _, tc := range []struct {
+		name, code string
+		status     int
+		transport  error
+	}{
+		{name: "unix socket unavailable", code: "unix-socket-unavailable", transport: &net.OpError{
+			Op: "dial", Net: "unix", Addr: &net.UnixAddr{Name: private, Net: "unix"},
+			Err: &os.SyscallError{Syscall: "connect", Err: syscall.ECONNREFUSED},
+		}},
+		{name: "transport timeout", code: "transport-timeout", transport: fmt.Errorf("%s: %w", private, os.ErrDeadlineExceeded)},
+		{name: "unauthorized", code: "http-401", status: http.StatusUnauthorized},
+		{name: "forbidden", code: "http-403", status: http.StatusForbidden},
+		{name: "rate limited", code: "http-429", status: http.StatusTooManyRequests},
+		{name: "server error", code: "http-5xx", status: http.StatusServiceUnavailable},
+		{name: "unknown transport", transport: errors.New(private + " http-403 unix-socket-unavailable")},
+		{name: "unknown retry status", status: 600},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			body := &oauthUnreadResponseBody{t: t}
+			store := OAuthEnrollmentStore{prefix: private + "/", agent: agentStore{client: &http.Client{
+				Transport: oauthRoundTripper(func(request *http.Request) (*http.Response, error) {
+					if request.Method != http.MethodGet || !strings.HasSuffix(request.URL.Path, "/metadata/"+private+"/claim") {
+						t.Error("readiness retried a different request")
+					}
+					if tc.transport != nil {
+						return nil, tc.transport
+					}
+					return &http.Response{StatusCode: tc.status, Status: private, Body: body}, nil
+				}),
+			}}}
+			ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+			defer cancel()
+			err := store.AwaitReady(ctx)
+			if !errors.Is(ctx.Err(), context.DeadlineExceeded) || !errors.Is(err, errOAuthAgentNotReady) ||
+				OAuthAgentReadinessReasonOf(err).Code() != tc.code || err.Error() != errOAuthAgentNotReady.Error() ||
+				errors.Is(err, tc.transport) {
+				t.Fatal("readiness lost the allowlisted cause or retained transport details")
+			}
+			if tc.status != 0 && !body.closed {
+				t.Fatal("readiness did not close the rejected response")
+			}
+		})
+	}
+}
+
+type oauthRoundTripper func(*http.Request) (*http.Response, error)
+
+func (fn oauthRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) { return fn(req) }
+
+type oauthUnreadResponseBody struct {
+	t      *testing.T
+	closed bool
+}
+
+func (b *oauthUnreadResponseBody) Read([]byte) (int, error) {
+	b.t.Fatal("readiness read the body of a rejected response")
+	return 0, errors.New("unreachable response read")
+}
+
+func (b *oauthUnreadResponseBody) Close() error {
+	b.closed = true
+	return nil
 }

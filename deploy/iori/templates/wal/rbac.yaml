@@ -61,11 +61,19 @@ spec:
   paramKind: {apiVersion: v1, kind: ConfigMap}
   {{- end }}
   matchConstraints:
+    {{- if $unified }}
+    {{- /* Match the target before the apiserver resolves the required parameter. */}}
+    namespaceSelector:
+      matchLabels: {kubernetes.io/metadata.name: {{ .Release.Namespace | quote }}}
+    {{- end }}
     resourceRules:
       - apiGroups: [iori.pro-robotech.io]
         apiVersions: [v1alpha1]
         operations: [UPDATE]
         resources: [waladmissions]
+        {{- if $unified }}
+        resourceNames: [{{ $name | quote }}]
+        {{- end }}
         scope: Namespaced
   matchConditions:
     - name: wal-owner
@@ -152,11 +160,14 @@ spec:
   failurePolicy: Fail
   paramKind: {apiVersion: iori.pro-robotech.io/v1alpha1, kind: WALAdmission}
   matchConstraints:
+    namespaceSelector:
+      matchLabels: {kubernetes.io/metadata.name: {{ .Release.Namespace | quote }}}
     resourceRules:
       - apiGroups: [""]
         apiVersions: [v1]
         operations: [UPDATE]
         resources: [configmaps]
+        resourceNames: [iori-wal-genesis-intake]
         scope: Namespaced
   matchConditions:
     - name: publisher

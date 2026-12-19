@@ -55,11 +55,14 @@ spec:
   failurePolicy: Fail
   paramKind: {apiVersion: iori.pro-robotech.io/v1alpha1, kind: WALAdmission}
   matchConstraints:
+    namespaceSelector:
+      matchLabels: {kubernetes.io/metadata.name: {{ $namespace | quote }}}
     resourceRules:
       - apiGroups: [networking.k8s.io]
         apiVersions: [v1]
         operations: [UPDATE]
         resources: [networkpolicies]
+        resourceNames: [{{ $name | quote }}]
         scope: Namespaced
   matchConditions:
     - name: publisher

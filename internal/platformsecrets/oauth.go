@@ -12,8 +12,11 @@ import (
 	"errors"
 	"io"
 	"mime"
+	"net"
 	"net/http"
+	"os"
 	"regexp"
+	"syscall"
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/kanameauthority"
@@ -40,6 +43,51 @@ var (
 	oauthBinding          = regexp.MustCompile(`^[0-9a-f]{64}$`)
 	errOAuthAgentNotReady = errors.New("OAuth enrollment Agent is not ready")
 )
+
+// OAuthAgentReadinessReason contains only fixed diagnostic codes for the Agent probe.
+type OAuthAgentReadinessReason uint8
+
+const (
+	OAuthAgentReadinessUnknown OAuthAgentReadinessReason = iota
+	OAuthAgentSocketUnavailable
+	OAuthAgentTransportTimeout
+	OAuthAgentUnauthorized
+	OAuthAgentForbidden
+	OAuthAgentRateLimited
+	OAuthAgentServerError
+)
+
+func (reason OAuthAgentReadinessReason) Code() string {
+	switch reason {
+	case OAuthAgentSocketUnavailable:
+		return "unix-socket-unavailable"
+	case OAuthAgentTransportTimeout:
+		return "transport-timeout"
+	case OAuthAgentUnauthorized:
+		return "http-401"
+	case OAuthAgentForbidden:
+		return "http-403"
+	case OAuthAgentRateLimited:
+		return "http-429"
+	case OAuthAgentServerError:
+		return "http-5xx"
+	default:
+		return ""
+	}
+}
+
+type oauthAgentRetryError OAuthAgentReadinessReason
+
+func (oauthAgentRetryError) Error() string { return errOAuthAgentNotReady.Error() }
+func (oauthAgentRetryError) Unwrap() error { return errOAuthAgentNotReady }
+
+func OAuthAgentReadinessReasonOf(err error) OAuthAgentReadinessReason {
+	var retry oauthAgentRetryError
+	if errors.As(err, &retry) {
+		return OAuthAgentReadinessReason(retry)
+	}
+	return OAuthAgentReadinessUnknown
+}
 
 // OAuthEnrollmentClaim binds a single attempt to its public installation receipt.
 type OAuthEnrollmentClaim struct {
@@ -99,6 +147,7 @@ func (s *OAuthEnrollmentStore) AwaitReady(ctx context.Context) error {
 	defer cancel()
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
+	var reason OAuthAgentReadinessReason
 	for {
 		_, err := s.ReadClaim(ctx)
 		if err == nil || errors.Is(err, ErrNotFound) {
@@ -107,8 +156,16 @@ func (s *OAuthEnrollmentStore) AwaitReady(ctx context.Context) error {
 		if !errors.Is(err, errOAuthAgentNotReady) {
 			return err
 		}
+		// A request interrupted by the readiness deadline supplies no new
+		// transport observation. Keep the preceding completed probe's cause.
+		if latest := OAuthAgentReadinessReasonOf(err); latest != OAuthAgentReadinessUnknown || ctx.Err() == nil {
+			reason = latest
+		}
 		select {
 		case <-ctx.Done():
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) && reason != OAuthAgentReadinessUnknown {
+				return oauthAgentRetryError(reason)
+			}
 			return errOAuthAgentNotReady
 		case <-ticker.C:
 		}
@@ -263,12 +320,23 @@ func (s *OAuthEnrollmentStore) call(ctx context.Context, section, leaf string, b
 	}
 	response, err := s.agent.client.Do(request)
 	if err != nil {
-		return nil, errOAuthAgentNotReady
+		return nil, oauthAgentTransportError(ctx, err)
 	}
 	defer response.Body.Close()
-	if response.StatusCode == http.StatusForbidden || response.StatusCode == http.StatusUnauthorized ||
-		response.StatusCode == http.StatusTooManyRequests || response.StatusCode >= 500 {
-		return nil, errOAuthAgentNotReady
+	switch response.StatusCode {
+	case http.StatusUnauthorized:
+		return nil, oauthAgentRetryError(OAuthAgentUnauthorized)
+	case http.StatusForbidden:
+		return nil, oauthAgentRetryError(OAuthAgentForbidden)
+	case http.StatusTooManyRequests:
+		return nil, oauthAgentRetryError(OAuthAgentRateLimited)
+	default:
+		if response.StatusCode >= http.StatusInternalServerError && response.StatusCode < 600 {
+			return nil, oauthAgentRetryError(OAuthAgentServerError)
+		}
+		if response.StatusCode >= http.StatusInternalServerError {
+			return nil, errOAuthAgentNotReady
+		}
 	}
 	mediaType, _, err := mime.ParseMediaType(response.Header.Get("Content-Type"))
 	if err != nil || mediaType != "application/json" || len(response.Header.Values("Content-Type")) != 1 ||
@@ -297,4 +365,22 @@ func (s *OAuthEnrollmentStore) call(ctx context.Context, section, leaf string, b
 		return nil, errors.New("invalid OAuth enrollment KV envelope")
 	}
 	return data, nil
+}
+
+func oauthAgentTransportError(ctx context.Context, err error) error {
+	if ctx.Err() != nil {
+		return errOAuthAgentNotReady
+	}
+	var networkError net.Error
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) ||
+		(errors.As(err, &networkError) && networkError.Timeout()) {
+		return oauthAgentRetryError(OAuthAgentTransportTimeout)
+	}
+	var dial *net.OpError
+	if errors.As(err, &dial) && dial.Op == "dial" && dial.Net == "unix" &&
+		(errors.Is(dial.Err, syscall.ENOENT) || errors.Is(dial.Err, syscall.ECONNREFUSED) ||
+			errors.Is(dial.Err, syscall.ENOTSOCK) || errors.Is(dial.Err, syscall.EACCES) || errors.Is(dial.Err, syscall.EPERM)) {
+		return oauthAgentRetryError(OAuthAgentSocketUnavailable)
+	}
+	return errOAuthAgentNotReady
 }

@@ -251,7 +251,7 @@ V60_HELPER_SHA256 = "4c3aa693d6bcf54a07d5e31f85a36729b14715a886a5845ac91e8a9df85
 V60_PLATFORM_CHARTS = {
     "deploy/platform/helm/iori-cert-manager-0.2.0.tgz": "4bf9944c4a23b57e0fa343a848ca67758cd6e6ca4ed2caac9b005519aa7e578f",
     "deploy/platform/helm/iori-trust-manager-0.2.0.tgz": "ebee726da38daab5a0b5748066059b27aaa49dc7d4d02292050e593733e8d184",
-    "deploy/platform/helm/iori-openbao-0.2.0.tgz": "7b877c5af07915255ebe13f7cc9f557bf686d97174c52c838f1897f04c11d11f",
+    "deploy/platform/helm/iori-openbao-0.2.0.tgz": "14b53569a76a06d45c70d37def57d1f7892e5f72d377c3e8c1809139bf92c2e4",
     "deploy/platform/helm/iori-cnpg-0.2.0.tgz": "fcf73cfd424a33fd56b825aa14bf967dc4d38d209221a6d568a7ffc4150c934b",
     "deploy/platform/helm/iori-zot-0.2.0.tgz": "e6cdc7eeac9e6e184483eaefe5df82b4106ccc572c9092161826703f2847ee51",
     "deploy/platform/helm/iori-envoy-0.2.0.tgz": "edbf149831f3c6f7a13d552460a3eaf78db490052d7fca7706efd1fe0b1ba5ac",
@@ -259,7 +259,7 @@ V60_PLATFORM_CHARTS = {
     "deploy/platform/helm/iori-kyverno-0.2.0.tgz": "4b505b1d5f45077d5201370afb3a71b43b2e1ba22241ae86396037b3d7065419",
     "deploy/platform/helm/iori-kaname-0.2.0.tgz": "e001cebb085e1c94a896a40affa251bab44161f1a23151ea4d76c6dfbf739aa8",
     "deploy/platform/helm/iori-oci-publish-0.2.0.tgz": "ea0b1e7e22a86cdf9c48e84a73c7ef7c5f5b82a56159edf9324d5142654aa56f",
-    "deploy/platform/helm/iori-0.2.0.tgz": "210cc31f916f9ceadf71aefe27ffc069efcc1a88991852c6d8fba54795bce896"
+    "deploy/platform/helm/iori-0.2.0.tgz": "b22d56b2685467e1f1a53b6b6f08a5bda917795ceb203ce319c5f1d3c01ad4d4"
 }
 V60_TRUST_MANAGER = ("quay.io/jetstack/trust-manager", "783afe31d39f122a811b96ac3aedab9f358488088df21622ae5b057b4a38b5c2")
 V60_HELM_ADDITIONS = (

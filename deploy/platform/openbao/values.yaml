@@ -340,7 +340,8 @@ openbao:
                     kubernetes.io/metadata.name: prt-iori
                 podSelector:
                   matchLabels:
-                    app.kubernetes.io/name: iori-oauth-initializer
+                    app.kubernetes.io/name: iori-gateway
+                    app.kubernetes.io/instance: iori-gateway
               - namespaceSelector:
                   matchLabels:
                     kubernetes.io/metadata.name: prt-cert-manager

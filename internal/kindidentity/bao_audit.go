@@ -34,22 +34,25 @@ func auditBaoFoundation(ctx context.Context, client, roleWriter *http.Client, pr
 	ctx, cancel := context.WithTimeout(ctx, baoAuditTimeout)
 	defer cancel()
 
-	var problems []error
+	// The Agent may already accept local traffic while its upstream TLS
+	// listener or Kubernetes login is still starting. One failed KV check
+	// must not fan out to every role through the same unavailable Agent.
 	config, err := readBaoAudit(ctx, client, FoundationKVConfigPath)
 	if err != nil {
-		problems = append(problems, err)
-	} else if config["cas_required"] != true {
-		problems = append(problems, fmt.Errorf("OpenBao foundation %s: cas_required must be true", FoundationKVConfigPath))
+		return err
 	}
-	canCreate := roleWriter != nil && len(problems) == 0
+	if config["cas_required"] != true {
+		return fmt.Errorf("OpenBao foundation %s: cas_required must be true", FoundationKVConfigPath)
+	}
 
+	var problems []error
 	for _, expected := range baoFoundationAuditRoles(profile) {
 		if ctx.Err() != nil {
 			return errors.Join(append(problems, ctx.Err())...)
 		}
 		path := expected.role.Path()
 		actual, err := readBaoAudit(ctx, client, path)
-		if canCreate && expected.createIfAbsent && errors.Is(err, errBaoAuditNotFound) && ctx.Err() == nil {
+		if roleWriter != nil && expected.createIfAbsent && errors.Is(err, errBaoAuditNotFound) && ctx.Err() == nil {
 			writeErr := createBaoFoundationRole(ctx, roleWriter, expected.role)
 			// A competing reconciliation or lost reply is acceptable only
 			// after the read-only Agent confirms the exact installed role.
@@ -60,6 +63,9 @@ func auditBaoFoundation(ctx context.Context, client, roleWriter *http.Client, pr
 		}
 		if err != nil {
 			problems = append(problems, err)
+			if errors.Is(err, errBaoAuditUnavailable) {
+				return errors.Join(problems...)
+			}
 			continue
 		}
 		if fields := expected.differentFields(actual); len(fields) != 0 {

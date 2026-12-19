@@ -156,12 +156,26 @@ func (cfg portalEnrollmentConfig) enrollOpenBao(ctx context.Context, delivery ku
 	}
 	defer store.Close()
 	if err := store.AwaitReady(ctx); err != nil {
-		return "", kubeobserve.PortalEnrollmentOpenBaoAccess
+		return "", portalOpenBaoAccessFailure{reason: platformsecrets.OAuthAgentReadinessReasonOf(err)}
 	}
 	return kubeobserve.EnsureOpenBaoPortalClient(ctx, kubeobserve.OpenBaoPortalEnrollmentConfig{
 		PortalEnrollmentConfig: delivery, ReceiptName: cfg.Kubernetes.Receipt, Purpose: cfg.OpenBao.Purpose, Mode: mode,
 	}, store, cfg.preparePortalClient)
 }
+
+type portalOpenBaoAccessFailure struct {
+	reason platformsecrets.OAuthAgentReadinessReason
+}
+
+func (failure portalOpenBaoAccessFailure) Error() string {
+	phase := kubeobserve.PortalEnrollmentOpenBaoAccess.Error()
+	if code := failure.reason.Code(); code != "" {
+		return phase + " (Agent readiness: " + code + ")"
+	}
+	return phase
+}
+
+func (portalOpenBaoAccessFailure) Unwrap() error { return kubeobserve.PortalEnrollmentOpenBaoAccess }
 
 func (cfg portalEnrollmentConfig) preparePortalClient(ctx context.Context, spec kanameauthority.InteractiveClientSpec) (kanameauthority.PreparedInteractiveCreate, func(), error) {
 	registrar, closeRegistrar, err := cfg.openRegistrar()

@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -162,6 +163,57 @@ func TestBaoFoundationAuditRejectsKVDriftAndUnreadableConfig(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), strings.TrimPrefix(path, "/v1/")) ||
 				!strings.Contains(err.Error(), tc.reason) || strings.Contains(err.Error(), "private-response") {
 				t.Fatalf("unexpected config audit result %v", err)
+			}
+		})
+	}
+}
+
+func TestBaoFoundationLimitsRequestsDuringStartup(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		failAt int32
+		status int
+		want   string
+	}{
+		{"unavailable upstream", 1, 500, "HTTP 500"},
+		{"login pending", 1, 403, "HTTP 403"},
+		{"CAS disabled", 1, 200, "cas_required"},
+		{"mid-audit", 3, 500, "HTTP 500"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var reads atomic.Int32
+			var failed atomic.Bool
+			socket := serveBaoAuditTestAgent(t, func(w http.ResponseWriter, r *http.Request) {
+				i := reads.Add(1)
+				if i == 1 && r.URL.Path != baoAuditTestKVPath {
+					t.Error("audit did not start with the KV config")
+				}
+				if i != tc.failAt || failed.Swap(true) {
+					serveCorrectBaoAuditTestData(w, r)
+					return
+				}
+				w.WriteHeader(tc.status)
+				fmt.Fprint(w, `{"data":{"cas_required":false}}`)
+			})
+			writer := serveBaoAuditTestAgent(t, func(w http.ResponseWriter, r *http.Request) {
+				t.Error("no role writer request is allowed during startup failure")
+				w.WriteHeader(http.StatusForbidden)
+			})
+			auditClient, writerClient := newAuditAgentClient(socket), newAuditAgentClient(writer)
+			defer auditClient.CloseIdleConnections()
+			defer writerClient.CloseIdleConnections()
+			if err := auditBaoFoundation(t.Context(), auditClient, writerClient, unifiedKindPKIProfile); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("expected %q, got %v", tc.want, err)
+			}
+			if n := reads.Load(); n != tc.failAt {
+				t.Fatalf("attempt sent %d requests, want %d", n, tc.failAt)
+			}
+			reads.Store(0)
+			if err := auditBaoFoundation(t.Context(), auditClient, writerClient, unifiedKindPKIProfile); err != nil {
+				t.Fatalf("healthy retry must complete the whole audit: %v", err)
+			}
+			if seen, want := int(reads.Load()), 1+len(baoFoundationAuditRoles(unifiedKindPKIProfile)); seen != want {
+				t.Fatalf("healthy retry sent %d reads, want %d", seen, want)
 			}
 		})
 	}
