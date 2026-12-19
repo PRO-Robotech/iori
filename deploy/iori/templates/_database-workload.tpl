@@ -6,6 +6,9 @@
                 (eq $root.Release.Name "iori") (eq $root.Release.Namespace "prt-iori")) -}}
   {{- fail "proxy.databaseWorkload requires the unified OpenBao Kind release with the workload guard, delivery and database order bootstrap" -}}
 {{- end -}}
+{{- if not ($root.Values.openBaoBindingLease | default dict).enabled -}}
+  {{- fail "proxy.databaseWorkload requires openBaoBindingLease.enabled in the same Kind installation" -}}
+{{- end -}}
 {{- range $key := keys $values -}}
   {{- if not (has $key (list "enabled" "componentId")) -}}
     {{- fail (printf "proxy.databaseWorkload does not accept %s" $key) -}}
@@ -36,29 +39,11 @@
 {{- $sources = concat $sources (include "iori.caBundleSources" (dict "openbao-root.crt" "root.crt") | fromJsonArray) -}}
 {{- /* The remote leaves and the verifier pin are public. Their private keys remain with their respective callers. */ -}}
 {{- $public := list "declaration.crt" "provisioner.crt" "verifier-leaf.crt" "provider-server.crt" "lease-server.crt" "openbao-server-chain.crt" -}}
-{{- $pinsMap := lookup "v1" "ConfigMap" $root.Release.Namespace "iori-database-workload-public" | default dict -}}
-{{- if not (and $pinsMap.immutable (dig "metadata" "uid" "" $pinsMap) (not (dig "metadata" "deletionTimestamp" "" $pinsMap)) (empty $pinsMap.binaryData)
-                (deepEqual (sortAlpha (keys ($pinsMap.data | default dict))) (sortAlpha $public))) -}}
-  {{- fail "proxy.databaseWorkload requires the installed immutable iori-database-workload-public certificate record" -}}
-{{- end -}}
 {{- $publicItems := list -}}
 {{- range $path := $public -}}
-  {{- $cert := get $pinsMap.data $path -}}
-  {{- if not (and (kindIs "string" $cert)
-                (regexMatch `^(-----BEGIN CERTIFICATE-----\r?\n([A-Za-z0-9+/=]+\r?\n)+-----END CERTIFICATE-----[ \t\r\n]*)+$` $cert)
-                (or (eq $path "openbao-server-chain.crt") (eq (len (regexFindAll "BEGIN CERTIFICATE" $cert -1)) 1))) -}}
-    {{- fail (printf "proxy.databaseWorkload public record requires the certificate in %s" $path) -}}
-  {{- end -}}
   {{- $publicItems = append $publicItems (dict "key" $path "path" $path) -}}
 {{- end -}}
 {{- $sources = append $sources (dict "configMap" (dict "name" "iori-database-workload-public" "items" $publicItems)) -}}
-{{- $leaseReceipt := lookup "v1" "ConfigMap" $root.Release.Namespace "iori-d5-lease-key" | default dict -}}
-{{- if not (and $leaseReceipt.immutable (dig "metadata" "uid" "" $leaseReceipt) (not (dig "metadata" "deletionTimestamp" "" $leaseReceipt))
-                 (eq (dig "data" "phase" "" $leaseReceipt) "ready")
-                 (eq (dig "metadata" "annotations" "iori.pro-robotech.io/installation-id" "" $leaseReceipt) $root.Values.installationId)
-                 (regexMatch `^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$` (dig "data" "ed25519" "" $leaseReceipt))) -}}
-  {{- fail "proxy.databaseWorkload requires the ready D5 lease key receipt for this installation" -}}
-{{- end -}}
 {{- $sources = append $sources (dict "configMap" (dict "name" "iori-d5-lease-key" "items" (list (dict "key" "ed25519" "path" "lease-public.ed25519")))) -}}
 {{- $sources = append $sources (dict "configMap" (dict "name" "iori-api-config" "items" (list (dict "key" "kaname-api.pb" "path" "kaname-api.pb")))) -}}
 {{- range $purpose := list "binding" "data" -}}
@@ -101,7 +86,8 @@
             "ports" (list (dict "protocol" "TCP" "port" $metaPort)))
       (dict "to" (list (dict "podSelector" (dict "matchLabels" (dict "app.kubernetes.io/name" "iori-controller" "app.kubernetes.io/instance" "iori-controller"))))
             "ports" (list (dict "protocol" "TCP" "port" $providerPort)))
-      (dict "to" (list (dict "podSelector" (dict "matchLabels" (dict "app.kubernetes.io/name" "iori-openbao-binding-lease"))))
+      (dict "to" (list (dict "podSelector" (dict "matchLabels" (dict "app.kubernetes.io/name" "iori-openbao-binding-lease"
+                                                                    "app.kubernetes.io/instance" $root.Release.Name))))
             "ports" (list (dict "protocol" "TCP" "port" 8443))) -}}
 {{- dict "name" $name "mode" "openbao-database-workload" "mount" $mount "config" $cfg "port" $metaPort
       "files" (dict) "materialKind" "ConfigMap" "tlsLeaf" "tls-iori-proxy-server" "projectedSources" $sources

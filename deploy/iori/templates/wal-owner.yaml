@@ -111,6 +111,7 @@
     "proxy" "iori-proxy-internal"
     "projectionReconciler" "iori-acl-controller-to-proxy" -}}
 {{- $additional := dict -}}
+{{- $unifiedLease := and $unified (.Values.openBaoBindingLease | default dict).enabled -}}
 {{- $d5Roles := include "iori.d5WALRoles" . | fromJson -}}
 {{- $d5Pins := dict -}}
 {{- if hasKey $owner "allowedCallers" -}}
@@ -149,6 +150,13 @@
     {{- $_ := set $additional $role $identity -}}
   {{- end -}}
 {{- end -}}
+{{- if $unifiedLease -}}
+  {{- if hasKey $additional "leaseSigner" -}}
+    {{- fail "the unified OpenBao lease signer uses only its projected WAL client pin" -}}
+  {{- end -}}
+  {{- $_ := set $additional "leaseSigner" (dict "uri" "spiffe://iori-kind.local/ns/prt-iori/sa/iori-openbao-binding-lease"
+        "spkiSha256File" "/var/run/iori/wal-owner/d5-signer-wal.spki.sha256") -}}
+{{- end -}}
 {{- if and (hasKey $additional "assignmentController") (not .Values.assignmentController.enabled) -}}
 {{- fail "walOwner.allowedCallers.assignmentController requires the installed assignmentController" -}}
 {{- end -}}
@@ -182,6 +190,10 @@
 {{- end -}}
 {{- $sources := include "iori.baoProxyTLS" (dict "root" . "leaves" (dict "tls" "iori-proxy-server")
                   "authorities" (dict "client-ca.crt" "proxy-client")) | fromJsonArray -}}
+{{- if $unifiedLease -}}
+  {{- $key := "d5-signer-wal.spki.sha256" -}}
+  {{- $sources = append $sources (dict "configMap" (dict "name" "iori-d5-certificates-public" "items" (list (dict "key" $key "path" $key)))) -}}
+{{- end -}}
 {{- range .Values.components -}}
   {{- if and (eq .metadata.name $name) (has .kind (list "Deployment" "Service" "NetworkPolicy" "Role" "RoleBinding")) -}}
   {{- fail "native WAL owner and prepackaged WAL owner resources cannot be enabled together" -}}

@@ -204,8 +204,9 @@ data: {{- .agent.data | toYaml | nindent 2 }}
   {{- $pullSecrets = uniq (concat $pullSecrets $orderInstaller.imagePullSecrets) -}}
 {{- end -}}
 {{- $dns := `^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$` -}}
+{{- $unifiedLease := and .unifiedLease (eq .mode "openbao-binding-lease") (not .job) (not $orderInstaller) -}}
 {{- if not (and (eq .namespace "prt-iori") (eq .walProfile "kind-single-node")
-                 (not .postgresEnabled) (not .walAdmissionEnabled)
+                 (or $unifiedLease (and (not .postgresEnabled) (not .walAdmissionEnabled)))
                  (regexMatch $dns .clusterName) (le (len .clusterName) 60)) -}}
   {{- fail (printf "%s requires the separately admitted Kind CNPG cluster in prt-iori" .name) -}}
 {{- end -}}
@@ -225,14 +226,25 @@ data: {{- .agent.data | toYaml | nindent 2 }}
 {{- $leaves := merge (dict "wal" .walLeaf) (.leaves | default dict) -}}
 {{- $authorities := merge (dict "wal-ca.crt" "backend-servers") (.authorities | default dict) -}}
 {{- if not .job -}}
-  {{- $caller = dict "uri" .callerUri "spkiSha256" .callerPin -}}
+  {{- $caller = dict "uri" .callerUri -}}
+  {{- if .callerPinFile -}}
+    {{- $_ := set $caller "spkiSha256File" .callerPinFile -}}
+  {{- else -}}
+    {{- $_ := set $caller "spkiSha256" .callerPin -}}
+  {{- end -}}
   {{- if and $owner.caller (not (deepEqual $owner.caller $caller)) -}}
     {{- fail (printf "%s caller differs from the issued D5 certificate" .name) -}}
   {{- end -}}
   {{- $_ := set $leaves "tls" .servingLeaf -}}
   {{- $_ := set $authorities "client-ca.crt" .clientAuthority -}}
 {{- end -}}
-{{- $tlsSources := include "iori.baoProxyTLS" (dict "root" .root "leaves" $leaves "authorities" $authorities) | fromJsonArray -}}
+{{- $tlsSources := list -}}
+{{- if $unifiedLease -}}
+  {{- $tlsSources = concat (include "iori.baoProxyTLS" (dict "root" .root "leaves" $leaves) | fromJsonArray)
+                           (include "iori.caIssuerSources" $authorities | fromJsonArray) -}}
+{{- else -}}
+  {{- $tlsSources = include "iori.baoProxyTLS" (dict "root" .root "leaves" $leaves "authorities" $authorities) | fromJsonArray -}}
+{{- end -}}
 {{- $labels := dict "app.kubernetes.io/name" .name "app.kubernetes.io/instance" .releaseName -}}
 {{- $podSelector := deepCopy $labels -}}
 {{- with .job -}}
@@ -244,7 +256,7 @@ data: {{- .agent.data | toYaml | nindent 2 }}
 {{- $dbSelector := dict "cnpg.io/cluster" .clusterName -}}
 {{- $dbHost := printf "%s-rw.%s.svc" .clusterName .namespace -}}
 {{- $dbName := "iori" -}}
-{{- if not $orderInstaller -}}
+{{- if not (or $orderInstaller $unifiedLease) -}}
   {{- $cluster := lookup "postgresql.cnpg.io/v1" "Cluster" .namespace .clusterName -}}
   {{- include "iori.requireKindPostgresCertificateProfile" (dict "namespace" .namespace "name" .clusterName "cluster" $cluster) -}}
 {{- end -}}
@@ -265,16 +277,16 @@ data: {{- .agent.data | toYaml | nindent 2 }}
 {{- include "iori.baoAdapterPublicMaterial" (dict "name" .name "config" $config "files" $public) -}}
 {{- $payload := merge (dict "config.json" ($config | toJson) "database.dsn" $dsn) $public -}}
 {{- $material := printf "%s-config-%s" $resourcePrefix ($payload | toJson | sha256sum | trunc 10) -}}
-{{- $serverCA := printf "%s-ca" .clusterName -}}
+{{- $databaseCA := include "iori.postgresCASource" (dict "projected" $unifiedLease "cluster" .clusterName "path" "postgres-ca.crt") | mustFromJson -}}
 {{- $publicItems := list -}}
 {{- range $key := keys $payload | sortAlpha -}}
   {{- $publicItems = append $publicItems (dict "key" $key "path" $key) -}}
 {{- end -}}
 {{- $sources := concat (list
     (dict "configMap" (dict "name" $material "items" $publicItems))
-    (dict "secret" (dict "name" $serverCA "items" (list (dict "key" "ca.crt" "path" "postgres-ca.crt"))))
+    $databaseCA
     (dict "secret" (dict "name" (include "iori.databaseOrderCertificateSecret" .dbUser) "items" (list
-      (dict "key" "tls.crt" "path" "postgres-client.crt") (dict "key" "tls.key" "path" "postgres-client.key"))))) $tlsSources -}}
+      (dict "key" "tls.crt" "path" "postgres-client.crt") (dict "key" "tls.key" "path" "postgres-client.key"))))) $tlsSources (.projectedSources | default list) -}}
 {{- include "iori.baoAdapterProjection" (dict "profile" . "sources" $sources) -}}
 {{- $security := dict "allowPrivilegeEscalation" false "readOnlyRootFilesystem" true "capabilities" (dict "drop" (list "ALL")) -}}
 {{- with $keyAgent }}
@@ -316,6 +328,9 @@ spec:
             matchLabels: {{ .ingress | toYaml | nindent 14 }}
       ports:
         - {protocol: TCP, port: 8443}
+    {{- with .extraIngress }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
   {{- end }}
   egress:
     - to:

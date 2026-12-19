@@ -33,15 +33,18 @@ func TestOpenBaoDataLeaseMutualTLSAndSeparateCallerProfiles(t *testing.T) {
 	dataCA, dataCAKey := writeTLSFiles(t, protectedFixtureDir(t))
 	broker := effectTestCertificate(t, a.dir, dataCA, dataCAKey, "data-broker", dataURI, x509.ExtKeyUsageClientAuth, 4)
 	foreign := effectTestCertificate(t, a.dir, dataCA, dataCAKey, "foreign-broker", dataURI, x509.ExtKeyUsageClientAuth, 5)
+	workload := effectTestCertificate(t, a.dir, a.ca, a.caKey, "workload-binding", "spiffe://database.example/workload-binding", x509.ExtKeyUsageClientAuth, 6)
 	makePeer := func(cert MTLS, role referencemeta.DatabaseOwnerRole) referencemeta.DatabaseOwnerPeer {
 		leaf := scopedOwnerTestLeaf(t, cert)
 		return referencemeta.DatabaseOwnerPeer{Role: role, URI: leaf.URIs[0].String(), SPKISHA256: sha256.Sum256(leaf.RawSubjectPublicKeyInfo)}
 	}
 	metadataPeer := makePeer(a.client, referencemeta.DatabaseDeclarationRole)
+	workloadPeer := makePeer(workload, referencemeta.DatabaseDeclarationRole)
+	bindingPeers := []referencemeta.DatabaseOwnerPeer{metadataPeer, workloadPeer}
 	dataPeer := makePeer(broker, referencemeta.DatabaseVerifierRole)
 	config := ControllerListener{Address: "127.0.0.1:8443", CertificateFile: a.serving.CertificateFile,
 		KeyFile: a.serving.KeyFile, ClientCAFile: a.ca}
-	serverConfig, err := openBaoBindingLeaseListener(config, []referencemeta.DatabaseOwnerPeer{metadataPeer, dataPeer}, dataCA, time.Second)
+	serverConfig, err := openBaoBindingLeaseListener(config, append(bindingPeers, dataPeer), dataCA, time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -74,7 +77,7 @@ func TestOpenBaoDataLeaseMutualTLSAndSeparateCallerProfiles(t *testing.T) {
 		}
 		return registry, nil
 	})
-	metadataHandler := openBaoBindingLeaseHandler(scope.InstallationID, metadataPeer, time.Second,
+	metadataHandler := openBaoBindingLeaseHandler(scope.InstallationID, bindingPeers, time.Second,
 		func(_ context.Context, request dborderowner.OpenBaoBindingFenceRequest) (dborderowner.OpenBaoBindingSignedFenceLease, error) {
 			metadataCalls.Add(1)
 			return dborderowner.OpenBaoBindingSignedFenceLease{Lease: dborderowner.OpenBaoBindingFenceLease{Request: request}}, nil
@@ -140,6 +143,9 @@ func TestOpenBaoDataLeaseMutualTLSAndSeparateCallerProfiles(t *testing.T) {
 		{"metadata allowed", a.client, DatabaseReferenceLeasePath, metadataPayload, http.StatusOK},
 		{"metadata cannot lookup", a.client, DatabaseDataEnrollmentPath, lookupPayload, http.StatusForbidden},
 		{"metadata cannot sign data", a.client, DatabaseDataLeasePath, leasePayload, http.StatusForbidden},
+		{"workload binding allowed", workload, DatabaseReferenceLeasePath, metadataPayload, http.StatusOK},
+		{"workload binding cannot lookup", workload, DatabaseDataEnrollmentPath, lookupPayload, http.StatusForbidden},
+		{"workload binding cannot sign data", workload, DatabaseDataLeasePath, leasePayload, http.StatusForbidden},
 		{"data cannot sign metadata", broker, DatabaseReferenceLeasePath, metadataPayload, http.StatusForbidden},
 		{"data lookup must be canonical", broker, DatabaseDataEnrollmentPath, append(lookupPayload, '\n'), http.StatusBadRequest},
 		{"data lease must be canonical", broker, DatabaseDataLeasePath, append(leasePayload, '\n'), http.StatusBadRequest},
@@ -153,7 +159,7 @@ func TestOpenBaoDataLeaseMutualTLSAndSeparateCallerProfiles(t *testing.T) {
 			}
 		})
 	}
-	if registryCalls.Load() != 2 || lookupCalls.Load() != 1 || signCalls.Load() != 1 || metadataCalls.Load() != 1 {
+	if registryCalls.Load() != 2 || lookupCalls.Load() != 1 || signCalls.Load() != 1 || metadataCalls.Load() != 2 {
 		t.Fatal("a rejected request reached an authority callback")
 	}
 }

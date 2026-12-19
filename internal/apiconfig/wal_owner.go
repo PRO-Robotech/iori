@@ -33,8 +33,9 @@ type walOwnerConfiguration struct {
 }
 
 type walOwnerCaller struct {
-	URI        string `json:"uri"`
-	SPKISHA256 string `json:"spkiSha256"`
+	URI            string `json:"uri"`
+	SPKISHA256     string `json:"spkiSha256,omitempty"`
+	SPKISHA256File string `json:"spkiSha256File,omitempty"`
 }
 
 type walOwnerKubernetes struct {
@@ -167,7 +168,20 @@ func (c walOwnerConfiguration) pinnedCallers() ([]walauthority.OwnerCaller, erro
 		if !walauthority.ValidPinnedCallerRole(role) {
 			return nil, errors.New("WAL owner has an unsupported additional caller role")
 		}
-		pin, err := ownerFingerprint(caller.SPKISHA256)
+		value := caller.SPKISHA256
+		if caller.SPKISHA256File != "" {
+			const path = "/var/run/iori/wal-owner/d5-signer-wal.spki.sha256"
+			if value != "" || role != "leaseSigner" || caller.URI != "spiffe://iori-kind.local/ns/prt-iori/sa/iori-openbao-binding-lease" ||
+				c.KindInstallation == nil || c.Profile != walauthority.ProfileKindSingleNode || caller.SPKISHA256File != path {
+				return nil, errors.New("invalid projected OpenBao lease signer WAL pin")
+			}
+			var err error
+			value, err = readProjectedLeasePin(path)
+			if err != nil {
+				return nil, err
+			}
+		}
+		pin, err := ownerFingerprint(value)
 		if err != nil || pin == ([sha256.Size]byte{}) || !ownerhttp.ValidPeerURI(caller.URI) {
 			return nil, errors.New("WAL owner additional callers require an exact SPIFFE URI and SHA-256 SPKI fingerprint")
 		}

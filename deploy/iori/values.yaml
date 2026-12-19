@@ -19,6 +19,9 @@ nativeWorkloadRuntimeClass: {}
 databaseOrder:
   bootstrap: false
 
+openBaoBindingLease:
+  enabled: false
+
 postgresql:
   enabled: false
   name: iori-postgres

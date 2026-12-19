@@ -50,6 +50,7 @@
   {{- fail "Kind postgresql.certificates must use the installed iori-postgres cert-manager Secrets" }}
 {{- end }}
 {{- $orderBootstrap := ($.Values.databaseOrder | default dict).bootstrap }}
+{{- $leaseSigner := and $unified $orderBootstrap ($.Values.openBaoBindingLease | default dict).enabled }}
 {{- $workloadContracts := dict "fence" .workloadFenceSQL "plan" .workloadPlansSQL "readback" .workloadReadbackSQL }}
 {{- $workloadUsers := list }}
 {{- range $name, $sql := $workloadContracts }}
@@ -95,6 +96,9 @@
     {{- $roles = append $roles (merge (dict "name" $login "inherit" false) $restrictedRole) }}
   {{- end }}
 {{- end }}
+{{- if $leaseSigner }}
+  {{- $roles = append $roles (merge (dict "name" "iori_db_order_lease" "inherit" true "inRoles" (list "iori_openbao_lease_signer")) $restrictedRole) }}
+{{- end }}
 {{- $managedRoles := list }}
 {{- $certificateUsers := list "iori_migrate" }}
 {{- range $role := $roles }}
@@ -131,6 +135,13 @@
     {{- $componentHBA = append $componentHBA (printf "hostssl iori +iori_db_order_%s ${podselector:%s} cert map=%s" (index $side 1) $component $map) }}
     {{- $ident = append $ident (printf "%s %s /^iori_dbo_%s_[0-9a-f]{48}$" $map $cn (index $side 2)) }}
   {{- end }}
+{{- end }}
+{{- if $leaseSigner }}
+  {{- $name := "iori-openbao-binding-lease" }}
+  {{- $labels := dict "app.kubernetes.io/name" $name "app.kubernetes.io/instance" $.Release.Name }}
+  {{- $podSelectors = append $podSelectors (dict "name" $name "selector" (dict "matchLabels" $labels)) }}
+  {{- $componentHBA = append $componentHBA (printf "hostssl iori iori_db_order_lease ${podselector:%s} cert" $name) }}
+  {{- $directUsers = without $directUsers "iori_db_order_lease" }}
 {{- end }}
 {{- if has "iori_vault_projection_proof" $certificateUsers }}
   {{- $proof := "iori-vault-projection-proof" }}

@@ -15,12 +15,55 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
 	"github.com/PRO-Robotech/iori/internal/referencemeta"
 )
+
+func TestOpenBaoBindingLeaseRejectsOverlappingCallerIdentities(t *testing.T) {
+	reader := openBaoLeaseCallerConfiguration{URI: leaseReaderURI, SPKISHA256: strings.Repeat("1", 64)}
+	workload := openBaoLeaseCallerConfiguration{URI: leaseProxyURI + "binding-lease", SPKISHA256: strings.Repeat("2", 64)}
+	data := openBaoDataLeaseCallerConfiguration{URI: leaseProxyURI + "data-lease", SPKISHA256: strings.Repeat("3", 64)}
+	for _, test := range []struct {
+		name    string
+		change  func(*openBaoLeaseCallerConfiguration, *openBaoDataLeaseCallerConfiguration)
+		message string
+	}{
+		{"binding URI", func(w *openBaoLeaseCallerConfiguration, d *openBaoDataLeaseCallerConfiguration) { w.URI = reader.URI }, "separate enrolled workload caller"},
+		{"binding pin", func(w *openBaoLeaseCallerConfiguration, d *openBaoDataLeaseCallerConfiguration) {
+			w.SPKISHA256 = reader.SPKISHA256
+		}, "separate enrolled workload caller"},
+		{"data URI", func(w *openBaoLeaseCallerConfiguration, d *openBaoDataLeaseCallerConfiguration) { d.URI = w.URI }, "separate enrolled caller"},
+		{"data pin", func(w *openBaoLeaseCallerConfiguration, d *openBaoDataLeaseCallerConfiguration) {
+			d.SPKISHA256 = w.SPKISHA256
+		}, "separate enrolled caller"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			binding, broker := workload, data
+			test.change(&binding, &broker)
+			cfg := map[string]any{
+				"version": 1, "installationId": "installation", "timeout": "1s",
+				"caller": reader, "workloadBindingCaller": binding, "dataCaller": broker,
+			}
+			raw, err := json.Marshal(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(t.TempDir(), "lease.json")
+			if err := os.WriteFile(path, raw, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := OpenOpenBaoBindingLeaseOwner(t.Context(), path); err == nil || !strings.Contains(err.Error(), test.message) {
+				t.Fatalf("expected %q, got %v", test.message, err)
+			}
+		})
+	}
+}
 
 func TestOpenBaoBindingLeaseRejectsExpiredEstablishedPeer(t *testing.T) {
 	uri, err := url.Parse("spiffe://iori.local/ns/prt-iori/sa/iori-database-reference-owner")
@@ -43,7 +86,7 @@ func TestOpenBaoBindingLeaseRejectsExpiredEstablishedPeer(t *testing.T) {
 		PeerCertificates: []*x509.Certificate{leaf}, VerifiedChains: [][]*x509.Certificate{{leaf, ca}},
 	}
 	var received int
-	handler := openBaoBindingLeaseHandler("installation", peer, time.Second, func(_ context.Context,
+	handler := openBaoBindingLeaseHandler("installation", []referencemeta.DatabaseOwnerPeer{peer}, time.Second, func(_ context.Context,
 		request dborderowner.OpenBaoBindingFenceRequest) (dborderowner.OpenBaoBindingSignedFenceLease, error) {
 		received++
 		return dborderowner.OpenBaoBindingSignedFenceLease{Lease: dborderowner.OpenBaoBindingFenceLease{Request: request}}, nil

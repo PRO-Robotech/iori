@@ -17,4 +17,8 @@
 {{ $content }}
   {{- end -}}
 {{- end -}}
+{{- with (include "iori.openBaoBindingLease" $root | trim) }}
+---
+{{ . }}
+{{- end -}}
 {{- end -}}

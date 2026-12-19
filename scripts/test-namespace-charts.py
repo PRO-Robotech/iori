@@ -281,6 +281,9 @@ class NamespaceChartTests(unittest.TestCase):
                 if kind == "Job" and "helm.sh/hook" not in doc["metadata"].get("annotations", {})}
         expected_jobs = {(name, count) for ns, name, owner_ns, owner, count in acceptance.INSTALL_JOBS
                          if ns == owner_ns == item.namespace and owner == item.release}
+        if domain == "iori" and (values or {}).get("openBaoBindingLease", {}).get("enabled"):
+            initializer, = [name for name, _ in jobs if re.fullmatch(r"iori-d5-lease-key-initializer-[0-9a-f]{10}", name)]
+            expected_jobs.add((initializer, 1))
         self.assertEqual(jobs, expected_jobs, domain)
         return resources
 
@@ -597,18 +600,14 @@ class NamespaceChartTests(unittest.TestCase):
         service_key = ("Service", "iori-vault-workload-route")
         guard_port = {"name": "https", "port": 443, "targetPort": "workload-guard", "protocol": "TCP"}
         self.assertEqual(baseline[service_key]["spec"]["ports"], [guard_port])
+        signer = "iori-openbao-binding-lease"
+        self.assertNotIn(("Deployment", signer), baseline)
+        self.assertFalse(any(role["name"] == "iori_db_order_lease"
+                             for role in baseline["Cluster", "iori-postgres"]["spec"]["managed"]["roles"]))
         values["proxy"] = {"databaseWorkload": {"enabled": True, "componentId": "app"}}
-        self.render("iori", values=values, error="requires the installed immutable iori-database-workload-public")
-        ns = "/api/v1/namespaces/prt-iori/configmaps/"
-        self.server.documents[ns + "iori-database-workload-public"] = publication(
-            "prt-iori", "database-platform", "iori-database-workload-public",
-            {name: pem(name) for name in ("declaration.crt", "provisioner.crt", "verifier-leaf.crt", "provider-server.crt",
-                                         "lease-server.crt", "openbao-server-chain.crt")})
-        self.render("iori", values=values, error="requires the ready D5 lease key receipt")
-        receipt = publication("prt-iori", "database-platform", "iori-d5-lease-key",
-                              {"phase": "ready", "ed25519": "a" * 42 + "A"})
-        receipt["metadata"]["annotations"]["iori.pro-robotech.io/installation-id"] = applications.INSTALLATION
-        self.server.documents[ns + "iori-d5-lease-key"] = receipt
+        self.render("iori", values=values, error="requires openBaoBindingLease.enabled in the same Kind installation")
+        values["openBaoBindingLease"] = {"enabled": True}
+        baseline = self.render("iori", values={key: value for key, value in values.items() if key != "proxy"})
         docs = self.render("iori", values=values)
 
         # The opt-in adds a port to the installed private Service and does
@@ -684,6 +683,71 @@ class NamespaceChartTests(unittest.TestCase):
             "tls-iori-proxy-server", "tls-iori-proxy-internal-client", "tls-iori-proxy-to-kaname-client",
         })
         self.assertNotIn("tls-iori-database-lease-server", identities)
+        for role in ("binding", "data"):
+            certificate = f"tls-iori-proxy-to-database-{role}-lease-client"
+            self.assertEqual(identities[certificate], [
+                {"key": "tls.crt", "path": f"{role}.crt"},
+                {"key": "tls.key", "path": f"{role}.key"},
+            ])
+        self.assertEqual(config["bindingProbeTokenFile"], f"{mounts[mode]}/binding-probe-token")
+        self.assertEqual(config["data"]["probeTokenFile"], f"{mounts[mode]}/data-probe-token")
+        self.assertEqual(config["bindingClientCertificateFile"], f"{mounts[mode]}/binding.crt")
+        self.assertEqual(config["data"]["lease"]["clientCertificateFile"], f"{mounts[mode]}/data.crt")
+
+        def signer_material(resources):
+            pod = resources["Deployment", signer]["spec"]["template"]["spec"]
+            material, = [volume for volume in pod["volumes"] if volume["name"] == "material"]
+            projected = material["projected"]["sources"]
+            config = resources["ConfigMap", projected[0]["configMap"]["name"]]["data"]["config.json"]
+            return pod, projected, json.loads(config)
+
+        _, _, baseline_signer = signer_material(baseline)
+        signer_pod, signer_sources, signer_config = signer_material(docs)
+        self.assertNotIn("workloadBindingCaller", baseline_signer)
+        self.assertNotIn("dataCaller", baseline_signer)
+        self.assertEqual(signer_config["caller"], baseline_signer["caller"])
+        self.assertEqual(signer_config["listen"], baseline_signer["listen"])
+        self.assertEqual([container["name"] for container in signer_pod["initContainers"]], ["openbao-d5-key-agent"])
+        self.assertFalse(signer_pod["automountServiceAccountToken"])
+        signer_mount = "/var/run/iori/openbao-binding-lease"
+        self.assertIn({"name": "material", "mountPath": signer_mount, "readOnly": True},
+                      signer_pod["containers"][0]["volumeMounts"])
+        projected_pins = []
+        for role, field in (("binding", "workloadBindingCaller"), ("data", "dataCaller")):
+            client = f"iori-proxy-to-database-{role}-lease"
+            pin = f"{client}-client.spki.sha256"
+            projected_pins.append({"key": pin, "path": pin})
+            self.assertEqual(signer_config[field], {
+                "uri": f"spiffe://iori-kind.local/ns/prt-iori/sa/{client}",
+                "spkiSha256File": f"{signer_mount}/{pin}",
+            })
+        pins, = [source["configMap"]["items"] for source in signer_sources
+                 if source.get("configMap", {}).get("name") == "iori-d5-proxy-lease-public"]
+        self.assertCountEqual(pins, projected_pins)
+        self.assertFalse({source["secret"]["name"] for source in signer_sources if "secret" in source}
+                         & {"tls-iori-proxy-to-database-binding-lease-client", "tls-iori-proxy-to-database-data-lease-client"})
+        signer_policy = docs["NetworkPolicy", signer]["spec"]
+        self.assertEqual(signer_policy["egress"], baseline["NetworkPolicy", signer]["spec"]["egress"])
+        guard_labels = docs[service_key]["spec"]["selector"]
+        self.assertEqual(signer_policy["ingress"], baseline["NetworkPolicy", signer]["spec"]["ingress"] + [{
+            "from": [{"podSelector": {"matchLabels": guard_labels}}],
+            "ports": [{"protocol": "TCP", "port": 8443}],
+        }])
+        self.assertIn({"to": [{"podSelector": docs["Deployment", signer]["spec"]["selector"]}],
+                       "ports": [{"protocol": "TCP", "port": 8443}]},
+                      docs["NetworkPolicy", "iori-proxy"]["spec"]["egress"])
+        wal = projected_config("postgres-wal")
+        self.assertEqual(wal["allowedCallers"]["leaseSigner"], {
+            "uri": "spiffe://iori-kind.local/ns/prt-iori/sa/iori-openbao-binding-lease",
+            "spkiSha256File": "/var/run/iori/wal-owner/d5-signer-wal.spki.sha256",
+        })
+        cluster = docs["Cluster", "iori-postgres"]["spec"]
+        role, = [role for role in cluster["managed"]["roles"] if role["name"] == "iori_db_order_lease"]
+        self.assertEqual(role, {"name": "iori_db_order_lease", "login": True, "inherit": True, "disablePassword": True,
+                                "inRoles": ["iori_openbao_lease_signer"],
+                                **{key: False for key in ("superuser", "createdb", "createrole", "replication", "bypassrls")}})
+        self.assertEqual([rule for rule in cluster["postgresql"]["pg_hba"] if "iori_db_order_lease" in rule],
+                         [f"hostssl iori iori_db_order_lease ${{podselector:{signer}}} cert"])
         ingress = docs["NetworkPolicy", "iori-proxy"]["spec"]["ingress"]
         rule, = [rule for rule in ingress if rule["ports"] == [{"protocol": "TCP", "port": "db-metadata"}]]
         self.assertEqual({peer["podSelector"]["matchLabels"]["app.kubernetes.io/name"] for peer in rule["from"]},

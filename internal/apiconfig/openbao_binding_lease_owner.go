@@ -24,39 +24,71 @@ import (
 )
 
 type openBaoBindingLeaseOwnerConfiguration struct {
-	Version              int                                  `json:"version"`
-	InstallationID       string                               `json:"installationId"`
-	Listen               ControllerListener                   `json:"listen"`
-	Caller               openBaoLeaseCallerConfiguration      `json:"caller"`
-	DataCaller           *openBaoDataLeaseCallerConfiguration `json:"dataCaller,omitempty"`
-	Timeout              Duration                             `json:"timeout"`
-	Database             Database                             `json:"database"`
-	WAL                  WALConfig                            `json:"wal"`
-	SigningSeedFile      string                               `json:"signingSeedFile"`
-	SigningPublicKeyFile string                               `json:"signingPublicKeyFile"`
+	Version               int                                  `json:"version"`
+	InstallationID        string                               `json:"installationId"`
+	Listen                ControllerListener                   `json:"listen"`
+	Caller                openBaoLeaseCallerConfiguration      `json:"caller"`
+	WorkloadBindingCaller *openBaoLeaseCallerConfiguration     `json:"workloadBindingCaller,omitempty"`
+	DataCaller            *openBaoDataLeaseCallerConfiguration `json:"dataCaller,omitempty"`
+	Timeout               Duration                             `json:"timeout"`
+	Database              Database                             `json:"database"`
+	WAL                   WALConfig                            `json:"wal"`
+	SigningSeedFile       string                               `json:"signingSeedFile"`
+	SigningPublicKeyFile  string                               `json:"signingPublicKeyFile"`
 }
 
 type openBaoLeaseCallerConfiguration struct {
-	URI        string `json:"uri"`
-	SPKISHA256 string `json:"spkiSha256"`
+	URI            string `json:"uri"`
+	SPKISHA256     string `json:"spkiSha256,omitempty"`
+	SPKISHA256File string `json:"spkiSha256File,omitempty"`
 }
 
 type openBaoDataLeaseCallerConfiguration struct {
-	URI          string `json:"uri"`
-	SPKISHA256   string `json:"spkiSha256"`
-	ClientCAFile string `json:"clientCAFile,omitempty"`
+	URI            string `json:"uri"`
+	SPKISHA256     string `json:"spkiSha256,omitempty"`
+	SPKISHA256File string `json:"spkiSha256File,omitempty"`
+	ClientCAFile   string `json:"clientCAFile,omitempty"`
 }
 
-func (c openBaoLeaseCallerConfiguration) peer(role referencemeta.DatabaseOwnerRole) (referencemeta.DatabaseOwnerPeer, error) {
-	pin, err := ownerFingerprint(c.SPKISHA256)
+const (
+	leasePinMount  = "/var/run/iori/openbao-binding-lease/"
+	leaseReaderURI = "spiffe://iori-kind.local/database-reference/lease"
+	leaseProxyURI  = "spiffe://iori-kind.local/ns/prt-iori/sa/iori-proxy-to-database-"
+)
+
+func (c openBaoLeaseCallerConfiguration) peer(role referencemeta.DatabaseOwnerRole, uri, key string) (referencemeta.DatabaseOwnerPeer, error) {
+	value := c.SPKISHA256
+	if c.SPKISHA256File != "" {
+		if c.URI != uri || value != "" || c.SPKISHA256File != leasePinMount+key {
+			return referencemeta.DatabaseOwnerPeer{}, errors.New("invalid projected OpenBao binding lease caller")
+		}
+		var err error
+		value, err = readProjectedLeasePin(c.SPKISHA256File)
+		if err != nil {
+			return referencemeta.DatabaseOwnerPeer{}, err
+		}
+	}
+	pin, err := ownerFingerprint(value)
 	if err != nil || pin == ([sha256.Size]byte{}) || !ownerhttp.ValidPeerURI(c.URI) {
 		return referencemeta.DatabaseOwnerPeer{}, errors.New("invalid OpenBao binding lease caller")
 	}
 	return referencemeta.DatabaseOwnerPeer{Role: role, URI: c.URI, SPKISHA256: pin}, nil
 }
 
+func readProjectedLeasePin(path string) (string, error) {
+	raw, err := readMaterial(path, sha256.Size*2, false)
+	if err != nil {
+		return "", errors.New("could not read the projected OpenBao lease caller pin")
+	}
+	value := string(raw)
+	if _, valid := canonicalPublicPin(value, false); !valid {
+		return "", errors.New("invalid projected OpenBao lease caller pin")
+	}
+	return value, nil
+}
+
 // OpenOpenBaoBindingLeaseOwner exposes the installation's signing identity
-// over mTLS to the database reference owner and the separately enrolled data broker.
+// over mTLS to enrolled binding readers and the separate data broker.
 func OpenOpenBaoBindingLeaseOwner(ctx context.Context, path string) (*http.Server, func(), error) {
 	raw, err := readMaterial(path, maxConfigSize, false)
 	if err != nil {
@@ -68,18 +100,34 @@ func OpenOpenBaoBindingLeaseOwner(ctx context.Context, path string) (*http.Serve
 		return nil, nil, err
 	}
 	timeout := cfg.Timeout.Value()
-	caller, err := cfg.Caller.peer(referencemeta.DatabaseDeclarationRole)
+	caller, err := cfg.Caller.peer(referencemeta.DatabaseDeclarationRole, leaseReaderURI, "d5-lease-client.spki.sha256")
 	if cfg.Version != 1 || !installationIDPattern.MatchString(cfg.InstallationID) || timeout <= 0 || timeout > 3*time.Second || err != nil {
 		return nil, nil, errors.New("invalid OpenBao binding lease installation or caller")
 	}
 	peers := []referencemeta.DatabaseOwnerPeer{caller}
+	if cfg.WorkloadBindingCaller != nil {
+		workload, err := cfg.WorkloadBindingCaller.peer(referencemeta.DatabaseDeclarationRole,
+			leaseProxyURI+"binding-lease", "iori-proxy-to-database-binding-lease-client.spki.sha256")
+		if err != nil || workload.URI == caller.URI || workload.SPKISHA256 == caller.SPKISHA256 {
+			return nil, nil, errors.New("OpenBao binding lease requires a separate enrolled workload caller")
+		}
+		peers = append(peers, workload)
+	}
+	bindingCallers := peers
 	var dataCaller referencemeta.DatabaseOwnerPeer
 	var dataCAFile string
 	if cfg.DataCaller != nil {
-		dataProfile := openBaoLeaseCallerConfiguration{URI: cfg.DataCaller.URI, SPKISHA256: cfg.DataCaller.SPKISHA256}
-		dataCaller, err = dataProfile.peer(referencemeta.DatabaseVerifierRole)
-		if err != nil || dataCaller.URI == caller.URI || dataCaller.SPKISHA256 == caller.SPKISHA256 {
+		dataProfile := openBaoLeaseCallerConfiguration{URI: cfg.DataCaller.URI, SPKISHA256: cfg.DataCaller.SPKISHA256,
+			SPKISHA256File: cfg.DataCaller.SPKISHA256File}
+		dataCaller, err = dataProfile.peer(referencemeta.DatabaseVerifierRole,
+			leaseProxyURI+"data-lease", "iori-proxy-to-database-data-lease-client.spki.sha256")
+		if err != nil {
 			return nil, nil, errors.New("OpenBao data lease requires a separate enrolled caller")
+		}
+		for _, binding := range bindingCallers {
+			if dataCaller.URI == binding.URI || dataCaller.SPKISHA256 == binding.SPKISHA256 {
+				return nil, nil, errors.New("OpenBao data lease requires a separate enrolled caller")
+			}
 		}
 		peers = append(peers, dataCaller)
 		dataCAFile = cfg.DataCaller.ClientCAFile
@@ -103,9 +151,9 @@ func OpenOpenBaoBindingLeaseOwner(ctx context.Context, path string) (*http.Serve
 	}
 	reserved := []string{caller.URI, walTLS.PeerURI}
 	var extraPins [][sha256.Size]byte
-	if cfg.DataCaller != nil {
-		reserved = append(reserved, dataCaller.URI)
-		extraPins = append(extraPins, dataCaller.SPKISHA256)
+	for _, peer := range peers[1:] {
+		reserved = append(reserved, peer.URI)
+		extraPins = append(extraPins, peer.SPKISHA256)
 	}
 	if err := databaseReferenceSeparateIdentities(reserved, caller.SPKISHA256, signingPublic, identities, extraPins); err != nil {
 		return nil, nil, errors.New("OpenBao binding lease requires independent transport and signing identities")
@@ -129,7 +177,7 @@ func OpenOpenBaoBindingLeaseOwner(ctx context.Context, path string) (*http.Serve
 		signer.Close()
 		return nil, nil, err
 	}
-	metadata := openBaoBindingLeaseHandler(cfg.InstallationID, caller, timeout, signer.Sign)
+	metadata := openBaoBindingLeaseHandler(cfg.InstallationID, bindingCallers, timeout, signer.Sign)
 	var data http.Handler
 	if cfg.DataCaller != nil {
 		data = openBaoDataLeaseHandler(cfg.InstallationID, dataCaller, timeout, func(scope dborderowner.Scope) (databaseDataLeaseRegistry, error) {
@@ -215,7 +263,7 @@ func loadD5LeasePublicKey(path string) (ed25519.PublicKey, error) {
 	return public, nil
 }
 
-func openBaoBindingLeaseHandler(installation string, caller referencemeta.DatabaseOwnerPeer, timeout time.Duration, sign func(context.Context,
+func openBaoBindingLeaseHandler(installation string, callers []referencemeta.DatabaseOwnerPeer, timeout time.Duration, sign func(context.Context,
 	dborderowner.OpenBaoBindingFenceRequest) (dborderowner.OpenBaoBindingSignedFenceLease, error),
 ) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -229,7 +277,7 @@ func openBaoBindingLeaseHandler(installation string, caller referencemeta.Databa
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		if !validOpenBaoLeaseCaller(r.TLS, caller) {
+		if !validOpenBaoLeaseCaller(r.TLS, callers...) {
 			http.Error(w, "forbidden", http.StatusForbidden)
 			return
 		}
@@ -252,7 +300,7 @@ func openBaoBindingLeaseHandler(installation string, caller referencemeta.Databa
 			http.Error(w, "lease denied", http.StatusForbidden)
 		case err != nil:
 			http.Error(w, "lease authority unavailable", http.StatusServiceUnavailable)
-		case !validOpenBaoLeaseCaller(r.TLS, caller):
+		case !validOpenBaoLeaseCaller(r.TLS, callers...):
 			http.Error(w, "forbidden", http.StatusForbidden)
 		default:
 			w.Header().Set("Content-Type", "application/json")
@@ -281,10 +329,16 @@ func readOpenBaoLeaseRequest(w http.ResponseWriter, r *http.Request, limit int64
 	return raw, true
 }
 
-func validOpenBaoLeaseCaller(state *tls.ConnectionState, caller referencemeta.DatabaseOwnerPeer) bool {
+func validOpenBaoLeaseCaller(state *tls.ConnectionState, callers ...referencemeta.DatabaseOwnerPeer) bool {
 	if state == nil || state.Version != tls.VersionTLS13 || !ownerhttp.PeerValidAt(*state, time.Now()) {
 		return false
 	}
 	leaf := state.PeerCertificates[0]
-	return sha256.Sum256(leaf.RawSubjectPublicKeyInfo) == caller.SPKISHA256 && ownerhttp.MatchesPeerURI(leaf, caller.URI)
+	pin := sha256.Sum256(leaf.RawSubjectPublicKeyInfo)
+	for _, caller := range callers {
+		if pin == caller.SPKISHA256 && ownerhttp.MatchesPeerURI(leaf, caller.URI) {
+			return true
+		}
+	}
+	return false
 }

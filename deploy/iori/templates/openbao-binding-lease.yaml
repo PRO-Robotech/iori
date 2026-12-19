@@ -1,4 +1,9 @@
-{{- $owner := .Values.openBaoBindingLease | default dict -}}
+{{- if not (.Values.kindApplication | default dict).enabled -}}
+{{- include "iori.openBaoBindingLease" . -}}
+{{- end -}}
+
+{{- define "iori.openBaoBindingLease" -}}
+{{- $owner := deepCopy (.Values.openBaoBindingLease | default dict) -}}
 {{- include "iori.d5RejectInlineMaterial" (dict "owner" $owner "name" "openBaoBindingLease") -}}
 {{- if and (hasKey $owner "enabled") (not (kindIs "bool" $owner.enabled)) -}}
   {{- fail "openBaoBindingLease.enabled must be a boolean" -}}
@@ -19,29 +24,75 @@
                  (or (not $reader.enabled) (eq $readerRelease .Release.Name))) -}}
   {{- fail "openBaoBindingLease requires an exact installation, database reference release and database order release" -}}
 {{- end -}}
-{{- $orderInstaller := include "iori.databaseOrderInstallMaterial" (dict "root" . "releaseName" $orderRelease "readerRelease" $readerRelease) | fromJson -}}
+{{- $unified := include "iori.kindUnifiedWALInstallation" . -}}
+{{- $orderInstaller := dict -}}
+{{- if $unified -}}
+  {{- if not (and .Values.kindApplication.enabled .Values.databaseOrder.bootstrap .Values.walOwner.enabled
+                  (include "iori.kindUnifiedWALTemplateIdentity" .) (not $owner.databaseOrderReleaseName)) -}}
+    {{- fail "the unified OpenBao lease signer requires the original Kind database order and WAL bootstrap" -}}
+  {{- end -}}
+  {{- $image := .Values.kindApplication.images.adapter -}}
+  {{- $revision := .Values.kindApplication.sourceRevision -}}
+  {{- $kube := .Values.proxy.fence.kubernetes -}}
+  {{- if not (and (eq ($owner.image | default $image) $image) (eq ($owner.sourceRevision | default $revision) $revision)
+                  (deepEqual ($owner.bootstrapKubernetes | default $kube) $kube)) -}}
+    {{- fail "the unified OpenBao lease signer requires the installed adapter and Kubernetes endpoint" -}}
+  {{- end -}}
+  {{- $_ := mergeOverwrite $owner (dict "image" $image "sourceRevision" $revision "bootstrapKubernetes" $kube) -}}
+{{- else -}}
+  {{- if (.Values.kindApplication | default dict).enabled -}}
+    {{- fail "the Kind OpenBao lease signer requires the unified application installation" -}}
+  {{- end -}}
+  {{- $orderInstaller = include "iori.databaseOrderInstallMaterial" (dict "root" . "releaseName" $orderRelease "readerRelease" $readerRelease) | fromJson -}}
+{{- end -}}
 {{- $ingress := dict "app.kubernetes.io/name" "iori-database-reference-owner" "app.kubernetes.io/instance" $readerRelease -}}
 {{- $ca := include "iori.openBaoAgentCA" . -}}
-{{- $pins := include "iori.d5CertificatePins" . | fromJson -}}
 {{- $keyAgent := include "iori.d5LeaseKeyAgentInputs" (dict "role" "iori-d5-lease-signer" "file" "signing.seed"
     "path" "platform-secrets/data/prt-iori/d5-lease-signing-seed/v1" "ca" $ca) | fromJson -}}
 {{- $config := dict "signingSeedFile" "/var/run/iori/d5-agent/signing.seed" "signingPublicKeyFile" "/var/run/iori/d5-key-receipt/ed25519" -}}
-{{- $readerPin := dig "openBao" "leasePublicKey" "" $reader -}}
-{{- $pin := $owner.expectedSigningPublicKey | default $readerPin -}}
-{{- if and $pin (or (not (regexMatch `^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$` $pin)) (and $readerPin (ne $readerPin $pin))) -}}
+{{- $mount := "/var/run/iori/openbao-binding-lease" -}}
+{{- $readerPin := "" -}}
+{{- $readerPinFile := "" -}}
+{{- $projected := list -}}
+{{- $extraIngress := list -}}
+{{- if $unified -}}
+  {{- $readerPinFile = printf "%s/d5-lease-client.spki.sha256" $mount -}}
+  {{- $projected = append $projected (dict "configMap" (dict "name" "iori-d5-certificates-public" "items"
+        (list (dict "key" "d5-lease-client.spki.sha256" "path" "d5-lease-client.spki.sha256")))) -}}
+  {{- if (.Values.proxy.databaseWorkload | default dict).enabled -}}
+    {{- $items := list -}}
+    {{- range $field, $id := dict "workloadBindingCaller" "iori-proxy-to-database-binding-lease-client"
+                                 "dataCaller" "iori-proxy-to-database-data-lease-client" -}}
+      {{- $key := printf "%s.spki.sha256" $id -}}
+      {{- $uri := printf "spiffe://iori-kind.local/ns/prt-iori/sa/%s" (trimSuffix "-client" $id) -}}
+      {{- $_ := set $config $field (dict "uri" $uri "spkiSha256File" (printf "%s/%s" $mount $key)) -}}
+      {{- $items = append $items (dict "key" $key "path" $key) -}}
+    {{- end -}}
+    {{- $projected = append $projected (dict "configMap" (dict "name" "iori-d5-proxy-lease-public" "items" $items)) -}}
+    {{- $proxy := dict "podSelector" (dict "matchLabels" (include "iori.workloadGuardLabels" . | fromJson)) -}}
+    {{- $extraIngress = list (dict "from" (list $proxy) "ports" (list (dict "protocol" "TCP" "port" 8443))) -}}
+  {{- end -}}
+{{- else -}}
+  {{- $pins := include "iori.d5CertificatePins" . | fromJson -}}
+  {{- $readerPin = get $pins "d5-lease-client.spki.sha256" -}}
+{{- end -}}
+{{- $readerKey := dig "openBao" "leasePublicKey" "" $reader -}}
+{{- $pin := $owner.expectedSigningPublicKey | default $readerKey -}}
+{{- if and $pin (or (not (regexMatch `^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$` $pin)) (and $readerKey (ne $readerKey $pin))) -}}
   {{- fail "the D5 lease signer requires the canonical public key pinned by its reader" -}}
 {{- end -}}
 {{- include "iori.d5LeaseKeyBootstrap" (dict "root" . "owner" $owner "ca" $ca "pin" $pin) }}
 ---
 {{- include "iori.databaseReferenceAdapter" (dict "root" . "owner" $owner "name" "iori-openbao-binding-lease" "mode" "openbao-binding-lease"
-    "callerUri" "spiffe://iori-kind.local/database-reference/lease" "callerPin" (get $pins "d5-lease-client.spki.sha256")
+    "callerUri" "spiffe://iori-kind.local/database-reference/lease" "callerPin" $readerPin "callerPinFile" $readerPinFile
     "servingLeaf" "d5-lease-server" "clientAuthority" "d5-lease-client" "walLeaf" "d5-signer-wal"
-    "mount" "/var/run/iori/openbao-binding-lease" "namespace" .Release.Namespace "releaseName" .Release.Name
+    "mount" $mount "namespace" .Release.Namespace "releaseName" .Release.Name
     "clusterName" .Values.postgresql.name "postgresEnabled" .Values.postgresql.enabled
     "walAdmissionEnabled" .Values.walAdmission.enabled "walProfile" .Values.walAdmission.profile "walWorkload" (include "iori.walOwnerWorkload" .)
     "installationId" .Values.installationId "dbUser" "iori_db_order_lease"
-    "config" $config "d5KeyAgent" $keyAgent "ingress" $ingress
-    "databaseOrderInstall" $orderInstaller) }}
+    "config" $config "d5KeyAgent" $keyAgent "ingress" $ingress "extraIngress" $extraIngress "projectedSources" $projected
+    "databaseOrderInstall" $orderInstaller "unifiedLease" $unified) }}
+{{- end }}
 {{- end }}
 
 {{- define "iori.d5LeaseKeyBootstrap" -}}
