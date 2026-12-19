@@ -63,21 +63,25 @@ func ReconcileBaoDatabaseEnrollment(ctx context.Context, cfg DatabaseEnrollmentR
 }
 
 func newDatabaseEnrollmentBao(ctx context.Context, cfg DatabaseEnrollmentReconcileConfig) (baoClient, error) {
-	var none baoClient
 	if ctx == nil || ctx.Err() != nil || cfg.Confirm == nil || cfg.KubernetesJWT == nil {
-		return none, errors.New("OpenBao database enrollment requires live scope and Kubernetes authorities")
+		return baoClient{}, errors.New("OpenBao database enrollment requires live scope and Kubernetes authorities")
 	}
-	origin, err := url.Parse(cfg.OpenBaoOrigin)
+	return databaseEnrollmentBao(cfg.OpenBaoOrigin, cfg.TLSCA)
+}
+
+func databaseEnrollmentBao(configuredOrigin string, tlsCA []byte) (baoClient, error) {
+	var none baoClient
+	origin, err := url.Parse(configuredOrigin)
 	if err != nil || origin.Scheme != "https" || origin.Hostname() == "" || origin.User != nil ||
-		cfg.OpenBaoOrigin != "https://"+origin.Host || origin.Host[len(origin.Host)-1] == ':' {
+		configuredOrigin != "https://"+origin.Host || origin.Host[len(origin.Host)-1] == ':' {
 		return none, errors.New("invalid OpenBao database enrollment HTTPS origin")
 	}
-	roots, err := openBaoCARoots(cfg.TLSCA, time.Now())
+	roots, err := openBaoCARoots(tlsCA, time.Now())
 	if err != nil {
 		return none, err
 	}
 	client := newAPIClient(roots, origin.Hostname())
-	return baoClient{origin: cfg.OpenBaoOrigin, http: client}, nil
+	return baoClient{origin: configuredOrigin, http: client}, nil
 }
 
 func reconcileBaoDatabaseEnrollment(ctx context.Context, bao baoClient, cfg DatabaseEnrollmentReconcileConfig,
@@ -185,12 +189,16 @@ func confirmDatabaseEnrollment(ctx context.Context, cfg DatabaseEnrollmentReconc
 	start := time.Now()
 	fact, err := cfg.Confirm(ctx, desired.Scope, desired.Generation)
 	now := time.Now()
-	if err != nil || ctx.Err() != nil || fact.Scope != desired.Scope || fact.EnrollmentGeneration != desired.Generation ||
-		!jwsv1.ValidID(fact.AssignmentID) || fact.AssignmentGeneration <= 0 || fact.AssignmentRevision <= 0 ||
-		fact.WALGeneration == 0 || fact.ObservedAt.Before(start) || fact.ObservedAt.After(now) || !now.Before(fact.ValidUntil) {
+	if err != nil || ctx.Err() != nil || !fact.valid(desired.Scope, desired.Generation, start, now) {
 		return DatabaseEnrollmentConfirmation{}, errors.Join(errors.New("OpenBao database enrollment needs a fresh WAL-confirmed Environment assignment"), ctx.Err())
 	}
 	return fact, nil
+}
+
+func (fact DatabaseEnrollmentConfirmation) valid(scope dborderowner.Scope, generation string, start, now time.Time) bool {
+	return fact.Scope == scope && fact.EnrollmentGeneration == generation && jwsv1.ValidID(fact.AssignmentID) &&
+		fact.AssignmentGeneration > 0 && fact.AssignmentRevision > 0 && fact.WALGeneration > 0 &&
+		!fact.ObservedAt.Before(start) && !fact.ObservedAt.After(now) && now.Before(fact.ValidUntil)
 }
 
 func (b baoClient) loginDatabaseEnrollment(ctx context.Context, cfg DatabaseEnrollmentReconcileConfig,

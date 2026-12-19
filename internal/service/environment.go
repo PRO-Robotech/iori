@@ -27,6 +27,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/access"
 	"github.com/PRO-Robotech/iori/internal/apierror"
 	"github.com/PRO-Robotech/iori/internal/databaseidentity"
+	"github.com/PRO-Robotech/iori/internal/registrationversion"
 	"github.com/PRO-Robotech/iori/internal/registry"
 	"github.com/PRO-Robotech/iori/internal/spec"
 	"github.com/PRO-Robotech/iori/internal/store"
@@ -77,7 +78,7 @@ type SpecRules struct {
 // DatabaseOffer confirms the exact class for this Environment and actor. A
 // zero expiry is a definitive denial. A nonzero expiry bounds a positive
 // provider observation.
-type DatabaseOffer func(ctx context.Context, actor access.Actor, address store.Address, rpc, class string) (time.Time, error)
+type DatabaseOffer func(ctx context.Context, actor access.Actor, address store.Address, environmentVersion time.Time, rpc, class string) (time.Time, error)
 
 func (r SpecRules) writeVersion(input *ioriv1.ApplicationSpec) int64 {
 	if r.SelectWriteVersion != nil {
@@ -325,7 +326,7 @@ func (s *Service) ValidateSpec(ctx context.Context, request *ioriv1.ValidateSpec
 		if err != nil {
 			return nil, storageError(err)
 		}
-		offerUntil, err = s.authorizeDatabaseRequests(ctx, caller.actor, env.Address, ioriv1.EnvironmentService_ValidateSpec_FullMethodName, current, orders)
+		offerUntil, err = s.authorizeDatabaseRequests(ctx, caller.actor, env, ioriv1.EnvironmentService_ValidateSpec_FullMethodName, current, orders)
 		if err != nil {
 			if errors.Is(err, store.ErrDatabaseRequestsImmutable) {
 				return nil, databaseRequestsImmutable("")
@@ -343,6 +344,7 @@ func (s *Service) ValidateSpec(ctx context.Context, request *ioriv1.ValidateSpec
 		return nil, storageError(err)
 	}
 	if !current.Confirmed || current.Address != env.Address || current.TrustedBuild != env.TrustedBuild ||
+		(!offerUntil.IsZero() && !sameDatabaseOfferOrigin(env, current)) ||
 		current.TrustedBuildGeneration != env.TrustedBuildGeneration ||
 		!slices.Equal(current.Platforms, env.Platforms) || proofExpired(usableUntil) {
 		return nil, apierror.Dependency()
@@ -391,12 +393,12 @@ func (s *Service) ReplaceSpec(ctx context.Context, request *ioriv1.ReplaceSpecRe
 		switch {
 		case err != nil:
 			orderErr = storageError(err)
-		case !observed.Confirmed || observed.Address != env.Address:
+		case !observed.Confirmed || observed.Address != env.Address || !sameDatabaseOfferOrigin(env, observed):
 			orderErr = apierror.Dependency()
 		case databaseRequestBase(current) != proposed.ExpectedRevision:
 			orderErr = store.ErrRevisionConflict
 		default:
-			offerUntil, orderErr = s.authorizeDatabaseRequests(ctx, caller.actor, env.Address, ioriv1.EnvironmentService_ReplaceSpec_FullMethodName, current, orders)
+			offerUntil, orderErr = s.authorizeDatabaseRequests(ctx, caller.actor, env, ioriv1.EnvironmentService_ReplaceSpec_FullMethodName, current, orders)
 		}
 	}
 	// A dependency can reject the caller after initial authorization. A
@@ -528,9 +530,14 @@ func appendedDatabaseRequests(current *store.Snapshot, orders []*ioriv1.Database
 	return added, nil
 }
 
-func (s *Service) authorizeDatabaseRequests(ctx context.Context, actor access.Actor, address store.Address, rpc string,
+func sameDatabaseOfferOrigin(a, b store.Environment) bool {
+	return a.NativeSourceVersion.Equal(b.NativeSourceVersion) && a.CreatedAt.Equal(b.CreatedAt)
+}
+
+func (s *Service) authorizeDatabaseRequests(ctx context.Context, actor access.Actor, env store.Environment, rpc string,
 	current *store.Snapshot, orders []*ioriv1.DatabaseRequest,
 ) (time.Time, error) {
+	address := env.Address
 	added, err := appendedDatabaseRequests(current, orders)
 	if err != nil || len(added) == 0 {
 		return time.Time{}, err
@@ -546,7 +553,16 @@ func (s *Service) authorizeDatabaseRequests(ctx context.Context, actor access.Ac
 	if err := s.checkDatabaseRequestGrant(ctx, actor, address); err != nil {
 		return time.Time{}, err
 	}
-	expiresAt, err := s.rules.OffersDatabase(ctx, actor, address, rpc, spec.DatabaseClassPostgresSmall)
+	// Use the same immutable version as the registration adapter. The first
+	// spec may request a database before an assignment or workload exists.
+	version := env.NativeSourceVersion
+	if version.IsZero() {
+		version = env.CreatedAt.UTC().Truncate(time.Second)
+	}
+	if !env.Confirmed || !registrationversion.Valid(version) {
+		return time.Time{}, apierror.DependencyFor(apierror.SourcePostgreSQL, access.ErrUnavailable)
+	}
+	expiresAt, err := s.rules.OffersDatabase(ctx, actor, address, version, rpc, spec.DatabaseClassPostgresSmall)
 	if err != nil {
 		return time.Time{}, authorityErrorFrom(err, apierror.SourceDatabaseResolver)
 	}

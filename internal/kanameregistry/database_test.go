@@ -19,6 +19,42 @@ const databaseSource = "db-e22a81dab480a22775ec13a30f2c885c143255ab14fe596bbbd26
 
 var databaseStamp = time.Date(2026, 12, 4, 16, 12, 11, 234567000, time.FixedZone("UTC+3", 3*60*60))
 
+func TestDatabaseEnvironmentRegistrationBeforeFirstSpec(t *testing.T) {
+	want := []string{"iori_application:" + applicationID, "project:project-1", "account:account-1"}
+	var calls int
+	check, err := NewDatabaseEnvironmentRegistration(registrationRead(func(ctx context.Context, q Query) (Result, error) {
+		calls++
+		if q.Model != pin || q.Object != "iori_environment:"+environmentID || q.SourceVersion != "2026-12-04T13:12:11.234567Z" ||
+			q.AccountID != scope.AccountID || q.ProjectID != scope.ProjectID || !slices.Equal(q.Ancestors, want) {
+			t.Fatalf("inexact environment registration request: %+v", q)
+		}
+		if calls == 2 {
+			return Result{Outcome: MissingOrMismatch}, nil
+		}
+		fact := observation(q)
+		fact.ObservedAt = time.Now()
+		if calls == 3 {
+			fact.SourceVersion = "2026-12-04T13:12:11.234566Z"
+		}
+		return Result{Outcome: Confirmed, Snapshot: fact}, nil
+	}), pin, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := check(t.Context(), scope, databaseStamp); !ok || err != nil {
+		t.Fatal("valid environment not found", err)
+	}
+	if ok, err := check(t.Context(), scope, databaseStamp); ok || err != nil {
+		t.Fatal("withdrawal was not definitive", err)
+	}
+	if ok, err := check(t.Context(), scope, databaseStamp); ok || err == nil {
+		t.Fatal("accepted another reservation version")
+	}
+	if ok, err := check(t.Context(), scope, time.Time{}); ok || err == nil || calls != 3 {
+		t.Fatal("invalid reservation reached Kaname")
+	}
+}
+
 func TestDatabaseRegistrationQueriesExactNativeChild(t *testing.T) {
 	const version = "2026-12-04T13:12:11.234567Z"
 	wantParents := []string{"iori_environment:" + environmentID, "iori_application:" + applicationID, "project:project-1", "account:account-1"}

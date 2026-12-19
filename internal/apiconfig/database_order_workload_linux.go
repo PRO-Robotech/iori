@@ -20,7 +20,7 @@ import (
 )
 
 // DatabaseWorkloadRuntime binds the launch Guard and its metadata authority
-// to the same installation. Only IssueData can mint a data credential.
+// to the same installation. The broker rechecks the federated principal before cert login.
 type DatabaseWorkloadRuntime struct {
 	ComponentID      string
 	Registration     DatabaseRegistrationRuntime
@@ -28,7 +28,7 @@ type DatabaseWorkloadRuntime struct {
 	MetadataPeers    []referencemeta.DatabaseOwnerPeer
 	MetadataVerifier ReadOwner
 	Provider         OpenDatabaseProviderSession
-	IssueData        dborderowner.IssueOpenBaoDatabaseDataCredential
+	DataProfile      OpenDatabaseDataProfile
 }
 
 type databaseWorkloadOpen struct {
@@ -40,8 +40,8 @@ type databaseWorkloadOpen struct {
 // OpenDatabaseWorkloadListeners prepares both proxy listeners with a shared
 // observation and attempt ledger. The caller binds both before serving.
 func OpenDatabaseWorkloadListeners(ctx context.Context, path string, config DatabaseWorkloadRuntime) (guard, metadata *http.Server, release func(), err error) {
-	if config.Provider == nil || config.IssueData == nil || config.Registration.ResolveWorkload != nil ||
-		config.Registration.Probe != nil || len(config.Registration.Workloads) != 0 {
+	if config.Provider == nil || config.DataProfile == nil || config.Registration.ResolveWorkload != nil ||
+		config.Registration.Probe == nil || config.Registration.offerReady != nil || len(config.Registration.Workloads) != 0 {
 		return nil, nil, nil, dborderowner.ErrInvalid
 	}
 	pending := &databaseWorkloadOpen{runtime: config}
@@ -78,6 +78,17 @@ func (p *databaseWorkloadOpen) open(ctx context.Context, cfg vaultWorkloadRouteC
 		return nil, err
 	}
 	registration := runtime.Registration
+	registration.offerReady = func(ctx context.Context) error {
+		db, err := cfg.Database.Load()
+		if err != nil {
+			return dborderowner.ErrUnavailable
+		}
+		directory, err := databaseOrderComponentLogin(db, databaseOrderDirectory)
+		if err != nil {
+			return dborderowner.ErrUnavailable
+		}
+		return dborderowner.ConfirmScopeDirectoryReadiness(ctx, directory, wal)
+	}
 	registration.ResolveWorkload, err = o.databaseMetadataWorkloadResolver(runtime.ComponentID, db, read)
 	if err != nil {
 		return nil, err
@@ -94,8 +105,10 @@ func (p *databaseWorkloadOpen) open(ctx context.Context, cfg vaultWorkloadRouteC
 	if err != nil {
 		return nil, err
 	}
+	broker := databaseDataBroker{installation: o.installation, directory: directory, observe: metadata.ReadWorkloadBindingsWithExpiry, open: runtime.DataProfile,
+		roots: primary.RootCAs, timeout: budget}
 	data, err := dborderowner.NewOpenBaoDatabaseDataReader(dborderowner.OpenBaoDatabaseDataReaderConfig{
-		InstallationID: o.installation, Vault: db, RootCAs: primary.RootCAs, Timeout: budget, Issue: runtime.IssueData})
+		InstallationID: o.installation, Vault: db, RootCAs: primary.RootCAs, Timeout: budget, Issue: broker.issue})
 	if err != nil {
 		return nil, err
 	}

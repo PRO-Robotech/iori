@@ -25,10 +25,13 @@ import (
 // authorities. The provider probe belongs to the writer. The metadata
 // process never receives a database provisioning credential.
 type DatabaseRegistrationRuntime struct {
-	Kaname          KanameAuthorities
-	IAM             KanameScopedPeer
-	Model           kanameregistry.ModelPin
+	Kaname KanameAuthorities
+	IAM    KanameScopedPeer
+	Model  kanameregistry.ModelPin
+	// On a shared installation this checks provisioning capacity before
+	// the first spec. Binding reads still use the exact scoped provider.
 	Probe           dborderowner.DatabaseProviderProbe
+	offerReady      func(context.Context) error
 	Workloads       []dbordereffect.DatabaseComponentProfile
 	ResolveWorkload DatabaseMetadataWorkloadResolver
 }
@@ -40,7 +43,7 @@ type DatabaseMetadataWorkloadResolver func(context.Context, workloaddelivery.Sco
 
 func (cfg DatabaseOrderMetadataRuntime) validGrantProfile() bool {
 	r := cfg.Registered
-	if cfg.Registry.EnvironmentScoped && (r == nil || cfg.ResolveScope == nil || cfg.Registry.Vault.Namespace != "") {
+	if cfg.Registry.EnvironmentScoped && (r == nil || cfg.ResolveScope == nil || cfg.Registry.Vault.Namespace != "" || r.offerReady == nil || r.Probe == nil) {
 		return false
 	}
 	if r == nil {
@@ -54,7 +57,7 @@ func (cfg DatabaseOrderMetadataRuntime) validGrantProfile() bool {
 		return r.ResolveWorkload == nil && r.Probe != nil && len(r.Workloads) > 0
 	}
 	registry := cfg.Registry
-	return r.ResolveWorkload != nil && r.Probe == nil && len(r.Workloads) == 0 &&
+	return r.ResolveWorkload != nil && (r.Probe != nil) == cfg.Registry.EnvironmentScoped && (r.offerReady != nil) == cfg.Registry.EnvironmentScoped && len(r.Workloads) == 0 &&
 		cfg.Database == (Database{}) && cfg.Issue == nil && registry.Scope.Address == (store.Address{}) &&
 		registry.ClusterID == "" && registry.NamespaceUID == "" && registry.VaultPathPrefix == ""
 }
@@ -62,6 +65,7 @@ func (cfg DatabaseOrderMetadataRuntime) validGrantProfile() bool {
 type databaseRegistrationClients struct {
 	registry     *kanameauthority.RegistrationClient
 	registration dborderowner.CheckDatabaseRegistration
+	environment  func(context.Context, store.Address, time.Time) (bool, error)
 	iam          *kanameauthority.EffectReader
 	declarations []referencemeta.DatabaseOwnerPeer
 }
@@ -93,11 +97,15 @@ func (r DatabaseRegistrationRuntime) open(server *tls.Config, peers []referencem
 	if err != nil {
 		return nil, errors.Join(err, client.Close())
 	}
+	environment, err := kanameregistry.NewDatabaseEnvironmentRegistration(client, r.Model, timeout)
+	if err != nil {
+		return nil, errors.Join(err, client.Close())
+	}
 	checks, err := kanameauthority.OpenEffectReader(iam)
 	if err != nil {
 		return nil, errors.Join(err, client.Close())
 	}
-	return &databaseRegistrationClients{registry: client, registration: registration, iam: checks, declarations: declarations}, nil
+	return &databaseRegistrationClients{registry: client, registration: registration, environment: environment, iam: checks, declarations: declarations}, nil
 }
 
 // Both outbound clients can contact the same Kaname server. Distinct

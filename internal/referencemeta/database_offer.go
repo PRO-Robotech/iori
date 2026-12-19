@@ -15,12 +15,13 @@ import (
 	"github.com/PRO-Robotech/iori/internal/access"
 	"github.com/PRO-Robotech/iori/internal/apierror"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
+	"github.com/PRO-Robotech/iori/internal/registrationversion"
 	"github.com/PRO-Robotech/iori/internal/spec"
 	"github.com/PRO-Robotech/iori/internal/store"
 )
 
 const (
-	databaseOfferVersion = 2
+	databaseOfferVersion = 3
 	databaseOfferTTL     = 3 * time.Second
 	databaseOfferMax     = 4 << 10
 )
@@ -28,11 +29,12 @@ const (
 // DatabaseOfferCheck binds provider availability to a confirmed Environment
 // and the original caller on the enrolled declaration transport.
 type DatabaseOfferCheck struct {
-	InstallationID string
-	Peer           DatabaseOwnerPeer
-	Actor          DatabaseDeclarationActor
-	Address        store.Address
-	RPC, Class     string
+	InstallationID     string
+	Peer               DatabaseOwnerPeer
+	Actor              DatabaseDeclarationActor
+	Address            store.Address
+	EnvironmentVersion time.Time
+	RPC, Class         string
 }
 
 type DatabaseOfferObservation struct {
@@ -50,10 +52,11 @@ type DatabaseOfferAuthority interface {
 }
 
 type databaseOfferRequest struct {
-	Version   int       `json:"version"`
-	RequestID string    `json:"requestId"`
-	Scope     wireScope `json:"scope"`
-	Class     string    `json:"class"`
+	Version            int       `json:"version"`
+	RequestID          string    `json:"requestId"`
+	Scope              wireScope `json:"scope"`
+	Class              string    `json:"class"`
+	EnvironmentVersion string    `json:"environmentVersion"`
 }
 
 type databaseOfferReply struct {
@@ -64,8 +67,8 @@ type databaseOfferReply struct {
 
 // CheckDatabaseOffer uses the same pinned TLS declaration owner as the binding
 // metadata check. A zero expiry is a confirmed absence or denial.
-func (c *DatabaseClient) CheckDatabaseOffer(ctx context.Context, actor access.Actor, address store.Address, rpc, class string) (time.Time, error) {
-	if c == nil || c.transport == nil || ctx == nil || ctx.Err() != nil || !validDatabaseOfferAddress(address) || !validRPC(rpc) ||
+func (c *DatabaseClient) CheckDatabaseOffer(ctx context.Context, actor access.Actor, address store.Address, environmentVersion time.Time, rpc, class string) (time.Time, error) {
+	if c == nil || c.transport == nil || ctx == nil || ctx.Err() != nil || !validDatabaseOfferAddress(address) || !registrationversion.Valid(environmentVersion) || !validRPC(rpc) ||
 		class != spec.DatabaseClassPostgresSmall {
 		return time.Time{}, access.ErrUnavailable
 	}
@@ -81,12 +84,13 @@ func (c *DatabaseClient) CheckDatabaseOffer(ctx context.Context, actor access.Ac
 	if err != nil {
 		return time.Time{}, access.ErrUnavailable
 	}
-	request := databaseOfferRequest{Version: databaseOfferVersion, RequestID: challenge.String(), Class: class, Scope: wireScope{
-		InstallationID: c.installation, Address: wireAddress(address), RPC: rpc, Actor: wireActor{
-			SubjectID: actor.SubjectID, ClientID: actor.ClientID, AccountID: actor.AccountID,
-			ACRLevel: actor.Level, ExpiresAt: actor.ExpiresAt.UTC().Format(time.RFC3339),
-		},
-	}}
+	request := databaseOfferRequest{Version: databaseOfferVersion, RequestID: challenge.String(), Class: class,
+		EnvironmentVersion: registrationversion.Format(environmentVersion), Scope: wireScope{
+			InstallationID: c.installation, Address: wireAddress(address), RPC: rpc, Actor: wireActor{
+				SubjectID: actor.SubjectID, ClientID: actor.ClientID, AccountID: actor.AccountID,
+				ACRLevel: actor.Level, ExpiresAt: actor.ExpiresAt.UTC().Format(time.RFC3339),
+			},
+		}}
 	body, err := encodeDatabaseWorkload(request)
 	if err != nil || ctx.Err() != nil {
 		return time.Time{}, access.ErrUnavailable
@@ -124,7 +128,7 @@ func (c *DatabaseClient) CheckDatabaseOffer(ctx context.Context, actor access.Ac
 	return *reply.ExpiresAt, nil
 }
 
-// tryServeDatabaseOffer handles only the disjoint canonical v2 shape. Other
+// tryServeDatabaseOffer handles only the disjoint canonical v3 shape. Other
 // request bodies go through the original strict v1 declaration decoder.
 func (h *databaseOwnerHandler) tryServeDatabaseOffer(ctx context.Context, w http.ResponseWriter, r *http.Request,
 	peer DatabaseOwnerPeer, raw []byte,
@@ -133,11 +137,12 @@ func (h *databaseOwnerHandler) tryServeDatabaseOffer(ctx context.Context, w http
 	if len(raw) > databaseOfferMax || !jwsv1.DecodeCanonical(raw, &request) || request.Version != databaseOfferVersion {
 		return false
 	}
+	version, valid := registrationversion.Parse(request.EnvironmentVersion)
 	scope, pinned := request.Scope, h.config.InstallationID
 	address, a := store.Address(scope.Address), scope.Actor
 	expiry, err := time.Parse(time.RFC3339, a.ExpiresAt)
 	actor := access.Actor{SubjectID: a.SubjectID, ClientID: a.ClientID, AccountID: a.AccountID, Level: a.ACRLevel, ExpiresAt: expiry}
-	if err != nil || expiry.UTC().Format(time.RFC3339) != a.ExpiresAt || scope.InstallationID != pinned ||
+	if !valid || err != nil || expiry.UTC().Format(time.RFC3339) != a.ExpiresAt || scope.InstallationID != pinned ||
 		!validDatabaseOfferAddress(address) || !validRPC(scope.RPC) || !jwsv1.ValidJTI(request.RequestID) || !validActor(actor) ||
 		(a.AccountID != "" && a.AccountID != address.AccountID) || request.Class != spec.DatabaseClassPostgresSmall {
 		w.WriteHeader(http.StatusBadRequest)
@@ -149,7 +154,7 @@ func (h *databaseOwnerHandler) tryServeDatabaseOffer(ctx context.Context, w http
 		reply.Result = actorUnauthenticated
 	} else if h.config.Offers != nil {
 		observation, err := h.config.Offers.CheckDatabaseOffer(ctx, DatabaseOfferCheck{
-			InstallationID: pinned, Peer: peer, Address: address, RPC: scope.RPC, Class: request.Class,
+			InstallationID: pinned, Peer: peer, Address: address, EnvironmentVersion: version, RPC: scope.RPC, Class: request.Class,
 			Actor: DatabaseDeclarationActor{SubjectID: actor.SubjectID, ClientID: actor.ClientID, AccountID: actor.AccountID,
 				ACRLevel: actor.Level, ExpiresAt: actor.ExpiresAt},
 		})

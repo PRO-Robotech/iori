@@ -267,14 +267,14 @@ func TestDatabaseMetadataProviderConfirmsAfterReadBeforeDispatchReturns(t *testi
 					return f.open(ctx)
 				},
 				open: func(opened context.Context, _ DatabaseMetadataScope) (databaseMetadataAuthorities, error) {
-					authority := databaseMetadataProviderOffer(func(ctx context.Context, _ referencemeta.DatabaseOfferCheck) (referencemeta.DatabaseOfferObservation, error) {
+					authority := databaseMetadataProviderWorkload(func(ctx context.Context, _ referencemeta.DatabaseWorkloadCheck) (referencemeta.DatabaseWorkloadObservation, error) {
 						if until, ok := ctx.Deadline(); !ok || !until.Equal(f.session.ValidUntil) || ctx.Err() != nil || opened.Err() != nil {
 							t.Fatal("read not bounded by the live session used to open the provider")
 						}
 						read = true
-						return referencemeta.DatabaseOfferObservation{Available: true, ExpiresAt: time.Now().Add(time.Minute)}, nil
+						return referencemeta.DatabaseWorkloadObservation{Bindings: []referencemeta.DatabaseWorkloadBinding{{}}, ExpiresAt: time.Now().Add(time.Minute)}, nil
 					})
-					return databaseMetadataAuthorities{offers: authority, close: func() {
+					return databaseMetadataAuthorities{workload: authority, close: func() {
 						if opened.Err() == nil {
 							t.Fatal("provider context still active during teardown")
 						}
@@ -282,17 +282,13 @@ func TestDatabaseMetadataProviderConfirmsAfterReadBeforeDispatchReturns(t *testi
 					}}, nil
 				},
 			}
-			offer, err := dispatch.CheckDatabaseOffer(t.Context(), referencemeta.DatabaseOfferCheck{
-				InstallationID: scope.InstallationID, Address: scope.Address,
-				Peer:  referencemeta.DatabaseOwnerPeer{Role: referencemeta.DatabaseDeclarationRole},
-				Actor: referencemeta.DatabaseDeclarationActor{AccountID: scope.Address.AccountID, ExpiresAt: time.Now().Add(time.Minute)},
-			})
+			observed, err := dispatch.ReadApprovedDatabaseBindings(t.Context(), metadataDispatchWorkload(scope))
 			if scenario == "active" {
-				if err != nil || !offer.Available || !offer.ExpiresAt.Equal(f.session.ValidUntil) {
-					t.Fatalf("confirmed result=%+v, err=%v", offer, err)
+				if err != nil || len(observed.Bindings) != 1 || !observed.ExpiresAt.Equal(f.session.ValidUntil) {
+					t.Fatalf("confirmed result=%+v, err=%v", observed, err)
 				}
-			} else if !errors.Is(err, dborderowner.ErrUnavailable) || offer.Available {
-				t.Fatalf("unconfirmed result=%+v, err=%v", offer, err)
+			} else if !errors.Is(err, dborderowner.ErrUnavailable) || len(observed.Bindings) != 0 {
+				t.Fatalf("unconfirmed result=%+v, err=%v", observed, err)
 			}
 			wantRead := scenario != "failed opening"
 			if read != wantRead || closed != wantRead || (f.confirmations == 1) != wantRead || f.closes != 1 || len(dispatch.slots) != 0 {
@@ -303,9 +299,9 @@ func TestDatabaseMetadataProviderConfirmsAfterReadBeforeDispatchReturns(t *testi
 	}
 }
 
-type databaseMetadataProviderOffer func(context.Context, referencemeta.DatabaseOfferCheck) (referencemeta.DatabaseOfferObservation, error)
+type databaseMetadataProviderWorkload func(context.Context, referencemeta.DatabaseWorkloadCheck) (referencemeta.DatabaseWorkloadObservation, error)
 
-func (o databaseMetadataProviderOffer) CheckDatabaseOffer(ctx context.Context, q referencemeta.DatabaseOfferCheck) (referencemeta.DatabaseOfferObservation, error) {
+func (o databaseMetadataProviderWorkload) ReadApprovedDatabaseBindings(ctx context.Context, q referencemeta.DatabaseWorkloadCheck) (referencemeta.DatabaseWorkloadObservation, error) {
 	return o(ctx, q)
 }
 

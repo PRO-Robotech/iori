@@ -129,6 +129,10 @@ func (c *TokenClient) Audience() string {
 	return c.audience
 }
 
+func (c *TokenClient) revalidate(ctx context.Context, actor access.Actor) error {
+	return c.authority.Revalidate(ctx, actor)
+}
+
 func validTokenAudience(value string) bool {
 	return len(value) > 0 && len(value) <= 2048 && utf8.ValidString(value) &&
 		strings.IndexFunc(value, func(r rune) bool { return unicode.IsControl(r) || unicode.IsSpace(r) }) < 0

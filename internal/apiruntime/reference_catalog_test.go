@@ -112,16 +112,16 @@ func TestEmptyReferenceCatalogConflictsWithOtherOwnerSources(t *testing.T) {
 
 func TestEmptyReferenceCatalogsPreserveSpecAndDatabaseOfferAdmission(t *testing.T) {
 	address := store.Address{AccountID: runtimeAccount, ProjectID: runtimeProject, ApplicationID: runtimeApp, EnvironmentID: runtimeEnv}
-	repository := &emptyCatalogRepository{environment: store.Environment{Address: address, Confirmed: true}}
+	repository := &emptyCatalogRepository{environment: store.Environment{Address: address, Confirmed: true, CreatedAt: time.Unix(1700000000, 14000)}}
 	iam := &emptyCatalogIAM{}
 	keys, cursors, vaultKeys, _, _ := runtimeKeys(t)
 	owners := runtimeOwners{}
 	rules := service.SpecRules{CurrentVersion: spec.Version4, Normalize: spec.NormalizeV1, SelectWriteVersion: spec.WriteVersion,
-		OffersDatabase: func(_ context.Context, _ access.Actor, observed store.Address, rpc, class string) (time.Time, error) {
+		OffersDatabase: func(_ context.Context, _ access.Actor, observed store.Address, version time.Time, rpc, class string) (time.Time, error) {
 			if !iam.allowOffer {
 				return time.Time{}, nil
 			}
-			if observed != address || rpc != ioriv1.EnvironmentService_ValidateSpec_FullMethodName || class != spec.DatabaseClassPostgresSmall {
+			if observed != address || !version.Equal(time.Unix(1700000000, 0)) || rpc != ioriv1.EnvironmentService_ValidateSpec_FullMethodName || class != spec.DatabaseClassPostgresSmall {
 				t.Fatal("offer was requested for a different Environment, RPC or class")
 			}
 			return time.Now().Add(time.Second), nil

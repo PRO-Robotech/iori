@@ -21,6 +21,31 @@ const scopeDirectoryLogin = "iori_db_order_scope_directory"
 // it from its own authorities. A zero expiry indicates a denied scope.
 type ScopeDirectoryConfirm func(context.Context, Scope) (time.Time, error)
 
+// ConfirmScopeDirectoryReadiness verifies the directory login and the
+// primary WAL boundary without resolving a tenant role or exposing records.
+// A new Environment gets its role pair only after its first assignment.
+func ConfirmScopeDirectoryReadiness(ctx context.Context, db *pgxpool.Config, wal store.WALAuthority) error {
+	if ctx == nil || db == nil || db.ConnConfig == nil || db.ConnConfig.User != scopeDirectoryLogin || db.ConnConfig.Password != "" || wal == nil {
+		return ErrInvalid
+	}
+	registry, err := openRegistry(ctx, db, Config{}, wal, checkScopeDirectoryRole)
+	if err != nil {
+		return ErrUnavailable
+	}
+	defer registry.Close()
+	err = store.WithWAL(ctx, registry.pool, wal, pgx.ReadCommitted, pgx.ReadOnly, func(tx pgx.Tx) (bool, error) {
+		var primary bool
+		if err := tx.QueryRow(ctx, `SELECT NOT pg_catalog.pg_is_in_recovery()`).Scan(&primary); err != nil || !primary {
+			return false, ErrUnavailable
+		}
+		return true, nil
+	})
+	if err != nil || ctx.Err() != nil {
+		return ErrUnavailable
+	}
+	return nil
+}
+
 // ResolveScopeDirectory finds the current enrolled provider pair for an exact
 // scope. Both authorization checks and independent WAL confirmation must
 // succeed before the identities are returned.

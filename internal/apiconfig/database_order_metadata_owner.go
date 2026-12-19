@@ -125,6 +125,16 @@ func openDatabaseOrderMetadataOwner(ctx context.Context, config DatabaseOrderMet
 	if config.ResolveScope != nil {
 		dispatch := &databaseMetadataDispatch{installation: routes.InstallationID, vault: registry.Vault, environmentScoped: registry.EnvironmentScoped, primaryMount: config.PrimaryKVMount,
 			slots: make(chan struct{}, databaseMetadataConcurrentScopes), resolve: config.ResolveScope, open: readers.openDynamic}
+		if registry.EnvironmentScoped {
+			dispatch.preflight, err = dborderowner.NewEnvironmentOffers(dborderowner.EnvironmentOfferConfig{
+				InstallationID: routes.InstallationID, DeclarationPeers: readers.clients.declarations,
+				CheckSubject: readers.clients.iam.CheckSubject, Registered: readers.clients.environment,
+				Ready: readers.registered.offerReady, Probe: readers.registered.Probe,
+			})
+			if err != nil {
+				return nil, nil, err
+			}
+		}
 		routes.Declaration, routes.Workload, routes.Offers = dispatch, dispatch, dispatch
 	} else {
 		database, err := config.Database.Load()

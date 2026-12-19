@@ -46,7 +46,6 @@ type workloadDeliveryOwnerConfiguration struct {
 	ObservationVault  workloadDeliveryVault           `json:"observationVault"`
 	Observation       protectedWorkloadObservation    `json:"observation"`
 	Routes            []workloadDeliveryGuardRoute    `json:"routes"`
-	JobDatabaseMount  string                          `json:"jobDatabaseMount,omitempty"`
 	JobIssuance       *jobIssuanceConfiguration       `json:"jobIssuance,omitempty"`
 	ClusterID         string                          `json:"clusterId,omitempty"`
 	NativeObservation *nativeVaultWorkloadObservation `json:"nativeObservation,omitempty"`
@@ -166,9 +165,6 @@ func (cfg workloadDeliveryOwnerConfiguration) databaseRoutes() []string {
 	if cfg.NativeObservation != nil {
 		return cfg.NativeObservation.DatabaseMounts
 	}
-	if cfg.JobDatabaseMount != "" {
-		return []string{cfg.JobDatabaseMount}
-	}
 	return nil
 }
 
@@ -178,9 +174,8 @@ func (cfg workloadDeliveryOwnerConfiguration) validateRoutes() error {
 		return errors.New("workload delivery requires an exact protected Vault observation endpoint")
 	}
 	database := cfg.databaseRoutes()
-	if (cfg.JobDatabaseMount != "" && (cfg.NativeObservation != nil || cfg.Observation.Job == nil)) ||
-		(len(database) > 0 && (len(database) != 1 || primary.Namespace != "" || len(cfg.Routes) != 1 ||
-			!workloaddelivery.ValidDatabaseMounts(primary, database))) {
+	if len(database) > 0 && (len(database) != 1 || primary.Namespace != "" || len(cfg.Routes) != 1 ||
+		!workloaddelivery.ValidDatabaseMounts(primary, database)) {
 		return errors.New("database delivery requires one installed mount on the primary Guard")
 	}
 	mounts := make(map[string]bool, len(cfg.Routes))

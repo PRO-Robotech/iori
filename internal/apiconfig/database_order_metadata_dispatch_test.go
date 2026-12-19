@@ -244,3 +244,31 @@ func TestDatabaseMetadataDispatchBoundsConcurrentScopesAndClosesOnCancellation(t
 		t.Fatalf("resolutions=%d, scope lifecycle=%v, active=%d", resolutions, events, len(dispatch.slots))
 	}
 }
+
+// The first ReplaceSpec has no workload target. A missing or negative
+// preflight must never fall back to an assigned runtime.
+func TestEnvironmentOffersNeverOpenWorkloadMetadata(t *testing.T) {
+	scope := metadataDispatchScope("acc00000000000000001")
+	q := referencemeta.DatabaseOfferCheck{
+		InstallationID: scope.InstallationID, Address: scope.Address, EnvironmentVersion: time.Unix(1700000000, 0),
+		Peer:  referencemeta.DatabaseOwnerPeer{Role: referencemeta.DatabaseDeclarationRole},
+		Actor: referencemeta.DatabaseDeclarationActor{AccountID: scope.Address.AccountID, ExpiresAt: time.Now().Add(time.Minute)},
+	}
+	dispatch := databaseMetadataDispatch{installation: scope.InstallationID, environmentScoped: true, slots: make(chan struct{}, 1),
+		resolve: func(context.Context, dborderowner.Scope) (DatabaseMetadataScope, error) {
+			t.Fatal("offer requested a running workload")
+			return DatabaseMetadataScope{}, dborderowner.ErrUnavailable
+		},
+	}
+	if _, err := dispatch.CheckDatabaseOffer(t.Context(), q); !errors.Is(err, dborderowner.ErrUnavailable) {
+		t.Fatal("missing provider did not fail closed")
+	}
+	dispatch.preflight = metadataDispatchAuthority{scope: scope}
+	if got, err := dispatch.CheckDatabaseOffer(t.Context(), q); err != nil || !got.Available || len(dispatch.slots) != 0 {
+		t.Fatal("first spec was not offered without a workload or leaked a slot", err)
+	}
+	dispatch.slots <- struct{}{}
+	if _, err := dispatch.CheckDatabaseOffer(t.Context(), q); !errors.Is(err, dborderowner.ErrUnavailable) {
+		t.Fatal("preflight ignored shared capacity limit")
+	}
+}

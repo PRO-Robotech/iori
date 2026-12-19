@@ -66,6 +66,7 @@ type databaseMetadataDispatch struct {
 	primaryMount      string
 	vault             vaultkv.Endpoint
 	slots             chan struct{}
+	preflight         referencemeta.DatabaseOfferAuthority
 	resolve           DatabaseMetadataScopeResolver
 	open              func(context.Context, DatabaseMetadataScope) (databaseMetadataAuthorities, error)
 }
@@ -180,6 +181,18 @@ func (d *databaseMetadataDispatch) CheckDatabaseOffer(ctx context.Context, q ref
 	}
 	ctx, cancel := context.WithDeadline(ctx, q.Actor.ExpiresAt)
 	defer cancel()
+	if d.environmentScoped {
+		if d.preflight == nil || q.InstallationID != d.installation || ctx.Err() != nil {
+			return denied, dborderowner.ErrUnavailable
+		}
+		select {
+		case d.slots <- struct{}{}:
+			defer func() { <-d.slots }()
+		default:
+			return denied, dborderowner.ErrUnavailable
+		}
+		return d.preflight.CheckDatabaseOffer(ctx, q)
+	}
 	ctx, a, err := d.acquire(ctx, dborderowner.Scope{InstallationID: q.InstallationID, Address: q.Address})
 	switch {
 	case errors.Is(err, dborderowner.ErrNotFound):

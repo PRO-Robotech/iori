@@ -10,6 +10,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/PRO-Robotech/iori/internal/access"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
 	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
@@ -72,6 +73,7 @@ type exchanger interface {
 	Issuer() string
 	Audience() string
 	Exchange(context.Context, []byte, TokenIdentity, func(context.Context, Credential) error) error
+	revalidate(context.Context, access.Actor) error
 }
 
 // Broker performs the delivery owner's federation step. The protected Vault
@@ -113,8 +115,9 @@ func (b *Broker) withApproval(ctx context.Context, query ApprovalQuery, profileA
 	federationAssertion = bytes.Clone(federationAssertion)
 	defer clear(profileAssertion)
 	defer clear(federationAssertion)
+	nativeDeployment := reviews != nil
 	budget := workloaddelivery.MaxPrepareDuration
-	if reviews != nil {
+	if nativeDeployment {
 		// Only native Prepare enters with both Pod assertions already reviewed.
 		budget = workloaddelivery.MaxDeploymentPrepareDuration
 	}
@@ -151,8 +154,17 @@ func (b *Broker) withApproval(ctx context.Context, query ApprovalQuery, profileA
 	}
 	ctx, cancelAssertions := context.WithDeadline(ctx, deadline)
 	defer cancelAssertions()
+	database := hasDatabaseBindings(approved.Bindings)
 	confirm := func(ctx context.Context, credential Credential, expiresAt time.Time) error {
 		current, err := b.confirmPrepareApproval(ctx, approved, prepareStageClosingApproval)
+		if database && nativeDeployment && errors.Is(err, ErrApprovalUnavailable) && hasPrepareRetryTime(ctx, expiresAt) {
+			// The closing approval is read-only and precedes every Guard request.
+			// The original exchange still bounds this retry.
+			if diagnostic, ok := ctx.Value(prepareFailureKey{}).(*prepareDiagnostic); ok {
+				diagnostic.failure.Store(nil)
+			}
+			current, err = b.confirmPrepareApproval(ctx, approved, prepareStageClosingApproval)
+		}
 		if err != nil {
 			return err
 		}
@@ -160,7 +172,7 @@ func (b *Broker) withApproval(ctx context.Context, query ApprovalQuery, profileA
 			recordPrepareFailure(ctx, prepareStageCredentialRecheck)
 			return ErrApprovalDenied
 		}
-		if err := use(ctx, current, credential); err != nil || !hasDatabaseBindings(approved.Bindings) {
+		if err := use(ctx, current, credential); err != nil || !database {
 			return err
 		}
 		// Guard receipts are held until the same approval and every binding
@@ -168,12 +180,14 @@ func (b *Broker) withApproval(ctx context.Context, query ApprovalQuery, profileA
 		if _, err := b.confirmPrepareApproval(ctx, approved, prepareStageReleaseApproval); err != nil {
 			return err
 		}
-		now := time.Now()
-		releaseUntil := earlierTokenDeadline(expiresAt, now.Add(vaultkv.MaxOperationTime))
-		if deadline, ok := ctx.Deadline(); ok {
-			releaseUntil = earlierTokenDeadline(releaseUntil, deadline)
+		release, cancelRelease := context.WithDeadline(ctx, earlierTokenDeadline(expiresAt, time.Now().Add(vaultkv.MaxOperationTime)))
+		defer cancelRelease()
+		if err := b.token.revalidate(release, credential.Actor); err != nil {
+			recordPrepareFailure(ctx, prepareStageCredentialRecheck)
+			return err
 		}
-		if ctx.Err() != nil || !now.Before(releaseUntil) {
+		releaseUntil, _ := release.Deadline()
+		if release.Err() != nil || !time.Now().Before(releaseUntil) {
 			recordPrepareFailure(ctx, prepareStageCredentialRecheck)
 			return ErrApprovalDenied
 		}
@@ -203,6 +217,13 @@ func (b *Broker) withApproval(ctx context.Context, query ApprovalQuery, profileA
 		recordPrepareFailure(ctx, prepareStageTokenExchange)
 	}
 	return err
+}
+
+func hasPrepareRetryTime(ctx context.Context, expiresAt time.Time) bool {
+	if deadline, ok := ctx.Deadline(); ok {
+		expiresAt = earlierTokenDeadline(expiresAt, deadline)
+	}
+	return ctx.Err() == nil && time.Until(expiresAt) > vaultkv.MaxOperationTime
 }
 
 func (b *Broker) confirmPrepareApproval(ctx context.Context, expected DeliveryApproval, stage prepareStage) (DeliveryApproval, error) {
@@ -241,6 +262,9 @@ func (b *Broker) readPrepareApproval(ctx context.Context, query ApprovalQuery, s
 func (b *Broker) readApproval(ctx context.Context, query ApprovalQuery) (DeliveryApproval, error) {
 	approval, err := b.observe(ctx, query)
 	if err != nil || ctx.Err() != nil {
+		if errors.Is(err, ErrApprovalDenied) {
+			return DeliveryApproval{}, ErrApprovalDenied
+		}
 		return DeliveryApproval{}, ErrApprovalUnavailable
 	}
 	if approval == nil || approval.Bindings == nil || approval.Query != query || !approval.Scope.Valid() || approval.Scope.InstallationID != b.installationID ||

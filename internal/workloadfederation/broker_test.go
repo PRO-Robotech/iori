@@ -18,9 +18,10 @@ import (
 
 func TestBrokerReobservesCompleteDatabaseApprovalBeforeRelease(t *testing.T) {
 	for _, test := range []struct {
-		name   string
-		job    bool
-		change func(*DeliveryApproval)
+		name    string
+		job     bool
+		change  func(*DeliveryApproval)
+		revoked bool
 	}{
 		{name: "Deployment keeps its enrollment"},
 		{name: "Job keeps its exact approval", job: true},
@@ -28,6 +29,7 @@ func TestBrokerReobservesCompleteDatabaseApprovalBeforeRelease(t *testing.T) {
 		{name: "Job database pin changed", job: true, change: func(a *DeliveryApproval) { a.Bindings[0].DatabaseBindingDigest = provenanceDigest("8") }},
 		{name: "Job managed binding also must stay current", job: true, change: func(a *DeliveryApproval) { a.Bindings[1].Key = "other" }},
 		{name: "Job applied projection changed", job: true, change: func(a *DeliveryApproval) { a.Projection.Revision = "9" }},
+		{name: "OAuth revoked during release approval", revoked: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			approval := brokerApproval()
@@ -41,14 +43,27 @@ func TestBrokerReobservesCompleteDatabaseApprovalBeforeRelease(t *testing.T) {
 					Kind: "config", Key: "value", FileName: "config"},
 			}
 			expiresAt := time.Now().Add(time.Minute)
-			broker := issuanceBroker(approval, &bindings, brokerExchangeFunc(func(ctx context.Context, _ []byte,
-				_ TokenIdentity, use func(context.Context, Credential) error,
-			) error {
-				return use(ctx, Credential{ExpiresAt: expiresAt})
-			}))
-			observe := broker.observe
-			var reads int
+			actor := access.Actor{SubjectID: "service_account:" + approval.ServiceAccountID, ClientID: approval.ClientID,
+				AccountID: approval.Scope.AccountID, ExpiresAt: expiresAt}
+			var reads, checks int
 			var allValuesRead bool
+			broker := issuanceBroker(approval, &bindings, brokerReleaseExchange{
+				brokerExchangeFunc: func(ctx context.Context, _ []byte, _ TokenIdentity, use func(context.Context, Credential) error) error {
+					return use(ctx, Credential{Actor: actor, ExpiresAt: expiresAt})
+				},
+				check: func(ctx context.Context, got access.Actor) error {
+					checks++
+					deadline, ok := ctx.Deadline()
+					if reads != 3 || !allValuesRead || got != actor || !ok || time.Until(deadline) > vaultkv.MaxOperationTime {
+						t.Fatal("the original OAuth actor was not revalidated after readback within the release window")
+					}
+					if test.revoked {
+						return access.ErrUnauthenticated
+					}
+					return ctx.Err()
+				},
+			})
+			observe := broker.observe
 			broker.observe = func(ctx context.Context, query ApprovalQuery) (*DeliveryApproval, error) {
 				reads++
 				current, err := observe(ctx, query)
@@ -79,13 +94,20 @@ func TestBrokerReobservesCompleteDatabaseApprovalBeforeRelease(t *testing.T) {
 			if reads != 3 {
 				t.Fatalf("expected two approvals and a post-read check, got %d", reads)
 			}
-			if test.change != nil {
-				if err != ErrApprovalDenied || !diagnostic.releaseUntil.IsZero() {
+			switch {
+			case test.change != nil:
+				if err != ErrApprovalDenied || !diagnostic.releaseUntil.IsZero() || checks != 0 {
 					t.Fatalf("the broker released a changed database approval: %v", err)
 				}
-			} else if err != nil || !time.Now().Before(diagnostic.releaseUntil) || diagnostic.releaseUntil.After(expiresAt) ||
-				time.Until(diagnostic.releaseUntil) > vaultkv.MaxOperationTime {
-				t.Fatalf("the broker did not release the exact approval on a bounded lease: %v", err)
+			case test.revoked:
+				if !errors.Is(err, access.ErrUnauthenticated) || !diagnostic.releaseUntil.IsZero() || checks != 1 {
+					t.Fatalf("the broker released a credential revoked during the final readback: %v", err)
+				}
+			default:
+				if err != nil || !time.Now().Before(diagnostic.releaseUntil) || diagnostic.releaseUntil.After(expiresAt) ||
+					time.Until(diagnostic.releaseUntil) > vaultkv.MaxOperationTime || checks != 1 {
+					t.Fatalf("the broker did not release the exact approval on a bounded lease: %v", err)
+				}
 			}
 		})
 	}
@@ -290,4 +312,14 @@ func (f brokerExchangeFunc) Issuer() string   { return "https://kaname.test" }
 func (f brokerExchangeFunc) Audience() string { return "https://vault.test" }
 func (f brokerExchangeFunc) Exchange(ctx context.Context, jwt []byte, identity TokenIdentity, use func(context.Context, Credential) error) error {
 	return f(ctx, jwt, identity, use)
+}
+func (brokerExchangeFunc) revalidate(ctx context.Context, _ access.Actor) error { return ctx.Err() }
+
+type brokerReleaseExchange struct {
+	brokerExchangeFunc
+	check func(context.Context, access.Actor) error
+}
+
+func (e brokerReleaseExchange) revalidate(ctx context.Context, actor access.Actor) error {
+	return e.check(ctx, actor)
 }

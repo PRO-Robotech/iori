@@ -125,11 +125,6 @@ func (b baoClient) issueDatabaseEnrollmentDelegation(ctx context.Context, cfg Da
 	if err != nil {
 		return err
 	}
-	issuers, err := planDatabaseEnrollmentIssuers()
-	if err != nil {
-		return err
-	}
-	roles := [...]DatabaseEnrollmentKubernetesRole{delegation.Reader, delegation.Writer}
 	ctx, cancel := context.WithTimeout(ctx, databaseEnrollmentReconcileTimeout)
 	defer cancel()
 	before, err := confirmDatabaseEnrollment(ctx, cfg, desired)
@@ -147,6 +142,17 @@ func (b baoClient) issueDatabaseEnrollmentDelegation(ctx context.Context, cfg Da
 	if err := b.confirmDatabaseEnrollmentIssuer(ctx, "", issuer); err != nil {
 		return err
 	}
+	return b.issueDatabaseEnrollmentRoles(ctx, cfg, delegation, checkCurrent)
+}
+
+func (b baoClient) issueDatabaseEnrollmentRoles(ctx context.Context, cfg DatabaseEnrollmentReconcileConfig,
+	delegation DatabaseEnrollmentDelegation, checkCurrent func(context.Context) (time.Time, error),
+) error {
+	issuers, err := planDatabaseEnrollmentIssuers()
+	if err != nil {
+		return err
+	}
+	roles := [...]DatabaseEnrollmentKubernetesRole{delegation.Reader, delegation.Writer}
 	policyToken, policyExpiry, err := b.loginDatabaseEnrollment(ctx, cfg, issuers.policy)
 	if err != nil {
 		return err

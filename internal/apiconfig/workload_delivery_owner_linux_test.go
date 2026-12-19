@@ -44,6 +44,7 @@ func TestWorkloadDeliveryOwnerConfigurationPinsAuthorityAndMounts(t *testing.T) 
 	}{
 		{name: "installed route", valid: true},
 		{name: "separate Job issuance store", from: `"observation":{`, to: jobIssuance + jobScope, valid: true},
+		{name: "Job cannot select an uninstalled database Guard", from: `"observation":{`, to: `"jobDatabaseMount":"iori-d5-kv",` + jobIssuance + jobScope},
 		{name: "Job cannot omit issuance journal", from: `"observation":{`, to: jobScope},
 		{name: "Deployment cannot install Job issuance", from: `"observation":{`, to: jobIssuance + `"observation":{`},
 		{name: "Job issuance requires WAL trust", from: `"observation":{`, to: strings.Replace(jobIssuance, "spiffe://test/wal/owner", "", 1) + jobScope},

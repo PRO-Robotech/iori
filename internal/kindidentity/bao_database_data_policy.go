@@ -1,0 +1,113 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package kindidentity
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"strings"
+
+	"github.com/PRO-Robotech/iori/internal/databaseidentity"
+	"github.com/PRO-Robotech/iori/internal/dborderowner"
+)
+
+const databaseDataCertMount = dborderowner.OpenBaoDatabaseDataAuthMount
+const databaseDataCertCatalog = "auth/" + databaseDataCertMount + "/certs"
+
+func databaseDataEnrollmentDelegation(plan databaseDataEnrollmentPlan) (DatabaseEnrollmentDelegation, error) {
+	child, _ := strings.CutPrefix(plan.desired.Publication.Vault.Namespace, databaseidentity.OpenBaoParentNamespace+"/")
+	base := child + "/"
+	role := plan.role.name
+	digest := sha256.Sum256([]byte("iori/database/openbao/data-delegation/v1\x00" + child + "\x00" + role))
+	prefix := databaseEnrollmentRoleNamePrefix + hex.EncodeToString(digest[:16])
+	policyPath := base + "sys/policies/acl/" + role
+	certPath := base + databaseDataCertCatalog + "/" + role
+	entityPath := base + "identity/entity/name/" + role
+	reader := map[string]databaseEnrollmentACL{
+		"sys/namespaces/" + child:                                databaseEnrollmentRead("sudo"),
+		base + "sys/mounts/" + databaseBindingMount:              databaseEnrollmentRead("sudo"),
+		base + "sys/auth":                                        databaseEnrollmentRead("sudo"),
+		base + "sys/mounts/auth/" + databaseDataCertMount:        databaseEnrollmentRead("sudo"),
+		"sys/policies/acl/" + prefix + "-r":                      databaseEnrollmentRead(),
+		"sys/policies/acl/" + prefix + "-w":                      databaseEnrollmentRead(),
+		"auth/" + FoundationAuthMount + "/role/" + prefix + "-r": databaseEnrollmentRead(),
+		"auth/" + FoundationAuthMount + "/role/" + prefix + "-w": databaseEnrollmentRead(),
+		base + databaseDataCertCatalog:                           {Capabilities: []string{"list"}},
+		base + databaseDataCertCatalog + "/db-data-*":            databaseEnrollmentRead(),
+		certPath:   databaseEnrollmentRead(),
+		policyPath: databaseEnrollmentRead(),
+		entityPath: databaseEnrollmentRead(),
+		base + "identity/lookup/entity": {Capabilities: []string{"update"}, Required: []string{"alias_mount_accessor", "alias_name"},
+			Allowed: map[string][]any{"alias_mount_accessor": {}, "alias_name": {role}}},
+	}
+	cert := make(map[string][]any)
+	for field, value := range databaseDataCertificateParameters(plan.role) {
+		cert[field] = []any{value}
+	}
+	writer := map[string]databaseEnrollmentACL{
+		base + "sys/auth/" + databaseDataCertMount: databaseEnrollmentWrite(map[string][]any{
+			"type": {"cert"}, "local": {false}, "config": {},
+		}, "sudo"),
+		policyPath: databaseEnrollmentWrite(map[string][]any{"policy": {plan.policy}, "cas": {"-1"}, "cas_required": {true}}),
+		certPath:   databaseEnrollmentWrite(cert),
+		entityPath: databaseEnrollmentWrite(map[string][]any{"metadata": {}, "disabled": {false}}),
+		base + "identity/entity-alias": databaseEnrollmentWrite(map[string][]any{
+			"name": {role}, "canonical_id": {}, "mount_accessor": {},
+		}),
+	}
+	readRole, err := newDatabaseEnrollmentKubernetesRole(prefix+"-r", reader)
+	if err != nil {
+		return DatabaseEnrollmentDelegation{}, err
+	}
+	writeRole, err := newDatabaseEnrollmentKubernetesRole(prefix+"-w", writer)
+	return DatabaseEnrollmentDelegation{Reader: readRole, Writer: writeRole}, err
+}
+
+func databaseDataCertificateParameters(role databaseEnrollmentRole) map[string]any {
+	ttl := dborderowner.OpenBaoDatabaseDataMaxTokenTTL.String()
+	return map[string]any{
+		"display_name": role.name, "certificate": role.certificate, "allowed_common_names": role.name, "token_policies": role.name,
+		"token_type": "service", "token_no_default_policy": true, "token_num_uses": "1", "token_period": "0s",
+		"token_ttl": ttl, "token_max_ttl": ttl, "token_explicit_max_ttl": ttl,
+	}
+}
+
+// ForDataEnrollment supplies the same two projected issuer JWTs and scoped
+// TokenRequests as the Environment enrollment. The exact publication must be
+// confirmed before each audience can receive its bound JWT.
+func (s *BaoDatabaseEnrollmentTokenSource) ForDataEnrollment(cfg DatabaseDataEnrollmentReconcileConfig, desired DatabaseDataEnrollmentDesired) (
+	func(context.Context, string, string) (string, error), error,
+) {
+	if s == nil || s.api.client == nil || cfg.Confirm == nil {
+		return nil, errors.New("OpenBao database token source requires live data publication confirmation")
+	}
+	plan, err := planDatabaseDataEnrollment(cfg, desired)
+	if err != nil {
+		return nil, err
+	}
+	projected := map[string]string{
+		DatabaseEnrollmentPolicyIssuerRole: s.policyTokenPath,
+		DatabaseEnrollmentRoleIssuerRole:   s.roleTokenPath,
+	}
+	return func(ctx context.Context, role, audience string) (string, error) {
+		path, isIssuer := projected[role]
+		if ctx == nil || audience != (FoundationRole{Name: role}).Audience() ||
+			(!isIssuer && role != plan.delegation.Reader.Name && role != plan.delegation.Writer.Name) {
+			return "", errDatabaseKubernetesAudience
+		}
+		fact, err := confirmDatabaseDataEnrollment(ctx, cfg, desired)
+		if err != nil {
+			return "", err
+		}
+		ctx, cancel := context.WithDeadline(ctx, fact.Assignment.ValidUntil)
+		defer cancel()
+		if isIssuer {
+			token, _, err := s.readToken(ctx, path, audience)
+			return token, err
+		}
+		return s.issue(ctx, audience)
+	}, nil
+}

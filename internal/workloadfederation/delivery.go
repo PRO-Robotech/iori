@@ -190,9 +190,9 @@ func (o *DeliveryOwner) prepare(ctx context.Context, request workloaddelivery.Pr
 					return err
 				}
 			}
-			if len(prepared) != 0 && (job || hasDatabaseBindings(current.Bindings)) {
+			if job && len(prepared) != 0 && !hasDatabaseBindings(current.Bindings) {
 				// The completed reads or issuance receipts do not extend the caller's credential.
-				if err := o.token.authority.Revalidate(ctx, credential.Actor); err != nil {
+				if err := o.token.revalidate(ctx, credential.Actor); err != nil {
 					recordPrepareFailure(ctx, prepareStageCredentialRecheck)
 					return err
 				}
@@ -318,8 +318,8 @@ func (o *DeliveryOwner) routeFor(ref workloaddelivery.Reference) (ProtectedReadR
 func (o *DeliveryOwner) readVersion(ctx context.Context, route ProtectedReadRoute, approval Approval, credential Credential,
 	ref workloaddelivery.Reference, selection workloadReadSelection) ([]string, error) {
 	values, detail, err := o.dispatchVersion(ctx, route, approval, credential, ref, selection)
-	if o.nativeDeployment && errors.Is(err, vaultpath.ErrObservationUnavailable) &&
-		ctx.Err() == nil && time.Until(credential.ExpiresAt) > vaultkv.MaxOperationTime {
+	if o.nativeDeployment && values == nil && errors.Is(err, vaultpath.ErrObservationUnavailable) &&
+		hasPrepareRetryTime(ctx, credential.ExpiresAt) {
 		// Refresh only an explicitly failed metadata check. The original
 		// OAuth exchange stays in scope. Revalidate the credential and sign
 		// a fresh attempt before the Guard observes the full approval again.

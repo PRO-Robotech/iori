@@ -645,6 +645,10 @@ class NamespaceChartTests(unittest.TestCase):
         self.assertEqual(positions, sorted(positions))
         self.assertEqual([line for line in sql.splitlines() if line in ("BEGIN;", "COMMIT;")],
                          ["BEGIN;", "COMMIT;"])
+        lease_sql = (SOURCE / "deploy/postgresql/openbao-binding-leases.sql").read_text(encoding="utf-8")
+        lease_body = re.sub(r"(?m)^(BEGIN|COMMIT);[ \t]*\r?$", "", lease_sql).strip()
+        installer_sql = sql.split("SET LOCAL ROLE iori_db_order_installer;", 1)[1].split("RESET ROLE;", 1)[0]
+        self.assertIn(lease_body, installer_sql)
         for table, enrollment_check in (
             ("publications", "publication_openbao_enrollment"),
             ("effect_binding_issuances", "issuance_openbao_enrollment"),

@@ -61,8 +61,8 @@ func TestDatabaseOrdersHTTPS(t *testing.T) {
 	}
 	request := serveDL01(t, repo, authorities, keys, service.SpecRules{
 		CurrentVersion: spec.Version4, Normalize: spec.NormalizeV1, SelectWriteVersion: spec.WriteVersion,
-		OffersDatabase: func(_ context.Context, _ access.Actor, target store.Address, rpc, class string) (time.Time, error) {
-			if target != address || class != spec.DatabaseClassPostgresSmall ||
+		OffersDatabase: func(_ context.Context, _ access.Actor, target store.Address, version time.Time, rpc, class string) (time.Time, error) {
+			if target != address || version.IsZero() || class != spec.DatabaseClassPostgresSmall ||
 				(rpc != ioriv1.EnvironmentService_ValidateSpec_FullMethodName && rpc != ioriv1.EnvironmentService_ReplaceSpec_FullMethodName) {
 				return time.Time{}, nil
 			}

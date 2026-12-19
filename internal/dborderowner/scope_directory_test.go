@@ -45,6 +45,13 @@ func TestDatabaseOrderScopeDirectoryPostgres(t *testing.T) {
 	providerTestError(t, err, nil)
 	t.Cleanup(registrar.Close)
 	directory := f.pool(scopeDirectoryLogin)
+	t.Run("can check installation before allocating the first pair", func(t *testing.T) {
+		providerTestError(t, ConfirmScopeDirectoryReadiness(t.Context(), directory, wal), nil)
+		unavailable := new(fixtureWAL)
+		unavailable.unavailable.Store(true)
+		providerTestError(t, ConfirmScopeDirectoryReadiness(t.Context(), directory, unavailable), ErrUnavailable)
+		providerTestError(t, ConfirmScopeDirectoryReadiness(t.Context(), f.pool(scopeRegistrarLogin), wal), ErrInvalid)
+	})
 	resolve := func(t *testing.T, scope Scope, expected ScopeEnrollment, want error) {
 		t.Helper()
 		got, err := ResolveScopeDirectory(t.Context(), directory, scope, wal, confirm)

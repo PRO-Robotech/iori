@@ -30,6 +30,8 @@ func (f databaseOfferFunc) CheckDatabaseOffer(ctx context.Context, check Databas
 	return f(ctx, check)
 }
 
+var databaseOfferRegistration = time.Date(2025, 12, 1, 1, 0, 0, 123456000, time.UTC)
+
 var databaseOfferAddress = store.Address{
 	AccountID: "acc00000000000000001", ProjectID: "prj00000000000000001",
 	ApplicationID: "iap-00000000000000001", EnvironmentID: "ien-00000000000000001",
@@ -54,7 +56,7 @@ func TestDatabaseOfferUsesThePinnedDeclarationOwner(t *testing.T) {
 				SubjectID: actor.SubjectID, ClientID: actor.ClientID, AccountID: actor.AccountID, ACRLevel: actor.Level, ExpiresAt: actor.ExpiresAt,
 			}
 			if input.InstallationID != testInstallation || input.Peer != peer || input.RPC != rpc ||
-				input.Class != spec.DatabaseClassPostgresSmall || input.Actor != want || verifies.Load() != 1 {
+				!input.EnvironmentVersion.Equal(databaseOfferRegistration) || input.Class != spec.DatabaseClassPostgresSmall || input.Actor != want || verifies.Load() != 1 {
 				t.Error("offer lost its pinned installation, original actor, requested class or RPC")
 			}
 			if input.Address != databaseOfferAddress {
@@ -79,7 +81,7 @@ func TestDatabaseOfferUsesThePinnedDeclarationOwner(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	until, err := client.CheckDatabaseOffer(t.Context(), actor, databaseOfferAddress, rpc, spec.DatabaseClassPostgresSmall)
+	until, err := client.CheckDatabaseOffer(t.Context(), actor, databaseOfferAddress, databaseOfferRegistration, rpc, spec.DatabaseClassPostgresSmall)
 	if err != nil || !time.Now().Before(until) || verifies.Load() != 2 || bindings.Load() != 0 || offers.Load() != 1 {
 		t.Fatalf("positive provider confirmation got expiry %v, %v, offers %d, bindings %d, actor checks %d",
 			until, err, offers.Load(), bindings.Load(), verifies.Load())
@@ -88,12 +90,12 @@ func TestDatabaseOfferUsesThePinnedDeclarationOwner(t *testing.T) {
 	neighbor := databaseOfferAddress
 	neighbor.EnvironmentID = "ien-00000000000000002"
 	verifies.Store(0)
-	until, err = client.CheckDatabaseOffer(t.Context(), actor, neighbor, rpc, spec.DatabaseClassPostgresSmall)
+	until, err = client.CheckDatabaseOffer(t.Context(), actor, neighbor, databaseOfferRegistration, rpc, spec.DatabaseClassPostgresSmall)
 	if err != nil || !until.IsZero() || verifies.Load() != 1 || offers.Load() != 2 {
 		t.Fatal("an adjacent Environment inherited the offer")
 	}
 
-	request := databaseOfferRequest{Version: databaseOfferVersion, RequestID: uuid.NewString(), Class: spec.DatabaseClassPostgresSmall, Scope: wireScope{
+	request := databaseOfferRequest{Version: databaseOfferVersion, RequestID: uuid.NewString(), Class: spec.DatabaseClassPostgresSmall, EnvironmentVersion: databaseOfferRegistration.Format(time.RFC3339Nano), Scope: wireScope{
 		InstallationID: testInstallation, Address: wireAddress(databaseOfferAddress), RPC: rpc,
 		Actor: wireActor{SubjectID: actor.SubjectID, ClientID: actor.ClientID, AccountID: actor.AccountID,
 			ACRLevel: actor.Level, ExpiresAt: actor.ExpiresAt.UTC().Format(time.RFC3339)},
@@ -103,9 +105,10 @@ func TestDatabaseOfferUsesThePinnedDeclarationOwner(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, input := range [][]byte{
-		bytes.Replace(raw, []byte(`"version":2`), []byte(`"version":1`), 1),
-		bytes.Replace(raw, []byte(`"version":2`), []byte(`"version":2,"version":2`), 1),
-		bytes.Replace(raw, []byte(`"version":2`), []byte(`"version":2,"items":[]`), 1),
+		bytes.Replace(raw, []byte(`"version":3`), []byte(`"version":1`), 1),
+		bytes.Replace(raw, []byte(`"version":3`), []byte(`"version":3,"version":3`), 1),
+		bytes.Replace(raw, []byte(`"version":3`), []byte(`"version":3,"items":[]`), 1),
+		bytes.Replace(raw, []byte(databaseOfferRegistration.Format(time.RFC3339Nano)), []byte("2025-12-01T01:00:00.1234567Z"), 1),
 		bytes.Replace(raw, []byte(databaseOfferAddress.ProjectID), []byte("*"), 1),
 		bytes.Replace(raw, []byte(testInstallation), []byte("foreign-installation"), 1),
 	} {
@@ -123,6 +126,9 @@ func TestDatabaseOfferRejectsUnverifiedProviderReplies(t *testing.T) {
 		name   string
 		change func(*databaseOfferReply)
 	}{
+		{name: "different registration", change: func(r *databaseOfferReply) {
+			r.EnvironmentVersion = databaseOfferRegistration.Add(time.Microsecond).Format(time.RFC3339Nano)
+		}},
 		{name: "different request", change: func(r *databaseOfferReply) { r.RequestID = uuid.NewString() }},
 		{name: "different class", change: func(r *databaseOfferReply) { r.Class = "other" }},
 		{name: "different environment", change: func(r *databaseOfferReply) { r.Scope.Address.EnvironmentID = "ien-00000000000000002" }},
@@ -161,7 +167,7 @@ func TestDatabaseOfferRejectsUnverifiedProviderReplies(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			got, err := client.CheckDatabaseOffer(t.Context(), actor, databaseOfferAddress, ioriv1.EnvironmentService_ValidateSpec_FullMethodName,
+			got, err := client.CheckDatabaseOffer(t.Context(), actor, databaseOfferAddress, databaseOfferRegistration, ioriv1.EnvironmentService_ValidateSpec_FullMethodName,
 				spec.DatabaseClassPostgresSmall)
 			if !got.IsZero() || err == nil || checks.Load() != 1 {
 				t.Fatalf("unverified reply was accepted: %v, %v, %d checks", got, err, checks.Load())
@@ -191,7 +197,7 @@ func TestDatabaseOfferRequiresConfiguredAvailabilityAuthority(t *testing.T) {
 	}
 	actor := testActor()
 	actor.AccountID = databaseOfferAddress.AccountID
-	expiresAt, err := client.CheckDatabaseOffer(t.Context(), actor, databaseOfferAddress,
+	expiresAt, err := client.CheckDatabaseOffer(t.Context(), actor, databaseOfferAddress, databaseOfferRegistration,
 		ioriv1.EnvironmentService_ValidateSpec_FullMethodName, spec.DatabaseClassPostgresSmall)
 	if !expiresAt.IsZero() || apierror.SourceOf(err) != apierror.SourceDatabaseResolver {
 		t.Fatalf("old declaration owner served an unconfigured offer: %v, %v", expiresAt, err)

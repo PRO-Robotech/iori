@@ -77,11 +77,11 @@ func TestDatabaseRequestsRequireOfferAndKanameOnlyToAppend(t *testing.T) {
 					}
 					return test.allowed && (!test.revoked || checked == 1), test.authErr
 				}},
-				rules: SpecRules{OffersDatabase: func(ctx context.Context, original access.Actor, target store.Address,
+				rules: SpecRules{OffersDatabase: func(ctx context.Context, original access.Actor, target store.Address, version time.Time,
 					method, class string,
 				) (time.Time, error) {
 					offered++
-					if ctx != t.Context() || original != actor || target != address || method != rpc || class != spec.DatabaseClassPostgresSmall ||
+					if ctx != t.Context() || original != actor || target != address || !version.Equal(time.Unix(1700000000, 123000)) || method != rpc || class != spec.DatabaseClassPostgresSmall ||
 						checked != 1 {
 						t.Fatalf("checked the wrong database offer or called the owner before checking the grant: %v %q", target, class)
 					}
@@ -97,7 +97,7 @@ func TestDatabaseRequestsRequireOfferAndKanameOnlyToAppend(t *testing.T) {
 			if test.withoutOwner {
 				service.rules.OffersDatabase = nil
 			}
-			until, err := service.authorizeDatabaseRequests(t.Context(), actor, address, rpc, test.current, test.orders)
+			until, err := service.authorizeDatabaseRequests(t.Context(), actor, store.Environment{Address: address, Confirmed: true, NativeSourceVersion: time.Unix(1700000000, 123000)}, rpc, test.current, test.orders)
 			wantOffer := test.offer && test.code == codes.OK && test.offerCalls > 0
 			if checked != test.calls || offered != test.offerCalls || (!until.IsZero()) != wantOffer ||
 				status.Code(err) != test.code || errors.Is(err, store.ErrDatabaseRequestsImmutable) != test.conflict {

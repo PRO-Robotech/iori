@@ -21,6 +21,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/PRO-Robotech/corelib/tokenpolicy"
+	"github.com/google/uuid"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
@@ -49,6 +51,33 @@ type databaseDeliveryPod struct {
 	request workloaddelivery.PrepareRequest
 }
 
+type databaseDeliveryAssertions struct {
+	mu     sync.RWMutex
+	claims map[string]nativeReviewClaims
+}
+
+func (a *databaseDeliveryAssertions) lookup(assertion string) (nativeReviewClaims, bool) {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	claim, found := a.claims[assertion]
+	return claim, found
+}
+
+func (a *databaseDeliveryAssertions) freshFederation(t *testing.T, request workloaddelivery.PrepareRequest) workloaddelivery.PrepareRequest {
+	t.Helper()
+	claim, found := a.lookup(string(request.FederationAssertion))
+	if !found {
+		t.Fatal("the original Pod-bound federation assertion is unknown")
+	}
+	claim.JWTID = uuid.NewString()
+	request.AttemptID = uuid.NewString()
+	request.FederationAssertion = testReviewAssertion(t, claim)
+	a.mu.Lock()
+	a.claims[string(request.FederationAssertion)] = claim
+	a.mu.Unlock()
+	return request
+}
+
 type databaseGuardObservation struct{}
 
 type databaseDeliveryAuthority struct{ dynamicPrepareTokenAuthority }
@@ -63,21 +92,28 @@ func TestDatabaseDeliveryForTwoPodsWithOneServiceAccount(t *testing.T) {
 	other := workloaddelivery.Reference{Path: "provider/db/data/orders/neighbor", Version: ref.Version}
 	const fileName = "database-url.json"
 	setDatabaseDeliveryPlan(t, fixture, ref, fileName)
-	const physicalPath, dataToken = "/v1/kv/data/orders/notes?version=1", "single-use-data-token"
+	const physicalPath = "/v1/kv/data/orders/notes?version=1"
 	address := fixture.key.Address
 	physicalNamespace := databaseidentity.OpenBaoNamespace(fixture.key.InstallationID, address.AccountID, address.ProjectID,
 		address.ApplicationID, address.EnvironmentID)
 	pin := fixture.plan.Render[0].DatabaseBindingDigest
 	var grantActive, revokeDuringGuard, revokeAfterRead, changeDuringChallenge, failObservationOnce atomic.Bool
+	var revokeDuringRelease, failClosingApprovalOnce, failDataReadOnce atomic.Bool
 	grantActive.Store(true)
 	var vaultReads atomic.Int32
+	var dataTokens sync.Map
 	bao := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		vaultReads.Add(1)
+		_, dataToken := dataTokens.LoadAndDelete(r.Header.Get("X-Vault-Token"))
 		if r.Method != http.MethodGet || r.URL.RequestURI() != physicalPath ||
-			r.Header.Get(vaultpath.NamespaceHeader) != physicalNamespace || r.Header.Get("X-Vault-Token") != dataToken ||
+			r.Header.Get(vaultpath.NamespaceHeader) != physicalNamespace || !dataToken ||
 			r.Header.Get(vaultpath.TokenHeader) != "" || r.Header.Get("X-Vault-Inline-Auth-Path") != "" {
 			t.Error("OpenBao did not receive the independently pinned child namespace, exact key version or data token")
 			http.NotFound(w, r)
+			return
+		}
+		if failDataReadOnce.CompareAndSwap(true, false) {
+			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
 		if revokeAfterRead.CompareAndSwap(true, false) {
@@ -117,6 +153,13 @@ func TestDatabaseDeliveryForTwoPodsWithOneServiceAccount(t *testing.T) {
 				grantActive.Store(false)
 			}
 		}
+		stage, _ := ctx.Value(prepareApprovalKey{}).(prepareStage)
+		if stage == prepareStageClosingApproval && failClosingApprovalOnce.CompareAndSwap(true, false) {
+			return nil, ErrApprovalUnavailable
+		}
+		if stage == prepareStageReleaseApproval && revokeDuringRelease.CompareAndSwap(true, false) {
+			authority.revoked.Store(true)
+		}
 		if !allowed {
 			return nil, nil
 		}
@@ -124,21 +167,46 @@ func TestDatabaseDeliveryForTwoPodsWithOneServiceAccount(t *testing.T) {
 	})
 	observer, pods, claims := newDatabaseDeliveryObserver(t, fixture, primary, serviceAccount, clientID, projection)
 	t.Cleanup(observer.CloseIdleConnections)
-	var reviews, exchanges atomic.Int32
+	var reviews, exchanges, replays atomic.Int32
 	reviewer := newDatabaseDeliveryTokenReviewer(t, claims, &reviews)
+	var usedAssertions sync.Map
+	bothReplicasExchanging := make(chan struct{})
+	var initialExchanges atomic.Int32
 	oauth := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		exchanges.Add(1)
 		if r.Method != http.MethodPost || r.URL.Path != tokenEndpoint || r.ParseForm() != nil ||
-			(r.Form.Get("assertion") != string(pods[0].request.FederationAssertion) && r.Form.Get("assertion") != string(pods[1].request.FederationAssertion)) {
+			r.Form.Get("grant_type") != tokenpolicy.GrantTypeJWTBearer || r.Form.Get("audience") != authority.Audience() {
+			t.Error("the OAuth exchange received an unexpected grant or resource audience")
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		assertion := r.Form.Get("assertion")
+		claim, found := claims.lookup(assertion)
+		if !found || !soleReviewValue(claim.Audiences, authority.Issuer()) {
 			t.Error("the OAuth exchange received an assertion outside the two reviewed Pods")
 			w.WriteHeader(http.StatusBadRequest)
 			return
+		}
+		if _, replay := usedAssertions.LoadOrStore(claim.JWTID, struct{}{}); replay {
+			replays.Add(1)
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if assertion == string(pods[0].request.FederationAssertion) || assertion == string(pods[1].request.FederationAssertion) {
+			if initialExchanges.Add(1) == int32(len(pods)) {
+				close(bothReplicasExchanging)
+			}
+			select {
+			case <-bothReplicasExchanging:
+			case <-r.Context().Done():
+				return
+			}
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = fmt.Fprintf(w, `{"access_token":%q,"token_type":"Bearer","expires_in":30,"scope":""}`, deliveryBearer)
 	}))
 	t.Cleanup(oauth.Close)
-	token, err := NewTokenClient(TokenConfig{Origin: oauth.URL, Audience: audience, RootCAs: databaseDeliveryRoots(oauth), Timeout: time.Second}, authority)
+	token, err := NewTokenClient(TokenConfig{Origin: oauth.URL, Audience: audience, RootCAs: databaseDeliveryRoots(oauth), Timeout: 3 * time.Second}, authority)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -162,6 +230,9 @@ func TestDatabaseDeliveryForTwoPodsWithOneServiceAccount(t *testing.T) {
 				return nil, err
 			}
 			request.Header.Set(vaultpath.NamespaceHeader, physicalNamespace)
+			dataToken := uuid.NewString()
+			dataTokens.Store(dataToken, struct{}{})
+			defer dataTokens.Delete(dataToken)
 			request.Header.Set("X-Vault-Token", dataToken)
 			response, err := bao.Client().Do(request)
 			if err != nil {
@@ -197,34 +268,58 @@ func TestDatabaseDeliveryForTwoPodsWithOneServiceAccount(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var first, last workloadgrant.Request
-	for i, pod := range pods {
-		response := databaseDeliveryPrepare(t, handler, pod.request)
-		var reply workloaddelivery.PrepareResponse
-		if response.Code != http.StatusOK || !jwsv1.DecodeCanonical(response.Body.Bytes(), &reply) ||
-			reply.Pod != pod.request.Pod || reply.AttemptID != pod.request.AttemptID ||
-			!slices.Equal(reply.Values, []workloaddelivery.PreparedValue{{FileName: fileName, Version: ref.Version, Value: databaseDeliveryValue}}) {
-			t.Fatalf("replica %d did not receive its exact database value, HTTP %d", i+1, response.Code)
-		}
-		select {
-		case last = <-proofs:
-		default:
-			t.Fatal("native Guard did not verify the signed database proof")
-		}
-		if last.Approval.Query != pod.request.Pod || last.Approval.AuditID != pod.auditID || last.Reference != ref ||
-			last.Approval.ServiceAccountID != serviceAccount || last.Approval.ClientID != clientID ||
-			last.Approval.Scope.ServiceAccountUID != pod.binding.ServiceAccountUID || !slices.Equal(last.Keys, []string{"dsn"}) ||
-			!slices.Equal(last.DatabaseBindingDigests, []string{pin}) {
-			t.Fatal("database proof changed the Pod evidence, shared principal or exact database coordinates")
-		}
-		if i == 0 {
-			first = last
+	duplicate := pods[0].request
+	duplicate.AttemptID = uuid.NewString()
+	concurrentRequests := []workloaddelivery.PrepareRequest{pods[0].request, pods[1].request, duplicate}
+	responses := make([]*databasePrepareRecorder, len(concurrentRequests))
+	encoded := make([][]byte, len(concurrentRequests))
+	for i, request := range concurrentRequests {
+		encoded[i], err = workloaddelivery.EncodePrepare(request)
+		if err != nil {
+			t.Fatal(err)
 		}
 	}
+	var concurrent sync.WaitGroup
+	for i, body := range encoded {
+		concurrent.Go(func() { responses[i] = serveDatabasePrepare(t.Context(), handler, body) })
+	}
+	concurrent.Wait()
+	var rejected int
+	for i, response := range responses {
+		if i != 1 && response.Code == http.StatusForbidden {
+			assertDatabaseValueWithheld(t, response.ResponseRecorder, http.StatusForbidden)
+			rejected++
+			continue
+		}
+		assertDatabasePrepareDeadline(t, response)
+		request := concurrentRequests[i]
+		var reply workloaddelivery.PrepareResponse
+		if response.Code != http.StatusOK || !jwsv1.DecodeCanonical(response.Body.Bytes(), &reply) ||
+			reply.Pod != request.Pod || reply.AttemptID != request.AttemptID ||
+			!slices.Equal(reply.Values, []workloaddelivery.PreparedValue{{FileName: fileName, Version: ref.Version, Value: databaseDeliveryValue}}) {
+			t.Fatalf("request %d did not receive its exact database value, HTTP %d", i+1, response.Code)
+		}
+	}
+	byPod := make(map[string]workloadgrant.Request, len(pods))
+	for range pods {
+		proof := receiveDatabaseProof(t, proofs)
+		byPod[proof.Approval.Query.PodUID] = proof
+	}
+	for _, pod := range pods {
+		proof := byPod[pod.binding.PodUID]
+		if proof.Approval.Query != pod.request.Pod || proof.Approval.AuditID != pod.auditID || proof.Reference != ref ||
+			proof.Approval.ServiceAccountID != serviceAccount || proof.Approval.ClientID != clientID ||
+			proof.Approval.Scope.ServiceAccountUID != pod.binding.ServiceAccountUID || !slices.Equal(proof.Keys, []string{"dsn"}) ||
+			!slices.Equal(proof.DatabaseBindingDigests, []string{pin}) {
+			t.Fatal("database proof changed the Pod evidence, shared principal or exact database coordinates")
+		}
+	}
+	first, last := byPod[pods[0].binding.PodUID], byPod[pods[1].binding.PodUID]
 	if first.Approval.Query.PodUID == last.Approval.Query.PodUID || first.Approval.AuditID == last.Approval.AuditID ||
 		first.AttemptID == last.AttemptID || first.Approval.Scope != last.Approval.Scope ||
 		first.Approval.Projection != last.Approval.Projection || first.Approval.RootControllerUID != last.Approval.RootControllerUID ||
-		reviews.Load() != 4 || exchanges.Load() != 2 || vaultReads.Load() != 2 || attempts.count() != 2 || permits.Load() != 2 {
+		reviews.Load() != 6 || exchanges.Load() != 3 || replays.Load() != 1 || rejected != 1 || len(proofs) != 0 ||
+		vaultReads.Load() != 2 || attempts.count() != 2 || permits.Load() != 2 {
 		t.Fatal("the replicas did not use independent proofs and one shared enrollment and projection")
 	}
 	for range 4 {
@@ -238,7 +333,7 @@ func TestDatabaseDeliveryForTwoPodsWithOneServiceAccount(t *testing.T) {
 		wrong.Pod.PodUID = pods[1].binding.PodUID
 		response := databaseDeliveryPrepare(t, handler, wrong)
 		assertDatabaseValueWithheld(t, response, http.StatusForbidden)
-		if reviews.Load() != 4 || exchanges.Load() != 2 || len(proofs) != 0 || vaultReads.Load() != 2 {
+		if reviews.Load() != 6 || exchanges.Load() != 3 || len(proofs) != 0 || vaultReads.Load() != 2 {
 			t.Fatal("a foreign Pod UID advanced beyond the projected assertion locator")
 		}
 	})
@@ -247,7 +342,7 @@ func TestDatabaseDeliveryForTwoPodsWithOneServiceAccount(t *testing.T) {
 		mixed.FederationAssertion = pods[1].request.FederationAssertion
 		response := databaseDeliveryPrepare(t, handler, mixed)
 		assertDatabaseValueWithheld(t, response, http.StatusForbidden)
-		if reviews.Load() != 6 || exchanges.Load() != 2 || len(proofs) != 0 || vaultReads.Load() != 2 {
+		if reviews.Load() != 8 || exchanges.Load() != 3 || len(proofs) != 0 || vaultReads.Load() != 2 {
 			t.Fatal("mixed Pod assertions advanced beyond the TokenReview boundary")
 		}
 	})
@@ -330,11 +425,11 @@ func TestDatabaseDeliveryForTwoPodsWithOneServiceAccount(t *testing.T) {
 	}
 	t.Run("database grant revoked between Guard observations", func(t *testing.T) {
 		revokeDuringGuard.Store(true)
-		response := databaseDeliveryPrepare(t, handler, pods[1].request)
+		response := databaseDeliveryPrepare(t, handler, claims.freshFederation(t, pods[1].request))
 		assertDatabaseValueWithheld(t, response, http.StatusServiceUnavailable)
 		opening := receiveDatabaseObservation(t, observations)
 		closing := receiveDatabaseObservation(t, observations)
-		if !opening || closing || len(observations) != 0 || exchanges.Load() != 3 || vaultReads.Load() != 2 || attempts.count() != 2 {
+		if !opening || closing || len(observations) != 0 || exchanges.Load() != 4 || vaultReads.Load() != 2 || attempts.count() != 2 {
 			t.Fatal("revocation did not stop delivery between ACL readback and the Guard challenge")
 		}
 		receiveDatabaseProof(t, proofs)
@@ -342,7 +437,7 @@ func TestDatabaseDeliveryForTwoPodsWithOneServiceAccount(t *testing.T) {
 	})
 	t.Run("provider pin changes between opening and read", func(t *testing.T) {
 		changeDuringChallenge.Store(true)
-		response := databaseDeliveryPrepare(t, handler, pods[1].request)
+		response := databaseDeliveryPrepare(t, handler, claims.freshFederation(t, pods[1].request))
 		assertDatabaseValueWithheld(t, response, http.StatusServiceUnavailable)
 		receiveDatabaseProof(t, proofs)
 		if !receiveDatabaseObservation(t, observations) || !receiveDatabaseObservation(t, observations) ||
@@ -352,7 +447,7 @@ func TestDatabaseDeliveryForTwoPodsWithOneServiceAccount(t *testing.T) {
 	})
 	t.Run("database grant revoked after the last read", func(t *testing.T) {
 		revokeAfterRead.Store(true)
-		response := databaseDeliveryPrepare(t, handler, pods[1].request)
+		response := databaseDeliveryPrepare(t, handler, claims.freshFederation(t, pods[1].request))
 		assertDatabaseValueWithheld(t, response, http.StatusForbidden)
 		receiveDatabaseProof(t, proofs)
 		if !receiveDatabaseObservation(t, observations) || !receiveDatabaseObservation(t, observations) ||
@@ -364,7 +459,7 @@ func TestDatabaseDeliveryForTwoPodsWithOneServiceAccount(t *testing.T) {
 	t.Run("retry signs the same database bindings with a fresh attempt", func(t *testing.T) {
 		failObservationOnce.Store(true)
 		before := exchanges.Load()
-		response := databaseDeliveryPrepare(t, handler, pods[0].request)
+		response := databaseDeliveryPrepare(t, handler, claims.freshFederation(t, pods[0].request))
 		var reply workloaddelivery.PrepareResponse
 		if response.Code != http.StatusOK || !jwsv1.DecodeCanonical(response.Body.Bytes(), &reply) ||
 			!slices.Equal(reply.Values, []workloaddelivery.PreparedValue{{FileName: fileName, Version: ref.Version, Value: databaseDeliveryValue}}) {
@@ -380,6 +475,51 @@ func TestDatabaseDeliveryForTwoPodsWithOneServiceAccount(t *testing.T) {
 			if !receiveDatabaseObservation(t, observations) {
 				t.Fatal("the originally approved grant changed across the retry")
 			}
+		}
+	})
+	t.Run("retry rechecks unavailable approval before dispatch in the same exchange", func(t *testing.T) {
+		failClosingApprovalOnce.Store(true)
+		beforeExchanges, beforeReads, beforePermits := exchanges.Load(), vaultReads.Load(), attempts.count()
+		response := databaseDeliveryPrepare(t, handler, claims.freshFederation(t, pods[1].request))
+		var reply workloaddelivery.PrepareResponse
+		if response.Code != http.StatusOK || !jwsv1.DecodeCanonical(response.Body.Bytes(), &reply) ||
+			!slices.Equal(reply.Values, []workloaddelivery.PreparedValue{{FileName: fileName, Version: ref.Version, Value: databaseDeliveryValue}}) ||
+			failClosingApprovalOnce.Load() {
+			t.Fatalf("read-only retry did not complete the exact database batch, HTTP %d", response.Code)
+		}
+		receiveDatabaseProof(t, proofs)
+		if !receiveDatabaseObservation(t, observations) || !receiveDatabaseObservation(t, observations) ||
+			exchanges.Load() != beforeExchanges+1 || vaultReads.Load() != beforeReads+1 || attempts.count() != beforePermits+1 || len(proofs) != 0 {
+			t.Fatal("the read-only retry repeated the exchange or Guard dispatch")
+		}
+	})
+	t.Run("OAuth revoked during final approval withholds the batch", func(t *testing.T) {
+		revokeDuringRelease.Store(true)
+		defer authority.revoked.Store(false)
+		beforeReads, beforePermits := vaultReads.Load(), attempts.count()
+		response := databaseDeliveryPrepare(t, handler, claims.freshFederation(t, pods[0].request))
+		assertDatabaseValueWithheld(t, response, http.StatusForbidden)
+		receiveDatabaseProof(t, proofs)
+		if !receiveDatabaseObservation(t, observations) || !receiveDatabaseObservation(t, observations) ||
+			!authority.revoked.Load() || vaultReads.Load() != beforeReads+1 || attempts.count() != beforePermits+1 {
+			t.Fatal("the receipt was withheld without completing a guarded read and revoking OAuth during final approval")
+		}
+	})
+	t.Run("ambiguous data read after permit consumption cannot retry", func(t *testing.T) {
+		failDataReadOnce.Store(true)
+		beforeExchanges, beforeReads, beforePermits := exchanges.Load(), vaultReads.Load(), attempts.count()
+		request := claims.freshFederation(t, pods[0].request)
+		assertDatabaseValueWithheld(t, databaseDeliveryPrepare(t, handler, request), http.StatusServiceUnavailable)
+		receiveDatabaseProof(t, proofs)
+		if !receiveDatabaseObservation(t, observations) || !receiveDatabaseObservation(t, observations) ||
+			exchanges.Load() != beforeExchanges+1 || vaultReads.Load() != beforeReads+1 || attempts.count() != beforePermits+1 || len(proofs) != 0 {
+			t.Fatal("the ambiguous data read retried or failed to consume exactly one permit")
+		}
+		request.AttemptID = uuid.NewString()
+		assertDatabaseValueWithheld(t, databaseDeliveryPrepare(t, handler, request), http.StatusForbidden)
+		if exchanges.Load() != beforeExchanges+2 || replays.Load() != 2 || vaultReads.Load() != beforeReads+1 ||
+			attempts.count() != beforePermits+1 || len(proofs) != 0 {
+			t.Fatal("the spent federation assertion reached another guarded read")
 		}
 	})
 }
@@ -417,7 +557,7 @@ func setDatabaseDeliveryPlan(t *testing.T, fixture *provenanceFixture, ref workl
 
 func newDatabaseDeliveryObserver(t *testing.T, fixture *provenanceFixture, primary vaultkv.Endpoint,
 	serviceAccount, clientID string, projection WorkloadProjectionReader,
-) (*ApprovalObserver, [2]databaseDeliveryPod, map[string]nativeReviewClaims) {
+) (*ApprovalObserver, [2]databaseDeliveryPod, *databaseDeliveryAssertions) {
 	t.Helper()
 	address := fixture.key.Address
 	_, launch, err := fixture.renderer.RenderBaselineLaunch(t.Context(), fixture.key, fixture.target, fixture.plan)
@@ -452,7 +592,7 @@ func newDatabaseDeliveryObserver(t *testing.T, fixture *provenanceFixture, prima
 	}
 	items := make([]any, 0, 2)
 	audits := make(map[kubeobserve.UID][]byte, 2)
-	claims := make(map[string]nativeReviewClaims, 4)
+	claims := &databaseDeliveryAssertions{claims: make(map[string]nativeReviewClaims, 4)}
 	var pods [2]databaseDeliveryPod
 	for i, ids := range [2][5]string{{"1", "4", "6", "7", "a"}, {"9", "b", "c", "d", "f"}} {
 		query := fixture.query
@@ -494,7 +634,7 @@ func newDatabaseDeliveryObserver(t *testing.T, fixture *provenanceFixture, prima
 		federation := profile
 		federation.Audiences, federation.JWTID = []string{provenanceFederationIssuer}, brokerUID(ids[3])
 		profileJWT, federationJWT := testReviewAssertion(t, profile), testReviewAssertion(t, federation)
-		claims[string(profileJWT)], claims[string(federationJWT)] = profile, federation
+		claims.claims[string(profileJWT)], claims.claims[string(federationJWT)] = profile, federation
 		pods[i] = databaseDeliveryPod{binding: identity, auditID: auditID, request: workloaddelivery.PrepareRequest{
 			Version: workloaddelivery.PrepareWireVersion, AttemptID: brokerUID(ids[4]), Pod: query,
 			ProfileAssertion: profileJWT, FederationAssertion: federationJWT,
@@ -520,7 +660,7 @@ func newDatabaseDeliveryObserver(t *testing.T, fixture *provenanceFixture, prima
 			Credentials: func(context.Context) (string, error) { return kubeToken, nil }},
 			Deployment: &kubeobserve.DeploymentProvenancePin{Name: "worker-blue", UID: kubeobserve.UID(brokerUID("8")),
 				ServiceAccountName: address.ApplicationID, ServiceAccountUID: kubeobserve.UID(fixture.serviceAccountUID)}},
-		Renderer: fixture.renderer, Authority: fixture, Targets: fixture, Fence: fixture, Projection: projection,
+		Renderer: fixture.renderer, Authority: fixture, Targets: fixture, Fence: &databaseDeliveryFence{reader: fixture}, Projection: projection,
 		AuditWebhook: provenanceWebhook, PodCreator: provenanceCreator,
 		Audit: provenanceAuditRead(func(_ context.Context, uid kubeobserve.UID) ([]byte, error) {
 			return bytes.Clone(audits[uid]), nil
@@ -532,7 +672,19 @@ func newDatabaseDeliveryObserver(t *testing.T, fixture *provenanceFixture, prima
 	return observer, pods, claims
 }
 
-func newDatabaseDeliveryTokenReviewer(t *testing.T, claims map[string]nativeReviewClaims, reviews *atomic.Int32) *TokenReviewer {
+// The shared provenance fixture counts reads without its own synchronization.
+type databaseDeliveryFence struct {
+	mu     sync.Mutex
+	reader effectreadback.WorkloadFenceReader
+}
+
+func (f *databaseDeliveryFence) ReadWorkloadFence(ctx context.Context, q effectreadback.WorkloadFenceQuery) (effectreadback.WorkloadFenceObservation, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.reader.ReadWorkloadFence(ctx, q)
+}
+
+func newDatabaseDeliveryTokenReviewer(t *testing.T, claims *databaseDeliveryAssertions, reviews *atomic.Int32) *TokenReviewer {
 	t.Helper()
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		reviews.Add(1)
@@ -543,7 +695,7 @@ func newDatabaseDeliveryTokenReviewer(t *testing.T, claims map[string]nativeRevi
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		claim, found := claims[request.Spec.Token]
+		claim, found := claims.lookup(request.Spec.Token)
 		if !found || !soleReviewValue(request.Spec.Audiences, claim.Audiences[0]) {
 			t.Error("TokenReview used a different assertion or audience")
 			w.WriteHeader(http.StatusBadRequest)
@@ -651,15 +803,25 @@ func databaseDeliveryPrepare(t *testing.T, handler http.Handler, input workloadd
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, workloaddelivery.PreparePath, bytes.NewReader(raw))
+	response := serveDatabasePrepare(t.Context(), handler, raw)
+	assertDatabasePrepareDeadline(t, response)
+	return response.ResponseRecorder
+}
+
+func serveDatabasePrepare(ctx context.Context, handler http.Handler, raw []byte) *databasePrepareRecorder {
+	r := httptest.NewRequestWithContext(ctx, http.MethodPost, workloaddelivery.PreparePath, bytes.NewReader(raw))
 	r.Header.Set("Content-Type", "application/json")
 	r.TLS = &tls.ConnectionState{Version: tls.VersionTLS13, HandshakeComplete: true}
 	response := &databasePrepareRecorder{ResponseRecorder: httptest.NewRecorder()}
 	handler.ServeHTTP(response, r)
+	return response
+}
+
+func assertDatabasePrepareDeadline(t *testing.T, response *databasePrepareRecorder) {
+	t.Helper()
 	if response.Code == http.StatusOK && (response.deadline.IsZero() || time.Until(response.deadline) > vaultkv.MaxOperationTime) {
 		t.Fatal("the successful database response lacked a bounded release deadline")
 	}
-	return response.ResponseRecorder
 }
 
 type databasePrepareRecorder struct {

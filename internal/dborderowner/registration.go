@@ -58,9 +58,10 @@ func (r *MetadataReader) RegisteredMetadata(cfg RegisteredDatabaseConfig, worklo
 }
 
 type databaseOffers struct {
-	policy *DatabaseDeclarationIAM
-	ready  func(context.Context) error
-	probe  DatabaseProviderProbe
+	policy      *DatabaseDeclarationIAM
+	ready       func(context.Context) error
+	probe       DatabaseProviderProbe
+	environment func(context.Context, store.Address, time.Time) (bool, error)
 }
 
 const databaseOfferWindow = 3 * time.Second
@@ -85,7 +86,7 @@ func (o *databaseOffers) CheckDatabaseOffer(ctx context.Context, q referencemeta
 	ctx, cancel := context.WithDeadline(ctx, earliestDatabaseOfferExpiry(q.Actor.ExpiresAt, time.Now().Add(databaseOfferWindow)))
 	defer cancel()
 	until, _ := ctx.Deadline()
-	if allowed, err := o.checkRights(ctx, q.Actor); err != nil || !allowed {
+	if allowed, err := o.checkRights(ctx, q); err != nil || !allowed {
 		return result, err
 	}
 	if err := o.ready(ctx); err != nil || ctx.Err() != nil {
@@ -104,7 +105,7 @@ func (o *databaseOffers) CheckDatabaseOffer(ctx context.Context, q referencemeta
 	}
 	closing, stop := context.WithDeadline(ctx, until)
 	defer stop()
-	if allowed, err := o.checkRights(closing, q.Actor); err != nil || !allowed {
+	if allowed, err := o.checkRights(closing, q); err != nil || !allowed {
 		return result, err
 	}
 	if !time.Now().Before(until) || closing.Err() != nil {
@@ -120,7 +121,17 @@ func earliestDatabaseOfferExpiry(authority, observation time.Time) time.Time {
 	return authority
 }
 
-func (o *databaseOffers) checkRights(ctx context.Context, actor referencemeta.DatabaseDeclarationActor) (bool, error) {
+func (o *databaseOffers) checkRights(ctx context.Context, q referencemeta.DatabaseOfferCheck) (bool, error) {
+	actor := q.Actor
+	if o.environment != nil {
+		confirmed, err := o.environment(ctx, q.Address, q.EnvironmentVersion)
+		if err != nil || ctx.Err() != nil {
+			return false, ErrUnavailable
+		}
+		if !confirmed {
+			return false, nil
+		}
+	}
 	object := "iori_environment:" + o.policy.scope.Address.EnvironmentID
 	for _, relation := range []string{"v_writespec", "v_requestdatabase"} {
 		allowed, err := o.policy.checkSubject(ctx, actor.SubjectID, object, relation)
