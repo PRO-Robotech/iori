@@ -297,8 +297,14 @@ func observeFence(ctx context.Context, pair Pair, read func(context.Context, str
 		return Observation{}, err
 	}
 	fence := first.Fence
-	if fence == nil || fence.Pair != pair || (fence.State != Open && fence.State != Installed) || fence.Pending != nil || fence.Seal != nil ||
+	if fence == nil || fence.Pair != pair || (fence.State != Open && fence.State != Installed) || fence.Seal != nil ||
 		fence.InstalledAt.IsZero() || first.ReadAt.Before(fence.InstalledAt) || (fence.State == Open && !fence.hasBarrier()) {
+		return Observation{}, ErrUnavailable
+	}
+	if fence.Pending != nil {
+		if report, _ := ctx.Value(observationFailureObserverKey{}).(func(ObservationFailure)); report != nil && fence.State == Open {
+			report(ObservationFailurePending)
+		}
 		return Observation{}, ErrUnavailable
 	}
 	if mark != nil {

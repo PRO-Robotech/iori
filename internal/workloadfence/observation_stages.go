@@ -22,3 +22,18 @@ type observationStageObserverKey struct{}
 func WithObservationStageObserver(ctx context.Context, observe func(ObservationStage)) context.Context {
 	return context.WithValue(ctx, observationStageObserverKey{}, observe)
 }
+
+// ObservationFailure classifies a fence refusal established by the reader.
+type ObservationFailure uint8
+
+// ObservationFailurePending marks an otherwise valid opening snapshot for an
+// open fence that still has a pending command.
+const ObservationFailurePending ObservationFailure = 1
+
+type observationFailureObserverKey struct{}
+
+// WithObservationFailureObserver reports a classified refusal synchronously.
+// The callback is independent of stage timing and has no bearing on the proof.
+func WithObservationFailureObserver(ctx context.Context, observe func(ObservationFailure)) context.Context {
+	return context.WithValue(ctx, observationFailureObserverKey{}, observe)
+}

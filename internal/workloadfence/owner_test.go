@@ -292,6 +292,8 @@ func TestScopedObservationReaderChecksLiveAuthorityInsidePhysicalSnapshot(t *tes
 		wrongPair    bool
 		wrongControl bool
 		installed    bool
+		pending      bool
+		noBarrier    bool
 		physical     bool
 		lateError    error
 		newSequence  bool
@@ -303,6 +305,9 @@ func TestScopedObservationReaderChecksLiveAuthorityInsidePhysicalSnapshot(t *tes
 		{name: "different pair", wrongPair: true, wantCalls: "wal ", wantErr: ErrUnavailable},
 		{name: "different persisted controller", wrongControl: true, wantCalls: "wal physical ", wantErr: ErrUnavailable},
 		{name: "installed but closed fence", installed: true, wantCalls: "wal physical ", wantErr: ErrUnavailable},
+		{name: "pending command", pending: true, wantCalls: "wal ", wantErr: ErrUnavailable},
+		{name: "pending command with different pair", pending: true, wrongPair: true, wantCalls: "wal ", wantErr: ErrUnavailable},
+		{name: "pending command without open barrier", pending: true, noBarrier: true, wantCalls: "wal ", wantErr: ErrUnavailable},
 		{name: "different physical command marker", physical: true, wantCalls: "wal physical ", wantErr: ErrUnavailable},
 		{name: "late revoked authorization", lateError: ErrDenied, wantCalls: "wal physical authority ", wantErr: ErrUnavailable},
 		{name: "late authority unavailable", lateError: ErrUnavailable, wantCalls: "wal physical authority ", wantErr: ErrUnavailable},
@@ -317,6 +322,12 @@ func TestScopedObservationReaderChecksLiveAuthorityInsidePhysicalSnapshot(t *tes
 			}
 			if test.installed {
 				first.State = Installed
+			}
+			if test.pending {
+				first.Pending = &Command{ID: "pending-command"}
+			}
+			if test.noBarrier {
+				first.BarrierDigest = ""
 			}
 			last := first
 			if test.newSequence {
@@ -373,10 +384,19 @@ func TestScopedObservationReaderChecksLiveAuthorityInsidePhysicalSnapshot(t *tes
 				readPair.Revision++
 			}
 			ctx := WithObservationStageObserver(t.Context(), func(stage ObservationStage) { stages = append(stages, stage) })
+			var failures []ObservationFailure
+			ctx = WithObservationFailureObserver(ctx, func(failure ObservationFailure) { failures = append(failures, failure) })
 			observation, err := reader.Observe(ctx, readKey, readPair)
 			wantStages := []ObservationStage{ObservationOpeningWAL, ObservationKubernetes, ObservationLateAuthority, ObservationClosingWAL}
 			if !slices.Equal(stages, wantStages[:len(strings.Fields(test.wantCalls))]) {
 				t.Fatalf("unexpected diagnostic stages: %v", stages)
+			}
+			var wantFailures []ObservationFailure
+			if test.pending && !test.wrongPair && !test.noBarrier {
+				wantFailures = []ObservationFailure{ObservationFailurePending}
+			}
+			if !slices.Equal(failures, wantFailures) {
+				t.Fatalf("unexpected diagnostic failures: %v", failures)
 			}
 			if calls != test.wantCalls || !errors.Is(err, test.wantErr) {
 				t.Fatalf("unexpected call order %q or observation error %v", calls, err)

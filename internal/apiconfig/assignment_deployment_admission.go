@@ -6,6 +6,7 @@ package apiconfig
 import (
 	"context"
 	"encoding/json"
+	"log/slog"
 	"strconv"
 	"time"
 
@@ -98,12 +99,19 @@ func (w *loadedAssignmentInstallationWorkload) deploymentApproval() *assignmentD
 }
 
 func (w *loadedAssignmentInstallationWorkload) resolveDirectDeployment(ctx context.Context, query launchadmission.DirectDeploymentApprovalQuery,
-) (*launchadmission.DirectApproval, error) {
+) (_ *launchadmission.DirectApproval, err error) {
+	started := time.Now()
+	stage := "resolver_unavailable"
+	defer func() {
+		if err != nil {
+			slog.Warn("direct Deployment approval failed", "stage", stage, "elapsed_ms", time.Since(started).Milliseconds())
+		}
+	}()
 	lookup := w.deploymentApproval()
 	if lookup == nil {
 		return nil, workloadfence.ErrUnavailable
 	}
-	return lookup.resolve(ctx, query)
+	return lookup.resolve(ctx, query, &stage)
 }
 
 type directDeploymentSelection struct {
@@ -179,9 +187,15 @@ func (r *assignmentDeploymentApproval) selectDeploymentTarget(ctx context.Contex
 	}, nil
 }
 
-func (r *assignmentDeploymentApproval) resolve(ctx context.Context, q launchadmission.DirectDeploymentApprovalQuery,
+func (r *assignmentDeploymentApproval) resolve(ctx context.Context, q launchadmission.DirectDeploymentApprovalQuery, stage *string,
 ) (*launchadmission.DirectApproval, error) {
-	selected, target, err := r.selectDeployment(ctx, q)
+	*stage = "target_read"
+	target, err := r.readDeploymentTarget(ctx, q)
+	if err != nil {
+		return nil, err
+	}
+	*stage = "target_selection"
+	selected, err := r.selectDeploymentTarget(ctx, q, target)
 	if err != nil {
 		return nil, err
 	}
@@ -192,6 +206,7 @@ func (r *assignmentDeploymentApproval) resolve(ctx context.Context, q launchadmi
 	effect := r.effect
 	effect.Slot = effectSlot{ComponentID: r.component, ServiceAccountUID: receipt.ServiceAccountUID,
 		SelectorLabels: map[string]string{assignmentWorkloadEnvironmentLabel: q.EnvironmentID}}
+	*stage = "renderer_setup"
 	renderer, err := deploymentrender.New(effect.rendererConfig(key, receipt.Object, r.images, nil))
 	if err != nil {
 		return nil, err
@@ -201,6 +216,7 @@ func (r *assignmentDeploymentApproval) resolve(ctx context.Context, q launchadmi
 	}
 
 	var rendered json.RawMessage
+	*stage = "fence_read"
 	fence, err := workloadfence.NewInstallationOpenFenceReader(key.InstallationID, key.TargetID, r.controller, r.cluster, r.home, r.journal,
 		func(ctx context.Context, key workloadfence.Key, object workloadfence.Object) (workloadfence.ObjectState, error) {
 			if object != receipt.Object {
@@ -215,6 +231,11 @@ func (r *assignmentDeploymentApproval) resolve(ctx context.Context, q launchadmi
 		return nil, err
 	}
 	readFence := func(ctx context.Context, query effectreadback.WorkloadFenceQuery) (effectreadback.WorkloadFenceObservation, error) {
+		ctx = workloadfence.WithObservationFailureObserver(ctx, func(failure workloadfence.ObservationFailure) {
+			if failure == workloadfence.ObservationFailurePending {
+				*stage = "fence_pending"
+			}
+		})
 		seen, err := fence.Observe(ctx, query.Scope.Address, pair)
 		if err != nil || seen.State != workloadfence.Open || seen.WorkloadIdentity.ServiceAccountUID != receipt.ServiceAccountUID {
 			return effectreadback.WorkloadFenceObservation{}, workloadfence.ErrUnavailable
@@ -224,10 +245,12 @@ func (r *assignmentDeploymentApproval) resolve(ctx context.Context, q launchadmi
 	}
 	var approval *launchadmission.DirectApproval
 	verify := func(ctx context.Context, plan *effectreadback.WorkloadPlan) (bool, error) {
+		*stage = "plan_verify"
 		if plan == nil || plan.DirectDelivery == nil || plan.DirectDelivery.FederationTokenAudience == "" ||
 			plan.ProfileID != q.ProfileID || plan.ProfileDigest != q.ProfileDigest || plan.LaunchPlanDigest != q.LaunchPlanDigest {
 			return false, nil
 		}
+		*stage = "material_verify"
 		_, current, err := material.readSelection(ctx, scope, selected.specDigest)
 		if err != nil {
 			return false, err
@@ -243,6 +266,7 @@ func (r *assignmentDeploymentApproval) resolve(ctx context.Context, q launchadmi
 		if err != nil || !matched {
 			return false, err
 		}
+		*stage = "approval_render"
 		launch, err := renderer.RenderApprovedLaunch(ctx, key, target, plan)
 		if err != nil {
 			return false, err
@@ -250,14 +274,31 @@ func (r *assignmentDeploymentApproval) resolve(ctx context.Context, q launchadmi
 		approval, rendered = launch.DirectDeploymentApproval()
 		return approval != nil, nil
 	}
-	saved, err := effectreadback.ReadFencedApprovedWorkloadPlan(ctx, selected.plan, r.plans.storage, verify, readFence,
+	*stage = "plan_read"
+	planStage := *stage
+	saved, err := effectreadback.ReadFencedApprovedWorkloadPlan(ctx, selected.plan, r.plans.storage, verify,
+		func(ctx context.Context, query effectreadback.WorkloadFenceQuery) (effectreadback.WorkloadFenceObservation, error) {
+			*stage = "fence_read"
+			seen, err := readFence(ctx, query)
+			if err == nil {
+				*stage = "plan_read"
+			}
+			return seen, err
+		},
 		func(ctx context.Context, query effectreadback.WorkloadFenceQuery, _ effectreadback.WorkloadPlanMaterialObservation) (effectreadback.WorkloadFenceObservation, error) {
+			planStage = *stage
+			*stage = "fence_recheck"
 			return readFence(ctx, query)
 		},
 	)
-	if err != nil || saved == nil || approval == nil || rendered == nil {
+	if err != nil {
 		return nil, workloadfence.ErrUnavailable
 	}
+	if saved == nil || approval == nil || rendered == nil {
+		*stage = planStage
+		return nil, workloadfence.ErrUnavailable
+	}
+	*stage = "selection_recheck"
 	_, confirmed, err := material.readSelection(ctx, scope, selected.specDigest)
 	if err != nil || confirmed != selected.enrollment {
 		return nil, workloadfence.ErrStale
