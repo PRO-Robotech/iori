@@ -55,14 +55,14 @@ func TestDynamicPrepareJobConfirmsFederationAndDurableIssuance(t *testing.T) {
 			}
 			run := f.delivery.Run
 			address := run.Key.Address
-			specDigest := provenanceDigest("e")
+			specDigest := f.snapshot.SpecDigest
 			var targetReads int
 			config.LiveTargets = dynamicPrepareTarget(func(_ context.Context, environment string) (*ioriv1.ControllerTarget, error) {
 				if environment != address.EnvironmentID {
 					t.Fatal("Job federation read another Environment")
 				}
 				targetReads++
-				return nativeJobTestTarget(config, run, specDigest, expires), nil
+				return nativeJobTestTarget(config, run, f.snapshot, expires), nil
 			})
 			pod := PodBinding{Namespace: address.AccountID, ServiceAccount: address.ApplicationID, ServiceAccountUID: config.ServiceAccountUID,
 				PodName: f.query.PodName, PodUID: f.query.PodUID}

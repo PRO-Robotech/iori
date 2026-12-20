@@ -110,6 +110,7 @@ func TestJobApprovalObserverJoinsBirthRunAndFreshACL(t *testing.T) {
 type jobProvenanceFixture struct {
 	*provenanceFixture
 	delivery         jobplatform.ProtectedJobDelivery
+	snapshot         *ioriv1.SpecSnapshot
 	runtime          deploymentrender.JobPodRuntime
 	jobUID           string
 	activeReads      int
@@ -124,15 +125,16 @@ func newJobProvenanceFixture(t *testing.T, empty bool, migration ...workloaddeli
 	t.Helper()
 	f := newProvenanceFixture(t)
 	plan := f.plan
-	if len(migration) == 1 {
-		plan.DirectDelivery.JobMigration = migration[0]
-	}
 	plan.Target.Kind = "jobs"
 	inventory, digest, _ := store.CanonicalFenceTargets([]store.FenceTarget{plan.Target})
 	plan.Scope.ProtectedTargetsDigest = digest
 	application := proto.CloneOf(f.target.Current.Spec)
 	component := application.Components[0]
 	component.Kind, component.Replicas, component.RunKey = "job", nil, proto.String("run-a")
+	if len(migration) == 1 && !migration[0].IsZero() {
+		component.DatabaseMigration = &ioriv1.JobDatabaseMigration{EnvironmentId: "ien-00000000000000099", RequestId: "postgres"}
+		plan.DirectDelivery.JobMigration = migration[0]
+	}
 	if empty {
 		component.Bindings = nil
 		plan.Bindings, plan.Render = []statusevidence.Binding{}, []effectreadback.WorkloadRenderBinding{}
@@ -151,7 +153,7 @@ func newJobProvenanceFixture(t *testing.T, empty bool, migration ...workloaddeli
 	image := registry.LaunchImage{Reference: component.Image, Platform: "linux/amd64", ManifestDigest: provenanceDigest("1"),
 		Config: []byte(`{"config":{"Entrypoint":["/worker"]}}`)}
 	image.ConfigDigest = fmt.Sprintf("sha256:%x", sha256.Sum256(image.Config))
-	job := &jobProvenanceFixture{provenanceFixture: f, jobUID: brokerUID("5"),
+	job := &jobProvenanceFixture{provenanceFixture: f, snapshot: query.Current, jobUID: brokerUID("5"),
 		runtime: deploymentrender.JobPodRuntime{CarrierImage: "registry.test/tools/launcher@" + provenanceDigest("2"),
 			RuntimeClassName: "guarded", PodCreator: jobProofCreator, PodCreatorUID: "native-job-controller", Labels: f.labels, RunAsUser: 10001, RunAsGroup: 10002}}
 	plan.LaunchPlanDigest, err = deploymentrender.ProtectedJobLaunchPlanDigest(query, image, job.runtime.CarrierImage, plan.Render,

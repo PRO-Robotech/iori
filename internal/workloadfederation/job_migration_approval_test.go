@@ -27,9 +27,11 @@ func TestReadSignedMigrationApprovalRequiresCurrentPreparedJob(t *testing.T) {
 	cfg := f.config(t)
 	cfg.ServiceAccountID, cfg.ClientID = "sva0123456789abcdefg", "soc0123456789abcdefg"
 	expiry := timestamppb.New(time.Now().Add(time.Minute))
-	specDigest := provenanceDigest("e")
+	specDigest := f.snapshot.SpecDigest
 	cfg.LiveTargets = dynamicPrepareTarget(func(context.Context, string) (*ioriv1.ControllerTarget, error) {
-		return nativeJobTestTarget(cfg, f.delivery.Run, specDigest, expiry), nil
+		target := nativeJobTestTarget(cfg, f.delivery.Run, f.snapshot, expiry)
+		target.Current.SpecDigest = specDigest
+		return target, nil
 	})
 	observer, err := NewJobApprovalObserver(cfg)
 	if err != nil {
@@ -71,12 +73,12 @@ func TestReadSignedMigrationApprovalRequiresCurrentPreparedJob(t *testing.T) {
 	}
 	specDigest = provenanceDigest("a")
 	requireDenied(handoff, selection.DecisionID)
-	specDigest = provenanceDigest("e")
+	specDigest = f.snapshot.SpecDigest
 	f.activeError = jobledger.ErrStale
 	requireDenied(handoff, selection.DecisionID)
 }
 
-func nativeJobTestTarget(cfg JobApprovalObserverConfig, run jobledger.ActiveRunQuery, specDigest string,
+func nativeJobTestTarget(cfg JobApprovalObserverConfig, run jobledger.ActiveRunQuery, snapshot *ioriv1.SpecSnapshot,
 	expires *timestamppb.Timestamp,
 ) *ioriv1.ControllerTarget {
 	pair, address := run.Gate.Pair, run.Key.Address
@@ -86,10 +88,7 @@ func nativeJobTestTarget(cfg JobApprovalObserverConfig, run jobledger.ActiveRunQ
 		Mode: "active", Generation: pair.Generation, Revision: proto.Int64(pair.Revision),
 	}, PlanState: "usable", ProtectedTargetsDigest: pair.TargetsDigest,
 		ProtectedTargets: []*ioriv1.FenceTarget{{Kind: "jobs", TargetId: cfg.Scope.TargetID}},
-		Current: &ioriv1.SpecSnapshot{Revision: pair.Revision, SpecDigest: specDigest,
-			Spec: &ioriv1.ApplicationSpec{Components: []*ioriv1.ComponentSpec{
-				{Kind: "job", ComponentId: run.Key.ComponentID, RunKey: proto.String(run.Key.RunKey)},
-			}}, ComponentFingerprints: []*ioriv1.ComponentFingerprint{{ComponentId: run.Key.ComponentID, Fingerprint: run.DefinitionDigest}}},
+		Current:          proto.CloneOf(snapshot),
 		LiveWorkloadIdentity: &ioriv1.LiveWorkloadIdentity{ClusterId: cfg.ClusterID, Audience: cfg.VaultAudience,
 			ServiceAccountId: cfg.ServiceAccountID, ClientId: cfg.ClientID, ExpiresAt: expires},
 	}
