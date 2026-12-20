@@ -40,7 +40,7 @@ func (r *QualificationReader) Close() { r.registry.Close() }
 // Read confirms a repeatable-read, read-only snapshot against the WAL authority.
 // In particular, an unavailable or misconfigured fence cannot look open.
 func (r *QualificationReader) Read(ctx context.Context, order EffectOrder) (QualificationOrder, error) {
-	if r == nil || r.registry == nil || !order.valid() {
+	if r == nil || r.registry == nil || ctx == nil || !order.valid() {
 		return QualificationOrder{}, ErrInvalid
 	}
 	s := r.registry
@@ -65,6 +65,30 @@ func (r *QualificationReader) Read(ctx context.Context, order EffectOrder) (Qual
 	})
 }
 
+// ReadFrozenPlan returns the canonical descriptor snapshot for the exact
+// order. The qualification login has no permission to change a plan.
+func (r *QualificationReader) ReadFrozenPlan(ctx context.Context, order EffectOrder) (FrozenEffectPlan, error) {
+	if r == nil || r.registry == nil || ctx == nil || !order.valid() {
+		return FrozenEffectPlan{}, ErrInvalid
+	}
+	s := r.registry
+	if err := s.authorize(order.Key); err != nil {
+		return FrozenEffectPlan{}, err
+	}
+	return transact(ctx, s, pgx.ReadOnly, func(tx pgx.Tx) (FrozenEffectPlan, error) {
+		if err := checkQualificationRole(ctx, tx, s.config.Scope); err != nil {
+			return FrozenEffectPlan{}, err
+		}
+		accepted, err := findEffectOrder(ctx, tx, order)
+		if err != nil {
+			return FrozenEffectPlan{}, err
+		}
+		const query = `SELECT provider_plan_digest, plan, frozen_at FROM iori_db_order.qualification_frozen_plan($1,$2,$3,$4,$5,$6,$7,$8)`
+		args := append(attemptArgs(accepted), accepted.DecisionID, accepted.Key.RequestID)
+		return scanFrozenEffectPlan(tx.QueryRow(ctx, query, args...), accepted)
+	})
+}
+
 const qualificationPolicy = `p.polname = 'scoped_qualification' AND p.polcmd = 'r'
 	AND p.polroles = ARRAY[pg_catalog.to_regrole('iori_db_order_qualification')::oid] AND p.polwithcheck IS NULL`
 
@@ -81,7 +105,9 @@ func checkQualificationRole(ctx context.Context, db qualificationQueryer, scope 
 		AND NOT EXISTS (SELECT FROM pg_catalog.pg_proc AS fn JOIN pg_catalog.pg_namespace AS ns ON ns.oid = fn.pronamespace
 			WHERE ns.nspname = 'iori_db_order'
 			AND NOT (fn.proname IN ('scope_matches','runtime_scope_matches','qualification_scope_matches')
-				AND fn.proargtypes = '25 25 25 25 25'::pg_catalog.oidvector)
+				AND fn.proargtypes = '25 25 25 25 25'::pg_catalog.oidvector
+				OR fn.proname = 'qualification_frozen_plan'
+					AND fn.proargtypes = '25 25 25 25 25 2950 2950 25'::pg_catalog.oidvector)
 			AND pg_catalog.has_function_privilege(session_user, fn.oid, 'EXECUTE'))
 		AND NOT EXISTS (SELECT FROM pg_catalog.pg_roles AS role
 			WHERE pg_catalog.pg_has_role(session_user, role.oid, 'MEMBER')

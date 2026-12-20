@@ -42,6 +42,7 @@ func TestDatabaseOrderQualificationPostgres(t *testing.T) {
 		if _, err := operator.Exec(ctx, `DROP POLICY IF EXISTS scoped_qualification ON iori_db_order.orders;
 			DROP POLICY IF EXISTS scoped_qualification ON iori_db_order.effect_plans;
 			DROP POLICY IF EXISTS scoped_qualification ON iori_db_order.effect_closures;
+			DROP FUNCTION IF EXISTS iori_db_order.qualification_frozen_plan(text,text,text,text,text,uuid,uuid,text);
 			DROP OWNED BY iori_db_order_qualification;
 			DROP ROLE IF EXISTS `+login+`; DROP ROLE iori_db_order_qualification`, pgx.QueryExecModeSimpleProtocol); err != nil {
 			t.Error(err)
@@ -99,7 +100,11 @@ func TestDatabaseOrderQualificationPostgres(t *testing.T) {
 		}
 	}
 	assertState(false, false)
-	if _, err := gate.FreezePlan(ctx, order); err != nil {
+	if _, err := reader.ReadFrozenPlan(ctx, order); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("unfrozen order: %v", err)
+	}
+	frozen, err := gate.FreezePlan(ctx, order)
+	if err != nil {
 		t.Fatal(err)
 	}
 	assertState(true, false)
@@ -107,6 +112,10 @@ func TestDatabaseOrderQualificationPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertState(true, true)
+	plan, err := reader.ReadFrozenPlan(ctx, order)
+	if err != nil || plan.Digest != frozen.Digest || plan.Plan.Order != order || !plan.FrozenAt.Equal(frozen.FrozenAt) {
+		t.Fatalf("qualification lost the exact frozen plan: %v", err)
+	}
 
 	closedBeforeFreeze := acceptEffectOrder(t, writer, scope, "closed-before-freeze", 10)
 	if _, err := gate.Close(ctx, closedBeforeFreeze, fixtureProof("close", closedBeforeFreeze)); err != nil {
@@ -126,6 +135,9 @@ func TestDatabaseOrderQualificationPostgres(t *testing.T) {
 		if state, err := reader.Read(ctx, wrong); state != (QualificationOrder{}) || !errors.Is(err, ErrDenied) {
 			t.Fatalf("wrong order released state: %+v (%v)", state, err)
 		}
+		if _, err := reader.ReadFrozenPlan(ctx, wrong); !errors.Is(err, ErrDenied) {
+			t.Fatalf("wrong order released the frozen plan: %v", err)
+		}
 	}
 	for _, statement := range []string{
 		`SELECT plan FROM iori_db_order.effect_plans`,
@@ -140,6 +152,9 @@ func TestDatabaseOrderQualificationPostgres(t *testing.T) {
 	wal.unavailable.Store(true)
 	if state, err := reader.Read(ctx, order); state != (QualificationOrder{}) || !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("unconfirmed WAL released state: %+v (%v)", state, err)
+	}
+	if _, err := reader.ReadFrozenPlan(ctx, order); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("unconfirmed WAL released the frozen plan: %v", err)
 	}
 	wal.unavailable.Store(false)
 	execute(`DROP POLICY scoped_qualification ON iori_db_order.effect_closures`)

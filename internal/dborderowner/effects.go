@@ -620,9 +620,13 @@ const effectPredicate = attemptPredicate + ` AND operation = $7`
 
 func readFrozenEffectPlan(ctx context.Context, tx pgx.Tx, accepted AcceptedOrder) (FrozenEffectPlan, error) {
 	const query = `SELECT provider_plan_digest, plan, frozen_at FROM iori_db_order.effect_plans WHERE ` + attemptPredicate
+	return scanFrozenEffectPlan(tx.QueryRow(ctx, query, attemptArgs(accepted)...), accepted)
+}
+
+func scanFrozenEffectPlan(row pgx.Row, accepted AcceptedOrder) (FrozenEffectPlan, error) {
 	var frozen FrozenEffectPlan
 	var payload []byte
-	err := tx.QueryRow(ctx, query, attemptArgs(accepted)...).Scan(&frozen.Digest, &payload, &frozen.FrozenAt)
+	err := row.Scan(&frozen.Digest, &payload, &frozen.FrozenAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return FrozenEffectPlan{}, ErrNotFound
 	}

@@ -61,6 +61,20 @@ func OpenCNPGQualificationState(ctx context.Context, database *pgxpool.Config, w
 
 func (r *CNPGQualificationStateReader) Close() { r.registry.Close() }
 
+// ReadFrozenPlan uses the same exact-scope read-only session and independent
+// WAL confirmation as qualification state.
+func (r *CNPGQualificationStateReader) ReadFrozenPlan(ctx context.Context, order dborderowner.EffectOrder) (dborderowner.FrozenEffectPlan, error) {
+	if r == nil || r.registry == nil || ctx == nil || order.Key.Scope != r.config.Namespace.Scope {
+		return dborderowner.FrozenEffectPlan{}, dborderowner.ErrDenied
+	}
+	if !r.config.ValidUntil.IsZero() {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, r.config.ValidUntil)
+		defer cancel()
+	}
+	return r.registry.ReadFrozenPlan(ctx, order)
+}
+
 // ValidUntil reports the limit of the enrolled assignment binding.
 func (r *CNPGQualificationStateReader) ValidUntil() time.Time { return r.config.ValidUntil }
 
