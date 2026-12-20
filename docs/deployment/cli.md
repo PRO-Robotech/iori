@@ -57,13 +57,14 @@ source <(iori completion bash)
    get projects --account account/ACCOUNT_ID -o name
    context use --account account/ACCOUNT_ID --project project/PROJECT_ID
    context current -o name
-   get apps -o name
-   get envs --app app/APP_ID -o name
+   get apps
+   context use --app app/APP_NAME
+   get envs
    ```
 
    При прямом доступе на проект вместо списка по аккаунту выполните `get projects -o name` и `context use --project project/PROJECT_ID`. Зарегистрируйте App или выберите существующее. Для нового окружения этого приложения достаточно плана и подтверждения `apply -f`. [Создание приложения](#первый-project-app-и-environment) · [Первый запуск из манифеста](#первый-запуск-нового-окружения-из-манифеста)
 
-3. Прочитайте состояние, журналы и события. `help`, `get --help` и `help top` работают в той же консоли.
+3. Прочитайте состояние, журналы и события. После выбора приложения вместо `env/ENV_ID` в командах чтения ниже можно указать `env/ENV_NAME`. `help`, `get --help` и `help top` работают в той же консоли. [Обращение к окружению по имени](#обращение-к-окружению-по-имени)
 
    | Что проверить | Команды в `iori>` |
    |---|---|
@@ -103,6 +104,25 @@ source <(iori completion bash)
    ```
 
    Встроенный путь Kaname охватывает вход, каталог, приглашение и выдачи, необходимые для Iori. Общие административные операции выполняются в Kaname. Для Secret и Config используйте отдельный `auth login --vault --acr 2`. По завершении введите `exit`.
+
+### Обращение к окружению по имени
+
+Выберите проект через `context use --project project/PROJECT_ID`. Возьмите имя приложения из колонки `NAME` команды `get apps` и выберите его через `context use --app app/APP_NAME`. После этого `get envs` показывает окружения выбранного приложения. Например, для приложения `api` и окружения `staging` в приглашении `iori>` используйте:
+
+```console
+context use --app app/api
+get envs
+get env/staging
+describe env/staging
+logs env/staging -f
+top env/staging --resources
+get events --for env/staging
+get revisions --env env/staging
+```
+
+CLI ищет только точное имя в доступном каталоге выбранного приложения. Если подходящего окружения нет или найдено несколько совпадений, проверьте `context current` и `get envs`. Для точечного доступа к окружению используйте `env/ENV_ID` из квитанции или выдачи, без выбора приложения. Ссылки с префиксами `ien-` и `iap-` трактуются как ID соответствующего ресурса. Журналы с `-f` продолжают чтение по найденному ID.
+
+Выбор аккаунта или проекта и открытие новой консоли сбрасывают выбранное приложение. В Bash и консоли Tab подсказывает `context use --app` и типы ресурсов по встроенному списку. Имена доступны в выводе `get apps` и `get envs`.
 
 ## Профиль и вход
 
@@ -1003,11 +1023,11 @@ iori start env/ENVIRONMENT_ID --revision STOPPED_REVISION --intent-file start.in
 
 #### Новое окружение с первым запуском
 
-В admin войдите под одним пользователем через `auth login --acr 2` и `auth login --registration --acr 2`. Выберите проект назначения через `context use --project project/PROJECT_ID`. Откройте `get apps` для выбора приложения назначения и `get revisions` для выбора точной исходной ревизии.
+В admin войдите под одним пользователем через `auth login --acr 2` и `auth login --registration --acr 2`. Выберите проект назначения через `context use --project project/PROJECT_ID`. Для коротких имён выберите приложение источника через `context use --app app/SOURCE_APP_NAME`. `--to app/DEST_APP_NAME` обращается к приложению в выбранном проекте. В обоих местах можно передать точные ID.
 
 ```console
-get revisions --env env/SOURCE_ENV
-copy env/SOURCE_ENV --revision 5 --to app/DEST_APP --name staging-copy --reuse-image --copy-command --plan
+get revisions --env env/staging
+copy env/staging --revision 5 --to app/api --name staging-copy --reuse-image --copy-command --plan
 ```
 
 Замените `5` номером выбранной ревизии. Предпросмотр проверяет её digest и показывает проект, приложение и имя назначения, переносимые компоненты с версиями образов и две новые выдачи только на Env назначения. `--reuse-image` разрешает перенести закреплённый образ, если репозиторий подходит для приложения назначения. `--copy-command` явно разрешает взять `command` и `args` из исходной ревизии. Их текст остаётся в декларации. При необходимости задайте свои `image`, `command` и `args` через `--connections FILE`. Для Job укажите в этом файле новый `runKey`. Структура компонентов, реплики, порты и readiness-пробы берутся из выбранной ревизии.
@@ -1029,6 +1049,8 @@ iori copy env/SOURCE_ENV --revision SOURCE_REVISION --to app/APP_ID --name stagi
 ```
 
 Из результата сохраните `destination.environmentId` и `reservationOperationId`. Для копии целого приложения укажите целевой проект и первую декларацию явно. Подготовьте проект штатной сервисной выдачей, если она требуется в установке.
+
+В команде `copy app/APP_NAME --from-env env/ENV_NAME` имя окружения ищется внутри указанного исходного приложения. Для `copy env/SOURCE --into env/DEST` оба коротких имени относятся к приложению в контексте. Если окружения принадлежат разным приложениям, используйте точный ID для адреса за пределами выбранного приложения.
 
 ```text
 project grant --project PROJECT_ID --confirm PROJECT_ID
