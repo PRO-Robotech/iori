@@ -23,6 +23,7 @@ import (
 type BaoDatabaseDataPKIConfirmation struct {
 	Assignment       DatabaseEnrollmentConfirmation
 	Publication      dborderowner.Publication
+	DecisionID       string
 	ServerSPKISHA256 [sha256.Size]byte
 }
 

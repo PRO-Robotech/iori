@@ -22,14 +22,15 @@ const (
 )
 
 type NativePublicationConfirmationRequest struct {
-	Version int              `json:"version"`
-	Nonce   string           `json:"nonce"`
-	Key     dborderowner.Key `json:"key"`
+	Version    int              `json:"version"`
+	Nonce      string           `json:"nonce"`
+	Key        dborderowner.Key `json:"key"`
+	DecisionID string           `json:"decisionId,omitempty"`
 }
 
 func (r NativePublicationConfirmationRequest) Valid() bool {
 	return r.Version == 1 && jwsv1.ValidJTI(r.Nonce) && databaseidentity.ValidRequestID(r.Key.RequestID) &&
-		ValidNativePublicationScope(r.Key.Scope)
+		ValidNativePublicationScope(r.Key.Scope) && (r.DecisionID == "" || jwsv1.ValidJTI(r.DecisionID))
 }
 
 func ValidNativePublicationScope(scope dborderowner.Scope) bool {
@@ -48,11 +49,12 @@ type NativePublicationConfirmationResponse struct {
 }
 
 func (r NativePublicationConfirmationResponse) Valid(request NativePublicationConfirmationRequest, started, now time.Time) bool {
-	return r.Request == request && jwsv1.ValidJTI(r.WriterSessionID) && r.Observation.ValidFor(request.Key, started, now)
+	return r.Request == request && jwsv1.ValidJTI(r.WriterSessionID) && r.Observation.ValidFor(request.Key, started, now) &&
+		(request.DecisionID == "" || request.DecisionID == r.Observation.DecisionID)
 }
 
 func (fact NativePublicationObservation) ValidFor(key dborderowner.Key, started, now time.Time) bool {
-	return fact.Publication.Key == key &&
+	return fact.Publication.Key == key && jwsv1.ValidJTI(fact.DecisionID) &&
 		fact.Publication.Enrollment.Valid() && jwsv1.ValidID(fact.AssignmentID) && fact.AssignmentGeneration > 0 &&
 		fact.AssignmentRevision > 0 && ids.IsValid(fact.WorkloadServiceAccountID, "sva") && ids.IsValid(fact.WorkloadClientID, "soc") &&
 		fact.WALGeneration > 0 && fact.ServerSPKISHA256 != ([sha256.Size]byte{}) &&

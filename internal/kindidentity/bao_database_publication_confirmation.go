@@ -23,6 +23,21 @@ import (
 // mTLS read against the installation directory with a new request nonce.
 func NewBaoDatabasePublicationConfirmationClient(scope dborderowner.Scope, transport ownerhttp.Config,
 ) (func(context.Context, dborderowner.Key) (BaoDatabaseDataPKIConfirmation, error), error) {
+	return newBaoDatabasePublicationConfirmationClient(scope, transport, "")
+}
+
+// NewBaoDatabasePublicationDecisionConfirmationClient requests one precise
+// accepted order decision in addition to the selected publication key.
+func NewBaoDatabasePublicationDecisionConfirmationClient(scope dborderowner.Scope, transport ownerhttp.Config, decision string,
+) (func(context.Context, dborderowner.Key) (BaoDatabaseDataPKIConfirmation, error), error) {
+	if !jwsv1.ValidJTI(decision) {
+		return nil, dborderowner.ErrInvalid
+	}
+	return newBaoDatabasePublicationConfirmationClient(scope, transport, decision)
+}
+
+func newBaoDatabasePublicationConfirmationClient(scope dborderowner.Scope, transport ownerhttp.Config, decision string,
+) (func(context.Context, dborderowner.Key) (BaoDatabaseDataPKIConfirmation, error), error) {
 	if !dborderbridge.ValidNativePublicationScope(scope) || len(transport.ClientCertificate.Certificate) == 0 ||
 		(transport.Path != "" && transport.Path != dborderbridge.NativePublicationConfirmationPath) {
 		return nil, dborderowner.ErrInvalid
@@ -59,7 +74,7 @@ func NewBaoDatabasePublicationConfirmationClient(scope dborderowner.Scope, trans
 		if err != nil {
 			return none, dborderowner.ErrUnavailable
 		}
-		request := dborderbridge.NativePublicationConfirmationRequest{Version: 1, Nonce: nonce.String(), Key: key}
+		request := dborderbridge.NativePublicationConfirmationRequest{Version: 1, Nonce: nonce.String(), Key: key, DecisionID: decision}
 		if !request.Valid() {
 			return none, dborderowner.ErrInvalid
 		}
@@ -69,7 +84,7 @@ func NewBaoDatabasePublicationConfirmationClient(scope dborderowner.Scope, trans
 		}
 		raw, err := client.Post(ctx, body)
 		var reply dborderbridge.NativePublicationConfirmationResponse
-		if err != nil || !dborderbridge.DecodeNativePublicationPacket(raw, &reply) || reply.Request != request {
+		if err != nil || !dborderbridge.DecodeNativePublicationPacket(raw, &reply) || !reply.Valid(request, started, time.Now()) {
 			return none, dborderowner.ErrUnavailable
 		}
 		confirmation, err := ConfirmObservedBaoDatabasePublication(key, reply.WriterSessionID, reply.Observation, started)
@@ -100,7 +115,7 @@ func ConfirmObservedBaoDatabasePublication(key dborderowner.Key, writerSessionID
 	}
 	fact.Publication.PublishedAt = fact.Publication.PublishedAt.UTC()
 	return BaoDatabaseDataPKIConfirmation{
-		Publication: fact.Publication, ServerSPKISHA256: fact.ServerSPKISHA256,
+		Publication: fact.Publication, DecisionID: fact.DecisionID, ServerSPKISHA256: fact.ServerSPKISHA256,
 		Assignment: DatabaseEnrollmentConfirmation{
 			Scope: fact.Publication.Key.Scope, EnrollmentGeneration: fact.Publication.Enrollment.Generation,
 			AssignmentID: fact.AssignmentID, AssignmentGeneration: fact.AssignmentGeneration, AssignmentRevision: fact.AssignmentRevision,

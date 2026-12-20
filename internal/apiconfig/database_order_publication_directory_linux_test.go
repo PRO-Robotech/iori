@@ -99,7 +99,7 @@ func TestDatabasePublicationDirectoryMTLS(t *testing.T) {
 	start := time.Now()
 	first, err := read(ctx, key)
 	assignment := first.Assignment
-	if err != nil || first.Publication != base.Publication || first.ServerSPKISHA256 != base.ServerSPKISHA256 ||
+	if err != nil || first.Publication != base.Publication || first.DecisionID != base.DecisionID || first.ServerSPKISHA256 != base.ServerSPKISHA256 ||
 		assignment.Scope != key.Scope || assignment.EnrollmentGeneration != base.Publication.Enrollment.Generation ||
 		assignment.AssignmentID != base.AssignmentID || assignment.AssignmentGeneration != base.AssignmentGeneration ||
 		assignment.AssignmentRevision != base.AssignmentRevision || assignment.WorkloadServiceAccountID != base.WorkloadServiceAccountID ||
@@ -133,6 +133,11 @@ func TestDatabasePublicationDirectoryMTLS(t *testing.T) {
 	post(transport, databaseProviderProfilePath, packet, http.StatusForbidden)
 	post(transport, path, append([]byte(`{"version":1,`), packet[1:]...), http.StatusBadRequest)
 	post(transport, path, append(bytes.Clone(packet[:len(packet)-1]), []byte(`,"extra":true}`)...), http.StatusBadRequest)
+	pinned := request
+	pinned.DecisionID = base.DecisionID
+	post(transport, path, directoryWireJSON(t, pinned), http.StatusOK)
+	pinned.DecisionID = uuid.NewString()
+	post(transport, path, directoryWireJSON(t, pinned), http.StatusServiceUnavailable)
 	if raw, status, err := publicationRawClient(t, transport, path).PostAuthorizedStatus(ctx, packet, "fixture"); err != nil ||
 		status != http.StatusForbidden || len(raw) != 0 {
 		t.Fatalf("accepted bearer authorization: %d, %v", status, err)
@@ -244,6 +249,12 @@ func TestDatabasePublicationConfirmationRejectsMismatchedResults(t *testing.T) {
 		{"wrong order", func(reply *dborderbridge.NativePublicationConfirmationResponse) {
 			reply.Observation.Publication.Key.RequestID = "other"
 		}},
+		{"substituted decision in observation", func(reply *dborderbridge.NativePublicationConfirmationResponse) {
+			reply.Observation.DecisionID = uuid.NewString()
+		}},
+		{"substituted decision in echo", func(reply *dborderbridge.NativePublicationConfirmationResponse) {
+			reply.Request.DecisionID = uuid.NewString()
+		}},
 		{"stale observation", func(reply *dborderbridge.NativePublicationConfirmationResponse) {
 			reply.Observation.ObservedAt = time.Now().Add(-time.Second)
 		}},
@@ -288,11 +299,11 @@ func TestDatabasePublicationConfirmationRejectsMismatchedResults(t *testing.T) {
 		_, _ = w.Write(body)
 	})
 	transport.Origin = assignmentAdmissionProviderTestServe(t, server).URL
-	read, err := kindidentity.NewBaoDatabasePublicationConfirmationClient(f.session.Scope, transport)
+	read, err := kindidentity.NewBaoDatabasePublicationDecisionConfirmationClient(f.session.Scope, transport, base.DecisionID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := read(t.Context(), base.Publication.Key); err != nil {
+	if result, err := read(t.Context(), base.Publication.Key); err != nil || result.DecisionID != base.DecisionID {
 		t.Fatalf("the valid control response failed: %v", err)
 	}
 	for i, change := range mutations {
@@ -323,7 +334,7 @@ func publicationDirectoryObservation(f *nativeProviderSourceFixture) dborderbrid
 		SourceDigest: "sha256:" + strings.Repeat("a", 64), EvidenceDigest: "sha256:" + strings.Repeat("b", 64),
 		PublishedAt: time.Now().UTC().Add(-time.Minute),
 	}
-	return dborderbridge.NativePublicationObservation{Publication: p, AssignmentID: f.session.TargetID,
+	return dborderbridge.NativePublicationObservation{Publication: p, DecisionID: uuid.NewString(), AssignmentID: f.session.TargetID,
 		AssignmentGeneration: f.selection.AssignmentGeneration, AssignmentRevision: f.selection.SpecRevision,
 		WorkloadServiceAccountID: f.selection.ServiceAccountID, WorkloadClientID: f.selection.ClientID,
 		WALGeneration: 17, ServerSPKISHA256: sha256.Sum256([]byte("OpenBao endpoint"))}

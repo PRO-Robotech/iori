@@ -185,7 +185,7 @@ func TestNativePublicationAuthorityJoinsFreshEvidence(t *testing.T) {
 				}
 				return
 			}
-			if got.Publication != publication || got.AssignmentID != r.Workload.TargetID || got.AssignmentGeneration != admission.AssignmentGeneration ||
+			if got.Publication != publication || got.DecisionID != admission.DecisionID || got.AssignmentID != r.Workload.TargetID || got.AssignmentGeneration != admission.AssignmentGeneration ||
 				got.AssignmentRevision != f.target.Current.Revision || got.WALGeneration != approval.Generation || got.ServerSPKISHA256 != serverSPKI ||
 				got.WorkloadServiceAccountID != liveServiceAccountID || got.WorkloadClientID != liveClientID ||
 				got.ObservedAt.Before(started) || got.ObservedAt.After(time.Now()) || !got.ValidUntil.Equal(until.Add(-time.Second)) || reads != 2 || providerReads != 1 {

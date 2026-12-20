@@ -22,6 +22,7 @@ import (
 // endpoint identity.
 type NativePublicationObservation struct {
 	Publication              dborderowner.Publication `json:"publication"`
+	DecisionID               string                   `json:"decisionId"`
 	AssignmentID             string                   `json:"assignmentId"`
 	AssignmentGeneration     int64                    `json:"assignmentGeneration"`
 	AssignmentRevision       int64                    `json:"assignmentRevision"`
@@ -84,7 +85,7 @@ func (a *NativePublicationAuthority) Read(ctx context.Context, key dborderowner.
 	}
 	current := fact.assignment
 	return NativePublicationObservation{
-		Publication: *fact.order.Publication, AssignmentID: current.id,
+		Publication: *fact.order.Publication, DecisionID: fact.order.Accepted.DecisionID, AssignmentID: current.id,
 		AssignmentGeneration: current.source.AssignmentGeneration, AssignmentRevision: current.source.SpecRevision,
 		WorkloadServiceAccountID: current.serviceAccountID, WorkloadClientID: current.clientID,
 		WALGeneration: fact.walGeneration, ObservedAt: fact.observedAt, ValidUntil: fact.validUntil,
