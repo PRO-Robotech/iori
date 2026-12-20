@@ -496,6 +496,12 @@ spec:
   {{- end }}
   egress:
     {{- $egress | toYaml | nindent 4 }}
+    {{- if include "iori.apiCNPGKindWriterFenceEnabled" . }}
+    - to:
+        - podSelector:
+            matchLabels: {app.kubernetes.io/name: iori-api, app.kubernetes.io/instance: iori-api}
+      ports: [{protocol: TCP, port: 11443}]
+    {{- end }}
     {{- if include "iori.kindNativeDatabaseOrders" . }}
     - to:
         - {{ include "iori.cnpgQualificationCapturePeer" . | mustFromJson | toJson }}

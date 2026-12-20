@@ -24,7 +24,9 @@
   {{- fail "Kind CNPG writer fence requires the same audit epoch and Kubernetes API as the qualification profile" -}}
 {{- end -}}
 {{- dict "apiServer" $api "controlPlaneNode" $node "auditEpochUid" $epoch.metadata.uid
-         "qualificationPublicUid" $public.metadata.uid | mustToJson -}}
+         "qualificationPublicUid" $public.metadata.uid
+         "qualificationClientsUid" (include "iori.apiCNPGKindGuardClientPinsUID" .)
+         "leasePublicKey" (get $public.data "lease.ed25519") | mustToJson -}}
 {{- end -}}
 
 {{- define "iori.apiCNPGKindWriterFenceVolume" -}}
@@ -45,4 +47,21 @@
           name: tls-iori-cnpg-operator-fence-signer
           items: [{key: tls.key, path: operator-fence.key}]
       - serviceAccountToken: {expirationSeconds: 600, path: token}
+{{- end -}}
+
+{{- define "iori.apiCNPGKindGuardClientPinsUID" -}}
+{{- $name := "iori-cnpg-qualification-clients" -}}
+{{- $pins := lookup "v1" "ConfigMap" "prt-cnpg" $name | default dict -}}
+{{- $uid := dig "metadata" "uid" "" $pins -}}
+{{- if not (and (eq (get $pins "apiVersion") "v1") (eq (get $pins "kind") "ConfigMap")
+                (eq (dig "metadata" "name" "" $pins) $name) (eq (dig "metadata" "namespace" "" $pins) "prt-cnpg")
+                (regexMatch `^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$` $uid)
+                (eq (dig "metadata" "labels" "app.kubernetes.io/managed-by" "" $pins) "Helm")
+                (eq (dig "metadata" "annotations" "meta.helm.sh/release-name" "" $pins) "cnpg")
+                (eq (dig "metadata" "annotations" "meta.helm.sh/release-namespace" "" $pins) "prt-cnpg")
+                (empty (dig "metadata" "ownerReferences" (list) $pins))
+                (empty (dig "metadata" "deletionTimestamp" "" $pins))) -}}
+  {{- fail "Kind CNPG writer guard requires the existing Helm reservation of qualification client pins" -}}
+{{- end -}}
+{{- $uid -}}
 {{- end -}}

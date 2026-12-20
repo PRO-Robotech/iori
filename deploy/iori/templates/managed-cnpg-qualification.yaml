@@ -123,6 +123,24 @@ metadata:
   namespace: {{ $ns }}
 roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $activation }}}
 subjects: [{kind: ServiceAccount, name: iori-controller, namespace: prt-iori}]
+{{- if and (include "iori.kindNativeDatabaseOrders" $) (($.Values.databaseOrder | default dict).kindWriterFence) }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: iori-cnpg-writer-guard-public
+  namespace: prt-cnpg
+rules:
+  - {apiGroups: [""], resources: [configmaps], resourceNames: [iori-cnpg-qualification-clients], verbs: [get]}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: iori-cnpg-writer-guard-public
+  namespace: prt-cnpg
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: iori-cnpg-writer-guard-public}
+subjects: [{kind: ServiceAccount, name: iori-controller, namespace: prt-iori}]
+{{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role

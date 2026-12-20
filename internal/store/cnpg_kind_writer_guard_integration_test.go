@@ -1,0 +1,153 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package store
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"os"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+)
+
+func TestCNPGKindWriterGuardKeepsOneWALConfirmedTranscript(t *testing.T) {
+	socket := os.Getenv("IORI_DL01_SOCKET")
+	if socket == "" {
+		t.Skip("requires the isolated PostgreSQL fixture (IORI_DL01_SOCKET)")
+	}
+	const db, login, other = "iori_cnpg_writer_guard_test", "iori_api", "iori_cnpg_guard_test_other"
+	ctx := t.Context()
+	cluster := reservationFixturePool(t, socket, "iori_dl01_admin", "postgres")
+	var isolated bool
+	if err := cluster.QueryRow(ctx, `SELECT current_setting('cluster_name') = 'iori-dl01'
+		AND current_setting('server_version_num')::integer BETWEEN 180000 AND 189999
+		AND inet_server_addr() IS NULL AND current_user = 'iori_dl01_admin'`).Scan(&isolated); err != nil || !isolated {
+		t.Fatalf("isolated PostgreSQL 18 fixture required: %v", err)
+	}
+	reservationFixtureExec(t, cluster, "CREATE DATABASE "+db)
+	reservationFixtureExec(t, cluster, "CREATE ROLE "+login+" LOGIN")
+	reservationFixtureExec(t, cluster, "CREATE ROLE "+other+" LOGIN")
+	t.Cleanup(func() {
+		cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		for _, query := range []string{"DROP DATABASE " + db, "DROP ROLE " + login, "DROP ROLE " + other} {
+			if _, err := cluster.Exec(cleanup, query); err != nil {
+				t.Errorf("clean up CNPG writer guard fixture: %v", err)
+			}
+		}
+	})
+	admin := reservationFixturePool(t, socket, "iori_dl01_admin", db)
+	if err := Migrate(ctx, admin); err != nil {
+		t.Fatal(err)
+	}
+	reservationFixtureExec(t, cluster, "GRANT iori_runtime TO "+login+", "+other)
+	first, err := New(reservationFixturePool(t, socket, login, db), reservationFixtureWAL{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := New(reservationFixturePool(t, socket, login, db), reservationFixtureWAL{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	uncertain, err := New(reservationFixturePool(t, socket, login, db), readinessFixtureWAL{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	foreign, err := New(reservationFixturePool(t, socket, other, db), reservationFixtureWAL{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	epoch, exchange := uuid.NewString(), uuid.NewString()
+	challenge, receipts, lease := []byte("challenge transcript"), []byte("receipt transcript"), []byte("signed lease transcript")
+	deadline := time.Now().Add(20 * time.Second).UTC().Truncate(time.Microsecond)
+	noTime := time.Time{}
+	advance := func(replica *Store, action, exchange, claim string, until time.Time, body []byte, target error) {
+		t.Helper()
+		if err := replica.AdvanceCNPGKindWriterGuard(ctx, epoch, action, exchange, claim, until, body); !errors.Is(err, target) {
+			t.Fatalf("%s on %s: got %v want %v", action, exchange, err, target)
+		}
+	}
+	advance(first, "open", exchange, "", deadline, challenge, ErrCNPGKindWriterGuardConflict)
+	advance(foreign, "request", "", "", noTime, nil, ErrCNPGKindWriterGuardConflict)
+	advance(first, "request", "", "", noTime, nil, nil)
+	if err := uncertain.AdvanceCNPGKindWriterGuard(ctx, epoch, "open", exchange, "", deadline, challenge); err == nil {
+		t.Fatal("opening returned success without WAL confirmation")
+	}
+	if state, err := uncertain.ReadCNPGKindWriterGuard(ctx, epoch); err == nil || len(state.Challenge) != 0 {
+		t.Fatal("read returned unconfirmed durable state")
+	}
+	advance(second, "open", exchange, "", deadline, challenge, nil)
+	advance(second, "open", exchange, "", deadline.Add(time.Second), challenge, ErrCNPGKindWriterGuardConflict)
+	advance(second, "open", uuid.NewString(), "", deadline, challenge, ErrCNPGKindWriterGuardConflict)
+	state, err := first.ReadCNPGKindWriterGuard(ctx, epoch)
+	if err != nil || state.ExchangeID != exchange || !state.ExchangeUntil.Equal(deadline) || !bytes.Equal(state.Challenge, challenge) || state.Claimed {
+		t.Fatalf("replica did not recover the exact challenge: %+v %v", state, err)
+	}
+
+	type claimResult struct {
+		claim string
+		err   error
+	}
+	claims := make(chan claimResult, 2)
+	var concurrent sync.WaitGroup
+	for _, replica := range []*Store{first, second} {
+		concurrent.Go(func() {
+			claim := uuid.NewString()
+			claims <- claimResult{claim, replica.AdvanceCNPGKindWriterGuard(ctx, epoch, "claim", exchange, claim, noTime, nil)}
+		})
+	}
+	concurrent.Wait()
+	close(claims)
+	winning, losing := "", ""
+	for claim := range claims {
+		switch {
+		case claim.err == nil:
+			if winning != "" {
+				t.Fatal("concurrent writer claims both succeeded")
+			}
+			winning = claim.claim
+		case errors.Is(claim.err, ErrCNPGKindWriterGuardConflict):
+			losing = claim.claim
+		default:
+			t.Fatal(claim.err)
+		}
+	}
+	if winning == "" || losing == "" {
+		t.Fatal("expected exactly one writer claimant")
+	}
+	leaseUntil := time.Now().Add(time.Minute).UTC().Truncate(time.Microsecond)
+	advance(first, "lease", exchange, "", leaseUntil, lease, ErrCNPGKindWriterGuardConflict)
+	advance(first, "receipts", exchange, losing, noTime, receipts, ErrCNPGKindWriterGuardConflict)
+	advance(second, "receipts", exchange, winning, noTime, receipts, nil)
+	advance(first, "receipts", exchange, winning, noTime, receipts, nil)
+	advance(first, "receipts", exchange, winning, noTime, []byte("changed"), ErrCNPGKindWriterGuardConflict)
+	advance(second, "lease", exchange, "", leaseUntil, lease, nil)
+	advance(first, "lease", exchange, "", leaseUntil, lease, nil)
+	advance(first, "lease", exchange, "", leaseUntil.Add(time.Second), lease, ErrCNPGKindWriterGuardConflict)
+	state, err = second.ReadCNPGKindWriterGuard(ctx, epoch)
+	if err != nil || !bytes.Equal(state.Lease, lease) || !bytes.Equal(state.Receipts, receipts) || !state.Claimed ||
+		!time.Now().Before(state.WitnessUntil) || state.WitnessUntil.After(time.Now().Add(8*time.Second)) {
+		t.Fatalf("lease did not preserve the exact transcript and bounded witness: %+v %v", state, err)
+	}
+	if state, err := foreign.ReadCNPGKindWriterGuard(ctx, epoch); err != nil || state.ExchangeID != "" {
+		t.Fatal("foreign login read a protected transcript", err)
+	}
+	if state, err := first.ReadCNPGKindWriterGuard(ctx, uuid.NewString()); err != nil || state.ExchangeID != "" {
+		t.Fatal("another audit epoch read the original transcript", err)
+	}
+	if _, err := first.pool.Exec(ctx, "DELETE FROM iori.cnpg_kind_writer_guards"); !imageImportPrivilegeDenied(err) {
+		t.Fatal("API directly wrote the guard table", err)
+	}
+	reservationFixtureExec(t, admin, `UPDATE iori.cnpg_kind_writer_guards SET lease_until = clock_timestamp() - interval '1 second',
+		exchange_until = clock_timestamp() - interval '1 second', witness_until = clock_timestamp() - interval '1 second'`)
+	advance(first, "witness", exchange, "", noTime, nil, ErrCNPGKindWriterGuardConflict)
+	advance(first, "receipts", exchange, winning, noTime, receipts, ErrCNPGKindWriterGuardConflict)
+	advance(first, "request", "", "", noTime, nil, nil)
+	advance(first, "open", uuid.NewString(), "", deadline, challenge, nil)
+	advance(second, "lease", exchange, "", leaseUntil, lease, ErrCNPGKindWriterGuardConflict)
+}

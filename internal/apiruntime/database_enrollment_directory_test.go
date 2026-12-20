@@ -108,6 +108,8 @@ func TestDatabaseEnrollmentDirectoryHTTPS(t *testing.T) {
 	serverCert := newEnrollmentTestCertificate(t, &serverCA, kindidentity.DatabaseEnrollmentDirectoryServerURI, 11, nil)
 	platform := newEnrollmentTestCertificate(t, &platformCA, kindidentity.DatabaseEnrollmentDirectoryClientURI, 12, nil)
 	candidate := newEnrollmentTestCertificate(t, &candidateCA, "spiffe://test/projection-client", 13, nil)
+	guardReader := newEnrollmentTestCertificate(t, &platformCA, dbordereffect.CNPGKindWriterGuardReaderURI, 14, nil)
+	guardPin := sha256.Sum256(guardReader.Leaf.RawSubjectPublicKeyInfo)
 	authority.clientSPKI = sha256.Sum256(platform.Leaf.RawSubjectPublicKeyInfo)
 	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
@@ -117,17 +119,31 @@ func TestDatabaseEnrollmentDirectoryHTTPS(t *testing.T) {
 		Certificates: []tls.Certificate{serverCert}, ClientCAs: runtimeRoots(candidateCA),
 		ClientAuth: tls.RequireAndVerifyClientCert, MinVersion: tls.VersionTLS13,
 	}
-	// The native fence can reload its certificate before the directory mounts.
+	// The native fence reloads its serving leaf before the directory mounts.
+	// Trust is installed once using the validated startup leaf.
 	server.Config.TLSConfig.Certificates = nil
 	server.Config.TLSConfig.GetCertificate = func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return &serverCert, nil }
 	server.Config.TLSConfig, err = configureRestrictedProjectionClients(server.Config.TLSConfig, serverCert.Leaf,
 		pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: platformCA.Leaf.Raw}),
 		restrictedProjectionClient{uri: kindidentity.DatabaseEnrollmentDirectoryClientURI, pin: func() ([sha256.Size]byte, error) {
 			return authority.clientSPKI, nil
+		}},
+		restrictedProjectionClient{uri: dbordereffect.CNPGKindWriterGuardReaderURI, pin: func() ([sha256.Size]byte, error) {
+			return guardPin, nil
 		}})
 	if err != nil {
 		t.Fatal(err)
 	}
+	guarded := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.TLS == nil || !ownerhttp.MatchesPeerURI(r.TLS.PeerCertificates[0], dbordereffect.CNPGKindWriterGuardReaderURI) {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+	server.Config.Handler = kindCNPGWriterFenceRoutes(server.Config.Handler, CNPGKindWriterFenceHandlers{
+		Fence: http.NotFoundHandler(), GuardState: guarded,
+	})
 	authority.mount(server.Config)
 	server.Listener = tls.NewListener(server.Listener, server.Config.TLSConfig)
 	server.Start()
@@ -279,6 +295,14 @@ func TestDatabaseEnrollmentDirectoryHTTPS(t *testing.T) {
 	wantStatus(platform, http.MethodPost, "/projection", body, "", http.StatusNotFound)
 	wantStatus(candidate, http.MethodPost, path, body, "", http.StatusForbidden)
 	wantStatus(candidate, http.MethodPost, kindidentity.BaoDatabaseEnrollmentReportPath, packet, "", http.StatusForbidden)
+	wantStatus(guardReader, http.MethodPost, dbordereffect.CNPGKindWriterGuardStatePath, body, "", http.StatusOK)
+	wantStatus(guardReader, http.MethodPost, "/projection", body, "", http.StatusNotFound)
+	wantStatus(guardReader, http.MethodPost, path, body, "", http.StatusForbidden)
+	wantStatus(guardReader, http.MethodPost, kindidentity.BaoDatabaseEnrollmentConfirmationPath, body, "", http.StatusForbidden)
+	wantStatus(guardReader, http.MethodPost, kindidentity.BaoDatabaseEnrollmentReportPath, packet, "", http.StatusForbidden)
+	wantStatus(guardReader, http.MethodPost, dbordereffect.CNPGKindWriterFencePath, body, "", http.StatusNotFound)
+	wantStatus(platform, http.MethodPost, dbordereffect.CNPGKindWriterGuardStatePath, body, "", http.StatusNotFound)
+	wantStatus(candidate, http.MethodPost, dbordereffect.CNPGKindWriterGuardStatePath, body, "", http.StatusForbidden)
 	wantStatus(platform, http.MethodGet, path, body, "", http.StatusMethodNotAllowed)
 	wantStatus(platform, http.MethodPost, path+"?scope=other", body, "", http.StatusNotFound)
 	wantStatus(platform, http.MethodPost, path, body, "Bearer synthetic", http.StatusForbidden)
@@ -294,6 +318,8 @@ func TestDatabaseEnrollmentDirectoryHTTPS(t *testing.T) {
 		newEnrollmentTestCertificate(t, &platformCA, kindidentity.DatabaseEnrollmentDirectoryClientURI, 22, nil),
 		newEnrollmentTestCertificate(t, &candidateCA, kindidentity.DatabaseEnrollmentDirectoryClientURI, 23, platform.PrivateKey.(ed25519.PrivateKey)),
 		newEnrollmentTestCertificate(t, &platformCA, "spiffe://test/projection-client", 24, platform.PrivateKey.(ed25519.PrivateKey)),
+		newEnrollmentTestCertificate(t, &platformCA, dbordereffect.CNPGKindWriterGuardReaderURI, 25, platform.PrivateKey.(ed25519.PrivateKey)),
+		newEnrollmentTestCertificate(t, &candidateCA, dbordereffect.CNPGKindWriterGuardReaderURI, 26, guardReader.PrivateKey.(ed25519.PrivateKey)),
 	} {
 		if got, err := post(cert, http.MethodPost, path, body, ""); err == nil || got != 0 {
 			t.Fatalf("TLS accepted an unauthorized chain, pin or URI: certificate %v, status %d", cert.Leaf.SerialNumber, got)

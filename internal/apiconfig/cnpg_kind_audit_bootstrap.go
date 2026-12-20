@@ -223,9 +223,13 @@ func (b cnpgKindAuditBootstrap) open(ctx context.Context) ([]*http.Server, *cnpg
 	a.publication = newCNPGKindPublication(records, b, window.Start, start, pins, keys.platformServer)
 	a.kindReady = func(ctx context.Context) bool { return k.tenantPKIReady(ctx, tenantPKI) }
 	a.password = &cnpgKindPasswordWriter{peer: k, audit: window}
-	a.guard = &cnpgKindGuardService{open: func(ctx context.Context) (*dbordereffect.CNPGGuardWitness, error) {
-		return k.guardWitness(ctx, window, keys)
-	}}
+	a.guard = &cnpgKindGuardReconciler{
+		openClient: keys.guardStateClient,
+		openWitness: func(ctx context.Context) (cnpgGuardWitness, error) {
+			return k.guardWitness(ctx, window, keys)
+		},
+		ready: a.publicationReady, armed: a.armed,
+	}
 	reader := installCNPGKindReader(server, a, pins)
 	reader.grants = newCNPGMaterialGrants(k, reader.confirmMaterialGrant)
 	a.kindGrants = reader.grants

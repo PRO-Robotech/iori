@@ -29,8 +29,9 @@ type nativeCNPGWriterGuardFile struct {
 }
 
 type cnpgKindGuardEnrollment struct {
-	Reader  AssignmentDatabaseQualificationEndpoint `json:"reader"`
-	Profile dbordereffect.CNPGOrderPlanProfile      `json:"profile"`
+	Reader        ReadOwner                          `json:"reader"`
+	ClientPinsUID string                             `json:"clientPinsUid"`
+	Profile       dbordereffect.CNPGOrderPlanProfile `json:"profile"`
 }
 
 type nativeCNPGGuardEndpoint struct {
@@ -79,7 +80,7 @@ func loadNativeCNPGWriterGuard(path string, cnpg dborderbridge.NativeCNPGAuthori
 		if err != nil {
 			return nil, err
 		}
-	case 2:
+	case 3:
 		if cfg.Kind == nil || cfg.LeaseFile != "" || cfg.ReadTokenFile != "/var/run/iori/cnpg-native/webhook-inventory.token" ||
 			cfg.Endpoint != (nativeCNPGGuardEndpoint{ServiceNamespace: "prt-iori", ServiceName: "iori-controller-native-create", ServicePort: 443}) ||
 			cfg.VWCName != "iori-controller-cnpg-create" || cnpg.Observer.WebhookName != "cnpg-create.iori.pro-robotech.io" ||
@@ -131,7 +132,7 @@ func loadNativeCNPGWriterGuard(path string, cnpg dborderbridge.NativeCNPGAuthori
 		LeasePublicKey: public, Timeout: cfg.Timeout.Value(), ReadVWC: readVWC, ReadLease: lease,
 	}
 	if cfg.Kind != nil {
-		guard.ReadLease, err = cfg.Kind.leaseReader(guard, writer.CAFile)
+		guard.ReadLease, err = cfg.Kind.leaseReader(guard, writer.CAFile, cfg.ReadTokenFile)
 		if err != nil {
 			return nil, err
 		}

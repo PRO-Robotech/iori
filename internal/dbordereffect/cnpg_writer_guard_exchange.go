@@ -14,10 +14,14 @@ import (
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 )
 
+const CNPGKindWriterGuardStatePath = "/internal/cnpg/writer-guard-state/v1"
+const CNPGKindWriterGuardReaderURI = "spiffe://iori-kind.local/ns/prt-iori/sa/iori-controller-cnpg-audit-reader"
+
 // CNPGGuardChallenge contains no operation, URI, credential or object. Both
 // peers independently derive the three objects from installed settings.
 type CNPGGuardChallenge struct {
-	Nonces []string `json:"nonces"`
+	Nonces    []string  `json:"nonces"`
+	ExpiresAt time.Time `json:"expiresAt"`
 }
 
 type CNPGGuardReceipt struct {
@@ -65,7 +69,7 @@ func (w *CNPGGuardWitness) Begin(ctx context.Context) (CNPGGuardChallenge, error
 		return empty, dborderowner.ErrUnavailable
 	}
 	w.pending = p
-	challenge := CNPGGuardChallenge{Nonces: make([]string, len(p.probes))}
+	challenge := CNPGGuardChallenge{Nonces: make([]string, len(p.probes)), ExpiresAt: p.deadline.UTC().Truncate(time.Microsecond)}
 	for i := range p.probes {
 		challenge.Nonces[i] = p.probes[i].Nonce
 	}
@@ -127,6 +131,12 @@ func (p *CNPGGuardProber) Probe(ctx context.Context, challenge CNPGGuardChalleng
 	if p == nil || p.client == nil || ctx == nil || ctx.Err() != nil {
 		return nil, dborderowner.ErrUnavailable
 	}
+	now := time.Now()
+	if !now.Before(challenge.ExpiresAt) || challenge.ExpiresAt.After(now.Add(cnpgWriterGuardMaxExchange)) {
+		return nil, dborderowner.ErrDenied
+	}
+	ctx, stop := context.WithDeadline(ctx, challenge.ExpiresAt)
+	defer stop()
 	probes, err := cnpgGuardDrafts(p.profile, p.guard.cfg.Namespace, challenge.Nonces)
 	if err != nil {
 		return nil, err

@@ -5,168 +5,113 @@ package apiconfig
 
 import (
 	"context"
-	"crypto/sha256"
-	"crypto/tls"
-	"encoding/json"
+	"errors"
 	"net/http"
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/PRO-Robotech/iori/internal/dbordereffect"
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
-	"github.com/PRO-Robotech/iori/internal/ownerhttp"
+	"github.com/PRO-Robotech/iori/internal/jwsv1"
+	"github.com/PRO-Robotech/iori/internal/store"
 )
 
 const (
-	cnpgKindGuardPath       = assignmentDatabaseAuditPath + "/writer-guard"
-	cnpgKindGuardLimit      = 5 << 20
-	cnpgKindReaderURI       = "spiffe://iori-kind.local/ns/prt-iori/sa/iori-controller-cnpg-audit-reader"
+	cnpgKindReaderURI       = dbordereffect.CNPGKindWriterGuardReaderURI
 	cnpgKindReaderServerURI = "spiffe://iori-kind.local/owners/iori-cnpg-qualification-capture"
 	cnpgKindReaderOrigin    = "https://iori-cnpg-qualification-capture.prt-cnpg.svc.cluster.local:18447"
 )
 
-type cnpgKindGuardRequest struct {
-	Version  int                              `json:"version"`
-	Receipts []dbordereffect.CNPGGuardReceipt `json:"receipts,omitempty"`
-}
-
-type cnpgKindGuardResponse struct {
-	Version   int                                       `json:"version"`
-	Challenge *dbordereffect.CNPGGuardChallenge         `json:"challenge,omitempty"`
-	Signed    *dbordereffect.CNPGSignedWriterGuardLease `json:"signed,omitempty"`
-}
-
-// Only the enrolled controller can access the witness. Confirm checks the
-// signature, all three proofs and a fresh webhook inventory on every use.
-type cnpgKindGuardService struct {
-	open    func(context.Context) (*dbordereffect.CNPGGuardWitness, error)
-	mu      sync.Mutex
-	witness *dbordereffect.CNPGGuardWitness
-	cached  []byte
-	refresh time.Time
-}
-
-func (s *cnpgKindGuardService) exchange(ctx context.Context, request cnpgKindGuardRequest) ([]byte, error) {
-	if s == nil || s.open == nil || ctx == nil || ctx.Err() != nil || !s.mu.TryLock() {
-		return nil, dborderowner.ErrUnavailable
-	}
-	defer s.mu.Unlock()
-	if request.Version != 1 {
-		return nil, dborderowner.ErrInvalid
-	}
-	if len(request.Receipts) == 0 {
-		if time.Now().Before(s.refresh) && len(s.cached) > 0 {
-			return s.cached, nil
-		}
-		if s.witness == nil {
-			witness, err := s.open(ctx)
-			if err != nil || witness == nil {
-				return nil, dborderowner.ErrUnavailable
-			}
-			s.witness = witness
-		}
-		challenge, err := s.witness.Begin(ctx)
-		if err != nil {
-			return nil, err
-		}
-		return json.Marshal(cnpgKindGuardResponse{Version: 1, Challenge: &challenge})
-	}
-	if s.witness == nil {
-		return nil, dborderowner.ErrDenied
-	}
-	proof, err := s.witness.Finish(ctx, request.Receipts)
-	if err != nil {
-		return nil, err
-	}
-	wire, err := json.Marshal(cnpgKindGuardResponse{Version: 1, Signed: &proof})
-	if err != nil || len(wire) > cnpgKindGuardLimit || ctx.Err() != nil {
-		return nil, dborderowner.ErrUnavailable
-	}
-	s.cached, s.refresh = wire, proof.Lease.ValidUntil.Add(-30*time.Second)
-	return wire, nil
-}
-
-func (s *cnpgKindGuardService) serve(w http.ResponseWriter, r *http.Request) {
-	if r.TLS == nil || !ownerhttp.PeerValidAt(*r.TLS, time.Now()) {
-		w.WriteHeader(http.StatusForbidden)
-		return
-	}
-	var request cnpgKindGuardRequest
-	if !readCNPGNativeAuditPacket(w, r, &request) {
-		return
-	}
-	if request.Version != 1 {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	wire, err := s.exchange(r.Context(), request)
-	if err != nil || r.Context().Err() != nil || !ownerhttp.PeerValidAt(*r.TLS, time.Now()) {
-		w.WriteHeader(http.StatusServiceUnavailable)
-		return
-	}
-	w.Header().Set("Content-Type", "application/json")
-	_, _ = w.Write(wire)
-}
-
-type cnpgKindGuardPost func(context.Context, []byte) ([]byte, error)
 type cnpgKindGuardProbe func(context.Context, dbordereffect.CNPGGuardChallenge) ([]dbordereffect.CNPGGuardReceipt, error)
 
-func readCNPGKindLease(ctx context.Context, post cnpgKindGuardPost, probe cnpgKindGuardProbe) (dbordereffect.CNPGSignedWriterGuardLease, error) {
+func readCNPGKindLease(ctx context.Context, call cnpgGuardStateCall, probe cnpgKindGuardProbe) (dbordereffect.CNPGSignedWriterGuardLease, error) {
 	var empty dbordereffect.CNPGSignedWriterGuardLease
-	request := cnpgKindGuardRequest{Version: 1}
-	for attempt := 0; attempt < 2; attempt++ {
-		if ctx.Err() != nil {
-			return empty, dborderowner.ErrUnavailable
+	claim, err := uuid.NewRandom()
+	if err != nil {
+		return empty, dborderowner.ErrUnavailable
+	}
+	for ctx.Err() == nil {
+		state, err := call(ctx, cnpgGuardStateRequest{Action: "read"})
+		if err == nil && state.Signed != nil {
+			if state.Challenge != nil || !jwsv1.ValidJTI(state.ExchangeID) ||
+				state.ExchangeID != state.Signed.Lease.Probes[0].Nonce ||
+				!time.Now().Add(2*time.Second).Before(state.Signed.Lease.ValidUntil) {
+				return empty, dborderowner.ErrDenied
+			}
+			return *state.Signed, nil
 		}
-		payload, err := json.Marshal(request)
-		if err != nil || len(payload) > assignmentDatabaseAuditLimit {
-			return empty, dborderowner.ErrInvalid
+		if err == nil && state.Challenge == nil && !state.Requested {
+			_, _ = call(ctx, cnpgGuardStateRequest{Action: "request"})
 		}
-		raw, err := post(ctx, payload)
-		if err != nil || ctx.Err() != nil || len(raw) > cnpgKindGuardLimit {
-			return empty, dborderowner.ErrUnavailable
+		if err == nil && state.Challenge != nil && !state.Claimed {
+			if !validCNPGGuardChallenge(state.Challenge, state.ExchangeID, time.Now()) {
+				return empty, dborderowner.ErrDenied
+			}
+			err = submitCNPGGuardReceipts(ctx, call, probe, state, claim.String())
+			if err != nil && !errors.Is(err, store.ErrCNPGKindWriterGuardConflict) {
+				return empty, err
+			}
 		}
-		var result cnpgKindGuardResponse
-		if !decodeDatabaseOwnerPacket(raw, &result) || result.Version != 1 || (result.Challenge == nil) == (result.Signed == nil) {
-			return empty, dborderowner.ErrDenied
-		}
-		if result.Signed != nil {
-			return *result.Signed, nil
-		}
-		if attempt != 0 {
-			return empty, dborderowner.ErrDenied
-		}
-		request.Receipts, err = probe(ctx, *result.Challenge)
-		if err != nil {
-			return empty, err
-		}
-		if len(request.Receipts) != 3 {
-			return empty, dborderowner.ErrDenied
-		}
+		waitCNPGGuard(ctx, cnpgKindGuardPoll)
 	}
 	return empty, dborderowner.ErrUnavailable
 }
 
-func (p *cnpgKindGuardEnrollment) leaseReader(cfg dbordereffect.CNPGWriterGuardConfig, caFile string) (dbordereffect.ReadCNPGWriterGuardLease, error) {
-	if p.Reader.Owner.Origin != cnpgKindReaderOrigin || p.Reader.Owner.PeerURI != cnpgKindReaderServerURI {
+func submitCNPGGuardReceipts(ctx context.Context, call cnpgGuardStateCall, probe cnpgKindGuardProbe,
+	state cnpgGuardStateResponse, claim string,
+) error {
+	ctx, cancel := context.WithDeadline(ctx, state.Challenge.ExpiresAt)
+	defer cancel()
+	packet := cnpgGuardStateRequest{Action: "claim", ExchangeID: state.ExchangeID, Claim: claim}
+	// A lost reply can be retried exactly. Only a WAL-confirmed claim permits
+	// sending the probes. Another writer replica cannot claim this challenge.
+	for {
+		_, err := call(ctx, packet)
+		if err == nil {
+			break
+		}
+		if errors.Is(err, store.ErrCNPGKindWriterGuardConflict) || !waitCNPGGuard(ctx, cnpgKindGuardPoll) {
+			return err
+		}
+	}
+	receipts, err := probe(ctx, *state.Challenge)
+	if err != nil || !validCNPGGuardReceipts(receipts, state.ExchangeID, time.Now()) {
+		return dborderowner.ErrDenied
+	}
+	packet.Action, packet.Receipts = "receipts", receipts
+	for {
+		_, err := call(ctx, packet)
+		if err == nil || errors.Is(err, store.ErrCNPGKindWriterGuardConflict) || !waitCNPGGuard(ctx, cnpgKindGuardPoll) {
+			return err
+		}
+	}
+}
+
+func (p *cnpgKindGuardEnrollment) leaseReader(cfg dbordereffect.CNPGWriterGuardConfig, caFile, tokenFile string) (dbordereffect.ReadCNPGWriterGuardLease, error) {
+	if p.Reader.Origin != cnpgKindWriterFenceOrigin || p.Reader.PeerURI != cnpgKindWriterFenceServer ||
+		!jwsv1.ValidJTI(p.ClientPinsUID) || p.ClientPinsUID == cfg.APIServer.UID ||
+		p.Reader.TLS.CertificateFile != "/var/run/iori/database-qualification/audit-reader.crt" ||
+		p.Reader.TLS.KeyFile != "/var/run/iori/database-qualification/audit-reader.key" {
 		return nil, dborderowner.ErrInvalid
 	}
-	pin, err := databaseDirectoryPeerFingerprint(p.Reader.Owner.PeerURI, p.Reader.PeerSPKISHA256)
+	transport, err := dbordereffect.NewCNPGKubernetesTransport(caFile, nil, cfg.APIServer.SPKISHA256)
 	if err != nil {
 		return nil, err
 	}
-	transport, ident, err := loadV2ControllerEndpoint(p.Reader.Owner, cfg.Timeout)
-	if err != nil || ident.ClientURI != cnpgKindReaderURI || pin == sha256.Sum256(transport.ClientCertificate.Leaf.RawSubjectPublicKeyInfo) {
-		return nil, dborderowner.ErrDenied
-	}
-	transport.PeerSPKISHA256 = pin
-	transport.MinTLSVersion = tls.VersionTLS13
-	transport.CancelDialWithRequest = true
-	transport.Path = cnpgKindGuardPath
-	transport.RequestLimit, transport.ResponseLimit = assignmentDatabaseAuditLimit, cnpgKindGuardLimit
-	client, err := ownerhttp.New(transport)
-	if err != nil {
-		return nil, err
+	kube := &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	readToken := effectTokenFile(tokenFile, true)
+	getPin := func(ctx context.Context) (string, error) {
+		token, err := readToken(ctx)
+		if err != nil {
+			return "", err
+		}
+		record, err := readCNPGKindSealedConfigMap(ctx, kube, cfg.APIServer.Origin, token, cnpgKindGuardPinsRecord)
+		if err != nil || record.Metadata.UID != p.ClientPinsUID || len(record.Data) != 5 {
+			return "", dborderowner.ErrUnavailable
+		}
+		return record.Data[kindQualificationTargetServerPin], nil
 	}
 	token := effectTokenFile(databaseControllerMount+"effect-token", true)
 	prober, err := dbordereffect.NewCNPGGuardProber(cfg, p.Profile, caFile, func(ctx context.Context, namespace dbordereffect.NamespaceTarget, writer dbordereffect.WriterIdentity) (string, error) {
@@ -178,14 +123,37 @@ func (p *cnpgKindGuardEnrollment) leaseReader(cfg dbordereffect.CNPGWriterGuardC
 	if err != nil {
 		return nil, err
 	}
-	return boundedCNPGKindLeaseReader(cfg.Timeout, client.Post, prober.Probe), nil
+	var admitted string
+	var client cnpgGuardStateCall
+	call := func(ctx context.Context, req cnpgGuardStateRequest) (cnpgGuardStateResponse, error) {
+		if client == nil {
+			pin, err := getPin(ctx)
+			if err != nil {
+				return cnpgGuardStateResponse{}, err
+			}
+			current, err := newCNPGGuardStateClient(AssignmentDatabaseQualificationEndpoint{Owner: p.Reader, PeerSPKISHA256: pin}, cnpgKindReaderURI)
+			if err != nil {
+				return cnpgGuardStateResponse{}, err
+			}
+			admitted, client = pin, current
+		}
+		reply, err := client(ctx, req)
+		if err != nil || reply.Signed == nil {
+			return reply, err
+		}
+		pin, err := getPin(ctx)
+		if err != nil || pin != admitted {
+			return cnpgGuardStateResponse{}, dborderowner.ErrDenied
+		}
+		return reply, nil
+	}
+	return boundedCNPGKindLeaseReader(cfg.Timeout, call, prober.Probe), nil
 }
 
-// Database availability probes have a 3s deadline. One evidence collection
-// includes the entire 3s audit clock margin as well as two independent fence
-// reads. Keep only this bounded, dry-run exchange alive for the next caller.
-// The controller still checks the signed lease and current VWC synchronously.
-func boundedCNPGKindLeaseReader(budget time.Duration, post cnpgKindGuardPost, probe cnpgKindGuardProbe) dbordereffect.ReadCNPGWriterGuardLease {
+// A status reader can cancel while a single bounded evidence exchange stays
+// active for the next caller. Every caller still checks the VWC and signed
+// lease before returning a protected write deadline.
+func boundedCNPGKindLeaseReader(budget time.Duration, call cnpgGuardStateCall, probe cnpgKindGuardProbe) dbordereffect.ReadCNPGWriterGuardLease {
 	type exchange struct {
 		done   chan struct{}
 		signed dbordereffect.CNPGSignedWriterGuardLease
@@ -203,9 +171,9 @@ func boundedCNPGKindLeaseReader(budget time.Duration, post cnpgKindGuardPost, pr
 			active = &exchange{done: make(chan struct{})}
 			running = active
 			go func() {
-				call, cancel := context.WithTimeout(context.Background(), budget)
+				read, cancel := context.WithTimeout(context.Background(), budget)
 				defer cancel()
-				active.signed, active.err = readCNPGKindLease(call, post, probe)
+				active.signed, active.err = readCNPGKindLease(read, call, probe)
 				mu.Lock()
 				running = nil
 				close(active.done)
@@ -222,5 +190,16 @@ func boundedCNPGKindLeaseReader(budget time.Duration, post cnpgKindGuardPost, pr
 			}
 			return active.signed, active.err
 		}
+	}
+}
+
+func waitCNPGGuard(ctx context.Context, interval time.Duration) bool {
+	timer := time.NewTimer(interval)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return ctx.Err() == nil
 	}
 }

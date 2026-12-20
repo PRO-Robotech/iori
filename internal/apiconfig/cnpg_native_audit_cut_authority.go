@@ -63,7 +63,7 @@ type cnpgAuditCutAuthority struct {
 	coverage    *dbordereffect.CNPGNativeAuditCoverage
 	kind        *dbordereffect.CNPGKindAuditWindow
 	publication *cnpgKindPublication
-	guard       *cnpgKindGuardService
+	guard       *cnpgKindGuardReconciler
 	password    *cnpgKindPasswordWriter
 	kindReady   func(context.Context) bool
 	kindGrants  *cnpgMaterialGrants
@@ -89,8 +89,6 @@ type cnpgAuditCutExchange struct {
 
 func (a *cnpgAuditCutAuthority) serveReader(w http.ResponseWriter, r *http.Request) {
 	switch {
-	case a.kind != nil && a.guard != nil && cnpgAuditExactPath(r, cnpgKindGuardPath):
-		a.guard.serve(w, r)
 	case cnpgAuditExactPath(r, assignmentDatabaseAuditPath):
 		a.serveCut(w, r)
 	case cnpgAuditExactPath(r, cnpgAuditArmedPath):

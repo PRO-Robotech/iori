@@ -363,6 +363,7 @@ class NamespaceChartTests(unittest.TestCase):
             if fence and meta.get("namespace") == "prt-cnpg" and key in {
                 ("ConfigMap", "iori-cnpg-writer-fence-canary"), ("Role", "iori-cnpg-writer-fence"),
                 ("RoleBinding", "iori-cnpg-writer-fence"),
+                ("Role", "iori-cnpg-writer-guard-public"), ("RoleBinding", "iori-cnpg-writer-guard-public"),
             }:
                 pass
             elif native and key in {

@@ -152,6 +152,9 @@ func RunNativeCNPGCutAuthority(ctx context.Context, path string) error {
 	if authority.publication != nil {
 		group.Go(func() error { return authority.publication.run(lifetime) })
 	}
+	if authority.guard != nil {
+		group.Go(func() error { return authority.guard.run(lifetime) })
+	}
 	if authority.kindGrants != nil {
 		group.Go(func() error { return authority.kindGrants.run(lifetime) })
 	}

@@ -181,3 +181,16 @@ func (keys cnpgKindPublicKeys) operatorFence() (ed25519.PublicKey, dbordereffect
 	})
 	return operator, fence, err
 }
+
+func (keys cnpgKindPublicKeys) guardStateClient() (cnpgGuardStateCall, error) {
+	const operatorPin = "cnpg-operator-fence.ed25519"
+	pins, err := loadProjectedPublicPinValues(cnpgKindAuditRoot+"writer-fence-pins", []string{kindQualificationTargetServerPin, operatorPin})
+	if err != nil || pins[kindQualificationTargetServerPin] == keys.platformServer {
+		return nil, dborderowner.ErrUnavailable
+	}
+	return newCNPGGuardStateClient(AssignmentDatabaseQualificationEndpoint{
+		Owner: ReadOwner{Origin: cnpgKindWriterFenceOrigin, PeerURI: cnpgKindWriterFenceServer,
+			TLS: MTLS{CAFile: cnpgKindAuditTLS + "backend-ca.crt", CertificateFile: cnpgKindAuditTLS + "target.crt", KeyFile: cnpgKindAuditTLS + "target.key"}},
+		PeerSPKISHA256: pins[kindQualificationTargetServerPin],
+	}, qualificationCaptureTargetURI)
+}

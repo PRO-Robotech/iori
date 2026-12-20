@@ -140,6 +140,9 @@ var managedHTTPSIssuersSQL string
 //go:embed migrations/20261220214500_cnpg_kind_writer_fence.sql
 var cnpgKindWriterFenceSQL string
 
+//go:embed migrations/20261220220000_cnpg_kind_writer_guard.sql
+var cnpgKindWriterGuardSQL string
+
 //go:embed migrations/20261220221000_database_enrollment_witnesses.sql
 var databaseEnrollmentWitnessesSQL string
 
@@ -200,6 +203,7 @@ var migrations = []migration{
 	{20261220193000, applicationImageImportCleanupSQL},
 	{20261220213000, managedHTTPSIssuersSQL},
 	{20261220214500, cnpgKindWriterFenceSQL},
+	{20261220220000, cnpgKindWriterGuardSQL},
 	{20261220221000, databaseEnrollmentWitnessesSQL},
 }
 

@@ -48,8 +48,11 @@ class KindNativeDatabaseRenderTests(audit.KindCNPGChartTests):
         profile = "iori-cnpg-qualification-profile"
         actor_uid = "781e605e-29ae-4e16-bd8d-b3cadbedde83"
         profile_uid = "8b3ed855-d8be-4858-a989-68b56cc9c38a"
+        clients_name = "iori-cnpg-qualification-clients"
+        clients_uid = "c8f18ee7-babd-4dde-ace6-14e128425d56"
         for kind, resource, name, uid in (("ServiceAccount", "serviceaccounts", actor, actor_uid),
-                                            ("ConfigMap", "configmaps", profile, profile_uid)):
+                                            ("ConfigMap", "configmaps", profile, profile_uid),
+                                            ("ConfigMap", "configmaps", clients_name, clients_uid)):
             installed = deepcopy(cnpg[kind, name])
             installed["metadata"].update(uid=uid, resourceVersion="900")
             documents[base + resource + "/" + name] = installed
@@ -151,7 +154,20 @@ class KindNativeDatabaseRenderTests(audit.KindCNPGChartTests):
         self.assertEqual(config["cnpgKindWriterFence"], {
             "apiServer": body["apiServer"], "controlPlaneNode": body["node"]["name"],
             "auditEpochUid": epoch["metadata"]["uid"], "qualificationPublicUid": "d4262515-4053-4edb-a07f-94d60d68fba8",
+            "qualificationClientsUid": "c8f18ee7-babd-4dde-ace6-14e128425d56",
+            "leasePublicKey": proof_key("writer-guard-lease"),
         })
+        guard = json.loads(active["ConfigMap", "iori-cnpg-writer-guard"]["data"]["guard.json"])
+        self.assertEqual(guard["version"], 3)
+        self.assertEqual(guard["kind"]["clientPinsUid"], config["cnpgKindWriterFence"]["qualificationClientsUid"])
+        self.assertEqual(guard["kind"]["reader"]["origin"], "https://iori-api-projection.prt-iori.svc.cluster.local:11443")
+        self.assertEqual(guard["kind"]["reader"]["peerUri"], "spiffe://iori-kind.local/owners/iori-api")
+        self.assertNotIn("peerSpkiSha256", guard["kind"])
+        self.assertEqual(active["Role", "iori-cnpg-writer-guard-public"]["rules"], [
+            {"apiGroups": [""], "resources": ["configmaps"], "resourceNames": ["iori-cnpg-qualification-clients"], "verbs": ["get"]},
+        ])
+        self.assertEqual(active["RoleBinding", "iori-cnpg-writer-guard-public"]["subjects"],
+                         [{"kind": "ServiceAccount", "name": "iori-controller", "namespace": "prt-iori"}])
         fence = "iori-cnpg-writer-fence"
         self.assertEqual(active["ClusterRoleBinding", fence]["subjects"],
                          [{"kind": "ServiceAccount", "name": "iori-api", "namespace": "prt-iori"}])

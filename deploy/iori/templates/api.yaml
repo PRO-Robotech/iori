@@ -93,6 +93,10 @@
     {{- if include "iori.kindNativeDatabaseOrders" $ }}
       {{- $sources = append $sources (include "iori.cnpgQualificationCapturePeer" $ | mustFromJson) }}
     {{- end }}
+    {{- if $cnpgWriterFence }}
+      {{- $sources = append $sources (dict "podSelector" (dict "matchLabels"
+          (dict "app.kubernetes.io/name" "iori-controller" "app.kubernetes.io/instance" "iori-controller"))) }}
+    {{- end }}
     {{- if include "iori.databaseOpenBaoV2Enabled" $ }}
       {{- $sources = append $sources (dict
             "namespaceSelector" (dict "matchLabels" (dict "kubernetes.io/metadata.name" "prt-openbao"))

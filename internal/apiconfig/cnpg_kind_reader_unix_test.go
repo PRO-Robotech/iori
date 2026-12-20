@@ -54,7 +54,7 @@ func TestCNPGKindReaderDefersOnlyProtectedRoutes(t *testing.T) {
 	pins := map[string]string{kindQualificationReadCallerPin: readerPin, kindQualificationIssuerCallerPin: issuerPin,
 		kindQualificationTargetServerPin: strings.Repeat("42", 32), kindQualificationWALServerPin: strings.Repeat("14", 32)}
 	var snapshot atomic.Pointer[map[string]string]
-	authority := &cnpgAuditCutAuthority{publication: &cnpgKindPublication{}, kind: &dbordereffect.CNPGKindAuditWindow{}, guard: &cnpgKindGuardService{}}
+	authority := &cnpgAuditCutAuthority{publication: &cnpgKindPublication{}, kind: &dbordereffect.CNPGKindAuditWindow{}}
 	installCNPGKindReader(server, authority, map[string]string{"reader-server.spki.sha256": pin})
 	handler := server.Handler.(*cnpgKindReader)
 	handler.load = func() (map[string]string, error) {
@@ -81,17 +81,18 @@ func TestCNPGKindReaderDefersOnlyProtectedRoutes(t *testing.T) {
 			t.Fatalf("%s: got %d (%v), want %d", path, status, err, want)
 		}
 	}
-	request(controller, cnpgKindGuardPath, 0)
+	const formerGuardPath = assignmentDatabaseAuditPath + "/writer-guard"
+	request(controller, formerGuardPath, 0)
 	invalid := maps.Clone(pins)
 	invalid[kindQualificationIssuerCallerPin] = readerPin
 	snapshot.Store(&invalid)
-	request(controller, cnpgKindGuardPath, 0)
+	request(controller, formerGuardPath, 0)
 	snapshot.Store(&pins)
 	request(controller, AssignmentDatabaseQualificationCapturePath, http.StatusServiceUnavailable)
 	until := time.Now().Add(time.Minute)
 	authority.publication.validUntil.Store(&until)
-	request(wrong, cnpgKindGuardPath, 0)
-	request(controller, cnpgKindGuardPath, http.StatusServiceUnavailable)
+	request(wrong, formerGuardPath, 0)
+	request(controller, formerGuardPath, http.StatusNotFound)
 	request(controller, AssignmentDatabaseQualificationCapturePath, http.StatusForbidden)
 	request(controller, AssignmentCNPGServerMetadataPath, http.StatusServiceUnavailable)
 	request(verifier, AssignmentCNPGServerMetadataPath, http.StatusServiceUnavailable)
@@ -99,12 +100,12 @@ func TestCNPGKindReaderDefersOnlyProtectedRoutes(t *testing.T) {
 	request(controller, assignmentCNPGMaterialPath, http.StatusServiceUnavailable)
 	request(verifier, assignmentCNPGMaterialPath, http.StatusForbidden)
 	request(wrong, assignmentCNPGMaterialPath, 0)
-	request(verifier, cnpgKindGuardPath, http.StatusForbidden)
+	request(verifier, formerGuardPath, http.StatusForbidden)
 	request(verifier, AssignmentDatabaseQualificationCapturePath, http.StatusServiceUnavailable)
 	changed := maps.Clone(pins)
 	changed[kindQualificationTargetServerPin] = strings.Repeat("22", 32)
 	snapshot.Store(&changed)
-	request(controller, cnpgKindGuardPath, 0)
+	request(controller, formerGuardPath, 0)
 }
 func TestCNPGKindBootstrapKeepsEnrolledEpochOnRestart(t *testing.T) {
 	input := []byte(`{"version":2,"kind":{"node":"iori-rollout-control-plane","nodeUid":"00000000-0000-4000-8000-000000000011","podUid":"00000000-0000-4000-8000-000000000012","address":"172.18.0.2"}}`)

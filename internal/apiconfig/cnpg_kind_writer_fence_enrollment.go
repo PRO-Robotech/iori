@@ -40,10 +40,12 @@ var cnpgKindWriterFenceNode = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,47}[a-z0
 var cnpgKindWriterFenceBearer = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
 
 type cnpgKindWriterFenceProfile struct {
-	APIServer              cnpgAuditAPIServerFile `json:"apiServer"`
-	ControlPlaneNode       string                 `json:"controlPlaneNode"`
-	AuditEpochUID          string                 `json:"auditEpochUid"`
-	QualificationPublicUID string                 `json:"qualificationPublicUid"`
+	APIServer               cnpgAuditAPIServerFile `json:"apiServer"`
+	ControlPlaneNode        string                 `json:"controlPlaneNode"`
+	AuditEpochUID           string                 `json:"auditEpochUid"`
+	QualificationPublicUID  string                 `json:"qualificationPublicUid"`
+	QualificationClientsUID string                 `json:"qualificationClientsUid"`
+	LeasePublicKey          string                 `json:"leasePublicKey"`
 }
 
 type cnpgKindWriterFenceEpoch struct {
@@ -71,11 +73,11 @@ func (c Config) attachCNPGKindWriterFence(lifetime context.Context, projection *
 		projection.Listener.Addr != cnpgKindWriterFenceAddress {
 		return dborderowner.ErrInvalid
 	}
-	projection.CNPGKindWriterFence = func(repository *store.Store) (http.Handler, error) {
+	projection.CNPGKindWriterFence = func(repository *store.Store) (apiruntime.CNPGKindWriterFenceHandlers, error) {
 		listener := projection.Listener.TLSConfig
 		authority, err := p.newAuthority(lifetime, listener, repository)
 		if err != nil {
-			return nil, err
+			return apiruntime.CNPGKindWriterFenceHandlers{}, err
 		}
 		files := c.VaultProjectionAuthority.Listen
 		listener.GetCertificate = func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
@@ -90,7 +92,15 @@ func (c Config) attachCNPGKindWriterFence(lifetime context.Context, projection *
 		}
 		listener.Certificates = nil
 		listener.SessionTicketsDisabled = true
-		return authority, nil
+		return apiruntime.CNPGKindWriterFenceHandlers{
+			Fence:      authority,
+			GuardState: cnpgGuardStateAuthority{fence: authority, state: repository, slots: make(chan struct{}, 8)},
+			GuardReaderPin: func() ([sha256.Size]byte, error) {
+				ctx, cancel := context.WithTimeout(lifetime, cnpgKindGuardRPCBudget)
+				defer cancel()
+				return authority.guardReaderPin(ctx)
+			},
+		}, nil
 	}
 	return nil
 }
@@ -101,6 +111,8 @@ func (p cnpgKindWriterFenceProfile) newAuthority(lifetime context.Context, liste
 	if err != nil || urlErr != nil || origin != p.APIServer.Origin || server.Port() == "" ||
 		!cnpgKindWriterFenceNode.MatchString(p.ControlPlaneNode) || !jwsv1.ValidJTI(p.APIServer.UID) ||
 		!jwsv1.ValidJTI(p.AuditEpochUID) || !jwsv1.ValidJTI(p.QualificationPublicUID) || p.AuditEpochUID == p.QualificationPublicUID ||
+		!jwsv1.ValidJTI(p.QualificationClientsUID) || p.QualificationClientsUID == p.AuditEpochUID ||
+		p.QualificationClientsUID == p.QualificationPublicUID ||
 		repository == nil || listener == nil || len(listener.Certificates) != 1 || listener.ClientAuth != tls.RequireAndVerifyClientCert {
 		return nil, dborderowner.ErrInvalid
 	}
@@ -135,9 +147,10 @@ func (p cnpgKindWriterFenceProfile) newAuthority(lifetime context.Context, liste
 	if err != nil {
 		return nil, dborderowner.ErrUnavailable
 	}
+	leaseKey, leaseErr := decodeProofKey(p.LeasePublicKey)
 	signingDER, err := x509.MarshalPKIXPublicKey(private.Public())
 	signingPin, servingPin := sha256.Sum256(signingDER), sha256.Sum256(leaf.RawSubjectPublicKeyInfo)
-	if err != nil || !private.Public().(ed25519.PublicKey).Equal(operator) ||
+	if err != nil || leaseErr != nil || leaseKey.Equal(operator) || !private.Public().(ed25519.PublicKey).Equal(operator) ||
 		signingPin == servingPin || pin == signingPin || pin == servingPin {
 		clear(private)
 		return nil, dborderowner.ErrDenied
@@ -148,7 +161,7 @@ func (p cnpgKindWriterFenceProfile) newAuthority(lifetime context.Context, liste
 		return nil, err
 	}
 	a := &cnpgKindWriterFenceAuthority{profile: p, kubeCAFile: caFile, tokenFile: cnpgKindFenceMount + "token",
-		lifetime: lifetime, roots: roots, webhookCA: ca, signingKey: private, signingPin: signingPin, servingPin: servingPin, kubePin: pin,
+		lifetime: lifetime, roots: roots, webhookCA: ca, leaseKey: leaseKey, signingKey: private, signingPin: signingPin, servingPin: servingPin, kubePin: pin,
 		kube: &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		}}, confirmInterval: repository.ConfirmCNPGKindWriterFence}
@@ -177,6 +190,7 @@ type cnpgKindWriterFenceAuthority struct {
 	stopped                         bool
 	admitted                        cnpgKindWriterFenceAdmission
 	signingKey                      ed25519.PrivateKey
+	leaseKey                        ed25519.PublicKey
 	fence                           *dbordereffect.CNPGKindWriterFence
 }
 
@@ -281,7 +295,8 @@ func (a *cnpgKindWriterFenceAuthority) open(ctx context.Context) (*dbordereffect
 	}
 	peerPin, err := ownerFingerprint(peer.Data["target-client.spki.sha256"])
 	if peer.Metadata.UID != a.profile.QualificationPublicUID || len(peer.Data) != 7 || err != nil || peerPin == empty ||
-		peerPin == a.signingPin || peerPin == a.servingPin || peerPin == a.kubePin {
+		peerPin == a.signingPin || peerPin == a.servingPin || peerPin == a.kubePin ||
+		(a.profile.LeasePublicKey != "" && peer.Data["lease.ed25519"] != a.profile.LeasePublicKey) {
 		return nil, empty, dborderowner.ErrDenied
 	}
 	admitted := cnpgKindWriterFenceAdmission{Epoch: epoch, EpochUID: record.Metadata.UID, PeerUID: peer.Metadata.UID,
@@ -351,8 +366,15 @@ type cnpgKindWriterFenceConfigMap struct {
 }
 
 func (a *cnpgKindWriterFenceAuthority) configMap(ctx context.Context, token, name string) (cnpgKindWriterFenceConfigMap, error) {
+	return readCNPGKindSealedConfigMap(ctx, a.kube, a.profile.APIServer.Origin, token, name)
+}
+
+func readCNPGKindSealedConfigMap(ctx context.Context, client *http.Client, origin, token, name string) (cnpgKindWriterFenceConfigMap, error) {
 	var result cnpgKindWriterFenceConfigMap
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, a.profile.APIServer.Origin+cnpgFenceEnrollmentPath+name, nil)
+	if !cnpgKindWriterFenceBearer.MatchString(token) {
+		return result, dborderowner.ErrDenied
+	}
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, origin+cnpgFenceEnrollmentPath+name, nil)
 	if err != nil {
 		return result, dborderowner.ErrInvalid
 	}
@@ -360,7 +382,7 @@ func (a *cnpgKindWriterFenceAuthority) configMap(ctx context.Context, token, nam
 	request.Header.Set("Accept-Encoding", "identity")
 	request.Header.Set("Authorization", "Bearer "+token)
 	request.Header.Set("Cache-Control", "no-store")
-	response, err := a.kube.Do(request)
+	response, err := client.Do(request)
 	if err != nil {
 		return result, dborderowner.ErrUnavailable
 	}

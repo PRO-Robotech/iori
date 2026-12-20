@@ -13,6 +13,7 @@ import (
 
 	"github.com/PRO-Robotech/iori/internal/dbordereffect"
 	"github.com/PRO-Robotech/iori/internal/kindidentity"
+	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/PRO-Robotech/iori/internal/service"
 	"github.com/PRO-Robotech/iori/internal/store"
 	"github.com/PRO-Robotech/iori/internal/vaultgrant"
@@ -25,7 +26,12 @@ type VaultProjectionAuthorityConfig struct {
 	Handler             vaultgrant.ProjectionAuthorityHandlerConfig
 	Subjects            vaultgrant.ProjectionSubjectChecker
 	NativeWorkloads     *NativeWorkloadProjectionConfig
-	CNPGKindWriterFence func(*store.Store) (http.Handler, error)
+	CNPGKindWriterFence func(*store.Store) (CNPGKindWriterFenceHandlers, error)
+}
+
+type CNPGKindWriterFenceHandlers struct {
+	Fence, GuardState http.Handler
+	GuardReaderPin    func() ([sha256.Size]byte, error)
 }
 
 func (c Config) openVaultProjectionAuthority(repository *store.Store, model vaultgrant.ModelReader, svc *service.Service) (*http.Server, error) {
@@ -75,6 +81,7 @@ func (c Config) openVaultProjectionAuthority(repository *store.Store, model vaul
 	}
 	cfg.Listener.Handler = handler
 	listener := cfg.Listener.TLSConfig
+	var peers []restrictedProjectionClient
 	var serverLeaf *x509.Certificate
 	if enrollment := c.DatabaseEnrollmentDirectory; enrollment != nil {
 		if listener == nil || len(listener.Certificates) != 1 {
@@ -84,31 +91,45 @@ func (c Config) openVaultProjectionAuthority(repository *store.Store, model vaul
 		if serverLeaf == nil || enrollment.ClientSPKI == ([sha256.Size]byte{}) || enrollment.ClientSPKI == sha256.Sum256(serverLeaf.RawSubjectPublicKeyInfo) {
 			return nil, errors.New("database enrollment requires a separate pinned client key")
 		}
+		peers = append(peers, restrictedProjectionClient{uri: kindidentity.DatabaseEnrollmentDirectoryClientURI, pin: func() ([sha256.Size]byte, error) {
+			return enrollment.ClientSPKI, nil
+		}})
 	}
 	if cfg.CNPGKindWriterFence != nil {
-		fence, err := cfg.CNPGKindWriterFence(repository)
+		if c.DatabaseEnrollmentDirectory == nil {
+			return nil, errors.New("Kind CNPG writer guard requires the installed projection client CA")
+		}
+		routes, err := cfg.CNPGKindWriterFence(repository)
 		if err != nil {
 			return nil, fmt.Errorf("configure Kind CNPG writer fence on the API projection listener: %w", err)
 		}
-		cfg.Listener.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path == dbordereffect.CNPGKindWriterFencePath {
-				fence.ServeHTTP(w, r)
-				return
-			}
-			handler.ServeHTTP(w, r)
-		})
+		peers = append(peers, restrictedProjectionClient{uri: dbordereffect.CNPGKindWriterGuardReaderURI, pin: routes.GuardReaderPin})
+		cfg.Listener.Handler = kindCNPGWriterFenceRoutes(handler, routes)
 	}
-	if enrollment := c.DatabaseEnrollmentDirectory; enrollment != nil {
-		listener, err = configureRestrictedProjectionClients(listener, serverLeaf, enrollment.ClientCA,
-			restrictedProjectionClient{uri: kindidentity.DatabaseEnrollmentDirectoryClientURI, pin: func() ([sha256.Size]byte, error) {
-				return enrollment.ClientSPKI, nil
-			}})
+	if len(peers) != 0 {
+		listener, err = configureRestrictedProjectionClients(listener, serverLeaf, c.DatabaseEnrollmentDirectory.ClientCA, peers...)
 		if err != nil {
 			return nil, err
 		}
 		cfg.Listener.TLSConfig = listener
 	}
 	return cfg.Listener, nil
+}
+
+func kindCNPGWriterFenceRoutes(base http.Handler, routes CNPGKindWriterFenceHandlers) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == dbordereffect.CNPGKindWriterGuardStatePath:
+			routes.GuardState.ServeHTTP(w, r)
+		case r.TLS != nil && len(r.TLS.PeerCertificates) != 0 &&
+			ownerhttp.MatchesPeerURI(r.TLS.PeerCertificates[0], dbordereffect.CNPGKindWriterGuardReaderURI):
+			w.WriteHeader(http.StatusNotFound)
+		case r.URL.Path == dbordereffect.CNPGKindWriterFencePath:
+			routes.Fence.ServeHTTP(w, r)
+		default:
+			base.ServeHTTP(w, r)
+		}
+	})
 }
 
 func (c Config) nativeProjection(repository *store.Store, svc *service.Service) nativeWorkloadProjection {
