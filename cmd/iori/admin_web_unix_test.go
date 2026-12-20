@@ -415,7 +415,12 @@ func TestAdminWebNotesTokenFileIsPrivateAndSessionLocal(t *testing.T) {
 		{"public", "example-token", 0644, false},
 		{"long", strings.Repeat("a", 257), 0600, false},
 	} {
-		if err := os.WriteFile(filepath.Join(workspace, test.file), []byte(test.body), test.mode); err != nil {
+		path := filepath.Join(workspace, test.file)
+		if err := os.WriteFile(path, []byte(test.body), 0600); err != nil {
+			t.Fatal(err)
+		}
+		// Set the exact fixture permissions even when the runner uses umask 077.
+		if err := os.Chmod(path, test.mode); err != nil {
 			t.Fatal(err)
 		}
 		token, err := readAdminWebNoteToken(workspace, test.file)

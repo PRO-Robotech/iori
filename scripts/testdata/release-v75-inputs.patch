@@ -32,7 +32,7 @@ index 826d5347e7684c8166073e28ec19126dfae6a1d7..9e4a8e3b6fd4e548cf57ef19f6326090
                {{- if $installationKubeAudience }}
                {{- range $path := list "identity-token" "deployment-token" "effect-token" }}
 diff --git a/deploy/iori/tests/accept_openbao_kind.py b/deploy/iori/tests/accept_openbao_kind.py
-index 1fb89e532c39781d450b4c1b04d30e13daf56cfa..0b3bc33acd876aa6f9fd3a236daa09c42a9fbac5 100644
+index 1fb89e532c39781d450b4c1b04d30e13daf56cfa..e2c4ecf08f77d1633978ca812712f68631735ba7 100644
 --- a/deploy/iori/tests/accept_openbao_kind.py
 +++ b/deploy/iori/tests/accept_openbao_kind.py
 @@ -1599,5 +1599,5 @@ def managed_access_binding(kind, metadata, route, address, namespace_uid, deploy
@@ -42,7 +42,19 @@ index 1fb89e532c39781d450b4c1b04d30e13daf56cfa..0b3bc33acd876aa6f9fd3a236daa09c4
 +    parts = ["iori.gateway.access.v2", "iori-mvp", "iori-kind", *managed_https_address(address),
               "app", namespace_uid, route]
      if kind == "HTTPRoute":
-@@ -4144,7 +4144,7 @@ class Acceptance:
+@@ -3528,8 +3528,10 @@ class Acceptance:
+             self.phase("confirm the application is hidden again after observer revocation")
+             self.verify_team_applications(console, project, [])
+-            self.verify_team_projects(console, account, shared, sibling, visible=True, converging=False)
+             self.phase("confirm history is hidden before the operator grant")
+             require(self.team_read(console, ("spec", "history", "--env", env_id), missing=TARGET_NOT_FOUND) is None,
+                     "history was visible without an operator grant")
++            # Exit preserves the last command status. Finish on the authorized
++            # catalog read after confirming both history and sibling denial.
++            self.verify_team_projects(console, account, shared, sibling, visible=True, converging=False)
+
+     def verify_team_operator(self, attach, owner_browser, recipient_browser, shared, viewer, environment, neighbor):
+@@ -4144,7 +4146,7 @@ class Acceptance:
                      require(response.status == 200 and response.read(len(WEB_OBSERVATION_BODY) + 1) == WEB_OBSERVATION_BODY,
                              "HTTPS observation probe did not return its expected response")
 -                # The collector preserves the CRI log time. Allow the next
@@ -54,7 +66,7 @@ index 1fb89e532c39781d450b4c1b04d30e13daf56cfa..0b3bc33acd876aa6f9fd3a236daa09c4
 
              # Vector batches for 1s, the collector exports every 5s and the
 diff --git a/deploy/iori/tests/test_accept_openbao_kind.py b/deploy/iori/tests/test_accept_openbao_kind.py
-index d975b52608c28610cda5a9640bb842c99f5b2c11..52a4b577d90de6928fc519cd9ea5fbe74a0aec76 100644
+index d975b52608c28610cda5a9640bb842c99f5b2c11..22972d2f52a33174937812c14eb23434bfc992c7 100644
 --- a/deploy/iori/tests/test_accept_openbao_kind.py
 +++ b/deploy/iori/tests/test_accept_openbao_kind.py
 @@ -2424,5 +2424,5 @@ class ManagedHTTPSProbeTest(unittest.TestCase):
@@ -94,6 +106,20 @@ index d975b52608c28610cda5a9640bb842c99f5b2c11..52a4b577d90de6928fc519cd9ea5fbe7
 +
      def test_only_short_web_reads_observations_inside_the_verified_envoy_forward(self):
          route = "iori-web-" + "1" * 32
+@@ -3462,5 +3475,5 @@ class TeamAccessTest(unittest.TestCase):
+                                      self.observer_revoked)
+         after_observer = self.console(self.restricted, *self.observer_denials, {"applications": []},
+-                                      self.shared, self.hidden, {"projects": [self.shared]}, self.target_hidden)
++                                      self.target_hidden, self.shared, self.hidden, {"projects": [self.shared]})
+         give_operator = self.console(self.grant_reply(self.operator, revoke_command=self.operator_revoke_command),
+                                      acceptance.TEAM_GRANT_HIDDEN + b"\n", self.operator)
+@@ -3544,5 +3557,5 @@ class TeamAccessTest(unittest.TestCase):
+         self.assertEqual(self.commands(stop), [self.get_observer, self.revoke_observer, self.get_observer, self.get_observer])
+         self.assertEqual(self.commands(observer_after), [self.observer_commands[0], *self.observer_commands, self.get_apps,
+-                                                        self.get_project, self.get_sibling, self.get_catalog, self.history])
++                                                        self.history, self.get_project, self.get_sibling, self.get_catalog])
+         self.assertEqual(self.commands(give_operator), [self.create_operator, self.get_operator, self.get_operator])
+         self.assertEqual(self.commands(use_operator), [self.history, self.history, self.history, self.observer_commands[0],
 diff --git a/deploy/platform/observability/templates/managed-vector-config.yaml b/deploy/platform/observability/templates/managed-vector-config.yaml
 index 8afb68addcd57bae72f4a757e20ce24011c7afe9..0da579ff78eab2aed0ac5d549d3d3a2f84d2c231 100644
 --- a/deploy/platform/observability/templates/managed-vector-config.yaml

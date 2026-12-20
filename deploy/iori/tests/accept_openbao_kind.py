@@ -3527,10 +3527,12 @@ class Acceptance:
                 self.wait_team_read(console, args, None, active, TARGET_NOT_FOUND)
             self.phase("confirm the application is hidden again after observer revocation")
             self.verify_team_applications(console, project, [])
-            self.verify_team_projects(console, account, shared, sibling, visible=True, converging=False)
             self.phase("confirm history is hidden before the operator grant")
             require(self.team_read(console, ("spec", "history", "--env", env_id), missing=TARGET_NOT_FOUND) is None,
                     "history was visible without an operator grant")
+            # Exit preserves the last command status. Finish on the authorized
+            # catalog read after confirming both history and sibling denial.
+            self.verify_team_projects(console, account, shared, sibling, visible=True, converging=False)
 
     def verify_team_operator(self, attach, owner_browser, recipient_browser, shared, viewer, environment, neighbor):
         portals = PORTALS[:2]

@@ -3474,7 +3474,7 @@ class TeamAccessTest(unittest.TestCase):
         stop_observer = self.console(self.observer, self.grant_reply(self.observer_revoked), self.observer,
                                      self.observer_revoked)
         after_observer = self.console(self.restricted, *self.observer_denials, {"applications": []},
-                                      self.shared, self.hidden, {"projects": [self.shared]}, self.target_hidden)
+                                      self.target_hidden, self.shared, self.hidden, {"projects": [self.shared]})
         give_operator = self.console(self.grant_reply(self.operator, revoke_command=self.operator_revoke_command),
                                      acceptance.TEAM_GRANT_HIDDEN + b"\n", self.operator)
         use_operator = self.console(self.target_hidden, self.denied,
@@ -3556,7 +3556,7 @@ class TeamAccessTest(unittest.TestCase):
                                              ("spec", "validate", "--env", self.env, "--spec", "observer-probe.json", "-o", "json"), self.get_apps])
         self.assertEqual(self.commands(stop), [self.get_observer, self.revoke_observer, self.get_observer, self.get_observer])
         self.assertEqual(self.commands(observer_after), [self.observer_commands[0], *self.observer_commands, self.get_apps,
-                                                        self.get_project, self.get_sibling, self.get_catalog, self.history])
+                                                        self.history, self.get_project, self.get_sibling, self.get_catalog])
         self.assertEqual(self.commands(give_operator), [self.create_operator, self.get_operator, self.get_operator])
         self.assertEqual(self.commands(use_operator), [self.history, self.history, self.history, self.observer_commands[0],
                                                        self.observer_commands[2], ("get", "envs", "--app", self.app, "-o", "json"),
