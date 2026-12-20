@@ -139,6 +139,7 @@ IMAGES = {
     70: (*V32_IMAGES, "iori-admin"),
     71: (*V32_IMAGES, "iori-admin"),
     72: (*V32_IMAGES, "iori-admin"),
+    73: (*V32_IMAGES, "iori-admin"),
 }
 V7_NATIVE_COMPONENTS = ("iori", "iori-admin", "iori-launch")
 V17_NATIVE_COMPONENTS = (*V7_NATIVE_COMPONENTS, "iori-runtime-guard")
@@ -195,6 +196,7 @@ NATIVE_COMPONENTS = {
     70: ("iori", "iori-launch", "iori-runtime-guard"),
     71: ("iori", "iori-launch", "iori-runtime-guard"),
     72: ("iori", "iori-launch", "iori-runtime-guard"),
+    73: ("iori", "iori-launch", "iori-runtime-guard"),
 }
 KANAME_CONTRACTS = {
     "kanameCatalog": "contracts/kaname-catalog.iam.yaml",

@@ -72,7 +72,7 @@ class CandidatePin:
 
 # Authenticate the exact verifier executed from this checkout. The v61 profile
 # keeps the v60 component set. Pinned v58 and v59 claims remain unchanged.
-HELPER_SHA256 = "3b2956ac839a88c86b95a18dcfad68e93a578c75766c11d2bbb1239a3c193d40"
+HELPER_SHA256 = "09b2941e7b12f9dde3020cdf64695dff02b4522819dfd50bbb54526e11751478"
 
 
 BC521284 = CandidatePin(
