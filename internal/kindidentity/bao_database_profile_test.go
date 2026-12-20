@@ -44,7 +44,7 @@ func TestIoriDatabaseCertificateProfile(t *testing.T) {
 		want = append(want, "prt-iori/"+name)
 	}
 	want = append(want, "prt-openbao/openbao-platform-database-client", "prt-openbao/openbao-platform-database-server",
-		"prt-openbao/openbao-native-audit-server")
+		"prt-openbao/openbao-native-audit-server", "prt-openbao/"+databaseOperatorFenceRole)
 	for _, name := range kindCNPGNativeAuditTestRoles {
 		want = append(want, "prt-cnpg/"+name)
 	}

@@ -4,18 +4,22 @@
 package kindidentity
 
 import (
+	"crypto/ed25519"
 	"crypto/sha256"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/pem"
 	"errors"
 	"time"
 )
 
 const (
-	databaseV2EndpointMap   = "openbao-database-v2-endpoints"
-	databaseAuditClientMap  = "openbao-native-audit-client"
-	databaseAuditClientName = "iori-controller-openbao-audit-client"
-	databaseAuditClientSPKI = databaseAuditClientName + ".spki.sha256"
+	databaseOperatorFenceRole   = "iori-cnpg-operator-fence-signing"
+	databaseOperatorFencePublic = "cnpg-operator-fence.ed25519"
+	databaseV2EndpointMap       = "openbao-database-v2-endpoints"
+	databaseAuditClientMap      = "openbao-native-audit-client"
+	databaseAuditClientName     = "iori-controller-openbao-audit-client"
+	databaseAuditClientSPKI     = databaseAuditClientName + ".spki.sha256"
 )
 
 var databaseV2EndpointRoles = [...]kindPKIRole{
@@ -25,6 +29,8 @@ var databaseV2EndpointRoles = [...]kindPKIRole{
 		uri: "spiffe://iori-kind.local/ns/prt-openbao/sa/openbao-platform-database"},
 	{name: "openbao-native-audit-server", namespace: "prt-openbao", authority: "backend-servers",
 		dns: []string{"openbao-native-audit.prt-openbao.svc.cluster.local"}, uri: "spiffe://iori-kind.local/owners/openbao-native-audit"},
+	{name: databaseOperatorFenceRole, namespace: "prt-openbao", authority: "iori-signing",
+		commonName: databaseOperatorFenceRole, ed25519: true},
 }
 
 func databaseV2EndpointPins(now time.Time, read func(string) ([]byte, error)) (map[string]string, error) {
@@ -41,6 +47,14 @@ func databaseV2EndpointPins(now time.Time, read func(string) ([]byte, error)) (m
 			return nil, errors.New("OpenBao database endpoints share a TLS key")
 		}
 		seen[pin] = true
+		if role.name == databaseOperatorFenceRole {
+			public, ok := leaf.PublicKey.(ed25519.PublicKey)
+			if !ok || len(public) != ed25519.PublicKeySize || ([ed25519.PublicKeySize]byte)(public) == ([ed25519.PublicKeySize]byte{}) {
+				return nil, errors.New("invalid independent CNPG operator fence signing key")
+			}
+			pins[databaseOperatorFencePublic] = base64.RawURLEncoding.EncodeToString(public)
+			continue
+		}
 		pins[role.name+".spki.sha256"] = digest(leaf.RawSubjectPublicKeyInfo)
 	}
 	openBaoPEM, err := read("openbao-server.crt")

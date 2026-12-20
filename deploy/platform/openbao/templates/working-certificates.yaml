@@ -11,6 +11,8 @@
 {{- $databaseV2 := eq (.Values.certificateProfile | default "iori-base") "iori-database" -}}
 {{- if $databaseV2 -}}
   {{- $roles = concat $roles (list
+    (dict "name" "iori-cnpg-operator-fence-signing" "secret" "tls-iori-cnpg-operator-fence-signing" "authority" "iori-signing"
+      "port" 8200 "trustSecret" "openbao-serving-ca" "trustKey" "ca.crt" "rotation" "Never" "signing" true)
     (dict "name" "openbao-platform-database-server" "secret" "tls-openbao-platform-database-server" "authority" "backend-servers"
       "port" 8200 "trustSecret" "openbao-serving-ca" "trustKey" "ca.crt" "rotation" "Never"
       "dns" (list "openbao-platform-controller.prt-openbao.svc.cluster.local")
@@ -101,11 +103,20 @@ spec:
   duration: 24h
   renewBefore: 8h
   privateKey:
+    {{- if .signing }}
+    algorithm: Ed25519
+    {{- else }}
     algorithm: ECDSA
     size: 256
+    {{- end }}
     encoding: PKCS8
     rotationPolicy: {{ .rotation }}
+  {{- if .signing }}
+  commonName: {{ .name }}
+  usages: [digital signature]
+  {{- else }}
   usages: [digital signature, {{ ternary "client auth" "server auth" (default false .client) }}]
+  {{- end }}
   {{- with .dns }}
   dnsNames: {{ . | toJson }}
   {{- end }}
