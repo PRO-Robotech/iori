@@ -138,7 +138,7 @@ index 61213a48dc1eadbdee2930886ea19b1e9f947e77..333e72441db7e2c17b9dbcb316c82a31
    "controller" "tls-iori-controller-to-api-client"
    "controller-owner-control" "tls-iori-controller-to-owner-control-client"
 diff --git a/deploy/iori/templates/_kind-application.tpl b/deploy/iori/templates/_kind-application.tpl
-index 5ea9ed3ff85d1a14479a382690351cafdd941f1e..0e2f82f8e2c536af85f29ce2949dbb579d91339f 100644
+index 5ea9ed3ff85d1a14479a382690351cafdd941f1e..981a07bc81c4fc421886b8d1197e8bc829e62e46 100644
 --- a/deploy/iori/templates/_kind-application.tpl
 +++ b/deploy/iori/templates/_kind-application.tpl
 @@ -164,7 +164,7 @@
@@ -150,6 +150,22 @@ index 5ea9ed3ff85d1a14479a382690351cafdd941f1e..0e2f82f8e2c536af85f29ce2949dbb57
    {{- fail "Kind requires the Kaname publication image with the approved digest" -}}
  {{- end -}}
  {{- $_ := set $bindings "kaname.image" $release.kanameImage -}}
+@@ -293,6 +293,15 @@
+ {{- $values := required "missing public Kind values" (.Files.Get "files/kind/helm-values.yaml") | fromYaml -}}
+ {{- $overlay := include "iori.kindInstallResolve" (dict "node" $values "bindings" $bindings "configs" $configs) | mustFromJson -}}
+ {{- $result := mergeOverwrite (deepCopy .Values) $overlay -}}
++{{- $_ := unset $result.admin "notesImage" -}}
++{{- if hasKey .Values.kindApplication "notesDigest" -}}
++  {{- $digest := .Values.kindApplication.notesDigest -}}
++  {{- if not (and (include "iori.kindUnifiedWALInstallation" .) (kindIs "string" $digest)
++                  (regexMatch "^sha256:[0-9a-f]{64}$" $digest)) -}}
++    {{- fail "kindApplication.notesDigest requires the pinned Notes SHA-256 and the installed application publisher" -}}
++  {{- end -}}
++  {{- $_ := set $result.admin "notesImage" (printf "%s/iori/imports/notes@%s" (get $bindings "network.importRegistry") $digest) -}}
++{{- end -}}
+ {{- if include "iori.kindUnifiedWALInstallation" . -}}
+   {{- if and ($result.openBaoBindingLease | default dict).enabled (ne .Values.certificateProfile "iori-database") -}}
+     {{- fail "openBaoBindingLease requires certificateProfile=iori-database in the unified installation" -}}
 diff --git a/deploy/iori/templates/_openbao-agent.tpl b/deploy/iori/templates/_openbao-agent.tpl
 index c0093390ecbb745758bfae747a605937b28d5492..8dcd2e933235017596b18c7f6f13f4cb5f5c2a4a 100644
 --- a/deploy/iori/templates/_openbao-agent.tpl
@@ -242,6 +258,20 @@ index a9d47b55bb97b03b4e35de455416e3ee005efbea..6567b5a0e6f4f17477a23109aca5cf92
      {{- if and (or $ingressPorts $fence) (not $proof) }}
      - to:
          - namespaceSelector:
+diff --git a/deploy/iori/templates/admin.yaml b/deploy/iori/templates/admin.yaml
+index 682caff0e594e584dc4097aa02df3015bea7190f..fbcc50e18e419380a827a09a3ec82304ed5e25ab 100644
+--- a/deploy/iori/templates/admin.yaml
++++ b/deploy/iori/templates/admin.yaml
+@@ -223,6 +223,9 @@ spec:
+           env:
+             {{- if $tunnel }}
+             - {name: IORI_ADMIN_TUNNEL, value: enabled}
++            {{- with $admin.notesImage }}
++            - {name: IORI_ADMIN_NOTES_IMAGE, value: {{ . | quote }}}
++            {{- end }}
+             {{- end }}
+             {{- range $key, $value := $vars }}
+             - {name: IORI_ADMIN_{{ $key }}, value: {{ $value | quote }}}
 diff --git a/deploy/iori/templates/api-materials.yaml b/deploy/iori/templates/api-materials.yaml
 index 78372de8bdf22352b6b097610e55d474e6b8a75f..73eed87c3597f98387a75ed1af9d9f52b0ac38d4 100644
 --- a/deploy/iori/templates/api-materials.yaml
@@ -685,7 +715,7 @@ index 07054c0f714c5fbf0fdc6cc19b710bc43c951378..5a8c07f6c74b9eca4e1c9fb2ba76bd17
  ---
  apiVersion: admissionregistration.k8s.io/v1
 diff --git a/deploy/iori/tests/accept_openbao_kind.py b/deploy/iori/tests/accept_openbao_kind.py
-index 204d1c17ad2650ed1efbbeb03ad99fe01a5dfcfc..e61bae79b130e4ad88ac6ceff91dbd847ddde571 100644
+index 204d1c17ad2650ed1efbbeb03ad99fe01a5dfcfc..30446b1569c82d9dfbb3576c82642c1d59166009 100644
 --- a/deploy/iori/tests/accept_openbao_kind.py
 +++ b/deploy/iori/tests/accept_openbao_kind.py
 @@ -1424,10 +1424,10 @@ def web_probe_metrics(receipt, env, start, end, after):
@@ -701,7 +731,38 @@ index 204d1c17ad2650ed1efbbeb03ad99fe01a5dfcfc..e61bae79b130e4ad88ac6ceff91dbd84
  TENANT_DATABASE_ISSUER = ("prt-cnpg", "bao-iori-cnpg-tenant-server")
 
 
-@@ -2411,10 +2411,10 @@ def verify_trust_manager_identity(pair):
+@@ -1900,12 +1900,17 @@ def release_manifest(package):
+     return console_json_object(raw)
+
+
+-def verify_console_candidate(read, client):
++def verify_console_candidate(read, client, registry):
+     """The local attach client and both running Pod images must belong to the same package."""
+     manifest = release_manifest(client.parent.parent)
+     revision = manifest.get("sourceRevision")
+     components = manifest["components"]
+     local, admin = components["iori"], components["iori-admin"]
++    notes = components.get("iori-notes", {})
++    notes_digest = notes.get("digest")
++    require(notes.get("path") == "oci/iori-notes" and isinstance(notes_digest, str)
++            and re.fullmatch("sha256:[0-9a-f]{64}", notes_digest), "invalid Notes image in the candidate")
++    notes_env = {"name": "IORI_ADMIN_NOTES_IMAGE", "value": f"{registry}/iori/imports/notes@{notes_digest}"}
+     digest = admin.get("digest")
+     require(isinstance(revision, str) and re.fullmatch("[0-9a-f]{40}", revision)
+             and local.get("path") == "bin/iori" and client.name == "iori" and client.parent.name == "bin"
+@@ -1946,7 +1951,10 @@ def verify_console_candidate(read, client):
+                     and (expected is None or image == expected) and actual[0].get("imageID") == image
+                     and actual[0].get("ready") is True, "running admin image differs from the candidate")
+             expected = image
+-    return revision
++            pins = [e for e in containers[0].get("env", []) if e.get("name") == notes_env["name"]]
++            require(pins == ([notes_env] if group == "containers" else []),
++                    "admin Notes source differs from the verified package or import registry")
++    return revision, notes_digest
+
+
+ def verify_carrier_publication(read, package):
+@@ -2411,10 +2419,10 @@ def verify_trust_manager_identity(pair):
 
 
  def verify_installed_certificates(items, managed=None, *, database=False):
@@ -714,6 +775,32 @@ index 204d1c17ad2650ed1efbbeb03ad99fe01a5dfcfc..e61bae79b130e4ad88ac6ceff91dbd84
      total = sum(counts.values())
      unbound = {TENANT_DATABASE_ISSUER} if database else set()
      expected_digest = DATABASE_CERTIFICATE_BINDINGS_SHA256 if database else CERTIFICATE_BINDINGS_SHA256
+@@ -2997,7 +3005,7 @@ class Acceptance:
+         self.phase(f"verify {len(INSTALL_JOBS)} completed installation Jobs and their Helm owners")
+         self.verify_install_jobs()
+         self.phase("check the packaged attach client and the live admin revision and image")
+-        revision = verify_console_candidate(self.read_kube, client)
++        revision, self.notes_digest = verify_console_candidate(self.read_kube, client, registry)
+         print("CHECK verified installed admin source", revision, flush=True)
+         self.phase("match the packaged carrier to the Zot publisher input and sealed receipt")
+         self.carrier = verify_carrier_publication(self.read_kube, client.parent.parent)
+@@ -4738,6 +4746,16 @@ class Acceptance:
+                 "database access changed the workload service account")
+         self.verify_database_delivery(address, revision, image, grant, uid)
+         self.verify_live_usage(console, address, revision)
++        self.import_notes(console, address)
++
++    def import_notes(self, console, address):
++        app = address["applicationId"]
++        account = address["accountId"]
++        imported = self.command(console, "publish the packaged Notes example through the user import API",
++                                "image", "import", "--app", "app/" + app, "--example", "notes", timeout=265)
++        expected = f"zot.prt-zot.svc.cluster.local:5000/iori/apps/{account}--{app}@{self.notes_digest}"
++        require(imported.get("image") == expected, "published Notes image differs from the package or application")
++        return expected
+
+     def promote(self, console, account, app, source, destination, image, revision):
+         digest = self.history_digest(console, source, revision, image)
 diff --git a/deploy/iori/tests/bao_install.py b/deploy/iori/tests/bao_install.py
 index 1581b032afb4c50ffc8e16ba001e3548f5dbff15..76c2944704d83e1806a0f5989888f0d7a667b77a 100644
 --- a/deploy/iori/tests/bao_install.py
@@ -728,7 +815,7 @@ index 1581b032afb4c50ffc8e16ba001e3548f5dbff15..76c2944704d83e1806a0f5989888f0d7
  KUBE_SLICE = "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices/kubernetes"
  API_BACKEND = "172.19.0.2"
 diff --git a/deploy/iori/tests/test_accept_openbao_kind.py b/deploy/iori/tests/test_accept_openbao_kind.py
-index 6ea7219e2f411471c5c01c8866f0a9f0bb469bb6..c38ae9912ffe334557a56fae8fa76c6a342046be 100644
+index 6ea7219e2f411471c5c01c8866f0a9f0bb469bb6..aeb38adca00d97635d5524d7b1a53f353be61a51 100644
 --- a/deploy/iori/tests/test_accept_openbao_kind.py
 +++ b/deploy/iori/tests/test_accept_openbao_kind.py
 @@ -315,9 +315,9 @@ class CertificateInventoryTest(unittest.TestCase):
@@ -765,6 +852,154 @@ index 6ea7219e2f411471c5c01c8866f0a9f0bb469bb6..c38ae9912ffe334557a56fae8fa76c6a
      def test_gateway_roles_are_issued_in_prt_iori(self):
          installed = {(obj["kind"], obj["metadata"]["namespace"], obj["metadata"]["name"]): obj["spec"]
                       for obj in acceptance.verify_installed_certificates(self.items)}
+@@ -740,9 +754,13 @@ class ConsoleCandidateTest(unittest.TestCase):
+         digest = "sha256:" + "b" * 64
+         self.revision = "a" * 40
+         self.image = "docker.io/prorobotech/iori-admin@" + digest
++        self.notes = "sha256:" + "c" * 64
++        self.registry = "192.0.2.17:5443"
++        self.env = {"name": "IORI_ADMIN_NOTES_IMAGE", "value": self.registry + "/iori/imports/notes@" + self.notes}
+         raw = json.dumps({"sourceRevision": self.revision, "components": {
+             "iori": {"path": "bin/iori", "sha256": hashlib.sha256(self.client.read_bytes()).hexdigest()},
+             "iori-admin": {"path": "oci/iori-admin", "digest": digest},
++            "iori-notes": {"path": "oci/iori-notes", "digest": self.notes},
+         }}).encode()
+         (package / "release.json").write_bytes(raw)
+         (package / "SHA256SUMS").write_text(hashlib.sha256(raw).hexdigest() + "  release.json\n")
+@@ -750,7 +768,7 @@ class ConsoleCandidateTest(unittest.TestCase):
+         template = {"metadata": {"labels": {"app.kubernetes.io/version": self.revision}},
+                     "spec": {"serviceAccountName": "iori-admin", "automountServiceAccountToken": False,
+                              "initContainers": [{"name": "prepare-user-workspace", "image": self.image}],
+-                             "containers": [{"name": "iori-admin", "image": self.image}]}}
++                             "containers": [{"name": "iori-admin", "image": self.image, "env": [self.env]}]}}
+         self.sts = {"apiVersion": "apps/v1", "kind": "StatefulSet", "spec": {"template": deepcopy(template)},
+                     "metadata": {"name": "iori-admin", "namespace": "prt-iori", "uid": uid,
+                                  "labels": {"app.kubernetes.io/managed-by": "Helm"},
+@@ -766,7 +784,7 @@ class ConsoleCandidateTest(unittest.TestCase):
+
+     def test_cli_template_init_and_running_image_must_agree(self):
+         read = Mock(side_effect=[self.sts, self.pod])
+-        self.assertEqual(acceptance.verify_console_candidate(read, self.client), self.revision)
++        self.assertEqual(acceptance.verify_console_candidate(read, self.client, self.registry), (self.revision, self.notes))
+         self.assertEqual(read.call_args_list, [call("-n", "prt-iori", "get", "statefulset.apps", "iori-admin"),
+                                                call("-n", "prt-iori", "get", "pod", "iori-admin-0")])
+         for path, value in (
+@@ -775,6 +793,11 @@ class ConsoleCandidateTest(unittest.TestCase):
+             (("metadata", "ownerReferences", 0, "uid"), "30b87d35-e524-4018-8174-56563cc5a17f"),
+             (("spec", "automountServiceAccountToken"), True),
+             (("spec", "initContainers", 0, "image"), self.image + "0"),
++            (("spec", "initContainers", 0, "env"), [self.env]),
++            (("spec", "containers", 0, "env"), []),
++            (("spec", "containers", 0, "env"), [self.env, self.env]),
++            (("spec", "containers", 0, "env", 0, "value"), self.env["value"].replace("192.0.2.17", "192.0.2.18")),
++            (("spec", "template", "spec", "containers", 0, "env", 0, "value"), self.env["value"] + "a"),
+             (("status", "containerStatuses", 0, "imageID"), self.image.replace("admin", "api")),
+             (("status", "initContainerStatuses", 0, "ready"), False),
+             (("status", "conditions", 0, "status"), "False"),
+@@ -786,13 +809,13 @@ class ConsoleCandidateTest(unittest.TestCase):
+                     obj = obj[name]
+                 obj[path[-1]] = value
+                 with self.assertRaises(acceptance.AcceptanceFailure):
+-                    acceptance.verify_console_candidate(Mock(side_effect=[sts, pod]), self.client)
++                    acceptance.verify_console_candidate(Mock(side_effect=[sts, pod]), self.client, self.registry)
+
+     def test_different_attach_client_stops_before_accessing_kubernetes(self):
+         self.client.write_bytes(b"other attach client")
+         read = Mock()
+         with self.assertRaisesRegex(acceptance.AcceptanceFailure, "local iori client"):
+-            acceptance.verify_console_candidate(read, self.client)
++            acceptance.verify_console_candidate(read, self.client, self.registry)
+         read.assert_not_called()
+
+
+@@ -865,6 +888,9 @@ class DatabaseAcceptanceTest(unittest.TestCase):
+         self.runner.service_account_uid = Mock(return_value="expected-uid")
+         self.runner.validate_spec = Mock(return_value={"valid": True})
+         self.runner.write_revision = Mock(return_value={"revision": "2"})
++        self.runner.notes_digest = "sha256:" + "d" * 64
++        self.published = ("zot.prt-zot.svc.cluster.local:5000/iori/apps/" + self.address["accountId"]
++                          + "--" + self.address["applicationId"] + "@" + self.runner.notes_digest)
+         self.runner.verify_database_delivery = Mock()
+         self.runner.verify_live_usage = Mock()
+
+@@ -877,7 +903,8 @@ class DatabaseAcceptanceTest(unittest.TestCase):
+         for key in ("observedAt", "freshUntil"):
+             pending.pop(key)
+         self.runner.command = Mock(side_effect=[self.catalog, pending, self.status,
+-                                                dict(self.grant, operationId="iop" + "7" * 17), self.grant])
++                                                dict(self.grant, operationId="iop" + "7" * 17), self.grant,
++                                                {"image": self.published}])
+         with patch.object(acceptance.time, "sleep"):
+             self.runner.database_trial(self.console, self.address, "image", "1")
+         env = self.address["environmentId"]
+@@ -888,6 +915,8 @@ class DatabaseAcceptanceTest(unittest.TestCase):
+         self.assertEqual(commands[3], ("workload", "grant", "--app", "app/" + self.address["applicationId"],
+                                        "--env", "env/" + env, "--database", "database/" + self.source))
+         self.assertEqual(commands[4], (*commands[3], "--binding", self.grant["bindingId"]))
++        self.assertEqual(commands[5:], [("image", "import", "--app", "app/" + self.address["applicationId"],
++                                        "--example", "notes")])
+         name, spec = self.console.put.call_args.args
+         self.assertEqual(name, "bound.yaml")
+         self.assertEqual(spec["databaseRequests"], order["databaseRequests"])
+@@ -904,6 +933,13 @@ class DatabaseAcceptanceTest(unittest.TestCase):
+                                                                       dict(self.grant, operationId="iop" + "7" * 17), "expected-uid")
+         self.runner.verify_live_usage.assert_called_once_with(self.console, self.address, "2")
+
++    def test_notes_example_checks_digest_account_and_app_after_import(self):
++        for replacement in (self.address["accountId"], self.address["applicationId"], self.runner.notes_digest):
++            with self.subTest(replacement=replacement):
++                self.runner.command = Mock(return_value={"image": self.published.replace(replacement, "other")})
++                with self.assertRaisesRegex(acceptance.AcceptanceFailure, "published Notes image"):
++                    self.runner.import_notes(self.console, self.address)
++
+     def test_database_ingress_pins_logical_version_owner_and_port(self):
+         prefix = "iori.pro-robotech.io/"
+         cluster = "iori-" + "a" * 24 + "-pg"
+@@ -5323,7 +5359,7 @@ class AcceptanceInputTest(unittest.TestCase):
+         releases = [{"namespace": ns, "name": name, "status": "deployed", "revision": 1}
+                     for ns, names in acceptance.RELEASES.items() for name in names]
+         checks = Mock()
+-        checks.admin.return_value = "a" * 40
++        checks.admin.return_value = ("a" * 40, "sha256:" + "b" * 64)
+         checks.output.side_effect = [b"kind-isolated\n", json.dumps(releases).encode(),
+                                      *(json.dumps(job).encode() for job in self.completed_jobs()), b'{"items":[]}',
+                                      *(json.dumps(bundle_documents()[k]).encode() for k in (TRUST_SOURCE_READ, TRUST_GATEWAY_READ))]
+@@ -5347,7 +5383,7 @@ class AcceptanceInputTest(unittest.TestCase):
+             call.output("helm", "--kube-context", "kind-isolated", "list", "-A", "-o", "json"),
+             *(call.output(*kubectl, "-n", ns, "get", "job.batch", name, "-o", "json")
+               for ns, name, *_ in acceptance.INSTALL_JOBS),
+-            call.admin(runner.read_kube, Path("/fixture/bin/iori")),
++            call.admin(runner.read_kube, Path("/fixture/bin/iori"), args[2]),
+             call.carrier(runner.read_kube, Path("/fixture")),
+             call.output(*kubectl, "get", "certificates.cert-manager.io,issuers.cert-manager.io", "-A", "-o", "json"),
+             call.certificates([], database=True),
+@@ -5431,7 +5467,7 @@ class AcceptanceInputTest(unittest.TestCase):
+                     for ns, names in acceptance.RELEASES.items() for name in names]
+         with (redirect_stdout(io.StringIO()),
+               patch.object(acceptance, "output", side_effect=[b"kind-isolated\n", json.dumps(releases).encode()]),
+-              patch.object(acceptance, "verify_console_candidate"),
++              patch.object(acceptance, "verify_console_candidate", return_value=("a" * 40, "sha256:" + "b" * 64)),
+               patch.object(acceptance, "verify_carrier_publication"),
+               patch.object(acceptance, "verify_public_gateway"),
+               patch.object(acceptance, "verify_admission_transport") as admission,
+@@ -5489,7 +5525,7 @@ class AcceptanceInputTest(unittest.TestCase):
+                     for ns, names in acceptance.RELEASES.items() for name in names]
+         with (redirect_stdout(io.StringIO()),
+               patch.object(acceptance, "output", side_effect=[b"kind-isolated\n", json.dumps(releases).encode()]),
+-              patch.object(acceptance, "verify_console_candidate"),
++              patch.object(acceptance, "verify_console_candidate", return_value=("a" * 40, "sha256:" + "b" * 64)),
+               patch.object(acceptance, "verify_carrier_publication"),
+               patch.object(acceptance, "read_bundle_ca", return_value=b"public-ca"),
+               patch.object(acceptance, "verify_public_gateway"), patch.object(acceptance, "verify_admission_transport"),
+@@ -5519,7 +5555,7 @@ class AcceptanceInputTest(unittest.TestCase):
+                     for ns, names in acceptance.RELEASES.items() for name in names]
+         with (redirect_stdout(io.StringIO()),
+               patch.object(acceptance, "output", side_effect=[b"kind-isolated\n", json.dumps(releases).encode()]),
+-              patch.object(acceptance, "verify_console_candidate"),
++              patch.object(acceptance, "verify_console_candidate", return_value=("a" * 40, "sha256:" + "b" * 64)),
+               patch.object(acceptance, "verify_carrier_publication"), patch.object(acceptance, "read_bundle_ca"),
+               patch.object(acceptance, "verify_public_gateway"), patch.object(acceptance, "verify_admission_transport"),
+               patch.object(acceptance, "verify_managed_https_issuer_admission"), patch.object(acceptance, "Browser") as browser,
 diff --git a/deploy/iori/values.yaml b/deploy/iori/values.yaml
 index 99f5cc05316ad25c4194c9a177b0945db24e4873..a0df5b14ca6bf43d8a4c73a5bba3cfedc538793e 100644
 --- a/deploy/iori/values.yaml
@@ -4838,9 +5073,18 @@ index 63ec5323ffc54cb0a7cd8f4ffef2d63cd8c84b03..e29de4fde2b5efbe17171e9d565f55c5
  1. Откройте подписанный архив штатной командой `open-release-archive.py` и закрепите его ревизию и digest образа. Создайте выделенную PostgreSQL-базу UTF-8 и ограниченную `NOLOGIN`-роль `iori_job_ledger_runtime`. Выдайте её отдельному login службы. Администратор БД выдаёт этой роли `EXECUTE` на `pg_catalog.pg_control_system()`. Владелец схемы применяет из проверенного `IORI_BUNDLE` последовательно `contracts/job-ledger.sql`, `contracts/job-outcomes.sql`, `contracts/job-fence-dispatch.sql` и `contracts/job-pod-attempts.sql`. Подключите утверждённый primary и удалённую границу WAL. При обновлении остановите процессы владельца и webhook, примените недостающие контракты в том же порядке и запустите процессы из одной редакции до открытия записи. Сохраняйте строки прежних запусков и UID. [Открытие подписанного архива](platform.md#собрать-и-проверить-пакет-компонентов)
  2. Закрепите `clusterId` и живой UID namespace `accountId`. Настройте одному общему удостоверению автора Job чтение этого namespace по имени и `get,create` для Job в нём. Проверка admission ограничивает `create` точным резервом. Удостоверение независимого наблюдателя имеет только чтение этого namespace и Job. Укажите короткоживущие раздельно ротируемые файлы токенов. Автор статуса соответствует фактическому Job controller kube-apiserver.
 diff --git a/docs/deployment/openbao-kind.md b/docs/deployment/openbao-kind.md
-index e7d72e823d5a313ff0e9078ecfae2924ae775b7d..a21768d330452521ee755e227ecec08eae889070 100644
+index e7d72e823d5a313ff0e9078ecfae2924ae775b7d..6caa13e1e28166cc2cc1f4b5bd7faf124a7d4757 100644
 --- a/docs/deployment/openbao-kind.md
 +++ b/docs/deployment/openbao-kind.md
+@@ -29,7 +29,7 @@ IORI_WAL_IMAGE=docker.io/prorobotech/iori-wal-owner@sha256:c6a84da64e02de53f7874
+
+ В Pod приложения единственный `iori-launch-init` устанавливает обёртку и запрашивает допущенные значения. Реплики приложения используют один федеративный ServiceAccount Kaname. Проверка обеих проекций привязывает запрос к живому Pod. Токены остаются в init, само приложение читает только подготовленный комплект из ограниченного тома в памяти. [Доставка и проверка времени запуска](launcher-admission.md#измерить-время-запуска-pod)
+
+-В `IORI_BOOTSTRAP_REGISTRY` остаётся адрес сборочного TLS-реестра. Для установки из него нужны 29 манифестов. Это Envoy Gateway, Kaname, инструменты издателя, семь образов PostgreSQL и Kyverno и 19 образов узла и сервисов. Тридцатый манифест `iori/imports/alpine` нужен для проверки пользовательского импорта. Kind берёт `iori-launch-init` из каталога OCI проверенного пакета.
++В `IORI_BOOTSTRAP_REGISTRY` остаётся адрес сборочного TLS-реестра. Для установки из него нужны 29 манифестов. Это Envoy Gateway, Kaname, инструменты издателя, семь образов PostgreSQL и Kyverno и 19 образов узла и сервисов. Для приёмки нужны ещё два манифеста, `iori/imports/alpine` и `iori/imports/notes`. Kind берёт `iori-launch-init` из каталога OCI проверенного пакета.
+
+ Для повторной сборки `044eca45` в ветке поставки доступен [архив Kaname](../../.github/inputs/kaname-f564026b-source.tar). [Инструкция сборки](platform.md#1-собрать-и-проверить-контракт-локально) описывает проверку дерева и загрузку модуля из архива. Для установки готового пакета Go и этот архив не требуются.
+
 @@ -46,7 +46,7 @@ IORI_WAL_IMAGE=docker.io/prorobotech/iori-wal-owner@sha256:c6a84da64e02de53f7874
  * [Опись чартов](../../deploy/kind-mvp/prerequisites/artifacts.tsv) фиксирует источники, версии и SHA-256. Зафиксированы cert-manager 1.21.3, trust-manager 0.26.0, CNPG 0.30.0 с оператором 1.31.0, OpenBao 0.30.8 с сервером 2.7.3, Zot 0.1.124 с образом 2.1.24, Envoy Gateway 1.10.1, Victoria Metrics Operator 0.69.0 и Kyverno 3.10.0. У Zot поле appVersion в архиве отличается от запускаемого образа. Образ закреплён в values.
  * [Опись одиннадцати установок](../../deploy/platform/installations.json) закрепляет каждую внешнюю зависимость по SHA-256. Родительские чарты уже содержат values, нужные CRD и исходные архивы поставщиков. Сохранены штатные шаблоны и тесты OpenBao и Zot. Для закрытого стенда предусмотрены [проверки доступа в родительских чартах](../../deploy/platform/helm-service-acceptance.md).
@@ -4850,15 +5094,33 @@ index e7d72e823d5a313ff0e9078ecfae2924ae775b7d..a21768d330452521ee755e227ecec08e
  * При первом запуске Kaname инициализатор создаёт в OpenBao один 256-битный ключ HMAC для почтовых кодов с условием CAS 0. При повторном запуске он проверяет существующую версию. Закрытый Agent Kaname читает эту версию через локальный сокет. При регистрации, смене адреса и восстановлении доступа в очереди PostgreSQL остаются ссылка на событие, версия ключа, срок и данные получателя. Отправитель вычисляет тот же код по ссылке. База тестового почтового ящика и временные файлы размещены в памяти Pod. Миграция `20261217120000` удаляет старые события с кодами и очищает историю ошибок отправки. Миграция `20261217130000` отделяет закрытый материал приложения от публичной записи операции. Миграция `20261217140000` закрепляет подтверждения полномочий за сеансом исполнителя в PostgreSQL. Этот профиль предназначен для чистой базы Kind. Миграция `20261217150000` даёт процессу Kaname право вызвать функцию чтения подтверждённой версии регистрации базы Iori.
  * Для повторной сборки Kaname зафиксируйте локальную копию `kaname-f564026b-source.tar` с SHA-256 `2f3f299c09f3d490ab3a4d0bd97db3e8f18b30a50bce993cc3e20d8de9abe2a9`. После распаковки проверьте `git fsck --strict --full`, исходный commit и дерево `f6baf357ee3dae4374c8ae697e26a124e0d37cb7`. Доступность этого commit в публичных ветках не подтверждена. Для установки достаточно заранее собранного образа.
  * Проверьте запас экземпляров inotify для пользователя узла и доступных дескрипторов до создания Kind. На хосте с несколькими кластерами при занятых 512 из 512 экземпляров kube-proxy завершился с `too many open files`. Для повторной проверки на этом хосте лимит временно увеличили до 1024 при 492 занятых. Требуемый запас зависит от нагрузки хоста. Чарты не изменяют настройки ядра.
-@@ -64,7 +64,7 @@ IORI_WAL_IMAGE=docker.io/prorobotech/iori-wal-owner@sha256:c6a84da64e02de53f7874
+@@ -58,13 +58,16 @@ IORI_WAL_IMAGE=docker.io/prorobotech/iori-wal-owner@sha256:c6a84da64e02de53f7874
+ | `IORI_ENVOY_GATEWAY_IMAGE` | `iori/iori-envoy-gateway@sha256:002f05b7b626289908cdeeac46229dd9070d0247bb5274031af0200da238b632` |
+ | `IORI_ADAPTER_IMAGE` | `iori/iori-adapter@sha256:da44f79cc2c053399f240b96d1739ed6670d37a7facaabe4bab3505076326e67` |
+ | `IORI_ADMIN_IMAGE` | `iori/iori-admin@sha256:45658229e05b903c7780133303a23db961cbe31c66ac4a12ae880321004e1858` |
++| `IORI_NOTES_DIGEST` | `sha256:6fe97b2f361c039b1927b880f459ca78c2a592365a547ba66441ad24107c7299` |
+ | `IORI_CONTROLLER_IMAGE` | `iori/iori-controller@sha256:9a5049f469dc13cc36394c280e8ad35d2119700388ecdc370d36d57d4c6f0f45` |
+ | `IORI_API_IMAGE` | `iori/iori-api@sha256:4c4c40eb65ba29f2032f83e57b89352afa3a4683873f8d117b2770c22158fda4` |
+ | `IORI_PROJECTION_IMAGE` | `iori/iori-vault-projection-owner@sha256:00f007a72f2c5f05259bb1eea5e0c706f0eee72798fe0c0ec699c13ceea157f2` |
  | `IORI_CARRIER_DIGEST` | `sha256:54bd86d9b4ba2cc9e690545a0ebafb76e4a7509e2afeb07ff06aa83b2caeb5bf` |
  | `IORI_WAL_IMAGE` | `iori/iori-wal-owner@sha256:c6a84da64e02de53f787496d46951fad072c004ae82a489b2b6ea89f8b9c6170` |
  | `IORI_PUBLISHER_TOOLING_IMAGE` | `iori/iori-launch-init-publisher-tools@sha256:9175dca89d06299c41885ba7d1c20d6e7038acb91258e98ad6153a341cb38545` |
 -| `KANAME_IMAGE` | `iori/kaname@sha256:8ec8960bdda96f3d5ef8d8bfea7d34ce70a647eb78d1b839f49edfd712fa5686` |
 +| `KANAME_IMAGE` | `iori/kaname@sha256:ffac4bb0c673687c79879e0c9c09723232d1adedcc3250f34f9fda135de04663` |
++
++Перед созданием Kind издатель помещает образ примера из `oci/iori-notes` в `iori/imports/notes` того же сборочного TLS-реестра. Сверьте дайджест манифеста с полем `components.iori-notes.digest` в `release.json`. В переменную `IORI_NOTES_DIGEST` внесите только дайджест из таблицы. Чарт Iori возьмёт адрес из установленного `application-publisher` и передаст готовую ссылку в консоль. После входа пользователь может выполнить `image import --app app/APP_ID --example notes`. Пример проходит ту же проверку прав, публикацию и подписание в Zot, что и собственный образ пользователя. Для подключения PostgreSQL нужны заказ базы, допуск на миграцию, конфигурация и секрет приложения.
 
  Для проверки пользовательского импорта в тестовом реестре подготовлен одноархитектурный образ `iori/imports/alpine@sha256:d56c381f961d307a21b3ca004cf1e3910f106644aefb1f43e654c8a56c4fd395`. К ссылке добавляется тот же адрес реестра. Для запуска системных служб этот тестовый образ не требуется.
 
+@@ -134,7 +137,7 @@ helm install --create-namespace --wait --timeout 10m iori-observability ../../pl
+ helm install --create-namespace --wait --timeout 15m iori-kyverno ../../platform/helm/iori-kyverno-0.2.0.tgz -n prt-kyverno -f ../../platform/kyverno/registry-helper.yaml --set-string adapterImage="$IORI_ADAPTER_IMAGE" --set-string "kyverno.admissionController.extraInitContainers[0].image=$IORI_ADMIN_IMAGE"
+ helm install --create-namespace --wait --timeout 15m kaname ../../platform/helm/iori-kaname-0.2.0.tgz -n prt-kaname --wait-for-jobs --set-string adapterImage="$IORI_ADAPTER_IMAGE" --set-string kaname.image="$KANAME_IMAGE"
+ helm install --create-namespace --wait --timeout 10m application-publisher ../../platform/helm/iori-oci-publish-0.2.0.tgz -n prt-oci-publish --wait-for-jobs --set-string adapterImage="$IORI_ADAPTER_IMAGE" --set-string toolingImage="$IORI_PUBLISHER_TOOLING_IMAGE" --set-string source.registry="$IORI_BOOTSTRAP_REGISTRY" --set-file source.caPEM="$IORI_BOOTSTRAP_REGISTRY_CA"
+-helm install --create-namespace --wait --timeout 15m iori ../../platform/helm/iori-0.2.0.tgz -n prt-iori --wait-for-jobs --set-string adapterImage="$IORI_ADAPTER_IMAGE" --set-string kindApplication.sourceRevision=044eca450142dfdcb33ee467eb39ee658f66bc2e --set-string kindApplication.images.api="$IORI_API_IMAGE" --set-string kindApplication.images.controller="$IORI_CONTROLLER_IMAGE" --set-string kindApplication.images.adapter="$IORI_ADAPTER_IMAGE" --set-string kindApplication.images.admin="$IORI_ADMIN_IMAGE" --set-string kindApplication.images.projection="$IORI_PROJECTION_IMAGE" --set-string kindApplication.carrierDigest="$IORI_CARRIER_DIGEST" --set-string kindApplication.images.wal="$IORI_WAL_IMAGE" --set-string kindApplication.kanameImage="$KANAME_IMAGE" --set-string certificateProfile=iori-database --set openBaoBindingLease.enabled=true --set databaseOrder.nativeRuntime=true --set databaseOrder.managedQualification=true --set databaseOrder.kindWriterFence=true
++helm install --create-namespace --wait --timeout 15m iori ../../platform/helm/iori-0.2.0.tgz -n prt-iori --wait-for-jobs --set-string adapterImage="$IORI_ADAPTER_IMAGE" --set-string kindApplication.sourceRevision=044eca450142dfdcb33ee467eb39ee658f66bc2e --set-string kindApplication.images.api="$IORI_API_IMAGE" --set-string kindApplication.images.controller="$IORI_CONTROLLER_IMAGE" --set-string kindApplication.images.adapter="$IORI_ADAPTER_IMAGE" --set-string kindApplication.images.admin="$IORI_ADMIN_IMAGE" --set-string kindApplication.notesDigest="$IORI_NOTES_DIGEST" --set-string kindApplication.images.projection="$IORI_PROJECTION_IMAGE" --set-string kindApplication.carrierDigest="$IORI_CARRIER_DIGEST" --set-string kindApplication.images.wal="$IORI_WAL_IMAGE" --set-string kindApplication.kanameImage="$KANAME_IMAGE" --set-string certificateProfile=iori-database --set openBaoBindingLease.enabled=true --set databaseOrder.nativeRuntime=true --set databaseOrder.managedQualification=true --set databaseOrder.kindWriterFence=true
+ ```
+
+ Перед завершением установки `trust-manager` Helm ждёт проверочный Pod `trust-manager-startupapicheck`. Штатная проверка `/readyz` обращается к самому Pod контроллера. Для следующего релиза нужен доступ через `trust-manager.prt-trust-manager.svc:443`. Поэтому проверочный Pod сверяет предъявленный TLS-сертификат с публичным `tls.crt` и отправляет напрямую вебхуку пробный `AdmissionReview` с `dryRun: true` для `trust-openbao-root`. Он проверяет разрешение и UID ответа, не создаёт Bundle и не получает токен ServiceAccount, закрытый ключ или права Kubernetes. На повторные попытки при временной сетевой ошибке отведено 60 секунд. Helm удаляет Pod при успехе и оставляет его для диагностики при отказе. Прохождение запроса от API-сервера и синхронизацию Bundle проверяют при установке OpenBao и при приёмке.
 diff --git a/scripts/build-kind-kaname-oci.py b/scripts/build-kind-kaname-oci.py
 index a81c1e45d9c70d829ffa1b83b779d8ca9b422f5a..af0100260a222c525d246a3b7ff8d94e58bf4dd4 100755
 --- a/scripts/build-kind-kaname-oci.py

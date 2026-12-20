@@ -17,10 +17,10 @@ index 7e88a3df5cb2e710e00f48f1a26868bea6c86908..927b7a953f23baa76f46a161f6aaf269
      queryUrl: https://iori-observability-query.prt-observability.svc.cluster.local/select/logsql/query
      tls:
 diff --git a/deploy/iori/files/kind/assignment-controller.yaml b/deploy/iori/files/kind/assignment-controller.yaml
-index 24bd85254f31bbe8b8d6367eeb9751646ed2dd3a..8e1a1154300523b0fa6974d19cd6401b119b33e1 100644
+index 24bd85254f31bbe8b8d6367eeb9751646ed2dd3a..9bab4a05a3c4358b02018f86df8f70709578a493 100644
 --- a/deploy/iori/files/kind/assignment-controller.yaml
 +++ b/deploy/iori/files/kind/assignment-controller.yaml
-@@ -3,6 +3,78 @@ installationId: iori-mvp
+@@ -3,6 +3,79 @@ installationId: iori-mvp
  stateDirectory: /var/lib/iori-controller/journal
  pollInterval: 5s
  timeout: 3s
@@ -44,7 +44,8 @@ index 24bd85254f31bbe8b8d6367eeb9751646ed2dd3a..8e1a1154300523b0fa6974d19cd6401b
 +    maxPermit: 20s
 +    pollInterval: 1s
 +    discoveryTimeout: 5s
-+    reconcileTimeout: 12s
++    # The qualifier waits for four sequential native audit windows.
++    reconcileTimeout: 25s
 +    capturePublicKeyFile: /var/run/iori/database-qualification/capture.ed25519
 +    admission:
 +      owner:

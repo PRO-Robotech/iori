@@ -2155,6 +2155,21 @@ class NamespaceChartTests(unittest.TestCase):
             with self.subTest(override=tuple(override), reason=reason):
                 self.render("iori", values=values | {"kindApplication": application | override}, error=reason)
 
+    def test_notes_import_uses_only_the_verified_publisher_and_the_supplied_digest(self):
+        values = self.iori_inputs()
+        digest = "sha256:" + "5" * 64
+        values["kindApplication"]["notesDigest"] = digest
+        values["admin"] = {"notesImage": "untrusted.example:5000/iori/imports/notes@" + digest}
+        docs = self.render("iori", values=values)
+        pod = docs["StatefulSet", "iori-admin"]["spec"]["template"]["spec"]
+        admin, = pod["containers"]
+        pinned = [env for env in admin["env"] if env["name"] == "IORI_ADMIN_NOTES_IMAGE"]
+        self.assertEqual(pinned, [{"name": "IORI_ADMIN_NOTES_IMAGE", "value": IMPORT_REGISTRY + "/iori/imports/notes@" + digest}])
+        for invalid in ("", "latest", "sha256:" + "f" * 63, "other.test/iori/imports/notes@" + digest):
+            with self.subTest(invalid=invalid):
+                values["kindApplication"]["notesDigest"] = invalid
+                self.render("iori", values=values, error="kindApplication.notesDigest requires")
+
     def test_iori_rejects_untrusted_import_publication(self):
         values = self.iori_inputs()
         published = self.server.documents[IMPORT_CONFIG]

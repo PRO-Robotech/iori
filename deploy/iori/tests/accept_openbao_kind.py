@@ -1900,12 +1900,17 @@ def release_manifest(package):
     return console_json_object(raw)
 
 
-def verify_console_candidate(read, client):
+def verify_console_candidate(read, client, registry):
     """The local attach client and both running Pod images must belong to the same package."""
     manifest = release_manifest(client.parent.parent)
     revision = manifest.get("sourceRevision")
     components = manifest["components"]
     local, admin = components["iori"], components["iori-admin"]
+    notes = components.get("iori-notes", {})
+    notes_digest = notes.get("digest")
+    require(notes.get("path") == "oci/iori-notes" and isinstance(notes_digest, str)
+            and re.fullmatch("sha256:[0-9a-f]{64}", notes_digest), "invalid Notes image in the candidate")
+    notes_env = {"name": "IORI_ADMIN_NOTES_IMAGE", "value": f"{registry}/iori/imports/notes@{notes_digest}"}
     digest = admin.get("digest")
     require(isinstance(revision, str) and re.fullmatch("[0-9a-f]{40}", revision)
             and local.get("path") == "bin/iori" and client.name == "iori" and client.parent.name == "bin"
@@ -1946,7 +1951,10 @@ def verify_console_candidate(read, client):
                     and (expected is None or image == expected) and actual[0].get("imageID") == image
                     and actual[0].get("ready") is True, "running admin image differs from the candidate")
             expected = image
-    return revision
+            pins = [e for e in containers[0].get("env", []) if e.get("name") == notes_env["name"]]
+            require(pins == ([notes_env] if group == "containers" else []),
+                    "admin Notes source differs from the verified package or import registry")
+    return revision, notes_digest
 
 
 def verify_carrier_publication(read, package):
@@ -2997,7 +3005,7 @@ class Acceptance:
         self.phase(f"verify {len(INSTALL_JOBS)} completed installation Jobs and their Helm owners")
         self.verify_install_jobs()
         self.phase("check the packaged attach client and the live admin revision and image")
-        revision = verify_console_candidate(self.read_kube, client)
+        revision, self.notes_digest = verify_console_candidate(self.read_kube, client, registry)
         print("CHECK verified installed admin source", revision, flush=True)
         self.phase("match the packaged carrier to the Zot publisher input and sealed receipt")
         self.carrier = verify_carrier_publication(self.read_kube, client.parent.parent)
@@ -4738,6 +4746,16 @@ class Acceptance:
                 "database access changed the workload service account")
         self.verify_database_delivery(address, revision, image, grant, uid)
         self.verify_live_usage(console, address, revision)
+        self.import_notes(console, address)
+
+    def import_notes(self, console, address):
+        app = address["applicationId"]
+        account = address["accountId"]
+        imported = self.command(console, "publish the packaged Notes example through the user import API",
+                                "image", "import", "--app", "app/" + app, "--example", "notes", timeout=265)
+        expected = f"zot.prt-zot.svc.cluster.local:5000/iori/apps/{account}--{app}@{self.notes_digest}"
+        require(imported.get("image") == expected, "published Notes image differs from the package or application")
+        return expected
 
     def promote(self, console, account, app, source, destination, image, revision):
         digest = self.history_digest(console, source, revision, image)

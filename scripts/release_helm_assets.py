@@ -357,7 +357,7 @@ KIND_INSTALL_PLAN_SHA256 = {
     75: "6153417cb1082686707757ca29e78070ece274ce66e51f449a280badc9d5fa86",
     76: "6153417cb1082686707757ca29e78070ece274ce66e51f449a280badc9d5fa86",
     77: "8bb16779ff496598ee6ad8140c63f2338a505d8dc5d57a5ca2c0000824b60470",
-    78: "2195922b88e76b23c741e7aa888e3b388194a1f1f4e4b64b5293cfb10b5b87cb",
+    78: "2bcd157252e7ad58e4b2787da7ddfe56aff5ea6407e3c79a1e239b7f56dfacf6",
 }
 V60_PLATFORM = "deploy/platform"
 PLATFORM_INSTALLATIONS = f"{V60_PLATFORM}/installations.json"
@@ -492,7 +492,7 @@ V77_PLATFORM_CHARTS = {
     "deploy/platform/helm/iori-kyverno-0.2.0.tgz": "7dfab85c29a88fb3520544d998e8a353e37049f8a4a0192e2a312966995881d8",
     "deploy/platform/helm/iori-kaname-0.2.0.tgz": "2a078ac0ef530c50ee676943aaa7a900d2a27ec50e32b1bd0beb650a9ac77148",
     "deploy/platform/helm/iori-oci-publish-0.2.0.tgz": "2d4f849817b787fd2f4347ad1d5d4e08851ff7288c96bee3c746be9d0e53b051",
-    UNIFIED_IORI_CHART: "fb21e1cba77cedb05b1691b3340e50688a859e3f7dcf24947cd39ce02230e902",
+    UNIFIED_IORI_CHART: "70af05720acfc1875a7be59ba6fbb8c32bed9cc1f6bc161392d15071557f807a",
 }
 V78_PLATFORM_CHARTS = {
     **V77_PLATFORM_CHARTS,
@@ -504,7 +504,7 @@ V78_PLATFORM_CHARTS = {
     "deploy/platform/helm/iori-kyverno-0.2.0.tgz": "98025081311c5692e9a9de0958ba4896d148a099ddc0d72694ddb1e6774a8f5c",
     "deploy/platform/helm/iori-kaname-0.2.0.tgz": "9df88b735a00a3cce607764890075309c11a1632076d3f5c7e20ce868f494021",
     "deploy/platform/helm/iori-oci-publish-0.2.0.tgz": "24eb3b24e8685cba5e14144cbbd28c886dfbbab79ba05cd56778b5c5e3564866",
-    "deploy/platform/helm/iori-0.2.0.tgz": "a25c431f8e1ef27513bb9ca44de474db2a1200dae136c368d987f21af141d759",
+    "deploy/platform/helm/iori-0.2.0.tgz": "93b2bdbc588a5fa666bda20fd968971d3ebec1f075b27d473a125feef314855a",
 }
 PLATFORM_CHARTS_SHA256 = {
     60: V60_PLATFORM_CHARTS,
@@ -823,9 +823,12 @@ def verify_kind_upstream_images(root, instructions, installs):
             raise ValueError(f"unexpected Kind values for {release}")
 
 
-def bind_kind_image_table(instructions, components, *, local_carrier):
-    for variable, image in KIND_IMAGES.items():
-        if local_carrier and image == "iori-launch-init":
+def bind_kind_image_table(instructions, components, *, version):
+    images = KIND_IMAGES if version < 78 else {**KIND_IMAGES, "IORI_NOTES_DIGEST": "iori-notes"}
+    for variable, image in images.items():
+        if image == "iori-notes":
+            prefix = "| `IORI_NOTES_DIGEST` | `"
+        elif version >= 61 and image == "iori-launch-init":
             prefix = "| `IORI_CARRIER_DIGEST` | `"
         else:
             prefix = f"| `{variable}` | `iori/{image}@"
@@ -872,9 +875,14 @@ def kind_install_plan_sha256(instructions, version=59):
     )
     if count != 1:
         raise ValueError("expected one Kind source revision in the Helm install plan")
-    rows = re.findall(r"^\| `(?:IORI_[A-Z_]+_IMAGE|IORI_CARRIER_DIGEST|KANAME_IMAGE)` \| [^\n]+ \|$", inputs, re.MULTILINE)
+    rows = re.findall(r"^\| `(?:IORI_[A-Z_]+_IMAGE|IORI_CARRIER_DIGEST|IORI_NOTES_DIGEST|KANAME_IMAGE)` \| [^\n]+ \|$", inputs, re.MULTILINE)
     neutral_components = {image: {"digest": "sha256:" + "0" * 64} for image in KIND_IMAGES.values()}
-    table = bind_kind_image_table("\n".join(rows) + "\n", neutral_components, local_carrier=version >= 61)
+    if version >= 78:
+        flag = ' --set-string kindApplication.notesDigest="$IORI_NOTES_DIGEST"'
+        if commands[-1].count(flag) != 1 or block[1].count("kindApplication.notesDigest=") != 1:
+            raise ValueError("unexpected Kind Helm install plan digest: expected the Notes example in the Iori installation")
+        neutral_components["iori-notes"] = {"digest": "sha256:" + "0" * 64}
+    table = bind_kind_image_table("\n".join(rows) + "\n", neutral_components, version=version)
     return hashlib.sha256((table + "\n" + normalized).encode("utf-8")).hexdigest()
 
 
@@ -978,7 +986,7 @@ def kind_runbook(document, revision, components, version):
                     or '--set-string ioriAdapterImage="$IORI_ADAPTER_IMAGE"' not in matches[0]
                     or (service == "zot" and '--set-string ioriCarrierImage="$IORI_CARRIER_IMAGE"' not in matches[0])):
                 raise ValueError(f"Kind instructions must install the pinned {service} acceptance chart")
-    body = bind_kind_image_table(body, components, local_carrier=version >= 61)
+    body = bind_kind_image_table(body, components, version=version)
     body, count = re.subn(r"kindApplication\.sourceRevision=[a-f0-9]{40}\b",
                           "kindApplication.sourceRevision=" + revision, body)
     if count != 1:

@@ -308,7 +308,7 @@ V78_PLATFORM_ADDITIONS = (
 def v77_inputs():
     # Recover the sources of the last v77 candidate, including its OpenBao verifier policy.
     previous = archived_inputs(77, {})
-    return checked_inputs(previous, "5723b332d4d8e5b239dd6d14ad800c9d3eb49afb3c89a1884f7e684051697d38")
+    return checked_inputs(previous, "63b9d9858f9db65c4dd1e0a1baa083176d8f6fbd86f4e00a8cbf833b3e8caa07")
 
 
 @cache
@@ -457,6 +457,20 @@ class HelmAssetInventoryTest(unittest.TestCase):
         self.assertNotIn(readme, inventory(60))
         self.assertIn(readme, inventory(61))
 
+    def test_kind_notes_example_is_bound_to_the_release_and_only_the_last_install(self):
+        text = (SCRIPTS.parent / KIND_RUNBOOK).read_text()
+        components = {name: {"digest": "sha256:" + "f" * 64} for name in HELM_INVENTORY["KIND_IMAGES"].values()}
+        components["iori-notes"] = {"digest": "sha256:" + "a" * 64}
+        rendered = HELM_INVENTORY["kind_runbook"](text, REVISION, components, 78)
+        self.assertIn("| `IORI_NOTES_DIGEST` | `" + components["iori-notes"]["digest"] + "` |", rendered)
+        row, = [line for line in text.splitlines() if line.startswith("| `IORI_NOTES_DIGEST`")]
+        flag = ' --set-string kindApplication.notesDigest="$IORI_NOTES_DIGEST"'
+        for altered in (text.replace(row, ""), text.replace(row, row + "\n" + row),
+                        text.replace(row, row.replace("sha256:", "sha512:")),
+                        text.replace(flag, ""), text.replace(flag, flag + flag)):
+            with self.assertRaises(ValueError):
+                HELM_INVENTORY["kind_runbook"](altered, REVISION, components, 78)
+
     def test_kind_install_rejects_missing_or_inconsistent_database_pki(self):
         text = (SCRIPTS.parent / KIND_RUNBOOK).read_text()
         plan = HELM_INVENTORY["kind_install_plan_sha256"]
@@ -479,6 +493,7 @@ class HelmAssetInventoryTest(unittest.TestCase):
         components = {name: {"digest": "sha256:" + "f" * 64} for name in HELM_INVENTORY["KIND_IMAGES"].values()}
         v76 = v76_inputs()[KIND_RUNBOOK]
         v77 = v77_inputs()[KIND_RUNBOOK]
+        components["iori-notes"] = {"digest": "sha256:" + "e" * 64}
         for version in range(61, 79):
             expected = (current if version >= 78 else v77 if version >= 77 else v76 if version >= 75
                         else previous if version >= 73 else archived)

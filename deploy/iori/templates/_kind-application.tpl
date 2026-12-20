@@ -293,6 +293,15 @@
 {{- $values := required "missing public Kind values" (.Files.Get "files/kind/helm-values.yaml") | fromYaml -}}
 {{- $overlay := include "iori.kindInstallResolve" (dict "node" $values "bindings" $bindings "configs" $configs) | mustFromJson -}}
 {{- $result := mergeOverwrite (deepCopy .Values) $overlay -}}
+{{- $_ := unset $result.admin "notesImage" -}}
+{{- if hasKey .Values.kindApplication "notesDigest" -}}
+  {{- $digest := .Values.kindApplication.notesDigest -}}
+  {{- if not (and (include "iori.kindUnifiedWALInstallation" .) (kindIs "string" $digest)
+                  (regexMatch "^sha256:[0-9a-f]{64}$" $digest)) -}}
+    {{- fail "kindApplication.notesDigest requires the pinned Notes SHA-256 and the installed application publisher" -}}
+  {{- end -}}
+  {{- $_ := set $result.admin "notesImage" (printf "%s/iori/imports/notes@%s" (get $bindings "network.importRegistry") $digest) -}}
+{{- end -}}
 {{- if include "iori.kindUnifiedWALInstallation" . -}}
   {{- if and ($result.openBaoBindingLease | default dict).enabled (ne .Values.certificateProfile "iori-database") -}}
     {{- fail "openBaoBindingLease requires certificateProfile=iori-database in the unified installation" -}}

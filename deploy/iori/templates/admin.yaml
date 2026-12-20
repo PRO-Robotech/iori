@@ -223,6 +223,9 @@ spec:
           env:
             {{- if $tunnel }}
             - {name: IORI_ADMIN_TUNNEL, value: enabled}
+            {{- with $admin.notesImage }}
+            - {name: IORI_ADMIN_NOTES_IMAGE, value: {{ . | quote }}}
+            {{- end }}
             {{- end }}
             {{- range $key, $value := $vars }}
             - {name: IORI_ADMIN_{{ $key }}, value: {{ $value | quote }}}

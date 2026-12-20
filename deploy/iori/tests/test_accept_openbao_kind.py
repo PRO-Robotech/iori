@@ -754,9 +754,13 @@ class ConsoleCandidateTest(unittest.TestCase):
         digest = "sha256:" + "b" * 64
         self.revision = "a" * 40
         self.image = "docker.io/prorobotech/iori-admin@" + digest
+        self.notes = "sha256:" + "c" * 64
+        self.registry = "192.0.2.17:5443"
+        self.env = {"name": "IORI_ADMIN_NOTES_IMAGE", "value": self.registry + "/iori/imports/notes@" + self.notes}
         raw = json.dumps({"sourceRevision": self.revision, "components": {
             "iori": {"path": "bin/iori", "sha256": hashlib.sha256(self.client.read_bytes()).hexdigest()},
             "iori-admin": {"path": "oci/iori-admin", "digest": digest},
+            "iori-notes": {"path": "oci/iori-notes", "digest": self.notes},
         }}).encode()
         (package / "release.json").write_bytes(raw)
         (package / "SHA256SUMS").write_text(hashlib.sha256(raw).hexdigest() + "  release.json\n")
@@ -764,7 +768,7 @@ class ConsoleCandidateTest(unittest.TestCase):
         template = {"metadata": {"labels": {"app.kubernetes.io/version": self.revision}},
                     "spec": {"serviceAccountName": "iori-admin", "automountServiceAccountToken": False,
                              "initContainers": [{"name": "prepare-user-workspace", "image": self.image}],
-                             "containers": [{"name": "iori-admin", "image": self.image}]}}
+                             "containers": [{"name": "iori-admin", "image": self.image, "env": [self.env]}]}}
         self.sts = {"apiVersion": "apps/v1", "kind": "StatefulSet", "spec": {"template": deepcopy(template)},
                     "metadata": {"name": "iori-admin", "namespace": "prt-iori", "uid": uid,
                                  "labels": {"app.kubernetes.io/managed-by": "Helm"},
@@ -780,7 +784,7 @@ class ConsoleCandidateTest(unittest.TestCase):
 
     def test_cli_template_init_and_running_image_must_agree(self):
         read = Mock(side_effect=[self.sts, self.pod])
-        self.assertEqual(acceptance.verify_console_candidate(read, self.client), self.revision)
+        self.assertEqual(acceptance.verify_console_candidate(read, self.client, self.registry), (self.revision, self.notes))
         self.assertEqual(read.call_args_list, [call("-n", "prt-iori", "get", "statefulset.apps", "iori-admin"),
                                                call("-n", "prt-iori", "get", "pod", "iori-admin-0")])
         for path, value in (
@@ -789,6 +793,11 @@ class ConsoleCandidateTest(unittest.TestCase):
             (("metadata", "ownerReferences", 0, "uid"), "30b87d35-e524-4018-8174-56563cc5a17f"),
             (("spec", "automountServiceAccountToken"), True),
             (("spec", "initContainers", 0, "image"), self.image + "0"),
+            (("spec", "initContainers", 0, "env"), [self.env]),
+            (("spec", "containers", 0, "env"), []),
+            (("spec", "containers", 0, "env"), [self.env, self.env]),
+            (("spec", "containers", 0, "env", 0, "value"), self.env["value"].replace("192.0.2.17", "192.0.2.18")),
+            (("spec", "template", "spec", "containers", 0, "env", 0, "value"), self.env["value"] + "a"),
             (("status", "containerStatuses", 0, "imageID"), self.image.replace("admin", "api")),
             (("status", "initContainerStatuses", 0, "ready"), False),
             (("status", "conditions", 0, "status"), "False"),
@@ -800,13 +809,13 @@ class ConsoleCandidateTest(unittest.TestCase):
                     obj = obj[name]
                 obj[path[-1]] = value
                 with self.assertRaises(acceptance.AcceptanceFailure):
-                    acceptance.verify_console_candidate(Mock(side_effect=[sts, pod]), self.client)
+                    acceptance.verify_console_candidate(Mock(side_effect=[sts, pod]), self.client, self.registry)
 
     def test_different_attach_client_stops_before_accessing_kubernetes(self):
         self.client.write_bytes(b"other attach client")
         read = Mock()
         with self.assertRaisesRegex(acceptance.AcceptanceFailure, "local iori client"):
-            acceptance.verify_console_candidate(read, self.client)
+            acceptance.verify_console_candidate(read, self.client, self.registry)
         read.assert_not_called()
 
 
@@ -879,6 +888,9 @@ class DatabaseAcceptanceTest(unittest.TestCase):
         self.runner.service_account_uid = Mock(return_value="expected-uid")
         self.runner.validate_spec = Mock(return_value={"valid": True})
         self.runner.write_revision = Mock(return_value={"revision": "2"})
+        self.runner.notes_digest = "sha256:" + "d" * 64
+        self.published = ("zot.prt-zot.svc.cluster.local:5000/iori/apps/" + self.address["accountId"]
+                          + "--" + self.address["applicationId"] + "@" + self.runner.notes_digest)
         self.runner.verify_database_delivery = Mock()
         self.runner.verify_live_usage = Mock()
 
@@ -891,7 +903,8 @@ class DatabaseAcceptanceTest(unittest.TestCase):
         for key in ("observedAt", "freshUntil"):
             pending.pop(key)
         self.runner.command = Mock(side_effect=[self.catalog, pending, self.status,
-                                                dict(self.grant, operationId="iop" + "7" * 17), self.grant])
+                                                dict(self.grant, operationId="iop" + "7" * 17), self.grant,
+                                                {"image": self.published}])
         with patch.object(acceptance.time, "sleep"):
             self.runner.database_trial(self.console, self.address, "image", "1")
         env = self.address["environmentId"]
@@ -902,6 +915,8 @@ class DatabaseAcceptanceTest(unittest.TestCase):
         self.assertEqual(commands[3], ("workload", "grant", "--app", "app/" + self.address["applicationId"],
                                        "--env", "env/" + env, "--database", "database/" + self.source))
         self.assertEqual(commands[4], (*commands[3], "--binding", self.grant["bindingId"]))
+        self.assertEqual(commands[5:], [("image", "import", "--app", "app/" + self.address["applicationId"],
+                                        "--example", "notes")])
         name, spec = self.console.put.call_args.args
         self.assertEqual(name, "bound.yaml")
         self.assertEqual(spec["databaseRequests"], order["databaseRequests"])
@@ -917,6 +932,13 @@ class DatabaseAcceptanceTest(unittest.TestCase):
         self.runner.verify_database_delivery.assert_called_once_with(self.address, "2", "image",
                                                                       dict(self.grant, operationId="iop" + "7" * 17), "expected-uid")
         self.runner.verify_live_usage.assert_called_once_with(self.console, self.address, "2")
+
+    def test_notes_example_checks_digest_account_and_app_after_import(self):
+        for replacement in (self.address["accountId"], self.address["applicationId"], self.runner.notes_digest):
+            with self.subTest(replacement=replacement):
+                self.runner.command = Mock(return_value={"image": self.published.replace(replacement, "other")})
+                with self.assertRaisesRegex(acceptance.AcceptanceFailure, "published Notes image"):
+                    self.runner.import_notes(self.console, self.address)
 
     def test_database_ingress_pins_logical_version_owner_and_port(self):
         prefix = "iori.pro-robotech.io/"
@@ -5337,7 +5359,7 @@ class AcceptanceInputTest(unittest.TestCase):
         releases = [{"namespace": ns, "name": name, "status": "deployed", "revision": 1}
                     for ns, names in acceptance.RELEASES.items() for name in names]
         checks = Mock()
-        checks.admin.return_value = "a" * 40
+        checks.admin.return_value = ("a" * 40, "sha256:" + "b" * 64)
         checks.output.side_effect = [b"kind-isolated\n", json.dumps(releases).encode(),
                                      *(json.dumps(job).encode() for job in self.completed_jobs()), b'{"items":[]}',
                                      *(json.dumps(bundle_documents()[k]).encode() for k in (TRUST_SOURCE_READ, TRUST_GATEWAY_READ))]
@@ -5361,7 +5383,7 @@ class AcceptanceInputTest(unittest.TestCase):
             call.output("helm", "--kube-context", "kind-isolated", "list", "-A", "-o", "json"),
             *(call.output(*kubectl, "-n", ns, "get", "job.batch", name, "-o", "json")
               for ns, name, *_ in acceptance.INSTALL_JOBS),
-            call.admin(runner.read_kube, Path("/fixture/bin/iori")),
+            call.admin(runner.read_kube, Path("/fixture/bin/iori"), args[2]),
             call.carrier(runner.read_kube, Path("/fixture")),
             call.output(*kubectl, "get", "certificates.cert-manager.io,issuers.cert-manager.io", "-A", "-o", "json"),
             call.certificates([], database=True),
@@ -5445,7 +5467,7 @@ class AcceptanceInputTest(unittest.TestCase):
                     for ns, names in acceptance.RELEASES.items() for name in names]
         with (redirect_stdout(io.StringIO()),
               patch.object(acceptance, "output", side_effect=[b"kind-isolated\n", json.dumps(releases).encode()]),
-              patch.object(acceptance, "verify_console_candidate"),
+              patch.object(acceptance, "verify_console_candidate", return_value=("a" * 40, "sha256:" + "b" * 64)),
               patch.object(acceptance, "verify_carrier_publication"),
               patch.object(acceptance, "verify_public_gateway"),
               patch.object(acceptance, "verify_admission_transport") as admission,
@@ -5503,7 +5525,7 @@ class AcceptanceInputTest(unittest.TestCase):
                     for ns, names in acceptance.RELEASES.items() for name in names]
         with (redirect_stdout(io.StringIO()),
               patch.object(acceptance, "output", side_effect=[b"kind-isolated\n", json.dumps(releases).encode()]),
-              patch.object(acceptance, "verify_console_candidate"),
+              patch.object(acceptance, "verify_console_candidate", return_value=("a" * 40, "sha256:" + "b" * 64)),
               patch.object(acceptance, "verify_carrier_publication"),
               patch.object(acceptance, "read_bundle_ca", return_value=b"public-ca"),
               patch.object(acceptance, "verify_public_gateway"), patch.object(acceptance, "verify_admission_transport"),
@@ -5533,7 +5555,7 @@ class AcceptanceInputTest(unittest.TestCase):
                     for ns, names in acceptance.RELEASES.items() for name in names]
         with (redirect_stdout(io.StringIO()),
               patch.object(acceptance, "output", side_effect=[b"kind-isolated\n", json.dumps(releases).encode()]),
-              patch.object(acceptance, "verify_console_candidate"),
+              patch.object(acceptance, "verify_console_candidate", return_value=("a" * 40, "sha256:" + "b" * 64)),
               patch.object(acceptance, "verify_carrier_publication"), patch.object(acceptance, "read_bundle_ca"),
               patch.object(acceptance, "verify_public_gateway"), patch.object(acceptance, "verify_admission_transport"),
               patch.object(acceptance, "verify_managed_https_issuer_admission"), patch.object(acceptance, "Browser") as browser,
