@@ -224,6 +224,7 @@ func (r *CNPGQualificationProfileReader) Read(ctx context.Context) (dbordereffec
 		profile.Writer.Username = "system:serviceaccount:" + writerNamespace + ":" + writer
 		if cfg.ServerCA != nil {
 			profile.AccountCA = cfg.ServerCA.accountEnrollment(cfg.Namespace)
+			profile.RestrictRuntimeHBA = true
 		}
 	} else if cfg.ServerCA != nil {
 		return empty, dborderowner.ErrDenied

@@ -174,23 +174,23 @@ func (r *CNPGOrderPlanRenderer) readBundle(ctx context.Context, file string) (cn
 func (r *CNPGOrderPlanRenderer) verifyBundle(ctx context.Context, draft CNPGOrderPlanDraft, bundle cnpgOrderPlanBundle) (CNPGOrderPlan, error) {
 	var empty CNPGOrderPlan
 	approval := bundle.Approval
-	if approval.Order != draft.Order || approval.ProfileDigest != draft.ProfileDigest {
+	if approval.Order != draft.Order {
 		return empty, dborderowner.ErrDenied
 	}
 	message, err := CNPGOrderPlanApprovalMessage(approval)
 	if err != nil || !ed25519.Verify(r.approvalKey, message, bundle.Signature) {
 		return empty, dborderowner.ErrDenied
 	}
-	if draft.ServerTrust != (CNPGAccountServerTrust{}) {
-		if !draft.ServerTrust.validTLSSecretUID(approval.TLSSecretUID, r.profile.Namespace) {
-			return empty, dborderowner.ErrDenied
-		}
-		draft, err = r.draft(draft.Order, approval.TLSSecretUID)
+	if draft.ServerTrust != (CNPGAccountServerTrust{}) && !draft.ServerTrust.validTLSSecretUID(approval.TLSSecretUID, r.profile.Namespace) {
+		return empty, dborderowner.ErrDenied
+	}
+	// Only the authenticated archive selects the historical draft. All current
+	// profile inputs except the HBA revision must still match that archive.
+	if approval.ProfileDigest != draft.ProfileDigest || approval.TLSSecretUID != "" {
+		draft, err = r.draftForProfile(draft.Order, approval.TLSSecretUID, approval.ProfileDigest)
 		if err != nil {
 			return empty, dborderowner.ErrDenied
 		}
-	} else if approval.TLSSecretUID != "" {
-		return empty, dborderowner.ErrDenied
 	}
 	if approval.DraftDigests != draft.DraftDigests {
 		return empty, dborderowner.ErrDenied
@@ -305,7 +305,18 @@ func approvedCNPGClusterSpec(expected, actual map[string]any) bool {
 	parameters, _ := postgres["parameters"].(map[string]any)
 	probes, _ := actual["probes"].(map[string]any)
 	slots, _ := actual["replicationSlots"].(map[string]any)
-	if !fields(postgres, "parameters") || len(parameters) == 0 || len(probes) == 0 || len(slots) == 0 {
+	allowedPostgres := []string{"parameters"}
+	expectedPostgres, _ := expected["postgresql"].(map[string]any)
+	if hba, restricted := expectedPostgres["pg_hba"]; restricted {
+		allowedPostgres = append(allowedPostgres, "pg_hba")
+		_, alternateHBA := parameters["hba_file"]
+		encryption, explicitEncryption := parameters["password_encryption"]
+		if !reflect.DeepEqual(hba, postgres["pg_hba"]) || alternateHBA ||
+			(explicitEncryption && encryption != "scram-sha-256") {
+			return false
+		}
+	}
+	if !fields(postgres, allowedPostgres...) || len(parameters) == 0 || len(probes) == 0 || len(slots) == 0 {
 		return false
 	}
 	for _, value := range parameters {
@@ -336,7 +347,7 @@ func approvedCNPGClusterSpec(expected, actual map[string]any) bool {
 		}
 	}
 	for key, want := range expected {
-		if key != "monitoring" && !reflect.DeepEqual(want, actual[key]) {
+		if key != "monitoring" && key != "postgresql" && !reflect.DeepEqual(want, actual[key]) {
 			return false
 		}
 	}

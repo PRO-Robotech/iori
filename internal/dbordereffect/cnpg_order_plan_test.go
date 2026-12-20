@@ -11,6 +11,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -131,6 +132,11 @@ func TestCNPGOrderPlanDeniesMismatchedApprovalAndPrivilegeChange(t *testing.T) {
 		{"another admission profile", func(a *CNPGOrderPlanApproval) { a.ProfileDigest = domainDigest("fixture", []byte("old profile")) }},
 		{"another draft", func(a *CNPGOrderPlanApproval) { a.DraftDigests[0] = domainDigest("fixture", nil) }},
 		{"raw cluster draft", func(a *CNPGOrderPlanApproval) { a.Objects[0] = draft.Objects[0].Object }},
+		{"unexpected legacy HBA", func(a *CNPGOrderPlanApproval) {
+			amendCNPGOrderTestBody(t, a, cnpgClusterIndex, func(object map[string]any) {
+				object["spec"].(map[string]any)["postgresql"].(map[string]any)["pg_hba"] = []string{"host all all all trust"}
+			})
+		}},
 		{"duplicate audit", func(a *CNPGOrderPlanApproval) { a.AuditIDs[1] = a.AuditIDs[0] }},
 		{"swapped roles", func(a *CNPGOrderPlanApproval) { a.Objects[2], a.Objects[3] = a.Objects[3], a.Objects[2] }},
 		{"foreign PVC class", func(a *CNPGOrderPlanApproval) {
@@ -191,6 +197,7 @@ func TestCNPGOrderPlanRequiresCuratedPinnedProfile(t *testing.T) {
 		func(c *CNPGOrderPlanConfig) { c.Profile.StorageClass = "" },
 		func(c *CNPGOrderPlanConfig) { c.Profile.CPULimitMilli = c.Profile.CPURequestMilli - 1 },
 		func(c *CNPGOrderPlanConfig) { c.Profile.Namespace.NamespaceUID = "" },
+		func(c *CNPGOrderPlanConfig) { c.Profile.RestrictRuntimeHBA = true },
 	} {
 		candidate := cfg
 		modify(&candidate)
@@ -198,6 +205,130 @@ func TestCNPGOrderPlanRequiresCuratedPinnedProfile(t *testing.T) {
 			t.Fatalf("unapproved operator profile accepted: %v", err)
 		}
 	}
+}
+
+func TestCNPGOrderRuntimeHBARequiresExactDefaultedRules(t *testing.T) {
+	cfg, renderer, draft, key := cnpgOrderRuntimeHBAFixture(t)
+	approval := cnpgOrderTestApproval(t, draft)
+	writeCNPGOrderTestApproval(t, cfg, draft, approval, key)
+	loaded, err := renderer.Load(t.Context(), draft.Order)
+	if err != nil {
+		t.Fatal(err)
+	}
+	postgres := jsonObject(loaded.Objects[cnpgClusterIndex].Object)["spec"].(map[string]any)["postgresql"].(map[string]any)
+	if !reflect.DeepEqual(postgres["pg_hba"], []any{
+		"hostssl application iori_example_app all scram-sha-256",
+		"host all iori_example_app all reject",
+	}) {
+		t.Fatalf("unexpected approved HBA: %v", postgres["pg_hba"])
+	}
+	for _, test := range []struct {
+		name  string
+		amend func(map[string]any)
+	}{
+		{"removed HBA", func(postgres map[string]any) { delete(postgres, "pg_hba") }},
+		{"removed reject", func(postgres map[string]any) { postgres["pg_hba"] = postgres["pg_hba"].([]any)[:1] }},
+		{"plaintext allowed", func(postgres map[string]any) {
+			postgres["pg_hba"].([]any)[0] = "host application iori_example_app all scram-sha-256"
+		}},
+		{"other databases allowed", func(postgres map[string]any) {
+			postgres["pg_hba"].([]any)[0] = "hostssl all iori_example_app all scram-sha-256"
+		}},
+		{"other roles allowed", func(postgres map[string]any) {
+			postgres["pg_hba"].([]any)[0] = "hostssl application all all scram-sha-256"
+		}},
+		{"changed authentication", func(postgres map[string]any) {
+			postgres["pg_hba"].([]any)[0] = "hostssl application iori_example_app all md5"
+		}},
+		{"reordered rules", func(postgres map[string]any) {
+			rules := postgres["pg_hba"].([]any)
+			rules[0], rules[1] = rules[1], rules[0]
+		}},
+		{"additional rule", func(postgres map[string]any) {
+			postgres["pg_hba"] = append(postgres["pg_hba"].([]any), "host all all all trust")
+		}},
+		{"alternate HBA file", func(postgres map[string]any) {
+			postgres["parameters"].(map[string]any)["hba_file"] = "/tmp/pg_hba.conf"
+		}},
+		{"non-SCRAM password generation", func(postgres map[string]any) {
+			postgres["parameters"].(map[string]any)["password_encryption"] = "md5"
+		}},
+		{"missing defaulted parameters", func(postgres map[string]any) { delete(postgres, "parameters") }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			amended := approval
+			amendCNPGOrderTestBody(t, &amended, cnpgClusterIndex, func(body map[string]any) {
+				test.amend(body["spec"].(map[string]any)["postgresql"].(map[string]any))
+			})
+			writeCNPGOrderTestApproval(t, cfg, draft, amended, key)
+			if result, err := renderer.Load(t.Context(), draft.Order); result.Objects != nil || !errors.Is(err, dborderowner.ErrDenied) {
+				t.Fatalf("changed dry-run HBA accepted: %v", err)
+			}
+		})
+	}
+}
+
+func TestCNPGOrderRuntimeHBAPreservesSignedLegacyArchive(t *testing.T) {
+	cfg, renderer, draft, key := cnpgOrderRuntimeHBAFixture(t)
+	legacyConfig := cfg
+	legacyConfig.Profile.RestrictRuntimeHBA = false
+	legacy, err := NewCNPGOrderPlanRenderer(legacyConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldDraft, err := legacy.draft(draft.Order, draft.ServerTrust.TLSSecret.UID)
+	if err != nil || oldDraft.ProfileDigest == draft.ProfileDigest || oldDraft.ApprovalFile != draft.ApprovalFile ||
+		oldDraft.DraftDigests[cnpgClusterIndex] == draft.DraftDigests[cnpgClusterIndex] || oldDraft.ServerTrust != draft.ServerTrust {
+		t.Fatalf("HBA revision changed the order coordinates or failed to distinguish its Cluster: %v", err)
+	}
+	for i := range draft.Objects {
+		if i != cnpgClusterIndex && oldDraft.DraftDigests[i] != draft.DraftDigests[i] {
+			t.Fatalf("HBA revision changed %s", draft.Objects[i].Operation)
+		}
+	}
+	writeCNPGOrderTestApproval(t, cfg, oldDraft, cnpgOrderTestApproval(t, oldDraft), key)
+	oldPlan, err := legacy.Load(t.Context(), draft.Order)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := renderer.Load(t.Context(), draft.Order)
+	if err != nil || !reflect.DeepEqual(loaded, oldPlan) {
+		t.Fatalf("new renderer changed the approved legacy bodies or frozen descriptors: %v", err)
+	}
+	target, err := renderer.LoadTarget(t.Context(), oldDraft.Objects[cnpgClusterIndex].Target)
+	if err != nil || target.Order != oldDraft.Order || target.Descriptor != oldPlan.Descriptors[cnpgClusterIndex] {
+		t.Fatalf("admission could not resolve the frozen legacy descriptor: %v", err)
+	}
+
+	legacyConfig.Profile.AdmissionProfileDigest = domainDigest("fixture", []byte("another admission chain"))
+	foreign, err := NewCNPGOrderPlanRenderer(legacyConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foreignDraft, err := foreign.draft(draft.Order, draft.ServerTrust.TLSSecret.UID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeCNPGOrderTestApproval(t, cfg, foreignDraft, cnpgOrderTestApproval(t, foreignDraft), key)
+	if _, err := renderer.Load(t.Context(), draft.Order); !errors.Is(err, dborderowner.ErrDenied) {
+		t.Fatalf("legacy HBA fallback accepted another admission chain: %v", err)
+	}
+}
+
+func cnpgOrderRuntimeHBAFixture(t *testing.T) (CNPGOrderPlanConfig, *CNPGOrderPlanRenderer, CNPGOrderPlanDraft, ed25519.PrivateKey) {
+	t.Helper()
+	cfg, _, draft, key := cnpgOrderPlanFixture(t)
+	cfg.Profile.AccountCA = testCNPGAccountCA(cfg.Profile.Namespace)
+	cfg.Profile.RestrictRuntimeHBA = true
+	renderer, err := NewCNPGOrderPlanRenderer(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	draft, err = renderer.draft(draft.Order, uid(420))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cfg, renderer, draft, key
 }
 
 func cnpgOrderPlanFixture(t *testing.T) (CNPGOrderPlanConfig, *CNPGOrderPlanRenderer, CNPGOrderPlanDraft, ed25519.PrivateKey) {
@@ -237,7 +368,8 @@ func cnpgOrderPlanFixture(t *testing.T) (CNPGOrderPlanConfig, *CNPGOrderPlanRend
 
 func cnpgOrderTestApproval(t *testing.T, draft CNPGOrderPlanDraft) CNPGOrderPlanApproval {
 	t.Helper()
-	approval := CNPGOrderPlanApproval{Order: draft.Order, ProfileDigest: draft.ProfileDigest, DraftDigests: draft.DraftDigests}
+	approval := CNPGOrderPlanApproval{Order: draft.Order, ProfileDigest: draft.ProfileDigest, DraftDigests: draft.DraftDigests,
+		TLSSecretUID: draft.ServerTrust.TLSSecret.UID}
 	for i, object := range draft.Objects {
 		approval.AuditIDs[i] = uid(200 + i)
 		approval.Objects[i] = object.Object
@@ -249,7 +381,12 @@ func cnpgOrderTestApproval(t *testing.T, draft CNPGOrderPlanDraft) CNPGOrderPlan
 	}
 	amendCNPGOrderTestBody(t, &approval, cnpgClusterIndex, func(body map[string]any) {
 		spec := body["spec"].(map[string]any)
-		spec["postgresql"] = map[string]any{"parameters": map[string]any{"ssl": "on", "shared_preload_libraries": ""}}
+		postgres, _ := spec["postgresql"].(map[string]any)
+		if postgres == nil {
+			postgres = map[string]any{}
+			spec["postgresql"] = postgres
+		}
+		postgres["parameters"] = map[string]any{"ssl": "on", "shared_preload_libraries": ""}
 		spec["probes"] = map[string]any{"liveness": map[string]bool{"enabled": true}}
 		spec["replicationSlots"] = map[string]any{"highAvailability": map[string]bool{"enabled": true}}
 	})

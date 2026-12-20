@@ -61,11 +61,67 @@ func TestManagedCNPGQualificationActivation(t *testing.T) {
 	}
 }
 
+func TestManagedCNPGProfileRestrictsHBAOnlyAfterAccountCAEnrollment(t *testing.T) {
+	reader, endpoint, fixture := newManagedCNPGQualificationFixture(t, "")
+	writer := func(context.Context) (string, error) { return "test-writer", nil }
+	if err := reader.ActivateManagedCNPGQualification(t.Context(), writer, "cnpg-create.iori.pro-robotech.io", endpoint); err != nil {
+		t.Fatal(err)
+	}
+	cfg := reader.config
+	bundle, _ := pem.Decode(fixture.ca)
+	if bundle == nil {
+		t.Fatal("invalid fixture CA")
+	}
+	source := CNPGQualificationServerCA{
+		SecretName: "iori-cnpg-server-ca", SecretUID: nativePlanUID(72),
+		RootDERSHA256: fmt.Sprintf("sha256:%x", sha256.Sum256(bundle.Bytes)),
+		IssuerName:    "bao-iori-cnpg-tenant-server", IssuerUID: nativePlanUID(73),
+		CASecretWriter:  dbordereffect.WriterIdentity{Username: "system:serviceaccount:prt-openbao:openbao-platform-controller", UID: nativePlanUID(74)},
+		TLSSecretWriter: dbordereffect.WriterIdentity{Username: "system:serviceaccount:prt-cert-manager:cert-manager", UID: nativePlanUID(75)},
+	}
+	add := func(ref qualificationResource, fields map[string]any) {
+		object := map[string]any{
+			"apiVersion": ref.version, "kind": ref.kind, "metadata": map[string]any{
+				"name": ref.name, "namespace": ref.namespace, "uid": ref.uid, "resourceVersion": "1", "generation": 1,
+			},
+		}
+		for key, value := range fields {
+			object[key] = value
+		}
+		fixture.objects[ref.path()] = object
+	}
+	fixture.mu.Lock()
+	add(qualificationResource{qualificationAdmission, "ValidatingWebhookConfiguration", "validatingwebhookconfigurations", "", cfg.CNPGValidatingWebhookConfig, nativePlanUID(76)}, nil)
+	add(qualificationResource{qualificationAdmission, "MutatingWebhookConfiguration", "mutatingwebhookconfigurations", "", cfg.CNPGMutatingWebhookConfig, nativePlanUID(77)}, nil)
+	for i, name := range []string{"clusters", "databases", "databaseroles"} {
+		add(qualificationResource{qualificationCRD, "CustomResourceDefinition", "customresourcedefinitions", "", name + ".postgresql.cnpg.io", nativePlanUID(78 + i)}, nil)
+	}
+	add(qualificationResource{"v1", "Secret", "secrets", cfg.Namespace.Namespace, source.SecretName, source.SecretUID},
+		map[string]any{"type": "Opaque", "immutable": true, "data": map[string][]byte{"ca.crt": fixture.ca}})
+	add(qualificationResource{cnpgServerCertificateVersion, "Issuer", "issuers", cfg.Namespace.Namespace, source.IssuerName, source.IssuerUID},
+		map[string]any{"status": map[string]any{"conditions": []map[string]any{{"type": "Ready", "status": "True", "observedGeneration": 1}}}})
+	fixture.mu.Unlock()
+	legacy, err := reader.Read(t.Context())
+	if err != nil || legacy.RestrictRuntimeHBA {
+		t.Fatalf("managed profile without AccountCA enabled the new policy: %v", err)
+	}
+	cfg.ServerCA = &source
+	managed, err := NewCNPGQualificationProfileReader(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	profile, err := managed.Read(t.Context())
+	if err != nil || !profile.RestrictRuntimeHBA || profile.AccountCA != source.accountEnrollment(cfg.Namespace) {
+		t.Fatalf("verified managed AccountCA did not select the new policy: %v", err)
+	}
+}
+
 type managedCNPGQualificationFixture struct {
 	mu                              sync.Mutex
 	t                               *testing.T
 	failure                         string
 	objects                         map[string]map[string]any
+	ca                              []byte
 	guard, writerUID                string
 	binding, actor                  string
 	probes, dryPatches, livePatches int
@@ -149,6 +205,7 @@ func newManagedCNPGQualificationFixture(t *testing.T, failure string) (*CNPGQual
 	api := httptest.NewTLSServer(http.HandlerFunc(f.serve))
 	t.Cleanup(api.Close)
 	ca := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: api.Certificate().Raw})
+	f.ca = ca
 	cfg.RootCAs = x509.NewCertPool()
 	cfg.RootCAs.AddCert(api.Certificate())
 	cfg.Origin, cfg.ServerSPKISHA256 = api.URL, sha256.Sum256(api.Certificate().RawSubjectPublicKeyInfo)

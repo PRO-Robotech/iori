@@ -241,7 +241,7 @@ func (v cnpgQualificationVerifier) currentDraft(ctx context.Context, draft CNPGO
 		return CNPGOrderPlanDraft{}, CNPGQualificationState{}, err
 	}
 	if state.TLSSecretUID != "" {
-		draft, err = v.renderer.draft(draft.Order, state.TLSSecretUID)
+		draft, err = v.renderer.draftForProfile(draft.Order, state.TLSSecretUID, draft.ProfileDigest)
 		if err != nil {
 			return CNPGOrderPlanDraft{}, CNPGQualificationState{}, err
 		}
@@ -259,7 +259,7 @@ func (v cnpgQualificationVerifier) currentState(ctx context.Context, draft CNPGO
 	}
 	admitted := state.Accepted.Admission
 	controller, validController := strings.CutPrefix(admitted.ControllerSubjectID, "service_account:")
-	if state.Frozen || state.Closed || state.Namespace != v.renderer.profile.Namespace || state.ProfileDigest != draft.ProfileDigest ||
+	if state.Frozen || state.Closed || state.Namespace != v.renderer.profile.Namespace || state.ProfileDigest != v.renderer.profileDigest ||
 		admitted.Key != draft.Order.Key || admitted.AttemptID != draft.Order.AttemptID || admitted.DecisionID != draft.Order.DecisionID ||
 		state.Current != admitted || admitted.Class != spec.DatabaseClassPostgresSmall || admitted.AssignmentGeneration <= 0 ||
 		admitted.SpecRevision <= 0 || !validController || !jwsv1.ValidID(controller) || !workloaddelivery.ValidMaterialDigest(admitted.SpecDigest) ||
@@ -277,6 +277,9 @@ func (v cnpgQualificationVerifier) currentState(ctx context.Context, draft CNPGO
 		return CNPGQualificationState{}, dborderowner.ErrDenied
 	}
 	state.Accepted.AcceptedAt = state.Accepted.AcceptedAt.UTC()
+	// A pending local v1 archive was captured under the historical digest.
+	// Compare its evidence using that digest after confirming today's enrollment.
+	state.ProfileDigest = draft.ProfileDigest
 	return state, nil
 }
 

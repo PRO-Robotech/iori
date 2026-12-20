@@ -55,6 +55,8 @@ type CNPGOrderPlanProfile struct {
 	MemoryLimitMiB         uint32
 	// AccountCA is set only by the installation for an account-root scope.
 	AccountCA CNPGAccountCAEnrollment `json:",omitzero"`
+	// RestrictRuntimeHBA is derived from live managed AccountCA enrollment.
+	RestrictRuntimeHBA bool `json:"-"`
 }
 
 // CNPGOrderPlanConfig installs a public-only approval verifier. ApprovedDirectory
@@ -67,10 +69,11 @@ type CNPGOrderPlanConfig struct {
 }
 
 type CNPGOrderPlanRenderer struct {
-	profile       CNPGOrderPlanProfile
-	profileDigest string
-	directory     string
-	approvalKey   ed25519.PublicKey
+	profile             CNPGOrderPlanProfile
+	profileDigest       string
+	legacyProfileDigest string
+	directory           string
+	approvalKey         ed25519.PublicKey
 }
 
 // CNPGOrderPlanDraft is the bounded submission for independent qualification.
@@ -101,8 +104,17 @@ func NewCNPGOrderPlanRenderer(cfg CNPGOrderPlanConfig) (*CNPGOrderPlanRenderer, 
 		len(cfg.ApprovalKey) != ed25519.PublicKeySize || bytes.Equal(cfg.ApprovalKey, make([]byte, ed25519.PublicKeySize)) {
 		return nil, dborderowner.ErrInvalid
 	}
-	return &CNPGOrderPlanRenderer{profile: cfg.Profile, profileDigest: profileDigest,
-		directory: cfg.ApprovedDirectory, approvalKey: bytes.Clone(cfg.ApprovalKey)}, nil
+	renderer := &CNPGOrderPlanRenderer{profile: cfg.Profile, profileDigest: profileDigest,
+		directory: cfg.ApprovedDirectory, approvalKey: bytes.Clone(cfg.ApprovalKey)}
+	if cfg.Profile.RestrictRuntimeHBA {
+		legacy := cfg.Profile
+		legacy.RestrictRuntimeHBA = false
+		renderer.legacyProfileDigest, err = CNPGOrderPlanProfileDigest(legacy)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return renderer, nil
 }
 
 // CNPGOrderPlanProfileDigest fingerprints the complete canonical profile used
@@ -116,19 +128,27 @@ func CNPGOrderPlanProfileDigest(p CNPGOrderPlanProfile) (string, error) {
 	if err != nil {
 		return "", dborderowner.ErrInvalid
 	}
+	if p.RestrictRuntimeHBA {
+		return domainDigest("iori/database/cnpg/postgres-small-profile/v2", encoded), nil
+	}
 	return domainDigest("iori/database/cnpg/postgres-small-profile/v1", encoded), nil
 }
 
 func (p CNPGOrderPlanProfile) validSettings() bool {
-	return p.validPlanShape() && workloaddelivery.ValidMaterialDigest(p.AdmissionProfileDigest) &&
-		(p.AccountCA == (CNPGAccountCAEnrollment{}) || p.AccountCA.valid(p.Namespace))
+	if !p.validPlanShape() || !workloaddelivery.ValidMaterialDigest(p.AdmissionProfileDigest) {
+		return false
+	}
+	if p.AccountCA == (CNPGAccountCAEnrollment{}) {
+		return !p.RestrictRuntimeHBA
+	}
+	return p.AccountCA.valid(p.Namespace)
 }
 
 // ValidCNPGInstallationPlanSettings checks the immutable installation-wide
 // inputs before binding the live admission digest and an accepted order scope.
 func ValidCNPGInstallationPlanSettings(p CNPGOrderPlanProfile) bool {
 	return p.Namespace == (NamespaceTarget{}) && p.Writer == (WriterIdentity{}) &&
-		p.AccountCA == (CNPGAccountCAEnrollment{}) && p.AdmissionProfileDigest == "" && p.validPlanShape()
+		p.AccountCA == (CNPGAccountCAEnrollment{}) && p.AdmissionProfileDigest == "" && !p.RestrictRuntimeHBA && p.validPlanShape()
 }
 
 func (p CNPGOrderPlanProfile) validPlanShape() bool {
@@ -187,14 +207,27 @@ func (r *CNPGOrderPlanRenderer) draft(order dborderowner.EffectOrder, tlsSecretU
 	if r == nil {
 		return CNPGOrderPlanDraft{}, dborderowner.ErrInvalid
 	}
+	return r.draftForProfile(order, tlsSecretUID, r.profileDigest)
+}
+
+func (r *CNPGOrderPlanRenderer) draftForProfile(order dborderowner.EffectOrder, tlsSecretUID, profileDigest string) (CNPGOrderPlanDraft, error) {
+	if profileDigest == "" || (profileDigest != r.profileDigest && profileDigest != r.legacyProfileDigest) {
+		return CNPGOrderPlanDraft{}, dborderowner.ErrDenied
+	}
 	target, err := CNPGMaterialTargetForOrder(r.profile.Namespace, order)
 	if err != nil {
 		return CNPGOrderPlanDraft{}, err
 	}
 	cluster := target.ClusterName
-	draft := CNPGOrderPlanDraft{Order: order, ProfileDigest: r.profileDigest, ApprovalFile: cluster + ".json",
+	draft := CNPGOrderPlanDraft{Order: order, ProfileDigest: profileDigest, ApprovalFile: cluster + ".json",
 		Objects: make([]CNPGCreateObject, cnpgResourceCount), MaterialTarget: target}
 	clusterSpec := r.profile.clusterSpec()
+	if r.profile.RestrictRuntimeHBA && profileDigest == r.profileDigest {
+		clusterSpec["postgresql"] = map[string]any{"pg_hba": []string{
+			"hostssl " + cnpgApplicationDB + " " + cnpgRuntimeUser + " all scram-sha-256",
+			"host all " + cnpgRuntimeUser + " all reject",
+		}}
+	}
 	var trustAnnotation string
 	if r.profile.AccountCA != (CNPGAccountCAEnrollment{}) {
 		trust, err := CNPGAccountServerTrustCoordinates(r.profile, order)

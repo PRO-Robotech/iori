@@ -116,7 +116,7 @@ func TestCNPGOrderInstallerResumesPersistedEvidence(t *testing.T) {
 }
 
 func TestCNPGOrderQualifierPinsAccountServerSecretBeforeDryRun(t *testing.T) {
-	f := newCNPGQualifierFixtureWithTrust(t, true)
+	f := newCNPGQualifierFixtureWithTrust(t, true, true)
 	tlsUID := f.state.TLSSecretUID
 	f.state.TLSSecretUID = ""
 	if _, err := f.qualifier.Qualify(t.Context(), f.draft.Order); !errors.Is(err, dborderowner.ErrDenied) || f.calls != 0 {
@@ -140,6 +140,81 @@ func TestCNPGOrderQualifierPinsAccountServerSecretBeforeDryRun(t *testing.T) {
 		if err != nil || loaded.ServerTrust.TLSSecret.UID != tlsUID {
 			t.Fatalf("installed approval failed to load the exact Secret UID: %v", err)
 		}
+	}
+}
+
+func TestCNPGOrderInstallerResumesLocallyPersistedLegacyHBAEvidence(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("the artifact publisher uses the Linux trusted-directory implementation")
+	}
+	f := newCNPGQualifierFixtureWithTrust(t, true, false)
+	order := f.draft.Order
+	old, err := f.qualifier.Qualify(t.Context(), order)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := CNPGOrderPlanConfig{Profile: f.renderer.profile, ApprovedDirectory: f.renderer.directory, ApprovalKey: f.renderer.approvalKey}
+	cfg.Profile.RestrictRuntimeHBA = true
+	renderer, err := NewCNPGOrderPlanRenderer(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	install, err := NewCNPGOrderPlanInstaller(CNPGOrderPlanInstallerConfig{
+		Renderer: renderer, Actor: f.installer.verifier.actor, CaptureKey: f.installer.verifier.captureKey, ReadState: f.installer.verifier.readState,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.state.ProfileDigest = renderer.profileDigest
+	if err := install.Install(t.Context(), old); !errors.Is(err, dborderowner.ErrDenied) {
+		t.Fatalf("new install accepted a v1 issuer response: %v", err)
+	}
+	calls := 0
+	issue := func(context.Context, dborderowner.EffectOrder) (CNPGQualifiedOrderApproval, error) {
+		calls++
+		return old, nil
+	}
+	if err := install.Ensure(t.Context(), order, issue); !errors.Is(err, dborderowner.ErrDenied) || calls != 1 {
+		t.Fatalf("new order accepted a v1 issuer response: %v", err)
+	}
+	path := filepath.Join(cfg.ApprovedDirectory, f.draft.ApprovalFile+".evidence")
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unaccepted response persisted as a pending approval: %v", err)
+	}
+	saved, err := EncodeCNPGQualifiedOrderApproval(old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, saved, 0600); err != nil {
+		t.Fatal(err)
+	}
+	f.state.ProfileDigest = old.State.ProfileDigest
+	if err := install.Ensure(t.Context(), order, issue); !errors.Is(err, dborderowner.ErrDenied) || calls != 1 {
+		t.Fatalf("saved evidence bypassed the current profile read: %v", err)
+	}
+	f.state.ProfileDigest = renderer.profileDigest
+	f.state.Closed = true
+	if err := install.Ensure(t.Context(), order, issue); !errors.Is(err, dborderowner.ErrDenied) || calls != 1 {
+		t.Fatalf("saved evidence bypassed the close fence: %v", err)
+	}
+	f.state.Closed = false
+	f.state.TLSSecretUID = uid(430)
+	if err := install.Ensure(t.Context(), order, issue); !errors.Is(err, dborderowner.ErrDenied) || calls != 1 {
+		t.Fatalf("saved evidence bypassed TLS Secret rotation: %v", err)
+	}
+	f.state.TLSSecretUID = old.State.TLSSecretUID
+	for range 2 {
+		if err := install.Ensure(t.Context(), order, issue); err != nil || calls != 1 {
+			t.Fatalf("retry failed to publish the originally qualified plan: %v", err)
+		}
+	}
+	plan, err := renderer.Load(t.Context(), order)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec := jsonObject(plan.Objects[cnpgClusterIndex].Object)["spec"].(map[string]any)
+	if _, exists := spec["postgresql"].(map[string]any)["pg_hba"]; exists {
+		t.Fatal("local legacy approval acquired new HBA rules")
 	}
 }
 
@@ -234,14 +309,15 @@ type cnpgQualifierFixture struct {
 
 func newCNPGQualifierFixture(t *testing.T) *cnpgQualifierFixture {
 	t.Helper()
-	return newCNPGQualifierFixtureWithTrust(t, false)
+	return newCNPGQualifierFixtureWithTrust(t, false, false)
 }
 
-func newCNPGQualifierFixtureWithTrust(t *testing.T, accountRoot bool) *cnpgQualifierFixture {
+func newCNPGQualifierFixtureWithTrust(t *testing.T, accountRoot, restrictHBA bool) *cnpgQualifierFixture {
 	t.Helper()
 	cfg, renderer, draft, approvalKey := cnpgOrderPlanFixture(t)
 	if accountRoot {
 		cfg.Profile.AccountCA = testCNPGAccountCA(cfg.Profile.Namespace)
+		cfg.Profile.RestrictRuntimeHBA = restrictHBA
 		var err error
 		renderer, err = NewCNPGOrderPlanRenderer(cfg)
 		if err != nil {

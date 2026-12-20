@@ -68,7 +68,7 @@ func (i *CNPGOrderPlanInstaller) Ensure(ctx context.Context, order dborderowner.
 	if result.Approval.Order != order {
 		return dborderowner.ErrDenied
 	}
-	err = i.Install(ctx, result)
+	err = i.install(ctx, result, exists)
 	if !errors.Is(err, dborderowner.ErrConflict) || exists {
 		return err
 	}
@@ -81,7 +81,7 @@ func (i *CNPGOrderPlanInstaller) Ensure(ctx context.Context, order dborderowner.
 	if readErr != nil || !present || winner.Approval.Order != order {
 		return err
 	}
-	return i.Install(ctx, winner)
+	return i.install(ctx, winner, true)
 }
 
 func (i *CNPGOrderPlanInstaller) confirmInstalled(ctx context.Context, draft CNPGOrderPlanDraft) error {
@@ -117,10 +117,18 @@ func readPendingCNPGQualification(path string) (CNPGQualifiedOrderApproval, bool
 // renderer approval. Neither file can overwrite a distinct prior result. A
 // concurrent order fence still controls the later freeze and native admission.
 func (i *CNPGOrderPlanInstaller) Install(ctx context.Context, result CNPGQualifiedOrderApproval) error {
+	return i.install(ctx, result, false)
+}
+
+func (i *CNPGOrderPlanInstaller) install(ctx context.Context, result CNPGQualifiedOrderApproval, persisted bool) error {
 	if i == nil {
 		return dborderowner.ErrInvalid
 	}
-	draft, err := i.verifier.renderer.Draft(result.Approval.Order)
+	renderer := i.verifier.renderer
+	if !persisted && result.Approval.ProfileDigest != renderer.profileDigest {
+		return dborderowner.ErrDenied
+	}
+	draft, err := renderer.draftForProfile(result.Approval.Order, "", result.Approval.ProfileDigest)
 	if err != nil {
 		return err
 	}
