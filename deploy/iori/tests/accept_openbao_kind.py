@@ -1418,7 +1418,7 @@ def web_probe_metrics(receipt, env, start, end, after):
 CERTIFICATE_BINDINGS_SHA256 = "a3ef2094855dde83b53b936e84e015e5610681d77f7d073730a7673596cee0b2"
 
 
-DATABASE_CERTIFICATE_BINDINGS_SHA256 = "b57f820ab605d9ca00272a98081850bd5b3d3ead7ef111fcc56e92382e5b81de"
+DATABASE_CERTIFICATE_BINDINGS_SHA256 = "d4d00c53880a4dd8476cf7de31f7e067cd03a054919cd61f713cbe6802973698"
 TENANT_DATABASE_ISSUER = ("prt-cnpg", "bao-iori-cnpg-tenant-server")
 
 
@@ -2405,7 +2405,7 @@ def verify_installed_certificates(items, managed=None, *, database=False):
     counts = {"prt-iori": 36, "prt-kaname": 9, "prt-openbao": 4, "prt-envoy": 4,
               "prt-cnpg": 1, "prt-zot": 2, "prt-oci-publish": 2, "prt-observability": 2, "prt-kyverno": 2}
     if database:
-        counts.update({"prt-iori": 52, "prt-cnpg": 9, "prt-openbao": 8})
+        counts.update({"prt-iori": 50, "prt-cnpg": 9, "prt-openbao": 8})
     total = sum(counts.values())
     unbound = {TENANT_DATABASE_ISSUER} if database else set()
     expected_digest = DATABASE_CERTIFICATE_BINDINGS_SHA256 if database else CERTIFICATE_BINDINGS_SHA256

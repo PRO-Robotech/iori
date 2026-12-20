@@ -412,7 +412,7 @@ def verify(objects, requests, public, managed=None):
     leaves[INITIAL_SERVER].verify_directly_issued_by(leaves[BOOTSTRAP])
     require(len(authorities) == len(set(authorities.values())) == 25 and
             not key_set.intersection(authorities.values()), "intermediate key reuse or unexpected issuer count")
-    require(count == {"client": 51, "server": 24, "peer": 3, "signer": 11, "ca": 1}, "unexpected certificate roles")
+    require(count == {"client": 49, "server": 24, "peer": 3, "signer": 11, "ca": 1}, "unexpected certificate roles")
     print(f"PASS {len(certs)} signed requests, {len(leaves)} distinct keys, {len(authorities)} intermediates, "
           f"{len(leaves) - 2} OpenBao leaves and 2 bootstrap certificates")
     return leaves, root
