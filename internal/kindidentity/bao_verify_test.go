@@ -425,7 +425,7 @@ func verifyIoriDatabaseProjection(t *testing.T, public map[string]string, full m
 	}
 	databasePins, fullPins := database[d5CertificatePublicMap], full[d5CertificatePublicMap]
 	want := make(map[string]string)
-	for _, role := range []string{"d5-lease-client", "d5-lease-server", "d5-signer-wal", "iori-controller-database-provider-server",
+	for _, role := range []string{"d5-lease-server", "d5-signer-wal", "iori-controller-database-provider-server",
 		"iori-proxy-to-database-binding-lease-client", "iori-proxy-to-database-data-lease-client", "iori-proxy-to-database-metadata-client", "iori-proxy-server"} {
 		key := role + ".spki.sha256"
 		if fullPins[key] == "" {
@@ -435,6 +435,12 @@ func verifyIoriDatabaseProjection(t *testing.T, public map[string]string, full m
 	}
 	if !maps.Equal(databasePins, want) {
 		t.Fatal("database published an incorrect set of D5 certificate pins")
+	}
+	previousPins := maps.Clone(databasePins)
+	const legacyLeasePin = "d5-lease-client.spki.sha256"
+	previousPins[legacyLeasePin] = fullPins[legacyLeasePin]
+	if !validSPKIHash(previousPins[legacyLeasePin]) || validD5CertificatePins(previousPins, profile) {
+		t.Fatal("only the full profile may publish the legacy declaration pin")
 	}
 	duplicated := slices.Concat(names, names[:1])
 	slices.Sort(duplicated)

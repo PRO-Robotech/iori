@@ -166,11 +166,11 @@ class NamespaceChartTests(unittest.TestCase):
         cls.inventory = {**cls.full_inventory, "prt-iori": {
             **profile, "certificates": {role: profile["certificates"][role] for role in iori_roles},
         }}
-        database_roles = [*iori_roles, "d5-lease-client", "d5-lease-server", "d5-signer-wal",
+        database_roles = [*iori_roles, "d5-lease-server", "d5-signer-wal",
                           "iori-controller-cnpg-audit-reader-client",
                           "iori-controller-database-provider-server", "iori-controller-openbao-audit-client", "iori-postgres-db-order-lease",
                           "iori-postgres-db-order-qualification", "iori-postgres-db-order-qualification-directory",
-                          "iori-postgres-db-order-proxy-qualification", "iori-postgres-db-order-proxy-qualification-directory",
+                          "iori-postgres-db-order-proxy-qualification",
                           "iori-proxy-to-database-binding-lease-client", "iori-proxy-to-database-data-lease-client",
                           "iori-proxy-to-database-metadata-client", "iori-proxy-to-database-target-client",
                           "iori-proxy-to-kaname-registration-client"]
@@ -696,7 +696,7 @@ class NamespaceChartTests(unittest.TestCase):
 
         database_certificates = self.database_inventory["prt-iori"]["certificates"]
         self.assert_issued_certificates(docs, database_certificates)
-        self.assertEqual(len(database_certificates), 52)
+        self.assertEqual(len(database_certificates), 50)
         self.assertEqual(docs[proxy]["spec"]["privateKey"]["rotationPolicy"], "Never")
         verify, = docs["Job", "bao-certificates-verify"]["spec"]["template"]["spec"]["containers"]
         self.assertEqual(verify["args"], ["verify-bao-certificates", "prt-iori", "iori-database",
@@ -838,17 +838,15 @@ class NamespaceChartTests(unittest.TestCase):
 
         _, _, baseline_signer = signer_material(baseline)
         signer_pod, signer_sources, signer_config = signer_material(docs)
-        self.assertNotIn("workloadBindingCaller", baseline_signer)
-        self.assertNotIn("dataCaller", baseline_signer)
-        self.assertEqual(signer_config["caller"], baseline_signer["caller"])
-        self.assertEqual(signer_config["listen"], baseline_signer["listen"])
+        self.assertNotIn("workloadBindingCaller", signer_config)
+        self.assertEqual(signer_config, baseline_signer)
         self.assertEqual([container["name"] for container in signer_pod["initContainers"]], ["openbao-d5-key-agent"])
         self.assertFalse(signer_pod["automountServiceAccountToken"])
         signer_mount = "/var/run/iori/openbao-binding-lease"
         self.assertIn({"name": "material", "mountPath": signer_mount, "readOnly": True},
                       signer_pod["containers"][0]["volumeMounts"])
         projected_pins = []
-        for role, field in (("binding", "workloadBindingCaller"), ("data", "dataCaller")):
+        for role, field in (("binding", "caller"), ("data", "dataCaller")):
             client = f"iori-proxy-to-database-{role}-lease"
             pin = f"{client}-client.spki.sha256"
             projected_pins.append({"key": pin, "path": pin})
@@ -858,14 +856,14 @@ class NamespaceChartTests(unittest.TestCase):
             })
         pins, = [source["configMap"]["items"] for source in signer_sources
                  if source.get("configMap", {}).get("name") == "iori-d5-certificates-public"]
-        projected_pins.append({"key": "d5-lease-client.spki.sha256", "path": "d5-lease-client.spki.sha256"})
         self.assertCountEqual(pins, projected_pins)
         self.assertFalse({source["secret"]["name"] for source in signer_sources if "secret" in source}
                          & {"tls-iori-proxy-to-database-binding-lease-client", "tls-iori-proxy-to-database-data-lease-client"})
         signer_policy = docs["NetworkPolicy", signer]["spec"]
         self.assertEqual(signer_policy["egress"], baseline["NetworkPolicy", signer]["spec"]["egress"])
         guard_labels = docs[service_key]["spec"]["selector"]
-        self.assertEqual(signer_policy["ingress"], baseline["NetworkPolicy", signer]["spec"]["ingress"] + [{
+        self.assertEqual(baseline["NetworkPolicy", signer]["spec"]["ingress"], [])
+        self.assertEqual(signer_policy["ingress"], [{
             "from": [{"podSelector": {"matchLabels": guard_labels}}],
             "ports": [{"protocol": "TCP", "port": 8443}],
         }])
@@ -928,13 +926,14 @@ class NamespaceChartTests(unittest.TestCase):
         full = self.full_inventory["prt-iori"]["certificates"]
         self.assertLess(profile.keys(), database.keys())
         self.assertLess(database.keys(), full.keys())
-        self.assertEqual(len(database) - len(profile), 12)
+        self.assertEqual(len(database) - len(profile), 14)
         self.assertEqual(full.keys() - database.keys(), {
             "controller-owner-control", "controller-plan-owner",
-            "d5-manager-wal", "d5-mount-read", "d5-reference-api-client",
+            "d5-lease-client", "d5-manager-wal", "d5-mount-read", "d5-reference-api-client",
             "d5-reference-kaname", "d5-reference-server", "d5-reference-wal",
             "iori-postgres-db-order-installer", "iori-postgres-db-order-lease-manager",
-            "iori-postgres-db-order-reader", "iori-postgres-vault-projection-proof",
+            "iori-postgres-db-order-proxy-qualification-directory", "iori-postgres-db-order-reader",
+            "iori-postgres-vault-projection-proof",
         })
         self.assert_issued_certificates(docs, profile)
         self.assertIn(("StatefulSet", "iori-gateway"), docs)

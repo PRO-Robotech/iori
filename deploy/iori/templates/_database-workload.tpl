@@ -146,8 +146,9 @@
 {{- $files := dict "cnpg.json" $cnpg
       "qualification.dsn" (include "iori.walCertificateDSN" (dict "role" "iori_db_order_qualification" "host" $host "identity" (printf "%s/qualification" $mount)))
       "qualification-directory.dsn" (include "iori.walCertificateDSN" (dict "role" "iori_db_order_scope_directory" "host" $host "identity" (printf "%s/qualification-directory" $mount))) -}}
+{{- $proxy := get (include "iori.postgresComponentClients" $root | fromJson) "iori-proxy" -}}
 {{- $leaves := dict "qualification" "iori-postgres-db-order-proxy-qualification"
-                    "qualification-directory" "iori-postgres-db-order-proxy-qualification-directory" -}}
+                    "qualification-directory" $proxy.certificate -}}
 {{- $sources := include "iori.baoProxyTLS" (dict "root" $root "leaves" $leaves) | fromJsonArray -}}
 {{- $sources = append $sources (include "iori.postgresCASource" (dict "projected" true "cluster" $root.Values.postgresql.name "path" "postgres-ca.crt") | mustFromJson) -}}
 {{- $sources = append $sources (dict "configMap" (dict "name" "iori-controller-qualification-postgres"

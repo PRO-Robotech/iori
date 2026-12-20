@@ -38,9 +38,8 @@ func TestOpenBaoDataLeaseMutualTLSAndSeparateCallerProfiles(t *testing.T) {
 		leaf := scopedOwnerTestLeaf(t, cert)
 		return referencemeta.DatabaseOwnerPeer{Role: role, URI: leaf.URIs[0].String(), SPKISHA256: sha256.Sum256(leaf.RawSubjectPublicKeyInfo)}
 	}
-	metadataPeer := makePeer(a.client, referencemeta.DatabaseDeclarationRole)
 	workloadPeer := makePeer(workload, referencemeta.DatabaseDeclarationRole)
-	bindingPeers := []referencemeta.DatabaseOwnerPeer{metadataPeer, workloadPeer}
+	bindingPeers := []referencemeta.DatabaseOwnerPeer{workloadPeer}
 	dataPeer := makePeer(broker, referencemeta.DatabaseVerifierRole)
 	config := ControllerListener{Address: "127.0.0.1:8443", CertificateFile: a.serving.CertificateFile,
 		KeyFile: a.serving.KeyFile, ClientCAFile: a.ca}
@@ -130,6 +129,10 @@ func TestOpenBaoDataLeaseMutualTLSAndSeparateCallerProfiles(t *testing.T) {
 	metadataRequest := a.request
 	metadataRequest.Enrollment.Enrollment.Read.Scope.InstallationID = scope.InstallationID
 	metadataPayload := dataLeaseTestJSON(t, metadataRequest)
+	legacyClient := dataLeaseTestTransport(t, a, a.client, server.URL, DatabaseReferenceLeasePath)
+	if _, _, err := legacyClient.PostStatus(t.Context(), metadataPayload); err == nil {
+		t.Fatal("TLS accepted the former declaration caller")
+	}
 	lookupRequest := databaseDataEnrollmentRequest{Challenge: [sha256.Size]byte{3}, Access: access}
 	lookupPayload := dataLeaseTestJSON(t, lookupRequest)
 	leasePayload := dataLeaseTestJSON(t, request)
@@ -140,9 +143,6 @@ func TestOpenBaoDataLeaseMutualTLSAndSeparateCallerProfiles(t *testing.T) {
 		payload []byte
 		status  int
 	}{
-		{"metadata allowed", a.client, DatabaseReferenceLeasePath, metadataPayload, http.StatusOK},
-		{"metadata cannot lookup", a.client, DatabaseDataEnrollmentPath, lookupPayload, http.StatusForbidden},
-		{"metadata cannot sign data", a.client, DatabaseDataLeasePath, leasePayload, http.StatusForbidden},
 		{"workload binding allowed", workload, DatabaseReferenceLeasePath, metadataPayload, http.StatusOK},
 		{"workload binding cannot lookup", workload, DatabaseDataEnrollmentPath, lookupPayload, http.StatusForbidden},
 		{"workload binding cannot sign data", workload, DatabaseDataLeasePath, leasePayload, http.StatusForbidden},
@@ -159,7 +159,7 @@ func TestOpenBaoDataLeaseMutualTLSAndSeparateCallerProfiles(t *testing.T) {
 			}
 		})
 	}
-	if registryCalls.Load() != 2 || lookupCalls.Load() != 1 || signCalls.Load() != 1 || metadataCalls.Load() != 2 {
+	if registryCalls.Load() != 2 || lookupCalls.Load() != 1 || signCalls.Load() != 1 || metadataCalls.Load() != 1 {
 		t.Fatal("a rejected request reached an authority callback")
 	}
 }

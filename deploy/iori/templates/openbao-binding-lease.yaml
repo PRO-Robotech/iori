@@ -25,6 +25,10 @@
   {{- fail "openBaoBindingLease requires an exact installation, database reference release and database order release" -}}
 {{- end -}}
 {{- $unified := include "iori.kindUnifiedWALInstallation" . -}}
+{{- $managed := eq .Values.certificateProfile "iori-database" -}}
+{{- if and $managed (not $unified) -}}
+  {{- fail "the iori-database lease signer requires the unified Kind installation" -}}
+{{- end -}}
 {{- $orderInstaller := dict -}}
 {{- if $unified -}}
   {{- if not (and .Values.kindApplication.enabled .Values.databaseOrder.bootstrap .Values.walOwner.enabled
@@ -51,21 +55,35 @@
     "path" "platform-secrets/data/prt-iori/d5-lease-signing-seed/v1" "ca" $ca) | fromJson -}}
 {{- $config := dict "signingSeedFile" "/var/run/iori/d5-agent/signing.seed" "signingPublicKeyFile" "/var/run/iori/d5-key-receipt/ed25519" -}}
 {{- $mount := "/var/run/iori/openbao-binding-lease" -}}
+{{- $callerURI := "spiffe://iori-kind.local/database-reference/lease" -}}
 {{- $readerPin := "" -}}
 {{- $readerPinFile := "" -}}
 {{- $projected := list -}}
 {{- $extraIngress := list -}}
 {{- if $unified -}}
-  {{- $readerPinFile = printf "%s/d5-lease-client.spki.sha256" $mount -}}
-  {{- $items := list (dict "key" "d5-lease-client.spki.sha256" "path" "d5-lease-client.spki.sha256") -}}
-  {{- if (.Values.proxy.databaseWorkload | default dict).enabled -}}
-    {{- range $field, $id := dict "workloadBindingCaller" "iori-proxy-to-database-binding-lease-client"
-                                 "dataCaller" "iori-proxy-to-database-data-lease-client" -}}
-      {{- $key := printf "%s.spki.sha256" $id -}}
-      {{- $uri := printf "spiffe://iori-kind.local/ns/prt-iori/sa/%s" (trimSuffix "-client" $id) -}}
-      {{- $_ := set $config $field (dict "uri" $uri "spkiSha256File" (printf "%s/%s" $mount $key)) -}}
-      {{- $items = append $items (dict "key" $key "path" $key) -}}
-    {{- end -}}
+  {{- $databaseWorkload := (.Values.proxy.databaseWorkload | default dict).enabled -}}
+  {{- $binding := "iori-proxy-to-database-binding-lease-client" -}}
+  {{- $data := "iori-proxy-to-database-data-lease-client" -}}
+  {{- $caller := "d5-lease-client" -}}
+  {{- $otherCallers := dict -}}
+  {{- if $managed -}}
+    {{- $caller = $binding -}}
+    {{- $callerURI = printf "spiffe://iori-kind.local/ns/prt-iori/sa/%s" (trimSuffix "-client" $caller) -}}
+    {{- $otherCallers = dict "dataCaller" $data -}}
+    {{- $ingress = dict -}}
+  {{- else if $databaseWorkload -}}
+    {{- $otherCallers = dict "workloadBindingCaller" $binding "dataCaller" $data -}}
+  {{- end -}}
+  {{- $callerKey := printf "%s.spki.sha256" $caller -}}
+  {{- $readerPinFile = printf "%s/%s" $mount $callerKey -}}
+  {{- $items := list (dict "key" $callerKey "path" $callerKey) -}}
+  {{- range $field, $id := $otherCallers -}}
+    {{- $key := printf "%s.spki.sha256" $id -}}
+    {{- $uri := printf "spiffe://iori-kind.local/ns/prt-iori/sa/%s" (trimSuffix "-client" $id) -}}
+    {{- $_ := set $config $field (dict "uri" $uri "spkiSha256File" (printf "%s/%s" $mount $key)) -}}
+    {{- $items = append $items (dict "key" $key "path" $key) -}}
+  {{- end -}}
+  {{- if $databaseWorkload -}}
     {{- $proxy := dict "podSelector" (dict "matchLabels" (include "iori.workloadGuardLabels" . | fromJson)) -}}
     {{- $extraIngress = list (dict "from" (list $proxy) "ports" (list (dict "protocol" "TCP" "port" 8443))) -}}
   {{- end -}}
@@ -82,7 +100,7 @@
 {{- include "iori.d5LeaseKeyBootstrap" (dict "root" . "owner" $owner "ca" $ca "pin" $pin) }}
 ---
 {{- include "iori.databaseReferenceAdapter" (dict "root" . "owner" $owner "name" "iori-openbao-binding-lease" "mode" "openbao-binding-lease"
-    "callerUri" "spiffe://iori-kind.local/database-reference/lease" "callerPin" $readerPin "callerPinFile" $readerPinFile
+    "callerUri" $callerURI "callerPin" $readerPin "callerPinFile" $readerPinFile
     "servingLeaf" "d5-lease-server" "clientAuthority" "d5-lease-client" "walLeaf" "d5-signer-wal"
     "mount" $mount "namespace" .Release.Namespace "releaseName" .Release.Name
     "clusterName" .Values.postgresql.name "postgresEnabled" .Values.postgresql.enabled

@@ -199,7 +199,6 @@ var ioriBaseCertificateRoles = [...]string{
 }
 
 var ioriDatabaseAdditionalCertificateRoles = [...]string{
-	"d5-lease-client",
 	"d5-lease-server",
 	"d5-signer-wal",
 	"iori-controller-cnpg-audit-reader-client",
@@ -209,7 +208,6 @@ var ioriDatabaseAdditionalCertificateRoles = [...]string{
 	"iori-postgres-db-order-qualification",
 	"iori-postgres-db-order-qualification-directory",
 	"iori-postgres-db-order-proxy-qualification",
-	"iori-postgres-db-order-proxy-qualification-directory",
 	"iori-proxy-to-database-binding-lease-client",
 	"iori-proxy-to-database-data-lease-client",
 	"iori-proxy-to-database-metadata-client",

@@ -51,9 +51,11 @@ type openBaoDataLeaseCallerConfiguration struct {
 }
 
 const (
-	leasePinMount  = "/var/run/iori/openbao-binding-lease/"
-	leaseReaderURI = "spiffe://iori-kind.local/database-reference/lease"
-	leaseProxyURI  = "spiffe://iori-kind.local/ns/prt-iori/sa/iori-proxy-to-database-"
+	leasePinMount   = "/var/run/iori/openbao-binding-lease/"
+	leaseReaderURI  = "spiffe://iori-kind.local/database-reference/lease"
+	leaseProxyURI   = "spiffe://iori-kind.local/ns/prt-iori/sa/iori-proxy-to-database-"
+	leaseBindingPin = "iori-proxy-to-database-binding-lease-client.spki.sha256"
+	leaseDataPin    = "iori-proxy-to-database-data-lease-client.spki.sha256"
 )
 
 func (c openBaoLeaseCallerConfiguration) peer(role referencemeta.DatabaseOwnerRole, uri, key string) (referencemeta.DatabaseOwnerPeer, error) {
@@ -100,14 +102,24 @@ func OpenOpenBaoBindingLeaseOwner(ctx context.Context, path string) (*http.Serve
 		return nil, nil, err
 	}
 	timeout := cfg.Timeout.Value()
-	caller, err := cfg.Caller.peer(referencemeta.DatabaseDeclarationRole, leaseReaderURI, "d5-lease-client.spki.sha256")
-	if cfg.Version != 1 || !installationIDPattern.MatchString(cfg.InstallationID) || timeout <= 0 || timeout > 3*time.Second || err != nil {
+	if cfg.Version != 1 || !installationIDPattern.MatchString(cfg.InstallationID) || timeout <= 0 || timeout > 3*time.Second {
+		return nil, nil, errors.New("invalid OpenBao binding lease installation or caller")
+	}
+	callerURI, callerPin := leaseReaderURI, "d5-lease-client.spki.sha256"
+	if cfg.Caller.URI == leaseProxyURI+"binding-lease" {
+		if cfg.Caller.SPKISHA256File == "" || cfg.WorkloadBindingCaller != nil || cfg.DataCaller == nil || cfg.DataCaller.SPKISHA256File == "" {
+			return nil, nil, errors.New("the managed OpenBao binding lease requires separate projected binding and data callers")
+		}
+		callerURI, callerPin = cfg.Caller.URI, leaseBindingPin
+	}
+	caller, err := cfg.Caller.peer(referencemeta.DatabaseDeclarationRole, callerURI, callerPin)
+	if err != nil {
 		return nil, nil, errors.New("invalid OpenBao binding lease installation or caller")
 	}
 	peers := []referencemeta.DatabaseOwnerPeer{caller}
 	if cfg.WorkloadBindingCaller != nil {
 		workload, err := cfg.WorkloadBindingCaller.peer(referencemeta.DatabaseDeclarationRole,
-			leaseProxyURI+"binding-lease", "iori-proxy-to-database-binding-lease-client.spki.sha256")
+			leaseProxyURI+"binding-lease", leaseBindingPin)
 		if err != nil || workload.URI == caller.URI || workload.SPKISHA256 == caller.SPKISHA256 {
 			return nil, nil, errors.New("OpenBao binding lease requires a separate enrolled workload caller")
 		}
@@ -120,7 +132,7 @@ func OpenOpenBaoBindingLeaseOwner(ctx context.Context, path string) (*http.Serve
 		dataProfile := openBaoLeaseCallerConfiguration{URI: cfg.DataCaller.URI, SPKISHA256: cfg.DataCaller.SPKISHA256,
 			SPKISHA256File: cfg.DataCaller.SPKISHA256File}
 		dataCaller, err = dataProfile.peer(referencemeta.DatabaseVerifierRole,
-			leaseProxyURI+"data-lease", "iori-proxy-to-database-data-lease-client.spki.sha256")
+			leaseProxyURI+"data-lease", leaseDataPin)
 		if err != nil {
 			return nil, nil, errors.New("OpenBao data lease requires a separate enrolled caller")
 		}

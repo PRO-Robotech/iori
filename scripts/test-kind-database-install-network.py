@@ -195,7 +195,7 @@ class KindDatabaseInstallNetworkTests(cnpg.KindCNPGChartTests):
                     doc["status"] = {"conditions": [{"type": "Ready", "status": "True", "observedGeneration": 1}]}
                     items.append(doc)
         system = verify(items, database=True)
-        self.assertEqual(sum(x["kind"] == "Certificate" for x in system), 90)
+        self.assertEqual(sum(x["kind"] == "Certificate" for x in system), 88)
         issuer, = [x for x in system if x["metadata"]["name"] == "bao-iori-cnpg-tenant-server"]
         for wrong in (base, [item for item in items if item is not issuer], [*items, issuer]):
             with self.assertRaises(profiles.acceptance.AcceptanceFailure):

@@ -323,15 +323,17 @@ spec:
   podSelector:
     matchLabels: {{ $podSelector | toYaml | nindent 6 }}
   policyTypes: [Ingress, Egress]
-  {{- if .job }}
+  {{- if or .job (not (or .ingress .extraIngress $databaseV2)) }}
   ingress: []
   {{- else }}
   ingress:
+    {{- with .ingress }}
     - from:
         - podSelector:
-            matchLabels: {{ .ingress | toYaml | nindent 14 }}
+            matchLabels: {{ . | toYaml | nindent 14 }}
       ports:
         - {protocol: TCP, port: 8443}
+    {{- end }}
     {{- with .extraIngress }}
     {{- toYaml . | nindent 4 }}
     {{- end }}
@@ -533,6 +535,9 @@ spec:
   {{- fail "databaseReference.enabled must be a boolean" -}}
 {{- end -}}
 {{- if $owner.enabled -}}
+{{- if eq .Values.certificateProfile "iori-database" -}}
+  {{- fail "databaseReference requires the legacy full certificate profile" -}}
+{{- end -}}
 {{- $address := $owner.address | default dict -}}
 {{- $id := `^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$` -}}
 {{- $sha := `^[a-f0-9]{64}$` -}}

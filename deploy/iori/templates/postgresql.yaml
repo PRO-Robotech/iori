@@ -143,9 +143,7 @@
   {{- $ident = append $ident "iori_database_qualification_directory iori_database_qualification_directory iori_db_order_scope_directory" }}
   {{- if include "iori.kindNativeDatabaseOrders" $ }}
     {{- $componentHBA = append $componentHBA "hostssl iori +iori_db_order_qualification ${podselector:iori-proxy} cert map=iori_database_qualification_proxy" }}
-    {{- $componentHBA = append $componentHBA "hostssl iori iori_db_order_scope_directory ${podselector:iori-proxy} cert map=iori_database_qualification_proxy_directory" }}
     {{- $ident = append $ident "iori_database_qualification_proxy iori_database_qualification_proxy /^iori_dbo_q_[0-9a-f]{48}$" }}
-    {{- $ident = append $ident "iori_database_qualification_proxy_directory iori_database_qualification_proxy_directory iori_db_order_scope_directory" }}
   {{- end }}
 {{- end }}
 {{- if include "iori.cnpgQualificationCaptureWAL" $ }}

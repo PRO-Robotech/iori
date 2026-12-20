@@ -216,12 +216,30 @@ class KindNativeDatabaseRenderTests(audit.KindCNPGChartTests):
         workload, = [v["projected"]["sources"] for v in proxy_pod["volumes"] if v["name"] == "openbao-database-workload"]
         self.assertIn({"configMap": {"name": "iori-controller-qualification-postgres",
                                     "items": [{"key": "capture.ed25519", "path": "capture.ed25519"}]}}, workload)
-        self.assertTrue({"tls-iori-proxy-qualification-to-postgres-client", "tls-iori-proxy-qualification-directory-to-postgres-client"}
-                        <= {source.get("secret", {}).get("name") for source in workload})
+        self.assertIn({"secret": {"name": "tls-iori-proxy-to-postgres-client", "items": [
+            {"key": "tls.crt", "path": "qualification-directory.crt"},
+            {"key": "tls.key", "path": "qualification-directory.key"},
+        ]}}, workload)
+        self.assertIn({"secret": {"name": "tls-iori-proxy-qualification-to-postgres-client", "items": [
+            {"key": "tls.crt", "path": "qualification.crt"},
+            {"key": "tls.key", "path": "qualification.key"},
+        ]}}, workload)
         self.assertIn("openbao-v2-proof-keys", {volume["name"] for volume in proxy_pod["volumes"]})
         postgres = active["Cluster", "iori-postgres"]["spec"]["postgresql"]
-        self.assertIn("hostssl iori +iori_db_order_qualification ${podselector:iori-proxy} cert map=iori_database_qualification_proxy", postgres["pg_hba"])
-        self.assertIn("iori_database_qualification_proxy_directory iori_database_qualification_proxy_directory iori_db_order_scope_directory", postgres["pg_ident"])
+        directory = "iori_db_order_scope_directory"
+        rules = [rule.split() for rule in postgres["pg_hba"]]
+        self.assertEqual([rule[3:] for rule in rules if directory in rule[2].split(",")], [
+            ["${podselector:iori-proxy}", "cert", "map=iori_proxy"],
+            ["${podselector:iori-controller}", "cert", "map=iori_database_qualification_directory"],
+            ["10.244.0.0/16", "cert", "map=iori_q_capture_directory"],
+        ])
+        self.assertEqual([rule[3:] for rule in rules if rule[2] == "+iori_db_order_qualification"], [
+            ["${podselector:iori-controller}", "cert", "map=iori_database_qualification"],
+            ["${podselector:iori-proxy}", "cert", "map=iori_database_qualification_proxy"],
+            ["10.244.0.0/16", "cert", "map=iori_q_capture"],
+        ])
+        self.assertIn(f"iori_proxy iori_proxy {directory}", postgres["pg_ident"])
+        self.assertIn("iori_database_qualification_directory iori_database_qualification_directory iori_db_order_scope_directory", postgres["pg_ident"])
         self.assertIn("iori_q_capture iori_database_qualification_capture /^iori_dbo_q_[0-9a-f]{48}$", postgres["pg_ident"])
         self.assertIn("iori_q_capture_directory iori_database_qualification_capture_directory iori_db_order_scope_directory", postgres["pg_ident"])
         role = active["Role", "iori-managed-cnpg-qualification-reader"]
