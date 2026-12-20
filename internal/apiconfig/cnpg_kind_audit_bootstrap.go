@@ -11,7 +11,6 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"time"
@@ -221,14 +220,9 @@ func (b cnpgKindAuditBootstrap) open(ctx context.Context) ([]*http.Server, *cnpg
 	if err != nil {
 		return nil, nil, fmt.Errorf("CNPG: read audit coverage identity: %w", err)
 	}
-	body, err := json.Marshal(b.epochRecord(start))
-	if err != nil {
-		return nil, nil, err
-	}
-	if err := records.Seal(ctx, string(body), hex.EncodeToString(start.Source[:]), pins); err != nil {
-		return nil, nil, err
-	}
 	a := &cnpgAuditCutAuthority{epoch: k.epoch, webhookName: dbordereffect.CNPGKindWriterFenceWebhook, kind: window, signingKey: cut}
+	a.publication = newCNPGKindPublication(records, b, window.Start, start, pins,
+		base64.RawURLEncoding.EncodeToString(keys.operator), keys.operatorServer)
 	a.kindReady = func(ctx context.Context) bool { return k.tenantPKIReady(ctx, tenantPKI) }
 	a.password = &cnpgKindPasswordWriter{peer: k, audit: window}
 	a.guard = &cnpgKindGuardService{open: func(ctx context.Context) (*dbordereffect.CNPGGuardWitness, error) {

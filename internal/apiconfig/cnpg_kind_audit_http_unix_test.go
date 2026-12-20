@@ -45,7 +45,7 @@ func TestCNPGKindAuditProjectsOnlySignedCreateToReader(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	authority := cnpgAuditCutAuthority{epoch: epoch, kind: window, webhookName: f.config.CreateWebhookName, signingKey: f.authority.signingKey}
+	authority := cnpgAuditCutAuthority{epoch: epoch, kind: window, publication: confirmedAuditPublicationFixture(), webhookName: f.config.CreateWebhookName, signingKey: f.authority.signingKey}
 	server.Handler = port.protect(4*time.Second, http.HandlerFunc(authority.serveReader))
 	effectTestServe(t, server, listener)
 	profile := assignmentDatabaseOrderAudit{

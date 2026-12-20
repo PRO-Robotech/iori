@@ -61,6 +61,7 @@ type cnpgAuditBarrierRequest struct {
 type cnpgAuditCutAuthority struct {
 	coverage    *dbordereffect.CNPGNativeAuditCoverage
 	kind        *dbordereffect.CNPGKindAuditWindow
+	publication *cnpgKindPublication
 	guard       *cnpgKindGuardService
 	password    *cnpgKindPasswordWriter
 	kindReady   func(context.Context) bool
@@ -153,7 +154,7 @@ func (a *cnpgAuditCutAuthority) serveOps(w http.ResponseWriter, r *http.Request)
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
-	if r.URL.Path == "/readyz" && (!a.intakeReady() || (a.kindReady != nil && !a.kindReady(r.Context()))) {
+	if r.URL.Path == "/readyz" && (!a.publicationReady() || !a.intakeReady() || (a.kindReady != nil && !a.kindReady(r.Context()))) {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}

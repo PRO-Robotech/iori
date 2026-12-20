@@ -54,7 +54,7 @@ func TestCNPGKindReaderDefersOnlyProtectedRoutes(t *testing.T) {
 	pins := map[string]string{kindQualificationReadCallerPin: readerPin, kindQualificationIssuerCallerPin: issuerPin,
 		kindQualificationTargetServerPin: strings.Repeat("42", 32), kindQualificationWALServerPin: strings.Repeat("14", 32)}
 	var snapshot atomic.Pointer[map[string]string]
-	authority := &cnpgAuditCutAuthority{kind: &dbordereffect.CNPGKindAuditWindow{}, guard: &cnpgKindGuardService{}}
+	authority := &cnpgAuditCutAuthority{publication: &cnpgKindPublication{}, kind: &dbordereffect.CNPGKindAuditWindow{}, guard: &cnpgKindGuardService{}}
 	installCNPGKindReader(server, authority, map[string]string{"reader-server.spki.sha256": pin})
 	handler := server.Handler.(*cnpgKindReader)
 	handler.load = func() (map[string]string, error) {
@@ -87,6 +87,9 @@ func TestCNPGKindReaderDefersOnlyProtectedRoutes(t *testing.T) {
 	snapshot.Store(&invalid)
 	request(controller, cnpgKindGuardPath, 0)
 	snapshot.Store(&pins)
+	request(controller, AssignmentDatabaseQualificationCapturePath, http.StatusServiceUnavailable)
+	until := time.Now().Add(time.Minute)
+	authority.publication.validUntil.Store(&until)
 	request(wrong, cnpgKindGuardPath, 0)
 	request(controller, cnpgKindGuardPath, http.StatusServiceUnavailable)
 	request(controller, AssignmentDatabaseQualificationCapturePath, http.StatusForbidden)

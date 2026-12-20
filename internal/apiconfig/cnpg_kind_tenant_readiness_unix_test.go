@@ -72,7 +72,7 @@ func TestCNPGKindReadyWaitsForTenantPKI(t *testing.T) {
 			return &http.Response{StatusCode: code, Header: http.Header{"Content-Type": {"application/json"}},
 				Body: io.NopCloser(bytes.NewReader(body))}, err
 		})}}
-	authority := &cnpgAuditCutAuthority{kind: window, kindReady: func(ctx context.Context) bool { return peer.tenantPKIReady(ctx, pins) }}
+	authority := &cnpgAuditCutAuthority{kind: window, publication: confirmedAuditPublicationFixture(), kindReady: func(ctx context.Context) bool { return peer.tenantPKIReady(ctx, pins) }}
 	probe := func(path string, code int) {
 		t.Helper()
 		rec := httptest.NewRecorder()

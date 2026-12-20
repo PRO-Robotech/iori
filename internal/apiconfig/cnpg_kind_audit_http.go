@@ -97,7 +97,7 @@ func (a *cnpgAuditCutAuthority) kindQualificationAudit(ctx context.Context, q db
 
 func (a *cnpgAuditCutAuthority) armed(ctx context.Context) bool {
 	if a.kind != nil {
-		return a.kind.Check(ctx) == nil
+		return a.publicationReady() && a.kind.Check(ctx) == nil
 	}
 	return a.coverage != nil && a.coverage.Armed()
 }

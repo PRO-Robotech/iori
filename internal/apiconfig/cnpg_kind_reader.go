@@ -101,6 +101,10 @@ func (r *cnpgKindReader) verify(state tls.ConnectionState) error {
 
 func (r *cnpgKindReader) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
+	if !r.audit.publicationReady() {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
 	pins, err := r.enrolled()
 	if err != nil || req.TLS == nil || !ownerhttp.PeerValidAt(*req.TLS, time.Now()) {
 		w.WriteHeader(http.StatusForbidden)

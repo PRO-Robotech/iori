@@ -149,6 +149,9 @@ func RunNativeCNPGCutAuthority(ctx context.Context, path string) error {
 		listeners = append(listeners, listener)
 	}
 	group, lifetime := errgroup.WithContext(ctx)
+	if authority.publication != nil {
+		group.Go(func() error { return authority.publication.run(lifetime) })
+	}
 	for i, server := range servers {
 		server.BaseContext = func(net.Listener) context.Context { return lifetime }
 		group.Go(func() error {
