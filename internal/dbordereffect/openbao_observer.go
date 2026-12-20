@@ -99,6 +99,7 @@ type OpenBaoBindingRead struct {
 	Destroyed           bool
 	CredentialsVerified bool
 	PayloadDigest       string
+	NativeAuditReadID   string
 	CreatedTimeHash     string
 	CAHash              string
 	DSNHash             string
@@ -280,9 +281,11 @@ func bindingIssuanceTime(issuance OpenBaoBindingIssuance, dispatch dborderowner.
 func matchesBindingRead(live OpenBaoBindingRead, audit auditedOpenBaoBinding, intent dborderowner.EffectIntent,
 	started, checkedAt time.Time, skew time.Duration,
 ) bool {
-	createdMatches := live.CreatedTimeHash == audit.created.hash
+	createdMatches := auditHMAC(audit.created.hash) && live.CreatedTimeHash == audit.created.hash
 	if !audit.created.at.IsZero() {
-		createdMatches = live.CreatedAt.Equal(audit.created.at) && auditHMAC(live.CreatedTimeHash)
+		nativeRead := live.CreatedTimeHash == "" && live.NativeAuditReadID != audit.id &&
+			openBaoRequestID.MatchString(live.NativeAuditReadID) && live.NativeAuditReadID != "00000000-0000-0000-0000-000000000000"
+		createdMatches = live.CreatedAt.Equal(audit.created.at) && (auditHMAC(live.CreatedTimeHash) || nativeRead)
 	}
 	return live.Version == "1" && live.CurrentVersion == "1" && live.DeletionTime.IsZero() && !live.Destroyed && live.CredentialsVerified &&
 		live.PayloadDigest == intent.BindingPayloadDigest && createdMatches &&

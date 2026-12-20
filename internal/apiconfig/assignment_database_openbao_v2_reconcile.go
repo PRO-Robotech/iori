@@ -37,7 +37,11 @@ func (s assignmentOpenBaoV2Authority) reconcile(ctx context.Context) error {
 				case <-timer.C:
 				}
 				request, err := worker.Claim(ctx)
-				if err != nil || request == nil {
+				if err != nil {
+					timer.Reset(time.Second)
+					continue
+				}
+				if request == nil {
 					timer.Reset(200 * time.Millisecond)
 					continue
 				}

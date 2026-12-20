@@ -35,7 +35,7 @@ type AssignmentDatabaseOpenBaoV2Current struct {
 	ValuesRole, MetadataRole, AuditHashRole dbordereffect.OpenBaoCurrentRole
 	IssueValues                             dbordereffect.IssueOpenBaoCurrentCredential
 	IssueMetadata                           dbordereffect.IssueOpenBaoCurrentCredential
-	HashAudit                               func(context.Context, dbordereffect.OpenBaoCurrentHashInput) (dbordereffect.OpenBaoCurrentHashes, error)
+	HashAudit                               func(context.Context, dbordereffect.OpenBaoCurrentHashQuery) (dbordereffect.OpenBaoCurrentHashes, error)
 }
 
 // AssignmentDatabaseOpenBaoV2Config contains installation-level coordinates

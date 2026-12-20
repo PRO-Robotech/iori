@@ -111,22 +111,25 @@ func TestIoriDatabaseFoundationAddsOnlyDatabaseRolesAndAuditAuthority(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(database) != len(base)+10 {
-		t.Fatalf("database foundation added %d requests, want ten", len(database)-len(base))
+	if len(database) != len(base)+9 {
+		t.Fatalf("database foundation added %d requests, want nine", len(database)-len(base))
 	}
-	hashPaths := [...]string{"sys/policies/acl/iori-database-audit", "sys/policies/acl/iori-database-current-audit"}
+	if slices.ContainsFunc(database, func(r baoRequest) bool {
+		return strings.Contains(r.Path, "iori-database-current-audit") || strings.Contains(string(r.Data), "iori-database-current-audit")
+	}) {
+		t.Fatal("database foundation still grants the retired current audit hash role")
+	}
+	const hashPath = "sys/policies/acl/iori-database-audit"
 	const hashACL = `{"path":{"sys/audit-hash/mvp":{"capabilities":["update"],"required_parameters":["input"],"allowed_parameters":{"input":[]}}}}`
-	for _, path := range hashPaths {
-		index := slices.IndexFunc(database, func(request baoRequest) bool { return request.Path == path })
-		if index == -1 {
-			t.Fatal("database foundation lacks the exact audit hash ACL")
-		}
-		var policy map[string]string
-		if err := json.Unmarshal(database[index].Data, &policy); err != nil || len(policy) != 1 || policy["policy"] != hashACL {
-			t.Fatal("database foundation installed an unexpected audit hash ACL")
-		}
-		database = slices.Delete(database, index, index+1)
+	index := slices.IndexFunc(database, func(request baoRequest) bool { return request.Path == hashPath })
+	if index == -1 {
+		t.Fatal("database foundation lacks the exact initial audit hash ACL")
 	}
+	var policy map[string]string
+	if err := json.Unmarshal(database[index].Data, &policy); err != nil || len(policy) != 1 || policy["policy"] != hashACL {
+		t.Fatal("database foundation installed an unexpected audit hash ACL")
+	}
+	database = slices.Delete(database, index, index+1)
 	for _, role := range [...]struct {
 		name, account, ns string
 		paths             []string
@@ -192,7 +195,7 @@ func TestIoriDatabaseFoundationAddsOnlyDatabaseRolesAndAuditAuthority(t *testing
 			}
 			remaining = strings.Replace(remaining, line, "", 1)
 		}
-		for _, path := range []string{hashPaths[0], hashPaths[1], "auth/k8s-kind/role/iori-database-audit", "auth/k8s-kind/role/iori-database-current-audit",
+		for _, path := range []string{hashPath, "auth/k8s-kind/role/iori-database-audit",
 			"platform-secrets/metadata/prt-iori/d5-lease-signing-seed/v1", "platform-secrets/metadata/prt-iori/d5-lease-signing-public/v1",
 			"platform-secrets/data/prt-iori/d5-lease-signing-public/v1"} {
 			line := fmt.Sprintf("path %q { capabilities = [\"read\"] }\n", path)
@@ -240,36 +243,29 @@ func checkDatabaseFoundationAuditRoleWriter(t *testing.T, base, database baoRequ
 		return document.Paths
 	}
 	rules := policyPaths(database)
-	for _, role := range []struct{ name, namespace, actor, tokenType string }{
-		{"iori-database-audit", "prt-iori", "iori-controller", "batch"},
-		{"iori-database-current-audit", "prt-openbao", "openbao-platform-controller", "service"},
-	} {
-		path := "auth/k8s-kind/role/" + role.name
-		var grant struct {
-			Capabilities []string            `json:"capabilities"`
-			Required     []string            `json:"required_parameters"`
-			Allowed      map[string][]string `json:"allowed_parameters"`
-		}
-		want := map[string][]string{
-			"bound_service_account_names": {role.actor}, "bound_service_account_namespaces": {role.namespace},
-			"alias_name_source": {"serviceaccount_uid"}, "audience": {"iori://kind/" + role.name},
-			"token_no_default_policy": {"true"}, "token_policies": {role.name},
-			"token_ttl": {"3s"}, "token_max_ttl": {"3s"}, "token_type": {role.tokenType},
-		}
-		if role.tokenType == "service" {
-			want["token_num_uses"], want["token_explicit_max_ttl"] = []string{"3"}, []string{"3s"}
-		}
-		var fields []string
-		for key := range want {
-			fields = append(fields, key)
-		}
-		slices.Sort(fields)
-		if database.Path != base.Path || json.Unmarshal(rules[path], &grant) != nil ||
-			!slices.Equal(grant.Capabilities, []string{"create"}) || !slices.Equal(grant.Required, fields) || !reflect.DeepEqual(grant.Allowed, want) {
-			t.Fatal("the platform writer gained an unexpected audit role grant")
-		}
-		delete(rules, path)
+	const name = "iori-database-audit"
+	path := "auth/k8s-kind/role/" + name
+	var grant struct {
+		Capabilities []string            `json:"capabilities"`
+		Required     []string            `json:"required_parameters"`
+		Allowed      map[string][]string `json:"allowed_parameters"`
 	}
+	want := map[string][]string{
+		"bound_service_account_names": {"iori-controller"}, "bound_service_account_namespaces": {"prt-iori"},
+		"alias_name_source": {"serviceaccount_uid"}, "audience": {"iori://kind/" + name},
+		"token_no_default_policy": {"true"}, "token_policies": {name},
+		"token_ttl": {"3s"}, "token_max_ttl": {"3s"}, "token_type": {"batch"},
+	}
+	var fields []string
+	for key := range want {
+		fields = append(fields, key)
+	}
+	slices.Sort(fields)
+	if database.Path != base.Path || json.Unmarshal(rules[path], &grant) != nil ||
+		!slices.Equal(grant.Capabilities, []string{"create"}) || !slices.Equal(grant.Required, fields) || !reflect.DeepEqual(grant.Allowed, want) {
+		t.Fatal("the platform writer gained an unexpected audit role grant")
+	}
+	delete(rules, path)
 	if !reflect.DeepEqual(rules, policyPaths(base)) {
 		t.Fatal("the platform writer gained additional permissions")
 	}

@@ -150,7 +150,7 @@ openbao:
             - configMap:
                 name: openbao-database-v2-runtime
                 optional: true
-                items: [{key: audit.json, path: audit.json}]
+                items: [{key: audit.json, path: audit.json}, {key: grant.ed25519, path: grant.ed25519}]
             - configMap:
                 name: openbao-native-audit-client
                 optional: true

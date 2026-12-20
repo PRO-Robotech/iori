@@ -22,7 +22,6 @@ type DatabaseV2RuntimeKubernetes struct {
 }
 
 const (
-	DatabaseV2BrokerClientPin      = "iori-controller-to-proxy-client.spki.sha256"
 	DatabaseEnrollmentAPIServerPin = "target-server.spki.sha256"
 )
 
@@ -47,8 +46,6 @@ func (k DatabaseV2RuntimeKubernetes) certManagerUID(ctx context.Context) (string
 func (k DatabaseV2RuntimeKubernetes) IoriPin(ctx context.Context, key string) (string, error) {
 	var name string
 	switch key {
-	case DatabaseV2BrokerClientPin:
-		name = ioriPublicMap
 	case DatabaseEnrollmentAPIServerPin:
 		name = cnpgCaptureClientsMap
 	default:

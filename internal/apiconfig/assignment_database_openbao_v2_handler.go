@@ -109,7 +109,7 @@ func assignmentOpenBaoV2AuthorityHandler(uri string, peer [sha256.Size]byte,
 			return
 		}
 		var grant assignmentOpenBaoV2Grant
-		if decodeStrictJSON(raw, &grant, "OpenBao V2 grant") != nil {
+		if !decodeDatabaseOwnerPacket(raw, &grant) {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}

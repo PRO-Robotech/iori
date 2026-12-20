@@ -5,6 +5,7 @@ package apiconfig
 
 import (
 	"context"
+	"sync"
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
@@ -14,19 +15,46 @@ import (
 // The worker lives and drains with the active scoped writer. Its cadence
 // serves short read and activation permits during longer CNPG reconciliation.
 func (s *activeDatabaseWriterSessions) reconcilePublicationDirectory(ctx context.Context, scope dborderowner.Scope) {
+	var workers sync.WaitGroup
+	if s.publicationReader != nil {
+		workers.Go(func() { s.reconcilePublicationReads(ctx, scope) })
+	}
+	if s.activation != nil {
+		workers.Go(func() {
+			for ctx.Err() == nil {
+				_ = s.reconcilePublicationActivation(ctx, scope)
+				timer := time.NewTimer(250 * time.Millisecond)
+				select {
+				case <-ctx.Done():
+				case <-timer.C:
+				}
+				timer.Stop()
+			}
+		})
+	}
+	workers.Wait()
+}
+
+func (s *activeDatabaseWriterSessions) reconcilePublicationReads(ctx context.Context, scope dborderowner.Scope) {
+	entry, err := s.lookup(ctx, scope)
+	if err != nil {
+		return
+	}
 	for ctx.Err() == nil {
-		if s.publicationReader != nil {
-			_ = s.reconcilePublicationRead(ctx, scope)
+		err := s.reconcilePublicationRead(ctx, scope)
+		delay := 250 * time.Millisecond
+		// A waiting binding operation may need several independent provider
+		// confirmations within its original three-second deadline.
+		if entry.bindingWaits.Load() > 0 && err == nil {
+			delay = 25 * time.Millisecond
 		}
-		if s.activation != nil {
-			_ = s.reconcilePublicationActivation(ctx, scope)
-		}
-		timer := time.NewTimer(250 * time.Millisecond)
+		timer := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
-			timer.Stop()
+		case <-entry.bindingWake:
 		case <-timer.C:
 		}
+		timer.Stop()
 	}
 }
 

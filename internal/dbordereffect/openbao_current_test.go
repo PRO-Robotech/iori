@@ -123,16 +123,16 @@ func currentReaderFixtureForMode(t *testing.T, handler http.HandlerFunc, scoped 
 				MeasuredAt: now, ExpiresAt: now.Add(time.Second)}, nil
 		},
 		IssueValues: issue, IssueMetadata: issue,
-		HashAudit: func(_ context.Context, input OpenBaoCurrentHashInput) (OpenBaoCurrentHashes, error) {
+		HashAudit: func(_ context.Context, input OpenBaoCurrentHashQuery) (OpenBaoCurrentHashes, error) {
 			f.hashCalls++
-			if input.Query.Read != f.query || input.Query.Role != hasher || !jwsv1.ValidJTI(input.Query.ObservationID) ||
-				input.CA != currentTestValues.CA || input.DSN != currentTestValues.DSN || input.CreatedTime != currentTestCreated ||
-				f.materialCalls != 1 || f.serverReads.Load() != 2 {
+			if input.Read != f.query || input.Role != hasher || !jwsv1.ValidJTI(input.ObservationID) ||
+				input.NativeRead.RequestID == "" || input.NativeRead.ReaderUID != valuesRole.UID ||
+				input.NativeRead.DeviceEpoch != f.query.Source.DeviceEpoch || f.materialCalls != 1 || f.serverReads.Load() != 2 {
 				t.Error("audit capability received an unapproved input")
 				return OpenBaoCurrentHashes{}, dborderowner.ErrDenied
 			}
 			now := time.Now()
-			return OpenBaoCurrentHashes{Query: input.Query, CAHash: testAuditHash("a"), DSNHash: testAuditHash("b"),
+			return OpenBaoCurrentHashes{Query: input, CAHash: testAuditHash("a"), DSNHash: testAuditHash("b"),
 				CreatedTimeHash: testAuditHash("c"), MeasuredAt: now, ExpiresAt: now.Add(time.Second)}, nil
 		},
 	}
@@ -336,7 +336,7 @@ func TestOpenBaoCurrentBindingFailsClosedOnAuthorityAndGenerationChanges(t *test
 				}
 			case "wrong hash scope", "stale hashes":
 				old := f.cfg.HashAudit
-				f.cfg.HashAudit = func(ctx context.Context, input OpenBaoCurrentHashInput) (OpenBaoCurrentHashes, error) {
+				f.cfg.HashAudit = func(ctx context.Context, input OpenBaoCurrentHashQuery) (OpenBaoCurrentHashes, error) {
 					got, err := old(ctx, input)
 					if tc.name == "wrong hash scope" {
 						got.Query.Read.Source.DeviceEpoch = brokerTestUID(99)

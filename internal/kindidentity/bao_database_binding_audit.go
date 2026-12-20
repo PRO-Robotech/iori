@@ -54,17 +54,6 @@ func reconcileDatabaseBindingAuditHashRole(ctx context.Context, auditor platform
 		checkDatabaseBindingAuditHashRole)
 }
 
-func reconcileDatabaseCurrentAuditRole(ctx context.Context, auditor platformKubernetesSession, writer foundationRoleCreator) error {
-	profile, _ := databaseCurrentBindingProfileFor(DatabaseCurrentBindingAudit)
-	return reconcileDatabaseAuditRole(ctx, auditor, writer, profile.identity, profile.parameters(profile.identity.Name), func(data map[string]any) error {
-		role := DatabaseEnrollmentKubernetesRole{Name: profile.identity.Name, Audience: profile.audience}
-		if !matchesDatabaseProbeServiceRole(data, role, profile.audience, profile.uses, profile.identity, databaseOfferReaderTTL) {
-			return errors.New("OpenBao database current audit role differs from its installed Kubernetes binding")
-		}
-		return nil
-	})
-}
-
 func reconcileDatabaseAuditRole(ctx context.Context, auditor platformKubernetesSession, writer foundationRoleCreator, role FoundationRole,
 	parameters map[string]string, checkRole func(map[string]any) error,
 ) error {

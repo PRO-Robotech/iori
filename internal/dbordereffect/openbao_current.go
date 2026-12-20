@@ -75,23 +75,12 @@ type OpenBaoCurrentHashQuery struct {
 	Read          OpenBaoBindingReadQuery
 	ObservationID string
 	Role          OpenBaoCurrentRole
+	NativeRead    OpenBaoCurrentAuditRead
 }
-
-// OpenBaoCurrentHashInput goes only to the independently authorized audit
-// hashing capability for a verified binding. In-process delegation keeps the
-// input within that trusted authority. The reader does not hold a sys token.
-type OpenBaoCurrentHashInput struct {
-	Query       OpenBaoCurrentHashQuery
-	CreatedTime string `json:"-"`
-	CA          string `json:"-"`
-	DSN         string `json:"-"`
-}
-
-func (OpenBaoCurrentHashInput) String() string     { return "[OpenBao audit hash input redacted]" }
-func (i OpenBaoCurrentHashInput) GoString() string { return i.String() }
 
 type OpenBaoCurrentHashes struct {
 	Query           OpenBaoCurrentHashQuery
+	CreatedAt       time.Time
 	CreatedTimeHash string
 	CAHash          string
 	DSNHash         string
@@ -121,7 +110,7 @@ type OpenBaoCurrentConfig struct {
 	AttestSource      func(context.Context, OpenBaoAuditSource) (OpenBaoCurrentSource, error)
 	IssueValues       IssueOpenBaoCurrentCredential
 	IssueMetadata     IssueOpenBaoCurrentCredential
-	HashAudit         func(context.Context, OpenBaoCurrentHashInput) (OpenBaoCurrentHashes, error)
+	HashAudit         func(context.Context, OpenBaoCurrentHashQuery) (OpenBaoCurrentHashes, error)
 	Material          *CNPGMaterialAuthority
 }
 
@@ -225,7 +214,9 @@ func (r *openBaoCurrentReader) read(ctx context.Context, query OpenBaoBindingRea
 	if err != nil {
 		return none, ErrUnresolvedOpenBaoBinding
 	}
+	valuesBegan := time.Now().UTC()
 	physical, values, valuesID, err := probe.readValues(ctx)
+	valuesReceived := time.Now().UTC()
 	if err != nil || firstID == valuesID || physical != before.VersionCreated {
 		return none, ErrUnresolvedOpenBaoBinding
 	}
@@ -233,11 +224,14 @@ func (r *openBaoCurrentReader) read(ctx context.Context, query OpenBaoBindingRea
 	if err != nil {
 		return none, ErrUnresolvedOpenBaoBinding
 	}
-	hashQuery := OpenBaoCurrentHashQuery{Read: query, ObservationID: observationID.String(), Role: r.cfg.AuditHashRole}
+	createdAt := auditTime(physical)
+	hashQuery := OpenBaoCurrentHashQuery{Read: query, ObservationID: observationID.String(), Role: r.cfg.AuditHashRole,
+		NativeRead: OpenBaoCurrentAuditRead{RequestID: valuesID, ReaderUID: r.cfg.ValuesRole.UID, DeviceEpoch: query.Source.DeviceEpoch,
+			BeganAt: valuesBegan, ReceivedAt: valuesReceived}}
 	started := time.Now()
-	hashes, err := r.cfg.HashAudit(ctx, OpenBaoCurrentHashInput{Query: hashQuery, CreatedTime: physical, CA: values.CA, DSN: values.DSN})
+	hashes, err := r.cfg.HashAudit(ctx, hashQuery)
 	if err != nil || ctx.Err() != nil || hashes.Query != hashQuery || !freshOpenBaoCurrentProof(hashes.MeasuredAt, hashes.ExpiresAt, started) ||
-		!auditHMAC(hashes.CreatedTimeHash) || !auditHMAC(hashes.CAHash) || !auditHMAC(hashes.DSNHash) {
+		!hashes.matchesCreation(createdAt) || !auditHMAC(hashes.CAHash) || !auditHMAC(hashes.DSNHash) {
 		return none, ErrUnresolvedOpenBaoBinding
 	}
 	after, finalID, err := probe.readMetadata(ctx, OpenBaoMetadataAfter)
@@ -251,7 +245,6 @@ func (r *openBaoCurrentReader) read(ctx context.Context, query OpenBaoBindingRea
 	if !ok || source.ServerSPKI != currentSource.ServerSPKI || source.Enrollment != currentSource.Enrollment || ctx.Err() != nil || !now.Before(until) {
 		return none, ErrUnresolvedOpenBaoBinding
 	}
-	createdAt := auditTime(physical)
 	if createdAt.After(measuredAt) {
 		return none, ErrUnresolvedOpenBaoBinding
 	}
@@ -260,7 +253,18 @@ func (r *openBaoCurrentReader) read(ctx context.Context, query OpenBaoBindingRea
 	}
 	return OpenBaoBindingRead{Query: query, Version: "1", CurrentVersion: "1", CredentialsVerified: true,
 		PayloadDigest: payload, CreatedTimeHash: hashes.CreatedTimeHash, CAHash: hashes.CAHash, DSNHash: hashes.DSNHash,
-		CreatedAt: createdAt.UTC(), MeasuredAt: measuredAt.UTC(), Enrollment: currentSource.Enrollment, ValidUntil: until.UTC()}, nil
+		CreatedAt: createdAt.UTC(), MeasuredAt: measuredAt.UTC(), Enrollment: currentSource.Enrollment, ValidUntil: until.UTC(),
+		NativeAuditReadID: hashQuery.NativeRead.RequestID}, nil
+}
+
+func (h OpenBaoCurrentHashes) matchesCreation(expected time.Time) bool {
+	if expected.IsZero() {
+		return false
+	}
+	if h.CreatedTimeHash != "" {
+		return h.CreatedAt.IsZero() && auditHMAC(h.CreatedTimeHash)
+	}
+	return h.Query.NativeRead.Valid() && h.CreatedAt.Equal(expected)
 }
 
 func (r *openBaoCurrentReader) attest(ctx context.Context) (OpenBaoCurrentSource, bool) {

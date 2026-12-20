@@ -70,14 +70,6 @@ func TestOpenBaoNativeDatabaseV2ProviderCredentials(t *testing.T) {
 	for _, audience := range []string{DatabaseOfferReaderAudience, DatabaseEnrollmentObserverAudience, DatabaseBindingAuditAudience} {
 		tokens[audience] = databaseDataProbeReviewCredential{jwt: projected(audience), role: controller, uid: databaseTokenTestSAUID}
 	}
-	platformJWT := func(audience string) string {
-		return databaseOfferFixtureJWT(t, key, time.Now(), platform, audience, func(claims map[string]any) {
-			claims["kubernetes.io"].(map[string]any)["serviceaccount"].(map[string]string)["uid"] = fixtureControllerUID
-		})
-	}
-	tokens[DatabaseCurrentAuditAudience] = databaseDataProbeReviewCredential{
-		jwt: platformJWT(DatabaseCurrentAuditAudience), role: platform, uid: fixtureControllerUID,
-	}
 	reviewer := databaseEnrollmentFixtureJWT(t, "fixture.kubernetes")
 	reviews := new(atomic.Int64)
 	kube := httptest.NewTLSServer(databaseDataProbeTokenReview(tokens, reviewer, reviews))
@@ -163,12 +155,6 @@ func TestOpenBaoNativeDatabaseV2ProviderCredentials(t *testing.T) {
 	}
 	epoch := verifyNativeV2ProviderProbeRoutes(t, bao, provider, query)
 	verifyNativeV2IssuerAuditCredential(t, provider, work.PublicationKeys[0], query)
-	currentAudit := DatabaseCurrentBindingLogin{Purpose: DatabaseCurrentBindingAudit, ActorUID: fixtureControllerUID,
-		Projection: DatabaseOfferReadConfig{OpenBaoOrigin: bao.origin, OpenBaoCAFile: observer.OpenBaoCAFile, PodName: observer.PodName, PodUID: observer.PodUID,
-			KubernetesTokenFile: filepath.Join(mount, "platform-api"), OfferTokenFile: filepath.Join(mount, "platform-audit")}}
-	writeDatabaseTokenFixture(t, currentAudit.Projection.KubernetesTokenFile, platformJWT(kubernetesIssuer))
-	writeDatabaseTokenFixture(t, currentAudit.Projection.OfferTokenFile, tokens[DatabaseCurrentAuditAudience].jwt)
-	verifyNativeV2CurrentAuditCredential(t, bao, currentAudit, work.PublicationKeys[0], query)
 	probe := newNativeV2ProviderProbe(t, provider, ca, query, epoch)
 	current, err := probe.AttestSource(ctx, source)
 	if err != nil || current.Audit != source || current.Enrollment.MountAccessor != enrollment.BindingAccessor ||
@@ -230,43 +216,6 @@ func TestOpenBaoNativeDatabaseV2ProviderCredentials(t *testing.T) {
 	}
 }
 
-func verifyNativeV2CurrentAuditCredential(t *testing.T, bao baoClient, owner DatabaseCurrentBindingLogin, key dborderowner.Key,
-	query dbordereffect.OpenBaoProviderEnrollmentQuery,
-) {
-	t.Helper()
-	address := key.Scope.Address
-	source := databaseidentity.SourceID(key.Scope.InstallationID, address.AccountID, address.ProjectID, address.ApplicationID, address.EnvironmentID, key.RequestID)
-	target := DatabaseCurrentBindingTarget{Order: dborderowner.EffectOrder{Key: key, AttemptID: kindPKITestID(78), DecisionID: kindPKITestID(79)},
-		Vault: query.Audit.Vault, Binding: dborderowner.Binding{SourceID: source, LogicalVersion: "initial",
-			Reference: workloaddelivery.Reference{Path: query.VaultPathPrefix + "/" + source, Version: "1"}},
-		Enrollment: databaseidentity.OpenBaoEnrollment{Generation: query.Generation, NamespaceID: query.Audit.NamespaceID, MountAccessor: query.Audit.MountAccessor},
-		ServerSPKI: query.ServerSPKI}
-	ctx := t.Context()
-	native, err := owner.login(ctx, target, time.Now().Add(databaseOfferReaderTTL))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := bao.call(ctx, http.MethodGet, dbordereffect.OpenBaoAuditDevicesPath, native.Token, nil, nil); err == nil ||
-		!strings.HasSuffix(err.Error(), "HTTP 403") {
-		t.Fatalf("the current audit credential reached global settings: %v", err)
-	}
-	native, err = owner.login(ctx, target, time.Now().Add(databaseOfferReaderTTL))
-	if err != nil {
-		t.Fatal(err)
-	}
-	hashes, err := hashDatabaseCurrentBinding(ctx, bao.origin, owner.Projection.OpenBaoCAFile, target.ServerSPKI, native, dbordereffect.OpenBaoCurrentHashInput{
-		Query:       dbordereffect.OpenBaoCurrentHashQuery{Read: dbordereffect.OpenBaoBindingReadQuery{Source: query.Audit}},
-		CreatedTime: "fixture-time", CA: "fixture-ca", DSN: "fixture-dsn",
-	})
-	if err != nil || hashes.CreatedTimeHash == "" || hashes.CAHash == "" || hashes.DSNHash == "" {
-		t.Fatalf("the native audit authority did not hash the three inputs: %v", err)
-	}
-	if err := bao.call(ctx, http.MethodPost, native.Path, native.Token, []byte(`{"input":"fixture"}`), nil); err == nil ||
-		!strings.HasSuffix(err.Error(), "HTTP 403") {
-		t.Fatalf("the audit capability was usable after the three permitted hashes: %v", err)
-	}
-}
-
 func configureDatabaseV2AuditHashFixture(t *testing.T, bao baoClient, root string, kubeConfig map[string]any,
 	tokens map[string]databaseDataProbeReviewCredential,
 ) (platformKubernetesSession, *http.Client) {
@@ -291,9 +240,6 @@ func configureDatabaseV2AuditHashFixture(t *testing.T, bao baoClient, root strin
 	}
 	hashPolicyPath := "sys/policies/acl/" + DatabaseBindingAuditRole
 	write(hashPolicyPath, map[string]string{"policy": policy})
-	currentPolicyPath := "sys/policies/acl/" + databaseCurrentAuditRole
-	write(currentPolicyPath, map[string]string{"policy": policy})
-	currentAudit, _ := databaseCurrentBindingProfileFor(DatabaseCurrentBindingAudit)
 	writer, auditor, hash := foundationRoleWriter(), FoundationAuditor(), databaseBindingAuditHashIdentity()
 	writerPolicy, err := foundationRoleWriterPolicy(writer, databaseKindPKIProfile)
 	if err != nil {
@@ -302,7 +248,6 @@ func configureDatabaseV2AuditHashFixture(t *testing.T, bao baoClient, root strin
 	write(writerPolicy.path, writerPolicy.data)
 	for _, step := range foundationRoleWrites(auditor, []foundationACLRule{
 		{path: hashPolicyPath}, {path: hash.Path()},
-		{path: currentPolicyPath}, {path: currentAudit.identity.Path()},
 		{path: dbordereffect.OpenBaoAuditDevicesPath, capabilities: `"read", "sudo"`},
 		{path: dbordereffect.OpenBaoEffectAuditHeaderPath(), capabilities: `"read", "sudo"`},
 	}) {

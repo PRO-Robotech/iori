@@ -219,6 +219,20 @@ class KindNativeDatabaseRenderTests(audit.KindCNPGChartTests):
                          {"policyName": ingress, "validationActions": ["Deny"]})
         self.assertIn(fixture.CNPG_NAMESPACE_UID, active["ValidatingAdmissionPolicy", ingress]["spec"]["validations"][0]["expression"])
         native = controller_config["databaseOrderRuntime"]
+        platform_runtime = active["ConfigMap", "openbao-database-v2-runtime"]["data"]
+        platform_authority = json.loads(platform_runtime["authority.json"])
+        audit_profile = json.loads(platform_runtime["audit.json"])
+        self.assertEqual(set(native["openBao"]["ports"]), {"values", "metadata", "kubernetes", "grantPublicKeyFile", "openBaoCAFile"})
+        self.assertEqual(platform_authority["directory"]["origin"], "https://iori-api-projection.prt-iori.svc.cluster.local:11443")
+        self.assertNotIn("listen", platform_authority)
+        self.assertNotIn("audienceTokenFile", platform_authority)
+        self.assertEqual(audit_profile["grantPublicKeyFile"], "/var/run/iori/openbao-native-audit/grant.ed25519")
+        self.assertEqual(platform_runtime["grant.ed25519"], public["grant.ed25519"])
+        self.assertEqual(controller_config["databaseOpenBaoAudit"]["owner"]["origin"],
+                         "https://openbao-native-audit.prt-openbao.svc.cluster.local:22443")
+        egress = active["NetworkPolicy", "iori-controller"]["spec"]["egress"]
+        self.assertFalse(any(any(p["port"] == 21443 for p in rule.get("ports", [])) and
+                             "openbao-platform-controller" in json.dumps(rule) for rule in egress))
         qualification = proxy_config["qualificationIssuer"]
         central = qualification["centralCapture"]
         self.assertEqual(central["owner"]["origin"], "https://iori-api-projection.prt-iori.svc.cluster.local:11443")
@@ -386,6 +400,36 @@ class KindNativeDatabaseRenderTests(audit.KindCNPGChartTests):
                 (Path(directory) / name).write_text(data)
 
 
+    def test_openbao_current_audit_stays_with_the_native_projection(self):
+        docs = self.render_openbao("iori-database")
+        platform = "openbao-platform-controller"
+        self.assertNotIn(("Service", platform), docs)
+        platform_pod = docs["Deployment", platform]["spec"]["template"]["spec"]
+        controller, = [container for container in platform_pod["containers"] if container["name"] == "controller"]
+        self.assertFalse(any(port["containerPort"] == 21443 for port in controller["ports"]))
+        credentials = next(volume for volume in platform_pod["volumes"] if volume["name"] == "database-v2")
+        self.assertFalse(any(source.get("serviceAccountToken", {}).get("audience") == "iori://kind/iori-database-current-audit"
+                             for source in credentials["projected"]["sources"]))
+        self.assertNotIn("tls-openbao-platform-database-server",
+                         {source.get("secret", {}).get("name") for source in credentials["projected"]["sources"]})
+        self.assertEqual(docs["NetworkPolicy", platform]["spec"]["ingress"], [])
+
+        server = docs["StatefulSet", "openbao"]["spec"]["template"]["spec"]
+        maintainer, = [container for container in server["containers"] if container["name"] == "openbao-tls"]
+        self.assertIn({"name": "native-audit-projection", "mountPath": "/var/run/iori/openbao-native-audit", "readOnly": True},
+                      maintainer["volumeMounts"])
+        projection = next(volume for volume in server["volumes"] if volume["name"] == "native-audit-projection")
+        sources = projection["projected"]["sources"]
+        published, = [source["configMap"] for source in sources
+                      if source.get("configMap", {}).get("name") == "openbao-database-v2-runtime"]
+        self.assertEqual(published["items"], [{"key": "audit.json", "path": "audit.json"},
+                                              {"key": "grant.ed25519", "path": "grant.ed25519"}])
+        self.assertFalse(any("serviceAccountToken" in source for source in sources))
+        self.assertEqual(docs["Service", "openbao-native-audit"]["spec"]["ports"],
+                         [{"name": "native-audit", "port": 22443, "targetPort": 22443, "protocol": "TCP"}])
+
+
 if __name__ == "__main__":
     unittest.main(defaultTest=["KindNativeDatabaseRenderTests.test_kind_native_database_owner_profiles",
-                               "KindNativeDatabaseRenderTests.test_cnpg_writer_fence_runs_on_the_existing_api_projection"])
+                               "KindNativeDatabaseRenderTests.test_cnpg_writer_fence_runs_on_the_existing_api_projection",
+                               "KindNativeDatabaseRenderTests.test_openbao_current_audit_stays_with_the_native_projection"])

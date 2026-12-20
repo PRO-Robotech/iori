@@ -15,13 +15,14 @@ import (
 )
 
 type DatabaseBindingGrantRequest struct {
-	ID            string                            `json:"id"`
-	ObservationID string                            `json:"observationId"`
-	ActorUID      string                            `json:"actorUid"`
-	Receipt       DatabaseEnrollmentReceipt         `json:"receipt"`
-	Target        DatabaseCurrentBindingTarget      `json:"target"`
-	Purpose       DatabaseCurrentBindingPurpose     `json:"purpose"`
-	Probe         dbordereffect.OpenBaoCurrentProbe `json:"probe,omitzero"`
+	ID            string                                 `json:"id"`
+	ObservationID string                                 `json:"observationId"`
+	ActorUID      string                                 `json:"actorUid"`
+	Receipt       DatabaseEnrollmentReceipt              `json:"receipt"`
+	Target        DatabaseCurrentBindingTarget           `json:"target"`
+	Purpose       DatabaseCurrentBindingPurpose          `json:"purpose"`
+	Probe         dbordereffect.OpenBaoCurrentProbe      `json:"probe,omitzero"`
+	AuditRead     *dbordereffect.OpenBaoCurrentAuditRead `json:"auditRead,omitempty"`
 }
 
 func (r DatabaseBindingGrantRequest) Valid() bool {
@@ -42,11 +43,11 @@ func (r DatabaseBindingGrantRequest) Valid() bool {
 	}
 	switch r.Purpose {
 	case DatabaseCurrentBindingValues:
-		return r.Probe == dbordereffect.OpenBaoVersionOne
+		return r.AuditRead == nil && r.Probe == dbordereffect.OpenBaoVersionOne
 	case DatabaseCurrentBindingMetadata:
-		return r.Probe == dbordereffect.OpenBaoMetadataBefore || r.Probe == dbordereffect.OpenBaoMetadataAfter
+		return r.AuditRead == nil && (r.Probe == dbordereffect.OpenBaoMetadataBefore || r.Probe == dbordereffect.OpenBaoMetadataAfter)
 	default:
-		return r.Purpose == DatabaseCurrentBindingAudit && r.Probe == ""
+		return r.Purpose == DatabaseCurrentBindingAudit && r.Probe == "" && r.AuditRead != nil && r.AuditRead.Valid()
 	}
 }
 
@@ -66,6 +67,10 @@ func (g DatabaseBindingGrant) ProofBody() ([]byte, error) {
 }
 
 func (g DatabaseBindingGrant) ValidAt(now time.Time) bool {
+	if read := g.Request.AuditRead; read != nil &&
+		(g.IssuedAt.Before(read.ReceivedAt) || g.ExpiresAt.After(read.ReceivedAt.Add(dborderowner.DatabaseProviderProbeLifetime))) {
+		return false
+	}
 	return len(g.Proof) == ed25519.SignatureSize && g.Request.Valid() &&
 		jwsv1.ValidJTI(g.WriterSessionID) && g.AssignmentSHA256 != ([sha256.Size]byte{}) &&
 		!g.IssuedAt.IsZero() && !now.Before(g.IssuedAt) && now.Before(g.ExpiresAt) &&
@@ -85,7 +90,8 @@ func SameDatabaseBindingGrantRequest(first, second DatabaseBindingGrantRequest) 
 	secondDigest, secondErr := DatabaseEnrollmentReceiptSHA256(second.Receipt)
 	return firstErr == nil && secondErr == nil && firstDigest == secondDigest &&
 		first.ID == second.ID && first.ObservationID == second.ObservationID && first.ActorUID == second.ActorUID && first.Target == second.Target &&
-		first.Purpose == second.Purpose && first.Probe == second.Probe
+		first.Purpose == second.Purpose && first.Probe == second.Probe &&
+		((first.AuditRead == nil && second.AuditRead == nil) || (first.AuditRead != nil && second.AuditRead != nil && *first.AuditRead == *second.AuditRead))
 }
 
 type DatabaseBindingLeaseRequest struct {

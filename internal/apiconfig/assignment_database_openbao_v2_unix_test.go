@@ -6,15 +6,18 @@
 package apiconfig
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -142,7 +145,7 @@ func TestAssignmentDatabaseOpenBaoV2GrantFencesAcceptedAndPublishedOrders(t *tes
 		if err != nil {
 			t.Fatalf("signed binding control result was unavailable: %v", err)
 		}
-		return result
+		return result.DatabaseBindingControlResult
 	}
 	grantRequest := request()
 	authorized := readControl(kindidentity.DatabaseBindingControlRequest{Kind: kindidentity.DatabaseBindingAuthorize,
@@ -207,6 +210,29 @@ func TestAssignmentDatabaseOpenBaoV2GrantFencesAcceptedAndPublishedOrders(t *tes
 	}
 	if _, err := consumer.credential(t.Context(), after); !errors.Is(err, dborderowner.ErrDenied) || logins != 1 {
 		t.Fatalf("an authority reused a grant: %v", err)
+	}
+	direct := check()
+	leaf := transport.ClientCertificate.Leaf
+	if leaf == nil {
+		leaf, err = x509.ParseCertificate(transport.ClientCertificate.Certificate[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	raw, err := json.Marshal(direct)
+	if err != nil {
+		t.Fatal(err)
+	}
+	post := httptest.NewRequest(http.MethodPost, assignmentOpenBaoV2CredentialPath, bytes.NewReader(raw))
+	post.Header.Set("Content-Type", "application/json")
+	post.TLS = &tls.ConnectionState{Version: tls.VersionTLS13, HandshakeComplete: true,
+		PeerCertificates: []*x509.Certificate{leaf}, VerifiedChains: [][]*x509.Certificate{{leaf}}}
+	response := httptest.NewRecorder()
+	assignmentOpenBaoV2AuthorityHandler(leaf.URIs[0].String(), sha256.Sum256(leaf.RawSubjectPublicKeyInfo), consumer).ServeHTTP(response, post)
+	var projected dbordereffect.OpenBaoBindingNativeRequestCredential
+	if response.Code != http.StatusOK || !decodeDatabaseOwnerPacket(response.Body.Bytes(), &projected) ||
+		!projected.ExpiresAt.Equal(direct.ExpiresAt) {
+		t.Fatalf("the credential route rejected the signed RFC3339 grant: HTTP %d", response.Code)
 	}
 	if got, err := authority.authorize(t.Context(), request(), uuid.NewString()); err == nil || len(got.Proof) != 0 {
 		t.Fatal("request presented by a different writer session was granted")

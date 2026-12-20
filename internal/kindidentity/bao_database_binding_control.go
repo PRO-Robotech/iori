@@ -56,7 +56,7 @@ func (r DatabaseBindingControlRequest) target() (DatabaseCurrentBindingTarget, b
 	switch r.Kind {
 	case DatabaseBindingAuthorize:
 		if r.Authorize != nil && r.Revalidate == nil && r.SignLease == nil {
-			return r.Authorize.Target, r.Authorize.Valid() && r.Authorize.ID == r.Nonce
+			return r.Authorize.Target, r.Authorize.Valid() && r.Authorize.ID == r.Nonce && currentAuditReadAt(r.Authorize.AuditRead, r.StartedAt)
 		}
 	case DatabaseBindingRevalidate:
 		if r.Authorize == nil && r.Revalidate != nil && r.SignLease == nil {
@@ -78,6 +78,10 @@ func (r DatabaseBindingControlRequest) Valid(now time.Time) bool {
 	}
 	_, valid := r.Target()
 	return valid
+}
+
+func currentAuditReadAt(read *dbordereffect.OpenBaoCurrentAuditRead, now time.Time) bool {
+	return read == nil || (!read.ReceivedAt.After(now) && now.Before(read.ReceivedAt.Add(dborderowner.DatabaseProviderProbeLifetime)))
 }
 
 func (r DatabaseBindingLeaseRequest) target() DatabaseCurrentBindingTarget {

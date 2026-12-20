@@ -145,6 +145,49 @@ func TestOpenBaoNativeAuditSourceLive(t *testing.T) {
 			}
 		}
 	}
+	reader := "iori-db-current-values-" + strings.Repeat("1", 32)
+	readerUID := uuid.NewString()
+	admin("POST", "sys/policies/acl/"+reader, map[string]string{"policy": fmt.Sprintf("path %q { capabilities = [\"read\"] }", binding.Reference.Path)}, 204)
+	readAuth := openBaoNativeAuditTestObject(admin("POST", "auth/token/create", map[string]any{
+		"policies": []string{reader}, "no_default_policy": true, "num_uses": 1, "ttl": "30s",
+		"meta": map[string]string{"role": reader, "service_account_uid": readerUID,
+			"service_account_name": "iori-proxy", "service_account_namespace": "prt-iori"},
+	}, 200)["auth"])
+	readToken, _ := readAuth["client_token"].(string)
+	if readToken == "" {
+		t.Fatal("OpenBao omitted the disposable reader token")
+	}
+	began := time.Now().UTC()
+	read := call("GET", binding.Reference.Path+"?version=1", readToken, "", nil, 200)
+	received := time.Now().UTC()
+	readID, _ := read["request_id"].(string)
+	readMetadata := openBaoNativeAuditTestObject(openBaoNativeAuditTestObject(read["data"])["metadata"])
+	selector := OpenBaoCurrentAuditQuery{Source: audit, Target: query.Target, ReaderRole: reader,
+		Read: OpenBaoCurrentAuditRead{RequestID: readID, ReaderUID: readerUID, DeviceEpoch: audit.DeviceEpoch, BeganAt: began, ReceivedAt: received}}
+	raw, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	facts, ok := selectOpenBaoCurrentAudit(ctx, raw, selector, time.Millisecond, 0)
+	if !ok || !facts.CreatedAt.Equal(auditTime(readMetadata["created_time"])) || facts.CreatedTimeHash != "" ||
+		facts.CAHash != hash(ca) || facts.DSNHash != hash(dsn) {
+		t.Fatal("OpenBao 2.7.3 did not project the exact audit evidence for its native read")
+	}
+	for _, private := range []string{readToken, ca, dsn} {
+		if bytes.Contains(raw, []byte(private)) {
+			t.Fatal("native audit journal contained raw binding material")
+		}
+	}
+	foreign := selector
+	foreign.Read.ReaderUID = uuid.NewString()
+	if _, ok := selectOpenBaoCurrentAudit(ctx, raw, foreign, time.Millisecond, 0); ok {
+		t.Fatal("read evidence escaped the exact reader")
+	}
+	foreign = selector
+	foreign.Target.Binding.Reference.Path += "-foreign"
+	if _, ok := selectOpenBaoCurrentAudit(ctx, raw, foreign, time.Millisecond, 0); ok {
+		t.Fatal("read evidence escaped the exact binding")
+	}
 	observer, order := openBaoNativeAuditLiveObserver(t, s, query, consumed, func(readQuery OpenBaoBindingReadQuery) OpenBaoBindingRead {
 		version := openBaoNativeAuditTestObject(admin("GET", binding.Reference.Path+"?version=1", nil, 200)["data"])
 		metadata := openBaoNativeAuditTestObject(version["metadata"])
@@ -156,7 +199,8 @@ func TestOpenBaoNativeAuditSourceLive(t *testing.T) {
 			t.Fatal("independent OpenBao read-back did not confirm the synthetic binding")
 		}
 		return OpenBaoBindingRead{Query: readQuery, Version: "1", CurrentVersion: "1", CredentialsVerified: true,
-			CreatedTimeHash: hash(created), CAHash: hash(ca), DSNHash: hash(dsn), CreatedAt: auditTime(created), MeasuredAt: time.Now()}
+			CreatedTimeHash: facts.CreatedTimeHash, CAHash: facts.CAHash, DSNHash: facts.DSNHash,
+			NativeAuditReadID: readID, CreatedAt: auditTime(created), MeasuredAt: time.Now()}
 	})
 	observed, err := observer.ObserveApplied(ctx, order)
 	if err != nil || observed.NativeRequestID != result["request_id"] || observed.Outcome.Disposition != dborderowner.EffectApplied {

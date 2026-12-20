@@ -8,7 +8,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"net/http"
 	"strconv"
 	"strings"
 	"time"
@@ -29,10 +28,8 @@ const (
 
 	DatabaseCurrentValuesAudience   = "iori://kind/iori-database-current-values"
 	DatabaseCurrentMetadataAudience = "iori://kind/iori-database-current-metadata"
-	DatabaseCurrentAuditAudience    = "iori://kind/iori-database-current-audit"
 	databaseCurrentValuesRolePrefix = "iori-db-current-values-"
 	databaseCurrentMetaRolePrefix   = "iori-db-current-meta-"
-	databaseCurrentAuditRole        = "iori-database-current-audit"
 )
 
 // DatabaseCurrentBindingTarget identifies one exact order and physical
@@ -61,9 +58,7 @@ func databaseCurrentBindingProfileFor(purpose DatabaseCurrentBindingPurpose) (da
 		actor := FoundationRole{Namespace: "prt-iori", ServiceAccount: "iori-openbao-binding-lease"}
 		return databaseCurrentBindingProfile{actor, DatabaseCurrentMetadataAudience, databaseCurrentMetaRolePrefix, 1}, true
 	case DatabaseCurrentBindingAudit:
-		actor := FoundationAuditor()
-		actor.Name = databaseCurrentAuditRole
-		return databaseCurrentBindingProfile{identity: actor, audience: DatabaseCurrentAuditAudience, uses: 3}, true
+		return databaseCurrentBindingProfile{identity: FoundationAuditor()}, true
 	default:
 		return databaseCurrentBindingProfile{}, false
 	}
@@ -94,7 +89,7 @@ func (t DatabaseCurrentBindingTarget) role(purpose DatabaseCurrentBindingPurpose
 		return none, "", "", dborderowner.ErrDenied
 	}
 	if purpose == DatabaseCurrentBindingAudit {
-		return p, databaseBindingAuditHashPath, "", nil
+		return p, "", "", nil
 	}
 	path := binding.Reference.Path
 	if purpose == DatabaseCurrentBindingMetadata {
@@ -113,6 +108,13 @@ func (t DatabaseCurrentBindingTarget) role(purpose DatabaseCurrentBindingPurpose
 func ValidateDatabaseCurrentBindingTarget(target DatabaseCurrentBindingTarget, purpose DatabaseCurrentBindingPurpose) (string, error) {
 	_, path, _, err := target.role(purpose)
 	return path, err
+}
+
+// DatabaseCurrentBindingValuesRole identifies the exact role for the
+// single permitted GET of an enrolled initial binding.
+func DatabaseCurrentBindingValuesRole(target DatabaseCurrentBindingTarget) (string, error) {
+	profile, _, _, err := target.role(DatabaseCurrentBindingValues)
+	return profile.identity.Name, err
 }
 
 func databaseCurrentBindingRoles(target DatabaseCurrentBindingTarget) ([]DatabaseEnrollmentKubernetesRole, error) {
@@ -169,7 +171,7 @@ func (c DatabaseCurrentBindingLogin) login(ctx context.Context, target DatabaseC
 ) (dbordereffect.OpenBaoBindingNativeRequestCredential, error) {
 	var none dbordereffect.OpenBaoBindingNativeRequestCredential
 	p, path, _, err := target.role(c.Purpose)
-	if err != nil || ctx == nil || ctx.Err() != nil || !time.Now().Before(until) || !jwsv1.ValidJTI(c.ActorUID) ||
+	if err != nil || c.Purpose == DatabaseCurrentBindingAudit || ctx == nil || ctx.Err() != nil || !time.Now().Before(until) || !jwsv1.ValidJTI(c.ActorUID) ||
 		target.ServerSPKI == ([sha256.Size]byte{}) || c.Projection.OpenBaoOrigin != target.Vault.Origin ||
 		!databaseOfferMaterialPaths(c.Projection.OpenBaoCAFile, c.Projection.KubernetesTokenFile, c.Projection.OfferTokenFile) {
 		return none, dborderowner.ErrDenied
@@ -192,100 +194,10 @@ func (c DatabaseCurrentBindingLogin) login(ctx context.Context, target DatabaseC
 	}
 	defer bao.http.CloseIdleConnections()
 	bao.pinDatabaseEnrollmentServer(target.ServerSPKI)
-	login, namespace := databaseEnrollmentAuthPrefix+"/login", target.Vault.Namespace
-	if c.Purpose == DatabaseCurrentBindingAudit {
-		login, namespace = "auth/"+FoundationAuthMount+"/login", ""
-	}
-	var token string
-	var nativeExpiry time.Time
-	if c.Purpose == DatabaseCurrentBindingAudit {
-		token, nativeExpiry, err = bao.loginDatabaseCurrentAudit(ctx, login, jwt, uid, p)
-	} else {
-		token, nativeExpiry, err = bao.loginDatabaseInitialBindingService(ctx, jwt, uid, p.identity, p.uses)
-	}
+	token, nativeExpiry, err := bao.loginDatabaseInitialBindingService(ctx, jwt, uid, p.identity, p.uses)
 	until = earlierDatabaseEnrollmentDeadline(expiry, nativeExpiry)
 	if err != nil || checkDatabaseEnrollmentDeadline(ctx, until) != nil {
 		return none, dborderowner.ErrUnavailable
 	}
-	return dbordereffect.OpenBaoBindingNativeRequestCredential{Token: token, Path: path, Namespace: namespace, ExpiresAt: until.UTC()}, nil
-}
-
-func (b baoClient) loginDatabaseCurrentAudit(ctx context.Context, path, jwt, uid string, profile databaseCurrentBindingProfile) (string, time.Time, error) {
-	body, err := json.Marshal(map[string]string{"role": profile.identity.Name, "jwt": jwt})
-	if err != nil {
-		return "", time.Time{}, dborderowner.ErrUnavailable
-	}
-	defer clear(body)
-	var raw json.RawMessage
-	defer func() { clear(raw) }()
-	started := time.Now()
-	if err := b.call(ctx, http.MethodPost, path, "", body, &raw); err != nil {
-		return "", time.Time{}, dborderowner.ErrUnavailable
-	}
-	token, ttl, ok := decodeDatabaseProbeServiceLogin(raw, profile.identity, uid, profile.uses, databaseOfferReaderTTL)
-	if !ok {
-		return "", time.Time{}, dborderowner.ErrDenied
-	}
-	return token, started.Add(ttl), nil
-}
-
-// HashDatabaseCurrentBinding calls the pinned root audit hash device with
-// three inputs already held by the current binding verifier.
-func HashDatabaseCurrentBinding(ctx context.Context, origin, caFile string, server [sha256.Size]byte,
-	credential dbordereffect.OpenBaoBindingNativeRequestCredential, input dbordereffect.OpenBaoCurrentHashInput,
-) (dbordereffect.OpenBaoCurrentHashes, error) {
-	if origin != platformLoginOrigin {
-		return dbordereffect.OpenBaoCurrentHashes{}, dborderowner.ErrDenied
-	}
-	return hashDatabaseCurrentBinding(ctx, origin, caFile, server, credential, input)
-}
-
-func hashDatabaseCurrentBinding(ctx context.Context, origin, caFile string, server [sha256.Size]byte,
-	credential dbordereffect.OpenBaoBindingNativeRequestCredential, input dbordereffect.OpenBaoCurrentHashInput,
-) (dbordereffect.OpenBaoCurrentHashes, error) {
-	var none dbordereffect.OpenBaoCurrentHashes
-	started := time.Now()
-	if ctx == nil || ctx.Err() != nil || input.Query.Read.Source.Vault.Origin != origin ||
-		input.Query.Read.Source.DeviceID != databaseBindingAuditDevice || credential.Namespace != "" || credential.Path != databaseBindingAuditHashPath ||
-		server == ([sha256.Size]byte{}) || !started.Before(credential.ExpiresAt) || credential.ExpiresAt.After(started.Add(databaseOfferReaderTTL)) ||
-		len(credential.Token) > 16<<10 || !databaseDataProbeToken.MatchString(credential.Token) {
-		return none, dborderowner.ErrDenied
-	}
-	ctx, cancel := context.WithDeadline(ctx, credential.ExpiresAt)
-	defer cancel()
-	ca, err := readProjected(caFile)
-	if err != nil {
-		return none, dborderowner.ErrUnavailable
-	}
-	bao, err := databaseEnrollmentBao(origin, ca)
-	if err != nil {
-		return none, err
-	}
-	defer bao.http.CloseIdleConnections()
-	bao.pinDatabaseEnrollmentServer(server)
-	var hashes [3]string
-	for i, value := range [...]string{input.CreatedTime, input.CA, input.DSN} {
-		if value == "" {
-			return none, dborderowner.ErrDenied
-		}
-		body, err := json.Marshal(map[string]string{"input": value})
-		if err != nil {
-			return none, dborderowner.ErrUnavailable
-		}
-		var reply struct {
-			Data struct{ Hash string } `json:"data"`
-		}
-		err = bao.call(ctx, http.MethodPost, credential.Path, credential.Token, body, &reply)
-		clear(body)
-		digest, valid := strings.CutPrefix(reply.Data.Hash, "hmac-sha256:")
-		if _, decodeErr := hex.DecodeString(digest); err != nil || !valid || len(digest) != 64 || decodeErr != nil || digest != strings.ToLower(digest) {
-			return none, dborderowner.ErrUnavailable
-		}
-		hashes[i] = reply.Data.Hash
-	}
-	if checkDatabaseEnrollmentDeadline(ctx, credential.ExpiresAt) != nil {
-		return none, dborderowner.ErrUnavailable
-	}
-	return dbordereffect.OpenBaoCurrentHashes{Query: input.Query, CreatedTimeHash: hashes[0], CAHash: hashes[1], DSNHash: hashes[2],
-		MeasuredAt: time.Now().UTC(), ExpiresAt: credential.ExpiresAt}, nil
+	return dbordereffect.OpenBaoBindingNativeRequestCredential{Token: token, Path: path, Namespace: target.Vault.Namespace, ExpiresAt: until.UTC()}, nil
 }

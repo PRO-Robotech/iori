@@ -6,6 +6,7 @@ package apiconfig
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -46,6 +47,8 @@ type activeDatabaseWriterSession struct {
 	cancel          context.CancelFunc
 	until           time.Time
 	reads           sync.WaitGroup
+	bindingWaits    atomic.Int32
+	bindingWake     chan struct{}
 }
 
 type activeDatabaseWriterRegistration struct {
@@ -176,7 +179,7 @@ func (s *activeDatabaseWriterSessions) registerWithMigration(ctx context.Context
 	lifetime, cancel := context.WithCancel(ctx)
 	entry := &activeDatabaseWriterSession{profile: profile, readPublication: readPublication, readInitial: readInitial, activate: activate,
 		readStatus: status, migration: migration, publicationID: publicationID,
-		lifetime: lifetime, cancel: cancel, until: until}
+		lifetime: lifetime, cancel: cancel, until: until, bindingWake: make(chan struct{}, 1)}
 	s.current = entry
 	return sync.OnceFunc(func() {
 		// Stop new reads under the same lock used to count in-flight reads.

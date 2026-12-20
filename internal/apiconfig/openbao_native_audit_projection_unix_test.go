@@ -26,6 +26,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/databaseidentity"
 	"github.com/PRO-Robotech/iori/internal/dbordereffect"
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
+	"github.com/PRO-Robotech/iori/internal/kindidentity"
 )
 
 func TestAssignmentDatabaseOpenBaoAuditRequiresRuntimeFactory(t *testing.T) {
@@ -92,6 +93,15 @@ func TestOpenBaoNativeAuditProjectionPinsBothTLSIdentitiesAndBindsTheAssignment(
 	var coverageReady atomic.Bool
 	coverageReady.Store(true)
 	nativeID := uuid.NewString()
+	currentNonce, currentRead := uuid.NewString(), uuid.NewString()
+	projectCurrent := func(_ context.Context, proof assignmentOpenBaoV2ControlProof) (openBaoCurrentAuditProjectionResponse, error) {
+		if proof.Request.Nonce != currentNonce || proof.DatabaseBindingControlResult == nil || !proof.Revalidated {
+			return openBaoCurrentAuditProjectionResponse{}, dborderowner.ErrDenied
+		}
+		return openBaoCurrentAuditProjectionResponse{Nonce: currentNonce, ReadID: currentRead,
+			Facts: dbordereffect.OpenBaoCurrentAuditResult{CreatedAt: now, ObservedAt: time.Now().UTC(),
+				CAHash: hash("d"), DSNHash: hash("e")}}, nil
+	}
 	server.Handler = cfg.handler(func(_ context.Context, request dbordereffect.OpenBaoAuditProjectionRequest) (dbordereffect.OpenBaoAuditProjectionResponse, error) {
 		projected.Add(1)
 		if request.Query != q {
@@ -111,7 +121,7 @@ func TestOpenBaoNativeAuditProjectionPinsBothTLSIdentitiesAndBindsTheAssignment(
 			return time.Time{}, time.Time{}, dborderowner.ErrUnavailable
 		}
 		return now.Add(-time.Minute), time.Now().UTC(), nil
-	})
+	}, projectCurrent)
 	effectTestServe(t, server, listener)
 	profile := assignmentDatabaseOpenBaoAudit{Owner: ReadOwner{Origin: "https://" + listener.Addr().String(), PeerURI: serverURI, TLS: clientTLS},
 		PeerSPKISHA256: openBaoProjectionTestSPKI(t, serverTLS)}
@@ -121,6 +131,22 @@ func TestOpenBaoNativeAuditProjectionPinsBothTLSIdentitiesAndBindsTheAssignment(
 	coverageReader, err := profile.open(time.Second, claims())
 	if err != nil {
 		t.Fatal(err)
+	}
+	currentQuery := dbordereffect.OpenBaoCurrentHashQuery{NativeRead: dbordereffect.OpenBaoCurrentAuditRead{RequestID: currentRead}}
+	currentProof := assignmentOpenBaoV2ControlProof{Request: kindidentity.DatabaseBindingControlRequest{Nonce: currentNonce},
+		DatabaseBindingControlResult: &kindidentity.DatabaseBindingControlResult{Revalidated: true, ValidUntil: time.Now().Add(time.Second)}}
+	current, err := coverageReader.readCurrent(t.Context(), currentQuery, currentProof)
+	if err != nil || current.Query != currentQuery || !current.CreatedAt.Equal(now) || current.CAHash != hash("d") || current.DSNHash != hash("e") {
+		t.Fatalf("the exact mTLS client could not project native read evidence: %v", err)
+	}
+	foreignCurrent := profile
+	foreignCurrent.Owner.TLS = foreignTLS
+	rejected, err := foreignCurrent.open(time.Second, claims())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rejected.readCurrent(t.Context(), currentQuery, currentProof); !errors.Is(err, dborderowner.ErrUnavailable) {
+		t.Fatalf("another mTLS key read a current hash: %v", err)
 	}
 	witness := *owner
 	witness.OpenBao.ConfirmAuditEnrollment = func(context.Context, dbordereffect.OpenBaoBindingEnrollmentReadback) (time.Time, error) {

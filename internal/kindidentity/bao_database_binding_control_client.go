@@ -52,7 +52,11 @@ func NewDatabaseBindingControlSource(installation string, transport ownerhttp.Co
 			} else if status >= http.StatusBadRequest && status < http.StatusInternalServerError {
 				return nil, dborderowner.ErrDenied
 			}
-			waitDatabaseBindingControl(ctx, 100*time.Millisecond)
+			delay := 100 * time.Millisecond
+			if status == http.StatusOK && err == nil {
+				delay = 25 * time.Millisecond
+			}
+			waitDatabaseBindingControl(ctx, delay)
 		}
 		return nil, dborderowner.ErrUnavailable
 	}, nil

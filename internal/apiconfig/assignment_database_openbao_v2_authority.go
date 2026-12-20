@@ -26,6 +26,7 @@ type assignmentOpenBaoV2Authority struct {
 	installation  string
 	writerUID     string
 	readWriterUID func(context.Context) (string, error)
+	readValuesUID func(context.Context) (string, error)
 	server        [sha256.Size]byte
 	verify        func(context.Context, kindidentity.DatabaseCurrentBindingTarget, kindidentity.DatabaseCurrentBindingPurpose,
 		kindidentity.DatabaseEnrollmentConfirmation) error
@@ -52,15 +53,21 @@ func (s assignmentOpenBaoV2Authority) authorize(ctx context.Context, request ass
 	}
 	ctx, cancel := context.WithDeadline(ctx, before.assignment.ValidUntil)
 	defer cancel()
+	if !s.currentAuditReader(ctx, request) {
+		return none, dborderowner.ErrDenied
+	}
 	if err := s.verify(ctx, target, request.Purpose, before.assignment); err != nil {
 		return none, err
 	}
 	current, err := read(ctx)
 	now := time.Now().UTC()
-	if err != nil || ctx.Err() != nil || !sameAssignmentOpenBaoV2OrderProof(before, current) {
+	if err != nil || ctx.Err() != nil || !sameAssignmentOpenBaoV2OrderProof(before, current) || !s.currentAuditReader(ctx, request) {
 		return none, dborderowner.ErrUnavailable
 	}
 	until := earliestAssignmentOpenBaoV2Time(ctx, before.assignment.ValidUntil, current.assignment.ValidUntil, now.Add(dborderowner.DatabaseProviderProbeLifetime))
+	if read := request.AuditRead; read != nil {
+		until = earliestAssignmentOpenBaoV2Time(ctx, until, read.ReceivedAt.Add(dborderowner.DatabaseProviderProbeLifetime))
+	}
 	if !now.Before(until) {
 		return none, dborderowner.ErrUnavailable
 	}
@@ -94,14 +101,30 @@ func (s assignmentOpenBaoV2Authority) revalidate(ctx context.Context, grant assi
 		assignmentOpenBaoV2ProofDigest(current.assignment) != grant.AssignmentSHA256 {
 		return none, dborderowner.ErrUnavailable
 	}
+	if !s.currentAuditReader(ctx, request) {
+		return none, dborderowner.ErrDenied
+	}
 	if err := s.verify(ctx, request.Target, request.Purpose, current.assignment); err != nil || ctx.Err() != nil {
 		return none, dborderowner.ErrUnavailable
 	}
 	after, err := read(ctx)
-	if err != nil || ctx.Err() != nil || !sameAssignmentOpenBaoV2OrderProof(current, after) {
+	if err != nil || ctx.Err() != nil || !sameAssignmentOpenBaoV2OrderProof(current, after) || !s.currentAuditReader(ctx, request) {
 		return none, dborderowner.ErrUnavailable
 	}
 	return earliestAssignmentOpenBaoV2Time(ctx, current.assignment.ValidUntil, after.assignment.ValidUntil, grant.ExpiresAt), nil
+}
+
+func (s assignmentOpenBaoV2Authority) currentAuditReader(ctx context.Context, request assignmentOpenBaoV2GrantRequest) bool {
+	if request.Purpose != kindidentity.DatabaseCurrentBindingAudit {
+		return true
+	}
+	read := request.AuditRead
+	if read == nil || read.DeviceEpoch != s.auditEpoch || s.readValuesUID == nil ||
+		!time.Now().Before(read.ReceivedAt.Add(dborderowner.DatabaseProviderProbeLifetime)) {
+		return false
+	}
+	current, err := s.readValuesUID(ctx)
+	return err == nil && ctx.Err() == nil && jwsv1.ValidJTI(current) && read.ReaderUID == current
 }
 
 func assignmentOpenBaoV2ProofDigest(assignment kindidentity.DatabaseEnrollmentConfirmation) [sha256.Size]byte {

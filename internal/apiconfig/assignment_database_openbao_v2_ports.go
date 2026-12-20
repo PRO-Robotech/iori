@@ -55,7 +55,6 @@ func assignmentDatabaseOpenBaoV2Pin(literal, file string) ([sha256.Size]byte, er
 }
 
 type AssignmentDatabaseOpenBaoV2PortsConfig struct {
-	Platform           AssignmentDatabaseOpenBaoV2Endpoint       `json:"platform"`
 	Values             AssignmentDatabaseOpenBaoV2Endpoint       `json:"values"`
 	Metadata           AssignmentDatabaseOpenBaoV2Endpoint       `json:"metadata"`
 	ValuesUID          string                                    `json:"valuesUid"`
@@ -69,10 +68,11 @@ type AssignmentDatabaseOpenBaoV2PortsConfig struct {
 // AssignmentDatabaseOpenBaoV2Ports joins the installed private authorities.
 // It retains the public grant key and the controller's mTLS client identities.
 type AssignmentDatabaseOpenBaoV2Ports struct {
-	values, metadata, audit *ownerhttp.Client
-	sessions                *activeDatabaseWriterSessions
-	public                  ed25519.PublicKey
-	config                  AssignmentDatabaseOpenBaoV2PortsConfig
+	values, metadata *ownerhttp.Client
+	audit            *assignmentDatabaseOpenBaoAuditReader
+	sessions         *activeDatabaseWriterSessions
+	public           ed25519.PublicKey
+	config           AssignmentDatabaseOpenBaoV2PortsConfig
 }
 
 func NewAssignmentDatabaseOpenBaoV2Ports(config AssignmentDatabaseOpenBaoV2PortsConfig) (*AssignmentDatabaseOpenBaoV2Ports, error) {
@@ -91,8 +91,8 @@ func NewAssignmentDatabaseOpenBaoV2Ports(config AssignmentDatabaseOpenBaoV2Ports
 		return nil, dborderowner.ErrUnavailable
 	}
 	p := &AssignmentDatabaseOpenBaoV2Ports{public: public, config: config}
-	endpoints := [...]AssignmentDatabaseOpenBaoV2Endpoint{config.Platform, config.Values, config.Metadata}
-	slots := [...]**ownerhttp.Client{&p.audit, &p.values, &p.metadata}
+	endpoints := [...]AssignmentDatabaseOpenBaoV2Endpoint{config.Values, config.Metadata}
+	slots := [...]**ownerhttp.Client{&p.values, &p.metadata}
 	seen := make(map[[sha256.Size]byte]bool, len(endpoints))
 	for i, endpoint := range endpoints {
 		transport, _, err := loadV2ControllerEndpoint(endpoint.Owner, dborderowner.DatabaseProviderProbeLifetime)
@@ -169,7 +169,7 @@ func (p *AssignmentDatabaseOpenBaoV2Ports) OpenCurrent(ctx context.Context, repo
 	AssignmentDatabaseOpenBaoV2Current, error,
 ) {
 	r := report.Receipt
-	if p == nil || p.sessions == nil || ctx == nil || ctx.Err() != nil || r.Version != kindidentity.DatabaseEnrollmentKubernetesVersion {
+	if p == nil || p.sessions == nil || p.audit == nil || ctx == nil || ctx.Err() != nil || r.Version != kindidentity.DatabaseEnrollmentKubernetesVersion {
 		return AssignmentDatabaseOpenBaoV2Current{}, dborderowner.ErrDenied
 	}
 	uids, err := p.roleUIDs(ctx)
@@ -208,18 +208,22 @@ func (p *AssignmentDatabaseOpenBaoV2Ports) OpenCurrent(ctx context.Context, repo
 	return AssignmentDatabaseOpenBaoV2Current{ValuesRole: values, MetadataRole: metadata, AuditHashRole: audit,
 		IssueValues:   issue(p.values, values, kindidentity.DatabaseCurrentBindingValues),
 		IssueMetadata: issue(p.metadata, metadata, kindidentity.DatabaseCurrentBindingMetadata),
-		HashAudit: func(ctx context.Context, input dbordereffect.OpenBaoCurrentHashInput) (dbordereffect.OpenBaoCurrentHashes, error) {
-			if input.Query.Role != audit {
-				return dbordereffect.OpenBaoCurrentHashes{}, dborderowner.ErrDenied
+		HashAudit: func(ctx context.Context, query dbordereffect.OpenBaoCurrentHashQuery) (dbordereffect.OpenBaoCurrentHashes, error) {
+			var none dbordereffect.OpenBaoCurrentHashes
+			if query.Role != audit || query.NativeRead.ReaderUID != values.UID {
+				return none, dborderowner.ErrDenied
 			}
-			t := target(input.Query.Read)
-			secret, err := p.credential(ctx, p.audit, assignmentOpenBaoV2GrantRequest{
-				ObservationID: input.Query.ObservationID, ActorUID: audit.UID, Receipt: r, Target: t, Purpose: kindidentity.DatabaseCurrentBindingAudit,
-			})
+			request := assignmentOpenBaoV2GrantRequest{ObservationID: query.ObservationID, ActorUID: audit.UID, Receipt: r,
+				Target: target(query.Read), Purpose: kindidentity.DatabaseCurrentBindingAudit, AuditRead: &query.NativeRead}
+			grant, err := p.authorizeCurrent(ctx, request)
 			if err != nil {
-				return dbordereffect.OpenBaoCurrentHashes{}, err
+				return none, err
 			}
-			return kindidentity.HashDatabaseCurrentBinding(ctx, t.Vault.Origin, p.config.OpenBaoCAFile, t.ServerSPKI, secret, input)
+			proof, err := p.revalidateCurrent(ctx, grant)
+			if err != nil {
+				return none, err
+			}
+			return p.audit.readCurrent(ctx, query, *proof)
 		},
 	}, nil
 }
@@ -228,21 +232,10 @@ func (p *AssignmentDatabaseOpenBaoV2Ports) credential(ctx context.Context, clien
 	dbordereffect.OpenBaoBindingNativeRequestCredential, error,
 ) {
 	var none dbordereffect.OpenBaoBindingNativeRequestCredential
-	id, err := uuid.NewRandom()
+	grant, err := p.authorizeCurrent(ctx, request)
 	if err != nil {
-		return none, dborderowner.ErrUnavailable
+		return none, err
 	}
-	request.ID = id.String()
-	if !request.Valid() {
-		return none, dborderowner.ErrDenied
-	}
-	key, generation := request.Target.Order.Key, request.Receipt.Generation
-	result, err := p.readControl(ctx, kindidentity.DatabaseBindingControlRequest{Kind: kindidentity.DatabaseBindingAuthorize,
-		Nonce: request.ID, Key: key, Generation: generation, Authorize: &request})
-	if err != nil || result.Grant == nil || !result.Grant.Verify(p.public, time.Now()) {
-		return none, dborderowner.ErrUnavailable
-	}
-	grant := *result.Grant
 	ctx, cancel := context.WithDeadline(ctx, grant.ExpiresAt)
 	defer cancel()
 	var secret dbordereffect.OpenBaoBindingNativeRequestCredential
@@ -251,31 +244,64 @@ func (p *AssignmentDatabaseOpenBaoV2Ports) credential(ctx context.Context, clien
 		return none, err
 	}
 	namespace := request.Target.Vault.Namespace
-	if request.Purpose == kindidentity.DatabaseCurrentBindingAudit {
-		namespace = ""
-	}
 	if err := postAssignmentOpenBaoV2(ctx, client, grant, &secret); err != nil || ctx.Err() != nil ||
 		secret.Path != path || secret.Namespace != namespace || !time.Now().Before(secret.ExpiresAt) ||
 		secret.ExpiresAt.After(grant.ExpiresAt) || len(secret.Token) == 0 || len(secret.Token) > 16<<10 || strings.TrimSpace(secret.Token) != secret.Token {
 		return none, dborderowner.ErrUnavailable
 	}
-	nonce, err := uuid.NewRandom()
-	if err != nil {
+	proof, err := p.revalidateCurrent(ctx, grant)
+	if err != nil || !time.Now().Before(secret.ExpiresAt) {
 		return none, dborderowner.ErrUnavailable
 	}
-	result, err = p.readControl(ctx, kindidentity.DatabaseBindingControlRequest{Kind: kindidentity.DatabaseBindingRevalidate,
-		Nonce: nonce.String(), Key: key, Generation: generation, Revalidate: &grant})
-	if err != nil || !result.Revalidated || ctx.Err() != nil || !time.Now().Before(secret.ExpiresAt) {
-		return none, dborderowner.ErrUnavailable
-	}
-	if result.ValidUntil.Before(secret.ExpiresAt) {
-		secret.ExpiresAt = result.ValidUntil
+	if proof.ValidUntil.Before(secret.ExpiresAt) {
+		secret.ExpiresAt = proof.ValidUntil
 	}
 	return secret, nil
 }
 
+func (p *AssignmentDatabaseOpenBaoV2Ports) authorizeCurrent(ctx context.Context, request assignmentOpenBaoV2GrantRequest) (
+	assignmentOpenBaoV2Grant, error,
+) {
+	var none assignmentOpenBaoV2Grant
+	id, err := uuid.NewRandom()
+	if err != nil {
+		return none, dborderowner.ErrUnavailable
+	}
+	request.ID = id.String()
+	if !request.Valid() {
+		return none, dborderowner.ErrDenied
+	}
+	result, err := p.readControl(ctx, kindidentity.DatabaseBindingControlRequest{Kind: kindidentity.DatabaseBindingAuthorize,
+		Nonce: request.ID, Key: request.Target.Order.Key, Generation: request.Receipt.Generation, Authorize: &request})
+	if err != nil || result.Grant == nil || !result.Grant.Verify(p.public, time.Now()) {
+		return none, dborderowner.ErrUnavailable
+	}
+	return *result.Grant, nil
+}
+
+func (p *AssignmentDatabaseOpenBaoV2Ports) revalidateCurrent(ctx context.Context, grant assignmentOpenBaoV2Grant) (
+	*assignmentOpenBaoV2ControlProof, error,
+) {
+	nonce, err := uuid.NewRandom()
+	if err != nil {
+		return nil, dborderowner.ErrUnavailable
+	}
+	request := grant.Request
+	proof, err := p.readControl(ctx, kindidentity.DatabaseBindingControlRequest{Kind: kindidentity.DatabaseBindingRevalidate,
+		Nonce: nonce.String(), Key: request.Target.Order.Key, Generation: request.Receipt.Generation, Revalidate: &grant})
+	if err != nil || !proof.Revalidated || ctx.Err() != nil {
+		return nil, dborderowner.ErrUnavailable
+	}
+	return proof, nil
+}
+
+type assignmentOpenBaoV2ControlProof struct {
+	Request                                    kindidentity.DatabaseBindingControlRequest `json:"request"`
+	*kindidentity.DatabaseBindingControlResult `json:"result"`
+}
+
 func (p *AssignmentDatabaseOpenBaoV2Ports) readControl(ctx context.Context, request kindidentity.DatabaseBindingControlRequest) (
-	*kindidentity.DatabaseBindingControlResult, error,
+	*assignmentOpenBaoV2ControlProof, error,
 ) {
 	if p == nil || p.sessions == nil || ctx == nil || ctx.Err() != nil {
 		return nil, dborderowner.ErrUnavailable
@@ -285,14 +311,20 @@ func (p *AssignmentDatabaseOpenBaoV2Ports) readControl(ctx context.Context, requ
 		return nil, dborderowner.ErrUnavailable
 	}
 	request.WriterSessionID = writer.publicationID
-	return readActiveDatabaseWriter(ctx, p.sessions, writer, func(live context.Context) (*kindidentity.DatabaseBindingControlResult, error) {
+	return readActiveDatabaseWriter(ctx, p.sessions, writer, func(live context.Context) (*assignmentOpenBaoV2ControlProof, error) {
+		writer.bindingWaits.Add(1)
+		defer writer.bindingWaits.Add(-1)
+		select {
+		case writer.bindingWake <- struct{}{}:
+		default:
+		}
 		return p.requestControl(live, request, p.sessions.bindingControl)
 	})
 }
 
 func (p *AssignmentDatabaseOpenBaoV2Ports) requestControl(ctx context.Context, request kindidentity.DatabaseBindingControlRequest,
 	submit kindidentity.DatabaseBindingControlSource,
-) (*kindidentity.DatabaseBindingControlResult, error) {
+) (*assignmentOpenBaoV2ControlProof, error) {
 	started := time.Now().UTC()
 	until := started.Add(dborderowner.DatabaseProviderProbeLifetime)
 	if request.Revalidate != nil && request.Revalidate.ExpiresAt.Before(until) {
@@ -306,7 +338,7 @@ func (p *AssignmentDatabaseOpenBaoV2Ports) requestControl(ctx context.Context, r
 	if err != nil || result == nil || ctx.Err() != nil || !result.Verify(request, p.public, time.Now()) || result.Denied {
 		return nil, dborderowner.ErrUnavailable
 	}
-	return result, nil
+	return &assignmentOpenBaoV2ControlProof{Request: request, DatabaseBindingControlResult: result}, nil
 }
 
 func postAssignmentOpenBaoV2[T any](ctx context.Context, client *ownerhttp.Client, request any, reply *T) error {
@@ -320,7 +352,7 @@ func postAssignmentOpenBaoV2[T any](ctx context.Context, client *ownerhttp.Clien
 	if err != nil {
 		return dborderowner.ErrUnavailable
 	}
-	if err := decodeStrictJSON(packet, reply, "OpenBao V2 authority reply"); err != nil {
+	if !decodeDatabaseOwnerPacket(packet, reply) {
 		return dborderowner.ErrDenied
 	}
 	return nil

@@ -165,9 +165,6 @@ spec:
             - name: http
               containerPort: 8080
               protocol: TCP
-            {{- if $databaseV2 }}
-            - {name: db-v2-audit, containerPort: 21443, protocol: TCP}
-            {{- end }}
             {{- if $migrationStage }}
             - {name: migration-stage, containerPort: {{ $migrationPort }}, protocol: TCP}
             {{- end }}
@@ -214,8 +211,6 @@ spec:
             {{- if $databaseV2 }}
             - {name: IORI_OPENBAO_DATABASE_CONTROLLER_PROFILE, value: /var/run/iori/database-v2/controller.json}
             - {name: IORI_OPENBAO_V2_AUTHORITY_PROFILE, value: /var/run/iori/database-v2/authority.json}
-            - {name: IORI_OPENBAO_V2_POD_NAME, valueFrom: {fieldRef: {fieldPath: metadata.name}}}
-            - {name: IORI_OPENBAO_V2_POD_UID, valueFrom: {fieldRef: {fieldPath: metadata.uid}}}
             {{- end }}
           volumeMounts:
             - {name: ca-api, mountPath: /var/run/iori/kind-identity/kubernetes, readOnly: true}
@@ -293,10 +288,12 @@ spec:
               - configMap:
                   name: openbao-database-v2-runtime
                   optional: true
+              {{- if $migrationStage }}
               - secret:
                   name: tls-openbao-platform-database-server
                   optional: true
                   items: [{key: tls.crt, path: server.crt}, {key: tls.key, path: server.key}]
+              {{- end }}
               - secret:
                   name: tls-openbao-platform-database-client
                   optional: true
@@ -313,7 +310,6 @@ spec:
                   name: trust-proxy-client
                   optional: true
                   items: [{key: ca.crt, path: proxy-client-ca.crt}]
-              - serviceAccountToken: {audience: "iori://kind/iori-database-current-audit", expirationSeconds: 600, path: audience-token}
         {{- end }}
         - name: ca-api
           projected:
@@ -446,7 +442,7 @@ spec:
                   audience: {{ printf "iori://kind/%s" $name | quote }}
                   expirationSeconds: 600
                   path: token
-{{- if $databaseV2 }}
+{{- if $migrationStage }}
 ---
 apiVersion: v1
 kind: Service
@@ -457,10 +453,7 @@ spec:
   type: ClusterIP
   selector: {{- toYaml $labels | nindent 4 }}
   ports:
-    - {name: db-v2-audit, port: 21443, targetPort: db-v2-audit, protocol: TCP}
-    {{- if $migrationStage }}
     - {name: migration-stage, port: {{ $migrationPort }}, targetPort: migration-stage, protocol: TCP}
-    {{- end }}
 {{- end }}
 ---
 apiVersion: networking.k8s.io/v1
@@ -472,22 +465,14 @@ spec:
   podSelector:
     matchLabels: {{- toYaml $labels | nindent 6 }}
   policyTypes: [Ingress, Egress]
-  {{- if $databaseV2 }}
+  {{- if $migrationStage }}
   ingress:
-    - from:
-        - namespaceSelector:
-            matchLabels: {kubernetes.io/metadata.name: prt-iori}
-          podSelector:
-            matchLabels: {app.kubernetes.io/name: iori-controller, app.kubernetes.io/instance: iori-controller}
-      ports: [{protocol: TCP, port: 21443}]
-    {{- if $migrationStage }}
     - from:
         - namespaceSelector:
             matchLabels: {kubernetes.io/metadata.name: prt-iori}
           podSelector:
             matchLabels: {app.kubernetes.io/name: iori-proxy, app.kubernetes.io/instance: iori-proxy}
       ports: [{protocol: TCP, port: {{ $migrationPort }}}]
-    {{- end }}
   {{- else }}
   ingress: []
   {{- end }}

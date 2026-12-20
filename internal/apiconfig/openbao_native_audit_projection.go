@@ -18,6 +18,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/PRO-Robotech/corelib/httpbody"
+
 	"github.com/PRO-Robotech/iori/internal/dbordereffect"
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
@@ -44,6 +46,7 @@ type openBaoAuditProjectionConfig struct {
 	DeviceID           string             `json:"deviceId"`
 	DeviceEpoch        string             `json:"deviceEpoch"`
 	ClockUncertainty   string             `json:"clockUncertainty"`
+	GrantPublicKeyFile string             `json:"grantPublicKeyFile,omitempty"`
 }
 
 // OpenNativeOpenBaoAuditProjection exposes only a typed projection from the
@@ -99,7 +102,17 @@ func OpenNativeOpenBaoAuditProjection(ctx context.Context, path string) (*http.S
 		return nil, nil, errors.New("could not pin the dedicated read-only OpenBao audit journal")
 	}
 	server.BaseContext = func(net.Listener) context.Context { return ctx }
-	server.Handler = cfg.handler(journal.Project, journal.ConfirmCoverage)
+	var current openBaoCurrentAuditProjection
+	if cfg.GrantPublicKeyFile != "" {
+		public, err := loadD5LeasePublicKey(cfg.GrantPublicKeyFile)
+		if err != nil || !openBaoProjectionMaterialPath(cfg.GrantPublicKeyFile) ||
+			!distinctAssignmentDatabaseFiles(nil, cfg.GrantPublicKeyFile, cfg.Listen.CertificateFile, cfg.Listen.KeyFile, cfg.Listen.ClientCAFile) {
+			_ = journal.Close()
+			return nil, nil, dborderowner.ErrUnavailable
+		}
+		current = currentOpenBaoAuditProjector(cfg.InstallationID, cfg.DeviceID, public, journal.ProjectCurrent)
+	}
+	server.Handler = cfg.handler(journal.Project, journal.ConfirmCoverage, current)
 	return server, journal.Close, nil
 }
 
@@ -154,19 +167,20 @@ func (cfg openBaoAuditProjectionConfig) listener() (*http.Server, error) {
 }
 
 func (cfg openBaoAuditProjectionConfig) handler(project func(context.Context, dbordereffect.OpenBaoAuditProjectionRequest) (dbordereffect.OpenBaoAuditProjectionResponse, error),
-	coverage func(context.Context) (time.Time, time.Time, error),
+	coverage func(context.Context) (time.Time, time.Time, error), current openBaoCurrentAuditProjection,
 ) http.Handler {
 	pin, _ := ownerFingerprint(cfg.PeerSPKISHA256)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		started := time.Now()
 		w.Header().Set("Cache-Control", "no-store")
 		path := r.URL.RequestURI()
-		if path != openBaoAuditProjectionPath && (path != openBaoAuditCoveragePath || coverage == nil) {
+		if path != openBaoAuditProjectionPath && (path != openBaoAuditCoveragePath || coverage == nil) &&
+			(path != openBaoCurrentAuditProjectionPath || current == nil) {
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
 		if !databaseOwnerPeerIdentity(cfg.PeerURI, pin, r.TLS) || !ownerhttp.PeerValidAt(*r.TLS, started) ||
-			len(r.Header.Values("Authorization")) != 0 || len(r.Header.Values("Cookie")) != 0 || len(r.Header.Values("X-Vault-Token")) != 0 {
+			len(r.Header.Values("Authorization")) != 0 || len(r.Header.Values("Proxy-Authorization")) != 0 || len(r.Header.Values("Cookie")) != 0 || len(r.Header.Values("X-Vault-Token")) != 0 {
 			w.WriteHeader(http.StatusForbidden)
 			return
 		}
@@ -183,8 +197,11 @@ func (cfg openBaoAuditProjectionConfig) handler(project func(context.Context, db
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		const limit = dbordereffect.OpenBaoAuditProjectionLimit
-		if r.ContentLength > limit {
+		limit := int64(dbordereffect.OpenBaoAuditProjectionLimit)
+		if path == openBaoCurrentAuditProjectionPath {
+			limit = assignmentOpenBaoV2PortLimit
+		}
+		if httpbody.Cap(w, r, limit) {
 			w.WriteHeader(http.StatusRequestEntityTooLarge)
 			return
 		}
@@ -194,14 +211,22 @@ func (cfg openBaoAuditProjectionConfig) handler(project func(context.Context, db
 		}
 		ctx, cancel := context.WithDeadline(r.Context(), deadline)
 		defer cancel()
-		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
+		raw, err := io.ReadAll(r.Body)
 		defer clear(raw)
 		if err != nil {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
 		var projection any
-		if path == openBaoAuditCoveragePath {
+		switch path {
+		case openBaoCurrentAuditProjectionPath:
+			var request assignmentOpenBaoV2ControlProof
+			if !decodeDatabaseOwnerPacket(raw, &request) {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			projection, err = current(ctx, request)
+		case openBaoAuditCoveragePath:
 			request, ok := cfg.coverageRequest(raw)
 			if !ok {
 				w.WriteHeader(http.StatusForbidden)
@@ -209,7 +234,7 @@ func (cfg openBaoAuditProjectionConfig) handler(project func(context.Context, db
 			}
 			coveredFrom, observed, readErr := coverage(ctx)
 			projection, err = openBaoAuditCoverageResponse{Request: request, CoveredFrom: coveredFrom, ObservedAt: observed}, readErr
-		} else {
+		default:
 			var request dbordereffect.OpenBaoAuditProjectionRequest
 			if !decodeDatabaseOwnerPacket(raw, &request) || request.Version != dbordereffect.OpenBaoAuditProjectionVersion {
 				w.WriteHeader(http.StatusBadRequest)
@@ -226,7 +251,7 @@ func (cfg openBaoAuditProjectionConfig) handler(project func(context.Context, db
 			return
 		}
 		body, err := json.Marshal(projection)
-		if err != nil || len(body) > limit {
+		if err != nil || int64(len(body)) > limit {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}

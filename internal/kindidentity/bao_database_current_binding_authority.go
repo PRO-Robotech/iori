@@ -54,15 +54,6 @@ func verifyBaoDatabaseCurrentBinding(ctx context.Context, tokens *BaoDatabaseEnr
 		if err := verifyDatabaseBindingAudit(read); err != nil {
 			return err
 		}
-		p, _ := databaseCurrentBindingProfileFor(purpose)
-		if err := checkDatabaseAuditHashPolicy(read, p.identity.Name); err != nil {
-			return err
-		}
-		data, err := read(p.identity.Path())
-		role := DatabaseEnrollmentKubernetesRole{Name: p.identity.Name, Audience: p.audience}
-		if err != nil || !matchesDatabaseProbeServiceRole(data, role, p.audience, p.uses, p.identity, databaseOfferReaderTTL) {
-			return dborderowner.ErrDenied
-		}
 		return checkDatabaseEnrollmentDeadline(ctx, assignment.ValidUntil)
 	}
 	profile, _, _, err := target.role(purpose)

@@ -54,6 +54,7 @@ type assignmentDatabaseOpenBaoAudit struct {
 type assignmentDatabaseOpenBaoAuditReader struct {
 	client    *ownerhttp.Client
 	coverage  *ownerhttp.Client
+	current   *ownerhttp.Client
 	origin    string
 	serverKey [sha256.Size]byte
 	clientKey [sha256.Size]byte
@@ -90,7 +91,14 @@ func (cfg *assignmentDatabaseOpenBaoAudit) open(budget time.Duration, claims *co
 	if err != nil {
 		return nil, errors.New("could not open the OpenBao audit coverage transport")
 	}
-	return &assignmentDatabaseOpenBaoAuditReader{client: client, coverage: coverage, origin: pin.Origin, serverKey: serverKey, clientKey: clientKey}, nil
+	transport.Path = openBaoCurrentAuditProjectionPath
+	transport.RequestLimit = assignmentOpenBaoV2PortLimit
+	current, err := ownerhttp.New(transport)
+	if err != nil {
+		return nil, errors.New("could not open the current OpenBao audit projection transport")
+	}
+	return &assignmentDatabaseOpenBaoAuditReader{client: client, coverage: coverage, current: current,
+		origin: pin.Origin, serverKey: serverKey, clientKey: clientKey}, nil
 }
 
 func (r *assignmentDatabaseOpenBaoAuditReader) bind(lifetime context.Context, owner *dborderbridge.NativeOwnerConfig) error {

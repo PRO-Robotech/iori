@@ -98,14 +98,11 @@ true
 {{- $platformTLS := include "iori.databaseOpenBaoV2TLS" (dict "mount" $mount "leaf" "client") | mustFromJson -}}
 {{- $platformKube := dict "origin" "https://kubernetes.default.svc" "caFile" "/var/run/iori/kind-identity/kubernetes/ca.crt"
            "tokenFile" "/var/run/iori/kind-identity/kubernetes/token" -}}
-{{- $platformOwner := dict "origin" (printf "https://openbao-platform-controller.prt-openbao.svc.cluster.local:%s" $port)
-         "peerUri" "spiffe://iori-kind.local/owners/openbao-platform-database" "tls" $brokerTLS -}}
 {{- $valuesOwner := dict "origin" (printf "https://iori-vault-workload-route.prt-iori.svc.cluster.local:%s" $port)
          "peerUri" "spiffe://iori-kind.local/owners/iori-proxy" "tls" $brokerTLS -}}
 {{- $metadataOwner := dict "origin" (printf "https://iori-openbao-binding-lease.prt-iori.svc.cluster.local:%s" $port)
          "peerUri" "spiffe://iori-kind.local/owners/iori-openbao-binding-lease" "tls" $brokerTLS -}}
-{{- $ports := dict "platform" (dict "owner" $platformOwner "peerSpkiSha256" (get $platformPins "openbao-platform-database-server.spki.sha256"))
-                   "values" (dict "owner" $valuesOwner "peerSpkiSha256File" (printf "%s/iori-proxy-server.spki.sha256" $mount))
+{{- $ports := dict "values" (dict "owner" $valuesOwner "peerSpkiSha256File" (printf "%s/iori-proxy-server.spki.sha256" $mount))
                    "metadata" (dict "owner" $metadataOwner "peerSpkiSha256File" (printf "%s/d5-lease-server.spki.sha256" $mount))
                    "kubernetes" $principal "grantPublicKeyFile" (printf "%s/grant.ed25519" $mount)
                    "openBaoCAFile" "/var/run/iori/kubernetes/openbao-root.crt" -}}
@@ -137,6 +134,7 @@ true
 {{- $cert := include "iori.baoProxyTLS" (dict "root" .root "leaves" (dict "openbao-audit-client" $role)) | fromJsonArray -}}
 {{- $server := dict "version" 1 "timeout" "2s" "installationId" .root.Values.installationId "deviceId" "mvp" "deviceEpoch" .epoch
             "vaultOrigin" "https://openbao.prt-openbao.svc.cluster.local:8200" "kvMount" $kv "vaultPathPrefix" (printf "%s/data/orders" $kv)
+            "grantPublicKeyFile" (printf "%s/grant.ed25519" $mount)
             "peerUri" "spiffe://iori-kind.local/ns/prt-iori/sa/iori-controller-openbao-audit" "peerSpkiSha256File" (printf "%s/client.spki.sha256" $mount)
             "listen" (dict "address" (printf ":%s" $port) "certificateFile" (printf "%s/tls.crt" $mount)
                       "keyFile" (printf "%s/tls.key" $mount) "clientCAFile" (printf "%s/client-ca.crt" $mount)) -}}
@@ -159,13 +157,12 @@ true
          "peerSpkiSha256File" (printf "%s/controller.spki.sha256" .mount)) $base -}}
 {{- $directory := dict "origin" (include "iori.databaseEnrollmentDirectoryOrigin" .root) "peerUri" "spiffe://iori-kind.local/owners/iori-api" -}}
 {{- $platformKeys := include "iori.openBaoKeysMount" .root -}}
-{{- $platformProfile := merge (dict "kubernetesTokenFile" .platformKube.tokenFile
-        "listen" (dict "address" $address "certificateFile" (printf "%s/server.crt" .mount)
-                   "keyFile" (printf "%s/server.key" .mount) "clientCAFile" $clientCA)
-        "platform" (dict "directory" (dict "owner" (merge (dict "tls" .platformTLS) $directory)) "kubernetes" .platformKube
-                           "grantSeedFile" (printf "%s/grant.seed" $platformKeys)
-                           "enrollmentLeaseSeedFile" (printf "%s/enrollment-lease.seed" $platformKeys)
-                           "enrollmentLeasePublicFile" .runtime.enrollmentLeasePublicKeyFile "auditDeviceEpoch" .public.auditEpoch)) $base -}}
+{{- $platformProfile := dict "version" 1 "installationId" .root.Values.installationId
+        "openBaoServerSpkiSha256" .serverPin "grantPublicKeyFile" .runtime.ports.grantPublicKeyFile
+        "directory" (merge (dict "tls" .platformTLS) $directory) "kubernetes" .platformKube
+        "grantSeedFile" (printf "%s/grant.seed" $platformKeys)
+        "enrollmentLeaseSeedFile" (printf "%s/enrollment-lease.seed" $platformKeys)
+        "enrollmentLeasePublicFile" .runtime.enrollmentLeasePublicKeyFile "auditDeviceEpoch" .public.auditEpoch -}}
 {{- $openBaoController := dict "enrollmentVersion" 2 "installationId" .root.Values.installationId
          "vaultPathPrefix" (printf "%s/data/orders" (include "iori.databaseBindingMount" .root))
          "openBaoServerSpkiSha256" .serverPin "directory" (merge $directory (dict "caFile" .platformTLS.caFile
@@ -247,8 +244,7 @@ true
 {{- range $entry := list
        (dict "id" "broker-observers" "namespace" "prt-iori" "actor" "iori-controller" "actorNS" "prt-iori" "accounts" (list "iori-proxy" "iori-openbao-binding-lease"))
        (dict "id" "broker-auditor" "namespace" "prt-openbao" "actor" "iori-controller" "actorNS" "prt-iori" "accounts" (list "openbao-platform-controller"))
-       (dict "id" "platform-actors" "namespace" "prt-iori" "actor" "openbao-platform-controller" "actorNS" "prt-openbao" "accounts" (list "iori-controller" "iori-proxy")
-             "public" (list "iori-certificates-public"))
+       (dict "id" "platform-actors" "namespace" "prt-iori" "actor" "openbao-platform-controller" "actorNS" "prt-openbao" "accounts" (list "iori-controller" "iori-proxy"))
        (dict "id" "platform-certificate-requester" "namespace" "prt-cert-manager" "actor" "openbao-platform-controller" "actorNS" "prt-openbao" "accounts" (list "cert-manager")) }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -261,12 +257,6 @@ rules:
     resources: [serviceaccounts]
     resourceNames: {{ $entry.accounts | toJson }}
     verbs: [get]
-  {{- if $entry.public }}
-  - apiGroups: [""]
-    resources: [configmaps]
-    resourceNames: {{ $entry.public | toJson }}
-    verbs: [get]
-  {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

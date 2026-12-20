@@ -561,7 +561,7 @@ spec:
     {{- end }}
     {{- if $databaseV2 }}
     {{- $port := include "iori.databaseOpenBaoV2Port" . }}
-    {{- range $peer, $ns := dict "iori-proxy" "prt-iori" "iori-openbao-binding-lease" "prt-iori" "openbao-platform-controller" "prt-openbao" }}
+    {{- range $peer, $ns := dict "iori-proxy" "prt-iori" "iori-openbao-binding-lease" "prt-iori" }}
     {{- include "iori.databaseOpenBaoV2NetworkRule" (dict "direction" "to" "namespace" $ns "peer" $peer "port" $port) | nindent 4 }}
     {{- end }}
     {{- include "iori.databaseOpenBaoV2NetworkRule" (dict "direction" "to" "namespace" "prt-openbao" "peer" "openbao"

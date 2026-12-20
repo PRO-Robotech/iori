@@ -198,7 +198,7 @@ func (n *loadedAssignmentDatabaseNative) factory(w *loadedAssignmentInstallation
 		}
 		b := n.profile.OpenBao
 		ports := *n.ports
-		ports.sessions = w.databaseWriterSessions
+		ports.sessions, ports.audit = w.databaseWriterSessions, w.databaseOpenBaoAudit
 		provider, err := NewAssignmentDatabaseOpenBaoV2(AssignmentDatabaseOpenBaoV2Config{
 			Vault: vault, Observer: kindidentity.DatabaseEnrollmentObserverLogin{
 				OpenBaoOrigin: projection.OpenBaoOrigin, OpenBaoCAFile: projection.OpenBaoCAFile,

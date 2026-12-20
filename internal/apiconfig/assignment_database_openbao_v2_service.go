@@ -21,47 +21,43 @@ import (
 )
 
 type assignmentOpenBaoV2AuthorityProfile struct {
-	Version                 int                                 `json:"version"`
-	Listen                  ControllerListener                  `json:"listen"`
-	PeerURI                 string                              `json:"peerUri"`
-	PeerSPKISHA256          string                              `json:"peerSpkiSha256,omitempty"`
-	PeerSPKISHA256File      string                              `json:"peerSpkiSha256File,omitempty"`
-	InstallationID          string                              `json:"installationId"`
-	OpenBaoServerSPKISHA256 string                              `json:"openBaoServerSpkiSha256"`
-	OpenBaoCAFile           string                              `json:"openBaoCAFile"`
-	KubernetesTokenFile     string                              `json:"kubernetesTokenFile"`
-	AudienceTokenFile       string                              `json:"audienceTokenFile"`
-	ActorUID                string                              `json:"actorUid"`
-	GrantPublicKeyFile      string                              `json:"grantPublicKeyFile"`
-	Platform                *assignmentOpenBaoV2PlatformProfile `json:"platform,omitempty"`
+	Version                 int                `json:"version"`
+	Listen                  ControllerListener `json:"listen"`
+	PeerURI                 string             `json:"peerUri"`
+	PeerSPKISHA256          string             `json:"peerSpkiSha256,omitempty"`
+	PeerSPKISHA256File      string             `json:"peerSpkiSha256File,omitempty"`
+	InstallationID          string             `json:"installationId"`
+	OpenBaoServerSPKISHA256 string             `json:"openBaoServerSpkiSha256"`
+	OpenBaoCAFile           string             `json:"openBaoCAFile"`
+	KubernetesTokenFile     string             `json:"kubernetesTokenFile"`
+	AudienceTokenFile       string             `json:"audienceTokenFile"`
+	ActorUID                string             `json:"actorUid"`
+	GrantPublicKeyFile      string             `json:"grantPublicKeyFile"`
 }
 
 type assignmentOpenBaoV2PlatformProfile struct {
-	Directory                 AssignmentDatabaseOpenBaoV2Endpoint       `json:"directory"`
-	GrantSeedFile             string                                    `json:"grantSeedFile"`
-	EnrollmentLeaseSeedFile   string                                    `json:"enrollmentLeaseSeedFile"`
-	EnrollmentLeasePublicFile string                                    `json:"enrollmentLeasePublicFile"`
-	AuditDeviceEpoch          string                                    `json:"auditDeviceEpoch"`
-	WriterUID                 string                                    `json:"writerUid"`
-	Kubernetes                *kindidentity.DatabaseV2RuntimeKubernetes `json:"kubernetes,omitempty"`
+	Version                   int                                      `json:"version"`
+	InstallationID            string                                   `json:"installationId"`
+	OpenBaoServerSPKISHA256   string                                   `json:"openBaoServerSpkiSha256"`
+	Directory                 ReadOwner                                `json:"directory"`
+	GrantPublicKeyFile        string                                   `json:"grantPublicKeyFile"`
+	GrantSeedFile             string                                   `json:"grantSeedFile"`
+	EnrollmentLeaseSeedFile   string                                   `json:"enrollmentLeaseSeedFile"`
+	EnrollmentLeasePublicFile string                                   `json:"enrollmentLeasePublicFile"`
+	AuditDeviceEpoch          string                                   `json:"auditDeviceEpoch"`
+	Kubernetes                kindidentity.DatabaseV2RuntimeKubernetes `json:"kubernetes"`
 }
 
-type AssignmentDatabaseOpenBaoV2AuthorityRuntime struct {
-	Server    *http.Server
-	Reconcile func(context.Context) error
-	Close     func()
-}
-
-// OpenAssignmentDatabaseOpenBaoV2Authority opens the purpose-specific
-// credential route and, for the platform, the central directory reconciler.
+// OpenAssignmentDatabaseOpenBaoV2Authority opens the values or metadata
+// credential port in the independently enrolled role owner.
 func OpenAssignmentDatabaseOpenBaoV2Authority(ctx context.Context, path string, purpose kindidentity.DatabaseCurrentBindingPurpose) (
-	*AssignmentDatabaseOpenBaoV2AuthorityRuntime, error,
+	*http.Server, error,
 ) {
 	if ctx == nil || ctx.Err() != nil {
 		return nil, dborderowner.ErrUnavailable
 	}
 	switch purpose {
-	case kindidentity.DatabaseCurrentBindingValues, kindidentity.DatabaseCurrentBindingMetadata, kindidentity.DatabaseCurrentBindingAudit:
+	case kindidentity.DatabaseCurrentBindingValues, kindidentity.DatabaseCurrentBindingMetadata:
 	default:
 		return nil, dborderowner.ErrInvalid
 	}
@@ -74,19 +70,9 @@ func OpenAssignmentDatabaseOpenBaoV2Authority(ctx context.Context, path string, 
 	if err := decodeStrictJSON(raw, &cfg, "OpenBao V2 authority profile"); err != nil {
 		return nil, err
 	}
-	if (purpose == kindidentity.DatabaseCurrentBindingAudit) != (cfg.Platform != nil) {
-		return nil, dborderowner.ErrInvalid
-	}
-	var errSource error
-	if cfg.Platform != nil && cfg.Platform.Kubernetes != nil {
-		if cfg.PeerSPKISHA256 != "" || cfg.PeerSPKISHA256File != "" || cfg.Platform.WriterUID != "" || !cfg.Platform.Kubernetes.Valid() {
-			return nil, dborderowner.ErrInvalid
-		}
-		cfg.PeerSPKISHA256, errSource = cfg.Platform.Kubernetes.IoriPin(ctx, kindidentity.DatabaseV2BrokerClientPin)
-	}
 	peerPin, err := assignmentDatabaseOpenBaoV2Pin(cfg.PeerSPKISHA256, cfg.PeerSPKISHA256File)
 	serverPin, pinErr := ownerFingerprint(cfg.OpenBaoServerSPKISHA256)
-	if err != nil || errSource != nil || pinErr != nil || peerPin == ([sha256.Size]byte{}) || serverPin == ([sha256.Size]byte{}) || serverPin == peerPin ||
+	if err != nil || pinErr != nil || peerPin == ([sha256.Size]byte{}) || serverPin == ([sha256.Size]byte{}) || serverPin == peerPin ||
 		cfg.Version != 1 || !jwsv1.ValidID(cfg.InstallationID) || !ownerhttp.ValidPeerURI(cfg.PeerURI) || (cfg.ActorUID != "" && !jwsv1.ValidJTI(cfg.ActorUID)) ||
 		!distinctAssignmentDatabaseFiles(nil, path, cfg.OpenBaoCAFile, cfg.KubernetesTokenFile, cfg.AudienceTokenFile, cfg.GrantPublicKeyFile,
 			cfg.Listen.CertificateFile, cfg.Listen.KeyFile, cfg.Listen.ClientCAFile) {
@@ -121,14 +107,6 @@ func OpenAssignmentDatabaseOpenBaoV2Authority(ctx context.Context, path string, 
 	login := kindidentity.DatabaseCurrentBindingLogin{Purpose: purpose, ActorUID: cfg.ActorUID, Projection: kindidentity.DatabaseOfferReadConfig{
 		OpenBaoOrigin: databaseOpenBaoOrigin, OpenBaoCAFile: cfg.OpenBaoCAFile, KubernetesTokenFile: cfg.KubernetesTokenFile,
 		OfferTokenFile: cfg.AudienceTokenFile, PodName: podName, PodUID: podUID}}
-	var authority *assignmentOpenBaoV2Authority
-	release := func() {}
-	if cfg.Platform != nil {
-		authority, release, err = cfg.openPlatform(ctx, serverPin)
-		if err != nil {
-			return nil, err
-		}
-	}
 	consumer := newAssignmentOpenBaoV2GrantConsumer(purpose, cfg.InstallationID, serverPin, public,
 		func(ctx context.Context, target kindidentity.DatabaseCurrentBindingTarget, uid string, until time.Time) (dbordereffect.OpenBaoBindingNativeRequestCredential, error) {
 			if login.ActorUID != "" && uid != login.ActorUID {
@@ -141,40 +119,46 @@ func OpenAssignmentDatabaseOpenBaoV2Authority(ctx context.Context, path string, 
 	server.BaseContext = func(net.Listener) context.Context { return ctx }
 	server.SetKeepAlivesEnabled(false)
 	server.Handler = assignmentOpenBaoV2AuthorityHandler(cfg.PeerURI, peerPin, consumer)
-	runtime := &AssignmentDatabaseOpenBaoV2AuthorityRuntime{Server: server, Close: release}
-	if authority != nil {
-		runtime.Reconcile = authority.reconcile
-	}
-	return runtime, nil
+	return server, nil
 }
 
-func (cfg assignmentOpenBaoV2AuthorityProfile) openPlatform(ctx context.Context, serverPin [sha256.Size]byte) (*assignmentOpenBaoV2Authority, func(), error) {
-	p := cfg.Platform
-	if p.Directory.Owner.Origin != kindidentity.DatabaseEnrollmentDirectoryOrigin || p.Directory.Owner.PeerURI != kindidentity.DatabaseEnrollmentDirectoryServerURI {
-		return nil, nil, dborderowner.ErrDenied
+// OpenAssignmentDatabaseOpenBaoV2Platform loads the existing platform
+// controller's directory reconciler. It opens no serving endpoint.
+func OpenAssignmentDatabaseOpenBaoV2Platform(ctx context.Context, path string) (func(context.Context) error, func(), error) {
+	if ctx == nil || ctx.Err() != nil {
+		return nil, nil, dborderowner.ErrUnavailable
 	}
-	transport, _, err := loadV2ControllerEndpoint(p.Directory.Owner, dborderowner.DatabaseProviderProbeLifetime)
+	raw, err := readMaterial(path, maxConfigSize, false)
+	if err != nil {
+		return nil, nil, dborderowner.ErrUnavailable
+	}
+	defer clear(raw)
+	var p assignmentOpenBaoV2PlatformProfile
+	if err := decodeStrictJSON(raw, &p, "OpenBao V2 platform profile"); err != nil {
+		return nil, nil, err
+	}
+	serverPin, err := ownerFingerprint(p.OpenBaoServerSPKISHA256)
+	if err != nil || serverPin == ([sha256.Size]byte{}) || p.Version != 1 || !jwsv1.ValidID(p.InstallationID) ||
+		p.Directory.Origin != kindidentity.DatabaseEnrollmentDirectoryOrigin || p.Directory.PeerURI != kindidentity.DatabaseEnrollmentDirectoryServerURI ||
+		!jwsv1.ValidJTI(p.AuditDeviceEpoch) || !p.Kubernetes.Valid() ||
+		!distinctAssignmentDatabaseFiles(nil, path, p.GrantPublicKeyFile, p.GrantSeedFile, p.EnrollmentLeaseSeedFile, p.EnrollmentLeasePublicFile,
+			p.Directory.TLS.CAFile, p.Directory.TLS.CertificateFile, p.Directory.TLS.KeyFile, p.Kubernetes.CAFile, p.Kubernetes.TokenFile) {
+		return nil, nil, dborderowner.ErrInvalid
+	}
+	transport, _, err := loadV2ControllerEndpoint(p.Directory, dborderowner.DatabaseProviderProbeLifetime)
 	if err != nil {
 		return nil, nil, err
 	}
-	if p.Kubernetes != nil {
-		if p.Directory.PeerSPKISHA256 != "" || p.Directory.PeerSPKISHA256File != "" {
-			return nil, nil, dborderowner.ErrInvalid
-		}
-		p.Directory.PeerSPKISHA256, err = p.Kubernetes.IoriPin(ctx, kindidentity.DatabaseEnrollmentAPIServerPin)
-		if err != nil {
-			return nil, nil, err
-		}
+	fingerprint, err := p.Kubernetes.IoriPin(ctx, kindidentity.DatabaseEnrollmentAPIServerPin)
+	if err != nil {
+		return nil, nil, err
 	}
-	peer, err := assignmentDatabaseOpenBaoV2Pin(p.Directory.PeerSPKISHA256, p.Directory.PeerSPKISHA256File)
-	if err != nil || peer == ([sha256.Size]byte{}) || peer == serverPin || !jwsv1.ValidJTI(p.AuditDeviceEpoch) ||
-		(p.Kubernetes == nil && !jwsv1.ValidJTI(p.WriterUID)) ||
-		!distinctAssignmentDatabaseFiles([]string{cfg.GrantPublicKeyFile, cfg.OpenBaoCAFile, cfg.KubernetesTokenFile, cfg.AudienceTokenFile},
-			p.GrantSeedFile, p.EnrollmentLeaseSeedFile, p.EnrollmentLeasePublicFile) {
-		return nil, nil, dborderowner.ErrInvalid
+	peer, err := ownerFingerprint(fingerprint)
+	if err != nil || peer == ([sha256.Size]byte{}) || peer == serverPin {
+		return nil, nil, dborderowner.ErrDenied
 	}
 	transport.PeerSPKISHA256 = peer
-	grantSeed, grantPublic, err := loadD5LeaseSigningKey(p.GrantSeedFile, cfg.GrantPublicKeyFile)
+	grantSeed, grantPublic, err := loadD5LeaseSigningKey(p.GrantSeedFile, p.GrantPublicKeyFile)
 	if err != nil {
 		return nil, nil, dborderowner.ErrUnavailable
 	}
@@ -191,12 +175,12 @@ func (cfg assignmentOpenBaoV2AuthorityProfile) openPlatform(ctx context.Context,
 	if err != nil {
 		return nil, nil, err
 	}
-	s := &assignmentOpenBaoV2Authority{directory: transport, auditEpoch: p.AuditDeviceEpoch, installation: cfg.InstallationID, writerUID: p.WriterUID,
+	s := &assignmentOpenBaoV2Authority{directory: transport, auditEpoch: p.AuditDeviceEpoch, installation: p.InstallationID, readWriterUID: p.Kubernetes.WriterUID,
 		server: serverPin, verify: verify, grant: ed25519.NewKeyFromSeed(grantSeed), lease: ed25519.NewKeyFromSeed(leaseSeed)}
-	if p.Kubernetes != nil {
-		s.readWriterUID = p.Kubernetes.WriterUID
+	s.readValuesUID = func(ctx context.Context) (string, error) {
+		return p.Kubernetes.RoleUID(ctx, kindidentity.DatabaseCurrentBindingValues)
 	}
-	return s, func() {
+	return s.reconcile, func() {
 		stop()
 		clear(s.grant)
 		clear(s.lease)

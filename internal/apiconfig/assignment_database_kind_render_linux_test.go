@@ -149,7 +149,7 @@ func TestRenderedKindNativeDatabaseProfiles(t *testing.T) {
 	if ports.Values.Owner.Origin != "https://iori-vault-workload-route.prt-iori.svc.cluster.local:21443" {
 		t.Fatal("the rendered binding value reader uses an unexpected authority")
 	}
-	ports.Platform.Owner.TLS, ports.Values.Owner.TLS, ports.Metadata.Owner.TLS = controllerTLS, controllerTLS, controllerTLS
+	ports.Values.Owner.TLS, ports.Metadata.Owner.TLS = controllerTLS, controllerTLS
 	ports.Values.PeerSPKISHA256File = admission.ServingPinFile
 	metadataPin := sha256.Sum256([]byte("synthetic installed binding lease SPKI"))
 	ports.Metadata.PeerSPKISHA256File = writeFile(t, dir, filepath.Base(ports.Metadata.PeerSPKISHA256File), []byte(hex.EncodeToString(metadataPin[:])), 0600)

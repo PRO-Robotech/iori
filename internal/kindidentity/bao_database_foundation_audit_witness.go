@@ -126,8 +126,7 @@ func readDatabaseFoundationAuditWitness(ctx context.Context, auditor platformKub
 	}
 	read := func(path string) (map[string]any, error) { return readBaoAudit(ctx, auditor, path) }
 	available := verifyPinnedDatabaseBindingAudit(read, file) == nil &&
-		reconcileDatabaseBindingAuditHashRole(ctx, auditor, writer) == nil &&
-		reconcileDatabaseCurrentAuditRole(ctx, auditor, writer) == nil
+		reconcileDatabaseBindingAuditHashRole(ctx, auditor, writer) == nil
 	return databaseFoundationAuditWitness(request, digest, started, available)
 }
 
