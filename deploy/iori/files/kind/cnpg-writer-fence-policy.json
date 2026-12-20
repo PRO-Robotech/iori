@@ -1,0 +1,166 @@
+{
+  "failurePolicy": "Fail",
+  "matchConstraints": {
+    "matchPolicy": "Exact",
+    "resourceRules": [
+      {
+        "apiGroups": [
+          "admissionregistration.k8s.io"
+        ],
+        "apiVersions": [
+          "v1"
+        ],
+        "operations": [
+          "CREATE",
+          "UPDATE",
+          "DELETE"
+        ],
+        "resources": [
+          "validatingwebhookconfigurations"
+        ],
+        "scope": "Cluster"
+      },
+      {
+        "apiGroups": [
+          ""
+        ],
+        "apiVersions": [
+          "v1"
+        ],
+        "operations": [
+          "CREATE",
+          "UPDATE",
+          "DELETE"
+        ],
+        "resourceNames": [
+          "iori-cnpg-writer-fence-canary"
+        ],
+        "resources": [
+          "configmaps"
+        ],
+        "scope": "Namespaced"
+      },
+      {
+        "apiGroups": [
+          "apiregistration.k8s.io"
+        ],
+        "apiVersions": [
+          "v1"
+        ],
+        "operations": [
+          "CREATE",
+          "UPDATE",
+          "DELETE"
+        ],
+        "resources": [
+          "apiservices"
+        ],
+        "scope": "Cluster"
+      },
+      {
+        "apiGroups": [
+          "apiextensions.k8s.io"
+        ],
+        "apiVersions": [
+          "v1"
+        ],
+        "operations": [
+          "CREATE",
+          "UPDATE",
+          "DELETE"
+        ],
+        "resourceNames": [
+          "clusters.postgresql.cnpg.io",
+          "databases.postgresql.cnpg.io",
+          "databaseroles.postgresql.cnpg.io"
+        ],
+        "resources": [
+          "customresourcedefinitions"
+        ],
+        "scope": "Cluster"
+      },
+      {
+        "apiGroups": [
+          ""
+        ],
+        "apiVersions": [
+          "v1"
+        ],
+        "operations": [
+          "CREATE",
+          "UPDATE",
+          "DELETE"
+        ],
+        "resourceNames": [
+          "iori-controller-native-create"
+        ],
+        "resources": [
+          "services"
+        ],
+        "scope": "Namespaced"
+      },
+      {
+        "apiGroups": [
+          ""
+        ],
+        "apiVersions": [
+          "v1"
+        ],
+        "operations": [
+          "CREATE",
+          "UPDATE",
+          "DELETE"
+        ],
+        "resourceNames": [
+          "prt-cnpg",
+          "prt-iori"
+        ],
+        "resources": [
+          "namespaces",
+          "namespaces/finalize"
+        ],
+        "scope": "Cluster"
+      }
+    ],
+    "namespaceSelector": {},
+    "objectSelector": {}
+  },
+  "validations": [
+    {
+      "expression": "request.resource.resource != 'validatingwebhookconfigurations' || object == null || object.metadata.name == 'iori-controller-cnpg-create' || !dyn(object).webhooks.exists(h, h.name == 'cnpg-create.iori.pro-robotech.io' || (has(h.clientConfig.service) && h.clientConfig.service.namespace == 'prt-iori' && h.clientConfig.service.name == 'iori-controller-native-create' && has(h.clientConfig.service.path) && h.clientConfig.service.path == '/validate-cnpg-create'))",
+      "message": "CNPG writer webhook name and route are reserved",
+      "reason": "Forbidden"
+    },
+    {
+      "expression": "!((request.resource.group == 'admissionregistration.k8s.io' && request.resource.resource == 'validatingwebhookconfigurations') && (request.name == 'iori-controller-cnpg-create' || (object != null && object.metadata.name == 'iori-controller-cnpg-create') || (oldObject != null && oldObject.metadata.name == 'iori-controller-cnpg-create'))) || ((object != null && size(dyn(object).webhooks) == 1 && dyn(object).webhooks[0].name == 'cnpg-create.iori.pro-robotech.io' && (dyn(object).webhooks[0].clientConfig.service.name == 'iori-controller-native-create' && dyn(object).webhooks[0].clientConfig.service.namespace == 'prt-iori' && dyn(object).webhooks[0].clientConfig.service.path == '/validate-cnpg-create' && dyn(object).webhooks[0].clientConfig.service.port == 443 && !has(dyn(object).webhooks[0].clientConfig.url))) && ((request.operation == 'CREATE' && oldObject == null && (!has(dyn(object).webhooks[0].clientConfig.caBundle) || size(dyn(object).webhooks[0].clientConfig.caBundle) == 0)) || (request.operation == 'UPDATE' && request.userInfo.username == 'system:serviceaccount:prt-cert-manager:cert-manager-cainjector' && oldObject != null && size(dyn(oldObject).webhooks) == 1 && (!has(dyn(oldObject).webhooks[0].clientConfig.caBundle) || size(dyn(oldObject).webhooks[0].clientConfig.caBundle) == 0) && has(dyn(object).webhooks[0].clientConfig.caBundle) && size(dyn(object).webhooks[0].clientConfig.caBundle) > 0 && dyn(oldObject).webhooks[0].name == dyn(object).webhooks[0].name && dyn(oldObject).webhooks[0].rules == dyn(object).webhooks[0].rules && dyn(oldObject).webhooks[0].failurePolicy == dyn(object).webhooks[0].failurePolicy && dyn(oldObject).webhooks[0].matchPolicy == dyn(object).webhooks[0].matchPolicy && dyn(oldObject).webhooks[0].sideEffects == dyn(object).webhooks[0].sideEffects && dyn(oldObject).webhooks[0].timeoutSeconds == dyn(object).webhooks[0].timeoutSeconds && dyn(oldObject).webhooks[0].admissionReviewVersions == dyn(object).webhooks[0].admissionReviewVersions && ((!has(dyn(oldObject).webhooks[0].namespaceSelector) && !has(dyn(object).webhooks[0].namespaceSelector)) || (has(dyn(oldObject).webhooks[0].namespaceSelector) && has(dyn(object).webhooks[0].namespaceSelector) && dyn(oldObject).webhooks[0].namespaceSelector == dyn(object).webhooks[0].namespaceSelector)) && ((!has(dyn(oldObject).webhooks[0].objectSelector) && !has(dyn(object).webhooks[0].objectSelector)) || (has(dyn(oldObject).webhooks[0].objectSelector) && has(dyn(object).webhooks[0].objectSelector) && dyn(oldObject).webhooks[0].objectSelector == dyn(object).webhooks[0].objectSelector)) && ((!has(dyn(oldObject).webhooks[0].matchConditions) && !has(dyn(object).webhooks[0].matchConditions)) || (has(dyn(oldObject).webhooks[0].matchConditions) && has(dyn(object).webhooks[0].matchConditions) && dyn(oldObject).webhooks[0].matchConditions == dyn(object).webhooks[0].matchConditions)) && dyn(oldObject).webhooks[0].clientConfig.service == dyn(object).webhooks[0].clientConfig.service && ((!has(oldObject.metadata.annotations) && !has(object.metadata.annotations)) || (has(oldObject.metadata.annotations) && has(object.metadata.annotations) && oldObject.metadata.annotations == object.metadata.annotations)) && ((!has(oldObject.metadata.labels) && !has(object.metadata.labels)) || (has(oldObject.metadata.labels) && has(object.metadata.labels) && oldObject.metadata.labels == object.metadata.labels)) && ((!has(oldObject.metadata.ownerReferences) && !has(object.metadata.ownerReferences)) || (has(oldObject.metadata.ownerReferences) && has(object.metadata.ownerReferences) && oldObject.metadata.ownerReferences == object.metadata.ownerReferences)) && ((!has(oldObject.metadata.finalizers) && !has(object.metadata.finalizers)) || (has(oldObject.metadata.finalizers) && has(object.metadata.finalizers) && oldObject.metadata.finalizers == object.metadata.finalizers)))))",
+      "message": "CNPG writer webhook is sealed after its first cert-manager CA injection",
+      "reason": "Forbidden"
+    },
+    {
+      "expression": "!(request.resource.group == '' && request.resource.resource == 'configmaps' && request.namespace == 'prt-cnpg' && request.name == 'iori-cnpg-writer-fence-canary') || request.operation == 'CREATE'",
+      "message": "CNPG writer fence canary is sealed",
+      "messageExpression": "object != null && has(object.metadata.annotations) && 'iori.pro-robotech.io/writer-fence-probe' in object.metadata.annotations ? 'CNPG writer fence canary ' + object.metadata.annotations['iori.pro-robotech.io/writer-fence-probe'] : 'CNPG writer fence canary is sealed'",
+      "reason": "Forbidden"
+    },
+    {
+      "expression": "request.resource.group != 'apiregistration.k8s.io' || object == null || dyn(object).spec.group != 'postgresql.cnpg.io' || !has(dyn(object).spec.service)",
+      "message": "CNPG writer uses the native API server",
+      "reason": "Forbidden"
+    },
+    {
+      "expression": "request.resource.group != 'apiextensions.k8s.io' || request.operation == 'CREATE' || (object != null && oldObject != null && dyn(object).spec == dyn(oldObject).spec)",
+      "message": "CNPG writer API schema is sealed",
+      "reason": "Forbidden"
+    },
+    {
+      "expression": "request.resource.resource != 'services' || request.namespace != 'prt-iori' || request.operation == 'CREATE' || (object != null && oldObject != null && dyn(object).spec == dyn(oldObject).spec)",
+      "message": "CNPG writer admission Service is sealed",
+      "reason": "Forbidden"
+    },
+    {
+      "expression": "request.resource.resource != 'namespaces' || request.operation == 'CREATE' || (request.operation == 'UPDATE' && (!has(request.subResource) || request.subResource == '') && object != null && oldObject != null && !has(object.metadata.deletionTimestamp) && object.metadata.uid == oldObject.metadata.uid)",
+      "message": "CNPG writer infrastructure namespace lifetime is sealed",
+      "reason": "Forbidden"
+    }
+  ]
+}

@@ -1,0 +1,95 @@
+{{- $orders := .Values.databaseOrder | default dict -}}
+{{- $fence := get $orders "kindWriterFence" -}}
+{{- if and (hasKey $orders "kindWriterFence") (not (kindIs "bool" $fence)) -}}
+  {{- fail "databaseOrder.kindWriterFence must be a boolean" -}}
+{{- end -}}
+{{- if $fence -}}
+{{- if not (and (eq .Release.Namespace "prt-iori") (eq .Release.Name "iori") .Release.IsInstall
+                (include "iori.managedCNPGQualification" .)) -}}
+  {{- fail "Kind writer fence requires the initial Iori release and managed CNPG qualification" -}}
+{{- end -}}
+{{- $spec := .Files.Get "files/kind/cnpg-writer-fence-policy.json" | mustFromJson -}}
+{{- $name := "iori-cnpg-writer-fence" -}}
+{{- $reader := dict "kind" "ServiceAccount" "name" "openbao-platform-controller" "namespace" "prt-openbao" -}}
+{{- $canary := "iori-cnpg-writer-fence-canary" -}}
+{{- $metadata := dict "labels" (dict "app.kubernetes.io/managed-by" "Helm") "annotations"
+              (dict "meta.helm.sh/release-name" "iori" "meta.helm.sh/release-namespace" "prt-iori") }}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $name }}
+  {{- $metadata | toYaml | nindent 2 }}
+spec: {{- $spec | toYaml | nindent 2 }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ $name }}
+  {{- $metadata | toYaml | nindent 2 }}
+spec: {policyName: {{ $name }}, validationActions: [Audit, Deny]}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $canary }}
+  namespace: prt-cnpg
+  {{- $metadata | toYaml | nindent 2 }}
+immutable: true
+data: {purpose: writer-fence-canary}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $name }}
+  namespace: prt-cnpg
+rules:
+  - {apiGroups: [""], resources: [configmaps], resourceNames: [{{ $canary }}], verbs: [get, patch]}
+  - {apiGroups: [""], resources: [configmaps], resourceNames: [iori-cnpg-native-audit-epoch, iori-cnpg-qualification-public], verbs: [get]}
+  - {apiGroups: [""], resources: [serviceaccounts], resourceNames: [iori-cnpg-qualification-capture], verbs: [get]}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $name }}
+  namespace: prt-cnpg
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $name }}}
+subjects: [{{ $reader | toJson }}]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $name }}-service
+  namespace: prt-iori
+rules:
+  - {apiGroups: [""], resources: [services], resourceNames: [iori-controller-native-create], verbs: [get]}
+  - {apiGroups: [""], resources: [serviceaccounts], resourceNames: [iori-controller], verbs: [get]}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $name }}-service
+  namespace: prt-iori
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $name }}-service}
+subjects: [{{ $reader | toJson }}]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ $name }}
+rules:
+  - {apiGroups: [admissionregistration.k8s.io], resources: [validatingadmissionpolicies, validatingadmissionpolicybindings], resourceNames: [{{ $name }}], verbs: [get]}
+  - {apiGroups: [admissionregistration.k8s.io], resources: [validatingwebhookconfigurations], resourceNames: [iori-controller-cnpg-create], verbs: [get]}
+  - {apiGroups: [""], resources: [namespaces], resourceNames: [prt-cnpg, prt-iori], verbs: [get]}
+  - {apiGroups: [apiextensions.k8s.io], resources: [customresourcedefinitions], resourceNames: [clusters.postgresql.cnpg.io, databases.postgresql.cnpg.io, databaseroles.postgresql.cnpg.io], verbs: [get]}
+  - {apiGroups: [apiregistration.k8s.io], resources: [apiservices], resourceNames: [v1.postgresql.cnpg.io], verbs: [get]}
+  - {apiGroups: [rbac.authorization.k8s.io], resources: [clusterroles], resourceNames: ["iori-kyverno:admission-controller", "iori-kyverno:admission-controller:core", view], verbs: [get]}
+  - {apiGroups: [rbac.authorization.k8s.io], resources: [clusterrolebindings], resourceNames: ["iori-kyverno:admission-controller", "iori-kyverno:admission-controller:view"], verbs: [get]}
+  - {nonResourceURLs: [/metrics], verbs: [get]}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ $name }}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: {{ $name }}}
+subjects: [{{ $reader | toJson }}]
+{{- end }}

@@ -1,6 +1,11 @@
 certificateProfile: full
 adapterImage: ''
 kyverno:
+  features:
+    generateValidatingAdmissionPolicy:
+      enabled: false
+    generateMutatingAdmissionPolicy:
+      enabled: false
   admissionController:
     createSelfSignedCert: false
     certManager:

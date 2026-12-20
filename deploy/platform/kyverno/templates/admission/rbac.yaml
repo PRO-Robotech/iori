@@ -1,4 +1,4 @@
-# Admission RBAC from the pinned upstream Kyverno 3.10.0 chart with webhooksCleanup disabled.
+# Admission RBAC from Kyverno 3.10.0. Policy generation is enabled explicitly.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -34,13 +34,18 @@ rules:
     resources: [customresourcedefinitions]
     verbs: [get]
   - apiGroups: [admissionregistration.k8s.io]
-    resources:
-      - mutatingwebhookconfigurations
-      - validatingadmissionpolicies
-      - validatingadmissionpolicybindings
-      - mutatingadmissionpolicies
-      - mutatingadmissionpolicybindings
+    resources: [mutatingwebhookconfigurations]
     verbs: [create, delete, get, list, patch, update, watch, deletecollection]
+  {{- $features := mergeOverwrite (deepCopy .Values.kyverno.features) (.Values.kyverno.admissionController.featuresOverride | default dict) }}
+  {{- range $kind, $feature := dict "validating" $features.generateValidatingAdmissionPolicy "mutating" $features.generateMutatingAdmissionPolicy }}
+  - apiGroups: [admissionregistration.k8s.io]
+    resources: [{{ $kind }}admissionpolicies, {{ $kind }}admissionpolicybindings]
+    {{- if $feature.enabled }}
+    verbs: [create, delete, get, list, patch, update, watch, deletecollection]
+    {{- else }}
+    verbs: [get, list, watch]
+    {{- end }}
+  {{- end }}
   # Preserve Fail webhooks when the last admission controller shuts down.
   - apiGroups: [admissionregistration.k8s.io]
     resources: [validatingwebhookconfigurations]

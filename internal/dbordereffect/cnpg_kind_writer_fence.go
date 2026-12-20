@@ -1,0 +1,188 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package dbordereffect
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/sha256"
+	"crypto/x509"
+	"fmt"
+	"net/http"
+	"sync"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/PRO-Robotech/iori/internal/dborderowner"
+)
+
+// The stock Kind profile relies on a singleton API server and an ordinary
+// Helm-owned VAP. The installation owner and Kubernetes control plane are
+// trusted to retain the policy and its dependencies until the writer drains.
+// Kubernetes deliberately exempts VAP and VAPBinding administration from VAP.
+const (
+	CNPGKindWriterFencePolicy     = "iori-cnpg-writer-fence"
+	CNPGKindWriterFenceWebhook    = "cnpg-create.iori.pro-robotech.io"
+	cnpgKindWriterFenceVWC        = "iori-controller-cnpg-create"
+	cnpgKindWriterFenceService    = "iori-controller-native-create"
+	cnpgKindWriterFenceCanary     = CNPGKindWriterFencePolicy + "-canary"
+	cnpgKindWriterFencePolicyHash = "46cbea6d6423eb6e930b64fa9143615748f746c111227433db39481ab96a6e79"
+)
+
+type CNPGKindWriterFenceConfig struct {
+	APIServer        CNPGWriterGuardAPIServer
+	ProcessStart     time.Time
+	Namespace        NamespaceTarget
+	WebhookCA        []byte
+	KubernetesCAFile string
+	KubernetesRoots  *x509.CertPool
+	Timeout          time.Duration
+	Credentials      func(context.Context) (string, error)
+	SigningKey       ed25519.PrivateKey
+}
+
+// CNPGKindWriterFence attests the exact policy and its protected dependencies
+// from a separate installation identity. The collector and writer retain their
+// own complete VWC inventory checks, including preexisting conflicting names.
+type CNPGKindWriterFence struct {
+	cfg      CNPGKindWriterFenceConfig
+	client   *http.Client
+	checks   chan struct{}
+	mu       sync.Mutex
+	stopped  bool
+	interval CNPGWriterGuardFenceInterval
+	snapshot cnpgKindFenceSnapshot
+}
+
+func NewCNPGKindWriterFence(cfg CNPGKindWriterFenceConfig) (*CNPGKindWriterFence, error) {
+	if cfg.Namespace.Namespace != cnpgInfrastructureNamespace || cfg.Namespace != cnpgInstallationNamespace(cfg.Namespace) ||
+		cfg.Namespace.ClusterID != "iori-kind" || !cnpgWriterGuardNamespaceValid(cfg.Namespace) ||
+		!cfg.APIServer.valid() || cfg.ProcessStart.IsZero() || cfg.ProcessStart.After(time.Now()) ||
+		len(cfg.WebhookCA) == 0 || len(cfg.WebhookCA) > maxReviewSize || !x509.NewCertPool().AppendCertsFromPEM(cfg.WebhookCA) ||
+		cfg.KubernetesCAFile == "" || cfg.Timeout <= 0 || cfg.Timeout > cnpgWriterGuardMaxExchange ||
+		cfg.Credentials == nil || !validIssuanceSigningKey(cfg.SigningKey) {
+		return nil, dborderowner.ErrInvalid
+	}
+	client, err := cnpgWriterGuardClient(cfg.APIServer, cfg.KubernetesCAFile, cfg.KubernetesRoots)
+	if err != nil {
+		return nil, err
+	}
+	cfg.SigningKey = bytes.Clone(cfg.SigningKey)
+	cfg.WebhookCA = bytes.Clone(cfg.WebhookCA)
+	return &CNPGKindWriterFence{cfg: cfg, client: client, checks: make(chan struct{}, 1)}, nil
+}
+
+// StopIssuing closes the signer and returns the last signed horizon, if any.
+// Keep the protected route in force while dispatch stops, writer CREATE
+// authorization is revoked, outstanding requests drain and the horizon passes.
+// Allow for the full maximum interval if the authority ended without reporting.
+func (f *CNPGKindWriterFence) StopIssuing() time.Time {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.stopped = true
+	clear(f.cfg.SigningKey)
+	return f.interval.ValidUntil
+}
+
+func (f *CNPGKindWriterFence) ReadFence(ctx context.Context, query CNPGWriterGuardFenceQuery) (CNPGWriterGuardFenceObservation, []byte, error) {
+	var empty CNPGWriterGuardFenceObservation
+	if ctx == nil || query.APIServer != f.cfg.APIServer || query.Namespace != f.cfg.Namespace ||
+		query.Writer.Username != cnpgInstallationWriter || query.WebhookName != CNPGKindWriterFenceWebhook ||
+		query.Revision.Name != cnpgKindWriterFenceVWC {
+		return empty, nil, dborderowner.ErrDenied
+	}
+	ctx, cancel := context.WithTimeout(ctx, f.cfg.Timeout)
+	defer cancel()
+	select {
+	case f.checks <- struct{}{}:
+		defer func() { <-f.checks }()
+	case <-ctx.Done():
+		return empty, nil, dborderowner.ErrUnavailable
+	}
+	f.mu.Lock()
+	stopped := f.stopped
+	f.mu.Unlock()
+	if stopped || ctx.Err() != nil {
+		return empty, nil, dborderowner.ErrUnavailable
+	}
+	token, err := f.cfg.Credentials(ctx)
+	if err != nil || len(token) > maxCNPGWriterBearerBytes || !cnpgWriterBearer.MatchString(token) {
+		return empty, nil, dborderowner.ErrUnavailable
+	}
+	reader := cnpgKindFenceReader{origin: f.cfg.APIServer.Origin, client: f.client, token: token}
+	snapshot, err := f.check(ctx, reader, query)
+	if err != nil {
+		return empty, nil, err
+	}
+	now := time.Now().UTC()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.stopped || ctx.Err() != nil {
+		return empty, nil, dborderowner.ErrUnavailable
+	}
+	if f.interval.ID != "" && f.snapshot != snapshot {
+		// A new installation must be enrolled after the previous physical fence
+		// is drained. Never bridge a replacement with another signing interval.
+		f.stopped = true
+		clear(f.cfg.SigningKey)
+		return empty, nil, dborderowner.ErrDenied
+	}
+	interval := f.interval
+	if !now.Add(cnpgAuditClockSkew).Before(interval.ValidUntil) {
+		id, err := uuid.NewRandom()
+		if err != nil {
+			return empty, nil, dborderowner.ErrUnavailable
+		}
+		interval = CNPGWriterGuardFenceInterval{Mechanism: CNPGWriterGuardOperationalFence, ID: id.String(),
+			ActiveSince: now, ValidUntil: now.Add(cnpgWriterGuardMaxLease)}
+	}
+	observation := CNPGWriterGuardFenceObservation{Query: query, Interval: interval, ObservedAt: now}
+	body, err := CNPGWriterGuardFenceProofBody(observation)
+	if err != nil {
+		return empty, nil, err
+	}
+	f.interval, f.snapshot = interval, snapshot
+	return observation, ed25519.Sign(f.cfg.SigningKey, body), nil
+}
+
+func (f *CNPGKindWriterFence) check(ctx context.Context, reader cnpgKindFenceReader,
+	query CNPGWriterGuardFenceQuery,
+) (cnpgKindFenceSnapshot, error) {
+	var empty cnpgKindFenceSnapshot
+	if err := reader.confirmProcess(ctx, f.cfg.ProcessStart); err != nil {
+		return empty, err
+	}
+	before, err := reader.protection(ctx)
+	if err != nil {
+		return empty, err
+	}
+	if err := reader.confirmCanary(ctx, before.canary); err != nil {
+		return empty, err
+	}
+	snapshot, qualifier, err := reader.checkDependencies(ctx, query)
+	if err != nil {
+		return empty, err
+	}
+	endpoint := CNPGWriterGuardWebhookEndpoint{ServiceNamespace: "prt-iori", ServiceName: cnpgKindWriterFenceService,
+		ServicePort: 443, CABundleSHA256: sha256.Sum256(f.cfg.WebhookCA)}
+	raw, _, err := reader.object(ctx, cnpgWriterGuardVWCPath, cnpgVWCVersion, "ValidatingWebhookConfiguration", "", cnpgKindWriterFenceVWC)
+	if err != nil {
+		return empty, err
+	}
+	revision, err := VerifyCNPGQualificationWebhook(raw, query.Namespace, qualifier, cnpgKindWriterFenceVWC, CNPGKindWriterFenceWebhook, endpoint)
+	if err != nil || revision != query.Revision {
+		return empty, fmt.Errorf("CNPG writer fence webhook revision: %w", dborderowner.ErrDenied)
+	}
+	after, err := reader.protection(ctx)
+	if err != nil || before != after {
+		return empty, fmt.Errorf("CNPG writer fence protection changed across its probe: %w", dborderowner.ErrDenied)
+	}
+	if err := reader.confirmProcess(ctx, f.cfg.ProcessStart); err != nil {
+		return empty, err
+	}
+	snapshot.policyUID, snapshot.bindingUID, snapshot.canaryUID, snapshot.revision = after.policy.uid, after.binding.uid, after.canary.uid, revision
+	return snapshot, nil
+}

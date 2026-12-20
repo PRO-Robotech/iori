@@ -270,7 +270,13 @@ class NamespaceChartTests(unittest.TestCase):
             meta = doc["metadata"]
             key = doc["kind"], meta["name"]
             expected_namespace = DATABASE_V2_PEER_NAMESPACES.get(key, item.namespace) if domain == "iori" else item.namespace
-            if managed and meta.get("namespace") == "prt-cnpg":
+            fence = managed and (values or {}).get("databaseOrder", {}).get("kindWriterFence") is True
+            if fence and meta.get("namespace") == "prt-cnpg" and key in {
+                ("ConfigMap", "iori-cnpg-writer-fence-canary"), ("Role", "iori-cnpg-writer-fence"),
+                ("RoleBinding", "iori-cnpg-writer-fence"),
+            }:
+                pass
+            elif managed and meta.get("namespace") == "prt-cnpg":
                 self.assertIn(doc["kind"], {"Role", "RoleBinding"})
                 self.assertRegex(meta["name"], r"^iori-(?:cnpg-qualify-[0-9a-f]{24}|managed-cnpg-qualification-(?:reader|activation)|cnpg-(?:native-writer|item-request))$")
             else:
@@ -1201,6 +1207,23 @@ class NamespaceChartTests(unittest.TestCase):
         self.assertEqual(condition["name"], guard.removeprefix("iori-cnpg-"))
         self.assertIn(actor_uid, condition["expression"])
         self.assertTrue(condition["expression"].startswith("!((request.operation") or condition["expression"].startswith("!(request.operation"))
+        fence_name = "iori-cnpg-writer-fence"
+        self.assertNotIn(("ValidatingAdmissionPolicy", fence_name), docs)
+        values["databaseOrder"]["kindWriterFence"] = True
+        fenced = self.render_database_qualification(values)
+        policy = fenced["ValidatingAdmissionPolicy", fence_name]["spec"]
+        self.assertEqual(policy, json.loads((SOURCE / "deploy/iori/files/kind/cnpg-writer-fence-policy.json").read_text()))
+        self.assertIn("system:serviceaccount:prt-cert-manager:cert-manager-cainjector", policy["validations"][1]["expression"])
+        self.assertEqual(fenced["ValidatingAdmissionPolicyBinding", fence_name]["spec"],
+                         {"policyName": fence_name, "validationActions": ["Audit", "Deny"]})
+        self.assertTrue(fenced["ConfigMap", fence_name + "-canary"]["immutable"])
+        self.assertEqual(fenced["Role", fence_name]["rules"][0], {
+            "apiGroups": [""], "resources": ["configmaps"], "resourceNames": [fence_name + "-canary"], "verbs": ["get", "patch"],
+        })
+        self.assertTrue(all(rule["verbs"] == ["get"] and ("resourceNames" in rule or rule.get("nonResourceURLs") == ["/metrics"])
+                            for rule in fenced["ClusterRole", fence_name]["rules"]))
+        self.assertEqual(fenced["ClusterRoleBinding", fence_name]["subjects"],
+                         [{"kind": "ServiceAccount", "name": "openbao-platform-controller", "namespace": "prt-openbao"}])
         documents[base + "configmaps/" + profile_name]["immutable"] = False
         self.render_database_qualification(values, error="requires short-lived actor credentials and the distinct immutable installation profile")
 
@@ -2337,6 +2360,15 @@ class NamespaceChartTests(unittest.TestCase):
         self.assertEqual(set(docs["ConfigMap", "iori-zot-admission-ca"]["data"]), {"docker-config.json"})
         self.assertIn('"name": "trust-zot-server"', json.dumps(docs["Deployment", "kyverno-admission-controller"]))
         self.assertEqual(sum(1 for kind, _ in docs if kind == "Deployment"), 4)
+        core = docs["ClusterRole", "iori-kyverno:admission-controller:core"]["rules"]
+        policy_roles = {resource: rule["verbs"] for rule in core for resource in rule["resources"] if "admissionpolic" in resource}
+        self.assertEqual(policy_roles, {resource: ["get", "list", "watch"] for resource in (
+            "validatingadmissionpolicies", "validatingadmissionpolicybindings", "mutatingadmissionpolicies", "mutatingadmissionpolicybindings",
+        )})
+        admission = docs["Deployment", "kyverno-admission-controller"]["spec"]["template"]["spec"]["containers"]
+        args = next(container["args"] for container in admission if container["name"] == "kyverno")
+        self.assertIn("--generateValidatingAdmissionPolicy=false", args)
+        self.assertIn("--generateMutatingAdmissionPolicy=false", args)
 
     def test_zot(self):
         docs = self.render("zot", values={"carrierDigest": "sha256:" + "c" * 64, "toolingImage": IMAGE})
