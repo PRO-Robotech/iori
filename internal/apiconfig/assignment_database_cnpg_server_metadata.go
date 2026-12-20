@@ -175,11 +175,23 @@ func (p databaseQualificationCaptureEnrollment) bindLocalServerMetadata(cnpg *As
 	}
 	credential := effectTokenFile(p.DryRunTokenFile, true)
 	cnpg.serverCertificate = func(ctx context.Context, query dborderbridge.CNPGServerCertificateQuery) (dbordereffect.CNPGMaterialRevision, error) {
+		var revision dbordereffect.CNPGMaterialRevision
 		profile, err := cnpg.qualificationReader(query.Namespace)
+		if err != nil {
+			return revision, err
+		}
+		if p.materialGrants == nil {
+			return profile.ReadServerSecretMetadata(ctx, query, credential)
+		}
+		err = p.materialGrants.withOrder(ctx, query.Order, query.Namespace, cnpgMaterialTLSGrant, func(ctx context.Context) error {
+			var err error
+			revision, err = profile.ReadServerSecretMetadata(ctx, query, credential)
+			return err
+		})
 		if err != nil {
 			return dbordereffect.CNPGMaterialRevision{}, err
 		}
-		return profile.ReadServerSecretMetadata(ctx, query, credential)
+		return revision, nil
 	}
 	return nil
 }

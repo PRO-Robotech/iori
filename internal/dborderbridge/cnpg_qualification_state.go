@@ -125,7 +125,7 @@ func (r *CNPGQualificationStateReader) Read(ctx context.Context, order dborderow
 		return state, dborderowner.ErrDenied
 	}
 	var tlsSecretUID string
-	if profile.AccountCA != (dbordereffect.CNPGAccountCAEnrollment{}) {
+	if !qualification.Closed && profile.AccountCA != (dbordereffect.CNPGAccountCAEnrollment{}) {
 		if cfg.ReadServerTLSSecretUID == nil {
 			return state, dborderowner.ErrUnavailable
 		}

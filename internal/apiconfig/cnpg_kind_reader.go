@@ -150,6 +150,18 @@ func (r *cnpgKindReader) openCapture(ctx context.Context, pins map[string]string
 		p.DryRunTokenFile != cnpgKindAuditKube+"token" || p.Read.CapturePublicKeyFile != cnpgKindAuditProfile+"capture.ed25519" {
 		return nil, dborderowner.ErrDenied
 	}
+	cnpg, err := LoadAssignmentDatabaseCNPG(p.CNPGFile)
+	if err != nil {
+		return nil, err
+	}
+	if cnpg.file.Kubernetes.Origin != r.audit.epoch.APIServer.Origin || cnpg.serverPin != r.audit.epoch.APIServer.SPKISHA256 ||
+		cnpg.file.Kubernetes.NamespaceUID != r.audit.epoch.Namespace.NamespaceUID {
+		return nil, dborderowner.ErrDenied
+	}
+	p.materialGrants, err = newCNPGMaterialGrants(cnpg, p.DryRunTokenFile)
+	if err != nil {
+		return nil, err
+	}
 	handler, err := p.protectedCaptureHandler(r.audit, cnpgKindAuditFile, caller)
 	if err != nil {
 		return nil, err

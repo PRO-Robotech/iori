@@ -165,6 +165,17 @@ func cnpgOrderPlanClusterName(namespace NamespaceTarget, order dborderowner.Effe
 	return "iori-" + nameDigest[:24] + "-pg", nil
 }
 
+// CNPGMaterialTargetForOrder derives the names used by a native order and
+// its exact Kubernetes read grants.
+func CNPGMaterialTargetForOrder(namespace NamespaceTarget, order dborderowner.EffectOrder) (CNPGMaterialTarget, error) {
+	cluster, err := cnpgOrderPlanClusterName(namespace, order)
+	if err != nil {
+		return CNPGMaterialTarget{}, err
+	}
+	return CNPGMaterialTarget{ClusterName: cluster, DatabaseName: cluster + cnpgDatabaseSuffix,
+		RuntimeRoleName: cluster + cnpgRuntimeSuffix, Database: cnpgApplicationDB, DatabaseOwner: cnpgMigrationUser, RuntimeRole: cnpgRuntimeUser}, nil
+}
+
 // Draft renders the order's deterministic coordinates. Account-root drafts
 // require an independent TLS Secret UID read before qualification can submit
 // them for dry-run or seal them in a signed approval.
@@ -176,15 +187,13 @@ func (r *CNPGOrderPlanRenderer) draft(order dborderowner.EffectOrder, tlsSecretU
 	if r == nil {
 		return CNPGOrderPlanDraft{}, dborderowner.ErrInvalid
 	}
-	cluster, err := cnpgOrderPlanClusterName(r.profile.Namespace, order)
+	target, err := CNPGMaterialTargetForOrder(r.profile.Namespace, order)
 	if err != nil {
 		return CNPGOrderPlanDraft{}, err
 	}
+	cluster := target.ClusterName
 	draft := CNPGOrderPlanDraft{Order: order, ProfileDigest: r.profileDigest, ApprovalFile: cluster + ".json",
-		Objects: make([]CNPGCreateObject, cnpgResourceCount), MaterialTarget: CNPGMaterialTarget{
-			ClusterName: cluster, DatabaseName: cluster + cnpgDatabaseSuffix, RuntimeRoleName: cluster + cnpgRuntimeSuffix,
-			Database: cnpgApplicationDB, DatabaseOwner: cnpgMigrationUser, RuntimeRole: cnpgRuntimeUser,
-		}}
+		Objects: make([]CNPGCreateObject, cnpgResourceCount), MaterialTarget: target}
 	clusterSpec := r.profile.clusterSpec()
 	var trustAnnotation string
 	if r.profile.AccountCA != (CNPGAccountCAEnrollment{}) {

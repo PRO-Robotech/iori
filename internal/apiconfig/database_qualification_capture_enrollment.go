@@ -43,6 +43,7 @@ type databaseQualificationCaptureEnrollment struct {
 	CaptureSeedFile    string                                     `json:"captureSeedFile"`
 	DryRunTokenFile    string                                     `json:"dryRunTokenFile"`
 	ServerMetadata     bool                                       `json:"serverMetadata,omitempty"`
+	materialGrants     *cnpgMaterialGrants
 }
 
 func (p databaseQualificationCaptureEnrollment) mount(server *http.Server, audit *cnpgAuditCutAuthority, auditFile string,
