@@ -270,7 +270,7 @@ func TestRegistryRejectsScopeAndActiveObjectSubstitutions(t *testing.T) {
 func TestStrictWireSnapshot(t *testing.T) {
 	empty := encode(t, New())
 	const emptyV1 = `{"version":1,"tenants":{},"routes":{},"revoked":{}}`
-	if string(empty) != emptyV1 {
+	if string(empty) != emptyV1+"\n" {
 		t.Fatalf("initial ConfigMap payload = %s", empty)
 	}
 	first := fixtureBinding(1)

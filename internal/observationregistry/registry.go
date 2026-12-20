@@ -18,6 +18,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
 	"github.com/PRO-Robotech/iori/internal/nativecreate"
+	"github.com/PRO-Robotech/iori/internal/observationregistry/contract"
 	"github.com/PRO-Robotech/iori/internal/spec"
 )
 
@@ -35,12 +36,7 @@ var (
 	ErrTenantExhausted = errors.New("VictoriaLogs tenant numbers exhausted")
 )
 
-// Tenant holds the two positive VictoriaLogs tenant numbers. ProjectID denotes
-// an Iori Application within the numbered Account.
-type Tenant struct {
-	AccountID uint32 `json:"account_number"`
-	ProjectID uint32 `json:"project_number"`
-}
+type Tenant = contract.Tenant
 
 type reservation struct {
 	ProjectID string `json:"project_id"`
@@ -108,7 +104,9 @@ func Decode(data []byte) (*Registry, error) {
 	return registry, nil
 }
 
-// Encode emits one deterministic, size-bounded v1 JSON document.
+// Encode emits one deterministic, size-bounded v1 JSON line. Vector consumes
+// each Kubernetes projected-volume replacement as a complete record. Without
+// LF, the file source would keep the new snapshot pending until another write.
 func (r *Registry) Encode() ([]byte, error) {
 	if !r.initialized() {
 		return nil, ErrInvalid
@@ -117,10 +115,10 @@ func (r *Registry) Encode() ([]byte, error) {
 	if err != nil {
 		return nil, ErrInvalid
 	}
-	if len(data) >= MaxBytes {
+	if len(data)+1 >= MaxBytes {
 		return nil, ErrTooLarge
 	}
-	return data, nil
+	return append(data, '\n'), nil
 }
 
 func (r *Registry) initialized() bool {

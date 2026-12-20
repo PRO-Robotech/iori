@@ -20,7 +20,7 @@ import (
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
-	"github.com/PRO-Robotech/iori/internal/observationregistry"
+	"github.com/PRO-Robotech/iori/internal/observationregistry/contract"
 	"github.com/PRO-Robotech/iori/internal/store"
 )
 
@@ -49,13 +49,13 @@ type Config struct {
 
 // TenantResolver reads a reserved tenant for the authorized address. An
 // unreserved application has no observations. It must never use tenant 0:0.
-type TenantResolver func(context.Context, store.Address) (observationregistry.Tenant, bool, error)
+type TenantResolver func(context.Context, store.Address) (contract.Tenant, bool, error)
 
 // ApplicationTenant carries either a local reservation for direct VictoriaLogs
 // reads or the lookup identity required by a legacy resolver.
 type ApplicationTenant struct {
 	AccountID, ApplicationID string
-	Victoria                 observationregistry.Tenant
+	Victoria                 contract.Tenant
 }
 
 type Client struct {
@@ -166,7 +166,7 @@ func (c *Client) PostForm(ctx context.Context, form url.Values, tenant *Applicat
 		request.Header.Set("AccountID", strconv.FormatUint(uint64(tenant.Victoria.AccountID), 10))
 		request.Header.Set("ProjectID", strconv.FormatUint(uint64(tenant.Victoria.ProjectID), 10))
 	} else if tenant != nil {
-		if tenant.AccountID == "" || tenant.ApplicationID == "" || tenant.Victoria != (observationregistry.Tenant{}) {
+		if tenant.AccountID == "" || tenant.ApplicationID == "" || tenant.Victoria != (contract.Tenant{}) {
 			return nil, ErrUnavailable
 		}
 		request.Header.Set("X-Iori-Account-Id", tenant.AccountID)
