@@ -63,6 +63,7 @@ type cnpgAuditCutAuthority struct {
 	kind        *dbordereffect.CNPGKindAuditWindow
 	guard       *cnpgKindGuardService
 	password    *cnpgKindPasswordWriter
+	kindReady   func(context.Context) bool
 	epoch       dbordereffect.CNPGNativeAuditCoverageEpoch
 	webhookName string
 	signingKey  ed25519.PrivateKey
@@ -152,7 +153,7 @@ func (a *cnpgAuditCutAuthority) serveOps(w http.ResponseWriter, r *http.Request)
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
-	if r.URL.Path == "/readyz" && !a.intakeReady() {
+	if r.URL.Path == "/readyz" && (!a.intakeReady() || (a.kindReady != nil && !a.kindReady(r.Context()))) {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}

@@ -189,6 +189,10 @@ func (b cnpgKindAuditBootstrap) open(ctx context.Context) ([]*http.Server, *cnpg
 	if err != nil {
 		return nil, nil, err
 	}
+	tenantPKI, err := loadCNPGKindTenantPKI(cnpgKindAuditRoot + "config/tenant-pki.json")
+	if err != nil {
+		return nil, nil, err
+	}
 	k, err := plane.open(ctx, 5*time.Second)
 	if err != nil {
 		return nil, nil, err
@@ -224,6 +228,7 @@ func (b cnpgKindAuditBootstrap) open(ctx context.Context) ([]*http.Server, *cnpg
 		return nil, nil, err
 	}
 	a := &cnpgAuditCutAuthority{epoch: k.epoch, webhookName: dbordereffect.CNPGKindWriterFenceWebhook, kind: window, signingKey: cut}
+	a.kindReady = func(ctx context.Context) bool { return k.tenantPKIReady(ctx, tenantPKI) }
 	a.password = &cnpgKindPasswordWriter{peer: k, audit: window}
 	a.guard = &cnpgKindGuardService{open: func(ctx context.Context) (*dbordereffect.CNPGGuardWitness, error) {
 		return k.guardWitness(ctx, window, keys)

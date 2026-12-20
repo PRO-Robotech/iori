@@ -79,7 +79,7 @@ class KindDatabaseInstallNetworkTests(cnpg.KindCNPGChartTests):
         self.server.documents[f"/api/v1/namespaces/kube-system/pods/{mirror_name}"] = self.mirror
         self.server.documents[API_SLICE]["endpoints"][0]["addresses"] = [address]
 
-    def render_stages(self, node, address):
+    def render_stages(self, node, address, *, override_iori_node=True):
         self.rename_control_plane(node, address)
         openbao = self.render_openbao("iori-database", cnpgWriterFence={
             "enabled": True, "installationId": "iori-mvp", "controlPlaneNode": node,
@@ -118,7 +118,8 @@ class KindDatabaseInstallNetworkTests(cnpg.KindCNPGChartTests):
         self.pki = pki
         with patch.object(fixture.applications, "API_BACKEND", address), patch.object(fixture.applications, "API_ORIGIN", f"https://{address}:6443"):
             iori_values = self.iori_inputs()
-        iori_values["kindApplication"]["nodeName"] = node
+        if override_iori_node:
+            iori_values["kindApplication"]["nodeName"] = node
         iori_values["databaseOrder"] = {"nativeRuntime": True, "managedQualification": True, "kindWriterFence": True}
         openbao_public = self.install_public_openbao()
         self.render_database_qualification(iori_values, error="requires the immutable enrollment ConfigMap prt-cnpg/iori-cnpg-native-audit-epoch")
@@ -263,7 +264,7 @@ class KindDatabaseInstallNetworkTests(cnpg.KindCNPGChartTests):
                       iori["RoleBinding", "iori-managed-cnpg-qualification-reader-writer"]["subjects"])
 
     def test_default_kind_install_uses_live_node_and_endpoint(self):
-        self.render_stages(cnpg.NODE, cnpg.ADDRESS)
+        self.render_stages(cnpg.NODE, cnpg.ADDRESS, override_iori_node=False)
 
 
 if __name__ == "__main__":

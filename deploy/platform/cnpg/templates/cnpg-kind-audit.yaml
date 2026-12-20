@@ -58,6 +58,12 @@
 {{- end -}}
 {{- $nodeCIDR := printf "%s/32" $address -}}
 {{- $authority := dict "version" 2 "kind" (dict "node" $nodeName "nodeUid" $nodeUid "address" $address "podUid" $mirrorUid) -}}
+{{- $tenantIssuer := "bao-iori-cnpg-tenant-server" -}}
+{{- $issuerAuth := dict "mountPath" "/v1/auth/k8s-kind" "role" $tenantIssuer "serviceAccountRef" (dict "name" $tenantIssuer) -}}
+{{- $issuerVault := dict "server" "https://openbao.prt-openbao.svc.cluster.local:8200" "path" "pki-iori-postgres/sign/iori-cnpg-tenant-server"
+      "auth" (dict "kubernetes" $issuerAuth) "caBundle" (include "iori.trust.pem" "openbao-server.ca.crt" | b64enc) -}}
+{{- $tenantPKI := dict "caSha256" (include "iori.trust.pem" "root.crt" | sha256sum)
+      "issuerSpecSha256" (dict "vault" $issuerVault | mustToJson | sha256sum) -}}
 {{- $epoch := "iori-cnpg-native-audit-epoch" -}}
 {{- $public := "iori-cnpg-qualification-public" -}}
 {{- $owned := dict "labels" (dict "app.kubernetes.io/managed-by" "Helm")
@@ -65,6 +71,8 @@
 {{- $roleRules := dict
       $namespace (list (dict "apiGroups" (list "") "resources" (list "configmaps") "resourceNames" (list $epoch $public) "verbs" (list "get" "patch"))
                       (dict "apiGroups" (list "") "resources" (list "configmaps") "resourceNames" (list "iori-cnpg-qualification-profile") "verbs" (list "get"))
+                      (dict "apiGroups" (list "") "resources" (list "secrets") "resourceNames" (list "iori-cnpg-server-ca") "verbs" (list "get"))
+                      (dict "apiGroups" (list "cert-manager.io") "resources" (list "issuers") "resourceNames" (list $tenantIssuer) "verbs" (list "get"))
                       (dict "apiGroups" (list "") "resources" (list "serviceaccounts") "resourceNames" (list $name "cnpg") "verbs" (list "get")))
       "kube-system" (list (dict "apiGroups" (list "") "resources" (list "pods") "resourceNames" (list $mirrorName) "verbs" (list "get")))
       "prt-openbao" (list (dict "apiGroups" (list "") "resources" (list "configmaps")
@@ -82,6 +90,7 @@ metadata:
 immutable: true
 data:
   authority.json: {{ $authority | mustToJson | quote }}
+  tenant-pki.json: {{ $tenantPKI | mustToJson | quote }}
 ---
 apiVersion: v1
 kind: ConfigMap
@@ -210,7 +219,9 @@ spec:
           configMap:
             name: iori-cnpg-kind-audit-config
             defaultMode: 0400
-            items: [{key: authority.json, path: authority.json}]
+            items:
+              - {key: authority.json, path: authority.json}
+              - {key: tenant-pki.json, path: tenant-pki.json}
         - name: tls
           projected:
             defaultMode: 0400

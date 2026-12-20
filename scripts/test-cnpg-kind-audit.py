@@ -4,6 +4,7 @@
 """Render the managed CNPG Kind auditor with an isolated Kubernetes API."""
 
 from copy import deepcopy
+from hashlib import sha256
 from importlib.util import module_from_spec, spec_from_file_location
 import json
 from pathlib import Path
@@ -98,6 +99,12 @@ class KindCNPGChartTests(fixture.NamespaceChartTests):
         self.assertEqual(json.loads(config["data"]["authority.json"]), {
             "version": 2, "kind": {"node": NODE, "nodeUid": NODE_UID, "address": ADDRESS, "podUid": MIRROR_UID},
         })
+        issuer = resources["Issuer", NAMESPACE, "bao-iori-cnpg-tenant-server"]
+        issuer_spec = json.dumps(issuer["spec"], sort_keys=True, separators=(",", ":")).encode()
+        self.assertEqual(json.loads(config["data"]["tenant-pki.json"]), {
+            "caSha256": sha256(self.pki["data"]["root.crt"].encode()).hexdigest(),
+            "issuerSpecSha256": sha256(issuer_spec).hexdigest(),
+        })
         self.assertEqual(resources["Service", NAMESPACE, CAPTURE]["spec"]["ports"], [
             {"name": "reader", "targetPort": "reader", "port": 18447, "protocol": "TCP"},
         ])
@@ -106,6 +113,9 @@ class KindCNPGChartTests(fixture.NamespaceChartTests):
         self.assertFalse(pod["automountServiceAccountToken"])
         container, = pod["containers"]
         self.assertEqual(container["args"], ["cnpg-audit-cut", "--config", f"{MOUNT}/config/authority.json"])
+        conf = next(volume["configMap"] for volume in pod["volumes"] if volume["name"] == "config")
+        self.assertEqual(conf["items"], [{"key": "authority.json", "path": "authority.json"},
+                                         {"key": "tenant-pki.json", "path": "tenant-pki.json"}])
         self.assertEqual([port["containerPort"] for port in container["ports"]], [18447, 18081])
         self.assertEqual(pod["securityContext"]["runAsUser"], 0)
         self.assertEqual(container["securityContext"], {
@@ -133,7 +143,8 @@ class KindCNPGChartTests(fixture.NamespaceChartTests):
     def test_kind_audit_limits_rbac_and_network(self):
         resources = self.render_kind_mode()
         expected_names = {
-            NAMESPACE: {"iori-cnpg-native-audit-epoch", "iori-cnpg-qualification-public", "iori-cnpg-qualification-profile", CAPTURE, "cnpg"},
+            NAMESPACE: {"iori-cnpg-native-audit-epoch", "iori-cnpg-qualification-public", "iori-cnpg-qualification-profile", CAPTURE, "cnpg",
+                        "iori-cnpg-server-ca", "bao-iori-cnpg-tenant-server"},
             "prt-openbao": {"openbao-database-v2-public", "openbao-database-v2-endpoints", "openbao-platform-controller"},
             "kube-system": {MIRROR},
         }
@@ -147,6 +158,11 @@ class KindCNPGChartTests(fixture.NamespaceChartTests):
             for rule in role["rules"]:
                 allowed = ["get", "patch"] if set(rule["resourceNames"]) == {"iori-cnpg-native-audit-epoch", "iori-cnpg-qualification-public"} else ["get"]
                 self.assertEqual(rule["verbs"], allowed)
+        local = resources["Role", NAMESPACE, AUDIT_ROLE]["rules"]
+        self.assertEqual([rule for rule in local if "secrets" in rule["resources"] or "issuers" in rule["resources"]], [
+            {"apiGroups": [""], "resources": ["secrets"], "resourceNames": ["iori-cnpg-server-ca"], "verbs": ["get"]},
+            {"apiGroups": ["cert-manager.io"], "resources": ["issuers"], "resourceNames": ["bao-iori-cnpg-tenant-server"], "verbs": ["get"]},
+        ])
         self.assertEqual(resources["ClusterRole", NAMESPACE, AUDIT_ROLE]["rules"], [
             {"apiGroups": [""], "resources": ["namespaces"], "resourceNames": [NAMESPACE], "verbs": ["get"]},
             {"apiGroups": ["admissionregistration.k8s.io"], "resources": ["validatingwebhookconfigurations"], "verbs": ["list"]},
