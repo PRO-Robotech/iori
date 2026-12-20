@@ -4,21 +4,15 @@
   {{- fail "Application publication requires the application-publisher release in prt-oci-publish" -}}
 {{- end -}}
 {{- $adapter := required "application-publisher.adapterImage is required" .Values.adapterImage -}}
-{{- $tooling := required "application-publisher.toolingImage is required" .Values.toolingImage -}}
 {{- $hostnamePart := `[a-z0-9]+([a-z0-9-]*[a-z0-9])?` -}}
 {{- $repositoryPart := `[a-z0-9]+(([._]|__|-+)[a-z0-9]+)*` -}}
 {{- $imagePattern := printf `^%s(\.%s)*(:[1-9][0-9]{0,4})?(/%s)+@sha256:[a-f0-9]{64}$` $hostnamePart $hostnamePart $repositoryPart -}}
-{{- range $image := list $adapter $tooling -}}
-  {{- if or (gt (len $image) 512) (not (regexMatch $imagePattern $image)) -}}
-    {{- fail "application-publisher adapter and tooling images must be exact registry references pinned by SHA-256" -}}
-  {{- end -}}
-  {{- $authority := splitList ":" (first (splitList "/" $image)) -}}
-  {{- if and (eq (len $authority) 2) (gt (int (last $authority)) 65535) -}}
-    {{- fail "application-publisher adapter and tooling registries require a valid port" -}}
-  {{- end -}}
+{{- if or (gt (len $adapter) 512) (not (regexMatch $imagePattern $adapter)) -}}
+  {{- fail "application-publisher adapter image must be an exact registry reference pinned by SHA-256" -}}
 {{- end -}}
-{{- if not (hasSuffix "/iori-launch-init-publisher-tools@sha256:9175dca89d06299c41885ba7d1c20d6e7038acb91258e98ad6153a341cb38545" $tooling) -}}
-  {{- fail "application-publisher requires the pinned launcher publication tooling image" -}}
+{{- $authority := splitList ":" (first (splitList "/" $adapter)) -}}
+{{- if and (eq (len $authority) 2) (gt (int (last $authority)) 65535) -}}
+  {{- fail "application-publisher adapter registry requires a valid port" -}}
 {{- end -}}
 {{- $ipv4 := `((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])` -}}
 {{- $literalIPv4 := printf `^%s$` $ipv4 -}}
@@ -143,7 +137,7 @@ metadata:
 immutable: true
 data:
   source-ca.crt: {{ $sourceCA | quote }}
-  server.json: {{ dict "installationId" "iori-mvp" "registry" $source "apiEndpoint" (printf "%s:%d" $apiBackend $apiPort) "adapterImage" $adapter "toolingImage" $tooling "carrierDigest" $carrierDigest | mustToJson | quote }}
+  server.json: {{ dict "installationId" "iori-mvp" "registry" $source "apiEndpoint" (printf "%s:%d" $apiBackend $apiPort) "adapterImage" $adapter "carrierDigest" $carrierDigest | mustToJson | quote }}
 ---
 apiVersion: v1
 kind: ServiceAccount
@@ -262,23 +256,10 @@ spec:
         runAsGroup: 65532
         fsGroup: 65532
         seccompProfile: {type: RuntimeDefault}
-      initContainers:
-        - name: stage-adapter
-          image: {{ $adapter | quote }}
-          args: [install-application-publisher]
-          securityContext:
-            allowPrivilegeEscalation: false
-            readOnlyRootFilesystem: true
-            capabilities: {drop: [ALL]}
-          resources:
-            requests: {cpu: 10m, memory: 32Mi}
-            limits: {cpu: 250m, memory: 192Mi}
-          volumeMounts:
-            - {name: binary, mountPath: /work}
       containers:
         - name: {{ $name }}
-          image: {{ $tooling | quote }}
-          command: [/inputs/adapter/iori-adapter]
+          image: {{ $adapter | quote }}
+          command: [/iori-adapter]
           args: [application-publisher]
           ports:
             - {name: readiness, containerPort: 8080, protocol: TCP}
@@ -295,7 +276,6 @@ spec:
             requests: {cpu: 75m, memory: 192Mi}
             limits: {cpu: 750m, memory: 512Mi}
           volumeMounts:
-            - {name: binary, mountPath: /inputs/adapter, readOnly: true}
             - {name: config, mountPath: /inputs/config, readOnly: true}
             - {name: kubernetes, mountPath: /inputs/kubernetes, readOnly: true}
             - {name: import, mountPath: /inputs/import, readOnly: true}
@@ -305,10 +285,7 @@ spec:
             - {name: carrier-signer, mountPath: /inputs/signer, readOnly: true}
             - {name: signer-trust, mountPath: /inputs/signer-trust, readOnly: true}
             - {name: zot-identity, mountPath: /inputs/zot-identity, readOnly: true}
-            - {name: work, mountPath: /work}
       volumes:
-        - name: binary
-          emptyDir: {medium: Memory, sizeLimit: 128Mi}
         - name: config
           configMap:
             name: {{ $name }}-config
@@ -366,5 +343,3 @@ spec:
                   path: token
                   audience: https://zot.prt-zot.svc.cluster.local:5000/platform-publisher
                   expirationSeconds: 600
-        - name: work
-          emptyDir: {medium: Memory, sizeLimit: 256Mi}

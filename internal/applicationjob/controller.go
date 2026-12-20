@@ -32,7 +32,6 @@ type Config struct {
 	Registry     string
 	APIEndpoint  string
 	AdapterImage string
-	ToolingImage string
 }
 
 type Controller struct {
@@ -58,10 +57,8 @@ func (cfg Config) validate() error {
 		!applicationpublish.ValidRegistry(cfg.Registry) || cfg.Installation == "" {
 		return errors.New("invalid application publisher registry or Kubernetes API pin")
 	}
-	for _, image := range []string{cfg.AdapterImage, cfg.ToolingImage} {
-		if _, err := spec.ParseImage(image); err != nil {
-			return errors.New("application publisher worker images must be pinned by SHA-256")
-		}
+	if _, err := spec.ParseImage(cfg.AdapterImage); err != nil {
+		return errors.New("application publisher worker image must be pinned by SHA-256")
 	}
 	return nil
 }

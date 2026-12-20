@@ -1,6 +1,5 @@
 certificateProfile: full
 adapterImage: ''
-toolingImage: ''
 source:
   registry: ''
   caPEM: ''

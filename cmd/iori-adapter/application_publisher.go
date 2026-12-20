@@ -17,7 +17,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/PRO-Robotech/iori/internal/adapterstage"
 	"github.com/PRO-Robotech/iori/internal/applicationjob"
 	"github.com/PRO-Robotech/iori/internal/applicationpublish"
 	"github.com/PRO-Robotech/iori/internal/kindpublisher"
@@ -28,8 +27,6 @@ func runApplicationPublisher(ctx context.Context, args []string, stderr io.Write
 	switch {
 	case len(args) == 1 && args[0] == "application-publisher":
 		err = serveImagePublisher(ctx, stderr)
-	case len(args) == 1 && args[0] == "install-application-publisher":
-		err = adapterstage.Install("/work")
 	case len(args) == 6 && args[0] == "publish-application":
 		deadline, cancel := context.WithTimeout(ctx, 175*time.Second)
 		defer cancel()
@@ -61,7 +58,6 @@ func serveImagePublisher(ctx context.Context, log io.Writer) error {
 		Registry      string `json:"registry"`
 		APIEndpoint   string `json:"apiEndpoint"`
 		AdapterImage  string `json:"adapterImage"`
-		ToolingImage  string `json:"toolingImage"`
 		CarrierDigest string `json:"carrierDigest"`
 	}
 	decoder := json.NewDecoder(strings.NewReader(string(raw)))
@@ -75,7 +71,7 @@ func serveImagePublisher(ctx context.Context, log io.Writer) error {
 	if cfg.Installation != applicationpublish.KindInstallationID {
 		return errors.New("invalid application publisher installation")
 	}
-	controller, err := applicationjob.New(applicationjob.Config{Installation: cfg.Installation, Registry: cfg.Registry, APIEndpoint: cfg.APIEndpoint, AdapterImage: cfg.AdapterImage, ToolingImage: cfg.ToolingImage})
+	controller, err := applicationjob.New(applicationjob.Config{Installation: cfg.Installation, Registry: cfg.Registry, APIEndpoint: cfg.APIEndpoint, AdapterImage: cfg.AdapterImage})
 	if err != nil {
 		return err
 	}

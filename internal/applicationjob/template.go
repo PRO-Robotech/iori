@@ -47,7 +47,6 @@ func serviceAccount(name, orderName string) nativeObject {
 }
 
 func (cfg Config) job(order applicationpublish.Order, name, accountUID string) nativeObject {
-	const work = "/work"
 	item := func(key, path string) fields { return fields{"key": key, "path": path} }
 	configVolume := func(name, config string, items ...fields) fields {
 		return fields{"name": name, "configMap": fields{"name": config, "defaultMode": 0444, "items": items}}
@@ -58,28 +57,20 @@ func (cfg Config) job(order applicationpublish.Order, name, accountUID string) n
 	mount := func(name, path string) fields {
 		return fields{"name": name, "mountPath": path, "readOnly": true}
 	}
-	container := func(name, image string, args []string) fields {
-		return fields{
-			"name": name, "image": image, "args": args, "resources": fields{},
-			"imagePullPolicy": "IfNotPresent", "terminationMessagePath": "/dev/termination-log", "terminationMessagePolicy": "File",
-			"securityContext": fields{
-				"allowPrivilegeEscalation": false, "readOnlyRootFilesystem": true, "capabilities": fields{"drop": []string{"ALL"}},
-			},
-		}
-	}
-
-	stage := container("stage-adapter", cfg.AdapterImage, []string{"install-application-publisher"})
-	stage["volumeMounts"] = []fields{{"name": "work", "mountPath": work}}
-	publisher := container("publisher", cfg.ToolingImage,
-		[]string{"publish-application", order.AccountID, order.ApplicationID, order.Source, cfg.Registry, accountUID})
-	publisher["command"] = []string{work + "/iori-adapter"}
-	publisher["resources"] = fields{
-		"requests": fields{"cpu": "50m", "memory": "128Mi"}, "limits": fields{"cpu": "500m", "memory": "384Mi"},
-	}
-	publisher["volumeMounts"] = []fields{
-		mount("source-ca", "/inputs/source"), mount("zot-ca", "/inputs/zot"), mount("signer", "/inputs/signer"),
-		mount("signer-trust", "/inputs/signer-trust"), mount("zot-identity", "/inputs/zot-identity"),
-		{"name": "work", "mountPath": work},
+	publisher := fields{
+		"name": "publisher", "image": cfg.AdapterImage, "command": []string{"/iori-adapter"},
+		"args":            []string{"publish-application", order.AccountID, order.ApplicationID, order.Source, cfg.Registry, accountUID},
+		"imagePullPolicy": "IfNotPresent", "terminationMessagePath": "/dev/termination-log", "terminationMessagePolicy": "File",
+		"securityContext": fields{
+			"allowPrivilegeEscalation": false, "readOnlyRootFilesystem": true, "capabilities": fields{"drop": []string{"ALL"}},
+		},
+		"resources": fields{
+			"requests": fields{"cpu": "50m", "memory": "128Mi"}, "limits": fields{"cpu": "500m", "memory": "384Mi"},
+		},
+		"volumeMounts": []fields{
+			mount("source-ca", "/inputs/source"), mount("zot-ca", "/inputs/zot"), mount("signer", "/inputs/signer"),
+			mount("signer-trust", "/inputs/signer-trust"), mount("zot-identity", "/inputs/zot-identity"),
+		},
 	}
 	pod := fields{
 		"serviceAccountName":           order.AccountID + "--" + order.ApplicationID,
@@ -103,10 +94,8 @@ func (cfg Config) job(order applicationpublish.Order, name, accountUID string) n
 				{"serviceAccountToken": fields{"path": "token", "audience": "https://" + applicationpublish.Destination + "/publisher",
 					"expirationSeconds": 600}},
 			}}},
-			{"name": "work", "emptyDir": fields{"medium": "Memory", "sizeLimit": "256Mi"}},
 		},
-		"initContainers": []fields{stage},
-		"containers":     []fields{publisher},
+		"containers": []fields{publisher},
 	}
 	return nativeObject{
 		APIVersion: "batch/v1", Kind: "Job",

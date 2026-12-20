@@ -90,7 +90,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		}
 		return 0
 	}
-	if mode == "application-publisher" || mode == "install-application-publisher" || mode == "publish-application" {
+	if mode == "application-publisher" || mode == "publish-application" {
 		return runApplicationPublisher(ctx, args, stderr)
 	}
 	if mode == "openbao-tls" {

@@ -30,7 +30,6 @@ func fixtureConfig() Config {
 	return Config{
 		Installation: applicationpublish.KindInstallationID, Registry: "bootstrap.example:5443", APIEndpoint: "10.244.0.1:6443",
 		AdapterImage: "bootstrap.example:5443/iori/adapter@sha256:" + strings.Repeat("a", 64),
-		ToolingImage: "bootstrap.example:5443/iori/tools@sha256:" + strings.Repeat("b", 64),
 	}
 }
 
@@ -264,18 +263,21 @@ func checkWorker(t *testing.T, cfg Config, job nativeObject, order applicationpu
 	template := job.Spec["template"].(fields)
 	labels := template["metadata"].(fields)["labels"].(fields)
 	pod := template["spec"].(fields)
-	main := pod["containers"].([]any)[0].(fields)
-	init := pod["initContainers"].([]any)[0].(fields)
+	containers := pod["containers"].([]any)
+	if len(containers) != 1 || pod["initContainers"] != nil {
+		t.Fatal("the worker must run one direct publisher container")
+	}
+	main := containers[0].(fields)
 	args := []any{"publish-application", order.AccountID, order.ApplicationID, order.Source, cfg.Registry, fixtureSAUID}
 	if labels["app.kubernetes.io/name"] != "application-publisher-worker" || job.Metadata.Annotations[accountUIDKey] != fixtureSAUID ||
 		pod["automountServiceAccountToken"] != false || pod["serviceAccountName"] != order.AccountID+"--"+order.ApplicationID ||
 		pod["enableServiceLinks"] != false || pod["restartPolicy"] != "Never" || pod["imagePullSecrets"] != nil ||
-		!slices.Equal(main["args"].([]any), args) || !slices.Equal(main["command"].([]any), []any{"/work/iori-adapter"}) ||
-		!slices.Equal(init["args"].([]any), []any{"install-application-publisher"}) || init["image"] != cfg.AdapterImage || main["image"] != cfg.ToolingImage {
+		!slices.Equal(main["args"].([]any), args) || !slices.Equal(main["command"].([]any), []any{"/iori-adapter"}) ||
+		main["image"] != cfg.AdapterImage {
 		t.Fatal("the worker was not confined to the approved Pod and invocation")
 	}
 	volumes := pod["volumes"].([]any)
-	if len(volumes) != 6 {
+	if len(volumes) != 5 {
 		t.Fatal("unexpected worker volumes")
 	}
 	// Check the Kubernetes wire format independently of the worker builder.
@@ -488,7 +490,6 @@ func TestApplicationJobConfigRejectsUnpinnedInputs(t *testing.T) {
 		func(c *Config) { c.APIEndpoint = "192.0.2.31:6443" },
 		func(c *Config) { c.APIEndpoint = "kubernetes.default.svc" },
 		func(c *Config) { c.AdapterImage = "bootstrap.example:5443/adapter:latest" },
-		func(c *Config) { c.ToolingImage = "bootstrap.example:5443/tooling:latest" },
 	} {
 		cfg := fixtureConfig()
 		edit(&cfg)
