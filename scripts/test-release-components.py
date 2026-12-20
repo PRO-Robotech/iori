@@ -329,7 +329,7 @@ V78_PLATFORM_ADDITIONS = (
 def v77_inputs():
     # Recover the sources of the last v77 candidate, including its OpenBao verifier policy.
     previous = archived_inputs(77, {})
-    return checked_inputs(previous, "fa43503e4541e72162a4de87cc368506b197593affbb1396317f5355130285bf")
+    return checked_inputs(previous, "a9c216845857d878ee67471a734b0539d52252a502756cdfed68276fdf103d7b")
 
 
 @cache
@@ -6691,7 +6691,7 @@ class ReleaseComponentsV78Test(ReleaseComponentsFixture):
                 self.update_bundle()
                 result = self.verify()
                 self.assertEqual(result.returncode, 1)
-                self.assertIn("environment withdrawal, installation Job assignments and application image imports", result.stderr)
+                self.assertIn("environment withdrawal, installation Job assignments, application image imports and publisher cleanup", result.stderr)
 
 
 class SignedArchiveOpenTest(unittest.TestCase):

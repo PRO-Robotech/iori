@@ -4732,6 +4732,45 @@ index 8132e6947b18964a8fb0740d18b62e97b6d758b5..4bc76406c624964a45d35ce6c6c4d089
 
  ### Приёмка после последнего Helm install
 
+diff --git a/deploy/kind-mvp/prerequisites/helm/application-publisher/README.md b/deploy/kind-mvp/prerequisites/helm/application-publisher/README.md
+index e71f9b8173e53d4a8e1bf10b78b52fdbc802fbe9..45a3f1314bb2a064fd919a29ee8bf01a715a6197 100644
+--- a/deploy/kind-mvp/prerequisites/helm/application-publisher/README.md
++++ b/deploy/kind-mvp/prerequisites/helm/application-publisher/README.md
+@@ -1,28 +1,11 @@
+ # Публикация образов приложений Iori в Kind
+
+-В [порядке установки Kind](../../../../../docs/deployment/openbao-kind.md#последовательность-установки) родительский чарт `iori-oci-publish` устанавливается после Kaname. Релиз `application-publisher` включает внутренний HTTPS-сервис и сертификаты в `prt-oci-publish`. Для работы требуются Zot, сборочный TLS-реестр и опубликованные в `prt-kaname` открытые данные федерации. Iori API обращается к издателю с клиентским сертификатом после проверки полномочий в Kaname.
++Родительский чарт `iori-oci-publish` устанавливает Deployment `application-publisher` в `prt-oci-publish` после Kaname и до Iori. Контроллер сверяет публикацию launcher в Zot и обрабатывает заказы на импорт образов приложений. Готовность этого релиза зависит от подтверждённой публикации launcher. Забор заказов начинается по мере доступности API Iori. [Порядок установки Kind](../../../../../docs/deployment/openbao-kind.md#последовательность-установки) · [Публикация launcher](../launch-publisher/README.md)
+
+-Оба образа должны быть доступны узлам Kind по точным ссылкам `@sha256`.
+-Образ адаптера должен содержать команду `application-publisher`. Образ
+-публикации содержит Skopeo и Cosign v3.1.6. Укажите в `source.registry`
+-доверенный `IPv4:port`. Сертификат bootstrap-реестра должен содержать этот
+-IPv4 в SAN. В `source.caPEM` передаётся открытая цепочка CA для реестра.
++Узлам Kind нужны два образа по точным ссылкам `@sha256`. Init `stage-adapter` переносит `iori-adapter` в приватный том в памяти. Основной контейнер с Skopeo и Cosign v3.1.6 запускает из этого тома `application-publisher`. Для импортируемых образов передайте `source.registry` с доверенным `IPv4:port` и `source.caPEM` с открытой цепочкой CA. Сертификат реестра должен содержать этот IPv4 в SAN.
+
+-Job `iori-kind-identity` входит в релиз `kaname`. Helm сверяет неизменяемую ConfigMap `iori-kind-identity-config`, доверенные CA из Bundle trust-manager, адреса
+-Service Kubernetes и Zot и готовые адреса в `default/kubernetes` EndpointSlice.
+-Чарт сверяет единственный готовый IPv4-адрес API с ранее опубликованным
+-адресом федерации. Для подключения к API NetworkPolicy разрешает только
+-этот `/32` и TCP 6443. Клиент проверяет имя `kubernetes.default.svc` и CA
+-кластера. При смене адреса одноузловой стенд устанавливают заново. Контроллер
+-доступен Iori API из `prt-iori` по адресу
+-`application-publisher.prt-oci-publish.svc.cluster.local:443`. Его ключ
+-HTTPS выдаёт cert-manager. Контроллер использует короткоживущее удостоверение
+-Kubernetes для чтения и создания Job и ServiceAccount в `prt-oci-publish`.
++Чарт сверяет неизменяемую `prt-kaname/iori-kind-identity-config`, которую объявляет родительский чарт Kaname, проекции доверия OpenBao и Service Zot. Выделенный IPv4 из готового `default/kubernetes` EndpointSlice должен совпадать с адресом в конфигурации федерации. NetworkPolicy разрешает контроллеру этот `/32` на TCP `6443`. Клиент сверяет `kubernetes.default.svc` и CA кластера. [Шаблон издателя](../../../../platform/oci-publish/templates/publisher.yaml)
+
+-Сервис создаёт Job по поступившему запросу. Pod Job получает отдельный
+-сертификат подписи `tls-iori-application-publisher-signer` из Secret
+-`tls-application-publisher`, а также короткоживущий
+-токен своей учётной записи для Zot. Правила сети разрешают Job читать
+-bootstrap-реестр, публиковать в Zot и обращаться к кластерному DNS.
+-`helm install --wait` подтверждает готовность управляющего сервиса и
+-завершается до поступления заявок на публикацию.
++Контроллер забирает заказы из PostgreSQL через приватный HTTPS-слушатель `iori-api.prt-iori.svc.cluster.local:18443`. Он предъявляет `tls-application-publisher-client` с URI `spiffe://iori-kind.local/owners/application-publication-client` и проверяет DNS, CA `backend-servers` и URI сервера `spiffe://iori-kind.local/owners/iori-api`. Сервер предъявляет `tls-iori-api-server` и проверяет клиентский CA и точный URI издателя. Публичный POST импорта сохраняет намерение после проверки Kaname. Перед Kubernetes CREATE контроллер получает краткоживущее разрешение для точной заявки и заново сверенного допуска. [Контракт импорта](../../../../../docs/product/production/image-import.md) · [Удостоверения](../../../../../docs/deployment/kind-certificates.md)
++
++RBAC даёт основному контроллеру `get`, `create` и `delete` для Job и ServiceAccount в `prt-oci-publish`. Для очистки действует admission с проверкой владельца, UID, `resourceVersion` и удаления Foreground. Job импорта получает отдельный ServiceAccount `ACCOUNT_ID--APP_ID`, краткоживущий JWT для Zot и сертификат подписи `tls-iori-application-publisher-signer` из Secret `tls-application-publisher`. Доступ в Zot ограничен репозиторием этого Application. Сеть Job допускает реестр поставки, Zot и DNS. Издатель сверяет точный Job, сохраняет результат через API и удаляет завершённые временные объекты. [Шаблон Job](../../../../../internal/applicationjob/template.go) · [Ограничения очистки](../../../../platform/oci-publish/templates/import-cleanup.yaml)
 diff --git a/deploy/kind-mvp/prerequisites/helm/bao-agent-keys/.helmignore b/deploy/kind-mvp/prerequisites/helm/bao-agent-keys/.helmignore
 deleted file mode 100644
 index 2bfa6a4d9598cc19bdc5727afdfa5c1c4c45caa6..0000000000000000000000000000000000000000
@@ -5514,7 +5553,7 @@ index 55595ea014eaa3e6e7e5ec6969c032e8a18f7f71..00000000000000000000000000000000
 -type: application
 -version: 0.1.0
 diff --git a/deploy/kind-mvp/prerequisites/helm/bao-certificates/README.md b/deploy/kind-mvp/prerequisites/helm/bao-certificates/README.md
-index a127b649af57444fc6143e1b8f59900bb7b38f87..770d4c3213a72e37418776683dce2eb88a459a03 100644
+index a127b649af57444fc6143e1b8f59900bb7b38f87..1d6bfb354e2a3830dedcc8dbfce07c3b11d47202 100644
 --- a/deploy/kind-mvp/prerequisites/helm/bao-certificates/README.md
 +++ b/deploy/kind-mvp/prerequisites/helm/bao-certificates/README.md
 @@ -1,42 +1,44 @@
@@ -5574,23 +5613,24 @@ index a127b649af57444fc6143e1b8f59900bb7b38f87..770d4c3213a72e37418776683dce2eb8
 
  | Certificate и Secret в `prt-iori` | CA | SAN |
  |---|---|---|
-@@ -44,11 +46,13 @@ Bundle определяет, какие открытые сертификаты
+@@ -44,12 +46,12 @@ Bundle определяет, какие открытые сертификаты
  | `tls-iori-gateway-to-kaname-client` | `kaname-internal` | `spiffe://kaname.local/ns/prt-iori/sa/kacho-iori-gateway` |
  | `tls-iori-gateway-to-kaname-login-client` | `kaname-login-edge` | `spiffe://kaname.local/ns/prt-kaname/sa/kacho-api-gateway` |
 
 -Выпуск OAuth-клиентов использует `tls-iori-oauth-bootstrap-to-kaname-client` с URI `spiffe://kaname.local/ns/prt-kaname/sa/kacho-bootstrap-seeder`. Сертификат `tls-iori-bootstrap-to-kaname-client` обслуживает другое соединение с собственным URI и правами.
 +В `prt-openbao` цикл `openbao-platform-controller` использует `tls-iori-oauth-bootstrap-to-kaname-client` с URI `spiffe://kaname.local/ns/prt-kaname/sa/kacho-bootstrap-seeder` для выпуска токена и `tls-iori-bootstrap-to-kaname-client` с URI `spiffe://kaname.local/ns/prt-iori/sa/kacho-api-gateway` для регистрации OAuth. Чарт проецирует обе пары в основной контейнер контроллера. [Контракт публикации OAuth](../../../../../internal/apiconfig/gateway_bootstrap.go) · [Шаблон контроллера](../../../../platform/openbao/templates/platform-controller.yaml)
-+
-+При импорте образа постоянный `application-publisher` в `prt-oci-publish` читает очередь на `iori-api.prt-iori.svc.cluster.local:18443`. Для mTLS он монтирует `tls-application-publisher-client` с URI `spiffe://iori-kind.local/owners/application-publication-client` и проверяет API по `trust-backend-servers`, DNS и URI `spiffe://iori-kind.local/owners/iori-api`. На стороне API тот же порт использует `tls-iori-api-server` и допускает только клиентский CA и URI издателя. [Шаблон издателя](../../../../platform/oci-publish/templates/publisher.yaml) · [Настройки TLS сервера](../../../../../internal/applicationpublish/owner.go)
 
 -Издатель в `prt-oci-publish` предъявляет `tls-application-publisher-server` на `application-publisher.prt-oci-publish.svc.cluster.local`. Сертификат `tls-iori-application-publisher-signer` выпускается в Secret `tls-application-publisher` на отдельном постоянном ключе ECDSA P-256. Задание публикует открытый ключ подписи в `application-publisher-public/publisher-public.pem`. Клиент `tls-iori-api-to-application-publisher-client` предъявляет `spiffe://iori-kind.local/owners/application-publication-client`. Чарт издателя (`deploy/platform/oci-publish/templates/publisher.yaml`).
-+Оба ключа подписи OCI находятся в `prt-oci-publish`. `tls-iori-launch-publisher-signer` выдаётся в Secret `tls-launch-publisher`, которым постоянный издатель подписывает launcher. `tls-iori-application-publisher-signer` выдаётся в Secret `tls-application-publisher` с отдельным постоянным ключом ECDSA P-256 для OCI-образов приложений. Его открытый ключ публикует контроллер OpenBao в `application-publisher-public/publisher-public.pem`. Квитанцию публикации launcher в `prt-zot/iori-launch-publisher` заполняет постоянный издатель. [Выпуск ключей](files/inventory.yaml) · [Задание импорта](../../../../../internal/applicationjob/template.go) · [Резерв квитанции Zot](../../../../platform/zot/templates/publish.yaml)
++При импорте образа постоянный `application-publisher` в `prt-oci-publish` читает очередь на `iori-api.prt-iori.svc.cluster.local:18443`. Для mTLS он монтирует `tls-application-publisher-client` с URI `spiffe://iori-kind.local/owners/application-publication-client` и проверяет API по `trust-backend-servers`, DNS и URI `spiffe://iori-kind.local/owners/iori-api`. На стороне API тот же порт использует `tls-iori-api-server` и допускает только клиентский CA и URI издателя. [Шаблон издателя](../../../../platform/oci-publish/templates/publisher.yaml) · [Настройки TLS сервера](../../../../../internal/applicationpublish/owner.go)
 
 -Для вебхука Victoria чарт создаёт `Certificate/tls-victoria-operator-webhook-server` с `Issuer/bao-victoria-webhook`. Оператор читает `Secret/iori-victoria-operator-validation`. Его 27 правил формируются из CRD того же закреплённого архива. Вебхук контроллера Iori использует `Secret/tls-iori-controller-admission-server`. Аннотация `cert-manager.io/inject-ca-from` указывает на `prt-iori/tls-iori-controller-admission-server`. Вебхук Victoria (`deploy/platform/observability/templates/victoria-webhook.yaml`), [вебхук Iori](../../../../../docs/deployment/openbao-kind.md#вебхук-контроллера).
++Оба ключа подписи OCI находятся в `prt-oci-publish`. `tls-iori-launch-publisher-signer` выдаётся в Secret `tls-launch-publisher`, которым постоянный издатель подписывает launcher. `tls-iori-application-publisher-signer` выдаётся в Secret `tls-application-publisher` с отдельным постоянным ключом ECDSA P-256 для OCI-образов приложений. Его открытый ключ публикует контроллер OpenBao в `application-publisher-public/publisher-public.pem`. Квитанцию публикации launcher в `prt-zot/iori-launch-publisher` заполняет постоянный издатель. [Выпуск ключей](files/inventory.yaml) · [Задание импорта](../../../../../internal/applicationjob/template.go) · [Резерв квитанции Zot](../../../../platform/zot/templates/publish.yaml)
+
+-## Отдельный чарт `bao-certificates`
 +Для вебхука Victoria чарт создаёт `Certificate/tls-victoria-operator-webhook-server` с `Issuer/bao-victoria-webhook`. Оператор читает `Secret/iori-victoria-operator-validation`. Вебхук контроллера Iori использует `Secret/tls-iori-controller-admission-server`. Аннотация `cert-manager.io/inject-ca-from` указывает на `prt-iori/tls-iori-controller-admission-server`. [Шаблон вебхука Victoria](../../../../platform/observability/templates/victoria-webhook.yaml) · [Вебхук Iori](../../../../../docs/deployment/openbao-bootstrap-calls.md#как-kubernetes-вызывает-вебхук)
 
- ## Отдельный чарт `bao-certificates`
-
+-Этот каталог также сохраняет самостоятельный чарт для профиля с отдельными релизами `bao-certificates` в пространствах из [инвентаря](files/inventory.yaml). Он ожидает опубликованные `openbao-ca` и `openbao-pki` в `prt-openbao`. Первый экземпляр обслуживает сам OpenBao, остальные — потребителей. В этом режиме `bao-certificates-trust` — неизменяемая ConfigMap релиза, которая хранит `root.crt` и `<authority>.ca.crt` для источников из инвентаря. `kindZotTrust=true` относится к экземпляру в `prt-zot`. Профиль `iori-base` выбирается только при первой установке отдельного релиза Iori, а по умолчанию действует `full`. [Шаблон отдельного чарта](templates/certificates.yaml), [отдельный JWT-профиль](../openbao-jwt-bootstrap/README.md#отдельный-чарт-с-сертификатами-из-bao-certificates).
++Каталог [files](files) хранит справочник выдачи для родительских релизов. Подготовка каталога CA и публикация удостоверений запускаются в штатном процессе установки Kind. [Порядок установки](../../../../../docs/deployment/openbao-kind.md#последовательность-установки)
 diff --git a/deploy/kind-mvp/prerequisites/helm/bao-certificates/files/inventory.yaml b/deploy/kind-mvp/prerequisites/helm/bao-certificates/files/inventory.yaml
 index e34aacc8a4efc1b81d54740b0dd14816ef3e4d14..84a7a3c52143ca58a84e692f5ef0f5a430f30dcc 100644
 --- a/deploy/kind-mvp/prerequisites/helm/bao-certificates/files/inventory.yaml
@@ -7044,6 +7084,104 @@ index c7b83ad857fc4e75443f986405ccff54327cd3b0..00000000000000000000000000000000
 -adapterImage: ""
 -kindZotTrust: false
 -certificateProfile: full
+diff --git a/deploy/kind-mvp/prerequisites/helm/kind-certificates/README.md b/deploy/kind-mvp/prerequisites/helm/kind-certificates/README.md
+index f6efe3806b758de6bc6a1d743c579fec6b97ec34..9cccd05d63e4ad58b6701f7d6d9594da03235611 100644
+--- a/deploy/kind-mvp/prerequisites/helm/kind-certificates/README.md
++++ b/deploy/kind-mvp/prerequisites/helm/kind-certificates/README.md
+@@ -1,13 +1,13 @@
+ # Первичный TLS OpenBao в Kind
+
+-## Kind v60
++## Родительский релиз OpenBao
+
+ [Последовательность установки Kind](../../../../../docs/deployment/openbao-kind.md#последовательность-установки) включает `prt-cert-manager/cert-manager`, `prt-trust-manager/trust-manager` и `prt-openbao/openbao`. Родительский чарт `iori-openbao` объявляет локальный самоподписанный CA `Certificate/tls-openbao-bootstrap-ca` с Secret `iori-kind-openbao-ca`. Этот CA подписывает `Certificate/tls-openbao-bootstrap-server`, пару первого слушателя в Secret `openbao-tls`. Cert-manager использует два ключа ECDSA P-256. Клиенты сверяют имена `openbao`, `openbao.prt-openbao.svc` и `openbao.prt-openbao.svc.cluster.local`. Шаблон первого TLS (`deploy/platform/openbao/templates/bootstrap-certificates.yaml`).
+
+-Hook `iori-kind-key-projection` читает два публичных `tls.crt` и проверяет цепочку, DNS и сроки. Короткоживущий проецируемый токен даёт только `get` на `Certificate/tls-openbao-bootstrap-server`. Проверка сверяет принадлежность релизу `openbao`, спецификацию, `Ready=True` для текущего поколения и даты выданного сертификата. Сеть ограничена адресами Kubernetes API. Закрытые ключи в проверку не передаются. Hook релиза (`deploy/platform/openbao/templates/bootstrap-verification.yaml`), код проверки (`internal/kindidentity/projection.go`).
++Перед инициализацией постоянный `openbao-platform-controller` читает `Certificate/tls-openbao-bootstrap-server` и сверяет принадлежность релизу `openbao`, спецификацию и готовность текущего поколения. Публичные сертификаты читает из проецируемых `tls.crt`. Контроллер проверяет исходную цепочку, DNS, сроки и статус OpenBao. Пара первого TLS используется сервером OpenBao, а контроллер получает только нужные публичные поля. [Начальная проверка](../../../../../internal/kindidentity/bao_platform_bootstrap.go) · [Права на чтение Certificate](../../../../platform/openbao/templates/bootstrap-verification.yaml)
+
+-Первый Vault Issuer подписывает рабочий `tls-openbao-server` через начальный TLS на `8215`. Компоненты платформы затем обращаются к `8200` с рабочим CA из `trust-openbao-server`. Локальный CA начального слушателя и цепочка TLS вебхука trust-manager используются при запуске. Прикладное доверие определяется отдельным каталогом PKI OpenBao из 28 публичных сертификатов. [Переход на рабочий TLS и распределение CA](../bao-certificates/README.md#выпуск-и-проверка-сертификатов).
++Первый Vault Issuer подписывает рабочий `tls-openbao-server` через начальный TLS на `8215`. Компоненты платформы затем обращаются к `8200` с рабочим CA из `trust-openbao-server`. Локальный CA начального слушателя и цепочка TLS вебхука trust-manager используются при запуске. Прикладное доверие определяется отдельным каталогом PKI OpenBao из 28 публичных сертификатов в `iori-base` или 29 в `iori-database`. [Переход на рабочий TLS и распределение CA](../bao-certificates/README.md#выпуск-и-проверка-сертификатов)
+
+ ## Отдельный чарт `kind-certificates`
+
+-Самостоятельный чарт рассчитан на первичную установку под именем `iori-kind-certificates` в `prt-openbao`. Он создаёт те же два объекта `Certificate` и их Secret. Его hook `iori-kind-key-projection` проверяет два публичных `tls.crt` локально. Для него отключено монтирование токена ServiceAccount, сеть закрыта в обе стороны и права на Kubernetes API отсутствуют. Для продолжения этой схемы применяется [отдельный чарт `bao-certificates`](../bao-certificates/README.md#отдельный-чарт-bao-certificates). [Шаблон проверки отдельного чарта](templates/readiness.yaml).
++Самостоятельный чарт рассчитан на первичную установку под именем `iori-kind-certificates` в `prt-openbao`. Он создаёт те же два объекта `Certificate` и их Secret. Локальная проверка двух публичных `tls.crt` выполняется с закрытой сетью и без токена ServiceAccount. Для полного профиля Kind используется последовательность родительских чартов. [Шаблон проверки отдельного чарта](templates/readiness.yaml) · [Порядок установки Kind](../../../../../docs/deployment/openbao-kind.md#последовательность-установки)
+diff --git a/deploy/kind-mvp/prerequisites/helm/launch-publisher/README.md b/deploy/kind-mvp/prerequisites/helm/launch-publisher/README.md
+index 4f1c810ec5820d78e3b4b0b1939bcac30811fafa..6b33184f166a2fec20d0d03e2ce26e545147d6ea 100644
+--- a/deploy/kind-mvp/prerequisites/helm/launch-publisher/README.md
++++ b/deploy/kind-mvp/prerequisites/helm/launch-publisher/README.md
+@@ -1,37 +1,13 @@
+ # Публикация служебного образа Iori в Zot
+
+-В [порядке установки Kind](../../../../../docs/deployment/openbao-kind.md#последовательность-установки) Job `iori-launch-publisher` входит в чарт `iori-zot` в `prt-zot`. Helm выполняет его в ходе `post-install` и удаляет при успешном завершении. Результат публикации можно проверить по открытой квитанции. Установочные Job, за которыми следит сценарий Pod admin, учитываются отдельно.
++Релиз `zot` резервирует ConfigMap `prt-zot/iori-launch-publisher` для открытой квитанции и объявляет ожидаемый `carrierDigest`. Постоянный контроллер `application-publisher` из `prt-oci-publish` сверяет исходный образ, публикацию и подпись. Готовность релиза издателя подтверждает этот результат до установки Iori. [Последовательность установки Kind](../../../../../docs/deployment/openbao-kind.md#последовательность-установки) · [Резерв квитанции Zot](../../../../platform/zot/templates/publish.yaml)
+
+ ## Что получает издатель
+
+-В чарт передаются закреплённые ссылки `adapterImage` и `toolingImage` и отдельно `carrierDigest` вида `sha256:…`. Kubelet загружает образы адаптера и инструментов Skopeo и Cosign. Служебный образ `iori-launch-init` уже входит в проверенный архив. На узле Kind отдельный том подключает только каталог `oci/iori-launch-init`, в контейнере `publisher` он доступен по пути `/inputs/carrier`. Оба монтирования разрешают только чтение. Для вложенных монтирований нужен [режим recursiveReadOnly](https://kubernetes.io/docs/concepts/storage/volumes/#recursive-read-only-mounts) в Linux и контейнерной среде. Сохраните каталог распакованного пакета на всё время жизни узла.
+-
+-Издатель сверяет манифест Linux/amd64 с `carrierDigest`, проверяет размеры и SHA-256 конфигурации и слоя. Skopeo читает `oci:/inputs/carrier:iori-launch-init` и сохраняет digest при копировании в `zot.prt-zot.svc.cluster.local:5000/iori/system/iori-launch-init`. Политика копирования допускает только этот каталог. При ошибке установки проверьте контрольные суммы файлов пакета и доступность тома для UID 65532. Повторного скачивания служебного образа из сети нет. На уровне Pod политикой исходящего трафика разрешены только Kubernetes API, DNS и внутренний Zot.
++Закреплённый служебный образ `iori-launch-init` берётся из каталога `oci/iori-launch-init` проверенного пакета. В Kind этот каталог доступен издателю в `/inputs/carrier` с рекурсивным монтированием только для чтения. Сохраните распакованный каталог на время жизни узла. Издатель сверяет Linux/amd64, `carrierDigest`, размеры и SHA-256 конфигурации и слоя. Затем Skopeo копирует `oci:/inputs/carrier:iori-launch-init` с сохранением digest по адресу `zot.prt-zot.svc.cluster.local:5000/iori/system/iori-launch-init`. При ошибке проверьте контрольные суммы файлов пакета и доступность тома для UID 65532. [Проверка и копирование образа](../../../../../internal/kindpublisher/publisher.go)
+
+ ## Кто подписывает образ
+
+-Релиз `zot` запрашивает через cert-manager сертификат
+-`tls-iori-launch-publisher-signer` у OpenBao `pki-image-signing/sign/launch-publisher`.
+-Закрытый ключ поступает из Secret `tls-launch-publisher`.
+-Издатель проверяет назначение сертификата и цепочку до выделенного CA
+-`image-signing` под общим корнем Kind. Ключ ECDSA P-256 в формате PKCS#8
+-получает только основной контейнер Job. После проверки сертификата издатель
+-импортирует этот ключ в зашифрованный формат Cosign и сверяет открытый ключ
+-с сертификатом. Случайный пароль для временной копии существует только в памяти
+-процессов импорта и подписи. При повторе Job используется исходная пара
+-из сертификата. Init-контейнер переносит статический
+-исполняемый файл Iori в том в памяти. Тот же том хранит материалы подписи,
+-краткоживущие registry credentials, рабочие файлы и результаты Cosign.
+-Чарт даёт Job право читать и запечатывать один ConfigMap. Удостоверение
+-Zot действует для одного репозитория carrier.
+-
+-Job независимо сверяет исходный и опубликованный digest, подписывает точный
+-адрес Zot и перечитывает его OCI-подпись. Cosign проверяет Sigstore Bundle v0.3
+-ключом из сертификата без обращения к Rekor или TUF. Успешный Job запечатывает
+-`prt-zot/iori-launch-publisher`. ConfigMap содержит `carrier-image`,
+-`publisher-public.pem`, `publisher-key.sha256` и `signature-bundle.json`.
+-При повторе Job подтверждает уже запечатанную публикацию и сохранённую подпись.
++В `prt-oci-publish` cert-manager выпускает `tls-iori-launch-publisher-signer` у OpenBao `pki-image-signing/sign/launch-publisher`. Основной контейнер `application-publisher` монтирует закрытый ключ из Secret `tls-launch-publisher`. Издатель сверяет назначение `CodeSigning` и цепочку от `image-signing` до корня Kind. Для подписи Cosign он использует проверенный ключ ECDSA P-256 и временную рабочую копию. `stage-adapter` монтирует только том с исполняемым файлом. Удостоверение Zot издателя ограничено одним репозиторием launcher. [Монтирования и сетевые ограничения](../../../../platform/oci-publish/templates/publisher.yaml)
+
+-Этот Job удостоверяет только платформенный carrier. Для образов приложений
+-нужен [отдельный издатель](../application-publisher/README.md). Политика
+-приёма workload проверяет подпись каждого вида образов своим публичным ключом.
++Контроллер сверяет исходный и опубликованный digest, подписывает точный адрес Zot и перечитывает OCI-подпись. Cosign проверяет Sigstore Bundle v0.3 ключом из сертификата. Только после сверки контроллер запечатывает `prt-zot/iori-launch-publisher` с полями `carrier-image`, `publisher-public.pem`, `publisher-key.sha256` и `signature-bundle.json`. При повторном запуске он проверяет сохранённую квитанцию, опубликованный образ и подпись. Подписант образов приложений использует отдельный ключ. [Цикл сверки](../../../../../cmd/iori-adapter/application_publisher.go) · [Издатель образов приложений](../application-publisher/README.md)
+diff --git a/deploy/kind-mvp/prerequisites/helm/openbao-jwt-bootstrap/README.md b/deploy/kind-mvp/prerequisites/helm/openbao-jwt-bootstrap/README.md
+index b566f13886b35452625f36f0dbb5a87132e30844..7e06a7a30365480676df33204a0479fc119f7cc7 100644
+--- a/deploy/kind-mvp/prerequisites/helm/openbao-jwt-bootstrap/README.md
++++ b/deploy/kind-mvp/prerequisites/helm/openbao-jwt-bootstrap/README.md
+@@ -1,22 +1,18 @@
+ # JWT-профиль OpenBao для Iori
+
+-## Kind v60
++## Родительский релиз OpenBao
+
+-Устанавливайте родительские чарты по [последовательности установки Kind](../../../../../docs/deployment/openbao-kind.md#последовательность-установки). Релиз `prt-openbao/openbao` создаёт `ConfigMap/openbao-iori-jwt-bootstrap`. Инициализатор OpenBao применяет и публикует профиль до запуска Kaname. `installationId` этого комплекта — `iori-mvp`. Шаблон релиза (`deploy/platform/openbao/templates/login-profile.yaml`), код настройки JWT (`internal/kindidentity/bao_login.go`).
++В последовательности установки Kind релиз `prt-openbao/openbao` резервирует `ConfigMap/openbao-iori-jwt-bootstrap`. `openbao-platform-controller` на первом запуске применяет и публикует профиль до старта Kaname. `installationId` этого комплекта — `iori-mvp`. [Порядок установки](../../../../../docs/deployment/openbao-kind.md#последовательность-установки) · [Резерв квитанции](../../../../platform/openbao/templates/login-profile.yaml) · [Настройка JWT](../../../../../internal/kindidentity/bao_login.go)
+
+ Источник доверия к JWKS — публичный `kaname-server.ca.crt` из запечатанной `prt-trust-manager/openbao-trust-source`. Bundle `trust-kaname-server` распределяет его под ключом `ca.crt` в `prt-openbao`, `prt-kaname` и `prt-iori`. Контроллер авторизации монтирует проекцию из `prt-openbao`. Iori восстанавливает точный `jwt-config.json` из опубликованного CA и сверяет UID каталога и SHA-256 CA и конфигурации. В неизменяемой квитанции `openbao-iori-jwt-bootstrap` остаются отпечатки и определения ролей. Публикация JWT-квитанции (`internal/kindidentity/bao_login_public.go`), [проверка при установке Iori](../../../../iori/templates/_vault-projection-readback.tpl).
+
+ Issuer закреплён на `https://kaname.prt-kaname.svc.cluster.local:9096`, а JWKS — на `https://kaname-internal.prt-kaname.svc.cluster.local:9097/.well-known/kaname/jwks.json`. Разрешён алгоритм ES256. `skip_jwks_validation` используется при первичной записи. Вход JWT проверяет подпись по JWKS, точный issuer и аудиторию. OpenBao выдаёт токен на срок до 5 секунд без политики `default`.
+
+ - `iori-workload/kaname` принимает `kaname_principal_type=service_account` с аудиторией `https://openbao.prt-openbao.svc.cluster.local:8200/workload`. Политика `iori-workload-v1-<kaname_sa_key_id>` выбирается по подписанному ID ключа. Доступ к значениям появляется после публикации соответствующей ACL.
+-- `iori-kind/kaname` активирует `openbao-authorization-controller` после подтверждения регистрации OAuth-клиента `vault` в Kaname. Для аудитории `https://openbao.prt-openbao.svc.cluster.local:8200` роль закрепляет `client_id` зарегистрированного клиента и `kaname_principal_type=user`. Политика выводится по `installationId` и `sub`. Контроллер проверяет действующий профиль и публикует результат проверки проекции. Код активации (`internal/kindidentity/bao_authorization.go`).
++- `iori-kind/kaname` активирует постоянный `openbao-platform-controller` после подтверждения регистрации OAuth-клиента `vault` в Kaname. Для аудитории `https://openbao.prt-openbao.svc.cluster.local:8200` роль закрепляет `client_id` зарегистрированного клиента и `kaname_principal_type=user`. Политика выводится по `installationId` и `sub`. Тот же контроллер сверяет действующий профиль и публикует подтверждение. [Цикл авторизации](../../../../../cmd/iori-adapter/bao_controller.go) · [Активация роли](../../../../../internal/kindidentity/bao_authorization.go)
+
+ SHA-256 ревизии хеширует поля `iori-openbao-jwt-profile-input-v1`, имя mount, `jwt-config.json`, определение его роли и отложенную конфигурацию пользовательской роли. Последнее поле для `iori-workload` пустое. SHA-256 профиля хеширует `iori-openbao-profile-v1`, origin OpenBao, пустой namespace, имя mount, `kaname` и ревизию с префиксом `sha256:`. В обоих случаях разделитель полей — байт NUL. Результат записывается с префиксом `sha256:` и 64 строчными шестнадцатеричными символами.
+
+-## Отдельный чарт с сертификатами из `bao-certificates`
+-
+-Этот режим самостоятельного чарта использует `baoCertificates=true` и требует релиз `openbao-jwt-authority` в `prt-openbao`. Источник — неизменяемый `prt-kaname/bao-certificates-trust` отдельного релиза `bao-certificates` с полем `kaname-server.ca.crt`. Чарт проверяет владельца и записывает UID источника в аннотацию `iori.pro-robotech.io/kaname-ca-configmap-uid`. Передайте тот же `installationId`, что и у Iori. Профиль содержит публичный CA, `jwt-config.json`, определения обеих ролей и отложенный профиль пользователя. Параметр `kindMaterials` удалён. [Валидация отдельного чарта](templates/prepare.yaml), [его сертификаты](../bao-certificates/README.md#отдельный-чарт-bao-certificates).
+-
+ ## Отдельная установка с внешним публичным CA
+
+ ```bash
 diff --git a/deploy/kind-mvp/prerequisites/helm/provider-materials/README.md b/deploy/kind-mvp/prerequisites/helm/provider-materials/README.md
 index 477c8457a754704eb2036b8368ed58977753177b..2c3af17a84c9bf7061dc52dacccaf96e0f99ced5 100644
 --- a/deploy/kind-mvp/prerequisites/helm/provider-materials/README.md
@@ -16012,10 +16150,10 @@ index 93f7571a89e0d5a1d7edbc81756c17f0230bb3b1..38cfb72c6d9852dda99ed53a58ca83f5
  Для проверки отпечатка настройте действующую политику аудита на уровень `Metadata` со стадией `ResponseComplete` для CREATE Pod в управляемых namespace. Для штатно запланированного Pod найдите в доверенном аудите событие успешного CREATE с `validate.launcher.iori.example/iori-structural-pod-shape-v1`. Вебхук возвращает отпечаток, API server добавляет префикс имени webhook. При dry-run отметка отсутствует. Владелец площадки сопоставляет её с независимым чтением точного UID и отдельно проверяет выбранный узел. Если в `objectRef` аудитора нет UID, неизменность UID проверяется в отпечатке независимо прочитанного объекта. [Аудит Kubernetes](https://github.com/kubernetes/kubernetes/blob/v1.34.13/staging/src/k8s.io/api/admission/v1/types.go#L127-L132) · [Привязка к сохранённому Pod](../product/production/platform-adapters.md#общая-точка-наблюдения-и-бюджет)
 
 diff --git a/docs/deployment/openbao-bootstrap-calls.md b/docs/deployment/openbao-bootstrap-calls.md
-index 421ecf13e9561a191f133195b1e7a773af49eae8..7ffbacb0a1995dce02837dc538223ad3e8cb660e 100644
+index 421ecf13e9561a191f133195b1e7a773af49eae8..59b5cc63f725ae04b8780c4162627473db2603f3 100644
 --- a/docs/deployment/openbao-bootstrap-calls.md
 +++ b/docs/deployment/openbao-bootstrap-calls.md
-@@ -1,23 +1,49 @@
+@@ -1,25 +1,51 @@
  # Кто вызывает API при установке Iori на Kind
 
 -Команды Helm приведены в [инструкции установки](openbao-kind.md). Здесь описаны вызовы, предусмотренные текущими шаблонами Kind и кодом адаптера для OpenBao 2.7.3. Измерения раннего прогона вынесены отдельно. В путях OpenBao префикс `/v1` относится к HTTP API, а `/v1` на конце некоторых логических имён обозначает версию формата Iori.
@@ -16075,22 +16213,43 @@ index 421ecf13e9561a191f133195b1e7a773af49eae8..7ffbacb0a1995dce02837dc538223ad3
 -| OpenBao `POST /v1/auth/token/revoke-self` | Отзывает начальный root-токен. Он не записывается в Kubernetes. После успешной настройки и отзыва postStart завершает запись состояния Shamir. |
 +Восстановление требует сохранности исходного Secret и данных OpenBao. Потеря требуемых долей или неоднозначная незавершённая инициализация требует разбора. Контроллер не создаёт новое хранилище поверх старого. Наличие порогового числа долей в одном Secret означает, что доступ на его чтение даёт возможность распечатать хранилище. Доступ к этому объекту и резервным копиям Kubernetes нужно защищать как доступ к ключам распечатывания.
 
- Источником служит только `prt-trust-manager/openbao-trust-source`. В `prt-openbao` больше нет ConfigMap `openbao-pki` и `openbao-ca`. Базовый каталог содержит ровно 29 полей `data`, включая `root.crt`, отдельные `<issuer>.ca.crt` и два PostgreSQL `<issuer>.anchor.crt`. `PATCH` допускается для пустого резерва с ожидаемым владельцем Helm, прежним UID и текущей `resourceVersion`. Он одновременно устанавливает `immutable: true`, аннотацию `iori.pro-robotech.io/openbao-pki-uid` с UID объекта и `iori.pro-robotech.io/openbao-pki-sha256` с SHA-256 сериализованной JSON-карты PEM. При чтении проверяются владелец, UID, отпечаток и сертификаты. При активном namespace admission-политика запрещает удаление и пересоздание источника и допускает только начальную запись от OpenBao. Для целевых ConfigMap она разрешает запись только от trust-manager. Отдельная неизменяемая квитанция `prt-openbao/openbao-iori-jwt-bootstrap` сохраняет UID и отпечаток каталога, отпечаток CA Kaname и параметры сверки JWT без копии PEM. [Публикация и проверка каталога](../../internal/kindidentity/shamir_ca.go), [правила admission](../../deploy/platform/openbao/templates/trust-guard.yaml), [квитанция JWT](../../internal/kindidentity/bao_login_public.go).
+-Источником служит только `prt-trust-manager/openbao-trust-source`. В `prt-openbao` больше нет ConfigMap `openbao-pki` и `openbao-ca`. Базовый каталог содержит ровно 29 полей `data`, включая `root.crt`, отдельные `<issuer>.ca.crt` и два PostgreSQL `<issuer>.anchor.crt`. `PATCH` допускается для пустого резерва с ожидаемым владельцем Helm, прежним UID и текущей `resourceVersion`. Он одновременно устанавливает `immutable: true`, аннотацию `iori.pro-robotech.io/openbao-pki-uid` с UID объекта и `iori.pro-robotech.io/openbao-pki-sha256` с SHA-256 сериализованной JSON-карты PEM. При чтении проверяются владелец, UID, отпечаток и сертификаты. При активном namespace admission-политика запрещает удаление и пересоздание источника и допускает только начальную запись от OpenBao. Для целевых ConfigMap она разрешает запись только от trust-manager. Отдельная неизменяемая квитанция `prt-openbao/openbao-iori-jwt-bootstrap` сохраняет UID и отпечаток каталога, отпечаток CA Kaname и параметры сверки JWT без копии PEM. [Публикация и проверка каталога](../../internal/kindidentity/shamir_ca.go), [правила admission](../../deploy/platform/openbao/templates/trust-guard.yaml), [квитанция JWT](../../internal/kindidentity/bao_login_public.go).
++Источником служит `prt-trust-manager/openbao-trust-source`. В `iori-base` каталог содержит 28 полей `data`, в `iori-database` — 29. В обоих профилях он включает `root.crt`, отдельные `<issuer>.ca.crt` и два PostgreSQL `<issuer>.anchor.crt`. `PATCH` допускается для пустого резерва с ожидаемым владельцем Helm, прежним UID и текущей `resourceVersion`. Он одновременно устанавливает `immutable: true`, аннотацию `iori.pro-robotech.io/openbao-pki-uid` с UID объекта и `iori.pro-robotech.io/openbao-pki-sha256` с SHA-256 сериализованной JSON-карты PEM. При чтении проверяются владелец, UID, отпечаток и сертификаты. При активном namespace admission-политика запрещает удаление и пересоздание источника и допускает только начальную запись от OpenBao. Для целевых ConfigMap она разрешает запись только от trust-manager. Отдельная неизменяемая квитанция `prt-openbao/openbao-iori-jwt-bootstrap` сохраняет UID и отпечаток каталога, отпечаток CA Kaname и параметры сверки JWT без копии PEM. [Публикация и проверка каталога](../../internal/kindidentity/shamir_ca.go) · [Правила admission](../../deploy/platform/openbao/templates/trust-guard.yaml) · [Квитанция JWT](../../internal/kindidentity/bao_login_public.go)
 
-@@ -31,11 +57,7 @@ Cert-manager создаёт ключ и CSR. Через `POST /api/v1/namespaces
+ Для каждого CA OpenBao подготавливает один блок PEM с переносами LF между строками. Сразу после `-----END CERTIFICATE-----` данные заканчиваются. Это формат, который trust-manager 0.26.0 выдаёт для одиночного CA. До публикации и первой настройки JWT используется одинаковое представление. Контроллер проверяет SHA-256 точных байтов и цепочку каждого сертификата. Дополнительный перевод строки, повторный PEM-блок или несовпадение дайджеста останавливают выдачу публичных CA потребителям. При действительной ошибке формата исправьте исходную поставку и повторите установку на чистом стенде. Правка ConfigMap вручную нарушит проверку.
+
+@@ -31,21 +57,17 @@ Cert-manager создаёт ключ и CSR. Через `POST /api/v1/namespaces
 
  ### Какие CA распространяет trust-manager
 
 -В базовом профиле 29 объектов `Bundle`, по одному на каждое поле каталога. Один корень OpenBao подписывает 26 промежуточных CA. Для выпуска 60 сертификатов компонентов по инвентарю нужны 24 из них. В частности, девять сертификатов Iori PostgreSQL выпущены одним CA, ещё пять сертификатов Kaname PostgreSQL другим. Дополнительный `operator-client` служит для проверки клиента обслуживания. Два самоподписанных сертификата PostgreSQL используют существующие ключи соответствующих CA. Благодаря раздельным хранилищам доверия один кластер не принимает сертификат реплики другого кластера с тем же именем `streaming_replica`.
--
++В `iori-base` ожидаются 28 Bundle, 65 целевых ConfigMap и 26 разных открытых ключей. В `iori-database` ожидаются 29 Bundle, 71 целевая ConfigMap и 27 ключей. Две проекции якорей PostgreSQL используют ключи соответствующих промежуточных CA. Каждый клиент получает CA, предусмотренные его ролью. [Состав каталога](../../deploy/kind-mvp/prerequisites/helm/bao-certificates/README.md#каталог-и-распространение-доверия)
+
 -В поставляемой установке список из 36 ролей Iori задан [профилем iori-base](../../deploy/kind-mvp/prerequisites/helm/bao-certificates/files/iori-base.yaml). Центр `d5-binding-client` уже включён для проверки клиентских сертификатов OpenBao. Базовый профиль исключает центры `d5-lease-client`, `d5-reference-client`, `owner-control-client` и `plan-owner-client`. Проверка полного каталога выполняется отдельно.
 -
 -В отдельном профиле `iori-database` [инвентарь](../../deploy/platform/shared/templates/_trust-manager.tpl) добавляет десять ролей Iori и один Bundle `trust-d5-lease-client` для `prt-openbao` и `prt-iori`. Верификатор сверяет SHA-256 отсортированных имён 46 ролей и проверяет каждый сертификат до публикации восьми записей Iori и семи отпечатков D5. Прокси получает из этих двух карт открытые отпечатки трёх клиентов и двух серверов. При каждом TLS-соединении он проверяет выпустивший CA, DNS, SPIFFE, назначение и ключ предъявленного сервером сертификата. Такой же ключ при продлении сохраняет доступ. Смена ключа требует новой подтверждённой привязки.
-+В базовом профиле 29 объектов Bundle для 27 открытых ключей. В профиле БД 30 объектов для 28 ключей. Есть один корень OpenBao и отдельные промежуточные CA. Две дополнительные цели относятся к якорям PostgreSQL. Совпадение корня у сервисов ещё не означает, что клиент может доверять любому из промежуточных CA. Подробности о границах доверия приведены в [инструкции стенда](openbao-kind.md).
+-
+-Для этого профиля при **первой** установке выбирают `certificateProfile=iori-database` в trust-manager, OpenBao и Iori, а также `openbao.server.extraEnvironmentVars.IORI_CERTIFICATE_PROFILE=iori-database` в OpenBao и `openBaoBindingLease.enabled=true` в Iori. Расхождение профилей останавливает установку. Этот режим проверен отдельно на уровне шаблонов и Go. Для заказа пользовательской базы ещё требуется полномочный обработчик заказа. В опубликованной последовательности установки сохранён базовый профиль.
++Для установки с пользовательскими заказами PostgreSQL последовательность Kind согласует `certificateProfile=iori-database` в trust-manager, OpenBao и Iori. Она также задаёт `openbao.server.extraEnvironmentVars.IORI_CERTIFICATE_PROFILE=iori-database` и включает `openBaoBindingLease` в Iori. Расхождение профилей останавливает установку. Для заказа пользовательской базы требуется полномочный обработчик заказа. [Параметры первой установки](openbao-kind.md#последовательность-установки)
 
- Для этого профиля при **первой** установке выбирают `certificateProfile=iori-database` в trust-manager, OpenBao и Iori, а также `openbao.server.extraEnvironmentVars.IORI_CERTIFICATE_PROFILE=iori-database` в OpenBao и `openBaoBindingLease.enabled=true` в Iori. Расхождение профилей останавливает установку. Этот режим проверен отдельно на уровне шаблонов и Go. Для заказа пользовательской базы ещё требуется полномочный обработчик заказа. В опубликованной последовательности установки сохранён базовый профиль.
+ Для `root.crt` цель называется `trust-openbao-root`, для `<issuer>.ca.crt` — `trust-<issuer>`, для `<issuer>.anchor.crt` — `trust-<issuer>-anchor`. Каждая целевая ConfigMap содержит ровно один сертификат. Стандартный ключ — `ca.crt`. Для PostgreSQL Kaname закреплённый дочерний чарт ожидает `bao-certificates-trust` и ключ `kaname-postgres.ca.crt`. Один Bundle доставляет его в `prt-kaname` и `prt-openbao`. [Шаблоны Bundle и выбора namespace](../../deploy/platform/openbao/templates/trust-bundles.yaml), [правило формирования целей](../../deploy/platform/shared/templates/_trust-manager.tpl), [патч PostgreSQL Kaname](../../deploy/kind-mvp/prerequisites/kaname/patches/postgres-mtls.patch).
 
-@@ -61,32 +83,11 @@ CloudNativePG и вебхуки Kyverno ожидают доверенный CA 
+-ServiceAccount trust-manager читает ConfigMap, Namespace и Bundle, обновляет статус Bundle и публикует события. Права на запись ограничены именованными ConfigMap в тех namespace, где чарт создаёт `RoleBinding`. Контроллер применяет `PATCH /api/v1/namespaces/<namespace>/configmaps/<bundle>` с Server-Side Apply. Если цель ещё отсутствует, Kubernetes проверяет также `create` того же имени из URL. Права на `bundles/finalizers` в базовом профиле выданы только для 29 конкретных Bundle, чтобы установить ссылку владельца с `blockOwnerDeletion`. Контроллер отбрасывает просроченные сертификаты и сертификаты без признаков CA. Системный набор корней и цели типа Secret отключены, чтение Secret ограничено собственным namespace trust-manager. [Настройки и RBAC](../../deploy/platform/trust-manager/templates/rbac.yaml), [права целей](../../deploy/platform/shared/templates/_trust-manager.tpl).
++ServiceAccount trust-manager читает ConfigMap, Namespace и Bundle, обновляет статус Bundle и публикует события. Права на запись ограничены именованными ConfigMap в тех namespace, где чарт создаёт `RoleBinding`. Контроллер применяет `PATCH /api/v1/namespaces/<namespace>/configmaps/<bundle>` с Server-Side Apply. Если цель ещё отсутствует, Kubernetes проверяет также `create` того же имени из URL. Для `bundles/finalizers` чарт закрепляет имена Bundle выбранного профиля, 28 в `iori-base` или 29 в `iori-database`. Это позволяет установить ссылку владельца с `blockOwnerDeletion`. Контроллер отбрасывает просроченные сертификаты и сертификаты без признаков CA. Чтение Secret ограничено собственным namespace trust-manager. [Настройки и RBAC](../../deploy/platform/trust-manager/templates/rbac.yaml) · [Права целей](../../deploy/platform/shared/templates/_trust-manager.tpl)
+
+ ### Пять публичных CA Secret для cert-manager, PostgreSQL и Kyverno
+
+-CloudNativePG и вебхуки Kyverno ожидают доверенный CA в Secret. Вместо выдачи trust-manager доступа к Secret приложений эту доставку выполняет существующий Deployment `openbao-platform-controller`. В базовом профиле он читает 29 проекций из Bundle и сверяет общий SHA-256 с `openbao-iori-jwt-bootstrap` до проверки цепочек и публикации хотя бы одной цели. Для PostgreSQL контроллер сверяет, что самоподписанный trust anchor имеет тот же ключ, что и соответствующий издатель под корнем OpenBao. Для двух вебхуков Kyverno он проверяет раздельные CA. [Проекции Deployment](../../deploy/platform/openbao/templates/platform-controller.yaml), [проверка и публикация CA](../../internal/kindidentity/consumer_ca.go).
++CloudNativePG и вебхуки Kyverno ожидают доверенный CA в Secret. Доставку выполняет `openbao-platform-controller`. Он читает центральные проекции, 28 в `iori-base` или 29 в `iori-database`, и сверяет общий SHA-256 с `openbao-iori-jwt-bootstrap` до проверки цепочек и публикации целей. Для PostgreSQL контроллер сверяет, что самоподписанный якорь имеет тот же ключ, что и соответствующий издатель под корнем OpenBao. Для двух вебхуков Kyverno он проверяет раздельные CA. [Проекции Deployment](../../deploy/platform/openbao/templates/platform-controller.yaml) · [Проверка и публикация CA](../../internal/kindidentity/consumer_ca.go)
+
+ | Namespace | Имя Secret | Поле `data` |
+ |---|---|---|
+@@ -57,40 +79,19 @@ CloudNativePG и вебхуки Kyverno ожидают доверенный CA 
+
+ Для `openbao-serving-ca` контроллер ждёт успешной проверки настроек платформы. Когда именованный GET возвращает 404, контроллер устанавливает новое TLS-соединение с `openbao.prt-openbao.svc.cluster.local:8200`. Единственный доверенный издатель взят из `trust-openbao-server`. Для публикации требуется успешный `GET /v1/sys/health` без токена и перенаправлений с HTTP 200 и подтверждением, что узел инициализирован, распечатан и активен. При ошибке начальная цепочка доверия не используется. Существующий Secret с тем же CA сохраняется. [Проверка TLS](../../internal/kindidentity/consumer_ca_serving.go).
+
+-Внутри этого же релиза Issuer `bao-managed-https-issuer-server` ссылается на `openbao-serving-ca/ca.crt`. Появление источника доверия после перехода порта 8200 на рабочую пару вызывает повторную проверку Issuer. Ранее публикация серверного сертификата могла опережать его загрузку в OpenBao. [Выбор Issuer по Secret](https://github.com/cert-manager/cert-manager/blob/v1.21.3/pkg/controller/issuers/checks.go#L107-L133), [обработка события](https://github.com/cert-manager/cert-manager/blob/v1.21.3/pkg/controller/issuers/controller.go#L111-L134), [интервалы повторов](https://github.com/cert-manager/cert-manager/blob/v1.21.3/pkg/controller/util.go).
++В том же релизе Vault Issuer `bao-managed-https-issuer-server` ссылается на `openbao-serving-ca/ca.crt`. Появление источника доверия после перехода порта 8200 на рабочую пару вызывает повторную проверку Issuer. [Выбор Issuer по Secret](https://github.com/cert-manager/cert-manager/blob/v1.21.3/pkg/controller/issuers/checks.go#L107-L133) · [Обработка события](https://github.com/cert-manager/cert-manager/blob/v1.21.3/pkg/controller/issuers/controller.go#L111-L134)
 
  Контроллер через `GET /api/v1/namespaces/<namespace>` проверяет, что конкретный namespace существует и имеет фазу `Active`. После `GET /api/v1/namespaces/<namespace>/secrets/<name>` именованный SSA `PATCH` допускается только при подтверждённом 404. Следующий GET сверяет владельца, неизменяемость и точное содержимое публичного `Opaque` Secret. Совпадающие объекты сохраняются как есть, расхождение останавливает проверку. Роль разрешает `get`, `create` и `patch` только этих имён, без `list`, `watch`, `delete` или создания через POST коллекции. Эти пять объектов содержат только сертификаты CA из проверенных проекций trust-manager. `openbao-platform-controller` продолжает аудит ролей OpenBao и сообщает готовность после проверки обеих частей. Вместо прежних Job публикации профилей работает этот цикл сверки. [Ограничение Role](../../deploy/platform/shared/templates/consumer-ca.yaml), [цикл контроллера](../../cmd/iori-adapter/bao_controller.go).
 
@@ -16128,6 +16287,11 @@ index 421ecf13e9561a191f133195b1e7a773af49eae8..7ffbacb0a1995dce02837dc538223ad3
 
  ## Как Kubernetes вызывает вебхук
 
+-Вебхук работает в `iori-controller` на порту 9444. Пользовательский API Iori в этом обмене не участвует.
++Вебхук работает в `iori-controller` на порту Pod `9444` через порт Service `443` по обычному серверному TLS. Он предъявляет пару `tls-iori-controller-admission-server`.
+
+ | Направление | Что проверяется |
+ |---|---|
 @@ -115,89 +116,17 @@ Kubernetes передаёт в `POST` объект `AdmissionReview`. Поле `
 
  [Решение о допуске](../../internal/assignmentcontroller/native_create_witness.go) ещё не доказывает, что Kubernetes сохранил объект. Контроллер отдельно проверяет объект и его владельца. UID экземпляра нужен для этого сопоставления. Права на секреты выдаются общей учётной записи приложения.
@@ -16295,7 +16459,7 @@ index 421ecf13e9561a191f133195b1e7a773af49eae8..7ffbacb0a1995dce02837dc538223ad3
 -
 -Установочный Job активации ждёт завершённую квитанцию `vault` и пины Iori. При запуске новой реплики `iori-gateway` повторяется проверка OAuth-регистрации через init-контейнер, а состояние пользовательской роли OpenBao остаётся привязано к опубликованной квитанции.
 diff --git a/docs/deployment/openbao-kind.md b/docs/deployment/openbao-kind.md
-index e7d72e823d5a313ff0e9078ecfae2924ae775b7d..9e188c02d53674553477bc441abd6a3f46b649cf 100644
+index e7d72e823d5a313ff0e9078ecfae2924ae775b7d..9f020e95575f85d2e3d93f878e389075b3a6a4ce 100644
 --- a/docs/deployment/openbao-kind.md
 +++ b/docs/deployment/openbao-kind.md
 @@ -1,6 +1,10 @@
@@ -16371,7 +16535,7 @@ index e7d72e823d5a313ff0e9078ecfae2924ae775b7d..9e188c02d53674553477bc441abd6a3f
 
  Для проверки пользовательского импорта в тестовом реестре подготовлен одноархитектурный образ `iori/imports/alpine@sha256:d56c381f961d307a21b3ca004cf1e3910f106644aefb1f43e654c8a56c4fd395`. К ссылке добавляется тот же адрес реестра. Для запуска системных служб этот тестовый образ не требуется.
 
-@@ -119,42 +126,44 @@ IORI_WAL_IMAGE=docker.io/prorobotech/iori-wal-owner@sha256:c6a84da64e02de53f7874
+@@ -119,42 +126,43 @@ IORI_WAL_IMAGE=docker.io/prorobotech/iori-wal-owner@sha256:c6a84da64e02de53f7874
 
  ## Последовательность установки
 
@@ -16415,7 +16579,8 @@ index e7d72e823d5a313ff0e9078ecfae2924ae775b7d..9e188c02d53674553477bc441abd6a3f
 -Инициализатор `gateway-oauth` читает три профиля из `/run/iori/portal-enrollment` и токен Kubernetes из `/run/iori/portal-enrollment-kubernetes`. В закреплённом образе OpenBao каталог `/var/run` является символьной ссылкой на `/run`. Загрузчик допускает штатные ссылки внутри проекции Kubernetes, но запрещает их в пути к точке монтирования. Сообщение `missing or unsafe projection` означает, что нужно сверить прямые пути, режим доступа и наличие файлов. При `invalid JSON configuration` проверьте схему профиля, не выводя токены и ключи. Дочерний OpenBao Agent получает только `HOME=/etc/iori/bao-agent`. В этой проекции доступны только для чтения `agent.hcl` и публичный `ca.crt`. Для входа Agent читает отдельный проецируемый токен Kubernetes. Если `openbao-access` сопровождается `Agent stopped unexpectedly`, проверьте на тестовых данных окружение запуска и доступ к этим файлам. Пока нет квитанций OAuth, прокси ожидает разрешения запуска, а PostgreSQL ожидает файл `intake.json` от прокси.
 +Объекты Kubernetes создаёт Helm, дальнейшие изменения выполняют контроллеры при сверке состояния. Init-контейнеры и проверки готовности могут читать входные данные, готовить локальные файлы и выполнять миграции БД. Изменять через них политики, RBAC, допуски, Secret или ConfigMap запрещено. Повторное развёртывание проходит через Helm либо согласованный GitOps-контроллер. Для этой чистой приёмки используются только приведённые команды Helm.
 
- При импорте OCI-образа сервер публикации создаёт Job в `prt-oci-publish`. В нём `trust-zot-server` задаёт доверие к HTTPS-адресу Zot. Из `trust-openbao-root` и `trust-image-signing` берутся два отдельных файла для проверки цепочки подписи. В каждой ConfigMap используется поле `ca.crt`. Команда `iori image import` проверяет результат публикации по адресу и digest.
+-При импорте OCI-образа сервер публикации создаёт Job в `prt-oci-publish`. В нём `trust-zot-server` задаёт доверие к HTTPS-адресу Zot. Из `trust-openbao-root` и `trust-image-signing` берутся два отдельных файла для проверки цепочки подписи. В каждой ConfigMap используется поле `ca.crt`. Команда `iori image import` проверяет результат публикации по адресу и digest.
++При импорте OCI-образа публичный API сохраняет в PostgreSQL заявку с подтверждением WAL. Контроллер `application-publisher` забирает заявки по mTLS с `iori-api.prt-iori.svc.cluster.local:18443`. Перед созданием Job в `prt-oci-publish` он запрашивает разрешение у API, который заново проверяет допуск. В Job `trust-zot-server` задаёт доверие к HTTPS-адресу Zot, а `trust-openbao-root` и `trust-image-signing` дают два отдельных файла для проверки цепочки подписи. Команда `iori image import` читает сохранённый результат и сверяет адрес и digest. [Контракт импорта](../product/production/image-import.md)
 
  ### Откуда компоненты получают доверенные CA
 
@@ -16423,30 +16588,34 @@ index e7d72e823d5a313ff0e9078ecfae2924ae775b7d..9e188c02d53674553477bc441abd6a3f
 -2. При первом запуске OpenBao создаёт единый корень и ключи выпуска. В `prt-trust-manager/openbao-trust-source` он сохраняет 29 публичных сертификатов, UID этой ConfigMap и SHA-256 её содержимого. Запись разрешена в пустое хранилище с проверкой UID и версии. При следующих запусках OpenBao сверяет уже опубликованные данные. Подписывающие ключи PKI платформы остаются в OpenBao.
 -3. [trust-manager](https://cert-manager.io/docs/trust/trust-manager/) распределяет 29 полей каталога через 29 объектов `Bundle`. В каталоге один корень OpenBao, 26 промежуточных CA и два самоподписанных сертификата PostgreSQL с теми же ключами, что у соответствующих промежуточных CA. Из 26 промежуточных CA 24 обслуживают статические профили компонентов, `d5-binding-client` выпускает клиентские сертификаты для чтения опубликованных подключений к БД, а `operator-client` задаёт доверие к оператору обслуживания. Всего 67 целевых ConfigMap. Полный набор находится в `prt-openbao`, а локальные копии получают только потребители. В `prt-cnpg` Helm использует центральные проекции. В `prt-observability` trust-manager доставляет `trust-proxy-client` для проверки клиентского сертификата API. Для PostgreSQL Kaname в `prt-kaname` и `prt-openbao` используется один Bundle `bao-certificates-trust` с ключом `kaname-postgres.ca.crt`. Для остальных целей действует имя `trust-<назначение>` и ключ `ca.crt`. В values нет запасного CA.
 -   Для этих 29 объектов используются 27 открытых ключей. Один объект содержит корневой сертификат. Семь относятся к серверным и межкомпонентным соединениям, девять к клиентским идентичностям, пять к вебхукам, три к подписям и четыре к PostgreSQL. У Kaname и Iori разные ключи выпуска PostgreSQL, поскольку роль репликации в обеих базах называется `streaming_replica`. Самоподписанный вариант каждого из двух CA позволяет CNPG проверить цепочку средствами OpenSSL. Объединение всех CA в хранилище доверия каждого клиента расширило бы набор принимаемых удостоверений.
-+2. При первом запуске OpenBao создаёт единый корень и ключи выпуска. В `prt-trust-manager/openbao-trust-source` контроллер платформы сохраняет 30 публичных сертификатов, UID этой ConfigMap и SHA-256 её содержимого. Запись разрешена в пустое хранилище с проверкой UID и версии. При следующих запусках OpenBao сверяет уже опубликованные данные. Подписывающие ключи PKI платформы остаются в OpenBao.
-+3. [trust-manager](https://cert-manager.io/docs/trust/trust-manager/) распределяет 30 полей каталога через 30 объектов `Bundle`. В каталоге один корень OpenBao, 27 промежуточных CA и два самоподписанных сертификата PostgreSQL с теми же ключами, что у соответствующих промежуточных CA. Из 27 промежуточных CA 25 обслуживают статические профили компонентов, `d5-binding-client` выпускает клиентские сертификаты для чтения опубликованных подключений к БД, а `operator-client` задаёт доверие к оператору обслуживания. Всего 73 целевых ConfigMap. Полный набор находится в `prt-openbao`, а локальные копии получают только потребители. В `prt-cnpg` Helm использует центральные проекции. В `prt-observability` trust-manager доставляет `trust-proxy-client` для проверки клиентского сертификата API. Для PostgreSQL Kaname в `prt-kaname` и `prt-openbao` используется один Bundle `bao-certificates-trust` с ключом `kaname-postgres.ca.crt`. Для остальных целей действует имя `trust-<назначение>` и ключ `ca.crt`. В values нет запасного CA.
-+   У 30 объектов `Bundle` в профиле БД 28 различных открытых ключей. Два якоря PostgreSQL используют ключи соответствующих промежуточных CA. У Kaname и Iori разные ключи выпуска PostgreSQL, поскольку роль репликации в обеих базах называется `streaming_replica`. Самоподписанный вариант каждого из двух CA позволяет CNPG проверить цепочку средствами OpenSSL. Объединение всех CA в хранилище доверия каждого клиента расширило бы набор принимаемых удостоверений.
++2. При первом запуске OpenBao создаёт единый корень и ключи выпуска. В `prt-trust-manager/openbao-trust-source` контроллер платформы сохраняет открытые сертификаты, UID этой ConfigMap и SHA-256 её содержимого. Запись разрешена в пустой резерв с проверкой UID и версии. При следующих запусках контроллер сверяет уже опубликованные данные. Подписывающие ключи PKI платформы остаются в OpenBao.
++3. В профиле `iori-database` trust-manager распределяет 29 полей каталога через 29 `Bundle` в 71 целевую ConfigMap. Каталог содержит один корень, 26 промежуточных CA и два самоподписанных якоря PostgreSQL. Из промежуточных CA 24 обслуживают системные сертификаты, `d5-binding-client` предназначен для клиентов подтверждённых заказов, а `operator-client` задаёт доверие для обслуживания. В каталоге 27 разных открытых ключей. Якоря повторно используют ключи соответствующих CA. Для PostgreSQL Kaname сохраняется Bundle `bao-certificates-trust` с ключом `kaname-postgres.ca.crt` в `prt-kaname` и `prt-openbao`. Полный набор проекций находится в `prt-openbao`, а локальные копии получают только потребители. [Распределение доверия по профилям](../../deploy/kind-mvp/prerequisites/helm/bao-certificates/README.md#каталог-и-распространение-доверия)
  4. В самом релизе OpenBao первый Vault Issuer работает через начальный TLS на порту 8215. Для `bao-managed-https-issuer-server` контроллер платформы после сверки каталога устанавливает новое TLS-соединение с OpenBao на порту 8200, доверяя только `trust-openbao-server`. Он публикует тот же публичный CA в `prt-openbao/openbao-serving-ca` только после успешной проверки `GET /v1/sys/health`. cert-manager наблюдает за именованным `caBundleSecretRef`. Поэтому создание Secret становится сигналом повторить проверку Issuer с уже действующей цепочкой. В последующих релизах родительский чарт берёт `caBundle` из проверенного результата `trust-openbao-server`. cert-manager получает короткоживущий токен нужного ServiceAccount и выпускает сертификат через именованную роль PKI в OpenBao. Вебхукам Kubernetes доверие доставляет cainjector по аннотации.
  5. [CNPG](https://github.com/cloudnative-pg/cloudnative-pg/blob/v1.31.0/pkg/reconciler/instance/certificate/reconciler.go#L238-L265) и [Kyverno](https://github.com/kyverno/kyverno/blob/v1.20.0/pkg/tls/reader.go#L12-L27) ожидают CA в Secret. Уже работающий `openbao-platform-controller` сверяет проекции всех CA с отпечатком первичного каталога и создаёт ещё четыре неизменяемых объекта помимо `openbao-serving-ca`. Для двух PostgreSQL это раздельные `ca.crt`, для обоих вебхуков Kyverno это `tls.crt`. В этих объектах нет закрытых ключей. Разрешения контроллера ограничены именами, а trust-manager не получает чтение Secret приложений. Ключи пользователей БД остаются в клиентских TLS Secret от cert-manager. Отдельные объекты для владельцев initdb содержат открытое имя и пустое поле пароля, чтобы оператор не выпустил пароль.
 
-@@ -174,7 +183,7 @@ Vector на каждом узле читает журналы контейнер
+@@ -174,20 +182,21 @@ Vector на каждом узле читает журналы контейнер
 
  ### Имена и границы доступа
 
 -В `prt-iori` [базовый профиль](../../deploy/kind-mvp/prerequisites/helm/bao-certificates/files/iori-base.yaml) выбирает 36 ролей из [инвентаря](../../deploy/kind-mvp/prerequisites/helm/bao-certificates/files/inventory.yaml). Для каждой роли cert-manager создаёт одну пару ключей. У всех 36 сертификатов имя выходного Secret совпадает с именем Certificate. Профиль `iori-database` добавляет 10 ролей для заказа и выдачи доступа к PostgreSQL. Он выпускает 46 сертификатов. В профиле `full` 58 сертификатов, включая роли отдельных владельцев и проверки проекций. Эти профили применяют то же правило именования. У двух реплик API одинаковая серверная роль. У proxy одна серверная роль для девяти портов. Команды CLI и методы одного системного API используют общую точку входа. Для каждого управляемого HTTPS-адреса приложения контроллер заказывает отдельный серверный Certificate для Gateway. Ключ ECDSA P-256 хранится в отдельном Secret и меняется при перевыпуске (`rotationPolicy: Always`). В именах объектов `Certificate` указаны компонент и назначение.
-+В `prt-iori` базовый профиль выбирает 35 ролей из [инвентаря](../../deploy/kind-mvp/prerequisites/helm/bao-certificates/files/inventory.yaml). Из исходного списка двух клиентов регистрации OAuth получает только контроллер в `prt-openbao`. В профиле `iori-database` у Iori 49 сертификатов. Реплики одного компонента используют одну и ту же идентичность. Имя Secret в `prt-iori` совпадает с именем Certificate.
++В `prt-iori` базовый профиль объявляет 34 сертификата, а `iori-database` — 48. Две клиентские пары регистрации OAuth выпускаются для контроллера в `prt-openbao`. Реплики одного компонента используют одну идентичность. В `prt-iori` имя Secret совпадает с именем Certificate. [Инвентарь и назначения](kind-certificates.md)
 
  | Пример | Кто предъявляет сертификат |
  |---|---|
-@@ -185,9 +194,9 @@ Vector на каждом узле читает журналы контейнер
+-| `tls-iori-api-server`, `tls-kaname-server` | Сервер на своих DNS-именах. API использует один сертификат для четырёх слушателей. |
++| `tls-iori-api-server`, `tls-kaname-server` | Сервер на своих DNS-именах. API использует один сертификат для пяти слушателей, включая `18443` для издателя. |
+ | `tls-iori-api-to-kaname-client` | Iori API при подключении к Kaname. |
++| `tls-application-publisher-client` | `application-publisher` из `prt-oci-publish` при получении заявки с Iori API. |
+ | `tls-iori-controller-to-proxy-client` | Контроллер при обращении к сервисам proxy. |
+ | `tls-iori-proxy-internal-client` | Proxy при вызове собственных слушателей. |
  | `tls-envoy-peer` | Участник обмена, которому нужны оба назначения TLS. |
  | `tls-iori-controller-workload-signer` | Контроллер для подписи подтверждения. У ключа нет назначения TLS. |
 
 -Для первого запуска OAuth достаточно одного `tls-iori-oauth-bootstrap-to-kaname-client` в `prt-iori`. Роль с тем же URI в `prt-kaname` удалена. Второй клиент `tls-iori-bootstrap-to-kaname-client` предъявляет отдельное удостоверение на входе Kaname. У них разные права. Сертификаты `tls-iori-postgres-server` и `tls-iori-postgres-replication-client` использует CNPG. В proxy передаётся только открытая часть этих двух сертификатов для сверки.
-+Клиентские сертификаты `tls-iori-oauth-bootstrap-to-kaname-client` и `tls-iori-bootstrap-to-kaname-client` получает `openbao-platform-controller` в `prt-openbao`. У них разные права на стороне Kaname. Сертификаты `tls-iori-postgres-server` и `tls-iori-postgres-replication-client` использует CNPG. В proxy передаётся только открытая часть этих двух сертификатов для сверки.
++Клиентские сертификаты `tls-iori-oauth-bootstrap-to-kaname-client` и `tls-iori-bootstrap-to-kaname-client` получают разные права Kaname. Сертификаты `tls-iori-postgres-server` и `tls-iori-postgres-replication-client` использует CNPG. Контроллер и proxy получают только открытые части этих двух сертификатов для сверки WAL.
 
 -В профиль входят 27 клиентских, 5 серверных сертификатов и 4 ключа подписи. Клиент репликации PostgreSQL выделен отдельно. Для OpenBao чтение метаданных и проверка профиля имеют разные политики. Для функций D5 и отдельных владельцев контроллера нужен профиль сертификатов `full` при создании стенда. В нативном Kind слушатель проверки проекции работает в `iori-proxy` при обоих профилях сертификатов. В `prt-observability` родительский чарт заказывает `tls-victoria-operator-webhook-server` у `Issuer/bao-victoria-webhook`. Штатный VictoriaMetrics Operator читает прежний Secret `iori-victoria-operator-validation`. Сервер валидации включён через `extraArgs`, а его 27 правил задаются через `extraObjects` по CRD из того же архива. Имена Secret для штатных потребителей заданы в `spec.secretName`.
-+В базовый профиль Iori входят 25 клиентских, 5 серверных сертификатов и 5 ключей подписи. Клиент репликации PostgreSQL выделен отдельно. Для OpenBao чтение метаданных и проверка профиля имеют разные политики. Для функций D5 и отдельных владельцев контроллера нужен профиль сертификатов `full` при создании стенда. В нативном Kind слушатель проверки проекции работает в `iori-proxy` при обоих профилях сертификатов. В `prt-observability` родительский чарт заказывает `tls-victoria-operator-webhook-server` у `Issuer/bao-victoria-webhook`. Штатный VictoriaMetrics Operator читает прежний Secret `iori-victoria-operator-validation`. Сервер валидации включён через `extraArgs`, а его 27 правил задаются через `extraObjects` по CRD из того же архива. Имена Secret для штатных потребителей заданы в `spec.secretName`.
++В базовый профиль `prt-iori` входят 24 клиентских, 5 серверных сертификатов и 5 ключей подписи. Клиент репликации PostgreSQL выделен отдельно. Для OpenBao чтение метаданных и проверка профиля имеют разные политики. Для заказов пользовательской базы профиль Kind использует `iori-database`. Слушатель проверки проекции работает в `iori-proxy` в обоих профилях. В `prt-observability` родительский чарт заказывает `tls-victoria-operator-webhook-server` у `Issuer/bao-victoria-webhook`. VictoriaMetrics Operator читает Secret `iori-victoria-operator-validation`. Сервер валидации включён через `extraArgs`, а его 27 правил задаются через `extraObjects` по CRD того же архива. Имена Secret для штатных потребителей заданы в `spec.secretName`.
 
  ### DNS для обращений к владельцу WAL
 
@@ -16487,7 +16656,7 @@ index e7d72e823d5a313ff0e9078ecfae2924ae775b7d..9e188c02d53674553477bc441abd6a3f
  ```
 
 -Проверка PKI читает публичные объекты и обращается к TLS-службам. Для сравнения с каталогом trust-manager ей нужен именованный GET публичного Secret `prt-openbao/openbao-serving-ca`, а также чтение связанных Role, ClusterRole и привязок. Закрытые ключи проверке не нужны. Проверьте результаты для всех 29 Bundle и 67 целевых ConfigMap, для 62 сертификатов основной проверки и отдельного сертификата вебхука trust-manager. Проверка прерывается при отсутствующей или лишней цели, постороннем владельце Bundle и расхождении данных с исходным каталогом.
-+Проверка PKI читает публичные объекты и обращается к TLS-службам. Для сравнения с каталогом trust-manager ей нужен именованный GET публичного Secret `prt-openbao/openbao-serving-ca`, а также чтение связанных Role, ClusterRole и привязок. Закрытые ключи проверке не нужны. Проверьте результаты для всех 30 Bundle и 73 целевых ConfigMap, для 91 сертификата основной проверки и отдельного сертификата вебхука trust-manager. Проверка прерывается при отсутствующей или лишней цели, постороннем владельце Bundle и расхождении данных с исходным каталогом.
++Проверка PKI читает публичные объекты и обращается к TLS-службам. Для сравнения с каталогом trust-manager ей нужен именованный GET публичного Secret `prt-openbao/openbao-serving-ca` и чтение связанных Role, ClusterRole и привязок. Для профиля `iori-database` ожидаются 29 Bundle и 71 целевая ConfigMap, 90 системных сертификатов и отдельная пара вебхука trust-manager. Проверка прерывается при отсутствующей или лишней цели, постороннем владельце Bundle и расхождении данных с исходным каталогом. [Инвентарь и проверка сертификатов](kind-certificates.md)
 
  Должны завершиться три проверки родительских чартов OpenBao и Zot и пять штатных тестов Kyverno. Стандартный тест Zot ожидает открытый каталог, а стандартный тест OpenBao наследует серверные тома. Они не входят в эти восемь проверок. Выбор закрытых проверок сверяет имя, источник и свежесть результата каждого Pod.
 
