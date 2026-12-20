@@ -10,6 +10,9 @@ import (
 	"testing"
 	"time"
 
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	cri "k8s.io/cri-api/pkg/apis/runtime/v1"
 )
@@ -98,6 +101,21 @@ func TestObserveImageConfigRejectsUnconfirmedAssociation(t *testing.T) {
 	}
 }
 
+// Record the client's exact deadline before gRPC translates it to a relative
+// timeout on the wire. The fixture still handles a real stalled RPC.
+type budgetImageClient struct {
+	cri.ImageServiceClient
+	deadline time.Time
+	code     codes.Code
+}
+
+func (c *budgetImageClient) ImageStatus(ctx context.Context, req *cri.ImageStatusRequest, opts ...grpc.CallOption) (*cri.ImageStatusResponse, error) {
+	c.deadline, _ = ctx.Deadline()
+	reply, err := c.ImageServiceClient.ImageStatus(ctx, req, opts...)
+	c.code = status.Code(err)
+	return reply, err
+}
+
 func TestObserveImageConfigHonorsCallerBudget(t *testing.T) {
 	fixture, pod, expected := imageConfigFixture()
 	fixture.stalledImage = true
@@ -108,9 +126,18 @@ func TestObserveImageConfigHonorsCallerBudget(t *testing.T) {
 	t.Cleanup(func() { _ = reader.Close() })
 	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
 	defer cancel()
+	deadline, _ := ctx.Deadline()
+	images := &budgetImageClient{ImageServiceClient: reader.images}
+	reader.images = images
 	result, err := reader.ObserveImageConfig(ctx, pod, testCRIName, expected)
-	if !errors.Is(err, ErrRuntimeUnavailable) || !errors.Is(ctx.Err(), context.DeadlineExceeded) ||
+	if !errors.Is(err, ErrRuntimeUnavailable) || !images.deadline.Equal(deadline) || images.code != codes.DeadlineExceeded ||
 		result != (ImageConfigObservation{}) || fixture.calls.Load() != 4 {
-		t.Fatalf("observation %+v, calls %d, error %v, context %v", result, fixture.calls.Load(), err, ctx.Err())
+		t.Fatalf("observation %+v, calls %d, error %v, RPC %v, deadline %v, want %v", result, fixture.calls.Load(), err, images.code, images.deadline, deadline)
+	}
+	// The RPC deadline can fire before the caller's timer is scheduled.
+	// Check both deadlines without assuming a scheduler order.
+	<-ctx.Done()
+	if !errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		t.Fatalf("caller ended with %v", ctx.Err())
 	}
 }
