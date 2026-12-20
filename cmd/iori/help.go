@@ -282,6 +282,8 @@ func showHelp(args []string, mode helpMode, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "Show registration, the saved revision, its exact status and next action. Use env/ENV_ID or env ENV_ID.")
 		fmt.Fprintln(stdout, "After context use --app app/NAME, use describe env/NAME.")
 		fmt.Fprintln(stdout, "Add --resources to show verified CPU and memory for that revision.")
+		fmt.Fprintln(stdout, "Use --observability to check application, build and ingress logs and both HTTP rates over one window. The summary shows each source's result and commands to repeat the reads.")
+		fmt.Fprintln(stdout, "The default window is 5m. Use --since from 15s to 15m, or --start and --end in Unix seconds or RFC3339.")
 		showEnvReferenceHelp(stdout, inside)
 		showEnvDiagnosticsHelp(stdout, inside)
 		if prefix == "describe" {

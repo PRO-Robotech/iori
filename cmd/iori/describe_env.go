@@ -48,17 +48,20 @@ type describedDiagnostic struct {
 }
 
 type environmentDescription struct {
-	Environment     describedEnvironment    `json:"environment"`
-	SpecState       string                  `json:"specState,omitempty"`
-	Revision        int64                   `json:"revision,string,omitempty"`
-	DesiredRevision int64                   `json:"desiredRevision,string,omitempty"`
-	State           string                  `json:"state,omitempty"`
-	Result          string                  `json:"result,omitempty"`
-	NextAction      string                  `json:"nextAction"`
-	Hint            string                  `json:"hint,omitempty"`
-	ObservedAt      string                  `json:"observedAt,omitempty"`
-	Components      []describedComponent    `json:"components,omitempty"`
-	ResourceUsage   *usagecontract.Snapshot `json:"resourceUsage,omitempty"`
+	Environment     describedEnvironment        `json:"environment"`
+	SpecState       string                      `json:"specState,omitempty"`
+	Revision        int64                       `json:"revision,string,omitempty"`
+	DesiredRevision int64                       `json:"desiredRevision,string,omitempty"`
+	State           string                      `json:"state,omitempty"`
+	Result          string                      `json:"result,omitempty"`
+	NextAction      string                      `json:"nextAction"`
+	Hint            string                      `json:"hint,omitempty"`
+	ObservedAt      string                      `json:"observedAt,omitempty"`
+	Components      []describedComponent        `json:"components,omitempty"`
+	ResourceUsage   *usagecontract.Snapshot     `json:"resourceUsage,omitempty"`
+	StatusIssue     *describeObservationFailure `json:"statusIssue,omitempty"`
+	ResourceIssue   *describeObservationFailure `json:"resourceIssue,omitempty"`
+	Observability   *describeObservability      `json:"observability,omitempty"`
 
 	diagnostics []describedDiagnostic
 }
@@ -70,6 +73,9 @@ func runDescribeEnvironment(ctx context.Context, cmd command, stdout, stderr io.
 		return code
 	}
 	defer session.client.CloseIdleConnections()
+	if cmd.observability.enabled {
+		ctx = context.WithValue(ctx, specMutationAccountKey{}, session.activeAccount)
+	}
 	if byName {
 		cmd.resourceName = cmd.resourceID
 		id, meta, err := resolveContextEnvironment(ctx, session.client, scope, cmd.resourceName)
@@ -100,6 +106,31 @@ func runDescribeEnvironment(ctx context.Context, cmd command, stdout, stderr io.
 		},
 		SpecState: view.GetSpecState(),
 	}
+	if cmd.observability.enabled {
+		description.Observability, err = collectDescribeObservability(ctx, session.client, description.Environment, cmd.observability.query, cmd.profile)
+		if err != nil {
+			writeRequestError(stderr, ioriclient.ResponseMeta{}, err)
+			return ioriclient.ExitCode(err)
+		}
+		if env.GetRegistration() == "confirmed" {
+			current, meta, err := session.client.GetEnvironmentForDisplay(ctx, cmd.resourceID)
+			if err != nil {
+				writeRequestError(stderr, meta, err)
+				return ioriclient.ExitCode(err)
+			}
+			actual := current.GetEnvironment()
+			if actual.GetRegistration() != env.GetRegistration() || actual.GetAccountId() != env.GetAccountId() ||
+				actual.GetProjectId() != env.GetProjectId() || actual.GetApplicationId() != env.GetApplicationId() ||
+				(byName && actual.GetName() != env.GetName()) {
+				return reportContextNameError(stderr, meta, errNamedScope)
+			}
+			// The log and metric window belongs to the Environment. Read the
+			// revision and resource state after those sources, using the
+			// newest authorized view and the usual freshness checks.
+			view = current
+			description.SpecState = view.GetSpecState()
+		}
+	}
 	switch description.SpecState {
 	case "":
 		// The client only accepts an absent specState for a pending registration.
@@ -119,6 +150,11 @@ func runDescribeEnvironment(ctx context.Context, cmd command, stdout, stderr io.
 		noRevision := description.SpecState == "restricted" && errors.Is(err, cliwait.ErrSpecAbsent)
 		if err != nil && !noRevision && !errors.Is(err, cliwait.ErrNotReady) &&
 			!errors.Is(err, cliwait.ErrAttemptFailed) && !errors.Is(err, cliwait.ErrSuperseded) {
+			if cmd.observability.enabled && ctx.Err() == nil {
+				issue := describeObservationError(snapshot.Meta, err)
+				description.StatusIssue = &issue
+				break
+			}
 			writeRequestError(stderr, snapshot.Meta, err)
 			return cliwait.ExitCode(err)
 		}
@@ -135,12 +171,21 @@ func runDescribeEnvironment(ctx context.Context, cmd command, stdout, stderr io.
 	if cmd.resources && description.SpecState != "" {
 		view, meta, err := session.client.ReadWorkloadUsage(ctx, env.GetId())
 		if err != nil {
-			writeRequestError(stderr, meta, err)
-			code = ioriclient.ExitCode(err)
+			if cmd.observability.enabled {
+				issue := describeObservationError(meta, err)
+				description.ResourceIssue = &issue
+			} else {
+				writeRequestError(stderr, meta, err)
+				code = ioriclient.ExitCode(err)
+			}
 		} else if view.Address.AccountID != env.GetAccountId() || view.Address.ProjectID != env.GetProjectId() ||
-			view.Address.ApplicationID != env.GetApplicationId() || view.Revision != description.Revision {
-			fmt.Fprintln(stderr, "The resource snapshot belongs to a different scope or revision. Repeat the describe command.")
-			code = 1
+			view.Address.ApplicationID != env.GetApplicationId() || (description.StatusIssue == nil && view.Revision != description.Revision) {
+			if cmd.observability.enabled {
+				description.ResourceIssue = &describeObservationFailure{State: "scope_or_revision_changed", ExitCode: 1, RequestID: meta.RequestID}
+			} else {
+				fmt.Fprintln(stderr, "The resource snapshot belongs to a different scope or revision. Repeat the describe command.")
+				code = 1
+			}
 		} else {
 			description.ResourceUsage = &view
 		}
@@ -155,6 +200,12 @@ func runDescribeEnvironment(ctx context.Context, cmd command, stdout, stderr io.
 		}
 		if err := writeWorkloadUsage(stdout, "table", *description.ResourceUsage); err != nil {
 			fmt.Fprintln(stderr, "Could not write Iori workload usage.")
+			return 1
+		}
+	}
+	if description.Observability != nil && cmd.output != "json" {
+		if err := description.Observability.write(stdout); err != nil {
+			fmt.Fprintln(stderr, "Could not write Iori observability.")
 			return 1
 		}
 	}
@@ -378,7 +429,14 @@ func (description environmentDescription) write(out io.Writer, format, profile s
 			fmt.Fprintf(tw, "Desired revision:\t%d\n", description.DesiredRevision)
 		}
 	}
-	fmt.Fprintf(tw, "Next action:\t%s\n", description.NextAction)
+	if description.StatusIssue == nil {
+		fmt.Fprintf(tw, "Next action:\t%s\n", description.NextAction)
+	} else {
+		fmt.Fprintf(tw, "Revision status:\t%s %s\n", description.StatusIssue.State, description.StatusIssue.detail())
+	}
+	if description.ResourceIssue != nil {
+		fmt.Fprintf(tw, "Resource usage:\t%s %s\n", description.ResourceIssue.State, description.ResourceIssue.detail())
+	}
 	if description.Hint != "" && (description.NextAction != "wait" || description.Revision == 0) {
 		fmt.Fprintln(tw, description.Hint)
 	}

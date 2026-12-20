@@ -91,11 +91,16 @@ func parseGet(args []string, profile, commandName string) (command, error) {
 	flags := newCommandFlags(commandName)
 	var account, project, app, eventTarget string
 	var accountFlags, projectFlags, envFlags int
+	var observationSince, observationStart, observationEnd string
 	flags.StringVar(&cmd.profile, "profile", profile, "profile")
 	flags.StringVar(&cmd.output, "output", "table", "table, wide, name or json")
 	flags.StringVar(&cmd.output, "o", "table", "table, wide, name or json")
 	if commandName == "describe" {
 		flags.BoolVar(&cmd.resources, "resources", false, "add current verified CPU and memory usage")
+		flags.BoolVar(&cmd.observability.enabled, "observability", false, "summarize environment logs and HTTP measurements")
+		singleStringFlag(flags, "since", &observationSince)
+		singleStringFlag(flags, "start", &observationStart)
+		singleStringFlag(flags, "end", &observationEnd)
 	}
 	flags.Func("account", "parent account ID", func(value string) error {
 		account = value
@@ -171,6 +176,16 @@ func parseGet(args []string, profile, commandName string) (command, error) {
 	kind := getResourceKind(argsOnly[0])
 	if cmd.resources && kind != "env" {
 		return cmd, flags.argumentError("use --resources with iori describe env/ENV_ID")
+	}
+	if observationSince != "" || observationStart != "" || observationEnd != "" || cmd.observability.enabled {
+		if commandName != "describe" || kind != "env" || !cmd.observability.enabled {
+			return cmd, flags.argumentError("use a time window with describe env/NAME --observability")
+		}
+		observation, err := parseDescribeObservationWindow(observationSince, observationStart, observationEnd)
+		if err != nil {
+			return cmd, err
+		}
+		cmd.observability = observation
 	}
 	if eventTarget != "" && (commandName != "get" || kind != "events") {
 		return cmd, flags.argumentError("use --for only with iori get events")

@@ -234,8 +234,15 @@ func adminConsoleEchoFlag(verb, subcommand, flag string, partial bool) (string, 
 	if verb == "logs" && adminConsoleWord(flag, "--limit", partial) {
 		return "number", true
 	}
-	if (verb == "logs" || verb == "top") && adminConsoleWord(flag, "--since --step", partial) {
+	if ((verb == "logs" || verb == "top") && adminConsoleWord(flag, "--since --step", partial)) ||
+		(verb == "describe" && adminConsoleWord(flag, "--since", partial)) {
 		return "duration", true
+	}
+	if verb == "describe" && adminConsoleWord(flag, "--observability", partial) {
+		return "", true
+	}
+	if verb == "describe" && adminConsoleWord(flag, "--start --end", partial) {
+		return "observation-time", true
 	}
 	if (verb == "top" || verb == "describe") && adminConsoleWord(flag, "--resources", partial) {
 		return "", true
@@ -417,6 +424,8 @@ func adminConsoleValue(word, kind string, partial bool) bool {
 	case "duration":
 		digits := strings.TrimRight(word, "smh")
 		return len(digits) > 0 && len(word)-len(digits) <= 1 && adminConsoleValue(digits, "number", partial)
+	case "observation-time":
+		return adminConsoleValue(word, "number", partial) || describeObservationSecond(word) > 0
 	case "ready-condition":
 		return adminConsoleWord(word, databaseReadyCondition, partial)
 	case "format":

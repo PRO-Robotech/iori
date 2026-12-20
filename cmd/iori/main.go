@@ -95,6 +95,7 @@ const usage = `Usage:
   iori describe env ENV_ID [-o table|json]
   iori describe env/NAME [-o table|json]
   iori describe env/ENV_ID --resources [-o table|json]
+  iori describe env/NAME --observability [--since 5m | --start UNIX --end UNIX] [--resources] [-o table|json]
   iori describe database REQUEST_ID --env ENV_ID [-o table|json]
   iori describe database/SOURCE_ID --env ENV_ID [-o table|json]
   iori wait --for=condition=Ready database/SOURCE_ID --env ENV_ID [--timeout 10m] [-o table|json]
@@ -151,6 +152,7 @@ type command struct {
 	pageSize                                                                 int
 	watch, wait, includeValues                                               bool
 	resources                                                                bool
+	observability                                                            describeObservationWindow
 	reserveOnly, ifEmpty                                                     bool
 	timeout                                                                  time.Duration
 	login                                                                    loginOptions
