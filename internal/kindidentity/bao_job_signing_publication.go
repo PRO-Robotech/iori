@@ -5,7 +5,6 @@ package kindidentity
 
 import (
 	"context"
-	"net/http"
 )
 
 // ReconcileNativeJobSigningPublication seals the chart's existing public
@@ -20,12 +19,15 @@ func ReconcileNativeJobSigningPublication(ctx context.Context, kubernetesOrigin 
 		return err
 	}
 	defer api.client.CloseIdleConnections()
-	auditor := newAuditAgentClient(baoAuditSocket)
-	defer auditor.CloseIdleConnections()
+	auditor, closeAudit, err := openPlatformAudit(ctx)
+	if err != nil {
+		return err
+	}
+	defer closeAudit()
 	return reconcileNativeJobSigningPublication(ctx, api, auditor)
 }
 
-func reconcileNativeJobSigningPublication(ctx context.Context, api *kubernetesAPI, auditor *http.Client) error {
+func reconcileNativeJobSigningPublication(ctx context.Context, api *kubernetesAPI, auditor platformKubernetesSession) error {
 	data, err := readBaoAudit(ctx, auditor, nativeJobPublicPath)
 	if err != nil {
 		return err

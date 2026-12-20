@@ -97,12 +97,12 @@ func TestReconcileNativeJobSigningPublicationSealsOnlyTheObservedPublicKey(t *te
 				request.URL.Host = opener.Host
 				return http.DefaultTransport.RoundTrip(request)
 			})}
-			err := reconcileNativeJobSigningPublication(t.Context(), api, client)
+			err := reconcileNativeJobSigningPublication(t.Context(), api, testAuditSession(client))
 			if tc.wantError != (err != nil) || patches.Load() != tc.wantPatches || observations.Load() != 1 {
 				t.Fatalf("public reconciliation yielded err=%v patches=%d OpenBao reads=%d", err, patches.Load(), observations.Load())
 			}
 			if !tc.wantError {
-				if err := reconcileNativeJobSigningPublication(t.Context(), api, client); err != nil || patches.Load() != 1 || observations.Load() != 2 {
+				if err := reconcileNativeJobSigningPublication(t.Context(), api, testAuditSession(client)); err != nil || patches.Load() != 1 || observations.Load() != 2 {
 					t.Fatalf("exact replay did not recheck the public key or patched again: %v", err)
 				}
 			}

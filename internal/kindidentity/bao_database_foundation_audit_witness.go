@@ -7,7 +7,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
-	"net/http"
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/dbordereffect"
@@ -103,13 +102,21 @@ func databaseFoundationAuditAssignmentSHA256(assignment DatabaseEnrollmentConfir
 }
 
 func observeDatabaseFoundationAudit(ctx context.Context, request BaoDatabaseEnrollmentReportRequest) BaoDatabaseFoundationAuditWitness {
-	auditor := newAuditAgentClient(baoAuditSocket)
-	defer auditor.CloseIdleConnections()
+	started := time.Now().UTC()
+	auditor, closeAudit, err := openPlatformAudit(ctx)
+	if err != nil {
+		digest, digestErr := DatabaseEnrollmentReceiptSHA256(request.Receipt)
+		if digestErr != nil {
+			return BaoDatabaseFoundationAuditWitness{}
+		}
+		return databaseFoundationAuditWitness(request, digest, started, false)
+	}
+	defer closeAudit()
 	writer := newPlatformFoundationRoleWriter(databaseKindPKIProfile)
 	return readDatabaseFoundationAuditWitness(ctx, auditor, writer, databaseBindingAuditFile, request)
 }
 
-func readDatabaseFoundationAuditWitness(ctx context.Context, auditor *http.Client, writer foundationRoleCreator, file string,
+func readDatabaseFoundationAuditWitness(ctx context.Context, auditor platformKubernetesSession, writer foundationRoleCreator, file string,
 	request BaoDatabaseEnrollmentReportRequest,
 ) BaoDatabaseFoundationAuditWitness {
 	started := time.Now().UTC()

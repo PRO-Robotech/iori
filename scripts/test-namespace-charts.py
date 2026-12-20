@@ -2600,7 +2600,11 @@ class NamespaceChartTests(unittest.TestCase):
         stage = {"name": "migration-stage", "port": 21444, "targetPort": "migration-stage", "protocol": "TCP"}
         self.assertIn(stage, bao["Service", platform]["spec"]["ports"])
         pod = bao["Deployment", platform]["spec"]["template"]["spec"]
-        controller, = [container for container in pod["containers"] if container["name"] == "controller"]
+        controller, = pod["initContainers"]
+        self.assertEqual(controller["name"], "controller")
+        self.assertEqual(controller["restartPolicy"], "Always")
+        self.assertEqual(controller["startupProbe"]["httpGet"]["path"], "/readyz")
+        self.assertEqual([c["name"] for c in pod["containers"]], ["openbao-database-v2-agent"])
         self.assertIn({"name": "IORI_NATIVE_JOBS", "value": "true"}, controller["env"])
         self.assertIn({"name": "IORI_CNPG_MIGRATION_STAGE_PROFILE",
                        "value": "/var/run/iori/cnpg-migration-stage/profile.json"}, controller["env"])

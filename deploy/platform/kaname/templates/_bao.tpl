@@ -8,9 +8,16 @@
   startupProbe:
     exec:
       command:
-        - /bin/sh
-        - -ec
-        - test -S /var/run/kaname/bao-private/agent.sock && test -s /var/run/kaname/bao-keys/jwks-encryption.key && test -s /var/run/kaname/bao-keys/second-factor-encryption.key
+        - /bin/busybox
+        - test
+        - -S
+        - /var/run/kaname/bao-private/agent.sock
+        - -a
+        - -s
+        - /var/run/kaname/bao-keys/jwks-encryption.key
+        - -a
+        - -s
+        - /var/run/kaname/bao-keys/second-factor-encryption.key
     failureThreshold: 120
     periodSeconds: 2
   securityContext:

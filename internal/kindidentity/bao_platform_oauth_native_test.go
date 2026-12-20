@@ -63,7 +63,7 @@ func TestNativeOpenBaoPortalOAuthPublisher(t *testing.T) {
 	if err != nil || reviews.Load() != 1 {
 		t.Fatalf("could not authenticate the production OAuth management role: %v", err)
 	}
-	writerSession := platformPortalSession{bao: bao, token: token, until: until}
+	writerSession := platformKubernetesSession{bao: bao, token: token, until: until}
 	store, err := platformsecrets.OpenOAuthEnrollmentWriter(platformsecrets.OAuthVault,
 		func(ctx context.Context, method, path string, body []byte) (map[string]any, error) {
 			data, err := writerSession.call(ctx, method, path, body)
@@ -118,7 +118,7 @@ func TestNativeOpenBaoPortalOAuthPublisher(t *testing.T) {
 	if err := bao.call(ctx, http.MethodPost, "auth/token/create", root, payload, &apiToken); err != nil || apiToken.Auth.Token == "" {
 		t.Fatalf("could not authenticate the API's existing Agent policy: %v", err)
 	}
-	apiSession := platformPortalSession{bao: bao, token: apiToken.Auth.Token, until: time.Now().Add(time.Minute)}
+	apiSession := platformKubernetesSession{bao: bao, token: apiToken.Auth.Token, until: time.Now().Add(time.Minute)}
 	reply, err := apiSession.call(ctx, http.MethodGet, secretPath, nil)
 	if err != nil {
 		t.Fatal(err)

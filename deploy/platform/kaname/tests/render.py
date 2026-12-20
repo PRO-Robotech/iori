@@ -277,7 +277,11 @@ data:
         self.assertEqual(pod["containers"][0]["command"], ["/usr/local/bin/kaname", "serve"])
         self.assertNotIn("args", pod["containers"][0])
         self.assertEqual(stages["openbao-private-agent"]["restartPolicy"], "Always")
-        self.assertIn("startupProbe", stages["openbao-private-agent"])
+        self.assertEqual(stages["openbao-private-agent"]["startupProbe"]["exec"]["command"], [
+            "/bin/busybox", "test", "-S", "/var/run/kaname/bao-private/agent.sock",
+            "-a", "-s", "/var/run/kaname/bao-keys/jwks-encryption.key",
+            "-a", "-s", "/var/run/kaname/bao-keys/second-factor-encryption.key",
+        ])
         writer = docs["Role", "kaname-publication-controller"]["rules"]
         self.assertEqual(next(rule for rule in writer if "patch" in rule["verbs"])["resourceNames"], [MODEL_DATABASE, RECEIPT])
         self.assertEqual(docs["RoleBinding", "kaname-publication-controller"]["subjects"], [

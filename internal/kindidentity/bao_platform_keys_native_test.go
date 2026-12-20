@@ -73,7 +73,23 @@ func TestOpenBaoPlatformKeyWriterAndPublicReadback(t *testing.T) {
 		}
 		return platformsecrets.NewHTTPStore(bao.http, bao.origin, token)
 	}
-	authoritative := store(auditor)
+	credential := credentials[auditor.Audience()]
+	auditToken, until, err := bao.loginKubernetesBatch(ctx, "auth/"+FoundationAuthMount+"/login", credential.jwt,
+		credential.uid, auditor, FoundationTokenTTLSeconds*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	audit := platformKubernetesSession{bao: bao, token: auditToken, until: until}
+	for range 2 {
+		config, err := readBaoAudit(ctx, audit, FoundationKVConfigPath)
+		if err != nil || config["cas_required"] != true {
+			t.Fatalf("direct foundation CAS audit: %v", err)
+		}
+	}
+	if err := bao.call(ctx, http.MethodPost, FoundationKVConfigPath, auditToken, []byte("{\"cas_required\":true}"), nil); err == nil || !strings.HasSuffix(err.Error(), "HTTP 403") {
+		t.Fatal("read-only auditor was not denied a KV configuration write")
+	}
+	authoritative := platformsecrets.NewHTTPStore(bao.http, bao.origin, auditToken)
 	path := filepath.Join(t.TempDir(), "platform-key-jwt")
 	writeDatabaseTokenFixture(t, path, credentials[writer.Audience()].jwt)
 	put := newPlatformKeyWriter(path, databaseTokenTestPod, databaseTokenTestPodUID, func() (baoClient, error) { return bao, nil })

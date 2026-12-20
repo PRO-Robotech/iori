@@ -92,7 +92,7 @@ func TestAuthorizationControllerUsesOnlyItsManagementRole(t *testing.T) {
 		w.WriteHeader(http.StatusNoContent)
 	}))
 	defer server.Close()
-	session := platformPortalSession{bao: baoClient{server.URL, server.Client()}, token: "scoped-token", until: time.Now().Add(time.Minute)}
+	session := platformKubernetesSession{bao: baoClient{server.URL, server.Client()}, token: "scoped-token", until: time.Now().Add(time.Minute)}
 	read, write := authorizationRoleAccess(session, readbackClient)
 	ctx := t.Context()
 	if _, err := read(ctx, platformHumanRolePath); !errors.Is(err, errPlatformRoleMissing) {

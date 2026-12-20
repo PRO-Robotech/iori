@@ -11,7 +11,6 @@ import (
 	"io"
 	"mime"
 	"net/http"
-	"os"
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/nativecreate"
@@ -25,36 +24,6 @@ const (
 
 var errPlatformPortalNotFound = errors.New("the OpenBao portal record is absent")
 
-type platformPortalSession struct {
-	bao   baoClient
-	token string
-	until time.Time
-}
-
-func openPlatformPortalSession(ctx context.Context, role FoundationRole, tokenFile string) (platformPortalSession, func(), error) {
-	jwt, claims, err := readPlatformPodToken(ctx, tokenFile, role.Audience(), kubernetesIssuer,
-		os.Getenv("IORI_CONTROLLER_POD_NAME"), os.Getenv("IORI_CONTROLLER_POD_UID"))
-	if err != nil {
-		return platformPortalSession{}, nil, errors.New("OpenBao portal controller Pod token is unavailable")
-	}
-	bao, err := openBootstrapListener(platformLoginOrigin, foundationRoleWriterCAFile, "")
-	if err != nil {
-		return platformPortalSession{}, nil, err
-	}
-	login, cancel := context.WithDeadline(ctx, time.Unix(claims.expiresAt, 0))
-	defer cancel()
-	token, until, err := bao.loginKubernetesBatch(login, "auth/"+FoundationAuthMount+"/login", jwt, claims.accountUID,
-		role, FoundationTokenTTLSeconds*time.Second)
-	if err != nil {
-		bao.http.CloseIdleConnections()
-		return platformPortalSession{}, nil, err
-	}
-	if expires := time.Unix(claims.expiresAt, 0); expires.Before(until) {
-		until = expires
-	}
-	return platformPortalSession{bao: bao, token: token, until: until}, bao.http.CloseIdleConnections, nil
-}
-
 // OpenGatewayOAuthWriter opens an exact, write-only credential delivery lane.
 // The controller reads the claim and version metadata. The API reads the
 // actual OAuth credential through its separately authenticated Agent.
@@ -64,7 +33,7 @@ func OpenGatewayOAuthWriter(ctx context.Context, purpose platformsecrets.OAuthEn
 	if !purpose.Valid() {
 		return nil, time.Time{}, nil, errors.New("invalid OpenBao OAuth enrollment purpose")
 	}
-	session, close, err := openPlatformPortalSession(ctx, foundationOAuthPublisher(), portalOAuthTokenFile)
+	session, close, err := openPlatformKubernetesSession(ctx, foundationOAuthPublisher(), portalOAuthTokenFile)
 	if err != nil {
 		return nil, time.Time{}, nil, err
 	}
@@ -84,7 +53,7 @@ func OpenGatewayOAuthWriter(ctx context.Context, purpose platformsecrets.OAuthEn
 	return writer, session.until, close, nil
 }
 
-func (s platformPortalSession) call(ctx context.Context, method, path string, body []byte) (map[string]any, error) {
+func (s platformKubernetesSession) call(ctx context.Context, method, path string, body []byte) (map[string]any, error) {
 	ctx, cancel := context.WithDeadline(ctx, s.until)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, method, s.bao.origin+"/v1/"+path, bytes.NewReader(body))

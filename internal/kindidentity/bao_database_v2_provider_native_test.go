@@ -269,7 +269,7 @@ func verifyNativeV2CurrentAuditCredential(t *testing.T, bao baoClient, owner Dat
 
 func configureDatabaseV2AuditHashFixture(t *testing.T, bao baoClient, root string, kubeConfig map[string]any,
 	tokens map[string]databaseDataProbeReviewCredential,
-) (*http.Client, *http.Client) {
+) (platformKubernetesSession, *http.Client) {
 	t.Helper()
 	ctx := t.Context()
 	write := func(path string, value any) {
@@ -332,6 +332,13 @@ func configureDatabaseV2AuditHashFixture(t *testing.T, bao baoClient, root strin
 		return &http.Client{Transport: nativeAuditHashAgent{origin: origin, transport: bao.http.Transport, token: result.Auth.Token}}
 	}
 	readAgent, writeAgent := newAgent(auditor), newAgent(writer)
+	credential := tokens[auditor.Audience()]
+	token, until, err := bao.loginKubernetesBatch(ctx, "auth/"+FoundationAuthMount+"/login", credential.jwt,
+		credential.uid, auditor, FoundationTokenTTLSeconds*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	session := platformKubernetesSession{bao: bao, token: token, until: until}
 	if err := createBaoFoundationRoleWithParameters(ctx, readAgent, hash.Path(), databaseBindingAuditHashParameters()); err == nil {
 		t.Fatal("the read-only platform principal created a hash role")
 	}
@@ -341,11 +348,11 @@ func configureDatabaseV2AuditHashFixture(t *testing.T, bao baoClient, root strin
 		t.Fatal("the platform writer created a hash role for a different ServiceAccount")
 	}
 	for range 2 {
-		if err := reconcileDatabaseBindingAuditHashRole(ctx, readAgent, testAgentRoleWriter(writeAgent)); err != nil {
+		if err := reconcileDatabaseBindingAuditHashRole(ctx, session, testAgentRoleWriter(writeAgent)); err != nil {
 			t.Fatalf("the installed platform role grant did not converge: %v", err)
 		}
 	}
-	return readAgent, writeAgent
+	return session, writeAgent
 }
 
 type nativeAuditHashAgent struct {

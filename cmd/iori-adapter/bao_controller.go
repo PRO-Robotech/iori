@@ -85,7 +85,7 @@ func runBaoController(ctx context.Context, origin string, log io.Writer) error {
 	stopped := make(chan error, 1)
 	go func() { stopped <- server.Serve(listener) }()
 	// The cold PKI and auth setup must not inherit the much shorter audit
-	// deadline. The Agent sockets are unavailable until this pass succeeds.
+	// deadline. Direct Kubernetes Auth requires the resulting serving CA.
 	if err := awaitBaoBootstrap(ctx, stopped, log, func(attempt context.Context) error {
 		return kindidentity.ReconcileOpenBaoBootstrap(attempt, origin)
 	}); err != nil || ctx.Err() != nil {

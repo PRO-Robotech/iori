@@ -6,40 +6,6 @@
 {{- $image -}}
 {{- end -}}
 
-{{- define "iori.platform.openbao.agentHCL" -}}
-log_level = "warn"
-
-vault {
-  address = "https://openbao.prt-openbao.svc.cluster.local:8200"
-  ca_cert = "{{ .trustPath }}/ca.crt"
-  retry {
-    num_retries = -1
-  }
-}
-
-auto_auth {
-  method "kubernetes" {
-    mount_path = "auth/k8s-kind"
-    config = {
-      role = {{ .name | quote }}
-      token_path = "{{ .authPath }}/token"
-    }
-  }
-}
-
-api_proxy {
-  use_auto_auth_token = "force"
-}
-
-listener "unix" {
-  address = "{{ .socketPath }}/{{ .socketFile }}"
-  socket_mode = "0600"
-  socket_user = {{ .uid | quote }}
-  socket_group = {{ .uid | quote }}
-  tls_disable = true
-  require_request_header = true
-}
-{{- end -}}
 {{- define "iori.platform.openbao.databaseV2AgentHCL" -}}
 log_level = "warn"
 
@@ -89,29 +55,20 @@ template {
 {{- $agentConfig := printf "%s-agent" $name -}}
 {{- $agentConfigPath := "/etc/iori/bao-agent" -}}
 {{- $trustPath := "/etc/iori/openbao-trust" -}}
-{{- $authPath := "/var/run/iori/bao-agent-auth" -}}
-{{- $socketPath := "/var/run/iori/bao-agent" -}}
 {{- $writerRole := "openbao-platform-role-writer" -}}
 {{- $uid := "65532" -}}
 {{- $labels := dict "app.kubernetes.io/name" $name "app.kubernetes.io/instance" $name -}}
-{{- $agents := list
-    (dict "name" "openbao-agent" "role" $name "config" "agent.hcl" "authVolume" "agent-auth"
-          "socketVolume" "agent-socket" "socketPath" $socketPath) -}}
-{{- $hcl := include "iori.platform.openbao.agentHCL" (dict "name" $name "uid" $uid "trustPath" $trustPath
-      "socketPath" $socketPath "socketFile" "auditor.sock" "authPath" $authPath) -}}
+{{- if $databaseV2 }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
   name: {{ $agentConfig }}
   namespace: {{ $namespace }}
 data:
-  agent.hcl: |-
-    {{- $hcl | nindent 4 }}
-  {{- if $databaseV2 }}
   database-v2.hcl: |-
     {{- include "iori.platform.openbao.databaseV2AgentHCL" . | nindent 4 }}
-  {{- end }}
 ---
+{{- end }}
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -178,7 +135,10 @@ spec:
     metadata:
       labels: {{- toYaml $labels | nindent 8 }}
       annotations:
-        checksum/agent-config: {{ list $hcl (ternary (include "iori.platform.openbao.databaseV2AgentHCL" .) "" $databaseV2) | toJson | sha256sum | quote }}
+        kubectl.kubernetes.io/default-container: controller
+        {{- if $databaseV2 }}
+        checksum/agent-config: {{ include "iori.platform.openbao.databaseV2AgentHCL" . | sha256sum | quote }}
+        {{- end }}
     spec:
       serviceAccountName: {{ $name }}
       automountServiceAccountToken: false
@@ -190,68 +150,13 @@ spec:
         fsGroup: {{ $uid }}
         seccompProfile:
           type: RuntimeDefault
+      {{- if $databaseV2 }}
+      # The controller publishes the serving CA. Kubelet starts the material
+      # agent only after the controller has verified that CA via HTTPS.
       initContainers:
-        {{- if $databaseV2 }}
-        - name: openbao-database-v2-agent
-          image: 172.18.0.1:30555/iori/upstream/ghcr.io/openbao/openbao:2.7.3@sha256:b9418c63e2185157d8ee8689a8a93265d5aadad677d6320156172bd42ad3b10b
-          imagePullPolicy: IfNotPresent
-          command: [/bin/sh, -ec]
-          args:
-            - 'until test -s "$1"; do sleep 1; done; exec /usr/bin/bao agent -config="$2"'
-            - iori-openbao-agent
-            - /etc/iori/openbao-trust/ca.crt
-            - {{ $agentConfigPath }}/database-v2.hcl
-          restartPolicy: Always
-          securityContext:
-            allowPrivilegeEscalation: false
-            readOnlyRootFilesystem: true
-            capabilities: {drop: [ALL]}
-          resources:
-            requests: {cpu: 25m, memory: 32Mi}
-            limits: {cpu: 250m, memory: 128Mi}
-          volumeMounts:
-            - {name: agent-config, mountPath: {{ $agentConfigPath }}, readOnly: true}
-            - {name: openbao-trust, mountPath: {{ $trustPath }}, readOnly: true}
-            - {name: database-v2-agent-auth, mountPath: /var/run/iori/database-v2-agent-auth, readOnly: true}
-            - {name: database-v2-keys, mountPath: /var/run/iori/openbao-keys}
-        {{- end }}
-        {{- range $agent := $agents }}
-        - name: {{ $agent.name }}
-          image: 172.18.0.1:30555/iori/upstream/ghcr.io/openbao/openbao:2.7.3@sha256:b9418c63e2185157d8ee8689a8a93265d5aadad677d6320156172bd42ad3b10b
-          imagePullPolicy: IfNotPresent
-          command: [/bin/sh, -ec]
-          args:
-            - 'until test -s "$1"; do sleep 1; done; exec /usr/bin/bao agent -config="$2"'
-            - iori-openbao-agent
-            - {{ $trustPath }}/ca.crt
-            - {{ $agentConfigPath }}/{{ $agent.config }}
-          restartPolicy: Always
-          securityContext:
-            allowPrivilegeEscalation: false
-            readOnlyRootFilesystem: true
-            capabilities:
-              drop: [ALL]
-          resources:
-            requests:
-              cpu: 25m
-              memory: 32Mi
-            limits:
-              cpu: 250m
-              memory: 128Mi
-          volumeMounts:
-            - name: agent-config
-              mountPath: {{ $agentConfigPath }}
-              readOnly: true
-            - name: openbao-trust
-              mountPath: {{ $trustPath }}
-              readOnly: true
-            - name: {{ $agent.authVolume }}
-              mountPath: {{ $authPath }}
-              readOnly: true
-            - name: {{ $agent.socketVolume }}
-              mountPath: {{ $agent.socketPath }}
-        {{- end }}
+      {{- else }}
       containers:
+      {{- end }}
         - name: controller
           image: {{ $image | quote }}
           imagePullPolicy: IfNotPresent
@@ -266,6 +171,14 @@ spec:
             {{- if $migrationStage }}
             - {name: migration-stage, containerPort: {{ $migrationPort }}, protocol: TCP}
             {{- end }}
+          {{- if $databaseV2 }}
+          restartPolicy: Always
+          startupProbe:
+            httpGet: {path: /readyz, port: http}
+            periodSeconds: 2
+            timeoutSeconds: 2
+            failureThreshold: 300
+          {{- end }}
           readinessProbe:
             httpGet:
               path: /readyz
@@ -323,11 +236,27 @@ spec:
             - {name: database-v2, mountPath: /var/run/iori/database-v2, readOnly: true}
             - {name: database-v2-keys, mountPath: /var/run/iori/openbao-keys, readOnly: true}
             {{- end }}
-            {{- range $agent := $agents }}
-            - name: {{ $agent.socketVolume }}
-              mountPath: {{ $agent.socketPath }}
-              readOnly: true
-            {{- end }}
+            - {name: auditor-auth, mountPath: /var/run/iori/bao-auditor-auth, readOnly: true}
+      {{- if $databaseV2 }}
+      containers:
+        - name: openbao-database-v2-agent
+          image: 172.18.0.1:30555/iori/upstream/ghcr.io/openbao/openbao:2.7.3@sha256:b9418c63e2185157d8ee8689a8a93265d5aadad677d6320156172bd42ad3b10b
+          imagePullPolicy: IfNotPresent
+          command: ["/usr/bin/bao"]
+          args: ["agent", "-config={{ $agentConfigPath }}/database-v2.hcl"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          resources:
+            requests: {cpu: 25m, memory: 32Mi}
+            limits: {cpu: 250m, memory: 128Mi}
+          volumeMounts:
+            - {name: agent-config, mountPath: {{ $agentConfigPath }}, readOnly: true}
+            - {name: openbao-trust, mountPath: {{ $trustPath }}, readOnly: true}
+            - {name: database-v2-agent-auth, mountPath: /var/run/iori/database-v2-agent-auth, readOnly: true}
+            - {name: database-v2-keys, mountPath: /var/run/iori/openbao-keys}
+      {{- end }}
       volumes:
         {{- if $migrationStage }}
         - name: migration-stage
@@ -440,16 +369,12 @@ spec:
                   optional: true
                   items: [{key: {{ include "iori.trust.key" $key }}, path: {{ $key }}}]
               {{- end }}
+        {{- if $databaseV2 }}
         - name: agent-config
           configMap:
             name: {{ $agentConfig }}
-            items:
-              - key: agent.hcl
-                path: agent.hcl
-              {{- if $databaseV2 }}
-              - key: database-v2.hcl
-                path: database-v2.hcl
-              {{- end }}
+            items: [{key: database-v2.hcl, path: database-v2.hcl}]
+        {{- end }}
         - name: openbao-bootstrap
           projected:
             defaultMode: 0444
@@ -513,20 +438,14 @@ spec:
             items:
               - key: ca.crt
                 path: ca.crt
-        {{- range $agent := $agents }}
-        - name: {{ $agent.authVolume }}
+        - name: auditor-auth
           projected:
             defaultMode: 0440
             sources:
               - serviceAccountToken:
-                  audience: {{ printf "iori://kind/%s" $agent.role | quote }}
+                  audience: {{ printf "iori://kind/%s" $name | quote }}
                   expirationSeconds: 600
                   path: token
-        - name: {{ $agent.socketVolume }}
-          emptyDir:
-            medium: Memory
-            sizeLimit: 1Mi
-        {{- end }}
 {{- if $databaseV2 }}
 ---
 apiVersion: v1

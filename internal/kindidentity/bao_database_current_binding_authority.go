@@ -45,8 +45,11 @@ func verifyBaoDatabaseCurrentBinding(ctx context.Context, tokens *BaoDatabaseEnr
 	if purpose == DatabaseCurrentBindingAudit {
 		ctx, cancel := context.WithDeadline(ctx, assignment.ValidUntil)
 		defer cancel()
-		auditor := newAuditAgentClient(baoAuditSocket)
-		defer auditor.CloseIdleConnections()
+		auditor, closeAudit, err := openPlatformAudit(ctx)
+		if err != nil {
+			return err
+		}
+		defer closeAudit()
 		read := func(path string) (map[string]any, error) { return readBaoAudit(ctx, auditor, path) }
 		if err := verifyDatabaseBindingAudit(read); err != nil {
 			return err

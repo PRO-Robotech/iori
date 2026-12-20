@@ -27,8 +27,11 @@ func ReconcileOpenBaoPlatformKeys(ctx context.Context, kubernetesOrigin string) 
 		return err
 	}
 	defer api.client.CloseIdleConnections()
-	auditor := newAuditAgentClient(baoAuditSocket)
-	defer auditor.CloseIdleConnections()
+	auditor, closeAudit, err := openPlatformAudit(ctx)
+	if err != nil {
+		return err
+	}
+	defer closeAudit()
 	config, err := readBaoAudit(ctx, auditor, FoundationKVConfigPath)
 	if err != nil {
 		return err
@@ -37,7 +40,9 @@ func ReconcileOpenBaoPlatformKeys(ctx context.Context, kubernetesOrigin string) 
 		return errors.New("OpenBao platform key storage does not require CAS")
 	}
 
-	read := platformsecrets.NewHTTPStore(auditor, "http://localhost", "")
+	ctx, cancel := context.WithDeadline(ctx, auditor.until)
+	defer cancel()
+	read := platformsecrets.NewHTTPStore(auditor.bao.http, auditor.bao.origin, auditor.token)
 	put := newPlatformKeyWriter(platformKeyWriterTokenFile, os.Getenv("IORI_CONTROLLER_POD_NAME"), os.Getenv("IORI_CONTROLLER_POD_UID"), func() (baoClient, error) {
 		return openBootstrapListener(platformLoginOrigin, foundationRoleWriterCAFile, "")
 	})

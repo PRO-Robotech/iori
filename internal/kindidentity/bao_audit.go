@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"io"
 	"mime"
-	"net"
 	"net/http"
 	"strconv"
 	"time"
@@ -19,24 +18,26 @@ import (
 )
 
 const (
-	baoAuditSocket       = "/var/run/iori/bao-agent/auditor.sock"
+	baoAuditTokenFile    = "/var/run/iori/bao-auditor-auth/token"
 	baoAuditTimeout      = 10 * time.Second
 	baoAuditMaxBodyBytes = 64 << 10
 )
 
 var (
 	errBaoAuditNotFound    = errors.New("HTTP 404")
-	errBaoAuditForbidden   = errors.New("HTTP 403")
-	errBaoAuditUnavailable = errors.New("Agent request failed")
+	errBaoAuditForbidden   = errors.New("authorization rejected")
+	errBaoAuditUnavailable = errors.New("audit request failed")
 )
 
-func auditBaoFoundation(ctx context.Context, client *http.Client, roleWriter foundationRoleCreator, profile kindPKIProfile) error {
+func openPlatformAudit(ctx context.Context) (platformKubernetesSession, func(), error) {
+	return openPlatformKubernetesSession(ctx, FoundationAuditor(), baoAuditTokenFile)
+}
+
+func auditBaoFoundation(ctx context.Context, client platformKubernetesSession, roleWriter foundationRoleCreator, profile kindPKIProfile) error {
 	ctx, cancel := context.WithTimeout(ctx, baoAuditTimeout)
 	defer cancel()
 
-	// The Agent may already accept local traffic while its upstream TLS
-	// listener or Kubernetes login is still starting. One failed KV check
-	// must not fan out to every role through the same unavailable Agent.
+	// Check the mandatory KV precondition before reading or creating any roles.
 	config, err := readBaoAudit(ctx, client, FoundationKVConfigPath)
 	if err != nil {
 		return err
@@ -59,7 +60,7 @@ func auditBaoFoundation(ctx context.Context, client *http.Client, roleWriter fou
 		if roleWriter != nil && expected.createIfAbsent && errors.Is(err, errBaoAuditNotFound) && ctx.Err() == nil {
 			writeErr := roleWriter(ctx, path, foundationRoleCreateParameters(expected.role))
 			// A competing reconciliation or lost reply is acceptable only
-			// after the read-only Agent confirms the exact installed role.
+			// after the read-only identity confirms the exact installed role.
 			actual, err = readBaoAudit(ctx, client, path)
 			if err != nil {
 				err = errors.Join(writeErr, err)
@@ -67,7 +68,7 @@ func auditBaoFoundation(ctx context.Context, client *http.Client, roleWriter fou
 		}
 		if err != nil {
 			problems = append(problems, err)
-			if errors.Is(err, errBaoAuditUnavailable) {
+			if errors.Is(err, errBaoAuditUnavailable) || errors.Is(err, errBaoAuditForbidden) {
 				return errors.Join(problems...)
 			}
 			continue
@@ -150,15 +151,21 @@ func baoAuditSingleton(value any, expected string) bool {
 	return ok && len(items) == 1 && items[0] == expected
 }
 
-func readBaoAudit(ctx context.Context, client *http.Client, path string) (map[string]any, error) {
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://localhost/v1/"+path, nil)
+func readBaoAudit(ctx context.Context, client platformKubernetesSession, path string) (map[string]any, error) {
+	if client.token == "" || client.bao.http == nil || !time.Now().Before(client.until) {
+		return nil, errBaoAuditUnavailable
+	}
+	ctx, cancel := context.WithDeadline(ctx, client.until)
+	defer cancel()
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, client.bao.origin+"/v1/"+path, nil)
 	if err != nil {
 		return nil, fmt.Errorf("OpenBao foundation %s: invalid read request", path)
 	}
 	request.Header.Set("X-Vault-Request", "true")
+	request.Header.Set("X-Vault-Token", client.token)
 	request.Header.Set("Accept", "application/json")
 	request.Header.Set("Cache-Control", "no-store")
-	response, err := client.Do(request)
+	response, err := client.bao.http.Do(request)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -166,25 +173,20 @@ func readBaoAudit(ctx context.Context, client *http.Client, path string) (map[st
 		return nil, fmt.Errorf("OpenBao foundation %s: %w", path, errBaoAuditUnavailable)
 	}
 	defer response.Body.Close()
-	if response.StatusCode == http.StatusForbidden {
-		return nil, fmt.Errorf("OpenBao foundation %s: %w", path, errBaoAuditForbidden)
+	if response.StatusCode == http.StatusForbidden || response.StatusCode == http.StatusUnauthorized {
+		return nil, fmt.Errorf("OpenBao foundation %s: %w (HTTP %d)", path, errBaoAuditForbidden, response.StatusCode)
 	}
-	if response.StatusCode == http.StatusNotFound {
-		if path == platformHumanRolePath {
-			return nil, errPlatformRoleMissing
-		}
-		return nil, fmt.Errorf("OpenBao foundation %s: %w", path, errBaoAuditNotFound)
-	}
-	// The Agent returns HTTP 500 when forwarding fails without an OpenBao response.
-	if response.StatusCode == http.StatusInternalServerError {
+	// Stop the reconciliation on transient upstream failures. Absence is a
+	// separate, explicitly validated OpenBao reply, never a proxy error page.
+	if response.StatusCode >= 500 || response.StatusCode == http.StatusTooManyRequests {
 		return nil, fmt.Errorf("OpenBao foundation %s: %w (HTTP %d)", path, errBaoAuditUnavailable, response.StatusCode)
 	}
-	if response.StatusCode != http.StatusOK {
+	if response.StatusCode != http.StatusOK && response.StatusCode != http.StatusNotFound {
 		return nil, fmt.Errorf("OpenBao foundation %s: HTTP %d", path, response.StatusCode)
 	}
 	kind, _, err := mime.ParseMediaType(response.Header.Get("Content-Type"))
-	if err != nil || kind != "application/json" || response.Header.Get("Content-Encoding") != "" {
-		return nil, fmt.Errorf("OpenBao foundation %s: invalid Agent response format", path)
+	if err != nil || kind != "application/json" || len(response.Header.Values("Content-Type")) != 1 || len(response.Header.Values("Content-Encoding")) != 0 {
+		return nil, fmt.Errorf("OpenBao foundation %s: invalid audit response format", path)
 	}
 
 	body, err := io.ReadAll(io.LimitReader(response.Body, baoAuditMaxBodyBytes+1))
@@ -193,30 +195,19 @@ func readBaoAudit(ctx context.Context, client *http.Client, path string) (map[st
 		return nil, ctx.Err()
 	}
 	if err != nil || len(body) > baoAuditMaxBodyBytes {
-		return nil, fmt.Errorf("OpenBao foundation %s: invalid Agent response", path)
+		return nil, fmt.Errorf("OpenBao foundation %s: invalid audit response", path)
 	}
 	reply, err := nativecreate.DecodeObject(body)
+	if response.StatusCode == http.StatusNotFound {
+		messages, ok := reply["errors"].([]any)
+		if err != nil || !ok || len(messages) != 0 || len(reply) != 1 {
+			return nil, fmt.Errorf("OpenBao foundation %s: ambiguous HTTP 404", path)
+		}
+		return nil, fmt.Errorf("OpenBao foundation %s: %w", path, errBaoAuditNotFound)
+	}
 	data, ok := reply["data"].(map[string]any)
-	if err != nil || !ok || reply["errors"] != nil || reply["auth"] != nil {
-		return nil, fmt.Errorf("OpenBao foundation %s: invalid Agent response", path)
+	if err != nil || !ok || reply["errors"] != nil || reply["auth"] != nil || reply["wrap_info"] != nil {
+		return nil, fmt.Errorf("OpenBao foundation %s: invalid audit response", path)
 	}
 	return data, nil
-}
-
-func newAuditAgentClient(socket string) *http.Client {
-	dialer := net.Dialer{Timeout: 3 * time.Second}
-	transport := &http.Transport{
-		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			return dialer.DialContext(ctx, "unix", socket)
-		},
-		DisableCompression:     true,
-		MaxResponseHeaderBytes: 16 << 10,
-	}
-	return &http.Client{
-		Timeout:   apiTimeout,
-		Transport: transport,
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
 }

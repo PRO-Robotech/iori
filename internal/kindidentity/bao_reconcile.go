@@ -6,15 +6,18 @@ package kindidentity
 import "context"
 
 // ReconcileBaoFoundation verifies the platform KV configuration and auth
-// roles through the read-only Agent. A separate Kubernetes authentication
-// role can create an exact installation role when the Agent observes it missing.
+// roles with a read-only batch token. A separate Kubernetes authentication
+// role can create an exact installation role after confirmed absence.
 func ReconcileBaoFoundation(ctx context.Context) error {
 	profile, err := configuredKindPKIProfile()
 	if err != nil {
 		return err
 	}
-	auditor := newAuditAgentClient(baoAuditSocket)
-	defer auditor.CloseIdleConnections()
+	auditor, closeAudit, err := openPlatformAudit(ctx)
+	if err != nil {
+		return err
+	}
+	defer closeAudit()
 	if profile == databaseKindPKIProfile {
 		read, cancel := context.WithTimeout(ctx, baoAuditTimeout)
 		defer cancel()

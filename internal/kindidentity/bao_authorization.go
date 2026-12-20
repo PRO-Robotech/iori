@@ -71,7 +71,7 @@ func ReconcileOpenBaoAuthorization(ctx context.Context, origin string) error {
 		return err
 	}
 
-	session, close, err := openPlatformPortalSession(ctx, authorizationControllerRole(), authorizationTokenFile)
+	session, close, err := openPlatformKubernetesSession(ctx, authorizationControllerRole(), authorizationTokenFile)
 	if err != nil {
 		return err
 	}
@@ -94,7 +94,7 @@ func ReconcileOpenBaoAuthorization(ctx context.Context, origin string) error {
 	return api.publishPublicTrust(ctx, projectionProfileMap, map[string]string{"profile.json": string(raw)})
 }
 
-func authorizationRoleAccess(session platformPortalSession, clientID string) (
+func authorizationRoleAccess(session platformKubernetesSession, clientID string) (
 	func(context.Context, string) (map[string]any, error), func(context.Context, string, map[string]any) error,
 ) {
 	paths := make(map[string]bool)

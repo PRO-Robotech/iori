@@ -49,12 +49,12 @@ func databaseBindingAuditHashPolicy() (string, error) {
 
 // The foundation supplies the literal ACL. Only the platform role writer
 // can create its exact Kubernetes login role after the native policy check.
-func reconcileDatabaseBindingAuditHashRole(ctx context.Context, auditor *http.Client, writer foundationRoleCreator) error {
+func reconcileDatabaseBindingAuditHashRole(ctx context.Context, auditor platformKubernetesSession, writer foundationRoleCreator) error {
 	return reconcileDatabaseAuditRole(ctx, auditor, writer, databaseBindingAuditHashIdentity(), databaseBindingAuditHashParameters(),
 		checkDatabaseBindingAuditHashRole)
 }
 
-func reconcileDatabaseCurrentAuditRole(ctx context.Context, auditor *http.Client, writer foundationRoleCreator) error {
+func reconcileDatabaseCurrentAuditRole(ctx context.Context, auditor platformKubernetesSession, writer foundationRoleCreator) error {
 	profile, _ := databaseCurrentBindingProfileFor(DatabaseCurrentBindingAudit)
 	return reconcileDatabaseAuditRole(ctx, auditor, writer, profile.identity, profile.parameters(profile.identity.Name), func(data map[string]any) error {
 		role := DatabaseEnrollmentKubernetesRole{Name: profile.identity.Name, Audience: profile.audience}
@@ -65,7 +65,7 @@ func reconcileDatabaseCurrentAuditRole(ctx context.Context, auditor *http.Client
 	})
 }
 
-func reconcileDatabaseAuditRole(ctx context.Context, auditor *http.Client, writer foundationRoleCreator, role FoundationRole,
+func reconcileDatabaseAuditRole(ctx context.Context, auditor platformKubernetesSession, writer foundationRoleCreator, role FoundationRole,
 	parameters map[string]string, checkRole func(map[string]any) error,
 ) error {
 	read := func(path string) (map[string]any, error) { return readBaoAudit(ctx, auditor, path) }

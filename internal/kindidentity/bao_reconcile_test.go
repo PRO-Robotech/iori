@@ -31,6 +31,9 @@ func TestBaoRoleReconcile(t *testing.T) {
 		{"concurrent creation confirmed", "envoy-reader", 404, true, 403, 1, ""},
 		{"already provisioned", "envoy-reader", 200, true, 0, 0, ""},
 		{"role drift", "iori-reader", 200, true, 0, 0, "audience"},
+		{"ambiguous absence", "iori-reader", 404, true, 0, 0, "ambiguous HTTP 404"},
+		{"token rejected", "iori-reader", 401, true, 0, 0, "HTTP 401"},
+		{"rate limited", "iori-reader", 429, true, 0, 0, "HTTP 429"},
 		{"permission denied on read", "iori-reader", 403, true, 0, 0, "HTTP 403"},
 		{"CAS unavailable", "iori-reader", 404, false, 0, 0, "cas_required"},
 		{"missing role outside writer policy", "iori-proxy-reader", 404, true, 0, 0, "HTTP 404"},
@@ -55,6 +58,13 @@ func TestBaoRoleReconcile(t *testing.T) {
 				case rolePath:
 					if !created.Load() && tc.existingStatus != http.StatusOK {
 						w.WriteHeader(tc.existingStatus)
+						if tc.name == "ambiguous absence" {
+							fmt.Fprint(w, "{\"errors\":[\"upstream unavailable\"]}")
+							return
+						}
+						if tc.existingStatus == http.StatusNotFound {
+							fmt.Fprint(w, "{\"errors\":[]}")
+						}
 						return
 					}
 					data := expected.data()
@@ -103,12 +113,12 @@ func TestBaoRoleReconcile(t *testing.T) {
 			auditor, writer := newAuditAgentClient(auditSocket), newAuditAgentClient(writerSocket)
 			defer auditor.CloseIdleConnections()
 			defer writer.CloseIdleConnections()
-			err := auditBaoFoundation(t.Context(), auditor, testAgentRoleWriter(writer), unifiedKindPKIProfile)
+			err := auditBaoFoundation(t.Context(), testAuditSession(auditor), testAgentRoleWriter(writer), unifiedKindPKIProfile)
 			if tc.errorContains == "" {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if err := auditBaoFoundation(t.Context(), auditor, testAgentRoleWriter(writer), unifiedKindPKIProfile); err != nil {
+				if err := auditBaoFoundation(t.Context(), testAuditSession(auditor), testAgentRoleWriter(writer), unifiedKindPKIProfile); err != nil {
 					t.Fatalf("role verification on a second pass failed: %v", err)
 				}
 			} else if err == nil || !strings.Contains(err.Error(), tc.errorContains) {

@@ -249,8 +249,9 @@ class OpenBaoBootstrapTest(unittest.TestCase):
         controller = docs["Deployment", CONTROLLER]["spec"]["template"]["spec"]
         self.assertIs(controller["automountServiceAccountToken"], False)
         self.assertFalse([volume for volume in controller["volumes"] if "secret" in volume])
-        self.assertEqual([(c["name"], c["restartPolicy"]) for c in controller["initContainers"]],
-                         [("openbao-agent", "Always")])
+        self.assertNotIn("initContainers", controller)
+        self.assertEqual([c["name"] for c in controller["containers"]], ["controller"])
+        self.assertNotIn(("ConfigMap", CONTROLLER + "-agent"), docs)
         name, key = "trust-d5-binding-client", "d5-binding-client.ca.crt"
         self.assertEqual(docs["Bundle", name]["spec"], {
             "sources": [{"configMap": {"name": "openbao-trust-source", "key": key}}],
@@ -311,7 +312,7 @@ class OpenBaoBootstrapTest(unittest.TestCase):
         self.assertEqual(vault["auth"]["kubernetes"]["serviceAccountRef"], {"name": issuer})
         self.assertIn(issuer, docs["Role", "bao-certificates-tokenrequest"]["rules"][0]["resourceNames"])
         check = docs["Deployment", CONTROLLER]["spec"]["template"]["spec"]
-        self.assertIn({"name": "IORI_NATIVE_JOBS", "value": "true"}, check["containers"][0]["env"])
+        self.assertIn({"name": "IORI_NATIVE_JOBS", "value": "true"}, next(c for c in check.get("initContainers", []) + check["containers"] if c["name"] == "controller")["env"])
         plan = json.loads(docs["ConfigMap", "bao-certificate-publication"]["data"]["certificates.json"])
         self.assertEqual(plan["certificates"][leaf], {"name": secret, "secretName": secret})
         self.assertNotIn(("Job", "bao-certificates-verify"), docs)
@@ -343,7 +344,7 @@ class OpenBaoBootstrapTest(unittest.TestCase):
                 {"serviceAccountToken": {"audience": f"iori://kind/{audience}", "expirationSeconds": 600, "path": path}}
                 for path, audience in tokens.items()
             ]})
-        for agent in pod["initContainers"]:
+        for agent in pod.get("initContainers", []):
             self.assertTrue(profiles.keys().isdisjoint(mount["name"] for mount in agent["volumeMounts"]))
             self.assertTrue(downward_api.keys().isdisjoint(item["name"] for item in agent.get("env", ())))
 
@@ -638,11 +639,33 @@ class OpenBaoBootstrapTest(unittest.TestCase):
                                "--set-string", f"openbao.server.extraEnvironmentVars.IORI_CERTIFICATE_PROFILE={profile}")
             pod = docs["Deployment", CONTROLLER]["spec"]["template"]["spec"]
             self.assertEqual(len(pod["containers"]), 1)
-            agents = pod["initContainers"]
-            self.assertEqual(len(agents), 1 if profile == "iori-base" else 2)
-            self.assertTrue(all(agent["restartPolicy"] == "Always" for agent in agents))
-            self.assertTrue(all('until test -s "$1"' in agent["args"][0] for agent in agents))
+            all_containers = pod.get("initContainers", []) + pod["containers"]
+            controller, = [c for c in all_containers if c["name"] == "controller"]
+            agents = [c for c in all_containers if c["name"] != "controller"]
             volumes = {volume["name"]: volume for volume in pod["volumes"]}
+            self.assertNotIn("agent-socket", volumes)
+            self.assertEqual(volumes["auditor-auth"]["projected"], {
+                "defaultMode": 0o440, "sources": [{"serviceAccountToken": {
+                    "audience": "iori://kind/openbao-platform-controller", "expirationSeconds": 600, "path": "token"}}],
+            })
+            self.assertIn({"name": "auditor-auth", "mountPath": "/var/run/iori/bao-auditor-auth", "readOnly": True},
+                          controller["volumeMounts"])
+            if profile == "iori-database":
+                self.assertEqual(pod["initContainers"], [controller])
+                self.assertEqual(controller["restartPolicy"], "Always")
+                self.assertEqual(controller["startupProbe"]["httpGet"], {"path": "/readyz", "port": "http"})
+                self.assertEqual(pod["containers"], agents)
+                agent, = agents
+                self.assertEqual(agent["name"], "openbao-database-v2-agent")
+                self.assertEqual(agent["command"], ["/usr/bin/bao"])
+                self.assertEqual(agent["args"], ["agent", "-config=/etc/iori/bao-agent/database-v2.hcl"])
+                self.assertEqual({m["name"] for m in agent["volumeMounts"]},
+                                 {"agent-config", "openbao-trust", "database-v2-agent-auth", "database-v2-keys"})
+                self.assertEqual(set(docs["ConfigMap", CONTROLLER + "-agent"]["data"]), {"database-v2.hcl"})
+            else:
+                self.assertFalse(agents)
+                self.assertNotIn("initContainers", pod)
+                self.assertNotIn(("ConfigMap", CONTROLLER + "-agent"), docs)
             self.assertTrue(volumes["openbao-trust"]["configMap"]["optional"])
             self.assertTrue(all(projection["configMap"]["optional"] for projection in volumes["consumer-ca"]["projected"]["sources"]))
             self.assertEqual(volumes["openbao-bootstrap"]["projected"]["sources"], [
@@ -673,7 +696,7 @@ class OpenBaoBootstrapTest(unittest.TestCase):
             "name": "tls-" + identity, "optional": True,
             "items": [{"key": key, "path": key} for key in ("tls.crt", "tls.key")],
         }}]})
-        self.assertEqual([c["name"] for c in pod["initContainers"] + pod["containers"]
+        self.assertEqual([c["name"] for c in pod.get("initContainers", []) + pod["containers"]
                           for m in c["volumeMounts"] if m["name"] == "kaname-model-reader" and m["readOnly"]],
                          ["controller"])
         egress = docs["NetworkPolicy", CONTROLLER]["spec"]["egress"]

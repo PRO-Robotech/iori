@@ -28,7 +28,24 @@ const (
 func auditBaoTestSocket(ctx context.Context, socket string) error {
 	client := newAuditAgentClient(socket)
 	defer client.CloseIdleConnections()
-	return auditBaoFoundation(ctx, client, nil, unifiedKindPKIProfile)
+	return auditBaoFoundation(ctx, testAuditSession(client), nil, unifiedKindPKIProfile)
+}
+
+func TestFoundationAuditRequiresLiveSession(t *testing.T) {
+	socket := serveBaoAuditTestAgent(t, func(w http.ResponseWriter, _ *http.Request) {
+		t.Error("missing or expired audit token reached OpenBao")
+		w.WriteHeader(http.StatusUnauthorized)
+	})
+	client := newAuditAgentClient(socket)
+	defer client.CloseIdleConnections()
+	empty, expired := testAuditSession(client), testAuditSession(client)
+	empty.token = ""
+	expired.until = time.Now().Add(-time.Second)
+	for _, s := range []platformKubernetesSession{empty, expired, {}} {
+		if _, err := readBaoAudit(t.Context(), s, FoundationKVConfigPath); !errors.Is(err, errBaoAuditUnavailable) {
+			t.Fatal("invalid session was not rejected")
+		}
+	}
 }
 
 func TestBaoFoundationAuditReadsOnlyApprovedConfiguration(t *testing.T) {
@@ -43,10 +60,10 @@ func TestBaoFoundationAuditReadsOnlyApprovedConfiguration(t *testing.T) {
 	seen := make(map[string]int)
 	socket := serveBaoAuditTestAgent(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet || r.Host != "localhost" || r.URL.RawQuery != "" || r.ContentLength != 0 ||
-			r.Header.Get("X-Vault-Request") != "true" || r.Header.Get("Cache-Control") != "no-store" {
+			r.Header.Get("X-Vault-Request") != "true" || r.Header.Get("X-Vault-Token") != "hvb.fixture" || r.Header.Get("Cache-Control") != "no-store" {
 			t.Error("unexpected audit request")
 		}
-		for _, name := range []string{"Authorization", "X-Vault-Token", "X-Vault-Namespace", "Cookie"} {
+		for _, name := range []string{"Authorization", "X-Vault-Namespace", "Cookie"} {
 			if r.Header.Get(name) != "" {
 				t.Errorf("unexpected request header %s", name)
 			}
@@ -134,11 +151,11 @@ func TestBaoFoundationAuditRejectsKVDriftAndUnreadableConfig(t *testing.T) {
 		{"missing role", 404, `{"errors":["private-response"]}`, "HTTP 404"},
 		{"denied", 403, `{"errors":["private-response"]}`, "HTTP 403"},
 		{"redirect", 307, `{"errors":["private-response"]}`, "HTTP 307"},
-		{"malformed", 200, `{"data":"private-response"}`, "invalid Agent response"},
-		{"trailing JSON", 200, `{"data":{"cas_required":true}}{}`, "invalid Agent response"},
-		{"duplicate field", 200, `{"data":{"cas_required":false,"cas_required":true}}`, "invalid Agent response"},
-		{"unexpected auth", 200, `{"data":{"cas_required":true},"auth":{"client_token":"private-response"}}`, "invalid Agent response"},
-		{"oversize", 200, `{"data":{"cas_required":true}}` + strings.Repeat(" ", baoAuditMaxBodyBytes), "invalid Agent response"},
+		{"malformed", 200, `{"data":"private-response"}`, "invalid audit response"},
+		{"trailing JSON", 200, `{"data":{"cas_required":true}}{}`, "invalid audit response"},
+		{"duplicate field", 200, `{"data":{"cas_required":false,"cas_required":true}}`, "invalid audit response"},
+		{"unexpected auth", 200, `{"data":{"cas_required":true},"auth":{"client_token":"private-response"}}`, "invalid audit response"},
+		{"oversize", 200, `{"data":{"cas_required":true}}` + strings.Repeat(" ", baoAuditMaxBodyBytes), "invalid audit response"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			path := baoAuditTestKVPath
@@ -147,7 +164,7 @@ func TestBaoFoundationAuditRejectsKVDriftAndUnreadableConfig(t *testing.T) {
 			}
 			socket := serveBaoAuditTestAgent(t, func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.Path == "/private-response" {
-					t.Error("followed the Agent redirect")
+					t.Error("followed the audit redirect")
 				}
 				if r.URL.Path != path {
 					serveCorrectBaoAuditTestData(w, r)
@@ -202,14 +219,14 @@ func TestBaoFoundationLimitsRequestsDuringStartup(t *testing.T) {
 			auditClient, writerClient := newAuditAgentClient(socket), newAuditAgentClient(writer)
 			defer auditClient.CloseIdleConnections()
 			defer writerClient.CloseIdleConnections()
-			if err := auditBaoFoundation(t.Context(), auditClient, testAgentRoleWriter(writerClient), unifiedKindPKIProfile); err == nil || !strings.Contains(err.Error(), tc.want) {
+			if err := auditBaoFoundation(t.Context(), testAuditSession(auditClient), testAgentRoleWriter(writerClient), unifiedKindPKIProfile); err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("expected %q, got %v", tc.want, err)
 			}
 			if n := reads.Load(); n != tc.failAt {
 				t.Fatalf("attempt sent %d requests, want %d", n, tc.failAt)
 			}
 			reads.Store(0)
-			if err := auditBaoFoundation(t.Context(), auditClient, testAgentRoleWriter(writerClient), unifiedKindPKIProfile); err != nil {
+			if err := auditBaoFoundation(t.Context(), testAuditSession(auditClient), testAgentRoleWriter(writerClient), unifiedKindPKIProfile); err != nil {
 				t.Fatalf("healthy retry must complete the whole audit: %v", err)
 			}
 			if seen, want := int(reads.Load()), 1+len(baoFoundationAuditRoles(unifiedKindPKIProfile, false)); seen != want {
@@ -397,4 +414,26 @@ func serveBaoAuditTestAgent(t *testing.T, handler http.HandlerFunc) string {
 		<-done
 	})
 	return socket
+}
+
+func testAuditSession(client *http.Client) platformKubernetesSession {
+	return platformKubernetesSession{bao: baoClient{origin: "http://localhost", http: client}, token: "hvb.fixture", until: time.Now().Add(time.Minute)}
+}
+
+func newAuditAgentClient(socket string) *http.Client {
+	dialer := net.Dialer{Timeout: 3 * time.Second}
+	transport := &http.Transport{
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return dialer.DialContext(ctx, "unix", socket)
+		},
+		DisableCompression:     true,
+		MaxResponseHeaderBytes: 16 << 10,
+	}
+	return &http.Client{
+		Timeout:   apiTimeout,
+		Transport: transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 }
