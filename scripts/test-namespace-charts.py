@@ -1971,19 +1971,27 @@ class NamespaceChartTests(unittest.TestCase):
         self.assert_issued_certificates(docs, self.full_inventory["prt-iori"]["certificates"])
         self.assertIn(("ConfigMap", "iori-d5-certificates-public"), docs)
 
-    def render_openbao(self, profile="iori-base", **extra):
+    def render_openbao(self, profile="iori-base", *, trust_profile=None, error=None, **extra):
         docs = self.server.documents
         expected_bundles = trust_bundle_plan(self.inventory)
-        del docs[trust.SOURCE]
+        docs.pop(trust.SOURCE, None)
+        manager = self.render("trust-manager", values={"certificateProfile": trust_profile or profile})
+        docs[trust.SOURCE] = manager["ConfigMap", "openbao-trust-source"]
         for name in expected_bundles:
             docs.pop(trust.TARGETS + name, None)
         docs["/api/v1/namespaces/prt-cert-manager/serviceaccounts/cert-manager"] = {
             "apiVersion": "v1", "kind": "ServiceAccount",
             "metadata": {"namespace": "prt-cert-manager", "name": "cert-manager", "uid": fixture.UID}}
-        return self.render("openbao", values={"certificateProfile": profile,
+        return self.render("openbao", error=error, values={"certificateProfile": profile,
                                               "openbao": {"ioriAdapterImage": IMAGE, "server": {
                                                   "extraEnvironmentVars": {"IORI_CERTIFICATE_PROFILE": profile}}},
                                               "runtime": {"image": IMAGE, "controllerImage": IMAGE}, **extra})
+
+    def test_openbao_rejects_crossed_certificate_profiles_before_startup(self):
+        for server, trust_profile in (("iori-database", "iori-base"), ("iori-base", "iori-database")):
+            with self.subTest(server=server, trust=trust_profile):
+                self.render_openbao(server, trust_profile=trust_profile,
+                                    error="openbao and trust-manager certificateProfile must match")
 
     def test_openbao_database_v2_extends_the_platform_pod(self):
         docs = self.render_openbao("iori-database")

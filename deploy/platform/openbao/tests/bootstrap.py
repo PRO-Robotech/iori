@@ -55,6 +55,12 @@ class OpenBaoBootstrapTest(unittest.TestCase):
     def setUp(self):
         self.server.requests = []
         self.server.documents = fixture.kube_documents()
+        self.server.documents["/api/v1/namespaces/prt-trust-manager/configmaps/openbao-trust-source"] = {
+            "apiVersion": "v1", "kind": "ConfigMap",
+            "metadata": {"name": "openbao-trust-source", "namespace": "prt-trust-manager",
+                         "annotations": {"meta.helm.sh/release-name": "trust-manager",
+                                         "meta.helm.sh/release-namespace": "prt-trust-manager"}},
+        }
         self.server.documents["/version"] = {"major": "1", "minor": "37", "gitVersion": "v1.37.0"}
         extra_groups = {
             "trust.cert-manager.io/v1alpha1": [("bundles", "Bundle", False)],

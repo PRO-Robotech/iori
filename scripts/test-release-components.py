@@ -300,7 +300,7 @@ def checked_inputs(previous, expected):
 def v76_inputs():
     # Recover the installed v76 sources at 03eaead72f035f1133f982fd45a5a8fb89554987.
     previous = archived_inputs(76, {})
-    return checked_inputs(previous, "ed84b93da857ec00847303b66dbe4b6d1b6461bdb689135c8c8e6f590db8e158")
+    return checked_inputs(previous, "5b4d78cde0c94759f0e146315255add21a823139d662b263f4be806643ebc59f")
 
 
 @cache
@@ -413,6 +413,21 @@ class HelmAssetInventoryTest(unittest.TestCase):
         readme = "deploy/kind-mvp/prerequisites/kaname/README.md.in"
         self.assertNotIn(readme, inventory(60))
         self.assertIn(readme, inventory(61))
+
+    def test_kind_install_rejects_missing_or_inconsistent_database_pki(self):
+        text = (SCRIPTS.parent / KIND_RUNBOOK).read_text()
+        plan = HELM_INVENTORY["kind_install_plan_sha256"]
+        self.assertEqual(plan(text, 77), HELM_INVENTORY["KIND_INSTALL_PLAN_SHA256"][77])
+        for namespace, field in (("prt-trust-manager", "certificateProfile"), ("prt-openbao", "certificateProfile"),
+                                 ("prt-openbao", "openbao.server.extraEnvironmentVars.IORI_CERTIFICATE_PROFILE"),
+                                 ("prt-iori", "certificateProfile")):
+            line, = [s for s in text.splitlines() if s.startswith("helm install ") and f" -n {namespace} " in s]
+            flag = f" --set-string {field}=iori-database"
+            self.assertEqual(line.count(flag), 1)
+            for invalid in ("", flag.replace("iori-database", "iori-base"), flag + flag):
+                with self.subTest(namespace=namespace, field=field, invalid=invalid):
+                    with self.assertRaisesRegex(ValueError, f"{namespace} requires"):
+                        plan(text.replace(line, line.replace(flag, invalid)), 77)
 
     def test_v61_installation_plan_pins_eleven_distinct_namespaces_and_release_inputs(self):
         current = (SCRIPTS.parent / KIND_RUNBOOK).read_bytes()

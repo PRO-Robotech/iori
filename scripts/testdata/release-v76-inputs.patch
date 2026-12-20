@@ -3128,6 +3128,30 @@ index f4e2f7873a01d92f0a9fefa009a8c983725d3131..6f3115804ba6e3dc06ad0bb73cc7deca
          (request.namespace == 'prt-iori' && variables.name == 'iori-postgres-ca') ||
          (request.namespace == 'prt-kaname' && variables.name == 'kaname-postgres-ca') ||
          (request.namespace == 'prt-kyverno' && variables.name in
+diff --git a/deploy/platform/openbao/templates/installation.yaml b/deploy/platform/openbao/templates/installation.yaml
+index 23b7799b94b7ec232f9e2609557026f9d1adf65f..ed438f826eacf28b0dd77e56ba56ce68ce6c2547 100644
+--- a/deploy/platform/openbao/templates/installation.yaml
++++ b/deploy/platform/openbao/templates/installation.yaml
+@@ -5,6 +5,19 @@
+ {{- if not (and (kindIs "string" $profile) (has $profile (list "iori-base" "iori-database"))) -}}
+   {{- fail "openbao.certificateProfile must be iori-base or iori-database" -}}
+ {{- end -}}
++{{- $source := lookup "v1" "ConfigMap" "prt-trust-manager" "openbao-trust-source" | default dict -}}
++{{- $meta := $source.metadata | default dict -}}
++{{- $annotations := $meta.annotations | default dict -}}
++{{- $selector := "iori.pro-robotech.io/certificate-profile" -}}
++{{- if not (and (eq $meta.name "openbao-trust-source") (eq $meta.namespace "prt-trust-manager")
++    (not $meta.deletionTimestamp) (eq (get $annotations "meta.helm.sh/release-name") "trust-manager")
++    (eq (get $annotations "meta.helm.sh/release-namespace") "prt-trust-manager")) -}}
++  {{- fail "openbao requires the installed trust-manager openbao-trust-source ConfigMap in prt-trust-manager" -}}
++{{- end -}}
++{{- if not (or (and (eq $profile "iori-database") (eq (get $annotations $selector) "iori-database"))
++              (and (eq $profile "iori-base") (not (hasKey $annotations $selector)))) -}}
++  {{- fail "openbao and trust-manager certificateProfile must match before OpenBao starts" -}}
++{{- end -}}
+ {{- $vendor := (index .Subcharts "openbao").Values -}}
+ {{- $hookProfile := get ($vendor.server.extraEnvironmentVars | default dict) "IORI_CERTIFICATE_PROFILE" -}}
+ {{- if not (and (kindIs "string" $hookProfile) (eq $hookProfile $profile)) -}}
 diff --git a/deploy/platform/openbao/templates/login-profile.yaml b/deploy/platform/openbao/templates/login-profile.yaml
 index 0fbf78c7a827ac2c743d7f43065a2a222efe6e78..76bf80bd9a87ee164fb10778f31b1eb397bd56ec 100644
 --- a/deploy/platform/openbao/templates/login-profile.yaml
@@ -3577,6 +3601,23 @@ index 073f31437fafbb8b81d874731dd017e137c90485..3b69822cd1adfd8f8503fd3c42911dc9
          - name: certificates
            projected:
              defaultMode: 0444
+diff --git a/deploy/platform/openbao/tests/bootstrap.py b/deploy/platform/openbao/tests/bootstrap.py
+index 2d850c49ac4c82f161e29240efbc7decc39d5271..94549bc16c1f9d68ea47d03921397cf8ebbfcc31 100644
+--- a/deploy/platform/openbao/tests/bootstrap.py
++++ b/deploy/platform/openbao/tests/bootstrap.py
+@@ -55,6 +55,12 @@ class OpenBaoBootstrapTest(unittest.TestCase):
+     def setUp(self):
+         self.server.requests = []
+         self.server.documents = fixture.kube_documents()
++        self.server.documents["/api/v1/namespaces/prt-trust-manager/configmaps/openbao-trust-source"] = {
++            "apiVersion": "v1", "kind": "ConfigMap",
++            "metadata": {"name": "openbao-trust-source", "namespace": "prt-trust-manager",
++                         "annotations": {"meta.helm.sh/release-name": "trust-manager",
++                                         "meta.helm.sh/release-namespace": "prt-trust-manager"}},
++        }
+         self.server.documents["/version"] = {"major": "1", "minor": "37", "gitVersion": "v1.37.0"}
+         extra_groups = {
+             "trust.cert-manager.io/v1alpha1": [("bundles", "Bundle", False)],
 diff --git a/deploy/platform/openbao/values.yaml b/deploy/platform/openbao/values.yaml
 index 9b7bb561e9c31bd324ba596297533582c99cd4f2..d727d8e9f0016ca8a26559ad87a777e9f7ce8a29 100644
 --- a/deploy/platform/openbao/values.yaml
@@ -3777,7 +3818,7 @@ index 0ebc970d210bb13b1aa819f81d179941cf085170..b28de20fd9db1936c45a69069d99d5c1
    - {kind: ServiceAccount, name: openbao-platform-controller, namespace: prt-openbao}
 +{{- end }}
 diff --git a/docs/deployment/cli.md b/docs/deployment/cli.md
-index 6a679634e25d973a627f963a5961aae45472f01c..8f8cfc5b26e951cee924015a097fd352090719b6 100644
+index 6a679634e25d973a627f963a5961aae45472f01c..b113688c4d4b4ecec3e2ffccaa892367487251c3 100644
 --- a/docs/deployment/cli.md
 +++ b/docs/deployment/cli.md
 @@ -8,12 +8,99 @@
@@ -3845,7 +3886,7 @@ index 6a679634e25d973a627f963a5961aae45472f01c..8f8cfc5b26e951cee924015a097fd352
 +   |---|---|
 +   | Приложение и окружение | `get app/APP_ID`, `describe app/APP_ID`, `get env/ENV_ID`, `describe env/ENV_ID` |
 +   | Назначение, ревизия и статус | `get assignment --env env/ENV_ID`, `get revisions --env env/ENV_ID -o wide`, `status env/ENV_ID --revision N` |
-+   | Журналы | `logs env/ENV_ID --since 5m`, `logs env/ENV_ID --source ingress`, `logs env/ENV_ID --source build`, `logs env/ENV_ID --source db --database REQUEST_ID` |
++   | Журналы | `logs env/ENV_ID --since 5m`, `logs env/ENV_ID -f`, `logs env/ENV_ID --source ingress`, `logs env/ENV_ID --source build`, `logs env/ENV_ID --source db --database REQUEST_ID` |
 +   | HTTP, CPU и память | `top env/ENV_ID --since 15m`, `top env/ENV_ID --resources -o wide`, `describe env/ENV_ID --resources` |
 +   | Действия в окружении | `get events --for env/ENV_ID -o wide` показывает аудит Iori |
 +   | PostgreSQL | `get databases --env env/ENV_ID -o wide`, `describe database/SOURCE_ID --env env/ENV_ID` |
@@ -4174,7 +4215,7 @@ index 6a679634e25d973a627f963a5961aae45472f01c..8f8cfc5b26e951cee924015a097fd352
  ### Журналы окружения
 
  Найдите ID окружения с помощью `"$IORI_BUNDLE/bin/iori" get envs --app APP_ID`. Формы `"$IORI_BUNDLE/bin/iori" logs env/ID` и `"$IORI_BUNDLE/bin/iori" logs env ID` читают журнал приложения и по умолчанию выводят текст. Если число полученных строк достигло `--limit` (от 1 до 100), CLI предлагает в stderr сузить временное окно. Достижение лимита само по себе не доказывает, что есть следующая страница. Для вызова `logs SOURCE --env ID` форматом по умолчанию остаётся JSON. Для другого журнала укажите `--source ingress`, `--source build` или `--source db --database NAME`.
-@@ -870,7 +1140,7 @@ top env/ENV_ID --since 5m --step 15s -o wide
+@@ -870,10 +1140,14 @@ top env/ENV_ID --since 5m --step 15s -o wide
  | `"$IORI_BUNDLE/bin/iori" logs ingress --env ID` | `GET /iori/v1/environments/{id}/ingressLogs` |
  | `"$IORI_BUNDLE/bin/iori" logs build --env ID` | `GET /iori/v1/environments/{id}/buildLogs` |
  | `"$IORI_BUNDLE/bin/iori" logs app --env ID` | `GET /iori/v1/environments/{id}/applicationLogs` |
@@ -4183,7 +4224,14 @@ index 6a679634e25d973a627f963a5961aae45472f01c..8f8cfc5b26e951cee924015a097fd352
 
  По умолчанию `--since 5m` читает последние пять минут. Задайте положительную длительность до `15m` или обе явные границы `--start` и `--end` в целых Unix-секундах. Конец интервала исключён, длина интервала ограничена 15 минутами. Относительный интервал заканчивается ближайшей прошедшей границей секунды, дробная длительность округляется вверх до целой секунды. Все команды передают `start`, `end` и `limit`. `--limit` принимает от 1 до 100, по умолчанию 100. Параметр `--database` обязателен для источника `db`.
 
-@@ -919,7 +1189,7 @@ JSON содержит `start`, `end`, `limit` и массив `events`. У `ingr
++Чтобы следить за новыми записями приложения, в приглашении `iori>` выполните `logs env/ENV_ID -f --since 30s`. При прямом входе через HTTPS выполните `iori logs env/ENV_ID --follow --since 30s`. Для HTTP-запросов добавьте `--source ingress`. Режим чтения использует текстовый вывод. `--since` задаёт начальную историю, затем CLI запрашивает новые записи каждые две секунды с перекрытием в 30 секунд и не повторяет уже показанные записи. В интерактивном терминале `admin attach console` нажмите Enter, чтобы остановить чтение и вернуться к приглашению той же консоли. Ctrl-C завершает сеанс. При прямом вызове CLI нажмите Ctrl-C, чтобы остановить команду.
++
++Если страница достигла лимита, CLI показывает предупреждение с границами интервала. Для проверки пропущенных из-за лимита или поздно доставленных записей вызовите `logs` для того же источника с более узкими `--start` и `--end`.
++
+ Для маршрута, который выдаёт Iori в Kind, `logs --source ingress` показывает время начала запроса в Envoy в UTC. Записи поступают пачками. Если запрос вернул ответ только что, повторите чтение того же интервала через 15 секунд. Чтобы сопоставить запрос со статистикой, выберите окно, которое захватывает и начало запроса, и следующую точку `top`. Путь, параметры и заголовки запроса в журнал не попадают.
+
+ JSON содержит `start`, `end`, `limit` и массив `events`. У `ingress` поля события `timestamp`, `method`, `status`, `durationMs`, `bytesReceived` и `bytesSent`. У `build`, `app` и `db` поля `timestamp`, `podName`, `container`, `stream` и `message`. Пустая страница содержит `"events":[]`.
+@@ -919,7 +1193,7 @@ JSON содержит `start`, `end`, `limit` и массив `events`. У `ingr
 
  Ключ одной мутации создаётся до первого запроса и связан с одним намерением. Запись намерения сначала атомарно фиксируется локально. `--intent-file PATH` указывает новый путь с эксклюзивным созданием. При отсутствии флага CLI сохраняет новый файл в `${XDG_STATE_HOME:-$HOME/.local/state}/iori/intents/` и сообщает путь в stderr до отправки. Владелец использует защищённый каталог и файл с правами `0600` либо эквивалентным ограничением. Существующий путь означает восстановление через `resume` или отдельное новое намерение по другому пути. CLI сериализует продолжения одного файла и атомарно обновляет только состояние того же намерения.
 
@@ -4192,7 +4240,7 @@ index 6a679634e25d973a627f963a5961aae45472f01c..8f8cfc5b26e951cee924015a097fd352
 
  Для чтения квитанции `deploy`, `promote` или `rollback` по ID, показанному перед записью, используйте [чтение через `operation get`](#чтение-квитанции-после-потери-ответа).
 
-@@ -935,7 +1205,7 @@ JSON содержит `start`, `end`, `limit` и массив `events`. У `ingr
+@@ -935,7 +1209,7 @@ JSON содержит `start`, `end`, `limit` и массив `events`. У `ingr
 
  ## Ожидание нужной ревизии
 
@@ -4202,15 +4250,23 @@ index 6a679634e25d973a627f963a5961aae45472f01c..8f8cfc5b26e951cee924015a097fd352
  `status` без `--watch` запрашивает один снимок. При временном ограничении частоты действуют те же правила повтора GET по `Retry-After`. При опущенном номере он показывает текущую декларацию, включая `spec_absent` с ревизией `"0"`. В режиме `--watch` CLI сначала закрепляет целевой номер. Если номер опущен и декларации ещё нет, команда выводит `spec_absent` и завершает ожидание с кодом 1. Числовое ожидание сохраняет свой номер. Более новая желаемая ревизия даёт `superseded`. Конечный отказ и подтверждённый ранее отказ с `stale / attempt_failed` завершают попытку. `stale / wait` оставляет ожидание до дедлайна либо нового факта.
 
 diff --git a/docs/deployment/openbao-kind.md b/docs/deployment/openbao-kind.md
-index 13e6a3f4edf0ca8bbcae76f571b3fd1e67b7d2a4..a16126bbc54c5a513b46bf087a854aa3b06bab6a 100644
+index 13e6a3f4edf0ca8bbcae76f571b3fd1e67b7d2a4..e7d72e823d5a313ff0e9078ecfae2924ae775b7d 100644
 --- a/docs/deployment/openbao-kind.md
 +++ b/docs/deployment/openbao-kind.md
-@@ -124,15 +124,15 @@ IORI_WAL_IMAGE=docker.io/prorobotech/iori-wal-owner@sha256:c6a84da64e02de53f7874
+@@ -119,20 +119,22 @@ IORI_WAL_IMAGE=docker.io/prorobotech/iori-wal-owner@sha256:c6a84da64e02de53f7874
+
+ ## Последовательность установки
+
++Для стенда с PostgreSQL нужен единый профиль `iori-database` уже при установке trust-manager. Его чарт закрепляет профиль на `openbao-trust-source`. Перед созданием OpenBao Helm сверяет этот выбор с профилем сервера и его `postStart`. При несовпадении исправьте исходную последовательность и повторите установку на чистом кластере.
++
+ Рабочий каталог — `deploy/kind-mvp/prerequisites` распакованного пакета. Для создания чистого Kind используйте команду `kind create cluster --config kind-openbao.yaml --name iori-rollout --wait 180s` с отдельным kubeconfig. Сверьте контекст с именем нового кластера. Дальнейшее развёртывание состоит исключительно из установок Helm. Дождитесь успешного завершения каждой команды. В профилях Envoy, Kaname и Iori задание `bao-agent-keys` начинает работу при появлении первой реплики. Дождитесь возврата каждой команды с указанными для неё параметрами. Для Kaname, издателя образов и Iori в них входит `--wait-for-jobs`. В этом профиле `KUBECONFIG` указывает на один файл. Все архивы в `../../platform/helm` готовы к установке. Загрузка зависимостей и генерация values на машине оператора не требуются.
+
  ```sh
  helm install --create-namespace --wait --timeout 5m cert-manager ../../platform/helm/iori-cert-manager-0.2.0.tgz -n prt-cert-manager
- helm install --create-namespace --wait --timeout 5m trust-manager ../../platform/helm/iori-trust-manager-0.2.0.tgz -n prt-trust-manager --set-string adapterImage="$IORI_ADAPTER_IMAGE"
+-helm install --create-namespace --wait --timeout 5m trust-manager ../../platform/helm/iori-trust-manager-0.2.0.tgz -n prt-trust-manager --set-string adapterImage="$IORI_ADAPTER_IMAGE"
 -helm install --create-namespace --wait --timeout 10m openbao ../../platform/helm/iori-openbao-0.2.0.tgz -n prt-openbao --set-string adapterImage="$IORI_ADAPTER_IMAGE" --set-string openbao.ioriAdapterImage="$IORI_ADAPTER_IMAGE" --set-string runtime.image="$IORI_ADAPTER_IMAGE" --set-string runtime.controllerImage="$IORI_CONTROLLER_IMAGE"
 -helm install --create-namespace --wait --timeout 5m cnpg ../../platform/helm/iori-cnpg-0.2.0.tgz -n prt-cnpg --set-string adapterImage="$IORI_ADAPTER_IMAGE"
++helm install --create-namespace --wait --timeout 5m trust-manager ../../platform/helm/iori-trust-manager-0.2.0.tgz -n prt-trust-manager --set-string adapterImage="$IORI_ADAPTER_IMAGE" --set-string certificateProfile=iori-database
 +helm install --create-namespace --wait --timeout 10m openbao ../../platform/helm/iori-openbao-0.2.0.tgz -n prt-openbao --set-string adapterImage="$IORI_ADAPTER_IMAGE" --set-string openbao.ioriAdapterImage="$IORI_ADAPTER_IMAGE" --set-string runtime.image="$IORI_ADAPTER_IMAGE" --set-string runtime.controllerImage="$IORI_CONTROLLER_IMAGE" --set-string certificateProfile=iori-database --set-string openbao.server.extraEnvironmentVars.IORI_CERTIFICATE_PROFILE=iori-database --set cnpgWriterFence.enabled=true --set-string cnpgWriterFence.installationId=iori-mvp --set-string cnpgWriterFence.controlPlaneNode=iori-rollout-control-plane
 +helm install --create-namespace --wait --timeout 5m cnpg ../../platform/helm/iori-cnpg-0.2.0.tgz -n prt-cnpg --set-string adapterImage="$IORI_ADAPTER_IMAGE" --set managedQualification.enabled=true --set managedQualification.kindAudit=true
  helm install --create-namespace --wait --timeout 10m zot ../../platform/helm/iori-zot-0.2.0.tgz -n prt-zot --set-string adapterImage="$IORI_ADAPTER_IMAGE" --set-string toolingImage="$IORI_PUBLISHER_TOOLING_IMAGE" --set-string carrierDigest="$IORI_CARRIER_DIGEST"
@@ -4224,7 +4280,7 @@ index 13e6a3f4edf0ca8bbcae76f571b3fd1e67b7d2a4..a16126bbc54c5a513b46bf087a854aa3
  ```
 
  Перед завершением установки `trust-manager` Helm ждёт проверочный Pod `trust-manager-startupapicheck`. Штатная проверка `/readyz` обращается к самому Pod контроллера. Для следующего релиза нужен доступ через `trust-manager.prt-trust-manager.svc:443`. Поэтому проверочный Pod сверяет предъявленный TLS-сертификат с публичным `tls.crt` и отправляет напрямую вебхуку пробный `AdmissionReview` с `dryRun: true` для `trust-openbao-root`. Он проверяет разрешение и UID ответа, не создаёт Bundle и не получает токен ServiceAccount, закрытый ключ или права Kubernetes. На повторные попытки при временной сетевой ошибке отведено 60 секунд. Helm удаляет Pod при успехе и оставляет его для диагностики при отказе. Прохождение запроса от API-сервера и синхронизацию Bundle проверяют при установке OpenBao и при приёмке.
-@@ -164,11 +164,11 @@ helm install --create-namespace --wait --timeout 15m iori ../../platform/helm/io
+@@ -164,11 +166,11 @@ helm install --create-namespace --wait --timeout 15m iori ../../platform/helm/io
 
  С формата v71 управляемый HTTPS-маршрут получает уникальную отметку при создании. Контроллер сверяет Gateway и HTTPRoute, затем сохраняет привязку к аккаунту, проекту, приложению и окружению в `prt-observability/iori-observation-registry`. Он может читать и обновлять только эту ConfigMap в пространстве наблюдаемости. Helm сохраняет реестр при удалении релиза. При повторной установке чарт проверяет владельца и останавливается, если хранилища сохранились без реестра. Резервная копия хранилищ должна включать соответствующий реестр, чтобы номера клиентов VictoriaLogs не достались другим приложениям.
 
@@ -4239,7 +4295,7 @@ index 13e6a3f4edf0ca8bbcae76f571b3fd1e67b7d2a4..a16126bbc54c5a513b46bf087a854aa3
 
  ### Имена и границы доступа
 
-@@ -240,13 +240,15 @@ python3 -IB "$IORI_PACKAGE/scripts/verify-kind-pki.py" --context kind-iori-rollo
+@@ -240,13 +242,15 @@ python3 -IB "$IORI_PACKAGE/scripts/verify-kind-pki.py" --context kind-iori-rollo
 
  Проверка начинает с локального файла `bin/iori` и Pod `iori-admin-0`. Она сверяет контрольную сумму CLI, исходную ревизию, UID владельца Pod и фактические digest обоих контейнеров с пакетом. В `worker` участник последовательно передаёт ссылки из `get accounts -o name` в списки проектов, приложений и окружений. Полученная ссылка `env/ENV_ID` должна подходить для `describe` и чтения ревизий. Инструкция для [повторения в интерактивной консоли](cli.md#работа-через-iori-admin-0) использует те же команды. Длительная нагрузка и пиковый прогон ждут отдельного подтверждения владельца после личной проверки удобства.
 
@@ -4256,7 +4312,7 @@ index 13e6a3f4edf0ca8bbcae76f571b3fd1e67b7d2a4..a16126bbc54c5a513b46bf087a854aa3
 
  В сценарии `worker` из текущего дерева новый пользователь сверяет три входа, находит личный аккаунт и создаёт отдельный проект `iori-worker-smoke`. Проверяются чтение `project status`, повтор с исходным журналом и отсутствие второго проекта. Затем приёмка по ID сверяет выдачи читателю регистрации и контроллеру, запускает приложение в новом проекте и проверяет `get apps`, `get envs` и `describe env` на той же готовой ревизии. Порядок для самостоятельной проверки приведён в [руководстве консоли](cli.md#работа-через-iori-admin-0). Исполняйте приёмку из проверяемого комплекта. Ранее собранные архивы сохраняют свои сценарии.
 
-@@ -317,7 +319,9 @@ python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" --context ki
+@@ -317,7 +321,9 @@ python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" --context ki
 
  Контроллер OpenBao проверяет обе родительские роли в `iori-databases` при помощи двух собственных коротких сессий. Он сверяет обе политики и привязки Kubernetes Auth. На этом этапе дочерние пространства пользовательских БД ещё не нужны. Результаты аудита не содержат JWT или токены OpenBao.
 

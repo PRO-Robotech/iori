@@ -329,7 +329,7 @@ KIND_INSTALL_PLAN_SHA256 = {
     74: V73_KIND_INSTALL_PLAN_SHA256,
     75: "6153417cb1082686707757ca29e78070ece274ce66e51f449a280badc9d5fa86",
     76: "6153417cb1082686707757ca29e78070ece274ce66e51f449a280badc9d5fa86",
-    77: "d690d51e316fd8994a404b7601a3a1144a0b4181a0569d23fe087f61883caba5",
+    77: "8bb16779ff496598ee6ad8140c63f2338a505d8dc5d57a5ca2c0000824b60470",
 }
 V60_PLATFORM = "deploy/platform"
 PLATFORM_INSTALLATIONS = f"{V60_PLATFORM}/installations.json"
@@ -455,7 +455,7 @@ V76_PLATFORM_CHARTS = {
 }
 V77_PLATFORM_CHARTS = {
     **V76_PLATFORM_CHARTS,
-    "deploy/platform/helm/iori-openbao-0.2.0.tgz": "cb083e8cb12b304576c94a5594dcc039f608fcc7f978389ecfc24c70821b9675",
+    "deploy/platform/helm/iori-openbao-0.2.0.tgz": "002614f90338c255d8332ee447622b33a493751186b33df66822363e63982ed2",
     "deploy/platform/helm/iori-cnpg-0.2.0.tgz": "6cb5bf89845c48c72838f31ff9d66ddcb98583ecd47d935e5d6254c9ef28af0c",
     "deploy/platform/helm/iori-zot-0.2.0.tgz": "030d6657f7c24a10064d822eb73c917f32a76cde988dc38558db80e470f7077f",
     "deploy/platform/helm/iori-envoy-0.2.0.tgz": "139e28c77378b9ce7c3368fe148ff4768a478bc26d61214f6e8200a5574bb017",
@@ -798,6 +798,21 @@ def kind_install_plan_sha256(instructions, version=59):
     helm_lines = [line for line in inputs.splitlines() if re.match(r"[ \t]*helm[ \t]+install[ \t]", line)]
     if len(commands) != install_count or commands != helm_lines:
         raise ValueError(f"expected the {install_count} Kind Helm installs in one shell block")
+    if version >= 77:
+        # The trust source and all consumers must agree before sys/init.
+        # Check this independently of the digest so an accidental repin cannot
+        # bless an installation that the postStart hook must reject.
+        for pos, namespace, fields in (
+            (1, "prt-trust-manager", ("certificateProfile",)),
+            (2, "prt-openbao", ("certificateProfile", "openbao.server.extraEnvironmentVars.IORI_CERTIFICATE_PROFILE")),
+            (-1, "prt-iori", ("certificateProfile",)),
+        ):
+            args = commands[pos].split()
+            for field in fields:
+                assignments = [i for i, arg in enumerate(args) if arg.startswith(field + "=")]
+                if (f" -n {namespace} " not in commands[pos] or len(assignments) != 1
+                        or args[assignments[0]-1] != "--set-string" or args[assignments[0]] != field + "=iori-database"):
+                    raise ValueError(f"unexpected Kind Helm install plan digest: {namespace} requires {field}=iori-database")
     normalized, count = re.subn(
         r"(?<=--set-string kindApplication\.sourceRevision=)[a-f0-9]{40}(?= )", "0" * 40, block[1],
     )

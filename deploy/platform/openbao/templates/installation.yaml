@@ -5,6 +5,19 @@
 {{- if not (and (kindIs "string" $profile) (has $profile (list "iori-base" "iori-database"))) -}}
   {{- fail "openbao.certificateProfile must be iori-base or iori-database" -}}
 {{- end -}}
+{{- $source := lookup "v1" "ConfigMap" "prt-trust-manager" "openbao-trust-source" | default dict -}}
+{{- $meta := $source.metadata | default dict -}}
+{{- $annotations := $meta.annotations | default dict -}}
+{{- $selector := "iori.pro-robotech.io/certificate-profile" -}}
+{{- if not (and (eq $meta.name "openbao-trust-source") (eq $meta.namespace "prt-trust-manager")
+    (not $meta.deletionTimestamp) (eq (get $annotations "meta.helm.sh/release-name") "trust-manager")
+    (eq (get $annotations "meta.helm.sh/release-namespace") "prt-trust-manager")) -}}
+  {{- fail "openbao requires the installed trust-manager openbao-trust-source ConfigMap in prt-trust-manager" -}}
+{{- end -}}
+{{- if not (or (and (eq $profile "iori-database") (eq (get $annotations $selector) "iori-database"))
+              (and (eq $profile "iori-base") (not (hasKey $annotations $selector)))) -}}
+  {{- fail "openbao and trust-manager certificateProfile must match before OpenBao starts" -}}
+{{- end -}}
 {{- $vendor := (index .Subcharts "openbao").Values -}}
 {{- $hookProfile := get ($vendor.server.extraEnvironmentVars | default dict) "IORI_CERTIFICATE_PROFILE" -}}
 {{- if not (and (kindIs "string" $hookProfile) (eq $hookProfile $profile)) -}}
