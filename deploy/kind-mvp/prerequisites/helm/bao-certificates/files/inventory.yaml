@@ -654,6 +654,11 @@ prt-openbao:
         - openbao
         - openbao.prt-openbao.svc
         - openbao.prt-openbao.svc.cluster.local
+    openbao-platform-to-kaname-postgres-client:
+      certificateName: tls-openbao-platform-to-kaname-postgres-client
+      authority: kaname-postgres
+      usage: client auth
+      commonName: kaname_publication_reader
     managed-https-issuer-server:
       certificateName: tls-iori-managed-https-issuer-server
       secretName: tls-iori-managed-https-issuer-server

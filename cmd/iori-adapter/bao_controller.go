@@ -112,6 +112,9 @@ func runBaoController(ctx context.Context, origin string, log io.Writer) error {
 	start("Kaname federation", baoAuditPeriod, func(ctx context.Context) error {
 		return kindidentity.ReconcileKanameFederation(ctx, origin)
 	})
+	start("Kaname model", baoAuditPeriod, func(ctx context.Context) error {
+		return kindidentity.ReconcileKanameModel(ctx, origin)
+	})
 	fenceStatus, stopFence := startBaoCNPGWriterFence(ctx, origin)
 	defer stopFence()
 	stageStatus, stopStage := startBaoCNPGMigrationStage(ctx)

@@ -4,6 +4,10 @@
 {{- $roles := list
   (dict "name" "openbao-server" "secret" "tls-openbao-server" "authority" "openbao-server"
     "port" 8215 "trustSecret" "openbao-tls" "trustKey" "ca.crt" "dns" $openbaoDNS "rotation" "Never")
+  (dict "name" "openbao-platform-to-kaname-postgres-client"
+    "secret" "tls-openbao-platform-to-kaname-postgres-client" "authority" "kaname-postgres"
+    "port" 8200 "trustSecret" "openbao-serving-ca" "trustKey" "ca.crt" "rotation" "Always"
+    "client" true "commonName" "kaname_publication_reader")
   (dict "name" $issuer "secret" "tls-iori-managed-https-issuer-server" "authority" "backend-servers"
     "port" 8200 "trustSecret" "openbao-serving-ca" "trustKey" "ca.crt" "rotation" "Always"
     "dns" (list "iori-managed-https-issuer-owner.prt-openbao.svc.cluster.local")

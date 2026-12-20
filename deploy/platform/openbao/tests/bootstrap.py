@@ -460,6 +460,34 @@ class OpenBaoBootstrapTest(unittest.TestCase):
                 self.assertTrue(all(source.get("configMap", {}).get("optional", True) for source in volumes["database-v2"]["projected"]["sources"]))
                 self.assertIn("role = \"iori-database-v2-platform-material\"", docs["ConfigMap", CONTROLLER + "-agent"]["data"]["database-v2.hcl"])
 
+    def test_kaname_model_reader_is_bound_to_the_controller_and_the_primary(self):
+        docs = self.render()
+        identity = "openbao-platform-to-kaname-postgres-client"
+        leaf = docs["Certificate", "tls-" + identity]["spec"]
+        self.assertEqual(leaf["secretName"], "tls-" + identity)
+        self.assertEqual(leaf["privateKey"]["rotationPolicy"], "Always")
+        self.assertEqual(leaf["commonName"], "kaname_publication_reader")
+        self.assertEqual(leaf["usages"], ["digital signature", "client auth"])
+        self.assertEqual(leaf["issuerRef"]["name"], "bao-" + identity)
+        self.assertEqual(docs["Issuer", "bao-" + identity]["spec"]["vault"]["path"],
+                         "pki-kaname-postgres/sign/" + identity)
+        pod = docs["Deployment", CONTROLLER]["spec"]["template"]["spec"]
+        volume, = [v["projected"] for v in pod["volumes"] if v["name"] == "kaname-model-reader"]
+        self.assertEqual(volume, {"defaultMode": 0o440, "sources": [{"secret": {
+            "name": "tls-" + identity, "optional": True,
+            "items": [{"key": key, "path": key} for key in ("tls.crt", "tls.key")],
+        }}]})
+        self.assertEqual([c["name"] for c in pod["initContainers"] + pod["containers"]
+                          for m in c["volumeMounts"] if m["name"] == "kaname-model-reader" and m["readOnly"]],
+                         ["controller"])
+        egress = docs["NetworkPolicy", CONTROLLER]["spec"]["egress"]
+        self.assertIn({
+            "to": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "prt-kaname"}},
+                    "podSelector": {"matchLabels": {"cnpg.io/cluster": "kaname-postgres",
+                                                    "cnpg.io/podRole": "instance", "cnpg.io/instanceRole": "primary"}}}],
+            "ports": [{"protocol": "TCP", "port": 5432}],
+        }, egress)
+
     def test_openbao_owns_authorization_job_and_waits_before_agent(self):
         docs = self.render()
         name = "openbao-authorization-controller"

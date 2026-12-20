@@ -213,6 +213,8 @@ func TestOpenBaoFoundationPlan(t *testing.T) {
 		"auth/k8s-kind/role/bao-iori-postgres-db-order-proxy-qualification":           `"read"`,
 		"auth/k8s-kind/role/bao-iori-postgres-db-order-proxy-qualification-directory": `"read"`,
 		"auth/k8s-kind/role/bao-iori-controller-cnpg-audit-reader-client":             `"read"`,
+
+		"auth/k8s-kind/role/bao-openbao-platform-to-kaname-postgres-client": `"read"`,
 	})
 }
 

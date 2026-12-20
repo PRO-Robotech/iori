@@ -336,6 +336,8 @@ var baoAuditTestRoles = map[string]baoAuditTestRole{
 	"bao-iori-proxy-to-api-client":                 {"bao-iori-proxy-to-api-client", "bao-iori-proxy-to-api-client", "prt-iori", "vault://prt-iori/bao-iori-proxy-to-api-client", 60},
 	"bao-iori-acl-controller-to-api-client":        {"bao-iori-acl-controller-to-api-client", "bao-iori-acl-controller-to-api-client", "prt-iori", "vault://prt-iori/bao-iori-acl-controller-to-api-client", 60},
 	"bao-iori-acl-controller-to-proxy-client":      {"bao-iori-acl-controller-to-proxy-client", "bao-iori-acl-controller-to-proxy-client", "prt-iori", "vault://prt-iori/bao-iori-acl-controller-to-proxy-client", 60},
+
+	"bao-openbao-platform-to-kaname-postgres-client": {"bao-openbao-platform-to-kaname-postgres-client", "bao-openbao-platform-to-kaname-postgres-client", "prt-openbao", "vault://prt-openbao/bao-openbao-platform-to-kaname-postgres-client", 60},
 }
 
 func (r baoAuditTestRole) data() map[string]any {

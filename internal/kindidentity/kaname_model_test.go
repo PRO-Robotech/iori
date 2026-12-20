@@ -1,0 +1,262 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package kindidentity
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"maps"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+)
+
+type kanameModelFixture struct {
+	api                   *kubernetesAPI
+	cms                   map[string]*publishedConfigMap
+	clusterStatus         map[string]any
+	clusterMeta           *configMetadata
+	deploymentMeta        *configMetadata
+	discovery             *discovery
+	view                  kanameDatabaseView
+	receipt               kanameModelReceipt
+	writes                []string
+	lost, denied, replace string
+}
+
+func newKanameModelFixture(t *testing.T) *kanameModelFixture {
+	t.Helper()
+	cfg := fixtureConfig()
+	identity := fixtureAPI(t, cfg)
+	key := identity.keys.Keys[0]
+	pub, err := key.publicPEM()
+	if err != nil {
+		t.Fatal(err)
+	}
+	intent, err := (publicIdentity{kubernetesIssuer, key.KeyID, pub}).initialData(cfg.Federation, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := map[string]string{"iori.iam.yaml": "a\n", "iori-installation.iam.yaml": "b\n", "iori-controller.iam.yaml": "c\n"}
+	manifest := digest([]byte(kanameModelJSON(files)))
+	plan := kanameOwnerDelivery{kanameModelProfile, "example.test/kaname@sha256:" + digest([]byte("app")), "example.test/pg@sha256:" + digest([]byte("pg")), manifest, kanameModelHead}
+	raw := kanameModelJSON(plan)
+	fingerprint := "sha256:" + digest([]byte(raw))
+	meta := func(name string) configMetadata {
+		return configMetadata{Namespace: Namespace, Name: name, UID: "uid-" + name, ResourceVersion: "1",
+			Labels: map[string]string{"app.kubernetes.io/managed-by": "Helm"},
+			Annotations: map[string]string{releaseOwner: kanameRelease, "meta.helm.sh/release-namespace": Namespace,
+				kanameProfileAnnotation: kanameModelProfile, kanameFingerprintAnnotation: fingerprint}}
+	}
+	f := &kanameModelFixture{cms: map[string]*publishedConfigMap{}, discovery: &identity.discovery}
+	add := func(name string, data map[string]string) {
+		f.cms[name] = &publishedConfigMap{APIVersion: "v1", Kind: "ConfigMap", Metadata: meta(name), Immutable: data != nil, Data: data}
+	}
+	add(kanameModelOwner, map[string]string{"migration-version": "20261220130000\n", "delivery.json": raw})
+	add(kanameModelFiles, files)
+	add(kanamePublicMap, map[string]string{kanamePublicDigest: digest([]byte("public"))})
+	add(ConfigMapName, intent)
+	add(ConfigMapName+"-config", map[string]string{"config.json": kanameModelJSON(cfg)})
+	add(kanameModelDB, nil)
+	add(kanameModelRecord, nil)
+	cm, dm := meta("kaname-postgres"), meta(kanameRelease)
+	cm.UID = "8a738dda-90ed-47c7-a3c8-8225ce1ab7c9"
+	f.clusterMeta, f.deploymentMeta = &cm, &dm
+	f.view = kanameDatabaseView{"7721373464326615076", "16389", nil}
+	f.clusterStatus = map[string]any{"currentPrimary": "kaname-postgres-1", "readyInstances": 1, "systemID": f.view.SystemIdentifier, "conditions": []map[string]string{{"type": "Ready", "status": "True"}}}
+	cluster := map[string]any{"kind": "Cluster", "apiVersion": "postgresql.cnpg.io/v1", "metadata": &cm, "status": f.clusterStatus,
+		"spec": map[string]any{"imageName": plan.DatabaseImage, "enableSuperuserAccess": false, "bootstrap": map[string]any{"initdb": map[string]string{"database": "kaname", "owner": "kaname_migrator"}}}}
+	pod := map[string]any{"serviceAccountName": "kaname", "containers": []kanameModelContainer{{"kaname", plan.KanameImage, ""}},
+		"initContainers": []kanameModelContainer{{"openbao-private-agent", "example.test/bao@sha256:" + digest(nil), "Always"}, {"migrate", plan.KanameImage, ""}, {"publish-model", plan.KanameImage, ""}}}
+	deploy := map[string]any{"kind": "Deployment", "apiVersion": "apps/v1", "metadata": &dm, "spec": map[string]any{"template": map[string]any{"metadata": meta("template"), "spec": pod}}}
+	delivery := kanameModelDelivery{kanameModelProfile, manifest, f.cms[kanamePublicMap].Data[kanamePublicDigest], intent[intentDigest]}
+	origin := kanameModelRevision{1, "sha256:" + digest([]byte("model")), digest([]byte("catalog")), ""}
+	f.receipt = kanameModelReceipt{kanameModelProfile, kanameDatabasePin{cm.UID, f.view.SystemIdentifier, f.view.DatabaseOID}, kanameModelHead, delivery,
+		"sha256:" + digest([]byte(kanameModelJSON(delivery))), origin, origin}
+	f.receipt.Active.ProjectorVersion = "granteffect/v2"
+	f.api = &kubernetesAPI{origin: url.URL{Scheme: "https", Host: cfg.apiAuthority()}, token: "fixture"}
+	f.api.client = &http.Client{Transport: platformEnrollmentAuditTransport(func(r *http.Request) (*http.Response, error) {
+		w := httptest.NewRecorder()
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Host != cfg.apiAuthority() || r.Header.Get("Authorization") != "Bearer fixture" {
+			t.Fatal("unpinned API request")
+		}
+		name := strings.TrimPrefix(r.URL.Path, kanameConfigPath)
+		cm := f.cms[name]
+		switch r.Method {
+		case http.MethodGet:
+			var obj any
+			switch r.URL.Path {
+			case kanameClusterPath:
+				obj = cluster
+			case kanameDeploymentPath:
+				obj = deploy
+			case discoveryPath:
+				obj = f.discovery
+			case jwksPath:
+				obj = identity.keys
+			default:
+				if cm == nil {
+					t.Fatalf("unexpected GET %s", r.URL.Path)
+				}
+				obj = cm
+			}
+			if err := json.NewEncoder(w).Encode(obj); err != nil {
+				t.Fatal(err)
+			}
+		case http.MethodPatch:
+			if name != kanameModelDB && name != kanameModelRecord || cm.Immutable || r.Header.Get("Content-Type") != "application/merge-patch+json" {
+				t.Fatalf("unexpected patch %s", name)
+			}
+			var patch publishedConfigMap
+			if json.NewDecoder(r.Body).Decode(&patch) != nil || patch.Metadata.UID != cm.Metadata.UID || patch.Metadata.ResourceVersion != cm.Metadata.ResourceVersion {
+				t.Fatal("missing UID or resourceVersion")
+			}
+			if name == f.denied {
+				w.WriteHeader(http.StatusConflict)
+				break
+			}
+			f.writes = append(f.writes, name)
+			cm.Data, cm.Immutable, cm.Metadata.ResourceVersion = patch.Data, patch.Immutable, strconv.Itoa(1+len(f.writes))
+			if name == f.replace {
+				cm.Metadata.UID = "replacement"
+			}
+			if name == f.lost {
+				w.WriteHeader(http.StatusGatewayTimeout)
+			}
+		default:
+			t.Fatalf("unexpected %s", r.Method)
+		}
+		response := w.Result()
+		response.Request = r
+		return response, nil
+	})}
+	return f
+}
+
+func (f *kanameModelFixture) run(t *testing.T) error {
+	t.Helper()
+	return f.api.reconcileKanameModel(t.Context(), func(context.Context) (kanameDatabaseView, error) { return f.view, nil })
+}
+
+func TestKanameModelBootstrapResumesWithoutWritingToTheDatabase(t *testing.T) {
+	f := newKanameModelFixture(t)
+	f.lost, f.denied = kanameModelDB, kanameModelRecord
+	if err := f.run(t); err == nil || !f.cms[kanameModelDB].Immutable || len(f.cms[kanameModelRecord].Data) != 0 {
+		t.Fatalf("partial write: %v", err)
+	}
+	f.lost, f.denied = kanameModelRecord, ""
+	for range 2 {
+		if err := f.run(t); !errors.Is(err, errKanameModelPending) {
+			t.Fatal(err)
+		}
+	}
+	if f.cms[kanameModelRecord].Immutable || len(f.cms[kanameModelRecord].Data) != 1 || !slices.Equal(f.writes, []string{kanameModelDB, kanameModelRecord}) {
+		t.Fatal("initial admission changed")
+	}
+	f.view.Receipt = []byte(kanameModelJSON(f.receipt))
+	if err := f.run(t); err != nil {
+		t.Fatal(err)
+	}
+	saved := maps.Clone(f.cms[kanameModelRecord].Data)
+	if !f.cms[kanameModelRecord].Immutable || saved["receipt.json"] != string(f.view.Receipt) || !strings.Contains(saved["state.json"], `"phase":"sealed"`) {
+		t.Fatal("seal was not atomic")
+	}
+	if err := f.run(t); err != nil {
+		t.Fatal(err)
+	}
+	f.receipt.Active.Revision++
+	f.receipt.Active.Digest = "sha256:" + digest([]byte("new model"))
+	f.view.Receipt = []byte(kanameModelJSON(f.receipt))
+	if err := f.run(t); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.writes) != 3 || !maps.Equal(saved, f.cms[kanameModelRecord].Data) {
+		t.Fatal("replay or newer active model rewrote sealed history")
+	}
+	f.view.Receipt = nil
+	if err := f.run(t); err == nil || len(f.writes) != 3 {
+		t.Fatal("database restored before sealing reopened installation")
+	}
+}
+
+func TestKanameModelRefusesForeignOrIncompleteInputs(t *testing.T) {
+	for name, change := range map[string]func(*kanameModelFixture){
+		"foreign issuer":           func(f *kanameModelFixture) { f.discovery.Issuer = "https://other.test" },
+		"unready":                  func(f *kanameModelFixture) { f.clusterStatus["readyInstances"] = 0 },
+		"foreign owner":            func(f *kanameModelFixture) { f.clusterMeta.Annotations[releaseOwner] = "other" },
+		"invalid system ID":        func(f *kanameModelFixture) { f.view.SystemIdentifier = "9" },
+		"noncanonical oid":         func(f *kanameModelFixture) { f.view.DatabaseOID = "01" },
+		"deployment drift":         func(f *kanameModelFixture) { f.deploymentMeta.Annotations[kanameFingerprintAnnotation] = "changed" },
+		"manifest drift":           func(f *kanameModelFixture) { f.cms[kanameModelFiles].Data["iori.iam.yaml"] = "changed" },
+		"unsealed input":           func(f *kanameModelFixture) { f.cms[kanamePublicMap].Immutable = false },
+		"replacement":              func(f *kanameModelFixture) { f.cms[kanameModelDB].Metadata.DeletionTimestamp = new(time.Time) },
+		"unexpected mutable data":  func(f *kanameModelFixture) { f.cms[kanameModelRecord].Data = map[string]string{"unrelated": "value"} },
+		"missing external history": func(f *kanameModelFixture) { f.view.Receipt = []byte(kanameModelJSON(f.receipt)) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newKanameModelFixture(t)
+			change(f)
+			if err := f.run(t); err == nil || len(f.writes) != 0 {
+				t.Fatalf("accepted unsafe input: writes %v, err %v", f.writes, err)
+			}
+		})
+	}
+}
+
+func TestKanameModelConfirmsDestinationAndInputsBeforeAdvancing(t *testing.T) {
+	for _, name := range []string{kanameModelDB, kanameModelRecord} {
+		f := newKanameModelFixture(t)
+		f.replace = name
+		if err := f.run(t); err == nil || errors.Is(err, errKanameModelPending) {
+			t.Fatalf("replacement of %s accepted", name)
+		}
+	}
+	f := newKanameModelFixture(t)
+	err := f.api.reconcileKanameModel(t.Context(), func(context.Context) (kanameDatabaseView, error) {
+		f.clusterMeta.UID = "38f12afb-2e44-4ab3-b36f-1a8ca111161b"
+		return f.view, nil
+	})
+	if err == nil || len(f.writes) > 0 {
+		t.Fatal("CNPG replacement accepted")
+	}
+}
+
+func TestKanameModelRejectsInvalidFullProof(t *testing.T) {
+	f := newKanameModelFixture(t)
+	if err := f.run(t); !errors.Is(err, errKanameModelPending) {
+		t.Fatal(err)
+	}
+	for name, change := range map[string]func(*kanameModelReceipt){
+		"database":  func(r *kanameModelReceipt) { r.Database.DatabaseOID = "1337" },
+		"migration": func(r *kanameModelReceipt) { r.MigrationHead-- },
+		"projector": func(r *kanameModelReceipt) { r.Active.ProjectorVersion = "granteffect/v1" },
+		"origin":    func(r *kanameModelReceipt) { r.Origin.Revision++ },
+		"catalog":   func(r *kanameModelReceipt) { r.Active.CatalogID = digest(nil) },
+		"manifest":  func(r *kanameModelReceipt) { r.Delivery.ManifestSHA256 = digest(nil) },
+		"digest":    func(r *kanameModelReceipt) { r.DeliveryDigest = "sha256:" + digest(nil) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			receipt := f.receipt
+			change(&receipt)
+			f.view.Receipt = []byte(kanameModelJSON(receipt))
+			if err := f.run(t); err == nil || len(f.writes) != 2 {
+				t.Fatalf("invalid proof confirmed: %v", err)
+			}
+		})
+	}
+	raw := kanameModelJSON(f.receipt)
+	for _, head := range []string{`"profile":"kaname-model-installation/v1",`, `"extra":true,`, `"Profile":null,`} {
+		f.view.Receipt = []byte("{" + head + raw[1:])
+		if err := f.run(t); err == nil || len(f.writes) != 2 {
+			t.Fatalf("invalid JSON proof confirmed: %v", err)
+		}
+	}
+}

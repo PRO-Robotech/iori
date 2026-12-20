@@ -342,7 +342,8 @@ func (api *kubernetesAPI) requestAt(ctx context.Context, method string, endpoint
 		return status, errors.New("invalid bounded Kubernetes API JSON")
 	}
 	if method == http.MethodGet && (path == vaultAuthorizationReceiptPath || path == ConfigMapPath ||
-		path == federationConfigPath || path == discoveryPath || path == jwksPath) {
+		path == federationConfigPath || path == discoveryPath || path == jwksPath ||
+		strings.HasPrefix(path, kanameConfigPath) || path == kanameDeploymentPath || path == kanameClusterPath) {
 		if _, err := jcs.Transform(raw); err != nil {
 			return status, errors.New("invalid bounded Kubernetes API JSON")
 		}

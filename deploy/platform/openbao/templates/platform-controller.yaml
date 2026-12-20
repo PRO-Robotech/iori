@@ -312,6 +312,7 @@ spec:
             - {name: openbao-trust, mountPath: {{ $trustPath }}, readOnly: true}
             - {name: role-writer-auth, mountPath: /var/run/iori/bao-role-writer-auth, readOnly: true}
             - {name: consumer-ca, mountPath: /var/run/iori/consumer-ca, readOnly: true}
+            - {name: kaname-model-reader, mountPath: /var/run/iori/kaname-model-reader, readOnly: true}
             - {name: database-auth, mountPath: /var/run/iori/bao-database-auth, readOnly: true}
             - {name: database-pki-auth, mountPath: /var/run/iori/bao-database-pki-auth, readOnly: true}
             {{- if $migrationStage }}
@@ -436,6 +437,14 @@ spec:
                   audience: "iori://kind/iori-database-pki-writer"
                   expirationSeconds: 600
                   path: writer-token
+        - name: kaname-model-reader
+          projected:
+            defaultMode: 0440
+            sources:
+              - secret:
+                  name: tls-openbao-platform-to-kaname-postgres-client
+                  optional: true
+                  items: [{key: tls.crt, path: tls.crt}, {key: tls.key, path: tls.key}]
         - name: consumer-ca
           projected:
             defaultMode: 0444
@@ -561,6 +570,12 @@ spec:
   ingress: []
   {{- end }}
   egress:
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: prt-kaname}
+          podSelector:
+            matchLabels: {cnpg.io/cluster: kaname-postgres, cnpg.io/podRole: instance, cnpg.io/instanceRole: primary}
+      ports: [{protocol: TCP, port: 5432}]
     {{- if $migrationStage }}
     - to:
         - namespaceSelector:
