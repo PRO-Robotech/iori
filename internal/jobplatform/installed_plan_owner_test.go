@@ -159,6 +159,79 @@ func TestInstalledJobPlanOwnerAuthorizesTheExactCurrentEnvironment(t *testing.T)
 	if got, err := workload.ReadCurrentJobDelivery(t.Context()); got != nil || !errors.Is(err, jobledger.ErrUnavailable) {
 		t.Fatalf("the admission peer gained workload delivery access: %v", err)
 	}
+
+	t.Run("retained plan uses exact history without a current declaration", func(t *testing.T) {
+		config.ReaderURI = installedJobPlanControllerURI
+		approved.ApprovedAt = time.Now().UTC().Add(-time.Hour)
+		approved.ReadAt = time.Now().UTC()
+		var identityReads atomic.Int32
+		var changeAt atomic.Int32
+		config.ReadRetainedIdentity = func(_ context.Context, account, app string) (kubeobserve.ProfileIdentityQuery, error) {
+			if account != address.AccountID || app != address.ApplicationID {
+				t.Fatal("history tried to look up another workload identity")
+			}
+			found := identity
+			if identityReads.Add(1) == changeAt.Load() {
+				found.ServiceAccountUID = "babacbf3-2f91-4202-be67-48a5ea00a307"
+			}
+			return found, nil
+		}
+		config.Resolve = func(context.Context, InstalledJobPlanSelection) (InstalledJobPlanScope, error) {
+			t.Error("retained plan looked up a current plan or delegated to the controller")
+			return InstalledJobPlanScope{}, jobledger.ErrDenied
+		}
+		reader, _, err := NewInstalledJobPlanOwner(config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		client := authorityHandlerClient(t, ownerPeer, installedJobPlanControllerURI, ProtectedPlanPath, true, reader)
+		plan, err := client.ReadRetainedJobPlan(t.Context(), ticket)
+		if err != nil || plan == nil || !bytes.Equal(plan.Plan.PodTemplate, sealed) ||
+			!bytes.Equal(plan.DeliveryProfile, profile) || plan.Selection != approved.Selection ||
+			plan.SnapshotDigest != approved.SnapshotDigest || !plan.ApprovedAt.Equal(approved.ApprovedAt) || identityReads.Load() != 2 {
+			t.Fatalf("retained read returned the wrong plan or lacked the identity bracket: %v", err)
+		}
+
+		foreignPeer := authorityHandlerClient(t, ownerPeer, deliveryURI, ProtectedPlanPath, true, reader)
+		if got, err := foreignPeer.ReadRetainedJobPlan(t.Context(), ticket); got != nil ||
+			!errors.Is(err, jobledger.ErrUnavailable) || identityReads.Load() != 2 {
+			t.Fatalf("delivery peer could read historical plans: %v", err)
+		}
+		for _, edit := range []func(*jobledger.Ticket){
+			func(ticket *jobledger.Ticket) { ticket.ControllerID = "sva00000000000000002" },
+			func(ticket *jobledger.Ticket) {
+				ticket.Scope.Address.AccountID, ticket.Key.Address.AccountID, ticket.Slot.Namespace = home, home, home
+				ticket.Slot.Name = jobledger.JobName(ticket.Key)
+			},
+		} {
+			wrong := ticket
+			edit(&wrong)
+			if got, err := client.ReadRetainedJobPlan(t.Context(), wrong); got != nil ||
+				!errors.Is(err, jobledger.ErrDenied) || identityReads.Load() != 2 {
+				t.Fatalf("foreign authority read a retained plan: %v", err)
+			}
+		}
+		for _, edit := range []func(*jobledger.Ticket){
+			func(ticket *jobledger.Ticket) { ticket.DefinitionDigest = testManifest },
+			func(ticket *jobledger.Ticket) { ticket.ChangeDigest = jobDigest },
+			func(ticket *jobledger.Ticket) { ticket.ImageDigest = testManifest },
+			func(ticket *jobledger.Ticket) { ticket.Pair.Revision++ },
+			func(ticket *jobledger.Ticket) {
+				ticket.Key.RunKey = "different"
+				ticket.Slot.Name = jobledger.JobName(ticket.Key)
+			},
+		} {
+			wrong := ticket
+			edit(&wrong)
+			if got, err := client.ReadRetainedJobPlan(t.Context(), wrong); got != nil || !errors.Is(err, jobledger.ErrDenied) {
+				t.Fatalf("different coordinates recovered the original sealed plan: %v", err)
+			}
+		}
+		changeAt.Store(identityReads.Load() + 2)
+		if got, err := client.ReadRetainedJobPlan(t.Context(), ticket); got != nil || !errors.Is(err, jobledger.ErrUnavailable) {
+			t.Fatalf("historical read survived a ServiceAccount replacement: %v", err)
+		}
+	})
 }
 
 type installedPlanDefinitions struct {

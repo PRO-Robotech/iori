@@ -38,6 +38,7 @@ type TerminalJobLineageConfig struct {
 	AuditWebhook           string
 	Runs                   terminalJobJournal
 	Plans                  terminalJobPlanStore
+	ReadRetainedPlan       func(context.Context, jobledger.Ticket) (*workloadplans.ApprovedJobPlan, error)
 	Audit                  terminalJobAudit
 	FenceAudit             *TerminalJobFenceAuditConfig
 }
@@ -50,7 +51,7 @@ type TerminalJobLineageReader struct {
 	creator, creatorUID    string
 	runs                   terminalJobJournal
 	nativeAdmission        bool
-	plans                  terminalJobPlanStore
+	readPlan               func(context.Context, jobledger.Ticket) (*workloadplans.ApprovedJobPlan, error)
 	audit                  terminalJobAudit
 	fenceAudit             *terminalJobFenceAudit
 	jobs                   *kubeobserve.JobReader
@@ -87,7 +88,8 @@ func NewTerminalJobLineageReader(cfg TerminalJobLineageConfig) (*TerminalJobLine
 func NewNativeTerminalJobLineageReader(cfg TerminalJobLineageConfig) (*TerminalJobLineageReader, error) {
 	if cfg.Scope.InstallationID != "iori-mvp" || cfg.Scope.OwnerID != "native-jobs" || cfg.Scope.TargetID != "native-jobs" ||
 		cfg.ClusterID != "iori-kind" || cfg.Runtime.PodCreator != kubeobserve.NativeJobPodCreator ||
-		!jwsv1.ValidJTI(cfg.Runtime.PodCreatorUID) || cfg.Audit != nil || cfg.AuditWebhook != "" {
+		!jwsv1.ValidJTI(cfg.Runtime.PodCreatorUID) || cfg.Audit != nil || cfg.AuditWebhook != "" ||
+		cfg.ReadRetainedPlan == nil || cfg.Plans != nil {
 		return nil, jobledger.ErrInvalid
 	}
 	return newTerminalJobLineageReader(cfg, true)
@@ -100,7 +102,7 @@ func newTerminalJobLineageReader(cfg TerminalJobLineageConfig, native bool) (*Te
 		!jwsv1.ValidID(scope.InstallationID) || !jwsv1.ValidID(scope.OwnerID) || !jwsv1.ValidID(scope.TargetID) ||
 		!dnsLabel.MatchString(cfg.ComponentID) || !jwsv1.ValidID(cfg.ClusterID) || !jwsv1.ValidID(string(kube.NamespaceUID)) ||
 		kube.Namespace != address.AccountID || kube.Deployment != nil || !maps.Equal(kube.MatchLabels, runtime.Labels) ||
-		!jwsv1.ValidID(runtime.PodCreatorUID) || cfg.Runs == nil || cfg.Plans == nil || (!native && cfg.Audit == nil) {
+		!jwsv1.ValidID(runtime.PodCreatorUID) || cfg.Runs == nil || (!native && (cfg.Audit == nil || cfg.Plans == nil || cfg.ReadRetainedPlan != nil)) {
 		return nil, jobledger.ErrInvalid
 	}
 	if !native {
@@ -129,10 +131,16 @@ func newTerminalJobLineageReader(cfg TerminalJobLineageConfig, native bool) (*Te
 			return nil, err
 		}
 	}
+	readPlan := cfg.ReadRetainedPlan
+	if !native {
+		readPlan = func(ctx context.Context, ticket jobledger.Ticket) (*workloadplans.ApprovedJobPlan, error) {
+			return cfg.Plans.FindApprovedJobPlan(ctx, retainedPlanSelection(ticket))
+		}
+	}
 	return &TerminalJobLineageReader{
 		scope: scope, componentID: cfg.ComponentID, clusterID: cfg.ClusterID, namespaceUID: kube.NamespaceUID,
 		webhook: cfg.AuditWebhook, creator: runtime.PodCreator, creatorUID: runtime.PodCreatorUID,
-		runs: cfg.Runs, nativeAdmission: native, plans: cfg.Plans, audit: cfg.Audit, fenceAudit: fenceAudit, jobs: jobs, pods: pods, verifier: verifier,
+		runs: cfg.Runs, nativeAdmission: native, readPlan: readPlan, audit: cfg.Audit, fenceAudit: fenceAudit, jobs: jobs, pods: pods, verifier: verifier,
 	}, nil
 }
 
@@ -202,9 +210,8 @@ func (r *TerminalJobLineageReader) openTerminalJob(ctx context.Context, ticket j
 func (r *TerminalJobLineageReader) verifyTerminalPod(ctx context.Context, ticket jobledger.Ticket,
 	job kubeobserve.JobObservation, pod TerminalJobPodIdentity, registered *jobledger.PodAttemptCandidate,
 ) (*TerminalJobLineage, error) {
-	gate := jobledger.Gate{Scope: ticket.Scope, Pair: ticket.Pair, ControllerID: ticket.ControllerID, Open: true}
-	selection := workloadplans.JobPlanSelection{Gate: gate, Key: ticket.Key}
-	record, err := r.plans.FindApprovedJobPlan(ctx, selection)
+	selection := retainedPlanSelection(ticket)
+	record, err := r.readPlan(ctx, ticket)
 	if err != nil || record == nil || record.Selection != selection || record.Plan.Slot != ticket.Slot ||
 		record.DefinitionDigest != ticket.DefinitionDigest || record.ChangeDigest != ticket.ChangeDigest ||
 		record.Plan.ImageDigest != ticket.ImageDigest {
@@ -214,7 +221,7 @@ func (r *TerminalJobLineageReader) verifyTerminalPod(ctx context.Context, ticket
 	if err != nil {
 		return nil, jobledger.ErrUnavailable
 	}
-	run := jobledger.ActiveRunQuery{Gate: gate, Key: ticket.Key, Slot: ticket.Slot, JobUID: string(job.UID),
+	run := jobledger.ActiveRunQuery{Gate: selection.Gate, Key: ticket.Key, Slot: ticket.Slot, JobUID: string(job.UID),
 		DefinitionDigest: ticket.DefinitionDigest, ChangeDigest: ticket.ChangeDigest}
 	launch, err := r.verifier.Open(run, profile, record.Plan.PodTemplate, ticket.ImageDigest, record.ManifestDigest)
 	if err != nil {

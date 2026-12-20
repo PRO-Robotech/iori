@@ -28,6 +28,7 @@ type TerminalAuthority interface {
 type terminalVerifier struct {
 	journal   JobOutcomeJournal
 	reader    JobStatusReader
+	readPlan  func(context.Context, Ticket) error
 	authority TerminalAuthority
 	admission *terminalPodAdmission
 }
@@ -36,12 +37,29 @@ type terminalVerifier struct {
 // admitted the run. Neither the controller nor the Kubernetes condition alone
 // supplies execution evidence.
 func (o *Owner) WithTerminal(reader JobStatusReader, authority TerminalAuthority) (*Owner, error) {
+	if authority == nil {
+		return nil, ErrInvalid
+	}
+	return o.withTerminal(reader, authority, nil)
+}
+
+// WithTerminalReadback lets an installed owner inspect a native Job and its
+// original plan while the terminal execution authority is unavailable. It can
+// recover an existing WAL outcome, but cannot record a new one.
+func (o *Owner) WithTerminalReadback(reader JobStatusReader, readPlan func(context.Context, Ticket) error) (*Owner, error) {
+	if readPlan == nil {
+		return nil, ErrInvalid
+	}
+	return o.withTerminal(reader, nil, readPlan)
+}
+
+func (o *Owner) withTerminal(reader JobStatusReader, authority TerminalAuthority, readPlan func(context.Context, Ticket) error) (*Owner, error) {
 	journal, ok := o.journal.(JobOutcomeJournal)
-	if !ok || reader == nil || authority == nil {
+	if !ok || reader == nil {
 		return nil, ErrInvalid
 	}
 	configured := *o
-	configured.terminal = &terminalVerifier{journal: journal, reader: reader, authority: authority}
+	configured.terminal = &terminalVerifier{journal: journal, reader: reader, authority: authority, readPlan: readPlan}
 	return &configured, nil
 }
 
@@ -134,6 +152,14 @@ func (o *Owner) verifyTerminal(ctx context.Context, gate Gate, entry Entry) (Ter
 	state, completedAt, err := NativeOutcome(observation)
 	if err != nil {
 		return TerminalOutcome{}, err
+	}
+	if o.terminal.readPlan != nil {
+		if err := o.terminal.readPlan(ctx, ticket); err != nil {
+			return TerminalOutcome{}, err
+		}
+	}
+	if o.terminal.authority == nil {
+		return TerminalOutcome{}, ErrUnavailable
 	}
 	outcome, err := o.terminal.authority.ConfirmOutcome(ctx, ticket, job, entry.FenceClaimed, observation)
 	if err != nil {

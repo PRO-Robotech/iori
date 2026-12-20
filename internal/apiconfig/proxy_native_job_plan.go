@@ -164,6 +164,7 @@ func (c vaultProjectionOwnerConfig) attachNativeJobPlans(ctx context.Context, fa
 		ControllerID: cfg.ControllerID, ControllerHomeAccountID: cfg.ControllerHomeAccountID,
 		ReaderURI: installationControllerProxyURI, PublisherURI: installationControllerProxyURI, DeliveryReaderURIs: []string{installationProxyInternalURI},
 		KubernetesVersion: cfg.KubernetesVersion, Timeout: budget, Plans: plans, MigrationApprovals: plans,
+		ReadRetainedIdentity: native.ReadInstalledProfileIdentity,
 		Resolve: func(ctx context.Context, selection jobplatform.InstalledJobPlanSelection) (jobplatform.InstalledJobPlanScope, error) {
 			var empty jobplatform.InstalledJobPlanScope
 			scope, component := selection.Scope, selection.ComponentID

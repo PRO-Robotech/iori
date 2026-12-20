@@ -47,6 +47,7 @@ type InstalledJobPlanOwnerConfig struct {
 	Plans                   ProtectedJobPlanStore
 	MigrationApprovals      JobMigrationApprovalStore
 	Resolve                 func(context.Context, InstalledJobPlanSelection) (InstalledJobPlanScope, error)
+	ReadRetainedIdentity    func(context.Context, string, string) (kubeobserve.ProfileIdentityQuery, error)
 }
 
 const installedJobPlanControllerURI = "spiffe://iori-kind.local/ns/prt-iori/sa/iori-controller-to-proxy"
@@ -72,13 +73,20 @@ func NewInstalledJobPlanOwner(cfg InstalledJobPlanOwnerConfig) (http.Handler, ht
 		cfg.PublisherURI == installedJobPlanAPIURI || slices.Contains(deliveryPeers, installedJobPlanAPIURI)) {
 		return nil, nil, jobledger.ErrInvalid
 	}
+	if cfg.ReadRetainedIdentity != nil && cfg.ReaderURI != installedJobPlanControllerURI {
+		return nil, nil, jobledger.ErrInvalid
+	}
 	owner := protectedPlanOwner{config: ProtectedPlanOwnerConfig{Timeout: cfg.Timeout}}
-	read := owner.handler(ProtectedPlanPath, []string{cfg.ReaderURI}, maxProtectedPlanRequest, map[string]planOperation{
+	readOperations := map[string]planOperation{
 		readProtectedPlan: cfg.operation(readProtectedPlan, (*protectedPlanOwner).read),
 		verifyProtected:   cfg.operation(verifyProtected, (*protectedPlanOwner).verify),
 		verifyTrusted:     cfg.operation(verifyTrusted, (*protectedPlanOwner).verifyTrusted),
 		verifyActivated:   cfg.operation(verifyActivated, (*protectedPlanOwner).verifyActivated),
-	})
+	}
+	if cfg.ReadRetainedIdentity != nil {
+		readOperations[readRetainedJobPlan] = cfg.readRetainedPlan
+	}
+	read := owner.handler(ProtectedPlanPath, []string{cfg.ReaderURI}, maxProtectedPlanRequest, readOperations)
 	delivery := owner.handler(ProtectedJobDeliveryPath, deliveryPeers, maxProtectedJobDeliveryRequest, map[string]planOperation{
 		readProtectedJobDelivery: cfg.operation(readProtectedJobDelivery, (*protectedPlanOwner).readDelivery),
 	})
@@ -143,9 +151,7 @@ func (cfg InstalledJobPlanOwnerConfig) resolveJobPlanScope(ctx context.Context, 
 	var empty InstalledJobPlanScope
 	scope := selection.Scope.ledgerScope()
 	address := scope.Address
-	if !selection.valid() || scope.InstallationID != "iori-mvp" || scope.OwnerID != "native-jobs" || scope.TargetID != "native-jobs" ||
-		selection.ControllerID != cfg.ControllerID || !ids.IsValid(address.AccountID, "acc") ||
-		!ids.IsValid(address.ProjectID, "prj") || address.AccountID == cfg.ControllerHomeAccountID {
+	if !cfg.authorizesPlanScope(selection) {
 		return empty, jobledger.ErrDenied
 	}
 	if ctx.Err() != nil {
@@ -163,6 +169,14 @@ func (cfg InstalledJobPlanOwnerConfig) resolveJobPlanScope(ctx context.Context, 
 		return empty, jobledger.ErrUnavailable
 	}
 	return bindings, nil
+}
+
+func (cfg InstalledJobPlanOwnerConfig) authorizesPlanScope(selection protectedJobDeliverySelection) bool {
+	scope := selection.Scope.ledgerScope()
+	address := scope.Address
+	return selection.valid() && scope.InstallationID == "iori-mvp" && scope.OwnerID == "native-jobs" && scope.TargetID == "native-jobs" &&
+		selection.ControllerID == cfg.ControllerID && ids.IsValid(address.AccountID, "acc") &&
+		ids.IsValid(address.ProjectID, "prj") && address.AccountID != cfg.ControllerHomeAccountID
 }
 
 type installedJobPlans struct {

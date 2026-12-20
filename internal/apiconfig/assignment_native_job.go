@@ -261,6 +261,10 @@ func (r installedNativeJobRuntime) open(ctx context.Context, owner ownercontrol.
 	if err != nil {
 		return empty, err
 	}
+	control, err = r.withTerminalReadback(control, identity, labels)
+	if err != nil {
+		return empty, err
+	}
 	local, err := jobeffectapi.NewLocalControl(jobeffectapi.Config{Scope: scope, ControllerID: r.controller, Signer: r.signer, Timeout: r.budget}, control)
 	if err != nil {
 		return empty, err
@@ -295,6 +299,31 @@ func (r installedNativeJobRuntime) open(ctx context.Context, owner ownercontrol.
 		Transport: local, Prepare: prepare, Release: func() { reader.released.Store(true) },
 		Binding: fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(material))),
 	}, nil
+}
+
+func (r installedNativeJobRuntime) withTerminalReadback(control *jobledger.Owner, identity kubeobserve.ProfileIdentityQuery,
+	labels map[string]string,
+) (*jobledger.Owner, error) {
+	native := r.config.identity
+	jobs, err := kubeobserve.NewJobReader(kubeobserve.JobConfig{
+		Config: kubeobserve.Config{Origin: native.Origin, RootCAs: native.RootCAs, Namespace: identity.AccountID,
+			MatchLabels: labels, Credentials: r.config.effectCredential, Timeout: min(r.budget, 3*time.Second)},
+		NamespaceUID: identity.NamespaceUID, CommandMarkerAnnotation: kubeobserve.JobCommandAnnotation,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return control.WithTerminalReadback(jobs, func(ctx context.Context, ticket jobledger.Ticket) error {
+		record, err := r.readPlans.ReadRetainedJobPlan(ctx, ticket)
+		if err != nil {
+			return err
+		}
+		profile, _, err := record.DecodeDeliveryProfile()
+		if err != nil || profile.ServiceAccountUID != string(identity.ServiceAccountUID) || ctx.Err() != nil {
+			return jobledger.ErrUnavailable
+		}
+		return nil
+	})
 }
 
 func (r installedNativeJobRuntime) backend(namespace string, uid kubeobserve.UID, labels map[string]string) (*jobledger.KubernetesBackend, error) {
