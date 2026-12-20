@@ -463,7 +463,7 @@ V77_PLATFORM_CHARTS = {
     "deploy/platform/helm/iori-kyverno-0.2.0.tgz": "7dfab85c29a88fb3520544d998e8a353e37049f8a4a0192e2a312966995881d8",
     "deploy/platform/helm/iori-kaname-0.2.0.tgz": "2a078ac0ef530c50ee676943aaa7a900d2a27ec50e32b1bd0beb650a9ac77148",
     "deploy/platform/helm/iori-oci-publish-0.2.0.tgz": "2d4f849817b787fd2f4347ad1d5d4e08851ff7288c96bee3c746be9d0e53b051",
-    UNIFIED_IORI_CHART: "fb21e1cba77cedb05b1691b3340e50688a859e3f7dcf24947cd39ce02230e902",
+    UNIFIED_IORI_CHART: "70af05720acfc1875a7be59ba6fbb8c32bed9cc1f6bc161392d15071557f807a",
 }
 PLATFORM_CHARTS_SHA256 = {
     60: V60_PLATFORM_CHARTS,
