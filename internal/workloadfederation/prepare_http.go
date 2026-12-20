@@ -139,6 +139,11 @@ func servePrepare(w http.ResponseWriter, r *http.Request, budget time.Duration,
 		http.Error(w, "Bad Request", http.StatusBadRequest)
 		return
 	}
+	if request.JobPrepareVersion == workloaddelivery.DurableJobPrepareVersion {
+		jobCtx, cancelJob := context.WithDeadline(ctx, started.Add(workloaddelivery.MaxPrepareDuration))
+		defer cancelJob()
+		ctx = jobCtx
+	}
 	diagnostic := new(prepareDiagnostic)
 	values, acknowledgement, err := prepare(context.WithValue(ctx, prepareFailureKey{}, diagnostic), request)
 	defer clear(values)

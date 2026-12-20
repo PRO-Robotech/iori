@@ -11,19 +11,22 @@ import (
 
 	"github.com/PRO-Robotech/corelib/ids"
 
+	"github.com/PRO-Robotech/iori/internal/jobissuance"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
 )
 
 // DynamicPrepareConfig installs the delivery listener for one Kubernetes cluster.
-// Resolve looks up the exact current Deployment and enrollment for a reviewed
-// Pod. Its observer must supply live Kubernetes, plan, CREATE and ACL evidence.
+// The installed resolvers look up a reviewed Pod's current workload and
+// enrollment. Their observers supply live Kubernetes, plan, CREATE and ACL evidence.
 type DynamicPrepareConfig struct {
 	InstallationID, ClusterID                     string
 	ProfileTokenAudience, FederationTokenAudience string
 	Reviewer                                      *TokenReviewer
 	Routes                                        []ProtectedReadRoute
 	Resolve                                       func(context.Context, PodBinding, ApprovalQuery) (ResolvedDeploymentDelivery, error)
+	JobTargetID                                   string
+	ResolveJob                                    func(context.Context, PodBinding, ApprovalQuery) (ResolvedJobDelivery, error)
 }
 
 // ResolvedDeploymentDelivery pins the Deployment UID and enrolled Kaname
@@ -31,6 +34,15 @@ type DynamicPrepareConfig struct {
 type ResolvedDeploymentDelivery struct {
 	Observer *ApprovalObserver
 	Token    *TokenClient
+	Close    func()
+}
+
+// ResolvedJobDelivery binds the same reviewed Pod to the protected Job observer
+// and its WAL-confirmed issuance recorder. Close releases request-local clients.
+type ResolvedJobDelivery struct {
+	Observer *JobApprovalObserver
+	Token    *TokenClient
+	Issuance jobissuance.Recorder
 	Close    func()
 }
 
@@ -43,6 +55,9 @@ func NewDynamicPrepareHandler(cfg DynamicPrepareConfig) (http.Handler, error) {
 		len(cfg.Routes) == 0 || cfg.Resolve == nil {
 		return nil, ErrApprovalUnavailable
 	}
+	if (cfg.JobTargetID != "") != (cfg.ResolveJob != nil) || (cfg.ResolveJob != nil && !jwsv1.ValidID(cfg.JobTargetID)) {
+		return nil, ErrApprovalUnavailable
+	}
 	cfg.Routes = slices.Clone(cfg.Routes)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		servePrepare(w, r, workloaddelivery.MaxDeploymentPrepareDuration, cfg.prepare)
@@ -51,7 +66,8 @@ func NewDynamicPrepareHandler(cfg DynamicPrepareConfig) (http.Handler, error) {
 
 func (cfg DynamicPrepareConfig) prepare(ctx context.Context, request workloaddelivery.PrepareRequest,
 ) ([]workloaddelivery.Value, *workloaddelivery.JobPrepareAcknowledgement, error) {
-	if request.JobPrepareVersion != 0 {
+	job := request.JobPrepareVersion == workloaddelivery.DurableJobPrepareVersion
+	if request.JobPrepareVersion != 0 && (!job || cfg.ResolveJob == nil) {
 		recordPrepareFailure(ctx, prepareStageJobIssuance)
 		return nil, nil, ErrApprovalDenied
 	}
@@ -71,6 +87,9 @@ func (cfg DynamicPrepareConfig) prepare(ctx context.Context, request workloaddel
 	if ctx.Err() != nil {
 		recordPrepareFailure(ctx, prepareStageTokenReview)
 		return nil, nil, ErrApprovalDenied
+	}
+	if job {
+		return cfg.prepareJob(ctx, pod, reviews, request)
 	}
 	started := time.Now()
 	selected, err := cfg.Resolve(ctx, pod, request.Pod)
@@ -110,6 +129,49 @@ func (cfg DynamicPrepareConfig) prepare(ctx context.Context, request workloaddel
 		return nil, nil, err
 	}
 	owner.nativeDeployment = true
+	return owner.prepare(ctx, request, &reviews)
+}
+
+func (cfg DynamicPrepareConfig) prepareJob(ctx context.Context, pod PodBinding, reviews podAssertionReviews,
+	request workloaddelivery.PrepareRequest,
+) ([]workloaddelivery.Value, *workloaddelivery.JobPrepareAcknowledgement, error) {
+	started := time.Now()
+	resolved, err := cfg.ResolveJob(ctx, pod, request.Pod)
+	if diagnostic, ok := ctx.Value(prepareFailureKey{}).(*prepareDiagnostic); ok {
+		diagnostic.resolve = time.Since(started)
+	}
+	if resolved.Close != nil {
+		defer resolved.Close()
+	}
+	if err != nil {
+		recordPrepareFailure(ctx, prepareStageResolve)
+		return nil, nil, err
+	}
+	observer, token := resolved.Observer, resolved.Token
+	if observer == nil || observer.pods == nil || observer.cfg.LiveTargets == nil ||
+		observer.cfg.Scope.InstallationID != cfg.InstallationID || observer.cfg.Scope.TargetID != cfg.JobTargetID ||
+		observer.cfg.ClusterID != cfg.ClusterID || observer.cfg.FederationTokenAudience != cfg.FederationTokenAudience ||
+		observer.cfg.Scope.Address.AccountID != pod.Namespace || observer.cfg.Scope.Address.ApplicationID != pod.ServiceAccount ||
+		observer.cfg.ServiceAccountUID != pod.ServiceAccountUID {
+		recordPrepareFailure(ctx, prepareStageResolve)
+		return nil, nil, ErrApprovalDenied
+	}
+	if token.Issuer() != cfg.FederationTokenAudience || observer.cfg.VaultAudience != token.Audience() ||
+		!workloaddelivery.ValidFederatedAudiences(cfg.ProfileTokenAudience, cfg.FederationTokenAudience, token.Audience()) {
+		recordPrepareFailure(ctx, prepareStageResolve)
+		return nil, nil, ErrApprovalUnavailable
+	}
+	broker, err := NewBroker(cfg.InstallationID, cfg.ClusterID, cfg.Reviewer, token, observer.ObserveDelivery)
+	if err != nil {
+		recordPrepareFailure(ctx, prepareStageResolve)
+		return nil, nil, err
+	}
+	routes := slices.DeleteFunc(slices.Clone(cfg.Routes), func(route ProtectedReadRoute) bool { return route.Database })
+	owner, err := NewDeliveryOwner(broker, observer, routes, resolved.Issuance)
+	if err != nil {
+		recordPrepareFailure(ctx, prepareStageJobIssuance)
+		return nil, nil, err
+	}
 	return owner.prepare(ctx, request, &reviews)
 }
 

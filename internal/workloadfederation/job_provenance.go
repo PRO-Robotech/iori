@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"strconv"
+	"time"
 
 	"github.com/PRO-Robotech/iori/internal/deploymentrender"
 	"github.com/PRO-Robotech/iori/internal/effectreadback"
@@ -46,6 +47,7 @@ type JobApprovalObserverConfig struct {
 	Projection                                    WorkloadProjectionReader
 	Material                                      effectreadback.WorkloadProfileVerifier
 	Audit                                         PodCreateAuditReader
+	LiveTargets                                   ActiveTargetReader
 }
 
 type JobApprovalObserver struct {
@@ -67,6 +69,7 @@ func NewJobApprovalObserver(cfg JobApprovalObserverConfig) (*JobApprovalObserver
 		!validReviewIssuer(cfg.FederationTokenAudience) || !workloaddelivery.ValidSubjectTokenAudience(cfg.VaultAudience) ||
 		cfg.FederationTokenAudience == cfg.VaultAudience || cfg.Vault.AuthMode != vaultkv.AuthProtectedOAuth || cfg.Vault.Validate() != nil ||
 		kube.Namespace != address.AccountID || !jwsv1.ValidJTI(string(kube.NamespaceUID)) || kube.Deployment != nil ||
+		(cfg.LiveTargets != nil && !installedApprovalReaders(cfg.LiveTargets)) ||
 		!installedApprovalReaders(cfg.Plans, cfg.ActiveJobs, cfg.Projection, cfg.Material, cfg.Audit) {
 		return nil, ErrApprovalUnavailable
 	}
@@ -124,6 +127,16 @@ func (o *JobApprovalObserver) ObserveDelivery(ctx context.Context, query Approva
 		return nil, nil
 	}
 	plan, run := approved.Profile, approved.Run
+	var enrollmentExpiresAt time.Time
+	if cfg.LiveTargets != nil {
+		enrollmentExpiresAt, err = o.liveJobEnrollment(ctx, run)
+		if err != nil || enrollmentExpiresAt.IsZero() {
+			return nil, err
+		}
+		var cancelEnrollment context.CancelFunc
+		ctx, cancelEnrollment = context.WithDeadline(ctx, enrollmentExpiresAt)
+		defer cancelEnrollment()
+	}
 	material, err := cfg.Material(ctx, plan)
 	if err != nil || ctx.Err() != nil {
 		return nil, ErrApprovalUnavailable
@@ -176,11 +189,17 @@ func (o *JobApprovalObserver) ObserveDelivery(ctx context.Context, query Approva
 	if err != nil || current != projection {
 		return nil, err
 	}
+	if cfg.LiveTargets != nil {
+		expires, err := o.liveJobEnrollment(ctx, run)
+		if err != nil || expires != enrollmentExpiresAt {
+			return nil, err
+		}
+	}
 	return &DeliveryApproval{Approval: Approval{Query: query, Scope: scope, AuditID: birth.AuditID,
 		PodOwnerUID: job.UID, RootControllerUID: job.UID, FenceTargetID: cfg.Scope.TargetID, Job: job,
 		ProtectedTargetsDigest: run.Gate.Pair.TargetsDigest, FenceInventoryDigest: digest, ACLDigest: plan.ACLDigest,
 		Projection: projection, ProfileTokenAudience: plan.DirectDelivery.SubjectTokenAudience, VaultAudience: cfg.VaultAudience,
-		ServiceAccountID: cfg.ServiceAccountID, ClientID: cfg.ClientID}, Bindings: bindings}, nil
+		ServiceAccountID: cfg.ServiceAccountID, ClientID: cfg.ClientID}, Bindings: bindings, enrollmentExpiresAt: enrollmentExpiresAt}, nil
 }
 
 func (o *JobApprovalObserver) matchesPlan(run jobledger.ActiveRunQuery, plan *effectreadback.WorkloadPlan, query ApprovalQuery) bool {

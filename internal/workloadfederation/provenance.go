@@ -229,12 +229,16 @@ func (o *ApprovalObserver) observeDelivery(ctx context.Context, query ApprovalQu
 }
 
 func (o *ApprovalObserver) enrollmentExpiry(target *ioriv1.ControllerTarget, audience string) time.Time {
+	return liveEnrollmentExpiry(target, o.cfg.ClusterID, audience, o.cfg.ServiceAccountID, o.cfg.ClientID)
+}
+
+func liveEnrollmentExpiry(target *ioriv1.ControllerTarget, cluster, audience, serviceAccount, client string) time.Time {
 	identity := target.GetLiveWorkloadIdentity()
 	expires := identity.GetExpiresAt()
 	if identity == nil || len(identity.ProtoReflect().GetUnknown()) != 0 || expires == nil || expires.CheckValid() != nil ||
-		identity.GetClusterId() != o.cfg.ClusterID || identity.GetAudience() != audience ||
-		!ids.IsValid(identity.GetServiceAccountId(), "sva") || identity.GetServiceAccountId() != o.cfg.ServiceAccountID ||
-		!ids.IsValid(identity.GetClientId(), "soc") || identity.GetClientId() != o.cfg.ClientID {
+		identity.GetClusterId() != cluster || identity.GetAudience() != audience ||
+		!ids.IsValid(identity.GetServiceAccountId(), "sva") || identity.GetServiceAccountId() != serviceAccount ||
+		!ids.IsValid(identity.GetClientId(), "soc") || identity.GetClientId() != client {
 		return time.Time{}
 	}
 	return expires.AsTime()
