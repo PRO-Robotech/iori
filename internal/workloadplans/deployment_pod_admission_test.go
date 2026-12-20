@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"strings"
 	"testing"
@@ -14,6 +15,9 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/PRO-Robotech/iori/internal/effectreadback"
+	"github.com/PRO-Robotech/iori/internal/store"
 )
 
 func TestDeploymentPodAdmissionPostgres(t *testing.T) {
@@ -174,6 +178,10 @@ func TestDeploymentPodAdmissionPostgres(t *testing.T) {
 		}
 	})
 
+	t.Run("scoped_candidate_pages", func(t *testing.T) {
+		testDeploymentCandidatePages(t, writer, reader, authority)
+	})
+
 	t.Run("postgres_reader_and_writer_privileges", func(t *testing.T) {
 		for _, table := range []string{"approved_plans", "deployment_pod_admissions"} {
 			relation := "iori_workload_plan." + table
@@ -206,4 +214,156 @@ func TestDeploymentPodAdmissionPostgres(t *testing.T) {
 		}
 		execFixtureSQL(t, admin, "REVOKE UPDATE (data) ON "+receipt+" FROM iori_workload_plan_runtime")
 	})
+}
+
+func testDeploymentCandidatePages(t *testing.T, writer *PostgresStore, reader *PostgresDeploymentPodAdmissionReader, authority *planFixtureAuthority) {
+	t.Helper()
+	const cluster = "cluster-a"
+	base := planFixture("database-peer", "candidate-profile")
+	selection := base.Selection
+	address := selection.Scope.Address
+	earlierAccount, earlierProject, earlierApplication := address, address, address
+	earlierAccount.AccountID = "Account"
+	earlierProject.ProjectID = "Project"
+	earlierApplication.ApplicationID = "iap-00000000000000010"
+	addresses := []store.Address{earlierAccount, earlierProject, earlierApplication}
+	for i := range 33 {
+		next := address
+		next.EnvironmentID = fmt.Sprintf("ien-%017d", i+1)
+		addresses = append(addresses, next)
+	}
+
+	admit := func(plan effectreadback.ApprovedWorkloadPlan, clusterID, podUID string) DeploymentPodAdmission {
+		t.Helper()
+		if _, err := writer.PutApprovedWorkloadPlan(t.Context(), plan); err != nil {
+			t.Fatalf("approve plan for %s: %v", podUID, err)
+		}
+		record := DeploymentPodAdmission{Selection: plan.Selection, ClusterID: clusterID, PodUID: podUID, Data: []byte("witness-" + podUID)}
+		if err := writer.RecordDeploymentPodAdmission(t.Context(), record); err != nil {
+			t.Fatalf("admit %s: %v", podUID, err)
+		}
+		return record
+	}
+	want := make([]DeploymentPodAdmission, len(addresses))
+	for i := len(addresses) - 1; i >= 0; i-- {
+		plan := base
+		plan.Selection.Scope.Address = addresses[i]
+		want[i] = admit(plan, cluster, fmt.Sprintf("pod-%02d", i))
+	}
+
+	// Add competing witnesses at the page boundary. The latest assignment has
+	// lower revision numbers than its predecessor. Among that assignment's
+	// latest revision, the smaller Pod UID wins independently of insert order.
+	tieAddress := addresses[31]
+	olderAssignment, olderRevision, latest := base, base, base
+	olderAssignment.Selection.Scope.Address = tieAddress
+	olderAssignment.Selection.Scope.SpecRevision = 99
+	admit(olderAssignment, cluster, "pod-older-assignment")
+	olderRevision.Selection.Scope.Address = tieAddress
+	olderRevision.Selection.Scope.AssignmentGeneration = 1<<53 + 1
+	olderRevision.Selection.Scope.SpecRevision = 1
+	admit(olderRevision, cluster, "pod-older-revision")
+	latest.Selection.Scope = olderRevision.Selection.Scope
+	latest.Selection.Scope.SpecRevision++
+	want[31] = admit(latest, cluster, "pod-tie-a")
+	admit(latest, cluster, "pod-tie-z")
+	approvedOnly := latest
+	approvedOnly.Selection.Scope.SpecRevision++
+	if _, err := writer.PutApprovedWorkloadPlan(t.Context(), approvedOnly); err != nil {
+		t.Fatal(err)
+	}
+
+	// Each foreign scope has a later generation at the same address. The
+	// foreign installation and cluster may even use the same Pod UID.
+	foreign := latest
+	foreign.Selection.Scope.AssignmentGeneration++
+	foreignInstallation, foreignCluster, foreignTarget, foreignComponent, foreignProfile := foreign, foreign, foreign, foreign, foreign
+	foreignInstallation.Selection.InstallationID = "another-installation"
+	foreignCluster.Data = bytes.Replace(foreignCluster.Data, []byte(`"cluster-a"`), []byte(`"cluster-b"`), 1)
+	foreignTarget.Selection.Target.TargetID = "another-target"
+	foreignComponent.Selection.ComponentID = "another-component"
+	foreignProfile.Selection.ProfileID = "another-profile"
+	foreignProfile.Selection.Scope.AssignmentGeneration++
+	foreignProfile.Data = planFixture(selection.ComponentID, foreignProfile.Selection.ProfileID).Data
+	isolated := []DeploymentPodAdmission{
+		admit(foreignInstallation, cluster, "pod-tie-a"),
+		admit(foreignCluster, "cluster-b", "pod-tie-a"),
+		admit(foreignTarget, cluster, "pod-other-target"),
+		admit(foreignComponent, cluster, "pod-other-component"),
+		admit(foreignProfile, cluster, "pod-other-profile"),
+	}
+
+	equal := func(a, b DeploymentPodAdmission) bool {
+		return a.Selection == b.Selection && a.ClusterID == b.ClusterID && a.PodUID == b.PodUID && bytes.Equal(a.Data, b.Data)
+	}
+	list := func(query effectreadback.WorkloadProfileQuery, clusterID string, after store.Address) ([]DeploymentPodAdmission, error) {
+		return reader.ListAdmittedDeploymentCandidates(t.Context(), query.InstallationID, clusterID, query.Target.TargetID, query.ComponentID, query.ProfileID, after)
+	}
+	find := func(query effectreadback.WorkloadProfileQuery, clusterID string, address store.Address) (*DeploymentPodAdmission, error) {
+		return reader.FindAdmittedDeploymentCandidate(t.Context(), query.InstallationID, clusterID, query.Target.TargetID, query.ComponentID, query.ProfileID, address)
+	}
+	checkPage := func(query effectreadback.WorkloadProfileQuery, clusterID string, after store.Address, expected []DeploymentPodAdmission) {
+		t.Helper()
+		before := authority.confirms.Load()
+		got, err := list(query, clusterID, after)
+		if err != nil || authority.confirms.Load() != before+1 {
+			t.Fatalf("page after %+v was not WAL confirmed: %v", after, err)
+		}
+		if len(got) != len(expected) {
+			t.Fatalf("page after %+v has %d candidates, want %d", after, len(got), len(expected))
+		}
+		for i, candidate := range got {
+			if !equal(candidate, expected[i]) {
+				t.Fatalf("candidate %d: got %s at %+v, want %s at %+v", i, candidate.PodUID, candidate.Selection.Scope.Address, expected[i].PodUID, expected[i].Selection.Scope.Address)
+			}
+		}
+	}
+	checkFind := func(query effectreadback.WorkloadProfileQuery, clusterID string, address store.Address, expected *DeploymentPodAdmission) {
+		t.Helper()
+		before := authority.confirms.Load()
+		got, err := find(query, clusterID, address)
+		if err != nil || authority.confirms.Load() != before+1 ||
+			(expected == nil && got != nil) || (expected != nil && (got == nil || !equal(*got, *expected))) {
+			t.Fatalf("wrong candidate or missing WAL confirmation at %+v: got %+v, want %+v, error %v", address, got, expected, err)
+		}
+	}
+
+	lastAddress := addresses[len(addresses)-1]
+	checkPage(selection, cluster, store.Address{}, want[:32])
+	checkPage(selection, cluster, tieAddress, want[32:])
+	checkPage(selection, cluster, lastAddress, nil)
+	checkFind(selection, cluster, tieAddress, &want[31])
+	missing := address
+	missing.EnvironmentID = "ien-00000000000000099"
+	checkFind(selection, cluster, missing, nil)
+	for _, candidate := range isolated {
+		checkPage(candidate.Selection, candidate.ClusterID, store.Address{}, []DeploymentPodAdmission{candidate})
+		checkFind(candidate.Selection, candidate.ClusterID, tieAddress, &candidate)
+	}
+
+	badAddress := store.Address{AccountID: address.AccountID}
+	if got, err := list(selection, cluster, badAddress); got != nil || !errors.Is(err, errPlanStore) {
+		t.Fatalf("partial cursor returned a page: %v", err)
+	}
+	if got, err := find(selection, cluster, store.Address{}); got != nil || !errors.Is(err, errPlanStore) {
+		t.Fatalf("empty point lookup returned a candidate: %v", err)
+	}
+	badSelection := selection
+	badSelection.ProfileID = ""
+	if got, err := list(badSelection, cluster, store.Address{}); got != nil || !errors.Is(err, errPlanStore) {
+		t.Fatalf("unscoped profile returned a page: %v", err)
+	}
+
+	authority.rejectConfirmation.Store(true)
+	t.Cleanup(func() { authority.rejectConfirmation.Store(false) })
+	for _, cursor := range []store.Address{{}, lastAddress} {
+		if got, err := list(selection, cluster, cursor); got != nil || !errors.Is(err, errPlanStore) {
+			t.Fatalf("unconfirmed page or absence returned success: %v", err)
+		}
+	}
+	for _, address := range []store.Address{tieAddress, missing} {
+		if got, err := find(selection, cluster, address); got != nil || !errors.Is(err, errPlanStore) {
+			t.Fatalf("unconfirmed candidate or absence returned success: %v", err)
+		}
+	}
 }
