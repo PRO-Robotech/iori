@@ -393,7 +393,11 @@ func verifyIoriDatabaseProjection(t *testing.T, public map[string]string, full m
 		!maps.Equal(database[projectionPublicMap], full[projectionPublicMap]) {
 		t.Fatal("expected all eight Iori public keys and the same projection pins")
 	}
-	client, err := x509.ParseCertificate(decodeKindPKIPEM(public[databaseAuditClientName+".crt"], "CERTIFICATE"))
+	block, _ := pem.Decode([]byte(public[databaseAuditClientName+".crt"]))
+	if block == nil || block.Type != "CERTIFICATE" {
+		t.Fatal("missing audit reader leaf in the fixture chain")
+	}
+	client, err := x509.ParseCertificate(block.Bytes)
 	if err != nil || !maps.Equal(database[databaseAuditClientMap], map[string]string{databaseAuditClientSPKI: digest(client.RawSubjectPublicKeyInfo)}) ||
 		len(full[databaseAuditClientMap]) != 0 {
 		t.Fatal("the exact database verifier must publish the separate OpenBao audit client pin")
