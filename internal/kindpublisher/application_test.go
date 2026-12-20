@@ -157,14 +157,17 @@ func TestApplicationTokenRequiresExactPodBoundPublisherScope(t *testing.T) {
 		name, namespace, serviceAccount, subjectAccount, podUID string
 		audience                                                []string
 		want                                                    bool
+		wantCarrier                                             bool
 	}{
-		{"application projection", applicationNamespace, sa, sa, uid, []string{applicationAudience}, true},
-		{"runtime audience", applicationNamespace, sa, sa, uid, []string{"https://" + destinationHost + "/runtime"}, false},
-		{"dual audience", applicationNamespace, sa, sa, uid, []string{applicationAudience, "other"}, false},
-		{"platform publisher", namespace, publicationName, publicationName, uid, []string{"https://" + destinationHost + "/platform-publisher"}, false},
-		{"other application service account", applicationNamespace, sa + "9", sa, uid, []string{applicationAudience}, false},
-		{"other subject", applicationNamespace, sa, sa + "9", uid, []string{applicationAudience}, false},
-		{"unbound token", applicationNamespace, sa, sa, "", []string{applicationAudience}, false},
+		{"application projection", applicationNamespace, sa, sa, uid, []string{applicationAudience}, true, false},
+		{"runtime audience", applicationNamespace, sa, sa, uid, []string{"https://" + destinationHost + "/runtime"}, false, false},
+		{"dual audience", applicationNamespace, sa, sa, uid, []string{applicationAudience, "other"}, false, false},
+		{"retired publisher", namespace, publicationName, publicationName, uid, []string{carrierAudience}, false, false},
+		{"carrier controller", applicationNamespace, "application-publisher", "application-publisher", uid, []string{carrierAudience}, false, true},
+		{"app worker with carrier audience", applicationNamespace, sa, sa, uid, []string{carrierAudience}, false, false},
+		{"other application service account", applicationNamespace, sa + "9", sa, uid, []string{applicationAudience}, false, false},
+		{"other subject", applicationNamespace, sa, sa + "9", uid, []string{applicationAudience}, false, false},
+		{"unbound token", applicationNamespace, sa, sa, "", []string{applicationAudience}, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			claims, err := json.Marshal(map[string]any{
@@ -183,6 +186,9 @@ func TestApplicationTokenRequiresExactPodBoundPublisherScope(t *testing.T) {
 				t.Fatalf("want accepted=%t, got %v", tc.want, err)
 			} else if err != nil && strings.Contains(err.Error(), token) {
 				t.Fatal("validation error exposed the publisher token")
+			}
+			if err := validatePublisherToken([]byte(token), applicationNamespace, "application-publisher", carrierAudience); (err == nil) != tc.wantCarrier {
+				t.Fatalf("want accepted for launcher=%t, got %v", tc.wantCarrier, err)
 			}
 		})
 	}

@@ -51,7 +51,7 @@ type kindPKIRole struct {
 }
 
 var kindLaunchPublisherRole = kindPKIRole{
-	name: "launch-publisher", namespace: "prt-zot", authority: "image-signing",
+	name: "launch-publisher", namespace: kindPublisherNamespace, authority: "image-signing",
 	commonName: "iori-launch-publisher-signer", codeSigning: true,
 }
 

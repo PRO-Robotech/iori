@@ -24,6 +24,8 @@ REPO = Path(__file__).resolve().parents[3]
 CHECKS = acceptance.CHECKS
 VENDOR = {"openbao": {"openbao-server-test"}, "zot": {"zot-test-connection", "zot-test-connection-fails"}}
 AUDIENCE = "https://zot.prt-zot.svc.cluster.local:5000/acceptance"
+TOOLING = ("fixture.test/iori/iori-launch-init-publisher-tools"
+           "@sha256:9175dca89d06299c41885ba7d1c20d6e7038acb91258e98ad6153a341cb38545")
 
 sys.path.insert(0, str(REPO / "deploy/iori/tests"))
 sys.path.insert(0, str(REPO / "scripts"))
@@ -96,13 +98,24 @@ class ServiceHooksTest(unittest.TestCase):
 
         cls.rendered = {}
         cls.digest = "sha256:" + "b" * 64
+        docs["/api/v1/namespaces/prt-kaname/configmaps/iori-kind-identity-config"] = {
+            "apiVersion": "v1", "kind": "ConfigMap", "immutable": True,
+            "metadata": {"namespace": "prt-kaname", "name": "iori-kind-identity-config",
+                         "labels": {"app.kubernetes.io/managed-by": "Helm"},
+                         "annotations": {"meta.helm.sh/release-name": "kaname", "meta.helm.sh/release-namespace": "prt-kaname"}},
+            "data": {"config.json": json.dumps({"version": 1, "apiServiceIp": "10.96.0.1",
+                                                "apiEndpointIp": "172.18.0.2", "apiEndpointPort": 6443})},
+        }
         overrides = {
             "openbao": ["--set-string", f"openbao.ioriAdapterImage={fixture.IMAGE}",
                         "--set-string", f"runtime.image={fixture.IMAGE}", "--set-string", f"runtime.controllerImage={fixture.IMAGE}"],
-            "zot": ["--set-string", f"carrierDigest={cls.digest}", "--set-string", f"toolingImage={fixture.IMAGE}"],
+            "zot": ["--set-string", f"carrierDigest={cls.digest}"],
+            "application-publisher": ["--set-string", f"toolingImage={TOOLING}",
+                                      "--set-string", "source.registry=172.18.0.1:30555",
+                                      "--set-string", f"source.caPEM={pki['root.crt']}"],
         }
         for item in charts.installations(REPO):
-            if item.release not in CHECKS:
+            if item.release not in overrides:
                 continue
             data = charts.package(REPO, item)
             with tarfile.open(fileobj=BytesIO(data)) as archive:
@@ -116,14 +129,23 @@ class ServiceHooksTest(unittest.TestCase):
                        "--set-string", f"adapterImage={fixture.IMAGE}", *overrides[item.release]]
             if item.release == "zot":
                 cls.zot_command = command
+            elif item.release == "application-publisher":
+                cls.application_publisher_command = command
             result = subprocess.run(command,
                                     env={**os.environ, "KUBECONFIG": "/dev/null", "KACHO_REMOTE_KUBECONFIG": "/dev/null"},
                                     text=True, capture_output=True, timeout=30, check=False)
             if result.returncode:
                 raise RuntimeError(result.stderr)
             cls.rendered[item.release] = [resource for resource in yaml.safe_load_all(result.stdout) if resource]
+            if item.release == "zot":
+                for resource in cls.rendered["zot"]:
+                    kind, name = resource["kind"], resource["metadata"]["name"]
+                    if (kind, name) in {("Service", "zot"), ("ConfigMap", "iori-launch-publisher-config")}:
+                        resource["metadata"].setdefault("namespace", "prt-zot")
+                        resource["metadata"].update(uid=fixture.UID, resourceVersion="1")
+                        docs[f"/api/v1/namespaces/prt-zot/{kind.lower()}s/{name}"] = resource
 
-    def test_only_the_launch_publisher_can_read_the_packaged_oci_layout(self):
+    def test_only_the_application_publisher_controller_can_publish_the_packaged_oci_layout(self):
         site = REPO / charts.VENDOR.parent
         node, = yaml.safe_load((site / "kind-openbao.yaml").read_text())["nodes"]
         path = "/opt/iori/oci/iori-launch-init"
@@ -134,33 +156,93 @@ class ServiceHooksTest(unittest.TestCase):
         name = "iori-launch-publisher"
         config = docs["ConfigMap", name + "-config"]
         self.assertTrue(config["immutable"])
-        self.assertEqual(set(config["data"]), {"install.json", "publish.json"})
-        self.assertEqual(json.loads(config["data"]["publish.json"]), {
-            "version": 1, "action": "publish", "carrierDigest": self.digest, "apiServiceIp": "10.96.0.1"})
-        job = docs["Job", name]["spec"]["template"]["spec"]
-        self.assertNotIn("hostAliases", job)
-        self.assertEqual(job["serviceAccountName"], name)
-        self.assertIs(job["automountServiceAccountToken"], False)
-        self.assertEqual([v for v in job["volumes"] if "hostPath" in v],
+        self.assertEqual(config["data"], {"carrier-digest": self.digest})
+        receipt = docs["ConfigMap", name]
+        self.assertNotIn("data", receipt)
+        self.assertNotIn("immutable", receipt)
+        for kind in ("Job", "ServiceAccount", "Role", "RoleBinding", "NetworkPolicy"):
+            self.assertNotIn((kind, name), docs)
+        self.assertFalse(any(path in json.dumps(item) for item in docs.values()))
+        role = "application-publisher-carrier-receipt"
+        self.assertEqual(docs["Role", role]["rules"],
+                         [{"apiGroups": [""], "resources": ["configmaps"], "resourceNames": [name], "verbs": ["get", "patch"]}])
+        self.assertEqual(docs["RoleBinding", role]["subjects"],
+                         [{"kind": "ServiceAccount", "name": "application-publisher", "namespace": "prt-oci-publish"}])
+        registry, = [json.loads(doc["data"]["config.json"]) for doc in docs.values()
+                     if doc["kind"] == "ConfigMap" and "config.json" in doc.get("data", {})]
+        auth = registry["http"]["auth"]["bearer"]["oidc"]
+        issuer, = [item for item in auth if item["audiences"] == [
+            "https://zot.prt-zot.svc.cluster.local:5000/platform-publisher"]]
+        expressions = [item["expression"] for item in issuer["claimMapping"]["validations"]]
+        self.assertIn("claims.sub == 'system:serviceaccount:prt-oci-publish:application-publisher'", expressions)
+        self.assertTrue(all(":prt-zot:iori-launch-publisher" not in expr for expr in expressions))
+        repositories = registry["http"]["accessControl"]["repositories"]
+        self.assertEqual([name for name, acl in repositories.items() if any(
+            "iori-platform-publisher" in policy.get("groups", []) for policy in acl.get("policies", []))],
+            ["iori/system/iori-launch-init"])
+
+        docs = {(r["kind"], r["metadata"]["name"]): r for r in self.rendered["application-publisher"]}
+        name = "application-publisher"
+        config = json.loads(docs["ConfigMap", name + "-config"]["data"]["server.json"])
+        self.assertEqual(config["carrierDigest"], self.digest)
+        deployment = docs["Deployment", name]["spec"]
+        self.assertEqual((deployment["replicas"], deployment["strategy"]), (1, {"type": "Recreate"}))
+        pod = deployment["template"]["spec"]
+        self.assertNotIn("hostAliases", pod)
+        self.assertEqual(pod["serviceAccountName"], name)
+        self.assertIs(pod["automountServiceAccountToken"], False)
+        self.assertEqual([v for v in pod["volumes"] if "hostPath" in v],
                          [{"name": "carrier", "hostPath": {"path": path, "type": "Directory"}}])
-        readers = [(c["name"], m) for c in job["initContainers"] + job["containers"]
-                   for m in c["volumeMounts"] if m["name"] == "carrier"]
-        self.assertEqual(readers, [("publisher", {"name": "carrier", "mountPath": "/inputs/carrier",
-                                                 "readOnly": True, "recursiveReadOnly": "Enabled"})])
-        self.assertEqual([key for key, r in docs.items() if path in json.dumps(r)], [("Job", name)])
+        init, = pod["initContainers"]
+        main, = pod["containers"]
+        self.assertEqual((init["image"], init["args"], init["volumeMounts"]), (
+            fixture.IMAGE, ["install-application-publisher"], [{"name": "binary", "mountPath": "/work"}]))
+        self.assertEqual((main["image"], main["command"], main["args"]), (
+            TOOLING, ["/inputs/adapter/iori-adapter"], ["application-publisher"]))
+        self.assertEqual(main["readinessProbe"]["httpGet"], {"path": "/readyz", "port": "readiness"})
+        self.assertEqual(docs["Service", name]["spec"]["ports"],
+                         [{"name": "https", "protocol": "TCP", "port": 443, "targetPort": 9443}])
+        self.assertTrue(all(c["securityContext"] == {
+            "allowPrivilegeEscalation": False, "readOnlyRootFilesystem": True, "capabilities": {"drop": ["ALL"]},
+        } for c in (init, main)))
+        mounts = {m["name"]: m for m in main["volumeMounts"]}
+        self.assertEqual(mounts["carrier"], {"name": "carrier", "mountPath": "/inputs/carrier",
+                                            "readOnly": True, "recursiveReadOnly": "Enabled"})
+        self.assertEqual(mounts["binary"], {"name": "binary", "mountPath": "/inputs/adapter", "readOnly": True})
+        volumes = {v["name"]: v for v in pod["volumes"]}
+        self.assertEqual(volumes["carrier-signer"]["secret"]["secretName"], "tls-launch-publisher")
+        self.assertNotIn("tls-application-publisher", [v["secret"]["secretName"] for v in volumes.values() if "secret" in v])
+        self.assertEqual(volumes["application-signing-public"]["configMap"], {
+            "name": "application-publisher-public", "items": [{"key": "publisher-public.pem", "path": "publisher-public.pem"}],
+        })
+        self.assertEqual(volumes["zot-identity"]["projected"]["sources"], [{"serviceAccountToken": {
+            "path": "token", "audience": "https://zot.prt-zot.svc.cluster.local:5000/platform-publisher", "expirationSeconds": 600,
+        }}])
+        self.assertEqual([key for key, r in docs.items() if path in json.dumps(r)], [("Deployment", name)])
         rules = docs["NetworkPolicy", name]["spec"]
-        self.assertEqual(rules["ingress"], [])
-        self.assertEqual(len(rules["egress"]), 4)
+        self.assertEqual(rules["ingress"][0]["ports"], [{"protocol": "TCP", "port": 9443}])
         self.assertCountEqual(rules["egress"], [
-            {"to": [{"ipBlock": {"cidr": "10.96.0.1/32"}}], "ports": [{"protocol": "TCP", "port": 443}]},
             {"to": [{"ipBlock": {"cidr": "172.18.0.2/32"}}], "ports": [{"protocol": "TCP", "port": 6443}]},
-            {"to": [{"podSelector": {"matchLabels": {"app.kubernetes.io/name": "zot",
-                                                    "app.kubernetes.io/instance": "zot"}}}],
+            {"to": [{"ipBlock": {"cidr": "10.96.0.50/32"}}, {
+                "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "prt-zot"}},
+                "podSelector": {"matchLabels": {"app.kubernetes.io/name": "zot", "app.kubernetes.io/instance": "zot"}}}],
              "ports": [{"protocol": "TCP", "port": 5000}]},
             {"to": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "kube-system"}},
                      "podSelector": {"matchLabels": {"k8s-app": "kube-dns"}}}],
              "ports": [{"protocol": "UDP", "port": 53}, {"protocol": "TCP", "port": 53}]},
         ])
+
+    def test_application_publisher_rejects_a_mutable_carrier_pin(self):
+        path = "/api/v1/namespaces/prt-zot/configmaps/iori-launch-publisher-config"
+        config = self.server.documents[path]
+        self.server.documents[path] = {**config, "immutable": False}
+        try:
+            result = subprocess.run(self.application_publisher_command, text=True, capture_output=True, timeout=30,
+                                    env={**os.environ, "KUBECONFIG": "/dev/null", "KACHO_REMOTE_KUBECONFIG": "/dev/null"})
+        finally:
+            self.server.documents[path] = config
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("requires the immutable Zot carrier digest configuration", result.stderr)
 
     def test_zot_rejects_malformed_pins_and_network_fallback(self):
         for value, reason in [
@@ -181,7 +263,8 @@ class ServiceHooksTest(unittest.TestCase):
     def test_pins_test_hooks_and_limits_inputs_and_network(self):
         expected_args = {"iori-openbao-https-health": ["openbao"], "iori-zot-anonymous-authentication": ["zot-anonymous"],
                          "iori-zot-carrier-read": ["zot-reader", self.digest]}
-        for release, docs in self.rendered.items():
+        for release in CHECKS:
+            docs = self.rendered[release]
             namespace = "prt-" + release
             hooks = {doc["metadata"]["name"]: doc for doc in docs
                      if doc["metadata"].get("annotations", {}).get("helm.sh/hook") == "test"}

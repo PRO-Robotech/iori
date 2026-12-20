@@ -45,11 +45,12 @@ type destinationMeta struct {
 	UID               string            `json:"uid"`
 	ResourceVersion   string            `json:"resourceVersion"`
 	DeletionTimestamp *time.Time        `json:"deletionTimestamp"`
+	OwnerReferences   []json.RawMessage `json:"ownerReferences"`
 	Annotations       map[string]string `json:"annotations"`
 	Labels            map[string]string `json:"labels"`
 }
 
-func openDestination(serviceIP string) (*destination, error) {
+func openDestination(endpoint string) (*destination, error) {
 	token, err := readLocal(kubernetesToken, 32<<10)
 	if err != nil {
 		return nil, errors.New("could not read the carrier receipt Kubernetes credential")
@@ -70,7 +71,7 @@ func openDestination(serviceIP string) (*destination, error) {
 		DisableCompression: true,
 		TLSClientConfig:    &tls.Config{RootCAs: roots, ServerName: "kubernetes.default.svc", MinVersion: tls.VersionTLS12},
 	}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	return &destination{client: client, origin: "https://" + net.JoinHostPort(serviceIP, "443"), token: credential}, nil
+	return &destination{client: client, origin: "https://" + endpoint, token: credential}, nil
 }
 
 func (d *destination) read(ctx context.Context) (destinationMap, error) {
@@ -80,7 +81,7 @@ func (d *destination) read(ctx context.Context) (destinationMap, error) {
 	}
 	meta := result.Metadata
 	if result.APIVersion != "v1" || result.Kind != "ConfigMap" || meta.Namespace != namespace || meta.Name != publicationName ||
-		meta.UID == "" || meta.ResourceVersion == "" || meta.DeletionTimestamp != nil || len(result.BinaryData) != 0 ||
+		meta.UID == "" || meta.ResourceVersion == "" || meta.DeletionTimestamp != nil || len(meta.OwnerReferences) != 0 || len(result.BinaryData) != 0 ||
 		meta.Annotations["meta.helm.sh/release-name"] != "zot" || meta.Annotations["meta.helm.sh/release-namespace"] != namespace ||
 		meta.Labels["app.kubernetes.io/managed-by"] != "Helm" {
 		return destinationMap{}, errors.New("the carrier receipt ConfigMap is not owned by the installed publisher")

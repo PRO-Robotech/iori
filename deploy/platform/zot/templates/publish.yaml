@@ -1,105 +1,34 @@
 {{- $name := "iori-launch-publisher" -}}
-{{- $signer := "tls-launch-publisher" -}}
-{{- $namespace := "prt-zot" -}}
-{{- if not (and .Release.IsInstall (eq .Release.Name "zot") (eq .Release.Namespace $namespace)) -}}
-  {{- fail "Carrier publication requires a fresh zot release in prt-zot" -}}
-{{- end -}}
-{{- $adapter := required "launch-publisher.adapterImage is required" .Values.adapterImage -}}
-{{- $tooling := required "launch-publisher.toolingImage is required" .Values.toolingImage -}}
-{{- range list $adapter $tooling -}}
-  {{- if not (regexMatch `^[^@[:space:]]+@sha256:[a-f0-9]{64}$` .) -}}
-    {{- fail "launch-publisher adapter and tooling images must be pinned by digest" -}}
-  {{- end -}}
-{{- end -}}
+{{- $role := "application-publisher-carrier-receipt" -}}
 {{- $digest := include "iori.zot.carrierDigest" . -}}
-{{- $ipv4 := `^((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])$` -}}
-{{- $pki := include "iori.platform.pki" . | mustFromJson -}}
-{{- range $key := list "root.crt" "image-signing.ca.crt" -}}
-  {{- if not (hasKey $pki $key) -}}
-    {{- fail (printf "launch-publisher requires one public PEM certificate from the trust-manager Bundle for %s" $key) -}}
-  {{- end -}}
-{{- end -}}
-{{- $kube := lookup "v1" "Service" "default" "kubernetes" -}}
-{{- $apiIP := dig "spec" "clusterIP" "" $kube -}}
-{{- $apiPort := 0 -}}
-{{- range (dig "spec" "ports" (list) $kube) -}}
-  {{- if and (eq .name "https") (eq (int .port) 443) (eq .protocol "TCP") -}}
-    {{- $apiPort = int .targetPort -}}
-  {{- end -}}
-{{- end -}}
-{{- if not (and $apiIP (gt $apiPort 0)) -}}
-  {{- fail "launch-publisher requires the installed default/kubernetes HTTPS Service" -}}
-{{- end -}}
-{{- $apiBackends := dict -}}
-{{- $slices := lookup "discovery.k8s.io/v1" "EndpointSlice" "default" "" -}}
-{{- range $slices.items -}}
-  {{- if and (eq (dig "metadata" "labels" "kubernetes.io/service-name" "" .) "kubernetes") (not .metadata.deletionTimestamp) -}}
-    {{- $validPort := false -}}
-    {{- range .ports -}}
-      {{- if and (eq .name "https") (eq .protocol "TCP") (eq (int .port) $apiPort) -}}
-        {{- $validPort = true -}}
-      {{- end -}}
-    {{- end -}}
-    {{- if $validPort -}}
-      {{- range .endpoints -}}
-        {{- if and (dig "conditions" "ready" false .) (not (dig "conditions" "terminating" false .)) -}}
-          {{- range .addresses -}}
-            {{- $_ := set $apiBackends . $apiPort -}}
-          {{- end -}}
-        {{- end -}}
-      {{- end -}}
-    {{- end -}}
-  {{- end -}}
-{{- end -}}
-{{- if ne (len $apiBackends) 1 -}}
-  {{- fail "launch-publisher requires exactly one Ready Kubernetes Service backend" -}}
-{{- end -}}
-{{- $targets := list (dict "ip" $apiIP "port" 443)
-                      (dict "ip" (first (keys $apiBackends)) "port" $apiPort) -}}
-{{- $egress := list -}}
-{{- range $target := $targets -}}
-  {{- $bits := 32 -}}
-  {{- if and (contains ":" $target.ip) (regexMatch `^[0-9a-f:]+$` $target.ip) -}}
-    {{- $bits = 128 -}}
-  {{- else if not (regexMatch $ipv4 $target.ip) -}}
-    {{- fail "launch-publisher egress pins must be literal IP addresses" -}}
-  {{- end -}}
-  {{- $egress = append $egress (dict "to" (list (dict "ipBlock" (dict "cidr" (printf "%s/%d" $target.ip $bits))))
-      "ports" (list (dict "protocol" "TCP" "port" $target.port))) -}}
-{{- end }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
   name: {{ $name }}
-  namespace: {{ $namespace }}
-  labels:
-    app.kubernetes.io/managed-by: Helm
+  namespace: {{ .Release.Namespace }}
+  labels: {app.kubernetes.io/managed-by: Helm}
   annotations:
     meta.helm.sh/release-name: {{ .Release.Name }}
-    meta.helm.sh/release-namespace: {{ $namespace }}
+    meta.helm.sh/release-namespace: {{ .Release.Namespace }}
 ---
 apiVersion: v1
 kind: ConfigMap
 metadata:
   name: {{ $name }}-config
-  namespace: {{ $namespace }}
+  namespace: {{ .Release.Namespace }}
+  labels: {app.kubernetes.io/managed-by: Helm}
+  annotations:
+    meta.helm.sh/release-name: {{ .Release.Name }}
+    meta.helm.sh/release-namespace: {{ .Release.Namespace }}
 immutable: true
 data:
-  install.json: {{ dict "version" 1 "action" "install-binary" | mustToJson | quote }}
-  publish.json: {{ dict "version" 1 "action" "publish" "carrierDigest" $digest "apiServiceIp" $apiIP | mustToJson | quote }}
----
-apiVersion: v1
-kind: ServiceAccount
-metadata:
-  name: {{ $name }}
-  namespace: {{ $namespace }}
-automountServiceAccountToken: false
+  carrier-digest: {{ $digest | quote }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
-  name: {{ $name }}
-  namespace: {{ $namespace }}
+  name: {{ $role }}
+  namespace: {{ .Release.Namespace }}
 rules:
   - apiGroups: [""]
     resources: [configmaps]
@@ -109,139 +38,8 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
-  name: {{ $name }}
-  namespace: {{ $namespace }}
+  name: {{ $role }}
+  namespace: {{ .Release.Namespace }}
 subjects:
-  - {kind: ServiceAccount, name: {{ $name }}, namespace: {{ $namespace }}}
-roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $name }}}
----
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata:
-  name: {{ $name }}
-  namespace: {{ $namespace }}
-spec:
-  podSelector:
-    matchLabels: {app.kubernetes.io/name: {{ $name }}}
-  policyTypes: [Ingress, Egress]
-  ingress: []
-  egress:
-    {{- $egress | toYaml | nindent 4 }}
-    - to:
-        - podSelector:
-            matchLabels: {app.kubernetes.io/name: zot, app.kubernetes.io/instance: zot}
-      ports: [{protocol: TCP, port: 5000}]
-    - to:
-        - namespaceSelector:
-            matchLabels: {kubernetes.io/metadata.name: kube-system}
-          podSelector:
-            matchLabels: {k8s-app: kube-dns}
-      ports: [{protocol: UDP, port: 53}, {protocol: TCP, port: 53}]
----
-apiVersion: batch/v1
-kind: Job
-metadata:
-  name: {{ $name }}
-  namespace: {{ $namespace }}
-  annotations:
-    helm.sh/hook: post-install
-    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
-spec:
-  activeDeadlineSeconds: 540
-  backoffLimit: 2
-  template:
-    metadata:
-      labels: {app.kubernetes.io/name: {{ $name }}}
-    spec:
-      serviceAccountName: {{ $name }}
-      automountServiceAccountToken: false
-      enableServiceLinks: false
-      restartPolicy: Never
-      nodeSelector: {kubernetes.io/os: linux, kubernetes.io/arch: amd64}
-      securityContext:
-        runAsNonRoot: true
-        runAsUser: 65532
-        runAsGroup: 65532
-        fsGroup: 65532
-        seccompProfile: {type: RuntimeDefault}
-      {{- with .Values.imagePullSecrets }}
-      imagePullSecrets: {{ . | toYaml | nindent 8 }}
-      {{- end }}
-      initContainers:
-        - name: stage-adapter
-          image: {{ $adapter | quote }}
-          args: [kind-publisher, --config, /inputs/config/install.json]
-          securityContext:
-            allowPrivilegeEscalation: false
-            readOnlyRootFilesystem: true
-            capabilities: {drop: [ALL]}
-          volumeMounts:
-            - {name: config, mountPath: /inputs/config, readOnly: true}
-            - {name: work, mountPath: /work}
-      containers:
-        - name: publisher
-          image: {{ $tooling | quote }}
-          command: [/work/iori-adapter]
-          args: [kind-publisher, --config, /inputs/config/publish.json]
-          securityContext:
-            allowPrivilegeEscalation: false
-            readOnlyRootFilesystem: true
-            capabilities: {drop: [ALL]}
-          resources:
-            requests: {cpu: 50m, memory: 128Mi}
-            limits: {cpu: 500m, memory: 384Mi}
-          volumeMounts:
-            - {name: config, mountPath: /inputs/config, readOnly: true}
-            - {name: carrier, mountPath: /inputs/carrier, readOnly: true, recursiveReadOnly: Enabled}
-            - {name: zot-ca, mountPath: /inputs/zot, readOnly: true}
-            - {name: signer, mountPath: /inputs/signer, readOnly: true}
-            - {name: signer-trust, mountPath: /inputs/signer-trust, readOnly: true}
-            - {name: zot-identity, mountPath: /inputs/zot-identity, readOnly: true}
-            - {name: kubernetes, mountPath: /inputs/kubernetes, readOnly: true}
-            - {name: work, mountPath: /work}
-      volumes:
-        - name: config
-          configMap:
-            name: {{ $name }}-config
-            defaultMode: 0440
-            items: [{key: install.json, path: install.json}, {key: publish.json, path: publish.json}]
-        - name: carrier
-          hostPath:
-            type: Directory
-            path: /opt/iori/oci/iori-launch-init
-        - name: zot-ca
-          configMap:
-            name: trust-zot-server
-            items: [{key: ca.crt, path: ca.crt}]
-        - name: signer
-          secret:
-            secretName: {{ $signer }}
-            defaultMode: 0440
-            items: [{key: tls.key, path: tls.key}, {key: tls.crt, path: tls.crt}]
-        - name: signer-trust
-          projected:
-            sources:
-              - configMap:
-                  name: trust-openbao-root
-                  items: [{key: ca.crt, path: root.crt}]
-              - configMap:
-                  name: trust-image-signing
-                  items: [{key: ca.crt, path: ca.crt}]
-        - name: zot-identity
-          projected:
-            defaultMode: 0440
-            sources:
-              - serviceAccountToken:
-                  path: token
-                  audience: https://zot.prt-zot.svc.cluster.local:5000/platform-publisher
-                  expirationSeconds: 600
-        - name: kubernetes
-          projected:
-            defaultMode: 0440
-            sources:
-              - serviceAccountToken: {path: token, expirationSeconds: 600}
-              - configMap:
-                  name: kube-root-ca.crt
-                  items: [{key: ca.crt, path: ca.crt}]
-        - name: work
-          emptyDir: {medium: Memory, sizeLimit: 256Mi}
+  - {kind: ServiceAccount, name: application-publisher, namespace: prt-oci-publish}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $role }}}

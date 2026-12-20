@@ -26,7 +26,7 @@ func runApplicationPublisher(ctx context.Context, args []string, stderr io.Write
 	var err error
 	switch {
 	case len(args) == 1 && args[0] == "application-publisher":
-		err = serveImagePublisher(ctx)
+		err = serveImagePublisher(ctx, stderr)
 	case len(args) == 1 && args[0] == "install-application-publisher":
 		err = adapterstage.Install("/work")
 	case len(args) == 5 && args[0] == "publish-application":
@@ -50,21 +50,25 @@ func runApplicationPublisher(ctx context.Context, args []string, stderr io.Write
 	return 0
 }
 
-func serveImagePublisher(ctx context.Context) error {
+func serveImagePublisher(ctx context.Context, log io.Writer) error {
 	raw, err := os.ReadFile("/inputs/config/server.json")
 	if err != nil || len(raw) > 4096 {
 		return errors.New("missing image publisher profile")
 	}
 	var cfg struct {
-		Registry     string `json:"registry"`
-		APIEndpoint  string `json:"apiEndpoint"`
-		AdapterImage string `json:"adapterImage"`
-		ToolingImage string `json:"toolingImage"`
+		Registry      string `json:"registry"`
+		APIEndpoint   string `json:"apiEndpoint"`
+		AdapterImage  string `json:"adapterImage"`
+		ToolingImage  string `json:"toolingImage"`
+		CarrierDigest string `json:"carrierDigest"`
 	}
 	decoder := json.NewDecoder(strings.NewReader(string(raw)))
 	decoder.DisallowUnknownFields()
 	if decoder.Decode(&cfg) != nil || decoder.Decode(new(any)) != io.EOF {
 		return errors.New("invalid publisher settings")
+	}
+	if err := kindpublisher.ValidateCarrierPublication(cfg.CarrierDigest, cfg.APIEndpoint); err != nil {
+		return err
 	}
 	controller, err := applicationjob.New(applicationjob.Config{Registry: cfg.Registry, APIEndpoint: cfg.APIEndpoint, AdapterImage: cfg.AdapterImage, ToolingImage: cfg.ToolingImage})
 	if err != nil {
@@ -81,21 +85,44 @@ func serveImagePublisher(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	defer server.Close()
 	server.SetKeepAlivesEnabled(false)
-	stopped := make(chan error, 1)
-	go func() { stopped <- server.ListenAndServeTLS("", "") }()
-	select {
-	case err := <-stopped:
-		return err
-	case <-ctx.Done():
-		shutdown, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-		defer cancel()
-		if err := server.Shutdown(shutdown); err != nil {
-			return err
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var carrier publisherReadiness
+	workerDone := make(chan struct{})
+	go func() {
+		defer close(workerDone)
+		carrier.run(ctx, log, func(attempt context.Context) error {
+			return kindpublisher.ReconcileCarrier(attempt, cfg.CarrierDigest, cfg.APIEndpoint)
+		})
+	}()
+	handler := server.Handler
+	server.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !carrier.available(time.Now()) {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
 		}
-		if err := <-stopped; !errors.Is(err, http.ErrServerClosed) {
-			return err
-		}
-		return nil
+		handler.ServeHTTP(w, r)
+	})
+	status := &http.Server{
+		Addr: ":8080", Handler: &carrier, ReadHeaderTimeout: 2 * time.Second,
+		ReadTimeout: 2 * time.Second, WriteTimeout: 2 * time.Second, IdleTimeout: 3 * time.Second,
+		MaxHeaderBytes: 8 << 10,
 	}
+	defer status.Close()
+	stopped := make(chan error, 2)
+	go func() { stopped <- status.ListenAndServe() }()
+	go func() { stopped <- server.ListenAndServeTLS("", "") }()
+	var serveErr error
+	select {
+	case serveErr = <-stopped:
+	case <-ctx.Done():
+	}
+	cancel()
+	shutdown, finish := context.WithTimeout(context.Background(), 8*time.Second)
+	defer finish()
+	shutdownErr := server.Shutdown(shutdown)
+	<-workerDone
+	return errors.Join(serveErr, shutdownErr)
 }

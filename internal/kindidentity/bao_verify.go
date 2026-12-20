@@ -161,8 +161,11 @@ func verifiedPublications(ns, profile, rolesSHA256 string, now time.Time, read f
 	if ns == kindPublisherNamespace {
 		signer := leaves[kindApplicationPublisherRole.name]
 		server := leaves[kindPublisherServer]
-		if bytes.Equal(signer.RawSubjectPublicKeyInfo, server.RawSubjectPublicKeyInfo) {
-			return nil, errors.New("application publisher signing and TLS identities share a key")
+		launcher := leaves[kindLaunchPublisherRole.name]
+		if bytes.Equal(signer.RawSubjectPublicKeyInfo, server.RawSubjectPublicKeyInfo) ||
+			bytes.Equal(launcher.RawSubjectPublicKeyInfo, signer.RawSubjectPublicKeyInfo) ||
+			bytes.Equal(launcher.RawSubjectPublicKeyInfo, server.RawSubjectPublicKeyInfo) {
+			return nil, errors.New("launcher signer, application signer and publisher TLS require separate keys")
 		}
 		pub := pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: signer.RawSubjectPublicKeyInfo})
 		return map[string]map[string]string{applicationPublisherPublicMap: {applicationPublisherPublicKey: string(pub)}}, nil

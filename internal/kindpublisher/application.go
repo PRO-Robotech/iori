@@ -121,7 +121,11 @@ func (t tooling) publishApplication(ctx context.Context, expected subject) error
 }
 
 func validateApplicationToken(token []byte, serviceAccount string) error {
-	invalid := errors.New("invalid projected Zot application publisher identity")
+	return validatePublisherToken(token, applicationNamespace, serviceAccount, applicationAudience)
+}
+
+func validatePublisherToken(token []byte, namespace, serviceAccount, audience string) error {
+	invalid := errors.New("invalid projected Zot publisher identity")
 	token = bytes.TrimSpace(token)
 	if len(token) > 16<<10 || !projectedJWT.Match(token) {
 		return invalid
@@ -149,9 +153,9 @@ func validateApplicationToken(token []byte, serviceAccount string) error {
 	// This local scope check keeps a wrong projection out of the auth file.
 	// Zot authenticates the token and enforces the repository access policy.
 	if err != nil || json.Unmarshal(claims[:size], &identity) != nil || identity.Issuer != applicationIssuer ||
-		len(identity.Audience) != 1 || identity.Audience[0] != applicationAudience ||
-		identity.Subject != "system:serviceaccount:"+applicationNamespace+":"+serviceAccount ||
-		identity.Kubernetes.Namespace != applicationNamespace || identity.Kubernetes.ServiceAccount.Name != serviceAccount ||
+		len(identity.Audience) != 1 || identity.Audience[0] != audience ||
+		identity.Subject != "system:serviceaccount:"+namespace+":"+serviceAccount ||
+		identity.Kubernetes.Namespace != namespace || identity.Kubernetes.ServiceAccount.Name != serviceAccount ||
 		!workloadUID.MatchString(identity.Kubernetes.Pod.UID) || !workloadUID.MatchString(identity.Kubernetes.ServiceAccount.UID) {
 		return invalid
 	}

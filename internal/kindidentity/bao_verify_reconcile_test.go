@@ -77,10 +77,12 @@ func newCertificatePublicationFixture(t *testing.T, fault string) *certificatePu
 	root := kindPKITestCA(t, kindPKIRootName, 1, 1, f.now, kindPKIRootTTL, rootKey, nil, rootKey)
 	f.anchors["root.crt"] = kindPKIPublicPEM(root)
 	for i, role := range f.roles(t) {
-		key := kindPKITestKey(t)
-		ca := kindPKITestCA(t, "Iori Kind "+role.authority+" CA", int64(8+i), 0, f.now, kindPKICATTL, key, root, rootKey)
-		f.anchors[role.authority+".ca.crt"] = kindPKIPublicPEM(ca)
-		f.authorities[role.authority], f.caKeys[role.authority] = ca, key
+		if f.authorities[role.authority] == nil {
+			key := kindPKITestKey(t)
+			ca := kindPKITestCA(t, "Iori Kind "+role.authority+" CA", int64(8+i), 0, f.now, kindPKICATTL, key, root, rootKey)
+			f.anchors[role.authority+".ca.crt"] = kindPKIPublicPEM(ca)
+			f.authorities[role.authority], f.caKeys[role.authority] = ca, key
+		}
 		f.keys[role.name] = kindPKITestKey(t)
 		name := "tls-" + role.name
 		f.inventory.Certificates[role.name] = certificatePublicationTarget{Name: name, Secret: name}

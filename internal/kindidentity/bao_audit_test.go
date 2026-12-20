@@ -302,7 +302,7 @@ var baoAuditTestRoles = map[string]baoAuditTestRole{
 	"bao-iori-postgres-db-order-lease":             {"bao-iori-postgres-db-order-lease", "bao-iori-postgres-db-order-lease", "prt-iori", "vault://prt-iori/bao-iori-postgres-db-order-lease", 60},
 	"bao-iori-postgres-db-order-lease-manager":     {"bao-iori-postgres-db-order-lease-manager", "bao-iori-postgres-db-order-lease-manager", "prt-iori", "vault://prt-iori/bao-iori-postgres-db-order-lease-manager", 60},
 	"bao-zot-server":                               {"bao-zot-server", "bao-zot-server", "prt-zot", "vault://prt-zot/bao-zot-server", 60},
-	"bao-launch-publisher":                         {"bao-launch-publisher", "bao-launch-publisher", "prt-zot", "vault://prt-zot/bao-launch-publisher", 60},
+	"bao-launch-publisher":                         {"bao-launch-publisher", "bao-launch-publisher", "prt-oci-publish", "vault://prt-oci-publish/bao-launch-publisher", 60},
 	"bao-application-publisher":                    {"bao-application-publisher", "bao-application-publisher", "prt-oci-publish", "vault://prt-oci-publish/bao-application-publisher", 60},
 	"bao-application-publisher-server":             {"bao-application-publisher-server", "bao-application-publisher-server", "prt-oci-publish", "vault://prt-oci-publish/bao-application-publisher-server", 60},
 	"bao-application-publisher-client":             {"bao-application-publisher-client", "bao-application-publisher-client", "prt-iori", "vault://prt-iori/bao-application-publisher-client", 60},

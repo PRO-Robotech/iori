@@ -18,6 +18,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"maps"
+	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -52,6 +53,7 @@ const (
 	bundleField      = "signature-bundle.json"
 	signatureType    = "https://sigstore.dev/cosign/sign/v1"
 	bundleMedia      = "application/vnd.dev.sigstore.bundle.v0.3+json"
+	carrierAudience  = "https://" + destinationHost + "/platform-publisher"
 )
 
 var (
@@ -106,17 +108,7 @@ func Run(ctx context.Context, cfg Config) error {
 		if err != nil {
 			return err
 		}
-		// A retry may find a sealed receipt. It must still verify the local
-		// release before using the Kubernetes or Zot identity.
-		if err := verifyCarrierInput(ctx, expected.digest); err != nil {
-			return errors.Join(errCarrierInput, err)
-		}
-		destination, err := openDestination(cfg.APIServiceIP)
-		if err != nil {
-			return err
-		}
-		defer destination.client.CloseIdleConnections()
-		return publish(ctx, destination, expected)
+		return reconcileCarrier(ctx, expected, net.JoinHostPort(cfg.APIServiceIP, "443"), nil)
 	default:
 		return errors.New("invalid launch publisher configuration action")
 	}
@@ -127,26 +119,70 @@ type subject struct {
 	referenceAnnotation                   string
 }
 
+// ReconcileCarrier publishes the pinned local launcher or checks the live
+// registry against the existing immutable receipt.
+func ReconcileCarrier(ctx context.Context, digest, apiEndpoint string) error {
+	if err := ValidateCarrierPublication(digest, apiEndpoint); err != nil {
+		return err
+	}
+	return reconcileCarrier(ctx, carrierSubject(digest), apiEndpoint, func(token []byte) error {
+		return validatePublisherToken(token, applicationNamespace, "application-publisher", carrierAudience)
+	})
+}
+
+// ValidateCarrierPublication checks the two immutable controller inputs.
+func ValidateCarrierPublication(digest, apiEndpoint string) error {
+	endpoint, err := netip.ParseAddrPort(apiEndpoint)
+	if err != nil || endpoint.String() != apiEndpoint || endpoint.Port() != 6443 ||
+		!endpoint.Addr().Is4() || !endpoint.Addr().IsPrivate() || !carrierSHA256.MatchString(digest) {
+		return errors.New("invalid carrier digest or pinned Kubernetes endpoint")
+	}
+	return nil
+}
+
+func reconcileCarrier(ctx context.Context, expected subject, endpoint string, validateToken func([]byte) error) error {
+	// The local release is verified even on retries that find a sealed receipt.
+	if err := verifyCarrierInput(ctx, expected.digest); err != nil {
+		return errors.Join(errCarrierInput, err)
+	}
+	target, err := openDestination(endpoint)
+	if err != nil {
+		return err
+	}
+	defer target.client.CloseIdleConnections()
+	current, err := target.read(ctx)
+	if err != nil {
+		return err
+	}
+	tools, release, err := openTooling(kindidentity.VerifyLaunchPublisherCertificate, validateToken)
+	if err != nil {
+		return err
+	}
+	defer release()
+	return reconcileCarrierReceipt(ctx, target, current, expected, tools)
+}
+
 func (cfg Config) subject() (subject, error) {
 	ip, ipErr := netip.ParseAddr(cfg.APIServiceIP)
 	if !carrierSHA256.MatchString(cfg.CarrierDigest) ||
 		ipErr != nil || ip.String() != cfg.APIServiceIP || ip.IsLoopback() || ip.IsUnspecified() || ip.IsMulticast() || ip.Zone() != "" {
 		return subject{}, errors.New("invalid digest-pinned carrier source or Kubernetes Service pin")
 	}
-	return subject{digest: cfg.CarrierDigest, image: destinationRepo + "@" + cfg.CarrierDigest,
-		destinationTag: destinationRepo + ":carrier-" + strings.TrimPrefix(cfg.CarrierDigest, "sha256:")}, nil
+	return carrierSubject(cfg.CarrierDigest), nil
 }
 
-func publish(ctx context.Context, destination *destination, expected subject) error {
-	current, err := destination.read(ctx)
-	if err != nil {
-		return err
-	}
-	tools, closeTools, err := openTooling(kindidentity.VerifyLaunchPublisherCertificate, nil)
-	if err != nil {
-		return err
-	}
-	defer closeTools()
+func carrierSubject(digest string) subject {
+	return subject{digest: digest, image: destinationRepo + "@" + digest,
+		destinationTag: destinationRepo + ":carrier-" + strings.TrimPrefix(digest, "sha256:")}
+}
+
+type carrierTooling interface {
+	copyAndSign(context.Context, subject) (map[string]string, error)
+	matchesReceipt(subject, map[string]string) bool
+	verifyPublished(context.Context, subject, []byte) error
+}
+
+func reconcileCarrierReceipt(ctx context.Context, destination *destination, current destinationMap, expected subject, tools carrierTooling) error {
 	if current.Immutable {
 		if !tools.matchesReceipt(expected, current.Data) {
 			return errors.New("the sealed carrier receipt differs from this pinned image or signer")
@@ -162,8 +198,13 @@ func publish(ctx context.Context, destination *destination, expected subject) er
 	}
 	writeErr := destination.seal(ctx, current, data)
 	saved, err := destination.read(ctx)
-	if err != nil || !saved.Immutable || saved.Metadata.UID != current.Metadata.UID || !maps.Equal(saved.Data, data) {
+	if err != nil || !saved.Immutable || saved.Metadata.UID != current.Metadata.UID || !tools.matchesReceipt(expected, saved.Data) {
 		return errors.Join(errors.New("could not confirm the immutable carrier publication receipt"), err, writeErr)
+	}
+	if !maps.Equal(saved.Data, data) {
+		// A concurrent reconciler may have sealed a different valid signature
+		// for the same image and key. Verify the winning receipt as on restart.
+		return tools.verifyPublished(ctx, expected, []byte(saved.Data[bundleField]))
 	}
 	return nil
 }

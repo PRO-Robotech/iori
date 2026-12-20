@@ -142,7 +142,7 @@ data:
             ("server", "prt-cnpg", "cnpg-webhook", {"certificateName": "tls-cnpg-webhook-client"}, "must end in -server"),
             ("client", "prt-kaname", "kaname-client", {"certificateName": "tls-kaname-client-server"}, "must end in -client"),
             ("peer", "prt-envoy", "envoy", {"certificateName": "tls-envoy-server"}, "must end in -peer"),
-            ("signer", "prt-zot", "launch-publisher", {"certificateName": "tls-iori-launch-publisher-server"}, "must end in -signer"),
+            ("signer", "prt-oci-publish", "launch-publisher", {"certificateName": "tls-iori-launch-publisher-server"}, "must end in -signer"),
             ("digital-signature", "prt-kaname", "kaname-bootstrap-signer", {"certificateName": "tls-kaname-bootstrap-server"},
              "must end in -signer"),
             ("duplicate", "prt-cnpg", "cnpg-webhook", {"certificateName": "tls-openbao-server"}, "is also used by"),
@@ -197,12 +197,15 @@ data:
                         self.assertEqual(leaf["commonName"], "streaming_replica")
                         self.assertNotIn("dnsNames", leaf)
 
-    def test_openbao_profile_issues_the_two_pinned_server_identities(self):
+    def test_openbao_profile_issues_pinned_servers_and_kaname_readback_client(self):
         docs = self.render(OPENBAO_NAMESPACE)
         certificate_name = "tls-iori-managed-https-issuer-server"
         issuer = "bao-managed-https-issuer-server"
-        self.assertEqual({name for kind, name in docs if kind == "Certificate"}, {"tls-openbao-server", certificate_name})
-        self.assertEqual({name for kind, name in docs if kind == "Issuer"}, {"bao-openbao-server", issuer})
+        reader = "openbao-platform-to-kaname-postgres-client"
+        reader_issuer = f"bao-{reader}"
+        self.assertEqual({name for kind, name in docs if kind == "Certificate"},
+                         {"tls-openbao-server", certificate_name, f"tls-{reader}"})
+        self.assertEqual({name for kind, name in docs if kind == "Issuer"}, {"bao-openbao-server", issuer, reader_issuer})
         certificate = docs["Certificate", certificate_name]["spec"]
         self.assertEqual(certificate["secretName"], certificate_name)
         self.assertEqual(certificate["dnsNames"], ["iori-managed-https-issuer-owner.prt-openbao.svc.cluster.local"])
@@ -212,9 +215,20 @@ data:
         self.assertEqual(vault["path"], "pki-backend-servers/sign/managed-https-issuer-server")
         self.assertEqual(vault["server"], "https://openbao.prt-openbao.svc.cluster.local:8200")
         self.assertEqual(vault["auth"]["kubernetes"]["serviceAccountRef"], {"name": issuer})
+        client = docs["Certificate", f"tls-{reader}"]["spec"]
+        self.assertEqual(client["secretName"], f"tls-{reader}")
+        self.assertEqual(client["commonName"], "kaname_publication_reader")
+        self.assertEqual(client["usages"], ["digital signature", "client auth"])
+        self.assertTrue({"dnsNames", "ipAddresses", "uris"}.isdisjoint(client))
+        self.assertEqual(client["issuerRef"], {"group": "cert-manager.io", "kind": "Issuer", "name": reader_issuer})
+        reader_vault = docs["Issuer", reader_issuer]["spec"]["vault"]
+        self.assertEqual(reader_vault["path"], f"pki-kaname-postgres/sign/{reader}")
+        self.assertEqual(reader_vault["auth"]["kubernetes"], {
+            "mountPath": "/v1/auth/k8s-kind", "role": reader_issuer, "serviceAccountRef": {"name": reader_issuer},
+        })
         self.assertEqual(docs["Role", "bao-certificates-tokenrequest"]["rules"], [
             {"apiGroups": [""], "resources": ["serviceaccounts/token"], "verbs": ["create"],
-             "resourceNames": [issuer, "bao-openbao-server"]},
+             "resourceNames": [issuer, reader_issuer, "bao-openbao-server"]},
         ])
         self.assertNotIn(("ConfigMap", PUBLIC_TRUST), docs)
         self.assertFalse({name for kind, name in docs if kind == "DaemonSet"})
@@ -490,8 +504,10 @@ data:
                 self.assertEqual(issuer["auth"]["kubernetes"]["role"], identity)
 
     def test_launch_publisher_gets_only_its_code_signing_identity(self):
-        docs = self.render("prt-zot")
-        self.assertEqual({name for kind, name in docs if kind == "Certificate"}, {"tls-zot-server", "tls-iori-launch-publisher-signer"})
+        zot = self.render("prt-zot")
+        self.assertEqual({name for kind, name in zot if kind == "Certificate"}, {"tls-zot-server"})
+        self.assertNotIn(("Issuer", "bao-launch-publisher"), zot)
+        docs = self.render("prt-oci-publish")
         cert = docs["Certificate", "tls-iori-launch-publisher-signer"]["spec"]
         self.assertEqual(cert["secretName"], "tls-launch-publisher")
         self.assertEqual(cert["commonName"], "iori-launch-publisher-signer")
@@ -510,7 +526,8 @@ data:
         docs = self.render(namespace)
         roles = ("application-publisher", "application-publisher-server")
         names = ("tls-iori-application-publisher-signer", "tls-application-publisher-server")
-        self.assertEqual({name for kind, name in docs if kind == "Certificate"}, set(names))
+        self.assertEqual({name for kind, name in docs if kind == "Certificate"},
+                         {*names, "tls-iori-launch-publisher-signer"})
         for role, name, authority, usage, rotation in zip(roles, names,
                 ("image-signing", "application-publisher-server"), ("code signing", "server auth"), ("Never", "Always")):
             certificate = docs["Certificate", name]
@@ -536,7 +553,7 @@ data:
         self.assertEqual(server["uris"], ["spiffe://iori-kind.local/owners/application-publisher"])
         self.assertEqual(docs["Role", "bao-certificates-tokenrequest"]["rules"], [
             {"apiGroups": [""], "resources": ["serviceaccounts/token"], "verbs": ["create"],
-             "resourceNames": [f"bao-{role}" for role in roles]},
+             "resourceNames": [f"bao-{role}" for role in (*roles, "launch-publisher")]},
         ])
         trust = docs["ConfigMap", "bao-certificates-trust"]
         self.assertIs(trust["immutable"], True)
@@ -569,11 +586,12 @@ data:
                 {"key": "root.crt", "path": "root.crt"},
                 {"key": "image-signing.ca.crt", "path": "application-publisher.issuer.crt"},
                 {"key": "application-publisher-server.ca.crt", "path": "application-publisher-server.issuer.crt"},
+                {"key": "image-signing.ca.crt", "path": "launch-publisher.issuer.crt"},
             ],
         }})
         self.assertEqual(volumes["certificates"][1:], [{"secret": {
             "name": f"tls-{role}", "items": [{"key": "tls.crt", "path": f"{role}.crt"}],
-        }} for role in ("application-publisher", "application-publisher-server")])
+        }} for role in ("application-publisher", "application-publisher-server", "launch-publisher")])
         self.assertEqual(volumes["publisher-api"][0],
                          {"serviceAccountToken": {"path": "token", "expirationSeconds": 600}})
         self.assertNotIn(("ConfigMap", pin), self.render("prt-zot"))

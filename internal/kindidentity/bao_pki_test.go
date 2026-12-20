@@ -337,7 +337,7 @@ func kindPKIInstallationFixture(t *testing.T, pkiProfile kindPKIProfile, nativeJ
 		{"iori-postgres-db-order-proxy-qualification", "prt-iori", "iori-postgres", "iori_database_qualification_proxy", []string{}, []string{}},
 		{"iori-postgres-db-order-proxy-qualification-directory", "prt-iori", "iori-postgres", "iori_database_qualification_proxy_directory", []string{}, []string{}},
 		{"zot-server", "prt-zot", "zot-server", "", []string{"zot", "zot.prt-zot.svc", "zot.prt-zot.svc.cluster.local"}, []string{}},
-		{"launch-publisher", "prt-zot", "image-signing", "iori-launch-publisher-signer", []string{}, []string{}},
+		{"launch-publisher", "prt-oci-publish", "image-signing", "iori-launch-publisher-signer", []string{}, []string{}},
 		{"application-publisher", "prt-oci-publish", "image-signing", "iori-application-publisher-signer", []string{}, []string{}},
 		{"application-publisher-server", "prt-oci-publish", "application-publisher-server", "", []string{"application-publisher.prt-oci-publish.svc.cluster.local"}, []string{"spiffe://iori-kind.local/owners/application-publisher"}},
 		{"application-publisher-client", "prt-iori", "application-publisher-client", "", []string{}, []string{"spiffe://iori-kind.local/owners/application-publication-client"}},
