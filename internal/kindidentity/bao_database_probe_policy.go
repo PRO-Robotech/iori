@@ -133,10 +133,17 @@ func databaseProxyProbeKubernetesParameters(name, audience string, uses int) map
 }
 
 func matchesDatabaseProxyProbeKubernetesRole(data map[string]any, role DatabaseEnrollmentKubernetesRole, audience string, uses int) bool {
-	ttl := json.Number(strconv.FormatInt(int64(databaseDataProbeTokenTTL/time.Second), 10))
+	actor := FoundationRole{Namespace: databaseDataProbeNamespace, ServiceAccount: databaseDataProbeServiceAccount}
+	return matchesDatabaseProbeServiceRole(data, role, audience, uses, actor, databaseDataProbeTokenTTL)
+}
+
+func matchesDatabaseProbeServiceRole(data map[string]any, role DatabaseEnrollmentKubernetesRole, audience string, uses int,
+	actor FoundationRole, duration time.Duration,
+) bool {
+	ttl := json.Number(strconv.FormatInt(int64(duration/time.Second), 10))
 	return role.Audience == audience &&
-		baoAuditSingleton(data["bound_service_account_names"], databaseDataProbeServiceAccount) &&
-		baoAuditSingleton(data["bound_service_account_namespaces"], databaseDataProbeNamespace) &&
+		baoAuditSingleton(data["bound_service_account_names"], actor.ServiceAccount) &&
+		baoAuditSingleton(data["bound_service_account_namespaces"], actor.Namespace) &&
 		data["bound_service_account_namespace_selector"] == "" && data["audience"] == audience &&
 		data["alias_name_source"] == FoundationTokenAliasSource && baoAuditSingleton(data["token_policies"], role.Name) &&
 		(data["policies"] == nil || baoAuditSingleton(data["policies"], role.Name) || databaseDataEmptyArray(data["policies"])) &&

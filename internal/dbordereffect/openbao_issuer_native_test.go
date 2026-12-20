@@ -92,6 +92,14 @@ func TestOpenBaoNativeIssueRequiresTheConfirmedScopedEnrollment(t *testing.T) {
 	}
 }
 
+func TestOpenBaoNativeIssueRejectsScalarParametersForUnscopedEnrollment(t *testing.T) {
+	f := newNativeOpenBaoIssueFixture(t)
+	f.config.ScalarTokenCreate = true
+	if _, err := NewOpenBaoBindingNativeIssuer(f.config); !errors.Is(err, dborderowner.ErrInvalid) {
+		t.Fatalf("scalar parameters were enabled for an unscoped enrollment: %v", err)
+	}
+}
+
 func TestOpenBaoNativeIssueFailsClosedWithoutExactEvidence(t *testing.T) {
 	for _, tc := range []struct {
 		name    string

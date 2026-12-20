@@ -159,7 +159,7 @@ func startDatabaseEnrollmentBao(t *testing.T) (baoClient, string) {
 	return bao, token
 }
 
-func startDatabaseEnrollmentBaoWithCA(t *testing.T) (baoClient, string, []byte) {
+func startDatabaseEnrollmentBaoWithCA(t *testing.T, options ...string) (baoClient, string, []byte) {
 	t.Helper()
 	binary := os.Getenv("IORI_TEST_OPENBAO_2_7_3")
 	if binary == "" {
@@ -173,8 +173,8 @@ func startDatabaseEnrollmentBaoWithCA(t *testing.T) (baoClient, string, []byte) 
 	listener.Close()
 	directory := t.TempDir()
 	token := uuid.NewString()
-	command := exec.CommandContext(t.Context(), binary, "server", "-dev", "-dev-tls", "-dev-no-store-token",
-		"-dev-tls-cert-dir="+directory, "-dev-listen-address="+address)
+	args := []string{"server", "-dev", "-dev-tls", "-dev-no-store-token", "-dev-tls-cert-dir=" + directory, "-dev-listen-address=" + address}
+	command := exec.CommandContext(t.Context(), binary, append(args, options...)...)
 	command.Env = []string{"HOME=" + directory, "BAO_DEV_ROOT_TOKEN_ID=" + token, "GOMAXPROCS=2"}
 	if err := command.Start(); err != nil {
 		t.Fatal(err)

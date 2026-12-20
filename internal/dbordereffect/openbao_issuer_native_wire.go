@@ -28,6 +28,21 @@ func nativeOpenBaoCreateBody(policy string, ttl time.Duration) nativeOpenBaoCrea
 		Type: "service", NumUses: 1, Renewable: false, NoDefaultPolicy: true}
 }
 
+type nativeOpenBaoScalarCreateRequest struct {
+	Policies        string `json:"policies"`
+	TTL             string `json:"ttl"`
+	ExplicitMaxTTL  string `json:"explicit_max_ttl"`
+	Type            string `json:"type"`
+	NumUses         string `json:"num_uses"`
+	Renewable       string `json:"renewable"`
+	NoDefaultPolicy string `json:"no_default_policy"`
+}
+
+func nativeOpenBaoScalarCreateBody(policy string, ttl time.Duration) nativeOpenBaoScalarCreateRequest {
+	return nativeOpenBaoScalarCreateRequest{Policies: policy, TTL: ttl.String(), ExplicitMaxTTL: ttl.String(),
+		Type: "service", NumUses: "1", Renewable: "false", NoDefaultPolicy: "true"}
+}
+
 type nativeOpenBaoAccessorBody struct {
 	Accessor string `json:"accessor"`
 }

@@ -62,6 +62,9 @@ type OpenBaoBindingNativeIssuerConfig struct {
 	Audit             OpenBaoAuditSource
 	VaultPathPrefix   string
 	EnvironmentScoped bool
+	// ScalarTokenCreate selects the exact OpenBao 2.7.3 ACL parameters used
+	// by V2 Environment-scoped issuance roles.
+	ScalarTokenCreate bool
 	Generation        string
 	AuditDevicePath   string
 	AuditEpochHMAC    string
@@ -110,6 +113,7 @@ func NewOpenBaoBindingNativeIssuer(cfg OpenBaoBindingNativeIssuerConfig) (*OpenB
 		!jwsv1.ValidID(cfg.Audit.DeviceID) || !jwsv1.ValidJTI(cfg.Audit.DeviceEpoch) ||
 		!jwsv1.ValidID(cfg.Audit.MountAccessor) || !jwsv1.ValidID(cfg.Audit.NamespaceID) ||
 		(vault.Namespace == "") != (cfg.Audit.NamespaceID == "root") ||
+		(cfg.ScalarTokenCreate && !cfg.EnvironmentScoped) ||
 		(cfg.EnvironmentScoped && !matchesOpenBaoEnrollment(cfg.Scope, cfg.Audit, true, openBaoScopedEnrollment(cfg.Audit, cfg.Generation))) ||
 		!openBaoNativeName.MatchString(cfg.AuditDevicePath) || !auditHMAC(cfg.AuditEpochHMAC) ||
 		cfg.RootCAs == nil || cfg.RootCAs.Equal(x509.NewCertPool()) || cfg.ServerSPKISHA256 == ([sha256.Size]byte{}) ||
@@ -187,7 +191,11 @@ func (i *OpenBaoBindingNativeIssuer) Issue(ctx context.Context, claim OpenBaoBin
 	if ttl < time.Second {
 		return credential, issuance, dborderowner.ErrUnavailable
 	}
-	token, accessor, actualTTL := nativeOpenBaoCreated(i.postNative(ctx, create, nativeOpenBaoCreateBody(enrollment.Policy, ttl)), enrollment.Policy, ttl)
+	var body any = nativeOpenBaoCreateBody(enrollment.Policy, ttl)
+	if i.config.ScalarTokenCreate {
+		body = nativeOpenBaoScalarCreateBody(enrollment.Policy, ttl)
+	}
+	token, accessor, actualTTL := nativeOpenBaoCreated(i.postNative(ctx, create, body), enrollment.Policy, ttl)
 	issued := time.Now()
 	if token == "" || token == create.Token || token == lookup.Token || token == audit.Token {
 		return credential, issuance, dborderowner.ErrUnavailable

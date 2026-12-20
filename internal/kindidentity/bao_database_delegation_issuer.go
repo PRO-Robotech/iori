@@ -73,6 +73,19 @@ func planDatabaseEnrollmentIssuers() (databaseEnrollmentIssuers, error) {
 		bindings[policyPath+pattern] = databaseEnrollmentRead()
 		bindings[rolePath+"/"+pattern] = databaseEnrollmentCreateKubernetesRole(databaseProxyProbeKubernetesParameters(pattern, probe.audience, probe.uses))
 	}
+	for _, probe := range []struct {
+		prefix string
+		uses   int
+	}{
+		{databaseInitialBindingIssuePrefix, 0},
+		{databaseInitialBindingLookupPrefix, 1},
+	} {
+		pattern := probe.prefix + "*"
+		policies[rolePath+"/"+pattern] = databaseEnrollmentRead()
+		policies[policyPath+pattern] = databaseEnrollmentWrite(map[string][]any{"policy": {}, "cas": {"-1"}, "cas_required": {true}})
+		bindings[policyPath+pattern] = databaseEnrollmentRead()
+		bindings[rolePath+"/"+pattern] = databaseEnrollmentCreateKubernetesRole(databaseInitialBindingUseParameters(pattern, probe.uses))
+	}
 
 	policy, err := newDatabaseEnrollmentKubernetesRole(DatabaseEnrollmentPolicyIssuerRole, policies)
 	if err != nil {
@@ -315,6 +328,10 @@ func matchesDatabaseManagedKubernetesRole(data map[string]any, role DatabaseEnro
 		return matchesDatabaseProxyProbeKubernetesRole(data, role, DatabaseBindingProbeAudience, 1)
 	case databaseBindingIssueRoleName.MatchString(role.Name):
 		return matchesDatabaseProxyProbeKubernetesRole(data, role, DatabaseBindingProbeAudience, 0)
+	case databaseInitialBindingIssueName.MatchString(role.Name):
+		return matchesDatabaseInitialBindingUseRole(data, role, 0)
+	case databaseInitialBindingLookupName.MatchString(role.Name):
+		return matchesDatabaseInitialBindingUseRole(data, role, 1)
 	default:
 		return matchesDatabaseEnrollmentKubernetesRole(data, role)
 	}
@@ -337,7 +354,8 @@ func (b baoClient) checkNoDatabaseEnrollmentPolicyBinding(ctx context.Context, t
 		name, _ := key.(string)
 		if name != DatabaseEnrollmentPolicyIssuerRole && name != DatabaseEnrollmentRoleIssuerRole && name != DatabaseOfferReaderRole &&
 			!databaseEnrollmentManagedRoleName.MatchString(name) && !databaseEnrollmentObserverName.MatchString(name) &&
-			!databaseDataProbeRoleName.MatchString(name) && !databaseBindingReadRoleName.MatchString(name) && !databaseBindingIssueRoleName.MatchString(name) {
+			!databaseDataProbeRoleName.MatchString(name) && !databaseBindingReadRoleName.MatchString(name) && !databaseBindingIssueRoleName.MatchString(name) &&
+			!databaseInitialBindingIssueName.MatchString(name) && !databaseInitialBindingLookupName.MatchString(name) {
 			return errors.New("unexpected role in the OpenBao database authorization catalog")
 		}
 		role, err := b.readDatabaseEnrollmentRecord(ctx, token, rolePath+"/"+name)

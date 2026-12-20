@@ -213,6 +213,11 @@ func (s *databaseProxyProbeLogin) login(ctx context.Context, role string, route 
 }
 
 func decodeDatabaseProxyProbeLogin(raw []byte, role, accountUID string, uses int) (string, time.Duration, bool) {
+	actor := FoundationRole{Name: role, Namespace: databaseDataProbeNamespace, ServiceAccount: databaseDataProbeServiceAccount}
+	return decodeDatabaseProbeServiceLogin(raw, actor, accountUID, uses, databaseDataProbeTokenTTL)
+}
+
+func decodeDatabaseProbeServiceLogin(raw []byte, actor FoundationRole, accountUID string, uses int, ttl time.Duration) (string, time.Duration, bool) {
 	reply, err := nativecreate.DecodeObject(raw)
 	auth, _ := reply["auth"].(map[string]any)
 	metadata, _ := auth["metadata"].(map[string]any)
@@ -225,11 +230,11 @@ func decodeDatabaseProxyProbeLogin(raw []byte, role, accountUID string, uses int
 		(reply["mount_type"] != nil && reply["mount_type"] != "kubernetes") || !databaseDataEmptyArray(reply["warnings"]) ||
 		len(token) > 16<<10 || !databaseDataProbeToken.MatchString(token) ||
 		len(accessor) > 128 || !databaseDataProbeToken.MatchString(accessor) || accessor == token || !jwsv1.ValidID(entity) ||
-		seconds <= 0 || seconds > int64(databaseDataProbeTokenTTL/time.Second) ||
+		seconds <= 0 || seconds > int64(ttl/time.Second) ||
 		auth["token_type"] != "service" || auth["num_uses"] != json.Number(strconv.Itoa(uses)) || auth["orphan"] != true || !hasRenewable ||
-		auth["mfa_requirement"] != nil || !baoAuditSingleton(auth["policies"], role) || !baoAuditSingleton(auth["token_policies"], role) ||
-		!databaseDataEmptyArray(auth["identity_policies"]) || metadata["role"] != role || metadata["service_account_name"] != databaseDataProbeServiceAccount ||
-		metadata["service_account_namespace"] != databaseDataProbeNamespace || metadata["service_account_uid"] != accountUID {
+		auth["mfa_requirement"] != nil || !baoAuditSingleton(auth["policies"], actor.Name) || !baoAuditSingleton(auth["token_policies"], actor.Name) ||
+		!databaseDataEmptyArray(auth["identity_policies"]) || metadata["role"] != actor.Name || metadata["service_account_name"] != actor.ServiceAccount ||
+		metadata["service_account_namespace"] != actor.Namespace || metadata["service_account_uid"] != accountUID {
 		return "", 0, false
 	}
 	return token, time.Duration(seconds) * time.Second, true
