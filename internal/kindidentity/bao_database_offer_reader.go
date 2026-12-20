@@ -237,6 +237,10 @@ func (b baoClient) loginDatabaseOfferReader(ctx context.Context, credential, acc
 }
 
 func (b baoClient) loginDatabaseControllerReader(ctx context.Context, credential, accountUID string, identity FoundationRole) (string, time.Time, error) {
+	return b.loginDatabaseControllerBatch(ctx, databaseEnrollmentAuthPrefix+"/login", credential, accountUID, identity)
+}
+
+func (b baoClient) loginDatabaseControllerBatch(ctx context.Context, path, credential, accountUID string, identity FoundationRole) (string, time.Time, error) {
 	if err := databaseEnrollmentContextErr(ctx); err != nil {
 		return "", time.Time{}, err
 	}
@@ -248,7 +252,7 @@ func (b baoClient) loginDatabaseControllerReader(ctx context.Context, credential
 	var raw json.RawMessage
 	defer func() { clear(raw) }()
 	started := time.Now()
-	if err := b.call(ctx, http.MethodPost, databaseEnrollmentAuthPrefix+"/login", "", body, &raw); err != nil {
+	if err := b.call(ctx, http.MethodPost, path, "", body, &raw); err != nil {
 		return "", time.Time{}, err
 	}
 	token, ttl, ok := decodeDatabaseControllerLogin(raw, accountUID, identity)

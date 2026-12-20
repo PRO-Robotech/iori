@@ -38,8 +38,11 @@ func ReconcileBaoFoundation(ctx context.Context) error {
 }
 
 func createBaoFoundationRole(ctx context.Context, writer *http.Client, role FoundationRole) error {
-	path := role.Path()
-	body, err := json.Marshal(foundationRoleCreateParameters(role))
+	return createBaoFoundationRoleWithParameters(ctx, writer, role.Path(), foundationRoleCreateParameters(role))
+}
+
+func createBaoFoundationRoleWithParameters(ctx context.Context, writer *http.Client, path string, parameters map[string]string) error {
+	body, err := json.Marshal(parameters)
 	if err != nil {
 		return fmt.Errorf("OpenBao foundation %s: unable to encode role", path)
 	}

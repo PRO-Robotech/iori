@@ -295,13 +295,21 @@ func foundationPlan(kubernetesCA string, profile kindPKIProfile) ([]baoRequest, 
 		auditRules = append(auditRules, foundationACLRule{path: FoundationKubernetesRolePrefix + "bao-" + role.name})
 	}
 	if profile == databaseKindPKIProfile {
+		hashPolicy, err := databaseBindingAuditHashPolicy()
+		if err != nil {
+			return nil, err
+		}
+		hashPolicyPath := "sys/policies/acl/" + DatabaseBindingAuditRole
+		writes = append(writes, foundationWrite{hashPolicyPath, map[string]string{"policy": hashPolicy}})
 		auditRules = append(auditRules, foundationACLRule{path: foundationD5LeaseKeyInitializer().Path()},
 			foundationACLRule{path: foundationD5LeaseSigner().Path()},
 			foundationACLRule{path: dbordereffect.OpenBaoAuditDevicesPath, capabilities: `"read", "sudo"`},
-			foundationACLRule{path: dbordereffect.OpenBaoEffectAuditHeaderPath(), capabilities: `"read", "sudo"`})
+			foundationACLRule{path: dbordereffect.OpenBaoEffectAuditHeaderPath(), capabilities: `"read", "sudo"`},
+			foundationACLRule{path: hashPolicyPath},
+			foundationACLRule{path: databaseBindingAuditHashIdentity().Path()})
 	}
 	writer := foundationRoleWriter()
-	writerPolicy, err := foundationRoleWriterPolicy(writer)
+	writerPolicy, err := foundationRoleWriterPolicy(writer, profile)
 	if err != nil {
 		return nil, err
 	}
@@ -417,20 +425,25 @@ func foundationRoleCreateParameters(role FoundationRole) map[string]string {
 	}
 }
 
-func foundationRoleWriterPolicy(writer FoundationRole) (foundationWrite, error) {
+func foundationRoleWriterPolicy(writer FoundationRole, profile kindPKIProfile) (foundationWrite, error) {
 	type createRule struct {
 		Capabilities []string            `json:"capabilities"`
 		Required     []string            `json:"required_parameters"`
 		Allowed      map[string][]string `json:"allowed_parameters"`
 	}
 	paths := make(map[string]createRule)
-	for _, role := range foundationConsumerRoles() {
-		parameters := foundationRoleCreateParameters(role)
+	forRole := func(role FoundationRole, parameters map[string]string) {
 		allowed := make(map[string][]string, len(parameters))
 		for name, value := range parameters {
 			allowed[name] = []string{value}
 		}
 		paths[role.Path()] = createRule{[]string{"create"}, slices.Sorted(maps.Keys(parameters)), allowed}
+	}
+	for _, role := range foundationConsumerRoles() {
+		forRole(role, foundationRoleCreateParameters(role))
+	}
+	if profile == databaseKindPKIProfile {
+		forRole(databaseBindingAuditHashIdentity(), databaseBindingAuditHashParameters())
 	}
 	policy, err := json.Marshal(map[string]any{"path": paths})
 	if err != nil {

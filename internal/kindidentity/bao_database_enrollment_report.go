@@ -28,11 +28,12 @@ const (
 // BaoDatabaseEnrollmentReportRequest carries the public receipt and the
 // dispatching controller's most recent pre-provider authority observation.
 type BaoDatabaseEnrollmentReportRequest struct {
-	Version                 int                            `json:"version"`
-	Nonce                   string                         `json:"nonce"`
-	Receipt                 DatabaseEnrollmentReceipt      `json:"receipt"`
-	OpenBaoServerSPKISHA256 [sha256.Size]byte              `json:"openBaoServerSpkiSha256"`
-	Assignment              DatabaseEnrollmentConfirmation `json:"assignment"`
+	Version                 int                               `json:"version"`
+	Nonce                   string                            `json:"nonce"`
+	Receipt                 DatabaseEnrollmentReceipt         `json:"receipt"`
+	OpenBaoServerSPKISHA256 [sha256.Size]byte                 `json:"openBaoServerSpkiSha256"`
+	Assignment              DatabaseEnrollmentConfirmation    `json:"assignment"`
+	FoundationAudit         BaoDatabaseFoundationAuditWitness `json:"foundationAudit,omitzero"`
 }
 
 // BaoDatabaseEnrollmentReportObservation comes from the directory's own
@@ -51,14 +52,21 @@ type BaoDatabaseEnrollmentReportResponse struct {
 
 func (r BaoDatabaseEnrollmentReportRequest) Valid(now time.Time) bool {
 	receipt := r.Receipt
-	_, err := DatabaseEnrollmentReceiptSHA256(receipt)
-	return err == nil && r.Version == receipt.Version && jwsv1.ValidJTI(r.Nonce) && r.OpenBaoServerSPKISHA256 != ([sha256.Size]byte{}) &&
-		r.OpenBaoServerSPKISHA256 != baoDatabaseControllerPin(receipt.IssuerSPKI) &&
-		r.Assignment.ValidEnrollment(receipt.Scope, receipt.Generation, r.Assignment.ObservedAt, now)
+	digest, err := DatabaseEnrollmentReceiptSHA256(receipt)
+	if err != nil || r.Version != receipt.Version || !jwsv1.ValidJTI(r.Nonce) || r.OpenBaoServerSPKISHA256 == ([sha256.Size]byte{}) ||
+		r.OpenBaoServerSPKISHA256 == baoDatabaseControllerPin(receipt.IssuerSPKI) ||
+		!r.Assignment.ValidEnrollment(receipt.Scope, receipt.Generation, r.Assignment.ObservedAt, now) {
+		return false
+	}
+	if r.Version == DatabaseEnrollmentKubernetesVersion {
+		return r.FoundationAudit.validForReport(r, digest, now)
+	}
+	return r.FoundationAudit == (BaoDatabaseFoundationAuditWitness{})
 }
 
 func (r BaoDatabaseEnrollmentReportResponse) Valid(request BaoDatabaseEnrollmentReportRequest, started, now time.Time) bool {
-	if !request.Valid(now) || !r.Observation.Assignment.ValidEnrollment(request.Receipt.Scope, request.Receipt.Generation, started, now) ||
+	if !request.Valid(now) || (request.Version == DatabaseEnrollmentKubernetesVersion && !request.FoundationAudit.Available) ||
+		!r.Observation.Assignment.ValidEnrollment(request.Receipt.Scope, request.Receipt.Generation, started, now) ||
 		!r.Observation.Assignment.sameAssignment(request.Assignment) || r.Observation.OpenBaoServerSPKISHA256 != request.OpenBaoServerSPKISHA256 ||
 		r.Observation.IssuerSPKISHA256 != baoDatabaseControllerPin(request.Receipt.IssuerSPKI) {
 		return false
@@ -200,7 +208,13 @@ func sendBaoDatabaseEnrollmentReport(ctx context.Context, receipt DatabaseEnroll
 	}
 	request := BaoDatabaseEnrollmentReportRequest{Version: receipt.Version, Nonce: nonce.String(), Receipt: receipt,
 		OpenBaoServerSPKISHA256: serverSPKI, Assignment: before}
+	if receipt.Version == DatabaseEnrollmentKubernetesVersion {
+		request.FoundationAudit = observeDatabaseFoundationAudit(attempt, request)
+	}
 	sent := time.Now()
+	if attempt.Err() != nil || !request.Valid(sent) {
+		return dborderowner.ErrUnavailable
+	}
 	reply, err := post(attempt, request)
 	if err != nil || !reply.Valid(request, sent, time.Now()) {
 		return dborderowner.ErrUnavailable

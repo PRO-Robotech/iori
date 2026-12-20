@@ -137,7 +137,7 @@ func (cfg DatabaseEnrollmentObserverLogin) readKubernetesEnrollment(ctx context.
 	}
 	ctx, cancel := context.WithTimeout(ctx, dborderowner.DatabaseProviderProbeLifetime)
 	defer cancel()
-	bao, token, expiry, err := cfg.open(ctx, plan.roles[2])
+	bao, token, expiry, err := cfg.open(ctx, plan.roles[databaseKubernetesObserver])
 	if err != nil {
 		return none, err
 	}

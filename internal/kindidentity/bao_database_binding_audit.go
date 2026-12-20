@@ -5,19 +5,90 @@ package kindidentity
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 
 	"github.com/PRO-Robotech/iori/internal/dbordereffect"
 )
 
 const (
-	databaseBindingAuditDevice = "mvp"
-	databaseBindingAuditMount  = dbordereffect.OpenBaoAuditJournalMount
-	databaseBindingAuditDir    = dbordereffect.OpenBaoAuditJournalDir
-	databaseBindingAuditName   = dbordereffect.OpenBaoAuditJournalName
-	databaseBindingAuditFile   = dbordereffect.OpenBaoAuditJournalPath
+	databaseBindingAuditDevice   = "mvp"
+	databaseBindingAuditMount    = dbordereffect.OpenBaoAuditJournalMount
+	databaseBindingAuditDir      = dbordereffect.OpenBaoAuditJournalDir
+	databaseBindingAuditName     = dbordereffect.OpenBaoAuditJournalName
+	databaseBindingAuditFile     = dbordereffect.OpenBaoAuditJournalPath
+	databaseBindingAuditHashPath = "sys/audit-hash/" + databaseBindingAuditDevice
+
+	DatabaseBindingAuditRole     = "iori-database-audit"
+	DatabaseBindingAuditAudience = "iori://kind/" + DatabaseBindingAuditRole
 )
+
+func databaseBindingAuditHashIdentity() FoundationRole {
+	identity := databaseOfferReaderIdentity()
+	identity.Name = DatabaseBindingAuditRole
+	return identity
+}
+
+func databaseBindingAuditHashParameters() map[string]string {
+	parameters := databaseEnrollmentObserverParameters(DatabaseBindingAuditRole)
+	parameters["audience"] = DatabaseBindingAuditAudience
+	return parameters
+}
+
+func databaseBindingAuditHashPolicy() (string, error) {
+	permission := databaseEnrollmentACL{
+		Capabilities: []string{"update"},
+		Required:     []string{"input"},
+		Allowed:      map[string][]any{"input": {}},
+	}
+	policy, err := json.Marshal(map[string]any{"path": map[string]databaseEnrollmentACL{databaseBindingAuditHashPath: permission}})
+	return string(policy), err
+}
+
+// The foundation supplies the literal ACL. Only the platform role writer
+// can create its exact Kubernetes login role after the native policy check.
+func reconcileDatabaseBindingAuditHashRole(ctx context.Context, auditor, writer *http.Client) error {
+	read := func(path string) (map[string]any, error) { return readBaoAudit(ctx, auditor, path) }
+	if err := checkDatabaseBindingAuditHashPolicy(read); err != nil {
+		return err
+	}
+	role := databaseBindingAuditHashIdentity()
+	data, err := read(role.Path())
+	if errors.Is(err, errBaoAuditNotFound) && ctx.Err() == nil {
+		writeErr := createBaoFoundationRoleWithParameters(ctx, writer, role.Path(), databaseBindingAuditHashParameters())
+		data, err = read(role.Path())
+		if err != nil {
+			return errors.Join(writeErr, err)
+		}
+	}
+	if err != nil {
+		return err
+	}
+	return checkDatabaseBindingAuditHashRole(data)
+}
+
+func checkDatabaseBindingAuditHashPolicy(read func(string) (map[string]any, error)) error {
+	policy, err := databaseBindingAuditHashPolicy()
+	if err != nil {
+		return err
+	}
+	actual, err := read("sys/policies/acl/" + DatabaseBindingAuditRole)
+	if err != nil || actual["policy"] != policy || actual["expiration"] != nil ||
+		actual["allow_wildcards_in_identity_templates"] != false || actual["allow_slashes_in_identity_templates"] != false {
+		return errors.Join(errors.New("OpenBao database audit hash policy differs from its installed ACL"), err)
+	}
+	return nil
+}
+
+func checkDatabaseBindingAuditHashRole(data map[string]any) error {
+	expected := baoAuditRole{role: databaseBindingAuditHashIdentity(), audience: DatabaseBindingAuditAudience, ttl: databaseOfferReaderTTLSeconds}
+	if fields := expected.differentFields(data); len(fields) != 0 {
+		return fmt.Errorf("OpenBao database audit hash role has unexpected fields %v", fields)
+	}
+	return nil
+}
 
 // Bootstrap configures this header with the initial root token. Reconciliation
 // reads the two entries and withholds readiness if either one drifts.
@@ -37,11 +108,15 @@ func (b baoClient) configureDatabaseBindingAudit(ctx context.Context, token stri
 }
 
 func verifyDatabaseBindingAudit(read func(string) (map[string]any, error)) error {
+	return verifyPinnedDatabaseBindingAudit(read, databaseBindingAuditFile)
+}
+
+func verifyPinnedDatabaseBindingAudit(read func(string) (map[string]any, error), file string) error {
 	devices, err := read(dbordereffect.OpenBaoAuditDevicesPath)
 	if err != nil {
 		return err
 	}
-	if !dbordereffect.OpenBaoBindingAuditFileConfigured(devices, databaseBindingAuditDevice, databaseBindingAuditFile) {
+	if !dbordereffect.OpenBaoBindingAuditFileConfigured(devices, databaseBindingAuditDevice, file) {
 		return errors.New("OpenBao database binding audit file device is not enrolled")
 	}
 	header, err := read(dbordereffect.OpenBaoEffectAuditHeaderPath())

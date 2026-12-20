@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"reflect"
 	"strings"
@@ -17,7 +18,9 @@ import (
 	"github.com/PRO-Robotech/iori/internal/dbordereffect"
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
 	"github.com/PRO-Robotech/iori/internal/kindidentity"
+	"github.com/PRO-Robotech/iori/internal/spec"
 	"github.com/PRO-Robotech/iori/internal/store"
+	"github.com/PRO-Robotech/iori/internal/vaultkv"
 )
 
 func TestDatabaseEnrollmentReportsOnlyRemembersConfirmedReceipt(t *testing.T) {
@@ -207,4 +210,142 @@ func TestDatabaseEnrollmentReportsDoesNotRestoreStaleObservation(t *testing.T) {
 			t.Fatalf("new WAL observation disappeared: %v", err)
 		}
 	})
+}
+
+func TestDatabaseEnrollmentReportsScopesV2AuditWitnessAndRevocation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		first := newDatabaseEnrollmentReportReadback(t)
+		neighbor := first.Receipt.Scope
+		neighbor.Address.EnvironmentID = "ien-00000000000000002"
+		second := databaseEnrollmentReportAt(t, neighbor, "8d78bbfb-2615-4845-a8cf-6adf471efa06")
+		for _, fact := range []*DatabaseEnrollmentReportReadback{&first, &second} {
+			receipt := &fact.Receipt
+			manifest, digest, err := kindidentity.DatabaseKubernetesEnrollmentManifest(receipt.Scope, receipt.Generation)
+			if err != nil {
+				t.Fatal(err)
+			}
+			receipt.Version, receipt.Kubernetes, receipt.PlanSHA256 = kindidentity.DatabaseEnrollmentKubernetesVersion, &manifest, digest
+			receipt.AuthMount, receipt.AuthMountAccessor = kindidentity.FoundationAuthMount, "auth_kubernetes_one"
+			receipt.IssuerSPKI, receipt.Identities, fact.IssuerSPKISHA256 = "", nil, [sha256.Size]byte{}
+		}
+		reads := 0
+		service, err := newDatabaseEnrollmentReports(neighbor.InstallationID,
+			func(_ context.Context, scope dborderowner.Scope, generation string) (DatabaseEnrollmentReportReadback, error) {
+				reads++
+				for _, fact := range []DatabaseEnrollmentReportReadback{first, second} {
+					if fact.Receipt.Scope == scope && fact.Receipt.Generation == generation {
+						return databaseEnrollmentReportTestFresh(fact), nil
+					}
+				}
+				return DatabaseEnrollmentReportReadback{}, dborderowner.ErrDenied
+			},
+			kindidentity.DatabaseEnrollmentKubernetesVersion,
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		report := func(request kindidentity.BaoDatabaseEnrollmentReportRequest) error {
+			_, err := service.Report(t.Context(), request, time.Now())
+			return err
+		}
+		primary := databaseEnrollmentV2ReportTestRequest(t, first, "8d78bbfb-2615-4845-a8cf-6adf471efa07", true)
+		foreign := databaseEnrollmentV2ReportTestRequest(t, second, "8d78bbfb-2615-4845-a8cf-6adf471efa08", true)
+		for _, wrong := range []kindidentity.BaoDatabaseFoundationAuditWitness{{}, foreign.FoundationAudit} {
+			tampered := primary
+			tampered.FoundationAudit = wrong
+			if err := report(tampered); !errors.Is(err, dborderowner.ErrInvalid) || reads != 0 {
+				t.Fatalf("an unbound foundation witness reached the independent observer: %v", err)
+			}
+		}
+		for _, request := range []kindidentity.BaoDatabaseEnrollmentReportRequest{primary, foreign, primary} {
+			if err := report(request); err != nil {
+				t.Fatalf("the authenticated V2 report did not converge: %v", err)
+			}
+		}
+		confirm := func(request kindidentity.BaoDatabaseEnrollmentReportRequest, alter func(*dbordereffect.OpenBaoProviderEnrollmentQuery,
+			*kindidentity.DatabaseEnrollmentConfirmation)) (kindidentity.BaoDatabaseFoundationAuditWitness, error) {
+			r := request.Receipt
+			query := dbordereffect.OpenBaoProviderEnrollmentQuery{Scope: r.Scope, Class: spec.DatabaseClassPostgresSmall, Generation: r.Generation,
+				ServerSPKI: request.OpenBaoServerSPKISHA256, Audit: dbordereffect.OpenBaoAuditSource{DeviceID: "mvp",
+					NamespaceID: r.NamespaceID, MountAccessor: r.BindingAccessor, Vault: vaultkv.Endpoint{Namespace: r.Namespace, KVMount: r.BindingMount}}}
+			fact := databaseEnrollmentReportTestFresh(DatabaseEnrollmentReportReadback{Assignment: request.Assignment}).Assignment
+			if alter != nil {
+				alter(&query, &fact)
+			}
+			return service.ConfirmFoundationAudit(t.Context(), query, request.FoundationAudit.ReceiptSHA256, fact)
+		}
+		approved, err := confirm(primary, nil)
+		if err != nil || approved != primary.FoundationAudit {
+			t.Fatalf("replay or read changed the original audit deadline: %v", err)
+		}
+		if _, err := confirm(primary, func(q *dbordereffect.OpenBaoProviderEnrollmentQuery, _ *kindidentity.DatabaseEnrollmentConfirmation) {
+			q.Audit.NamespaceID = "other"
+		}); !errors.Is(err, dborderowner.ErrUnavailable) {
+			t.Fatalf("a foreign namespace reused the audit lease: %v", err)
+		}
+		if _, err := confirm(primary, func(_ *dbordereffect.OpenBaoProviderEnrollmentQuery, f *kindidentity.DatabaseEnrollmentConfirmation) {
+			f.WALGeneration++
+		}); !errors.Is(err, dborderowner.ErrUnavailable) {
+			t.Fatalf("a changed WAL reused the audit lease: %v", err)
+		}
+
+		time.Sleep(time.Millisecond)
+		unavailable := databaseEnrollmentV2ReportTestRequest(t, first, "8d78bbfb-2615-4845-a8cf-6adf471efa09", false)
+		if err := report(unavailable); !errors.Is(err, dborderowner.ErrUnavailable) {
+			t.Fatalf("an unavailable auditor received a positive response: %v", err)
+		}
+		if err := report(primary); !errors.Is(err, dborderowner.ErrUnavailable) {
+			t.Fatalf("an older report republished a revoked witness: %v", err)
+		}
+		if _, err := confirm(primary, nil); !errors.Is(err, dborderowner.ErrUnavailable) {
+			t.Fatalf("the provider retained a revoked witness: %v", err)
+		}
+		if _, err := confirm(foreign, nil); err != nil {
+			t.Fatalf("a revocation affected a neighboring provider: %v", err)
+		}
+
+		time.Sleep(time.Millisecond)
+		recovered := databaseEnrollmentV2ReportTestRequest(t, first, "8d78bbfb-2615-4845-a8cf-6adf471efa10", true)
+		if err := report(recovered); err != nil {
+			t.Fatalf("a fresh audit did not restore its exact provider: %v", err)
+		}
+		if err := report(unavailable); !errors.Is(err, dborderowner.ErrUnavailable) {
+			t.Fatalf("an old unavailable observation received a positive response: %v", err)
+		}
+		if _, err := confirm(recovered, nil); err != nil {
+			t.Fatalf("an older revocation removed a fresh lease: %v", err)
+		}
+		time.Sleep(recovered.FoundationAudit.ValidUntil().Sub(time.Now()))
+		if _, err := confirm(recovered, nil); !errors.Is(err, dborderowner.ErrUnavailable) {
+			t.Fatalf("an unrenewed lease survived expiration: %v", err)
+		}
+		if _, err := service.Read(t.Context(), recovered.Receipt.Scope, recovered.Receipt.Generation); !errors.Is(err, dborderowner.ErrUnavailable) {
+			t.Fatalf("the writer could read with an expired audit lease: %v", err)
+		}
+	})
+}
+
+func databaseEnrollmentV2ReportTestRequest(t *testing.T, fact DatabaseEnrollmentReportReadback, nonce string,
+	available bool,
+) kindidentity.BaoDatabaseEnrollmentReportRequest {
+	t.Helper()
+	request := databaseEnrollmentReportTestRequest(fact)
+	request.Version, request.Nonce = kindidentity.DatabaseEnrollmentKubernetesVersion, nonce
+	digest, err := kindidentity.DatabaseEnrollmentReceiptSHA256(request.Receipt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assignment, err := json.Marshal(databaseEnrollmentReportAuthorization(request.Assignment))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := request.Receipt
+	request.FoundationAudit = kindidentity.BaoDatabaseFoundationAuditWitness{
+		ReportNonce: nonce, DeviceID: "mvp", ReceiptSHA256: digest, OpenBaoServerSPKISHA256: request.OpenBaoServerSPKISHA256,
+		Namespace: r.Namespace, NamespaceID: r.NamespaceID, BindingMount: r.BindingMount, BindingAccessor: r.BindingAccessor,
+		AssignmentSHA256: sha256.Sum256(append([]byte("iori/database/openbao/foundation-audit-assignment/v2\x00"), assignment...)),
+		ObservedAt:       time.Now().UTC(),
+		Available:        available,
+	}
+	return request
 }

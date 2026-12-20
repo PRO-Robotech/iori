@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/dborderbridge"
+	"github.com/PRO-Robotech/iori/internal/dbordereffect"
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/kindidentity"
@@ -49,13 +50,15 @@ type DatabaseEnrollmentReports struct {
 }
 
 type databaseEnrollmentReportPin struct {
-	generation string
-	receipt    [sha256.Size]byte
-	serverSPKI [sha256.Size]byte
-	assignment kindidentity.DatabaseEnrollmentConfirmation
-	observedAt time.Time
-	expiresAt  time.Time
-	revoked    bool
+	version         int
+	generation      string
+	receipt         [sha256.Size]byte
+	serverSPKI      [sha256.Size]byte
+	assignment      kindidentity.DatabaseEnrollmentConfirmation
+	foundationAudit kindidentity.BaoDatabaseFoundationAuditWitness
+	observedAt      time.Time
+	expiresAt       time.Time
+	revoked         bool
 }
 
 func NewDatabaseEnrollmentReports(installation string, observe DatabaseEnrollmentReportObserver) (*DatabaseEnrollmentReports, error) {
@@ -88,6 +91,10 @@ func (s *DatabaseEnrollmentReports) Report(ctx context.Context, request kindiden
 	scope, generation := request.Receipt.Scope, request.Receipt.Generation
 	if scope.InstallationID != s.installation || request.Version != s.version {
 		return none, dborderowner.ErrDenied
+	}
+	if request.Version == kindidentity.DatabaseEnrollmentKubernetesVersion && !request.FoundationAudit.Available {
+		s.revokeFoundationAudit(request)
+		return none, dborderowner.ErrUnavailable
 	}
 	deadline := request.Assignment.ValidUntil
 	if until := started.Add(dborderowner.DatabaseProviderProbeLifetime); until.Before(deadline) {
@@ -128,8 +135,17 @@ func (s *DatabaseEnrollmentReports) Report(ctx context.Context, request kindiden
 	}
 	// A slower observer must never restore an older assignment, generation
 	// or WAL decision after a concurrent refresh or revocation.
-	next := databaseEnrollmentReportPin{generation: generation, receipt: digest, serverSPKI: readback.OpenBaoServerSPKISHA256,
-		assignment: observation, observedAt: readback.Assignment.ObservedAt, expiresAt: now.Add(databaseEnrollmentReportRetention)}
+	next := databaseEnrollmentReportPin{
+		version: request.Version, generation: generation, receipt: digest, serverSPKI: readback.OpenBaoServerSPKISHA256,
+		assignment: observation, foundationAudit: request.FoundationAudit, observedAt: readback.Assignment.ObservedAt,
+		expiresAt: now.Add(databaseEnrollmentReportRetention),
+	}
+	if found && current.version == kindidentity.DatabaseEnrollmentKubernetesVersion && current.sameAuthorization(next) &&
+		(next.foundationAudit.ObservedAt.Before(current.foundationAudit.ObservedAt) ||
+			(next.foundationAudit.ObservedAt.Equal(current.foundationAudit.ObservedAt) ||
+				next.foundationAudit.ReportNonce == current.foundationAudit.ReportNonce) && next.foundationAudit != current.foundationAudit) {
+		return none, dborderowner.ErrUnavailable
+	}
 	if found && (!hadPrevious || previous != current) {
 		if current.revoked || current.observedAt.After(next.observedAt) ||
 			current.observedAt.Equal(next.observedAt) && !current.sameAuthorization(next) {
@@ -156,7 +172,7 @@ func (s *DatabaseEnrollmentReports) Read(ctx context.Context, scope dborderowner
 	s.mu.Lock()
 	pin, found := s.pins[scope]
 	s.mu.Unlock()
-	if !found || pin.revoked || pin.generation != generation || !time.Now().Before(pin.expiresAt) {
+	if !found || pin.generation != generation || !pin.available(time.Now()) {
 		return none, dborderowner.ErrUnavailable
 	}
 	ctx, cancel := context.WithTimeout(ctx, dborderowner.DatabaseProviderProbeLifetime)
@@ -177,7 +193,7 @@ func (s *DatabaseEnrollmentReports) Read(ctx context.Context, scope dborderowner
 	defer s.mu.Unlock()
 	current, found := s.pins[scope]
 	now := time.Now()
-	if !found || current.revoked || !now.Before(current.expiresAt) || !now.Before(readback.Assignment.ValidUntil) || ctx.Err() != nil {
+	if !found || !current.available(now) || !now.Before(readback.Assignment.ValidUntil) || ctx.Err() != nil {
 		return none, dborderowner.ErrUnavailable
 	}
 	// An identical report can refresh retention during this read.
@@ -187,9 +203,65 @@ func (s *DatabaseEnrollmentReports) Read(ctx context.Context, scope dborderowner
 	return readback, nil
 }
 
+// ConfirmFoundationAudit provides the last independently accepted platform
+// witness for the current provider. Reads never renew the audit lease.
+func (s *DatabaseEnrollmentReports) ConfirmFoundationAudit(ctx context.Context, query dbordereffect.OpenBaoProviderEnrollmentQuery,
+	digest [sha256.Size]byte, assignment kindidentity.DatabaseEnrollmentConfirmation,
+) (kindidentity.BaoDatabaseFoundationAuditWitness, error) {
+	var none kindidentity.BaoDatabaseFoundationAuditWitness
+	if s == nil || ctx == nil || ctx.Err() != nil || query.Scope.InstallationID != s.installation {
+		return none, dborderowner.ErrUnavailable
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now()
+	pin, found := s.pins[query.Scope]
+	if !found || pin.version != kindidentity.DatabaseEnrollmentKubernetesVersion || !pin.available(now) || ctx.Err() != nil ||
+		pin.generation != query.Generation || pin.receipt != digest || pin.serverSPKI != query.ServerSPKI ||
+		pin.assignment != databaseEnrollmentReportAuthorization(assignment) ||
+		!assignment.ValidEnrollment(query.Scope, query.Generation, assignment.ObservedAt, now) ||
+		!pin.foundationAudit.ValidForProvider(query, digest, assignment, now) {
+		return none, dborderowner.ErrUnavailable
+	}
+	return pin.foundationAudit, nil
+}
+
+func (p databaseEnrollmentReportPin) available(now time.Time) bool {
+	return !p.revoked && now.Before(p.expiresAt) &&
+		(p.version != kindidentity.DatabaseEnrollmentKubernetesVersion || now.Before(p.foundationAudit.ValidUntil()))
+}
+
 func (p databaseEnrollmentReportPin) sameAuthorization(other databaseEnrollmentReportPin) bool {
 	p.expiresAt, p.observedAt = other.expiresAt, other.observedAt
+	p.foundationAudit = other.foundationAudit
 	return p == other
+}
+
+func (s *DatabaseEnrollmentReports) revokeFoundationAudit(request kindidentity.BaoDatabaseEnrollmentReportRequest) {
+	scope := request.Receipt.Scope
+	witness := request.FoundationAudit
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !time.Now().Before(request.Assignment.ValidUntil) {
+		return
+	}
+	pin, found := s.pins[scope]
+	assignment := databaseEnrollmentReportAuthorization(request.Assignment)
+	if found && pin.version == request.Version && pin.generation == request.Receipt.Generation &&
+		pin.receipt == witness.ReceiptSHA256 && pin.serverSPKI == request.OpenBaoServerSPKISHA256 &&
+		pin.assignment == assignment && !witness.ObservedAt.Before(pin.foundationAudit.ObservedAt) {
+		pin.foundationAudit = witness
+		s.pins[scope] = pin
+	}
+	if !found && len(s.pins) < databaseEnrollmentReportLimit {
+		// A matching positive report may already be in flight. Keep the
+		// revocation through its admission window.
+		s.pins[scope] = databaseEnrollmentReportPin{
+			version: request.Version, generation: request.Receipt.Generation, receipt: witness.ReceiptSHA256,
+			serverSPKI: request.OpenBaoServerSPKISHA256, assignment: assignment, foundationAudit: witness,
+			expiresAt: request.Assignment.ValidUntil,
+		}
+	}
 }
 
 func (s *DatabaseEnrollmentReports) revoke(scope dborderowner.Scope, expected databaseEnrollmentReportPin) {
@@ -240,7 +312,7 @@ func (r DatabaseEnrollmentReportReadback) validIssuer() bool {
 		return r.IssuerSPKISHA256 != zero && r.OpenBaoServerSPKISHA256 != r.IssuerSPKISHA256 &&
 			r.Receipt.IssuerSPKI == hex.EncodeToString(r.IssuerSPKISHA256[:])
 	case kindidentity.DatabaseEnrollmentKubernetesVersion:
-		return r.IssuerSPKISHA256 == zero && r.Receipt.IssuerSPKI == ""
+		return r.IssuerSPKISHA256 == zero && r.Receipt.IssuerSPKI == "" && r.Receipt.Kubernetes != nil
 	default:
 		return false
 	}

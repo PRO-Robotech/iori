@@ -207,6 +207,7 @@ func verifyDatabaseKubernetesEnrollmentReportV2(t *testing.T, readback BaoDataba
 		Version: DatabaseEnrollmentKubernetesVersion, Nonce: nonce,
 		Receipt: receipt, OpenBaoServerSPKISHA256: readback.OpenBaoServerSPKISHA256, Assignment: assignment,
 	}
+	request.FoundationAudit = databaseFoundationAuditWitness(request, digest, time.Now().UTC(), true)
 	reply := BaoDatabaseEnrollmentReportResponse{Request: request, Observation: BaoDatabaseEnrollmentReportObservation{
 		ReceiptSHA256: digest, OpenBaoServerSPKISHA256: request.OpenBaoServerSPKISHA256, Assignment: assignment,
 	}}

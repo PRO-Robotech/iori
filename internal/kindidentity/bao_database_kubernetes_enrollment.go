@@ -24,13 +24,23 @@ const (
 	databaseKubernetesAuthRead          = "sys/mounts/auth/" + FoundationAuthMount
 )
 
-// DatabaseEnrollmentKubernetesReceipt names the three exact control-plane
+const (
+	databaseKubernetesReader = iota
+	databaseKubernetesWriter
+	databaseKubernetesObserver
+	databaseKubernetesNamespaceReader
+	databaseKubernetesBindingMountReader
+)
+
+// DatabaseEnrollmentKubernetesReceipt names the exact control-plane
 // roles on the parent namespace's Kubernetes auth mount. It holds no tokens.
 type DatabaseEnrollmentKubernetesReceipt struct {
-	AuthNamespace string `json:"authNamespace"`
-	ReaderRole    string `json:"readerRole"`
-	WriterRole    string `json:"writerRole"`
-	ObserverRole  string `json:"observerRole"`
+	AuthNamespace        string `json:"authNamespace"`
+	ReaderRole           string `json:"readerRole"`
+	WriterRole           string `json:"writerRole"`
+	ObserverRole         string `json:"observerRole"`
+	NamespaceReadRole    string `json:"namespaceReadRole"`
+	BindingMountReadRole string `json:"bindingMountReadRole"`
 }
 
 type databaseKubernetesEnrollmentPlan struct {
@@ -38,7 +48,7 @@ type databaseKubernetesEnrollmentPlan struct {
 	generation    string
 	names         dbordereffect.OpenBaoDatabaseEnrollmentNames
 	namespacePath string
-	roles         [3]DatabaseEnrollmentKubernetesRole
+	roles         [5]DatabaseEnrollmentKubernetesRole
 	digest        string
 }
 
@@ -66,11 +76,18 @@ func planDatabaseKubernetesEnrollment(scope dborderowner.Scope, generation strin
 	readerName := databaseEnrollmentRoleNamePrefix + suffix + "-r"
 	writerName := databaseEnrollmentRoleNamePrefix + suffix + "-w"
 	observerName := databaseEnrollmentObserverPrefix + suffix
+	probeRoleName := func(path string) string {
+		pin := sha256.Sum256([]byte("iori/database/openbao/kubernetes-provider-read/v2\x00" + suffix + "\x00" + path))
+		return databaseEnrollmentObserverPrefix + hex.EncodeToString(pin[:16])
+	}
+	bindingMountPath := child + "/sys/mounts/" + databaseBindingMount
+	namespaceReaderName := probeRoleName(namespace)
+	bindingMountReaderName := probeRoleName(bindingMountPath)
 	reads := map[string]databaseEnrollmentACL{
 		namespace:                  databaseEnrollmentRead("sudo"),
 		databaseKubernetesAuthRead: databaseEnrollmentRead("sudo"),
 	}
-	for _, name := range [...]string{readerName, writerName, observerName} {
+	for _, name := range [...]string{readerName, writerName, observerName, namespaceReaderName, bindingMountReaderName} {
 		reads["sys/policies/acl/"+name] = databaseEnrollmentRead()
 		reads["auth/"+FoundationAuthMount+"/role/"+name] = databaseEnrollmentRead()
 	}
@@ -101,7 +118,15 @@ func planDatabaseKubernetesEnrollment(scope dborderowner.Scope, generation strin
 	if err != nil {
 		return none, err
 	}
-	roles := [3]DatabaseEnrollmentKubernetesRole{reader, writer, observer}
+	namespaceReader, err := newDatabaseEnrollmentObserverRole(namespaceReaderName, map[string]databaseEnrollmentACL{namespace: reads[namespace]})
+	if err != nil {
+		return none, err
+	}
+	bindingMountReader, err := newDatabaseEnrollmentObserverRole(bindingMountReaderName, map[string]databaseEnrollmentACL{bindingMountPath: reads[bindingMountPath]})
+	if err != nil {
+		return none, err
+	}
+	roles := [5]DatabaseEnrollmentKubernetesRole{reader, writer, observer, namespaceReader, bindingMountReader}
 	raw, err := json.Marshal(roles)
 	if err != nil {
 		return none, dborderowner.ErrInvalid
@@ -115,10 +140,12 @@ func planDatabaseKubernetesEnrollment(scope dborderowner.Scope, generation strin
 
 func (p databaseKubernetesEnrollmentPlan) manifest() DatabaseEnrollmentKubernetesReceipt {
 	return DatabaseEnrollmentKubernetesReceipt{
-		AuthNamespace: dbordereffect.DatabaseEnrollmentParentNamespace,
-		ReaderRole:    p.roles[0].Name,
-		WriterRole:    p.roles[1].Name,
-		ObserverRole:  p.roles[2].Name,
+		AuthNamespace:        dbordereffect.DatabaseEnrollmentParentNamespace,
+		ReaderRole:           p.roles[databaseKubernetesReader].Name,
+		WriterRole:           p.roles[databaseKubernetesWriter].Name,
+		ObserverRole:         p.roles[databaseKubernetesObserver].Name,
+		NamespaceReadRole:    p.roles[databaseKubernetesNamespaceReader].Name,
+		BindingMountReadRole: p.roles[databaseKubernetesBindingMountReader].Name,
 	}
 }
 
@@ -168,11 +195,11 @@ func ReconcileBaoDatabaseKubernetesEnrollment(ctx context.Context, cfg DatabaseE
 	if err := issuer.issue(ctx, plan.roles[:], checkCurrent); err != nil {
 		return none, err
 	}
-	reader, readerUntil, err := bao.loginDatabaseEnrollment(ctx, cfg.KubernetesJWT, before, plan.roles[0])
+	reader, readerUntil, err := bao.loginDatabaseEnrollment(ctx, cfg.KubernetesJWT, before, plan.roles[databaseKubernetesReader])
 	if err != nil {
 		return none, err
 	}
-	writer, writerUntil, err := bao.loginDatabaseEnrollment(ctx, cfg.KubernetesJWT, before, plan.roles[1])
+	writer, writerUntil, err := bao.loginDatabaseEnrollment(ctx, cfg.KubernetesJWT, before, plan.roles[databaseKubernetesWriter])
 	if err != nil {
 		return none, err
 	}

@@ -19,6 +19,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/dbordereffect"
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
 	"github.com/PRO-Robotech/iori/internal/fenceproof"
+	"github.com/PRO-Robotech/iori/internal/kindidentity"
 )
 
 func TestAssignmentDatabaseRuntimeWaitsForReportedEnrollment(t *testing.T) {
@@ -251,6 +252,11 @@ func (f *reportedAssignmentDatabaseRuntimeFixture) reportCurrent() {
 	fact, err := directory.confirmCurrent(ctx, f.owner.scope, f.generation)
 	if err != nil {
 		f.t.Fatal(err)
+	}
+	if request.Version == kindidentity.DatabaseEnrollmentKubernetesVersion {
+		current := f.readback
+		current.Assignment = fact
+		request = databaseEnrollmentV2ReportTestRequest(f.t, current, request.Nonce, true)
 	}
 	request.Assignment = fact
 	if _, err := directory.reports.Report(ctx, request, started); err != nil {
