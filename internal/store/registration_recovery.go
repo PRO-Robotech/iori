@@ -30,19 +30,31 @@ func (s *Store) ReadNativeRegistrationConfirmation(ctx context.Context, rpc, own
 	return receipt, err
 }
 
-// ClaimRegistrationWorkload keeps a single owner for starting the external
-// workload writes. The owner can replay the same claim from its own journal.
-// A different journal may recover the resulting enrollment through readback.
+// ClaimRegistrationWorkload authorizes only the first workload ServiceAccount
+// creation. The owning journal can replay its claim.
 func (s *Store) ClaimRegistrationWorkload(ctx context.Context, reservation Receipt, claim string) (bool, error) {
 	const query = `SELECT iori.claim_registration_workload($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`
-	var claimed bool
+	return s.claimRegistrationStage(ctx, query, reservation, claim)
+}
+
+// ClaimRegistrationFederation authorizes first federation for the exact
+// ServiceAccount and creation operation independently verified by the caller.
+// It can be claimed from a new journal once ServiceAccount creation was claimed.
+func (s *Store) ClaimRegistrationFederation(ctx context.Context, reservation Receipt, claim, serviceAccountID, serviceAccountOperationID string) (bool, error) {
+	const query = `SELECT iori.claim_registration_federation($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`
+	return s.claimRegistrationStage(ctx, query, reservation, claim, serviceAccountID, serviceAccountOperationID)
+}
+
+func (s *Store) claimRegistrationStage(ctx context.Context, query string, reservation Receipt, claim string, evidence ...any) (bool, error) {
+	args := append(reservation.Address.args(), reservation.ID, reservation.OwnerAccountID,
+		reservation.SubjectID, reservation.ClientID, reservation.RecoveryProfile, claim)
+	args = append(args, evidence...)
 	app := reservation.Address
 	app.EnvironmentID = ""
+	var claimed bool
 	err := s.protected(ctx, app, pgx.ReadCommitted, pgx.ReadWrite, func(tx pgx.Tx) (bool, error) {
-		err := tx.QueryRow(ctx, query, append(reservation.Address.args(), reservation.ID, reservation.OwnerAccountID,
-			reservation.SubjectID, reservation.ClientID, reservation.RecoveryProfile, claim)...).Scan(&claimed)
-		if err != nil {
-			return false, fmt.Errorf("claim registration workload: %w", err)
+		if err := tx.QueryRow(ctx, query, args...).Scan(&claimed); err != nil {
+			return false, fmt.Errorf("claim registration stage: %w", err)
 		}
 		return claimed, nil
 	})
