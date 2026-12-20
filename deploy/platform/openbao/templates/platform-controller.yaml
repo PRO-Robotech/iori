@@ -320,7 +320,7 @@ spec:
                   optional: true
                   items: [{key: ca.crt, path: webhook-ca.crt}]
               - secret:
-                  name: tls-iori-cnpg-operator-fence-signing
+                  name: tls-iori-cnpg-operator-fence-signer
                   optional: true
                   items: [{key: tls.key, path: operator-fence.key}]
         {{- end }}

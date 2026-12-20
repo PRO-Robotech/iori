@@ -1269,6 +1269,10 @@ def web_probe_metrics(receipt, env, start, end, after):
 CERTIFICATE_BINDINGS_SHA256 = "a3ef2094855dde83b53b936e84e015e5610681d77f7d073730a7673596cee0b2"
 
 
+DATABASE_CERTIFICATE_BINDINGS_SHA256 = "b57f820ab605d9ca00272a98081850bd5b3d3ead7ef111fcc56e92382e5b81de"
+TENANT_DATABASE_ISSUER = ("prt-cnpg", "bao-iori-cnpg-tenant-server")
+
+
 def certificate_bindings_digest(items):
     records = []
     for obj in items:
@@ -2247,9 +2251,14 @@ def verify_trust_manager_identity(pair):
                     "unexpected trust-manager webhook certificate profile")
 
 
-def verify_installed_certificates(items, managed=None):
+def verify_installed_certificates(items, managed=None, *, database=False):
     counts = {"prt-iori": 36, "prt-kaname": 9, "prt-openbao": 4, "prt-envoy": 4,
               "prt-cnpg": 1, "prt-zot": 2, "prt-oci-publish": 2, "prt-observability": 2, "prt-kyverno": 2}
+    if database:
+        counts.update({"prt-iori": 52, "prt-cnpg": 9, "prt-openbao": 8})
+    total = sum(counts.values())
+    unbound = {TENANT_DATABASE_ISSUER} if database else set()
+    expected_digest = DATABASE_CERTIFICATE_BINDINGS_SHA256 if database else CERTIFICATE_BINDINGS_SHA256
     issuers, references, leaves, outputs = set(), set(), set(), set()
     system, dynamic, trust_manager = [], [], []
     for obj in items:
@@ -2294,9 +2303,10 @@ def verify_installed_certificates(items, managed=None):
             role = "ca"
         require(name.startswith("tls-") and name.endswith("-" + role), f"{ns}/{name} differs from its certificate usage")
     verify_trust_manager_identity(trust_manager)
-    require(not any(counts.values()) and len(leaves) == len(outputs) == len(issuers) == 62 and issuers == references,
+    require(not any(counts.values()) and len(leaves) == len(outputs) == len(references) == total
+            and references.isdisjoint(unbound) and issuers == references | unbound,
             "unexpected certificate, output or issuer inventory")
-    require(len(system) == 2 * len(leaves) and certificate_bindings_digest(system) == CERTIFICATE_BINDINGS_SHA256,
+    require(len(system) == total + len(issuers) and certificate_bindings_digest(system) == expected_digest,
             "installed certificate identities, signing roles or output names differ from the Kind package")
     if managed:
         verify_managed_https_certificates(dynamic, managed)
@@ -2368,6 +2378,50 @@ def verify_admission_bundles(configs, root):
             require(bundle and bundle.strip() == root.encode("ascii").strip(),
                     f"expected the OpenBao root injected by cert-manager for {path}")
         require(not remaining, "missing Iori admission routes")
+
+
+CNPG_ADMISSION_REGISTRATION = "iori-controller-cnpg-create"
+CNPG_DRY_RUN_CONDITION_SHA256 = "0087350a2703fe0203c39b9828f92e5600d8db12f2f9eab4c60c7ac08319e6b6"
+
+
+def verify_cnpg_admission(read, root):
+    namespace = read("namespace", "prt-cnpg")
+    actor = read("serviceaccount", "iori-cnpg-qualification-capture", "-n", "prt-cnpg")
+    ns_uid, actor_uid = (obj["metadata"]["uid"] for obj in (namespace, actor))
+    require(ns_uid != actor_uid and all(MANAGED_HTTPS_UID.fullmatch(uid) for uid in (ns_uid, actor_uid))
+            and not any(obj["metadata"].get("deletionTimestamp") for obj in (namespace, actor))
+            and actor.get("automountServiceAccountToken") is False, "invalid CNPG qualification identity")
+    registration = read("validatingwebhookconfigurations.admissionregistration.k8s.io", CNPG_ADMISSION_REGISTRATION)
+    annotations = registration["metadata"]["annotations"]
+    require(registration["metadata"]["name"] == CNPG_ADMISSION_REGISTRATION
+            and annotations.get("cert-manager.io/inject-ca-from") == ADMISSION_SOURCE
+            and not {"cert-manager.io/inject-ca-from-secret", "cert-manager.io/inject-apiserver-ca"} & annotations.keys()
+            and len(registration["webhooks"]) == 1, "unexpected CNPG admission registration")
+    hook = registration["webhooks"][0]
+    client = hook["clientConfig"]
+    require(hook["name"] == "cnpg-create.iori.pro-robotech.io" and hook["failurePolicy"] == "Fail"
+            and hook["admissionReviewVersions"] == ["v1"] and hook["sideEffects"] == "NoneOnDryRun"
+            and hook["timeoutSeconds"] == 5 and hook["matchPolicy"] == "Exact"
+            and hook.get("objectSelector", {}) == {}
+            and hook["namespaceSelector"] == {"matchLabels": {"kubernetes.io/metadata.name": "prt-cnpg"}}
+            and hook["rules"] == [{"operations": ["CREATE"], "apiGroups": ["postgresql.cnpg.io"], "apiVersions": ["v1"],
+                                  "resources": ["clusters", "databases", "databaseroles"], "scope": "Namespaced"}]
+            and set(client) == {"service", "caBundle"} and client["service"] == {
+                "name": ADMISSION_SERVICE, "namespace": "prt-iori", "path": "/validate-cnpg-create", "port": 443},
+            "invalid CNPG admission targets or failure policy")
+    try:
+        bundle = base64.b64decode(client["caBundle"], validate=True)
+    except (ValueError, TypeError) as error:
+        raise AcceptanceFailure("invalid CNPG admission CA") from error
+    require(bundle and bundle.strip() == root.encode("ascii").strip(), "unexpected CNPG admission CA")
+    conditions = hook.get("matchConditions", [])
+    digest = hashlib.sha256(f"{ns_uid}/{actor_uid}".encode()).hexdigest()
+    require(len(conditions) == 1 and conditions[0].get("name") == "qualify-" + digest[:24],
+            "CNPG admission condition does not match the installed qualification identity")
+    expression = conditions[0].get("expression", "")
+    normalized = expression.replace(actor_uid, "__CAPTURE_UID__")
+    require(expression.count(actor_uid) == 1 and hashlib.sha256(normalized.encode()).hexdigest() == CNPG_DRY_RUN_CONDITION_SHA256,
+            "CNPG admission dry-run exception differs from the packaged rule")
 
 
 def verify_admission_control_plane(pods, daemonsets):
@@ -2505,6 +2559,7 @@ def verify_admission_transport(runner):
     configs = [read("get", kind.lower() + "s.admissionregistration.k8s.io", ADMISSION_SERVICE)
                for kind in ADMISSION_PATHS]
     verify_admission_bundles(configs, root)
+    verify_cnpg_admission(lambda *args: read("get", *args), root)
     # Complete a real HTTP exchange with no client key. GET cannot submit a review.
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     context.minimum_version = ssl.TLSVersion.TLSv1_2
@@ -2833,13 +2888,13 @@ class Acceptance:
         print("PASS OpenBao Kind acceptance", flush=True)
 
     def verify_certificate_inventory(self, managed_https_routes):
-        self.phase("verify 62 platform certificate pairs and the separate trust-manager webhook identity")
+        self.phase("verify the managed database PKI, platform identities and trust-manager webhook")
         certificates = self.read_kube("get", "certificates.cert-manager.io,issuers.cert-manager.io", "-A")["items"]
         if managed_https_routes:
             managed = expected_managed_https_certificates(lambda *args: self.read_kube("get", *args), managed_https_routes)
-            verify_installed_certificates(certificates, managed)
+            verify_installed_certificates(certificates, managed, database=True)
         else:
-            verify_installed_certificates(certificates)
+            verify_installed_certificates(certificates, database=True)
 
     def register_through_mailbox(self, attach):
         self.phase("register a fresh user through admin")

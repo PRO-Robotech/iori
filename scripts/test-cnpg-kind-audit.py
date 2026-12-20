@@ -135,8 +135,8 @@ class KindCNPGChartTests(fixture.NamespaceChartTests):
             "reader.spki.sha256", "verifier.spki.sha256", "target-server.spki.sha256", "wal-server.spki.sha256",
         })
         new_certs = {name for kind, ns, name in set(resources) - set(baseline) if kind == "Certificate" and ns == NAMESPACE}
-        self.assertEqual(new_certs, {"tls-iori-cnpg-audit-reader-server", "tls-iori-cnpg-audit-cut-signing", "tls-iori-cnpg-guard-lease-signing"})
-        lease = resources["Certificate", NAMESPACE, "tls-iori-cnpg-guard-lease-signing"]["spec"]
+        self.assertEqual(new_certs, {"tls-iori-cnpg-audit-reader-server", "tls-iori-cnpg-audit-cut-signer", "tls-iori-cnpg-guard-lease-signer"})
+        lease = resources["Certificate", NAMESPACE, "tls-iori-cnpg-guard-lease-signer"]["spec"]
         self.assertEqual(lease["privateKey"], {"algorithm": "Ed25519", "encoding": "PKCS8", "rotationPolicy": "Never"})
         self.assertEqual(lease["issuerRef"]["name"], "bao-iori-cnpg-guard-lease-signing")
 
@@ -183,7 +183,7 @@ class KindCNPGChartTests(fixture.NamespaceChartTests):
     def test_kind_audit_refuses_conflicting_modes_and_unverified_control_plane(self):
         self.render_kind_mode(kind_audit="true", error="managedQualification.kindAudit must be a boolean")
         legacy = self.render_kind_mode(kind_audit=False, legacy=True)
-        self.assertNotIn(("Certificate", NAMESPACE, "tls-iori-cnpg-guard-lease-signing"), legacy)
+        self.assertNotIn(("Certificate", NAMESPACE, "tls-iori-cnpg-guard-lease-signer"), legacy)
         self.assertNotIn(("ConfigMap", NAMESPACE, "iori-cnpg-kind-audit-config"), legacy)
         self.assertEqual({port["port"] for port in legacy["Service", NAMESPACE, CAPTURE]["spec"]["ports"]}, {18447, 18448, 18449})
         self.render_kind_mode(legacy=True, error="requires the managed cnpg release in prt-cnpg with cnpgNativeAudit disabled")

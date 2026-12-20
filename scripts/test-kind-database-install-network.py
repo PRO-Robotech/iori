@@ -7,6 +7,7 @@ from copy import deepcopy
 from importlib.util import module_from_spec, spec_from_file_location
 import json
 import os
+import sys
 from pathlib import Path
 import unittest
 from unittest.mock import patch
@@ -156,6 +157,53 @@ class KindDatabaseInstallNetworkTests(cnpg.KindCNPGChartTests):
         self.assertEqual(controller["databaseOrderAudit"]["itemReader"]["kindNode"]["name"], node)
         return openbao, cnpg_docs, iori
 
+    def assert_database_pki(self, openbao, cnpg_docs, iori):
+        # Use the actual three managed charts and the original packaged inventory
+        # for the other namespaces. The tenant Issuer is ready before any order.
+        script = fixture.SOURCE / "deploy/iori/tests"
+        with patch.object(sys, "path", [str(script), *sys.path]):
+            import test_accept_openbao_kind as profiles
+        admission = deepcopy(iori["ValidatingWebhookConfiguration", "iori-controller-cnpg-create"])
+        hook, = admission["webhooks"]
+        hook["objectSelector"] = {}
+        hook["clientConfig"]["caBundle"] = "cm9vdA=="
+        objects = {
+            ("namespace", "prt-cnpg"): {"metadata": {"uid": fixture.CNPG_NAMESPACE_UID}},
+            ("serviceaccount", CAPTURE, "-n", "prt-cnpg"): {"metadata": {"uid": ACTOR_UID},
+                                                            "automountServiceAccountToken": False},
+            ("validatingwebhookconfigurations.admissionregistration.k8s.io", "iori-controller-cnpg-create"): admission,
+        }
+        def read(*args):
+            return objects[args]
+
+        profiles.acceptance.verify_cnpg_admission(read, "root")
+        for field, value in (("failurePolicy", "Ignore"), ("namespaceSelector", {}),
+                             ("matchConditions", [hook["matchConditions"][0] | {"expression": "true"}]),
+                             ("clientConfig", hook["clientConfig"] | {"caBundle": "b3RoZXI="})):
+            with self.subTest(hook=field), patch.dict(hook, {field: value}), self.assertRaises(profiles.acceptance.AcceptanceFailure):
+                profiles.acceptance.verify_cnpg_admission(read, "root")
+
+        verify = profiles.acceptance.verify_installed_certificates
+        base = profiles.installed_profile()
+        changed = {"prt-openbao", "prt-cnpg", "prt-iori"}
+        items = [item for item in base if item["metadata"]["namespace"] not in changed]
+        for resources in (openbao, cnpg_docs, iori):
+            for (kind, *_), original in resources.items():
+                if kind in ("Certificate", "Issuer"):
+                    doc = deepcopy(original)
+                    doc["metadata"]["generation"] = 1
+                    doc["status"] = {"conditions": [{"type": "Ready", "status": "True", "observedGeneration": 1}]}
+                    items.append(doc)
+        system = verify(items, database=True)
+        self.assertEqual(sum(x["kind"] == "Certificate" for x in system), 90)
+        issuer, = [x for x in system if x["metadata"]["name"] == "bao-iori-cnpg-tenant-server"]
+        for wrong in (base, [item for item in items if item is not issuer], [*items, issuer]):
+            with self.assertRaises(profiles.acceptance.AcceptanceFailure):
+                verify(wrong, database=True)
+        issuer["spec"]["vault"]["auth"]["kubernetes"]["role"] = "bao-cnpg-webhook"
+        with self.assertRaises(profiles.acceptance.AcceptanceFailure):
+            verify(items, database=True)
+
     def assert_path(self, sender_namespace, sender_pod, sender_policy, recipient_namespace, recipient_pod, recipient_policy,
                     service, service_port):
         for pod, policy in ((sender_pod, sender_policy), (recipient_pod, recipient_policy)):
@@ -177,6 +225,7 @@ class KindDatabaseInstallNetworkTests(cnpg.KindCNPGChartTests):
     def test_nondefault_kind_install_order_and_network(self):
         node, address = "audit-lab-control-plane", "172.26.0.5"
         openbao, cnpg_docs, iori = self.render_stages(node, address)
+        self.assert_database_pki(openbao, cnpg_docs, iori)
         capture = cnpg_docs["Deployment", "prt-cnpg", CAPTURE]
         capture_policy = cnpg_docs["NetworkPolicy", "prt-cnpg", CAPTURE]
         platform = openbao["Deployment", PLATFORM]

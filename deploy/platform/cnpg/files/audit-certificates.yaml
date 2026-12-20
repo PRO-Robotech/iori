@@ -56,19 +56,22 @@ iori-cnpg-qualification-directory-client:
   persistent: true
   commonName: iori_database_qualification_capture_directory
 iori-cnpg-audit-cut-signing:
-  certificateName: tls-iori-cnpg-audit-cut-signing
+  certificateName: tls-iori-cnpg-audit-cut-signer
+  secretName: tls-iori-cnpg-audit-cut-signer
   authority: iori-signing
   algorithm: Ed25519
   persistent: true
   commonName: iori-cnpg-audit-cut-signing
 iori-cnpg-qualification-capture-signing:
-  certificateName: tls-iori-cnpg-qualification-capture-signing
+  certificateName: tls-iori-cnpg-qualification-capture-signer
+  secretName: tls-iori-cnpg-qualification-capture-signer
   authority: iori-signing
   algorithm: Ed25519
   persistent: true
   commonName: iori-cnpg-qualification-capture-signing
 iori-cnpg-guard-lease-signing:
-  certificateName: tls-iori-cnpg-guard-lease-signing
+  certificateName: tls-iori-cnpg-guard-lease-signer
+  secretName: tls-iori-cnpg-guard-lease-signer
   authority: iori-signing
   algorithm: Ed25519
   persistent: true

@@ -55,13 +55,14 @@ CERT_MANAGER = "system:serviceaccount:prt-cert-manager:cert-manager"
 # Expected namespace projections, independently of the live Bundle specs. All
 # authorities are also read centrally. The prt-openbao entry lists central-only issuers.
 NAMESPACE_AUTHORITIES = {
+    "prt-cnpg": "backend-servers native-admission-server proxy-client",
     "prt-kyverno": "zot-server",
     "prt-observability": "proxy-client",
     "prt-zot": "image-signing zot-server",
     "prt-oci-publish": "application-publisher-client application-publisher-server image-signing zot-server",
     "prt-iori": (
         "application-publisher-client application-publisher-server backend-servers candidate-client "
-        "controller-client d5-binding-client iori-postgres iori-signing "
+        "controller-client d5-binding-client d5-lease-client iori-postgres iori-signing "
         "kaname-internal kaname-login-edge kaname-server native-admission-server operator-client "
         "projection-client proxy-client public-gateway zot-server"
     ),
@@ -154,7 +155,7 @@ def openbao_bundle_plan():
     plan = {
         "trust-openbao-root": ("root.crt", "ca.crt", {"prt-iori", "prt-kaname", "prt-oci-publish", "prt-openbao", "prt-zot"}),
         "trust-openbao-server": ("openbao-server.ca.crt", "ca.crt", {"prt-envoy", "prt-iori", "prt-kaname", "prt-openbao"}),
-        "trust-iori-postgres-anchor": ("iori-postgres.anchor.crt", "ca.crt", {"prt-iori", "prt-openbao"}),
+        "trust-iori-postgres-anchor": ("iori-postgres.anchor.crt", "ca.crt", {"prt-cnpg", "prt-iori", "prt-openbao"}),
         "trust-kaname-postgres-anchor": ("kaname-postgres.anchor.crt", "ca.crt", {"prt-openbao"}),
     }
     for namespace, authorities in NAMESPACE_AUTHORITIES.items():
@@ -223,6 +224,8 @@ def verify_trust_catalogue(public, expected_keys):
     require(data.keys() == expected_keys and all(isinstance(pem, str) for pem in data.values()),
             "unexpected OpenBao trust source keys")
     annotations = meta["annotations"]
+    require(annotations.get("iori.pro-robotech.io/certificate-profile") == "iori-database",
+            "unexpected OpenBao certificate profile")
     require(annotations.get("iori.pro-robotech.io/openbao-pki-uid") == meta["uid"] and
             annotations.get("iori.pro-robotech.io/openbao-pki-sha256") == go_json_digest(data),
             "OpenBao trust source UID or digest differs")
@@ -364,7 +367,7 @@ def verify_openbao_serving_ca(read, objects, public):
 
 
 def verify(objects, requests, public, managed=None):
-    system = KIND["verify_installed_certificates"](objects, managed)
+    system = KIND["verify_installed_certificates"](objects, managed, database=True)
     require(public.get("immutable") is True, "mutable OpenBao PKI")
     data = public["data"]
     now = datetime.now(timezone.utc)
@@ -407,10 +410,11 @@ def verify(objects, requests, public, managed=None):
         print(ns, name, role, spec["secretName"])
     current_ca(leaves[BOOTSTRAP], leaves[BOOTSTRAP], now)
     leaves[INITIAL_SERVER].verify_directly_issued_by(leaves[BOOTSTRAP])
-    require(len(authorities) == len(set(authorities.values())) == 24 and
+    require(len(authorities) == len(set(authorities.values())) == 25 and
             not key_set.intersection(authorities.values()), "intermediate key reuse or unexpected issuer count")
-    require(count == {"client": 32, "server": 19, "peer": 3, "signer": 7, "ca": 1}, "unexpected certificate roles")
-    print("PASS 62 signed requests, 62 distinct keys, 24 intermediates, 60 OpenBao leaves and 2 bootstrap certificates")
+    require(count == {"client": 51, "server": 24, "peer": 3, "signer": 11, "ca": 1}, "unexpected certificate roles")
+    print(f"PASS {len(certs)} signed requests, {len(leaves)} distinct keys, {len(authorities)} intermediates, "
+          f"{len(leaves) - 2} OpenBao leaves and 2 bootstrap certificates")
     return leaves, root
 
 
@@ -637,7 +641,8 @@ def verify_native_admission_bundles(read, root):
     service = KIND["ADMISSION_SERVICE"]
     configs = [read(kind.lower() + "s.admissionregistration.k8s.io", service) for kind in KIND["ADMISSION_PATHS"]]
     KIND["verify_admission_bundles"](configs, root.public_bytes(Encoding.PEM).decode("ascii"))
-    print("PASS OpenBao CA injected into all six Iori admission routes")
+    KIND["verify_cnpg_admission"](read, root.public_bytes(Encoding.PEM).decode("ascii"))
+    print("PASS OpenBao CA injected into all seven Iori admission routes")
 
 
 def verify_iori_listeners(kube, read, leaves, root):

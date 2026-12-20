@@ -419,11 +419,12 @@ class HelmAssetInventoryTest(unittest.TestCase):
         previous = v74_inputs()[KIND_RUNBOOK]
         archived = restore_v72_kaname_image(previous)
         components = {name: {"digest": "sha256:" + "f" * 64} for name in HELM_INVENTORY["KIND_IMAGES"].values()}
-        for version in range(61, 77):
-            expected = current if version >= 75 else previous if version >= 73 else archived
+        v76 = v76_inputs()[KIND_RUNBOOK]
+        for version in range(61, 78):
+            expected = current if version >= 77 else v76 if version >= 75 else previous if version >= 73 else archived
             with self.subTest(version=version):
                 self._assert_installation_plan(expected.decode("utf-8"), components, version)
-                for other in (current, previous, archived):
+                for other in (current, v76, previous, archived):
                     if other != expected:
                         with self.assertRaisesRegex(ValueError, "unexpected Kind Helm install plan digest"):
                             HELM_INVENTORY["kind_runbook"](other.decode("utf-8"), REVISION, components, version)
@@ -4427,7 +4428,8 @@ class ReleaseComponentsTest(ReleaseComponentsFixture):
                 self.assertRegex(result.stderr, "invalid native component metadata|release evidence does not match bundle")
 
     def test_rejects_unknown_or_noninteger_versions(self):
-        for version in (77, "73", 73.0, True):
+        unsupported = max(HELM_INVENTORY["PLATFORM_CHARTS_SHA256"]) + 1
+        for version in (unsupported, "73", 73.0, True):
             with self.subTest(version=version):
                 self.metadata["version"] = version
                 self.update_bundle()

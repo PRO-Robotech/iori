@@ -283,19 +283,21 @@ class ManagedIssuerListenerTest(unittest.TestCase):
 
 
 class NativeAdmissionBundleTest(unittest.TestCase):
-    def test_checks_both_live_registrations_against_the_verified_root(self):
+    def test_checks_all_three_live_registrations_against_the_verified_root(self):
         configurations = [object(), object()]
         read = mock.Mock(side_effect=configurations)
         root = mock.Mock(public_bytes=mock.Mock(return_value=b"root-pem"))
         verify = mock.Mock()
-        with mock.patch.dict(PKI.KIND, verify_admission_bundles=verify), redirect_stdout(io.StringIO()) as log:
+        verify_cnpg = mock.Mock()
+        with mock.patch.dict(PKI.KIND, verify_admission_bundles=verify, verify_cnpg_admission=verify_cnpg), redirect_stdout(io.StringIO()) as log:
             PKI.verify_native_admission_bundles(read, root)
         self.assertEqual(read.call_args_list, [
             mock.call("mutatingwebhookconfigurations.admissionregistration.k8s.io", "iori-controller-native-create"),
             mock.call("validatingwebhookconfigurations.admissionregistration.k8s.io", "iori-controller-native-create"),
         ])
         verify.assert_called_once_with(configurations, "root-pem")
-        self.assertIn("all six Iori admission routes", log.getvalue())
+        verify_cnpg.assert_called_once_with(read, "root-pem")
+        self.assertIn("all seven Iori admission routes", log.getvalue())
 
 
 def helm_resource(kind, api_version, name, namespace, release, release_namespace):
@@ -344,6 +346,7 @@ class TrustDistributionTest(unittest.TestCase):
         public.update(immutable=True, data=data)
         public["metadata"]["annotations"].update({
             "iori.pro-robotech.io/openbao-pki-uid": public["metadata"]["uid"],
+            "iori.pro-robotech.io/certificate-profile": "iori-database",
             "iori.pro-robotech.io/openbao-pki-sha256": PKI.go_json_digest(data),
         })
         cls.documents = {("configmap", PKI.TRUST_SOURCE, "-n", PKI.TRUST_NAMESPACE): public,
@@ -376,7 +379,7 @@ class TrustDistributionTest(unittest.TestCase):
         base = yaml.safe_load(path.with_name("iori-base.yaml").read_text())
         self.assertEqual(len(base), len(set(base)))
         self.assertEqual(len(base), 36)
-        authorities = set()
+        authorities = {inventory["prt-iori"]["certificates"]["d5-lease-client"]["authority"]}
         for namespace, profile in inventory.items():
             certificates = profile["certificates"]
             roles = base if namespace == "prt-iori" else certificates
@@ -391,6 +394,11 @@ class TrustDistributionTest(unittest.TestCase):
         self.assertEqual(plan["bao-certificates-trust"], (
             "kaname-postgres.ca.crt", "kaname-postgres.ca.crt", {"prt-kaname", "prt-openbao"}))
         self.assertNotIn("trust-kaname-postgres", plan)
+        self.assertEqual({name for name, (_, _, targets) in plan.items() if "prt-cnpg" in targets},
+                         {"trust-native-admission-server", "trust-iori-postgres-anchor",
+                          "trust-backend-servers", "trust-proxy-client"})
+        self.assertEqual(plan["trust-d5-lease-client"], (
+            "d5-lease-client.ca.crt", "ca.crt", {"prt-iori", "prt-openbao"}))
         self.assertEqual(plan["trust-d5-binding-client"], (
             "d5-binding-client.ca.crt", "ca.crt", {"prt-iori", "prt-openbao"}))
 
@@ -406,7 +414,14 @@ class TrustDistributionTest(unittest.TestCase):
                                mock.call("bundles.trust.cert-manager.io"), mock.call("configmaps", "-A")])
         self.assertEqual(read.call_count, 3)
         self.assertIs(result, self.documents["configmap", PKI.TRUST_SOURCE, "-n", PKI.TRUST_NAMESPACE])
-        self.assertIn("29 Bundles and 67 exact ConfigMaps", log.getvalue())
+        self.assertIn("30 Bundles and 73 exact ConfigMaps", log.getvalue())
+
+    def test_rejects_the_base_profile_with_database_trust(self):
+        documents = deepcopy(self.documents)
+        public = documents["configmap", PKI.TRUST_SOURCE, "-n", PKI.TRUST_NAMESPACE]
+        del public["metadata"]["annotations"]["iori.pro-robotech.io/certificate-profile"]
+        with self.assertRaisesRegex(FAILURE, "unexpected OpenBao certificate profile"):
+            PKI.verify_trust_distribution(lambda *args: documents[args])
 
     def test_rejects_stale_projection_in_a_former_destination(self):
         documents = deepcopy(self.documents)

@@ -2001,9 +2001,9 @@ class NamespaceChartTests(unittest.TestCase):
         self.assertEqual(mounts, {"controller"})
         projected = next(v["projected"] for v in pod["volumes"] if v["name"] == "cnpg-writer-fence")
         self.assertEqual(projected["defaultMode"], 0o440)
-        self.assertIn({"secret": {"name": "tls-iori-cnpg-operator-fence-signing", "optional": True,
+        self.assertIn({"secret": {"name": "tls-iori-cnpg-operator-fence-signer", "optional": True,
                                   "items": [{"key": "tls.key", "path": "operator-fence.key"}]}}, projected["sources"])
-        certificate = docs["Certificate", "tls-iori-cnpg-operator-fence-signing"]["spec"]
+        certificate = docs["Certificate", "tls-iori-cnpg-operator-fence-signer"]["spec"]
         self.assertEqual(certificate["privateKey"], {"algorithm": "Ed25519", "encoding": "PKCS8", "rotationPolicy": "Never"})
         self.assertEqual(certificate["usages"], ["digital signature"])
         self.assertEqual(docs["Issuer", "bao-iori-cnpg-operator-fence-signing"]["spec"]["vault"]["path"],

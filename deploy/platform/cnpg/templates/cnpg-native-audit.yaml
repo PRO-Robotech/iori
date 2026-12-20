@@ -124,10 +124,10 @@ spec:
             sources:
               {{- $certificates | toYaml | nindent 14 }}
               - secret:
-                  name: tls-iori-cnpg-audit-cut-signing
+                  name: tls-iori-cnpg-audit-cut-signer
                   items: [{key: tls.key, path: cut.key}]
               - secret:
-                  name: tls-iori-cnpg-qualification-capture-signing
+                  name: tls-iori-cnpg-qualification-capture-signer
                   items: [{key: tls.key, path: capture.key}]
               - configMap:
                   name: trust-proxy-client

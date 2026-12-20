@@ -233,7 +233,7 @@ spec:
               {{- end }}
               {{- range $key, $role := dict "cut" "audit-cut" "capture" "qualification-capture" "lease" "guard-lease" }}
               - secret:
-                  name: tls-iori-cnpg-{{ $role }}-signing
+                  name: tls-iori-cnpg-{{ $role }}-signer
                   items: [{key: tls.key, path: {{ $key }}.key}]
               {{- end }}
               {{- range $stem, $trust := dict "client" "proxy-client" "backend" "backend-servers" "postgres" "iori-postgres-anchor" "webhook" "native-admission-server" }}

@@ -11,7 +11,7 @@
 {{- $databaseV2 := eq (.Values.certificateProfile | default "iori-base") "iori-database" -}}
 {{- if $databaseV2 -}}
   {{- $roles = concat $roles (list
-    (dict "name" "iori-cnpg-operator-fence-signing" "secret" "tls-iori-cnpg-operator-fence-signing" "authority" "iori-signing"
+    (dict "name" "iori-cnpg-operator-fence-signing" "secret" "tls-iori-cnpg-operator-fence-signer" "authority" "iori-signing"
       "port" 8200 "trustSecret" "openbao-serving-ca" "trustKey" "ca.crt" "rotation" "Never" "signing" true)
     (dict "name" "openbao-platform-database-server" "secret" "tls-openbao-platform-database-server" "authority" "backend-servers"
       "port" 8200 "trustSecret" "openbao-serving-ca" "trustKey" "ca.crt" "rotation" "Never"
