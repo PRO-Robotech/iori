@@ -107,7 +107,7 @@ def public_cnpg_owner(domain, namespace):
     }
 
 
-def trust_bundle_plan(inventory):
+def trust_bundle_plan(inventory, *, cnpg_audit=False):
     anchors = {}
     for namespace, profile in inventory.items():
         issuers = {"openbao-server", *profile.get("peerTrust", ()),
@@ -127,6 +127,9 @@ def trust_bundle_plan(inventory):
             if source != key:
                 raise AssertionError(f"multiple CA sources for {name}")
             consumers.update((namespace, "prt-openbao"))
+    if cnpg_audit:
+        for name in ("trust-backend-servers", "trust-proxy-client", "trust-iori-postgres-anchor"):
+            anchors[name][1].add("prt-cnpg")
     return {
         name: (key, sorted(namespace for namespace in consumers
                            if name not in UNUSED_TRUST_TARGETS.get(namespace, ())))
@@ -275,6 +278,9 @@ class NamespaceChartTests(unittest.TestCase):
                          {owner["metadata"]["name"]} if owner else set())
         if domain in ("cnpg", "zot", "envoy", "observability", "kyverno", "oci-publish"):
             expected = self.inventory[item.namespace]["certificates"]
+            if domain == "cnpg" and (values or {}).get("cnpgNativeAudit", {}).get("enabled"):
+                audit = yaml.safe_load((SOURCE / "deploy/platform/cnpg/files/audit-certificates.yaml").read_text())
+                expected = expected | audit
             self.assertEqual({name for kind, name in resources if kind == "Certificate"},
                              {c["certificateName"] for c in expected.values()})
         verify = ("Job", "bao-certificates-verify")
@@ -288,8 +294,11 @@ class NamespaceChartTests(unittest.TestCase):
         self.assertFalse({name for kind, name in resources if kind == "Job"} & removed)
         if domain not in ("cert-manager", "trust-manager"):
             profile = (values or {}).get("certificateProfile") if domain in {"iori", "openbao"} else None
+            if domain not in {"iori", "openbao"}:
+                source = self.server.documents[trust.SOURCE]
+                profile = source["metadata"]["annotations"].get("iori.pro-robotech.io/certificate-profile")
             inventory = {"full": self.full_inventory, "iori-database": self.database_inventory}.get(profile, self.inventory)
-            self.assert_trust_target_writer(resources, item.namespace, inventory)
+            self.assert_trust_target_writer(resources, item.namespace, inventory, cnpg_audit=profile == "iori-database")
             if domain in CERTIFICATE_VERIFY_RELEASES:
                 self.assert_verifier_ca_projections(resources[verify], item.namespace, inventory)
         jobs = {(name, doc["spec"].get("completions", 1)) for (kind, name), doc in resources.items()
@@ -314,8 +323,8 @@ class NamespaceChartTests(unittest.TestCase):
         projections = next(v for v in volumes if v["name"] == "certificates")["projected"]["sources"]
         self.assertEqual([p["configMap"] for p in projections if "configMap" in p], expected)
 
-    def assert_trust_target_writer(self, resources, namespace, inventory):
-        plan = trust_bundle_plan(inventory)
+    def assert_trust_target_writer(self, resources, namespace, inventory, *, cnpg_audit=False):
+        plan = trust_bundle_plan(inventory, cnpg_audit=cnpg_audit)
         for (kind, name), doc in resources.items():
             for ref in configmap_references(doc):
                 target = ref.get("name")
