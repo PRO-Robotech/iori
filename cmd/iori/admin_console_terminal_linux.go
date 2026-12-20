@@ -190,6 +190,21 @@ func (t *adminConsoleTerminal) ReadLine(mode string) ([]byte, error) {
 					cursor += len(sequence)
 				}
 			}
+		case b == '\t' && visible && !quoted && !t.pasting && cursor == used && t.inputQueueEmpty():
+			// Complete only a visible command typed at this prompt. Private
+			// frames and queued or pasted data keep their original bytes.
+			if adminConsoleVisiblePrefix(line[:used]) == used {
+				suffix, choices := consoleCompletion(string(line[:used]))
+				if len(suffix) <= len(line)-2-used {
+					used += copy(line[used:], suffix)
+					cursor = used
+				}
+				if choices != "" {
+					if _, err := io.WriteString(t.output, "\r\n"+choices+"\r\n"); err != nil {
+						return nil, err
+					}
+				}
+			}
 		case b == t.controls[unix.VLNEXT] && !quoted && !t.pasting:
 			quoted = true
 		case b == t.controls[unix.VWERASE] && !quoted && !t.pasting:

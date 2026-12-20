@@ -32,6 +32,7 @@ import (
 )
 
 const usage = `Usage:
+  iori completion bash
   iori version [--client] [-o table|json]
   iori profile set NAME --trust-file PATH [--api-url HTTPS_ORIGIN --portal-url HTTPS_ORIGIN] [--ca-file PATH]
   iori profile set NAME --api-url HTTPS_ORIGIN --portal-url HTTPS_ORIGIN [--ca-file PATH]
@@ -186,6 +187,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 				fmt.Fprintln(stderr, "Run this command in the installed console. Connect with iori admin attach --port PORT console. Use iori admin attach --help for connection details.")
 				return 2
 			}
+		case "completion":
+			return runCompletion(args[1:], stdout, stderr)
 		case "version", "--version":
 			return runVersion(args[1:], localHelp, stdout, stderr)
 		case "help":

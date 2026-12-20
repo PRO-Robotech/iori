@@ -117,7 +117,7 @@ func showHelp(args []string, mode helpMode, stdout, stderr io.Writer) int {
 		if !ok {
 			continue
 		}
-		if inside && (strings.HasPrefix(command, "admin ") || strings.HasPrefix(command, "kubelet-") || strings.HasPrefix(command, "profile ")) {
+		if inside && (strings.HasPrefix(command, "completion ") || strings.HasPrefix(command, "admin ") || strings.HasPrefix(command, "kubelet-") || strings.HasPrefix(command, "profile ")) {
 			continue
 		}
 		if action, ok := strings.CutPrefix(command, "auth "); inside && ok {
@@ -156,6 +156,8 @@ func showHelp(args []string, mode helpMode, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "Repeat the exact command after an interruption. Use a new env create intent file to reserve the same name again.")
 	}
 	switch prefix {
+	case "completion", "completion bash":
+		fmt.Fprintln(stdout, "In Bash, run source <(iori completion bash). Press Tab for command names and resource types. Completion works offline and never reads credentials.")
 	case "version":
 		fmt.Fprintln(stdout, "Show the revision, platform and Go version of this CLI without contacting the API. Compare gitCommit with sourceRevision in release.json.")
 	case "profile", "profile set":

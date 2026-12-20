@@ -1,0 +1,150 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package main
+
+import (
+	"fmt"
+	"io"
+	"slices"
+	"strings"
+)
+
+// Only fixed words are eligible. No lookup of IDs, user profiles or files.
+// The local shell and the attached console share the application vocabulary.
+func completionWords(attached bool) map[string]string {
+	words := map[string]string{
+		"":          "account app apply audit auth config context copy delete deploy describe env get grant help image logs member operation project promote resume rollback secret spec start status stop top version wait",
+		"account":   "create status",
+		"app":       "create list",
+		"audit":     "list",
+		"auth":      "login status",
+		"config":    "confirm-registration create delete get list update",
+		"context":   "clear current use",
+		"describe":  "app database env",
+		"env":       "assign create list",
+		"get":       "account accounts app apps assignment config configs databases env envs events grant grants member project projects revision revisions secret secrets",
+		"grant":     "create revoke",
+		"image":     "import",
+		"logs":      "app build db env ingress",
+		"member":    "invite status",
+		"operation": "get",
+		"project":   "create status",
+		"secret":    "confirm-registration create delete get list read update",
+		"spec":      "export history show validate",
+		"top":       "env",
+	}
+	if attached {
+		words[""] += " exit put web workload"
+		words["project"] += " grant list"
+		words["web"] = "check"
+		words["workload"] = "get grant revoke"
+	} else {
+		words[""] += " admin completion profile"
+		words["admin"] = "attach"
+		words["completion"] = "bash"
+		words["auth"] += " recover register verify-email"
+		words["profile"] = "set"
+	}
+	// Local setup and prompt controls do not have help topics.
+	words["help"] = strings.Join(slices.DeleteFunc(strings.Fields(words[""]), func(word string) bool {
+		return word == "put" || word == "exit" || word == "help" || word == "admin"
+	}), " ")
+	return words
+}
+
+// Apply a unique match or the shared prefix. Return a menu only when the
+// current prefix cannot be extended. Never include the input in the menu.
+func consoleCompletion(line string) (string, string) {
+	line = strings.TrimLeft(line, " \t")
+	if strings.HasPrefix(line, "iori ") {
+		line = strings.TrimLeft(line[5:], " \t")
+	}
+	verb, prefix, found := strings.Cut(line, " ")
+	if !found {
+		verb, prefix = "", verb
+	}
+	prefix = strings.TrimLeft(prefix, " \t")
+	var matches []string
+	for _, word := range strings.Fields(completionWords(true)[verb]) {
+		if strings.HasPrefix(word, prefix) {
+			matches = append(matches, word)
+		}
+	}
+	switch len(matches) {
+	case 0:
+		return "", ""
+	case 1:
+		return matches[0][len(prefix):] + " ", ""
+	}
+	slices.Sort(matches)
+	common := matches[0]
+	for !strings.HasPrefix(matches[len(matches)-1], common) {
+		common = common[:len(common)-1]
+	}
+	if len(common) > len(prefix) {
+		return common[len(prefix):], ""
+	}
+	return "", strings.Join(matches, "  ")
+}
+
+func runCompletion(args []string, stdout, stderr io.Writer) int {
+	if len(args) == 1 && (args[0] == "--help" || args[0] == "-h") ||
+		len(args) == 2 && args[0] == "bash" && (args[1] == "--help" || args[1] == "-h") {
+		return showHelp([]string{"completion"}, localHelp, stdout, stderr)
+	}
+	if len(args) != 1 || args[0] != "bash" {
+		fmt.Fprintln(stderr, "Usage: iori completion bash")
+		return 2
+	}
+	words := completionWords(false)
+	keys := make([]string, 0, len(words))
+	for key := range words {
+		if key != "" {
+			keys = append(keys, key)
+		}
+	}
+	slices.Sort(keys)
+	// Bash expands compgen -W arguments. Use literal words and prefix
+	// comparisons only, never evaluate a command line or invoke the CLI.
+	var script strings.Builder
+	script.WriteString(`# Bash completion for Iori
+_iori_complete() {
+    local cur="${COMP_WORDS[COMP_CWORD]}" word choices=''
+    COMPREPLY=()
+    case "$COMP_CWORD" in
+        1) choices='` + words[""] + `' ;;
+        2) case "${COMP_WORDS[1]}" in
+`)
+	for _, key := range keys {
+		fmt.Fprintf(&script, "            %s) choices='%s' ;;\n", key, words[key])
+	}
+	script.WriteString(`           esac ;;
+        3) if [[ ${COMP_WORDS[1]} == admin && ${COMP_WORDS[2]} == attach ]]; then
+               choices='--port auth console register'
+           fi ;;
+        4) if [[ ${COMP_WORDS[1]} == admin && ${COMP_WORDS[2]} == attach && ${COMP_WORDS[3]} == auth ]]; then
+               choices='recover register verify-email'
+           fi ;;
+        5) if [[ ${COMP_WORDS[1]} == admin && ${COMP_WORDS[2]} == attach && ${COMP_WORDS[3]} == --port ]]; then
+               choices='auth console register'
+           fi ;;
+        6) if [[ ${COMP_WORDS[1]} == admin && ${COMP_WORDS[2]} == attach && ${COMP_WORDS[3]} == --port && ${COMP_WORDS[5]} == auth ]]; then
+               choices='recover register verify-email'
+           fi ;;
+    esac
+    for word in $choices; do
+        if [[ $word == "$cur"* ]]; then
+            COMPREPLY+=("$word")
+        fi
+    done
+    return 0
+}
+complete -F _iori_complete iori
+`)
+	if _, err := io.WriteString(stdout, script.String()); err != nil {
+		fmt.Fprintln(stderr, "Could not write Bash completion.")
+		return 1
+	}
+	return 0
+}

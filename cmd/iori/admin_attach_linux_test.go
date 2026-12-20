@@ -156,6 +156,13 @@ func TestAdminAttachConsoleTerminalEditsCommandsAndProtectsTypeahead(t *testing.
 			t.Fatal("could not write terminal input")
 		}
 	}
+	// Tab changes only a new visible command. A menu does not submit a
+	// request, and another Tab must leave a private argument untouched.
+	writeTerminal("get dat\t")
+	readAdminRegistrationTestPTY(t, master, &output, "get databases ")
+	writeTerminal("\x15auth \t")
+	readAdminRegistrationTestPTY(t, master, &output, "login  status")
+	writeTerminal("\x15")
 	// Repair a typo in the middle, then delete a typo at the end. Reading
 	// this before Enter verifies that the editor displays as the user types.
 	writeTerminal("get " + "projct" + "\x1b[D\x1b[De\x1b[F " + projectID + "q\x7f")
@@ -172,7 +179,7 @@ func TestAdminAttachConsoleTerminalEditsCommandsAndProtectsTypeahead(t *testing.
 	output.Reset()
 	readAdminRegistrationTestPTY(t, master, &output, "\niori> ")
 	_, _ = transcript.Write(output.Bytes())
-	writeTerminal("member invite --email=" + address)
+	writeTerminal("member invite --email=" + address + "\t")
 	readAdminRegistrationTestPTY(t, master, &transcript, "member invite --email=*")
 	writeTerminal("\r")
 	output.Reset()
@@ -180,11 +187,11 @@ func TestAdminAttachConsoleTerminalEditsCommandsAndProtectsTypeahead(t *testing.
 	_, _ = transcript.Write(output.Bytes())
 	// One write starts a file, supplies the contents and terminator, then
 	// leaves an ordinary command in the batch. The latter stays hidden.
-	writeTerminal("\x1b[200~put private.txt\r" + password + "\r.\rget project " + queuedID + "\rhelp\r\x1b[201~")
+	writeTerminal("\x1b[200~put private.txt\r" + password + "\tget dat\t\r.\rget project " + queuedID + "\rhelp\r\x1b[201~")
 	output.Reset()
 	readAdminRegistrationTestPTY(t, master, &output, "\r\x1b[2Kiori> ")
 	marker := waitForAdminTerminalFile(t, root, "private.txt")
-	if marker != password+"\n" {
+	if marker != password+"\tget dat\t\n" {
 		t.Fatal("the terminal changed protected file contents")
 	}
 	// Confirm visibility before Enter after the multiline paste. Clear
@@ -292,6 +299,17 @@ func TestAdminAttachConsoleTerminalEditsCommandsAndProtectsTypeahead(t *testing.
 		t.Fatal("the console did not restore the original terminal settings")
 	}
 	waitAdminTunnelWorkspaceClean(t, root)
+}
+
+func TestConsoleCompletionCanBeDisplayed(t *testing.T) {
+	for verb, list := range completionWords(true) {
+		for _, name := range strings.Fields(list) {
+			cmd := strings.TrimSpace(verb + " " + name)
+			if adminConsoleVisiblePrefix([]byte(cmd)) != len(cmd) {
+				t.Errorf("completion obscured %q", cmd)
+			}
+		}
+	}
 }
 
 func TestAdminConsoleVisibleRegistrationValues(t *testing.T) {

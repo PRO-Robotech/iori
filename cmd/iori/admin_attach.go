@@ -27,6 +27,7 @@ const adminAttachUsage = `Usage:
 
 The site operator provides a loopback-only Kubernetes port-forward to iori-admin-0 on the client machine.
 The default local port 17240 carries the admin connection. Local port 48123 carries the browser sign-in callback.
+Press Tab at the console prompt to complete commands and resource types.
 The terminal shows ordinary console commands and hides private input.
 The Kind test mailbox assigns and verifies a synthetic email. Enter only the password.`
 
