@@ -61,6 +61,7 @@ type NativeOpenBaoAuthorities struct {
 	Broker                  dbordereffect.OpenBaoBrokerConfig
 	NativeIssuer            dbordereffect.OpenBaoBindingNativeIssuerConfig
 	Enrollment              dbordereffect.OpenBaoBindingEnrollmentReaderConfig
+	InitialWriteTimeout     time.Duration
 	Material                dbordereffect.CNPGMaterialConfig
 	Current                 dbordereffect.OpenBaoCurrentConfig
 	Observer                dbordereffect.OpenBaoBindingObserverConfig
@@ -225,7 +226,7 @@ func openNativeOpenBao(cfg NativeOpenBaoAuthorities, owner dborderowner.Config, 
 	if err != nil {
 		return nil, err
 	}
-	nativeIssuer, err := openNativeIssuer(cfg, registry, fence)
+	nativeIssuer, err := openNativeIssuer(cfg, registry, fence, &brokerCfg)
 	if err != nil {
 		return nil, err
 	}
@@ -285,7 +286,7 @@ func signBindingPermitUntil(
 }
 
 func openNativeIssuer(cfg NativeOpenBaoAuthorities, registry *dborderowner.Store,
-	fence *dborderowner.EffectFence,
+	fence *dborderowner.EffectFence, broker *dbordereffect.OpenBaoBrokerConfig,
 ) (*dbordereffect.OpenBaoBindingIssuer, error) {
 	readerCfg := cfg.Enrollment
 	readerCfg.ExpectedBinding = registry.ExpectedBinding
@@ -310,6 +311,11 @@ func openNativeIssuer(cfg NativeOpenBaoAuthorities, registry *dborderowner.Store
 		}
 		return dbordereffect.OpenBaoBindingNativeEnrollment{Query: query, Role: readback.Lease.Role, Policy: readback.Lease.Policy,
 			ValidUntil: until, Enrollment: readback.Enrollment}, nil
+	}
+	if cfg.InitialWriteTimeout != 0 {
+		if err := dbordereffect.BindOpenBaoInitialWrite(broker, &issueCfg, reader, cfg.Current.AttestSource, cfg.InitialWriteTimeout); err != nil {
+			return nil, err
+		}
 	}
 	native, err := dbordereffect.NewOpenBaoBindingNativeIssuer(issueCfg)
 	if err != nil {

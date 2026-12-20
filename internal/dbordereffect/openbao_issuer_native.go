@@ -77,6 +77,7 @@ type OpenBaoBindingNativeIssuerConfig struct {
 	CreateCredential  OpenBaoBindingNativeCredentialSource
 	LookupCredential  OpenBaoBindingNativeCredentialSource
 	AuditCredential   OpenBaoBindingNativeCredentialSource
+	initialWrite      *openBaoInitialWrite
 }
 
 type OpenBaoBindingNativeIssuer struct {
@@ -165,7 +166,15 @@ func (i *OpenBaoBindingNativeIssuer) Issue(ctx context.Context, claim OpenBaoBin
 		enrollment.Policy == "default" || enrollment.Policy == "root" || !time.Now().Before(enrollment.ValidUntil) {
 		return credential, issuance, bindingPortError(err)
 	}
-	deadline = earlierOpenBaoTime(deadline, enrollment.ValidUntil)
+	if i.config.initialWrite == nil {
+		deadline = earlierOpenBaoTime(deadline, enrollment.ValidUntil)
+	} else {
+		// Attest the mint under the current readback. Only the paired broker
+		// can use the resulting token, after rechecking the generation.
+		var cancelEnrollment context.CancelFunc
+		ctx, cancelEnrollment = context.WithDeadline(ctx, enrollment.ValidUntil)
+		defer cancelEnrollment()
+	}
 	createPath := openBaoNativeCreate + enrollment.Role
 	auditPath := openBaoNativeAudit + i.config.AuditDevicePath
 	namespace := query.Source.Vault.Namespace

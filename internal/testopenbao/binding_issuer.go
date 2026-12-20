@@ -38,6 +38,7 @@ type BindingRouteCredential struct {
 type BindingIssuerFixture struct {
 	*Fixture
 	MountAccessor                          string
+	NamespaceID                            string
 	ServerSPKISHA256                       [sha256.Size]byte
 	Role, Policy, AuditDevice              string
 	Create, Lookup, Audit                  BindingRouteCredential
@@ -47,12 +48,22 @@ type BindingIssuerFixture struct {
 // OpenBindingIssuer starts the disposable TLS fixture with a real file audit
 // device, empty KV v2 mount and role confined to the exact initial data path.
 func OpenBindingIssuer(t *testing.T, mount, dataPath, correlationHeader string) *BindingIssuerFixture {
+	return openBindingIssuer(t, mount, dataPath, correlationHeader, "", "", bindingIssuerRole, bindingIssuerPolicy)
+}
+
+// OpenScopedBindingIssuer creates the same one-use route in a real child
+// namespace with an independently observed native ID and generation.
+func OpenScopedBindingIssuer(t *testing.T, mount, dataPath, correlationHeader, namespace, generation, role string) *BindingIssuerFixture {
+	return openBindingIssuer(t, mount, dataPath, correlationHeader, namespace, generation, role, role)
+}
+
+func openBindingIssuer(t *testing.T, mount, dataPath, correlationHeader, namespace, generation, roleName, policyName string) *BindingIssuerFixture {
 	t.Helper()
 	binary := os.Getenv("IORI_OPENBAO_NATIVE_BINARY")
 	if binary == "" {
 		t.Skip("set IORI_OPENBAO_NATIVE_BINARY to run against isolated OpenBao 2.7.3")
 	}
-	endpoint := vaultkv.Endpoint{Origin: "https://127.0.0.1", KVMount: mount, AuthMode: vaultkv.AuthProtectedOAuth}
+	endpoint := vaultkv.Endpoint{Origin: "https://127.0.0.1", KVMount: mount, Namespace: namespace, AuthMode: vaultkv.AuthProtectedOAuth}
 	ref := workloaddelivery.Reference{Path: dataPath, Version: "1"}
 	if endpoint.Validate() != nil || !ref.Valid() || !strings.HasPrefix(dataPath, mount+"/data/") ||
 		http.CanonicalHeaderKey(correlationHeader) != "X-Iori-Database-Effect-Request" {
@@ -76,8 +87,21 @@ func OpenBindingIssuer(t *testing.T, mount, dataPath, correlationHeader string) 
 	endpoint.Origin = b.origin
 	b.Endpoint = endpoint
 	pin := b.readBindingServerPin()
-	b.admin(http.MethodPost, "sys/mounts/"+mount, map[string]any{"type": "kv", "options": map[string]string{"version": "2"}})
-	mounts, _ := b.admin(http.MethodGet, "sys/mounts", nil)["data"].(map[string]any)
+	namespaceID, prefix := "root", ""
+	if namespace != "" {
+		parent, child, ok := strings.Cut(namespace, "/")
+		if !ok || parent == "" || child == "" || strings.Contains(child, "/") || generation == "" {
+			t.Fatal("the scoped native fixture requires one child namespace and generation")
+		}
+		b.admin(http.MethodPost, "sys/namespaces/"+parent, map[string]any{})
+		namespacePath := parent + "/sys/namespaces/" + child
+		b.admin(http.MethodPost, namespacePath, map[string]any{"custom_metadata": map[string]string{"iori_database_generation": generation}})
+		namespaceID = b.requireString(b.admin(http.MethodGet, namespacePath, nil), "data", "id")
+		prefix = namespace + "/"
+	}
+	b.admin(http.MethodPost, prefix+"sys/mounts/"+mount, map[string]any{"type": "kv", "options": map[string]string{"version": "2"}})
+	b.admin(http.MethodPost, prefix+mount+"/config", map[string]bool{"cas_required": true})
+	mounts, _ := b.admin(http.MethodGet, prefix+"sys/mounts", nil)["data"].(map[string]any)
 	mountInfo, _ := mounts[mount+"/"].(map[string]any)
 	mountAccessor, _ := mountInfo["accessor"].(string)
 	if mountAccessor == "" || mountInfo["type"] != "kv" {
@@ -85,25 +109,25 @@ func OpenBindingIssuer(t *testing.T, mount, dataPath, correlationHeader string) 
 	}
 	b.admin(http.MethodPost, "sys/config/auditing/request-headers/"+strings.ToLower(correlationHeader), map[string]bool{"hmac": true})
 	acl := policyRules(dataPath, `"create"`)
-	b.admin(http.MethodPost, "sys/policies/acl/"+bindingIssuerPolicy, map[string]string{"policy": acl})
-	rolePath := "auth/token/roles/" + bindingIssuerRole
+	b.admin(http.MethodPost, prefix+"sys/policies/acl/"+policyName, map[string]string{"policy": acl})
+	rolePath := prefix + "auth/token/roles/" + roleName
 	b.admin(http.MethodPost, rolePath, map[string]any{
-		"allowed_policies": []string{bindingIssuerPolicy}, "disallowed_policies": []string{"default"},
+		"allowed_policies": []string{policyName}, "disallowed_policies": []string{"default"},
 		"orphan": true, "renewable": false, "token_type": "service", "token_num_uses": 1, "token_no_default_policy": true,
 	})
 	role, _ := b.admin(http.MethodGet, rolePath, nil)["data"].(map[string]any)
 	policies, _ := role["allowed_policies"].([]any)
-	if len(policies) != 1 || policies[0] != bindingIssuerPolicy || role["orphan"] != true || role["renewable"] != false ||
+	if len(policies) != 1 || policies[0] != policyName || role["orphan"] != true || role["renewable"] != false ||
 		role["token_type"] != "service" || role["token_no_default_policy"] != true || role["token_num_uses"] != float64(1) ||
 		role["token_explicit_max_ttl"] != float64(0) {
 		t.Fatal("native role does not retain the exact one-use service token enrollment")
 	}
 	f := &BindingIssuerFixture{
-		Fixture: b, MountAccessor: mountAccessor, ServerSPKISHA256: pin,
-		Role: bindingIssuerRole, Policy: bindingIssuerPolicy, AuditDevice: bindingAuditDevice,
+		Fixture: b, MountAccessor: mountAccessor, NamespaceID: namespaceID, ServerSPKISHA256: pin,
+		Role: roleName, Policy: policyName, AuditDevice: bindingAuditDevice,
 		dataPath: dataPath, auditFile: file, correlationHeader: correlationHeader,
-		Create: b.bindingRouteCredential("fixture-issuer-create", "auth/token/create/"+bindingIssuerRole),
-		Lookup: b.bindingRouteCredential("fixture-issuer-lookup", "auth/token/lookup-accessor"),
+		Create: b.bindingRouteCredentialForNamespace(prefix, "fixture-issuer-create", "auth/token/create/"+roleName),
+		Lookup: b.bindingRouteCredentialForNamespace(prefix, "fixture-issuer-lookup", "auth/token/lookup-accessor"),
 		Audit:  b.bindingRouteCredential("fixture-issuer-audit", "sys/audit-hash/"+bindingAuditDevice),
 	}
 	if f.Create.Token == f.Lookup.Token || f.Create.Token == f.Audit.Token || f.Lookup.Token == f.Audit.Token {
@@ -112,7 +136,11 @@ func OpenBindingIssuer(t *testing.T, mount, dataPath, correlationHeader string) 
 	for _, credential := range []BindingRouteCredential{f.Create, f.Lookup, f.Audit} {
 		want := map[string]string{f.Create.Path: "deny", f.Lookup.Path: "deny", f.Audit.Path: "deny", dataPath: "deny"}
 		want[credential.Path] = "update"
-		f.checkCapabilities(credential.Token, want)
+		credentialPrefix := prefix
+		if credential == f.Audit {
+			credentialPrefix = ""
+		}
+		f.checkCapabilitiesForNamespace(credentialPrefix, credential.Token, want)
 	}
 	return f
 }
@@ -136,10 +164,14 @@ func (b *Fixture) readBindingServerPin() [sha256.Size]byte {
 }
 
 func (b *Fixture) bindingRouteCredential(name, path string) BindingRouteCredential {
+	return b.bindingRouteCredentialForNamespace("", name, path)
+}
+
+func (b *Fixture) bindingRouteCredentialForNamespace(prefix, name, path string) BindingRouteCredential {
 	b.t.Helper()
-	b.admin(http.MethodPost, "sys/policies/acl/"+name, map[string]string{"policy": policyRules(path, `"update"`)})
+	b.admin(http.MethodPost, prefix+"sys/policies/acl/"+name, map[string]string{"policy": policyRules(path, `"update"`)})
 	started := time.Now()
-	response := b.admin(http.MethodPost, "auth/token/create", map[string]any{
+	response := b.admin(http.MethodPost, prefix+"auth/token/create", map[string]any{
 		"policies": []string{name}, "no_default_policy": true, "ttl": bindingCredentialTTL.String(), "renewable": false,
 	})
 	auth, _ := response["auth"].(map[string]any)
@@ -160,13 +192,39 @@ func (b *BindingIssuerFixture) AuditHash(input string) string {
 	return value
 }
 
+// ConfirmScope reads the native namespace, mount and exact role and ACL. Tests
+// use this as the independent enrollment authority for a scoped binding.
+func (b *BindingIssuerFixture) ConfirmScope(generation string) bool {
+	b.t.Helper()
+	namespace := b.Endpoint.Namespace
+	parent, child, ok := strings.Cut(namespace, "/")
+	if !ok {
+		return false
+	}
+	metadata, _ := b.admin(http.MethodGet, parent+"/sys/namespaces/"+child, nil)["data"].(map[string]any)
+	labels, _ := metadata["custom_metadata"].(map[string]any)
+	mount, _ := b.admin(http.MethodGet, namespace+"/sys/mounts/"+b.Endpoint.KVMount, nil)["data"].(map[string]any)
+	policy, _ := b.admin(http.MethodGet, namespace+"/sys/policies/acl/"+b.Policy, nil)["data"].(map[string]any)
+	role, _ := b.admin(http.MethodGet, namespace+"/auth/token/roles/"+b.Role, nil)["data"].(map[string]any)
+	allowed, _ := role["allowed_policies"].([]any)
+	return metadata["path"] == namespace+"/" && metadata["id"] == b.NamespaceID && metadata["locked"] == false &&
+		metadata["tainted"] == false && labels["iori_database_generation"] == generation && mount["accessor"] == b.MountAccessor &&
+		policy["policy"] == policyRules(b.dataPath, `"create"`) && len(allowed) == 1 && allowed[0] == b.Policy &&
+		role["orphan"] == true && role["renewable"] == false && role["token_type"] == "service" &&
+		role["token_no_default_policy"] == true && role["token_num_uses"] == float64(1)
+}
+
 func (b *BindingIssuerFixture) checkCapabilities(token string, want map[string]string) {
+	b.checkCapabilitiesForNamespace("", token, want)
+}
+
+func (b *BindingIssuerFixture) checkCapabilitiesForNamespace(prefix, token string, want map[string]string) {
 	b.t.Helper()
 	paths := make([]string, 0, len(want))
 	for path := range want {
 		paths = append(paths, path)
 	}
-	reply := b.admin(http.MethodPost, "sys/capabilities", map[string]any{"token": token, "paths": paths})
+	reply := b.admin(http.MethodPost, prefix+"sys/capabilities", map[string]any{"token": token, "paths": paths})
 	data, _ := reply["data"].(map[string]any)
 	for path, capability := range want {
 		row, _ := data[path].([]any)
@@ -195,8 +253,19 @@ func (b *BindingIssuerFixture) CheckSingleWrite(token, correlation, accessorHMAC
 	if status, _ := b.callWithHeaders(http.MethodPost, b.dataPath, token, body, headers); status != http.StatusForbidden {
 		b.t.Fatalf("native token allowed a second request: HTTP %d", status)
 	}
-	b.waitForRevocation(token)
-	actual, _ := b.admin(http.MethodGet, b.dataPath, nil)["data"].(map[string]any)
+	b.ConfirmWrite(requestID, token, correlation, accessorHMAC, correlationHMAC, values)
+}
+
+// ConfirmWrite independently reads the actual native version and the audited
+// request pair after the application broker has used the one-use token.
+func (b *BindingIssuerFixture) ConfirmWrite(requestID, token, correlation, accessorHMAC, correlationHMAC string, values map[string]string) time.Time {
+	b.t.Helper()
+	prefix := ""
+	if b.Endpoint.Namespace != "" {
+		prefix = b.Endpoint.Namespace + "/"
+	}
+	b.waitForRevocation(prefix, token)
+	actual, _ := b.admin(http.MethodGet, prefix+b.dataPath, nil)["data"].(map[string]any)
 	metadata, _ := actual["metadata"].(map[string]any)
 	content, _ := actual["data"].(map[string]any)
 	if metadata["version"] != float64(1) || len(content) != len(values) {
@@ -207,17 +276,17 @@ func (b *BindingIssuerFixture) CheckSingleWrite(token, correlation, accessorHMAC
 			b.t.Fatal("independent native read-back changed the written content")
 		}
 	}
-	b.checkWriteAudit(requestID, token, correlation, accessorHMAC, correlationHMAC, values)
+	return b.checkWriteAudit(requestID, token, correlation, accessorHMAC, correlationHMAC, values)
 }
 
 // The second write must already have failed with 403. In OpenBao 2.7.3
 // UseToken marks the last use as -1 and LazyRevoke removes the record
 // asynchronously. Privileged lookup can briefly see that pending record.
-func (b *BindingIssuerFixture) waitForRevocation(token string) {
+func (b *BindingIssuerFixture) waitForRevocation(prefix, token string) {
 	b.t.Helper()
 	deadline := time.Now().Add(2 * time.Second)
 	for {
-		status, reply := b.call(http.MethodPost, "auth/token/lookup", b.root, map[string]string{"token": token})
+		status, reply := b.call(http.MethodPost, prefix+"auth/token/lookup", b.root, map[string]string{"token": token})
 		if status == http.StatusForbidden {
 			return
 		}
@@ -236,7 +305,7 @@ func revocationPending(status int, reply map[string]any) bool {
 	return status == http.StatusOK && data["num_uses"] == float64(-1)
 }
 
-func (b *BindingIssuerFixture) checkWriteAudit(requestID, token, correlation, accessorHMAC, correlationHMAC string, values map[string]string) {
+func (b *BindingIssuerFixture) checkWriteAudit(requestID, token, correlation, accessorHMAC, correlationHMAC string, values map[string]string) time.Time {
 	b.t.Helper()
 	const limit = 512 << 10
 	file, err := os.Open(b.auditFile)
@@ -255,9 +324,11 @@ func (b *BindingIssuerFixture) checkWriteAudit(requestID, token, correlation, ac
 		}
 	}
 	var requests, responses int
+	var requested time.Time
 	for line := range bytes.SplitSeq(bytes.TrimSpace(raw), []byte("\n")) {
 		var event struct {
-			Type    string `json:"type"`
+			Type    string    `json:"type"`
+			Time    time.Time `json:"time"`
 			Request struct {
 				ID            string              `json:"id"`
 				Path          string              `json:"path"`
@@ -286,6 +357,7 @@ func (b *BindingIssuerFixture) checkWriteAudit(requestID, token, correlation, ac
 		switch event.Type {
 		case "request":
 			requests++
+			requested = event.Time
 		case "response":
 			responses++
 			var result struct {
@@ -300,7 +372,8 @@ func (b *BindingIssuerFixture) checkWriteAudit(requestID, token, correlation, ac
 			b.t.Fatal("unexpected native audit frame kind")
 		}
 	}
-	if requests != 1 || responses != 1 {
+	if requests != 1 || responses != 1 || requested.IsZero() {
 		b.t.Fatal("native audit did not contain one exact CAS0 request and response")
 	}
+	return requested
 }

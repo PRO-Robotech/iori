@@ -176,6 +176,7 @@ func (c *AssignmentDatabaseOpenBaoV2) Bind(ctx context.Context, enrollment Assig
 	openBao.Enrollment = dbordereffect.OpenBaoBindingEnrollmentReaderConfig{Scope: binding.Scope, Audit: source, VaultPathPrefix: prefix,
 		EnvironmentScoped: true, Generation: query.Generation, RootCAs: roots, ServerSPKISHA256: query.ServerSPKI,
 		LeasePublicKey: material.lease, Timeout: c.cfg.Timeout, ReadLease: initial.readLease, ReadCredential: initial.readCredential}
+	openBao.InitialWriteTimeout = 15 * time.Second
 	probeConfig.OpenBao = dbordereffect.OpenBaoProviderProbeAuthorities{Credential: credentials.Credential, ConfirmEnrollment: credentials.ConfirmEnrollment}
 	probe, err := dbordereffect.NewOpenBaoProviderProbe(openBao.Broker, openBao.NativeIssuer, openBao.Enrollment, probeConfig.OpenBao)
 	if err != nil {

@@ -116,16 +116,8 @@ func OpenBaoBindingEnrollmentLeaseProofBody(lease OpenBaoBindingEnrollmentLease)
 	return append([]byte("iori/database/openbao/enrollment-lease/v1\x00"), raw...), nil
 }
 
-// ReadRolePolicyMount performs the native role/ACL/mount leg of enrollment.
-// Its result must be combined with independently verified audit evidence before
-// it can be used to authorize a binding token mint.
-func (r *OpenBaoBindingEnrollmentReader) ReadRolePolicyMount(ctx context.Context, query OpenBaoBindingIssuanceQuery) (OpenBaoBindingEnrollmentReadback, error) {
-	var none OpenBaoBindingEnrollmentReadback
-	if r == nil || ctx == nil || ctx.Err() != nil {
-		return none, dborderowner.ErrUnavailable
-	}
-	ctx, cancel := context.WithTimeout(ctx, r.cfg.Timeout)
-	defer cancel()
+func (r *OpenBaoBindingEnrollmentReader) readLease(ctx context.Context, query OpenBaoBindingIssuanceQuery) (OpenBaoBindingEnrollmentLease, error) {
+	var none OpenBaoBindingEnrollmentLease
 	claim := query.Claim
 	intent := claim.Request.Intent
 	order := intent.Order
@@ -166,6 +158,23 @@ func (r *OpenBaoBindingEnrollmentReader) ReadRolePolicyMount(ctx context.Context
 		if err != nil || lease.Role != name || lease.Policy != name {
 			return none, dborderowner.ErrUnavailable
 		}
+	}
+	return lease, nil
+}
+
+// ReadRolePolicyMount performs the native role/ACL/mount leg of enrollment.
+// Its result must be combined with independently verified audit evidence before
+// it can be used to authorize a binding token mint.
+func (r *OpenBaoBindingEnrollmentReader) ReadRolePolicyMount(ctx context.Context, query OpenBaoBindingIssuanceQuery) (OpenBaoBindingEnrollmentReadback, error) {
+	var none OpenBaoBindingEnrollmentReadback
+	if r == nil || ctx == nil || ctx.Err() != nil {
+		return none, dborderowner.ErrUnavailable
+	}
+	ctx, cancel := context.WithTimeout(ctx, r.cfg.Timeout)
+	defer cancel()
+	lease, err := r.readLease(ctx, query)
+	if err != nil {
+		return none, err
 	}
 	ctx, cancelLease := context.WithDeadline(ctx, lease.ValidUntil)
 	defer cancelLease()

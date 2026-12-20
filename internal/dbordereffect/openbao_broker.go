@@ -78,8 +78,8 @@ type SignedOpenBaoBindingPermit struct {
 // OpenBaoBindingCredential belongs exclusively to one short-lived claim. The
 // enrolled issuer must mint a one-use service token with create-only rights
 // on this exact data path and with no default or inherited privileges. The
-// native expiry must fit within the signed permit and enrollment, and
-// ExpiresAt is the conservative lease end committed in the issuance record.
+// native expiry must fit within the signed permit. ExpiresAt is the
+// conservative token expiry committed in the issuance record.
 type OpenBaoBindingCredential struct {
 	Claim     OpenBaoBindingClaim
 	Token     string
@@ -117,6 +117,7 @@ type OpenBaoBrokerConfig struct {
 	SignPermit       func(context.Context, OpenBaoBindingClaim) (SignedOpenBaoBindingPermit, error)
 	IssueCredential  func(context.Context, OpenBaoBindingClaim, SignedOpenBaoBindingPermit) (OpenBaoBindingCredential, error)
 	Fence            *dborderowner.EffectFence
+	initialWrite     *openBaoInitialWrite
 }
 
 type consumeOpenBaoBindingPermit func(context.Context, dborderowner.EffectPermit, dborderowner.EffectRequest, []byte) (dborderowner.EffectDispatch, error)
@@ -185,7 +186,12 @@ func (b *OpenBaoBroker) BindingPayloadDigest(order dborderowner.EffectOrder, val
 // Write sends one CAS=0 POST only after a fresh, exact WAL-confirmed dispatch.
 // A spent or unresolved permit is handled by external recovery.
 func (b *OpenBaoBroker) Write(ctx context.Context, order dborderowner.EffectOrder, values OpenBaoBindingValues) (OpenBaoBindingReceipt, error) {
-	ctx, cancel := context.WithTimeout(ctx, b.config.Timeout)
+	budget := b.config.Timeout
+	initial := b.config.initialWrite
+	if initial != nil {
+		budget = initial.timeout
+	}
+	ctx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
 	if ctx.Err() != nil {
 		return OpenBaoBindingReceipt{}, dborderowner.ErrUnavailable
@@ -234,6 +240,9 @@ func (b *OpenBaoBroker) Write(ctx context.Context, order dborderowner.EffectOrde
 	if ctx.Err() != nil || !started.Before(clock.dispatchCutoff(ctx, permit.ExpiresAt)) {
 		return OpenBaoBindingReceipt{}, dborderowner.ErrUnavailable
 	}
+	if initial != nil && deadline.Sub(started) <= minimumOpenBaoInitialWriteTime(clock.AuditClockUncertainty) {
+		return OpenBaoBindingReceipt{}, dborderowner.ErrUnavailable
+	}
 	credential, err := b.config.IssueCredential(ctx, claim, SignedOpenBaoBindingPermit{Permit: permit, Proof: proof})
 	if err != nil || ctx.Err() != nil || credential.Claim != claim || !time.Now().Before(credential.ExpiresAt) ||
 		credential.ExpiresAt.After(deadline) || credential.ExpiresAt.After(started.Add(maxOpenBaoBindingTTL)) ||
@@ -246,15 +255,43 @@ func (b *OpenBaoBroker) Write(ctx context.Context, order dborderowner.EffectOrde
 	if err != nil || ctx.Err() != nil || !time.Now().Before(clock.dispatchCutoff(ctx, credential.ExpiresAt)) {
 		return OpenBaoBindingReceipt{}, dborderowner.ErrUnavailable
 	}
-	dispatch, err := b.consume(ctx, permit, claim.Request, proof)
+	consume := ctx
+	if initial != nil {
+		// A short generation lease authorizes this WAL consume. Keep enough
+		// native token lifetime for both sides of the audit clock window.
+		until, err := initial.read(ctx, claim)
+		if err != nil {
+			return OpenBaoBindingReceipt{}, bindingPortError(err)
+		}
+		latest := clock.dispatchCutoff(ctx, credential.ExpiresAt).Add(-2 * clock.AuditClockUncertainty)
+		var cancelConsume context.CancelFunc
+		consume, cancelConsume = context.WithDeadline(ctx, earlierOpenBaoTime(until, latest))
+		defer cancelConsume()
+		if consume.Err() != nil {
+			return OpenBaoBindingReceipt{}, dborderowner.ErrUnavailable
+		}
+	}
+	dispatch, err := b.consume(consume, permit, claim.Request, proof)
 	if err != nil {
 		return OpenBaoBindingReceipt{}, bindingPortError(err)
 	}
-	if ctx.Err() != nil || !sameDispatch(dispatch, permit, claim.Request.RequestID, proofDigest) {
+	if consume.Err() != nil || !sameDispatch(dispatch, permit, claim.Request.RequestID, proofDigest) {
 		return OpenBaoBindingReceipt{}, ErrOpenBaoBindingUnconfirmed
 	}
 	if !clock.waitAfterDispatch(ctx, dispatch.ConsumedAt, credential.ExpiresAt) {
 		return OpenBaoBindingReceipt{}, ErrOpenBaoBindingUnconfirmed
+	}
+	if initial != nil {
+		until, err := initial.read(ctx, claim)
+		if err != nil || !time.Now().Before(clock.dispatchCutoff(ctx, credential.ExpiresAt)) {
+			return OpenBaoBindingReceipt{}, ErrOpenBaoBindingUnconfirmed
+		}
+		send, cancelSend := context.WithDeadline(ctx, until)
+		defer cancelSend()
+		if send.Err() != nil {
+			return OpenBaoBindingReceipt{}, ErrOpenBaoBindingUnconfirmed
+		}
+		request = request.WithContext(send)
 	}
 	return b.postBinding(request, claim.Request.RequestID)
 }
