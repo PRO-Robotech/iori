@@ -283,6 +283,14 @@ func TestApprovedJobPlanPostgres(t *testing.T) {
 		execFixtureSQL(t, admin, `ALTER TABLE iori_job_plan.approved_plans DISABLE TRIGGER guard_approval`)
 		mustDeny()
 		execFixtureSQL(t, admin, `ALTER TABLE iori_job_plan.approved_plans ENABLE ALWAYS TRIGGER guard_approval`)
+		for _, relation := range []string{"approved_plans", "migration_approvals"} {
+			execFixtureSQL(t, admin, `ALTER TABLE iori_job_plan.`+relation+` DISABLE TRIGGER guard_migration_approval`)
+			mustDeny()
+			execFixtureSQL(t, admin, `ALTER TABLE iori_job_plan.`+relation+` ENABLE ALWAYS TRIGGER guard_migration_approval`)
+		}
+		execFixtureSQL(t, admin, `GRANT UPDATE (receipt) ON iori_job_plan.migration_approvals TO iori_job_plan_runtime`)
+		mustDeny()
+		execFixtureSQL(t, admin, `REVOKE UPDATE (receipt) ON iori_job_plan.migration_approvals FROM iori_job_plan_runtime`)
 		open()
 	})
 
@@ -395,10 +403,15 @@ func postgresCode(err error) string {
 
 func jobPlanFixture(t *testing.T, runKey string) ApprovedJobPlan {
 	t.Helper()
+	return jobPlanFixtureAt(t, runKey, 5, 9)
+}
+
+func jobPlanFixtureAt(t *testing.T, runKey string, generation, revision int64) ApprovedJobPlan {
+	t.Helper()
 	address := store.Address{AccountID: "account", ProjectID: "project",
 		ApplicationID: "iap-00000000000000011", EnvironmentID: "ien-00000000000000021"}
 	scope := jobledger.Scope{InstallationID: "installation", OwnerID: "jobs-owner", TargetID: "jobs-target", Address: address}
-	pair := jobledger.Pair{Generation: 5, Revision: 9, TargetsDigest: planDigest("1")}
+	pair := jobledger.Pair{Generation: generation, Revision: revision, TargetsDigest: planDigest("1")}
 	key := jobledger.Key{InstallationID: scope.InstallationID, Address: address, ComponentID: "once", RunKey: runKey}
 	manifest := planDigest("2")
 	annotations := map[string]string{
@@ -465,12 +478,14 @@ func jobPlanStoreFixture(t *testing.T) (*pgxpool.Pool, *pgxpool.Config, *pgxpool
 			t.Error(err)
 		}
 	})
-	contract, err := os.ReadFile("../../deploy/postgresql/20261207020000_job_plans.sql")
-	if err != nil {
-		t.Fatal(err)
-	}
 	for range 2 {
-		execFixtureSQL(t, admin, string(contract), pgx.QueryExecModeSimpleProtocol)
+		for _, name := range []string{"20261207020000_job_plans.sql", "20261220180000_job_migration_approvals.sql"} {
+			contract, err := os.ReadFile("../../deploy/postgresql/" + name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			execFixtureSQL(t, admin, string(contract), pgx.QueryExecModeSimpleProtocol)
+		}
 	}
 	execFixtureSQL(t, admin, `GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO iori_job_plan_runtime`)
 	jobConfig := workloadConfig.Copy()

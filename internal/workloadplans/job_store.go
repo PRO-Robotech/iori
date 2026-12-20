@@ -218,7 +218,10 @@ func (s *JobPostgresStore) PutApprovedJobPlan(ctx context.Context, record Approv
 		record = *saved
 		return true, nil
 	})
-	if err != nil || !validJobPlanTimes(record) {
+	if err != nil {
+		return ApprovedJobPlan{}, jobMigrationApprovalWriteError(err)
+	}
+	if !validJobPlanTimes(record) {
 		return ApprovedJobPlan{}, jobledger.ErrUnavailable
 	}
 	if conflict {

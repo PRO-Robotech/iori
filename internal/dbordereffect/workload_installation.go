@@ -13,7 +13,6 @@ import (
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/referencemeta"
 	"github.com/PRO-Robotech/iori/internal/spec"
-	"github.com/PRO-Robotech/iori/internal/workloadfederation"
 	"github.com/PRO-Robotech/iori/internal/workloadfence"
 )
 
@@ -24,8 +23,8 @@ type DatabaseComponentProfile struct {
 	OwnerID, TargetID, ComponentID    string
 	ProfileID, ProfileDigest          string
 	VaultAudience, FederationAudience string
-	Targets                           workloadfederation.ActiveTargetReader
-	Launch                            workloadfederation.ActiveLaunchReader
+	Targets                           DatabaseWorkloadTargetReader
+	Launch                            DatabaseWorkloadLaunchReader
 	Material                          DatabaseWorkloadMaterialReader
 	PreparationIdentity               DatabaseWorkloadIdentityReader
 }

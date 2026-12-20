@@ -22,12 +22,22 @@ import (
 	"github.com/PRO-Robotech/iori/internal/store"
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
 	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
-	"github.com/PRO-Robotech/iori/internal/workloadfederation"
 	"github.com/PRO-Robotech/iori/internal/workloadfence"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
 const databaseWorkloadApprovalWindow = 3 * time.Second
+
+// DatabaseWorkloadTargetReader reads the current controller target.
+type DatabaseWorkloadTargetReader interface {
+	GetTarget(context.Context, string) (*ioriv1.ControllerTarget, error)
+}
+
+// DatabaseWorkloadLaunchReader observes a workload under the active fence.
+type DatabaseWorkloadLaunchReader interface {
+	ObserveActiveLaunch(context.Context, workloadfence.Key, string, string,
+		func(context.Context, *ioriv1.ControllerTarget, *effectreadback.WorkloadPlan) error) error
+}
 
 // DatabaseWorkloadMaterialReader reads the immutable delivery ConfigMap between
 // live Namespace and ServiceAccount UID checks.
@@ -62,8 +72,8 @@ type DatabaseWorkloadApprovalConfig struct {
 	ProfileID, ProfileDigest          string
 	VaultAudience, FederationAudience string
 	DatabaseVault                     vaultkv.Endpoint
-	Targets                           workloadfederation.ActiveTargetReader
-	Launch                            workloadfederation.ActiveLaunchReader
+	Targets                           DatabaseWorkloadTargetReader
+	Launch                            DatabaseWorkloadLaunchReader
 	Material                          DatabaseWorkloadMaterialReader
 	Authorize                         AuthorizeDatabaseWorkloadGrant
 	PreparationIdentity               DatabaseWorkloadIdentityReader
