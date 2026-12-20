@@ -32,6 +32,8 @@ type JobMaterialPublisher func(ctx context.Context, query controllertarget.JobPl
 	material DeliveryConfigMap, authorize func(context.Context) error) error
 
 type JobPreparationConfig struct {
+	// Migration binds a previously confirmed permit. Ordinary Jobs have no permit.
+	Migration   *JobMigrationApproval
 	Definitions JobDefinitionReader
 	Material    *MaterialFactory
 	Write       JobMaterialPublisher
@@ -45,6 +47,13 @@ func NewJobPreparer(config JobPreparationConfig) (*JobPreparer, error) {
 	if config.Definitions == nil || config.Material == nil || config.Material.jobRenderer == nil ||
 		config.Write == nil || config.Policy == nil || config.Plans == nil {
 		return nil, jobledger.ErrInvalid
+	}
+	if config.Migration != nil {
+		bound, err := config.Material.withJobMigration(*config.Migration)
+		if err != nil {
+			return nil, err
+		}
+		config.Material = bound
 	}
 	return &JobPreparer{config: config}, nil
 }
@@ -76,7 +85,7 @@ func (p *JobPreparer) Prepare(ctx context.Context, expected controllertarget.Job
 			!time.Now().Before(jobFederationExpiry(current.Federation, selection)) {
 			return jobledger.ErrStale
 		}
-		return nil
+		return p.config.Material.confirmJobMigration(ctx, current)
 	}
 	if err := confirm(ctx); err != nil {
 		return err

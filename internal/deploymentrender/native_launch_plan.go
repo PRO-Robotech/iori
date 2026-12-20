@@ -16,6 +16,8 @@ import (
 // NativeLaunchInputs supplies binding coordinates resolved by the workload
 // plan authority from current metadata and the installed delivery audiences.
 type NativeLaunchInputs struct {
+	// JobMigration is populated only after a separate human approval.
+	JobMigration            workloaddelivery.JobMigrationSelection
 	Bindings                []statusevidence.Binding
 	Render                  []effectreadback.WorkloadRenderBinding
 	SubjectTokenAudience    string
@@ -29,7 +31,7 @@ type NativeLaunchInputs struct {
 func (r *Renderer) DeriveNativeLaunchPlan(ctx context.Context, key workloadfence.Key, target *ioriv1.ControllerTarget,
 	input NativeLaunchInputs,
 ) (statusevidence.Scope, string, error) {
-	if r == nil || key != r.config.Key {
+	if r == nil || key != r.config.Key || !input.JobMigration.IsZero() {
 		return statusevidence.Scope{}, "", denied("rendering scope does not match the installed Deployment slot")
 	}
 	if !r.config.ReadOnlyRootFilesystem || r.config.RuntimeClassName == "" || input.Bindings == nil || input.Render == nil ||

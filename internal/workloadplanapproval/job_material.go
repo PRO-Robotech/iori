@@ -50,6 +50,9 @@ func (f *MaterialFactory) PrepareJob(ctx context.Context, query controllertarget
 		components[0].GetComponentId() != cfg.ComponentID || components[0].GetRunKey() != key.RunKey {
 		return plan, DeliveryConfigMap{}, jobledger.ErrDenied
 	}
+	if !f.matchesJobMigration(query) {
+		return plan, DeliveryConfigMap{}, jobledger.ErrDenied
+	}
 	target := &ioriv1.ControllerTarget{Current: query.Current}
 	plan = f.newPlan()
 	plan.Scope = statusevidence.Scope{Address: key.Address, AssignmentGeneration: gate.Pair.Generation,
@@ -61,7 +64,7 @@ func (f *MaterialFactory) PrepareJob(ctx context.Context, query controllertarget
 		return effectreadback.WorkloadPlan{}, DeliveryConfigMap{}, err
 	}
 	plan.LaunchPlanDigest, err = f.jobRenderer.DeriveNativeLaunchPlan(ctx, query, deploymentrender.NativeLaunchInputs{
-		Bindings: plan.Bindings, Render: plan.Render, SubjectTokenAudience: cfg.SubjectTokenAudience,
+		Bindings: plan.Bindings, Render: plan.Render, SubjectTokenAudience: cfg.SubjectTokenAudience, JobMigration: f.migrationSelection(),
 		FederationTokenAudience: cfg.FederationTokenAudience, VaultAudience: cfg.VaultAudience,
 	})
 	if err != nil {

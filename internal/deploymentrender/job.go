@@ -118,7 +118,7 @@ func (r *JobRenderer) DeriveNativeLaunchPlan(ctx context.Context, q controllerta
 	}
 	plan := &effectreadback.WorkloadPlan{Bindings: input.Bindings, Render: input.Render, VaultAudience: input.VaultAudience,
 		DirectDelivery: &effectreadback.DirectDeliveryPlan{SubjectTokenAudience: input.SubjectTokenAudience,
-			FederationTokenAudience: input.FederationTokenAudience}}
+			FederationTokenAudience: input.FederationTokenAudience, JobMigration: input.JobMigration}}
 	launch, err := r.resolveLaunch(ctx, q, component, plan)
 	return launch.digest, err
 }

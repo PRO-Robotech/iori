@@ -50,6 +50,7 @@ type MaterialFactory struct {
 	config      MaterialConfig
 	target      store.FenceTarget
 	jobRenderer *deploymentrender.JobRenderer
+	migration   *jobMigration
 }
 
 func NewMaterialFactory(cfg MaterialConfig) (*MaterialFactory, error) {
@@ -155,6 +156,9 @@ func (f *MaterialFactory) seal(plan effectreadback.WorkloadPlan) (effectreadback
 		return effectreadback.WorkloadPlan{}, DeliveryConfigMap{}, err
 	}
 	plan.DirectDelivery = &direct
+	if f.migration != nil {
+		plan.JobMigrationApproval = bytes.Clone(f.migration.receipt)
+	}
 	configMap := DeliveryConfigMap{APIVersion: "v1", Kind: "ConfigMap", Immutable: true, Data: map[string]string{
 		workloaddelivery.ConfigFileName: string(raw), workloaddelivery.OwnerCAFileName: string(f.config.OwnerCA),
 	}}
@@ -170,7 +174,9 @@ func (f *MaterialFactory) Verify(ctx context.Context, plan *effectreadback.Workl
 		return false, workloadfence.ErrUnavailable
 	}
 	raw, direct, err := f.material(plan)
-	if err != nil || plan.DirectDelivery == nil || *plan.DirectDelivery != direct {
+	if err != nil || plan.DirectDelivery == nil || *plan.DirectDelivery != direct ||
+		(f.migration == nil && plan.JobMigrationApproval != nil) ||
+		(f.migration != nil && !bytes.Equal(plan.JobMigrationApproval, f.migration.receipt)) {
 		return false, nil
 	}
 	material, err := f.config.Reader.ReadDeliveryMaterial(ctx, f.config.Identity, direct.ConfigMap)
@@ -196,8 +202,13 @@ func (f *MaterialFactory) material(plan *effectreadback.WorkloadPlan) ([]byte, e
 	if err != nil {
 		return nil, effectreadback.DirectDeliveryPlan{}, err
 	}
+	migration := f.migrationSelection()
+	if !migration.IsZero() && (plan.Target.Kind != "jobs" || f.jobRenderer == nil) {
+		return nil, effectreadback.DirectDeliveryPlan{}, workloadfence.ErrDenied
+	}
 	file := workloaddelivery.FileConfig{
 		Delivery: workloaddelivery.Config{
+			JobMigration: migration,
 			Version:      1,
 			Scope:        f.deliveryScope(plan.Scope.AssignmentGeneration, plan.Scope.SpecRevision, plan.LaunchPlanDigest),
 			KanameOrigin: cfg.KanameOrigin, VaultOrigin: cfg.Vault.Origin, SubjectTokenAudience: cfg.SubjectTokenAudience,
@@ -215,7 +226,7 @@ func (f *MaterialFactory) material(plan *effectreadback.WorkloadPlan) ([]byte, e
 	digest := workloaddelivery.ProtectedMaterialDigest(raw, cfg.OwnerCA)
 	name := strings.TrimPrefix(digest, "sha256:")
 	return raw, effectreadback.DirectDeliveryPlan{ConfigMap: "iori-delivery." + name[:32] + "." + name[32:], MaterialDigest: digest,
-		SubjectTokenAudience: cfg.SubjectTokenAudience, FederationTokenAudience: cfg.FederationTokenAudience}, nil
+		SubjectTokenAudience: cfg.SubjectTokenAudience, FederationTokenAudience: cfg.FederationTokenAudience, JobMigration: migration}, nil
 }
 
 func (f *MaterialFactory) deliveryScope(generation, revision int64, launchDigest string) workloaddelivery.Scope {

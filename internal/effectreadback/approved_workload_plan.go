@@ -128,7 +128,7 @@ func encodeWorkloadPlanData(plan WorkloadPlan) ([]byte, error) {
 		ProfileID: plan.ProfileID, ClusterID: plan.ClusterID, NamespaceUID: plan.NamespaceUID, ServiceAccountUID: plan.ServiceAccountUID,
 		VaultAuthMount: plan.VaultAuthMount, VaultRole: plan.VaultRole, VaultAudience: plan.VaultAudience,
 		ACLDigest: plan.ACLDigest, LaunchPlanDigest: plan.LaunchPlanDigest, ProfileDigest: plan.ProfileDigest,
-		Bindings: bindings, Render: plan.Render, DirectDelivery: plan.DirectDelivery,
+		Bindings: bindings, Render: plan.Render, DirectDelivery: plan.DirectDelivery, JobMigrationApproval: plan.JobMigrationApproval,
 	})
 }
 
