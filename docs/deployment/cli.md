@@ -71,7 +71,7 @@ source <(iori completion bash)
    | Приложение и окружение | `get app/APP_ID`, `describe app/APP_ID`, `get env/ENV_ID`, `describe env/ENV_ID` |
    | Назначение, ревизия и статус | `get assignment --env env/ENV_ID`, `get revisions --env env/ENV_ID -o wide`, `status env/ENV_ID --revision N` |
    | Журналы | `logs env/ENV_ID --since 5m`, `logs env/ENV_ID -f`, `logs env/ENV_ID --source ingress`, `logs env/ENV_ID --source build`, `logs env/ENV_ID --source db --database REQUEST_ID` |
-   | HTTP, CPU и память | `top env/ENV_ID --since 15m`, `top env/ENV_ID --resources -o wide`, `describe env/ENV_ID --resources` |
+   | HTTP, журналы и ресурсы | `describe env/ENV_ID --observability --resources`, `top env/ENV_ID --since 15m`, `top env/ENV_ID --resources -o wide` |
    | Действия в окружении | `get events --for env/ENV_ID -o wide` показывает аудит Iori |
    | PostgreSQL | `get databases --env env/ENV_ID -o wide`, `describe database/SOURCE_ID --env env/ENV_ID` |
 
@@ -1247,6 +1247,32 @@ web check --env ENVIRONMENT_ID
 ```
 
 Конфликт `SPEC_CONFLICT` завершает исходное намерение отказом. Разрешённый читатель перечитывает окружение, сравнивает изменения и после согласования передаёт новую базу. Запись происходит как новое намерение с новым ключом. Совпадение текста локального файла с текущей декларацией при устаревшей предпосылке не даёт обход CAS. [Предпосылка и повторы](../product/production/api-contract.md)
+
+### Сводка наблюдаемости окружения
+
+В консоли `admin` запросите сводку для имени в выбранном App или для точного ID окружения.
+
+```console
+describe env/staging --observability --since 5m --resources
+```
+
+Сводка читает журналы приложения, сборки и маршрута и обе серии HTTP в общем окне UTC. У каждого источника свой результат, число возвращённых записей или точек и время последней из них. Скорость `0` соответствует измеренному нулю. `empty` означает успешный ответ без наблюдений, `limit_reached` — получены все 20 строк лимита, `forbidden` — отказ в праве чтения, `not_found` — ответ 404, а `unavailable` — сбой чтения источника. Ответ 404 сохраняет границы публичного API и сам по себе не объясняет, какой компонент установки отсутствует.
+
+Скопируйте показанную команду `logs` или `top`, чтобы перечитать тот же интервал после задержки доставки. Для самой сводки можно указать `--start` и `--end` в секундах Unix или RFC3339. Для передачи формы в скрипт используйте `-o json`: `observability.sources` содержит результаты отдельных запросов и проверенные идентификаторы корреляции при их наличии. Сводка содержит числа и время, сообщения журнала доступны через `logs`. Код выхода `0` подтверждает получение сводки доступного окружения. Проверяйте состояние каждого источника отдельно.
+
+`--resources` добавляет текущий снимок CPU и памяти, проверенный по владельцу Pod. Исторические запросы HTTP и журналов относятся к окружению и указанному окну. HTTP-точка показывает скользящую скорость всего маршрута за пять минут. [CPU и память](#cpu-и-память-компонентов)
+
+#### Источники в управляемом профиле Kind
+
+| Источник | Команда в `admin` | Проверка в поставке |
+| --- | --- | --- |
+| HTTP ingress и частоты | `logs env/ENV_ID --source ingress --since 5m`, `top env/ENV_ID --since 5m --step 15s -o wide` | Сценарий `web` сверяет HTTPS-запрос с записью Envoy и обеими сериями. |
+| CPU и память Pod | `top env/ENV_ID --resources -o wide` | Сценарий `database` проверяет свежий снимок своего готового worker. |
+| Приложение и сборка | `logs env/ENV_ID --source app`, `logs env/ENV_ID --source build` | Публичные команды требуют подключённого сбора CRI соответствующих Pod и `runtime.workloadLogs` в Iori API. Управляемый Kind-профиль выбирает только записи Envoy. |
+| PostgreSQL | `get databases --env env/ENV_ID`, `logs env/ENV_ID --source db --database REQUEST_ID` | Сценарий `database` подтверждает подключение и права. Для журнала нужны отдельный сбор CRI CNPG и настроенный reader. |
+| Диск и сеть Pod | `logs env/ENV_ID --source ingress` содержит число байт конкретного HTTP-события. | Потребление диска и сетевые счётчики Pod в этой поставке не измеряются через публичный Iori API. |
+
+Сценарии `web` и `database` из поставляемого `accept_openbao_kind.py` создают синтетическое окружение и выполняют соответствующие проверки из пользовательской консоли. Для чтения уже работающего окружения выполните команды выше в исходном пользовательском сеансе. [Приёмка Kind](openbao-kind.md#приёмка-из-pod-admin)
 
 ### Частота запросов и ошибок HTTP
 
