@@ -23,8 +23,13 @@ PIN = VERIFY["BC521284"]
 class LocalEvidenceTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        helper = VERIFIER.resolve().parents[4] / "scripts/release-evidence.py"
-        cls.helpers = VERIFY["release_helpers"](helper, PIN.helper_sha256)
+        cls.helpers = VERIFY["release_helpers"](VERIFY["HELPER_PATH"], PIN.helper_sha256)
+
+    def test_current_helper_cannot_replace_archived_verifier(self):
+        current = VERIFIER.resolve().parents[4] / "scripts/release-evidence.py"
+        self.assertNotEqual(current, VERIFY["HELPER_PATH"])
+        with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+            VERIFY["release_helpers"](current, PIN.helper_sha256)
 
     def test_each_local_candidate_binds_its_recorded_subjects(self):
         checked = set()
