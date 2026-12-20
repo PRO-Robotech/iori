@@ -50,6 +50,30 @@ type RegisteredTerminalJobPodQuery struct {
 	Phase              PodPhase
 }
 
+// VerifyRegisteredJobLaunch binds a WAL-confirmed validating CREATE shape to
+// the live Pod, its Namespace and ServiceAccount and the exact admitted Job.
+// Registration can precede persistence. A live read is required before use.
+func (r *PodProvenanceReader) VerifyRegisteredJobLaunch(ctx context.Context, query PodProvenanceQuery,
+	verify func(json.RawMessage) error,
+) (PodProvenance, error) {
+	if r == nil || r.http == nil {
+		return PodProvenance{}, ErrInvalidConfig
+	}
+	owner := query.Owner
+	if r.deployment != nil || !query.valid() || !protectedJobPodOwnerName.MatchString(owner.Name) || owner.Kind != "Job" ||
+		!jwsv1.ValidJTI(string(owner.UID)) || !jwsv1.ValidJTI(string(query.UID)) || !jwsv1.ValidJTI(string(query.ServiceAccountUID)) ||
+		owner.UID == query.UID || query.FinalCreateDigest == "" || verify == nil {
+		return PodProvenance{}, ErrInvalidPodProvenanceQuery
+	}
+	return r.readProvenance(ctx, query, verify, &podReadCheck{controller: func(pod Pod) (OwnerReference, bool) {
+		if pod.Phase != PodPending && pod.Phase != PodRunning {
+			return OwnerReference{}, false
+		}
+		ref, ok := jobPodController(pod, owner.Name)
+		return ref, ok && ref == owner
+	}})
+}
+
 // VerifyRegisteredTerminalJobPod matches a registered final CREATE seal to a
 // terminal Pod at the exact observed Kubernetes object version. The credential
 // needs GET on the pinned Namespace and the Pod.

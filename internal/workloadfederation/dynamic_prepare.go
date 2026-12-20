@@ -129,7 +129,7 @@ func (cfg DynamicPrepareConfig) prepare(ctx context.Context, request workloaddel
 		recordPrepareFailure(ctx, prepareStageResolve)
 		return nil, nil, err
 	}
-	owner.nativeDeployment = true
+	owner.nativeStreaming = true
 	return owner.prepare(ctx, request, &reviews)
 }
 
@@ -174,6 +174,7 @@ func (cfg DynamicPrepareConfig) prepareJob(ctx context.Context, pod PodBinding, 
 		return nil, nil, err
 	}
 	owner.jobMigration = resolved.Migration
+	owner.nativeStreaming = observer.cfg.NativeAdmission != nil
 	return owner.prepare(ctx, request, &reviews)
 }
 

@@ -47,6 +47,7 @@ type JobApprovalObserverConfig struct {
 	Projection                                    WorkloadProjectionReader
 	Material                                      effectreadback.WorkloadProfileVerifier
 	Audit                                         PodCreateAuditReader
+	NativeAdmission                               func(context.Context, ApprovalQuery, jobledger.ActiveRunQuery) (*jobledger.NativeJobPodReceipt, error)
 	LiveTargets                                   ActiveTargetReader
 }
 
@@ -70,7 +71,11 @@ func NewJobApprovalObserver(cfg JobApprovalObserverConfig) (*JobApprovalObserver
 		cfg.FederationTokenAudience == cfg.VaultAudience || cfg.Vault.AuthMode != vaultkv.AuthProtectedOAuth || cfg.Vault.Validate() != nil ||
 		kube.Namespace != address.AccountID || !jwsv1.ValidJTI(string(kube.NamespaceUID)) || kube.Deployment != nil ||
 		(cfg.LiveTargets != nil && !installedApprovalReaders(cfg.LiveTargets)) ||
-		!installedApprovalReaders(cfg.Plans, cfg.ActiveJobs, cfg.Projection, cfg.Material, cfg.Audit) {
+		!installedApprovalReaders(cfg.Plans, cfg.ActiveJobs, cfg.Projection, cfg.Material) ||
+		((cfg.NativeAdmission != nil) == installedApprovalReaders(cfg.Audit)) ||
+		(cfg.NativeAdmission != nil && (cfg.LiveTargets == nil || cfg.Scope.InstallationID != "iori-mvp" || cfg.ClusterID != "iori-kind" ||
+			cfg.Scope.OwnerID != "native-jobs" || cfg.Scope.TargetID != "native-jobs" || cfg.AuditWebhook != kubeobserve.NativeJobPodWebhookName ||
+			cfg.Runtime.PodCreator != kubeobserve.NativeJobPodCreator || !jwsv1.ValidJTI(cfg.Runtime.PodCreatorUID))) {
 		return nil, ErrApprovalUnavailable
 	}
 	pods, err := kubeobserve.NewPodProvenanceReader(kube)
@@ -152,7 +157,7 @@ func (o *JobApprovalObserver) ObserveDelivery(ctx context.Context, query Approva
 	if !ok {
 		return nil, ErrApprovalUnavailable
 	}
-	birth, err := o.observePod(ctx, query, run.Slot.Name, launch)
+	birth, err := o.observePod(ctx, query, run, launch)
 	if err != nil || birth == nil {
 		return nil, err
 	}
@@ -201,9 +206,9 @@ func (o *JobApprovalObserver) ObserveDelivery(ctx context.Context, query Approva
 			return nil, nil
 		}
 		migration = JobMigrationWitness{Selection: selection, Run: run, Pod: query, ServiceAccountUID: string(birth.ServiceAccountUID),
-			AuditID: birth.AuditID, ImageDigest: approved.ImageDigest, TemplateDigest: birth.TemplateDigest}
+			AuditID: birth.evidenceID, ImageDigest: approved.ImageDigest, TemplateDigest: birth.TemplateDigest}
 	}
-	return &DeliveryApproval{jobMigration: migration, Approval: Approval{Query: query, Scope: scope, AuditID: birth.AuditID,
+	return &DeliveryApproval{jobMigration: migration, Approval: Approval{Query: query, Scope: scope, AuditID: birth.evidenceID,
 		PodOwnerUID: job.UID, RootControllerUID: job.UID, FenceTargetID: cfg.Scope.TargetID, Job: job,
 		ProtectedTargetsDigest: run.Gate.Pair.TargetsDigest, FenceInventoryDigest: digest, ACLDigest: plan.ACLDigest,
 		Projection: projection, ProfileTokenAudience: plan.DirectDelivery.SubjectTokenAudience, VaultAudience: cfg.VaultAudience,
@@ -230,10 +235,19 @@ func (o *JobApprovalObserver) matchesPlan(run jobledger.ActiveRunQuery, plan *ef
 		workloaddelivery.ValidFederatedAudiences(plan.DirectDelivery.SubjectTokenAudience, cfg.FederationTokenAudience, cfg.VaultAudience)
 }
 
-func (o *JobApprovalObserver) observePod(ctx context.Context, query ApprovalQuery, jobName string,
+type jobBirth struct {
+	kubeobserve.PodProvenance
+	evidenceID string
+}
+
+func (o *JobApprovalObserver) observePod(ctx context.Context, query ApprovalQuery, run jobledger.ActiveRunQuery,
 	launch *deploymentrender.ApprovedJobLaunch,
-) (*kubeobserve.AdmittedPodProvenance, error) {
+) (*jobBirth, error) {
 	cfg := o.cfg
+	if cfg.NativeAdmission != nil {
+		return o.observeRegisteredPod(ctx, query, run, launch)
+	}
+	jobName := run.Slot.Name
 	uid := kubeobserve.UID(query.PodUID)
 	event, err := cfg.Audit.ReadPodCreateAudit(ctx, uid)
 	defer clear(event)
@@ -261,5 +275,42 @@ func (o *JobApprovalObserver) observePod(ctx context.Context, query ApprovalQuer
 		!jwsv1.ValidJTI(birth.AuditID) || !workloaddelivery.ValidMaterialDigest(birth.TemplateDigest) {
 		return nil, nil
 	}
-	return &birth, nil
+	return &jobBirth{PodProvenance: birth.PodProvenance, evidenceID: birth.AuditID}, nil
+}
+
+func (o *JobApprovalObserver) observeRegisteredPod(ctx context.Context, query ApprovalQuery, run jobledger.ActiveRunQuery,
+	launch *deploymentrender.ApprovedJobLaunch,
+) (*jobBirth, error) {
+	cfg := o.cfg
+	registered, err := cfg.NativeAdmission(ctx, query, run)
+	if err != nil || ctx.Err() != nil {
+		return nil, ErrApprovalUnavailable
+	}
+	if registered == nil {
+		return nil, nil
+	}
+	exact := registered.Run
+	exact.JobUID = ""
+	q := jobledger.NativeJobPodQuery{Namespace: run.Slot.Namespace, NamespaceUID: run.Slot.NamespaceUID,
+		ServiceAccount: cfg.Scope.Address.ApplicationID, ServiceAccountUID: cfg.ServiceAccountUID, PodName: query.PodName, PodUID: query.PodUID}
+	attempt := registered.Admission
+	if registered.Query != q || exact != run || registered.ImageDigest != launch.Plan.ImageDigest || registered.ManifestDigest != launch.ManifestDigest ||
+		attempt.CreatorName != cfg.Runtime.PodCreator || attempt.CreatorUID != cfg.Runtime.PodCreatorUID ||
+		attempt.PodUID != query.PodUID || attempt.PodName != query.PodName || !jwsv1.ValidJTI(attempt.AdmissionUID) {
+		return nil, nil
+	}
+	owner := kubeobserve.OwnerReference{APIVersion: "batch/v1", Kind: "Job", Controller: true,
+		Name: run.Slot.Name, UID: kubeobserve.UID(registered.Run.JobUID)}
+	birth, err := o.pods.VerifyRegisteredJobLaunch(ctx, kubeobserve.PodProvenanceQuery{Name: query.PodName, UID: kubeobserve.UID(query.PodUID),
+		ServiceAccountName: q.ServiceAccount, ServiceAccountUID: kubeobserve.UID(q.ServiceAccountUID), Owner: owner,
+		FinalCreateDigest: attempt.ShapeDigest}, launch.VerifyPod)
+	if errors.Is(err, kubeobserve.ErrPodProvenanceMismatch) || errors.Is(err, kubeobserve.ErrPodShapeMismatch) {
+		return nil, nil
+	}
+	if err != nil || ctx.Err() != nil {
+		return nil, ErrApprovalUnavailable
+	}
+	// The workload proof's existing evidence field carries the validating
+	// review UID for the native installation, as for native Deployments.
+	return &jobBirth{PodProvenance: birth, evidenceID: attempt.AdmissionUID}, nil
 }

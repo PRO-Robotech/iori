@@ -410,6 +410,7 @@ func (cfg workloadDeliveryOwnerConfiguration) openRoutes(budget time.Duration) (
 				InstallationID: cfg.InstallationID, ClusterID: cfg.clusterID(),
 				ProfileID: cfg.ProfileID, ProfileDigest: cfg.ProfileDigest, Audience: route.ProofAudience,
 				OAuthIssuer: cfg.KanameIssuer, VaultAudience: cfg.Kaname.Audience, Endpoint: endpoint, JobTargetID: cfg.Observation.jobTargetID(),
+				AllowNativeJobs: cfg.NativeObservation != nil && cfg.NativeObservation.Job != nil && mount == cfg.ObservationVault.KVMount,
 			})
 			if err != nil {
 				return nil, nil, nil, err

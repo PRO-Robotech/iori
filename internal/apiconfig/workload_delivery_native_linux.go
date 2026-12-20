@@ -29,11 +29,17 @@ func (cfg workloadDeliveryOwnerConfiguration) validateNative() error {
 		cfg.Kaname.Timeout.Value() <= 0 || cfg.Kaname.Timeout.Value() > vaultkv.MaxOperationTime ||
 		cfg.Kaname.PortalClientID != "" || len(cfg.Kaname.ServiceAccountClients) != 0 ||
 		cfg.Observation.WorkloadOwnerID != "" || cfg.Observation.Slot.ClusterID != "" ||
-		cfg.Observation.ServiceAccountID != "" || cfg.Observation.ClientID != "" || cfg.Observation.Job != nil || cfg.JobIssuance != nil ||
+		cfg.Observation.ServiceAccountID != "" || cfg.Observation.ClientID != "" || cfg.Observation.Job != nil ||
 		!validMaterialPath(obs.Kubernetes.ReadTokenFile) ||
 		(cfg.TokenReview.CredentialFile != "" &&
 			(!validMaterialPath(cfg.TokenReview.CredentialFile) || cfg.TokenReview.CredentialFile == obs.Kubernetes.ReadTokenFile)) {
 		return errors.New("native workload delivery requires a Kubernetes credential, exact issuer and dynamic client admission")
+	}
+	if (obs.Job == nil) != (cfg.JobIssuance == nil) || (obs.Job != nil && (cfg.InstallationID != "iori-mvp" || cfg.ClusterID != "iori-kind" ||
+		!validMaterialPath(cfg.JobIssuance.Database.DSNFile) || !validMaterialPath(cfg.JobIssuance.Database.CAFile) ||
+		cfg.JobIssuance.Database.DSNFile == obs.PlanDatabase.DSNFile || cfg.JobIssuance.Database.DSNFile == obs.Job.PodDatabase.DSNFile ||
+		cfg.JobIssuance.WAL != obs.WAL)) {
+		return errors.New("native Job delivery requires separate issuance and admitted Pod SQL roles on the installed WAL authority")
 	}
 	return cfg.validateRoutes()
 }
@@ -84,18 +90,43 @@ func (cfg workloadDeliveryOwnerConfiguration) installNative(ctx context.Context,
 		return nil, err
 	}
 	tokenConfig := workloadfederation.TokenConfig{Origin: cfg.KanameIssuer, Audience: cfg.Kaname.Audience, RootCAs: kanameRoots, Timeout: budget}
-	server.Handler, err = workloadfederation.NewDynamicPrepareHandler(workloadfederation.DynamicPrepareConfig{
+	prepare := workloadfederation.DynamicPrepareConfig{
 		InstallationID: cfg.InstallationID, ClusterID: cfg.ClusterID, ProfileTokenAudience: observation.config.SubjectTokenAudience,
 		FederationTokenAudience: cfg.KanameIssuer, Reviewer: reviewer, Routes: routes,
 		Resolve: func(ctx context.Context, pod workloadfederation.PodBinding, query workloadfederation.ApprovalQuery) (workloadfederation.ResolvedDeploymentDelivery, error) {
 			return observation.resolveDelivery(ctx, pod, query, admission, tokenConfig)
 		},
-	})
+	}
+	closeObservation := observation.close
+	if cfg.JobIssuance != nil {
+		issuer, err := OpenNativeJobIssuance(ctx, NativeJobIssuanceConfig{Database: cfg.JobIssuance.Database, WAL: cfg.JobIssuance.WAL, Timeout: cfg.Timeout})
+		if err != nil {
+			observation.close()
+			return nil, err
+		}
+		closeObservation = func() { issuer.Close(); observation.close() }
+		prepare.JobTargetID = "native-jobs"
+		prepare.ResolveJob = func(ctx context.Context, pod workloadfederation.PodBinding, query workloadfederation.ApprovalQuery) (workloadfederation.ResolvedJobDelivery, error) {
+			var resolved workloadfederation.ResolvedJobDelivery
+			read, identity, err := observation.readJob(ctx, pod, query)
+			if err != nil {
+				return resolved, err
+			}
+			resolved.Observer, err = read.observer(identity)
+			if err != nil {
+				return resolved, err
+			}
+			resolved.Token, resolved.Close, err = newNativeJobDeliveryToken(admission, tokenConfig, identity)
+			resolved.Issuance = issuer
+			return resolved, err
+		}
+	}
+	server.Handler, err = workloadfederation.NewDynamicPrepareHandler(prepare)
 	if err != nil {
-		observation.close()
+		closeObservation()
 		return nil, err
 	}
-	return observation.close, nil
+	return closeObservation, nil
 }
 
 func (o *nativeWorkloadObservation) resolveDelivery(ctx context.Context, pod workloadfederation.PodBinding, query workloadfederation.ApprovalQuery,

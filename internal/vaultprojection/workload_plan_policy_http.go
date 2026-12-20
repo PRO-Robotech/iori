@@ -8,6 +8,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -82,23 +83,30 @@ func (p workloadPolicyRequest) valid(allowNativeJob bool) bool {
 func NewWorkloadPlanPolicyHandler(installation string, callers []string, timeout time.Duration,
 	read func(context.Context, *effectreadback.WorkloadPlan) (WorkloadPlanPolicyEvidence, error),
 ) (http.Handler, error) {
-	return newWorkloadPlanPolicyHandler(installation, callers, timeout, "", [sha256.Size]byte{}, read)
+	return newWorkloadPlanPolicyHandler(installation, callers, timeout, NativeJobPolicyPeer{}, nil, read)
+}
+
+type NativeJobPolicyPeer struct {
+	URI        string
+	SPKISHA256 [sha256.Size]byte
 }
 
 // NewInstalledWorkloadPlanPolicyHandler accepts native Job ACL requests from
-// the installed controller on the existing projection proof endpoint.
+// the controller and explicit sealed-plan readers on the projection proof endpoint.
 func NewInstalledWorkloadPlanPolicyHandler(installation string, callers []string, timeout time.Duration,
 	jobCaller string, jobPeerSPKI [sha256.Size]byte,
 	read func(context.Context, *effectreadback.WorkloadPlan) (WorkloadPlanPolicyEvidence, error),
+	readers ...NativeJobPolicyPeer,
 ) (http.Handler, error) {
 	if installation != "iori-mvp" || !ownerhttp.ValidPeerURI(jobCaller) || !slices.Contains(callers, jobCaller) ||
 		jobPeerSPKI == ([sha256.Size]byte{}) {
 		return nil, ErrProjectionUnavailable
 	}
-	return newWorkloadPlanPolicyHandler(installation, callers, timeout, jobCaller, jobPeerSPKI, read)
+	return newWorkloadPlanPolicyHandler(installation, callers, timeout, NativeJobPolicyPeer{URI: jobCaller, SPKISHA256: jobPeerSPKI}, readers, read)
 }
 
-func newWorkloadPlanPolicyHandler(installation string, callers []string, timeout time.Duration, jobCaller string, jobPeerSPKI [sha256.Size]byte,
+func newWorkloadPlanPolicyHandler(installation string, callers []string, timeout time.Duration, jobWriter NativeJobPolicyPeer,
+	jobReaders []NativeJobPolicyPeer,
 	read func(context.Context, *effectreadback.WorkloadPlan) (WorkloadPlanPolicyEvidence, error),
 ) (http.Handler, error) {
 	if !jwsv1.ValidID(installation) || len(callers) == 0 || timeout <= 0 || timeout > WorkloadPlanPolicyTimeout || read == nil {
@@ -110,6 +118,16 @@ func newWorkloadPlanPolicyHandler(installation string, callers []string, timeout
 		}
 	}
 	callers = slices.Clone(callers)
+	for i, peer := range jobReaders {
+		if !ownerhttp.ValidPeerURI(peer.URI) || !slices.Contains(callers, peer.URI) || peer.URI == jobWriter.URI ||
+			peer.SPKISHA256 == ([sha256.Size]byte{}) || peer.SPKISHA256 == jobWriter.SPKISHA256 ||
+			slices.ContainsFunc(jobReaders[:i], func(other NativeJobPolicyPeer) bool {
+				return other.URI == peer.URI || other.SPKISHA256 == peer.SPKISHA256
+			}) {
+			return nil, ErrProjectionUnavailable
+		}
+	}
+	jobReaders = slices.Clone(jobReaders)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		if r.URL.EscapedPath() != WorkloadPlanPolicyPath || r.URL.ForceQuery || r.URL.RawQuery != "" {
@@ -150,14 +168,13 @@ func newWorkloadPlanPolicyHandler(installation string, callers []string, timeout
 			return
 		}
 		var request workloadPolicyRequest
-		if err != nil || !decodeWorkloadPolicyJSON(raw, &request) || !request.valid(jobCaller != "") {
+		if err != nil || !decodeWorkloadPolicyJSON(raw, &request) || !request.valid(jobWriter.URI != "") {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
 		peer := r.TLS.PeerCertificates[0]
 		if request.InstallationID != installation || (request.Plan.Target.Kind == "jobs" &&
-			(!ownerhttp.PeerValidAt(*r.TLS, time.Now()) || !ownerhttp.MatchesPeerURI(peer, jobCaller) ||
-				sha256.Sum256(peer.RawSubjectPublicKeyInfo) != jobPeerSPKI)) {
+			(!ownerhttp.PeerValidAt(*r.TLS, time.Now()) || !nativeJobPolicyPeerAllowed(peer, request.Plan.ACLDigest, jobWriter, jobReaders))) {
 			w.WriteHeader(http.StatusForbidden)
 			return
 		}
@@ -179,6 +196,16 @@ func newWorkloadPlanPolicyHandler(installation string, callers []string, timeout
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write(body)
 	}), nil
+}
+
+func nativeJobPolicyPeerAllowed(cert *x509.Certificate, sealedDigest string, writer NativeJobPolicyPeer, readers []NativeJobPolicyPeer) bool {
+	digest := sha256.Sum256(cert.RawSubjectPublicKeyInfo)
+	if digest == writer.SPKISHA256 && ownerhttp.MatchesPeerURI(cert, writer.URI) {
+		return true
+	}
+	return sealedDigest != "" && slices.ContainsFunc(readers, func(reader NativeJobPolicyPeer) bool {
+		return digest == reader.SPKISHA256 && ownerhttp.MatchesPeerURI(cert, reader.URI)
+	})
 }
 
 type WorkloadPlanPolicyClient struct {

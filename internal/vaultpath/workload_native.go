@@ -56,7 +56,7 @@ type nativeSelection struct {
 
 func (n *nativeWorkloadAccess) open(ctx context.Context, metadata workloadgrant.VerifiedSignedMetadata) (nativeSelection, func(), error) {
 	approval := metadata.Approval()
-	if !approval.MatchesJob("") {
+	if !approval.MatchesJob("") && (!n.verifier.AllowsNativeJobs() || !approval.MatchesJob("native-jobs")) {
 		return nativeSelection{}, nil, errIAMDenied
 	}
 	scope, err := n.resolve(ctx, approval)

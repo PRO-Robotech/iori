@@ -6,6 +6,7 @@ package launchadmission
 import (
 	"context"
 	"errors"
+	"maps"
 	"slices"
 	"testing"
 
@@ -39,12 +40,21 @@ func TestNativeJobAdmissionKeepsOneInitAndRegistersFinalExactPod(t *testing.T) {
 		t.Fatal(err)
 	}
 	base := protectedJobPod(approval)
-	base.Metadata.Labels = map[string]string{deploymentEnvironmentLabel: environment}
+	base.Metadata.Labels = map[string]string{deploymentEnvironmentLabel: environment,
+		"batch.kubernetes.io/controller-uid": testJobUID, "controller-uid": testJobUID}
 	mutation := testRequest(base)
 	mutation.User = installedJobCreator(approval)
 	spoofed := mutation
 	spoofed.User.UID = testJobUID
 	assertDeniedDirect(t, h, NativeJobMutatePath, spoofed)
+	for _, label := range []string{"batch.kubernetes.io/controller-uid", "controller-uid"} {
+		foreign := base
+		foreign.Metadata.Labels = maps.Clone(base.Metadata.Labels)
+		foreign.Metadata.Labels[label] = approval.Job.CreatorUID
+		substituted := testRequest(foreign)
+		substituted.User = mutation.User
+		assertDeniedDirect(t, h, NativeJobValidatePath, substituted)
+	}
 	if reads != 0 || writes != 0 {
 		t.Fatal("an unauthorized request reached the owners")
 	}

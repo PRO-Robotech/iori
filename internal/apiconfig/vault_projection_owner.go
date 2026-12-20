@@ -200,8 +200,13 @@ func (c vaultProjectionOwnerConfig) openProofHandlers(ctx context.Context, reade
 			if err != nil {
 				return nil, nil, errors.New("native Job plan authority requires the controller public key pin")
 			}
+			deliverySPKI, err := databaseProjectedPin(proof.NativeJobs.DeliveryReaderSPKIFile)
+			if err != nil || proof.RuntimePlanPolicyCaller != installationProxyInternalURI {
+				return nil, nil, errors.New("native Job ACL readback requires the pinned internal proxy reader")
+			}
 			handler, err := vaultprojection.NewInstalledWorkloadPlanPolicyHandler(c.InstallationID, planCallers,
-				policyBudget, installationControllerProxyURI, controllerSPKI, read)
+				policyBudget, installationControllerProxyURI, controllerSPKI, read,
+				vaultprojection.NativeJobPolicyPeer{URI: installationProxyInternalURI, SPKISHA256: deliverySPKI})
 			if err != nil {
 				return nil, nil, err
 			}
@@ -582,6 +587,11 @@ func loadVaultProjectionOwner(path string) (vaultProjectionOwnerConfig, error) {
 	defer clear(raw)
 	if err := decodeStrictJSON(raw, &cfg, "Vault projection owner configuration"); err != nil {
 		return cfg, err
+	}
+	if cfg.Proof != nil && cfg.Proof.NativeJobs != nil {
+		if err := cfg.installedJobProfileReferences().resolve(raw); err != nil {
+			return cfg, err
+		}
 	}
 	if cfg.Version != 1 || cfg.Timeout.Value() <= 0 || cfg.Timeout.Value() > 3*time.Second {
 		return cfg, errors.New("Vault projection owner requires version 1 and a timeout up to 3s")

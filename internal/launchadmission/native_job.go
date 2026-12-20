@@ -48,7 +48,8 @@ func NewNativeJobPodAdmission(carrierImage, creatorUID string, resolve ResolveNa
 func (p pod) jobApprovalQuery() (NativeJobPodQuery, bool) {
 	profile, plan := p.profileKey(), p.planKey()
 	owner, found := p.controllingOwner()
-	if p.Spec.RestartPolicy != "Never" || !found || owner.APIVersion != "batch/v1" || owner.Kind != "Job" {
+	if p.Spec.RestartPolicy != "Never" || !found || owner.APIVersion != "batch/v1" || owner.Kind != "Job" ||
+		p.Metadata.Labels["batch.kubernetes.io/controller-uid"] != owner.UID || p.Metadata.Labels["controller-uid"] != owner.UID {
 		return NativeJobPodQuery{}, false
 	}
 	query := NativeJobPodQuery{Namespace: profile.workload.namespace, ServiceAccount: profile.workload.serviceAccount,

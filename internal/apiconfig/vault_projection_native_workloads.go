@@ -35,10 +35,9 @@ type projectionNativeWorkloads struct {
 }
 
 type projectionNativeJobWorkloads struct {
-	ControllerID            string                   `json:"controllerId"`
-	ControllerHomeAccountID string                   `json:"controllerHomeAccountId"`
-	Kubernetes              workloadKubernetesReader `json:"kubernetes"`
-	PodCreatorUID           string                   `json:"podCreatorUid"`
+	ControllerID            string `json:"controllerId"`
+	ControllerHomeAccountID string `json:"controllerHomeAccountId"`
+	PodCreatorUID           string `json:"podCreatorUid"`
 }
 
 func (c vaultProjectionOwnerConfig) nativeRegistryMaterialFiles() []string {
@@ -122,7 +121,7 @@ func (c *vaultProjectionOwnerConfig) openNativeWorkloadSlots(ctx context.Context
 		slotConfig.WorkloadClients = map[string]string{identity.SubjectID: identity.ClientID}
 		slotConfig.RetiredWorkloadClients = nil
 		if candidate.JobTargetID != "" {
-			slot, err := selected.openJobACLSlot(ctx, runtime, bindings, database, candidate.JobTargetID, slotConfig, pin, images)
+			slot, err := selected.openJobACLSlot(ctx, runtime, bindings, database, catalog, candidate, slotConfig, pin, images)
 			if err != nil {
 				images.Close()
 				return nil, nil, err
@@ -154,18 +153,15 @@ func (c *vaultProjectionOwnerConfig) openNativeWorkloadSlots(ctx context.Context
 }
 
 func (c projectionNativeWorkloads) openJobACLSlot(ctx context.Context, runtime ownerhttp.Config, bindings vaultprojection.RuntimeBindingAuthority,
-	database vaultprojection.DatabaseBindingAuthority, targetID string, cfg vaultprojection.Config, pin vaultprojection.WorkloadSlotConfig,
+	database vaultprojection.DatabaseBindingAuthority, catalog nativeApplicationWorkloadReader, candidate vaultgrant.NativeWorkloadCandidate,
+	cfg vaultprojection.Config, pin vaultprojection.WorkloadSlotConfig,
 	images deploymentrender.ImageSource,
 ) (*vaultprojection.WorkloadSlot, error) {
-	job := c.Job
+	job, targetID := c.Job, candidate.JobTargetID
 	if ctx.Err() != nil || job == nil || targetID != "native-jobs" || !jwsv1.ValidJTI(job.PodCreatorUID) {
 		return nil, vaultprojection.ErrProjectionUnavailable
 	}
 	targets, err := vaultgrant.NewJobTargetClient(runtime, cfg.InstallationID, cfg.ProfileDigest, targetID)
-	if err != nil {
-		return nil, err
-	}
-	kubernetes, err := job.Kubernetes.load(pin.ClusterID, runtime.Timeout)
 	if err != nil {
 		return nil, err
 	}
@@ -182,7 +178,8 @@ func (c projectionNativeWorkloads) openJobACLSlot(ctx context.Context, runtime o
 	scope := jobledger.Scope{InstallationID: cfg.InstallationID, OwnerID: pin.OwnerID, TargetID: pin.TargetID, Address: pin.Address}
 	identity := kubeobserve.ProfileIdentityQuery{ClusterID: pin.ClusterID, AccountID: pin.Address.AccountID,
 		ApplicationID: pin.Address.ApplicationID, NamespaceUID: kubeobserve.UID(pin.NamespaceUID), ServiceAccountUID: kubeobserve.UID(pin.ServiceAccountUID)}
-	bound := installedJobDefinitionTarget{targets: targets, native: kubernetes, identity: identity, federation: federation,
+	checkedIdentity := nativeJobACLIdentity{catalog: catalog, candidate: candidate, identity: identity}
+	bound := installedJobDefinitionTarget{targets: targets, federation: federation,
 		address: pin.Address, controller: job.ControllerID, home: job.ControllerHomeAccountID}
 	definitions, err := controllertarget.NewJobAuthority(controllertarget.JobAuthorityConfig{Scope: scope,
 		ControllerID: job.ControllerID, ControllerHomeAccountID: job.ControllerHomeAccountID, InitialJobComponent: pin.ComponentID,
@@ -195,7 +192,29 @@ func (c projectionNativeWorkloads) openJobACLSlot(ctx context.Context, runtime o
 		PodCreatorUID: job.PodCreatorUID, CarrierImage: c.Render.CarrierImage, RuntimeClassName: c.Render.RuntimeClassName,
 		RunAsUser: int64(c.Render.RunAsUser), RunAsGroup: int64(c.Render.RunAsGroup),
 		Labels: map[string]string{assignmentWorkloadEnvironmentLabel: pin.Address.EnvironmentID}, ImageSource: images}
-	return vaultprojection.NewManagedJobACLSlot(cfg, pin, bindings, definitions, kubernetes, render, c.SubjectTokenAudience, database)
+	return vaultprojection.NewManagedJobACLSlot(cfg, pin, bindings, definitions, checkedIdentity, render, c.SubjectTokenAudience, database)
+}
+
+type nativeJobACLIdentity struct {
+	catalog   nativeApplicationWorkloadReader
+	candidate vaultgrant.NativeWorkloadCandidate
+	identity  kubeobserve.ProfileIdentityQuery
+}
+
+func (r nativeJobACLIdentity) Check(ctx context.Context, identity kubeobserve.ProfileIdentityQuery) error {
+	if identity != r.identity {
+		return kubeobserve.ErrProfileIdentityMismatch
+	}
+	app := vaultgrant.NativeWorkloadApplication{AccountID: identity.AccountID, ProjectID: r.candidate.Identity.ProjectID,
+		ApplicationID: identity.ApplicationID}
+	page, err := r.catalog.ReadApplicationWorkloads(ctx, app)
+	if err != nil || ctx.Err() != nil || slices.Contains(page.UnavailableApplications, app) {
+		return vaultprojection.ErrProjectionUnavailable
+	}
+	if !slices.Contains(page.Candidates, r.candidate) {
+		return kubeobserve.ErrProfileIdentityMismatch
+	}
+	return nil
 }
 
 func (c *vaultProjectionOwnerConfig) discoverNativeWorkloads(ctx context.Context, catalog nativeWorkloadInventoryReader,

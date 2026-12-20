@@ -46,15 +46,16 @@ var (
 // Audience identifies the proof verifier. VaultAudience identifies the native
 // OAuth resource server and is distinct from the proof audience.
 type Config struct {
-	InstallationID string
-	ClusterID      string
-	ProfileID      string
-	ProfileDigest  string
-	Audience       string
-	OAuthIssuer    string
-	VaultAudience  string
-	Endpoint       vaultkv.Endpoint
-	JobTargetID    string // Empty selects Deployment proofs. A Job profile pins its exact jobs target.
+	InstallationID  string
+	ClusterID       string
+	ProfileID       string
+	ProfileDigest   string
+	Audience        string
+	OAuthIssuer     string
+	VaultAudience   string
+	Endpoint        vaultkv.Endpoint
+	JobTargetID     string // Empty selects Deployment proofs. A Job profile pins its exact jobs target.
+	AllowNativeJobs bool   // The installed combined guard can also serve the native Job target.
 }
 
 // ApprovalQuery identifies a Pod and its private delivery plan.
@@ -175,6 +176,7 @@ func (c Config) valid(issuer, keyID string) bool {
 	return jwsv1.ValidID(c.InstallationID) && jwsv1.ValidID(c.ClusterID) &&
 		jwsv1.ValidID(c.ProfileID) && workloaddelivery.ValidMaterialDigest(c.ProfileDigest) &&
 		(c.JobTargetID == "" || jwsv1.ValidID(c.JobTargetID)) &&
+		(!c.AllowNativeJobs || (c.InstallationID == "iori-mvp" && c.ClusterID == "iori-kind" && c.JobTargetID == "" && c.Endpoint.Namespace == "")) &&
 		issuerName.MatchString(issuer) && jwsv1.ValidID(keyID) && issuerName.MatchString(c.Audience) &&
 		validOAuthIdentifier(c.OAuthIssuer) && validOAuthIdentifier(c.VaultAudience) &&
 		c.Audience != c.VaultAudience && c.Audience != c.OAuthIssuer && c.VaultAudience != c.OAuthIssuer &&
@@ -197,6 +199,10 @@ func (v *Verifier) Endpoint() vaultkv.Endpoint {
 	return v.config.Endpoint
 }
 
+func (v *Verifier) AllowsNativeJobs() bool { return v != nil && v.config.AllowNativeJobs }
+
+func (s *Signer) AllowsNativeJobs() bool { return s != nil && s.config.AllowNativeJobs }
+
 // Sign issues a separate operation proof for an authenticated native OAuth
 // credential. It signs the digest and identity, never the bearer itself.
 func (s *Signer) Sign(now time.Time, request Request) (string, error) {
@@ -210,7 +216,8 @@ func (s *Signer) SignObservation(now time.Time, request Request) (string, error)
 
 func (s *Signer) sign(now time.Time, request Request, operation string) (string, error) {
 	issued := now.Truncate(time.Millisecond)
-	if s == nil || (operation == observeOperation && s.config.JobTargetID != "") || !request.valid(s.config, issued, now) {
+	if s == nil || (operation == observeOperation && s.config.JobTargetID != "") ||
+		!request.valid(s.config, issued, now) {
 		return "", ErrProof
 	}
 	claims := makeClaims(s.config, s.key.Issuer, request, issued)
@@ -298,7 +305,8 @@ func (m VerifiedSignedMetadata) valid(config Config, issued, now time.Time) bool
 	return jwsv1.ValidJTI(m.attemptID) && validWindow(m.startedAt, issued, m.deadline, now) &&
 		m.endpoint == config.Endpoint && m.approval.valid(config) &&
 		m.reference.Valid() && strings.HasPrefix(m.reference.Path, config.Endpoint.KVMount+"/data/") &&
-		validKeys(m.keys) && validDatabaseBindingDigests(m.databaseBindingDigests)
+		validKeys(m.keys) && validDatabaseBindingDigests(m.databaseBindingDigests) &&
+		(!config.AllowNativeJobs || m.approval.Job == (JobProvenance{}) || len(m.databaseBindingDigests) == 0)
 }
 
 func (r Request) validToken(config Config) bool {
@@ -312,6 +320,13 @@ func (r Request) validToken(config Config) bool {
 
 func (a Approval) valid(config Config) bool {
 	query, scope := a.Query, a.Scope
+	jobTarget := config.JobTargetID
+	if config.AllowNativeJobs && a.Job != (JobProvenance{}) {
+		jobTarget = "native-jobs"
+		if a.Job.OwnerID != jobTarget || a.FenceTargetID != jobTarget {
+			return false
+		}
+	}
 	return scope.Valid() && scope.InstallationID == config.InstallationID && scope.ClusterID == config.ClusterID &&
 		scope.ProfileID == config.ProfileID && scope.ProfileDigest == config.ProfileDigest &&
 		scope.VaultNamespace == config.Endpoint.Namespace && dnsLabel.MatchString(scope.AccountID) &&
@@ -325,7 +340,7 @@ func (a Approval) valid(config Config) bool {
 		validOAuthIdentifier(a.ProfileTokenAudience) && a.VaultAudience == config.VaultAudience &&
 		a.ProfileTokenAudience != a.VaultAudience && a.ProfileTokenAudience != config.OAuthIssuer &&
 		a.ProfileTokenAudience != config.Audience && jwsv1.ValidID(a.ServiceAccountID) && jwsv1.ValidID(a.ClientID) &&
-		a.MatchesJob(config.JobTargetID)
+		a.MatchesJob(jobTarget)
 }
 
 // MatchesJob binds the approval to its installed Job target and native owner

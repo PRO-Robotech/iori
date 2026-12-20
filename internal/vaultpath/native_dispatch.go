@@ -32,7 +32,7 @@ const nativeWorkloadChallengeHeader = "Iori-Workload-Challenge"
 // a challenge. No proof that could authorize an OpenBao read was sent.
 var ErrObservationUnavailable = errors.New("workload Guard observation unavailable")
 
-// DispatchNativeWorkload keeps the pinned Deployment workload connection open
+// DispatchNativeWorkload keeps the pinned workload connection open
 // during independent guard observation, then signs the guard's challenge for
 // one read within the ordinary Vault operation window.
 func (c *Client) DispatchNativeWorkload(ctx context.Context, op workloadgrant.Request, proof string, originalJWT []byte, signer *workloadgrant.Signer) ([]string, error) {
@@ -40,7 +40,8 @@ func (c *Client) DispatchNativeWorkload(ctx context.Context, op workloadgrant.Re
 	if err != nil {
 		return nil, err
 	}
-	if c.native == nil || signer.Endpoint() != c.endpoint || !op.Approval.MatchesJob("") {
+	if c.native == nil || signer.Endpoint() != c.endpoint ||
+		(!op.Approval.MatchesJob("") && (!signer.AllowsNativeJobs() || !op.Approval.MatchesJob("native-jobs"))) {
 		return nil, vaultkv.ErrUnavailable
 	}
 	op.Keys = slices.Clone(op.Keys)

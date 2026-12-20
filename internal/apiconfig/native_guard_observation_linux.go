@@ -5,6 +5,7 @@ package apiconfig
 
 import (
 	"context"
+	"errors"
 
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
 	"github.com/PRO-Robotech/iori/internal/vaultpath"
@@ -23,6 +24,9 @@ func (cfg vaultWorkloadRouteConfiguration) openNativeGuardObservation(ctx contex
 
 func (reader *nativeWorkloadObservation) guardResolver(guard vaultkv.Endpoint) vaultpath.NativeWorkloadScopeResolver {
 	return func(ctx context.Context, approval workloadgrant.Approval) (vaultpath.NativeWorkloadScope, error) {
+		if approval.MatchesJob("native-jobs") {
+			return reader.guardJob(ctx, guard, approval)
+		}
 		var resolved vaultpath.NativeWorkloadScope
 		read, err := reader.resolve(ctx, approval.Query.PodUID)
 		if read == nil || err != nil {
@@ -39,6 +43,36 @@ func (reader *nativeWorkloadObservation) guardResolver(guard vaultkv.Endpoint) v
 		resolved.Projection, err = workloadfederation.NewNativeWorkloadRouteObserver(guard, observer, reader.profile.VaultAudience)
 		return resolved, err
 	}
+}
+
+func (reader *nativeWorkloadObservation) guardJob(ctx context.Context, guard vaultkv.Endpoint, approval workloadgrant.Approval,
+) (vaultpath.NativeWorkloadScope, error) {
+	var resolved vaultpath.NativeWorkloadScope
+	scope, query := approval.Scope, approval.Query
+	pod := workloadfederation.PodBinding{Namespace: scope.AccountID, ServiceAccount: scope.ApplicationID,
+		ServiceAccountUID: scope.ServiceAccountUID, PodName: query.PodName, PodUID: query.PodUID}
+	read, identity, err := reader.readJob(ctx, pod, query)
+	if errors.Is(err, workloadfederation.ErrApprovalDenied) {
+		return resolved, nil
+	}
+	if err != nil {
+		return resolved, err
+	}
+	run := read.receipt.Run
+	address := run.Key.Address
+	if address.ProjectID != scope.ProjectID || address.EnvironmentID != scope.EnvironmentID || run.Key.ComponentID != scope.ComponentID ||
+		run.Slot.NamespaceUID != scope.NamespaceUID || run.Gate.ControllerID != approval.Job.ControllerID ||
+		run.JobUID != approval.Job.UID || run.Key.RunKey != approval.Job.RunKey || run.DefinitionDigest != approval.Job.DefinitionDigest ||
+		run.ChangeDigest != approval.Job.ChangeDigest || read.receipt.Admission.AdmissionUID != approval.AuditID ||
+		identity.serviceAccountID != approval.ServiceAccountID || identity.clientID != approval.ClientID {
+		return resolved, nil
+	}
+	observer, err := read.observer(identity)
+	if err != nil {
+		return resolved, err
+	}
+	resolved.Projection, err = workloadfederation.NewNativeJobWorkloadRouteObserver(guard, observer)
+	return resolved, err
 }
 
 func (r *nativeDeploymentRead) matchesApproval(approval workloadgrant.Approval) bool {

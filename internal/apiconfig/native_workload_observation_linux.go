@@ -35,21 +35,22 @@ import (
 )
 
 type nativeVaultWorkloadObservation struct {
-	VaultProfileDigest   string                   `json:"vaultProfileDigest"`
-	TargetID             string                   `json:"targetId"`
-	Kubernetes           workloadKubernetesReader `json:"kubernetes"`
-	PlanDatabase         Database                 `json:"planDatabase"`
-	WAL                  WALConfig                `json:"wal"`
-	WitnessPublicKey     string                   `json:"witnessPublicKey"`
-	Fence                ReadOwner                `json:"fence"`
-	Target               ReadOwner                `json:"target"`
-	Projection           ReadOwner                `json:"projection"`
-	SubjectTokenAudience string                   `json:"subjectTokenAudience"`
-	DeliveryOrigin       string                   `json:"deliveryOrigin"`
-	DeliveryCAFile       string                   `json:"deliveryCaFile"`
-	Render               effectRendering          `json:"render"`
-	Registry             registryOwnerUpstream    `json:"registry"`
-	DatabaseMounts       []string                 `json:"databaseMounts,omitempty"`
+	VaultProfileDigest   string                      `json:"vaultProfileDigest"`
+	TargetID             string                      `json:"targetId"`
+	Kubernetes           workloadKubernetesReader    `json:"kubernetes"`
+	PlanDatabase         Database                    `json:"planDatabase"`
+	WAL                  WALConfig                   `json:"wal"`
+	WitnessPublicKey     string                      `json:"witnessPublicKey"`
+	Fence                ReadOwner                   `json:"fence"`
+	Target               ReadOwner                   `json:"target"`
+	Projection           ReadOwner                   `json:"projection"`
+	SubjectTokenAudience string                      `json:"subjectTokenAudience"`
+	DeliveryOrigin       string                      `json:"deliveryOrigin"`
+	DeliveryCAFile       string                      `json:"deliveryCaFile"`
+	Render               effectRendering             `json:"render"`
+	Registry             registryOwnerUpstream       `json:"registry"`
+	DatabaseMounts       []string                    `json:"databaseMounts,omitempty"`
+	Job                  *nativeJobObservationConfig `json:"job,omitempty"`
 }
 
 type nativeWorkloadObservation struct {
@@ -70,11 +71,16 @@ type nativeWorkloadObservation struct {
 	target         ownerhttp.Config
 	projection     *vaultprojection.WorkloadPlanPolicyClient
 	images         *registry.OCIBackend
+	jobs           *nativeJobObservation
 }
 
 func (cfg nativeVaultWorkloadObservation) registryMaterialFiles() []string {
-	return registryMaterialTLS([]string{cfg.Kubernetes.CAFile, cfg.Kubernetes.ReadTokenFile, cfg.DeliveryCAFile,
-		cfg.PlanDatabase.DSNFile, cfg.PlanDatabase.CAFile, cfg.Render.VaultTLSCAFile},
+	files := []string{cfg.Kubernetes.CAFile, cfg.Kubernetes.ReadTokenFile, cfg.DeliveryCAFile,
+		cfg.PlanDatabase.DSNFile, cfg.PlanDatabase.CAFile, cfg.Render.VaultTLSCAFile}
+	if cfg.Job != nil {
+		files = append(files, cfg.Job.PodDatabase.DSNFile, cfg.Job.PodDatabase.CAFile, cfg.Job.ProxyCertificateFile)
+	}
+	return registryMaterialTLS(files,
 		cfg.WAL.Owner.TLS, cfg.Fence.TLS, cfg.Target.TLS, cfg.Projection.TLS)
 }
 
@@ -180,12 +186,20 @@ func (cfg nativeVaultWorkloadObservation) open(ctx context.Context, installation
 		plans.Close()
 		return nil, err
 	}
-	return &nativeWorkloadObservation{config: cfg, installation: installation, cluster: cluster, issuer: issuer, vaultProfile: cfg.VaultProfileDigest,
+	observation := &nativeWorkloadObservation{config: cfg, installation: installation, cluster: cluster, issuer: issuer, vaultProfile: cfg.VaultProfileDigest,
 		profile: profile, endpoint: endpoint, timeout: budget, publicKey: publicKey, deliveryCA: deliveryCA, kubernetesCA: kubernetesCA,
-		materialReader: materialReader, plans: plans, fence: fence, target: targetTransport, projection: projection, images: images}, nil
+		materialReader: materialReader, plans: plans, fence: fence, target: targetTransport, projection: projection, images: images}
+	if err := observation.openJobObservation(ctx, projectionTransport); err != nil {
+		observation.close()
+		return nil, err
+	}
+	return observation, nil
 }
 
 func (o *nativeWorkloadObservation) close() {
+	if o.jobs != nil {
+		o.jobs.Close()
+	}
 	o.plans.Close()
 	o.images.Close()
 }

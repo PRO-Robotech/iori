@@ -371,5 +371,6 @@ func (cfg vaultWorkloadRouteConfiguration) workloadVerifier(endpoint vaultkv.End
 		InstallationID: cfg.InstallationID, ClusterID: clusterID, ProfileID: cfg.Proof.ProfileID,
 		ProfileDigest: profileDigest, Audience: cfg.Proof.Audience, OAuthIssuer: cfg.KanameIssuer,
 		VaultAudience: cfg.Kaname.Audience, Endpoint: endpoint, JobTargetID: cfg.Observation.jobTargetID(),
+		AllowNativeJobs: cfg.NativeObservation != nil && cfg.NativeObservation.Job != nil,
 	}, vaultgrant.RoleKey{Issuer: cfg.Proof.Key.Issuer, KeyID: cfg.Proof.Key.KeyID, Key: proofKey})
 }

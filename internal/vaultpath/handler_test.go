@@ -166,7 +166,7 @@ func newHandlerTestWithOpenBao(t *testing.T, method string, status int, upstream
 		body, err := io.ReadAll(r.Body)
 		if err != nil || f.admissions.Load() != 1 || r.TLS == nil || r.TLS.Version != tls.VersionTLS13 ||
 			r.Method != f.route.Method || r.URL.Path != f.route.Path || r.URL.RawQuery != f.route.RawQuery ||
-			r.Header.Get(NamespaceHeader) != handlerNamespace ||
+			r.Header.Get(NamespaceHeader) != f.endpoint.Namespace ||
 			r.Header.Get(ProofHeader) != "" || r.Header.Get(TokenHeader) != "" || r.Header.Get("X-Vault-Wrap-TTL") != "" ||
 			string(body) != f.body {
 			t.Error("Vault received an altered or unconsumed operation")

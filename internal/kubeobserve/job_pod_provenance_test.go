@@ -25,6 +25,49 @@ const (
 	jobTrackingMetadata     = `"finalizers":["` + podshape.JobTrackingFinalizer + `"],`
 )
 
+func TestVerifyRegisteredJobLaunchRequiresThePersistedAdmittedPod(t *testing.T) {
+	for _, test := range []struct {
+		name, old, replacement string
+		want                   error
+	}{
+		{name: "exact Pod"},
+		{name: "other Job UID", old: jobProvenanceUID, replacement: jobProvenanceOtherUID, want: ErrPodProvenanceMismatch},
+		{name: "changed admission shape", old: jobTrackingMetadata, replacement: "", want: ErrPodShapeMismatch},
+		{name: "terminal Pod", old: `"Pending"`, replacement: `"Succeeded"`, want: ErrPodProvenanceMismatch},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			q, responses, _ := admittedJobPodFixture(t)
+			const serviceAccountUID = "67e8700e-25d2-4904-8db8-08009ff20684"
+			for _, index := range []int{1, 3} {
+				mutateJobFixture(t, &responses[index].body, string(q.ServiceAccountUID), serviceAccountUID)
+			}
+			digest, err := podshape.Persisted([]byte(responses[2].body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if test.old != "" {
+				mutateJobFixture(t, &responses[2].body, test.old, test.replacement)
+			}
+			reader, calls := provenanceReaderFixture(t, responses, nil)
+			owner := OwnerReference{APIVersion: "batch/v1", Kind: "Job", Controller: true, Name: q.JobName, UID: jobProvenanceUID}
+			verified := false
+			got, err := reader.VerifyRegisteredJobLaunch(t.Context(), PodProvenanceQuery{
+				Name: q.Name, UID: q.UID, ResourceVersion: q.ResourceVersion, ServiceAccountName: q.ServiceAccountName,
+				ServiceAccountUID: serviceAccountUID, Owner: owner, FinalCreateDigest: digest,
+			}, func(json.RawMessage) error { verified = true; return nil })
+			if !errors.Is(err, test.want) {
+				t.Fatalf("live registered provenance = %v, want %v", err, test.want)
+			}
+			if test.want == nil && (!verified || calls.Load() != 5 || got.Controller != owner || got.TemplateDigest != digest) {
+				t.Fatal("exact registration did not verify with both closing identity reads")
+			}
+			if test.want != nil && (verified || got.Pod.UID != "") {
+				t.Fatal("ineligible Pod obtained launch provenance")
+			}
+		})
+	}
+}
+
 func TestVerifyAdmittedJobLaunchUsesOneBoundPodReadDuringInit(t *testing.T) {
 	for _, test := range []struct {
 		phase      PodPhase

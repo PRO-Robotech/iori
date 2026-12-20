@@ -33,13 +33,13 @@ type ProtectedReadRoute struct {
 // DeliveryOwner authorizes one batch for an admitted Pod. Only selected values
 // are returned to the launcher after the entire approved set is available.
 type DeliveryOwner struct {
-	broker           *Broker
-	token            *TokenClient
-	routes           map[string]ProtectedReadRoute
-	jobTargetID      string
-	jobIssuance      jobissuance.Recorder
-	jobMigration     DeliverJobMigration
-	nativeDeployment bool
+	broker          *Broker
+	token           *TokenClient
+	routes          map[string]ProtectedReadRoute
+	jobTargetID     string
+	jobIssuance     jobissuance.Recorder
+	jobMigration    DeliverJobMigration
+	nativeStreaming bool
 }
 
 // DeliveryObservation is implemented by the independently configured observer
@@ -77,11 +77,24 @@ func NewNativeWorkloadRouteObserver(endpoint vaultkv.Endpoint, observation *Appr
 		!matchesGuardEndpoint(endpoint, observation.Installation().Vault) {
 		return nil, ErrApprovalUnavailable
 	}
+	return nativeRouteObserver(endpoint, func(ctx context.Context, query ApprovalQuery) (*DeliveryApproval, error) {
+		return observation.observeDelivery(ctx, query, audience)
+	}), nil
+}
+
+func NewNativeJobWorkloadRouteObserver(endpoint vaultkv.Endpoint, observation *JobApprovalObserver) (vaultpath.NativeWorkloadProjection, error) {
+	if observation == nil || observation.cfg.NativeAdmission == nil || observation.cfg.LiveTargets == nil || endpoint != observation.cfg.Vault {
+		return nil, ErrApprovalUnavailable
+	}
+	return nativeRouteObserver(endpoint, observation.ObserveDelivery), nil
+}
+
+func nativeRouteObserver(endpoint vaultkv.Endpoint, observe ObserveDelivery) vaultpath.NativeWorkloadProjection {
 	return func(ctx context.Context, req workloadgrant.Request, digest string) (time.Time, error) {
 		if valid, err := checkGuardRead(req, digest, endpoint); !valid {
 			return time.Time{}, err
 		}
-		current, err := observation.observeDelivery(ctx, req.Approval.Query, audience)
+		current, err := observe(ctx, req.Approval.Query)
 		if err != nil || ctx.Err() != nil {
 			return time.Time{}, ErrApprovalUnavailable
 		}
@@ -89,7 +102,7 @@ func NewNativeWorkloadRouteObserver(endpoint vaultkv.Endpoint, observation *Appr
 			return time.Time{}, nil
 		}
 		return current.enrollmentExpiresAt, nil
-	}, nil
+	}
 }
 
 func (o *workloadRouteObserver) ConfirmWorkloadRead(ctx context.Context, req workloadgrant.Request, proofDigest string) (bool, error) {
@@ -267,7 +280,7 @@ func (o *DeliveryOwner) readApproved(ctx context.Context, approval Approval, cre
 		route, installed := o.routeFor(ref)
 		database := len(selection.databaseBindingDigests) != 0
 		if !valid || !installed || route.Database != database ||
-			(database && !o.nativeDeployment && o.jobTargetID == "") {
+			(database && !o.nativeStreaming && o.jobTargetID == "") {
 			return nil, ErrApprovalDenied
 		}
 		groups[i] = readGroup{route: route, selection: selection}
@@ -328,7 +341,7 @@ func (o *DeliveryOwner) routeFor(ref workloaddelivery.Reference) (ProtectedReadR
 func (o *DeliveryOwner) readVersion(ctx context.Context, route ProtectedReadRoute, approval Approval, credential Credential,
 	ref workloaddelivery.Reference, selection workloadReadSelection) ([]string, error) {
 	values, detail, err := o.dispatchVersion(ctx, route, approval, credential, ref, selection)
-	if o.nativeDeployment && values == nil && errors.Is(err, vaultpath.ErrObservationUnavailable) &&
+	if o.nativeStreaming && values == nil && errors.Is(err, vaultpath.ErrObservationUnavailable) &&
 		hasPrepareRetryTime(ctx, credential.ExpiresAt) {
 		// Refresh only an explicitly failed metadata check. The original
 		// OAuth exchange stays in scope. Revalidate the credential and sign
@@ -365,7 +378,7 @@ func (o *DeliveryOwner) dispatchVersion(ctx context.Context, route ProtectedRead
 				},
 			}
 			sign := route.Signer.Sign
-			if o.nativeDeployment {
+			if o.nativeStreaming {
 				sign = route.Signer.SignObservation
 			}
 			proof, err := sign(now, request)
@@ -375,7 +388,7 @@ func (o *DeliveryOwner) dispatchVersion(ctx context.Context, route ProtectedRead
 			detail.stage = prepareStageGuardDispatch
 			started := time.Now()
 			detail.dispatch.remainingMS = remainingPrepareMS(ctx)
-			if o.nativeDeployment {
+			if o.nativeStreaming {
 				values, err = route.Client.DispatchNativeWorkload(ctx, request, proof, original, route.Signer)
 			} else {
 				values, err = route.Client.DispatchWorkload(ctx, request, proof, original)

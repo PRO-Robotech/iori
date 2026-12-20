@@ -38,10 +38,10 @@ import (
 )
 
 type assignmentInstallationNativeJob struct {
-	Database          Database  `json:"database"`
-	PlanOwner         ReadOwner `json:"planOwner"`
-	PlanOwnerSPKIFile string    `json:"planOwnerSpkiFile"`
-	PodCreatorUID     string    `json:"podCreatorUid"`
+	Database             Database  `json:"database"`
+	PlanOwner            ReadOwner `json:"planOwner"`
+	PlanOwnerCertificate string    `json:"planOwnerCertificateFile"`
+	PodCreatorUID        string    `json:"podCreatorUid"`
 }
 
 type installedJobTargetReader struct {
@@ -83,7 +83,7 @@ func (w *loadedAssignmentInstallationWorkload) openInstallationNativeJobs(ctx co
 		!ids.IsValid(transport.ControllerID, "sva") || !ids.IsValid(transport.AccountID, "acc") ||
 		transport.ControllerID != cfg.Iori.ControllerID || transport.AccountID != cfg.Iori.AccountID ||
 		!jwsv1.ValidJTI(job.PodCreatorUID) || !render.ReadOnlyRootFilesystem ||
-		job.Database.DSNFile == w.embedded.effect.Database.DSNFile || !validMaterialPath(job.PlanOwnerSPKIFile) {
+		job.Database.DSNFile == w.embedded.effect.Database.DSNFile || !validMaterialPath(job.PlanOwnerCertificate) {
 		return nil, errors.New("native Job setup requires the installed identity, admission, protected delivery and separate Job ledger")
 	}
 	const signerPath = "/var/run/iori/openbao-keys/job-owner.seed"
@@ -92,14 +92,14 @@ func (w *loadedAssignmentInstallationWorkload) openInstallationNativeJobs(ctx co
 	if err != nil {
 		return nil, err
 	}
-	planOwner, pin, err := loadControllerEndpoint(job.PlanOwner, min(cfg.Timeout.Value(), 3*time.Second))
+	planOwner, pin, err := loadV2ControllerEndpoint(job.PlanOwner, min(cfg.Timeout.Value(), 3*time.Second))
 	if err != nil {
 		return nil, err
 	}
 	if !installedProxyEndpoint(pin.Origin, pin.PeerURI, installationProxyPolicyOrigin) || pin.ClientURI != installationControllerProxyURI {
 		return nil, errors.New("native Job plans require the installed controller to proxy TLS route")
 	}
-	planOwner.PeerSPKISHA256, err = databaseProjectedPin(job.PlanOwnerSPKIFile)
+	planOwner.PeerSPKISHA256, err = nativeJobServerPin(job.PlanOwnerCertificate, planOwner)
 	if err != nil {
 		return nil, errors.New("native Job plans require the projected proxy public key pin")
 	}
@@ -141,7 +141,7 @@ func (w *loadedAssignmentInstallationWorkload) openInstallationNativeJobs(ctx co
 		return nil, err
 	}
 	cleanups = append(cleanups, ledger.Shutdown)
-	materials := append([]string{signerPath, job.Database.DSNFile, job.Database.CAFile, job.PlanOwnerSPKIFile}, w.embedded.effect.registryMaterials...)
+	materials := append([]string{signerPath, job.Database.DSNFile, job.Database.CAFile, job.PlanOwnerCertificate}, w.embedded.effect.registryMaterials...)
 	registry, err := w.embedded.effect.Registry.open(min(cfg.Timeout.Value(), 3*time.Second), registryMaterialTLS(materials, job.PlanOwner.TLS)...)
 	if err != nil {
 		return nil, err
@@ -367,8 +367,10 @@ func (r installedNativeJobRuntime) prepare(ctx context.Context, identity kubeobs
 	if receipt.Admission.CreatorUID != r.creatorUID {
 		return jobledger.ErrDenied
 	}
-	if err := r.ledger.CheckPodAdmissionActivation(ctx, scope, slot, receipt.ID, receipt.Admission.ProfileDigest); err != nil {
-		return err
-	}
-	return confirmGate(ctx)
+	return r.materialWriter.EnsureNativeJobWriter(ctx, identity, func(ctx context.Context) error {
+		if err := r.ledger.CheckPodAdmissionActivation(ctx, scope, slot, receipt.ID, receipt.Admission.ProfileDigest); err != nil {
+			return err
+		}
+		return confirmGate(ctx)
+	})
 }

@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"fmt"
 	"net/http"
 	"time"
 
@@ -44,6 +45,17 @@ type proxyNativeJobPlanConfig struct {
 	Registry                registryOwnerUpstream         `json:"registry"`
 	Render                  protectedJobPlanRendering     `json:"render"`
 	Activation              NativeJobActivationConfig     `json:"activation"`
+	DeliveryCAFile          string                        `json:"deliveryCaFile"`
+}
+
+func (c *vaultProjectionOwnerConfig) installedJobProfileReferences() publicPinReferences {
+	r := publicPinReferences{installation: c.InstallationID}
+	if c.Proof != nil && c.Proof.NativeJobs != nil && c.Proof.NativeJobs.ProfileID == kindDeliveryProfile &&
+		c.Proof.NativeJobs.Material.ClusterID == kindDeliveryCluster && c.NativeWorkloads != nil &&
+		c.Proof.NativeJobs.Render.CarrierImage == c.NativeWorkloads.Render.CarrierImage {
+		r.deliveryProfile(&c.Proof.NativeJobs.ProfileDigest, deliveryProfileInputs{carrierImage: c.NativeWorkloads.Render.CarrierImage})
+	}
+	return r
 }
 
 func (c vaultProjectionOwnerConfig) attachNativeJobPlans(ctx context.Context, fallback http.Handler, controllerSPKI [sha256.Size]byte,
@@ -54,17 +66,26 @@ func (c vaultProjectionOwnerConfig) attachNativeJobPlans(ctx context.Context, fa
 	if c.InstallationID != "iori-mvp" || cfg == nil || cfg.KubernetesVersion != jobplatform.ProtectedKindJobTemplateKubernetesVersion ||
 		cfg.Material.ClusterID != "iori-kind" || len(cfg.Material.Subjects) != 0 || cfg.Material.KeyID != "" ||
 		!jwsv1.ValidID(cfg.ProfileID) || !workloaddelivery.ValidMaterialDigest(cfg.ProfileDigest) ||
-		!validMaterialPath(cfg.ControllerSPKIFile) || !validMaterialPath(cfg.DeliveryReaderSPKIFile) ||
+		!validMaterialPath(cfg.ControllerSPKIFile) || !validMaterialPath(cfg.DeliveryReaderSPKIFile) || !validMaterialPath(cfg.DeliveryCAFile) ||
 		cfg.Material.Kubernetes != cfg.Activation.Kubernetes || cfg.Render.PodCreator != kubeobserve.NativeJobPodCreator ||
 		cfg.Render.PodCreatorUID != cfg.Activation.PodCreatorUID || cfg.Database.DSNFile == c.Database.DSNFile ||
 		cfg.Database.DSNFile == cfg.Activation.Database.DSNFile || cfg.Material.VaultNamespace != "" ||
-		cfg.Material.VaultOrigin != c.Vault.Origin || cfg.Material.IoriKVMount != c.Vault.KVMount {
+		cfg.Material.VaultOrigin != c.Vault.Origin || cfg.Material.IoriKVMount != c.Vault.KVMount ||
+		cfg.Material.ProtectedOwnerCADigest != "" || cfg.Material.ProtectedOwnerOrigin != "https://iori-workload-delivery-owner.prt-iori.svc.cluster.local" {
 		return nil, nil, errors.New("native Job plan authority requires separate SQL roles and installed Kubernetes and OpenBao identities")
 	}
 	deliverySPKI, err := databaseProjectedPin(cfg.DeliveryReaderSPKIFile)
 	if err != nil || controllerSPKI == deliverySPKI || readPolicy == nil {
 		return nil, nil, errors.New("native Job plan authority requires a separate delivery public key pin")
 	}
+	deliveryCA, err := readMaterial(cfg.DeliveryCAFile, maxCertificateSize, false)
+	if err != nil {
+		return nil, nil, err
+	}
+	if _, err := workloaddelivery.DecodeProtectedOwnerRoots(deliveryCA); err != nil {
+		return nil, nil, err
+	}
+	deliveryCADigest := fmt.Sprintf("sha256:%x", sha256.Sum256(deliveryCA))
 	transport, err := loadWorkloadOwnerTransport(cfg.Target, budget)
 	if err != nil {
 		return nil, nil, err
@@ -160,6 +181,7 @@ func (c vaultProjectionOwnerConfig) attachNativeJobPlans(ctx context.Context, fa
 				return empty, err
 			}
 			material := cfg.Material
+			material.ProtectedOwnerCADigest = deliveryCADigest
 			material.Subjects = map[string]string{scope.Address.AccountID + "/" + scope.Address.ApplicationID: "service_account:" + federation.GetServiceAccountId()}
 			material.KeyID = federation.GetClientId()
 			verify, err := material.load(c.InstallationID, budget)
@@ -222,7 +244,7 @@ func servePinnedJobPeer(w http.ResponseWriter, r *http.Request, pin [sha256.Size
 
 type installedJobDefinitionTarget struct {
 	targets          *vaultgrant.JobTargetClient
-	native           *kubeobserve.ProfileIdentityReader
+	native           vaultprojection.WorkloadIdentityReader
 	identity         kubeobserve.ProfileIdentityQuery
 	federation       *ioriv1.LiveWorkloadIdentity
 	address          store.Address
@@ -242,8 +264,10 @@ func (b installedJobDefinitionTarget) GetTarget(ctx context.Context, env string)
 	if !proto.Equal(target.GetLiveWorkloadIdentity(), b.federation) {
 		return nil, jobledger.ErrStale
 	}
-	if err := b.native.Check(ctx, b.identity); err != nil {
-		return nil, err
+	if b.native != nil {
+		if err := b.native.Check(ctx, b.identity); err != nil {
+			return nil, err
+		}
 	}
 	return target, nil
 }

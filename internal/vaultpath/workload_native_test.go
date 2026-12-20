@@ -17,7 +17,9 @@ import (
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/access"
+	"github.com/PRO-Robotech/iori/internal/jobledger"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
+	"github.com/PRO-Robotech/iori/internal/store"
 	"github.com/PRO-Robotech/iori/internal/vaultgrant"
 	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
 	"github.com/PRO-Robotech/iori/internal/workloadgrant"
@@ -259,6 +261,67 @@ func TestNativeWorkloadGuardBindsSignedScopeAndOriginalCredential(t *testing.T) 
 		if err != nil || !slices.Equal(values, []string{"selected"}) || trust.admissions.Load() != 1 || trust.dispatched.Load() != 1 ||
 			!time.Now().After(trust.deadline) {
 			t.Fatalf("full native dispatch failed: %v, selected=%d, consumed=%d, forwarded=%d", err, len(values), trust.admissions.Load(), trust.dispatched.Load())
+		}
+	})
+	t.Run("installed Job uses the same guarded HTTPS challenge", func(t *testing.T) {
+		trust.seen = nil
+		trust.admissions.Store(0)
+		trust.dispatched.Store(0)
+		ledger.expected = workloadgrant.Request{}
+		lookup = ""
+		jobConfig := config
+		jobConfig.InstallationID, jobConfig.ClusterID, jobConfig.AllowNativeJobs = "iori-mvp", "iori-kind", true
+		trust.endpoint.Namespace = ""
+		jobConfig.Endpoint, configured.config.Endpoint = trust.endpoint, trust.endpoint
+		approval = nativeTestApproval(jobConfig)
+		approval.FenceTargetID = "native-jobs"
+		scope := approval.Scope
+		const runKey = "reviewed-run"
+		key := jobledger.Key{InstallationID: scope.InstallationID, ComponentID: scope.ComponentID, RunKey: runKey,
+			Address: store.Address{AccountID: scope.AccountID, ProjectID: scope.ProjectID, ApplicationID: scope.ApplicationID, EnvironmentID: scope.EnvironmentID}}
+		approval.PodOwnerUID, approval.RootControllerUID = "66b907b1-8bc2-4b38-a918-b3546aeddc10", "66b907b1-8bc2-4b38-a918-b3546aeddc10"
+		approval.Job = workloadgrant.JobProvenance{OwnerID: "native-jobs", TargetID: "native-jobs", ControllerID: "controller",
+			RunKey: runKey, Name: jobledger.JobName(key), UID: approval.RootControllerUID, ChangeDigest: nativeTestDigest("a"), DefinitionDigest: nativeTestDigest("b")}
+		signer, err := workloadgrant.NewSigner(jobConfig, vaultgrant.SigningKey{Issuer: "delivery", KeyID: "key", Key: private})
+		if err != nil {
+			t.Fatal(err)
+		}
+		now := time.Now().Truncate(time.Millisecond)
+		trust.deadline = now.Add(3 * time.Second)
+		projection.request.Approval, projection.request.StartedAt, projection.request.Deadline = approval, now, trust.deadline
+		projection.request.Endpoint = trust.endpoint
+		projection.proof, err = signer.SignObservation(now, projection.request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		withDatabase := projection.request
+		withDatabase.DatabaseBindingDigests = []string{nativeTestDigest("c")}
+		if _, err := signer.SignObservation(now, withDatabase); err == nil {
+			t.Fatal("ordinary native Job acquired database delivery")
+		}
+		for _, enabled := range []bool{false, true} {
+			jobConfig.AllowNativeJobs = enabled
+			verifier, err := workloadgrant.NewVerifier(jobConfig, vaultgrant.RoleKey{Issuer: "delivery", KeyID: "key", Key: public})
+			if err != nil {
+				t.Fatal(err)
+			}
+			live, err := NewNativeWorkloadHandler(configured.config, verifier, resolve, makeAuthority, ledger)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg := dispatchTestTLS(t, live.ServeHTTP)
+			cfg.Endpoint = trust.endpoint
+			client, err := NewClient(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			values, err := client.DispatchNativeWorkload(t.Context(), projection.request, projection.proof, []byte(handlerToken), signer)
+			if !enabled && (err == nil || values != nil || trust.admissions.Load() != 0 || trust.dispatched.Load() != 0) {
+				t.Fatal("Job crossed the Deployment-only guard")
+			}
+			if enabled && (err != nil || !slices.Equal(values, []string{"selected"}) || trust.admissions.Load() != 1 || trust.dispatched.Load() != 1) {
+				t.Fatalf("native Job did not receive exactly one confirmed read: %v", err)
+			}
 		}
 	})
 }
