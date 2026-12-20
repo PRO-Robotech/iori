@@ -354,19 +354,36 @@ func (c *Controller) walkTargets(ctx context.Context, account *accountDiscovery,
 		groups[key].explicit[a.EnvironmentID] = enrollment
 	}
 	for key, enrolled := range groups {
-		c.visitProjectTargets(ctx, fenceproof.Address{AccountID: key.accountID, ProjectID: key.projectID}, *enrolled, visit, onError)
+		c.visitProjectTargets(ctx, fenceproof.Address{AccountID: key.accountID, ProjectID: key.projectID}, *enrolled, nil, visit, onError)
 	}
 	return ctx.Err()
 }
 
-func (c *Controller) visitProjectTargets(ctx context.Context, scope fenceproof.Address, enrolled projectTargets,
+type projectTargetPage struct {
+	response *ioriv1.ListTargetsResponse
+	listedAt time.Time
+	err      error
+}
+
+func (c *Controller) listProjectTargetPage(ctx context.Context, projectID string, token *string) projectTargetPage {
+	page, err := c.reader.ListTargets(ctx, &ioriv1.ListTargetsRequest{ProjectId: projectID, PageToken: token})
+	return projectTargetPage{response: page, listedAt: time.Now(), err: err}
+}
+
+func (c *Controller) visitProjectTargets(ctx context.Context, scope fenceproof.Address, enrolled projectTargets, first *projectTargetPage,
 	visit func(targetCandidate) error, onError func(Event),
 ) {
 	var token *string
 	seen := make(map[string]*ioriv1.ControllerTargetSummary)
 	seenTokens := make(map[string]bool)
 	for ctx.Err() == nil {
-		page, err := c.reader.ListTargets(ctx, &ioriv1.ListTargetsRequest{ProjectId: scope.ProjectID, PageToken: token})
+		var result projectTargetPage
+		if first != nil {
+			result, first = *first, nil
+		} else {
+			result = c.listProjectTargetPage(ctx, scope.ProjectID, token)
+		}
+		page, err := result.response, result.err
 		if err == nil {
 			err = ctx.Err()
 		}
@@ -377,7 +394,7 @@ func (c *Controller) visitProjectTargets(ctx context.Context, scope fenceproof.A
 			onError(Event{Address: scope, Err: err})
 			break
 		}
-		listedAt := time.Now()
+		listedAt := result.listedAt
 		var outsideAccount string
 		matchedAccount := false
 		for _, candidate := range page.GetTargets() {

@@ -6,6 +6,7 @@ package assignmentcontroller
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -511,6 +512,72 @@ func TestInstallationRetryDoesNotUndercutConfiguredPolling(t *testing.T) {
 			at = target.due
 		}
 	}
+}
+
+func TestNativeInstallationListsIndependentProjectsConcurrently(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		projects := []string{"p1", "p2", "p3", "p4", "p5", "p6"}
+		const pageTime = 3 * time.Second
+		const cursor = "p1-continuation"
+		const parallelism = 4
+		started := time.Now()
+		var mu sync.Mutex
+		var inFlight, peak int
+		calls := make(map[string][]string)
+		reader := accountDiscoveryReader{
+			listProjects: func(context.Context, *ioriv1.ListAssignedProjectsRequest) (*ioriv1.ListAssignedProjectsResponse, error) {
+				return &ioriv1.ListAssignedProjectsResponse{ProjectIds: projects}, nil
+			},
+			discoveryReader: discoveryReader{list: func(_ context.Context, req *ioriv1.ListTargetsRequest) (*ioriv1.ListTargetsResponse, error) {
+				projectID, token := req.GetProjectId(), req.GetPageToken()
+				index := slices.Index(projects, projectID)
+				if index < 0 || token != "" && (projectID != projects[0] || token != cursor) {
+					return nil, errAssignedProjects
+				}
+				mu.Lock()
+				calls[projectID] = append(calls[projectID], token)
+				inFlight++
+				peak = max(peak, inFlight)
+				mu.Unlock()
+				if token == "" {
+					time.Sleep(pageTime)
+				} else {
+					index = len(projects)
+				}
+				mu.Lock()
+				inFlight--
+				mu.Unlock()
+
+				row := pollTestRow(index+1, 1)
+				row.Address.ProjectId = projectID
+				page := &ioriv1.ListTargetsResponse{Targets: []*ioriv1.ControllerTargetSummary{row}}
+				if index == 0 {
+					page.NextPageToken = proto.String(cursor)
+				}
+				return page, nil
+			}},
+		}
+		controller := &Controller{reader: reader, account: &accountDiscovery{reader: reader, template: Enrollment{
+			Address: environmentAddress(pollTestRow(1, 1).GetAddress()),
+		}}}
+		listing := controller.collectNativeListing(t.Context(), 5*time.Second, false)
+		if listing.err != nil || len(listing.targets) != 7 {
+			t.Fatalf("native listing did not contain all targets: count=%d err=%v", len(listing.targets), listing.err)
+		}
+		if elapsed := time.Since(started); elapsed != 2*pageTime || peak != parallelism {
+			t.Fatalf("six first pages took %s at peak concurrency %d", elapsed, peak)
+		}
+		var gotProjects []string
+		for _, target := range listing.targets {
+			gotProjects = append(gotProjects, target.address().ProjectID)
+		}
+		if !slices.Equal(gotProjects, append([]string{projects[0]}, projects...)) {
+			t.Fatalf("walk changed Project order: %v", gotProjects)
+		}
+		if !slices.Equal(calls[projects[0]], []string{"", cursor}) {
+			t.Fatalf("walk changed the Project cursor: %v", calls)
+		}
+	})
 }
 
 func TestNativeInstallationRejectsConflictingEnvironmentOnLaterProjectPage(t *testing.T) {

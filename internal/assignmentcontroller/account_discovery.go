@@ -6,6 +6,7 @@ package assignmentcontroller
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync"
 
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
@@ -19,8 +20,9 @@ import (
 )
 
 const (
-	assignedProjectPageSize     int32 = 20
-	assignedProjectPagesPerPoll       = 4
+	assignedProjectPageSize      int32 = 20
+	assignedProjectPagesPerPoll        = 4
+	nativeProjectListParallelism       = 4
 )
 
 var (
@@ -135,15 +137,20 @@ func (c *Controller) visitAssignedProjectPage(ctx context.Context, account *acco
 		onError(Event{Address: account.template.Address, Err: errAssignedProjects})
 		return errAssignedProjects
 	}
-	for _, projectID := range projectIDs {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
+	project := projectTargets{template: &account.template, strictListing: account.strictTargets}
+	visitProject := func(projectID string, first *projectTargetPage) {
 		scope := fenceproof.Address{AccountID: account.template.Address.AccountID, ProjectID: projectID}
-		c.visitProjectTargets(ctx, scope, projectTargets{template: &account.template, strictListing: account.strictTargets}, visit, func(event Event) {
+		c.visitProjectTargets(ctx, scope, project, first, visit, func(event Event) {
 			scan.failed, account.ready = true, false
 			onError(event)
 		})
+	}
+	if account.strictTargets {
+		c.visitNativeProjectPages(ctx, projectIDs, visitProject)
+	} else {
+		for _, projectID := range projectIDs {
+			visitProject(projectID, nil)
+		}
 	}
 	if ctx.Err() != nil {
 		return ctx.Err()
@@ -154,6 +161,29 @@ func (c *Controller) visitAssignedProjectPage(ctx context.Context, account *acco
 		account.scan = scan
 	}
 	return nil
+}
+
+// Projects have independent first-page reads and request quotas. Keep their
+// walk and candidate validation ordered, with one cursor per Project.
+func (c *Controller) visitNativeProjectPages(ctx context.Context, projectIDs []string, visit func(string, *projectTargetPage)) {
+	for batch := range slices.Chunk(projectIDs, nativeProjectListParallelism) {
+		if ctx.Err() != nil {
+			return
+		}
+		if len(batch) == 1 {
+			visit(batch[0], nil)
+			continue
+		}
+		firstPages := make([]projectTargetPage, len(batch))
+		var reads sync.WaitGroup
+		for i, projectID := range batch {
+			reads.Go(func() { firstPages[i] = c.listProjectTargetPage(ctx, projectID, nil) })
+		}
+		reads.Wait()
+		for i, projectID := range batch {
+			visit(projectID, &firstPages[i])
+		}
+	}
 }
 
 func expiredProjectCursor(err error) bool {
