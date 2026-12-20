@@ -28,6 +28,8 @@ CREATOR_PATH = "/api/v1/namespaces/kube-system/serviceaccounts/job-controller"
 JOB_WRITER = "iori-native-job-writer"
 CNPG_INGRESS = "iori-cnpg-workload-ingress"
 CNPG_BOOTSTRAP = "iori-cnpg-migration-bootstrap-v1"
+APPROVAL_KEY = "iori-api-migration-approval.ed25519"
+APPROVAL_SECRET = "tls-iori-api-migration-approval-signer"
 
 
 class NativeJobRuntimeRenderTests(NATIVE["KindNativeDatabaseRenderTests"]):
@@ -153,6 +155,7 @@ class NativeJobRuntimeRenderTests(NATIVE["KindNativeDatabaseRenderTests"]):
         cnpg, = [json.loads(doc["data"]["cnpg.json"]) for (kind, name), doc in rendered.items()
                  if kind == "ConfigMap" and name.startswith("iori-database-workload-material-")]
         self.assertEqual(cnpg["migration"]["bootstrapUid"], "f4ec31b3-aecc-46f9-820c-e6c822c79ff9")
+        self.assert_migration_key_projections(original, rendered)
         proxy = rendered["Deployment", "iori-proxy"]["spec"]["template"]["spec"]
         controller = rendered["Deployment", "iori-controller"]["spec"]["template"]["spec"]
         projected = {v["name"]: v["projected"]["sources"] for v in controller["volumes"] if "projected" in v}
@@ -163,6 +166,33 @@ class NativeJobRuntimeRenderTests(NATIVE["KindNativeDatabaseRenderTests"]):
         self.assertEqual(len(proxy["containers"]), 1)
         self.assertEqual(len(proxy.get("initContainers", [])), len(original["Deployment", "iori-proxy"]["spec"]["template"]["spec"].get("initContainers", [])))
         self.export("IORI_TEST_NATIVE_JOB_V3_PROFILE_DIR", {"delivery-v3": delivery, "cnpg-v3": cnpg})
+
+    def assert_migration_key_projections(self, original, rendered):
+        self.assertNotIn(("Certificate", APPROVAL_SECRET), original)
+        certificate = rendered["Certificate", APPROVAL_SECRET]["spec"]
+        self.assertEqual(certificate["secretName"], APPROVAL_SECRET)
+        self.assertEqual(certificate["privateKey"]["algorithm"], "Ed25519")
+        private_mounts = []
+        for (kind, name), document in rendered.items():
+            if kind not in {"Deployment", "StatefulSet", "DaemonSet", "Job"}:
+                continue
+            pod = document["spec"]["template"]["spec"]
+            for volume in pod.get("volumes", []):
+                for source in volume.get("projected", {}).get("sources", []):
+                    secret = source.get("secret", {})
+                    if secret.get("name") != APPROVAL_SECRET:
+                        continue
+                    self.assertEqual(secret["items"], [{"key": "tls.key", "path": "migration-approval.seed"}])
+                    for container in pod.get("containers", []) + pod.get("initContainers", []):
+                        for mount in container.get("volumeMounts", []):
+                            if mount["name"] == volume["name"]:
+                                private_mounts.append((name, container["name"], mount["mountPath"], mount.get("readOnly")))
+        self.assertEqual(private_mounts, [("iori-api", "iori-api", "/var/run/iori/api", True)])
+        for name in ("iori-controller", "iori-proxy"):
+            pod = rendered["Deployment", name]["spec"]["template"]["spec"]
+            volume, = [v["configMap"] for v in pod["volumes"] if v["name"] == "iori-public-pins"]
+            self.assertEqual(volume["name"], "iori-certificates-public")
+            self.assertIn({"key": APPROVAL_KEY, "path": APPROVAL_KEY}, volume["items"])
 
     @staticmethod
     def delivery_config(documents):
