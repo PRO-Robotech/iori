@@ -468,11 +468,7 @@ func validStatus(id string, requested *int64, status *ioriv1.RevisionStatus) boo
 			last.GetSpecRevision() == revision && last.GetAssignmentGeneration() == generation &&
 			verified.GetSpecRevision() == revision && verified.GetAssignmentGeneration() == generation
 	case "suspended":
-		last := status.GetLastObservation()
-		return status.GetResult() == "suspended" && status.GetPendingRouteRetirements() == 0 &&
-			status.GetCurrentAssignmentGeneration() > 0 && status.GetFreshUntil().CheckValid() == nil &&
-			last.GetSpecRevision() == revision && last.GetAssignmentGeneration() == status.GetCurrentAssignmentGeneration() &&
-			len(last.GetComponents()) == 1 && len(last.GetReadyComponents()) == 0
+		return ValidSuspension(status)
 	case "stale":
 		return status.GetResult() == "wait" || status.GetResult() == "attempt_failed" && status.GetLastObservation() != nil
 	case "needs_intervention":

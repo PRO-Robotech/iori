@@ -447,3 +447,43 @@ func readyWorker() *ioriv1.ComponentStatus {
 	return &ioriv1.ComponentStatus{ComponentId: "worker", Kind: "worker", State: "ready", ExpectedImageDigest: expected,
 		ObservedImages: []*ioriv1.ObservedImage{{ImageDigest: expected, RuntimeImageDigest: "sha256:" + strings.Repeat("b", 64)}}}
 }
+
+func TestConfirmedSuspensionMatchesAbsenceOfServingInstances(t *testing.T) {
+	base := readySnapshot(8, time.Minute)
+	base.State, base.Result, base.LastVerified = "suspended", "suspended", nil
+	base.LastObservation.ReadyComponents = nil
+	component := base.LastObservation.Components[0]
+	component.State, component.ObservedImages = "suspended", nil
+	component.RequestedReplicas, component.MatchingReadyReplicas = proto.Int32(0), proto.Int32(0)
+	if !validProjection(base, environmentID, 8, fixtureAddress()) {
+		t.Fatal("rejected a fresh, stopped worker")
+	}
+	for name, change := range map[string]func(*ioriv1.RevisionStatus, *ioriv1.ComponentStatus){
+		"no request count":    func(_ *ioriv1.RevisionStatus, c *ioriv1.ComponentStatus) { c.RequestedReplicas = nil },
+		"unknown ready count": func(_ *ioriv1.RevisionStatus, c *ioriv1.ComponentStatus) { c.MatchingReadyReplicas = nil },
+		"running replica":     func(_ *ioriv1.RevisionStatus, c *ioriv1.ComponentStatus) { c.MatchingReadyReplicas = proto.Int32(1) },
+		"ready state":         func(_ *ioriv1.RevisionStatus, c *ioriv1.ComponentStatus) { c.State = "ready" },
+		"job":                 func(_ *ioriv1.RevisionStatus, c *ioriv1.ComponentStatus) { c.Kind = "job" },
+		"job field":           func(_ *ioriv1.RevisionStatus, c *ioriv1.ComponentStatus) { c.RunKey = proto.String("run") },
+		"endpoint": func(_ *ioriv1.RevisionStatus, c *ioriv1.ComponentStatus) {
+			c.VerifiedEndpoint = proto.String("https://example.test")
+		},
+		"images": func(_ *ioriv1.RevisionStatus, c *ioriv1.ComponentStatus) {
+			c.ObservedImages = readyWorker().ObservedImages
+		},
+		"expired": func(s *ioriv1.RevisionStatus, _ *ioriv1.ComponentStatus) { s.FreshUntil = s.EvaluatedAt },
+		"future": func(s *ioriv1.RevisionStatus, _ *ioriv1.ComponentStatus) {
+			s.FreshUntil = timestamppb.New(evaluatedAt.Add(121 * time.Second))
+		},
+		"retiring route": func(s *ioriv1.RevisionStatus, _ *ioriv1.ComponentStatus) { s.PendingRouteRetirements = proto.Int32(1) },
+		"old generation": func(s *ioriv1.RevisionStatus, _ *ioriv1.ComponentStatus) { s.LastObservation.AssignmentGeneration++ },
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := proto.CloneOf(base)
+			change(s, s.LastObservation.Components[0])
+			if validProjection(s, environmentID, 8, fixtureAddress()) || ioriclient.ValidSuspension(s) {
+				t.Fatal("accepted contradictory suspension evidence")
+			}
+		})
+	}
+}

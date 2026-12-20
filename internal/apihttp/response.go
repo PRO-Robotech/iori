@@ -107,18 +107,24 @@ func hasEmptyArgs(spec *ioriv1.ApplicationSpec) bool {
 }
 
 func restoreEmptyArgs(parent map[string]json.RawMessage) error {
-	var shape struct {
-		SchemaVersion string                       `json:"schemaVersion"`
-		Components    []map[string]json.RawMessage `json:"components"`
-	}
+	var shape map[string]json.RawMessage
 	if err := json.Unmarshal(parent["spec"], &shape); err != nil {
 		return err
 	}
-	for _, component := range shape.Components {
+	var components []map[string]json.RawMessage
+	if err := json.Unmarshal(shape["components"], &components); err != nil {
+		return err
+	}
+	for _, component := range components {
 		if string(component["args"]) == "{}" {
 			component["args"] = json.RawMessage(`{"values":[]}`)
 		}
 	}
+	encoded, err := json.Marshal(components)
+	if err != nil {
+		return err
+	}
+	shape["components"] = encoded
 	raw, err := json.Marshal(shape)
 	if err != nil {
 		return err

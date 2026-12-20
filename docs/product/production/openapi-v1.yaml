@@ -2,7 +2,7 @@ openapi: 3.1.1
 info:
   title: Iori Public API
   version: 1.0.0
-  description: 30 публичных HTTP/JSON операций Iori по protobuf-привязкам и пять отдельных HTTP-запросов метрик и журналов. Пять внутренних RPC и общий OperationService
+  description: 31 публичная HTTP/JSON операция Iori по protobuf-привязкам и шесть отдельных запросов статуса базы, метрик и журналов. Пять внутренних RPC и общий OperationService
     перечислены отдельно. Приложения принадлежат нативным Project Kaname. Каждый вызов Vault для секрета или конфигурации
     использует краткоживущее полномочие проверенного инициатора на точное действие, объект и версию.
 servers:
@@ -3031,6 +3031,10 @@ components:
         kind:
           type: string
           const: web
+        suspended:
+          type: boolean
+          default: false
+          description: При true останавливает единственный компонент. replicas сохраняет число реплик для запуска.
         replicas:
           type: integer
           minimum: 1
@@ -3044,6 +3048,15 @@ components:
           $ref: '#/components/schemas/Probe'
         route:
           $ref: '#/components/schemas/ExternalRef'
+      allOf:
+      - if:
+          required: [suspended]
+          properties:
+            suspended:
+              const: true
+        then:
+          not:
+            required: [route]
     WorkerComponent:
       type: object
       additionalProperties: false
@@ -3069,6 +3082,10 @@ components:
         kind:
           type: string
           const: worker
+        suspended:
+          type: boolean
+          default: false
+          description: При true останавливает единственный компонент. replicas сохраняет число реплик для запуска.
         replicas:
           type: integer
           minimum: 1
@@ -3157,6 +3174,19 @@ components:
           uniqueItems: true
           items:
             $ref: '#/components/schemas/DatabaseRequest'
+      allOf:
+      - if:
+          properties:
+            components:
+              contains:
+                required: [suspended]
+                properties:
+                  suspended:
+                    const: true
+        then:
+          properties:
+            components:
+              maxItems: 1
     ReplaceSpecInput:
       type: object
       additionalProperties: false
@@ -3781,6 +3811,7 @@ components:
           enum:
           - pending
           - ready
+          - suspended
           - retrying
           - failed
         readyInstances:
@@ -3791,6 +3822,17 @@ components:
           maxItems: 50
         route:
           $ref: '#/components/schemas/RouteEvidence'
+      allOf:
+      - if:
+          properties:
+            state:
+              const: suspended
+        then:
+          properties:
+            readyInstances:
+              maxItems: 0
+          not:
+            required: [route]
     WorkerObservation:
       type: object
       additionalProperties: false
@@ -3810,6 +3852,7 @@ components:
           enum:
           - pending
           - ready
+          - suspended
           - retrying
           - failed
         readyInstances:
@@ -3818,6 +3861,15 @@ components:
             $ref: '#/components/schemas/InstanceEvidence'
           minItems: 0
           maxItems: 50
+      allOf:
+      - if:
+          properties:
+            state:
+              const: suspended
+        then:
+          properties:
+            readyInstances:
+              maxItems: 0
     PreviousJobResult:
       type: object
       additionalProperties: false
@@ -4159,6 +4211,7 @@ components:
           enum:
           - pending
           - ready
+          - suspended
           - retrying
           - failed
           - running
@@ -4166,7 +4219,7 @@ components:
           - unknown
         requestedReplicas:
           type: integer
-          minimum: 1
+          minimum: 0
           maximum: 50
         matchingReadyReplicas:
           type: integer
@@ -4196,6 +4249,39 @@ components:
           pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:[.]\d{1,3})?Z$
         previousJobRunKey:
           $ref: '#/components/schemas/RunKey'
+      allOf:
+      - if:
+          properties:
+            state:
+              const: suspended
+        then:
+          required: [requestedReplicas, matchingReadyReplicas]
+          properties:
+            requestedReplicas:
+              const: 0
+      - if:
+          required: [requestedReplicas]
+          properties:
+            requestedReplicas:
+              const: 0
+        then:
+          required: [matchingReadyReplicas]
+          properties:
+            kind:
+              enum: [web, worker]
+            state:
+              enum: [pending, retrying, failed, suspended]
+            matchingReadyReplicas:
+              const: 0
+            observedImages:
+              maxItems: 0
+          not:
+            anyOf:
+            - required: [route]
+            - required: [verifiedEndpoint]
+            - required: [runKey]
+            - required: [jobCompletedAt]
+            - required: [previousJobRunKey]
     RouteServingObservation:
       type: object
       additionalProperties: false
@@ -4308,6 +4394,7 @@ components:
           - reconciling
           - partial
           - ready
+          - suspended
           - stale
           - needs_intervention
           - superseded
@@ -4316,6 +4403,7 @@ components:
           enum:
           - wait
           - ready
+          - suspended
           - attempt_failed
           - superseded
         nextAction:
@@ -4368,6 +4456,33 @@ components:
         lastVerified:
           $ref: '#/components/schemas/UserObservation'
       allOf:
+      - if:
+          properties:
+            state:
+              const: suspended
+        then:
+          required: [currentAssignmentGeneration, freshUntil, lastObservation]
+          properties:
+            result:
+              const: suspended
+            nextAction:
+              const: none
+            pendingRouteRetirements:
+              const: 0
+            latestServingObservations:
+              maxItems: 0
+            lastObservation:
+              properties:
+                readyComponents:
+                  maxItems: 0
+                components:
+                  maxItems: 1
+                  items:
+                    properties:
+                      state:
+                        const: suspended
+          not:
+            required: [contradictingObservation]
       - if:
           properties:
             state:

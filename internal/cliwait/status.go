@@ -13,15 +13,10 @@ import (
 
 	"github.com/PRO-Robotech/corelib/ids"
 	"github.com/PRO-Robotech/corelib/validate"
-	"github.com/google/uuid"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/PRO-Robotech/iori/internal/ioriclient"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
-)
-
-const (
-	allowedObservationSkew = 5 * time.Second
-	observationFreshness   = 120 * time.Second
 )
 
 var (
@@ -64,28 +59,10 @@ func validProjection(status *ioriv1.RevisionStatus, environmentID string, pinned
 	case "ready":
 		return result == "ready" && validReady(status)
 	case "suspended":
-		return result == "suspended" && validSuspended(status)
+		return result == "suspended" && ioriclient.ValidSuspension(status)
 	default:
 		return false
 	}
-}
-
-func validSuspended(status *ioriv1.RevisionStatus) bool {
-	generation, last := status.GetCurrentAssignmentGeneration(), status.GetLastObservation()
-	if generation <= 0 || !observationMatches(status, last, generation) || status.GetNextAction() != "none" ||
-		status.GetFreshUntil().CheckValid() != nil || status.GetPendingRouteRetirements() != 0 ||
-		status.GetContradictingObservation() != nil || len(status.GetLatestServingObservations()) != 0 ||
-		len(last.GetComponents()) != 1 || len(last.GetReadyComponents()) != 0 {
-		return false
-	}
-	deadline := status.GetFreshUntil().AsTime()
-	component := last.GetComponents()[0]
-	return status.GetEvaluatedAt().AsTime().Before(deadline) && !deadline.After(last.GetObservedAt().AsTime().Add(observationFreshness)) &&
-		(component.GetKind() == "worker" || component.GetKind() == "web") && component.GetState() == "suspended" &&
-		validate.Name("componentId", component.GetComponentId()) == nil && imageDigest.MatchString(component.GetExpectedImageDigest()) &&
-		component.RequestedReplicas != nil && component.GetRequestedReplicas() == 0 &&
-		component.MatchingReadyReplicas != nil && component.GetMatchingReadyReplicas() == 0 &&
-		len(component.GetObservedImages()) == 0 && component.GetRoute() == nil && component.VerifiedEndpoint == nil
 }
 
 func terminalStatus(status *ioriv1.RevisionStatus) error {
@@ -106,10 +83,10 @@ func validReady(status *ioriv1.RevisionStatus) bool {
 	generation := status.GetCurrentAssignmentGeneration()
 	last, verified := status.GetLastObservation(), status.GetLastVerified()
 	if generation <= 0 || status.GetFreshUntil().CheckValid() != nil || status.GetPendingRouteRetirements() != 0 ||
-		!observationMatches(status, last, generation) || !observationMatches(status, verified, generation) {
+		!ioriclient.ObservationMatches(status, last, generation) || !ioriclient.ObservationMatches(status, verified, generation) {
 		return false
 	}
-	proofDeadline := verified.GetObservedAt().AsTime().Add(observationFreshness)
+	proofDeadline := verified.GetObservedAt().AsTime().Add(ioriclient.ObservationFreshness)
 	if !status.GetEvaluatedAt().AsTime().Before(proofDeadline) || status.GetFreshUntil().AsTime().After(proofDeadline) {
 		return false
 	}
@@ -231,21 +208,9 @@ func validFailure(status *ioriv1.RevisionStatus) bool {
 	generation := outcome.GetAssignmentGeneration()
 	return outcome.GetResult() == "attempt_failed" && generation > 0 &&
 		(status.CurrentAssignmentGeneration == nil || status.GetCurrentAssignmentGeneration() == generation) &&
-		observationMatches(status, last, generation) &&
+		ioriclient.ObservationMatches(status, last, generation) &&
 		outcome.GetReportOperationId() == last.GetReportOperationId() &&
 		proto.Equal(outcome.GetObservedAt(), last.GetObservedAt())
-}
-
-func observationMatches(status *ioriv1.RevisionStatus, observation *ioriv1.UserObservation, generation int64) bool {
-	requestID := observation.GetReportRequestId()
-	request, err := uuid.Parse(requestID)
-	components := len(observation.GetComponents())
-	return observation.GetSpecRevision() == status.GetRevision() && observation.GetAssignmentGeneration() == generation &&
-		ids.IsValid(observation.GetReportOperationId(), "ior") && err == nil &&
-		request.String() == requestID && request.Version() == 4 && request.Variant() == uuid.RFC4122 &&
-		components > 0 && components <= 32 &&
-		observation.GetObservedAt().CheckValid() == nil && observation.GetReceivedAt().CheckValid() == nil &&
-		!observation.GetObservedAt().AsTime().After(status.GetEvaluatedAt().AsTime().Add(allowedObservationSkew))
 }
 
 func knownNextAction(action string) bool {

@@ -18,6 +18,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/PRO-Robotech/iori/internal/access"
 	"github.com/PRO-Robotech/iori/internal/apierror"
@@ -143,5 +144,38 @@ func TestHTTPEdgeKeepsStepUpChallenge(t *testing.T) {
 		!strings.Contains(response.Body.String(), `"details":[]`) ||
 		response.Header().Get("WWW-Authenticate") != `Bearer error="insufficient_user_authentication", acr_values="1"` {
 		t.Fatalf("HTTP %d with headers %v and body %s", response.Code, response.Header(), response.Body)
+	}
+}
+
+func TestGatewayEmptyArgsPreserveDatabaseOrderAndSuspension(t *testing.T) {
+	spec := &ioriv1.ApplicationSpec{SchemaVersion: "2",
+		Components:       []*ioriv1.ComponentSpec{{ComponentId: "worker", Kind: "worker", Suspended: true, Args: &ioriv1.StringValues{}}},
+		DatabaseRequests: []*ioriv1.DatabaseRequest{{Id: "primary", Class: "postgres-small"}},
+	}
+	snapshot := &ioriv1.SpecSnapshot{Revision: 2, NormalizationVersion: 4, Spec: spec}
+	for _, reply := range []proto.Message{&ioriv1.ValidateSpecReply{Valid: proto.Bool(true), Spec: spec, NormalizationVersion: 4}, snapshot, &ioriv1.EnvironmentView{Current: snapshot}} {
+		raw, err := (&gatewayJSON{}).Marshal(reply)
+		if err != nil {
+			t.Fatal(err)
+		}
+		roundTrip := reply.ProtoReflect().New().Interface()
+		if err := protojson.Unmarshal(raw, roundTrip); err != nil || !proto.Equal(reply, roundTrip) ||
+			!strings.Contains(string(raw), `"values":[]`) {
+			t.Fatalf("%T lost the order, stop flag or explicit empty arguments: %s (%v)", reply, raw, err)
+		}
+	}
+}
+
+func TestGatewaySuspensionEmitsZeroCountsAndEmptyLists(t *testing.T) {
+	status := &ioriv1.RevisionStatus{State: "suspended", Result: "suspended", LastObservation: &ioriv1.UserObservation{
+		Components: []*ioriv1.ComponentStatus{{Kind: "worker", State: "suspended", RequestedReplicas: proto.Int32(0), MatchingReadyReplicas: proto.Int32(0)}}}}
+	raw, err := (&gatewayJSON{}).Marshal(status)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range []string{`"readyComponents":[]`, `"observedImages":[]`, `"matchingReadyReplicas":0`, `"requestedReplicas":0`} {
+		if !strings.Contains(string(raw), field) {
+			t.Fatalf("missing %s in %s", field, raw)
+		}
 	}
 }

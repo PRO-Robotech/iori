@@ -6,6 +6,7 @@ package main
 import (
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 
@@ -103,5 +104,49 @@ func TestIoriOpenAPITracksProtoAndAcceptance(t *testing.T) {
 	}
 	if public != 31 || len(doc.Private) != 5 || mutations != 17 || len(httpOnly) > 0 {
 		t.Errorf("public=%d private=%d mutations=%d missing observability routes=%v", public, len(doc.Private), mutations, httpOnly)
+	}
+}
+
+func TestOpenAPIWorkloadSuspension(t *testing.T) {
+	type property struct {
+		Type    string
+		Enum    []string
+		Minimum *int
+		Default any
+	}
+	type schema struct {
+		Properties  map[string]property
+		Constraints []yaml.Node `yaml:"allOf"`
+	}
+	var api struct {
+		Components struct{ Schemas map[string]schema }
+	}
+	data, err := os.ReadFile("../../../docs/product/production/openapi-v1.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := yaml.Unmarshal(data, &api); err != nil {
+		t.Fatal(err)
+	}
+	models := api.Components.Schemas
+	for _, name := range []string{"WorkerComponent", "WebComponent"} {
+		p := models[name].Properties
+		flag := p["suspended"]
+		if flag.Type != "boolean" || flag.Default != false || p["replicas"].Minimum == nil || *p["replicas"].Minimum != 1 {
+			t.Errorf("%s must preserve the requested positive scale while stopped", name)
+		}
+	}
+	if _, exists := models["JobComponent"].Properties["suspended"]; exists || slices.Contains(models["JobObservation"].Properties["state"].Enum, "suspended") {
+		t.Fatal("Job execution cannot be stopped and resumed as a workload")
+	}
+	for _, name := range []string{"WorkerObservation", "WebObservation", "ComponentStatus", "RevisionStatus"} {
+		s := models[name]
+		if !slices.Contains(s.Properties["state"].Enum, "suspended") || len(s.Constraints) == 0 {
+			t.Errorf("missing %s suspension constraints", name)
+		}
+	}
+	if min := models["ComponentStatus"].Properties["requestedReplicas"].Minimum; min == nil || *min != 0 ||
+		!slices.Contains(models["RevisionStatus"].Properties["result"].Enum, "suspended") {
+		t.Fatal("a confirmed stop must be representable as a zero-scale terminal result")
 	}
 }
