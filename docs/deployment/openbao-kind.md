@@ -133,7 +133,7 @@ IORI_WAL_IMAGE=docker.io/prorobotech/iori-wal-owner@sha256:c6a84da64e02de53f7874
 ```sh
 helm install --create-namespace --wait --timeout 5m cert-manager ../../platform/helm/iori-cert-manager-0.2.0.tgz -n prt-cert-manager
 helm install --create-namespace --wait --timeout 5m trust-manager ../../platform/helm/iori-trust-manager-0.2.0.tgz -n prt-trust-manager --set-string adapterImage="$IORI_ADAPTER_IMAGE" --set-string certificateProfile=iori-database
-helm install --create-namespace --wait --timeout 10m openbao ../../platform/helm/iori-openbao-0.2.0.tgz -n prt-openbao --set-string adapterImage="$IORI_ADAPTER_IMAGE" --set-string openbao.ioriAdapterImage="$IORI_ADAPTER_IMAGE" --set-string runtime.image="$IORI_ADAPTER_IMAGE" --set-string runtime.controllerImage="$IORI_CONTROLLER_IMAGE" --set-string certificateProfile=iori-database --set-string openbao.server.extraEnvironmentVars.IORI_CERTIFICATE_PROFILE=iori-database --set cnpgWriterFence.enabled=true --set-string cnpgWriterFence.installationId=iori-mvp --set-string cnpgWriterFence.controlPlaneNode=iori-rollout-control-plane
+helm install --create-namespace --wait --timeout 10m openbao ../../platform/helm/iori-openbao-0.2.0.tgz -n prt-openbao --set-string adapterImage="$IORI_ADAPTER_IMAGE" --set-string openbao.ioriAdapterImage="$IORI_ADAPTER_IMAGE" --set-string runtime.image="$IORI_ADAPTER_IMAGE" --set-string runtime.controllerImage="$IORI_CONTROLLER_IMAGE" --set-string certificateProfile=iori-database --set-string openbao.server.extraEnvironmentVars.IORI_CERTIFICATE_PROFILE=iori-database
 helm install --create-namespace --wait --timeout 5m cnpg ../../platform/helm/iori-cnpg-0.2.0.tgz -n prt-cnpg --set-string adapterImage="$IORI_ADAPTER_IMAGE" --set managedQualification.enabled=true --set managedQualification.kindAudit=true
 helm install --create-namespace --wait --timeout 10m zot ../../platform/helm/iori-zot-0.2.0.tgz -n prt-zot --set-string adapterImage="$IORI_ADAPTER_IMAGE" --set-string carrierDigest="$IORI_CARRIER_DIGEST"
 helm install --create-namespace --wait --timeout 10m envoy ../../platform/helm/iori-envoy-0.2.0.tgz -n prt-envoy --no-hooks --set-string adapterImage="$IORI_ADAPTER_IMAGE" --set-string gateway-helm.global.images.envoyGateway.image="$IORI_ENVOY_GATEWAY_IMAGE"
@@ -182,7 +182,7 @@ Vector на каждом узле читает журналы контейнер
 
 ### Имена и границы доступа
 
-В `prt-iori` базовый профиль объявляет 34 сертификата, а `iori-database` — 48. Две клиентские пары регистрации OAuth выпускаются для контроллера в `prt-openbao`. Реплики одного компонента используют одну идентичность. В `prt-iori` имя Secret совпадает с именем Certificate. [Инвентарь и назначения](kind-certificates.md)
+В `prt-iori` базовый профиль объявляет 34 сертификата, а `iori-database` — 49. В профиле базы сертификат подписи подтверждений CNPG принадлежит центральному Iori API. Две клиентские пары регистрации OAuth выпускаются для контроллера в `prt-openbao`. Реплики одного компонента используют одну идентичность. В `prt-iori` имя Secret совпадает с именем Certificate. [Инвентарь и назначения](kind-certificates.md)
 
 | Пример | Кто предъявляет сертификат |
 |---|---|

@@ -248,7 +248,7 @@ V77_BUILD_REGISTRY_SHA256 = {
 V78_BUILD_REGISTRY_SHA256 = {
     **V77_BUILD_REGISTRY_SHA256,
     "deploy/iori/templates/_database-workload.tpl": "9639d59bb5b3e87c110e3f3ce69c06fd93706b06d6c470d2f4cf0065fd7a33be",
-    "deploy/kind-mvp/prerequisites/helm/bao-certificates/files/inventory.yaml": "46e249a4919ba1a47d340cef854a0860f6e95907657a5484b1da63493f0598b4",
+    "deploy/kind-mvp/prerequisites/helm/bao-certificates/files/inventory.yaml": "d09784f78f3beea3a61f778737967e499c9d3b5c1ae2e8fd8b475c1f54dfd7a0",
     "deploy/postgresql/20261205130000_job_ledger.sql": "90109e60277fd35faf1266894c9547a7dcdf3a81c6a08e6505cebc31945f497f",
     "deploy/postgresql/20261205140000_job_outcomes.sql": "bfec444e0164f17010332a375ad188e356c4f60c68dad61d16e80cc969debe15",
     "deploy/postgresql/20261213020000_job_fence_dispatch.sql": "d4bf736f7f2769d33319e12bfb642deb51e120f038dc8b5ddc2953dbe4623d66",
@@ -379,7 +379,7 @@ KIND_INSTALL_PLAN_SHA256 = {
     75: "6153417cb1082686707757ca29e78070ece274ce66e51f449a280badc9d5fa86",
     76: "6153417cb1082686707757ca29e78070ece274ce66e51f449a280badc9d5fa86",
     77: "8bb16779ff496598ee6ad8140c63f2338a505d8dc5d57a5ca2c0000824b60470",
-    78: "76935566122065c85c8f737e35ebe2c4b6d3aaa4710a9e613bb4f6305e9f4b53",
+    78: "bb9dd61f369cb073ff5557ba93f1fffe3c7a783334f4edd70eddc0e1f3ed7c00",
 }
 V60_PLATFORM = "deploy/platform"
 PLATFORM_INSTALLATIONS = f"{V60_PLATFORM}/installations.json"
@@ -520,15 +520,15 @@ V77_PLATFORM_CHARTS = {
 V78_PLATFORM_CHARTS = {
     **V77_PLATFORM_CHARTS,
     "deploy/platform/helm/iori-trust-manager-0.2.0.tgz": "70ccb228fda53d9295d1290a7d061770115f3b5df291b314e60d055e5ed53d68",
-    "deploy/platform/helm/iori-openbao-0.2.0.tgz": "57f1d43a9ffbb2b494d27074f91daf9c6134bac7325f8b06af7720014f6ea007",
-    "deploy/platform/helm/iori-cnpg-0.2.0.tgz": "f69e7a24eb4a94b365ecebb2bde3b7b5e8d3e62ae3ba396611421444a4aaa2b7",
-    "deploy/platform/helm/iori-zot-0.2.0.tgz": "a58aae259362ba0da8a34a3ef542f7158b59a35363f3379051b14f15c378b4a8",
-    "deploy/platform/helm/iori-envoy-0.2.0.tgz": "3a93053dc48a1a0c0660f1e0cc8bc1839cff53f130a2569d2f74459d919d10e7",
-    "deploy/platform/helm/iori-observability-0.2.0.tgz": "9d2bd084f9fc6c1272f7d91ff971e8c0c319065940f124bd0b95619ac264d993",
-    "deploy/platform/helm/iori-kyverno-0.2.0.tgz": "e412d558d241518c6f97c88b63f1615c59dcfcc0f57cf02e2557e13b146e32b9",
-    "deploy/platform/helm/iori-kaname-0.2.0.tgz": "647caf75b23025fe48dce7b241fffdf38a166b0e95c900bd7dd7c9a3320283e6",
-    "deploy/platform/helm/iori-oci-publish-0.2.0.tgz": "46b02ff78532840911f2a88da278e0547c293f107ccf44187cbede7d92ec130e",
-    "deploy/platform/helm/iori-0.2.0.tgz": "31825d6ff21f57a779865ac094d369efe08f7d9e824f617ecc8081ac744bfaad",
+    "deploy/platform/helm/iori-openbao-0.2.0.tgz": "2976eb69afd51dbbffa493efca6fecc881d41ddb6d3c067314d09f974e00abd8",
+    "deploy/platform/helm/iori-cnpg-0.2.0.tgz": "9c71aa23a5f4f583695f78929ecd312cf51d73f4714929865b6805c2260939d9",
+    "deploy/platform/helm/iori-zot-0.2.0.tgz": "e82f066c33974e71e6e73721f6901c50a52ac42d2a8edabc9e654f0d0854b33b",
+    "deploy/platform/helm/iori-envoy-0.2.0.tgz": "3d97785a42d05cb3701eceb4079ee8da0577254bc0ba077b3e0a241c5bd25c1f",
+    "deploy/platform/helm/iori-observability-0.2.0.tgz": "c59944e4527f47283145bfa1f735f1441312b6d19b623c48a8b7aa9a52e93caa",
+    "deploy/platform/helm/iori-kyverno-0.2.0.tgz": "911b4ec2fd0f3cc0b01e2326adfc19d5ce4723b3325d24442cb76fa34c15f916",
+    "deploy/platform/helm/iori-kaname-0.2.0.tgz": "1b4849f8997297077ea64426173543ae4b6b9ba31bacac137a6cb16ac8b75e79",
+    "deploy/platform/helm/iori-oci-publish-0.2.0.tgz": "804cb48057d7f538dd582d8c565bb47ed9a26cdbfc994f36fc5c7e19e4c5fc96",
+    "deploy/platform/helm/iori-0.2.0.tgz": "e923c399c0a6ffd762e0825ea590ebd95caca521e402d29faf08bbd81ffe5285",
 }
 PLATFORM_CHARTS_SHA256 = {
     60: V60_PLATFORM_CHARTS,
@@ -570,6 +570,10 @@ V77_DATABASE_ORDER_SCOPE_SQL_SHA256 = {
     "scope_provider.sql": "15a331c8fd1ee3af7ed5a286efbba2633a5cc7222ec65b990b43ffed2a4a65a8",
     "scope_directory.sql": "eed756aacc7084ee56b82754df4eb075538d00f478c71c5d6e8d887d73074cd9",
 }
+V78_DATABASE_ORDER_SCOPE_SQL_SHA256 = {
+    **V77_DATABASE_ORDER_SCOPE_SQL_SHA256,
+    "scope_directory_enrollment.sql": "7ee819c3ea66c93168a8cbd45abfcb313824e64ad9ed3d9ee84b55142fd5a1db",
+}
 DATABASE_ORDER_SCOPE_SQL_SHA256 = {
     62: V62_DATABASE_ORDER_SCOPE_SQL_SHA256,
     63: V62_DATABASE_ORDER_SCOPE_SQL_SHA256,
@@ -587,7 +591,7 @@ DATABASE_ORDER_SCOPE_SQL_SHA256 = {
     75: V74_DATABASE_ORDER_SCOPE_SQL_SHA256,
     76: V74_DATABASE_ORDER_SCOPE_SQL_SHA256,
     77: V77_DATABASE_ORDER_SCOPE_SQL_SHA256,
-    78: V77_DATABASE_ORDER_SCOPE_SQL_SHA256,
+    78: V78_DATABASE_ORDER_SCOPE_SQL_SHA256,
 }
 V63_DATABASE_ORDER_WAL_SQL_SHA256 = {
     "schema.sql": "245719cf7592ff50264b9bf341173d15d06be501625e74f1499ea14133355e7d",
@@ -639,6 +643,8 @@ APPLICATION_IMAGE_IMPORT_CLEANUP_MIGRATION = "20261220193000_application_image_i
 APPLICATION_IMAGE_IMPORT_CLEANUP_MIGRATION_SHA256 = "33e4c6d003deedead3a6ee2530ad2cb68ada8d473083ae325db86c6f2c5cf83b"
 MANAGED_HTTPS_ISSUERS_MIGRATION = "20261220213000_managed_https_issuers.sql"
 MANAGED_HTTPS_ISSUERS_MIGRATION_SHA256 = "c3506819b53fb52399f1973b09160e3847d9c9190a60e4122d0773ca18fb1a03"
+CNPG_KIND_WRITER_FENCE_MIGRATION = "20261220214500_cnpg_kind_writer_fence.sql"
+CNPG_KIND_WRITER_FENCE_MIGRATION_SHA256 = "394ccf0397ea440f116064268a02a0f75a1bc1afda13e1299d81886fc1f63fa4"
 V60_TRUST_MANAGER = ("quay.io/jetstack/trust-manager", "783afe31d39f122a811b96ac3aedab9f358488088df21622ae5b057b4a38b5c2")
 V60_HELM_ADDITIONS = (
     "deploy/iori/tests/trust_manager_fixture.py",
@@ -749,9 +755,11 @@ def verify_release_migration_tail(names, digest, version):
                  (APPLICATION_IMAGE_IMPORT_CLEANUP_MIGRATION, APPLICATION_IMAGE_IMPORT_CLEANUP_MIGRATION_SHA256,
                   "application image import cleanup"),
                  (MANAGED_HTTPS_ISSUERS_MIGRATION, MANAGED_HTTPS_ISSUERS_MIGRATION_SHA256,
-                  "managed HTTPS issuer assignments"))
+                  "managed HTTPS issuer assignments"),
+                 (CNPG_KIND_WRITER_FENCE_MIGRATION, CNPG_KIND_WRITER_FENCE_MIGRATION_SHA256,
+                  "Kind CNPG writer fence"))
         missing = ("release requires the previous migration sequence followed by environment withdrawal, "
-                   "installation Job assignments, application image imports, publisher cleanup and managed HTTPS issuer assignments")
+                   "installation Job assignments, application image imports, publisher cleanup, managed HTTPS issuer assignments and Kind CNPG writer fence")
     if tuple(names[-len(pins):]) != tuple(name for name, _, _ in pins):
         raise ValueError(missing)
     for name, expected, description in pins:
@@ -1565,8 +1573,8 @@ V78_HELM_REMOVALS = tuple(
 
 V78_HELM_ADDITIONS = (
     *KANAME_NATIVE_ASSETS,
-    "docs/deployment/kind-certificates.md",
     "deploy/iori/files/kind/cnpg-migration-ingress.cel",
+    "deploy/iori/templates/_api-cnpg-writer-fence.tpl",
     "deploy/iori/templates/_api-database-migration.tpl",
     "deploy/iori/templates/_job-storage.tpl",
     "deploy/iori/templates/_kind-cnpg-migration-proof.tpl",
@@ -1593,6 +1601,7 @@ V78_HELM_ADDITIONS = (
     "deploy/postgresql/20261220180000_job_migration_approvals.sql",
     "deploy/postgresql/20261220190000_kind_job_activation_expiry.sql",
     "deploy/postgresql/20261220191000_job_migration_network.sql",
+    "docs/deployment/kind-certificates.md",
     "examples/config-secret-postgres/README.md",
     "examples/config-secret-postgres/config.go",
     "examples/config-secret-postgres/go.mod",
@@ -1603,6 +1612,7 @@ V78_HELM_ADDITIONS = (
     "examples/config-secret-postgres/migrate_test.go",
     "examples/config-secret-postgres/migrations/001_notes.sql",
     "examples/config-secret-postgres/notes.go",
+    "internal/dborderowner/scope_directory_enrollment.sql",
 )
 
 

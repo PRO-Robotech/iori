@@ -291,6 +291,7 @@ def archived_inputs(version, restored):
                 *HELM_INVENTORY["V78_HELM_REMOVALS"],
                 "deploy/platform/kaname/templates/bao-agent.yaml",
                 "deploy/platform/openbao/templates/authorization-controller.yaml",
+                "deploy/platform/openbao/templates/cnpg-writer-fence.yaml",
             }:
                 # These files were removed in v78. The reverse patch recreates
                 # their exact contents, checked against the v77 manifest below.
@@ -329,7 +330,7 @@ V78_PLATFORM_ADDITIONS = (
 def v77_inputs():
     # Recover the sources of the last v77 candidate, including its OpenBao verifier policy.
     previous = archived_inputs(77, {})
-    return checked_inputs(previous, "a9c216845857d878ee67471a734b0539d52252a502756cdfed68276fdf103d7b")
+    return checked_inputs(previous, "657d2938b1f550d5dd3bb9c82d839c97378dfdae0aed1140a19fa9a16e365fe0")
 
 
 @cache
@@ -338,7 +339,7 @@ def v77_chart_source():
     unittest.addModuleCleanup(temporary.cleanup)
     root = Path(temporary.name)
     shutil.copytree(SCRIPTS.parent / "deploy", root / "deploy")
-    for path in NAMESPACE_CHARTS["IORI_DATABASE_ORDER_SQL"]:
+    for path in NAMESPACE_CHARTS["V77_IORI_DATABASE_ORDER_SQL"]:
         if path.parts[0] == "internal":
             (root / path).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(SCRIPTS.parent / path, root / path)
@@ -358,7 +359,8 @@ def v77_charts():
     root = v77_chart_source()
     for item in NAMESPACE_CHARTS["installations"](root):
         path = "deploy/platform/helm/" + item.archive
-        raw = NAMESPACE_CHARTS["package"](root, item)
+        members = NAMESPACE_CHARTS["members"](root, item, database_order_sql=NAMESPACE_CHARTS["V77_IORI_DATABASE_ORDER_SQL"])
+        raw = NAMESPACE_CHARTS["package_members"](item.chart, members)
         if hashlib.sha256(raw).hexdigest() != HELM_INVENTORY["PLATFORM_CHARTS_SHA256"][77][path]:
             raise ValueError(f"historical namespace chart does not match v77: {path}")
         result[path] = raw
@@ -402,7 +404,8 @@ def v76_chart_source():
 
 
 def v76_chart_members(item):
-    files = NAMESPACE_CHARTS["members"](v76_chart_source(), item)
+    files = NAMESPACE_CHARTS["members"](v76_chart_source(), item,
+                                        database_order_sql=NAMESPACE_CHARTS["V77_IORI_DATABASE_ORDER_SQL"])
     if item.domain == "cnpg":
         del files["templates/platform/consumer-ca.yaml"]
     return files
@@ -1197,6 +1200,7 @@ class ReleaseComponentsFixture(unittest.TestCase):
     def downgrade_to_v77(self):
         self.assertEqual(self.metadata["version"], 78)
         self.remove_component("iori-notes")
+        self.remove_last_migration(HELM_INVENTORY["CNPG_KIND_WRITER_FENCE_MIGRATION"], "cnpgKindWriterFenceSQL")
         self.remove_last_migration(HELM_INVENTORY["MANAGED_HTTPS_ISSUERS_MIGRATION"], "managedHTTPSIssuersSQL")
         self.remove_last_migration(HELM_INVENTORY["APPLICATION_IMAGE_IMPORT_CLEANUP_MIGRATION"], "applicationImageImportCleanupSQL")
         self.remove_last_migration(HELM_INVENTORY["APPLICATION_IMAGE_IMPORTS_MIGRATION"], "applicationImageImportsSQL")
@@ -6623,7 +6627,7 @@ class ReleaseComponentsV78Test(ReleaseComponentsFixture):
 
     def test_pins_withdrawal_and_native_job_storage(self):
         self.assertEqual(self.metadata["version"], 78)
-        self.assertEqual(self.metadata["migrations"]["latestVersion"], "20261220213000")
+        self.assertEqual(self.metadata["migrations"]["latestVersion"], "20261220214500")
         self.assert_kaname_migration(V78_KANAME_INSTALLATION, b"20261220130000", [
             b"20261220050000_iori_environment_withdrawal.sql", HELM_INVENTORY["KANAME_NATIVE_MODEL_MIGRATION"],
         ])
@@ -6673,7 +6677,8 @@ class ReleaseComponentsV78Test(ReleaseComponentsFixture):
                            (helper, v77_inputs()[helper]),
                            ("deploy/postgresql/20261220100000_kind_job_outcome_readback.sql", b"SELECT 1;\n"),
                            ("deploy/postgresql/20261220190000_kind_job_activation_expiry.sql", b"SELECT 1;\n"),
-                           ("deploy/postgresql/20261220191000_job_migration_network.sql", b"SELECT 1;\n")):
+                           ("deploy/postgresql/20261220191000_job_migration_network.sql", b"SELECT 1;\n"),
+                           ("internal/dborderowner/scope_directory_enrollment.sql", b"SELECT 1;\n")):
             with self.subTest(path=path):
                 previous = (self.bundle / path).read_bytes()
                 self.replace_site_asset(path, data)
@@ -6684,8 +6689,9 @@ class ReleaseComponentsV78Test(ReleaseComponentsFixture):
                 self.replace_site_asset(path, previous)
                 self.update_bundle()
 
-    def test_requires_the_withdrawal_job_assignment_and_image_import_migrations(self):
-        for key, variable in (("MANAGED_HTTPS_ISSUERS_MIGRATION", "managedHTTPSIssuersSQL"),
+    def test_requires_the_v78_migrations_in_order(self):
+        for key, variable in (("CNPG_KIND_WRITER_FENCE_MIGRATION", "cnpgKindWriterFenceSQL"),
+                              ("MANAGED_HTTPS_ISSUERS_MIGRATION", "managedHTTPSIssuersSQL"),
                               ("APPLICATION_IMAGE_IMPORT_CLEANUP_MIGRATION", "applicationImageImportCleanupSQL"),
                               ("APPLICATION_IMAGE_IMPORTS_MIGRATION", "applicationImageImportsSQL"),
                               ("INSTALLATION_JOB_ASSIGNMENTS_MIGRATION", "installationJobAssignmentsSQL"),
@@ -6695,7 +6701,7 @@ class ReleaseComponentsV78Test(ReleaseComponentsFixture):
                 self.update_bundle()
                 result = self.verify()
                 self.assertEqual(result.returncode, 1)
-                self.assertIn("environment withdrawal, installation Job assignments, application image imports, publisher cleanup and managed HTTPS issuer assignments", result.stderr)
+                self.assertIn("environment withdrawal, installation Job assignments, application image imports, publisher cleanup, managed HTTPS issuer assignments and Kind CNPG writer fence", result.stderr)
 
 
 class SignedArchiveOpenTest(unittest.TestCase):

@@ -204,6 +204,14 @@ class KindDatabaseInstallNetworkTests(cnpg.KindCNPGChartTests):
                     doc["status"] = {"conditions": [{"type": "Ready", "status": "True", "observedGeneration": 1}]}
                     items.append(doc)
         system = verify(items, database=True)
+        signer = "tls-iori-cnpg-operator-fence-signer"
+        fence, = [item for item in system if item["kind"] == "Certificate" and item["metadata"]["name"] == signer]
+        self.assertEqual(fence["metadata"]["namespace"], "prt-iori")
+        self.assertEqual(fence["spec"]["secretName"], signer)
+        self.assertEqual(fence["spec"]["issuerRef"]["name"], "bao-iori-cnpg-operator-fence-signing")
+        self.assertEqual(fence["spec"]["usages"], ["digital signature"])
+        with patch.dict(fence["metadata"], namespace="prt-openbao"), self.assertRaises(profiles.acceptance.AcceptanceFailure):
+            verify(items, database=True)
         # A withdrawal needs two independent signatures. A second key in
         # either namespace cannot stand in for the other authority.
         counts = Counter(x["metadata"]["namespace"] for x in system if x["kind"] == "Certificate")

@@ -2084,7 +2084,10 @@ class NamespaceChartTests(unittest.TestCase):
                   "FROM iori_db_order_installer CASCADE;", "CREATE TABLE iori_db_order.scope_provider_pairs",
                   "ADD COLUMN openbao_enrollment_generation uuid NOT NULL DEFAULT pg_catalog.gen_random_uuid()",
                   "CREATE FUNCTION iori_db_order.confirm_scope_provider_openbao_generation",
-                  "CREATE FUNCTION iori_db_order.lookup_scope_directory")
+                  "CREATE FUNCTION iori_db_order.lookup_scope_directory(",
+                  "CREATE FUNCTION iori_db_order.lookup_scope_directory_pair(",
+                  "CREATE FUNCTION iori_db_order.lookup_scope_directory_enrollment(",
+                  "CREATE FUNCTION iori_db_order.list_scope_directory_enrollment_candidates(")
         positions = [sql.index(token) for token in tokens]
         self.assertEqual(positions, sorted(positions))
         self.assertEqual([line for line in sql.splitlines() if line in ("BEGIN;", "COMMIT;")],
@@ -2195,6 +2198,7 @@ class NamespaceChartTests(unittest.TestCase):
         paths = [owners / filename for filename in (
             "schema.sql", "effects.sql", "qualification.sql", "scope_enrollment_grants.sql",
             "scope_provider.sql", "scope_provider_openbao_generation.sql", "scope_directory.sql",
+            "scope_directory_enrollment.sql",
         )]
         paths.append(SOURCE / "deploy/postgresql/openbao-binding-leases.sql")
         prefix = f"{item.chart}/files/kind/sql/database-order/"
@@ -2273,6 +2277,32 @@ class NamespaceChartTests(unittest.TestCase):
         self.assertEqual(query("SELECT current_setting('server_version_num')::integer / 10000", "postgres"), "18")
         query("CREATE ROLE iori_migrate LOGIN;\nCREATE DATABASE iori OWNER iori_migrate;", "postgres")
         query(";\n".join(init["postInitApplicationSQL"]) + ";\n" + sql)
+        self.assertEqual(query("""
+            SELECT rolcanlogin AND rolinherit AND rolpassword IS NULL
+                AND NOT (rolsuper OR rolbypassrls OR rolcreaterole OR rolcreatedb OR rolreplication)
+                AND pg_has_role(oid, 'iori_runtime', 'USAGE')
+                AND has_database_privilege(oid, current_database(), 'CONNECT')
+                AND NOT has_database_privilege(oid, current_database(), 'CREATE, TEMPORARY')
+                AND has_schema_privilege(oid, 'iori_db_order', 'USAGE')
+                AND NOT has_schema_privilege(oid, 'iori_db_order', 'CREATE')
+                AND NOT has_table_privilege(oid, 'iori_db_order.scope_provider_pairs', 'SELECT, INSERT, UPDATE, DELETE')
+                AND NOT has_table_privilege(oid, 'iori_db_order.scope_provider_enrollments', 'SELECT, INSERT, UPDATE, DELETE')
+                AND NOT has_function_privilege(oid,
+                    'iori_db_order.lookup_scope_directory_pair(text,text,text,text,text)', 'EXECUTE')
+                AND NOT has_function_privilege(oid,
+                    'iori_db_order.lookup_scope_directory(text,text,text,text,text)', 'EXECUTE')
+            FROM pg_authid WHERE rolname = 'iori_api';
+        """), "t")
+        self.assertEqual(query("""
+            SELECT count(*) = 2 AND bool_and(
+                has_function_privilege('iori_api', p.oid, 'EXECUTE')
+                AND NOT has_function_privilege('iori_api', p.oid, 'EXECUTE WITH GRANT OPTION')
+                AND NOT has_function_privilege('iori_runtime', p.oid, 'EXECUTE')
+                AND NOT has_function_privilege('iori_migrate', p.oid, 'EXECUTE')
+                AND NOT has_function_privilege('iori_db_order_scope_directory', p.oid, 'EXECUTE'))
+            FROM pg_proc AS p WHERE p.pronamespace = 'iori_db_order'::regnamespace
+              AND p.proname IN ('list_scope_directory_enrollment_candidates', 'lookup_scope_directory_enrollment');
+        """), "t")
         self.assert_job_storage(docs, query)
         self.assertEqual(query("""
             WITH wal_tables (relation, role_name) AS (VALUES

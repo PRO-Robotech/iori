@@ -42,12 +42,16 @@ IORI_JOB_SQL = {
     "migration": ("20261220070000_job_migration_leases.sql", "20261220191000_job_migration_network.sql"),
     "pod-reader": ("20261220120000_kind_job_admitted_pod_readback.sql",),
 }
-IORI_DATABASE_ORDER_SQL = (
+V77_IORI_DATABASE_ORDER_SQL = (
     *(Path("internal/dborderowner") / name for name in (
         "schema.sql", "effects.sql", "qualification.sql", "scope_enrollment_grants.sql", "scope_provider.sql",
         "scope_provider_openbao_generation.sql", "scope_directory.sql",
     )),
     Path("deploy/postgresql/openbao-binding-leases.sql"),
+)
+IORI_DATABASE_ORDER_SQL = (
+    *V77_IORI_DATABASE_ORDER_SQL,
+    Path("internal/dborderowner/scope_directory_enrollment.sql"),
 )
 
 
@@ -110,7 +114,7 @@ def _kaname_dependency(data, add):
             add(target, archive.extractfile(entry).read())
 
 
-def members(source, item):
+def members(source, item, *, database_order_sql=IORI_DATABASE_ORDER_SQL):
     """Collect each resource once. No template evaluation, environment or network access."""
     root = source / PLATFORM / item.domain
     files = {}
@@ -156,7 +160,7 @@ def members(source, item):
                 for store, contracts in IORI_JOB_SQL.items():
                     put(f"files/kind/sql/job-{store}.sql", b"\n".join(
                         _read(source / "deploy/postgresql" / filename) for filename in contracts))
-            for path in IORI_DATABASE_ORDER_SQL:
+            for path in database_order_sql:
                 add("files/kind/sql/database-order/" + path.name, source / path)
             add("files/kind/database.yaml", source / VENDOR.parent / "iori-postgres.yaml")
         else:
