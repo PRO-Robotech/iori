@@ -122,6 +122,12 @@ func (b *CNPGMigrationBroker) Prepare(ctx context.Context, approval CNPGMigratio
 func (b *CNPGMigrationBroker) Issue(ctx context.Context, key CNPGMigrationLeaseKey, approval CNPGMigrationApproval,
 	signature []byte, pod CNPGMigrationPod, password []byte,
 ) (CNPGMigrationCredential, error) {
+	return b.issue(ctx, key, approval, signature, pod, password, nil)
+}
+
+func (b *CNPGMigrationBroker) issue(ctx context.Context, key CNPGMigrationLeaseKey, approval CNPGMigrationApproval,
+	signature []byte, pod CNPGMigrationPod, password []byte, beforeDispatch func(context.Context) error,
+) (CNPGMigrationCredential, error) {
 	var empty CNPGMigrationCredential
 	if !validMigrationPassword(password) {
 		return empty, dborderowner.ErrDenied
@@ -152,6 +158,11 @@ func (b *CNPGMigrationBroker) Issue(ctx context.Context, key CNPGMigrationLeaseK
 	}
 	if err := confirm(); err != nil {
 		return empty, err
+	}
+	if beforeDispatch != nil {
+		if err := beforeDispatch(ctx); err != nil {
+			return empty, err
+		}
 	}
 	var oid uint32
 	err = conn.QueryRow(ctx, "SELECT iori_migration.issue($1::text::uuid,$2,$3,$4::text::uuid,$5::text::uuid,$6,$7)",

@@ -109,14 +109,31 @@ func TestCNPGMigrationStageNativeOpenBaoRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer issuer.Close()
-	stage, err := dbordereffect.NewCNPGMigrationOpenBaoStage(dbordereffect.CNPGMigrationOpenBaoStageConfig{
+	stageConfig := dbordereffect.CNPGMigrationOpenBaoStageConfig{
 		Vault: vault, RootCAs: roots, ServerSPKISHA256: pin, Timeout: 2 * time.Second, Issue: issuer.Issue,
-	})
+	}
+	stage, err := dbordereffect.NewCNPGMigrationOpenBaoStage(stageConfig)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer stage.Close()
+	readActions := 0
+	stageConfig.Issue = func(ctx context.Context, claim dbordereffect.CNPGMigrationStageClaim) (dbordereffect.CNPGMigrationStageGrant, error) {
+		if claim.Action != dbordereffect.CNPGMigrationStageRead {
+			t.Fatal("holder attempted to create or change a staged password")
+		}
+		readActions++
+		return issuer.Issue(ctx, claim)
+	}
+	readPassword, closeRead, err := dbordereffect.OpenCNPGMigrationStagedPasswordReader(stageConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeRead()
 	reserved := record
+	if missing, err := readPassword(t.Context(), reserved); !errors.Is(err, dborderowner.ErrNotFound) || missing != nil || readActions != 1 {
+		t.Fatal("holder tried to recover a missing stage by writing", err)
+	}
 	password, err := stage.Stage(t.Context(), reserved)
 	defer clear(password)
 	if err != nil || len(password) != 43 {
@@ -126,6 +143,11 @@ func TestCNPGMigrationStageNativeOpenBaoRoundTrip(t *testing.T) {
 	defer clear(retry)
 	if err != nil || !bytes.Equal(password, retry) {
 		t.Fatalf("exact retry did not recover the staged password: %v (%v)", err, calls)
+	}
+	value, err := readPassword(t.Context(), reserved)
+	defer clear(value)
+	if err != nil || !bytes.Equal(password, value) || readActions != 2 {
+		t.Fatalf("holder could not read the exact staged password: %v", err)
 	}
 	before := len(calls)
 	walAvailable = false

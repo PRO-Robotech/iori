@@ -202,8 +202,10 @@ func TestCNPGMigrationBrokerPostgresCertOnlyAndScopedDML(t *testing.T) {
 			ChangeDigest: domainDigest("fixture", []byte("change")), JobUID: uid(68),
 			Slot: jobledger.Slot{ClusterID: db.Namespace.ClusterID, Namespace: job.Key.Address.AccountID,
 				NamespaceUID: uid(53), Name: jobledger.JobName(job.Key)}}}
+	var jobReads int
 	migrationBroker, err := NewCNPGMigrationBroker(f.verifier,
 		func(context.Context, jobledger.Key, CNPGMigrationPod) (CNPGMigrationJobWitness, error) {
+			jobReads++
 			return witness, nil
 		},
 		func(_ context.Context, requested CNPGMigrationDatabase) (CNPGMigrationMachineTLS, error) {
@@ -215,9 +217,13 @@ func TestCNPGMigrationBrokerPostgresCertOnlyAndScopedDML(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	var duringConnect func()
 	migrationBroker.connect = func(ctx context.Context, config *pgx.ConnConfig) (*pgx.Conn, error) {
 		if config.Host != targets.ServerTrust.ServerDNS || config.Port != 5432 {
 			return nil, dborderowner.ErrDenied
+		}
+		if duringConnect != nil {
+			duringConnect()
 		}
 		local := config.Copy()
 		localRoute(local)
@@ -230,19 +236,67 @@ func TestCNPGMigrationBrokerPostgresCertOnlyAndScopedDML(t *testing.T) {
 	}
 	password := []byte(strings.Repeat("A", 43))
 	defer clear(password)
-	credential, err := migrationBroker.Issue(t.Context(), lease, f.approval, signature, pod, password)
-	if err != nil || credential.Lease != lease || credential.Identity.LoginOID == 0 || !credential.Identity.ValidUntil.Equal(f.approval.ExpiresAt) {
-		t.Fatalf("cert-authenticated broker could not issue the exact role: %v", err)
+	reserved := CNPGMigrationLeaseRecord{Phase: CNPGMigrationReserved, Version: 1, Request: CNPGMigrationLeaseRequest{
+		Key: lease, Job: job.Key, ExpiresAt: f.approval.ExpiresAt,
+	}}
+	current := reserved
+	walAvailable := true
+	var stagedReads int
+	authority, err := NewCNPGMigrationBrokerExecution(migrationBroker, func(_ context.Context, request CNPGMigrationLeaseRequest) (CNPGMigrationLeaseRecord, error) {
+		if !walAvailable {
+			return CNPGMigrationLeaseRecord{}, dborderowner.ErrUnavailable
+		}
+		if request != current.Request {
+			return CNPGMigrationLeaseRecord{}, dborderowner.ErrDenied
+		}
+		return current, nil
+	}, func(_ context.Context, record CNPGMigrationLeaseRecord) ([]byte, error) {
+		if record != current || record.Request != reserved.Request {
+			t.Fatal("broker requested another staged password")
+		}
+		stagedReads++
+		return append([]byte(nil), password...), nil
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
-	endpoint, err := url.Parse(credential.DSN)
-	if err != nil || endpoint.User == nil || endpoint.User.Username() != lease.Login || endpoint.Hostname() != targets.ServerTrust.ServerDNS {
-		t.Fatal("credential did not select the authorized SQL route")
+	receipt := CNPGMigrationApprovalReceipt{Approval: f.approval, Signature: signature}
+	walAvailable = false
+	if result, err := authority.Issue(t.Context(), reserved, receipt, pod); !errors.Is(err, dborderowner.ErrUnavailable) || result.LoginOID != 0 {
+		t.Fatalf("broker used an uncertain WAL lease: %v", err)
 	}
+	walAvailable = true
+	if result, err := authority.Issue(t.Context(), reserved, receipt, CNPGMigrationPod{Name: pod.Name, UID: uid(71)}); !errors.Is(err, dborderowner.ErrDenied) || result.LoginOID != 0 {
+		t.Fatalf("broker used a replaced Pod: %v", err)
+	}
+	if stagedReads != 0 {
+		t.Fatal("unconfirmed lease reached OpenBao")
+	}
+	duringConnect = func() { current.Phase, current.Version = CNPGMigrationClosing, reserved.Version+1 }
+	if result, err := authority.Issue(t.Context(), reserved, receipt, pod); !errors.Is(err, dborderowner.ErrDenied) || result.LoginOID != 0 {
+		t.Fatalf("broker authorized SQL after close during connection: %v", err)
+	}
+	var exists bool
+	if err := admin.QueryRow(t.Context(), "SELECT EXISTS(SELECT FROM pg_roles WHERE rolname=$1)", lease.Login).Scan(&exists); err != nil || exists {
+		t.Fatal("a fenced broker created an SQL login")
+	}
+	duringConnect, current = nil, reserved
+	identity, err := authority.Issue(t.Context(), reserved, receipt, pod)
+	if err != nil || identity.LoginOID == 0 || !identity.ValidUntil.Equal(f.approval.ExpiresAt) {
+		t.Fatalf("certificate-authenticated holder could not issue the exact role: %v", err)
+	}
+	current.Phase, current.Version, current.LoginOID = CNPGMigrationIssued, reserved.Version+1, identity.LoginOID
+	if retry, err := authority.Issue(t.Context(), current, receipt, pod); err != nil || retry != identity {
+		t.Fatalf("already applied tenant issue did not read back the same SQL identity: %v", err)
+	}
+	endpoint := url.URL{Scheme: "postgresql", User: url.UserPassword(lease.Login, string(password)),
+		Host: net.JoinHostPort(targets.ServerTrust.ServerDNS, "5432"), Path: "/" + cnpgApplicationDB,
+		RawQuery: "connect_timeout=5&sslmode=verify-full"}
 	plan, err := f.verifier.Verify(t.Context(), f.approval, signature)
 	if err != nil {
 		t.Fatal(err)
 	}
-	migrator, err := plan.postgresConfig(CNPGMigrationSQLProbe{DSN: credential.DSN, TLS: cnf.TLSConfig})
+	migrator, err := plan.postgresConfig(CNPGMigrationSQLProbe{DSN: endpoint.String(), TLS: cnf.TLSConfig})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -278,7 +332,7 @@ func TestCNPGMigrationBrokerPostgresCertOnlyAndScopedDML(t *testing.T) {
 		}
 	}
 	sql(worker, "SET ROLE iori_schema_migrator")
-	timer := time.NewTimer(time.Until(credential.Identity.ValidUntil) + 20*time.Millisecond)
+	timer := time.NewTimer(time.Until(identity.ValidUntil) + 20*time.Millisecond)
 	defer timer.Stop()
 	select {
 	case <-timer.C:
@@ -294,8 +348,15 @@ func TestCNPGMigrationBrokerPostgresCertOnlyAndScopedDML(t *testing.T) {
 			t.Fatalf("expected PostgreSQL to reject the expired password: %v", err)
 		}
 	}
-	if drained, err := migrationBroker.Retire(t.Context(), lease); err != nil || !drained {
-		t.Fatalf("broker could not retire the expired login: %v", err)
+	current.Phase, current.Version = CNPGMigrationClosing, current.Version+1
+	previousStage, previousJob := stagedReads, jobReads
+	for range 2 {
+		if err := authority.Drain(t.Context(), current); err != nil {
+			t.Fatalf("broker could not retire the expired login: %v", err)
+		}
+	}
+	if stagedReads != previousStage || jobReads != previousJob {
+		t.Fatal("retirement of a confirmed Closing lease required the password or active Job")
 	}
 	if _, err := worker.Exec(t.Context(), "SELECT 1"); err == nil {
 		t.Fatal("an existing session retained SET ROLE after the broker drained it")

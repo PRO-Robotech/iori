@@ -93,6 +93,16 @@ func NewCNPGMigrationOpenBaoStage(config CNPGMigrationOpenBaoStageConfig) (*CNPG
 	return &CNPGMigrationOpenBaoStage{vault: config.Vault, origin: *origin, client: client, issue: config.Issue}, nil
 }
 
+// OpenCNPGMigrationStagedPasswordReader exposes only the exact native GET for
+// version 1. A missing stage is returned without attempting CAS creation.
+func OpenCNPGMigrationStagedPasswordReader(config CNPGMigrationOpenBaoStageConfig) (ReadCNPGMigrationStagedPassword, func(), error) {
+	stage, err := NewCNPGMigrationOpenBaoStage(config)
+	if err != nil {
+		return nil, nil, err
+	}
+	return stage.read, stage.Close, nil
+}
+
 func (c *CNPGMigrationOpenBaoStage) Close() {
 	if c != nil && c.client != nil {
 		c.client.CloseIdleConnections()
