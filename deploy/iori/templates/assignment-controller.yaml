@@ -231,18 +231,7 @@
   {{- if not (and $report (eq (toJson $report.enrollmentVersion) "2")) -}}
     {{- fail "the installed OpenBao database controller requires the central enrollment witness reader" -}}
   {{- end -}}
-  {{- $record := lookup "v1" "ConfigMap" "prt-cnpg" "iori-cnpg-qualification-clients" | default dict -}}
-  {{- $metadata := get $record "metadata" | default dict -}}
-  {{- if not (and (eq $record.kind "ConfigMap") (eq $record.apiVersion "v1")
-                  (eq $metadata.name "iori-cnpg-qualification-clients") (eq $metadata.namespace "prt-cnpg")
-                  (regexMatch `^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$` (default "" $metadata.uid))
-                  (not $metadata.deletionTimestamp) (empty $metadata.ownerReferences)
-                  (eq (dig "annotations" "meta.helm.sh/release-name" "" $metadata) "cnpg")
-                  (eq (dig "annotations" "meta.helm.sh/release-namespace" "" $metadata) "prt-cnpg")
-                  (eq (dig "labels" "app.kubernetes.io/managed-by" "" $metadata) "Helm")) -}}
-    {{- fail "database enrollment witness reader requires the installed prt-cnpg/iori-cnpg-qualification-clients reservation" -}}
-  {{- end -}}
-  {{- $enrollmentPinRecordUID = $metadata.uid -}}
+  {{- $enrollmentPinRecordUID = include "iori.apiCNPGKindGuardClientPinsUID" . -}}
   {{- $runtime := get $config "databaseOrderRuntime" -}}
   {{- $openBao := get $runtime "openBao" | default dict -}}
   {{- range $key, $value := $databaseV2.runtime -}}

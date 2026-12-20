@@ -359,7 +359,8 @@ def v77_charts():
     root = v77_chart_source()
     for item in NAMESPACE_CHARTS["installations"](root):
         path = "deploy/platform/helm/" + item.archive
-        members = NAMESPACE_CHARTS["members"](root, item, database_order_sql=NAMESPACE_CHARTS["V77_IORI_DATABASE_ORDER_SQL"])
+        members = NAMESPACE_CHARTS["members"](root, item, release_version=77,
+                                             database_order_sql=NAMESPACE_CHARTS["V77_IORI_DATABASE_ORDER_SQL"])
         raw = NAMESPACE_CHARTS["package_members"](item.chart, members)
         if hashlib.sha256(raw).hexdigest() != HELM_INVENTORY["PLATFORM_CHARTS_SHA256"][77][path]:
             raise ValueError(f"historical namespace chart does not match v77: {path}")
@@ -404,7 +405,7 @@ def v76_chart_source():
 
 
 def v76_chart_members(item):
-    files = NAMESPACE_CHARTS["members"](v76_chart_source(), item,
+    files = NAMESPACE_CHARTS["members"](v76_chart_source(), item, release_version=76,
                                         database_order_sql=NAMESPACE_CHARTS["V77_IORI_DATABASE_ORDER_SQL"])
     if item.domain == "cnpg":
         del files["templates/platform/consumer-ca.yaml"]

@@ -10,7 +10,6 @@ import json
 import os
 from pathlib import Path
 import runpy
-import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -40,18 +39,13 @@ class OpenBaoBootstrapTest(unittest.TestCase):
         fixture.ProxyRenderTests.setUpClass.__func__(cls)
         folder = TemporaryDirectory(prefix="iori-openbao-release.")
         cls.addClassCleanup(folder.cleanup)
-        cls.chart = Path(folder.name) / "openbao"
-        shutil.copytree(CHART, cls.chart, ignore=shutil.ignore_patterns("tests", "__pycache__"))
-        charts = cls.chart / "charts"
-        charts.mkdir(exist_ok=True)
         if sha256(ARCHIVE.read_bytes()).hexdigest() != ARCHIVE_DIGEST:
             raise AssertionError("vendor dependency archive differs from the pinned input")
-        shutil.copyfile(ARCHIVE, charts / ARCHIVE.name)
-        platform = cls.chart / "files/platform"
-        platform.mkdir(parents=True, exist_ok=True)
-        for file in ("inventory.yaml", "iori-base.yaml"):
-            shutil.copyfile(ARCHIVE.parent / "bao-certificates/files" / file, platform / file)
-        shutil.copyfile(DEPLOY / "platform/shared/templates/_trust-manager.tpl", cls.chart / "templates/_trust-manager.tpl")
+        source = DEPLOY.parent
+        builder = runpy.run_path(str(source / "scripts/release_namespace_charts.py"))
+        item, = [item for item in builder["installations"](source) if item.domain == "openbao"]
+        cls.chart = Path(folder.name) / item.archive
+        cls.chart.write_bytes(builder["package"](source, item))
 
     def setUp(self):
         self.server.requests = []
@@ -176,6 +170,9 @@ class OpenBaoBootstrapTest(unittest.TestCase):
         ])
         server, = [container for container in pod["containers"] if container["name"] == "openbao"]
         self.assertEqual(server["lifecycle"]["postStart"]["exec"]["command"][-1], "openbao-post-start")
+        self.assertEqual(server["command"], ["/usr/bin/bao"])
+        self.assertEqual(server["args"], ["server", "-config=/openbao/config/extraconfig-from-values.hcl"])
+        self.assertEqual(set(server["lifecycle"]["preStop"]), {"sleep"})
         for name, role, authority, port, trust in [
             ("tls-openbao-server", "openbao-server", "openbao-server", 8215, ("openbao-tls", "ca.crt")),
             ("tls-iori-managed-https-issuer-client", "managed-https-issuer-client", "controller-client", 8200, ("openbao-serving-ca", "ca.crt")),

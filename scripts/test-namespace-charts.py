@@ -410,10 +410,22 @@ class NamespaceChartTests(unittest.TestCase):
             }:
                 expected_namespace = "prt-cert-manager"
             fence = managed and (values or {}).get("databaseOrder", {}).get("kindWriterFence") is True
-            if fence and meta.get("namespace") == "prt-cnpg" and key in {
+            if domain == "iori" and key in {("Role", "iori-cnpg-writer-guard-public"),
+                                              ("RoleBinding", "iori-cnpg-writer-guard-public")}:
+                self.assertTrue((values or {}).get("certificateProfile") == "iori-database" or fence)
+                self.assertEqual(meta.get("namespace"), "prt-cnpg")
+                if key[0] == "Role":
+                    self.assertEqual(doc["rules"], [{"apiGroups": [""], "resources": ["configmaps"],
+                                                     "resourceNames": ["iori-cnpg-qualification-clients"], "verbs": ["get"]}])
+                else:
+                    self.assertEqual(doc["roleRef"], {"apiGroup": "rbac.authorization.k8s.io",
+                                                     "kind": "Role", "name": key[1]})
+                    actors = ["iori-controller", "iori-proxy"] if native and fence else ["iori-controller"]
+                    self.assertEqual(doc["subjects"], [{"kind": "ServiceAccount", "name": name, "namespace": "prt-iori"}
+                                                       for name in actors])
+            elif fence and meta.get("namespace") == "prt-cnpg" and key in {
                 ("ConfigMap", "iori-cnpg-writer-fence-canary"), ("Role", "iori-cnpg-writer-fence"),
                 ("RoleBinding", "iori-cnpg-writer-fence"),
-                ("Role", "iori-cnpg-writer-guard-public"), ("RoleBinding", "iori-cnpg-writer-guard-public"),
             }:
                 pass
             elif native and key in {
@@ -1455,15 +1467,18 @@ class NamespaceChartTests(unittest.TestCase):
         self.assertIn("hostssl iori +iori_db_order_qualification 10.244.0.0/16 cert map=iori_q_capture", postgres["pg_hba"])
         self.assertIn("iori_q_capture_directory iori_database_qualification_capture_directory iori_db_order_scope_directory", postgres["pg_ident"])
 
-    def test_managed_cnpg_qualification_enrolls_live_uids_with_access_closed(self):
-        values = self.iori_inputs()
+    def render_managed_cnpg(self):
         public = install_pki(self.server.documents, self.database_inventory)
         public["metadata"]["annotations"]["iori.pro-robotech.io/certificate-profile"] = "iori-database"
-        cnpg = self.render("cnpg", values={"managedQualification": {"enabled": True, "orderPlan": {
+        return self.render("cnpg", values={"managedQualification": {"enabled": True, "orderPlan": {
             "postgresImage": REGISTRY + "/postgresql:18.6-system-trixie@sha256:" + "e" * 64,
             "storageClass": "standard", "storageGiB": 1, "cpuRequestMilli": 50, "cpuLimitMilli": 300,
             "memoryRequestMiB": 64, "memoryLimitMiB": 256,
         }}})
+
+    def test_managed_cnpg_qualification_enrolls_live_uids_with_access_closed(self):
+        values = self.iori_inputs()
+        cnpg = self.render_managed_cnpg()
         actor_name = "iori-cnpg-qualification-capture"
         self.assertNotIn(("Deployment", actor_name), cnpg)
         clients = "iori-cnpg-qualification-clients"
@@ -1648,8 +1663,18 @@ class NamespaceChartTests(unittest.TestCase):
         start = len(self.server.requests)
         inactive = self.render_database_qualification(values)
         baseline_reads = service_account_reads(start)
-        start = len(self.server.requests)
+        reservation = self.render_managed_cnpg()["ConfigMap", "iori-cnpg-qualification-clients"]
+        uid = "13651b25-4f9a-4735-bfd2-c5bd0e12e569"
+        path = "/api/v1/namespaces/prt-cnpg/configmaps/iori-cnpg-qualification-clients"
         with patch.object(charts, "members", side_effect=with_runtime):
+            missing = "requires the existing Helm reservation of qualification client pins"
+            self.render_database_qualification(values, error=missing)
+            calls[path] = deepcopy(reservation)
+            calls[path]["metadata"].update(uid=uid, resourceVersion="71", deletionTimestamp="2026-12-20T12:00:00Z")
+            self.render_database_qualification(values, error=missing)
+            reservation["metadata"].update(uid=uid, resourceVersion="73")
+            calls[path] = reservation
+            start = len(self.server.requests)
             active = self.render_database_qualification(values)
             self.assertEqual(service_account_reads(start), baseline_reads)
             calls[prefix + "openbao-database-v2-public"]["immutable"] = False
@@ -1667,6 +1692,7 @@ class NamespaceChartTests(unittest.TestCase):
         self.assertEqual(json.loads(platform["authority.json"])["platform"]["auditDeviceEpoch"], public["auditEpoch"])
         controller, = [json.loads(doc["data"]["config.json"]) for (kind, name), doc in active.items()
                        if kind == "ConfigMap" and name.startswith("iori-controller-material-")]
+        self.assertEqual(controller["databaseOrderDirectory"]["enrollmentReport"]["publicPinRecordUid"], uid)
         bao = controller["databaseOrderRuntime"]["openBao"]
         self.assertEqual(bao["auditEpochHmac"], public["auditEpochHmac"])
         self.assertEqual(bao["ports"]["values"]["peerSpkiSha256File"], "/var/run/iori/database-v2/iori-proxy-server.spki.sha256")
