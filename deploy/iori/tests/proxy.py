@@ -138,6 +138,8 @@ def kube_documents():
         "node.k8s.io/v1": [("runtimeclasses", "RuntimeClass", False)],
         "policies.kyverno.io/v1": [("imagevalidatingpolicies", "ImageValidatingPolicy", False)],
         "admissionregistration.k8s.io/v1": [
+            ("mutatingadmissionpolicies", "MutatingAdmissionPolicy", False),
+            ("mutatingadmissionpolicybindings", "MutatingAdmissionPolicyBinding", False),
             ("validatingadmissionpolicies", "ValidatingAdmissionPolicy", False),
             ("validatingadmissionpolicybindings", "ValidatingAdmissionPolicyBinding", False),
         ],
