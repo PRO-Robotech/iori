@@ -218,7 +218,7 @@ func (r *CNPGQualificationProfileReader) Read(ctx context.Context) (dbordereffec
 		return empty, dborderowner.ErrDenied
 	}
 	profile, installationProfile, err := qualificationProfile(configMap)
-	if err != nil || profile.MigrationBootstrap {
+	if err != nil || profile.MigrationBootstrap || profile.ExporterTLS {
 		return empty, dborderowner.ErrDenied
 	}
 	writerNamespace, writer, writerOK := dbordereffect.CNPGWriterServiceAccount(ns, profile.Writer)
@@ -233,6 +233,7 @@ func (r *CNPGQualificationProfileReader) Read(ctx context.Context) (dbordereffec
 		if cfg.ServerCA != nil {
 			profile.AccountCA = cfg.ServerCA.accountEnrollment(cfg.Namespace)
 			profile.RestrictRuntimeHBA = true
+			profile.ExporterTLS = true
 			profile.MigrationBootstrap = cfg.Migration != nil
 		}
 	} else if cfg.ServerCA != nil {

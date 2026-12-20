@@ -673,6 +673,16 @@ func validGenesisFence(policy genesisObject, c KindWALGenesisInventoryConfig) bo
 	if workload == "" {
 		workload = KindWALGenesisStandalone
 	}
+	metrics := ""
+	if c.UnifiedInstallation {
+		// Bind the exact CNPG metrics reader without admitting any SQL peer.
+		metrics = `,
+			{"from":[{"namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":"prt-observability"}},
+				"podSelector":{"matchLabels":{"app.kubernetes.io/name":"vmagent",
+				"app.kubernetes.io/instance":"iori-observability","app.kubernetes.io/component":"monitoring",
+				"app.kubernetes.io/part-of":"iori-observability","managed-by":"vm-operator"}}}],
+			"ports":[{"protocol":"TCP","port":9187}]}`
+	}
 	expected := fmt.Sprintf(`{
 		"podSelector":{"matchLabels":{"cnpg.io/cluster":%q}},
 		"policyTypes":["Ingress"],
@@ -682,9 +692,9 @@ func validGenesisFence(policy genesisObject, c KindWALGenesisInventoryConfig) bo
 				{"podSelector":{"matchLabels":{"app.kubernetes.io/name":%q,"app.kubernetes.io/instance":%q}}}
 			],"ports":[{"protocol":"TCP","port":5432}]},
 			{"from":[{"namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":"prt-cnpg"}}}],
-			"ports":[{"protocol":"TCP","port":8000}]}
+			"ports":[{"protocol":"TCP","port":8000}]}%s
 		]
-	}`, c.ClusterName, c.ClusterName, workload, workload)
+	}`, c.ClusterName, c.ClusterName, workload, workload, metrics)
 	return policy.deleting == nil && policy.annotations[genesisIntakeAnnotation] == c.IntakeIdentity && sameGenesisJSON(policy.spec, expected) &&
 		(!c.UnifiedInstallation || kindHelmGenesisObject(policy.labels, policy.annotations, c.Namespace, c.IntakeIdentity))
 }

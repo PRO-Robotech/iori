@@ -60,6 +60,9 @@ type CNPGOrderPlanProfile struct {
 	RestrictRuntimeHBA bool `json:"-"`
 	// MigrationBootstrap is the installed V3 profile for new AccountCA orders.
 	MigrationBootstrap bool `json:",omitempty"`
+	// ExporterTLS binds the HTTPS exporter and the CNPG default SQL queries
+	// to the signed profile. Only live installation enrollment may set it.
+	ExporterTLS bool `json:",omitempty"`
 }
 
 // CNPGOrderPlanConfig installs a public-only approval verifier. ApprovedDirectory
@@ -73,13 +76,12 @@ type CNPGOrderPlanConfig struct {
 }
 
 type CNPGOrderPlanRenderer struct {
-	profile                 CNPGOrderPlanProfile
-	profileDigest           string
-	legacyProfileDigest     string
-	restrictedProfileDigest string
-	readMigration           ReadCNPGMigrationNativeObservation
-	directory               string
-	approvalKey             ed25519.PublicKey
+	profile       CNPGOrderPlanProfile
+	profileDigest string
+	profiles      map[string]CNPGOrderPlanProfile
+	readMigration ReadCNPGMigrationNativeObservation
+	directory     string
+	approvalKey   ed25519.PublicKey
 }
 
 // CNPGOrderPlanDraft is the bounded submission for independent qualification.
@@ -115,19 +117,40 @@ func NewCNPGOrderPlanRenderer(cfg CNPGOrderPlanConfig) (*CNPGOrderPlanRenderer, 
 	}
 	renderer := &CNPGOrderPlanRenderer{profile: cfg.Profile, profileDigest: profileDigest,
 		directory: cfg.ApprovedDirectory, approvalKey: bytes.Clone(cfg.ApprovalKey), readMigration: cfg.ReadMigration}
-	if cfg.Profile.MigrationBootstrap {
-		previous := cfg.Profile
-		previous.MigrationBootstrap = false
-		renderer.restrictedProfileDigest, err = CNPGOrderPlanProfileDigest(previous)
-		if err != nil {
+	// Only the installed profile can qualify new orders. When reopening a
+	// frozen plan, recover the exact renderer committed by its signed digest.
+	// Older variants share every pin, identity and resource limit.
+	renderer.profiles = map[string]CNPGOrderPlanProfile{profileDigest: cfg.Profile}
+	previous := cfg.Profile
+	savePrevious := func(p CNPGOrderPlanProfile) error {
+		digest, err := CNPGOrderPlanProfileDigest(p)
+		if err == nil {
+			renderer.profiles[digest] = p
+		}
+		return err
+	}
+	if previous.ExporterTLS {
+		previous.ExporterTLS = false
+		if err := savePrevious(previous); err != nil {
 			return nil, err
 		}
 	}
-	if cfg.Profile.RestrictRuntimeHBA {
-		legacy := cfg.Profile
-		legacy.MigrationBootstrap, legacy.RestrictRuntimeHBA = false, false
-		renderer.legacyProfileDigest, err = CNPGOrderPlanProfileDigest(legacy)
-		if err != nil {
+	if previous.MigrationBootstrap {
+		previous.MigrationBootstrap = false
+		if err := savePrevious(previous); err != nil {
+			return nil, err
+		}
+		if cfg.Profile.ExporterTLS {
+			exporter := previous
+			exporter.ExporterTLS = true
+			if err := savePrevious(exporter); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if previous.RestrictRuntimeHBA {
+		previous.RestrictRuntimeHBA = false
+		if err := savePrevious(previous); err != nil {
 			return nil, err
 		}
 	}
@@ -145,6 +168,9 @@ func CNPGOrderPlanProfileDigest(p CNPGOrderPlanProfile) (string, error) {
 	if err != nil {
 		return "", dborderowner.ErrInvalid
 	}
+	if p.ExporterTLS {
+		return domainDigest("iori/database/cnpg/postgres-small-profile/v4", encoded), nil
+	}
 	if p.MigrationBootstrap {
 		return domainDigest("iori/database/cnpg/postgres-small-profile/v3", encoded), nil
 	}
@@ -159,16 +185,16 @@ func (p CNPGOrderPlanProfile) validSettings() bool {
 		return false
 	}
 	if p.AccountCA == (CNPGAccountCAEnrollment{}) {
-		return !p.RestrictRuntimeHBA && !p.MigrationBootstrap
+		return !p.RestrictRuntimeHBA && !p.MigrationBootstrap && !p.ExporterTLS
 	}
-	return p.AccountCA.valid(p.Namespace) && (!p.MigrationBootstrap || p.RestrictRuntimeHBA)
+	return p.AccountCA.valid(p.Namespace) && (!(p.MigrationBootstrap || p.ExporterTLS) || p.RestrictRuntimeHBA)
 }
 
 // ValidCNPGInstallationPlanSettings checks the immutable installation-wide
 // inputs before binding the live admission digest and an accepted order scope.
 func ValidCNPGInstallationPlanSettings(p CNPGOrderPlanProfile) bool {
 	return p.Namespace == (NamespaceTarget{}) && p.Writer == (WriterIdentity{}) &&
-		p.AccountCA == (CNPGAccountCAEnrollment{}) && p.AdmissionProfileDigest == "" && !p.RestrictRuntimeHBA && !p.MigrationBootstrap && p.validPlanShape()
+		p.AccountCA == (CNPGAccountCAEnrollment{}) && p.AdmissionProfileDigest == "" && !p.RestrictRuntimeHBA && !p.MigrationBootstrap && !p.ExporterTLS && p.validPlanShape()
 }
 
 func (p CNPGOrderPlanProfile) validPlanShape() bool {
@@ -236,35 +262,35 @@ func (r *CNPGOrderPlanRenderer) draftForProfile(order dborderowner.EffectOrder, 
 }
 
 func (r *CNPGOrderPlanRenderer) migrationProfile(digest string) bool {
-	return r.profile.MigrationBootstrap && digest == r.profileDigest
+	return r.profiles[digest].MigrationBootstrap
 }
 
 func (r *CNPGOrderPlanRenderer) draftForEvidence(order dborderowner.EffectOrder, tlsSecretUID, profileDigest string,
 	migration CNPGMigrationNativeObservation, now time.Time,
 ) (CNPGOrderPlanDraft, error) {
-	if profileDigest == "" || (profileDigest != r.profileDigest && profileDigest != r.legacyProfileDigest &&
-		profileDigest != r.restrictedProfileDigest) {
+	profile, known := r.profiles[profileDigest]
+	if !known {
 		return CNPGOrderPlanDraft{}, dborderowner.ErrDenied
 	}
-	migrates := r.migrationProfile(profileDigest)
+	migrates := profile.MigrationBootstrap
 	if !migrates && migration != (CNPGMigrationNativeObservation{}) {
 		return CNPGOrderPlanDraft{}, dborderowner.ErrDenied
 	}
-	target, err := CNPGMaterialTargetForOrder(r.profile.Namespace, order)
+	target, err := CNPGMaterialTargetForOrder(profile.Namespace, order)
 	if err != nil {
 		return CNPGOrderPlanDraft{}, err
 	}
 	cluster := target.ClusterName
 	draft := CNPGOrderPlanDraft{Order: order, ProfileDigest: profileDigest, ApprovalFile: cluster + ".json",
 		Objects: make([]CNPGCreateObject, cnpgResourceCount), MaterialTarget: target}
-	clusterSpec := r.profile.clusterSpec()
-	if r.profile.RestrictRuntimeHBA && profileDigest != r.legacyProfileDigest {
+	clusterSpec := profile.clusterSpec()
+	if profile.RestrictRuntimeHBA {
 		clusterSpec["postgresql"] = map[string]any{"pg_hba": cnpgRuntimeHBARules()}
 	}
 	var trustAnnotation string
-	if r.profile.AccountCA != (CNPGAccountCAEnrollment{}) {
-		trust, err := CNPGAccountServerTrustCoordinates(r.profile, order)
-		if err != nil || (tlsSecretUID != "" && !trust.validTLSSecretUID(tlsSecretUID, r.profile.Namespace)) {
+	if profile.AccountCA != (CNPGAccountCAEnrollment{}) {
+		trust, err := CNPGAccountServerTrustCoordinates(profile, order)
+		if err != nil || (tlsSecretUID != "" && !trust.validTLSSecretUID(tlsSecretUID, profile.Namespace)) {
 			return CNPGOrderPlanDraft{}, dborderowner.ErrInvalid
 		}
 		trust.TLSSecret.UID = tlsSecretUID
@@ -293,7 +319,7 @@ func (r *CNPGOrderPlanRenderer) draftForEvidence(order dborderowner.EffectOrder,
 			if tlsSecretUID == "" || migration.ServerTLSSecret != draft.ServerTrust.TLSSecret {
 				return CNPGOrderPlanDraft{}, dborderowner.ErrDenied
 			}
-			objects, err := draftCNPGMigrationNativeObjects(r.profile, order, migration, now)
+			objects, err := draftCNPGMigrationNativeObjects(profile, order, migration, now)
 			if err != nil {
 				return CNPGOrderPlanDraft{}, err
 			}
@@ -312,7 +338,7 @@ func (r *CNPGOrderPlanRenderer) draftForEvidence(order dborderowner.EffectOrder,
 		}
 	}
 	for i, item := range submissions {
-		target := CreateTarget{NamespaceTarget: r.profile.Namespace, Kind: item.kind, Resource: cnpgResource(item.kind), Name: item.name}
+		target := CreateTarget{NamespaceTarget: profile.Namespace, Kind: item.kind, Resource: cnpgResource(item.kind), Name: item.name}
 		if migrates {
 			draft.Objects[i] = CNPGCreateObject{Operation: cnpgRegistryOrder[i], Target: target}
 			continue
@@ -344,9 +370,9 @@ func cnpgRuntimeHBARules() []string {
 }
 
 func (p CNPGOrderPlanProfile) clusterSpec() map[string]any {
-	// A legacy plan has no enrolled TLS identity for the metrics endpoint.
+	// Preserve the exact draft bytes of pre-exporter signed plans.
 	monitoring := map[string]any{"disableDefaultQueries": true}
-	if p.AccountCA != (CNPGAccountCAEnrollment{}) {
+	if p.ExporterTLS {
 		monitoring = map[string]any{
 			"disableDefaultQueries": false, "enablePodMonitor": false, "tls": map[string]bool{"enabled": true},
 		}

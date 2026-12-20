@@ -47,13 +47,65 @@ func TestCNPGMigrationV3QualifiesFreezesAndReopensExactNativePlan(t *testing.T) 
 	}
 }
 
-func TestCNPGMigrationV3KeepsV1AndV2ApprovedArtifacts(t *testing.T) {
+func TestCNPGExporterBindsMonitoringToTheSignedProfile(t *testing.T) {
+	cfg, _, draft, key := cnpgOrderRuntimeHBAFixture(t)
+	cfg.Profile.MigrationBootstrap = true
+	previous, err := NewCNPGOrderPlanRenderer(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tls := draft.ServerTrust.TLSSecret
+	frozen := testCNPGMigrationNativeObservation(t, cfg.Profile, draft.Order, tls, time.Now().UTC().Add(time.Hour))
+	v3, err := previous.draftForEvidence(draft.Order, tls.UID, previous.profileDigest, frozen, time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Profile.ExporterTLS = true
+	current, err := NewCNPGOrderPlanRenderer(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v4, err := current.draftForEvidence(draft.Order, tls.UID, current.profileDigest, frozen, time.Time{})
+	if err != nil || v3.ProfileDigest == v4.ProfileDigest || v3.DraftDigests[cnpgClusterIndex] == v4.DraftDigests[cnpgClusterIndex] {
+		t.Fatalf("exporter did not get its own signed identity: %v", err)
+	}
+	for _, original := range []CNPGOrderPlanDraft{v3, v4} {
+		approval := cnpgOrderTestApproval(t, original)
+		writeCNPGOrderTestApproval(t, cfg, original, approval, key)
+		loaded, err := current.Load(t.Context(), original.Order)
+		if err != nil || loaded.ProfileDigest != original.ProfileDigest || loaded.Migration != frozen {
+			t.Fatalf("could not recover exact signed projection for %s: %v", original.ProfileDigest, err)
+		}
+		approval.ProfileDigest = v4.ProfileDigest
+		if original.ProfileDigest == v4.ProfileDigest {
+			approval.ProfileDigest = v3.ProfileDigest
+		}
+		writeCNPGOrderTestApproval(t, cfg, original, approval, key)
+		if _, err := current.Load(t.Context(), original.Order); !errors.Is(err, dborderowner.ErrDenied) {
+			t.Fatalf("accepted swapped monitoring profile: %v", err)
+		}
+	}
+	cfg.Profile.MigrationBootstrap = false
+	cfg.Profile.RestrictRuntimeHBA = false
+	if _, err := NewCNPGOrderPlanRenderer(cfg); !errors.Is(err, dborderowner.ErrInvalid) {
+		t.Fatalf("exporter authorized without runtime restrictions: %v", err)
+	}
+}
+
+func TestCNPGExporterKeepsV1AndV2ApprovedArtifacts(t *testing.T) {
 	cfg, previous, draft, key := cnpgOrderRuntimeHBAFixture(t)
-	v1, err := previous.draftForProfile(draft.Order, draft.ServerTrust.TLSSecret.UID, previous.legacyProfileDigest)
+	original := cfg.Profile
+	original.RestrictRuntimeHBA = false
+	v1Digest, err := CNPGOrderPlanProfileDigest(original)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v1, err := previous.draftForProfile(draft.Order, draft.ServerTrust.TLSSecret.UID, v1Digest)
 	if err != nil {
 		t.Fatal(err)
 	}
 	cfg.Profile.MigrationBootstrap = true
+	cfg.Profile.ExporterTLS = true
 	renderer, err := NewCNPGOrderPlanRenderer(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -63,7 +115,7 @@ func TestCNPGMigrationV3KeepsV1AndV2ApprovedArtifacts(t *testing.T) {
 		loaded, err := renderer.Load(t.Context(), archived.Order)
 		if err != nil || loaded.ProfileDigest != archived.ProfileDigest || loaded.MaterialTarget.DatabaseOwner != "app_migration" ||
 			loaded.Migration != (CNPGMigrationNativeObservation{}) {
-			t.Fatalf("V3 rewrote a historical profile: %v", err)
+			t.Fatalf("exporter rewrote a historical profile: %v", err)
 		}
 	}
 	// Current reads reject expired leaves. The frozen archive uses the exact
@@ -80,7 +132,7 @@ func TestCNPGMigrationV3KeepsV1AndV2ApprovedArtifacts(t *testing.T) {
 	approve := cnpgOrderTestApproval(t, v3)
 	writeCNPGOrderTestApproval(t, cfg, v3, approve, key)
 	if _, err := renderer.Load(t.Context(), draft.Order); err != nil {
-		t.Fatalf("an archived V3 plan stopped decoding after certificate expiry: %v", err)
+		t.Fatalf("an archived exporter plan stopped decoding after certificate expiry: %v", err)
 	}
 	for _, tc := range []struct {
 		which int

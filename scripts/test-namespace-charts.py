@@ -1714,7 +1714,10 @@ class NamespaceChartTests(unittest.TestCase):
         self.assertEqual(runtime["enrollmentVersion"], 2)
         self.assertNotIn("scopes", runtime)
         self.assertEqual(runtime["kubernetes"]["tokenFile"], "/var/run/iori/kind-identity/kubernetes/token")
-        self.assertEqual(json.loads(platform["authority.json"])["platform"]["auditDeviceEpoch"], public["auditEpoch"])
+        authority = json.loads(platform["authority.json"])
+        self.assertEqual(authority["auditDeviceEpoch"], public["auditEpoch"])
+        self.assertEqual(authority["directory"]["origin"], "https://iori-api-projection.prt-iori.svc.cluster.local:11443")
+        self.assertFalse({"listen", "platform"} & authority.keys())
         controller, = [json.loads(doc["data"]["config.json"]) for (kind, name), doc in active.items()
                        if kind == "ConfigMap" and name.startswith("iori-controller-material-")]
         self.assertEqual(controller["databaseOrderDirectory"]["enrollmentReport"]["publicPinRecordUid"], uid)
@@ -1724,6 +1727,7 @@ class NamespaceChartTests(unittest.TestCase):
         self.assertEqual(controller["databaseOrderDirectory"]["publicationPeer"]["peerSpkiSha256"], pins["openbao-platform-database-client.spki.sha256"])
         audit_profile = json.loads(platform["audit.json"])
         self.assertEqual(audit_profile["deviceEpoch"], public["auditEpoch"])
+        self.assertEqual(audit_profile["grantPublicKeyFile"], "/var/run/iori/openbao-native-audit/grant.ed25519")
         self.assertEqual(audit_profile["clockUncertainty"], "1s")
         self.assertEqual(audit_profile["peerSpkiSha256File"], "/var/run/iori/openbao-native-audit/client.spki.sha256")
         audit = controller["databaseOpenBaoAudit"]
@@ -1859,7 +1863,8 @@ class NamespaceChartTests(unittest.TestCase):
             "issuance": ["20261213010000_job_issuance.sql", "20261220080000_kind_job_native_issuance.sql",
                          "20261220090000_kind_job_native_issuance_readback.sql"],
             "migration": ["20261220070000_job_migration_leases.sql", "20261220191000_job_migration_network.sql",
-                          "20261220234000_job_migration_api_readback.sql"],
+                          "20261220234000_job_migration_api_readback.sql",
+                          "20261220234100_job_migration_job_observations.sql"],
             "pod-reader": ["20261220120000_kind_job_admitted_pod_readback.sql"],
         }
         with tarfile.open(fileobj=BytesIO(charts.package(SOURCE, item)), mode="r:gz") as archive:
@@ -2825,9 +2830,8 @@ class NamespaceChartTests(unittest.TestCase):
         self.assertIn("iori-cnpg-server-ca", ca_guard["matchConditions"][0]["expression"])
         self.assertIn("iori-cnpg-server-ca", next(v for v in ca_guard["variables"] if v["name"] == "destination")["expression"])
         name = "openbao-platform-controller"
-        self.assertEqual(docs["Service", name]["spec"]["ports"], [
-            {"name": "db-v2-audit", "port": 21443, "targetPort": "db-v2-audit", "protocol": "TCP"},
-        ])
+        self.assertNotIn(("Service", name), docs)
+        self.assertEqual(docs["NetworkPolicy", name]["spec"]["ingress"], [])
         pod = docs["Deployment", name]["spec"]["template"]["spec"]
         authority = next(v for v in pod["volumes"] if v["name"] == "database-v2")["projected"]["sources"]
         self.assertIn({"configMap": {"name": "openbao-database-v2-runtime", "optional": True}}, authority)
@@ -2839,8 +2843,10 @@ class NamespaceChartTests(unittest.TestCase):
         self.assertIn("database-v2/grant-seed/v1", agent)
         self.assertIn("database-v2/enrollment-lease-seed/v1", agent)
         self.assertNotIn("database-v2/close-seed", agent)
-        self.assertIn({"serviceAccountToken": {"audience": "iori://kind/iori-database-current-audit",
-                                               "expirationSeconds": 600, "path": "audience-token"}}, authority)
+        self.assertNotIn("iori://kind/iori-database-current-audit", json.dumps(pod))
+        self.assertNotIn("tls-openbao-platform-database-server", json.dumps(authority))
+        self.assertFalse(any(port["containerPort"] == 21443 for stage in ("containers", "initContainers")
+                             for c in pod.get(stage, []) for port in c.get("ports", [])))
         server = docs["StatefulSet", "openbao"]["spec"]["template"]["spec"]
         maintainer, = [c for c in server["containers"] if c["name"] == "openbao-tls"]
         self.assertIn({"name": "IORI_OPENBAO_NATIVE_AUDIT_PROFILE", "value": "/var/run/iori/openbao-native-audit/audit.json"}, maintainer["env"])
@@ -3332,9 +3338,15 @@ class NamespaceChartTests(unittest.TestCase):
             self.assertEqual(app_docs["Role", discovery]["rules"], [
                 {"apiGroups": [""], "resources": ["pods"], "verbs": ["list", "watch"]}])
             self.assertEqual(app_docs["RoleBinding", discovery]["subjects"], [principal])
-            ingress = app_docs["NetworkPolicy", "iori-cnpg-metrics"]["spec"]
-            self.assertEqual(ingress["podSelector"], spec["selector"])
-            self.assertEqual(ingress["ingress"], [{"from": [{
+            policy = "iori-wal-genesis-fence" if app == "iori" else "iori-cnpg-metrics"
+            ingress = app_docs["NetworkPolicy", policy]["spec"]
+            if app == "iori":
+                self.assertNotIn(("NetworkPolicy", "iori-cnpg-metrics"), app_docs)
+                self.assertEqual(ingress["podSelector"], {"matchLabels": {"cnpg.io/cluster": cluster}})
+            else:
+                self.assertEqual(ingress["podSelector"], spec["selector"])
+            grants = [rule for rule in ingress["ingress"] if any(p["port"] == 9187 for p in rule.get("ports", []))]
+            self.assertEqual(grants, [{"from": [{
                 "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "prt-observability"}},
                 "podSelector": reader["podSelector"]}], "ports": [{"protocol": "TCP", "port": 9187}]}])
 

@@ -6776,6 +6776,7 @@ class ReleaseComponentsV78Test(ReleaseComponentsFixture):
                            ("deploy/postgresql/20261220190000_kind_job_activation_expiry.sql", b"SELECT 1;\n"),
                            ("deploy/postgresql/20261220191000_job_migration_network.sql", b"SELECT 1;\n"),
                            ("deploy/postgresql/20261220234000_job_migration_api_readback.sql", b"SELECT 1;\n"),
+                           ("deploy/postgresql/20261220234100_job_migration_job_observations.sql", b"SELECT 1;\n"),
                            ("internal/dborderowner/scope_directory_enrollment.sql", b"SELECT 1;\n"),
                            ("internal/dborderowner/scope_directory_enrollment_witness.sql", b"SELECT 1;\n")):
             with self.subTest(path=path):

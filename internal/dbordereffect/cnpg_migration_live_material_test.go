@@ -21,6 +21,8 @@ func TestCNPGMigrationLivePrimaryMatchesFrozenDescriptor(t *testing.T) {
 		t.Fatal(err)
 	}
 	profile := f.renderer.profile
+	// A new installation must recover the signed pre-exporter primary too.
+	profile.ExporterTLS = true
 	db := CNPGMigrationDatabase{Order: f.draft.Order, Namespace: profile.Namespace}
 	plan := dborderowner.FrozenEffectPlan{Plan: dborderowner.EffectPlan{Order: db.Order,
 		Operations: append(qualified.Descriptors[:], fixtureBindingDescriptor(profile))}}
@@ -37,6 +39,12 @@ func TestCNPGMigrationLivePrimaryMatchesFrozenDescriptor(t *testing.T) {
 		alter func(map[string]any, *dborderowner.FrozenEffectPlan)
 	}{
 		{name: "active"},
+		{name: "new exporter on a frozen legacy order", alter: func(live map[string]any, _ *dborderowner.FrozenEffectPlan) {
+			live["spec"].(map[string]any)["monitoring"] = map[string]any{
+				"disableDefaultQueries": false, "enablePodMonitor": false, "tls": map[string]any{"enabled": true},
+				"customQueriesConfigMap": []any{map[string]any{"name": "cnpg-default-monitoring", "key": "queries"}},
+			}
+		}},
 		{name: "borrowed frozen plan", alter: func(_ map[string]any, plan *dborderowner.FrozenEffectPlan) {
 			plan.Plan.Operations[0].PlanDigest = domainDigest("other", []byte("plan"))
 		}},

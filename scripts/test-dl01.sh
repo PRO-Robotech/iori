@@ -140,4 +140,5 @@ if [[ -n ${IORI_API_TEST_BINARY:-} ]]; then
     exit
 fi
 go run -mod=readonly ./cmd/iori-api migrate --dsn-file "$scratch/migration.dsn"
-IORI_DL01_SOCKET="$scratch" go test -mod=readonly -count=1 -v ./internal/apihttp ./internal/apiruntime ./internal/store ./internal/workloadreadback ./internal/workloadplans ./internal/workloadfence ./internal/jobledger ./internal/jobissuance ./internal/dbordereffect ./internal/placementseal ./internal/routeledger ./internal/vaultgrant ./internal/vaultprojection -run "$pattern"
+# store and dbordereffect exercise the same fixed iori_api principal.
+IORI_DL01_SOCKET="$scratch" go test -mod=readonly -count=1 -p=1 -v ./internal/apihttp ./internal/apiruntime ./internal/store ./internal/workloadreadback ./internal/workloadplans ./internal/workloadfence ./internal/jobledger ./internal/jobissuance ./internal/dbordereffect ./internal/placementseal ./internal/routeledger ./internal/vaultgrant ./internal/vaultprojection -run "$pattern"

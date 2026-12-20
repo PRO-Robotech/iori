@@ -304,8 +304,12 @@ func approvedCNPGRoleSpec(expected, actual map[string]any) bool {
 }
 
 func approvedCNPGMonitoring(expected, actual map[string]any) bool {
-	if _, enrolled := expected["certificates"]; !enrolled {
-		// Preserve the signed projection for old plans without account PKI.
+	draft, ok := expected["monitoring"].(map[string]any)
+	if !ok {
+		return false
+	}
+	if draft["disableDefaultQueries"] == true {
+		// Preserve the signed projection of plans approved before export.
 		monitoring, _ := actual["monitoring"].(map[string]any)
 		if !fields(monitoring, "disableDefaultQueries", "enablePodMonitor", "tls") || monitoring["disableDefaultQueries"] != true ||
 			(monitoring["enablePodMonitor"] != nil && monitoring["enablePodMonitor"] != false) {
@@ -320,6 +324,9 @@ func approvedCNPGMonitoring(expected, actual map[string]any) bool {
 	// CNPG 1.31 injects this query set into the admitted Cluster. Authorize
 	// only its exact projection, including the HTTPS exporter. A second
 	// ConfigMap or a Secret could otherwise supply arbitrary monitoring SQL.
+	if _, enrolled := expected["certificates"]; !enrolled || draft["disableDefaultQueries"] != false {
+		return false
+	}
 	return reflect.DeepEqual(actual["monitoring"], map[string]any{
 		"disableDefaultQueries": false, "enablePodMonitor": false,
 		"tls":                    map[string]any{"enabled": true},

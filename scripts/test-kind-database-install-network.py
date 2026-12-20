@@ -318,8 +318,9 @@ class KindDatabaseInstallNetworkTests(cnpg.KindCNPGChartTests):
         native_audit_policy = openbao["NetworkPolicy", "openbao-native-audit"]
         self.assert_path("prt-iori", controller, controller_policy, "prt-openbao", openbao_server, native_audit_policy,
                          openbao["Service", "openbao-native-audit"], 22443)
-        self.assert_path("prt-iori", controller, controller_policy, "prt-openbao", platform, platform_policy,
-                         openbao["Service", PLATFORM], 21443)
+        self.assertNotIn(("Service", PLATFORM), openbao)
+        self.assertFalse(permits_pod(controller_policy, "egress", "prt-iori", "prt-openbao", labels(platform), 21443))
+        self.assertFalse(permits_pod(platform_policy, "ingress", "prt-openbao", "prt-iori", labels(controller), 21443))
         self.assertFalse([name for kind, name in iori if name.startswith("iori-d5-lease-key-initializer")])
         self.assertEqual(iori["RoleBinding", "openbao-platform-d5-lease-key"]["subjects"], [
             {"kind": "ServiceAccount", "name": PLATFORM, "namespace": "prt-openbao"}])
@@ -375,6 +376,13 @@ class KindDatabaseInstallNetworkTests(cnpg.KindCNPGChartTests):
         self.assertFalse(permits_pod(iori["NetworkPolicy", "iori-wal-genesis-fence"], "ingress",
                                     "prt-iori", "prt-iori", signer, 5432))
         fence = iori["NetworkPolicy", "iori-wal-genesis-fence"]
+        reader = {"app.kubernetes.io/name": "vmagent", "app.kubernetes.io/instance": "iori-observability",
+                  "app.kubernetes.io/part-of": "iori-observability", "app.kubernetes.io/component": "monitoring",
+                  "managed-by": "vm-operator"}
+        self.assertTrue(permits_pod(fence, "ingress", "prt-iori", "prt-observability", reader, 9187))
+        for ns, peer, port in (("prt-observability", reader, 5432), ("prt-observability", reader, 8000),
+                               ("prt-iori", reader, 9187), ("prt-observability", {}, 9187)):
+            self.assertFalse(permits_pod(fence, "ingress", "prt-iori", ns, peer, port))
         self.assertTrue(permits_pod(fence, "ingress", "prt-iori", "prt-iori", labels(controller), 5432))
         self.assertFalse(permits_pod(fence, "ingress", "prt-iori", "prt-iori", labels(iori["Deployment", "iori-proxy"]), 5432))
         self.assertFalse(permits_pod(fence, "ingress", "prt-iori", "prt-iori", labels(iori["Deployment", "iori-api"]), 5432))

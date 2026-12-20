@@ -405,8 +405,12 @@ class KindNativeDatabaseRenderTests(audit.KindCNPGChartTests):
         platform = "openbao-platform-controller"
         self.assertNotIn(("Service", platform), docs)
         platform_pod = docs["Deployment", platform]["spec"]["template"]["spec"]
-        controller, = [container for container in platform_pod["containers"] if container["name"] == "controller"]
-        self.assertFalse(any(port["containerPort"] == 21443 for port in controller["ports"]))
+        controller, = [container for container in platform_pod["initContainers"] if container["name"] == "controller"]
+        self.assertEqual(controller["restartPolicy"], "Always")
+        self.assertEqual(controller["startupProbe"]["httpGet"], {"path": "/readyz", "port": "http"})
+        self.assertFalse(any(port["containerPort"] == 21443
+                             for container in platform_pod["initContainers"] + platform_pod["containers"]
+                             for port in container.get("ports", [])))
         credentials = next(volume for volume in platform_pod["volumes"] if volume["name"] == "database-v2")
         self.assertFalse(any(source.get("serviceAccountToken", {}).get("audience") == "iori://kind/iori-database-current-audit"
                              for source in credentials["projected"]["sources"]))

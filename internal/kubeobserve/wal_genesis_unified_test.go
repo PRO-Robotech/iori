@@ -226,6 +226,14 @@ func TestUnifiedWALGenesisPinsClusterBeforeBootstrapAndValidatesLivePlacement(t 
 			fence := f.part(testGenesisPolicyURL + "/" + genesisFenceName)
 			fence["spec"] = json.RawMessage(strings.ReplaceAll(string(fence["spec"].(json.RawMessage)), "iori-controller", "iori-proxy"))
 		}},
+		{name: "metrics cannot reach SQL", controller: true, change: func(f genesisFixture) {
+			fence := f.part(testGenesisPolicyURL + "/" + genesisFenceName)
+			fence["spec"] = json.RawMessage(strings.ReplaceAll(string(fence["spec"].(json.RawMessage)), "9187", "5432"))
+		}},
+		{name: "foreign metrics namespace", change: func(f genesisFixture) {
+			fence := f.part(testGenesisPolicyURL + "/" + genesisFenceName)
+			fence["spec"] = json.RawMessage(strings.ReplaceAll(string(fence["spec"].(json.RawMessage)), "prt-observability", "foreign"))
+		}},
 		{name: "different SQL reference", change: func(f genesisFixture) {
 			initdb := f.part(testGenesisClusterURL, "spec", "bootstrap", "initdb", "postInitApplicationSQLRefs")
 			initdb["configMapRefs"].([]genesisTestObject)[1]["name"] = "untrusted-script"
@@ -258,7 +266,13 @@ func TestUnifiedWALGenesisPinsClusterBeforeBootstrapAndValidatesLivePlacement(t 
 			if tc.controller {
 				publisher = "iori-controller"
 			}
-			fence["spec"] = json.RawMessage(strings.ReplaceAll(string(fence["spec"].(json.RawMessage)), "iori-wal-owner", publisher))
+			original := strings.ReplaceAll(string(fence["spec"].(json.RawMessage)), "iori-wal-owner", publisher)
+			fence["spec"] = json.RawMessage(original[:strings.LastIndex(original, "]")] + `,
+				{"ports":[{"port":9187,"protocol":"TCP"}],"from":[
+					{"namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":"prt-observability"}},
+					"podSelector":{"matchLabels":{"app.kubernetes.io/name":"vmagent","app.kubernetes.io/instance":"iori-observability",
+						"app.kubernetes.io/component":"monitoring","app.kubernetes.io/part-of":"iori-observability","managed-by":"vm-operator"}}}
+				]}]}`)
 			f.objects[testGenesisPolicyURL+"/"+genesisFenceName] = fence
 			if tc.change != nil {
 				tc.change(f)

@@ -539,6 +539,21 @@ spec:
               kubernetes.io/metadata.name: prt-cnpg
       ports:
         - {protocol: TCP, port: 8000}
+    {{- if $unified }}
+    # A second ingress policy would invalidate the WAL bootstrap witness.
+    - from:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: prt-observability}
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: vmagent
+              app.kubernetes.io/instance: iori-observability
+              app.kubernetes.io/component: monitoring
+              app.kubernetes.io/part-of: iori-observability
+              managed-by: vm-operator
+      ports:
+        - {protocol: TCP, port: 9187}
+    {{- end }}
 {{- end }}
 {{- end }}
 {{- end }}

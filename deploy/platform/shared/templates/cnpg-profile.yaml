@@ -101,6 +101,7 @@ metadata: {name: iori-cnpg-metrics-discovery, namespace: {{ $namespace }}}
 subjects:
   - {kind: ServiceAccount, name: iori-observability-vmagent, namespace: prt-observability}
 roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: iori-cnpg-metrics-discovery}
+{{- if eq $app "kaname" }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -120,3 +121,4 @@ spec:
               {{- include "iori.platform.vmagentLabels" . | nindent 14 }}
       ports:
         - {protocol: TCP, port: 9187}
+{{- end }}

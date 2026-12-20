@@ -143,6 +143,14 @@ func verifyCNPGMigrationLiveCluster(profile CNPGOrderPlanProfile, db CNPGMigrati
 		frozen.ServerTLSSecret != q.TLSSecret {
 		return CNPGMigrationNativeObservation{}, dborderowner.ErrDenied
 	}
+	// This read checks a previously frozen effect, including its full signed
+	// descriptor below. Reconstruct the original projection for V3 orders.
+	// Switching off export on a V4 Cluster still changes its plan digest.
+	spec, _ := body["spec"].(map[string]any)
+	monitoring, _ := spec["monitoring"].(map[string]any)
+	if monitoring["disableDefaultQueries"] == true {
+		profile.ExporterTLS = false
+	}
 	draft, err := draftCNPGMigrationCluster(profile, db.Order, frozen, time.Time{})
 	if err != nil || draft.Target != target {
 		return CNPGMigrationNativeObservation{}, dborderowner.ErrDenied

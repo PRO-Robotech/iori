@@ -77,10 +77,30 @@ func migrationJournalDatabase(t *testing.T) (*pgxpool.Pool, *pgxpool.Config, *pg
 	if _, err := cluster.Exec(ctx, "CREATE DATABASE iori"); err != nil {
 		t.Fatal(err)
 	}
+	// A DL01 run can already have applied the API migrations to postgres.
+	// Use the same migration and its shared group-role checks in this fixture.
+	createdRoles := false
+	t.Cleanup(func() {
+		clean, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if _, err := cluster.Exec(clean, "DROP DATABASE iori"); err != nil {
+			t.Errorf("clean up migration database: %v", err)
+			return
+		}
+		if createdRoles {
+			if _, err := cluster.Exec(clean, `DROP ROLE iori_api, iori_job_migration_neighbor,
+				iori_job_migration, iori_job_migration_reader, iori_job_migration_owner,
+				iori_job_migration_runtime, iori_job_migration_read`); err != nil {
+				t.Errorf("clean up migration roles: %v", err)
+			}
+		}
+	})
 	admin := connect("iori")
+	if err := store.Migrate(ctx, admin); err != nil {
+		t.Fatal(err)
+	}
 	_, err := admin.Exec(ctx, `
         REVOKE ALL ON DATABASE iori FROM public;
-        CREATE ROLE iori_runtime NOLOGIN;
         CREATE ROLE iori_api LOGIN IN ROLE iori_runtime;
         CREATE ROLE iori_job_migration_neighbor LOGIN IN ROLE iori_runtime;
         CREATE ROLE iori_job_migration_owner NOLOGIN;
@@ -94,6 +114,7 @@ func migrationJournalDatabase(t *testing.T) (*pgxpool.Pool, *pgxpool.Config, *pg
 	if err != nil {
 		t.Fatal(err)
 	}
+	createdRoles = true
 	contract := cnpgMigrationJournalFixtureSQL(t)
 	if _, err := admin.Exec(ctx, contract, pgx.QueryExecModeSimpleProtocol); err != nil {
 		t.Fatal(err)
