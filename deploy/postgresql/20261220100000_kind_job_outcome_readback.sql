@@ -43,8 +43,8 @@ AS $outcome$
 $outcome$;
 
 REVOKE ALL ON SCHEMA iori_job_outcome_native FROM PUBLIC;
-REVOKE ALL ON FUNCTION iori_job_outcome_native.read_outcome(text,text,text,text,text,bigint,bigint,text,text,text,text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION iori_job_outcome_native.read_outcome(text,text,text,text,text,bigint,bigint,text,text,text,text,text) FROM PUBLIC;
 GRANT USAGE ON SCHEMA iori_job_outcome_native TO iori_job_outcome_read_runtime;
-GRANT EXECUTE ON FUNCTION iori_job_outcome_native.read_outcome(text,text,text,text,text,bigint,bigint,text,text,text,text)
+GRANT EXECUTE ON FUNCTION iori_job_outcome_native.read_outcome(text,text,text,text,text,bigint,bigint,text,text,text,text,text)
     TO iori_job_outcome_read_runtime;
 COMMIT;
