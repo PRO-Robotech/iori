@@ -4681,20 +4681,46 @@ class WorkerExperienceTest(unittest.TestCase):
                 with self.assertRaises(acceptance.AcceptanceFailure):
                     self.runner.verify_project_readers(self.console, self.project_id, grants)
 
-    def verify_worker_catalog(self, frames):
-        self.console.reply_body.side_effect = [self.frame(row) for row in frames]
+    def worker_names(self):
+        return [("account/" + self.account + "\n").encode(),
+                ("project/" + self.project_id + "\nproject/" + self.default["projectId"] + "\n").encode(),
+                ("app/" + self.app + "\n").encode(), ("env/" + self.env + "\n").encode()]
+
+    def verify_worker_catalog(self, frames, names=None):
+        self.console.reply_body.side_effect = (names or self.worker_names()) + [self.frame(row) for row in frames]
         with redirect_stdout(io.StringIO()):
             self.runner.verify_worker_catalog(self.console, self.account, self.project_id, self.app, self.env, self.revision)
 
     def test_worker_read_back_addresses_and_revision_match(self):
         self.verify_worker_catalog(self.worker_frames())
         self.assertEqual(self.console.command.call_args_list, [
-            call("get", "apps", "--project", self.project_id, "-o", "json"),
-            call("get", "envs", "--app", self.app, "-o", "json"),
-            call("describe", "env", self.env, "-o", "json"),
-            call("get", "revisions", "--env", self.env, "-o", "json"),
-            call("get", "revision/" + self.revision, "--env", self.env, "-o", "json"),
+            call("get", "accounts", "-o", "name"),
+            call("get", "projects", "--account", "account/" + self.account, "-o", "name"),
+            call("get", "apps", "--project", "project/" + self.project_id, "-o", "name"),
+            call("get", "envs", "--app", "app/" + self.app, "-o", "name"),
+            call("get", "apps", "--project", "project/" + self.project_id, "-o", "json"),
+            call("get", "envs", "--app", "app/" + self.app, "-o", "json"),
+            call("describe", "env/" + self.env, "-o", "json"),
+            call("get", "revisions", "--env", "env/" + self.env, "-o", "json"),
+            call("get", "revision/" + self.revision, "--env", "env/" + self.env, "-o", "json"),
         ])
+
+    def test_worker_stops_before_reusing_a_malformed_or_unexpected_name(self):
+        correct = self.worker_names()
+        for index, value in (
+            (0, correct[0].removesuffix(b"\n")), (0, correct[0] + b"extra\n"),
+            (1, correct[1].splitlines(keepends=True)[0] * 2), (1, correct[1].replace(b"project/", b"app/")),
+            (2, correct[2] + b"--private-input\n"), (2, correct[2].replace(b"app/", b"env/")),
+            (3, b"env/ien-" + b"7" * 17 + b"\n"), (3, b"env/\xff\n"), (3, correct[3] + b"\n"),
+        ):
+            with self.subTest(index=index, value=value):
+                names = correct.copy()
+                names[index] = value
+                self.console.command.reset_mock()
+                with self.assertRaises(acceptance.AcceptanceFailure) as failure:
+                    self.verify_worker_catalog(self.worker_frames(), names)
+                self.assertEqual(self.console.command.call_count, index + 1)
+                self.assertNotIn("private-input", str(failure.exception))
 
     def test_worker_read_back_rejects_substituted_parent_resource_registration_or_readiness(self):
         for index, path, value in (

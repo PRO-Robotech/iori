@@ -3160,12 +3160,38 @@ class Acceptance:
                 and accepted.get("controllerSubjectId") == KIND_CONTROLLER and accepted.get("activatedAt"),
                 "ready worker did not use its original controller assignment")
 
+    def worker_catalog_references(self, console, account, project, app, env):
+        # Start with the fresh user's one account and two known projects.
+        # Never pass a line from the terminal back as an argument before
+        # checking its type and the exact ID returned by the earlier receipt.
+        def names(*args):
+            self.phase("read " + args[0] + " as reusable resource names")
+            self.ensure_sign_in(console, self.session_portals)
+            console.command("get", *args, "-o", "name")
+            raw = console.reply_body(timeout=75)
+            require(raw.endswith(b"\n") and raw.isascii() and b"\r" not in raw, "malformed resource name response")
+            return raw[:-1].decode("ascii").split("\n")
+
+        accounts = names("accounts")
+        require(accounts == ["account/" + account], "unexpected personal account name")
+        projects = names("projects", "--account", accounts[0])
+        selected = next((row for row in projects if row == "project/" + project), None)
+        require(len(projects) == len(set(projects)) == 2 and selected is not None
+                and all(re.fullmatch(r"project/prj[0-9a-hjkmnp-tv-z]{17}", row) for row in projects),
+                "unexpected project names in the personal account")
+        apps = names("apps", "--project", selected)
+        require(apps == ["app/" + app], "unexpected application name in the worker project")
+        envs = names("envs", "--app", apps[0])
+        require(envs == ["env/" + env], "unexpected environment name for the worker")
+        return selected, apps[0], envs[0]
+
     def verify_worker_catalog(self, console, account, project, app, env, revision):
+        project_ref, app_ref, env_ref = self.worker_catalog_references(console, account, project, app, env)
         scope = {"accountId": account, "projectId": project, "registration": "confirmed"}
         application = {**scope, "id": app, "name": "alpine-smoke"}
         environment = {**scope, "id": env, "name": "staging", "applicationId": app}
         for collection, parent, parent_id, expected in (
-            ("applications", "project", project, application), ("environments", "app", app, environment),
+            ("applications", "project", project_ref, application), ("environments", "app", app_ref, environment),
         ):
             resource = "apps" if collection == "applications" else "envs"
             receipt = self.command(console, "discover the worker " + collection, "get", resource,
@@ -3177,7 +3203,7 @@ class Acceptance:
                     "worker catalog did not identify the exact confirmed " + collection)
 
         description = self.command(console, "describe the worker environment at the Ready revision",
-                                   "describe", "env", env, "-o", "json", notices=None)
+                                   "describe", env_ref, "-o", "json", notices=None)
         selected = description.get("environment")
         require(isinstance(selected, dict) and all(selected.get(key) == value for key, value in environment.items()),
                 "environment description did not identify the exact confirmed worker environment")
@@ -3188,9 +3214,9 @@ class Acceptance:
                 "environment description did not confirm the Ready worker revision")
 
         history = self.command(console, "list the worker revision metadata", "get", "revisions",
-                               "--env", env, "-o", "json", notices=None)
+                               "--env", env_ref, "-o", "json", notices=None)
         entry = self.command(console, "read the exact worker revision metadata", "get", "revision/" + revision,
-                             "--env", env, "-o", "json", notices=None)
+                             "--env", env_ref, "-o", "json", notices=None)
         require(set(entry) == {"environmentId", "revision", "createdAt", "specDigest"}
                 and entry["environmentId"] == env and entry["revision"] == revision
                 and isinstance(entry["createdAt"], str)
