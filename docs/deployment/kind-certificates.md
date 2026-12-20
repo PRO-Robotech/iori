@@ -1,43 +1,49 @@
 # Сертификаты Iori и служб Kind
 
-В [полной установке Kind с PostgreSQL](openbao-kind.md) до первого пользовательского заказа ожидаются **90 системных Certificate и 91 Issuer**. Один Issuer в `prt-cnpg` предназначен для будущих серверов PostgreSQL. Пару вебхука trust-manager проверяем отдельно.
+Чарты [установки Kind](openbao-kind.md) объявляют **64 системных Certificate** с профилем `iori-base` и **90** с профилем `iori-database` до первого заказа пользовательской базы. Оба профиля включают системные PostgreSQL Iori и Kaname. В `iori-database` дополнительный Issuer в `prt-cnpg` предназначен для будущих сертификатов PostgreSQL, поэтому ожидается 91 Issuer. Пара вебхука trust-manager учитывается отдельно. Числа описывают состав чартов и ожидания проверки. [Инвентарь базовой установки](../../deploy/iori/tests/test_accept_openbao_kind.py) · [Выбор ролей Iori и CNPG](../../deploy/platform/shared/templates/certificates.yaml)
 
-| Namespace | Базовый профиль | С PostgreSQL |
+| Namespace | `iori-base` | `iori-database` |
 |---|---:|---:|
-| `prt-iori` | 37 | 51 |
+| `prt-iori` | 34 | 48 |
 | `prt-kaname` | 10 | 10 |
 | `prt-cnpg` | 1 | 9 |
-| `prt-openbao` | 4 | 8 |
+| `prt-openbao` | 7 | 11 |
 | `prt-envoy` | 4 | 4 |
 | `prt-kyverno` | 2 | 2 |
 | `prt-observability` | 2 | 2 |
-| `prt-oci-publish` | 2 | 2 |
-| `prt-zot` | 2 | 2 |
+| `prt-oci-publish` | 3 | 3 |
+| `prt-zot` | 1 | 1 |
 | **Итого** | **64** | **90** |
 
-В полном профиле 49 клиентских сертификатов, 24 серверных, три с обоими назначениями, 13 для подписи и один начальный CA. Из них 88 выпущены через 25 промежуточных центров OpenBao. Две начальные пары позволяют поднять сам OpenBao. Профиль добавляет 26 сертификатов независимо от количества заказов. Сертификаты созданных пользователем ресурсов учитываются отдельно.
+В `iori-database` ожидаются 50 клиентских сертификатов, 23 серверных, 3 с обоими назначениями, 13 для подписи и один начальный CA. Для 88 рабочих сертификатов используются 24 промежуточных CA OpenBao. Загрузочный CA и серверный сертификат поднимают OpenBao до выпуска рабочих пар. Пользовательские сертификаты для PostgreSQL и HTTPS учитываются по фактически созданным ресурсам.
+
+Каталог доверия `iori-database` распространяется через 29 Bundle в 71 целевую ConfigMap. Все 29 проекций доступны в `prt-openbao`. В остальных namespace чарт оставляет только проекции, предусмотренные для их потребителей. [Правила распределения](../../deploy/platform/shared/templates/_trust-manager.tpl) · [Каталог OpenBao](../../deploy/kind-mvp/prerequisites/helm/bao-certificates/README.md)
 
 При удалении окружения API Iori подписывает разрешение. Kaname подписывает подтверждение отзыва. Каждый закрытый ключ доступен только своей стороне. Оба профиля используют существующий промежуточный центр `iori-signing`.
 
-[Проверка публичных данных](../../scripts/verify-kind-pki.py) сверяет подпись запроса, открытый ключ, CN, SAN, назначение выданного X.509 и цепочку доверия. У каждого из 90 сертификатов должен быть собственный ключ. Имя Secret берётся из `spec.secretName`. Доступ к закрытым ключам для этой проверки не требуется.
+Проверка публичных данных сверяет подпись запроса, открытый ключ, CN, SAN, назначения выданного X.509 и цепочку доверия. Для каждого из 90 сертификатов ожидается свой ключ. Имя Secret берётся из `spec.secretName`. Для сверки достаточно сертификатов и открытых ключей. [Проверка PKI](../../scripts/verify-kind-pki.py)
 
 Для вызова [вебхука Iori](openbao-bootstrap-calls.md#как-kubernetes-вызывает-вебхук) Kubernetes проверяет серверный сертификат `tls-iori-controller-admission-server`. Cert-manager подставляет его CA во все записи обеих конфигураций вебхука. Клиентский ключ для этого соединения не выпускается.
 
 ## Как читать имена
 
-В `prt-iori` базовый профиль выпускает **37 сертификатов**. У 34 пар есть ссылки из рабочих Pod или настроек CNPG. Ещё три нужны только для первичной регистрации OAuth и запуска проверки WAL. Каждый Secret называется так же, как Certificate. Две реплики API предъявляют `tls-iori-api-server` на четырёх слушателях, proxy предъявляет `tls-iori-proxy-server` на девяти. Две реплики прикладного API Gateway предъявляют `tls-iori-gateway-server` на порту `8443`.
+В `prt-iori` имя TLS Secret совпадает с именем Certificate. Две реплики `iori-api` используют `tls-iori-api-server` на пяти TLS-слушателях. Девять TLS-слушателей `iori-proxy` используют `tls-iori-proxy-server`. Две реплики прикладного `iori-gateway` используют `tls-iori-gateway-server` на `8443`.
 
 | Что делает компонент | Кто предъявляет клиентский сертификат | Что предъявляет сервер |
 |---|---|---|
 | API обращается к Kaname | `tls-iori-api-to-kaname-client` | `tls-kaname-server` |
 | API просит proxy подтвердить WAL | `tls-iori-api-to-proxy-client` | `tls-iori-proxy-server` |
 | Proxy обращается к API | `tls-iori-proxy-to-api-client` | `tls-iori-api-server` |
+| Контроллер обращается к API | `tls-iori-controller-to-api-client` | `tls-iori-api-server` |
 | Контроллер обращается к proxy | `tls-iori-controller-to-proxy-client` | `tls-iori-proxy-server` |
+| Издатель забирает из API заявки на импорт образов | `tls-application-publisher-client` в `prt-oci-publish` | `tls-iori-api-server` на `iori-api.prt-iori.svc.cluster.local:18443` |
 | Envoy обращается к прикладному API Gateway | — | `tls-iori-gateway-server` |
 | Прикладной API Gateway обращается к внутреннему API Kaname | `tls-iori-gateway-to-kaname-client` | `tls-kaname-server` |
 | Прикладной API Gateway передаёт формы входа Kaname | `tls-iori-gateway-to-kaname-login-client` | `tls-kaname-server` |
 
 Сертификат для внутреннего API Kaname подписывает CA `kaname-internal`. Его URI — `spiffe://kaname.local/ns/prt-iori/sa/kacho-iori-gateway`. Клиент для форм входа использует CA `kaname-login-edge` и сохраняет URI, который проверяет слушатель Kaname, `spiffe://kaname.local/ns/prt-kaname/sa/kacho-api-gateway`. Публичный CA для этого слушателя входит в `peerTrust` пространства `prt-kaname`.
+
+Обратный канал импорта инициирует `application-publisher` из `prt-oci-publish`. API проверяет клиентский CA `application-publisher-client` и URI `spiffe://iori-kind.local/owners/application-publication-client`. Издатель проверяет DNS API, CA `backend-servers` и URI `spiffe://iori-kind.local/owners/iori-api`. NetworkPolicy для TCP `18443` разрешает вход к API только Pod этого издателя. Сертификаты TLS и ключи подписи OCI расходятся по отдельным Secret. [Слушатель API](../../internal/applicationpublish/owner.go) · [Клиент издателя](../../internal/applicationpublish/client.go) · [Шаблон издателя](../../deploy/platform/oci-publish/templates/publisher.yaml)
 
 `-peer` означает оба назначения TLS. `-signer` обозначает, что компонент подписывает данные. У `-ca` установлен признак центра сертификации. Для отдельных вызовов, HTTP-маршрутов и портов новые ключи не выпускаются. Отдельные удостоверения сохраняются там, где меняется роль PostgreSQL, субъект Kaname, политика OpenBao или назначение подписи.
 
@@ -47,12 +53,12 @@
 
 | Материал | Кто создаёт и хранит | Кто получает и как проверяет |
 |---|---|---|
-| Первичный TLS OpenBao | cert-manager создаёт `tls-openbao-bootstrap-ca` и `tls-openbao-bootstrap-server` до инициализации OpenBao | Хук проверяет имя сервера и цепочку при первом обращении. Для рабочего сервера выпускается `tls-openbao-server`. |
-| Доли Shamir | [Хук OpenBao](../../internal/kindidentity/shamir.go) после резервирования имени `openbao-shamir` один раз вызывает `sys/init`, сохраняет пять долей и после настройки фиксирует идентификатор хранилища | [postStart](../../deploy/kind-mvp/prerequisites/openbao-kind.yaml) при повторном старте сверяет исходный Secret и хранилище. Порог распечатывания равен трём. При потере долей повторный `sys/init` на существующем хранилище запрещён. |
-| Базовые политики и роли | Инициализатор OpenBao устанавливает KV v2, обязательный CAS, PKI, политики и Kubernetes auth. После первичной настройки он отзывает начальный токен | [Контроллер в prt-openbao](../../deploy/kind-mvp/prerequisites/helm/bao-platform-controller/templates/controller.yaml) проверяет конфигурацию через Agent чтения. Отдельный Agent [восстанавливает отсутствующие роли](../../internal/kindidentity/bao_reconcile.go) по каталогу. У обоих один ServiceAccount и разные роли и аудитории. |
+| Первичный TLS OpenBao | cert-manager создаёт `tls-openbao-bootstrap-ca` и `tls-openbao-bootstrap-server` до инициализации OpenBao | Контроллер платформы проверяет загрузочную цепочку и имя сервера. Для рабочего слушателя cert-manager выпускает `tls-openbao-server`. [Первичная инициализация](openbao-bootstrap-calls.md#первичная-инициализация-и-повторный-запуск) |
+| Доли Shamir | Контроллер платформы резервирует `openbao-shamir`, вызывает `sys/init` и сохраняет пять долей с привязкой к хранилищу | `postStart` OpenBao сверяет исходный Secret и хранилище, затем локально снимает печать с порогом три. [Повторный запуск](openbao-bootstrap-calls.md#первичная-инициализация-и-повторный-запуск) |
+| Базовые политики и роли | Контроллер платформы включает обязательный CAS для KV v2, создаёт PKI, политики и Kubernetes Auth, затем отзывает начальный токен | Постоянный цикл сверяет установленную конфигурацию с каталогом. [Контроллер OpenBao](../../cmd/iori-adapter/bao_controller.go) |
 | Рабочие пары X.509 | cert-manager генерирует пару для Certificate. Issuer направляет запрос на подпись в OpenBao PKI. У Kaname и Iori один рабочий корень, промежуточные центры ограничивают области выдачи | Закрытый ключ попадает в Secret, указанный в `spec.secretName`. Получатель монтирует только нужные пары. Для проверки цепочки другому компоненту достаточно открытого CA. [Как работает выдача](https://cert-manager.io/docs/configuration/vault/) и [жизненный цикл Certificate](https://cert-manager.io/docs/usage/certificate/) |
-| HMAC, шифрование сессий и другие симметричные ключи | Инициализатор создаёт значение в OpenBao KV v2 с условием `cas=0`. При повторном запуске используется уже записанная версия. [Каталог путей](../../internal/platformsecrets/catalog.go) разделяет, в частности, `prt-envoy/envoy-oidc/v1`, `prt-kaname/mail-codes/v1` и `prt-iori/cli-session/v1` | [Системные получатели](../../internal/kindidentity/bao_foundation.go) используют OpenBao Agent с отдельными ролями. Для HMAC один секрет нужен для расчёта и проверки кода. Для симметричного шифрования один ключ нужен для шифрования и расшифрования. Эти операции используют разные значения. |
-| Secret и Config приложения | Значения имеют версии и выдаются с учётом привязки к ревизии приложения | Механизм доставки Iori проверяет полномочия Kaname, актуальную политику OpenBao и принадлежность Pod. В проверке `worker` опубликованная версия 2 не заменила закреплённую версию 1. |
+| HMAC, шифрование сессий и другие симметричные ключи | Контроллер платформы создаёт значение в OpenBao KV v2 с условием `cas=0` и при повторном запуске сверяет исходную версию | Рабочие компоненты получают нужный материал через OpenBao Agent с отдельными ролями. [Каталог путей](../../internal/platformsecrets/catalog.go) |
+| Secret и Config приложения | Значения имеют версии и выдаются с учётом привязки к ревизии приложения | Механизм доставки Iori проверяет полномочия Kaname, актуальную политику OpenBao и принадлежность Pod. |
 
 **Граница доверия Kind.** Все пять долей доступны из одного Kubernetes Secret. Доступ к нему даёт достаточно материала для самостоятельного снятия печати. Порог 3 из 5 здесь не обеспечивает разделения полномочий между людьми. Значения долей и ключей не входят в чарт или values. Для промышленной площадки нужно отдельно проверить защиту etcd и резервных копий, доступ на чтение Secret и создание Pod в этом пространстве имён, а также утрату или компрометацию узла. Если требуется независимость от администратора кластера, распечатывание должно зависеть от внешней службы ключей либо раздельно хранимых долей. [Модель печати OpenBao](https://openbao.org/docs/concepts/seal/) и [защита Secret в Kubernetes](https://kubernetes.io/docs/concepts/security/secrets-good-practices/).
 
@@ -65,7 +71,7 @@ python3 -IB scripts/test-verify-kind-pki.py
 python3 -IB scripts/verify-kind-pki.py --context kind-iori-rollout
 ```
 
-Проверка подключается к двум готовым репликам API, одной реплике proxy и двум репликам прикладного API Gateway. Она открывает 19 соединений TLS 1.3. Для шлюза проверяются порт `8443` и DNS-имя `iori-gateway.prt-iori.svc.cluster.local`. Для каждого слушателя тест проверяет DNS, цепочку до корня OpenBao и точное совпадение предъявленного сертификата с текущим ответом на запрос cert-manager. Клиентские права и доступ к данным проверяют отдельные [сценарии из Pod admin](openbao-kind.md#приёмка-из-pod-admin).
+Проверка серверного удостоверения по профилю `iori-database` охватывает 21 TLS-слушатель на Pod API, proxy и API Gateway, включая `18443` на каждой реплике API. Для каждого слушателя проверяются DNS, цепочка до корня OpenBao и совпадение предъявленного сертификата с действующим ответом на запрос cert-manager. Для проверки клиентского допуска к каналу импорта используется отдельная HTTPS-фикстура. Права пользователя и доступ к данным проверяются сценариями приёмки. [Тест mTLS импорта](../../internal/applicationpublish/owner_tls_test.go) · [Приёмка из Pod admin](openbao-kind.md#приёмка-из-pod-admin)
 
 ## Сертификат приложения
 
@@ -75,7 +81,7 @@ python3 -IB scripts/verify-kind-pki.py --context kind-iori-rollout
 
 ## Получатели базового профиля в prt-iori
 
-Всего 27 клиентских, 5 серверных и 5 для подписи. Три нужны только при инициализации. Последний столбец показывает ServiceAccount и контейнер либо поле CNPG. `iori-migrate` входит в init-контейнеры обоих Pod API с `restartPolicy: Always`.
+Всего 24 клиентских, 5 серверных и 5 для подписи. Последний столбец показывает ServiceAccount и контейнер либо поле CNPG. `iori-migrate` — конечный init-контейнер каждого Pod API. Он монтирует отдельную пару для миграции PostgreSQL. Закрытые ключи TLS и подписи основного контейнера API проецируются отдельно. [Шаблон API](../../deploy/iori/templates/api.yaml)
 
 | Certificate и Secret | Роль | Потребители |
 |---|---|---|
@@ -86,11 +92,9 @@ python3 -IB scripts/verify-kind-pki.py --context kind-iori-rollout
 | `tls-iori-acl-controller-to-proxy-client` | Клиент | `iori-vault-projection-reconcile/iori-vault-projection-owner` |
 | `tls-iori-api-route-signer` | Подпись | `iori-api/iori-api` |
 | `tls-iori-api-server` | Сервер | `iori-api/iori-api` |
-| `tls-iori-api-to-application-publisher-client` | Клиент | `iori-api/iori-api` |
 | `tls-iori-api-to-kaname-client` | Клиент | `iori-api/iori-api` |
 | `tls-iori-api-to-postgres-client` | Клиент | `iori-api/iori-api` |
 | `tls-iori-api-to-proxy-client` | Клиент | `iori-api/iori-api` |
-| `tls-iori-bootstrap-to-kaname-client` | Клиент | `iori-oauth-initializer/enroll` (только при инициализации) |
 | `tls-iori-controller-admission-server` | Сервер | `iori-controller/iori-controller` |
 | `tls-iori-controller-to-api-client` | Клиент | `iori-controller/iori-controller` |
 | `tls-iori-controller-to-postgres-client` | Клиент | `iori-controller/iori-controller` |
@@ -101,9 +105,8 @@ python3 -IB scripts/verify-kind-pki.py --context kind-iori-rollout
 | `tls-iori-gateway-to-kaname-client` | Клиент | `iori-gateway/iori-gateway` |
 | `tls-iori-gateway-to-kaname-login-client` | Клиент | `iori-gateway/iori-gateway` |
 | `tls-iori-migrator-to-postgres-client` | Клиент | `iori-api/iori-migrate` |
-| `tls-iori-oauth-bootstrap-to-kaname-client` | Клиент | `iori-oauth-initializer/enroll` (только при инициализации) |
-| `tls-iori-postgres-replication-client` | Клиент | `CNPG/replicationTLSSecret`, `iori-proxy/genesis` (только открытый сертификат), `iori-proxy/iori-proxy` (только открытый сертификат) |
-| `tls-iori-postgres-server` | Сервер | `CNPG/serverTLSSecret`, `iori-proxy/genesis` (только открытый сертификат), `iori-proxy/iori-proxy` (только открытый сертификат) |
+| `tls-iori-postgres-replication-client` | Клиент | `CNPG/replicationTLSSecret`, `iori-controller/iori-controller` и `iori-proxy/iori-proxy` (в обоих только открытый `tls.crt` для сверки WAL) |
+| `tls-iori-postgres-server` | Сервер | `CNPG/serverTLSSecret`, `iori-controller/iori-controller` и `iori-proxy/iori-proxy` (в обоих только открытый `tls.crt` для сверки WAL) |
 | `tls-iori-proxy-delivery-signer` | Подпись | `iori-proxy/iori-proxy` |
 | `tls-iori-proxy-internal-client` | Клиент | `iori-proxy/iori-proxy` |
 | `tls-iori-proxy-server` | Сервер | `iori-proxy/iori-proxy` |
@@ -114,16 +117,20 @@ python3 -IB scripts/verify-kind-pki.py --context kind-iori-rollout
 | `tls-iori-proxy-to-postgres-client` | Клиент | `iori-proxy/iori-proxy` |
 | `tls-iori-proxy-vault-projection-signer` | Подпись | `iori-proxy/iori-proxy` |
 | `tls-iori-registration-to-kaname-client` | Клиент | `iori-api/iori-api` |
-| `tls-iori-wal-genesis-to-postgres-client` | Клиент | `iori-proxy/genesis` (только при инициализации) |
-| `tls-iori-wal-observer-to-postgres-client` | Клиент | `iori-proxy/genesis`, `iori-proxy/iori-proxy` |
+| `tls-iori-wal-genesis-to-postgres-client` | Клиент | `iori-controller/iori-controller`, начальная публикация `WALAdmission` |
+| `tls-iori-wal-observer-to-postgres-client` | Клиент | `iori-controller/iori-controller`, `iori-proxy/iori-proxy` |
 
-У API клиент регистрации `tls-iori-registration-to-kaname-client` читает подтверждения от имени отдельного субъекта. Два клиента первичной настройки Kaname нужны для разных ролей входа и публикации OAuth. Удалён дублирующий Certificate `tls-kaname-bootstrap-seeder-client` из `prt-kaname`. Сертификат `tls-iori-oauth-bootstrap-to-kaname-client` в `prt-iori` обслуживает тот же субъект.
+Клиент `tls-iori-registration-to-kaname-client` выполняет чтение регистрации от имени отдельного субъекта API. Две пары первичной настройки OAuth относятся к серверному контроллеру платформы в `prt-openbao`. Сверку начального WAL ведёт постоянный `iori-controller` с `--wal-controller`, а TLS-сервис текущего чтения остаётся в `iori-proxy`. [Проекции WAL](../../deploy/iori/templates/wal-owner.yaml) · [Цикл контроллера](../../deploy/iori/templates/assignment-controller.yaml)
+
+### V3 и nativeJobs
+
+При включённом профиле V3 миграций PostgreSQL и `nativeJobs` чарт добавляет в `prt-iori` отдельный `Certificate/tls-iori-api-migration-approval-signer` от `iori-signing` для подписи решения пользователя о миграции. В изменении `a9829a91` ключ `tls.key` проецируется только в основной контейнер `iori-api` через выделенный read-only volume по пути `/var/run/iori/database-migration-approval/migration-approval.seed`. Контроллер получает открытый ключ `iori-api-migration-approval.ed25519` через проекцию публичных данных. Эта дополнительная пара учитывается отдельно от приведённых чисел `64` и `90`. [Условие выпуска](../../deploy/platform/shared/templates/certificates.yaml) · [Чтение открытого ключа в контроллере](../../internal/apiconfig/assignment_native_job_migration.go)
 
 ## Остальные службы базового профиля
 
-Среди 64 системных сертификатов базового профиля 32 клиентских, 19 серверных, 3 с обоими назначениями, 9 для подписи и 1 CA. Для 62 рабочих сертификатов цепочки сходятся к единому корню OpenBao. Два объекта для первого старта в `prt-openbao` образуют отдельную начальную цепочку.
+Среди 64 системных сертификатов базового профиля 33 клиентских, 18 серверных, 3 с обоими назначениями, 9 для подписи и 1 CA. Для 62 рабочих сертификатов цепочки сходятся к единому корню OpenBao через 23 промежуточных CA. Два объекта для первого старта в `prt-openbao` образуют отдельную начальную цепочку.
 
-Вне `prt-iori` у 17 объектов имена Secret и Certificate различаются. Таблица перечисляет выходные Secret для проверки установленных потребителей.
+Таблица перечисляет выходные Secret для проверки потребителей за пределами `prt-iori`.
 
 | Namespace | Certificate | Роль | Secret |
 |---|---|---|---|
@@ -146,21 +153,20 @@ python3 -IB scripts/verify-kind-pki.py --context kind-iori-rollout
 | `prt-kyverno` | `tls-kyverno-cleanup-server` | Сервер | `kyverno-cleanup-controller.prt-kyverno.svc.kyverno-tls-pair` |
 | `prt-observability` | `tls-iori-observability-query-server` | Сервер | совпадает |
 | `prt-observability` | `tls-victoria-operator-webhook-server` | Сервер | `iori-victoria-operator-validation` |
-| `prt-oci-publish` | `tls-application-publisher-server` | Сервер | совпадает |
+| `prt-oci-publish` | `tls-application-publisher-client` | Клиент канала импорта | совпадает |
 | `prt-oci-publish` | `tls-iori-application-publisher-signer` | Подпись | `tls-application-publisher` |
+| `prt-oci-publish` | `tls-iori-launch-publisher-signer` | Подпись | `tls-launch-publisher` |
 | `prt-openbao` | `tls-iori-managed-https-issuer-server` | Сервер | совпадает |
+| `prt-openbao` | `tls-iori-bootstrap-to-kaname-client` | Клиент регистрации OAuth | совпадает |
+| `prt-openbao` | `tls-iori-oauth-bootstrap-to-kaname-client` | Клиент выпуска токена для OAuth | совпадает |
 | `prt-openbao` | `tls-openbao-bootstrap-ca` | Удостоверяющий центр | `iori-kind-openbao-ca` |
 | `prt-openbao` | `tls-openbao-bootstrap-server` | Сервер | `openbao-tls` |
+| `prt-openbao` | `tls-openbao-platform-to-kaname-postgres-client` | Клиент чтения публичной квитанции модели Kaname | совпадает |
 | `prt-openbao` | `tls-openbao-server` | Сервер | совпадает |
-| `prt-zot` | `tls-iori-launch-publisher-signer` | Подпись | `tls-launch-publisher` |
 | `prt-zot` | `tls-zot-server` | Сервер | совпадает |
 
-В профиле Kaname `tls-kaname-postgres-server` обслуживает PostgreSQL. Четыре сертификата для подключения к PostgreSQL соответствуют ролям репликации, миграции, исполнения и записи. Клиент репликации принадлежит CNPG. Стадии публикации используют отдельный сертификат `role-writer`. Внутри API Kaname пул записи наследует TLS основного пула. [Правило PostgreSQL](../../deploy/kind-mvp/prerequisites/kaname/templates/postgresql.yaml) разрешает `kaname_runtime` вход от имени `kaname_role_writer`. Разделение этих двух SQL-логинов внутри API ограничено.
+Постоянный `openbao-platform-controller` монтирует обе пары OAuth и отдельную пару PostgreSQL для `kaname_publication_reader`. Канонический `kaname-migrator` использует роли мигратора и записи при публикации моделей. Клиент репликации принадлежит CNPG. PostgreSQL также допускает внутри API Kaname вход `kaname_runtime` в роль `kaname_role_writer` через карту `kaname_writer`. [Проекции контроллера OpenBao](../../deploy/platform/openbao/templates/platform-controller.yaml) · [Публикация модели](../../deploy/platform/kaname/templates/_publication.tpl) · [Правило PostgreSQL](../../deploy/platform/kaname/templates/postgresql.yaml)
 
 ## Границы проверки
 
-Проверка серверных соединений сверяет сертификаты слушателей. Для 27 клиентских пар базового профиля в `prt-iori` инвентарь закрепляет имена, профили и выходные Secret. Аутентификацию клиентских соединений проверяют сценарии приложений.
-
-В [профилях выдачи](../../deploy/kind-mvp/prerequisites/helm/bao-certificates/files/inventory.yaml) двум издателям образов задано назначение `CodeSigning`. У четырёх подписантов Iori и `tls-kaname-bootstrap-signer` задано `DigitalSignature`, расширение EKU отсутствует. Само отсутствие EKU не исключает TLS. Клиенты и серверы должны проверять удостоверение своего контрагента, включая ожидаемую роль, имя или URI. Разные политики двух Agent [контроллера OpenBao](../../deploy/kind-mvp/prerequisites/helm/bao-platform-controller/templates/controller.yaml) ограничивают действия на стороне OpenBao. Одному процессу контроллера доступны оба сокета.
-
-Для пакета, у которого SHA-256 файла `SHA256SUMS` равен `bf771b4a1815349958156ddb7294e163542a2067f830ffee3792b0594138d9a3`, ранее проверены чистая установка с профилем `iori-base` и ссылки на установленные удостоверения. В том прогоне было 59 сертификатов и 17 слушателей API и proxy.
+Инвентарь закрепляет роль каждого сертификата, ожидаемый SAN и выходной Secret. Сертификатам двух издателей образов задано назначение `CodeSigning`. Для подписей API, контроллера, proxy и Kaname действуют отдельные проверки подписи и открытого ключа. Для TLS компоненты сверяют CA и ожидаемое имя или URI. [Профили выдачи](../../deploy/kind-mvp/prerequisites/helm/bao-certificates/files/inventory.yaml)
