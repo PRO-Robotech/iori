@@ -16,6 +16,8 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/PRO-Robotech/corelib/httpbody"
+
 	"github.com/PRO-Robotech/iori/internal/databaseidentity"
 	"github.com/PRO-Robotech/iori/internal/dborderbridge"
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
@@ -80,7 +82,7 @@ func (d databasePublicationDirectory) attach(server *http.Server) error {
 	other := server.Handler
 	server.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.RequestURI == dborderbridge.NativePublicationConfirmationPath || r.RequestURI == kindidentity.BaoDatabasePublicationActivationPath ||
-			r.RequestURI == kindidentity.BaoDatabaseEnrollmentReportPath || r.RequestURI == kindidentity.BaoDatabaseInitialBindingPath ||
+			r.RequestURI == kindidentity.BaoDatabaseInitialBindingPath ||
 			databaseOwnerPeerIdentity(d.peer.PeerURI, d.peer.PeerSPKI, r.TLS) {
 			d.serve(w, r)
 			return
@@ -104,8 +106,6 @@ func (d databasePublicationDirectory) serve(w http.ResponseWriter, r *http.Reque
 	case dborderbridge.NativePublicationConfirmationPath:
 	case kindidentity.BaoDatabaseInitialBindingPath:
 		limit = kindidentity.BaoDatabaseInitialBindingLimit
-	case kindidentity.BaoDatabaseEnrollmentReportPath:
-		limit = kindidentity.BaoDatabaseEnrollmentReportLimit
 	case kindidentity.BaoDatabasePublicationActivationPath:
 		if d.writers.activation == nil {
 			w.WriteHeader(http.StatusForbidden)
@@ -126,6 +126,10 @@ func (d databasePublicationDirectory) serve(w http.ResponseWriter, r *http.Reque
 		w.WriteHeader(http.StatusUnsupportedMediaType)
 		return
 	}
+	if httpbody.Cap(w, r, limit) {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
 	deadline := started.Add(dborderowner.DatabaseProviderProbeLifetime)
 	if expiry := r.TLS.PeerCertificates[0].NotAfter; expiry.Before(deadline) {
 		deadline = expiry
@@ -137,7 +141,7 @@ func (d databasePublicationDirectory) serve(w http.ResponseWriter, r *http.Reque
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
-	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
+	raw, err := io.ReadAll(r.Body)
 	if err != nil || len(r.Trailer) != 0 {
 		w.WriteHeader(http.StatusBadRequest)
 		return
@@ -147,10 +151,6 @@ func (d databasePublicationDirectory) serve(w http.ResponseWriter, r *http.Reque
 		defer func() { <-d.slots }()
 	default:
 		w.WriteHeader(http.StatusServiceUnavailable)
-		return
-	}
-	if r.RequestURI == kindidentity.BaoDatabaseEnrollmentReportPath {
-		d.serveEnrollmentReport(ctx, w, r, raw, started)
 		return
 	}
 	if r.RequestURI == kindidentity.BaoDatabaseInitialBindingPath {

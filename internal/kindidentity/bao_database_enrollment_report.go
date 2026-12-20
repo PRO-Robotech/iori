@@ -50,6 +50,26 @@ type BaoDatabaseEnrollmentReportResponse struct {
 	Observation BaoDatabaseEnrollmentReportObservation `json:"observation"`
 }
 
+// BaoDatabaseEnrollmentSubmission acknowledges only durable receipt of the
+// public witness. The writer must independently examine the OpenBao provider.
+type BaoDatabaseEnrollmentSubmission struct {
+	Nonce         string            `json:"nonce"`
+	ReceiptSHA256 [sha256.Size]byte `json:"receiptSha256"`
+	State         string            `json:"state"`
+}
+
+func (r BaoDatabaseEnrollmentReportRequest) Submission() BaoDatabaseEnrollmentSubmission {
+	state := "pending"
+	if !r.FoundationAudit.Available {
+		state = "revoked"
+	}
+	return BaoDatabaseEnrollmentSubmission{Nonce: r.Nonce, ReceiptSHA256: r.FoundationAudit.ReceiptSHA256, State: state}
+}
+
+func (r BaoDatabaseEnrollmentReportRequest) MatchesCurrentAssignment(current DatabaseEnrollmentConfirmation) bool {
+	return r.Assignment.sameAssignment(current)
+}
+
 func (r BaoDatabaseEnrollmentReportRequest) Valid(now time.Time) bool {
 	receipt := r.Receipt
 	digest, err := DatabaseEnrollmentReceiptSHA256(receipt)
@@ -186,6 +206,47 @@ func sendBaoDatabaseEnrollmentReport(ctx context.Context, receipt DatabaseEnroll
 	timeout time.Duration, confirm BaoDatabaseEnrollmentConfirmationSource,
 	post func(context.Context, BaoDatabaseEnrollmentReportRequest) (BaoDatabaseEnrollmentReportResponse, error),
 ) error {
+	return sendBaoDatabaseEnrollmentWitness(ctx, receipt, serverSPKI, timeout, confirm,
+		func(ctx context.Context, request BaoDatabaseEnrollmentReportRequest, started time.Time) (time.Time, error) {
+			reply, err := post(ctx, request)
+			if err != nil || !reply.Valid(request, started, time.Now()) {
+				return time.Time{}, dborderowner.ErrUnavailable
+			}
+			return reply.Observation.Assignment.ValidUntil, nil
+		})
+}
+
+func newBaoDatabaseEnrollmentSubmissionClient(scope dborderowner.Scope, transport ownerhttp.Config, serverSPKI [sha256.Size]byte,
+	confirm BaoDatabaseEnrollmentConfirmationSource,
+) (func(context.Context, DatabaseEnrollmentReceipt) error, error) {
+	if !dborderbridge.ValidNativePublicationScope(scope) || confirm == nil || serverSPKI == ([sha256.Size]byte{}) ||
+		serverSPKI == transport.PeerSPKISHA256 {
+		return nil, dborderowner.ErrInvalid
+	}
+	client, timeout, err := newDatabaseEnrollmentDirectoryClient(transport, BaoDatabaseEnrollmentReportPath, BaoDatabaseEnrollmentReportLimit)
+	if err != nil {
+		return nil, err
+	}
+	return func(ctx context.Context, receipt DatabaseEnrollmentReceipt) error {
+		if receipt.Scope != scope || receipt.Version != DatabaseEnrollmentKubernetesVersion {
+			return dborderowner.ErrDenied
+		}
+		return sendBaoDatabaseEnrollmentWitness(ctx, receipt, serverSPKI, timeout, confirm,
+			func(ctx context.Context, request BaoDatabaseEnrollmentReportRequest, _ time.Time) (time.Time, error) {
+				var reply BaoDatabaseEnrollmentSubmission
+				if err := postBaoDatabaseControllerPacket(ctx, client, request, &reply); err != nil ||
+					reply != request.Submission() || reply.State != "pending" {
+					return time.Time{}, dborderowner.ErrUnavailable
+				}
+				return request.Assignment.ValidUntil, nil
+			})
+	}, nil
+}
+
+func sendBaoDatabaseEnrollmentWitness(ctx context.Context, receipt DatabaseEnrollmentReceipt, serverSPKI [sha256.Size]byte,
+	timeout time.Duration, confirm BaoDatabaseEnrollmentConfirmationSource,
+	post func(context.Context, BaoDatabaseEnrollmentReportRequest, time.Time) (time.Time, error),
+) error {
 	if ctx == nil || ctx.Err() != nil {
 		return dborderowner.ErrUnavailable
 	}
@@ -215,11 +276,11 @@ func sendBaoDatabaseEnrollmentReport(ctx context.Context, receipt DatabaseEnroll
 	if attempt.Err() != nil || !request.Valid(sent) {
 		return dborderowner.ErrUnavailable
 	}
-	reply, err := post(attempt, request)
-	if err != nil || !reply.Valid(request, sent, time.Now()) {
+	until, err := post(attempt, request, sent)
+	if err != nil {
 		return dborderowner.ErrUnavailable
 	}
-	recheck, stop := context.WithDeadline(attempt, reply.Observation.Assignment.ValidUntil)
+	recheck, stop := context.WithDeadline(attempt, until)
 	defer stop()
 	afterStarted := time.Now()
 	after, err := confirm(recheck, scope, receipt.Generation)

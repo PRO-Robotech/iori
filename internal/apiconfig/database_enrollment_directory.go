@@ -14,8 +14,9 @@ import (
 )
 
 type databaseEnrollmentDirectoryProfile struct {
-	ClientCAFile     string `json:"clientCaFile"`
-	ClientSPKISHA256 string `json:"clientSpkiSha256"`
+	ClientCAFile      string `json:"clientCaFile"`
+	ClientSPKISHA256  string `json:"clientSpkiSha256"`
+	OpenBaoSPKISHA256 string `json:"openBaoSpkiSha256"`
 }
 
 func (c Config) loadDatabaseEnrollmentDirectory(projection *apiruntime.VaultProjectionAuthorityConfig) (*apiruntime.DatabaseEnrollmentDirectoryConfig, error) {
@@ -33,9 +34,13 @@ func (c Config) loadDatabaseEnrollmentDirectory(projection *apiruntime.VaultProj
 	if err != nil || pin == ([sha256.Size]byte{}) {
 		return nil, errors.New("database enrollment directory requires a pinned platform client SPKI")
 	}
+	baoPin, err := ownerFingerprint(profile.OpenBaoSPKISHA256)
+	if err != nil || baoPin == ([sha256.Size]byte{}) || baoPin == pin {
+		return nil, errors.New("database enrollment directory requires a separate pinned OpenBao server SPKI")
+	}
 	ca, err := readMaterial(profile.ClientCAFile, maxCertificateSize, false)
 	if err != nil {
 		return nil, fmt.Errorf("load database enrollment client CA: %w", err)
 	}
-	return &apiruntime.DatabaseEnrollmentDirectoryConfig{ClientCA: ca, ClientSPKI: pin}, nil
+	return &apiruntime.DatabaseEnrollmentDirectoryConfig{ClientCA: ca, ClientSPKI: pin, OpenBaoSPKI: baoPin}, nil
 }

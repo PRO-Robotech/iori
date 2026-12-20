@@ -56,6 +56,18 @@ func (w BaoDatabaseFoundationAuditWitness) ValidForProvider(query dbordereffect.
 		!now.Before(w.ObservedAt) && now.Before(w.ValidUntil())
 }
 
+// ValidForEnrollmentReadback joins a submitted audit witness to the receipt
+// reconstructed independently by the installed controller.
+func (w BaoDatabaseFoundationAuditWitness) ValidForEnrollmentReadback(receipt DatabaseEnrollmentReceipt, digest, server [sha256.Size]byte,
+	assignment DatabaseEnrollmentConfirmation, now time.Time,
+) bool {
+	return w.Available && jwsv1.ValidJTI(w.ReportNonce) && w.DeviceID == databaseBindingAuditDevice &&
+		w.Namespace == receipt.Namespace && w.NamespaceID == receipt.NamespaceID &&
+		w.BindingMount == receipt.BindingMount && w.BindingAccessor == receipt.BindingAccessor &&
+		w.matches(digest, server, assignment) && assignment.Scope == receipt.Scope && assignment.EnrollmentGeneration == receipt.Generation &&
+		!now.Before(w.ObservedAt) && now.Before(w.ValidUntil()) && now.Before(assignment.ValidUntil)
+}
+
 func (w BaoDatabaseFoundationAuditWitness) validForReport(request BaoDatabaseEnrollmentReportRequest, digest [sha256.Size]byte,
 	now time.Time,
 ) bool {

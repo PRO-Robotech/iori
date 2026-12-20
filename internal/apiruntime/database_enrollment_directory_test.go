@@ -31,7 +31,9 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	"github.com/PRO-Robotech/iori/internal/databaseidentity"
 	"github.com/PRO-Robotech/iori/internal/dborderbridge"
+	"github.com/PRO-Robotech/iori/internal/dbordereffect"
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
 	"github.com/PRO-Robotech/iori/internal/kindidentity"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
@@ -63,12 +65,28 @@ func TestDatabaseEnrollmentDirectoryHTTPS(t *testing.T) {
 		t.Fatal(err)
 	}
 	var reads atomic.Int32
+	var reports atomic.Int32
 	var changeIdentity, deferScope atomic.Bool
 	authority := &databaseEnrollmentAuthority{
 		installation: scope.InstallationID, controller: "service_account:" + controller,
 		workload: dborderbridge.InstallationWorkloadTarget{TargetID: targetID, ComponentID: "web", RequiredPlatforms: []string{"linux/amd64"}},
 		cluster:  current.LiveWorkloadIdentity.ClusterId, audience: current.LiveWorkloadIdentity.Audience,
 		cursor: cursor, directory: directory, slots: make(chan struct{}, 4),
+		openBaoSPKI: sha256.Sum256([]byte("the installed OpenBao server")),
+		submitReport: func(_ context.Context, w store.DatabaseEnrollmentWitness) error {
+			if w.InstallationID != scope.InstallationID || w.Address != scope.Address || w.EnrollmentGeneration != generation ||
+				w.Revision != 7 || w.AssignmentGeneration != 1 || w.WALGeneration != 4 || w.ReceiptSHA256 == ([sha256.Size]byte{}) ||
+				w.ObservedAt.IsZero() || !w.ObservedAt.Before(w.SubmitUntil) {
+				return store.ErrDatabaseEnrollmentWitnessConflict
+			}
+			var witness kindidentity.BaoDatabaseFoundationAuditWitness
+			if json.Unmarshal(w.Payload, &witness) != nil || witness.Available != w.Available ||
+				witness.ReceiptSHA256 != w.ReceiptSHA256 || witness.ReportNonce != w.Nonce {
+				return store.ErrDatabaseEnrollmentWitnessConflict
+			}
+			reports.Add(1)
+			return nil
+		},
 		target: func(_ context.Context, a store.Address) (*ioriv1.ControllerTarget, error) {
 			if a != scope.Address {
 				return nil, dborderowner.ErrDenied
@@ -152,6 +170,64 @@ func TestDatabaseEnrollmentDirectoryHTTPS(t *testing.T) {
 		t.Fatalf("confirmed a federation that changed across readback: %v", err)
 	}
 	changeIdentity.Store(false)
+	reportTransport := transport
+	reportTransport.Path = kindidentity.BaoDatabaseEnrollmentReportPath
+	reportTransport.Timeout = 3 * time.Second
+	reportTransport.RequestLimit = kindidentity.BaoDatabaseEnrollmentReportLimit
+	reportTransport.ResponseLimit = kindidentity.BaoDatabaseEnrollmentReportLimit
+	reportClient, err := ownerhttp.New(reportTransport)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, available := range []bool{true, false} {
+		current, err := confirm(t.Context(), scope, generation)
+		if err != nil {
+			t.Fatal(err)
+		}
+		request := enrollmentSubmissionRequest(t, current, authority.openBaoSPKI, available)
+		wire, err := json.Marshal(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := reportClient.Post(t.Context(), wire)
+		var got kindidentity.BaoDatabaseEnrollmentSubmission
+		if err != nil || json.Unmarshal(raw, &got) != nil || got != request.Submission() {
+			t.Fatalf("incorrect enrollment submission acknowledgment: %+v, %v", got, err)
+		}
+	}
+	wrong, err := confirm(t.Context(), scope, generation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrong.AssignmentRevision--
+	request := enrollmentSubmissionRequest(t, wrong, authority.openBaoSPKI, true)
+	packet, err := json.Marshal(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, status, err := reportClient.PostStatus(t.Context(), packet); err != nil ||
+		status != http.StatusServiceUnavailable || reports.Load() != 2 {
+		t.Fatalf("a stale assignment reached durable submission: %d, %v", status, err)
+	}
+	for _, declared := range []int64{kindidentity.BaoDatabaseEnrollmentReportLimit + 1, -1} {
+		limit := kindidentity.BaoDatabaseEnrollmentReportLimit
+		data := bytes.NewReader(bytes.Repeat([]byte{' '}, limit+1))
+		req := httptest.NewRequest(http.MethodPost, kindidentity.BaoDatabaseEnrollmentReportPath, data)
+		req.ContentLength = declared
+		req.Header.Set("Content-Type", "application/json")
+		req.TLS = &tls.ConnectionState{Version: tls.VersionTLS13, HandshakeComplete: true,
+			PeerCertificates: []*x509.Certificate{platform.Leaf},
+			VerifiedChains:   [][]*x509.Certificate{{platform.Leaf, platformCA.Leaf}}}
+		response := enrollmentDeadlineRecorder{httptest.NewRecorder()}
+		authority.ServeHTTP(response, req)
+		wantUnread := 0
+		if declared > 0 {
+			wantUnread = int(declared)
+		}
+		if response.Code != http.StatusBadRequest || response.Body.Len() != 0 || data.Len() != wantUnread || reports.Load() != 2 {
+			t.Fatalf("declared size %d reached submission or returned HTTP %d with %d bytes unread", declared, response.Code, data.Len())
+		}
+	}
 	deferScope.Store(true)
 	if got, err := work(t.Context()); got != nil || !errors.Is(err, dborderowner.ErrUnavailable) || position == "" {
 		t.Fatalf("temporary scope failure blocked scan progress: %+v, %v", got, err)
@@ -202,6 +278,7 @@ func TestDatabaseEnrollmentDirectoryHTTPS(t *testing.T) {
 	wantStatus(candidate, http.MethodPost, "/projection", body, "", http.StatusNoContent)
 	wantStatus(platform, http.MethodPost, "/projection", body, "", http.StatusNotFound)
 	wantStatus(candidate, http.MethodPost, path, body, "", http.StatusForbidden)
+	wantStatus(candidate, http.MethodPost, kindidentity.BaoDatabaseEnrollmentReportPath, packet, "", http.StatusForbidden)
 	wantStatus(platform, http.MethodGet, path, body, "", http.StatusMethodNotAllowed)
 	wantStatus(platform, http.MethodPost, path+"?scope=other", body, "", http.StatusNotFound)
 	wantStatus(platform, http.MethodPost, path, body, "Bearer synthetic", http.StatusForbidden)
@@ -221,6 +298,50 @@ func TestDatabaseEnrollmentDirectoryHTTPS(t *testing.T) {
 		if got, err := post(cert, http.MethodPost, path, body, ""); err == nil || got != 0 {
 			t.Fatalf("TLS accepted an unauthorized chain, pin or URI: certificate %v, status %d", cert.Leaf.SerialNumber, got)
 		}
+	}
+}
+
+type enrollmentDeadlineRecorder struct{ *httptest.ResponseRecorder }
+
+func (enrollmentDeadlineRecorder) SetReadDeadline(time.Time) error { return nil }
+
+func enrollmentSubmissionRequest(t *testing.T, fact kindidentity.DatabaseEnrollmentConfirmation, server [sha256.Size]byte,
+	available bool,
+) kindidentity.BaoDatabaseEnrollmentReportRequest {
+	t.Helper()
+	scope, generation := fact.Scope, fact.EnrollmentGeneration
+	names, err := dbordereffect.DatabaseEnrollmentNames(scope, generation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest, planDigest, err := kindidentity.DatabaseKubernetesEnrollmentManifest(scope, generation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	receipt := kindidentity.DatabaseEnrollmentReceipt{Version: kindidentity.DatabaseEnrollmentKubernetesVersion, Scope: scope,
+		Generation: generation, Namespace: names.Namespace, NamespaceID: "vault-namespace",
+		PrimaryMount: databaseidentity.OpenBaoPrimaryMount, PrimaryAccessor: "kv_primary",
+		BindingMount: databaseidentity.OpenBaoBindingMount, BindingAccessor: "kv_binding",
+		AuthMount: kindidentity.FoundationAuthMount, AuthMountAccessor: "auth_kubernetes_enrolled",
+		OrderPrefix: names.OrderPrefix, PlanSHA256: planDigest, Kubernetes: &manifest}
+	digest, err := kindidentity.DatabaseEnrollmentReceiptSHA256(receipt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	basis := fact
+	basis.ObservedAt, basis.ValidUntil = time.Time{}, time.Time{}
+	body, err := json.Marshal(basis)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nonce := uuid.NewString()
+	return kindidentity.BaoDatabaseEnrollmentReportRequest{Version: receipt.Version, Nonce: nonce, Receipt: receipt,
+		Assignment: fact, OpenBaoServerSPKISHA256: server,
+		FoundationAudit: kindidentity.BaoDatabaseFoundationAuditWitness{ReportNonce: nonce, DeviceID: "mvp",
+			Namespace: receipt.Namespace, NamespaceID: receipt.NamespaceID, BindingMount: receipt.BindingMount, BindingAccessor: receipt.BindingAccessor,
+			ReceiptSHA256: digest, OpenBaoServerSPKISHA256: server, ObservedAt: time.Now().UTC(), Available: available,
+			AssignmentSHA256: sha256.Sum256(append([]byte("iori/database/openbao/foundation-audit-assignment/v2\x00"), body...)),
+		},
 	}
 }
 

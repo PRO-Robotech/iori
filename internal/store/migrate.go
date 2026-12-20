@@ -140,6 +140,9 @@ var managedHTTPSIssuersSQL string
 //go:embed migrations/20261220214500_cnpg_kind_writer_fence.sql
 var cnpgKindWriterFenceSQL string
 
+//go:embed migrations/20261220221000_database_enrollment_witnesses.sql
+var databaseEnrollmentWitnessesSQL string
+
 const (
 	migrationLock                    int64 = 0x694f52494d494752
 	vaultPublishedInventoryVersion         = 20261207130000
@@ -197,6 +200,7 @@ var migrations = []migration{
 	{20261220193000, applicationImageImportCleanupSQL},
 	{20261220213000, managedHTTPSIssuersSQL},
 	{20261220214500, cnpgKindWriterFenceSQL},
+	{20261220221000, databaseEnrollmentWitnessesSQL},
 }
 
 // Migrate applies pending embedded schema migrations using an administrative connection.

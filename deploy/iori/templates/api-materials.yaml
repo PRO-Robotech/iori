@@ -46,7 +46,8 @@
   {{- $pins := include "iori.databaseOpenBaoV2EndpointPins" . | mustFromJson }}
   {{- $_ := set $config "databaseEnrollmentDirectory" (dict
        "clientCaFile" "/var/run/iori/api/database-enrollment-client-ca.crt"
-       "clientSpkiSha256" (get $pins "openbao-platform-database-client.spki.sha256")) }}
+       "clientSpkiSha256" (get $pins "openbao-platform-database-client.spki.sha256")
+       "openBaoSpkiSha256" (get $pins "openbao-server.spki.sha256")) }}
 {{- end }}
 {{- $platform := get $config "platform" | default dict }}
 {{- $evidence := get $platform "evidence" | default dict }}

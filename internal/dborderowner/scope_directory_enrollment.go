@@ -153,21 +153,52 @@ type scopeEnrollmentSnapshot struct {
 }
 
 func (d *ScopeEnrollmentDirectory) lookup(ctx context.Context, scope Scope) (scopeEnrollmentSnapshot, error) {
-	const query = `SELECT outcome, COALESCE(openbao_enrollment_generation::text, '')
-		FROM iori_db_order.lookup_scope_directory_enrollment($1,$2,$3,$4,$5)`
 	var snapshot scopeEnrollmentSnapshot
 	err := store.WithWALApproval(ctx, d.pool, d.wal, pgx.ReadCommitted, pgx.ReadOnly, func(tx pgx.Tx, approval store.WALApproval) (bool, error) {
-		var outcome string
-		err := tx.QueryRow(ctx, query, scopeArgs(scope)...).Scan(&outcome, &snapshot.generation)
-		if err != nil || !((outcome == "ok" && jwsv1.ValidJTI(snapshot.generation)) ||
-			(outcome == "not_found" && snapshot.generation == "")) {
-			return false, ErrUnavailable
-		}
+		var err error
+		snapshot.generation, err = readScopeEnrollmentGeneration(ctx, tx, scope)
 		snapshot.approval = approval
-		return true, nil
+		return err == nil, err
 	})
 	if err != nil {
 		return scopeEnrollmentSnapshot{}, ErrUnavailable
 	}
 	return snapshot, nil
+}
+
+// LockCurrentPair keeps the exact live native pair stable through the
+// caller's witness transaction. It uses the same shared lifecycle lock as
+// Resolve and must run within the central API's read-committed SQL session.
+func (d *ScopeEnrollmentDirectory) LockCurrentPair(ctx context.Context, tx pgx.Tx, scope Scope, generation string) error {
+	if ctx == nil || tx == nil || scope.InstallationID != d.installation || !scope.valid() || !jwsv1.ValidJTI(generation) {
+		return ErrDenied
+	}
+	const query = `SELECT iori_db_order.lock_scope_enrollment_witness_pair($1,$2,$3,$4,$5,$6)`
+	var exact bool
+	if err := tx.QueryRow(ctx, query, append(scopeArgs(scope), generation)...).Scan(&exact); err != nil || !exact {
+		return ErrUnavailable
+	}
+	return nil
+}
+
+func (d *ScopeEnrollmentDirectory) CheckWitnessRuntime(ctx context.Context) error {
+	const query = `SELECT current_user = session_user AND session_user = 'iori_api'
+		AND pg_catalog.has_function_privilege(pg_catalog.to_regprocedure(
+			'iori_db_order.lock_scope_enrollment_witness_pair(text,text,text,text,text,uuid)'), 'EXECUTE')`
+	var ready bool
+	if err := d.pool.QueryRow(ctx, query).Scan(&ready); err != nil || !ready {
+		return ErrUnavailable
+	}
+	return nil
+}
+
+func readScopeEnrollmentGeneration(ctx context.Context, tx pgx.Tx, scope Scope) (string, error) {
+	const query = `SELECT outcome, COALESCE(openbao_enrollment_generation::text, '')
+		FROM iori_db_order.lookup_scope_directory_enrollment($1,$2,$3,$4,$5)`
+	var outcome, generation string
+	err := tx.QueryRow(ctx, query, scopeArgs(scope)...).Scan(&outcome, &generation)
+	if err != nil || !((outcome == "ok" && jwsv1.ValidJTI(generation)) || (outcome == "not_found" && generation == "")) {
+		return "", ErrUnavailable
+	}
+	return generation, nil
 }

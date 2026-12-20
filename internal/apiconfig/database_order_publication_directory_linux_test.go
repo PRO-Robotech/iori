@@ -16,6 +16,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -126,6 +127,28 @@ func TestDatabasePublicationDirectoryMTLS(t *testing.T) {
 		}
 	}
 	path := dborderbridge.NativePublicationConfirmationPath
+	handler, err := newDatabasePublicationDirectory(cfg.InstallationID, *cfg.PublicationPeer, cfg.Provider, cfg.AdmissionPeer, sessions)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, declared := range []int64{dborderbridge.NativePublicationConfirmationLimit + 1, -1} {
+		data := bytes.NewReader(bytes.Repeat([]byte{' '}, dborderbridge.NativePublicationConfirmationLimit+1))
+		req := httptest.NewRequest(http.MethodPost, path, data)
+		req.ContentLength = declared
+		req.Header.Set("Content-Type", "application/json")
+		req.TLS = &tls.ConnectionState{Version: tls.VersionTLS13, HandshakeComplete: true,
+			PeerCertificates: []*x509.Certificate{transport.ClientCertificate.Leaf},
+			VerifiedChains:   [][]*x509.Certificate{{transport.ClientCertificate.Leaf}}}
+		response := publicationDeadlineRecorder{httptest.NewRecorder()}
+		handler.serve(response, req)
+		wantUnread := 0
+		if declared > 0 {
+			wantUnread = int(declared)
+		}
+		if response.Code != http.StatusBadRequest || response.Body.Len() != 0 || data.Len() != wantUnread {
+			t.Fatalf("declared size %d returned HTTP %d with %d bytes unread", declared, response.Code, data.Len())
+		}
+	}
 	post(metadata, path, packet, http.StatusForbidden)
 	post(admission, path, packet, http.StatusForbidden)
 	post(impostor, path, packet, 0)
@@ -168,6 +191,10 @@ func TestDatabasePublicationDirectoryMTLS(t *testing.T) {
 		t.Fatalf("expected the replacement writer and two independent decision reads, got %d", reads.Load())
 	}
 }
+
+type publicationDeadlineRecorder struct{ *httptest.ResponseRecorder }
+
+func (publicationDeadlineRecorder) SetReadDeadline(time.Time) error { return nil }
 
 func TestDatabasePublicationDirectoryDiscardsReadDuringWithdrawal(t *testing.T) {
 	f := newNativeProviderSourceFixture(t)

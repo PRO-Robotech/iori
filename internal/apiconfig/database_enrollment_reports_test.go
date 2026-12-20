@@ -325,6 +325,74 @@ func TestDatabaseEnrollmentReportsScopesV2AuditWitnessAndRevocation(t *testing.T
 	})
 }
 
+func TestSubmittedDatabaseEnrollmentNeedsIndependentLiveReadAfterRestart(t *testing.T) {
+	fact := newDatabaseEnrollmentReportReadback(t)
+	receipt := &fact.Receipt
+	manifest, digest, err := kindidentity.DatabaseKubernetesEnrollmentManifest(receipt.Scope, receipt.Generation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	receipt.Version, receipt.Kubernetes, receipt.PlanSHA256 = kindidentity.DatabaseEnrollmentKubernetesVersion, &manifest, digest
+	receipt.AuthMount, receipt.AuthMountAccessor = kindidentity.FoundationAuthMount, "auth_kubernetes_one"
+	receipt.IssuerSPKI, receipt.Identities, fact.IssuerSPKISHA256 = "", nil, [sha256.Size]byte{}
+	request := databaseEnrollmentV2ReportTestRequest(t, fact, "8d78bbfb-2615-4845-a8cf-6adf471efa12", true)
+	persisted, err := json.Marshal(request.FoundationAudit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope, generation := receipt.Scope, receipt.Generation
+	var providerUnavailable, revokeDuringRead, changedReceipt bool
+	observations := 0
+	makeReader := func() *DatabaseEnrollmentReports {
+		t.Helper()
+		api, err := newDatabaseEnrollmentReports(scope.InstallationID,
+			func(_ context.Context, _ dborderowner.Scope, _ string) (DatabaseEnrollmentReportReadback, error) {
+				observations++
+				if providerUnavailable {
+					return DatabaseEnrollmentReportReadback{}, dborderowner.ErrUnavailable
+				}
+				if revokeDuringRead {
+					persisted = nil
+				}
+				current := databaseEnrollmentReportTestFresh(fact)
+				if changedReceipt {
+					current.Receipt.NamespaceID = "different-incarnation"
+				}
+				return current, nil
+			}, kindidentity.DatabaseEnrollmentKubernetesVersion)
+		if err != nil {
+			t.Fatal(err)
+		}
+		api.readWitness = func(_ context.Context, requested dborderowner.Scope, uuid string) ([]byte, error) {
+			if requested != scope || uuid != generation {
+				return nil, dborderowner.ErrDenied
+			}
+			return persisted, nil
+		}
+		return api
+	}
+	if live, err := makeReader().Read(t.Context(), scope, generation); err != nil || live.Receipt.NamespaceID != receipt.NamespaceID || observations != 1 {
+		t.Fatalf("pending witness did not independently verify the current provider: %v", err)
+	}
+	providerUnavailable = true
+	if _, err := makeReader().Read(t.Context(), scope, generation); !errors.Is(err, dborderowner.ErrUnavailable) || observations != 2 {
+		t.Fatalf("restart reused a verification while the provider was unavailable: %v", err)
+	}
+	providerUnavailable = false
+	changedReceipt = true
+	if _, err := makeReader().Read(t.Context(), scope, generation); !errors.Is(err, dborderowner.ErrDenied) {
+		t.Fatalf("accepted a different OpenBao incarnation: %v", err)
+	}
+	changedReceipt = false
+	revokeDuringRead = true
+	if _, err := makeReader().Read(t.Context(), scope, generation); !errors.Is(err, dborderowner.ErrUnavailable) {
+		t.Fatalf("a revocation racing live verification was lost: %v", err)
+	}
+	if _, err := makeReader().Read(t.Context(), scope, generation); !errors.Is(err, dborderowner.ErrUnavailable) || observations != 4 {
+		t.Fatalf("revoked witness reached the provider after restart: %v", err)
+	}
+}
+
 func databaseEnrollmentV2ReportTestRequest(t *testing.T, fact DatabaseEnrollmentReportReadback, nonce string,
 	available bool,
 ) kindidentity.BaoDatabaseEnrollmentReportRequest {

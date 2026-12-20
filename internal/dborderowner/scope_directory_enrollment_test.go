@@ -21,6 +21,9 @@ import (
 //go:embed scope_directory_enrollment.sql
 var scopeDirectoryEnrollmentSQL string
 
+//go:embed scope_directory_enrollment_witness.sql
+var scopeDirectoryEnrollmentWitnessSQL string
+
 func TestScopeDirectoryEnrollmentAPIPostgres(t *testing.T) {
 	ctx := t.Context()
 	f := newEnrollmentFixture(t)
@@ -31,7 +34,7 @@ func TestScopeDirectoryEnrollmentAPIPostgres(t *testing.T) {
 	f.login(scopeEnrollmentAPILogin, "")
 	f.exec(f.dba, `GRANT CONNECT ON DATABASE iori_scope_enrollment_test TO iori_db_order_scope_directory, iori_api;
 		GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO iori_db_order_scope_directory, iori_api`)
-	f.exec(f.dba, "BEGIN;\n"+scopeDirectorySQL+"\n"+scopeDirectoryEnrollmentSQL+"\nCOMMIT;")
+	f.exec(f.dba, "BEGIN;\n"+scopeDirectorySQL+"\n"+scopeDirectoryEnrollmentSQL+"\n"+scopeDirectoryEnrollmentWitnessSQL+"\nCOMMIT;")
 	for _, item := range []Scope{scope, neighbor, pending} {
 		seedProviderEnvironment(f, item, true, true, true)
 	}
@@ -55,6 +58,7 @@ func TestScopeDirectoryEnrollmentAPIPostgres(t *testing.T) {
 	api, err := NewScopeEnrollmentDirectory(scope.InstallationID, pool, wal)
 	providerTestError(t, err, nil)
 	providerTestError(t, api.CheckRuntime(ctx), nil)
+	providerTestError(t, api.CheckWitnessRuntime(ctx), nil)
 	const listFunction = "iori_db_order.list_scope_directory_enrollment_candidates(text,text,text,text,text,integer)"
 	f.exec(f.dba, "REVOKE EXECUTE ON FUNCTION "+listFunction+" FROM iori_api")
 	providerTestError(t, api.CheckRuntime(ctx), ErrUnavailable)
@@ -114,6 +118,12 @@ func TestScopeDirectoryEnrollmentAPIPostgres(t *testing.T) {
 	page(t, api, neighbor.Address, 1)
 	read(t, api, scope, confirm, generation, nil)
 	read(t, api, neighbor, confirm, neighborGeneration, nil)
+	t.Run("witness transaction holds the exact enrollment pair", func(t *testing.T) {
+		providerTestError(t, store.WithWAL(t.Context(), pool, wal, pgx.ReadCommitted, pgx.ReadWrite, func(tx pgx.Tx) (bool, error) {
+			providerTestError(t, api.LockCurrentPair(t.Context(), tx, scope, neighborGeneration), ErrUnavailable)
+			return true, api.LockCurrentPair(t.Context(), tx, scope, generation)
+		}), nil)
+	})
 	foreign := scope
 	foreign.InstallationID = "other-installation"
 	read(t, api, foreign, confirm, "", ErrDenied)

@@ -5,7 +5,6 @@ package kindidentity
 
 import (
 	"context"
-	"crypto/sha256"
 	"errors"
 	"path/filepath"
 	"time"
@@ -36,7 +35,7 @@ func (p baoDatabaseControllerProfile) reconcile(ctx context.Context, kind kindPK
 	}
 	return reconcileBaoDatabaseControllerWork(ctx, p.InstallationID, source, confirm, p.resolveEnrollment,
 		func(ctx context.Context, initial DatabaseEnrollmentConfirmation, desired DatabaseEnrollmentDesired, keys []dborderowner.Key) error {
-			return p.reconcileEnrollment(ctx, kind, transport, confirm, initial, desired, keys)
+			return p.reconcileEnrollment(ctx, kind, transport, workTransport, confirm, initial, desired, keys)
 		})
 }
 
@@ -74,7 +73,7 @@ func reconcileBaoDatabaseControllerWork(ctx context.Context, installation string
 	return execute(ctx, initial, desired, work.PublicationKeys)
 }
 
-func (p baoDatabaseControllerProfile) reconcileEnrollment(ctx context.Context, kind kindPKIProfile, transport ownerhttp.Config,
+func (p baoDatabaseControllerProfile) reconcileEnrollment(ctx context.Context, kind kindPKIProfile, transport, enrollmentTransport ownerhttp.Config,
 	confirm BaoDatabaseEnrollmentConfirmationSource, initial DatabaseEnrollmentConfirmation, desired DatabaseEnrollmentDesired, keys []dborderowner.Key,
 ) error {
 	anchors, err := projectedPlatformTrust(time.Now(), kind, func(name string) ([]byte, error) {
@@ -104,17 +103,9 @@ func (p baoDatabaseControllerProfile) reconcileEnrollment(ctx context.Context, k
 	if err != nil {
 		return err
 	}
-	var issuerPin [sha256.Size]byte
-	if receipt.Version == 1 {
-		issuer := databaseEnrollmentIssuer(setup.Anchors)
-		if issuer == nil {
-			return errors.New("OpenBao database enrollment reporting issuer unavailable")
-		}
-		issuerPin = sha256.Sum256(issuer.RawSubjectPublicKeyInfo)
-	}
-	report, err := newBaoDatabaseEnrollmentReportClient(receipt.Scope, transport, p.serverPin, issuerPin, receipt.Version, setup.Confirm)
+	report, err := newBaoDatabaseEnrollmentSubmissionClient(receipt.Scope, enrollmentTransport, p.serverPin, setup.Confirm)
 	if err != nil || report(ctx, receipt) != nil {
-		return errors.New("OpenBao database enrollment report unconfirmed")
+		return errors.New("OpenBao database enrollment witness submission unavailable")
 	}
 	if len(keys) == 0 {
 		return nil

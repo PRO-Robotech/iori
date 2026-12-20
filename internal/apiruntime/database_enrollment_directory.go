@@ -14,6 +14,8 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/PRO-Robotech/corelib/httpbody"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"google.golang.org/protobuf/proto"
 
@@ -27,8 +29,9 @@ import (
 )
 
 type DatabaseEnrollmentDirectoryConfig struct {
-	ClientCA   []byte
-	ClientSPKI [sha256.Size]byte
+	ClientCA    []byte
+	ClientSPKI  [sha256.Size]byte
+	OpenBaoSPKI [sha256.Size]byte
 }
 
 type scopeEnrollmentReader interface {
@@ -47,6 +50,8 @@ type databaseEnrollmentAuthority struct {
 	cursor       *service.DatabaseEnrollmentCursor
 	slots        chan struct{}
 	clientSPKI   [sha256.Size]byte
+	openBaoSPKI  [sha256.Size]byte
+	submitReport func(context.Context, store.DatabaseEnrollmentWitness) error
 }
 
 func (c Config) mountDatabaseEnrollmentDirectory(ctx context.Context, server *http.Server, pool *pgxpool.Pool,
@@ -58,12 +63,21 @@ func (c Config) mountDatabaseEnrollmentDirectory(ctx context.Context, server *ht
 		c.WorkloadEnrollment == nil || !svc.AssignmentsEnabled() {
 		return errors.New("database enrollment directory requires the native workload projection")
 	}
+	if configuration.OpenBaoSPKI == ([sha256.Size]byte{}) || configuration.OpenBaoSPKI == configuration.ClientSPKI {
+		return errors.New("database enrollment directory requires independent OpenBao server and platform client pins")
+	}
 	native := projection.NativeWorkloads
 	directory, err := dborderowner.NewScopeEnrollmentDirectory(c.Vault.InstallationID, pool, wal)
 	if err != nil {
 		return err
 	}
 	if err := directory.CheckRuntime(ctx); err != nil {
+		return err
+	}
+	if err := directory.CheckWitnessRuntime(ctx); err != nil {
+		return err
+	}
+	if err := store.CheckDatabaseEnrollmentWitnessWrites(ctx, pool); err != nil {
 		return err
 	}
 	installation := native.Installation
@@ -79,6 +93,13 @@ func (c Config) mountDatabaseEnrollmentDirectory(ctx context.Context, server *ht
 			RequiredPlatforms: []string{"linux/amd64"}},
 		cluster: c.WorkloadEnrollment.ClusterID, audience: c.WorkloadEnrollment.VaultAudience,
 		directory: directory, cursor: cursor, slots: make(chan struct{}, 4), clientSPKI: configuration.ClientSPKI,
+		openBaoSPKI: configuration.OpenBaoSPKI,
+		submitReport: func(ctx context.Context, witness store.DatabaseEnrollmentWitness) error {
+			scope := dborderowner.Scope{InstallationID: witness.InstallationID, Address: witness.Address}
+			return store.SubmitDatabaseEnrollmentWitness(ctx, pool, wal, witness, func(ctx context.Context, tx pgx.Tx) error {
+				return directory.LockCurrentPair(ctx, tx, scope, witness.EnrollmentGeneration)
+			})
+		},
 		target: func(ctx context.Context, address store.Address) (*ioriv1.ControllerTarget, error) {
 			if address.AccountID == installation.ControllerHomeAccountID {
 				return nil, dborderowner.ErrDenied
@@ -102,13 +123,17 @@ func (c Config) mountDatabaseEnrollmentDirectory(ctx context.Context, server *ht
 func (a *databaseEnrollmentAuthority) mount(server *http.Server) {
 	projection := server.Handler
 	server.Handler = http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
-		if enrollmentDirectoryPeer(request.TLS) || request.URL.Path == kindidentity.BaoDatabaseControllerWorkPath ||
-			request.URL.Path == kindidentity.BaoDatabaseEnrollmentConfirmationPath {
+		if enrollmentDirectoryPeer(request.TLS) || isDatabaseEnrollmentDirectoryPath(request.URL.Path) {
 			a.ServeHTTP(w, request)
 			return
 		}
 		projection.ServeHTTP(w, request)
 	})
+}
+
+func isDatabaseEnrollmentDirectoryPath(path string) bool {
+	return path == kindidentity.BaoDatabaseControllerWorkPath || path == kindidentity.BaoDatabaseEnrollmentConfirmationPath ||
+		path == kindidentity.BaoDatabaseEnrollmentReportPath
 }
 
 func enrollmentDirectoryPeer(state *tls.ConnectionState) bool {
@@ -136,6 +161,8 @@ func (a *databaseEnrollmentAuthority) ServeHTTP(w http.ResponseWriter, r *http.R
 		limit = kindidentity.BaoDatabaseControllerWorkLimit
 	case kindidentity.BaoDatabaseEnrollmentConfirmationPath:
 		limit = kindidentity.BaoDatabaseEnrollmentConfirmationLimit
+	case kindidentity.BaoDatabaseEnrollmentReportPath:
+		limit = kindidentity.BaoDatabaseEnrollmentReportLimit
 	default:
 		w.WriteHeader(http.StatusNotFound)
 		return
@@ -148,6 +175,10 @@ func (a *databaseEnrollmentAuthority) ServeHTTP(w http.ResponseWriter, r *http.R
 	if len(r.Header.Values("Content-Type")) != 1 || r.Header.Get("Content-Type") != "application/json" ||
 		len(r.Header.Values("Content-Encoding")) != 0 || len(r.Trailer) != 0 {
 		w.WriteHeader(http.StatusUnsupportedMediaType)
+		return
+	}
+	if httpbody.Cap(w, r, int64(limit)) {
+		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
 	select {
@@ -172,19 +203,26 @@ func (a *databaseEnrollmentAuthority) ServeHTTP(w http.ResponseWriter, r *http.R
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
-	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, int64(limit)))
+	raw, err := io.ReadAll(r.Body)
 	if err != nil || len(r.Trailer) != 0 {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
 	var body any
 	var status int
-	if r.RequestURI == kindidentity.BaoDatabaseControllerWorkPath {
+	switch r.RequestURI {
+	case kindidentity.BaoDatabaseControllerWorkPath:
 		body, status = a.work(ctx, raw)
-	} else {
+	case kindidentity.BaoDatabaseEnrollmentConfirmationPath:
 		body, status = a.confirm(ctx, raw, started)
 		if confirmation, ok := body.(kindidentity.BaoDatabaseEnrollmentConfirmationResponse); ok && confirmation.Confirmation.ValidUntil.Before(deadline) {
 			deadline = confirmation.Confirmation.ValidUntil
+		}
+	case kindidentity.BaoDatabaseEnrollmentReportPath:
+		var submitUntil time.Time
+		body, status, submitUntil = a.report(ctx, raw)
+		if submitUntil.Before(deadline) {
+			deadline = submitUntil
 		}
 	}
 	if status != http.StatusOK {

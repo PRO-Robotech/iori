@@ -4,9 +4,11 @@
 package apiconfig
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"slices"
 	"sync"
@@ -17,6 +19,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/kindidentity"
+	"github.com/PRO-Robotech/iori/internal/store"
 )
 
 const (
@@ -45,6 +48,7 @@ type DatabaseEnrollmentReports struct {
 	installation string
 	version      int
 	observe      DatabaseEnrollmentReportObserver
+	readWitness  func(context.Context, dborderowner.Scope, string) ([]byte, error)
 	mu           sync.Mutex
 	pins         map[dborderowner.Scope]databaseEnrollmentReportPin
 }
@@ -169,6 +173,9 @@ func (s *DatabaseEnrollmentReports) Read(ctx context.Context, scope dborderowner
 	if scope.InstallationID != s.installation || !dborderbridge.ValidNativePublicationScope(scope) || !jwsv1.ValidJTI(generation) {
 		return none, dborderowner.ErrDenied
 	}
+	if s.readWitness != nil {
+		return s.readSubmittedWitness(ctx, scope, generation)
+	}
 	s.mu.Lock()
 	pin, found := s.pins[scope]
 	s.mu.Unlock()
@@ -212,6 +219,18 @@ func (s *DatabaseEnrollmentReports) ConfirmFoundationAudit(ctx context.Context, 
 	if s == nil || ctx == nil || ctx.Err() != nil || query.Scope.InstallationID != s.installation {
 		return none, dborderowner.ErrUnavailable
 	}
+	if s.readWitness != nil {
+		if !assignment.ValidEnrollment(query.Scope, query.Generation, assignment.ObservedAt, time.Now()) {
+			return none, dborderowner.ErrUnavailable
+		}
+		ctx, stop := context.WithDeadline(ctx, assignment.ValidUntil)
+		defer stop()
+		witness, err := s.submittedWitness(ctx, query.Scope, query.Generation)
+		if err != nil || ctx.Err() != nil || !witness.ValidForProvider(query, digest, assignment, time.Now()) {
+			return none, dborderowner.ErrUnavailable
+		}
+		return witness, nil
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := time.Now()
@@ -224,6 +243,51 @@ func (s *DatabaseEnrollmentReports) ConfirmFoundationAudit(ctx context.Context, 
 		return none, dborderowner.ErrUnavailable
 	}
 	return pin.foundationAudit, nil
+}
+
+func (s *DatabaseEnrollmentReports) readSubmittedWitness(ctx context.Context, scope dborderowner.Scope,
+	generation string,
+) (DatabaseEnrollmentReportReadback, error) {
+	var none DatabaseEnrollmentReportReadback
+	ctx, stop := context.WithTimeout(ctx, dborderowner.DatabaseProviderProbeLifetime)
+	defer stop()
+	before, err := s.submittedWitness(ctx, scope, generation)
+	if err != nil {
+		return none, err
+	}
+	ctx, expire := context.WithDeadline(ctx, before.ValidUntil())
+	defer expire()
+	readback, digest, err := s.readCurrent(ctx, scope, generation)
+	if err != nil {
+		return none, err
+	}
+	if !before.ValidForEnrollmentReadback(readback.Receipt, digest, readback.OpenBaoServerSPKISHA256, readback.Assignment, time.Now()) {
+		return none, dborderowner.ErrDenied
+	}
+	ctx, stopRead := context.WithDeadline(ctx, readback.Assignment.ValidUntil)
+	defer stopRead()
+	current, err := s.submittedWitness(ctx, scope, generation)
+	if err != nil || ctx.Err() != nil ||
+		!current.ValidForEnrollmentReadback(readback.Receipt, digest, readback.OpenBaoServerSPKISHA256, readback.Assignment, time.Now()) {
+		return none, dborderowner.ErrUnavailable
+	}
+	return readback, nil
+}
+
+func (s *DatabaseEnrollmentReports) submittedWitness(ctx context.Context, scope dborderowner.Scope, generation string) (
+	kindidentity.BaoDatabaseFoundationAuditWitness, error,
+) {
+	var witness kindidentity.BaoDatabaseFoundationAuditWitness
+	raw, err := s.readWitness(ctx, scope, generation)
+	if err != nil || len(raw) == 0 || len(raw) > store.DatabaseEnrollmentWitnessLimit ||
+		json.Unmarshal(raw, &witness) != nil || !witness.Available || !time.Now().Before(witness.ValidUntil()) {
+		return kindidentity.BaoDatabaseFoundationAuditWitness{}, dborderowner.ErrUnavailable
+	}
+	canonical, err := json.Marshal(witness)
+	if err != nil || !bytes.Equal(raw, canonical) || ctx.Err() != nil {
+		return kindidentity.BaoDatabaseFoundationAuditWitness{}, dborderowner.ErrUnavailable
+	}
+	return witness, nil
 }
 
 func (p databaseEnrollmentReportPin) available(now time.Time) bool {
