@@ -669,19 +669,28 @@ class InstallationWorkloadTests(unittest.TestCase):
         })
         account_only = {"name": "account-namespace",
                         "expression": "request.namespace.matches('^acc[0-9a-hjkmnp-tv-z]{17}$')"}
-        for hook in (mutate_pod, validate_pod):
+
+        def replica_set_pod(pod):
+            return (f"has({pod}.spec.serviceAccountName) && "
+                    f"{pod}.spec.serviceAccountName.matches('^iap-[0-9a-hjkmnp-tv-z]{{17}}$') && "
+                    f"has({pod}.metadata.ownerReferences) && "
+                    f"{pod}.metadata.ownerReferences.exists(ref, has(ref.controller) && ref.controller && "
+                    "ref.apiVersion == 'apps/v1' && ref.kind == 'ReplicaSet')")
+
+        def database_pod(pod):
+            return (f"has({pod}.metadata.labels) && "
+                    f"'iori.pro-robotech.io/database-network' in {pod}.metadata.labels")
+
+        create_scope = replica_set_pod("object")
+        validate_scope = (f"({create_scope}) || ({database_pod('object')}) || "
+                          f"(request.operation == 'UPDATE' && (({replica_set_pod('oldObject')}) || "
+                          f"({database_pod('oldObject')})))")
+        for hook, expected in ((mutate_pod, create_scope), (validate_pod, validate_scope)):
             scope, deployment = hook["matchConditions"]
             self.assertEqual(scope, account_only)
-            self.assertEqual(deployment["name"], "application-deployment")
-            self.assertIn("object.spec.serviceAccountName.matches('^iap-[0-9a-hjkmnp-tv-z]{17}$')", deployment["expression"])
-            self.assertIn("ref.apiVersion == 'apps/v1' && ref.kind == 'ReplicaSet'", deployment["expression"])
-            self.assertNotIn("object.metadata.labels", deployment["expression"])
+            self.assertEqual(deployment, {"name": "application-deployment", "expression": expected})
             self.assertEqual(hook["failurePolicy"], "Fail")
             self.assertNotIn("objectSelector", hook)
-        self.assertIn("request.operation == 'UPDATE' && has(oldObject.spec.serviceAccountName)",
-                      validate_pod["matchConditions"][1]["expression"])
-        self.assertIn("oldObject.metadata.ownerReferences.exists", validate_pod["matchConditions"][1]["expression"])
-        self.assertNotIn("oldObject", mutate_pod["matchConditions"][1]["expression"])
         self.assertEqual(validate_pod["sideEffects"], "NoneOnDryRun")
         self.assertEqual(mutate_pod["sideEffects"], "None")
         self.assertEqual(mutate_pod["rules"], [{
