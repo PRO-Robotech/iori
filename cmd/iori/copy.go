@@ -4,14 +4,11 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"os"
-	"path/filepath"
 	"strings"
 
 	"google.golang.org/protobuf/proto"
@@ -21,7 +18,6 @@ import (
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/spec"
-	"github.com/PRO-Robotech/iori/internal/trustedfile"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
@@ -302,30 +298,14 @@ func copyTarget(env *ioriv1.Environment) cliintent.Target {
 }
 
 func saveCopySpec(path string, declaration *ioriv1.ApplicationSpec) error {
-	if path == "" || os.IsPathSeparator(path[len(path)-1]) {
-		return fmt.Errorf("%w: invalid --out-file path", errCopyInput)
-	}
-	path, err := filepath.Abs(path)
-	if err != nil {
-		return fmt.Errorf("%w: invalid --out-file path", errCopyInput)
-	}
 	raw, err := ioriclient.EncodeSpec(declaration)
 	if err != nil {
 		return err
 	}
 	raw = append(raw, '\n')
 	defer clear(raw)
-	err = trustedfile.CreatePrivate(path, raw)
-	if errors.Is(err, trustedfile.ErrExists) {
-		existing, readErr := trustedfile.Read(path, len(raw), true)
-		defer clear(existing)
-		if readErr == nil && bytes.Equal(raw, existing) {
-			return nil
-		}
-		return fmt.Errorf("%w: --out-file already exists with different contents or protections. Choose a new path", errCopyInput)
-	}
-	if err != nil {
-		return fmt.Errorf("%w: cannot save a private declaration in --out-file", errCopyInput)
+	if err := savePrivateSpec(path, raw); err != nil {
+		return fmt.Errorf("%w: %s", errCopyInput, err)
 	}
 	return nil
 }

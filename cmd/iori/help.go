@@ -192,6 +192,11 @@ func showHelp(args []string, mode helpMode, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "Validate the spec before deployment. Save an intent file to resume the same request after an interruption.")
 		fmt.Fprintln(stdout, "Use --if-empty for the first revision in an environment. If another write wins, recover the original intent or use a different destination.")
 		fmt.Fprintln(stdout, "Use --if-revision N to require the exact existing base before sending a change.")
+		fmt.Fprintln(stdout, "Use spec export env/ENV_ID to read the complete current declaration and revision before editing.")
+	case "spec export":
+		fmt.Fprintln(stdout, "Read the complete current declaration as JSON for apply. Use env/ENV_ID, env ENV_ID or --env ENV_ID.")
+		fmt.Fprintln(stdout, "Use --revision N for a specific historical declaration. Use --out-file FILE to save the JSON to a private file.")
+		fmt.Fprintln(stdout, "The revision is printed separately. When editing the current declaration, pass that number as --if-revision to apply.")
 	case "copy":
 		fmt.Fprintln(stdout, "Reserve a new environment or application from an exact source revision. For an application, select the environment to place first with --from-env. Copy other environments individually.")
 		fmt.Fprintln(stdout, "For Kaname registration use the destination grants and resume with the original reservation. Save its operation ID before closing the console.")

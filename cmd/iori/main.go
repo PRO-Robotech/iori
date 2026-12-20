@@ -79,6 +79,7 @@ const usage = `Usage:
   iori spec validate --env ID --spec FILE
   iori spec history --env ID [--page-size N] [--page-token TOKEN]
   iori spec show --env ID --revision N
+  iori spec export env/ENV_ID [--revision N] [--out-file FILE]
   iori audit list --env ID [--page-size N] [--page-token TOKEN]
   iori operation get --id ID [-o table|wide|json]
   iori describe app APP_ID [-o table|json]
@@ -241,6 +242,8 @@ func runParsedCommand(ctx context.Context, cmd command, stdout, stderr io.Writer
 		return runProfileSet(cmd, stdout, stderr)
 	case "logs":
 		return runLogs(ctx, cmd, stdout, stderr)
+	case "spec export":
+		return runSpecExport(ctx, cmd, stdout, stderr)
 	case "image import":
 		return runImageImport(ctx, cmd, stdout, stderr)
 	case "copy":
@@ -439,6 +442,8 @@ func parseCommand(args []string) (command, error) {
 		return parseStatus(&cmd, flags, args)
 	case "copy":
 		return parseCopy(&cmd, flags, args)
+	case "spec export":
+		return parseSpecExport(&cmd, flags, args)
 	case "stop", "start":
 		return parseWorkloadState(&cmd, flags, args)
 	case "grant create", "grant revoke":
@@ -731,8 +736,10 @@ func parseRevisionNumber(raw string) int64 {
 	return number
 }
 
+const declarationFileLimit = 256 << 10
+
 func readSpec(path string) (*ioriv1.ApplicationSpec, error) {
-	const limit = 256 << 10
+	const limit = declarationFileLimit
 	info, err := os.Stat(path)
 	if err != nil {
 		return nil, errors.New("cannot read the Iori declaration")

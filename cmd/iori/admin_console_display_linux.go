@@ -13,7 +13,7 @@ import (
 )
 
 const adminConsoleVerbs = "help --help -h exit put get describe wait top account member grant auth context app env copy spec operation status logs deploy apply rollback promote stop start resume secret config image web project workload audit"
-const adminConsoleSubcommands = "create status invite revoke login list get assign validate history show update delete import grant probe resume --help -h"
+const adminConsoleSubcommands = "create status invite revoke login list get assign validate history show export update delete import grant probe resume --help -h"
 const adminConsoleGetResources = "account accounts member project projects grant grants app apps application applications env envs environment environments assignment revision revisions database databases db secret secrets config configs"
 
 // Echo known CLI syntax and typed resource IDs. Free-form arguments and
@@ -118,6 +118,8 @@ func adminConsoleVisiblePrefix(line []byte) int {
 				return offset
 			}
 			resource = word
+		case verb == "spec" && resource == "" && word == "export":
+			verb = "spec export"
 		case verb == "context" && resource == "":
 			if !adminConsoleWord(word, "use current clear", partial) {
 				return offset
@@ -147,7 +149,7 @@ func adminConsoleWord(word, choices string, partial bool) bool {
 
 func consoleEnvTarget(verb string) bool {
 	switch verb {
-	case "logs", "top", "status", "apply", "deploy", "start", "stop":
+	case "logs", "top", "status", "apply", "deploy", "start", "stop", "spec export":
 		return true
 	}
 	return false
@@ -179,6 +181,9 @@ func adminConsoleEchoFlag(verb, subcommand, flag string, partial bool) (string, 
 		case "reserve-only", "reuse-image", "copy-command":
 			return "", true
 		}
+	}
+	if verb == "spec export" && adminConsoleWord(flag, "--out-file", partial) {
+		return "hidden", true
 	}
 	if (verb == "deploy" || verb == "apply") && adminConsoleWord(flag, "--if-empty", partial) {
 		return "", true

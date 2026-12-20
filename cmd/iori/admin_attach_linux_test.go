@@ -229,6 +229,8 @@ func TestAdminAttachConsoleTerminalEditsCommandsAndProtectsTypeahead(t *testing.
 			"context use --account account/" + accountID + " --project project/" + projectID},
 		{"context current -o name", "context current -o name"},
 		{"context use --project=project/" + password, "context use --project=*"},
+		{"spec export env/" + envID + " --revision 3 --out-file=" + password,
+			"spec export env/" + envID + " --revision 3 --out-file=*"},
 		{"member invite --account account/" + accountID, "member invite --account account/" + accountID},
 		{"grant create --project project/" + projectID + " --user member/" + userID,
 			"grant create --project project/" + projectID + " --user member/" + userID},

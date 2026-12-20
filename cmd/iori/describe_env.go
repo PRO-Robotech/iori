@@ -274,7 +274,7 @@ func (description environmentDescription) nextActionHint() string {
 		}
 		return "Contact the platform operator with the environment ID and revision."
 	case "fix_spec":
-		return fmt.Sprintf("Review the saved spec with iori spec show --env %s --revision %d.", id, description.Revision)
+		return fmt.Sprintf("Review the saved declaration with iori spec export env/%s --revision %d.", id, description.Revision)
 	case "contact_dependency_owner":
 		return "Contact the dependency owner with the environment ID and revision."
 	case "inspect_desired_revision":
