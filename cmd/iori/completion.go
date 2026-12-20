@@ -23,6 +23,7 @@ func completionWords(attached bool) map[string]string {
 		"auth":      "login status",
 		"config":    "confirm-registration create delete get list update",
 		"context":   "clear current use",
+		"copy":      "app env",
 		"describe":  "app database env",
 		"env":       "assign create list",
 		"get":       "account accounts app apps assignment config configs databases env envs events grant grants member project projects revision revisions secret secrets",

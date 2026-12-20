@@ -64,9 +64,10 @@ Usage:
 Examples:
   iori get grants --project project/PROJECT_ID -o wide
   iori get grant/BINDING_ID --project project/PROJECT_ID -o json`,
-	"app": `List applications in one project or show one by ID.
+	"app": `List applications in one project or show one by exact ID or name.
 Copy project/PROJECT_ID from iori get projects -o name, or use the project ID.
 Use iori context use --project project/PROJECT_ID to save the default project for iori get apps.
+Use iori get app/NAME within that project.
 Reuse app/APP_ID from -o name with iori get envs --app app/APP_ID.
 For the list, use --page-size N and --page-token TOKEN.
 
@@ -79,9 +80,10 @@ Usage:
 Examples:
   iori get apps --project project/PROJECT_ID -o name
   iori get app/APP_ID -o wide`,
-	"env": `List environments in one application or show one by ID.
+	"env": `List environments in one application or show one by exact ID or name.
 Copy app/APP_ID from iori get apps --project PROJECT_ID -o name, or use the application ID.
 Use iori describe env/ENV_ID to see registration and component state.
+After iori context use --app app/NAME, use iori get envs and iori get env/NAME.
 For the list, use --page-size N and --page-token TOKEN.
 
 Usage:

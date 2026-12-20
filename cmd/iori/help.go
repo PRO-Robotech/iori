@@ -212,6 +212,7 @@ func showHelp(args []string, mode helpMode, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "Read one authorized page of environment audit events as JSON. Use get events --for env/ENV_ID for a table.")
 	case "copy":
 		fmt.Fprintln(stdout, "To start a copy of a self-contained workload in a new environment, preview copy env/SOURCE --revision N --to app/DEST --name NAME --plan.")
+		fmt.Fprintln(stdout, "Use env/NAME in the selected application and --to app/NAME in the selected project. With copy app, a named --from-env is resolved inside the specified source application.")
 		fmt.Fprintln(stdout, "Use --reuse-image to select the saved image pins and --copy-command to allow source command and args. Supply destination choices in --connections FILE. Copy the command printed by the plan to confirm the two grants and wait for revision 1.")
 		fmt.Fprintln(stdout, "Reserve a new environment or application from an exact source revision. For an application, select the environment to place first with --from-env. Copy other environments individually.")
 		fmt.Fprintln(stdout, "For Kaname registration use the destination grants and resume with the original reservation. Save its operation ID before closing the console.")
@@ -260,14 +261,17 @@ func showHelp(args []string, mode helpMode, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "Check your original Kaname project creation with a single read. Pending and succeeded return 0. A failed operation prints the receipt and returns its error code.")
 	case "top":
 		fmt.Fprintln(stdout, "Show HTTP requests and 5xx responses per second, each measured over five minutes. Use env/ENV_ID or env ENV_ID.")
+		fmt.Fprintln(stdout, "After context use --app app/NAME, use top env/NAME.")
 		showEnvReferenceHelp(stdout, inside)
 		fmt.Fprintln(stdout, "Default window 15m, step 1m. Use -o wide for UTC history or -o json for both verified series. A dash means no observation at that time.")
 		fmt.Fprintln(stdout, "Use --resources for observed CPU and working-set memory of web and worker Pods. The current revision needs two ownership reports for the same Pods. The table includes the last sample time or the reason data is missing.")
 	case "describe app":
 		fmt.Fprintln(stdout, "Show the application and its visible environments. Pass app/APP_ID or app APP_ID from get apps --project PROJECT_ID.")
+		fmt.Fprintln(stdout, "Use describe app/NAME in the selected project.")
 		fmt.Fprintln(stdout, "Use describe env/ENV_ID for component status and diagnostics.")
 	case "describe", "describe env":
 		fmt.Fprintln(stdout, "Show registration, the saved revision, its exact status and next action. Use env/ENV_ID or env ENV_ID.")
+		fmt.Fprintln(stdout, "After context use --app app/NAME, use describe env/NAME.")
 		fmt.Fprintln(stdout, "Add --resources to show verified CPU and memory for that revision.")
 		showEnvReferenceHelp(stdout, inside)
 		showEnvDiagnosticsHelp(stdout, inside)

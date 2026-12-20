@@ -151,14 +151,19 @@ func resolveContextEnvironment(ctx context.Context, client *ioriclient.Client, s
 	if jwsv1.ValidEnvironmentID(selector) {
 		return selector, ioriclient.ResponseMeta{}, nil
 	}
+	environment, meta, err := findContextEnvironment(ctx, client, scope, selector)
+	return environment.GetId(), meta, err
+}
+
+func findContextEnvironment(ctx context.Context, client *ioriclient.Client, scope contextScope, name string,
+) (*ioriv1.Environment, ioriclient.ResponseMeta, error) {
 	if scope.ApplicationID == "" {
-		return "", ioriclient.ResponseMeta{}, errNamedApp
+		return nil, ioriclient.ResponseMeta{}, errNamedApp
 	}
-	environment, meta, err := findContextCatalogName(scope, selector, func(page ioriclient.CatalogPage) ([]*ioriv1.Environment, string, ioriclient.ResponseMeta, error) {
-		result, meta, err := client.ListEnvironmentsByName(ctx, scope.ApplicationID, selector, page)
+	return findContextCatalogName(scope, name, func(page ioriclient.CatalogPage) ([]*ioriv1.Environment, string, ioriclient.ResponseMeta, error) {
+		result, meta, err := client.ListEnvironmentsByName(ctx, scope.ApplicationID, name, page)
 		return result.GetEnvironments(), result.GetNextPageToken(), meta, err
 	})
-	return environment.GetId(), meta, err
 }
 
 func reportContextNameError(stderr io.Writer, meta ioriclient.ResponseMeta, err error) int {
@@ -168,7 +173,7 @@ func reportContextNameError(stderr io.Writer, meta ioriclient.ResponseMeta, err 
 		code = 2
 	case errors.Is(err, cliintent.ErrIdentityMismatch):
 		code = 3
-	case errors.Is(err, errNamedMultiple):
+	case errors.Is(err, errNamedMultiple), errors.Is(err, errCopySameEnvironment):
 		code = 6
 	case errors.Is(err, errNamedMissing), code == 4, code == 5:
 		err = errNamedMissing

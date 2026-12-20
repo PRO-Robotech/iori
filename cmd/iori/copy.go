@@ -17,7 +17,6 @@ import (
 	"github.com/PRO-Robotech/iori/internal/clispec"
 	"github.com/PRO-Robotech/iori/internal/cliwait"
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
-	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/spec"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
@@ -26,6 +25,8 @@ type copyOptions struct {
 	sourceApp, sourceEnv, targetEnv string
 	connections                     string
 	reuseImage, copyCommand         bool
+	destination                     ioriclient.ReservationInput
+	namedSource, namedTarget        *ioriv1.Environment
 }
 
 var (
@@ -70,13 +71,13 @@ func parseCopy(cmd *command, flags *commandFlags, args []string) (command, error
 	case "app":
 		cmd.copy.sourceApp = positionals[1]
 		cmd.copy.sourceEnv = resourceArgument("env", fromEnv)
-		if !jwsv1.ValidApplicationID(cmd.copy.sourceApp) || !jwsv1.ValidEnvironmentID(cmd.copy.sourceEnv) {
-			return *cmd, flags.argumentError("copy app requires an application ID and --from-env env/ID")
+		if !validApplicationSelection(cmd.copy.sourceApp) || !validEnvironmentSelection(cmd.copy.sourceEnv) {
+			return *cmd, flags.argumentError("copy app requires app/ID or app/NAME and --from-env env/ID or env/NAME")
 		}
 	case "env":
 		cmd.copy.sourceEnv = positionals[1]
-		if !jwsv1.ValidEnvironmentID(cmd.copy.sourceEnv) || fromEnv != "" || envName != "" {
-			return *cmd, flags.argumentError("copy env requires env/ID and uses --name for a new environment")
+		if !validEnvironmentSelection(cmd.copy.sourceEnv) || fromEnv != "" || envName != "" {
+			return *cmd, flags.argumentError("copy env requires env/ID or env/NAME and uses --name for a new environment")
 		}
 	default:
 		return *cmd, flags.argumentError("use a single source env/ID or app/ID")
@@ -100,9 +101,9 @@ func parseCopy(cmd *command, flags *commandFlags, args []string) (command, error
 	}
 	if into != "" {
 		cmd.copy.targetEnv = resourceArgument("env", into)
-		if !jwsv1.ValidEnvironmentID(cmd.copy.targetEnv) || cmd.copy.targetEnv == cmd.copy.sourceEnv || cmd.copy.sourceApp != "" ||
+		if !validEnvironmentSelection(cmd.copy.targetEnv) || cmd.copy.targetEnv == cmd.copy.sourceEnv || cmd.copy.sourceApp != "" ||
 			to != "" || name != "" || cmd.intentFile != "" || cmd.reserveOnly || cmd.outFile == "" {
-			return *cmd, flags.argumentError("use copy env with a distinct --into env/ID and --out-file PATH to prepare a declaration")
+			return *cmd, flags.argumentError("use copy env with a distinct --into env/ID or env/NAME and --out-file PATH to prepare a declaration")
 		}
 		return *cmd, nil
 	}
@@ -115,7 +116,7 @@ func parseCopy(cmd *command, flags *commandFlags, args []string) (command, error
 	} else {
 		input.ApplicationID = resourceArgument("app", to)
 	}
-	cmd.reservation, err = ioriclient.PrepareReservation(input)
+	err = prepareCopyReservation(cmd, input)
 	return *cmd, err
 }
 
@@ -135,11 +136,23 @@ func parseFirstCopy(cmd *command, flags *commandFlags, plan bool, to, name strin
 		return *cmd, err
 	}
 	cmd.name = "copy first"
-	var err error
-	cmd.reservation, err = ioriclient.PrepareReservation(ioriclient.ReservationInput{
+	err := prepareCopyReservation(cmd, ioriclient.ReservationInput{
 		ApplicationID: resourceArgument("app", to), Name: name,
 	})
 	return *cmd, err
+}
+
+func prepareCopyReservation(cmd *command, input ioriclient.ReservationInput) error {
+	cmd.copy.destination = input
+	if validContextName(input.ApplicationID) {
+		if !ioriclient.ValidCatalogName(input.Name) {
+			return errors.New("invalid name for the new environment")
+		}
+		return nil
+	}
+	var err error
+	cmd.reservation, err = ioriclient.PrepareReservation(input)
+	return err
 }
 
 type copyReport struct {
@@ -172,12 +185,17 @@ func runCopy(ctx context.Context, cmd command, stdout, stderr io.Writer) int {
 	if cmd.copy.targetEnv == "" {
 		mode = boundWithRegistration
 	}
-	session, code, err := profileClient(ctx, cmd.profile, mode)
-	if err != nil {
-		fmt.Fprintln(stderr, err)
+	scoped := copyUsesContext(cmd.copy)
+	ctx, session, scope, code := openResourceSession(ctx, cmd.profile, mode, scoped, stderr)
+	if code != 0 {
 		return code
 	}
 	defer session.client.CloseIdleConnections()
+	if scoped {
+		if meta, err := resolveContextCopy(ctx, session.client, scope, &cmd); err != nil {
+			return reportContextNameError(stderr, meta, err)
+		}
+	}
 	report, meta, err := executeCopy(ctx, session, cmd, stderr)
 	if err != nil {
 		writeRequestError(stderr, meta, err)
@@ -259,6 +277,9 @@ func readCopySource(ctx context.Context, client *ioriclient.Client, cmd command)
 		return nil, empty, meta, err
 	}
 	env := view.GetEnvironment()
+	if !matchesNamedCopy(cmd.copy.namedSource, env) {
+		return nil, empty, meta, errNamedScope
+	}
 	if env.GetRegistration() != "confirmed" {
 		return nil, empty, meta, fmt.Errorf("%w: the source environment must be registered", errCopyInput)
 	}
@@ -289,6 +310,9 @@ func prepareCopy(ctx context.Context, client *ioriclient.Client, cmd command, so
 		return meta, err
 	}
 	env := view.GetEnvironment()
+	if !matchesNamedCopy(cmd.copy.namedTarget, env) {
+		return meta, errNamedScope
+	}
 	if env.GetRegistration() != "confirmed" {
 		return meta, fmt.Errorf("%w: finish registering the destination environment", errCopyInput)
 	}

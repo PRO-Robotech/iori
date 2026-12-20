@@ -112,6 +112,39 @@ func TestFirstCopyThroughAttachedAdminPinsSourceAndRecoversDestination(t *testin
 	}
 	var sourceMode string
 	profile, signIn := configureFirstDeploymentAdmin(t, f, func(w http.ResponseWriter, r *http.Request) bool {
+		if r.Method == http.MethodGet && r.URL.Path == "/iori/v1/applications" {
+			id, name := reservationApp, "api"
+			switch r.URL.Query().Get("filter") {
+			case `name="origin-app"`:
+				id, name = copySourceApp, "origin-app"
+			case `name="api"`:
+			default:
+				t.Error("copy did not use an exact application name")
+			}
+			if r.URL.Query().Get("projectId") != adminProjectFixtureID {
+				t.Error("copy escaped the selected project")
+			}
+			fmt.Fprintf(w, `{"applications":[{"id":%q,"accountId":%q,"projectId":%q,"name":%q,"registration":"confirmed","createdAt":%q}]}`,
+				id, adminProjectAccount, adminProjectFixtureID, name, firstApplyTestTime)
+			return true
+		}
+		if r.Method == http.MethodGet && r.URL.Path == "/iori/v1/environments" {
+			if r.URL.Query().Get("filter") != `name="source"` {
+				t.Error("copy source lookup escaped the selected application or exact name")
+			}
+			if r.URL.Query().Get("applicationId") == reservationApp {
+				f.count["otherAppLookup"]++
+				fmt.Fprint(w, `{"environments":[]}`)
+				return true
+			}
+			if r.URL.Query().Get("applicationId") != copySourceApp {
+				t.Error("copy source lookup used an unrelated application")
+			}
+			f.count["sourceLookup"]++
+			fmt.Fprintf(w, `{"environments":[{"id":%q,"accountId":%q,"projectId":%q,"applicationId":%q,"name":"source","registration":"confirmed","createdAt":%q}]}`,
+				copySourceEnv, adminProjectAccount, adminProjectFixtureID, copySourceApp, firstApplyTestTime)
+			return true
+		}
 		if r.URL.Path == "/iori/v1/applications/"+reservationApp && r.Method == http.MethodGet {
 			fmt.Fprintf(w, `{"id":%q,"accountId":%q,"projectId":%q,"name":"api","registration":"confirmed","createdAt":%q}`,
 				reservationApp, adminProjectAccount, adminProjectFixtureID, firstApplyTestTime)
@@ -172,7 +205,8 @@ func TestFirstCopyThroughAttachedAdminPinsSourceAndRecoversDestination(t *testin
 		out.Reset()
 		diag.Reset()
 	}
-	const choice = firstCopyTestCommand + " --reuse-image --copy-command"
+	const namedCopy = "copy env/source --revision 5 --to app/api --name " + firstApplyTestName
+	const choices = " --reuse-image --copy-command"
 	var confirmed string
 	script := firstApplyScript{steps: []func() string{
 		func() string {
@@ -181,14 +215,36 @@ func TestFirstCopyThroughAttachedAdminPinsSourceAndRecoversDestination(t *testin
 		},
 		func() string {
 			assertOutput(adminProjectFixtureID, "")
-			return firstCopyTestCommand + " --plan\n"
+			return namedCopy + " --plan\n"
+		},
+		func() string {
+			assertOutput("", errNamedApp.Error())
+			return "context use --app app/origin-app -o name\n"
+		},
+		func() string {
+			assertOutput("app/"+copySourceApp, "")
+			return "copy env/" + copySourceEnv + " --revision 5 --into env/source --out-file copy.json\n"
+		},
+		func() string {
+			assertOutput("", errCopySameEnvironment.Error())
+			if count("sourceRevision") != 0 {
+				t.Fatal("a copy between aliases of the same environment read the source declaration")
+			}
+			return "copy app/api --from-env env/source --revision 5 --to project/" + adminProjectFixtureID + " --name isolated-app --reserve-only\n"
+		},
+		func() string {
+			assertOutput("", errNamedMissing.Error())
+			if count("otherAppLookup") != 1 || count("sourceRevision") != 0 {
+				t.Fatal("copy app searched the current application instead of the specified parent")
+			}
+			return namedCopy + " --plan\n"
 		},
 		func() string {
 			assertOutput("", "--copy-command")
-			return choice + " --plan\n"
+			return namedCopy + choices + " --plan\n"
 		},
 		func() string {
-			prefix := choice + " --confirm-grant "
+			prefix := firstCopyTestCommand + choices + " --confirm-grant "
 			_, token, ok := strings.Cut(out.String(), prefix)
 			if !ok || !strings.Contains(out.String(), history.Digest) || !strings.Contains(out.String(), firstApplyTestDigest) ||
 				count("reserve") != 0 || count("grant") != 0 {
@@ -259,7 +315,7 @@ func TestFirstCopyThroughAttachedAdminPinsSourceAndRecoversDestination(t *testin
 	if code := adminSession(ctx, root, profile, &script, &out, &diag); code != 0 {
 		t.Fatalf("admin copy ended with exit %d", code)
 	}
-	for stage, want := range map[string]int{"sourceRevision": 10, "reserve": 2, "grant": 2, "register": 1, "assign": 2, "replace": 2, "status": 2} {
+	for stage, want := range map[string]int{"sourceLookup": 3, "sourceRevision": 10, "reserve": 2, "grant": 2, "register": 1, "assign": 2, "replace": 2, "status": 2} {
 		if got := count(stage); got != want {
 			t.Errorf("%s made %d requests, want %d", stage, got, want)
 		}

@@ -148,6 +148,11 @@ func runFirstDeployment(ctx context.Context, cmd command, stdout, stderr io.Writ
 		return firstApplyError(ctx, stderr, "checking the selected login", ioriclient.ResponseMeta{}, err, "Check the account with auth status and sign in to the selected account.")
 	}
 	ctx = context.WithValue(ctx, specMutationAccountKey{}, session.activeAccount)
+	if cmd.name == "copy first" && copyUsesContext(cmd.copy) {
+		if meta, err := resolveContextCopy(ctx, session.client, selected.Scope, &cmd); err != nil {
+			return reportContextNameError(stderr, meta, err)
+		}
+	}
 	catalog, err := readProjectCatalog(ctx, cmd.profile, selected.Scope.AccountID)
 	if err != nil {
 		return firstApplyError(ctx, stderr, "reading the selected project", ioriclient.ResponseMeta{}, catalogLoginHint(cmd.profile, err), "")
