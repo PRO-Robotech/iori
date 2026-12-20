@@ -2257,7 +2257,7 @@ class NamespaceChartTests(unittest.TestCase):
             {"apiGroups": [""], "resources": ["configmaps"], "resourceNames": ["openbao-native-audit-client"], "verbs": ["get", "patch"]},
         ])
 
-    def test_migration_stage_uses_only_the_installed_platform_and_wal_peers(self):
+    def test_migration_stage_uses_only_the_platform_peers(self):
         def openbao_inputs(profile):
             return {"ioriAdapterImage": IMAGE, "server": {"extraEnvironmentVars": {
                 "IORI_CERTIFICATE_PROFILE": profile, "IORI_NATIVE_JOBS": "true",
@@ -2294,6 +2294,8 @@ class NamespaceChartTests(unittest.TestCase):
                                             "cnpg.io/instanceRole": "primary"}},
         }], "ports": [{"protocol": "TCP", "port": 5432}]}, policy["egress"])
 
+    def test_iori_migration_stage_uses_only_the_installed_wal_peer(self):
+        platform = "openbao-platform-controller"
         values = self.iori_inputs() | {"nativeJobs": {"enabled": True}}
         pins = {name + ".spki.sha256": sha256(name.encode()).hexdigest() for name in (
             "openbao-server", "openbao-platform-database-client", "openbao-platform-database-server", "openbao-native-audit-server",
