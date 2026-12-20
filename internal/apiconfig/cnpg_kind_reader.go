@@ -1,0 +1,157 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package apiconfig
+
+import (
+	"context"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"maps"
+	"net/http"
+	"sync"
+	"time"
+
+	"github.com/PRO-Robotech/iori/internal/dborderowner"
+	"github.com/PRO-Robotech/iori/internal/ownerhttp"
+)
+
+const cnpgKindCaptureCaller = "spiffe://iori-kind.local/database-workload/verifier"
+
+// The CNPG installation precedes Iori. Its reader may be ready to witness the
+// empty audit stream while both Iori clients are still absent. Neither route
+// accepts requests until one complete generation of peer identities exists.
+type cnpgKindReader struct {
+	audit       *cnpgAuditCutAuthority
+	local       map[string]string
+	load        func() (map[string]string, error)
+	readProfile func() ([]byte, error)
+	mu          sync.Mutex
+	pinned      map[string]string
+	capture     http.Handler
+}
+
+func installCNPGKindReader(server *http.Server, a *cnpgAuditCutAuthority, local map[string]string) {
+	r := &cnpgKindReader{audit: a, local: local, load: func() (map[string]string, error) {
+		return loadProjectedPublicPinValues(kindQualificationCapturePublicMount, kindQualificationCapturePublicPins[:])
+	}, readProfile: func() ([]byte, error) { return readMaterial(cnpgKindAuditProfile+"capture.json", maxConfigSize, false) }}
+	server.TLSConfig.VerifyConnection = r.verify
+	server.TLSConfig.GetCertificate = func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+		pair, err := loadAdmissionKeyPair(cnpgKindAuditTLS+"reader.crt", cnpgKindAuditTLS+"reader.key")
+		if err != nil {
+			return nil, dborderowner.ErrUnavailable
+		}
+		pin, err := cnpgKindObservedPin(pair, cnpgKindReaderServerURI, x509.ExtKeyUsageServerAuth)
+		if err != nil || pin != local["reader-server.spki.sha256"] || pair.Leaf.VerifyHostname("iori-cnpg-qualification-capture.prt-cnpg.svc.cluster.local") != nil {
+			return nil, dborderowner.ErrDenied
+		}
+		return &pair, nil
+	}
+	server.TLSConfig.Certificates = nil
+	server.SetKeepAlivesEnabled(false)
+	server.Protocols = new(http.Protocols)
+	server.Protocols.SetHTTP1(true)
+	server.Handler = r
+}
+
+func (r *cnpgKindReader) enrolled() (map[string]string, error) {
+	pins, err := r.load()
+	if err != nil || len(pins) != len(kindQualificationCapturePublicPins) {
+		return nil, dborderowner.ErrUnavailable
+	}
+	seen := map[string]bool{}
+	for _, val := range r.local {
+		seen[val] = true
+	}
+	for _, field := range kindQualificationCapturePublicPins {
+		val := pins[field]
+		if cnpgAuditSHA256(val) == ([sha256.Size]byte{}) || seen[val] {
+			return nil, dborderowner.ErrDenied
+		}
+		seen[val] = true
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.pinned == nil {
+		r.pinned = maps.Clone(pins)
+	}
+	if !maps.Equal(pins, r.pinned) {
+		return nil, dborderowner.ErrDenied
+	}
+	return r.pinned, nil
+}
+
+func (r *cnpgKindReader) verify(state tls.ConnectionState) error {
+	// VerifyConnection runs before Go marks a handshake complete. The TLS
+	// stack already verified each chain against the mounted client CA.
+	if len(state.VerifiedChains) == 0 {
+		return dborderowner.ErrDenied
+	}
+	pins, err := r.enrolled()
+	if err != nil {
+		return err
+	}
+	if !databaseOwnerPeerIdentity(cnpgKindReaderURI, cnpgAuditSHA256(pins[kindQualificationReadCallerPin]), &state) &&
+		!databaseOwnerPeerIdentity(cnpgKindCaptureCaller, cnpgAuditSHA256(pins[kindQualificationIssuerCallerPin]), &state) {
+		return dborderowner.ErrDenied
+	}
+	return nil
+}
+
+func (r *cnpgKindReader) ServeHTTP(w http.ResponseWriter, req *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	pins, err := r.enrolled()
+	if err != nil || req.TLS == nil || !ownerhttp.PeerValidAt(*req.TLS, time.Now()) {
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
+	if req.URL.Path == AssignmentDatabaseQualificationCapturePath {
+		if !databaseOwnerPeerIdentity(cnpgKindCaptureCaller, cnpgAuditSHA256(pins[kindQualificationIssuerCallerPin]), req.TLS) {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		handler, err := r.openCapture(req.Context(), pins)
+		if err != nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		handler.ServeHTTP(w, req)
+		return
+	}
+	port := cnpgAuditPortFile{PeerURI: cnpgKindReaderURI, PeerSPKI: pins[kindQualificationReadCallerPin]}
+	port.protect(cnpgKindAuditTimeout, http.HandlerFunc(r.audit.serveReader)).ServeHTTP(w, req)
+}
+
+func (r *cnpgKindReader) openCapture(ctx context.Context, pins map[string]string) (http.Handler, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.capture != nil {
+		return r.capture, nil
+	}
+	raw, err := r.readProfile()
+	if err != nil || ctx.Err() != nil {
+		return nil, dborderowner.ErrUnavailable
+	}
+	defer clear(raw)
+	var profile databaseQualificationCaptureEnrollment
+	if err := decodeStrictJSON(raw, &profile, "CNPG qualification capture"); err != nil {
+		return nil, err
+	}
+	p, err := profile.resolveKindPublicReferencesWithLoader(raw, r.audit.epoch.Namespace.Scope.InstallationID, func() (map[string]string, error) { return pins, nil })
+	if err != nil {
+		return nil, err
+	}
+	caller, err := p.Caller.peer()
+	if err != nil || caller.URI != cnpgKindCaptureCaller || caller.SPKISHA256 != cnpgAuditSHA256(pins[kindQualificationIssuerCallerPin]) ||
+		p.CNPGFile != cnpgKindAuditProfile+"cnpg.json" || p.CaptureSeedFile != cnpgKindAuditTLS+"capture.key" ||
+		p.DryRunTokenFile != cnpgKindAuditKube+"token" || p.Read.CapturePublicKeyFile != cnpgKindAuditProfile+"capture.ed25519" {
+		return nil, dborderowner.ErrDenied
+	}
+	handler, err := p.protectedCaptureHandler(r.audit, cnpgKindAuditFile, caller)
+	if err != nil {
+		return nil, err
+	}
+	r.capture = handler
+	return handler, nil
+}

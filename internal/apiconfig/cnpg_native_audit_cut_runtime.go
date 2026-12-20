@@ -105,15 +105,37 @@ func RunNativeCNPGCutAuthority(ctx context.Context, path string) error {
 		return errors.New("could not read trusted CNPG native audit authority configuration")
 	}
 	defer clear(raw)
-	var cfg cnpgAuditAuthorityConfig
-	if err := decodeStrictJSON(raw, &cfg, cnpgAuditAuthorityName); err != nil {
-		return err
+	var format struct {
+		Version int `json:"version"`
 	}
-	servers, authority, err := cfg.open()
+	if json.Unmarshal(raw, &format) != nil {
+		return dborderowner.ErrInvalid
+	}
+	var servers []*http.Server
+	var authority *cnpgAuditCutAuthority
+	if format.Version != 2 {
+		var cfg cnpgAuditAuthorityConfig
+		if err := decodeStrictJSON(raw, &cfg, cnpgAuditAuthorityName); err != nil {
+			return err
+		}
+		servers, authority, err = cfg.open()
+	} else {
+		var cfg cnpgKindAuditBootstrap
+		if err := decodeStrictJSON(raw, &cfg, cnpgAuditAuthorityName); err != nil {
+			return err
+		}
+		startup, cancel := context.WithTimeout(ctx, 30*time.Second)
+		servers, authority, err = cfg.open(startup)
+		cancel()
+	}
 	if err != nil {
 		return err
 	}
-	defer authority.coverage.Close()
+	if authority.kind != nil {
+		defer authority.kind.Close()
+	} else {
+		defer authority.coverage.Close()
+	}
 
 	// Acquire all sockets before admitting traffic on any of them.
 	listeners := make([]net.Listener, 0, len(servers))

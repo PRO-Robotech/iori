@@ -47,10 +47,18 @@ type databaseQualificationCaptureEnrollment struct {
 func (p databaseQualificationCaptureEnrollment) mount(server *http.Server, audit *cnpgAuditCutAuthority, auditFile string,
 	caller AssignmentDatabaseQualificationPeer,
 ) error {
+	handler, err := p.protectedCaptureHandler(audit, auditFile, caller)
+	if err != nil {
+		return err
+	}
+	return mountQualificationAuthority(server, AssignmentDatabaseQualificationCapturePath, caller, handler)
+}
+
+func (p databaseQualificationCaptureEnrollment) protectedCaptureHandler(audit *cnpgAuditCutAuthority, auditFile string, caller AssignmentDatabaseQualificationPeer) (http.Handler, error) {
 	if audit.epoch.Namespace.Namespace != databaseInfrastructureNamespace || !validMaterialPath(p.CNPGFile) ||
 		!distinctAssignmentDatabaseFiles([]string{p.CNPGFile, auditFile}, p.DryRunTokenFile, p.CaptureSeedFile) ||
 		p.Read.Timeout.Value() <= 0 || p.Read.Timeout.Value() > qualificationMaxTimeout || !p.Read.SQL.valid() {
-		return dborderowner.ErrInvalid
+		return nil, dborderowner.ErrInvalid
 	}
 	// The CNPG release can accept native audit enrollment before the Iori
 	// target, WAL and SQL projections exist. Cache successful enrollment for
@@ -82,7 +90,7 @@ func (p databaseQualificationCaptureEnrollment) mount(server *http.Server, audit
 		}
 		capture.ServeHTTP(w, r)
 	}))
-	return mountQualificationAuthority(server, AssignmentDatabaseQualificationCapturePath, caller, handler)
+	return handler, nil
 }
 
 func (p databaseQualificationCaptureEnrollment) open(audit *cnpgAuditCutAuthority, auditFile string,

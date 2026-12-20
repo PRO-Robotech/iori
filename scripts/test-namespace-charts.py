@@ -298,8 +298,12 @@ class NamespaceChartTests(unittest.TestCase):
             managed_actor = (values or {}).get("managedQualification", {}).get("enabled")
             if domain == "cnpg" and (native_audit or managed_actor):
                 audit = yaml.safe_load((SOURCE / "deploy/platform/cnpg/files/audit-certificates.yaml").read_text())
+                kind_audit = managed_actor and values["managedQualification"].get("kindAudit") is True
+                if not kind_audit:
+                    audit.pop("iori-cnpg-guard-lease-signing")
                 if not native_audit:
-                    audit = {role: cert for role, cert in audit.items() if role.startswith("iori-cnpg-qualification-")}
+                    extra = {"iori-cnpg-guard-lease-signing", "iori-cnpg-audit-reader-server", "iori-cnpg-audit-cut-signing"} if kind_audit else set()
+                    audit = {role: cert for role, cert in audit.items() if role.startswith("iori-cnpg-qualification-") or role in extra}
                 expected = expected | audit
             self.assertEqual({name for kind, name in resources if kind == "Certificate"},
                              {c["certificateName"] for c in expected.values()})

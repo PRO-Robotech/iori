@@ -267,7 +267,8 @@ func (k *cnpgKindAuditPeer) sample(ctx context.Context) (dbordereffect.CNPGKindA
 }
 
 func (k *cnpgKindAuditPeer) get(ctx context.Context, path string, metrics bool) ([]byte, error) {
-	if metrics != (path == "/metrics") || (!metrics && path != cnpgKindAuditNamespacePath && path != cnpgKindAuditPodPath+k.enrollment.Node) {
+	if metrics != (path == "/metrics") || (!metrics && path != cnpgKindAuditNamespacePath && path != cnpgKindAuditPodPath+k.enrollment.Node &&
+		path != cnpgKindWriterAccountPath && path != cnpgKindQualifierAccountPath && path != cnpgKindProfilePath) {
 		return nil, dborderowner.ErrInvalid
 	}
 	tok, err := k.readToken(ctx)
