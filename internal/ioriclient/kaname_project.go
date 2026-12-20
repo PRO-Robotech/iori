@@ -342,6 +342,11 @@ func (c *ChildRegistrationClient) projectRequest(ctx context.Context, method, pa
 		req.Header.Set("Content-Type", "application/json")
 	}
 	mutation := method == http.MethodPost
+	if mutation {
+		if err := guardTeamGrantPost(ctx); err != nil {
+			return err
+		}
+	}
 	response, err := c.transport.RoundTrip(req)
 	if err != nil {
 		return transportError(err, mutation)

@@ -9,11 +9,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"strings"
 	"time"
 
 	"github.com/PRO-Robotech/corelib/ids"
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
+	"github.com/PRO-Robotech/iori/internal/trustedfile"
 )
 
 func parseTeamGrant(cmd *command, flags *commandFlags, args []string) (command, error) {
@@ -107,41 +109,51 @@ func runTeamGrant(ctx context.Context, cmd command, stdout, stderr io.Writer) in
 	if cmd.teamGrantTarget.Valid() {
 		inputs = append(inputs, cmd.teamGrantTarget.ApplicationID, cmd.teamGrantTarget.EnvironmentID)
 	}
-	intent, err := openTeamIntent(ctx, cmd, catalog, inputs...)
+	intent, err := newTeamIntent(ctx, cmd, catalog, inputs...)
 	if err != nil {
 		return reportCatalogError(stderr, err)
+	}
+	err = intent.read(cmd.name)
+	if errors.Is(err, os.ErrNotExist) {
+		writeCtx := ioriclient.WithTeamGrantPostGuard(ctx, intent.claim)
+		ticket, startErr := startTeamGrant(writeCtx, catalog, subject, cmd)
+		switch {
+		case errors.Is(startErr, trustedfile.ErrExists):
+			// Another invocation won the POST. Use its receipt if available.
+			err = intent.read(cmd.name)
+		case startErr != nil:
+			if !intent.fresh {
+				code := reportCatalogError(stderr, teamGrantLoginHint(cmd.profile, startErr))
+				fmt.Fprintln(stderr, "No grant request was sent by this command. After resolving the cause, repeat the same command.")
+				return code
+			}
+			if errors.Is(startErr, ioriclient.ErrAmbiguous) {
+				return reportGrantStop(stderr, cmd, 0)
+			}
+			code := ioriclient.ExitCode(startErr)
+			if intent.recordOutcome(cmd.name, "", "", "", code) != nil {
+				fmt.Fprintln(stderr, errTeamIntent)
+			}
+			fmt.Fprintln(stderr, teamGrantLoginHint(cmd.profile, startErr))
+			return reportGrantStop(stderr, cmd, code)
+		default:
+			err = intent.recordTeamOutcome(cmd.name, teamIntentRecord{
+				OperationID: ticket.OperationID, ResourceID: ticket.BindingID, ObserverRevocation: ticket.ObserverRevocation,
+			})
+			if err != nil {
+				fmt.Fprintln(stderr, errTeamIntent)
+				printGrantRecovery(stderr, cmd, ticket)
+				return 10
+			}
+		}
+	}
+	if err != nil {
+		return reportCatalogError(stderr, errTeamIntent)
 	}
 	ticket := ioriclient.KanameProjectGrantTicket{
 		OperationID: intent.record.OperationID, BindingID: intent.record.ResourceID, ObserverRevocation: intent.record.ObserverRevocation,
 	}
-	if intent.fresh {
-		switch {
-		case cmd.teamGrantTarget.Valid():
-			ticket, err = startTeamEnvironmentGrant(ctx, catalog, subject, cmd)
-		case create:
-			ticket, err = client.StartTeamProjectGrant(ctx, subject, cmd.teamAccount, cmd.parentID, cmd.resourceID)
-		default:
-			ticket, err = client.StartTeamProjectGrantRevoke(ctx, subject, cmd.parentID, cmd.resourceID)
-		}
-		if err != nil {
-			if !errors.Is(err, ioriclient.ErrAmbiguous) {
-				code := ioriclient.ExitCode(err)
-				if intent.recordOutcome(cmd.name, "", "", "", code) != nil {
-					fmt.Fprintln(stderr, errTeamIntent)
-				}
-				fmt.Fprintln(stderr, teamGrantLoginHint(cmd.profile, err))
-				return reportGrantStop(stderr, cmd, code)
-			}
-			return reportGrantStop(stderr, cmd, 0)
-		}
-		if intent.recordTeamOutcome(cmd.name, teamIntentRecord{
-			OperationID: ticket.OperationID, ResourceID: ticket.BindingID, ObserverRevocation: ticket.ObserverRevocation,
-		}) != nil {
-			fmt.Fprintln(stderr, errTeamIntent)
-			printGrantRecovery(stderr, cmd, ticket)
-			return 10
-		}
-	} else if ticket.OperationID == "" {
+	if ticket.OperationID == "" {
 		return reportGrantStop(stderr, cmd, intent.record.Exit)
 	}
 	if !create && ticket.BindingID != cmd.resourceID {
@@ -211,6 +223,16 @@ func runTeamGrant(ctx context.Context, cmd command, stdout, stderr io.Writer) in
 		return 6
 	}
 	return 0
+}
+
+func startTeamGrant(ctx context.Context, catalog *projectCatalog, subject string, cmd command) (ioriclient.KanameProjectGrantTicket, error) {
+	if cmd.teamGrantTarget.Valid() {
+		return startTeamEnvironmentGrant(ctx, catalog, subject, cmd)
+	}
+	if cmd.name == "grant create" {
+		return catalog.kaname.StartTeamProjectGrant(ctx, subject, cmd.teamAccount, cmd.parentID, cmd.resourceID)
+	}
+	return catalog.kaname.StartTeamProjectGrantRevoke(ctx, subject, cmd.parentID, cmd.resourceID)
 }
 
 func startTeamEnvironmentGrant(ctx context.Context, catalog *projectCatalog, subject string, cmd command) (ioriclient.KanameProjectGrantTicket, error) {

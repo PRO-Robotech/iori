@@ -39,6 +39,20 @@ type teamIntent struct {
 var errTeamIntent = errors.New("cannot verify this private Iori intent. Keep the original file and check the operation before sending a new request")
 
 func openTeamIntent(ctx context.Context, cmd command, catalog *projectCatalog, inputs ...string) (*teamIntent, error) {
+	intent, err := newTeamIntent(ctx, cmd, catalog, inputs...)
+	if err != nil {
+		return nil, err
+	}
+	if err = intent.claim(); errors.Is(err, trustedfile.ErrExists) {
+		err = intent.read(cmd.name)
+	}
+	if err != nil {
+		return nil, errTeamIntent
+	}
+	return intent, nil
+}
+
+func newTeamIntent(ctx context.Context, cmd command, catalog *projectCatalog, inputs ...string) (*teamIntent, error) {
 	values := []string{"iori-cli.v1", cmd.name, cmd.profile, catalog.primary.APIURL, catalog.registrationOrigin, catalog.userID}
 	encoded, err := json.Marshal(append(values, inputs...))
 	if err != nil {
@@ -60,27 +74,43 @@ func openTeamIntent(ctx context.Context, cmd command, catalog *projectCatalog, i
 	if err != nil {
 		return nil, errTeamIntent
 	}
-	marker := teamIntentRecord{Key: key}
-	raw, err := json.Marshal(marker)
+	return &teamIntent{path: path, record: teamIntentRecord{Key: key}}, nil
+}
+
+func (t *teamIntent) claim() error {
+	raw, err := json.Marshal(t.record)
 	if err != nil {
-		return nil, errTeamIntent
+		return errTeamIntent
 	}
-	if err := trustedfile.CreatePrivate(path, raw); err == nil {
-		return &teamIntent{path: path, record: marker, fresh: true}, nil
-	} else if !errors.Is(err, trustedfile.ErrExists) {
-		return nil, errTeamIntent
+	if err := trustedfile.CreatePrivate(t.path, raw); err != nil {
+		if errors.Is(err, trustedfile.ErrExists) {
+			return err
+		}
+		return errTeamIntent
 	}
-	current, err := trustedfile.Read(path, 2048, true)
-	info, statErr := os.Lstat(path)
+	t.fresh = true
+	return nil
+}
+
+func (t *teamIntent) read(action string) error {
+	info, err := os.Lstat(t.path)
+	if errors.Is(err, os.ErrNotExist) {
+		return os.ErrNotExist
+	}
+	if err != nil || info.Mode() != 0600 {
+		return errTeamIntent
+	}
+	current, err := trustedfile.Read(t.path, 2048, true)
 	var record teamIntentRecord
-	if err != nil || statErr != nil || info.Mode() != 0600 || json.Unmarshal(current, &record) != nil || record.Key != key {
-		return nil, errTeamIntent
+	if err != nil || json.Unmarshal(current, &record) != nil || record.Key != t.record.Key {
+		return errTeamIntent
 	}
 	canonical, err := json.Marshal(record)
-	if err != nil || !bytes.Equal(current, canonical) || !record.valid(cmd.name) {
-		return nil, errTeamIntent
+	if err != nil || !bytes.Equal(current, canonical) || !record.valid(action) {
+		return errTeamIntent
 	}
-	return &teamIntent{path: path, record: record}, nil
+	t.record = record
+	return nil
 }
 
 func (r teamIntentRecord) valid(action string) bool {

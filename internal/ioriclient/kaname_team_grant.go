@@ -16,6 +16,25 @@ import (
 
 const teamGrantRevokeMetadata = "type.googleapis.com/kaname.cloud.iam.v1.RevokeAccessBindingMetadata"
 
+type teamGrantPostGuardKey struct{}
+
+// WithTeamGrantPostGuard records a team grant's dispatch immediately before the
+// POST. An error from guard prevents submission. Preflight reads skip the guard.
+func WithTeamGrantPostGuard(ctx context.Context, guard func() error) context.Context {
+	return context.WithValue(ctx, teamGrantPostGuardKey{}, guard)
+}
+
+func guardTeamGrantPost(ctx context.Context) error {
+	guard, _ := ctx.Value(teamGrantPostGuardKey{}).(func() error)
+	if guard == nil {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return guard()
+}
+
 // StartTeamProjectGrant grants project navigation to one active member of its account.
 func (c *ChildRegistrationClient) StartTeamProjectGrant(ctx context.Context, subject, accountID, projectID, userID string) (KanameProjectGrantTicket, error) {
 	grant := teamViewerGrant(projectID, userID)
