@@ -79,7 +79,7 @@
     "chart": "iori-kaname",
     "timeout": "15m",
     "dependencies": {
-      "kaname-installation-0.1.22.tgz": "9ce6cd1a0defd7c5058990c45ae037c8ebb5a02a279dfce96dc6f8cd5a6185de"
+      "kaname-installation-0.1.23.tgz": "45a91c86063ddc50a2d0a798c1111c252238e1e1b2d9c10062ed67acc62be02d"
     }
   },
   {

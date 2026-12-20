@@ -14,7 +14,7 @@
 | `envoy` | `prt-envoy` | `iori-envoy` | gateway-helm и envoy-crds v1.10.1, gateway-api-crds 1.6.1 |
 | `iori-observability` | `prt-observability` | `iori-observability` | victoria-metrics-operator 0.69.0, VictoriaMetrics Operator v0.76.0 |
 | `iori-kyverno` | `prt-kyverno` | `iori-kyverno` | kyverno 3.10.0, Kyverno v1.20.0 |
-| `kaname` | `prt-kaname` | `iori-kaname` | kaname 0.1.0 с шестью патчами из kaname-installation 0.1.22, ревизия `f564026b1a9776b19a08a781a6ddbbd8fe239764` |
+| `kaname` | `prt-kaname` | `iori-kaname` | kaname 0.1.0 с шестью патчами из kaname-installation 0.1.23, ревизия `f564026b1a9776b19a08a781a6ddbbd8fe239764` |
 | `application-publisher` | `prt-oci-publish` | `iori-oci-publish` | Издатель образов из того же пакета Iori |
 | `iori` | `prt-iori` | `iori` | Компоненты Iori из того же пакета |
 
