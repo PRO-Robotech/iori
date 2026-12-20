@@ -780,6 +780,61 @@ iori start env/ENVIRONMENT_ID --revision STOPPED_REVISION --intent-file start.in
 
 Для приёмки Kind начните с обычных worker и web, развёрнутых штатным CLI с двумя репликами. Для каждого сохраните текущий номер ревизии, UID Deployment и UID Pod. Остановите приложение обычным пользователем, проверьте `suspended`, ноль Pod с меткой окружения и сохранённые `replicas: 2` в декларации. Для web сравните тот же HTTPS-адрес и сертификат и убедитесь, что запрос не достигает прежнего приложения. Повторите `resume` и сравните ID операции и ревизию. Если доступен тестовый прокси, один раз потеряйте ответ на принятый `ReplaceSpec`, затем проверьте тот же сценарий `resume`. После `start` проверьте `ready`, две новые реплики на прежнем Deployment и возвращение приложения по тому же HTTPS-адресу.
 
+### Копирование окружения или приложения
+
+`copy` берёт одну сохранённую ревизию и создаёт отдельную резервацию. У копии окружения свой ID. В пределах того же App окружения используют общую федеративную учётку и репозиторий образов. `copy app` создаёт новый App со своей учёткой и первым Env из указанного источника. Для остальных окружений повторите `copy env` с новым App в `--to`. Копирование сохраняет выбранную структуру workload. Значения Vault, данные PostgreSQL, выдачи Kaname, история и наблюдения остаются у источника.
+
+В примерах показан прямой клиент. В `admin attach console` вводите те же команды без `iori`. Команды `project grant` выполняются в установленной консоли с основным и регистрационным входами одного пользователя. Нужен доступ к метаданным и истории источника. Iori и Kaname отдельно проверяют права на создание, назначение и выкладку по новому адресу.
+
+```text
+iori get envs --app app/APP_ID -o name
+iori get revisions --env env/SOURCE_ENV
+iori copy env/SOURCE_ENV --revision SOURCE_REVISION --to app/APP_ID --name staging-copy --reserve-only --intent-file copy.intent.json -o json
+```
+
+Из результата сохраните `destination.environmentId` и `reservationOperationId`. Для копии целого приложения укажите целевой проект и первую декларацию явно. Подготовьте проект штатной сервисной выдачей, если она требуется в установке.
+
+```text
+project grant --project PROJECT_ID --confirm PROJECT_ID
+copy app/SOURCE_APP --from-env env/SOURCE_ENV --revision SOURCE_REVISION --to project/PROJECT_ID --name app-copy --env-name staging --reserve-only --intent-file copy-app.intent.json -o json
+```
+
+Для резервации Env укажите `--app APP_ID` в команде выдачи. Для резервации App опустите этот флаг. Затем завершите регистрацию и назначьте новый Env. `NEW_ENV` берётся из квитанции этой резервации.
+
+```text
+project grant --project PROJECT_ID --confirm PROJECT_ID --reservation RESERVATION_OPERATION_ID --app APP_ID
+resume --intent-file copy.intent.json
+env assign --env env/NEW_ENV --controller CONTROLLER_SUBJECT_ID --expected-generation 0 --intent-file copy-assignment.intent.json
+get assignment --env env/NEW_ENV
+```
+
+Дождитесь `active`. Для нейтрального workload внутри одного App подтвердите перенос проверенных `command` и `args` и допустимого образа. `copy --into` проверит собранную декларацию в новом Env и сохранит файл с правами `0600`. В консоли файл остаётся в текущем сеансе. Свободный текст команды и аргументов остаётся в файле. Проверьте, что исходная декларация использует Vault для секретов, прежде чем выбирать `--copy-command`.
+
+```text
+iori copy env/SOURCE_ENV --revision SOURCE_REVISION --into env/NEW_ENV --reuse-image --copy-command --out-file copied.json
+iori deploy --env env/NEW_ENV --spec copied.json --if-empty --intent-file copy-deploy.intent.json --wait
+iori describe env/NEW_ENV
+```
+
+Для нового App импортируйте закреплённый образ из разрешённого реестра поставки в репозиторий назначения через `image import --app NEW_APP --source SOURCE_IMAGE`. Передайте новую ссылку на образ в `--connections FILE`. Этот файл использует поля декларации Iori для компонентов источника. В нём задаются `image`, `command`, `args`, `bindings`, `route` и `runKey`, а `databaseRequests` задаются на верхнем уровне. Достаточно указать поля назначения. Например, для компонента `web` с одной привязкой секрета введите `put connections.yaml` в консоли и сохраните следующие данные в файл. Завершите ввод отдельной строкой с точкой.
+
+```yaml
+components:
+  - componentId: web
+    image: DESTINATION_IMAGE_AT_DIGEST
+    bindings:
+      - kind: secret
+        envName: TOKEN
+        ref: {id: DESTINATION_SECRET_ID, version: "1"}
+        key: token
+```
+
+Задайте `--connections connections.yaml` в команде `copy --into`. Войдите в Vault при наличии привязок, создайте свои Secret и Config в новом Env и выдайте его учётке права на эти объекты. Для явного маршрута подготовьте новый маршрут и его версию. Для Job укажите новый `runKey`. Обычный управляемый HTTPS нового Env получит собственный адрес. [Vault и права рабочей нагрузки](#доступ-приложения-к-одному-secret-или-config)
+
+Если собственный PostgreSQL нужно заказать до подключения, сохраните заявки в начальной декларации нового Env через `deploy --if-empty`. Для подготовки БД можно использовать декларацию одного обычного worker с `suspended: true`. Дождитесь готовности новых заявок через `get databases` и `wait --for=condition=Ready`. Затем получите привязки и точные версии БД для назначения. Включите его уже принятые `databaseRequests` и новые привязки в `--connections`. Укажите номер подготовительной ревизии через `--if-revision N` и при `copy --into`, и при итоговом `deploy`. [Права и версии PostgreSQL](#доступ-приложения-к-postgresql)
+
+При конфликте имени выберите другое имя и новый файл намерения. Если ответ на запись потерян, используйте `resume --intent-file PATH` с исходным журналом. После закрытия установленной консоли войдите тем же пользователем и продолжите регистрацию через `resume --operation RESERVATION_OPERATION_ID`. Декларацию можно подготовить повторно из той же исходной ревизии. Если файл назначения уже существует и совпадает, команда оставит его на месте. При конфликте содержимого укажите новый файл. При конфликте `--if-empty` или `--if-revision` прочитайте текущую ревизию перед следующим решением. [Восстановление квитанции](#намерение-и-восстановление-квитанции)
+
 ### Проверка HTTPS внутри Kind
 
 В подключённой консоли после первой успешной выкладки выполните команды со своим идентификатором окружения.
@@ -818,13 +873,15 @@ web check --env ENVIRONMENT_ID
 | `"$IORI_BUNDLE/bin/iori" env list --app ID` | `GET /environments?applicationId=ID`. Возвращает разрешённую страницу `ListEnvironmentsResponse`. `--page-size N` передаёт `pageSize`, `--page-token TOKEN` — `pageToken`. Отсутствие `nextPageToken` завершает список. |
 | `"$IORI_BUNDLE/bin/iori" app create --project ID --name NAME --env-name NAME` | `POST /applications` с `projectId`, `name`, `initialEnvironmentName`. В `ApplicationReservationReceipt` доступны `.application.applicationId` и `.initialEnvironment.environmentId`. С `--reserve-only` CLI возвращает эту квитанцию. При настроенной регистрации обычный вызов продолжает регистрацию приложения и окружения, затем подключает федерацию, если она настроена. |
 | `"$IORI_BUNDLE/bin/iori" env create --app ID --name NAME` | `POST /environments` с `applicationId`, `name`. В `EnvironmentReservationReceipt` находится `.environment.environmentId`. С `--reserve-only` CLI возвращает квитанцию резервирования. При настроенной регистрации обычный вызов продолжает регистрацию и подтверждение окружения. |
+| `"$IORI_BUNDLE/bin/iori" copy env/SOURCE --revision N --to app/DEST --name NAME` и `copy app/SOURCE --from-env env/SOURCE_ENV --revision N --to project/DEST --name NAME` | Чтение точной ревизии и обычная резервация нового Env или App под выбранным родителем. Первая ревизия записывается отдельно через `deploy`. |
+| `"$IORI_BUNDLE/bin/iori" copy env/SOURCE --revision N --into env/DEST --out-file FILE` | Чтение выбранной ревизии, проверка явно подключённой декларации через `:validateSpec` в новом окружении и сохранение приватного файла. `--if-revision` позволяет закрепить уже подготовленную базовую ревизию назначения. |
 | `"$IORI_BUNDLE/bin/iori" config create --env ID --name NAME --values-file FILE` | `POST /configs` с `environmentId`, `name` и полным объектом `values` из файла. Квитанция возвращает точные ID, версию и регистрационное состояние Config. |
 | `"$IORI_BUNDLE/bin/iori" secret create --env ID --name NAME --values-file FILE` | `POST /secrets` с теми же полями отдельного Secret. Значения идут в Vault. Квитанция содержит метаданные и имена ключей. |
 | `"$IORI_BUNDLE/bin/iori" spec validate --env ID --spec FILE` | `POST /environments/{environment_id}:validateSpec`. Тело — непосредственно `ApplicationSpec` из файла. Ответ `ValidateSpecReply` показывает нормализованную декларацию и версию правил этой проверки. Записи и квитанции здесь отсутствуют. |
 | `"$IORI_BUNDLE/bin/iori" spec history --env ID` | `GET /environments/{environment_id}/specRevisions` с правом чтения истории. Через `--page-size N` и `--page-token TOKEN` передаются `pageSize` и `pageToken`. Каждая запись содержит ревизию, время и digest декларации. |
 | `"$IORI_BUNDLE/bin/iori" audit list --env ID` | `GET /environments/{environment_id}/auditEvents` с правом `readAudit`. Возвращает `auditEvents` и при наличии продолжения `nextPageToken`. Через `--page-size N` и `--page-token TOKEN` передаются `pageSize` и `pageToken`. |
 | `"$IORI_BUNDLE/bin/iori" spec show --env ID --revision N` | `GET /environments/{environment_id}/specRevisions/{revision}` возвращает историческую декларацию и отпечатки без значений Vault. |
-| `"$IORI_BUNDLE/bin/iori" deploy --env ID --spec FILE [--wait --timeout 10m] [--intent-file PATH] [--write-precondition-file PATH]` | По умолчанию сначала `GET /environments/{environment_id}` с чтением канонической цели и `writePrecondition` из одного снимка. Затем `POST /environments/{environment_id}:replaceSpec` с полным телом `{"writePrecondition": "…", "spec": {…}}`. Результат `saved` или `already_current` возвращает ревизию в `ReplaceSpecReceipt`. `--wait` проверяет эту числовую ревизию. |
+| `"$IORI_BUNDLE/bin/iori" deploy --env ID --spec FILE [--wait --timeout 10m] [--intent-file PATH]` | По умолчанию сначала `GET /environments/{environment_id}` с чтением канонической цели и `writePrecondition` из одного снимка. `--if-empty` требует пустое окружение, `--if-revision N` — точную базовую ревизию. `--write-precondition-file PATH` использует заранее подтверждённую предпосылку и применяется отдельно от этих флагов. `POST /environments/{environment_id}:replaceSpec` возвращает `saved` или `already_current` с ревизией. `--wait` проверяет эту ревизию. |
 | `"$IORI_BUNDLE/bin/iori" status --env ID [--revision N] [--watch --timeout 10m] [-o table\|wide\|json]` | `GET /environments/{environment_id}/status` для текущей декларации. `--revision N` передаёт `?revision=N`. `--watch` закрепляет переданный номер либо номер из первого успешного ответа, затем опрашивает только его. |
 | `"$IORI_BUNDLE/bin/iori" operation get --id ID [-o table\|wide\|json]` | `GET /operations/{id}` на том же origin. Восстанавливает типизированную квитанцию для допущенного владельца операции. |
 | `"$IORI_BUNDLE/bin/iori" resume --intent-file PATH [--wait --timeout 10m]` | Восстанавливает исходную цель, операцию и ключ. При известном ID читает `GET /operations/{id}`. При неопределённом результате и доступном исходном запросе повторяет тот же метод с тем же ключом и входом. Если намерение связано со `spec`, `--wait` берёт только ревизию из восстановленной квитанции. |
