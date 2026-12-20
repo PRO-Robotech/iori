@@ -209,7 +209,8 @@ func TestDeployFirstResponseLostRecoverWithoutIntent(t *testing.T) {
 			}
 			if !committed.Load() {
 				w.WriteHeader(http.StatusNotFound)
-				fmt.Fprint(w, `{"code":5,"message":"not found"}`)
+				fmt.Fprint(w, `{"code":5,"message":"target not found","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo",`+
+					`"reason":"TARGET_NOT_FOUND","domain":"iori.kacho.cloud"}]}`)
 				return
 			}
 			fmt.Fprintf(w, `{"id":%q,"done":true,"createdAt":"2026-11-28T00:00:00Z","modifiedAt":"2026-11-28T00:00:00Z",`+
