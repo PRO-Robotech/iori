@@ -6,6 +6,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"io"
@@ -139,7 +140,7 @@ func TestWorkloadGrantRecoveryCommandUsesOnlyTheExactBindingAndPublicIDs(t *test
 			recovery.appID != app || recovery.envID != env || recovery.itemKind != options.itemKind || recovery.itemID != options.itemID {
 			t.Fatalf("recovery command does not read the exact binding for the original target: %q", lines[1])
 		}
-		if strings.Contains(diagnostics.String(), "registration version requires the console session") != (recovery.itemKind == "database") {
+		if strings.Contains(diagnostics.String(), "Save databaseVersion from the PostgreSQL grant receipt") != (recovery.itemKind == "database") {
 			t.Fatal("the recovery command did not distinguish the session-local database version")
 		}
 	}
@@ -393,7 +394,30 @@ func TestAdminDatabaseWorkloadGrantRecoversOriginalRegistrationAndBinding(t *tes
 	otherTarget := proto.CloneOf(binding)
 	otherTarget.GetTarget().GetResources().GetResources()[0].Id = "db-" + strings.Repeat("b", 64)
 	otherTargetReply := marshal(otherTarget)
-	var registrations, grants, bindingReads atomic.Int32
+	otherSubject := proto.CloneOf(binding)
+	otherSubject.Subjects[0].Id = "sva00000000000000002"
+	otherSubjectReply := marshal(otherSubject)
+	otherRole := proto.CloneOf(binding)
+	otherRole.RoleId = "rol00000000000000002"
+	otherRoleReply := marshal(otherRole)
+	revoked := proto.CloneOf(binding)
+	revoked.Status = iamv1.AccessBinding_REVOKED
+	revoked.RevokedAt, revoked.RevokedByUserId = timestamppb.Now(), user
+	revokedReply := marshal(revoked)
+	const revokeOperationID = "iop00000000000000002"
+	revokeMetadata, err := anypb.New(&iamv1.RevokeAccessBindingMetadata{AccessBindingId: bindingID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	revokeReceipt, err := anypb.New(revoked)
+	if err != nil {
+		t.Fatal(err)
+	}
+	revokeReply := marshal(&operation.Operation{
+		Id: revokeOperationID, Done: true, PrincipalType: "user", PrincipalId: user, CreatedBy: user,
+		Metadata: revokeMetadata, Result: &operation.Operation_Response{Response: revokeReceipt},
+	})
+	var registrations, grants, bindingReads, revocations atomic.Int32
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer "+bearer {
 			t.Error("the PostgreSQL operation changed the granting user")
@@ -430,6 +454,9 @@ func TestAdminDatabaseWorkloadGrantRecoversOriginalRegistrationAndBinding(t *tes
 			_, _ = w.Write(grantReply)
 		case "GET /operations/" + operationID:
 			_, _ = w.Write(grantReply)
+		case "POST /iam/v1/accessBindings/" + bindingID + ":revoke":
+			revocations.Add(1)
+			_, _ = w.Write(revokeReply)
 		case "GET /iam/v1/accessBindings/" + bindingID:
 			switch bindingReads.Add(1) {
 			case 1:
@@ -438,7 +465,18 @@ func TestAdminDatabaseWorkloadGrantRecoversOriginalRegistrationAndBinding(t *tes
 				_, _ = w.Write(foreignReply)
 			case 4:
 				_, _ = w.Write(otherTargetReply)
+			case 6:
+				_, _ = w.Write(otherSubjectReply)
+			case 7:
+				_, _ = w.Write(otherRoleReply)
+			case 8:
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte(`{"message":"private response from Kaname"}`))
 			default:
+				if revocations.Load() > 0 {
+					_, _ = w.Write(revokedReply)
+					return
+				}
 				_, _ = w.Write(bindingReply)
 			}
 		default:
@@ -488,17 +526,21 @@ func TestAdminDatabaseWorkloadGrantRecoversOriginalRegistrationAndBinding(t *tes
 	if err != nil || done || ticket.BindingID != bindingID || ticket.OperationID != operationID || !checkedBeforePoll {
 		t.Fatalf("a deliberate repeat failed to recover the original registration: %v", err)
 	}
-	confirm := func() (string, error) {
-		return confirmAdminWorkloadGrant(t.Context(), client.ReadWorkloadGrant, subject, grant, bindingID, file)
+	confirm := func(file string, bindingCheck bool) (adminWorkloadResult, error) {
+		result := adminWorkloadResult{BindingID: bindingID, Target: grant.Targets[0]}
+		err := result.confirmGrant(t.Context(), client.ReadWorkloadGrant, subject, grant, file, bindingCheck)
+		return result, err
 	}
-	if version, err := confirm(); err == nil || version != "" || bindingReads.Load() != 1 {
+	if result, err := confirm(file, false); err == nil || result.DatabaseVersion != "" || result.Status != "" || bindingReads.Load() != 1 {
 		t.Fatal("an unsuccessful exact GET returned a database version")
 	}
-	if version, err := confirm(); err != nil || version != wantVersion || bindingReads.Load() != 2 {
+	if result, err := confirm(file, false); err != nil || result.DatabaseVersion != wantVersion || result.Status != "ACTIVE" ||
+		result.DatabaseVersionStatus != "" || bindingReads.Load() != 2 {
 		t.Fatalf("a later exact GET did not recover the original receipt: %v", err)
 	}
 	for range 2 {
-		if version, err := confirm(); err == nil || version != "" {
+		if result, err := confirm(file, true); err == nil || result.DatabaseVersion != "" ||
+			result.DatabaseVersionStatus != "" || result.Status != "" {
 			t.Fatal("a binding with a different granter or source exposed the saved registration")
 		}
 	}
@@ -506,14 +548,48 @@ func TestAdminDatabaseWorkloadGrantRecoversOriginalRegistrationAndBinding(t *tes
 		registrations.Load() != 2 || grants.Load() != 1 || bindingReads.Load() != 4 {
 		t.Fatalf("reusing the saved ticket changed the registration or grant: %v", err)
 	}
+	reconnectedFile, err := adminProjectGrantFile(protectedFixtureDir(t), server.URL, subject, grant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := confirm(reconnectedFile, true)
+	if err != nil || result.Status != "ACTIVE" || result.DatabaseVersion != "" || result.DatabaseVersionStatus != "unavailable" {
+		t.Fatalf("reconnection should confirm the exact grant without a version: %+v, %v", result, err)
+	}
+	raw, err := json.Marshal(result)
+	if err != nil || bytes.Contains(raw, []byte(`"databaseVersion":`)) ||
+		!bytes.Contains(raw, []byte(`"databaseVersionStatus":"unavailable"`)) {
+		t.Fatalf("reconnection misreported the database version in JSON: %s, %v", raw, err)
+	}
+	for _, name := range []string{"different workload subject", "different role", "denied caller"} {
+		result, err := confirm(reconnectedFile, true)
+		if err == nil || result.DatabaseVersion != "" || result.DatabaseVersionStatus != "" || result.Status != "" ||
+			strings.Contains(err.Error(), "private response from Kaname") {
+			t.Fatalf("%s obtained an unverified binding result: %+v, %v", name, result, err)
+		}
+	}
+	if registrations.Load() != 2 || grants.Load() != 1 || bindingReads.Load() != 8 || revocations.Load() != 0 {
+		t.Fatal("binding checks after reconnection performed a write or queried additional routes")
+	}
+	if ticket, err := client.RevokeWorkloadGrant(t.Context(), subject, grant, bindingID); err != nil ||
+		ticket.OperationID != revokeOperationID || ticket.BindingID != bindingID {
+		t.Fatalf("revoking the exact grant after reconnecting: %+v, %v", ticket, err)
+	}
+	if err := clearRevokedWorkloadTicket(reconnectedFile, bindingID); err != nil {
+		t.Fatalf("revoke required a session receipt after reconnecting: %v", err)
+	}
+	if result, err := confirm(reconnectedFile, true); err == nil || !strings.Contains(err.Error(), "Kaname revoked the exact workload grant") ||
+		result.Status != "" || result.DatabaseVersionStatus != "" || revocations.Load() != 1 || bindingReads.Load() != 11 {
+		t.Fatalf("revoked grant yielded an active result: %+v, %v", result, err)
+	}
 }
 
-func TestAdminDatabaseWorkloadGrantReadBackRequiresItsOwnReceiptAndCurrentDeadline(t *testing.T) {
+func TestAdminDatabaseWorkloadGrantReadBackTiesVersionToTheExactReceipt(t *testing.T) {
 	const subject, bindingID = "user:usr00000000000000001", "acb00000000000000001"
 	source := "db-" + strings.Repeat("a", 64)
 	grant := ioriclient.WorkloadProjectGrant("prj00000000000000001", "sva00000000000000001", "database", source)
 	version := databaseidentity.RegisteredVersion(time.UnixMicro(1760000000123456).UTC())
-	for _, name := range []string{"unpolled ticket", "missing record", "legacy record", "other binding", "other registration",
+	for _, name := range []string{"unpolled ticket", "missing record", "invalid record", "legacy record", "other binding", "other registration",
 		"invalid version", "invalid operation", "expired enrollment"} {
 		t.Run(name, func(t *testing.T) {
 			file := filepath.Join(protectedFixtureDir(t), "grant.json")
@@ -542,7 +618,13 @@ func TestAdminDatabaseWorkloadGrantReadBackRequiresItsOwnReceiptAndCurrentDeadli
 				defer cancel()
 				wantErr = context.DeadlineExceeded
 			}
-			if name != "missing record" {
+			switch name {
+			case "missing record":
+			case "invalid record":
+				if err := os.WriteFile(file, []byte(`{"ticket":`), 0600); err != nil {
+					t.Fatal(err)
+				}
+			default:
 				if err := saveAdminProjectGrant(file, state); err != nil {
 					t.Fatal(err)
 				}
@@ -553,8 +635,21 @@ func TestAdminDatabaseWorkloadGrantReadBackRequiresItsOwnReceiptAndCurrentDeadli
 				}
 				return &iamv1.AccessBinding{Status: iamv1.AccessBinding_ACTIVE, MaterializedAt: timestamppb.Now()}, nil
 			}
-			if got, err := confirmAdminWorkloadGrant(ctx, read, subject, grant, bindingID, file); got != want || !errors.Is(err, wantErr) {
-				t.Fatalf("unexpected version or result from exact read-back: %v", err)
+			for _, bindingCheck := range []bool{false, true} {
+				versionStatus, expectedErr := "", wantErr
+				if bindingCheck && errors.Is(expectedErr, errAdminDatabaseGrantRegistration) {
+					versionStatus, expectedErr = "unavailable", nil
+				}
+				status := ""
+				if expectedErr == nil {
+					status = "ACTIVE"
+				}
+				result := adminWorkloadResult{BindingID: bindingID}
+				err := result.confirmGrant(ctx, read, subject, grant, file, bindingCheck)
+				if result.DatabaseVersion != want || result.DatabaseVersionStatus != versionStatus || result.Status != status ||
+					!errors.Is(err, expectedErr) {
+					t.Fatalf("bindingCheck=%t yielded an unexpected result: %+v, %v", bindingCheck, result, err)
+				}
 			}
 		})
 	}

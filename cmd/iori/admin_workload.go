@@ -35,11 +35,14 @@ const adminWorkloadUsage = `Usage in iori admin attach console:
 Use --app to recover the current identity as the original creator after reconnecting.
 Use --app-intent to pin the original enrollment in the current session.
 In an interactive session, save the check command printed before confirmation.
-Use --binding with grant to check that exact binding.
-Recover the PostgreSQL registration version with --binding in the console that submitted the grant.
+Use --binding with grant to check that exact binding after reconnecting.
+Save databaseVersion from the PostgreSQL grant receipt. If the original receipt is unavailable,
+a binding check can report ACTIVE with databaseVersionStatus=unavailable.
 Sign in with auth login --acr 2 and auth login --registration --acr 2.`
 
 const adminWorkloadGrantTimeout = 60 * time.Second
+
+const adminWorkloadDatabaseVersionUnavailable = "unavailable"
 
 var (
 	errAdminWorkloadPrimaryLogin      = errors.New("workload commands require the current Iori browser login at ACR 2")
@@ -50,6 +53,19 @@ var (
 type adminWorkloadOptions struct {
 	revoke                                                bool
 	intentFile, appID, envID, itemKind, itemID, bindingID string
+}
+
+type adminWorkloadResult struct {
+	BindingID             string             `json:"bindingId"`
+	OperationID           string             `json:"operationId,omitempty"`
+	Status                string             `json:"status"`
+	ProjectID             string             `json:"projectId"`
+	EnvironmentID         string             `json:"environmentId"`
+	ServiceAccountID      string             `json:"serviceAccountId"`
+	RoleID                string             `json:"roleId"`
+	DatabaseVersion       string             `json:"databaseVersion,omitempty"`
+	DatabaseVersionStatus string             `json:"databaseVersionStatus,omitempty"`
+	Target                *iamv1.ResourceRef `json:"target"`
 }
 
 func parseAdminWorkload(args []string) (adminWorkloadOptions, error) {
@@ -235,11 +251,12 @@ func executeAdminWorkload(ctx context.Context, primary profile, options adminWor
 		return err
 	}
 	var ticket ioriclient.KanameProjectGrantTicket
-	var databaseVersion string
-	status := "ACTIVE"
+	result := adminWorkloadResult{
+		ProjectID: grant.ProjectID, EnvironmentID: options.envID, ServiceAccountID: grant.Subject.GetId(),
+		RoleID: grant.RoleID, Target: grant.Targets[0],
+	}
 	switch {
 	case options.revoke:
-		status = "REVOKED"
 		revokeCtx, done := context.WithTimeout(ctx, adminProjectPollTimeout)
 		ticket, err = kaname.RevokeWorkloadGrant(revokeCtx, actor.SubjectID, grant, options.bindingID)
 		done()
@@ -250,6 +267,7 @@ func executeAdminWorkload(ctx context.Context, primary profile, options adminWor
 		if err := clearRevokedWorkloadTicket(file, ticket.BindingID); err != nil {
 			return err
 		}
+		result.Status = "REVOKED"
 	case options.bindingID != "":
 		ticket.BindingID = options.bindingID
 	default:
@@ -283,6 +301,7 @@ func executeAdminWorkload(ctx context.Context, primary profile, options adminWor
 			return err
 		}
 	}
+	result.BindingID, result.OperationID = ticket.BindingID, ticket.OperationID
 	if !options.revoke {
 		read := func(ctx context.Context, subject string, grant ioriclient.KanameProjectGrant, bindingID string) (*iamv1.AccessBinding, error) {
 			current, err := primaryCredentials(ctx)
@@ -294,26 +313,17 @@ func executeAdminWorkload(ctx context.Context, primary profile, options adminWor
 			}
 			return kaname.ReadWorkloadGrant(ctx, subject, grant, bindingID)
 		}
-		databaseVersion, err = confirmAdminWorkloadGrant(ctx, read, actor.SubjectID, grant, ticket.BindingID, file)
-		if err != nil {
+		if err := result.confirmGrant(ctx, read, actor.SubjectID, grant, file, options.bindingID != ""); err != nil {
 			fmt.Fprintln(stderr, "Kaname workload binding", ticket.BindingID)
 			return err
 		}
+		interactive, _ := ctx.Value(reservationGuidanceKey{}).(bool)
+		if interactive && result.DatabaseVersionStatus == adminWorkloadDatabaseVersionUnavailable {
+			fmt.Fprintln(stderr, "The original PostgreSQL registration version is unavailable. Check the original grant receipt.")
+			fmt.Fprintln(stderr, "For deployment, obtain the exact database reference from its owner and verify it with spec validate.")
+		}
 	}
-	return json.NewEncoder(stdout).Encode(struct {
-		BindingID        string             `json:"bindingId"`
-		OperationID      string             `json:"operationId,omitempty"`
-		Status           string             `json:"status"`
-		ProjectID        string             `json:"projectId"`
-		EnvironmentID    string             `json:"environmentId"`
-		ServiceAccountID string             `json:"serviceAccountId"`
-		RoleID           string             `json:"roleId"`
-		DatabaseVersion  string             `json:"databaseVersion,omitempty"`
-		Target           *iamv1.ResourceRef `json:"target"`
-	}{
-		BindingID: ticket.BindingID, OperationID: ticket.OperationID, Status: status, ProjectID: grant.ProjectID,
-		EnvironmentID: options.envID, ServiceAccountID: grant.Subject.GetId(), RoleID: grant.RoleID, Target: grant.Targets[0], DatabaseVersion: databaseVersion,
-	})
+	return json.NewEncoder(stdout).Encode(result)
 }
 
 func reportWorkloadGrantRecovery(ctx context.Context, out io.Writer, options adminWorkloadOptions, appID, bindingID string) {
@@ -324,7 +334,7 @@ func reportWorkloadGrantRecovery(ctx context.Context, out io.Writer, options adm
 	fmt.Fprintln(out, "Save this command to check the exact workload binding after an interruption.")
 	fmt.Fprintf(out, "  workload grant --app %s --env %s --%s %s --binding %s\n", appID, options.envID, options.itemKind, options.itemID, bindingID)
 	if options.itemKind == "database" {
-		fmt.Fprintln(out, "Recovering the PostgreSQL registration version requires the console session that submitted the grant.")
+		fmt.Fprintln(out, "Save databaseVersion from the PostgreSQL grant receipt. The check can return it while the original console keeps that receipt.")
 	}
 }
 
@@ -466,25 +476,30 @@ func resolveAdminWorkloadGrant(ctx context.Context, iori *ioriclient.Client, kan
 
 type adminWorkloadBindingReader func(context.Context, string, ioriclient.KanameProjectGrant, string) (*iamv1.AccessBinding, error)
 
-func confirmAdminWorkloadGrant(ctx context.Context, read adminWorkloadBindingReader, subject string,
-	grant ioriclient.KanameProjectGrant, bindingID, file string,
-) (string, error) {
-	if err := waitActiveWorkloadGrant(ctx, read, subject, grant, bindingID); err != nil {
-		return "", err
+func (result *adminWorkloadResult) confirmGrant(ctx context.Context, read adminWorkloadBindingReader, subject string,
+	grant ioriclient.KanameProjectGrant, file string, bindingCheck bool,
+) error {
+	if err := waitActiveWorkloadGrant(ctx, read, subject, grant, result.BindingID); err != nil {
+		return err
 	}
-	if len(grant.Targets) != 1 || grant.Targets[0].GetType() != "iori.database" {
-		return "", nil
+	if len(grant.Targets) == 1 && grant.Targets[0].GetType() == "iori.database" {
+		// The protected receipt associates the original registration version with this ticket.
+		state, err := readAdminProjectGrant(file)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		switch {
+		case err == nil && state.Ticket.BindingID == result.BindingID && ids.IsValid(state.Ticket.OperationID, "iop") &&
+			state.DatabaseRegistration.matches(grant):
+			result.DatabaseVersion = state.DatabaseRegistration.Version
+		case bindingCheck:
+			result.DatabaseVersionStatus = adminWorkloadDatabaseVersionUnavailable
+		default:
+			return errAdminDatabaseGrantRegistration
+		}
 	}
-	// The protected receipt binds the native registration version to this ticket.
-	state, err := readAdminProjectGrant(file)
-	if err != nil || state.Ticket.BindingID != bindingID || !ids.IsValid(state.Ticket.OperationID, "iop") ||
-		!state.DatabaseRegistration.matches(grant) {
-		return "", errAdminDatabaseGrantRegistration
-	}
-	if err := ctx.Err(); err != nil {
-		return "", err
-	}
-	return state.DatabaseRegistration.Version, nil
+	result.Status = "ACTIVE"
+	return nil
 }
 
 func waitActiveWorkloadGrant(ctx context.Context, read adminWorkloadBindingReader, subject string,
