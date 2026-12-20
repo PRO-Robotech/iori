@@ -18,6 +18,23 @@ BEGIN
             AND NOT EXISTS (SELECT FROM pg_catalog.pg_auth_members AS nested WHERE nested.member = role.oid)) <> 3 THEN
         RAISE EXCEPTION 'the restricted order registry role groups are required';
     END IF;
+    IF EXISTS (SELECT FROM pg_catalog.pg_policy AS policy JOIN pg_catalog.pg_class AS rel ON rel.oid = policy.polrelid
+        WHERE rel.relnamespace = 'iori_db_order'::pg_catalog.regnamespace AND policy.polname = 'scoped_qualification') THEN
+        IF 3 <> (SELECT count(*) FROM pg_catalog.pg_policy AS policy JOIN pg_catalog.pg_class AS rel ON rel.oid = policy.polrelid
+            WHERE rel.relnamespace = 'iori_db_order'::pg_catalog.regnamespace
+                AND rel.relname IN ('orders', 'effect_plans', 'effect_closures') AND policy.polname = 'scoped_qualification'
+                AND policy.polcmd = 'r' AND policy.polpermissive AND policy.polwithcheck IS NULL
+                AND policy.polroles = ARRAY[pg_catalog.to_regrole('iori_db_order_qualification')::oid]
+                AND pg_catalog.pg_get_expr(policy.polqual, policy.polrelid) =
+                    'iori_db_order.scope_matches(installation_id, account_id, project_id, application_id, environment_id)')
+            OR NOT EXISTS (SELECT FROM pg_catalog.pg_roles AS role WHERE role.rolname = 'iori_db_order_qualification'
+            AND NOT (role.rolcanlogin OR role.rolinherit OR role.rolsuper OR role.rolbypassrls
+                OR role.rolcreaterole OR role.rolcreatedb OR role.rolreplication)
+            AND NOT EXISTS (SELECT FROM pg_catalog.pg_auth_members AS nested WHERE nested.member = role.oid)) THEN
+            RAISE EXCEPTION 'the restricted qualification role group is required';
+        END IF;
+        GRANT iori_db_order_qualification TO iori_db_order_scope_provider WITH ADMIN TRUE, INHERIT FALSE, SET FALSE;
+    END IF;
 END
 $groups$;
 
@@ -27,10 +44,13 @@ GRANT USAGE ON SCHEMA iori_db_order TO iori_db_order_scope_provider;
 
 CREATE TABLE iori_db_order.scope_provider_installation (
     singleton boolean PRIMARY KEY CHECK (singleton),
-    installation_id text COLLATE "C" NOT NULL CHECK (installation_id ~ '^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$')
+    installation_id text COLLATE "C" NOT NULL CHECK (installation_id ~ '^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$'),
+    qualification_enabled boolean NOT NULL
 );
-INSERT INTO iori_db_order.scope_provider_installation (singleton, installation_id)
-    VALUES (true, pg_catalog.current_setting('iori.database_order_installation_id'));
+INSERT INTO iori_db_order.scope_provider_installation (singleton, installation_id, qualification_enabled)
+    VALUES (true, pg_catalog.current_setting('iori.database_order_installation_id'),
+        EXISTS (SELECT FROM pg_catalog.pg_policy AS policy
+            WHERE policy.polrelid = 'iori_db_order.orders'::pg_catalog.regclass AND policy.polname = 'scoped_qualification'));
 
 CREATE TABLE iori_db_order.scope_provider_pairs (
     installation_id text COLLATE "C" NOT NULL,
@@ -54,11 +74,27 @@ CREATE TRIGGER scope_provider_no_truncate BEFORE TRUNCATE ON iori_db_order.scope
     FOR EACH STATEMENT EXECUTE FUNCTION iori_db_order.protect_scope_enrollment();
 ALTER TABLE iori_db_order.scope_provider_pairs ENABLE ALWAYS TRIGGER scope_provider_no_truncate;
 
+-- The immutable parent row carries the exact scope and generation. Keep the
+-- qualification identity separate from the writer/reader enrollment protocol.
+CREATE TABLE iori_db_order.scope_provider_qualifications (
+    parent_writer_oid oid PRIMARY KEY REFERENCES iori_db_order.scope_provider_pairs (writer_oid),
+    qualifier_oid oid NOT NULL UNIQUE CHECK (qualifier_oid <> 0 AND qualifier_oid <> parent_writer_oid),
+    qualifier_name name NOT NULL UNIQUE CHECK (qualifier_name::text COLLATE "C" ~ '^iori_dbo_q_[0-9a-f]{48}$')
+);
+CREATE TRIGGER scope_provider_qualification_immutable BEFORE UPDATE OR DELETE ON iori_db_order.scope_provider_qualifications
+    FOR EACH ROW EXECUTE FUNCTION iori_db_order.protect_scope_enrollment();
+ALTER TABLE iori_db_order.scope_provider_qualifications ENABLE ALWAYS TRIGGER scope_provider_qualification_immutable;
+CREATE TRIGGER scope_provider_qualification_no_truncate BEFORE TRUNCATE ON iori_db_order.scope_provider_qualifications
+    FOR EACH STATEMENT EXECUTE FUNCTION iori_db_order.protect_scope_enrollment();
+ALTER TABLE iori_db_order.scope_provider_qualifications ENABLE ALWAYS TRIGGER scope_provider_qualification_no_truncate;
+REVOKE ALL ON iori_db_order.scope_provider_qualifications FROM PUBLIC;
+GRANT SELECT, INSERT ON iori_db_order.scope_provider_qualifications TO iori_db_order_scope_provider;
+
 -- The view owner can see the password catalog. The private registry owners
 -- can see only OIDs of provider roles with NULL passwords, through the barrier.
 CREATE VIEW iori_db_order.scope_provider_passwordless WITH (security_barrier = true) AS
     SELECT oid, rolname FROM pg_catalog.pg_authid
-    WHERE rolname::text COLLATE "C" ~ '^iori_dbo_[wr]_[0-9a-f]{48}$' AND rolpassword IS NULL;
+    WHERE rolname::text COLLATE "C" ~ '^iori_dbo_[qrw]_[0-9a-f]{48}$' AND rolpassword IS NULL;
 
 CREATE VIEW iori_db_order.scope_provider_enrollments WITH (security_barrier = true) AS
     SELECT enrolled.installation_id, enrolled.account_id, enrolled.project_id, enrolled.application_id, enrolled.environment_id,
@@ -136,6 +172,7 @@ AS $matches$
                     AND CASE target_kind
                         WHEN 'writer' THEN permitted.rolname IN ('iori_db_order_runtime', 'iori_db_order_effect_runtime')
                         WHEN 'reader' THEN permitted.rolname = 'iori_db_order_metadata'
+                        WHEN 'qualification' THEN permitted.rolname = 'iori_db_order_qualification'
                         ELSE false
                     END
                     AND NOT EXISTS (SELECT FROM pg_catalog.pg_auth_members AS parent WHERE parent.member = permitted.oid))
@@ -144,6 +181,110 @@ AS $matches$
                 WHERE membership.member = role.oid)
     );
 $matches$;
+
+-- The allocator proves the role is new before recording it. A missing row
+-- can be added to a previously allocated pair, but never adopts a role that
+-- happens to have its derived name.
+CREATE FUNCTION iori_db_order.allocate_scope_qualification(parent_writer oid, writer_name name) RETURNS boolean
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp SET createrole_self_grant = ''
+AS $qualification$
+DECLARE
+    login iori_db_order.scope_provider_qualifications%ROWTYPE;
+    expected name := 'iori_dbo_q_' || pg_catalog.substr(writer_name::text, 12);
+BEGIN
+    IF NOT EXISTS (SELECT FROM iori_db_order.scope_provider_installation WHERE singleton AND qualification_enabled) THEN
+        RETURN true;
+    END IF;
+    SELECT q.* INTO login FROM iori_db_order.scope_provider_qualifications AS q WHERE q.parent_writer_oid = parent_writer;
+    IF FOUND THEN
+        RETURN login.qualifier_name = expected
+            AND iori_db_order.scope_provider_login_matches(login.qualifier_oid, expected, 'qualification', true);
+    END IF;
+
+    EXECUTE pg_catalog.format('CREATE ROLE %I LOGIN INHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD NULL',
+        expected);
+    EXECUTE pg_catalog.format('GRANT iori_db_order_qualification TO %I WITH ADMIN FALSE, INHERIT TRUE, SET FALSE', expected);
+    SELECT role.oid INTO STRICT login.qualifier_oid FROM pg_catalog.pg_roles AS role WHERE role.rolname = expected;
+    IF EXISTS (SELECT FROM iori_db_order.scope_provider_pairs AS pair
+        WHERE login.qualifier_oid IN (pair.writer_oid, pair.reader_oid)) OR
+        NOT iori_db_order.scope_provider_login_matches(login.qualifier_oid, expected, 'qualification', true) THEN
+        RAISE check_violation USING MESSAGE = 'database qualification role policy could not be enforced';
+    END IF;
+    INSERT INTO iori_db_order.scope_provider_qualifications (parent_writer_oid, qualifier_oid, qualifier_name)
+        VALUES (parent_writer, login.qualifier_oid, expected);
+    RETURN true;
+END
+$qualification$;
+
+CREATE FUNCTION iori_db_order.current_scope_qualification(text, text, text, text, text)
+RETURNS TABLE (generation bigint, qualifier_oid oid, qualifier_name name)
+LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp
+AS $current$
+    SELECT p.generation, q.qualifier_oid, q.qualifier_name
+    FROM iori_db_order.scope_provider_pairs AS p
+    JOIN iori_db_order.scope_provider_qualifications AS q ON q.parent_writer_oid = p.writer_oid
+    JOIN iori_db_order.scope_provider_installation AS installed ON installed.installation_id = p.installation_id
+    WHERE (p.installation_id, p.account_id, p.project_id, p.application_id, p.environment_id) = ($1, $2, $3, $4, $5)
+        AND installed.singleton AND installed.qualification_enabled
+        AND q.qualifier_name = ('iori_dbo_q_' || pg_catalog.substr(p.writer_name::text, 12))::name
+        AND q.qualifier_oid NOT IN (p.writer_oid, p.reader_oid)
+        AND iori_db_order.scope_provider_environment($1, $2, $3, $4, $5)
+        AND iori_db_order.scope_provider_login_matches(p.writer_oid, p.writer_name, 'writer', true)
+        AND iori_db_order.scope_provider_login_matches(p.reader_oid, p.reader_name, 'reader', true)
+        AND iori_db_order.scope_provider_login_matches(q.qualifier_oid, q.qualifier_name, 'qualification', true)
+        AND NOT EXISTS (SELECT FROM iori_db_order.scope_provider_pairs AS newer
+            WHERE (newer.installation_id, newer.account_id, newer.project_id, newer.application_id, newer.environment_id) =
+                ($1, $2, $3, $4, $5) AND newer.generation > p.generation)
+        AND NOT EXISTS (SELECT FROM iori_db_order.scope_provider_enrollments AS newer
+            WHERE (newer.installation_id, newer.account_id, newer.project_id, newer.application_id, newer.environment_id) =
+                ($1, $2, $3, $4, $5) AND newer.enrollment_generation > p.generation)
+        AND (SELECT count(*) FROM iori_db_order.scope_provider_enrollments AS enrolled
+            WHERE (enrolled.installation_id, enrolled.account_id, enrolled.project_id, enrolled.application_id,
+                enrolled.environment_id, enrolled.enrollment_generation) = ($1, $2, $3, $4, $5, p.generation)
+            AND (enrolled.login_kind, enrolled.login_oid, enrolled.login_name) IN
+                (('writer', p.writer_oid, p.writer_name), ('reader', p.reader_oid, p.reader_name))
+            AND NOT enrolled.retired) = 2;
+$current$;
+
+CREATE FUNCTION iori_db_order.fence_scope_qualification(parent_writer oid, writer_name name) RETURNS boolean
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp SET createrole_self_grant = ''
+AS $fence_qualification$
+DECLARE
+    login iori_db_order.scope_provider_qualifications%ROWTYPE;
+    expected name := 'iori_dbo_q_' || pg_catalog.substr(writer_name::text, 12);
+BEGIN
+    SELECT q.* INTO login FROM iori_db_order.scope_provider_qualifications AS q WHERE q.parent_writer_oid = parent_writer;
+    IF NOT FOUND THEN
+        RETURN NOT EXISTS (SELECT FROM pg_catalog.pg_roles AS role WHERE role.rolname = expected);
+    END IF;
+    IF login.qualifier_name <> expected
+        OR NOT iori_db_order.scope_provider_login_matches(login.qualifier_oid, expected, 'qualification', NULL, false) THEN
+        RETURN false;
+    END IF;
+    IF NOT iori_db_order.scope_provider_login_matches(login.qualifier_oid, expected, 'qualification', false) THEN
+        EXECUTE pg_catalog.format('ALTER ROLE %I NOLOGIN PASSWORD NULL', expected);
+    END IF;
+    RETURN iori_db_order.scope_provider_login_matches(login.qualifier_oid, expected, 'qualification', false);
+END
+$fence_qualification$;
+
+CREATE FUNCTION iori_db_order.scope_qualification_is_drained(parent_writer oid, writer_name name) RETURNS boolean
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = pg_catalog, pg_temp
+AS $drained$
+DECLARE
+    login iori_db_order.scope_provider_qualifications%ROWTYPE;
+    expected name := 'iori_dbo_q_' || pg_catalog.substr(writer_name::text, 12);
+BEGIN
+    SELECT q.* INTO login FROM iori_db_order.scope_provider_qualifications AS q WHERE q.parent_writer_oid = parent_writer;
+    IF NOT FOUND THEN
+        RETURN NOT EXISTS (SELECT FROM pg_catalog.pg_roles AS role WHERE role.rolname = expected);
+    END IF;
+    PERFORM pg_catalog.pg_stat_clear_snapshot();
+    RETURN login.qualifier_name = expected
+        AND iori_db_order.scope_provider_login_matches(login.qualifier_oid, expected, 'qualification', false)
+        AND NOT EXISTS (SELECT FROM pg_catalog.pg_stat_activity AS connection WHERE connection.usesysid = login.qualifier_oid);
+END
+$drained$;
 
 CREATE FUNCTION iori_db_order.allocate_scope_provider_pair(
     target_installation text, target_account text, target_project text, target_application text, target_environment text
@@ -198,7 +339,8 @@ BEGIN
                 (('writer', pair.writer_oid, pair.writer_name), ('reader', pair.reader_oid, pair.reader_name));
         IF retired_logins = 0 THEN
             IF iori_db_order.scope_provider_login_matches(pair.writer_oid, pair.writer_name, 'writer', true)
-                AND iori_db_order.scope_provider_login_matches(pair.reader_oid, pair.reader_name, 'reader', true) THEN
+                AND iori_db_order.scope_provider_login_matches(pair.reader_oid, pair.reader_name, 'reader', true)
+                AND iori_db_order.allocate_scope_qualification(pair.writer_oid, pair.writer_name) THEN
                 outcome := 'ok';
                 generation := pair.generation;
                 writer_oid := pair.writer_oid;
@@ -211,7 +353,8 @@ BEGIN
         END IF;
         IF retired_logins <> 2
             OR NOT iori_db_order.scope_provider_login_matches(pair.writer_oid, pair.writer_name, 'writer', false)
-            OR NOT iori_db_order.scope_provider_login_matches(pair.reader_oid, pair.reader_name, 'reader', false) THEN
+            OR NOT iori_db_order.scope_provider_login_matches(pair.reader_oid, pair.reader_name, 'reader', false)
+            OR NOT iori_db_order.scope_qualification_is_drained(pair.writer_oid, pair.writer_name) THEN
             RETURN NEXT;
             RETURN;
         END IF;
@@ -259,6 +402,9 @@ BEGIN
         (installation_id, account_id, project_id, application_id, environment_id, generation, writer_oid, writer_name, reader_oid, reader_name)
         VALUES (target_installation, target_account, target_project, target_application, target_environment,
             pair.generation, pair.writer_oid, pair.writer_name, pair.reader_oid, pair.reader_name);
+    IF NOT iori_db_order.allocate_scope_qualification(pair.writer_oid, pair.writer_name) THEN
+        RAISE check_violation USING MESSAGE = 'database qualification role could not be allocated';
+    END IF;
     outcome := 'ok';
     generation := pair.generation;
     writer_oid := pair.writer_oid;
@@ -327,12 +473,13 @@ BEGIN
 
     IF iori_db_order.scope_provider_login_matches(writer_oid, writer_name::name, 'writer', false)
         AND iori_db_order.scope_provider_login_matches(reader_oid, reader_name::name, 'reader', false) THEN
-        RETURN 'ok';
+        RETURN CASE WHEN iori_db_order.fence_scope_qualification(writer_oid, writer_name::name) THEN 'ok' ELSE 'conflict' END;
     END IF;
     -- Password drift blocks all active uses. Fencing may remove it only after
     -- both recorded identities and all their remaining role attributes match.
     IF NOT iori_db_order.scope_provider_login_matches(writer_oid, writer_name::name, 'writer', NULL, false)
-        OR NOT iori_db_order.scope_provider_login_matches(reader_oid, reader_name::name, 'reader', NULL, false) THEN
+        OR NOT iori_db_order.scope_provider_login_matches(reader_oid, reader_name::name, 'reader', NULL, false)
+        OR NOT iori_db_order.fence_scope_qualification(writer_oid, writer_name::name) THEN
         RETURN 'conflict';
     END IF;
 
@@ -384,10 +531,42 @@ AS $guard$
     END;
 $guard$;
 
+-- Replace the legacy guard only when the schema installer enrolled the
+-- qualification group and its policies. The dynamic path binds the SQL
+-- session identity to the exact live parent enrollment.
+DO $qualification_rls$
+BEGIN
+    IF (SELECT qualification_enabled FROM iori_db_order.scope_provider_installation WHERE singleton) THEN
+        CREATE OR REPLACE FUNCTION iori_db_order.qualification_scope_matches(text, text, text, text, text) RETURNS boolean
+        LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp
+        AS $scope$
+            SELECT NOT pg_catalog.pg_is_in_recovery()
+                AND EXISTS (SELECT FROM iori_db_order.current_scope_qualification($1,$2,$3,$4,$5) AS q
+                    JOIN pg_catalog.pg_roles AS role ON (role.oid, role.rolname) = (q.qualifier_oid, q.qualifier_name)
+                    WHERE role.rolname = session_user);
+        $scope$;
+        ALTER FUNCTION iori_db_order.qualification_scope_matches(text, text, text, text, text) OWNER TO iori_db_order_scope_provider;
+    END IF;
+END
+$qualification_rls$;
+
+CREATE OR REPLACE FUNCTION iori_db_order.scope_qualification_retirement_ready(writer_oid oid, writer_name name) RETURNS boolean
+LANGUAGE sql VOLATILE SECURITY DEFINER SET search_path = pg_catalog, pg_temp
+AS $retirement$
+    SELECT CASE WHEN writer_name::text COLLATE "C" ~ '^iori_dbo_w_' THEN
+        iori_db_order.scope_qualification_is_drained(writer_oid, writer_name)
+    ELSE true END;
+$retirement$;
+
 REVOKE ALL ON FUNCTION iori_db_order.scope_provider_caller(),
     iori_db_order.scope_provider_installation_matches(text),
     iori_db_order.scope_provider_environment(text, text, text, text, text),
     iori_db_order.scope_provider_login_matches(oid, name, text, boolean, boolean),
+    iori_db_order.allocate_scope_qualification(oid, name),
+    iori_db_order.current_scope_qualification(text, text, text, text, text),
+    iori_db_order.fence_scope_qualification(oid, name),
+    iori_db_order.scope_qualification_is_drained(oid, name),
+    iori_db_order.scope_qualification_retirement_ready(oid, name),
     iori_db_order.allocate_scope_provider_pair(text, text, text, text, text),
     iori_db_order.confirm_scope_provider_pair(text, text, text, text, text, bigint, oid, text, oid, text),
     iori_db_order.fence_scope_provider_pair(text, text, text, text, text, bigint, oid, text, oid, text)
@@ -397,6 +576,11 @@ ALTER FUNCTION iori_db_order.scope_provider_caller() OWNER TO iori_db_order_scop
 ALTER FUNCTION iori_db_order.scope_provider_installation_matches(text) OWNER TO iori_db_order_scope_provider;
 ALTER FUNCTION iori_db_order.scope_provider_environment(text, text, text, text, text) OWNER TO iori_db_order_scope_provider;
 ALTER FUNCTION iori_db_order.scope_provider_login_matches(oid, name, text, boolean, boolean) OWNER TO iori_db_order_scope_provider;
+ALTER FUNCTION iori_db_order.allocate_scope_qualification(oid, name) OWNER TO iori_db_order_scope_provider;
+ALTER FUNCTION iori_db_order.current_scope_qualification(text, text, text, text, text) OWNER TO iori_db_order_scope_provider;
+ALTER FUNCTION iori_db_order.fence_scope_qualification(oid, name) OWNER TO iori_db_order_scope_provider;
+ALTER FUNCTION iori_db_order.scope_qualification_is_drained(oid, name) OWNER TO iori_db_order_scope_provider;
+ALTER FUNCTION iori_db_order.scope_qualification_retirement_ready(oid, name) OWNER TO iori_db_order_scope_provider;
 ALTER FUNCTION iori_db_order.allocate_scope_provider_pair(text, text, text, text, text) OWNER TO iori_db_order_scope_provider;
 ALTER FUNCTION iori_db_order.confirm_scope_provider_pair(text, text, text, text, text, bigint, oid, text, oid, text)
     OWNER TO iori_db_order_scope_provider;
@@ -421,5 +605,7 @@ BEGIN
     EXECUTE pg_catalog.format(
         'GRANT EXECUTE ON FUNCTION iori_db_order.scope_provider_login_matches(oid, name, text, boolean, boolean) TO %I', installer);
     EXECUTE pg_catalog.format('GRANT EXECUTE ON FUNCTION iori_db_order.confirm_scope_provider_pair(text, text, text, text, text, bigint, oid, text, oid, text) TO %I', installer);
+    EXECUTE pg_catalog.format('GRANT EXECUTE ON FUNCTION iori_db_order.scope_qualification_retirement_ready(oid, name) TO %I', installer);
+    EXECUTE pg_catalog.format('GRANT EXECUTE ON FUNCTION iori_db_order.qualification_scope_matches(text, text, text, text, text) TO %I', installer);
 END
 $schema_owner$;

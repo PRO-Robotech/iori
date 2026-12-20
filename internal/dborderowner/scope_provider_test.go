@@ -146,7 +146,8 @@ func TestDatabaseOrderScopeProviderPostgres(t *testing.T) {
 		} {
 			providerTestSQLState(t, limited, "42501", sql)
 		}
-		providerTestSQLState(t, f.dba, "23514", `TRUNCATE iori_db_order.scope_provider_pairs`)
+		providerTestSQLState(t, f.dba, "0A000", `TRUNCATE iori_db_order.scope_provider_pairs`)
+		providerTestSQLState(t, f.dba, "23514", `TRUNCATE iori_db_order.scope_provider_pairs, iori_db_order.scope_provider_qualifications`)
 		if count := f.rows("scope_provider_pairs"); count != 0 {
 			t.Fatalf("denied path created %d pair(s)", count)
 		}

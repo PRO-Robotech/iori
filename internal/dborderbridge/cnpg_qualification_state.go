@@ -6,6 +6,7 @@ package dborderbridge
 import (
 	"context"
 	"slices"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -29,6 +30,10 @@ type CNPGQualificationStateConfig struct {
 	Targets                 TargetReader
 	ReadProfile             ReadCNPGQualificationProfile
 	ReadServerTLSSecretUID  func(context.Context, dbordereffect.CNPGOrderPlanProfile, dborderowner.EffectOrder) (string, error)
+	// The SQL directory's confirmed assignment bounds the qualification
+	// reader and is rechecked after each independent state snapshot.
+	ConfirmAssignment func(context.Context) error
+	ValidUntil        time.Time
 }
 
 type CNPGQualificationStateReader struct {
@@ -57,7 +62,8 @@ func OpenCNPGQualificationState(ctx context.Context, database *pgxpool.Config, w
 func (r *CNPGQualificationStateReader) Close() { r.registry.Close() }
 
 func (cfg CNPGQualificationStateConfig) bindTarget() (orderTarget, error) {
-	if cfg.ReadProfile == nil || !validQualificationNamespace(cfg.Namespace) {
+	if cfg.ReadProfile == nil || !validQualificationNamespace(cfg.Namespace) ||
+		(cfg.ConfirmAssignment == nil) != cfg.ValidUntil.IsZero() {
 		return orderTarget{}, dborderowner.ErrInvalid
 	}
 	return bindOrderTarget(cfg.Targets, cfg.Namespace.Scope, cfg.ControllerID, cfg.ControllerHomeAccountID, cfg.InstallationWorkload)
@@ -74,6 +80,14 @@ func (r *CNPGQualificationStateReader) Read(ctx context.Context, order dborderow
 	cfg := r.config
 	if order.Key.Scope != cfg.Namespace.Scope || !jwsv1.ValidJTI(order.AttemptID) || !jwsv1.ValidJTI(order.DecisionID) {
 		return state, dborderowner.ErrDenied
+	}
+	if cfg.ConfirmAssignment != nil {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, cfg.ValidUntil)
+		defer cancel()
+		if ctx.Err() != nil || cfg.ConfirmAssignment(ctx) != nil || ctx.Err() != nil {
+			return state, dborderowner.ErrUnavailable
+		}
 	}
 	orders, err := r.target.discover(ctx)
 	if err != nil {
@@ -124,6 +138,11 @@ func (r *CNPGQualificationStateReader) Read(ctx context.Context, order dborderow
 		}
 		if !jwsv1.ValidJTI(tlsSecretUID) || tlsSecretUID == profile.AccountCA.CASecret.UID || tlsSecretUID == cfg.Namespace.NamespaceUID {
 			return state, dborderowner.ErrDenied
+		}
+	}
+	if cfg.ConfirmAssignment != nil {
+		if ctx.Err() != nil || cfg.ConfirmAssignment(ctx) != nil || ctx.Err() != nil {
+			return state, dborderowner.ErrUnavailable
 		}
 	}
 	return dbordereffect.CNPGQualificationState{Accepted: accepted, Current: dborderowner.Admission{

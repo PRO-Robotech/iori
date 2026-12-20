@@ -25,13 +25,15 @@ import (
 )
 
 // AssignmentDatabaseQualificationReadConfig supplies each role with its
-// independently enrolled live read authorities. Database resolves a protected
-// login for the exact scope. OpenCNPGQualificationState verifies its SQL RLS
-// and privileges, then confirms transaction snapshots through WAL.
+// independently enrolled live read authorities. SQL selects the certificate
+// login through the native scope directory. An external provider can supply
+// its own scoped Database callback. The qualification reader independently
+// verifies SQL RLS and privileges and confirms transaction snapshots via WAL.
 type AssignmentDatabaseQualificationReadConfig struct {
 	CNPG             *AssignmentDatabaseCNPG
 	Registry         dborderbridge.InstallationRegistry
 	Database         func(context.Context, dborderowner.Scope) (*pgxpool.Config, error)
+	SQL              *AssignmentDatabaseQualificationSQLConfig
 	WAL              store.WALAuthority
 	CapturePublicKey ed25519.PublicKey
 	Timeout          time.Duration
@@ -40,7 +42,7 @@ type AssignmentDatabaseQualificationReadConfig struct {
 func (r AssignmentDatabaseQualificationReadConfig) prepare() (AssignmentDatabaseQualificationReadConfig, error) {
 	var none AssignmentDatabaseQualificationReadConfig
 	reg := r.Registry
-	if r.CNPG == nil || r.Database == nil || r.WAL == nil || reg.Targets == nil || !jwsv1.ValidID(reg.InstallationID) ||
+	if r.CNPG == nil || (r.Database == nil) == (r.SQL == nil) || r.WAL == nil || reg.Targets == nil || !jwsv1.ValidID(reg.InstallationID) ||
 		!jwsv1.ValidID(reg.ControllerID) || !jwsv1.ValidID(reg.HomeAccountID) || !jwsv1.ValidID(reg.ClusterID) ||
 		reg.VaultAudience == "" || r.Timeout <= 0 || r.Timeout > qualificationMaxTimeout {
 		return none, dborderowner.ErrInvalid
@@ -53,6 +55,13 @@ func (r AssignmentDatabaseQualificationReadConfig) prepare() (AssignmentDatabase
 	}
 	if controller, home := reg.Targets.BoundController(); controller != reg.ControllerID || home != reg.HomeAccountID {
 		return none, dborderowner.ErrDenied
+	}
+	if r.SQL != nil {
+		if !r.SQL.valid() {
+			return none, dborderowner.ErrInvalid
+		}
+		sql := *r.SQL
+		r.SQL = &sql
 	}
 	r.CapturePublicKey = bytes.Clone(r.CapturePublicKey)
 	r.Registry.Workload.RequiredPlatforms = slices.Clone(reg.Workload.RequiredPlatforms)
@@ -87,15 +96,38 @@ func (r AssignmentDatabaseQualificationReadConfig) open(ctx context.Context, ord
 	if err != nil {
 		return nil, nil, err
 	}
-	database, err := r.Database(ctx, scope)
-	if err != nil || database == nil || ctx.Err() != nil {
-		return nil, nil, dborderowner.ErrUnavailable
-	}
-	state, err := dborderbridge.OpenCNPGQualificationState(ctx, database, r.WAL, dborderbridge.CNPGQualificationStateConfig{
+	stateConfig := dborderbridge.CNPGQualificationStateConfig{
 		Namespace: ns, ControllerID: reg.ControllerID, ControllerHomeAccountID: reg.HomeAccountID,
 		InstallationWorkload: reg.Workload, Targets: reg.Targets, ReadProfile: profiles.Read,
 		ReadServerTLSSecretUID: profiles.ReadServerTLSSecretUID,
-	})
+	}
+	var database *pgxpool.Config
+	if r.SQL == nil {
+		database, err = r.Database(ctx, scope)
+		if err != nil {
+			return nil, nil, dborderowner.ErrUnavailable
+		}
+	} else {
+		var binding dborderbridge.InstallationScopeBinding
+		database, binding, err = r.SQL.open(ctx, reg, scope, r.WAL)
+		if err == nil {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithDeadline(ctx, binding.ExpiresAt)
+			defer cancel()
+			stateConfig.ValidUntil = binding.ExpiresAt
+			stateConfig.ConfirmAssignment = func(read context.Context) error {
+				_, err := reg.ReadBoundTarget(read, binding)
+				return err
+			}
+		}
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	if database == nil || ctx.Err() != nil {
+		return nil, nil, dborderowner.ErrUnavailable
+	}
+	state, err := dborderbridge.OpenCNPGQualificationState(ctx, database, r.WAL, stateConfig)
 	if err != nil {
 		return nil, nil, err
 	}

@@ -52,33 +52,47 @@ func ConfirmScopeDirectoryReadiness(ctx context.Context, db *pgxpool.Config, wal
 func ResolveScopeDirectory(ctx context.Context, db *pgxpool.Config, scope Scope, wal store.WALAuthority,
 	confirm ScopeDirectoryConfirm,
 ) (ScopeEnrollment, error) {
-	if db == nil || db.ConnConfig == nil || db.ConnConfig.User != scopeDirectoryLogin || db.ConnConfig.Password != "" ||
+	pair, _, err := resolveScopeDirectory(ctx, db, scope, wal, confirm, false)
+	return pair, err
+}
+
+func resolveScopeDirectory(ctx context.Context, db *pgxpool.Config, scope Scope, wal store.WALAuthority,
+	confirm ScopeDirectoryConfirm, requireQualification bool,
+) (ScopeEnrollment, ScopeLogin, error) {
+	var noPair ScopeEnrollment
+	var noLogin ScopeLogin
+	if ctx == nil || db == nil || db.ConnConfig == nil || db.ConnConfig.User != scopeDirectoryLogin || db.ConnConfig.Password != "" ||
 		!scope.valid() || wal == nil || confirm == nil {
-		return ScopeEnrollment{}, ErrInvalid
+		return noPair, noLogin, ErrInvalid
 	}
 	deadline, err := confirmScopeDirectory(ctx, scope, confirm)
 	if err != nil {
-		return ScopeEnrollment{}, err
+		return noPair, noLogin, err
 	}
 	ctx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
 
 	registry, err := openRegistry(ctx, db, Config{}, wal, checkScopeDirectoryRole)
 	if err != nil {
-		return ScopeEnrollment{}, err
+		return noPair, noLogin, err
 	}
 	defer registry.Close()
 
-	const query = `SELECT outcome, coalesce(generation, 0), coalesce(writer_oid, 0::oid), coalesce(writer_name, ''),
-		coalesce(reader_oid, 0::oid), coalesce(reader_name, '')
-		FROM iori_db_order.lookup_scope_directory($1,$2,$3,$4,$5)`
+	query := `SELECT outcome, coalesce(generation, 0), coalesce(writer_oid, 0::oid), coalesce(writer_name, ''),
+		coalesce(reader_oid, 0::oid), coalesce(reader_name, '')`
 	pair := ScopeEnrollment{Scope: scope}
+	var qualification ScopeLogin
 	var outcome string
+	destinations := []any{&outcome, &pair.Generation, &pair.Writer.OID, &pair.Writer.Name, &pair.Reader.OID, &pair.Reader.Name}
+	if requireQualification {
+		query += `, coalesce(qualifier_oid, 0::oid), coalesce(qualifier_name, '')`
+		destinations = append(destinations, &qualification.OID, &qualification.Name)
+	}
+	query += ` FROM iori_db_order.lookup_scope_directory($1,$2,$3,$4,$5)`
 	// The SQL lookup takes the shared lifecycle lock before reading. With
 	// Read Committed its lookup snapshot is acquired after the lock.
 	err = store.WithWAL(ctx, registry.pool, wal, pgx.ReadCommitted, pgx.ReadOnly, func(tx pgx.Tx) (bool, error) {
-		err := tx.QueryRow(ctx, query, scopeArgs(scope)...).Scan(&outcome, &pair.Generation,
-			&pair.Writer.OID, &pair.Writer.Name, &pair.Reader.OID, &pair.Reader.Name)
+		err := tx.QueryRow(ctx, query, scopeArgs(scope)...).Scan(destinations...)
 		if err != nil {
 			return false, ErrUnavailable
 		}
@@ -88,8 +102,11 @@ func ResolveScopeDirectory(ctx context.Context, db *pgxpool.Config, scope Scope,
 			if err != nil || !pair.valid() || pair.Writer.Name != writer || pair.Reader.Name != reader {
 				return false, ErrUnavailable
 			}
+			if requireQualification && !matchesScopeQualificationLogin(pair, qualification) {
+				return false, ErrUnavailable
+			}
 		case "not_found":
-			if pair != (ScopeEnrollment{Scope: scope}) {
+			if pair != (ScopeEnrollment{Scope: scope}) || qualification != noLogin {
 				return false, ErrUnavailable
 			}
 		default:
@@ -98,20 +115,20 @@ func ResolveScopeDirectory(ctx context.Context, db *pgxpool.Config, scope Scope,
 		return true, nil
 	})
 	if err != nil {
-		return ScopeEnrollment{}, ErrUnavailable
+		return noPair, noLogin, ErrUnavailable
 	}
 	currentDeadline, err := confirmScopeDirectory(ctx, scope, confirm)
 	if err != nil {
-		return ScopeEnrollment{}, err
+		return noPair, noLogin, err
 	}
 	now := time.Now()
 	if !now.Before(deadline) || !now.Before(currentDeadline) || ctx.Err() != nil {
-		return ScopeEnrollment{}, ErrUnavailable
+		return noPair, noLogin, ErrUnavailable
 	}
 	if outcome == "not_found" {
-		return ScopeEnrollment{}, ErrNotFound
+		return noPair, noLogin, ErrNotFound
 	}
-	return pair, nil
+	return pair, qualification, nil
 }
 
 func confirmScopeDirectory(ctx context.Context, scope Scope, confirm ScopeDirectoryConfirm) (time.Time, error) {

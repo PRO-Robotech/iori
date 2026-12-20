@@ -108,9 +108,19 @@ AS $provider$
     SELECT $2::text COLLATE "C" !~ '^iori_dbo_[wr]_';
 $provider$;
 
-CREATE FUNCTION iori_db_order.scope_matches(text, text, text, text, text) RETURNS boolean
+-- A dynamic qualification login requires a provider-specific identity and
+-- enrollment check. The legacy schema grants no access to the reserved role
+-- prefix until that authority is installed.
+CREATE FUNCTION iori_db_order.qualification_scope_matches(text, text, text, text, text) RETURNS boolean
+LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp
+AS $qualification$
+    SELECT false;
+$qualification$;
+REVOKE ALL ON FUNCTION iori_db_order.qualification_scope_matches(text, text, text, text, text) FROM PUBLIC;
+
+CREATE FUNCTION iori_db_order.runtime_scope_matches(text, text, text, text, text) RETURNS boolean
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp
-AS $scope$
+AS $runtime_scope$
     SELECT NOT pg_catalog.pg_is_in_recovery() AND EXISTS (
         SELECT FROM iori_db_order.runtime_scopes AS enrolled
         JOIN pg_catalog.pg_roles AS login ON login.oid = enrolled.login_oid AND login.rolname = enrolled.login_name
@@ -121,6 +131,21 @@ AS $scope$
             AND iori_db_order.scope_provider_active_login(login.oid, login.rolname)
             AND (enrolled.login_kind IS NULL OR iori_db_order.scope_login_matches(login.oid, login.rolname, enrolled.login_kind))
     );
+$runtime_scope$;
+
+-- TLS activity is visible to the authenticated login. Evaluate it before
+-- the private enrollment checks run under their separate SQL owners.
+CREATE FUNCTION iori_db_order.scope_matches(text, text, text, text, text) RETURNS boolean
+LANGUAGE plpgsql STABLE SET search_path = pg_catalog, pg_temp
+AS $scope$
+BEGIN
+    IF session_user::text COLLATE "C" ~ '^iori_dbo_q_' THEN
+        RETURN EXISTS (SELECT FROM pg_catalog.pg_stat_ssl AS connection
+            WHERE connection.pid = pg_catalog.pg_backend_pid() AND connection.ssl AND connection.client_dn IS NOT NULL)
+            AND iori_db_order.qualification_scope_matches($1,$2,$3,$4,$5);
+    END IF;
+    RETURN iori_db_order.runtime_scope_matches($1,$2,$3,$4,$5);
+END
 $scope$;
 
 -- The optional provider replaces this guard with exact ledger verification.
@@ -138,6 +163,13 @@ $guard$;
 -- fresh external evidence for the exact scope, generation, and both native
 -- identities before calling SQL. Its login has no access to the protected
 -- rows, role administration, or credential issuance.
+CREATE FUNCTION iori_db_order.scope_qualification_retirement_ready(writer_oid oid, writer_name name) RETURNS boolean
+LANGUAGE sql VOLATILE SET search_path = pg_catalog, pg_temp
+AS $retirement$
+    SELECT writer_name::text COLLATE "C" !~ '^iori_dbo_w_';
+$retirement$;
+REVOKE ALL ON FUNCTION iori_db_order.scope_qualification_retirement_ready(oid, name) FROM PUBLIC;
+
 CREATE FUNCTION iori_db_order.change_scope_enrollment(
     retire boolean, target_installation text, target_account text, target_project text, target_application text, target_environment text,
     target_generation bigint, writer_oid oid, writer_name text, reader_oid oid, reader_name text, evidence_digest text
@@ -196,6 +228,7 @@ BEGIN
         -- their sessions. An old repeatable-read snapshot may outlive a marker.
         PERFORM pg_catalog.pg_stat_clear_snapshot();
         IF retired_logins <> 0
+            OR NOT iori_db_order.scope_qualification_retirement_ready(writer_oid, writer_name::name)
             OR EXISTS (SELECT FROM pg_catalog.pg_roles AS login WHERE login.oid IN (writer_oid, reader_oid) AND login.rolcanlogin)
             OR EXISTS (SELECT FROM pg_catalog.pg_stat_activity AS connection WHERE connection.usesysid IN (writer_oid, reader_oid)) THEN
             RETURN 'unavailable';
@@ -339,7 +372,8 @@ REVOKE ALL ON SCHEMA iori_db_order FROM PUBLIC, iori_db_order_runtime, iori_db_o
 REVOKE ALL ON ALL TABLES IN SCHEMA iori_db_order FROM PUBLIC, iori_db_order_runtime, iori_db_order_metadata;
 REVOKE ALL ON ALL FUNCTIONS IN SCHEMA iori_db_order FROM PUBLIC, iori_db_order_runtime, iori_db_order_metadata;
 GRANT USAGE ON SCHEMA iori_db_order TO iori_db_order_runtime, iori_db_order_metadata;
-GRANT EXECUTE ON FUNCTION iori_db_order.scope_matches(text, text, text, text, text) TO iori_db_order_runtime, iori_db_order_metadata;
+GRANT EXECUTE ON FUNCTION iori_db_order.scope_matches(text, text, text, text, text),
+    iori_db_order.runtime_scope_matches(text, text, text, text, text) TO iori_db_order_runtime, iori_db_order_metadata;
 GRANT SELECT ON iori_db_order.orders, iori_db_order.resources, iori_db_order.publications TO iori_db_order_runtime, iori_db_order_metadata;
 GRANT INSERT (installation_id, account_id, project_id, application_id, environment_id, request_id,
     class, attempt_id, decision_id, controller_subject_id, assignment_generation, spec_revision, spec_digest, targets_digest, evidence_digest)

@@ -115,4 +115,42 @@ func TestCNPGQualificationStateBindsCurrentTargetAndJournal(t *testing.T) {
 			}
 		})
 	}
+	t.Run("confirmed enrollment bounds WAL state", func(t *testing.T) {
+		until := time.Now().Add(time.Minute)
+		var checks, reads int
+		cfg := CNPGQualificationStateConfig{
+			Namespace: profile.Namespace, ControllerID: bridge.controller, Targets: bridge,
+			ReadProfile: func(context.Context) (dbordereffect.CNPGOrderPlanProfile, error) { return profile, nil },
+			ValidUntil:  until,
+			ConfirmAssignment: func(ctx context.Context) error {
+				deadline, ok := ctx.Deadline()
+				if !ok || deadline.After(until) {
+					t.Fatal("qualification read exceeded the assignment lease")
+				}
+				checks++
+				if checks == 2 {
+					return dborderowner.ErrDenied
+				}
+				return nil
+			},
+		}
+		target, err := cfg.bindTarget()
+		if err != nil {
+			t.Fatal(err)
+		}
+		reader := &CNPGQualificationStateReader{config: cfg, target: target,
+			readOrder: func(context.Context, dborderowner.EffectOrder) (dborderowner.QualificationOrder, error) {
+				reads++
+				return dborderowner.QualificationOrder{Accepted: accepted}, nil
+			}}
+		if state, err := reader.Read(t.Context(), order); !errors.Is(err, dborderowner.ErrUnavailable) ||
+			state != (dbordereffect.CNPGQualificationState{}) || checks != 2 || reads != 1 {
+			t.Fatalf("assignment withdrawal after the WAL read released state: %+v (%v)", state, err)
+		}
+		reader.config.ValidUntil = time.Now().Add(-time.Second)
+		if state, err := reader.Read(t.Context(), order); !errors.Is(err, dborderowner.ErrUnavailable) ||
+			state != (dbordereffect.CNPGQualificationState{}) || checks != 2 || reads != 1 {
+			t.Fatalf("an expired lease opened the WAL reader: %+v (%v)", state, err)
+		}
+	})
 }

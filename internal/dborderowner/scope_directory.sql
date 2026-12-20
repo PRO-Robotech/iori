@@ -24,7 +24,8 @@ $directory$;
 
 CREATE FUNCTION iori_db_order.lookup_scope_directory(
     target_installation text, target_account text, target_project text, target_application text, target_environment text
-) RETURNS TABLE (outcome text, generation bigint, writer_oid oid, writer_name text, reader_oid oid, reader_name text)
+) RETURNS TABLE (outcome text, generation bigint, writer_oid oid, writer_name text, reader_oid oid, reader_name text,
+    qualifier_oid oid, qualifier_name text)
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = pg_catalog, pg_temp
 AS $lookup$
 DECLARE
@@ -90,6 +91,9 @@ BEGIN
             writer_name := pair.writer_name;
             reader_oid := pair.reader_oid;
             reader_name := pair.reader_name;
+            SELECT q.qualifier_oid, q.qualifier_name::text INTO qualifier_oid, qualifier_name
+            FROM iori_db_order.current_scope_qualification(target_installation, target_account, target_project,
+                target_application, target_environment) AS q WHERE q.generation = pair.generation;
         END IF;
     END IF;
     RETURN NEXT;

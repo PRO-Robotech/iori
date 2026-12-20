@@ -22,9 +22,13 @@ CREATE POLICY scoped_qualification ON iori_db_order.effect_closures FOR SELECT T
     USING (iori_db_order.scope_matches(installation_id, account_id, project_id, application_id, environment_id));
 
 GRANT USAGE ON SCHEMA iori_db_order TO iori_db_order_qualification;
-GRANT EXECUTE ON FUNCTION iori_db_order.scope_matches(text, text, text, text, text) TO iori_db_order_qualification;
+GRANT EXECUTE ON FUNCTION iori_db_order.scope_matches(text, text, text, text, text),
+    iori_db_order.runtime_scope_matches(text, text, text, text, text),
+    iori_db_order.qualification_scope_matches(text, text, text, text, text) TO iori_db_order_qualification;
 GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO iori_db_order_qualification;
-GRANT SELECT ON iori_db_order.orders TO iori_db_order_qualification;
+GRANT SELECT (installation_id, account_id, project_id, application_id, environment_id, request_id, class,
+    attempt_id, decision_id, controller_subject_id, assignment_generation, spec_revision, spec_digest, targets_digest,
+    evidence_digest, accepted_at) ON iori_db_order.orders TO iori_db_order_qualification;
 GRANT SELECT (installation_id, account_id, project_id, application_id, environment_id, attempt_id)
     ON iori_db_order.effect_plans, iori_db_order.effect_closures TO iori_db_order_qualification;
 
