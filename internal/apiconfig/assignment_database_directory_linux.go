@@ -187,7 +187,8 @@ func (w *loadedAssignmentInstallationWorkload) openAssignmentDatabaseDirectory(c
 				}
 			}
 		}
-		if err := attachCNPGMigrationDatabaseProof(server, cfg.InstallationID, peers, previous, sessions.migrationDatabase); err != nil {
+		if err := attachCNPGMigrationDatabaseProof(server, cfg.InstallationID, peers, previous,
+			sessions.migrationDatabase, sessions.migrationDatabasePreview); err != nil {
 			return nil, err
 		}
 	}

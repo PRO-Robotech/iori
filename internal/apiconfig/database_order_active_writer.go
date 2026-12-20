@@ -33,7 +33,7 @@ type readInitialDatabaseOrder func(context.Context, dborderowner.Key) (dborderbr
 
 type activeDatabaseWriterSession struct {
 	readStatus      dborderstatus.Reader
-	readMigration   dborderbridge.ReadNativeMigrationDatabaseOrder
+	migration       scopedMigrationDatabaseReads
 	readInitial     readInitialDatabaseOrder
 	profile         dborderbridge.NativeDatabaseProviderProfileSession
 	readPublication func(context.Context, dborderowner.Key) (dborderbridge.NativePublicationObservation, error)
@@ -132,13 +132,13 @@ func (s *activeDatabaseWriterSessions) registerOwner(ctx context.Context, profil
 	readPublication func(context.Context, dborderowner.Key) (dborderbridge.NativePublicationObservation, error),
 	readInitial readInitialDatabaseOrder, activate activateScopedDatabasePublication, status dborderstatus.Reader,
 ) (func(), error) {
-	return s.registerWithMigration(ctx, profile, readPublication, readInitial, activate, status, nil)
+	return s.registerWithMigration(ctx, profile, readPublication, readInitial, activate, status, scopedMigrationDatabaseReads{})
 }
 
 func (s *activeDatabaseWriterSessions) registerWithMigration(ctx context.Context, profile dborderbridge.NativeDatabaseProviderProfileSession,
 	readPublication func(context.Context, dborderowner.Key) (dborderbridge.NativePublicationObservation, error),
 	readInitial readInitialDatabaseOrder, activate activateScopedDatabasePublication, status dborderstatus.Reader,
-	migration dborderbridge.ReadNativeMigrationDatabaseOrder,
+	migration scopedMigrationDatabaseReads,
 ) (func(), error) {
 	if s == nil || ctx == nil || !validDatabaseMetadataScope(profile.Scope) || !jwsv1.ValidID(profile.TargetID) ||
 		!spec.ValidComponentID(profile.ComponentID) || !jwsv1.ValidID(profile.ClusterID) || profile.VaultAudience == "" ||
@@ -146,7 +146,8 @@ func (s *activeDatabaseWriterSessions) registerWithMigration(ctx context.Context
 		profile.ReadTarget == nil || profile.ConfirmWriter == nil || profile.ReadProvider == nil {
 		return nil, dborderowner.ErrInvalid
 	}
-	if profile.Scope.InstallationID != s.installationID || ((activate != nil || readInitial != nil || status != nil || migration != nil) && readPublication == nil) {
+	if profile.Scope.InstallationID != s.installationID ||
+		((activate != nil || readInitial != nil || status != nil || migration.order != nil || migration.preview != nil) && readPublication == nil) {
 		return nil, dborderowner.ErrDenied
 	}
 	until, bounded := ctx.Deadline()
@@ -171,7 +172,7 @@ func (s *activeDatabaseWriterSessions) registerWithMigration(ctx context.Context
 	}
 	lifetime, cancel := context.WithCancel(ctx)
 	entry := &activeDatabaseWriterSession{profile: profile, readPublication: readPublication, readInitial: readInitial, activate: activate,
-		readStatus: status, readMigration: migration, publicationID: publicationID,
+		readStatus: status, migration: migration, publicationID: publicationID,
 		lifetime: lifetime, cancel: cancel, until: until}
 	s.current = entry
 	return sync.OnceFunc(func() {

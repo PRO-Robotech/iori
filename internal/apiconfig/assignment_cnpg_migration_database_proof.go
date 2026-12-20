@@ -50,10 +50,14 @@ type cnpgMigrationDatabaseProofReply struct {
 }
 
 func (q cnpgMigrationDatabaseProofRequest) valid(installation string) bool {
-	user, human := strings.CutPrefix(q.Subject, "user:")
-	stamp, version := databaseidentity.RegistrationTime(q.RegisteredVersion)
-	return q.Version == 1 && jwsv1.ValidJTI(q.Challenge) && human && ids.IsValid(user, "usr") &&
-		validCNPGQualificationOrder(installation, q.Order) && version && !stamp.After(time.Now())
+	return q.Version == 1 && jwsv1.ValidJTI(q.Challenge) && validCNPGQualificationOrder(installation, q.Order) &&
+		validMigrationDatabaseSubjectVersion(q.Subject, q.RegisteredVersion)
+}
+
+func validMigrationDatabaseSubjectVersion(subject, version string) bool {
+	user, human := strings.CutPrefix(subject, "user:")
+	stamp, registered := databaseidentity.RegistrationTime(version)
+	return human && ids.IsValid(user, "usr") && registered && !stamp.After(time.Now())
 }
 
 func (q cnpgMigrationDatabaseProofRequest) accepts(fact dborderbridge.NativeMigrationDatabaseObservation, started, now time.Time) bool {
@@ -62,22 +66,31 @@ func (q cnpgMigrationDatabaseProofRequest) accepts(fact dborderbridge.NativeMigr
 	return fact.Database.Order == q.Order && fact.Database.RegisteredVersion == q.RegisteredVersion &&
 		fact.Database.Namespace.Scope == scope &&
 		fact.Database.SourceID == databaseidentity.SourceID(scope.InstallationID, a.AccountID, a.ProjectID, a.ApplicationID, a.EnvironmentID, q.Order.Key.RequestID) &&
-		workloaddelivery.ValidMaterialDigest(fact.ServerLeafDERSHA256) && !fact.ObservedAt.Before(started) &&
-		dborderstatus.FreshWindow(fact.ObservedAt, now, fact.FreshUntil) && !fact.ValidUntil.Before(fact.FreshUntil)
+		currentMigrationPrimary(fact, started, now)
+}
+
+func currentMigrationPrimary(fact dborderbridge.NativeMigrationDatabaseObservation, started, now time.Time) bool {
+	return workloaddelivery.ValidMaterialDigest(fact.ServerLeafDERSHA256) && !fact.ObservedAt.Before(started) &&
+		dborderstatus.FreshWindow(fact.ObservedAt, now, fact.FreshUntil) &&
+		fact.FreshUntil.Sub(fact.ObservedAt) <= dborderowner.DatabaseProviderProbeLifetime && !fact.ValidUntil.Before(fact.FreshUntil)
+}
+
+func newCNPGMigrationDatabaseTransport(installation string, transport ownerhttp.Config, path string) (*ownerhttp.Client, error) {
+	if !jwsv1.ValidID(installation) || transport.PeerSPKISHA256 == ([sha256.Size]byte{}) ||
+		(transport.Path != "" && transport.Path != path) {
+		return nil, dborderowner.ErrInvalid
+	}
+	transport.Path = path
+	transport.RequestLimit, transport.ResponseLimit = migrationDatabasePacketLimit, migrationDatabasePacketLimit
+	transport.MinTLSVersion, transport.CancelDialWithRequest = tls.VersionTLS13, true
+	return ownerhttp.New(transport)
 }
 
 // NewAssignmentCNPGMigrationDatabaseProofClient reads the exact current
 // order, registered Version, human Kaname grant and observed primary. The
 // controller's private listener supplies the proof over pinned mTLS.
 func NewAssignmentCNPGMigrationDatabaseProofClient(installation string, transport ownerhttp.Config) (dborderbridge.ReadNativeMigrationDatabaseOrder, error) {
-	if !jwsv1.ValidID(installation) || transport.PeerSPKISHA256 == ([sha256.Size]byte{}) ||
-		(transport.Path != "" && transport.Path != AssignmentCNPGMigrationDatabaseProofPath) {
-		return nil, dborderowner.ErrInvalid
-	}
-	transport.Path = AssignmentCNPGMigrationDatabaseProofPath
-	transport.RequestLimit, transport.ResponseLimit = migrationDatabasePacketLimit, migrationDatabasePacketLimit
-	transport.MinTLSVersion, transport.CancelDialWithRequest = tls.VersionTLS13, true
-	client, err := ownerhttp.New(transport)
+	client, err := newCNPGMigrationDatabaseTransport(installation, transport, AssignmentCNPGMigrationDatabaseProofPath)
 	if err != nil {
 		return nil, err
 	}
@@ -142,12 +155,13 @@ func cnpgMigrationDatabaseProofHandler(installation string, caller AssignmentDat
 
 func attachCNPGMigrationDatabaseProof(server *http.Server, installation string, callers []AssignmentDatabaseQualificationPeer,
 	existing []AssignmentDatabaseQualificationPeer,
-	read dborderbridge.ReadNativeMigrationDatabaseOrder,
+	read dborderbridge.ReadNativeMigrationDatabaseOrder, preview dborderbridge.ReadNativeMigrationDatabase,
 ) error {
 	if !jwsv1.ValidID(installation) || read == nil || len(callers) == 0 || len(callers) > 2 ||
 		server == nil || server.Handler == nil || server.TLSConfig == nil || server.TLSConfig.VerifyConnection == nil ||
 		server.TLSConfig.GetConfigForClient != nil || len(server.TLSConfig.Certificates) != 1 ||
-		server.TLSConfig.ClientAuth != tls.RequireAndVerifyClientCert || server.TLSConfig.ClientCAs == nil {
+		server.TLSConfig.ClientAuth != tls.RequireAndVerifyClientCert || server.TLSConfig.ClientCAs == nil ||
+		(len(callers) == 2 && preview == nil) {
 		return dborderowner.ErrInvalid
 	}
 	leaf := server.TLSConfig.Certificates[0].Leaf
@@ -160,6 +174,10 @@ func attachCNPGMigrationDatabaseProof(server *http.Server, installation string, 
 		handlers[index] = cnpgMigrationDatabaseProofHandler(installation, caller, read)
 	}
 	callers = append([]AssignmentDatabaseQualificationPeer(nil), callers...)
+	var previewHandler http.Handler
+	if len(callers) == 2 {
+		previewHandler = cnpgMigrationPreviewHandler(installation, callers[1], preview)
+	}
 	migrationPeer := func(state *tls.ConnectionState) int {
 		for index, peer := range callers {
 			if databaseOwnerPeerIdentity(peer.URI, peer.SPKISHA256, state) {
@@ -181,6 +199,14 @@ func attachCNPGMigrationDatabaseProof(server *http.Server, installation string, 
 	existing = slices.Clone(existing)
 	server.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		index := migrationPeer(r.TLS)
+		if r.URL.Path == AssignmentCNPGMigrationPreviewPath {
+			if index != 1 || previewHandler == nil {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			previewHandler.ServeHTTP(w, r)
+			return
+		}
 		if index >= 0 && r.URL.Path == AssignmentCNPGMigrationDatabaseProofPath {
 			handlers[index].ServeHTTP(w, r)
 			return

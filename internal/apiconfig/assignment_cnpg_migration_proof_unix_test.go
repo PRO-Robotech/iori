@@ -11,8 +11,10 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -24,14 +26,21 @@ import (
 	"github.com/PRO-Robotech/iori/internal/dborderbridge"
 	"github.com/PRO-Robotech/iori/internal/dbordereffect"
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
+	"github.com/PRO-Robotech/iori/internal/dborderstatus"
 	"github.com/PRO-Robotech/iori/internal/jobledger"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
+	"github.com/PRO-Robotech/iori/internal/spec"
 )
 
 func TestCNPGMigrationDatabaseProofSeparatesCallersAndCurrentVersion(t *testing.T) {
 	approval, makeFact := cnpgMigrationProofFixture()
 	database := approval.Target.Database
 	order, version := database.Order, database.RegisteredVersion
+	basis := dborderstatus.Basis{
+		InstallationID: order.Key.Scope.InstallationID, Address: order.Key.Scope.Address, RequestID: order.Key.RequestID,
+		SourceID: database.SourceID, ControllerSubjectID: "service_account:sva00000000000000001", Class: spec.DatabaseClassPostgresSmall,
+		Revision: 3, SpecDigest: database.SourceDigest, AssignmentGeneration: 5, ProtectedTargetsDigest: database.ProviderPlanDigest,
+	}
 	authority := newDatabaseReferenceTestAuthority(t)
 	pair := func(files MTLS) tls.Certificate {
 		t.Helper()
@@ -53,8 +62,8 @@ func TestCNPGMigrationDatabaseProofSeparatesCallersAndCurrentVersion(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	var otherCalls, readCalls atomic.Int32
-	var revoked, stale atomic.Bool
+	var otherCalls, readCalls, previewCalls atomic.Int32
+	var revoked, stale, replay atomic.Bool
 	listener := &http.Server{
 		TLSConfig: &tls.Config{Certificates: []tls.Certificate{pair(authority.serving)}, ClientCAs: roots,
 			ClientAuth: tls.RequireAndVerifyClientCert, MinVersion: tls.VersionTLS13, VerifyConnection: func(tls.ConnectionState) error { return nil }},
@@ -76,15 +85,60 @@ func TestCNPGMigrationDatabaseProofSeparatesCallersAndCurrentVersion(t *testing.
 				fact.FreshUntil = fact.ObservedAt
 			}
 			return fact, nil
+		},
+		func(_ context.Context, subject string, got dborderstatus.Basis, wantVersion string) (dborderbridge.NativeMigrationDatabaseObservation, error) {
+			previewCalls.Add(1)
+			if got != basis || wantVersion != version || subject != approval.SubjectID || revoked.Load() {
+				return dborderbridge.NativeMigrationDatabaseObservation{}, dborderowner.ErrDenied
+			}
+			fact := makeFact()
+			if stale.Load() {
+				fact.FreshUntil = fact.ObservedAt
+			}
+			return fact, nil
 		})
 	if err != nil {
 		t.Fatal(err)
 	}
-	server := authority.serve(t, authority.serving, listener.Handler.ServeHTTP)
+	server := authority.serve(t, authority.serving, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != AssignmentCNPGMigrationPreviewPath || !replay.Load() {
+			listener.Handler.ServeHTTP(w, r)
+			return
+		}
+		response := httptest.NewRecorder()
+		listener.Handler.ServeHTTP(response, r)
+		var previous cnpgMigrationPreviewReply
+		if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &previous) != nil {
+			t.Error("could not prepare the preview replay fixture")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		previous.Request.Challenge = uuid.NewString()
+		raw, err := json.Marshal(previous)
+		if err != nil {
+			t.Error(err)
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(raw)
+	})
 	cfg := ownerhttp.Config{Origin: server.URL, RootCAs: roots, PeerURI: authority.peerURI,
 		PeerSPKISHA256: asPeer(listener.TLSConfig.Certificates[0]).SPKISHA256, Timeout: time.Second}
 	for _, client := range []tls.Certificate{proxy, api, foreign} {
 		cfg.ClientCertificate = client
+		preview, err := NewAssignmentCNPGMigrationPreviewClient(order.Key.Scope.InstallationID, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		view, err := preview(t.Context(), approval.SubjectID, basis, version)
+		if client.Leaf.Equal(api.Leaf) {
+			if err != nil || view.Database != database {
+				t.Fatalf("API preview did not derive the exact accepted order: %v", err)
+			}
+		} else if !errors.Is(err, dborderowner.ErrDenied) || view != (dborderbridge.NativeMigrationDatabaseObservation{}) {
+			t.Fatal("another caller reached the private approval preview")
+		}
 		read, err := NewAssignmentCNPGMigrationDatabaseProofClient(order.Key.Scope.InstallationID, cfg)
 		if err != nil {
 			t.Fatal(err)
@@ -114,9 +168,30 @@ func TestCNPGMigrationDatabaseProofSeparatesCallersAndCurrentVersion(t *testing.
 			t.Fatal("migration proof changed the separate existing directory lane")
 		}
 	}
-	if readCalls.Load() != 2 || otherCalls.Load() != 1 {
-		t.Fatalf("unexpected proof calls: proof %d, previous lane %d", readCalls.Load(), otherCalls.Load())
+	if readCalls.Load() != 2 || otherCalls.Load() != 1 || previewCalls.Load() != 1 {
+		t.Fatalf("unexpected proof calls: proof %d, previous lane %d, preview %d", readCalls.Load(), otherCalls.Load(), previewCalls.Load())
 	}
+	cfg.ClientCertificate = api
+	preview, err := NewAssignmentCNPGMigrationPreviewClient(order.Key.Scope.InstallationID, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	staleBasis := basis
+	staleBasis.AssignmentGeneration++
+	if _, err := preview(t.Context(), approval.SubjectID, staleBasis, version); !errors.Is(err, dborderowner.ErrDenied) {
+		t.Fatal("preview accepted a replacement assignment")
+	}
+	if _, err := preview(t.Context(), approval.SubjectID, basis, ""); !errors.Is(err, dborderowner.ErrDenied) {
+		t.Fatal("preview accepted an unknown registration version")
+	}
+	if _, err := preview(t.Context(), "service_account:sva00000000000000001", basis, version); !errors.Is(err, dborderowner.ErrDenied) || previewCalls.Load() != 2 {
+		t.Fatal("machine subject reached the preview authority")
+	}
+	replay.Store(true)
+	if _, err := preview(t.Context(), approval.SubjectID, basis, version); !errors.Is(err, dborderowner.ErrDenied) {
+		t.Fatal("a preview with another challenge was accepted")
+	}
+	replay.Store(false)
 	cfg.ClientCertificate = proxy
 	read, err := NewAssignmentCNPGMigrationDatabaseProofClient(order.Key.Scope.InstallationID, cfg)
 	if err != nil {
@@ -129,11 +204,17 @@ func TestCNPGMigrationDatabaseProofSeparatesCallersAndCurrentVersion(t *testing.
 		t.Fatal("the previous registration Version was accepted")
 	}
 	revoked.Store(true)
+	if _, err := preview(t.Context(), approval.SubjectID, basis, version); !errors.Is(err, dborderowner.ErrDenied) {
+		t.Fatal("retired grant released a preview")
+	}
 	if _, err := read(t.Context(), approval.SubjectID, order, version); !errors.Is(err, dborderowner.ErrDenied) {
 		t.Fatal("retired grant released database proof")
 	}
 	revoked.Store(false)
 	stale.Store(true)
+	if _, err := preview(t.Context(), approval.SubjectID, basis, version); !errors.Is(err, dborderowner.ErrUnavailable) {
+		t.Fatal("preview released an expired database fact")
+	}
 	if _, err := read(t.Context(), approval.SubjectID, order, version); !errors.Is(err, dborderowner.ErrUnavailable) {
 		t.Fatal("expired proof was accepted")
 	}
