@@ -694,16 +694,16 @@ workload grant --app APP_ID --env ENV_ID --config CONFIG_ID --binding CONFIG_BIN
 
 ### Доступ приложения к PostgreSQL
 
-Передайте ID принятой заявки `REQUEST_ID` из `get databases --env ENV_ID`. Сохраните `bindingId`, `target.id` и `databaseVersion` из квитанции начальной выдачи. После обрыва войдите тем же пользователем и выполните сохранённую команду с `--binding`.
+Передайте ID принятой заявки `REQUEST_ID` из `get databases --env ENV_ID`. Сохраните команду проверки с `--binding`, которую консоль напечатает до завершения начальной выдачи. После обрыва откройте новую консоль, войдите тем же пользователем через `auth login --acr 2` и `auth login --registration --acr 2` и выполните сохранённую команду.
 
 ```text
 workload grant --app APP_ID --env ENV_ID --database REQUEST_ID
 workload grant --app APP_ID --env ENV_ID --database REQUEST_ID --binding BINDING_ID
 ```
 
-Команда с `--binding` возвращает `status: ACTIVE` после проверки точной привязки и отметки `materializedAt` в Kaname. Поле `databaseVersion` берётся из квитанции исходной выдачи в консоли. При утрате квитанции ответ содержит `databaseVersionStatus: unavailable` и подтверждает только применение права к `target.id`. Для автоматизации, которой нужна версия, проверяйте наличие `databaseVersion` отдельно от `status`.
+Команда с `--binding` только читает данные. Она сверяет текущую заявку и удостоверение рабочей нагрузки в Iori, проверяет применение исходной привязки Kaname и восстанавливает `databaseVersion` из точной регистрации PostgreSQL в Kaname. Для пригодной ссылки используйте пару `target.id` и `databaseVersion` из результата.
 
-Для восстановления исходной версии найдите квитанцию с теми же `bindingId` и `target.id`. Если квитанция утрачена и нужно продолжить деплой, запросите у владельца базы разрешённую ссылку для того же `target.id` и проверьте декларацию командой `spec validate --env ENV_ID --spec FILE`. Для такой проверки используйте точные `id` и `version` из ссылки владельца.
+Если привязка применена, но Kaname не подтвердил версию, результат содержит `status: ACTIVE` и `databaseVersionStatus: unavailable`. Причина выводится в диагностике. Если после проверки нужна ссылка на базу, запросите её у владельца для того же `target.id` и проверьте декларацию через `spec validate --env ENV_ID --spec FILE`. Для автоматизации проверяйте наличие `databaseVersion` отдельно от `status`.
 
 ### Файлы, Vault, деплой и управление ревизиями
 

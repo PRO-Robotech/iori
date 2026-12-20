@@ -36,8 +36,8 @@ Use --app to recover the current identity as the original creator after reconnec
 Use --app-intent to pin the original enrollment in the current session.
 In an interactive session, save the check command printed before confirmation.
 Use --binding with grant to check that exact binding after reconnecting.
-Save databaseVersion from the PostgreSQL grant receipt. If the original receipt is unavailable,
-a binding check can report ACTIVE with databaseVersionStatus=unavailable.
+A PostgreSQL binding check reads the exact databaseVersion from Kaname after reconnecting.
+If Kaname cannot confirm the version, the check can report ACTIVE with databaseVersionStatus=unavailable.
 Sign in with auth login --acr 2 and auth login --registration --acr 2.`
 
 const adminWorkloadGrantTimeout = 60 * time.Second
@@ -53,6 +53,12 @@ var (
 type adminWorkloadOptions struct {
 	revoke                                                bool
 	intentFile, appID, envID, itemKind, itemID, bindingID string
+}
+
+type adminWorkloadTarget struct {
+	grant      ioriclient.KanameProjectGrant
+	address    *ioriv1.EnvironmentAddress
+	enrollment *ioriv1.WorkloadEnrollment
 }
 
 type adminWorkloadResult struct {
@@ -184,7 +190,8 @@ func executeAdminWorkload(ctx context.Context, primary profile, options adminWor
 	primarySource := verifiedStoredCredentialProvider(verifier, primary, path, false)
 	primaryCredentials := func(ctx context.Context) (ioriclient.Credential, error) {
 		verified, err := primarySource(ctx)
-		if err != nil || !acrlevel.Satisfies(verified.ACR, registrationACR) {
+		if err != nil || !acrlevel.Satisfies(verified.ACR, registrationACR) ||
+			checkCredentialAccount(ctx, verified.ActiveAccount, "Iori") != nil {
 			return ioriclient.Credential{}, errAdminWorkloadPrimaryLogin
 		}
 		return verified.Credential, nil
@@ -235,11 +242,43 @@ func executeAdminWorkload(ctx context.Context, primary profile, options adminWor
 	}
 	pin := cliintent.NativeRegistrationPin{Origin: native.Audience, ClientID: native.PortalClientID,
 		WorkloadTrustDigest: trust.trustDigest, WorkloadClusterID: trust.clusterID}
-	grant, deadline, err := resolveAdminWorkloadGrant(ctx, iori, kaname, record, actor, pin, trust.trust.VaultAudience, options)
+	target, err := resolveAdminWorkloadGrant(ctx, iori, kaname, record, actor, pin, trust.trust.VaultAudience, options)
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithDeadline(ctx, deadline)
+	if options.checksDatabaseBinding() {
+		ctx = context.WithValue(ctx, registrationAccountKey{}, target.address.GetAccountId())
+	}
+	read := func(ctx context.Context, subject string, grant ioriclient.KanameProjectGrant, bindingID string) (*iamv1.AccessBinding, error) {
+		current, err := primaryCredentials(ctx)
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if err != nil || credentialActor(current) != actor {
+			return nil, errAdminWorkloadPrimaryLogin
+		}
+		return kaname.ReadWorkloadGrant(ctx, subject, grant, bindingID)
+	}
+	state, err := ioriStateDir()
+	if err != nil {
+		return err
+	}
+	file, err := adminProjectGrantFile(state, native.Audience, actor.SubjectID, target.grant)
+	if err != nil {
+		return err
+	}
+	return completeAdminWorkload(ctx, iori, kaname, target, options, actor.SubjectID, file, read, stdout, stderr)
+}
+
+func (options adminWorkloadOptions) checksDatabaseBinding() bool {
+	return !options.revoke && options.bindingID != "" && options.itemKind == "database"
+}
+
+func completeAdminWorkload(ctx context.Context, iori *ioriclient.Client, kaname *ioriclient.ChildRegistrationClient,
+	target adminWorkloadTarget, options adminWorkloadOptions, subject, file string, read adminWorkloadBindingReader, stdout, stderr io.Writer,
+) error {
+	grant := target.grant
+	ctx, cancel := context.WithDeadline(ctx, target.enrollment.GetExpiresAt().AsTime())
 	defer cancel()
 	if !options.revoke {
 		var stopGrant context.CancelFunc
@@ -247,15 +286,8 @@ func executeAdminWorkload(ctx context.Context, primary profile, options adminWor
 		defer stopGrant()
 	}
 
-	state, err := ioriStateDir()
-	if err != nil {
-		return err
-	}
-	file, err := adminProjectGrantFile(state, native.Audience, actor.SubjectID, grant)
-	if err != nil {
-		return err
-	}
 	var ticket ioriclient.KanameProjectGrantTicket
+	var err error
 	result := adminWorkloadResult{
 		ProjectID: grant.ProjectID, EnvironmentID: options.envID, ServiceAccountID: grant.Subject.GetId(),
 		RoleID: grant.RoleID, Target: grant.Targets[0],
@@ -263,7 +295,7 @@ func executeAdminWorkload(ctx context.Context, primary profile, options adminWor
 	switch {
 	case options.revoke:
 		revokeCtx, done := context.WithTimeout(ctx, adminProjectPollTimeout)
-		ticket, err = kaname.RevokeWorkloadGrant(revokeCtx, actor.SubjectID, grant, options.bindingID)
+		ticket, err = kaname.RevokeWorkloadGrant(revokeCtx, subject, grant, options.bindingID)
 		done()
 		if err != nil {
 			reportWorkloadRevokeRecovery(ctx, stderr, options, ticket, err)
@@ -280,21 +312,17 @@ func executeAdminWorkload(ctx context.Context, primary profile, options adminWor
 		if options.itemKind == "database" {
 			registerDatabase = func(ctx context.Context) (*adminDatabaseGrantRegistration, error) {
 				source := grant.Targets[0].GetId()
-				version, err := kaname.RegisterDatabase(ctx, grant.ProjectID, options.envID, source, actor.SubjectID)
+				version, err := kaname.RegisterDatabase(ctx, grant.ProjectID, options.envID, source, subject)
 				if err != nil {
 					return nil, fmt.Errorf("register the PostgreSQL order in Kaname before granting workload access: %w", err)
 				}
 				return &adminDatabaseGrantRegistration{SourceID: source, Version: version}, nil
 			}
 		}
-		appID := options.appID
-		if record.Receipt != nil {
-			appID = record.Receipt.ReservationTarget.ApplicationID
-		}
 		reportRecovery := func(bindingID string) {
-			reportWorkloadGrantRecovery(ctx, stderr, options, appID, bindingID)
+			reportWorkloadGrantRecovery(ctx, stderr, options, target.address.GetApplicationId(), bindingID)
 		}
-		ticket, _, err = completeAdminProjectGrant(ctx, kaname, actor.SubjectID, grant, file, stderr, registerDatabase, reportRecovery)
+		ticket, _, err = completeAdminProjectGrant(ctx, kaname, subject, grant, file, stderr, registerDatabase, reportRecovery)
 		if err != nil {
 			if ticket.BindingID != "" {
 				fmt.Fprintln(stderr, "Kaname workload binding", ticket.BindingID)
@@ -308,26 +336,18 @@ func executeAdminWorkload(ctx context.Context, primary profile, options adminWor
 	}
 	result.BindingID, result.OperationID = ticket.BindingID, ticket.OperationID
 	if !options.revoke {
-		read := func(ctx context.Context, subject string, grant ioriclient.KanameProjectGrant, bindingID string) (*iamv1.AccessBinding, error) {
-			current, err := primaryCredentials(ctx)
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
+		var recoverVersion adminDatabaseVersionReader
+		if options.checksDatabaseBinding() {
+			recoverVersion = func(ctx context.Context, savedVersion string) (string, error) {
+				return target.recoverDatabaseVersion(ctx, iori, kaname, subject, options.itemID, result.BindingID, savedVersion, stderr)
 			}
-			if err != nil || credentialActor(current) != actor {
-				return nil, errAdminWorkloadPrimaryLogin
-			}
-			return kaname.ReadWorkloadGrant(ctx, subject, grant, bindingID)
 		}
-		if err := result.confirmGrant(ctx, read, actor.SubjectID, grant, file, options.bindingID != ""); err != nil {
+		if err := result.confirmGrant(ctx, read, subject, grant, file, recoverVersion); err != nil {
 			fmt.Fprintln(stderr, "Kaname workload binding", ticket.BindingID)
 			return err
 		}
-		interactive, _ := ctx.Value(reservationGuidanceKey{}).(bool)
-		if interactive && result.DatabaseVersionStatus == adminWorkloadDatabaseVersionUnavailable {
-			fmt.Fprintln(stderr, "The original PostgreSQL registration version is unavailable. Check the original grant receipt.")
-			fmt.Fprintln(stderr, "For deployment, obtain the exact database reference from its owner and verify it with spec validate.")
-		}
 	}
+
 	return json.NewEncoder(stdout).Encode(result)
 }
 
@@ -339,7 +359,7 @@ func reportWorkloadGrantRecovery(ctx context.Context, out io.Writer, options adm
 	fmt.Fprintln(out, "Save this command to check the exact workload binding after an interruption.")
 	fmt.Fprintf(out, "  workload grant --app %s --env %s --%s %s --binding %s\n", appID, options.envID, options.itemKind, options.itemID, bindingID)
 	if options.itemKind == "database" {
-		fmt.Fprintln(out, "Save databaseVersion from the PostgreSQL grant receipt. The check can return it while the original console keeps that receipt.")
+		fmt.Fprintln(out, "The check can recover databaseVersion from Kaname after you sign in again.")
 	}
 }
 
@@ -402,22 +422,24 @@ func workloadEnrollmentFromIntent(ctx context.Context, iori *ioriclient.Client, 
 
 func resolveAdminWorkloadGrant(ctx context.Context, iori *ioriclient.Client, kaname *ioriclient.ChildRegistrationClient,
 	record cliintent.Record, actor cliintent.Actor, pin cliintent.NativeRegistrationPin, audience string, options adminWorkloadOptions,
-) (ioriclient.KanameProjectGrant, time.Time, error) {
-	var empty ioriclient.KanameProjectGrant
-	var noDeadline time.Time
+) (adminWorkloadTarget, error) {
+	var empty adminWorkloadTarget
 	view, _, err := iori.GetEnvironment(ctx, options.envID)
 	if err != nil {
-		return empty, noDeadline, err
+		return empty, err
 	}
 	environment := view.GetEnvironment()
 	if environment.GetId() != options.envID || environment.GetRegistration() != "confirmed" {
-		return empty, noDeadline, errors.New("select a confirmed Environment")
+		return empty, errors.New("select a confirmed Environment")
+	}
+	if options.checksDatabaseBinding() {
+		ctx = context.WithValue(ctx, registrationAccountKey{}, environment.GetAccountId())
 	}
 	var app *ioriv1.ApplicationAddress
 	var enrollment *ioriv1.WorkloadEnrollment
 	if options.appID != "" {
 		if options.intentFile != "" || options.appID != environment.GetApplicationId() {
-			return empty, noDeadline, errors.New("the Environment is outside the specified Application")
+			return empty, errors.New("the Environment is outside the specified Application")
 		}
 		app = &ioriv1.ApplicationAddress{AccountId: environment.GetAccountId(), ProjectId: environment.GetProjectId(), ApplicationId: options.appID}
 		enrollment, err = iori.ReadCurrentWorkloadEnrollment(ctx, app, actor.SubjectID)
@@ -425,11 +447,11 @@ func resolveAdminWorkloadGrant(ctx context.Context, iori *ioriclient.Client, kan
 		app, enrollment, err = workloadEnrollmentFromIntent(ctx, iori, record, actor, pin)
 	}
 	if err != nil {
-		return empty, noDeadline, err
+		return empty, err
 	}
 	invalid := errors.New("workload enrollment changed or does not match this installation")
 	if enrollment.GetClusterId() != pin.WorkloadClusterID || enrollment.GetAudience() != audience {
-		return empty, noDeadline, invalid
+		return empty, invalid
 	}
 	expiry := enrollment.GetExpiresAt().AsTime()
 	ctx, cancel := context.WithDeadline(ctx, expiry)
@@ -438,27 +460,21 @@ func resolveAdminWorkloadGrant(ctx context.Context, iori *ioriclient.Client, kan
 		ApplicationId: app.ApplicationId, EnvironmentId: options.envID}
 	if environment.GetAccountId() != expected.AccountId || environment.GetProjectId() != expected.ProjectId ||
 		environment.GetApplicationId() != expected.ApplicationId {
-		return empty, noDeadline, errors.New("the Environment is outside this confirmed Application")
+		return empty, errors.New("the Environment is outside this confirmed Application")
 	}
 	kind, itemID := options.itemKind, options.itemID
 	if kind == "database" {
-		itemID = ""
-		for _, target := range view.GetDatabaseOrderTargets() {
-			if target.GetRequestId() == options.itemID {
-				itemID = target.GetSourceId()
-				break
-			}
-		}
+		itemID = databaseSourceForRequest(view, options.itemID)
 		if itemID == "" {
-			return empty, noDeadline, errors.New("no accepted PostgreSQL order with this request ID in the selected Environment")
+			return empty, errors.New("no accepted PostgreSQL order with this request ID in the selected Environment")
 		}
 	} else {
 		item, _, _, err := iori.GetVaultItem(ctx, kind, itemID, false)
 		if err != nil {
-			return empty, noDeadline, err
+			return empty, err
 		}
 		if item.GetKind() != kind || item.GetId() != itemID || item.GetRegistration() != "registered" || !proto.Equal(item.GetAddress(), expected) {
-			return empty, noDeadline, errors.New("the registered Vault item must belong to the selected Environment")
+			return empty, errors.New("the registered Vault item must belong to the selected Environment")
 		}
 	}
 	if err := kaname.VerifyActiveWorkloadIdentity(ctx, ioriclient.NativeWorkloadEnrollment{
@@ -467,22 +483,26 @@ func resolveAdminWorkloadGrant(ctx context.Context, iori *ioriclient.Client, kan
 		ClientID:                  enrollment.GetClientId(), OperationID: enrollment.GetKanameOperationId(), SubjectID: actor.SubjectID,
 		Audience: enrollment.GetAudience(), ExpiresAt: expiry,
 	}, enrollment.GetServiceAccountOperationId()); err != nil {
-		return empty, noDeadline, err
+		return empty, err
 	}
 	current, err := iori.ReadWorkloadEnrollment(ctx, app, enrollment.GetOperationId(), actor.SubjectID)
 	if err != nil {
-		return empty, noDeadline, err
+		return empty, err
 	}
 	if !proto.Equal(current, enrollment) {
-		return empty, noDeadline, invalid
+		return empty, invalid
 	}
-	return ioriclient.WorkloadProjectGrant(app.ProjectId, enrollment.GetServiceAccountId(), kind, itemID), expiry, nil
+	return adminWorkloadTarget{
+		grant:      ioriclient.WorkloadProjectGrant(app.ProjectId, enrollment.GetServiceAccountId(), kind, itemID),
+		address:    expected,
+		enrollment: enrollment,
+	}, nil
 }
 
 type adminWorkloadBindingReader func(context.Context, string, ioriclient.KanameProjectGrant, string) (*iamv1.AccessBinding, error)
 
 func (result *adminWorkloadResult) confirmGrant(ctx context.Context, read adminWorkloadBindingReader, subject string,
-	grant ioriclient.KanameProjectGrant, file string, bindingCheck bool,
+	grant ioriclient.KanameProjectGrant, file string, recoverVersion adminDatabaseVersionReader,
 ) error {
 	if err := waitActiveWorkloadGrant(ctx, read, subject, grant, result.BindingID); err != nil {
 		return err
@@ -493,16 +513,27 @@ func (result *adminWorkloadResult) confirmGrant(ctx context.Context, read adminW
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		switch {
-		case err == nil && state.Ticket.BindingID == result.BindingID && ids.IsValid(state.Ticket.OperationID, "iop") &&
-			state.DatabaseRegistration.matches(grant):
-			result.DatabaseVersion = state.DatabaseRegistration.Version
-		case bindingCheck:
-			result.DatabaseVersionStatus = adminWorkloadDatabaseVersionUnavailable
-		default:
+		var savedVersion string
+		if err == nil && state.Ticket.BindingID == result.BindingID && ids.IsValid(state.Ticket.OperationID, "iop") &&
+			state.DatabaseRegistration.matches(grant) {
+			savedVersion = state.DatabaseRegistration.Version
+		}
+		if recoverVersion != nil {
+			version, err := recoverVersion(ctx, savedVersion)
+			if err != nil {
+				return err
+			}
+			result.DatabaseVersion = version
+			if version == "" {
+				result.DatabaseVersionStatus = adminWorkloadDatabaseVersionUnavailable
+			}
+		} else if savedVersion == "" {
 			return errAdminDatabaseGrantRegistration
+		} else {
+			result.DatabaseVersion = savedVersion
 		}
 	}
+
 	result.Status = "ACTIVE"
 	return nil
 }

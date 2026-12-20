@@ -140,8 +140,8 @@ func TestWorkloadGrantRecoveryCommandUsesOnlyTheExactBindingAndPublicIDs(t *test
 			recovery.appID != app || recovery.envID != env || recovery.itemKind != options.itemKind || recovery.itemID != options.itemID {
 			t.Fatalf("recovery command does not read the exact binding for the original target: %q", lines[1])
 		}
-		if strings.Contains(diagnostics.String(), "Save databaseVersion from the PostgreSQL grant receipt") != (recovery.itemKind == "database") {
-			t.Fatal("the recovery command did not distinguish the session-local database version")
+		if strings.Contains(diagnostics.String(), "recover databaseVersion from Kaname") != (recovery.itemKind == "database") {
+			t.Fatal("the recovery command did not explain how to retrieve the PostgreSQL version")
 		}
 	}
 }
@@ -528,7 +528,11 @@ func TestAdminDatabaseWorkloadGrantRecoversOriginalRegistrationAndBinding(t *tes
 	}
 	confirm := func(file string, bindingCheck bool) (adminWorkloadResult, error) {
 		result := adminWorkloadResult{BindingID: bindingID, Target: grant.Targets[0]}
-		err := result.confirmGrant(t.Context(), client.ReadWorkloadGrant, subject, grant, file, bindingCheck)
+		var recoverVersion adminDatabaseVersionReader
+		if bindingCheck {
+			recoverVersion = func(context.Context, string) (string, error) { return "", nil }
+		}
+		err := result.confirmGrant(t.Context(), client.ReadWorkloadGrant, subject, grant, file, recoverVersion)
 		return result, err
 	}
 	if result, err := confirm(file, false); err == nil || result.DatabaseVersion != "" || result.Status != "" || bindingReads.Load() != 1 {
@@ -645,7 +649,11 @@ func TestAdminDatabaseWorkloadGrantReadBackTiesVersionToTheExactReceipt(t *testi
 					status = "ACTIVE"
 				}
 				result := adminWorkloadResult{BindingID: bindingID}
-				err := result.confirmGrant(ctx, read, subject, grant, file, bindingCheck)
+				var recoverVersion adminDatabaseVersionReader
+				if bindingCheck {
+					recoverVersion = func(_ context.Context, savedVersion string) (string, error) { return savedVersion, nil }
+				}
+				err := result.confirmGrant(ctx, read, subject, grant, file, recoverVersion)
 				if result.DatabaseVersion != want || result.DatabaseVersionStatus != versionStatus || result.Status != status ||
 					!errors.Is(err, expectedErr) {
 					t.Fatalf("bindingCheck=%t yielded an unexpected result: %+v, %v", bindingCheck, result, err)
