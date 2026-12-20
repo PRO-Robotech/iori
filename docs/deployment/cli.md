@@ -14,6 +14,72 @@
 
 Для входа через Pod следуйте [инструкции подключения к admin](#работа-через-iori-admin-0). В приглашении `iori>` вводите команды без пути к бинарнику. При прямом доступе к HTTPS API используйте [клиентский профиль](#профиль-и-вход). Формы запросов определены в согласованных [Protobuf](../../proto/kacho/cloud/iori/v1/iori_service.proto), [OpenAPI](../product/production/openapi-v1.yaml) и [контракте API](../product/production/api-contract.md).
 
+## Короткий маршрут пользователя в admin
+
+1. Возьмите клиент из комплекта установленной версии. Оператор площадки предоставляет канал к `iori-admin-0` и браузерный callback. Новый пользователь регистрируется и подтверждает адрес кодом из письма. При обрыве используйте `verify-email` с полученным кодом. Вариант с `--resend` запрашивает новое письмо. Две команды `recover` нужны только для сброса пароля. На изолированном Kind есть отдельный режим `register --test-mailbox` для тестового адреса. [Вход, подтверждение и восстановление](kaname-cli-quickstart.md#вход-через-установленный-iori-admin-0) · [Регистрация в Kind](#регистрация-и-вход)
+
+   ```bash
+   "$IORI_BUNDLE/bin/iori" admin attach --port 17240 auth register
+   "$IORI_BUNDLE/bin/iori" admin attach --port 17240 auth verify-email
+   "$IORI_BUNDLE/bin/iori" admin attach --port 17240 auth verify-email --resend
+   "$IORI_BUNDLE/bin/iori" admin attach --port 17240 auth recover
+   "$IORI_BUNDLE/bin/iori" admin attach --port 17240 auth recover --complete
+   ```
+
+2. Откройте `"$IORI_BUNDLE/bin/iori" admin attach --port 17240 console`. Дальше вводите команды в `iori>` без префикса `iori`. Пройдите оба браузерных входа одним пользователем и подтвердите MFA. Выберите ID из фактической выдачи. Для одного выданного окружения с известным ID можно сразу перейти к его чтению.
+
+   ```console
+   auth login --acr 2
+   auth login --registration --acr 2
+   auth status
+   get accounts -o name
+   get projects --account account/ACCOUNT_ID -o name
+   context use --account account/ACCOUNT_ID --project project/PROJECT_ID
+   context current -o name
+   get apps -o name
+   get envs --app app/APP_ID -o name
+   ```
+
+   При прямом доступе на проект вместо списка по аккаунту выполните `get projects -o name` и `context use --project project/PROJECT_ID`. Для первой выкладки сначала зарегистрируйте App и Env и подтвердите назначение контроллера. [Создание первого приложения](#первый-project-app-и-environment)
+
+3. Прочитайте состояние, журналы и события. `help`, `get --help` и `help top` работают в той же консоли.
+
+   | Что проверить | Команды в `iori>` |
+   |---|---|
+   | Приложение и окружение | `get app/APP_ID`, `describe app/APP_ID`, `get env/ENV_ID`, `describe env/ENV_ID` |
+   | Назначение, ревизия и статус | `get assignment --env env/ENV_ID`, `get revisions --env env/ENV_ID -o wide`, `status env/ENV_ID --revision N` |
+   | Журналы | `logs env/ENV_ID --since 5m`, `logs env/ENV_ID --source ingress`, `logs env/ENV_ID --source build`, `logs env/ENV_ID --source db --database REQUEST_ID` |
+   | HTTP, CPU и память | `top env/ENV_ID --since 15m`, `top env/ENV_ID --resources -o wide`, `describe env/ENV_ID --resources` |
+   | Действия в окружении | `get events --for env/ENV_ID -o wide` показывает аудит Iori |
+   | PostgreSQL | `get databases --env env/ENV_ID -o wide`, `describe database/SOURCE_ID --env env/ENV_ID` |
+
+   В таблице базы `REQUEST ID` передаётся в `logs --database` и `workload grant --database`. Ссылка `database/SOURCE_ID` подходит для `get`, `describe` и `wait`. [Диагностика PostgreSQL](#доступ-приложения-к-postgresql)
+
+4. Выполните нужное действие с точным Env и ревизией. Подготовьте файл через `put spec.yaml` и завершите ввод отдельной строкой с точкой. Проверьте квитанцию и состояние её ревизии.
+
+   | Действие | Команда или последовательность в `iori>` |
+   |---|---|
+   | Первый запуск | `deploy --env env/ENV_ID --spec spec.yaml --if-empty --wait --intent-file first.intent.json` |
+   | Обновление | `spec export env/ENV_ID`, затем `apply env/ENV_ID -f update.json --if-revision N --wait --intent-file update.intent.json`. Подставьте ревизию из экспорта и передайте полную исправленную декларацию. |
+   | Откат | `rollback --env ENV_ID --to PREVIOUS_REVISION --wait --intent-file rollback.intent.json` сохраняет новую ревизию из истории. |
+   | Продвижение | `promote --from-env SOURCE_ENV_ID --revision READY_REVISION --env ENV_ID --spec target.yaml --wait --intent-file promote.intent.json` выкладывает полную декларацию назначения с привязкой к готовой исходной ревизии. |
+   | Остановка и запуск | `stop env/ENV_ID --revision RUNNING_REVISION` и `start env/ENV_ID --revision STOPPED_REVISION` для окружения с одним обычным `worker` или `web` без явного `route`. Команды ждут соответственно `suspended` и `ready`. |
+   | Копирование | `copy env/ENV_ID --revision N --to app/APP_ID --name env-copy --reserve-only` или `copy app/APP_ID --from-env env/ENV_ID --revision N --to project/PROJECT_ID --name app-copy --env-name dev --reserve-only`. Для запуска завершите регистрацию, назначьте контроллер и явно подключите зависимости копии. |
+   | Удаление только незавершённой резервации окружения | `delete env/DRAFT_ID --app app/APP_ID --if-revision 0 --confirm env/DRAFT_ID`. Только создатель незавершённой резервации дополнительного Env без подтверждения, ревизии, назначения и объектов Vault может освободить имя. |
+
+   При обрыве в исходном сеансе используйте `resume --intent-file FILE --wait`. Если сеанс завершён, прочитайте напечатанную квитанцию через `operation get --id OPERATION_ID`. [Копирование](#копирование-окружения-или-приложения) · [Повторное использование освобождённого имени](#удаление-незавершённой-резервации-окружения)
+
+5. Для командного доступа действуйте под учётной записью с нужными правами. Сохраните адрес для приглашения через `put address`. После принятия приглашения проверьте активное членство и выдайте доступ к выбранному ресурсу. Для отзыва используйте ID привязки из `get grants --project PROJECT_ID`. [Командный доступ и отзыв](#командный-аккаунт-и-доступ-коллеги-к-проекту)
+
+   ```console
+   member invite --account account/ACCOUNT_ID --email-file address
+   project grant --project project/PROJECT_ID --confirm project/PROJECT_ID
+   grant create --account ACCOUNT_ID --project PROJECT_ID --user USER_ID --role iori.observer --app APP_ID --env ENV_ID
+   grant revoke BINDING_ID --project PROJECT_ID --confirm BINDING_ID
+   ```
+
+   Встроенный путь Kaname охватывает вход, каталог, приглашение и выдачи, необходимые для Iori. Общие административные операции выполняются в Kaname. Для Secret и Config используйте отдельный `auth login --vault --acr 2`. По завершении введите `exit`.
+
 ## Профиль и вход
 
 ### Локальная сборка и профиль оператора
@@ -1009,6 +1075,30 @@ top env/ENV_ID --since 5m --step 15s -o wide
 В `-o wide` одна строка соответствует одной отметке времени, прочерк означает отсутствие измерения. Ноль означает измеренную нулевую скорость. Если обе серии пусты, проверьте трафик по адресу приложения и расширьте окно. В JSON сохраняются `environmentId` и обе серии с границами, шагом и массивами `samples`, включая пустые.
 
 Клиент делает два авторизованных `GET /iori/v1/environments/{id}/metrics` в рамках одного сеанса. Если один запрос завершился ошибкой или ответ не соответствует заданному окну, CLI возвращает ошибку без частичной выдачи. При отказе в доступе проверьте выбранный профиль и право чтения состояния окружения. При недоступности источника проверьте подключение VictoriaMetrics и сбор событий маршрута в установке.
+
+### CPU и память компонентов
+
+В консоли `admin` войдите как обычный пользователь, выберите проект и найдите ID приложения и окружения. Для ресурса требуется право `readRevisionStatus` на подтверждённом окружении.
+
+```console
+auth login --acr 2
+auth login --registration --acr 2
+get projects -o name
+context use --project project/PROJECT_ID
+context current -o name
+get apps -o name
+get envs --app app/APP_ID -o name
+top env/ENV_ID --resources -o wide
+describe env/ENV_ID --resources
+```
+
+Если вам выдан доступ к конкретному окружению и известен его ID, передайте его сразу в `top` или `describe`. Доступ к каталогу для чтения по ID не требуется.
+
+Команда показывает CPU в миллиядрах и рабочий набор памяти в MiB по Pod каждого готового компонента `web` или `worker`. Потребление включает все процессы в границах Pod. Колонки времени показывают границы исходных замеров в UTC. В JSON рабочий набор передаётся в байтах.
+
+После первой выкладки, переноса или замены Pod дождитесь двух свежих отчётов с одинаковым набором подтверждённых UID. Строка показывает состояние компонента и причину отсутствия потребления, например ожидание отчёта, смену состава Pod, нехватку замеров или недоступность источника. Если для готового компонента ещё нет замеров, повторите команду через 15 секунд. Прочерк означает отсутствие измерения. Ноль означает измеренное нулевое потребление. У приостановленных компонентов и Job есть собственный статус без значений CPU и памяти.
+
+Режим `top env/ENV_ID` с `--since` и `--step` показывает историю HTTP-метрик. Режим `--resources` читает текущую ревизию и использует время подтверждённых наблюдений.
 
 ### Журналы окружения
 
