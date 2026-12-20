@@ -113,6 +113,42 @@ func TestInitialDatabaseBindingDirectoryRequiresReportAndActiveWriter(t *testing
 		return reply.Confirmation.WriterSessionID
 	}
 	first := verify()
+	current, err := sessions.enrollments.reports.Read(ctx, r.Scope, r.Generation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	local, err := sessions.initialBindingSource(current)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkLocal := func(want string) {
+		t.Helper()
+		got, err := local(ctx, request.Key)
+		if want == "" {
+			if err == nil || got != (kindidentity.DatabaseInitialBindingConfirmation{}) {
+				t.Fatal("local issuer observed an unconfirmed writer")
+			}
+			return
+		}
+		if err != nil || got.WriterSessionID != want || got.Enrollment.Order != accepted || got.Enrollment.Binding != p.Binding {
+			t.Fatalf("local issuer lost the exact writer or admission: %v", err)
+		}
+	}
+	checkLocal(first)
+	for _, edit := range []func(*DatabaseEnrollmentReportReadback){
+		func(v *DatabaseEnrollmentReportReadback) { v.Assignment.AssignmentRevision++ },
+		func(v *DatabaseEnrollmentReportReadback) { v.OpenBaoServerSPKISHA256[0] ^= 1 },
+		func(v *DatabaseEnrollmentReportReadback) { v.Receipt.NamespaceID = "another" },
+	} {
+		another := current.clone()
+		edit(&another)
+		wrong, err := sessions.initialBindingSource(another)
+		if err == nil {
+			if got, err := wrong(ctx, request.Key); err == nil || got != (kindidentity.DatabaseInitialBindingConfirmation{}) {
+				t.Fatal("wrong report authorized the local issuer")
+			}
+		}
+	}
 	check := func(receipt kindidentity.DatabaseEnrollmentReceipt, pin [32]byte, prefix string, want bool) {
 		t.Helper()
 		read, err := kindidentity.NewBaoDatabaseInitialBindingClient(receipt, transport, pin, databaseOpenBaoOrigin, prefix)
@@ -158,6 +194,7 @@ func TestInitialDatabaseBindingDirectoryRequiresReportAndActiveWriter(t *testing
 		}
 	}
 	release()
+	checkLocal("")
 	reject(body)
 	for _, edit := range []func(*dborderbridge.NativeInitialBindingObservation){
 		func(v *dborderbridge.NativeInitialBindingObservation) { v.WALGeneration++ },
@@ -171,12 +208,15 @@ func TestInitialDatabaseBindingDirectoryRequiresReportAndActiveWriter(t *testing
 		altered := observed
 		edit(&altered)
 		withdraw := register(altered)
+		checkLocal("")
 		reject(body)
 		withdraw()
 	}
 	release = register(observed)
 	defer release()
-	if verify() == first {
+	second := verify()
+	checkLocal(second)
+	if second == first {
 		t.Fatal("replacement reused a writer session")
 	}
 }
