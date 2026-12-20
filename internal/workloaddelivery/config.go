@@ -26,7 +26,6 @@ const (
 
 var (
 	ErrConfig = errors.New("invalid workload delivery configuration or Pod identity")
-	ErrIssuer = errors.New("Kaname workload grant unavailable or invalid")
 	ErrVault  = errors.New("Vault workload version unavailable or invalid")
 
 	digestPattern = regexp.MustCompile(`^sha256:[a-f0-9]{64}$`)
@@ -114,15 +113,6 @@ type Value struct {
 	Value    string
 }
 
-func deliveryReferences(c Config, trust Trust, podUID string, assertion []byte) ([]Reference, error) {
-	if !c.JobMigration.IsZero() || !jwsv1.ValidJTI(podUID) || len(assertion) > 16<<10 || !compactJWT.Match(assertion) ||
-		!validTrust(trust.KanameRootCAs) || !validTrust(trust.VaultRootCAs) || !validWorkloadGrantKey(trust.SigningKey) {
-		return nil, ErrConfig
-	}
-	return c.references()
-}
-
-// Validate checks the delivery configuration independently of a Pod credential.
 func (c Config) Validate() error {
 	_, err := c.references()
 	return err

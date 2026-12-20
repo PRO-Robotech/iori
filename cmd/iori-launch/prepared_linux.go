@@ -34,18 +34,10 @@ var (
 	errPreparedStage    = errors.New("staging files remain on the protected value volume")
 )
 
-func publishPreparedValues(volume *os.File, values []workloaddelivery.Value) error {
-	return publishPreparedBundle(volume, values, nil)
-}
-
-func publishPreparedBundle(volume *os.File, values []workloaddelivery.Value, marker *workloaddelivery.PrepareMarker) error {
-	var markerBytes []byte
-	if marker != nil {
-		var err error
-		markerBytes, err = workloaddelivery.EncodePrepareMarker(*marker)
-		if err != nil {
-			return errPreparedValues
-		}
+func publishPreparedBundle(volume *os.File, values []workloaddelivery.Value, marker workloaddelivery.PrepareMarker) error {
+	markerBytes, err := workloaddelivery.EncodePrepareMarker(marker)
+	if err != nil {
+		return errPreparedValues
 	}
 	expected := make(map[string]workloaddelivery.Value, len(values))
 	if values == nil || len(values) > maxBindings {
@@ -160,14 +152,12 @@ func stagePreparedValues(root int, values []workloaddelivery.Value, marker []byt
 	if stage.Chmod(0700) != nil {
 		return errPreparedValues
 	}
-	if marker != nil {
-		fileCreated, err := writePreparedFile(fd, workloaddelivery.PrepareMarkerFileName, marker)
-		if fileCreated {
-			created = append(created, workloaddelivery.PrepareMarkerFileName)
-		}
-		if err != nil {
-			return errPreparedValues
-		}
+	fileCreated, err := writePreparedFile(fd, workloaddelivery.PrepareMarkerFileName, marker)
+	if fileCreated {
+		created = append(created, workloaddelivery.PrepareMarkerFileName)
+	}
+	if err != nil {
+		return errPreparedValues
 	}
 	for _, value := range values {
 		fileCreated, err := writePreparedValue(fd, value)
@@ -246,20 +236,17 @@ func checkPreparedValues(root int, expected map[string]workloaddelivery.Value, m
 	}
 	defer directory.Close()
 	fd := int(directory.Fd())
-	expectedCount := len(expected)
-	if marker != nil {
-		expectedCount++
-		actual, err := readPreparedFile(fd, workloaddelivery.PrepareMarkerFileName, len(marker))
-		if err != nil || !bytes.Equal(actual, marker) {
-			return false, errPreparedConflict
-		}
+	actual, err := readPreparedFile(fd, workloaddelivery.PrepareMarkerFileName, len(marker))
+	if err != nil || !bytes.Equal(actual, marker) {
+		return false, errPreparedConflict
 	}
+	expectedCount := len(expected) + 1
 	names, err := directory.Readdirnames(expectedCount + 1)
 	if (err != nil && err != io.EOF) || len(names) != expectedCount {
 		return false, errPreparedConflict
 	}
 	for _, name := range names {
-		if marker != nil && name == workloaddelivery.PrepareMarkerFileName {
+		if name == workloaddelivery.PrepareMarkerFileName {
 			continue
 		}
 		value, found := expected[name]

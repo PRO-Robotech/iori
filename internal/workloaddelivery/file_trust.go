@@ -13,7 +13,7 @@ import (
 
 var errFileTrust = errors.New("invalid protected value delivery trust material")
 
-// DecodeTrust parses the pinned public material used for workload delivery.
+// DecodeTrust validates the pinned public material of an existing staged plan.
 func DecodeTrust(kanameCA, vaultCA, signingKey []byte) (Trust, error) {
 	kaname, err := decodeDeliveryRoots(kanameCA)
 	if err != nil {
@@ -55,4 +55,9 @@ func parseDeliveryKey(raw []byte) (*rsa.PublicKey, error) {
 		return nil, errFileTrust
 	}
 	return key, nil
+}
+
+func validWorkloadGrantKey(key *rsa.PublicKey) bool {
+	return key != nil && key.N != nil && key.N.Sign() > 0 && key.N.Bit(0) == 1 &&
+		key.N.BitLen() >= 2048 && key.N.BitLen() <= 8192 && key.E >= 3 && key.E <= 1<<31-1 && key.E%2 == 1
 }

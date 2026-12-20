@@ -7,9 +7,12 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
+	"io"
+	"mime"
 	"net/http"
 	"strconv"
 	"strings"
@@ -285,4 +288,42 @@ func preparedFileVersions(config Config) map[string]string {
 		expected[MigrationDatabaseURLFile], expected[MigrationDatabaseCAFile] = version, version
 	}
 	return expected
+}
+
+func newHTTPSClient(roots *x509.CertPool) *http.Client {
+	protocols := new(http.Protocols)
+	protocols.SetHTTP1(true)
+	return &http.Client{
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS13, RootCAs: roots.Clone()},
+			// Each bearer is used by one request, without implicit HTTP retry or proxy.
+			DisableKeepAlives: true, DisableCompression: true, Protocols: protocols,
+			MaxResponseHeaderBytes: 64 << 10,
+		},
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+}
+
+func requestJSON(client *http.Client, req *http.Request, limit int64) []byte {
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Cache-Control", "no-store")
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || resp.ContentLength > limit || len(resp.Header.Values("Content-Type")) != 1 ||
+		len(resp.Header.Values("Content-Encoding")) != 0 {
+		return nil
+	}
+	mediaType, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+	if err != nil || mediaType != "application/json" {
+		return nil
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if err != nil || int64(len(raw)) > limit || req.Context().Err() != nil {
+		clear(raw)
+		return nil
+	}
+	return raw
 }

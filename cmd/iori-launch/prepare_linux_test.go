@@ -6,7 +6,6 @@ package main
 import (
 	"crypto/ed25519"
 	"crypto/rand"
-	"crypto/rsa"
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
@@ -22,7 +21,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
 )
 
-func TestDecodeApprovedDeliveryTrustPinsAllFiles(t *testing.T) {
+func TestDecodeApprovedOwnerRootsPinsConfigAndCA(t *testing.T) {
 	public, private, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -36,45 +35,42 @@ func TestDecodeApprovedDeliveryTrustPinsAllFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	ca := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert})
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatal(err)
-	}
-	der, err := x509.MarshalPKIXPublicKey(&key.PublicKey)
-	if err != nil {
-		t.Fatal(err)
-	}
-	files := [][]byte{[]byte(`{"version":1}`), ca, ca, pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der})}
-	digest := workloaddelivery.MaterialDigest(files[0], files[1], files[2], files[3])
-	if trust, err := decodeApprovedDeliveryTrust(files[0], files[1], files[2], files[3], digest); err != nil ||
-		trust.SigningKey.N.Cmp(key.N) != 0 {
+	config := []byte(`{"version":1}`)
+	digest := workloaddelivery.ProtectedMaterialDigest(config, ca)
+	if roots, err := decodeApprovedOwnerRoots(config, ca, digest); err != nil || roots == nil {
 		t.Fatalf("approved delivery material rejected: %v", err)
 	}
-	for i, name := range []string{"config", "Kaname CA", "Vault CA", "issuer key"} {
-		t.Run(name, func(t *testing.T) {
-			replaced := append([][]byte(nil), files...)
-			replaced[i] = append(append([]byte(nil), files[i]...), '\n')
-			if _, err := decodeApprovedDeliveryTrust(replaced[0], replaced[1], replaced[2], replaced[3], digest); err != errDeliveryDigest {
-				t.Fatalf("changed bytes received delivery trust: %v", err)
-			}
-		})
+	if _, err := decodeApprovedOwnerRoots(append(append([]byte(nil), config...), '\n'), ca, digest); err != errDeliveryDigest {
+		t.Fatalf("changed configuration received delivery trust: %v", err)
+	}
+	if _, err := decodeApprovedOwnerRoots(config, append(append([]byte(nil), ca...), '\n'), digest); err != errDeliveryDigest {
+		t.Fatalf("changed root received delivery trust: %v", err)
+	}
+	invalidCA := []byte("not a certificate")
+	if _, err := decodeApprovedOwnerRoots(config, invalidCA, workloaddelivery.ProtectedMaterialDigest(config, invalidCA)); err != errDeliveryConfig {
+		t.Fatalf("invalid pinned root was accepted: %v", err)
 	}
 }
 
 func TestDecodeDeliveryConfig(t *testing.T) {
 	config := workloaddelivery.FileConfig{
-		Delivery: workloaddelivery.Config{Version: 1, Bindings: []workloaddelivery.Binding{{
-			Reference: workloaddelivery.Reference{Path: "vault/data/config/example/1", Version: "9223372036854775807"},
-			Kind:      "config", Key: "value", FileName: "app.json",
-		}}},
-		KanameCAFile: "/config/kaname-ca.pem", VaultCAFile: "/config/vault-ca.pem",
-		KanamePublicKeyFile: "/config/key.pem", PodUIDFile: "/inputs/uid", AssertionFile: "/inputs/token",
+		Delivery: workloaddelivery.Config{Version: 1,
+			Issuer: "https://kaname.test", SubjectTokenAudience: "iori:workload-profile", VaultAudience: "iori:openbao",
+			KanameOrigin: "https://kaname.test", VaultOrigin: "https://openbao.test",
+			Bindings: []workloaddelivery.Binding{{
+				Reference: workloaddelivery.Reference{Path: "vault/data/config/example/1", Version: "9223372036854775807"},
+				Kind:      "config", Key: "value", FileName: "app.json",
+			}},
+		},
+		PodUIDFile:    workloaddelivery.InputMount + "/" + workloaddelivery.PodUIDFileName,
+		AssertionFile: workloaddelivery.InputMount + "/" + workloaddelivery.TokenFileName,
+		Protected:     &workloaddelivery.ProtectedOwner{Origin: "https://delivery.test", FederationTokenAudience: "https://kaname.test"},
 	}
 	encoded, err := json.MarshalIndent(config, "", "  ")
 	if err != nil {
 		t.Fatal(err)
 	}
-	parsed, err := workloaddelivery.DecodeFileConfig(encoded)
+	parsed, err := decodeProtectedLauncherConfig(encoded)
 	if err != nil || parsed.Delivery.Bindings[0] != config.Delivery.Bindings[0] {
 		t.Fatalf("configuration failed to round trip: %v", err)
 	}
@@ -85,16 +81,33 @@ func TestDecodeDeliveryConfig(t *testing.T) {
 		{"unknown property", `"path":`, `"unknown":true, "path":`},
 		{"missing property", `"kind": "config",`, ``},
 		{"trailing value", "\n}", "\n} {}"},
-		{"null path", `"/inputs/token"`, `null`},
-		{"invalid Unicode", `"/inputs/token"`, `"/inputs/\uD800"`},
-		{"unclean path", `"/inputs/token"`, `"/inputs/../token"`},
+		{"null path", `"/run/iori/delivery/token"`, `null`},
+		{"invalid Unicode", `"/run/iori/delivery/token"`, `"/run/iori/delivery/\uD800"`},
+		{"unclean path", `"/run/iori/delivery/token"`, `"/run/iori/delivery/../token"`},
+		{"legacy CA in protected profile", `"protected":`, `"kanameCAFile":"/run/iori/delivery/kaname-ca.pem", "protected":`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			raw := strings.Replace(string(encoded), tc.from, tc.to, 1)
-			if _, err := workloaddelivery.DecodeFileConfig([]byte(raw)); err != workloaddelivery.ErrConfig {
+			if _, err := decodeProtectedLauncherConfig([]byte(raw)); err != errDeliveryConfig {
 				t.Fatalf("expected generic configuration error, got %v", err)
 			}
 		})
+	}
+	legacy := config
+	legacy.Protected = nil
+	legacy.KanameCAFile = workloaddelivery.InputMount + "/" + workloaddelivery.KanameCAFileName
+	legacy.VaultCAFile = workloaddelivery.InputMount + "/" + workloaddelivery.VaultCAFileName
+	legacy.KanamePublicKeyFile = workloaddelivery.InputMount + "/" + workloaddelivery.SigningKeyFileName
+	raw, err := json.Marshal(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored, err := workloaddelivery.DecodeFileConfig(raw)
+	if err != nil || !stored.ApprovedPaths() {
+		t.Fatalf("old profile is no longer identifiable for readback: %v", err)
+	}
+	if _, err := decodeProtectedLauncherConfig(raw); err != errDeliveryConfig {
+		t.Fatalf("launcher accepted the former staged profile: %v", err)
 	}
 }
 
@@ -164,7 +177,7 @@ func TestPublishPreparedValuesAndRepeat(t *testing.T) {
 	values := []workloaddelivery.Value{{FileName: "app.json", Version: 9223372036854775807, Value: "line one\n🚀"},
 		{FileName: "mode.json", Version: 1, Value: ""}}
 	for range 2 {
-		if err := publishPreparedValues(root, values); err != nil {
+		if err := publishPreparedBundle(root, values, prepareMarkerFixture()); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -189,33 +202,33 @@ func TestPublishPreparedValuesAndRepeat(t *testing.T) {
 	}
 	changed := append([]workloaddelivery.Value(nil), values...)
 	changed[0].Value = "changed"
-	if err := publishPreparedValues(root, changed); err != errPreparedConflict {
+	if err := publishPreparedBundle(root, changed, prepareMarkerFixture()); err != errPreparedConflict {
 		t.Fatalf("accepted different fresh values: %v", err)
 	}
-	if err := publishPreparedValues(root, values[:1]); err != errPreparedConflict {
+	if err := publishPreparedBundle(root, values[:1], prepareMarkerFixture()); err != errPreparedConflict {
 		t.Fatalf("accepted incomplete fresh set: %v", err)
 	}
-	if err := publishPreparedValues(root, values); err != nil {
+	if err := publishPreparedBundle(root, values, prepareMarkerFixture()); err != nil {
 		t.Fatalf("conflict altered published values: %v", err)
 	}
 }
 
 func TestPublishExplicitlyEmptyPreparedValues(t *testing.T) {
-	t.Run("empty directory and exact repeat", func(t *testing.T) {
+	t.Run("empty values and exact repeat", func(t *testing.T) {
 		root := openDirectory(t, t.TempDir())
 		prepared := filepath.Join(root.Name(), preparedDirectory)
 		defer os.Chmod(prepared, 0700)
-		if err := publishPreparedValues(root, nil); err != errPreparedValues {
+		if err := publishPreparedBundle(root, nil, prepareMarkerFixture()); err != errPreparedValues {
 			t.Fatalf("accepted missing values: %v", err)
 		}
 		for range 2 {
-			if err := publishPreparedValues(root, []workloaddelivery.Value{}); err != nil {
+			if err := publishPreparedBundle(root, []workloaddelivery.Value{}, prepareMarkerFixture()); err != nil {
 				t.Fatal(err)
 			}
 		}
 		entries, err := os.ReadDir(prepared)
-		if err != nil || len(entries) != 0 {
-			t.Fatalf("expected an empty protected directory, got %v: %v", entries, err)
+		if err != nil || len(entries) != 1 || entries[0].Name() != workloaddelivery.PrepareMarkerFileName {
+			t.Fatalf("an empty value set still requires a Prepare marker: %v, %v", entries, err)
 		}
 	})
 
@@ -223,10 +236,10 @@ func TestPublishExplicitlyEmptyPreparedValues(t *testing.T) {
 		root := openDirectory(t, t.TempDir())
 		defer os.Chmod(filepath.Join(root.Name(), preparedDirectory), 0700)
 		values := []workloaddelivery.Value{{FileName: "app.json", Version: 1, Value: "value"}}
-		if err := publishPreparedValues(root, values); err != nil {
+		if err := publishPreparedBundle(root, values, prepareMarkerFixture()); err != nil {
 			t.Fatal(err)
 		}
-		if err := publishPreparedValues(root, []workloaddelivery.Value{}); err != errPreparedConflict {
+		if err := publishPreparedBundle(root, []workloaddelivery.Value{}, prepareMarkerFixture()); err != errPreparedConflict {
 			t.Fatalf("accepted unapproved files for an empty plan: %v", err)
 		}
 	})
@@ -249,7 +262,7 @@ func TestStagedPreparationCleansOwnFilesOnFailure(t *testing.T) {
 	if err := os.Mkdir(foreign, 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := publishPreparedValues(root, []workloaddelivery.Value{value}); err != errPreparedStage {
+	if err := publishPreparedBundle(root, []workloaddelivery.Value{value}, prepareMarkerFixture()); err != errPreparedStage {
 		t.Fatalf("accepted a stranded stage: %v", err)
 	}
 	if entries, err := os.ReadDir(root.Name()); err != nil || len(entries) != 1 || entries[0].Name() != filepath.Base(foreign) {
@@ -259,7 +272,7 @@ func TestStagedPreparationCleansOwnFilesOnFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeFixture(t, root.Name(), "foreign.json", []byte("existing file"))
-	if err := publishPreparedValues(root, []workloaddelivery.Value{value}); err != errPreparedConflict {
+	if err := publishPreparedBundle(root, []workloaddelivery.Value{value}, prepareMarkerFixture()); err != errPreparedConflict {
 		t.Fatalf("accepted a foreign output file: %v", err)
 	}
 	if raw, err := os.ReadFile(filepath.Join(root.Name(), "foreign.json")); err != nil || string(raw) != "existing file" {
@@ -277,7 +290,7 @@ func TestProtectedBundlePublishesAndChecksExactAttempt(t *testing.T) {
 	}
 	values := []workloaddelivery.Value{{FileName: "app.json", Version: 1, Value: "sensitive value"}}
 	for range 2 {
-		if err := publishPreparedBundle(root, values, &marker); err != nil {
+		if err := publishPreparedBundle(root, values, marker); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -307,10 +320,10 @@ func TestProtectedBundlePublishesAndChecksExactAttempt(t *testing.T) {
 	}
 	changed := marker
 	changed.AttemptID = "5effbc4f-c0c1-4637-a8ec-a62ff0614c0f"
-	if err := publishPreparedBundle(root, values, &changed); err != errPreparedConflict {
+	if err := publishPreparedBundle(root, values, changed); err != errPreparedConflict {
 		t.Fatalf("a different attempt could replace the mounted marker: %v", err)
 	}
-	if err := publishPreparedValues(root, values); err != errPreparedConflict {
+	if err := publishPreparedBundle(root, values, workloaddelivery.PrepareMarker{}); err != errPreparedValues {
 		t.Fatalf("a values-only batch matched a protected bundle: %v", err)
 	}
 	if got, err := readValue(int(root.Fd()), binding{file: preparedDirectory + "/app.json", name: "VALUE", kvVersion: 1}); err != nil ||
@@ -324,7 +337,7 @@ func TestProtectedBundleRejectsMalformedPublishedMarker(t *testing.T) {
 	prepared := filepath.Join(root.Name(), preparedDirectory)
 	defer os.Chmod(prepared, 0700)
 	marker := prepareMarkerFixture()
-	if err := publishPreparedBundle(root, []workloaddelivery.Value{}, &marker); err != nil {
+	if err := publishPreparedBundle(root, []workloaddelivery.Value{}, marker); err != nil {
 		t.Fatal(err)
 	}
 	names, err := os.ReadDir(prepared)
@@ -344,8 +357,35 @@ func TestProtectedBundleRejectsMalformedPublishedMarker(t *testing.T) {
 	if got, err := publishedPrepareAttempt(root, marker.Pod, false); got != "" || err != errPreparedConflict {
 		t.Fatalf("malformed marker permitted reuse: %q, %v", got, err)
 	}
-	if err := publishPreparedBundle(root, []workloaddelivery.Value{}, &marker); err != errPreparedConflict {
+	if err := publishPreparedBundle(root, []workloaddelivery.Value{}, marker); err != errPreparedConflict {
 		t.Fatalf("malformed mounted marker accepted as an exact repeat: %v", err)
+	}
+}
+
+func TestProtectedBundleRejectsMarkerlessPreviousPreparation(t *testing.T) {
+	root := openDirectory(t, t.TempDir())
+	prepared := filepath.Join(root.Name(), preparedDirectory)
+	if err := os.Mkdir(prepared, 0700); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(prepared, 0700)
+	value := workloaddelivery.Value{FileName: "app.json", Version: 1, Value: "saved value"}
+	raw, err := encodePreparedValue(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(prepared, value.FileName), raw, preparedFileMode); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(prepared, preparedDirMode); err != nil {
+		t.Fatal(err)
+	}
+	marker := prepareMarkerFixture()
+	if _, err := publishedPrepareAttempt(root, marker.Pod, false); err != errPreparedConflict {
+		t.Fatalf("accepted an existing bundle without a Prepare marker: %v", err)
+	}
+	if err := publishPreparedBundle(root, []workloaddelivery.Value{value}, marker); err != errPreparedConflict {
+		t.Fatalf("accepted previously staged values without the same Prepare marker: %v", err)
 	}
 }
 
@@ -355,7 +395,7 @@ func TestProtectedJobBundleRequiresTheSameReceiptDigest(t *testing.T) {
 	marker := prepareMarkerFixture()
 	marker.ReceiptDigest = "sha256:" + strings.Repeat("d", 64)
 	values := []workloaddelivery.Value{}
-	if err := publishPreparedBundle(root, values, &marker); err != nil {
+	if err := publishPreparedBundle(root, values, marker); err != nil {
 		t.Fatal(err)
 	}
 	if got, err := publishedPrepareAttempt(root, marker.Pod, true); err != nil || got != marker.AttemptID {
@@ -366,12 +406,12 @@ func TestProtectedJobBundleRequiresTheSameReceiptDigest(t *testing.T) {
 	}
 	withoutReceipt := marker
 	withoutReceipt.ReceiptDigest = ""
-	if err := publishPreparedBundle(root, values, &withoutReceipt); err != errPreparedConflict {
+	if err := publishPreparedBundle(root, values, withoutReceipt); err != errPreparedConflict {
 		t.Fatalf("publication lost the job receipt: %v", err)
 	}
 	anotherReceipt := marker
 	anotherReceipt.ReceiptDigest = "sha256:" + strings.Repeat("e", 64)
-	if err := publishPreparedBundle(root, values, &anotherReceipt); err != errPreparedConflict {
+	if err := publishPreparedBundle(root, values, anotherReceipt); err != errPreparedConflict {
 		t.Fatalf("another issued receipt replaced the original marker: %v", err)
 	}
 }
@@ -410,7 +450,7 @@ func TestPreparedRepeatRejectsUnsafeFiles(t *testing.T) {
 			prepared := filepath.Join(root.Name(), preparedDirectory)
 			defer os.Chmod(prepared, 0700)
 			values := []workloaddelivery.Value{{FileName: "app.json", Version: 1, Value: "value"}}
-			if err := publishPreparedValues(root, values); err != nil {
+			if err := publishPreparedBundle(root, values, prepareMarkerFixture()); err != nil {
 				t.Fatal(err)
 			}
 			if err := os.Chmod(prepared, 0700); err != nil {
@@ -422,7 +462,7 @@ func TestPreparedRepeatRejectsUnsafeFiles(t *testing.T) {
 			if err := os.Chmod(prepared, preparedDirMode); err != nil {
 				t.Fatal(err)
 			}
-			if err := publishPreparedValues(root, values); err != errPreparedConflict {
+			if err := publishPreparedBundle(root, values, prepareMarkerFixture()); err != errPreparedConflict {
 				t.Fatalf("accepted unsafe published value: %v", err)
 			}
 		})

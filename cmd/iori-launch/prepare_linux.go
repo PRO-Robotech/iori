@@ -5,6 +5,7 @@ package main
 
 import (
 	"context"
+	"crypto/x509"
 	"errors"
 	"io"
 	"log/slog"
@@ -42,43 +43,19 @@ func prepareValueFiles(digest string, durableJob bool) error {
 		return errDeliveryConfig
 	}
 	defer clear(raw)
+	config, err := decodeProtectedLauncherConfig(raw)
+	if err != nil {
+		return err
+	}
+	return prepareProtectedValueFiles(ctx, config, raw, digest, durableJob)
+}
+
+func decodeProtectedLauncherConfig(raw []byte) (workloaddelivery.FileConfig, error) {
 	config, err := workloaddelivery.DecodeFileConfig(raw)
-	if err != nil || !config.ApprovedPaths() {
-		return errDeliveryConfig
+	if err != nil || config.Protected == nil || !config.ApprovedPaths() {
+		return workloaddelivery.FileConfig{}, errDeliveryConfig
 	}
-	if config.Protected != nil {
-		return prepareProtectedValueFiles(ctx, config, raw, digest, durableJob)
-	}
-	if durableJob {
-		return errDeliveryConfig
-	}
-	trust, err := readDeliveryTrust(config, raw, digest)
-	if err != nil {
-		return err
-	}
-	volume, err := openValueVolume()
-	if err != nil {
-		return err
-	}
-	defer volume.Close()
-	podUID, err := readDeliveryInput(config.PodUIDFile, maxPodUIDBytes)
-	if err != nil {
-		return err
-	}
-	assertion, err := readDeliveryInput(config.AssertionFile, maxAssertionBytes)
-	if err != nil {
-		return err
-	}
-	defer clear(assertion)
-	values, err := workloaddelivery.Deliver(ctx, config.Delivery, trust, string(podUID), assertion)
-	switch err {
-	case workloaddelivery.ErrConfig, workloaddelivery.ErrIssuer, workloaddelivery.ErrVault:
-		return err
-	}
-	if err != nil || ctx.Err() != nil {
-		return errDelivery
-	}
-	return publishPreparedValues(volume, values)
+	return config, nil
 }
 
 func prepareProtectedValueFiles(ctx context.Context, config workloaddelivery.FileConfig, raw []byte, digest string, durableJob bool) error {
@@ -87,12 +64,9 @@ func prepareProtectedValueFiles(ctx context.Context, config workloaddelivery.Fil
 		return err
 	}
 	defer clear(ownerCA)
-	if workloaddelivery.ProtectedMaterialDigest(raw, ownerCA) != digest {
-		return errDeliveryDigest
-	}
-	roots, err := workloaddelivery.DecodeProtectedOwnerRoots(ownerCA)
+	roots, err := decodeApprovedOwnerRoots(raw, ownerCA, digest)
 	if err != nil {
-		return errDeliveryConfig
+		return err
 	}
 	volume, err := openValueVolume()
 	if err != nil {
@@ -136,12 +110,23 @@ func prepareProtectedValueFiles(ctx context.Context, config workloaddelivery.Fil
 		return errDelivery
 	}
 	received := time.Now()
-	if err := publishPreparedBundle(volume, batch.Values, &batch.Marker); err != nil {
+	if err := publishPreparedBundle(volume, batch.Values, batch.Marker); err != nil {
 		return err
 	}
 	slog.Info("Iori delivery completed", "trace", workloaddelivery.PrepareTrace(batch.Marker.AttemptID),
 		"prepare_ms", received.Sub(started).Milliseconds(), "publish_ms", time.Since(received).Milliseconds())
 	return nil
+}
+
+func decodeApprovedOwnerRoots(config, ownerCA []byte, digest string) (*x509.CertPool, error) {
+	if workloaddelivery.ProtectedMaterialDigest(config, ownerCA) != digest {
+		return nil, errDeliveryDigest
+	}
+	roots, err := workloaddelivery.DecodeProtectedOwnerRoots(ownerCA)
+	if err != nil {
+		return nil, errDeliveryConfig
+	}
+	return roots, nil
 }
 
 func readDeliveryInput(path string, limit int) ([]byte, error) {
@@ -227,27 +212,4 @@ func readPinnedFile(fd, limit int) ([]byte, error) {
 		return nil, errDeliveryInput
 	}
 	return raw, nil
-}
-
-func readDeliveryTrust(config workloaddelivery.FileConfig, configBytes []byte, digest string) (workloaddelivery.Trust, error) {
-	kanameCA, err := readDeliveryInput(config.KanameCAFile, maxDeliveryTrustBytes)
-	if err != nil {
-		return workloaddelivery.Trust{}, err
-	}
-	vaultCA, err := readDeliveryInput(config.VaultCAFile, maxDeliveryTrustBytes)
-	if err != nil {
-		return workloaddelivery.Trust{}, err
-	}
-	signingKey, err := readDeliveryInput(config.KanamePublicKeyFile, maxDeliveryTrustBytes)
-	if err != nil {
-		return workloaddelivery.Trust{}, err
-	}
-	return decodeApprovedDeliveryTrust(configBytes, kanameCA, vaultCA, signingKey, digest)
-}
-
-func decodeApprovedDeliveryTrust(config, kanameCA, vaultCA, signingKey []byte, digest string) (workloaddelivery.Trust, error) {
-	if workloaddelivery.MaterialDigest(config, kanameCA, vaultCA, signingKey) != digest {
-		return workloaddelivery.Trust{}, errDeliveryDigest
-	}
-	return workloaddelivery.DecodeTrust(kanameCA, vaultCA, signingKey)
 }

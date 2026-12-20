@@ -4,13 +4,27 @@
 package workloaddelivery
 
 import (
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
 	"io"
+	"math/big"
+	"net"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
+)
+
+const (
+	testPod        = "8d273553-0c87-4a17-bb5f-256fc7e3342a"
+	testForeignPod = "5effbc4f-c0c1-4637-a8ec-a62ff0614c0f"
+	testAssertion  = "projected.workload.assertion"
 )
 
 func TestPrepareProtectedBatchRetainsOnlyExactResponseBinding(t *testing.T) {
@@ -193,4 +207,51 @@ func TestPrepareProtectedJobBatchRequiresDurableAcknowledgement(t *testing.T) {
 			}
 		})
 	}
+}
+
+func isolatedTestHTTPS(t *testing.T, handler http.HandlerFunc) *httptest.Server {
+	t.Helper()
+	public, private, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(1), NotBefore: time.Now().Add(-time.Minute), NotAfter: time.Now().Add(time.Hour),
+		IPAddresses: []net.IP{net.ParseIP("127.0.0.1")}, BasicConstraintsValid: true, IsCA: true,
+		KeyUsage: x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	cert, err := x509.CreateCertificate(rand.Reader, template, template, public, private)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewUnstartedServer(handler)
+	server.TLS = &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{cert}, PrivateKey: private}}}
+	server.StartTLS()
+	return server
+}
+
+func deliveryFixture() Config {
+	return Config{
+		Version: 1,
+		Scope: Scope{
+			InstallationID: "install", ClusterID: "cluster", AccountID: "account", ProjectID: "project", ApplicationID: "iap-0123456789abcdefg",
+			EnvironmentID: "ien-0123456789abcdefg", ComponentID: "worker", NamespaceUID: "bb9c2ec2-6a1c-45bf-b16d-5a05f9b88792",
+			ServiceAccountUID: "cda30db7-0937-4094-8637-16549277286d", ProfileID: "profile", VaultNamespace: "installation/workloads",
+			ProfileDigest: "sha256:" + strings.Repeat("a", 64), LaunchPlanDigest: "sha256:" + strings.Repeat("b", 64),
+			AssignmentGeneration: "3", Revision: "5",
+		},
+		Issuer: "https://kaname.example", SubjectID: "service_account:profile-workload", KeyID: "grant-v1",
+		SubjectTokenAudience: "kaname/workload", VaultAudience: "vault/workload",
+		Bindings: []Binding{
+			{Reference: Reference{Path: "kv/data/published", Version: "1"}, Kind: "config", Key: "alpha", FileName: "first"},
+			{Reference: Reference{Path: "kv/data/published", Version: "1"}, Kind: "config", Key: "beta", FileName: "second"},
+			{Reference: Reference{Path: "database/kv/data/account", Version: "17"}, Kind: "database", Key: "url", FileName: "database", DatabaseBindingDigest: "sha256:" + strings.Repeat("c", 64)},
+		},
+	}
+}
+
+func rootsForTest(server *httptest.Server) *x509.CertPool {
+	pool := x509.NewCertPool()
+	pool.AddCert(server.Certificate())
+	return pool
 }
