@@ -84,7 +84,8 @@
   {{- $roles = append $roles (merge (dict "name" "iori_job_migration_reader" "inherit" true "inRoles" (list "iori_job_migration_read")) $restrictedRole) }}
 {{- end }}
 {{- range $role := $journalUsers }}
-  {{- $roles = append $roles (merge (dict "name" $role "inherit" true "inRoles" (list (printf "%s_runtime" $role))) $restrictedRole) }}
+  {{- $group := ternary "iori_job_issuance_native_runtime" (printf "%s_runtime" $role) (eq $role "iori_job_issuance") }}
+  {{- $roles = append $roles (merge (dict "name" $role "inherit" true "inRoles" (list $group)) $restrictedRole) }}
 {{- end }}
 {{- if .workloadFenceSQL }}
   {{- $roles = append $roles (merge (dict "name" "iori_workload_fence_reader" "inherit" false) $restrictedRole) }}
@@ -243,6 +244,10 @@ spec:
         - CREATE ROLE iori_wal_observer LOGIN NOINHERIT NOSUPERUSER NOCREATEROLE NOCREATEDB NOREPLICATION NOBYPASSRLS
         - GRANT CONNECT ON DATABASE iori TO iori_wal_observer
         {{- end }}
+        {{- if hasKey $journals "job-issuance" }}
+        - CREATE ROLE iori_job_issuance_native_runtime NOLOGIN NOINHERIT NOSUPERUSER NOCREATEROLE NOCREATEDB NOREPLICATION NOBYPASSRLS
+        - GRANT CONNECT ON DATABASE iori TO iori_job_issuance_native_runtime
+        {{- end }}
         {{- if hasKey $journals "job-migration" }}
         - CREATE ROLE iori_job_migration_read NOLOGIN NOINHERIT NOSUPERUSER NOCREATEROLE NOCREATEDB NOREPLICATION NOBYPASSRLS
         - GRANT CONNECT ON DATABASE iori TO iori_job_migration_read
@@ -282,10 +287,14 @@ spec:
             key: journal.sql
           {{- end }}
           {{- range $name, $sql := $journals }}
-          {{- if $sql }}
+          {{- if and $sql (ne $name "job-issuance") }}
           - name: iori-{{ $name }}-init
             key: contract.sql
           {{- end }}
+          {{- end }}
+          {{- if hasKey $journals "job-issuance" }}
+          - name: iori-job-issuance-init
+            key: contract.sql
           {{- end }}
       {{- end }}
   managed:
@@ -363,11 +372,24 @@ data:
     BEGIN;
     SET LOCAL search_path = pg_catalog, pg_temp;
     GRANT CREATE ON DATABASE iori TO {{ $role }}_owner;
+    {{- if eq $name "job-issuance" }}
+    -- Only the NOLOGIN function owner can check the active ledger and sealed plan.
+    -- PostgreSQL requires UPDATE on one column for FOR SHARE row locks.
+    GRANT USAGE ON SCHEMA iori_job_ledger, iori_job_plan TO iori_job_issuance_owner;
+    GRANT EXECUTE ON FUNCTION iori_job_ledger.require_durable_write() TO iori_job_issuance_owner;
+    GRANT SELECT ON iori_job_ledger.pod_attempts, iori_job_plan.approved_plans TO iori_job_issuance_owner;
+    GRANT SELECT, UPDATE (installation_id) ON iori_job_ledger.gates, iori_job_ledger.runs,
+        iori_job_ledger.pod_admission_lifetimes, iori_job_ledger.pod_admission_activations TO iori_job_issuance_owner;
+    {{- end }}
     SET LOCAL ROLE {{ $role }}_owner;
     {{- $body | trim | nindent 4 }}
     RESET ROLE;
     REVOKE CREATE ON DATABASE iori FROM {{ $role }}_owner;
+    {{- if eq $name "job-issuance" }}
+    GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO iori_job_issuance_native_runtime;
+    {{- else }}
     GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO {{ $role }}_runtime;
+    {{- end }}
     {{- if eq $name "job-migration" }}
     GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO iori_job_migration_read;
     {{- end }}

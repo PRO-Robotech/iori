@@ -104,7 +104,7 @@ data:
 {{- $roles := dict "vault-route" "iori_vault_route_runtime" "vault-workload-guard" "iori_vault_route_runtime"
                    "vault-projection-proof" "iori_vault_projection_reader" "vault-projection-reconcile" "iori_vault_projection_runtime"
                    "workload-fence-reader" "" "workload-readback" "iori_workload_readback_runtime"
-                   "job-plan" "iori_job_plan_runtime" "job-issuance" "iori_job_issuance_runtime"
+                   "job-plan" "iori_job_plan_runtime" "job-issuance" "iori_job_issuance_native_runtime"
                    "job-activation" "iori_job_activation_runtime" "job-migration" "iori_job_migration_runtime" -}}
 {{- if not (hasKey $roles .role) -}}
   {{- fail "the OpenBao adapter requires a known CNPG mTLS role" -}}
