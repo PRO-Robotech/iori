@@ -391,10 +391,11 @@ func kindPKIProfileFixture(t *testing.T, pkiProfile kindPKIProfile) ([]kindPKITe
 		{"iori-cnpg-audit-cut-signing", "prt-cnpg", "iori-signing", "iori-cnpg-audit-cut-signing", []string{}, []string{}},
 		{"iori-cnpg-guard-lease-signing", "prt-cnpg", "iori-signing", "iori-cnpg-guard-lease-signing", []string{}, []string{}},
 		{"iori-cnpg-qualification-capture-signing", "prt-cnpg", "iori-signing", "iori-cnpg-qualification-capture-signing", []string{}, []string{}},
+		{"iori-cnpg-tenant-server", "prt-cnpg", "iori-postgres", "", []string{"iori-*-pg-rw.prt-cnpg.svc"}, []string{}},
 		{"", "", "d5-binding-client", "", nil, nil},
 		{"", "", "operator-client", "", nil, nil},
 	} {
-		if pkiProfile != databaseKindPKIProfile && (slices.Contains(kindCNPGNativeAuditTestRoles, profile.name) || profile.name == databaseOperatorFenceRole ||
+		if pkiProfile != databaseKindPKIProfile && (profile.name == "iori-cnpg-tenant-server" || slices.Contains(kindCNPGNativeAuditTestRoles, profile.name) || profile.name == databaseOperatorFenceRole ||
 			profile.name == "openbao-platform-database-server" || profile.name == "openbao-platform-database-client" ||
 			profile.name == "openbao-native-audit-server") {
 			continue
@@ -491,7 +492,7 @@ func kindPKIProfileFixture(t *testing.T, pkiProfile kindPKIProfile) ([]kindPKITe
 				"issuer_ref": signerID, "ttl": "24h", "max_ttl": "24h", "key_type": keyType, "key_bits": keyBits,
 				"key_usage": []string{"DigitalSignature"}, "require_cn": profile.cn != "", "use_csr_common_name": false, "use_csr_sans": false,
 				"allow_any_name": false, "allow_localhost": false, "allow_token_displayname": false, "allow_bare_domains": len(domains) > 0,
-				"allowed_domains": domains, "allowed_domains_template": false, "allow_subdomains": false, "allow_glob_domains": false,
+				"allowed_domains": domains, "allowed_domains_template": false, "allow_subdomains": false, "allow_glob_domains": profile.name == "iori-cnpg-tenant-server",
 				"allow_wildcard_certificates": false, "enforce_hostnames": !dbUser, "allow_ip_sans": profile.name == "zot-server", "allowed_uri_sans": profile.uris,
 				"allowed_uri_sans_template": false, "allowed_other_sans": []string{}, "server_flag": server, "client_flag": profile.authority == "envoy-control" || !server && (len(profile.uris) != 0 || dbUser || profile.authority == "projection-client" || profile.authority == "d5-binding-client"),
 				"code_signing_flag": profile.authority == "image-signing", "email_protection_flag": false, "basic_constraints_valid_for_non_ca": true, "generate_lease": false,
@@ -544,6 +545,9 @@ func verifyKindPKITestPolicy(t *testing.T, fixture, request map[string]any) {
 	dns, uris := fixture["dns"].([]string), fixture["uris"].([]string)
 	required := []string{"csr"}
 	want["alt_names"] = []string{strings.Join(dns, ",")}
+	if fixture["sign"] == "pki-iori-postgres/sign/iori-cnpg-tenant-server" {
+		want["alt_names"] = []string{"*-pg-rw.prt-cnpg.svc"}
+	}
 	want["uri_sans"] = []string{strings.Join(uris, ",")}
 	if len(dns) != 0 {
 		required = append(required, "alt_names")

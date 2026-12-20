@@ -3,6 +3,11 @@
 
 package kindidentity
 
+// No leaf is created at install time. Each accepted order gets exactly its
+// own writer Service name through a namespaced cert-manager Issuer.
+const cnpgTenantServerRole = "iori-cnpg-tenant-server"
+const cnpgTenantServerSuffix = "-pg-rw.prt-cnpg.svc"
+
 const cnpgAuditReaderClientName = "iori-controller-cnpg-audit-reader-client"
 const cnpgCaptureClientsMap = "iori-cnpg-qualification-clients"
 const kindCNPGQualificationCaptureDNS = "iori-cnpg-qualification-capture.prt-cnpg.svc.cluster.local"

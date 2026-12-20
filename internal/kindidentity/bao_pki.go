@@ -243,6 +243,8 @@ func (profile kindPKIProfile) roles() []kindPKIRole {
 	if profile == databaseKindPKIProfile {
 		roles = append(roles, databaseV2EndpointRoles[:]...)
 		roles = append(roles, kindCNPGNativeAuditPKIRoles[:]...)
+		roles = append(roles, kindPKIRole{name: cnpgTenantServerRole, namespace: "prt-cnpg", authority: "iori-postgres",
+			dns: []string{"iori-*" + cnpgTenantServerSuffix}})
 	}
 	return roles
 }
@@ -602,7 +604,7 @@ func (b baoClient) configureKindPKILeaf(ctx context.Context, token, mount string
 		"require_cn": role.commonName != "", "use_csr_common_name": false, "use_csr_sans": false,
 		"allow_any_name": false, "allow_localhost": false, "allow_token_displayname": false,
 		"allow_bare_domains": len(domains) != 0, "allowed_domains": domains, "allowed_domains_template": false,
-		"allow_subdomains": false, "allow_glob_domains": false, "allow_wildcard_certificates": false, "enforce_hostnames": !role.databaseUser,
+		"allow_subdomains": false, "allow_glob_domains": role.name == cnpgTenantServerRole, "allow_wildcard_certificates": false, "enforce_hostnames": !role.databaseUser,
 		"allow_ip_sans": role.ip != "", "allowed_uri_sans": uris, "allowed_uri_sans_template": false, "allowed_other_sans": []string{},
 		"server_flag": server && !role.codeSigning, "client_flag": client && !role.codeSigning,
 		"code_signing_flag": role.codeSigning, "email_protection_flag": false,
@@ -646,6 +648,11 @@ func kindPKIIssuerPolicy(path string, role kindPKIRole) (string, error) {
 	if len(role.dns) > 0 {
 		required = append(required, "alt_names")
 		allowed["alt_names"] = []string{strings.Join(role.dns, ",")}
+		if role.name == cnpgTenantServerRole {
+			// ACL parameters support suffix matching. The PKI role also
+			// checks the prefix and Kubernetes enforces the 24 hex digits.
+			allowed["alt_names"] = []string{"*" + cnpgTenantServerSuffix}
+		}
 	}
 	if role.uri != "" {
 		required = append(required, "uri_sans")

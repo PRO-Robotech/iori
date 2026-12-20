@@ -21,6 +21,10 @@ spec:
         request.userInfo.username == 'system:serviceaccount:prt-openbao:openbao-platform-controller' ||
         (request.namespace == 'prt-openbao' &&
          (request.operation == 'DELETE' ? oldObject.metadata.name : object.metadata.name) == 'openbao-serving-ca') ||
+        {{- if eq .Values.certificateProfile "iori-database" }}
+        (request.namespace == 'prt-cnpg' &&
+         (request.operation == 'DELETE' ? oldObject.metadata.name : object.metadata.name) == 'iori-cnpg-server-ca') ||
+        {{- end }}
         (request.namespace in ['prt-iori','prt-kaname','prt-kyverno'] &&
          (request.operation == 'DELETE' ? oldObject.metadata.name : object.metadata.name) in
           ['iori-postgres-ca','kaname-postgres-ca','iori-kyverno-svc.prt-kyverno.svc.kyverno-tls-ca',
@@ -33,6 +37,9 @@ spec:
     - name: destination
       expression: >-
         (request.namespace == 'prt-openbao' && variables.name == 'openbao-serving-ca') ||
+        {{- if eq .Values.certificateProfile "iori-database" }}
+        (request.namespace == 'prt-cnpg' && variables.name == 'iori-cnpg-server-ca') ||
+        {{- end }}
         (request.namespace == 'prt-iori' && variables.name == 'iori-postgres-ca') ||
         (request.namespace == 'prt-kaname' && variables.name == 'kaname-postgres-ca') ||
         (request.namespace == 'prt-kyverno' && variables.name in

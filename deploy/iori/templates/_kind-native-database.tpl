@@ -73,6 +73,7 @@ data:
 {{- if not (and (eq $kube.namespaceUid $namespaceUID) (eq $kube.liveWebhookConfig "iori-controller-cnpg-create")) -}}
   {{- fail "native CNPG qualification does not use the Iori CREATE webhook and live infrastructure namespace" -}}
 {{- end -}}
+{{- $_ := set $kube "serverCA" (include "iori.cnpgServerCA" (dict "uid" $uid) | mustFromJson) -}}
 {{- $_ := mergeOverwrite $kube (dict "origin" $apiOrigin "serverSpkiSha256" $api.spkiSha256 "clusterId" "iori-kind" "timeout" "3s") -}}
 {{- dict "kubernetes" $kube "webhookName" $authority.createWebhookName "verification" $verification | mustToJson -}}
 {{- end -}}

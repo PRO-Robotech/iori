@@ -1,4 +1,6 @@
-{{- $names := dict "prt-iori" (list "iori-postgres-ca") "prt-kaname" (list "kaname-postgres-ca")
+{{- $tenant := eq .Release.Namespace "prt-cnpg" -}}
+{{- if or (not $tenant) (has "prt-cnpg" (get (include "iori.trust.distribution" . | mustFromJson) "iori-postgres.anchor.crt")) -}}
+{{- $names := dict "prt-cnpg" (list "iori-cnpg-server-ca") "prt-iori" (list "iori-postgres-ca") "prt-kaname" (list "kaname-postgres-ca")
                    "prt-kyverno" (list "iori-kyverno-svc.prt-kyverno.svc.kyverno-tls-ca"
                                        "kyverno-cleanup-controller.prt-kyverno.svc.kyverno-tls-ca") -}}
 {{- $targets := required "unsupported namespace for typed CA delivery" (get $names .Release.Namespace) -}}
@@ -26,3 +28,4 @@ roleRef:
   name: openbao-consumer-cas
 subjects:
   - {kind: ServiceAccount, name: openbao-platform-controller, namespace: prt-openbao}
+{{- end }}

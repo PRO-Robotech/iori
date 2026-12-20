@@ -113,7 +113,7 @@ func TestProjectedDatabasePlatformTrustRequiresLeaseClientCA(t *testing.T) {
 func TestVerifiedConsumerCAProfile(t *testing.T) {
 	_, anchors := kindPKIFixture(t)
 	reads := map[string]int{}
-	groups, err := verifiedConsumerCAProfile(time.Now(), func(name string) ([]byte, error) {
+	groups, err := verifiedConsumerCAProfile(time.Now(), baseKindPKIProfile, func(name string) ([]byte, error) {
 		reads[name]++
 		return []byte(anchors[name]), nil
 	})
@@ -157,7 +157,7 @@ func TestVerifiedConsumerCAProfile(t *testing.T) {
 		{"missing OpenBao serving issuer", "openbao-server.ca.crt", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			groups, err := verifiedConsumerCAProfile(time.Now(), func(name string) ([]byte, error) {
+			groups, err := verifiedConsumerCAProfile(time.Now(), baseKindPKIProfile, func(name string) ([]byte, error) {
 				if name == tc.key {
 					if tc.replacement == "" {
 						return nil, errors.New("sensitive fixture read error")
@@ -170,6 +170,31 @@ func TestVerifiedConsumerCAProfile(t *testing.T) {
 				t.Fatal("unverified CA inputs were accepted or exposed")
 			}
 		})
+	}
+}
+
+func TestDatabaseConsumerCAUsesOnlySealedPublicRoot(t *testing.T) {
+	_, anchors := kindPKIProfileFixture(t, databaseKindPKIProfile)
+	groups, err := verifiedConsumerCAProfile(time.Now(), databaseKindPKIProfile, func(name string) ([]byte, error) {
+		return []byte(anchors[name]), nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	groups[len(groups)-1].beforeCreate = func(context.Context) error { return nil }
+	f, api := newConsumerCAFixture(t, groups)
+	const path = "/api/v1/namespaces/prt-cnpg/secrets/iori-cnpg-server-ca"
+	for range 2 {
+		if err := api.reconcileConsumerCAs(t.Context(), groups); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	ca := f.secrets[path]
+	if len(f.secrets) != 6 || !ca.Immutable || ca.Type != "Opaque" || len(ca.Data) != 1 ||
+		string(ca.Data["ca.crt"]) != anchors["root.crt"] || strings.Count(strings.Join(f.requests, "\n"), "PATCH "+path) != 1 {
+		t.Fatal("tenant CNPG server CA must be the immutable, once-published trust-manager root")
 	}
 }
 
@@ -319,7 +344,7 @@ func TestReconcileConsumerCAConfirmsAmbiguousWritesAndRejectsReplacement(t *test
 func consumerCAFixtureGroups(t *testing.T) []consumerCAGroup {
 	t.Helper()
 	_, anchors := kindPKIFixture(t)
-	groups, err := verifiedConsumerCAProfile(time.Now(), func(name string) ([]byte, error) {
+	groups, err := verifiedConsumerCAProfile(time.Now(), baseKindPKIProfile, func(name string) ([]byte, error) {
 		return []byte(anchors[name]), nil
 	})
 	if err != nil {
@@ -451,7 +476,7 @@ func (f *consumerCAFixture) serveGET(w http.ResponseWriter, path string) {
 		return
 	}
 	switch path {
-	case "/api/v1/namespaces/prt-iori", "/api/v1/namespaces/prt-kaname", "/api/v1/namespaces/prt-kyverno", "/api/v1/namespaces/prt-openbao":
+	case "/api/v1/namespaces/prt-cnpg", "/api/v1/namespaces/prt-iori", "/api/v1/namespaces/prt-kaname", "/api/v1/namespaces/prt-kyverno", "/api/v1/namespaces/prt-openbao":
 		name := strings.TrimPrefix(path, "/api/v1/namespaces/")
 		if phase, exists := f.phases[name]; exists {
 			writeBaoFixtureJSON(w, map[string]any{"apiVersion": "v1", "kind": "Namespace",

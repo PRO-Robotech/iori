@@ -49,7 +49,7 @@ func ReconcileConsumerCAs(ctx context.Context, origin string) error {
 	if err := verifyDatabasePlatformInstallation(ctx, anchors); err != nil {
 		return errors.New("OpenBao database PKI or platform credential verification failed")
 	}
-	groups, err := verifiedConsumerCAProfile(now, func(name string) ([]byte, error) {
+	groups, err := verifiedConsumerCAProfile(now, profile, func(name string) ([]byte, error) {
 		return []byte(anchors[name]), nil
 	})
 	if err != nil {
@@ -91,7 +91,7 @@ func projectedPlatformTrust(now time.Time, profile kindPKIProfile, read func(str
 	return anchors, nil
 }
 
-func verifiedConsumerCAProfile(now time.Time, read func(string) ([]byte, error)) ([]consumerCAGroup, error) {
+func verifiedConsumerCAProfile(now time.Time, profile kindPKIProfile, read func(string) ([]byte, error)) ([]consumerCAGroup, error) {
 	root, err := read("root.crt")
 	if err != nil {
 		return nil, errors.New("missing the projected OpenBao platform root for consumer CAs")
@@ -117,6 +117,14 @@ func verifiedConsumerCAProfile(now time.Time, read func(string) ([]byte, error))
 		}
 		groups = append(groups, consumerCAGroup{namespace: namespace, secrets: []cnpgPublicSecret{
 			consumerCASecret(namespace, authority+"-ca", "ca.crt", certificate),
+		}})
+	}
+	// A tenant connection is verified against the sealed platform root. It
+	// carries the intermediate in the server chain. The system databases
+	// above keep their dedicated same-key client and server anchors.
+	if profile == databaseKindPKIProfile {
+		groups = append(groups, consumerCAGroup{namespace: "prt-cnpg", secrets: []cnpgPublicSecret{
+			consumerCASecret("prt-cnpg", "iori-cnpg-server-ca", "ca.crt", root),
 		}})
 	}
 	webhooks, err := verifiedKyvernoPublicCAs(now, func(name string) ([]byte, error) {

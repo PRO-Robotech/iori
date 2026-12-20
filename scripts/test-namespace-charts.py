@@ -252,6 +252,8 @@ class NamespaceChartTests(unittest.TestCase):
         result = subprocess.run([*args, *flags], text=True, capture_output=True, timeout=30)
         owner = public_cnpg_owner(domain, item.namespace)
         allowed = {f"/api/v1/namespaces/{item.namespace}/secrets/{owner['metadata']['name']}"} if owner else set()
+        if domain == "iori" and (values or {}).get("databaseOrder", {}).get("nativeRuntime") is True:
+            allowed.add("/api/v1/namespaces/prt-cnpg/secrets/iori-cnpg-server-ca")
         secret_requests = [p for p in self.server.requests[request_start:] if "secrets" in p.split("/")]
         # The fixture handles only GET. Helm may check ownership by the one public name.
         self.assertLessEqual(set(secret_requests), allowed)
@@ -1942,6 +1944,13 @@ class NamespaceChartTests(unittest.TestCase):
 
     def test_openbao_database_v2_extends_the_platform_pod(self):
         docs = self.render_openbao("iori-database")
+        self.assertEqual(docs["ClusterRole", "openbao-public-ca-namespaces"]["rules"], [{
+            "apiGroups": [""], "resources": ["namespaces"],
+            "resourceNames": ["prt-cnpg", "prt-iori", "prt-kaname", "prt-kyverno", "prt-openbao"], "verbs": ["get"],
+        }])
+        ca_guard = docs["ValidatingAdmissionPolicy", "openbao-consumer-cas"]["spec"]
+        self.assertIn("iori-cnpg-server-ca", ca_guard["matchConditions"][0]["expression"])
+        self.assertIn("iori-cnpg-server-ca", next(v for v in ca_guard["variables"] if v["name"] == "destination")["expression"])
         name = "openbao-platform-controller"
         self.assertEqual(docs["Service", name]["spec"]["ports"], [
             {"name": "db-v2-audit", "port": 21443, "targetPort": "db-v2-audit", "protocol": "TCP"},

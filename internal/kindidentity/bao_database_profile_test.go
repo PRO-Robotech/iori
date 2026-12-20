@@ -45,6 +45,7 @@ func TestIoriDatabaseCertificateProfile(t *testing.T) {
 	}
 	want = append(want, "prt-openbao/openbao-platform-database-client", "prt-openbao/openbao-platform-database-server",
 		"prt-openbao/openbao-native-audit-server", "prt-openbao/"+databaseOperatorFenceRole)
+	want = append(want, "prt-cnpg/iori-cnpg-tenant-server")
 	for _, name := range kindCNPGNativeAuditTestRoles {
 		want = append(want, "prt-cnpg/"+name)
 	}
@@ -154,7 +155,7 @@ func TestIoriDatabaseFoundationAddsOnlyDatabaseRolesAndAuditAuthority(t *testing
 	checkFoundationRole(t, additional[2:], "iori-d5-lease-signer", "prt-iori", "iori-openbao-binding-lease", map[string]string{
 		"platform-secrets/data/prt-iori/d5-lease-signing-seed/v1": `"read"`,
 	})
-	audited := []string{"iori-d5-lease-key-initializer", "iori-d5-lease-signer"}
+	audited := []string{"iori-d5-lease-key-initializer", "iori-d5-lease-signer", "bao-iori-cnpg-tenant-server"}
 	for _, reader := range databaseV2MaterialReaders {
 		audited = append(audited, reader.role.Name)
 	}

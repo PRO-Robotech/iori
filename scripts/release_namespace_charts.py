@@ -152,7 +152,7 @@ def members(source, item):
     if item.domain not in ("cert-manager", "trust-manager", "openbao"):
         common = source / PLATFORM / "shared/templates"
         templates = ["_public-trust.tpl", "certificates.yaml"]
-        if item.domain in ("kaname", "iori", "kyverno"):
+        if item.domain in ("kaname", "iori", "kyverno", "cnpg"):
             templates.append("consumer-ca.yaml")
         if item.domain in ("kaname", "iori"):
             templates.append("cnpg-profile.yaml")

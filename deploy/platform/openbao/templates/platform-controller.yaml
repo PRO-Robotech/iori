@@ -123,7 +123,7 @@ metadata:
 rules:
   - apiGroups: [""]
     resources: [namespaces]
-    resourceNames: [prt-iori, prt-kaname, prt-kyverno, prt-openbao]
+    resourceNames: [{{ if $databaseV2 }}prt-cnpg, {{ end }}prt-iori, prt-kaname, prt-kyverno, prt-openbao]
     verbs: [get]
 ---
 apiVersion: rbac.authorization.k8s.io/v1

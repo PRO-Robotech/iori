@@ -15,6 +15,7 @@ import (
 	"encoding/pem"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -46,6 +47,7 @@ func TestOpenBaoNativeFoundation(t *testing.T) {
 		t.Fatal("OpenBao binary hash mismatch")
 	}
 	t.Run("iori-base", func(t *testing.T) { checkNativeFoundation(t, binary, unifiedKindPKIProfile) })
+	t.Run("iori-database", func(t *testing.T) { checkNativeFoundation(t, binary, databaseKindPKIProfile) })
 	t.Run("full", func(t *testing.T) { checkNativeFoundation(t, binary, fullKindPKIProfile) })
 }
 
@@ -164,6 +166,9 @@ func checkNativeFoundation(t *testing.T, binary string, profile kindPKIProfile) 
 			if err != nil {
 				t.Fatal(err)
 			}
+			if role.name == cnpgTenantServerRole {
+				role.dns = []string{"iori-ffeeddccbbaa998877665544-pg-rw.prt-cnpg.svc"}
+			}
 			csr := &x509.CertificateRequest{Subject: pkix.Name{CommonName: role.commonName}, DNSNames: role.dns}
 			if role.ip != "" {
 				csr.IPAddresses = []net.IP{net.ParseIP(role.ip)}
@@ -199,7 +204,11 @@ func checkNativeFoundation(t *testing.T, binary string, profile kindPKIProfile) 
 				"csr": string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: der})),
 			}
 			var signed kindPKIResponse[kindPKIIssuerData]
-			if err := bao.writeKindPKI(ctx, init.Root, "pki-"+role.authority+"/sign/"+role.name, req, &signed); err != nil {
+			token := init.Root
+			if role.name == cnpgTenantServerRole {
+				token = checkCNPGTenantIssuer(t, ctx, bao, init.Root, req)
+			}
+			if err := bao.writeKindPKI(ctx, token, "pki-"+role.authority+"/sign/"+role.name, req, &signed); err != nil {
 				t.Fatal(err)
 			}
 			if verifiedKindLeaf([]byte(signed.Data.Certificate), role, issuer, root, time.Now()) == nil {
@@ -221,6 +230,35 @@ func checkNativeFoundation(t *testing.T, binary string, profile kindPKIProfile) 
 			}
 		})
 	}
+}
+
+func checkCNPGTenantIssuer(t *testing.T, ctx context.Context, bao baoClient, root string, req map[string]any) string {
+	t.Helper()
+	var issued struct {
+		Auth struct {
+			Token string `json:"client_token"`
+		} `json:"auth"`
+	}
+	if err := bao.call(ctx, http.MethodPost, "auth/token/create", root,
+		[]byte(`{"policies":["bao-iori-cnpg-tenant-server"],"no_default_policy":true,"ttl":"1m","type":"batch"}`), &issued); err != nil || issued.Auth.Token == "" {
+		t.Fatalf("cannot exercise the tenant server signing policy: %v", err)
+	}
+	const sign = "pki-iori-postgres/sign/iori-cnpg-tenant-server"
+	for _, tc := range []struct{ field, value string }{
+		{"alt_names", "iori-postgres-rw.prt-iori.svc"},
+		{"alt_names", "unrelated-pg-rw.prt-cnpg.svc"},
+		{"alt_names", "*.prt-cnpg.svc"},
+		{"common_name", "iori_migrate"},
+		{"ip_sans", "127.0.0.1"},
+		{"uri_sans", "spiffe://iori-kind.local/owners/iori-controller"},
+	} {
+		bad := maps.Clone(req)
+		bad[tc.field] = tc.value
+		if err := bao.writeKindPKI(ctx, issued.Auth.Token, sign, bad, nil); err == nil {
+			t.Fatalf("issuer accepted unexpected %s %q", tc.field, tc.value)
+		}
+	}
+	return issued.Auth.Token
 }
 
 func checkOpenBaoKanameAgent(t *testing.T, ctx context.Context, bao baoClient, root string) {
