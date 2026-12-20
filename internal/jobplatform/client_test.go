@@ -432,20 +432,28 @@ func authorityHandlerClient(t *testing.T, peer, caller, path string, protected b
 
 func authorityHandlerConfig(t *testing.T, peer, caller, path string, handler http.Handler) ownerhttp.Config {
 	t.Helper()
+	config := pinnedAuthorityHandlerConfig(t, ownerPeer, caller, path, handler)
+	config.PeerURI = peer
+	config.PeerSPKISHA256 = [sha256.Size]byte{}
+	return config
+}
+
+func pinnedAuthorityHandlerConfig(t *testing.T, peer, caller, path string, handler http.Handler) ownerhttp.Config {
+	t.Helper()
 	now := time.Now()
 	tmpl := x509.Certificate{SerialNumber: big.NewInt(1), NotBefore: now.Add(-time.Hour), NotAfter: now.Add(time.Hour),
 		IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign}
 	ca, root, signer := issue(t, &tmpl, nil, nil)
 	roots := x509.NewCertPool()
 	roots.AddCert(root)
-	serverURI, err := url.Parse(ownerPeer)
+	serverURI, err := url.Parse(peer)
 	if err != nil {
 		t.Fatal(err)
 	}
 	leaf := x509.Certificate{SerialNumber: big.NewInt(2), NotBefore: tmpl.NotBefore, NotAfter: tmpl.NotAfter,
 		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 		IPAddresses: []net.IP{net.ParseIP("127.0.0.1")}, URIs: []*url.URL{serverURI}}
-	serverCert, _, _ := issue(t, &leaf, root, signer)
+	serverCert, serverLeaf, _ := issue(t, &leaf, root, signer)
 	leaf.SerialNumber = big.NewInt(3)
 	leaf.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}
 	leaf.IPAddresses, leaf.URIs = nil, nil
@@ -456,13 +464,15 @@ func authorityHandlerConfig(t *testing.T, peer, caller, path string, handler htt
 		}
 		leaf.URIs = []*url.URL{identity}
 	}
-	clientCert, _, _ := issue(t, &leaf, root, signer)
+	clientCert, clientLeaf, _ := issue(t, &leaf, root, signer)
+	clientCert.Leaf = clientLeaf
 	clientCert.Certificate = append(clientCert.Certificate, ca.Certificate[0])
 	server := httptest.NewUnstartedServer(handler)
 	server.TLS = &tls.Config{Certificates: []tls.Certificate{serverCert}, ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: roots}
 	server.StartTLS()
 	t.Cleanup(server.Close)
 	return ownerhttp.Config{Origin: server.URL, Path: path, PeerURI: peer,
+		PeerSPKISHA256:    sha256.Sum256(serverLeaf.RawSubjectPublicKeyInfo),
 		ClientCertificate: clientCert, RootCAs: roots, Timeout: 3 * time.Second, RequestLimit: 1 << 20, ResponseLimit: 1 << 20}
 }
 

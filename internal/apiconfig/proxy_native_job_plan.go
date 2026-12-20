@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"path/filepath"
 	"time"
 
 	"github.com/PRO-Robotech/corelib/ids"
@@ -77,6 +78,10 @@ func (c vaultProjectionOwnerConfig) attachNativeJobPlans(ctx context.Context, fa
 	deliverySPKI, err := databaseProjectedPin(cfg.DeliveryReaderSPKIFile)
 	if err != nil || controllerSPKI == deliverySPKI || readPolicy == nil {
 		return nil, nil, errors.New("native Job plan authority requires a separate delivery public key pin")
+	}
+	apiSPKI, err := databaseProjectedPin(filepath.Join(installedPublicPinsMount, publicPinAPICaller))
+	if err != nil || apiSPKI == controllerSPKI || apiSPKI == deliverySPKI {
+		return nil, nil, errors.New("native Job migration approval requires a separate API public key pin")
 	}
 	deliveryCA, err := readMaterial(cfg.DeliveryCAFile, maxCertificateSize, false)
 	if err != nil {
@@ -154,7 +159,7 @@ func (c vaultProjectionOwnerConfig) attachNativeJobPlans(ctx context.Context, fa
 	read, publish, err := jobplatform.NewInstalledJobPlanOwner(jobplatform.InstalledJobPlanOwnerConfig{
 		ControllerID: cfg.ControllerID, ControllerHomeAccountID: cfg.ControllerHomeAccountID,
 		ReaderURI: installationControllerProxyURI, PublisherURI: installationControllerProxyURI, DeliveryReaderURIs: []string{installationProxyInternalURI},
-		KubernetesVersion: cfg.KubernetesVersion, Timeout: budget, Plans: plans,
+		KubernetesVersion: cfg.KubernetesVersion, Timeout: budget, Plans: plans, MigrationApprovals: plans,
 		Resolve: func(ctx context.Context, selection jobplatform.InstalledJobPlanSelection) (jobplatform.InstalledJobPlanScope, error) {
 			var empty jobplatform.InstalledJobPlanScope
 			scope, component := selection.Scope, selection.ComponentID
@@ -217,20 +222,31 @@ func (c vaultProjectionOwnerConfig) attachNativeJobPlans(ctx context.Context, fa
 		return nil, nil, err
 	}
 	keep = true
+	pins := nativeJobPlanPeerPins{controller: controllerSPKI, delivery: deliverySPKI, api: apiSPKI}
+	return pins.handler(fallback, read, publish, activationRoute), closeAll, nil
+}
+
+type nativeJobPlanPeerPins struct {
+	controller, delivery, api [sha256.Size]byte
+}
+
+func (pins nativeJobPlanPeerPins) handler(fallback, read, publish, activate http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.EscapedPath() {
-		case jobplatform.ProtectedPlanPath, jobplatform.NativeJobAdmissionPlanPath:
-			servePinnedJobPeer(w, r, controllerSPKI, read)
+		case jobplatform.ProtectedPlanPath, jobplatform.NativeJobAdmissionPlanPath, jobplatform.NativeJobMigrationApprovalReadPath:
+			servePinnedJobPeer(w, r, pins.controller, read)
+		case jobplatform.NativeJobMigrationApprovalWritePath:
+			servePinnedJobPeer(w, r, pins.api, read)
 		case jobplatform.ProtectedJobDeliveryPath:
-			servePinnedJobPeer(w, r, deliverySPKI, read)
+			servePinnedJobPeer(w, r, pins.delivery, read)
 		case jobplatform.ProtectedPlanPublishPath:
-			servePinnedJobPeer(w, r, controllerSPKI, publish)
+			servePinnedJobPeer(w, r, pins.controller, publish)
 		case jobeffectapi.NativeActivationPath:
-			servePinnedJobPeer(w, r, controllerSPKI, activationRoute)
+			servePinnedJobPeer(w, r, pins.controller, activate)
 		default:
 			fallback.ServeHTTP(w, r)
 		}
-	}), closeAll, nil
+	})
 }
 
 func servePinnedJobPeer(w http.ResponseWriter, r *http.Request, pin [sha256.Size]byte, route http.Handler) {

@@ -192,6 +192,8 @@ func (o *protectedPlanOwner) handler(path string, peers []string, limit int64, o
 			reply.Outcome, reply.Data = "denied", nil
 		case errors.Is(err, jobledger.ErrConflict):
 			reply.Outcome, reply.Data = "conflict", nil
+		case packet.Operation == readNativeJobMigrationApproval && errors.Is(err, workloadplans.ErrJobMigrationApprovalNotFound):
+			reply.Outcome, reply.Data = "notFound", nil
 		case err != nil:
 			reply.Outcome, reply.Data = "unavailable", nil
 		}

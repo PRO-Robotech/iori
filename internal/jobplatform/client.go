@@ -15,6 +15,7 @@ import (
 
 	"github.com/PRO-Robotech/iori/internal/jobledger"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
+	"github.com/PRO-Robotech/iori/internal/workloadplans"
 )
 
 const (
@@ -111,8 +112,13 @@ func (c *Client) read(ctx context.Context, operation string, input any, dataRequ
 	case "denied":
 		return receipt{}, jobledger.ErrDenied
 	case "conflict":
-		if operation == publishProtectedPlan {
+		if operation == publishProtectedPlan || operation == writeNativeJobMigrationApproval {
 			return receipt{}, jobledger.ErrConflict
+		}
+		return receipt{}, jobledger.ErrUnavailable
+	case "notFound":
+		if operation == readNativeJobMigrationApproval {
+			return receipt{}, workloadplans.ErrJobMigrationApprovalNotFound
 		}
 		return receipt{}, jobledger.ErrUnavailable
 	default:

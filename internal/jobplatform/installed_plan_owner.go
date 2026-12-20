@@ -45,6 +45,7 @@ type InstalledJobPlanOwnerConfig struct {
 	KubernetesVersion       string
 	Timeout                 time.Duration
 	Plans                   ProtectedJobPlanStore
+	MigrationApprovals      JobMigrationApprovalStore
 	Resolve                 func(context.Context, InstalledJobPlanSelection) (InstalledJobPlanScope, error)
 }
 
@@ -67,6 +68,10 @@ func NewInstalledJobPlanOwner(cfg InstalledJobPlanOwnerConfig) (http.Handler, ht
 			return nil, nil, jobledger.ErrInvalid
 		}
 	}
+	if cfg.MigrationApprovals != nil && (cfg.ReaderURI != installedJobPlanControllerURI ||
+		cfg.PublisherURI == installedJobPlanAPIURI || slices.Contains(deliveryPeers, installedJobPlanAPIURI)) {
+		return nil, nil, jobledger.ErrInvalid
+	}
 	owner := protectedPlanOwner{config: ProtectedPlanOwnerConfig{Timeout: cfg.Timeout}}
 	read := owner.handler(ProtectedPlanPath, []string{cfg.ReaderURI}, maxProtectedPlanRequest, map[string]planOperation{
 		readProtectedPlan: cfg.operation(readProtectedPlan, (*protectedPlanOwner).read),
@@ -83,12 +88,31 @@ func NewInstalledJobPlanOwner(cfg InstalledJobPlanOwnerConfig) (http.Handler, ht
 	publish := owner.handler(ProtectedPlanPublishPath, []string{cfg.PublisherURI}, maxProtectedPlanRequest, map[string]planOperation{
 		publishProtectedPlan: cfg.operation(publishProtectedPlan, (*protectedPlanOwner).publish),
 	})
+	var readMigration, writeMigration http.Handler
+	if cfg.MigrationApprovals != nil {
+		readMigration = owner.handler(NativeJobMigrationApprovalReadPath, []string{installedJobPlanControllerURI}, jobMigrationExchangeLimit,
+			map[string]planOperation{readNativeJobMigrationApproval: cfg.jobMigrationApprovalOperation(false)})
+		writeMigration = owner.handler(NativeJobMigrationApprovalWritePath, []string{installedJobPlanAPIURI}, jobMigrationExchangeLimit,
+			map[string]planOperation{writeNativeJobMigrationApproval: cfg.jobMigrationApprovalOperation(true)})
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.EscapedPath() {
 		case ProtectedJobDeliveryPath:
 			delivery.ServeHTTP(w, r)
 		case NativeJobAdmissionPlanPath:
 			admission.ServeHTTP(w, r)
+		case NativeJobMigrationApprovalReadPath:
+			if readMigration == nil {
+				http.NotFound(w, r)
+				return
+			}
+			readMigration.ServeHTTP(w, r)
+		case NativeJobMigrationApprovalWritePath:
+			if writeMigration == nil {
+				http.NotFound(w, r)
+				return
+			}
+			writeMigration.ServeHTTP(w, r)
 		default:
 			read.ServeHTTP(w, r)
 		}
@@ -100,30 +124,45 @@ func (cfg InstalledJobPlanOwnerConfig) operation(operation string,
 ) planOperation {
 	return func(ctx context.Context, raw json.RawMessage) (json.RawMessage, error) {
 		selection, err := installedJobPlanSelection(operation, raw)
-		scope := selection.Scope.ledgerScope()
-		if err != nil || !selection.valid() || scope.InstallationID != "iori-mvp" || scope.OwnerID != "native-jobs" || scope.TargetID != "native-jobs" ||
-			selection.ControllerID != cfg.ControllerID || !ids.IsValid(scope.Address.AccountID, "acc") ||
-			!ids.IsValid(scope.Address.ProjectID, "prj") || scope.Address.AccountID == cfg.ControllerHomeAccountID {
+		if err != nil {
 			return nil, jobledger.ErrDenied
 		}
-		bindings, err := cfg.Resolve(ctx, InstalledJobPlanSelection{Scope: scope, ComponentID: selection.ComponentID})
+		bindings, err := cfg.resolveJobPlanScope(ctx, selection)
 		if err != nil {
 			return nil, err
 		}
-		identity := bindings.Identity
-		address := scope.Address
-		if ctx.Err() != nil || bindings.Definitions == nil || bindings.Material == nil || bindings.Renderer == nil ||
-			identity.ClusterID != "iori-kind" || identity.AccountID != address.AccountID || identity.ApplicationID != address.ApplicationID ||
-			!jwsv1.ValidJTI(string(identity.NamespaceUID)) || !jwsv1.ValidJTI(string(identity.ServiceAccountUID)) ||
-			identity.NamespaceUID == identity.ServiceAccountUID {
-			return nil, jobledger.ErrUnavailable
-		}
-		owner := protectedPlanOwner{config: ProtectedPlanOwnerConfig{Scope: scope, ComponentID: selection.ComponentID,
+		owner := protectedPlanOwner{config: ProtectedPlanOwnerConfig{Scope: selection.Scope.ledgerScope(), ComponentID: selection.ComponentID,
 			ControllerID: cfg.ControllerID, Definitions: bindings.Definitions, Material: bindings.Material,
 			Renderer: bindings.Renderer, TrustedAdmission: bindings.TrustedAdmission,
-			Plans: installedJobPlans{plans: cfg.Plans, identity: identity}}}
+			Plans: installedJobPlans{plans: cfg.Plans, identity: bindings.Identity}}}
 		return call(&owner, ctx, raw)
 	}
+}
+
+func (cfg InstalledJobPlanOwnerConfig) resolveJobPlanScope(ctx context.Context, selection protectedJobDeliverySelection) (InstalledJobPlanScope, error) {
+	var empty InstalledJobPlanScope
+	scope := selection.Scope.ledgerScope()
+	address := scope.Address
+	if !selection.valid() || scope.InstallationID != "iori-mvp" || scope.OwnerID != "native-jobs" || scope.TargetID != "native-jobs" ||
+		selection.ControllerID != cfg.ControllerID || !ids.IsValid(address.AccountID, "acc") ||
+		!ids.IsValid(address.ProjectID, "prj") || address.AccountID == cfg.ControllerHomeAccountID {
+		return empty, jobledger.ErrDenied
+	}
+	if ctx.Err() != nil {
+		return empty, jobledger.ErrUnavailable
+	}
+	bindings, err := cfg.Resolve(ctx, InstalledJobPlanSelection{Scope: scope, ComponentID: selection.ComponentID})
+	if err != nil {
+		return empty, err
+	}
+	identity := bindings.Identity
+	if ctx.Err() != nil || bindings.Definitions == nil || bindings.Material == nil || bindings.Renderer == nil ||
+		identity.ClusterID != "iori-kind" || identity.AccountID != address.AccountID || identity.ApplicationID != address.ApplicationID ||
+		!jwsv1.ValidJTI(string(identity.NamespaceUID)) || !jwsv1.ValidJTI(string(identity.ServiceAccountUID)) ||
+		identity.NamespaceUID == identity.ServiceAccountUID {
+		return empty, jobledger.ErrUnavailable
+	}
+	return bindings, nil
 }
 
 type installedJobPlans struct {
