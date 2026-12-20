@@ -4,9 +4,13 @@
 package apiconfig
 
 import (
+	"context"
+	"errors"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/PRO-Robotech/iori/internal/kanameauthority"
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
 )
 
@@ -30,6 +34,48 @@ func TestGatewayOAuthControllerProfiles(t *testing.T) {
 				t.Fatal("invalid installed OAuth authority")
 			}
 		})
+	}
+}
+
+func TestGatewayOAuthPreparationRequiresEnoughTimeToPublish(t *testing.T) {
+	var spec kanameauthority.InteractiveClientSpec
+	prepares, releases := 0, 0
+	prepare := func(context.Context, kanameauthority.InteractiveClientSpec) (kanameauthority.PreparedInteractiveCreate, func(), error) {
+		prepares++
+		return func() (kanameauthority.InteractiveClientCredentials, error) {
+			t.Fatal("preparing the client must not create it")
+			return kanameauthority.InteractiveClientCredentials{}, nil
+		}, func() { releases++ }, nil
+	}
+	guarded := gatewayOAuthPreparation(prepare)
+	short, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	for _, ctx := range []context.Context{context.Background(), short} {
+		create, finish, err := guarded(ctx, spec)
+		if create != nil || finish != nil || !errors.Is(err, errGatewayOAuthWindow) || prepares != 0 {
+			t.Fatalf("preparation accepted an unbounded or short attempt: %v", err)
+		}
+	}
+	fresh, stop := context.WithTimeout(t.Context(), 3*time.Minute)
+	defer stop()
+	create, finish, err := guarded(fresh, spec)
+	if err != nil || create == nil || finish == nil || prepares != 1 {
+		t.Fatalf("fresh attempt did not prepare the OAuth client: %v", err)
+	}
+	finish()
+
+	expired := gatewayOAuthPreparation(func(ctx context.Context, spec kanameauthority.InteractiveClientSpec) (kanameauthority.PreparedInteractiveCreate, func(), error) {
+		create, finish, err := prepare(ctx, spec)
+		stop()
+		return create, finish, err
+	})
+	create, finish, err = expired(fresh, spec)
+	if create != nil || finish == nil || !errors.Is(err, errGatewayOAuthWindow) || prepares != 2 {
+		t.Fatalf("a canceled preparation exposed the client creator: %v", err)
+	}
+	finish()
+	if releases != 2 {
+		t.Fatal("prepared Kaname sessions must be released")
 	}
 }
 

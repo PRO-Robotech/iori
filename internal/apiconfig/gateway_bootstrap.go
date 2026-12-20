@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/PRO-Robotech/iori/internal/kanameauthority"
 	"github.com/PRO-Robotech/iori/internal/kindidentity"
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
 	"github.com/PRO-Robotech/iori/internal/platformsecrets"
@@ -24,7 +25,13 @@ const (
 	gatewayEnrollmentPeer       = "kaname-internal.prt-kaname.svc.cluster.local:9091"
 	gatewayEnrollmentPeerURI    = "spiffe://kaname.local/ns/prt-kaname/sa/kaname"
 	gatewayEnrollmentCA         = "/var/run/iori/consumer-ca/kaname-server.ca.crt"
+	// After the bootstrap actor is prepared, allow for Kaname Create and
+	// Get (20s each), the receipt and KV requests (up to fourteen at 5s),
+	// and time to persist the only available copy of the client secret.
+	gatewayEnrollmentPublishBudget = 2 * time.Minute
 )
+
+var errGatewayOAuthWindow = errors.New("insufficient time to publish the gateway OAuth client")
 
 type gatewayEnrollmentProfile struct {
 	purpose        platformsecrets.OAuthEnrollmentPurpose
@@ -47,37 +54,60 @@ func ReconcileGatewayOAuth(ctx context.Context, origin string) error {
 	if err != nil {
 		return err
 	}
-	// Check all installed reservations before attempting Kaname Create.
-	if _, err := readGatewayOAuthReceipts(ctx, delivery); err != nil {
+	// Check every reservation before attempting Kaname Create. Give
+	// unwritten receipts the attempt budget before verifying sealed ones.
+	profiles, err := pendingGatewayOAuthReceipts(ctx, delivery)
+	if err != nil {
 		return err
 	}
-	writer, close, err := kindidentity.OpenGatewayOAuthWriter(ctx)
+	if len(profiles) == 0 {
+		profiles = gatewayEnrollmentProfiles[:]
+	}
+	for _, profile := range profiles {
+		if err := reconcileGatewayOAuthProfile(ctx, delivery, profile); err != nil {
+			return fmt.Errorf("gateway %s OAuth: %w", profile.purpose, err)
+		}
+	}
+	pending, err := pendingGatewayOAuthReceipts(ctx, delivery)
+	if err == nil && len(pending) != 0 {
+		return kubeobserve.ErrPortalOAuthReceiptPending
+	}
+	return err
+}
+
+func reconcileGatewayOAuthProfile(ctx context.Context, delivery kubeobserve.PortalEnrollmentConfig, profile gatewayEnrollmentProfile) error {
+	store, until, close, err := kindidentity.OpenGatewayOAuthWriter(ctx, profile.purpose)
 	if err != nil {
 		return err
 	}
 	defer close()
-	for _, profile := range gatewayEnrollmentProfiles {
-		config := gatewayOAuthConfig(delivery, profile)
-		registrar := portalEnrollmentConfig{
-			IdentityURL: gatewayEnrollmentIdentity, Issuer: gatewayEnrollmentIssuer,
-			BootstrapAudience: gatewayEnrollmentIssuer, IdentityCAFile: gatewayEnrollmentCA, SelectAudience: profile.selectAudience,
-			Mint: gatewayEnrollmentTLSPeer("mint"), Edge: gatewayEnrollmentTLSPeer("edge"),
-		}
-		registrar.Kubernetes.Namespace = config.Namespace
-		store, err := writer(profile.purpose)
-		if err != nil {
-			return err
-		}
-		_, err = kubeobserve.ReconcileOpenBaoPortalClient(ctx, config, store, registrar.preparePortalClient)
-		if err != nil {
-			return fmt.Errorf("gateway %s OAuth: %w", profile.purpose, err)
-		}
+	attempt, cancel := context.WithDeadline(ctx, until)
+	defer cancel()
+	config := gatewayOAuthConfig(delivery, profile)
+	registrar := portalEnrollmentConfig{
+		IdentityURL: gatewayEnrollmentIdentity, Issuer: gatewayEnrollmentIssuer,
+		BootstrapAudience: gatewayEnrollmentIssuer, IdentityCAFile: gatewayEnrollmentCA, SelectAudience: profile.selectAudience,
+		Mint: gatewayEnrollmentTLSPeer("mint"), Edge: gatewayEnrollmentTLSPeer("edge"),
 	}
-	ready, err := readGatewayOAuthReceipts(ctx, delivery)
-	if err == nil && !ready {
-		return kubeobserve.ErrPortalOAuthReceiptPending
-	}
+	registrar.Kubernetes.Namespace = config.Namespace
+	_, err = kubeobserve.ReconcileOpenBaoPortalClient(attempt, config, store, gatewayOAuthPreparation(registrar.preparePortalClient))
 	return err
+}
+
+func gatewayOAuthPreparation(prepare kubeobserve.PreparePortalClient) kubeobserve.PreparePortalClient {
+	return func(ctx context.Context, spec kanameauthority.InteractiveClientSpec) (kanameauthority.PreparedInteractiveCreate, func(), error) {
+		deadline, bounded := ctx.Deadline()
+		if !bounded || ctx.Err() != nil || time.Until(deadline) < gatewayEnrollmentPublishBudget {
+			return nil, nil, errGatewayOAuthWindow
+		}
+		create, finish, err := prepare(ctx, spec)
+		// Mint and WhoAmI use the same attempt. Recheck before recording
+		// either claim so a fresh credential can be used on the next retry.
+		if err == nil && (ctx.Err() != nil || time.Until(deadline) < gatewayEnrollmentPublishBudget) {
+			return nil, finish, errGatewayOAuthWindow
+		}
+		return create, finish, err
+	}
 }
 
 // WaitForGatewayOAuthReceipts is the gateway's read-only startup check.
@@ -89,8 +119,8 @@ func WaitForGatewayOAuthReceipts(ctx context.Context, origin string) error {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	for {
-		ready, err := readGatewayOAuthReceipts(ctx, delivery)
-		if ready || err != nil {
+		pending, err := pendingGatewayOAuthReceipts(ctx, delivery)
+		if err != nil || len(pending) == 0 {
 			return err
 		}
 		select {
@@ -101,24 +131,24 @@ func WaitForGatewayOAuthReceipts(ctx context.Context, origin string) error {
 	}
 }
 
-func readGatewayOAuthReceipts(ctx context.Context, delivery kubeobserve.PortalEnrollmentConfig) (bool, error) {
+func pendingGatewayOAuthReceipts(ctx context.Context, delivery kubeobserve.PortalEnrollmentConfig) ([]gatewayEnrollmentProfile, error) {
 	clients := make(map[string]bool, len(gatewayEnrollmentProfiles))
-	ready := true
+	var pending []gatewayEnrollmentProfile
 	for _, profile := range gatewayEnrollmentProfiles {
 		id, err := kubeobserve.ReadSealedOAuthPortalClient(ctx, gatewayOAuthConfig(delivery, profile))
 		if errors.Is(err, kubeobserve.ErrPortalOAuthReceiptPending) {
-			ready = false
+			pending = append(pending, profile)
 			continue
 		}
 		if err != nil {
-			return false, fmt.Errorf("gateway %s OAuth: %w", profile.purpose, err)
+			return nil, fmt.Errorf("gateway %s OAuth: %w", profile.purpose, err)
 		}
 		if clients[id] {
-			return false, errors.New("the installed gateway OAuth clients are not distinct")
+			return nil, errors.New("the installed gateway OAuth clients are not distinct")
 		}
 		clients[id] = true
 	}
-	return ready, nil
+	return pending, nil
 }
 
 func gatewayOAuthDelivery(origin string) (kubeobserve.PortalEnrollmentConfig, error) {

@@ -18,7 +18,10 @@ import (
 	"github.com/PRO-Robotech/iori/internal/platformsecrets"
 )
 
-const portalOAuthTokenFile = "/var/run/iori/bao-portal-auth/oauth-token"
+const (
+	portalOAuthTokenFile      = "/var/run/iori/bao-portal-auth/oauth-token"
+	portalOAuthRequestTimeout = 5 * time.Second
+)
 
 var errPlatformPortalNotFound = errors.New("the OpenBao portal record is absent")
 
@@ -55,20 +58,30 @@ func openPlatformPortalSession(ctx context.Context, role FoundationRole, tokenFi
 // OpenGatewayOAuthWriter opens an exact, write-only credential delivery lane.
 // The controller reads the claim and version metadata. The API reads the
 // actual OAuth credential through its separately authenticated Agent.
-func OpenGatewayOAuthWriter(ctx context.Context) (func(platformsecrets.OAuthEnrollmentPurpose) (*platformsecrets.OAuthEnrollmentWriter, error), func(), error) {
+func OpenGatewayOAuthWriter(ctx context.Context, purpose platformsecrets.OAuthEnrollmentPurpose) (
+	*platformsecrets.OAuthEnrollmentWriter, time.Time, func(), error,
+) {
+	if !purpose.Valid() {
+		return nil, time.Time{}, nil, errors.New("invalid OpenBao OAuth enrollment purpose")
+	}
 	session, close, err := openPlatformPortalSession(ctx, foundationOAuthPublisher(), portalOAuthTokenFile)
 	if err != nil {
-		return nil, nil, err
+		return nil, time.Time{}, nil, err
 	}
-	return func(purpose platformsecrets.OAuthEnrollmentPurpose) (*platformsecrets.OAuthEnrollmentWriter, error) {
-		return platformsecrets.OpenOAuthEnrollmentWriter(purpose, func(ctx context.Context, method, path string, body []byte) (map[string]any, error) {
-			data, err := session.call(ctx, method, path, body)
-			if errors.Is(err, errPlatformPortalNotFound) {
-				err = platformsecrets.ErrNotFound
-			}
-			return data, err
-		})
-	}, close, nil
+	writer, err := platformsecrets.OpenOAuthEnrollmentWriter(purpose, func(ctx context.Context, method, path string, body []byte) (map[string]any, error) {
+		request, cancel := context.WithTimeout(ctx, portalOAuthRequestTimeout)
+		defer cancel()
+		data, err := session.call(request, method, path, body)
+		if errors.Is(err, errPlatformPortalNotFound) {
+			err = platformsecrets.ErrNotFound
+		}
+		return data, err
+	})
+	if err != nil {
+		close()
+		return nil, time.Time{}, nil, err
+	}
+	return writer, session.until, close, nil
 }
 
 func (s platformPortalSession) call(ctx context.Context, method, path string, body []byte) (map[string]any, error) {
