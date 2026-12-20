@@ -197,7 +197,7 @@ func (c vaultProjectionOwnerConfig) attachNativeJobPlans(ctx context.Context, fa
 	keep = true
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.EscapedPath() {
-		case jobplatform.ProtectedPlanPath:
+		case jobplatform.ProtectedPlanPath, jobplatform.NativeJobAdmissionPlanPath:
 			servePinnedJobPeer(w, r, controllerSPKI, read)
 		case jobplatform.ProtectedJobDeliveryPath:
 			servePinnedJobPeer(w, r, deliverySPKI, read)

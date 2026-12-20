@@ -107,6 +107,14 @@ type handler struct{ cfg Config }
 
 // New constructs a validating AdmissionReview v1 HTTP handler.
 func New(cfg Config) (http.Handler, error) {
+	verifier, err := newHandler(cfg)
+	if err != nil {
+		return nil, err
+	}
+	return verifier, nil
+}
+
+func newHandler(cfg Config) (*handler, error) {
 	if !identityToken.MatchString(cfg.InstallationID) || !identityToken.MatchString(cfg.ClusterID) || !namespaceName.MatchString(cfg.Namespace) ||
 		!identityToken.MatchString(cfg.NamespaceUID) || !validIdentity(cfg.Writer) || !validIdentity(cfg.StatusWriter) ||
 		cfg.Writer.Username == cfg.StatusWriter.Username || cfg.Reservations == nil || cfg.NamespaceVerifier == nil ||
@@ -190,6 +198,10 @@ type status struct {
 }
 
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	serveReview(w, r, h.evaluate)
+}
+
+func serveReview(w http.ResponseWriter, r *http.Request, evaluate func(context.Context, request) (map[string]string, *status)) {
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", http.MethodPost)
 		http.Error(w, "POST is required", http.StatusMethodNotAllowed)
@@ -220,7 +232,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid admission review", http.StatusBadRequest)
 		return
 	}
-	audit, rejected := h.evaluate(ctx, *in.Request)
+	audit, rejected := evaluate(ctx, *in.Request)
 	if ctx.Err() != nil {
 		http.Error(w, "admission request expired", http.StatusRequestTimeout)
 		return
@@ -232,9 +244,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (h *handler) evaluate(ctx context.Context, req request) (map[string]string, *status) {
 	switch {
-	case req.RequestKind != nil && *req.RequestKind != req.Kind,
-		req.RequestRes != nil && *req.RequestRes != req.Resource,
-		req.RequestSub != "" && req.RequestSub != req.SubResource:
+	case req.converted():
 		return nil, badRequest("converted admission operation")
 	case req.Kind == (groupVersionKind{"batch", "v1", "Job"}) &&
 		req.Resource == (groupVersionResource{"batch", "v1", "jobs"}):
@@ -245,6 +255,12 @@ func (h *handler) evaluate(ctx context.Context, req request) (map[string]string,
 	default:
 		return nil, badRequest("unsupported admission resource")
 	}
+}
+
+func (req request) converted() bool {
+	return (req.RequestKind != nil && *req.RequestKind != req.Kind) ||
+		(req.RequestRes != nil && *req.RequestRes != req.Resource) ||
+		(req.RequestSub != "" && req.RequestSub != req.SubResource)
 }
 
 func badRequest(message string) *status {

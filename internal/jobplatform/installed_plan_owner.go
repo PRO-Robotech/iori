@@ -77,15 +77,21 @@ func NewInstalledJobPlanOwner(cfg InstalledJobPlanOwnerConfig) (http.Handler, ht
 	delivery := owner.handler(ProtectedJobDeliveryPath, deliveryPeers, maxProtectedJobDeliveryRequest, map[string]planOperation{
 		readProtectedJobDelivery: cfg.operation(readProtectedJobDelivery, (*protectedPlanOwner).readDelivery),
 	})
+	admission := owner.handler(NativeJobAdmissionPlanPath, []string{cfg.ReaderURI}, maxProtectedJobDeliveryRequest, map[string]planOperation{
+		readProtectedJobDelivery: cfg.operation(readProtectedJobDelivery, (*protectedPlanOwner).readDelivery),
+	})
 	publish := owner.handler(ProtectedPlanPublishPath, []string{cfg.PublisherURI}, maxProtectedPlanRequest, map[string]planOperation{
 		publishProtectedPlan: cfg.operation(publishProtectedPlan, (*protectedPlanOwner).publish),
 	})
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.EscapedPath() == ProtectedJobDeliveryPath {
+		switch r.URL.EscapedPath() {
+		case ProtectedJobDeliveryPath:
 			delivery.ServeHTTP(w, r)
-			return
+		case NativeJobAdmissionPlanPath:
+			admission.ServeHTTP(w, r)
+		default:
+			read.ServeHTTP(w, r)
 		}
-		read.ServeHTTP(w, r)
 	}), publish, nil
 }
 

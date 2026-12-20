@@ -80,6 +80,7 @@ type loadedAssignmentInstallationWorkload struct {
 	statusObserver          ownerhttp.Config
 	statusReadback          *effectreadback.WorkloadSnapshotClient
 	job                     *assignmentcontroller.InstallationJobOwner
+	nativeJobRuntime        *installedNativeJobRuntime
 	closeNativeJobs         func()
 }
 

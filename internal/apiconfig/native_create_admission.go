@@ -102,6 +102,10 @@ func (w *loadedAssignmentInstallationWorkload) openNativeWorkloadAdmission(cfg a
 	w.materialCreates = material
 	handler := mountEffectReaderPath(create, nativeadmission.NativeUpdatePath, update)
 	handler = mountEffectReaderPath(handler, nativeadmission.MaterialCreatePath, material)
+	handler, err = w.mountNativeJobAdmission(handler)
+	if err != nil {
+		return nil, err
+	}
 	embedded := w.owner.EmbeddedWorkload
 	if embedded.LocalPlan != nil && embedded.LocalPlan.Preparation != nil {
 		launch, err := launchadmission.New(launchadmission.Config{

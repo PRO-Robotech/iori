@@ -17,7 +17,10 @@ import (
 )
 
 // ProtectedJobDeliveryPath serves the read-only broker and Vault guard identities.
-const ProtectedJobDeliveryPath = "/v1/read-protected-job-delivery"
+const (
+	ProtectedJobDeliveryPath   = "/v1/read-protected-job-delivery"
+	NativeJobAdmissionPlanPath = "/v1/read-native-job-admission-plan"
+)
 
 const (
 	readProtectedJobDelivery       = "readProtectedJobDelivery"
@@ -46,15 +49,28 @@ type ProtectedJobDeliveryClient struct {
 }
 
 func NewProtectedJobDeliveryClient(cfg ProtectedJobDeliveryClientConfig) (*ProtectedJobDeliveryClient, error) {
+	return newProtectedJobDeliveryClient(cfg, ProtectedJobDeliveryPath)
+}
+
+// NewNativeJobAdmissionPlanClient reads the sealed launch metadata used by
+// the controller's admission webhook. It grants no workload delivery.
+func NewNativeJobAdmissionPlanClient(cfg ProtectedJobDeliveryClientConfig) (*ProtectedJobDeliveryClient, error) {
+	if cfg.Scope.InstallationID != "iori-mvp" || cfg.Scope.OwnerID != "native-jobs" || cfg.Scope.TargetID != "native-jobs" {
+		return nil, jobledger.ErrInvalid
+	}
+	return newProtectedJobDeliveryClient(cfg, NativeJobAdmissionPlanPath)
+}
+
+func newProtectedJobDeliveryClient(cfg ProtectedJobDeliveryClientConfig, path string) (*ProtectedJobDeliveryClient, error) {
 	selection := makeDeliverySelection(cfg.Scope, cfg.ControllerID, cfg.ComponentID)
-	if !selection.valid() || (cfg.Owner.Path != "" && cfg.Owner.Path != ProtectedJobDeliveryPath) ||
+	if !selection.valid() || (cfg.Owner.Path != "" && cfg.Owner.Path != path) ||
 		cfg.Owner.Timeout < 0 || cfg.Owner.Timeout > 3*time.Second {
 		return nil, jobledger.ErrInvalid
 	}
 	if cfg.Owner.Timeout == 0 {
 		cfg.Owner.Timeout = 3 * time.Second
 	}
-	cfg.Owner.Path, cfg.Owner.RequestLimit, cfg.Owner.ResponseLimit = ProtectedJobDeliveryPath, maxProtectedJobDeliveryRequest, maxProtectedPlanRequest
+	cfg.Owner.Path, cfg.Owner.RequestLimit, cfg.Owner.ResponseLimit = path, maxProtectedJobDeliveryRequest, maxProtectedPlanRequest
 	client, err := New(cfg.Owner, true)
 	if err != nil {
 		return nil, err

@@ -57,9 +57,10 @@ func TestInstalledJobPlanOwnerAuthorizesTheExactCurrentEnvironment(t *testing.T)
 	var withdrawn, replacedServiceAccount atomic.Bool
 	const readerURI = "spiffe://test.example/jobs/read"
 	const publisherURI = "spiffe://test.example/jobs/publish"
+	const deliveryURI = "spiffe://test.example/jobs/delivery"
 	config := InstalledJobPlanOwnerConfig{
 		ControllerID: controller, ControllerHomeAccountID: home, ReaderURI: readerURI, PublisherURI: publisherURI,
-		DeliveryReaderURIs: []string{"spiffe://test.example/jobs/delivery"}, KubernetesVersion: ProtectedKindJobTemplateKubernetesVersion,
+		DeliveryReaderURIs: []string{deliveryURI}, KubernetesVersion: ProtectedKindJobTemplateKubernetesVersion,
 		Timeout: time.Second, Plans: planOwnerTestStore{record: &approved},
 		Resolve: func(_ context.Context, selection InstalledJobPlanSelection) (InstalledJobPlanScope, error) {
 			resolves.Add(1)
@@ -72,13 +73,13 @@ func TestInstalledJobPlanOwnerAuthorizesTheExactCurrentEnvironment(t *testing.T)
 			}
 			return InstalledJobPlanScope{Identity: currentIdentity, Renderer: new(deploymentrender.JobRenderer),
 				Material: func(context.Context, *effectreadback.WorkloadPlan) (bool, error) { return false, nil },
-				Definitions: planDefinitionFunc(func(_ context.Context, gate jobledger.Gate, key jobledger.Key, definition string) (controllertarget.JobPlanQuery, error) {
+				Definitions: installedPlanDefinitions{query: query, exact: func(_ context.Context, gate jobledger.Gate, key jobledger.Key, definition string) (controllertarget.JobPlanQuery, error) {
 					reads.Add(1)
 					if withdrawn.Load() || gate != query.Gate || key != query.Key || definition != query.DefinitionDigest {
 						return controllertarget.JobPlanQuery{}, jobledger.ErrDenied
 					}
 					return query, nil
-				})}, nil
+				}}}, nil
 		},
 	}
 	wrongVersion := config
@@ -125,4 +126,53 @@ func TestInstalledJobPlanOwnerAuthorizesTheExactCurrentEnvironment(t *testing.T)
 	if err := client.VerifyRunTemplate(t.Context(), ticket, bytes.ReplaceAll(native, []byte("literal"), []byte("changed"))); !errors.Is(err, jobledger.ErrDenied) {
 		t.Fatalf("the installed plan accepted a changed Job command: %v", err)
 	}
+	for _, peer := range []string{readerURI, deliveryURI, publisherURI} {
+		plan, err := NewNativeJobAdmissionPlanClient(ProtectedJobDeliveryClientConfig{Scope: ticket.Scope,
+			ControllerID: controller, ComponentID: ticket.Key.ComponentID,
+			Owner: authorityHandlerConfig(t, ownerPeer, peer, NativeJobAdmissionPlanPath, read)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(plan.Close)
+		got, err := plan.ReadCurrentJobDelivery(t.Context())
+		if peer == readerURI {
+			if err != nil || got == nil || got.Run.Slot != ticket.Slot || got.Run.ChangeDigest != ticket.ChangeDigest ||
+				got.Profile.ServiceAccountUID != string(identity.ServiceAccountUID) || !bytes.Equal(got.PodTemplate, sealed) {
+				t.Fatalf("admission did not read the sealed plan: %v", err)
+			}
+			withdrawn.Store(true)
+			if got, err := plan.ReadCurrentJobDelivery(t.Context()); got != nil || !errors.Is(err, jobledger.ErrDenied) {
+				t.Fatalf("admission could read a withdrawn plan: %v", err)
+			}
+			withdrawn.Store(false)
+		} else if got != nil || !errors.Is(err, jobledger.ErrUnavailable) {
+			t.Fatalf("the %s peer could read the admission plan: %v", peer, err)
+		}
+	}
+	workload, err := NewProtectedJobDeliveryClient(ProtectedJobDeliveryClientConfig{Scope: ticket.Scope,
+		ControllerID: controller, ComponentID: ticket.Key.ComponentID,
+		Owner: authorityHandlerConfig(t, ownerPeer, readerURI, ProtectedJobDeliveryPath, read)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer workload.Close()
+	if got, err := workload.ReadCurrentJobDelivery(t.Context()); got != nil || !errors.Is(err, jobledger.ErrUnavailable) {
+		t.Fatalf("the admission peer gained workload delivery access: %v", err)
+	}
+}
+
+type installedPlanDefinitions struct {
+	query controllertarget.JobPlanQuery
+	exact planDefinitionFunc
+}
+
+func (d installedPlanDefinitions) ReadJobDefinition(ctx context.Context, gate jobledger.Gate, key jobledger.Key, digest string) (controllertarget.JobPlanQuery, error) {
+	return d.exact(ctx, gate, key, digest)
+}
+
+func (d installedPlanDefinitions) ReadCurrentJobDefinition(_ context.Context, component string) (controllertarget.JobPlanQuery, error) {
+	if d.query.Key.ComponentID != component {
+		return controllertarget.JobPlanQuery{}, jobledger.ErrDenied
+	}
+	return d.query, nil
 }

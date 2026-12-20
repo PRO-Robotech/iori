@@ -30,6 +30,17 @@ func TestNativeJobOutcomePostgresUsesExactExecuteOnlyRole(t *testing.T) {
 	if err != nil || entry == nil {
 		t.Fatalf("read fixture Job: %v", err)
 	}
+	coverage, err := ledger.ReadNativePodAdmission(ctx, account, approval.Scope.NamespaceUID)
+	if err != nil || coverage == nil || coverage.ID != issuanceUUID("b") || coverage.Admission.CreatorUID != issuanceUUID("c") ||
+		coverage.Admission.ProfileDigest != approval.Scope.ProfileDigest {
+		t.Fatalf("read exact admission activation: %v", err)
+	}
+	if retained, err := ledger.RetainsNativeJobNamespace(ctx, account, approval.Scope.NamespaceUID); err != nil || !retained {
+		t.Fatalf("installed activation did not retain that namespace: %v", err)
+	}
+	if other, err := ledger.ReadNativePodAdmission(ctx, account, issuanceUUID("d")); err != nil || other != nil {
+		t.Fatalf("other namespace lifetime received the activation: %v", err)
+	}
 	cfg, err := pgxpool.ParseConfig(fmt.Sprintf("host=%s port=5432 user=iori_job_outcome_reader dbname=iori sslmode=disable", os.Getenv("IORI_DL01_SOCKET")))
 	if err != nil {
 		t.Fatal(err)

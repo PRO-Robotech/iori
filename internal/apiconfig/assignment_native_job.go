@@ -163,10 +163,11 @@ func (w *loadedAssignmentInstallationWorkload) openInstallationNativeJobs(ctx co
 	}
 	runtime := installedNativeJobRuntime{config: w, targets: targets, controller: transport.ControllerID, home: transport.AccountID,
 		provisioner: provisioner, kubernetes: kubernetes, materialWriter: writer, rendererImageSource: registry,
-		readPlans: readClient, publishPlans: writeClient, policy: policy, activation: activation, ledger: ledger,
+		readPlans: readClient, publishPlans: writeClient, policy: policy, activation: activation, ledger: ledger, planOwner: planOwner,
 		barrier: barrier, signer: signing, budget: cfg.Timeout.Value(), creatorUID: job.PodCreatorUID}
 	keep = true
 	w.closeNativeJobs = closeAll
+	w.nativeJobRuntime = &runtime
 	return &assignmentcontroller.InstallationJobOwner{TargetID: "native-jobs", ClusterID: w.config.ClusterID,
 		Binding: binding, Open: runtime.open}, nil
 }
@@ -215,6 +216,7 @@ type installedNativeJobRuntime struct {
 	kubernetes, materialWriter *kubeobserve.ProfileIdentityReader
 	rendererImageSource        deploymentrender.ImageSource
 	readPlans, publishPlans    *jobplatform.Client
+	planOwner                  ownerhttp.Config
 	policy                     workloadplanapproval.PolicyReader
 	activation                 *jobeffectapi.NativeActivationClient
 	ledger                     *jobledger.Postgres
@@ -245,12 +247,7 @@ func (r installedNativeJobRuntime) open(ctx context.Context, owner ownercontrol.
 	component := components[0].GetComponentId()
 	scope := jobledger.Scope{InstallationID: owner.InstallationID, OwnerID: owner.Target.TargetID, TargetID: owner.Target.TargetID, Address: address}
 	labels := map[string]string{assignmentWorkloadEnvironmentLabel: address.EnvironmentID}
-	native := r.config.identity
-	backend, err := jobledger.NewKubernetesBackend(identity.ClusterID, kubeobserve.JobArbiterConfig{
-		Config: kubeobserve.Config{Origin: native.Origin, RootCAs: native.RootCAs, Namespace: address.AccountID,
-			MatchLabels: labels, Credentials: r.config.effectCredential, Timeout: r.budget},
-		NamespaceUID: identity.NamespaceUID, SentinelImage: r.config.config.DormantImage,
-	})
+	backend, err := r.backend(identity.AccountID, identity.NamespaceUID, labels)
 	if err != nil {
 		return empty, err
 	}
@@ -285,6 +282,15 @@ func (r installedNativeJobRuntime) open(ctx context.Context, owner ownercontrol.
 		Transport: local, Prepare: prepare, Release: func() { reader.released.Store(true) },
 		Binding: fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(material))),
 	}, nil
+}
+
+func (r installedNativeJobRuntime) backend(namespace string, uid kubeobserve.UID, labels map[string]string) (*jobledger.KubernetesBackend, error) {
+	native := r.config.identity
+	return jobledger.NewKubernetesBackend(native.ClusterID, kubeobserve.JobArbiterConfig{
+		Config: kubeobserve.Config{Origin: native.Origin, RootCAs: native.RootCAs, Namespace: namespace,
+			MatchLabels: labels, Credentials: r.config.effectCredential, Timeout: r.budget},
+		NamespaceUID: uid, SentinelImage: r.config.config.DormantImage,
+	})
 }
 
 func (r installedNativeJobRuntime) prepare(ctx context.Context, identity kubeobserve.ProfileIdentityQuery,
