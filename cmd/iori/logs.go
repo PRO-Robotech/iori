@@ -180,9 +180,13 @@ func runLogs(ctx context.Context, cmd command, stdout, stderr io.Writer) int {
 		cmd.logs.database = order.RequestID
 	}
 	if cmd.logs.follow {
-		return runLogFollow(ctx, cmd.logs.query, func(ctx context.Context, query ioriclient.LogQuery) (any, ioriclient.ResponseMeta, error) {
+		read := func(ctx context.Context, query ioriclient.LogQuery) (any, ioriclient.ResponseMeta, error) {
 			return cmd.logs.read(ctx, client, cmd.envID, query)
-		}, stdout, stderr)
+		}
+		if input, ok := ctx.Value(adminLogFollowKey{}).(*adminLogFollowInput); ok {
+			return input.follow(ctx, cmd.logs.query, read, stdout, stderr)
+		}
+		return runLogFollow(ctx, cmd.logs.query, read, stdout, stderr)
 	}
 	result, meta, err := cmd.logs.read(ctx, client, cmd.envID, cmd.logs.query)
 	if err != nil {

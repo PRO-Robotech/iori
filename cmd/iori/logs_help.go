@@ -51,7 +51,12 @@ func showLogsHelp(args []string, inside bool, stdout, stderr io.Writer) int {
 	fmt.Fprintln(stdout, "Use database/SOURCE_ID for describe and wait.")
 	fmt.Fprintln(stdout, "Use --since up to 15m (default 5m), or supply both Unix-second bounds. The end is exclusive.")
 	fmt.Fprintln(stdout, "Use --limit from 1 to 100 (default 100).")
-	fmt.Fprintln(stdout, "Use -f or --follow with env ID or env/ID and text output. Set the initial history with --since, then press Ctrl-C to stop.")
+	fmt.Fprintln(stdout, "Use -f or --follow with env ID or env/ID and text output. Set the initial history with --since.")
+	if inside {
+		fmt.Fprintln(stdout, "Press Enter to stop following in the attached terminal and return to the console. Ctrl-C exits the console.")
+	} else {
+		fmt.Fprintln(stdout, "Press Ctrl-C to stop following.")
+	}
 	if inside {
 		fmt.Fprintln(stdout, "The console uses its installed profile.")
 	} else {

@@ -19,10 +19,13 @@ const (
 	logFollowOverlap = 30 * time.Second
 )
 
-func runLogFollow(ctx context.Context, initial ioriclient.LogQuery,
-	read func(context.Context, ioriclient.LogQuery) (any, ioriclient.ResponseMeta, error),
-	stdout, stderr io.Writer,
-) int {
+type logPageReader func(context.Context, ioriclient.LogQuery) (any, ioriclient.ResponseMeta, error)
+
+func runLogFollow(ctx context.Context, initial ioriclient.LogQuery, read logPageReader, stdout, stderr io.Writer) int {
+	return followLogPages(ctx, initial, read, stdout, stderr, "Following Iori logs. Press Ctrl-C to stop.")
+}
+
+func followLogPages(ctx context.Context, initial ioriclient.LogQuery, read logPageReader, stdout, stderr io.Writer, startedMessage string) int {
 	ticker := time.NewTicker(logFollowPoll)
 	defer ticker.Stop()
 
@@ -44,7 +47,9 @@ func runLogFollow(ctx context.Context, initial ioriclient.LogQuery,
 			return 1
 		}
 		if !started {
-			fmt.Fprintln(stderr, "Following Iori logs. Press Ctrl-C to stop.")
+			if startedMessage != "" {
+				fmt.Fprintln(stderr, startedMessage)
+			}
 			started = true
 		}
 		full := len(lines) == limit

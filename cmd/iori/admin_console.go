@@ -299,6 +299,21 @@ func adminSession(ctx context.Context, root string, p profile, stdin io.Reader, 
 				fmt.Fprintln(stderr, "Could not create the requested private file. Closing the session.")
 				return 3
 			}
+		case "logs":
+			if !attached {
+				exit = runStandardCommand(ctx, args, mode, stdout, stderr)
+				continue
+			}
+			if requestInput == nil {
+				exit = runAttachedAdminCommand(ctx, args, stdout, stderr)
+				continue
+			}
+			logInput := &adminLogFollowInput{input: input, request: requestInput}
+			logContext := context.WithValue(ctx, adminLogFollowKey{}, logInput)
+			exit = runAttachedAdminCommand(logContext, args, stdout, stderr)
+			if logInput.invalid {
+				return 3
+			}
 		case "audit":
 			if len(args) < 2 || args[1] != "list" {
 				fmt.Fprintln(stderr, "Use audit list --env ID.")
@@ -306,7 +321,7 @@ func adminSession(ctx context.Context, root string, p profile, stdin io.Reader, 
 				continue
 			}
 			fallthrough
-		case "get", "describe", "wait", "top", "account", "member", "grant", "auth", "context", "app", "env", "copy", "delete", "spec", "operation", "status", "logs", "deploy", "apply", "rollback", "promote", "stop", "start", "resume", "secret", "config", "image":
+		case "get", "describe", "wait", "top", "account", "member", "grant", "auth", "context", "app", "env", "copy", "delete", "spec", "operation", "status", "deploy", "apply", "rollback", "promote", "stop", "start", "resume", "secret", "config", "image":
 			if attached {
 				exit = runAttachedAdminCommand(ctx, args, stdout, stderr)
 			} else {
