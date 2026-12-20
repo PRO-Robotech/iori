@@ -2257,6 +2257,64 @@ class NamespaceChartTests(unittest.TestCase):
             {"apiGroups": [""], "resources": ["configmaps"], "resourceNames": ["openbao-native-audit-client"], "verbs": ["get", "patch"]},
         ])
 
+    def test_migration_stage_uses_only_the_installed_platform_and_wal_peers(self):
+        def openbao_inputs(profile):
+            return {"ioriAdapterImage": IMAGE, "server": {"extraEnvironmentVars": {
+                "IORI_CERTIFICATE_PROFILE": profile, "IORI_NATIVE_JOBS": "true",
+            }}}
+
+        platform = "openbao-platform-controller"
+        bao = self.render_openbao("iori-database", openbao=openbao_inputs("iori-database"))
+        base = self.render_openbao(openbao=openbao_inputs("iori-base"))
+        self.assertNotIn(("Service", platform), base)
+        base_pod = base["Deployment", platform]["spec"]["template"]["spec"]
+        self.assertNotIn("migration-stage", {volume["name"] for volume in base_pod["volumes"]})
+        stage = {"name": "migration-stage", "port": 21444, "targetPort": "migration-stage", "protocol": "TCP"}
+        self.assertIn(stage, bao["Service", platform]["spec"]["ports"])
+        pod = bao["Deployment", platform]["spec"]["template"]["spec"]
+        controller, = [container for container in pod["containers"] if container["name"] == "controller"]
+        self.assertIn({"name": "IORI_NATIVE_JOBS", "value": "true"}, controller["env"])
+        self.assertIn({"name": "IORI_CNPG_MIGRATION_STAGE_PROFILE",
+                       "value": "/var/run/iori/cnpg-migration-stage/profile.json"}, controller["env"])
+        projected, = [v["projected"] for v in pod["volumes"] if v["name"] == "migration-stage"]
+        self.assertEqual({v["serviceAccountToken"]["audience"] for v in projected["sources"] if "serviceAccountToken" in v},
+                         {"iori://kind/iori-db-migration-stage-reader", "iori://kind/iori-db-migration-stage-issuer"})
+        mounted = applications.secret_sources(pod, "migration-stage")
+        self.assertEqual(set(mounted), {"tls-openbao-platform-to-iori-postgres-client"})
+        self.assertTrue(all("ca.key" != item["key"] for item in mounted["tls-openbao-platform-to-iori-postgres-client"]))
+        proxy_peer = {"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "prt-iori"}},
+                      "podSelector": {"matchLabels": {"app.kubernetes.io/name": "iori-proxy",
+                                                       "app.kubernetes.io/instance": "iori-proxy"}}}
+        policy = bao["NetworkPolicy", platform]["spec"]
+        self.assertIn({"from": [proxy_peer], "ports": [{"protocol": "TCP", "port": 21444}]}, policy["ingress"])
+        self.assertIn({"to": [proxy_peer], "ports": [{"protocol": "TCP", "port": 10443}]}, policy["egress"])
+        self.assertIn({"to": [{
+            "namespaceSelector": proxy_peer["namespaceSelector"],
+            "podSelector": {"matchLabels": {"cnpg.io/cluster": "iori-postgres", "cnpg.io/podRole": "instance",
+                                            "cnpg.io/instanceRole": "primary"}},
+        }], "ports": [{"protocol": "TCP", "port": 5432}]}, policy["egress"])
+
+        values = self.iori_inputs() | {"nativeJobs": {"enabled": True}}
+        pins = {name + ".spki.sha256": sha256(name.encode()).hexdigest() for name in (
+            "openbao-server", "openbao-platform-database-client", "openbao-platform-database-server", "openbao-native-audit-server",
+        )}
+        pins["cnpg-operator-fence.ed25519"] = base64.urlsafe_b64encode(sha256(b"operator-fence").digest()).decode().rstrip("=")
+        path = "/api/v1/namespaces/prt-openbao/configmaps/openbao-database-v2-endpoints"
+        self.server.documents[path] = publication("prt-openbao", "openbao", "openbao-database-v2-endpoints", pins)
+        iori = self.render_database_qualification(values)
+        platform_peer = {"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "prt-openbao"}},
+                         "podSelector": {"matchLabels": {"app.kubernetes.io/name": platform,
+                                                          "app.kubernetes.io/instance": platform}}}
+        policy = iori["NetworkPolicy", "iori-proxy"]["spec"]
+        self.assertIn({"to": [platform_peer], "ports": [{"protocol": "TCP", "port": 21444}]}, policy["egress"])
+        wal = next(rule for rule in policy["ingress"] if rule["ports"] == [{"protocol": "TCP", "port": "postgres-wal"}])
+        self.assertIn(platform_peer, wal["from"])
+        caller, = [row for (kind, _), doc in iori.items() if kind == "ConfigMap"
+                   for config in (json.loads(doc.get("data", {}).get("config.json", "{}")),)
+                   for row in [config.get("allowedCallers", {}).get("migrationStageIssuer")] if row]
+        self.assertEqual(caller, {"uri": "spiffe://iori-kind.local/ns/prt-openbao/sa/openbao-platform-database",
+                                  "spkiSha256": pins["openbao-platform-database-client.spki.sha256"]})
+
     def test_openbao_cnpg_writer_fence_reuses_the_platform_pod(self):
         docs = self.render_openbao("iori-database", cnpgWriterFence={
             "enabled": True, "installationId": "iori-kind", "controlPlaneNode": "iori-control-plane",

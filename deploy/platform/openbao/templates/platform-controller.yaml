@@ -68,6 +68,10 @@ template {
 {{- end -}}
 {{- $name := "openbao-platform-controller" -}}
 {{- $databaseV2 := eq (.Values.certificateProfile | default "iori-base") "iori-database" -}}
+{{- $nativeJobs := include "iori.openBaoNativeJobSigning" . -}}
+{{- $migrationStage := and $databaseV2 $nativeJobs -}}
+{{- $migrationPort := 21444 -}}
+{{- $migrationMount := "/var/run/iori/cnpg-migration-stage" -}}
 {{- $writerFence := include "iori.platform.openbao.cnpgWriterFence" . | mustFromJson -}}
 {{- $apiBackend := include "iori.platform.openbao.controlPlaneBackend" $name | mustFromJson -}}
 {{- $consumerTrust := keys (include "iori.trust.distribution" . | mustFromJson) | sortAlpha -}}
@@ -251,6 +255,9 @@ spec:
             {{- if $databaseV2 }}
             - {name: db-v2-audit, containerPort: 21443, protocol: TCP}
             {{- end }}
+            {{- if $migrationStage }}
+            - {name: migration-stage, containerPort: {{ $migrationPort }}, protocol: TCP}
+            {{- end }}
             {{- if $writerFence }}
             - {name: cnpg-fence, containerPort: 20447, protocol: TCP}
             {{- end }}
@@ -276,6 +283,12 @@ spec:
           env:
             - name: IORI_CERTIFICATE_PROFILE
               value: {{ .Values.certificateProfile | quote }}
+            {{- if $nativeJobs }}
+            - {name: IORI_NATIVE_JOBS, value: "true"}
+            {{- end }}
+            {{- if $migrationStage }}
+            - {name: IORI_CNPG_MIGRATION_STAGE_PROFILE, value: {{ printf "%s/profile.json" $migrationMount | quote }}}
+            {{- end }}
             {{- if $writerFence }}
             - {name: IORI_CNPG_WRITER_FENCE_PROFILE, value: /var/run/iori/cnpg-writer-fence/profile.json}
             {{- end }}
@@ -294,6 +307,9 @@ spec:
             - {name: consumer-ca, mountPath: /var/run/iori/consumer-ca, readOnly: true}
             - {name: database-auth, mountPath: /var/run/iori/bao-database-auth, readOnly: true}
             - {name: database-pki-auth, mountPath: /var/run/iori/bao-database-pki-auth, readOnly: true}
+            {{- if $migrationStage }}
+            - {name: migration-stage, mountPath: {{ $migrationMount | quote }}, readOnly: true}
+            {{- end }}
             {{- if $writerFence }}
             - {name: cnpg-writer-fence, mountPath: /var/run/iori/cnpg-writer-fence, readOnly: true}
             {{- end }}
@@ -307,6 +323,26 @@ spec:
               readOnly: true
             {{- end }}
       volumes:
+        {{- if $migrationStage }}
+        - name: migration-stage
+          projected:
+            defaultMode: 0440
+            sources:
+              - configMap:
+                  name: openbao-cnpg-migration-stage
+                  optional: true
+                  items: [{key: profile.json, path: profile.json}]
+              - configMap:
+                  name: trust-iori-postgres-anchor
+                  optional: true
+                  items: [{key: ca.crt, path: postgres-ca.crt}]
+              - secret:
+                  name: tls-openbao-platform-to-iori-postgres-client
+                  optional: true
+                  items: [{key: tls.crt, path: postgres-client.crt}, {key: tls.key, path: postgres-client.key}]
+              - serviceAccountToken: {audience: "iori://kind/iori-db-migration-stage-issuer", expirationSeconds: 600, path: issuer-token}
+              - serviceAccountToken: {audience: "iori://kind/iori-db-migration-stage-reader", expirationSeconds: 600, path: reader-token}
+        {{- end }}
         {{- if $writerFence }}
         - name: cnpg-writer-fence
           projected:
@@ -446,6 +482,9 @@ spec:
   selector: {{- toYaml $labels | nindent 4 }}
   ports:
     - {name: db-v2-audit, port: 21443, targetPort: db-v2-audit, protocol: TCP}
+    {{- if $migrationStage }}
+    - {name: migration-stage, port: {{ $migrationPort }}, targetPort: migration-stage, protocol: TCP}
+    {{- end }}
     {{- if $writerFence }}
     - {name: cnpg-fence, port: 20447, targetPort: cnpg-fence, protocol: TCP}
     {{- end }}
@@ -468,6 +507,14 @@ spec:
           podSelector:
             matchLabels: {app.kubernetes.io/name: iori-controller, app.kubernetes.io/instance: iori-controller}
       ports: [{protocol: TCP, port: 21443}]
+    {{- if $migrationStage }}
+    - from:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: prt-iori}
+          podSelector:
+            matchLabels: {app.kubernetes.io/name: iori-proxy, app.kubernetes.io/instance: iori-proxy}
+      ports: [{protocol: TCP, port: {{ $migrationPort }}}]
+    {{- end }}
     {{- if $writerFence }}
     - from:
         - namespaceSelector:
@@ -480,6 +527,20 @@ spec:
   ingress: []
   {{- end }}
   egress:
+    {{- if $migrationStage }}
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: prt-iori}
+          podSelector:
+            matchLabels: {app.kubernetes.io/name: iori-proxy, app.kubernetes.io/instance: iori-proxy}
+      ports: [{protocol: TCP, port: 10443}]
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: prt-iori}
+          podSelector:
+            matchLabels: {cnpg.io/cluster: iori-postgres, cnpg.io/podRole: instance, cnpg.io/instanceRole: primary}
+      ports: [{protocol: TCP, port: 5432}]
+    {{- end }}
     {{- if $databaseV2 }}
     - to:
         - namespaceSelector:

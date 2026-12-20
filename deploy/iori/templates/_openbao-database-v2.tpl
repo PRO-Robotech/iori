@@ -52,10 +52,25 @@
          "caFile" (printf "%s/backend-servers-ca.crt" .mount) | mustToJson -}}
 {{- end -}}
 
+{{- define "iori.databaseOpenBaoV2EndpointPins" -}}
+{{- $hex := "^[a-f0-9]{64}$" -}}
+{{- include "iori.databaseOpenBaoV2PublicRecord" (dict "name" "openbao-database-v2-endpoints" "fields"
+      (dict "openbao-server.spki.sha256" $hex "openbao-platform-database-server.spki.sha256" $hex
+            "openbao-platform-database-client.spki.sha256" $hex "openbao-native-audit-server.spki.sha256" $hex
+            "cnpg-operator-fence.ed25519" "^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$")) -}}
+{{- end -}}
+
+{{- define "iori.cnpgMigrationStageEnabled" -}}
+{{- if and (include "iori.nativeJobsEnabled" .) (eq .Values.certificateProfile "iori-database") -}}
+true
+{{- end -}}
+{{- end -}}
+
+{{- define "iori.cnpgMigrationStagePort" -}}21444{{- end -}}
+
 {{- define "iori.databaseOpenBaoV2Config" -}}
 {{- $mount := include "iori.databaseOpenBaoV2Mount" . -}}
 {{- $port := include "iori.databaseOpenBaoV2Port" . -}}
-{{- $hex := "^[a-f0-9]{64}$" -}}
 {{- $fields := dict "auditEpoch" "^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$"
                   "auditEpochHmac" "^hmac-sha256:[a-f0-9]{64}$" -}}
 {{- range $purpose := list "issuance" "grant" "enrollment-lease" "permit" "outcome" "resources" "publication" "admission" "approval" "close" -}}
@@ -67,10 +82,7 @@
     {{- fail "native CNPG qualification approval key differs from the installed OpenBao approval signer" -}}
   {{- end -}}
 {{- end -}}
-{{- $platformPins := include "iori.databaseOpenBaoV2PublicRecord" (dict "name" "openbao-database-v2-endpoints" "fields"
-      (dict "openbao-server.spki.sha256" $hex "openbao-platform-database-server.spki.sha256" $hex
-            "openbao-platform-database-client.spki.sha256" $hex "openbao-native-audit-server.spki.sha256" $hex
-            "cnpg-operator-fence.ed25519" "^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$")) | mustFromJson -}}
+{{- $platformPins := include "iori.databaseOpenBaoV2EndpointPins" . | mustFromJson -}}
 {{- $agentKeys := dict "database-v2/fingerprint/v1" "database-v2-fingerprint.key" -}}
 {{- range $purpose := list "issuance" "permit" "outcome" "resources" "publication" -}}
   {{- $_ := set $agentKeys (printf "database-v2/%s-seed/v1" $purpose) (printf "database-v2-%s.seed" $purpose) -}}

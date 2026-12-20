@@ -203,6 +203,20 @@
   {{- end -}}
   {{- $_ := set $additional "qualificationCapture" $capture -}}
 {{- end -}}
+{{- if include "iori.cnpgMigrationStageEnabled" . -}}
+  {{- if not $unified -}}
+    {{- fail "the CNPG migration stage requires the unified Kind WAL owner" -}}
+  {{- end -}}
+  {{- $pins := include "iori.databaseOpenBaoV2EndpointPins" . | mustFromJson -}}
+  {{- $caller := dict "uri" "spiffe://iori-kind.local/ns/prt-openbao/sa/openbao-platform-database"
+          "spkiSha256" (get $pins "openbao-platform-database-client.spki.sha256") -}}
+  {{- range $role, $identity := $additional -}}
+    {{- if or (eq $caller.uri $identity.uri) (eq $caller.spkiSha256 (get $identity "spkiSha256")) -}}
+      {{- fail (printf "migration staging requires a separate WAL identity from %s" $role) -}}
+    {{- end -}}
+  {{- end -}}
+  {{- $_ := set $additional "migrationStageIssuer" $caller -}}
+{{- end -}}
 {{- range .Values.components -}}
   {{- if and (eq .metadata.name $name) (has .kind (list "Deployment" "Service" "NetworkPolicy" "Role" "RoleBinding")) -}}
   {{- fail "native WAL owner and prepackaged WAL owner resources cannot be enabled together" -}}
@@ -390,6 +404,12 @@
 {{- end -}}
 {{- if hasKey $additional "qualificationCapture" -}}
   {{- $ingressPeers = append $ingressPeers (include "iori.cnpgQualificationCapturePeer" . | fromJson) -}}
+{{- end -}}
+{{- if hasKey $additional "migrationStageIssuer" -}}
+  {{- $stage := "openbao-platform-controller" -}}
+  {{- $ingressPeers = append $ingressPeers (dict
+    "namespaceSelector" (dict "matchLabels" (dict "kubernetes.io/metadata.name" "prt-openbao"))
+    "podSelector" (dict "matchLabels" (dict "app.kubernetes.io/name" $stage "app.kubernetes.io/instance" $stage))) -}}
 {{- end -}}
 {{- $ingressPeers = concat $ingressPeers (include "iori.vaultProjectionCallerPeers" (dict "root" . "callers" $additional) | fromJsonArray) -}}
 {{- $postgresPeer := dict "podSelector" (dict "matchLabels" (dict "cnpg.io/cluster" $clusterName)) -}}
