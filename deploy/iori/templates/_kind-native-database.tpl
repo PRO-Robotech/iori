@@ -24,6 +24,7 @@ metadata:
 immutable: true
 data:
   {{- include "iori.kindCNPGQualificationCaptureProfiles" . | mustFromJson | toYaml | nindent 2 }}
+{{ include "iori.cnpgTenantTLSGuard" . }}
 {{- end -}}
 {{- end -}}
 

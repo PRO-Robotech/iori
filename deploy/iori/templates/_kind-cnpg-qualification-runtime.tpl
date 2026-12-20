@@ -36,7 +36,7 @@
 {{- $cnpg := include "iori.kindNativeCNPGProfile" (dict "root" . "caFile" (printf "%s/qualifier/ca.crt" $mount)
                       "tokenFile" (printf "%s/qualifier/profile-reader.token" $mount)
                       "approvalFile" (printf "%s/approval.ed25519" $qualification) "approvedDirectory" $qualification) -}}
-{{- $capture := dict "cnpgFile" (printf "%s/cnpg.json" $qualification) "controllerId" $controller.iori.controllerId
+{{- $capture := dict "serverMetadata" true "cnpgFile" (printf "%s/cnpg.json" $qualification) "controllerId" $controller.iori.controllerId
       "homeAccountId" $controller.iori.accountId "vaultAudience" $vaultAudience "vaultProfileDigest" $vaultProfile
       "workload" (dict "targetId" $owner.targetId "componentId" $owner.workloadComponentId "requiredPlatforms" $databaseRegistry.requiredPlatforms)
       "target" (dict "owner" $target "peerSpkiSha256" "@iori-public:target-server.spki.sha256")

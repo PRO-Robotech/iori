@@ -134,6 +134,11 @@ rules:
   - {apiGroups: [""], resources: [configmaps], resourceNames: [{{ $q.profileConfigMap }}], verbs: [get]}
   - {apiGroups: [rbac.authorization.k8s.io], resources: [roles, rolebindings], resourceNames: [{{ $guard }}], verbs: [get]}
   - {apiGroups: [apps], resources: [deployments], resourceNames: [cnpg], verbs: [get]}
+  {{- if include "iori.kindNativeDatabaseOrders" $ }}
+  - {apiGroups: [""], resources: [secrets], resourceNames: [iori-cnpg-server-ca], verbs: [get]}
+  - {apiGroups: [cert-manager.io], resources: [issuers], resourceNames: [bao-iori-cnpg-tenant-server], verbs: [get]}
+  - {apiGroups: [cert-manager.io], resources: [certificates, certificaterequests], verbs: [get]}
+  {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

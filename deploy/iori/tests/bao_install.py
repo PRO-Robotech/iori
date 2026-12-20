@@ -173,7 +173,7 @@ class BaoInstallTests(CNPGMutualTLS):
         }
         self.server.documents["/api/v1/namespaces/prt-cert-manager/serviceaccounts/cert-manager"] = {
             "apiVersion": "v1", "kind": "ServiceAccount",
-            "metadata": {"namespace": "prt-cert-manager", "name": "cert-manager", "uid": CERT_MANAGER_UID},
+            "metadata": {"namespace": "prt-cert-manager", "name": "cert-manager", "uid": CERT_MANAGER_UID, "resourceVersion": "114"},
         }
         selection = {"module": "iori-controller-installation", "accountId": "acc1a18042d81fb438d6",
                      "serviceAccountName": "kacho-iori-controller",

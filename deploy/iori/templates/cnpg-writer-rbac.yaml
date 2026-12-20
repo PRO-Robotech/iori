@@ -6,7 +6,11 @@
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata: {name: {{ $name }}, namespace: prt-cnpg}
-rules: {{ list $rule | mustToJson }}
+rules:
+  - {{ $rule | mustToJson }}
+  {{- if eq $name "iori-cnpg-native-writer" }}
+  - {apiGroups: [cert-manager.io], resources: [certificates], verbs: [create]}
+  {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

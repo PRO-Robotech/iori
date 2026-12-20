@@ -128,6 +128,15 @@ func TestRenderedKindNativeDatabaseProfiles(t *testing.T) {
 		t.Fatalf("could not open the rendered independent capture client: %v", err)
 	}
 
+	audit := controller.DatabaseOrderAudit
+	if audit == nil || audit.KindPeerSPKISHA256 != issuer.Capture.PeerSPKISHA256 ||
+		audit.Owner.Origin != issuer.Capture.Owner.Origin || audit.Owner.PeerURI != issuer.Capture.Owner.PeerURI ||
+		audit.Owner.TLS.CertificateFile != "/var/run/iori/database-qualification/audit-reader.crt" ||
+		audit.Owner.TLS.KeyFile != "/var/run/iori/database-qualification/audit-reader.key" ||
+		audit.Owner.TLS.CAFile != "/var/run/iori/controller/backend-servers-ca.crt" || ownedCNPG.file.Kubernetes.ServerCA == nil {
+		t.Fatal("the controller and proxy require separate clients pinned to the same CNPG authority")
+	}
+	audit.Owner.TLS = effectTestCertificate(t, dir, ca, caKey, "reader", cnpgKindReaderURI, x509.ExtKeyUsageClientAuth, 103)
 	native.CNPGFile = filepath.Join(dir, "controller-cnpg.json")
 	native.CapturePublicKeyFile = filepath.Join(profiles, filepath.Base(native.CapturePublicKeyFile))
 	admission := &native.Admission
@@ -153,7 +162,7 @@ func TestRenderedKindNativeDatabaseProfiles(t *testing.T) {
 	claims := &controllerEndpointClaims{installed: true, databaseProvisioner: true, origins: map[string]bool{peer.Origin: true},
 		identities: map[string]bool{}, proxyLeaf: admissionTransport.ClientCertificate.Leaf.Raw, proxyRoots: admissionTransport.RootCAs}
 	loaded, err := controller.openDatabaseRuntime(claims)
-	if err != nil || loaded == nil || !claims.databaseAdmission {
+	if err != nil || loaded == nil || loaded.cnpg.serverCertificate == nil || !claims.databaseAdmission {
 		t.Fatalf("could not open the rendered controller runtime: %v", err)
 	}
 }

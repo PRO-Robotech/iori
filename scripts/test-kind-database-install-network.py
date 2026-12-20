@@ -112,6 +112,8 @@ class KindDatabaseInstallNetworkTests(cnpg.KindCNPGChartTests):
             reservation["metadata"].update(uid=fixture.fixture.UID, resourceVersion="901")
             documents[CNPG_MAPS + name] = reservation
 
+        native.KindNativeDatabaseRenderTests.install_server_ca(
+            self, {(kind, name): doc for (kind, ns, name), doc in cnpg_docs.items() if ns == "prt-cnpg"}, pki)
         self.pki = pki
         with patch.object(fixture.applications, "API_BACKEND", address), patch.object(fixture.applications, "API_ORIGIN", f"https://{address}:6443"):
             iori_values = self.iori_inputs()

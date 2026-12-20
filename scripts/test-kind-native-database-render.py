@@ -40,39 +40,7 @@ class KindNativeDatabaseRenderTests(audit.KindCNPGChartTests):
         cnpg = {(kind, name): doc for (kind, ns, name), doc in self.render_kind_mode().items()
                 if ns == "prt-cnpg"}
         documents = self.server.documents
-        name = "bao-iori-cnpg-tenant-server"
-        signer = deepcopy(cnpg["Issuer", name])
-        signer["metadata"].update(uid="2a83e409-b66c-4928-8e9e-eb88b2c03f16", resourceVersion="112", generation=1,
-                                  annotations={"meta.helm.sh/release-name": "cnpg", "meta.helm.sh/release-namespace": "prt-cnpg"})
-        signer["status"] = {"conditions": [{"type": "Ready", "status": "True", "observedGeneration": 1}]}
-        self.signer = signer
-        documents["/apis/cert-manager.io/v1/namespaces/prt-cnpg/issuers/" + name] = signer
-        self.assertIn(name, cnpg["Role", "bao-certificates-tokenrequest"]["rules"][0]["resourceNames"])
-        self.assertFalse(any(kind == "Certificate" and doc["spec"]["issuerRef"]["name"] == name
-                             for (kind, _), doc in cnpg.items()))
-        self.assertEqual(cnpg["Role", "openbao-consumer-cas"]["rules"], [{
-            "apiGroups": [""], "resources": ["secrets"], "resourceNames": ["iori-cnpg-server-ca"],
-            "verbs": ["get", "patch", "create"]}])
-        self.assertEqual(cnpg["RoleBinding", "openbao-consumer-cas"]["subjects"], [
-            {"kind": "ServiceAccount", "name": "openbao-platform-controller", "namespace": "prt-openbao"}])
-        root = public["data"]["root.crt"]
-        self.ca = {"apiVersion": "v1", "kind": "Secret", "type": "Opaque", "immutable": True,
-                   "metadata": {"name": "iori-cnpg-server-ca", "namespace": "prt-cnpg", "resourceVersion": "113",
-                                "labels": {"app.kubernetes.io/managed-by": "openbao-platform-controller"},
-                                "uid": "f488617a-1bdf-4d5f-abdc-c719cd650e61"},
-                   "data": {"ca.crt": base64.b64encode(root.encode()).decode()}}
-        documents["/api/v1/namespaces/prt-cnpg/secrets/iori-cnpg-server-ca"] = self.ca
-        self.server_ca = {"secretName": "iori-cnpg-server-ca", "secretUid": self.ca["metadata"]["uid"],
-                          "issuerName": name, "issuerUid": signer["metadata"]["uid"],
-                          "rootDerSha256": "sha256:" + sha256(base64.b64decode("".join(root.splitlines()[1:-1]))).hexdigest()}
-        for ns, writer, uid, field in (
-            ("prt-cert-manager", "cert-manager", "70dae226-ce53-423d-b58f-e0c84dc4b8b3", "tlsSecretWriter"),
-            ("prt-openbao", "openbao-platform-controller", "75499171-a099-4d3a-be59-62f5a8bf305f", "caSecretWriter"),
-        ):
-            documents[f"/api/v1/namespaces/{ns}/serviceaccounts/{writer}"] = {
-                "apiVersion": "v1", "kind": "ServiceAccount",
-                "metadata": {"name": writer, "namespace": ns, "uid": uid, "resourceVersion": "114"}}
-            self.server_ca[field] = {"username": f"system:serviceaccount:{ns}:{writer}", "uid": uid}
+        self.install_server_ca(cnpg, public)
         documents[fixture.CNPG_NAMESPACE_PATH]["metadata"]["labels"] = {"kubernetes.io/metadata.name": "prt-cnpg"}
         base = "/api/v1/namespaces/prt-cnpg/"
         actor = "iori-cnpg-qualification-capture"
@@ -100,6 +68,42 @@ class KindNativeDatabaseRenderTests(audit.KindCNPGChartTests):
                         "wal-client.spki.sha256": pin("capture-wal"), "target-client.spki.sha256": pin("capture-target")}
         self.publish("prt-cnpg", "cnpg", "iori-cnpg-qualification-public", verification)
         return authority, verification, actor_uid, profile_uid, cnpg["ConfigMap", "iori-cnpg-qualification-sql"]["data"]
+
+    def install_server_ca(self, cnpg, public):
+        documents = self.server.documents
+        name = "bao-iori-cnpg-tenant-server"
+        signer = deepcopy(cnpg["Issuer", name])
+        signer["metadata"].update(uid="2a83e409-b66c-4928-8e9e-eb88b2c03f16", resourceVersion="112", generation=1,
+                                  annotations={"meta.helm.sh/release-name": "cnpg", "meta.helm.sh/release-namespace": "prt-cnpg"})
+        signer["status"] = {"conditions": [{"type": "Ready", "status": "True", "observedGeneration": 1}]}
+        self.signer = signer
+        documents["/apis/cert-manager.io/v1/namespaces/prt-cnpg/issuers/" + name] = signer
+        self.assertIn(name, cnpg["Role", "bao-certificates-tokenrequest"]["rules"][0]["resourceNames"])
+        self.assertFalse(any(kind == "Certificate" and doc["spec"]["issuerRef"]["name"] == name
+                             for (kind, _), doc in cnpg.items()))
+        self.assertEqual(cnpg["Role", "openbao-consumer-cas"]["rules"], [{
+            "apiGroups": [""], "resources": ["secrets"], "resourceNames": ["iori-cnpg-server-ca"],
+            "verbs": ["get", "patch", "create"]}])
+        self.assertEqual(cnpg["RoleBinding", "openbao-consumer-cas"]["subjects"], [
+            {"kind": "ServiceAccount", "name": "openbao-platform-controller", "namespace": "prt-openbao"}])
+        root = public["data"]["root.crt"]
+        self.ca = {"apiVersion": "v1", "kind": "Secret", "type": "Opaque", "immutable": True,
+                   "metadata": {"name": "iori-cnpg-server-ca", "namespace": "prt-cnpg", "resourceVersion": "113",
+                                "labels": {"app.kubernetes.io/managed-by": "openbao-platform-controller"},
+                                "uid": "f488617a-1bdf-4d5f-abdc-c719cd650e61"},
+                   "data": {"ca.crt": base64.b64encode(root.encode()).decode()}}
+        documents["/api/v1/namespaces/prt-cnpg/secrets/iori-cnpg-server-ca"] = self.ca
+        self.server_ca = {"secretName": "iori-cnpg-server-ca", "secretUid": self.ca["metadata"]["uid"],
+                          "issuerName": name, "issuerUid": signer["metadata"]["uid"],
+                          "rootDerSha256": "sha256:" + sha256(base64.b64decode("".join(root.splitlines()[1:-1]))).hexdigest()}
+        for ns, writer, uid, field in (
+            ("prt-cert-manager", "cert-manager", fixture.applications.CERT_MANAGER_UID, "tlsSecretWriter"),
+            ("prt-openbao", "openbao-platform-controller", "75499171-a099-4d3a-be59-62f5a8bf305f", "caSecretWriter"),
+        ):
+            documents[f"/api/v1/namespaces/{ns}/serviceaccounts/{writer}"] = {
+                "apiVersion": "v1", "kind": "ServiceAccount",
+                "metadata": {"name": writer, "namespace": ns, "uid": uid, "resourceVersion": "114"}}
+            self.server_ca[field] = {"username": f"system:serviceaccount:{ns}:{writer}", "uid": uid}
 
     def install_openbao(self):
         endpoints = {f"{role}.spki.sha256": pin(role) for role in (
@@ -143,6 +147,7 @@ class KindNativeDatabaseRenderTests(audit.KindCNPGChartTests):
         controller_material = active["ConfigMap", "iori-controller-qualification-postgres"]["data"]
         capture = active[capture_key]
         self.assertTrue(capture["immutable"])
+        self.assertIs(json.loads(capture["data"]["capture.json"])["serverMetadata"], True)
         capture_profile, capture_cnpg = json.loads(capture["data"]["capture.json"]), json.loads(capture["data"]["cnpg.json"])
         controller_cnpg, proxy_cnpg = json.loads(controller_material["cnpg.json"]), json.loads(proxy["cnpg.json"])
         self.assertEqual(native["admission"]["proof"], proxy_config["orderAdmission"]["proof"])
@@ -202,7 +207,24 @@ class KindNativeDatabaseRenderTests(audit.KindCNPGChartTests):
         self.assertIn("iori_q_capture iori_database_qualification_capture /^iori_dbo_q_[0-9a-f]{48}$", postgres["pg_ident"])
         self.assertIn("iori_q_capture_directory iori_database_qualification_capture_directory iori_db_order_scope_directory", postgres["pg_ident"])
         role = active["Role", "iori-managed-cnpg-qualification-reader"]
-        self.assertTrue(all(rule.get("resourceNames") and rule["verbs"] == ["get"] for rule in role["rules"]))
+        self.assertEqual([r for r in role["rules"] if not r.get("resourceNames")], [
+            {"apiGroups": ["cert-manager.io"], "resources": ["certificates", "certificaterequests"], "verbs": ["get"]}])
+        self.assertTrue(all(rule["verbs"] == ["get"] for rule in role["rules"]))
+        self.assertEqual([r for r in role["rules"] if "secrets" in r["resources"]], [
+            {"apiGroups": [""], "resources": ["secrets"], "resourceNames": ["iori-cnpg-server-ca"], "verbs": ["get"]}])
+        self.assertIn({"apiGroups": ["cert-manager.io"], "resources": ["certificates"], "verbs": ["create"]},
+                      active["Role", "iori-cnpg-native-writer"]["rules"])
+        for kind in ("certificates", "certificaterequests", "secrets"):
+            name = "iori-cnpg-tenant-" + kind
+            policy = active["ValidatingAdmissionPolicy", name]["spec"]
+            self.assertEqual(policy["failurePolicy"], "Fail")
+            self.assertEqual(policy["matchConstraints"]["resourceRules"][0]["resources"], [kind])
+            self.assertEqual(active["ValidatingAdmissionPolicyBinding", name]["spec"],
+                             {"policyName": name, "validationActions": ["Deny"]})
+            validation = policy["validations"][1]["expression"]
+            self.assertIn("bao-iori-cnpg-tenant-server", validation)
+            self.assertIn("iori-controller" if kind == "certificates" else self.server_ca["tlsSecretWriter"]["uid"], validation)
+            self.assertIn(fixture.CNPG_NAMESPACE_UID, policy["validations"][0]["expression"])
 
         self.ca["data"]["extra"] = "Zg=="
         self.render_database_qualification(values, error="matching the trust-manager root")
@@ -222,6 +244,9 @@ class KindNativeDatabaseRenderTests(audit.KindCNPGChartTests):
         if directory := os.getenv("IORI_TEST_RENDERED_DB_CONFIG_DIR"):
             for name, data in {
                 "api.json": api, "controller.json": controller, "proxy.json": proxy["config.json"],
+                "tenant-tls-policies.json": json.dumps({
+                    resource: active["ValidatingAdmissionPolicy", "iori-cnpg-tenant-" + resource]["spec"]
+                    for resource in ("certificates", "certificaterequests", "secrets")}),
                 "controller-cnpg.json": controller_material["cnpg.json"],
                 "capture.json": capture["data"]["capture.json"], "capture-cnpg.json": capture["data"]["cnpg.json"],
                 "proxy-cnpg.json": proxy["cnpg.json"], "capture.ed25519": controller_material["capture.ed25519"], **public,

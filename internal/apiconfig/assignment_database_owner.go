@@ -267,6 +267,9 @@ func (w *loadedAssignmentInstallationWorkload) databaseOrderOwnerRuntime(ctx con
 		}
 	}
 	if w.databaseNative != nil {
+		if err := bindCNPGServerCertificate(w.databaseNative.cnpg, &owner.CNPG); err != nil {
+			return empty, err
+		}
 		// The guard is materialized by the native audit reader. Compare its
 		// independently projected lease key before the writer can run.
 		if owner.CNPG.Guard == nil {
