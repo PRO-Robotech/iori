@@ -212,9 +212,9 @@
             (and (eq $registryIP $backend) (eq $registryPort (int $api.apiEndpointPort))) -}}
     {{- fail "application-publisher registry must be separate from Kubernetes and Zot" -}}
   {{- end -}}
-  {{- if not (and (eq (get $import "carrierDigest") $carrierDigest)
-                 (hasSuffix "/iori-launch-init-publisher-tools@sha256:9175dca89d06299c41885ba7d1c20d6e7038acb91258e98ad6153a341cb38545" (get $import "toolingImage"))) -}}
-    {{- fail "application-publisher server.json does not match the installed carrier and publisher tools" -}}
+  {{- if not (and (eq (len $import) 5) (eq (get $import "installationId") "iori-mvp")
+                 (eq (get $import "carrierDigest") $carrierDigest)) -}}
+    {{- fail "application-publisher server.json does not match the native publisher profile and carrier digest" -}}
   {{- end -}}
   {{- $adapter := get $import "adapterImage" -}}
   {{- $endpoint := get $import "apiEndpoint" -}}

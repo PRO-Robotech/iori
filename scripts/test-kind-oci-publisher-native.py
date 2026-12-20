@@ -51,9 +51,23 @@ class NativePublisherChartTest(FIXTURE["NamespaceChartTests"]):
         self.assertEqual(config["adapterImage"], publisher["image"])
         self.assertNotIn("toolingImage", config)
 
+    def test_iori_consumes_the_native_publisher_profile(self):
+        values = self.iori_inputs()
+        rendered = self.render("iori", values=values)
+        self.assertIn(("StatefulSet", "iori-admin"), rendered)
+        installed = self.server.documents[FIXTURE["IMPORT_CONFIG"]]["data"]
+        config = json.loads(installed["server.json"])
+        for change in ({"installationId": "foreign"}, {"toolingImage": "fixture.test/oci-tools@sha256:" + "a" * 64}):
+            with self.subTest(change=tuple(change)):
+                installed["server.json"] = json.dumps(config | change)
+                self.render("iori", values=values, error="does not match the native publisher profile and carrier digest")
+
 
 def load_tests(_loader, _tests, _pattern):
-    return unittest.TestSuite([NativePublisherChartTest("test_native_publisher_entrypoint")])
+    return unittest.TestSuite([
+        NativePublisherChartTest("test_native_publisher_entrypoint"),
+        NativePublisherChartTest("test_iori_consumes_the_native_publisher_profile"),
+    ])
 
 
 if __name__ == "__main__":

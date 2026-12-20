@@ -24,8 +24,6 @@ REPO = Path(__file__).resolve().parents[3]
 CHECKS = acceptance.CHECKS
 VENDOR = {"openbao": {"openbao-server-test"}, "zot": {"zot-test-connection", "zot-test-connection-fails"}}
 AUDIENCE = "https://zot.prt-zot.svc.cluster.local:5000/acceptance"
-TOOLING = ("fixture.test/iori/iori-launch-init-publisher-tools"
-           "@sha256:9175dca89d06299c41885ba7d1c20d6e7038acb91258e98ad6153a341cb38545")
 
 sys.path.insert(0, str(REPO / "deploy/iori/tests"))
 sys.path.insert(0, str(REPO / "scripts"))
@@ -109,8 +107,7 @@ class ServiceHooksTest(unittest.TestCase):
         overrides = {
             "openbao": ["--set-string", f"openbao.ioriAdapterImage={fixture.IMAGE}"],
             "zot": ["--set-string", f"carrierDigest={cls.digest}"],
-            "application-publisher": ["--set-string", f"toolingImage={TOOLING}",
-                                      "--set-string", "source.registry=172.18.0.1:30555",
+            "application-publisher": ["--set-string", "source.registry=172.18.0.1:30555",
                                       "--set-string", f"source.caPEM={pki['root.crt']}"],
         }
         for item in charts.installations(REPO):
@@ -186,6 +183,8 @@ class ServiceHooksTest(unittest.TestCase):
         name = "application-publisher"
         config = json.loads(docs["ConfigMap", name + "-config"]["data"]["server.json"])
         self.assertEqual(config["carrierDigest"], self.digest)
+        self.assertEqual(config["adapterImage"], fixture.IMAGE)
+        self.assertNotIn("toolingImage", config)
         deployment = docs["Deployment", name]["spec"]
         self.assertEqual((deployment["replicas"], deployment["strategy"]), (1, {"type": "Recreate"}))
         pod = deployment["template"]["spec"]
@@ -194,12 +193,10 @@ class ServiceHooksTest(unittest.TestCase):
         self.assertIs(pod["automountServiceAccountToken"], False)
         self.assertEqual([v for v in pod["volumes"] if "hostPath" in v],
                          [{"name": "carrier", "hostPath": {"path": path, "type": "Directory"}}])
-        init, = pod["initContainers"]
+        self.assertNotIn("initContainers", pod)
         main, = pod["containers"]
-        self.assertEqual((init["image"], init["args"], init["volumeMounts"]), (
-            fixture.IMAGE, ["install-application-publisher"], [{"name": "binary", "mountPath": "/work"}]))
         self.assertEqual((main["image"], main["command"], main["args"]), (
-            TOOLING, ["/inputs/adapter/iori-adapter"], ["application-publisher"]))
+            fixture.IMAGE, ["/iori-adapter"], ["application-publisher"]))
         self.assertEqual(main["readinessProbe"]["httpGet"], {"path": "/readyz", "port": "readiness"})
         self.assertNotIn(("Service", name), docs)
         self.assertEqual(main["ports"], [{"name": "readiness", "containerPort": 8080, "protocol": "TCP"}])
@@ -219,14 +216,15 @@ class ServiceHooksTest(unittest.TestCase):
                 "policyName": guard, "validationActions": ["Deny"],
                 "matchResources": {"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "prt-oci-publish"}}},
             })
-        self.assertTrue(all(c["securityContext"] == {
+        self.assertEqual(main["securityContext"], {
             "allowPrivilegeEscalation": False, "readOnlyRootFilesystem": True, "capabilities": {"drop": ["ALL"]},
-        } for c in (init, main)))
+        })
         mounts = {m["name"]: m for m in main["volumeMounts"]}
         self.assertEqual(mounts["carrier"], {"name": "carrier", "mountPath": "/inputs/carrier",
                                             "readOnly": True, "recursiveReadOnly": "Enabled"})
-        self.assertEqual(mounts["binary"], {"name": "binary", "mountPath": "/inputs/adapter", "readOnly": True})
+        self.assertTrue(all(mount["readOnly"] for mount in mounts.values()))
         volumes = {v["name"]: v for v in pod["volumes"]}
+        self.assertFalse(any("emptyDir" in volume for volume in volumes.values()))
         self.assertEqual(mounts["import"], {"name": "import", "mountPath": "/inputs/import", "readOnly": True})
         self.assertEqual(volumes["import"]["projected"]["sources"], [
             {"secret": {"name": "tls-application-publisher-client",
