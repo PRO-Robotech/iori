@@ -3869,6 +3869,100 @@ class AssignmentTest(unittest.TestCase):
                 self.assertEqual(console.command.call_count, calls)
 
 
+class WorkerLifecycleTest(unittest.TestCase):
+    def setUp(self):
+        self.runner = acceptance.Acceptance()
+        self.runner.ensure_sign_in = Mock()
+        self.console = Mock()
+        self.address = {"accountId": "account", "applicationId": "application", "environmentId": "env"}
+        self.worker = acceptance.ScaledWorker(self.address, "image", "1", "3", "original", ())
+        self.runner.service_account_uid = Mock(return_value="original")
+        self.original = acceptance.worker_spec("image", replicas=2, bindings=[
+            {"kind": "secret", "ref": {"id": "s", "version": "1"}},
+            {"kind": "config", "ref": {"id": "c", "version": "1"}},
+        ])
+        stopped = deepcopy(self.original)
+        stopped["components"][0]["suspended"] = True
+        self.snapshots = [{"revision": revision, "specDigest": "sha256:" + digest * 64, "spec": spec}
+                          for revision, digest, spec in (("3", "a", self.original), ("4", "b", stopped),
+                                                         ("5", "a", deepcopy(self.original)))]
+        self.replies = [{"revision": revision, "operation": {"done": True, "id": "ior" + revision * 17,
+                         "principalType": "user", "principalId": "owner", "createdBy": "owner",
+                         "response": {"@type": acceptance.REPLACE_RECEIPT, "address": self.address,
+                                      "revision": revision, "result": "saved", "committedAt": "at"}}}
+                        for revision in ("4", "5")]
+        self.runner.command = Mock(side_effect=[self.snapshots[0], deepcopy(self.replies[0]), self.snapshots[1],
+                                                deepcopy(self.replies[1]), self.snapshots[2]])
+        self.runner.write_revision = Mock(side_effect=self.replies)
+        self.runner.observe = Mock(return_value={"address": self.address})
+        self.runner.verify_delivery = Mock(side_effect=[{"pod1", "pod2"}, {"pod3", "pod4"}])
+        self.console.reply_body.return_value = b"Iori workload revision changed (current revision is 4, expected 3)\n"
+        self.objects = [self.deployment("3", 2), self.deployment("4", 0), {"items": []},
+                        self.deployment("4", 0), {"items": []}, self.deployment("5", 2)]
+        self.runner.read_kube = Mock(side_effect=self.objects)
+
+    @staticmethod
+    def deployment(revision, replicas):
+        labels = {"iori.pro-robotech.io/environment-id": "env"}
+        return {"metadata": {"name": "env", "uid": "same", "namespace": "account",
+                             "generation": 3, "labels": labels},
+                "spec": {"replicas": replicas, "template": {
+                    "metadata": {"labels": labels, "annotations": {"iori.pro-robotech.io/spec-revision": revision,
+                                                                   "iori.pro-robotech.io/assignment-generation": "1"}},
+                    "spec": {"serviceAccountName": "application"}}},
+                "status": {"observedGeneration": 3, "readyReplicas": replicas}}
+
+    def cycle(self):
+        with redirect_stdout(io.StringIO()):
+            return self.runner.cycle_worker(self.console, self.worker)
+
+    def test_stop_replay_stale_start_and_restore_two_fresh_pods(self):
+        self.assertEqual(self.cycle(), acceptance.replace(self.worker, scaled="5"))
+        self.assertEqual(self.runner.observe.call_args_list, [
+            call(self.console, "env", "4", target="suspended"), call(self.console, "env", "5", target="ready")])
+        self.assertEqual(self.runner.write_revision.call_args_list, [
+            call(self.console, ANY, action, "env/env", "--revision", base, "--wait=false",
+                 intent=action + ".intent.json", timeout=110) for action, base in (("stop", "3"), ("start", "4"))])
+        self.assertEqual(self.runner.read_kube.call_args_list.count(
+            call("-n", "account", "get", "pods", "-l", "iori.pro-robotech.io/environment-id=env")), 2)
+
+    def test_reject_terminating_pod_even_when_status_says_zero(self):
+        self.objects[2]["items"].append({"metadata": {"deletionTimestamp": "now"}})
+        with self.assertRaisesRegex(acceptance.AcceptanceFailure, "Pod remains"):
+            self.cycle()
+
+    def test_stale_start_must_be_refused_before_the_next_write(self):
+        self.console.reply_body.return_value = b"unexpected success\n"
+        with self.assertRaisesRegex(acceptance.AcceptanceFailure, "stale restart"):
+            self.cycle()
+        self.assertEqual(self.runner.write_revision.call_count, 1)
+
+    def test_restart_must_preserve_bindings(self):
+        self.snapshots[2]["spec"]["components"][0]["bindings"][0]["ref"]["version"] = "2"
+        with self.assertRaisesRegex(acceptance.AcceptanceFailure, "original declaration"):
+            self.cycle()
+
+    def test_reject_replaced_deployment(self):
+        self.objects[-1]["metadata"]["uid"] = "new"
+        with self.assertRaisesRegex(acceptance.AcceptanceFailure, "Deployment"):
+            self.cycle()
+
+    def test_reject_new_operation_on_replay(self):
+        self.replies[0]["operation"]["id"] = "ior" + "6" * 17
+        with self.assertRaisesRegex(acceptance.AcceptanceFailure, "replaying"):
+            self.cycle()
+
+    def test_reject_stale_generation(self):
+        self.objects[1]["status"]["observedGeneration"] = 2
+        with self.assertRaisesRegex(acceptance.AcceptanceFailure, "Deployment"):
+            self.cycle()
+
+    def test_reject_reused_pod(self):
+        self.runner.verify_delivery.side_effect = [{"pod1", "pod2"}, {"pod1", "pod3"}]
+        with self.assertRaisesRegex(acceptance.AcceptanceFailure, "replace both"):
+            self.cycle()
+
+
 class WorkerBindingTrialTest(unittest.TestCase):
     def test_both_exact_grant_reads_refuse_confirmation_before_unbound_rollback(self):
         runner = acceptance.Acceptance()
@@ -4526,11 +4620,14 @@ class WorkerExperienceTest(unittest.TestCase):
         self.runner.verify_audit = Mock()
         scaled = acceptance.ScaledWorker({"applicationId": self.app}, "image", "1", "3", "uid", ())
         self.runner.deploy.return_value = scaled
+        restarted = acceptance.replace(scaled, scaled="5")
+        self.runner.cycle_worker = Mock(return_value=restarted)
         with redirect_stdout(io.StringIO()) as log:
             self.runner.deploy_as_fresh_user("attach", "browser")
         self.runner.register_user.assert_called_once_with("attach", "browser")
         self.assertEqual(self.runner.open_console.call_args_list, [call("attach", "browser")] * 2)
-        self.runner.recover_worker.assert_called_once_with(resumed, scaled)
+        self.runner.cycle_worker.assert_called_once_with(resumed, scaled)
+        self.runner.recover_worker.assert_called_once_with(resumed, restarted)
         self.runner.verify_audit.assert_called_once_with(resumed, scaled.address, scaled.first)
         self.runner.deploy.assert_called_once_with(self.console, self.project)
         list_projects = call("get", "projects", "--account", self.account, "-o", "json")

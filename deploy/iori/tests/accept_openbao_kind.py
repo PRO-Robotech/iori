@@ -11,7 +11,7 @@ The browser simulation uses verified HTTPS over local port-forwards.
 import argparse
 import base64
 from contextlib import ExitStack, contextmanager, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import hashlib
 import hmac
@@ -2909,6 +2909,7 @@ class Acceptance:
         require(isinstance(result, ScaledWorker), "missing scaled worker receipt")
         self.phase("reconnect as the original user without any files from the first admin session")
         with self.open_console(attach, browser) as console:
+            result = self.cycle_worker(console, result)
             self.recover_worker(console, result)
             self.verify_audit(console, result.address, result.first)
 
@@ -4227,11 +4228,12 @@ class Acceptance:
                     and any(c["image"] == image for c in spec["containers"]), "promoted workload is unavailable")
         self.phase("verified two ready deployments with matching content and unchanged source")
 
-    def observe(self, console, env, revision):
+    def observe(self, console, env, revision, *, target="ready"):
+        require(target in ("ready", "suspended"), "invalid worker status target")
         self.phase("observe the desired worker revision")
         started = time.monotonic()
         deadline = started + 8 * 60
-        message = "worker revision did not become ready within eight minutes"
+        message = f"worker revision did not become {target} within eight minutes"
 
         def record(state):
             # Only validated states and local elapsed time. Never log response bodies or identities.
@@ -4263,12 +4265,12 @@ class Acceptance:
                 if result == "superseded" and state == "superseded":
                     raise AcceptanceFailure("worker revision was superseded")
                 require(status.get("desiredRevision") == revision, "worker status refers to a different desired revision")
-                if (result, state) == ("ready", "ready"):
+                if (result, state) == (target, target):
                     require(status.get("currentAssignmentGeneration") == "1",
-                            "ready status refers to a different revision or assignment")
+                            "confirmed status refers to a different revision or assignment")
                     seconds_left(deadline, message)
-                    record("ready")
-                    return
+                    record(target)
+                    return status
                 require(result == "wait" and state in WAITING_STATES, "unexpected worker revision status")
                 if state != previous_state:
                     print("CHECK worker revision state", state, flush=True)
@@ -4725,6 +4727,91 @@ class Acceptance:
         # Only public identifiers and grant receipts cross the session boundary.
         return ScaledWorker(address, image, first, scaled, account_uid,
                             (("secret", secret["ref"]["id"], secret_grant), ("config", config["ref"]["id"], config_grant)))
+
+    def worker_scale(self, worker, revision, replicas, expected_uid=None):
+        """Read the actual Deployment and, on stop, include even terminating Pods."""
+        address = worker.address
+        account, app, env = (address[key] for key in ("accountId", "applicationId", "environmentId"))
+        label = "iori.pro-robotech.io/environment-id"
+        deployment = self.read_kube("-n", account, "get", "deployment", env)
+        meta, spec = deployment["metadata"], deployment["spec"]
+        status = deployment.get("status", {})
+        template = spec["template"]
+        annotations = template["metadata"]["annotations"]
+        require(meta.get("namespace") == account and meta.get("name") == env and meta.get("uid")
+                and (expected_uid is None or meta["uid"] == expected_uid) and not meta.get("deletionTimestamp")
+                and meta.get("labels", {}).get(label) == template["metadata"].get("labels", {}).get(label) == env
+                and annotations.get("iori.pro-robotech.io/spec-revision") == revision
+                and annotations.get("iori.pro-robotech.io/assignment-generation") == "1"
+                and template["spec"].get("serviceAccountName") == app
+                and meta.get("generation") and status.get("observedGeneration") == meta["generation"]
+                and spec.get("replicas") == replicas and status.get("readyReplicas", 0) == replicas,
+                "the Deployment did not converge on the original workload and revision")
+        if replicas == 0:
+            require(all(status.get(field, 0) == 0 for field in (
+                "replicas", "updatedReplicas", "availableReplicas", "terminatingReplicas", "unavailableReplicas")),
+                "suspension still has active or terminating replicas")
+            pods = self.read_kube("-n", account, "get", "pods", "-l", label + "=" + env)
+            require(pods.get("items") == [], "a Pod remains after confirmed suspension")
+        require(self.service_account_uid(account, app) == worker.service_account_uid,
+                "the stop or start changed the enrolled ServiceAccount")
+        return meta["uid"]
+
+    def cycle_worker(self, console, worker):
+        address = worker.address
+        account, app, env = (address[key] for key in ("accountId", "applicationId", "environmentId"))
+        base = worker.scaled
+        uid = self.worker_scale(worker, base, 2)
+        before = self.verify_delivery(account, app, env, base, worker.image, replicas=2)
+
+        def snapshot(revision):
+            result = self.command(console, "read the exact worker declaration for the stop and start checks",
+                                  "spec", "show", "--env", env, "--revision", revision)
+            require(result.get("revision") == revision and isinstance(result.get("spec"), dict)
+                    and re.fullmatch(r"sha256:[0-9a-f]{64}", result.get("specDigest", "")),
+                    "invalid worker snapshot")
+            return result["spec"], result["specDigest"]
+
+        original, digest = snapshot(base)
+        component, = original["components"]
+        require(component.get("kind") == "worker" and component.get("image") == worker.image
+                and component.get("replicas") == 2 and not component.get("suspended")
+                and len(component.get("bindings", [])) == 2,
+                "expected the running two-replica worker with both bindings")
+        stopped = {**original, "components": [{**component, "suspended": True}]}
+        previous = base
+        for action, target in (("stop", "suspended"), ("start", "ready")):
+            intent = action + ".intent.json"
+            receipt = self.write_revision(console, action + " the worker at its exact base revision", action,
+                                          "env/" + env, "--revision", previous, "--wait=false",
+                                          intent=intent, timeout=110)
+            revision = str(int(previous) + 1)
+            self.verify_replace_receipt(receipt, address, revision, "saved")
+            replay = self.command(console, "resume the same " + action + " journal without a duplicate", "resume",
+                                  "--intent-file", intent, notices=None)
+            require(replay == receipt, "replaying the workload operation changed its receipt")
+            state = self.observe(console, env, revision, target=target)
+            require(state.get("address") == address, "workload lifecycle status changed address")
+            spec, actual = snapshot(revision)
+            if action == "stop":
+                require(spec == stopped and actual != digest, "stopping changed more than the suspension flag")
+                self.worker_scale(worker, revision, 0, uid)
+                self.phase("refuse a restart based on the obsolete revision")
+                self.ensure_sign_in(console, self.session_portals)
+                console.command("start", "env/" + env, "--revision", base, "--wait=false",
+                                "--intent-file", "stale-start.intent.json")
+                expected = f"Iori workload revision changed (current revision is {revision}, expected {base})\n"
+                require(console.reply_body(timeout=75) == expected.encode(),
+                        "stale restart did not refuse the exact obsolete revision")
+                self.worker_scale(worker, revision, 0, uid)
+            else:
+                require(spec == original and actual == digest, "starting did not restore the original declaration")
+                self.worker_scale(worker, revision, 2, uid)
+                after = self.verify_delivery(account, app, env, revision, worker.image, replicas=2)
+                require(before.isdisjoint(after), "starting did not replace both stopped Pods")
+            previous = revision
+        self.phase("verified stop and restart of two replicas on the same Deployment and ServiceAccount")
+        return replace(worker, scaled=previous)
 
     def recover_worker(self, console, worker):
         address = worker.address
