@@ -35,7 +35,12 @@ UID = "12345678-abcd-4234-abcd-123456789abc"
 OTHER = "12345678-abcd-4234-abcd-123456789abd"
 CGROUP = ("/kubelet.slice/kubelet-kubepods.slice/kubelet-kubepods-burstable.slice/"
           f"kubelet-kubepods-burstable-pod{UID.replace('-', '_')}.slice")
-NAMES = ("cpu_usage_seconds_total", "memory_working_set_bytes", "start_time_seconds")
+SANDBOX = f"{CGROUP}/cri-containerd-{'a' * 64}.scope"
+CORE_METRICS = ("cpu_usage_seconds_total", "memory_working_set_bytes", "start_time_seconds")
+DISK_METRICS = ("fs_reads_bytes_total", "fs_writes_bytes_total")
+NETWORK_COUNTERS = ("network_receive_bytes_total", "network_transmit_bytes_total")
+NETWORK_START = "network_sandbox_start_time_seconds"
+NAMES = (*CORE_METRICS, *DISK_METRICS, *NETWORK_COUNTERS, NETWORK_START)
 
 
 class QuietHandler(BaseHTTPRequestHandler):
@@ -114,6 +119,12 @@ def stop(process):
             process.wait(5)
 
 
+def common_sample_times(rows):
+    if not rows:
+        return []
+    return sorted(set.intersection(*(set(row["timestamps"]) for row in rows)))
+
+
 class KubeletWorkloadUsageTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -146,6 +157,8 @@ class KubeletWorkloadUsageTests(unittest.TestCase):
         self.assertEqual(config["podScrapeSelector"], default["VMAgent", "iori-observability"]["spec"]["podScrapeSelector"])
         self.assertEqual(node_scrape["spec"]["tlsConfig"], {"caFile": "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"})
         self.assertEqual(node_scrape["spec"]["bearerTokenFile"], "/var/run/secrets/kubernetes.io/serviceaccount/token")
+        self.assertEqual(node_scrape["spec"]["sampleLimit"], 4000)
+        self.assertEqual(node_scrape["spec"]["max_scrape_size"], "16MiB")
 
     def test_helm_selects_the_cadvisor_reader_without_replacing_api_trust(self):
         values = self.charts.iori_inputs()
@@ -204,16 +217,29 @@ class KubeletWorkloadUsageTests(unittest.TestCase):
                     return
                 count = len(hits)
                 a = f'id="{CGROUP}",container="",pod_uid="{OTHER}",pod="fake-selector",namespace="spoof",image=""'
-                b = f'id="{CGROUP}/cri-containerd-deadbeef.scope",container="app"'
+                b = f'id="{SANDBOX}",container="app"'
+                infra = f'id="{SANDBOX}",container="POD"'
                 foreign = CGROUP.replace("/kubelet.slice/", "/another.slice/", 1)
                 data = (
-                    f'container_cpu_usage_seconds_total{{cpu="total",{a}}} {count / 8}\n'
+                    f'container_cpu_usage_seconds_total{{cpu="total",{a},device="/dev/spoof",interface="eth0"}} {count / 8}\n'
                     f'container_memory_working_set_bytes{{{a}}} 8192\n'
                     f'container_start_time_seconds{{{a}}} 1797700000\n'
+                    f'container_fs_reads_bytes_total{{{a},device="/dev/vda"}} {count * 16}\n'
+                    f'container_fs_writes_bytes_total{{{a},device="/dev/vda"}} {count * 32}\n'
+                    f'container_network_receive_bytes_total{{{infra},interface="eth0"}} {count * 64}\n'
+                    f'container_network_transmit_bytes_total{{{infra},interface="eth0"}} {count * 128}\n'
+                    f'container_start_time_seconds{{{infra}}} 1797700001\n'
                     f'container_cpu_usage_seconds_total{{cpu="cpu00",{a}}} 999\n'
                     f'container_memory_working_set_bytes{{{b}}} 999\n'
                     f'container_memory_working_set_bytes{{id="{foreign}",container=""}} 999\n'
                     'container_memory_working_set_bytes{id="/",container=""} 999\n'
+                    f'container_fs_reads_bytes_total{{{b},device="/dev/vda"}} 999\n'
+                    f'container_fs_writes_bytes_total{{{a},device=""}} 999\n'
+                    f'container_fs_usage_bytes{{{a},device="/dev/vda"}} 999\n'
+                    f'container_network_receive_bytes_total{{{b},interface="eth0"}} 999\n'
+                    f'container_network_receive_bytes_total{{{a},interface="eth0"}} 999\n'
+                    f'container_network_transmit_bytes_total{{{infra},interface="net1"}} 999\n'
+                    'container_network_receive_bytes_total{id="/cri-containerd-deadbeef.scope",container="POD",interface="eth0"} 999\n'
                 )
                 self.send_payload(data.encode(), "text/plain; version=0.0.4")
 
@@ -264,7 +290,7 @@ class KubeletWorkloadUsageTests(unittest.TestCase):
                     status, data = get(storage, "/api/v1/query", {"query": "up", "nocache": "1", "latency_offset": "1ms"})
                     if status == 200:
                         up = {entry["metric"]["node_name"]: int(entry["value"][1]) for entry in json.loads(data)["data"]["result"]}
-                    if len(rows) == 3 and all(len(row["values"]) >= 2 for row in rows) and len(up) == 3:
+                    if len(rows) == len(NAMES) and len(common_sample_times(rows)) >= 2 and len(up) == 3:
                         break
                 except OSError:
                     pass
@@ -272,14 +298,35 @@ class KubeletWorkloadUsageTests(unittest.TestCase):
             self.assertEqual(up, {"verified": 1, "foreign-ca": 0, "dns-only": 0}, agent_log.read_text()[-4000:])
             self.assertEqual({row["metric"]["__name__"] for row in rows}, {"iori_cadvisor_pod_" + name for name in NAMES},
                              vm_log.read_text()[-2000:])
+            self.assertEqual(len(rows), len(NAMES))
+            self.assertGreaterEqual(len(common_sample_times(rows)), 2)
+            first, last = common_sample_times(rows)[-2:]
+            fixed = {"memory_working_set_bytes": 8192, "start_time_seconds": 1797700000, NETWORK_START: 1797700001}
+            scales = {"cpu_usage_seconds_total": 0.125, DISK_METRICS[0]: 16, DISK_METRICS[1]: 32,
+                      NETWORK_COUNTERS[0]: 64, NETWORK_COUNTERS[1]: 128}
+            steps = set()
             for row in rows:
                 metric = dict(row["metric"])
-                name = metric.pop("__name__")
-                self.assertEqual(metric, {"cluster_id": "iori-kind", "node_name": "verified", "kubelet_endpoint": "127.0.0.2:10250",
-                                          "pod_uid": UID, "id": CGROUP})
-                self.assertGreaterEqual(len(row["values"]), 2)
-                if name.endswith("memory_working_set_bytes"):
-                    self.assertEqual(set(row["values"]), {8192})
+                name = metric.pop("__name__").removeprefix("iori_cadvisor_pod_")
+                expected = {"cluster_id": "iori-kind", "node_name": "verified", "kubelet_endpoint": "127.0.0.2:10250",
+                            "pod_uid": UID, "id": CGROUP}
+                if name in DISK_METRICS:
+                    expected["device"] = "/dev/vda"
+                if name in NETWORK_COUNTERS or name == NETWORK_START:
+                    expected["id"] = SANDBOX
+                if name in NETWORK_COUNTERS:
+                    expected["interface"] = "eth0"
+                self.assertEqual(metric, expected)
+                if name in fixed:
+                    self.assertEqual(set(row["values"]), {fixed[name]})
+                else:
+                    scale = scales[name]
+                    self.assertEqual(row["values"], sorted(set(row["values"])))
+                    self.assertTrue(all(value % scale == 0 for value in row["values"]))
+                    samples = dict(zip(row["timestamps"], row["values"], strict=True))
+                    steps.add((samples[last] - samples[first]) / scale)
+            self.assertEqual(len(steps), 1)
+            self.assertGreater(steps.pop(), 0)
             self.assertTrue(hits and set(hits) == {("127.0.0.2", "/metrics/cadvisor", True)})
 
 
