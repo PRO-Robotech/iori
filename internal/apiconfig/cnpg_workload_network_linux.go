@@ -10,7 +10,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"net/url"
 	"strings"
 	"sync"
@@ -23,6 +22,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
 	"github.com/PRO-Robotech/iori/internal/referencemeta"
+	"github.com/PRO-Robotech/iori/internal/store"
 	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
 	"github.com/PRO-Robotech/iori/internal/workloadgrant"
 )
@@ -45,8 +45,8 @@ type cnpgNetworkBinding struct {
 	Digest   string
 }
 
-// The persisted intent contains only authorization metadata. It permits
-// rechecking a live replica group after the proxy or one Pod restarts.
+// The annotation carries public binding coordinates for exact readback and
+// revocation. It never authorizes recreating a policy or opening ingress.
 type cnpgNetworkIntent struct {
 	Scope                      workloaddelivery.Scope
 	ServiceAccountID, ClientID string
@@ -98,18 +98,24 @@ type cnpgWorkloadNetwork struct {
 	directory databaseMetadataDirectory
 	observe   func(context.Context, referencemeta.DatabaseWorkloadQuery) ([]referencemeta.DatabaseWorkloadBinding, time.Time, error)
 	kube      *cnpgNetworkKubernetes
+	page      func(context.Context, store.Address) ([]store.Address, error)
+	desired   func(context.Context, store.Address) ([]cnpgNetworkIntent, error)
+	verify    func(context.Context, cnpgNetworkIntent) (time.Time, error)
 	mu        sync.Mutex
-	closed    bool
+	observed  map[string]cnpgIngressObservation
+	changed   chan struct{}
+	wake      chan store.Address
+	done      chan struct{}
 	stop      func()
 }
 
 func openCNPGWorkloadNetwork(ctx context.Context, runtime DatabaseWorkloadRuntime, directory databaseMetadataDirectory,
-	metadata *referencemeta.DatabaseWorkloadClient,
+	metadata *referencemeta.DatabaseWorkloadClient, observation *nativeWorkloadObservation,
 ) (*cnpgWorkloadNetwork, error) {
 	if !runtime.networkAccess {
 		return nil, nil
 	}
-	if runtime.qualificationIssuer == nil || runtime.orderAdmission == nil {
+	if runtime.qualificationIssuer == nil || runtime.orderAdmission == nil || observation == nil || observation.plans == nil || metadata == nil {
 		return nil, dborderowner.ErrInvalid
 	}
 	cnpg, err := LoadAssignmentDatabaseCNPG(runtime.qualificationIssuer.CNPGFile)
@@ -120,32 +126,17 @@ func openCNPGWorkloadNetwork(ctx context.Context, runtime DatabaseWorkloadRuntim
 	if err != nil {
 		return nil, err
 	}
-	manager := &cnpgWorkloadNetwork{directory: directory, observe: metadata.ReadWorkloadBindingsWithExpiry, kube: kube}
+	manager := &cnpgWorkloadNetwork{directory: directory, observe: metadata.ReadWorkloadBindingsWithExpiry, kube: kube,
+		wake: make(chan store.Address, 64), done: make(chan struct{}),
+		changed: make(chan struct{}), observed: make(map[string]cnpgIngressObservation)}
+	source := cnpgNetworkSource{observation: observation, network: manager}
+	manager.page, manager.desired, manager.verify = source.page, source.desired, manager.check
 	live, cancel := context.WithCancel(ctx)
-	done := make(chan struct{})
 	manager.stop = sync.OnceFunc(func() {
-		manager.mu.Lock()
-		manager.closed = true
-		manager.mu.Unlock()
 		cancel()
-		<-done
-		cleanup, stop := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		defer stop()
-		_ = manager.sweep(cleanup, true)
+		<-manager.done
 	})
-	go func() {
-		defer close(done)
-		ticker := time.NewTicker(cnpgNetworkRecheckInterval)
-		defer ticker.Stop()
-		for {
-			_ = manager.sweep(live, false)
-			select {
-			case <-live.Done():
-				return
-			case <-ticker.C:
-			}
-		}
-	}()
+	go manager.run(live)
 	return manager, nil
 }
 
@@ -167,26 +158,21 @@ func (m *cnpgWorkloadNetwork) prepare(ctx context.Context, approval workloadgran
 		endpoint.Fragment != "" || endpoint.RawQuery != "connect_timeout=5&sslmode=verify-full" {
 		return none, dborderowner.ErrDenied
 	}
-	intent := cnpgNetworkIntent{Scope: approval.Scope, ServiceAccountID: approval.ServiceAccountID, ClientID: approval.ClientID,
-		DSNSlot: dsn.Selector.Slot, ClusterName: target.clusterName, ClusterUID: target.clusterUID, NamespaceUID: target.namespaceUID}
+	return cnpgIntentForTarget(approval.Scope, approval.ServiceAccountID, approval.ClientID, slots, dsn.Selector.Slot, target)
+}
+
+func cnpgIntentForTarget(scope workloaddelivery.Scope, account, client string, slots []databaseGuardSlot, dsnSlot string,
+	target cnpgWorkloadNetworkTarget,
+) (cnpgNetworkIntent, error) {
+	intent := cnpgNetworkIntent{Scope: scope, ServiceAccountID: account, ClientID: client,
+		DSNSlot: dsnSlot, ClusterName: target.clusterName, ClusterUID: target.clusterUID, NamespaceUID: target.namespaceUID}
 	for _, slot := range slots {
 		intent.Bindings = append(intent.Bindings, cnpgNetworkBinding{Selector: slot.selector, Digest: slot.digest})
 	}
 	if !intent.valid() {
-		return none, dborderowner.ErrDenied
+		return cnpgNetworkIntent{}, dborderowner.ErrDenied
 	}
 	return intent, nil
-}
-
-func (m *cnpgWorkloadNetwork) enable(ctx context.Context, intent cnpgNetworkIntent, validUntil time.Time) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.closed {
-		return dborderowner.ErrUnavailable
-	}
-	bounded, cancel := context.WithDeadline(ctx, validUntil)
-	defer cancel()
-	return m.kube.apply(bounded, intent, true, false)
 }
 
 func (m *cnpgWorkloadNetwork) target(ctx context.Context, scope workloaddelivery.Scope,
@@ -271,48 +257,6 @@ func (m *cnpgWorkloadNetwork) check(ctx context.Context, intent cnpgNetworkInten
 		return time.Time{}, dborderowner.ErrUnavailable
 	}
 	return until, nil
-}
-
-func (m *cnpgWorkloadNetwork) reconcile(ctx context.Context, intent cnpgNetworkIntent) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.closed {
-		return dborderowner.ErrUnavailable
-	}
-	until, err := m.check(ctx, intent)
-	if err != nil {
-		closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), m.kube.timeout)
-		defer cancel()
-		revoked := errors.Is(err, dborderowner.ErrDenied) || errors.Is(err, dborderowner.ErrNotFound)
-		return errors.Join(err, m.kube.apply(closeCtx, intent, false, revoked))
-	}
-	ctx, cancel := context.WithDeadline(ctx, until)
-	defer cancel()
-	return m.kube.apply(ctx, intent, true, false)
-}
-
-func (m *cnpgWorkloadNetwork) sweep(ctx context.Context, closing bool) error {
-	listCtx, cancel := context.WithTimeout(ctx, m.kube.timeout)
-	grants, err := m.kube.list(listCtx)
-	cancel()
-	if err != nil {
-		return err
-	}
-	var failures error
-	for _, intent := range grants {
-		if ctx.Err() != nil {
-			return errors.Join(failures, ctx.Err())
-		}
-		bounded, cancel := context.WithTimeout(ctx, m.kube.timeout)
-		if closing {
-			err = m.kube.apply(bounded, intent, false, false)
-		} else {
-			err = m.reconcile(bounded, intent)
-		}
-		cancel()
-		failures = errors.Join(failures, err)
-	}
-	return failures
 }
 
 func validateCNPGProxyToken(token string) error {

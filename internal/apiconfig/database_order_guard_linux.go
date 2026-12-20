@@ -92,7 +92,11 @@ func databaseGuardSlots(plan *effectreadback.WorkloadPlan, mount string) ([]data
 // Request the complete declaration. A revoked member of the same plan,
 // including an unrelated KV document, invalidates the entire batch.
 func (g databaseGuard) validate(ctx context.Context, approval workloadgrant.Approval, slots []databaseGuardSlot) ([]referencemeta.DatabaseWorkloadBinding, time.Time, error) {
-	q := referencemeta.DatabaseWorkloadQuery{Scope: approval.Scope, ServiceAccountID: approval.ServiceAccountID, ClientID: approval.ClientID}
+	return g.bindings(ctx, approval.Scope, approval.ServiceAccountID, approval.ClientID, slots)
+}
+
+func (g databaseGuard) bindings(ctx context.Context, scope workloaddelivery.Scope, account, client string, slots []databaseGuardSlot) ([]referencemeta.DatabaseWorkloadBinding, time.Time, error) {
+	q := referencemeta.DatabaseWorkloadQuery{Scope: scope, ServiceAccountID: account, ClientID: client}
 	for _, slot := range slots {
 		q.Selectors = append(q.Selectors, slot.selector)
 	}
@@ -102,7 +106,7 @@ func (g databaseGuard) validate(ctx context.Context, approval workloadgrant.Appr
 	}
 	for i, fact := range facts {
 		slot := slots[i]
-		if fact.Selector != slot.selector || fact.Reference != slot.ref || !fact.ValidForScope(g.primary, []string{g.mount}, approval.Scope) {
+		if fact.Selector != slot.selector || fact.Reference != slot.ref || !fact.ValidForScope(g.primary, []string{g.mount}, scope) {
 			return nil, time.Time{}, vaultkv.ErrUnavailable
 		}
 		actual, err := fact.BindingDigest()
@@ -191,7 +195,7 @@ func (g databaseGuard) authorize(ctx context.Context, approval workloadgrant.App
 			return nil, vaultkv.ErrUnavailable
 		}
 		if ingress.ClusterUID != "" {
-			if err := g.network.enable(ctx, ingress, latestUntil); err != nil {
+			if err := g.network.awaitIngress(ctx, ingress, latestUntil); err != nil {
 				clear(values)
 				return nil, vaultkv.ErrUnavailable
 			}

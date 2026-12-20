@@ -312,7 +312,7 @@ func (k *cnpgNetworkKubernetes) visitPolicies(ctx context.Context, selector stri
 	}
 }
 
-func (k *cnpgNetworkKubernetes) requireGuard(ctx context.Context, token string, migration bool) error {
+func (k *cnpgNetworkKubernetes) readGuard(ctx context.Context, token string, migration bool) error {
 	const base = "/apis/admissionregistration.k8s.io/v1/"
 	for _, guard := range []struct{ resource, kind string }{
 		{"validatingadmissionpolicies", "ValidatingAdmissionPolicy"},
@@ -340,6 +340,13 @@ func (k *cnpgNetworkKubernetes) requireGuard(ctx context.Context, token string, 
 			object.Status.TypeChecking == nil || len(object.Status.TypeChecking.ExpressionWarnings) != 0 {
 			return dborderowner.ErrDenied
 		}
+	}
+	return nil
+}
+
+func (k *cnpgNetworkKubernetes) requireGuard(ctx context.Context, token string, migration bool) error {
+	if err := k.readGuard(ctx, token, migration); err != nil {
+		return err
 	}
 	id, err := uuid.NewRandom()
 	if err != nil {

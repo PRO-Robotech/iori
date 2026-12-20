@@ -128,7 +128,7 @@ func (p *databaseWorkloadOpen) open(ctx context.Context, cfg vaultWorkloadRouteC
 	if err != nil {
 		return nil, err
 	}
-	network, err := openCNPGWorkloadNetwork(ctx, runtime, directory, metadata)
+	network, err := openCNPGWorkloadNetwork(ctx, runtime, directory, metadata, o)
 	if err != nil {
 		return nil, err
 	}
