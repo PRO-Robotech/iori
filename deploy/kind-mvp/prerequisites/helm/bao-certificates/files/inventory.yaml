@@ -491,6 +491,23 @@ prt-iori:
       authority: iori-postgres
       usage: client auth
       commonName: iori_database_qualification_directory
+    iori-controller-cnpg-audit-reader-client:
+      certificateName: tls-iori-controller-cnpg-audit-reader-client
+      authority: proxy-client
+      usage: client auth
+      persistent: true
+      uris:
+        - spiffe://iori-kind.local/ns/prt-iori/sa/iori-controller-cnpg-audit-reader
+    iori-postgres-db-order-proxy-qualification:
+      certificateName: tls-iori-proxy-qualification-to-postgres-client
+      authority: iori-postgres
+      usage: client auth
+      commonName: iori_database_qualification_proxy
+    iori-postgres-db-order-proxy-qualification-directory:
+      certificateName: tls-iori-proxy-qualification-directory-to-postgres-client
+      authority: iori-postgres
+      usage: client auth
+      commonName: iori_database_qualification_proxy_directory
     kaname-internal:
       certificateName: tls-iori-bootstrap-to-kaname-client
       authority: kaname-internal

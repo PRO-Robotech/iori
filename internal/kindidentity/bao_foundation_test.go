@@ -206,8 +206,11 @@ func TestOpenBaoFoundationPlan(t *testing.T) {
 		"auth/k8s-kind/role/bao-iori-acl-controller-to-api-client":   `"read"`,
 		"auth/k8s-kind/role/bao-iori-acl-controller-to-proxy-client": `"read"`,
 
-		"auth/k8s-kind/role/bao-iori-postgres-db-order-qualification":           `"read"`,
-		"auth/k8s-kind/role/bao-iori-postgres-db-order-qualification-directory": `"read"`,
+		"auth/k8s-kind/role/bao-iori-postgres-db-order-qualification":                 `"read"`,
+		"auth/k8s-kind/role/bao-iori-postgres-db-order-qualification-directory":       `"read"`,
+		"auth/k8s-kind/role/bao-iori-postgres-db-order-proxy-qualification":           `"read"`,
+		"auth/k8s-kind/role/bao-iori-postgres-db-order-proxy-qualification-directory": `"read"`,
+		"auth/k8s-kind/role/bao-iori-controller-cnpg-audit-reader-client":             `"read"`,
 	})
 }
 

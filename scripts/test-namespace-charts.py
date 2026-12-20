@@ -167,8 +167,10 @@ class NamespaceChartTests(unittest.TestCase):
             **profile, "certificates": {role: profile["certificates"][role] for role in iori_roles},
         }}
         database_roles = [*iori_roles, "d5-lease-client", "d5-lease-server", "d5-signer-wal",
+                          "iori-controller-cnpg-audit-reader-client",
                           "iori-controller-database-provider-server", "iori-controller-openbao-audit-client", "iori-postgres-db-order-lease",
                           "iori-postgres-db-order-qualification", "iori-postgres-db-order-qualification-directory",
+                          "iori-postgres-db-order-proxy-qualification", "iori-postgres-db-order-proxy-qualification-directory",
                           "iori-proxy-to-database-binding-lease-client", "iori-proxy-to-database-data-lease-client",
                           "iori-proxy-to-database-metadata-client", "iori-proxy-to-database-target-client",
                           "iori-proxy-to-kaname-registration-client"]
@@ -675,7 +677,7 @@ class NamespaceChartTests(unittest.TestCase):
 
         database_certificates = self.database_inventory["prt-iori"]["certificates"]
         self.assert_issued_certificates(docs, database_certificates)
-        self.assertEqual(len(database_certificates), 49)
+        self.assertEqual(len(database_certificates), 52)
         self.assertEqual(docs[proxy]["spec"]["privateKey"]["rotationPolicy"], "Never")
         verify, = docs["Job", "bao-certificates-verify"]["spec"]["template"]["spec"]["containers"]
         self.assertEqual(verify["args"], ["verify-bao-certificates", "prt-iori", "iori-database",
