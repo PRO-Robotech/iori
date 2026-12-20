@@ -23,7 +23,7 @@ import (
 const (
 	cnpgMaterialGrantGuardName     = "iori-cnpg-material-grants"
 	cnpgMaterialGrantGuardVersion  = "admissionregistration.k8s.io/v1"
-	cnpgMaterialGrantGuardSpecHash = "3b83a7849a92d51d2322f1d090485e1c7e0e720ab94298174388096d8ede3c99"
+	cnpgMaterialGrantGuardSpecHash = "99b1e3767d6f24d394edad2ed0a235b0624f24b7fb6c3d2f77f0aeac9be3987e"
 )
 
 type cnpgMaterialGrantGuardObject struct {

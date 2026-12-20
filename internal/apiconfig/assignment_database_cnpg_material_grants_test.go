@@ -89,10 +89,26 @@ func TestCNPGMaterialGrantClosesAfterCanceledRead(t *testing.T) {
 }
 
 func TestCNPGMaterialGrantRefusesMissingGuardAndForeignOwner(t *testing.T) {
-	for _, fault := range []string{"wrong canary nonce", "unchecked policy", "foreign binding"} {
+	for _, fault := range []string{"wrong canary nonce", "unchecked policy", "foreign binding", "narrowed object selector", "narrowed namespace selector"} {
 		t.Run(fault, func(t *testing.T) {
 			f := newCNPGGrantFixture(t)
 			f.fault = fault
+			if strings.HasPrefix(fault, "narrowed ") {
+				var policy map[string]any
+				if err := json.Unmarshal(f.policy, &policy); err != nil {
+					t.Fatal(err)
+				}
+				selector := "objectSelector"
+				if fault == "narrowed namespace selector" {
+					selector = "namespaceSelector"
+				}
+				policy["matchConstraints"].(map[string]any)[selector] = map[string]any{"matchLabels": map[string]string{"unsupported": "true"}}
+				var err error
+				f.policy, err = json.Marshal(policy)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
 			order, ns := materialGrantTestOrder("preview")
 			if fault == "foreign binding" {
 				target, _ := dbordereffect.CNPGMaterialTargetForOrder(ns, order)
@@ -127,6 +143,21 @@ type cnpgGrantFixture struct {
 func newCNPGGrantFixture(t *testing.T) *cnpgGrantFixture {
 	t.Helper()
 	policy, err := os.ReadFile("../../deploy/iori/files/kind/cnpg-material-grants-policy.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var livePolicy map[string]any
+	if err := json.Unmarshal(policy, &livePolicy); err != nil {
+		t.Fatal(err)
+	}
+	// These selectors are returned as explicit empty objects by the API.
+	constraints := livePolicy["matchConstraints"].(map[string]any)
+	for _, selector := range []string{"objectSelector", "namespaceSelector"} {
+		if _, present := constraints[selector]; !present {
+			constraints[selector] = map[string]any{}
+		}
+	}
+	policy, err = json.Marshal(livePolicy)
 	if err != nil {
 		t.Fatal(err)
 	}
