@@ -359,8 +359,17 @@ data:
         omitted.update(("iori-proxy-to-database-metadata-client", "iori-proxy-to-database-target-client",
                         "iori-proxy-to-kaname-registration-client", "iori-controller-database-provider-server"))
         omitted.update(("iori-proxy-to-database-binding-lease-client", "iori-proxy-to-database-data-lease-client"))
+        # Database qualification has two independent audit readers. Neither
+        # identity may be issued by the standalone base profile.
+        audit_roles = {"iori-controller-cnpg-audit-reader-client", "iori-controller-openbao-audit-client"}
+        self.assertTrue(audit_roles <= inventory.keys())
+        omitted.update(audit_roles)
         roles = sorted(inventory.keys() - omitted)
         self.assertEqual(len(roles), 36)
+        for name in audit_roles:
+            self.assertNotIn(("Certificate", inventory[name]["certificateName"]), docs)
+            self.assertNotIn(("Issuer", f"bao-{name}"), docs)
+            self.assertNotIn(("ServiceAccount", f"bao-{name}"), docs)
         identities = [f"bao-{role}" for role in roles]
         certificates = {name: doc["spec"]["secretName"] for (kind, name), doc in docs.items() if kind == "Certificate"}
         self.assertEqual(set(certificates), {inventory[role]["certificateName"] for role in roles})
