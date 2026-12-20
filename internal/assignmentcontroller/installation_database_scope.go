@@ -27,8 +27,8 @@ type installationDatabaseScopeEntry struct {
 }
 
 // The scheduler publishes one current inventory and coalesces wakeups. Each
-// entry belongs to a single uninterrupted assignment lifetime, so a completion
-// cannot satisfy a removal and reappearance that happened while it was running.
+// entry belongs to one version of an uninterrupted assignment. A completion
+// cannot satisfy a newer version or an assignment that disappeared and returned.
 type installationDatabaseScopeWorker struct {
 	reconcile func(context.Context, fenceproof.Address) error
 	open      func(context.Context, fenceproof.Address, int64, int64) (InstallationDatabaseSession, error)
@@ -67,7 +67,8 @@ func (w *installationDatabaseScopeWorker) accept(now time.Time, candidates []tar
 		}
 		address, version := candidate.address(), candidate.version()
 		entry := w.latest[address]
-		if entry == nil || entry.version.Generation != version.Generation || (w.open != nil && entry.version != version) {
+		// A registration can succeed before the spec requests a database.
+		if entry == nil || entry.version != version {
 			entry = &installationDatabaseScopeEntry{address: address, version: version, due: now}
 		}
 		latest[address] = entry

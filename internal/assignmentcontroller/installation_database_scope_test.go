@@ -90,13 +90,63 @@ func TestInstallationDatabaseScopeRetriesOnlyAfterAnAcceptedInventory(t *testing
 		}
 		time.Sleep(installationDatabaseScopeRetryCap)
 		accept(candidates)
-		accept([]targetCandidate{databaseScopeTestCandidate(1, 1, 2), healthy})
 		if len(calls) != 4 {
-			t.Fatal("a successful scope ran again for the same assignment generation")
+			t.Fatal("an unchanged inventory reran successful registrations")
+		}
+		revised := []targetCandidate{databaseScopeTestCandidate(1, 1, 2), healthy}
+		accept(revised)
+		if len(calls) != 5 || calls[4] != failing.address() {
+			t.Fatal("new spec revision did not reset the successful scope")
+		}
+		accept(revised)
+		if len(calls) != 5 {
+			t.Fatal("an unchanged revision reran a successful registration")
 		}
 		accept([]targetCandidate{databaseScopeTestCandidate(1, 2, 2), healthy})
-		if len(calls) != 5 || calls[4] != failing.address() {
+		if len(calls) != 6 || calls[5] != failing.address() {
 			t.Fatal("new assignment generation did not reset the successful scope")
+		}
+	})
+}
+
+func TestInstallationDatabaseScopeCancelsStaleSpecRevisionWithoutOwner(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		first := databaseScopeTestCandidate(1, 1, 1)
+		revised := databaseScopeTestCandidate(1, 1, 2)
+		started := make(chan context.Context)
+		release := make(chan struct{})
+		unblock := sync.OnceFunc(func() { close(release) })
+		defer unblock()
+		var calls int
+		worker := newInstallationDatabaseScopeWorker(func(ctx context.Context, _ fenceproof.Address) error {
+			calls++
+			if calls == 1 {
+				started <- ctx
+				<-release
+			}
+			return nil
+		})
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		go worker.run(ctx)
+
+		worker.accept(time.Now(), []targetCandidate{first})
+		attempt := <-started
+		worker.accept(time.Now(), []targetCandidate{first})
+		synctest.Wait()
+		if attempt.Err() != nil || calls != 1 {
+			t.Fatal("an unchanged revision interrupted registration")
+		}
+
+		worker.accept(time.Now(), []targetCandidate{revised})
+		synctest.Wait()
+		if attempt.Err() != context.Canceled || calls != 1 {
+			t.Fatalf("stale registration context = %v, calls = %d while draining", attempt.Err(), calls)
+		}
+		unblock()
+		synctest.Wait()
+		if calls != 2 {
+			t.Fatalf("stale completion suppressed the revised registration: calls = %d", calls)
 		}
 	})
 }
