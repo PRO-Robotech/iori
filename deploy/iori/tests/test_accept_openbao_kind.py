@@ -2893,6 +2893,20 @@ class WebObservationTest(unittest.TestCase):
                              ("top", *args, "--step", "15s", "-o", "json")])
         self.assertEqual(commands, expected)
 
+    def test_delayed_independent_projections_preserve_first_request_and_require_fresh_metrics(self):
+        frames = []
+        for count in range(1, 10):
+            end = self.start + count * 15
+            # The reader sees the initial event at 90s. The collector publishes
+            # a complete paired sample only after both projections converge.
+            events = [self.ingress_event(0)] if count >= 6 else []
+            metrics = self.metrics(end, [(135, 0.2)], [(135, 0)]) if count == 9 else self.metrics(end)
+            frames.extend([self.ingress_page(end, *events), metrics])
+        commands, probes = self.verify_probe(frames)
+        self.assertEqual((len(commands), probes), (18, 9))
+        for command in commands:
+            self.assertEqual(command[command.index("--start") + 1], str(self.start))
+
     def test_ingress_rejects_cri_flush_outside_completed_requests(self):
         frames = []
         for i in range(acceptance.WEB_OBSERVATION_ATTEMPTS):

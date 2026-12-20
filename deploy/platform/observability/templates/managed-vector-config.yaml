@@ -12,6 +12,8 @@ data:
     sources:
       envoy_stdout:
         type: kubernetes_logs
+        # A new managed gateway has a new log file. Discover it before the first metric interval.
+        glob_minimum_cooldown_ms: 1000
         extra_field_selector: metadata.namespace=prt-envoy
         extra_label_selector: app.kubernetes.io/name=envoy,app.kubernetes.io/component=proxy,app.kubernetes.io/managed-by=envoy-gateway
         include_paths_glob_patterns: ["/var/log/pods/prt-envoy_*/envoy/*.log*"]

@@ -169,6 +169,7 @@ class ManagedObservationCollectorTests(unittest.TestCase):
         self.assertEqual(validate.returncode, 0, validate.stdout + validate.stderr)
 
         config = yaml.safe_load(path.read_text())
+        self.assertEqual(config["sources"]["envoy_stdout"]["glob_minimum_cooldown_ms"], 1000)
         received = Queue()
 
         class Handler(BaseHTTPRequestHandler):

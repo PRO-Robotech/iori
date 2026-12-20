@@ -1134,8 +1134,11 @@ class Browser:
 WEB_OBSERVATION_PATH = "/observe"
 WEB_OBSERVATION_BODY = b"iori-observation-probe-response"
 WEB_OBSERVATION_STEP = 15
-WEB_OBSERVATION_ATTEMPTS = 4
-WEB_OBSERVATION_TIMEOUT = 90
+# The two independent registry projections can arrive after the first minute.
+# Retain the initial lower bound for every read, including after projection.
+WEB_OBSERVATION_PROJECTION_GRACE = 120
+WEB_OBSERVATION_ATTEMPTS = WEB_OBSERVATION_PROJECTION_GRACE // WEB_OBSERVATION_STEP + 2
+WEB_OBSERVATION_TIMEOUT = WEB_OBSERVATION_ATTEMPTS * WEB_OBSERVATION_STEP + 30
 WEB_OBSERVATION_LOG_LIMIT = 20
 NANOSECONDS_PER_SECOND = 1_000_000_000
 
@@ -4136,7 +4139,7 @@ class Acceptance:
         wire = f"GET {WEB_OBSERVATION_PATH} HTTP/1.1\r\nHost: {dns}\r\nConnection: close\r\n\r\n".encode("ascii")
         target = "env/" + env
         probes = []
-        for _ in range(WEB_OBSERVATION_ATTEMPTS):
+        for attempt in range(1, WEB_OBSERVATION_ATTEMPTS + 1):
             with ExitStack() as stack:
                 conn = connect(stack, port, min(10, seconds_left(deadline, message)))
                 sent = time.time_ns()
@@ -4160,6 +4163,9 @@ class Acceptance:
             receipt = self.web_observation_read(console, deadline, "top", target, *window,
                                                 "--step", f"{WEB_OBSERVATION_STEP}s")
             rates = web_probe_metrics(receipt, env, start, end, observed if observed is not None else start)
+            print("TIMING web_observation attempt", attempt, "events", len(page["events"]),
+                  "matched", int(observed is not None), "samples", *(len(s["samples"]) for s in receipt["series"]),
+                  "rates", int(rates), flush=True)
             if observed is not None and rates:
                 self.phase("verified the HTTPS ingress event, positive request rate and measured zero HTTP 5xx rate")
                 return
