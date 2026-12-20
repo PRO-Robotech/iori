@@ -1,0 +1,28 @@
+{{- if (.Values.managedQualification | default dict).enabled }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: iori-cnpg-qualification-clients
+  namespace: {{ .Release.Namespace }}
+  annotations: {helm.sh/resource-policy: keep}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: iori-cnpg-qualification-clients
+  namespace: {{ .Release.Namespace }}
+rules:
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [iori-cnpg-qualification-clients]
+    verbs: [get, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: iori-cnpg-qualification-clients
+  namespace: {{ .Release.Namespace }}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: iori-cnpg-qualification-clients}
+subjects:
+  - {kind: ServiceAccount, name: bao-certificates-verify, namespace: prt-iori}
+{{- end }}

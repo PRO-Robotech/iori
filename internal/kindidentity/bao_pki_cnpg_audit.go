@@ -3,6 +3,8 @@
 
 package kindidentity
 
+const cnpgAuditReaderClientName = "iori-controller-cnpg-audit-reader-client"
+const cnpgCaptureClientsMap = "iori-cnpg-qualification-clients"
 const kindCNPGQualificationCaptureDNS = "iori-cnpg-qualification-capture.prt-cnpg.svc.cluster.local"
 
 var kindCNPGNativeAuditPKIRoles = [...]kindPKIRole{

@@ -99,7 +99,7 @@ var kindPKIRoles = [...]kindPKIRole{
 	{name: "iori-postgres-db-order-lease-manager", namespace: "prt-iori", authority: "iori-postgres", commonName: "iori_db_order_lease_manager", databaseUser: true},
 	{name: "iori-postgres-db-order-qualification", namespace: "prt-iori", authority: "iori-postgres", commonName: "iori_database_qualification", databaseUser: true},
 	{name: "iori-postgres-db-order-qualification-directory", namespace: "prt-iori", authority: "iori-postgres", commonName: "iori_database_qualification_directory", databaseUser: true},
-	{name: "iori-controller-cnpg-audit-reader-client", namespace: "prt-iori", authority: "proxy-client", uri: "spiffe://iori-kind.local/ns/prt-iori/sa/iori-controller-cnpg-audit-reader"},
+	{name: cnpgAuditReaderClientName, namespace: "prt-iori", authority: "proxy-client", uri: "spiffe://iori-kind.local/ns/prt-iori/sa/iori-controller-cnpg-audit-reader", d5Pin: true},
 	{name: "iori-postgres-db-order-proxy-qualification", namespace: "prt-iori", authority: "iori-postgres", commonName: "iori_database_qualification_proxy", databaseUser: true},
 	{name: "iori-postgres-db-order-proxy-qualification-directory", namespace: "prt-iori", authority: "iori-postgres", commonName: "iori_database_qualification_proxy_directory", databaseUser: true},
 	{name: "zot-server", namespace: "prt-zot", authority: "zot-server", dns: []string{"zot", "zot.prt-zot.svc", "zot.prt-zot.svc.cluster.local"}, ip: "10.96.0.50"},

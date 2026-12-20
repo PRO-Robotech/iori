@@ -245,6 +245,10 @@ spec:
             - {{ $selection | quote }}
             - {{ join "\n" $roles | sha256sum | quote }}
             {{- end }}
+          {{- if and $database ((.Values.databaseOrder | default dict).nativeRuntime) }}
+          env:
+            - {name: IORI_CNPG_VERIFY_CAPTURE_CLIENTS, value: "1"}
+          {{- end }}
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

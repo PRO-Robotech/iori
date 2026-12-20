@@ -389,7 +389,7 @@ func verifyIoriDatabaseProjection(t *testing.T, public map[string]string, full m
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(database) != 4 || len(database[ioriPublicMap]) != 8 || !maps.Equal(database[ioriPublicMap], full[ioriPublicMap]) ||
+	if len(database) != 5 || len(database[ioriPublicMap]) != 8 || !maps.Equal(database[ioriPublicMap], full[ioriPublicMap]) ||
 		!maps.Equal(database[projectionPublicMap], full[projectionPublicMap]) {
 		t.Fatal("expected all eight Iori public keys and the same projection pins")
 	}
@@ -401,6 +401,17 @@ func verifyIoriDatabaseProjection(t *testing.T, public map[string]string, full m
 	if err != nil || !maps.Equal(database[databaseAuditClientMap], map[string]string{databaseAuditClientSPKI: digest(client.RawSubjectPublicKeyInfo)}) ||
 		len(full[databaseAuditClientMap]) != 0 {
 		t.Fatal("the exact database verifier must publish the separate OpenBao audit client pin")
+	}
+	readerBlock, _ := pem.Decode([]byte(public[cnpgAuditReaderClientName+".crt"]))
+	if readerBlock == nil {
+		t.Fatal("missing CNPG audit reader")
+	}
+	readerLeaf, err := x509.ParseCertificate(readerBlock.Bytes)
+	if err != nil || !maps.Equal(database[cnpgCaptureClientsMap], map[string]string{
+		"reader.spki.sha256":   digest(readerLeaf.RawSubjectPublicKeyInfo),
+		"verifier.spki.sha256": database[d5CertificatePublicMap]["iori-proxy-to-database-metadata-client.spki.sha256"],
+	}) || len(full[cnpgCaptureClientsMap]) != 0 {
+		t.Fatal("incorrect CNPG capture client pins")
 	}
 	databasePins, fullPins := database[d5CertificatePublicMap], full[d5CertificatePublicMap]
 	want := make(map[string]string)

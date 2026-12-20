@@ -145,7 +145,10 @@ func VerifyBaoCertificates(ctx context.Context, namespace, profile, rolesSHA256 
 	}
 	defer api.client.CloseIdleConnections()
 	for name, data := range publications {
-		if name == databaseV2EndpointMap || name == databaseAuditClientMap {
+		if name == cnpgCaptureClientsMap && os.Getenv("IORI_CNPG_VERIFY_CAPTURE_CLIENTS") != "1" {
+			continue
+		}
+		if name == databaseV2EndpointMap || name == databaseAuditClientMap || name == cnpgCaptureClientsMap {
 			if err := api.sealPublicTrust(ctx, name, data, nil); err != nil {
 				return err
 			}
@@ -250,6 +253,10 @@ func verifiedPublications(ns, profile, rolesSHA256 string, now time.Time, read f
 			out[kanamePublicMap] = map[string]string{kanamePublicDigest: digest(pub)}
 		case role.name == "kaname-server":
 			out[kanameServerMap] = map[string]string{kanameServerDigest: hash}
+		case role.name == cnpgAuditReaderClientName:
+			if profile == ioriDatabaseCertificateProfile {
+				out[cnpgCaptureClientsMap] = map[string]string{"reader.spki.sha256": hash}
+			}
 		case role.name == databaseAuditClientName:
 			if profile == ioriDatabaseCertificateProfile {
 				out[databaseAuditClientMap] = map[string]string{databaseAuditClientSPKI: hash}
@@ -279,6 +286,14 @@ func verifiedPublications(ns, profile, rolesSHA256 string, now time.Time, read f
 				return nil, errors.New("invalid D5 certificate pin inventory for Iori")
 			}
 			out[d5CertificatePublicMap] = d5Pins
+			if profile == ioriDatabaseCertificateProfile {
+				clients := out[cnpgCaptureClientsMap]
+				caller := d5Pins["iori-proxy-to-database-metadata-client.spki.sha256"]
+				if len(clients) != 1 || !validSPKIHash(clients["reader.spki.sha256"]) || !validSPKIHash(caller) || caller == clients["reader.spki.sha256"] {
+					return nil, errors.New("missing independent CNPG capture clients")
+				}
+				clients["verifier.spki.sha256"] = caller
+			}
 		}
 	}
 	return out, nil
@@ -327,7 +342,7 @@ func validD5CertificatePins(data map[string]string, profile string) bool {
 	}
 	seen := make(map[string]bool)
 	for _, role := range selected.roles() {
-		if role.namespace != "prt-iori" || role.name == databaseAuditClientName || (!role.d5Pin && role.name != "iori-proxy-server") {
+		if role.namespace != "prt-iori" || role.name == databaseAuditClientName || role.name == cnpgAuditReaderClientName || (!role.d5Pin && role.name != "iori-proxy-server") {
 			continue
 		}
 		hash := data[role.name+".spki.sha256"]

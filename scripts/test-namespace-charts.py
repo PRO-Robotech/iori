@@ -1157,6 +1157,12 @@ class NamespaceChartTests(unittest.TestCase):
         }}})
         actor_name = "iori-cnpg-qualification-capture"
         self.assertNotIn(("Deployment", actor_name), cnpg)
+        clients = "iori-cnpg-qualification-clients"
+        self.assertFalse(cnpg["ConfigMap", clients].get("data"))
+        self.assertEqual(cnpg["Role", clients]["rules"], [
+            {"apiGroups": [""], "resources": ["configmaps"], "resourceNames": [clients], "verbs": ["get", "patch"]}])
+        self.assertEqual(cnpg["RoleBinding", clients]["subjects"], [
+            {"kind": "ServiceAccount", "name": "bao-certificates-verify", "namespace": "prt-iori"}])
         actor_uid = "13651b25-4f9a-4735-bfd2-c5bd0e12e561"
         profile_uid = "13651b25-4f9a-4735-bfd2-c5bd0e12e563"
         profile_name = "iori-cnpg-qualification-profile"
