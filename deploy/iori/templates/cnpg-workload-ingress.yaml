@@ -3,6 +3,13 @@
 {{- $name := "iori-cnpg-workload-ingress" -}}
 {{- $proxy := dict "kind" "ServiceAccount" "name" "iori-proxy" "namespace" "prt-iori" -}}
 {{- $spec := .Files.Get "files/kind/cnpg-workload-ingress-policy.json" | replace "@NAMESPACE_UID@" $q.namespaceUid | mustFromJson -}}
+{{- if (include "iori.kindCNPGMigrationProfile" . | mustFromJson) -}}
+  {{- $match := index $spec.matchConditions 0 -}}
+  {{- $_ := set $match "expression" ($match.expression | replace "^iori-cnpg-workload-" "^iori-cnpg-(workload|migration)-") -}}
+  {{- $rule := index $spec.validations 0 -}}
+  {{- $migration := .Files.Get "files/kind/cnpg-migration-ingress.cel" | trim | replace "@NAMESPACE_UID@" $q.namespaceUid -}}
+  {{- $_ := set $rule "expression" (printf "(%s) || (%s)" $rule.expression $migration) -}}
+{{- end -}}
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata: {name: {{ $name }}}

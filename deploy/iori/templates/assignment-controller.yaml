@@ -270,6 +270,11 @@
   {{- $_ := set $config.accountTemplate.installationWorkload "job" (dict "targetId" "native-jobs" "native" $nativeJob) -}}
   {{- $_ := set $baoMaterials "sources" (append $baoMaterials.sources (dict "secret" (dict "name" "tls-iori-proxy-server"
       "items" (list (dict "key" "tls.crt" "path" "job-proxy.crt"))))) -}}
+  {{- if dig "nativeEnrollment" "migration" (dict) (.Values.databaseOrder | default dict) -}}
+    {{- $pin := "iori-proxy-server.spki.sha256" -}}
+    {{- $_ := set $baoMaterials "sources" (append $baoMaterials.sources (dict "configMap"
+        (dict "name" "iori-d5-certificates-public" "items" (list (dict "key" $pin "path" $pin))))) -}}
+  {{- end -}}
 {{- end -}}
 {{- if $databaseV2 -}}
   {{- $controllerKeys = $databaseV2.agent -}}

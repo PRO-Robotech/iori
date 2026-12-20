@@ -727,7 +727,7 @@ spec:
     {{- end }}
   egress:
     {{- $egress | uniq | toYaml | nindent 4 }}
-    {{- if include "iori.cnpgMigrationStageEnabled" . }}
+    {{- if dig "config" "nativeJobMigration" (dict) $delivery }}
     {{- include "iori.databaseOpenBaoV2NetworkRule" (dict "direction" "to" "namespace" "prt-openbao" "peer" "openbao-platform-controller" "port" (include "iori.cnpgMigrationStagePort" .)) | nindent 4 }}
     {{- end }}
     {{- if and (or $ingressPorts $fence) (not $proof) }}

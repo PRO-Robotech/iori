@@ -49,6 +49,9 @@
       presents its live certificate to the TLS client on every call. */ -}}
 {{- $clientPins := list "iori-api-to-proxy-client" "iori-controller-to-proxy-client" -}}
 {{- $databasePins := list "iori-proxy-to-database-metadata-client" "iori-controller-database-provider-server" "d5-lease-server" -}}
+{{- if dig "nativeEnrollment" "migration" (dict) ($root.Values.databaseOrder | default dict) -}}
+  {{- $databasePins = append $databasePins "iori-proxy-server" -}}
+{{- end -}}
 {{- range $name, $roles := dict "iori-certificates-public" $clientPins "iori-d5-certificates-public" $databasePins -}}
   {{- $items := list -}}
   {{- range $role := $roles -}}

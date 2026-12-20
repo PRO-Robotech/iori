@@ -22,7 +22,7 @@
   {{- fail "proxy.workloadDelivery requires version 1 and the dedicated Kaname, TokenReview, guard and proof signer settings" -}}
 {{- end -}}
 {{- range list "clusterId" "vaultProfileDigest" "profileId" "profileDigest" "observationVault" "observation" "nativeObservation"
-                "jobIssuance" "kanameTokenCaFile" "listen" "routes" -}}
+                "jobIssuance" "nativeJobMigration" "kanameTokenCaFile" "listen" "routes" -}}
   {{- if hasKey $cfg . -}}
     {{- fail (printf "Helm supplies workload delivery %s for the installed native guard" .) -}}
   {{- end -}}
@@ -79,6 +79,10 @@
 {{- if include "iori.nativeJobsEnabled" $root -}}
   {{- $_ := set $cfg "jobIssuance" (dict "database" (include "iori.nativeJobDatabase" "issuance" | mustFromJson)
       "wal" $guard.nativeObservation.wal) -}}
+  {{- if dig "nativeEnrollment" "migration" (dict) ($root.Values.databaseOrder | default dict) -}}
+    {{- $_ := set $cfg "nativeJobMigration" (include "iori.nativeJobMigrationDelivery"
+        (dict "root" $root "wal" $guard.nativeObservation.wal) | mustFromJson) -}}
+  {{- end -}}
 {{- end -}}
 {{- $peer := dict "namespaceSelector" (dict "matchLabels" (dict "kubernetes.io/metadata.name" "prt-kaname"))
                  "podSelector" (dict "matchLabels" (dict "app" "kaname")) -}}
