@@ -60,7 +60,7 @@ type OpenBaoProviderProbe struct {
 	query       OpenBaoProviderEnrollmentQuery
 	authorities OpenBaoProviderProbeAuthorities
 	scoped      bool
-	clock       OpenBaoBroker
+	timeout     time.Duration
 	mount       OpenBaoBindingEnrollmentReader
 	audit       OpenBaoBindingNativeIssuer
 }
@@ -68,7 +68,7 @@ type OpenBaoProviderProbe struct {
 func NewOpenBaoProviderProbe(broker OpenBaoBrokerConfig, issuer OpenBaoBindingNativeIssuerConfig,
 	enrollment OpenBaoBindingEnrollmentReaderConfig, authorities OpenBaoProviderProbeAuthorities,
 ) (*OpenBaoProviderProbe, error) {
-	if !validBindingScope(broker.Scope) || !broker.AuditClock.valid(broker.Vault) || broker.AttestAuditClock == nil ||
+	if !validBindingScope(broker.Scope) || !broker.AuditClock.valid(broker.Vault) ||
 		issuer.Scope != broker.Scope || enrollment.Scope != broker.Scope || issuer.Audit != broker.AuditClock.Source ||
 		(enrollment.EnvironmentScoped && !matchesOpenBaoEnrollment(broker.Scope, issuer.Audit, true, openBaoScopedEnrollment(issuer.Audit, enrollment.Generation))) ||
 		enrollment.Audit != issuer.Audit || issuer.VaultPathPrefix != broker.VaultPathPrefix || enrollment.VaultPathPrefix != broker.VaultPathPrefix ||
@@ -98,7 +98,7 @@ func NewOpenBaoProviderProbe(broker OpenBaoBrokerConfig, issuer OpenBaoBindingNa
 	probe := &OpenBaoProviderProbe{
 		query: OpenBaoProviderEnrollmentQuery{Scope: broker.Scope, Class: spec.DatabaseClassPostgresSmall,
 			Audit: issuer.Audit, VaultPathPrefix: broker.VaultPathPrefix, Generation: enrollment.Generation, ServerSPKI: sum},
-		authorities: authorities, scoped: enrollment.EnvironmentScoped, clock: OpenBaoBroker{config: broker},
+		authorities: authorities, scoped: enrollment.EnvironmentScoped, timeout: broker.Timeout,
 		mount: OpenBaoBindingEnrollmentReader{origin: *origin, client: client},
 		audit: OpenBaoBindingNativeIssuer{config: issuer, origin: *origin, client: client},
 	}
@@ -139,7 +139,7 @@ func (p *OpenBaoProviderProbe) confirm(ctx context.Context) (OpenBaoCurrentSourc
 	if p == nil || p.mount.client == nil || ctx == nil || ctx.Err() != nil {
 		return none, dborderowner.ErrUnavailable
 	}
-	ctx, cancel := context.WithTimeout(ctx, p.clock.config.Timeout)
+	ctx, cancel := context.WithTimeout(ctx, p.timeout)
 	defer cancel()
 	started := time.Now()
 	enrolled, err := p.authorities.ConfirmEnrollment(ctx, p.query)
@@ -182,10 +182,8 @@ func (p *OpenBaoProviderProbe) confirm(ctx context.Context) (OpenBaoCurrentSourc
 		}
 		until = earlierOpenBaoTime(until, credential.ExpiresAt)
 	}
-	clock, err := p.clock.auditClockDeadline(ctx)
-	until = earlierOpenBaoTime(clock, until)
 	measured := time.Now()
-	if err != nil || ctx.Err() != nil || !measured.Before(until) {
+	if ctx.Err() != nil || !measured.Before(until) {
 		return none, dborderowner.ErrUnavailable
 	}
 	return OpenBaoCurrentSource{Audit: source, ServerSPKI: p.query.ServerSPKI, Enrollment: pin, MeasuredAt: measured, ExpiresAt: until}, nil

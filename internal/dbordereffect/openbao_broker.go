@@ -77,7 +77,9 @@ type SignedOpenBaoBindingPermit struct {
 
 // OpenBaoBindingCredential belongs exclusively to one short-lived claim. The
 // enrolled issuer must mint a one-use service token with create-only rights
-// on this exact data path and with no default or inherited privileges.
+// on this exact data path and with no default or inherited privileges. The
+// native expiry must fit within the signed permit and enrollment, and
+// ExpiresAt is the conservative lease end committed in the issuance record.
 type OpenBaoBindingCredential struct {
 	Claim     OpenBaoBindingClaim
 	Token     string
@@ -99,8 +101,6 @@ type OpenBaoBindingReceipt struct {
 // from independently approved inputs. SignPermit authorizes the late payload
 // fingerprint against independently proven CNPG credential material. The
 // fingerprint key belongs to the owner and its exact credential authority.
-// AttestAuditClock checks that the complete installed clock contract is
-// currently valid for this scope and native audit source.
 type OpenBaoBrokerConfig struct {
 	Scope            dborderowner.Scope
 	Vault            vaultkv.Endpoint
@@ -109,7 +109,6 @@ type OpenBaoBrokerConfig struct {
 	ServerSPKISHA256 [sha256.Size]byte
 	Timeout          time.Duration
 	AuditClock       OpenBaoAuditClockPolicy
-	AttestAuditClock func(context.Context, OpenBaoAuditClockQuery) (OpenBaoAuditClockProof, error)
 	Identity         OpenBaoBrokerIdentity
 	FingerprintKeyID string
 	FingerprintKey   [sha256.Size]byte
@@ -140,7 +139,7 @@ func newOpenBaoBroker(cfg OpenBaoBrokerConfig, consume consumeOpenBaoBindingPerm
 	_, err := NewOpenBaoBindingPlan(cfg.BindingPlanConfig(), cfg.ExpectedBinding)
 	if err != nil || cfg.FingerprintKey == ([sha256.Size]byte{}) || cfg.RootCAs == nil || cfg.RootCAs.Equal(x509.NewCertPool()) ||
 		cfg.ServerSPKISHA256 == ([sha256.Size]byte{}) ||
-		cfg.Timeout <= 0 || !cfg.AuditClock.valid(cfg.Vault) || cfg.AttestAuditClock == nil ||
+		cfg.Timeout <= 0 || !cfg.AuditClock.valid(cfg.Vault) ||
 		cfg.CurrentPlan == nil || cfg.SignPermit == nil || cfg.IssueCredential == nil || consume == nil {
 		return nil, dborderowner.ErrInvalid
 	}
@@ -229,39 +228,32 @@ func (b *OpenBaoBroker) Write(ctx context.Context, order dborderowner.EffectOrde
 
 	ctx, cancelPermit := context.WithDeadline(ctx, permit.ExpiresAt)
 	defer cancelPermit()
-	clockDeadline, err := b.auditClockDeadline(ctx)
-	if err != nil {
-		return OpenBaoBindingReceipt{}, err
-	}
-	ctx, cancelClock := context.WithDeadline(ctx, clockDeadline)
-	defer cancelClock()
+	clock := b.config.AuditClock
 	deadline, _ := ctx.Deadline()
-	if ctx.Err() != nil || !time.Now().Before(b.config.AuditClock.latestSend(deadline)) {
+	started := time.Now()
+	if ctx.Err() != nil || !started.Before(clock.dispatchCutoff(ctx, permit.ExpiresAt)) {
 		return OpenBaoBindingReceipt{}, dborderowner.ErrUnavailable
 	}
-	started := time.Now()
 	credential, err := b.config.IssueCredential(ctx, claim, SignedOpenBaoBindingPermit{Permit: permit, Proof: proof})
 	if err != nil || ctx.Err() != nil || credential.Claim != claim || !time.Now().Before(credential.ExpiresAt) ||
-		credential.ExpiresAt.After(started.Add(maxOpenBaoBindingTTL)) ||
+		credential.ExpiresAt.After(deadline) || credential.ExpiresAt.After(started.Add(maxOpenBaoBindingTTL)) ||
 		len(credential.Token) > maxOpenBaoBindingToken || !openBaoBindingToken.MatchString(credential.Token) {
 		return OpenBaoBindingReceipt{}, bindingPortError(err)
 	}
 	ctx, cancelCredential := context.WithDeadline(ctx, credential.ExpiresAt)
 	defer cancelCredential()
-	deadline, _ = ctx.Deadline()
 	request, err := b.bindingRequest(ctx, claim, credential.Token, body)
-	if err != nil || ctx.Err() != nil || !time.Now().Before(b.config.AuditClock.latestSend(deadline)) {
+	if err != nil || ctx.Err() != nil || !time.Now().Before(clock.dispatchCutoff(ctx, credential.ExpiresAt)) {
 		return OpenBaoBindingReceipt{}, dborderowner.ErrUnavailable
 	}
 	dispatch, err := b.consume(ctx, permit, claim.Request, proof)
-	sample := time.Now()
 	if err != nil {
 		return OpenBaoBindingReceipt{}, bindingPortError(err)
 	}
 	if ctx.Err() != nil || !sameDispatch(dispatch, permit, claim.Request.RequestID, proofDigest) {
 		return OpenBaoBindingReceipt{}, ErrOpenBaoBindingUnconfirmed
 	}
-	if !b.config.AuditClock.sendWindow(sample, dispatch.ConsumedAt, deadline).wait(ctx) {
+	if !clock.waitAfterDispatch(ctx, dispatch.ConsumedAt, credential.ExpiresAt) {
 		return OpenBaoBindingReceipt{}, ErrOpenBaoBindingUnconfirmed
 	}
 	return b.postBinding(request, claim.Request.RequestID)

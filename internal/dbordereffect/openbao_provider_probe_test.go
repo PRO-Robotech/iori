@@ -37,7 +37,6 @@ func TestOpenBaoProviderProbeUsesOnlyScopedControlEndpoints(t *testing.T) {
 		{"mount replaced", 2},
 		{"reused credential", 2},
 		{"audit epoch changed", 3},
-		{"unconfirmed clock", 3},
 		{"scoped current", 4},
 		{"scoped namespace rebuilt", 4},
 		{"scoped generation replaced", 4},
@@ -117,11 +116,6 @@ func TestOpenBaoProviderProbeUsesOnlyScopedControlEndpoints(t *testing.T) {
 				namespacePath = openBaoDatabaseNamespacePath(broker.Vault.Namespace)
 			}
 			namespace = broker.Vault.Namespace
-			if tc.name == "unconfirmed clock" {
-				broker.AttestAuditClock = func(context.Context, OpenBaoAuditClockQuery) (OpenBaoAuditClockProof, error) {
-					return OpenBaoAuditClockProof{}, dborderowner.ErrUnavailable
-				}
-			}
 			issuer := OpenBaoBindingNativeIssuerConfig{Scope: broker.Scope, Audit: broker.AuditClock.Source,
 				VaultPathPrefix: broker.VaultPathPrefix, ServerSPKISHA256: broker.ServerSPKISHA256,
 				AuditDevicePath: "binding-audit", AuditEpochHMAC: expectedHMAC}

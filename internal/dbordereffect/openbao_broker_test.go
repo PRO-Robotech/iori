@@ -57,11 +57,6 @@ func brokerConfigForOrigin(origin string, cert *x509.Certificate) (OpenBaoBroker
 		AuditClock: OpenBaoAuditClockPolicy{
 			Source: OpenBaoAuditSource{Vault: vault, DeviceID: "binding-audit", DeviceEpoch: brokerTestUID(78),
 				NamespaceID: "owner-fixture", MountAccessor: "binding-mount"},
-			MaxSendToAudit: time.Millisecond,
-		},
-		AttestAuditClock: func(_ context.Context, query OpenBaoAuditClockQuery) (OpenBaoAuditClockProof, error) {
-			now := time.Now()
-			return OpenBaoAuditClockProof{Query: query, MeasuredAt: now, ExpiresAt: now.Add(2 * time.Second)}, nil
 		},
 		Identity: OpenBaoBrokerIdentity{Principal: "fixture-publisher", UID: brokerTestUID(3)}, FingerprintKeyID: "fixture-key",
 		FingerprintKey: sha256.Sum256([]byte("fixture-key")),
@@ -80,7 +75,7 @@ func brokerConfigForOrigin(origin string, cert *x509.Certificate) (OpenBaoBroker
 			if signed.Permit.Intent != claim.Request.Intent || signed.Permit.RequestID != claim.Request.RequestID || string(signed.Proof) != "fixture-proof" {
 				return OpenBaoBindingCredential{}, dborderowner.ErrDenied
 			}
-			return OpenBaoBindingCredential{Claim: claim, Token: brokerTestToken, ExpiresAt: time.Now().Add(time.Second)}, nil
+			return OpenBaoBindingCredential{Claim: claim, Token: brokerTestToken, ExpiresAt: signed.Permit.ExpiresAt.Add(-time.Millisecond)}, nil
 		},
 	}
 	return cfg, order, binding

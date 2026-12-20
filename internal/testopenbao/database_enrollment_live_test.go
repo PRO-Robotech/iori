@@ -33,11 +33,7 @@ func TestOpenBaoDatabaseEnrollmentProviderLive(t *testing.T) {
 	prefix := fixture.Endpoint.KVMount + "/data/account/environment"
 	broker := dbordereffect.OpenBaoBrokerConfig{Scope: scope, Vault: fixture.Endpoint, VaultPathPrefix: prefix, RootCAs: fixture.Roots(),
 		ServerSPKISHA256: fixture.ServerSPKI, Timeout: 3 * time.Second,
-		AuditClock: dbordereffect.OpenBaoAuditClockPolicy{Source: audit, MaxSendToAudit: time.Millisecond},
-		AttestAuditClock: func(_ context.Context, query dbordereffect.OpenBaoAuditClockQuery) (dbordereffect.OpenBaoAuditClockProof, error) {
-			now := time.Now()
-			return dbordereffect.OpenBaoAuditClockProof{Query: query, MeasuredAt: now, ExpiresAt: now.Add(time.Second)}, nil
-		}}
+		AuditClock: dbordereffect.OpenBaoAuditClockPolicy{Source: audit}}
 	issuer := dbordereffect.OpenBaoBindingNativeIssuerConfig{Scope: scope, Audit: audit, VaultPathPrefix: prefix,
 		AuditDevicePath: fixture.AuditDevice, AuditEpochHMAC: fixture.AuditHMAC, ServerSPKISHA256: fixture.ServerSPKI}
 	enrollment := dbordereffect.OpenBaoBindingEnrollmentReaderConfig{Scope: scope, Audit: audit, VaultPathPrefix: prefix,
