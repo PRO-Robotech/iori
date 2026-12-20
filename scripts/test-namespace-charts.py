@@ -1017,7 +1017,10 @@ class NamespaceChartTests(unittest.TestCase):
                   "CREATE TABLE iori_db_order.effect_plans", "CREATE POLICY scoped_qualification",
                   "GRANT USAGE ON SCHEMA iori_db_order TO iori_db_order_scope_registrar",
                   "CREATE TABLE iori_openbao_lease.generations", "RESET ROLE;",
-                  "FROM iori_db_order_installer CASCADE;")
+                  "FROM iori_db_order_installer CASCADE;", "CREATE TABLE iori_db_order.scope_provider_pairs",
+                  "ADD COLUMN openbao_enrollment_generation uuid NOT NULL DEFAULT pg_catalog.gen_random_uuid()",
+                  "CREATE FUNCTION iori_db_order.confirm_scope_provider_openbao_generation",
+                  "CREATE FUNCTION iori_db_order.lookup_scope_directory")
         positions = [sql.index(token) for token in tokens]
         self.assertEqual(positions, sorted(positions))
         self.assertEqual([line for line in sql.splitlines() if line in ("BEGIN;", "COMMIT;")],
@@ -1026,6 +1029,10 @@ class NamespaceChartTests(unittest.TestCase):
         lease_body = re.sub(r"(?m)^(BEGIN|COMMIT);[ \t]*\r?$", "", lease_sql).strip()
         installer_sql = sql.split("SET LOCAL ROLE iori_db_order_installer;", 1)[1].split("RESET ROLE;", 1)[0]
         self.assertIn(lease_body, installer_sql)
+        generation_source = SOURCE / "internal/dborderowner/scope_provider_openbao_generation.sql"
+        generation_sql = generation_source.read_text(encoding="utf-8").strip()
+        self.assertEqual(sql.count(generation_sql), 1)
+        self.assertNotRegex(generation_sql, r"(?i)\b(?:CREATE|ALTER)\s+(?:ROLE|USER)\b|\bPASSWORD\b")
         for table, enrollment_check in (
             ("publications", "publication_openbao_enrollment"),
             ("effect_binding_issuances", "issuance_openbao_enrollment"),
@@ -1072,7 +1079,7 @@ class NamespaceChartTests(unittest.TestCase):
         owners = SOURCE / "internal/dborderowner"
         paths = [owners / filename for filename in (
             "schema.sql", "effects.sql", "qualification.sql", "scope_enrollment_grants.sql",
-            "scope_provider.sql", "scope_directory.sql",
+            "scope_provider.sql", "scope_provider_openbao_generation.sql", "scope_directory.sql",
         )]
         paths.append(SOURCE / "deploy/postgresql/openbao-binding-leases.sql")
         prefix = f"{item.chart}/files/kind/sql/database-order/"
@@ -1183,6 +1190,23 @@ class NamespaceChartTests(unittest.TestCase):
             FROM pg_authid AS registrar WHERE rolname = 'iori_db_order_scope_registrar';
         """)
         self.assertEqual(privileges, "t")
+        self.assertEqual(query("""
+            WITH readback AS (
+                SELECT 'iori_db_order.confirm_scope_provider_openbao_generation(
+                    text,text,text,text,text,bigint,oid,text,oid,text)'::regprocedure AS signature
+            )
+            SELECT has_function_privilege('iori_db_order_scope_registrar', signature, 'EXECUTE')
+                AND NOT has_function_privilege('iori_db_order_runtime', signature, 'EXECUTE')
+                AND NOT has_function_privilege('iori_db_order_metadata', signature, 'EXECUTE')
+                AND EXISTS (
+                    SELECT FROM pg_attribute AS attr JOIN pg_attrdef AS def
+                      ON (def.adrelid, def.adnum) = (attr.attrelid, attr.attnum)
+                    WHERE attr.attrelid = 'iori_db_order.scope_provider_pairs'::regclass
+                      AND attr.attname = 'openbao_enrollment_generation' AND attr.atttypid = 'uuid'::regtype
+                      AND attr.attnotnull AND pg_get_expr(def.adbin, def.adrelid) = 'gen_random_uuid()')
+                AND NOT EXISTS (SELECT FROM iori_db_order.scope_provider_pairs)
+            FROM readback;
+        """), "t")
         lease_wal_privileges = query("""
             SELECT rolname,
                 NOT (rolcanlogin OR rolinherit OR rolsuper OR rolbypassrls OR rolcreaterole OR rolcreatedb OR rolreplication)

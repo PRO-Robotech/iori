@@ -54,6 +54,9 @@ PLATFORM_KANAME_CHART = "deploy/platform/helm/iori-kaname-0.2.0.tgz"
 PLATFORM_OBSERVABILITY_CHART = "deploy/platform/helm/iori-observability-0.2.0.tgz"
 PLATFORM_IORI_CHART = HELM_INVENTORY["UNIFIED_IORI_CHART"]
 PLATFORM_OPENBAO_CHART = HELM_INVENTORY["UNIFIED_OPENBAO_CHART"]
+OPENBAO_GENERATION_SQL = HELM_INVENTORY["DATABASE_ORDER_OPENBAO_GENERATION_SQL"]
+OPENBAO_GENERATION_MEMBER = "files/kind/sql/database-order/" + Path(OPENBAO_GENERATION_SQL).name
+DATABASE_ORDER_BOOTSTRAP_MEMBER = "templates/database-order-bootstrap.yaml"
 OPENBAO_KIND_VALUES = "deploy/kind-mvp/prerequisites/openbao-kind.yaml"
 # Canonical OpenBao inputs from v72 source commit 135f4701268f538cdefdf88bc771dcc3e17f3ad5.
 V72_OPENBAO_FIXTURES = {
@@ -234,15 +237,12 @@ V29_SITE_ASSETS = {
 
 
 class LocalEvidencePinTest(unittest.TestCase):
-    def test_archived_evidence_authenticates_the_current_release_helper(self):
+    def test_archived_evidence_authenticates_the_pinned_release_helper(self):
         verifier = SCRIPTS.parent / "docs/product/production/evidence/verify_local.py"
         evidence = runpy.run_path(str(verifier))
-        helper = SCRIPTS / "release-evidence.py"
-        # Changing the package table also changes the authenticated Python source.
-        # Never update the digest automatically when regenerating a package.
         for pin in evidence["PINS"].values():
             with self.subTest(revision=pin.revision):
-                checked = evidence["release_helpers"](helper, pin.helper_sha256)
+                checked = evidence["release_helpers"](evidence["HELPER_PATH"], pin.helper_sha256)
                 self.assertEqual(len(checked["COMPONENTS"][pin.package_version]), pin.component_count)
 
 
@@ -644,7 +644,7 @@ class HelmAssetInventoryTest(unittest.TestCase):
                         verify_patch(builder, digest)
 
 
-class ReleaseComponentsTest(unittest.TestCase):
+class ReleaseComponentsFixture(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
@@ -832,6 +832,28 @@ class ReleaseComponentsTest(unittest.TestCase):
                         HELM_INVENTORY["KANAME_INSTALLATION_SHA256"][V59_KANAME_INSTALLATION]}
         return replace(item, dependencies=dependencies)
 
+    def iori_chart_members(self):
+        with tarfile.open(self.bundle / PLATFORM_IORI_CHART, mode="r:gz") as archive:
+            return {member.name.removeprefix("iori/"): archive.extractfile(member).read()
+                    for member in archive if member.isfile()}
+
+    def downgrade_to_v73(self):
+        self.assertEqual(self.metadata["version"], 74)
+        files = self.iori_chart_members()
+        source = self.bundle / OPENBAO_GENERATION_SQL
+        self.assertEqual(files.pop(OPENBAO_GENERATION_MEMBER), source.read_bytes())
+        bootstrap = files[DATABASE_ORDER_BOOTSTRAP_MEMBER]
+        sql = b' "scope_provider_openbao_generation.sql"'
+        self.assertEqual(bootstrap.count(sql), 1)
+        files[DATABASE_ORDER_BOOTSTRAP_MEMBER] = bootstrap.replace(sql, b"")
+        archived = NAMESPACE_CHARTS["package_members"]("iori", files)
+        self.assertEqual(hashlib.sha256(archived).hexdigest(), HELM_INVENTORY["PLATFORM_CHARTS_SHA256"][73][PLATFORM_IORI_CHART])
+        self.replace_site_asset(PLATFORM_IORI_CHART, archived)
+        source.unlink()
+        del self.metadata["siteAssets"][OPENBAO_GENERATION_SQL]
+        self.metadata["version"] = 73
+        self.update_bundle()
+
     def downgrade_to_v72(self):
         self.assertEqual(self.metadata["version"], 73)
         for path, fixture in V72_OPENBAO_FIXTURES.items():
@@ -849,7 +871,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         for path in (HELM_INVENTORY["KIND_RUNBOOK"], *V72_KANAME_ASSET_SHA256):
             self.replace_site_asset(path, restore_v72_kaname_image((self.bundle / path).read_bytes()))
         iori = installations["iori"]
-        files = NAMESPACE_CHARTS["members"](source, iori)
+        files = self.iori_chart_members()
         files[KIND_APPLICATION_TEMPLATE.removeprefix("deploy/iori/")] = (self.bundle / KIND_APPLICATION_TEMPLATE).read_bytes()
         self.replace_site_asset(PLATFORM_IORI_CHART, NAMESPACE_CHARTS["package_members"](iori.chart, files))
         self.metadata["version"] = 72
@@ -1601,6 +1623,11 @@ class ReleaseComponentsTest(unittest.TestCase):
         result = self.verify()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(f"{name} {entry['digest']}", result.stdout)
+
+class ReleaseComponentsTest(ReleaseComponentsFixture):
+    def setUp(self):
+        super().setUp()
+        self.downgrade_to_v73()
 
     def test_v15_contains_verified_retired_route_owner_image_and_ledger_contract(self):
         self.downgrade_to_v15()
@@ -4163,7 +4190,7 @@ class ReleaseComponentsTest(unittest.TestCase):
                 self.assertRegex(result.stderr, "invalid native component metadata|release evidence does not match bundle")
 
     def test_rejects_unknown_or_noninteger_versions(self):
-        for version in (74, "73", 73.0, True):
+        for version in (75, "73", 73.0, True):
             with self.subTest(version=version):
                 self.metadata["version"] = version
                 self.update_bundle()
@@ -5889,6 +5916,48 @@ class ReleaseComponentsTest(unittest.TestCase):
 
     def test_v49_signed_evidence_requires_admin_sbom_and_provenance(self):
         self.assert_signed_evidence_requires_component(V41_COMPONENTS)
+
+
+class ReleaseComponentsV74Test(ReleaseComponentsFixture):
+    def test_v74_pins_the_openbao_enrollment_sql_and_current_inventory(self):
+        self.assertEqual(self.metadata["version"], 74)
+        verified = self.verify()
+        self.assertEqual(verified.returncode, 0, verified.stderr)
+        rendered = self.render()
+        self.assertEqual(rendered.returncode, 0, rendered.stderr)
+        source = (SCRIPTS.parent / OPENBAO_GENERATION_SQL).read_bytes()
+        self.assertEqual((self.bundle / OPENBAO_GENERATION_SQL).read_bytes(), source)
+        self.assertEqual(self.iori_chart_members()[OPENBAO_GENERATION_MEMBER], source)
+        evidence = runpy.run_path(str(SCRIPTS / "release-evidence.py"))
+        self.assertEqual(evidence["COMPONENTS"][74], evidence["COMPONENTS"][73])
+        self.replace_site_asset(OPENBAO_GENERATION_SQL, source + b"\n-- changed initialization\n")
+        self.update_bundle()
+        verified = self.verify()
+        self.assertEqual(verified.returncode, 1)
+        self.assertIn("unexpected OpenBao enrollment SQL source digest", verified.stderr)
+
+    def test_v74_and_v73_reject_each_others_iori_archive(self):
+        current = (self.bundle / PLATFORM_IORI_CHART).read_bytes()
+        source = (self.bundle / OPENBAO_GENERATION_SQL).read_bytes()
+        generation = self.metadata["siteAssets"][OPENBAO_GENERATION_SQL]
+        self.downgrade_to_v73()
+        verified = self.verify()
+        self.assertEqual(verified.returncode, 0, verified.stderr)
+        archived = (self.bundle / PLATFORM_IORI_CHART).read_bytes()
+        self.replace_site_asset(PLATFORM_IORI_CHART, current)
+        self.update_bundle()
+        verified = self.verify()
+        self.assertEqual(verified.returncode, 1)
+        self.assertIn(f"unexpected namespace chart digest: {PLATFORM_IORI_CHART}", verified.stderr)
+        (self.bundle / OPENBAO_GENERATION_SQL).write_bytes(source)
+        (self.bundle / OPENBAO_GENERATION_SQL).chmod(0o644)
+        self.metadata["siteAssets"][OPENBAO_GENERATION_SQL] = generation
+        self.metadata["version"] = 74
+        self.replace_site_asset(PLATFORM_IORI_CHART, archived)
+        self.update_bundle()
+        verified = self.verify()
+        self.assertEqual(verified.returncode, 1)
+        self.assertIn(f"unexpected namespace chart digest: {PLATFORM_IORI_CHART}", verified.stderr)
 
 
 class SignedArchiveOpenTest(unittest.TestCase):

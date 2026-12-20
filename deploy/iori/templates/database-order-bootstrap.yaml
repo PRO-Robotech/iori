@@ -68,7 +68,7 @@ data:
     {{- fail "database order requires a valid installationId" }}
     {{- end }}
     SET LOCAL iori.database_order_installation_id = '{{ $.Values.installationId }}';
-    {{- range $name := list "scope_provider.sql" "scope_directory.sql" }}
+    {{- range $name := list "scope_provider.sql" "scope_provider_openbao_generation.sql" "scope_directory.sql" }}
     {{- $file := printf "files/kind/sql/database-order/%s" $name }}
     {{- required (printf "missing Kind database order contract %s" $name) ($.Files.Get $file | trim) | nindent 4 }}
     {{- end }}

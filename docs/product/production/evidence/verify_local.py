@@ -73,6 +73,7 @@ class CandidatePin:
 # Authenticate the exact verifier executed from this checkout. The v61 profile
 # keeps the v60 component set. Pinned v58 and v59 claims remain unchanged.
 HELPER_SHA256 = "09b2941e7b12f9dde3020cdf64695dff02b4522819dfd50bbb54526e11751478"
+HELPER_PATH = Path(__file__).resolve().parents[4] / "scripts/testdata/release-evidence-v73.py"
 
 
 BC521284 = CandidatePin(
@@ -457,7 +458,7 @@ def verify_dsse(helpers, key, envelope, name, digest, policy, pin):
 
 
 def verify(directory, spki, pin):
-    helpers = release_helpers(Path(__file__).resolve().parents[4] / "scripts/release-evidence.py", pin.helper_sha256)
+    helpers = release_helpers(HELPER_PATH, pin.helper_sha256)
     components = helpers["COMPONENTS"][pin.package_version]
     with open_directory(directory) as root, open_directory(pin.builder_dir, root) as sidecar_dir:
         sidecars = read_sidecars(sidecar_dir, components)

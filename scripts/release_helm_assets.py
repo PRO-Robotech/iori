@@ -248,6 +248,7 @@ KIND_BUILD_REGISTRY_SHA256 = {
     71: V71_BUILD_REGISTRY_SHA256,
     72: V72_BUILD_REGISTRY_SHA256,
     73: V73_BUILD_REGISTRY_SHA256,
+    74: V73_BUILD_REGISTRY_SHA256,
 }
 V58_HELM_ADDITIONS = (
     *(name for name in KIND_HOOK_CHARTS if "/acceptance/" in name),
@@ -293,6 +294,7 @@ V59_KIND_INSTALL_COUNT = 44
 V60_KIND_INSTALL_COUNT = 11
 # After reviewing an intentional install input change, update the corresponding pin with kind_install_plan_sha256.
 V61_KIND_INSTALL_PLAN_SHA256 = "f45a85ac3238d6d70c146cdbb584ef2ce090df56cb1b22875d7ffed912fda68b"
+V73_KIND_INSTALL_PLAN_SHA256 = "371690525942a24338f17490ee7b465e96e5d5b27c79a596e47d2465e601f5e7"
 KIND_INSTALL_PLAN_SHA256 = {
     59: "8645cff521bf4e8dee9cbed77bdba3597446eee1d9c642e5b1ec5f0728791503",
     60: "5dee57a9b37f0ac48b8ad7f06d28947a4c7e49cec7d84e763ba7b41407d0cb1c",
@@ -308,7 +310,8 @@ KIND_INSTALL_PLAN_SHA256 = {
     70: V61_KIND_INSTALL_PLAN_SHA256,
     71: V61_KIND_INSTALL_PLAN_SHA256,
     72: V61_KIND_INSTALL_PLAN_SHA256,
-    73: "371690525942a24338f17490ee7b465e96e5d5b27c79a596e47d2465e601f5e7",
+    73: V73_KIND_INSTALL_PLAN_SHA256,
+    74: V73_KIND_INSTALL_PLAN_SHA256,
 }
 V60_PLATFORM = "deploy/platform"
 V60_INSTALLATIONS_SHA256 = "b89b299c70ab13e5eeb1fe24333dc0f7644c51141b3d1aa4592f73a634b803a7"
@@ -412,6 +415,10 @@ V73_PLATFORM_CHARTS = {
     "deploy/platform/helm/iori-kaname-0.2.0.tgz": "410d5badb70039e550b74ffdb131524dfe7dbfe528afac95492643a723b5da31",
     UNIFIED_IORI_CHART: "bc8689bbf532d103feec60afef1ffa3de570d76aa626ec8e7cddc05ffe8fe0b6",
 }
+V74_PLATFORM_CHARTS = {
+    **V73_PLATFORM_CHARTS,
+    UNIFIED_IORI_CHART: "5ef17e617a1b83cad8901353c743e73e1233731a5346d51065f5475c176774d0",
+}
 PLATFORM_CHARTS_SHA256 = {
     60: V60_PLATFORM_CHARTS,
     61: V61_PLATFORM_CHARTS,
@@ -427,6 +434,7 @@ PLATFORM_CHARTS_SHA256 = {
     71: V71_PLATFORM_CHARTS,
     72: V72_PLATFORM_CHARTS,
     73: V73_PLATFORM_CHARTS,
+    74: V74_PLATFORM_CHARTS,
 }
 V62_DATABASE_ORDER_SCOPE_SQL_SHA256 = {
     "scope_enrollment_grants.sql": "b9e0bb5f7c2b81a0d0f525016394b5ce2f84f33b90d86972cd331aa0036668dd",
@@ -436,6 +444,11 @@ V62_DATABASE_ORDER_SCOPE_SQL_SHA256 = {
 V67_DATABASE_ORDER_SCOPE_SQL_SHA256 = {
     **V62_DATABASE_ORDER_SCOPE_SQL_SHA256,
     "scope_provider.sql": "0e924c59bf22e44adbe44067cae5acc7f66c7a49ce8d10e29a90efd58d72b509",
+}
+DATABASE_ORDER_OPENBAO_GENERATION_SQL = "internal/dborderowner/scope_provider_openbao_generation.sql"
+V74_DATABASE_ORDER_SCOPE_SQL_SHA256 = {
+    **V67_DATABASE_ORDER_SCOPE_SQL_SHA256,
+    "scope_provider_openbao_generation.sql": "92bd9c480a553c0bfdddffe188cf48500c118e4a60ad6bc7cbb79667a0cc8d3f",
 }
 DATABASE_ORDER_SCOPE_SQL_SHA256 = {
     62: V62_DATABASE_ORDER_SCOPE_SQL_SHA256,
@@ -450,6 +463,7 @@ DATABASE_ORDER_SCOPE_SQL_SHA256 = {
     71: V67_DATABASE_ORDER_SCOPE_SQL_SHA256,
     72: V67_DATABASE_ORDER_SCOPE_SQL_SHA256,
     73: V67_DATABASE_ORDER_SCOPE_SQL_SHA256,
+    74: V74_DATABASE_ORDER_SCOPE_SQL_SHA256,
 }
 V63_DATABASE_ORDER_WAL_SQL_SHA256 = {
     "schema.sql": "245719cf7592ff50264b9bf341173d15d06be501625e74f1499ea14133355e7d",
@@ -468,6 +482,7 @@ OPENBAO_BINDING_LEASE_SQL_SHA256 = {
     71: V65_OPENBAO_BINDING_LEASE_SQL_SHA256,
     72: V65_OPENBAO_BINDING_LEASE_SQL_SHA256,
     73: V65_OPENBAO_BINDING_LEASE_SQL_SHA256,
+    74: V65_OPENBAO_BINDING_LEASE_SQL_SHA256,
 }
 DATABASE_ORDER_SCOPE_PROVIDER_MIGRATION = "20261219010000_database_order_scope_provider.sql"
 DATABASE_ORDER_SCOPE_PROVIDER_MIGRATION_SHA256 = "32c76dda98539a5764febcd0afb7b5dbae0b1bb39252c2c11168d239a19d2405"
@@ -594,6 +609,11 @@ def verify_database_order_sql(root, version):
             if hashlib.file_digest(file, "sha256").hexdigest() != digest:
                 raise ValueError(f"unexpected OpenBao binding lease SQL source digest: {OPENBAO_BINDING_LEASE_SQL}")
         pins[source.name] = digest
+    if version >= 74:
+        source = root / DATABASE_ORDER_OPENBAO_GENERATION_SQL
+        with source.open("rb") as file:
+            if hashlib.file_digest(file, "sha256").hexdigest() != pins[source.name]:
+                raise ValueError(f"unexpected OpenBao enrollment SQL source digest: {DATABASE_ORDER_OPENBAO_GENERATION_SQL}")
 
     prefix = "iori/files/kind/sql/database-order/"
     expected = {prefix + name: digest for name, digest in pins.items()}
@@ -1262,6 +1282,8 @@ def helm_assets_for_version(version):
         assets += (KIND_CNPG_AUDIT_POLICY,)
     if version >= 71:
         assets += (DATABASE_WORKLOAD_TEMPLATE,)
+    if version >= 74:
+        assets += (DATABASE_ORDER_OPENBAO_GENERATION_SQL,)
     if version >= 53 and len(assets) != len(set(assets)):
         raise ValueError("duplicate release Helm asset")
     return assets
