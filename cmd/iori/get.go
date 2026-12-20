@@ -39,6 +39,8 @@ const getUsage = `Browse the resources available to your current identity.
   iori get revisions --env ENV_ID
   iori get revision N --env ENV_ID
   iori get revision/N --env ENV_ID
+  iori get events --for env/ENV_ID
+  iori get events --env ENV_ID
   iori get databases --env ENV_ID
   iori get database SOURCE_ID --env ENV_ID
   iori get database/SOURCE_ID --env ENV_ID
@@ -86,7 +88,7 @@ func resourceArgument(kind, value string) string {
 func parseGet(args []string, profile, commandName string) (command, error) {
 	var cmd command
 	flags := newCommandFlags(commandName)
-	var account, project, app string
+	var account, project, app, eventTarget string
 	var accountFlags, projectFlags, envFlags int
 	flags.StringVar(&cmd.profile, "profile", profile, "profile")
 	flags.StringVar(&cmd.output, "output", "table", "table, wide, name or json")
@@ -107,6 +109,7 @@ func parseGet(args []string, profile, commandName string) (command, error) {
 		envFlags++
 		return nil
 	})
+	singleStringFlag(flags, "for", &eventTarget)
 	catalogFlags(flags, &cmd.catalogPage)
 	argsOnly, err := flags.parseArgs(args, true)
 	if err != nil {
@@ -124,6 +127,8 @@ func parseGet(args []string, profile, commandName string) (command, error) {
 	formats := []string{"table", "wide", "name", "json"}
 	if commandName == "describe" {
 		formats = []string{"table", "json"}
+	} else if argsOnly[0] == "events" {
+		formats = []string{"table", "wide", "json"}
 	}
 	if err := flags.validateOutput(cmd.output, formats...); err != nil {
 		return cmd, err
@@ -160,6 +165,9 @@ func parseGet(args []string, profile, commandName string) (command, error) {
 	}
 	paged := cmd.catalogPage.Size != nil || cmd.catalogPage.Token != nil
 	kind := getResourceKind(argsOnly[0])
+	if eventTarget != "" && (commandName != "get" || kind != "events") {
+		return cmd, flags.argumentError("use --for only with iori get events")
+	}
 	if commandName == "describe" {
 		if kind == "app" {
 			if len(argsOnly) != 2 || !jwsv1.ValidApplicationID(cmd.resourceID) ||
@@ -240,6 +248,21 @@ func parseGet(args []string, profile, commandName string) (command, error) {
 			return cmd, nil
 		}
 		return cmd, errors.New(revisionUsage)
+	}
+	if kind == "events" {
+		const eventUsage = "use iori get events --for env/ENV_ID or iori get events --env ENV_ID"
+		if len(argsOnly) != 1 || suppliedAccount || suppliedProject || suppliedApp || envFlags > 1 ||
+			(eventTarget != "" && suppliedEnv) {
+			return cmd, errors.New(eventUsage)
+		}
+		if eventTarget != "" {
+			cmd.envID = positionalEnvironmentID([]string{eventTarget})
+		}
+		if !jwsv1.ValidEnvironmentID(cmd.envID) {
+			return cmd, errors.New(eventUsage)
+		}
+		cmd.name = "event list"
+		return cmd, nil
 	}
 	if kind == "database" {
 		const databaseUsage = "use iori get databases --env ENV_ID or iori get database SOURCE_ID --env ENV_ID"

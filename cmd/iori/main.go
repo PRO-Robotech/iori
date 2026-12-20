@@ -55,6 +55,7 @@ const usage = `Usage:
   iori get assignment --env ENV_ID [-o table|wide|name|json]
   iori get revisions --env ENV_ID [-o table|wide|name|json]
   iori get revision N --env ENV_ID [-o table|wide|name|json]
+  iori get events (--for env/ENV_ID | --env ENV_ID) [--page-size N] [--page-token TOKEN] [-o table|wide|json]
   iori get databases|secrets|configs --env ENV_ID [-o table|wide|name|json]
   iori get secret SECRET_ID | iori get config CONFIG_ID [-o table|wide|name|json]
   iori account create --name NAME [--intent-file PATH] [-o table|json]
@@ -329,7 +330,7 @@ func runParsedCommand(ctx context.Context, cmd command, stdout, stderr io.Writer
 		result, metadata, err = client.ListSpecRevisions(ctx, cmd.envID, int32(cmd.pageSize), cmd.pageToken)
 	case "spec show":
 		result, metadata, err = client.GetSpecRevision(ctx, cmd.envID, *revision)
-	case "audit list":
+	case "audit list", "event list":
 		result, metadata, err = client.ListAuditEvents(ctx, cmd.envID, cmd.catalogPage)
 	case "operation get":
 		result, metadata, err = client.GetOperation(ctx, cmd.operationID)
@@ -362,7 +363,7 @@ func runParsedCommand(ctx context.Context, cmd command, stdout, stderr io.Writer
 		switch cmd.name {
 		case "assignment get":
 			writeErr = writeAssignmentCatalog(stdout, cmd.output, result.(*ioriv1.AssignmentView))
-		case "app get", "env get", "app list", "env list":
+		case "app get", "env get", "app list", "env list", "event list":
 			writeErr = writeCatalogResult(stdout, stderr, cmd, result)
 		case "status":
 			writeErr = writeStatus(stdout, cmd.output, result.(*ioriv1.RevisionStatus))

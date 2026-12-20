@@ -14,7 +14,7 @@ import (
 
 const adminConsoleVerbs = "help --help -h exit put get describe wait top account member grant auth context app env copy spec operation status logs deploy apply rollback promote stop start resume secret config image web project workload audit"
 const adminConsoleSubcommands = "create status invite revoke login list get assign validate history show export update delete import grant probe resume --help -h"
-const adminConsoleGetResources = "account accounts member project projects grant grants app apps application applications env envs environment environments assignment revision revisions database databases db secret secrets config configs"
+const adminConsoleGetResources = "account accounts member project projects grant grants app apps application applications env envs environment environments assignment revision revisions events database databases db secret secrets config configs"
 
 // Echo known CLI syntax and typed resource IDs. Free-form arguments and
 // sensitive values (for example --email and --page-token) remain hidden.
@@ -157,6 +157,9 @@ func consoleEnvTarget(verb string) bool {
 
 func adminConsoleEchoFlag(verb, subcommand, flag string, partial bool) (string, bool) {
 	name := strings.TrimLeft(flag, "-")
+	if verb == "get" && subcommand == "events" && adminConsoleWord(flag, "--for", partial) {
+		return "env-ref", true
+	}
 	if verb == "auth" && subcommand == "login" && adminConsoleWord(flag, "--acr", partial) {
 		return "number", true
 	}

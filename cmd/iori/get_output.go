@@ -140,8 +140,12 @@ func writeEnvironmentSummary(out io.Writer, view *ioriv1.EnvironmentView) error 
 }
 
 func catalogRevision(view *ioriv1.EnvironmentView) string {
-	if rev := view.GetCurrent().GetRevision(); rev > 0 {
-		return strconv.FormatInt(rev, 10)
+	return catalogPositiveNumber(view.GetCurrent().GetRevision())
+}
+
+func catalogPositiveNumber(number int64) string {
+	if number > 0 {
+		return strconv.FormatInt(number, 10)
 	}
 	return ""
 }
@@ -219,6 +223,22 @@ func writeCatalogResult(out, hints io.Writer, cmd command, result proto.Message)
 			row := []string{item.GetName(), item.GetId(), item.GetRegistration(), strconv.FormatInt(item.GetVersion(), 10)}
 			if wide {
 				row = append(row, item.GetAddress().GetEnvironmentId(), catalogCreated(item.GetUpdatedAt()))
+			}
+			table.add(row...)
+		}
+	case *ioriv1.ListAuditEventsResponse:
+		table.kind = "audit event"
+		table.header = []string{"TIME (UTC)", "ACTION", "OUTCOME", "REVISION", "OPERATION ID"}
+		next = v.GetNextPageToken()
+		if wide {
+			table.header = append(table.header, "ASSIGNMENT", "REQUEST ID", "EVENT ID", "SUBJECT", "CLIENT")
+		}
+		for _, event := range v.GetAuditEvents() {
+			row := []string{catalogCreated(event.GetEventAt()), event.GetAction(), event.GetOutcome(),
+				catalogPositiveNumber(event.GetRevision()), event.GetOperationId()}
+			if wide {
+				row = append(row, catalogPositiveNumber(event.GetAssignmentGeneration()), event.GetRequestId(),
+					event.GetEventId(), event.GetSubjectId(), event.GetClientId())
 			}
 			table.add(row...)
 		}

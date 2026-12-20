@@ -197,6 +197,8 @@ func showHelp(args []string, mode helpMode, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "Read the complete current declaration as JSON for apply. Use env/ENV_ID, env ENV_ID or --env ENV_ID.")
 		fmt.Fprintln(stdout, "Use --revision N for a specific historical declaration. Use --out-file FILE to save the JSON to a private file.")
 		fmt.Fprintln(stdout, "The revision is printed separately. When editing the current declaration, pass that number as --if-revision to apply.")
+	case "audit", "audit list":
+		fmt.Fprintln(stdout, "Read one authorized page of environment audit events as JSON. Use get events --for env/ENV_ID for a table.")
 	case "copy":
 		fmt.Fprintln(stdout, "Reserve a new environment or application from an exact source revision. For an application, select the environment to place first with --from-env. Copy other environments individually.")
 		fmt.Fprintln(stdout, "For Kaname registration use the destination grants and resume with the original reservation. Save its operation ID before closing the console.")
@@ -306,6 +308,7 @@ func showEnvDiagnosticsHelp(stdout io.Writer, inside bool) {
 		prefix = ""
 	}
 	fmt.Fprintf(stdout, "Check the exact revision with %sstatus env/ENV_ID --revision N.\n", prefix)
+	fmt.Fprintf(stdout, "Read Iori audit events with %sget events --for env/ENV_ID.\n", prefix)
 	fmt.Fprintf(stdout, "Read application logs with %slogs env/ENV_ID.\n", prefix)
 	fmt.Fprintf(stdout, "With iori.observer, read ingress logs with %slogs env/ENV_ID --source ingress.\n", prefix)
 	fmt.Fprintf(stdout, "See HTTP request and 5xx rates with %stop env/ENV_ID.\n", prefix)

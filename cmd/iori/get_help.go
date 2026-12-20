@@ -114,6 +114,17 @@ Usage:
 Examples:
   iori get revisions --env env/ENV_ID -o name
   iori get revision/17 --env env/ENV_ID -o wide`,
+	"events": `List Iori audit events for one environment with readAudit permission.
+Use an exact env/ENV_ID from get envs, or use the environment ID received with a grant.
+Use --page-size N to bound the page. Read nextPageToken with -o json and pass it with --page-token TOKEN for the same environment.
+
+Usage:
+  iori get events --for env/ENV_ID
+  iori get events --env ENV_ID
+
+Examples:
+  iori get events --for env/ENV_ID -o wide
+  iori get events --env env/ENV_ID --page-size 20 -o json`,
 	"database": `List accepted PostgreSQL orders in the current declaration for one environment or show one order by SOURCE ID.
 Find ENV_ID with iori get envs --app APP_ID. Use database/SOURCE_ID with the same --env.
 Pass REQUEST ID as --database to logs db and workload grant.
@@ -173,7 +184,11 @@ func showGetHelp(topic string, inside bool, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "Unknown get resource. Use %s to see the available resources.\n", hint)
 			return 2
 		}
-		usage += "\n\n" + getOutputHelp + "\n" + getProfileHelp
+		outputHelp := getOutputHelp
+		if kind == "events" {
+			outputHelp = "Use -o table (default), -o wide or -o json."
+		}
+		usage += "\n\n" + outputHelp + "\n" + getProfileHelp
 	}
 	if inside {
 		usage = strings.ReplaceAll(usage, "iori ", "")

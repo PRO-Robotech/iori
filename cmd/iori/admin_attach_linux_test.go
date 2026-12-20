@@ -243,6 +243,7 @@ func TestAdminAttachConsoleTerminalEditsCommandsAndProtectsTypeahead(t *testing.
 		{"get apps --project project/" + projectID, "get apps --project project/" + projectID},
 		{"get envs --app=app/" + appID, "get envs --app=app/" + appID},
 		{"get revisions --env=env/" + envID, "get revisions --env=env/" + envID},
+		{"get events --for env/" + envID + " -o wide", "get events --for env/" + envID + " -o wide"},
 		{"get projects --account=account/" + password, "get projects --account=*"},
 		{"get grants --project app/" + projectID, "get grants --project *"},
 		{"get revisions --env=env/" + password, "get revisions --env=*"},

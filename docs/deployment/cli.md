@@ -808,11 +808,12 @@ rollback --env ENVIRONMENT_ID --to PREVIOUS_REVISION --wait --intent-file rollba
 promote --from-env SOURCE_ENV_ID --revision READY_REVISION --env TARGET_ENV_ID --spec target.yaml --wait --intent-file promote.intent.json
 ```
 
-Для просмотра событий окружения используйте основной вход пользователя с правом `readAudit` на этом Env. События содержат время, действие, результат и идентификаторы для сверки с операциями. При наличии `nextPageToken` подставьте его в следующий запрос к тому же окружению.
+Для просмотра событий аудита окружения используйте основной вход пользователя с правом `readAudit` на этом Env. `get events` показывает время, действие, результат и принятую операцию. Широкий формат добавляет идентификаторы запроса и события, клиента, субъекта и поколение назначения. JSON использует тот же ответ, что `audit list`. При наличии `nextPageToken` подставьте его в следующий запрос к тому же окружению.
 
 ```text
-audit list --env ENVIRONMENT_ID --page-size 20
-audit list --env ENVIRONMENT_ID --page-size 20 --page-token NEXT_PAGE_TOKEN
+get events --for env/ENVIRONMENT_ID -o wide
+get events --env env/ENVIRONMENT_ID --page-size 20 -o json
+get events --env env/ENVIRONMENT_ID --page-size 20 --page-token NEXT_PAGE_TOKEN -o json
 ```
 
 Закончив работу, введите `exit`. Консоль удаляет временный профиль, удостоверения, переданные файлы и журналы этой сессии. Сохраните нужные публичные ID и номера ревизий заранее. Оператор завершает локальный канал callback. Браузерную сессию завершайте в Kaname по правилам площадки.
