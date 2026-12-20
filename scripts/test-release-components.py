@@ -319,11 +319,14 @@ V78_PLATFORM_ADDITIONS = (
     "deploy/platform/kaname/templates/environment-withdrawal.yaml",
     "deploy/platform/kaname/templates/postgresql-ingress.yaml",
     "deploy/platform/observability/templates/_cnpg-scrapes.tpl",
+    "deploy/platform/observability/templates/_kubelet-workload-scrape.tpl",
     "deploy/platform/observability/templates/cnpg-tenant-metrics.yaml",
+    "deploy/platform/observability/templates/kubelet-workload-rbac.yaml",
     "deploy/platform/observability/templates/vmagent.yaml",
     "deploy/platform/oci-publish/templates/import-cleanup.yaml",
     "deploy/platform/openbao/templates/_native-job-signing.tpl",
     "deploy/platform/openbao/templates/certificate-publication-prerequisites.yaml",
+    "deploy/platform/openbao/templates/kind-kubelet.tpl",
     "deploy/platform/openbao/templates/kyverno-admission-pods.yaml",
     "deploy/platform/openbao/templates/platform-key-publication.yaml",
 )
@@ -333,7 +336,7 @@ V78_PLATFORM_ADDITIONS = (
 def v77_inputs():
     # Recover the sources of the last v77 candidate, including its OpenBao verifier policy.
     previous = archived_inputs(77, {})
-    return checked_inputs(previous, "e56b039ad82a14d95aada13e1cdc0a10847f701665ad5587b63f63e20d635e46")
+    return checked_inputs(previous, "f11c471651ea7837022e593365134d1f766d6b71f61cf4cba682c5b48ce7a1e2")
 
 
 @cache

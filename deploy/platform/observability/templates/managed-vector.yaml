@@ -100,6 +100,7 @@ spec:
         - name: observation-collector
           image: {{ required "managedObservations requires adapterImage" .Values.adapterImage | quote }}
           args: [observation-collector]
+          {{- if not .Values.kubeletWorkloadUsage.enabled }}
           env:
             - name: IORI_WORKLOAD_USAGE_CLUSTER_ID
               value: {{ required "managedObservations requires clusterId" .Values.clusterId | quote }}
@@ -107,6 +108,7 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.uid
+          {{- end }}
           securityContext:
             runAsNonRoot: true
             runAsUser: 65532
@@ -125,10 +127,12 @@ spec:
             - name: registry
               mountPath: /etc/iori/observations
               readOnly: true
+          {{- if not .Values.kubeletWorkloadUsage.enabled }}
             - name: cgroups
               mountPath: /var/run/iori/cgroups
               readOnly: true
               recursiveReadOnly: IfPossible
+          {{- end }}
       volumes:
         - name: vector-config
           configMap:
@@ -165,8 +169,10 @@ spec:
             items:
               - key: registry.json
                 path: registry.json
+        {{- if not .Values.kubeletWorkloadUsage.enabled }}
         - name: cgroups
           hostPath:
             path: /sys/fs/cgroup
             type: Directory
+        {{- end }}
 {{- end }}

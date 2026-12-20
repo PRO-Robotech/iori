@@ -254,7 +254,7 @@ V77_BUILD_REGISTRY_SHA256 = {
 }
 V78_BUILD_REGISTRY_SHA256 = {
     **{path: pin for path, pin in V77_BUILD_REGISTRY_SHA256.items() if path not in STANDALONE_HTTPS_ISSUER_ASSETS},
-    "deploy/kind-mvp/prerequisites/kind-openbao.yaml": "cbe9232601788a39ff068f92517ccb93595cee91747e1f7e52fec211062732f8",
+    "deploy/kind-mvp/prerequisites/kind-openbao.yaml": "53f1ace4c719fcd0034e38688ae00fc432c34b5f42f969fe709e7273bddb92fd",
     "deploy/iori/templates/_database-workload.tpl": "b2f0a0bfac2229b5e5ce0c542633f9adb9f31c35c36e78af180295a7d1068da4",
     "deploy/kind-mvp/prerequisites/helm/bao-certificates/files/inventory.yaml": "ab1cc21f22e729d18a2327a464e912b680568c0f583237cd23732533a72774ae",
     "deploy/kind-mvp/prerequisites/node/openbao-runtime.json": "f4cb89dae48555e02039430cb756800b5b0ac69f8f85afc4a95c09147b7cf406",
@@ -395,7 +395,7 @@ KIND_INSTALL_PLAN_SHA256 = {
     75: "6153417cb1082686707757ca29e78070ece274ce66e51f449a280badc9d5fa86",
     76: "6153417cb1082686707757ca29e78070ece274ce66e51f449a280badc9d5fa86",
     77: "8bb16779ff496598ee6ad8140c63f2338a505d8dc5d57a5ca2c0000824b60470",
-    78: "9c52ae0dbc0b3f242081c05750d713b2c9e3676d5e6c5a71f966db05e426fca0",
+    78: "041986d8fa3231a726db7ba573c99efaa4c5c4321a2ac8069fc0dee22aa95dcf",
 }
 V60_PLATFORM = "deploy/platform"
 PLATFORM_INSTALLATIONS = f"{V60_PLATFORM}/installations.json"
@@ -536,15 +536,15 @@ V77_PLATFORM_CHARTS = {
 V78_PLATFORM_CHARTS = {
     **V77_PLATFORM_CHARTS,
     "deploy/platform/helm/iori-trust-manager-0.2.0.tgz": "70ccb228fda53d9295d1290a7d061770115f3b5df291b314e60d055e5ed53d68",
-    "deploy/platform/helm/iori-openbao-0.2.0.tgz": "53d467f5d0127aa0a8afe4b6c935b887baeea102dc62a963047d01a7a4fe4adb",
+    "deploy/platform/helm/iori-openbao-0.2.0.tgz": "ed8968953dc57834cddac49d05373d1b52d8b1630e8cc1dfb7762661de15cd78",
     "deploy/platform/helm/iori-cnpg-0.2.0.tgz": "4afeaba25f22c72e3792034cecfcc3115872c386af21f014a6421a6ce4a6d0d4",
     "deploy/platform/helm/iori-zot-0.2.0.tgz": "3a5586698b54e3355634aa280583f2637438d0ad1694f7c5cf82bee254f9c33f",
     "deploy/platform/helm/iori-envoy-0.2.0.tgz": "a9bb0658e176db6a1ff5ed5a7ab03739b504f28b326b209bdd1df356f52f566a",
-    "deploy/platform/helm/iori-observability-0.2.0.tgz": "69a82b9d5abb94154f22ac1e23d0822852fdeab0b788728eb5cae0f01b3d39bc",
+    "deploy/platform/helm/iori-observability-0.2.0.tgz": "819de880729a4ec6bb66b768074429780b8abeed29ef8113d9f3f17b46f95a94",
     "deploy/platform/helm/iori-kyverno-0.2.0.tgz": "45f41475b2da7a486ce8635f41d2edd4b90884b12970d092cb00ab569b76a9d0",
     "deploy/platform/helm/iori-kaname-0.2.0.tgz": "4510319dba3b21bcb07e820e0ff56b93b980339cab83bedbd9d25c539c014092",
     "deploy/platform/helm/iori-oci-publish-0.2.0.tgz": "67f6a038767419a6a77a5db238f5d0355193bb4d5121ed53272395e29921dae3",
-    "deploy/platform/helm/iori-0.2.0.tgz": "552f944a189b4f134a20f9b3b654ffd6491f4f87a802f6b09e08388602594adc",
+    "deploy/platform/helm/iori-0.2.0.tgz": "8c301f931f665c277ab82123b7b7843fcb1494ed7b181e7db6937c56c26fdaa0",
 }
 PLATFORM_CHARTS_SHA256 = {
     60: V60_PLATFORM_CHARTS,

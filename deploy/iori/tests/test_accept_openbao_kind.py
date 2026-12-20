@@ -133,9 +133,10 @@ class AdmissionTransportTest(unittest.TestCase):
         self.source = "prt-iori/tls-iori-controller-admission-server"
         self.configs = []
         for kind, paths in (
-            ("MutatingWebhookConfiguration", ["/mutate"]),
+            ("MutatingWebhookConfiguration", ["/mutate", "/mutate/native-job-pod"]),
             ("ValidatingWebhookConfiguration", ["/validate", "/validate/native-create",
                                                   "/validate/native-update", "/validate/native-material-create",
+                                                  "/validate/native-job", "/validate/native-job-pod",
                                                   "/validate/managed-https-create"]),
         ):
             self.configs.append({
@@ -1049,6 +1050,26 @@ class DatabaseAcceptanceTest(unittest.TestCase):
                 acceptance.verify_database_certificate(cluster, uid, live, dict(cert, spec=dict(cert["spec"], **change)))
         with self.assertRaises(acceptance.AcceptanceFailure):
             acceptance.verify_database_certificate(cluster, "other", live, cert)
+        live["spec"]["certificates"].update(clientCASecret="iori-cnpg-server-ca", replicationTLSSecret=cluster + "-replication-tls")
+        clients = []
+        for suffix in ("replication", "migration-broker"):
+            name = cluster + "-" + suffix
+            client = deepcopy(cert)
+            client["metadata"]["name"] = client["spec"]["secretName"] = name + "-tls"
+            client["spec"].pop("dnsNames")
+            client["spec"]["issuerRef"]["name"] = "bao-iori-cnpg-" + suffix + "-client"
+            client["spec"].update(commonName=name, usages=["digital signature", "client auth"])
+            clients.append(client)
+        self.assertEqual(acceptance.verify_database_clients(cluster, live, cert, clients), clients)
+        for wrong in (clients[1:], [*clients, clients[0]]):
+            with self.assertRaises(acceptance.AcceptanceFailure):
+                acceptance.verify_database_clients(cluster, live, cert, wrong)
+        for key,value in (("commonName","another"),("usages",["server auth"]),("secretName",secret),
+                          ("issuerRef", clients[1]["spec"]["issuerRef"]),("dnsNames",["foreign"])):
+            altered=deepcopy(clients)
+            altered[0]["spec"][key]=value
+            with self.assertRaises(acceptance.AcceptanceFailure):
+                acceptance.verify_database_clients(cluster, live, cert, altered)
 
     def test_mismatched_grant_readback_cannot_publish_references(self):
         for changed in (dict(databaseVersion="initial-2"), dict(serviceAccountId="sva" + "7" * 17),

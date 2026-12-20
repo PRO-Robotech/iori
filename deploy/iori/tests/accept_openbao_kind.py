@@ -1391,6 +1391,36 @@ def verify_database_certificate(cluster, uid, live, certificate):
             "unconfirmed PostgreSQL server certificate")
 
 
+def verify_database_clients(cluster, live, server, items):
+    # The server profile was verified independently. Client credentials have
+    # distinct issuers and never inherit its DNS identity or serverAuth usage.
+    tls = live["spec"]["certificates"]
+    require(tls.get("clientCASecret") == "iori-cnpg-server-ca"
+            and tls.get("replicationTLSSecret") == cluster + "-replication-tls",
+            "PostgreSQL must use the installed replication client and CA")
+    verified = []
+    for suffix, issuer in TENANT_DATABASE_CLIENTS.items():
+        common_name = cluster + "-" + suffix
+        name = common_name + "-tls"
+        matches = [item for item in items if item["metadata"].get("namespace") == "prt-cnpg"
+                   and item["metadata"]["name"] == name]
+        require(len(matches) == 1, "missing or duplicate tenant PostgreSQL client")
+        client, = matches
+        meta = client["metadata"]
+        expected = dict(server["spec"], secretName=name, commonName=common_name,
+                        issuerRef={"name": issuer, "kind": "Issuer", "group": "cert-manager.io"},
+                        usages=["digital signature", "client auth"])
+        del expected["dnsNames"]
+        require(client["kind"] == "Certificate" and not meta.get("deletionTimestamp")
+                and meta.get("generation") == 1 and meta.get("labels") == {"app.kubernetes.io/managed-by": "iori-controller"}
+                and client["spec"] == expected
+                and any(c.get("type") == "Ready" and c.get("status") == "True" and c.get("observedGeneration") == 1
+                        for c in client.get("status", {}).get("conditions", [])),
+                "unconfirmed PostgreSQL client certificate")
+        verified.append(client)
+    return verified
+
+
 def web_spec(image, *, updated=False, observation=False):
     marker = "iori-next2" if updated else "iori-ready"
     port = 8081 if updated else 8080
@@ -1472,7 +1502,10 @@ CERTIFICATE_BINDINGS_SHA256 = "d272c4a2e092f8bfd674c906446035dc008ca7a5352b066da
 
 
 DATABASE_CERTIFICATE_BINDINGS_SHA256 = "eea64d43725d8c08b05f866ee5f58cc4cbd2ee6669ff48da9fbe4517a5264e5d"
+NATIVE_JOB_CERTIFICATE_BINDINGS_SHA256 = "ca6119700c579f542925e8903f537d5ccf9f2dfffefe072a8f35ad340a9136ae"
 TENANT_DATABASE_ISSUER = ("prt-cnpg", "bao-iori-cnpg-tenant-server")
+TENANT_DATABASE_CLIENTS = {"replication": "bao-iori-cnpg-replication-client",
+                           "migration-broker": "bao-iori-cnpg-migration-broker-client"}
 
 
 def certificate_bindings_digest(items):
@@ -2621,14 +2654,18 @@ def verify_trust_manager_identity(pair):
                     "unexpected trust-manager webhook certificate profile")
 
 
-def verify_installed_certificates(items, managed=None, *, database=False):
+def verify_installed_certificates(items, managed=None, *, database=False, native_jobs=True):
     counts = {"prt-iori": 34, "prt-kaname": 10, "prt-openbao": 7, "prt-envoy": 4,
               "prt-cnpg": 1, "prt-zot": 1, "prt-oci-publish": 3, "prt-observability": 2, "prt-kyverno": 2}
     if database:
         counts.update({"prt-iori": 51, "prt-cnpg": 9, "prt-openbao": 10})
-    total = sum(counts.values())
     unbound = {TENANT_DATABASE_ISSUER} if database else set()
     expected_digest = DATABASE_CERTIFICATE_BINDINGS_SHA256 if database else CERTIFICATE_BINDINGS_SHA256
+    if database and native_jobs:
+        counts.update({"prt-iori": 52, "prt-openbao": 11})
+        unbound.update(("prt-cnpg", name) for name in TENANT_DATABASE_CLIENTS.values())
+        expected_digest = NATIVE_JOB_CERTIFICATE_BINDINGS_SHA256
+    total = sum(counts.values())
     issuers, references, leaves, outputs = set(), set(), set(), set()
     system, dynamic, trust_manager = [], [], []
     for obj in items:
@@ -2707,10 +2744,10 @@ MANAGED_HTTPS_ADMISSION_RULES = [
     )
 ]
 ADMISSION_PATHS = {
-    "MutatingWebhookConfiguration": {"/mutate"},
+    "MutatingWebhookConfiguration": {"/mutate", "/mutate/native-job-pod"},
     "ValidatingWebhookConfiguration": {
         "/validate", "/validate/native-create", "/validate/native-update", "/validate/native-material-create",
-        MANAGED_HTTPS_ADMISSION_PATH,
+        "/validate/native-job", "/validate/native-job-pod", MANAGED_HTTPS_ADMISSION_PATH,
     },
 }
 
@@ -3260,6 +3297,8 @@ class Acceptance:
                        and obj["metadata"].get("name") == cluster + "-server-tls"]
             require(len(matches) == 1, "missing or ambiguous tenant PostgreSQL certificate")
             verify_database_certificate(cluster, uid, live, matches[0])
+            for client in verify_database_clients(cluster, live, matches[0], certificates):
+                certificates.remove(client)
             certificates.remove(matches[0])
         if managed_https_routes:
             managed = expected_managed_https_certificates(lambda *args: self.read_kube("get", *args), managed_https_routes)

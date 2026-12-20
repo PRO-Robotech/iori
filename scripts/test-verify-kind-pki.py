@@ -718,6 +718,64 @@ class TrustManagerWebhookTest(unittest.TestCase):
             self.verify()
 
 
+class KubeletMetricsTest(unittest.TestCase):
+    def setUp(self):
+        self.uid = "12345678-abcd-4234-abcd-123456789abc"
+        self.target = ("test-control-plane", "node-uid", "172.18.0.2:10250")
+        self.cgroup = ("/kubelet.slice/kubelet-kubepods.slice/kubelet-kubepods-burstable.slice/"
+                       "kubelet-kubepods-burstable-pod" + self.uid.replace("-", "_") + ".slice")
+        labels = {"id": self.cgroup, "pod_uid": self.uid, "node_name": self.target[0],
+                  "cluster_id": "iori-kind", "kubelet_endpoint": self.target[2]}
+        self.rows = [{"metric": dict(labels, __name__=name), "timestamps": [55000, 65000], "values": values}
+                     for name, values in zip(PKI.CADVISOR_SERIES, ([2.3, 3.1], [4096, 8192], [25, 25]), strict=True)]
+
+    def observed(self, rows, end=70000):
+        raw = b"\n".join(json.dumps(row).encode() for row in rows)
+        return PKI.cadvisor_observed(raw, self.target, {self.uid}, 50000, end)
+
+    def test_requires_two_fresh_complete_scrapes_without_counter_or_start_reset(self):
+        self.assertTrue(self.observed(self.rows))
+        self.assertFalse(self.observed(self.rows[1:]))
+        self.assertFalse(self.observed(self.rows, 100000))
+        for i, values in enumerate(([4, 2], [4096, 0], [25, 26])):
+            changed = deepcopy(self.rows)
+            changed[i]["values"] = values
+            self.assertFalse(self.observed(changed))
+
+    def test_rejects_a_different_identity_leaf_container_and_ambiguous_sample(self):
+        for field, value in (("id", self.cgroup + "/cri-containerd-id.scope"), ("pod_uid", "other"),
+                             ("kubelet_endpoint", "172.18.0.3:10250"), ("node_name", "other"), ("cluster_id", "other")):
+            changed = deepcopy(self.rows)
+            changed[0]["metric"][field] = value
+            with self.assertRaises(FAILURE):
+                self.observed(changed)
+        with self.assertRaises(FAILURE):
+            self.observed(self.rows + [dict(self.rows[0], values=[0, 3])])
+
+    def test_requires_the_installed_node_and_verified_https(self):
+        name, uid, _ = self.target
+        meta = {"name": name, "uid": uid}
+        env = [{"name": "IORI_KIND_KUBELET_NODE", "value": name}, {"name": "IORI_KIND_KUBELET_NODE_UID", "value": uid}]
+        pod = {"containers": [{"name": "agent"}], "initContainers": [{"name": "controller", "env": env}]}
+        tls = {"caFile": "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"}
+        node = {"metadata": meta, "status": {"addresses": [{"type": "InternalIP", "address": "172.18.0.2"},
+                {"type": "Hostname", "address": name}], "daemonEndpoints": {"kubeletEndpoint": {"Port": 10250}}}}
+        rows = {
+            ("nodes",): {"items": [node]},
+            ("deployment", "openbao-platform-controller", "-n", "prt-openbao"): {"spec": {"template": {"spec": pod}}},
+            ("vmnodescrapes.operator.victoriametrics.com", "iori-kubelet-workload-usage", "-n", "prt-observability"): {
+                "spec": {"scheme": "https", "path": "/metrics/cadvisor", "tlsConfig": tls,
+                         "bearerTokenFile": "/var/run/secrets/kubernetes.io/serviceaccount/token"}},
+        }
+        def read(*args):
+            return rows[args]
+        self.assertEqual(PKI.kind_kubelet_target(read), self.target)
+        with mock.patch.dict(meta, uid="replacement"), self.assertRaises(FAILURE):
+            PKI.kind_kubelet_target(read)
+        with mock.patch.dict(tls, insecureSkipVerify=True), self.assertRaises(FAILURE):
+            PKI.kind_kubelet_target(read)
+
+
 class CNPGMetricsTest(unittest.TestCase):
     def setUp(self):
         self.targets = {

@@ -9,6 +9,8 @@ import json
 import os
 from pathlib import Path
 import runpy
+import sys
+from unittest.mock import patch
 import unittest
 
 import yaml
@@ -242,8 +244,43 @@ class NativeJobRuntimeRenderTests(NATIVE["KindNativeDatabaseRenderTests"]):
         runtime = rendered["ConfigMap", "iori-cnpg-qualification-runtime"]["data"]
         self.assertEqual(json.loads(runtime["migration-broker.json"]), {"version": 1, "recipientUid": delivery["brokerHolder"]["recipientUid"],
                                                                        "openBaoServerSpkiSha256": NATIVE["pin"]("openbao-server")})
+        tenant, = [json.loads(doc["data"]["cnpg.json"]) for (kind, name), doc in rendered.items()
+                   if kind == "ConfigMap" and name.startswith("iori-database-workload-material-")]
+        self.export("IORI_TEST_NATIVE_JOB_V3_PROFILE_DIR",
+                    {"delivery-holder": self.delivery_config(rendered), "cnpg-holder": tenant})
+        self.assert_migration_inventory(bao, cnpg, rendered)
         del documents[path]
         self.render_database_qualification(values, error=f"migrationBrokerCustody requires the installed {namespace}/{name} policy")
+
+    def assert_migration_inventory(self, bao, cnpg, rendered):
+        with patch.object(sys, "path", [str(HERE.parent / "deploy/iori/tests"), *sys.path]):
+            import test_accept_openbao_kind as profiles
+        system = [item for item in profiles.installed_profile()
+                  if item["metadata"]["namespace"] not in {"prt-openbao", "prt-iori", "prt-cnpg"}]
+        for resources in (bao, cnpg, rendered):
+            for (kind, *_), original in resources.items():
+                if kind in ("Issuer", "Certificate"):
+                    obj = deepcopy(original)
+                    obj["metadata"]["generation"] = 1
+                    obj["status"] = {"conditions": [{"type": "Ready", "status": "True", "observedGeneration": 1}]}
+                    system.append(obj)
+        accepted = profiles.acceptance.verify_installed_certificates(system, database=True)
+        self.assertEqual(sum(item["kind"] == "Certificate" for item in accepted), 94)
+        self.assertEqual(sum(item["kind"] == "Issuer" for item in accepted), 97)
+        for removed in ("tls-openbao-platform-to-iori-postgres-client", APPROVAL_SECRET,
+                        "bao-iori-cnpg-migration-broker-client", "bao-iori-cnpg-replication-client"):
+            with self.subTest(removed=removed), self.assertRaises(profiles.acceptance.AcceptanceFailure):
+                profiles.acceptance.verify_installed_certificates([x for x in system if x["metadata"]["name"] != removed],
+                                                                 database=True)
+        configs = []
+        for kind in profiles.acceptance.ADMISSION_PATHS:
+            config = deepcopy(rendered[kind, "iori-controller-native-create"])
+            for hook in config["webhooks"]:
+                hook["clientConfig"]["caBundle"] = "cm9vdA=="
+                hook.setdefault("namespaceSelector", {})
+                hook.setdefault("objectSelector", {})
+            configs.append(config)
+        profiles.acceptance.verify_admission_bundles(configs, "root")
 
     def assert_migration_key_projections(self, original, rendered):
         self.assertNotIn(("Certificate", APPROVAL_SECRET), original)

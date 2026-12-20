@@ -69,6 +69,20 @@ class ManagedObservationCollectorTests(unittest.TestCase):
     def managed_resources(self):
         return self.render("observability", values={"managedObservations": True})
 
+    def test_cadvisor_collects_without_a_second_resource_reader_or_node_mount(self):
+        docs = self.render("observability", values={"managedObservations": True, "kubeletWorkloadUsage": {"enabled": True}})
+        pod = docs["DaemonSet", NAME]["spec"]["template"]["spec"]
+        self.assertEqual([c["name"] for c in pod["containers"]], ["vector", "observation-collector"])
+        self.assertNotIn("cgroups", {v["name"] for v in pod["volumes"]})
+        self.assertFalse(any(v.get("hostPath", {}).get("path", "").startswith("/sys") for v in pod["volumes"]))
+        collector = pod["containers"][1]
+        self.assertFalse(collector.get("env"))
+        self.assertEqual(collector["volumeMounts"], [
+            {"name": "registry", "mountPath": "/etc/iori/observations", "readOnly": True}])
+        query = docs["Deployment", "iori-observability-query"]["spec"]["template"]["spec"]["containers"]
+        self.assertTrue(any(e.get("name") == "IORI_WORKLOAD_USAGE_CLUSTER_ID" and e.get("value") == "iori-kind"
+                            for c in query for e in c.get("env", [])))
+
     def test_release_renders_one_compatible_and_scoped_collector(self):
         docs = self.managed_resources()
         daemonset, = [doc for (kind, _), doc in docs.items() if kind == "DaemonSet"]

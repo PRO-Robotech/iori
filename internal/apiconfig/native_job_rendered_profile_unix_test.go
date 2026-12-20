@@ -69,20 +69,41 @@ func TestNativeJobMigrationRenderedProfileUsesTheInstalledAuthorities(t *testing
 	if dir == "" {
 		t.Skip("requires the fixture's rendered V3 delivery profile")
 	}
-	cfg := readNativeJobRenderedProfile(t, dir, "delivery-v3", func(cfg *workloadDeliveryOwnerConfiguration, raw []byte) error {
+	for _, profile := range []string{"v3", "holder"} {
+		t.Run(profile, func(t *testing.T) { checkMigrationProfile(t, dir, profile) })
+	}
+}
+
+func checkMigrationProfile(t *testing.T, dir, profile string) {
+	cfg := readNativeJobRenderedProfile(t, dir, "delivery-"+profile, func(cfg *workloadDeliveryOwnerConfiguration, raw []byte) error {
 		return cfg.installedPublicReferences().resolveWithLoader(raw, func() (map[string]string, error) { return publicPinFixture(22), nil })
 	})
-	cnpg := readNativeJobRenderedProfile[assignmentDatabaseCNPGFile](t, dir, "cnpg-v3", nil)
+	cnpg := readNativeJobRenderedProfile[assignmentDatabaseCNPGFile](t, dir, "cnpg-"+profile, nil)
 	if err := cfg.validate(); err != nil {
 		t.Fatal(err)
 	}
 	migration := cfg.NativeJobMigration
 	if migration == nil || cnpg.Migration == nil || !cnpg.Kubernetes.ManagedQualification ||
 		!jwsv1.ValidJTI(cnpg.Migration.BootstrapUID) || migration.Stage.Owner.PeerURI != cnpgMigrationStageServerURI ||
-		migration.DatabaseProof.Owner.Origin != nativeMigrationDatabaseOrigin || migration.DatabaseProof.Owner.PeerURI != nativeMigrationDatabaseURI ||
-		migration.DatabaseProof.Owner.TLS == migration.Stage.Owner.TLS || migration.Capture.Owner.TLS != migration.Stage.Owner.TLS ||
+		migration.CentralDatabaseProof == nil || migration.DatabaseProof != (NativeCNPGMigrationEndpoint{}) ||
+		migration.CentralDatabaseProof.Owner.Origin != cnpgKindWriterFenceOrigin ||
+		migration.CentralDatabaseProof.Owner.PeerURI != cnpgKindWriterFenceServer ||
+		migration.CentralDatabaseProof.Owner.TLS != migration.Stage.Owner.TLS ||
+		migration.CentralDatabaseProof.APIServerUID != "9357e202-59a3-4fbc-be29-c1fa293cbea9" ||
+		migration.CentralDatabaseProof.ClientPinsUID != "c8f18ee7-babd-4dde-ace6-14e128425d56" ||
 		migration.Lease.WAL != cfg.NativeObservation.WAL {
-		t.Fatal("the rendered migration profile does not join the installed authorities")
+		t.Fatal("the migration must use the installed central API, pin directory and Job WAL authority")
+	}
+	if profile == "holder" {
+		h := migration.BrokerHolder
+		if h == nil || migration.Capture != (NativeCNPGMigrationEndpoint{}) || cnpg.Kubernetes.ServerCA == nil ||
+			h.RecipientUID != cnpg.Kubernetes.QualifierUID || h.CADERSHA256 != cnpg.Kubernetes.ServerCA.RootDERSHA256 ||
+			!validMaterialPath(h.PublicCAFile) {
+			t.Fatal("migration must stay with the confirmed credential holder")
+		}
+	} else if migration.BrokerHolder != nil || migration.Capture.Owner.Origin != cnpgKindReaderOrigin ||
+		migration.Capture.Owner.TLS != migration.Stage.Owner.TLS {
+		t.Fatal("unexpected V3 credential owner")
 	}
 	for _, tc := range []struct {
 		name string
@@ -93,6 +114,19 @@ func TestNativeJobMigrationRenderedProfileUsesTheInstalledAuthorities(t *testing
 		}},
 		{"borrowed issuance role", func(c *workloadDeliveryOwnerConfiguration, p *NativeCNPGJobMigrationConfig) {
 			p.Lease.Database = c.JobIssuance.Database
+		}},
+		{"mixed direct and central database proof", func(_ *workloadDeliveryOwnerConfiguration, p *NativeCNPGJobMigrationConfig) {
+			p.DatabaseProof = p.Stage
+		}},
+		{"other API installation", func(_ *workloadDeliveryOwnerConfiguration, p *NativeCNPGJobMigrationConfig) {
+			central := *p.CentralDatabaseProof
+			central.APIServerUID = ""
+			p.CentralDatabaseProof = &central
+		}},
+		{"misdirected database proof", func(_ *workloadDeliveryOwnerConfiguration, p *NativeCNPGJobMigrationConfig) {
+			central := *p.CentralDatabaseProof
+			central.Owner.Origin = p.Stage.Owner.Origin
+			p.CentralDatabaseProof = &central
 		}},
 		{"other WAL authority", func(_ *workloadDeliveryOwnerConfiguration, p *NativeCNPGJobMigrationConfig) {
 			p.Lease.WAL.Owner.Origin = "https://other.iori.test"

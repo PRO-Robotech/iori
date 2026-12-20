@@ -56,6 +56,24 @@ func (p NativeCNPGMigrationEndpoint) load(timeout time.Duration) (ownerhttp.Conf
 	return transport, nil
 }
 
+// Validate the selected authority before opening the lease writer or reading the
+// local credentials. The broker receives the order and observations from Iori.
+func (cfg NativeCNPGJobMigrationConfig) validMigrationReaders() bool {
+	central := cfg.CentralDatabaseProof
+	if cfg.BrokerHolder != nil && (central == nil || cfg.Capture != (NativeCNPGMigrationEndpoint{}) ||
+		!jwsv1.ValidJTI(cfg.BrokerHolder.RecipientUID) || !validMaterialPath(cfg.BrokerHolder.PublicCAFile)) {
+		return false
+	}
+	if central == nil {
+		return cfg.DatabaseProof.Owner.Origin == nativeMigrationDatabaseOrigin && cfg.DatabaseProof.Owner.PeerURI == nativeMigrationDatabaseURI
+	}
+	return cfg.DatabaseProof == (NativeCNPGMigrationEndpoint{}) &&
+		central.Owner.Origin == cnpgKindWriterFenceOrigin && central.Owner.PeerURI == cnpgKindWriterFenceServer &&
+		jwsv1.ValidJTI(central.APIServerUID) && jwsv1.ValidJTI(central.ClientPinsUID) &&
+		central.APIServerUID != central.ClientPinsUID && central.Owner.TLS == cfg.Stage.Owner.TLS &&
+		(cfg.BrokerHolder != nil || cfg.Capture.Owner.TLS == central.Owner.TLS)
+}
+
 // OpenNativeCNPGJobMigrationDelivery attaches the installed migration ports to
 // the existing delivery process and keeps retiring leases after a Pod exits.
 // The resolved native Job observer supplies the live Job evidence.
@@ -69,7 +87,7 @@ func OpenNativeCNPGJobMigrationDelivery(ctx context.Context, cfg NativeCNPGJobMi
 	if cfg.BrokerHolder != nil {
 		files = append(files, cfg.BrokerHolder.PublicCAFile)
 	}
-	if ctx == nil || ctx.Err() != nil || waitNetwork == nil || !distinctAssignmentDatabaseFiles(nil, files...) ||
+	if ctx == nil || ctx.Err() != nil || waitNetwork == nil || !cfg.validMigrationReaders() || !distinctAssignmentDatabaseFiles(nil, files...) ||
 		cfg.Stage.Owner.Origin != "https://"+cnpgMigrationStageHost+cnpgMigrationStageAddress ||
 		cfg.Stage.Owner.PeerURI != cnpgMigrationStageServerURI {
 		return nil, nil, dborderowner.ErrInvalid
@@ -78,8 +96,6 @@ func OpenNativeCNPGJobMigrationDelivery(ctx context.Context, cfg NativeCNPGJobMi
 		if cfg.Capture.Owner.Origin != cnpgKindReaderOrigin || cfg.Capture.Owner.PeerURI != "spiffe://iori-kind.local/owners/iori-cnpg-qualification-capture" {
 			return nil, nil, dborderowner.ErrInvalid
 		}
-	} else if cfg.Capture != (NativeCNPGMigrationEndpoint{}) || cfg.CentralDatabaseProof == nil {
-		return nil, nil, dborderowner.ErrDenied
 	}
 	cnpg, err := LoadAssignmentDatabaseCNPG(cfg.CNPGFile)
 	if err != nil {

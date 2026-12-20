@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from hashlib import sha256
 import http.client
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -101,6 +102,7 @@ IORI_LISTENERS = (
     )),
 )
 DATABASE_CERTIFICATE_ROLES = {"client": 53, "server": 22, "peer": 3, "signer": 13, "ca": 1}
+NATIVE_JOB_CERTIFICATE_ROLES = dict(DATABASE_CERTIFICATE_ROLES, client=54, signer=14)
 POD_FORWARD_READY = re.compile(rb"(?m)^Forwarding from 127\.0\.0\.1:([0-9]+) -> ([0-9]+)\r?\n")
 
 
@@ -415,7 +417,7 @@ def verify(objects, requests, public, managed=None):
     leaves[INITIAL_SERVER].verify_directly_issued_by(leaves[BOOTSTRAP])
     require(len(authorities) == len(set(authorities.values())) == 24 and
             not key_set.intersection(authorities.values()), "intermediate key reuse or unexpected issuer count")
-    require(count == DATABASE_CERTIFICATE_ROLES, "unexpected certificate roles")
+    require(count == NATIVE_JOB_CERTIFICATE_ROLES, "unexpected certificate roles")
     print(f"PASS {len(certs)} signed requests, {len(leaves)} distinct keys, {len(authorities)} intermediates, "
           f"{len(leaves) - 2} OpenBao leaves and 2 bootstrap certificates")
     return leaves, root
@@ -692,8 +694,92 @@ def cnpg_metrics_observed(raw, targets, start, end):
     return bool(targets)
 
 
+def kind_kubelet_target(read):
+    nodes = read("nodes")["items"]
+    require(len(nodes) == 1, "expected the pinned Kind control plane")
+    node, = nodes
+    meta, status = node["metadata"], node["status"]
+    addresses = [a["address"] for a in status["addresses"] if a["type"] == "InternalIP"]
+    require(len(addresses) == 1 and len(status["addresses"]) == 2 and
+            {"type": "Hostname", "address": meta["name"]} in status["addresses"] and
+            status["daemonEndpoints"]["kubeletEndpoint"]["Port"] == 10250 and not meta.get("deletionTimestamp"),
+            "unexpected kubelet address")
+    pod = read("deployment", "openbao-platform-controller", "-n", "prt-openbao")["spec"]["template"]["spec"]
+    controller, = [c for c in pod.get("initContainers", []) + pod["containers"] if c["name"] == "controller"]
+    env = {e["name"]: e.get("value") for e in controller["env"] if e["name"].startswith("IORI_KIND_KUBELET_")}
+    require(env == {"IORI_KIND_KUBELET_NODE": meta["name"], "IORI_KIND_KUBELET_NODE_UID": meta["uid"]},
+            "kubelet differs from the Node pinned at installation")
+    scrape = read("vmnodescrapes.operator.victoriametrics.com", "iori-kubelet-workload-usage",
+                  "-n", "prt-observability")["spec"]
+    tls = scrape["tlsConfig"]
+    require(scrape.get("scheme") == "https" and scrape.get("path") == "/metrics/cadvisor" and
+            tls.get("caFile") == "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt" and
+            not tls.get("insecureSkipVerify") and not tls.get("serverName") and
+            scrape.get("bearerTokenFile") == "/var/run/secrets/kubernetes.io/serviceaccount/token",
+            "vmagent must verify the serving certificate at the kubelet address")
+    return meta["name"], meta["uid"], addresses[0] + ":10250"
+
+
+CADVISOR_SERIES = ("iori_cadvisor_pod_cpu_usage_seconds_total", "iori_cadvisor_pod_memory_working_set_bytes",
+                   "iori_cadvisor_pod_start_time_seconds")
+
+
+def cadvisor_observed(raw, target, pods, start, end):
+    node, _, endpoint = target
+    samples, roots = {}, {}
+    for line in raw.splitlines():
+        row = json.loads(line)
+        labels = row["metric"]
+        uid, metric, cg = labels.get("pod_uid"), labels["__name__"], labels.get("id")
+        require(uid in pods and metric in CADVISOR_SERIES and
+                (labels.get("cluster_id"), labels.get("node_name"), labels.get("kubelet_endpoint")) ==
+                ("iori-kind", node, endpoint), "cAdvisor returned an unexpected metric source")
+        parent = "/kubelet.slice/kubelet-kubepods.slice/"
+        suffix = "-pod" + uid.replace("-", "_") + ".slice"
+        require(cg in {parent + "kubelet-kubepods" + suffix,
+                       parent + "kubelet-kubepods-burstable.slice/kubelet-kubepods-burstable" + suffix,
+                       parent + "kubelet-kubepods-besteffort.slice/kubelet-kubepods-besteffort" + suffix}
+                and roots.setdefault(uid, cg) == cg, "expected the exact Kind Pod cgroup root")
+        for stamp, value in zip(row["timestamps"], row["values"], strict=True):
+            require(type(stamp) is int and start <= stamp <= end and type(value) in (float, int) and
+                    math.isfinite(value) and 0 <= value < 2**53 and
+                    (metric == CADVISOR_SERIES[0] or int(value) == value) and
+                    (metric != CADVISOR_SERIES[2] or 0 < value <= stamp // 1000),
+                    "invalid cAdvisor sample")
+            series = samples.setdefault(uid, {}).setdefault(stamp, {})
+            require(series.setdefault(metric, value) == value, "conflicting cAdvisor samples")
+    cpu, memory, started = CADVISOR_SERIES
+    for uid in pods:
+        series = samples.get(uid, {})
+        if len(series) < 2:
+            return False
+        before, after = sorted(series)[-2:]
+        first, last = series[before], series[after]
+        if (len(first) != 3 or len(last) != 3 or first[started] != last[started] or last[cpu] < first[cpu] or
+                last[memory] <= 0 or not 5000 <= after - before <= 25000 or end - after > 25000):
+            return False
+    return bool(pods)
+
+
+def victoria_export(port, selector, start, end):
+    query = urlencode({"match[]": selector, "start": start, "end": end})
+    client = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    try:
+        client.request("GET", "/api/v1/export?" + query)
+        response = client.getresponse()
+        raw = response.read(262145)
+        require(response.status == 200 and len(raw) <= 262144, "metrics export failed or exceeded limit")
+        return raw
+    finally:
+        client.close()
+
+
 def verify_cnpg_metrics(kube, read, leaves, public):
     targets = cnpg_metrics_targets(read)
+    kubelet = kind_kubelet_target(read)
+    require(all(KIND["MANAGED_HTTPS_UID"].fullmatch(uid) for uid in targets), "unexpected CNPG instance UID")
+    usage = ('{__name__=~"' + "|".join(CADVISOR_SERIES) + '",cluster_id="iori-kind",pod_uid=~"' +
+             "|".join(sorted(targets)) + '"}')
     for ns, cluster, pod, role in targets.values():
         dns = f"{cluster}-rw.{ns}.svc"
         tls = ssl.create_default_context(cadata=public["data"][cluster + ".anchor.crt"])
@@ -720,19 +806,14 @@ def verify_cnpg_metrics(kube, read, leaves, public):
     with KIND["port_forward"](kube, "prt-observability", "svc/vmsingle-iori-observability", 8428) as port:
         while True:
             end = time.time_ns() // 1_000_000
-            query = urlencode({"match[]": selector, "start": start, "end": end})
-            client = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
-            try:
-                client.request("GET", "/api/v1/export?" + query)
-                response = client.getresponse()
-                raw = response.read(262145)
-                require(response.status == 200 and len(raw) <= 262144, "CNPG metrics export failed or exceeded limit")
-            finally:
-                client.close()
-            if cnpg_metrics_observed(raw, targets, start, end):
+            cnpg = victoria_export(port, selector, start, end)
+            cgroups = victoria_export(port, usage, start, end)
+            if cnpg_metrics_observed(cnpg, targets, start, end) and cadvisor_observed(cgroups, kubelet, targets, start, end):
                 break
-            require(time.monotonic() < deadline, "no fresh vmagent up and replication samples for every CNPG Pod")
+            require(time.monotonic() < deadline, "missing fresh exporter, replication or native cAdvisor samples")
             time.sleep(3)
+    require(kind_kubelet_target(read) == kubelet, "kubelet identity changed during measurement")
+    print(f"PASS kubelet TLS and cAdvisor CPU, working memory and start times for {len(targets)} current Pods")
     require(cnpg_metrics_targets(read) == targets, "CNPG changed during the metrics check")
     print(f"PASS {len(targets)} CNPG HTTPS exporters, fresh vmagent scrapes and primary/replica metrics in VMSingle")
 

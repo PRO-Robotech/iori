@@ -42,7 +42,7 @@ func (cfg workloadDeliveryOwnerConfiguration) validateNative() error {
 		return errors.New("native Job delivery requires separate issuance and admitted Pod SQL roles on the installed WAL authority")
 	}
 	if migration := cfg.NativeJobMigration; migration != nil && (cfg.JobIssuance == nil || len(obs.DatabaseMounts) != 1 ||
-		!validMaterialPath(migration.CNPGFile) || migration.Lease.WAL != obs.WAL ||
+		!validMaterialPath(migration.CNPGFile) || !migration.validMigrationReaders() || migration.Lease.WAL != obs.WAL ||
 		!distinctAssignmentDatabaseFiles(nil, migration.Lease.Database.DSNFile, cfg.JobIssuance.Database.DSNFile,
 			obs.PlanDatabase.DSNFile, obs.Job.PodDatabase.DSNFile)) {
 		return errors.New("native migration delivery requires the installed database profile and a separate lease writer on the Job WAL authority")
