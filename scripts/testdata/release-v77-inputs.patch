@@ -12845,40 +12845,63 @@ index 421ecf13e9561a191f133195b1e7a773af49eae8..da8574dd731a9fb31750f30c3293144d
 -
 -Установочный Job активации ждёт завершённую квитанцию `vault` и пины Iori. При запуске новой реплики `iori-gateway` повторяется проверка OAuth-регистрации через init-контейнер, а состояние пользовательской роли OpenBao остаётся привязано к опубликованной квитанции.
 diff --git a/docs/deployment/openbao-kind.md b/docs/deployment/openbao-kind.md
-index e7d72e823d5a313ff0e9078ecfae2924ae775b7d..9e188c02d53674553477bc441abd6a3f46b649cf 100644
+index e7d72e823d5a313ff0e9078ecfae2924ae775b7d..99eade7abbb0d84b203d14816529f39add7c65cc 100644
 --- a/docs/deployment/openbao-kind.md
 +++ b/docs/deployment/openbao-kind.md
-@@ -1,6 +1,10 @@
+@@ -1,44 +1,38 @@
  # Iori и OpenBao на чистом Kind
 
 -## Статус ревизии `044eca45`
-+## Профиль v78 и граница проверки
-+
-+Для новой установки используйте только инструкцию из проверенного комплекта. Сборщик подставляет в неё ревизию кандидата и digest его образов. Исходный файл содержит образцы значений предыдущего выпуска. Профиль v78 с контроллерами ещё требует чистой приёмки. Не смешивайте результаты разных установок.
-+
-+## История ревизии `044eca45`
++## Кандидат v78 `0cc7e378`
 
- Пакет v70 собран из `044eca450142dfdcb33ee467eb39ee658f66bc2e`. SHA-256 файла `SHA256SUMS` равен `64f9f12e731486c0a8d6afb45fcab1a9ecf72b261a4c3569729dc3d03e892f2d`. Ведомость содержит 585 файлов. В инструкции 11 команд Helm, по одному релизу на пространство имён. Единственный источник публичных CA платформы находится в `prt-trust-manager`. Для прямой доставки в Pod приложения используется один init-контейнер `iori-launch-init`. Его образ берётся из каталога OCI этого пакета. После последней установки разрешена только приёмка.
+-Пакет v70 собран из `044eca450142dfdcb33ee467eb39ee658f66bc2e`. SHA-256 файла `SHA256SUMS` равен `64f9f12e731486c0a8d6afb45fcab1a9ecf72b261a4c3569729dc3d03e892f2d`. Ведомость содержит 585 файлов. В инструкции 11 команд Helm, по одному релизу на пространство имён. Единственный источник публичных CA платформы находится в `prt-trust-manager`. Для прямой доставки в Pod приложения используется один init-контейнер `iori-launch-init`. Его образ берётся из каталога OCI этого пакета. После последней установки разрешена только приёмка.
++Комплект из `0cc7e37823a590a0be77b263f8f3e5e07c59c40b` содержит 651 файлов по описи. SHA-256 архива равен `e02ff7089a58e5bca2ce5089b7859e64467ec2f68b2eddeb2f4e30642c0d41bb`, SHA-256 файла `SHA256SUMS` равен `762d0685ed22a3bd5e57f9b28850d53a489cbe87689393df63c47ce8eabcef59`. Сверяйте подпись комплекта перед эксплуатацией. Статус кандидата не подтверждает готовность production v1.
 
-@@ -8,7 +12,7 @@
+-В [CLI Iori](cli.md#работа-через-iori-admin-0) можно создать командный аккаунт, пригласить коллегу, проверить текущее членство и открыть ему один проект для просмотра. При ожидании ответа Kaname консоль выводит команду восстановления. В терминале Linux можно редактировать команды стрелками. Пароли, коды подтверждения и содержимое файлов скрыты. Контроллер повторно проверяет смену ревизии в ходе чтения слота. Проверку этой сборки на чистом Kind проводят отдельно. Заказ пользовательской PostgreSQL и получение метрик через установленный стенд ещё не подтверждены. Допуска production v1 у пакета нет.
++В этой ревизии исходное состояние задают 11 установок Helm. За дальнейшую сверку отвечают контроллеры. Открытие доступа к PostgreSQL после подтверждения WAL выполняет `iori-controller`. В Pod API миграция читает допуск и применяет SQL. [Последовательность вызовов и разделение полномочий](openbao-bootstrap-calls.md).
 
- 19 декабря 2026 года на предыдущем [чистом Kind с пакетом `a57716f0`](#чистый-kind-с-пакетом-a57716f0) прошли 11 установок и шесть сценариев `--scenario all`. [CI опубликовал семь образов того пакета](https://github.com/PRO-Robotech/iori/actions/runs/50481025218), включая лаунчер.
+-19 декабря 2026 года на предыдущем [чистом Kind с пакетом `a57716f0`](#чистый-kind-с-пакетом-a57716f0) прошли 11 установок и шесть сценариев `--scenario all`. [CI опубликовал семь образов того пакета](https://github.com/PRO-Robotech/iori/actions/runs/50481025218), включая лаунчер.
++## Восемь образов в Docker Hub
 
 -## Семь образов Iori в Docker Hub
-+## Семь образов Iori в Docker Hub для `044eca45`
++Ветка `codex/iori-dockerhub-0cc7e378` запускает [CI](../../.github/workflows/ci.yml). Первое задание собирает комплект дважды и сравнивает архивы. Второе заново собирает именно `0cc7e37823a590a0be77b263f8f3e5e07c59c40b` и сверяет SHA-256 с результатом первого задания и закреплённым значением. После публикации CI анонимно скачивает каждый образ по дайджесту и проверяет содержимое OCI. Перед использованием дождитесь успеха обоих заданий. Тег совпадает с полным SHA исходного коммита.
 
- Отправка ветки `codex/iori-dockerhub-044eca45` запускает [CI Iori](../../.github/workflows/ci.yml) для исходного коммита `044eca450142dfdcb33ee467eb39ee658f66bc2e`. Первое задание выполняет тесты и сравнивает два архива побайтно. Оно передаёт следующему заданию только SHA-256. В этом прогоне полный архив с 17 образами остаётся на временном исполнителе. Для запросов на слияние и ветки `main` публикация в Docker Hub отключена.
+-Отправка ветки `codex/iori-dockerhub-044eca45` запускает [CI Iori](../../.github/workflows/ci.yml) для исходного коммита `044eca450142dfdcb33ee467eb39ee658f66bc2e`. Первое задание выполняет тесты и сравнивает два архива побайтно. Оно передаёт следующему заданию только SHA-256. В этом прогоне полный архив с 17 образами остаётся на временном исполнителе. Для запросов на слияние и ветки `main` публикация в Docker Hub отключена.
+-
+-Второе задание заново собирает тот же коммит на чистом исполнителе. Перед входом в Docker Hub SHA-256 архива должен совпасть с результатом первого задания и с закреплённым значением `61837a1519d2138fe0257d1105553f61e74d77d5babd0790d28c472eba6a6fc3`. Только шаг отправки получает `DOCKERHUB_USERNAME` и `DOCKERHUB_TOKEN` из GitHub Actions. После отправки CI удаляет временные данные входа, скачивает все семь образов по дайджестам анонимно и сверяет манифесты, конфигурации и слои. При ответе `unauthorized` проверьте права издателя на соответствующий репозиторий или доступность чтения без авторизации, в зависимости от шага сбоя.
+-
+-После успешного задания `Publish seven verified Iori images including the launcher` используйте приведённые ниже полные ссылки для всех установок. Они заменяют шесть соответствующих ссылок вида `iori/…` из таблицы пакета. До создания узла проверьте доступность Docker Hub для анонимного чтения из сети Kind. При повторном запуске CI пропускает уже опубликованные образы с совпадающим дайджестом. Если тег с полным SHA занят другим манифестом, задание останавливается.
++При установке используйте адреса Docker Hub для шести системных образов. Лаунчер и Notes передаются в Helm по дайджесту. Их копии в пакете и Docker Hub должны совпадать.
 
-@@ -29,7 +33,7 @@ IORI_WAL_IMAGE=docker.io/prorobotech/iori-wal-owner@sha256:c6a84da64e02de53f7874
+ ```sh
+-IORI_ADAPTER_IMAGE=docker.io/prorobotech/iori-adapter@sha256:da44f79cc2c053399f240b96d1739ed6670d37a7facaabe4bab3505076326e67
+-IORI_ADMIN_IMAGE=docker.io/prorobotech/iori-admin@sha256:45658229e05b903c7780133303a23db961cbe31c66ac4a12ae880321004e1858
+-IORI_CONTROLLER_IMAGE=docker.io/prorobotech/iori-controller@sha256:9a5049f469dc13cc36394c280e8ad35d2119700388ecdc370d36d57d4c6f0f45
+-IORI_API_IMAGE=docker.io/prorobotech/iori-api@sha256:4c4c40eb65ba29f2032f83e57b89352afa3a4683873f8d117b2770c22158fda4
+-IORI_PROJECTION_IMAGE=docker.io/prorobotech/iori-vault-projection-owner@sha256:00f007a72f2c5f05259bb1eea5e0c706f0eee72798fe0c0ec699c13ceea157f2
+-IORI_WAL_IMAGE=docker.io/prorobotech/iori-wal-owner@sha256:c6a84da64e02de53f787496d46951fad072c004ae82a489b2b6ea89f8b9c6170
++IORI_ADAPTER_IMAGE=docker.io/prorobotech/iori-adapter@sha256:b2fd3fa54d8977917ac1b69f3a98ba082df0b685ea82a8401fe02b4ddada823f
++IORI_ADMIN_IMAGE=docker.io/prorobotech/iori-admin@sha256:f27987517545a7cd74caf58e44fed9b802922568939353e2add9c97bb7db8f55
++IORI_CONTROLLER_IMAGE=docker.io/prorobotech/iori-controller@sha256:9b7f4ffef6d0a8422ae5ba02f2b559b85569ef4109e1c3992783f9a65f3f85e4
++IORI_API_IMAGE=docker.io/prorobotech/iori-api@sha256:3892ee77afed197eb7e1b9bd11cc0631fbc54c274da8aa9ff3ff64ba124b8063
++IORI_PROJECTION_IMAGE=docker.io/prorobotech/iori-vault-projection-owner@sha256:8860e6ca3c943976faf9032fe2fd760fe528ec6cdedfbccfd1db7bdd684a5d08
++IORI_WAL_IMAGE=docker.io/prorobotech/iori-wal-owner@sha256:4c2696447098f14195c134e0956664dba708fb6e06808bbf2bda4f894f9765fa
++IORI_CARRIER_DIGEST=sha256:68be27933589bc04b54bce1920b30395222194484dee86d20a96308e2a0e5ae7
++IORI_NOTES_DIGEST=sha256:733396d78b0be0eda65ee7b30b7db9aeee603219802249c1cb1d2b1f8e8f961f
+ ```
 
- В Pod приложения единственный `iori-launch-init` устанавливает обёртку и запрашивает допущенные значения. Реплики приложения используют один федеративный ServiceAccount Kaname. Проверка обеих проекций привязывает запрос к живому Pod. Токены остаются в init, само приложение читает только подготовленный комплект из ограниченного тома в памяти. [Доставка и проверка времени запуска](launcher-admission.md#измерить-время-запуска-pod)
+-Седьмой образ — [iori-launch-init](https://hub.docker.com/r/prorobotech/iori-launch-init). CI публикует его по тому же дайджесту, который передаётся Helm как `IORI_CARRIER_DIGEST`. Тег для всех семи образов равен полному SHA исходного коммита. Для проверки используйте `docker.io/prorobotech/iori-launch-init@sha256:54bd86d9b4ba2cc9e690545a0ebafb76e4a7509e2afeb07ff06aa83b2caeb5bf`. На стенде штатный издатель переносит образ из пакета в Zot и проверяет подпись перед выдачей квитанции. У запускаемого приложения адрес `zot.prt-zot.svc.cluster.local:5000/iori/system/iori-launch-init@sha256:54bd86d9b4ba2cc9e690545a0ebafb76e4a7509e2afeb07ff06aa83b2caeb5bf`.
+-
+-В Pod приложения единственный `iori-launch-init` устанавливает обёртку и запрашивает допущенные значения. Реплики приложения используют один федеративный ServiceAccount Kaname. Проверка обеих проекций привязывает запрос к живому Pod. Токены остаются в init, само приложение читает только подготовленный комплект из ограниченного тома в памяти. [Доставка и проверка времени запуска](launcher-admission.md#измерить-время-запуска-pod)
++Проверьте `docker.io/prorobotech/iori-launch-init@sha256:68be27933589bc04b54bce1920b30395222194484dee86d20a96308e2a0e5ae7` и `docker.io/prorobotech/iori-notes@sha256:733396d78b0be0eda65ee7b30b7db9aeee603219802249c1cb1d2b1f8e8f961f`. Издатель публикует лаунчер во внутреннем Zot из проверенного каталога пакета. Для приёмки используйте образ Notes из того же комплекта под именем `iori/imports/notes` в сборочном реестре. У каждой реплики приложения один init-контейнер доставки и общая для реплик федеративная идентичность приложения. [Доставка и проверка значений](launcher-admission.md).
 
 -В `IORI_BOOTSTRAP_REGISTRY` остаётся адрес сборочного TLS-реестра. Для установки из него нужны 29 манифестов. Это Envoy Gateway, Kaname, инструменты издателя, семь образов PostgreSQL и Kyverno и 19 образов узла и сервисов. Тридцатый манифест `iori/imports/alpine` нужен для проверки пользовательского импорта. Kind берёт `iori-launch-init` из каталога OCI проверенного пакета.
-+В `IORI_BOOTSTRAP_REGISTRY` остаётся адрес сборочного TLS-реестра. Для установки из него нужны 29 манифестов. Это Envoy Gateway, Kaname, инструменты издателя, семь образов PostgreSQL и Kyverno и 19 образов узла и сервисов. Для приёмки нужны ещё два манифеста, `iori/imports/alpine` и `iori/imports/notes`. Kind берёт `iori-launch-init` из каталога OCI проверенного пакета.
+-
+-Для повторной сборки `044eca45` в ветке поставки доступен [архив Kaname](../../.github/inputs/kaname-f564026b-source.tar). [Инструкция сборки](platform.md#1-собрать-и-проверить-контракт-локально) описывает проверку дерева и загрузку модуля из архива. Для установки готового пакета Go и этот архив не требуются.
++[Инструкция по сборке](platform.md#1-собрать-и-проверить-контракт-локально) описывает проверку сохранённого дерева Kaname. Для установки готового пакета Go и исходный архив Kaname не требуются.
 
- Для повторной сборки `044eca45` в ветке поставки доступен [архив Kaname](../../.github/inputs/kaname-f564026b-source.tar). [Инструкция сборки](platform.md#1-собрать-и-проверить-контракт-локально) описывает проверку дерева и загрузку модуля из архива. Для установки готового пакета Go и этот архив не требуются.
+ ## Входы установки
 
-@@ -38,7 +42,7 @@ IORI_WAL_IMAGE=docker.io/prorobotech/iori-wal-owner@sha256:c6a84da64e02de53f7874
  <!-- package:inputs -->
  * Сначала проверьте подпись архива и его контрольную сумму по доверенной ведомости выпуска. Распакуйте проверенный архив в пустой каталог командой `tar --no-same-owner --same-permissions -xzf "$IORI_ARCHIVE"`. Сверьте файлы по вложенной описи контрольных сумм. Для файлов и каталогов, которые Kind подключает к узлу, нужны исходные права из архива даже при строгом `umask`.
  * [Kind 0.33.0](https://github.com/kubernetes-sigs/kind/releases/tag/v0.33.0), Helm 4.2.4, один узел `kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5`. Используйте [профиль создания Kind](../../deploy/kind-mvp/prerequisites/kind-openbao.yaml) из **собранного пакета**. Он включает каталог `node` с настройкой kubelet для этого digest служебного образа и исполняемые файлы из `bin`. Системные DNS, CNI и StorageClass предоставляет Kind. Service CIDR равен `10.96.0.0/16`, адрес `10.96.0.50` выделен Zot.
@@ -12887,7 +12910,7 @@ index e7d72e823d5a313ff0e9078ecfae2924ae775b7d..9e188c02d53674553477bc441abd6a3f
  * Входящий запрос к [вебхуку контроллера](#вебхук-контроллера) проходит по обычному TLS. На обеих конфигурациях задана аннотация `cert-manager.io/inject-ca-from: prt-iori/tls-iori-controller-admission-server`. CA во все шесть записей подставляет cert-manager. Для хука не требуются файлы на узле, ключ клиента и дополнительные параметры kube-apiserver.
  * Внутри Kind `kubeadm` ждёт до четырёх минут ответа API при начальной регистрации. Этот интервал охватывает загрузку статического Pod API-сервера и создание первой привязки RBAC. После настройки узла Kind отдельно ждёт его готовности до 180 секунд.
  * Kubelet загружает одновременно до трёх образов разных Pod. Он сохраняет режим `AlwaysVerify` для проверки прав. При холодном старте проверьте доступность адресов из описи до создания Kind. Отсутствие прогресса Deployment в течение 600 секунд может завершить установку раньше таймаута Helm.
-@@ -46,11 +50,11 @@ IORI_WAL_IMAGE=docker.io/prorobotech/iori-wal-owner@sha256:c6a84da64e02de53f7874
+@@ -46,25 +40,28 @@ IORI_WAL_IMAGE=docker.io/prorobotech/iori-wal-owner@sha256:c6a84da64e02de53f7874
  * [Опись чартов](../../deploy/kind-mvp/prerequisites/artifacts.tsv) фиксирует источники, версии и SHA-256. Зафиксированы cert-manager 1.21.3, trust-manager 0.26.0, CNPG 0.30.0 с оператором 1.31.0, OpenBao 0.30.8 с сервером 2.7.3, Zot 0.1.124 с образом 2.1.24, Envoy Gateway 1.10.1, Victoria Metrics Operator 0.69.0 и Kyverno 3.10.0. У Zot поле appVersion в архиве отличается от запускаемого образа. Образ закреплён в values.
  * [Опись одиннадцати установок](../../deploy/platform/installations.json) закрепляет каждую внешнюю зависимость по SHA-256. Родительские чарты уже содержат values, нужные CRD и исходные архивы поставщиков. Сохранены штатные шаблоны и тесты OpenBao и Zot. Для закрытого стенда предусмотрены [проверки доступа в родительских чартах](../../deploy/platform/helm-service-acceptance.md).
  * Штатный чарт Envoy Gateway 1.10.1 запускает [контроллер с файловым входом HMAC](../../deploy/kind-mvp/prerequisites/envoy/patches/oidc-hmac-from-openbao-agent.patch). [Сборщик образа](../../scripts/build-kind-envoy-oci.py) использует Go 1.27.5, [исходники](https://github.com/envoyproxy/gateway/tree/e2c83b25ec870dfaec99f116ef971ddc08c8b075) из [архива Go](https://proxy.golang.org/github.com/envoyproxy/gateway/@v/v1.10.1.zip) с SHA-256 `08a35f38d247f2d0b16f36590cbb5ca5a650a2c951bbedac44a421472cc73c7a` и патч с SHA-256 `d21a613d4323197386c709ba1d12bf0b531584ac3952b7864b0e65818a0732dd`. Две независимые сборки дали побайтно одинаковые каталоги OCI. Шлюз и политика проверки образа получают одну ссылку из values зависимости. Внешний прокси остаётся штатным. Для отключённого сервиса ограничения запросов в конфигурации также задан digest из исходников Envoy Gateway 1.10.1.
@@ -12903,16 +12926,23 @@ index e7d72e823d5a313ff0e9078ecfae2924ae775b7d..9e188c02d53674553477bc441abd6a3f
  * Остальные образы, необходимые до запуска внутрикластерного Zot, должны быть доступны через отдельный TLS-реестр. [Сборочный реестр на отдельном Kind](../../deploy/kind-mvp/prerequisites/README.md#сборочный-реестр-на-отдельном-kind) использует [профиль с привязкой к мосту Docker](../../deploy/kind-mvp/prerequisites/kind-build-registry.yaml). В этой сети его постоянный адрес — `172.18.0.1:30555`. Перед установкой сверьте адрес моста, IP SAN сертификата и доступность digest образов, загружаемых из этого реестра. В `IORI_BOOTSTRAP_REGISTRY` укажите адрес реестра в формате `IPv4:порт`. В `IORI_BOOTSTRAP_REGISTRY_IP` укажите его IP, в `IORI_BOOTSTRAP_REGISTRY_CA` путь к открытому сертификату его CA. Каталог `certs.d` рядом с распакованным пакетом содержит настройки публичного доверия узла к этому реестру. Для строк с репозиторием добавьте префикс реестра и косую черту. В строке `IORI_CARRIER_DIGEST` скопируйте только значение `sha256:…`. Ключи, пароли и пользовательские токены в параметры Helm не передаются.
 
  | Переменная | Образ или digest linux/amd64 |
-@@ -58,13 +62,16 @@ IORI_WAL_IMAGE=docker.io/prorobotech/iori-wal-owner@sha256:c6a84da64e02de53f7874
+ |---|---|
  | `IORI_ENVOY_GATEWAY_IMAGE` | `iori/iori-envoy-gateway@sha256:002f05b7b626289908cdeeac46229dd9070d0247bb5274031af0200da238b632` |
- | `IORI_ADAPTER_IMAGE` | `iori/iori-adapter@sha256:da44f79cc2c053399f240b96d1739ed6670d37a7facaabe4bab3505076326e67` |
- | `IORI_ADMIN_IMAGE` | `iori/iori-admin@sha256:45658229e05b903c7780133303a23db961cbe31c66ac4a12ae880321004e1858` |
-+| `IORI_NOTES_DIGEST` | `sha256:6fe97b2f361c039b1927b880f459ca78c2a592365a547ba66441ad24107c7299` |
- | `IORI_CONTROLLER_IMAGE` | `iori/iori-controller@sha256:9a5049f469dc13cc36394c280e8ad35d2119700388ecdc370d36d57d4c6f0f45` |
- | `IORI_API_IMAGE` | `iori/iori-api@sha256:4c4c40eb65ba29f2032f83e57b89352afa3a4683873f8d117b2770c22158fda4` |
- | `IORI_PROJECTION_IMAGE` | `iori/iori-vault-projection-owner@sha256:00f007a72f2c5f05259bb1eea5e0c706f0eee72798fe0c0ec699c13ceea157f2` |
- | `IORI_CARRIER_DIGEST` | `sha256:54bd86d9b4ba2cc9e690545a0ebafb76e4a7509e2afeb07ff06aa83b2caeb5bf` |
- | `IORI_WAL_IMAGE` | `iori/iori-wal-owner@sha256:c6a84da64e02de53f787496d46951fad072c004ae82a489b2b6ea89f8b9c6170` |
+-| `IORI_ADAPTER_IMAGE` | `iori/iori-adapter@sha256:da44f79cc2c053399f240b96d1739ed6670d37a7facaabe4bab3505076326e67` |
+-| `IORI_ADMIN_IMAGE` | `iori/iori-admin@sha256:45658229e05b903c7780133303a23db961cbe31c66ac4a12ae880321004e1858` |
+-| `IORI_CONTROLLER_IMAGE` | `iori/iori-controller@sha256:9a5049f469dc13cc36394c280e8ad35d2119700388ecdc370d36d57d4c6f0f45` |
+-| `IORI_API_IMAGE` | `iori/iori-api@sha256:4c4c40eb65ba29f2032f83e57b89352afa3a4683873f8d117b2770c22158fda4` |
+-| `IORI_PROJECTION_IMAGE` | `iori/iori-vault-projection-owner@sha256:00f007a72f2c5f05259bb1eea5e0c706f0eee72798fe0c0ec699c13ceea157f2` |
+-| `IORI_CARRIER_DIGEST` | `sha256:54bd86d9b4ba2cc9e690545a0ebafb76e4a7509e2afeb07ff06aa83b2caeb5bf` |
+-| `IORI_WAL_IMAGE` | `iori/iori-wal-owner@sha256:c6a84da64e02de53f787496d46951fad072c004ae82a489b2b6ea89f8b9c6170` |
++| `IORI_ADAPTER_IMAGE` | `iori/iori-adapter@sha256:b2fd3fa54d8977917ac1b69f3a98ba082df0b685ea82a8401fe02b4ddada823f` |
++| `IORI_ADMIN_IMAGE` | `iori/iori-admin@sha256:f27987517545a7cd74caf58e44fed9b802922568939353e2add9c97bb7db8f55` |
++| `IORI_NOTES_DIGEST` | `sha256:733396d78b0be0eda65ee7b30b7db9aeee603219802249c1cb1d2b1f8e8f961f` |
++| `IORI_CONTROLLER_IMAGE` | `iori/iori-controller@sha256:9b7f4ffef6d0a8422ae5ba02f2b559b85569ef4109e1c3992783f9a65f3f85e4` |
++| `IORI_API_IMAGE` | `iori/iori-api@sha256:3892ee77afed197eb7e1b9bd11cc0631fbc54c274da8aa9ff3ff64ba124b8063` |
++| `IORI_PROJECTION_IMAGE` | `iori/iori-vault-projection-owner@sha256:8860e6ca3c943976faf9032fe2fd760fe528ec6cdedfbccfd1db7bdd684a5d08` |
++| `IORI_CARRIER_DIGEST` | `sha256:68be27933589bc04b54bce1920b30395222194484dee86d20a96308e2a0e5ae7` |
++| `IORI_WAL_IMAGE` | `iori/iori-wal-owner@sha256:4c2696447098f14195c134e0956664dba708fb6e06808bbf2bda4f894f9765fa` |
  | `IORI_PUBLISHER_TOOLING_IMAGE` | `iori/iori-launch-init-publisher-tools@sha256:9175dca89d06299c41885ba7d1c20d6e7038acb91258e98ad6153a341cb38545` |
 -| `KANAME_IMAGE` | `iori/kaname@sha256:8ec8960bdda96f3d5ef8d8bfea7d34ce70a647eb78d1b839f49edfd712fa5686` |
 +| `KANAME_IMAGE` | `iori/kaname@sha256:02831a23e63c418166b7e61fc0578a29e43682f87bbc83871cea64d34b70d979` |
@@ -12921,7 +12951,7 @@ index e7d72e823d5a313ff0e9078ecfae2924ae775b7d..9e188c02d53674553477bc441abd6a3f
 
  Для проверки пользовательского импорта в тестовом реестре подготовлен одноархитектурный образ `iori/imports/alpine@sha256:d56c381f961d307a21b3ca004cf1e3910f106644aefb1f43e654c8a56c4fd395`. К ссылке добавляется тот же адрес реестра. Для запуска системных служб этот тестовый образ не требуется.
 
-@@ -119,42 +126,44 @@ IORI_WAL_IMAGE=docker.io/prorobotech/iori-wal-owner@sha256:c6a84da64e02de53f7874
+@@ -119,42 +116,44 @@ IORI_WAL_IMAGE=docker.io/prorobotech/iori-wal-owner@sha256:c6a84da64e02de53f7874
 
  ## Последовательность установки
 
@@ -12946,7 +12976,7 @@ index e7d72e823d5a313ff0e9078ecfae2924ae775b7d..9e188c02d53674553477bc441abd6a3f
 -helm install --create-namespace --wait --timeout 15m iori ../../platform/helm/iori-0.2.0.tgz -n prt-iori --wait-for-jobs --set-string adapterImage="$IORI_ADAPTER_IMAGE" --set-string kindApplication.sourceRevision=044eca450142dfdcb33ee467eb39ee658f66bc2e --set-string kindApplication.images.api="$IORI_API_IMAGE" --set-string kindApplication.images.controller="$IORI_CONTROLLER_IMAGE" --set-string kindApplication.images.adapter="$IORI_ADAPTER_IMAGE" --set-string kindApplication.images.admin="$IORI_ADMIN_IMAGE" --set-string kindApplication.images.projection="$IORI_PROJECTION_IMAGE" --set-string kindApplication.carrierDigest="$IORI_CARRIER_DIGEST" --set-string kindApplication.images.wal="$IORI_WAL_IMAGE" --set-string kindApplication.kanameImage="$KANAME_IMAGE" --set-string certificateProfile=iori-database --set openBaoBindingLease.enabled=true --set databaseOrder.nativeRuntime=true --set databaseOrder.managedQualification=true --set databaseOrder.kindWriterFence=true
 +helm install --create-namespace --wait --timeout 15m kaname ../../platform/helm/iori-kaname-0.2.0.tgz -n prt-kaname --set-string adapterImage="$IORI_ADAPTER_IMAGE" --set-string kaname.image="$KANAME_IMAGE"
 +helm install --create-namespace --wait --timeout 10m application-publisher ../../platform/helm/iori-oci-publish-0.2.0.tgz -n prt-oci-publish --set-string adapterImage="$IORI_ADAPTER_IMAGE" --set-string toolingImage="$IORI_PUBLISHER_TOOLING_IMAGE" --set-string source.registry="$IORI_BOOTSTRAP_REGISTRY" --set-file source.caPEM="$IORI_BOOTSTRAP_REGISTRY_CA"
-+helm install --create-namespace --wait --timeout 15m iori ../../platform/helm/iori-0.2.0.tgz -n prt-iori --set-string adapterImage="$IORI_ADAPTER_IMAGE" --set-string kindApplication.sourceRevision=044eca450142dfdcb33ee467eb39ee658f66bc2e --set-string kindApplication.images.api="$IORI_API_IMAGE" --set-string kindApplication.images.controller="$IORI_CONTROLLER_IMAGE" --set-string kindApplication.images.adapter="$IORI_ADAPTER_IMAGE" --set-string kindApplication.images.admin="$IORI_ADMIN_IMAGE" --set-string kindApplication.notesDigest="$IORI_NOTES_DIGEST" --set-string kindApplication.images.projection="$IORI_PROJECTION_IMAGE" --set-string kindApplication.carrierDigest="$IORI_CARRIER_DIGEST" --set-string kindApplication.images.wal="$IORI_WAL_IMAGE" --set-string kindApplication.kanameImage="$KANAME_IMAGE" --set-string certificateProfile=iori-database --set openBaoBindingLease.enabled=true --set databaseOrder.nativeRuntime=true --set databaseOrder.managedQualification=true --set databaseOrder.kindWriterFence=true
++helm install --create-namespace --wait --timeout 15m iori ../../platform/helm/iori-0.2.0.tgz -n prt-iori --set-string adapterImage="$IORI_ADAPTER_IMAGE" --set-string kindApplication.sourceRevision=0cc7e37823a590a0be77b263f8f3e5e07c59c40b --set-string kindApplication.images.api="$IORI_API_IMAGE" --set-string kindApplication.images.controller="$IORI_CONTROLLER_IMAGE" --set-string kindApplication.images.adapter="$IORI_ADAPTER_IMAGE" --set-string kindApplication.images.admin="$IORI_ADMIN_IMAGE" --set-string kindApplication.notesDigest="$IORI_NOTES_DIGEST" --set-string kindApplication.images.projection="$IORI_PROJECTION_IMAGE" --set-string kindApplication.carrierDigest="$IORI_CARRIER_DIGEST" --set-string kindApplication.images.wal="$IORI_WAL_IMAGE" --set-string kindApplication.kanameImage="$KANAME_IMAGE" --set-string certificateProfile=iori-database --set openBaoBindingLease.enabled=true --set databaseOrder.nativeRuntime=true --set databaseOrder.managedQualification=true --set databaseOrder.kindWriterFence=true
  ```
 
  Перед завершением установки `trust-manager` Helm ждёт проверочный Pod `trust-manager-startupapicheck`. Штатная проверка `/readyz` обращается к самому Pod контроллера. Для следующего релиза нужен доступ через `trust-manager.prt-trust-manager.svc:443`. Поэтому проверочный Pod сверяет предъявленный TLS-сертификат с публичным `tls.crt` и отправляет напрямую вебхуку пробный `AdmissionReview` с `dryRun: true` для `trust-openbao-root`. Он проверяет разрешение и UID ответа, не создаёт Bundle и не получает токен ServiceAccount, закрытый ключ или права Kubernetes. На повторные попытки при временной сетевой ошибке отведено 60 секунд. Helm удаляет Pod при успехе и оставляет его для диагностики при отказе. Прохождение запроса от API-сервера и синхронизацию Bundle проверяют при установке OpenBao и при приёмке.
@@ -12979,7 +13009,7 @@ index e7d72e823d5a313ff0e9078ecfae2924ae775b7d..9e188c02d53674553477bc441abd6a3f
  4. В самом релизе OpenBao первый Vault Issuer работает через начальный TLS на порту 8215. Для `bao-managed-https-issuer-server` контроллер платформы после сверки каталога устанавливает новое TLS-соединение с OpenBao на порту 8200, доверяя только `trust-openbao-server`. Он публикует тот же публичный CA в `prt-openbao/openbao-serving-ca` только после успешной проверки `GET /v1/sys/health`. cert-manager наблюдает за именованным `caBundleSecretRef`. Поэтому создание Secret становится сигналом повторить проверку Issuer с уже действующей цепочкой. В последующих релизах родительский чарт берёт `caBundle` из проверенного результата `trust-openbao-server`. cert-manager получает короткоживущий токен нужного ServiceAccount и выпускает сертификат через именованную роль PKI в OpenBao. Вебхукам Kubernetes доверие доставляет cainjector по аннотации.
  5. [CNPG](https://github.com/cloudnative-pg/cloudnative-pg/blob/v1.31.0/pkg/reconciler/instance/certificate/reconciler.go#L238-L265) и [Kyverno](https://github.com/kyverno/kyverno/blob/v1.20.0/pkg/tls/reader.go#L12-L27) ожидают CA в Secret. Уже работающий `openbao-platform-controller` сверяет проекции всех CA с отпечатком первичного каталога и создаёт ещё четыре неизменяемых объекта помимо `openbao-serving-ca`. Для двух PostgreSQL это раздельные `ca.crt`, для обоих вебхуков Kyverno это `tls.crt`. В этих объектах нет закрытых ключей. Разрешения контроллера ограничены именами, а trust-manager не получает чтение Secret приложений. Ключи пользователей БД остаются в клиентских TLS Secret от cert-manager. Отдельные объекты для владельцев initdb содержат открытое имя и пустое поле пароля, чтобы оператор не выпустил пароль.
 
-@@ -174,7 +183,7 @@ Vector на каждом узле читает журналы контейнер
+@@ -174,7 +173,7 @@ Vector на каждом узле читает журналы контейнер
 
  ### Имена и границы доступа
 
@@ -12988,7 +13018,7 @@ index e7d72e823d5a313ff0e9078ecfae2924ae775b7d..9e188c02d53674553477bc441abd6a3f
 
  | Пример | Кто предъявляет сертификат |
  |---|---|
-@@ -185,9 +194,9 @@ Vector на каждом узле читает журналы контейнер
+@@ -185,9 +184,9 @@ Vector на каждом узле читает журналы контейнер
  | `tls-envoy-peer` | Участник обмена, которому нужны оба назначения TLS. |
  | `tls-iori-controller-workload-signer` | Контроллер для подписи подтверждения. У ключа нет назначения TLS. |
 
@@ -13000,7 +13030,7 @@ index e7d72e823d5a313ff0e9078ecfae2924ae775b7d..9e188c02d53674553477bc441abd6a3f
 
  ### DNS для обращений к владельцу WAL
 
-@@ -205,22 +214,21 @@ Kubernetes вызывает Service `iori-controller-native-create.prt-iori.svc:
+@@ -205,22 +204,21 @@ Kubernetes вызывает Service `iori-controller-native-create.prt-iori.svc:
 
  В профиле с отдельным [хранилищем аудита OpenBao](../product/production/openbao-platform.md) к StatefulSet подключается PVC `audit` на 2 GiB с доступом ReadWriteOnce. Проверьте состояние `Bound` и отдельный том `data` для PebbleDB. Установочный контейнер создаёт закрытый каталог на диске аудита. Журнал не нужно передавать в консоль пользователя или монтировать вместе с данными OpenBao в Iori.
 
@@ -13032,7 +13062,7 @@ index e7d72e823d5a313ff0e9078ecfae2924ae775b7d..9e188c02d53674553477bc441abd6a3f
 
  ## Приёмка чартов
 
-@@ -232,7 +240,7 @@ helm test iori-kyverno -n prt-kyverno --kube-context kind-iori-rollout
+@@ -232,7 +230,7 @@ helm test iori-kyverno -n prt-kyverno --kube-context kind-iori-rollout
  python3 -IB "$IORI_PACKAGE/scripts/verify-kind-pki.py" --context kind-iori-rollout
  ```
 
@@ -13041,7 +13071,7 @@ index e7d72e823d5a313ff0e9078ecfae2924ae775b7d..9e188c02d53674553477bc441abd6a3f
 
  Должны завершиться три проверки родительских чартов OpenBao и Zot и пять штатных тестов Kyverno. Стандартный тест Zot ожидает открытый каталог, а стандартный тест OpenBao наследует серверные тома. Они не входят в эти восемь проверок. Выбор закрытых проверок сверяет имя, источник и свежесть результата каждого Pod.
 
-@@ -272,11 +280,11 @@ python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" --context ki
+@@ -272,11 +270,11 @@ python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" --context ki
 
  Через 45 секунд после успешной проверки всего списка контроллер при очередном опросе начинает следующую полную проверку назначений. Одно чтение списка не продлевает готовность. Ошибка получения списка снимает готовность и останавливает выдачу новых задач. При подтверждённой смене ревизии контроллер приостанавливает выдачу задач для затронутого приложения на время повторного обхода. Остальные приложения продолжают свои проверки. Маркер готовности действует две минуты.
 
@@ -13055,6 +13085,19 @@ index e7d72e823d5a313ff0e9078ecfae2924ae775b7d..9e188c02d53674553477bc441abd6a3f
 
  Для федерации сохранённый ID операции Kaname позволяет повторить чтение. Ошибка `registration workload federate` сообщает фазу ответа и, когда это подтверждено, вид операции и числовой код gRPC. HTTP 200 при опросе ещё не означает выдачу ключа. При неизвестном исходе отправка останавливается. Только [подтверждённый откат](#откат-выдачи-федеративного-ключа) позволяет CLI получить одну принятую замену на том же ServiceAccount. Сам сценарий приёмки выдачу не повторяет.
 
+diff --git a/docs/deployment/platform.md b/docs/deployment/platform.md
+index 89b1e6b33000aacfa62a56806b03f8a497e97399..d6be1bf000be8714b058f7b625275ee3921c3b77 100644
+--- a/docs/deployment/platform.md
++++ b/docs/deployment/platform.md
+@@ -8,7 +8,7 @@
+
+ Откройте корень репозитория в Bash. Нужны Go 1.26.12, Python 3, `mktemp`, `cmp` и `sha256sum`. Скрипт берёт proto Kaname из версии Go-модуля в `go.mod` и проверяет исходные байты ZIP в свежем кэше по `go.sum`. Используйте доверенный Go-прокси вашей площадки. [Версии Go-модулей](../../go.mod) · [Скрипт сборки](../../scripts/build-proto.sh)
+
+-Для воспроизводимой сборки v70 используйте [сохранённое дерево Kaname](../../.github/inputs/kaname-f564026b-source.tar). Коммит `f564026b` недоступен через публичный Go proxy. [Подготовка модуля](../../.github/scripts/prepare-kaname-module.sh) требует Git, GNU tar и Info-ZIP `zip`. Она сверяет архив, commit, дерево и обе суммы `go.sum`. Только этот модуль читается из временного файлового прокси. Обычные настройки Go остаются без изменений. В CI этот шаг выполняется отдельно в каждом задании до сборки. При работе с отдельным checkout коммита `044eca45` запускайте скрипт из ветки поставки, оставив рабочим каталогом корень исходников Iori.
++Для воспроизводимой сборки v78 используйте [сохранённое дерево Kaname](../../.github/inputs/kaname-f564026b-source.tar). Коммит `f564026b` недоступен через публичный Go proxy. [Подготовка модуля](../../.github/scripts/prepare-kaname-module.sh) требует Git, GNU tar и Info-ZIP `zip`. Она сверяет архив, commit, дерево и обе суммы `go.sum`. Только этот модуль читается из временного файлового прокси. Обычные настройки Go остаются без изменений. В CI этот шаг выполняется отдельно в каждом задании до сборки. При работе с отдельным checkout коммита `044eca45` запускайте скрипт из ветки поставки, оставив рабочим каталогом корень исходников Iori.
+
+ ```bash
+ (
 diff --git a/scripts/build-kind-kaname-oci.py b/scripts/build-kind-kaname-oci.py
 index a81c1e45d9c70d829ffa1b83b779d8ca9b422f5a..610728ab7100c54ee3cf600ab3964544321e6853 100755
 --- a/scripts/build-kind-kaname-oci.py
