@@ -312,21 +312,23 @@ var ApplicationService_ServiceDesc = grpc.ServiceDesc{
 }
 
 const (
-	EnvironmentService_List_FullMethodName                    = "/kacho.cloud.iori.v1.EnvironmentService/List"
-	EnvironmentService_Create_FullMethodName                  = "/kacho.cloud.iori.v1.EnvironmentService/Create"
-	EnvironmentService_Delete_FullMethodName                  = "/kacho.cloud.iori.v1.EnvironmentService/Delete"
-	EnvironmentService_PrepareDeletion_FullMethodName         = "/kacho.cloud.iori.v1.EnvironmentService/PrepareDeletion"
-	EnvironmentService_CompleteDeletion_FullMethodName        = "/kacho.cloud.iori.v1.EnvironmentService/CompleteDeletion"
-	EnvironmentService_Get_FullMethodName                     = "/kacho.cloud.iori.v1.EnvironmentService/Get"
-	EnvironmentService_ConfirmRegistration_FullMethodName     = "/kacho.cloud.iori.v1.EnvironmentService/ConfirmRegistration"
-	EnvironmentService_ValidateSpec_FullMethodName            = "/kacho.cloud.iori.v1.EnvironmentService/ValidateSpec"
-	EnvironmentService_ReplaceSpec_FullMethodName             = "/kacho.cloud.iori.v1.EnvironmentService/ReplaceSpec"
-	EnvironmentService_ListSpecRevisions_FullMethodName       = "/kacho.cloud.iori.v1.EnvironmentService/ListSpecRevisions"
-	EnvironmentService_GetSpecRevision_FullMethodName         = "/kacho.cloud.iori.v1.EnvironmentService/GetSpecRevision"
-	EnvironmentService_GetRevisionStatus_FullMethodName       = "/kacho.cloud.iori.v1.EnvironmentService/GetRevisionStatus"
-	EnvironmentService_ListAuditEvents_FullMethodName         = "/kacho.cloud.iori.v1.EnvironmentService/ListAuditEvents"
-	EnvironmentService_GetControllerAssignment_FullMethodName = "/kacho.cloud.iori.v1.EnvironmentService/GetControllerAssignment"
-	EnvironmentService_AssignController_FullMethodName        = "/kacho.cloud.iori.v1.EnvironmentService/AssignController"
+	EnvironmentService_List_FullMethodName                     = "/kacho.cloud.iori.v1.EnvironmentService/List"
+	EnvironmentService_Create_FullMethodName                   = "/kacho.cloud.iori.v1.EnvironmentService/Create"
+	EnvironmentService_Delete_FullMethodName                   = "/kacho.cloud.iori.v1.EnvironmentService/Delete"
+	EnvironmentService_PrepareDeletion_FullMethodName          = "/kacho.cloud.iori.v1.EnvironmentService/PrepareDeletion"
+	EnvironmentService_CompleteDeletion_FullMethodName         = "/kacho.cloud.iori.v1.EnvironmentService/CompleteDeletion"
+	EnvironmentService_Get_FullMethodName                      = "/kacho.cloud.iori.v1.EnvironmentService/Get"
+	EnvironmentService_ConfirmRegistration_FullMethodName      = "/kacho.cloud.iori.v1.EnvironmentService/ConfirmRegistration"
+	EnvironmentService_PreviewDatabaseMigration_FullMethodName = "/kacho.cloud.iori.v1.EnvironmentService/PreviewDatabaseMigration"
+	EnvironmentService_ApproveDatabaseMigration_FullMethodName = "/kacho.cloud.iori.v1.EnvironmentService/ApproveDatabaseMigration"
+	EnvironmentService_ValidateSpec_FullMethodName             = "/kacho.cloud.iori.v1.EnvironmentService/ValidateSpec"
+	EnvironmentService_ReplaceSpec_FullMethodName              = "/kacho.cloud.iori.v1.EnvironmentService/ReplaceSpec"
+	EnvironmentService_ListSpecRevisions_FullMethodName        = "/kacho.cloud.iori.v1.EnvironmentService/ListSpecRevisions"
+	EnvironmentService_GetSpecRevision_FullMethodName          = "/kacho.cloud.iori.v1.EnvironmentService/GetSpecRevision"
+	EnvironmentService_GetRevisionStatus_FullMethodName        = "/kacho.cloud.iori.v1.EnvironmentService/GetRevisionStatus"
+	EnvironmentService_ListAuditEvents_FullMethodName          = "/kacho.cloud.iori.v1.EnvironmentService/ListAuditEvents"
+	EnvironmentService_GetControllerAssignment_FullMethodName  = "/kacho.cloud.iori.v1.EnvironmentService/GetControllerAssignment"
+	EnvironmentService_AssignController_FullMethodName         = "/kacho.cloud.iori.v1.EnvironmentService/AssignController"
 )
 
 // EnvironmentServiceClient is the client API for EnvironmentService service.
@@ -340,6 +342,8 @@ type EnvironmentServiceClient interface {
 	CompleteDeletion(ctx context.Context, in *CompleteEnvironmentDeletionRequest, opts ...grpc.CallOption) (*operation.Operation, error)
 	Get(ctx context.Context, in *GetEnvironmentRequest, opts ...grpc.CallOption) (*EnvironmentView, error)
 	ConfirmRegistration(ctx context.Context, in *ConfirmEnvironmentRegistrationRequest, opts ...grpc.CallOption) (*operation.Operation, error)
+	PreviewDatabaseMigration(ctx context.Context, in *PreviewDatabaseMigrationRequest, opts ...grpc.CallOption) (*DatabaseMigrationPreview, error)
+	ApproveDatabaseMigration(ctx context.Context, in *ApproveDatabaseMigrationRequest, opts ...grpc.CallOption) (*DatabaseMigrationApproval, error)
 	ValidateSpec(ctx context.Context, in *ValidateSpecRequest, opts ...grpc.CallOption) (*ValidateSpecReply, error)
 	ReplaceSpec(ctx context.Context, in *ReplaceSpecRequest, opts ...grpc.CallOption) (*operation.Operation, error)
 	ListSpecRevisions(ctx context.Context, in *ListSpecRevisionsRequest, opts ...grpc.CallOption) (*ListSpecRevisionsResponse, error)
@@ -422,6 +426,26 @@ func (c *environmentServiceClient) ConfirmRegistration(ctx context.Context, in *
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(operation.Operation)
 	err := c.cc.Invoke(ctx, EnvironmentService_ConfirmRegistration_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *environmentServiceClient) PreviewDatabaseMigration(ctx context.Context, in *PreviewDatabaseMigrationRequest, opts ...grpc.CallOption) (*DatabaseMigrationPreview, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(DatabaseMigrationPreview)
+	err := c.cc.Invoke(ctx, EnvironmentService_PreviewDatabaseMigration_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *environmentServiceClient) ApproveDatabaseMigration(ctx context.Context, in *ApproveDatabaseMigrationRequest, opts ...grpc.CallOption) (*DatabaseMigrationApproval, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(DatabaseMigrationApproval)
+	err := c.cc.Invoke(ctx, EnvironmentService_ApproveDatabaseMigration_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -519,6 +543,8 @@ type EnvironmentServiceServer interface {
 	CompleteDeletion(context.Context, *CompleteEnvironmentDeletionRequest) (*operation.Operation, error)
 	Get(context.Context, *GetEnvironmentRequest) (*EnvironmentView, error)
 	ConfirmRegistration(context.Context, *ConfirmEnvironmentRegistrationRequest) (*operation.Operation, error)
+	PreviewDatabaseMigration(context.Context, *PreviewDatabaseMigrationRequest) (*DatabaseMigrationPreview, error)
+	ApproveDatabaseMigration(context.Context, *ApproveDatabaseMigrationRequest) (*DatabaseMigrationApproval, error)
 	ValidateSpec(context.Context, *ValidateSpecRequest) (*ValidateSpecReply, error)
 	ReplaceSpec(context.Context, *ReplaceSpecRequest) (*operation.Operation, error)
 	ListSpecRevisions(context.Context, *ListSpecRevisionsRequest) (*ListSpecRevisionsResponse, error)
@@ -557,6 +583,12 @@ func (UnimplementedEnvironmentServiceServer) Get(context.Context, *GetEnvironmen
 }
 func (UnimplementedEnvironmentServiceServer) ConfirmRegistration(context.Context, *ConfirmEnvironmentRegistrationRequest) (*operation.Operation, error) {
 	return nil, status.Error(codes.Unimplemented, "method ConfirmRegistration not implemented")
+}
+func (UnimplementedEnvironmentServiceServer) PreviewDatabaseMigration(context.Context, *PreviewDatabaseMigrationRequest) (*DatabaseMigrationPreview, error) {
+	return nil, status.Error(codes.Unimplemented, "method PreviewDatabaseMigration not implemented")
+}
+func (UnimplementedEnvironmentServiceServer) ApproveDatabaseMigration(context.Context, *ApproveDatabaseMigrationRequest) (*DatabaseMigrationApproval, error) {
+	return nil, status.Error(codes.Unimplemented, "method ApproveDatabaseMigration not implemented")
 }
 func (UnimplementedEnvironmentServiceServer) ValidateSpec(context.Context, *ValidateSpecRequest) (*ValidateSpecReply, error) {
 	return nil, status.Error(codes.Unimplemented, "method ValidateSpec not implemented")
@@ -725,6 +757,42 @@ func _EnvironmentService_ConfirmRegistration_Handler(srv interface{}, ctx contex
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(EnvironmentServiceServer).ConfirmRegistration(ctx, req.(*ConfirmEnvironmentRegistrationRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _EnvironmentService_PreviewDatabaseMigration_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(PreviewDatabaseMigrationRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(EnvironmentServiceServer).PreviewDatabaseMigration(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: EnvironmentService_PreviewDatabaseMigration_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(EnvironmentServiceServer).PreviewDatabaseMigration(ctx, req.(*PreviewDatabaseMigrationRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _EnvironmentService_ApproveDatabaseMigration_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ApproveDatabaseMigrationRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(EnvironmentServiceServer).ApproveDatabaseMigration(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: EnvironmentService_ApproveDatabaseMigration_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(EnvironmentServiceServer).ApproveDatabaseMigration(ctx, req.(*ApproveDatabaseMigrationRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -907,6 +975,14 @@ var EnvironmentService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "ConfirmRegistration",
 			Handler:    _EnvironmentService_ConfirmRegistration_Handler,
+		},
+		{
+			MethodName: "PreviewDatabaseMigration",
+			Handler:    _EnvironmentService_PreviewDatabaseMigration_Handler,
+		},
+		{
+			MethodName: "ApproveDatabaseMigration",
+			Handler:    _EnvironmentService_ApproveDatabaseMigration_Handler,
 		},
 		{
 			MethodName: "ValidateSpec",

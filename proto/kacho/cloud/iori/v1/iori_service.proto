@@ -172,6 +172,25 @@ service EnvironmentService {
     option (corelib.authz.v1.required_acr_min) = "1";
   }
 
+  // V42 · Проверить актуальную миграцию Job и точную регистрацию базы.
+  rpc PreviewDatabaseMigration(PreviewDatabaseMigrationRequest) returns (DatabaseMigrationPreview) {
+    option (google.api.http) = {get: "/iori/v1/environments/{environment_id}/databaseMigration"};
+    option (corelib.authz.v1.permission) = "iori.environments.previewDatabaseMigration";
+    option (corelib.authz.v1.scope_filtered) = true;
+    option (corelib.authz.v1.required_acr_min) = "1";
+  }
+
+  // V43 · Сохранить решение человека для одного запуска с указанным отпечатком.
+  rpc ApproveDatabaseMigration(ApproveDatabaseMigrationRequest) returns (DatabaseMigrationApproval) {
+    option (google.api.http) = {
+      post: "/iori/v1/environments/{environment_id}/databaseMigration:approve"
+      body: "input"
+    };
+    option (corelib.authz.v1.permission) = "iori.environments.approveDatabaseMigration";
+    option (corelib.authz.v1.scope_filtered) = true;
+    option (corelib.authz.v1.required_acr_min) = "1";
+  }
+
   // V11 · Проверить декларацию без сохранения.
   rpc ValidateSpec(ValidateSpecRequest) returns (ValidateSpecReply) {
     option (google.api.http) = {
@@ -539,6 +558,45 @@ message GetEnvironmentRequest {
 message ConfirmEnvironmentRegistrationRequest {
   string environment_id = 1;
   ConfirmRegistrationInput input = 2;
+}
+
+message PreviewDatabaseMigrationRequest {
+  string environment_id = 1;
+}
+
+// The Job and the database belong to different environments of one application.
+message DatabaseMigrationPreview {
+  string environment_id = 1;
+  string component_id = 2;
+  string run_key = 3;
+  int64 revision = 4;
+  string spec_digest = 5;
+  string image_digest = 6;
+  string database_environment_id = 7;
+  string request_id = 8;
+  string source_id = 9;
+  string registered_version = 10;
+  string target_digest = 11;
+}
+
+message ApproveDatabaseMigrationRequest {
+  string environment_id = 1;
+  ApproveDatabaseMigrationInput input = 2;
+}
+
+message ApproveDatabaseMigrationInput {
+  string target_digest = 1;
+  // Lowercase UUID v4, also required as the Idempotency-Key.
+  string decision_id = 2;
+}
+
+// The public receipt omits the signed internal permit, credentials and SQL target.
+message DatabaseMigrationApproval {
+  string environment_id = 1;
+  string target_digest = 2;
+  string decision_id = 3;
+  string issued_at = 4;
+  string expires_at = 5;
 }
 
 message ValidateSpecRequest {
