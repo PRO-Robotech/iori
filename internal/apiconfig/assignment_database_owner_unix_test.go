@@ -53,10 +53,10 @@ func TestConfirmedAssignmentStartsBoundNativeOwner(t *testing.T) {
 		return confirmed, nil
 	})
 	buildCalls := 0
-	f.workload.databaseOrderRuntime = func(ctx context.Context, got dborderbridge.ConfirmedScopeEnrollment) (NativeDatabaseOrderRuntime, time.Time, error) {
+	f.workload.databaseOrderRuntime = func(ctx context.Context, got AssignmentDatabaseOrderRuntimeEnrollment) (NativeDatabaseOrderRuntime, time.Time, error) {
 		until, bounded := ctx.Deadline()
 		leaseLimit = until
-		if !bounded || until.After(expectedLimit) || got != confirmed {
+		if !bounded || until.After(expectedLimit) || got.ConfirmedScopeEnrollment != confirmed || got.OpenBao != nil {
 			t.Fatal("runtime builder lost the confirmed enrollment")
 		}
 		buildCalls++

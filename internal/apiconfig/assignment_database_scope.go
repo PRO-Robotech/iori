@@ -93,7 +93,9 @@ func (w *loadedAssignmentInstallationWorkload) openDatabaseOrderScope(cfg assign
 		if err := validateAssignmentDatabaseEnrollment(confirmed, scope, *registry); err != nil {
 			return empty, err
 		}
-		if _, err := w.embedded.local.preparation.assignmentDatabaseVault(scope); err != nil {
+		preparation := w.embedded.local.preparation
+		vault, err := preparation.assignmentDatabaseVault(scope)
+		if err != nil {
 			return empty, err
 		}
 		leaseLimit := time.Now().Add(assignmentDatabaseOwnerLease)
@@ -102,9 +104,34 @@ func (w *loadedAssignmentInstallationWorkload) openDatabaseOrderScope(cfg assign
 		}
 		preparing, cancel := context.WithDeadline(ctx, leaseLimit)
 		defer cancel()
-		runtime, expires, err := w.databaseOrderRuntime(preparing, confirmed)
+		input := AssignmentDatabaseOrderRuntimeEnrollment{ConfirmedScopeEnrollment: confirmed}
+		var directory *databaseEnrollmentDirectory
+		var report assignmentDatabaseRuntimeReport
+		if profile := cfg.DatabaseOrderDirectory; profile != nil && profile.PublicationPeer != nil {
+			if !profile.PublicationPeer.allowsWriter(scope, registry.InstallationID) {
+				return empty, dborderowner.ErrDenied
+			}
+			directory = w.databaseEnrollments
+			report, err = directory.readForWriter(preparing, confirmed)
+			if err != nil {
+				return empty, err
+			}
+			readback := report.readback
+			receipt := readback.Receipt
+			if receipt.Namespace != vault.Namespace || receipt.BindingMount != vault.KVMount || receipt.PrimaryMount != preparation.material.Vault.KVMount {
+				return empty, dborderowner.ErrDenied
+			}
+			readback.Receipt.Identities = slices.Clone(readback.Receipt.Identities)
+			input.OpenBao = &readback
+		}
+		runtime, expires, err := w.databaseOrderRuntime(preparing, input)
 		if err != nil {
 			return empty, err
+		}
+		if directory != nil {
+			if err := report.bind(&runtime); err != nil {
+				return empty, err
+			}
 		}
 		runtime, err = w.bindAssignmentDatabaseAuthorities(preparing, *registry, binding, runtime)
 		if err != nil {
@@ -125,6 +152,9 @@ func (w *loadedAssignmentInstallationWorkload) openDatabaseOrderScope(cfg assign
 				defer cancel()
 				if err := read.Err(); err != nil {
 					return err
+				}
+				if directory != nil {
+					return report.confirm(read, directory, confirmed)
 				}
 				database, err := w.databaseOrderRegistrar()
 				if err != nil {

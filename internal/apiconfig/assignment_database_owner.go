@@ -29,7 +29,16 @@ import (
 // The installation supplies Targets, PostgreSQL, WAL, the namespace reader,
 // CNPG writer credentials and the shared CNPG admission listener. The
 // installed workload delivery profile must pin the database binding store.
-type AssignmentDatabaseOrderRuntimeFactory func(ctx context.Context, enrollment dborderbridge.ConfirmedScopeEnrollment) (NativeDatabaseOrderRuntime, time.Time, error)
+type AssignmentDatabaseOrderRuntimeFactory func(ctx context.Context, enrollment AssignmentDatabaseOrderRuntimeEnrollment) (NativeDatabaseOrderRuntime, time.Time, error)
+
+// AssignmentDatabaseOrderRuntimeEnrollment carries the installation's
+// confirmed scope and the public OpenBao pins available to its factory.
+type AssignmentDatabaseOrderRuntimeEnrollment struct {
+	dborderbridge.ConfirmedScopeEnrollment
+	// OpenBao contains the independently observed public registration when
+	// the installation uses the OpenBao publication directory.
+	OpenBao *DatabaseEnrollmentReportReadback
+}
 
 // The installation supplies this session after confirming the current scope
 // enrollment. Its context is canceled on withdrawal or replacement. A new
