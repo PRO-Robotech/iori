@@ -58,7 +58,7 @@ func TestNativeMigrationReadsOneRegisteredLiveDatabase(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var reads, checks, registration int
-			var tlsExpiry time.Time
+			var tlsExpiry, observed time.Time
 			reader := nativeMigrationReader{namespace: ns,
 				check: func(_ context.Context, subject, object, relation string) (bool, error) {
 					checks++
@@ -90,7 +90,8 @@ func TestNativeMigrationReadsOneRegisteredLiveDatabase(t *testing.T) {
 						Binding: dborderowner.Binding{SourceID: id, LogicalVersion: "initial", Reference: workloaddelivery.Reference{
 							Path: "kv/data/database/orders/" + id, Version: "1"}},
 					}
-					tlsExpiry = now.Add(time.Second)
+					observed = now
+					tlsExpiry = now.Add(5 * time.Minute)
 					out := nativeOrderObservation{migrationPrimary: leaf, tlsValidUntil: tlsExpiry, Observation: dborderstatus.Observation{
 						Basis: actual, SQLReachable: true, Reason: dborderstatus.PostgreSQLReady, ObservedAt: now, FreshUntil: now.Add(2 * time.Second), AdmissionDecisionID: order.DecisionID},
 						snapshot: dborderowner.ProviderOrderStatus{WAL: store.WALApproval{Generation: 1}, BindingPayloadDigest: bridgeDigest,
@@ -143,8 +144,9 @@ func TestNativeMigrationReadsOneRegisteredLiveDatabase(t *testing.T) {
 				return
 			}
 			expected := dbordereffect.CNPGMigrationDatabase{Order: order, Namespace: ns, Resources: resources, SourceID: id, RegisteredVersion: version, SourceRevision: "1", SourceDigest: source, ProviderPlanDigest: digest}
-			if checks != 2 || registration != 2 || got.Database != expected || got.ServerLeafDERSHA256 != leaf || got.ValidUntil != tlsExpiry {
-				t.Fatal("lost evidence or extended the primary's lifetime")
+			if checks != 2 || registration != 2 || got.Database != expected || got.ServerLeafDERSHA256 != leaf ||
+				got.ValidUntil != tlsExpiry || !got.ObservedAt.Equal(observed) || !got.FreshUntil.Equal(observed.Add(2*time.Second)) {
+				t.Fatal("the database lookup did not retain independent snapshot and TLS deadlines")
 			}
 		})
 	}

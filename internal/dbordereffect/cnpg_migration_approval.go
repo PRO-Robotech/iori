@@ -15,6 +15,7 @@ import (
 	"github.com/PRO-Robotech/corelib/ids"
 
 	"github.com/PRO-Robotech/iori/internal/access"
+	"github.com/PRO-Robotech/iori/internal/databaseidentity"
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
 	"github.com/PRO-Robotech/iori/internal/jobledger"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
@@ -26,10 +27,11 @@ const cnpgMigrationTargetDomain = "iori/database/cnpg/migration-target/v1"
 // CNPGMigrationApprovalSelection makes the expected confirmation explicit.
 // The approval authority reads the actual target from its installed owners.
 type CNPGMigrationApprovalSelection struct {
-	Job           jobledger.Key
-	DatabaseOrder dborderowner.EffectOrder
-	TargetDigest  string
-	DecisionID    string
+	Job               jobledger.Key
+	DatabaseOrder     dborderowner.EffectOrder
+	RegisteredVersion string
+	TargetDigest      string
+	DecisionID        string
 }
 
 type CNPGMigrationApprovalAuthority struct {
@@ -70,7 +72,8 @@ func (a *CNPGMigrationApprovalAuthority) Approve(ctx context.Context, actor acce
 		return empty, nil, dborderowner.ErrUnavailable
 	}
 	user, human := strings.CutPrefix(actor.SubjectID, "user:")
-	if !human || !ids.IsValid(user, "usr") || actor.InstallationController || !time.Now().Before(actor.ExpiresAt) ||
+	_, versionOK := databaseidentity.RegistrationTime(selection.RegisteredVersion)
+	if !human || !ids.IsValid(user, "usr") || !versionOK || actor.InstallationController || !time.Now().Before(actor.ExpiresAt) ||
 		!jwsv1.ValidJTI(selection.DecisionID) || !workloaddelivery.ValidMaterialDigest(selection.TargetDigest) ||
 		!jwsv1.ValidEnvironmentID(selection.Job.Address.EnvironmentID) ||
 		selection.Job.Address.AccountID != actor.AccountID || selection.DatabaseOrder.Key.Scope.Address.AccountID != actor.AccountID {
@@ -91,22 +94,30 @@ func (a *CNPGMigrationApprovalAuthority) Approve(ctx context.Context, actor acce
 	}
 	ctx, cancel := context.WithDeadline(ctx, actor.ExpiresAt)
 	defer cancel()
-	before, err := a.read(ctx, actor.SubjectID, selection.Job, selection.DatabaseOrder)
+	started := time.Now()
+	before, err := a.read(ctx, actor.SubjectID, selection.Job, selection.DatabaseOrder, selection.RegisteredVersion)
 	if err != nil {
 		return empty, nil, migrationHumanDecision(false, err)
 	}
+	if !before.fresh(started, time.Now()) {
+		return empty, nil, dborderowner.ErrUnavailable
+	}
 	digest, err := CNPGMigrationTargetDigest(before.Target)
 	if err != nil || digest != selection.TargetDigest || selection.Job != before.Target.Job.Key ||
-		selection.DatabaseOrder != before.Target.Database.Order ||
+		selection.DatabaseOrder != before.Target.Database.Order || selection.RegisteredVersion != before.Target.Database.RegisteredVersion ||
 		before.Target.Job.Key.Address.EnvironmentID == before.Target.Database.Order.Key.Scope.Address.EnvironmentID {
 		return empty, nil, dborderowner.ErrDenied
 	}
 	if err := checks(ctx, before.Target.Database); err != nil {
 		return empty, nil, err
 	}
-	after, err := a.read(ctx, actor.SubjectID, selection.Job, selection.DatabaseOrder)
+	started = time.Now()
+	after, err := a.read(ctx, actor.SubjectID, selection.Job, selection.DatabaseOrder, selection.RegisteredVersion)
 	if err != nil {
 		return empty, nil, migrationHumanDecision(false, err)
+	}
+	if !after.fresh(started, time.Now()) {
+		return empty, nil, dborderowner.ErrUnavailable
 	}
 	if ctx.Err() != nil || after.Target != before.Target || after.ServerLeafDERSHA256 != before.ServerLeafDERSHA256 ||
 		!workloaddelivery.ValidMaterialDigest(after.ServerLeafDERSHA256) {

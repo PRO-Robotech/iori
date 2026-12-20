@@ -6,6 +6,7 @@ package kanameauthority
 import (
 	"context"
 	"net"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -20,6 +21,52 @@ import (
 )
 
 func TestEffectReaderUsesFreshOrdinaryIAMCheck(t *testing.T) {
+	checker := &effectIAMFixture{t: t, subject: "user:alice", object: "iori_secret:ise-0123456789abcdefg", relation: "v_readsecretvalue"}
+	reader := openEffectReaderFixture(t, checker)
+	ctx := metadata.NewOutgoingContext(t.Context(), metadata.Pairs("authorization", "unrelated-bearer", "x-untrusted", "other"))
+	for _, want := range []bool{true, false} {
+		allowed, err := reader.CheckSubject(ctx, checker.subject, checker.object, checker.relation)
+		if err != nil || allowed != want {
+			t.Fatalf("current IAM decision = %t, %v, want %t", allowed, err, want)
+		}
+	}
+	if allowed, err := reader.CheckSubject(ctx, checker.subject, checker.object, checker.relation); allowed || err != access.ErrUnavailable {
+		t.Fatalf("broken current IAM returned a decision: %t, %v", allowed, err)
+	}
+	if allowed, err := reader.CheckSubject(ctx, checker.subject, checker.object, "v_createconfig"); allowed || err != access.ErrUnavailable ||
+		checker.calls.Load() != 3 {
+		t.Fatalf("unsupported effect verb reached Kaname: %t, %v", allowed, err)
+	}
+}
+
+func TestEffectReaderRechecksTheExactHumanDatabaseMigrationGrant(t *testing.T) {
+	checker := &effectIAMFixture{t: t, subject: "user:usr00000000000000001",
+		object: "iori_database:db-" + strings.Repeat("a", 64), relation: "v_migratedatabase"}
+	reader := openEffectReaderFixture(t, checker)
+	ctx := metadata.NewOutgoingContext(t.Context(), metadata.Pairs("authorization", "unrelated-bearer", "x-untrusted", "other"))
+	for _, want := range []bool{true, false} {
+		allowed, err := reader.CheckDatabaseMigrationSubject(ctx, checker.subject, checker.object, checker.relation)
+		if err != nil || allowed != want {
+			t.Fatalf("current migration grant = %t, %v, want %t", allowed, err, want)
+		}
+	}
+	for _, tc := range []struct{ subject, object, relation string }{
+		{"service_account:sva00000000000000001", checker.object, checker.relation},
+		{checker.subject, "iori_database:*", checker.relation},
+		{checker.subject, checker.object, "v_usedatabase"},
+	} {
+		if allowed, err := reader.CheckDatabaseMigrationSubject(ctx, tc.subject, tc.object, tc.relation); allowed || err != access.ErrUnavailable {
+			t.Fatalf("invalid migration question survived the reader: %t, %v", allowed, err)
+		}
+	}
+	if allowed, err := reader.CheckSubject(ctx, checker.subject, checker.object, checker.relation); allowed || err != access.ErrUnavailable ||
+		checker.calls.Load() != 2 {
+		t.Fatalf("the general reader forwarded the migration permission: %t, %v", allowed, err)
+	}
+}
+
+func openEffectReaderFixture(t *testing.T, checker *effectIAMFixture) *EffectReader {
+	t.Helper()
 	peers := newTestPeers(t, "")
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -27,7 +74,6 @@ func TestEffectReaderUsesFreshOrdinaryIAMCheck(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = listener.Close() })
 	server := grpc.NewServer(grpc.Creds(credentials.NewTLS(peers.server)))
-	checker := &effectIAMFixture{t: t}
 	iamv1.RegisterInternalIAMServiceServer(server, checker)
 	go func() { _ = server.Serve(listener) }()
 	t.Cleanup(server.Stop)
@@ -38,30 +84,14 @@ func TestEffectReaderUsesFreshOrdinaryIAMCheck(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = reader.Close() })
-	ctx := metadata.NewOutgoingContext(t.Context(), metadata.Pairs("authorization", "unrelated-bearer", "x-untrusted", "other"))
-	const (
-		subject = "user:alice"
-		object  = "iori_secret:ise-0123456789abcdefg"
-	)
-	for _, want := range []bool{true, false} {
-		allowed, err := reader.CheckSubject(ctx, subject, object, "v_readsecretvalue")
-		if err != nil || allowed != want {
-			t.Fatalf("current IAM decision = %t, %v, want %t", allowed, err, want)
-		}
-	}
-	if allowed, err := reader.CheckSubject(ctx, subject, object, "v_readsecretvalue"); allowed || err != access.ErrUnavailable {
-		t.Fatalf("broken current IAM returned a decision: %t, %v", allowed, err)
-	}
-	if allowed, err := reader.CheckSubject(ctx, subject, object, "v_createconfig"); allowed || err != access.ErrUnavailable ||
-		checker.calls.Load() != 3 {
-		t.Fatalf("unsupported effect verb reached Kaname: %t, %v", allowed, err)
-	}
+	return reader
 }
 
 type effectIAMFixture struct {
 	iamv1.UnimplementedInternalIAMServiceServer
-	t     *testing.T
-	calls atomic.Int32
+	t                         *testing.T
+	subject, object, relation string
+	calls                     atomic.Int32
 }
 
 func TestEffectQuestionRequiresExactWorkloadEnvironment(t *testing.T) {
@@ -77,8 +107,8 @@ func TestEffectQuestionRequiresExactWorkloadEnvironment(t *testing.T) {
 
 func (f *effectIAMFixture) Check(ctx context.Context, req *iamv1.CheckRequest) (*iamv1.CheckResponse, error) {
 	assertCaller(f.t, ctx, fixtureExchangeURI)
-	if req.GetSubjectId() != "user:alice" || req.GetObject() != "iori_secret:ise-0123456789abcdefg" ||
-		req.GetRelation() != "v_readsecretvalue" || req.GetTraceId() == "" || req.GetConsistency() != iamv1.CheckRequest_HIGHER_CONSISTENCY {
+	if req.GetSubjectId() != f.subject || req.GetObject() != f.object ||
+		req.GetRelation() != f.relation || req.GetTraceId() == "" || req.GetConsistency() != iamv1.CheckRequest_HIGHER_CONSISTENCY {
 		f.t.Error("effect reader sent a different IAM question")
 	}
 	switch f.calls.Add(1) {

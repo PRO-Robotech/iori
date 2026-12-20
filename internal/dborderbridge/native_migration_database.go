@@ -20,6 +20,8 @@ import (
 type NativeMigrationDatabaseObservation struct {
 	Database            dbordereffect.CNPGMigrationDatabase
 	ServerLeafDERSHA256 string
+	ObservedAt          time.Time
+	FreshUntil          time.Time
 	ValidUntil          time.Time
 }
 
@@ -112,5 +114,6 @@ func (r nativeMigrationReader) read(ctx context.Context, subject string, basis d
 	if ctx.Err() != nil || !time.Now().Before(until) {
 		return empty, dborderowner.ErrUnavailable
 	}
-	return NativeMigrationDatabaseObservation{Database: database, ServerLeafDERSHA256: fact.migrationPrimary, ValidUntil: until}, nil
+	return NativeMigrationDatabaseObservation{Database: database, ServerLeafDERSHA256: fact.migrationPrimary,
+		ObservedAt: fact.ObservedAt, FreshUntil: until, ValidUntil: fact.tlsValidUntil}, nil
 }

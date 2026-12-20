@@ -74,19 +74,27 @@ type CNPGMigrationApproval struct {
 }
 
 // CNPGMigrationState comes from separately enrolled live Job, database and
-// user-grant authorities. ValidUntil bounds all of their evidence, including
-// the enrolled primary's current server certificate.
+// user-grant authorities. FreshUntil limits the immediate use of the snapshot.
+// ValidUntil bounds a resulting login by the current PostgreSQL TLS chain.
 type CNPGMigrationState struct {
 	Target              CNPGMigrationTarget
 	ServerLeafDERSHA256 string
+	ObservedAt          time.Time
+	FreshUntil          time.Time
 	ValidUntil          time.Time
 }
 
 // ReadCNPGMigrationState must verify the current human migration grant, open
-// Job assignment and registered, WAL-confirmed database publication for these
-// lookup keys. Closed or retired effects must be denied. The caller's approval
-// fields are never supplied as evidence of the resulting snapshot.
-type ReadCNPGMigrationState func(context.Context, string, jobledger.Key, dborderowner.EffectOrder) (CNPGMigrationState, error)
+// Job assignment and WAL-confirmed publication at the exact native registration
+// version. Closed or retired effects must be denied. The supplied version is a
+// selector and has to be confirmed by the live registration authority.
+type ReadCNPGMigrationState func(ctx context.Context, subject string, job jobledger.Key,
+	order dborderowner.EffectOrder, registeredVersion string) (CNPGMigrationState, error)
+
+func (s CNPGMigrationState) fresh(started, now time.Time) bool {
+	return !s.ObservedAt.Before(started) && !now.Before(s.ObservedAt) && now.Before(s.FreshUntil) &&
+		s.FreshUntil.Sub(s.ObservedAt) <= dborderowner.DatabaseProviderProbeLifetime && !s.ValidUntil.Before(s.FreshUntil)
+}
 
 type CNPGMigrationVerifier struct {
 	key       ed25519.PublicKey
@@ -180,11 +188,12 @@ func (v *CNPGMigrationVerifier) Verify(ctx context.Context, approval CNPGMigrati
 	ctx, cancel := context.WithDeadline(ctx, approval.ExpiresAt)
 	defer cancel()
 	target := approval.Target
-	current, err := v.readState(ctx, approval.SubjectID, target.Job.Key, target.Database.Order)
+	started := time.Now()
+	current, err := v.readState(ctx, approval.SubjectID, target.Job.Key, target.Database.Order, target.Database.RegisteredVersion)
 	if errors.Is(err, dborderowner.ErrDenied) || errors.Is(err, dborderowner.ErrNotFound) {
 		return empty, dborderowner.ErrDenied
 	}
-	if err != nil || ctx.Err() != nil {
+	if err != nil || ctx.Err() != nil || !current.fresh(started, time.Now()) {
 		return empty, dborderowner.ErrUnavailable
 	}
 	if current.Target != target || current.ValidUntil.Before(approval.ExpiresAt) ||

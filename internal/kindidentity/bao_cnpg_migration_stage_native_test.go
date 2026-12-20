@@ -166,8 +166,13 @@ func cnpgMigrationNativeLease(t *testing.T) dbordereffect.CNPGMigrationLeaseReco
 		t.Fatal(err)
 	}
 	verifier, err := dbordereffect.NewCNPGMigrationVerifier(pub,
-		func(context.Context, string, jobledger.Key, dborderowner.EffectOrder) (dbordereffect.CNPGMigrationState, error) {
-			return dbordereffect.CNPGMigrationState{Target: target, ServerLeafDERSHA256: digest, ValidUntil: approval.ExpiresAt}, nil
+		func(_ context.Context, _ string, _ jobledger.Key, _ dborderowner.EffectOrder, version string) (dbordereffect.CNPGMigrationState, error) {
+			if version != target.Database.RegisteredVersion {
+				t.Fatal("unverified registration version reached the lease")
+			}
+			observed := time.Now()
+			return dbordereffect.CNPGMigrationState{Target: target, ServerLeafDERSHA256: digest,
+				ObservedAt: observed, FreshUntil: observed.Add(time.Second), ValidUntil: approval.ExpiresAt}, nil
 		})
 	if err != nil {
 		t.Fatal(err)

@@ -62,17 +62,51 @@ func newCNPGMigrationFixture(t *testing.T) *cnpgMigrationFixture {
 	}
 	f.key = private
 	f.verifier, err = NewCNPGMigrationVerifier(public,
-		func(_ context.Context, subject string, key jobledger.Key, order dborderowner.EffectOrder) (CNPGMigrationState, error) {
+		func(_ context.Context, subject string, key jobledger.Key, order dborderowner.EffectOrder, version string) (CNPGMigrationState, error) {
 			f.reads++
-			if subject != f.approval.SubjectID || key != f.approval.Target.Job.Key || order != f.approval.Target.Database.Order {
+			if subject != f.approval.SubjectID || key != f.approval.Target.Job.Key || order != f.approval.Target.Database.Order ||
+				version != f.approval.Target.Database.RegisteredVersion {
 				t.Fatal("unexpected migration lookup")
 			}
-			return f.current, f.readError
+			state := f.current
+			state.ObservedAt = time.Now()
+			state.FreshUntil = state.ObservedAt.Add(time.Second)
+			if state.ValidUntil.Before(state.FreshUntil) {
+				state.FreshUntil = state.ValidUntil
+			}
+			return state, f.readError
 		})
 	if err != nil {
 		t.Fatal(err)
 	}
 	return f
+}
+
+func TestCNPGMigrationVerifierRequiresAFreshObservation(t *testing.T) {
+	for _, name := range []string{"earlier observation", "expired observation", "too long", "future observation"} {
+		t.Run(name, func(t *testing.T) {
+			f := newCNPGMigrationFixture(t)
+			live := f.verifier.readState
+			f.verifier.readState = func(ctx context.Context, subject string, key jobledger.Key, order dborderowner.EffectOrder, version string) (CNPGMigrationState, error) {
+				state, err := live(ctx, subject, key, order, version)
+				switch name {
+				case "earlier observation":
+					state.ObservedAt = state.ObservedAt.Add(-100 * time.Millisecond)
+				case "expired observation":
+					state.FreshUntil = state.ObservedAt
+				case "too long":
+					state.FreshUntil = state.ObservedAt.Add(time.Minute)
+				case "future observation":
+					state.ObservedAt = state.ObservedAt.Add(time.Second)
+				}
+				return state, err
+			}
+			plan, err := f.verifier.Verify(t.Context(), f.approval, f.sign(t, f.approval))
+			if plan.Login() != "" || !errors.Is(err, dborderowner.ErrUnavailable) {
+				t.Fatalf("invalid observation released a migration login: %v", err)
+			}
+		})
+	}
 }
 
 func (f *cnpgMigrationFixture) sign(t *testing.T, approval CNPGMigrationApproval) []byte {

@@ -55,9 +55,27 @@ func (c *EffectReader) Close() error {
 // The scoped projector identity supplies mTLS authentication for the request.
 func (c *EffectReader) CheckSubject(ctx context.Context, subject, object, relation string) (bool, error) {
 	kind, id, ok := strings.Cut(subject, ":")
-	if c == nil || c.iam == nil || ctx.Err() != nil || !ok || !jwsv1.ValidID(id) ||
+	if !ok || !jwsv1.ValidID(id) ||
 		(kind != "user" && kind != "service_account") || !validEffectQuestion(object, relation) ||
 		(relation == "v_usedatabase" && (kind != "service_account" || !ids.IsValid(id, "sva"))) {
+		return false, access.ErrUnavailable
+	}
+	return c.checkSubject(ctx, subject, object, relation)
+}
+
+// CheckDatabaseMigrationSubject only accepts a human subject and the exact
+// registered database migration relation. Ordinary effect reads use CheckSubject.
+func (c *EffectReader) CheckDatabaseMigrationSubject(ctx context.Context, subject, object, relation string) (bool, error) {
+	user, human := strings.CutPrefix(subject, "user:")
+	source, database := strings.CutPrefix(object, "iori_database:")
+	if !human || !ids.IsValid(user, "usr") || !database || !databaseidentity.ValidSourceID(source) || relation != "v_migratedatabase" {
+		return false, access.ErrUnavailable
+	}
+	return c.checkSubject(ctx, subject, object, relation)
+}
+
+func (c *EffectReader) checkSubject(ctx context.Context, subject, object, relation string) (bool, error) {
+	if c == nil || c.iam == nil || ctx == nil || ctx.Err() != nil {
 		return false, access.ErrUnavailable
 	}
 	ctx, cancel := context.WithTimeout(metadata.NewOutgoingContext(ctx, nil), callTimeout)

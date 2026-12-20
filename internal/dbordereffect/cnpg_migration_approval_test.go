@@ -27,10 +27,10 @@ func TestCNPGMigrationApprovalAuthorityChecksHumanAndSeparateJob(t *testing.T) {
 		t.Fatal(err)
 	}
 	selection := CNPGMigrationApprovalSelection{Job: target.Job.Key, DatabaseOrder: target.Database.Order,
-		TargetDigest: digest, DecisionID: f.approval.DecisionID}
+		RegisteredVersion: target.Database.RegisteredVersion, TargetDigest: digest, DecisionID: f.approval.DecisionID}
 	want := []string{"iori_environment:" + target.Job.Key.Address.EnvironmentID + "#v_writespec",
 		"iori_database:" + target.Database.SourceID + "#v_migratedatabase"}
-	for _, name := range []string{"accepted", "database grant denied", "Job write denied", "workload service account", "stale confirmation"} {
+	for _, name := range []string{"accepted", "database grant denied", "Job write denied", "workload service account", "invalid registration version", "stale confirmation"} {
 		t.Run(name, func(t *testing.T) {
 			var checks []string
 			authority, err := NewCNPGMigrationApprovalAuthority(f.key, migrationApprovalAccess(func(_ context.Context, received access.Actor, object, relation string) (bool, error) {
@@ -48,6 +48,8 @@ func TestCNPGMigrationApprovalAuthorityChecksHumanAndSeparateJob(t *testing.T) {
 			switch name {
 			case "workload service account":
 				subject.SubjectID = "service_account:sva00000000000000001"
+			case "invalid registration version":
+				request.RegisteredVersion = "initial"
 			case "stale confirmation":
 				request.TargetDigest = domainDigest("fixture", []byte("stale"))
 			}
@@ -65,7 +67,7 @@ func TestCNPGMigrationApprovalAuthorityChecksHumanAndSeparateJob(t *testing.T) {
 			if !errors.Is(err, dborderowner.ErrDenied) || len(signature) != 0 || approval != (CNPGMigrationApproval{}) {
 				t.Fatalf("unconfirmed migration yielded a signature: %v", err)
 			}
-			if (name == "workload service account" || name == "stale confirmation") && len(checks) != 0 {
+			if (name == "workload service account" || name == "invalid registration version" || name == "stale confirmation") && len(checks) != 0 {
 				t.Fatal("incompatible input reached IAM")
 			}
 		})
