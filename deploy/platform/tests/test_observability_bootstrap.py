@@ -84,6 +84,17 @@ class ObservabilityBootstrapTests(unittest.TestCase):
 
     def retained(self):
         docs = self.render("observability")
+        name = "iori-observation-registry"
+        registry = docs["ConfigMap", name]
+        # Helm and the API server supply this metadata after the cold install.
+        metadata = registry["metadata"]
+        metadata.update(uid=FIXTURE["fixture"].UID, resourceVersion="4")
+        metadata.setdefault("labels", {})["app.kubernetes.io/managed-by"] = "Helm"
+        metadata["annotations"].update({
+            "meta.helm.sh/release-name": RELEASE,
+            "meta.helm.sh/release-namespace": NAMESPACE,
+        })
+        self.server.documents[f"/api/v1/namespaces/{NAMESPACE}/configmaps/{name}"] = registry
         for kind, api, resource in BACKENDS:
             backend = docs[kind, RELEASE]
             backend["metadata"].update(uid=FIXTURE["fixture"].UID, resourceVersion="3")
@@ -93,7 +104,10 @@ class ObservabilityBootstrapTests(unittest.TestCase):
     def test_existing_helm_backends_are_reused_without_hooks(self):
         self.retained()
         kind, api, resource = BACKENDS[0]
-        self.assertNotIn((kind, RELEASE), self.render("observability"))
+        docs = self.render("observability")
+        for retained_kind, _, _ in BACKENDS:
+            self.assertNotIn((retained_kind, RELEASE), docs)
+        self.assertNotIn(("ConfigMap", "iori-observation-registry"), docs)
         self.server.documents.pop(backend_path(api, resource))
         docs = self.render("observability")
         self.assertIn((kind, RELEASE), docs)

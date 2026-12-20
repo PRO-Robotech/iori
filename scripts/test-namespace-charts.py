@@ -832,7 +832,18 @@ class NamespaceChartTests(unittest.TestCase):
         self.assertIn(applications.CARRIER, image_policy["validations"][-1]["expression"])
         profile = self.inventory["prt-iori"]["certificates"]
         self.assertEqual(len(profile), 36)
-        self.assertEqual(len(self.full_inventory["prt-iori"]["certificates"]) - len(profile), 16)
+        database = self.database_inventory["prt-iori"]["certificates"]
+        full = self.full_inventory["prt-iori"]["certificates"]
+        self.assertLess(profile.keys(), database.keys())
+        self.assertLess(database.keys(), full.keys())
+        self.assertEqual(len(database) - len(profile), 10)
+        self.assertEqual(full.keys() - database.keys(), {
+            "controller-owner-control", "controller-plan-owner",
+            "d5-manager-wal", "d5-mount-read", "d5-reference-api-client",
+            "d5-reference-kaname", "d5-reference-server", "d5-reference-wal",
+            "iori-postgres-db-order-installer", "iori-postgres-db-order-lease-manager",
+            "iori-postgres-db-order-reader", "iori-postgres-vault-projection-proof",
+        })
         self.assert_issued_certificates(docs, profile)
         self.assertIn(("StatefulSet", "iori-gateway"), docs)
         for name, prefix in (("iori-gateway", "IORI_GATEWAY_"), ("iori-admin", "IORI_ADMIN_")):
