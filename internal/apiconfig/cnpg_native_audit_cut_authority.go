@@ -25,6 +25,7 @@ import (
 
 const (
 	cnpgAuditArmPath       = "/internal/iori/v1/cnpg-native-audit-arm"
+	cnpgAuditArmedPath     = "/internal/iori/v1/cnpg-native-audit-armed"
 	cnpgAuditChallengePath = "/internal/iori/v1/cnpg-native-audit-challenge"
 	cnpgAuditBarrierPath   = "/internal/iori/v1/cnpg-native-audit-barrier"
 )
@@ -32,6 +33,11 @@ const (
 type cnpgAuditArmRequest struct {
 	Version    int                                     `json:"version"`
 	Checkpoint dbordereffect.CNPGNativeAuditCheckpoint `json:"checkpoint"`
+}
+
+type cnpgAuditArmedRequest struct {
+	Version int                                        `json:"version"`
+	Epoch   dbordereffect.CNPGNativeAuditCoverageEpoch `json:"epoch"`
 }
 
 type cnpgAuditChallengeRequest struct {
@@ -74,11 +80,18 @@ type cnpgAuditCutExchange struct {
 	claimed   bool
 }
 
-func (a *cnpgAuditCutAuthority) serveCut(w http.ResponseWriter, r *http.Request) {
-	if !cnpgAuditExactPath(r, assignmentDatabaseAuditPath) {
+func (a *cnpgAuditCutAuthority) serveReader(w http.ResponseWriter, r *http.Request) {
+	switch {
+	case cnpgAuditExactPath(r, assignmentDatabaseAuditPath):
+		a.serveCut(w, r)
+	case cnpgAuditExactPath(r, cnpgAuditArmedPath):
+		a.serveArmed(w, r)
+	default:
 		w.WriteHeader(http.StatusNotFound)
-		return
 	}
+}
+
+func (a *cnpgAuditCutAuthority) serveCut(w http.ResponseWriter, r *http.Request) {
 	var request assignmentDatabaseAuditRequest
 	if !readCNPGNativeAuditPacket(w, r, &request) {
 		return
@@ -102,10 +115,45 @@ func (a *cnpgAuditCutAuthority) serveCut(w http.ResponseWriter, r *http.Request)
 	_, _ = w.Write(body)
 }
 
+func (a *cnpgAuditCutAuthority) serveArmed(w http.ResponseWriter, r *http.Request) {
+	var request cnpgAuditArmedRequest
+	if !readCNPGNativeAuditPacket(w, r, &request) {
+		return
+	}
+	switch {
+	case request.Version != 1:
+		w.WriteHeader(http.StatusBadRequest)
+	case request.Epoch != a.epoch:
+		w.WriteHeader(http.StatusForbidden)
+	case !a.coverage.Armed() || r.Context().Err() != nil:
+		w.WriteHeader(http.StatusServiceUnavailable)
+	default:
+		w.WriteHeader(http.StatusNoContent)
+	}
+}
+
+func (a *cnpgAuditCutAuthority) serveOps(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if !cnpgAuditExactPath(r, "/readyz") && !cnpgAuditExactPath(r, "/livez") {
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	if r.URL.Path == "/readyz" && !a.coverage.IntakeReady() {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
 func (a *cnpgAuditCutAuthority) requestCut(ctx context.Context, query dbordereffect.CNPGNativeAuditCutQuery,
 	readerValid func(time.Time) bool,
 ) ([]byte, error) {
-	if _, bounded := ctx.Deadline(); !bounded || ctx.Err() != nil || !readerValid(time.Now()) {
+	if _, bounded := ctx.Deadline(); !bounded || ctx.Err() != nil || !readerValid(time.Now()) || !a.coverage.Armed() {
 		return nil, dborderowner.ErrUnavailable
 	}
 	id, err := uuid.NewRandom()

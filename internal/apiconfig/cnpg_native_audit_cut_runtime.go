@@ -9,6 +9,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"net"
 	"net/http"
@@ -38,8 +39,39 @@ type cnpgAuditAuthorityConfig struct {
 	Reader              cnpgAuditPortFile      `json:"reader"`
 	Lifecycle           cnpgAuditPortFile      `json:"lifecycle"`
 	Events              cnpgAuditPortFile      `json:"events"`
+	Ops                 *OpsListener           `json:"ops,omitempty"`
 
 	QualificationCapture *databaseQualificationCaptureEnrollment `json:"qualificationCapture,omitempty"`
+}
+
+// NewCNPGNativeAuditArmProbe gives an enrolled reader an exact-epoch gate for
+// accepting new orders. The operator supplies the independently pinned epoch.
+func NewCNPGNativeAuditArmProbe(endpoint AssignmentDatabaseQualificationEndpoint, epoch dbordereffect.CNPGNativeAuditCoverageEpoch,
+	timeout time.Duration,
+) (func(context.Context) error, error) {
+	transport, err := endpoint.load(timeout)
+	if err != nil {
+		return nil, err
+	}
+	transport.Path = cnpgAuditArmedPath
+	transport.RequestLimit = assignmentDatabaseAuditLimit
+	transport.ResponseLimit = 1
+	transport.MinTLSVersion = tls.VersionTLS13
+	transport.CancelDialWithRequest = true
+	client, err := ownerhttp.New(transport)
+	if err != nil {
+		return nil, err
+	}
+	request, err := json.Marshal(cnpgAuditArmedRequest{Version: 1, Epoch: epoch})
+	if err != nil {
+		return nil, dborderowner.ErrInvalid
+	}
+	return func(ctx context.Context) error {
+		if err := client.PostNoContent(ctx, request); err != nil {
+			return dborderowner.ErrUnavailable
+		}
+		return nil
+	}, nil
 }
 
 type cnpgAuditAPIServerFile struct {
@@ -83,7 +115,7 @@ func RunNativeCNPGCutAuthority(ctx context.Context, path string) error {
 	}
 	defer authority.coverage.Close()
 
-	// Acquire all three sockets before admitting traffic on any of them.
+	// Acquire all sockets before admitting traffic on any of them.
 	listeners := make([]net.Listener, 0, len(servers))
 	var bind net.ListenConfig
 	for _, server := range servers {
@@ -97,7 +129,12 @@ func RunNativeCNPGCutAuthority(ctx context.Context, path string) error {
 	group, lifetime := errgroup.WithContext(ctx)
 	for i, server := range servers {
 		server.BaseContext = func(net.Listener) context.Context { return lifetime }
-		group.Go(func() error { return apiserver.ServeBoundOwner(lifetime, listeners[i], server, cnpgAuditAuthorityName) })
+		group.Go(func() error {
+			if server.TLSConfig == nil {
+				return serveCNPGNativeAuditOps(lifetime, listeners[i], server)
+			}
+			return apiserver.ServeBoundOwner(lifetime, listeners[i], server, cnpgAuditAuthorityName)
+		})
 	}
 	return group.Wait()
 }
@@ -149,7 +186,7 @@ func (cfg cnpgAuditAuthorityConfig) open() ([]*http.Server, *cnpgAuditCutAuthori
 		return nil, nil, err
 	}
 	authority := &cnpgAuditCutAuthority{coverage: coverage, epoch: epoch, webhookName: cfg.CreateWebhookName, signingKey: private}
-	servers[0].Handler = cfg.Reader.protect(timeout, http.HandlerFunc(authority.serveCut))
+	servers[0].Handler = cfg.Reader.protect(timeout, http.HandlerFunc(authority.serveReader))
 	servers[1].Handler = cfg.Lifecycle.protect(timeout, http.HandlerFunc(authority.serveLifecycle))
 	servers[2].Handler = cfg.Events.protect(timeout, coverage)
 	if capture := cfg.QualificationCapture; capture != nil {
@@ -163,7 +200,25 @@ func (cfg cnpgAuditAuthorityConfig) open() ([]*http.Server, *cnpgAuditCutAuthori
 			return nil, nil, err
 		}
 	}
+	if cfg.Ops != nil {
+		if !validListenerAddress(cfg.Ops.Address) || seenAddresses[cfg.Ops.Address] {
+			coverage.Close()
+			return nil, nil, dborderowner.ErrInvalid
+		}
+		ops := ownerHTTPServer(cfg.Ops.Address, nil, timeout)
+		ops.Handler = http.HandlerFunc(authority.serveOps)
+		servers = append(servers, ops)
+	}
 	return servers, authority, nil
+}
+
+func serveCNPGNativeAuditOps(ctx context.Context, listener net.Listener, server *http.Server) error {
+	stop := context.AfterFunc(ctx, func() { _ = server.Close() })
+	defer stop()
+	if err := server.Serve(listener); !errors.Is(err, http.ErrServerClosed) {
+		return errors.New("could not serve the CNPG native audit readiness listener")
+	}
+	return nil
 }
 
 func (cfg cnpgAuditAuthorityConfig) epoch() dbordereffect.CNPGNativeAuditCoverageEpoch {

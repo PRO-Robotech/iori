@@ -11,6 +11,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/dborderbridge"
@@ -44,33 +45,68 @@ type databaseQualificationCaptureEnrollment struct {
 func (p databaseQualificationCaptureEnrollment) mount(server *http.Server, audit *cnpgAuditCutAuthority, auditFile string,
 	caller AssignmentDatabaseQualificationPeer,
 ) error {
+	if audit.epoch.Namespace.Namespace != databaseInfrastructureNamespace || !validMaterialPath(p.CNPGFile) ||
+		!distinctAssignmentDatabaseFiles([]string{p.CNPGFile, auditFile}, p.DryRunTokenFile, p.CaptureSeedFile) ||
+		p.Read.Timeout.Value() <= 0 || p.Read.Timeout.Value() > qualificationMaxTimeout || !p.Read.SQL.valid() {
+		return dborderowner.ErrInvalid
+	}
+	// The CNPG release can accept native audit enrollment before the Iori
+	// target, WAL and SQL projections exist. Cache successful enrollment for
+	// this audit process and retry missing material on authenticated requests.
+	var mu sync.Mutex
+	var capture http.Handler
+	open := func() http.Handler {
+		mu.Lock()
+		defer mu.Unlock()
+		if capture == nil {
+			capture, _ = p.open(audit, auditFile, caller)
+		}
+		return capture
+	}
+	peer := cnpgAuditPortFile{PeerURI: caller.URI, PeerSPKI: p.Caller.SPKISHA256}
+	handler := peer.protect(p.Read.Timeout.Value(), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !cnpgAuditExactPath(r, AssignmentDatabaseQualificationCapturePath) {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		if !audit.coverage.Armed() || r.Context().Err() != nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		capture := open()
+		if capture == nil || r.Context().Err() != nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		capture.ServeHTTP(w, r)
+	}))
+	return mountQualificationAuthority(server, AssignmentDatabaseQualificationCapturePath, caller, handler)
+}
+
+func (p databaseQualificationCaptureEnrollment) open(audit *cnpgAuditCutAuthority, auditFile string,
+	caller AssignmentDatabaseQualificationPeer,
+) (http.Handler, error) {
 	cnpg, err := LoadAssignmentDatabaseCNPG(p.CNPGFile)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	epoch := audit.epoch
 	if cnpg.file.Kubernetes.Origin != epoch.APIServer.Origin || cnpg.serverPin != epoch.APIServer.SPKISHA256 ||
-		cnpg.file.Kubernetes.NamespaceUID != epoch.Namespace.NamespaceUID || cnpg.file.WebhookName != audit.webhookName ||
-		epoch.Namespace.Namespace != databaseInfrastructureNamespace ||
-		!distinctAssignmentDatabaseFiles([]string{p.CNPGFile, auditFile}, p.DryRunTokenFile, p.CaptureSeedFile) {
-		return dborderowner.ErrDenied
+		cnpg.file.Kubernetes.NamespaceUID != epoch.Namespace.NamespaceUID || cnpg.file.WebhookName != audit.webhookName {
+		return nil, dborderowner.ErrDenied
 	}
 	read, err := p.readConfig(cnpg, epoch.Namespace.Scope.InstallationID, epoch.Namespace.ClusterID, caller)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	cutKey := audit.signingKey.Public().(ed25519.PublicKey)
 	if cutKey.Equal(read.CapturePublicKey) || cutKey.Equal(cnpg.approvalKey) {
-		return dborderowner.ErrDenied
+		return nil, dborderowner.ErrDenied
 	}
-	handler, err := OpenAssignmentDatabaseQualificationCapture(AssignmentDatabaseQualificationCaptureConfig{
+	return OpenAssignmentDatabaseQualificationCapture(AssignmentDatabaseQualificationCaptureConfig{
 		Read: read, Caller: caller, CaptureSeedFile: p.CaptureSeedFile, DryRunTokenFile: p.DryRunTokenFile,
 		ReadAudit: audit.qualificationAudit(auditFile, cutKey),
 	})
-	if err != nil {
-		return err
-	}
-	return mountQualificationAuthority(server, AssignmentDatabaseQualificationCapturePath, caller, handler)
 }
 
 func (p databaseQualificationCaptureEnrollment) readConfig(cnpg *AssignmentDatabaseCNPG, installation, cluster string,

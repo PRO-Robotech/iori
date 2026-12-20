@@ -21,6 +21,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -29,6 +30,56 @@ import (
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 )
+
+func TestCNPGNativeAuditAuthoritySeparatesIntakeAndArmedCoverage(t *testing.T) {
+	f := newCNPGNativeAuditAuthorityFixture(t, 3*time.Second)
+	probe, err := NewCNPGNativeAuditArmProbe(f.readerEndpoint, f.config.epoch(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ops := func(path string, want int) {
+		t.Helper()
+		response := httptest.NewRecorder()
+		f.authority.serveOps(response, httptest.NewRequest(http.MethodGet, path, nil))
+		if response.Code != want || response.Body.Len() != 0 {
+			t.Fatalf("ops %s status %d, want %d", path, response.Code, want)
+		}
+	}
+	ops("/readyz", http.StatusNoContent)
+	ops(cnpgAuditArmedPath, http.StatusNotFound)
+	if err := probe(t.Context()); !errors.Is(err, dborderowner.ErrUnavailable) {
+		t.Fatalf("empty intake was reported armed: %v", err)
+	}
+	if _, _, err := f.reader.readCut(t.Context(), f.query); !errors.Is(err, dborderowner.ErrUnavailable) {
+		t.Fatalf("unarmed authority accepted a cut: %v", err)
+	}
+	f.expect(t, f.lifecycleClient, f.lifecycleURL+cnpgAuditChallengePath, cnpgAuditChallengeRequest{Version: 1}, http.StatusNoContent)
+	f.armAndDeliver(t)
+	if err := probe(t.Context()); err != nil {
+		t.Fatalf("enrolled coverage was not reported armed: %v", err)
+	}
+	op := cnpgAuditArmedRequest{Version: 1, Epoch: f.config.epoch()}
+	op.Epoch.APIServer.UID = "00000000-0000-4000-8000-000000000090"
+	f.expect(t, f.readerClient, f.readerURL+cnpgAuditArmedPath, op, http.StatusForbidden)
+	f.expect(t, f.lifecycleClient, f.lifecycleURL+cnpgAuditArmedPath, op, http.StatusNotFound)
+	// Replacing the path must permanently close the epoch, even if the
+	// original protected file is moved back afterward.
+	original := filepath.Join(filepath.Dir(f.config.AuditFile), "old-audit.jsonl")
+	if err := os.Rename(f.config.AuditFile, original); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(f.config.AuditFile, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := probe(t.Context()); !errors.Is(err, dborderowner.ErrUnavailable) {
+		t.Fatalf("rotated audit sink was reported armed: %v", err)
+	}
+	if err := os.Rename(original, f.config.AuditFile); err != nil {
+		t.Fatal(err)
+	}
+	ops("/readyz", http.StatusServiceUnavailable)
+	ops("/livez", http.StatusNoContent)
+}
 
 func TestCNPGNativeAuditAuthorityServesVerifiedCutToAssignmentReader(t *testing.T) {
 	f := newCNPGNativeAuditAuthorityFixture(t, 3*time.Second)
@@ -318,6 +369,7 @@ type cnpgNativeAuditAuthorityFixture struct {
 	authority                                         *cnpgAuditCutAuthority
 	query                                             dbordereffect.CNPGNativeAuditCutQuery
 	reader                                            *assignmentDatabaseOrderAuditReader
+	readerEndpoint                                    AssignmentDatabaseQualificationEndpoint
 	signingPublic                                     ed25519.PublicKey
 	readerURL, lifecycleURL, eventsURL                string
 	readerClient, lifecycleClient, eventsClient       *http.Client
@@ -373,6 +425,14 @@ func newCNPGNativeAuditAuthorityFixture(t *testing.T, timeout time.Duration) cnp
 		*clients[i] = cnpgAuditTestClient(t, roots, tls.VersionTLS13, certificate)
 		if i == 0 {
 			cutClientFiles = clientFiles
+			serverCertificate, err := loadKeyPair(serving.CertificateFile, serving.KeyFile)
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.readerEndpoint = AssignmentDatabaseQualificationEndpoint{
+				Owner:          ReadOwner{Origin: f.readerURL, PeerURI: sampleURI + "server-reader", TLS: clientFiles},
+				PeerSPKISHA256: fmt.Sprintf("%x", sha256.Sum256(serverCertificate.Leaf.RawSubjectPublicKeyInfo)),
+			}
 			f.oldTLSClient = cnpgAuditTestClient(t, roots, tls.VersionTLS12, certificate)
 		}
 	}

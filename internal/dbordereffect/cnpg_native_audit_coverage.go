@@ -81,6 +81,7 @@ type CNPGNativeAuditCoverage struct {
 	startedAt time.Time
 	receipts  map[string]cnpgNativeAuditCoverageStages
 	inFlight  int
+	lastCut   int64
 	failed    bool
 }
 
@@ -144,6 +145,50 @@ func (c *CNPGNativeAuditCoverage) Arm(peer *tls.ConnectionState, start CNPGNativ
 	c.file, c.fileInfo, c.startedAt = file, info, start.DrainedAt.UTC()
 	c.receipts = make(map[string]cnpgNativeAuditCoverageStages)
 	return nil
+}
+
+// IntakeReady checks the dedicated file before the lifecycle owner starts
+// coverage. A new process can receive the arm exchange once the file is empty
+// and securely readable.
+func (c *CNPGNativeAuditCoverage) IntakeReady() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.failed {
+		return false
+	}
+	if c.file != nil {
+		return c.activeEpoch()
+	}
+	file, err := openCNPGNativeAuditFile(c.cfg.Path)
+	if err != nil {
+		return false
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	return err == nil && info.Size() == 0
+}
+
+// Armed reports whether lifecycle enrollment is active and its original
+// file is still available. Each cut requires a fresh barrier independently.
+func (c *CNPGNativeAuditCoverage) Armed() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return !c.failed && c.file != nil && c.activeEpoch()
+}
+
+func (c *CNPGNativeAuditCoverage) activeEpoch() bool {
+	file, err := openCNPGNativeAuditFile(c.cfg.Path)
+	if err != nil {
+		c.failed = true
+		return false
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil || info.Size() < c.lastCut || !os.SameFile(c.fileInfo, info) {
+		c.failed = true
+		return false
+	}
+	return true
 }
 
 func (c *CNPGNativeAuditCoverage) Close() error {
@@ -249,6 +294,7 @@ func (c *CNPGNativeAuditCoverage) VerifyPrefix(ctx context.Context, peer *tls.Co
 	if ctx.Err() != nil || !c.cfg.Boundary.matches(peer) {
 		return none, dborderowner.ErrUnavailable
 	}
+	c.lastCut = info.Size()
 	return CNPGNativeAuditVerifiedPrefix{epoch: c.cfg.Epoch, challenge: barrier.Challenge, from: c.startedAt, through: barrier.DrainedAt.UTC(),
 		observed: time.Now().UTC(), bytes: len(raw), digest: digest}, nil
 }
