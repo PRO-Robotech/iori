@@ -23,7 +23,7 @@ V57_KANAME_INSTALLATION = f"{PREREQUISITES}/helm/kaname-installation-0.1.19.tgz"
 V59_KANAME_INSTALLATION = f"{PREREQUISITES}/helm/kaname-installation-0.1.20.tgz"
 V73_KANAME_INSTALLATION = f"{PREREQUISITES}/helm/kaname-installation-0.1.21.tgz"
 V75_KANAME_INSTALLATION = f"{PREREQUISITES}/helm/kaname-installation-0.1.22.tgz"
-V78_KANAME_INSTALLATION = f"{PREREQUISITES}/helm/kaname-installation-0.1.23.tgz"
+V78_KANAME_INSTALLATION = f"{PREREQUISITES}/helm/kaname-installation-0.1.24.tgz"
 KIND_HOOK_CHARTS = {
     f"{PREREQUISITES}/helm/openbao-0.30.8.tgz": "a1a202d6300de36b3be9d924d52ba7dd24c6a1c7cd5b660b9bbda975f725f02b",
     f"{PREREQUISITES}/helm/zot-0.1.124.tgz": "5049ddf00e90c9288e810c4452ebcf7f5a96f6ddc253ab2e1202040567076965",
@@ -329,7 +329,24 @@ V56_HELM_REMOVALS = (
     "deploy/iori/templates/database-credentials.yaml",
 )
 KANAME_RUNTIME_BUILDER = "scripts/build-kind-kaname-oci.py"
-KANAME_RUNTIME_PATCH = f"{PREREQUISITES}/kaname-runtime/patches/openbao-private-material.patch"
+KANAME_RUNTIME_DIR = f"{PREREQUISITES}/kaname-runtime"
+KANAME_RUNTIME_PATCH = f"{KANAME_RUNTIME_DIR}/patches/openbao-private-material.patch"
+KANAME_NATIVE_LOCK = f"{KANAME_RUNTIME_DIR}/native-runtime.json"
+KANAME_NATIVE_IMAGE = f"{KANAME_RUNTIME_DIR}/native-oci.digest"
+KANAME_NATIVE_CHART_PATCH = f"{PREREQUISITES}/kaname/patches/native-publication.patch"
+KANAME_NATIVE_PATCHES = ("native-wrapping-key-files.patch", "native-model-publication.patch")
+KANAME_NATIVE_ASSETS = (
+    KANAME_NATIVE_LOCK, KANAME_NATIVE_IMAGE, KANAME_NATIVE_CHART_PATCH,
+    *(f"{KANAME_RUNTIME_DIR}/patches/{name}" for name in KANAME_NATIVE_PATCHES),
+)
+KANAME_NATIVE_DIGEST = "sha256:02831a23e63c418166b7e61fc0578a29e43682f87bbc83871cea64d34b70d979"
+KANAME_NATIVE_MODEL_MIGRATION = b"20261220130000_model_installation_receipt.sql"
+KANAME_NATIVE_INPUT_SHA256 = {
+    KANAME_RUNTIME_BUILDER: "2da62c1afdf6498c2cafa6357d038edb267b70426ab856280d2c90d5946e1a0d",
+    KANAME_RUNTIME_PATCH: "50024ebab7b39bc8727b1cbdbc2d03601565ab6927086f7847b7fcfdf8556e85",
+    KANAME_NATIVE_LOCK: "b69fdcb8260895193812481665bc78eeff069fe644a10aae41a54d775629cfc9",
+    KANAME_NATIVE_CHART_PATCH: "a5c47938d6060f118933008a86906cb734d2cd459d4c787c58203b668377e386",
+}
 V51_MAILBOX_FORWARD = f"{PREREQUISITES}/helm/kaname-test-mailbox/templates/port-forward.yaml"
 KIND_KUBELET_CONFIG = f"{PREREQUISITES}/node/credentials.json"
 KIND_RUNBOOK = "docs/deployment/openbao-kind.md"
@@ -1033,6 +1050,83 @@ def verify_kaname_runtime_patch(builder, patch_sha256):
         raise ValueError("Kaname runtime patch does not match the builder's PATCH_DIGEST")
 
 
+def _read_kaname_chart(path, root_name, wanted, dependency):
+    files = {}
+    with tarfile.open(path, "r:gz") as archive:
+        for member in archive:
+            name = member.name.removeprefix(root_name + "/")
+            if name not in wanted and not name.startswith(dependency):
+                continue
+            if (not member.name.startswith(root_name + "/") or not member.isfile()
+                    or member.size > 4 * 1024 * 1024 or name in files
+                    or any(part in ("", ".", "..") for part in name.split("/")) or "\\" in name):
+                raise ValueError(f"invalid Kaname chart member: {member.name}")
+            with archive.extractfile(member) as contents:
+                files[name] = contents.read()
+    if not wanted <= files.keys():
+        raise ValueError(f"incomplete Kaname chart: {path.name}")
+    return files
+
+
+def verify_native_kaname(root):
+    """Bind v78's installed chart and runbook to the pinned native runtime inputs."""
+    pins = {**KANAME_NATIVE_INPUT_SHA256, V78_KANAME_INSTALLATION: KANAME_INSTALLATION_SHA256[V78_KANAME_INSTALLATION]}
+    for name, expected in pins.items():
+        if hashlib.sha256((root / name).read_bytes()).hexdigest() != expected:
+            raise ValueError(f"unexpected native Kaname input digest: {name}")
+    if (root / KANAME_NATIVE_IMAGE).read_bytes() != (KANAME_NATIVE_DIGEST + "\n").encode("ascii"):
+        raise ValueError("unexpected native Kaname OCI digest")
+    dependency_name = V78_KANAME_INSTALLATION.rsplit("/", 1)[-1]
+    installations = json.loads((root / PLATFORM_INSTALLATIONS).read_bytes())
+    kaname = [entry for entry in installations if entry["namespace"] == "prt-kaname"]
+    if (len(kaname) != 1 or kaname[0]["release"] != "kaname" or kaname[0]["chart"] != "iori-kaname"
+            or kaname[0]["dependencies"] != {dependency_name: pins[V78_KANAME_INSTALLATION]}):
+        raise ValueError("the namespace installation plan requires the pinned native Kaname dependency")
+
+    lock = json.loads((root / KANAME_NATIVE_LOCK).read_bytes())
+    migration = KANAME_NATIVE_MODEL_MIGRATION.split(b"_", 1)[0]
+    patches = lock["patches"]
+    if (lock["migrationHead"] != int(migration)
+            or [entry["file"] for entry in patches] != list(KANAME_NATIVE_PATCHES)):
+        raise ValueError("unexpected native Kaname runtime lock")
+    migration_hunks = 0
+    for entry in patches:
+        name = f"{KANAME_RUNTIME_DIR}/patches/{entry['file']}"
+        raw = (root / name).read_bytes()
+        if hashlib.sha256(raw).hexdigest() != entry["sha256"]:
+            raise ValueError(f"unexpected native Kaname input digest: {name}")
+        migration_hunks += raw.splitlines().count(b"+++ b/internal/migrations/" + KANAME_NATIVE_MODEL_MIGRATION)
+    if migration_hunks != 1:
+        raise ValueError("expected one native Kaname model publication migration")
+
+    prefix = "charts/kaname/"
+    head = "files/migration-version"
+    provenance = "files/kaname/PROVENANCE"
+    source = _read_kaname_chart(root / V78_KANAME_INSTALLATION, "kaname-installation", {head, "PROVENANCE"}, prefix)
+    parent = _read_kaname_chart(root / f"{V60_PLATFORM}/helm/iori-kaname-0.2.0.tgz", "iori-kaname", {head, provenance}, prefix)
+    if source[head] != migration + b"\n" or parent[head] != source[head]:
+        raise ValueError("unexpected native Kaname migration head")
+    lines = source["PROVENANCE"].decode("ascii").splitlines()
+    expected = [
+        f"Kaname revision {lock['upstream']}",
+        f"Kaname runtime patch SHA-256 {pins[KANAME_RUNTIME_PATCH]}",
+        f"Native publication and finite Goose patch SHA-256 {pins[KANAME_NATIVE_CHART_PATCH]}",
+        *(f"Kaname {entry['file']} SHA-256 {entry['sha256']}" for entry in patches),
+        f"Kaname native runtime lock SHA-256 {pins[KANAME_NATIVE_LOCK]}",
+    ]
+    if parent[provenance] != source["PROVENANCE"] or any(lines.count(line) != 1 for line in expected):
+        raise ValueError("unexpected native Kaname chart provenance")
+    if ({name: raw for name, raw in source.items() if name.startswith(prefix)}
+            != {name: raw for name, raw in parent.items() if name.startswith(prefix)}):
+        raise ValueError("the native Kaname subchart differs from its pinned dependency")
+
+    runbook = (root / KIND_RUNBOOK).read_text(encoding="utf-8")
+    inputs = runbook.partition("<!-- package:inputs -->")[2].partition("<!-- package:end -->")[0]
+    image_rows = re.findall(r"^[ \t]*\|[ \t]*`KANAME_IMAGE`.*$", inputs, re.MULTILINE)
+    if image_rows != [f"| `KANAME_IMAGE` | `iori/kaname@{KANAME_NATIVE_DIGEST}` |"]:
+        raise ValueError("the Kind runbook requires the pinned native Kaname OCI image")
+
+
 V52_HELM_REMOVALS = (
     V51_MAILBOX_FORWARD,
     f"{PREREQUISITES}/helm/kaname-auth-edge/templates/materials.yaml",
@@ -1042,7 +1136,7 @@ V52_HELM_REMOVALS = (
     )),
 )
 KANAME_INSTALLATION_SHA256 = {
-    V78_KANAME_INSTALLATION: "45a91c86063ddc50a2d0a798c1111c252238e1e1b2d9c10062ed67acc62be02d",
+    V78_KANAME_INSTALLATION: "89db32b2297c0b4ba13aa8d62a80ca0398e4b2cdb4f799b7e1a8b160d7474e54",
     V75_KANAME_INSTALLATION: "9ce6cd1a0defd7c5058990c45ae037c8ebb5a02a279dfce96dc6f8cd5a6185de",
     V73_KANAME_INSTALLATION: "0a2d0b76d4c5dc99efe671c78193f2cac654c334e1f4b31690242e1948871089",
     V59_KANAME_INSTALLATION: "f598ac58d0250c84cacc2b153fcfa61832370f10707f3a64c668b5050cd624dd",
@@ -1428,6 +1522,7 @@ V77_HELM_ADDITIONS = (
 
 
 V78_HELM_ADDITIONS = (
+    *KANAME_NATIVE_ASSETS,
     "deploy/iori/templates/_job-storage.tpl",
     "deploy/iori/templates/_native-job-signing.tpl",
     "deploy/postgresql/20261205130000_job_ledger.sql",

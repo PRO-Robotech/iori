@@ -867,6 +867,89 @@ class HelmAssetInventoryTest(unittest.TestCase):
                         verify_patch(builder, digest)
 
 
+class KanameNativeReleaseAssetsTest(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="iori-native-kaname-release-")))
+        self.verify_native = HELM_INVENTORY["verify_native_kaname"]
+        self.native_assets = HELM_INVENTORY["KANAME_NATIVE_ASSETS"]
+        self.installations = HELM_INVENTORY["PLATFORM_INSTALLATIONS"]
+        for name in (*self.native_assets, V78_KANAME_INSTALLATION, KANAME_RUNTIME_BUILDER, KANAME_RUNTIME_PATCH,
+                     self.installations):
+            target = self.root / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(SCRIPTS.parent / name, target)
+        installation, = [item for item in NAMESPACE_CHARTS["installations"](SCRIPTS.parent) if item.domain == "kaname"]
+        self.chart = self.root / PLATFORM_KANAME_CHART
+        self.chart.parent.mkdir(parents=True)
+        self.members = NAMESPACE_CHARTS["members"](SCRIPTS.parent, installation)
+        self.write_chart(self.members)
+        self.runbook = self.root / KIND_RUNBOOK
+        self.runbook.parent.mkdir(parents=True)
+        self.image = HELM_INVENTORY["KANAME_NATIVE_DIGEST"]
+        self.write_runbook([self.image])
+
+    def write_chart(self, members):
+        self.chart.write_bytes(NAMESPACE_CHARTS["package_members"]("iori-kaname", members))
+
+    def write_runbook(self, images):
+        rows = [f"| `KANAME_IMAGE` | `iori/kaname@{image}` |" for image in images]
+        self.runbook.write_text("\n".join(["<!-- package:inputs -->", *rows, "<!-- package:end -->", ""]), encoding="ascii")
+
+    def test_v78_native_kaname_preserves_the_previous_release_inventory(self):
+        assets = HELM_INVENTORY["helm_assets_for_version"]
+        self.assertEqual(HELM_INVENTORY["kaname_installation_for_version"](77), V75_KANAME_INSTALLATION)
+        self.assertEqual(HELM_INVENTORY["kaname_installation_for_version"](78), V78_KANAME_INSTALLATION)
+        self.assertTrue(V78_KANAME_INSTALLATION.endswith("-0.1.24.tgz"))
+        for version in range(37, 78):
+            self.assertTrue(set(self.native_assets).isdisjoint(assets(version)), version)
+        self.assertLessEqual(set(self.native_assets), set(assets(78)))
+        self.verify_native(self.root)
+
+    def test_v78_rejects_changed_native_inputs(self):
+        for name in (*self.native_assets, KANAME_RUNTIME_BUILDER, KANAME_RUNTIME_PATCH, V78_KANAME_INSTALLATION):
+            with self.subTest(asset=name):
+                path = self.root / name
+                original = path.read_bytes()
+                if name == V78_KANAME_INSTALLATION:
+                    path.write_bytes((SCRIPTS.parent / V75_KANAME_INSTALLATION).read_bytes())
+                else:
+                    path.write_bytes(original + b"\n")
+                with self.assertRaisesRegex(ValueError, "unexpected native Kaname (?:input digest|OCI digest)"):
+                    self.verify_native(self.root)
+                path.write_bytes(original)
+
+    def test_v78_rejects_a_different_dependency_in_the_installation_plan(self):
+        path = self.root / self.installations
+        plan = json.loads(path.read_bytes())
+        kaname, = [entry for entry in plan if entry["namespace"] == "prt-kaname"]
+        kaname["dependencies"] = {
+            Path(V75_KANAME_INSTALLATION).name: HELM_INVENTORY["KANAME_INSTALLATION_SHA256"][V75_KANAME_INSTALLATION],
+        }
+        path.write_text(json.dumps(plan), encoding="ascii")
+        with self.assertRaisesRegex(ValueError, "namespace installation plan requires the pinned native Kaname dependency"):
+            self.verify_native(self.root)
+
+    def test_v78_rejects_parent_chart_with_different_kaname_inputs(self):
+        for name, error in (
+            ("files/migration-version", "migration head"),
+            ("files/kaname/PROVENANCE", "chart provenance"),
+            ("charts/kaname/templates/deployment.yaml", "subchart differs"),
+        ):
+            with self.subTest(member=name):
+                self.assertIn(name, self.members)
+                self.write_chart({**self.members, name: self.members[name] + b"\n"})
+                with self.assertRaisesRegex(ValueError, error):
+                    self.verify_native(self.root)
+
+    def test_v78_requires_one_native_kaname_image_in_the_runbook(self):
+        old = "sha256:ffac4bb0c673687c79879e0c9c09723232d1adedcc3250f34f9fda135de04663"
+        for images in ([], [old], [self.image, old], [self.image, self.image]):
+            with self.subTest(images=images):
+                self.write_runbook(images)
+                with self.assertRaisesRegex(ValueError, "pinned native Kaname OCI image"):
+                    self.verify_native(self.root)
+
+
 class ReleaseComponentsFixture(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -1077,6 +1160,10 @@ class ReleaseComponentsFixture(unittest.TestCase):
         self.assertEqual(migration, version + b"\n")
         patch = (self.bundle / KANAME_RUNTIME_PATCH).read_bytes()
         patch_lines = patch.splitlines()
+        if installation == V78_KANAME_INSTALLATION:
+            for name in HELM_INVENTORY["KANAME_NATIVE_PATCHES"]:
+                path = f"{HELM_INVENTORY['KANAME_RUNTIME_DIR']}/patches/{name}"
+                patch_lines.extend((self.bundle / path).read_bytes().splitlines())
         for name in migrations:
             self.assertEqual(patch_lines.count(b"+++ b/internal/migrations/" + name), 1, name)
         digest = hashlib.sha256(patch).hexdigest()
@@ -6488,8 +6575,9 @@ class ReleaseComponentsV78Test(ReleaseComponentsFixture):
     def test_pins_withdrawal_and_native_job_storage(self):
         self.assertEqual(self.metadata["version"], 78)
         self.assertEqual(self.metadata["migrations"]["latestVersion"], "20261220050000")
-        self.assert_kaname_migration(V78_KANAME_INSTALLATION, b"20261220050000",
-                                      [b"20261220050000_iori_environment_withdrawal.sql"])
+        self.assert_kaname_migration(V78_KANAME_INSTALLATION, b"20261220130000", [
+            b"20261220050000_iori_environment_withdrawal.sql", HELM_INVENTORY["KANAME_NATIVE_MODEL_MIGRATION"],
+        ])
         inventory = HELM_INVENTORY["helm_assets_for_version"]
         self.assertEqual(set(inventory(78)) - set(inventory(77)), {
             V78_KANAME_INSTALLATION, *HELM_INVENTORY["V78_HELM_ADDITIONS"],

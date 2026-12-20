@@ -276,6 +276,8 @@ def main():
     HELM_INVENTORY["verify_kaname_runtime_patch"](
         bundle / HELM_INVENTORY["KANAME_RUNTIME_BUILDER"], site[HELM_INVENTORY["KANAME_RUNTIME_PATCH"]]["sha256"],
     )
+    if RELEASE_VERSION >= 78:
+        HELM_INVENTORY["verify_native_kaname"](bundle)
 
     (bundle / "bin").mkdir()
     components = {

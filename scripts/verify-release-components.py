@@ -507,6 +507,8 @@ def verify_site_assets(root, assets, checksums, version):
         HELM_INVENTORY["verify_kaname_runtime_patch"](
             root / HELM_INVENTORY["KANAME_RUNTIME_BUILDER"], checksums[HELM_INVENTORY["KANAME_RUNTIME_PATCH"]],
         )
+    if version >= 78:
+        HELM_INVENTORY["verify_native_kaname"](root)
 
     files = {root / name for name in expected}
     directories = {parent for path in files for parent in path.parents}

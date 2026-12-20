@@ -56,6 +56,9 @@ jobs:
       - name: Test release component tooling
         run: python3 -IB scripts/test-release-components.py
 
+      - name: Test pinned Kaname build inputs without a registry
+        run: python3 -IB scripts/test-kind-kaname-oci.py --source-only
+
       - name: Verify reproducible component archives
         id: component-archive
         run: |
