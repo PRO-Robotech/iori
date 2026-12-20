@@ -1,7 +1,7 @@
 # Copyright (c) PRO-Robotech
 # SPDX-License-Identifier: Apache-2.0
 
-"""Build offline Helm packages. Copy native templates and vendor archives verbatim."""
+"""Build offline Helm packages from pinned vendor inputs and native templates."""
 
 from dataclasses import dataclass
 from gzip import GzipFile
@@ -20,6 +20,9 @@ DOMAINS = (
     "observability", "kyverno", "kaname", "oci-publish", "iori",
 )
 CHART_VERSION = "0.2.0"
+CURRENT_RELEASE_VERSION = 78
+OPENBAO_ARCHIVE = "openbao-0.30.8.tgz"
+OPENBAO_ARCHIVE_SHA256 = "a1a202d6300de36b3be9d924d52ba7dd24c6a1c7cd5b660b9bbda975f725f02b"
 IORI_SQL = {
     "walObservationSQL": "wal-observation-functions.sql",
     "walGenesisSQL": "wal-genesis.sql",
@@ -115,7 +118,76 @@ def _kaname_dependency(data, add):
             add(target, archive.extractfile(entry).read())
 
 
-def members(source, item, *, database_order_sql=IORI_DATABASE_ORDER_SQL):
+def openbao_v78_dependency(raw):
+    """Derive the v78 subchart from the OpenBao archive pinned by OPENBAO_ARCHIVE_SHA256.
+
+    Only the server StatefulSet changes. Bao starts directly with the pinned
+    standalone HCL, and kubelet preserves the drain delay before signaling Bao.
+    """
+    if sha256(raw).hexdigest() != OPENBAO_ARCHIVE_SHA256:
+        raise ValueError("unexpected upstream OpenBao dependency digest")
+    files = {}
+    prefix = "openbao/"
+    with tar_open(fileobj=BytesIO(raw), mode="r:gz") as archive:
+        for entry in archive:
+            name = entry.name.removeprefix(prefix)
+            if (not entry.name.startswith(prefix) or not entry.isfile() or entry.size > 4 * 1024 * 1024
+                    or name in files or "\\" in name or any(part in ("", ".", "..") for part in name.split("/"))):
+                raise ValueError(f"unexpected OpenBao dependency member: {entry.name}")
+            with archive.extractfile(entry) as contents:
+                files[name] = contents.read()
+
+    template = "templates/server-statefulset.yaml"
+    statefulset = files[template]
+    old_mode = b'{{ template "openbao.mode" . }}\n'
+    standalone_mode = old_mode + b'''{{- $server := .Values.server }}
+{{- if not (and (eq .mode "standalone") (empty $server.extraArgs)
+               (not $server.shareProcessNamespace)
+               (not .Values.global.tlsDisable) $server.readinessProbe.enabled
+               (eq $server.readinessProbe.path "/v1/sys/health")
+               (empty $server.livenessProbe.execCommand)
+               (kindIs "string" $server.standalone.config)
+               (eq (sha256sum (trim $server.standalone.config)) "3b78205299f03047f5a2bb55be8057be57822d72b0b363d2c6260eb49d180442")) }}
+  {{- fail "Iori OpenBao v78 requires the pinned standalone HCL, a private process namespace, HTTP readiness and no server argument or exec probe overrides" }}
+{{- end }}
+'''
+    old_command = b'''          command:
+          - "/bin/sh"
+          - "-ec"
+          args: {{ template "openbao.args" . }}
+'''
+    direct_command = b'''          command: ["/usr/bin/bao"]
+          args: ["server", "-config=/openbao/config/extraconfig-from-values.hcl"]
+'''
+    old_shutdown = b'''            # openbao container doesn't receive SIGTERM from Kubernetes
+            # and after the grace period ends, Kube sends SIGKILL.  This
+            # causes issues with graceful shutdowns such as deregistering itself
+            # from Consul (zombie services).
+            preStop:
+              exec:
+                command: [
+                    "/bin/sh", "-c",
+                    # Adding a sleep here to give the pod eviction a
+                    # chance to propagate, so requests will not be made
+                    # to this pod while it's terminating
+                    "sleep {{ .Values.server.preStopSleepSeconds }} && kill -SIGTERM $(pidof bao)",
+                  ]
+'''
+    native_shutdown = b'''            preStop:
+              sleep:
+                seconds: {{ .Values.server.preStopSleepSeconds | toJson }}
+'''
+    for upstream, replacement in (
+        (old_mode, standalone_mode), (old_command, direct_command), (old_shutdown, native_shutdown),
+    ):
+        if statefulset.count(upstream) != 1:
+            raise ValueError("the pinned OpenBao StatefulSet no longer matches the v78 patch")
+        statefulset = statefulset.replace(upstream, replacement, 1)
+    files[template] = statefulset
+    return package_members("openbao", files)
+
+
+def members(source, item, *, database_order_sql=IORI_DATABASE_ORDER_SQL, release_version=CURRENT_RELEASE_VERSION):
     """Collect each resource once. No template evaluation, environment or network access."""
     root = source / PLATFORM / item.domain
     files = {}
@@ -193,6 +265,9 @@ def members(source, item, *, database_order_sql=IORI_DATABASE_ORDER_SQL):
     if item.domain == "kaname":
         for name in ("iori.iam.yaml", "iori-installation.iam.yaml", "iori-controller.iam.yaml"):
             add("files/authority/" + name, source / "deploy/kaname" / name)
+    direct_openbao = item.domain == "openbao" and release_version == 78
+    if direct_openbao and item.dependencies.keys() != {OPENBAO_ARCHIVE}:
+        raise ValueError(f"OpenBao v78 requires the pinned {OPENBAO_ARCHIVE} dependency")
     for name, expected in item.dependencies.items():
         raw = _read(source / VENDOR / name)
         if sha256(raw).hexdigest() != expected:
@@ -202,12 +277,14 @@ def members(source, item, *, database_order_sql=IORI_DATABASE_ORDER_SQL):
             if not all(key in files for key in ("charts/kaname/Chart.yaml", "files/kaname/PROVENANCE")):
                 raise ValueError("incomplete pinned Kaname dependency")
         else:
+            if direct_openbao:
+                raw = openbao_v78_dependency(raw)
             put("charts/" + name, raw)
     return files
 
 
-def package(source, item):
-    return package_members(item.chart, members(source, item))
+def package(source, item, *, release_version=CURRENT_RELEASE_VERSION):
+    return package_members(item.chart, members(source, item, release_version=release_version))
 
 
 def package_members(chart, files):

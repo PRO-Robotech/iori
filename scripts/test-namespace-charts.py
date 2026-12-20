@@ -4,9 +4,11 @@
 """Check the distributable archives against an isolated, read-only Helm discovery fixture."""
 
 import base64
+from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import replace
 from hashlib import sha256
+from http.client import HTTPSConnection
 from importlib.util import module_from_spec, spec_from_file_location
 from io import BytesIO
 import json
@@ -16,9 +18,12 @@ from pathlib import Path
 from shlex import quote
 from shutil import which
 import socket
+import ssl
 import subprocess
 import sys
 import tarfile
+from tempfile import TemporaryDirectory
+import time
 import unittest
 from unittest.mock import patch
 
@@ -224,6 +229,50 @@ def check_named_ports(case, obj):
                 check((container.get(probe) or {}).get(method, {}).get("port"))
 
 
+class OpenBaoPackageTests(unittest.TestCase):
+    def test_only_v78_derives_the_openbao_subchart(self):
+        item = PLAN["openbao"]
+        name = "openbao-0.30.8.tgz"
+        member = f"charts/{name}"
+        upstream = (VENDOR / name).read_bytes()
+        self.assertEqual(sha256(upstream).hexdigest(),
+                         "a1a202d6300de36b3be9d924d52ba7dd24c6a1c7cd5b660b9bbda975f725f02b")
+        self.assertEqual(item.dependencies, {name: sha256(upstream).hexdigest()})
+
+        current = charts.members(SOURCE, item)
+        patched = current[member]
+        self.assertEqual(current, charts.members(SOURCE, item, release_version=78))
+        self.assertEqual(patched, charts.openbao_v78_dependency(upstream))
+        with tarfile.open(fileobj=BytesIO(charts.package(SOURCE, item)), mode="r:gz") as archive:
+            self.assertEqual(archive.extractfile(f"{item.chart}/{member}").read(), patched)
+        for version in (76, 77):
+            with self.subTest(version=version):
+                self.assertEqual(charts.members(SOURCE, item, release_version=version),
+                                 {**current, member: upstream})
+                archive_bytes = charts.package(SOURCE, item, release_version=version)
+                with tarfile.open(fileobj=BytesIO(archive_bytes), mode="r:gz") as archive:
+                    self.assertEqual(archive.extractfile(f"{item.chart}/{member}").read(), upstream)
+
+        def contents(data):
+            with tarfile.open(fileobj=BytesIO(data), mode="r:gz") as archive:
+                return {entry.name: archive.extractfile(entry).read() for entry in archive}
+
+        # The two documented changes are direct startup and the native preStop delay.
+        source = contents(upstream)
+        derived = contents(patched)
+        self.assertEqual(derived.keys(), source.keys())
+        template = "openbao/templates/server-statefulset.yaml"
+        self.assertEqual([name for name in source if source[name] != derived[name]], [template])
+        self.assertNotIn(b"/bin/sh", derived[template].split(b"readinessProbe:")[0])
+        self.assertIn(b'command: ["/usr/bin/bao"]', derived[template])
+        self.assertIn(b"preStop:\n              sleep:", derived[template])
+        self.assertNotIn(b"pidof bao", derived[template])
+        with self.assertRaisesRegex(ValueError, "unexpected upstream OpenBao dependency digest"):
+            charts.openbao_v78_dependency(upstream + b"\n")
+        with self.assertRaisesRegex(ValueError, "requires the pinned openbao-0.30.8.tgz dependency"):
+            charts.package(SOURCE, replace(item, dependencies={"openbao-0.30.9.tgz": "0" * 64}))
+
+
 class NamespaceChartTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -313,10 +362,11 @@ class NamespaceChartTests(unittest.TestCase):
         install_d5_admission_guards(docs)
         install_kyverno_guards(docs)
 
-    def render(self, domain, *, error=None, values=None, release=None, flags=()):
+    def render(self, domain, *, error=None, values=None, release=None, flags=(),
+               release_version=charts.CURRENT_RELEASE_VERSION):
         item = PLAN[domain]
         path = Path(self.work.name) / item.archive
-        path.write_bytes(charts.package(SOURCE, item))
+        path.write_bytes(charts.package(SOURCE, item, release_version=release_version))
         args = ["helm", "template", release or item.release, str(path), "--namespace", item.namespace,
                 "--kubeconfig", str(self.kubeconfig), "--dry-run=server", "--disable-openapi-validation",
                 "--kube-version", "1.37.0"]
@@ -1083,8 +1133,8 @@ class NamespaceChartTests(unittest.TestCase):
 
         original_members = charts.members
         for caller in ("callerUri", "proofCallerUri"):
-            def members_with_collision(source, item):
-                members = original_members(source, item)
+            def members_with_collision(source, item, **options):
+                members = original_members(source, item, **options)
                 name = "files/kind/api.yaml"
                 profile = yaml.safe_load(members[name])
                 profile["vaultProjectionAuthority"]["nativeWorkloads"][caller] = target_uri
@@ -1575,8 +1625,8 @@ class NamespaceChartTests(unittest.TestCase):
                     "keyFile": "/var/run/iori/api/api-to-fence.key"},
         }}
 
-        def with_runtime(source, item):
-            members = original(source, item)
+        def with_runtime(source, item, **options):
+            members = original(source, item, **options)
             if item.domain != "iori":
                 return members
             api = "files/kind/api.yaml"
@@ -1659,8 +1709,8 @@ class NamespaceChartTests(unittest.TestCase):
         key = "iori-controller-database-provider-server.spki.sha256"
 
         def render(catalog, backend, error=None):
-            def with_directory(source, item):
-                members = original(source, item)
+            def with_directory(source, item, **options):
+                members = original(source, item, **options)
                 if item.domain == "iori":
                     if catalog:
                         path = "files/kind/api.yaml"
@@ -2162,8 +2212,8 @@ class NamespaceChartTests(unittest.TestCase):
         audience = "iori://kind/iori-database-enrollment-reader"
 
         def render(directory, error=None):
-            def with_receiver(source, item):
-                members = original(source, item)
+            def with_receiver(source, item, **options):
+                members = original(source, item, **options)
                 if item.domain == "iori":
                     cfg = yaml.safe_load(members[path])
                     cfg["databaseOrderDirectory"] = directory
@@ -2523,7 +2573,8 @@ class NamespaceChartTests(unittest.TestCase):
         self.assert_issued_certificates(docs, self.full_inventory["prt-iori"]["certificates"])
         self.assertIn(("ConfigMap", "iori-d5-certificates-public"), docs)
 
-    def render_openbao(self, profile="iori-base", *, trust_profile=None, error=None, **extra):
+    def render_openbao(self, profile="iori-base", *, trust_profile=None, error=None,
+                       release_version=charts.CURRENT_RELEASE_VERSION, **extra):
         docs = self.server.documents
         expected_bundles = trust_bundle_plan(self.inventory)
         docs.pop(trust.SOURCE, None)
@@ -2534,10 +2585,161 @@ class NamespaceChartTests(unittest.TestCase):
         docs["/api/v1/namespaces/prt-cert-manager/serviceaccounts/cert-manager"] = {
             "apiVersion": "v1", "kind": "ServiceAccount",
             "metadata": {"namespace": "prt-cert-manager", "name": "cert-manager", "uid": fixture.UID}}
-        return self.render("openbao", error=error, values={"certificateProfile": profile,
+        return self.render("openbao", error=error, release_version=release_version, values={"certificateProfile": profile,
                                               "openbao": {"ioriAdapterImage": IMAGE, "server": {
                                                   "extraEnvironmentVars": {"IORI_CERTIFICATE_PROFILE": profile}}},
                                               **extra})
+
+    def test_openbao_v78_renders_the_same_server_with_direct_start_and_native_shutdown(self):
+        for profile in ("iori-base", "iori-database"):
+            with self.subTest(profile=profile):
+                legacy = self.render_openbao(profile, release_version=77)
+                current = self.render_openbao(profile)
+                config_map = "ConfigMap", "openbao-config"
+                self.assertEqual(current[config_map], legacy[config_map])
+                hcl = current[config_map]["data"]["extraconfig-from-values.hcl"]
+                for placeholder in ("HOST_IP", "POD_IP", "HOSTNAME", "API_ADDR", "TRANSIT_ADDR", "RAFT_ADDR"):
+                    self.assertNotIn(placeholder, hcl)
+
+                stateful_set = "StatefulSet", "openbao"
+                before = legacy[stateful_set]["spec"]["template"]["spec"]
+                after = current[stateful_set]["spec"]["template"]["spec"]
+                self.assertFalse(after.get("shareProcessNamespace"))
+                old_server, = (c for c in before["containers"] if c["name"] == "openbao")
+                new_server, = (c for c in after["containers"] if c["name"] == "openbao")
+                self.assertEqual(old_server["command"], ["/bin/sh", "-ec"])
+                self.assertIn("/tmp/storageconfig.hcl", old_server["args"][0])
+                self.assertIn("kill -SIGTERM $(pidof bao)", old_server["lifecycle"]["preStop"]["exec"]["command"][-1])
+                self.assertEqual(new_server["command"], ["/usr/bin/bao"])
+                self.assertEqual(new_server["args"], ["server", "-config=/openbao/config/extraconfig-from-values.hcl"])
+                self.assertEqual(new_server["lifecycle"]["preStop"], {"sleep": {"seconds": 5}})
+
+                old_server["command"] = new_server["command"]
+                old_server["args"] = new_server["args"]
+                old_server["lifecycle"]["preStop"] = new_server["lifecycle"]["preStop"]
+                self.assertEqual(current, legacy)
+
+    def test_openbao_v78_rejects_unsupported_server_profiles(self):
+        for override in (
+            {"server": {"extraArgs": "-log-level=debug"}},
+            {"server": {"standalone": {"config": 'listener "tcp" { address = "POD_IP:8200" }'}}},
+            {"server": {"dev": {"enabled": True}}},
+            {"server": {"ha": {"enabled": True}}},
+            {"server": {"enabled": False}},
+            {"global": {"externalBaoAddr": "https://openbao.example.invalid:8200"}},
+            {"server": {"shareProcessNamespace": True}},
+            {"server": {"readinessProbe": {"path": ""}}},
+            {"server": {"livenessProbe": {"enabled": True, "execCommand": ["/bin/sh", "-ec", "bao status"]}}},
+        ):
+            with self.subTest(override=override):
+                self.render_openbao(openbao={"ioriAdapterImage": IMAGE, **override},
+                                    error="Iori OpenBao v78 requires the pinned standalone HCL")
+
+    def test_openbao_v78_native_direct_start_shutdown_and_restart(self):
+        binary = os.environ.get("IORI_TEST_OPENBAO_2_7_3")
+        if not binary:
+            self.skipTest("set IORI_TEST_OPENBAO_2_7_3 to the pinned OpenBao server binary")
+        binary = Path(binary).resolve(strict=True)
+        version = subprocess.run([binary, "version"], capture_output=True, text=True, check=True, timeout=5)
+        self.assertRegex(version.stdout, r"^OpenBao v2\.7\.3\b")
+
+        docs = self.render_openbao()
+        pod = docs["StatefulSet", "openbao"]["spec"]["template"]["spec"]
+        server, = (c for c in pod["containers"] if c["name"] == "openbao")
+        self.assertEqual(server["command"], ["/usr/bin/bao"])
+        self.assertEqual(server["args"], ["server", "-config=/openbao/config/extraconfig-from-values.hcl"])
+        hcl = docs["ConfigMap", "openbao-config"]["data"]["extraconfig-from-values.hcl"]
+
+        with TemporaryDirectory(prefix="iori-openbao-direct-") as directory:
+            root = Path(directory)
+            with socket.socket() as first, socket.socket() as second:
+                first.bind(("127.0.0.1", 0))
+                second.bind(("127.0.0.1", 0))
+                public_port, renewal_port = first.getsockname()[1], second.getsockname()[1]
+            certificate, key, pem_file = (root / name for name in ("tls.crt", "tls.key", "tls.pem"))
+            subprocess.run([
+                "openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+                "-nodes", "-subj", "/CN=localhost", "-addext", "subjectAltName=IP:127.0.0.1",
+                "-keyout", str(key), "-out", str(certificate), "-days", "1",
+            ], check=True, capture_output=True, timeout=5)
+            pem_file.write_bytes(certificate.read_bytes() + key.read_bytes())
+            tls = ssl.create_default_context(cafile=certificate)
+            (root / "audit").mkdir(mode=0o700)
+
+            # Map the Pod's mounts and listeners to private test files and loopback ports.
+            for old, fixture_value in {
+                "/bao/data/storage": root / "storage",
+                "/bao/audit/private/events.jsonl": root / "audit/events.jsonl",
+                "/var/run/iori/openbao-listener/tls.pem": pem_file,
+                "/etc/iory-tls/tls.crt": certificate,
+                "/etc/iory-tls/tls.key": key,
+                "0.0.0.0:8200": f"127.0.0.1:{public_port}",
+                "127.0.0.1:8216": f"127.0.0.1:{renewal_port}",
+            }.items():
+                self.assertIn(f'"{old}"', hcl)
+                hcl = hcl.replace(f'"{old}"', f'"{fixture_value}"')
+            config = root / "extraconfig-from-values.hcl"
+            config.write_text(hcl)
+            config.chmod(0o400)
+
+            def request(path, payload=None, port=public_port):
+                connection = HTTPSConnection("127.0.0.1", port, timeout=1, context=tls)
+                try:
+                    if payload is None:
+                        connection.request("GET", path)
+                    else:
+                        connection.request("PUT", path, json.dumps(payload), {"Content-Type": "application/json"})
+                    response = connection.getresponse()
+                    return response.status, json.loads(response.read())
+                finally:
+                    connection.close()
+
+            def healthy_response(process, port):
+                deadline = time.monotonic() + 10
+                while process.poll() is None and time.monotonic() < deadline:
+                    try:
+                        return request("/v1/sys/health", port=port)
+                    except (ConnectionRefusedError, TimeoutError):
+                        time.sleep(0.05)
+                self.fail(f"OpenBao health endpoint did not start, process status {process.poll()}")
+
+            @contextmanager
+            def running():
+                process = subprocess.Popen(
+                    [binary, server["args"][0], f"-config={config}"], cwd=root,
+                    env={"BAO_API_ADDR": f"https://127.0.0.1:{public_port}"},
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
+                try:
+                    yield process
+                    process.terminate()
+                    self.assertEqual(process.wait(timeout=10), 0)
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+                        process.wait(timeout=5)
+
+            with running() as process:
+                for port in (public_port, renewal_port):
+                    status, body = healthy_response(process, port)
+                    self.assertEqual(status, 501)
+                    self.assertFalse(body["initialized"])
+                status, seal = request("/v1/sys/init", {"secret_shares": 1, "secret_threshold": 1})
+                self.assertEqual(status, 200)
+                share = seal["keys_base64"][0]
+                status, body = request("/v1/sys/unseal", {"key": share})
+                self.assertEqual(status, 200)
+                self.assertFalse(body["sealed"])
+                self.assertEqual(request("/v1/sys/health")[0], 200)
+
+            with running() as process:
+                status, body = healthy_response(process, public_port)
+                self.assertEqual(status, 503)
+                self.assertTrue(body["initialized"])
+                status, body = request("/v1/sys/unseal", {"key": share})
+                self.assertEqual(status, 200)
+                self.assertFalse(body["sealed"])
+                self.assertEqual(request("/v1/sys/health", port=renewal_port)[0], 200)
 
     def test_openbao_rejects_crossed_certificate_profiles_before_startup(self):
         for server, trust_profile in (("iori-database", "iori-base"), ("iori-base", "iori-database")):
