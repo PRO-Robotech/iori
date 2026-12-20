@@ -20,7 +20,7 @@ import (
 // primary using a fresh connection. Connection and SQL errors stay private.
 func VerifyCNPGPostgres(ctx context.Context, probe CNPGMaterialProbe) (CNPGMaterialSQLIdentity, error) {
 	config, err := cnpgPostgresConfig(probe)
-	if err != nil || ctx.Err() != nil {
+	if err != nil || ctx.Err() != nil || (probe.MigrationBootstrap && (!probe.VerifyApplicationACL || probe.ServerLeafDERSHA256 == "")) {
 		return CNPGMaterialSQLIdentity{}, ErrUnresolvedCNPGMaterial
 	}
 	ctx, cancel := context.WithTimeout(ctx, 7*time.Second)
@@ -48,13 +48,20 @@ func VerifyCNPGPostgres(ctx context.Context, probe CNPGMaterialProbe) (CNPGMater
 		identity.ServerLeafDERSHA256 = cnpgCertificateDigest(leaf)
 		identity.ServerTLSValidUntil = earliestCNPGCertificateExpiry(state.VerifiedChains, leaf.NotAfter)
 	}
-	if err := readCNPGPostgresIdentity(ctx, connection, config.Database, config.User, probe.VerifyApplicationACL, &identity); err != nil {
+	var owner string
+	if probe.VerifyApplicationACL {
+		owner = cnpgMigrationUser
+		if probe.MigrationBootstrap {
+			owner = cnpgMigrationDatabaseOwner
+		}
+	}
+	if err := readCNPGPostgresIdentity(ctx, connection, config.Database, config.User, owner, &identity); err != nil {
 		return CNPGMaterialSQLIdentity{}, ErrUnresolvedCNPGMaterial
 	}
 	return identity, nil
 }
 
-func readCNPGPostgresIdentity(ctx context.Context, connection *pgx.Conn, database, user string, applicationACL bool,
+func readCNPGPostgresIdentity(ctx context.Context, connection *pgx.Conn, database, user, owner string,
 	identity *CNPGMaterialSQLIdentity,
 ) error {
 	const query = `SELECT current_database(), session_user::text, current_user::text, NOT pg_catalog.pg_is_in_recovery(),
@@ -68,15 +75,17 @@ func readCNPGPostgresIdentity(ctx context.Context, connection *pgx.Conn, databas
 			AND pg_catalog.has_database_privilege(current_user, db.oid, 'CONNECT')
 			AND NOT pg_catalog.has_database_privilege(current_user, db.oid, 'CREATE,TEMPORARY')
 			AND EXISTS (SELECT FROM pg_catalog.pg_namespace AS ns WHERE ns.nspname = $3
-				AND ns.nspowner = db.datdba
+				AND pg_catalog.pg_get_userbyid(ns.nspowner) = $4
 				AND pg_catalog.has_schema_privilege(current_user, ns.oid, 'USAGE')
 				AND NOT pg_catalog.has_schema_privilege(current_user, ns.oid, 'CREATE'))))
 		FROM pg_catalog.pg_database AS db WHERE db.datname = current_database()`
-	if applicationACL && (database != cnpgApplicationDB || user != cnpgRuntimeUser) {
+	applicationACL := owner != ""
+	if applicationACL && (database != cnpgApplicationDB || user != cnpgRuntimeUser ||
+		(owner != cnpgMigrationUser && owner != cnpgMigrationDatabaseOwner)) {
 		return ErrUnresolvedCNPGMaterial
 	}
 	var restricted bool
-	err := connection.QueryRow(ctx, query, applicationACL, cnpgMigrationUser, cnpgApplicationSchema).
+	err := connection.QueryRow(ctx, query, applicationACL, owner, cnpgApplicationSchema, cnpgMigrationUser).
 		Scan(&identity.Database, &identity.SessionUser, &identity.CurrentUser, &identity.Primary, &restricted)
 	if err != nil || ctx.Err() != nil || !identity.Primary || !restricted || identity.Database != database ||
 		identity.SessionUser != user || identity.CurrentUser != user {

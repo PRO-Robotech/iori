@@ -58,7 +58,7 @@ func TestCNPGPostgresInstalledApplicationACLAndMigration(t *testing.T) {
 	verify := func(allowed bool) {
 		t.Helper()
 		var identity CNPGMaterialSQLIdentity
-		err := readCNPGPostgresIdentity(t.Context(), app, cnpgApplicationDB, cnpgRuntimeUser, true, &identity)
+		err := readCNPGPostgresIdentity(t.Context(), app, cnpgApplicationDB, cnpgRuntimeUser, cnpgMigrationUser, &identity)
 		if (err == nil) != allowed {
 			t.Fatalf("application privilege result %v, expected ready=%t", err, allowed)
 		}

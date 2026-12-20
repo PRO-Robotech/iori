@@ -155,6 +155,7 @@ type CNPGMaterialProbe struct {
 	RequireAuth          string
 	ServerLeafDERSHA256  string
 	VerifyApplicationACL bool
+	MigrationBootstrap   bool
 }
 
 func (CNPGMaterialProbe) String() string     { return "[CNPG material probe redacted]" }
@@ -439,7 +440,8 @@ func (a *CNPGMaterialAuthority) read(ctx context.Context, order dborderowner.Eff
 	}
 	values := OpenBaoBindingValues{CA: publicCA, DSN: endpoint.String()}
 	probe := CNPGMaterialProbe{DSN: values.DSN, RequireAuth: "scram-sha-256", ServerLeafDERSHA256: leafDigest, VerifyApplicationACL: accountPKI,
-		TLS: &tls.Config{RootCAs: roots, ServerName: host, MinVersion: tls.VersionTLS12}}
+		MigrationBootstrap: accountPKI && enrolled.Target.DatabaseOwner == cnpgMigrationDatabaseOwner,
+		TLS:                &tls.Config{RootCAs: roots, ServerName: host, MinVersion: tls.VersionTLS12}}
 	identity, err := cfg.VerifyPostgres(ctx, probe)
 	if err != nil || ctx.Err() != nil || !identity.Primary || identity.Database != enrolled.Target.Database ||
 		identity.SessionUser != enrolled.Target.RuntimeRole || identity.CurrentUser != enrolled.Target.RuntimeRole ||

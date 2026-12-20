@@ -89,11 +89,15 @@ func (i *CNPGOrderPlanInstaller) confirmInstalled(ctx context.Context, draft CNP
 	if err != nil {
 		return err
 	}
-	current, _, err := i.verifier.currentDraft(ctx, draft)
+	saved, err := i.verifier.renderer.draftForProfile(draft.Order, "", plan.ProfileDigest)
 	if err != nil {
 		return err
 	}
-	if plan.ServerTrust != current.ServerTrust {
+	current, _, err := i.verifier.currentDraft(ctx, saved)
+	if err != nil {
+		return err
+	}
+	if plan.ServerTrust != current.ServerTrust || plan.Migration != current.Migration {
 		return dborderowner.ErrDenied
 	}
 	return nil

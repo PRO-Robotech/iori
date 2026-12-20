@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
@@ -57,6 +58,8 @@ type CNPGOrderPlanProfile struct {
 	AccountCA CNPGAccountCAEnrollment `json:",omitzero"`
 	// RestrictRuntimeHBA is derived from live managed AccountCA enrollment.
 	RestrictRuntimeHBA bool `json:"-"`
+	// MigrationBootstrap is the installed V3 profile for new AccountCA orders.
+	MigrationBootstrap bool `json:",omitempty"`
 }
 
 // CNPGOrderPlanConfig installs a public-only approval verifier. ApprovedDirectory
@@ -66,14 +69,17 @@ type CNPGOrderPlanConfig struct {
 	Profile           CNPGOrderPlanProfile
 	ApprovedDirectory string
 	ApprovalKey       ed25519.PublicKey
+	ReadMigration     ReadCNPGMigrationNativeObservation
 }
 
 type CNPGOrderPlanRenderer struct {
-	profile             CNPGOrderPlanProfile
-	profileDigest       string
-	legacyProfileDigest string
-	directory           string
-	approvalKey         ed25519.PublicKey
+	profile                 CNPGOrderPlanProfile
+	profileDigest           string
+	legacyProfileDigest     string
+	restrictedProfileDigest string
+	readMigration           ReadCNPGMigrationNativeObservation
+	directory               string
+	approvalKey             ed25519.PublicKey
 }
 
 // CNPGOrderPlanDraft is the bounded submission for independent qualification.
@@ -86,15 +92,18 @@ type CNPGOrderPlanDraft struct {
 	DraftDigests   [cnpgResourceCount]string
 	Objects        []CNPGCreateObject
 	MaterialTarget CNPGMaterialTarget
-	ServerTrust    CNPGAccountServerTrust `json:",omitzero"`
+	ServerTrust    CNPGAccountServerTrust         `json:",omitzero"`
+	Migration      CNPGMigrationNativeObservation `json:",omitzero"`
 }
 
 // CNPGOrderPlan holds only the verified CNPG portion of the existing provider
 // plan. The provider obtains its OpenBao descriptor independently.
 type CNPGOrderPlan struct {
+	ProfileDigest  string
 	Objects        []CNPGCreateObject
 	MaterialTarget CNPGMaterialTarget
-	ServerTrust    CNPGAccountServerTrust `json:",omitzero"`
+	ServerTrust    CNPGAccountServerTrust         `json:",omitzero"`
+	Migration      CNPGMigrationNativeObservation `json:",omitzero"`
 	Descriptors    [cnpgResourceCount]dborderowner.EffectDescriptor
 }
 
@@ -105,10 +114,18 @@ func NewCNPGOrderPlanRenderer(cfg CNPGOrderPlanConfig) (*CNPGOrderPlanRenderer, 
 		return nil, dborderowner.ErrInvalid
 	}
 	renderer := &CNPGOrderPlanRenderer{profile: cfg.Profile, profileDigest: profileDigest,
-		directory: cfg.ApprovedDirectory, approvalKey: bytes.Clone(cfg.ApprovalKey)}
+		directory: cfg.ApprovedDirectory, approvalKey: bytes.Clone(cfg.ApprovalKey), readMigration: cfg.ReadMigration}
+	if cfg.Profile.MigrationBootstrap {
+		previous := cfg.Profile
+		previous.MigrationBootstrap = false
+		renderer.restrictedProfileDigest, err = CNPGOrderPlanProfileDigest(previous)
+		if err != nil {
+			return nil, err
+		}
+	}
 	if cfg.Profile.RestrictRuntimeHBA {
 		legacy := cfg.Profile
-		legacy.RestrictRuntimeHBA = false
+		legacy.MigrationBootstrap, legacy.RestrictRuntimeHBA = false, false
 		renderer.legacyProfileDigest, err = CNPGOrderPlanProfileDigest(legacy)
 		if err != nil {
 			return nil, err
@@ -128,6 +145,9 @@ func CNPGOrderPlanProfileDigest(p CNPGOrderPlanProfile) (string, error) {
 	if err != nil {
 		return "", dborderowner.ErrInvalid
 	}
+	if p.MigrationBootstrap {
+		return domainDigest("iori/database/cnpg/postgres-small-profile/v3", encoded), nil
+	}
 	if p.RestrictRuntimeHBA {
 		return domainDigest("iori/database/cnpg/postgres-small-profile/v2", encoded), nil
 	}
@@ -139,9 +159,9 @@ func (p CNPGOrderPlanProfile) validSettings() bool {
 		return false
 	}
 	if p.AccountCA == (CNPGAccountCAEnrollment{}) {
-		return !p.RestrictRuntimeHBA
+		return !p.RestrictRuntimeHBA && !p.MigrationBootstrap
 	}
-	return p.AccountCA.valid(p.Namespace)
+	return p.AccountCA.valid(p.Namespace) && (!p.MigrationBootstrap || p.RestrictRuntimeHBA)
 }
 
 // ValidCNPGInstallationPlanSettings checks the immutable installation-wide
@@ -198,7 +218,8 @@ func CNPGMaterialTargetForOrder(namespace NamespaceTarget, order dborderowner.Ef
 
 // Draft renders the order's deterministic coordinates. Account-root drafts
 // require an independent TLS Secret UID read before qualification can submit
-// them for dry-run or seal them in a signed approval.
+// them for dry-run or seal them in a signed approval. V3 exposes coordinates
+// here and renders object bodies after the independent migration readback.
 func (r *CNPGOrderPlanRenderer) Draft(order dborderowner.EffectOrder) (CNPGOrderPlanDraft, error) {
 	return r.draft(order, "")
 }
@@ -211,7 +232,22 @@ func (r *CNPGOrderPlanRenderer) draft(order dborderowner.EffectOrder, tlsSecretU
 }
 
 func (r *CNPGOrderPlanRenderer) draftForProfile(order dborderowner.EffectOrder, tlsSecretUID, profileDigest string) (CNPGOrderPlanDraft, error) {
-	if profileDigest == "" || (profileDigest != r.profileDigest && profileDigest != r.legacyProfileDigest) {
+	return r.draftForEvidence(order, tlsSecretUID, profileDigest, CNPGMigrationNativeObservation{}, time.Time{})
+}
+
+func (r *CNPGOrderPlanRenderer) migrationProfile(digest string) bool {
+	return r.profile.MigrationBootstrap && digest == r.profileDigest
+}
+
+func (r *CNPGOrderPlanRenderer) draftForEvidence(order dborderowner.EffectOrder, tlsSecretUID, profileDigest string,
+	migration CNPGMigrationNativeObservation, now time.Time,
+) (CNPGOrderPlanDraft, error) {
+	if profileDigest == "" || (profileDigest != r.profileDigest && profileDigest != r.legacyProfileDigest &&
+		profileDigest != r.restrictedProfileDigest) {
+		return CNPGOrderPlanDraft{}, dborderowner.ErrDenied
+	}
+	migrates := r.migrationProfile(profileDigest)
+	if !migrates && migration != (CNPGMigrationNativeObservation{}) {
 		return CNPGOrderPlanDraft{}, dborderowner.ErrDenied
 	}
 	target, err := CNPGMaterialTargetForOrder(r.profile.Namespace, order)
@@ -222,7 +258,7 @@ func (r *CNPGOrderPlanRenderer) draftForProfile(order dborderowner.EffectOrder, 
 	draft := CNPGOrderPlanDraft{Order: order, ProfileDigest: profileDigest, ApprovalFile: cluster + ".json",
 		Objects: make([]CNPGCreateObject, cnpgResourceCount), MaterialTarget: target}
 	clusterSpec := r.profile.clusterSpec()
-	if r.profile.RestrictRuntimeHBA && profileDigest == r.profileDigest {
+	if r.profile.RestrictRuntimeHBA && profileDigest != r.legacyProfileDigest {
 		clusterSpec["postgresql"] = map[string]any{"pg_hba": cnpgRuntimeHBARules()}
 	}
 	var trustAnnotation string
@@ -251,8 +287,36 @@ func (r *CNPGOrderPlanRenderer) draftForProfile(order dborderowner.EffectOrder, 
 		{kind: "DatabaseRole", name: cluster + cnpgMigrationSuffix, spec: cnpgOrderRoleSpec(cluster, cnpgMigrationUser)},
 		{kind: "DatabaseRole", name: draft.MaterialTarget.RuntimeRoleName, spec: cnpgOrderRoleSpec(cluster, cnpgRuntimeUser)},
 	}
+	if migrates {
+		draft.MaterialTarget.DatabaseOwner = cnpgMigrationDatabaseOwner
+		if migration != (CNPGMigrationNativeObservation{}) {
+			if tlsSecretUID == "" || migration.ServerTLSSecret != draft.ServerTrust.TLSSecret {
+				return CNPGOrderPlanDraft{}, dborderowner.ErrDenied
+			}
+			objects, err := draftCNPGMigrationNativeObjects(r.profile, order, migration, now)
+			if err != nil {
+				return CNPGOrderPlanDraft{}, err
+			}
+			draft.Migration = migration
+			copy(draft.Objects, objects[:])
+			for i, object := range draft.Objects {
+				draft.DraftDigests[i], err = CreateBodyDigest(object.Target, object.Object)
+				if err != nil {
+					return CNPGOrderPlanDraft{}, err
+				}
+			}
+			return draft, nil
+		}
+		if tlsSecretUID != "" {
+			return CNPGOrderPlanDraft{}, dborderowner.ErrDenied
+		}
+	}
 	for i, item := range submissions {
 		target := CreateTarget{NamespaceTarget: r.profile.Namespace, Kind: item.kind, Resource: cnpgResource(item.kind), Name: item.name}
+		if migrates {
+			draft.Objects[i] = CNPGCreateObject{Operation: cnpgRegistryOrder[i], Target: target}
+			continue
+		}
 		metadata := map[string]any{"name": item.name, "namespace": target.Namespace}
 		if i == cnpgClusterIndex && trustAnnotation != "" {
 			metadata["annotations"] = map[string]string{cnpgAccountServerTrustAnnotation: trustAnnotation}

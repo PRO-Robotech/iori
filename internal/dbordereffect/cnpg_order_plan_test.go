@@ -369,7 +369,7 @@ func cnpgOrderPlanFixture(t *testing.T) (CNPGOrderPlanConfig, *CNPGOrderPlanRend
 func cnpgOrderTestApproval(t *testing.T, draft CNPGOrderPlanDraft) CNPGOrderPlanApproval {
 	t.Helper()
 	approval := CNPGOrderPlanApproval{Order: draft.Order, ProfileDigest: draft.ProfileDigest, DraftDigests: draft.DraftDigests,
-		TLSSecretUID: draft.ServerTrust.TLSSecret.UID}
+		TLSSecretUID: draft.ServerTrust.TLSSecret.UID, Migration: draft.Migration}
 	for i, object := range draft.Objects {
 		approval.AuditIDs[i] = uid(200 + i)
 		approval.Objects[i] = object.Object

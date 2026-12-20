@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"time"
 
 	"github.com/gowebpki/jcs"
 
@@ -36,7 +37,8 @@ type CNPGOrderPlanApproval struct {
 	DraftDigests  [cnpgResourceCount]string
 	AuditIDs      [cnpgResourceCount]string
 	Objects       [cnpgResourceCount]json.RawMessage
-	TLSSecretUID  string `json:",omitempty"`
+	TLSSecretUID  string                         `json:",omitempty"`
+	Migration     CNPGMigrationNativeObservation `json:",omitzero"`
 }
 
 type cnpgOrderPlanBundle struct {
@@ -184,18 +186,17 @@ func (r *CNPGOrderPlanRenderer) verifyBundle(ctx context.Context, draft CNPGOrde
 	if draft.ServerTrust != (CNPGAccountServerTrust{}) && !draft.ServerTrust.validTLSSecretUID(approval.TLSSecretUID, r.profile.Namespace) {
 		return empty, dborderowner.ErrDenied
 	}
-	// Only the authenticated archive selects the historical draft. All current
-	// profile inputs except the HBA revision must still match that archive.
-	if approval.ProfileDigest != draft.ProfileDigest || approval.TLSSecretUID != "" {
-		draft, err = r.draftForProfile(draft.Order, approval.TLSSecretUID, approval.ProfileDigest)
-		if err != nil {
-			return empty, dborderowner.ErrDenied
-		}
+	// Only the authenticated archive selects the historical draft. Its public
+	// certificate lifetimes reconstruct the frozen objects after leaf rotation.
+	draft, err = r.draftForEvidence(draft.Order, approval.TLSSecretUID, approval.ProfileDigest, approval.Migration, time.Time{})
+	if err != nil {
+		return empty, dborderowner.ErrDenied
 	}
 	if approval.DraftDigests != draft.DraftDigests {
 		return empty, dborderowner.ErrDenied
 	}
-	plan := CNPGOrderPlan{Objects: draft.Objects, MaterialTarget: draft.MaterialTarget, ServerTrust: draft.ServerTrust}
+	plan := CNPGOrderPlan{ProfileDigest: draft.ProfileDigest, Objects: draft.Objects, MaterialTarget: draft.MaterialTarget,
+		ServerTrust: draft.ServerTrust, Migration: draft.Migration}
 	seenAudits := make(map[string]bool, cnpgResourceCount)
 	for i, object := range plan.Objects {
 		id := approval.AuditIDs[i]
@@ -276,7 +277,11 @@ func approvedCNPGRoleSpec(expected, actual map[string]any) bool {
 	if normalized == nil {
 		return false
 	}
-	if inherited, exists := normalized["inherit"]; exists {
+	if wanted, restricted := expected["inherit"]; restricted {
+		if normalized["inherit"] != wanted {
+			return false
+		}
+	} else if inherited, exists := normalized["inherit"]; exists {
 		if inherited != true {
 			return false
 		}
@@ -290,7 +295,7 @@ func approvedCNPGRoleSpec(expected, actual map[string]any) bool {
 	}
 	// A typed CNPG round trip may omit a false Boolean. Omission preserves
 	// these PostgreSQL role restrictions. Other fields must match exactly.
-	for _, key := range []string{"superuser", "createdb", "createrole", "replication", "bypassrls"} {
+	for _, key := range []string{"login", "superuser", "createdb", "createrole", "replication", "bypassrls"} {
 		if _, exists := normalized[key]; !exists {
 			normalized[key] = false
 		}
@@ -313,6 +318,14 @@ func approvedCNPGClusterSpec(expected, actual map[string]any) bool {
 		encryption, explicitEncryption := parameters["password_encryption"]
 		if !reflect.DeepEqual(hba, postgres["pg_hba"]) || alternateHBA ||
 			(explicitEncryption && encryption != "scram-sha-256") {
+			return false
+		}
+	}
+	if ident, restricted := expectedPostgres["pg_ident"]; restricted {
+		allowedPostgres = append(allowedPostgres, "pg_ident")
+		_, alternateIdent := parameters["ident_file"]
+		preparedTransactions, explicitPrepared := parameters["max_prepared_transactions"]
+		if !reflect.DeepEqual(ident, postgres["pg_ident"]) || alternateIdent || (explicitPrepared && preparedTransactions != "0") {
 			return false
 		}
 	}

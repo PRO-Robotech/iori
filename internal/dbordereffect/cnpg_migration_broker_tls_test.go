@@ -195,6 +195,15 @@ func TestCNPGMigrationBrokerPostgresCertOnlyAndScopedDML(t *testing.T) {
 	runtime := migrator.Copy()
 	runtime.User, runtime.Password = "iori_example_app", "fixture-runtime-password"
 	reader := connect(runtime)
+	var runtimeIdentity CNPGMaterialSQLIdentity
+	if err := readCNPGPostgresIdentity(t.Context(), reader, cnpgApplicationDB, cnpgRuntimeUser,
+		cnpgMigrationDatabaseOwner, &runtimeIdentity); err != nil {
+		t.Fatalf("runtime on the V3 database did not confirm the native ACL: %v", err)
+	}
+	if err := readCNPGPostgresIdentity(t.Context(), reader, cnpgApplicationDB, cnpgRuntimeUser,
+		cnpgMigrationUser, &runtimeIdentity); !errors.Is(err, ErrUnresolvedCNPGMaterial) {
+		t.Fatalf("V3 database was accepted by a legacy runtime profile: %v", err)
+	}
 	sql(reader, "INSERT INTO iori_example.fixture VALUES (17)")
 	var value int
 	if err := reader.QueryRow(t.Context(), "SELECT id FROM iori_example.fixture").Scan(&value); err != nil || value != 17 {

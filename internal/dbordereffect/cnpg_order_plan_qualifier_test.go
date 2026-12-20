@@ -312,7 +312,7 @@ func newCNPGQualifierFixture(t *testing.T) *cnpgQualifierFixture {
 	return newCNPGQualifierFixtureWithTrust(t, false, false)
 }
 
-func newCNPGQualifierFixtureWithTrust(t *testing.T, accountRoot, restrictHBA bool) *cnpgQualifierFixture {
+func newCNPGQualifierFixtureWithTrust(t *testing.T, accountRoot, restrictHBA bool, enableMigration ...bool) *cnpgQualifierFixture {
 	t.Helper()
 	cfg, renderer, draft, approvalKey := cnpgOrderPlanFixture(t)
 	if accountRoot {
@@ -326,6 +326,24 @@ func newCNPGQualifierFixtureWithTrust(t *testing.T, accountRoot, restrictHBA boo
 		draft, err = renderer.draft(draft.Order, uid(420))
 		if err != nil {
 			t.Fatal(err)
+		}
+		if len(enableMigration) == 1 && enableMigration[0] {
+			cfg.Profile.MigrationBootstrap = true
+			evidence := testCNPGMigrationNativeObservation(t, cfg.Profile, draft.Order, draft.ServerTrust.TLSSecret, time.Now().UTC().Add(time.Hour))
+			cfg.ReadMigration = func(_ context.Context, profile CNPGOrderPlanProfile, order dborderowner.EffectOrder) (CNPGMigrationNativeObservation, error) {
+				if profile != cfg.Profile || order != draft.Order {
+					t.Fatal("migration qualification escaped the accepted order")
+				}
+				return evidence, nil
+			}
+			renderer, err = NewCNPGOrderPlanRenderer(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			draft, err = renderer.draftForEvidence(draft.Order, draft.ServerTrust.TLSSecret.UID, renderer.profileDigest, evidence, time.Now())
+			if err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
 	pub, key, err := ed25519.GenerateKey(rand.Reader)

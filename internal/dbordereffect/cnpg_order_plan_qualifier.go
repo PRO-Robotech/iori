@@ -41,7 +41,8 @@ type CNPGQualificationState struct {
 	Frozen        bool
 	Closed        bool
 	// TLSSecretUID is fresh readback of the order's external server Secret.
-	TLSSecretUID string `json:",omitempty"`
+	TLSSecretUID string                         `json:",omitempty"`
+	Migration    CNPGMigrationNativeObservation `json:",omitzero"`
 }
 
 type ReadCNPGQualificationState func(context.Context, dborderowner.EffectOrder) (CNPGQualificationState, error)
@@ -241,7 +242,7 @@ func (v cnpgQualificationVerifier) currentDraft(ctx context.Context, draft CNPGO
 		return CNPGOrderPlanDraft{}, CNPGQualificationState{}, err
 	}
 	if state.TLSSecretUID != "" {
-		draft, err = v.renderer.draftForProfile(draft.Order, state.TLSSecretUID, draft.ProfileDigest)
+		draft, err = v.renderer.draftForEvidence(draft.Order, state.TLSSecretUID, draft.ProfileDigest, state.Migration, time.Now())
 		if err != nil {
 			return CNPGOrderPlanDraft{}, CNPGQualificationState{}, err
 		}
@@ -276,6 +277,25 @@ func (v cnpgQualificationVerifier) currentState(ctx context.Context, draft CNPGO
 		(trust.TLSSecret.UID != "" && trust.TLSSecret.UID != state.TLSSecretUID) {
 		return CNPGQualificationState{}, dborderowner.ErrDenied
 	}
+	if state.Migration != (CNPGMigrationNativeObservation{}) {
+		return CNPGQualificationState{}, dborderowner.ErrDenied
+	}
+	if v.renderer.migrationProfile(draft.ProfileDigest) {
+		if v.renderer.readMigration == nil {
+			return CNPGQualificationState{}, dborderowner.ErrUnavailable
+		}
+		migration, err := v.renderer.readMigration(ctx, v.renderer.profile, draft.Order)
+		if err != nil || ctx.Err() != nil {
+			return CNPGQualificationState{}, migrationBrokerError(err)
+		}
+		migration.Broker.NotAfter = migration.Broker.NotAfter.UTC()
+		migration.Replication.NotAfter = migration.Replication.NotAfter.UTC()
+		if migration == (CNPGMigrationNativeObservation{}) || migration.ServerTLSSecret.UID != state.TLSSecretUID ||
+			(draft.Migration != (CNPGMigrationNativeObservation{}) && draft.Migration != migration) {
+			return CNPGQualificationState{}, dborderowner.ErrDenied
+		}
+		state.Migration = migration
+	}
 	state.Accepted.AcceptedAt = state.Accepted.AcceptedAt.UTC()
 	// A pending local v1 archive was captured under the historical digest.
 	// Compare its evidence using that digest after confirming today's enrollment.
@@ -295,7 +315,7 @@ func (v cnpgQualificationVerifier) dryRunRequest(draft CNPGOrderPlanDraft, state
 
 func (v cnpgQualificationVerifier) approvalFromCaptures(draft CNPGOrderPlanDraft, result CNPGQualifiedOrderApproval) (CNPGOrderPlanApproval, error) {
 	approval := CNPGOrderPlanApproval{Order: draft.Order, ProfileDigest: draft.ProfileDigest, DraftDigests: draft.DraftDigests,
-		TLSSecretUID: draft.ServerTrust.TLSSecret.UID}
+		TLSSecretUID: draft.ServerTrust.TLSSecret.UID, Migration: draft.Migration}
 	seenAudit, seenNonce := make(map[string]bool, cnpgResourceCount), make(map[string]bool, cnpgResourceCount)
 	for index, signed := range result.Captures {
 		capture := signed.Capture

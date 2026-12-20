@@ -19,15 +19,7 @@ func TestCNPGMigrationNativeProfileUsesOrderScopedClientCertificates(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	client := func(target CNPGMigrationClientTarget, start int) CNPGMigrationClientObservation {
-		return CNPGMigrationClientObservation{Target: target, Certificate: CNPGMaterialItem{Name: target.Name, UID: uid(start)},
-			Request: CNPGMaterialItem{Name: target.Name + "-1", UID: uid(start + 1)}, Secret: CNPGMaterialItem{Name: target.Name, UID: uid(start + 2)},
-			IssuerUID: uid(start + 3), SecretWriter: profile.AccountCA.TLSSecretWriter, RootDERSHA256: profile.AccountCA.RootDERSHA256,
-			LeafDERSHA256: domainDigest("fixture", []byte(target.CommonName)), NotAfter: time.Now().Add(time.Hour)}
-	}
-	seen := CNPGMigrationNativeObservation{BootstrapConfigMap: CNPGMaterialItem{Name: CNPGMigrationBootstrapConfigMap, UID: uid(70)},
-		BootstrapSQLSHA256: CNPGMigrationBootstrapSHA256(), BootstrapIsImmutable: true, ServerTLSSecret: draft.ServerTrust.TLSSecret,
-		Replication: client(targets.Replication, 71), Broker: client(targets.Broker, 75)}
+	seen := testCNPGMigrationNativeObservation(t, profile, draft.Order, draft.ServerTrust.TLSSecret, time.Now().UTC().Add(time.Hour))
 	objects, err := DraftCNPGMigrationNativeObjects(profile, draft.Order, seen)
 	if err != nil {
 		t.Fatal(err)
@@ -88,4 +80,23 @@ func TestCNPGMigrationNativeProfileUsesOrderScopedClientCertificates(t *testing.
 	if _, err := DraftCNPGMigrationNativeObjects(profile, other, seen); !errors.Is(err, dborderowner.ErrDenied) {
 		t.Fatalf("order reused another cluster's client certificates: %v", err)
 	}
+}
+
+func testCNPGMigrationNativeObservation(t *testing.T, profile CNPGOrderPlanProfile, order dborderowner.EffectOrder,
+	server CNPGMaterialItem, expires time.Time,
+) CNPGMigrationNativeObservation {
+	t.Helper()
+	targets, err := CNPGMigrationOrderTargets(profile, order)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := func(target CNPGMigrationClientTarget, start int) CNPGMigrationClientObservation {
+		return CNPGMigrationClientObservation{Target: target, Certificate: CNPGMaterialItem{Name: target.Name, UID: uid(start)},
+			Request: CNPGMaterialItem{Name: target.Name + "-1", UID: uid(start + 1)}, Secret: CNPGMaterialItem{Name: target.Name, UID: uid(start + 2)},
+			IssuerUID: uid(start + 3), SecretWriter: profile.AccountCA.TLSSecretWriter, RootDERSHA256: profile.AccountCA.RootDERSHA256,
+			LeafDERSHA256: domainDigest("fixture", []byte(target.CommonName)), NotAfter: expires.UTC()}
+	}
+	return CNPGMigrationNativeObservation{BootstrapConfigMap: CNPGMaterialItem{Name: CNPGMigrationBootstrapConfigMap, UID: uid(70)},
+		BootstrapSQLSHA256: CNPGMigrationBootstrapSHA256(), BootstrapIsImmutable: true, ServerTLSSecret: server,
+		Replication: client(targets.Replication, 71), Broker: client(targets.Broker, 75)}
 }

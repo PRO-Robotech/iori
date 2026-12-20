@@ -4,6 +4,7 @@
 package dbordereffect
 
 import (
+	"context"
 	"crypto/sha256"
 	_ "embed"
 	"encoding/json"
@@ -91,11 +92,15 @@ type CNPGMigrationNativeObservation struct {
 	Broker               CNPGMigrationClientObservation
 }
 
+// ReadCNPGMigrationNativeObservation reads the immutable bootstrap and live
+// cert-manager provenance before capturing, signing or installing a V3 plan.
+type ReadCNPGMigrationNativeObservation func(context.Context, CNPGOrderPlanProfile, dborderowner.EffectOrder) (CNPGMigrationNativeObservation, error)
+
 func (o CNPGMigrationClientObservation) matches(target CNPGMigrationClientTarget, ca CNPGAccountCAEnrollment, now time.Time) bool {
 	return o.Target == target && o.Certificate.Name == target.Name && o.Secret.Name == target.Name &&
 		strings.HasPrefix(o.Request.Name, target.Name+"-") && objectName(o.Request.Name) &&
 		o.SecretWriter == ca.TLSSecretWriter && o.RootDERSHA256 == ca.RootDERSHA256 &&
-		workloaddelivery.ValidMaterialDigest(o.LeafDERSHA256) && now.Before(o.NotAfter)
+		workloaddelivery.ValidMaterialDigest(o.LeafDERSHA256) && !o.NotAfter.IsZero() && (now.IsZero() || now.Before(o.NotAfter))
 }
 
 // DraftCNPGMigrationNativeObjects renders an opt-in order in EffectRegistry
@@ -104,8 +109,14 @@ func (o CNPGMigrationClientObservation) matches(target CNPGMigrationClientTarget
 func DraftCNPGMigrationNativeObjects(profile CNPGOrderPlanProfile, order dborderowner.EffectOrder,
 	seen CNPGMigrationNativeObservation,
 ) ([cnpgResourceCount]CNPGCreateObject, error) {
+	return draftCNPGMigrationNativeObjects(profile, order, seen, time.Now())
+}
+
+func draftCNPGMigrationNativeObjects(profile CNPGOrderPlanProfile, order dborderowner.EffectOrder,
+	seen CNPGMigrationNativeObservation, now time.Time,
+) ([cnpgResourceCount]CNPGCreateObject, error) {
 	var drafts [cnpgResourceCount]CNPGCreateObject
-	cluster, err := draftCNPGMigrationCluster(profile, order, seen)
+	cluster, err := draftCNPGMigrationCluster(profile, order, seen, now)
 	if err != nil {
 		return drafts, err
 	}
@@ -141,7 +152,7 @@ func DraftCNPGMigrationNativeObjects(profile CNPGOrderPlanProfile, order dborder
 	return drafts, nil
 }
 
-func draftCNPGMigrationCluster(profile CNPGOrderPlanProfile, order dborderowner.EffectOrder, seen CNPGMigrationNativeObservation) (CNPGCreateObject, error) {
+func draftCNPGMigrationCluster(profile CNPGOrderPlanProfile, order dborderowner.EffectOrder, seen CNPGMigrationNativeObservation, now time.Time) (CNPGCreateObject, error) {
 	var empty CNPGCreateObject
 	targets, err := CNPGMigrationOrderTargets(profile, order)
 	if err != nil || !profile.validSettings() || !seen.BootstrapIsImmutable || seen.BootstrapConfigMap.Name != CNPGMigrationBootstrapConfigMap ||
@@ -154,7 +165,6 @@ func draftCNPGMigrationCluster(profile CNPGOrderPlanProfile, order dborderowner.
 		seen.Broker.Certificate.UID, seen.Broker.Request.UID, seen.Broker.Secret.UID, seen.Broker.IssuerUID) {
 		return empty, dborderowner.ErrDenied
 	}
-	now := time.Now()
 	if !seen.Replication.matches(targets.Replication, ca, now) || !seen.Broker.matches(targets.Broker, ca, now) ||
 		seen.Replication.LeafDERSHA256 == seen.Broker.LeafDERSHA256 {
 		return empty, dborderowner.ErrDenied
