@@ -26,7 +26,7 @@ type workloadFederationProfile struct {
 }
 
 type workloadIdentityClient interface {
-	SubmitWorkloadServiceAccount(context.Context, string, string, string, func() error) (ioriclient.WorkloadServiceAccountTicket, ioriclient.ResponseMeta, error)
+	SubmitWorkloadServiceAccount(context.Context, string, string, string, string, func() error) (ioriclient.WorkloadServiceAccountTicket, ioriclient.ResponseMeta, error)
 	PollWorkloadServiceAccount(context.Context, string, string, string, ioriclient.WorkloadServiceAccountTicket) (bool, ioriclient.ResponseMeta, error)
 	SubmitWorkloadFederation(context.Context, ioriclient.WorkloadFederationInput, string, func() error) (ioriclient.WorkloadFederationTicket, ioriclient.ResponseMeta, error)
 	PollWorkloadFederation(context.Context, ioriclient.WorkloadFederationInput, ioriclient.WorkloadFederationTicket, string) (*ioriclient.WorkloadFederationReceipt, ioriclient.ResponseMeta, error)
@@ -93,6 +93,7 @@ func (w *workloadIdentityRegistration) register(ctx context.Context, journal *cl
 	input := w.trust
 	input.AccountID, input.ApplicationID, input.ServiceAccountID = address.AccountID, address.ApplicationID, progress.ServiceAccountID
 	input.ServiceAccountOperationID = progress.AccountOperationID
+	input.ReservationOperationID = record.Receipt.OperationID
 	digest, err := ioriclient.PrepareWorkloadFederation(input)
 	if err != nil {
 		return ioriclient.ResponseMeta{}, err
@@ -179,7 +180,7 @@ func (w *workloadIdentityRegistration) registerAccount(ctx context.Context, jour
 		if progress.AccountStarted {
 			return ioriclient.ResponseMeta{}, fmt.Errorf("%w: Kaname workload service account operation ID was not received", ioriclient.ErrAmbiguous)
 		}
-		ticket, meta, err := w.client.SubmitWorkloadServiceAccount(ctx, address.AccountID, address.ApplicationID, subjectID, func() error {
+		ticket, meta, err := w.client.SubmitWorkloadServiceAccount(ctx, address.AccountID, address.ApplicationID, subjectID, journal.Record().Receipt.OperationID, func() error {
 			progress.AccountStarted = true
 			return journal.SaveWorkloadIdentity(*progress)
 		})

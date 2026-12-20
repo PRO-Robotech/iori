@@ -104,10 +104,10 @@ type workloadIdentityFixture struct {
 	failFirstKeyPoll, loseKeySubmission, denyKeySubmission bool
 }
 
-func (f *workloadIdentityFixture) SubmitWorkloadServiceAccount(_ context.Context, account, app, subject string,
+func (f *workloadIdentityFixture) SubmitWorkloadServiceAccount(_ context.Context, account, app, subject, reservation string,
 	before func() error,
 ) (ioriclient.WorkloadServiceAccountTicket, ioriclient.ResponseMeta, error) {
-	if account != f.account || app != f.app || subject != f.subject {
+	if account != f.account || app != f.app || subject != f.subject || reservation == "" {
 		f.t.Fatal("service account request changed user or scope")
 	}
 	if err := before(); err != nil {
@@ -129,7 +129,7 @@ func (f *workloadIdentityFixture) PollWorkloadServiceAccount(_ context.Context, 
 func (f *workloadIdentityFixture) SubmitWorkloadFederation(_ context.Context, input ioriclient.WorkloadFederationInput, subject string,
 	before func() error,
 ) (ioriclient.WorkloadFederationTicket, ioriclient.ResponseMeta, error) {
-	if input.ServiceAccountOperationID != f.saOperation || input.AccountID != f.account ||
+	if input.ServiceAccountOperationID != f.saOperation || input.ReservationOperationID == "" || input.AccountID != f.account ||
 		input.ApplicationID != f.app || input.ServiceAccountID != f.sva ||
 		input.VaultAudience != "urn:iori:test:workload" || input.Issuer != "https://cluster.example" || subject != f.subject {
 		f.t.Fatal("key issuance changed workload scope or registration actor")

@@ -123,7 +123,9 @@ func installKeyReplacementFixture(t *testing.T, mux *http.ServeMux, f *workloadI
 		}
 		return data(op)
 	}
-	account := &iamv1.ServiceAccount{Id: f.sva, AccountId: f.account, Name: "iori-" + f.app, Enabled: true}
+	reservation := journal.Record().Receipt.OperationID
+	labels := map[string]string{ioriclient.WorkloadReservationLabel: reservation}
+	account := &iamv1.ServiceAccount{Id: f.sva, AccountId: f.account, Name: "iori-" + f.app, Enabled: true, Labels: labels}
 	sa := operationJSON(f.saOperation, &iamv1.CreateServiceAccountMetadata{AccountId: f.account, ServiceAccountId: f.sva}, account, "")
 	saData := data(account)
 	orig := &iamv1.IssueSAKeyMetadata{KeyId: f.clientID, AccountId: f.account, ServiceAccountId: f.sva}
@@ -138,7 +140,7 @@ func installKeyReplacementFixture(t *testing.T, mux *http.ServeMux, f *workloadI
 	}
 	newPost := operationJSON(keyOp, replacement, nil, "")
 	newPoll := operationJSON(keyOp, replacement, &iamv1.IssueSAKeyResponse{
-		Key: &iamv1.ServiceAccountOAuthClient{Id: clientID, SvaId: f.sva, Name: f.app, CreatedByUserId: user,
+		Key: &iamv1.ServiceAccountOAuthClient{Id: clientID, SvaId: f.sva, Name: f.app, CreatedByUserId: user, Labels: labels,
 			CredentialKind: iamv1.CredentialKind_CREDENTIAL_KIND_FEDERATED,
 			CreatedAt:      timestamppb.New(f.expiresAt.Add(-time.Hour)), ExpiresAt: timestamppb.New(f.expiresAt)},
 		KeyId: clientID, ClientId: clientID, Audiences: []string{"urn:iori:test:workload"},
@@ -172,7 +174,8 @@ func installKeyReplacementFixture(t *testing.T, mux *http.ServeMux, f *workloadI
 	mux.HandleFunc("POST /iam/v1/serviceAccounts/"+f.sva+"/keys", func(w http.ResponseWriter, r *http.Request) {
 		body, err := io.ReadAll(r.Body)
 		request := new(iamv1.IssueSAKeyRequest)
-		if err != nil || protojson.Unmarshal(body, request) != nil || request.GetCredentialKind() != iamv1.CredentialKind_CREDENTIAL_KIND_FEDERATED {
+		if err != nil || protojson.Unmarshal(body, request) != nil || request.GetCredentialKind() != iamv1.CredentialKind_CREDENTIAL_KIND_FEDERATED ||
+			request.GetLabels()[ioriclient.WorkloadReservationLabel] != reservation {
 			t.Error("invalid key request")
 		}
 		n := posts.Add(1)

@@ -130,6 +130,42 @@ func federationTestResult(input WorkloadFederationInput, expires time.Time) *iam
 	}
 }
 
+func TestWorkloadFederationBindsTheOriginalReservation(t *testing.T) {
+	input := federationTestInput(t)
+	input.ReservationOperationID = "ior0123456789abcdefg"
+	request, digest, err := prepareWorkloadFederation(input)
+	if err != nil || len(request.GetLabels()) != 1 || request.GetLabels()[WorkloadReservationLabel] != input.ReservationOperationID {
+		t.Fatalf("unbound workload key request: %v", err)
+	}
+	other := input
+	other.ReservationOperationID = "ior1123456789abcdefg"
+	if _, second, err := prepareWorkloadFederation(other); err != nil || digest == second {
+		t.Fatal("key issuance was reusable for another reservation")
+	}
+	other.ReservationOperationID = federationOp
+	if _, _, err := prepareWorkloadFederation(other); err == nil {
+		t.Fatal("accepted a Kaname operation as the Iori reservation")
+	}
+	ticket := WorkloadFederationTicket{OperationID: federationOp, ClientID: federationClient, SubjectID: nativeUser}
+	for _, id := range []string{"", "ior1123456789abcdefg", input.ReservationOperationID} {
+		want := id == input.ReservationOperationID
+		account := federationServiceAccount()
+		account.Labels = map[string]string{WorkloadReservationLabel: id}
+		if matchesWorkloadServiceAccount(federationTestJSON(t, account), input) != want {
+			t.Fatalf("service account reservation check failed for %q", id)
+		}
+		result := federationTestResult(input, time.Now().Add(time.Hour))
+		result.Key.Labels = account.Labels
+		op, _, err := decodeWorkloadFederationOperation(federationTestOperation(t, result, federationClient), input, ticket)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := verifyWorkloadFederationResult(op, input, ticket); (err == nil) != want {
+			t.Fatalf("federation reservation check failed for %q", id)
+		}
+	}
+}
+
 func TestWorkloadFederationResumesExactOperation(t *testing.T) {
 	input := federationTestInput(t)
 	expiresAt := time.Now().UTC().Truncate(time.Second).Add(time.Hour + 124*time.Nanosecond)

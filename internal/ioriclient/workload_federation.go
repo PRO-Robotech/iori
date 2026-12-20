@@ -59,6 +59,9 @@ type WorkloadFederationInput struct {
 	// ServiceAccountOperationID is optional evidence for retrying an
 	// unreadable account just created for this workload.
 	ServiceAccountOperationID string `json:"-"`
+	// The reservation is bound to the issuance request, not to the static
+	// cluster trust profile computed before the application exists.
+	ReservationOperationID string `json:"-"`
 }
 
 // WorkloadFederationTicket contains the accepted operation and client IDs
@@ -143,6 +146,12 @@ func prepareWorkloadFederation(input WorkloadFederationInput) (*iamv1.IssueSAKey
 		Audience:         []string{input.VaultAudience},
 		TtlSeconds:       input.TTLSeconds,
 		TrustedSubjects:  []*iamv1.TrustedSubject{trust},
+	}
+	if input.ReservationOperationID != "" {
+		if !ids.IsValid(input.ReservationOperationID, "ior") {
+			return nil, "", inputError("invalid Iori reservation for workload federation")
+		}
+		request.Labels = map[string]string{WorkloadReservationLabel: input.ReservationOperationID}
 	}
 	serialized, err := proto.MarshalOptions{Deterministic: true}.Marshal(request)
 	if err != nil {
@@ -328,7 +337,8 @@ func (c *ChildRegistrationClient) readWorkloadServiceAccountForFederation(ctx co
 func matchesWorkloadServiceAccount(raw []byte, input WorkloadFederationInput) bool {
 	var account iamv1.ServiceAccount
 	return wireJSON.Unmarshal(raw, &account) == nil && account.GetId() == input.ServiceAccountID &&
-		account.GetAccountId() == input.AccountID && account.GetName() == "iori-"+input.ApplicationID && account.GetEnabled()
+		account.GetAccountId() == input.AccountID && account.GetName() == "iori-"+input.ApplicationID && account.GetEnabled() &&
+		(input.ReservationOperationID == "" || account.GetLabels()[WorkloadReservationLabel] == input.ReservationOperationID)
 }
 
 // PollWorkloadFederation reads only the accepted operation. A nil receipt and
@@ -427,6 +437,7 @@ func verifyWorkloadFederationResult(op *operation.Operation, input WorkloadFeder
 	now := time.Now()
 	if key.GetId() != ticket.ClientID || response.GetClientId() != ticket.ClientID || response.GetKeyId() != ticket.ClientID ||
 		key.GetSvaId() != input.ServiceAccountID || key.GetName() != input.ApplicationID ||
+		(input.ReservationOperationID != "" && key.GetLabels()[WorkloadReservationLabel] != input.ReservationOperationID) ||
 		"user:"+key.GetCreatedByUserId() != ticket.SubjectID ||
 		key.GetCredentialKind() != iamv1.CredentialKind_CREDENTIAL_KIND_FEDERATED ||
 		len(response.GetAudiences()) != 1 || response.GetAudiences()[0] != input.VaultAudience ||

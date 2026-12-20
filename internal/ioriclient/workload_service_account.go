@@ -14,6 +14,10 @@ import (
 	"google.golang.org/protobuf/encoding/protojson"
 )
 
+// WorkloadReservationLabel ties the public Kaname operation and live object
+// to the initial Iori reservation. It is never an authorization credential.
+const WorkloadReservationLabel = "iori-reservation"
+
 const createWorkloadServiceAccountPath = "/iam/v1/serviceAccounts"
 
 // WorkloadServiceAccountTicket carries only the public operation coordinates.
@@ -23,9 +27,9 @@ type WorkloadServiceAccountTicket struct {
 }
 
 func (c *ChildRegistrationClient) SubmitWorkloadServiceAccount(ctx context.Context, accountID, appID,
-	expectedSubjectID string, beforeSubmit func() error,
+	expectedSubjectID, reservationID string, beforeSubmit func() error,
 ) (WorkloadServiceAccountTicket, ResponseMeta, error) {
-	if !ids.IsValid(accountID, "acc") || !applicationID.MatchString(appID) {
+	if !ids.IsValid(accountID, "acc") || !applicationID.MatchString(appID) || !ids.IsValid(reservationID, "ior") {
 		return WorkloadServiceAccountTicket{}, ResponseMeta{}, inputError("invalid account or application for Kaname workload registration")
 	}
 	ctx, cancel := context.WithTimeout(ctx, defaultRequestTimeout)
@@ -34,7 +38,8 @@ func (c *ChildRegistrationClient) SubmitWorkloadServiceAccount(ctx context.Conte
 	if err != nil {
 		return WorkloadServiceAccountTicket{}, ResponseMeta{}, err
 	}
-	request := &iamv1.CreateServiceAccountRequest{AccountId: accountID, Name: "iori-" + appID}
+	request := &iamv1.CreateServiceAccountRequest{AccountId: accountID, Name: "iori-" + appID,
+		Labels: map[string]string{WorkloadReservationLabel: reservationID}}
 	body, err := protojson.Marshal(request)
 	if err != nil {
 		return WorkloadServiceAccountTicket{}, ResponseMeta{}, inputError("cannot encode the Kaname workload service account")

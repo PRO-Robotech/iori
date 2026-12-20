@@ -41,7 +41,7 @@ func TestWorkloadServiceAccountPollsOriginalUserOperation(t *testing.T) {
 			body, err := io.ReadAll(r.Body)
 			if err != nil || wireJSON.Unmarshal(body, &request) != nil || !marked.Load() ||
 				request.GetAccountId() != federationAccount || request.GetName() != "iori-"+testApp ||
-				len(request.GetLabels()) != 0 || len(request.GetAccessLabels()) != 0 {
+				len(request.GetLabels()) != 1 || request.GetLabels()[WorkloadReservationLabel] != "ior0123456789abcdefg" || len(request.GetAccessLabels()) != 0 {
 				t.Error("create did not use the durable registering user's exact account and application")
 			}
 			_, _ = w.Write(pending)
@@ -54,7 +54,7 @@ func TestWorkloadServiceAccountPollsOriginalUserOperation(t *testing.T) {
 		}
 	})
 	client := federationTestClient(t, config)
-	ticket, _, err := client.SubmitWorkloadServiceAccount(t.Context(), federationAccount, testApp, nativeUser, func() error {
+	ticket, _, err := client.SubmitWorkloadServiceAccount(t.Context(), federationAccount, testApp, nativeUser, "ior0123456789abcdefg", func() error {
 		marked.Store(true)
 		return nil
 	})
