@@ -26,7 +26,8 @@
 {{- dict "apiServer" $api "controlPlaneNode" $node "auditEpochUid" $epoch.metadata.uid
          "qualificationPublicUid" $public.metadata.uid
          "qualificationClientsUid" (include "iori.apiCNPGKindGuardClientPinsUID" .)
-         "leasePublicKey" (get $public.data "lease.ed25519") "auditPublicKey" (get $public.data "audit.ed25519") | mustToJson -}}
+         "leasePublicKey" (get $public.data "lease.ed25519") "auditPublicKey" (get $public.data "audit.ed25519")
+         "capturePublicKey" (get $public.data "capture.ed25519") "qualifierUid" .Values.databaseOrder.nativeEnrollment.kubernetes.qualifierUid | mustToJson -}}
 {{- end -}}
 
 {{- define "iori.apiCNPGKindWriterFenceVolume" -}}

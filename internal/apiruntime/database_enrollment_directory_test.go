@@ -125,6 +125,8 @@ func TestDatabaseEnrollmentDirectoryHTTPS(t *testing.T) {
 	guardReader := newEnrollmentTestCertificate(t, &platformCA, dbordereffect.CNPGKindWriterGuardReaderURI, 14, nil)
 	writer := newEnrollmentTestCertificate(t, &platformCA, kindidentity.DatabaseWriterDirectoryClientURI, 15, nil)
 	guardPin := sha256.Sum256(guardReader.Leaf.RawSubjectPublicKeyInfo)
+	verifier := newEnrollmentTestCertificate(t, &platformCA, dbordereffect.CNPGKindQualificationVerifierURI, 15, nil)
+	verifierPin := sha256.Sum256(verifier.Leaf.RawSubjectPublicKeyInfo)
 	authority.clientSPKI = sha256.Sum256(platform.Leaf.RawSubjectPublicKeyInfo)
 	authority.writerSPKI = sha256.Sum256(writer.Leaf.RawSubjectPublicKeyInfo)
 	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -149,6 +151,9 @@ func TestDatabaseEnrollmentDirectoryHTTPS(t *testing.T) {
 		}},
 		restrictedProjectionClient{uri: kindidentity.DatabaseWriterDirectoryClientURI, pin: func() ([sha256.Size]byte, error) {
 			return authority.writerSPKI, nil
+		}},
+		restrictedProjectionClient{uri: dbordereffect.CNPGKindQualificationVerifierURI, pin: func() ([sha256.Size]byte, error) {
+			return verifierPin, nil
 		}})
 	if err != nil {
 		t.Fatal(err)
@@ -160,8 +165,15 @@ func TestDatabaseEnrollmentDirectoryHTTPS(t *testing.T) {
 		}
 		w.WriteHeader(http.StatusOK)
 	})
+	qualification := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.TLS == nil || !ownerhttp.MatchesPeerURI(r.TLS.PeerCertificates[0], dbordereffect.CNPGKindQualificationVerifierURI) {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	})
 	server.Config.Handler = kindCNPGWriterFenceRoutes(server.Config.Handler, CNPGKindWriterFenceHandlers{
-		Fence: http.NotFoundHandler(), GuardState: guarded, CreateAudit: guarded,
+		Fence: http.NotFoundHandler(), GuardState: guarded, CreateAudit: guarded, QualificationCapture: qualification,
 	})
 	authority.mount(server.Config)
 	server.Listener = tls.NewListener(server.Listener, server.Config.TLSConfig)
@@ -339,6 +351,12 @@ func TestDatabaseEnrollmentDirectoryHTTPS(t *testing.T) {
 	wantStatus(guardReader, http.MethodPost, dbordereffect.CNPGKindCreateAuditStatePath, body, "", http.StatusOK)
 	wantStatus(platform, http.MethodPost, dbordereffect.CNPGKindCreateAuditStatePath, body, "", http.StatusNotFound)
 	wantStatus(candidate, http.MethodPost, dbordereffect.CNPGKindCreateAuditStatePath, body, "", http.StatusForbidden)
+	wantStatus(verifier, http.MethodPost, dbordereffect.CNPGKindQualificationStatePath, body, "", http.StatusOK)
+	wantStatus(verifier, http.MethodPost, dbordereffect.CNPGKindWriterGuardStatePath, body, "", http.StatusForbidden)
+	wantStatus(verifier, http.MethodPost, path, body, "", http.StatusForbidden)
+	wantStatus(verifier, http.MethodPost, "/projection", body, "", http.StatusNotFound)
+	wantStatus(guardReader, http.MethodPost, dbordereffect.CNPGKindQualificationStatePath, body, "", http.StatusForbidden)
+	wantStatus(platform, http.MethodPost, dbordereffect.CNPGKindQualificationStatePath, body, "", http.StatusNotFound)
 	wantStatus(guardReader, http.MethodPost, "/projection", body, "", http.StatusNotFound)
 	wantStatus(guardReader, http.MethodPost, path, body, "", http.StatusForbidden)
 	wantStatus(guardReader, http.MethodPost, kindidentity.BaoDatabaseEnrollmentConfirmationPath, body, "", http.StatusForbidden)

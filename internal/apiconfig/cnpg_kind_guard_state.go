@@ -66,14 +66,29 @@ type cnpgGuardStateAuthority struct {
 	slots chan struct{}
 }
 
+type cnpgProjectionClientPins struct {
+	reader, verifier [sha256.Size]byte
+}
+
 type cnpgGuardStatePeer struct {
-	epoch                cnpgKindWriterFenceEpoch
-	targetPin, readerPin [sha256.Size]byte
-	leaseKey, auditKey   ed25519.PublicKey
+	epoch                          cnpgKindWriterFenceEpoch
+	targetPin                      [sha256.Size]byte
+	clients                        cnpgProjectionClientPins
+	leaseKey, auditKey, captureKey ed25519.PublicKey
 }
 
 func (a *cnpgKindWriterFenceAuthority) guardReaderPin(ctx context.Context) ([sha256.Size]byte, error) {
-	var zero [sha256.Size]byte
+	pins, err := a.qualificationClientPins(ctx)
+	return pins.reader, err
+}
+
+func (a *cnpgKindWriterFenceAuthority) qualificationVerifierPin(ctx context.Context) ([sha256.Size]byte, error) {
+	pins, err := a.qualificationClientPins(ctx)
+	return pins.verifier, err
+}
+
+func (a *cnpgKindWriterFenceAuthority) qualificationClientPins(ctx context.Context) (cnpgProjectionClientPins, error) {
+	var zero cnpgProjectionClientPins
 	token, err := a.credentials(ctx)
 	if err != nil {
 		return zero, err
@@ -82,14 +97,19 @@ func (a *cnpgKindWriterFenceAuthority) guardReaderPin(ctx context.Context) ([sha
 	if err != nil {
 		return zero, err
 	}
-	readerPin, err := ownerFingerprint(clients.Data[kindQualificationReadCallerPin])
-	served, serveErr := ownerFingerprint(clients.Data[kindQualificationTargetServerPin])
-	if err != nil || serveErr != nil || clients.Metadata.UID != a.profile.QualificationClientsUID || len(clients.Data) != 5 ||
-		readerPin == zero || readerPin == a.servingPin || readerPin == a.kubePin || readerPin == a.signingPin ||
-		served != a.servingPin {
+	reader, readerErr := ownerFingerprint(clients.Data[kindQualificationReadCallerPin])
+	verifier, verifierErr := ownerFingerprint(clients.Data[kindQualificationIssuerCallerPin])
+	served, servedErr := ownerFingerprint(clients.Data[kindQualificationTargetServerPin])
+	if readerErr != nil || verifierErr != nil || servedErr != nil || clients.Metadata.UID != a.profile.QualificationClientsUID ||
+		len(clients.Data) != 5 || served != a.servingPin || reader == verifier {
 		return zero, dborderowner.ErrDenied
 	}
-	return readerPin, nil
+	for _, pin := range [][sha256.Size]byte{reader, verifier} {
+		if pin == ([sha256.Size]byte{}) || pin == a.servingPin || pin == a.kubePin || pin == a.signingPin {
+			return zero, dborderowner.ErrDenied
+		}
+	}
+	return cnpgProjectionClientPins{reader: reader, verifier: verifier}, nil
 }
 
 func (a *cnpgKindWriterFenceAuthority) guardStatePeer(ctx context.Context) (cnpgGuardStatePeer, error) {
@@ -98,8 +118,8 @@ func (a *cnpgKindWriterFenceAuthority) guardStatePeer(ctx context.Context) (cnpg
 	if err != nil {
 		return zero, err
 	}
-	readerPin, err := a.guardReaderPin(ctx)
-	if err != nil || readerPin == targetPin {
+	clients, err := a.qualificationClientPins(ctx)
+	if err != nil || clients.reader == targetPin || clients.verifier == targetPin {
 		return zero, dborderowner.ErrDenied
 	}
 	a.mu.Lock()
@@ -107,17 +127,18 @@ func (a *cnpgKindWriterFenceAuthority) guardStatePeer(ctx context.Context) (cnpg
 	if a.stopped || ctx.Err() != nil {
 		return zero, dborderowner.ErrUnavailable
 	}
-	return cnpgGuardStatePeer{epoch: a.admitted.Epoch, targetPin: targetPin, readerPin: readerPin, leaseKey: a.leaseKey, auditKey: a.auditKey}, nil
+	return cnpgGuardStatePeer{epoch: a.admitted.Epoch, targetPin: targetPin, clients: clients, leaseKey: a.leaseKey, auditKey: a.auditKey, captureKey: a.captureKey}, nil
 }
 
 type cnpgKindProjectionRequest struct {
-	ctx     context.Context
-	peer    cnpgGuardStatePeer
-	witness bool
-	release func()
+	ctx       context.Context
+	peer      cnpgGuardStatePeer
+	witness   bool
+	callerURI string
+	release   func()
 }
 
-func (a *cnpgKindWriterFenceAuthority) beginStateRequest(w http.ResponseWriter, r *http.Request, path string,
+func (a *cnpgKindWriterFenceAuthority) beginStateRequest(w http.ResponseWriter, r *http.Request, path, callerURI string,
 	slots chan struct{},
 ) *cnpgKindProjectionRequest {
 	w.Header().Set("Cache-Control", "no-store")
@@ -131,7 +152,7 @@ func (a *cnpgKindWriterFenceAuthority) beginStateRequest(w http.ResponseWriter, 
 	}
 	leaf := r.TLS.PeerCertificates[0]
 	witness := ownerhttp.MatchesPeerURI(leaf, qualificationCaptureTargetURI)
-	if !witness && !ownerhttp.MatchesPeerURI(leaf, cnpgKindReaderURI) {
+	if !witness && !ownerhttp.MatchesPeerURI(leaf, callerURI) {
 		w.WriteHeader(http.StatusForbidden)
 		return nil
 	}
@@ -160,12 +181,12 @@ func (a *cnpgKindWriterFenceAuthority) beginStateRequest(w http.ResponseWriter, 
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return nil
 	}
-	if !peer.allows(r.TLS, witness) {
+	if !peer.allows(r.TLS, witness, callerURI) {
 		release()
 		w.WriteHeader(http.StatusForbidden)
 		return nil
 	}
-	return &cnpgKindProjectionRequest{ctx: ctx, peer: peer, witness: witness, release: release}
+	return &cnpgKindProjectionRequest{ctx: ctx, peer: peer, witness: witness, callerURI: callerURI, release: release}
 }
 
 func (a *cnpgKindWriterFenceAuthority) writeStateResponse(w http.ResponseWriter, state *tls.ConnectionState,
@@ -174,7 +195,7 @@ func (a *cnpgKindWriterFenceAuthority) writeStateResponse(w http.ResponseWriter,
 	current, err := a.guardStatePeer(auth.ctx)
 	body, encodeErr := json.Marshal(result)
 	if err != nil || current.epoch != auth.peer.epoch || !ownerhttp.PeerValidAt(*state, time.Now()) ||
-		!current.allows(state, auth.witness) || auth.ctx.Err() != nil || a.lifetime.Err() != nil ||
+		!current.allows(state, auth.witness, auth.callerURI) || auth.ctx.Err() != nil || a.lifetime.Err() != nil ||
 		encodeErr != nil || len(body) > limit || !until.IsZero() && !time.Now().Before(until) {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
@@ -197,7 +218,7 @@ func cnpgProjectionStateError(err, conflict error) int {
 }
 
 func (a cnpgGuardStateAuthority) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	auth := a.fence.beginStateRequest(w, r, dbordereffect.CNPGKindWriterGuardStatePath, a.slots)
+	auth := a.fence.beginStateRequest(w, r, dbordereffect.CNPGKindWriterGuardStatePath, cnpgKindReaderURI, a.slots)
 	if auth == nil {
 		return
 	}
@@ -221,11 +242,18 @@ func (a cnpgGuardStateAuthority) ServeHTTP(w http.ResponseWriter, r *http.Reques
 	a.fence.writeStateResponse(w, r.TLS, auth, reply, cnpgKindGuardStateLimit, deadline)
 }
 
-func (p cnpgGuardStatePeer) allows(state *tls.ConnectionState, witness bool) bool {
+func (p cnpgGuardStatePeer) allows(state *tls.ConnectionState, witness bool, callerURI string) bool {
 	if witness {
 		return databaseOwnerPeerIdentity(qualificationCaptureTargetURI, p.targetPin, state)
 	}
-	return databaseOwnerPeerIdentity(cnpgKindReaderURI, p.readerPin, state)
+	switch callerURI {
+	case cnpgKindReaderURI:
+		return databaseOwnerPeerIdentity(callerURI, p.clients.reader, state)
+	case cnpgKindCaptureCaller:
+		return databaseOwnerPeerIdentity(callerURI, p.clients.verifier, state)
+	default:
+		return false
+	}
 }
 
 func (a cnpgGuardStateAuthority) exchange(ctx context.Context, peer cnpgGuardStatePeer, witness bool, q cnpgGuardStateRequest) (cnpgGuardStateResponse, error) {
@@ -399,7 +427,7 @@ func newCNPGKindProjectionClient(endpoint AssignmentDatabaseQualificationEndpoin
 	requestLimit, responseLimit int,
 ) (*ownerhttp.Client, error) {
 	if endpoint.Owner.Origin != cnpgKindWriterFenceOrigin || endpoint.Owner.PeerURI != cnpgKindWriterFenceServer ||
-		(clientURI != cnpgKindReaderURI && clientURI != qualificationCaptureTargetURI) {
+		(clientURI != cnpgKindReaderURI && clientURI != qualificationCaptureTargetURI && clientURI != cnpgKindCaptureCaller) {
 		return nil, dborderowner.ErrInvalid
 	}
 	transport, err := endpoint.load(cnpgKindGuardRPCBudget)

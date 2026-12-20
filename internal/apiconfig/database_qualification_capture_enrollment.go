@@ -105,30 +105,41 @@ func (p databaseQualificationCaptureEnrollment) protectedCaptureHandler(audit *c
 func (p databaseQualificationCaptureEnrollment) open(audit *cnpgAuditCutAuthority, auditFile string,
 	caller AssignmentDatabaseQualificationPeer,
 ) (http.Handler, error) {
-	cnpg, err := LoadAssignmentDatabaseCNPG(p.CNPGFile)
+	cfg, err := p.openCaptureConfig(audit, auditFile, caller)
 	if err != nil {
 		return nil, err
+	}
+	return OpenAssignmentDatabaseQualificationCapture(cfg)
+}
+
+func (p databaseQualificationCaptureEnrollment) openCaptureConfig(audit *cnpgAuditCutAuthority, auditFile string,
+	caller AssignmentDatabaseQualificationPeer,
+) (AssignmentDatabaseQualificationCaptureConfig, error) {
+	var empty AssignmentDatabaseQualificationCaptureConfig
+	cnpg, err := LoadAssignmentDatabaseCNPG(p.CNPGFile)
+	if err != nil {
+		return empty, err
 	}
 	epoch := audit.epoch
 	if cnpg.file.Kubernetes.Origin != epoch.APIServer.Origin || cnpg.serverPin != epoch.APIServer.SPKISHA256 ||
 		cnpg.file.Kubernetes.NamespaceUID != epoch.Namespace.NamespaceUID || cnpg.file.WebhookName != audit.webhookName {
-		return nil, dborderowner.ErrDenied
+		return empty, dborderowner.ErrDenied
 	}
 	if err := p.bindLocalServerMetadata(cnpg); err != nil {
-		return nil, err
+		return empty, err
 	}
 	read, err := p.readConfig(cnpg, epoch.Namespace.Scope.InstallationID, epoch.Namespace.ClusterID, caller)
 	if err != nil {
-		return nil, err
+		return empty, err
 	}
 	cutKey := audit.signingKey.Public().(ed25519.PublicKey)
 	if cutKey.Equal(read.CapturePublicKey) || cutKey.Equal(cnpg.approvalKey) {
-		return nil, dborderowner.ErrDenied
+		return empty, dborderowner.ErrDenied
 	}
-	return OpenAssignmentDatabaseQualificationCapture(AssignmentDatabaseQualificationCaptureConfig{
+	return AssignmentDatabaseQualificationCaptureConfig{
 		Read: read, Caller: caller, CaptureSeedFile: p.CaptureSeedFile, DryRunTokenFile: p.DryRunTokenFile,
 		ReadAudit: audit.qualificationAudit(auditFile, cutKey),
-	})
+	}, nil
 }
 
 func (p databaseQualificationCaptureEnrollment) readConfig(cnpg *AssignmentDatabaseCNPG, installation, cluster string,

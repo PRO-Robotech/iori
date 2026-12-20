@@ -96,6 +96,13 @@ func (p *cnpgKindGuardEnrollment) centralServerPinReader(api dbordereffect.CNPGW
 		p.Reader.TLS.KeyFile != "/var/run/iori/database-qualification/audit-reader.key" {
 		return nil, dborderowner.ErrInvalid
 	}
+	return newCNPGKindProjectionServerPinReader(api, caFile, tokenFile, p.ClientPinsUID)
+}
+
+func newCNPGKindProjectionServerPinReader(api dbordereffect.CNPGWriterGuardAPIServer, caFile, tokenFile, pinsUID string) (func(context.Context) (string, error), error) {
+	if !jwsv1.ValidJTI(api.UID) || !jwsv1.ValidJTI(pinsUID) || pinsUID == api.UID {
+		return nil, dborderowner.ErrInvalid
+	}
 	transport, err := dbordereffect.NewCNPGKubernetesTransport(caFile, nil, api.SPKISHA256)
 	if err != nil {
 		return nil, err
@@ -108,7 +115,7 @@ func (p *cnpgKindGuardEnrollment) centralServerPinReader(api dbordereffect.CNPGW
 			return "", err
 		}
 		record, err := readCNPGKindSealedConfigMap(ctx, kube, api.Origin, token, cnpgKindGuardPinsRecord)
-		if err != nil || record.Metadata.UID != p.ClientPinsUID || len(record.Data) != 5 {
+		if err != nil || record.Metadata.UID != pinsUID || len(record.Data) != 5 {
 			return "", dborderowner.ErrUnavailable
 		}
 		return record.Data[kindQualificationTargetServerPin], nil

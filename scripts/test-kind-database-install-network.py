@@ -150,6 +150,7 @@ class KindDatabaseInstallNetworkTests(cnpg.KindCNPGChartTests):
             "qualificationClientsUid": documents[CNPG_MAPS + clients_name]["metadata"]["uid"],
             "leasePublicKey": native.proof_key("lease"),
             "auditPublicKey": native.proof_key("audit"),
+            "capturePublicKey": native.proof_key("capture"), "qualifierUid": ACTOR_UID,
         })
         guards = {"openbao-consumer-cas": openbao,
                   **{"iori-cnpg-tenant-" + r: iori for r in ("certificates", "certificaterequests", "secrets")}}
@@ -396,9 +397,10 @@ class KindDatabaseInstallNetworkTests(cnpg.KindCNPGChartTests):
         policy = cnpg_docs["NetworkPolicy", "prt-cnpg", CAPTURE]
         self.assert_path("prt-cnpg", capture, policy, "prt-iori", iori["Deployment", "iori-api"],
                          iori["NetworkPolicy", "iori-api"], iori["Service", "iori-api-projection"], 11443)
-        self.assert_path("prt-iori", iori["Deployment", "iori-controller"], iori["NetworkPolicy", "iori-controller"],
-                         "prt-iori", iori["Deployment", "iori-api"], iori["NetworkPolicy", "iori-api"],
-                         iori["Service", "iori-api-projection"], 11443)
+        for peer in ("iori-controller", "iori-proxy"):
+            self.assert_path("prt-iori", iori["Deployment", peer], iori["NetworkPolicy", peer],
+                             "prt-iori", iori["Deployment", "iori-api"], iori["NetworkPolicy", "iori-api"],
+                             iori["Service", "iori-api-projection"], 11443)
         self.assertFalse(permits_pod(policy, "egress", "prt-cnpg", "prt-openbao", labels(openbao["Deployment", PLATFORM]), 20447))
         self.assertFalse(permits_pod(openbao["NetworkPolicy", PLATFORM], "ingress", "prt-openbao", "prt-cnpg", labels(capture), 20447))
 

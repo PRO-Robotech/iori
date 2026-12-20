@@ -60,17 +60,18 @@ type cnpgAuditBarrierRequest struct {
 }
 
 type cnpgAuditCutAuthority struct {
-	coverage    *dbordereffect.CNPGNativeAuditCoverage
-	kind        *dbordereffect.CNPGKindAuditWindow
-	publication *cnpgKindPublication
-	guard       *cnpgKindGuardReconciler
-	createAudit *cnpgKindCreateAuditWorker
-	password    *cnpgKindPasswordWriter
-	kindReady   func(context.Context) bool
-	kindGrants  *cnpgMaterialGrants
-	epoch       dbordereffect.CNPGNativeAuditCoverageEpoch
-	webhookName string
-	signingKey  ed25519.PrivateKey
+	coverage      *dbordereffect.CNPGNativeAuditCoverage
+	kind          *dbordereffect.CNPGKindAuditWindow
+	publication   *cnpgKindPublication
+	guard         *cnpgKindGuardReconciler
+	createAudit   *cnpgKindCreateAuditWorker
+	qualification *cnpgKindQualificationWorker
+	password      *cnpgKindPasswordWriter
+	kindReady     func(context.Context) bool
+	kindGrants    *cnpgMaterialGrants
+	epoch         dbordereffect.CNPGNativeAuditCoverageEpoch
+	webhookName   string
+	signingKey    ed25519.PrivateKey
 
 	mu      sync.Mutex
 	pending *cnpgAuditCutExchange

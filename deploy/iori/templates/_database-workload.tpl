@@ -116,6 +116,11 @@
   {{- $sources = concat $sources $native.sources -}}
   {{- $egress = append $egress (dict "to" (list (include "iori.cnpgQualificationCapturePeer" $root | mustFromJson))
         "ports" (list (dict "protocol" "TCP" "port" 18447))) -}}
+  {{- if include "iori.apiCNPGKindWriterFenceEnabled" $root -}}
+    {{- $egress = append $egress (dict "to" (list (dict "podSelector" (dict "matchLabels"
+          (dict "app.kubernetes.io/name" "iori-api" "app.kubernetes.io/instance" "iori-api"))))
+          "ports" (list (dict "protocol" "TCP" "port" 11443))) -}}
+  {{- end -}}
 {{- end -}}
 {{- dict "name" $name "mode" "openbao-database-workload" "mount" $mount "config" $cfg "port" $metaPort
       "files" $files "materialKind" "ConfigMap" "tlsLeaf" "tls-iori-proxy-server" "projectedSources" $sources
@@ -140,6 +145,11 @@
       "cnpgFile" (printf "%s/cnpg.json" $mount) "approvalSeedFile" (printf "%s/database-v2-approval.seed" $seeds)
       "read" (dict "timeout" $controller.databaseOrderRuntime.reconcileTimeout "sql" $sql
                 "capturePublicKeyFile" (printf "%s/capture.ed25519" $mount)) "capture" $capture -}}
+{{- $audit := include "iori.kindNativeDatabasePublic" "iori-cnpg-native-audit-epoch" | mustFromJson -}}
+{{- $epoch := get $audit.data "authority.json" | mustFromJson -}}
+{{- $_ := set $issuer "centralCapture" (dict "owner" (dict "origin" (include "iori.databaseEnrollmentDirectoryOrigin" $root)
+          "peerUri" "spiffe://iori-kind.local/owners/iori-api" "tls" .captureTLS)
+          "apiServerUid" $epoch.apiServer.uid "clientPinsUid" (include "iori.apiCNPGKindGuardClientPinsUID" $root)) -}}
 {{- $admission := dict "audience" $controller.databaseOrderRuntime.audience
       "proof" $controller.databaseOrderRuntime.admission.proof "seedFile" (printf "%s/database-v2-admission.seed" $seeds) -}}
 {{- $cnpg := include "iori.kindNativeCNPGProfile" (dict "root" $root "caFile" (printf "%s/kube-ca.crt" $mount)

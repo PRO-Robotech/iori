@@ -270,6 +270,14 @@ type AssignmentDatabaseQualificationCaptureConfig struct {
 // OpenAssignmentDatabaseQualificationCapture constructs the protected
 // dry-run handler for AssignmentDatabaseQualificationCapturePath.
 func OpenAssignmentDatabaseQualificationCapture(cfg AssignmentDatabaseQualificationCaptureConfig) (http.Handler, error) {
+	capture, err := openAssignmentDatabaseQualificationCapture(cfg, false)
+	if err != nil {
+		return nil, err
+	}
+	return newQualificationCaptureHandler(cfg.Read.Registry.InstallationID, cfg.Read.Timeout, cfg.Caller, capture), nil
+}
+
+func openAssignmentDatabaseQualificationCapture(cfg AssignmentDatabaseQualificationCaptureConfig, installed bool) (dbordereffect.CaptureCNPGQualificationDryRun, error) {
 	read, err := cfg.Read.prepare()
 	if err != nil {
 		return nil, err
@@ -287,37 +295,39 @@ func OpenAssignmentDatabaseQualificationCapture(cfg AssignmentDatabaseQualificat
 		return nil, err
 	}
 	token := effectTokenFile(cfg.DryRunTokenFile, true)
-	return newQualificationCaptureHandler(read.Registry.InstallationID, read.Timeout, cfg.Caller,
-		func(ctx context.Context, request dbordereffect.CNPGQualificationRequest, draft []byte) (dbordereffect.SignedCNPGQualificationCapture, error) {
-			var none dbordereffect.SignedCNPGQualificationCapture
-			actor := read.CNPG.qualificationActor()
-			if request.Actor != actor || request.Target.NamespaceTarget != read.CNPG.namespace(request.Order.Key.Scope, read.Registry.ClusterID) {
-				return none, dborderowner.ErrDenied
-			}
-			renderer, state, err := read.open(ctx, request.Order)
-			if err != nil {
-				return none, err
-			}
-			defer state.Close()
-			roots, err := LoadRoots(kube.CAFile)
-			if err != nil {
-				return none, dborderowner.ErrUnavailable
-			}
-			collector, err := dbordereffect.NewCNPGQualificationCollector(dbordereffect.CNPGQualificationCollectorConfig{
-				Origin: kube.Origin, CAFile: kube.CAFile, RootCAs: roots, ServerSPKISHA256: read.CNPG.serverPin, Timeout: kube.Timeout.Value(),
-				Renderer: renderer, Actor: actor, SigningKey: key, ReadState: state.Read, ReadAudit: cfg.ReadAudit,
-				Credentials: func(ctx context.Context, target dbordereffect.NamespaceTarget, writer dbordereffect.WriterIdentity) (string, error) {
-					if target != request.Target.NamespaceTarget || writer != actor {
-						return "", dborderowner.ErrDenied
-					}
-					return token(ctx)
-				},
-			})
-			if err != nil {
-				return none, err
-			}
-			return collector.Capture(ctx, request, draft)
-		}), nil
+	return func(ctx context.Context, request dbordereffect.CNPGQualificationRequest, draft []byte) (dbordereffect.SignedCNPGQualificationCapture, error) {
+		var none dbordereffect.SignedCNPGQualificationCapture
+		actor := read.CNPG.qualificationActor()
+		if request.Actor != actor || request.Target.NamespaceTarget != read.CNPG.namespace(request.Order.Key.Scope, read.Registry.ClusterID) {
+			return none, dborderowner.ErrDenied
+		}
+		renderer, state, err := read.open(ctx, request.Order)
+		if err != nil {
+			return none, err
+		}
+		defer state.Close()
+		roots, err := LoadRoots(kube.CAFile)
+		if err != nil {
+			return none, dborderowner.ErrUnavailable
+		}
+		collector, err := dbordereffect.NewCNPGQualificationCollector(dbordereffect.CNPGQualificationCollectorConfig{
+			Origin: kube.Origin, CAFile: kube.CAFile, RootCAs: roots, ServerSPKISHA256: read.CNPG.serverPin, Timeout: kube.Timeout.Value(),
+			Renderer: renderer, Actor: actor, SigningKey: key, ReadState: state.Read, ReadAudit: cfg.ReadAudit,
+			Credentials: func(ctx context.Context, target dbordereffect.NamespaceTarget, writer dbordereffect.WriterIdentity) (string, error) {
+				if target != request.Target.NamespaceTarget || writer != actor {
+					return "", dborderowner.ErrDenied
+				}
+				return token(ctx)
+			},
+		})
+		if err != nil {
+			return none, err
+		}
+		if installed {
+			return collector.CaptureInstalled(ctx, request)
+		}
+		return collector.Capture(ctx, request, draft)
+	}, nil
 }
 
 func newQualificationCaptureHandler(installation string, budget time.Duration, caller AssignmentDatabaseQualificationPeer,

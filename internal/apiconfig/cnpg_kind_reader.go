@@ -18,7 +18,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 )
 
-const cnpgKindCaptureCaller = "spiffe://iori-kind.local/database-workload/verifier"
+const cnpgKindCaptureCaller = dbordereffect.CNPGKindQualificationVerifierURI
 
 // The CNPG installation precedes Iori. Its reader may be ready to witness the
 // empty audit stream while both Iori clients are still absent. Neither route
@@ -31,6 +31,7 @@ type cnpgKindReader struct {
 	mu          sync.Mutex
 	pinned      map[string]string
 	capture     http.Handler
+	qualify     dbordereffect.CaptureCNPGQualificationDryRun
 	grants      *cnpgMaterialGrants
 	grantRead   *AssignmentDatabaseQualificationReadConfig
 }
@@ -114,13 +115,12 @@ func (r *cnpgKindReader) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		w.WriteHeader(http.StatusForbidden)
 		return
 	}
-	if req.URL.Path == AssignmentDatabaseQualificationCapturePath || req.URL.Path == AssignmentCNPGServerMetadataPath ||
+	if req.URL.Path == AssignmentCNPGServerMetadataPath ||
 		req.URL.Path == AssignmentCNPGMigrationMetadataPath || req.URL.Path == assignmentCNPGMigrationBrokerPath ||
 		req.URL.Path == assignmentCNPGMaterialPath {
 		verifier := databaseOwnerPeerIdentity(cnpgKindCaptureCaller, cnpgAuditSHA256(pins[kindQualificationIssuerCallerPin]), req.TLS)
 		reader := databaseOwnerPeerIdentity(cnpgKindReaderURI, cnpgAuditSHA256(pins[kindQualificationReadCallerPin]), req.TLS)
-		allowed := req.URL.Path == AssignmentDatabaseQualificationCapturePath && verifier ||
-			(req.URL.Path == AssignmentCNPGServerMetadataPath || req.URL.Path == AssignmentCNPGMigrationMetadataPath) && (verifier || reader) ||
+		allowed := (req.URL.Path == AssignmentCNPGServerMetadataPath || req.URL.Path == AssignmentCNPGMigrationMetadataPath) && (verifier || reader) ||
 			req.URL.Path == assignmentCNPGMaterialPath && reader ||
 			req.URL.Path == assignmentCNPGMigrationBrokerPath && verifier
 		if !allowed {
@@ -180,7 +180,11 @@ func (r *cnpgKindReader) openCapture(ctx context.Context, pins map[string]string
 	if err != nil {
 		return nil, err
 	}
-	handler, err := p.protectedCaptureHandler(r.audit, cnpgKindAuditFile, caller)
+	cfg, err := p.openCaptureConfig(r.audit, cnpgKindAuditFile, caller)
+	if err != nil {
+		return nil, err
+	}
+	qualify, err := openAssignmentDatabaseQualificationCapture(cfg, true)
 	if err != nil {
 		return nil, err
 	}
@@ -207,7 +211,7 @@ func (r *cnpgKindReader) openCapture(ctx context.Context, pins map[string]string
 			return nil, err
 		}
 	}
-	r.grantRead = &grantRead
+	r.grantRead, r.qualify = &grantRead, qualify
 	r.capture = http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		switch req.URL.Path {
 		case assignmentCNPGMaterialPath:
@@ -218,13 +222,32 @@ func (r *cnpgKindReader) openCapture(ctx context.Context, pins map[string]string
 			migrationMetadata.ServeHTTP(w, req)
 		case assignmentCNPGMigrationBrokerPath:
 			migrationBroker.ServeHTTP(w, req)
-		case AssignmentDatabaseQualificationCapturePath:
-			handler.ServeHTTP(w, req)
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
 	})
 	return r.capture, nil
+}
+
+func (r *cnpgKindReader) captureInstalledQualification(ctx context.Context, request dbordereffect.CNPGQualificationRequest) (dbordereffect.SignedCNPGQualificationCapture, error) {
+	var empty dbordereffect.SignedCNPGQualificationCapture
+	if !r.audit.armed(ctx) {
+		return empty, dborderowner.ErrUnavailable
+	}
+	pins, err := r.enrolled()
+	if err != nil {
+		return empty, err
+	}
+	if _, err := r.openCapture(ctx, pins); err != nil {
+		return empty, err
+	}
+	r.mu.Lock()
+	capture := r.qualify
+	r.mu.Unlock()
+	if capture == nil || ctx.Err() != nil {
+		return empty, dborderowner.ErrUnavailable
+	}
+	return capture(ctx, request, nil)
 }
 
 // Confirm uses the same independently authenticated API and SQL/WAL read

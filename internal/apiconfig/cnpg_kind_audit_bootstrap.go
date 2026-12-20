@@ -232,6 +232,16 @@ func (b cnpgKindAuditBootstrap) open(ctx context.Context) ([]*http.Server, *cnpg
 	}
 	a.createAudit = &cnpgKindCreateAuditWorker{audit: a, open: keys.createAuditClient}
 	reader := installCNPGKindReader(server, a, pins)
+	a.qualification = &cnpgKindQualificationWorker{
+		ready: a.publicationReady, capture: reader.captureInstalledQualification,
+		open: func() (cnpgKindQualificationCall, error) {
+			endpoint, err := keys.projectionEndpoint()
+			if err != nil {
+				return nil, err
+			}
+			return newCNPGKindQualificationClient(endpoint, qualificationCaptureTargetURI)
+		},
+	}
 	reader.grants = newCNPGMaterialGrants(k, reader.confirmMaterialGrant)
 	a.kindGrants = reader.grants
 	ops := ownerHTTPServer(":18081", nil, cnpgKindAuditTimeout)

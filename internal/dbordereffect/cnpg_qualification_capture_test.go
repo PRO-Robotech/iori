@@ -34,6 +34,28 @@ func TestCNPGQualificationCollectorCorrelatesExactNativeDryRun(t *testing.T) {
 	}
 }
 
+func TestCNPGQualificationCollectorRebuildsInstalledDraft(t *testing.T) {
+	for _, corrupt := range []bool{false, true} {
+		f := newCNPGQualificationCollectorFixture(t)
+		collector, err := NewCNPGQualificationCollector(f.cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if corrupt {
+			f.request.RequestDigest = f.request.DraftDigest
+		}
+		signed, err := collector.CaptureInstalled(t.Context(), f.request)
+		if corrupt {
+			if !errors.Is(err, dborderowner.ErrDenied) || f.requests.Load() != 0 || f.auditReads != 0 || f.credentialReads != 0 {
+				t.Fatal("foreign draft digest reached the native dry-run", err)
+			}
+		} else if err != nil || f.requests.Load() != 1 || f.auditReads != 1 || signed.Capture.Request != f.request ||
+			!f.plan.qualifier.verifier.validCapture(f.plan.draft.Objects[0], f.request, signed, time.Now()) {
+			t.Fatal("the independently rendered body failed qualification", err)
+		}
+	}
+}
+
 func TestCNPGQualificationCollectorRejectsBeforePost(t *testing.T) {
 	for _, tc := range []struct {
 		name  string

@@ -30,8 +30,8 @@ type VaultProjectionAuthorityConfig struct {
 }
 
 type CNPGKindWriterFenceHandlers struct {
-	Fence, GuardState, CreateAudit http.Handler
-	GuardReaderPin                 func() ([sha256.Size]byte, error)
+	Fence, GuardState, CreateAudit, QualificationCapture http.Handler
+	GuardReaderPin, QualificationVerifierPin             func() ([sha256.Size]byte, error)
 }
 
 func (c Config) openVaultProjectionAuthority(repository *store.Store, model vaultgrant.ModelReader, svc *service.Service) (*http.Server, error) {
@@ -105,7 +105,9 @@ func (c Config) openVaultProjectionAuthority(repository *store.Store, model vaul
 		if err != nil {
 			return nil, fmt.Errorf("configure Kind CNPG writer fence on the API projection listener: %w", err)
 		}
-		peers = append(peers, restrictedProjectionClient{uri: dbordereffect.CNPGKindWriterGuardReaderURI, pin: routes.GuardReaderPin})
+		peers = append(peers,
+			restrictedProjectionClient{uri: dbordereffect.CNPGKindWriterGuardReaderURI, pin: routes.GuardReaderPin},
+			restrictedProjectionClient{uri: dbordereffect.CNPGKindQualificationVerifierURI, pin: routes.QualificationVerifierPin})
 		cfg.Listener.Handler = kindCNPGWriterFenceRoutes(handler, routes)
 	}
 	if len(peers) != 0 {
@@ -125,8 +127,11 @@ func kindCNPGWriterFenceRoutes(base http.Handler, routes CNPGKindWriterFenceHand
 			routes.GuardState.ServeHTTP(w, r)
 		case r.URL.Path == dbordereffect.CNPGKindCreateAuditStatePath:
 			routes.CreateAudit.ServeHTTP(w, r)
+		case r.URL.Path == dbordereffect.CNPGKindQualificationStatePath:
+			routes.QualificationCapture.ServeHTTP(w, r)
 		case r.TLS != nil && len(r.TLS.PeerCertificates) != 0 &&
-			ownerhttp.MatchesPeerURI(r.TLS.PeerCertificates[0], dbordereffect.CNPGKindWriterGuardReaderURI):
+			(ownerhttp.MatchesPeerURI(r.TLS.PeerCertificates[0], dbordereffect.CNPGKindWriterGuardReaderURI) ||
+				ownerhttp.MatchesPeerURI(r.TLS.PeerCertificates[0], dbordereffect.CNPGKindQualificationVerifierURI)):
 			w.WriteHeader(http.StatusNotFound)
 		case r.URL.Path == dbordereffect.CNPGKindWriterFencePath:
 			routes.Fence.ServeHTTP(w, r)

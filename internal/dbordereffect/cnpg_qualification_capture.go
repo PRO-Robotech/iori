@@ -110,13 +110,31 @@ func NewCNPGQualificationCollector(cfg CNPGQualificationCollectorConfig) (*CNPGQ
 		signingKey: bytes.Clone(cfg.SigningKey), credentials: cfg.Credentials, readAudit: cfg.ReadAudit}, nil
 }
 
+const (
+	CNPGKindQualificationStatePath   = "/internal/cnpg/qualification-capture/v1"
+	CNPGKindQualificationVerifierURI = "spiffe://iori-kind.local/database-workload/verifier"
+)
+
 // Capture implements CaptureCNPGQualificationDryRun. It makes one bounded
 // native dry-run POST using the independently derived draft and signs only an
 // authenticated and unambiguous response/audit pair for the current order.
 func (c *CNPGQualificationCollector) Capture(ctx context.Context, request CNPGQualificationRequest, raw []byte) (SignedCNPGQualificationCapture, error) {
+	if len(raw) == 0 || len(raw) > maxReviewSize {
+		return SignedCNPGQualificationCapture{}, dborderowner.ErrInvalid
+	}
+	return c.capture(ctx, request, raw)
+}
+
+// CaptureInstalled reconstructs the exact draft from the independently
+// confirmed order and checks all digests before sending the dry-run.
+func (c *CNPGQualificationCollector) CaptureInstalled(ctx context.Context, request CNPGQualificationRequest) (SignedCNPGQualificationCapture, error) {
+	return c.capture(ctx, request, nil)
+}
+
+func (c *CNPGQualificationCollector) capture(ctx context.Context, request CNPGQualificationRequest, raw []byte) (SignedCNPGQualificationCapture, error) {
 	var empty SignedCNPGQualificationCapture
 	uri := request.RequestURI()
-	if c == nil || c.client == nil || uri == "" || len(raw) > maxReviewSize || request.Actor != c.verifier.actor {
+	if c == nil || c.client == nil || uri == "" || request.Actor != c.verifier.actor {
 		return empty, dborderowner.ErrInvalid
 	}
 	draft, err := c.verifier.renderer.Draft(request.Order)
@@ -124,8 +142,7 @@ func (c *CNPGQualificationCollector) Capture(ctx context.Context, request CNPGQu
 		return empty, err
 	}
 	index := slices.Index(cnpgRegistryOrder[:], request.Operation)
-	if index < 0 || request.Target != draft.Objects[index].Target ||
-		request.RequestDigest != domainDigest("iori/database/cnpg/qualification-request/v1", raw) {
+	if index < 0 || request.Target != draft.Objects[index].Target {
 		return empty, dborderowner.ErrDenied
 	}
 	ctx, cancel := context.WithTimeout(ctx, c.timeout)
@@ -135,7 +152,7 @@ func (c *CNPGQualificationCollector) Capture(ctx context.Context, request CNPGQu
 		return empty, err
 	}
 	object := draft.Objects[index]
-	if !bytes.Equal(raw, object.Object) || request != c.verifier.dryRunRequest(draft, state, index, request.Nonce) {
+	if raw != nil && !bytes.Equal(raw, object.Object) || request != c.verifier.dryRunRequest(draft, state, index, request.Nonce) {
 		return empty, dborderowner.ErrDenied
 	}
 	token, err := c.credentials(ctx, state.Namespace, c.verifier.actor)

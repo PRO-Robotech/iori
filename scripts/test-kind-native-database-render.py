@@ -130,7 +130,7 @@ class KindNativeDatabaseRenderTests(audit.KindCNPGChartTests):
     def test_cnpg_writer_fence_runs_on_the_existing_api_projection(self):
         values = self.iori_inputs()
         values["databaseOrder"] = {"nativeRuntime": True, "managedQualification": True}
-        epoch, *_ = self.install_cnpg()
+        epoch, _, qualifier_uid, *_ = self.install_cnpg()
         self.install_openbao()
         inactive = self.render_database_qualification(values)
         values["databaseOrder"]["kindWriterFence"] = True
@@ -157,6 +157,7 @@ class KindNativeDatabaseRenderTests(audit.KindCNPGChartTests):
             "qualificationClientsUid": "c8f18ee7-babd-4dde-ace6-14e128425d56",
             "leasePublicKey": proof_key("writer-guard-lease"),
             "auditPublicKey": proof_key("control-plane-audit"),
+            "capturePublicKey": proof_key("capture"), "qualifierUid": qualifier_uid,
         })
         guard = json.loads(active["ConfigMap", "iori-cnpg-writer-guard"]["data"]["guard.json"])
         self.assertEqual(guard["version"], 3)
@@ -167,8 +168,9 @@ class KindNativeDatabaseRenderTests(audit.KindCNPGChartTests):
         self.assertEqual(active["Role", "iori-cnpg-writer-guard-public"]["rules"], [
             {"apiGroups": [""], "resources": ["configmaps"], "resourceNames": ["iori-cnpg-qualification-clients"], "verbs": ["get"]},
         ])
-        self.assertEqual(active["RoleBinding", "iori-cnpg-writer-guard-public"]["subjects"],
-                         [{"kind": "ServiceAccount", "name": "iori-controller", "namespace": "prt-iori"}])
+        self.assertEqual(active["RoleBinding", "iori-cnpg-writer-guard-public"]["subjects"], [
+            {"kind": "ServiceAccount", "name": peer, "namespace": "prt-iori"}
+            for peer in ("iori-controller", "iori-proxy")])
         fence = "iori-cnpg-writer-fence"
         self.assertEqual(active["ClusterRoleBinding", fence]["subjects"],
                          [{"kind": "ServiceAccount", "name": "iori-api", "namespace": "prt-iori"}])
@@ -218,6 +220,11 @@ class KindNativeDatabaseRenderTests(audit.KindCNPGChartTests):
         self.assertIn(fixture.CNPG_NAMESPACE_UID, active["ValidatingAdmissionPolicy", ingress]["spec"]["validations"][0]["expression"])
         native = controller_config["databaseOrderRuntime"]
         qualification = proxy_config["qualificationIssuer"]
+        central = qualification["centralCapture"]
+        self.assertEqual(central["owner"]["origin"], "https://iori-api-projection.prt-iori.svc.cluster.local:11443")
+        self.assertEqual(central["owner"]["tls"], qualification["capture"]["owner"]["tls"])
+        self.assertEqual(central["apiServerUid"], json.loads(authority["data"]["authority.json"])["apiServer"]["uid"])
+        self.assertEqual(central["clientPinsUid"], "c8f18ee7-babd-4dde-ace6-14e128425d56")
         controller_material = active["ConfigMap", "iori-controller-qualification-postgres"]["data"]
         capture = active[capture_key]
         self.assertTrue(capture["immutable"])

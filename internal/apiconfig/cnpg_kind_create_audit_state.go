@@ -56,7 +56,7 @@ type cnpgKindCreateAuditAuthority struct {
 }
 
 func (a cnpgKindCreateAuditAuthority) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	auth := a.peers.beginStateRequest(w, r, dbordereffect.CNPGKindCreateAuditStatePath, a.slots)
+	auth := a.peers.beginStateRequest(w, r, dbordereffect.CNPGKindCreateAuditStatePath, cnpgKindReaderURI, a.slots)
 	if auth == nil {
 		return
 	}

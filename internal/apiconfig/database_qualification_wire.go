@@ -104,10 +104,11 @@ func (c *AssignmentDatabaseQualificationClient) Issue(ctx context.Context,
 // AssignmentDatabaseQualificationCaptureClient calls the separately enrolled
 // native dry-run collector and verifies its signature with the pinned key.
 type AssignmentDatabaseQualificationCaptureClient struct {
-	installation string
-	key          ed25519.PublicKey
-	serverPeer   AssignmentDatabaseQualificationPeer
-	transport    *ownerhttp.Client
+	installation  string
+	key           ed25519.PublicKey
+	serverPeer    AssignmentDatabaseQualificationPeer
+	transport     *ownerhttp.Client
+	readInstalled func(context.Context, dbordereffect.CNPGQualificationRequest) (dbordereffect.SignedCNPGQualificationCapture, error)
 }
 
 func NewAssignmentDatabaseQualificationCaptureClient(installation string, key ed25519.PublicKey,
@@ -118,7 +119,7 @@ func NewAssignmentDatabaseQualificationCaptureClient(installation string, key ed
 		return nil, err
 	}
 	peer := AssignmentDatabaseQualificationPeer{URI: cfg.PeerURI, SPKISHA256: cfg.PeerSPKISHA256}
-	return &AssignmentDatabaseQualificationCaptureClient{installation, bytes.Clone(key), peer, transport}, nil
+	return &AssignmentDatabaseQualificationCaptureClient{installation: installation, key: bytes.Clone(key), serverPeer: peer, transport: transport}, nil
 }
 
 func (c *AssignmentDatabaseQualificationCaptureClient) Capture(ctx context.Context,
@@ -128,13 +129,24 @@ func (c *AssignmentDatabaseQualificationCaptureClient) Capture(ctx context.Conte
 	if c == nil || !validCNPGQualificationOrder(c.installation, request.Order) || request.RequestURI() == "" || len(object) == 0 {
 		return none, dborderowner.ErrDenied
 	}
-	raw, err := postQualification(ctx, c.transport, qualificationCaptureRequest{Version: 1, Request: request, Draft: object})
-	if err != nil {
-		return none, err
-	}
-	defer clear(raw)
 	var result dbordereffect.SignedCNPGQualificationCapture
-	if !decodeDatabaseOwnerPacket(raw, &result) || result.Capture.Request != request {
+	if c.readInstalled != nil {
+		var err error
+		result, err = c.readInstalled(ctx, request)
+		if err != nil {
+			return none, err
+		}
+	} else {
+		raw, err := postQualification(ctx, c.transport, qualificationCaptureRequest{Version: 1, Request: request, Draft: object})
+		if err != nil {
+			return none, err
+		}
+		defer clear(raw)
+		if !decodeDatabaseOwnerPacket(raw, &result) {
+			return none, dborderowner.ErrDenied
+		}
+	}
+	if result.Capture.Request != request {
 		return none, dborderowner.ErrDenied
 	}
 	message, err := dbordereffect.CNPGQualificationCaptureMessage(result.Capture)
