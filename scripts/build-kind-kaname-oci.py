@@ -28,13 +28,38 @@ REVISION = "f564026b1a9776b19a08a781a6ddbbd8fe239764"
 PATCH = Path(__file__).resolve().parent.parent / (
     "deploy/kind-mvp/prerequisites/kaname-runtime/patches/openbao-private-material.patch"
 )
-PATCH_DIGEST = "sha256:2e68bf648cdc9dc89a52a8a5499b66fa7b4d734f35151b139dce51ea227b9d0f"
+PATCH_DIGEST = "sha256:8fdd0689caff1eded3c43845d95314e88e2f500c07cf3a48dedfe8b2f367bbdf"
 PATCH_LABEL = "io.iori.kaname.patch.digest"
 TOTP_MIGRATION = b"internal/migrations/20261216120000_totp_seed_generations_in_bao.sql"
 MAIL_MIGRATION = b"internal/migrations/20261217120000_mail_code_references.sql"
 OPERATION_MIGRATION = b"internal/migrations/20261217130000_operation_key_delivery.sql"
 TICKET_MIGRATION = b"internal/migrations/20261217140000_authority_ticket_receipts.sql"
-PATCH_MIGRATIONS = (TOTP_MIGRATION, MAIL_MIGRATION, OPERATION_MIGRATION, TICKET_MIGRATION)
+GRANT_MIGRATION = b"internal/migrations/20261217150000_iori_database_grant_read.sql"
+PATCH_MIGRATIONS = (TOTP_MIGRATION, MAIL_MIGRATION, OPERATION_MIGRATION, TICKET_MIGRATION, GRANT_MIGRATION)
+# The Iori grant read is one versioned wire contract. A partial update of the
+# RPC, generated REST surface or initial authorization catalog cannot ship.
+DATABASE_GRANT_CONTRACT = {
+    b"internal/apps/kaname/seed/embedded/permission_catalog.json": (
+        "b790e7df5177c0a517c028afd337076956f592d320d18c3bb2a533b289ef9dfc",
+        "1a19974c8dc04b637a8cbe5c256fff3ff24216ed45357c013cb5bf537cc7854e",
+    ),
+    b"pkg/api/kaname/cloud/iam/v1/child_registration_service.pb.go": (
+        "2af18130f9d5b25a14721d8130a77fc1f4a682f5917f9dbcf1d66d4b3c529cfd",
+        "6254ec42da2d3cf9b9a2b0167e9026514785be8e936efc5995983ffe81e7e193",
+    ),
+    b"pkg/api/kaname/cloud/iam/v1/child_registration_service.pb.gw.go": (
+        "6086e0f75f6d2ca234925cb8c34404da29430100380ffd4bfcbc0f01ed2f7ac9",
+        "d4f8b6eb8441950887099cfc91b0e93fa53637545632a5cac2ed3d60056db2ee",
+    ),
+    b"pkg/api/kaname/cloud/iam/v1/child_registration_service_grpc.pb.go": (
+        "15cbc032dc9df8cf082e6988efb20074298989f0d2da504ebe0c84b3061f00e7",
+        "3afdc852e0eec6764fbde14a0f3cf330a7469e0e2291a336a085ad220c2e05fc",
+    ),
+    b"proto/kaname/cloud/iam/v1/child_registration_service.proto": (
+        "88969fc05c93c64e8d228668d6f24f07083f36e621c89a50a7b3c7366959a51f",
+        "d8f711838f33102614c63707ac817f74d05bd2296321a508185d6b82b8a025dd",
+    ),
+}
 # Only the measured replacement of the temporary upgrade table is allowed
 # in the historical project migration. Its version and function bodies stay fixed.
 PROJECT_MIGRATION = b"internal/migrations/20261215123000_project_scoped_child_registration.sql"
@@ -173,8 +198,8 @@ def apply_source_patch(source, patch):
     records, separator, summary = stats.rpartition(b"\0")
     paths = [record.split(b"\t", 2)[-1] for record in records.split(b"\0")]
     if not separator or any(path not in PATCH_MIGRATIONS and path not in (PROJECT_MIGRATION, DEPLOY_ROSTER)
-                            and not PATCH_TARGET.fullmatch(path) for path in paths):
-        raise ValueError("The Kaname patch may only touch Go files under cmd/kaname/ and internal/ or change pinned migrations and the exact test roster")
+                            and path not in DATABASE_GRANT_CONTRACT and not PATCH_TARGET.fullmatch(path) for path in paths):
+        raise ValueError("The Kaname patch may only touch Go files under cmd/kaname/ and internal/ or change pinned migrations, the Iori grant contract and the exact test roster")
     for migration in PATCH_MIGRATIONS:
         if migration in paths and (paths.count(migration) != 1 or
                                     b" create mode 100644 " + migration not in summary.splitlines()):
@@ -189,6 +214,16 @@ def apply_source_patch(source, patch):
             target /= os.fsdecode(component)
             if target.is_symlink():
                 raise ValueError(f"Symbolic link in Kaname patch path: {target.relative_to(source)}")
+
+    grant_paths = DATABASE_GRANT_CONTRACT.keys() & set(paths)
+    if grant_paths or GRANT_MIGRATION in paths:
+        if grant_paths != DATABASE_GRANT_CONTRACT.keys() or GRANT_MIGRATION not in paths:
+            raise ValueError("incomplete Kaname Iori grant contract")
+        for path, (original, _) in DATABASE_GRANT_CONTRACT.items():
+            target = source / os.fsdecode(path)
+            if (paths.count(path) != 1 or path in summary or not target.is_file() or
+                    hashlib.sha256(target.read_bytes()).hexdigest() != original):
+                raise ValueError("unexpected source for the Kaname Iori grant contract")
 
     roster = source / os.fsdecode(DEPLOY_ROSTER)
     if DEPLOY_ROSTER in paths:
@@ -210,6 +245,9 @@ def apply_source_patch(source, patch):
         details = check.stderr.decode("ascii", errors="backslashreplace").strip()
         raise ValueError(f"The Kaname patch does not apply exactly to the pinned source:\n{details}")
     subprocess.run(git + ["-"], cwd=source, env=git_env, input=patch, check=True)
+    for path in grant_paths:
+        if hashlib.sha256((source / os.fsdecode(path)).read_bytes()).hexdigest() != DATABASE_GRANT_CONTRACT[path][1]:
+            raise ValueError("unexpected result for the Kaname Iori grant contract")
     if DEPLOY_ROSTER in paths and hashlib.sha256(roster.read_bytes()).hexdigest() != ROSTER_RESULT:
         raise ValueError("unexpected result for the pinned Kaname deployment test roster")
     if PROJECT_MIGRATION in paths and hashlib.sha256(historical.read_bytes()).hexdigest() != PROJECT_RESULT:

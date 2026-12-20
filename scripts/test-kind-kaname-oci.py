@@ -123,8 +123,45 @@ class KanameSourceTest(unittest.TestCase):
             with self.subTest(migration=migration):
                 with self.assertRaisesRegex(ValueError, "may only be added once"):
                     BUILD.apply_source_patch(source, MODIFICATION.replace(b"internal/sample.go", migration))
+                if migration == BUILD.GRANT_MIGRATION:
+                    with self.assertRaisesRegex(ValueError, "incomplete Kaname Iori grant contract"):
+                        BUILD.apply_source_patch(source, create.replace(path, migration))
+                    continue
                 BUILD.apply_source_patch(source, create.replace(path, migration))
                 self.assertEqual((source / migration.decode("ascii")).read_bytes(), b"SELECT 1;\n")
+
+    def test_grant_contract_is_atomic_and_pinned_on_both_sides(self):
+        source = self.scratch / "contract"
+        source.mkdir()
+        migration = BUILD.GRANT_MIGRATION
+        create = (b"diff --git a/" + migration + b" b/" + migration +
+                  b"\nnew file mode 100644\n--- /dev/null\n+++ b/" + migration + b"\n@@ -0,0 +1 @@\n+SELECT 1;\n")
+        pins = {}
+        edits = []
+        self.assertEqual(len(BUILD.DATABASE_GRANT_CONTRACT), 5)
+        for name in BUILD.DATABASE_GRANT_CONTRACT:
+            path = source / name.decode()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(ORIGINAL)
+            pins[name] = (digest(path), hashlib.sha256(UPDATED.encode()).hexdigest())
+            edits.append(MODIFICATION.replace(b"internal/sample.go", name))
+        complete = create + b"".join(edits)
+        for partial in (create + b"".join(edits[:-1]), b"".join(edits)):
+            with self.assertRaisesRegex(ValueError, "incomplete Kaname Iori grant contract"):
+                BUILD.apply_source_patch(source, partial)
+        with self.assertRaisesRegex(ValueError, "unexpected source"):
+            BUILD.apply_source_patch(source, complete)
+        with mock.patch.object(BUILD, "DATABASE_GRANT_CONTRACT", pins):
+            with self.assertRaisesRegex(ValueError, "unexpected result"):
+                BUILD.apply_source_patch(source, complete.replace(b'"after"', b'"changed"', 1))
+            for name in pins:
+                (source / name.decode()).write_text(ORIGINAL)
+            (source / migration.decode()).unlink()
+            BUILD.apply_source_patch(source, complete)
+        for name in pins:
+            self.assertEqual((source / name.decode()).read_text(), UPDATED)
+        with self.assertRaisesRegex(ValueError, "may only touch Go files"):
+            BUILD.apply_source_patch(source, MODIFICATION.replace(b"internal/sample.go", b"pkg/api/unrelated.pb.go"))
 
     def test_historical_migration_is_an_exact_in_place_transformation(self):
         source = self.scratch / "source"

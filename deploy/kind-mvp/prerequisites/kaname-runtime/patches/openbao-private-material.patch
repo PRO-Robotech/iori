@@ -19069,3 +19069,1665 @@ index 391cd41..847dc4c 100644
  }
  
  func (w *semanticAuthorityWriteTx) SemanticBundle() *granteffect.Bundle             { return w.bundle }
+diff --git a/cmd/kaname/full_startup.go b/cmd/kaname/full_startup.go
+index 08d28dd1966db707ec282857612412520116f6c6..aa6e32e373361233d3fb3177747bf9d489027f59 100644
+--- a/cmd/kaname/full_startup.go
++++ b/cmd/kaname/full_startup.go
+@@ -380,7 +380,8 @@ func wirePublishedFullStartupServices(ctx context.Context, publication *publishe
+ 	svcs.grantDelegationCreate.WithAuthorityWriter(writers)
+ 	svcs.grantDelegationUpdate.WithAuthorityWriter(writers)
+ 	svcs.grantDelegationRevoke.WithRevokeAuthorityWriter(writers)
+-	svcs.childRegistrationHandler = childregistrationapp.NewHandler(internaliamapp.NewUserChildRegistration(writers))
++	svcs.childRegistrationHandler = childregistrationapp.NewHandler(internaliamapp.NewUserChildRegistration(writers)).
++		WithIoriDatabaseGrantRead(kanamepg.NewRegistrationSnapshotReader(writers.pool))
+ 	svcs.internalIAMHandler.WithChildParentClose(writers)
+ 	if svcs.userHandler != nil {
+ 		svcs.userHandler.WithUserAccessLabelsWriter(writers)
+diff --git a/internal/apps/kaname/api/authorize/publication.go b/internal/apps/kaname/api/authorize/publication.go
+index eb1886201b370ef49f06173f3c10e6879e54bc27..665d86a8494f3474b7e44bfb9dd0f7a97c7e2ab7 100644
+--- a/internal/apps/kaname/api/authorize/publication.go
++++ b/internal/apps/kaname/api/authorize/publication.go
+@@ -33,7 +33,8 @@ func PublicationUnary(store *authzsnapshot.Store) (grpc.UnaryServerInterceptor,
+ 			iamv1.InternalIAMService_Check_FullMethodName,
+ 			iamv1.InternalIAMService_CheckRegistration_FullMethodName,
+ 			iamv1.PermissionCatalogService_ListPermissionCatalog_FullMethodName,
+-			iamv1.ResourceMetadataService_Get_FullMethodName:
++			iamv1.ResourceMetadataService_Get_FullMethodName,
++			iamv1.ChildRegistrationService_GetIoriDatabaseRegistration_FullMethodName:
+ 			confirmResult = true
+ 		}
+ 		if err := ctx.Err(); err != nil {
+diff --git a/internal/apps/kaname/api/authorize/publication_test.go b/internal/apps/kaname/api/authorize/publication_test.go
+index 2c0dd4f82d1ab3ea8260e94f0dd24352888edfd4..92d186826c56073dd0b02280d789ce7adebffbce 100644
+--- a/internal/apps/kaname/api/authorize/publication_test.go
++++ b/internal/apps/kaname/api/authorize/publication_test.go
+@@ -65,6 +65,7 @@ func TestPublicationUnaryPinsAllDecisionMethods(t *testing.T) {
+ 		iamv1.PermissionCatalogService_ListPermissionCatalog_FullMethodName,
+ 		iamv1.ResourceMetadataService_Get_FullMethodName,
+ 		iamv1.InternalIAMService_CheckRegistration_FullMethodName,
++		iamv1.ChildRegistrationService_GetIoriDatabaseRegistration_FullMethodName,
+ 	} {
+ 		t.Run(method, func(t *testing.T) {
+ 			request, response := &struct{ value int }{1}, &struct{ value int }{2}
+@@ -135,6 +136,7 @@ func TestPublicationUnaryHeadChangeDiscardsDecisionAndKeepsOriginalPin(t *testin
+ 		iamv1.AuthorizeService_ListSubjects_FullMethodName,
+ 		iamv1.ResourceMetadataService_Get_FullMethodName,
+ 		iamv1.InternalIAMService_CheckRegistration_FullMethodName,
++		iamv1.ChildRegistrationService_GetIoriDatabaseRegistration_FullMethodName,
+ 	} {
+ 		t.Run(method, func(t *testing.T) {
+ 			store := publicationUnaryStore(t, true)
+diff --git a/internal/apps/kaname/api/child_registration/grant_policy.go b/internal/apps/kaname/api/child_registration/grant_policy.go
+index 93e28495fe0fb26518ff3aa66f52262ef536ac8b..35c73edab5cb7f5cbf07431d25b21a994f98ff08 100644
+--- a/internal/apps/kaname/api/child_registration/grant_policy.go
++++ b/internal/apps/kaname/api/child_registration/grant_policy.go
+@@ -16,5 +16,8 @@ func GrantDeclarations() []grantpolicy.CatalogDeclaration {
+ 		Effect:        grantpolicy.ChangesHoldersAndTier,
+ 		Direction:     grantpolicy.ExpandsOrMixesAccess,
+ 		RequiresCheck: true,
++	}, {
++		FullMethod: iamv1.ChildRegistrationService_GetIoriDatabaseRegistration_FullMethodName,
++		Effect:     grantpolicy.UnchangedAccess,
+ 	}}
+ }
+diff --git a/internal/apps/kaname/api/child_registration/handler.go b/internal/apps/kaname/api/child_registration/handler.go
+index b8ba9261ba7dc9c22c1909188dc35b9651f1496b..e783fb7b1b65a96ead62b8b37adda2836dca10f9 100644
+--- a/internal/apps/kaname/api/child_registration/handler.go
++++ b/internal/apps/kaname/api/child_registration/handler.go
+@@ -24,7 +24,8 @@ import (
+ type Handler struct {
+ 	iamv1.UnimplementedChildRegistrationServiceServer
+ 
+-	register *internaliam.UserChildRegistration
++	register          *internaliam.UserChildRegistration
++	ioriDatabaseGrant kaname.IoriDatabaseGrantReader
+ }
+ 
+ // NewHandler подключает сценарий, собранный композиционным корнем.
+diff --git a/internal/apps/kaname/api/child_registration/iori_database.go b/internal/apps/kaname/api/child_registration/iori_database.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..c4b82a57df9648b12b3fa42f59f33589956d9536
+--- /dev/null
++++ b/internal/apps/kaname/api/child_registration/iori_database.go
+@@ -0,0 +1,75 @@
++// Copyright (c) PRO-Robotech
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++package child_registration
++
++import (
++	"context"
++	"regexp"
++	"time"
++
++	"github.com/PRO-Robotech/corelib/ids"
++	"github.com/PRO-Robotech/kaname/internal/authzguard"
++	"github.com/PRO-Robotech/kaname/internal/callerorigin"
++	"github.com/PRO-Robotech/kaname/internal/domain"
++	"github.com/PRO-Robotech/kaname/internal/repo/kaname"
++	iamv1 "github.com/PRO-Robotech/kaname/pkg/api/kaname/cloud/iam/v1"
++	"google.golang.org/grpc/status"
++	"google.golang.org/protobuf/types/known/timestamppb"
++)
++
++var (
++	ioriApplicationID = regexp.MustCompile(`^iap-[0-9abcdefghjkmnpqrstvwxyz]{17}$`)
++	ioriEnvironmentID = regexp.MustCompile(`^ien-[0-9abcdefghjkmnpqrstvwxyz]{17}$`)
++	ioriDatabaseID    = regexp.MustCompile(`^db-[0-9a-f]{64}$`)
++)
++
++func (h *Handler) WithIoriDatabaseGrantRead(reader kaname.IoriDatabaseGrantReader) *Handler {
++	h.ioriDatabaseGrant = reader
++	return h
++}
++
++func (h *Handler) GetIoriDatabaseRegistration(ctx context.Context, req *iamv1.GetIoriDatabaseRegistrationRequest) (*iamv1.IoriDatabaseRegistrationReceipt, error) {
++	if !callerorigin.IsPresentedCredential(ctx) {
++		return nil, authzguard.PermissionDenied()
++	}
++	actor, err := authzguard.RequirePublicPrincipalACR(ctx, "2")
++	if err != nil {
++		return nil, err
++	}
++	if actor.Type != "user" || !ids.IsValid(actor.ID, domain.PrefixUser) ||
++		req == nil || len(req.ProtoReflect().GetUnknown()) != 0 ||
++		!ids.IsValid(req.GetAccountId(), domain.PrefixAccount) || !ids.IsValid(req.GetProjectId(), domain.PrefixProject) ||
++		!ids.IsValid(req.GetServiceAccountId(), domain.PrefixServiceAccount) || !ids.IsValid(req.GetAccessBindingId(), domain.PrefixAccessBinding) ||
++		!ioriApplicationID.MatchString(req.GetApplicationId()) || !ioriEnvironmentID.MatchString(req.GetEnvironmentId()) ||
++		!ioriDatabaseID.MatchString(req.GetSourceId()) {
++		return nil, authzguard.PermissionDenied()
++	}
++	if h == nil || h.ioriDatabaseGrant == nil {
++		return nil, authzguard.AuthzBackendUnavailable()
++	}
++	grant := kaname.IoriDatabaseGrant{
++		AccountID: req.GetAccountId(), ProjectID: req.GetProjectId(), ApplicationID: req.GetApplicationId(),
++		EnvironmentID: req.GetEnvironmentId(), SourceID: req.GetSourceId(),
++		ServiceAccountID: domain.ServiceAccountID(req.GetServiceAccountId()), AccessBindingID: domain.AccessBindingID(req.GetAccessBindingId()),
++	}
++	version, err := h.ioriDatabaseGrant.ReadIoriDatabaseGrantOwned(ctx, grant, domain.UserID(actor.ID))
++	if ctx.Err() != nil {
++		return nil, status.FromContextError(ctx.Err()).Err()
++	}
++	if err != nil {
++		return nil, authzguard.AuthzBackendUnavailable()
++	}
++	if version.IsZero() {
++		return nil, authzguard.PermissionDenied()
++	}
++	stamp := timestamppb.New(version)
++	if stamp.CheckValid() != nil || version.UnixMicro() <= 0 || version.Nanosecond()%int(time.Microsecond) != 0 {
++		return nil, authzguard.AuthzBackendUnavailable()
++	}
++	return &iamv1.IoriDatabaseRegistrationReceipt{
++		AccountId: grant.AccountID, ProjectId: grant.ProjectID, ApplicationId: grant.ApplicationID,
++		EnvironmentId: grant.EnvironmentID, SourceId: grant.SourceID, ServiceAccountId: string(grant.ServiceAccountID),
++		AccessBindingId: string(grant.AccessBindingID), Version: stamp,
++	}, nil
++}
+diff --git a/internal/apps/kaname/api/child_registration/iori_database_test.go b/internal/apps/kaname/api/child_registration/iori_database_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..18d6ea430a4ff1c2c27fe810c4485bfbc08ee287
+--- /dev/null
++++ b/internal/apps/kaname/api/child_registration/iori_database_test.go
+@@ -0,0 +1,113 @@
++// Copyright (c) PRO-Robotech
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++package child_registration
++
++import (
++	"context"
++	"errors"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/PRO-Robotech/corelib/ids"
++	"github.com/PRO-Robotech/corelib/operations"
++	"github.com/PRO-Robotech/kaname/internal/callerorigin"
++	"github.com/PRO-Robotech/kaname/internal/domain"
++	"github.com/PRO-Robotech/kaname/internal/repo/kaname"
++	iamv1 "github.com/PRO-Robotech/kaname/pkg/api/kaname/cloud/iam/v1"
++	"github.com/stretchr/testify/require"
++	"google.golang.org/grpc/codes"
++	"google.golang.org/grpc/status"
++	"google.golang.org/protobuf/encoding/protowire"
++	"google.golang.org/protobuf/proto"
++)
++
++type ioriDatabaseReadFunc func(context.Context, kaname.IoriDatabaseGrant, domain.UserID) (time.Time, error)
++
++func (read ioriDatabaseReadFunc) ReadIoriDatabaseGrantOwned(ctx context.Context, grant kaname.IoriDatabaseGrant, user domain.UserID) (time.Time, error) {
++	return read(ctx, grant, user)
++}
++
++func TestIoriDatabaseRegistrationOwnerRead(t *testing.T) {
++	user := ids.NewID(domain.PrefixUser)
++	principal := operations.Principal{Type: "user", ID: user}
++	req := &iamv1.GetIoriDatabaseRegistrationRequest{
++		SourceId: "db-" + strings.Repeat("a", 64), AccountId: ids.NewID(domain.PrefixAccount),
++		ProjectId: ids.NewID(domain.PrefixProject), ApplicationId: "iap-00000000000000001", EnvironmentId: "ien-00000000000000001",
++		ServiceAccountId: ids.NewID(domain.PrefixServiceAccount), AccessBindingId: ids.NewID(domain.PrefixAccessBinding),
++	}
++	presented := func(p operations.Principal, acr string) context.Context {
++		ctx := operations.WithPrincipal(t.Context(), p)
++		ctx = callerorigin.With(ctx, callerorigin.PresentedCredential)
++		return callerorigin.WithAssurance(ctx, acr)
++	}
++	strong := presented(principal, "2")
++	stamp := time.UnixMicro(1760000000123456).UTC()
++	var calls int
++	h := NewHandler(nil).WithIoriDatabaseGrantRead(ioriDatabaseReadFunc(func(ctx context.Context, grant kaname.IoriDatabaseGrant, actor domain.UserID) (time.Time, error) {
++		calls++
++		require.Equal(t, domain.UserID(user), actor)
++		require.Equal(t, kaname.IoriDatabaseGrant{
++			AccountID: req.AccountId, ProjectID: req.ProjectId, ApplicationID: req.ApplicationId, EnvironmentID: req.EnvironmentId,
++			SourceID: req.SourceId, ServiceAccountID: domain.ServiceAccountID(req.ServiceAccountId), AccessBindingID: domain.AccessBindingID(req.AccessBindingId),
++		}, grant)
++		return stamp, ctx.Err()
++	}))
++
++	invalid := proto.CloneOf(req)
++	invalid.EnvironmentId = "ien-other"
++	unknown := proto.CloneOf(req)
++	unknown.ProtoReflect().SetUnknown(protowire.AppendString(protowire.AppendTag(nil, 99, protowire.BytesType), "unused"))
++	for _, tc := range []struct {
++		name string
++		ctx  context.Context
++		req  *iamv1.GetIoriDatabaseRegistrationRequest
++	}{
++		{"anonymous", t.Context(), req},
++		{"unpresented identity", operations.WithPrincipal(t.Context(), principal), req},
++		{"low assurance", presented(principal, "1"), req},
++		{"service account", presented(operations.Principal{Type: "service_account", ID: req.ServiceAccountId}, "2"), req},
++		{"malformed coordinate", strong, invalid},
++		{"unknown protobuf field", strong, unknown},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			got, err := h.GetIoriDatabaseRegistration(tc.ctx, tc.req)
++			require.Nil(t, got)
++			require.Equal(t, codes.PermissionDenied, status.Code(err))
++			require.Zero(t, calls)
++		})
++	}
++	got, err := h.GetIoriDatabaseRegistration(strong, req)
++	require.NoError(t, err)
++	require.Equal(t, req.SourceId, got.GetSourceId())
++	require.Equal(t, req.AccountId, got.GetAccountId())
++	require.Equal(t, req.ProjectId, got.GetProjectId())
++	require.Equal(t, req.ApplicationId, got.GetApplicationId())
++	require.Equal(t, req.EnvironmentId, got.GetEnvironmentId())
++	require.Equal(t, req.ServiceAccountId, got.GetServiceAccountId())
++	require.Equal(t, req.AccessBindingId, got.GetAccessBindingId())
++	require.True(t, stamp.Equal(got.GetVersion().AsTime()))
++	require.Equal(t, 1, calls)
++
++	for _, tc := range []struct {
++		name    string
++		version time.Time
++		err     error
++		code    codes.Code
++	}{
++		{"no exact receipt", time.Time{}, nil, codes.PermissionDenied},
++		{"untrusted precision", stamp.Add(time.Nanosecond), nil, codes.Unavailable},
++		{"dependency failure", stamp, errors.New("private backend error"), codes.Unavailable},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			h.WithIoriDatabaseGrantRead(ioriDatabaseReadFunc(func(context.Context, kaname.IoriDatabaseGrant, domain.UserID) (time.Time, error) {
++				return tc.version, tc.err
++			}))
++			got, err := h.GetIoriDatabaseRegistration(strong, req)
++			require.Nil(t, got)
++			require.Equal(t, tc.code, status.Code(err))
++			require.NotContains(t, err.Error(), "private backend error")
++		})
++	}
++}
+diff --git a/internal/apps/kaname/seed/embedded/permission_catalog.json b/internal/apps/kaname/seed/embedded/permission_catalog.json
+index 98420a449dc0f8a09df0364a19dcde543f378f2c..699e199014d4f185785491ab540f1a2f1cce53f3 100644
+--- a/internal/apps/kaname/seed/embedded/permission_catalog.json
++++ b/internal/apps/kaname/seed/embedded/permission_catalog.json
+@@ -2760,6 +2760,17 @@
+     },
+     "required_acr_min": "1"
+   },
++  {
++    "fqn": "kaname.cloud.iam.v1.ChildRegistrationService/GetIoriDatabaseRegistration",
++    "permission": "\u003cexempt\u003e",
++    "required_relation": "",
++    "scope_extractor": {
++      "object_type": "",
++      "from_request_field": ""
++    },
++    "required_acr_min": "2",
++    "exempt_reason": "HANDLER_DECIDES"
++  },
+   {
+     "fqn": "kaname.cloud.iam.v1.ChildRegistrationService/Register",
+     "permission": "\u003cexempt\u003e",
+diff --git a/internal/authzmap/catalog_grant_declarations_test.go b/internal/authzmap/catalog_grant_declarations_test.go
+index 8b1bffb8ee47b3e9be5e39118dd1b10b5260332c..6dde3ce825863bab82ffd23b5e4211d17e74a074 100644
+--- a/internal/authzmap/catalog_grant_declarations_test.go
++++ b/internal/authzmap/catalog_grant_declarations_test.go
+@@ -1204,6 +1204,7 @@ func TestCatalogMetadataPublicationAndChildDeclarations(t *testing.T) {
+ 		{iamv1.CatalogPublicationService_PlanPublication_FullMethodName, catalogGrantVerb{"iam", "catalogPublication", "planpublication"}, grantpolicy.UnchangedAccess, false},
+ 		{iamv1.CatalogPublicationService_ApplyPublication_FullMethodName, catalogGrantVerb{"iam", "catalogPublication", "applypublication"}, grantpolicy.ChangesHoldersAndTier, true},
+ 		{iamv1.ChildRegistrationService_Register_FullMethodName, catalogGrantVerb{"iam", "childRegistration", "register"}, grantpolicy.ChangesHoldersAndTier, true},
++		{iamv1.ChildRegistrationService_GetIoriDatabaseRegistration_FullMethodName, catalogGrantVerb{"iam", "childRegistration", "getioridatabaseregistration"}, grantpolicy.UnchangedAccess, false},
+ 	} {
+ 		t.Run(tc.method, func(t *testing.T) {
+ 			owner, exists := byMethod[tc.method]
+diff --git a/internal/check/catalog_copy_parity.go b/internal/check/catalog_copy_parity.go
+index 6ab431191709c67c83edbaf5fdd33845247bbe0a..af5a138a46c427fb195750c1a5dec7f18776e110 100644
+--- a/internal/check/catalog_copy_parity.go
++++ b/internal/check/catalog_copy_parity.go
+@@ -263,6 +263,12 @@ var catalogPendingEntries = []CatalogPendingEntry{
+ 			"Kaname и регенерации каталога; тогда запись снимается",
+ 		Refs: "PRO-Robotech/kaname#1142",
+ 	},
++	{
++		OwnFQN:  "kaname.cloud.iam.v1.ChildRegistrationService/GetIoriDatabaseRegistration",
++		Why:     "Iori читает исходную квитанцию PostgreSQL через собственный REST-фронт Kaname; край платформы всё ещё использует прежний пин",
++		Removal: "копия края содержит GetIoriDatabaseRegistration после обновления пина Kaname и генерации каталога",
++		Refs:    "PRO-Robotech/kaname#1045",
++	},
+ 	{
+ 		OwnFQN:  "kaname.cloud.iam.v1.ChildRegistrationService/Register",
+ 		Why:     "канонический вход регистрации потомка объявлен в Kaname (kaname#1045); край строит свой каталог после обновления пина службы",
+diff --git a/internal/migrations/20261217150000_iori_database_grant_read.sql b/internal/migrations/20261217150000_iori_database_grant_read.sql
+new file mode 100644
+index 0000000000000000000000000000000000000000..12be1023da6f336bd6196675f0f4ed29cb5011d0
+--- /dev/null
++++ b/internal/migrations/20261217150000_iori_database_grant_read.sql
+@@ -0,0 +1,257 @@
++-- Copyright (c) PRO-Robotech
++-- SPDX-License-Identifier: AGPL-3.0-or-later
++
++-- +goose Up
++SELECT kaname.authority_protocol_drain();
++
++-- The handler supplies the authenticated human and checks the active model,
++-- full ancestry and effective rights in the same primary snapshot.
++-- +goose StatementBegin
++CREATE FUNCTION kaname.iori_database_grant_version_v1(
++    p_account text, p_project text, p_application text, p_environment text,
++    p_source text, p_workload text, p_binding text, p_actor text
++) RETURNS timestamptz
++LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $read$
++    SELECT receipt.source_version
++    FROM ONLY kaname.projects project
++    JOIN ONLY kaname.accounts account ON account.id=project.account_id
++    JOIN ONLY kaname.memberships member ON (member.account_id,member.user_id)=(account.id,p_actor) AND member.state='ACTIVE'
++    JOIN ONLY kaname.users actor ON actor.id=member.user_id AND actor.invite_status='ACTIVE'
++    JOIN ONLY kaname.service_accounts workload ON (workload.id,workload.account_id)=(p_workload,account.id) AND workload.enabled
++    JOIN ONLY kaname.access_bindings b ON b.id=p_binding AND (b.resource_type,b.resource_id,b.scope)=('project',project.id,3)
++    JOIN ONLY kaname.roles role ON role.id=b.role_id AND role.id='rol194df6dc521732ed8'
++        AND role.name='iori.workload_use' AND role.owner_module='iori' AND role.is_system AND role.live
++    JOIN ONLY kaname.access_binding_subjects holder ON holder.binding_id=b.id
++        AND (holder.subject_type,holder.subject_id,holder.resource_type,holder.resource_id,holder.ordinal)
++            =('service_account',workload.id,'project',project.id,0)
++    JOIN ONLY kaname.catalog_resource child ON child.dotted='iori.database' AND child.object_type='iori_database'
++        AND child.live AND child.permanent_project AND child.child_registration->'ProjectScoped'='true'::jsonb
++        AND child.parent_names=ARRAY['parent']::text[] AND child.parent_types=ARRAY['iori_environment']::text[]
++    JOIN ONLY kaname.resource_mirror source ON (source.object_type,source.object_id)=(child.dotted,p_source)
++    JOIN ONLY kaname.resource_mirror env ON (env.object_type,env.object_id)=('iori.environment',p_environment)
++    JOIN ONLY kaname.resource_mirror app ON (app.object_type,app.object_id)=('iori.application',p_application)
++    JOIN ONLY kaname.authority_child_parent_state env_state ON (env_state.object_type,env_state.object_id)=(env.object_type,env.object_id)
++    JOIN ONLY kaname.authority_child_parent_state app_state ON (app_state.object_type,app_state.object_id)=(app.object_type,app.object_id)
++    JOIN ONLY kaname.authority_child_creation receipt
++        ON (receipt.child_type,receipt.child_id,receipt.source_version)=(source.object_type,source.object_id,source.source_version)
++        AND receipt.parent_incarnation=env_state.incarnation AND receipt.user_id=p_actor
++    JOIN ONLY kaname.authority_child_creation env_receipt
++        ON (env_receipt.child_type,env_receipt.child_id,env_receipt.source_version)=(env.object_type,env.object_id,env.source_version)
++        AND env_receipt.parent_incarnation=app_state.incarnation
++    JOIN ONLY kaname.authority_child_creation app_receipt
++        ON (app_receipt.child_type,app_receipt.child_id,app_receipt.source_version)=(app.object_type,app.object_id,app.source_version)
++        AND app_receipt.parent_incarnation=encode(substr(sha256(convert_to(
++            jsonb_build_array('native-project',project.id,extract(epoch FROM project.created_at))::text,'UTF8')),1,16),'hex')::uuid
++    WHERE current_setting('transaction_isolation')='repeatable read'
++        AND current_setting('transaction_read_only')='on' AND NOT pg_is_in_recovery()
++        AND (project.id,project.account_id)=(p_project,p_account)
++        AND (source.parent_project_id,source.parent_account_id)=(project.id,account.id)
++        AND (env.parent_project_id,env.parent_account_id)=(project.id,account.id)
++        AND (app.parent_project_id,app.parent_account_id)=(project.id,account.id)
++        AND env_state.closed_at IS NULL AND app_state.closed_at IS NULL
++        AND b.granted_by_user_id=p_actor AND NOT b.is_system AND b.granted_relation=''
++        AND b.status='ACTIVE' AND b.revoked_at IS NULL AND b.revoked_by_user_id IS NULL AND b.expires_at IS NULL
++        AND NOT b.deletion_protection AND b.narrowed_at IS NULL AND b.delegation_id IS NULL
++        AND (b.subject_type,b.subject_id)=('service_account',workload.id)
++        AND b.target=jsonb_build_object('resources',jsonb_build_array(jsonb_build_object('type',child.dotted,'id',p_source)))
++        -- A grant may target a free key before registration. Require a native
++        -- receipt already present at creation and still current. Withdrawal of
++        -- the only target revokes the binding. Multiple receipts leave no proof
++        -- of which registration the original author intended to bind.
++        AND receipt.source_version>timestamptz '1970-01-01 00:00:00+00'
++        AND receipt.source_version<=receipt.created_at AND receipt.created_at<b.created_at
++        AND b.created_at<=statement_timestamp()
++        AND NOT EXISTS (SELECT FROM ONLY kaname.authority_child_creation other
++            WHERE (other.child_type,other.child_id)=(receipt.child_type,receipt.child_id)
++                AND other.source_version<>receipt.source_version)
++        AND NOT EXISTS (SELECT FROM ONLY kaname.access_binding_subjects other
++            WHERE other.binding_id=b.id AND (other.subject_type,other.subject_id)<>(holder.subject_type,holder.subject_id))
++        AND EXISTS (SELECT FROM ONLY kaname.access_binding_target_members materialized
++            WHERE (materialized.binding_id,materialized.role_id,materialized.object_type,materialized.object_id)
++                =(b.id,role.id,child.dotted,p_source)
++                AND materialized.verification_status='ACTIVE' AND materialized.live
++                AND materialized.updated_at BETWEEN b.created_at AND statement_timestamp())
++        AND EXISTS (SELECT FROM ONLY kaname.access_binding_emitted_tuples emitted
++            WHERE (emitted.binding_id,emitted.member_object_type,emitted.member_object_id)=(b.id,child.dotted,p_source)
++                AND emitted.source='member' AND emitted.object='iori_database:'||p_source
++                AND emitted.relation='v_usedatabase' AND emitted.fga_user='service_account:'||p_workload);
++$read$;
++REVOKE ALL ON FUNCTION kaname.iori_database_grant_version_v1(text,text,text,text,text,text,text,text) FROM PUBLIC;
++-- +goose StatementEnd
++
++-- Existing runtime logins remain the only non-owner principals with this read.
++-- +goose StatementBegin
++DO $iori_database_read_acl$
++DECLARE
++    target constant regprocedure := 'kaname.iori_database_grant_version_v1(text,text,text,text,text,text,text,text)'::regprocedure;
++    grantee name;
++BEGIN
++    FOR grantee IN SELECT DISTINCT r.rolname FROM pg_catalog.pg_proc p
++        CROSS JOIN LATERAL pg_catalog.aclexplode(p.proacl) a JOIN pg_catalog.pg_roles r ON r.oid=a.grantee
++        WHERE p.oid=target AND a.grantee<>p.proowner
++    LOOP
++        EXECUTE pg_catalog.format('REVOKE ALL ON FUNCTION %s FROM %I',target,grantee);
++    END LOOP;
++    FOR grantee IN SELECT DISTINCT r.rolname FROM pg_catalog.pg_proc p
++        CROSS JOIN LATERAL pg_catalog.aclexplode(p.proacl) a JOIN pg_catalog.pg_roles r ON r.oid=a.grantee
++        WHERE p.oid='kaname.registration_native_creator_matches_v1(text,text,text,timestamptz,text,text,text,text,text,text)'::regprocedure
++          AND a.grantee<>p.proowner AND a.grantor=p.proowner AND a.privilege_type='EXECUTE' AND NOT a.is_grantable
++          AND r.rolcanlogin AND NOT (r.rolsuper OR r.rolcreatedb OR r.rolcreaterole OR r.rolreplication OR r.rolbypassrls OR r.rolinherit)
++          AND NOT EXISTS (SELECT FROM pg_catalog.pg_auth_members m WHERE m.member=r.oid)
++    LOOP
++        EXECUTE pg_catalog.format('GRANT EXECUTE ON FUNCTION %s TO %I',target,grantee);
++    END LOOP;
++END;
++$iori_database_read_acl$;
++-- +goose StatementEnd
++
++-- Include the read in fresh runtime grants and preserve the checked dependency
++-- chain of the authority protocol grant function.
++-- +goose StatementBegin
++DO $iori_database_read_grant_pins$
++DECLARE
++    targets constant text[] := ARRAY[
++        'authority_protocol_grant_runtime(regrole)',
++        '_authority_crud_storage_v3()',
++        '_authority_full_contract_storage_v3()',
++        'authority_metadata_service_account_access_label_ready_v1()',
++        '_authority_metadata_user_exports_v1(oid,boolean)',
++        'authority_metadata_user_install_v1(regrole,regrole,boolean)'
++    ];
++    starting constant text := '64a253550a26e4393534ec17263fb39bf4757703cde5447112f4269bad1d1ca8';
++    ending constant text := 'afd59bb6a55b69d09de1a69ac8bc96b07aaae0971a50a52543e4b02eeb48e3c6';
++    previous_line constant text := $grant$  'registration_native_creator_matches_v1(text,text,text,timestamptz,text,text,text,text,text,text)',$grant$;
++    extra_line constant text := $grant$  'iori_database_grant_version_v1(text,text,text,text,text,text,text,text)',$grant$;
++    old_pins text[] := ARRAY[]::text[];
++    new_pins text[] := ARRAY[]::text[];
++    dependencies integer[];
++    target regprocedure;
++    body text;
++    definition text;
++    updated text;
++    needle text;
++    i integer;
++    dependency integer;
++BEGIN
++    IF kaname._authority_full_contract_storage_v3() IS DISTINCT FROM true THEN
++        RAISE EXCEPTION 'Iori database grant reader predecessor closure differs' USING ERRCODE='55000';
++    END IF;
++    FOREACH needle IN ARRAY targets LOOP
++        target := ('kaname.'||needle)::regprocedure;
++        SELECT prosrc INTO STRICT body FROM pg_catalog.pg_proc WHERE oid=target AND proowner=current_user::regrole;
++        old_pins := array_append(old_pins,encode(sha256(convert_to(body,'UTF8')),'hex'));
++    END LOOP;
++    IF old_pins[1] IS DISTINCT FROM starting THEN
++        RAISE EXCEPTION 'Iori database grant reader runtime grant predecessor differs' USING ERRCODE='55000';
++    END IF;
++
++    FOR i IN 1..cardinality(targets) LOOP
++        target := ('kaname.'||targets[i])::regprocedure;
++        SELECT prosrc,pg_catalog.pg_get_functiondef(oid) INTO STRICT body,definition
++        FROM pg_catalog.pg_proc WHERE oid=target AND proowner=current_user::regrole;
++        IF length(definition)-length(replace(definition,body,''))<>length(body) THEN
++            RAISE EXCEPTION 'Iori database grant reader pin definition differs for %',target USING ERRCODE='55000';
++        END IF;
++        IF i=1 THEN
++            updated := replace(body,previous_line,previous_line||E'\n'||extra_line);
++            IF encode(sha256(convert_to(updated,'UTF8')),'hex') IS DISTINCT FROM ending THEN
++                RAISE EXCEPTION 'Iori database grant reader runtime grant replacement differs' USING ERRCODE='55000';
++            END IF;
++        ELSE
++            dependencies := CASE i
++                WHEN 2 THEN ARRAY[1] WHEN 3 THEN ARRAY[2] WHEN 4 THEN ARRAY[2,3]
++                WHEN 5 THEN ARRAY[3] WHEN 6 THEN ARRAY[5] END;
++            updated := body;
++            FOREACH dependency IN ARRAY dependencies LOOP
++                IF strpos(updated,old_pins[dependency])=0 THEN
++                    RAISE EXCEPTION 'Iori database grant reader dependency pin differs for %',target USING ERRCODE='55000';
++                END IF;
++                updated := replace(updated,old_pins[dependency],new_pins[dependency]);
++            END LOOP;
++        END IF;
++        EXECUTE replace(definition,body,updated);
++        new_pins := array_append(new_pins,encode(sha256(convert_to(updated,'UTF8')),'hex'));
++    END LOOP;
++    IF kaname._authority_full_contract_storage_v3() IS DISTINCT FROM true THEN
++        RAISE EXCEPTION 'Iori database grant reader resulting closure differs' USING ERRCODE='55000';
++    END IF;
++END;
++$iori_database_read_grant_pins$;
++-- +goose StatementEnd
++
++-- +goose Down
++SELECT kaname.authority_protocol_drain();
++
++-- +goose StatementBegin
++DO $iori_database_read_grant_pins$
++DECLARE
++    targets constant text[] := ARRAY[
++        'authority_protocol_grant_runtime(regrole)',
++        '_authority_crud_storage_v3()',
++        '_authority_full_contract_storage_v3()',
++        'authority_metadata_service_account_access_label_ready_v1()',
++        '_authority_metadata_user_exports_v1(oid,boolean)',
++        'authority_metadata_user_install_v1(regrole,regrole,boolean)'
++    ];
++    starting constant text := '64a253550a26e4393534ec17263fb39bf4757703cde5447112f4269bad1d1ca8';
++    ending constant text := 'afd59bb6a55b69d09de1a69ac8bc96b07aaae0971a50a52543e4b02eeb48e3c6';
++    previous_line constant text := $grant$  'registration_native_creator_matches_v1(text,text,text,timestamptz,text,text,text,text,text,text)',$grant$;
++    extra_line constant text := $grant$  'iori_database_grant_version_v1(text,text,text,text,text,text,text,text)',$grant$;
++    old_pins text[] := ARRAY[]::text[];
++    new_pins text[] := ARRAY[]::text[];
++    dependencies integer[];
++    target regprocedure;
++    body text;
++    definition text;
++    updated text;
++    needle text;
++    i integer;
++    dependency integer;
++BEGIN
++    IF kaname._authority_full_contract_storage_v3() IS DISTINCT FROM true THEN
++        RAISE EXCEPTION 'Iori database grant reader predecessor closure differs' USING ERRCODE='55000';
++    END IF;
++    FOREACH needle IN ARRAY targets LOOP
++        target := ('kaname.'||needle)::regprocedure;
++        SELECT prosrc INTO STRICT body FROM pg_catalog.pg_proc WHERE oid=target AND proowner=current_user::regrole;
++        old_pins := array_append(old_pins,encode(sha256(convert_to(body,'UTF8')),'hex'));
++    END LOOP;
++    IF old_pins[1] IS DISTINCT FROM ending THEN
++        RAISE EXCEPTION 'Iori database grant reader runtime grant predecessor differs' USING ERRCODE='55000';
++    END IF;
++
++    FOR i IN 1..cardinality(targets) LOOP
++        target := ('kaname.'||targets[i])::regprocedure;
++        SELECT prosrc,pg_catalog.pg_get_functiondef(oid) INTO STRICT body,definition
++        FROM pg_catalog.pg_proc WHERE oid=target AND proowner=current_user::regrole;
++        IF length(definition)-length(replace(definition,body,''))<>length(body) THEN
++            RAISE EXCEPTION 'Iori database grant reader pin definition differs for %',target USING ERRCODE='55000';
++        END IF;
++        IF i=1 THEN
++            updated := replace(body,previous_line||E'\n'||extra_line,previous_line);
++            IF encode(sha256(convert_to(updated,'UTF8')),'hex') IS DISTINCT FROM starting THEN
++                RAISE EXCEPTION 'Iori database grant reader runtime grant replacement differs' USING ERRCODE='55000';
++            END IF;
++        ELSE
++            dependencies := CASE i
++                WHEN 2 THEN ARRAY[1] WHEN 3 THEN ARRAY[2] WHEN 4 THEN ARRAY[2,3]
++                WHEN 5 THEN ARRAY[3] WHEN 6 THEN ARRAY[5] END;
++            updated := body;
++            FOREACH dependency IN ARRAY dependencies LOOP
++                IF strpos(updated,old_pins[dependency])=0 THEN
++                    RAISE EXCEPTION 'Iori database grant reader dependency pin differs for %',target USING ERRCODE='55000';
++                END IF;
++                updated := replace(updated,old_pins[dependency],new_pins[dependency]);
++            END LOOP;
++        END IF;
++        EXECUTE replace(definition,body,updated);
++        new_pins := array_append(new_pins,encode(sha256(convert_to(updated,'UTF8')),'hex'));
++    END LOOP;
++    IF kaname._authority_full_contract_storage_v3() IS DISTINCT FROM true THEN
++        RAISE EXCEPTION 'Iori database grant reader resulting closure differs' USING ERRCODE='55000';
++    END IF;
++END;
++$iori_database_read_grant_pins$;
++-- +goose StatementEnd
++
++DROP FUNCTION kaname.iori_database_grant_version_v1(text,text,text,text,text,text,text,text);
+diff --git a/internal/repo/kaname/iori_database_grant.go b/internal/repo/kaname/iori_database_grant.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..92861440d6dc9b5d3dd9b0bdaac0845ffcad7341
+--- /dev/null
++++ b/internal/repo/kaname/iori_database_grant.go
+@@ -0,0 +1,25 @@
++// Copyright (c) PRO-Robotech
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++package kaname
++
++import (
++	"context"
++	"time"
++
++	"github.com/PRO-Robotech/kaname/internal/domain"
++)
++
++// IoriDatabaseGrant identifies a single native database registration and
++// a materialized direct workload grant by their exact coordinates.
++type IoriDatabaseGrant struct {
++	AccountID, ProjectID, ApplicationID, EnvironmentID, SourceID string
++	ServiceAccountID                                             domain.ServiceAccountID
++	AccessBindingID                                              domain.AccessBindingID
++}
++
++type IoriDatabaseGrantReader interface {
++	// A zero version and nil error is a uniform refusal for an absent or
++	// unauthorized receipt. The caller gets only the protected native version.
++	ReadIoriDatabaseGrantOwned(context.Context, IoriDatabaseGrant, domain.UserID) (time.Time, error)
++}
+diff --git a/internal/repo/kaname/pg/iori_database_grant.go b/internal/repo/kaname/pg/iori_database_grant.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..9bf7c93c8937082bcc8a446362fec90e1ad80ca9
+--- /dev/null
++++ b/internal/repo/kaname/pg/iori_database_grant.go
+@@ -0,0 +1,101 @@
++// Copyright (c) PRO-Robotech
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++package pg
++
++import (
++	"context"
++	"errors"
++	"time"
++
++	"github.com/PRO-Robotech/kaname/internal/authzguard"
++	"github.com/PRO-Robotech/kaname/internal/authzsnapshot"
++	"github.com/PRO-Robotech/kaname/internal/domain"
++	"github.com/PRO-Robotech/kaname/internal/granteffect"
++	kaname "github.com/PRO-Robotech/kaname/internal/repo/kaname"
++	"github.com/PRO-Robotech/kaname/internal/repo/kaname/pg/relverdict"
++	"github.com/jackc/pgx/v5"
++	"github.com/jackc/pgx/v5/pgtype"
++)
++
++var _ kaname.IoriDatabaseGrantReader = (*RegistrationSnapshotReader)(nil)
++
++const ioriDatabaseGrantReadSignature = "kaname.iori_database_grant_version_v1(text,text,text,text,text,text,text,text)"
++
++// A changed or accidentally public definer function cannot establish a version.
++const ioriDatabaseGrantReadStorage = `EXISTS (
++    SELECT FROM pg_catalog.pg_proc p
++    JOIN pg_catalog.pg_namespace n ON n.oid=p.pronamespace
++    JOIN pg_catalog.pg_class root ON (root.relnamespace,root.relname)=(n.oid,'authority_writer_protocol')
++    WHERE p.oid=pg_catalog.to_regprocedure('` + ioriDatabaseGrantReadSignature + `')
++      AND p.proowner=root.relowner AND p.proowner=n.nspowner AND p.prokind='f'
++      AND p.prosecdef AND p.provolatile='s' AND NOT p.proretset AND p.prorettype='timestamptz'::regtype
++      AND p.proconfig=ARRAY['search_path=pg_catalog, pg_temp']
++      AND pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(p.prosrc,'UTF8')),'hex')='d61476261f12be8f5ce676765776cb0dfee884c2f3d4856cd82e039d9f77741a'
++      AND pg_catalog.has_function_privilege(session_user,p.oid,'EXECUTE')
++      AND NOT EXISTS (SELECT FROM pg_catalog.aclexplode(coalesce(p.proacl,pg_catalog.acldefault('f',p.proowner))) a
++        WHERE a.grantee=0 OR (a.grantee<>p.proowner AND (a.grantor<>p.proowner OR a.is_grantable)))
++)`
++
++func (r *RegistrationSnapshotReader) ReadIoriDatabaseGrantOwned(ctx context.Context, grant kaname.IoriDatabaseGrant, actor domain.UserID) (_ time.Time, err error) {
++	if actor == "" || string(actor) != authzguard.HumanUserID(ctx) {
++		return time.Time{}, nil
++	}
++	published, ok := authzsnapshot.FromContext(ctx)
++	if !ok || r == nil || r.primary == nil {
++		return time.Time{}, authzsnapshot.ErrUnconfirmed
++	}
++	tx, err := r.primary.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
++	if err != nil {
++		return time.Time{}, err
++	}
++	defer func() { err = errors.Join(err, rollbackInstallation(ctx, tx)) }()
++
++	var observedAt time.Time
++	err = tx.QueryRow(ctx, `SELECT statement_timestamp() `+activePublicationHead+`
++	  AND head.revision=$2 AND head.digest=$3 AND bundle.catalog_id=$4 AND `+ioriDatabaseGrantReadStorage,
++		granteffect.ProjectorVersion, published.Revision, published.Digest, published.CatalogID).Scan(&observedAt)
++	if err != nil {
++		return time.Time{}, err
++	}
++
++	asker := relverdict.NewTransactionAsker(tx, published.Plans, observedAt)
++	for _, relation := range []string{"v_readenvironment", "v_requestdatabase"} {
++		allowed, err := asker.Allowed(ctx, "user:"+string(actor), "iori_environment", grant.EnvironmentID, relation, nil)
++		if err != nil || !allowed {
++			return time.Time{}, err
++		}
++	}
++	version, err := readIoriDatabaseGrantVersion(ctx, tx, grant, actor)
++	if err != nil || version.IsZero() {
++		return time.Time{}, err
++	}
++	allowed, err := asker.Allowed(ctx, "service_account:"+string(grant.ServiceAccountID), "iori_database", grant.SourceID, "v_usedatabase", nil)
++	if err != nil || !allowed {
++		return time.Time{}, err
++	}
++	return version.UTC(), ctx.Err()
++}
++
++func readIoriDatabaseGrantVersion(ctx context.Context, tx pgx.Tx, grant kaname.IoriDatabaseGrant, actor domain.UserID) (time.Time, error) {
++	var stamp pgtype.Timestamptz
++	err := tx.QueryRow(ctx, `SELECT kaname.iori_database_grant_version_v1($1,$2,$3,$4,$5,$6,$7,$8)`,
++		grant.AccountID, grant.ProjectID, grant.ApplicationID, grant.EnvironmentID, grant.SourceID,
++		grant.ServiceAccountID, grant.AccessBindingID, actor).Scan(&stamp)
++	if err != nil || !stamp.Valid || stamp.InfinityModifier != pgtype.Finite {
++		return time.Time{}, err
++	}
++	query := kaname.RegistrationRead{
++		Module: "iori", Target: kaname.RegistrationTarget{Type: "iori_database", ID: grant.SourceID},
++		AccountID: grant.AccountID, ProjectID: grant.ProjectID, Version: stamp.Time,
++		Ancestors: []kaname.RegistrationTarget{
++			{Type: "iori_environment", ID: grant.EnvironmentID}, {Type: "iori_application", ID: grant.ApplicationID},
++			{Type: "project", ID: grant.ProjectID}, {Type: "account", ID: grant.AccountID},
++		},
++	}
++	matches, err := registrationHierarchyMatches(ctx, tx, query)
++	if err != nil || !matches {
++		return time.Time{}, err
++	}
++	return stamp.Time.UTC(), nil
++}
+diff --git a/internal/repo/kaname/pg/iori_database_grant_integration_test.go b/internal/repo/kaname/pg/iori_database_grant_integration_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..7061c49e78336ebacfaa48edef1ab9f859b97591
+--- /dev/null
++++ b/internal/repo/kaname/pg/iori_database_grant_integration_test.go
+@@ -0,0 +1,262 @@
++// Copyright (c) PRO-Robotech
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++package pg
++
++import (
++	"database/sql"
++	"os"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/PRO-Robotech/corelib/ids"
++	"github.com/PRO-Robotech/corelib/pgtest"
++	"github.com/PRO-Robotech/kaname/internal/catalog"
++	"github.com/PRO-Robotech/kaname/internal/domain"
++	"github.com/PRO-Robotech/kaname/internal/migrations"
++	kaname "github.com/PRO-Robotech/kaname/internal/repo/kaname"
++	"github.com/PRO-Robotech/kaname/internal/testsupport/activewayin"
++	"github.com/PRO-Robotech/kaname/internal/testsupport/bindingset"
++	"github.com/jackc/pgx/v5"
++	"github.com/jackc/pgx/v5/pgxpool"
++	_ "github.com/jackc/pgx/v5/stdlib"
++	"github.com/pressly/goose/v3"
++	"github.com/stretchr/testify/require"
++)
++
++func TestIoriDatabaseGrantNativeReceipt(t *testing.T) {
++	dsn := os.Getenv("KANAME_IORI_DATABASE_TEST_DSN")
++	if dsn == "" {
++		if testing.Short() {
++			t.Skip("PostgreSQL integration")
++		}
++		dsn = pgtest.NewEmptyDB(t)
++	}
++	ctx := t.Context()
++	db, err := sql.Open("pgx", dsn)
++	require.NoError(t, err)
++	defer db.Close()
++	migrator, err := goose.NewProvider(goose.DialectPostgres, db, migrations.FS,
++		goose.WithTableName("public.goose_db_version"), goose.WithDisableGlobalRegistry(true))
++	require.NoError(t, err)
++	const previous = 20261217140000
++	const current = 20261217150000
++	_, err = migrator.UpTo(ctx, previous)
++	require.NoError(t, err)
++	admin, err := pgxpool.New(ctx, dsn)
++	require.NoError(t, err)
++	defer admin.Close()
++	legacyRuntime := "iori_db_legacy_" + ids.NewID("tst")
++	freshRuntime := "iori_db_fresh_" + ids.NewID("tst")
++	unrelated := "iori_db_unauthorized_" + ids.NewID("tst")
++	for _, role := range []string{legacyRuntime, freshRuntime, unrelated} {
++		_, err := admin.Exec(ctx, "CREATE ROLE "+pgx.Identifier{role}.Sanitize()+" LOGIN NOINHERIT")
++		require.NoError(t, err)
++	}
++	_, err = admin.Exec(ctx, `SELECT kaname.authority_protocol_grant_runtime($1::regrole)`, legacyRuntime)
++	require.NoError(t, err)
++	_, err = migrator.UpTo(ctx, current)
++	require.NoError(t, err)
++	const function = "kaname.iori_database_grant_version_v1(text,text,text,text,text,text,text,text)"
++	canExecute := func(role string) bool {
++		t.Helper()
++		var allowed bool
++		require.NoError(t, admin.QueryRow(ctx, `SELECT has_function_privilege($1,$2,'EXECUTE')`, role, function).Scan(&allowed))
++		return allowed
++	}
++	require.True(t, canExecute(legacyRuntime), "the migration must enroll an already installed runtime")
++	require.False(t, canExecute(unrelated))
++	_, err = migrator.DownTo(ctx, previous)
++	require.NoError(t, err)
++	_, err = migrator.UpTo(ctx, current)
++	require.NoError(t, err)
++	_, err = admin.Exec(ctx, `SELECT kaname.authority_protocol_grant_runtime($1::regrole)`, freshRuntime)
++	require.NoError(t, err)
++	require.True(t, canExecute(freshRuntime), "fresh runtime provisioning must enroll the exact read")
++	require.False(t, canExecute(unrelated))
++	var currentClosure bool
++	require.NoError(t, admin.QueryRow(ctx, `SELECT kaname._authority_full_contract_storage_v3()`).Scan(&currentClosure))
++	require.True(t, currentClosure)
++	config := admin.Config()
++	config.ConnConfig.User = freshRuntime
++	runtime, err := pgxpool.NewWithConfig(ctx, config)
++	require.NoError(t, err)
++	defer runtime.Close()
++	var readStorage bool
++	require.NoError(t, runtime.QueryRow(ctx, `SELECT `+ioriDatabaseGrantReadStorage).Scan(&readStorage))
++	require.True(t, readStorage, "the protected function and its runtime ACL must match the API reader")
++	for _, table := range []string{"authority_child_creation", "authority_child_parent_state"} {
++		var readable bool
++		require.NoError(t, runtime.QueryRow(ctx, `SELECT has_table_privilege(current_user,'kaname.'||$1::text,'SELECT')`, table).Scan(&readable))
++		require.False(t, readable)
++	}
++
++	actor := domain.UserID(ids.NewID(domain.PrefixUser))
++	other := domain.UserID(ids.NewID(domain.PrefixUser))
++	grant := kaname.IoriDatabaseGrant{
++		AccountID: ids.NewID(domain.PrefixAccount), ProjectID: ids.NewID(domain.PrefixProject),
++		ApplicationID: "iap-00000000000000001", EnvironmentID: "ien-00000000000000001", SourceID: "db-" + strings.Repeat("a", 64),
++		ServiceAccountID: domain.ServiceAccountID(ids.NewID(domain.PrefixServiceAccount)),
++		AccessBindingID:  domain.AccessBindingID(ids.NewID(domain.PrefixAccessBinding)),
++	}
++	version := time.UnixMicro(1760000000123456).UTC()
++	seedIoriDatabaseGrant(t, admin, grant, actor, other, version)
++	read := func(t *testing.T, grant kaname.IoriDatabaseGrant, subject domain.UserID, mode pgx.TxOptions) time.Time {
++		t.Helper()
++		tx, err := runtime.BeginTx(ctx, mode)
++		require.NoError(t, err)
++		defer tx.Rollback(ctx)
++		got, err := readIoriDatabaseGrantVersion(ctx, tx, grant, subject)
++		require.NoError(t, err)
++		return got
++	}
++	readOnly := pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}
++	require.Equal(t, version, read(t, grant, actor, readOnly))
++	require.True(t, read(t, grant, actor, pgx.TxOptions{}).IsZero())
++	require.True(t, read(t, grant, other, readOnly).IsZero())
++	for name, change := range map[string]func(*kaname.IoriDatabaseGrant){
++		"account":         func(g *kaname.IoriDatabaseGrant) { g.AccountID = ids.NewID(domain.PrefixAccount) },
++		"project":         func(g *kaname.IoriDatabaseGrant) { g.ProjectID = ids.NewID(domain.PrefixProject) },
++		"application":     func(g *kaname.IoriDatabaseGrant) { g.ApplicationID = "iap-00000000000000002" },
++		"environment":     func(g *kaname.IoriDatabaseGrant) { g.EnvironmentID = "ien-00000000000000002" },
++		"database source": func(g *kaname.IoriDatabaseGrant) { g.SourceID = "db-" + strings.Repeat("b", 64) },
++		"workload": func(g *kaname.IoriDatabaseGrant) {
++			g.ServiceAccountID = domain.ServiceAccountID(ids.NewID(domain.PrefixServiceAccount))
++		},
++		"binding": func(g *kaname.IoriDatabaseGrant) {
++			g.AccessBindingID = domain.AccessBindingID(ids.NewID(domain.PrefixAccessBinding))
++		},
++	} {
++		t.Run("foreign "+name, func(t *testing.T) {
++			requested := grant
++			change(&requested)
++			require.True(t, read(t, requested, actor, readOnly).IsZero())
++		})
++	}
++
++	for _, tc := range []struct {
++		name, change, restore string
++		args                  []any
++	}{
++		{"unauthorized granter", `UPDATE kaname.access_bindings SET granted_by_user_id=$2 WHERE id=$1 AND granted_by_user_id=$3`,
++			`UPDATE kaname.access_bindings SET granted_by_user_id=$3 WHERE id=$1 AND granted_by_user_id=$2`, []any{grant.AccessBindingID, other, actor}},
++		{"foreign registration owner", `UPDATE kaname.authority_child_creation SET user_id=$2 WHERE child_type='iori.database' AND child_id=$1 AND user_id=$3`,
++			`UPDATE kaname.authority_child_creation SET user_id=$3 WHERE child_type='iori.database' AND child_id=$1 AND user_id=$2`, []any{grant.SourceID, other, actor}},
++		{"broader binding target", `UPDATE kaname.access_bindings SET target='{"allInScope":true}' WHERE id=$1 AND target->'resources'->0->>'id'=$2`,
++			`UPDATE kaname.access_bindings SET target=jsonb_build_object('resources',jsonb_build_array(jsonb_build_object('type','iori.database','id',$2::text))) WHERE id=$1`, []any{grant.AccessBindingID, grant.SourceID}},
++		{"broader binding holder set", `INSERT INTO kaname.access_binding_subjects(binding_id,subject_type,subject_id,ordinal,resource_type,resource_id) VALUES ($1,'user',$2,1,'project',$3)`,
++			`DELETE FROM kaname.access_binding_subjects WHERE binding_id=$1 AND subject_type='user' AND subject_id=$2 AND resource_id=$3`, []any{grant.AccessBindingID, other, grant.ProjectID}},
++		{"missing emitted grant", `DELETE FROM kaname.access_binding_emitted_tuples WHERE binding_id=$1 AND member_object_id=$2 AND fga_user='service_account:'||$3`,
++			`INSERT INTO kaname.access_binding_emitted_tuples(binding_id,member_object_type,member_object_id,object,relation,fga_user,source) VALUES($1,'iori.database',$2,'iori_database:'||$2,'v_usedatabase','service_account:'||$3,'member')`, []any{grant.AccessBindingID, grant.SourceID, grant.ServiceAccountID}},
++		{"pending materialization", `UPDATE kaname.access_binding_target_members SET verification_status='PENDING_VERIFICATION' WHERE binding_id=$1`,
++			`UPDATE kaname.access_binding_target_members SET verification_status='ACTIVE' WHERE binding_id=$1`, []any{grant.AccessBindingID}},
++		{"stale membership", `UPDATE kaname.memberships SET state='PENDING' WHERE account_id=$1 AND user_id=$2`,
++			`UPDATE kaname.memberships SET state='ACTIVE' WHERE account_id=$1 AND user_id=$2`, []any{grant.AccountID, actor}},
++		{"disabled workload", `UPDATE kaname.service_accounts SET enabled=false WHERE id=$1`,
++			`UPDATE kaname.service_accounts SET enabled=true WHERE id=$1`, []any{grant.ServiceAccountID}},
++		{"closed environment", `UPDATE kaname.authority_child_parent_state SET closed_at=now() WHERE object_type='iori.environment' AND object_id=$1`,
++			`UPDATE kaname.authority_child_parent_state SET closed_at=NULL WHERE object_type='iori.environment' AND object_id=$1`, []any{grant.EnvironmentID}},
++		{"different source generation", `UPDATE kaname.resource_mirror SET source_version=$2::timestamptz+interval '1 second' WHERE object_type='iori.database' AND object_id=$1`,
++			`UPDATE kaname.resource_mirror SET source_version=$2 WHERE object_type='iori.database' AND object_id=$1`, []any{grant.SourceID, version}},
++		{"registration newer than binding", `UPDATE kaname.authority_child_creation SET created_at=$2::timestamptz+interval '1 day' WHERE child_type='iori.database' AND child_id=$1`,
++			`UPDATE kaname.authority_child_creation SET created_at=$2 WHERE child_type='iori.database' AND child_id=$1`, []any{grant.SourceID, version}},
++		{"ambiguous history", `INSERT INTO kaname.authority_child_creation SELECT child_type,child_id,source_version-interval '1 second',parent_incarnation,created_at,user_id FROM kaname.authority_child_creation WHERE child_type='iori.database' AND child_id=$1 AND source_version=$2`,
++			`DELETE FROM kaname.authority_child_creation WHERE child_type='iori.database' AND child_id=$1 AND source_version<>$2`, []any{grant.SourceID, version}},
++		{"superseded parent incarnation", `UPDATE kaname.authority_child_parent_state SET incarnation=gen_random_uuid() WHERE object_type='iori.environment' AND object_id=$1 AND EXISTS (SELECT FROM kaname.authority_child_creation WHERE child_type='iori.database' AND child_id=$2)`,
++			`UPDATE kaname.authority_child_parent_state state SET incarnation=receipt.parent_incarnation FROM kaname.authority_child_creation receipt WHERE (state.object_type,state.object_id)=('iori.environment',$1) AND (receipt.child_type,receipt.child_id)=('iori.database',$2)`, []any{grant.EnvironmentID, grant.SourceID}},
++		{"ancestor footprint mismatch", `DELETE FROM kaname.resource_registration_scope WHERE (object_type,object_id,project_id,account_id)=('iori_application',$1,$2,$3)`,
++			`INSERT INTO kaname.resource_registration_scope(object_type,object_id,project_id,account_id) VALUES('iori_application',$1,$2,$3)`, []any{grant.ApplicationID, grant.ProjectID, grant.AccountID}},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			_, err := admin.Exec(ctx, tc.change, tc.args...)
++			require.NoError(t, err)
++			require.True(t, read(t, grant, actor, readOnly).IsZero())
++			_, err = admin.Exec(ctx, tc.restore, tc.args...)
++			require.NoError(t, err)
++			require.Equal(t, version, read(t, grant, actor, readOnly))
++		})
++	}
++	_, err = admin.Exec(ctx, `UPDATE kaname.access_bindings SET status='REVOKED', revoked_at=now() WHERE id=$1`, grant.AccessBindingID)
++	require.NoError(t, err)
++	require.True(t, read(t, grant, actor, readOnly).IsZero())
++}
++
++func seedIoriDatabaseGrant(t *testing.T, admin *pgxpool.Pool, g kaname.IoriDatabaseGrant, actor, other domain.UserID, version time.Time) {
++	t.Helper()
++	ctx := t.Context()
++	tx, err := admin.Begin(ctx)
++	require.NoError(t, err)
++	defer tx.Rollback(ctx)
++	exec := func(query string, args ...any) {
++		t.Helper()
++		_, err := tx.Exec(ctx, query, args...)
++		require.NoError(t, err)
++	}
++	owner := ids.NewID(domain.PrefixUser)
++	for _, user := range []string{owner, string(actor), string(other)} {
++		exec(`INSERT INTO kaname.users (id,external_id,email,account_id,invite_status)
++			VALUES ($1,$1,$1||'@example.test',$2,'ACTIVE')`, user, g.AccountID)
++	}
++	exec(`INSERT INTO kaname.accounts(id, name, owner_user_id) VALUES ($1,'iori-database-grant',$2)`, g.AccountID, owner)
++	exec(`INSERT INTO kaname.projects(id,account_id,name,created_at) VALUES ($1,$2,'iori-database-grant',$3)`, g.ProjectID, g.AccountID, version.Add(-3*time.Second))
++	exec(`INSERT INTO kaname.service_accounts(id,account_id,name) VALUES ($1,$2,'iori-workload')`, g.ServiceAccountID, g.AccountID)
++	activewayin.Seed(t, ctx, tx)
++	exec(`INSERT INTO kaname.catalog_module(module) VALUES('iori')`)
++	exec(`INSERT INTO kaname.catalog_resource(module,resource,dotted,object_type,permanent_project,parent_names,parent_types,child_registration)
++		VALUES ('iori','application','iori.application','iori_application',true,ARRAY['parent'],ARRAY['project'],$1),
++		       ('iori','environment','iori.environment','iori_environment',true,ARRAY['parent'],ARRAY['iori_application'],$1),
++		       ('iori','database','iori.database','iori_database',true,ARRAY['parent'],ARRAY['iori_environment'],$1)`,
++		catalog.ChildRegistrationRule{ProjectScoped: true, MaxChildren: 8, MaxCreates: 20, WindowSeconds: 60})
++	role := domain.SystemRoleID("iori.workload_use")
++	require.Equal(t, domain.RoleID("rol194df6dc521732ed8"), role)
++	exec(`INSERT INTO kaname.roles(id,name,cluster_id,owner_module,permissions,rules)
++		VALUES ($1,'iori.workload_use','cluster_root','iori','[]','[{"module":"iori","resources":["database"],"verbs":["usedatabase"]}]')`, role)
++	for _, resource := range []struct {
++		kind, id, parentKind, parentID string
++		stamp                          time.Time
++	}{
++		{"application", g.ApplicationID, "project", g.ProjectID, version.Add(-2 * time.Second)},
++		{"environment", g.EnvironmentID, "iori_application", g.ApplicationID, version.Add(-time.Second)},
++		{"database", g.SourceID, "iori_environment", g.EnvironmentID, version},
++	} {
++		dotted, model := "iori."+resource.kind, "iori_"+resource.kind
++		exec(`INSERT INTO kaname.resource_mirror (object_type,object_id,parent_project_id,parent_account_id,source_version)
++			VALUES ($1,$2,$3,$4,$5)`, dotted, resource.id, g.ProjectID, g.AccountID, resource.stamp)
++		exec(`INSERT INTO kaname.resource_registration_scope (object_type,object_id,project_id,account_id)
++			VALUES ($1,$2,$3,$4)`, model, resource.id, g.ProjectID, g.AccountID)
++		exec(`INSERT INTO kaname.object_project_binding (object_type,object_id,project_id) VALUES ($1,$2,$3)
++			ON CONFLICT DO NOTHING`, model, resource.id, g.ProjectID)
++		exec(`INSERT INTO kaname.resource_parent_edge (object_type,object_id,parent_type,parent_id,depth,source_version)
++			VALUES ($1,$2,$3,$4,1,$5)`, model, resource.id, resource.parentKind, resource.parentID, resource.stamp)
++		exec(`INSERT INTO kaname.relation_fact (object_type,object_id,relation,subject,source_version)
++			VALUES ($1,$2,'parent',$3,$4)`, model, resource.id, resource.parentKind+":"+resource.parentID, resource.stamp)
++		if resource.kind != "database" {
++			exec(`INSERT INTO kaname.authority_child_parent_state(object_type,object_id) VALUES($1,$2)`, dotted, resource.id)
++		}
++		if resource.parentKind == "project" {
++			exec(`INSERT INTO kaname.authority_child_creation(child_type,child_id,source_version,parent_incarnation,created_at,user_id)
++				SELECT $1,$2,$3,encode(substr(sha256(convert_to(jsonb_build_array('native-project',id,
++					extract(epoch FROM created_at))::text,'UTF8')),1,16),'hex')::uuid,$3,$4 FROM kaname.projects WHERE id=$5`,
++				dotted, resource.id, resource.stamp, actor, g.ProjectID)
++		} else {
++			exec(`INSERT INTO kaname.authority_child_creation(child_type,child_id,source_version,parent_incarnation,created_at,user_id)
++				SELECT $1,$2,$3,incarnation,$3,$4 FROM kaname.authority_child_parent_state
++				WHERE (object_type,object_id)=($5,$6)`, dotted, resource.id, resource.stamp, actor,
++				"iori."+strings.TrimPrefix(resource.parentKind, "iori_"), resource.parentID)
++		}
++	}
++	exec(bindingset.With(`INSERT INTO kaname.access_bindings
++		(id,subject_type,subject_id,role_id,resource_type,resource_id,scope,granted_by_user_id,created_at,target)
++		VALUES ($1,'service_account',$2,$3,'project',$4,3,$5,$6,
++			jsonb_build_object('resources',jsonb_build_array(jsonb_build_object('type','iori.database','id',$7::text))))`),
++		g.AccessBindingID, g.ServiceAccountID, role, g.ProjectID, actor, version.Add(time.Second), g.SourceID)
++	exec(`INSERT INTO kaname.access_binding_target_members
++		(binding_id,object_type,object_id,role_id,rule_fp,verification_status,created_at,updated_at)
++		VALUES ($1,'iori.database',$2,$3,'iori-fixture-rule','ACTIVE',$4,$4)`, g.AccessBindingID, g.SourceID, role, version.Add(2*time.Second))
++	exec(`INSERT INTO kaname.access_binding_emitted_tuples
++		(binding_id,fga_user,relation,object,source,member_object_type,member_object_id)
++		VALUES ($1,'service_account:'||$2,'v_usedatabase','iori_database:'||$3,'member','iori.database',$3)`,
++		g.AccessBindingID, g.ServiceAccountID, g.SourceID)
++	require.NoError(t, tx.Commit(ctx))
++}
+diff --git a/internal/repo/kaname/pg/metadata_user_readiness.go b/internal/repo/kaname/pg/metadata_user_readiness.go
+index 915aae7077a8af474f365d0714431e3222726971..d2fb5f479146e5d5caf5504d1ec05eee293b374c 100644
+--- a/internal/repo/kaname/pg/metadata_user_readiness.go
++++ b/internal/repo/kaname/pg/metadata_user_readiness.go
+@@ -86,7 +86,9 @@ WITH root AS (
+     FROM root r LEFT JOIN pg_catalog.pg_proc p ON p.pronamespace=r.namespace
+         AND p.proname='registration_native_creator_matches_v1'
+ ), child_registration_storage(version) AS (
+-    SELECT CASE WHEN project.installed THEN CASE WHEN creator.installed THEN 2 WHEN NOT creator.installed THEN 1 END
++    SELECT CASE WHEN project.installed THEN CASE WHEN creator.installed THEN
++                    CASE WHEN pg_catalog.to_regprocedure('` + ioriDatabaseGrantReadSignature + `') IS NULL THEN 2 ELSE 3 END
++                WHEN NOT creator.installed THEN 1 END
+                 WHEN NOT project.installed AND NOT creator.installed THEN 0 END
+     FROM project_child_storage project CROSS JOIN native_creator_storage creator
+ ), expected(signature,digest,result,argnames,definer,volatility) AS (
+@@ -99,6 +101,7 @@ WITH root AS (
+            WHEN true THEN CASE (SELECT installed FROM fact_point_lock)
+                WHEN true THEN CASE (SELECT version FROM policy_reservation)
+                    WHEN 3 THEN CASE (SELECT version FROM child_registration_storage)
++                       WHEN 3 THEN '83f944db400331be9ee08e4c05bdd241b0dff21704c36caf5759d831b8af2821'
+                        WHEN 2 THEN 'cfffa17c279e6dba5ffe5d0ae055d620fe3c24bed509ac1d5fe7f0a91406888b'
+                        WHEN 1 THEN '4bd09a3e7c76b0c18a3bbf85c3b2a8a7935f0aeb5f9b85e12e60671e6a20ffbc'
+                        WHEN 0 THEN '2232a9561ce0b50424b42f591d0b6674c1cbdbe730a14dde61ec4d77c3725acb' END
+@@ -116,6 +119,7 @@ WITH root AS (
+            WHEN true THEN CASE (SELECT installed FROM fact_point_lock)
+                WHEN true THEN CASE (SELECT version FROM policy_reservation)
+                    WHEN 3 THEN CASE (SELECT version FROM child_registration_storage)
++                       WHEN 3 THEN '04523c0c84dd3f0bb2abff12de6a0bfa59be0ed1bff1d00e7e3c79b469f357d4'
+                        WHEN 2 THEN '655a8036b271b019fac43962cb65506f217b6b9bd0429a724def596ff9e57799'
+                        WHEN 1 THEN '3ad260ac438c60c16236e3279daa270475c8c7e177c0b70997c7971f4388d12a'
+                        WHEN 0 THEN '0bfd74c64703dbd515d153e7a57f54c6c42206e016ff4ee8283589177502475c' END
+diff --git a/internal/restfront/child_registration_test.go b/internal/restfront/child_registration_test.go
+index 68e98ce25185b33b65b5c0563ea13e62cfcca279..e8f0d382fed63ff733fe94023843f9c33451283c 100644
+--- a/internal/restfront/child_registration_test.go
++++ b/internal/restfront/child_registration_test.go
+@@ -20,8 +20,10 @@ import (
+ 	"google.golang.org/grpc"
+ 	"google.golang.org/grpc/codes"
+ 	"google.golang.org/grpc/credentials/insecure"
++	"google.golang.org/grpc/metadata"
+ 	"google.golang.org/grpc/status"
+ 	"google.golang.org/grpc/test/bufconn"
++	"google.golang.org/protobuf/types/known/timestamppb"
+ )
+ 
+ func TestChildRegistrationRESTRequiresPublicProfileAndKeepsGRPCHop(t *testing.T) {
+@@ -88,3 +90,61 @@ func TestChildRegistrationJSONKeepsOtherRequestDecoding(t *testing.T) {
+ 	require.NoError(t, inbound.NewDecoder(req.Body).Decode(&decoded))
+ 	require.Equal(t, "test-account", decoded.GetName())
+ }
++
++func TestIoriDatabaseRegistrationRESTUsesAuthenticatedPublicHop(t *testing.T) {
++	listener := bufconn.Listen(1024 * 1024)
++	t.Cleanup(func() { _ = listener.Close() })
++	var calls atomic.Int32
++	server := grpc.NewServer(grpc.UnaryInterceptor(func(ctx context.Context, input any, info *grpc.UnaryServerInfo, _ grpc.UnaryHandler) (any, error) {
++		calls.Add(1)
++		if info.FullMethod != iamv1.ChildRegistrationService_GetIoriDatabaseRegistration_FullMethodName {
++			return nil, status.Error(codes.Internal, "unexpected endpoint")
++		}
++		if len(metadata.ValueFromIncomingContext(ctx, "authorization")) == 0 {
++			return nil, status.Error(codes.Unauthenticated, "credential required")
++		}
++		req := input.(*iamv1.GetIoriDatabaseRegistrationRequest)
++		if req.GetSourceId() != "db-example" || req.GetAccountId() != "account" || req.GetProjectId() != "project" ||
++			req.GetApplicationId() != "app" || req.GetEnvironmentId() != "env" || req.GetServiceAccountId() != "workload" || req.GetAccessBindingId() != "binding" {
++			return nil, status.Error(codes.Internal, "different coordinates")
++		}
++		return &iamv1.IoriDatabaseRegistrationReceipt{
++			SourceId: req.GetSourceId(), AccountId: req.GetAccountId(), ProjectId: req.GetProjectId(),
++			ApplicationId: req.GetApplicationId(), EnvironmentId: req.GetEnvironmentId(), ServiceAccountId: req.GetServiceAccountId(),
++			AccessBindingId: req.GetAccessBindingId(), Version: timestamppb.New(time.UnixMicro(1760000000123456)),
++		}, nil
++	}))
++	iamv1.RegisterChildRegistrationServiceServer(server, &iamv1.UnimplementedChildRegistrationServiceServer{})
++	go func() { _ = server.Serve(listener) }()
++	t.Cleanup(server.Stop)
++	opts := []grpc.DialOption{grpc.WithTransportCredentials(insecure.NewCredentials()),
++		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return listener.DialContext(ctx) })}
++	const target = "passthrough:///iori-database-registration"
++	const path = "/iam/v1/childRegistrations/iori/database/db-example?account_id=account&project_id=project&application_id=app&environment_id=env&service_account_id=workload&access_binding_id=binding"
++	request := func(front http.Handler, credential bool) *httptest.ResponseRecorder {
++		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
++		defer cancel()
++		req := httptest.NewRequest(http.MethodGet, path, nil).WithContext(ctx)
++		if credential {
++			req.Header.Set("Authorization", "Bearer fixture")
++		}
++		reply := httptest.NewRecorder()
++		front.ServeHTTP(reply, req)
++		return reply
++	}
++	staged, err := NewPublic(t.Context(), target, opts, Limits{}, PublicServices{})
++	require.NoError(t, err)
++	require.Equal(t, http.StatusNotFound, request(staged, true).Code)
++	internal, err := NewInternal(t.Context(), target, opts, func(*tls.ConnectionState) bool { return true })
++	require.NoError(t, err)
++	require.Equal(t, http.StatusNotFound, request(internal, true).Code)
++	require.Zero(t, calls.Load())
++	public, err := NewPublic(t.Context(), target, opts, Limits{}, PublicServices{ChildRegistration: true})
++	require.NoError(t, err)
++	require.Equal(t, http.StatusUnauthorized, request(public, false).Code)
++	reply := request(public, true)
++	require.Equal(t, http.StatusOK, reply.Code, reply.Body.String())
++	require.Equal(t, "no-store", reply.Header().Get("Cache-Control"))
++	require.JSONEq(t, `{"sourceId":"db-example","accountId":"account","projectId":"project","applicationId":"app","environmentId":"env","serviceAccountId":"workload","accessBindingId":"binding","version":"2025-10-09T08:53:20.123456Z"}`, reply.Body.String())
++	require.EqualValues(t, 2, calls.Load())
++}
+diff --git a/pkg/api/kaname/cloud/iam/v1/child_registration_service.pb.go b/pkg/api/kaname/cloud/iam/v1/child_registration_service.pb.go
+index 9b8a8ab9ab83c67e20fc5be01765143fad2e18ca..9e95fc28adcb3d59f7814a7a02ba5dafbac4c786 100644
+--- a/pkg/api/kaname/cloud/iam/v1/child_registration_service.pb.go
++++ b/pkg/api/kaname/cloud/iam/v1/child_registration_service.pb.go
+@@ -145,6 +145,201 @@ func (x *RegisterChildResponse) GetVersion() *timestamppb.Timestamp {
+ 	return nil
+ }
+ 
++// Each coordinate is an exact match precondition. The actor is taken from the
++// authenticated request. The request supplies only coordinates.
++type GetIoriDatabaseRegistrationRequest struct {
++	state            protoimpl.MessageState `protogen:"open.v1"`
++	SourceId         string                 `protobuf:"bytes,1,opt,name=source_id,json=sourceId,proto3" json:"source_id,omitempty"`
++	AccountId        string                 `protobuf:"bytes,2,opt,name=account_id,json=accountId,proto3" json:"account_id,omitempty"`
++	ProjectId        string                 `protobuf:"bytes,3,opt,name=project_id,json=projectId,proto3" json:"project_id,omitempty"`
++	ApplicationId    string                 `protobuf:"bytes,4,opt,name=application_id,json=applicationId,proto3" json:"application_id,omitempty"`
++	EnvironmentId    string                 `protobuf:"bytes,5,opt,name=environment_id,json=environmentId,proto3" json:"environment_id,omitempty"`
++	ServiceAccountId string                 `protobuf:"bytes,6,opt,name=service_account_id,json=serviceAccountId,proto3" json:"service_account_id,omitempty"`
++	AccessBindingId  string                 `protobuf:"bytes,7,opt,name=access_binding_id,json=accessBindingId,proto3" json:"access_binding_id,omitempty"`
++	unknownFields    protoimpl.UnknownFields
++	sizeCache        protoimpl.SizeCache
++}
++
++func (x *GetIoriDatabaseRegistrationRequest) Reset() {
++	*x = GetIoriDatabaseRegistrationRequest{}
++	mi := &file_kaname_cloud_iam_v1_child_registration_service_proto_msgTypes[2]
++	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
++	ms.StoreMessageInfo(mi)
++}
++
++func (x *GetIoriDatabaseRegistrationRequest) String() string {
++	return protoimpl.X.MessageStringOf(x)
++}
++
++func (*GetIoriDatabaseRegistrationRequest) ProtoMessage() {}
++
++func (x *GetIoriDatabaseRegistrationRequest) ProtoReflect() protoreflect.Message {
++	mi := &file_kaname_cloud_iam_v1_child_registration_service_proto_msgTypes[2]
++	if x != nil {
++		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
++		if ms.LoadMessageInfo() == nil {
++			ms.StoreMessageInfo(mi)
++		}
++		return ms
++	}
++	return mi.MessageOf(x)
++}
++
++// Deprecated: Use GetIoriDatabaseRegistrationRequest.ProtoReflect.Descriptor instead.
++func (*GetIoriDatabaseRegistrationRequest) Descriptor() ([]byte, []int) {
++	return file_kaname_cloud_iam_v1_child_registration_service_proto_rawDescGZIP(), []int{2}
++}
++
++func (x *GetIoriDatabaseRegistrationRequest) GetSourceId() string {
++	if x != nil {
++		return x.SourceId
++	}
++	return ""
++}
++
++func (x *GetIoriDatabaseRegistrationRequest) GetAccountId() string {
++	if x != nil {
++		return x.AccountId
++	}
++	return ""
++}
++
++func (x *GetIoriDatabaseRegistrationRequest) GetProjectId() string {
++	if x != nil {
++		return x.ProjectId
++	}
++	return ""
++}
++
++func (x *GetIoriDatabaseRegistrationRequest) GetApplicationId() string {
++	if x != nil {
++		return x.ApplicationId
++	}
++	return ""
++}
++
++func (x *GetIoriDatabaseRegistrationRequest) GetEnvironmentId() string {
++	if x != nil {
++		return x.EnvironmentId
++	}
++	return ""
++}
++
++func (x *GetIoriDatabaseRegistrationRequest) GetServiceAccountId() string {
++	if x != nil {
++		return x.ServiceAccountId
++	}
++	return ""
++}
++
++func (x *GetIoriDatabaseRegistrationRequest) GetAccessBindingId() string {
++	if x != nil {
++		return x.AccessBindingId
++	}
++	return ""
++}
++
++type IoriDatabaseRegistrationReceipt struct {
++	state            protoimpl.MessageState `protogen:"open.v1"`
++	SourceId         string                 `protobuf:"bytes,1,opt,name=source_id,json=sourceId,proto3" json:"source_id,omitempty"`
++	AccountId        string                 `protobuf:"bytes,2,opt,name=account_id,json=accountId,proto3" json:"account_id,omitempty"`
++	ProjectId        string                 `protobuf:"bytes,3,opt,name=project_id,json=projectId,proto3" json:"project_id,omitempty"`
++	ApplicationId    string                 `protobuf:"bytes,4,opt,name=application_id,json=applicationId,proto3" json:"application_id,omitempty"`
++	EnvironmentId    string                 `protobuf:"bytes,5,opt,name=environment_id,json=environmentId,proto3" json:"environment_id,omitempty"`
++	ServiceAccountId string                 `protobuf:"bytes,6,opt,name=service_account_id,json=serviceAccountId,proto3" json:"service_account_id,omitempty"`
++	AccessBindingId  string                 `protobuf:"bytes,7,opt,name=access_binding_id,json=accessBindingId,proto3" json:"access_binding_id,omitempty"`
++	// Exact version from the protected native child registration receipt.
++	Version       *timestamppb.Timestamp `protobuf:"bytes,8,opt,name=version,proto3" json:"version,omitempty"`
++	unknownFields protoimpl.UnknownFields
++	sizeCache     protoimpl.SizeCache
++}
++
++func (x *IoriDatabaseRegistrationReceipt) Reset() {
++	*x = IoriDatabaseRegistrationReceipt{}
++	mi := &file_kaname_cloud_iam_v1_child_registration_service_proto_msgTypes[3]
++	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
++	ms.StoreMessageInfo(mi)
++}
++
++func (x *IoriDatabaseRegistrationReceipt) String() string {
++	return protoimpl.X.MessageStringOf(x)
++}
++
++func (*IoriDatabaseRegistrationReceipt) ProtoMessage() {}
++
++func (x *IoriDatabaseRegistrationReceipt) ProtoReflect() protoreflect.Message {
++	mi := &file_kaname_cloud_iam_v1_child_registration_service_proto_msgTypes[3]
++	if x != nil {
++		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
++		if ms.LoadMessageInfo() == nil {
++			ms.StoreMessageInfo(mi)
++		}
++		return ms
++	}
++	return mi.MessageOf(x)
++}
++
++// Deprecated: Use IoriDatabaseRegistrationReceipt.ProtoReflect.Descriptor instead.
++func (*IoriDatabaseRegistrationReceipt) Descriptor() ([]byte, []int) {
++	return file_kaname_cloud_iam_v1_child_registration_service_proto_rawDescGZIP(), []int{3}
++}
++
++func (x *IoriDatabaseRegistrationReceipt) GetSourceId() string {
++	if x != nil {
++		return x.SourceId
++	}
++	return ""
++}
++
++func (x *IoriDatabaseRegistrationReceipt) GetAccountId() string {
++	if x != nil {
++		return x.AccountId
++	}
++	return ""
++}
++
++func (x *IoriDatabaseRegistrationReceipt) GetProjectId() string {
++	if x != nil {
++		return x.ProjectId
++	}
++	return ""
++}
++
++func (x *IoriDatabaseRegistrationReceipt) GetApplicationId() string {
++	if x != nil {
++		return x.ApplicationId
++	}
++	return ""
++}
++
++func (x *IoriDatabaseRegistrationReceipt) GetEnvironmentId() string {
++	if x != nil {
++		return x.EnvironmentId
++	}
++	return ""
++}
++
++func (x *IoriDatabaseRegistrationReceipt) GetServiceAccountId() string {
++	if x != nil {
++		return x.ServiceAccountId
++	}
++	return ""
++}
++
++func (x *IoriDatabaseRegistrationReceipt) GetAccessBindingId() string {
++	if x != nil {
++		return x.AccessBindingId
++	}
++	return ""
++}
++
++func (x *IoriDatabaseRegistrationReceipt) GetVersion() *timestamppb.Timestamp {
++	if x != nil {
++		return x.Version
++	}
++	return nil
++}
++
+ var File_kaname_cloud_iam_v1_child_registration_service_proto protoreflect.FileDescriptor
+ 
+ const file_kaname_cloud_iam_v1_child_registration_service_proto_rawDesc = "" +
+@@ -158,9 +353,31 @@ const file_kaname_cloud_iam_v1_child_registration_service_proto_rawDesc = "" +
+ 	"\n" +
+ 	"project_id\x18\x04 \x01(\tR\tprojectId\"M\n" +
+ 	"\x15RegisterChildResponse\x124\n" +
+-	"\aversion\x18\x01 \x01(\v2\x1a.google.protobuf.TimestampR\aversion2\xd2\x01\n" +
++	"\aversion\x18\x01 \x01(\v2\x1a.google.protobuf.TimestampR\aversion\"\xa7\x02\n" +
++	"\"GetIoriDatabaseRegistrationRequest\x12\x1b\n" +
++	"\tsource_id\x18\x01 \x01(\tR\bsourceId\x12\x1d\n" +
++	"\n" +
++	"account_id\x18\x02 \x01(\tR\taccountId\x12\x1d\n" +
++	"\n" +
++	"project_id\x18\x03 \x01(\tR\tprojectId\x12%\n" +
++	"\x0eapplication_id\x18\x04 \x01(\tR\rapplicationId\x12%\n" +
++	"\x0eenvironment_id\x18\x05 \x01(\tR\renvironmentId\x12,\n" +
++	"\x12service_account_id\x18\x06 \x01(\tR\x10serviceAccountId\x12*\n" +
++	"\x11access_binding_id\x18\a \x01(\tR\x0faccessBindingId\"\xda\x02\n" +
++	"\x1fIoriDatabaseRegistrationReceipt\x12\x1b\n" +
++	"\tsource_id\x18\x01 \x01(\tR\bsourceId\x12\x1d\n" +
++	"\n" +
++	"account_id\x18\x02 \x01(\tR\taccountId\x12\x1d\n" +
++	"\n" +
++	"project_id\x18\x03 \x01(\tR\tprojectId\x12%\n" +
++	"\x0eapplication_id\x18\x04 \x01(\tR\rapplicationId\x12%\n" +
++	"\x0eenvironment_id\x18\x05 \x01(\tR\renvironmentId\x12,\n" +
++	"\x12service_account_id\x18\x06 \x01(\tR\x10serviceAccountId\x12*\n" +
++	"\x11access_binding_id\x18\a \x01(\tR\x0faccessBindingId\x124\n" +
++	"\aversion\x18\b \x01(\v2\x1a.google.protobuf.TimestampR\aversion2\xc3\x03\n" +
+ 	"\x18ChildRegistrationService\x12\xb5\x01\n" +
+-	"\bRegister\x12).kaname.cloud.iam.v1.RegisterChildRequest\x1a*.kaname.cloud.iam.v1.RegisterChildResponse\"R\x8a\xb5\x18\b<exempt>\xa2\xb5\x18\x011\xba\xb5\x18\x0fHANDLER_DECIDES\x82\xd3\xe4\x93\x02(:\x01*\"#/iam/v1/childRegistrations:registerBBZ@github.com/PRO-Robotech/kaname/pkg/api/kaname/cloud/iam/v1;iamv1b\x06proto3"
++	"\bRegister\x12).kaname.cloud.iam.v1.RegisterChildRequest\x1a*.kaname.cloud.iam.v1.RegisterChildResponse\"R\x8a\xb5\x18\b<exempt>\xa2\xb5\x18\x011\xba\xb5\x18\x0fHANDLER_DECIDES\x82\xd3\xe4\x93\x02(:\x01*\"#/iam/v1/childRegistrations:register\x12\xee\x01\n" +
++	"\x1bGetIoriDatabaseRegistration\x127.kaname.cloud.iam.v1.GetIoriDatabaseRegistrationRequest\x1a4.kaname.cloud.iam.v1.IoriDatabaseRegistrationReceipt\"`\x8a\xb5\x18\b<exempt>\xa2\xb5\x18\x012\xba\xb5\x18\x0fHANDLER_DECIDES\x82\xd3\xe4\x93\x026\x124/iam/v1/childRegistrations/iori/database/{source_id}BBZ@github.com/PRO-Robotech/kaname/pkg/api/kaname/cloud/iam/v1;iamv1b\x06proto3"
+ 
+ var (
+ 	file_kaname_cloud_iam_v1_child_registration_service_proto_rawDescOnce sync.Once
+@@ -174,21 +391,26 @@ func file_kaname_cloud_iam_v1_child_registration_service_proto_rawDescGZIP() []b
+ 	return file_kaname_cloud_iam_v1_child_registration_service_proto_rawDescData
+ }
+ 
+-var file_kaname_cloud_iam_v1_child_registration_service_proto_msgTypes = make([]protoimpl.MessageInfo, 2)
++var file_kaname_cloud_iam_v1_child_registration_service_proto_msgTypes = make([]protoimpl.MessageInfo, 4)
+ var file_kaname_cloud_iam_v1_child_registration_service_proto_goTypes = []any{
+-	(*RegisterChildRequest)(nil),  // 0: kaname.cloud.iam.v1.RegisterChildRequest
+-	(*RegisterChildResponse)(nil), // 1: kaname.cloud.iam.v1.RegisterChildResponse
+-	(*timestamppb.Timestamp)(nil), // 2: google.protobuf.Timestamp
++	(*RegisterChildRequest)(nil),               // 0: kaname.cloud.iam.v1.RegisterChildRequest
++	(*RegisterChildResponse)(nil),              // 1: kaname.cloud.iam.v1.RegisterChildResponse
++	(*GetIoriDatabaseRegistrationRequest)(nil), // 2: kaname.cloud.iam.v1.GetIoriDatabaseRegistrationRequest
++	(*IoriDatabaseRegistrationReceipt)(nil),    // 3: kaname.cloud.iam.v1.IoriDatabaseRegistrationReceipt
++	(*timestamppb.Timestamp)(nil),              // 4: google.protobuf.Timestamp
+ }
+ var file_kaname_cloud_iam_v1_child_registration_service_proto_depIdxs = []int32{
+-	2, // 0: kaname.cloud.iam.v1.RegisterChildResponse.version:type_name -> google.protobuf.Timestamp
+-	0, // 1: kaname.cloud.iam.v1.ChildRegistrationService.Register:input_type -> kaname.cloud.iam.v1.RegisterChildRequest
+-	1, // 2: kaname.cloud.iam.v1.ChildRegistrationService.Register:output_type -> kaname.cloud.iam.v1.RegisterChildResponse
+-	2, // [2:3] is the sub-list for method output_type
+-	1, // [1:2] is the sub-list for method input_type
+-	1, // [1:1] is the sub-list for extension type_name
+-	1, // [1:1] is the sub-list for extension extendee
+-	0, // [0:1] is the sub-list for field type_name
++	4, // 0: kaname.cloud.iam.v1.RegisterChildResponse.version:type_name -> google.protobuf.Timestamp
++	4, // 1: kaname.cloud.iam.v1.IoriDatabaseRegistrationReceipt.version:type_name -> google.protobuf.Timestamp
++	0, // 2: kaname.cloud.iam.v1.ChildRegistrationService.Register:input_type -> kaname.cloud.iam.v1.RegisterChildRequest
++	2, // 3: kaname.cloud.iam.v1.ChildRegistrationService.GetIoriDatabaseRegistration:input_type -> kaname.cloud.iam.v1.GetIoriDatabaseRegistrationRequest
++	1, // 4: kaname.cloud.iam.v1.ChildRegistrationService.Register:output_type -> kaname.cloud.iam.v1.RegisterChildResponse
++	3, // 5: kaname.cloud.iam.v1.ChildRegistrationService.GetIoriDatabaseRegistration:output_type -> kaname.cloud.iam.v1.IoriDatabaseRegistrationReceipt
++	4, // [4:6] is the sub-list for method output_type
++	2, // [2:4] is the sub-list for method input_type
++	2, // [2:2] is the sub-list for extension type_name
++	2, // [2:2] is the sub-list for extension extendee
++	0, // [0:2] is the sub-list for field type_name
+ }
+ 
+ func init() { file_kaname_cloud_iam_v1_child_registration_service_proto_init() }
+@@ -202,7 +424,7 @@ func file_kaname_cloud_iam_v1_child_registration_service_proto_init() {
+ 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
+ 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_kaname_cloud_iam_v1_child_registration_service_proto_rawDesc), len(file_kaname_cloud_iam_v1_child_registration_service_proto_rawDesc)),
+ 			NumEnums:      0,
+-			NumMessages:   2,
++			NumMessages:   4,
+ 			NumExtensions: 0,
+ 			NumServices:   1,
+ 		},
+diff --git a/pkg/api/kaname/cloud/iam/v1/child_registration_service.pb.gw.go b/pkg/api/kaname/cloud/iam/v1/child_registration_service.pb.gw.go
+index 2561ef7c54696424f918a59a2916d031a4e0af6b..3a81bbc25b5e486d31db4d3876cbc324c4ca9365 100644
+--- a/pkg/api/kaname/cloud/iam/v1/child_registration_service.pb.gw.go
++++ b/pkg/api/kaname/cloud/iam/v1/child_registration_service.pb.gw.go
+@@ -62,6 +62,59 @@ func local_request_ChildRegistrationService_Register_0(ctx context.Context, mars
+ 	return msg, metadata, err
+ }
+ 
++var filter_ChildRegistrationService_GetIoriDatabaseRegistration_0 = &utilities.DoubleArray{Encoding: map[string]int{"source_id": 0}, Base: []int{1, 1, 0}, Check: []int{0, 1, 2}}
++
++func request_ChildRegistrationService_GetIoriDatabaseRegistration_0(ctx context.Context, marshaler runtime.Marshaler, client ChildRegistrationServiceClient, req *http.Request, pathParams map[string]string) (proto.Message, runtime.ServerMetadata, error) {
++	var (
++		protoReq GetIoriDatabaseRegistrationRequest
++		metadata runtime.ServerMetadata
++		err      error
++	)
++	val, ok := pathParams["source_id"]
++	if !ok {
++		return nil, metadata, status.Errorf(codes.InvalidArgument, "missing parameter %s", "source_id")
++	}
++	protoReq.SourceId, err = runtime.String(val)
++	if err != nil {
++		return nil, metadata, status.Errorf(codes.InvalidArgument, "type mismatch, parameter: %s, error: %v", "source_id", err)
++	}
++	if err := req.ParseForm(); err != nil {
++		return nil, metadata, status.Errorf(codes.InvalidArgument, "%v", err)
++	}
++	if err := runtime.PopulateQueryParameters(&protoReq, req.Form, filter_ChildRegistrationService_GetIoriDatabaseRegistration_0); err != nil {
++		return nil, metadata, status.Errorf(codes.InvalidArgument, "%v", err)
++	}
++	if req.Body != nil {
++		_, _ = io.Copy(io.Discard, req.Body)
++	}
++	msg, err := client.GetIoriDatabaseRegistration(ctx, &protoReq, grpc.Header(&metadata.HeaderMD), grpc.Trailer(&metadata.TrailerMD))
++	return msg, metadata, err
++}
++
++func local_request_ChildRegistrationService_GetIoriDatabaseRegistration_0(ctx context.Context, marshaler runtime.Marshaler, server ChildRegistrationServiceServer, req *http.Request, pathParams map[string]string) (proto.Message, runtime.ServerMetadata, error) {
++	var (
++		protoReq GetIoriDatabaseRegistrationRequest
++		metadata runtime.ServerMetadata
++		err      error
++	)
++	val, ok := pathParams["source_id"]
++	if !ok {
++		return nil, metadata, status.Errorf(codes.InvalidArgument, "missing parameter %s", "source_id")
++	}
++	protoReq.SourceId, err = runtime.String(val)
++	if err != nil {
++		return nil, metadata, status.Errorf(codes.InvalidArgument, "type mismatch, parameter: %s, error: %v", "source_id", err)
++	}
++	if err := req.ParseForm(); err != nil {
++		return nil, metadata, status.Errorf(codes.InvalidArgument, "%v", err)
++	}
++	if err := runtime.PopulateQueryParameters(&protoReq, req.Form, filter_ChildRegistrationService_GetIoriDatabaseRegistration_0); err != nil {
++		return nil, metadata, status.Errorf(codes.InvalidArgument, "%v", err)
++	}
++	msg, err := server.GetIoriDatabaseRegistration(ctx, &protoReq)
++	return msg, metadata, err
++}
++
+ // RegisterChildRegistrationServiceHandlerServer registers the http handlers for service ChildRegistrationService to "mux".
+ // UnaryRPC     :call ChildRegistrationServiceServer directly.
+ // StreamingRPC :currently unsupported pending https://github.com/grpc/grpc-go/issues/906.
+@@ -88,6 +141,26 @@ func RegisterChildRegistrationServiceHandlerServer(ctx context.Context, mux *run
+ 		}
+ 		forward_ChildRegistrationService_Register_0(annotatedContext, mux, outboundMarshaler, w, req, resp, mux.GetForwardResponseOptions()...)
+ 	})
++	mux.Handle(http.MethodGet, pattern_ChildRegistrationService_GetIoriDatabaseRegistration_0, func(w http.ResponseWriter, req *http.Request, pathParams map[string]string) {
++		ctx, cancel := context.WithCancel(req.Context())
++		defer cancel()
++		var stream runtime.ServerTransportStream
++		ctx = grpc.NewContextWithServerTransportStream(ctx, &stream)
++		inboundMarshaler, outboundMarshaler := runtime.MarshalerForRequest(mux, req)
++		annotatedContext, err := runtime.AnnotateIncomingContext(ctx, mux, req, "/kaname.cloud.iam.v1.ChildRegistrationService/GetIoriDatabaseRegistration", runtime.WithHTTPPathPattern("/iam/v1/childRegistrations/iori/database/{source_id}"))
++		if err != nil {
++			runtime.HTTPError(ctx, mux, outboundMarshaler, w, req, err)
++			return
++		}
++		resp, md, err := local_request_ChildRegistrationService_GetIoriDatabaseRegistration_0(annotatedContext, inboundMarshaler, server, req, pathParams)
++		md.HeaderMD, md.TrailerMD = metadata.Join(md.HeaderMD, stream.Header()), metadata.Join(md.TrailerMD, stream.Trailer())
++		annotatedContext = runtime.NewServerMetadataContext(annotatedContext, md)
++		if err != nil {
++			runtime.HTTPError(annotatedContext, mux, outboundMarshaler, w, req, err)
++			return
++		}
++		forward_ChildRegistrationService_GetIoriDatabaseRegistration_0(annotatedContext, mux, outboundMarshaler, w, req, resp, mux.GetForwardResponseOptions()...)
++	})
+ 
+ 	return nil
+ }
+@@ -145,13 +218,32 @@ func RegisterChildRegistrationServiceHandlerClient(ctx context.Context, mux *run
+ 		}
+ 		forward_ChildRegistrationService_Register_0(annotatedContext, mux, outboundMarshaler, w, req, resp, mux.GetForwardResponseOptions()...)
+ 	})
++	mux.Handle(http.MethodGet, pattern_ChildRegistrationService_GetIoriDatabaseRegistration_0, func(w http.ResponseWriter, req *http.Request, pathParams map[string]string) {
++		ctx, cancel := context.WithCancel(req.Context())
++		defer cancel()
++		inboundMarshaler, outboundMarshaler := runtime.MarshalerForRequest(mux, req)
++		annotatedContext, err := runtime.AnnotateContext(ctx, mux, req, "/kaname.cloud.iam.v1.ChildRegistrationService/GetIoriDatabaseRegistration", runtime.WithHTTPPathPattern("/iam/v1/childRegistrations/iori/database/{source_id}"))
++		if err != nil {
++			runtime.HTTPError(ctx, mux, outboundMarshaler, w, req, err)
++			return
++		}
++		resp, md, err := request_ChildRegistrationService_GetIoriDatabaseRegistration_0(annotatedContext, inboundMarshaler, client, req, pathParams)
++		annotatedContext = runtime.NewServerMetadataContext(annotatedContext, md)
++		if err != nil {
++			runtime.HTTPError(annotatedContext, mux, outboundMarshaler, w, req, err)
++			return
++		}
++		forward_ChildRegistrationService_GetIoriDatabaseRegistration_0(annotatedContext, mux, outboundMarshaler, w, req, resp, mux.GetForwardResponseOptions()...)
++	})
+ 	return nil
+ }
+ 
+ var (
+-	pattern_ChildRegistrationService_Register_0 = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 2, 2}, []string{"iam", "v1", "childRegistrations"}, "register"))
++	pattern_ChildRegistrationService_Register_0                    = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 2, 2}, []string{"iam", "v1", "childRegistrations"}, "register"))
++	pattern_ChildRegistrationService_GetIoriDatabaseRegistration_0 = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 2, 2, 2, 3, 2, 4, 1, 0, 4, 1, 5, 5}, []string{"iam", "v1", "childRegistrations", "iori", "database", "source_id"}, ""))
+ )
+ 
+ var (
+-	forward_ChildRegistrationService_Register_0 = runtime.ForwardResponseMessage
++	forward_ChildRegistrationService_Register_0                    = runtime.ForwardResponseMessage
++	forward_ChildRegistrationService_GetIoriDatabaseRegistration_0 = runtime.ForwardResponseMessage
+ )
+diff --git a/pkg/api/kaname/cloud/iam/v1/child_registration_service_grpc.pb.go b/pkg/api/kaname/cloud/iam/v1/child_registration_service_grpc.pb.go
+index cb903f0c9269da864c3ee1e26e058f9ad4715d7a..5d806b53b3215fe6b822542aab5e83ececfae027 100644
+--- a/pkg/api/kaname/cloud/iam/v1/child_registration_service_grpc.pb.go
++++ b/pkg/api/kaname/cloud/iam/v1/child_registration_service_grpc.pb.go
+@@ -22,7 +22,8 @@ import (
+ const _ = grpc.SupportPackageIsVersion9
+ 
+ const (
+-	ChildRegistrationService_Register_FullMethodName = "/kaname.cloud.iam.v1.ChildRegistrationService/Register"
++	ChildRegistrationService_Register_FullMethodName                    = "/kaname.cloud.iam.v1.ChildRegistrationService/Register"
++	ChildRegistrationService_GetIoriDatabaseRegistration_FullMethodName = "/kaname.cloud.iam.v1.ChildRegistrationService/GetIoriDatabaseRegistration"
+ )
+ 
+ // ChildRegistrationServiceClient is the client API for ChildRegistrationService service.
+@@ -37,6 +38,9 @@ type ChildRegistrationServiceClient interface {
+ 	// Повтор допустимого запроса возвращает сохранённую версию. Отказы по
+ 	// правилам регистрации — PERMISSION_DENIED, "permission denied", без деталей.
+ 	Register(ctx context.Context, in *RegisterChildRequest, opts ...grpc.CallOption) (*RegisterChildResponse, error)
++	// Reads the original registration version for one materialized Iori database
++	// workload grant. Only the original human registrant and grant author can read it.
++	GetIoriDatabaseRegistration(ctx context.Context, in *GetIoriDatabaseRegistrationRequest, opts ...grpc.CallOption) (*IoriDatabaseRegistrationReceipt, error)
+ }
+ 
+ type childRegistrationServiceClient struct {
+@@ -57,6 +61,16 @@ func (c *childRegistrationServiceClient) Register(ctx context.Context, in *Regis
+ 	return out, nil
+ }
+ 
++func (c *childRegistrationServiceClient) GetIoriDatabaseRegistration(ctx context.Context, in *GetIoriDatabaseRegistrationRequest, opts ...grpc.CallOption) (*IoriDatabaseRegistrationReceipt, error) {
++	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
++	out := new(IoriDatabaseRegistrationReceipt)
++	err := c.cc.Invoke(ctx, ChildRegistrationService_GetIoriDatabaseRegistration_FullMethodName, in, out, cOpts...)
++	if err != nil {
++		return nil, err
++	}
++	return out, nil
++}
++
+ // ChildRegistrationServiceServer is the server API for ChildRegistrationService service.
+ // All implementations must embed UnimplementedChildRegistrationServiceServer
+ // for forward compatibility.
+@@ -69,6 +83,9 @@ type ChildRegistrationServiceServer interface {
+ 	// Повтор допустимого запроса возвращает сохранённую версию. Отказы по
+ 	// правилам регистрации — PERMISSION_DENIED, "permission denied", без деталей.
+ 	Register(context.Context, *RegisterChildRequest) (*RegisterChildResponse, error)
++	// Reads the original registration version for one materialized Iori database
++	// workload grant. Only the original human registrant and grant author can read it.
++	GetIoriDatabaseRegistration(context.Context, *GetIoriDatabaseRegistrationRequest) (*IoriDatabaseRegistrationReceipt, error)
+ 	mustEmbedUnimplementedChildRegistrationServiceServer()
+ }
+ 
+@@ -82,6 +99,9 @@ type UnimplementedChildRegistrationServiceServer struct{}
+ func (UnimplementedChildRegistrationServiceServer) Register(context.Context, *RegisterChildRequest) (*RegisterChildResponse, error) {
+ 	return nil, status.Error(codes.Unimplemented, "method Register not implemented")
+ }
++func (UnimplementedChildRegistrationServiceServer) GetIoriDatabaseRegistration(context.Context, *GetIoriDatabaseRegistrationRequest) (*IoriDatabaseRegistrationReceipt, error) {
++	return nil, status.Error(codes.Unimplemented, "method GetIoriDatabaseRegistration not implemented")
++}
+ func (UnimplementedChildRegistrationServiceServer) mustEmbedUnimplementedChildRegistrationServiceServer() {
+ }
+ func (UnimplementedChildRegistrationServiceServer) testEmbeddedByValue() {}
+@@ -122,6 +142,24 @@ func _ChildRegistrationService_Register_Handler(srv interface{}, ctx context.Con
+ 	return interceptor(ctx, in, info, handler)
+ }
+ 
++func _ChildRegistrationService_GetIoriDatabaseRegistration_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
++	in := new(GetIoriDatabaseRegistrationRequest)
++	if err := dec(in); err != nil {
++		return nil, err
++	}
++	if interceptor == nil {
++		return srv.(ChildRegistrationServiceServer).GetIoriDatabaseRegistration(ctx, in)
++	}
++	info := &grpc.UnaryServerInfo{
++		Server:     srv,
++		FullMethod: ChildRegistrationService_GetIoriDatabaseRegistration_FullMethodName,
++	}
++	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
++		return srv.(ChildRegistrationServiceServer).GetIoriDatabaseRegistration(ctx, req.(*GetIoriDatabaseRegistrationRequest))
++	}
++	return interceptor(ctx, in, info, handler)
++}
++
+ // ChildRegistrationService_ServiceDesc is the grpc.ServiceDesc for ChildRegistrationService service.
+ // It's only intended for direct use with grpc.RegisterService,
+ // and not to be introspected or modified (even as a copy)
+@@ -133,6 +171,10 @@ var ChildRegistrationService_ServiceDesc = grpc.ServiceDesc{
+ 			MethodName: "Register",
+ 			Handler:    _ChildRegistrationService_Register_Handler,
+ 		},
++		{
++			MethodName: "GetIoriDatabaseRegistration",
++			Handler:    _ChildRegistrationService_GetIoriDatabaseRegistration_Handler,
++		},
+ 	},
+ 	Streams:  []grpc.StreamDesc{},
+ 	Metadata: "kaname/cloud/iam/v1/child_registration_service.proto",
+diff --git a/proto/kaname/cloud/iam/v1/child_registration_service.proto b/proto/kaname/cloud/iam/v1/child_registration_service.proto
+index ee69f5fb6381f8fbfdf2fca50c3d8a54321ceb04..549a67fea3b24823f7ef9fe1913619da3bab9741 100644
+--- a/proto/kaname/cloud/iam/v1/child_registration_service.proto
++++ b/proto/kaname/cloud/iam/v1/child_registration_service.proto
+@@ -27,6 +27,15 @@ service ChildRegistrationService {
+     option (corelib.authz.v1.exempt_reason)    = "HANDLER_DECIDES";
+     option (corelib.authz.v1.required_acr_min) = "1";
+   }
++
++  // Reads the original registration version for one materialized Iori database
++  // workload grant. Only the original human registrant and grant author can read it.
++  rpc GetIoriDatabaseRegistration(GetIoriDatabaseRegistrationRequest) returns (IoriDatabaseRegistrationReceipt) {
++    option (google.api.http) = { get: "/iam/v1/childRegistrations/iori/database/{source_id}" };
++    option (corelib.authz.v1.permission) = "<exempt>";
++    option (corelib.authz.v1.exempt_reason) = "HANDLER_DECIDES";
++    option (corelib.authz.v1.required_acr_min) = "2";
++  }
+ }
+ 
+ message RegisterChildRequest {
+@@ -47,3 +56,27 @@ message RegisterChildResponse {
+   // Назначенная сервером версия успешно сохранённой регистрации.
+   google.protobuf.Timestamp version = 1;
+ }
++
++// Each coordinate is an exact match precondition. The actor is taken from the
++// authenticated request. The request supplies only coordinates.
++message GetIoriDatabaseRegistrationRequest {
++  string source_id = 1;
++  string account_id = 2;
++  string project_id = 3;
++  string application_id = 4;
++  string environment_id = 5;
++  string service_account_id = 6;
++  string access_binding_id = 7;
++}
++
++message IoriDatabaseRegistrationReceipt {
++  string source_id = 1;
++  string account_id = 2;
++  string project_id = 3;
++  string application_id = 4;
++  string environment_id = 5;
++  string service_account_id = 6;
++  string access_binding_id = 7;
++  // Exact version from the protected native child registration receipt.
++  google.protobuf.Timestamp version = 8;
++}
