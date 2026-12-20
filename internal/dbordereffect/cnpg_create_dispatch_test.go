@@ -293,6 +293,49 @@ func TestCNPGWriterArmsServerOnlyAdmissionAfterReservation(t *testing.T) {
 	}
 }
 
+func TestCNPGServerOnlyWriterRetiresReservationAfterLostWALConfirmation(t *testing.T) {
+	target := fixtureTarget()
+	body := fixtureBody(target, `{"instances":1}`)
+	admission, _, _ := fixtureConfig(t, target, body, dborderowner.CreateCluster)
+	var sent atomic.Int32
+	api := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { sent.Add(1) }))
+	defer api.Close()
+	writer, order := cnpgCreateClientTestConfig(t, api, target, dborderowner.CreateCluster, body)
+	token := cnpgTestProjectedToken(t, writer.Writer, time.Now().Add(time.Minute))
+	writer.Credentials = func(context.Context, NamespaceTarget, WriterIdentity) (string, error) { return token, nil }
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var reservedIntent dborderowner.EffectIntent
+	var reservedAttempt string
+	reserve := writer.Reserve
+	writer.Reserve = func(ctx context.Context, intent dborderowner.EffectIntent, attempt string) error {
+		if err := reserve(ctx, intent, attempt); err != nil {
+			return err
+		}
+		reservedIntent, reservedAttempt = intent, attempt
+		cancel()
+		return dborderowner.ErrUnavailable
+	}
+	retired := false
+	writer.Retire = func(ctx context.Context, intent dborderowner.EffectIntent, attempt string) error {
+		if ctx.Err() != nil || intent != reservedIntent || attempt == "" || attempt != reservedAttempt {
+			t.Fatal("retirement did not receive a live context and the exact unsent reservation")
+		}
+		retired = true
+		return nil
+	}
+	if err := BindCNPGServerOnlyAdmission(&writer, &admission); err != nil {
+		t.Fatal(err)
+	}
+	client, err := NewCNPGCreateClient(writer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Create(ctx, order, target, dborderowner.CreateCluster, body); err != dborderowner.ErrUnavailable || !retired || sent.Load() != 0 {
+		t.Fatalf("lost confirmation returned %v, retired=%v, requests=%d", err, retired, sent.Load())
+	}
+}
+
 func TestCNPGDispatchRequiresUnexpiredMatchingProjectedCredential(t *testing.T) {
 	writer := WriterIdentity{Username: "system:serviceaccount:db-infra:effect-writer", UID: uid(2)}
 	for _, token := range []string{"opaque-token", cnpgTestProjectedToken(t, writer, time.Now().Add(-time.Minute)),

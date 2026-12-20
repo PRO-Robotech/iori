@@ -9,6 +9,7 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"io"
 	"mime"
@@ -219,6 +220,11 @@ func (c *CNPGCreateClient) Create(ctx context.Context, order dborderowner.Effect
 	request.Header.Set("Authorization", "Bearer "+token)
 	intent := plan.intent()
 	if err := c.cfg.Reserve(ctx, intent, attemptID); err != nil {
+		if c.cfg.dispatches != nil && errors.Is(err, dborderowner.ErrUnavailable) {
+			// The reservation can commit before its WAL confirmation fails.
+			// This caller still knows it has not armed or sent this attempt.
+			return c.retireUnsent(ctx, intent, attemptID)
+		}
 		return bindingPortError(err)
 	}
 	if ctx.Err() != nil {
