@@ -61,7 +61,7 @@ source <(iori completion bash)
    get envs --app app/APP_ID -o name
    ```
 
-   При прямом доступе на проект вместо списка по аккаунту выполните `get projects -o name` и `context use --project project/PROJECT_ID`. Для первой выкладки сначала зарегистрируйте App и Env и подтвердите назначение контроллера. [Создание первого приложения](#первый-project-app-и-environment)
+   При прямом доступе на проект вместо списка по аккаунту выполните `get projects -o name` и `context use --project project/PROJECT_ID`. Зарегистрируйте App или выберите существующее. Для нового окружения этого приложения достаточно плана и подтверждения `apply -f`. [Создание приложения](#первый-project-app-и-environment) · [Первый запуск из манифеста](#первый-запуск-нового-окружения-из-манифеста)
 
 3. Прочитайте состояние, журналы и события. `help`, `get --help` и `help top` работают в той же консоли.
 
@@ -80,7 +80,8 @@ source <(iori completion bash)
 
    | Действие | Команда или последовательность в `iori>` |
    |---|---|
-   | Первый запуск | `deploy --env env/ENV_ID --spec spec.yaml --if-empty --wait --intent-file first.intent.json` |
+   | Первый запуск нового окружения | `apply -f first.yaml --plan`, затем команда `apply -f first.yaml --confirm-grant …` из плана |
+   | Первая выкладка в уже созданном пустом окружении | `apply env/ENV_ID -f spec.yaml --if-empty --wait --intent-file first.intent.json` |
    | Обновление | `spec export env/ENV_ID`, затем `apply env/ENV_ID -f update.json --if-revision N --wait --intent-file update.intent.json`. Подставьте ревизию из экспорта и передайте полную исправленную декларацию. |
    | Откат | `rollback --env ENV_ID --to PREVIOUS_REVISION --wait --intent-file rollback.intent.json` сохраняет новую ревизию из истории. |
    | Продвижение | `promote --from-env SOURCE_ENV_ID --revision READY_REVISION --env ENV_ID --spec target.yaml --wait --intent-file promote.intent.json` выкладывает полную декларацию назначения с привязкой к готовой исходной ревизии. |
@@ -89,7 +90,7 @@ source <(iori completion bash)
    | Удаление только незавершённой резервации окружения | `delete env/DRAFT_ID --app app/APP_ID --if-revision 0 --confirm env/DRAFT_ID`. Только создатель незавершённой резервации дополнительного Env без подтверждения, ревизии, назначения и объектов Vault может освободить имя. |
    | Удаление остановленного дополнительного worker | `delete env/ENV_ID --app app/APP_ID --if-revision STOPPED_REVISION --confirm env/ENV_ID`. Требуются действующий регистрационный вход с ACR 2 и подтверждённая остановка окружения без зависимостей. После удаления имя можно использовать для нового Env. |
 
-   При обрыве в исходном сеансе используйте `resume --intent-file FILE --wait`. Если сеанс завершён, прочитайте напечатанную квитанцию через `operation get --id OPERATION_ID`. [Копирование](#копирование-окружения-или-приложения) · [Повторное использование освобождённого имени](#удаление-незавершённой-резервации-окружения)
+   При обрыве первого запуска повторите подтверждённую команду `apply -f` в исходном сеансе. Для отдельной выкладки используйте `resume --intent-file FILE --wait`. Если сеанс завершён, прочитайте напечатанную квитанцию через `operation get --id OPERATION_ID`. [Копирование](#копирование-окружения-или-приложения) · [Повторное использование освобождённого имени](#удаление-незавершённой-резервации-окружения)
 
 5. Для командного доступа действуйте под учётной записью с нужными правами. Сохраните адрес для приглашения через `put address`. После принятия приглашения проверьте активное членство и выдайте доступ к выбранному ресурсу. Для отзыва используйте ID привязки из `get grants --project PROJECT_ID`. [Командный доступ и отзыв](#командный-аккаунт-и-доступ-коллеги-к-проекту)
 
@@ -697,6 +698,45 @@ project grant --project PROJECT_ID --confirm PROJECT_ID --reservation SECOND_ENV
 resume --intent-file second-env.intent.json
 env assign --env SECOND_ENV_ID --controller CONTROLLER_SUBJECT_ID --expected-generation 0 --intent-file second-assignment.intent.json
 ```
+
+### Первый запуск нового окружения из манифеста
+
+Войдите через `iori admin attach --port PORT console` и выполните `auth login --acr 2` и `auth login --registration --acr 2` одним пользователем. Выберите проект через `context use --project project/PROJECT_ID`. Возьмите имя подтверждённого приложения из `get apps` и точную ссылку на уже доступный приложению образ с digest. Справка доступна через `apply --help`.
+
+В консоли используйте `put first.yaml`. Введите манифест и завершите его отдельной точкой. В примере у приложения `api` появится новое окружение `staging`. Подставьте свою ссылку на образ вместо `PUBLISHED_IMAGE`.
+
+```text
+put first.yaml
+apiVersion: iori.kacho.cloud/v1
+kind: EnvironmentDeployment
+metadata:
+  application: api
+  name: staging
+spec:
+  schemaVersion: "1"
+  components:
+    - componentId: worker
+      kind: worker
+      replicas: 1
+      image: PUBLISHED_IMAGE
+      command:
+        values: ["/bin/sleep"]
+      args:
+        values: ["3600"]
+.
+```
+
+```console
+apply -f first.yaml --plan
+```
+
+Проверьте Account, Project, App и компоненты. План показывает две выдачи на новое окружение. `iori.operator` получает вошедший пользователь, `iori.controller` получает установленный ServiceAccount. Для согласия скопируйте целиком напечатанную команду `apply -f first.yaml --confirm-grant …`. Подтверждение связано с пользователем, контекстом, контроллером и содержимым манифеста. После изменений перед подтверждением получите новый план. При недоступном образе или зависимости ответ Iori содержит причину с этапом проверки. Владелец проекта может проверить требуемые права через напечатанную команду `project grant --plan`.
+
+Команда подтверждает регистрацию, запрашивает поколение назначения 1, сохраняет первую ревизию и ждёт её подтверждённого `ready`. `--timeout` задаёт общий срок ожидания, по умолчанию 10 минут. После успеха используйте напечатанный ID окружения в `describe env/ENV_ID` и `logs env/ENV_ID`. В JSON выдаются ID окружения и операции, номер сохранённой ревизии и полученный статус. Ошибка ожидания может возникнуть после фиксации ревизии. В этом случае проверьте её через напечатанную команду `status`.
+
+При потере ответа повторите ту же команду с подтверждением в текущей консоли. Журнал сохраняет точные запросы и квитанции. Если ответ на выдачу Kaname пропал, CLI продолжит после проверки точной активной привязки или после получения результата по сохранённому ID операции. При неизвестном результате проверьте напечатанный план выдач. Отсутствие строки в списке выдач оставляет исход неизвестным.
+
+После выхода из консоли её журнал удаляется. Сохраните напечатанные ID операций отдельно. В новом сеансе войдите тем же пользователем и прочитайте `operation get --id OPERATION_ID`. Для сохранённой ревизии проверьте `status env/ENV_ID --revision 1`. Для незавершённой регистрации проверьте точные выдачи через `project grant --project PROJECT_ID --plan --reservation RESERVATION_OPERATION_ID --app APP_ID` и используйте `resume --operation RESERVATION_OPERATION_ID` после подтверждения выдач. Состояние назначения проверяется через `get assignment --env env/ENV_ID`. У уже занятого имени новый запуск останавливается на конфликте. Для обновления готового окружения используйте обычный `apply env/ENV_ID -f spec.yaml --if-revision N --wait`.
 
 ### Удаление незавершённой резервации окружения
 
