@@ -14,18 +14,13 @@ import (
 // and CNPG ports. No reconciliation, write permits or effect resolution can
 // be reached through the returned function.
 func (o *NativeOwner) nativeOrderStatusBindingReader(config NativeOwnerConfig, probe NativeDatabaseProviderProbeConfig) (
-	func(context.Context, dborderowner.ProviderOrderStatus) (dbordereffect.OpenBaoBindingRead, error), error,
+	func(context.Context, dborderowner.ProviderOrderStatus) (nativeBindingObservation, error), error,
 ) {
 	bao := config.OpenBao
 	material := bao.Material
 	if material.VerifyPostgres == nil {
 		return nil, nil
 	}
-	// The status claim specifically requires a fresh connection and SQL from
-	// the native provider. VerifyCNPGPostgres pins the driver auth, TLS and
-	// exact database and role using protected material, inside the owner.
-	material.VerifyPostgres = dbordereffect.VerifyCNPGPostgres
-
 	plan, err := NewNativePlan(NativePlanConfig{CNPG: config.CNPG.Plan, OpenBao: bao.Broker.BindingPlanConfig(), Registry: config.Registry})
 	if err != nil {
 		return nil, err
@@ -46,8 +41,8 @@ func (o *NativeOwner) nativeOrderStatusBindingReader(config NativeOwnerConfig, p
 	current.AttestSource = source.AttestSource
 	current.ExpectedBinding = o.registry.ExpectedBinding
 
-	return func(ctx context.Context, snapshot dborderowner.ProviderOrderStatus) (dbordereffect.OpenBaoBindingRead, error) {
-		var none dbordereffect.OpenBaoBindingRead
+	return func(ctx context.Context, snapshot dborderowner.ProviderOrderStatus) (nativeBindingObservation, error) {
+		var none nativeBindingObservation
 		accepted, publication := snapshot.Order.Accepted, snapshot.Order.Publication
 		order := dborderowner.EffectOrder{Key: accepted.Key, AttemptID: accepted.AttemptID, DecisionID: accepted.DecisionID}
 		frozen := snapshot.FrozenPlan
@@ -75,6 +70,19 @@ func (o *NativeOwner) nativeOrderStatusBindingReader(config NativeOwnerConfig, p
 		}
 		materialConfig := material
 		materialConfig.ReadOrder = facts
+		// Scope the witness to this one SQL probe. Neither its DSN nor its
+		// TLS config escapes this call. Only a verified migration bootstrap
+		// can attest a primary for an elevated, short-lived login.
+		var result nativeBindingObservation
+		materialConfig.VerifyPostgres = func(ctx context.Context, probe dbordereffect.CNPGMaterialProbe) (dbordereffect.CNPGMaterialSQLIdentity, error) {
+			identity, err := dbordereffect.VerifyCNPGPostgres(ctx, probe)
+			if err == nil && probe.VerifyApplicationACL && probe.MigrationBootstrap && identity.Primary &&
+				identity.ServerLeafDERSHA256 == probe.ServerLeafDERSHA256 {
+				result.migrationPrimary = identity.ServerLeafDERSHA256
+				result.tlsValidUntil = identity.ServerTLSValidUntil
+			}
+			return identity, err
+		}
 		sourceMaterial, err := dbordereffect.NewCNPGMaterialAuthority(materialConfig)
 		if err != nil {
 			return none, err
@@ -92,9 +100,13 @@ func (o *NativeOwner) nativeOrderStatusBindingReader(config NativeOwnerConfig, p
 		if err != nil {
 			return none, err
 		}
-		return read(ctx, dbordereffect.OpenBaoBindingReadQuery{
+		result.OpenBaoBindingRead, err = read(ctx, dbordereffect.OpenBaoBindingReadQuery{
 			Source: current.Audit, Target: dbordereffect.OpenBaoBindingTarget{Vault: publication.Vault, Binding: publication.Binding},
 			Order: order, FingerprintKeyID: current.FingerprintKeyID,
 		})
+		if err != nil {
+			return none, err
+		}
+		return result, nil
 	}, nil
 }

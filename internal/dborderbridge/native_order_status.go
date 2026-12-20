@@ -16,10 +16,25 @@ import (
 	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
 )
 
+// The SQL witness remains with the scoped owner. Status clients only receive
+// the public observation. A migration needs the actual primary TLS identity.
+type nativeBindingObservation struct {
+	dbordereffect.OpenBaoBindingRead
+	migrationPrimary string
+	tlsValidUntil    time.Time
+}
+
+type nativeOrderObservation struct {
+	dborderstatus.Observation
+	snapshot         dborderowner.ProviderOrderStatus
+	migrationPrimary string
+	tlsValidUntil    time.Time
+}
+
 type nativeOrderStatusReader struct {
 	authority   *NativePublicationAuthority
 	readOrder   func(context.Context, dborderowner.Key) (dborderowner.ProviderOrderStatus, error)
-	readBinding func(context.Context, dborderowner.ProviderOrderStatus) (dbordereffect.OpenBaoBindingRead, error)
+	readBinding func(context.Context, dborderowner.ProviderOrderStatus) (nativeBindingObservation, error)
 }
 
 // DatabaseOrderStatusReader binds a read-only status reader to this owner and
@@ -28,22 +43,37 @@ type nativeOrderStatusReader struct {
 func (o *NativeOwner) DatabaseOrderStatusReader(config NativeOwnerConfig, probe NativeDatabaseProviderProbeConfig,
 	vaultAudience string,
 ) (dborderstatus.Reader, error) {
-	authority, err := o.PublicationAuthority(config, probe, vaultAudience)
+	reader, err := o.nativeOrderReader(config, probe, vaultAudience)
 	if err != nil {
 		return nil, err
-	}
-	readBinding, err := o.nativeOrderStatusBindingReader(config, probe)
-	if err != nil {
-		return nil, err
-	}
-	reader := nativeOrderStatusReader{
-		authority: authority, readOrder: o.registry.ReadProviderOrderStatus, readBinding: readBinding,
 	}
 	return reader.read, nil
 }
 
+func (o *NativeOwner) nativeOrderReader(config NativeOwnerConfig, probe NativeDatabaseProviderProbeConfig,
+	vaultAudience string,
+) (nativeOrderStatusReader, error) {
+	authority, err := o.PublicationAuthority(config, probe, vaultAudience)
+	if err != nil {
+		return nativeOrderStatusReader{}, err
+	}
+	readBinding, err := o.nativeOrderStatusBindingReader(config, probe)
+	if err != nil {
+		return nativeOrderStatusReader{}, err
+	}
+	reader := nativeOrderStatusReader{
+		authority: authority, readOrder: o.registry.ReadProviderOrderStatus, readBinding: readBinding,
+	}
+	return reader, nil
+}
+
 func (r nativeOrderStatusReader) read(ctx context.Context, basis dborderstatus.Basis) (dborderstatus.Observation, error) {
-	var none dborderstatus.Observation
+	result, err := r.observe(ctx, basis)
+	return result.Observation, err
+}
+
+func (r nativeOrderStatusReader) observe(ctx context.Context, basis dborderstatus.Basis) (nativeOrderObservation, error) {
+	var none nativeOrderObservation
 	authority := r.authority
 	if ctx == nil || ctx.Err() != nil || authority == nil || authority.profile.ReadTarget == nil || r.readOrder == nil {
 		return none, dborderowner.ErrUnavailable
@@ -82,6 +112,7 @@ func (r nativeOrderStatusReader) read(ctx context.Context, basis dborderstatus.B
 	if snapshot.WAL.Generation == 0 || !matchesAccepted(source, accepted) || accepted.AcceptedAt.After(time.Now()) {
 		return none, dborderowner.ErrDenied
 	}
+	var binding nativeBindingObservation
 	reason, until := dborderstatus.WaitingForResources, identityUntil
 	switch {
 	case order.Publication != nil:
@@ -89,10 +120,11 @@ func (r nativeOrderStatusReader) read(ctx context.Context, basis dborderstatus.B
 			order.Publication.Binding.SourceID != basis.SourceID || !order.Publication.Enrollment.Valid() {
 			return none, dborderowner.ErrUnavailable
 		}
-		until, err = r.confirmLiveDatabaseBinding(ctx, snapshot)
+		binding, err = r.confirmLiveDatabaseBinding(ctx, snapshot)
 		if err != nil {
 			return none, err
 		}
+		until = binding.ValidUntil
 		reason = dborderstatus.PostgreSQLReady
 	case snapshot.Stopped:
 		reason = dborderstatus.ProvisioningFailed
@@ -126,14 +158,16 @@ func (r nativeOrderStatusReader) read(ctx context.Context, basis dborderstatus.B
 	if ctx.Err() != nil || !dborderstatus.FreshWindow(now, now, freshUntil) {
 		return none, dborderowner.ErrUnavailable
 	}
-	return dborderstatus.Observation{
+	observed := dborderstatus.Observation{
 		Basis: basis, AdmissionDecisionID: accepted.DecisionID, AdmissionSpecDigest: accepted.SpecDigest,
 		AdmissionRevision: accepted.SpecRevision, AdmissionAssignmentGeneration: accepted.AssignmentGeneration,
 		Reason: reason, ObservedAt: now.UTC(), FreshUntil: freshUntil.UTC(), SQLReachable: reason == dborderstatus.PostgreSQLReady,
-	}, nil
+	}
+	return nativeOrderObservation{Observation: observed, snapshot: snapshot, migrationPrimary: binding.migrationPrimary,
+		tlsValidUntil: binding.tlsValidUntil}, nil
 }
 
-func (r nativeOrderStatusReader) confirmLiveDatabaseBinding(ctx context.Context, snapshot dborderowner.ProviderOrderStatus) (time.Time, error) {
+func (r nativeOrderStatusReader) confirmLiveDatabaseBinding(ctx context.Context, snapshot dborderowner.ProviderOrderStatus) (nativeBindingObservation, error) {
 	started := time.Now()
 	observation, err := r.readBinding(ctx, snapshot)
 	now := time.Now()
@@ -147,9 +181,9 @@ func (r nativeOrderStatusReader) confirmLiveDatabaseBinding(ctx context.Context,
 		!workloaddelivery.ValidMaterialDigest(snapshot.BindingPayloadDigest) ||
 		subtle.ConstantTimeCompare([]byte(observation.PayloadDigest), []byte(snapshot.BindingPayloadDigest)) != 1 ||
 		observation.MeasuredAt.Before(started) || !dborderstatus.FreshWindow(observation.MeasuredAt, now, observation.ValidUntil) {
-		return time.Time{}, dborderowner.ErrUnavailable
+		return nativeBindingObservation{}, dborderowner.ErrUnavailable
 	}
-	return observation.ValidUntil, nil
+	return observation, nil
 }
 
 func sameNativeOrderStatus(first, last dborderowner.ProviderOrderStatus) bool {

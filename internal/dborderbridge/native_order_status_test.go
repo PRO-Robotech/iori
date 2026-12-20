@@ -118,7 +118,7 @@ func TestNativeOrderStatusBindsLiveDatabaseToCurrentAcceptedOrder(t *testing.T) 
 					}
 					return result, ctx.Err()
 				},
-				readBinding: func(ctx context.Context, state dborderowner.ProviderOrderStatus) (dbordereffect.OpenBaoBindingRead, error) {
+				readBinding: func(ctx context.Context, state dborderowner.ProviderOrderStatus) (nativeBindingObservation, error) {
 					probes++
 					if state.WAL != approval || state.Order.Publication == nil || state.Order.Accepted != accepted {
 						t.Fatal("probe did not receive the confirmed publication and accepted order")
@@ -146,7 +146,7 @@ func TestNativeOrderStatusBindsLiveDatabaseToCurrentAcceptedOrder(t *testing.T) 
 						fixture.target.LiveWorkloadIdentity.ExpiresAt = timestamppb.New(time.Now().Add(time.Minute))
 						fixture.target.LiveWorkloadIdentity.ClientId = "soc00000000000000005"
 					}
-					return result, ctx.Err()
+					return nativeBindingObservation{OpenBaoBindingRead: result}, ctx.Err()
 				},
 			}
 
