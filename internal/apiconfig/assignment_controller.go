@@ -41,6 +41,7 @@ type assignmentControllerConfig struct {
 	ProjectTemplates       []assignmentControllerProjectTemplate `json:"projectTemplates,omitempty"`
 	AccountTemplate        *assignmentControllerAccountTemplate  `json:"accountTemplate,omitempty"`
 	DatabaseOrderAudit     *assignmentDatabaseOrderAudit         `json:"databaseOrderAudit,omitempty"`
+	DatabaseOpenBaoAudit   *assignmentDatabaseOpenBaoAudit       `json:"databaseOpenBaoAudit,omitempty"`
 	DatabaseOrderDirectory *assignmentDatabaseOrderDirectory     `json:"databaseOrderDirectory,omitempty"`
 
 	configFile string
@@ -209,7 +210,7 @@ func openAssignmentController(ctx context.Context, path string, installationProb
 		budget <= 0 || budget > 30*time.Second || cfg.PollInterval.Value() < time.Second || cfg.PollInterval.Value() > time.Minute {
 		return nil, errors.New("invalid assignment controller startup configuration")
 	}
-	if (build != nil || cfg.DatabaseOrderAudit != nil || cfg.DatabaseOrderDirectory != nil) &&
+	if (build != nil || cfg.DatabaseOrderAudit != nil || cfg.DatabaseOpenBaoAudit != nil || cfg.DatabaseOrderDirectory != nil) &&
 		(cfg.ColdStart || cfg.AccountTemplate == nil || cfg.AccountTemplate.InstallationWorkload == nil ||
 			cfg.AccountTemplate.InstallationWorkload.DatabaseOrderRegistry == nil) {
 		return nil, errors.New("database order runtime requires the installed assignment database registry")
@@ -219,7 +220,7 @@ func openAssignmentController(ctx context.Context, path string, installationProb
 			return nil, err
 		}
 	}
-	if cfg.DatabaseOrderAudit != nil && build == nil {
+	if (cfg.DatabaseOrderAudit != nil || cfg.DatabaseOpenBaoAudit != nil) && build == nil {
 		return nil, errors.New("database order audit requires the installed native database order factory")
 	}
 	if cfg.ColdStart {

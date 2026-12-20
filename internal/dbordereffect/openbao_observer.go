@@ -110,8 +110,9 @@ type OpenBaoBindingRead struct {
 // ResolvePlan supplies the approved frozen plan even for a draining order.
 // ReadDispatch returns WAL-confirmed history. ReadIssuance cannot be
 // implemented by trusting the caller's request header or the audit accessor
-// alone. ReadAudit and ReadCurrent get their source identity from their own
-// authenticated connection. AuditClockUncertainty is a conservative bound on
+// alone. Exactly one audit port is required. The remote projection and
+// ReadCurrent get their source identity from their own authenticated
+// connection. AuditClockUncertainty is a conservative bound on
 // skew relative to the WAL clock and to the observer. Zero requires a common
 // trusted clock. The two times are compared only after applying the bound.
 type OpenBaoBindingObserverConfig struct {
@@ -128,6 +129,7 @@ type OpenBaoBindingObserverConfig struct {
 	ReadDispatch          func(context.Context, dborderowner.EffectOrder, dborderowner.EffectOperation) (dborderowner.EffectRecord, error)
 	ReadIssuance          func(context.Context, OpenBaoBindingIssuanceQuery) (OpenBaoBindingIssuance, error)
 	ReadAudit             func(context.Context, OpenBaoBindingAuditQuery) (OpenBaoBindingAuditBatch, error)
+	ReadAuditProjection   func(context.Context, OpenBaoAuditProjectionQuery) (OpenBaoAuditProjectionFacts, error)
 	ReadCurrent           func(context.Context, OpenBaoBindingReadQuery) (OpenBaoBindingRead, error)
 }
 
@@ -161,7 +163,8 @@ func NewOpenBaoBindingObserver(cfg OpenBaoBindingObserverConfig) (*OpenBaoBindin
 		(cfg.EnvironmentScoped && vault.Namespace != openBaoEnvironmentNamespace(cfg.Scope)) ||
 		!jwsv1.ValidID(cfg.FingerprintKeyID) || !validOpenBaoBindingAudit(cfg.Audit) ||
 		cfg.Timeout <= 0 || cfg.AuditClockUncertainty < 0 || cfg.ExpectedBinding == nil || cfg.ResolvePlan == nil || cfg.ReadDispatch == nil ||
-		cfg.ReadIssuance == nil || cfg.ReadAudit == nil || cfg.ReadCurrent == nil {
+		cfg.ReadIssuance == nil || (cfg.ReadAudit == nil) == (cfg.ReadAuditProjection == nil) || cfg.ReadCurrent == nil ||
+		(cfg.ReadAuditProjection != nil && (!cfg.EnvironmentScoped || cfg.AuditClockUncertainty >= maxOpenBaoBindingTTL/2)) {
 		return nil, dborderowner.ErrInvalid
 	}
 	cfg.Timeout = min(cfg.Timeout, vaultkv.MaxOperationTime)
@@ -214,11 +217,7 @@ func (o *OpenBaoBindingObserver) ObserveApplied(ctx context.Context, order dbord
 	}
 	auditQuery := OpenBaoBindingAuditQuery{Target: target, Source: o.cfg.Audit, BrokerRequestID: dispatch.RequestID,
 		AccessorHash: issuance.AccessorHash, CorrelationHash: issuance.CorrelationHash}
-	batch, err := o.cfg.ReadAudit(ctx, auditQuery)
-	if err != nil || ctx.Err() != nil || batch.Source != o.cfg.Audit || !batch.Complete {
-		return result, ErrUnresolvedOpenBaoBinding
-	}
-	audit, ok := correlateOpenBaoBindingAudit(batch.Records, auditQuery, dispatch, issuance, o.cfg.AuditClockUncertainty, time.Now())
+	audit, ok := o.readAudit(ctx, auditQuery, dispatch, issuance)
 	if !ok || ctx.Err() != nil {
 		return result, ErrUnresolvedOpenBaoBinding
 	}
@@ -237,6 +236,26 @@ func (o *OpenBaoBindingObserver) ObserveApplied(ctx context.Context, order dbord
 	}
 	return OpenBaoBindingObservation{Outcome: outcome, NativeRequestID: audit.id, Version: "1", Enrollment: live.Enrollment,
 		CreatedAt: live.CreatedAt.UTC(), MeasuredAt: live.MeasuredAt.UTC(), ValidUntil: live.ValidUntil.UTC()}, nil
+}
+
+func (o *OpenBaoBindingObserver) readAudit(ctx context.Context, query OpenBaoBindingAuditQuery, dispatch dborderowner.EffectDispatch,
+	issuance OpenBaoBindingIssuance,
+) (auditedOpenBaoBinding, bool) {
+	skew := o.cfg.AuditClockUncertainty
+	if o.cfg.ReadAuditProjection != nil {
+		projected := OpenBaoAuditProjectionQuery{Audit: query, Order: dispatch.Permit.Intent.Order, Enrollment: issuance.Enrollment,
+			DispatchedAt: dispatch.ConsumedAt, WriteBefore: earlierOpenBaoTime(dispatch.Permit.ExpiresAt, issuance.ExpiresAt)}
+		facts, err := o.cfg.ReadAuditProjection(ctx, projected)
+		if err != nil || ctx.Err() != nil {
+			return auditedOpenBaoBinding{}, false
+		}
+		return facts.audit(projected, skew, time.Now().Add(skew))
+	}
+	batch, err := o.cfg.ReadAudit(ctx, query)
+	if err != nil || ctx.Err() != nil || batch.Source != o.cfg.Audit || !batch.Complete {
+		return auditedOpenBaoBinding{}, false
+	}
+	return correlateOpenBaoBindingAudit(batch.Records, query, dispatch, issuance, skew, time.Now())
 }
 
 func matchesBindingDispatch(dispatch dborderowner.EffectDispatch, order dborderowner.EffectOrder, descriptor dborderowner.EffectDescriptor,

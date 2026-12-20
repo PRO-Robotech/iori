@@ -69,6 +69,7 @@ type loadedAssignmentInstallationWorkload struct {
 	databaseAdmissionWriter dbordereffect.WriterIdentity
 	databaseOrderRuntime    AssignmentDatabaseOrderRuntimeFactory
 	databaseOrderAudit      *assignmentDatabaseOrderAuditReader
+	databaseOpenBaoAudit    *assignmentDatabaseOpenBaoAuditReader
 	databaseWriterSessions  *activeDatabaseWriterSessions
 	deploymentCredential    kubeobserve.CredentialProvider
 	effectCredential        kubeobserve.CredentialProvider
@@ -156,6 +157,11 @@ func (cfg assignmentControllerConfig) loadInstallationWorkload(ctx context.Conte
 		embedded.close()
 		return nil, err
 	}
+	baoAudit, err := cfg.DatabaseOpenBaoAudit.open(cfg.Timeout.Value(), claims)
+	if err != nil {
+		embedded.close()
+		return nil, err
+	}
 	// Keep the native creation binding stable across observer enrollment and
 	// rotation. The status endpoints are validated separately.
 	creationProfile := profile
@@ -181,7 +187,7 @@ func (cfg assignmentControllerConfig) loadInstallationWorkload(ctx context.Conte
 	}
 	return &loadedAssignmentInstallationWorkload{
 		config: profile, owner: owner, embedded: embedded, tokenScope: binding, updates: updates,
-		databaseOrderAudit: audit,
+		databaseOrderAudit: audit, databaseOpenBaoAudit: baoAudit,
 		identity: kubeobserve.ProfileIdentityConfig{ClusterID: profile.ClusterID, Origin: kubeOrigin, RootCAs: roots,
 			Credentials: tokens[profile.IdentityTokenFile], Timeout: cfg.Timeout.Value()},
 		federationCredential: tokens[kube.TokenFile], deploymentCredential: tokens[profile.DeploymentTokenFile],

@@ -13,10 +13,10 @@ import (
 
 const (
 	databaseBindingAuditDevice = "mvp"
-	databaseBindingAuditMount  = "/bao/audit"
-	databaseBindingAuditDir    = "private"
-	databaseBindingAuditName   = "events.jsonl"
-	databaseBindingAuditFile   = databaseBindingAuditMount + "/" + databaseBindingAuditDir + "/" + databaseBindingAuditName
+	databaseBindingAuditMount  = dbordereffect.OpenBaoAuditJournalMount
+	databaseBindingAuditDir    = dbordereffect.OpenBaoAuditJournalDir
+	databaseBindingAuditName   = dbordereffect.OpenBaoAuditJournalName
+	databaseBindingAuditFile   = dbordereffect.OpenBaoAuditJournalPath
 )
 
 // Bootstrap configures this header with the initial root token. Reconciliation

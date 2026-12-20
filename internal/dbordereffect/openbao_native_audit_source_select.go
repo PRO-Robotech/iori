@@ -11,18 +11,25 @@ import (
 	"time"
 )
 
-func selectOpenBaoNativeAudit(ctx context.Context, raw []byte, query OpenBaoBindingAuditQuery) [][]byte {
+type openBaoNativeAuditPair struct {
+	opening openBaoBindingAuditFrame
+	closing openBaoBindingAuditFrame
+}
+
+func selectOpenBaoNativeAudit(ctx context.Context, raw []byte, query OpenBaoBindingAuditQuery,
+	minimumOffset int,
+) (openBaoNativeAuditPair, bool) {
 	count := make(map[string]uint8)
-	records := make([][]byte, 0, 2)
-	var selectedID string
-	var opening openBaoBindingAuditFrame
+	var pair openBaoNativeAuditPair
+	size := len(raw)
 	for len(raw) != 0 {
 		if ctx.Err() != nil {
-			return nil
+			return openBaoNativeAuditPair{}, false
 		}
+		offset := size - len(raw)
 		line, rest, terminated := bytes.Cut(raw, []byte{'\n'})
 		if !terminated || len(line) > maxOpenBaoBindingAuditRecord {
-			return nil
+			return openBaoNativeAuditPair{}, false
 		}
 		raw = rest
 		event := jsonObject(line)
@@ -31,7 +38,7 @@ func selectOpenBaoNativeAudit(ctx context.Context, raw []byte, query OpenBaoBind
 		id, hasID := request["id"].(string)
 		if (kind != "request" && kind != "response") || request == nil || auditTime(event["time"]).IsZero() ||
 			(request["id"] != nil && !hasID) {
-			return nil
+			return openBaoNativeAuditPair{}, false
 		}
 		// Internal OpenBao operations can have empty or non-UUID IDs.
 		// Count all records for UUIDs before applying either selector.
@@ -40,35 +47,36 @@ func selectOpenBaoNativeAudit(ctx context.Context, raw []byte, query OpenBaoBind
 		}
 		selected, valid := selectOpenBaoNativeAuditRequest(event, request, query)
 		if !valid {
-			return nil
+			return openBaoNativeAuditPair{}, false
 		}
 		if !selected {
 			continue
 		}
-		if len(records) == 2 || (selectedID != "" && selectedID != id) ||
-			(len(records) == 0 && kind != "request") || (len(records) == 1 && kind != "response") {
-			return nil
+		if offset < minimumOffset || pair.closing.id != "" ||
+			(pair.opening.id == "" && kind != "request") || (pair.opening.id != "" && (kind != "response" || id != pair.opening.id)) {
+			return openBaoNativeAuditPair{}, false
 		}
 		frame, ok := parseOpenBaoBindingAuditFrame(line, query, kind)
 		if !ok {
-			return nil
+			return openBaoNativeAuditPair{}, false
 		}
-		if len(records) == 0 {
-			opening = frame
-		} else if frame.operation != opening.operation || frame.at.Before(opening.at) || !matchesOpenBaoNativeAuditData(opening, frame) {
-			return nil
+		if kind == "request" {
+			if _, _, ok := openBaoCASZeroRequest(frame.request["data"]); !ok {
+				return openBaoNativeAuditPair{}, false
+			}
+			pair.opening = frame
+		} else {
+			if _, _, ok := openBaoCASZeroResponse(frame.response); !ok || frame.operation != pair.opening.operation ||
+				frame.at.Before(pair.opening.at) || !matchesOpenBaoNativeAuditData(pair.opening, frame) {
+				return openBaoNativeAuditPair{}, false
+			}
+			pair.closing = frame
 		}
-		record := projectOpenBaoNativeAuditRecord(frame, query, kind)
-		if record == nil {
-			return nil
-		}
-		records = append(records, record)
-		selectedID = id
 	}
-	if len(records) != 2 || count[selectedID] != 2 {
-		return nil
+	if pair.closing.id == "" || count[pair.opening.id] != 2 {
+		return openBaoNativeAuditPair{}, false
 	}
-	return records
+	return pair, true
 }
 
 func selectOpenBaoNativeAuditRequest(event, request map[string]any, query OpenBaoBindingAuditQuery) (selected, valid bool) {

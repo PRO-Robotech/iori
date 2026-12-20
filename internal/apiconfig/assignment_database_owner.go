@@ -250,6 +250,11 @@ func (w *loadedAssignmentInstallationWorkload) databaseOrderOwnerRuntime(ctx con
 			return empty, err
 		}
 	}
+	if w.databaseOpenBaoAudit != nil {
+		if err := w.databaseOpenBaoAudit.bind(ctx, owner); err != nil {
+			return empty, err
+		}
+	}
 	return runtime, nil
 }
 

@@ -7,6 +7,7 @@ package ownerhttp
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/asn1"
@@ -48,6 +49,7 @@ type Config struct {
 	Origin            string
 	Path              string
 	PeerURI           string
+	PeerSPKISHA256    [sha256.Size]byte // Zero uses CA, DNS and URI verification alone.
 	ClientCertificate tls.Certificate
 	RootCAs           *x509.CertPool
 	Timeout           time.Duration
@@ -117,7 +119,8 @@ func New(config Config) (*Client, error) {
 		MinVersion: config.MinTLSVersion, NextProtos: []string{nextProtocol},
 		VerifyConnection: func(state tls.ConnectionState) error {
 			if len(state.VerifiedChains) == 0 || len(state.PeerCertificates) == 0 ||
-				!MatchesPeerURI(state.PeerCertificates[0], config.PeerURI) {
+				!MatchesPeerURI(state.PeerCertificates[0], config.PeerURI) ||
+				(config.PeerSPKISHA256 != ([sha256.Size]byte{}) && sha256.Sum256(state.PeerCertificates[0].RawSubjectPublicKeyInfo) != config.PeerSPKISHA256) {
 				return ErrUnavailable
 			}
 			return nil

@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
@@ -38,6 +39,7 @@ type OpenBaoNativeAuditSource struct {
 	cfg        OpenBaoNativeAuditSourceConfig
 	gate       chan struct{}
 	file       *os.File
+	open       func() (*os.File, error)
 	identity   os.FileInfo
 	prefixSize int
 	prefixHash [sha256.Size]byte
@@ -45,15 +47,22 @@ type OpenBaoNativeAuditSource struct {
 }
 
 func NewOpenBaoNativeAuditSource(cfg OpenBaoNativeAuditSourceConfig) (*OpenBaoNativeAuditSource, error) {
-	prefix := cfg.Source.Vault.KVMount + "/data/"
-	probe := workloaddelivery.Reference{Path: cfg.VaultPathPrefix + "/db-" + strings.Repeat("0", 64), Version: "1"}
-	if !validOpenBaoBindingAudit(cfg.Source) || !filepath.IsAbs(cfg.Path) || filepath.Clean(cfg.Path) != cfg.Path ||
+	if !validOpenBaoAuditPrefix(cfg.Source, cfg.VaultPathPrefix) || !filepath.IsAbs(cfg.Path) || filepath.Clean(cfg.Path) != cfg.Path ||
 		cfg.Path == "/" || len(cfg.Path) > 4096 || strings.ContainsAny(cfg.Path, "\x00\r\n") ||
-		!strings.HasPrefix(cfg.VaultPathPrefix, prefix) || cfg.VaultPathPrefix == prefix ||
-		!validBindingCoordinate(cfg.Source.Vault, probe) {
+		!validOpenBaoBindingAudit(cfg.Source) {
 		return nil, dborderowner.ErrInvalid
 	}
-	file, err := openOpenBaoNativeAuditFile(cfg.Path)
+	return openOpenBaoAuditJournal(cfg, func() (*os.File, error) { return openOpenBaoNativeAuditFile(cfg.Path) })
+}
+
+func validOpenBaoAuditPrefix(source OpenBaoAuditSource, path string) bool {
+	prefix := source.Vault.KVMount + "/data/"
+	probe := workloaddelivery.Reference{Path: path + "/db-" + strings.Repeat("0", 64), Version: "1"}
+	return strings.HasPrefix(path, prefix) && path != prefix && validBindingCoordinate(source.Vault, probe)
+}
+
+func openOpenBaoAuditJournal(cfg OpenBaoNativeAuditSourceConfig, open func() (*os.File, error)) (*OpenBaoNativeAuditSource, error) {
+	file, err := open()
 	if err != nil {
 		return nil, dborderowner.ErrUnavailable
 	}
@@ -63,7 +72,7 @@ func NewOpenBaoNativeAuditSource(cfg OpenBaoNativeAuditSourceConfig) (*OpenBaoNa
 		return nil, dborderowner.ErrUnavailable
 	}
 	s := &OpenBaoNativeAuditSource{
-		cfg: cfg, gate: make(chan struct{}, 1), file: file, identity: info,
+		cfg: cfg, gate: make(chan struct{}, 1), file: file, open: open, identity: info,
 		prefixHash: sha256.Sum256(nil),
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), vaultkv.MaxOperationTime)
@@ -103,8 +112,24 @@ func (s *OpenBaoNativeAuditSource) ReadAudit(ctx context.Context, query OpenBaoB
 	if s == nil || !s.accepts(query) {
 		return batch, dborderowner.ErrDenied
 	}
-	if ctx == nil || ctx.Err() != nil {
+	pair, _, err := s.readPair(ctx, query, 0)
+	if err != nil {
+		return batch, err
+	}
+	opening := projectOpenBaoNativeAuditRecord(pair.opening, query, "request")
+	closing := projectOpenBaoNativeAuditRecord(pair.closing, query, "response")
+	if opening == nil || closing == nil || ctx.Err() != nil {
 		return batch, dborderowner.ErrUnavailable
+	}
+	return OpenBaoBindingAuditBatch{Source: s.cfg.Source, Complete: true, Records: [][]byte{opening, closing}}, nil
+}
+
+func (s *OpenBaoNativeAuditSource) readPair(ctx context.Context, query OpenBaoBindingAuditQuery,
+	minimumOffset int,
+) (openBaoNativeAuditPair, time.Time, error) {
+	var none openBaoNativeAuditPair
+	if ctx == nil || ctx.Err() != nil {
+		return none, time.Time{}, dborderowner.ErrUnavailable
 	}
 	ctx, cancel := context.WithTimeout(ctx, vaultkv.MaxOperationTime)
 	defer cancel()
@@ -112,34 +137,37 @@ func (s *OpenBaoNativeAuditSource) ReadAudit(ctx context.Context, query OpenBaoB
 	case s.gate <- struct{}{}:
 		defer func() { <-s.gate }()
 	case <-ctx.Done():
-		return batch, dborderowner.ErrUnavailable
+		return none, time.Time{}, dborderowner.ErrUnavailable
 	}
 	raw, state := s.readSnapshot(ctx)
 	defer clear(raw)
 	if state == nil {
-		return batch, dborderowner.ErrUnavailable
+		return none, time.Time{}, dborderowner.ErrUnavailable
 	}
-	records := selectOpenBaoNativeAudit(ctx, raw, query)
-	if !s.confirmSnapshot(ctx, state, raw) || len(records) != 2 {
-		return batch, dborderowner.ErrUnavailable
+	pair, ok := selectOpenBaoNativeAudit(ctx, raw, query, minimumOffset)
+	if !s.confirmSnapshot(ctx, state, raw) || !ok {
+		return none, time.Time{}, dborderowner.ErrUnavailable
 	}
-	return OpenBaoBindingAuditBatch{Source: s.cfg.Source, Complete: true, Records: records}, nil
+	return pair, time.Now().UTC(), nil
 }
 
 func (s *OpenBaoNativeAuditSource) accepts(query OpenBaoBindingAuditQuery) bool {
+	return query.Source == s.cfg.Source && validOpenBaoAuditCoordinates(query, s.cfg.VaultPathPrefix)
+}
+
+func validOpenBaoAuditCoordinates(query OpenBaoBindingAuditQuery, prefix string) bool {
 	binding := query.Target.Binding
-	return query.Source == s.cfg.Source && query.Target.Vault == s.cfg.Source.Vault &&
+	return query.Target.Vault == query.Source.Vault &&
 		jwsv1.ValidJTI(query.BrokerRequestID) && auditHMAC(query.AccessorHash) && auditHMAC(query.CorrelationHash) &&
 		bindingSourceID.MatchString(binding.SourceID) && binding.LogicalVersion == "initial" &&
-		binding.Reference.Path == s.cfg.VaultPathPrefix+"/"+binding.SourceID &&
-		validBindingCoordinate(s.cfg.Source.Vault, binding.Reference)
+		binding.Reference.Path == prefix+"/"+binding.SourceID && validBindingCoordinate(query.Source.Vault, binding.Reference)
 }
 
 func (s *OpenBaoNativeAuditSource) statPath() os.FileInfo {
 	if s.file == nil || s.retired {
 		return nil
 	}
-	file, err := openOpenBaoNativeAuditFile(s.cfg.Path)
+	file, err := s.open()
 	if err != nil {
 		s.retired = true
 		return nil

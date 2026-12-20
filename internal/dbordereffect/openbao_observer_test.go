@@ -59,6 +59,10 @@ func bindingObserverFixtureForMode(t *testing.T, scoped bool) *bindingObserverFi
 		AttemptID: brokerTestUID(2), DecisionID: brokerTestUID(3)}
 	const prefix = "infra/binding/data/account/owner"
 	source := "db-" + strings.Repeat("a", 64)
+	if scoped {
+		a := scope.Address
+		source = databaseidentity.SourceID(scope.InstallationID, a.AccountID, a.ProjectID, a.ApplicationID, a.EnvironmentID, f.order.Key.RequestID)
+	}
 	binding := dborderowner.Binding{SourceID: source, LogicalVersion: "initial",
 		Reference: workloaddelivery.Reference{Path: prefix + "/" + source, Version: "1"}}
 	f.target = OpenBaoBindingTarget{Vault: vault, Binding: binding}
