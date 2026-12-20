@@ -838,13 +838,12 @@ class CarrierReceiptTest(unittest.TestCase):
         (self.package / "SHA256SUMS").write_text(hashlib.sha256(raw).hexdigest() + "  release.json\n")
         self.objects = {}
         for name, data in [
-            ("iori-launch-publisher-config", {"install.json": '{"version":1,"action":"install-binary"}',
-             "publish.json": json.dumps({"version": 1, "action": "publish", "carrierDigest": digest, "apiServiceIp": "10.96.0.1"})}),
+            ("iori-launch-publisher-config", {"carrier-digest": digest}),
             ("iori-launch-publisher", {"carrier-image": self.image, "publisher-public.pem": "fixture",
              "publisher-key.sha256": hashlib.sha256(b"fixture").hexdigest(), "signature-bundle.json": "signed"}),
         ]:
             self.objects[name] = {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {
-                "namespace": "prt-zot", "name": name, "uid": "9fe530fd-8198-4f8c-93cf-27b8ca685de4",
+                "namespace": "prt-zot", "name": name, "uid": "9fe530fd-8198-4f8c-93cf-27b8ca685de4", "resourceVersion": "1",
                 "labels": {"app.kubernetes.io/managed-by": "Helm"},
                 "annotations": {"meta.helm.sh/release-name": "zot", "meta.helm.sh/release-namespace": "prt-zot"}},
                 "immutable": True, "data": data}
@@ -856,6 +855,8 @@ class CarrierReceiptTest(unittest.TestCase):
     def test_publication_requires_the_local_input_and_exact_receipt(self):
         self.assertEqual(acceptance.verify_carrier_publication(self.read, self.package), self.image)
         for name, change in [
+            ("iori-launch-publisher-config", lambda v: v["data"].update({"carrier-digest": "sha256:" + "1" * 64})),
+            ("iori-launch-publisher-config", lambda v: v["metadata"].pop("resourceVersion")),
             ("iori-launch-publisher-config", lambda v: v["data"].update({"source-ca.crt": "unexpected"})),
             ("iori-launch-publisher-config", lambda v: v["data"].update({"publish.json": '{"source":"remote"}'})),
             ("iori-launch-publisher-config", lambda v: v["metadata"]["annotations"].update({"meta.helm.sh/release-name": "other"})),

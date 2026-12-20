@@ -58,7 +58,7 @@ NAMESPACE_AUTHORITIES = {
     "prt-cnpg": "backend-servers native-admission-server proxy-client",
     "prt-kyverno": "zot-server",
     "prt-observability": "proxy-client",
-    "prt-zot": "image-signing zot-server",
+    "prt-zot": "zot-server",
     "prt-oci-publish": "application-publisher-client application-publisher-server image-signing zot-server",
     "prt-iori": (
         "application-publisher-client application-publisher-server backend-servers candidate-client "
@@ -66,7 +66,7 @@ NAMESPACE_AUTHORITIES = {
         "kaname-internal kaname-login-edge kaname-server native-admission-server operator-client "
         "projection-client proxy-client public-gateway zot-server"
     ),
-    "prt-kaname": "kaname-bootstrap-signer kaname-internal kaname-login-edge kaname-postgres kaname-server",
+    "prt-kaname": "iori-signing kaname-bootstrap-signer kaname-internal kaname-login-edge kaname-postgres kaname-server",
     "prt-openbao": "cnpg-webhook envoy-control kyverno-admission kyverno-cleanup victoria-webhook",
 }
 IORI_NAMESPACE = "prt-iori"

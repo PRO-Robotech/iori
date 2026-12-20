@@ -1417,10 +1417,10 @@ def web_probe_metrics(receipt, env, start, end, after):
 
 # Pin the public names, peers and signing roles. The local test derives this
 # digest from both packaged inventories. Installed acceptance needs no YAML parser.
-CERTIFICATE_BINDINGS_SHA256 = "41b965af028ca13a5066ef2c23c8e007aa7132533701f0c36637f07baa52aab3"
+CERTIFICATE_BINDINGS_SHA256 = "1266f6878679aae560c509dccbca87870098b01e0e4db924d67042e227e55429"
 
 
-DATABASE_CERTIFICATE_BINDINGS_SHA256 = "3d616499731549cf70dc0791c779dda993d53cc75a1975f44de9f5f739ab799d"
+DATABASE_CERTIFICATE_BINDINGS_SHA256 = "6018d87b048ea46f2e817aceaf75585eb81571921aaaa2fc97b4364cfeadda1a"
 TENANT_DATABASE_ISSUER = ("prt-cnpg", "bao-iori-cnpg-tenant-server")
 
 
@@ -2104,31 +2104,12 @@ def verify_carrier_publication(read, package):
             and re.fullmatch(r"sha256:[0-9a-f]{64}", digest), "invalid packaged carrier manifest reference")
     image = "zot.prt-zot.svc.cluster.local:5000/iori/system/iori-launch-init@" + digest
 
-    def record(name):
-        obj = read("-n", "prt-zot", "get", "configmap", name)
-        meta = obj.get("metadata", {})
-        annotations = meta.get("annotations", {})
-        require(obj.get("apiVersion") == "v1" and obj.get("kind") == "ConfigMap" and obj.get("immutable") is True
-                and not obj.get("binaryData") and meta.get("name") == name and meta.get("namespace") == "prt-zot"
-                and managed_https_uid(meta.get("uid")) and not meta.get("deletionTimestamp") and not meta.get("ownerReferences")
-                and meta.get("labels", {}).get("app.kubernetes.io/managed-by") == "Helm"
-                and annotations.get("meta.helm.sh/release-name") == "zot"
-                and annotations.get("meta.helm.sh/release-namespace") == "prt-zot",
-                "unexpected Zot publication record owner or immutability")
-        return obj.get("data", {})
-
-    configuration = record("iori-launch-publisher-config")
-    require(set(configuration) == {"install.json", "publish.json"}
-            and json.loads(configuration["install.json"], object_pairs_hook=unique_json_object)
-            == {"version": 1, "action": "install-binary"}
-            and json.loads(configuration["publish.json"], object_pairs_hook=unique_json_object)
-            == {"version": 1, "action": "publish", "carrierDigest": digest, "apiServiceIp": "10.96.0.1"},
-            "Zot publisher input differs from the packaged local carrier")
-    receipt = record("iori-launch-publisher")
+    _, configuration = installed_public_map(read, "prt-zot", "iori-launch-publisher-config", {"carrier-digest"})
+    require(configuration["carrier-digest"] == digest, "Zot publisher input differs from the packaged local carrier")
+    _, receipt = installed_public_map(read, "prt-zot", "iori-launch-publisher", {
+        "carrier-image", "publisher-public.pem", "publisher-key.sha256", "signature-bundle.json"})
     key = receipt.get("publisher-public.pem", "")
-    require(set(receipt) == {"carrier-image", "publisher-public.pem", "publisher-key.sha256", "signature-bundle.json"}
-            and receipt["carrier-image"] == image and key and receipt["signature-bundle.json"]
-            and receipt["publisher-key.sha256"] == hashlib.sha256(key.encode()).hexdigest(),
+    require(receipt["carrier-image"] == image and receipt["publisher-key.sha256"] == hashlib.sha256(key.encode()).hexdigest(),
             "Zot carrier publication differs from the packaged manifest or signer")
     return image
 
@@ -2565,7 +2546,7 @@ def verify_trust_manager_identity(pair):
 
 def verify_installed_certificates(items, managed=None, *, database=False):
     counts = {"prt-iori": 35, "prt-kaname": 10, "prt-openbao": 7, "prt-envoy": 4,
-              "prt-cnpg": 1, "prt-zot": 2, "prt-oci-publish": 2, "prt-observability": 2, "prt-kyverno": 2}
+              "prt-cnpg": 1, "prt-zot": 1, "prt-oci-publish": 3, "prt-observability": 2, "prt-kyverno": 2}
     if database:
         counts.update({"prt-iori": 49, "prt-cnpg": 9, "prt-openbao": 11})
     total = sum(counts.values())

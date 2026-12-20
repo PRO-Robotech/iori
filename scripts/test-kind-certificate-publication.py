@@ -71,7 +71,7 @@ class KindCertificatePublicationTests(fixture.NamespaceChartTests):
         self.assert_publication(iori, "prt-iori")
         kaname = self.render("kaname", values={"kaname": {"image": fixture.applications.KANAME_IMAGE}})
         self.assert_publication(kaname, "prt-kaname")
-        publisher = self.render("oci-publish", values={"toolingImage": fixture.IMAGE,
+        publisher = self.render("oci-publish", values={"toolingImage": fixture.PUBLISHER_TOOLING,
             "source": {"registry": fixture.IMPORT_REGISTRY, "caPEM": fixture.pem("import-only CA")}})
         self.assert_publication(publisher, "prt-oci-publish")
         openbao = self.render_openbao()

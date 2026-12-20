@@ -25,7 +25,9 @@ from unittest.mock import patch
 import yaml
 
 import release_namespace_charts as charts
-from test_namespace_postgres_tls import assert_order_role_tls, prepare_order_role_tls, write_order_role_tls_rules
+from test_namespace_postgres_tls import (
+    assert_order_role_tls, install_d5_admission_guards, prepare_order_role_tls, write_order_role_tls_rules,
+)
 
 SOURCE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SOURCE / "deploy/iori/tests"))
@@ -43,6 +45,8 @@ PLAN = {item.domain: item for item in charts.installations(SOURCE)}
 VENDOR = SOURCE / charts.VENDOR
 IMAGE = fixture.IMAGE
 REGISTRY = "172.18.0.1:30555"
+PUBLISHER_TOOLING = (REGISTRY + "/iori/iori-launch-init-publisher-tools"
+                     "@sha256:9175dca89d06299c41885ba7d1c20d6e7038acb91258e98ad6153a341cb38545")
 IMPORT_REGISTRY = "192.0.2.17:5443"
 IMPORT_CONFIG = "/api/v1/namespaces/prt-oci-publish/configmaps/application-publisher-config"
 CNPG_NAMESPACE_PATH = "/api/v1/namespaces/prt-cnpg"
@@ -59,6 +63,7 @@ INACTIVE_CA_KEYS = {authority + ".ca.crt" for authority in (
 )}
 DATABASE_V2_PEER_NAMESPACES = {
     ("ConfigMap", "openbao-database-v2-runtime"): "prt-openbao",
+    **{(kind, "iori-database-v2-enrollment-token"): "prt-openbao" for kind in ("Role", "RoleBinding")},
     **{(kind, "iori-database-v2-broker-auditor"): "prt-openbao" for kind in ("Role", "RoleBinding")},
     **{(kind, "iori-database-v2-platform-certificate-requester"): "prt-cert-manager" for kind in ("Role", "RoleBinding")},
 }
@@ -278,6 +283,7 @@ class NamespaceChartTests(unittest.TestCase):
             "endpoints": [{"addresses": ["172.19.0.2"], "conditions": {"ready": True}}],
         }
         docs[slices] = {"kind": "EndpointSliceList", "apiVersion": "discovery.k8s.io/v1", "items": [endpoint]}
+        install_d5_admission_guards(docs)
 
     def render(self, domain, *, error=None, values=None, release=None, flags=()):
         item = PLAN[domain]
@@ -505,7 +511,7 @@ class NamespaceChartTests(unittest.TestCase):
                     for archive in item.dependencies])
                 for name, pin in item.dependencies.items():
                     self.assertEqual(sha256((VENDOR / name).read_bytes()).hexdigest(), pin)
-        self.assertEqual(sum(len(profile["certificates"]) for profile in self.inventory.values()), 62)
+        self.assertEqual(sum(len(profile["certificates"]) for profile in self.inventory.values()), 63)
 
     def test_standalone_kaname_guide_matches_the_pinned_package(self):
         archive, = PLAN["kaname"].dependencies
@@ -748,11 +754,12 @@ class NamespaceChartTests(unittest.TestCase):
         model, _, _ = kaname_fixture.native_publication_documents(kaname, identity, "3" * 64)
         docs.update(model)
         installed.public_map("prt-zot", "iori-launch-publisher", "zot", applications.carrier_record())
+        installed.public_map("prt-zot", "iori-launch-publisher-config", "zot", {"carrier-digest": applications.CARRIER_DIGEST})
         installed.public_map("prt-oci-publish", "application-publisher-public", "application-publisher",
                              {"publisher-public.pem": applications.APPLICATION_SIGNER})
         docs["/api/v1/namespaces/prt-zot/services/zot"] = service("prt-zot", "zot", "10.96.0.50", 5000, "zot", "zot")
         publisher = self.render("oci-publish", values={
-            "adapterImage": applications.IMAGES["adapter"], "toolingImage": IMAGE,
+            "adapterImage": applications.IMAGES["adapter"], "toolingImage": PUBLISHER_TOOLING,
             "source": {"registry": IMPORT_REGISTRY, "caPEM": pem("import-only CA")},
         })
         installed.public_map("prt-oci-publish", "application-publisher-config", "application-publisher",
@@ -2580,7 +2587,7 @@ class NamespaceChartTests(unittest.TestCase):
         self.assertNotIn(("Job", "openbao-authorization-controller"), docs)
         self.assertEqual({name for kind, name in docs if kind == "Bundle"}, set(expected_bundles))
         self.assertEqual(len(expected_bundles), 29)
-        self.assertEqual(sum(len(consumers) for _, consumers in expected_bundles.values()), 68)
+        self.assertEqual(sum(len(consumers) for _, consumers in expected_bundles.values()), 67)
         self.assertEqual(expected_bundles["trust-iori-signing"][1], ["prt-iori", "prt-kaname", "prt-openbao"])
         self.assertEqual(expected_bundles["bao-certificates-trust"], (KANAME_POSTGRES_CA, ["prt-kaname", "prt-openbao"]))
         for name, (key, consumers) in expected_bundles.items():
@@ -2769,7 +2776,7 @@ class NamespaceChartTests(unittest.TestCase):
             "verbs": ["get", "patch"],
         }])
         self.assert_rbac_binding(docs, "RoleBinding", "openbao-trust-source", "Role",
-                                 {"kind": "ServiceAccount", "name": "openbao", "namespace": "prt-openbao"})
+                                 {"kind": "ServiceAccount", "name": "openbao-platform-controller", "namespace": "prt-openbao"})
 
         self.assertEqual(docs["Issuer", "trust-manager"]["spec"], {"selfSigned": {}})
         certificate = docs["Certificate", "trust-manager"]["spec"]
@@ -2932,9 +2939,12 @@ class NamespaceChartTests(unittest.TestCase):
         self.assertIn("--generateMutatingAdmissionPolicy=false", args)
 
     def test_zot(self):
-        docs = self.render("zot", values={"carrierDigest": "sha256:" + "c" * 64, "toolingImage": IMAGE})
+        docs = self.render("zot", values={"carrierDigest": applications.CARRIER_DIGEST})
         self.assertIn(("Service", "zot"), docs)
-        self.assertIn(("Job", "iori-launch-publisher"), docs)
+        self.assertNotIn(("Job", "iori-launch-publisher"), docs)
+        self.assertFalse(docs["ConfigMap", "iori-launch-publisher"].get("data"))
+        self.assertEqual(docs["ConfigMap", "iori-launch-publisher-config"]["data"],
+                         {"carrier-digest": applications.CARRIER_DIGEST})
         self.assertIn(("DaemonSet", "iori-kind-zot-trust"), docs)
         self.assertNotIn(("ConfigMap", "zot-ca"), docs)
         volumes = docs["DaemonSet", "iori-kind-zot-trust"]["spec"]["template"]["spec"]["volumes"]
@@ -2950,7 +2960,9 @@ class NamespaceChartTests(unittest.TestCase):
         docs["/api/v1/namespaces/prt-kaname/configmaps/iori-kind-identity-config"] = publication(
             "prt-kaname", "kaname", "iori-kind-identity-config", {"config.json": json.dumps({
                 "version": 1, "apiServiceIp": "10.96.0.1", "apiEndpointIp": "172.19.0.2", "apiEndpointPort": 6443})})
-        docs = self.render("oci-publish", values={"toolingImage": IMAGE, "source": {"registry": REGISTRY, "caPEM": pem("registry")}})
+        docs["/api/v1/namespaces/prt-zot/configmaps/iori-launch-publisher-config"] = publication(
+            "prt-zot", "zot", "iori-launch-publisher-config", {"carrier-digest": applications.CARRIER_DIGEST})
+        docs = self.render("oci-publish", values={"toolingImage": PUBLISHER_TOOLING, "source": {"registry": REGISTRY, "caPEM": pem("registry")}})
         self.assertIn(("Deployment", "application-publisher"), docs)
 
 

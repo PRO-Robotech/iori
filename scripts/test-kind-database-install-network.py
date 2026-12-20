@@ -205,7 +205,7 @@ class KindDatabaseInstallNetworkTests(cnpg.KindCNPGChartTests):
         counts = Counter(x["metadata"]["namespace"] for x in system if x["kind"] == "Certificate")
         self.assertEqual(counts, {
             "prt-iori": 49, "prt-kaname": 10, "prt-openbao": 11, "prt-cnpg": 9,
-            "prt-envoy": 4, "prt-kyverno": 2, "prt-observability": 2, "prt-oci-publish": 2, "prt-zot": 2,
+            "prt-envoy": 4, "prt-kyverno": 2, "prt-observability": 2, "prt-oci-publish": 3, "prt-zot": 1,
         })
         # Compare the actual rendered names to the independent live X.509
         # verifier. It derives each role from key usage on the signed leaf.
@@ -214,6 +214,15 @@ class KindDatabaseInstallNetworkTests(cnpg.KindCNPGChartTests):
         verifier.loader.exec_module(pki)
         roles = Counter(x["metadata"]["name"].rsplit("-", 1)[-1] for x in system if x["kind"] == "Certificate")
         self.assertEqual(roles, pki.DATABASE_CERTIFICATE_ROLES)
+        plan = fixture.trust_bundle_plan(self.database_inventory, cnpg_audit=True)
+        self.assertEqual({name: (source, sorted(destinations))
+                          for name, (source, _, destinations) in pki.openbao_bundle_plan().items()}, plan)
+        referenced = {(x["metadata"]["namespace"], x["spec"]["issuerRef"]["name"])
+                      for x in system if x["kind"] == "Certificate"}
+        issued = {x["spec"]["vault"]["path"].split("/", 1)[0] for x in system
+                  if x["kind"] == "Issuer" and "vault" in x["spec"] and
+                  (x["metadata"]["namespace"], x["metadata"]["name"]) in referenced}
+        self.assertEqual(len(issued), 25)
         for ns, signer in (("prt-iori", "iori-environment-withdrawal-permit"),
                            ("prt-kaname", "kaname-environment-withdrawal-receipt")):
             leaf, = [x for x in system if x["kind"] == "Certificate" and x["spec"].get("commonName") == signer]
