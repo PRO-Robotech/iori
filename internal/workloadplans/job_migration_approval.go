@@ -10,8 +10,8 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/PRO-Robotech/corelib/db/pgfault"
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/PRO-Robotech/iori/internal/dbordereffect"
 	"github.com/PRO-Robotech/iori/internal/jobledger"
@@ -181,9 +181,8 @@ func findJobMigrationApproval(ctx context.Context, tx pgx.Tx, selection JobPlanS
 }
 
 func jobMigrationApprovalWriteError(err error) error {
-	var pgErr *pgconn.PgError
-	if errors.As(err, &pgErr) && pgErr.Code == "23514" {
-		switch pgErr.ConstraintName {
+	if fault := pgfault.Classify(err); fault.Is(pgfault.Check) {
+		switch fault.Constraint {
 		case "migration_approval_plan_conflict":
 			return ErrJobMigrationApprovalConflict
 		case "migration_approval_expired":

@@ -8,8 +8,8 @@ import (
 	"errors"
 	"time"
 
+	"github.com/PRO-Robotech/corelib/db/pgfault"
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 )
 
 const ResultRetired = "retired"
@@ -143,11 +143,11 @@ func (s *Store) CompleteEnvironmentDeletion(ctx context.Context, intent Environm
 }
 
 func retirementError(err error) error {
-	var pgErr *pgconn.PgError
-	if !errors.As(err, &pgErr) || pgErr.Code != "23514" || pgErr.SchemaName != "iori" {
+	fault, schema := schemaFault(err)
+	if !fault.Is(pgfault.Check) || schema != "iori" {
 		return err
 	}
-	switch pgErr.ConstraintName {
+	switch fault.Constraint {
 	case "discard_environment_not_found":
 		return ErrNotFound
 	case "retirement_revision_changed":

@@ -9,8 +9,8 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/PRO-Robotech/corelib/db/pgfault"
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/PRO-Robotech/iori/internal/registrationversion"
 )
@@ -75,8 +75,7 @@ func insertVaultRegistrationReceipt(ctx context.Context, tx pgx.Tx, receipt Vaul
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
-	var postgres *pgconn.PgError
-	if errors.As(err, &postgres) && postgres.ConstraintName == "vault_registration_request_key" {
+	if pgfault.Classify(err).Constraint == "vault_registration_request_key" {
 		return nil, ErrIdempotencyConflict
 	}
 	if err != nil {

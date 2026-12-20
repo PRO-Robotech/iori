@@ -8,8 +8,8 @@ import (
 	"context"
 	"errors"
 
+	"github.com/PRO-Robotech/corelib/db/pgfault"
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 )
 
 const (
@@ -60,9 +60,9 @@ func (s *Store) DeleteEnvironmentReservation(ctx context.Context, request Reserv
 			OwnerAccountID: request.OwnerAccountID,
 		}
 		if err := writeReceipt(ctx, tx, *receipt, request.RequestID, nil); err != nil {
-			var pgErr *pgconn.PgError
-			if errors.As(err, &pgErr) && pgErr.Code == "23514" && pgErr.SchemaName == "iori" {
-				switch pgErr.ConstraintName {
+			fault, schema := schemaFault(err)
+			if fault.Is(pgfault.Check) && schema == "iori" {
+				switch fault.Constraint {
 				case "discard_environment_not_found":
 					return false, ErrNotFound
 				case "discard_environment_ineligible":

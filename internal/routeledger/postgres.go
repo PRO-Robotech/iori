@@ -9,6 +9,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/PRO-Robotech/corelib/db/pgfault"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -421,8 +422,7 @@ func (s *Store) closeFence(ctx context.Context, scope Scope, fence Fence, author
 				(scope_key, target_key, scope, generation, revision, targets_digest, controller_id, opened, edge_version, pool)
 				VALUES ($1, $2, $3, $4, $5, $6, $7, false, 1, '[]'::jsonb)`
 			_, err := tx.Exec(ctx, insert, key.id, target, key.scope, fence.Generation, fence.Revision, fence.TargetsDigest, fence.ControllerID)
-			var sqlErr *pgconn.PgError
-			if errors.As(err, &sqlErr) && sqlErr.Code == "23505" && sqlErr.ConstraintName == "routes_target_key_key" {
+			if fault := pgfault.Classify(err); fault.Is(pgfault.Unique) && fault.Constraint == "routes_target_key_key" {
 				return FenceState{}, ErrConflict
 			}
 			return FenceState{Fence: fence, EdgeVersion: 1}, err

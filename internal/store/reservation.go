@@ -7,8 +7,8 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/PRO-Robotech/corelib/db/pgfault"
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 )
 
 const (
@@ -152,15 +152,15 @@ func reservationInsertError(resource string, err error) error {
 	if err == nil {
 		return nil
 	}
-	var pgErr *pgconn.PgError
-	if errors.As(err, &pgErr) {
-		if pgErr.Code == "23505" && pgErr.SchemaName == "iori" {
-			switch pgErr.ConstraintName {
+	fault, schema := schemaFault(err)
+	if fault.FromDatabase() {
+		if fault.Is(pgfault.Unique) && schema == "iori" {
+			switch fault.Constraint {
 			case "applications_account_id_project_id_name_key", "environments_account_id_project_id_application_id_name_key":
 				return ErrNameConflict
 			}
 		}
-		if pgErr.Code == "23514" && pgErr.ConstraintName == resource+"_reservation_limit" {
+		if fault.Is(pgfault.Check) && fault.Constraint == resource+"_reservation_limit" {
 			return ErrResourceLimit
 		}
 	}

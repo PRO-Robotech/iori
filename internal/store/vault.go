@@ -12,8 +12,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/PRO-Robotech/corelib/db/pgfault"
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/PRO-Robotech/iori/internal/registrationversion"
 )
@@ -419,9 +419,9 @@ func requireVaultItemUnused(ctx context.Context, tx pgx.Tx, address Address, kin
 }
 
 func vaultWriteError(action string, err error) error {
-	var postgres *pgconn.PgError
-	if errors.As(err, &postgres) && postgres.Code == "23505" && postgres.SchemaName == "iori" {
-		switch postgres.ConstraintName {
+	fault, schema := schemaFault(err)
+	if fault.Is(pgfault.Unique) && schema == "iori" {
+		switch fault.Constraint {
 		case "vault_item_live_name":
 			return ErrNameConflict
 		case "vault_intent_active_slot":

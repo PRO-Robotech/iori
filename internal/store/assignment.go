@@ -10,9 +10,9 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/PRO-Robotech/corelib/db/pgfault"
 	"github.com/PRO-Robotech/corelib/ids"
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 )
@@ -136,9 +136,8 @@ func assignmentWriteError(err error) error {
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrNotFound
 	}
-	var dbErr *pgconn.PgError
-	if errors.As(err, &dbErr) && dbErr.Code == "23514" {
-		switch dbErr.ConstraintName {
+	if fault := pgfault.Classify(err); fault.Is(pgfault.Check) {
+		switch fault.Constraint {
 		case "assignment_generation_cas", "trusted_build_transition_basis":
 			return ErrAssignmentConflict
 		case "assignment_revision_cas":

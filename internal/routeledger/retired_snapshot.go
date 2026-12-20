@@ -6,11 +6,10 @@ package routeledger
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"time"
 
+	"github.com/PRO-Robotech/corelib/db/pgfault"
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/PRO-Robotech/iori/internal/store"
 )
@@ -76,8 +75,7 @@ func (s *RetiredStore) CaptureRetired(ctx context.Context, query RetiredQuery, s
 		var payload []byte
 		if err := tx.QueryRow(ctx, capture, s.key.id, s.key.scope, query.Generation, query.Revision, query.RemovedAtRevision,
 			query.TargetsDigest, snapshotID, controllerID).Scan(&payload); err != nil {
-			var databaseError *pgconn.PgError
-			if errors.As(err, &databaseError) && databaseError.Code == "23505" {
+			if pgfault.Classify(err).Is(pgfault.Unique) {
 				return false, ErrConflict
 			}
 			return false, err

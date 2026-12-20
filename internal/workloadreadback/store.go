@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/PRO-Robotech/corelib/db/pgfault"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -156,8 +157,7 @@ func putSnapshot(ctx context.Context, tx pgx.Tx, snapshot effectreadback.Workloa
 			assignment_generation, spec_revision, protected_targets_digest, snapshot_id) DO NOTHING`
 	tag, err := tx.Exec(ctx, insert, args...)
 	if err != nil {
-		var pgErr *pgconn.PgError
-		if errors.As(err, &pgErr) && pgErr.Code == "23514" && pgErr.ConstraintName == "workload_snapshot_retained" {
+		if fault := pgfault.Classify(err); fault.Is(pgfault.Check) && fault.Constraint == "workload_snapshot_retained" {
 			return ErrSnapshotTooOld
 		}
 		return errSnapshotStore

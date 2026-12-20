@@ -10,8 +10,8 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/PRO-Robotech/corelib/db/pgfault"
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 )
 
 const (
@@ -203,9 +203,8 @@ func readBarrierReceipt(ctx context.Context, tx pgx.Tx, guard string, args ...an
 }
 
 func barrierStoreError(err error) error {
-	var dbErr *pgconn.PgError
-	if errors.As(err, &dbErr) && dbErr.Code == "23514" {
-		switch dbErr.ConstraintName {
+	if fault := pgfault.Classify(err); fault.Is(pgfault.Check) {
+		switch fault.Constraint {
 		case "barrier_current_controller":
 			return ErrNotFound
 		case "barrier_current_prerequisites", "trusted_build_transition_basis":

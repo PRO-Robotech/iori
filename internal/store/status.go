@@ -10,8 +10,8 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/PRO-Robotech/corelib/db/pgfault"
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/PRO-Robotech/iori/internal/workloadusage/contract"
 )
@@ -185,9 +185,8 @@ func readStatusReceipt(ctx context.Context, tx pgx.Tx, guard string, args ...any
 }
 
 func statusStoreError(err error) error {
-	var dbErr *pgconn.PgError
-	if errors.As(err, &dbErr) && dbErr.Code == "23514" {
-		switch dbErr.ConstraintName {
+	if fault := pgfault.Classify(err); fault.Is(pgfault.Check) {
+		switch fault.Constraint {
 		case "status_current_controller":
 			return ErrNotFound
 		case "status_barrier_required":

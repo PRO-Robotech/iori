@@ -5,8 +5,8 @@ package jobissuance
 
 import (
 	"context"
-	"errors"
 
+	"github.com/PRO-Robotech/corelib/db/pgfault"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -108,8 +108,7 @@ func (s *NativePostgres) Record(ctx context.Context, attempt Attempt) (Receipt, 
 		}
 		return true, admitNativeReceiptAccess(ctx, tx, nativeReceiptWriteAccess)
 	})
-	var pgErr *pgconn.PgError
-	if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+	if pgfault.Classify(err).Is(pgfault.Unique) {
 		return Receipt{}, ErrConflict
 	}
 	if err != nil || ctx.Err() != nil {

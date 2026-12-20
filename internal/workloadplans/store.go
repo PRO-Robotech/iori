@@ -13,6 +13,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/PRO-Robotech/corelib/dbready"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -132,12 +133,9 @@ func pingPlanPool(ctx context.Context, ping func(context.Context) error, attempt
 func retryablePlanConnection(err error) bool {
 	var serverErr *pgconn.PgError
 	if errors.As(err, &serverErr) {
-		switch serverErr.Code {
-		case "57P01", "57P02", "57P03", "53300", "08001", "08006":
-			return true
-		default:
-			return false
-		}
+		// Only server failures use the shared startup policy. The plan
+		// reader also retries SQL connection loss and handles DNS separately.
+		return dbready.IsNotReady(serverErr) || serverErr.Code == "08001" || serverErr.Code == "08006"
 	}
 	// CNPG can create its writer Service after the controller starts.
 	var dnsErr *net.DNSError

@@ -11,8 +11,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/PRO-Robotech/corelib/db/pgfault"
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 )
 
 const (
@@ -324,9 +324,8 @@ func saveConfirmation(ctx context.Context, tx pgx.Tx, request ConfirmationReques
 		err = writeNativeConfirmation(ctx, tx, receipt, request.RequestID, binding.NativeSourceVersion.UTC())
 	}
 	if err != nil {
-		var pgErr *pgconn.PgError
-		if errors.As(err, &pgErr) && pgErr.Code == "23514" {
-			switch pgErr.ConstraintName {
+		if fault := pgfault.Classify(err); fault.Is(pgfault.Check) {
+			switch fault.Constraint {
 			case "registration_proof_binding", "registration_native_version_binding":
 				return nil, ErrProofConflict
 			case "registration_native_creator":

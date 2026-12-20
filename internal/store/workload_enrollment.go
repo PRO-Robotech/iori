@@ -12,9 +12,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/PRO-Robotech/corelib/db/pgfault"
 	"github.com/PRO-Robotech/corelib/ids"
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/registrationversion"
@@ -293,18 +293,15 @@ func workloadEnrollmentWriteError(err error) error {
 	if err == nil {
 		return nil
 	}
-	var pgErr *pgconn.PgError
-	if errors.As(err, &pgErr) {
-		switch pgErr.ConstraintName {
-		case "workload_enrollment_expiry", "workload_enrollment_distinct_operations":
-			return ErrWorkloadEnrollmentInvalid
-		case "workload_enrollment_registration":
-			return ErrProofConflict
-		case "workload_enrollment_cas", "workload_enrollment_service_account_unique",
-			"workload_enrollment_subject_match", "workload_enrollment_service_account_operation_unique",
-			"workload_enrollment_client_unique", "workload_enrollment_issue_unique":
-			return ErrWorkloadEnrollmentConflict
-		}
+	switch pgfault.Classify(err).Constraint {
+	case "workload_enrollment_expiry", "workload_enrollment_distinct_operations":
+		return ErrWorkloadEnrollmentInvalid
+	case "workload_enrollment_registration":
+		return ErrProofConflict
+	case "workload_enrollment_cas", "workload_enrollment_service_account_unique",
+		"workload_enrollment_subject_match", "workload_enrollment_service_account_operation_unique",
+		"workload_enrollment_client_unique", "workload_enrollment_issue_unique":
+		return ErrWorkloadEnrollmentConflict
 	}
 	return fmt.Errorf("record workload enrollment: %w", err)
 }

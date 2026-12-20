@@ -9,9 +9,9 @@ import (
 	"errors"
 	"time"
 
+	"github.com/PRO-Robotech/corelib/db/pgfault"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/PRO-Robotech/iori/internal/store"
 )
@@ -181,8 +181,7 @@ func activeError(err error) error {
 	case errors.Is(err, ErrStale):
 		return ErrStale
 	default:
-		var sqlError *pgconn.PgError
-		if errors.As(err, &sqlError) && sqlError.Code == "23505" {
+		if pgfault.Classify(err).Is(pgfault.Unique) {
 			return ErrConflict
 		}
 		return ErrUnavailable

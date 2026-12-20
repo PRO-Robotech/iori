@@ -9,8 +9,8 @@ import (
 	"slices"
 	"time"
 
+	"github.com/PRO-Robotech/corelib/db/pgfault"
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 )
 
 var (
@@ -113,9 +113,8 @@ func (s *Store) Replace(ctx context.Context, request ReplaceRequest, decide func
 		return true, err
 	})
 	if err != nil {
-		var pgErr *pgconn.PgError
-		if errors.As(err, &pgErr) && pgErr.Code == "23514" {
-			switch pgErr.ConstraintName {
+		if fault := pgfault.Classify(err); fault.Is(pgfault.Check) {
+			switch fault.Constraint {
 			case "trusted_build_transition_open":
 				return nil, ErrTrustedBuildTransition
 			case "trusted_build_policy_current":
@@ -229,10 +228,9 @@ func saveRevision(ctx context.Context, tx pgx.Tx, address Address, base, revisio
 	_, err := tx.Exec(ctx, insertRevision, append(address.args(), revision, snapshot.NormalizationVersion,
 		createdAt, snapshot.Digest, snapshot.Spec, snapshot.ComponentFingerprints)...)
 	if err != nil {
-		var dbErr *pgconn.PgError
-		if errors.As(err, &dbErr) && dbErr.Code == "23514" && dbErr.ConstraintName == "vault_binding_available" {
+		if fault := pgfault.Classify(err); fault.Is(pgfault.Check) && fault.Constraint == "vault_binding_available" {
 			var fields []string
-			if err := json.Unmarshal([]byte(dbErr.Detail), &fields); err == nil && len(fields) == 4 {
+			if err := json.Unmarshal([]byte(fault.Detail), &fields); err == nil && len(fields) == 4 {
 				return &VaultBindingUnavailableError{Kind: fields[0], ItemID: fields[1], Version: fields[2], Key: fields[3]}
 			}
 			return ErrVaultBindingUnavailable
@@ -246,15 +244,14 @@ func saveRevision(ctx context.Context, tx pgx.Tx, address Address, base, revisio
 		DO UPDATE SET revision = EXCLUDED.revision WHERE h.revision = $6`
 	tag, err := tx.Exec(ctx, advance, append(address.args(), revision, base)...)
 	if err != nil {
-		var dbErr *pgconn.PgError
-		if errors.As(err, &dbErr) && dbErr.Code == "23514" {
-			switch dbErr.ConstraintName {
+		if fault := pgfault.Classify(err); fault.Is(pgfault.Check) {
+			switch fault.Constraint {
 			case "trusted_build_transition_open":
 				return ErrTrustedBuildTransition
 			case "route_retirement_limit":
 				return ErrRouteRetirementLimit
 			case "job_run_key_conflict":
-				return &RunKeyConflictError{ComponentID: dbErr.Detail}
+				return &RunKeyConflictError{ComponentID: fault.Detail}
 			case "database_requests_immutable":
 				return ErrDatabaseRequestsImmutable
 			}
