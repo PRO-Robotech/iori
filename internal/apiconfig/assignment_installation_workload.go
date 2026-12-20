@@ -71,6 +71,7 @@ type loadedAssignmentInstallationWorkload struct {
 	databaseOrderAudit      *assignmentDatabaseOrderAuditReader
 	databaseOpenBaoAudit    *assignmentDatabaseOpenBaoAuditReader
 	databaseWriterSessions  *activeDatabaseWriterSessions
+	databaseEnrollments     *databaseEnrollmentDirectory
 	deploymentCredential    kubeobserve.CredentialProvider
 	effectCredential        kubeobserve.CredentialProvider
 	federationCredential    kubeobserve.CredentialProvider
@@ -257,8 +258,17 @@ func (w *loadedAssignmentInstallationWorkload) factory(ctx context.Context, cfg 
 	var reconcileDatabase func(context.Context, fenceproof.Address) error
 	var openDatabase func(context.Context, fenceproof.Address, int64, int64) (assignmentcontroller.InstallationDatabaseSession, error)
 	if registry != nil {
+		if dir := cfg.DatabaseOrderDirectory; dir != nil && dir.PublicationPeer != nil {
+			w.databaseEnrollments = w.newDatabaseEnrollmentDirectory(registry)
+		}
 		enroll := func(ctx context.Context, address fenceproof.Address) (dborderbridge.ConfirmedScopeEnrollment, error) {
-			return w.reconcileDatabaseOrderScope(ctx, registry, address)
+			confirmed, err := w.reconcileDatabaseOrderScope(ctx, registry, address)
+			if err == nil && w.databaseEnrollments != nil {
+				// Enrollment precedes the writer. Waiting for a provider here
+				// would make the first OpenBao namespace impossible to create.
+				err = w.databaseEnrollments.remember(ctx, confirmed)
+			}
+			return confirmed, err
 		}
 		reconcileDatabase = func(ctx context.Context, address fenceproof.Address) error {
 			_, err := enroll(ctx, address)

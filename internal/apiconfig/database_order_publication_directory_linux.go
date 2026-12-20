@@ -80,6 +80,7 @@ func (d databasePublicationDirectory) attach(server *http.Server) error {
 	other := server.Handler
 	server.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.RequestURI == dborderbridge.NativePublicationConfirmationPath || r.RequestURI == kindidentity.BaoDatabasePublicationActivationPath ||
+			r.RequestURI == kindidentity.BaoDatabaseControllerWorkPath || r.RequestURI == kindidentity.BaoDatabaseEnrollmentConfirmationPath ||
 			databaseOwnerPeerIdentity(d.peer.PeerURI, d.peer.PeerSPKI, r.TLS) {
 			d.serve(w, r)
 			return
@@ -101,6 +102,10 @@ func (d databasePublicationDirectory) serve(w http.ResponseWriter, r *http.Reque
 	limit := int64(dborderbridge.NativePublicationConfirmationLimit)
 	switch r.RequestURI {
 	case dborderbridge.NativePublicationConfirmationPath:
+	case kindidentity.BaoDatabaseControllerWorkPath:
+		limit = kindidentity.BaoDatabaseControllerWorkLimit
+	case kindidentity.BaoDatabaseEnrollmentConfirmationPath:
+		limit = kindidentity.BaoDatabaseEnrollmentConfirmationLimit
 	case kindidentity.BaoDatabasePublicationActivationPath:
 		if d.writers.activation == nil {
 			w.WriteHeader(http.StatusForbidden)
@@ -142,6 +147,10 @@ func (d databasePublicationDirectory) serve(w http.ResponseWriter, r *http.Reque
 		defer func() { <-d.slots }()
 	default:
 		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	if r.RequestURI == kindidentity.BaoDatabaseControllerWorkPath || r.RequestURI == kindidentity.BaoDatabaseEnrollmentConfirmationPath {
+		d.serveEnrollment(ctx, w, r, raw, started)
 		return
 	}
 	if r.RequestURI == kindidentity.BaoDatabasePublicationActivationPath {

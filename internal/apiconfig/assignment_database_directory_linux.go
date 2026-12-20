@@ -37,6 +37,7 @@ func (w *loadedAssignmentInstallationWorkload) openAssignmentDatabaseDirectory(c
 	if err != nil {
 		return nil, err
 	}
+	sessions.enrollments = w.databaseEnrollments
 	if profile.PublicationActivation != nil {
 		if profile.PublicationPeer == nil {
 			return nil, dborderowner.ErrInvalid

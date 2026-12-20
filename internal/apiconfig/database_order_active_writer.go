@@ -23,6 +23,7 @@ import (
 type activeDatabaseWriterSessions struct {
 	installationID string
 	activation     *assignmentDatabasePublicationActivation
+	enrollments    *databaseEnrollmentDirectory
 	mu             sync.Mutex
 	current        *activeDatabaseWriterSession
 }
