@@ -43,6 +43,7 @@ type RuntimeConfig struct {
 	ScopedObservation         *scopedObservationAPIConfig       `json:"scopedObservation,omitempty"`
 	DatabaseRequests          []apiruntime.DatabaseRequestOffer `json:"databaseRequests,omitempty"`
 	DatabaseOrderStatus       *databaseOrderStatusConfig        `json:"databaseOrderStatus,omitempty"`
+	DatabaseMigration         *databaseMigrationConfig          `json:"databaseMigration,omitempty"`
 	ApplicationMetrics        *applicationMetricsConfig         `json:"applicationMetrics,omitempty"`
 	WorkloadUsage             *workloadUsageConfig              `json:"workloadUsage,omitempty"`
 	EnvironmentWithdrawal     *environmentWithdrawalConfig      `json:"environmentWithdrawal,omitempty"`
@@ -395,6 +396,11 @@ func (c Config) LoadRuntime() (apiruntime.Config, error) {
 	}
 	if result.VaultKeys, err = loadRing(c.VaultDigestKeys, vaultinput.NewKeyRing); err != nil {
 		return apiruntime.Config{}, fmt.Errorf("configure vaultDigestKeys: %w", err)
+	}
+	if migration := runtime.DatabaseMigration; migration != nil {
+		if result.DatabaseMigration, err = migration.load(c); err != nil {
+			return apiruntime.Config{}, fmt.Errorf("load runtime.databaseMigration: %w", err)
+		}
 	}
 	return result, nil
 }

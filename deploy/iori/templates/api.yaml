@@ -20,6 +20,7 @@
 {{- if $api.enabled }}
 {{- $singleReleaseKind := include "iori.singleReleaseKindDatabase" . }}
 {{- $databaseStatus := include "iori.databaseOrderStatusTransport" . | mustFromJson }}
+{{- $databaseMigration := include "iori.apiDatabaseMigrationEnabled" . }}
 {{- $cliLogin := include "iori.apiCLILogin" . | fromJson }}
 {{- $identity := dict "root" . "cliLogin" $cliLogin }}
 {{- $runtimeKeys := include "iori.apiOpenBaoKeys" $identity | fromJson }}
@@ -207,6 +208,9 @@ spec:
             - name: material
               mountPath: /var/run/iori/api
               readOnly: true
+            {{- if $databaseMigration }}
+            - {name: database-migration-approval, mountPath: {{ include "iori.apiDatabaseMigrationMount" . }}, readOnly: true}
+            {{- end }}
             {{- list $agent.mount | toYaml | nindent 12 }}
             {{- if $cliLogin }}
             {{- range $mode := $cliLogin.modes }}
@@ -241,11 +245,14 @@ spec:
             failureThreshold: 2
       volumes:
         {{- if and (get (.Values.nativeJobs | default dict) "enabled") (include "iori.nativeJobsEnabled" .) }}
-        {{- include "iori.nativeJobPublicPinsVolume" (dict "root" . "databaseStatus" $databaseStatus) | nindent 8 }}
+        {{- include "iori.nativeJobPublicPinsVolume" (dict "root" . "databaseStatus" $databaseStatus "databaseMigration" $databaseMigration) | nindent 8 }}
         {{- else if $databaseStatus }}
         {{- include "iori.databaseOrderStatusPublicPinsVolume" . | nindent 8 }}
         {{- else if include "iori.useProjectedPins" . }}
         {{- include "iori.projectedPinVolume" . | nindent 8 }}
+        {{- end }}
+        {{- if $databaseMigration }}
+        {{- include "iori.apiDatabaseMigrationVolume" . | nindent 8 }}
         {{- end }}
         {{- $agent.volumes | toYaml | nindent 8 }}
         {{- if $singleReleaseKind }}

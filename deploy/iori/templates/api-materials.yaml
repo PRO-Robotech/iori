@@ -170,6 +170,17 @@
   {{- $_ := set $nativeWorkloads "jobTargetId" "native-jobs" }}
   {{- $_ := set $proofs "keys" (append $proofs.keys (include "iori.nativeJobProof" . | mustFromJson)) }}
 {{- end }}
+{{- $runtime := get $config "runtime" | default dict }}
+{{- if hasKey $runtime "databaseMigration" }}
+  {{- fail "the installed CNPG migration profile owns runtime.databaseMigration" }}
+{{- end }}
+{{- if include "iori.apiDatabaseMigrationEnabled" . }}
+  {{- if not (and $databaseStatus (include "iori.vaultProjectionProofInProxy" .) (eq $nativeWorkloads.jobTargetId "native-jobs")
+                  (eq (dig "runtime" "workloadEnrollment" "vaultAudience" "" $config) "https://openbao.prt-openbao.svc.cluster.local:8200/workload")) }}
+    {{- fail "database migration approvals require the installed database provider, Job plan owner and workload audience" }}
+  {{- end }}
+  {{- $_ := set $runtime "databaseMigration" (include "iori.apiDatabaseMigrationRuntime" . | mustFromJson) }}
+{{- end }}
 {{- range $field, $key := include "iori.kindRuntimeRings" . | fromJson }}
   {{- $file := printf "%s-v1.key" $key }}
   {{- if hasKey $config $field }}

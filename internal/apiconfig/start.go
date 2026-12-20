@@ -73,6 +73,11 @@ func (config Config) openRuntime(ctx context.Context, owners InstalledAuthoritie
 	if err != nil {
 		return nil, nil, err
 	}
+	defer func() {
+		if err != nil {
+			loaded.DatabaseMigration.Close()
+		}
+	}()
 	loaded.Vault, err = config.LoadVaultRuntime()
 	if err != nil {
 		return nil, nil, fmt.Errorf("configure Vault profile: %w", err)
@@ -213,6 +218,7 @@ func (config Config) openRuntime(ctx context.Context, owners InstalledAuthoritie
 		return nil, nil, err
 	}
 	return runtime, func() error {
+		defer loaded.DatabaseMigration.Close()
 		defer manifests.Close()
 		defer evidence.Close()
 		err := errors.Join(runtime.Close(), effectReader.Close(), closeScoped())

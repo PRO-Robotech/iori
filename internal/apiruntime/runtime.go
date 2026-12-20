@@ -28,6 +28,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/applicationpublish"
 	"github.com/PRO-Robotech/iori/internal/appmetrics"
 	"github.com/PRO-Robotech/iori/internal/cliportal"
+	"github.com/PRO-Robotech/iori/internal/dbmigrationapi"
 	"github.com/PRO-Robotech/iori/internal/fenceproof"
 	"github.com/PRO-Robotech/iori/internal/ingresslogs"
 	"github.com/PRO-Robotech/iori/internal/kanameregistry"
@@ -135,6 +136,7 @@ type Config struct {
 	IngressLogs              *ingresslogs.Client
 	WorkloadLogs             *ingresslogs.Client
 	DatabaseOrderStatus      service.DatabaseOrderStatusReader
+	DatabaseMigration        *dbmigrationapi.Config
 	ScopedObservationSlots   []apigrpc.ScopedObservationSlot
 	ScopedObservationGuards  []apiserver.ScopedObservationGuard
 	ProjectionMetadataSlots  []apiserver.ProjectionMetadataSlot

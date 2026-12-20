@@ -74,6 +74,7 @@ class KindCNPGMigrationRenderTests(database.KindNativeDatabaseRenderTests):
                        for row in [config.get("allowedCallers", {}).get("migrationStageIssuer")] if row]
             self.assertEqual(callers, [{"uri": "spiffe://iori-kind.local/ns/prt-openbao/sa/openbao-platform-database",
                                         "spkiSha256": database.pin("openbao-platform-database-client")}] if enabled else [])
+        self.assert_api_migration_approval(old, active)
         grant_role = ("Role", "iori-cnpg-material-grants")
         slots = [f"iori-cnpg-material-slot-{i:x}" for i in range(16)]
         expected_rules = [
@@ -113,6 +114,42 @@ class KindCNPGMigrationRenderTests(database.KindNativeDatabaseRenderTests):
             guards = [active[kind, name] for name in names
                       for kind in ("ValidatingAdmissionPolicy", "ValidatingAdmissionPolicyBinding")]
             (Path(directory) / "migration-guards.json").write_text(json.dumps(guards))
+
+    def assert_api_migration_approval(self, old, active):
+        config_key = "ConfigMap", "iori-api-config"
+        deploy_key = "Deployment", "iori-api"
+        mount = "/var/run/iori/database-migration-approval"
+        volume = "database-migration-approval"
+        signer = "tls-iori-api-migration-approval-signer"
+        old_runtime = json.loads(old[config_key]["data"]["config.json"])["runtime"]
+        api_runtime = json.loads(active[config_key]["data"]["config.json"])["runtime"]
+        self.assertNotIn("databaseMigration", old_runtime)
+        self.assertEqual(api_runtime["databaseMigration"], {
+            "signingSeedFile": f"{mount}/migration-approval.seed",
+            "approvalPeerSpkiSha256File": "/var/run/iori/public-pins/iori-proxy-server.spki.sha256",
+        })
+        old_pod = old[deploy_key]["spec"]["template"]["spec"]
+        pod = active[deploy_key]["spec"]["template"]["spec"]
+        self.assertNotIn(signer, json.dumps(old_pod))
+        volumes = {doc["name"]: doc for doc in pod["volumes"]}
+        self.assertEqual(volumes[volume], {"name": volume, "projected": {
+            "defaultMode": 288,
+            "sources": [{"secret": {"name": signer, "items": [{"key": "tls.key", "path": "migration-approval.seed"}]}}],
+        }})
+        self.assertEqual([v["name"] for v in pod["volumes"] if signer in json.dumps(v)], [volume])
+        api, = pod["containers"]
+        self.assertEqual(api["name"], "iori-api")
+        self.assertIn({"name": volume, "mountPath": mount, "readOnly": True}, api["volumeMounts"])
+        self.assertTrue(pod["initContainers"])
+        for init in pod["initContainers"]:
+            with self.subTest(init=init["name"]):
+                for item in init.get("volumeMounts", []):
+                    self.assertNotEqual(item["mountPath"], mount)
+                    self.assertNotIn(signer, json.dumps(volumes[item["name"]]))
+        pins = volumes["iori-public-pins"]
+        self.assertIn({"configMap": {"name": "iori-d5-certificates-public", "items": [
+            {"key": "iori-proxy-server.spki.sha256", "path": "iori-proxy-server.spki.sha256"},
+        ]}}, pins["projected"]["sources"])
 
     def assert_migration_proof(self, old, active):
         def controller_directory(resources):

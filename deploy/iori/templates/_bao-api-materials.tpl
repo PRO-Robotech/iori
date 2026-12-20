@@ -116,11 +116,6 @@
 - secret:
     name: {{ include "iori.baoCertificateSecret" "api-route-proof" }}
     items: [{key: tls.key, path: api-route-proof.seed}]
-{{- if and (.Values.nativeJobs | default dict).enabled (dig "nativeEnrollment" "migration" (dict) (.Values.databaseOrder | default dict)) }}
-- secret:
-    name: tls-iori-api-migration-approval-signer
-    items: [{key: tls.key, path: migration-approval.seed}]
-{{- end }}
 {{- end -}}
 
 {{- define "iori.validateApiBaoInputs" -}}
