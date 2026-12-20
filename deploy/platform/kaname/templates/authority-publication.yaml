@@ -1,20 +1,22 @@
 {{- if ne (toString .Values.kaname.replicas) "1" -}}
   {{- fail "Initial publication requires exactly one Kaname replica" -}}
 {{- end -}}
-{{- $digestImage := `^[^@[:space:]]+@sha256:[a-f0-9]{64}$` -}}
-{{- range $name, $image := dict "adapterImage" .Values.adapterImage "database.image" .Values.database.image "kaname.image" .Values.kaname.image -}}
+{{- $digestImage := "^[^@[:space:]]+@sha256:[a-f0-9]{64}$" -}}
+{{- range $name, $image := dict "database.image" .Values.database.image "kaname.image" .Values.kaname.image -}}
   {{- if not (and (kindIs "string" $image) (regexMatch $digestImage $image)) -}}
     {{- fail (printf "Initial publication requires %s to be pinned by image digest" $name) -}}
   {{- end -}}
 {{- end -}}
-{{- $profile := "initial-full-pod-v2" -}}
-{{- $receipt := "kaname-publication-receipt" -}}
+{{- $profile := "kaname-model-installation/v1" -}}
 {{- $serviceAccount := "kaname" -}}
 {{- $migrationVersion := required "missing files/migration-version" (.Files.Get "files/migration-version") -}}
-{{- $manifests := include "iori.kaname.authorityDelivery" . | mustFromJson -}}
+{{- if not (regexMatch "^[0-9]{14}$" (trim $migrationVersion)) -}}
+  {{- fail "Kaname installation requires a current migration-version" -}}
+{{- end -}}
+{{- $manifestSHA := include "iori.kaname.authorityDelivery" . | sha256sum -}}
 {{- $delivery := dict "profile" $profile "kanameImage" .Values.kaname.image "databaseImage" .Values.database.image
-    "manifests" $manifests "migrationVersion" $migrationVersion "adapterImage" .Values.adapterImage -}}
-{{- $fingerprint := printf "sha256:%s" ($delivery | mustToJson | sha256sum) -}}
+    "manifestSha256" $manifestSHA "migrationHead" (trim $migrationVersion | int64) | mustToJson -}}
+{{- $fingerprint := printf "sha256:%s" ($delivery | sha256sum) -}}
 {{- $annotations := dict "kaname.cloud/publication-profile" $profile "kaname.cloud/publication-delivery-fingerprint" $fingerprint
     "meta.helm.sh/release-name" .Release.Name "meta.helm.sh/release-namespace" .Release.Namespace -}}
 apiVersion: v1
@@ -22,18 +24,25 @@ kind: ConfigMap
 metadata:
   name: kaname-publication-owner
   namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/managed-by: Helm
+  annotations: {{- $annotations | toYaml | nindent 4 }}
 immutable: true
 data:
   migration-version: {{ $migrationVersion | quote }}
+  delivery.json: {{ $delivery | quote }}
+{{- range $name := list "kaname-model-database" "kaname-publication-receipt" }}
 ---
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: {{ $receipt }}
-  namespace: {{ .Release.Namespace }}
+  name: {{ $name }}
+  namespace: {{ $.Release.Namespace }}
   labels:
     app.kubernetes.io/managed-by: Helm
   annotations: {{- $annotations | toYaml | nindent 4 }}
+data: {}
+{{- end }}
 ---
 apiVersion: v1
 kind: ServiceAccount
@@ -45,25 +54,37 @@ automountServiceAccountToken: false
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
-  name: {{ $receipt }}
+  name: kaname-publication-controller
   namespace: {{ .Release.Namespace }}
 rules:
   - apiGroups: [""]
     resources: [configmaps]
-    resourceNames: [{{ $receipt }}]
-    verbs: [get, update]
+    resourceNames: [kaname-model-database, kaname-publication-receipt]
+    verbs: [get, patch]
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [kaname-publication-owner, kaname-authority-delivery, bao-certificates-public, iori-kind-identity]
+    verbs: [get]
+  - apiGroups: [postgresql.cnpg.io]
+    resources: [clusters]
+    resourceNames: [kaname-postgres]
+    verbs: [get]
+  - apiGroups: [apps]
+    resources: [deployments]
+    resourceNames: [kaname]
+    verbs: [get]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
-  name: {{ $receipt }}
+  name: kaname-publication-controller
   namespace: {{ .Release.Namespace }}
-roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $receipt }}}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: kaname-publication-controller}
 subjects:
-  - {kind: ServiceAccount, name: {{ $serviceAccount }}, namespace: {{ .Release.Namespace }}}
+  - {kind: ServiceAccount, name: openbao-platform-controller, namespace: prt-openbao}
 ---
 {{- $installation := dict "root" . "annotations" $annotations "serviceAccount" $serviceAccount
-    "adapterImage" .Values.adapterImage "kindIdentity" true "environmentWithdrawal" true -}}
-{{- $subchart := required "the standalone Kaname chart dependency is required" .Subcharts.kaname -}}
+    "manifestSHA256" $manifestSHA "kindIdentity" true "environmentWithdrawal" true -}}
+{{- $subchart := required "the Kaname chart dependency is required" .Subcharts.kaname -}}
 {{- $template := dict "BasePath" (printf "%s/charts/kaname/templates" (trimSuffix "/templates" .Template.BasePath)) -}}
 {{ include "kaname-installation.apiDeployment" (merge (dict "Installation" $installation "Template" $template) $subchart) | nindent 0 }}

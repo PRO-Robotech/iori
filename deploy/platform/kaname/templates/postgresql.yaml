@@ -20,7 +20,7 @@
     {{- fail "database.certificates must use the installed kaname-postgres cert-manager Secrets" -}}
   {{- end -}}
 {{- end -}}
-{{- $profiles := dict "kaname-postgres-runtime" "kaname_runtime" "kaname-postgres-writer" "kaname_role_writer" -}}
+{{- $profiles := dict "kaname-postgres-runtime" "kaname_runtime" "kaname-postgres-writer" "kaname_role_writer" "kaname-postgres-publication-reader" "kaname_publication_reader" -}}
   {{- range $password := $db.passwords -}}
     {{- if not (and (kindIs "string" $password) (eq $password "")) -}}
       {{- fail "Kind Kaname PostgreSQL uses client certificates; leave database.passwords empty" -}}
@@ -42,7 +42,11 @@ kind: Cluster
 metadata:
   name: kaname-postgres
   namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/managed-by: Helm
   annotations:
+    meta.helm.sh/release-name: {{ .Release.Name | quote }}
+    meta.helm.sh/release-namespace: {{ .Release.Namespace | quote }}
     helm.sh/resource-policy: keep
 spec:
   imageName: {{ $db.image | quote }}
@@ -59,6 +63,9 @@ spec:
       encoding: UTF8
       localeCollate: en_US.utf8
       localeCType: en_US.utf8
+      postInitApplicationSQL:
+        - |-
+{{ required "missing publication reader bootstrap SQL" (.Files.Get "files/publication-reader.sql") | indent 12 }}
   postgresql:
     pg_ident:
       - kaname_writer kaname_runtime kaname_role_writer
@@ -66,6 +73,7 @@ spec:
     pg_hba:
       - hostssl kaname kaname_migrator,kaname_runtime all cert
       - hostssl kaname kaname_role_writer all cert map=kaname_writer
+      - hostssl kaname kaname_publication_reader all cert
       - host all all all reject
       - host replication all all reject
   storage:
@@ -110,6 +118,8 @@ spec:
       - name: kaname_runtime
         type: grant
       - name: kaname_role_writer
+        type: grant
+      - name: kaname_publication_reader
         type: grant
     temporary:
       - name: public

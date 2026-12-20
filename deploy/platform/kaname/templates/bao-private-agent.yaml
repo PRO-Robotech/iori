@@ -40,3 +40,13 @@ data:
       tls_disable = true
       require_request_header = true
     }
+
+    {{- range $name := list "jwks-encryption" "second-factor-encryption" }}
+    template {
+      contents = {{ printf "{{ with secret %q }}{{ if and (eq (printf \"%%v\" .Data.metadata.version) \"1\") (not .Data.metadata.destroyed) (eq .Data.metadata.deletion_time \"\") }}{{ .Data.data.value }}{{ end }}{{ end }}" (printf "platform-secrets/data/prt-kaname/%s/v1" $name) | quote }}
+      destination = "/var/run/kaname/bao-keys/{{ $name }}.key"
+      perms = "0600"
+      error_on_missing_key = true
+      backup = false
+    }
+    {{- end }}

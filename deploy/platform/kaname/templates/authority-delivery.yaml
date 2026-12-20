@@ -12,6 +12,11 @@ kind: ConfigMap
 metadata:
   name: kaname-authority-delivery
   namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/managed-by: Helm
+  annotations:
+    meta.helm.sh/release-name: {{ .Release.Name | quote }}
+    meta.helm.sh/release-namespace: {{ .Release.Namespace | quote }}
 immutable: true
 data:
   {{- range $file, $manifest := $delivery }}
