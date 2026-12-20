@@ -37,6 +37,7 @@ type baoDatabaseControllerProfile struct {
 	OpenBaoServerSPKIPin string                              `json:"openBaoServerSpkiSha256"`
 	CertManagerUID       string                              `json:"certManagerUid"`
 	ProxyUID             string                              `json:"proxyUid"`
+	Kubernetes           *DatabaseV2RuntimeKubernetes        `json:"kubernetes,omitempty"`
 	Directory            baoDatabaseControllerDirectoryTLS   `json:"directory"`
 	Scopes               []baoDatabaseControllerScopeProfile `json:"scopes,omitempty"`
 	serverPin            [sha256.Size]byte
@@ -87,6 +88,9 @@ func LoadBaoDatabasePlatformController() (func(context.Context) error, error) {
 		if err != nil {
 			return err
 		}
+		if err := profile.resolveInstalledIdentity(ctx); err != nil {
+			return err
+		}
 		return profile.reconcile(ctx, kind)
 	}, nil
 }
@@ -114,9 +118,10 @@ func (p *baoDatabaseControllerProfile) valid(profileFile string) bool {
 	peerPin := baoDatabaseControllerPin(directory.PeerSPKISHA256)
 	probe := workloaddelivery.Reference{Path: p.VaultPathPrefix + "/db-" + strings.Repeat("0", 64), Version: "1"}
 	const dataPrefix = databaseBindingMount + "/data/"
+	projected := p.Kubernetes != nil
 	if !jwsv1.ValidID(p.InstallationID) ||
 		!strings.HasPrefix(p.VaultPathPrefix, dataPrefix) || p.VaultPathPrefix == dataPrefix || !probe.Valid() ||
-		p.serverPin == ([sha256.Size]byte{}) || peerPin == ([sha256.Size]byte{}) || p.serverPin == peerPin ||
+		p.serverPin == ([sha256.Size]byte{}) || (!projected && (peerPin == ([sha256.Size]byte{}) || p.serverPin == peerPin)) ||
 		!ownerhttp.ValidPeerURI(directory.PeerURI) {
 		return false
 	}
@@ -126,6 +131,11 @@ func (p *baoDatabaseControllerProfile) valid(profileFile string) bool {
 	}
 	paths := []string{profileFile, directory.CAFile, directory.ClientCertificateFile, directory.ClientKeyFile}
 	certManager, proxy := p.CertManagerUID, p.ProxyUID
+	if projected {
+		return p.EnrollmentVersion == DatabaseEnrollmentKubernetesVersion && p.Scopes == nil &&
+			directory.PeerSPKISHA256 == "" && certManager == "" && proxy == "" && p.Kubernetes.Valid() &&
+			databaseOfferMaterialPaths(append(paths, p.Kubernetes.CAFile, p.Kubernetes.TokenFile)...)
+	}
 	publicationIdentities := jwsv1.ValidJTI(certManager) && jwsv1.ValidJTI(proxy) && certManager != proxy
 	switch p.EnrollmentVersion {
 	case DatabaseEnrollmentKubernetesVersion:
@@ -150,6 +160,26 @@ func (p *baoDatabaseControllerProfile) valid(profileFile string) bool {
 		paths = append(paths, plan.EnrollmentCertificates.paths()...)
 	}
 	return databaseOfferMaterialPaths(paths...)
+}
+
+func (p *baoDatabaseControllerProfile) resolveInstalledIdentity(ctx context.Context) error {
+	if p.Kubernetes == nil {
+		return nil
+	}
+	peer, err := p.Kubernetes.IoriPin(ctx, DatabaseV2DirectoryPin)
+	if err != nil || baoDatabaseControllerPin(peer) == p.serverPin {
+		return dborderowner.ErrUnavailable
+	}
+	certManager, err := p.Kubernetes.certManagerUID(ctx)
+	if err != nil {
+		return dborderowner.ErrUnavailable
+	}
+	proxy, err := p.Kubernetes.RoleUID(ctx, DatabaseCurrentBindingValues)
+	if err != nil || certManager == proxy {
+		return dborderowner.ErrUnavailable
+	}
+	p.Directory.PeerSPKISHA256, p.CertManagerUID, p.ProxyUID = peer, certManager, proxy
+	return nil
 }
 
 func baoDatabaseControllerPin(encoded string) [sha256.Size]byte {

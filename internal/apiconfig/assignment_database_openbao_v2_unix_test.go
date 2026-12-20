@@ -100,6 +100,7 @@ func TestAssignmentDatabaseOpenBaoV2GrantFencesAcceptedAndPublishedOrders(t *tes
 	}
 	defer clear(private)
 	const purpose = kindidentity.DatabaseCurrentBindingValues
+	actorUID := uuid.NewString()
 	authority := assignmentOpenBaoV2Authority{server: target.ServerSPKI, installation: target.Order.Key.Scope.InstallationID, grant: private,
 		directory: transport, verify: func(_ context.Context, got kindidentity.DatabaseCurrentBindingTarget,
 			use kindidentity.DatabaseCurrentBindingPurpose, assignment kindidentity.DatabaseEnrollmentConfirmation,
@@ -110,7 +111,7 @@ func TestAssignmentDatabaseOpenBaoV2GrantFencesAcceptedAndPublishedOrders(t *tes
 			return nil
 		}}
 	request := func() assignmentOpenBaoV2GrantRequest {
-		return assignmentOpenBaoV2GrantRequest{ID: uuid.NewString(), ObservationID: uuid.NewString(), Receipt: receipt, Target: target,
+		return assignmentOpenBaoV2GrantRequest{ID: uuid.NewString(), ObservationID: uuid.NewString(), ActorUID: actorUID, Receipt: receipt, Target: target,
 			Purpose: purpose, Probe: dbordereffect.OpenBaoVersionOne}
 	}
 	check := func() assignmentOpenBaoV2Grant {
@@ -144,13 +145,18 @@ func TestAssignmentDatabaseOpenBaoV2GrantFencesAcceptedAndPublishedOrders(t *tes
 	}
 	logins := 0
 	consumer := newAssignmentOpenBaoV2GrantConsumer(purpose, authority.installation, authority.server, public,
-		func(_ context.Context, got kindidentity.DatabaseCurrentBindingTarget, until time.Time) (dbordereffect.OpenBaoBindingNativeRequestCredential, error) {
+		func(_ context.Context, got kindidentity.DatabaseCurrentBindingTarget, uid string, until time.Time) (dbordereffect.OpenBaoBindingNativeRequestCredential, error) {
 			logins++
-			if got != target {
+			if got != target || uid != actorUID {
 				return dbordereffect.OpenBaoBindingNativeRequestCredential{}, dborderowner.ErrDenied
 			}
 			return dbordereffect.OpenBaoBindingNativeRequestCredential{Token: "fixture", ExpiresAt: until}, nil
 		})
+	substituted := after
+	substituted.Request.ActorUID = uuid.NewString()
+	if _, err := consumer.credential(t.Context(), substituted); !errors.Is(err, dborderowner.ErrDenied) || logins != 0 {
+		t.Fatalf("a substituted actor reached the native login: %v", err)
+	}
 	if _, err := consumer.credential(t.Context(), after); err != nil {
 		t.Fatal(err)
 	}

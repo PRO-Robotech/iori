@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/PRO-Robotech/iori/internal/databaseidentity"
 	"github.com/PRO-Robotech/iori/internal/dbordereffect"
@@ -33,6 +34,7 @@ const (
 type assignmentOpenBaoV2GrantRequest struct {
 	ID            string                                     `json:"id"`
 	ObservationID string                                     `json:"observationId"`
+	ActorUID      string                                     `json:"actorUid"`
 	Receipt       kindidentity.DatabaseEnrollmentReceipt     `json:"receipt"`
 	Target        kindidentity.DatabaseCurrentBindingTarget  `json:"target"`
 	Purpose       kindidentity.DatabaseCurrentBindingPurpose `json:"purpose"`
@@ -41,7 +43,7 @@ type assignmentOpenBaoV2GrantRequest struct {
 
 func (r assignmentOpenBaoV2GrantRequest) valid() bool {
 	target, receipt := r.Target, r.Receipt
-	if !jwsv1.ValidJTI(r.ID) || !jwsv1.ValidJTI(r.ObservationID) ||
+	if !jwsv1.ValidJTI(r.ID) || !jwsv1.ValidJTI(r.ObservationID) || !jwsv1.ValidJTI(r.ActorUID) ||
 		receipt.Version != kindidentity.DatabaseEnrollmentKubernetesVersion ||
 		receipt.Generation != target.Enrollment.Generation || receipt.Scope != target.Order.Key.Scope ||
 		receipt.Namespace != target.Vault.Namespace || receipt.NamespaceID != target.Enrollment.NamespaceID ||
@@ -110,19 +112,32 @@ type assignmentOpenBaoV2GrantAcknowledgment struct {
 // AssignmentDatabaseOpenBaoV2Endpoint uses the installation's authenticated
 // mTLS client and the exact serving SPKI of one independently run owner.
 type AssignmentDatabaseOpenBaoV2Endpoint struct {
-	Owner          ReadOwner `json:"owner"`
-	PeerSPKISHA256 string    `json:"peerSpkiSha256"`
+	Owner              ReadOwner `json:"owner"`
+	PeerSPKISHA256     string    `json:"peerSpkiSha256,omitempty"`
+	PeerSPKISHA256File string    `json:"peerSpkiSha256File,omitempty"`
+}
+
+func assignmentDatabaseOpenBaoV2Pin(literal, file string) ([sha256.Size]byte, error) {
+	switch {
+	case literal != "" && file == "":
+		return ownerFingerprint(literal)
+	case literal == "" && file != "":
+		return databaseProjectedPin(file)
+	default:
+		return [sha256.Size]byte{}, dborderowner.ErrInvalid
+	}
 }
 
 type AssignmentDatabaseOpenBaoV2PortsConfig struct {
-	Platform           AssignmentDatabaseOpenBaoV2Endpoint `json:"platform"`
-	Values             AssignmentDatabaseOpenBaoV2Endpoint `json:"values"`
-	Metadata           AssignmentDatabaseOpenBaoV2Endpoint `json:"metadata"`
-	ValuesUID          string                              `json:"valuesUid"`
-	MetadataUID        string                              `json:"metadataUid"`
-	AuditUID           string                              `json:"auditUid"`
-	GrantPublicKeyFile string                              `json:"grantPublicKeyFile"`
-	OpenBaoCAFile      string                              `json:"openBaoCAFile"`
+	Platform           AssignmentDatabaseOpenBaoV2Endpoint       `json:"platform"`
+	Values             AssignmentDatabaseOpenBaoV2Endpoint       `json:"values"`
+	Metadata           AssignmentDatabaseOpenBaoV2Endpoint       `json:"metadata"`
+	ValuesUID          string                                    `json:"valuesUid"`
+	MetadataUID        string                                    `json:"metadataUid"`
+	AuditUID           string                                    `json:"auditUid"`
+	Kubernetes         *kindidentity.DatabaseV2RuntimeKubernetes `json:"kubernetes,omitempty"`
+	GrantPublicKeyFile string                                    `json:"grantPublicKeyFile"`
+	OpenBaoCAFile      string                                    `json:"openBaoCAFile"`
 }
 
 // AssignmentDatabaseOpenBaoV2Ports joins the installed private authorities.
@@ -134,9 +149,15 @@ type AssignmentDatabaseOpenBaoV2Ports struct {
 }
 
 func NewAssignmentDatabaseOpenBaoV2Ports(config AssignmentDatabaseOpenBaoV2PortsConfig) (*AssignmentDatabaseOpenBaoV2Ports, error) {
-	if !jwsv1.ValidJTI(config.ValuesUID) || !jwsv1.ValidJTI(config.MetadataUID) || !jwsv1.ValidJTI(config.AuditUID) ||
-		config.ValuesUID == config.MetadataUID || config.ValuesUID == config.AuditUID || config.MetadataUID == config.AuditUID {
+	if config.Kubernetes == nil && !assignmentDatabaseOpenBaoV2DistinctUIDs(config.ValuesUID, config.MetadataUID, config.AuditUID) {
 		return nil, dborderowner.ErrInvalid
+	}
+	if config.Kubernetes != nil {
+		if !config.Kubernetes.Valid() || config.ValuesUID != "" || config.MetadataUID != "" || config.AuditUID != "" {
+			return nil, dborderowner.ErrInvalid
+		}
+		projected := *config.Kubernetes
+		config.Kubernetes = &projected
 	}
 	public, err := loadD5LeasePublicKey(config.GrantPublicKeyFile)
 	if err != nil || !validMaterialPath(config.OpenBaoCAFile) {
@@ -151,7 +172,7 @@ func NewAssignmentDatabaseOpenBaoV2Ports(config AssignmentDatabaseOpenBaoV2Ports
 		if err != nil {
 			return nil, err
 		}
-		pin, err := ownerFingerprint(endpoint.PeerSPKISHA256)
+		pin, err := assignmentDatabaseOpenBaoV2Pin(endpoint.PeerSPKISHA256, endpoint.PeerSPKISHA256File)
 		if err != nil || pin == ([sha256.Size]byte{}) || pin == sha256.Sum256(transport.ClientCertificate.Leaf.RawSubjectPublicKeyInfo) || seen[pin] {
 			return nil, dborderowner.ErrDenied
 		}
@@ -183,6 +204,33 @@ func NewAssignmentDatabaseOpenBaoV2Ports(config AssignmentDatabaseOpenBaoV2Ports
 	return p, nil
 }
 
+func assignmentDatabaseOpenBaoV2DistinctUIDs(values, metadata, audit string) bool {
+	return jwsv1.ValidJTI(values) && jwsv1.ValidJTI(metadata) && jwsv1.ValidJTI(audit) && values != metadata && values != audit && metadata != audit
+}
+
+func (p *AssignmentDatabaseOpenBaoV2Ports) roleUIDs(ctx context.Context) ([3]string, error) {
+	uids := [3]string{p.config.ValuesUID, p.config.MetadataUID, p.config.AuditUID}
+	if p.config.Kubernetes != nil {
+		group, ctx := errgroup.WithContext(ctx)
+		purposes := [...]kindidentity.DatabaseCurrentBindingPurpose{kindidentity.DatabaseCurrentBindingValues,
+			kindidentity.DatabaseCurrentBindingMetadata, kindidentity.DatabaseCurrentBindingAudit}
+		for i, purpose := range purposes {
+			group.Go(func() error {
+				uid, err := p.config.Kubernetes.RoleUID(ctx, purpose)
+				uids[i] = uid
+				return err
+			})
+		}
+		if err := group.Wait(); err != nil {
+			return [3]string{}, dborderowner.ErrUnavailable
+		}
+	}
+	if !assignmentDatabaseOpenBaoV2DistinctUIDs(uids[0], uids[1], uids[2]) {
+		return [3]string{}, dborderowner.ErrDenied
+	}
+	return uids, nil
+}
+
 func (p *AssignmentDatabaseOpenBaoV2Ports) ReadLease(ctx context.Context, report DatabaseEnrollmentReportReadback,
 	query dbordereffect.OpenBaoBindingIssuanceQuery,
 ) (dbordereffect.OpenBaoBindingEnrollmentLease, []byte, error) {
@@ -210,6 +258,10 @@ func (p *AssignmentDatabaseOpenBaoV2Ports) OpenCurrent(ctx context.Context, repo
 	if p == nil || ctx == nil || ctx.Err() != nil || r.Version != kindidentity.DatabaseEnrollmentKubernetesVersion {
 		return AssignmentDatabaseOpenBaoV2Current{}, dborderowner.ErrDenied
 	}
+	uids, err := p.roleUIDs(ctx)
+	if err != nil {
+		return AssignmentDatabaseOpenBaoV2Current{}, err
+	}
 	target := func(query dbordereffect.OpenBaoBindingReadQuery) kindidentity.DatabaseCurrentBindingTarget {
 		return kindidentity.DatabaseCurrentBindingTarget{Order: query.Order, Vault: query.Target.Vault, Binding: query.Target.Binding,
 			Enrollment: databaseidentity.OpenBaoEnrollment{Generation: r.Generation, NamespaceID: query.Source.NamespaceID, MountAccessor: query.Source.MountAccessor},
@@ -228,7 +280,7 @@ func (p *AssignmentDatabaseOpenBaoV2Ports) OpenCurrent(ctx context.Context, repo
 				return none, dborderowner.ErrDenied
 			}
 			secret, err := p.credential(ctx, authority, assignmentOpenBaoV2GrantRequest{
-				ObservationID: access.ObservationID, Receipt: r, Target: t, Purpose: purpose, Probe: access.Probe,
+				ObservationID: access.ObservationID, ActorUID: role.UID, Receipt: r, Target: t, Purpose: purpose, Probe: access.Probe,
 			})
 			if err != nil {
 				return none, err
@@ -236,9 +288,9 @@ func (p *AssignmentDatabaseOpenBaoV2Ports) OpenCurrent(ctx context.Context, repo
 			return dbordereffect.OpenBaoCurrentCredential{Access: access, Token: secret.Token, ExpiresAt: secret.ExpiresAt}, nil
 		}
 	}
-	values := dbordereffect.OpenBaoCurrentRole{Principal: assignmentOpenBaoValuesPrincipal, UID: p.config.ValuesUID}
-	metadata := dbordereffect.OpenBaoCurrentRole{Principal: assignmentOpenBaoMetadataPrincipal, UID: p.config.MetadataUID}
-	audit := dbordereffect.OpenBaoCurrentRole{Principal: assignmentOpenBaoHashPrincipal, UID: p.config.AuditUID}
+	values := dbordereffect.OpenBaoCurrentRole{Principal: assignmentOpenBaoValuesPrincipal, UID: uids[0]}
+	metadata := dbordereffect.OpenBaoCurrentRole{Principal: assignmentOpenBaoMetadataPrincipal, UID: uids[1]}
+	audit := dbordereffect.OpenBaoCurrentRole{Principal: assignmentOpenBaoHashPrincipal, UID: uids[2]}
 	return AssignmentDatabaseOpenBaoV2Current{ValuesRole: values, MetadataRole: metadata, AuditHashRole: audit,
 		IssueValues:   issue(p.values, values, kindidentity.DatabaseCurrentBindingValues),
 		IssueMetadata: issue(p.metadata, metadata, kindidentity.DatabaseCurrentBindingMetadata),
@@ -248,7 +300,7 @@ func (p *AssignmentDatabaseOpenBaoV2Ports) OpenCurrent(ctx context.Context, repo
 			}
 			t := target(input.Query.Read)
 			secret, err := p.credential(ctx, p.audit, assignmentOpenBaoV2GrantRequest{
-				ObservationID: input.Query.ObservationID, Receipt: r, Target: t, Purpose: kindidentity.DatabaseCurrentBindingAudit,
+				ObservationID: input.Query.ObservationID, ActorUID: audit.UID, Receipt: r, Target: t, Purpose: kindidentity.DatabaseCurrentBindingAudit,
 			})
 			if err != nil {
 				return dbordereffect.OpenBaoCurrentHashes{}, err
@@ -303,7 +355,7 @@ func sameAssignmentOpenBaoV2GrantRequest(first, second assignmentOpenBaoV2GrantR
 	firstDigest, firstErr := kindidentity.DatabaseEnrollmentReceiptSHA256(first.Receipt)
 	secondDigest, secondErr := kindidentity.DatabaseEnrollmentReceiptSHA256(second.Receipt)
 	return firstErr == nil && secondErr == nil && firstDigest == secondDigest &&
-		first.ID == second.ID && first.ObservationID == second.ObservationID && first.Target == second.Target &&
+		first.ID == second.ID && first.ObservationID == second.ObservationID && first.ActorUID == second.ActorUID && first.Target == second.Target &&
 		first.Purpose == second.Purpose && first.Probe == second.Probe
 }
 

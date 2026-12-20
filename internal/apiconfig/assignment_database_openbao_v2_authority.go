@@ -19,14 +19,15 @@ import (
 )
 
 type assignmentOpenBaoV2Authority struct {
-	directory    ownerhttp.Config
-	grant        ed25519.PrivateKey
-	lease        ed25519.PrivateKey
-	auditEpoch   string
-	installation string
-	writerUID    string
-	server       [sha256.Size]byte
-	verify       func(context.Context, kindidentity.DatabaseCurrentBindingTarget, kindidentity.DatabaseCurrentBindingPurpose,
+	directory     ownerhttp.Config
+	grant         ed25519.PrivateKey
+	lease         ed25519.PrivateKey
+	auditEpoch    string
+	installation  string
+	writerUID     string
+	readWriterUID func(context.Context) (string, error)
+	server        [sha256.Size]byte
+	verify        func(context.Context, kindidentity.DatabaseCurrentBindingTarget, kindidentity.DatabaseCurrentBindingPurpose,
 		kindidentity.DatabaseEnrollmentConfirmation) error
 }
 
@@ -163,9 +164,12 @@ func (s assignmentOpenBaoV2Authority) signLease(ctx context.Context, request ass
 		Enrollment: databaseidentity.OpenBaoEnrollment{Generation: receipt.Generation, NamespaceID: receipt.NamespaceID, MountAccessor: receipt.BindingAccessor},
 		ServerSPKI: request.Server}
 	if !jwsv1.ValidJTI(request.Nonce) || !jwsv1.ValidJTI(claim.Request.RequestID) || claim.Request.Intent.Operation != dborderowner.CreateBinding ||
-		claim.Request.Intent.Principal != assignmentOpenBaoBrokerPrincipal || claim.Request.Intent.PrincipalUID != s.writerUID ||
+		claim.Request.Intent.Principal != assignmentOpenBaoBrokerPrincipal ||
 		source.DeviceID != assignmentOpenBaoAuditDevice || source.DeviceEpoch != s.auditEpoch || source.Vault != target.Vault ||
 		source.NamespaceID != receipt.NamespaceID || source.MountAccessor != receipt.BindingAccessor || !s.allows(target) {
+		return none, dborderowner.ErrDenied
+	}
+	if !s.writerPhysicalIdentity(ctx, claim.Request.Intent.PrincipalUID) {
 		return none, dborderowner.ErrDenied
 	}
 	if _, err := kindidentity.ValidateDatabaseCurrentBindingTarget(target, kindidentity.DatabaseCurrentBindingValues); err != nil {
@@ -193,7 +197,7 @@ func (s assignmentOpenBaoV2Authority) signLease(ctx context.Context, request ass
 	}
 	now := time.Now().UTC()
 	until := earliestAssignmentOpenBaoV2Time(ctx, before.Assignment.ValidUntil, last.Assignment.ValidUntil)
-	if ctx.Err() != nil || !now.Before(until) {
+	if !s.writerPhysicalIdentity(ctx, claim.Request.Intent.PrincipalUID) || ctx.Err() != nil || !time.Now().Before(until) {
 		return none, dborderowner.ErrUnavailable
 	}
 	lease := dbordereffect.OpenBaoBindingEnrollmentLease{Query: query, Generation: receipt.Generation, ServerSPKISHA256: request.Server,
@@ -203,6 +207,14 @@ func (s assignmentOpenBaoV2Authority) signLease(ctx context.Context, request ass
 		return none, dborderowner.ErrDenied
 	}
 	return assignmentOpenBaoV2LeaseReply{Nonce: request.Nonce, Lease: lease, Proof: ed25519.Sign(s.lease, body)}, nil
+}
+
+func (s assignmentOpenBaoV2Authority) writerPhysicalIdentity(ctx context.Context, uid string) bool {
+	if s.readWriterUID == nil {
+		return jwsv1.ValidJTI(uid) && uid == s.writerUID
+	}
+	current, err := s.readWriterUID(ctx)
+	return err == nil && jwsv1.ValidJTI(current) && current == uid
 }
 
 func (s assignmentOpenBaoV2Authority) allows(target kindidentity.DatabaseCurrentBindingTarget) bool {

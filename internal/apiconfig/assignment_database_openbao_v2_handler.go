@@ -25,14 +25,14 @@ type assignmentOpenBaoV2GrantConsumer struct {
 	installation string
 	server       [sha256.Size]byte
 	public       ed25519.PublicKey
-	login        func(context.Context, kindidentity.DatabaseCurrentBindingTarget, time.Time) (dbordereffect.OpenBaoBindingNativeRequestCredential, error)
+	login        func(context.Context, kindidentity.DatabaseCurrentBindingTarget, string, time.Time) (dbordereffect.OpenBaoBindingNativeRequestCredential, error)
 	mu           sync.Mutex
 	used         map[string]time.Time
 }
 
 func newAssignmentOpenBaoV2GrantConsumer(purpose kindidentity.DatabaseCurrentBindingPurpose, installation string, server [sha256.Size]byte,
 	public ed25519.PublicKey,
-	login func(context.Context, kindidentity.DatabaseCurrentBindingTarget, time.Time) (dbordereffect.OpenBaoBindingNativeRequestCredential, error),
+	login func(context.Context, kindidentity.DatabaseCurrentBindingTarget, string, time.Time) (dbordereffect.OpenBaoBindingNativeRequestCredential, error),
 ) *assignmentOpenBaoV2GrantConsumer {
 	return &assignmentOpenBaoV2GrantConsumer{purpose: purpose, installation: installation,
 		server: server, public: public, login: login, used: make(map[string]time.Time)}
@@ -49,7 +49,7 @@ func (s *assignmentOpenBaoV2GrantConsumer) credential(ctx context.Context, grant
 	}
 	ctx, cancel := context.WithDeadline(ctx, grant.ExpiresAt)
 	defer cancel()
-	result, err := s.login(ctx, req.Target, grant.ExpiresAt)
+	result, err := s.login(ctx, req.Target, req.ActorUID, grant.ExpiresAt)
 	if err != nil || ctx.Err() != nil || !time.Now().Before(result.ExpiresAt) || result.ExpiresAt.After(grant.ExpiresAt) {
 		return none, dborderowner.ErrUnavailable
 	}

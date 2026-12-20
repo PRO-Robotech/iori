@@ -71,6 +71,17 @@ func verifyDatabaseCertificateRequester(ctx context.Context, kube kubernetesAPI,
 }
 
 func verifyDatabaseCertificateServiceAccount(ctx context.Context, kube kubernetesAPI, namespace, name, expectedUID string) error {
+	uid, err := readDatabasePhysicalServiceAccount(ctx, kube, namespace, name)
+	if err != nil {
+		return err
+	}
+	if uid != expectedUID {
+		return errDatabaseDataCertificate
+	}
+	return nil
+}
+
+func readDatabasePhysicalServiceAccount(ctx context.Context, kube kubernetesAPI, namespace, name string) (string, error) {
 	path := "/api/v1/namespaces/" + namespace + "/serviceaccounts/" + name
 	var account struct {
 		APIVersion string                             `json:"apiVersion"`
@@ -79,17 +90,17 @@ func verifyDatabaseCertificateServiceAccount(ctx context.Context, kube kubernete
 	}
 	var raw json.RawMessage
 	if err := kube.get(ctx, path, &raw); err != nil {
-		return err
+		return "", err
 	}
 	if _, err := nativecreate.DecodeObject(raw); err != nil || json.Unmarshal(raw, &account) != nil {
-		return errDatabaseDataCertificate
+		return "", errDatabaseDataCertificate
 	}
 	m := account.Metadata
 	if account.APIVersion != "v1" || account.Kind != "ServiceAccount" || m.Namespace != namespace || m.Name != name ||
-		!jwsv1.ValidJTI(m.UID) || m.UID != expectedUID || m.ResourceVersion == "" || m.DeletionTimestamp != nil {
-		return errDatabaseDataCertificate
+		!jwsv1.ValidJTI(m.UID) || m.ResourceVersion == "" || m.DeletionTimestamp != nil {
+		return "", errDatabaseDataCertificate
 	}
-	return ctx.Err()
+	return m.UID, ctx.Err()
 }
 
 func ensureDatabaseCertificateObject(ctx context.Context, kube kubernetesAPI, obj databaseCertificateControllerObject, create bool,

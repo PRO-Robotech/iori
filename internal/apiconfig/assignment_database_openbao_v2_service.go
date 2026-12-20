@@ -13,6 +13,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/PRO-Robotech/iori/internal/dbordereffect"
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/kindidentity"
@@ -23,7 +24,8 @@ type assignmentOpenBaoV2AuthorityProfile struct {
 	Version                 int                                 `json:"version"`
 	Listen                  ControllerListener                  `json:"listen"`
 	PeerURI                 string                              `json:"peerUri"`
-	PeerSPKISHA256          string                              `json:"peerSpkiSha256"`
+	PeerSPKISHA256          string                              `json:"peerSpkiSha256,omitempty"`
+	PeerSPKISHA256File      string                              `json:"peerSpkiSha256File,omitempty"`
 	InstallationID          string                              `json:"installationId"`
 	OpenBaoServerSPKISHA256 string                              `json:"openBaoServerSpkiSha256"`
 	OpenBaoCAFile           string                              `json:"openBaoCAFile"`
@@ -35,12 +37,13 @@ type assignmentOpenBaoV2AuthorityProfile struct {
 }
 
 type assignmentOpenBaoV2PlatformProfile struct {
-	Directory                 AssignmentDatabaseOpenBaoV2Endpoint `json:"directory"`
-	GrantSeedFile             string                              `json:"grantSeedFile"`
-	EnrollmentLeaseSeedFile   string                              `json:"enrollmentLeaseSeedFile"`
-	EnrollmentLeasePublicFile string                              `json:"enrollmentLeasePublicFile"`
-	AuditDeviceEpoch          string                              `json:"auditDeviceEpoch"`
-	WriterUID                 string                              `json:"writerUid"`
+	Directory                 AssignmentDatabaseOpenBaoV2Endpoint       `json:"directory"`
+	GrantSeedFile             string                                    `json:"grantSeedFile"`
+	EnrollmentLeaseSeedFile   string                                    `json:"enrollmentLeaseSeedFile"`
+	EnrollmentLeasePublicFile string                                    `json:"enrollmentLeasePublicFile"`
+	AuditDeviceEpoch          string                                    `json:"auditDeviceEpoch"`
+	WriterUID                 string                                    `json:"writerUid"`
+	Kubernetes                *kindidentity.DatabaseV2RuntimeKubernetes `json:"kubernetes,omitempty"`
 }
 
 // OpenAssignmentDatabaseOpenBaoV2Authority opens the private control routes
@@ -65,15 +68,22 @@ func OpenAssignmentDatabaseOpenBaoV2Authority(ctx context.Context, path string, 
 	if err := decodeStrictJSON(raw, &cfg, "OpenBao V2 authority profile"); err != nil {
 		return nil, nil, err
 	}
-	peerPin, err := ownerFingerprint(cfg.PeerSPKISHA256)
-	serverPin, pinErr := ownerFingerprint(cfg.OpenBaoServerSPKISHA256)
-	if err != nil || pinErr != nil || peerPin == ([sha256.Size]byte{}) || serverPin == ([sha256.Size]byte{}) || serverPin == peerPin ||
-		cfg.Version != 1 || !jwsv1.ValidID(cfg.InstallationID) || !ownerhttp.ValidPeerURI(cfg.PeerURI) || !jwsv1.ValidJTI(cfg.ActorUID) ||
-		!distinctAssignmentDatabaseFiles(nil, path, cfg.OpenBaoCAFile, cfg.KubernetesTokenFile, cfg.AudienceTokenFile, cfg.GrantPublicKeyFile,
-			cfg.Listen.CertificateFile, cfg.Listen.KeyFile, cfg.Listen.ClientCAFile) {
+	if (purpose == kindidentity.DatabaseCurrentBindingAudit) != (cfg.Platform != nil) {
 		return nil, nil, dborderowner.ErrInvalid
 	}
-	if (purpose == kindidentity.DatabaseCurrentBindingAudit) != (cfg.Platform != nil) {
+	var errSource error
+	if cfg.Platform != nil && cfg.Platform.Kubernetes != nil {
+		if cfg.PeerSPKISHA256 != "" || cfg.PeerSPKISHA256File != "" || cfg.Platform.WriterUID != "" || !cfg.Platform.Kubernetes.Valid() {
+			return nil, nil, dborderowner.ErrInvalid
+		}
+		cfg.PeerSPKISHA256, errSource = cfg.Platform.Kubernetes.IoriPin(ctx, kindidentity.DatabaseV2BrokerClientPin)
+	}
+	peerPin, err := assignmentDatabaseOpenBaoV2Pin(cfg.PeerSPKISHA256, cfg.PeerSPKISHA256File)
+	serverPin, pinErr := ownerFingerprint(cfg.OpenBaoServerSPKISHA256)
+	if err != nil || errSource != nil || pinErr != nil || peerPin == ([sha256.Size]byte{}) || serverPin == ([sha256.Size]byte{}) || serverPin == peerPin ||
+		cfg.Version != 1 || !jwsv1.ValidID(cfg.InstallationID) || !ownerhttp.ValidPeerURI(cfg.PeerURI) || (cfg.ActorUID != "" && !jwsv1.ValidJTI(cfg.ActorUID)) ||
+		!distinctAssignmentDatabaseFiles(nil, path, cfg.OpenBaoCAFile, cfg.KubernetesTokenFile, cfg.AudienceTokenFile, cfg.GrantPublicKeyFile,
+			cfg.Listen.CertificateFile, cfg.Listen.KeyFile, cfg.Listen.ClientCAFile) {
 		return nil, nil, dborderowner.ErrInvalid
 	}
 	podName, podUID := os.Getenv("IORI_OPENBAO_V2_POD_NAME"), os.Getenv("IORI_OPENBAO_V2_POD_UID")
@@ -108,26 +118,44 @@ func OpenAssignmentDatabaseOpenBaoV2Authority(ctx context.Context, path string, 
 	var authority *assignmentOpenBaoV2Authority
 	release := func() {}
 	if cfg.Platform != nil {
-		authority, release, err = cfg.openPlatform(serverPin)
+		authority, release, err = cfg.openPlatform(ctx, serverPin)
 		if err != nil {
 			return nil, nil, err
 		}
 	}
-	consumer := newAssignmentOpenBaoV2GrantConsumer(purpose, cfg.InstallationID, serverPin, public, login.Login)
+	consumer := newAssignmentOpenBaoV2GrantConsumer(purpose, cfg.InstallationID, serverPin, public,
+		func(ctx context.Context, target kindidentity.DatabaseCurrentBindingTarget, uid string, until time.Time) (dbordereffect.OpenBaoBindingNativeRequestCredential, error) {
+			if login.ActorUID != "" && uid != login.ActorUID {
+				return dbordereffect.OpenBaoBindingNativeRequestCredential{}, dborderowner.ErrDenied
+			}
+			projected := login
+			projected.ActorUID = uid
+			return projected.Login(ctx, target, until)
+		})
 	server.BaseContext = func(net.Listener) context.Context { return ctx }
 	server.SetKeepAlivesEnabled(false)
 	server.Handler = assignmentOpenBaoV2AuthorityHandler(cfg.PeerURI, peerPin, consumer, authority)
 	return server, release, nil
 }
 
-func (cfg assignmentOpenBaoV2AuthorityProfile) openPlatform(serverPin [sha256.Size]byte) (*assignmentOpenBaoV2Authority, func(), error) {
+func (cfg assignmentOpenBaoV2AuthorityProfile) openPlatform(ctx context.Context, serverPin [sha256.Size]byte) (*assignmentOpenBaoV2Authority, func(), error) {
 	p := cfg.Platform
 	transport, _, err := loadControllerEndpoint(p.Directory.Owner, dborderowner.DatabaseProviderProbeLifetime)
 	if err != nil {
 		return nil, nil, err
 	}
-	peer, err := ownerFingerprint(p.Directory.PeerSPKISHA256)
-	if err != nil || peer == ([sha256.Size]byte{}) || peer == serverPin || !jwsv1.ValidJTI(p.AuditDeviceEpoch) || !jwsv1.ValidJTI(p.WriterUID) ||
+	if p.Kubernetes != nil {
+		if p.Directory.PeerSPKISHA256 != "" || p.Directory.PeerSPKISHA256File != "" {
+			return nil, nil, dborderowner.ErrInvalid
+		}
+		p.Directory.PeerSPKISHA256, err = p.Kubernetes.IoriPin(ctx, kindidentity.DatabaseV2DirectoryPin)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	peer, err := assignmentDatabaseOpenBaoV2Pin(p.Directory.PeerSPKISHA256, p.Directory.PeerSPKISHA256File)
+	if err != nil || peer == ([sha256.Size]byte{}) || peer == serverPin || !jwsv1.ValidJTI(p.AuditDeviceEpoch) ||
+		(p.Kubernetes == nil && !jwsv1.ValidJTI(p.WriterUID)) ||
 		!distinctAssignmentDatabaseFiles([]string{cfg.GrantPublicKeyFile, cfg.OpenBaoCAFile, cfg.KubernetesTokenFile, cfg.AudienceTokenFile},
 			p.GrantSeedFile, p.EnrollmentLeaseSeedFile, p.EnrollmentLeasePublicFile) {
 		return nil, nil, dborderowner.ErrInvalid
@@ -152,6 +180,9 @@ func (cfg assignmentOpenBaoV2AuthorityProfile) openPlatform(serverPin [sha256.Si
 	}
 	s := &assignmentOpenBaoV2Authority{directory: transport, auditEpoch: p.AuditDeviceEpoch, installation: cfg.InstallationID, writerUID: p.WriterUID,
 		server: serverPin, verify: verify, grant: ed25519.NewKeyFromSeed(grantSeed), lease: ed25519.NewKeyFromSeed(leaseSeed)}
+	if p.Kubernetes != nil {
+		s.readWriterUID = p.Kubernetes.WriterUID
+	}
 	return s, func() {
 		stop()
 		clear(s.grant)
