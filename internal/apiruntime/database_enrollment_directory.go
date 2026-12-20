@@ -4,17 +4,13 @@
 package apiruntime
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
-	"crypto/x509"
 	"encoding/json"
-	"encoding/pem"
 	"errors"
 	"io"
 	"net/http"
-	"slices"
 	"strconv"
 	"time"
 
@@ -99,62 +95,11 @@ func (c Config) mountDatabaseEnrollmentDirectory(ctx context.Context, server *ht
 			return svc.ReadInstallationDatabaseTarget(ctx, installation, address, native.ComponentID)
 		},
 	}
-	return authority.mount(server, configuration.ClientCA)
+	authority.mount(server)
+	return nil
 }
 
-// mount extends the TLS listener with a single extra identity. The original
-// projection peers still require their original CA, regardless of what CAs
-// the handshake advertises for client certificate selection.
-func (a *databaseEnrollmentAuthority) mount(server *http.Server, ca []byte) error {
-	if server == nil || server.Handler == nil || server.TLSConfig == nil || server.TLSConfig.ClientCAs == nil ||
-		server.TLSConfig.ClientAuth != tls.RequireAndVerifyClientCert || server.TLSConfig.MinVersion < tls.VersionTLS13 ||
-		server.TLSConfig.GetConfigForClient != nil || len(server.TLSConfig.Certificates) != 1 || a.clientSPKI == ([sha256.Size]byte{}) {
-		return errors.New("database enrollment directory requires a private verified TLS listener")
-	}
-	tlsConfig := server.TLSConfig.Clone()
-	serverLeaf := tlsConfig.Certificates[0].Leaf
-	if !ownerhttp.MatchesPeerURI(serverLeaf, kindidentity.DatabaseEnrollmentDirectoryServerURI) ||
-		sha256.Sum256(serverLeaf.RawSubjectPublicKeyInfo) == a.clientSPKI {
-		return errors.New("database enrollment directory requires the installed API certificate and separate client key")
-	}
-	block, remaining := pem.Decode(ca)
-	if block == nil || block.Type != "CERTIFICATE" || len(block.Headers) != 0 || len(bytes.TrimSpace(remaining)) != 0 {
-		return errors.New("database enrollment directory requires one dedicated client CA")
-	}
-	anchor, err := x509.ParseCertificate(block.Bytes)
-	if err != nil || !anchor.IsCA || !anchor.BasicConstraintsValid || anchor.KeyUsage&x509.KeyUsageCertSign == 0 {
-		return errors.New("database enrollment directory requires a client CA certificate")
-	}
-	roots := tlsConfig.ClientCAs.Clone()
-	roots.AddCert(anchor)
-	if tlsConfig.ClientCAs.Equal(roots) {
-		return errors.New("database enrollment directory requires its own client CA")
-	}
-	tlsConfig.ClientCAs = roots
-	projectionVerify := tlsConfig.VerifyConnection
-	tlsConfig.VerifyConnection = func(state tls.ConnectionState) error {
-		platform := enrollmentDirectoryPeer(&state)
-		// The TLS handshake has already verified the chains. Attribute the
-		// session only to a chain that ends at the correct installed anchor.
-		if !slices.ContainsFunc(state.VerifiedChains, func(chain []*x509.Certificate) bool {
-			return len(chain) != 0 && chain[len(chain)-1].Equal(anchor) == platform
-		}) {
-			return dborderowner.ErrDenied
-		}
-		if platform {
-			leaf := state.PeerCertificates[0]
-			if sha256.Sum256(leaf.RawSubjectPublicKeyInfo) != a.clientSPKI || len(leaf.ExtKeyUsage) != 1 ||
-				leaf.ExtKeyUsage[0] != x509.ExtKeyUsageClientAuth || len(leaf.UnknownExtKeyUsage) != 0 {
-				return dborderowner.ErrDenied
-			}
-			return nil
-		}
-		if projectionVerify != nil {
-			return projectionVerify(state)
-		}
-		return nil
-	}
-	server.TLSConfig = tlsConfig
+func (a *databaseEnrollmentAuthority) mount(server *http.Server) {
 	projection := server.Handler
 	server.Handler = http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
 		if enrollmentDirectoryPeer(request.TLS) || request.URL.Path == kindidentity.BaoDatabaseControllerWorkPath ||
@@ -164,7 +109,6 @@ func (a *databaseEnrollmentAuthority) mount(server *http.Server, ca []byte) erro
 		}
 		projection.ServeHTTP(w, request)
 	})
-	return nil
 }
 
 func enrollmentDirectoryPeer(state *tls.ConnectionState) bool {

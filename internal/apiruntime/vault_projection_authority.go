@@ -4,12 +4,15 @@
 package apiruntime
 
 import (
+	"crypto/sha256"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
 
 	"github.com/PRO-Robotech/iori/internal/dbordereffect"
+	"github.com/PRO-Robotech/iori/internal/kindidentity"
 	"github.com/PRO-Robotech/iori/internal/service"
 	"github.com/PRO-Robotech/iori/internal/store"
 	"github.com/PRO-Robotech/iori/internal/vaultgrant"
@@ -71,6 +74,17 @@ func (c Config) openVaultProjectionAuthority(repository *store.Store, model vaul
 		return nil, fmt.Errorf("configure Vault projection authority listener: %w", err)
 	}
 	cfg.Listener.Handler = handler
+	listener := cfg.Listener.TLSConfig
+	var serverLeaf *x509.Certificate
+	if enrollment := c.DatabaseEnrollmentDirectory; enrollment != nil {
+		if listener == nil || len(listener.Certificates) != 1 {
+			return nil, errors.New("database enrollment requires the installed projection server leaf")
+		}
+		serverLeaf = listener.Certificates[0].Leaf
+		if serverLeaf == nil || enrollment.ClientSPKI == ([sha256.Size]byte{}) || enrollment.ClientSPKI == sha256.Sum256(serverLeaf.RawSubjectPublicKeyInfo) {
+			return nil, errors.New("database enrollment requires a separate pinned client key")
+		}
+	}
 	if cfg.CNPGKindWriterFence != nil {
 		fence, err := cfg.CNPGKindWriterFence(repository)
 		if err != nil {
@@ -83,6 +97,16 @@ func (c Config) openVaultProjectionAuthority(repository *store.Store, model vaul
 			}
 			handler.ServeHTTP(w, r)
 		})
+	}
+	if enrollment := c.DatabaseEnrollmentDirectory; enrollment != nil {
+		listener, err = configureRestrictedProjectionClients(listener, serverLeaf, enrollment.ClientCA,
+			restrictedProjectionClient{uri: kindidentity.DatabaseEnrollmentDirectoryClientURI, pin: func() ([sha256.Size]byte, error) {
+				return enrollment.ClientSPKI, nil
+			}})
+		if err != nil {
+			return nil, err
+		}
+		cfg.Listener.TLSConfig = listener
 	}
 	return cfg.Listener, nil
 }

@@ -99,11 +99,21 @@ func TestDatabaseEnrollmentDirectoryHTTPS(t *testing.T) {
 		Certificates: []tls.Certificate{serverCert}, ClientCAs: runtimeRoots(candidateCA),
 		ClientAuth: tls.RequireAndVerifyClientCert, MinVersion: tls.VersionTLS13,
 	}
-	if err := authority.mount(server.Config, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: platformCA.Leaf.Raw})); err != nil {
+	// The native fence can reload its certificate before the directory mounts.
+	server.Config.TLSConfig.Certificates = nil
+	server.Config.TLSConfig.GetCertificate = func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return &serverCert, nil }
+	server.Config.TLSConfig, err = configureRestrictedProjectionClients(server.Config.TLSConfig, serverCert.Leaf,
+		pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: platformCA.Leaf.Raw}),
+		restrictedProjectionClient{uri: kindidentity.DatabaseEnrollmentDirectoryClientURI, pin: func() ([sha256.Size]byte, error) {
+			return authority.clientSPKI, nil
+		}})
+	if err != nil {
 		t.Fatal(err)
 	}
-	server.TLS = server.Config.TLSConfig
-	server.StartTLS()
+	authority.mount(server.Config)
+	server.Listener = tls.NewListener(server.Listener, server.Config.TLSConfig)
+	server.Start()
+	server.URL = "https://" + server.Listener.Addr().String()
 	t.Cleanup(server.Close)
 	transport := ownerhttp.Config{Origin: server.URL, PeerURI: kindidentity.DatabaseEnrollmentDirectoryServerURI,
 		PeerSPKISHA256: sha256.Sum256(serverCert.Leaf.RawSubjectPublicKeyInfo), ClientCertificate: platform, RootCAs: runtimeRoots(serverCA)}
