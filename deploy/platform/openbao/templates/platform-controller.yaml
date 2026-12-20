@@ -122,7 +122,7 @@ metadata:
 rules:
   - apiGroups: [""]
     resources: [namespaces]
-    resourceNames: [{{ if $databaseV2 }}prt-cnpg, {{ end }}prt-iori, prt-kaname, prt-kyverno, prt-openbao]
+    resourceNames: [{{ if $databaseV2 }}prt-cnpg, {{ end }}prt-envoy, prt-iori, prt-kaname, prt-kyverno, prt-openbao]
     verbs: [get]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -311,6 +311,7 @@ spec:
             - {name: openbao-bootstrap, mountPath: /var/run/iori/openbao-bootstrap, readOnly: true}
             - {name: openbao-trust, mountPath: {{ $trustPath }}, readOnly: true}
             - {name: role-writer-auth, mountPath: /var/run/iori/bao-role-writer-auth, readOnly: true}
+            - {name: platform-key-auth, mountPath: /var/run/iori/bao-platform-key-auth, readOnly: true}
             - {name: consumer-ca, mountPath: /var/run/iori/consumer-ca, readOnly: true}
             - {name: kaname-model-reader, mountPath: /var/run/iori/kaname-model-reader, readOnly: true}
             - {name: database-auth, mountPath: /var/run/iori/bao-database-auth, readOnly: true}
@@ -490,6 +491,14 @@ spec:
             sources:
               - serviceAccountToken:
                   audience: {{ printf "iori://kind/%s" $writerRole | quote }}
+                  expirationSeconds: 600
+                  path: token
+        - name: platform-key-auth
+          projected:
+            defaultMode: 0440
+            sources:
+              - serviceAccountToken:
+                  audience: "iori://kind/openbao-platform-key-writer"
                   expirationSeconds: 600
                   path: token
         - name: openbao-trust

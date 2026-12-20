@@ -4,7 +4,6 @@
 package kindidentity
 
 import (
-	"context"
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
@@ -64,35 +63,49 @@ func TestD5LeaseKeyReceiptSealsAndRequiresVerificationOnRestart(t *testing.T) {
 	}
 	api := &kubernetesAPI{client: server.Client(), origin: *target}
 	ctx := t.Context()
-	if err := api.initializeD5LeaseKey(ctx, installation, release, pin, func(_ context.Context, mode platformsecrets.Mode) (string, error) {
-		if mode != platformsecrets.ModeVerify {
-			t.Fatal("an enrolled public pin allowed replacement key creation")
-		}
-		return "", platformsecrets.ErrNotFound
-	}); err == nil {
-		t.Fatal("missing previously enrolled key was accepted")
-	}
-	mode := platformsecrets.ModeBootstrap
-	ensure := func(_ context.Context, observed platformsecrets.Mode) (string, error) {
-		if observed != mode {
-			t.Errorf("producer mode = %v, want %v", observed, mode)
-		}
-		return pin, nil
-	}
-	if err := api.initializeD5LeaseKey(ctx, installation, release, "", ensure); err != nil {
+	state, err := api.readD5LeaseKeyReceipt(ctx, installation, release)
+	if err != nil {
 		t.Fatal(err)
 	}
-	mode = platformsecrets.ModeVerify
-	if err := api.initializeD5LeaseKey(ctx, installation, release, "", ensure); err != nil {
+	state.Metadata.Annotations[d5ExpectedPublic] = pin + "other"
+	if err := api.publishD5LeaseKey(ctx, state, installation, release, pin); err == nil || patches != 0 {
+		t.Fatal("an enrolled public pin allowed a different key")
+	}
+	delete(state.Metadata.Annotations, d5ExpectedPublic)
+	if err := api.publishD5LeaseKey(ctx, state, installation, release, pin); err != nil {
 		t.Fatal(err)
 	}
-	if patches != 1 {
-		t.Fatalf("restart patched receipt %d times", patches)
+	state, err = api.readD5LeaseKeyReceipt(ctx, installation, release)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if err := api.initializeD5LeaseKey(ctx, "foreign-installation", release, "", func(context.Context, platformsecrets.Mode) (string, error) {
-		t.Fatal("foreign installation reached the key producer")
-		return "", nil
-	}); err == nil {
+	if err := api.publishD5LeaseKey(ctx, state, installation, release, pin); err != nil || patches != 1 {
+		t.Fatalf("restart patched receipt %d times: %v", patches, err)
+	}
+	if _, err := api.readD5LeaseKeyReceipt(ctx, "foreign-installation", release); err == nil {
 		t.Fatal("foreign installation used the receipt")
+	}
+}
+
+func TestD5LeasePublicReadbackRejectsIncompleteKeyPair(t *testing.T) {
+	public, private, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clear(private)
+	store := &platformKeyReconcileStore{values: map[platformsecrets.Key][]byte{
+		platformsecrets.IoriD5LeasePublic: base64.StdEncoding.AppendEncode(nil, public),
+	}}
+	if _, err := readD5LeasePublic(t.Context(), store); err == nil || store.creates != 0 || store.reads != 0 {
+		t.Fatal("a public record without its original seed was accepted")
+	}
+	store.values[platformsecrets.IoriD5LeaseSeed] = []byte("forbidden-to-read")
+	got, err := readD5LeasePublic(t.Context(), store)
+	if err != nil || got != base64.RawURLEncoding.EncodeToString(public) || store.creates != 0 || store.reads != 1 {
+		t.Fatalf("invalid public-only verification: %v", err)
+	}
+	delete(store.values, platformsecrets.IoriD5LeasePublic)
+	if _, err := readD5LeasePublic(t.Context(), store); err == nil || store.creates != 0 || store.reads != 1 {
+		t.Fatal("a seed without its original public record was accepted")
 	}
 }

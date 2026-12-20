@@ -27,7 +27,7 @@ func TestPlatformKeyInitializationModes(t *testing.T) {
 			if ready {
 				label = "/verify"
 			}
-			t.Run(consumer.Initializer.Namespace+label, func(t *testing.T) {
+			t.Run(consumer.Reader.Namespace+label, func(t *testing.T) {
 				f := newPlatformKeyFixture(t, consumer)
 				if ready {
 					f.markReady()
@@ -35,22 +35,17 @@ func TestPlatformKeyInitializationModes(t *testing.T) {
 				var calls []platformKeyCall
 				ensure := func(_ context.Context, key platformsecrets.Key, mode platformsecrets.Mode) error {
 					calls = append(calls, platformKeyCall{key, mode})
-					if !ready && len(calls) == 1 {
-						return platformsecrets.ErrNotFound
-					}
 					return nil
 				}
-				want := []platformKeyCall{{consumer.Keys[0], platformsecrets.ModeVerify}}
-				remaining := consumer.Keys[1:]
+				var want []platformKeyCall
 				wantPatches := 0
 				if !ready {
 					for _, key := range consumer.Keys {
 						want = append(want, platformKeyCall{key, platformsecrets.ModeBootstrap})
 					}
 					wantPatches = 1
-					remaining = consumer.Keys
 				}
-				for _, key := range remaining {
+				for _, key := range consumer.Keys {
 					want = append(want, platformKeyCall{key, platformsecrets.ModeVerify})
 				}
 				f.onPatch = func() (int, error) {
@@ -204,45 +199,6 @@ func TestPlatformKeyInitializationFailsClosedOnUnverifiedKeys(t *testing.T) {
 
 const testEnvoyHMACImage = "fixture.test/iori-envoy-gateway:v1.10.1@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 
-func TestPlatformKeyAgentStartupRetriesVerificationOnly(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		for _, limit := range []time.Duration{platformAgentStartup, 2 * platformAgentProbePeriod} {
-			ctx := t.Context()
-			cancel := func() {}
-			if limit < platformAgentStartup {
-				ctx, cancel = context.WithTimeout(ctx, limit)
-			}
-			start := time.Now()
-			attempts := 0
-			err := waitForPlatformAgent(ctx, platformsecrets.IoriPreconditions, func(_ context.Context, _ platformsecrets.Key, mode platformsecrets.Mode) error {
-				if mode != platformsecrets.ModeVerify {
-					t.Fatal("startup probe attempted bootstrap")
-				}
-				attempts++
-				return errors.New("Agent unavailable")
-			})
-			cancel()
-			if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) != limit || attempts < 2 {
-				t.Fatalf("unexpected startup timing: %v, %d attempts", err, attempts)
-			}
-		}
-		attempts := 0
-		err := waitForPlatformAgent(t.Context(), platformsecrets.IoriPreconditions, func(_ context.Context, _ platformsecrets.Key, mode platformsecrets.Mode) error {
-			if mode != platformsecrets.ModeVerify {
-				t.Fatal("startup probe attempted bootstrap")
-			}
-			attempts++
-			if attempts < 3 {
-				return errors.New("Agent unavailable")
-			}
-			return platformsecrets.ErrNotFound
-		})
-		if !errors.Is(err, platformsecrets.ErrNotFound) || attempts != 3 {
-			t.Fatalf("unexpected response once the Agent is ready: %v, %d attempts", err, attempts)
-		}
-	})
-}
-
 func TestPlatformKeyWaitUsesCurrentReplicaBeforeReadiness(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := newPlatformKeyFixture(t, FoundationConsumers()[0])
@@ -359,29 +315,28 @@ func TestPlatformKeyInitializationRejectsUnqualifiedConsumer(t *testing.T) {
 	}
 }
 
-func TestPlatformKeyInitializationRechecksConsumerAfterAgentStarts(t *testing.T) {
+func TestPlatformKeyReconciliationRechecksConsumerBeforePublication(t *testing.T) {
 	f := newPlatformKeyFixture(t, FoundationConsumers()[1])
+	writes := 0
 	err := f.run(t.Context(), func(_ context.Context, _ platformsecrets.Key, mode platformsecrets.Mode) error {
-		if mode != platformsecrets.ModeVerify {
-			t.Fatal("bootstrap permitted after the observed Deployment was replaced")
+		if mode == platformsecrets.ModeBootstrap {
+			writes++
+			f.deployment.Metadata.UID = "replacement"
 		}
-		f.deployment.Metadata.UID = "replacement"
 		return nil
 	})
-	if err == nil || !strings.Contains(err.Error(), "replaced during bootstrap") || f.patches != 0 {
+	if err == nil || !strings.Contains(err.Error(), "replaced during bootstrap") || writes != 1 || f.patches != 0 {
 		t.Fatalf("replacement accepted: %v", err)
 	}
 }
 
-func TestInitializePlatformKeysRejectsUnpinnedInputs(t *testing.T) {
+func TestWaitForPlatformKeyConsumerRejectsUnpinnedInputs(t *testing.T) {
 	t.Setenv("KUBERNETES_SERVICE_HOST", "kubernetes.example.test")
-	if err := InitializePlatformKeys(t.Context(), "default"); err == nil || !strings.Contains(err.Error(), "namespace") {
+	if err := WaitForPlatformKeyConsumer(t.Context(), "default", nil); err == nil || !strings.Contains(err.Error(), "namespace") {
 		t.Fatal("unexpected result for a foreign namespace")
 	}
-	if err := InitializePlatformKeys(t.Context(), FoundationConsumers()[0].Initializer.Namespace); err == nil || !strings.Contains(err.Error(), "Service IP") {
-		t.Fatal("unexpected result for a DNS hostname")
-	}
-	if err := WaitForPlatformKeyConsumer(t.Context(), FoundationConsumers()[0].Initializer.Namespace, nil); err == nil || !strings.Contains(err.Error(), "Service IP") {
+
+	if err := WaitForPlatformKeyConsumer(t.Context(), FoundationConsumers()[0].Reader.Namespace, nil); err == nil || !strings.Contains(err.Error(), "Service IP") {
 		t.Fatal("waiter accepted a DNS hostname")
 	}
 }
@@ -404,7 +359,7 @@ type platformKeyFixture struct {
 }
 
 func newPlatformKeyFixture(t *testing.T, consumer FoundationConsumer) *platformKeyFixture {
-	namespace := consumer.Initializer.Namespace
+	namespace := consumer.Reader.Namespace
 	f := &platformKeyFixture{
 		t: t, consumer: consumer,
 		deployment: newPlatformKeyDeployment(consumer.Reader),
@@ -454,8 +409,12 @@ func newPlatformKeyDeployment(reader FoundationRole) platformKeyDeployment {
 		d.Spec.Template.Spec.Volumes = []platformKeyVolume{{Name: "envoy-hmac", EmptyDir: &platformKeyEmptyDir{Medium: "Memory"}}}
 	case "prt-kaname":
 		d.Spec.Template.Spec.InitContainers = []platformKeyContainer{{
-			Name: "openbao-agent", Image: platformReaderAgentImage, Command: []string{"/usr/bin/bao"}, Args: []string{"agent", "-config=/etc/iori/bao-agent/agent.hcl"},
+			Name: "openbao-private-agent", Image: platformReaderAgentImage, RestartPolicy: "Always",
+			Command: []string{"/usr/bin/bao"}, Args: []string{"agent", "-config=/etc/iori/bao-private-agent/agent.hcl"},
+			VolumeMounts: []platformKeyVolumeMount{{Name: "bao-private", MountPath: "/var/run/kaname/bao-private"}, {Name: "bao-keys", MountPath: "/var/run/kaname/bao-keys"}},
 		}}
+		d.Spec.Template.Spec.Volumes = []platformKeyVolume{{Name: "bao-private", EmptyDir: &platformKeyEmptyDir{Medium: "Memory"}},
+			{Name: "bao-keys", EmptyDir: &platformKeyEmptyDir{Medium: "Memory"}}}
 	case "prt-iori":
 		d.Spec.Template.Spec.InitContainers = []platformKeyContainer{{
 			Name: "openbao-agent", Image: platformReaderAgentImage, Command: []string{"/usr/bin/bao"}, Args: []string{"agent", "-config=/etc/iori-openbao-agent/agent.hcl"},
@@ -472,7 +431,7 @@ func (f *platformKeyFixture) markReady() {
 
 func (f *platformKeyFixture) run(ctx context.Context, ensure ensurePlatformKey) error {
 	api := f.api()
-	return api.initializePlatformKeys(ctx, f.consumer, testEnvoyHMACImage, ensure)
+	return api.reconcilePlatformKeys(ctx, f.consumer, testEnvoyHMACImage, ensure)
 }
 
 func (f *platformKeyFixture) api() kubernetesAPI {
@@ -502,7 +461,7 @@ func (f *platformKeyFixture) RoundTrip(r *http.Request) (*http.Response, error) 
 		}
 		return f.response(r, status, f.deployment)
 	}
-	path := "/api/v1/namespaces/" + f.consumer.Initializer.Namespace + "/configmaps/bao-agent-keys-state"
+	path := "/api/v1/namespaces/" + f.consumer.Reader.Namespace + "/configmaps/bao-agent-keys-state"
 	if r.URL.Path != path {
 		f.t.Fatal("unexpected Kubernetes state request destination")
 	}

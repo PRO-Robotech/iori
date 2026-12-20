@@ -402,17 +402,6 @@ openbao:
                   matchLabels:
                     app.kubernetes.io/name: openbao-platform-controller
               - namespaceSelector:
-                  matchExpressions:
-                    - key: kubernetes.io/metadata.name
-                      operator: In
-                      values:
-                        - prt-iori
-                        - prt-kaname
-                        - prt-envoy
-                podSelector:
-                  matchLabels:
-                    app.kubernetes.io/name: bao-agent-keys
-              - namespaceSelector:
                   matchLabels:
                     kubernetes.io/metadata.name: prt-envoy
                 podSelector:

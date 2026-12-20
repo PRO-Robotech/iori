@@ -108,8 +108,8 @@ func TestIoriDatabaseFoundationAddsOnlyDatabaseRolesAndAuditAuthority(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(database) != len(base)+12 {
-		t.Fatalf("database foundation added %d requests, want twelve", len(database)-len(base))
+	if len(database) != len(base)+10 {
+		t.Fatalf("database foundation added %d requests, want ten", len(database)-len(base))
 	}
 	hashPaths := [...]string{"sys/policies/acl/iori-database-audit", "sys/policies/acl/iori-database-current-audit"}
 	const hashACL = `{"path":{"sys/audit-hash/mvp":{"capabilities":["update"],"required_parameters":["input"],"allowed_parameters":{"input":[]}}}}`
@@ -144,16 +144,10 @@ func TestIoriDatabaseFoundationAddsOnlyDatabaseRolesAndAuditAuthority(t *testing
 		database = slices.Delete(database, index, index+2)
 	}
 	additional := database[len(base):]
-	checkFoundationRole(t, additional[:2], "iori-d5-lease-key-initializer", "prt-iori", "iori-d5-lease-key-initializer", map[string]string{
-		"platform-secrets/data/prt-iori/d5-lease-signing-seed/v1":       `"create", "read"`,
-		"platform-secrets/data/prt-iori/d5-lease-signing-public/v1":     `"create", "read"`,
-		"platform-secrets/metadata/prt-iori/d5-lease-signing-seed/v1":   `"read"`,
-		"platform-secrets/metadata/prt-iori/d5-lease-signing-public/v1": `"read"`,
-	})
-	checkFoundationRole(t, additional[2:], "iori-d5-lease-signer", "prt-iori", "iori-openbao-binding-lease", map[string]string{
+	checkFoundationRole(t, additional, "iori-d5-lease-signer", "prt-iori", "iori-openbao-binding-lease", map[string]string{
 		"platform-secrets/data/prt-iori/d5-lease-signing-seed/v1": `"read"`,
 	})
-	audited := []string{"iori-d5-lease-key-initializer", "iori-d5-lease-signer", "bao-iori-cnpg-tenant-server"}
+	audited := []string{"iori-d5-lease-signer", "bao-iori-cnpg-tenant-server"}
 	for _, reader := range databaseV2MaterialReaders {
 		audited = append(audited, reader.role.Name)
 	}
@@ -195,7 +189,9 @@ func TestIoriDatabaseFoundationAddsOnlyDatabaseRolesAndAuditAuthority(t *testing
 			}
 			remaining = strings.Replace(remaining, line, "", 1)
 		}
-		for _, path := range []string{hashPaths[0], hashPaths[1], "auth/k8s-kind/role/iori-database-audit", "auth/k8s-kind/role/iori-database-current-audit"} {
+		for _, path := range []string{hashPaths[0], hashPaths[1], "auth/k8s-kind/role/iori-database-audit", "auth/k8s-kind/role/iori-database-current-audit",
+			"platform-secrets/metadata/prt-iori/d5-lease-signing-seed/v1", "platform-secrets/metadata/prt-iori/d5-lease-signing-public/v1",
+			"platform-secrets/data/prt-iori/d5-lease-signing-public/v1"} {
 			line := fmt.Sprintf("path %q { capabilities = [\"read\"] }\n", path)
 			if !strings.Contains(remaining, line) {
 				t.Errorf("database auditor cannot read %s", path)

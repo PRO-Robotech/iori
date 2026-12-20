@@ -10,15 +10,9 @@ import (
 	"errors"
 )
 
-// EnsureD5LeaseKeyWithAgent returns only the confirmed public key. The caller
-// selects bootstrap using the durable application installation reservation.
-func EnsureD5LeaseKeyWithAgent(ctx context.Context, mode Mode) (string, error) {
-	store := newAgentStore(agentSocket)
-	defer store.client.CloseIdleConnections()
-	return ensureD5LeaseKey(ctx, store, mode)
-}
-
-func ensureD5LeaseKey(ctx context.Context, store Store, mode Mode) (string, error) {
+// EnsureD5LeaseKey binds the original seed and its public record during the
+// first OpenBao installation. The caller owns the one-time bootstrap claim.
+func EnsureD5LeaseKey(ctx context.Context, store Store, mode Mode) (string, error) {
 	if mode != ModeBootstrap && mode != ModeVerify {
 		return "", errors.New("invalid D5 lease key initialization mode")
 	}

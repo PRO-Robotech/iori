@@ -26,7 +26,6 @@ const (
 	platformAgentProbePeriod = time.Second
 	platformReaderAgentImage = "172.18.0.1:30555/iori/upstream/ghcr.io/openbao/openbao:2.7.3@sha256:b9418c63e2185157d8ee8689a8a93265d5aadad677d6320156172bd42ad3b10b"
 	platformEnvoyNamespace   = "prt-envoy"
-	platformEnvoyImageFile   = "/var/run/iori/kind-identity/kubernetes/envoy-image"
 	platformEnvoyStockDigest = "@sha256:2a44052a88f02ae07e693543b19f88a8b800e6487433b9ec63d3eefff05cf9fd"
 )
 
@@ -37,28 +36,8 @@ var (
 	platformEnvoyDigestImage      = regexp.MustCompile(`^[^/@[:space:]]+/[^@[:space:]]+@sha256:[a-f0-9]{64}$`)
 )
 
-// InitializePlatformKeys runs in the system installation Job. The Helm
-// reservation grants bootstrap for this namespace until the keys are verified
-// and the reservation becomes immutable.
-func InitializePlatformKeys(ctx context.Context, namespace string) error {
-	consumer, err := platformKeyConsumer(namespace)
-	if err != nil {
-		return err
-	}
-	api, err := openPlatformKeyAPI()
-	if err != nil {
-		return err
-	}
-	defer api.client.CloseIdleConnections()
-	envoyImage, err := readPlatformEnvoyImage(namespace)
-	if err != nil {
-		return err
-	}
-	return api.initializePlatformKeys(ctx, consumer, envoyImage, platformsecrets.EnsureWithAgent)
-}
-
-// WaitForPlatformKeyConsumer runs before the Job's OpenBao Agent starts.
-// A replica can be present while the application's init containers await keys.
+// WaitForPlatformKeyConsumer waits for the Helm consumer Deployment to have
+// a current replica. It does not require the consumer or its Agent to be Ready.
 func WaitForPlatformKeyConsumer(ctx context.Context, namespace string, origin *string) error {
 	consumer, err := platformKeyConsumer(namespace)
 	if err != nil {
@@ -74,7 +53,7 @@ func WaitForPlatformKeyConsumer(ctx context.Context, namespace string, origin *s
 		return err
 	}
 	defer api.client.CloseIdleConnections()
-	envoyImage, err := readPlatformEnvoyImage(namespace)
+	envoyImage, err := api.platformConsumerImage(ctx, namespace)
 	if err != nil {
 		return err
 	}
@@ -83,7 +62,7 @@ func WaitForPlatformKeyConsumer(ctx context.Context, namespace string, origin *s
 
 func platformKeyConsumer(namespace string) (FoundationConsumer, error) {
 	for _, consumer := range FoundationConsumers() {
-		if consumer.Initializer.Namespace == namespace {
+		if consumer.Reader.Namespace == namespace {
 			return consumer, nil
 		}
 	}
@@ -122,15 +101,21 @@ func openPlatformKeyAPI() (*kubernetesAPI, error) {
 	return openAPI(host)
 }
 
-func readPlatformEnvoyImage(namespace string) (string, error) {
+func (api *kubernetesAPI) platformConsumerImage(ctx context.Context, namespace string) (string, error) {
 	if namespace != platformEnvoyNamespace {
 		return "", nil
 	}
-	image, err := readProjected(platformEnvoyImageFile)
-	if err != nil || !platformEnvoyDigestImage.Match(image) || strings.HasSuffix(string(image), platformEnvoyStockDigest) {
-		return "", errors.New("the projected Envoy Gateway HMAC image pin is missing or invalid")
+	const name = "bao-agent-keys-config"
+	var profile publishedConfigMap
+	if err := api.get(ctx, "/api/v1/namespaces/"+namespace+"/configmaps/"+name, &profile); err != nil {
+		return "", err
 	}
-	return string(image), nil
+	image := profile.Data["envoy-image"]
+	if !publicTrustOwner(profile, name, namespace, "envoy") || !profile.Immutable || len(profile.Data) != 1 ||
+		!platformEnvoyDigestImage.MatchString(image) || strings.HasSuffix(image, platformEnvoyStockDigest) {
+		return "", errors.New("the Helm Envoy Gateway HMAC image pin is missing or invalid")
+	}
+	return image, nil
 }
 
 func (api *kubernetesAPI) waitForPlatformKeyConsumer(ctx context.Context, reader FoundationRole, envoyImage string) error {
@@ -201,6 +186,10 @@ type platformKeyDeployment struct {
 }
 
 func (api *kubernetesAPI) platformKeyConsumerUID(ctx context.Context, reader FoundationRole, envoyImage string) (string, error) {
+	return api.helmKeyConsumerUID(ctx, reader, strings.TrimPrefix(reader.Namespace, "prt-"), envoyImage)
+}
+
+func (api *kubernetesAPI) helmKeyConsumerUID(ctx context.Context, reader FoundationRole, release, envoyImage string) (string, error) {
 	namespace, name := reader.Namespace, reader.ServiceAccount
 	// Each catalog reader's ServiceAccount has the same name as its Deployment.
 	path := "/apis/apps/v1/namespaces/" + namespace + "/deployments/" + name
@@ -211,14 +200,13 @@ func (api *kubernetesAPI) platformKeyConsumerUID(ctx context.Context, reader Fou
 		}
 		return "", fmt.Errorf("could not read platform key consumer Deployment %s/%s: %w", namespace, name, errors.Join(err, ctx.Err()))
 	}
-	release := strings.TrimPrefix(namespace, "prt-")
 	m := deployment.Metadata
 	if deployment.APIVersion != "apps/v1" || deployment.Kind != "Deployment" ||
 		m.Name != name || m.Namespace != namespace || m.UID == "" || m.ResourceVersion == "" || m.Generation < 1 ||
 		m.DeletionTimestamp != nil || len(m.OwnerReferences) != 0 ||
 		m.Labels["app.kubernetes.io/managed-by"] != "Helm" ||
 		m.Annotations["meta.helm.sh/release-name"] != release || m.Annotations["meta.helm.sh/release-namespace"] != namespace ||
-		deployment.Spec.Template.Spec.ServiceAccount != reader.ServiceAccount || !deployment.hasPlatformKeyConsumerContainer(namespace, envoyImage) {
+		deployment.Spec.Template.Spec.ServiceAccount != reader.ServiceAccount || !deployment.hasPlatformKeyConsumerContainer(namespace, name, envoyImage) {
 		return "", fmt.Errorf("unexpected installation for platform key consumer Deployment %s/%s", namespace, name)
 	}
 	if deployment.Spec.Replicas < 1 || deployment.Status.ObservedGeneration != m.Generation ||
@@ -228,12 +216,24 @@ func (api *kubernetesAPI) platformKeyConsumerUID(ctx context.Context, reader Fou
 	return m.UID, nil
 }
 
-func (d *platformKeyDeployment) hasPlatformKeyConsumerContainer(namespace, envoyImage string) bool {
+func (d *platformKeyDeployment) hasPlatformKeyConsumerContainer(namespace, name, envoyImage string) bool {
 	pod := d.Spec.Template.Spec
-	configPath := "-config=/etc/iori-openbao-agent/agent.hcl"
 	if namespace == "prt-kaname" {
-		configPath = "-config=/etc/iori/bao-agent/agent.hcl"
+		return slices.ContainsFunc(pod.InitContainers, func(c platformKeyContainer) bool {
+			return c.Name == "openbao-private-agent" && c.Image == platformReaderAgentImage && c.RestartPolicy == "Always" &&
+				slices.Equal(c.Command, []string{"/usr/bin/bao"}) && slices.Equal(c.Args, []string{"agent", "-config=/etc/iori/bao-private-agent/agent.hcl"}) &&
+				slices.Contains(c.VolumeMounts, platformKeyVolumeMount{Name: "bao-private", MountPath: "/var/run/kaname/bao-private"}) &&
+				slices.Contains(c.VolumeMounts, platformKeyVolumeMount{Name: "bao-keys", MountPath: "/var/run/kaname/bao-keys"})
+		}) && memoryKeyVolume(pod.Volumes, "bao-private") && memoryKeyVolume(pod.Volumes, "bao-keys")
 	}
+	if name == foundationD5LeaseSigner().ServiceAccount {
+		return slices.ContainsFunc(pod.InitContainers, func(c platformKeyContainer) bool {
+			return c.Name == "openbao-d5-key-agent" && c.Image == platformReaderAgentImage && c.RestartPolicy == "" &&
+				slices.Equal(c.Command, []string{"/usr/bin/bao"}) && slices.Equal(c.Args, []string{"agent", "-config=/etc/iori-d5-agent/agent.hcl"}) &&
+				slices.Contains(c.VolumeMounts, platformKeyVolumeMount{Name: "d5-agent-output", MountPath: "/var/run/iori/d5-agent"})
+		}) && memoryKeyVolume(pod.Volumes, "d5-agent-output")
+	}
+	const configPath = "-config=/etc/iori-openbao-agent/agent.hcl"
 	agent := slices.IndexFunc(pod.InitContainers, func(c platformKeyContainer) bool {
 		return c.Name == "openbao-agent" && c.Image == platformReaderAgentImage && c.RestartPolicy == "" &&
 			slices.Equal(c.Command, []string{"/usr/bin/bao"}) && slices.Equal(c.Args, []string{"agent", configPath})
@@ -243,9 +243,7 @@ func (d *platformKeyDeployment) hasPlatformKeyConsumerContainer(namespace, envoy
 	}
 	const hmacVolume, hmacPath = "envoy-hmac", "/run/iori/envoy-hmac"
 	return envoyImage != "" &&
-		slices.ContainsFunc(pod.Volumes, func(v platformKeyVolume) bool {
-			return v.Name == hmacVolume && v.EmptyDir != nil && v.EmptyDir.Medium == "Memory"
-		}) &&
+		memoryKeyVolume(pod.Volumes, hmacVolume) &&
 		slices.Contains(pod.InitContainers[agent].VolumeMounts, platformKeyVolumeMount{Name: hmacVolume, MountPath: hmacPath}) &&
 		slices.ContainsFunc(pod.Containers, func(c platformKeyContainer) bool {
 			return c.Name == "envoy-gateway" && c.Image == envoyImage && len(c.Command) == 0 &&
@@ -254,8 +252,14 @@ func (d *platformKeyDeployment) hasPlatformKeyConsumerContainer(namespace, envoy
 		})
 }
 
-func (api *kubernetesAPI) initializePlatformKeys(ctx context.Context, consumer FoundationConsumer, envoyImage string, ensure ensurePlatformKey) error {
-	namespace, keys := consumer.Initializer.Namespace, consumer.Keys
+func memoryKeyVolume(volumes []platformKeyVolume, name string) bool {
+	return slices.ContainsFunc(volumes, func(v platformKeyVolume) bool {
+		return v.Name == name && v.EmptyDir != nil && v.EmptyDir.Medium == "Memory"
+	})
+}
+
+func (api *kubernetesAPI) reconcilePlatformKeys(ctx context.Context, consumer FoundationConsumer, envoyImage string, ensure ensurePlatformKey) error {
+	namespace, keys := consumer.Reader.Namespace, consumer.Keys
 	path := "/api/v1/namespaces/" + namespace + "/configmaps/" + platformKeyState
 	current, err := api.readPlatformKeyState(ctx, path, namespace)
 	if err != nil {
@@ -265,18 +269,7 @@ func (api *kubernetesAPI) initializePlatformKeys(ctx context.Context, consumer F
 	if err != nil {
 		return err
 	}
-	// Probe using verification so a retry while the Agent starts cannot repeat
-	// a write. Confirmed absence is a valid readiness signal on a cold install.
-	probeErr := waitForPlatformAgent(ctx, keys[0], ensure)
-	if probeErr != nil && !errors.Is(probeErr, platformsecrets.ErrNotFound) {
-		return probeErr
-	}
-	if current.Immutable {
-		if probeErr != nil {
-			return fmt.Errorf("required platform key %s is absent", keys[0])
-		}
-		keys = keys[1:] // The successful startup probe verified the first key.
-	} else {
+	if !current.Immutable {
 		for _, key := range keys {
 			saved, err := api.readPlatformKeyState(ctx, path, namespace)
 			if err != nil {
@@ -287,7 +280,7 @@ func (api *kubernetesAPI) initializePlatformKeys(ctx context.Context, consumer F
 			}
 			changed := saved.Metadata.ResourceVersion != current.Metadata.ResourceVersion
 			if saved.Immutable && changed {
-				// A concurrent Job completed the same reservation.
+				// A concurrent reconciliation completed the same reservation.
 				current = saved
 				break
 			}
@@ -312,25 +305,10 @@ func (api *kubernetesAPI) initializePlatformKeys(ctx context.Context, consumer F
 			return errors.Join(fmt.Errorf("could not verify platform key %s", key), ctx.Err())
 		}
 	}
-	return api.confirmPlatformKeyState(ctx, path, namespace, current)
-}
-
-func waitForPlatformAgent(ctx context.Context, key platformsecrets.Key, ensure ensurePlatformKey) error {
-	startup, cancel := context.WithTimeout(ctx, platformAgentStartup)
-	defer cancel()
-	probe := time.NewTicker(platformAgentProbePeriod)
-	defer probe.Stop()
-	for startup.Err() == nil {
-		err := ensure(startup, key, platformsecrets.ModeVerify)
-		if startup.Err() == nil && (err == nil || errors.Is(err, platformsecrets.ErrNotFound)) {
-			return err
-		}
-		select {
-		case <-startup.Done():
-		case <-probe.C:
-		}
+	if observed, err := api.platformKeyConsumerUID(ctx, consumer.Reader, envoyImage); err != nil || observed != consumerUID {
+		return errors.Join(errors.New("the platform key consumer changed before readiness publication"), err)
 	}
-	return fmt.Errorf("platform key Agent did not become ready: %w", startup.Err())
+	return api.confirmPlatformKeyState(ctx, path, namespace, current)
 }
 
 func (api *kubernetesAPI) readPlatformKeyState(ctx context.Context, path, namespace string) (publishedConfigMap, error) {

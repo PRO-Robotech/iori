@@ -1,4 +1,4 @@
-{{- $name := "bao-agent-keys" -}}
+{{- $name := "openbao-platform-key-state" -}}
 {{- $stateName := "bao-agent-keys-state" -}}
 {{- $configName := "bao-agent-keys-config" -}}
 {{- $namespace := .Release.Namespace -}}
@@ -7,12 +7,7 @@
 {{- if not (and (eq .Release.Name (trimPrefix "prt-" $namespace)) $deployment) -}}
   {{- fail "bao-agent-keys requires the matching application release in prt-iori, prt-kaname or prt-envoy" -}}
 {{- end -}}
-{{- $serviceAccount := printf "%s-initializer" $deployment -}}
 {{- $envoy := eq $namespace "prt-envoy" -}}
-{{- $image := .Values.adapterImage -}}
-{{- if not (and (kindIs "string" $image) (regexMatch `^[^@[:space:]]+@sha256:[a-f0-9]{64}$` $image)) -}}
-  {{- fail "bao-agent-keys.adapterImage must be pinned by sha256 digest" -}}
-{{- end -}}
 {{- $envoyImage := "" -}}
 {{- if $envoy -}}
   {{- $envoyImage = (index .Values "gateway-helm").global.images.envoyGateway.image -}}
@@ -29,18 +24,18 @@
   {{- $annotations := $metadata.annotations | default dict -}}
   {{- $labels := $metadata.labels | default dict -}}
   {{- $data := $state.data | default dict -}}
-  {{- if not (and $state.immutable (eq $metadata.name $stateName) (eq $metadata.namespace $namespace)
+  {{- if not (and (eq $metadata.name $stateName) (eq $metadata.namespace $namespace)
                   (not $metadata.deletionTimestamp) (empty $metadata.ownerReferences) (empty $state.binaryData)
                   (eq (get $annotations "meta.helm.sh/release-name") .Release.Name)
                   (eq (get $annotations "meta.helm.sh/release-namespace") $namespace)
                   (eq (get $labels "app.kubernetes.io/managed-by") "Helm")
-                  (deepEqual $data (dict "phase" "ready" "format" "1"))) -}}
-    {{- fail (printf "ConfigMap %s/%s must be an immutable ready state owned by Helm release %s" $namespace $stateName .Release.Name) -}}
+                  (or (and (not $state.immutable) (empty $data))
+                      (and $state.immutable (deepEqual $data (dict "phase" "ready" "format" "1"))))) -}}
+    {{- fail (printf "ConfigMap %s/%s must be the reserved or sealed key state owned by Helm release %s" $namespace $stateName .Release.Name) -}}
   {{- end -}}
 {{- else if not .Release.IsInstall -}}
   {{- fail (printf "ConfigMap %s/%s is required on upgrade" $namespace $stateName) -}}
 {{- end -}}
-{{- $role := printf "%s-initializer" (trimPrefix "prt-" $namespace) -}}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -52,12 +47,13 @@ metadata:
     meta.helm.sh/release-name: {{ .Release.Name }}
     meta.helm.sh/release-namespace: {{ $namespace }}
     helm.sh/resource-policy: keep
-{{- if $state }}
+{{- if $state.immutable }}
 immutable: true
 data:
   phase: ready
   format: "1"
 {{- end }}
+{{- if $envoy }}
 ---
 apiVersion: v1
 kind: ConfigMap
@@ -66,43 +62,7 @@ metadata:
   namespace: {{ $namespace }}
 immutable: true
 data:
-  {{- if $envoy }}
   envoy-image: {{ $envoyImage | quote }}
-  {{- end }}
-  agent.hcl: |
-    log_level = "warn"
-
-    vault {
-      address = "https://openbao.prt-openbao.svc.cluster.local:8200"
-      ca_cert = "/etc/iori/bao-agent/ca.crt"
-      retry {
-        num_retries = -1
-      }
-    }
-
-    auto_auth {
-      method "kubernetes" {
-        mount_path = "auth/k8s-kind"
-        config = {
-          role = {{ $role | quote }}
-          token_path = "/var/run/iori/bao-agent-auth/token"
-        }
-      }
-    }
-
-    api_proxy {
-      use_auto_auth_token = "force"
-    }
-
-    listener "unix" {
-      address = "/var/run/iori/bao-agent/initializer.sock"
-      socket_mode = "0600"
-      socket_user = "65532"
-      socket_group = "65532"
-      tls_disable = true
-      require_request_header = true
-    }
-{{- if $envoy }}
 ---
 apiVersion: v1
 kind: ConfigMap
@@ -165,7 +125,7 @@ spec:
     - expression: >-
         object.spec.template.spec.containers.exists(container,
         container.name == 'envoy-gateway' && container.image == {{ $envoyImage | toJson }})
-      message: The Envoy Gateway image must use the digest selected by bao-agent-keys for HMAC file support.
+      message: The Envoy Gateway image must use the digest selected for HMAC file support.
       reason: Forbidden
     - expression: >-
         has(object.spec.template.spec.volumes) && object.spec.template.spec.volumes.exists(volume,
@@ -182,13 +142,6 @@ spec:
   validationActions: [Deny]
 {{- end }}
 ---
-apiVersion: v1
-kind: ServiceAccount
-metadata:
-  name: {{ $serviceAccount }}
-  namespace: {{ $namespace }}
-automountServiceAccountToken: false
----
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -203,6 +156,18 @@ rules:
     resources: [deployments]
     resourceNames: [{{ $deployment }}]
     verbs: [get]
+  {{- if $envoy }}
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [{{ $configName }}]
+    verbs: [get]
+  {{- end }}
+  {{- if and (eq $namespace "prt-iori") (eq .Values.certificateProfile "iori-database") }}
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [iori-d5-lease-key]
+    verbs: [get]
+  {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -210,154 +175,5 @@ metadata:
   name: {{ $name }}
   namespace: {{ $namespace }}
 subjects:
-  - kind: ServiceAccount
-    name: {{ $serviceAccount }}
-    namespace: {{ $namespace }}
-roleRef:
-  apiGroup: rbac.authorization.k8s.io
-  kind: Role
-  name: {{ $name }}
-{{- if .Release.IsInstall }}
----
-apiVersion: batch/v1
-kind: Job
-metadata:
-  name: {{ $name }}
-  namespace: {{ $namespace }}
-  labels:
-    app.kubernetes.io/name: {{ $name }}
-spec:
-  # The second Pod receives a new Agent login and verifies the completed
-  # reservation without creating any record or advancing a KV version.
-  completions: 2
-  parallelism: 1
-  activeDeadlineSeconds: 600
-  backoffLimit: 2
-  template:
-    metadata:
-      labels:
-        app.kubernetes.io/name: {{ $name }}
-    spec:
-      serviceAccountName: {{ $serviceAccount }}
-      automountServiceAccountToken: false
-      enableServiceLinks: false
-      restartPolicy: Never
-      securityContext:
-        runAsNonRoot: true
-        runAsUser: 65532
-        runAsGroup: 65532
-        fsGroup: 65532
-        seccompProfile:
-          type: RuntimeDefault
-      initContainers:
-        - name: wait-for-consumer
-          image: {{ $image | quote }}
-          imagePullPolicy: IfNotPresent
-          args: [wait-platform-key-consumer, {{ $namespace | quote }}]
-          securityContext:
-            allowPrivilegeEscalation: false
-            readOnlyRootFilesystem: true
-            capabilities:
-              drop: [ALL]
-          resources:
-            requests:
-              cpu: 25m
-              memory: 32Mi
-            limits:
-              cpu: 250m
-              memory: 128Mi
-          volumeMounts:
-            - name: kube-api
-              mountPath: /var/run/iori/kind-identity/kubernetes
-              readOnly: true
-        - name: openbao-agent
-          image: 172.18.0.1:30555/iori/upstream/ghcr.io/openbao/openbao:2.7.3@sha256:b9418c63e2185157d8ee8689a8a93265d5aadad677d6320156172bd42ad3b10b
-          imagePullPolicy: IfNotPresent
-          command: [/usr/bin/bao]
-          args: [agent, -config=/etc/iori/bao-agent/agent.hcl]
-          restartPolicy: Always
-          securityContext:
-            allowPrivilegeEscalation: false
-            readOnlyRootFilesystem: true
-            capabilities:
-              drop: [ALL]
-          resources:
-            requests:
-              cpu: 25m
-              memory: 32Mi
-            limits:
-              cpu: 250m
-              memory: 128Mi
-          volumeMounts:
-            - name: agent-config
-              mountPath: /etc/iori/bao-agent
-              readOnly: true
-            - name: agent-auth
-              mountPath: /var/run/iori/bao-agent-auth
-              readOnly: true
-            - name: agent-socket
-              mountPath: /var/run/iori/bao-agent
-      containers:
-        - name: initializer
-          image: {{ $image | quote }}
-          imagePullPolicy: IfNotPresent
-          args: [initialize-platform-keys, {{ $namespace | quote }}]
-          securityContext:
-            allowPrivilegeEscalation: false
-            readOnlyRootFilesystem: true
-            capabilities:
-              drop: [ALL]
-          resources:
-            requests:
-              cpu: 25m
-              memory: 32Mi
-            limits:
-              cpu: 250m
-              memory: 128Mi
-          volumeMounts:
-            - name: agent-socket
-              mountPath: /var/run/iori/bao-agent
-              readOnly: true
-            - name: kube-api
-              mountPath: /var/run/iori/kind-identity/kubernetes
-              readOnly: true
-      volumes:
-        - name: agent-socket
-          emptyDir:
-            medium: Memory
-            sizeLimit: 1Mi
-        - name: agent-config
-          projected:
-            sources:
-              - configMap:
-                  name: {{ $configName }}
-                  items: [{key: agent.hcl, path: agent.hcl}]
-              - configMap:
-                  name: trust-openbao-server
-                  items: [{key: ca.crt, path: ca.crt}]
-        - name: agent-auth
-          projected:
-            defaultMode: 0440
-            sources:
-              - serviceAccountToken:
-                  audience: {{ printf "iori://kind/%s" $role | quote }}
-                  expirationSeconds: 600
-                  path: token
-        - name: kube-api
-          projected:
-            defaultMode: 0440
-            sources:
-              - serviceAccountToken:
-                  expirationSeconds: 600
-                  path: token
-              - configMap:
-                  name: kube-root-ca.crt
-                  items:
-                    - key: ca.crt
-                      path: ca.crt
-              {{- if $envoy }}
-              - configMap:
-                  name: {{ $configName }}
-                  items: [{key: envoy-image, path: envoy-image}]
-              {{- end }}
-{{- end }}
+  - {kind: ServiceAccount, name: openbao-platform-controller, namespace: prt-openbao}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $name }}}

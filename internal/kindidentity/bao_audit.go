@@ -91,12 +91,12 @@ func baoFoundationAuditRoles(profile kindPKIProfile, nativeJobs bool) []baoAudit
 	for _, role := range foundationConsumerRoles() {
 		roles = append(roles, baoAuditRole{role: role, audience: role.Audience(), ttl: FoundationTokenTTLSeconds, createIfAbsent: true})
 	}
-	fixedRoles := []FoundationRole{FoundationProxyReader().Role, foundationOAuthInitializer(), foundationKanameSigning(), authorizationControllerRole()}
+	fixedRoles := []FoundationRole{FoundationProxyReader().Role, foundationOAuthInitializer(), foundationKanameSigning(), foundationPlatformKeyWriter(), authorizationControllerRole()}
 	if nativeJobs {
 		fixedRoles = append(fixedRoles, nativeJobSigningRole())
 	}
 	if profile == databaseKindPKIProfile {
-		fixedRoles = append(fixedRoles, foundationD5LeaseKeyInitializer(), foundationD5LeaseSigner())
+		fixedRoles = append(fixedRoles, foundationD5LeaseSigner())
 		for _, reader := range databaseV2MaterialReaders {
 			fixedRoles = append(fixedRoles, reader.role)
 		}

@@ -9,11 +9,11 @@
   {{- fail "openBaoBindingLease.enabled must be a boolean" -}}
 {{- end -}}
 {{- if hasKey $owner "signingSeedBase64" -}}
-  {{- fail "openBaoBindingLease.signingSeedBase64 is retired; the D5 initializer and OpenBao Agent supply the signing key" -}}
+  {{- fail "openBaoBindingLease.signingSeedBase64 is retired; the installed OpenBao Agent supplies the signing key" -}}
 {{- end -}}
 {{- if $owner.enabled -}}
 {{- if not (semverCompare ">=1.29.0-0" .Capabilities.KubeVersion.Version) -}}
-  {{- fail "the D5 lease key initializer requires Kubernetes 1.29 or later for the OpenBao Agent sidecar" -}}
+  {{- fail "the D5 lease signer requires Kubernetes 1.29 or later" -}}
 {{- end -}}
 {{- $reader := .Values.databaseReference | default dict -}}
 {{- $readerRelease := $owner.readerReleaseName | default .Release.Name -}}
@@ -97,7 +97,7 @@
 {{- if and $pin (or (not (regexMatch `^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$` $pin)) (and $readerKey (ne $readerKey $pin))) -}}
   {{- fail "the D5 lease signer requires the canonical public key pinned by its reader" -}}
 {{- end -}}
-{{- include "iori.d5LeaseKeyBootstrap" (dict "root" . "owner" $owner "ca" $ca "pin" $pin) }}
+{{- include "iori.d5LeaseKeyBootstrap" (dict "root" . "pin" $pin) }}
 ---
 {{- include "iori.databaseReferenceAdapter" (dict "root" . "owner" $owner "name" "iori-openbao-binding-lease" "mode" "openbao-binding-lease"
     "callerUri" $callerURI "callerPin" $readerPin "callerPinFile" $readerPinFile
@@ -116,10 +116,8 @@
 {{- $release := $root.Release.Name -}}
 {{- $namespace := $root.Release.Namespace -}}
 {{- $installation := $root.Values.installationId -}}
-{{- $name := "iori-d5-lease-key-initializer" -}}
+{{- $name := "openbao-platform-d5-lease-key" -}}
 {{- $receiptName := "iori-d5-lease-key" -}}
-{{- $agent := include "iori.d5LeaseKeyAgentInputs" (dict "role" $name "file" "" "ca" .ca) | fromJson -}}
-{{- $kube := include "iori.kubernetesAPI" (.owner.bootstrapKubernetes | default dict) | fromJson -}}
 {{- $receipt := lookup "v1" "ConfigMap" $namespace $receiptName | default dict -}}
 {{- if $receipt -}}
   {{- $meta := $receipt.metadata | default dict -}}
@@ -141,8 +139,6 @@
 {{- else if not $root.Release.IsInstall -}}
   {{- fail "D5 lease key installation receipt is required on upgrade" -}}
 {{- end -}}
-{{- $labels := dict "app.kubernetes.io/name" $name "app.kubernetes.io/instance" $release -}}
-{{- $job := printf "%s-%s" $name ((list $agent.name .owner.image $installation $release .pin .owner.imagePullSecrets) | toJson | sha256sum | trunc 10) }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -152,6 +148,9 @@ metadata:
     app.kubernetes.io/managed-by: Helm
   annotations:
     iori.pro-robotech.io/installation-id: {{ $installation | quote }}
+    {{- if .pin }}
+    iori.pro-robotech.io/d5-public-key: {{ .pin | quote }}
+    {{- end }}
     helm.sh/resource-policy: keep
     meta.helm.sh/release-name: {{ $release | quote }}
     meta.helm.sh/release-namespace: {{ $namespace | quote }}
@@ -159,13 +158,6 @@ metadata:
 immutable: true
 data: {{- $receipt.data | toYaml | nindent 2 }}
 {{- end }}
----
-apiVersion: v1
-kind: ServiceAccount
-metadata:
-  name: {{ $name }}
-  namespace: {{ $namespace }}
-automountServiceAccountToken: false
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
@@ -177,6 +169,10 @@ rules:
     resources: [configmaps]
     resourceNames: [{{ $receiptName }}]
     verbs: [get, patch]
+  - apiGroups: [apps]
+    resources: [deployments]
+    resourceNames: [iori-openbao-binding-lease]
+    verbs: [get]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -185,85 +181,5 @@ metadata:
   namespace: {{ $namespace }}
 roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $name }}}
 subjects:
-  - {kind: ServiceAccount, name: {{ $name }}, namespace: {{ $namespace }}}
----
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata:
-  name: {{ $name }}
-  namespace: {{ $namespace }}
-spec:
-  podSelector:
-    matchLabels: {{- $labels | toYaml | nindent 6 }}
-  policyTypes: [Ingress, Egress]
-  ingress: []
-  egress:
-    {{- $kube.egress | toYaml | nindent 4 }}
-    {{- include "iori.d5OpenBaoEgress" . | nindent 4 }}
-    - to:
-        - namespaceSelector:
-            matchLabels: {kubernetes.io/metadata.name: kube-system}
-          podSelector:
-            matchLabels: {k8s-app: kube-dns}
-      ports:
-        - {protocol: UDP, port: 53}
-        - {protocol: TCP, port: 53}
----
-{{ include "iori.d5LeaseKeyAgentConfig" (dict "agent" $agent "namespace" $namespace) }}
----
-apiVersion: batch/v1
-kind: Job
-metadata:
-  name: {{ $job }}
-  namespace: {{ $namespace }}
-spec:
-  activeDeadlineSeconds: 240
-  backoffLimit: 2
-  template:
-    metadata:
-      labels: {{- $labels | toYaml | nindent 8 }}
-    spec:
-      serviceAccountName: {{ $name }}
-      automountServiceAccountToken: false
-      enableServiceLinks: false
-      restartPolicy: Never
-      nodeSelector:
-        kubernetes.io/os: linux
-        kubernetes.io/arch: amd64
-      securityContext:
-        runAsNonRoot: true
-        runAsUser: 65532
-        runAsGroup: 65532
-        fsGroup: 65532
-        seccompProfile: {type: RuntimeDefault}
-      {{- with .owner.imagePullSecrets }}
-      imagePullSecrets: {{ . | toYaml | nindent 8 }}
-      {{- end }}
-      initContainers:
-        {{- include "iori.d5LeaseKeyAgentContainer" $agent | nindent 8 }}
-      containers:
-        - name: initialize-d5-lease-key
-          image: {{ .owner.image | quote }}
-          imagePullPolicy: IfNotPresent
-          args: [initialize-d5-lease-key, {{ $installation | quote }}, {{ $release | quote }}, {{ .pin | quote }}, {{ $kube.origin | quote }}]
-          securityContext:
-            readOnlyRootFilesystem: true
-            allowPrivilegeEscalation: false
-            capabilities: {drop: [ALL]}
-          resources:
-            requests: {cpu: 25m, memory: 32Mi}
-            limits: {cpu: 250m, memory: 128Mi}
-          volumeMounts:
-            - {name: d5-agent-output, mountPath: /var/run/iori/bao-agent, readOnly: true}
-            - {name: kube-api, mountPath: /var/run/iori/kind-identity/kubernetes, readOnly: true}
-      volumes:
-        {{- include "iori.d5LeaseKeyAgentVolumes" $agent | nindent 8 }}
-        - name: kube-api
-          projected:
-            defaultMode: 0440
-            sources:
-              - serviceAccountToken: {expirationSeconds: 600, path: token}
-              - configMap:
-                  name: kube-root-ca.crt
-                  items: [{key: ca.crt, path: ca.crt}]
+  - {kind: ServiceAccount, name: openbao-platform-controller, namespace: prt-openbao}
 {{- end -}}

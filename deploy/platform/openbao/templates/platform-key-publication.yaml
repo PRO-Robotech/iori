@@ -1,0 +1,71 @@
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: iori-openbao-platform-key-publication
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    matchPolicy: Exact
+    resourceRules:
+      - {apiGroups: [""], apiVersions: [v1], resources: [configmaps], operations: [CREATE, UPDATE, DELETE], scope: Namespaced}
+  matchConditions:
+    - name: platform-key-receipt
+      expression: >-
+        (request.namespace in ['prt-envoy', 'prt-iori', 'prt-kaname'] &&
+         (request.operation == 'DELETE' ? oldObject.metadata.name : object.metadata.name) == 'bao-agent-keys-state') ||
+        (request.namespace == 'prt-iori' &&
+         (request.operation == 'DELETE' ? oldObject.metadata.name : object.metadata.name) == 'iori-d5-lease-key')
+  variables:
+    - name: d5
+      expression: "object.metadata.name == 'iori-d5-lease-key'"
+    - name: empty
+      expression: "(!has(object.immutable) || !object.immutable) && (!has(object.data) || size(object.data) == 0)"
+    - name: reservation
+      expression: >-
+        has(object.metadata.labels) && 'app.kubernetes.io/managed-by' in object.metadata.labels &&
+        object.metadata.labels['app.kubernetes.io/managed-by'] == 'Helm' &&
+        has(object.metadata.annotations) &&
+        'helm.sh/resource-policy' in object.metadata.annotations && object.metadata.annotations['helm.sh/resource-policy'] == 'keep' &&
+        'meta.helm.sh/release-name' in object.metadata.annotations &&
+        (variables.d5 ? object.metadata.annotations['meta.helm.sh/release-name'].matches('^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$') :
+         'prt-' + object.metadata.annotations['meta.helm.sh/release-name'] == request.namespace) &&
+        'meta.helm.sh/release-namespace' in object.metadata.annotations &&
+        object.metadata.annotations['meta.helm.sh/release-namespace'] == request.namespace &&
+        (!has(object.metadata.ownerReferences) || size(object.metadata.ownerReferences) == 0) &&
+        (!has(object.binaryData) || size(object.binaryData) == 0) &&
+        (!variables.d5 || ('iori.pro-robotech.io/installation-id' in object.metadata.annotations &&
+          object.metadata.annotations['iori.pro-robotech.io/installation-id'].matches('^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$')))
+    - name: previouslyEmpty
+      expression: "(!has(oldObject.immutable) || !oldObject.immutable) && (!has(oldObject.data) || size(oldObject.data) == 0)"
+    - name: ready
+      expression: >-
+        has(object.immutable) && object.immutable && has(object.data) && size(object.data) == 2 &&
+        'phase' in object.data && object.data['phase'] == 'ready' &&
+        (variables.d5 ? ('ed25519' in object.data && object.data['ed25519'].matches('^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$') &&
+          (!('iori.pro-robotech.io/d5-public-key' in object.metadata.annotations) ||
+           object.metadata.annotations['iori.pro-robotech.io/d5-public-key'] == object.data['ed25519'])) :
+         ('format' in object.data && object.data['format'] == '1'))
+  validations:
+    - expression: >-
+        request.operation != 'CREATE' || (variables.reservation && variables.empty)
+      message: Platform key publication requires a named empty Helm reservation.
+      reason: Forbidden
+    - expression: >-
+        request.operation != 'UPDATE' || (variables.reservation && object.metadata.annotations == oldObject.metadata.annotations &&
+          ((variables.previouslyEmpty && (variables.empty || (variables.ready &&
+            request.userInfo.username == 'system:serviceaccount:prt-openbao:openbao-platform-controller'))) ||
+           (has(oldObject.immutable) && oldObject.immutable && variables.ready && object.data == oldObject.data)))
+      message: Only the OpenBao platform controller may seal a reserved key receipt.
+      reason: Forbidden
+    - expression: >-
+        request.operation != 'DELETE' || (namespaceObject != null && namespaceObject.status.phase == 'Terminating')
+      message: Platform key receipts may be deleted only in a terminating namespace.
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: iori-openbao-platform-key-publication
+spec:
+  policyName: iori-openbao-platform-key-publication
+  validationActions: [Deny]

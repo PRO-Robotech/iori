@@ -88,9 +88,8 @@ func (role FoundationRole) Audience() string { return "iori://kind/" + role.Name
 func (role FoundationRole) Path() string     { return FoundationKubernetesRolePrefix + role.Name }
 
 type FoundationConsumer struct {
-	Reader      FoundationRole
-	Initializer FoundationRole
-	Keys        []platformsecrets.Key
+	Reader FoundationRole
+	Keys   []platformsecrets.Key
 }
 
 type FoundationKeyReader struct {
@@ -109,33 +108,22 @@ func FoundationConsumers() []FoundationConsumer {
 	}
 }
 
-// The file-rendering init Agent only receives keys that are projected to
-// files. The private Agent reads the mail-code key on demand over its socket.
-func (consumer FoundationConsumer) templateKeys() []platformsecrets.Key {
-	keys := make([]platformsecrets.Key, 0, len(consumer.Keys))
-	for _, key := range consumer.Keys {
-		if key != platformsecrets.KanameMailCodes {
-			keys = append(keys, key)
-		}
-	}
-	return keys
-}
-
 func foundationConsumerRoles() []FoundationRole {
 	var roles []FoundationRole
 	for _, consumer := range FoundationConsumers() {
-		roles = append(roles, consumer.Reader, consumer.Initializer)
+		if consumer.Reader != foundationKanameSigning() {
+			roles = append(roles, consumer.Reader)
+		}
 	}
 	return roles
 }
 
 func foundationConsumer(namespace, serviceAccount string, keys ...platformsecrets.Key) FoundationConsumer {
-	service := strings.TrimPrefix(namespace, "prt-")
-	return FoundationConsumer{
-		Reader:      FoundationRole{Name: service + "-reader", Namespace: namespace, ServiceAccount: serviceAccount},
-		Initializer: FoundationRole{Name: service + "-initializer", Namespace: namespace, ServiceAccount: serviceAccount + "-initializer"},
-		Keys:        keys,
+	reader := FoundationRole{Name: strings.TrimPrefix(namespace, "prt-") + "-reader", Namespace: namespace, ServiceAccount: serviceAccount}
+	if namespace == "prt-kaname" {
+		reader = foundationKanameSigning()
 	}
+	return FoundationConsumer{Reader: reader, Keys: keys}
 }
 
 func FoundationProxyReader() FoundationKeyReader {
@@ -164,9 +152,10 @@ func foundationKanameSigning() FoundationRole {
 	return FoundationRole{Name: "kaname-signing", Namespace: "prt-kaname", ServiceAccount: "kaname"}
 }
 
-func foundationD5LeaseKeyInitializer() FoundationRole {
-	const name = "iori-d5-lease-key-initializer"
-	return FoundationRole{Name: name, Namespace: "prt-iori", ServiceAccount: name}
+func foundationPlatformKeyWriter() FoundationRole {
+	const name = "openbao-platform-key-writer"
+	controller := FoundationAuditor()
+	return FoundationRole{Name: name, Namespace: controller.Namespace, ServiceAccount: controller.ServiceAccount}
 }
 
 func foundationD5LeaseSigner() FoundationRole {
@@ -245,12 +234,17 @@ func installationFoundationPlan(kubernetesCA string, profile kindPKIProfile, nat
 	}
 
 	auditRules := []foundationACLRule{{path: FoundationKVConfigPath}}
+	var keyWriterRules []foundationACLRule
 	for _, consumer := range FoundationConsumers() {
-		readerRules, err := foundationSecretRules(consumer.Reader, consumer.templateKeys(), false)
-		if err != nil {
-			return nil, err
+		for _, key := range consumer.Keys {
+			path, _ := key.Path()
+			keyWriterRules = append(keyWriterRules, foundationACLRule{path: platformsecrets.Mount + "/data/" + path, capabilities: `"create"`})
+			auditRules = append(auditRules, foundationACLRule{path: platformsecrets.Mount + "/metadata/" + path})
 		}
-		initializerRules, err := foundationSecretRules(consumer.Initializer, consumer.Keys, true)
+		if consumer.Reader == foundationKanameSigning() {
+			continue
+		}
+		readerRules, err := foundationSecretRules(consumer.Reader, consumer.Keys)
 		if err != nil {
 			return nil, err
 		}
@@ -258,15 +252,14 @@ func installationFoundationPlan(kubernetesCA string, profile kindPKIProfile, nat
 			readerRules = append(readerRules, foundationOAuthRules(false)...)
 		}
 		writes = append(writes, foundationRolePolicyWrite(consumer.Reader, readerRules))
-		writes = append(writes, foundationRolePolicyWrite(consumer.Initializer, initializerRules))
-		auditRules = append(auditRules,
-			foundationACLRule{path: consumer.Reader.Path()},
-			foundationACLRule{path: consumer.Initializer.Path()},
-		)
+		auditRules = append(auditRules, foundationACLRule{path: consumer.Reader.Path()})
 	}
+	keyWriter := foundationPlatformKeyWriter()
+	writes = append(writes, foundationRoleWrites(keyWriter, keyWriterRules)...)
+	auditRules = append(auditRules, foundationACLRule{path: keyWriter.Path()})
 
 	proxy := FoundationProxyReader()
-	proxyRules, err := foundationSecretRules(proxy.Role, proxy.Keys, false)
+	proxyRules, err := foundationSecretRules(proxy.Role, proxy.Keys)
 	if err != nil {
 		return nil, err
 	}
@@ -279,7 +272,8 @@ func installationFoundationPlan(kubernetesCA string, profile kindPKIProfile, nat
 	// can be retired, keeping metadata to prevent a delayed CAS-zero write
 	// from recreating a previously destroyed version.
 	signing := foundationKanameSigning()
-	private, err := foundationSecretRules(signing, []platformsecrets.Key{platformsecrets.KanameMailCodes}, false)
+	private, err := foundationSecretRules(signing, []platformsecrets.Key{platformsecrets.KanameJWKSEncryption,
+		platformsecrets.KanameSecondFactorEncryption, platformsecrets.KanameMailCodes})
 	if err != nil {
 		return nil, err
 	}
@@ -312,8 +306,7 @@ func installationFoundationPlan(kubernetesCA string, profile kindPKIProfile, nat
 		if err != nil {
 			return nil, err
 		}
-		auditRules = append(auditRules, foundationACLRule{path: foundationD5LeaseKeyInitializer().Path()},
-			foundationACLRule{path: foundationD5LeaseSigner().Path()},
+		auditRules = append(auditRules, foundationACLRule{path: foundationD5LeaseSigner().Path()},
 			foundationACLRule{path: dbordereffect.OpenBaoAuditDevicesPath, capabilities: `"read", "sudo"`},
 			foundationACLRule{path: dbordereffect.OpenBaoEffectAuditHeaderPath(), capabilities: `"read", "sudo"`})
 		profile, _ := databaseCurrentBindingProfileFor(DatabaseCurrentBindingAudit)
@@ -329,34 +322,33 @@ func installationFoundationPlan(kubernetesCA string, profile kindPKIProfile, nat
 		return nil, err
 	}
 	writes = append(writes, writerPolicy, foundationAuthRoleWrite(writer))
-	writes = append(writes, foundationRoleWrites(FoundationAuditor(), auditRules)...)
 
+	var leaseWrites []foundationWrite
 	if profile == fullKindPKIProfile || profile == databaseKindPKIProfile {
-		type leaseRole struct {
-			role       FoundationRole
-			keys       []platformsecrets.Key
-			initialize bool
+		for _, key := range []platformsecrets.Key{platformsecrets.IoriD5LeaseSeed, platformsecrets.IoriD5LeasePublic} {
+			path, _ := key.Path()
+			auditRules = append(auditRules, foundationACLRule{path: platformsecrets.Mount + "/metadata/" + path})
 		}
-		leaseRoles := []leaseRole{
-			{foundationD5LeaseKeyInitializer(),
-				[]platformsecrets.Key{platformsecrets.IoriD5LeaseSeed, platformsecrets.IoriD5LeasePublic}, true},
-			{foundationD5LeaseSigner(),
-				[]platformsecrets.Key{platformsecrets.IoriD5LeaseSeed}, false},
-		}
+		public, _ := platformsecrets.IoriD5LeasePublic.Path()
+		auditRules = append(auditRules, foundationACLRule{path: platformsecrets.Mount + "/data/" + public})
+		signer := foundationD5LeaseSigner()
+		roles := []FoundationKeyReader{{Role: signer, Keys: []platformsecrets.Key{platformsecrets.IoriD5LeaseSeed}}}
 		if profile == fullKindPKIProfile {
-			leaseRoles = append(leaseRoles, leaseRole{
-				FoundationRole{"iori-d5-lease-public-reader", "prt-iori", "iori-database-reference-owner"},
-				[]platformsecrets.Key{platformsecrets.IoriD5LeasePublic}, false,
+			roles = append(roles, FoundationKeyReader{
+				Role: FoundationRole{"iori-d5-lease-public-reader", "prt-iori", "iori-database-reference-owner"},
+				Keys: []platformsecrets.Key{platformsecrets.IoriD5LeasePublic},
 			})
 		}
-		for _, d5 := range leaseRoles {
-			rules, err := foundationSecretRules(d5.role, d5.keys, d5.initialize)
+		for _, role := range roles {
+			rules, err := foundationSecretRules(role.Role, role.Keys)
 			if err != nil {
 				return nil, err
 			}
-			writes = append(writes, foundationRoleWrites(d5.role, rules)...)
+			leaseWrites = append(leaseWrites, foundationRoleWrites(role.Role, rules)...)
 		}
 	}
+	writes = append(writes, foundationRoleWrites(FoundationAuditor(), auditRules)...)
+	writes = append(writes, leaseWrites...)
 
 	plan := make([]baoRequest, 0, len(writes))
 	for _, write := range writes {
@@ -371,22 +363,15 @@ func installationFoundationPlan(kubernetesCA string, profile kindPKIProfile, nat
 
 var foundationRelativeKey = regexp.MustCompile(`^[a-z0-9]+(-[a-z0-9]+)*/v1$`)
 
-func foundationSecretRules(role FoundationRole, keys []platformsecrets.Key, initialize bool) ([]foundationACLRule, error) {
+func foundationSecretRules(role FoundationRole, keys []platformsecrets.Key) ([]foundationACLRule, error) {
 	var rules []foundationACLRule
-	capabilities := foundationRead
-	if initialize {
-		capabilities = foundationCreateRead
-	}
 	for _, key := range keys {
 		path, ok := key.Path()
 		relative, sameNamespace := strings.CutPrefix(path, role.Namespace+"/")
 		if !ok || !sameNamespace || !foundationRelativeKey.MatchString(relative) {
 			return nil, fmt.Errorf("invalid platform key %q for OpenBao role %s", key, role.Name)
 		}
-		rules = append(rules, foundationACLRule{path: platformsecrets.Mount + "/data/" + path, capabilities: capabilities})
-		if initialize {
-			rules = append(rules, foundationACLRule{path: platformsecrets.Mount + "/metadata/" + path})
-		}
+		rules = append(rules, foundationACLRule{path: platformsecrets.Mount + "/data/" + path})
 	}
 	return rules, nil
 }

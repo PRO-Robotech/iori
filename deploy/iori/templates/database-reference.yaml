@@ -88,9 +88,7 @@
 
 {{- define "iori.d5LeaseKeyAgentHCL" -}}
 log_level = "warn"
-{{- if .file }}
 exit_after_auth = true
-{{- end }}
 vault {
   address = "https://openbao.prt-openbao.svc.cluster.local:8200"
   ca_cert = "/etc/iori-d5-agent/ca.crt"
@@ -104,7 +102,6 @@ auto_auth {
     }
   }
 }
-{{- if .file }}
 template_config {
   exit_on_retry_failure = true
 }
@@ -117,19 +114,7 @@ template {
   perms = "0400"
   backup = false
 }
-{{- else }}
-api_proxy {
-  use_auto_auth_token = "force"
-}
-listener "unix" {
-  address = "/var/run/iori/bao-agent/initializer.sock"
-  socket_mode = "0600"
-  socket_user = "65532"
-  socket_group = "65532"
-  tls_disable = true
-  require_request_header = true
-}
-{{- end }}
+
 {{- end -}}
 
 {{- define "iori.d5LeaseKeyAgentInputs" -}}
@@ -153,9 +138,6 @@ data: {{- .agent.data | toYaml | nindent 2 }}
   imagePullPolicy: IfNotPresent
   command: [/usr/bin/bao]
   args: [agent, -config=/etc/iori-d5-agent/agent.hcl]
-  {{- if not .file }}
-  restartPolicy: Always
-  {{- end }}
   securityContext:
     allowPrivilegeEscalation: false
     readOnlyRootFilesystem: true
@@ -166,7 +148,7 @@ data: {{- .agent.data | toYaml | nindent 2 }}
   volumeMounts:
     - {name: d5-agent-config, mountPath: /etc/iori-d5-agent, readOnly: true}
     - {name: d5-agent-auth, mountPath: /etc/iori-d5-agent-auth, readOnly: true}
-    - {name: d5-agent-output, mountPath: {{ ternary "/var/run/iori/d5-agent" "/var/run/iori/bao-agent" (not (empty .file)) }}}
+    - {name: d5-agent-output, mountPath: /var/run/iori/d5-agent}
 {{- end -}}
 
 {{- define "iori.d5LeaseKeyAgentVolumes" -}}

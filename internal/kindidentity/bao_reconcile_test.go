@@ -28,7 +28,7 @@ func TestBaoRoleReconcile(t *testing.T) {
 		errorContains  string
 	}{
 		{"cold install", "iori-reader", 404, true, 204, 1, ""},
-		{"concurrent creation confirmed", "kaname-reader", 404, true, 403, 1, ""},
+		{"concurrent creation confirmed", "envoy-reader", 404, true, 403, 1, ""},
 		{"already provisioned", "envoy-reader", 200, true, 0, 0, ""},
 		{"role drift", "iori-reader", 200, true, 0, 0, "audience"},
 		{"permission denied on read", "iori-reader", 403, true, 0, 0, "HTTP 403"},

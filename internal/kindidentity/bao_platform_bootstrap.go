@@ -7,6 +7,8 @@ import (
 	"context"
 	"errors"
 	"time"
+
+	"github.com/PRO-Robotech/iori/internal/platformsecrets"
 )
 
 const (
@@ -125,6 +127,12 @@ func platformInitialSetup(bao baoClient, api *kubernetesAPI, profile kindPKIProf
 		}
 		if nativeJobs {
 			if _, err := bao.initializeNativeJobSigning(ctx, token); err != nil {
+				return err
+			}
+		}
+		if profile == databaseKindPKIProfile || profile == fullKindPKIProfile {
+			store := platformsecrets.NewHTTPStore(bao.http, bao.origin, token)
+			if _, err := platformsecrets.EnsureD5LeaseKey(ctx, store, platformsecrets.ModeBootstrap); err != nil {
 				return err
 			}
 		}

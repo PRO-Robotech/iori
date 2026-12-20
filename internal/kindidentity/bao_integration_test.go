@@ -293,7 +293,7 @@ func checkOpenBaoKanameAgent(t *testing.T, ctx context.Context, bao baoClient, r
 	)
 	t.Run("mail code key", func(t *testing.T) {
 		const path = "data/prt-kaname/mail-codes/v1"
-		// The private Agent can read one version after the initializer wins
+		// The private Agent can read one version after the controller wins
 		// CAS=0. It cannot create the initial record or change its lifetime.
 		call(t, http.MethodPost, path, seed, nil, http.StatusForbidden)
 		if err := bao.call(ctx, http.MethodPost, "platform-secrets/"+path, root, []byte(seed), nil); err != nil {
@@ -364,5 +364,5 @@ func checkOpenBaoKanameAgent(t *testing.T, ctx context.Context, bao baoClient, r
 		call(t, http.MethodDelete, "metadata/"+prefix+"not-a-record", "", nil, http.StatusForbidden)
 	}
 	call(t, http.MethodPut, "destroy/prt-kaname/signing/kaname-fixture", destroyV1, nil, http.StatusForbidden)
-	call(t, http.MethodGet, "data/prt-kaname/second-factor-encryption/v1", "", nil, http.StatusForbidden)
+	call(t, http.MethodGet, "data/prt-kaname/second-factor-encryption/v2", "", nil, http.StatusForbidden)
 }

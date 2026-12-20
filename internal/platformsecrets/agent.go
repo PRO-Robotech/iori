@@ -17,27 +17,22 @@ import (
 	"github.com/PRO-Robotech/iori/internal/nativecreate"
 )
 
-const (
-	agentSocket = "/var/run/iori/bao-agent/initializer.sock"
-	maxKVReply  = 64 << 10
-)
+const maxKVReply = 64 << 10
 
-// The initial writer has its own Agent and ServiceAccount. Only the writer
-// mounts the private socket. Workloads receive rendered files, never a proxy.
 type agentStore struct {
 	client *http.Client
+	origin string
+	token  string
 }
 
-// EnsureWithAgent can access only the compiled catalog via the local
-// auto-auth Agent. The installation controller owns bootstrap authorization.
-func EnsureWithAgent(ctx context.Context, key Key, mode Mode) error {
-	store := newAgentStore(agentSocket)
-	defer store.client.CloseIdleConnections()
-	return Ensure(ctx, store, key, mode)
+// NewHTTPStore operates only on exact catalog records through a pinned
+// OpenBao client or the local auto-auth Agent.
+func NewHTTPStore(client *http.Client, origin, token string) Store {
+	return agentStore{client: client, origin: origin, token: token}
 }
 
 func newAgentStore(socket string) agentStore {
-	return agentStore{client: &http.Client{
+	return agentStore{origin: "http://localhost", client: &http.Client{
 		Timeout: 10 * time.Second,
 		Transport: &http.Transport{
 			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
@@ -113,9 +108,12 @@ func (a agentStore) call(ctx context.Context, key Key, section string, body []by
 	if body != nil {
 		method = http.MethodPost
 	}
-	req, err := http.NewRequestWithContext(ctx, method, "http://localhost/v1/"+Mount+"/"+section+"/"+path, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, method, a.origin+"/v1/"+Mount+"/"+section+"/"+path, bytes.NewReader(body))
 	if err != nil {
 		return nil, errors.New("invalid Agent request")
+	}
+	if a.token != "" {
+		req.Header.Set("X-Vault-Token", a.token)
 	}
 	req.Header.Set("X-Vault-Request", "true")
 	req.Header.Set("Accept", "application/json")

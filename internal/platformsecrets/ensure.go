@@ -88,14 +88,9 @@ func Ensure(ctx context.Context, store Store, key Key, mode Mode) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	var raw [keySize]byte
-	defer clear(raw[:])
-	rand.Read(raw[:])
-	var value []byte
-	if key.usesHex() {
-		value = hex.AppendEncode(nil, raw[:])
-	} else {
-		value = base64.StdEncoding.AppendEncode(nil, raw[:])
+	value, err := Generate(key)
+	if err != nil {
+		return err
 	}
 	defer clear(value)
 	writeErr := store.Create(ctx, key, value)
@@ -117,6 +112,21 @@ func Ensure(ctx context.Context, store Store, key Key, mode Mode) error {
 		return fmt.Errorf("platform key %s: key is absent after CAS create", key)
 	}
 	return nil
+}
+
+// Generate returns a new key in the catalog encoding. The caller must clear
+// the value and prove first-use eligibility before writing it.
+func Generate(key Key) ([]byte, error) {
+	if _, ok := key.Path(); !ok || key == IoriD5LeasePublic {
+		return nil, errors.New("invalid platform key generation target")
+	}
+	var raw [keySize]byte
+	defer clear(raw[:])
+	rand.Read(raw[:])
+	if key.usesHex() {
+		return hex.AppendEncode(nil, raw[:]), nil
+	}
+	return base64.StdEncoding.AppendEncode(nil, raw[:]), nil
 }
 
 func readCurrent(ctx context.Context, store Store, key Key, expected []byte) (bool, error) {

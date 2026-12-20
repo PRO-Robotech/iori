@@ -61,10 +61,6 @@ spec:
         - namespaceSelector:
             matchLabels: {kubernetes.io/metadata.name: prt-iori}
           podSelector:
-            matchLabels: {app.kubernetes.io/name: iori-d5-lease-key-initializer, app.kubernetes.io/instance: iori}
-        - namespaceSelector:
-            matchLabels: {kubernetes.io/metadata.name: prt-iori}
-          podSelector:
             matchLabels: {app.kubernetes.io/name: iori-openbao-binding-lease, app.kubernetes.io/instance: iori}
       ports: [{protocol: TCP, port: 8200}]
 {{- end -}}

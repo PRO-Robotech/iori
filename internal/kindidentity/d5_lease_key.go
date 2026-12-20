@@ -22,47 +22,60 @@ const (
 	d5LeaseKeyPath    = "/api/v1/namespaces/prt-iori/configmaps/" + d5LeaseKeyReceipt
 )
 
+const d5ExpectedPublic = "iori.pro-robotech.io/d5-public-key"
+
 var d5LeaseRelease = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
 
-// InitializeD5LeaseKey runs only as the bounded initializer for the D5 signer.
-func InitializeD5LeaseKey(ctx context.Context, installation, release, expectedPin, origin string) error {
-	if !jwsv1.ValidID(installation) || !d5LeaseRelease.MatchString(release) {
-		return errors.New("invalid D5 lease key installation or release")
+func (api *kubernetesAPI) reconcileD5LeaseKey(ctx context.Context, reader platformsecrets.Store) error {
+	active, err := api.consumerCANamespaceActive(ctx, "prt-iori")
+	if err != nil || !active {
+		return err
 	}
-	api, err := openPlatformAPIOrigin(origin)
+	current, err := api.readD5LeaseKeyReceipt(ctx, "", "")
 	if err != nil {
 		return err
 	}
-	defer api.client.CloseIdleConnections()
-	// Verify the Agent path before any request authorized to create data.
-	if err := waitForPlatformAgent(ctx, platformsecrets.IoriD5LeaseSeed, platformsecrets.EnsureWithAgent); err != nil &&
-		!errors.Is(err, platformsecrets.ErrNotFound) {
+	release := current.Metadata.Annotations["meta.helm.sh/release-name"]
+	installation := current.Metadata.Annotations["iori.pro-robotech.io/installation-id"]
+	signer := foundationD5LeaseSigner()
+	uid, err := api.helmKeyConsumerUID(ctx, signer, release, "")
+	if err != nil {
 		return err
 	}
-	return api.initializeD5LeaseKey(ctx, installation, release, expectedPin, platformsecrets.EnsureD5LeaseKeyWithAgent)
+	public, err := readD5LeasePublic(ctx, reader)
+	if err != nil {
+		return err
+	}
+	if observed, err := api.helmKeyConsumerUID(ctx, signer, release, ""); err != nil || observed != uid {
+		return errors.Join(errors.New("the D5 lease signing Deployment changed during public readback"), err)
+	}
+	return api.publishD5LeaseKey(ctx, current, installation, release, public)
 }
 
-func (api *kubernetesAPI) initializeD5LeaseKey(ctx context.Context, installation, release, expectedPin string,
-	ensure func(context.Context, platformsecrets.Mode) (string, error),
-) error {
-	current, err := api.readD5LeaseKeyReceipt(ctx, installation, release)
-	if err != nil {
-		return err
+func readD5LeasePublic(ctx context.Context, reader platformsecrets.Store) (string, error) {
+	for _, key := range []platformsecrets.Key{platformsecrets.IoriD5LeaseSeed, platformsecrets.IoriD5LeasePublic} {
+		if err := validPlatformKeyMetadata(ctx, reader.Metadata, key); err != nil {
+			return "", errors.New("D5 lease key pair is incomplete in the original OpenBao storage")
+		}
 	}
-	mode := platformsecrets.ModeBootstrap
-	if current.Immutable || expectedPin != "" {
-		mode = platformsecrets.ModeVerify
+	public, err := reader.Read(ctx, platformsecrets.IoriD5LeasePublic)
+	if err != nil || public.Version != 1 {
+		return "", errors.New("D5 lease public key is unavailable in the original OpenBao storage")
 	}
-	public, err := ensure(ctx, mode)
-	if err != nil {
-		return err
+	raw, err := base64.StdEncoding.Strict().DecodeString(string(public.Value))
+	if err != nil || len(raw) != ed25519.PublicKeySize || base64.StdEncoding.EncodeToString(raw) != string(public.Value) {
+		return "", errors.New("invalid D5 signing public record")
 	}
+	return base64.RawURLEncoding.EncodeToString(raw), nil
+}
+
+func (api *kubernetesAPI) publishD5LeaseKey(ctx context.Context, current publishedConfigMap, installation, release, public string) error {
 	key, err := base64.RawURLEncoding.Strict().DecodeString(public)
 	if err != nil || len(key) != ed25519.PublicKeySize || public != base64.RawURLEncoding.EncodeToString(key) ||
 		([ed25519.PublicKeySize]byte)(key) == ([ed25519.PublicKeySize]byte{}) {
 		return errors.New("invalid D5 signing public key")
 	}
-	if expectedPin != "" && public != expectedPin {
+	if expectedPin := current.Metadata.Annotations[d5ExpectedPublic]; expectedPin != "" && public != expectedPin {
 		return errors.New("D5 lease signing key differs from the enrolled public key")
 	}
 	data := map[string]string{"phase": "ready", "ed25519": public}
@@ -93,7 +106,11 @@ func (api *kubernetesAPI) readD5LeaseKeyReceipt(ctx context.Context, installatio
 		return publishedConfigMap{}, err
 	}
 	meta := receipt.Metadata
-	if receipt.APIVersion != "v1" || receipt.Kind != "ConfigMap" || meta.Name != d5LeaseKeyReceipt || meta.Namespace != "prt-iori" ||
+	if installation == "" && release == "" {
+		installation = meta.Annotations["iori.pro-robotech.io/installation-id"]
+		release = meta.Annotations["meta.helm.sh/release-name"]
+	}
+	if !jwsv1.ValidID(installation) || !d5LeaseRelease.MatchString(release) || receipt.APIVersion != "v1" || receipt.Kind != "ConfigMap" || meta.Name != d5LeaseKeyReceipt || meta.Namespace != "prt-iori" ||
 		meta.UID == "" || meta.ResourceVersion == "" || meta.DeletionTimestamp != nil || len(meta.OwnerReferences) != 0 ||
 		len(receipt.BinaryData) != 0 || meta.Labels["app.kubernetes.io/managed-by"] != "Helm" ||
 		meta.Annotations["iori.pro-robotech.io/installation-id"] != installation ||

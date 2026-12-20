@@ -394,14 +394,15 @@ class CNPGMutualTLS(fixture.ProxyRenderTests):
         self.assertNotIn("d5-lease-signing-public/v1", hcl)
         receipt = signer["ConfigMap", "iori-d5-lease-key"]
         self.assertNotIn("data", receipt)
-        boot = next(resource for (kind, _), resource in signer.items() if kind == "Job")["spec"]["template"]["spec"]
-        self.assertEqual(boot["serviceAccountName"], "iori-d5-lease-key-initializer")
-        self.assertEqual(boot["containers"][0]["args"][0], "initialize-d5-lease-key")
-        self.assertEqual(boot["containers"][0]["args"][-1], "https://10.96.0.1:443")
-        self.assertEqual(boot["initContainers"][0]["restartPolicy"], "Always")
-        self.assertEqual(signer["Role", "iori-d5-lease-key-initializer"]["rules"], [{
+        self.assertFalse(any(name.startswith("iori-d5-lease-key-initializer") for _, name in signer))
+        self.assertEqual(signer["Role", "openbao-platform-d5-lease-key"]["rules"], [{
             "apiGroups": [""], "resources": ["configmaps"], "resourceNames": ["iori-d5-lease-key"], "verbs": ["get", "patch"],
+        }, {
+            "apiGroups": ["apps"], "resources": ["deployments"], "resourceNames": ["iori-openbao-binding-lease"], "verbs": ["get"],
         }])
+        self.assertEqual(signer["RoleBinding", "openbao-platform-d5-lease-key"]["subjects"], [
+            {"kind": "ServiceAccount", "name": "openbao-platform-controller", "namespace": "prt-openbao"},
+        ])
         reader_values = {**common_adapter, "address": scope, "clusterId": "fixture", "namespaceUid": fixture.UID,
             "openBao": {
                 "kvMount": "iori-d5-kv", "dataPathPrefix": "iori-d5-kv/data/notes", "authMount": "d5-certs",
