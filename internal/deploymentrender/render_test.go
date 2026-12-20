@@ -10,8 +10,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/http"
-	"net/http/httptest"
 	"reflect"
 	"slices"
 	"strings"
@@ -20,7 +18,6 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/PRO-Robotech/iori/internal/effectreadback"
-	"github.com/PRO-Robotech/iori/internal/launchadmission"
 	"github.com/PRO-Robotech/iori/internal/registry"
 	"github.com/PRO-Robotech/iori/internal/routeledger"
 	"github.com/PRO-Robotech/iori/internal/spec"
@@ -79,14 +76,11 @@ func TestRenderApprovedSlot(t *testing.T) {
 	for name, value := range map[string]string{
 		ProfileAnnotation: plan.ProfileID, GenerationAnnotation: "7", RevisionAnnotation: "11",
 		LaunchPlanAnnotation: plan.LaunchPlanDigest, ProfileDigestAnnotation: plan.ProfileDigest,
-		vaultPrefix + "auth-path": "auth/kubernetes-cluster", vaultPrefix + "role": plan.VaultRole,
-		vaultPrefix + "service": cfg.VaultAddress, vaultPrefix + "agent-image": cfg.VaultAgentImage,
-		vaultPrefix + "ca-cert": "/vault/tls/vault-ca.pem", vaultPrefix + "tls-skip-verify": "false",
-		vaultPrefix + "agent-inject-perms-bind-00": "0400", vaultPrefix + "agent-inject-file-bind-00": "database.json",
-		vaultPrefix + "agent-inject-secret-bind-00": "iori/data/database/db-example/5?version=7",
-		vaultPrefix + "agent-inject-template-bind-00": `{{- with secret "iori/data/database/db-example/5?version=7" -}}` +
-			`{"kvVersion":{{ .Data.metadata.version | toJSON }},"value":{{ index .Data.data "url" | toJSON }}}{{- end -}}`,
-		vaultPrefix + "agent-inject-secret-bind-01": "iori/data/config/mode/2?version=1",
+		workloaddelivery.ModeAnnotation:               workloaddelivery.ModeKanameJWT,
+		workloaddelivery.ConfigMapAnnotation:          plan.DirectDelivery.ConfigMap,
+		workloaddelivery.MaterialDigestAnnotation:     plan.DirectDelivery.MaterialDigest,
+		workloaddelivery.SubjectAudienceAnnotation:    plan.DirectDelivery.SubjectTokenAudience,
+		workloaddelivery.FederationAudienceAnnotation: plan.DirectDelivery.FederationTokenAudience,
 	} {
 		if annotations[name] != value {
 			t.Errorf("annotation %s is %q, wanted %q", name, annotations[name], value)
@@ -102,8 +96,8 @@ func TestRenderApprovedSlot(t *testing.T) {
 	if app["image"] != "registry.test/services/web@"+testDigest("a") || app["env"] != nil || app["envFrom"] != nil ||
 		app["securityContext"].(map[string]any)["readOnlyRootFilesystem"] != true ||
 		!reflect.DeepEqual(app["command"], []any{"/opt/iori-launch-bin/iori-launch"}) ||
-		!reflect.DeepEqual(app["args"], []any{"--value-file", "DATABASE_URL=7:/vault/secrets/database.json", "--value-file",
-			"MODE=1:/vault/secrets/mode.json", "--", "/app", "literal $$(MODE)", "$$$$", ""}) {
+		!reflect.DeepEqual(app["args"], []any{"--value-file", "DATABASE_URL=7:/vault/secrets/prepared/database.json", "--value-file",
+			"MODE=1:/vault/secrets/prepared/mode.json", "--", "/app", "literal $$(MODE)", "$$$$", ""}) {
 		t.Errorf("render changed application image or launch semantics: %v", app)
 	}
 	probe := app["readinessProbe"].(map[string]any)
@@ -112,17 +106,13 @@ func TestRenderApprovedSlot(t *testing.T) {
 		t.Errorf("unexpected readiness probe: %v", probe)
 	}
 	volumes := spec["volumes"].([]any)
-	wantToken := map[string]any{"name": "vault-auth", "projected": map[string]any{"sources": []any{
-		map[string]any{"serviceAccountToken": map[string]any{"audience": plan.VaultAudience, "expirationSeconds": float64(600), "path": "token"}},
-	}}}
-	if len(volumes) != 2 || !reflect.DeepEqual(volumes[1], wantToken) {
-		t.Fatalf("unexpected Vault JWT projection: %v", volumes)
+	if len(volumes) != 1 || !reflect.DeepEqual(volumes[0], map[string]any{"name": launcherVolume, "emptyDir": map[string]any{}}) {
+		t.Fatalf("the base template contains unapproved volumes: %v", volumes)
 	}
-	verifyStructuralAdmission(t, cfg, pod)
 }
 
 func TestRenderDirectDelivery(t *testing.T) {
-	cfg, target, plan := directRenderFixture(t)
+	cfg, target, plan := renderFixture(t)
 	renderer, err := New(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -145,10 +135,11 @@ func TestRenderDirectDelivery(t *testing.T) {
 	wantAnnotations := map[string]any{
 		ProfileAnnotation: plan.ProfileID, GenerationAnnotation: "7", RevisionAnnotation: "11",
 		LaunchPlanAnnotation: plan.LaunchPlanDigest, ProfileDigestAnnotation: plan.ProfileDigest,
-		workloaddelivery.ModeAnnotation:            workloaddelivery.ModeKanameJWT,
-		workloaddelivery.ConfigMapAnnotation:       plan.DirectDelivery.ConfigMap,
-		workloaddelivery.MaterialDigestAnnotation:  plan.DirectDelivery.MaterialDigest,
-		workloaddelivery.SubjectAudienceAnnotation: plan.DirectDelivery.SubjectTokenAudience,
+		workloaddelivery.ModeAnnotation:               workloaddelivery.ModeKanameJWT,
+		workloaddelivery.ConfigMapAnnotation:          plan.DirectDelivery.ConfigMap,
+		workloaddelivery.MaterialDigestAnnotation:     plan.DirectDelivery.MaterialDigest,
+		workloaddelivery.SubjectAudienceAnnotation:    plan.DirectDelivery.SubjectTokenAudience,
+		workloaddelivery.FederationAudienceAnnotation: plan.DirectDelivery.FederationTokenAudience,
 	}
 	if !reflect.DeepEqual(annotations, wantAnnotations) {
 		t.Fatalf("unexpected direct delivery annotations: %v", annotations)
@@ -168,7 +159,7 @@ func TestRenderDirectDelivery(t *testing.T) {
 }
 
 func TestRenderSuspensionScalesToZeroAndDeniesLaunch(t *testing.T) {
-	cfg, target, plan := directRenderFixture(t)
+	cfg, target, plan := renderFixture(t)
 	renderer, err := New(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -195,11 +186,11 @@ func TestRenderSuspensionScalesToZeroAndDeniesLaunch(t *testing.T) {
 }
 
 func TestRenderSealsAllFederatedAudiences(t *testing.T) {
-	cfg, target, plan := directRenderFixture(t)
-	stagedDigest := plan.LaunchPlanDigest
-	setFederatedLaunchDigest(t, cfg, plan)
-	if plan.LaunchPlanDigest == stagedDigest {
-		t.Fatal("staged launch digest was reused for protected federation")
+	cfg, target, plan := renderFixture(t)
+	image := cfg.ImageSource.(testImageSource).image
+	stagedDigest, err := DirectLaunchPlanDigest(image, cfg.CarrierImage, plan.Render, []string{"/app", "literal $(MODE)", "$$", ""})
+	if err != nil || plan.LaunchPlanDigest == stagedDigest {
+		t.Fatalf("historical staged digest must differ from the federation plan: %v", err)
 	}
 	renderer, err := New(cfg)
 	if err != nil {
@@ -229,21 +220,8 @@ func TestRenderSealsAllFederatedAudiences(t *testing.T) {
 	}
 }
 
-func setFederatedLaunchDigest(t *testing.T, cfg Config, plan *effectreadback.WorkloadPlan) {
-	t.Helper()
-	plan.DirectDelivery.FederationTokenAudience = "https://kaname.test/federation"
-	image := cfg.ImageSource.(testImageSource).image
-	var err error
-	plan.LaunchPlanDigest, err = FederatedLaunchPlanDigest(image, cfg.CarrierImage, plan.Render,
-		[]string{"/app", "literal $(MODE)", "$$", ""}, *plan.DirectDelivery, plan.VaultAudience)
-	if err != nil {
-		t.Fatal(err)
-	}
-}
-
 func TestDeriveNativeLaunchPlanBeforeMaterialIsSealed(t *testing.T) {
-	cfg, target, plan := directRenderFixture(t)
-	setFederatedLaunchDigest(t, cfg, plan)
+	cfg, target, plan := renderFixture(t)
 	approved := plan.LaunchPlanDigest
 	renderer, err := New(cfg)
 	if err != nil {
@@ -298,14 +276,13 @@ func TestDeriveNativeLaunchPlanBeforeMaterialIsSealed(t *testing.T) {
 }
 
 func TestRenderDirectDeliveryWithoutBindings(t *testing.T) {
-	cfg, target, plan := directRenderFixture(t)
-	cfg.VaultAgentImage, cfg.VaultAddress, cfg.VaultTLSSecret, cfg.VaultTLSCAFile = "", "", "", ""
+	cfg, target, plan := renderFixture(t)
 	target.Current.Spec.Components[0].Bindings = nil
 	setSpecDigest(t, target)
 	plan.Bindings, plan.Render = []statusevidence.Binding{}, []effectreadback.WorkloadRenderBinding{}
 	image := cfg.ImageSource.(testImageSource).image
 	var err error
-	plan.LaunchPlanDigest, err = DirectLaunchPlanDigest(image, cfg.CarrierImage, plan.Render, []string{"/app", "literal $(MODE)", "$$", ""})
+	plan.LaunchPlanDigest, err = FederatedLaunchPlanDigest(image, cfg.CarrierImage, plan.Render, []string{"/app", "literal $(MODE)", "$$", ""}, *plan.DirectDelivery, plan.VaultAudience)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -347,6 +324,7 @@ func TestRenderRejectsUnapprovedDirectDelivery(t *testing.T) {
 		}},
 		{"legacy mount", func(_ *Config, plan *effectreadback.WorkloadPlan) { plan.VaultAuthMount = "kubernetes" }},
 		{"legacy role", func(_ *Config, plan *effectreadback.WorkloadPlan) { plan.VaultRole = "workload" }},
+		{"missing federation audience", func(_ *Config, plan *effectreadback.WorkloadPlan) { plan.DirectDelivery.FederationTokenAudience = "" }},
 		{"missing material", func(_ *Config, plan *effectreadback.WorkloadPlan) { plan.DirectDelivery.MaterialDigest = "" }},
 		{"shared audience", func(_ *Config, plan *effectreadback.WorkloadPlan) {
 			plan.DirectDelivery.SubjectTokenAudience = plan.VaultAudience
@@ -355,7 +333,7 @@ func TestRenderRejectsUnapprovedDirectDelivery(t *testing.T) {
 		{"writable app root", func(cfg *Config, _ *effectreadback.WorkloadPlan) { cfg.ReadOnlyRootFilesystem = false }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cfg, target, plan := directRenderFixture(t)
+			cfg, target, plan := renderFixture(t)
 			tc.mutate(&cfg, plan)
 			renderer, err := New(cfg)
 			if err != nil {
@@ -368,28 +346,42 @@ func TestRenderRejectsUnapprovedDirectDelivery(t *testing.T) {
 	}
 }
 
-func TestDirectOnlyRenderer(t *testing.T) {
-	cfg, target, direct := directRenderFixture(t)
-	cfg.VaultAddress, cfg.VaultAgentImage = "", ""
-	if _, err := New(cfg); !errors.Is(err, workloadfence.ErrDenied) {
-		t.Fatalf("stock TLS without its Vault Agent returned %v", err)
+func TestRendererRejectsFormerVaultInjectorSettingsAndPlan(t *testing.T) {
+	cfg, target, plan := renderFixture(t)
+	oldProfile := cfg
+	oldProfile.VaultAgentImage = "registry.test/platform/vault@" + testDigest("d")
+	oldProfile.VaultAddress = "https://vault.test:8200"
+	oldProfile.VaultTLSSecret = "vault-ca"
+	oldProfile.VaultTLSCAFile = "vault-ca.pem"
+	for name, profile := range map[string]Config{
+		"complete profile": oldProfile,
+		"agent image":      {VaultAgentImage: oldProfile.VaultAgentImage},
+		"service origin":   {VaultAddress: oldProfile.VaultAddress},
+		"TLS Secret":       {VaultTLSSecret: oldProfile.VaultTLSSecret},
+		"TLS CA":           {VaultTLSCAFile: oldProfile.VaultTLSCAFile},
+	} {
+		t.Run(name, func(t *testing.T) {
+			probe := cfg
+			probe.VaultAgentImage, probe.VaultAddress = profile.VaultAgentImage, profile.VaultAddress
+			probe.VaultTLSSecret, probe.VaultTLSCAFile = profile.VaultTLSSecret, profile.VaultTLSCAFile
+			if _, err := New(probe); !errors.Is(err, workloadfence.ErrDenied) || !strings.Contains(err.Error(), "Vault Injector settings are retired") {
+				t.Fatalf("legacy rendering settings returned %v", err)
+			}
+		})
 	}
-	cfg.VaultTLSSecret, cfg.VaultTLSCAFile = "", ""
-	complete := cfg
-	cfg.VaultAddress = "https://vault.test:8200"
-	if _, err := New(cfg); !errors.Is(err, workloadfence.ErrDenied) {
-		t.Fatalf("stock Vault address without a Vault Agent returned %v", err)
-	}
-	renderer, err := New(complete)
+	renderer, err := New(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := renderer.Render(t.Context(), complete.Key, target, direct); err != nil {
+	plan.VaultAuthMount, plan.VaultRole, plan.DirectDelivery = "kubernetes-cluster", "workload-11", nil
+	image := cfg.ImageSource.(testImageSource).image
+	plan.LaunchPlanDigest, err = LaunchPlanDigest(image, cfg.CarrierImage, plan.Render, []string{"/app", "literal $(MODE)", "$$", ""})
+	if err != nil {
 		t.Fatal(err)
 	}
-	_, _, legacy := renderFixture(t)
-	if _, err := renderer.Render(t.Context(), complete.Key, target, legacy); !errors.Is(err, workloadfence.ErrDenied) {
-		t.Fatalf("legacy render without the stock Vault Agent returned %v", err)
+	change, err := renderer.Render(t.Context(), cfg.Key, target, plan)
+	if !errors.Is(err, workloadfence.ErrDenied) || !strings.Contains(err.Error(), "requires native Iori workload delivery") || len(change.Template) != 0 {
+		t.Fatalf("legacy plan returned a template of %d bytes and error %v", len(change.Template), err)
 	}
 }
 
@@ -489,20 +481,21 @@ func TestLaunchPlanDigestDistinguishesAdjacentLargeVaultVersions(t *testing.T) {
 }
 
 func TestDeliveryLaunchDigests(t *testing.T) {
-	cfg, _, legacy := renderFixture(t)
-	_, _, direct := directRenderFixture(t)
-	if legacy.LaunchPlanDigest != "sha256:78b2e078a69976b610febd6da2ba91a4b893d0cc76cc04b45264771a1d1c334d" {
-		t.Fatalf("database approval digest changed: %s", legacy.LaunchPlanDigest)
-	}
-	if direct.LaunchPlanDigest != "sha256:fb80e308bb26dc5b504a378a4c5f2d756e3d1ea8e522e8392c4cd49f022b54bb" {
-		t.Fatalf("direct database approval digest changed: %s", direct.LaunchPlanDigest)
-	}
-	managed := []effectreadback.WorkloadRenderBinding{
-		legacy.Render[1],
-		effectreadback.NewWorkloadRenderBinding("TOKEN", "iori/data/secret/token/1", 1, "token", "token.json"),
-	}
+	cfg, _, direct := renderFixture(t)
 	image := cfg.ImageSource.(testImageSource).image
 	argv := []string{"/app", "literal $(MODE)", "$$", ""}
+	if got, err := LaunchPlanDigest(image, cfg.CarrierImage, direct.Render, argv); err != nil ||
+		got != "sha256:78b2e078a69976b610febd6da2ba91a4b893d0cc76cc04b45264771a1d1c334d" {
+		t.Fatalf("historical database approval digest = %s, %v", got, err)
+	}
+	if got, err := DirectLaunchPlanDigest(image, cfg.CarrierImage, direct.Render, argv); err != nil ||
+		got != "sha256:fb80e308bb26dc5b504a378a4c5f2d756e3d1ea8e522e8392c4cd49f022b54bb" {
+		t.Fatalf("historical direct database approval digest = %s, %v", got, err)
+	}
+	managed := []effectreadback.WorkloadRenderBinding{
+		direct.Render[1],
+		effectreadback.NewWorkloadRenderBinding("TOKEN", "iori/data/secret/token/1", 1, "token", "token.json"),
+	}
 	if got, err := LaunchPlanDigest(image, cfg.CarrierImage, managed, argv); err != nil ||
 		got != "sha256:bd19fbf20bb93f720a75f67a61dfbbaf0bc3f1262169864a49b86234b28db3b6" {
 		t.Fatalf("managed approval digest = %s, %v", got, err)
@@ -530,8 +523,8 @@ func TestRenderWorkerEmptyArgsAndManagedRoute(t *testing.T) {
 	component.Kind = "worker"
 	component.Args = &ioriv1.StringValues{Values: []string{}}
 	setSpecDigest(t, target)
-	plan.Bindings, plan.Render = nil, nil
-	plan.LaunchPlanDigest, err = LaunchPlanDigest(cfg.ImageSource.(testImageSource).image, cfg.CarrierImage, nil, []string{"/app"})
+	plan.Bindings, plan.Render = []statusevidence.Binding{}, []effectreadback.WorkloadRenderBinding{}
+	plan.LaunchPlanDigest, err = FederatedLaunchPlanDigest(cfg.ImageSource.(testImageSource).image, cfg.CarrierImage, nil, []string{"/app"}, *plan.DirectDelivery, plan.VaultAudience)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -603,36 +596,6 @@ func setRenderRouteTarget(target *ioriv1.ControllerTarget, plan *effectreadback.
 	target.ProtectedTargetsDigest, plan.Scope.ProtectedTargetsDigest = digest, digest
 }
 
-func verifyStructuralAdmission(t *testing.T, cfg Config, pod map[string]any) {
-	t.Helper()
-	handler, err := launchadmission.New(launchadmission.Config{
-		Namespaces: []string{cfg.Object.Namespace}, CarrierImage: cfg.CarrierImage, VaultAgentImage: cfg.VaultAgentImage,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	pod["apiVersion"], pod["kind"] = "v1", "Pod"
-	pod["metadata"].(map[string]any)["namespace"] = cfg.Object.Namespace
-	data, err := json.Marshal(map[string]any{
-		"apiVersion": "admission.k8s.io/v1", "kind": "AdmissionReview",
-		"request": map[string]any{
-			"uid": "fixture", "kind": map[string]any{"version": "v1", "kind": "Pod"},
-			"resource":  map[string]any{"version": "v1", "resource": "pods"},
-			"operation": "CREATE", "namespace": cfg.Object.Namespace, "object": pod,
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	request := httptest.NewRequest(http.MethodPost, "/mutate", bytes.NewReader(data))
-	request.Header.Set("Content-Type", "application/json")
-	reply := httptest.NewRecorder()
-	handler.ServeHTTP(reply, request)
-	if reply.Code != http.StatusOK || !bytes.Contains(reply.Body.Bytes(), []byte(`"allowed":true`)) {
-		t.Fatalf("installed structural webhook rejected the pre-Injector template: %s", reply.Body.String())
-	}
-}
-
 type testImageSource struct{ image registry.LaunchImage }
 
 func (s testImageSource) ReadLaunchImage(context.Context, string, string) (registry.LaunchImage, error) {
@@ -666,7 +629,7 @@ func TestOrdinaryRuntimeImageConfigurationIsPinnedToEachManifest(t *testing.T) {
 	}
 	if !verify(meta.Reference, meta.ConfigDigest) || !verify(meta.Reference, meta.ConfigDigest) ||
 		verify(meta.Reference, a.config) || source.reads != 1 {
-		t.Fatal("carrier proof must bind both init containers to one verified descriptor per observation")
+		t.Fatal("repeated carrier checks must use one verified descriptor per observation")
 	}
 	for _, alter := range []func(*registry.LaunchImage){
 		func(x *registry.LaunchImage) { x.Config = []byte("altered") },
@@ -687,23 +650,6 @@ func TestOrdinaryRuntimeImageConfigurationIsPinnedToEachManifest(t *testing.T) {
 	}
 }
 
-func directRenderFixture(t *testing.T) (Config, *ioriv1.ControllerTarget, *effectreadback.WorkloadPlan) {
-	t.Helper()
-	cfg, target, plan := renderFixture(t)
-	cfg.ReadOnlyRootFilesystem = true
-	plan.VaultAuthMount, plan.VaultRole = "", ""
-	plan.DirectDelivery = &effectreadback.DirectDeliveryPlan{
-		ConfigMap: "web-blue.11", MaterialDigest: testDigest("f"), SubjectTokenAudience: "urn:kaname:iori:workload",
-	}
-	image := cfg.ImageSource.(testImageSource).image
-	var err error
-	plan.LaunchPlanDigest, err = DirectLaunchPlanDigest(image, cfg.CarrierImage, plan.Render, []string{"/app", "literal $(MODE)", "$$", ""})
-	if err != nil {
-		t.Fatal(err)
-	}
-	return cfg, target, plan
-}
-
 func renderFixture(t *testing.T) (Config, *ioriv1.ControllerTarget, *effectreadback.WorkloadPlan) {
 	t.Helper()
 	address := store.Address{
@@ -719,8 +665,7 @@ func renderFixture(t *testing.T) (Config, *ioriv1.ControllerTarget, *effectreadb
 		Key:         workloadfence.Key{InstallationID: "test", OwnerID: "owner", Address: address, TargetID: "slot-blue"},
 		Object:      workloadfence.Object{Namespace: address.AccountID, NamespaceUID: "namespace-uid", ClusterID: "cluster-a", Name: "test-web-blue", UID: "slot-uid"},
 		ComponentID: "test-web", ServiceAccountUID: "app-sa-uid", ImageSource: testImageSource{image},
-		CarrierImage: "registry.test/platform/launcher@" + testDigest("c"), VaultAgentImage: "registry.test/platform/vault@" + testDigest("d"),
-		VaultAddress: "https://vault.test:8200", VaultTLSSecret: "vault-ca", VaultTLSCAFile: "vault-ca.pem", RuntimeClassName: "restricted",
+		CarrierImage: "registry.test/platform/launcher@" + testDigest("c"), RuntimeClassName: "restricted", ReadOnlyRootFilesystem: true,
 		Labels: map[string]string{"app": "test-web", "slot": "blue"}, RunAsUser: 10001, RunAsGroup: 10002,
 	}
 	resolvedTarget := store.FenceTarget{Kind: "workloads", TargetID: cfg.Key.TargetID}
@@ -750,7 +695,11 @@ func renderFixture(t *testing.T) (Config, *ioriv1.ControllerTarget, *effectreadb
 		Scope:  statusevidence.Scope{Address: address, AssignmentGeneration: 7, SpecRevision: 11, ProtectedTargetsDigest: digest},
 		Target: resolvedTarget, ComponentID: cfg.ComponentID, ProfileID: "profile-11",
 		ClusterID: cfg.Object.ClusterID, NamespaceUID: cfg.Object.NamespaceUID, ServiceAccountUID: cfg.ServiceAccountUID,
-		VaultAuthMount: "kubernetes-cluster", VaultRole: "workload-11", VaultAudience: "urn:iori:vault:profile-11", ProfileDigest: testDigest("e"),
+		VaultAudience: "urn:iori:vault:profile-11", ProfileDigest: testDigest("e"),
+		DirectDelivery: &effectreadback.DirectDeliveryPlan{
+			ConfigMap: "web-blue.11", MaterialDigest: testDigest("f"), SubjectTokenAudience: "urn:kaname:iori:workload",
+			FederationTokenAudience: "https://kaname.test/federation",
+		},
 		Bindings: []statusevidence.Binding{
 			{Kind: "database", ID: "db-example", Version: "5", Slot: "DATABASE_URL"},
 			{Kind: "config", ID: "icf-0123456789abcdefg", Version: "2", Slot: "MODE"},
@@ -761,7 +710,7 @@ func renderFixture(t *testing.T) (Config, *ioriv1.ControllerTarget, *effectreadb
 		},
 	}
 	var err error
-	plan.LaunchPlanDigest, err = LaunchPlanDigest(image, cfg.CarrierImage, plan.Render, []string{"/app", "literal $(MODE)", "$$", ""})
+	plan.LaunchPlanDigest, err = FederatedLaunchPlanDigest(image, cfg.CarrierImage, plan.Render, []string{"/app", "literal $(MODE)", "$$", ""}, *plan.DirectDelivery, plan.VaultAudience)
 	if err != nil {
 		t.Fatal(err)
 	}

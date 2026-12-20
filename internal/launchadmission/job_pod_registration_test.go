@@ -89,14 +89,22 @@ func TestProtectedJobPodRegistrationRequiresInstalledCreatorUID(t *testing.T) {
 	}
 }
 
-func TestProtectedJobPodRegistrationRejectsMixedDelivery(t *testing.T) {
+func TestProtectedJobPodRegistrationRejectsVaultSidecar(t *testing.T) {
 	approval := testProtectedJobApproval()
-	_, err := New(Config{
-		Namespaces: []string{approval.Namespace}, CarrierImage: testCarrier, VaultAgentImage: testAgent,
-		DirectApprovals: []DirectApproval{approval},
-		JobPodRegistrar: jobPodRegistrarFunc(func(context.Context, JobPodRegistration) error { return nil }),
+	handler, err := New(Config{
+		Namespaces: []string{approval.Namespace}, CarrierImage: testCarrier, DirectApprovals: []DirectApproval{approval},
+		JobPodRegistrar: jobPodRegistrarFunc(func(context.Context, JobPodRegistration) error {
+			t.Fatal("a Job Pod with a Vault init container reached registration")
+			return nil
+		}),
 	})
-	if err == nil || !strings.Contains(err.Error(), "direct-only launch profile") {
-		t.Fatalf("registration allowed a stock Vault fallback: %v", err)
+	if err != nil {
+		t.Fatal(err)
 	}
+	final := injectProtectedJobPod(t, handler, approval, protectedJobPod(approval))
+	legacy := podFixture(true, false)
+	final.Spec.InitContainers = append(final.Spec.InitContainers, legacy.Spec.InitContainers[0])
+	req := namedDirectRequest(final)
+	req.User = installedJobCreator(approval)
+	assertDeniedDirect(t, handler, "/validate", req)
 }

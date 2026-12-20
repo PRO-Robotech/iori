@@ -268,19 +268,9 @@ func (cfg nativeWorkloadSamplerConfig) validate(budget time.Duration) error {
 		cfg.ProfileAuthority.TargetID != cfg.SlotTargetID || cfg.ProfileAuthority.ClusterID != cfg.Slot.ClusterID {
 		return errors.New("native workload profile authority must match the installed workload slot and Kubernetes API")
 	}
-	if cfg.ProfileAuthority.DirectProjection != nil {
-		if cfg.ProfileAuthority.Vault != nil || cfg.Render.VaultAddress != "" || cfg.Render.VaultAgentImage != "" {
-			return errors.New("native direct workload profile requires direct rendering")
-		}
-	} else {
-		if cfg.ProfileAuthority.Vault == nil {
-			return errors.New("native workload sampler requires a profile verification mode")
-		}
-		vaultOrigin, renderErr := ioriclient.NormalizeOrigin(cfg.Render.VaultAddress)
-		profileVaultOrigin, vaultErr := ioriclient.NormalizeOrigin(cfg.ProfileAuthority.Vault.Origin)
-		if renderErr != nil || vaultErr != nil || vaultOrigin != profileVaultOrigin || cfg.ProfileAuthority.Vault.Namespace != "" {
-			return errors.New("native workload profile authority must match the rendered Vault origin and root namespace")
-		}
+	if cfg.ProfileAuthority.DirectProjection == nil || cfg.ProfileAuthority.Vault != nil ||
+		cfg.Render.VaultAddress != "" || cfg.Render.VaultAgentImage != "" || cfg.Render.VaultTLSSecret != "" || cfg.Render.VaultTLSCAFile != "" {
+		return errors.New("native workload sampler requires direct Iori workload projection and rendering")
 	}
 	if cfg.OrdinaryCommandOwner != nil {
 		if cfg.ManagedRoute != nil || cfg.Audit != (nativeWorkloadAudit{}) || cfg.Runtime.Socket != "" ||
@@ -314,9 +304,7 @@ func (cfg nativeWorkloadSamplerConfig) loadTransports(budget time.Duration, rese
 	} else {
 		upstreams = append(upstreams, upstream{*cfg.OrdinaryCommandOwner, &result.installed})
 	}
-	if cfg.ProfileAuthority.DirectProjection != nil {
-		upstreams = append(upstreams, upstream{cfg.ProfileAuthority.DirectProjection.Owner, &result.projection})
-	}
+	upstreams = append(upstreams, upstream{cfg.ProfileAuthority.DirectProjection.Owner, &result.projection})
 	publishOrigin, err := ioriclient.NormalizeOrigin(cfg.Publisher.Origin)
 	if err != nil {
 		return nativeWorkloadTransports{}, err

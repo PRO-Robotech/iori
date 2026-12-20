@@ -53,7 +53,7 @@ func (p pod) jobApprovalQuery() (NativeJobPodQuery, bool) {
 		p.Metadata.Labels["batch.kubernetes.io/controller-uid"] != owner.UID || p.Metadata.Labels["controller-uid"] != owner.UID {
 		return NativeJobPodQuery{}, false
 	}
-	query := NativeJobPodQuery{Namespace: profile.workload.namespace, ServiceAccount: profile.workload.serviceAccount,
+	query := NativeJobPodQuery{Namespace: profile.namespace, ServiceAccount: profile.serviceAccount,
 		JobName: owner.Name, JobUID: owner.UID, ProfileID: profile.profileID, ProfileDigest: plan.profileDigest,
 		LaunchPlanDigest: plan.launchPlanDigest, EnvironmentID: p.Metadata.Labels[deploymentEnvironmentLabel],
 		AssignmentGeneration: plan.assignmentGeneration, Revision: plan.revision}

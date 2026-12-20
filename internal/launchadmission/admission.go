@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Package launchadmission enforces the volume and launch structure of the
-// installed Iori/Vault Pod profiles. The installation independently authorizes
-// Pod provenance, placement and Vault identity.
+// installed Iori Pod profiles. The installation independently authorizes Pod
+// provenance, placement and workload identity.
 package launchadmission
 
 import (
@@ -11,7 +11,6 @@ import (
 	_ "crypto/sha256" // Register SHA-256 for distribution/reference.
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"mime"
 	"net/http"
@@ -35,11 +34,9 @@ const (
 )
 
 // Config selects the managed namespaces, carrier image and approved launch profiles.
-// An empty VaultAgentImage disables the stock Vault Injector profile.
 type Config struct {
 	Namespaces                []string
 	CarrierImage              string
-	VaultAgentImage           string
 	DirectApprovals           []DirectApproval
 	ResolveDirectDeployment   DirectDeploymentApprovalResolver
 	AuthorizeDeploymentCreate func(ctx context.Context, username, uid string) error
@@ -51,9 +48,7 @@ type handler struct {
 	namespaces      map[string]struct{}
 	accountScopes   bool
 	carrierImage    string
-	vaultAgentImage string
 	directApprovals map[directProfileKey]map[directPlanKey]DirectApproval
-	directWorkloads map[directWorkloadKey]struct{}
 	deployments     DirectDeploymentApprovalResolver
 	deploymentActor func(ctx context.Context, username, uid string) error
 	deploymentPods  func(context.Context, DeploymentPodCandidate) error
@@ -68,15 +63,11 @@ func New(cfg Config) (http.Handler, error) {
 	if !pinnedImage(cfg.CarrierImage) {
 		return nil, errors.New("carrier image must be a canonical sha256-pinned reference")
 	}
-	if (cfg.VaultAgentImage != "" || (len(cfg.DirectApprovals) == 0 && cfg.ResolveDirectDeployment == nil)) &&
-		!pinnedImage(cfg.VaultAgentImage) {
-		return nil, errors.New("Vault Agent image must be a canonical sha256-pinned reference")
-	}
-	if cfg.JobPodRegistrar != nil && cfg.VaultAgentImage != "" {
-		return nil, errors.New("Job Pod registration requires a direct-only launch profile")
+	if len(cfg.DirectApprovals) == 0 && cfg.ResolveDirectDeployment == nil {
+		return nil, errors.New("launcher admission requires an installed direct workload approval source")
 	}
 	accountScopes := len(cfg.Namespaces) == 0 && cfg.ResolveDirectDeployment != nil &&
-		len(cfg.DirectApprovals) == 0 && cfg.VaultAgentImage == "" && cfg.JobPodRegistrar == nil
+		len(cfg.DirectApprovals) == 0 && cfg.JobPodRegistrar == nil
 	if accountScopes && cfg.AuthorizeDeploymentCreate == nil {
 		return nil, errors.New("account-wide admission requires a verified Deployment Pod creator")
 	}
@@ -94,9 +85,8 @@ func New(cfg Config) (http.Handler, error) {
 		namespaces[namespace] = struct{}{}
 	}
 	h := &handler{
-		namespaces: namespaces, accountScopes: accountScopes, carrierImage: cfg.CarrierImage, vaultAgentImage: cfg.VaultAgentImage,
+		namespaces: namespaces, accountScopes: accountScopes, carrierImage: cfg.CarrierImage,
 		directApprovals: make(map[directProfileKey]map[directPlanKey]DirectApproval),
-		directWorkloads: make(map[directWorkloadKey]struct{}),
 		deployments:     cfg.ResolveDirectDeployment, deploymentActor: cfg.AuthorizeDeploymentCreate, jobPods: cfg.JobPodRegistrar,
 		deploymentPods: cfg.RegisterDeploymentPod,
 	}
@@ -127,34 +117,20 @@ func pinnedImage(image string) bool {
 	return !tagged
 }
 
-// CheckFinalPod verifies the legacy injected shape used by validating admission.
-// The caller independently verifies the Pod's identity and approved plan.
-func CheckFinalPod(raw []byte, namespace, carrierImage, vaultAgentImage string) error {
-	return CheckFinalPodWithDirectApproval(raw, namespace, carrierImage, vaultAgentImage, nil)
-}
-
-// CheckFinalPodWithDirectApproval verifies the same final shape as validating
-// admission. A nil approval selects the legacy profile. The caller verifies
-// the creator of an admitted Job Pod using its authenticated CREATE audit.
-func CheckFinalPodWithDirectApproval(raw []byte, namespace, carrierImage, vaultAgentImage string, approval *DirectApproval) error {
+// CheckFinalPod verifies the same final shape as validating admission. The
+// caller independently verifies the approval and the authenticated Pod creator.
+func CheckFinalPod(raw []byte, namespace, carrierImage string, approval *DirectApproval) error {
 	if !namespaceName.MatchString(namespace) || !pinnedImage(carrierImage) || len(raw) > maxReviewSize {
 		return errors.New("invalid installed launch profile")
+	}
+	if approval == nil || !approval.valid() {
+		return errors.New("invalid installed direct workload approval")
 	}
 	p, valid := decodePod(raw, namespace)
 	if !valid {
 		return errors.New("invalid admitted Pod")
 	}
-	if approval != nil {
-		if !approval.valid() {
-			return errors.New("invalid installed direct workload approval")
-		}
-		_, err := p.checkDirect(carrierImage, *approval, false)
-		return err
-	}
-	if p.requestsDirect() || !pinnedImage(vaultAgentImage) {
-		return errors.New("installed launch profile does not allow this delivery mode")
-	}
-	_, err := p.check(carrierImage, vaultAgentImage, false)
+	_, err := p.checkDirect(carrierImage, *approval, false)
 	return err
 }
 
@@ -350,23 +326,21 @@ func (h *handler) evaluate(ctx context.Context, req request, mutate bool) respon
 		// This webhook only attests its structural validation. The external
 		// authority binds the shape to placement and profile before using it.
 		digest, err := podshape.FinalCreate(req.Object)
-		if err != nil && p.requestsDirect() {
+		if err != nil {
 			out.Status = denied("could not attest the final direct workload Pod")
 			return out
 		}
-		if err == nil {
-			if rejected := h.registerDeploymentPod(ctx, req, p, digest); rejected != nil {
-				out.Status = rejected
-				return out
-			}
-			if rejected := h.registerJobPod(ctx, req, p, digest, approval); rejected != nil {
-				out.Status = rejected
-				return out
-			}
-			out.AuditAnnotations = map[string]string{
-				podshape.AuditAnnotationKey:                       digest,
-				podshape.AuditAnnotationKeyForPod(p.Metadata.UID): digest,
-			}
+		if rejected := h.registerDeploymentPod(ctx, req, p, digest); rejected != nil {
+			out.Status = rejected
+			return out
+		}
+		if rejected := h.registerJobPod(ctx, req, p, digest, approval); rejected != nil {
+			out.Status = rejected
+			return out
+		}
+		out.AuditAnnotations = map[string]string{
+			podshape.AuditAnnotationKey:                       digest,
+			podshape.AuditAnnotationKeyForPod(p.Metadata.UID): digest,
 		}
 	}
 	out.Allowed = true
@@ -382,27 +356,4 @@ func decodePod(raw json.RawMessage, namespace string) (pod, bool) {
 
 func denied(message string) *status {
 	return &status{Code: http.StatusForbidden, Reason: "Forbidden", Message: message}
-}
-
-func normalizeMounts(carrierIndex, carrierVaultIndex, appVaultIndex int, appVault volumeMount) []patchOperation {
-	var patch []patchOperation
-	if carrierVaultIndex >= 0 {
-		patch = append(patch, patchOperation{
-			Op:   "remove",
-			Path: fmt.Sprintf("/spec/initContainers/%d/volumeMounts/%d", carrierIndex, carrierVaultIndex),
-		})
-	}
-	if !isTrue(appVault.ReadOnly) {
-		op := "add"
-		if appVault.ReadOnly != nil {
-			op = "replace"
-		}
-		readOnly := true
-		patch = append(patch, patchOperation{
-			Op:    op,
-			Path:  fmt.Sprintf("/spec/containers/0/volumeMounts/%d/readOnly", appVaultIndex),
-			Value: &readOnly,
-		})
-	}
-	return patch
 }

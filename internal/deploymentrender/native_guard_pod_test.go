@@ -151,8 +151,7 @@ func nativeGuardLaunch(t *testing.T) (*ApprovedLaunch, nativeGuardRelease, nativ
 	if err := json.Unmarshal(nativeGuardFile(t, directory, "profile.json", 16<<10), &profile); err != nil {
 		t.Fatal("invalid native release profile")
 	}
-	cfg, target, plan := directRenderFixture(t)
-	cfg.VaultAddress, cfg.VaultAgentImage, cfg.VaultTLSSecret, cfg.VaultTLSCAFile = "", "", "", ""
+	cfg, target, plan := renderFixture(t)
 	address := cfg.Key.Address
 	address.AccountID, address.ApplicationID, address.EnvironmentID = profile.Namespace, profile.ServiceAccount, "ien-00000000000000001"
 	cfg.Key.Address = address

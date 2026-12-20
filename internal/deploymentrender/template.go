@@ -4,8 +4,6 @@
 package deploymentrender
 
 import (
-	"fmt"
-	"maps"
 	"strconv"
 	"strings"
 
@@ -28,26 +26,21 @@ const (
 	carrierName       = "iori-launch-init"
 	launcherVolume    = "launcher-bin"
 	launcherDirectory = "/opt/iori-launch-bin"
-	secretsDirectory  = "/vault/secrets"
-	vaultAuthVolume   = "vault-auth"
 )
 
 type podTemplateConfig struct {
-	namespace, serviceAccount     string
-	carrierImage, vaultAgentImage string
-	vaultAddress, vaultTLSSecret  string
-	vaultTLSCAFile, runtimeClass  string
-	readOnlyRootFilesystem        bool
-	labels                        map[string]string
-	runAsUser, runAsGroup         int64
+	namespace, serviceAccount  string
+	carrierImage, runtimeClass string
+	readOnlyRootFilesystem     bool
+	labels                     map[string]string
+	runAsUser, runAsGroup      int64
 }
 
 func (r *Renderer) podTemplateConfig() podTemplateConfig {
 	cfg := r.config
 	return podTemplateConfig{
 		namespace: cfg.Object.Namespace, serviceAccount: cfg.Key.Address.ApplicationID,
-		carrierImage: cfg.CarrierImage, vaultAgentImage: cfg.VaultAgentImage,
-		vaultAddress: cfg.VaultAddress, vaultTLSSecret: cfg.VaultTLSSecret, vaultTLSCAFile: cfg.VaultTLSCAFile,
+		carrierImage: cfg.CarrierImage,
 		runtimeClass: cfg.RuntimeClassName, readOnlyRootFilesystem: cfg.ReadOnlyRootFilesystem,
 		labels: cfg.Labels, runAsUser: cfg.RunAsUser, runAsGroup: cfg.RunAsGroup,
 	}
@@ -56,24 +49,12 @@ func (r *Renderer) podTemplateConfig() podTemplateConfig {
 func (cfg podTemplateConfig) template(component *ioriv1.ComponentSpec, plan *effectreadback.WorkloadPlan, image registry.LaunchImage,
 	entries []effectreadback.WorkloadRenderBinding, argv []string) map[string]any {
 	annotations := cfg.annotations(plan)
-	valueDirectory := secretsDirectory
-	if plan.DirectDelivery != nil {
-		valueDirectory = workloaddelivery.OutputDirectory
-	}
 	args := make([]string, 0, 2*len(entries)+1+len(argv))
-	for i, entry := range entries {
+	for _, entry := range entries {
 		version := strconv.FormatInt(int64(entry.VaultKVVersion), 10)
-		if plan.DirectDelivery == nil {
-			suffix := fmt.Sprintf("bind-%02d", i)
-			query := entry.VaultDataPath + "?version=" + version
-			annotations[vaultPrefix+"agent-inject-secret-"+suffix] = query
-			annotations[vaultPrefix+"agent-inject-file-"+suffix] = entry.FileName
-			annotations[vaultPrefix+"agent-inject-perms-"+suffix] = "0400"
-			annotations[vaultPrefix+"agent-inject-template-"+suffix] = launchadmission.VaultBindingTemplate(query, entry.Key)
-		}
-		args = append(args, "--value-file", entry.EnvName+"="+version+":"+valueDirectory+"/"+entry.FileName)
+		args = append(args, "--value-file", entry.EnvName+"="+version+":"+workloaddelivery.OutputDirectory+"/"+entry.FileName)
 	}
-	if plan.DirectDelivery != nil && plan.DirectDelivery.JobMigration.Valid() {
+	if plan.DirectDelivery.JobMigration.Valid() {
 		args = append(args,
 			"--value-file", migrationValueArgument(workloaddelivery.MigrationDatabaseURLEnv, workloaddelivery.MigrationDatabaseURLFile),
 			"--value-file", migrationValueArgument(workloaddelivery.MigrationDatabaseCAEnv, workloaddelivery.MigrationDatabaseCAFile))
@@ -91,13 +72,6 @@ func (cfg podTemplateConfig) template(component *ioriv1.ComponentSpec, plan *eff
 		"volumeMounts":    []any{map[string]any{"name": launcherVolume, "mountPath": "/out"}},
 	}
 	volumes := []any{map[string]any{"name": launcherVolume, "emptyDir": map[string]any{}}}
-	if plan.DirectDelivery == nil {
-		volumes = append(volumes, map[string]any{"name": vaultAuthVolume, "projected": map[string]any{"sources": []any{
-			map[string]any{"serviceAccountToken": map[string]any{
-				"path": "token", "audience": plan.VaultAudience, "expirationSeconds": 600,
-			}},
-		}}})
-	}
 	spec := map[string]any{
 		"serviceAccountName":           cfg.serviceAccount,
 		"automountServiceAccountToken": false,
@@ -164,45 +138,14 @@ func (cfg podTemplateConfig) annotations(plan *effectreadback.WorkloadPlan) map[
 		LaunchPlanAnnotation:    plan.LaunchPlanDigest,
 		ProfileDigestAnnotation: plan.ProfileDigest,
 	}
-	if direct := plan.DirectDelivery; direct != nil {
-		annotations[workloaddelivery.ModeAnnotation] = workloaddelivery.ModeKanameJWT
-		annotations[workloaddelivery.ConfigMapAnnotation] = direct.ConfigMap
-		annotations[workloaddelivery.MaterialDigestAnnotation] = direct.MaterialDigest
-		annotations[workloaddelivery.SubjectAudienceAnnotation] = direct.SubjectTokenAudience
-		if direct.FederationTokenAudience != "" {
-			annotations[workloaddelivery.FederationAudienceAnnotation] = direct.FederationTokenAudience
-		}
-		if plan.Target.Kind == jobTargetKind {
-			annotations[workloaddelivery.DurableJobPrepareAnnotation] = workloaddelivery.DurableJobPrepareProfile
-		}
-		return annotations
-	}
-	authPath := "auth/" + strings.TrimPrefix(plan.VaultAuthMount, "auth/")
-	maps.Copy(annotations, map[string]string{
-		vaultPrefix + "agent-inject":                            "true",
-		vaultPrefix + "agent-pre-populate":                      "true",
-		vaultPrefix + "agent-pre-populate-only":                 "true",
-		vaultPrefix + "agent-inject-token":                      "false",
-		vaultPrefix + "agent-inject-containers":                 applicationName,
-		vaultPrefix + "agent-service-account-token-volume-name": vaultAuthVolume,
-		vaultPrefix + "agent-run-as-same-user":                  "true",
-		vaultPrefix + "agent-run-as-group":                      strconv.FormatInt(cfg.runAsGroup, 10),
-		vaultPrefix + "agent-set-security-context":              "true",
-		vaultPrefix + "agent-share-process-namespace":           "false",
-		vaultPrefix + "agent-cache-enable":                      "false",
-		vaultPrefix + "agent-image":                             cfg.vaultAgentImage,
-		vaultPrefix + "auth-type":                               "kubernetes",
-		vaultPrefix + "auth-path":                               authPath,
-		vaultPrefix + "role":                                    plan.VaultRole,
-		vaultPrefix + "service":                                 cfg.vaultAddress,
-		vaultPrefix + "namespace":                               "",
-		vaultPrefix + "proxy-address":                           "",
-		vaultPrefix + "tls-skip-verify":                         "false",
-		vaultPrefix + "secret-volume-path":                      secretsDirectory,
-	})
-	if cfg.vaultTLSSecret != "" {
-		annotations[vaultPrefix+"tls-secret"] = cfg.vaultTLSSecret
-		annotations[vaultPrefix+"ca-cert"] = "/vault/tls/" + cfg.vaultTLSCAFile
+	direct := plan.DirectDelivery
+	annotations[workloaddelivery.ModeAnnotation] = workloaddelivery.ModeKanameJWT
+	annotations[workloaddelivery.ConfigMapAnnotation] = direct.ConfigMap
+	annotations[workloaddelivery.MaterialDigestAnnotation] = direct.MaterialDigest
+	annotations[workloaddelivery.SubjectAudienceAnnotation] = direct.SubjectTokenAudience
+	annotations[workloaddelivery.FederationAudienceAnnotation] = direct.FederationTokenAudience
+	if plan.Target.Kind == jobTargetKind {
+		annotations[workloaddelivery.DurableJobPrepareAnnotation] = workloaddelivery.DurableJobPrepareProfile
 	}
 	return annotations
 }

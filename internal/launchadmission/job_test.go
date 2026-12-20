@@ -18,11 +18,11 @@ const testJobUID = "313d102a-a27e-48d7-8a5d-707b928e0a6e"
 
 func TestProtectedJobAdmissionBindsAuthenticatedCreator(t *testing.T) {
 	approval := testProtectedJobApproval()
-	h := newDirectHandler(t, "", approval)
+	h := newDirectHandler(t, approval)
 	base := protectedJobPod(approval)
 	final := injectProtectedJobPod(t, h, approval, base)
 	req := namedDirectRequest(final)
-	if err := CheckFinalPodWithDirectApproval(req.Object, approval.Namespace, testCarrier, "", &approval); err != nil {
+	if err := CheckFinalPod(req.Object, approval.Namespace, testCarrier, &approval); err != nil {
 		t.Fatalf("read-back rejected the installed Job Pod: %v", err)
 	}
 	for _, user := range []podCreator{
@@ -52,7 +52,7 @@ func TestProtectedJobAdmissionBindsAuthenticatedCreator(t *testing.T) {
 
 func TestProtectedJobAdmissionRequiresExactControllingReference(t *testing.T) {
 	approval := testProtectedJobApproval()
-	h := newDirectHandler(t, "", approval)
+	h := newDirectHandler(t, approval)
 	for _, test := range []struct {
 		name string
 		edit func(*pod)
@@ -76,7 +76,7 @@ func TestProtectedJobAdmissionRequiresExactControllingReference(t *testing.T) {
 			mutation.User, validation.User = installedJobCreator(approval), installedJobCreator(approval)
 			assertDeniedDirect(t, h, "/mutate", mutation)
 			assertDeniedDirect(t, h, "/validate", validation)
-			if err := CheckFinalPodWithDirectApproval(validation.Object, approval.Namespace, testCarrier, "", &approval); err == nil {
+			if err := CheckFinalPod(validation.Object, approval.Namespace, testCarrier, &approval); err == nil {
 				t.Fatal("read-back accepted wrong Job ownership")
 			}
 		})
@@ -85,7 +85,7 @@ func TestProtectedJobAdmissionRequiresExactControllingReference(t *testing.T) {
 
 func TestProtectedJobPodUpdatesKeepControllingReference(t *testing.T) {
 	approval := testProtectedJobApproval()
-	h := newDirectHandler(t, "", approval)
+	h := newDirectHandler(t, approval)
 	p := injectProtectedJobPod(t, h, approval, protectedJobPod(approval))
 	old := namedDirectRequest(p)
 	p.Spec.NodeName = "scheduled-worker"
@@ -107,15 +107,15 @@ func TestProtectedJobPodUpdatesKeepControllingReference(t *testing.T) {
 
 func TestDeploymentApprovalRejectsProtectedJobOwner(t *testing.T) {
 	job := testProtectedJobApproval()
-	h := newDirectHandler(t, "", job)
+	h := newDirectHandler(t, job)
 	final := injectProtectedJobPod(t, h, job, protectedJobPod(job))
 	approval := job
 	approval.Job = nil
-	deploymentHandler := newDirectHandler(t, "", approval)
+	deploymentHandler := newDirectHandler(t, approval)
 	req := namedDirectRequest(final)
 	assertDeniedDirect(t, deploymentHandler, "/validate", req)
 	assertDeniedDirect(t, deploymentHandler, "/mutate", testRequest(protectedJobPod(job)))
-	if err := CheckFinalPodWithDirectApproval(req.Object, approval.Namespace, testCarrier, "", &approval); err == nil {
+	if err := CheckFinalPod(req.Object, approval.Namespace, testCarrier, &approval); err == nil {
 		t.Fatal("Deployment read-back accepted a controlling Job reference")
 	}
 	final.Metadata.Owners[0].APIVersion, final.Metadata.Owners[0].Kind = "apps/v1", "ReplicaSet"
@@ -150,7 +150,7 @@ func TestProtectedJobApprovalRequiresInstalledIdentity(t *testing.T) {
 	}
 	approval := testProtectedJobApproval()
 	approval.Job.CreatorUID = ""
-	h := newDirectHandler(t, "", approval)
+	h := newDirectHandler(t, approval)
 	base := protectedJobPod(approval)
 	creator := installedJobCreator(approval)
 	approval.Job.Creator = "system:serviceaccount:kube-system:other-controller"
@@ -197,7 +197,7 @@ func injectProtectedJobPod(t *testing.T, h http.Handler, approval DirectApproval
 
 func TestProtectedJobAdmissionRequiresDurablePrepare(t *testing.T) {
 	approval := testProtectedJobApproval()
-	handler := newDirectHandler(t, "", approval)
+	handler := newDirectHandler(t, approval)
 	creator := installedJobCreator(approval)
 	base := protectedJobPod(approval)
 	admitted := injectProtectedJobPod(t, handler, approval, base)
@@ -232,7 +232,7 @@ func TestProtectedJobAdmissionRequiresDurablePrepare(t *testing.T) {
 			req := namedDirectRequest(p)
 			req.User = creator
 			assertDeniedDirect(t, handler, test.hook, req)
-			if err := CheckFinalPodWithDirectApproval(req.Object, approval.Namespace, testCarrier, "", &approval); err == nil {
+			if err := CheckFinalPod(req.Object, approval.Namespace, testCarrier, &approval); err == nil {
 				t.Fatal("delivery observation accepted a Pod without the approved durable Prepare requirement")
 			}
 		})

@@ -113,8 +113,8 @@ func TestOpenWorkloadEffectOwnerTLS(t *testing.T) {
 		"slot": slot,
 		"kubernetes": effectKubernetes{Origin: kubernetes.URL, CAFile: caFile,
 			TokenFile: writeFile(t, directory, "kubernetes-token", []byte("fixture-kubernetes-token\n"), 0400)},
-		"render": effectRendering{CarrierImage: "registry.test/launcher@" + digest, VaultAgentImage: "registry.test/vault@" + digest,
-			VaultAddress: "https://vault.test", RunAsUser: 1000, RunAsGroup: 1000},
+		"render": effectRendering{CarrierImage: "registry.test/launcher@" + digest,
+			RuntimeClassName: "protected", ReadOnlyRootFilesystem: true, RunAsUser: 1000, RunAsGroup: 1000},
 		"planOwner": dependency, "registry": registryOwnerUpstream{Origin: kubernetes.URL, CAFile: caFile},
 		"proofs": AssignmentProof{Audience: "installation-a", Keys: []ProofKey[FenceScope]{
 			{Issuer: "owner-a", KeyID: "key-a", PublicKey: base64.RawURLEncoding.EncodeToString(public),

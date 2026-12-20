@@ -29,7 +29,7 @@ import (
 type ApprovedLaunch struct {
 	expected                      launchPod
 	direct                        *launchadmission.DirectApproval
-	namespace, carrier, agent     string
+	namespace, carrier            string
 	deploymentName, deploymentUID string
 	deploymentTemplate            json.RawMessage
 	selectorLabels                map[string]string
@@ -49,7 +49,6 @@ func (r *Renderer) RenderApprovedLaunch(ctx context.Context, key workloadfence.K
 
 // RenderBaselineLaunch returns the sealed Deployment template and the
 // corresponding persisted Pod verifier from the same registry resolution.
-// Each delivery mode retains the runtime constraints of its approved profile.
 func (r *Renderer) RenderBaselineLaunch(ctx context.Context, key workloadfence.Key, target *ioriv1.ControllerTarget,
 	plan *effectreadback.WorkloadPlan,
 ) (workloadfence.WorkloadChange, *ApprovedLaunch, error) {
@@ -79,28 +78,27 @@ func (a *ApprovedLaunch) DirectDeploymentApproval() (*launchadmission.DirectAppr
 
 func newApprovedPod(cfg podTemplateConfig, template json.RawMessage, plan *effectreadback.WorkloadPlan, image registry.LaunchImage) (*ApprovedLaunch, error) {
 	repository, _, _ := strings.Cut(image.Reference, "@")
-	launch := &ApprovedLaunch{namespace: cfg.namespace, carrier: cfg.carrierImage, agent: cfg.vaultAgentImage,
+	launch := &ApprovedLaunch{namespace: cfg.namespace, carrier: cfg.carrierImage,
 		selectorLabels: maps.Clone(cfg.labels),
 		repository:     repository, manifest: image.ManifestDigest, config: image.ConfigDigest}
 	if err := json.Unmarshal(template, &launch.expected); err != nil {
 		return nil, err
 	}
-	if direct := plan.DirectDelivery; direct != nil {
-		if len(launch.expected.Spec.Containers) != 1 {
-			return nil, errors.New("approved direct launch must contain one application container")
-		}
-		app := launch.expected.Spec.Containers[0]
-		annotations := launch.expected.Metadata.Annotations
-		launch.direct = &launchadmission.DirectApproval{
-			Namespace: launch.namespace, ServiceAccount: launch.expected.Spec.ServiceAccount,
-			ProfileID: plan.ProfileID, ProfileDigest: plan.ProfileDigest, LaunchPlanDigest: plan.LaunchPlanDigest,
-			AssignmentGeneration: annotations[GenerationAnnotation], Revision: annotations[RevisionAnnotation],
-			ConfigMap: direct.ConfigMap, MaterialDigest: direct.MaterialDigest, SubjectTokenAudience: direct.SubjectTokenAudience,
-			FederationTokenAudience: direct.FederationTokenAudience, VaultAudience: plan.VaultAudience,
-			ApplicationImage: app.Image, ApplicationArgs: app.Args,
-			RuntimeClassName: cfg.runtimeClass, RunAsUser: cfg.runAsUser, RunAsGroup: cfg.runAsGroup,
-			DatabaseNetworkLabel: launch.expected.Metadata.Labels[workloaddelivery.DatabaseNetworkLabel],
-		}
+	direct := plan.DirectDelivery
+	if direct == nil || len(launch.expected.Spec.Containers) != 1 {
+		return nil, errors.New("approved direct launch requires one application container and sealed delivery")
+	}
+	app := launch.expected.Spec.Containers[0]
+	annotations := launch.expected.Metadata.Annotations
+	launch.direct = &launchadmission.DirectApproval{
+		Namespace: launch.namespace, ServiceAccount: launch.expected.Spec.ServiceAccount,
+		ProfileID: plan.ProfileID, ProfileDigest: plan.ProfileDigest, LaunchPlanDigest: plan.LaunchPlanDigest,
+		AssignmentGeneration: annotations[GenerationAnnotation], Revision: annotations[RevisionAnnotation],
+		ConfigMap: direct.ConfigMap, MaterialDigest: direct.MaterialDigest, SubjectTokenAudience: direct.SubjectTokenAudience,
+		FederationTokenAudience: direct.FederationTokenAudience, VaultAudience: plan.VaultAudience,
+		ApplicationImage: app.Image, ApplicationArgs: app.Args,
+		RuntimeClassName: cfg.runtimeClass, RunAsUser: cfg.runAsUser, RunAsGroup: cfg.runAsGroup,
+		DatabaseNetworkLabel: launch.expected.Metadata.Labels[workloaddelivery.DatabaseNetworkLabel],
 	}
 	return launch, nil
 }
@@ -164,13 +162,7 @@ func (a *ApprovedLaunch) verifyPod(raw json.RawMessage) (launchPod, error) {
 	if a == nil || a.repository == "" {
 		return launchPod{}, denied("persisted Pod does not match the installed launch profile")
 	}
-	var err error
-	if a.direct != nil {
-		err = launchadmission.CheckFinalPodWithDirectApproval(raw, a.namespace, a.carrier, a.agent, a.direct)
-	} else {
-		err = launchadmission.CheckFinalPod(raw, a.namespace, a.carrier, a.agent)
-	}
-	if err != nil {
+	if err := launchadmission.CheckFinalPod(raw, a.namespace, a.carrier, a.direct); err != nil {
 		return launchPod{}, denied("persisted Pod does not match the installed launch profile")
 	}
 	var actual launchPod
@@ -194,12 +186,6 @@ type launchPod struct {
 		NodeSelector   map[string]string `json:"nodeSelector"`
 		Security       map[string]any    `json:"securityContext"`
 		Containers     []launchContainer `json:"containers"`
-		Volumes        []struct {
-			Name      string `json:"name"`
-			Projected *struct {
-				Sources []map[string]any `json:"sources"`
-			} `json:"projected"`
-		} `json:"volumes"`
 	} `json:"spec"`
 }
 
@@ -239,34 +225,12 @@ func (p launchPod) matches(observed launchPod) bool {
 			return false
 		}
 	}
-	direct := p.Metadata.Annotations[workloaddelivery.ModeAnnotation] == workloaddelivery.ModeKanameJWT
 	for key := range observed.Metadata.Annotations {
-		_, expected := p.Metadata.Annotations[key]
-		if !expected && strings.HasPrefix(key, vaultPrefix) && (direct || key != vaultPrefix+"agent-inject-status") {
+		if strings.HasPrefix(key, vaultPrefix) {
 			return false
 		}
 	}
-	// The direct admission check verifies the exact injected topology, including
-	// the private projected sources bound by the approved material.
-	if direct {
-		return true
-	}
-	expectedAuth, observedAuth := p.vaultTokenSources(), observed.vaultTokenSources()
-	volumeCount := 4 // launcher-bin, vault-auth, injected vault-secrets and home-init
-	if p.Metadata.Annotations[vaultPrefix+"tls-secret"] != "" {
-		volumeCount++
-	}
-	// CheckFinalPod already verifies the required volume names and sources.
-	return len(seen.Volumes) == volumeCount && len(expectedAuth) == 1 && reflect.DeepEqual(expectedAuth, observedAuth)
-}
-
-func (p launchPod) vaultTokenSources() []map[string]any {
-	for _, volume := range p.Spec.Volumes {
-		if volume.Name == vaultAuthVolume && volume.Projected != nil {
-			return volume.Projected.Sources
-		}
-	}
-	return nil
+	return true
 }
 
 func (want launchContainer) matches(seen launchContainer) bool {

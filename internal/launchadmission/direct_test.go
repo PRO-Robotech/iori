@@ -18,7 +18,7 @@ import (
 
 func TestDirectAdmissionInjectsOnlyApprovedInputs(t *testing.T) {
 	approval := testDirectApproval()
-	h := newDirectHandler(t, "", approval)
+	h := newDirectHandler(t, approval)
 	base := directPodFixture(approval)
 	unmutated := call(t, h, "/validate", testRequest(base))
 	if unmutated.Allowed {
@@ -44,23 +44,26 @@ func TestDirectAdmissionInjectsOnlyApprovedInputs(t *testing.T) {
 	if repeat := call(t, h, "/mutate", req); !repeat.Allowed || len(repeat.Patch) != 0 {
 		t.Fatalf("reinvocation = %+v", repeat)
 	}
-	if err := CheckFinalPodWithDirectApproval(req.Object, approval.Namespace, testCarrier, "", &approval); err != nil {
+	if err := CheckFinalPod(req.Object, approval.Namespace, testCarrier, &approval); err != nil {
 		t.Fatalf("read-back rejected approved Pod: %v", err)
 	}
-	if err := CheckFinalPod(req.Object, approval.Namespace, testCarrier, testAgent); err == nil {
-		t.Fatal("legacy read-back accepted a direct Pod")
+	if err := CheckFinalPod(req.Object, approval.Namespace, testCarrier, nil); err == nil {
+		t.Fatal("read-back accepted a Pod without an approval")
 	}
-	if unapproved := call(t, newHandler(t), "/validate", req); unapproved.Allowed {
+	other := approval
+	other.Revision = "8"
+	unapprovedHandler := newDirectHandler(t, other)
+	if unapproved := call(t, unapprovedHandler, "/validate", req); unapproved.Allowed {
 		t.Fatal("validator accepted direct injection without installed approval")
 	}
-	if unapproved := call(t, newHandler(t), "/mutate", testRequest(base)); unapproved.Allowed {
+	if unapproved := call(t, unapprovedHandler, "/mutate", testRequest(base)); unapproved.Allowed {
 		t.Fatal("mutator injected direct delivery without installed approval")
 	}
 }
 
 func TestDirectAdmissionNormalizesInstallerInvocation(t *testing.T) {
 	approval := testDirectApproval()
-	h := newDirectHandler(t, "", approval)
+	h := newDirectHandler(t, approval)
 	for _, tc := range []struct {
 		name          string
 		command, args []string
@@ -84,12 +87,10 @@ func TestDirectAdmissionNormalizesInstallerInvocation(t *testing.T) {
 func TestFederatedAdmissionBindsPrivateTokenProjections(t *testing.T) {
 	approval := testDirectApproval()
 	approval.FederationTokenAudience, approval.VaultAudience = "https://kaname.test/federation", "https://vault.test"
-	h := newDirectHandler(t, "", approval)
+	h := newDirectHandler(t, approval)
 	project := func(t *testing.T) pod {
 		t.Helper()
-		p := directPodFixture(approval)
-		p.Metadata.Annotations[workloaddelivery.FederationAudienceAnnotation] = approval.FederationTokenAudience
-		return injectDirectPod(t, h, p)
+		return injectDirectPod(t, h, directPodFixture(approval))
 	}
 
 	p := project(t)
@@ -97,23 +98,10 @@ func TestFederatedAdmissionBindsPrivateTokenProjections(t *testing.T) {
 	if !call(t, h, "/validate", req).Allowed {
 		t.Fatal("protected final Pod was rejected")
 	}
-	if err := CheckFinalPodWithDirectApproval(req.Object, approval.Namespace, testCarrier, "", &approval); err != nil {
+	if err := CheckFinalPod(req.Object, approval.Namespace, testCarrier, &approval); err != nil {
 		t.Fatalf("protected final Pod was rejected during read-back: %v", err)
 	}
-	compareDirectJSON(t, p.Spec.Volumes[1]["projected"], `{
-		"defaultMode":288,
-		"sources":[
-			{"configMap":{"name":"iori-direct.material","items":[
-				{"key":"delivery.json","path":"delivery.json"},
-				{"key":"delivery-owner-ca.pem","path":"delivery-owner-ca.pem"}]}},
-			{"downwardAPI":{"items":[
-				{"path":"pod.uid","fieldRef":{"apiVersion":"v1","fieldPath":"metadata.uid"}},
-				{"path":"pod.name","fieldRef":{"apiVersion":"v1","fieldPath":"metadata.name"}}
-			]}},
-			{"serviceAccountToken":{"path":"token","audience":"urn:kaname:workload:test","expirationSeconds":600}},
-			{"serviceAccountToken":{"path":"federation-token","audience":"https://kaname.test/federation","expirationSeconds":600}}
-		]
-	}`)
+	checkDirectProjection(t, p, approval)
 	for _, tc := range []struct {
 		name string
 		edit func(*testing.T, *pod)
@@ -157,7 +145,7 @@ func TestFederatedAdmissionBindsPrivateTokenProjections(t *testing.T) {
 			edited := namedDirectRequest(p)
 			assertDeniedDirect(t, h, "/validate", edited)
 			assertDeniedDirect(t, h, "/validate", directUpdate(edited, old))
-			if err := CheckFinalPodWithDirectApproval(edited.Object, approval.Namespace, testCarrier, "", &approval); err == nil {
+			if err := CheckFinalPod(edited.Object, approval.Namespace, testCarrier, &approval); err == nil {
 				t.Fatal("read-back accepted changed federation")
 			}
 		})
@@ -184,7 +172,7 @@ func editDirectSources(t *testing.T, p *pod, edit func([]json.RawMessage) []json
 func TestDirectAdmissionWithNoValueArguments(t *testing.T) {
 	approval := testDirectApproval()
 	approval.ApplicationArgs = []string{"--", "/app/catalog", ""}
-	h := newDirectHandler(t, "", approval)
+	h := newDirectHandler(t, approval)
 	base := directPodFixture(approval)
 	mutation := call(t, h, "/mutate", testRequest(base))
 	if !mutation.Allowed || mutation.PatchType != "JSONPatch" {
@@ -196,7 +184,7 @@ func TestDirectAdmissionWithNoValueArguments(t *testing.T) {
 	if !call(t, h, "/validate", approved).Allowed {
 		t.Fatal("final direct Pod was rejected")
 	}
-	if err := CheckFinalPodWithDirectApproval(approved.Object, approval.Namespace, testCarrier, "", &approval); err != nil {
+	if err := CheckFinalPod(approved.Object, approval.Namespace, testCarrier, &approval); err != nil {
 		t.Fatalf("read-back rejected the direct launch without bindings: %v", err)
 	}
 	prepared.Spec.Containers[0].Args = append([]string{"--value-file", "UNAPPROVED=1:/vault/secrets/prepared/value.json"}, approval.ApplicationArgs...)
@@ -242,11 +230,13 @@ func checkDirectProjection(t *testing.T, p pod, approval DirectApproval) {
 		"sources":[
 			{"configMap":{"name":"iori-direct.material","items":[
 				{"key":"delivery.json","path":"delivery.json"},
-				{"key":"kaname-ca.pem","path":"kaname-ca.pem"},
-				{"key":"vault-ca.pem","path":"vault-ca.pem"},
-				{"key":"grant.pem","path":"grant.pem"}]}},
-			{"downwardAPI":{"items":[{"path":"pod.uid","fieldRef":{"apiVersion":"v1","fieldPath":"metadata.uid"}}]}},
-			{"serviceAccountToken":{"path":"token","audience":"urn:kaname:workload:test","expirationSeconds":600}}
+				{"key":"delivery-owner-ca.pem","path":"delivery-owner-ca.pem"}]}},
+			{"downwardAPI":{"items":[
+				{"path":"pod.uid","fieldRef":{"apiVersion":"v1","fieldPath":"metadata.uid"}},
+				{"path":"pod.name","fieldRef":{"apiVersion":"v1","fieldPath":"metadata.name"}}
+			]}},
+			{"serviceAccountToken":{"path":"token","audience":"urn:kaname:workload:test","expirationSeconds":600}},
+			{"serviceAccountToken":{"path":"federation-token","audience":"https://kaname.test/federation","expirationSeconds":600}}
 		]
 	}`)
 	compareDirectJSON(t, p.Spec.Volumes[2]["emptyDir"], `{"medium":"Memory","sizeLimit":"64Mi"}`)
@@ -262,7 +252,7 @@ func compareDirectJSON(t *testing.T, got json.RawMessage, expected string) {
 
 func TestDirectAdmissionRejectsChangesToInstalledProfile(t *testing.T) {
 	approval := testDirectApproval()
-	h := newDirectHandler(t, testAgent, approval)
+	h := newDirectHandler(t, approval)
 	for _, test := range []struct {
 		name string
 		edit func(*pod)
@@ -318,7 +308,7 @@ func TestDirectAdmissionRejectsChangesToInstalledProfile(t *testing.T) {
 
 func TestDirectAdmissionRejectsChangedInjection(t *testing.T) {
 	approval := testDirectApproval()
-	h := newDirectHandler(t, "", approval)
+	h := newDirectHandler(t, approval)
 	for _, test := range []struct {
 		name string
 		edit func(*pod)
@@ -348,7 +338,7 @@ func TestDirectAdmissionRejectsChangedInjection(t *testing.T) {
 		{"unrestricted files", replaceDirectProjection(`"defaultMode":288`, `"defaultMode":420`)},
 		{"wrong Pod field", replaceDirectProjection("metadata.uid", "metadata.name")},
 		{"optional trusted config", replaceDirectProjection(`"name":"iori-direct.material"`, `"name":"iori-direct.material","optional":true`)},
-		{"additional credential file", replaceDirectProjection(`"key":"grant.pem"`,
+		{"additional credential file", replaceDirectProjection(`"key":"delivery-owner-ca.pem"`,
 			`"key":"other.pem","credentials":"arbitrary"`)},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -357,7 +347,7 @@ func TestDirectAdmissionRejectsChangedInjection(t *testing.T) {
 			for _, endpoint := range []string{"/mutate", "/validate"} {
 				assertDeniedDirect(t, h, endpoint, namedDirectRequest(p))
 			}
-			if err := CheckFinalPodWithDirectApproval(testRequest(p).Object, approval.Namespace, testCarrier, "", &approval); err == nil {
+			if err := CheckFinalPod(testRequest(p).Object, approval.Namespace, testCarrier, &approval); err == nil {
 				t.Fatal("read-back accepted changed injection")
 			}
 		})
@@ -378,7 +368,7 @@ func TestDirectAdmissionRejectsDowngradeAndInPlacePlanChange(t *testing.T) {
 	approval := testDirectApproval()
 	next := approval
 	next.Revision = "8"
-	h := newDirectHandler(t, testAgent, approval, next)
+	h := newDirectHandler(t, approval, next)
 	current := namedDirectRequest(injectDirectPod(t, h, directPodFixture(approval)))
 	nextPod := namedDirectRequest(injectDirectPod(t, h, directPodFixture(next)))
 	if out := call(t, h, "/validate", nextPod); !out.Allowed {
@@ -402,17 +392,14 @@ func TestDirectAdmissionRejectsDowngradeAndInPlacePlanChange(t *testing.T) {
 	}
 	stock.Spec.ServiceAccount = "iap-1123456789abcdefg"
 	stockReq := testRequest(stock)
-	if out := call(t, h, "/validate", stockReq); !out.Allowed {
-		t.Fatalf("mixed-mode stock Pod for a separate workload denied: %+v", out)
-	}
+	assertDeniedDirect(t, h, "/validate", stockReq)
 	assertDeniedDirect(t, h, "/validate", directUpdate(stockReq, current))
 	assertDeniedDirect(t, h, "/validate", directUpdate(current, stockReq))
-	assertDeniedDirect(t, newDirectHandler(t, "", approval), "/validate", stockReq)
 }
 
 func TestDirectAdmissionRequiresAttestableRealCreate(t *testing.T) {
 	approval := testDirectApproval()
-	h := newDirectHandler(t, "", approval)
+	h := newDirectHandler(t, approval)
 	p := injectDirectPod(t, h, directPodFixture(approval))
 	assertDeniedDirect(t, h, "/validate", testRequest(p)) // Pod name missing.
 	p.Metadata.UID = ""
@@ -426,7 +413,7 @@ func TestDirectAdmissionRequiresAttestableRealCreate(t *testing.T) {
 	bound := namedDirectRequest(p)
 	p.Spec.NodeName = "scheduled-worker"
 	withNode := namedDirectRequest(p)
-	if err := CheckFinalPodWithDirectApproval(withNode.Object, approval.Namespace, testCarrier, "", &approval); err != nil {
+	if err := CheckFinalPod(withNode.Object, approval.Namespace, testCarrier, &approval); err != nil {
 		t.Fatalf("read-back rejected a scheduled Pod: %v", err)
 	}
 	if out := call(t, h, "/validate", directUpdate(withNode, bound)); !out.Allowed {
@@ -442,7 +429,8 @@ func TestInvalidDirectInstallations(t *testing.T) {
 		func(a *DirectApproval) { a.MaterialDigest = "" },
 		func(a *DirectApproval) { a.ConfigMap = "invalid/name" },
 		func(a *DirectApproval) { a.SubjectTokenAudience = " token audience" },
-		func(a *DirectApproval) { a.FederationTokenAudience = "https://kaname.test/federation" },
+		func(a *DirectApproval) { a.FederationTokenAudience = "" },
+		func(a *DirectApproval) { a.VaultAudience = "" },
 		func(a *DirectApproval) {
 			a.FederationTokenAudience, a.VaultAudience = a.SubjectTokenAudience, "https://vault.test"
 		},
@@ -473,6 +461,7 @@ func testDirectApproval() DirectApproval {
 		ProfileDigest: "sha256:" + strings.Repeat("d", 64), LaunchPlanDigest: "sha256:" + strings.Repeat("e", 64),
 		AssignmentGeneration: "42", Revision: "7", ConfigMap: "iori-direct.material",
 		MaterialDigest: "sha256:" + strings.Repeat("f", 64), SubjectTokenAudience: "urn:kaname:workload:test",
+		FederationTokenAudience: "https://kaname.test/federation", VaultAudience: "https://vault.test",
 		ApplicationImage: testApp, ApplicationArgs: []string{
 			"--value-file", "DATABASE_URL=7:/vault/secrets/prepared/db-url.json", "--", "/app/catalog", "--serve",
 		},
@@ -481,28 +470,40 @@ func testDirectApproval() DirectApproval {
 }
 
 func directPodFixture(approval DirectApproval) pod {
-	p := podFixture(false, false)
+	var p pod
+	p.APIVersion, p.Kind, p.Metadata.Namespace = "v1", "Pod", approval.Namespace
 	p.Metadata.UID = "ab0d28de-91a7-4ed6-8bf8-132ff9dc772b"
 	p.Metadata.Annotations = map[string]string{
 		ProfileAnnotation: approval.ProfileID, ProfileDigestAnnotation: approval.ProfileDigest,
 		LaunchPlanAnnotation: approval.LaunchPlanDigest, RevisionAnnotation: approval.Revision,
-		GenerationAnnotation:                       approval.AssignmentGeneration,
-		workloaddelivery.ModeAnnotation:            workloaddelivery.ModeKanameJWT,
-		workloaddelivery.ConfigMapAnnotation:       approval.ConfigMap,
-		workloaddelivery.MaterialDigestAnnotation:  approval.MaterialDigest,
-		workloaddelivery.SubjectAudienceAnnotation: approval.SubjectTokenAudience,
+		GenerationAnnotation:                          approval.AssignmentGeneration,
+		workloaddelivery.ModeAnnotation:               workloaddelivery.ModeKanameJWT,
+		workloaddelivery.ConfigMapAnnotation:          approval.ConfigMap,
+		workloaddelivery.MaterialDigestAnnotation:     approval.MaterialDigest,
+		workloaddelivery.SubjectAudienceAnnotation:    approval.SubjectTokenAudience,
+		workloaddelivery.FederationAudienceAnnotation: approval.FederationTokenAudience,
 	}
-	p.Spec.Volumes = p.Spec.Volumes[:1]
+	p.Spec.Volumes = []volume{{"name": json.RawMessage(`"launcher-bin"`), "emptyDir": json.RawMessage(`{}`)}}
 	p.Spec.RuntimeClass = approval.RuntimeClassName
 	p.Spec.ServiceAccount = approval.ServiceAccount
-	p.Spec.EnableLinks = boolValue(false)
+	p.Spec.AutomountToken, p.Spec.EnableLinks = boolValue(false), boolValue(false)
 	p.Spec.SecurityContext.FSGroup = approval.RunAsGroup
-	installer, app := &p.Spec.InitContainers[0], &p.Spec.Containers[0]
-	installer.SecurityContext.User, installer.SecurityContext.Group = approval.RunAsUser, approval.RunAsGroup
-	app.SecurityContext = installer.SecurityContext
-	installer.Command, installer.Args = []string{"/iori-launch"}, []string{"--install"}
-	app.Image, app.Args = approval.ApplicationImage, slices.Clone(approval.ApplicationArgs)
-	app.Mounts = app.Mounts[:1]
+	p.Spec.SecurityContext.Seccomp.Type = "RuntimeDefault"
+	security := securityContext{
+		User: approval.RunAsUser, Group: approval.RunAsGroup,
+		NonRoot: boolValue(true), ReadOnlyRoot: boolValue(true), Escalation: boolValue(false),
+	}
+	security.Capabilities.Drop = []string{"ALL"}
+	p.Spec.InitContainers = []container{{
+		Name: carrierName, Image: testCarrier, SecurityContext: security,
+		Command: []string{"/iori-launch"}, Args: []string{"--install"},
+		Mounts: []volumeMount{{Name: launcherVolume, Path: carrierPath}},
+	}}
+	p.Spec.Containers = []container{{
+		Name: appName, Image: approval.ApplicationImage, SecurityContext: security,
+		Command: []string{launcherPath + "/iori-launch"}, Args: slices.Clone(approval.ApplicationArgs),
+		Mounts: []volumeMount{{Name: launcherVolume, Path: launcherPath, ReadOnly: boolValue(true)}},
+	}}
 	return p
 }
 
@@ -517,11 +518,11 @@ func directUpdate(new, old request) request {
 	return new
 }
 
-func newDirectHandler(t *testing.T, vaultAgentImage string, approvals ...DirectApproval) http.Handler {
+func newDirectHandler(t *testing.T, approvals ...DirectApproval) http.Handler {
 	t.Helper()
 	h, err := New(Config{
 		Namespaces: []string{testNamespace}, CarrierImage: testCarrier,
-		VaultAgentImage: vaultAgentImage, DirectApprovals: approvals,
+		DirectApprovals: approvals,
 	})
 	if err != nil {
 		t.Fatal(err)

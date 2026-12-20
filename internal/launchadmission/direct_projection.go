@@ -21,28 +21,20 @@ type directVolume struct {
 }
 
 func directInputVolume(a DirectApproval) directVolume {
-	federated := a.FederationTokenAudience != ""
-	files := []string{workloaddelivery.ConfigFileName}
-	if federated {
-		files = append(files, workloaddelivery.OwnerCAFileName)
-	} else {
-		files = append(files, workloaddelivery.KanameCAFileName, workloaddelivery.VaultCAFileName, workloaddelivery.SigningKeyFileName)
-	}
+	files := []string{workloaddelivery.ConfigFileName, workloaddelivery.OwnerCAFileName}
 	items := make([]any, 0, len(files))
 	for _, file := range files {
 		items = append(items, map[string]any{"key": file, "path": file})
 	}
-	podFields := []any{podFieldProjection(workloaddelivery.PodUIDFileName, "metadata.uid")}
-	if federated {
-		podFields = append(podFields, podFieldProjection(workloaddelivery.PodNameFileName, "metadata.name"))
+	podFields := []any{
+		podFieldProjection(workloaddelivery.PodUIDFileName, "metadata.uid"),
+		podFieldProjection(workloaddelivery.PodNameFileName, "metadata.name"),
 	}
 	sources := []any{
 		map[string]any{"configMap": map[string]any{"name": a.ConfigMap, "items": items}},
 		map[string]any{"downwardAPI": map[string]any{"items": podFields}},
 		serviceAccountTokenProjection(workloaddelivery.TokenFileName, a.SubjectTokenAudience),
-	}
-	if federated {
-		sources = append(sources, serviceAccountTokenProjection(workloaddelivery.FederationTokenFileName, a.FederationTokenAudience))
+		serviceAccountTokenProjection(workloaddelivery.FederationTokenFileName, a.FederationTokenAudience),
 	}
 	return directVolume{name: workloaddelivery.InputVolume, source: "projected", fields: map[string]any{
 		"defaultMode": json.Number(strconv.Itoa(directInputFileMode)),

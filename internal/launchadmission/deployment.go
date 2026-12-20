@@ -51,7 +51,7 @@ func (p pod) deploymentApprovalQuery() (DirectDeploymentApprovalQuery, bool) {
 		return DirectDeploymentApprovalQuery{}, false
 	}
 	query := DirectDeploymentApprovalQuery{
-		Namespace: profile.workload.namespace, ServiceAccount: profile.workload.serviceAccount,
+		Namespace: profile.namespace, ServiceAccount: profile.serviceAccount,
 		EnvironmentID:  p.Metadata.Labels[deploymentEnvironmentLabel],
 		ReplicaSetName: owner.Name, ReplicaSetUID: owner.UID, ProfileID: profile.profileID,
 		ProfileDigest: plan.profileDigest, LaunchPlanDigest: plan.launchPlanDigest,

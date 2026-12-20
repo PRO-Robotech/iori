@@ -10,10 +10,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
-	"net/url"
 	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 	"unicode"
 
@@ -52,10 +50,10 @@ type Config struct {
 	ComponentID            string
 	ServiceAccountUID      string
 	CarrierImage           string
-	VaultAgentImage        string
+	VaultAgentImage        string // Legacy Injector settings are rejected during installation.
 	VaultAddress           string
 	VaultTLSSecret         string
-	VaultTLSCAFile         string // Base filename within the Injector's /vault/tls volume.
+	VaultTLSCAFile         string
 	RuntimeClassName       string
 	ReadOnlyRootFilesystem bool
 	DatabaseNetworkAccess  bool
@@ -98,13 +96,11 @@ func ValidateSlot(cfg Config) error {
 		(cfg.RuntimeClassName != "" && !dnsSubdomain(cfg.RuntimeClassName)) || !validLabels(cfg.Labels) {
 		return denied("invalid installed Deployment slot or runtime")
 	}
-	if !validImageReference(cfg.CarrierImage) || (cfg.VaultAgentImage == "") != (cfg.VaultAddress == "") ||
-		(cfg.VaultAgentImage != "" && (!validImageReference(cfg.VaultAgentImage) || !validVaultOrigin(cfg.VaultAddress))) {
-		return denied("invalid installed launcher image, Vault Agent image or Vault address")
+	if cfg.VaultAgentImage != "" || cfg.VaultAddress != "" || cfg.VaultTLSSecret != "" || cfg.VaultTLSCAFile != "" {
+		return denied("Vault Injector settings are retired from Iori workload rendering")
 	}
-	if (cfg.VaultTLSSecret == "") != (cfg.VaultTLSCAFile == "") ||
-		(cfg.VaultTLSSecret != "" && (cfg.VaultAgentImage == "" || !dnsSubdomain(cfg.VaultTLSSecret) || !identifier.MatchString(cfg.VaultTLSCAFile))) {
-		return denied("invalid installed Vault Agent TLS materials")
+	if !validImageReference(cfg.CarrierImage) {
+		return denied("invalid installed launcher image")
 	}
 	if route := cfg.ManagedRoute; route != nil && (!route.Valid() || route.InstallationID != cfg.Key.InstallationID || route.Address != address) {
 		return denied("invalid installed managed route scope")
@@ -187,15 +183,7 @@ func (r *Renderer) resolveLaunch(ctx context.Context, component *ioriv1.Componen
 	if err != nil {
 		return resolvedLaunch{}, unavailable("the approved OCI image cannot resolve a valid launcher argv")
 	}
-	var launchDigest string
-	switch direct := plan.DirectDelivery; {
-	case direct == nil:
-		launchDigest, err = LaunchPlanDigest(image, r.config.CarrierImage, entries, argv)
-	case direct.FederationTokenAudience == "":
-		launchDigest, err = DirectLaunchPlanDigest(image, r.config.CarrierImage, entries, argv)
-	default:
-		launchDigest, err = FederatedLaunchPlanDigest(image, r.config.CarrierImage, entries, argv, *direct, plan.VaultAudience)
-	}
+	launchDigest, err := FederatedLaunchPlanDigest(image, r.config.CarrierImage, entries, argv, *plan.DirectDelivery, plan.VaultAudience)
 	if err != nil {
 		return resolvedLaunch{}, denied("derived launch plan does not match the approved digest")
 	}
@@ -211,8 +199,11 @@ func (r *Renderer) component(target *ioriv1.ControllerTarget, plan *effectreadba
 	if plan == nil || plan.Scope != scope || plan.Target != expectedTarget || plan.ComponentID != r.config.ComponentID ||
 		plan.ClusterID != r.config.Object.ClusterID || plan.NamespaceUID != r.config.Object.NamespaceUID ||
 		plan.ServiceAccountUID != r.config.ServiceAccountUID || !profileID.MatchString(plan.ProfileID) ||
-		!validAudience(plan.VaultAudience) || !sha256Value.MatchString(plan.ProfileDigest) || !r.validDeliveryProfile(plan) {
+		!validAudience(plan.VaultAudience) || !sha256Value.MatchString(plan.ProfileDigest) {
 		return nil, denied("approved plan does not match the slot, ServiceAccount or Vault profile")
+	}
+	if !r.validDeliveryProfile(plan) {
+		return nil, denied("approved plan requires native Iori workload delivery")
 	}
 	return r.declaredComponent(target.GetCurrent())
 }
@@ -265,16 +256,10 @@ func (r *Renderer) declaredComponent(snapshot *ioriv1.SpecSnapshot) (*ioriv1.Com
 
 func (r *Renderer) validDeliveryProfile(plan *effectreadback.WorkloadPlan) bool {
 	direct := plan.DirectDelivery
-	if direct == nil {
-		return r.config.VaultAgentImage != "" && validVaultPath(plan.VaultAuthMount, 255) &&
-			plan.VaultAuthMount != "auth" && identifier.MatchString(plan.VaultRole)
-	}
-	return r.config.ReadOnlyRootFilesystem && r.config.RuntimeClassName != "" && plan.Bindings != nil && plan.Render != nil &&
+	return direct != nil && r.config.ReadOnlyRootFilesystem && r.config.RuntimeClassName != "" && plan.Bindings != nil && plan.Render != nil &&
 		plan.VaultAuthMount == "" && plan.VaultRole == "" && workloaddelivery.ValidConfigMapName(direct.ConfigMap) &&
-		workloaddelivery.ValidMaterialDigest(direct.MaterialDigest) && direct.SubjectTokenAudience != plan.VaultAudience &&
-		workloaddelivery.ValidSubjectTokenAudience(direct.SubjectTokenAudience) && workloaddelivery.ValidSubjectTokenAudience(plan.VaultAudience) &&
-		(direct.FederationTokenAudience == "" ||
-			workloaddelivery.ValidFederatedAudiences(direct.SubjectTokenAudience, direct.FederationTokenAudience, plan.VaultAudience))
+		workloaddelivery.ValidMaterialDigest(direct.MaterialDigest) &&
+		workloaddelivery.ValidFederatedAudiences(direct.SubjectTokenAudience, direct.FederationTokenAudience, plan.VaultAudience)
 }
 
 func denied(reason string) error { return fmt.Errorf("%s: %w", reason, workloadfence.ErrDenied) }
@@ -309,20 +294,6 @@ func validLabels(labels map[string]string) bool {
 		}
 	}
 	return true
-}
-
-func validVaultOrigin(value string) bool {
-	origin, err := url.Parse(value)
-	if err != nil || origin.Scheme != "https" || origin.Hostname() == "" || origin.User != nil ||
-		origin.Path != "" || origin.RawPath != "" || origin.ForceQuery || origin.RawQuery != "" ||
-		origin.Fragment != "" || origin.String() != value {
-		return false
-	}
-	if port := origin.Port(); port != "" {
-		number, err := strconv.Atoi(port)
-		return err == nil && number >= 1 && number <= 65535
-	}
-	return !strings.HasSuffix(origin.Host, ":")
 }
 
 func validAudience(value string) bool {

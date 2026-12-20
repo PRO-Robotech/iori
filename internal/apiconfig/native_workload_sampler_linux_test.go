@@ -42,18 +42,18 @@ func TestOpenNativeWorkloadSampler(t *testing.T) {
 		TokenFile: writeFile(t, dir, "kube", []byte("synthetic.kube.token"), 0600)}
 	approvedPlan := owner("approved-plan", "plan", "plan")
 	publisher := owner("publish", "publisher", "publisher")
+	projection := workloadProjectionReader{Owner: owner("projection-read", "projection", "projection"),
+		Origin: "https://vault.test", Namespace: "iori", IoriMount: "iori"}
 	profile := map[string]any{
 		"clusterId": slot.ClusterID, "targetId": "slot-a", "planOwner": owner("live-profile", "plan", "plan"),
-		"kubernetes": workloadKubernetesReader{Origin: kubernetes.Origin, CAFile: ca, ReadTokenFile: kubernetes.TokenFile},
-		"vault": map[string]any{"origin": "https://vault.test", "kubernetesMount": "kubernetes-cluster1", "kvMounts": []string{"iori"},
-			"ioriKvMount": "iori", "caFile": ca, "maxTokenTtl": "5m",
-			"readTokenFile": writeFile(t, dir, "vault", []byte("synthetic.vault.token"), 0600)},
+		"kubernetes":       workloadKubernetesReader{Origin: kubernetes.Origin, CAFile: ca, ReadTokenFile: kubernetes.TokenFile},
+		"directProjection": projection,
 	}
 	config := map[string]any{
 		"version": 1, "installationId": scope.InstallationID, "workloadOwnerId": "workload-owner", "slotTargetId": "slot-a",
 		"evidenceTargetId": "evidence-a", "timeout": "2s", "slot": slot,
-		"render": effectRendering{CarrierImage: "registry.test/images/launcher@sha256:" + hash, VaultAgentImage: "registry.test/images/vault@sha256:" + hash,
-			VaultAddress: "https://vault.test", RuntimeClassName: "observed", ReadOnlyRootFilesystem: true, RunAsUser: 1000, RunAsGroup: 1000},
+		"render": effectRendering{CarrierImage: "registry.test/images/launcher@sha256:" + hash,
+			RuntimeClassName: "observed", ReadOnlyRootFilesystem: true, RunAsUser: 1000, RunAsGroup: 1000},
 		"kubernetes": kubernetes, "registry": registryOwnerUpstream{Origin: "https://registry.test", CAFile: ca},
 		"controller": controller, "planOwner": approvedPlan, "profileAuthority": profile, "publisher": publisher, "runtime": runtime,
 		"audit": nativeWorkloadAudit{Path: writeFile(t, dir, "audit.jsonl", nil, 0600), WebhookName: "launch.iori.test",
@@ -115,22 +115,10 @@ func TestOpenNativeWorkloadSampler(t *testing.T) {
 		}
 	})
 
-	t.Run("direct Kaname profile without Vault credentials", func(t *testing.T) {
+	t.Run("direct Kaname profile uses separate peer credentials", func(t *testing.T) {
 		changed := maps.Clone(config)
 		direct := maps.Clone(profile)
-		delete(direct, "vault")
-		projection := workloadProjectionReader{Owner: owner("projection-read", "projection", "projection"),
-			Origin: "https://vault.test", Namespace: "iori", IoriMount: "iori"}
-		direct["directProjection"] = projection
 		changed["profileAuthority"] = direct
-		render := config["render"].(effectRendering)
-		render.VaultAgentImage, render.VaultAddress = "", ""
-		changed["render"] = render
-		sampler, _, release, err := OpenNativeWorkloadSampler(writeConfig(t, changed))
-		if err != nil || sampler == nil || release == nil {
-			t.Fatalf("open direct native sampler: %v", err)
-		}
-		release()
 		for _, role := range []ReadOwner{controller.Connection, approvedPlan, profile["planOwner"].(ReadOwner), publisher, runtime.BirthOwner} {
 			shared := projection
 			shared.Owner.TLS = role.TLS
@@ -143,11 +131,22 @@ func TestOpenNativeWorkloadSampler(t *testing.T) {
 				t.Fatalf("projection reused credentials for %s", role.PeerURI)
 			}
 		}
-		direct["directProjection"] = projection
-		direct["vault"] = profile["vault"]
-		if _, _, release, err := OpenNativeWorkloadSampler(writeConfig(t, changed)); err == nil {
-			release()
-			t.Fatal("accepted both Vault profile verification modes")
+	})
+
+	t.Run("legacy Vault Injector profile is retired", func(t *testing.T) {
+		changed := maps.Clone(config)
+		legacy := maps.Clone(profile)
+		legacy["vault"] = map[string]any{"origin": "https://vault.test", "kubernetesMount": "kubernetes-cluster1",
+			"kvMounts": []string{"iori"}, "ioriKvMount": "iori", "caFile": ca, "maxTokenTtl": "5m",
+			"readTokenFile": writeFile(t, dir, "vault", []byte("synthetic.vault.token"), 0600)}
+		changed["profileAuthority"] = legacy
+		for _, withDirect := range []bool{true, false} {
+			if !withDirect {
+				delete(legacy, "directProjection")
+			}
+			if _, _, release, err := OpenNativeWorkloadSampler(writeConfig(t, changed)); err == nil || release != nil {
+				t.Fatal("accepted a legacy Vault Injector profile")
+			}
 		}
 	})
 
@@ -167,13 +166,15 @@ func TestOpenNativeWorkloadSampler(t *testing.T) {
 	withoutPeer.PeerUID = nil
 	unprotectedScope := runtime
 	unprotectedScope.ScopeFile = writeFile(t, dir, "unprotected-scope.json", scopeJSON, 0640)
-	profileWithVault := func(field, value string) map[string]any {
+	profileWithProjection := func(candidate workloadProjectionReader) map[string]any {
 		changed := maps.Clone(profile)
-		vault := maps.Clone(profile["vault"].(map[string]any))
-		vault[field] = value
-		changed["vault"] = vault
+		changed["directProjection"] = candidate
 		return changed
 	}
+	insecureProjection := projection
+	insecureProjection.Origin = "http://vault.test"
+	invalidProjectionNamespace := projection
+	invalidProjectionNamespace.Namespace = "../other"
 	for _, tc := range []struct {
 		name  string
 		field string
@@ -186,8 +187,8 @@ func TestOpenNativeWorkloadSampler(t *testing.T) {
 		{"reject null runtime peer UID", "runtime", withoutPeer},
 		{"reject group-readable runtime scope", "runtime", unprotectedScope},
 		{"reject incomplete managed route", "managedRoute", nativeWorkloadRoute{RouteID: "route-a"}},
-		{"reject mismatched Vault origin", "profileAuthority", profileWithVault("origin", "https://other-vault.test")},
-		{"reject mismatched Vault namespace", "profileAuthority", profileWithVault("namespace", "other-namespace")},
+		{"reject insecure projection origin", "profileAuthority", profileWithProjection(insecureProjection)},
+		{"reject invalid projection namespace", "profileAuthority", profileWithProjection(invalidProjectionNamespace)},
 		{"reject shared publication identity", "publisher", ReadOwner{Origin: publisher.Origin, PeerURI: publisher.PeerURI, TLS: approvedPlan.TLS}},
 		{"reject shared publication listener", "publisher", ReadOwner{Origin: approvedPlan.Origin + ":443/", PeerURI: publisher.PeerURI, TLS: publisher.TLS}},
 	} {

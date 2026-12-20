@@ -20,7 +20,7 @@ type launchAdmissionConfiguration struct {
 	Listen              HTTPSListener                    `json:"listen"`
 	Namespaces          []string                         `json:"namespaces"`
 	CarrierImage        string                           `json:"carrierImage"`
-	VaultAgentImage     string                           `json:"vaultAgentImage"`
+	VaultAgentImage     string                           `json:"vaultAgentImage,omitempty"`
 	DirectApprovals     []launchadmission.DirectApproval `json:"directApprovals,omitempty"`
 	JobPodRegistrations []launchJobPodRegistration       `json:"jobPodRegistrations,omitempty"`
 }
@@ -47,7 +47,7 @@ func (cfg launchAdmissionConfiguration) jobPodRegistrar(server *http.Server) (la
 	if cfg.JobPodRegistrations == nil {
 		return nil, nil
 	}
-	if len(cfg.JobPodRegistrations) == 0 || cfg.VaultAgentImage != "" {
+	if len(cfg.JobPodRegistrations) == 0 {
 		return nil, errors.New("Job Pod registration requires a complete direct-only owner map")
 	}
 	serving, err := server.TLSConfig.GetCertificate(nil)
@@ -107,6 +107,9 @@ func OpenLaunchAdmission(path string) (*http.Server, error) {
 	if cfg.Version != 1 {
 		return nil, errors.New("launcher admission requires version 1")
 	}
+	if cfg.VaultAgentImage != "" {
+		return nil, errors.New("vaultAgentImage is retired from Iori launcher admission")
+	}
 	server, err := admissionListener(cfg.Listen, "launcher admission", 3*time.Second)
 	if err != nil {
 		return nil, err
@@ -116,7 +119,7 @@ func OpenLaunchAdmission(path string) (*http.Server, error) {
 		return nil, err
 	}
 	admission, err := launchadmission.New(launchadmission.Config{
-		Namespaces: cfg.Namespaces, CarrierImage: cfg.CarrierImage, VaultAgentImage: cfg.VaultAgentImage,
+		Namespaces: cfg.Namespaces, CarrierImage: cfg.CarrierImage,
 		DirectApprovals: cfg.DirectApprovals, JobPodRegistrar: registrar,
 	})
 	if err != nil {

@@ -27,13 +27,7 @@ func TestLaunchAdmissionServesHTTPSWithoutClientCredentials(t *testing.T) {
 	now := time.Now()
 	ca := newProjectionTestCA(t, "launcher admission fixture", 1, now, nil)
 	cert, key := writeAdmissionTestPair(t, dir, ca, 2, now)
-	config := launchAdmissionConfiguration{
-		Version:         1,
-		Listen:          HTTPSListener{Address: ":8443", CertificateFile: cert, KeyFile: key},
-		Namespaces:      []string{"fixture-account"},
-		CarrierImage:    "registry.fixture.test/platform/iori-launch-init@sha256:" + strings.Repeat("a", 64),
-		VaultAgentImage: "registry.fixture.test/platform/vault@sha256:" + strings.Repeat("b", 64),
-	}
+	config := directLaunchAdmissionConfig(cert, key)
 	data, err := json.Marshal(config)
 	if err != nil {
 		t.Fatal(err)
@@ -70,11 +64,9 @@ func TestLaunchAdmissionServesHTTPSWithoutClientCredentials(t *testing.T) {
 	}
 }
 
-func TestLaunchAdmissionLoadsDirectOnlyProfile(t *testing.T) {
-	dir := protectedFixtureDir(t)
-	cert, key := writeInstallationCertificate(t, dir)
+func directLaunchAdmissionConfig(cert, key string) launchAdmissionConfiguration {
 	digest := "sha256:" + strings.Repeat("a", 64)
-	cfg := launchAdmissionConfiguration{
+	return launchAdmissionConfiguration{
 		Version:      1,
 		Listen:       HTTPSListener{Address: ":8443", CertificateFile: cert, KeyFile: key},
 		Namespaces:   []string{"fixture-account"},
@@ -83,17 +75,33 @@ func TestLaunchAdmissionLoadsDirectOnlyProfile(t *testing.T) {
 			Namespace: "fixture-account", ServiceAccount: "iap-0123456789abcdefg", ProfileID: "approved",
 			ProfileDigest: digest, LaunchPlanDigest: digest, AssignmentGeneration: "1", Revision: "5",
 			ConfigMap: "delivery.approved", MaterialDigest: digest, SubjectTokenAudience: "kaname:workload",
+			FederationTokenAudience: "https://kaname.fixture.test", VaultAudience: "vault:workload",
 			RuntimeClassName: "iori-protected", RunAsUser: 65532, RunAsGroup: 65532,
 			ApplicationImage: "registry.fixture.test/tenant/worker@" + digest,
 			ApplicationArgs:  []string{"--value-file", "SECRET=1:" + workloaddelivery.OutputDirectory + "/value.json", "--", "/app"},
 		}},
 	}
+}
+
+func TestLaunchAdmissionLoadsDirectOnlyProfile(t *testing.T) {
+	dir := protectedFixtureDir(t)
+	cert, key := writeInstallationCertificate(t, dir)
+	cfg := directLaunchAdmissionConfig(cert, key)
 	raw, err := json.Marshal(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := OpenLaunchAdmission(writeFile(t, dir, "direct-admission.json", raw, 0600)); err != nil {
 		t.Fatalf("direct-only profile rejected: %v", err)
+	}
+	cfg.VaultAgentImage = "registry.fixture.test/platform/vault@sha256:" + strings.Repeat("b", 64)
+	legacy, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OpenLaunchAdmission(writeFile(t, dir, "legacy-agent.json", legacy, 0600)); err == nil ||
+		!strings.Contains(err.Error(), "vaultAgentImage is retired") {
+		t.Fatalf("launcher admission accepted the former Vault Injector setting: %v", err)
 	}
 	bad := strings.Replace(string(raw), `"runAsUser":65532`, `"runAsUser":"65532"`, 1)
 	if bad == string(raw) {

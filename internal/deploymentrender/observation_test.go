@@ -16,12 +16,11 @@ import (
 
 func TestApprovedLaunchMatchesOnlyRenderedConfiguration(t *testing.T) {
 	cfg, target, plan := renderFixture(t)
-	cfg.ReadOnlyRootFilesystem = true
 	renderer, err := New(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	launch, err := renderer.RenderApprovedLaunch(t.Context(), cfg.Key, target, plan)
+	change, launch, err := renderer.RenderBaselineLaunch(t.Context(), cfg.Key, target, plan)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -31,71 +30,67 @@ func TestApprovedLaunchMatchesOnlyRenderedConfiguration(t *testing.T) {
 		!launch.IsDeployment(cfg.Object.Name, cfg.Object.UID) || launch.IsDeployment(cfg.Object.Name, "other-uid") {
 		t.Fatal("approval did not bind the installed Deployment and the verified image")
 	}
-	projectPersisted := func() launchPod {
-		t.Helper()
-		var projected launchPod
-		change, err := renderer.Render(t.Context(), cfg.Key, target, plan)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := json.Unmarshal(change.Template, &projected); err != nil {
-			t.Fatal(err)
-		}
-		// The existing admission checker covers the injected container and volume
-		// shapes. This comparison additionally checks the expected footprint.
-		projected.Metadata.Annotations[vaultPrefix+"agent-inject-status"] = "injected"
-		projected.Spec.NodeSelector["runtime.iori.example/guarded"] = "true"
-		projected.Spec.Containers[0].ReadinessProbe["successThreshold"] = float64(1)
-		projected.Spec.Containers[0].VolumeMounts = append(projected.Spec.Containers[0].VolumeMounts, json.RawMessage("{}"))
-		projected.Spec.Volumes = append(projected.Spec.Volumes, projected.Spec.Volumes[:2]...)
-		projected.Spec.Volumes = append(projected.Spec.Volumes, projected.Spec.Volumes[0])
-		return projected
+	var admitted map[string]any
+	if err := json.Unmarshal(change.Template, &admitted); err != nil {
+		t.Fatal(err)
 	}
-	if !launch.expected.matches(projectPersisted()) {
-		t.Fatal("projected standard admission changes did not match the rendered plan")
+	admitted["apiVersion"], admitted["kind"] = "v1", "Pod"
+	admitted["metadata"].(map[string]any)["namespace"] = cfg.Object.Namespace
+	mutateApprovedDelivery(t, admitted, launch)
+	spec := admitted["spec"].(map[string]any)
+	spec["nodeSelector"].(map[string]any)["runtime.iori.example/guarded"] = "true"
+	app := spec["containers"].([]any)[0].(map[string]any)
+	app["readinessProbe"].(map[string]any)["successThreshold"] = float64(1)
+	base, err := json.Marshal(admitted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := launch.VerifyPod(base); err != nil {
+		t.Fatalf("persisted RuntimeClass and API defaults did not match the rendered launch: %v", err)
 	}
 	for _, test := range []struct {
 		name   string
-		change func(*launchPod)
+		change func(map[string]any, map[string]any)
 	}{
-		{"other argv", func(p *launchPod) { p.Spec.Containers[0].Args[1] = "DATABASE_URL=8:/vault/secrets/database.json" }},
-		{"other role", func(p *launchPod) { p.Metadata.Annotations[vaultPrefix+"role"] = "foreign-role" }},
-		{"other version", func(p *launchPod) {
-			p.Metadata.Annotations[vaultPrefix+"agent-inject-secret-bind-00"] = "platform/data/fixture?version=2"
+		{"other argv", func(_, app map[string]any) {
+			app["args"].([]any)[1] = "DATABASE_URL=8:/vault/secrets/prepared/database.json"
 		}},
-		{"other audience", func(p *launchPod) {
-			p.vaultTokenSources()[0]["serviceAccountToken"].(map[string]any)["audience"] = "foreign"
+		{"extra env", func(_, app map[string]any) { app["env"] = []any{map[string]any{"name": "UNAPPROVED"}} }},
+		{"extra mount", func(_, app map[string]any) {
+			app["volumeMounts"] = append(app["volumeMounts"].([]any), map[string]any{})
 		}},
-		{"extra env", func(p *launchPod) { p.Spec.Containers[0].Environment = []json.RawMessage{json.RawMessage("{}")} }},
-		{"extra mount", func(p *launchPod) {
-			p.Spec.Containers[0].VolumeMounts = append(p.Spec.Containers[0].VolumeMounts, json.RawMessage("{}"))
+		{"other probe", func(_, app map[string]any) { app["readinessProbe"].(map[string]any)["successThreshold"] = float64(2) }},
+		{"other platform", func(spec, _ map[string]any) { spec["nodeSelector"].(map[string]any)["kubernetes.io/arch"] = "arm64" }},
+		{"foreign token audience", func(spec, _ map[string]any) {
+			for _, entry := range spec["volumes"].([]any) {
+				volume := entry.(map[string]any)
+				if volume["name"] == workloaddelivery.InputVolume {
+					sources := volume["projected"].(map[string]any)["sources"].([]any)
+					sources[3].(map[string]any)["serviceAccountToken"].(map[string]any)["audience"] = "foreign"
+				}
+			}
 		}},
-		{"other probe", func(p *launchPod) { p.Spec.Containers[0].ReadinessProbe["successThreshold"] = float64(2) }},
-		{"other class", func(p *launchPod) { p.Spec.RuntimeClass = "unobserved" }},
-		{"other platform", func(p *launchPod) { p.Spec.NodeSelector["kubernetes.io/arch"] = "arm64" }},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			pod := projectPersisted()
-			test.change(&pod)
-			if launch.expected.matches(pod) {
+			var modified map[string]any
+			if err := json.Unmarshal(base, &modified); err != nil {
+				t.Fatal(err)
+			}
+			spec := modified["spec"].(map[string]any)
+			test.change(spec, spec["containers"].([]any)[0].(map[string]any))
+			raw, err := json.Marshal(modified)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := launch.VerifyPod(raw); err == nil {
 				t.Fatal("changed persisted plan was accepted")
 			}
 		})
 	}
 }
 
-func TestApprovedLaunchVerifiesAdmittedDirectDelivery(t *testing.T) {
-	t.Run("staged", func(t *testing.T) { verifyAdmittedDirectDelivery(t, false) })
-	t.Run("federated", func(t *testing.T) { verifyAdmittedDirectDelivery(t, true) })
-}
-
-func verifyAdmittedDirectDelivery(t *testing.T, federated bool) {
-	t.Helper()
-	cfg, target, plan := directRenderFixture(t)
-	if federated {
-		setFederatedLaunchDigest(t, cfg, plan)
-	}
-	cfg.VaultAddress, cfg.VaultAgentImage, cfg.VaultTLSSecret, cfg.VaultTLSCAFile = "", "", "", ""
+func TestApprovedLaunchVerifiesAdmittedFederatedDelivery(t *testing.T) {
+	cfg, target, plan := renderFixture(t)
 	renderer, err := New(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -124,7 +119,7 @@ func verifyAdmittedDirectDelivery(t *testing.T, federated bool) {
 	metadata["namespace"], metadata["name"], metadata["uid"] = cfg.Object.Namespace, "test-web-pod", "91d5417b-6303-440c-a2af-000000000001"
 	annotations := metadata["annotations"].(map[string]any)
 	audience, annotated := annotations[workloaddelivery.FederationAudienceAnnotation]
-	if annotated != federated || (federated && audience != plan.DirectDelivery.FederationTokenAudience) {
+	if !annotated || audience != plan.DirectDelivery.FederationTokenAudience {
 		t.Fatal("rendered the wrong protected federation annotation")
 	}
 	encodePod := func(t *testing.T, pod map[string]any) []byte {

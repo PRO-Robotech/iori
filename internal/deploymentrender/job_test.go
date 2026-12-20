@@ -267,7 +267,7 @@ func TestProtectedJobLaunchDigestAndExplicitEmptyArgs(t *testing.T) {
 
 func jobRenderFixture(t *testing.T) (JobRendererConfig, controllertarget.JobPlanQuery, *ProtectedJobPlan) {
 	t.Helper()
-	base, target, workload := directRenderFixture(t)
+	base, target, workload := renderFixture(t)
 	job := target.Current.Spec.Components[0]
 	job.Kind, job.RunKey = "job", proto.String("run-v1")
 	job.Replicas, job.ContainerPort, job.ReadinessProbe = nil, nil, nil

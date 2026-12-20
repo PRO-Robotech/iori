@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -23,6 +24,13 @@ const (
 	LaunchPlanAnnotation    = profileAnnotationPrefix + "launch-plan-digest"
 	GenerationAnnotation    = profileAnnotationPrefix + "assignment-generation"
 	RevisionAnnotation      = profileAnnotationPrefix + "spec-revision"
+)
+
+const maxLaunchBindings = 32
+
+var (
+	launchBindingName = regexp.MustCompile(`^[A-Z_][A-Z0-9_]{0,63}$`)
+	launchFileName    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$`)
 )
 
 var directAnnotations = [...]string{
@@ -47,8 +55,8 @@ type DirectApproval struct {
 	ConfigMap               string   `json:"configMap"`
 	MaterialDigest          string   `json:"materialDigest"`
 	SubjectTokenAudience    string   `json:"subjectTokenAudience"`
-	FederationTokenAudience string   `json:"federationTokenAudience,omitempty"`
-	VaultAudience           string   `json:"vaultAudience,omitempty"`
+	FederationTokenAudience string   `json:"federationTokenAudience"`
+	VaultAudience           string   `json:"vaultAudience"`
 	ApplicationImage        string   `json:"applicationImage"`
 	ApplicationArgs         []string `json:"applicationArgs"`
 	RuntimeClassName        string   `json:"runtimeClassName"`
@@ -59,13 +67,8 @@ type DirectApproval struct {
 	Job *DirectJobApproval `json:"job,omitempty"`
 }
 
-type directWorkloadKey struct {
-	namespace, serviceAccount string
-}
-
 type directProfileKey struct {
-	workload  directWorkloadKey
-	profileID string
+	namespace, serviceAccount, profileID string
 }
 
 type directPlanKey struct {
@@ -73,7 +76,7 @@ type directPlanKey struct {
 }
 
 func (a DirectApproval) profileKey() directProfileKey {
-	return directProfileKey{directWorkloadKey{a.Namespace, a.ServiceAccount}, a.ProfileID}
+	return directProfileKey{a.Namespace, a.ServiceAccount, a.ProfileID}
 }
 
 func (a DirectApproval) planKey() directPlanKey {
@@ -86,22 +89,12 @@ func (a DirectApproval) valid() bool {
 		workloaddelivery.ValidMaterialDigest(a.LaunchPlanDigest) && positiveDecimal(a.AssignmentGeneration) &&
 		positiveDecimal(a.Revision) && workloaddelivery.ValidConfigMapName(a.ConfigMap) &&
 		workloaddelivery.ValidMaterialDigest(a.MaterialDigest) &&
-		a.validAudiences() &&
-		(a.DatabaseNetworkLabel == "" || a.Job == nil && a.FederationTokenAudience != "" &&
-			workloaddelivery.ValidDatabaseNetworkLabelValue(a.DatabaseNetworkLabel)) &&
-		(a.Job == nil || (a.FederationTokenAudience != "" && a.Job.valid())) &&
+		workloaddelivery.ValidFederatedAudiences(a.SubjectTokenAudience, a.FederationTokenAudience, a.VaultAudience) &&
+		(a.DatabaseNetworkLabel == "" || a.Job == nil && workloaddelivery.ValidDatabaseNetworkLabelValue(a.DatabaseNetworkLabel)) &&
+		(a.Job == nil || a.Job.valid()) &&
 		pinnedImage(a.ApplicationImage) && validDirectArgs(a.ApplicationArgs) &&
 		workloaddelivery.ValidConfigMapName(a.RuntimeClassName) &&
 		a.RunAsUser > 0 && a.RunAsUser <= math.MaxInt32 && a.RunAsGroup > 0 && a.RunAsGroup <= math.MaxInt32
-}
-
-func (a DirectApproval) validAudiences() bool {
-	if a.FederationTokenAudience != "" {
-		return workloaddelivery.ValidFederatedAudiences(a.SubjectTokenAudience, a.FederationTokenAudience, a.VaultAudience)
-	}
-	return workloaddelivery.ValidSubjectTokenAudience(a.SubjectTokenAudience) &&
-		(a.VaultAudience == "" || (workloaddelivery.ValidSubjectTokenAudience(a.VaultAudience) &&
-			a.VaultAudience != a.SubjectTokenAudience))
 }
 
 func positiveDecimal(s string) bool {
@@ -116,8 +109,8 @@ func validDirectArgs(args []string) bool {
 		variable, source, _ := strings.Cut(args[1], "=")
 		version, destination, _ := strings.Cut(source, ":")
 		file, inOutput := strings.CutPrefix(destination, workloaddelivery.OutputDirectory+"/")
-		if len(variables) == maxVaultBindings || !vaultBindingName.MatchString(variable) || variables[variable] ||
-			!positiveDecimal(version) || !inOutput || !vaultLiteral.MatchString(file) || files[file] {
+		if len(variables) == maxLaunchBindings || !launchBindingName.MatchString(variable) || variables[variable] ||
+			!positiveDecimal(version) || !inOutput || !launchFileName.MatchString(file) || files[file] {
 			return false
 		}
 		variables[variable], files[file] = true, true
@@ -144,12 +137,11 @@ func (h *handler) addDirectApproval(a DirectApproval) error {
 		a.Job = &job
 	}
 	h.directApprovals[profile][plan] = a
-	h.directWorkloads[profile.workload] = struct{}{}
 	return nil
 }
 
 func (p pod) profileKey() directProfileKey {
-	return directProfileKey{directWorkloadKey{p.Metadata.Namespace, p.Spec.ServiceAccount}, p.Metadata.Annotations[ProfileAnnotation]}
+	return directProfileKey{p.Metadata.Namespace, p.Spec.ServiceAccount, p.Metadata.Annotations[ProfileAnnotation]}
 }
 
 func (p pod) planKey() directPlanKey {
@@ -181,32 +173,26 @@ func (p pod) sameDirectProfile(old pod) bool {
 }
 
 func (h *handler) checkPod(ctx context.Context, p, old pod, req request, mutate bool) ([]patchOperation, error) {
-	profile := p.profileKey()
-	if p.requestsDirect() {
-		approval, ok := h.directApprovals[profile][p.planKey()]
-		if !ok && h.deployments != nil {
-			return h.checkDeploymentApproval(ctx, p, old, req, mutate)
-		}
-		if !ok {
-			return nil, errors.New("direct workload delivery requires an installed approval")
-		}
-		if approval.Job != nil {
-			if err := approval.Job.checkAdmission(p, old, req); err != nil {
-				return nil, err
-			}
-		}
-		return p.checkDirect(h.carrierImage, approval, mutate)
+	if !p.requestsDirect() {
+		return nil, errors.New("Iori admission requires direct workload delivery")
 	}
-	_, directWorkload := h.directWorkloads[profile.workload]
-	if h.vaultAgentImage == "" || directWorkload {
-		return nil, errors.New("installed launch profile does not allow stock Vault Injector delivery")
+	approval, ok := h.directApprovals[p.profileKey()][p.planKey()]
+	if !ok && h.deployments != nil {
+		return h.checkDeploymentApproval(ctx, p, old, req, mutate)
 	}
-	return p.check(h.carrierImage, h.vaultAgentImage, mutate)
+	if !ok {
+		return nil, errors.New("direct workload delivery requires an installed approval")
+	}
+	if approval.Job != nil {
+		if err := approval.Job.checkAdmission(p, old, req); err != nil {
+			return nil, err
+		}
+	}
+	return p.checkDirect(h.carrierImage, approval, mutate)
 }
 
 func (p pod) checkDirect(carrierImage string, approval DirectApproval, mutate bool) ([]patchOperation, error) {
 	a := p.Metadata.Annotations
-	federationAudience, federationAnnotated := a[workloaddelivery.FederationAudienceAnnotation]
 	networkLabel, networkLabeled := p.Metadata.Labels[workloaddelivery.DatabaseNetworkLabel]
 	if p.profileKey() != approval.profileKey() || p.planKey() != approval.planKey() ||
 		networkLabel != approval.DatabaseNetworkLabel || networkLabeled != (approval.DatabaseNetworkLabel != "") ||
@@ -214,7 +200,7 @@ func (p pod) checkDirect(carrierImage string, approval DirectApproval, mutate bo
 		a[workloaddelivery.ConfigMapAnnotation] != approval.ConfigMap ||
 		a[workloaddelivery.MaterialDigestAnnotation] != approval.MaterialDigest ||
 		a[workloaddelivery.SubjectAudienceAnnotation] != approval.SubjectTokenAudience ||
-		federationAudience != approval.FederationTokenAudience || federationAnnotated != (approval.FederationTokenAudience != "") {
+		a[workloaddelivery.FederationAudienceAnnotation] != approval.FederationTokenAudience {
 		return nil, errors.New("Pod does not match the installed direct workload approval")
 	}
 	jobPrepareProfile, jobPrepareAnnotated := a[workloaddelivery.DurableJobPrepareAnnotation]
