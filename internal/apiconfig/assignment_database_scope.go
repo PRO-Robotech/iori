@@ -8,6 +8,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -127,15 +128,28 @@ func (w *loadedAssignmentInstallationWorkload) openDatabaseOrderScope(cfg assign
 		if err != nil {
 			return empty, err
 		}
+		// The installed factory owns these freshly loaded per-session keys.
+		// Validation can fail before Run takes ownership of them.
+		var cleanup func()
+		if w.databaseNative != nil {
+			cleanup = sync.OnceFunc(func() { clearDatabaseSessionMaterial(&runtime.Owner) })
+		}
+		transferred := false
+		defer func() {
+			if !transferred && cleanup != nil {
+				cleanup()
+			}
+		}()
 		if directory != nil {
 			if err := report.bind(&runtime); err != nil {
 				return empty, err
 			}
 		}
-		runtime, err = w.bindAssignmentDatabaseAuthorities(preparing, *registry, binding, runtime)
+		bound, err := w.bindAssignmentDatabaseAuthorities(preparing, *registry, binding, runtime)
 		if err != nil {
 			return empty, err
 		}
+		runtime = bound
 		if directory != nil {
 			if err := report.bindProbe(directory, confirmed, &runtime); err != nil {
 				return empty, err
@@ -147,7 +161,8 @@ func (w *loadedAssignmentInstallationWorkload) openDatabaseOrderScope(cfg assign
 		if preparing.Err() != nil || !time.Now().Before(expires) {
 			return empty, dborderowner.ErrUnavailable
 		}
-		return assignmentcontroller.InstallationDatabaseSession{ValidUntil: expires, Run: func(lifetime context.Context) error {
+		transferred = true
+		return assignmentcontroller.InstallationDatabaseSession{ValidUntil: expires, Release: cleanup, Run: func(lifetime context.Context) error {
 			session := assignmentDatabaseOwnerSession{ConfirmedScopeEnrollment: confirmed, ValidUntil: expires, Runtime: runtime}
 			running, stop := context.WithDeadline(lifetime, expires)
 			defer stop()

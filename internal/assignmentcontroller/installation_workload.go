@@ -44,6 +44,9 @@ type InstallationWorkloadFactory struct {
 type InstallationDatabaseSession struct {
 	ValidUntil time.Time
 	Run        func(context.Context) error
+	// Release runs once even if a newly prepared owner becomes stale before
+	// Run starts. An active owner drains before any of its keys are released.
+	Release func()
 }
 
 // InstallationWorkloadEnrollment supplies one slot and its exact owner.

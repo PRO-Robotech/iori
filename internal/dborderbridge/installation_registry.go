@@ -106,13 +106,15 @@ func (r InstallationRegistry) ReadBoundTarget(ctx context.Context, binding Insta
 	if err != nil {
 		return nil, err
 	}
-	if !binding.coversLease(r.binding(binding.Scope, target)) {
+	if !binding.CoversLease(r.binding(binding.Scope, target)) {
 		return nil, dborderowner.ErrDenied
 	}
 	return target, nil
 }
 
-func (b InstallationScopeBinding) coversLease(current InstallationScopeBinding) bool {
+// CoversLease requires the same assignment, protected targets and workload
+// federation through the original expiry. A refresh cannot extend this lease.
+func (b InstallationScopeBinding) CoversLease(current InstallationScopeBinding) bool {
 	if !time.Now().Before(b.ExpiresAt) || current.ExpiresAt.Before(b.ExpiresAt) {
 		return false
 	}
@@ -246,7 +248,7 @@ func (r InstallationRegistry) withEnrollmentReadback(ctx context.Context, enroll
 	if err != nil {
 		return err
 	}
-	if !enrollment.Binding.coversLease(binding) {
+	if !enrollment.Binding.CoversLease(binding) {
 		return dborderowner.ErrDenied
 	}
 	proof, err := binding.evidence(enrollment.Enrollment)

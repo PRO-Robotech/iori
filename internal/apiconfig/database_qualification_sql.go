@@ -26,9 +26,9 @@ const qualificationConnectionUser = "iori_db_order_qualification"
 // prefix and group. Directory uses the existing certificate-only scope
 // directory, which has no access to orders.
 type AssignmentDatabaseQualificationSQLConfig struct {
-	Directory        Database
-	Connection       Database
-	ClientCommonName string
+	Directory        Database `json:"directory"`
+	Connection       Database `json:"connection"`
+	ClientCommonName string   `json:"clientCommonName"`
 }
 
 func (c AssignmentDatabaseQualificationSQLConfig) valid() bool {

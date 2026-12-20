@@ -442,6 +442,7 @@ func TestInstallationDatabaseOwnerDropsStaleRegistrationAndDrainsOnAssignmentCha
 		prepared := make(chan pair, 5)
 		started := make(chan pair, 5)
 		stopped := make(chan pair, 5)
+		released := make(chan pair, 5)
 		unblockRegistration := make(chan struct{})
 		unblockRevision := make(chan struct{})
 		finishRegistration, finishRevision := sync.OnceFunc(func() { close(unblockRegistration) }), sync.OnceFunc(func() { close(unblockRevision) })
@@ -456,7 +457,7 @@ func TestInstallationDatabaseOwnerDropsStaleRegistrationAndDrainsOnAssignmentCha
 				<-ctx.Done()
 				<-unblockRegistration
 			}
-			return InstallationDatabaseSession{ValidUntil: time.Now().Add(time.Minute), Run: func(owner context.Context) error {
+			return InstallationDatabaseSession{ValidUntil: time.Now().Add(time.Minute), Release: func() { released <- version }, Run: func(owner context.Context) error {
 				started <- version
 				<-owner.Done()
 				stopped <- version
@@ -491,6 +492,9 @@ func TestInstallationDatabaseOwnerDropsStaleRegistrationAndDrainsOnAssignmentCha
 		if len(prepared) != 0 || len(started) != 0 {
 			t.Fatal("replacement raced the drain")
 		}
+		if len(released) != 1 || <-released != first.version() {
+			t.Fatal("stale owner was retained or the draining owner was released early")
+		}
 		finishRevision()
 		if version := <-started; version != replaced.version() {
 			t.Fatalf("replacement started %+v", version)
@@ -501,5 +505,8 @@ func TestInstallationDatabaseOwnerDropsStaleRegistrationAndDrainsOnAssignmentCha
 		}
 		cancel()
 		<-done
+		if len(released) != 2 || <-released != revised.version() || <-released != replaced.version() {
+			t.Fatal("each serving owner must release exactly once after drain")
+		}
 	})
 }

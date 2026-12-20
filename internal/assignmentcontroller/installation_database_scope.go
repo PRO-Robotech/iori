@@ -147,8 +147,14 @@ func (w *installationDatabaseScopeWorker) next(ctx context.Context) (*installati
 func (w *installationDatabaseScopeWorker) finish(ctx context.Context, entry *installationDatabaseScopeEntry,
 	session InstallationDatabaseSession, acquire, failed bool,
 ) bool {
+	unused := session.Release
 	w.mu.Lock()
-	defer w.mu.Unlock()
+	defer func() {
+		w.mu.Unlock()
+		if unused != nil {
+			unused()
+		}
+	}()
 	w.cancel()
 	w.running, w.cancel = nil, nil
 	if ctx.Err() != nil || w.latest[entry.address] != entry {
@@ -165,21 +171,25 @@ func (w *installationDatabaseScopeWorker) finish(ctx context.Context, entry *ins
 	if acquire {
 		lifetime, revoke := context.WithDeadline(ctx, session.ValidUntil)
 		w.serving, w.revoke = entry, revoke
+		unused = nil
 		w.owners.Go(func() {
-			w.serve(lifetime, revoke, entry, session.Run)
+			w.serve(lifetime, revoke, entry, session)
 		})
 	}
 	return false
 }
 
 func (w *installationDatabaseScopeWorker) serve(ctx context.Context, cancel context.CancelFunc,
-	entry *installationDatabaseScopeEntry, run func(context.Context) error,
+	entry *installationDatabaseScopeEntry, session InstallationDatabaseSession,
 ) {
 	if ctx.Err() == nil {
-		_ = run(ctx)
+		_ = session.Run(ctx)
 	}
 	stop := ctx.Err()
 	cancel()
+	if session.Release != nil {
+		session.Release()
+	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.serving, w.revoke = nil, nil

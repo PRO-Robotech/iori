@@ -266,6 +266,18 @@ func (w *loadedAssignmentInstallationWorkload) databaseOrderOwnerRuntime(ctx con
 			return empty, err
 		}
 	}
+	if w.databaseNative != nil {
+		// The guard is materialized by the native audit reader. Compare its
+		// independently projected lease key before the writer can run.
+		if owner.CNPG.Guard == nil {
+			return empty, dborderowner.ErrUnavailable
+		}
+		for _, verification := range owner.Proof.Keys {
+			if owner.CNPG.Guard.UsesLeaseKey(verification.PublicKey) {
+				return empty, dborderowner.ErrDenied
+			}
+		}
+	}
 	if w.databaseOpenBaoAudit != nil {
 		if err := w.databaseOpenBaoAudit.bind(ctx, owner); err != nil {
 			return empty, err

@@ -68,6 +68,7 @@ type loadedAssignmentInstallationWorkload struct {
 	databaseAdmission       *dbordereffect.CNPGInstallationAdmission
 	databaseAdmissionWriter dbordereffect.WriterIdentity
 	databaseOrderRuntime    AssignmentDatabaseOrderRuntimeFactory
+	databaseNative          *loadedAssignmentDatabaseNative
 	databaseOrderAudit      *assignmentDatabaseOrderAuditReader
 	databaseOpenBaoAudit    *assignmentDatabaseOpenBaoAuditReader
 	databaseWriterSessions  *activeDatabaseWriterSessions
@@ -163,6 +164,11 @@ func (cfg assignmentControllerConfig) loadInstallationWorkload(ctx context.Conte
 		embedded.close()
 		return nil, err
 	}
+	native, err := cfg.openDatabaseRuntime(claims)
+	if err != nil {
+		embedded.close()
+		return nil, fmt.Errorf("load installed database order provider: %w", err)
+	}
 	// Keep the native creation binding stable across observer enrollment and
 	// rotation. The status endpoints are validated separately.
 	creationProfile := profile
@@ -188,7 +194,7 @@ func (cfg assignmentControllerConfig) loadInstallationWorkload(ctx context.Conte
 	}
 	return &loadedAssignmentInstallationWorkload{
 		config: profile, owner: owner, embedded: embedded, tokenScope: binding, updates: updates,
-		databaseOrderAudit: audit, databaseOpenBaoAudit: baoAudit,
+		databaseOrderAudit: audit, databaseOpenBaoAudit: baoAudit, databaseNative: native,
 		identity: kubeobserve.ProfileIdentityConfig{ClusterID: profile.ClusterID, Origin: kubeOrigin, RootCAs: roots,
 			Credentials: tokens[profile.IdentityTokenFile], Timeout: cfg.Timeout.Value()},
 		federationCredential: tokens[kube.TokenFile], deploymentCredential: tokens[profile.DeploymentTokenFile],
@@ -273,6 +279,12 @@ func (w *loadedAssignmentInstallationWorkload) factory(ctx context.Context, cfg 
 		reconcileDatabase = func(ctx context.Context, address fenceproof.Address) error {
 			_, err := enroll(ctx, address)
 			return err
+		}
+		if w.databaseNative != nil {
+			if w.databaseOrderRuntime != nil || w.databaseEnrollments == nil {
+				return assignmentcontroller.InstallationWorkloadFactory{}, errors.New("invalid database order provider or enrollment directory")
+			}
+			w.databaseOrderRuntime = w.databaseNative.factory(w, cfg, *registry)
 		}
 		if w.databaseOrderRuntime != nil {
 			openDatabase = w.openDatabaseOrderScope(cfg, registry, enroll)

@@ -38,7 +38,7 @@ func NewInstallationAdmissionCheck(registry InstallationRegistry, binding Instal
 		if err != nil {
 			return false, time.Time{}, err
 		}
-		if !binding.coversLease(current) {
+		if !binding.CoversLease(current) {
 			return false, time.Time{}, nil
 		}
 		return true, binding.ExpiresAt, nil
@@ -118,7 +118,7 @@ func newInstallationAdmissionConfig(registry InstallationRegistry, settings dbor
 			if ctx.Err() != nil {
 				return false, time.Time{}, dborderowner.ErrUnavailable
 			}
-			if !assignment.coversLease(current) {
+			if !assignment.CoversLease(current) {
 				return false, time.Time{}, nil
 			}
 			until, _ := ctx.Deadline()
