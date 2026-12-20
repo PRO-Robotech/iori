@@ -275,6 +275,26 @@ class KindNativeDatabaseRenderTests(audit.KindCNPGChartTests):
                                                   "sslkey": [f"/var/run/iori/cnpg-native-audit/tls/{leaf}.key"]})
         controller_pod = active["Deployment", "iori-controller"]["spec"]["template"]["spec"]
         qualification_mount, = [v["projected"]["sources"] for v in controller_pod["volumes"] if v["name"] == "database-qualification"]
+        publication = controller_config["databaseOrderDirectory"]["publicationActivation"]
+        self.assertEqual(set(publication), {"signer", "managerDatabase", "metadataDatabase"})
+        self.assertEqual(publication["signer"], "iori_db_order_lease")
+        mount = "/var/run/iori/database-qualification"
+        for side, name, login, client in (
+                ("managerDatabase", "publication-manager", "iori_db_order_lease_manager", "lease-manager"),
+                ("metadataDatabase", "publication-reader", "iori_db_order_reader", "reader")):
+            self.assertEqual(publication[side], {"dsnFile": f"{mount}/{name}.dsn", "caFile": f"{mount}/ca.crt"})
+            connection = urlsplit(controller_material[f"{name}.dsn"])
+            self.assertEqual(connection.netloc, f"{login}@iori-postgres-rw.prt-iori.svc:5432")
+            self.assertEqual(connection.path, "/iori")
+            self.assertEqual(parse_qs(connection.query), {"sslmode": ["verify-full"], "sslcert": [f"{mount}/{name}.crt"],
+                                                         "sslkey": [f"{mount}/{name}.key"]})
+            secret = f"tls-iori-database-{client}-to-postgres-client"
+            self.assertIn({"secret": {"name": secret, "items": [
+                {"key": "tls.crt", "path": f"{name}.crt"}, {"key": "tls.key", "path": f"{name}.key"},
+            ]}}, qualification_mount)
+            self.assertEqual([pod for (kind, pod), resource in active.items() if kind in ("Deployment", "Job", "StatefulSet")
+                              and secret in json.dumps(resource["spec"]["template"]["spec"].get("volumes", []))], ["iori-controller"])
+            self.assertNotIn(f"{name}.dsn", inactive["ConfigMap", "iori-controller-qualification-postgres"]["data"])
         activation, = [source["secret"] for source in qualification_mount
                        if source.get("secret", {}).get("name") == "tls-iori-controller-admission-server"]
         self.assertEqual({item["key"] for item in activation["items"]}, {"ca.crt", "tls.crt"})
@@ -304,6 +324,16 @@ class KindNativeDatabaseRenderTests(audit.KindCNPGChartTests):
             ["${podselector:iori-proxy}", "cert", "map=iori_database_qualification_proxy"],
             ["10.244.0.0/16", "cert", "map=iori_q_capture"],
         ])
+        manager = "iori_db_order_lease_manager"
+        login, = [r for r in active["Cluster", "iori-postgres"]["spec"]["managed"]["roles"] if r["name"] == manager]
+        self.assertEqual(login["inRoles"], ["iori_openbao_publication"])
+        self.assertTrue(login["disablePassword"])
+        self.assertEqual([rule[3:] for rule in rules if manager in rule[2].split(",")],
+                         [["${podselector:iori-controller}", "cert"]])
+        self.assertIn("iori_publication_reader iori_db_order_reader /^iori_dbo_r_[0-9a-f]{48}$", postgres["pg_ident"])
+        self.assertIn(["hostssl", "iori", "+iori_db_order_metadata", "${podselector:iori-controller}", "cert", "map=iori_publication_reader"], rules)
+        self.assertFalse(any("iori_db_order_reader" in rule[2].split(",") for rule in rules))
+        self.assertIn("CREATE ROLE iori_openbao_publication NOLOGIN", active["ConfigMap", "iori-db-order-bootstrap"]["data"]["application.sql"])
         self.assertIn(f"iori_proxy iori_proxy {directory}", postgres["pg_ident"])
         self.assertIn("iori_database_qualification_directory iori_database_qualification_directory iori_db_order_scope_directory", postgres["pg_ident"])
         self.assertIn("iori_q_capture iori_database_qualification_capture /^iori_dbo_q_[0-9a-f]{48}$", postgres["pg_ident"])

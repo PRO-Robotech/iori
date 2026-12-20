@@ -59,6 +59,10 @@ data:
     {{- regexReplaceAll `(?m)^(BEGIN|COMMIT);[ \t]*\r?$` $sql "" | trim | nindent 4 }}
     {{- end }}
     RESET ROLE;
+    {{- if include "iori.kindNativeDatabaseOrders" . }}
+    {{- required "missing publication activation privileges" (.Files.Get "files/kind/sql/publication-activator.sql" | trim) | nindent 4 }}
+    GRANT CONNECT ON DATABASE iori TO iori_openbao_publication;
+    {{- end }}
     -- Make the WAL identity grants independent of the installer's temporary grant option.
     GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO iori_db_order_runtime, iori_db_order_metadata,
         iori_db_order_qualification, iori_db_order_scope_registrar, iori_db_order_scope_directory,

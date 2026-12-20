@@ -237,9 +237,17 @@ def startup_command_violation(command):
 
 
 def lasting_owner(doc, pod, stage, container):
-    if doc.kind not in PERSISTENT or doc.hook or stage != "containers" or pod.get("serviceAccountName") != doc.name:
+    if doc.kind not in PERSISTENT or doc.hook or pod.get("serviceAccountName") != doc.name:
         return False
     owner = (doc.namespace, doc.name, container["name"])
+    if stage != "containers":
+        # Only the continuous platform controller may take this position.
+        # The succeeding Agent consumes the policy published at readiness.
+        if not (stage == "initContainers" and owner == ("prt-openbao", "openbao-platform-controller", "controller")
+                and doc.kind == "Deployment" and doc.domain == "openbao" and not doc.vendor
+                and container.get("restartPolicy") == "Always"
+                and container.get("startupProbe", {}).get("httpGet") == {"path": "/readyz", "port": "http"}):
+            return False
     if doc.vendor and owner in UPSTREAM_CONTROLLERS:
         return True
     mode, *_ = container.get("args") or [""]
@@ -446,6 +454,14 @@ class KindStateOwnershipTests(NATIVE["KindNativeDatabaseRenderTests"]):
                 docs = list(self.render_releases(native))
                 self.assertEqual({doc.domain for doc in docs}, RELEASES)
                 self.assertFalse(violations := ownership_violations(docs), "\n" + "\n".join(violations))
+                if native:
+                    platform, = [doc for doc in docs if doc.key == ("Deployment", "prt-openbao", "openbao-platform-controller")]
+                    pod = pod_template(platform)["spec"]
+                    controller, = pod["initContainers"]
+                    self.assertTrue(lasting_owner(platform, pod, "initContainers", controller))
+                    for field in ("restartPolicy", "startupProbe"):
+                        one_shot = {key: value for key, value in controller.items() if key != field}
+                        self.assertFalse(lasting_owner(platform, pod, "initContainers", one_shot))
                 for guard in ("iori-kyverno-fresh-install", "iori-kyverno-init-isolation"):
                     stripped = [doc for doc in docs if doc.name != guard]
                     self.assertTrue(any("initContainers/kyverno-pre" in problem for problem in ownership_violations(stripped)))

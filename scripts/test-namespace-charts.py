@@ -316,6 +316,7 @@ class NamespaceChartTests(unittest.TestCase):
         database_roles = [*iori_roles, "d5-lease-server", "d5-signer-wal",
                           "iori-controller-cnpg-audit-reader-client",
                           "iori-controller-database-provider-server", "iori-controller-openbao-audit-client", "iori-postgres-db-order-lease",
+                          "iori-postgres-db-order-lease-manager", "iori-postgres-db-order-reader",
                           "iori-postgres-db-order-qualification", "iori-postgres-db-order-qualification-directory",
                           "iori-postgres-db-order-proxy-qualification",
                           "iori-proxy-to-database-binding-lease-client", "iori-proxy-to-database-data-lease-client",
@@ -969,7 +970,7 @@ class NamespaceChartTests(unittest.TestCase):
 
         database_certificates = self.database_inventory["prt-iori"]["certificates"]
         self.assert_issued_certificates(docs, database_certificates)
-        self.assertEqual(len(database_certificates), 49)
+        self.assertEqual(len(database_certificates), 51)
         fence_key = docs["Certificate", "tls-iori-cnpg-operator-fence-signer"]["spec"]["privateKey"]
         self.assertEqual(fence_key["algorithm"], "Ed25519")
         self.assertEqual(fence_key["rotationPolicy"], "Never")
@@ -1208,6 +1209,7 @@ class NamespaceChartTests(unittest.TestCase):
             "d5-lease-server", "d5-signer-wal", "iori-controller-cnpg-audit-reader-client",
             "iori-controller-database-provider-server", "iori-controller-openbao-audit-client",
             "iori-postgres-db-order-lease", "iori-postgres-db-order-qualification",
+            "iori-postgres-db-order-lease-manager", "iori-postgres-db-order-reader",
             "iori-postgres-db-order-qualification-directory", "iori-postgres-db-order-proxy-qualification",
             "iori-proxy-to-database-binding-lease-client", "iori-proxy-to-database-data-lease-client",
             "iori-proxy-to-database-metadata-client", "iori-proxy-to-database-target-client",
@@ -1217,8 +1219,7 @@ class NamespaceChartTests(unittest.TestCase):
             "controller-owner-control", "controller-plan-owner",
             "d5-lease-client", "d5-manager-wal", "d5-mount-read", "d5-reference-api-client",
             "d5-reference-kaname", "d5-reference-server", "d5-reference-wal",
-            "iori-postgres-db-order-installer", "iori-postgres-db-order-lease-manager",
-            "iori-postgres-db-order-proxy-qualification-directory", "iori-postgres-db-order-reader",
+            "iori-postgres-db-order-installer", "iori-postgres-db-order-proxy-qualification-directory",
             "iori-postgres-vault-projection-proof",
         })
         self.assert_issued_certificates(docs, profile)

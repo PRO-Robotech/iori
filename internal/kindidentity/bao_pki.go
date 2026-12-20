@@ -208,6 +208,8 @@ var ioriDatabaseAdditionalCertificateRoles = [...]string{
 	"iori-controller-database-provider-server",
 	databaseAuditClientName,
 	"iori-postgres-db-order-lease",
+	"iori-postgres-db-order-lease-manager",
+	"iori-postgres-db-order-reader",
 	"iori-postgres-db-order-qualification",
 	"iori-postgres-db-order-qualification-directory",
 	"iori-postgres-db-order-proxy-qualification",

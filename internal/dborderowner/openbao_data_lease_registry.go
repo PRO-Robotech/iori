@@ -108,7 +108,14 @@ func (m *OpenBaoBindingLeaseManager) activateDatabaseData(ctx context.Context, o
 	role := sha256.Sum256([]byte("iori/database/openbao/role/v1\x00" + pin.Role))
 	policy := sha256.Sum256([]byte("iori/database/openbao/policy/v1\x00" + pin.Role))
 	apply := func(ctx context.Context, tx pgx.Tx) (bool, error) {
-		if err := checkOpenBaoDatabaseDataLeaseLogin(ctx, tx, true); err != nil {
+		if m.publicationOnly {
+			if metadata == nil || guard == nil {
+				return false, ErrDenied
+			}
+			if err := checkPublicationActivator(ctx, tx.Conn()); err != nil {
+				return false, err
+			}
+		} else if err := checkOpenBaoDatabaseDataLeaseLogin(ctx, tx, true); err != nil {
 			return false, err
 		}
 		var accepted bool

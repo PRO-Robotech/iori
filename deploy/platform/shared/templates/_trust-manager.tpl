@@ -38,6 +38,7 @@
       "iori-controller-cnpg-audit-reader-client"
       "iori-cnpg-operator-fence-signing"
       "iori-controller-database-provider-server" "iori-controller-openbao-audit-client" "iori-postgres-db-order-lease"
+      "iori-postgres-db-order-lease-manager" "iori-postgres-db-order-reader"
       "iori-postgres-db-order-qualification" "iori-postgres-db-order-qualification-directory"
       "iori-postgres-db-order-proxy-qualification"
       "iori-proxy-to-database-binding-lease-client" "iori-proxy-to-database-data-lease-client"

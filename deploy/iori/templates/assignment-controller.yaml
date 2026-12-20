@@ -254,6 +254,18 @@
   {{- end -}}
   {{- $_ := set $directory "publicationPeer" $databaseV2.publicationPeer -}}
 {{- end -}}
+{{- if hasKey $directory "publicationActivation" -}}
+  {{- fail "databaseOrderDirectory.publicationActivation is supplied by the installed database publication profile" -}}
+{{- end -}}
+{{- if include "iori.kindNativeDatabaseOrders" . -}}
+  {{- if not (and $qualificationSQL $databaseV2) -}}
+    {{- fail "native publication activation requires the installed qualification and OpenBao database profiles" -}}
+  {{- end -}}
+  {{- $ca := printf "%s/ca.crt" $qualificationMount -}}
+  {{- $_ := set $directory "publicationActivation" (dict "signer" "iori_db_order_lease"
+         "managerDatabase" (dict "dsnFile" (printf "%s/publication-manager.dsn" $qualificationMount) "caFile" $ca)
+         "metadataDatabase" (dict "dsnFile" (printf "%s/publication-reader.dsn" $qualificationMount) "caFile" $ca)) -}}
+{{- end -}}
 {{- if hasKey $directory "migrationProof" -}}
   {{- fail "databaseOrderDirectory.migrationProof is supplied by the installed native CNPG migration profile" -}}
 {{- end -}}

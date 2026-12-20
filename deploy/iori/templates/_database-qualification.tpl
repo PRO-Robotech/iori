@@ -19,6 +19,8 @@ data:
   qualification.dsn: {{ include "iori.walCertificateDSN" (dict "role" "iori_db_order_qualification" "host" $host "identity" (printf "%s/qualification" .mount)) | quote }}
   qualification-directory.dsn: {{ include "iori.walCertificateDSN" (dict "role" "iori_db_order_scope_directory" "host" $host "identity" (printf "%s/directory" .mount)) | quote }}
   {{- if include "iori.kindNativeDatabaseOrders" .root }}
+  publication-manager.dsn: {{ include "iori.walCertificateDSN" (dict "role" "iori_db_order_lease_manager" "host" $host "identity" (printf "%s/publication-manager" .mount)) | quote }}
+  publication-reader.dsn: {{ include "iori.walCertificateDSN" (dict "role" "iori_db_order_reader" "host" $host "identity" (printf "%s/publication-reader" .mount)) | quote }}
   {{- $activation := dict "writerTokenFile" "/var/run/iori/kubernetes/effect-token"
         "caFile" (printf "%s/activation-ca.crt" .mount) "certificateFile" (printf "%s/activation.crt" .mount) }}
   cnpg.json: {{ include "iori.kindNativeCNPGProfile" (dict "root" .root "caFile" "/var/run/iori/kubernetes/ca.crt"
@@ -39,8 +41,16 @@ data:
             - {key: qualification.dsn, path: qualification.dsn}
             - {key: qualification-directory.dsn, path: qualification-directory.dsn}
       {{- if include "iori.kindNativeDatabaseOrders" . }}
+            - {key: publication-manager.dsn, path: publication-manager.dsn}
+            - {key: publication-reader.dsn, path: publication-reader.dsn}
             - {key: cnpg.json, path: cnpg.json}
             - {key: capture.ed25519, path: capture.ed25519}
+      - secret:
+          name: {{ include "iori.baoCertificateSecret" "iori-postgres-db-order-lease-manager" }}
+          items: [{key: tls.crt, path: publication-manager.crt}, {key: tls.key, path: publication-manager.key}]
+      - secret:
+          name: {{ include "iori.baoCertificateSecret" "iori-postgres-db-order-reader" }}
+          items: [{key: tls.crt, path: publication-reader.crt}, {key: tls.key, path: publication-reader.key}]
       - serviceAccountToken:
           path: profile-reader-token
           expirationSeconds: 600

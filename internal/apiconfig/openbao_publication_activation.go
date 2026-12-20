@@ -41,7 +41,7 @@ type OpenBaoPublicationActivationConfig struct {
 type OpenBaoPublicationActivation struct {
 	registry         dborderowner.Config
 	reader           *dborderowner.MetadataReader
-	manager          *dborderowner.OpenBaoBindingLeaseManager
+	manager          *dborderowner.OpenBaoPublicationActivator
 	signer           string
 	enrollment       databaseidentity.OpenBaoEnrollment
 	serverSPKISHA256 [sha256.Size]byte
@@ -67,7 +67,7 @@ func OpenOpenBaoPublicationActivation(ctx context.Context, cfg OpenBaoPublicatio
 	if err != nil {
 		return nil, err
 	}
-	manager, err := dborderowner.OpenOpenBaoBindingLeaseManager(startup, cfg.ManagerDatabase, cfg.WAL)
+	manager, err := dborderowner.OpenOpenBaoPublicationActivator(startup, cfg.ManagerDatabase, cfg.WAL)
 	if err != nil {
 		reader.Close()
 		return nil, err

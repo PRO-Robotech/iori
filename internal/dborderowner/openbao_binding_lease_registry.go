@@ -98,7 +98,10 @@ func (s *OpenBaoBindingLeaseSigner) Sign(ctx context.Context, request OpenBaoBin
 	return OpenBaoBindingSignedFenceLease{Lease: lease, Signature: ed25519.Sign(s.key, body)}, nil
 }
 
-type OpenBaoBindingLeaseManager struct{ registry *Store }
+type OpenBaoBindingLeaseManager struct {
+	registry        *Store
+	publicationOnly bool
+}
 
 // OpenOpenBaoBindingLeaseManager is for installation-time configuration changes.
 // Provider credentials must permit changes only through the installation

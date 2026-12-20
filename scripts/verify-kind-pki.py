@@ -99,7 +99,7 @@ IORI_LISTENERS = (
         ("iori-gateway.prt-iori.svc.cluster.local", 8443),
     )),
 )
-DATABASE_CERTIFICATE_ROLES = {"client": 51, "server": 22, "peer": 3, "signer": 13, "ca": 1}
+DATABASE_CERTIFICATE_ROLES = {"client": 53, "server": 22, "peer": 3, "signer": 13, "ca": 1}
 POD_FORWARD_READY = re.compile(rb"(?m)^Forwarding from 127\.0\.0\.1:([0-9]+) -> ([0-9]+)\r?\n")
 
 

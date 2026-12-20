@@ -14,7 +14,6 @@ import (
 	"github.com/PRO-Robotech/iori/internal/databaseidentity"
 	"github.com/PRO-Robotech/iori/internal/dborderbridge"
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
-	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/kindidentity"
 )
 
@@ -44,9 +43,10 @@ func (cfg AssignmentDatabasePublicationActivation) load() (*assignmentDatabasePu
 		return nil, err
 	}
 	managerPin, readerPin := databasePublicationSQLClientPin(manager), databasePublicationSQLClientPin(metadata)
-	if !jwsv1.ValidID(cfg.Signer) || cfg.Signer == databasePublicationManagerLogin ||
-		manager.ConnConfig.User != databasePublicationManagerLogin || metadata.ConnConfig.User == databasePublicationManagerLogin ||
-		manager.ConnConfig.Database == "" || manager.ConnConfig.Database != metadata.ConnConfig.Database ||
+	if cfg.Signer != "iori_db_order_lease" || manager.ConnConfig.User != databasePublicationManagerLogin ||
+		metadata.ConnConfig.User != "iori_db_order_reader" || manager.ConnConfig.Database != "iori" ||
+		manager.ConnConfig.Database != metadata.ConnConfig.Database || manager.ConnConfig.Host != metadata.ConnConfig.Host ||
+		manager.ConnConfig.Port != metadata.ConnConfig.Port || !manager.ConnConfig.TLSConfig.RootCAs.Equal(metadata.ConnConfig.TLSConfig.RootCAs) ||
 		managerPin == ([sha256.Size]byte{}) || readerPin == ([sha256.Size]byte{}) || managerPin == readerPin {
 		return nil, dborderowner.ErrInvalid
 	}

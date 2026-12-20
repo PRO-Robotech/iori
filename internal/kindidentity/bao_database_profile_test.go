@@ -20,6 +20,8 @@ var kindDatabaseTestRoles = []string{
 	"iori-controller-database-provider-server",
 	"iori-controller-openbao-audit-client",
 	"iori-postgres-db-order-lease",
+	"iori-postgres-db-order-lease-manager",
+	"iori-postgres-db-order-reader",
 	"iori-postgres-db-order-qualification",
 	"iori-postgres-db-order-qualification-directory",
 	"iori-postgres-db-order-proxy-qualification",

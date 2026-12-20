@@ -110,6 +110,9 @@
 {{- if $leaseSigner }}
   {{- $roles = append $roles (merge (dict "name" "iori_db_order_lease" "inherit" true "inRoles" (list "iori_openbao_lease_signer")) $restrictedRole) }}
 {{- end }}
+{{- if include "iori.kindNativeDatabaseOrders" $ }}
+  {{- $roles = append $roles (merge (dict "name" "iori_db_order_lease_manager" "inherit" true "inRoles" (list "iori_openbao_publication")) $restrictedRole) }}
+{{- end }}
 {{- $managedRoles := list }}
 {{- $certificateUsers := list "iori_migrate" }}
 {{- range $role := $roles }}
@@ -154,6 +157,10 @@
   {{- $ident = append $ident "iori_database_qualification_directory iori_database_qualification_directory iori_db_order_scope_directory" }}
   {{- if include "iori.kindNativeDatabaseOrders" $ }}
     {{- $componentHBA = append $componentHBA "hostssl iori +iori_db_order_qualification ${podselector:iori-proxy} cert map=iori_database_qualification_proxy" }}
+    {{- $componentHBA = append $componentHBA "hostssl iori iori_db_order_lease_manager ${podselector:iori-controller} cert" }}
+    {{- $directUsers = without $directUsers "iori_db_order_lease_manager" }}
+    {{- $componentHBA = append $componentHBA "hostssl iori +iori_db_order_metadata ${podselector:iori-controller} cert map=iori_publication_reader" }}
+    {{- $ident = append $ident "iori_publication_reader iori_db_order_reader /^iori_dbo_r_[0-9a-f]{48}$" }}
     {{- $ident = append $ident "iori_database_qualification_proxy iori_database_qualification_proxy /^iori_dbo_q_[0-9a-f]{48}$" }}
   {{- end }}
 {{- end }}

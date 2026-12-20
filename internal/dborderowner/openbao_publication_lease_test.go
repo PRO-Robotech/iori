@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -140,7 +141,34 @@ func TestOpenBaoPublicationActivationPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	managerWAL := &publicationActivationTestWAL{generation: 1}
-	manager, err := OpenOpenBaoBindingLeaseManager(ctx, managerDB, managerWAL)
+	// Use exactly the privileges delivered by the chart. A general lease
+	// administrator must not be accepted as the publication actor.
+	if administrator, err := OpenOpenBaoPublicationActivator(ctx, managerDB, managerWAL); err == nil {
+		administrator.Close()
+		t.Fatal("accepted the generation administrator as a publisher")
+	}
+	grants, err := os.ReadFile("../../deploy/iori/files/kind/sql/publication-activator.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(ctx, string(grants)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(ctx, "CREATE ROLE iori_db_order_lease_manager LOGIN IN ROLE iori_openbao_publication"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if _, err := db.Exec(context.Background(), "DROP OWNED BY iori_openbao_publication, iori_db_order_lease_manager; DROP ROLE iori_db_order_lease_manager, iori_openbao_publication"); err != nil {
+			t.Error(err)
+		}
+	})
+	activationDB := managerDB.Copy()
+	activationDB.ConnConfig.User = "iori_db_order_lease_manager"
+	if admin, err := OpenOpenBaoBindingLeaseManager(ctx, activationDB, managerWAL); err == nil {
+		admin.Close()
+		t.Fatal("publication login can administer generations")
+	}
+	manager, err := OpenOpenBaoPublicationActivator(ctx, activationDB, managerWAL)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -177,14 +205,27 @@ func TestOpenBaoPublicationActivationPostgres(t *testing.T) {
 	activate(guard, ErrUnavailable)
 	managerWAL.generation--
 	for _, roles := range []struct{ role, member string }{
-		{"iori_db_order_metadata", "iori_openbao_lease_manager"},
-		{"iori_openbao_lease_manager", "iori_db_order_metadata"},
+		{"iori_db_order_metadata", "iori_openbao_publication"},
+		{"iori_openbao_publication", "iori_db_order_metadata"},
+		{"iori_openbao_lease_manager", "iori_openbao_publication"},
+		{"iori_openbao_lease_signer", "iori_db_order_lease_manager"},
 	} {
 		if _, err := db.Exec(ctx, "GRANT "+roles.role+" TO "+roles.member); err != nil {
 			t.Fatal(err)
 		}
 		activate(guard, ErrUnavailable)
 		if _, err := db.Exec(ctx, "REVOKE "+roles.role+" FROM "+roles.member); err != nil {
+			t.Fatal(err)
+		}
+	}
+	checkRows(0)
+
+	for _, right := range []string{"EXECUTE ON FUNCTION iori_openbao_lease.drain(uuid)", "SELECT ON iori_openbao_lease.bindings"} {
+		if _, err := db.Exec(ctx, "GRANT "+right+" TO iori_openbao_publication"); err != nil {
+			t.Fatal(err)
+		}
+		activate(guard, ErrUnavailable)
+		if _, err := db.Exec(ctx, "REVOKE "+right+" FROM iori_openbao_publication"); err != nil {
 			t.Fatal(err)
 		}
 	}

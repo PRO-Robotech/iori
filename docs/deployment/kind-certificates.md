@@ -1,10 +1,10 @@
 # Сертификаты Iori и служб Kind
 
-Чарты [установки Kind](openbao-kind.md) объявляют **64 системных Certificate** с профилем `iori-base` и **90** с профилем `iori-database` до первого заказа пользовательской базы. Оба профиля включают системные PostgreSQL Iori и Kaname. В `iori-database` дополнительный Issuer в `prt-cnpg` предназначен для будущих сертификатов PostgreSQL, поэтому ожидается 91 Issuer. Пара вебхука trust-manager учитывается отдельно. Числа описывают состав чартов и ожидания проверки. [Инвентарь базовой установки](../../deploy/iori/tests/test_accept_openbao_kind.py) · [Выбор ролей Iori и CNPG](../../deploy/platform/shared/templates/certificates.yaml)
+Чарты [установки Kind](openbao-kind.md) объявляют **64 системных Certificate** с профилем `iori-base` и **92** с профилем `iori-database` до первого заказа пользовательской базы. Оба профиля включают системные PostgreSQL Iori и Kaname. В `iori-database` дополнительный Issuer в `prt-cnpg` предназначен для будущих сертификатов PostgreSQL, поэтому ожидается 93 Issuer. Пара вебхука trust-manager учитывается отдельно. Числа описывают состав чартов и ожидания проверки. [Инвентарь базовой установки](../../deploy/iori/tests/test_accept_openbao_kind.py) · [Выбор ролей Iori и CNPG](../../deploy/platform/shared/templates/certificates.yaml)
 
 | Namespace | `iori-base` | `iori-database` |
 |---|---:|---:|
-| `prt-iori` | 34 | 49 |
+| `prt-iori` | 34 | 51 |
 | `prt-kaname` | 10 | 10 |
 | `prt-cnpg` | 1 | 9 |
 | `prt-openbao` | 7 | 10 |
@@ -13,9 +13,11 @@
 | `prt-observability` | 2 | 2 |
 | `prt-oci-publish` | 3 | 3 |
 | `prt-zot` | 1 | 1 |
-| **Итого** | **64** | **90** |
+| **Итого** | **64** | **92** |
 
-В `iori-database` ожидаются 51 клиентский сертификат, 22 серверных, 3 с обоими назначениями, 13 для подписи и один начальный CA. Для 88 рабочих сертификатов используются 24 промежуточных CA OpenBao. Загрузочный CA и серверный сертификат поднимают OpenBao до выпуска рабочих пар. Пользовательские сертификаты для PostgreSQL и HTTPS учитываются по фактически созданным ресурсам.
+В `iori-database` ожидаются 53 клиентских сертификата, 22 серверных, 3 с обоими назначениями, 13 для подписи и один начальный CA. Для 90 рабочих сертификатов используются 24 промежуточных CA OpenBao. Загрузочный CA и серверный сертификат поднимают OpenBao до выпуска рабочих пар. Пользовательские сертификаты для PostgreSQL и HTTPS учитываются по фактически созданным ресурсам.
+
+При включённом заказе баз `iori-controller` использует три раздельных ключа PostgreSQL. Писатель фиксирует состояние заказа. С `tls-iori-database-reader-to-postgres-client` контроллер проверяет метаданные под именем и OID читателя назначенного окружения. С `tls-iori-database-lease-manager-to-postgres-client` он вызывает только `activate_publication` в схеме аренды. Подписывать аренду может отдельный `iori-openbao-binding-lease`. У двух новых клиентов общий издатель PostgreSQL, дополнительные корни и Bundle не нужны.
 
 Каталог доверия `iori-database` распространяется через 29 Bundle в 71 целевую ConfigMap. Все 29 проекций доступны в `prt-openbao`. В остальных namespace чарт оставляет только проекции, предусмотренные для их потребителей. [Правила распределения](../../deploy/platform/shared/templates/_trust-manager.tpl) · [Каталог OpenBao](../../deploy/kind-mvp/prerequisites/helm/bao-certificates/README.md)
 
@@ -25,7 +27,7 @@
 
 При удалении окружения API Iori подписывает разрешение. Kaname подписывает подтверждение отзыва. Каждый закрытый ключ доступен только своей стороне. Оба профиля используют существующий промежуточный центр `iori-signing`.
 
-Проверка публичных данных сверяет подпись запроса, открытый ключ, CN, SAN, назначения выданного X.509 и цепочку доверия. Для каждого из 90 сертификатов ожидается свой ключ. Имя Secret берётся из `spec.secretName`. Для сверки достаточно сертификатов и открытых ключей. [Проверка PKI](../../scripts/verify-kind-pki.py)
+Проверка публичных данных сверяет подпись запроса, открытый ключ, CN, SAN, назначения выданного X.509 и цепочку доверия. Для каждого из 92 сертификатов ожидается свой ключ. Имя Secret берётся из `spec.secretName`. Для сверки достаточно сертификатов и открытых ключей. [Проверка PKI](../../scripts/verify-kind-pki.py)
 
 Для вызова [вебхука Iori](openbao-bootstrap-calls.md#как-kubernetes-вызывает-вебхук) Kubernetes проверяет серверный сертификат `tls-iori-controller-admission-server`. Cert-manager подставляет его CA во все записи обеих конфигураций вебхука. Клиентский ключ для этого соединения не выпускается.
 
@@ -134,7 +136,7 @@ Iori API получает декларацию из базы, сверяет т�
 
 ### V3 и nativeJobs
 
-При включённом профиле V3 миграций PostgreSQL и `nativeJobs` чарт добавляет в `prt-iori` отдельный `Certificate/tls-iori-api-migration-approval-signer` от `iori-signing` для подписи решения пользователя о миграции. В изменении `a9829a91` ключ `tls.key` проецируется только в основной контейнер `iori-api` через выделенный read-only volume по пути `/var/run/iori/database-migration-approval/migration-approval.seed`. Контроллер получает открытый ключ `iori-api-migration-approval.ed25519` через проекцию публичных данных. Эта дополнительная пара учитывается отдельно от приведённых чисел `64` и `90`. [Условие выпуска](../../deploy/platform/shared/templates/certificates.yaml) · [Чтение открытого ключа в контроллере](../../internal/apiconfig/assignment_native_job_migration.go)
+При включённом профиле V3 миграций PostgreSQL и `nativeJobs` чарт добавляет в `prt-iori` отдельный `Certificate/tls-iori-api-migration-approval-signer` от `iori-signing` для подписи решения пользователя о миграции. В изменении `a9829a91` ключ `tls.key` проецируется только в основной контейнер `iori-api` через выделенный read-only volume по пути `/var/run/iori/database-migration-approval/migration-approval.seed`. Контроллер получает открытый ключ `iori-api-migration-approval.ed25519` через проекцию публичных данных. Эта дополнительная пара учитывается отдельно от приведённых чисел `64` и `92`. [Условие выпуска](../../deploy/platform/shared/templates/certificates.yaml) · [Чтение открытого ключа в контроллере](../../internal/apiconfig/assignment_native_job_migration.go)
 
 ## Остальные службы базового профиля
 
