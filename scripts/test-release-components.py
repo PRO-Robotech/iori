@@ -6611,6 +6611,77 @@ class ReleaseComponentsV77Test(ReleaseComponentsFixture):
         self.assertIn("environment reservation deletion", result.stderr)
 
 
+class LauncherReleaseRendererTest(unittest.TestCase):
+    def test_launcher_requires_federation_in_v78_and_retains_the_v77_renderer(self):
+        renderer = SCRIPTS / "render-release-components.py"
+        supported = runpy.run_path(str(renderer))
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        release = root / "release.json"
+        namespace = "acc0123456789abcdefg"
+        digest = "sha256:" + "a" * 64
+        profile = root / "launch-admission.json"
+        tls_mount = "/var/run/iori/launch-admission-tls"
+        approval = {
+            "namespace": namespace, "serviceAccount": "iap-0123456789abcdefg", "profileId": "approved",
+            "profileDigest": digest, "launchPlanDigest": digest, "assignmentGeneration": "1", "revision": "5",
+            "configMap": "delivery.approved", "materialDigest": digest,
+            "subjectTokenAudience": "kaname:workload", "federationTokenAudience": "https://kaname.fixture.test",
+            "vaultAudience": "vault:workload", "applicationImage": f"registry.example/tenant/web@{digest}",
+            "applicationArgs": ["--", "/app"], "runtimeClassName": "iori-protected", "runAsUser": 65532, "runAsGroup": 65532,
+        }
+        configuration = {
+            "version": 1, "namespaces": [namespace], "carrierImage": f"registry.example/iori/launch-init@{digest}",
+            "listen": {
+                "address": "0.0.0.0:8443", "certificateFile": f"{tls_mount}/tls.crt", "keyFile": f"{tls_mount}/tls.key",
+            },
+            "directApprovals": [approval],
+        }
+
+        def render_config(config, version=78):
+            components = supported["RENDERABLE_IMAGES"][version] | supported["NATIVE_COMPONENTS"].get(version, {"iori"})
+            release.write_text(json.dumps({
+                "artifact": "iori-release-components", "platform": supported["PLATFORM"],
+                "sourceRevision": REVISION, "version": version,
+                "components": {name: {"digest": digest} for name in (components | {"iori-launch-init"})},
+            }), encoding="utf-8")
+            profile.write_text(json.dumps(config), encoding="utf-8")
+            return subprocess.run([sys.executable, "-IB", renderer, "launch-admission", "--release", release,
+                                   "--namespace", "platform", "--image-repository", "registry.example/iori-controller",
+                                   "--issuer", "provider-ca", "--admission-config", profile, "--api-server-cidr", "192.0.2.3/32"],
+                                  check=False, capture_output=True, text=True)
+
+        result = render_config(configuration)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for item in json.loads(result.stdout)["items"][-2:]:
+            webhook, = item["webhooks"]
+            self.assertEqual(webhook["failurePolicy"], "Fail")
+            self.assertEqual(webhook["namespaceSelector"]["matchExpressions"][0]["values"], [namespace])
+            self.assertNotIn("matchConditions", webhook)
+
+        legacy = {**configuration, "vaultAgentImage": f"registry.example/legacy/vault@{digest}", "directApprovals": []}
+        for invalid, message in (
+            (legacy, "vaultAgentImage is retired"),
+            ({**configuration, "directApprovals": []}, "requires nonempty directApprovals"),
+            ({**configuration, "directApprovals": [{**approval, "federationTokenAudience": ""}]}, "distinct subject, federation"),
+            ({**configuration, "directApprovals": [{**approval, "vaultAudience": approval["federationTokenAudience"]}]},
+             "distinct subject, federation"),
+        ):
+            result = render_config(invalid)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.stdout, "")
+            self.assertIn(message, result.stderr)
+
+        for version in (77, 59):
+            with self.subTest(historical_version=version):
+                result = render_config(legacy, version=version)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                mutate, validate = (item["webhooks"][0] for item in json.loads(result.stdout)["items"][-2:])
+                self.assertIn("vault.hashicorp.com/agent-inject", mutate["matchConditions"][0]["expression"])
+                self.assertIn("oldObject", validate["matchConditions"][0]["expression"])
+
+
 class ReleaseComponentsV78Test(ReleaseComponentsFixture):
     def test_retired_bootstrap_jobs_cannot_be_installed_from_the_package(self):
         for component in ("bao-agent-keys", "bao-certificates"):

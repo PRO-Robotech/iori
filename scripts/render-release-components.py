@@ -988,7 +988,7 @@ def launch_admission_webhooks(args, certificate_name):
             "rules": [{"apiGroups": [""], "apiVersions": ["v1"], "operations": operations,
                        "resources": resources, "scope": "Namespaced"}],
         }
-        if args.admission_config.get("vaultAgentImage"):
+        if args.release_version < 78 and args.admission_config.get("vaultAgentImage"):
             match = profile.format(obj="object")
             if not mutating:
                 match = f"({match}) || ({profile.format(obj='oldObject')})"
@@ -1005,7 +1005,7 @@ def launch_admission_webhooks(args, certificate_name):
         }
 
 
-def read_launch_admission_config(path, operator_namespace):
+def read_launch_admission_config(path, operator_namespace, release_version):
     config = json.loads(path.read_text(encoding="utf-8"))
     if (not isinstance(config, dict) or type(config.get("version")) is not int
             or config["version"] != 1 or "callerUri" in config):
@@ -1021,11 +1021,25 @@ def read_launch_admission_config(path, operator_namespace):
             or any(not isinstance(name, str) or not re.fullmatch(DNS_LABEL, name) for name in namespaces)
             or operator_namespace in namespaces or len(set(namespaces)) != len(namespaces)):
         raise ValueError("launcher admission profile requires unique managed namespaces distinct from --namespace")
-    if not isinstance(config.get("vaultAgentImage", ""), str):
+    agent_image = config.get("vaultAgentImage", "")
+    if not isinstance(agent_image, str):
         raise ValueError("launcher admission profile expects a string vaultAgentImage")
+    if release_version >= 78:
+        if agent_image:
+            raise ValueError("vaultAgentImage is retired from Iori launcher admission in v78")
+        approvals = config.get("directApprovals")
+        if not isinstance(approvals, list) or not approvals:
+            raise ValueError("Iori launcher admission in v78 requires nonempty directApprovals")
+        for approval in approvals:
+            if not isinstance(approval, dict) or approval.get("namespace") not in namespaces:
+                raise ValueError("each direct approval must name an installed launcher namespace")
+            audiences = [approval.get(key) for key in ("subjectTokenAudience", "federationTokenAudience", "vaultAudience")]
+            if (not all(isinstance(value, str) and value and len(value.encode("utf-8")) <= 1024
+                        and not any(ch.isspace() or ord(ch) < 32 or 127 <= ord(ch) <= 159 for ch in value)
+                        for value in audiences) or len(set(audiences)) != 3):
+                raise ValueError("each direct approval requires distinct subject, federation and Vault audiences")
     registrations = config.get("jobPodRegistrations")
-    if registrations is not None and (not isinstance(registrations, list) or not registrations
-                                      or config.get("vaultAgentImage")):
+    if registrations is not None and (not isinstance(registrations, list) or not registrations or agent_image):
         raise ValueError("Job Pod registration requires a nonempty owner map in a direct-only profile")
     return config
 
@@ -1374,7 +1388,7 @@ def main():
         if args.secret == args.certificate_name:
             admission_parser.error("--secret must be separate from the Certificate Secret")
         try:
-            args.admission_config = read_launch_admission_config(args.admission_config, args.namespace)
+            args.admission_config = read_launch_admission_config(args.admission_config, args.namespace, args.release_version)
         except (OSError, ValueError) as error:
             admission_parser.error(f"invalid --admission-config: {error}")
     json.dump(args.render(args, revision, digest), sys.stdout, indent=2)

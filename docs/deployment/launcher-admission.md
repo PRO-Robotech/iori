@@ -1,6 +1,6 @@
 # Допуск запуска и доставки значений
 
-Пакет использует серверный TLS для webhook `iori-launch-admission`. Для прямой доставки webhook дополняет аргументы и монтирования единственного `iori-launch-init` по утверждённому профилю. Валидатор проверяет итоговый Pod. Для лабораторного JWT login он нормализует монтирования после Vault Injector v1.7.6. До включения webhook ограничьте создание и изменение управляемых workload учётными записями внешнего контроллера и настройте независимый допуск D6. Он подтверждает происхождение Pod, активное назначение, профиль ревизии и точный шаблон запуска. [Прямая доставка](../product/production/vault-contract.md#прямая-доставка-значений-в-pod) · [Контракт workload](../product/production/vault-contract.md#план-запуска-процесса)
+Поставка v78 использует серверный TLS для webhook `iori-launch-admission`. Мутатор дополняет аргументы и монтирования единственного `iori-launch-init` по утверждённому федеративному профилю. Валидатор проверяет итоговый Pod. До включения webhook ограничьте создание и изменение управляемых workload учётными записями внешнего контроллера и настройте независимый допуск D6. Он подтверждает происхождение Pod, активное назначение, профиль ревизии и точный шаблон запуска. [Прямая доставка](../product/production/vault-contract.md#прямая-доставка-значений-в-pod) · [Контракт workload](../product/production/vault-contract.md#план-запуска-процесса)
 
 В Kind webhook входит в закреплённый чарт Iori. Для установки используйте инструкцию из проверенного комплекта. Ниже приведён контракт внешнего профиля, который требует собственной поставки площадки и проверки её admission. [Порядок установки Kind](openbao-kind.md#профиль-v78-и-граница-проверки) · [Шаблон контроллера](../../deploy/iori/templates/assignment-controller.yaml)
 
@@ -8,9 +8,9 @@
 
 Внешняя поставка закрепляет образы `iori-controller` и `iori-launch-init` по digest в операторском namespace вне управляемых приложений. Профиль использует cert-manager, cainjector и готовый `Issuer` либо `ClusterIssuer`. cert-manager выпускает сертификат с DNS SAN `iori-launch-admission.<namespace>.svc`. Cainjector заполняет `caBundle` обеих конфигураций по аннотации `cert-manager.io/inject-ca-from`. Для этого webhook используется серверный TLS и ограничение входящего трафика от kube-apiserver. [Внедрение CA из Certificate](https://cert-manager.io/docs/concepts/ca-injector/#injecting-ca-data-from-a-certificate-resource)
 
-В `launch-admission.json` перечислите точные namespace по `accountId`. Для `carrierImage` возьмите целевой репозиторий и digest `iori-launch-init` из проверенного `release.json`. Для прямой установки оставьте `vaultAgentImage` пустым и передайте непустой `directApprovals`. В каждой записи укажите `namespace`, `serviceAccount`, `profileId`, `profileDigest`, `launchPlanDigest`, `assignmentGeneration`, `revision`, `configMap`, `materialDigest`, `subjectTokenAudience`, `applicationImage`, точный массив `applicationArgs`, `runtimeClassName`, числовые `runAsUser` и `runAsGroup` из утверждённого Pod template. Поколение и ревизия передаются десятичными строками. Если в смешанной установке у ServiceAccount есть прямой профиль, этот ServiceAccount использует прямую доставку во всех окружениях. ConfigMap с материалом создаёт провижионер. В нём хранятся параметры доставки и открытый материал доверия. В защищённом профиле также закрепите `federationTokenAudience` и `vaultAudience`. Две проекции одного ServiceAccount монтируются только в `iori-launch-init`.
+В `launch-admission.json` перечислите управляемые namespace по `accountId` и передайте непустой список `directApprovals`. Используйте образы `carrierImage` и `applicationImage` из утверждённого запуска, закреплённые по digest. Поколение и ревизию передайте десятичными строками. Укажите точный массив `applicationArgs`, RuntimeClass и числовые UID и GID из плана. ConfigMap доставки содержит `delivery.json` и `delivery-owner-ca.pem`.
 
-В лабораторной конфигурации ниже укажите проверенный digest образа Vault Agent и тот же образ в Injector. Единственный Kubernetes Secret, который может монтировать агент в этой схеме, содержит его материалы TLS. [Пример лабораторного Deployment](../product/production/vault-contract.md#пример-deployment-с-vault-agent-injector)
+Утверждение связывает три разные аудитории. `subjectTokenAudience` используется для проверки профиля сервиса доставки, `federationTokenAudience` для обмена удостоверения ServiceAccount в Kaname, `vaultAudience` для полученного удостоверения OpenBao. В Kubernetes проецируются первые два токена. Их читает только `iori-launch-init`. Конфигурация с `vaultAgentImage` отклоняется в v78. Для архивной установки используйте инструкцию соответствующего выпуска.
 
 ```json
 {
@@ -22,7 +22,27 @@
   },
   "namespaces": ["acc0123456789abcdefg"],
   "carrierImage": "registry.example.com/platform/iori-launch-init@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-  "vaultAgentImage": "registry.example.com/platform/vault@sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+  "directApprovals": [
+    {
+      "namespace": "acc0123456789abcdefg",
+      "serviceAccount": "iap-0123456789abcdefg",
+      "profileId": "workload-web",
+      "profileDigest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "launchPlanDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "assignmentGeneration": "1",
+      "revision": "5",
+      "configMap": "delivery.approved",
+      "materialDigest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "subjectTokenAudience": "iori://installation/workload-profile",
+      "federationTokenAudience": "https://kaname.example.com",
+      "vaultAudience": "iori://installation/openbao-workload",
+      "applicationImage": "registry.example.com/application/web@sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "applicationArgs": ["--", "/app"],
+      "runtimeClassName": "iori-protected",
+      "runAsUser": 65532,
+      "runAsGroup": 65532
+    }
+  ]
 }
 ```
 
@@ -78,11 +98,11 @@ Init атомарно публикует готовый комплект в ог
 
 ## Зарегистрировать webhooks
 
-Renderer берёт перечень namespace из профиля. При пустом `vaultAgentImage` webhook проверяет все Pod в этих namespace. В смешанном профиле он выбирает Pod с launcher и одним из признаков доставки. Подбор учитывает проекцию `vault-auth`, аннотацию инъекции, аннотацию прямой доставки или первый аргумент `--value-file`. При обновлении условию валидатора может соответствовать как новый, так и предыдущий Pod. Мутатор с `reinvocationPolicy: IfNeeded` обслуживает CREATE Pod, валидатор обслуживает CREATE и UPDATE Pod и UPDATE `pods/ephemeralcontainers`. [Подбор и повторный вызов Kubernetes](https://v1-34.docs.kubernetes.io/docs/reference/access-authn-authz/extensible-admission-controllers/#matching-requests-matchconditions)
+Renderer берёт перечень namespace из профиля. Вебхуки охватывают каждый Pod в этих namespace. Мутатор с `reinvocationPolicy: IfNeeded` обслуживает CREATE Pod, валидатор обслуживает CREATE и UPDATE Pod и UPDATE `pods/ephemeralcontainers`. Оба webhook используют `failurePolicy: Fail`. [Подбор и повторный вызов Kubernetes](https://v1-34.docs.kubernetes.io/docs/reference/access-authn-authz/extensible-admission-controllers/#matching-requests-matchconditions)
 
-Пакет v27 поддерживает опциональный список `jobPodRegistrations` в прямом профиле с пустым `vaultAgentImage`. Укажите ровно одну запись на каждую утверждённую пару `namespace` и `jobName` из `directApprovals`. Для каждого Job укажите точные `creator` и `creatorUid` в его `job` и отдельный клиентский сертификат регистрации в `connection={origin,peerUri,tls}`. В `peerUri` закрепите удостоверение слушателя `reader` принимающего владельца Job. Валидатор объявляет `NoneOnDryRun`, охватывает все CREATE в выбранных namespace и ждёт подтверждения журнала перед Allow для живого CREATE утверждённого Job Pod. Мутатор объявляет `None`. Оба webhook сохраняют `failurePolicy: Fail`. Первый выпуск Job проводится после согласованной установки владельцев, проверки покрытия всеми API server и подтверждения активации через WAL. [Активация регистрации попыток Pod](job-effect-owner.md#включить-регистрацию-попыток-pod)
+Для защищённых Job доступен список `jobPodRegistrations`. Укажите ровно одну запись на каждую утверждённую пару `namespace` и `jobName` из `directApprovals`. Для каждого Job укажите точные `creator` и `creatorUid` в его `job` и отдельный клиентский сертификат регистрации в `connection={origin,peerUri,tls}`. В `peerUri` закрепите удостоверение слушателя `reader` принимающего владельца Job. Валидатор объявляет `NoneOnDryRun` и ждёт подтверждения журнала перед Allow для живого CREATE утверждённого Job Pod. Мутатор объявляет `None`. Первый выпуск Job проводится после согласованной установки владельцев, проверки покрытия всеми API server и подтверждения активации через WAL. [Активация регистрации попыток Pod](job-effect-owner.md#включить-регистрацию-попыток-pod)
 
-Приёмка наблюдает Pod, созданный штатным контроллером. Для прямой доставки сохранённый Pod и CRI показывают один init-контейнер `iori-launch-init` с `/out` и `/vault/secrets` для записи и `/run/iori/delivery` для чтения. Приложение монтирует только `/opt/iori-launch-bin` и `/vault/secrets` для чтения. В лабораторном профиле с Vault Agent установщику доступен `/out`, а проекцию JWT и запись в `/vault/secrets` получает агент. Отрицательные сценарии проверяют изменение digest материала, лишний mount, подмену образа, добавление контейнера отладки и недоступность webhook при `failurePolicy: Fail`. [Программа приёмки](../product/production/quality.md#живые-условия-d1d6-и-сквозные-прогоны)
+Приёмка наблюдает Pod, созданный штатным контроллером. Сохранённый Pod и CRI показывают один init-контейнер `iori-launch-init` с `/out` и `/vault/secrets` для записи и `/run/iori/delivery` для чтения. Приложение монтирует только `/opt/iori-launch-bin` и `/vault/secrets` для чтения. Отрицательные сценарии проверяют отказ при добавлении прежнего Vault Injector, изменении digest материала, потере федеративной проекции, лишнем mount, подмене образа, добавлении контейнера отладки и недоступности webhook. [Программа приёмки](../product/production/quality.md#живые-условия-d1d6-и-сквозные-прогоны)
 
 Для проверки отпечатка настройте действующую политику аудита на уровень `Metadata` со стадией `ResponseComplete` для CREATE Pod в управляемых namespace. Для штатно запланированного Pod найдите в доверенном аудите событие успешного CREATE с `validate.launcher.iori.example/iori-structural-pod-shape-v1`. Вебхук возвращает отпечаток, API server добавляет префикс имени webhook. При dry-run отметка отсутствует. Владелец площадки сопоставляет её с независимым чтением точного UID и отдельно проверяет выбранный узел. Если в `objectRef` аудитора нет UID, неизменность UID проверяется в отпечатке независимо прочитанного объекта. [Аудит Kubernetes](https://github.com/kubernetes/kubernetes/blob/v1.34.13/staging/src/k8s.io/api/admission/v1/types.go#L127-L132) · [Привязка к сохранённому Pod](../product/production/platform-adapters.md#общая-точка-наблюдения-и-бюджет)
 
