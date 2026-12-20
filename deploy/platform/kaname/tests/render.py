@@ -122,14 +122,17 @@ class KanameReleaseTest(unittest.TestCase):
         (templates / "pins.yaml").write_text('''
 {{- $receipt := lookup "v1" "ConfigMap" "prt-kaname" "kaname-publication-receipt" -}}
 {{- $deployment := lookup "apps/v1" "Deployment" "prt-kaname" "kaname" -}}
-{{- $profile := dig "metadata" "annotations" "kaname.cloud/publication-profile" "" $deployment -}}
-{{- include "iori.kindApplicationPublication" (dict "root" . "deployment" $deployment "profile" $profile) -}}
 apiVersion: v1
 kind: ConfigMap
 metadata:
   name: pinned-publication
+{{- if eq .Values.consumer "application" }}
+{{- $profile := dig "metadata" "annotations" "kaname.cloud/publication-profile" "" $deployment }}
+{{- include "iori.kindApplicationPublication" (dict "root" . "deployment" $deployment "profile" $profile) }}
+{{- else }}
 data:
-  pins: {{ include "iori.kanamePublicationPins" (dict "receipt" $receipt "deployment" $deployment "image" .Values.image "adapter" .Values.image) | quote }}
+  pins: {{ include "iori.kanamePublicationPins" (dict "receipt" $receipt "deployment" $deployment "image" .Values.api.kanamePublicationImage "adapter" .Values.adapterImage) | quote }}
+{{- end }}
 ''')
 
     def setUp(self):
@@ -423,18 +426,25 @@ data:
         if destination:
             Path(destination).write_text(json.dumps(fixture_documents, indent=2) + "\n")
 
-        def render():
+        def render(consumer, image=KANAME_IMAGE):
+            setting = {"application": "kindApplication.kanameImage", "api": "api.kanamePublicationImage"}[consumer]
             return subprocess.run([
                 "helm", "template", "iori", str(self.consumer), "-n", "prt-iori", "--dry-run=server", "--disable-openapi-validation",
-                "--kubeconfig", str(self.kubeconfig), "--set-string", f"image={KANAME_IMAGE}",
-                "--set-string", f"api.kanamePublicationImage={KANAME_IMAGE}",
+                "--kubeconfig", str(self.kubeconfig), "--set-string", f"consumer={consumer}",
+                "--set-string", f"{setting}={image}", "--set-string", f"adapterImage={fixture.IMAGE}",
             ], text=True, capture_output=True, timeout=30, check=False)
 
-        valid = render()
+        application = render("application")
+        self.assertEqual(application.returncode, 0, application.stderr)
+        valid = render("api")
         self.assertEqual(valid.returncode, 0, valid.stderr)
         self.assertEqual(json.loads(yaml.safe_load(valid.stdout)["data"]["pins"]), {
             "modelRevision": "1", "modelDigest": origin["digest"], "catalogRevision": origin["catalogId"],
         })
+        foreign = "fixture.test/kaname@sha256:" + "0" * 64
+        for consumer in ("application", "api"):
+            with self.subTest(consumer=consumer):
+                self.assertIn("differs from its immutable owner descriptor", render(consumer, foreign).stderr)
         cases = [
             (PUBLIC_PATH + IDENTITY, "owned by the kaname release",
              lambda obj: obj["metadata"]["annotations"].update({"meta.helm.sh/release-name": "foreign"})),
@@ -451,16 +461,21 @@ data:
              lambda obj: obj["status"].update({"readyReplicas": 0})),
         ]
         for path, diagnostic, mutate in cases:
-            with self.subTest(diagnostic=diagnostic):
+            for consumer in ("application", "api"):
                 before = deepcopy(self.server.documents[path])
-                mutate(self.server.documents[path])
-                self.assertIn(diagnostic, render().stderr)
-                self.server.documents[path] = before
+                try:
+                    with self.subTest(consumer=consumer, diagnostic=diagnostic):
+                        mutate(self.server.documents[path])
+                        self.assertIn(diagnostic, render(consumer).stderr)
+                finally:
+                    self.server.documents[path] = before
 
         stages = self.server.documents[DEPLOYMENT_PATH]["spec"]["template"]["spec"]["initContainers"]
         stage = next(entry for entry in stages if entry["name"] == "publish-model")
         next(env for env in stage["env"] if env["name"] == "INITIAL_FEDERATION_SHA256")["valueFrom"]["configMapKeyRef"]["name"] = "foreign"
-        self.assertIn("exact projected INITIAL_FEDERATION_SHA256", render().stderr)
+        for consumer in ("application", "api"):
+            with self.subTest(consumer=consumer):
+                self.assertIn("exact projected INITIAL_FEDERATION_SHA256", render(consumer).stderr)
 
 
 if __name__ == "__main__":
