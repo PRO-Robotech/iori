@@ -35,6 +35,7 @@ class KindNativeDatabaseRenderTests(audit.KindCNPGChartTests):
         return record
 
     def install_cnpg(self):
+        self.install_kind_control_plane()
         public = fixture.install_pki(self.server.documents, self.database_inventory)
         public["metadata"]["annotations"]["iori.pro-robotech.io/certificate-profile"] = "iori-database"
         cnpg = {(kind, name): doc for (kind, ns, name), doc in self.render_kind_mode().items()

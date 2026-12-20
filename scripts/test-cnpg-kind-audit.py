@@ -31,8 +31,11 @@ MOUNT = "/var/run/iori/cnpg-native-audit"
 
 
 class KindCNPGChartTests(fixture.NamespaceChartTests):
-    def setUp(self):
-        super().setUp()
+    def install_kind_control_plane(self):
+        # The inherited namespace tests start from their own public CA profile.
+        # Only the database fixture installs the managed auditor and its CA.
+        if hasattr(self, "node"):
+            return
         documents = self.server.documents
         pki = fixture.install_pki(documents, self.database_inventory)
         pki["metadata"]["annotations"]["iori.pro-robotech.io/certificate-profile"] = "iori-database"
@@ -52,6 +55,7 @@ class KindCNPGChartTests(fixture.NamespaceChartTests):
         documents[MIRROR_PATH] = self.mirror
 
     def render_kind_mode(self, *, kind_audit=True, legacy=False, error=None):
+        self.install_kind_control_plane()
         item = fixture.PLAN["cnpg"]
         path = Path(self.work.name) / item.archive
         path.write_bytes(fixture.charts.package(fixture.SOURCE, item))

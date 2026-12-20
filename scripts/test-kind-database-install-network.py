@@ -70,6 +70,7 @@ class KindDatabaseInstallNetworkTests(cnpg.KindCNPGChartTests):
     install_public_openbao = native.KindNativeDatabaseRenderTests.install_openbao
 
     def rename_control_plane(self, name, address):
+        self.install_kind_control_plane()
         self.node["metadata"]["name"] = name
         self.node["metadata"]["labels"]["kubernetes.io/hostname"] = name
         self.node["status"]["addresses"][0]["address"] = address

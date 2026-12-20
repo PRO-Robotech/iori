@@ -410,6 +410,18 @@ class NamespaceChartTests(unittest.TestCase):
             inventory = {"full": self.full_inventory, "iori-database": self.database_inventory}.get(profile, self.inventory)
             self.assert_trust_target_writer(resources, item.namespace, inventory, cnpg_audit=profile == "iori-database")
             if domain in CERTIFICATE_VERIFY_RELEASES:
+                # Only a managed native Job with an installed V3 bootstrap
+                # and both issuers gets a dedicated migration approval signer.
+                if (domain == "iori" and profile == "iori-database" and
+                        (values or {}).get("nativeJobs", {}).get("enabled") and
+                        all(path in self.server.documents for path in (
+                            "/api/v1/namespaces/prt-cnpg/configmaps/iori-cnpg-migration-bootstrap-v1",
+                            "/apis/cert-manager.io/v1/namespaces/prt-cnpg/issuers/bao-iori-cnpg-replication-client",
+                            "/apis/cert-manager.io/v1/namespaces/prt-cnpg/issuers/bao-iori-cnpg-migration-broker-client"))):
+                    inventory = deepcopy(inventory)
+                    inventory[item.namespace]["certificates"]["iori-api-migration-approval"] = {
+                        "certificateName": "tls-iori-api-migration-approval-signer",
+                    }
                 self.assert_certificate_publication(resources, item.namespace, inventory)
         jobs = {(name, doc["spec"].get("completions", 1)) for (kind, name), doc in resources.items()
                 if kind == "Job" and "helm.sh/hook" not in doc["metadata"].get("annotations", {})}
