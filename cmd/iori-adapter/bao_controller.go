@@ -63,6 +63,10 @@ func (h *foundationHealth) audit(ctx context.Context, check func(context.Context
 }
 
 func runBaoController(ctx context.Context, origin string, log io.Writer) error {
+	reconcileDatabase, err := kindidentity.LoadBaoDatabasePlatformController()
+	if err != nil {
+		return err
+	}
 	listener, err := net.Listen("tcp", ":8080")
 	if err != nil {
 		return errors.New("OpenBao platform readiness listener unavailable")
@@ -78,6 +82,21 @@ func runBaoController(ctx context.Context, origin string, log io.Writer) error {
 	go func() { stopped <- server.Serve(listener) }()
 	timer := time.NewTimer(0)
 	defer timer.Stop()
+	var databaseStatus <-chan string
+	if reconcileDatabase != nil {
+		workCtx, stop := context.WithCancel(ctx)
+		updates := make(chan string)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			runBaoDatabaseController(workCtx, &health, reconcileDatabase, updates)
+		}()
+		defer func() {
+			stop()
+			<-done
+		}()
+		databaseStatus = updates
+	}
 	var status string
 	for {
 		select {
@@ -85,6 +104,8 @@ func runBaoController(ctx context.Context, origin string, log io.Writer) error {
 			return nil
 		case <-stopped:
 			return errors.New("OpenBao platform readiness server stopped")
+		case update := <-databaseStatus:
+			fmt.Fprintln(log, update)
 		case <-timer.C:
 			interval := baoAuditPeriod
 			result := "OpenBao foundation verified"
@@ -105,6 +126,39 @@ func runBaoController(ctx context.Context, origin string, log io.Writer) error {
 				status = result
 			}
 			timer.Reset(interval)
+		}
+	}
+}
+
+func runBaoDatabaseController(ctx context.Context, health *foundationHealth, reconcile func(context.Context) error, updates chan<- string) {
+	timer := time.NewTimer(0)
+	defer timer.Stop()
+	var status string
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+			timer.Reset(5 * time.Second)
+			if !health.available(time.Now()) {
+				continue
+			}
+			attempt, cancel := context.WithTimeout(ctx, baoAuditTimeout)
+			err := reconcile(attempt)
+			cancel()
+			result := "OpenBao database controller available"
+			if err != nil {
+				result = "OpenBao database controller: " + err.Error()
+			}
+			if result == status {
+				continue
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case updates <- result:
+				status = result
+			}
 		}
 	}
 }

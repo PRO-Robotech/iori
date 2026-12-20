@@ -5,6 +5,8 @@ package kindidentity
 
 import (
 	"context"
+	"crypto/sha256"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -47,9 +49,10 @@ type DatabaseEnrollmentConfirmation struct {
 type DatabaseEnrollmentKubernetesJWT func(ctx context.Context, role, audience string, before DatabaseEnrollmentConfirmation) (string, time.Time, error)
 
 type DatabaseEnrollmentReconcileConfig struct {
-	OpenBaoOrigin string
-	TLSCA         []byte
-	Anchors       map[string]string
+	OpenBaoOrigin    string
+	TLSCA            []byte
+	Anchors          map[string]string
+	ServerSPKISHA256 [sha256.Size]byte
 	// Confirm performs a new authoritative read for the exact scope and
 	// independently verifies its active assignment through WAL.
 	Confirm func(context.Context, dborderowner.Scope, string) (DatabaseEnrollmentConfirmation, error)
@@ -77,7 +80,24 @@ func newDatabaseEnrollmentBao(ctx context.Context, cfg DatabaseEnrollmentReconci
 	if ctx == nil || ctx.Err() != nil || cfg.Confirm == nil || cfg.KubernetesJWT == nil {
 		return baoClient{}, errors.New("OpenBao database enrollment requires live scope and Kubernetes authorities")
 	}
-	return databaseEnrollmentBao(cfg.OpenBaoOrigin, cfg.TLSCA)
+	bao, err := databaseEnrollmentBao(cfg.OpenBaoOrigin, cfg.TLSCA)
+	if err != nil {
+		return baoClient{}, err
+	}
+	if cfg.ServerSPKISHA256 != ([sha256.Size]byte{}) {
+		bao.pinDatabaseEnrollmentServer(cfg.ServerSPKISHA256)
+	}
+	return bao, nil
+}
+
+func (b baoClient) pinDatabaseEnrollmentServer(pin [sha256.Size]byte) {
+	b.http.Transport.(*http.Transport).TLSClientConfig.VerifyConnection = func(state tls.ConnectionState) error {
+		if len(state.VerifiedChains) == 0 || len(state.PeerCertificates) == 0 ||
+			sha256.Sum256(state.PeerCertificates[0].RawSubjectPublicKeyInfo) != pin {
+			return dborderowner.ErrUnavailable
+		}
+		return nil
+	}
 }
 
 func databaseEnrollmentBao(configuredOrigin string, tlsCA []byte) (baoClient, error) {

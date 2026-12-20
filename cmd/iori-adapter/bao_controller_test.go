@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -45,4 +46,47 @@ func TestFoundationReadiness(t *testing.T) {
 		t.Fatal("accepted abandoned verification")
 	}
 	assert(http.MethodGet, "/readyz", 503)
+}
+
+func TestBaoDatabaseControllerWaitsForFoundation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		var health foundationHealth
+		updates := make(chan string, 1)
+		done := make(chan struct{})
+		var checks int
+		go func() {
+			defer close(done)
+			runBaoDatabaseController(ctx, &health, func(check context.Context) error {
+				checks++
+				if _, ok := check.Deadline(); !ok {
+					t.Error("database attempt has no deadline")
+				}
+				return nil
+			}, updates)
+		}()
+		synctest.Wait()
+		if checks != 0 {
+			t.Fatal("database work started before the foundation was verified")
+		}
+		if err := health.audit(ctx, func(context.Context) error { return nil }); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(5 * time.Second)
+		synctest.Wait()
+		if checks != 1 || len(updates) != 1 {
+			t.Fatal("database work did not start after verification")
+		}
+		if err := health.audit(ctx, func(context.Context) error { return errors.New("foundation unavailable") }); err == nil {
+			t.Fatal("expected the foundation check to fail")
+		}
+		time.Sleep(5 * time.Second)
+		synctest.Wait()
+		if checks != 1 {
+			t.Fatal("database work continued without the foundation")
+		}
+		cancel()
+		<-done
+	})
 }
