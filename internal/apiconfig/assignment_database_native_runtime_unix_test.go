@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/dborderbridge"
+	"github.com/PRO-Robotech/iori/internal/dbordereffect"
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
 	"github.com/PRO-Robotech/iori/internal/dborderproof"
 	"github.com/PRO-Robotech/iori/internal/fenceproof"
@@ -86,6 +87,23 @@ func TestInstalledDatabaseRuntimeSelection(t *testing.T) {
 				t.Fatal("invalid authority profile accepted")
 			}
 		})
+	}
+}
+
+func TestKindDatabaseRuntimeRequiresTimeBeyondQualificationAudit(t *testing.T) {
+	const floor = dbordereffect.CNPGKindQualificationAuditFloor
+	cfg := nativeRuntimeSelectionFixture()
+	cfg.DatabaseOrderRuntime.ReconcileTimeout = Duration(floor)
+	if err := cfg.validateDatabaseRuntime(false); err != nil {
+		t.Fatalf("external audit profile: %v", err)
+	}
+	cfg.DatabaseOrderAudit.KindConfigurationSHA256 = "installed-kind-audit"
+	if err := cfg.validateDatabaseRuntime(false); err == nil {
+		t.Fatal("accepted a timeout consumed entirely by audit windows")
+	}
+	cfg.DatabaseOrderRuntime.ReconcileTimeout = Duration(25 * time.Second)
+	if err := cfg.validateDatabaseRuntime(false); err != nil {
+		t.Fatalf("installed Kind profile: %v", err)
 	}
 }
 

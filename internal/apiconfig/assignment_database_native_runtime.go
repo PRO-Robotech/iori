@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/dborderbridge"
+	"github.com/PRO-Robotech/iori/internal/dbordereffect"
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
 	"github.com/PRO-Robotech/iori/internal/dborderproof"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
@@ -76,6 +77,9 @@ func (cfg assignmentControllerConfig) validateDatabaseRuntime(external bool) err
 		p.ReconcileTimeout.Value() <= 0 || p.ReconcileTimeout.Value() > assignmentDatabaseOwnerLease ||
 		!validMaterialPath(p.CNPGFile) || !validMaterialPath(p.CapturePublicKeyFile) || !p.Close.SQL.valid() {
 		return errors.New("invalid database order runtime authority or session limits")
+	}
+	if cfg.DatabaseOrderAudit.KindConfigurationSHA256 != "" && p.ReconcileTimeout.Value() <= dbordereffect.CNPGKindQualificationAuditFloor {
+		return errors.New("Kind database order reconcile timeout must exceed the qualification audit windows")
 	}
 	return nil
 }
