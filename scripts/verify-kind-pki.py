@@ -98,6 +98,7 @@ IORI_LISTENERS = (
         ("iori-gateway.prt-iori.svc.cluster.local", 8443),
     )),
 )
+DATABASE_CERTIFICATE_ROLES = {"client": 49, "server": 24, "peer": 3, "signer": 13, "ca": 1}
 POD_FORWARD_READY = re.compile(rb"(?m)^Forwarding from 127\.0\.0\.1:([0-9]+) -> ([0-9]+)\r?\n")
 
 
@@ -412,7 +413,7 @@ def verify(objects, requests, public, managed=None):
     leaves[INITIAL_SERVER].verify_directly_issued_by(leaves[BOOTSTRAP])
     require(len(authorities) == len(set(authorities.values())) == 25 and
             not key_set.intersection(authorities.values()), "intermediate key reuse or unexpected issuer count")
-    require(count == {"client": 49, "server": 24, "peer": 3, "signer": 11, "ca": 1}, "unexpected certificate roles")
+    require(count == DATABASE_CERTIFICATE_ROLES, "unexpected certificate roles")
     print(f"PASS {len(certs)} signed requests, {len(leaves)} distinct keys, {len(authorities)} intermediates, "
           f"{len(leaves) - 2} OpenBao leaves and 2 bootstrap certificates")
     return leaves, root

@@ -3,6 +3,7 @@
 
 """Render each opted-in release in order and check the actual receiver paths."""
 
+from collections import Counter
 from copy import deepcopy
 from importlib.util import module_from_spec, spec_from_file_location
 import json
@@ -195,7 +196,26 @@ class KindDatabaseInstallNetworkTests(cnpg.KindCNPGChartTests):
                     doc["status"] = {"conditions": [{"type": "Ready", "status": "True", "observedGeneration": 1}]}
                     items.append(doc)
         system = verify(items, database=True)
-        self.assertEqual(sum(x["kind"] == "Certificate" for x in system), 88)
+        # A withdrawal needs two independent signatures. A second key in
+        # either namespace cannot stand in for the other authority.
+        counts = Counter(x["metadata"]["namespace"] for x in system if x["kind"] == "Certificate")
+        self.assertEqual(counts, {
+            "prt-iori": 51, "prt-kaname": 10, "prt-openbao": 8, "prt-cnpg": 9,
+            "prt-envoy": 4, "prt-kyverno": 2, "prt-observability": 2, "prt-oci-publish": 2, "prt-zot": 2,
+        })
+        # Compare the actual rendered names to the independent live X.509
+        # verifier. It derives each role from key usage on the signed leaf.
+        verifier = spec_from_file_location("verify_kind_pki", Path(__file__).with_name("verify-kind-pki.py"))
+        pki = module_from_spec(verifier)
+        verifier.loader.exec_module(pki)
+        roles = Counter(x["metadata"]["name"].rsplit("-", 1)[-1] for x in system if x["kind"] == "Certificate")
+        self.assertEqual(roles, pki.DATABASE_CERTIFICATE_ROLES)
+        for ns, signer in (("prt-iori", "iori-environment-withdrawal-permit"),
+                           ("prt-kaname", "kaname-environment-withdrawal-receipt")):
+            leaf, = [x for x in system if x["kind"] == "Certificate" and x["spec"].get("commonName") == signer]
+            self.assertEqual(leaf["metadata"]["namespace"], ns)
+            self.assertEqual(leaf["spec"]["secretName"], "tls-" + signer + "-signer")
+            self.assertEqual(leaf["spec"]["usages"], ["digital signature"])
         issuer, = [x for x in system if x["metadata"]["name"] == "bao-iori-cnpg-tenant-server"]
         for wrong in (base, [item for item in items if item is not issuer], [*items, issuer]):
             with self.assertRaises(profiles.acceptance.AcceptanceFailure):

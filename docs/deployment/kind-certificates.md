@@ -1,12 +1,31 @@
 # Сертификаты Iori и служб Kind
 
-В [профиле Kind](openbao-kind.md) до первой пользовательской выкладки ожидаются 61 Certificate и 61 Issuer. [Проверка публичных данных](../../scripts/verify-kind-pki.py) сверяет подпись запроса, открытый ключ, CN, SAN, назначение выданного X.509 и цепочку доверия. Все 61 ключ должны различаться. Имя Secret берётся из `spec.secretName`. Доступ к закрытым ключам для этой проверки не требуется.
+В [полной установке Kind с PostgreSQL](openbao-kind.md) до первого пользовательского заказа ожидаются **90 системных Certificate и 91 Issuer**. Один Issuer в `prt-cnpg` предназначен для будущих серверов PostgreSQL. Пару вебхука trust-manager проверяем отдельно.
+
+| Namespace | Базовый профиль | С PostgreSQL |
+|---|---:|---:|
+| `prt-iori` | 37 | 51 |
+| `prt-kaname` | 10 | 10 |
+| `prt-cnpg` | 1 | 9 |
+| `prt-openbao` | 4 | 8 |
+| `prt-envoy` | 4 | 4 |
+| `prt-kyverno` | 2 | 2 |
+| `prt-observability` | 2 | 2 |
+| `prt-oci-publish` | 2 | 2 |
+| `prt-zot` | 2 | 2 |
+| **Итого** | **64** | **90** |
+
+В полном профиле 49 клиентских сертификатов, 24 серверных, три с обоими назначениями, 13 для подписи и один начальный CA. Из них 88 выпущены через 25 промежуточных центров OpenBao. Две начальные пары позволяют поднять сам OpenBao. Профиль добавляет 26 сертификатов независимо от количества заказов. Сертификаты созданных пользователем ресурсов учитываются отдельно.
+
+При удалении окружения API Iori подписывает разрешение. Kaname подписывает подтверждение отзыва. Каждый закрытый ключ доступен только своей стороне. Оба профиля используют существующий промежуточный центр `iori-signing`.
+
+[Проверка публичных данных](../../scripts/verify-kind-pki.py) сверяет подпись запроса, открытый ключ, CN, SAN, назначение выданного X.509 и цепочку доверия. У каждого из 90 сертификатов должен быть собственный ключ. Имя Secret берётся из `spec.secretName`. Доступ к закрытым ключам для этой проверки не требуется.
 
 Для вызова [вебхука Iori](openbao-bootstrap-calls.md#как-kubernetes-вызывает-вебхук) Kubernetes проверяет серверный сертификат `tls-iori-controller-admission-server`. Cert-manager подставляет его CA во все записи обеих конфигураций вебхука. Клиентский ключ для этого соединения не выпускается.
 
 ## Как читать имена
 
-В `prt-iori` базовый профиль выпускает **36 сертификатов**. У 33 пар есть ссылки из рабочих Pod или настроек CNPG. Ещё три нужны только для первичной регистрации OAuth и запуска проверки WAL. Каждый Secret называется так же, как Certificate. Две реплики API предъявляют `tls-iori-api-server` на четырёх слушателях, proxy предъявляет `tls-iori-proxy-server` на девяти. Две реплики прикладного API Gateway предъявляют `tls-iori-gateway-server` на порту `8443`.
+В `prt-iori` базовый профиль выпускает **37 сертификатов**. У 34 пар есть ссылки из рабочих Pod или настроек CNPG. Ещё три нужны только для первичной регистрации OAuth и запуска проверки WAL. Каждый Secret называется так же, как Certificate. Две реплики API предъявляют `tls-iori-api-server` на четырёх слушателях, proxy предъявляет `tls-iori-proxy-server` на девяти. Две реплики прикладного API Gateway предъявляют `tls-iori-gateway-server` на порту `8443`.
 
 | Что делает компонент | Кто предъявляет клиентский сертификат | Что предъявляет сервер |
 |---|---|---|
@@ -54,9 +73,9 @@ python3 -IB scripts/verify-kind-pki.py --context kind-iori-rollout
 
 Контроллер использует имеющееся удостоверение `tls-iori-controller-to-api-client` на приватном канале к владельцу Issuer. Сервер предъявляет `tls-iori-managed-https-issuer-server`. Перед записью обе стороны сверяют назначение или состояние объектов Kubernetes. Политика OpenBao в пространстве `iori-managed-https` разрешает подпись для одного имени. По запросу Certificate cert-manager создаёт закрытый ключ в пространстве приложения и отправляет в OpenBao запрос подписи. Контроллеру Iori запрещено чтение Secret. У вебхука при этом остаётся отдельный серверный сертификат, а аутентификацию обращений контроллера к Kubernetes выполняет API-сервер по токену ServiceAccount.
 
-## Получатели в prt-iori
+## Получатели базового профиля в prt-iori
 
-Всего 27 клиентских, 5 серверных и 4 для подписи. Три нужны только при инициализации. Последний столбец показывает ServiceAccount и контейнер либо поле CNPG. `iori-migrate` входит в init-контейнеры обоих Pod API с `restartPolicy: Always`.
+Всего 27 клиентских, 5 серверных и 5 для подписи. Три нужны только при инициализации. Последний столбец показывает ServiceAccount и контейнер либо поле CNPG. `iori-migrate` входит в init-контейнеры обоих Pod API с `restartPolicy: Always`.
 
 | Certificate и Secret | Роль | Потребители |
 |---|---|---|
@@ -77,6 +96,7 @@ python3 -IB scripts/verify-kind-pki.py --context kind-iori-rollout
 | `tls-iori-controller-to-postgres-client` | Клиент | `iori-controller/iori-controller` |
 | `tls-iori-controller-to-proxy-client` | Клиент | `iori-controller/iori-controller` |
 | `tls-iori-controller-workload-signer` | Подпись | `iori-controller/iori-controller` |
+| `tls-iori-environment-withdrawal-permit-signer` | Подпись разрешения на удаление | `iori-api/iori-api` |
 | `tls-iori-gateway-server` | Сервер | `iori-gateway/iori-gateway` |
 | `tls-iori-gateway-to-kaname-client` | Клиент | `iori-gateway/iori-gateway` |
 | `tls-iori-gateway-to-kaname-login-client` | Клиент | `iori-gateway/iori-gateway` |
@@ -99,9 +119,9 @@ python3 -IB scripts/verify-kind-pki.py --context kind-iori-rollout
 
 У API клиент регистрации `tls-iori-registration-to-kaname-client` читает подтверждения от имени отдельного субъекта. Два клиента первичной настройки Kaname нужны для разных ролей входа и публикации OAuth. Удалён дублирующий Certificate `tls-kaname-bootstrap-seeder-client` из `prt-kaname`. Сертификат `tls-iori-oauth-bootstrap-to-kaname-client` в `prt-iori` обслуживает тот же субъект.
 
-## Остальные службы стенда
+## Остальные службы базового профиля
 
-Среди 61 системного сертификата есть 32 клиентских, 18 серверных, 3 с обоими назначениями, 7 для подписи и 1 CA. У 59 рабочих сертификатов цепочки через 24 промежуточных центра сходятся к единому корню OpenBao. Два объекта для первого старта в `prt-openbao` образуют отдельную начальную цепочку.
+Среди 64 системных сертификатов базового профиля 32 клиентских, 19 серверных, 3 с обоими назначениями, 9 для подписи и 1 CA. Для 62 рабочих сертификатов цепочки сходятся к единому корню OpenBao. Два объекта для первого старта в `prt-openbao` образуют отдельную начальную цепочку.
 
 Вне `prt-iori` у 17 объектов имена Secret и Certificate различаются. Таблица перечисляет выходные Secret для проверки установленных потребителей.
 
@@ -113,6 +133,7 @@ python3 -IB scripts/verify-kind-pki.py --context kind-iori-rollout
 | `prt-envoy` | `tls-envoy-rate-limit-peer` | Клиент и сервер | `envoy-rate-limit` |
 | `prt-envoy` | `tls-public-gateway-server` | Сервер | `tls-public-gateway` |
 | `prt-kaname` | `tls-kaname-bootstrap-signer` | Подпись | совпадает |
+| `prt-kaname` | `tls-kaname-environment-withdrawal-receipt-signer` | Подпись подтверждения отзыва | совпадает |
 | `prt-kaname` | `tls-kaname-client` | Клиент | совпадает |
 | `prt-kaname` | `tls-kaname-mailbox-server` | Сервер | `tls-kaname-mailbox` |
 | `prt-kaname` | `tls-kaname-postgres-server` | Сервер | совпадает |
@@ -123,6 +144,7 @@ python3 -IB scripts/verify-kind-pki.py --context kind-iori-rollout
 | `prt-kaname` | `tls-kaname-to-postgres-runtime-client` | Клиент | `tls-kaname-postgres-runtime` |
 | `prt-kyverno` | `tls-kyverno-admission-server` | Сервер | `iori-kyverno-svc.prt-kyverno.svc.kyverno-tls-pair` |
 | `prt-kyverno` | `tls-kyverno-cleanup-server` | Сервер | `kyverno-cleanup-controller.prt-kyverno.svc.kyverno-tls-pair` |
+| `prt-observability` | `tls-iori-observability-query-server` | Сервер | совпадает |
 | `prt-observability` | `tls-victoria-operator-webhook-server` | Сервер | `iori-victoria-operator-validation` |
 | `prt-oci-publish` | `tls-application-publisher-server` | Сервер | совпадает |
 | `prt-oci-publish` | `tls-iori-application-publisher-signer` | Подпись | `tls-application-publisher` |
@@ -137,7 +159,7 @@ python3 -IB scripts/verify-kind-pki.py --context kind-iori-rollout
 
 ## Границы проверки
 
-Проверка серверных соединений сверяет сертификаты слушателей. Для 27 клиентских пар в `prt-iori` инвентарь закрепляет имена, профили и выходные Secret. Аутентификацию клиентских соединений проверяют сценарии приложений.
+Проверка серверных соединений сверяет сертификаты слушателей. Для 27 клиентских пар базового профиля в `prt-iori` инвентарь закрепляет имена, профили и выходные Secret. Аутентификацию клиентских соединений проверяют сценарии приложений.
 
 В [профилях выдачи](../../deploy/kind-mvp/prerequisites/helm/bao-certificates/files/inventory.yaml) двум издателям образов задано назначение `CodeSigning`. У четырёх подписантов Iori и `tls-kaname-bootstrap-signer` задано `DigitalSignature`, расширение EKU отсутствует. Само отсутствие EKU не исключает TLS. Клиенты и серверы должны проверять удостоверение своего контрагента, включая ожидаемую роль, имя или URI. Разные политики двух Agent [контроллера OpenBao](../../deploy/kind-mvp/prerequisites/helm/bao-platform-controller/templates/controller.yaml) ограничивают действия на стороне OpenBao. Одному процессу контроллера доступны оба сокета.
 
