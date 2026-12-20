@@ -99,6 +99,8 @@ LOGIN_PROMPT = re.compile(
     rb"(?m)^Open (https://\S+)\nConfirm the browser sign-in with code (\S+)\.\n"
 )
 PUT_PROMPT = re.compile(rb"(?m)^Enter file contents\. Finish with a single dot on its own line\.\n")
+ADMIN_CONTEXT_MISSING = (b"no readable Iori context for profile default. Use iori context use --project project/ID "
+                         b"--profile default or pass --project to iori get apps\n")
 CLI_REPLY_LIMIT = 256 * 1024
 HTTP_REPLY_LIMIT = 1024 * 1024
 REQUEST_ID_NOTICE = re.compile(rb"Iori request ID [0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
@@ -1310,6 +1312,7 @@ MANAGED_HTTPS_CONDITION_REASONS = frozenset({
 })
 MANAGED_HTTPS_VAULT_CODE = re.compile(r"\b(?:HTTP(?: status)? |Code: )(400|401|403|404|429|500|502|503|504)\b")
 ACCEPTANCE_SCENARIOS = ("worker", "web", "promote", "catalog", "account-replay", "web-update", "revocation")
+ADMIN_AUTH_CONTEXT_SCENARIO = "admin-auth-context"
 REVOCATION_OBSERVATION_SECONDS = 8 * 60
 IORI_API_LABELS = "app.kubernetes.io/name=iori-api,app.kubernetes.io/instance=iori-api"
 WORKLOAD_ENVIRONMENT_LABEL = "iori.pro-robotech.io/environment-id"
@@ -2811,6 +2814,8 @@ class Acceptance:
                     self.phase("run acceptance scenario " + current)
                 if current == "account-replay":
                     self.account_replay(attach, browser_settings)
+                elif current == ADMIN_AUTH_CONTEXT_SCENARIO:
+                    self.admin_auth_context(attach, browser_settings)
                 else:
                     self.deploy_as_fresh_user(attach, Browser(*browser_settings))
                 if scenario in ("all", "revocation") or self.confirmed_managed_https_routes:
@@ -2833,7 +2838,7 @@ class Acceptance:
         else:
             verify_installed_certificates(certificates)
 
-    def register_user(self, attach, browser):
+    def register_through_mailbox(self, attach):
         self.phase("register a fresh user through admin")
         password = secrets.token_urlsafe(26) + "!Qi7"
         with running((*attach, "register", "--test-mailbox")) as process:
@@ -2844,7 +2849,10 @@ class Acceptance:
             reply = register.expect(VERIFIED_EMAIL, timeout=105)
             email = VERIFIED_EMAIL.search(reply)[1].decode()
             register.wait()
+        return email, password
 
+    def register_user(self, attach, browser):
+        email, password = self.register_through_mailbox(attach)
         self.phase("sign in on the public Kaname login page")
         browser.login(email, password)
         self.phase("enroll and verify the Kaname second factor at ACR 2")
@@ -2855,7 +2863,7 @@ class Acceptance:
         browser.verified_email = email
 
     @contextmanager
-    def open_console(self, attach, browser, *, portals=None):
+    def open_console(self, attach, browser, *, portals=None, check_fresh=False):
         # A plain deployment must not create or refresh a Vault session.
         # The worker, catalog and revocation flows exercise the KV login.
         if portals is None:
@@ -2882,10 +2890,165 @@ class Acceptance:
                     console.wait()
 
             with self.checked_cleanup(close_console):
+                if check_fresh:
+                    self.verify_fresh_admin_console(console)
                 for name, origin in portals:
                     self.phase("approve OAuth and PKCE sign-in for the " + name + " portal")
                     self.sign_in(console, name, origin)
                 yield console
+
+    def admin_auth_reply(self, attach, args, prompts, *, exit_code=0):
+        with running((*attach, "auth", *args, "-o", "json")) as process:
+            stream = AdminStream(process)
+            for prompt, value in prompts:
+                require(stream.expect(re.compile(re.escape(prompt))) == prompt,
+                        "unexpected output before a protected authentication prompt")
+                stream.send(value)
+            if exit_code == 0:
+                frame = stream.expect(re.compile(rb"(?m)^\{[^\r\n]+\}\n$"))
+                receipt = console_json_object(frame[:-1])
+            else:
+                refusal = b"Kaname sign-in failed: Kaname rejected the request (HTTP 401), check the supplied values.\n"
+                frame = stream.expect(re.compile(re.escape(refusal)))
+                receipt = None
+                require(frame == (
+                    b"To continue verification for a registered address, run iori admin attach --port PORT auth verify-email. "
+                    b"For a forgotten password, run iori admin attach --port PORT auth recover.\n" + refusal
+                ), "expected the public Kaname sign-in denial and recovery guidance")
+            require(process.wait(timeout=10) == exit_code and not stream.buffer and not process.stdout.read(1),
+                    "unexpected attached authentication status or extra output")
+            return receipt
+
+    def verify_fresh_admin_console(self, console):
+        self.phase("confirm the new private console starts with no prior profile state")
+        console.command("auth", "status", "-o", "json")
+        status = console.reply(notices=None)
+        require(status.get("profile") == "default" and status.get("verification") == "local"
+                and status.get("iori") == {"source": "browser", "state": "not-signed-in"}
+                and all(not row.get("subjectId") for row in (status.get("registration", {}), status.get("vault", {}))),
+                "a new console inherited a browser or file credential")
+        for args in (("context", "current"), ("get", "apps")):
+            console.command(*args, "-o", "json")
+            require(console.reply_body(timeout=15) == ADMIN_CONTEXT_MISSING,
+                    "a new console inherited a project selection")
+        console.command("context", "current", "--profile", "other")
+        require(console.reply_body(timeout=15) == b"The attached console uses the installed Iori profile.\n",
+                "context accepted an alternate installed profile")
+        console.command("put", "../auth-context-marker")
+        require(console.reply_body(timeout=15) == b"Specify a new file name in this session.\n",
+                "console accepted a path outside its private workspace")
+        console.command("put", "auth-context-marker")
+        console.expect(PUT_PROMPT)
+        console.send("session marker\n.")
+        require(console.reply_body(timeout=15) == b"", "a new console inherited the prior private file")
+
+    def admin_context_identity(self, console):
+        status = self.command(console, "verify the actual browser user and ACR for both portals",
+                              "auth", "status", "-o", "json", notices=None)
+        subject = status.get("iori", {}).get("subjectId")
+        require(status.get("profile") == "default" and status.get("verification") == "local"
+                and catalog_id(subject, r"user:usr[0-9a-hjkmnp-tv-z]{17}"),
+                "admin auth status did not report the signed-in user")
+        for name, field in (("primary", "iori"), ("registration", "registration")):
+            credential = status.get(field, {})
+            expires = datetime.fromtimestamp(self.login_expiries[name], timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            require(credential.get("source") == "browser" and credential.get("state") == "verified"
+                    and credential.get("subjectId") == subject and credential.get("acr") in ("2", "3")
+                    and credential.get("expiresAt") == expires,
+                    "admin console did not verify the same MFA browser user on both portals")
+
+        accounts = self.team_read(console, ("get", "accounts")).get("accounts")
+        require(isinstance(accounts, list) and len(accounts) == 1 and isinstance(accounts[0], dict),
+                "fresh user must see exactly one personal account")
+        account, name = accounts[0].get("accountId"), accounts[0].get("name")
+        require(catalog_id(account, r"acc[0-9a-hjkmnp-tv-z]{17}") and isinstance(name, str) and name,
+                "personal account catalog did not return a valid identity")
+        projects = self.team_read(console, ("get", "projects", "--account", "account/" + account)).get("projects")
+        require(isinstance(projects, list) and len(projects) == 1 and isinstance(projects[0], dict),
+                "fresh user must see exactly one personal project")
+        project = projects[0].get("projectId")
+        require(catalog_id(project, r"prj[0-9a-hjkmnp-tv-z]{17}")
+                and projects[0] == {"accountId": account, "projectId": project, "name": "default", "accountName": name},
+                "personal project catalog did not confirm the exact account and project")
+        return subject, account, project
+
+    def use_admin_context(self, console, account, project):
+        self.phase("select and read back the exact authorized account and project")
+        expected = {"profile": "default", "accountId": account, "projectId": project}
+        require(self.team_read(console, ("context", "use", "--account", "account/" + account,
+                                         "--project", "project/" + project)) == expected
+                and self.team_read(console, ("context", "current")) == expected,
+                "admin context output differs from the authorized selection")
+        return expected
+
+    def admin_auth_context(self, attach, browser_settings):
+        owner_email, owner_password = self.register_through_mailbox(attach)
+        email_prompt = b"Kaname email address.\n"
+        password_prompt = b"Kaname password.\n"
+        self.phase("check a public Kaname HTTP 401 through the attached self-service command")
+        self.admin_auth_reply(attach, ("verify-email",), (
+            (email_prompt, owner_email), (password_prompt, secrets.token_urlsafe(26)),
+        ), exit_code=10)
+        self.phase("check the confirmed email by signing in through the same protected command")
+        verified = self.admin_auth_reply(attach, ("verify-email",), (
+            (email_prompt, owner_email), (password_prompt, owner_password),
+        ))
+        require(verified == {"status": "verified", "next": "Email verified. Sign in with auth login --acr 2 "
+                                                       "inside iori admin attach --port PORT console."},
+                "attached verification did not confirm the email and its installed sign-in path")
+        self.phase("verify the generic recovery request on the public login lane")
+        recovery = self.admin_auth_reply(attach, ("recover",), (
+            (email_prompt, "iori-" + secrets.token_hex(16) + "@kaname-helm.test"),
+        ))
+        require(recovery == {"status": "requested", "next": "If recovery is available for this address, check your email. "
+                                                          "Use the code with iori admin attach --port PORT auth recover --complete."},
+                "recovery disclosed an address outcome or omitted the protected next command")
+
+        owner, other = Browser(*browser_settings), Browser(*browser_settings)
+        self.phase("enroll and verify the owner's actual Kaname second factor")
+        require(owner.login(owner_email, owner_password) == "1", "owner password-only sign-in reached ACR 2")
+        backup = owner.enroll_second_factor()
+        with self.open_console(attach, owner, portals=PORTALS[:2], check_fresh=True) as console:
+            subject, account, project = self.admin_context_identity(console)
+            grants = self.command(console, "give only the installed Iori reader and controller project visibility",
+                                  "project", "grant", "--project", project, "--confirm", project)["grants"]
+            require(len(grants) == 2 and {(row["subjectId"], row["roleId"]) for row in grants} ==
+                    {(REGISTRATION_READER, PROJECT_VIEWER), (KIND_CONTROLLER, PROJECT_VIEWER)},
+                    "project grants differed from the two installed Iori subjects")
+            self.use_admin_context(console, account, project)
+            self.phase("confirm the scoped default application list agrees with the explicit project")
+            self.wait_team_read(console, ("get", "apps"), {"applications": []}, None, TARGET_NOT_FOUND)
+            self.verify_team_applications(console, project, [])
+
+        self.register_user(attach, other)
+        with self.open_console(attach, other, portals=PORTALS[:2], check_fresh=True) as console:
+            other_subject, other_account, other_project = self.admin_context_identity(console)
+            require(other_subject != subject and other_account != account and other_project != project,
+                    "the two private consoles did not authenticate distinct users and scopes")
+            other_context = self.use_admin_context(console, other_account, other_project)
+            self.phase("reject the owner's project and leave the second user's selection intact")
+            console.command("context", "use", "--account", "account/" + account, "--project", "project/" + project)
+            require(console.reply_body(timeout=55) ==
+                    b"the selected project is unavailable in that scope. Check iori get projects -o wide\n",
+                    "the second user selected the owner's project")
+            require(self.team_read(console, ("get", "apps", "--project", "project/" + project),
+                                   missing=TARGET_NOT_FOUND) is None
+                    and self.team_read(console, ("context", "current")) == other_context,
+                    "cross-user read changed visibility or the verified local context")
+
+        self.phase("sign in again with the original password and a one-time Kaname backup code")
+        owner.sign_in_with_backup_code(owner_email, owner_password, backup)
+        with self.open_console(attach, owner, portals=PORTALS[:2], check_fresh=True) as console:
+            require(self.admin_context_identity(console) == (subject, account, project),
+                    "repeat browser sign-in did not restore the original authorized scope")
+            self.use_admin_context(console, account, project)
+            require(self.team_read(console, ("get", "apps")) == {"applications": []},
+                    "reopened console could not read the newly selected project")
+            console.command("context", "clear", "-o", "json")
+            require(console.reply(notices=None) == {"profile": "default"}, "context clear returned an unexpected receipt")
+            console.command("get", "apps", "-o", "json")
+            require(console.reply_body(timeout=15) == ADMIN_CONTEXT_MISSING, "context clear left a default application project")
+            self.verify_team_applications(console, project, [])
 
     def deploy_as_fresh_user(self, attach, browser):
         self.register_user(attach, browser)
@@ -4958,8 +5121,8 @@ def arguments():
     parser.add_argument("--context", required=True, help="current context of the isolated kind cluster")
     parser.add_argument("--package", type=Path, required=True, help="unpacked installation package containing bin/iori")
     parser.add_argument("--registry", required=True, help="bootstrap registry IPv4:port hosting the pinned Alpine image")
-    parser.add_argument("--scenario", choices=(*ACCEPTANCE_SCENARIOS, "all"),
-                        default="worker", help="one synthetic user trial, or all seven standard trials in installation order")
+    parser.add_argument("--scenario", choices=(*ACCEPTANCE_SCENARIOS, ADMIN_AUTH_CONTEXT_SCENARIO, "all"),
+                        default="worker", help="one trial, or all seven standard trials in installation order")
     parser.add_argument("--managed-https-route", action="append", default=[],
                         metavar="ACCOUNT/PROJECT/APPLICATION/ENVIRONMENT",
                         help="explicitly expected existing Kind managed HTTPS route, repeatable")

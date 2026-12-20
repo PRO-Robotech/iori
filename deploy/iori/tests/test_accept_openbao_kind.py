@@ -4988,6 +4988,61 @@ class SignInTest(unittest.TestCase):
                 runner.sign_in(console, *acceptance.PORTALS[0])
             self.assertNotIn("private", str(error.exception))
 
+    def test_one_shot_authentication_rejects_extra_output_and_requires_exact_401(self):
+        runner = acceptance.Acceptance()
+        email = b"Kaname email address.\n"
+        password = b"Kaname password.\n"
+        refusal = (b"To continue verification for a registered address, run iori admin attach --port PORT auth verify-email. "
+                   b"For a forgotten password, run iori admin attach --port PORT auth recover.\n"
+                   b"Kaname sign-in failed: Kaname rejected the request (HTTP 401), check the supplied values.\n")
+        for reply, extra, should_pass in ((refusal, b"", True), (refusal.replace(b"401", b"403"), b"", False),
+                                           (refusal, b"private", False)):
+            with self.subTest(should_pass=should_pass, status=b"401" in reply):
+                process, stream = Mock(), Mock()
+                process.wait.return_value = 10
+                process.stdout.read.return_value = extra
+                stream.buffer = bytearray()
+                stream.expect.side_effect = [email, password, reply]
+                with (patch.object(acceptance, "running", return_value=nullcontext(process)) as run,
+                      patch.object(acceptance, "AdminStream", return_value=stream)):
+                    args = (("client", "admin", "attach", "--port", "17240"), ("verify-email",),
+                            ((email, "synthetic-address"), (password, "synthetic-password")))
+                    if should_pass:
+                        self.assertIsNone(runner.admin_auth_reply(*args, exit_code=10))
+                        run.assert_called_once_with(("client", "admin", "attach", "--port", "17240", "auth",
+                                                     "verify-email", "-o", "json"))
+                        self.assertEqual(stream.send.call_args_list, [call("synthetic-address"), call("synthetic-password")])
+                    else:
+                        with self.assertRaises(acceptance.AcceptanceFailure) as error:
+                            runner.admin_auth_reply(*args, exit_code=10)
+                        self.assertNotIn("private", str(error.exception))
+
+    def test_one_shot_authentication_reads_private_prompts_and_json_from_a_process(self):
+        code = """
+import json
+import sys
+for prompt in ("Kaname email address.", "Kaname password."):
+    print(prompt, flush=True)
+    if not sys.stdin.readline().strip():
+        raise SystemExit(3)
+print(json.dumps({"status": "verified", "next": "synthetic next command"}), flush=True)
+"""
+        result = acceptance.Acceptance().admin_auth_reply(
+            (sys.executable, "-B", "-c", code), ("verify-email",),
+            ((b"Kaname email address.\n", "synthetic-address"), (b"Kaname password.\n", "synthetic-password")))
+        self.assertEqual(result, {"status": "verified", "next": "synthetic next command"})
+
+    def test_fresh_console_fails_if_it_inherits_a_selection(self):
+        runner, console = acceptance.Acceptance(), Mock()
+        console.reply.return_value = {
+            "profile": "default", "verification": "local",
+            "iori": {"source": "browser", "state": "not-signed-in"},
+        }
+        console.reply_body.return_value = b'{"profile":"default","projectId":"private"}\n'
+        with redirect_stdout(io.StringIO()), self.assertRaisesRegex(acceptance.AcceptanceFailure, "inherited a project selection"):
+            runner.verify_fresh_admin_console(console)
+        console.command.assert_has_calls([call("auth", "status", "-o", "json"), call("context", "current", "-o", "json")])
+
 
 class AcceptanceInputTest(unittest.TestCase):
     @staticmethod
@@ -5167,6 +5222,7 @@ class AcceptanceInputTest(unittest.TestCase):
                 runner.confirmed_managed_https_routes[scope] = "verified hostname"
         runner.deploy_as_fresh_user = Mock(side_effect=trial)
         runner.account_replay = Mock(side_effect=trial)
+        runner.admin_auth_context = Mock()
         releases = [{"namespace": ns, "name": name, "status": "deployed", "revision": 1}
                     for ns, names in acceptance.RELEASES.items() for name in names]
         with (redirect_stdout(io.StringIO()),
@@ -5190,6 +5246,36 @@ class AcceptanceInputTest(unittest.TestCase):
             ("scenario", "web-update"), ("inventory", (prior, web, left, right, update)),
             ("scenario", "revocation"), ("inventory", (prior, web, left, right, update)),
         ])
+        runner.admin_auth_context.assert_not_called()
+
+    def test_admin_auth_context_runs_only_its_explicit_scenario(self):
+        argv = ["accept_openbao_kind.py", "--context", "kind-isolated", "--package", "/fixture",
+                "--registry", "192.0.2.1:5050", "--scenario", "admin-auth-context"]
+        with (patch.object(Path, "is_file", return_value=True), patch.object(os, "access", return_value=True),
+              patch.object(sys, "argv", argv)):
+            parsed = acceptance.arguments()
+        self.assertEqual(parsed[3:], ("admin-auth-context", ()))
+        runner = acceptance.Acceptance()
+        runner.verify_install_jobs = Mock()
+        runner.verify_certificate_inventory = Mock()
+        runner.admin_auth_context = Mock()
+        runner.deploy_as_fresh_user = Mock()
+        runner.account_replay = Mock()
+        releases = [{"namespace": ns, "name": name, "status": "deployed", "revision": 1}
+                    for ns, names in acceptance.RELEASES.items() for name in names]
+        with (redirect_stdout(io.StringIO()),
+              patch.object(acceptance, "output", side_effect=[b"kind-isolated\n", json.dumps(releases).encode()]),
+              patch.object(acceptance, "verify_console_candidate"),
+              patch.object(acceptance, "verify_carrier_publication"),
+              patch.object(acceptance, "read_bundle_ca", return_value=b"public-ca"),
+              patch.object(acceptance, "verify_public_gateway"), patch.object(acceptance, "verify_admission_transport"),
+              patch.object(acceptance, "verify_managed_https_issuer_admission"),
+              patch.object(acceptance, "port_forward", side_effect=[nullcontext(port) for port in (1234, 48123, 9443, 9097)])):
+            runner.run(*parsed)
+        runner.admin_auth_context.assert_called_once_with(
+            ("/fixture/bin/iori", "admin", "attach", "--port", "1234"), (b"public-ca", 9443, 9097))
+        runner.deploy_as_fresh_user.assert_not_called()
+        runner.account_replay.assert_not_called()
 
     def test_revocation_runs_one_fresh_user_and_rechecks_requested_route_inventory(self):
         routes = tuple("/".join(prefix + digit * 17 for prefix in ("acc", "prj", "iap-", "ien-")) for digit in ("1", "2"))
