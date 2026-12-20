@@ -7,10 +7,14 @@ import (
 	"context"
 	"crypto/sha256"
 	"slices"
+	"strings"
 	"time"
 
+	"github.com/PRO-Robotech/iori/internal/databaseidentity"
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
 	"github.com/PRO-Robotech/iori/internal/store"
+	"github.com/PRO-Robotech/iori/internal/vaultkv"
+	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
 )
 
 // NativePublicationObservation joins the immutable publication with the
@@ -32,11 +36,13 @@ type NativePublicationObservation struct {
 // NativePublicationAuthority reads through one installed native writer. Each
 // Read rechecks the target, the registry and the provider without cached facts.
 type NativePublicationAuthority struct {
-	profile      NativeDatabaseProviderProfileSession
-	installation *installationWorkloadPin
-	subject      string
-	serverSPKI   [sha256.Size]byte
-	readOrder    func(context.Context, dborderowner.Key) (dborderowner.Order, store.WALApproval, error)
+	profile          NativeDatabaseProviderProfileSession
+	installation     *installationWorkloadPin
+	subject          string
+	serverSPKI       [sha256.Size]byte
+	readOrder        nativeProviderOrderReader
+	readInitialOrder nativeProviderOrderReader
+	expectedBinding  func(dborderowner.Key) (dborderowner.Binding, error)
 }
 
 // PublicationAuthority binds the existing native writer and provider profile to
@@ -56,6 +62,7 @@ func (o *NativeOwner) PublicationAuthority(config NativeOwnerConfig, probe Nativ
 	return &NativePublicationAuthority{
 		profile: profile, installation: target.installation, subject: "service_account:" + target.controllerID,
 		serverSPKI: spki, readOrder: o.registry.FindProviderPublication,
+		readInitialOrder: o.registry.FindInitialBindingOrder, expectedBinding: o.registry.ExpectedBinding,
 	}, nil
 }
 
@@ -68,8 +75,85 @@ func (a *NativePublicationAuthority) ProviderProfile() NativeDatabaseProviderPro
 // provider still match. The caller must authorize access to the key before
 // using this authority and perform a fresh read at each protected boundary.
 func (a *NativePublicationAuthority) Read(ctx context.Context, key dborderowner.Key) (NativePublicationObservation, error) {
-	var none NativePublicationObservation
-	if ctx == nil || ctx.Err() != nil || a == nil || a.readOrder == nil {
+	if a == nil {
+		return NativePublicationObservation{}, dborderowner.ErrUnavailable
+	}
+	fact, err := a.readConfirmedOrder(ctx, key, a.readOrder, false)
+	if err != nil {
+		return NativePublicationObservation{}, err
+	}
+	current := fact.assignment
+	return NativePublicationObservation{
+		Publication: *fact.order.Publication, AssignmentID: current.id,
+		AssignmentGeneration: current.source.AssignmentGeneration, AssignmentRevision: current.source.SpecRevision,
+		WorkloadServiceAccountID: current.serviceAccountID, WorkloadClientID: current.clientID,
+		WALGeneration: fact.walGeneration, ObservedAt: fact.observedAt, ValidUntil: fact.validUntil,
+		ServerSPKISHA256: a.serverSPKI,
+	}, nil
+}
+
+// NativeInitialBindingObservation describes an accepted, provisioned order.
+// It has no publication or user credential and cannot authorize a read lease.
+type NativeInitialBindingObservation struct {
+	Accepted                                   dborderowner.AcceptedOrder
+	Binding                                    dborderowner.Binding
+	Vault                                      vaultkv.Endpoint
+	Enrollment                                 databaseidentity.OpenBaoEnrollment
+	AssignmentID                               string
+	AssignmentGeneration, AssignmentRevision   int64
+	WorkloadServiceAccountID, WorkloadClientID string
+	WALGeneration                              uint64
+	ObservedAt, ValidUntil                     time.Time
+	ServerSPKISHA256                           [sha256.Size]byte
+}
+
+// ReadInitialBinding requires the same two live assignment and WAL observations
+// as Read. The physical route comes exclusively from the installed registry.
+func (a *NativePublicationAuthority) ReadInitialBinding(ctx context.Context, key dborderowner.Key) (NativeInitialBindingObservation, error) {
+	var none NativeInitialBindingObservation
+	if a == nil || a.expectedBinding == nil {
+		return none, dborderowner.ErrUnavailable
+	}
+	fact, err := a.readConfirmedOrder(ctx, key, a.readInitialOrder, true)
+	if err != nil {
+		return none, err
+	}
+	binding, err := a.expectedBinding(key)
+	addr := key.Scope.Address
+	source := databaseidentity.SourceID(key.Scope.InstallationID, addr.AccountID, addr.ProjectID, addr.ApplicationID, addr.EnvironmentID, key.RequestID)
+	if err != nil || !binding.Reference.Valid() || binding.LogicalVersion != "initial" || binding.Reference.Version != "1" ||
+		binding.SourceID != source || !strings.HasPrefix(binding.Reference.Path, a.profile.Vault.KVMount+"/data/") ||
+		!strings.HasSuffix(binding.Reference.Path, "/"+source) {
+		return none, dborderowner.ErrDenied
+	}
+	if ctx.Err() != nil || !time.Now().Before(fact.validUntil) {
+		return none, dborderowner.ErrUnavailable
+	}
+	current := fact.assignment
+	return NativeInitialBindingObservation{
+		Accepted: fact.order.Accepted, Binding: binding, Vault: a.profile.Vault, Enrollment: fact.enrollment,
+		AssignmentID: current.id, AssignmentGeneration: current.source.AssignmentGeneration,
+		AssignmentRevision: current.source.SpecRevision, WorkloadServiceAccountID: current.serviceAccountID,
+		WorkloadClientID: current.clientID, WALGeneration: fact.walGeneration,
+		ObservedAt: fact.observedAt, ValidUntil: fact.validUntil, ServerSPKISHA256: a.serverSPKI,
+	}, nil
+}
+
+type nativeProviderOrderReader func(context.Context, dborderowner.Key) (dborderowner.Order, store.WALApproval, error)
+
+type nativeConfirmedOrder struct {
+	order                  dborderowner.Order
+	assignment             nativePublicationAssignment
+	enrollment             databaseidentity.OpenBaoEnrollment
+	walGeneration          uint64
+	observedAt, validUntil time.Time
+}
+
+func (a *NativePublicationAuthority) readConfirmedOrder(ctx context.Context, key dborderowner.Key,
+	read nativeProviderOrderReader, initial bool,
+) (nativeConfirmedOrder, error) {
+	var none nativeConfirmedOrder
+	if ctx == nil || ctx.Err() != nil || read == nil || a.profile.ReadProvider == nil || a.profile.ReadTarget == nil {
 		return none, dborderowner.ErrUnavailable
 	}
 	if key.Scope != a.profile.Scope {
@@ -84,19 +168,23 @@ func (a *NativePublicationAuthority) Read(ctx context.Context, key dborderowner.
 	ctx, cancelIdentity := context.WithDeadline(ctx, identityUntil)
 	defer cancelIdentity()
 
-	order, approval, err := a.readOrder(ctx, key)
+	order, approval, err := read(ctx, key)
 	if err != nil {
 		return none, err
 	}
-	if approval.Generation == 0 || !a.matchesPublication(assignment.source, order) {
+	if approval.Generation == 0 || !a.matchesOrder(assignment.source, order, initial) {
 		return none, dborderowner.ErrDenied
+	}
+	resources := *order.Resources
+	var publication dborderowner.Publication
+	if !initial {
+		publication = *order.Publication
 	}
 	provider, err := a.profile.ReadProvider(ctx)
 	if err != nil {
 		return none, err
 	}
-	publication := *order.Publication
-	if !provider.Enrollment.Valid() || provider.Enrollment != publication.Enrollment {
+	if !provider.Enrollment.Valid() || !initial && provider.Enrollment != publication.Enrollment {
 		return none, dborderowner.ErrDenied
 	}
 	ctx, cancelProvider := context.WithDeadline(ctx, provider.ValidUntil)
@@ -105,7 +193,7 @@ func (a *NativePublicationAuthority) Read(ctx context.Context, key dborderowner.
 		return none, dborderowner.ErrUnavailable
 	}
 
-	confirmed, confirmedApproval, err := a.readOrder(ctx, key)
+	confirmed, confirmedApproval, err := read(ctx, key)
 	if ctx.Err() != nil {
 		return none, dborderowner.ErrUnavailable
 	}
@@ -126,7 +214,9 @@ func (a *NativePublicationAuthority) Read(ctx context.Context, key dborderowner.
 	}
 	ctx, cancelCurrent := context.WithDeadline(ctx, currentUntil)
 	defer cancelCurrent()
-	if !a.matchesPublication(current.source, confirmed) || confirmed.Accepted != order.Accepted || *confirmed.Publication != publication {
+	if !a.matchesOrder(current.source, confirmed, initial) || confirmed.Accepted != order.Accepted ||
+		*confirmed.Resources != resources || confirmed.ResourceEvidenceDigest != order.ResourceEvidenceDigest ||
+		!initial && *confirmed.Publication != publication {
 		return none, dborderowner.ErrDenied
 	}
 	observedAt := time.Now()
@@ -134,18 +224,17 @@ func (a *NativePublicationAuthority) Read(ctx context.Context, key dborderowner.
 	if ctx.Err() != nil || !observedAt.Before(until) {
 		return none, dborderowner.ErrUnavailable
 	}
-	return NativePublicationObservation{
-		Publication:              publication,
-		AssignmentID:             current.id,
-		AssignmentGeneration:     current.source.AssignmentGeneration,
-		AssignmentRevision:       current.source.SpecRevision,
-		WorkloadServiceAccountID: current.serviceAccountID,
-		WorkloadClientID:         current.clientID,
-		WALGeneration:            confirmedApproval.Generation,
-		ObservedAt:               observedAt.UTC(),
-		ValidUntil:               until.UTC(),
-		ServerSPKISHA256:         a.serverSPKI,
-	}, nil
+	return nativeConfirmedOrder{order: confirmed, assignment: current, enrollment: provider.Enrollment,
+		walGeneration: confirmedApproval.Generation, observedAt: observedAt.UTC(), validUntil: until.UTC()}, nil
+}
+
+func (a *NativePublicationAuthority) matchesOrder(source SourceOrder, order dborderowner.Order, initial bool) bool {
+	if !initial {
+		return a.matchesPublication(source, order)
+	}
+	return order.Publication == nil && order.Resources != nil && matchesAccepted(source, order.Accepted) &&
+		!order.Accepted.AcceptedAt.After(time.Now()) && workloaddelivery.ValidMaterialDigest(order.ResourceEvidenceDigest) &&
+		matchesScopedResources(a.profile.ClusterID, a.profile.ProviderNamespaceUID, *order.Resources)
 }
 
 type nativePublicationAssignment struct {

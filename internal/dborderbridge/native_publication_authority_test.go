@@ -194,3 +194,101 @@ func TestNativePublicationAuthorityJoinsFreshEvidence(t *testing.T) {
 		})
 	}
 }
+
+func TestNativeInitialBindingRequiresOneUnpublishedResourcePin(t *testing.T) {
+	for _, test := range []string{"ready", "unprovisioned", "concurrent publication", "new generation", "changed federation", "new resources", "wrong source", "expired provider", "failed WAL"} {
+		t.Run(test, func(t *testing.T) {
+			r, f, pair := registryFixture(t)
+			pin, err := r.Workload.pin()
+			if err != nil {
+				t.Fatal(err)
+			}
+			subject := "service_account:" + r.ControllerID
+			sources, err := projectTarget(f.target, pair.Scope, subject, pin)
+			if err != nil || len(sources) != 1 {
+				t.Fatalf("fixture target: %v", err)
+			}
+			key := sources[0].Key
+			admission, proof, err := f.Admit(t.Context(), sources[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			accepted, err := f.Accept(t.Context(), admission, proof)
+			if err != nil {
+				t.Fatal(err)
+			}
+			addr := key.Scope.Address
+			source := databaseidentity.SourceID(pair.Scope.InstallationID, addr.AccountID, addr.ProjectID, addr.ApplicationID, addr.EnvironmentID, key.RequestID)
+			binding := f.binding
+			binding.SourceID = source
+			binding.Reference.Path = f.vault.KVMount + "/data/active/" + source
+			order := dborderowner.Order{Accepted: accepted, Resources: &f.resources, ResourceEvidenceDigest: bridgeDigest}
+			approval := store.WALApproval{Generation: 17, Standby: "current-standby"}
+			enrollment := databaseidentity.OpenBaoEnrollment{Generation: bridgeAttempt, NamespaceID: "provider", MountAccessor: "kv_provider"}
+			until := time.Now().Add(time.Second)
+			var reads, providers, bindings int
+			a := &NativePublicationAuthority{installation: pin, subject: subject, serverSPKI: sha256.Sum256([]byte("OpenBao")),
+				profile: NativeDatabaseProviderProfileSession{Scope: pair.Scope, ClusterID: f.resources.ClusterID, ProviderNamespaceUID: f.resources.NamespaceUID,
+					Vault: f.vault, ReadTarget: r.ReadTarget, ReadProvider: func(ctx context.Context) (NativeDatabaseProviderObservation, error) {
+						providers++
+						switch test {
+						case "concurrent publication":
+							order.Publication = &dborderowner.Publication{}
+						case "new generation":
+							approval.Generation++
+						case "changed federation":
+							f.target.LiveWorkloadIdentity.ServiceAccountId = "sva00000000000000007"
+						case "new resources":
+							order.Resources.DatabaseUID = "00000000-0000-4000-8000-000000000098"
+						case "expired provider":
+							until = time.Now().Add(-time.Second)
+						}
+						return NativeDatabaseProviderObservation{Enrollment: enrollment, ValidUntil: until}, ctx.Err()
+					}},
+				readInitialOrder: func(ctx context.Context, asked dborderowner.Key) (dborderowner.Order, store.WALApproval, error) {
+					if asked != key {
+						t.Fatal("unexpected order")
+					}
+					reads++
+					if test == "unprovisioned" {
+						order.Resources = nil
+					}
+					if test == "failed WAL" && reads == 2 {
+						return dborderowner.Order{}, store.WALApproval{}, dborderowner.ErrUnavailable
+					}
+					return order, approval, ctx.Err()
+				},
+				expectedBinding: func(asked dborderowner.Key) (dborderowner.Binding, error) {
+					if asked != key {
+						t.Fatal("unexpected binding")
+					}
+					bindings++
+					if test == "wrong source" {
+						binding.SourceID = "wrong"
+					}
+					return binding, nil
+				},
+			}
+			started := time.Now()
+			got, err := a.ReadInitialBinding(t.Context(), key)
+			if test != "ready" {
+				if err == nil || got != (NativeInitialBindingObservation{}) {
+					t.Fatalf("unexpected initial binding: %+v, %v", got, err)
+				}
+				if test != "wrong source" && bindings != 0 {
+					t.Fatal("looked up a binding after losing authority")
+				}
+				return
+			}
+			if err != nil || reads != 2 || providers != 1 || bindings != 1 || got.Accepted != accepted || got.Enrollment != enrollment ||
+				got.Vault != f.vault || got.Binding != binding || got.WALGeneration != approval.Generation || got.ObservedAt.Before(started) ||
+				!got.ValidUntil.Equal(until) || got.WorkloadServiceAccountID != f.target.LiveWorkloadIdentity.ServiceAccountId ||
+				got.WorkloadClientID != f.target.LiveWorkloadIdentity.ClientId || got.ServerSPKISHA256 != a.serverSPKI {
+				t.Fatalf("lost initial binding evidence: %+v, %v", got, err)
+			}
+			if _, err := a.Read(t.Context(), key); !errors.Is(err, dborderowner.ErrUnavailable) {
+				t.Fatal("initial reader could read a publication")
+			}
+		})
+	}
+}

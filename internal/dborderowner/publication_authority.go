@@ -15,10 +15,26 @@ import (
 // same read boundary on the active Environment-scoped writer. The approval
 // is returned only after the independent WAL authority confirms the boundary.
 func (s *Store) FindProviderPublication(ctx context.Context, key Key) (Order, store.WALApproval, error) {
-	return s.findProviderPublication(ctx, key, false)
+	return s.readProviderOrder(ctx, key, publishedOrder)
 }
 
-func (s *Store) findProviderPublication(ctx context.Context, key Key, metadataOnly bool) (Order, store.WALApproval, error) {
+// FindInitialBindingOrder is available only on the scoped effect writer.
+// The accepted order must already have its provider resources pinned. Once
+// publication commits the first-write authority can no longer be observed.
+func (s *Store) FindInitialBindingOrder(ctx context.Context, key Key) (Order, store.WALApproval, error) {
+	return s.readProviderOrder(ctx, key, initialBindingOrder)
+}
+
+type providerOrderRead uint8
+
+const (
+	publishedOrder providerOrderRead = iota
+	publishedMetadata
+	initialBindingOrder
+)
+
+func (s *Store) readProviderOrder(ctx context.Context, key Key, mode providerOrderRead) (Order, store.WALApproval, error) {
+	metadataOnly := mode == publishedMetadata
 	if s == nil || s.pool == nil || ctx == nil || ctx.Err() != nil || !s.config.EnvironmentScoped {
 		return Order{}, store.WALApproval{}, ErrUnavailable
 	}
@@ -48,7 +64,15 @@ func (s *Store) findProviderPublication(ctx context.Context, key Key, metadataOn
 		if err != nil {
 			return false, err
 		}
-		found, approval = order.Publication != nil, opened
+		switch mode {
+		case publishedOrder, publishedMetadata:
+			found = order.Publication != nil
+		case initialBindingOrder:
+			found = order.Resources != nil && order.Publication == nil
+		default:
+			return false, ErrInvalid
+		}
+		approval = opened
 		return true, nil
 	})
 	if err != nil || ctx.Err() != nil {

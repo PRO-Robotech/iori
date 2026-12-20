@@ -77,7 +77,7 @@ func (m *OpenBaoBindingLeaseManager) activateDatabaseData(ctx context.Context, o
 	if guard == nil {
 		order, err = owner.store.Find(ctx, key)
 	} else {
-		order, approval, err = owner.store.findProviderPublication(ctx, key, true)
+		order, approval, err = owner.store.readProviderOrder(ctx, key, publishedMetadata)
 	}
 	if err != nil {
 		return err

@@ -28,7 +28,10 @@ type activeDatabaseWriterSessions struct {
 	current        *activeDatabaseWriterSession
 }
 
+type readInitialDatabaseOrder func(context.Context, dborderowner.Key) (dborderbridge.NativeInitialBindingObservation, error)
+
 type activeDatabaseWriterSession struct {
+	readInitial     readInitialDatabaseOrder
 	profile         dborderbridge.NativeDatabaseProviderProfileSession
 	readPublication func(context.Context, dborderowner.Key) (dborderbridge.NativePublicationObservation, error)
 	activate        activateScopedDatabasePublication
@@ -69,7 +72,7 @@ func (r *activeDatabaseWriterRegistration) register(ctx context.Context, owner *
 				return nil, err
 			}
 		}
-		return r.sessions.registerWriter(ctx, authority.ProviderProfile(), authority.Read, activate)
+		return r.sessions.registerOwner(ctx, authority.ProviderProfile(), authority.Read, authority.ReadInitialBinding, activate)
 	}
 	session, err := owner.ProviderProfileSession(config, r.probe, r.vaultAudience)
 	if err != nil {
@@ -91,13 +94,20 @@ func (s *activeDatabaseWriterSessions) registerWithPublication(ctx context.Conte
 func (s *activeDatabaseWriterSessions) registerWriter(ctx context.Context, profile dborderbridge.NativeDatabaseProviderProfileSession,
 	readPublication func(context.Context, dborderowner.Key) (dborderbridge.NativePublicationObservation, error), activate activateScopedDatabasePublication,
 ) (func(), error) {
+	return s.registerOwner(ctx, profile, readPublication, nil, activate)
+}
+
+func (s *activeDatabaseWriterSessions) registerOwner(ctx context.Context, profile dborderbridge.NativeDatabaseProviderProfileSession,
+	readPublication func(context.Context, dborderowner.Key) (dborderbridge.NativePublicationObservation, error),
+	readInitial readInitialDatabaseOrder, activate activateScopedDatabasePublication,
+) (func(), error) {
 	if s == nil || ctx == nil || !validDatabaseMetadataScope(profile.Scope) || !jwsv1.ValidID(profile.TargetID) ||
 		!spec.ValidComponentID(profile.ComponentID) || !jwsv1.ValidID(profile.ClusterID) || profile.VaultAudience == "" ||
 		!jwsv1.ValidJTI(profile.ProviderNamespaceUID) || profile.Vault.Validate() != nil ||
 		profile.ReadTarget == nil || profile.ConfirmWriter == nil || profile.ReadProvider == nil {
 		return nil, dborderowner.ErrInvalid
 	}
-	if profile.Scope.InstallationID != s.installationID || (activate != nil && readPublication == nil) {
+	if profile.Scope.InstallationID != s.installationID || ((activate != nil || readInitial != nil) && readPublication == nil) {
 		return nil, dborderowner.ErrDenied
 	}
 	until, bounded := ctx.Deadline()
@@ -121,7 +131,7 @@ func (s *activeDatabaseWriterSessions) registerWriter(ctx context.Context, profi
 		return nil, dborderowner.ErrConflict
 	}
 	lifetime, cancel := context.WithCancel(ctx)
-	entry := &activeDatabaseWriterSession{profile: profile, readPublication: readPublication, activate: activate, publicationID: publicationID,
+	entry := &activeDatabaseWriterSession{profile: profile, readPublication: readPublication, readInitial: readInitial, activate: activate, publicationID: publicationID,
 		lifetime: lifetime, cancel: cancel, until: until}
 	s.current = entry
 	return sync.OnceFunc(func() {

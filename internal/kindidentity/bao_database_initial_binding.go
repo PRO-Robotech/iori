@@ -26,8 +26,11 @@ type DatabaseInitialBindingEnrollment struct {
 }
 
 type DatabaseInitialBindingConfirmation struct {
-	Assignment DatabaseEnrollmentConfirmation
-	Enrollment DatabaseInitialBindingEnrollment
+	// Keep the writer lifetime separate from the pre-writer assignment used
+	// by the Kubernetes enrollment logins.
+	WriterSessionID string
+	Assignment      DatabaseEnrollmentConfirmation
+	Enrollment      DatabaseInitialBindingEnrollment
 }
 
 // Confirm reads the exact accepted order and current declaration, federated
@@ -90,7 +93,8 @@ func reconcileDatabaseInitialBinding(ctx context.Context, cfg DatabaseInitialBin
 	}
 	confirm := func(ctx context.Context) (DatabaseEnrollmentConfirmation, error) {
 		current, err := confirmDatabaseInitialBinding(ctx, cfg.Confirm, key)
-		if err != nil || !current.Assignment.sameAssignment(before.Assignment) || current.Enrollment != before.Enrollment {
+		if err != nil || current.WriterSessionID != before.WriterSessionID ||
+			!current.Assignment.sameAssignment(before.Assignment) || current.Enrollment != before.Enrollment {
 			return DatabaseEnrollmentConfirmation{}, dborderowner.ErrUnavailable
 		}
 		return current.Assignment, nil
@@ -185,13 +189,10 @@ func confirmDatabaseInitialBinding(ctx context.Context, confirm DatabaseInitialB
 	if err != nil || ctx.Err() != nil {
 		return none, errors.Join(dborderowner.ErrUnavailable, err)
 	}
-	order, assignment := fact.Enrollment.Order, fact.Assignment
-	if order.Key != key || !assignment.ValidEnrollment(key.Scope, fact.Enrollment.OpenBao.Generation, started, now) ||
-		order.AssignmentGeneration > assignment.AssignmentGeneration || order.SpecRevision > assignment.AssignmentRevision ||
-		order.AcceptedAt.After(now) {
+	if !fact.valid(key, started, now) {
 		return none, dborderowner.ErrDenied
 	}
-	fact.Enrollment.Order.AcceptedAt = order.AcceptedAt.UTC()
+	fact.Enrollment.Order.AcceptedAt = fact.Enrollment.Order.AcceptedAt.UTC()
 	return fact, nil
 }
 

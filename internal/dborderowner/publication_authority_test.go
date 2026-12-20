@@ -51,6 +51,25 @@ func TestFindProviderPublicationConfirmsExactWALPostgres(t *testing.T) {
 		approval != (store.WALApproval{}) || boundary.confirmed.Generation != 41 {
 		t.Fatalf("unpublished order produced a result or skipped WAL: %+v, %+v, %v", got, approval, err)
 	}
+	assertInitial := func(expected error) {
+		t.Helper()
+		boundary.confirmed = store.WALApproval{}
+		got, approval, err := owner.FindInitialBindingOrder(ctx, order.Key)
+		if !errors.Is(err, expected) || boundary.confirmed.Generation != 41 {
+			t.Fatalf("initial binding: expected %v with WAL confirmation, got %v, %+v", expected, err, boundary.confirmed)
+		}
+		if expected != nil {
+			if got != (Order{}) || approval != (store.WALApproval{}) {
+				t.Fatal("exposed an ineligible initial binding")
+			}
+			return
+		}
+		if got.Accepted.Key != order.Key || got.Accepted.AttemptID != order.AttemptID || got.Accepted.DecisionID != order.DecisionID ||
+			got.Resources == nil || got.Publication != nil || approval != boundary.confirmed {
+			t.Fatal("lost initial binding or its WAL approval")
+		}
+	}
+	assertInitial(ErrNotFound)
 	resources := Resources{ClusterID: owner.config.ClusterID, NamespaceUID: owner.config.NamespaceUID,
 		DatabaseClusterUID: effectTestUID(110), DatabaseUID: effectTestUID(111), RuntimeRoleUID: effectTestUID(112)}
 	attested := ResourceAttestation{Key: order.Key, AttemptID: order.AttemptID, Resources: resources}
@@ -59,6 +78,10 @@ func TestFindProviderPublicationConfirmsExactWALPostgres(t *testing.T) {
 	if _, err := owner.pinResources(ctx, attested, []byte("fixture"), guard); err != nil {
 		t.Fatal(err)
 	}
+	assertInitial(nil)
+	boundary.reject = true
+	assertInitial(ErrUnavailable)
+	boundary.reject = false
 	binding, err := owner.ExpectedBinding(order.Key)
 	if err != nil {
 		t.Fatal(err)
@@ -68,6 +91,7 @@ func TestFindProviderPublicationConfirmsExactWALPostgres(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	assertInitial(ErrNotFound)
 	boundary.confirmed = store.WALApproval{}
 	if got, approval, err := owner.FindProviderPublication(ctx, order.Key); err != nil || got.Publication == nil || *got.Publication != publication ||
 		approval.Generation != 41 || approval != boundary.confirmed {
@@ -80,6 +104,9 @@ func TestFindProviderPublicationConfirmsExactWALPostgres(t *testing.T) {
 		t.Fatalf("rejected WAL yielded publication data: %+v, %+v, %v", got, approval, err)
 	}
 	foreign := Key{Scope: peer.config.Scope, RequestID: order.Key.RequestID}
+	if got, approval, err := owner.FindInitialBindingOrder(ctx, foreign); !errors.Is(err, ErrDenied) || got != (Order{}) || approval != (store.WALApproval{}) {
+		t.Fatal("initial binding reader accepted a neighboring scope")
+	}
 	if got, approval, err := owner.FindProviderPublication(ctx, foreign); !errors.Is(err, ErrDenied) || got != (Order{}) || approval != (store.WALApproval{}) {
 		t.Fatalf("reader accepted a neighboring scope: %+v, %+v, %v", got, approval, err)
 	}

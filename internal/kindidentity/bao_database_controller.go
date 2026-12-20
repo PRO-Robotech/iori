@@ -118,7 +118,7 @@ func (p baoDatabaseControllerProfile) reconcileEnrollment(ctx context.Context, k
 	if p.CertManagerUID == "" || p.ProxyUID == "" {
 		return errors.New("OpenBao database publication Kubernetes identities unavailable")
 	}
-	return p.reconcilePublications(ctx, setup, transport, tokens, receipt, keys)
+	return p.reconcilePublications(ctx, setup, transport, tokens, initial, receipt, keys)
 }
 
 func (p baoDatabaseControllerProfile) installEnrollment(ctx context.Context, setup *DatabaseEnrollmentReconcileConfig,
@@ -153,7 +153,7 @@ func (p baoDatabaseControllerProfile) installEnrollment(ctx context.Context, set
 }
 
 func (p baoDatabaseControllerProfile) reconcilePublications(ctx context.Context, setup DatabaseEnrollmentReconcileConfig, transport ownerhttp.Config,
-	tokens *BaoDatabaseEnrollmentTokenSource, enrollment DatabaseEnrollmentReceipt, keys []dborderowner.Key,
+	tokens *BaoDatabaseEnrollmentTokenSource, assignment DatabaseEnrollmentConfirmation, enrollment DatabaseEnrollmentReceipt, keys []dborderowner.Key,
 ) error {
 	confirm, err := NewBaoDatabasePublicationConfirmationClient(enrollment.Scope, transport)
 	if err != nil {
@@ -163,12 +163,26 @@ func (p baoDatabaseControllerProfile) reconcilePublications(ctx context.Context,
 	if err != nil {
 		return errBaoDatabaseControllerProfile
 	}
+	var initial DatabaseInitialBindingConfirmationSource
+	if enrollment.Version == DatabaseEnrollmentKubernetesVersion {
+		source, err := NewBaoDatabaseInitialBindingClient(enrollment, transport, setup.ServerSPKISHA256, setup.OpenBaoOrigin, p.VaultPathPrefix)
+		if err != nil {
+			return errBaoDatabaseControllerProfile
+		}
+		initial = func(ctx context.Context, key dborderowner.Key) (DatabaseInitialBindingConfirmation, error) {
+			fact, err := source(ctx, key)
+			if err != nil || !fact.Assignment.sameAssignment(assignment) {
+				return DatabaseInitialBindingConfirmation{}, dborderowner.ErrUnavailable
+			}
+			return fact, nil
+		}
+	}
 	var failure error
 	for _, key := range keys {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		err := p.reconcilePublication(ctx, setup, tokens, enrollment, key, confirm, activate)
+		err := p.reconcilePublication(ctx, setup, tokens, enrollment, key, initial, confirm, activate)
 		if err != nil && (failure == nil || errors.Is(failure, ErrBaoDatabaseCertificatePending)) {
 			failure = err
 		}
@@ -178,10 +192,26 @@ func (p baoDatabaseControllerProfile) reconcilePublications(ctx context.Context,
 
 func (p baoDatabaseControllerProfile) reconcilePublication(ctx context.Context, setup DatabaseEnrollmentReconcileConfig,
 	tokens *BaoDatabaseEnrollmentTokenSource, enrollment DatabaseEnrollmentReceipt, key dborderowner.Key,
+	beforePublication DatabaseInitialBindingConfirmationSource,
 	confirm func(context.Context, dborderowner.Key) (BaoDatabaseDataPKIConfirmation, error),
 	activate func(context.Context, BaoDatabasePublicationReceipt) error,
 ) error {
 	initial, err := confirm(ctx, key)
+	if err != nil && beforePublication != nil && enrollment.Version == DatabaseEnrollmentKubernetesVersion {
+		// Absence of a publication is not permission to provision the first
+		// write. This route independently verifies the pinned order twice,
+		// including the absence of a concurrent publication at each boundary.
+		_, err := ReconcileBaoDatabaseInitialBinding(ctx, DatabaseInitialBindingReconcileConfig{
+			OpenBaoOrigin: setup.OpenBaoOrigin, VaultPathPrefix: p.VaultPathPrefix,
+			TLSCA: setup.TLSCA, ServerSPKISHA256: setup.ServerSPKISHA256, Tokens: tokens, Confirm: beforePublication,
+		}, key)
+		if err != nil {
+			return errors.New("OpenBao database initial binding unconfirmed")
+		}
+		// The writer still has to publish the verified KV version. Data PKI
+		// and activation require a later observation of that publication.
+		return nil
+	}
 	if err != nil || !p.matchesPublicationEnrollment(initial, enrollment, key) {
 		return errors.New("OpenBao database publication confirmation unavailable")
 	}

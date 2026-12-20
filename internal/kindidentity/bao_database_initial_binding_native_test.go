@@ -146,7 +146,9 @@ func TestOpenBaoNativeDatabaseInitialBindingEnrollment(t *testing.T) {
 				return DatabaseInitialBindingConfirmation{}, dborderowner.ErrDenied
 			}
 			assignment, err := confirmScope(ctx, asked.Scope, entry.OpenBao.Generation)
-			return DatabaseInitialBindingConfirmation{Assignment: assignment, Enrollment: entry}, err
+			assignment.WorkloadServiceAccountID = "sva00000000000000001"
+			assignment.WorkloadClientID = "soc00000000000000001"
+			return DatabaseInitialBindingConfirmation{WriterSessionID: kindPKITestID(27), Assignment: assignment, Enrollment: entry}, err
 		}}
 	tokenSource := func(reader, writer DatabaseEnrollmentKubernetesRole, confirm func(context.Context) (DatabaseEnrollmentConfirmation, error)) DatabaseEnrollmentKubernetesJWT {
 		return func(ctx context.Context, role, audience string, before DatabaseEnrollmentConfirmation) (string, time.Time, error) {
