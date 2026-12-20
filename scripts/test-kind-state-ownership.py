@@ -366,9 +366,10 @@ class KindStateOwnershipTests(NATIVE["KindNativeDatabaseRenderTests"]):
         self.server.documents[f"/api/v1/namespaces/prt-zot/configmaps/{name}"] = FIXTURE["publication"](
             "prt-zot", "zot", name, {"carrier-digest": digest})
 
-    def render(self, domain, *, values=None, error=None, release=None, flags=()):
+    def render(self, domain, *, values=None, error=None, release=None, flags=(),
+               release_version=FIXTURE["charts"].CURRENT_RELEASE_VERSION):
         item = FIXTURE["PLAN"][domain]
-        archive = FIXTURE["charts"].package(FIXTURE["SOURCE"], item)
+        archive = FIXTURE["charts"].package(FIXTURE["SOURCE"], item, release_version=release_version)
         result = render_fixture_namespace_chart(self, item, archive, {"adapterImage": FIXTURE["IMAGE"], **(values or {})},
                                                  release=release, flags=flags)
         if error is not None:

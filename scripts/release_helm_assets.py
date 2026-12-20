@@ -661,6 +661,8 @@ CNPG_KIND_QUALIFICATION_CAPTURE_MIGRATION = "20261220224000_cnpg_kind_qualificat
 CNPG_KIND_QUALIFICATION_CAPTURE_MIGRATION_SHA256 = "36023155dd2dda3669bf53155857401ea812cf0e8f2a7868f7bc23ef331904a8"
 DATABASE_PUBLICATION_ACTIVATIONS_MIGRATION = "20261220225000_database_publication_activations.sql"
 DATABASE_PUBLICATION_ACTIVATIONS_MIGRATION_SHA256 = "0255f4f0a7c387512b7d2208acafccb107110665231f9969004e0a2474ce760e"
+DATABASE_PUBLICATION_READS_MIGRATION = "20261220232000_database_publication_reads.sql"
+DATABASE_PUBLICATION_READS_MIGRATION_SHA256 = "dc52cb610da1cc84db1fac335bf2d4fe09995cc435b9a043b5dffe00443590f8"
 V60_TRUST_MANAGER = ("quay.io/jetstack/trust-manager", "783afe31d39f122a811b96ac3aedab9f358488088df21622ae5b057b4a38b5c2")
 V60_HELM_ADDITIONS = (
     "deploy/iori/tests/trust_manager_fixture.py",
@@ -783,7 +785,9 @@ def verify_release_migration_tail(names, digest, version):
                  (CNPG_KIND_QUALIFICATION_CAPTURE_MIGRATION, CNPG_KIND_QUALIFICATION_CAPTURE_MIGRATION_SHA256,
                   "Kind CNPG qualification capture"),
                  (DATABASE_PUBLICATION_ACTIVATIONS_MIGRATION, DATABASE_PUBLICATION_ACTIVATIONS_MIGRATION_SHA256,
-                  "database publication activation"))
+                  "database publication activation"),
+                 (DATABASE_PUBLICATION_READS_MIGRATION, DATABASE_PUBLICATION_READS_MIGRATION_SHA256,
+                  "database publication reads"))
         missing = "release requires these final migrations in order: " + ", ".join(name for name, _, _ in pins)
     if tuple(names[-len(pins):]) != tuple(name for name, _, _ in pins):
         raise ValueError(missing)

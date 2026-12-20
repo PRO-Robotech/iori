@@ -267,8 +267,9 @@ class KindDatabaseInstallNetworkTests(cnpg.KindCNPGChartTests):
         target = listener["targetPort"]
         port = target
         if isinstance(target, str):
-            port, = [p["containerPort"] for c in recipient_pod["spec"]["template"]["spec"]["containers"]
-                     for p in c.get("ports", []) if p.get("name") == target]
+            pod = recipient_pod["spec"]["template"]["spec"]
+            serving = pod["containers"] + [c for c in pod.get("initContainers", []) if c.get("restartPolicy") == "Always"]
+            port, = [p["containerPort"] for c in serving for p in c.get("ports", []) if p.get("name") == target]
         if sender_policy is not None:
             self.assertTrue(permits_pod(sender_policy, "egress", sender_namespace, recipient_namespace, labels(recipient_pod), port, target),
                             f"missing egress from {sender_pod['metadata']['name']} to {service['metadata']['name']} TCP {port}")
@@ -303,9 +304,12 @@ class KindDatabaseInstallNetworkTests(cnpg.KindCNPGChartTests):
         self.assertFalse(any(kind == "NetworkPolicy" and doc["metadata"].get("namespace", "prt-iori") == "prt-iori"
                              and "Egress" in doc["spec"].get("policyTypes", []) and selects(doc["spec"]["podSelector"], labels(api))
                              for (kind, _), doc in iori.items()))
-        for sender_ns, sender, policy in (("prt-iori", proxy, proxy_policy), ("prt-iori", api, None),
-                                          ("prt-openbao", platform, platform_policy)):
-            self.assert_path(sender_ns, sender, policy, "prt-iori", controller, controller_policy, directory, 20443)
+        for sender, policy in ((proxy, proxy_policy), (api, None)):
+            self.assert_path("prt-iori", sender, policy, "prt-iori", controller, controller_policy, directory, 20443)
+        self.assertFalse(permits_pod(platform_policy, "egress", "prt-openbao", "prt-iori", labels(controller), 20443))
+        self.assertFalse(permits_pod(controller_policy, "ingress", "prt-iori", "prt-openbao", labels(platform), 20443))
+        self.assert_path("prt-openbao", platform, platform_policy, "prt-iori", api, api_policy,
+                         iori["Service", "iori-api-projection"], 11443)
         self.assert_path("prt-iori", controller, controller_policy, "prt-iori", proxy, proxy_policy,
                          iori["Service", "iori-vault-workload-route"], 19443)
         self.assertFalse(permits_pod(platform_policy, "ingress", "prt-openbao", "prt-iori", labels(controller), 20447))
