@@ -204,6 +204,44 @@ func (r InstallationRegistry) ReconcileEnrollment(ctx context.Context, address s
 func (r InstallationRegistry) ConfirmEnrollment(ctx context.Context, enrollment ConfirmedScopeEnrollment,
 	config *pgxpool.Config, wal store.WALAuthority,
 ) error {
+	return r.withEnrollmentReadback(ctx, enrollment, config, wal,
+		func(ctx context.Context, registrar *dborderowner.ScopeRegistrar, proof []byte) error {
+			approval, err := registrar.ConfirmEnrolled(ctx, enrollment.Enrollment, proof)
+			if err != nil {
+				return err
+			}
+			if approval.Generation == 0 || approval != enrollment.Approval {
+				return dborderowner.ErrUnavailable
+			}
+			return nil
+		})
+}
+
+// ConfirmOpenBaoEnrollmentGeneration returns the provider-assigned UUID of the
+// exact live pair after independent WAL confirmation and a fresh target check.
+func (r InstallationRegistry) ConfirmOpenBaoEnrollmentGeneration(ctx context.Context, enrollment ConfirmedScopeEnrollment,
+	config *pgxpool.Config, wal store.WALAuthority,
+) (string, error) {
+	var generation string
+	err := r.withEnrollmentReadback(ctx, enrollment, config, wal,
+		func(ctx context.Context, registrar *dborderowner.ScopeRegistrar, proof []byte) error {
+			var err error
+			generation, err = registrar.ConfirmOpenBaoEnrollmentGeneration(ctx, enrollment.Enrollment, proof, enrollment.Approval)
+			if err != nil {
+				return err
+			}
+			_, err = r.ReadBoundTarget(ctx, enrollment.Binding)
+			return err
+		})
+	if err != nil {
+		return "", err
+	}
+	return generation, nil
+}
+
+func (r InstallationRegistry) withEnrollmentReadback(ctx context.Context, enrollment ConfirmedScopeEnrollment,
+	config *pgxpool.Config, wal store.WALAuthority, read func(context.Context, *dborderowner.ScopeRegistrar, []byte) error,
+) error {
 	binding, err := r.observe(ctx, enrollment.Binding.Scope)
 	if err != nil {
 		return err
@@ -222,14 +260,7 @@ func (r InstallationRegistry) ConfirmEnrollment(ctx context.Context, enrollment 
 		return err
 	}
 	defer registrar.Close()
-	approval, err := registrar.ConfirmEnrolled(ctx, enrollment.Enrollment, proof)
-	if err != nil {
-		return err
-	}
-	if approval.Generation == 0 || approval != enrollment.Approval {
-		return dborderowner.ErrUnavailable
-	}
-	return nil
+	return read(ctx, registrar, proof)
 }
 
 func (r InstallationRegistry) openRegistrar(ctx context.Context, binding InstallationScopeBinding, config *pgxpool.Config,

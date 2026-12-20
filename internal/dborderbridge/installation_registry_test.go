@@ -108,6 +108,9 @@ func TestInstallationRegistryKeepsOwnerOnExactConfirmedAssignment(t *testing.T) 
 				if err := registry.ConfirmEnrollment(t.Context(), confirmed, nil, nil); !errors.Is(err, tc.want) {
 					t.Fatalf("changed authority reached registrar: %v", err)
 				}
+				if id, err := registry.ConfirmOpenBaoEnrollmentGeneration(t.Context(), confirmed, nil, nil); id != "" || !errors.Is(err, tc.want) {
+					t.Fatalf("changed authority reached the OpenBao generation reader: %v", err)
+				}
 			}
 		})
 	}

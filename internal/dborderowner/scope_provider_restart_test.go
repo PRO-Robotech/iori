@@ -10,9 +10,11 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/PRO-Robotech/iori/internal/jwsv1"
 )
 
-func TestDatabaseOrderScopeProviderPostgresRestart(t *testing.T) {
+func TestDatabaseOrderScopeProviderRestartPostgres(t *testing.T) {
 	bin := os.Getenv("IORI_SCOPE_PROVIDER_RESTART_BINDIR")
 	if bin == "" {
 		t.Skip("requires PostgreSQL 18 executables (IORI_SCOPE_PROVIDER_RESTART_BINDIR)")
@@ -92,6 +94,11 @@ func TestDatabaseOrderScopeProviderPostgresRestart(t *testing.T) {
 	defer registrar.Close()
 	pair, err := registrar.Allocate(ctx, scope)
 	providerTestError(t, err, nil)
+	var allocated string
+	err = f.dba.QueryRow(ctx, `SELECT openbao_enrollment_generation::text FROM iori_db_order.scope_provider_pairs`).Scan(&allocated)
+	if err != nil || !jwsv1.ValidJTI(allocated) {
+		t.Fatalf("missing generation before PostgreSQL restart: %v", err)
+	}
 	registrar.Close()
 
 	run("pg_ctl", "-D", data, "-l", log, "-w", "-t", "15", "-m", "fast", "-o", pgOptions, "restart")
@@ -104,7 +111,14 @@ func TestDatabaseOrderScopeProviderPostgresRestart(t *testing.T) {
 	providerTestError(t, err, nil)
 	defer restarted.Close()
 	providerTestConcurrentAllocation(t, restarted, scope, pair)
-	providerTestError(t, restarted.Enroll(ctx, pair, []byte("verified fixture enrollment")), nil)
+	proof := []byte("verified fixture enrollment")
+	providerTestError(t, restarted.Enroll(ctx, pair, proof), nil)
+	approval, err := restarted.ConfirmEnrolled(ctx, pair, proof)
+	providerTestError(t, err, nil)
+	persisted, err := restarted.ConfirmOpenBaoEnrollmentGeneration(ctx, pair, proof, approval)
+	if err != nil || persisted != allocated {
+		t.Fatalf("OpenBao enrollment generation changed after PostgreSQL restart: %v", err)
+	}
 	reader := f.connect(pair.Reader.Name, f.database)
 	assertEnrollmentScope(t, reader, scope, true)
 }

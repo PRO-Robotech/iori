@@ -25,6 +25,9 @@ import (
 //go:embed scope_provider.sql
 var scopeProviderSQL string
 
+//go:embed scope_provider_openbao_generation.sql
+var scopeProviderOpenBaoGenerationSQL string
+
 func TestScopeProviderLoginNames(t *testing.T) {
 	scope := enrollmentTestScope(1)
 	writer, reader, err := ScopeProviderLoginNames(scope, 1)
@@ -482,6 +485,10 @@ func assertScopeProviderCredentialState(t *testing.T, dba *pgx.Conn, login Scope
 }
 
 func installScopeProviderFixture(f *enrollmentFixture, installation string) {
+	installScopeProviderFixtureSQL(f, installation, scopeProviderSQL, scopeProviderOpenBaoGenerationSQL)
+}
+
+func installScopeProviderFixtureSQL(f *enrollmentFixture, installation string, scripts ...string) {
 	f.t.Helper()
 	ctx := f.t.Context()
 
@@ -493,8 +500,10 @@ func installScopeProviderFixture(f *enrollmentFixture, installation string) {
 	if _, err := tx.Exec(ctx, `SELECT pg_catalog.set_config('iori.database_order_installation_id',$1,true)`, installation); err != nil {
 		f.t.Fatal(err)
 	}
-	if _, err := tx.Exec(ctx, scopeProviderSQL, pgx.QueryExecModeSimpleProtocol); err != nil {
-		f.t.Fatal(err)
+	for _, script := range scripts {
+		if _, err := tx.Exec(ctx, script, pgx.QueryExecModeSimpleProtocol); err != nil {
+			f.t.Fatal(err)
+		}
 	}
 	if err := tx.Commit(ctx); err != nil {
 		f.t.Fatal(err)

@@ -118,6 +118,12 @@ func (r *ScopeRegistrar) Enroll(ctx context.Context, enrollment ScopeEnrollment,
 // rejects any attempt to insert a missing enrollment. Read Committed lets
 // the function observe changes committed before it acquires the lifecycle lock.
 func (r *ScopeRegistrar) ConfirmEnrolled(ctx context.Context, enrollment ScopeEnrollment, proof []byte) (store.WALApproval, error) {
+	return r.confirmEnrolled(ctx, enrollment, proof, nil)
+}
+
+func (r *ScopeRegistrar) confirmEnrolled(ctx context.Context, enrollment ScopeEnrollment, proof []byte,
+	read func(context.Context, pgx.Tx, store.WALApproval) error,
+) (store.WALApproval, error) {
 	fingerprint, deadline, err := r.scopeEnrollmentEvidence(ctx, enrollment, proof, r.verifyEnrollment)
 	if err != nil {
 		return store.WALApproval{}, err
@@ -129,6 +135,9 @@ func (r *ScopeRegistrar) ConfirmEnrolled(ctx context.Context, enrollment ScopeEn
 	err = store.WithWALApproval(ctx, r.registry.pool, r.registry.wal, pgx.ReadCommitted, pgx.ReadOnly,
 		func(tx pgx.Tx, opened store.WALApproval) (bool, error) {
 			outcome = changeScopeEnrollment(ctx, tx, enrollment, false, fingerprint)
+			if outcome == nil && read != nil {
+				outcome = read(ctx, tx, opened)
+			}
 			if confirmRegistryOutcome(outcome) {
 				approval = opened
 				return true, nil
