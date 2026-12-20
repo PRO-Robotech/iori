@@ -30,7 +30,7 @@ import (
 
 const (
 	cnpgNetworkGuardName       = "iori-cnpg-workload-ingress"
-	cnpgNetworkGuardSpecSHA256 = "c92dce4154101081a66b78c2e4b39b17a7c7d65c233e36d9232c09c8659f364c"
+	cnpgNetworkGuardSpecSHA256 = "d5c7f75df74ce810fe3f45ce8659aec63c41dd71fa6074019679fb69a7512924"
 	cnpgNetworkObjectLimit     = 128 << 10
 	cnpgNetworkPageLimit       = 4 << 20
 )
