@@ -865,6 +865,9 @@ spec:
             - {name: material, mountPath: {{ $mount | quote }}, readOnly: true}
             {{- if $workloadJournal }}
             - {name: workload-journal, mountPath: {{ $journalMount | quote }}, readOnly: true}
+            {{- if hasKey $journalConnections "ledger.dsn" }}
+            - {name: job-ledger, mountPath: "/var/run/iori/job-ledger", readOnly: true}
+            {{- end }}
             {{- if $localWorkloadPlan }}
             - {name: workload-plan-journal, mountPath: {{ $planJournalMount | quote }}, readOnly: true}
             {{- end }}
@@ -914,6 +917,9 @@ spec:
               {{- $baoMaterials.sources | toYaml | nindent 14 }}
         {{- if $workloadJournal }}
         {{- include "iori.assignmentBaoJournalVolume" (dict "root" . "name" "workload-journal" "dsn" "dsn") | nindent 8 }}
+        {{- if hasKey $journalConnections "ledger.dsn" }}
+        {{- include "iori.assignmentBaoJournalVolume" (dict "root" . "name" "job-ledger" "dsn" "ledger.dsn") | nindent 8 }}
+        {{- end }}
         {{- if $localWorkloadPlan }}
         {{- include "iori.assignmentBaoJournalVolume" (dict "root" . "name" "workload-plan-journal" "dsn" "plan.dsn") | nindent 8 }}
         {{- end }}

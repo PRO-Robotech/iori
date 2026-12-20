@@ -295,6 +295,9 @@
   {{- $_ := set $roles $role.name $role -}}
 {{- end -}}
 {{- $required := dict "dsn" (dict "role" "iori_workload_fence" "mount" .fenceMount) -}}
+{{- if include "iori.nativeJobsEnabled" $root -}}
+  {{- $_ := set $required "ledger.dsn" (dict "role" "iori_job_ledger" "mount" "/var/run/iori/job-ledger") -}}
+{{- end -}}
 {{- if .localPlan -}}
   {{- $_ := set $required "plan.dsn" (dict "role" "iori_workload_plan" "mount" .planMount) -}}
 {{- end -}}

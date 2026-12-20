@@ -91,10 +91,11 @@ data:
 {{- define "iori.postgresComponentClients" -}}
 {{- dict
     "iori-controller" (dict "certificate" "iori-controller-to-postgres-client" "commonName" "iori_controller"
-                            "users" (list "iori_workload_fence" "iori_workload_plan" "iori_db_order_scope_registrar"))
+                            "users" (list "iori_workload_fence" "iori_workload_plan" "iori_job_ledger" "iori_db_order_scope_registrar"))
     "iori-proxy" (dict "certificate" "iori-proxy-to-postgres-client" "commonName" "iori_proxy"
                        "users" (list "iori_vault_projection_proof" "iori_vault_route" "iori_vault_workload_guard"
-                                     "iori_workload_fence_reader" "iori_workload_readback" "iori_db_order_scope_directory"))
+                                     "iori_workload_fence_reader" "iori_workload_readback" "iori_job_plan" "iori_job_issuance" "iori_job_activation"
+                                     "iori_db_order_scope_directory"))
     | mustToJson -}}
 {{- end -}}
 
@@ -102,7 +103,9 @@ data:
 {{- $root := .root -}}
 {{- $roles := dict "vault-route" "iori_vault_route_runtime" "vault-workload-guard" "iori_vault_route_runtime"
                    "vault-projection-proof" "iori_vault_projection_reader" "vault-projection-reconcile" "iori_vault_projection_runtime"
-                   "workload-fence-reader" "" "workload-readback" "iori_workload_readback_runtime" -}}
+                   "workload-fence-reader" "" "workload-readback" "iori_workload_readback_runtime"
+                   "job-plan" "iori_job_plan_runtime" "job-issuance" "iori_job_issuance_runtime"
+                   "job-activation" "iori_job_activation_runtime" -}}
 {{- if not (hasKey $roles .role) -}}
   {{- fail "the OpenBao adapter requires a known CNPG mTLS role" -}}
 {{- end -}}
@@ -137,14 +140,21 @@ data:
 {{- end -}}
 
 {{- define "iori.adapterPostgresConnections" -}}
-{{- dict
+{{- $connections := dict
   "route" (dict "role" "vault-route" "mount" "/var/run/iori/vault-route" "path" "route.dsn")
   "projection-proof" (dict "role" "vault-projection-proof" "mount" "/run/iori/vault-projection-proof" "path" "projection.dsn")
   "projection-reconcile" (dict "role" "vault-projection-reconcile" "mount" "/run/iori/vault-projection-reconcile" "path" "projection.dsn")
   "fence" (dict "role" "workload-fence-reader" "mount" "/var/run/iori/workload-fence-readback" "path" "fence.dsn")
   "guard" (dict "role" "vault-workload-guard" "mount" "/var/run/iori/vault-workload-route" "path" "attempt.dsn")
   "guard-witness" (dict "role" "workload-fence-reader" "mount" "/var/run/iori/vault-workload-route" "path" "witness.dsn" "leaf" "witness-postgres")
-  "readback" (dict "role" "workload-readback" "mount" "/var/run/iori/workload-observation" "path" "readback.dsn") | toJson -}}
+  "readback" (dict "role" "workload-readback" "mount" "/var/run/iori/workload-observation" "path" "readback.dsn") -}}
+{{- if include "iori.nativeJobsEnabled" . -}}
+  {{- range $store := list "plan" "issuance" "activation" -}}
+    {{- $name := printf "job-%s" $store -}}
+    {{- $_ := set $connections $name (dict "role" $name "mount" (printf "/var/run/iori/%s" $name) "path" (printf "%s.dsn" $store)) -}}
+  {{- end -}}
+{{- end -}}
+{{- $connections | mustToJson -}}
 {{- end -}}
 
 {{- define "iori.adapterPostgresProjection" -}}

@@ -12,6 +12,9 @@ imageAdmission:
     registrySecrets: []
     registryCredentialHelper: false
 nativeWorkloadRuntimeClass: {}
+nativeJobs:
+  enabled: false
+
 databaseOrder:
   bootstrap: false
 postgresql:

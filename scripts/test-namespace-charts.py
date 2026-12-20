@@ -1013,6 +1013,7 @@ class NamespaceChartTests(unittest.TestCase):
                 self.assertIs(cm["immutable"], True)
                 self.assertTrue(cm["data"][key].strip())
                 self.assertNotIn("helm.sh/hook", cm["metadata"].get("annotations", {}))
+        self.assertFalse(any(role["name"].startswith("iori_job_") for role in cluster["managed"]["roles"]))
         self.assert_database_order_genesis(docs)
         self.assertEqual(cluster["postgresql"]["synchronous"], {
             "method": "first", "number": 1, "dataDurability": "required", "maxStandbyNamesFromCluster": 1})
@@ -1536,6 +1537,130 @@ class NamespaceChartTests(unittest.TestCase):
         wrong = {**metadata, "owner": {**metadata["owner"], "tls": metadata["owner"]["tls"] | {"keyFile": "/tmp/foreign.key"}}}
         render(wrong, directory, error="requires the installed API database metadata owner's TLS pair")
 
+    def test_iori_job_sql_package_contains_only_ordered_contracts(self):
+        item = PLAN["iori"]
+        prefix = f"{item.chart}/files/kind/sql/job-"
+        root = SOURCE / "deploy/postgresql"
+        stores = {
+            "ledger": ["20261205130000_job_ledger.sql", "20261205140000_job_outcomes.sql",
+                       "20261213020000_job_fence_dispatch.sql", "20261213030000_job_pod_attempts.sql",
+                       "20261220060000_kind_job_activation.sql"],
+            "plan": ["20261207020000_job_plans.sql"],
+            "issuance": ["20261213010000_job_issuance.sql"],
+        }
+        with tarfile.open(fileobj=BytesIO(charts.package(SOURCE, item)), mode="r:gz") as archive:
+            members = [m for m in archive.getmembers() if m.name.startswith(prefix)]
+            self.assertCountEqual([m.name for m in members], [prefix + name + ".sql" for name in stores])
+            for store, parts in stores.items():
+                with archive.extractfile(prefix + store + ".sql") as content:
+                    self.assertEqual(content.read(), b"\n".join((root / name).read_bytes() for name in parts))
+
+    def test_iori_job_storage(self):
+        values = self.iori_inputs()
+        values["nativeJobs"] = {"enabled": True}
+        self.assert_job_storage(self.render("iori", values=values))
+        values["nativeJobs"]["enabled"] = "true"
+        self.render("iori", values=values, error="nativeJobs.enabled must be a boolean")
+
+    def assert_job_storage(self, docs, query=None):
+        cluster = docs["Cluster", "iori-postgres"]["spec"]
+        postgres = cluster["postgresql"]
+        refs = cluster["bootstrap"]["initdb"]["postInitApplicationSQLRefs"]["configMapRefs"]
+        managed = {role["name"]: role for role in cluster["managed"]["roles"] if role["name"].startswith("iori_job_")}
+        self.assertEqual(set(managed), {"iori_job_ledger", "iori_job_plan", "iori_job_issuance", "iori_job_activation"})
+        for store, component in (("ledger", "iori-controller"), ("plan", "iori-proxy"),
+                                 ("issuance", "iori-proxy"), ("activation", "iori-proxy")):
+            with self.subTest(job_store=store):
+                login = "iori_job_" + store
+                group = login + "_runtime"
+                cn = component.replace("-", "_")
+                self.assertEqual(managed[login], {
+                    "name": login, "login": True, "inherit": True, "disablePassword": True, "inRoles": [group],
+                    **{field: False for field in ("superuser", "createdb", "createrole", "replication", "bypassrls")},
+                })
+                self.assertEqual([line for line in postgres["pg_ident"] if login in line], [f"{cn} {cn} {login}"])
+                rule, = [line for line in postgres["pg_hba"] if login in line]
+                self.assertIn(login, rule.split()[2].split(","))
+                self.assertEqual(rule.split()[3:], ["${podselector:" + component + "}", "cert", "map=" + cn])
+                name = f"iori-job-{store}-init"
+                pod = docs["Deployment", component]["spec"]["template"]["spec"]
+                volume, = [v for v in pod["volumes"] if v["name"] == "job-" + store]
+                mount, = [m for c in pod["containers"] for m in c["volumeMounts"] if m["name"] == "job-" + store]
+                self.assertTrue(mount["readOnly"])
+                self.assertEqual(mount["mountPath"], f"/var/run/iori/job-{store}")
+                projected = volume["projected"]
+                self.assertEqual(projected["defaultMode"], 0o440)
+                sources = projected["sources"]
+                certificate, = [s["secret"]["name"] for s in sources if "secret" in s]
+                self.assertEqual(certificate, f"tls-{component}-to-postgres-client")
+                material = "iori-controller-postgres-connections" if store == "ledger" else "iori-postgres-adapter-connections"
+                path = f"{store}.dsn"
+                key = path if store == "ledger" else "job-" + path
+                self.assertIn({"configMap": {"name": material, "items": [{"key": key, "path": path}]}}, sources)
+                dsn = docs["ConfigMap", material]["data"][key]
+                self.assertIn(f"postgresql://{login}@iori-postgres-rw.prt-iori.svc:5432/iori?", dsn)
+                self.assertIn("sslmode=verify-full", dsn)
+                self.assertNotIn("password", dsn.lower())
+                if store == "activation":
+                    if query is not None:
+                        query(f"CREATE ROLE {login} LOGIN INHERIT PASSWORD NULL IN ROLE {group};")
+                    continue
+                self.assertEqual(refs.count({"name": name, "key": "contract.sql"}), 1)
+                sql = docs["ConfigMap", name]["data"]["contract.sql"]
+                if query is None:
+                    continue
+                query(sql)
+                query(f"CREATE ROLE {login} LOGIN INHERIT PASSWORD NULL IN ROLE {group};")
+                self.assertEqual(query(f"""
+                    SELECT NOT rolcanlogin AND NOT rolsuper AND NOT rolcreaterole AND NOT rolcreatedb
+                        AND NOT rolreplication AND NOT rolbypassrls
+                        AND NOT has_database_privilege(oid, 'iori', 'CREATE')
+                    FROM pg_roles WHERE rolname = '{login}_owner' OR rolname = '{group}' ORDER BY rolname;
+                """), "t\nt")
+        if query is not None:
+            self.assert_job_pod_activation(query)
+            self.assertEqual(query("""
+                SELECT count(*) = 9 AND bool_and(
+                    has_schema_privilege(r.oid, n.oid, 'USAGE') = (r.rolname = n.nspname)
+                    AND NOT has_schema_privilege(r.oid, n.oid, 'CREATE')
+                    AND has_function_privilege(r.oid, 'pg_catalog.pg_control_system()', 'EXECUTE')
+                )
+                FROM pg_roles r CROSS JOIN pg_namespace n
+                WHERE r.rolname IN ('iori_job_ledger','iori_job_plan','iori_job_issuance')
+                  AND n.nspname IN ('iori_job_ledger','iori_job_plan','iori_job_issuance');
+            """), "t")
+
+    def assert_job_pod_activation(self, query):
+        namespace = "acc0123456789abcdefg"
+        uid = "11111111-2222-4333-8444-555555555555"
+        service_uid = "dddddddd-1111-4aaa-8ccc-ffffffffffff"
+        creator = "system:serviceaccount:kube-system:job-controller"
+        profile = "sha256:" + "a" * 64
+        statement = f"""
+            SET SESSION AUTHORIZATION iori_job_activation;
+            SELECT iori_job_ledger.activate_job_pod_admission(
+              'iori-mvp', 'iori-kind', '{namespace}', '{uid}', '{profile}', '{creator}', '{service_uid}');
+        """
+        activation = query(statement)
+        self.assertRegex(activation, r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
+        self.assertEqual(query(statement), activation)
+        for before, after in (("iori-kind", "other-cluster"), ("iori-mvp", "other-installation"),
+                              (namespace, "prt-iori"), (creator, "system:anonymous"),
+                              (uid, "00000000-0000-0000-0000-000000000000")):
+            query(statement.replace(before, after), expected_error="invalid Kind Job admission identity")
+        for before, after in ((profile, "sha256:" + "b" * 64), (service_uid, uid),
+                              (namespace, "acc0123456789abcdefh")):
+            query(statement.replace(before, after), expected_error="conflicting Job admission activation")
+        for login in ("iori_job_plan", "iori_job_ledger", "iori_job_issuance"):
+            query(statement.replace("iori_job_activation", login), expected_error="permission denied")
+        table = "iori_job_ledger.pod_admission_activations"
+        query(f"SET SESSION AUTHORIZATION iori_job_activation; SELECT * FROM {table}", expected_error="permission denied")
+        query(f"SET SESSION AUTHORIZATION iori_job_activation; UPDATE {table} SET retired_at=now()", expected_error="permission denied")
+        self.assertEqual(query(f"SELECT count(*) FROM {table}"), "1")
+        query(f"UPDATE {table} SET retired_at=now() WHERE activation_id='{activation}';")
+        query(statement, expected_error="retired Job admission profile")
+        self.assertEqual(query(f"SELECT count(*) FROM {table} WHERE retired_at IS NULL"), "0")
+
     def assert_database_order_genesis(self, docs):
         cluster = docs["Cluster", "iori-postgres"]["spec"]
         controller, = [json.loads(doc["data"]["config.json"]) for (kind, name), doc in docs.items()
@@ -1723,6 +1848,7 @@ class NamespaceChartTests(unittest.TestCase):
     @unittest.skipUnless(os.environ.get("IORI_TEST_POSTGRES_BIN"), "requires an isolated PostgreSQL 18 binary directory")
     def test_iori_order_sql_on_postgres(self):
         values = self.iori_inputs()
+        values["nativeJobs"] = {"enabled": True}
         docs = self.render("iori", values=values)
         self.assert_database_order_genesis(docs)
         cluster = docs["Cluster", "iori-postgres"]["spec"]
@@ -1784,6 +1910,7 @@ class NamespaceChartTests(unittest.TestCase):
         self.assertEqual(query("SELECT current_setting('server_version_num')::integer / 10000", "postgres"), "18")
         query("CREATE ROLE iori_migrate LOGIN;\nCREATE DATABASE iori OWNER iori_migrate;", "postgres")
         query(";\n".join(init["postInitApplicationSQL"]) + ";\n" + sql)
+        self.assert_job_storage(docs, query)
         self.assertEqual(query("""
             WITH wal_tables (relation, role_name) AS (VALUES
                 ('iori_db_order.publications'::regclass, 'iori_db_order_runtime'),

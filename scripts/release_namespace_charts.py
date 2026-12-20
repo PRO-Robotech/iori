@@ -29,6 +29,15 @@ IORI_SQL = {
     "workloadPlansSQL": "20261205075400_workload_plans.sql",
     "workloadReadbackSQL": "20261204090000_workload_readback.sql",
 }
+IORI_JOB_SQL = {
+    "ledger": (
+        "20261205130000_job_ledger.sql", "20261205140000_job_outcomes.sql",
+        "20261213020000_job_fence_dispatch.sql", "20261213030000_job_pod_attempts.sql",
+        "20261220060000_kind_job_activation.sql",
+    ),
+    "plan": ("20261207020000_job_plans.sql",),
+    "issuance": ("20261213010000_job_issuance.sql",),
+}
 IORI_DATABASE_ORDER_SQL = (
     *(Path("internal/dborderowner") / name for name in (
         "schema.sql", "effects.sql", "qualification.sql", "scope_enrollment_grants.sql", "scope_provider.sql",
@@ -138,6 +147,11 @@ def members(source, item):
             tree(app / "files", "files")
             for key, filename in IORI_SQL.items():
                 add("files/kind/sql/" + key + ".sql", source / "deploy/postgresql" / filename)
+            # Archived namespace charts predate the native Job stores.
+            if (app / "templates/_job-storage.tpl").is_file():
+                for store, contracts in IORI_JOB_SQL.items():
+                    put(f"files/kind/sql/job-{store}.sql", b"\n".join(
+                        _read(source / "deploy/postgresql" / filename) for filename in contracts))
             for path in IORI_DATABASE_ORDER_SQL:
                 add("files/kind/sql/database-order/" + path.name, source / path)
             add("files/kind/database.yaml", source / VENDOR.parent / "iori-postgres.yaml")

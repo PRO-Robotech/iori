@@ -51,12 +51,16 @@
 {{- end }}
 {{- $orderBootstrap := ($.Values.databaseOrder | default dict).bootstrap }}
 {{- $leaseSigner := and $unified $orderBootstrap ($.Values.openBaoBindingLease | default dict).enabled }}
-{{- $workloadContracts := dict "fence" .workloadFenceSQL "plan" .workloadPlansSQL "readback" .workloadReadbackSQL }}
-{{- $workloadUsers := list }}
-{{- range $name, $sql := $workloadContracts }}
+{{- $journals := dict "workload-fence" .workloadFenceSQL "workload-plan" .workloadPlansSQL "workload-readback" .workloadReadbackSQL }}
+{{- $_ := merge $journals (include "iori.kindJobStorage" $ | mustFromJson) }}
+{{- $journalUsers := list }}
+{{- range $name, $sql := $journals }}
   {{- if $sql }}
-    {{- $workloadUsers = append $workloadUsers (printf "iori_workload_%s" $name) }}
+    {{- $journalUsers = append $journalUsers (printf "iori_%s" (replace "-" "_" $name)) }}
   {{- end }}
+{{- end }}
+{{- if hasKey $journals "job-ledger" }}
+  {{- $journalUsers = append $journalUsers "iori_job_activation" }}
 {{- end }}
 {{- $genesis := dict }}
 {{- if $unified }}
@@ -76,11 +80,8 @@
   {{- $roles = append $roles (dict "name" "iori_vault_projection_proof" "inherit" true "inRoles" (list "iori_vault_projection_reader")) }}
   {{- $roles = append $roles (dict "name" "iori_vault_projection_reconcile" "inherit" true "inRoles" (list "iori_vault_projection_runtime")) }}
 {{- end }}
-{{- range $name, $sql := $workloadContracts }}
-  {{- if $sql }}
-    {{- $role := printf "iori_workload_%s" $name }}
-    {{- $roles = append $roles (merge (dict "name" $role "inherit" true "inRoles" (list (printf "%s_runtime" $role))) $restrictedRole) }}
-  {{- end }}
+{{- range $role := $journalUsers }}
+  {{- $roles = append $roles (merge (dict "name" $role "inherit" true "inRoles" (list (printf "%s_runtime" $role))) $restrictedRole) }}
 {{- end }}
 {{- if .workloadFenceSQL }}
   {{- $roles = append $roles (merge (dict "name" "iori_workload_fence_reader" "inherit" false) $restrictedRole) }}
@@ -233,8 +234,10 @@ spec:
         - CREATE ROLE iori_wal_observer LOGIN NOINHERIT NOSUPERUSER NOCREATEROLE NOCREATEDB NOREPLICATION NOBYPASSRLS
         - GRANT CONNECT ON DATABASE iori TO iori_wal_observer
         {{- end }}
-        {{- range $role := $workloadUsers }}
+        {{- range $role := $journalUsers }}
+        {{- if ne $role "iori_job_activation" }}
         - CREATE ROLE {{ $role }}_owner NOLOGIN NOINHERIT NOSUPERUSER NOCREATEROLE NOCREATEDB NOREPLICATION NOBYPASSRLS
+        {{- end }}
         - CREATE ROLE {{ $role }}_runtime NOLOGIN NOINHERIT NOSUPERUSER NOCREATEROLE NOCREATEDB NOREPLICATION NOBYPASSRLS
         - GRANT CONNECT ON DATABASE iori TO {{ $role }}_runtime
         {{- end }}
@@ -242,7 +245,7 @@ spec:
         - CREATE ROLE iori_workload_fence_reader LOGIN NOINHERIT NOSUPERUSER NOCREATEROLE NOCREATEDB NOREPLICATION NOBYPASSRLS
         - GRANT CONNECT ON DATABASE iori TO iori_workload_fence_reader
         {{- end }}
-      {{- if or $orderBootstrap .walObservationSQL .vaultRouteAttemptSQL .vaultProjectionJournalSQL $workloadUsers }}
+      {{- if or $orderBootstrap .walObservationSQL .vaultRouteAttemptSQL .vaultProjectionJournalSQL $journalUsers }}
       postInitApplicationSQLRefs:
         configMapRefs:
           {{- if $orderBootstrap }}
@@ -265,9 +268,9 @@ spec:
           - name: iori-vault-projection-ledger-init
             key: journal.sql
           {{- end }}
-          {{- range $name, $sql := $workloadContracts }}
+          {{- range $name, $sql := $journals }}
           {{- if $sql }}
-          - name: iori-workload-{{ $name }}-init
+          - name: iori-{{ $name }}-init
             key: contract.sql
           {{- end }}
           {{- end }}
@@ -329,14 +332,15 @@ data:
   {{- range $name, $profile := include "iori.adapterPostgresConnections" $ | fromJson }}
   {{ $name }}.dsn: {{ include "iori.adapterPostgresDSN" $profile | quote }}
   {{- end }}
-{{- range $name, $sql := $workloadContracts }}
+{{- range $name, $sql := $journals }}
 {{- if $sql }}
+{{- $role := printf "iori_%s" (replace "-" "_" $name) }}
 {{- $body := regexReplaceAll `(?m)^(BEGIN|COMMIT);[ \t]*\r?$` $sql "" }}
 ---
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: iori-workload-{{ $name }}-init
+  name: iori-{{ $name }}-init
   namespace: {{ $.Release.Namespace | quote }}
   annotations:
     helm.sh/resource-policy: keep
@@ -345,13 +349,16 @@ data:
   contract.sql: |-
     BEGIN;
     SET LOCAL search_path = pg_catalog, pg_temp;
-    GRANT CREATE ON DATABASE iori TO iori_workload_{{ $name }}_owner;
-    SET LOCAL ROLE iori_workload_{{ $name }}_owner;
+    GRANT CREATE ON DATABASE iori TO {{ $role }}_owner;
+    SET LOCAL ROLE {{ $role }}_owner;
     {{- $body | trim | nindent 4 }}
     RESET ROLE;
-    REVOKE CREATE ON DATABASE iori FROM iori_workload_{{ $name }}_owner;
-    GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO iori_workload_{{ $name }}_runtime;
-    {{- if eq $name "fence" }}
+    REVOKE CREATE ON DATABASE iori FROM {{ $role }}_owner;
+    GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO {{ $role }}_runtime;
+    {{- if eq $name "job-ledger" }}
+    GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO iori_job_activation_runtime;
+    {{- end }}
+    {{- if eq $name "workload-fence" }}
     GRANT USAGE ON SCHEMA iori_workload_fence TO iori_workload_fence_reader;
     GRANT SELECT ON iori_workload_fence.heads, iori_workload_fence.events TO iori_workload_fence_reader;
     GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO iori_workload_fence_reader;

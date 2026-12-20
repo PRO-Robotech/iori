@@ -136,6 +136,13 @@ def assert_order_role_tls(test, admin, psql, port, tls, env, switch_to_qualifica
     """)
     certificate_rejected = "certificate authentication failed for user"
     hba_rejected = "pg_hba.conf rejects connection"
+    for role, peer, other in (("iori_job_ledger", "iori_controller", "iori_proxy"),
+                              ("iori_job_activation", "iori_proxy", "iori_controller"),
+                              ("iori_job_plan", "iori_proxy", "iori_controller"),
+                              ("iori_job_issuance", "iori_proxy", "iori_controller")):
+        with test.subTest(job_role=role, certificate=peer):
+            test.assertEqual(connect(role, auth_query, peer), f"{role}|t")
+            connect(role, auth_query, other, rejection=certificate_rejected)
     for role, certificate, mode, rejection in (
         (registrar, "iori_proxy", "verify-full", certificate_rejected),
         (directory, "iori_controller", "verify-full", certificate_rejected),
