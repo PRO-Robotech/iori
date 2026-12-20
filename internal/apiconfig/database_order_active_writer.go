@@ -22,12 +22,13 @@ import (
 // One slot follows the installation admission's one active writer. A caller
 // that only receives resolve cannot publish or change the active writer.
 type activeDatabaseWriterSessions struct {
-	installationID   string
-	activation       *assignmentDatabasePublicationActivation
-	activationClient func(context.Context) (kindidentity.DatabasePublicationActivationPull, kindidentity.DatabasePublicationActivationComplete, error)
-	enrollments      *databaseEnrollmentDirectory
-	mu               sync.Mutex
-	current          *activeDatabaseWriterSession
+	installationID    string
+	activation        *assignmentDatabasePublicationActivation
+	activationClient  func(context.Context) (kindidentity.DatabasePublicationActivationPull, kindidentity.DatabasePublicationActivationComplete, error)
+	publicationReader func(context.Context) (kindidentity.DatabasePublicationReadClaimSource, kindidentity.DatabasePublicationReadCompletion, error)
+	enrollments       *databaseEnrollmentDirectory
+	mu                sync.Mutex
+	current           *activeDatabaseWriterSession
 }
 
 type readInitialDatabaseOrder func(context.Context, dborderowner.Key) (dborderbridge.NativeInitialBindingObservation, error)
@@ -241,21 +242,6 @@ func (s *activeDatabaseWriterSessions) lookup(ctx context.Context, scope dborder
 		return nil, dborderowner.ErrUnavailable
 	}
 	return entry, nil
-}
-
-func (s *activeDatabaseWriterSessions) readPublication(ctx context.Context, key dborderowner.Key,
-	respond func(context.Context, string, dborderbridge.NativePublicationObservation) error,
-) error {
-	return s.usePublication(ctx, key, func(read context.Context, entry *activeDatabaseWriterSession, fact dborderbridge.NativePublicationObservation) error {
-		// Serialize committing the bounded response with withdrawing the slot.
-		// The read stays counted until the response has been flushed.
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		if read.Err() != nil || !entry.active() || !time.Now().Before(fact.ValidUntil) {
-			return dborderowner.ErrUnavailable
-		}
-		return respond(read, entry.publicationID, fact)
-	})
 }
 
 // confirmPublication is the in-process view of the same authority used by the

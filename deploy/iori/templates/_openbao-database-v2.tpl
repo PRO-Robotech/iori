@@ -157,7 +157,7 @@ true
 {{- $metadataProfile := merge (dict "listen" (dict "address" $address "certificateFile" "/var/run/iori/openbao-binding-lease/tls.crt"
          "keyFile" "/var/run/iori/openbao-binding-lease/tls.key" "clientCAFile" $clientCA)
          "peerSpkiSha256File" (printf "%s/controller.spki.sha256" .mount)) $base -}}
-{{- $directory := dict "origin" (include "iori.databaseProviderOrigin" .root) "peerUri" (include "iori.databaseProviderURI" .root) -}}
+{{- $directory := dict "origin" (include "iori.databaseEnrollmentDirectoryOrigin" .root) "peerUri" "spiffe://iori-kind.local/owners/iori-api" -}}
 {{- $platformKeys := include "iori.openBaoKeysMount" .root -}}
 {{- $platformProfile := merge (dict "kubernetesTokenFile" .platformKube.tokenFile
         "listen" (dict "address" $address "certificateFile" (printf "%s/server.crt" .mount)
@@ -167,7 +167,6 @@ true
                            "enrollmentLeaseSeedFile" (printf "%s/enrollment-lease.seed" $platformKeys)
                            "enrollmentLeasePublicFile" .runtime.enrollmentLeasePublicKeyFile "auditDeviceEpoch" .public.auditEpoch)) $base -}}
 {{- $openBaoController := dict "enrollmentVersion" 2 "installationId" .root.Values.installationId
-         "enrollmentOrigin" (include "iori.databaseEnrollmentDirectoryOrigin" .root)
          "vaultPathPrefix" (printf "%s/data/orders" (include "iori.databaseBindingMount" .root))
          "openBaoServerSpkiSha256" .serverPin "directory" (merge $directory (dict "caFile" .platformTLS.caFile
            "clientCertificateFile" .platformTLS.certificateFile "clientKeyFile" .platformTLS.keyFile)) "kubernetes" .platformKube -}}
@@ -249,7 +248,7 @@ true
        (dict "id" "broker-observers" "namespace" "prt-iori" "actor" "iori-controller" "actorNS" "prt-iori" "accounts" (list "iori-proxy" "iori-openbao-binding-lease"))
        (dict "id" "broker-auditor" "namespace" "prt-openbao" "actor" "iori-controller" "actorNS" "prt-iori" "accounts" (list "openbao-platform-controller"))
        (dict "id" "platform-actors" "namespace" "prt-iori" "actor" "openbao-platform-controller" "actorNS" "prt-openbao" "accounts" (list "iori-controller" "iori-proxy")
-             "public" (list "iori-certificates-public" "iori-d5-certificates-public"))
+             "public" (list "iori-certificates-public"))
        (dict "id" "platform-certificate-requester" "namespace" "prt-cert-manager" "actor" "openbao-platform-controller" "actorNS" "prt-openbao" "accounts" (list "cert-manager")) }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1

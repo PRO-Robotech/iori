@@ -377,6 +377,15 @@ func TestDatabaseEnrollmentDirectoryHTTPS(t *testing.T) {
 		t.Fatal(err)
 	}
 	verifyDatabasePublicationActivationHTTPS(t, authority, freshActivation, transport, writerTransport, &deferScope)
+	verifyDatabasePublicationReadsHTTPS(t, authority, freshActivation, transport, writerTransport, &deferScope)
+	for _, path := range []string{kindidentity.DatabasePublicationReadClaimPath, kindidentity.DatabasePublicationReadDonePath} {
+		wantStatus(platform, http.MethodPost, path, body, "", http.StatusForbidden)
+		wantStatus(guardReader, http.MethodPost, path, body, "", http.StatusForbidden)
+	}
+	for _, path := range []string{kindidentity.BaoDatabaseInitialBindingPath, dborderbridge.NativePublicationConfirmationPath, kindidentity.DatabasePublicationCurrentPath} {
+		wantStatus(writer, http.MethodPost, path, body, "", http.StatusForbidden)
+		wantStatus(candidate, http.MethodPost, path, body, "", http.StatusForbidden)
+	}
 	for _, path := range []string{kindidentity.DatabasePublicationActivationDonePath, kindidentity.DatabasePublicationActivationPullPath} {
 		wantStatus(platform, http.MethodPost, path, body, "", http.StatusForbidden)
 		wantStatus(guardReader, http.MethodPost, path, body, "", http.StatusForbidden)

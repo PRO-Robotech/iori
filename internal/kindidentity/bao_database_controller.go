@@ -21,21 +21,17 @@ func (p baoDatabaseControllerProfile) reconcile(ctx context.Context, kind kindPK
 	if err != nil {
 		return errors.New("OpenBao database controller directory credentials unavailable")
 	}
-	workTransport := transport
-	workTransport.Origin = p.EnrollmentOrigin
-	workTransport.PeerURI = DatabaseEnrollmentDirectoryServerURI
-	workTransport.PeerSPKISHA256 = p.enrollmentPin
-	source, err := NewBaoDatabaseControllerWorkClient(p.InstallationID, workTransport, cursor)
+	source, err := NewBaoDatabaseControllerWorkClient(p.InstallationID, transport, cursor)
 	if err != nil {
 		return errBaoDatabaseControllerProfile
 	}
-	confirm, err := NewBaoDatabaseEnrollmentConfirmationClient(p.InstallationID, workTransport)
+	confirm, err := NewBaoDatabaseEnrollmentConfirmationClient(p.InstallationID, transport)
 	if err != nil {
 		return errBaoDatabaseControllerProfile
 	}
 	return reconcileBaoDatabaseControllerWork(ctx, p.InstallationID, source, confirm, p.resolveEnrollment,
 		func(ctx context.Context, initial DatabaseEnrollmentConfirmation, desired DatabaseEnrollmentDesired, keys []dborderowner.Key) error {
-			return p.reconcileEnrollment(ctx, kind, transport, workTransport, confirm, initial, desired, keys)
+			return p.reconcileEnrollment(ctx, kind, transport, confirm, initial, desired, keys)
 		})
 }
 
@@ -73,7 +69,7 @@ func reconcileBaoDatabaseControllerWork(ctx context.Context, installation string
 	return execute(ctx, initial, desired, work.PublicationKeys)
 }
 
-func (p baoDatabaseControllerProfile) reconcileEnrollment(ctx context.Context, kind kindPKIProfile, transport, enrollmentTransport ownerhttp.Config,
+func (p baoDatabaseControllerProfile) reconcileEnrollment(ctx context.Context, kind kindPKIProfile, transport ownerhttp.Config,
 	confirm BaoDatabaseEnrollmentConfirmationSource, initial DatabaseEnrollmentConfirmation, desired DatabaseEnrollmentDesired, keys []dborderowner.Key,
 ) error {
 	anchors, err := projectedPlatformTrust(time.Now(), kind, func(name string) ([]byte, error) {
@@ -103,7 +99,7 @@ func (p baoDatabaseControllerProfile) reconcileEnrollment(ctx context.Context, k
 	if err != nil {
 		return err
 	}
-	report, err := newBaoDatabaseEnrollmentSubmissionClient(receipt.Scope, enrollmentTransport, p.serverPin, setup.Confirm)
+	report, err := newBaoDatabaseEnrollmentSubmissionClient(receipt.Scope, transport, p.serverPin, setup.Confirm)
 	if err != nil || report(ctx, receipt) != nil {
 		return errors.New("OpenBao database enrollment witness submission unavailable")
 	}
@@ -113,7 +109,7 @@ func (p baoDatabaseControllerProfile) reconcileEnrollment(ctx context.Context, k
 	if p.CertManagerUID == "" || p.ProxyUID == "" {
 		return errors.New("OpenBao database publication Kubernetes identities unavailable")
 	}
-	return p.reconcilePublications(ctx, setup, transport, enrollmentTransport, tokens, initial, receipt, keys)
+	return p.reconcilePublications(ctx, setup, transport, tokens, initial, receipt, keys)
 }
 
 func (p baoDatabaseControllerProfile) installEnrollment(ctx context.Context, setup *DatabaseEnrollmentReconcileConfig,
@@ -147,14 +143,14 @@ func (p baoDatabaseControllerProfile) installEnrollment(ctx context.Context, set
 	return receipt, nil
 }
 
-func (p baoDatabaseControllerProfile) reconcilePublications(ctx context.Context, setup DatabaseEnrollmentReconcileConfig, transport, enrollmentTransport ownerhttp.Config,
+func (p baoDatabaseControllerProfile) reconcilePublications(ctx context.Context, setup DatabaseEnrollmentReconcileConfig, transport ownerhttp.Config,
 	tokens *BaoDatabaseEnrollmentTokenSource, assignment DatabaseEnrollmentConfirmation, enrollment DatabaseEnrollmentReceipt, keys []dborderowner.Key,
 ) error {
 	confirm, err := NewBaoDatabasePublicationConfirmationClient(enrollment.Scope, transport)
 	if err != nil {
 		return errBaoDatabaseControllerProfile
 	}
-	activate, err := NewBaoDatabasePublicationActivationClient(enrollment.Scope, enrollmentTransport)
+	activate, err := NewBaoDatabasePublicationActivationClient(enrollment.Scope, transport)
 	if err != nil {
 		return errBaoDatabaseControllerProfile
 	}

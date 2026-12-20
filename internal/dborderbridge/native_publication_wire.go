@@ -4,9 +4,7 @@
 package dborderbridge
 
 import (
-	"bytes"
 	"crypto/sha256"
-	"encoding/json"
 	"time"
 
 	"github.com/PRO-Robotech/corelib/ids"
@@ -60,14 +58,4 @@ func (fact NativePublicationObservation) ValidFor(key dborderowner.Key, started,
 		fact.WALGeneration > 0 && fact.ServerSPKISHA256 != ([sha256.Size]byte{}) &&
 		!fact.ObservedAt.Before(started) && !fact.ObservedAt.After(now) && now.Before(fact.ValidUntil) &&
 		fact.ValidUntil.Sub(fact.ObservedAt) <= dborderowner.DatabaseProviderProbeLifetime
-}
-
-// DecodeNativePublicationPacket accepts only the closed JSON representation
-// emitted by the two owners, including exact names and one value per field.
-func DecodeNativePublicationPacket[T NativePublicationConfirmationRequest | NativePublicationConfirmationResponse](raw []byte, into *T) bool {
-	if json.Unmarshal(raw, into) != nil {
-		return false
-	}
-	wire, err := json.Marshal(into)
-	return err == nil && bytes.Equal(raw, wire)
 }

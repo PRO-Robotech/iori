@@ -41,21 +41,22 @@ type scopeEnrollmentReader interface {
 }
 
 type databaseEnrollmentAuthority struct {
-	installation string
-	controller   string
-	workload     dborderbridge.InstallationWorkloadTarget
-	cluster      string
-	audience     string
-	directory    scopeEnrollmentReader
-	target       func(context.Context, store.Address) (*ioriv1.ControllerTarget, error)
-	cursor       *service.DatabaseEnrollmentCursor
-	slots        chan struct{}
-	clientSPKI   [sha256.Size]byte
-	writerSPKI   [sha256.Size]byte
-	openBaoSPKI  [sha256.Size]byte
-	submitReport func(context.Context, store.DatabaseEnrollmentWitness) error
-	readWitness  func(context.Context, dborderowner.Scope, string) ([]byte, error)
-	activation   databasePublicationActivationStorage
+	installation     string
+	controller       string
+	workload         dborderbridge.InstallationWorkloadTarget
+	cluster          string
+	audience         string
+	directory        scopeEnrollmentReader
+	target           func(context.Context, store.Address) (*ioriv1.ControllerTarget, error)
+	cursor           *service.DatabaseEnrollmentCursor
+	slots            chan struct{}
+	clientSPKI       [sha256.Size]byte
+	writerSPKI       [sha256.Size]byte
+	openBaoSPKI      [sha256.Size]byte
+	submitReport     func(context.Context, store.DatabaseEnrollmentWitness) error
+	readWitness      func(context.Context, dborderowner.Scope, string) ([]byte, error)
+	activation       databasePublicationActivationStorage
+	publicationReads databasePublicationReadStorage
 }
 
 func (c Config) mountDatabaseEnrollmentDirectory(ctx context.Context, server *http.Server, pool *pgxpool.Pool,
@@ -92,6 +93,9 @@ func (c Config) mountDatabaseEnrollmentDirectory(ctx context.Context, server *ht
 	if err := store.CheckDatabasePublicationActivationStorage(ctx, pool); err != nil {
 		return err
 	}
+	if err := store.CheckDatabasePublicationReadStorage(ctx, pool); err != nil {
+		return err
+	}
 	installation := native.Installation
 	controller := "service_account:" + installation.ControllerSubjectID
 	cursor, err := c.Cursors.NewDatabaseEnrollmentCursor(c.Vault.InstallationID, kindidentity.DatabaseEnrollmentDirectoryClientURI,
@@ -105,8 +109,9 @@ func (c Config) mountDatabaseEnrollmentDirectory(ctx context.Context, server *ht
 			RequiredPlatforms: []string{"linux/amd64"}},
 		cluster: c.WorkloadEnrollment.ClusterID, audience: c.WorkloadEnrollment.VaultAudience,
 		directory: directory, cursor: cursor, slots: make(chan struct{}, 4), clientSPKI: configuration.ClientSPKI,
-		openBaoSPKI: configuration.OpenBaoSPKI,
-		writerSPKI:  configuration.WriterSPKI,
+		openBaoSPKI:      configuration.OpenBaoSPKI,
+		writerSPKI:       configuration.WriterSPKI,
+		publicationReads: newDatabasePublicationReadStorage(pool, wal, directory),
 		readWitness: func(ctx context.Context, scope dborderowner.Scope, generation string) ([]byte, error) {
 			return store.ReadDatabaseEnrollmentWitness(ctx, pool, wal, scope.InstallationID, scope.Address, generation)
 		},
@@ -163,12 +168,13 @@ func (a *databaseEnrollmentAuthority) mount(server *http.Server) {
 func isDatabaseEnrollmentDirectoryPath(path string) bool {
 	return path == kindidentity.BaoDatabaseControllerWorkPath || path == kindidentity.BaoDatabaseEnrollmentConfirmationPath ||
 		path == kindidentity.BaoDatabaseEnrollmentReportPath || path == kindidentity.BaoDatabasePublicationActivationPath ||
-		isDatabaseWriterDirectoryPath(path)
+		isDatabaseWriterDirectoryPath(path) || databasePublicationReadKind(path) != ""
 }
 
 func isDatabaseWriterDirectoryPath(path string) bool {
 	return path == kindidentity.DatabaseEnrollmentWitnessPath || path == kindidentity.DatabasePublicationActivationPullPath ||
-		path == kindidentity.DatabasePublicationActivationDonePath
+		path == kindidentity.DatabasePublicationActivationDonePath || path == kindidentity.DatabasePublicationReadClaimPath ||
+		path == kindidentity.DatabasePublicationReadDonePath
 }
 
 func enrollmentDirectoryPeer(state *tls.ConnectionState, uri string) bool {
@@ -206,6 +212,9 @@ func (a *databaseEnrollmentAuthority) ServeHTTP(w http.ResponseWriter, r *http.R
 		limit = kindidentity.DatabaseEnrollmentWitnessPacketLimit
 	case kindidentity.BaoDatabasePublicationActivationPath, kindidentity.DatabasePublicationActivationPullPath, kindidentity.DatabasePublicationActivationDonePath:
 		limit = kindidentity.BaoDatabasePublicationActivationLimit
+	case kindidentity.BaoDatabaseInitialBindingPath, dborderbridge.NativePublicationConfirmationPath, kindidentity.DatabasePublicationCurrentPath,
+		kindidentity.DatabasePublicationReadClaimPath, kindidentity.DatabasePublicationReadDonePath:
+		limit = kindidentity.DatabasePublicationReadLimit
 	default:
 		w.WriteHeader(http.StatusNotFound)
 		return
@@ -282,6 +291,19 @@ func (a *databaseEnrollmentAuthority) ServeHTTP(w http.ResponseWriter, r *http.R
 		}
 		if activationUntil.Before(deadline) {
 			deadline = activationUntil
+		}
+	default:
+		var until time.Time
+		switch r.RequestURI {
+		case kindidentity.DatabasePublicationReadClaimPath:
+			body, status, until = a.claimPublicationRead(ctx, raw)
+		case kindidentity.DatabasePublicationReadDonePath:
+			body, status, until = a.completePublicationRead(ctx, raw)
+		default:
+			body, status, until = a.publicationRead(ctx, databasePublicationReadKind(r.RequestURI), raw)
+		}
+		if until.Before(deadline) {
+			deadline = until
 		}
 	}
 	if status != http.StatusOK {

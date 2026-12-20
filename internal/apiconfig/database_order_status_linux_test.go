@@ -63,10 +63,6 @@ func TestDatabaseOrderStatusUsesExistingAPICredentialAndAnIsolatedRoute(t *testi
 	pin := func(cert tls.Certificate) [sha256.Size]byte { return sha256.Sum256(cert.Leaf.RawSubjectPublicKeyInfo) }
 	serverPin, metadataPin, apiPin := pin(pair(server)), pin(pair(metadata)), pin(pair(api))
 	publicationPin := pin(pair(publication))
-	sessions, err := newActiveDatabaseWriterSessions(scope.InstallationID)
-	if err != nil {
-		t.Fatal(err)
-	}
 	check := func(context.Context) (time.Time, error) { return time.Time{}, dborderowner.ErrUnavailable }
 	var reads atomic.Int32
 	var corrupt atomic.Bool
@@ -79,10 +75,9 @@ func TestDatabaseOrderStatusUsesExistingAPICredentialAndAnIsolatedRoute(t *testi
 		PublicationPeer: &AssignmentDatabasePublicationPeer{
 			Address: fenceproof.Address(scope.Address), PeerURI: publicationURI, PeerSPKISHA256: hex.EncodeToString(publicationPin[:]),
 		},
-		publicationWriters: sessions,
-		StatusPeer:         &AssignmentDatabaseStatusPeer{PeerURI: apiURI, PeerSPKISHA256: hex.EncodeToString(apiPin[:])},
-		CheckCNPG:          func(ctx context.Context, _ dborderowner.Scope) (time.Time, error) { return check(ctx) },
-		CheckOpenBao:       check,
+		StatusPeer:   &AssignmentDatabaseStatusPeer{PeerURI: apiURI, PeerSPKISHA256: hex.EncodeToString(apiPin[:])},
+		CheckCNPG:    func(ctx context.Context, _ dborderowner.Scope) (time.Time, error) { return check(ctx) },
+		CheckOpenBao: check,
 		ResolveWriter: func(context.Context, dborderowner.Scope) (dborderbridge.NativeDatabaseProviderProfileSession, error) {
 			return dborderbridge.NativeDatabaseProviderProfileSession{}, dborderowner.ErrUnavailable
 		},
@@ -178,7 +173,7 @@ func TestDatabaseOrderStatusUsesExistingAPICredentialAndAnIsolatedRoute(t *testi
 		status int
 	}{
 		{"metadata peer cannot read status", metadata, dborderstatus.OwnerStatusPath, statusRaw, http.StatusForbidden},
-		{"publication peer cannot read status", publication, dborderstatus.OwnerStatusPath, statusRaw, http.StatusForbidden},
+		{"retired publication peer fails handshake", publication, dborderstatus.OwnerStatusPath, statusRaw, 0},
 		{"API peer cannot cross the enrolled publication scope", api, dborderstatus.OwnerStatusPath, foreignRaw, http.StatusForbidden},
 		{"API peer cannot use provider probes", api, databaseProviderProbePath, []byte("{}"), http.StatusForbidden},
 		{"metadata peer still reaches provider probe", metadata, databaseProviderProbePath, []byte("{}"), http.StatusBadRequest},

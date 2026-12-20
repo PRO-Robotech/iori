@@ -9,7 +9,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
-	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -18,38 +17,8 @@ import (
 
 	"github.com/PRO-Robotech/iori/internal/dborderbridge"
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
-	"github.com/PRO-Robotech/iori/internal/fenceproof"
 	"github.com/PRO-Robotech/iori/internal/kindidentity"
-	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 )
-
-func TestDatabasePublicationActivationUnavailableOnOldDirectory(t *testing.T) {
-	f := newNativeProviderSourceFixture(t)
-	sessions, err := newActiveDatabaseWriterSessions(f.session.Scope.InstallationID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	sessions.activation = &assignmentDatabasePublicationActivation{}
-	cfg, platform, metadata, _, _ := publicationDirectoryTLS(t, f, sessions)
-	cfg.PublicationPeer.Address = fenceproof.Address{}
-	cfg.PublicationPeer.UseActiveAssignment = true
-	server, err := OpenNativeDatabaseInstallationDirectory(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	endpoint := assignmentAdmissionProviderTestServe(t, server).URL
-	platform.Origin, metadata.Origin = endpoint, endpoint
-	platform.PeerSPKISHA256 = sha256.Sum256(server.TLSConfig.Certificates[0].Leaf.RawSubjectPublicKeyInfo)
-	for _, test := range []struct {
-		transport ownerhttp.Config
-		status    int
-	}{{platform, http.StatusForbidden}, {metadata, http.StatusNotFound}} {
-		client := publicationRawClient(t, test.transport, kindidentity.BaoDatabasePublicationActivationPath)
-		if _, status, err := client.PostStatus(t.Context(), []byte(`{}`)); err != nil || status != test.status {
-			t.Fatalf("controller still serves publication activation: HTTP %d, %v", status, err)
-		}
-	}
-}
 
 func TestDatabasePublicationActivationReconcilesExactPendingReceipt(t *testing.T) {
 	f := newNativeProviderSourceFixture(t)

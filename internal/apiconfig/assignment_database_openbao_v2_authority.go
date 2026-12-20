@@ -116,25 +116,24 @@ func (s assignmentOpenBaoV2Authority) orderReader(receipt kindidentity.DatabaseE
 	target kindidentity.DatabaseCurrentBindingTarget,
 ) (func(context.Context) (assignmentOpenBaoV2OrderProof, error), error) {
 	key := target.Order.Key
-	initial, err := kindidentity.NewBaoDatabaseInitialBindingClient(receipt, s.directory, target.ServerSPKI, databaseOpenBaoOrigin,
-		target.Vault.KVMount+"/data/orders")
-	if err != nil {
-		return nil, err
-	}
-	publication, err := kindidentity.NewBaoDatabasePublicationDecisionConfirmationClient(key.Scope, s.directory, target.Order.DecisionID)
+	read, err := kindidentity.NewBaoDatabaseCurrentOrderClient(receipt, s.directory, target.ServerSPKI, databaseOpenBaoOrigin,
+		target.Vault.KVMount+"/data/orders", target.Order.DecisionID)
 	if err != nil {
 		return nil, err
 	}
 	return func(ctx context.Context) (assignmentOpenBaoV2OrderProof, error) {
 		var none assignmentOpenBaoV2OrderProof
-		if fact, err := initial(ctx, key); err == nil {
-			if !matchesAssignmentOpenBaoV2Initial(fact, target) {
+		initial, fact, err := read(ctx, key)
+		if err != nil || ctx.Err() != nil {
+			return none, dborderowner.ErrUnavailable
+		}
+		if initial != nil {
+			if !matchesAssignmentOpenBaoV2Initial(*initial, target) {
 				return none, dborderowner.ErrDenied
 			}
-			return assignmentOpenBaoV2OrderProof{writer: fact.WriterSessionID, assignment: fact.Assignment}, nil
+			return assignmentOpenBaoV2OrderProof{writer: initial.WriterSessionID, assignment: initial.Assignment}, nil
 		}
-		fact, err := publication(ctx, key)
-		if err != nil || ctx.Err() != nil {
+		if fact == nil {
 			return none, dborderowner.ErrUnavailable
 		}
 		p := fact.Publication

@@ -138,9 +138,9 @@ func runNativeDatabaseOrderOwner(ctx context.Context, config NativeDatabaseOrder
 	if config.activeWriter == nil {
 		return runDatabaseOrderOwnerWorkers(ctx, installed, owner.Admission, workers...)
 	}
-	if writer := config.activeWriter; writer.publication && writer.sessions.activation != nil {
+	if writer := config.activeWriter; writer.publication && (writer.sessions.activation != nil || writer.sessions.publicationReader != nil) {
 		workers = append(workers, func(running context.Context) error {
-			writer.sessions.reconcilePublicationActivations(running, config.Owner.Registry.Scope)
+			writer.sessions.reconcilePublicationDirectory(running, config.Owner.Registry.Scope)
 			return nil
 		})
 	}

@@ -11,12 +11,16 @@ import (
 	"github.com/PRO-Robotech/iori/internal/kindidentity"
 )
 
-// The worker lives and drains with the active scoped writer. A dedicated
-// cadence lets a short activation permit reach that writer even during a
-// separate CNPG reconciliation that is waiting for its audit window.
-func (s *activeDatabaseWriterSessions) reconcilePublicationActivations(ctx context.Context, scope dborderowner.Scope) {
+// The worker lives and drains with the active scoped writer. Its cadence
+// serves short read and activation permits during longer CNPG reconciliation.
+func (s *activeDatabaseWriterSessions) reconcilePublicationDirectory(ctx context.Context, scope dborderowner.Scope) {
 	for ctx.Err() == nil {
-		_ = s.reconcilePublicationActivation(ctx, scope)
+		if s.publicationReader != nil {
+			_ = s.reconcilePublicationRead(ctx, scope)
+		}
+		if s.activation != nil {
+			_ = s.reconcilePublicationActivation(ctx, scope)
+		}
 		timer := time.NewTimer(250 * time.Millisecond)
 		select {
 		case <-ctx.Done():

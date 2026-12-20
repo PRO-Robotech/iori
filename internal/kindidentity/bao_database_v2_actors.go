@@ -22,9 +22,8 @@ type DatabaseV2RuntimeKubernetes struct {
 }
 
 const (
-	DatabaseV2BrokerClientPin  = "iori-controller-to-proxy-client.spki.sha256"
-	DatabaseV2DirectoryPin     = "iori-controller-database-provider-server.spki.sha256"
-	databaseV2EnrollmentAPIPin = "target-server.spki.sha256"
+	DatabaseV2BrokerClientPin      = "iori-controller-to-proxy-client.spki.sha256"
+	DatabaseEnrollmentAPIServerPin = "target-server.spki.sha256"
 )
 
 func (k DatabaseV2RuntimeKubernetes) RoleUID(ctx context.Context, purpose DatabaseCurrentBindingPurpose) (string, error) {
@@ -50,9 +49,7 @@ func (k DatabaseV2RuntimeKubernetes) IoriPin(ctx context.Context, key string) (s
 	switch key {
 	case DatabaseV2BrokerClientPin:
 		name = ioriPublicMap
-	case DatabaseV2DirectoryPin:
-		name = d5CertificatePublicMap
-	case databaseV2EnrollmentAPIPin:
+	case DatabaseEnrollmentAPIServerPin:
 		name = cnpgCaptureClientsMap
 	default:
 		return "", dborderowner.ErrInvalid

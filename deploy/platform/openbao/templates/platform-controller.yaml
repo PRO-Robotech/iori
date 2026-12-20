@@ -519,12 +519,6 @@ spec:
           podSelector:
             matchLabels: {app.kubernetes.io/name: iori-api, app.kubernetes.io/instance: iori-api}
       ports: [{protocol: TCP, port: 11443}]
-    - to:
-        - namespaceSelector:
-            matchLabels: {kubernetes.io/metadata.name: prt-iori}
-          podSelector:
-            matchLabels: {app.kubernetes.io/name: iori-controller, app.kubernetes.io/instance: iori-controller}
-      ports: [{protocol: TCP, port: 20443}]
     {{- end }}
     - to:
         - namespaceSelector:

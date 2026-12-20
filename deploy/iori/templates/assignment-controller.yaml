@@ -525,10 +525,6 @@ spec:
             matchLabels: {{ include "iori.workloadStatusLabels" . | fromJson | toJson }}
       ports: [{protocol: TCP, port: {{ include "iori.databaseProviderPort" . }}}]
     {{- end }}
-    {{- if $databaseV2 }}
-    {{- include "iori.databaseOpenBaoV2NetworkRule" (dict "direction" "from" "namespace" "prt-openbao" "peer" "openbao-platform-controller"
-            "port" (include "iori.databaseProviderPort" .)) | nindent 4 }}
-    {{- end }}
   {{- else }}
   ingress: []
   {{- end }}

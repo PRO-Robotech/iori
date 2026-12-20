@@ -35,8 +35,7 @@ type NativeDatabaseInstallationDirectory struct {
 	CheckOpenBao       func(context.Context) (time.Time, error)
 	// ResolveWriter looks up an active session. It must never open a new
 	// writer or register a scope based on a request from the metadata peer.
-	ResolveWriter      func(context.Context, dborderowner.Scope) (dborderbridge.NativeDatabaseProviderProfileSession, error)
-	publicationWriters *activeDatabaseWriterSessions
+	ResolveWriter func(context.Context, dborderowner.Scope) (dborderbridge.NativeDatabaseProviderProfileSession, error)
 }
 
 // OpenNativeDatabaseInstallationDirectory prepares one private TLS listener.
@@ -58,15 +57,6 @@ func OpenNativeDatabaseInstallationDirectory(cfg NativeDatabaseInstallationDirec
 	}
 	if cfg.AdmissionPeer != nil {
 		if err := cfg.AdmissionPeer.checkTLS(server, cfg.Provider); err != nil {
-			return nil, err
-		}
-	}
-	if cfg.PublicationPeer != nil {
-		route, err := newDatabasePublicationDirectory(cfg.InstallationID, *cfg.PublicationPeer, cfg.Provider, cfg.AdmissionPeer, cfg.publicationWriters)
-		if err != nil {
-			return nil, err
-		}
-		if err := route.attach(server); err != nil {
 			return nil, err
 		}
 	}

@@ -140,6 +140,9 @@ func OpenAssignmentDatabaseOpenBaoV2Authority(ctx context.Context, path string, 
 
 func (cfg assignmentOpenBaoV2AuthorityProfile) openPlatform(ctx context.Context, serverPin [sha256.Size]byte) (*assignmentOpenBaoV2Authority, func(), error) {
 	p := cfg.Platform
+	if p.Directory.Owner.Origin != kindidentity.DatabaseEnrollmentDirectoryOrigin || p.Directory.Owner.PeerURI != kindidentity.DatabaseEnrollmentDirectoryServerURI {
+		return nil, nil, dborderowner.ErrDenied
+	}
 	transport, _, err := loadV2ControllerEndpoint(p.Directory.Owner, dborderowner.DatabaseProviderProbeLifetime)
 	if err != nil {
 		return nil, nil, err
@@ -148,7 +151,7 @@ func (cfg assignmentOpenBaoV2AuthorityProfile) openPlatform(ctx context.Context,
 		if p.Directory.PeerSPKISHA256 != "" || p.Directory.PeerSPKISHA256File != "" {
 			return nil, nil, dborderowner.ErrInvalid
 		}
-		p.Directory.PeerSPKISHA256, err = p.Kubernetes.IoriPin(ctx, kindidentity.DatabaseV2DirectoryPin)
+		p.Directory.PeerSPKISHA256, err = p.Kubernetes.IoriPin(ctx, kindidentity.DatabaseEnrollmentAPIServerPin)
 		if err != nil {
 			return nil, nil, err
 		}

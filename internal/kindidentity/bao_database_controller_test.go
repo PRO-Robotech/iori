@@ -206,12 +206,13 @@ func TestBaoDatabaseControllerProfileRequiresExplicitPinnedScope(t *testing.T) {
 	profile.Kubernetes = &DatabaseV2RuntimeKubernetes{Origin: "https://kubernetes.default.svc",
 		CAFile: filepath.Join(dir, "kube-ca"), TokenFile: filepath.Join(dir, "kube-token")}
 	profile.Directory.PeerSPKISHA256 = ""
-	profile.EnrollmentOrigin = DatabaseEnrollmentDirectoryOrigin
+	profile.Directory.Origin = DatabaseEnrollmentDirectoryOrigin
+	profile.Directory.PeerURI = DatabaseEnrollmentDirectoryServerURI
 	write(profile)
 	if _, err := readBaoDatabaseControllerProfile(path); err != nil {
 		t.Fatalf("active profile rejected the central API origin: %v", err)
 	}
-	profile.EnrollmentOrigin = profile.Directory.Origin
+	profile.Directory.Origin = "https://iori-controller-native-create.prt-iori.svc.cluster.local:20443"
 	write(profile)
 	if _, err := readBaoDatabaseControllerProfile(path); !errors.Is(err, errBaoDatabaseControllerProfile) {
 		t.Fatal("active profile allowed a legacy enrollment origin")

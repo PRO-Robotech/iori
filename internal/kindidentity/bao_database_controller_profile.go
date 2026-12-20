@@ -39,10 +39,8 @@ type baoDatabaseControllerProfile struct {
 	ProxyUID             string                              `json:"proxyUid"`
 	Kubernetes           *DatabaseV2RuntimeKubernetes        `json:"kubernetes,omitempty"`
 	Directory            baoDatabaseControllerDirectoryTLS   `json:"directory"`
-	EnrollmentOrigin     string                              `json:"enrollmentOrigin,omitempty"`
 	Scopes               []baoDatabaseControllerScopeProfile `json:"scopes,omitempty"`
 	serverPin            [sha256.Size]byte
-	enrollmentPin        [sha256.Size]byte
 }
 
 type baoDatabaseControllerDirectoryTLS struct {
@@ -139,7 +137,7 @@ func (p *baoDatabaseControllerProfile) valid(profileFile string) bool {
 	certManager, proxy := p.CertManagerUID, p.ProxyUID
 	if projected {
 		return p.EnrollmentVersion == DatabaseEnrollmentKubernetesVersion && p.Scopes == nil &&
-			p.EnrollmentOrigin == DatabaseEnrollmentDirectoryOrigin && directory.Origin != p.EnrollmentOrigin &&
+			directory.Origin == DatabaseEnrollmentDirectoryOrigin && directory.PeerURI == DatabaseEnrollmentDirectoryServerURI &&
 			directory.PeerSPKISHA256 == "" && certManager == "" && proxy == "" && p.Kubernetes.Valid() &&
 			databaseOfferMaterialPaths(append(paths, p.Kubernetes.CAFile, p.Kubernetes.TokenFile)...)
 	}
@@ -173,14 +171,8 @@ func (p *baoDatabaseControllerProfile) resolveInstalledIdentity(ctx context.Cont
 	if p.Kubernetes == nil {
 		return nil
 	}
-	peer, err := p.Kubernetes.IoriPin(ctx, DatabaseV2DirectoryPin)
-	if err != nil || baoDatabaseControllerPin(peer) == p.serverPin {
-		return dborderowner.ErrUnavailable
-	}
-	enrollment, err := p.Kubernetes.IoriPin(ctx, databaseV2EnrollmentAPIPin)
-	p.enrollmentPin = baoDatabaseControllerPin(enrollment)
-	if err != nil || p.enrollmentPin == ([sha256.Size]byte{}) || p.enrollmentPin == p.serverPin ||
-		p.enrollmentPin == baoDatabaseControllerPin(peer) {
+	peer, err := p.Kubernetes.IoriPin(ctx, DatabaseEnrollmentAPIServerPin)
+	if err != nil || baoDatabaseControllerPin(peer) == p.serverPin || baoDatabaseControllerPin(peer) == ([sha256.Size]byte{}) {
 		return dborderowner.ErrUnavailable
 	}
 	certManager, err := p.Kubernetes.certManagerUID(ctx)

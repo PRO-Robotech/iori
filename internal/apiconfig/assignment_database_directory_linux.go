@@ -85,6 +85,13 @@ func (w *loadedAssignmentInstallationWorkload) openAssignmentDatabaseDirectory(c
 				}
 				return kindidentity.NewDatabasePublicationActivationWriter(cfg.InstallationID, transport)
 			}
+			sessions.publicationReader = func(ctx context.Context) (kindidentity.DatabasePublicationReadClaimSource, kindidentity.DatabasePublicationReadCompletion, error) {
+				transport, err := central(ctx)
+				if err != nil {
+					return nil, nil, err
+				}
+				return kindidentity.NewDatabasePublicationReader(cfg.InstallationID, transport)
+			}
 		}
 	}
 	if profile.PublicationActivation != nil {
@@ -127,7 +134,7 @@ func (w *loadedAssignmentInstallationWorkload) openAssignmentDatabaseDirectory(c
 		},
 		AdmissionPeer: profile.AdmissionPeer, PublicationPeer: profile.PublicationPeer,
 		StatusPeer: profile.StatusPeer, ReadStatus: sessions.databaseStatus,
-		CheckOpenBao: checks.bao, ResolveWriter: sessions.resolve, publicationWriters: sessions,
+		CheckOpenBao: checks.bao, ResolveWriter: sessions.resolve,
 		CheckCNPG: func(ctx context.Context, _ dborderowner.Scope) (time.Time, error) {
 			liveTarget, liveWriter, err := w.confirmCNPGInstallationWriter(ctx, cfg.InstallationID, identities)
 			if err != nil || liveTarget != target || liveWriter != writer {

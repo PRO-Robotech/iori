@@ -11,7 +11,10 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
+	"io"
+	"net/http"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -24,6 +27,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/dbordereffect"
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
 	"github.com/PRO-Robotech/iori/internal/kindidentity"
+	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/PRO-Robotech/iori/internal/spec"
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
 )
@@ -40,12 +44,7 @@ func TestAssignmentDatabaseOpenBaoV2GrantFencesAcceptedAndPublishedOrders(t *tes
 	f.session.TargetID = sessions.enrollments.targetID
 	f.session.Vault = vaultkv.Endpoint{Origin: databaseOpenBaoOrigin, Namespace: receipt.Namespace,
 		KVMount: receipt.BindingMount, AuthMode: vaultkv.AuthProtectedOAuth}
-	directory, transport, _, _, _ := publicationDirectoryTLS(t, f, sessions)
-	identity, err := tls.LoadX509KeyPair(directory.Provider.Listen.CertificateFile, directory.Provider.Listen.KeyFile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	transport.PeerSPKISHA256 = sha256.Sum256(identity.Leaf.RawSubjectPublicKeyInfo)
+	transport := fixtureCentralPublicationReader(t, sessions, receipt.Generation)
 
 	publication := publicationDirectoryObservation(f)
 	pin := databaseidentity.OpenBaoEnrollment{Generation: receipt.Generation, NamespaceID: receipt.NamespaceID, MountAccessor: receipt.BindingAccessor}
@@ -126,8 +125,23 @@ func TestAssignmentDatabaseOpenBaoV2GrantFencesAcceptedAndPublishedOrders(t *tes
 		return grant
 	}
 	before := check()
+	initialRead, err := kindidentity.NewBaoDatabaseInitialBindingClient(receipt, transport, target.ServerSPKI,
+		target.Vault.Origin, target.Vault.KVMount+"/data/orders")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first, err := initialRead(t.Context(), order.Key); err != nil || first.Enrollment.Order != accepted || first.WriterSessionID != before.WriterSessionID {
+		t.Fatalf("the platform did not recover the exact pre-CAS observation: %v", err)
+	}
 	published.Store(true)
 	after := check()
+	publicationRead, err := kindidentity.NewBaoDatabasePublicationConfirmationClient(order.Key.Scope, transport)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := publicationRead(t.Context(), order.Key); err != nil || got.Publication != publication.Publication || got.Assignment.WriterSessionID != after.WriterSessionID {
+		t.Fatalf("the platform did not recover the exact publication: %v", err)
+	}
 	if before.WriterSessionID != after.WriterSessionID || before.AssignmentSHA256 != after.AssignmentSHA256 {
 		t.Fatal("publication changed the authorization for the same confirmed binding")
 	}
@@ -167,4 +181,69 @@ func TestAssignmentDatabaseOpenBaoV2GrantFencesAcceptedAndPublishedOrders(t *tes
 	if _, err := authority.revalidate(t.Context(), after); !errors.Is(err, dborderowner.ErrUnavailable) {
 		t.Fatalf("the previous writer still authorized the credential: %v", err)
 	}
+}
+
+func fixtureCentralPublicationReader(t *testing.T, sessions *activeDatabaseWriterSessions, generation string) ownerhttp.Config {
+	t.Helper()
+	dir := protectedFixtureDir(t)
+	caFile, caKey := writeTLSFiles(t, dir)
+	certificate := func(name, uri string, usage x509.ExtKeyUsage, serial int64) tls.Certificate {
+		t.Helper()
+		files := effectTestCertificate(t, dir, caFile, caKey, name, uri, usage, serial)
+		leaf, err := tls.LoadX509KeyPair(files.CertificateFile, files.KeyFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return leaf
+	}
+	serverCert := certificate("api", kindidentity.DatabaseEnrollmentDirectoryServerURI, x509.ExtKeyUsageServerAuth, 71)
+	platform := certificate("platform", kindidentity.DatabaseEnrollmentDirectoryClientURI, x509.ExtKeyUsageClientAuth, 72)
+	roots, err := LoadRoots(caFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &http.Server{TLSConfig: &tls.Config{Certificates: []tls.Certificate{serverCert}, ClientCAs: roots,
+		ClientAuth: tls.RequireAndVerifyClientCert, MinVersion: tls.VersionTLS13}}
+	server.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !ownerhttp.MatchesPeerURI(r.TLS.PeerCertificates[0], kindidentity.DatabaseEnrollmentDirectoryClientURI) {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, kindidentity.DatabasePublicationReadLimit))
+		var request kindidentity.DatabasePublicationReadRequest
+		if err != nil || !kindidentity.DecodeDatabasePublicationReadPacket(raw, &request) || !request.Valid(time.Now()) {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		expected := map[string]string{"current": kindidentity.DatabasePublicationCurrentPath, "initial": kindidentity.BaoDatabaseInitialBindingPath,
+			"publication": dborderbridge.NativePublicationConfirmationPath}[request.Kind]
+		if r.RequestURI != expected {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		ctx, stop := context.WithDeadline(r.Context(), request.Deadline)
+		defer stop()
+		entry, err := sessions.lookup(ctx, request.Key.Scope)
+		if err != nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		result, err := readActiveDatabaseWriter(ctx, sessions, entry, func(read context.Context) (kindidentity.DatabasePublicationReadResult, error) {
+			fact, err := sessions.enrollments.reports.Read(read, request.Key.Scope, generation)
+			if err != nil {
+				return kindidentity.DatabasePublicationReadResult{}, err
+			}
+			return sessions.observePublicationRead(read, entry, kindidentity.DatabasePublicationReadClaim{Request: request, Assignment: fact.Assignment}), nil
+		})
+		if err != nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		body := directoryWireJSON(t, kindidentity.DatabasePublicationReadResponse{Request: request, Result: &result})
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(body)
+	})
+	endpoint := assignmentAdmissionProviderTestServe(t, server)
+	return ownerhttp.Config{Origin: endpoint.URL, PeerURI: kindidentity.DatabaseEnrollmentDirectoryServerURI,
+		PeerSPKISHA256: sha256.Sum256(serverCert.Leaf.RawSubjectPublicKeyInfo), ClientCertificate: platform, RootCAs: roots}
 }

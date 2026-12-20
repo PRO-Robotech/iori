@@ -5,12 +5,7 @@ package kindidentity
 
 import (
 	"context"
-	"crypto/tls"
-	"crypto/x509"
-	"encoding/json"
 	"time"
-
-	"github.com/google/uuid"
 
 	"github.com/PRO-Robotech/iori/internal/dborderbridge"
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
@@ -18,87 +13,29 @@ import (
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 )
 
-// NewBaoDatabasePublicationConfirmationClient returns a scoped callback for
-// BaoDatabaseCertificateControllerConfig.Confirm. Each call makes one fresh
-// mTLS read against the installation directory with a new request nonce.
+// NewBaoDatabasePublicationConfirmationClient observes a publication through
+// a fresh request to the central Iori directory, under the caller's deadline.
 func NewBaoDatabasePublicationConfirmationClient(scope dborderowner.Scope, transport ownerhttp.Config,
 ) (func(context.Context, dborderowner.Key) (BaoDatabaseDataPKIConfirmation, error), error) {
-	return newBaoDatabasePublicationConfirmationClient(scope, transport, "")
-}
-
-// NewBaoDatabasePublicationDecisionConfirmationClient requests one precise
-// accepted order decision in addition to the selected publication key.
-func NewBaoDatabasePublicationDecisionConfirmationClient(scope dborderowner.Scope, transport ownerhttp.Config, decision string,
-) (func(context.Context, dborderowner.Key) (BaoDatabaseDataPKIConfirmation, error), error) {
-	if !jwsv1.ValidJTI(decision) {
+	if !dborderbridge.ValidNativePublicationScope(scope) {
 		return nil, dborderowner.ErrInvalid
 	}
-	return newBaoDatabasePublicationConfirmationClient(scope, transport, decision)
-}
-
-func newBaoDatabasePublicationConfirmationClient(scope dborderowner.Scope, transport ownerhttp.Config, decision string,
-) (func(context.Context, dborderowner.Key) (BaoDatabaseDataPKIConfirmation, error), error) {
-	if !dborderbridge.ValidNativePublicationScope(scope) || len(transport.ClientCertificate.Certificate) == 0 ||
-		(transport.Path != "" && transport.Path != dborderbridge.NativePublicationConfirmationPath) {
-		return nil, dborderowner.ErrInvalid
-	}
-	leaf, err := x509.ParseCertificate(transport.ClientCertificate.Certificate[0])
-	if err != nil || len(leaf.URIs) != 1 || leaf.URIs[0] == nil || leaf.URIs[0].String() == transport.PeerURI ||
-		!ownerhttp.MatchesPeerURI(leaf, leaf.URIs[0].String()) {
-		return nil, dborderowner.ErrInvalid
-	}
-	transport.Path = dborderbridge.NativePublicationConfirmationPath
-	transport.RequestLimit = dborderbridge.NativePublicationConfirmationLimit
-	transport.ResponseLimit = dborderbridge.NativePublicationConfirmationLimit
-	transport.MinTLSVersion = tls.VersionTLS13
-	transport.CancelDialWithRequest = true
-	if transport.Timeout == 0 || transport.Timeout > dborderowner.DatabaseProviderProbeLifetime {
-		transport.Timeout = dborderowner.DatabaseProviderProbeLifetime
-	}
-	client, err := ownerhttp.New(transport)
+	client, timeout, err := newDatabaseEnrollmentDirectoryClient(transport, dborderbridge.NativePublicationConfirmationPath, DatabasePublicationReadLimit)
 	if err != nil {
 		return nil, err
 	}
 	return func(ctx context.Context, key dborderowner.Key) (BaoDatabaseDataPKIConfirmation, error) {
 		var none BaoDatabaseDataPKIConfirmation
-		if ctx == nil || ctx.Err() != nil {
-			return none, dborderowner.ErrUnavailable
-		}
 		if key.Scope != scope {
 			return none, dborderowner.ErrDenied
 		}
 		started := time.Now()
-		ctx, cancel := context.WithDeadline(ctx, started.Add(transport.Timeout))
-		defer cancel()
-		nonce, err := uuid.NewRandom()
-		if err != nil {
+		result, err := awaitDatabasePublicationRead(ctx, client, timeout, DatabasePublicationReadRequest{Kind: "publication", Key: key})
+		if err != nil || result.Publication == nil {
 			return none, dborderowner.ErrUnavailable
 		}
-		request := dborderbridge.NativePublicationConfirmationRequest{Version: 1, Nonce: nonce.String(), Key: key, DecisionID: decision}
-		if !request.Valid() {
-			return none, dborderowner.ErrInvalid
-		}
-		body, err := json.Marshal(request)
-		if err != nil {
-			return none, dborderowner.ErrUnavailable
-		}
-		raw, err := client.Post(ctx, body)
-		var reply dborderbridge.NativePublicationConfirmationResponse
-		if err != nil || !dborderbridge.DecodeNativePublicationPacket(raw, &reply) || !reply.Valid(request, started, time.Now()) {
-			return none, dborderowner.ErrUnavailable
-		}
-		confirmation, err := ConfirmObservedBaoDatabasePublication(key, reply.WriterSessionID, reply.Observation, started)
-		if err != nil {
-			return none, err
-		}
-		deadline, _ := ctx.Deadline()
-		if deadline.Before(confirmation.Assignment.ValidUntil) {
-			confirmation.Assignment.ValidUntil = deadline.UTC()
-		}
-		if ctx.Err() != nil || !time.Now().Before(confirmation.Assignment.ValidUntil) {
-			return none, dborderowner.ErrUnavailable
-		}
-		return confirmation, nil
+		fact := result.Publication
+		return ConfirmObservedBaoDatabasePublication(key, fact.WriterSessionID, fact.Observation, started)
 	}, nil
 }
 
