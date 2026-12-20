@@ -1201,6 +1201,7 @@ class ReleaseComponentsFixture(unittest.TestCase):
     def downgrade_to_v77(self):
         self.assertEqual(self.metadata["version"], 78)
         self.remove_component("iori-notes")
+        self.remove_last_migration(HELM_INVENTORY["DATABASE_BINDING_CONTROL_MIGRATION"], "databaseBindingControlSQL")
         self.remove_last_migration(HELM_INVENTORY["DATABASE_PUBLICATION_READS_MIGRATION"], "databasePublicationReadsSQL")
         self.remove_last_migration(HELM_INVENTORY["DATABASE_PUBLICATION_ACTIVATIONS_MIGRATION"], "databasePublicationActivationsSQL")
         self.remove_last_migration(HELM_INVENTORY["CNPG_KIND_QUALIFICATION_CAPTURE_MIGRATION"], "cnpgKindQualificationCaptureSQL")
@@ -1219,6 +1220,9 @@ class ReleaseComponentsFixture(unittest.TestCase):
         for path in HELM_INVENTORY["V78_HELM_ADDITIONS"]:
             (self.bundle / path).unlink()
             del site[path]
+        # The v78 activation file is the only member of this new directory.
+        # Earlier releases reject undeclared directories, even when empty.
+        (self.bundle / "deploy/iori/files/kind/sql").rmdir()
         (self.bundle / "examples/config-secret-postgres/migrations").rmdir()
         (self.bundle / "examples/config-secret-postgres").rmdir()
         (self.bundle / "examples").rmdir()
@@ -6718,7 +6722,7 @@ class ReleaseComponentsV78Test(ReleaseComponentsFixture):
 
     def test_pins_withdrawal_and_native_job_storage(self):
         self.assertEqual(self.metadata["version"], 78)
-        self.assertEqual(self.metadata["migrations"]["latestVersion"], "20261220232000")
+        self.assertEqual(self.metadata["migrations"]["latestVersion"], "20261220233000")
         self.assert_kaname_migration(V78_KANAME_INSTALLATION, b"20261220130000", [
             b"20261220050000_iori_environment_withdrawal.sql", HELM_INVENTORY["KANAME_NATIVE_MODEL_MIGRATION"],
         ])
@@ -6783,7 +6787,8 @@ class ReleaseComponentsV78Test(ReleaseComponentsFixture):
                 self.update_bundle()
 
     def test_requires_the_v78_migrations_in_order(self):
-        for key, variable in (("DATABASE_PUBLICATION_READS_MIGRATION", "databasePublicationReadsSQL"),
+        for key, variable in (("DATABASE_BINDING_CONTROL_MIGRATION", "databaseBindingControlSQL"),
+                              ("DATABASE_PUBLICATION_READS_MIGRATION", "databasePublicationReadsSQL"),
                               ("DATABASE_PUBLICATION_ACTIVATIONS_MIGRATION", "databasePublicationActivationsSQL"),
                               ("CNPG_KIND_QUALIFICATION_CAPTURE_MIGRATION", "cnpgKindQualificationCaptureSQL"),
                               ("CNPG_KIND_CREATE_AUDIT_MIGRATION", "cnpgKindCreateAuditSQL"),
