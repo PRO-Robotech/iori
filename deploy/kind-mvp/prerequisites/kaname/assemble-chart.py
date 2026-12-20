@@ -19,12 +19,13 @@ CHART_TREE = "71be0a69e66e70a7137723524aff909d823e88a6"
 
 
 RUNTIME_PATCH = HERE.parent / "kaname-runtime/patches/openbao-private-material.patch"
-RUNTIME_DIGEST = "8fdd0689caff1eded3c43845d95314e88e2f500c07cf3a48dedfe8b2f367bbdf"
+RUNTIME_DIGEST = "4a25a028b8af5b398ae35463b514ada0e0c556da95ee9da5169941a473ad26e3"
 MIGRATIONS = ("internal/migrations/20261216120000_totp_seed_generations_in_bao.sql",
               "internal/migrations/20261217120000_mail_code_references.sql",
               "internal/migrations/20261217130000_operation_key_delivery.sql",
               "internal/migrations/20261217140000_authority_ticket_receipts.sql",
-              "internal/migrations/20261217150000_iori_database_grant_read.sql")
+              "internal/migrations/20261217150000_iori_database_grant_read.sql",
+              "internal/migrations/20261220050000_iori_environment_withdrawal.sql")
 
 
 def merge(base, overlay):
