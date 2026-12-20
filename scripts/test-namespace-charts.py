@@ -1347,19 +1347,24 @@ class NamespaceChartTests(unittest.TestCase):
             self.assertEqual(request["auth"]["kubernetes"]["serviceAccountRef"]["name"], issuer)
             self.assertEqual(verified[secret], [{"key": "tls.crt", "path": role + ".crt"}])
 
+    def publish_database_endpoints(self):
+        pins = {name + ".spki.sha256": sha256(name.encode()).hexdigest() for name in (
+            "openbao-server", "openbao-platform-database-client", "openbao-platform-database-server", "openbao-native-audit-server",
+        )}
+        pins["cnpg-operator-fence.ed25519"] = base64.urlsafe_b64encode(sha256(b"operator-fence").digest()).decode().rstrip("=")
+        path = "/api/v1/namespaces/prt-openbao/configmaps/openbao-database-v2-endpoints"
+        self.server.documents[path] = publication("prt-openbao", "openbao", "openbao-database-v2-endpoints", pins)
+        return pins
+
     def test_iori_native_openbao_connects_only_the_three_installed_authorities(self):
         values = self.iori_inputs() | {"proxy": {"databaseWorkload": {"enabled": True, "componentId": "app"}}}
         calls = self.server.documents
         prefix = "/api/v1/namespaces/prt-openbao/configmaps/"
-        pins = {role + ".spki.sha256": sha256(role.encode()).hexdigest() for role in (
-            "openbao-server", "openbao-platform-database-client", "openbao-platform-database-server", "openbao-native-audit-server",
-        )}
-        pins["cnpg-operator-fence.ed25519"] = base64.urlsafe_b64encode(sha256(b"operator-fence").digest()).decode().rstrip("=")
+        pins = self.publish_database_endpoints()
         key_names = ("issuance", "grant", "enrollment-lease", "permit", "outcome", "resources", "publication", "admission", "approval", "close")
         public = {name + ".ed25519": base64.urlsafe_b64encode(sha256(name.encode()).digest()).decode().rstrip("=") for name in key_names}
         public |= {"auditEpoch": "2b304cd8-53f6-46c2-97c5-d03e711151b7", "auditEpochHmac": "hmac-sha256:" + sha256(b"epoch").hexdigest()}
-        for name, data in (("openbao-database-v2-endpoints", pins), ("openbao-database-v2-public", public)):
-            calls[prefix + name] = publication("prt-openbao", "openbao", name, data)
+        calls[prefix + "openbao-database-v2-public"] = publication("prt-openbao", "openbao", "openbao-database-v2-public", public)
         original = charts.members
         metadata = {"timeout": "2s", "owner": {
             "origin": "https://iori-vault-workload-route.prt-iori.svc.cluster.local:19443",
@@ -1950,6 +1955,7 @@ class NamespaceChartTests(unittest.TestCase):
         self.assert_database_order_genesis(docs)
         cluster = docs["Cluster", "iori-postgres"]["spec"]
         init = cluster["bootstrap"]["initdb"]
+        self.publish_database_endpoints()
         database = self.render_database_qualification(values)
         sql = database["ConfigMap", "iori-db-order-bootstrap"]["data"]["application.sql"]
         self.assertEqual(sql, docs["ConfigMap", "iori-db-order-bootstrap"]["data"]["application.sql"])
@@ -2297,12 +2303,8 @@ class NamespaceChartTests(unittest.TestCase):
     def test_iori_migration_stage_uses_only_the_installed_wal_peer(self):
         platform = "openbao-platform-controller"
         values = self.iori_inputs() | {"nativeJobs": {"enabled": True}}
-        pins = {name + ".spki.sha256": sha256(name.encode()).hexdigest() for name in (
-            "openbao-server", "openbao-platform-database-client", "openbao-platform-database-server", "openbao-native-audit-server",
-        )}
-        pins["cnpg-operator-fence.ed25519"] = base64.urlsafe_b64encode(sha256(b"operator-fence").digest()).decode().rstrip("=")
-        path = "/api/v1/namespaces/prt-openbao/configmaps/openbao-database-v2-endpoints"
-        self.server.documents[path] = publication("prt-openbao", "openbao", "openbao-database-v2-endpoints", pins)
+        self.render_database_qualification(values, error="requires the sealed OpenBao ConfigMap")
+        pins = self.publish_database_endpoints()
         iori = self.render_database_qualification(values)
         platform_peer = {"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "prt-openbao"}},
                          "podSelector": {"matchLabels": {"app.kubernetes.io/name": platform,
