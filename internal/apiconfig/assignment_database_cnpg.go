@@ -95,8 +95,7 @@ func (c *AssignmentDatabaseCNPG) Bind(ctx context.Context, enrollment Assignment
 		cnpg.Plan.Profile != (dbordereffect.CNPGOrderPlanProfile{}) {
 		return dborderowner.ErrInvalid
 	}
-	namespace := dbordereffect.NamespaceTarget{Scope: binding.Scope, ClusterID: binding.ClusterID,
-		Namespace: databaseInfrastructureNamespace, NamespaceUID: kube.NamespaceUID}
+	namespace := c.namespace(binding.Scope, binding.ClusterID)
 	if !pinAssignmentDatabaseNamespaces(namespace, &cnpg.Writer.Namespace, &cnpg.Admission.Namespace, &cnpg.Observer.Namespace) ||
 		!pinAssignmentDatabaseValue(kube.Origin, &cnpg.Writer.Origin) || !pinAssignmentDatabaseValue(kube.CAFile, &cnpg.Writer.CAFile) ||
 		!pinAssignmentDatabaseValue(c.serverPin, &cnpg.Writer.ServerSPKISHA256) ||
@@ -104,19 +103,7 @@ func (c *AssignmentDatabaseCNPG) Bind(ctx context.Context, enrollment Assignment
 		!pinAssignmentDatabaseValue(c.file.WebhookName, &cnpg.Observer.WebhookName) {
 		return dborderowner.ErrDenied
 	}
-	roots, err := LoadRoots(kube.CAFile)
-	if err != nil {
-		return fmt.Errorf("could not read trusted CNPG Kubernetes roots: %w", dborderowner.ErrUnavailable)
-	}
-	reader, err := dborderbridge.NewCNPGQualificationProfileReader(dborderbridge.CNPGQualificationProfileConfig{
-		Origin: kube.Origin, CAFile: kube.CAFile, RootCAs: roots, ServerSPKISHA256: c.serverPin, Timeout: kube.Timeout.Value(),
-		Credentials: effectTokenFile(kube.TokenFile, true), Namespace: namespace,
-		Actor:            dbordereffect.WriterIdentity{Username: kube.QualifierUsername, UID: kube.QualifierUID},
-		ProfileConfigMap: kube.ProfileConfigMap, ProfileConfigMapUID: kube.ProfileConfigMapUID,
-		GuardName: kube.GuardName, LiveWebhookConfig: kube.LiveWebhookConfig,
-		CNPGValidatingWebhookConfig: kube.CNPGValidatingWebhookConfig, CNPGMutatingWebhookConfig: kube.CNPGMutatingWebhookConfig,
-		OperatorNamespace: kube.OperatorNamespace, OperatorDeployment: kube.OperatorDeployment, OperatorContainer: kube.OperatorContainer,
-	})
+	reader, err := c.qualificationReader(namespace)
 	if err != nil {
 		return fmt.Errorf("open assignment CNPG qualification reader: %w", err)
 	}
@@ -139,4 +126,29 @@ func (c *AssignmentDatabaseCNPG) Bind(ctx context.Context, enrollment Assignment
 	probe.CNPGProfile = reader
 	runtime.Owner.CNPG, runtime.ProviderProbe = cnpg, &probe
 	return nil
+}
+
+func (c *AssignmentDatabaseCNPG) namespace(scope dborderowner.Scope, clusterID string) dbordereffect.NamespaceTarget {
+	return dbordereffect.NamespaceTarget{Scope: scope, ClusterID: clusterID,
+		Namespace: databaseInfrastructureNamespace, NamespaceUID: c.file.Kubernetes.NamespaceUID}
+}
+
+func (c *AssignmentDatabaseCNPG) qualificationActor() dbordereffect.WriterIdentity {
+	return dbordereffect.WriterIdentity{Username: c.file.Kubernetes.QualifierUsername, UID: c.file.Kubernetes.QualifierUID}
+}
+
+func (c *AssignmentDatabaseCNPG) qualificationReader(namespace dbordereffect.NamespaceTarget) (*dborderbridge.CNPGQualificationProfileReader, error) {
+	kube := c.file.Kubernetes
+	roots, err := LoadRoots(kube.CAFile)
+	if err != nil {
+		return nil, dborderowner.ErrUnavailable
+	}
+	return dborderbridge.NewCNPGQualificationProfileReader(dborderbridge.CNPGQualificationProfileConfig{
+		Origin: kube.Origin, CAFile: kube.CAFile, RootCAs: roots, ServerSPKISHA256: c.serverPin, Timeout: kube.Timeout.Value(),
+		Credentials: effectTokenFile(kube.TokenFile, true), Namespace: namespace,
+		Actor: c.qualificationActor(), ProfileConfigMap: kube.ProfileConfigMap, ProfileConfigMapUID: kube.ProfileConfigMapUID,
+		GuardName: kube.GuardName, LiveWebhookConfig: kube.LiveWebhookConfig,
+		CNPGValidatingWebhookConfig: kube.CNPGValidatingWebhookConfig, CNPGMutatingWebhookConfig: kube.CNPGMutatingWebhookConfig,
+		OperatorNamespace: kube.OperatorNamespace, OperatorDeployment: kube.OperatorDeployment, OperatorContainer: kube.OperatorContainer,
+	})
 }

@@ -7,6 +7,9 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"errors"
+	"os"
+	"path/filepath"
 
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
 	"github.com/PRO-Robotech/iori/internal/trustedfile"
@@ -29,6 +32,70 @@ func NewCNPGOrderPlanInstaller(cfg CNPGOrderPlanInstallerConfig) (*CNPGOrderPlan
 		return nil, err
 	}
 	return &CNPGOrderPlanInstaller{verifier}, nil
+}
+
+// Ensure installs the exact accepted order. If an earlier invocation saved
+// the signed evidence before it could publish the approval, reuse that
+// evidence with fresh checks instead of creating a conflicting artifact.
+func (i *CNPGOrderPlanInstaller) Ensure(ctx context.Context, order dborderowner.EffectOrder,
+	issue func(context.Context, dborderowner.EffectOrder) (CNPGQualifiedOrderApproval, error),
+) error {
+	if i == nil || issue == nil {
+		return dborderowner.ErrInvalid
+	}
+	if ctx == nil || ctx.Err() != nil {
+		return dborderowner.ErrUnavailable
+	}
+	renderer := i.verifier.renderer
+	draft, err := renderer.Draft(order)
+	if err != nil {
+		return err
+	}
+	path := filepath.Join(renderer.directory, draft.ApprovalFile)
+	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+		_, err := renderer.Load(ctx, order)
+		return err
+	}
+	result, exists, err := readPendingCNPGQualification(path + ".evidence")
+	if err != nil {
+		return err
+	}
+	if !exists {
+		result, err = issue(ctx, order)
+		if err != nil {
+			return err
+		}
+	}
+	if result.Approval.Order != order {
+		return dborderowner.ErrDenied
+	}
+	err = i.Install(ctx, result)
+	if !errors.Is(err, dborderowner.ErrConflict) || exists {
+		return err
+	}
+	// Another installer may have won the publication race with evidence
+	// from a different set of dry runs for the same accepted order.
+	if _, err := renderer.Load(ctx, order); err == nil {
+		return nil
+	}
+	winner, present, readErr := readPendingCNPGQualification(path + ".evidence")
+	if readErr != nil || !present || winner.Approval.Order != order {
+		return err
+	}
+	return i.Install(ctx, winner)
+}
+
+func readPendingCNPGQualification(path string) (CNPGQualifiedOrderApproval, bool, error) {
+	raw, err := trustedfile.Read(path, MaxCNPGQualificationEvidenceSize, true)
+	if err == nil {
+		defer clear(raw)
+		result, err := DecodeCNPGQualifiedOrderApproval(raw)
+		return result, true, err
+	}
+	if _, statErr := os.Lstat(path); errors.Is(statErr, os.ErrNotExist) {
+		return CNPGQualifiedOrderApproval{}, false, nil
+	}
+	return CNPGQualifiedOrderApproval{}, true, dborderowner.ErrUnavailable
 }
 
 // Install verifies portable signed qualification evidence against an independent

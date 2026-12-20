@@ -70,6 +70,47 @@ func TestCNPGOrderQualifierInstallsExactEvidenceAndApproval(t *testing.T) {
 	}
 }
 
+func TestCNPGOrderInstallerResumesPersistedEvidence(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("the artifact publisher uses the Linux trusted-directory implementation")
+	}
+	f := newCNPGQualifierFixture(t)
+	read := f.installer.verifier.readState
+	var reads int
+	f.installer.verifier.readState = func(ctx context.Context, order dborderowner.EffectOrder) (CNPGQualificationState, error) {
+		reads++
+		if reads == 2 {
+			return CNPGQualificationState{}, dborderowner.ErrUnavailable
+		}
+		return read(ctx, order)
+	}
+	var issued int
+	issue := func(ctx context.Context, order dborderowner.EffectOrder) (CNPGQualifiedOrderApproval, error) {
+		issued++
+		return f.qualifier.Qualify(ctx, order)
+	}
+	if err := f.installer.Ensure(t.Context(), f.draft.Order, issue); !errors.Is(err, dborderowner.ErrUnavailable) || issued != 1 {
+		t.Fatalf("interrupted installation did not leave recoverable evidence: %v", err)
+	}
+	if _, err := f.renderer.Load(t.Context(), f.draft.Order); !errors.Is(err, dborderowner.ErrUnavailable) {
+		t.Fatalf("installed a plan after the independent check failed: %v", err)
+	}
+	f.installer.verifier.readState = read
+	f.state.Closed = true
+	if err := f.installer.Ensure(t.Context(), f.draft.Order, issue); !errors.Is(err, dborderowner.ErrDenied) || issued != 1 {
+		t.Fatalf("pending evidence bypassed the current close fence: %v", err)
+	}
+	f.state.Closed = false
+	for range 2 {
+		if err := f.installer.Ensure(t.Context(), f.draft.Order, issue); err != nil || issued != 1 {
+			t.Fatalf("retry did not finish with the original independent captures: %v", err)
+		}
+	}
+	if plan, err := f.renderer.Load(t.Context(), f.draft.Order); err != nil || len(plan.Objects) != cnpgResourceCount {
+		t.Fatalf("settled qualification did not load through the native renderer: %v", err)
+	}
+}
+
 func TestCNPGOrderQualifierPinsAccountServerSecretBeforeDryRun(t *testing.T) {
 	f := newCNPGQualifierFixtureWithTrust(t, true)
 	tlsUID := f.state.TLSSecretUID

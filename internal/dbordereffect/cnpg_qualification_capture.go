@@ -7,6 +7,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/sha256"
+	"crypto/x509"
 	"encoding/json"
 	"io"
 	"mime"
@@ -55,15 +57,17 @@ type ReadCNPGQualificationAudit func(context.Context, CNPGQualificationAuditQuer
 // source. These ports must be installed by the capture service, outside caller
 // control. Keep SigningKey separate from the order approval signer.
 type CNPGQualificationCollectorConfig struct {
-	Origin      string
-	CAFile      string
-	Timeout     time.Duration
-	Renderer    *CNPGOrderPlanRenderer
-	Actor       WriterIdentity
-	SigningKey  ed25519.PrivateKey
-	ReadState   ReadCNPGQualificationState
-	Credentials CNPGCreateCredential
-	ReadAudit   ReadCNPGQualificationAudit
+	Origin           string
+	CAFile           string
+	RootCAs          *x509.CertPool
+	ServerSPKISHA256 [sha256.Size]byte
+	Timeout          time.Duration
+	Renderer         *CNPGOrderPlanRenderer
+	Actor            WriterIdentity
+	SigningKey       ed25519.PrivateKey
+	ReadState        ReadCNPGQualificationState
+	Credentials      CNPGCreateCredential
+	ReadAudit        ReadCNPGQualificationAudit
 }
 
 type CNPGQualificationCollector struct {
@@ -89,7 +93,12 @@ func NewCNPGQualificationCollector(cfg CNPGQualificationCollectorConfig) (*CNPGQ
 	if err != nil {
 		return nil, dborderowner.ErrInvalid
 	}
-	transport, err := ioriclient.NewSingleExchangeTransport(cfg.CAFile)
+	var transport *http.Transport
+	if cfg.RootCAs != nil || cfg.ServerSPKISHA256 != ([sha256.Size]byte{}) {
+		transport, err = NewCNPGKubernetesTransport(cfg.CAFile, cfg.RootCAs, cfg.ServerSPKISHA256)
+	} else {
+		transport, err = ioriclient.NewSingleExchangeTransport(cfg.CAFile)
+	}
 	if err != nil {
 		return nil, dborderowner.ErrInvalid
 	}
