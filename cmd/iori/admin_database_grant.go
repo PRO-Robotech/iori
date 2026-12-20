@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 
 	"google.golang.org/protobuf/proto"
 
@@ -29,6 +30,10 @@ func databaseSourceForRequest(view *ioriv1.EnvironmentView, requestID string) st
 func (target adminWorkloadTarget) recoverDatabaseVersion(ctx context.Context, iori *ioriclient.Client,
 	kaname *ioriclient.ChildRegistrationClient, subject, requestID, bindingID, savedVersion string, diagnostics io.Writer,
 ) (string, error) {
+	assignment, err := readDatabaseGrantAssignment(ctx, iori, target.address)
+	if err != nil {
+		return "", err
+	}
 	scope := ioriclient.DatabaseRegistrationScope{
 		Address: target.address, SourceID: target.grant.Targets[0].GetId(),
 		ServiceAccountID: target.enrollment.GetServiceAccountId(), BindingID: bindingID,
@@ -71,8 +76,38 @@ func (target adminWorkloadTarget) recoverDatabaseVersion(ctx context.Context, io
 	if !proto.Equal(current, target.enrollment) {
 		return "", errors.New("the Iori workload enrollment changed during the PostgreSQL binding check")
 	}
+	if assignment != nil {
+		current, err := readDatabaseGrantAssignment(ctx, iori, target.address)
+		if err != nil {
+			return "", err
+		}
+		if !proto.Equal(current, assignment) {
+			return "", errors.New("the Iori controller assignment changed during the PostgreSQL binding check")
+		}
+	}
 	if ctx.Err() != nil {
 		return "", ctx.Err()
 	}
 	return version, nil
+}
+
+func readDatabaseGrantAssignment(ctx context.Context, iori *ioriclient.Client,
+	address *ioriv1.EnvironmentAddress,
+) (*ioriv1.AssignmentView, error) {
+	assignment, meta, err := iori.GetControllerAssignment(ctx, address.GetEnvironmentId())
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if err != nil {
+		// The grant works under the user's current permissions and on
+		// installations without the controller assignment API.
+		if ioriclient.ExitCode(err) == 4 || meta.HTTPStatus == http.StatusNotFound {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("read the current Iori controller assignment for the PostgreSQL grant: %w", err)
+	}
+	if !proto.Equal(assignment.GetAddress(), address) {
+		return nil, errors.New("the Iori controller assignment belongs to a different Environment")
+	}
+	return assignment, nil
 }

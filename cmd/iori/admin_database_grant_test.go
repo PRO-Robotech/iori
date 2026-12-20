@@ -48,17 +48,22 @@ func TestAdminDatabaseBindingCheckRecoversVersionInNewSession(t *testing.T) {
 		wantError, wantUnavailable   bool
 		expectedReads                int32
 	}{
-		{name: "fresh console with no saved receipt", expectedReads: 5},
-		{name: "receipt agrees with Kaname", change: "saved", expectedReads: 5},
-		{name: "registration changed from the saved version", change: "old version", wantDiagnostic: "different version from the saved receipt", wantUnavailable: true, expectedReads: 2},
-		{name: "endpoint unavailable", status: http.StatusNotFound, wantDiagnostic: "lookup is unavailable", wantUnavailable: true, expectedReads: 2},
-		{name: "registration denied", status: http.StatusForbidden, wantDiagnostic: "Kaname denied", wantUnavailable: true, expectedReads: 2},
-		{name: "login expired", status: http.StatusUnauthorized, wantDiagnostic: "current Kaname registration login at ACR 2", wantError: true, expectedReads: 2},
-		{name: "receipt points to another account", change: "foreign receipt", wantDiagnostic: "exact coordinates", wantUnavailable: true, expectedReads: 2},
-		{name: "malformed receipt", change: "malformed", wantDiagnostic: "invalid Kaname PostgreSQL registration receipt", wantUnavailable: true, expectedReads: 2},
-		{name: "source moved to another request", change: "source drift", wantDiagnostic: "accepted PostgreSQL request changed", wantError: true, expectedReads: 3},
-		{name: "environment moved to another account", change: "account drift", wantDiagnostic: "Iori Environment", wantError: true, expectedReads: 3},
-		{name: "current app enrollment changed", change: "enrollment drift", wantDiagnostic: "workload enrollment changed", wantError: true, expectedReads: 5},
+		{name: "fresh console before the first controller assignment", expectedReads: 7},
+		{name: "receipt agrees with Kaname", change: "saved", expectedReads: 7},
+		{name: "unchanged active controller assignment", change: "stable assignment", expectedReads: 7},
+		{name: "assignment API absent", change: "assignment absent", expectedReads: 6},
+		{name: "assignment read permission is optional", change: "assignment forbidden", expectedReads: 6},
+		{name: "registration changed from the saved version", change: "old version", wantDiagnostic: "different version from the saved receipt", wantUnavailable: true, expectedReads: 3},
+		{name: "endpoint unavailable", status: http.StatusNotFound, wantDiagnostic: "lookup is unavailable", wantUnavailable: true, expectedReads: 3},
+		{name: "registration denied", status: http.StatusForbidden, wantDiagnostic: "Kaname denied", wantUnavailable: true, expectedReads: 3},
+		{name: "login expired", status: http.StatusUnauthorized, wantDiagnostic: "current Kaname registration login at ACR 2", wantError: true, expectedReads: 3},
+		{name: "receipt points to another account", change: "foreign receipt", wantDiagnostic: "exact coordinates", wantUnavailable: true, expectedReads: 3},
+		{name: "malformed receipt", change: "malformed", wantDiagnostic: "invalid Kaname PostgreSQL registration receipt", wantUnavailable: true, expectedReads: 3},
+		{name: "source moved to another request", change: "source drift", wantDiagnostic: "accepted PostgreSQL request changed", wantError: true, expectedReads: 4},
+		{name: "environment moved to another account", change: "account drift", wantDiagnostic: "Iori Environment", wantError: true, expectedReads: 4},
+		{name: "current app enrollment changed", change: "enrollment drift", wantDiagnostic: "workload enrollment changed", wantError: true, expectedReads: 6},
+		{name: "current controller assignment changed", change: "assignment drift", wantDiagnostic: "controller assignment changed", wantError: true, expectedReads: 7},
+		{name: "assignment belongs to another account", change: "foreign assignment", wantDiagnostic: "controller assignment belongs to a different Environment", wantError: true, expectedReads: 2},
 		{name: "confirmed grant has another granter", change: "foreign binding", wantDiagnostic: "does not match this user's exact workload grant", wantError: true, expectedReads: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -100,6 +105,8 @@ func TestAdminDatabaseBindingCheckRecoversVersionInNewSession(t *testing.T) {
 				Id: enrolled, Done: true, PrincipalType: "user", PrincipalId: user, CreatedBy: user,
 				CreatedAt: timestamppb.New(at), ModifiedAt: timestamppb.New(at), Result: &operation.Operation_Response{Response: packed},
 			}
+			assignment := &ioriv1.AssignmentView{Address: proto.CloneOf(address), State: "not_requested", LastGeneration: proto.Int64(0)}
+			currentAssignment := proto.CloneOf(assignment)
 			registrationAccount := account
 			switch tc.change {
 			case "foreign receipt":
@@ -112,6 +119,18 @@ func TestAdminDatabaseBindingCheckRecoversVersionInNewSession(t *testing.T) {
 				app.WorkloadEnrollment.ClientId = "soc00000000000000002"
 			case "foreign binding":
 				binding.GrantedByUserId = "usr00000000000000002"
+			case "foreign assignment":
+				assignment.Address.AccountId = "acc00000000000000002"
+			case "stable assignment", "assignment drift":
+				currentAssignment.State, currentAssignment.LastGeneration = "active", proto.Int64(1)
+				currentAssignment.PlanState, currentAssignment.ProtectedTargetsDigest = proto.String("usable"), proto.String(describeTestDigest)
+				currentAssignment.Active = &ioriv1.AssignmentEntry{
+					Generation: 1, ControllerSubjectId: "sva00000000000000003",
+					RequestedAt: timestamppb.New(at), ActivatedAt: timestamppb.New(at),
+				}
+				if tc.change == "stable assignment" {
+					assignment = proto.CloneOf(currentAssignment)
+				}
 			}
 			marshal := func(message proto.Message) []byte {
 				t.Helper()
@@ -122,6 +141,7 @@ func TestAdminDatabaseBindingCheckRecoversVersionInNewSession(t *testing.T) {
 				return raw
 			}
 			bindingBody, viewBody, appBody, opBody := marshal(binding), marshal(view), marshal(app), marshal(op)
+			assignmentBody, currentAssignmentBody := marshal(assignment), marshal(currentAssignment)
 			regBody := fmt.Sprintf(`{"sourceId":%q,"accountId":%q,"projectId":%q,"applicationId":%q,"environmentId":%q,"serviceAccountId":%q,"accessBindingId":%q,"version":%q}`,
 				dbCatalogSource, registrationAccount, project, getTestApp, dbCatalogEnv, service, bindingID, timestamp)
 			if tc.change == "malformed" {
@@ -145,7 +165,7 @@ func TestAdminDatabaseBindingCheckRecoversVersionInNewSession(t *testing.T) {
 					}
 					_, _ = w.Write(bindingBody)
 				case "/iam/v1/childRegistrations/iori/database/" + dbCatalogSource:
-					if n != 2 || r.Header.Get("Authorization") != "Bearer "+native ||
+					if n != 3 || r.Header.Get("Authorization") != "Bearer "+native ||
 						r.URL.Query().Get("account_id") != account || r.URL.Query().Get("access_binding_id") != bindingID ||
 						r.URL.Query().Get("service_account_id") != service || r.URL.Query().Get("project_id") != project ||
 						r.URL.Query().Get("application_id") != getTestApp || r.URL.Query().Get("environment_id") != dbCatalogEnv {
@@ -157,18 +177,36 @@ func TestAdminDatabaseBindingCheckRecoversVersionInNewSession(t *testing.T) {
 						return
 					}
 					_, _ = w.Write([]byte(regBody))
+				case "/iori/v1/environments/" + dbCatalogEnv + "/controllerAssignment":
+					if (n != 2 && n != 7) || r.Header.Get("Authorization") != "Bearer "+primary {
+						t.Error("the controller assignment was not read under the Iori login around the Kaname registration read")
+					}
+					switch tc.change {
+					case "assignment absent":
+						w.WriteHeader(http.StatusNotFound)
+						return
+					case "assignment forbidden":
+						w.WriteHeader(http.StatusForbidden)
+						fmt.Fprintf(w, `{"code":7,"message":%q,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"iori.kacho.cloud","reason":"FORBIDDEN_ACTION"}]}`, marker)
+						return
+					}
+					if n == 2 {
+						_, _ = w.Write(assignmentBody)
+					} else {
+						_, _ = w.Write(currentAssignmentBody)
+					}
 				case "/iori/v1/environments/" + dbCatalogEnv:
-					if n != 3 || r.Header.Get("Authorization") != "Bearer "+primary {
+					if n != 4 || r.Header.Get("Authorization") != "Bearer "+primary {
 						t.Error("the current order was not rechecked under the Iori login")
 					}
 					_, _ = w.Write(viewBody)
 				case "/operations/" + enrolled:
-					if n != 4 || r.Header.Get("Authorization") != "Bearer "+primary {
+					if n != 5 || r.Header.Get("Authorization") != "Bearer "+primary {
 						t.Error("the enrollment receipt was not rechecked under the Iori login")
 					}
 					_, _ = w.Write(opBody)
 				case "/iori/v1/applications/" + getTestApp:
-					if n != 5 || r.Header.Get("Authorization") != "Bearer "+primary ||
+					if n != 6 || r.Header.Get("Authorization") != "Bearer "+primary ||
 						r.URL.RawQuery != "workloadEnrollmentOperationId="+enrolled {
 						t.Error("the live enrollment was not rechecked against the exact receipt")
 					}
