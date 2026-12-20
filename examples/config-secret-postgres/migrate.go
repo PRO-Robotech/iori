@@ -35,13 +35,15 @@ func migrationConfig() (*pgx.ConnConfig, error) {
 	}
 	invalid := errors.New("the migration needs a dedicated PostgreSQL login, the application database and a trusted TLS CA")
 	u, err := url.Parse(dsn)
-	if err != nil || u.User == nil || !migrationLogin.MatchString(u.User.Username()) || u.Path != "/application" || u.RawQuery != "sslmode=verify-full" {
+	if err != nil || u.User == nil || !migrationLogin.MatchString(u.User.Username()) || u.Path != "/application" ||
+		(u.RawQuery != "sslmode=verify-full" && u.RawQuery != "connect_timeout=5&sslmode=verify-full") {
 		return nil, invalid
 	}
 	pool, err := postgresConfig(dsn, ca)
 	if err != nil || pool.ConnConfig.User != u.User.Username() || pool.ConnConfig.Database != "application" || pool.ConnConfig.TLSConfig == nil {
 		return nil, invalid
 	}
+	pool.ConnConfig.RequireAuth = "scram-sha-256"
 	return pool.ConnConfig, nil
 }
 

@@ -31,6 +31,7 @@ func TestMigrationRequiresSeparateCredentials(t *testing.T) {
 		{"owner", "postgresql://app_migration:private@db/application?sslmode=verify-full"},
 		{"wrong database", "postgresql://iori_migrate_0123456789abcdef0123456789abcdef:private@db/postgres?sslmode=verify-full"},
 		{"plaintext", "postgresql://iori_migrate_0123456789abcdef0123456789abcdef:private@127.0.0.1/application?sslmode=disable"},
+		{"other connection options", "postgresql://iori_migrate_0123456789abcdef0123456789abcdef:private@db/application?connect_timeout=5&sslmode=verify-full&options=-csearch_path=public"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Setenv("MIGRATION_DATABASE_URL", test.dsn)
@@ -132,15 +133,15 @@ func TestMigrationAndHTTPPostgres(t *testing.T) {
 		GRANT USAGE ON SCHEMA iori_example TO iori_example_app;
 	`, login, migrationPassword, time.Now().Add(5*time.Minute).UTC().Format(time.RFC3339), runtimePassword, login, login))
 
-	migrationURL := fmt.Sprintf("postgresql://%s:%s@%s/application?sslmode=verify-full", login, migrationPassword, host)
+	migrationURL := fmt.Sprintf("postgresql://%s:%s@%s/application?connect_timeout=5&sslmode=verify-full", login, migrationPassword, host)
 	t.Setenv("MIGRATION_DATABASE_URL", migrationURL)
 	t.Setenv("MIGRATION_DATABASE_CA_FILE", ca)
 	cfg, err := migrationConfig()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.TLSConfig == nil || cfg.TLSConfig.InsecureSkipVerify {
-		t.Fatal("migration TLS is not verified")
+	if cfg.TLSConfig == nil || cfg.TLSConfig.InsecureSkipVerify || cfg.RequireAuth != "scram-sha-256" {
+		t.Fatal("migration requires verified TLS and SCRAM")
 	}
 	// A failed permission check must roll back both DDL and receipt.
 	sql("GRANT CREATE ON SCHEMA iori_example TO iori_example_app")
