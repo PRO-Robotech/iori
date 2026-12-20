@@ -81,6 +81,8 @@ func migrationJournalDatabase(t *testing.T) (*pgxpool.Pool, *pgxpool.Config, *pg
 	_, err := admin.Exec(ctx, `
         REVOKE ALL ON DATABASE iori FROM public;
         CREATE ROLE iori_runtime NOLOGIN;
+        CREATE ROLE iori_api LOGIN IN ROLE iori_runtime;
+        CREATE ROLE iori_job_migration_neighbor LOGIN IN ROLE iori_runtime;
         CREATE ROLE iori_job_migration_owner NOLOGIN;
         CREATE ROLE iori_job_migration_runtime NOLOGIN;
         CREATE ROLE iori_job_migration_read NOLOGIN;
@@ -94,11 +96,6 @@ func migrationJournalDatabase(t *testing.T) (*pgxpool.Pool, *pgxpool.Config, *pg
 	}
 	contract := cnpgMigrationJournalFixtureSQL(t)
 	if _, err := admin.Exec(ctx, contract, pgx.QueryExecModeSimpleProtocol); err != nil {
-		t.Fatal(err)
-	}
-	// In a Jobs-only profile the API login can appear after postInit SQL.
-	if _, err := admin.Exec(ctx, `CREATE ROLE iori_api LOGIN IN ROLE iori_runtime;
-        CREATE ROLE iori_job_migration_neighbor LOGIN IN ROLE iori_runtime`, pgx.QueryExecModeSimpleProtocol); err != nil {
 		t.Fatal(err)
 	}
 	return admin, config("iori_job_migration", "iori"), config("iori_job_migration_reader", "iori")
@@ -154,7 +151,7 @@ func checkCNPGMigrationAPILeaseFixture(t *testing.T, admin *pgxpool.Pool, base *
 	api, neighbor := open("iori_api"), open("iori_job_migration_neighbor")
 	read, err := NewCNPGMigrationAPILeaseReader(ctx, api, wal)
 	if err != nil {
-		t.Fatal("API exact lease readback is unavailable after login enrollment", err)
+		t.Fatal("API exact lease readback is unavailable after bootstrap", err)
 	}
 	record, err := read(ctx, request)
 	if err != nil || record.Request != request || record.Phase != CNPGMigrationRetired || record.Version != 4 || record.LoginOID != 71 {
@@ -189,8 +186,21 @@ func checkCNPGMigrationAPILeaseFixture(t *testing.T, admin *pgxpool.Pool, base *
 		t.Fatal("neighbor login was admitted through the API pool", err)
 	}
 	var version int64
-	if err := neighbor.QueryRow(ctx, `SELECT lease_version FROM iori_job_migration_api.read_lease($1::jsonb)`, raw).Scan(&version); !errors.Is(err, pgx.ErrNoRows) {
+	const readSQL = `SELECT lease_version FROM iori_job_migration_api.read_lease($1::jsonb)`
+	var notGranted *pgconn.PgError
+	if err := neighbor.QueryRow(ctx, readSQL, raw).Scan(&version); !errors.As(err, &notGranted) || notGranted.Code != "42501" {
+		t.Fatal("API reads widened the runtime group's access", err)
+	}
+	if _, err := admin.Exec(ctx, `GRANT USAGE ON SCHEMA iori_job_migration_api TO iori_job_migration_neighbor;
+        GRANT EXECUTE ON FUNCTION iori_job_migration_api.read_lease(jsonb) TO iori_job_migration_neighbor`, pgx.QueryExecModeSimpleProtocol); err != nil {
+		t.Fatal(err)
+	}
+	if err := neighbor.QueryRow(ctx, readSQL, raw).Scan(&version); !errors.Is(err, pgx.ErrNoRows) {
 		t.Fatal("a different runtime member could read the API's exact request", err)
+	}
+	if _, err := admin.Exec(ctx, `REVOKE USAGE ON SCHEMA iori_job_migration_api FROM iori_job_migration_neighbor;
+        REVOKE EXECUTE ON FUNCTION iori_job_migration_api.read_lease(jsonb) FROM iori_job_migration_neighbor`, pgx.QueryExecModeSimpleProtocol); err != nil {
+		t.Fatal(err)
 	}
 	for _, check := range []struct {
 		pool *pgxpool.Pool

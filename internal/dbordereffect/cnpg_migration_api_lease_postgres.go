@@ -43,7 +43,7 @@ SELECT current_user = session_user AND current_user = 'iori_api' AND current_dat
        AND NOT has_schema_privilege(login.oid, api.oid, 'CREATE')
        AND NOT EXISTS (
            SELECT FROM aclexplode(coalesce(api.nspacl, acldefault('n', api.nspowner))) AS x
-           WHERE x.grantee <> owner.oid AND (x.grantee <> runtime.oid OR x.privilege_type <> 'USAGE' OR x.is_grantable))
+           WHERE x.grantee <> owner.oid AND (x.grantee <> login.oid OR x.privilege_type <> 'USAGE' OR x.is_grantable))
        AND NOT has_schema_privilege(login.oid, source.oid, 'USAGE')
        AND NOT has_table_privilege(login.oid, journal.oid, 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN')
        AND NOT has_any_column_privilege(login.oid, journal.oid, 'SELECT,INSERT,UPDATE,REFERENCES')
@@ -59,7 +59,7 @@ SELECT current_user = session_user AND current_user = 'iori_api' AND current_dat
        AND has_function_privilege(login.oid, reader.oid, 'EXECUTE')
        AND NOT EXISTS (
            SELECT FROM aclexplode(coalesce(reader.proacl, acldefault('f', reader.proowner))) AS x
-           WHERE x.grantee <> owner.oid AND (x.grantee <> runtime.oid OR x.privilege_type <> 'EXECUTE' OR x.is_grantable))
+           WHERE x.grantee <> owner.oid AND (x.grantee <> login.oid OR x.privilege_type <> 'EXECUTE' OR x.is_grantable))
 FROM pg_roles AS login CROSS JOIN pg_roles AS runtime CROSS JOIN pg_roles AS owner
 JOIN pg_namespace AS source ON source.nspowner = owner.oid AND source.nspname = 'iori_job_migration'
 JOIN pg_namespace AS api ON api.nspowner = owner.oid AND api.nspname = 'iori_job_migration_api'

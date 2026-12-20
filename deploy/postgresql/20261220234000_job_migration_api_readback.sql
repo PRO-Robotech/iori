@@ -33,8 +33,6 @@ AS $read_api$
 $read_api$;
 
 REVOKE ALL ON FUNCTION iori_job_migration_api.read_lease(jsonb) FROM PUBLIC;
--- The group exists during initdb. The function independently checks the API
--- login, which CNPG can reconcile after completing this bootstrap contract.
-GRANT USAGE ON SCHEMA iori_job_migration_api TO iori_runtime;
-GRANT EXECUTE ON FUNCTION iori_job_migration_api.read_lease(jsonb) TO iori_runtime;
+GRANT USAGE ON SCHEMA iori_job_migration_api TO iori_api;
+GRANT EXECUTE ON FUNCTION iori_job_migration_api.read_lease(jsonb) TO iori_api;
 COMMIT;
