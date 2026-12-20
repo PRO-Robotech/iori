@@ -389,7 +389,7 @@ func setAttachedIntent(workspace string, cmd *command) {
 		return
 	}
 	switch cmd.name {
-	case "copy", "app create", "env create", "env assign", "deploy", "rollback", "promote",
+	case "copy", "app create", "env create", "env assign", "deploy", "rollback", "promote", "stop", "start",
 		"secret create", "secret update", "secret delete", "config create", "config update", "config delete":
 		cmd.intentFile = filepath.Join(workspace, "intent-"+rand.Text()+".intent.json")
 	}

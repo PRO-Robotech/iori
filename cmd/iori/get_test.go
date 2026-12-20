@@ -28,6 +28,8 @@ const (
 func TestGetCommandReadsIDsWithoutChangingExistingJSONCommands(t *testing.T) {
 	t.Setenv("IORI_PROFILE", "selected")
 	for _, tc := range []struct{ args, name, id, parent, output string }{
+		{"describe app/" + getTestApp, "app describe", getTestApp, "", "table"},
+		{"describe app " + getTestApp + " -o json", "app describe", getTestApp, "", "json"},
 		{"describe env " + getTestEnv, "env describe", getTestEnv, "", "table"},
 		{"describe -o json env/" + getTestEnv, "env describe", getTestEnv, "", "json"},
 		{"get accounts", "account list", "", "", "table"},
@@ -149,7 +151,7 @@ func TestGetRejectsUnsupportedScopeAndNeverEchoesInput(t *testing.T) {
 		"get projects --page-size 1", "get app " + getTestApp + " --project " + getTestProject,
 		"get app " + getTestApp + " --page-token private-cursor", "get app " + getTestApp + " extra",
 		"get projects -o yaml", "get rolebindings", "get projects --unsupported=private", "get apps --project invalid", "get apps -o --help",
-		"describe app/" + getTestApp, "describe env " + getTestEnv + " -o name", "describe envs --app " + getTestApp,
+		"describe app/" + getTestApp + " --env " + getTestEnv, "describe app/private", "describe env " + getTestEnv + " -o name", "describe envs --app " + getTestApp,
 		"describe env private", "describe env " + getTestEnv + " --profile ../private",
 		"get accounts --account=acc00000000000000009", "get project/", "get accounts --project " + getTestProject,
 		"get account private", "get project " + getTestProject + " --account acc00000000000000009",

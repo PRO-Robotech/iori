@@ -3229,6 +3229,13 @@ class Acceptance:
                 and isinstance(entry["specDigest"], str) and re.fullmatch(r"sha256:[0-9a-f]{64}", entry["specDigest"])
                 and history == {"revisions": [entry]},
                 "worker revision catalog differed from the exact first revision")
+        overview = self.command(console, "describe the worker application", "describe", app_ref, "-o", "json", notices=None)
+        visible = overview.get("environments")
+        require(set(overview) == {"application", "environments"} and isinstance(overview.get("application"), dict)
+                and all(overview["application"].get(key) == value for key, value in application.items())
+                and isinstance(visible, list) and len(visible) == 1 and isinstance(visible[0], dict)
+                and all(visible[0].get(key) == value for key, value in environment.items()),
+                "application description does not match the registered environment")
 
     def account_replay(self, attach, browser_settings):
         first_browser = Browser(*browser_settings)
@@ -4713,7 +4720,8 @@ class Acceptance:
         spec = ("--env", env, "--spec", "scaled.yaml")
         valid = self.validate_spec(console, "validate the two worker replicas", *spec)
         require(valid["valid"] is True, "invalid scaled specification")
-        scaled = self.write_revision(console, "deploy two replicas with the original grants", "deploy", *spec,
+        scaled = self.write_revision(console, "deploy two replicas with the original grants", "apply",
+                                     "env/" + env, "-f", "scaled.yaml", "--if-revision", revision,
                                      intent="scaled.intent.json", timeout=110)["revision"]
         require(int(scaled) == int(revision) + 1, "scaling did not create a new revision")
         self.observe(console, env, scaled)

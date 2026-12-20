@@ -161,6 +161,14 @@ func parseGet(args []string, profile, commandName string) (command, error) {
 	paged := cmd.catalogPage.Size != nil || cmd.catalogPage.Token != nil
 	kind := getResourceKind(argsOnly[0])
 	if commandName == "describe" {
+		if kind == "app" {
+			if len(argsOnly) != 2 || !jwsv1.ValidApplicationID(cmd.resourceID) ||
+				paged || suppliedAccount || suppliedProject || suppliedApp || suppliedEnv {
+				return cmd, flags.argumentError("describe app requires one application ID. Find it with iori get apps --project PROJECT_ID")
+			}
+			cmd.name = "app describe"
+			return cmd, nil
+		}
 		if kind == "database" {
 			if len(argsOnly) != 2 || envFlags != 1 || !jwsv1.ValidEnvironmentID(cmd.envID) ||
 				paged || suppliedAccount || suppliedProject || suppliedApp || !validDatabaseStatusSelector(cmd.resourceID, qualifiedName) {

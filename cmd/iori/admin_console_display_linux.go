@@ -12,7 +12,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/spec"
 )
 
-const adminConsoleVerbs = "help --help -h exit put get describe wait top account member grant auth app env copy spec operation status logs deploy rollback promote resume secret config image web project workload audit"
+const adminConsoleVerbs = "help --help -h exit put get describe wait top account member grant auth app env copy spec operation status logs deploy apply rollback promote stop start resume secret config image web project workload audit"
 const adminConsoleSubcommands = "create status invite revoke login list get assign validate history show update delete import grant probe resume --help -h"
 const adminConsoleGetResources = "account accounts member project projects grant grants app apps application applications env envs environment environments assignment revision revisions database databases db secret secrets config configs"
 
@@ -79,12 +79,12 @@ func adminConsoleVisiblePrefix(line []byte) int {
 				}
 				resource = "-"
 			}
-		case (verb == "logs" || verb == "top" || verb == "status") && resource == "env":
+		case consoleEnvTarget(verb) && resource == "env":
 			if !adminConsoleValue(word, "ien-", partial) {
 				return offset
 			}
 			resource = "-"
-		case (verb == "logs" || verb == "top" || verb == "status") && resource == "":
+		case consoleEnvTarget(verb) && resource == "":
 			choices := "env env/"
 			if verb == "logs" {
 				choices += " app ingress build db"
@@ -140,6 +140,14 @@ func adminConsoleWord(word, choices string, partial bool) bool {
 	return false
 }
 
+func consoleEnvTarget(verb string) bool {
+	switch verb {
+	case "logs", "top", "status", "apply", "deploy", "start", "stop":
+		return true
+	}
+	return false
+}
+
 func adminConsoleEchoFlag(verb, subcommand, flag string, partial bool) (string, bool) {
 	name := strings.TrimLeft(flag, "-")
 	if verb == "auth" && subcommand == "login" && adminConsoleWord(flag, "--acr", partial) {
@@ -167,10 +175,10 @@ func adminConsoleEchoFlag(verb, subcommand, flag string, partial bool) (string, 
 			return "", true
 		}
 	}
-	if verb == "deploy" && adminConsoleWord(flag, "--if-empty", partial) {
+	if (verb == "deploy" || verb == "apply") && adminConsoleWord(flag, "--if-empty", partial) {
 		return "", true
 	}
-	if verb == "deploy" && adminConsoleWord(flag, "--if-revision", partial) {
+	if (verb == "deploy" || verb == "apply") && adminConsoleWord(flag, "--if-revision", partial) {
 		return "number", true
 	}
 	if verb == "logs" && adminConsoleWord(flag, "--source", partial) {
@@ -237,7 +245,15 @@ func adminConsoleEchoFlag(verb, subcommand, flag string, partial bool) (string, 
 			return "hidden", true
 		}
 	}
-	if verb == "status" && name == "env" {
+	if verb == "apply" || verb == "deploy" || verb == "stop" || verb == "start" {
+		switch name {
+		case "intent-file", "spec", "f", "filename", "write-precondition-file":
+			return "hidden", true
+		case "timeout":
+			return "duration", true
+		}
+	}
+	if consoleEnvTarget(verb) && name == "env" {
 		return "env-ref", true
 	}
 	if verb == "resume" && name == "operation" {

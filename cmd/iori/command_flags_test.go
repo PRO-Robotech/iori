@@ -129,7 +129,10 @@ func TestResourceFlagsRejectInvalidReferences(t *testing.T) {
 }
 
 func TestCLIFlagsPreserveSuccessfulSyntax(t *testing.T) {
-	cmd, err := parseCommand([]string{"deploy", "--env", "first", "--env", logEnvironment,
+	if _, err := parseCommand([]string{"deploy", "--env", "first", "--env", logEnvironment, "--spec", "app.yaml"}); err == nil {
+		t.Fatal("a second environment must not silently redirect a deployment")
+	}
+	cmd, err := parseCommand([]string{"deploy", "--env", logEnvironment,
 		"--spec=--input.yaml", "--wait=false", "--wait", "-o", "wide", "--output", "json", "--"})
 	if err != nil || cmd.envID != logEnvironment || cmd.specFile != "--input.yaml" || !cmd.wait || cmd.output != "json" {
 		t.Fatalf("deploy parsed as %+v, error = %v", cmd, err)

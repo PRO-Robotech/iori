@@ -73,6 +73,7 @@ const usage = `Usage:
   iori spec show --env ID --revision N
   iori audit list --env ID [--page-size N] [--page-token TOKEN]
   iori operation get --id ID [-o table|wide|json]
+  iori describe app APP_ID [-o table|json]
   iori describe env ENV_ID [-o table|json]
   iori describe database REQUEST_ID --env ENV_ID [-o table|json]
   iori describe database/SOURCE_ID --env ENV_ID [-o table|json]
@@ -81,6 +82,8 @@ const usage = `Usage:
   iori status env/ENV_ID [--revision N] [--watch --timeout 10m] [-o table|wide|json]
   iori status --env ENV_ID [--revision N] [--watch --timeout 10m] [-o table|wide|json]
 ` + logsUsage + `
+  iori apply env/ENV_ID -f FILE [--intent-file PATH] [--if-empty | --if-revision N | --write-precondition-file PATH] [--wait --timeout 10m]
+  iori deploy env/ENV_ID -f FILE [--intent-file PATH] [--if-empty | --if-revision N | --write-precondition-file PATH] [--wait --timeout 10m]
   iori deploy --env ID --spec FILE [--intent-file PATH] [--if-empty | --if-revision N | --write-precondition-file PATH] [--wait --timeout 10m]
   iori stop env/ENV_ID [--revision N] [--intent-file PATH] [--wait=false] [--timeout 10m]
   iori start env/ENV_ID [--revision N] [--intent-file PATH] [--wait=false] [--timeout 10m]
@@ -264,6 +267,8 @@ func runParsedCommand(ctx context.Context, cmd command, stdout, stderr io.Writer
 	var metadata ioriclient.ResponseMeta
 	code = 0
 	switch cmd.name {
+	case "app describe":
+		return runDescribeApplication(ctx, client, cmd, stdout, stderr)
 	case "app get":
 		result, metadata, err = client.GetApplication(ctx, cmd.resourceID)
 	case "env get":
@@ -378,6 +383,10 @@ func parseCommand(args []string) (command, error) {
 		return parseDatabaseWait(args, profile)
 	}
 	flags := newCommandFlags(cmd.name)
+	// Both spellings submit the same complete, conditional ReplaceSpec intent.
+	if cmd.name == "apply" {
+		cmd.name = "deploy"
+	}
 	flags.StringVar(&cmd.profile, "profile", profile, "Iori profile")
 	defaultOutput := "json"
 	switch cmd.name {
@@ -439,7 +448,10 @@ func parseCommand(args []string) (command, error) {
 	var rollbackTo string
 	catalogList := cmd.name == "app list" || cmd.name == "env list"
 	requiresEnv := !catalogList && cmd.name != "operation get" && cmd.name != "resume"
-	if requiresEnv {
+	var deployEnvs, deployFiles int
+	if cmd.name == "deploy" {
+		flags.Func("env", "environment ID", func(value string) error { deployEnvs++; cmd.envID = value; return nil })
+	} else if requiresEnv {
 		flags.StringVar(&cmd.envID, "env", "", "environment ID")
 	}
 	switch cmd.name {
@@ -467,7 +479,9 @@ func parseCommand(args []string) (command, error) {
 		flags.DurationVar(&cmd.timeout, "timeout", cliwait.DefaultTimeout, "wait timeout")
 		switch cmd.name {
 		case "deploy":
-			flags.StringVar(&cmd.specFile, "spec", "", "declaration file")
+			for _, alias := range []string{"spec", "f", "filename"} {
+				flags.Func(alias, "declaration file", func(value string) error { deployFiles++; cmd.specFile = value; return nil })
+			}
 			flags.StringVar(&cmd.preconditionFile, "write-precondition-file", "", "trusted write precondition file")
 			flags.BoolVar(&cmd.ifEmpty, "if-empty", false, "write the first declaration only")
 			singleStringFlag(flags, "if-revision", &cmd.revision)
@@ -486,7 +500,27 @@ func parseCommand(args []string) (command, error) {
 		}
 		return cmd, errors.New("unknown Iori command. Use iori --help")
 	}
-	if err := flags.parse(args); err != nil {
+	if cmd.name == "deploy" {
+		names, err := flags.parseArgs(args, true)
+		if err != nil {
+			return cmd, err
+		}
+		if deployEnvs > 1 || (deployEnvs == 1 && len(names) > 0) {
+			return cmd, flags.argumentError("specify exactly one target environment with env/ENV_ID or --env ENV_ID")
+		}
+		if deployFiles > 1 {
+			return cmd, flags.argumentError("specify one declaration file using -f, --filename or --spec")
+		}
+		if len(names) > 0 {
+			if startsFlag(names[0]) {
+				return cmd, flags.argumentError("unexpected positional argument")
+			}
+			if !jwsv1.ValidEnvironmentID(positionalEnvironmentID(names)) {
+				return cmd, flags.argumentError("specify one environment as env/ENV_ID, env ENV_ID or --env ENV_ID")
+			}
+			cmd.envID = positionalEnvironmentID(names)
+		}
+	} else if err := flags.parse(args); err != nil {
 		return cmd, err
 	}
 	formats := []string{"json"}
@@ -513,9 +547,13 @@ func parseCommand(args []string) (command, error) {
 		required = "--app"
 	case cmd.name == "operation get" && cmd.operationID == "":
 		required = "--id"
+	case cmd.name == "deploy" && cmd.envID == "":
+		return cmd, flags.argumentError("specify the target as env/ENV_ID or --env ENV_ID")
+	case cmd.name == "deploy" && cmd.specFile == "":
+		return cmd, flags.argumentError("specify the declaration file with -f FILE or --spec FILE")
 	case requiresEnv && cmd.envID == "":
 		required = "--env"
-	case (cmd.name == "spec validate" || cmd.name == "deploy" || cmd.name == "promote") && cmd.specFile == "":
+	case (cmd.name == "spec validate" || cmd.name == "promote") && cmd.specFile == "":
 		required = "--spec"
 	case (cmd.name == "spec show" || cmd.name == "promote") && cmd.revision == "":
 		required = "--revision"

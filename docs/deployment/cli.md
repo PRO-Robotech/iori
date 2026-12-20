@@ -94,11 +94,22 @@ export IORI_PROFILE=demo
 "$IORI_BUNDLE/bin/iori" get projects --account account/ACCOUNT_ID -o name
 "$IORI_BUNDLE/bin/iori" get apps --project project/PROJECT_ID -o name
 "$IORI_BUNDLE/bin/iori" get app/APP_ID -o wide
+"$IORI_BUNDLE/bin/iori" describe app/APP_ID
 "$IORI_BUNDLE/bin/iori" get envs --app app/APP_ID -o name
 "$IORI_BUNDLE/bin/iori" get env/ENV_ID
 "$IORI_BUNDLE/bin/iori" describe env/ENV_ID
 "$IORI_BUNDLE/bin/iori" get revisions --env env/ENV_ID -o name
 ```
+
+Команда `describe app/APP_ID` показывает проект, аккаунт, регистрацию и все видимые окружения приложения. Возьмите из столбца `RESOURCE` нужную ссылку `env/ENV_ID` и передайте её в `describe`, `status`, `logs` или `top`. Для записи используйте ту же ссылку.
+
+```sh
+iori apply env/ENV_ID -f spec.yaml --if-empty --wait --intent-file first.intent.json
+iori get revisions --env env/ENV_ID
+iori deploy env/ENV_ID -f updated.yaml --if-revision 1 --wait --intent-file update.intent.json
+```
+
+Первый вызов создаёт ревизию только в пустом окружении. Перед обновлением подставьте актуальный номер вместо `1`. Обе команды сохраняют декларацию целиком. Укажите все нужные компоненты, связи и ранее принятые заказы PostgreSQL. Сокращение `-f` равнозначно `--filename` и `--spec`. Укажите ровно одно окружение и один файл. При потере ответа на обновление выполните `iori resume --intent-file update.intent.json --wait` в том же профиле. Если другой пользователь уже изменил декларацию, прочитайте новую ревизию и проверьте изменения до следующей записи.
 
 Ссылки можно копировать и при создании ресурсов. Например, в консоли после `get accounts -o name` передайте выбранную строку в `project create --account account/ACCOUNT_ID --name notes`. Затем используйте `app create --project project/PROJECT_ID --name api --env-name dev` и `env create --app app/APP_ID --name stage`. В командах `project grant` и `grant revoke` тип ссылки в `--confirm` должен совпадать с целью. Обычные ID и ссылки на ту же цель дают один и тот же запрос.
 

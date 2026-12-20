@@ -275,6 +275,10 @@ func TestAdminConsoleVisibleRegistrationValues(t *testing.T) {
 		line string
 		want string
 	}{
+		{"apply env/" + getTestEnv + " -f private.yaml", "apply env/" + getTestEnv + " -f "},
+		{"deploy env " + getTestEnv + " --if-revision 3", "deploy env " + getTestEnv + " --if-revision 3"},
+		{"stop env/" + getTestEnv + " --revision 1", "stop env/" + getTestEnv + " --revision 1"},
+		{"start env/" + getTestEnv + " --intent-file private.json", "start env/" + getTestEnv + " --intent-file "},
 		{"project grant --resume iam.project.view/" + controller, "project grant --resume iam.project.view/" + controller},
 		{"project grant --resume=iori.controller/" + controller, "project grant --resume=iori.controller/" + controller},
 		{"project grant --resume iori.operator/" + user, "project grant --resume iori.operator/" + user},

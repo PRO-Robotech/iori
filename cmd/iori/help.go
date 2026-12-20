@@ -88,6 +88,8 @@ func showHelp(args []string, mode helpMode, stdout, stderr io.Writer) int {
 			if len(args) > 1 {
 				kind, _, _ := strings.Cut(args[1], "/")
 				switch getResourceKind(kind) {
+				case "app":
+					prefix = "describe app"
 				case "env":
 					prefix = "describe env"
 				case "database":
@@ -155,7 +157,8 @@ func showHelp(args []string, mode helpMode, stdout, stderr io.Writer) int {
 	case "auth status":
 		fmt.Fprintln(stdout, "Inspect saved credentials locally. Use --account with a Kaname ID or account/ID to compare their account claims to that account.")
 		fmt.Fprintln(stdout, "An absent claim is shown separately. The API checks access when you request a resource.")
-	case "deploy":
+	case "deploy", "apply":
+		fmt.Fprintln(stdout, "apply and deploy replace the full Iori declaration. Use env/ENV_ID or --env ENV_ID and exactly one of -f, --filename or --spec.")
 		fmt.Fprintln(stdout, "Validate the spec before deployment. Save an intent file to resume the same request after an interruption.")
 		fmt.Fprintln(stdout, "Use --if-empty for the first revision in an environment. If another write wins, recover the original intent or use a different destination.")
 		fmt.Fprintln(stdout, "Use --if-revision N to require the exact existing base before sending a change.")
@@ -207,6 +210,9 @@ func showHelp(args []string, mode helpMode, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "Show HTTP requests and 5xx responses per second, each measured over five minutes. Use env/ENV_ID or env ENV_ID.")
 		showEnvReferenceHelp(stdout, inside)
 		fmt.Fprintln(stdout, "Default window 15m, step 1m. Use -o wide for UTC history or -o json for both verified series. A dash means no observation at that time.")
+	case "describe app":
+		fmt.Fprintln(stdout, "Show the application and its visible environments. Pass app/APP_ID or app APP_ID from get apps --project PROJECT_ID.")
+		fmt.Fprintln(stdout, "Use describe env/ENV_ID for component status and diagnostics.")
 	case "describe", "describe env":
 		fmt.Fprintln(stdout, "Show registration, the saved revision, its exact status and next action. Use env/ENV_ID or env ENV_ID.")
 		showEnvReferenceHelp(stdout, inside)

@@ -4015,7 +4015,7 @@ class WorkerBindingTrialTest(unittest.TestCase):
         self.assertEqual(events.mock_calls, [
             call.write(console, ANY, "deploy", "--env", env, "--spec", "bindings.yaml",
                        intent="bound.intent.json", timeout=110),
-            call.write(console, ANY, "deploy", "--env", env, "--spec", "scaled.yaml",
+            call.write(console, ANY, "apply", "env/" + env, "-f", "scaled.yaml", "--if-revision", "2",
                        intent="scaled.intent.json", timeout=110),
             *reads, *recovered("grant"), *recovered("revoke"), *recovered("grant"),
             call.write(console, ANY, "rollback", "--env", env, "--to", "1",
@@ -4736,7 +4736,8 @@ class WorkerExperienceTest(unittest.TestCase):
                        "observedAt": self.expires, "components": [{"id": "app", "kind": "worker", "state": "ready"}]}
         entry = {"environmentId": self.env, "revision": self.revision, "createdAt": self.expires,
                  "specDigest": "sha256:" + "1" * 64}
-        return [{"applications": [app]}, {"environments": [env]}, description, {"revisions": [dict(entry)]}, entry]
+        return [{"applications": [app]}, {"environments": [env]}, description, {"revisions": [dict(entry)]}, entry,
+                {"application": dict(app), "environments": [dict(env)]}]
 
     def test_worker_assignment_reads_pin_the_address_generation_and_active_controller(self):
         address = {"accountId": self.account, "projectId": self.project_id, "applicationId": self.app,
@@ -4827,6 +4828,7 @@ class WorkerExperienceTest(unittest.TestCase):
             call("describe", "env/" + self.env, "-o", "json"),
             call("get", "revisions", "--env", "env/" + self.env, "-o", "json"),
             call("get", "revision/" + self.revision, "--env", "env/" + self.env, "-o", "json"),
+            call("describe", "app/" + self.app, "-o", "json"),
         ])
 
     def test_worker_stops_before_reusing_a_malformed_or_unexpected_name(self):
@@ -4858,6 +4860,8 @@ class WorkerExperienceTest(unittest.TestCase):
             (3, ("revisions",), []), (3, ("revisions", 0, "specDigest"), "sha256:" + "2" * 64),
             (3, ("nextPageToken",), "private-response"), (4, ("revision",), "2"),
             (4, ("environmentId",), "ien-" + "9" * 17), (4, ("spec",), "private-response"),
+            (5, ("application", "projectId"), "other"), (5, ("environments",), []),
+            (5, ("environments", 0, "applicationId"), "iap-" + "8" * 17),
         ):
             with self.subTest(path=path):
                 frames = self.worker_frames()

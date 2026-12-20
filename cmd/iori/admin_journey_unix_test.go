@@ -81,7 +81,7 @@ func TestAttachedReservationResumesPrintedDefaultPath(t *testing.T) {
 
 func TestAttachedIntentPathsRespectSessionBoundaries(t *testing.T) {
 	root := protectedFixtureDir(t)
-	for _, name := range []string{"app create", "env create", "env assign", "deploy", "rollback", "promote", "secret create", "config create", "secret update", "config update", "secret delete", "config delete"} {
+	for _, name := range []string{"app create", "env create", "env assign", "deploy", "rollback", "promote", "start", "stop", "secret create", "config create", "secret update", "config update", "secret delete", "config delete"} {
 		a, b := command{name: name}, command{name: name}
 		setAttachedIntent(root, &a)
 		setAttachedIntent(root, &b)
