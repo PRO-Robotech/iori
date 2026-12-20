@@ -19,8 +19,14 @@ var openBaoAuditHMAC = regexp.MustCompile(`^hmac-sha256:[a-f0-9]{64}$`)
 func auditHMAC(value string) bool { return openBaoAuditHMAC.MatchString(value) }
 
 type auditedOpenBaoBinding struct {
-	id, caHash, dsnHash, createdHash string
-	requestedAt, completedAt         time.Time
+	id, caHash, dsnHash      string
+	created                  openBaoAuditCreation
+	requestedAt, completedAt time.Time
+}
+
+type openBaoAuditCreation struct {
+	hash string
+	at   time.Time
 }
 
 type openBaoBindingAuditFrame struct {
@@ -58,20 +64,11 @@ func correlateOpenBaoBindingAudit(records [][]byte, query OpenBaoBindingAuditQue
 			return audit, false
 		}
 	}
-	if response.response["auth"] != nil || response.response["wrap_info"] != nil || !emptyString(response.response["error"]) ||
-		response.response["errors"] != nil {
+	_, created, ok := openBaoCASZeroResponse(response.response)
+	if !ok {
 		return audit, false
 	}
-	data, _ := response.response["data"].(map[string]any)
-	created, _ := data["created_time"].(string)
-	deletion, _ := data["deletion_time"].(string)
-	if !fields(data, "created_time", "custom_metadata", "deletion_time", "destroyed", "version") ||
-		!auditHMAC(created) || data["custom_metadata"] != nil || data["destroyed"] != false ||
-		(!emptyString(data["deletion_time"]) && !auditHMAC(deletion)) ||
-		data["version"] != json.Number("1") {
-		return audit, false
-	}
-	return auditedOpenBaoBinding{id: request.id, caHash: ca, dsnHash: dsn, createdHash: created,
+	return auditedOpenBaoBinding{id: request.id, caHash: ca, dsnHash: dsn, created: created,
 		requestedAt: request.at, completedAt: response.at}, true
 }
 
@@ -140,4 +137,29 @@ func openBaoCASZeroRequest(raw any) (string, string, bool) {
 	dsn, _ := values["dsn"].(string)
 	return ca, dsn, fields(body, "options", "data") && fields(options, "cas") && options["cas"] == json.Number("0") &&
 		fields(values, "ca", "dsn") && auditHMAC(ca) && auditHMAC(dsn)
+}
+
+func openBaoCASZeroResponse(response map[string]any) (map[string]any, openBaoAuditCreation, bool) {
+	var creation openBaoAuditCreation
+	data, _ := response["data"].(map[string]any)
+	created, _ := data["created_time"].(string)
+	deletion, _ := data["deletion_time"].(string)
+	if response["auth"] != nil || response["wrap_info"] != nil || !emptyString(response["error"]) || response["errors"] != nil ||
+		!fields(data, "created_time", "custom_metadata", "deletion_time", "destroyed", "version") ||
+		data["custom_metadata"] != nil || data["destroyed"] != false ||
+		(!emptyString(data["deletion_time"]) && !auditHMAC(deletion)) || data["version"] != json.Number("1") {
+		return nil, creation, false
+	}
+	if auditHMAC(created) {
+		creation.hash = created
+		return data, creation, true
+	}
+	// OpenBao 2.7.3 serializes KV creation time as a native time.Time.
+	// Compare it with the independently read version's physical creation time.
+	at := auditTime(created)
+	if at.IsZero() || at.Format(time.RFC3339Nano) != created {
+		return nil, creation, false
+	}
+	creation.at = at
+	return data, creation, true
 }

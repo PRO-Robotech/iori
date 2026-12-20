@@ -66,8 +66,8 @@ type OpenBaoBindingAuditQuery struct {
 // OpenBaoBindingAuditBatch comes from the authenticated device. Scan both
 // selectors and all records for the resulting native request IDs, including
 // errors, duplicate and conflicting records. Complete requires a gap-free
-// query. The reader must bound IO and preserve device order when delivering
-// the selected raw records.
+// query. The reader must bound IO and preserve device order and the verified
+// evidence fields in the selected JSON records.
 type OpenBaoBindingAuditBatch struct {
 	Source   OpenBaoAuditSource
 	Complete bool
@@ -261,8 +261,12 @@ func bindingIssuanceTime(issuance OpenBaoBindingIssuance, dispatch dborderowner.
 func matchesBindingRead(live OpenBaoBindingRead, audit auditedOpenBaoBinding, intent dborderowner.EffectIntent,
 	started, checkedAt time.Time, skew time.Duration,
 ) bool {
+	createdMatches := live.CreatedTimeHash == audit.created.hash
+	if !audit.created.at.IsZero() {
+		createdMatches = live.CreatedAt.Equal(audit.created.at) && auditHMAC(live.CreatedTimeHash)
+	}
 	return live.Version == "1" && live.CurrentVersion == "1" && live.DeletionTime.IsZero() && !live.Destroyed && live.CredentialsVerified &&
-		live.PayloadDigest == intent.BindingPayloadDigest && live.CreatedTimeHash == audit.createdHash &&
+		live.PayloadDigest == intent.BindingPayloadDigest && createdMatches &&
 		live.CAHash == audit.caHash && live.DSNHash == audit.dsnHash &&
 		!live.MeasuredAt.Before(started) && !live.MeasuredAt.After(checkedAt) &&
 		!live.CreatedAt.IsZero() && !live.CreatedAt.Before(audit.requestedAt.Add(-skew)) &&
@@ -276,7 +280,7 @@ func bindingAppliedOutcome(dispatch dborderowner.EffectDispatch, query OpenBaoBi
 	fields := []string{source.DeviceID, source.DeviceEpoch, source.NamespaceID, source.MountAccessor,
 		query.AccessorHash, query.CorrelationHash, audit.id, audit.requestedAt.UTC().Format(time.RFC3339Nano),
 		audit.completedAt.UTC().Format(time.RFC3339Nano), live.CreatedAt.UTC().Format(time.RFC3339Nano),
-		audit.createdHash, audit.caHash, audit.dsnHash, live.Version, dispatch.RequestID, dispatch.Permit.ID, dispatch.ProofDigest,
+		live.CreatedTimeHash, audit.caHash, audit.dsnHash, live.Version, dispatch.RequestID, dispatch.Permit.ID, dispatch.ProofDigest,
 		dispatch.Permit.Intent.TargetDigest, dispatch.Permit.Intent.ProviderPlanDigest, dispatch.Permit.Intent.BindingPayloadDigest}
 	if pin := live.Enrollment; pin != (databaseidentity.OpenBaoEnrollment{}) {
 		fields = append(fields, pin.Generation, pin.NamespaceID, pin.MountAccessor)
