@@ -48,28 +48,8 @@ func TestAssignmentDatabaseAdmissionVerifiesRemoteDecisionAgainstLiveEnrollment(
 		SeedFile: writeFile(t, dir, "admission.seed", private.Seed(), 0600), PeerURI: writerURI, PeerSPKI: writerKey,
 		Listen: ControllerListener{Address: "127.0.0.1:1", CertificateFile: signerTLS.CertificateFile, KeyFile: signerTLS.KeyFile, ClientCAFile: ca}}
 
-	existing, source := orderAdmissionTestProfile(t)
-	settings := existing.Settings
-	scope := settings.Scope
-	a := scope.Address
-	settings.EnvironmentScoped = true
-	settings.Vault.Namespace = databaseidentity.OpenBaoNamespace(scope.InstallationID, a.AccountID, a.ProjectID, a.ApplicationID, a.EnvironmentID)
-	target := proto.CloneOf(existing.Targets.(orderAdmissionTestTarget).value)
-	target.Target.Generation, source.AssignmentGeneration = 1, 1
-	target.TrustedBuildState = &ioriv1.TrustedBuildState{
-		Mode: "base", AssignmentGeneration: 1, RequiredPlatforms: []string{"linux/amd64"}, TransitionOpen: proto.Bool(false),
-	}
-	normalized, err := spec.NormalizeV1(target.Current.Spec, target.Current.NormalizationVersion)
-	if err != nil {
-		t.Fatal(err)
-	}
-	target.Current.ComponentFingerprints = []*ioriv1.ComponentFingerprint{
-		{ComponentId: "worker", Fingerprint: normalized.ComponentFingerprints["worker"]},
-	}
-	expires := time.Now().Add(time.Minute).UTC()
-	target.LiveWorkloadIdentity = &ioriv1.LiveWorkloadIdentity{ClusterId: settings.ClusterID, Audience: audience,
-		ServiceAccountId: "sva00000000000000001", ClientId: "soc00000000000000001", ExpiresAt: timestamppb.New(expires)}
-
+	settings, source, target := installedAdmissionTestTarget(t, audience)
+	scope, expires := settings.Scope, target.LiveWorkloadIdentity.ExpiresAt.AsTime()
 	remote, local := newAdmissionDecisionTarget(target), newAdmissionDecisionTarget(target)
 	registry := dborderbridge.InstallationRegistry{InstallationID: scope.InstallationID, ControllerID: "controller", HomeAccountID: home,
 		ClusterID: settings.ClusterID, VaultAudience: audience, Targets: remote,
@@ -241,4 +221,31 @@ func TestDatabaseAdmissionReusesOnlyEnrolledProvisioner(t *testing.T) {
 			}
 		})
 	}
+}
+
+func installedAdmissionTestTarget(t *testing.T, audience string) (dborderproof.Settings, dborderbridge.SourceOrder, *ioriv1.ControllerTarget) {
+	t.Helper()
+	existing, source := orderAdmissionTestProfile(t)
+	settings := existing.Settings
+	scope := settings.Scope
+	a := scope.Address
+	settings.EnvironmentScoped = true
+	settings.Vault.Namespace = databaseidentity.OpenBaoNamespace(scope.InstallationID, a.AccountID, a.ProjectID, a.ApplicationID, a.EnvironmentID)
+	target := proto.CloneOf(existing.Targets.(orderAdmissionTestTarget).value)
+	target.Target.Generation, source.AssignmentGeneration = 1, 1
+	target.TrustedBuildState = &ioriv1.TrustedBuildState{
+		Mode: "base", AssignmentGeneration: 1, RequiredPlatforms: []string{"linux/amd64"}, TransitionOpen: proto.Bool(false),
+	}
+	normalized, err := spec.NormalizeV1(target.Current.Spec, target.Current.NormalizationVersion)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target.Current.ComponentFingerprints = []*ioriv1.ComponentFingerprint{
+		{ComponentId: "worker", Fingerprint: normalized.ComponentFingerprints["worker"]},
+	}
+	expires := time.Now().Add(time.Minute).UTC()
+	target.LiveWorkloadIdentity = &ioriv1.LiveWorkloadIdentity{ClusterId: settings.ClusterID, Audience: audience,
+		ServiceAccountId: "sva00000000000000001", ClientId: "soc00000000000000001", ExpiresAt: timestamppb.New(expires)}
+
+	return settings, source, target
 }

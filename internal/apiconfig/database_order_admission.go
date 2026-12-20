@@ -146,6 +146,10 @@ func databaseOrderAdmissionSignerListener(config NativeDatabaseOrderAdmissionRun
 }
 
 func databaseOrderAdmissionHandler(scope dborderowner.Scope, authority dborderbridge.AdmissionAuthority) http.Handler {
+	return scopedDatabaseOrderAdmissionHandler(func(asked dborderowner.Scope) bool { return asked == scope }, authority)
+}
+
+func scopedDatabaseOrderAdmissionHandler(allowed func(dborderowner.Scope) bool, authority dborderbridge.AdmissionAuthority) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		if r.URL.RequestURI() != databaseOrderAdmissionPath {
@@ -173,7 +177,7 @@ func databaseOrderAdmissionHandler(scope dborderowner.Scope, authority dborderbr
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		if request.Source.Key.Scope != scope {
+		if allowed == nil || !allowed(request.Source.Key.Scope) {
 			w.WriteHeader(http.StatusForbidden)
 			return
 		}

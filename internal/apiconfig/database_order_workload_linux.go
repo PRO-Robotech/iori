@@ -32,6 +32,8 @@ type DatabaseWorkloadRuntime struct {
 	DataProfile      OpenDatabaseDataProfile
 
 	qualificationIssuer *databaseQualificationIssuerEnrollment
+	orderAdmission      *databaseAdmissionProfile
+	leasePublicKeyFile  string
 }
 
 type databaseWorkloadOpen struct {
@@ -148,6 +150,17 @@ func (p *databaseWorkloadOpen) open(ctx context.Context, cfg vaultWorkloadRouteC
 	}
 	if issuer := runtime.qualificationIssuer; issuer != nil {
 		if err := issuer.mount(p.server, o, runtime.ComponentID, runtime.MetadataPeers, read, wal); err != nil {
+			p.release()
+			p.release = nil
+			return nil, err
+		}
+	}
+	if c := runtime.orderAdmission; c != nil {
+		admission, err := c.open(o, directory, runtime.qualificationIssuer, runtime.leasePublicKeyFile)
+		if err == nil {
+			err = admission.mount(p.server, runtime.MetadataPeers)
+		}
+		if err != nil {
 			p.release()
 			p.release = nil
 			return nil, err

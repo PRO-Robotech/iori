@@ -47,6 +47,7 @@ type databaseWorkloadConfiguration struct {
 	Data                         databaseDataProfileConfig `json:"data"`
 
 	QualificationIssuer *databaseQualificationIssuerEnrollment `json:"qualificationIssuer,omitempty"`
+	OrderAdmission      *databaseAdmissionProfile              `json:"orderAdmission,omitempty"`
 }
 
 type databaseWorkloadCaller struct {
@@ -139,6 +140,7 @@ func (c databaseWorkloadConfiguration) runtime(ctx context.Context, guard vaultW
 			Model: kanameregistry.ModelPin{Revision: c.ModelRevision, Digest: c.ModelDigest}},
 		Provider: provider, DataProfile: openData,
 		qualificationIssuer: c.QualificationIssuer,
+		orderAdmission:      c.OrderAdmission, leasePublicKeyFile: c.Data.Lease.LeasePublicKeyFile,
 	}, nil
 }
 
