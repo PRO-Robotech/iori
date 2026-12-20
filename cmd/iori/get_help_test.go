@@ -24,7 +24,7 @@ func TestGetResourceHelp(t *testing.T) {
 		{[]string{"env", "envs", "environment", "environments"}, "envs --app APP_ID\nenv ENV_ID\nenv/ENV_ID", true},
 		{[]string{"assignment", "assignment/" + getTestEnv}, "assignment --env ENV_ID\nassignment/ENV_ID", false},
 		{[]string{"revision", "revisions", "revision/17"}, "revisions --env ENV_ID\nrevision N --env ENV_ID\nrevision/N --env ENV_ID", false},
-		{[]string{"database", "databases", "db"}, "databases --env ENV_ID", false},
+		{[]string{"database", "databases", "db", "database/" + dbCatalogSource}, "databases --env ENV_ID\ndatabase SOURCE_ID --env ENV_ID\ndatabase/SOURCE_ID --env ENV_ID", false},
 		{[]string{"secret", "secrets"}, "secrets --env ENV_ID\nsecret SECRET_ID\nsecret/SECRET_ID", true},
 		{[]string{"config", "configs"}, "configs --env ENV_ID\nconfig CONFIG_ID\nconfig/CONFIG_ID", true},
 	} {
@@ -59,7 +59,7 @@ func checkGetHelpExamples(t *testing.T, examples string) {
 		"ACCOUNT_ID", "acc00000000000000001", "PROJECT_ID", getTestProject,
 		"USER_ID", "usr00000000000000001",
 		"APP_ID", getTestApp, "ENV_ID", getTestEnv, "BINDING_ID", getGrantTestBinding,
-		"SECRET_ID", vaultReadTestSecret, "CONFIG_ID", vaultReadTestConfig,
+		"SECRET_ID", vaultReadTestSecret, "CONFIG_ID", vaultReadTestConfig, "SOURCE_ID", dbCatalogSource,
 	)
 	for _, example := range lines {
 		line, ok := strings.CutPrefix(example, "  iori get ")
@@ -78,7 +78,7 @@ func TestGetHelpCatalogAndUnknownTopics(t *testing.T) {
 		if code := run(t.Context(), strings.Fields(line), &out, &diag); code != 0 || diag.Len() != 0 {
 			t.Fatalf("%q exited %d, stderr %q", line, code, &diag)
 		}
-		for _, form := range []string{"accounts", "member USER_ID --account ACCOUNT_ID", "member/USER_ID --account ACCOUNT_ID", "grants --project PROJECT_ID", "assignment/ENV_ID", "revision/N --env ENV_ID", "config CONFIG_ID"} {
+		for _, form := range []string{"accounts", "member USER_ID --account ACCOUNT_ID", "member/USER_ID --account ACCOUNT_ID", "grants --project PROJECT_ID", "assignment/ENV_ID", "revision/N --env ENV_ID", "database SOURCE_ID --env ENV_ID", "database/SOURCE_ID --env ENV_ID", "config CONFIG_ID"} {
 			if !strings.Contains(out.String(), "\n  iori get "+form+"\n") {
 				t.Errorf("%q did not contain %q", line, form)
 			}

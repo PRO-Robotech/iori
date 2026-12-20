@@ -6,13 +6,20 @@ package main
 import (
 	"bytes"
 	"errors"
+	"fmt"
+	"net/http"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/PRO-Robotech/iori/internal/spec"
+	"github.com/PRO-Robotech/iori/internal/wirejson"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
@@ -23,24 +30,31 @@ const (
 )
 
 func databaseOrderCatalogFixture() *ioriv1.EnvironmentView {
+	created := timestamppb.New(time.Unix(1700000000, 0))
 	return &ioriv1.EnvironmentView{
-		Environment:       &ioriv1.Environment{Id: dbCatalogEnv, Name: "private-environment-name", Registration: "confirmed"},
+		Environment: &ioriv1.Environment{
+			Id: dbCatalogEnv, Name: "private-environment-name", Registration: "confirmed", CreatedAt: created,
+			ApplicationId: getTestApp, AccountId: "private-account", ProjectId: "private-project",
+		},
 		WritePrecondition: proto.String("private-write-precondition"),
 		SpecState:         proto.String("present"),
-		Current: &ioriv1.SpecSnapshot{Revision: 12, Spec: &ioriv1.ApplicationSpec{
-			SchemaVersion: "2",
-			DatabaseRequests: []*ioriv1.DatabaseRequest{
-				{Id: "analytics", Class: spec.DatabaseClassPostgresSmall},
-				{Id: "primary", Class: spec.DatabaseClassPostgresSmall},
-			},
-			Components: []*ioriv1.ComponentSpec{{
-				ComponentId: "private-component",
-				Bindings: []*ioriv1.EnvBinding{{
-					Kind: "secret", EnvName: "PRIVATE_PASSWORD", Key: "private-key",
-					Ref: &ioriv1.ExternalRef{Id: "private-secret-ref", Version: "private-vault-version"},
+		Current: &ioriv1.SpecSnapshot{
+			Revision: 12, NormalizationVersion: 1, CreatedAt: created, SpecDigest: describeTestDigest,
+			Spec: &ioriv1.ApplicationSpec{
+				SchemaVersion: "2",
+				DatabaseRequests: []*ioriv1.DatabaseRequest{
+					{Id: "analytics", Class: spec.DatabaseClassPostgresSmall},
+					{Id: "primary", Class: spec.DatabaseClassPostgresSmall},
+				},
+				Components: []*ioriv1.ComponentSpec{{
+					ComponentId: "private-component",
+					Bindings: []*ioriv1.EnvBinding{{
+						Kind: "secret", EnvName: "PRIVATE_PASSWORD", Key: "private-key",
+						Ref: &ioriv1.ExternalRef{Id: "private-secret-ref", Version: "private-vault-version"},
+					}},
 				}},
-			}},
-		}},
+			},
+		},
 		DatabaseOrderTargets: []*ioriv1.DatabaseOrderTarget{
 			{RequestId: "analytics", SourceId: dbCatalogOther},
 			{RequestId: "primary", SourceId: dbCatalogSource},
@@ -61,7 +75,7 @@ func TestWriteDatabaseOrderCatalog(t *testing.T) {
 	for _, format := range []string{"table", "wide", "name", "json"} {
 		t.Run(format, func(t *testing.T) {
 			var out bytes.Buffer
-			if err := writeDatabaseOrderCatalog(&out, format, databaseOrderCatalogFixture()); err != nil {
+			if err := writeDatabaseOrderCatalog(&out, format, "", databaseOrderCatalogFixture()); err != nil {
 				t.Fatal(err)
 			}
 			got := out.String()
@@ -106,7 +120,7 @@ func TestWriteDatabaseOrderCatalogWithoutOrders(t *testing.T) {
 				"json":  "{\"databases\":[]}\n",
 			} {
 				var out bytes.Buffer
-				if err := writeDatabaseOrderCatalog(&out, format, view); err != nil || out.String() != want {
+				if err := writeDatabaseOrderCatalog(&out, format, "", view); err != nil || out.String() != want {
 					t.Errorf("%s output = %q, error = %v, want %q", format, out.String(), err, want)
 				}
 			}
@@ -118,6 +132,9 @@ func TestWriteDatabaseOrderCatalogRejectsInconsistentTargets(t *testing.T) {
 	tests := map[string]func(*ioriv1.EnvironmentView){
 		"omitted": func(view *ioriv1.EnvironmentView) {
 			view.DatabaseOrderTargets = nil
+		},
+		"over order limit": func(view *ioriv1.EnvironmentView) {
+			view.Current.Spec.DatabaseRequests = make([]*ioriv1.DatabaseRequest, spec.MaxDatabaseRequests+1)
 		},
 		"partial": func(view *ioriv1.EnvironmentView) {
 			view.DatabaseOrderTargets = view.DatabaseOrderTargets[:1]
@@ -170,14 +187,16 @@ func TestWriteDatabaseOrderCatalogRejectsInconsistentTargets(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			view := databaseOrderCatalogFixture()
 			mutate(view)
-			for _, format := range []string{"table", "wide", "name", "json"} {
-				var out bytes.Buffer
-				err := writeDatabaseOrderCatalog(&out, format, view)
-				if !errors.Is(err, errDatabaseOrderTargets) || out.Len() != 0 || strings.Contains(err.Error(), "private") {
-					t.Errorf("%s output = %q, error = %v", format, out.String(), err)
-				}
-				if name == "omitted" && (err == nil || !strings.Contains(err.Error(), "no registration targets were published")) {
-					t.Errorf("%s missing-target error = %v", format, err)
+			for _, sourceID := range []string{"", dbCatalogOther} {
+				for _, format := range []string{"table", "wide", "name", "json"} {
+					var out bytes.Buffer
+					err := writeDatabaseOrderCatalog(&out, format, sourceID, view)
+					if !errors.Is(err, errDatabaseOrderTargets) || out.Len() != 0 || strings.Contains(err.Error(), "private") {
+						t.Errorf("%s, SOURCE ID %q: output = %q, error = %v", format, sourceID, out.String(), err)
+					}
+					if name == "omitted" && (err == nil || !strings.Contains(err.Error(), "no registration targets were published")) {
+						t.Errorf("%s, SOURCE ID %q: missing-target error = %v", format, sourceID, err)
+					}
 				}
 			}
 		})
@@ -191,8 +210,138 @@ func (w databaseOrderCatalogErrorWriter) Write([]byte) (int, error) { return 0, 
 func TestWriteDatabaseOrderCatalogPropagatesOutputError(t *testing.T) {
 	errWrite := errors.New("test output error")
 	for _, format := range []string{"table", "wide", "name", "json"} {
-		if err := writeDatabaseOrderCatalog(databaseOrderCatalogErrorWriter{errWrite}, format, databaseOrderCatalogFixture()); !errors.Is(err, errWrite) {
+		if err := writeDatabaseOrderCatalog(databaseOrderCatalogErrorWriter{errWrite}, format, "", databaseOrderCatalogFixture()); !errors.Is(err, errWrite) {
 			t.Errorf("%s output error = %v", format, err)
 		}
+	}
+}
+
+const dbCatalogEnvFlag = " --env " + dbCatalogEnv
+
+func TestGetDatabaseOrdersRejectsInvalidSyntax(t *testing.T) {
+	t.Setenv("IORI_PROFILE", "default")
+	for _, args := range []string{
+		"get database/" + dbCatalogSource,
+		"get database/" + dbCatalogSource + " --env private",
+		"get database/" + dbCatalogSource + dbCatalogEnvFlag + dbCatalogEnvFlag,
+		"get databases" + dbCatalogEnvFlag + dbCatalogEnvFlag,
+		"get database primary" + dbCatalogEnvFlag,
+		"get database/private" + dbCatalogEnvFlag,
+		"get database/" + dbCatalogSource + "/private" + dbCatalogEnvFlag,
+		"get database/" + dbCatalogEnvFlag,
+		"get database " + strings.ToUpper(dbCatalogSource) + dbCatalogEnvFlag,
+		"get databases/" + dbCatalogSource + dbCatalogEnvFlag,
+		"get databases " + dbCatalogSource + dbCatalogEnvFlag,
+		"get database/" + dbCatalogSource + dbCatalogEnvFlag + " --app " + getTestApp,
+		"get database/" + dbCatalogSource + dbCatalogEnvFlag + " --project " + getTestProject,
+		"get database/" + dbCatalogSource + dbCatalogEnvFlag + " --account acc00000000000000001",
+		"get database/" + dbCatalogSource + dbCatalogEnvFlag + " --page-size 1",
+		"get database/" + dbCatalogSource + dbCatalogEnvFlag + " --page-token private-token",
+		"get databases" + dbCatalogEnvFlag + " --page-token=",
+	} {
+		var out, diag bytes.Buffer
+		if code := run(t.Context(), strings.Fields(args), &out, &diag); code != 2 ||
+			out.Len() != 0 || !strings.Contains(diag.String(), "iori get database") || strings.Contains(diag.String(), "private") {
+			t.Errorf("%q exited %d, stdout %q, stderr %q", args, code, &out, &diag)
+		}
+	}
+}
+
+func TestGetDatabaseOrdersNameRoundTrip(t *testing.T) {
+	body, err := protojson.Marshal(databaseOrderCatalogFixture())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var calls atomic.Int32
+	configureReadCommandFixture(t, protectedFixtureDir(t), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if r.Method != http.MethodGet || r.URL.RequestURI() != "/iori/v1/environments/"+dbCatalogEnv ||
+			r.ContentLength != 0 || r.Header.Get(wirejson.VaultAuthorizationHeader) != "" ||
+			r.Header.Get(wirejson.RegistrationAuthorizationHeader) != "" {
+			t.Errorf("unexpected database catalog request %s %s", r.Method, r.URL.RequestURI())
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		fmt.Fprint(w, string(body))
+	}))
+	read := func(args string) string {
+		t.Helper()
+		var out, diag bytes.Buffer
+		before := calls.Load()
+		if code := run(t.Context(), strings.Fields(args), &out, &diag); code != 0 || diag.Len() != 0 || calls.Load()-before != 1 {
+			t.Fatalf("%q exited %d, stdout %q, stderr %q, calls %d", args, code, &out, &diag, calls.Load()-before)
+		}
+		return out.String()
+	}
+	names := read("get databases" + dbCatalogEnvFlag + " -o name")
+	if names != "database/"+dbCatalogOther+"\ndatabase/"+dbCatalogSource+"\n" {
+		t.Fatalf("names = %q", names)
+	}
+	qualifiedName := strings.Fields(names)[1]
+	for _, tc := range []struct{ format, want string }{
+		{"table", "REQUEST ID SOURCE ID CLASS primary " + dbCatalogSource + " postgres-small"},
+		{"wide", "REQUEST ID SOURCE ID CLASS ENV ID REVISION primary " + dbCatalogSource + " postgres-small " + dbCatalogEnv + " 12"},
+		{"json", `{"requestId":"primary","class":"postgres-small","sourceId":"` + dbCatalogSource + `"}` + "\n"},
+		{"name", qualifiedName + "\n"},
+	} {
+		for _, selector := range []string{qualifiedName, "database " + dbCatalogSource} {
+			args := "get " + selector + dbCatalogEnvFlag + " -o " + tc.format
+			got := read(args)
+			if tc.format == "table" || tc.format == "wide" {
+				got = strings.Join(strings.Fields(got), " ")
+			}
+			if got != tc.want {
+				t.Errorf("%q output = %q, want %q", args, got, tc.want)
+			}
+		}
+	}
+}
+
+func TestGetDatabaseOrdersDistinguishesMissingFromUnreadable(t *testing.T) {
+	fixtureJSON := func(change func(*ioriv1.EnvironmentView)) string {
+		t.Helper()
+		view := databaseOrderCatalogFixture()
+		change(view)
+		body, err := protojson.Marshal(view)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(body)
+	}
+	const forbidden = `{"code":7,"message":"private remote payload","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"iori.kacho.cloud","reason":"FORBIDDEN_ACTION"}]}`
+	const notFound = `{"code":5,"message":"private remote payload","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"iori.kacho.cloud","reason":"TARGET_NOT_FOUND"}]}`
+	for _, tc := range []struct {
+		name, body, sourceID, diagnostic string
+		status, exit                     int
+	}{
+		{"missing order", fixtureJSON(func(*ioriv1.EnvironmentView) {}), "db-" + strings.Repeat("c", 64), "database order not found", 200, 5},
+		{"no declaration", describeTestEnvironment("absent", "private-env"), dbCatalogSource, "database order not found", 200, 5},
+		{"metadata only", restrictedEnvironmentFixture(), dbCatalogSource, "readEnvironment", 200, 4},
+		{"no owner", fixtureJSON(func(view *ioriv1.EnvironmentView) {
+			view.DatabaseOrderTargets = nil
+		}), dbCatalogSource, "no registration targets were published", 200, 1},
+		{"wrong environment", fixtureJSON(func(view *ioriv1.EnvironmentView) {
+			view.Environment.Id = "ien-0123456789abcdefh"
+		}), dbCatalogSource, "invalid Iori environment response", 200, 1},
+		{"missing environment", notFound, dbCatalogSource, "TARGET_NOT_FOUND", 404, 5},
+		{"denied environment", forbidden, dbCatalogSource, "FORBIDDEN_ACTION", 403, 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			configureReadCommandFixture(t, protectedFixtureDir(t), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				if r.URL.RequestURI() != "/iori/v1/environments/"+dbCatalogEnv {
+					t.Errorf("unexpected database catalog request %s", r.URL.RequestURI())
+				}
+				w.WriteHeader(tc.status)
+				fmt.Fprint(w, tc.body)
+			}))
+			var out, diag bytes.Buffer
+			args := strings.Fields("get database/" + tc.sourceID + dbCatalogEnvFlag + " -o json")
+			if code := run(t.Context(), args, &out, &diag); code != tc.exit || out.Len() != 0 ||
+				!strings.Contains(diag.String(), tc.diagnostic) || strings.Contains(diag.String(), "private") || calls.Load() != 1 {
+				t.Errorf("exit %d, stdout %q, stderr %q, calls %d", code, &out, &diag, calls.Load())
+			}
+		})
 	}
 }

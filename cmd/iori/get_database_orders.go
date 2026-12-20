@@ -4,17 +4,23 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 
 	"github.com/PRO-Robotech/iori/internal/databaseidentity"
+	"github.com/PRO-Robotech/iori/internal/ioriclient"
 	"github.com/PRO-Robotech/iori/internal/spec"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
-var errDatabaseOrderTargets = errors.New("Iori PostgreSQL orders and registration targets do not match")
+var (
+	errDatabaseOrderTargets  = errors.New("Iori PostgreSQL orders and registration targets do not match")
+	errDatabaseOrderNotFound = errors.New("database order not found in the selected environment. Use iori get databases --env ENV_ID")
+)
 
 type databaseOrderCatalogEntry struct {
 	RequestID string `json:"requestId"`
@@ -22,7 +28,28 @@ type databaseOrderCatalogEntry struct {
 	SourceID  string `json:"sourceId"`
 }
 
-func writeDatabaseOrderCatalog(out io.Writer, format string, view *ioriv1.EnvironmentView) error {
+func runGetDatabaseOrders(ctx context.Context, client *ioriclient.Client, cmd command, stdout, stderr io.Writer) int {
+	view, meta, err := client.GetEnvironment(ctx, cmd.envID)
+	if err != nil {
+		writeRequestError(stderr, meta, err)
+		return ioriclient.ExitCode(err)
+	}
+	err = writeDatabaseOrderCatalog(stdout, cmd.output, cmd.resourceID, view)
+	switch {
+	case err == nil:
+		return 0
+	case errors.Is(err, errDatabaseOrderNotFound):
+		fmt.Fprintln(stderr, err)
+		return 5
+	case errors.Is(err, errDatabaseOrderTargets):
+		fmt.Fprintln(stderr, err)
+	default:
+		fmt.Fprintln(stderr, "cannot write the Iori response")
+	}
+	return 1
+}
+
+func writeDatabaseOrderCatalog(out io.Writer, format, sourceID string, view *ioriv1.EnvironmentView) error {
 	current := view.GetCurrent()
 	declaration := current.GetSpec()
 	if view.GetEnvironment() == nil || (current != nil && declaration == nil) {
@@ -62,7 +89,17 @@ func writeDatabaseOrderCatalog(out io.Writer, format string, view *ioriv1.Enviro
 		entries = append(entries, databaseOrderCatalogEntry{RequestID: requestID, Class: class, SourceID: sourceID})
 	}
 
+	if sourceID != "" {
+		pos := slices.IndexFunc(entries, func(entry databaseOrderCatalogEntry) bool { return entry.SourceID == sourceID })
+		if pos < 0 {
+			return errDatabaseOrderNotFound
+		}
+		entries = entries[pos : pos+1]
+	}
 	if format == "json" {
+		if sourceID != "" {
+			return json.NewEncoder(out).Encode(entries[0])
+		}
 		return json.NewEncoder(out).Encode(struct {
 			Databases []databaseOrderCatalogEntry `json:"databases"`
 		}{Databases: entries})

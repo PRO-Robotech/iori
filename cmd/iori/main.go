@@ -244,8 +244,8 @@ func runParsedCommand(ctx context.Context, cmd command, stdout, stderr io.Writer
 		result, metadata, err = client.GetApplication(ctx, cmd.resourceID)
 	case "env get":
 		result, metadata, err = client.GetEnvironmentForDisplay(ctx, cmd.resourceID)
-	case "database list":
-		result, metadata, err = client.GetEnvironment(ctx, cmd.resourceID)
+	case "database list", "database get":
+		return runGetDatabaseOrders(ctx, client, cmd, stdout, stderr)
 	case "assignment get":
 		result, metadata, err = client.GetControllerAssignment(ctx, cmd.envID)
 	case "top":
@@ -295,12 +295,6 @@ func runParsedCommand(ctx context.Context, cmd command, stdout, stderr io.Writer
 		switch cmd.name {
 		case "assignment get":
 			writeErr = writeAssignmentCatalog(stdout, cmd.output, result.(*ioriv1.AssignmentView))
-		case "database list":
-			writeErr = writeDatabaseOrderCatalog(stdout, cmd.output, result.(*ioriv1.EnvironmentView))
-			if errors.Is(writeErr, errDatabaseOrderTargets) {
-				fmt.Fprintln(stderr, writeErr)
-				return 1
-			}
 		case "app get", "env get", "app list", "env list":
 			writeErr = writeCatalogResult(stdout, stderr, cmd, result)
 		case "status":

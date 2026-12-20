@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	"github.com/PRO-Robotech/corelib/ids"
+	"github.com/PRO-Robotech/iori/internal/databaseidentity"
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/vaultinput"
@@ -39,6 +40,8 @@ const getUsage = `Browse the resources available to your current identity.
   iori get revision N --env ENV_ID
   iori get revision/N --env ENV_ID
   iori get databases --env ENV_ID
+  iori get database SOURCE_ID --env ENV_ID
+  iori get database/SOURCE_ID --env ENV_ID
   iori get secrets --env ENV_ID
   iori get secret SECRET_ID
   iori get configs --env ENV_ID
@@ -59,6 +62,7 @@ describes the recorded assignment. Check effective access as the recipient.
 The controller assignment shows the latest requested generation and its state.
 Use -o wide to see the previous active controller during pending_barrier.
 Database orders show accepted requests, without provisioning or access status.
+Use database/SOURCE_ID with the same --env. Workload grants use REQUEST_ID.
 Secret and config reads show metadata only.
 Use -o wide to see the revision digest and environment ID.
 Use revision/N with the same --env.
@@ -202,6 +206,21 @@ func parseGet(args []string, profile, commandName string) (command, error) {
 		}
 		return cmd, errors.New(revisionUsage)
 	}
+	if kind == "database" {
+		const databaseUsage = "use iori get databases --env ENV_ID or iori get database SOURCE_ID --env ENV_ID"
+		if envFlags != 1 || !jwsv1.ValidEnvironmentID(cmd.envID) || paged || suppliedAccount || suppliedProject || suppliedApp {
+			return cmd, errors.New(databaseUsage)
+		}
+		if len(argsOnly) == 1 {
+			cmd.name = "database list"
+			return cmd, nil
+		}
+		if argsOnly[0] == "databases" || !databaseidentity.ValidSourceID(cmd.resourceID) {
+			return cmd, errors.New(databaseUsage + ". Use the SOURCE ID from iori get databases")
+		}
+		cmd.name = "database get"
+		return cmd, nil
+	}
 	if len(argsOnly) == 2 && (paged || suppliedAccount || suppliedProject || suppliedApp || suppliedEnv) {
 		return cmd, errors.New("a single resource uses only its ID. Parent and page flags apply to lists")
 	}
@@ -243,11 +262,6 @@ func parseGet(args []string, profile, commandName string) (command, error) {
 			}
 			cmd.name, cmd.parentID = "env list", app
 		}
-	case "database":
-		if len(argsOnly) != 1 || paged || suppliedProject || suppliedApp || !jwsv1.ValidEnvironmentID(cmd.envID) {
-			return cmd, errors.New("use iori get databases --env ENV_ID to list the database orders")
-		}
-		cmd.name, cmd.resourceID = "database list", cmd.envID
 	case "config", "secret":
 		if len(argsOnly) == 2 {
 			if !vaultinput.ValidItemID(kind, cmd.resourceID) {

@@ -107,14 +107,18 @@ Usage:
 Examples:
   iori get revisions --env ENV_ID -o name
   iori get revision/17 --env ENV_ID -o wide`,
-	"database": `List accepted PostgreSQL orders in the current declaration for one environment.
-Find ENV_ID with iori get envs --app APP_ID.
+	"database": `List accepted PostgreSQL orders in the current declaration for one environment or show one order by SOURCE ID.
+Find ENV_ID with iori get envs --app APP_ID. Use database/SOURCE_ID with the same --env.
+Use REQUEST ID from the order with workload grant --database REQUEST_ID.
 
 Usage:
   iori get databases --env ENV_ID
+  iori get database SOURCE_ID --env ENV_ID
+  iori get database/SOURCE_ID --env ENV_ID
 
 Examples:
-  iori get databases --env ENV_ID -o wide`,
+  iori get databases --env ENV_ID -o name
+  iori get database/SOURCE_ID --env ENV_ID -o json`,
 	"secret": `List secret metadata for one environment or show metadata for one secret by ID.
 Find ENV_ID with iori get envs --app APP_ID. For the list, use --page-size N and --page-token TOKEN.
 
