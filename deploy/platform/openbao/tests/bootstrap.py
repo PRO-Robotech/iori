@@ -409,12 +409,12 @@ class OpenBaoBootstrapTest(unittest.TestCase):
             "verbs": ["get"], "resourceNames": [POLICY],
         }])
         self.assertEqual(docs["ClusterRoleBinding", inspect["metadata"]["name"]]["subjects"], [
-            {"kind": "ServiceAccount", "name": "openbao", "namespace": NAMESPACE},
+            {"kind": "ServiceAccount", "name": CONTROLLER, "namespace": NAMESPACE},
         ])
         policy = docs["ValidatingAdmissionPolicy", POLICY]["spec"]
         self.assertEqual(policy["failurePolicy"], "Fail")
         self.assertEqual(policy["matchConstraints"]["resourceRules"], [{
-            "apiGroups": [""], "apiVersions": ["v1"], "operations": ["CREATE"], "resources": ["secrets"], "scope": "Namespaced",
+            "apiGroups": [""], "apiVersions": ["v1"], "operations": ["CREATE", "UPDATE", "DELETE"], "resources": ["secrets"], "scope": "Namespaced",
         }])
         self.assertNotIn("dryRun", json.dumps(policy))
         self.assertEqual(docs["ValidatingAdmissionPolicyBinding", POLICY]["spec"], {
@@ -422,7 +422,42 @@ class OpenBaoBootstrapTest(unittest.TestCase):
         })
         for name in ("openbao-ca", "openbao-bootstrap-ca", "openbao-pki"):
             self.assertNotIn(("ConfigMap", name), docs)
-        self.assertFalse(any("configmaps" in r["resources"] for r in docs["Role", "openbao-shamir"]["rules"]))
+        for role, actor, verbs in (("openbao-shamir", CONTROLLER, ["get", "patch", "create"]),
+                                  ("openbao-shamir-unseal", "openbao", ["get"])):
+            self.assertEqual(docs["Role", role]["rules"], [{
+                "apiGroups": [""], "resources": ["secrets"], "resourceNames": ["openbao-shamir"], "verbs": verbs,
+            }])
+            self.assertEqual(docs["RoleBinding", role]["subjects"], [
+                {"kind": "ServiceAccount", "name": actor, "namespace": NAMESPACE},
+            ])
+        self.assertEqual(docs["RoleBinding", "openbao-login-profile"]["subjects"], [
+            {"kind": "ServiceAccount", "name": CONTROLLER, "namespace": NAMESPACE},
+        ])
+
+    def test_platform_bootstrap_has_no_required_consumer_ca_or_blocking_agent(self):
+        for profile in ("iori-base", "iori-database"):
+            if profile == "iori-database":
+                self.server.documents["/api/v1/namespaces/prt-trust-manager/configmaps/openbao-trust-source"]["metadata"]["annotations"]["iori.pro-robotech.io/certificate-profile"] = profile
+            docs = self.render("--set-string", f"certificateProfile={profile}",
+                               "--set-string", f"openbao.server.extraEnvironmentVars.IORI_CERTIFICATE_PROFILE={profile}")
+            pod = docs["Deployment", CONTROLLER]["spec"]["template"]["spec"]
+            self.assertEqual(len(pod["containers"]), 1)
+            agents = pod["initContainers"]
+            self.assertEqual(len(agents), 1 if profile == "iori-base" else 2)
+            self.assertTrue(all(agent["restartPolicy"] == "Always" for agent in agents))
+            self.assertTrue(all('until test -s "$1"' in agent["args"][0] for agent in agents))
+            volumes = {volume["name"]: volume for volume in pod["volumes"]}
+            self.assertTrue(volumes["openbao-trust"]["configMap"]["optional"])
+            self.assertTrue(all(projection["configMap"]["optional"] for projection in volumes["consumer-ca"]["projected"]["sources"]))
+            self.assertEqual(volumes["openbao-bootstrap"]["projected"]["sources"], [
+                {"secret": {"name": "openbao-tls", "items": [{"key": "ca.crt", "path": "ca.crt"}]}},
+                {"secret": {"name": "iori-kind-openbao-ca", "optional": True, "items": [{"key": "tls.crt", "path": "bootstrap-issuer.crt"}]}},
+                {"secret": {"name": "openbao-serving-ca", "optional": True, "items": [{"key": "ca.crt", "path": "serving-issuer.crt"}]}},
+            ])
+            self.assertTrue(all("role-writer-auth" not in {mount["name"] for mount in agent["volumeMounts"]} for agent in agents))
+            if profile == "iori-database":
+                self.assertTrue(all(source.get("configMap", {}).get("optional", True) for source in volumes["database-v2"]["projected"]["sources"]))
+                self.assertIn("role = \"iori-database-v2-platform-material\"", docs["ConfigMap", CONTROLLER + "-agent"]["data"]["database-v2.hcl"])
 
     def test_openbao_owns_authorization_job_and_waits_before_agent(self):
         docs = self.render()

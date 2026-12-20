@@ -244,12 +244,18 @@ func (b baoClient) loginDatabaseControllerReader(ctx context.Context, credential
 }
 
 func (b baoClient) loginDatabaseControllerBatch(ctx context.Context, path, credential, accountUID string, identity FoundationRole) (string, time.Time, error) {
+	return b.loginKubernetesBatch(ctx, path, credential, accountUID, identity, databaseOfferReaderTTL)
+}
+
+func (b baoClient) loginKubernetesBatch(ctx context.Context, path, credential, accountUID string, identity FoundationRole,
+	maxTTL time.Duration,
+) (string, time.Time, error) {
 	if err := databaseEnrollmentContextErr(ctx); err != nil {
 		return "", time.Time{}, err
 	}
 	body, err := json.Marshal(map[string]string{"role": identity.Name, "jwt": credential})
 	if err != nil {
-		return "", time.Time{}, errors.New("could not encode OpenBao database reader login")
+		return "", time.Time{}, errors.New("could not encode OpenBao Kubernetes login")
 	}
 	defer clear(body)
 	var raw json.RawMessage
@@ -258,9 +264,9 @@ func (b baoClient) loginDatabaseControllerBatch(ctx context.Context, path, crede
 	if err := b.call(ctx, http.MethodPost, path, "", body, &raw); err != nil {
 		return "", time.Time{}, err
 	}
-	token, ttl, ok := decodeDatabaseControllerLogin(raw, accountUID, identity)
+	token, ttl, ok := decodeKubernetesBatchLogin(raw, accountUID, identity, maxTTL)
 	if !ok {
-		return "", time.Time{}, errors.New("OpenBao database reader login returned unexpected authority")
+		return "", time.Time{}, errors.New("OpenBao Kubernetes login returned unexpected authority")
 	}
 	expiry := started.Add(ttl)
 	if err := checkDatabaseEnrollmentDeadline(ctx, expiry); err != nil {
@@ -274,6 +280,10 @@ func decodeDatabaseOfferReaderLogin(raw []byte, accountUID string) (string, time
 }
 
 func decodeDatabaseControllerLogin(raw []byte, accountUID string, identity FoundationRole) (string, time.Duration, bool) {
+	return decodeKubernetesBatchLogin(raw, accountUID, identity, databaseOfferReaderTTL)
+}
+
+func decodeKubernetesBatchLogin(raw []byte, accountUID string, identity FoundationRole, maxTTL time.Duration) (string, time.Duration, bool) {
 	response, err := nativecreate.DecodeObject(raw)
 	auth, _ := response["auth"].(map[string]any)
 	metadata, _ := auth["metadata"].(map[string]any)
@@ -287,7 +297,7 @@ func decodeDatabaseControllerLogin(raw []byte, accountUID string, identity Found
 		(!strings.HasPrefix(token, "hvb.") && !strings.HasPrefix(token, "b.")) || !jwsv1.ValidID(entity) ||
 		auth["accessor"] != "" || auth["token_type"] != FoundationTokenType || auth["renewable"] != false || auth["orphan"] != true ||
 		auth["num_uses"] != json.Number("0") || (auth["external_namespace_policies"] != nil && (!hasExternal || len(external) != 0)) ||
-		seconds <= 0 || seconds > int64(databaseOfferReaderTTLSeconds) || auth["mfa_requirement"] != nil ||
+		seconds <= 0 || seconds > int64(maxTTL/time.Second) || auth["mfa_requirement"] != nil ||
 		!baoAuditSingleton(auth["policies"], identity.Name) || !baoAuditSingleton(auth["token_policies"], identity.Name) ||
 		!databaseDataEmptyArray(auth["identity_policies"]) || metadata["role"] != identity.Name ||
 		metadata["service_account_name"] != identity.ServiceAccount || metadata["service_account_namespace"] != identity.Namespace ||

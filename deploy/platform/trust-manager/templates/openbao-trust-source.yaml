@@ -37,5 +37,5 @@ roleRef:
   name: openbao-trust-source
 subjects:
   - kind: ServiceAccount
-    name: openbao
+    name: openbao-platform-controller
     namespace: prt-openbao

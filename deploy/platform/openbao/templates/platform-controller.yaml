@@ -34,11 +34,13 @@ listener "unix" {
 {{- end -}}
 {{- define "iori.platform.openbao.databaseV2AgentHCL" -}}
 log_level = "warn"
-exit_after_auth = true
 
 vault {
   address = "https://openbao.prt-openbao.svc.cluster.local:8200"
   ca_cert = "/etc/iori/openbao-trust/ca.crt"
+  retry {
+    num_retries = -1
+  }
 }
 
 auto_auth {
@@ -52,7 +54,7 @@ auto_auth {
 }
 
 template_config {
-  exit_on_retry_failure = true
+  exit_on_retry_failure = false
 }
 {{- $decode := `{{ $data := .Data.data }}{{ $raw := base64Decode $data.value }}{{ if or (ne (printf "%v" .Data.metadata.version) "1") .Data.metadata.destroyed .Data.metadata.deletion_time (ne (len $data) 1) (ne (len $raw) 32) (ne (base64Encode $raw) $data.value) }}{{ sprig_fail "invalid platform database signing key" }}{{ end }}{{ $raw }}` }}
 {{- range $purpose := list "grant" "enrollment-lease" }}
@@ -86,18 +88,13 @@ template {
 {{- $authPath := "/var/run/iori/bao-agent-auth" -}}
 {{- $socketPath := "/var/run/iori/bao-agent" -}}
 {{- $writerRole := "openbao-platform-role-writer" -}}
-{{- $writerSocketPath := "/var/run/iori/bao-role-writer" -}}
 {{- $uid := "65532" -}}
 {{- $labels := dict "app.kubernetes.io/name" $name "app.kubernetes.io/instance" $name -}}
 {{- $agents := list
     (dict "name" "openbao-agent" "role" $name "config" "agent.hcl" "authVolume" "agent-auth"
-          "socketVolume" "agent-socket" "socketPath" $socketPath)
-    (dict "name" "openbao-role-writer-agent" "role" $writerRole "config" "role-writer.hcl" "authVolume" "role-writer-auth"
-          "socketVolume" "role-writer-socket" "socketPath" $writerSocketPath) -}}
+          "socketVolume" "agent-socket" "socketPath" $socketPath) -}}
 {{- $hcl := include "iori.platform.openbao.agentHCL" (dict "name" $name "uid" $uid "trustPath" $trustPath
       "socketPath" $socketPath "socketFile" "auditor.sock" "authPath" $authPath) -}}
-{{- $writerHCL := include "iori.platform.openbao.agentHCL" (dict "name" $writerRole "uid" $uid "trustPath" $trustPath
-      "socketPath" $writerSocketPath "socketFile" "writer.sock" "authPath" $authPath) -}}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -106,8 +103,6 @@ metadata:
 data:
   agent.hcl: |-
     {{- $hcl | nindent 4 }}
-  role-writer.hcl: |-
-    {{- $writerHCL | nindent 4 }}
   {{- if $databaseV2 }}
   database-v2.hcl: |-
     {{- include "iori.platform.openbao.databaseV2AgentHCL" . | nindent 4 }}
@@ -179,7 +174,7 @@ spec:
     metadata:
       labels: {{- toYaml $labels | nindent 8 }}
       annotations:
-        checksum/agent-config: {{ list $hcl $writerHCL (ternary (include "iori.platform.openbao.databaseV2AgentHCL" .) "" $databaseV2) | toJson | sha256sum | quote }}
+        checksum/agent-config: {{ list $hcl (ternary (include "iori.platform.openbao.databaseV2AgentHCL" .) "" $databaseV2) | toJson | sha256sum | quote }}
     spec:
       serviceAccountName: {{ $name }}
       automountServiceAccountToken: false
@@ -196,8 +191,13 @@ spec:
         - name: openbao-database-v2-agent
           image: 172.18.0.1:30555/iori/upstream/ghcr.io/openbao/openbao:2.7.3@sha256:b9418c63e2185157d8ee8689a8a93265d5aadad677d6320156172bd42ad3b10b
           imagePullPolicy: IfNotPresent
-          command: [/usr/bin/bao]
-          args: [agent, -config={{ $agentConfigPath }}/database-v2.hcl]
+          command: [/bin/sh, -ec]
+          args:
+            - 'until test -s "$1"; do sleep 1; done; exec /usr/bin/bao agent -config="$2"'
+            - iori-openbao-agent
+            - /etc/iori/openbao-trust/ca.crt
+            - {{ $agentConfigPath }}/database-v2.hcl
+          restartPolicy: Always
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -215,8 +215,12 @@ spec:
         - name: {{ $agent.name }}
           image: 172.18.0.1:30555/iori/upstream/ghcr.io/openbao/openbao:2.7.3@sha256:b9418c63e2185157d8ee8689a8a93265d5aadad677d6320156172bd42ad3b10b
           imagePullPolicy: IfNotPresent
-          command: [/usr/bin/bao]
-          args: [agent, -config={{ $agentConfigPath }}/{{ $agent.config }}]
+          command: [/bin/sh, -ec]
+          args:
+            - 'until test -s "$1"; do sleep 1; done; exec /usr/bin/bao agent -config="$2"'
+            - iori-openbao-agent
+            - {{ $trustPath }}/ca.crt
+            - {{ $agentConfigPath }}/{{ $agent.config }}
           restartPolicy: Always
           securityContext:
             allowPrivilegeEscalation: false
@@ -304,6 +308,9 @@ spec:
             {{- end }}
           volumeMounts:
             - {name: ca-api, mountPath: /var/run/iori/kind-identity/kubernetes, readOnly: true}
+            - {name: openbao-bootstrap, mountPath: /var/run/iori/openbao-bootstrap, readOnly: true}
+            - {name: openbao-trust, mountPath: {{ $trustPath }}, readOnly: true}
+            - {name: role-writer-auth, mountPath: /var/run/iori/bao-role-writer-auth, readOnly: true}
             - {name: consumer-ca, mountPath: /var/run/iori/consumer-ca, readOnly: true}
             - {name: database-auth, mountPath: /var/run/iori/bao-database-auth, readOnly: true}
             - {name: database-pki-auth, mountPath: /var/run/iori/bao-database-pki-auth, readOnly: true}
@@ -385,12 +392,15 @@ spec:
                   items: [{key: tls.crt, path: client.crt}, {key: tls.key, path: client.key}]
               - configMap:
                   name: trust-openbao-root
+                  optional: true
                   items: [{key: ca.crt, path: openbao-root.crt}]
               - configMap:
                   name: trust-backend-servers
+                  optional: true
                   items: [{key: ca.crt, path: backend-servers-ca.crt}]
               - configMap:
                   name: trust-proxy-client
+                  optional: true
                   items: [{key: ca.crt, path: proxy-client-ca.crt}]
               - serviceAccountToken: {audience: "iori://kind/iori-database-current-audit", expirationSeconds: 600, path: audience-token}
         {{- end }}
@@ -432,10 +442,12 @@ spec:
             sources:
               - configMap:
                   name: openbao-iori-jwt-bootstrap
+                  optional: true
                   items: [{key: openbao-pki.sha256, path: openbao-pki.sha256}]
               {{- range $key := $consumerTrust }}
               - configMap:
                   name: {{ include "iori.trust.name" $key }}
+                  optional: true
                   items: [{key: {{ include "iori.trust.key" $key }}, path: {{ $key }}}]
               {{- end }}
         - name: agent-config
@@ -444,15 +456,37 @@ spec:
             items:
               - key: agent.hcl
                 path: agent.hcl
-              - key: role-writer.hcl
-                path: role-writer.hcl
               {{- if $databaseV2 }}
               - key: database-v2.hcl
                 path: database-v2.hcl
               {{- end }}
+        - name: openbao-bootstrap
+          projected:
+            defaultMode: 0444
+            sources:
+              - secret:
+                  name: openbao-tls
+                  items: [{key: ca.crt, path: ca.crt}]
+              - secret:
+                  name: iori-kind-openbao-ca
+                  optional: true
+                  items: [{key: tls.crt, path: bootstrap-issuer.crt}]
+              - secret:
+                  name: openbao-serving-ca
+                  optional: true
+                  items: [{key: ca.crt, path: serving-issuer.crt}]
+        - name: role-writer-auth
+          projected:
+            defaultMode: 0440
+            sources:
+              - serviceAccountToken:
+                  audience: {{ printf "iori://kind/%s" $writerRole | quote }}
+                  expirationSeconds: 600
+                  path: token
         - name: openbao-trust
           configMap:
             name: trust-openbao-server
+            optional: true
             items:
               - key: ca.crt
                 path: ca.crt

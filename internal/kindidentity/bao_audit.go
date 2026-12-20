@@ -30,7 +30,7 @@ var (
 	errBaoAuditUnavailable = errors.New("Agent request failed")
 )
 
-func auditBaoFoundation(ctx context.Context, client, roleWriter *http.Client, profile kindPKIProfile) error {
+func auditBaoFoundation(ctx context.Context, client *http.Client, roleWriter foundationRoleCreator, profile kindPKIProfile) error {
 	ctx, cancel := context.WithTimeout(ctx, baoAuditTimeout)
 	defer cancel()
 
@@ -57,7 +57,7 @@ func auditBaoFoundation(ctx context.Context, client, roleWriter *http.Client, pr
 		path := expected.role.Path()
 		actual, err := readBaoAudit(ctx, client, path)
 		if roleWriter != nil && expected.createIfAbsent && errors.Is(err, errBaoAuditNotFound) && ctx.Err() == nil {
-			writeErr := createBaoFoundationRole(ctx, roleWriter, expected.role)
+			writeErr := roleWriter(ctx, path, foundationRoleCreateParameters(expected.role))
 			// A competing reconciliation or lost reply is acceptable only
 			// after the read-only Agent confirms the exact installed role.
 			actual, err = readBaoAudit(ctx, client, path)

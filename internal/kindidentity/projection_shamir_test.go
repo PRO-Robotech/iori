@@ -66,8 +66,8 @@ func shamirDenialFixture(cause string) map[string]any {
 func requireShamirDryRun(t *testing.T, req *http.Request) {
 	t.Helper()
 	var request projectionSecret
-	if req.Method != http.MethodPost || req.URL.Path != secretCollection || req.URL.RawQuery != "dryRun=All" ||
-		req.Header.Get("Content-Type") != "application/json" || json.NewDecoder(req.Body).Decode(&request) != nil ||
+	if req.Method != http.MethodPatch || req.URL.Path != shamirPath || req.URL.RawQuery != "dryRun=All&fieldManager="+shamirFieldManager ||
+		req.Header.Get("Content-Type") != "application/apply-patch+yaml" || json.NewDecoder(req.Body).Decode(&request) != nil ||
 		request.APIVersion != "v1" || request.Kind != "Secret" || request.Type != "Opaque" ||
 		request.Metadata.Name != shamirName || request.Metadata.Namespace != openBaoNamespace ||
 		len(request.Data) != 0 || request.Immutable ||
@@ -119,7 +119,7 @@ func TestShamirAdmissionCurrentRulesAndNativeDenial(t *testing.T) {
 			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 				mu.Lock()
 				defer mu.Unlock()
-				if req.Method == http.MethodPost {
+				if req.Method == http.MethodPatch {
 					requireShamirDryRun(t, req)
 					calls <- struct{}{}
 					if tc.change {

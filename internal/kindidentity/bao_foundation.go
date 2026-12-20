@@ -440,6 +440,19 @@ func foundationRoleCreateParameters(role FoundationRole) map[string]string {
 	}
 }
 
+func foundationRoleWritesAllowed(profile kindPKIProfile) map[string]map[string]string {
+	paths := make(map[string]map[string]string)
+	for _, role := range foundationConsumerRoles() {
+		paths[role.Path()] = foundationRoleCreateParameters(role)
+	}
+	if profile == databaseKindPKIProfile {
+		paths[databaseBindingAuditHashIdentity().Path()] = databaseBindingAuditHashParameters()
+		audit, _ := databaseCurrentBindingProfileFor(DatabaseCurrentBindingAudit)
+		paths[audit.identity.Path()] = audit.parameters(audit.identity.Name)
+	}
+	return paths
+}
+
 func foundationRoleWriterPolicy(writer FoundationRole, profile kindPKIProfile) (foundationWrite, error) {
 	type createRule struct {
 		Capabilities []string            `json:"capabilities"`
@@ -447,20 +460,12 @@ func foundationRoleWriterPolicy(writer FoundationRole, profile kindPKIProfile) (
 		Allowed      map[string][]string `json:"allowed_parameters"`
 	}
 	paths := make(map[string]createRule)
-	forRole := func(role FoundationRole, parameters map[string]string) {
+	for path, parameters := range foundationRoleWritesAllowed(profile) {
 		allowed := make(map[string][]string, len(parameters))
 		for name, value := range parameters {
 			allowed[name] = []string{value}
 		}
-		paths[role.Path()] = createRule{[]string{"create"}, slices.Sorted(maps.Keys(parameters)), allowed}
-	}
-	for _, role := range foundationConsumerRoles() {
-		forRole(role, foundationRoleCreateParameters(role))
-	}
-	if profile == databaseKindPKIProfile {
-		forRole(databaseBindingAuditHashIdentity(), databaseBindingAuditHashParameters())
-		audit, _ := databaseCurrentBindingProfileFor(DatabaseCurrentBindingAudit)
-		forRole(audit.identity, audit.parameters(audit.identity.Name))
+		paths[path] = createRule{[]string{"create"}, slices.Sorted(maps.Keys(parameters)), allowed}
 	}
 	policy, err := json.Marshal(map[string]any{"path": paths})
 	if err != nil {

@@ -4,6 +4,7 @@
 package kindidentity
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -102,12 +103,12 @@ func TestBaoRoleReconcile(t *testing.T) {
 			auditor, writer := newAuditAgentClient(auditSocket), newAuditAgentClient(writerSocket)
 			defer auditor.CloseIdleConnections()
 			defer writer.CloseIdleConnections()
-			err := auditBaoFoundation(t.Context(), auditor, writer, unifiedKindPKIProfile)
+			err := auditBaoFoundation(t.Context(), auditor, testAgentRoleWriter(writer), unifiedKindPKIProfile)
 			if tc.errorContains == "" {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if err := auditBaoFoundation(t.Context(), auditor, writer, unifiedKindPKIProfile); err != nil {
+				if err := auditBaoFoundation(t.Context(), auditor, testAgentRoleWriter(writer), unifiedKindPKIProfile); err != nil {
 					t.Fatalf("role verification on a second pass failed: %v", err)
 				}
 			} else if err == nil || !strings.Contains(err.Error(), tc.errorContains) {
@@ -188,4 +189,36 @@ func checkOpenBaoFoundationRoleWriter(t *testing.T, ctx context.Context, bao bao
 	}
 	expectHTTPError(t, http.MethodGet, FoundationKVConfigPath, token.Auth.ClientToken, nil, http.StatusForbidden)
 	expectHTTPError(t, http.MethodPost, writer.Path(), token.Auth.ClientToken, []byte("{}"), http.StatusForbidden)
+}
+
+func testAgentRoleWriter(client *http.Client) foundationRoleCreator {
+	return func(ctx context.Context, path string, parameters map[string]string) error {
+		return createBaoFoundationRoleWithParameters(ctx, client, path, parameters)
+	}
+}
+
+func createBaoFoundationRoleWithParameters(ctx context.Context, writer *http.Client, path string, parameters map[string]string) error {
+	body, err := json.Marshal(parameters)
+	if err != nil {
+		return fmt.Errorf("OpenBao foundation %s: unable to encode role", path)
+	}
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://localhost/v1/"+path, bytes.NewReader(body))
+	if err != nil {
+		return fmt.Errorf("OpenBao foundation %s: invalid create request", path)
+	}
+	request.Header.Set("X-Vault-Request", "true")
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("Cache-Control", "no-store")
+	response, err := writer.Do(request)
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return fmt.Errorf("OpenBao foundation %s: writer Agent request failed", path)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusNoContent && response.StatusCode != http.StatusOK {
+		return fmt.Errorf("OpenBao foundation %s: role creation HTTP %d", path, response.StatusCode)
+	}
+	return nil
 }

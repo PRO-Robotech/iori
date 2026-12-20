@@ -212,6 +212,10 @@ func (s *BaoDatabaseEnrollmentTokenSource) enrollmentCredential(ctx context.Cont
 }
 
 func (s *BaoDatabaseEnrollmentTokenSource) readToken(ctx context.Context, path, audience string) (string, databaseTokenClaims, error) {
+	return readPlatformPodToken(ctx, path, audience, s.issuer, s.pod.Name, s.pod.UID)
+}
+
+func readPlatformPodToken(ctx context.Context, path, audience, issuer, podName, podUID string) (string, databaseTokenClaims, error) {
 	if err := ctx.Err(); err != nil {
 		return "", databaseTokenClaims{}, err
 	}
@@ -221,7 +225,7 @@ func (s *BaoDatabaseEnrollmentTokenSource) readToken(ctx context.Context, path, 
 		return "", databaseTokenClaims{}, errDatabaseKubernetesToken
 	}
 	token := strings.TrimSpace(string(raw))
-	claims, err := s.checkToken(token, audience, time.Now())
+	claims, err := checkPlatformPodToken(token, audience, issuer, podName, podUID, time.Now())
 	if err != nil || ctx.Err() != nil {
 		return "", databaseTokenClaims{}, errDatabaseKubernetesToken
 	}
@@ -296,11 +300,15 @@ type databaseTokenClaims struct {
 // checkToken checks the credential shape and pins before forwarding it. The
 // target Kubernetes API or OpenBao TokenReview authenticates the signature.
 func (s *BaoDatabaseEnrollmentTokenSource) checkToken(token, audience string, now time.Time) (databaseTokenClaims, error) {
+	return checkPlatformPodToken(token, audience, s.issuer, s.pod.Name, s.pod.UID, now)
+}
+
+func checkPlatformPodToken(token, audience, issuer, podName, podUID string, now time.Time) (databaseTokenClaims, error) {
 	var none databaseTokenClaims
 	actor, err := kubeobserve.ManagedHTTPSProjectedWriter(token)
 	controller := FoundationAuditor()
 	if err != nil || actor.Namespace != controller.Namespace || actor.ServiceAccount != controller.ServiceAccount ||
-		actor.PodName != s.pod.Name || actor.PodUID != s.pod.UID || !jwsv1.ValidJTI(actor.UID) {
+		actor.PodName != podName || actor.PodUID != podUID || !jwsv1.ValidJTI(actor.UID) {
 		return none, errDatabaseKubernetesToken
 	}
 	_, encoded, _ := strings.Cut(token, ".")
@@ -315,7 +323,7 @@ func (s *BaoDatabaseEnrollmentTokenSource) checkToken(token, audience string, no
 	nbf := databaseTokenInteger(claims["nbf"])
 	exp := databaseTokenInteger(claims["exp"])
 	latest := now.Add(databaseKubernetesClockSkew).Unix()
-	if err != nil || claims["iss"] != s.issuer || !databaseTokenAudience(claims["aud"], audience) || iat <= 0 || iat > latest ||
+	if err != nil || claims["iss"] != issuer || !databaseTokenAudience(claims["aud"], audience) || iat <= 0 || iat > latest ||
 		nbf < iat || nbf > latest || exp <= now.Unix() || exp <= nbf {
 		return none, errDatabaseKubernetesToken
 	}

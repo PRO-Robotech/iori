@@ -148,7 +148,7 @@ func TestOpenBaoNativeDatabaseV2ProviderCredentials(t *testing.T) {
 	}
 	report := BaoDatabaseEnrollmentReportRequest{Version: enrollment.Version, Nonce: kindPKITestID(71),
 		Receipt: enrollment, OpenBaoServerSPKISHA256: serverPin, Assignment: assignment}
-	report.FoundationAudit = readDatabaseFoundationAuditWitness(ctx, auditor, writer, auditFile, report)
+	report.FoundationAudit = readDatabaseFoundationAuditWitness(ctx, auditor, testAgentRoleWriter(writer), auditFile, report)
 	if !report.FoundationAudit.Available || !report.Valid(time.Now()) {
 		t.Fatal("the native platform auditor did not supply a scoped report witness")
 	}
@@ -196,7 +196,7 @@ func TestOpenBaoNativeDatabaseV2ProviderCredentials(t *testing.T) {
 	if err := bao.call(ctx, http.MethodPost, header, root, []byte(`{"hmac":false}`), nil); err != nil {
 		t.Fatal(err)
 	}
-	report.FoundationAudit = readDatabaseFoundationAuditWitness(ctx, auditor, writer, auditFile, report)
+	report.FoundationAudit = readDatabaseFoundationAuditWitness(ctx, auditor, testAgentRoleWriter(writer), auditFile, report)
 	if report.FoundationAudit.Available || report.FoundationAudit.ValidUntil() != (time.Time{}) {
 		t.Fatal("the actual audit header drift produced a usable witness")
 	}
@@ -206,7 +206,7 @@ func TestOpenBaoNativeDatabaseV2ProviderCredentials(t *testing.T) {
 	if err := bao.call(ctx, http.MethodPost, header, root, []byte(`{"hmac":true}`), nil); err != nil {
 		t.Fatal(err)
 	}
-	report.FoundationAudit = readDatabaseFoundationAuditWitness(ctx, auditor, writer, auditFile, report)
+	report.FoundationAudit = readDatabaseFoundationAuditWitness(ctx, auditor, testAgentRoleWriter(writer), auditFile, report)
 	if !report.FoundationAudit.Available {
 		t.Fatal("the native platform auditor did not observe the repaired header")
 	}
@@ -341,7 +341,7 @@ func configureDatabaseV2AuditHashFixture(t *testing.T, bao baoClient, root strin
 		t.Fatal("the platform writer created a hash role for a different ServiceAccount")
 	}
 	for range 2 {
-		if err := reconcileDatabaseBindingAuditHashRole(ctx, readAgent, writeAgent); err != nil {
+		if err := reconcileDatabaseBindingAuditHashRole(ctx, readAgent, testAgentRoleWriter(writeAgent)); err != nil {
 			t.Fatalf("the installed platform role grant did not converge: %v", err)
 		}
 	}

@@ -36,7 +36,7 @@ spec:
     - expression: >-
         !variables.source || variables.terminating ||
         (request.operation == 'UPDATE' &&
-         request.userInfo.username == 'system:serviceaccount:prt-openbao:openbao' &&
+         request.userInfo.username == 'system:serviceaccount:prt-openbao:openbao-platform-controller' &&
          (!has(oldObject.immutable) || !oldObject.immutable) &&
          (!has(oldObject.data) || size(oldObject.data) == 0) &&
          has(object.immutable) && object.immutable && has(object.data) &&

@@ -24,7 +24,7 @@ import (
 	"time"
 )
 
-func TestOpenBaoPostStartInitializesPersistsAndRestarts(t *testing.T) {
+func TestOpenBaoPlatformInitializesAndPostStartRestores(t *testing.T) {
 	for _, lostAcknowledgments := range []bool{false, true} {
 		name := "normal acknowledgments"
 		if lostAcknowledgments {
@@ -39,6 +39,10 @@ func TestOpenBaoPostStartInitializesPersistsAndRestarts(t *testing.T) {
 			if err != nil {
 				t.Fatal("the fixture bootstrap plan was rejected")
 			}
+			if err := bao.restore(t.Context(), api); err != nil {
+				t.Fatal(err)
+			}
+			f.checkEvents(t, nil)
 			if err := runBaoStart(t, bao, api, plan); err != nil {
 				f.checkError(t, err, "")
 				t.Fatal("initial start failed")
@@ -65,14 +69,19 @@ func TestOpenBaoPostStartInitializesPersistsAndRestarts(t *testing.T) {
 			if !bound {
 				t.Fatal("the five original shares were not sealed to the actual storage identity")
 			}
-			if err := bao.start(t.Context(), api, func() (initialSetup, error) {
+			prepare := func() (initialSetup, error) {
 				t.Fatal("starting from persisted shares must not read application setup")
 				return nil, nil
-			}); err != nil {
-				f.checkError(t, err, "")
-				t.Fatal("start from persisted shares failed")
 			}
-			f.checkEvents(t, []string{"read ready", "unseal 1", "unseal 2", "unseal 3"})
+			f.checkError(t, bao.start(t.Context(), api, prepare), "waiting for the local OpenBao restart hook")
+			f.checkEvents(t, []string{"read ready"})
+			if err := bao.restore(t.Context(), api); err != nil {
+				t.Fatal(err)
+			}
+			if err := bao.start(t.Context(), api, prepare); err != nil {
+				t.Fatal(err)
+			}
+			f.checkEvents(t, []string{"read ready", "read ready", "unseal 1", "unseal 2", "unseal 3", "read ready"})
 		})
 	}
 }
@@ -103,7 +112,7 @@ func TestOpenBaoPostStartRefusesIncompleteForeignOrUnmatchedShares(t *testing.T)
 		{"wrong storage binding", func(f *shamirFixture) { f.secret.Metadata.Annotations[shamirCluster] = "foreign-storage" },
 			"belongs to different OpenBao storage", []string{"read ready", "unseal 1", "unseal 2", "unseal 3"}},
 		{"shares already exist for uninitialized storage", func(f *shamirFixture) { f.initialized = false },
-			"refusing to initialize", []string{"read ready"}},
+			"requires initialized storage", []string{"read ready"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f, bao, api := newShamirFixture(t)
@@ -117,7 +126,7 @@ func TestOpenBaoPostStartRefusesIncompleteForeignOrUnmatchedShares(t *testing.T)
 			f.secret.Metadata.Annotations[shamirCluster] = f.storageCluster
 			tc.change(f)
 			f.mu.Unlock()
-			f.checkError(t, runBaoStart(t, bao, api, fixtureBaoRequests()), tc.want)
+			f.checkError(t, bao.restore(t.Context(), api), tc.want)
 			f.checkEvents(t, tc.events)
 		})
 	}
@@ -235,6 +244,8 @@ func fixtureSetup(bao baoClient, plan []baoRequest) func() (initialSetup, error)
 }
 
 type shamirFixture struct {
+	nativeStorage       *baoClient
+	restoreCredential   string
 	t                   *testing.T
 	mu                  sync.Mutex
 	secret              projectionSecret
@@ -335,7 +346,9 @@ func (f *shamirFixture) checkEvents(t *testing.T, want []string) {
 func (f *shamirFixture) handleKubernetes(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if r.Header.Get("Authorization") != "Bearer "+f.serviceToken || r.Header.Get("X-Vault-Token") != "" {
+	credential := r.Header.Get("Authorization")
+	readOnly := f.restoreCredential != "" && credential == "Bearer "+f.restoreCredential
+	if (credential != "Bearer "+f.serviceToken && (!readOnly || r.Method != http.MethodGet || r.URL.Path != shamirPath)) || r.Header.Get("X-Vault-Token") != "" {
 		f.t.Error("unexpected Kubernetes credential")
 		w.WriteHeader(http.StatusForbidden)
 		return
@@ -348,19 +361,14 @@ func (f *shamirFixture) handleKubernetes(w http.ResponseWriter, r *http.Request)
 		}
 		return
 	}
-	if r.URL.RawQuery == "dryRun=All" {
+	if r.URL.Query().Get("dryRun") == "All" {
 		requireShamirDryRun(f.t, r)
 		writeShamirAdmissionFixture(w, http.StatusForbidden, shamirDenialFixture(shamirAdmissionDeny))
 		return
 	}
-	if r.URL.RawQuery != "" {
-		f.t.Error("unexpected Kubernetes query")
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if r.Method == http.MethodPost {
+	if r.Method == http.MethodPatch && r.URL.RawQuery == "fieldManager="+shamirFieldManager {
 		var request projectionSecret
-		if r.URL.Path != secretCollection || r.Header.Get("Content-Type") != "application/json" ||
+		if r.URL.Path != shamirPath || r.Header.Get("Content-Type") != "application/apply-patch+yaml" ||
 			f.initialized || json.NewDecoder(r.Body).Decode(&request) != nil ||
 			request.Kind != "Secret" || request.APIVersion != "v1" || request.Type != "Opaque" ||
 			request.Metadata.Name != shamirName || request.Metadata.Namespace != openBaoNamespace ||
@@ -386,7 +394,7 @@ func (f *shamirFixture) handleKubernetes(w http.ResponseWriter, r *http.Request)
 		_ = json.NewEncoder(w).Encode(f.secret)
 		return
 	}
-	if r.URL.Path != shamirPath {
+	if r.URL.Path != shamirPath || r.URL.RawQuery != "" {
 		f.t.Error("unexpected Kubernetes destination")
 		w.WriteHeader(http.StatusNotFound)
 		return
@@ -420,6 +428,21 @@ func (f *shamirFixture) handleKubernetes(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	newPhase := patch.Metadata.Annotations[shamirPhase]
+	if f.nativeStorage != nil {
+		status, err := f.nativeStorage.status(r.Context())
+		if err != nil {
+			f.t.Error("could not observe native OpenBao Shamir state")
+			w.WriteHeader(http.StatusConflict)
+			return
+		}
+		f.initialized, f.sealed = status.Initialized, status.Sealed
+		if newPhase == "pending" && validShares(patch.Data) {
+			f.issued = patch.Data
+		}
+		if newPhase == "ready" {
+			f.storageCluster, f.revoked = status.Cluster, true
+		}
+	}
 	switch newPhase {
 	case "initializing":
 		if !f.hasSecret || f.initialized || phase != "" || patch.Immutable != nil || patch.Data != nil ||

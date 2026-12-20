@@ -11,6 +11,7 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"net/url"
 	"time"
 )
 
@@ -21,7 +22,7 @@ const (
 	shamirBindingPath   = "/apis/" + shamirAdmissionAPI + "/validatingadmissionpolicybindings/" + shamirAdmissionName
 	// SHA-256 of each exact spec in Go's encoding/json form, including the
 	// Kubernetes match-selector defaults declared explicitly in the chart.
-	shamirPolicyDigest  = "a7c2f6b8cb96fad99a7b46eb0075e2409b33a7b2c13c38d1ec005dd6ba63dcd9"
+	shamirPolicyDigest  = "ff3aad75df1639165ab04f12b2c0b4f9f111f77073780f2cae2500f2c295aa11"
 	shamirBindingDigest = "fa10351bd7688dd3893bbc75515a7a5aaf64fca32c4ae4f39619dae0d6b8e027"
 	shamirAdmissionDeny = "ValidatingAdmissionPolicy '" + shamirAdmissionName + "' with binding '" +
 		shamirAdmissionName + "' denied request: OpenBao may create only an empty writable Shamir Secret with its runtime owner and format."
@@ -115,15 +116,15 @@ func (api *kubernetesAPI) waitShamirAdmission(ctx context.Context, probe []byte)
 
 func (api *kubernetesAPI) probeShamirAdmission(ctx context.Context, probe []byte) error {
 	endpoint := api.origin
-	endpoint.Path = secretCollection
-	endpoint.RawQuery = "dryRun=All"
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint.String(), bytes.NewReader(probe))
+	endpoint.Path = shamirPath
+	endpoint.RawQuery = url.Values{"dryRun": {"All"}, "fieldManager": {shamirFieldManager}}.Encode()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPatch, endpoint.String(), bytes.NewReader(probe))
 	if err != nil {
 		return errors.New("cannot construct the OpenBao Shamir admission check")
 	}
 	req.Header.Set("Authorization", "Bearer "+api.token)
 	req.Header.Set("Accept", "application/json")
-	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Content-Type", "application/apply-patch+yaml")
 	res, err := api.client.Do(req)
 	if err != nil {
 		return errors.New("cannot reach the Kubernetes API for OpenBao Shamir admission")

@@ -49,12 +49,12 @@ func databaseBindingAuditHashPolicy() (string, error) {
 
 // The foundation supplies the literal ACL. Only the platform role writer
 // can create its exact Kubernetes login role after the native policy check.
-func reconcileDatabaseBindingAuditHashRole(ctx context.Context, auditor, writer *http.Client) error {
+func reconcileDatabaseBindingAuditHashRole(ctx context.Context, auditor *http.Client, writer foundationRoleCreator) error {
 	return reconcileDatabaseAuditRole(ctx, auditor, writer, databaseBindingAuditHashIdentity(), databaseBindingAuditHashParameters(),
 		checkDatabaseBindingAuditHashRole)
 }
 
-func reconcileDatabaseCurrentAuditRole(ctx context.Context, auditor, writer *http.Client) error {
+func reconcileDatabaseCurrentAuditRole(ctx context.Context, auditor *http.Client, writer foundationRoleCreator) error {
 	profile, _ := databaseCurrentBindingProfileFor(DatabaseCurrentBindingAudit)
 	return reconcileDatabaseAuditRole(ctx, auditor, writer, profile.identity, profile.parameters(profile.identity.Name), func(data map[string]any) error {
 		role := DatabaseEnrollmentKubernetesRole{Name: profile.identity.Name, Audience: profile.audience}
@@ -65,7 +65,7 @@ func reconcileDatabaseCurrentAuditRole(ctx context.Context, auditor, writer *htt
 	})
 }
 
-func reconcileDatabaseAuditRole(ctx context.Context, auditor, writer *http.Client, role FoundationRole,
+func reconcileDatabaseAuditRole(ctx context.Context, auditor *http.Client, writer foundationRoleCreator, role FoundationRole,
 	parameters map[string]string, checkRole func(map[string]any) error,
 ) error {
 	read := func(path string) (map[string]any, error) { return readBaoAudit(ctx, auditor, path) }
@@ -73,8 +73,8 @@ func reconcileDatabaseAuditRole(ctx context.Context, auditor, writer *http.Clien
 		return err
 	}
 	data, err := read(role.Path())
-	if errors.Is(err, errBaoAuditNotFound) && ctx.Err() == nil {
-		writeErr := createBaoFoundationRoleWithParameters(ctx, writer, role.Path(), parameters)
+	if writer != nil && errors.Is(err, errBaoAuditNotFound) && ctx.Err() == nil {
+		writeErr := writer(ctx, role.Path(), parameters)
 		data, err = read(role.Path())
 		if err != nil {
 			return errors.Join(writeErr, err)

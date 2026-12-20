@@ -86,12 +86,11 @@ func databaseFoundationAuditAssignmentSHA256(assignment DatabaseEnrollmentConfir
 func observeDatabaseFoundationAudit(ctx context.Context, request BaoDatabaseEnrollmentReportRequest) BaoDatabaseFoundationAuditWitness {
 	auditor := newAuditAgentClient(baoAuditSocket)
 	defer auditor.CloseIdleConnections()
-	writer := newAuditAgentClient(baoRoleWriterSocket)
-	defer writer.CloseIdleConnections()
+	writer := newPlatformFoundationRoleWriter(databaseKindPKIProfile)
 	return readDatabaseFoundationAuditWitness(ctx, auditor, writer, databaseBindingAuditFile, request)
 }
 
-func readDatabaseFoundationAuditWitness(ctx context.Context, auditor, writer *http.Client, file string,
+func readDatabaseFoundationAuditWitness(ctx context.Context, auditor *http.Client, writer foundationRoleCreator, file string,
 	request BaoDatabaseEnrollmentReportRequest,
 ) BaoDatabaseFoundationAuditWitness {
 	started := time.Now().UTC()

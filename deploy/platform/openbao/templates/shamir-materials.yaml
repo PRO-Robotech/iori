@@ -14,34 +14,69 @@ spec:
     resourceRules:
       - apiGroups: [""]
         apiVersions: [v1]
-        operations: [CREATE]
+        operations: [CREATE, UPDATE, DELETE]
         resources: [secrets]
         scope: Namespaced
   matchConditions:
-    - name: exact-openbao-service-account
-      expression: "request.userInfo.username == 'system:serviceaccount:prt-openbao:openbao'"
-  validations:
-    - expression: >-
+    - name: exact-shamir-secret
+      expression: >-
         request.namespace == 'prt-openbao' &&
+        (request.operation == 'DELETE' ? oldObject.metadata.name : object.metadata.name) == 'openbao-shamir'
+  variables:
+    - name: controller
+      expression: "request.userInfo.username == 'system:serviceaccount:prt-openbao:openbao-platform-controller'"
+    - name: shape
+      expression: >-
         object.metadata.namespace == 'prt-openbao' &&
-        object.metadata.name == 'openbao-shamir' &&
         (!has(object.metadata.generateName) || object.metadata.generateName == '') &&
         (!has(object.metadata.ownerReferences) || size(object.metadata.ownerReferences) == 0) &&
-        (!has(object.metadata.finalizers) || size(object.metadata.finalizers) == 0)
-      message: OpenBao may create only its exact Shamir Secret reservation.
-      reason: Forbidden
-    - expression: >-
+        (!has(object.metadata.finalizers) || size(object.metadata.finalizers) == 0) &&
         object.type == 'Opaque' &&
-        (!has(object.immutable) || !object.immutable) &&
-        (!has(object.data) || size(object.data) == 0) &&
         (!has(object.stringData) || size(object.stringData) == 0) &&
-        has(object.metadata.labels) && size(object.metadata.labels) == 1 &&
-        'app.kubernetes.io/managed-by' in object.metadata.labels &&
-        object.metadata.labels['app.kubernetes.io/managed-by'] == 'iori-openbao' &&
-        has(object.metadata.annotations) && size(object.metadata.annotations) == 1 &&
+        has(object.metadata.labels) && object.metadata.labels == {'app.kubernetes.io/managed-by': 'iori-openbao'} &&
+        has(object.metadata.annotations) &&
         'iori.pro-robotech.io/shamir-format' in object.metadata.annotations &&
         object.metadata.annotations['iori.pro-robotech.io/shamir-format'] == '1'
+    - name: empty
+      expression: "(!has(object.immutable) || !object.immutable) && (!has(object.data) || size(object.data) == 0)"
+    - name: phase
+      expression: "has(object.metadata.annotations) ? object.metadata.annotations : {}"
+    - name: previous
+      expression: "has(oldObject.metadata.annotations) ? oldObject.metadata.annotations : {}"
+    - name: previousPhase
+      expression: "'iori.pro-robotech.io/shamir-bootstrap' in variables.previous ? variables.previous['iori.pro-robotech.io/shamir-bootstrap'] : ''"
+    - name: nextPhase
+      expression: "'iori.pro-robotech.io/shamir-bootstrap' in variables.phase ? variables.phase['iori.pro-robotech.io/shamir-bootstrap'] : ''"
+    - name: sameAttempt
+      expression: >-
+        'iori.pro-robotech.io/shamir-attempt' in variables.previous &&
+        variables.phase['iori.pro-robotech.io/shamir-attempt'] == variables.previous['iori.pro-robotech.io/shamir-attempt']
+  validations:
+    - expression: >-
+        request.operation != 'CREATE' ||
+        (variables.controller && variables.shape && variables.empty && size(variables.phase) == 1)
       message: OpenBao may create only an empty writable Shamir Secret with its runtime owner and format.
+      reason: Forbidden
+    - expression: >-
+        request.operation != 'UPDATE' ||
+        (variables.controller && variables.shape &&
+         'iori.pro-robotech.io/shamir-bootstrap' in variables.phase &&
+         'iori.pro-robotech.io/shamir-attempt' in variables.phase &&
+         variables.phase['iori.pro-robotech.io/shamir-attempt'].matches('^[a-f0-9]{32}$') &&
+         ((variables.previousPhase == '' && variables.nextPhase == 'initializing' &&
+           size(variables.phase) == 3 && variables.empty) ||
+          (variables.previousPhase == 'initializing' && variables.nextPhase == 'pending' && variables.sameAttempt &&
+           size(variables.phase) == 3 && has(object.immutable) && object.immutable && has(object.data) && size(object.data) == 5 &&
+           ['share-1', 'share-2', 'share-3', 'share-4', 'share-5'].all(key, key in object.data)) ||
+          (variables.previousPhase == 'pending' && variables.nextPhase == 'ready' && variables.sameAttempt &&
+           size(variables.phase) == 4 && 'iori.pro-robotech.io/openbao-cluster' in variables.phase &&
+           variables.phase['iori.pro-robotech.io/openbao-cluster'].matches('^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$') &&
+           has(oldObject.immutable) && oldObject.immutable && has(object.immutable) && object.immutable)))
+      message: Only the OpenBao platform controller may claim and seal the original Shamir shares once.
+      reason: Forbidden
+    - expression: >-
+        request.operation != 'DELETE' || (namespaceObject != null && namespaceObject.status.phase == 'Terminating')
+      message: Deleting the OpenBao Shamir escrow requires a terminating namespace.
       reason: Forbidden
 ---
 apiVersion: admissionregistration.k8s.io/v1
@@ -61,10 +96,8 @@ rules:
   - apiGroups: [""]
     resources: [secrets]
     resourceNames: [openbao-shamir]
-    verbs: [get, patch]
-  - apiGroups: [""]
-    resources: [secrets]
-    verbs: [create]
+    # A named server-side apply separately authorizes CREATE with this resourceName.
+    verbs: [get, patch, create]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -77,7 +110,7 @@ roleRef:
   name: openbao-shamir
 subjects:
   - kind: ServiceAccount
-    name: openbao
+    name: openbao-platform-controller
     namespace: prt-openbao
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -98,6 +131,31 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
   name: iori-openbao-shamir-admission
+subjects:
+  - kind: ServiceAccount
+    name: openbao-platform-controller
+    namespace: prt-openbao
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: openbao-shamir-unseal
+  namespace: prt-openbao
+rules:
+  - apiGroups: [""]
+    resources: [secrets]
+    resourceNames: [openbao-shamir]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: openbao-shamir-unseal
+  namespace: prt-openbao
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: openbao-shamir-unseal
 subjects:
   - kind: ServiceAccount
     name: openbao

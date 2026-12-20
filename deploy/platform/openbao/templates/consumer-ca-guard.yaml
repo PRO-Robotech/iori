@@ -18,7 +18,9 @@ spec:
   matchConditions:
     - name: ca-manager-or-public-ca
       expression: >-
-        request.userInfo.username == 'system:serviceaccount:prt-openbao:openbao-platform-controller' ||
+        (request.userInfo.username == 'system:serviceaccount:prt-openbao:openbao-platform-controller' &&
+         !(request.namespace == 'prt-openbao' &&
+           (request.operation == 'DELETE' ? oldObject.metadata.name : object.metadata.name) == 'openbao-shamir')) ||
         (request.namespace == 'prt-openbao' &&
          (request.operation == 'DELETE' ? oldObject.metadata.name : object.metadata.name) == 'openbao-serving-ca') ||
         {{- if eq .Values.certificateProfile "iori-database" }}

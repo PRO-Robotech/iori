@@ -202,14 +202,14 @@ func TestBaoFoundationLimitsRequestsDuringStartup(t *testing.T) {
 			auditClient, writerClient := newAuditAgentClient(socket), newAuditAgentClient(writer)
 			defer auditClient.CloseIdleConnections()
 			defer writerClient.CloseIdleConnections()
-			if err := auditBaoFoundation(t.Context(), auditClient, writerClient, unifiedKindPKIProfile); err == nil || !strings.Contains(err.Error(), tc.want) {
+			if err := auditBaoFoundation(t.Context(), auditClient, testAgentRoleWriter(writerClient), unifiedKindPKIProfile); err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("expected %q, got %v", tc.want, err)
 			}
 			if n := reads.Load(); n != tc.failAt {
 				t.Fatalf("attempt sent %d requests, want %d", n, tc.failAt)
 			}
 			reads.Store(0)
-			if err := auditBaoFoundation(t.Context(), auditClient, writerClient, unifiedKindPKIProfile); err != nil {
+			if err := auditBaoFoundation(t.Context(), auditClient, testAgentRoleWriter(writerClient), unifiedKindPKIProfile); err != nil {
 				t.Fatalf("healthy retry must complete the whole audit: %v", err)
 			}
 			if seen, want := int(reads.Load()), 1+len(baoFoundationAuditRoles(unifiedKindPKIProfile, false)); seen != want {

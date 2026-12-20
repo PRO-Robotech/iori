@@ -15,6 +15,7 @@ import (
 	"maps"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -24,18 +25,19 @@ const (
 	OpenBaoServerName      = "openbao.prt-openbao.svc.cluster.local"
 	OpenBaoBootstrapOrigin = "https://127.0.0.1:8216"
 
-	openBaoNamespace = "prt-openbao"
-	shamirName       = "openbao-shamir"
-	secretCollection = "/api/v1/namespaces/" + openBaoNamespace + "/secrets"
-	shamirPath       = secretCollection + "/" + shamirName
-	shamirOwnerLabel = "app.kubernetes.io/managed-by"
-	shamirOwner      = "iori-openbao"
-	shamirVersion    = "iori.pro-robotech.io/shamir-format"
-	shamirPhase      = "iori.pro-robotech.io/shamir-bootstrap"
-	shamirAttempt    = "iori.pro-robotech.io/shamir-attempt"
-	shamirCluster    = "iori.pro-robotech.io/openbao-cluster"
-	shares           = 5
-	threshold        = 3
+	openBaoNamespace   = "prt-openbao"
+	shamirName         = "openbao-shamir"
+	secretCollection   = "/api/v1/namespaces/" + openBaoNamespace + "/secrets"
+	shamirPath         = secretCollection + "/" + shamirName
+	shamirOwnerLabel   = "app.kubernetes.io/managed-by"
+	shamirOwner        = "iori-openbao"
+	shamirVersion      = "iori.pro-robotech.io/shamir-format"
+	shamirPhase        = "iori.pro-robotech.io/shamir-bootstrap"
+	shamirAttempt      = "iori.pro-robotech.io/shamir-attempt"
+	shamirCluster      = "iori.pro-robotech.io/openbao-cluster"
+	shares             = 5
+	threshold          = 3
+	shamirFieldManager = "iori-openbao-shamir-bootstrap"
 )
 
 type baoClient struct {
@@ -72,17 +74,9 @@ func requireTrustManagerProfile(source publishedConfigMap, profile kindPKIProfil
 	return errors.New("OpenBao and trust-manager certificate profiles differ")
 }
 
-// OpenBaoPostStart runs inside the stock OpenBao container. The local listener
-// and the Kubernetes Service use independent trust stores and credentials.
+// OpenBaoPostStart uses only the local listener and the original Shamir Secret.
+// A first install leaves the listener available for the platform controller.
 func OpenBaoPostStart(ctx context.Context) error {
-	profile, err := configuredKindPKIProfile()
-	if err != nil {
-		return err
-	}
-	nativeJobSigning, err := ConfiguredNativeJobs()
-	if err != nil {
-		return err
-	}
 	host := os.Getenv("KUBERNETES_SERVICE_HOST")
 	addr, err := netip.ParseAddr(host)
 	if err != nil || addr.String() != host || !usableAPIAddress(addr) {
@@ -93,87 +87,78 @@ func OpenBaoPostStart(ctx context.Context) error {
 		return err
 	}
 	defer api.client.CloseIdleConnections()
-	source, err := api.readPublicTrust(ctx, trustManagerPublicMap)
+	bao, err := openBootstrapListener(OpenBaoBootstrapOrigin, "/etc/iory-tls/ca.crt", "")
 	if err != nil {
 		return err
 	}
-	if err := requireTrustManagerProfile(source, profile); err != nil {
-		return err
-	}
-	ca, err := readProjected("/etc/iory-tls/ca.crt")
-	if err != nil {
-		return errors.New("invalid OpenBao TLS trust root")
-	}
-	roots, err := openBaoCARoots(ca, time.Now())
-	if err != nil {
-		return err
-	}
-	bao := baoClient{OpenBaoBootstrapOrigin, newAPIClient(roots, OpenBaoServerName)}
-	bao.http.Timeout = 20 * time.Second
 	defer bao.http.CloseIdleConnections()
-	if err := bao.start(ctx, api, func() (initialSetup, error) {
-		kubernetesCA, err := readProjected(caPath)
-		if err != nil {
-			return nil, errors.New("missing Kubernetes trust for OpenBao")
+	return bao.restore(ctx, api)
+}
+
+func (b baoClient) waitSealStatus(ctx context.Context) (baoStatus, error) {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
+		s, err := b.status(ctx)
+		if err == nil {
+			return s, nil
 		}
-		plan, err := installationFoundationPlan(string(kubernetesCA), profile, nativeJobSigning)
-		if err != nil {
-			return nil, err
+		select {
+		case <-ctx.Done():
+			return baoStatus{}, errors.Join(errors.New("OpenBao did not become ready for Shamir status"), err)
+		case <-ticker.C:
 		}
-		managedHTTPSZone := kindManagedHTTPSHostSuffix()
-		if !kindRouteDNSZone(managedHTTPSZone) {
-			return nil, errors.New("invalid managed HTTPS DNS zone for OpenBao bootstrap")
-		}
-		return func(ctx context.Context, token string) error {
-			if err := bao.configure(ctx, plan, token); err != nil {
-				return err
-			}
-			if nativeJobSigning {
-				if _, err := bao.initializeNativeJobSigning(ctx, token); err != nil {
-					return err
-				}
-			}
-			if profile == databaseKindPKIProfile {
-				if err := bao.configureDatabaseBindingAudit(ctx, token); err != nil {
-					return err
-				}
-				material, err := bao.initializeDatabaseV2Materials(ctx, token)
-				if err != nil {
-					return err
-				}
-				if err := api.sealPublicTrust(ctx, databaseV2PublicMap, material, nil); err != nil {
-					return err
-				}
-			}
-			anchors, err := bao.prepareKindPKI(ctx, token, profile, nativeJobSigning)
-			if err != nil {
-				return err
-			}
-			if err := bao.prepareDatabaseDataPKIDelegation(ctx, token, anchors); err != nil {
-				return err
-			}
-			if err := bao.provisionApplications(ctx, token, anchors, profile); err != nil {
-				return err
-			}
-			if err := bao.prepareKindManagedHTTPS(ctx, token, string(kubernetesCA), anchors, managedHTTPSZone); err != nil {
-				return err
-			}
-			if err := bao.prepareDatabaseEnrollmentDelegationIssuer(ctx, token, string(kubernetesCA)); err != nil {
-				return err
-			}
-			return api.publishTrustManagerPKI(ctx, anchors, profile)
-		}, nil
-	}); err != nil {
-		return err
 	}
-	pki, err := api.readPublicTrust(ctx, trustManagerPublicMap)
+}
+
+func (b baoClient) restore(ctx context.Context, api *kubernetesAPI) error {
+	s, err := b.waitSealStatus(ctx)
 	if err != nil {
 		return err
 	}
-	if err := requireTrustManagerProfile(pki, profile); err != nil {
+	record, err := api.readShares(ctx)
+	if errors.Is(err, errKubernetesNotFound) && !s.Initialized {
+		return nil
+	}
+	if err != nil {
 		return err
 	}
-	return api.publishPlatformLogin(ctx, pki, profile)
+	defer record.Data.wipe()
+
+	phase := record.Metadata.Annotations[shamirPhase]
+	attempt := record.Metadata.Annotations[shamirAttempt]
+	cluster := record.Metadata.Annotations[shamirCluster]
+	switch {
+	case !s.Initialized && !record.Immutable && len(record.Data) == 0 && cluster == "" &&
+		((phase == "" && attempt == "") || (phase == "initializing" && attempt != "")):
+		return nil
+	case s.Initialized && cluster == "" && attempt != "" &&
+		((phase == "initializing" && !record.Immutable && len(record.Data) == 0) ||
+			(phase == "pending" && record.Immutable && validShares(record.Data))):
+		// The platform controller may still be provisioning the first installation.
+		return nil
+	case !s.Initialized:
+		return errors.New("the existing Shamir Secret requires initialized storage")
+	case !completedShamirSecret(record):
+		return errors.New("initialized OpenBao requires its original completed Shamir Secret")
+	}
+	unsealed, err := b.unseal(ctx, record.Data)
+	if err != nil {
+		return err
+	}
+	return verifyShamirCluster(unsealed, record)
+}
+
+func completedShamirSecret(record projectionSecret) bool {
+	return record.Immutable && validShares(record.Data) && record.Metadata.Annotations[shamirPhase] == "ready" &&
+		record.Metadata.Annotations[shamirAttempt] != "" && record.Metadata.Annotations[shamirCluster] != ""
+}
+
+func verifyShamirCluster(s baoStatus, record projectionSecret) error {
+	if s.Sealed || s.Cluster == "" || s.Cluster != record.Metadata.Annotations[shamirCluster] {
+		return errors.New("Shamir Secret belongs to different OpenBao storage")
+	}
+	return nil
 }
 
 // Never return the HTTP payload or transport diagnostics. The init and
@@ -265,7 +250,10 @@ func (api *kubernetesAPI) reserveShares(ctx context.Context) (projectionSecret, 
 		return projectionSecret{}, err
 	}
 	var created projectionSecret
-	writeErr := api.request(ctx, http.MethodPost, secretCollection, payload, &created)
+	endpoint := api.origin
+	endpoint.Path = shamirPath
+	endpoint.RawQuery = url.Values{"fieldManager": {shamirFieldManager}}.Encode()
+	_, writeErr := api.requestAt(ctx, http.MethodPatch, endpoint, "application/apply-patch+yaml", http.StatusCreated, payload, &created)
 	defer created.Data.wipe()
 	// Read back even on a create conflict or if the server committed before disconnecting.
 	saved, err := api.readShares(ctx)
@@ -410,18 +398,9 @@ func (b baoClient) unseal(ctx context.Context, data projectedFiles) (baoStatus, 
 type initialSetup func(context.Context, string) error
 
 func (b baoClient) start(ctx context.Context, api *kubernetesAPI, prepare func() (initialSetup, error)) error {
-	var s baoStatus
-	var err error
-	for {
-		s, err = b.status(ctx)
-		if err == nil {
-			break
-		}
-		select {
-		case <-ctx.Done():
-			return errors.Join(errors.New("OpenBao did not become ready for Shamir initialization"), err)
-		case <-time.After(time.Second):
-		}
+	s, err := b.waitSealStatus(ctx)
+	if err != nil {
+		return err
 	}
 	rec, err := api.readShares(ctx)
 	missing := errors.Is(err, errKubernetesNotFound)
@@ -433,18 +412,13 @@ func (b baoClient) start(ctx context.Context, api *kubernetesAPI, prepare func()
 		if missing {
 			return errors.New("initialized OpenBao requires its original Shamir Secret, which is missing")
 		}
-		if !rec.Immutable || !validShares(rec.Data) || rec.Metadata.Annotations[shamirPhase] != "ready" ||
-			rec.Metadata.Annotations[shamirAttempt] == "" || rec.Metadata.Annotations[shamirCluster] == "" {
+		if !completedShamirSecret(rec) {
 			return errors.New("initialized OpenBao requires its original completed Shamir Secret")
 		}
-		unsealed, err := b.unseal(ctx, rec.Data)
-		if err != nil {
-			return err
+		if s.Sealed {
+			return errors.New("waiting for the local OpenBao restart hook to unseal storage")
 		}
-		if unsealed.Cluster != rec.Metadata.Annotations[shamirCluster] {
-			return errors.New("Shamir Secret belongs to different OpenBao storage")
-		}
-		return nil
+		return verifyShamirCluster(s, rec)
 	}
 	setup, err := prepare()
 	if err != nil {
