@@ -164,7 +164,7 @@ class NamespaceChartTests(unittest.TestCase):
             **profile, "certificates": {role: profile["certificates"][role] for role in iori_roles},
         }}
         database_roles = [*iori_roles, "d5-lease-client", "d5-lease-server", "d5-signer-wal",
-                          "iori-controller-database-provider-server", "iori-postgres-db-order-lease",
+                          "iori-controller-database-provider-server", "iori-controller-openbao-audit-client", "iori-postgres-db-order-lease",
                           "iori-postgres-db-order-qualification", "iori-postgres-db-order-qualification-directory",
                           "iori-proxy-to-database-binding-lease-client", "iori-proxy-to-database-data-lease-client",
                           "iori-proxy-to-database-metadata-client", "iori-proxy-to-database-target-client",
@@ -657,7 +657,7 @@ class NamespaceChartTests(unittest.TestCase):
 
         database_certificates = self.database_inventory["prt-iori"]["certificates"]
         self.assert_issued_certificates(docs, database_certificates)
-        self.assertEqual(len(database_certificates), 48)
+        self.assertEqual(len(database_certificates), 49)
         self.assertEqual(docs[proxy]["spec"]["privateKey"]["rotationPolicy"], "Never")
         verify, = docs["Job", "bao-certificates-verify"]["spec"]["template"]["spec"]["containers"]
         self.assertEqual(verify["args"], ["verify-bao-certificates", "prt-iori", "iori-database",
@@ -1121,7 +1121,7 @@ class NamespaceChartTests(unittest.TestCase):
         calls = self.server.documents
         prefix = "/api/v1/namespaces/prt-openbao/configmaps/"
         pins = {role + ".spki.sha256": sha256(role.encode()).hexdigest() for role in (
-            "openbao-server", "openbao-platform-database-client", "openbao-platform-database-server",
+            "openbao-server", "openbao-platform-database-client", "openbao-platform-database-server", "openbao-native-audit-server",
         )}
         key_names = ("issuance", "grant", "enrollment-lease", "permit", "outcome", "resources", "publication", "admission", "approval", "close")
         public = {name + ".ed25519": base64.urlsafe_b64encode(sha256(name.encode()).digest()).decode().rstrip("=") for name in key_names}
@@ -1182,6 +1182,13 @@ class NamespaceChartTests(unittest.TestCase):
         self.assertEqual(bao["auditEpochHmac"], public["auditEpochHmac"])
         self.assertEqual(bao["ports"]["values"]["peerSpkiSha256File"], "/var/run/iori/database-v2/iori-proxy-server.spki.sha256")
         self.assertEqual(controller["databaseOrderDirectory"]["publicationPeer"]["peerSpkiSha256"], pins["openbao-platform-database-client.spki.sha256"])
+        audit_profile = json.loads(platform["audit.json"])
+        self.assertEqual(audit_profile["deviceEpoch"], public["auditEpoch"])
+        self.assertEqual(audit_profile["clockUncertainty"], "1s")
+        self.assertEqual(audit_profile["peerSpkiSha256File"], "/var/run/iori/openbao-native-audit/client.spki.sha256")
+        audit = controller["databaseOpenBaoAudit"]
+        self.assertEqual(audit["owner"]["origin"], "https://openbao-native-audit.prt-openbao.svc.cluster.local:22443")
+        self.assertEqual(audit["peerSpkiSha256"], pins["openbao-native-audit-server.spki.sha256"])
         closed = "database-v2/close-seed/v1"
         self.assertFalse(any(closed in json.dumps(doc) for doc in active.values()))
 
@@ -1767,6 +1774,19 @@ class NamespaceChartTests(unittest.TestCase):
         self.assertNotIn("database-v2/close-seed", agent)
         self.assertIn({"serviceAccountToken": {"audience": "iori://kind/iori-database-current-audit",
                                                "expirationSeconds": 600, "path": "audience-token"}}, authority)
+        server = docs["StatefulSet", "openbao"]["spec"]["template"]["spec"]
+        maintainer, = [c for c in server["containers"] if c["name"] == "openbao-tls"]
+        self.assertIn({"name": "IORI_OPENBAO_NATIVE_AUDIT_PROFILE", "value": "/var/run/iori/openbao-native-audit/audit.json"}, maintainer["env"])
+        self.assertIn({"name": "audit", "mountPath": "/bao/audit", "readOnly": True}, maintainer["volumeMounts"])
+        self.assertNotIn("hook-access", {m["name"] for m in maintainer["volumeMounts"]})
+        self.assertEqual(docs["Service", "openbao-native-audit"]["spec"]["ports"], [
+            {"name": "native-audit", "port": 22443, "targetPort": 22443, "protocol": "TCP"},
+        ])
+        self.assert_rbac_binding(docs, "RoleBinding", "openbao-native-audit-client", "Role",
+                                 {"kind": "ServiceAccount", "name": "bao-certificates-verify", "namespace": "prt-iori"})
+        self.assertEqual(docs["Role", "openbao-native-audit-client"]["rules"], [
+            {"apiGroups": [""], "resources": ["configmaps"], "resourceNames": ["openbao-native-audit-client"], "verbs": ["get", "patch"]},
+        ])
 
     def test_gateway_oauth_network_path(self):
         iori = self.render("iori", values=self.iori_inputs())
@@ -1805,6 +1825,10 @@ class NamespaceChartTests(unittest.TestCase):
         expected_bundles = trust_bundle_plan(self.inventory)
         docs = self.render_openbao()
         self.assertIn(("StatefulSet", "openbao"), docs)
+        self.assertNotIn(("Service", "openbao-native-audit"), docs)
+        pod = docs["StatefulSet", "openbao"]["spec"]["template"]["spec"]
+        maintainer, = [c for c in pod["containers"] if c["name"] == "openbao-tls"]
+        self.assertNotIn("audit", {m["name"] for m in maintainer["volumeMounts"]})
         for name in ("openbao-ca", "openbao-pki", "openbao-bootstrap-ca"):
             self.assertNotIn(("ConfigMap", name), docs)
         self.assertFalse(docs["ConfigMap", "openbao-iori-jwt-bootstrap"].get("data"))

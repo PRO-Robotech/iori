@@ -143,6 +143,27 @@ func openOpenBaoNativeAuditProjection(policy OpenBaoAuditProjectionPolicy, open 
 
 func (p *OpenBaoNativeAuditProjection) Close() error { return p.source.Close() }
 
+// ConfirmCoverage verifies the same append-only journal before a new effect
+// can dispatch a write that would have to be corroborated by this reader.
+func (p *OpenBaoNativeAuditProjection) ConfirmCoverage(ctx context.Context) (time.Time, time.Time, error) {
+	if p == nil || ctx == nil || ctx.Err() != nil {
+		return time.Time{}, time.Time{}, dborderowner.ErrUnavailable
+	}
+	s := p.source
+	select {
+	case s.gate <- struct{}{}:
+		defer func() { <-s.gate }()
+	case <-ctx.Done():
+		return time.Time{}, time.Time{}, dborderowner.ErrUnavailable
+	}
+	raw, state := s.readSnapshot(ctx)
+	defer clear(raw)
+	if state == nil || !s.confirmSnapshot(ctx, state, raw) {
+		return time.Time{}, time.Time{}, dborderowner.ErrUnavailable
+	}
+	return p.coveredFrom, time.Now().UTC(), nil
+}
+
 func (p *OpenBaoNativeAuditProjection) Project(ctx context.Context, request OpenBaoAuditProjectionRequest,
 ) (OpenBaoAuditProjectionResponse, error) {
 	var none OpenBaoAuditProjectionResponse

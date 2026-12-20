@@ -89,6 +89,8 @@ func TestOpenBaoNativeAuditProjectionPinsBothTLSIdentitiesAndBindsTheAssignment(
 		t.Fatal(err)
 	}
 	var projected atomic.Int32
+	var coverageReady atomic.Bool
+	coverageReady.Store(true)
 	nativeID := uuid.NewString()
 	server.Handler = cfg.handler(func(_ context.Context, request dbordereffect.OpenBaoAuditProjectionRequest) (dbordereffect.OpenBaoAuditProjectionResponse, error) {
 		projected.Add(1)
@@ -104,6 +106,11 @@ func TestOpenBaoNativeAuditProjectionPinsBothTLSIdentitiesAndBindsTheAssignment(
 			CoveredFrom: now.Add(-time.Minute), ObservedAt: time.Now().UTC(), Facts: dbordereffect.OpenBaoAuditProjectionFacts{
 				NativeRequestID: nativeID, Version: "1", RequestedAt: now, CompletedAt: now, CreatedTimeHash: hash("c"), CAHash: hash("d"), DSNHash: hash("e"),
 			}}, nil
+	}, func(context.Context) (time.Time, time.Time, error) {
+		if !coverageReady.Load() {
+			return time.Time{}, time.Time{}, dborderowner.ErrUnavailable
+		}
+		return now.Add(-time.Minute), time.Now().UTC(), nil
 	})
 	effectTestServe(t, server, listener)
 	profile := assignmentDatabaseOpenBaoAudit{Owner: ReadOwner{Origin: "https://" + listener.Addr().String(), PeerURI: serverURI, TLS: clientTLS},
@@ -111,6 +118,33 @@ func TestOpenBaoNativeAuditProjectionPinsBothTLSIdentitiesAndBindsTheAssignment(
 	claims := func() *controllerEndpointClaims {
 		return &controllerEndpointClaims{origins: make(map[string]bool), identities: make(map[string]bool)}
 	}
+	coverageReader, err := profile.open(time.Second, claims())
+	if err != nil {
+		t.Fatal(err)
+	}
+	witness := *owner
+	witness.OpenBao.ConfirmAuditEnrollment = func(context.Context, dbordereffect.OpenBaoBindingEnrollmentReadback) (time.Time, error) {
+		return time.Now().Add(time.Second), nil
+	}
+	if err := coverageReader.bind(t.Context(), &witness); err != nil {
+		t.Fatal(err)
+	}
+	readback := dbordereffect.OpenBaoBindingEnrollmentReadback{Enrollment: q.Enrollment}
+	readback.Lease.Query.Source = q.Audit.Source
+	readback.Lease.Query.Claim.Request.Intent.Order = order
+	if until, err := witness.OpenBao.ConfirmAuditEnrollment(t.Context(), readback); err != nil || !time.Now().Before(until) {
+		t.Fatalf("a live exact enrollment could not confirm audit coverage: %v", err)
+	}
+	changedEpoch := readback
+	changedEpoch.Lease.Query.Source.DeviceEpoch = uuid.NewString()
+	if _, err := witness.OpenBao.ConfirmAuditEnrollment(t.Context(), changedEpoch); !errors.Is(err, dborderowner.ErrDenied) {
+		t.Fatalf("another audit epoch obtained pre-dispatch coverage: %v", err)
+	}
+	coverageReady.Store(false)
+	if until, err := witness.OpenBao.ConfirmAuditEnrollment(t.Context(), readback); !errors.Is(err, dborderowner.ErrUnavailable) || !until.IsZero() {
+		t.Fatalf("the live OpenBao sink alone authorized an effect after projection withdrawal: %v", err)
+	}
+	coverageReady.Store(true)
 	lease, withdraw := context.WithCancel(t.Context())
 	defer withdraw()
 	read := func(profile assignmentDatabaseOpenBaoAudit) func(context.Context, dbordereffect.OpenBaoAuditProjectionQuery) (dbordereffect.OpenBaoAuditProjectionFacts, error) {

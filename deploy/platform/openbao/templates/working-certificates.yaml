@@ -17,7 +17,11 @@
       "uri" "spiffe://iori-kind.local/owners/openbao-platform-database")
     (dict "name" "openbao-platform-database-client" "secret" "tls-openbao-platform-database-client" "authority" "proxy-client"
       "port" 8200 "trustSecret" "openbao-serving-ca" "trustKey" "ca.crt" "rotation" "Never" "client" true
-      "uri" "spiffe://iori-kind.local/ns/prt-openbao/sa/openbao-platform-database")) -}}
+      "uri" "spiffe://iori-kind.local/ns/prt-openbao/sa/openbao-platform-database")
+    (dict "name" "openbao-native-audit-server" "secret" "tls-openbao-native-audit-server" "authority" "backend-servers"
+      "port" 8200 "trustSecret" "openbao-serving-ca" "trustKey" "ca.crt" "rotation" "Never"
+      "dns" (list "openbao-native-audit.prt-openbao.svc.cluster.local")
+      "uri" "spiffe://iori-kind.local/owners/openbao-native-audit")) -}}
 {{- end -}}
 {{- $verify := "bao-certificates-verify" -}}
 {{- $image := .Values.adapterImage -}}

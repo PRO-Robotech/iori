@@ -40,6 +40,7 @@
 
 {{- define "iori.databaseOpenBaoV2Mount" -}}/var/run/iori/database-v2{{- end -}}
 {{- define "iori.databaseOpenBaoV2Port" -}}21443{{- end -}}
+{{- define "iori.databaseOpenBaoNativeAuditPort" -}}22443{{- end -}}
 {{- define "iori.databaseOpenBaoV2BrokerURI" -}}spiffe://iori-kind.local/ns/prt-iori/sa/iori-controller-to-proxy{{- end -}}
 {{- define "iori.databaseOpenBaoV2PublisherURI" -}}spiffe://iori-kind.local/ns/prt-openbao/sa/openbao-platform-database{{- end -}}
 {{- define "iori.databaseOpenBaoV2ProxyKeys" -}}
@@ -63,7 +64,7 @@
 {{- $public := include "iori.databaseOpenBaoV2PublicRecord" (dict "name" "openbao-database-v2-public" "fields" $fields) | mustFromJson -}}
 {{- $platformPins := include "iori.databaseOpenBaoV2PublicRecord" (dict "name" "openbao-database-v2-endpoints" "fields"
       (dict "openbao-server.spki.sha256" $hex "openbao-platform-database-server.spki.sha256" $hex
-            "openbao-platform-database-client.spki.sha256" $hex)) | mustFromJson -}}
+            "openbao-platform-database-client.spki.sha256" $hex "openbao-native-audit-server.spki.sha256" $hex)) | mustFromJson -}}
 {{- $agentKeys := dict "database-v2/fingerprint/v1" "database-v2-fingerprint.key" -}}
 {{- range $purpose := list "issuance" "permit" "outcome" "resources" "publication" -}}
   {{- $_ := set $agentKeys (printf "database-v2/%s-seed/v1" $purpose) (printf "database-v2-%s.seed" $purpose) -}}
@@ -96,9 +97,28 @@
                      "serverPin" (get $platformPins "openbao-server.spki.sha256")) | mustFromJson -}}
 {{- $publish := dict "peerUri" (include "iori.databaseOpenBaoV2PublisherURI" .)
                       "peerSpkiSha256" (get $platformPins "openbao-platform-database-client.spki.sha256") "useActiveAssignment" true -}}
-{{- dict "runtime" $runtime "publicationPeer" $publish "agent" $agent
+{{- $audit := include "iori.databaseOpenBaoNativeAudit" (dict "root" . "epoch" $runtime.auditDeviceEpoch
+       "pin" (get $platformPins "openbao-native-audit-server.spki.sha256")) | mustFromJson -}}
+{{- dict "runtime" $runtime "publicationPeer" $publish "agent" $agent "audit" $audit
      "ioriData" (merge $profiles.iori (omit $public "auditEpoch" "auditEpochHmac"))
      "platformData" (merge $profiles.platform (pick $public "grant.ed25519" "enrollment-lease.ed25519")) | mustToJson -}}
+{{- end -}}
+
+{{- define "iori.databaseOpenBaoNativeAudit" -}}
+{{- $port := include "iori.databaseOpenBaoNativeAuditPort" .root -}}
+{{- $mount := "/var/run/iori/openbao-native-audit" -}}
+{{- $role := "iori-controller-openbao-audit-client" -}}
+{{- $kv := include "iori.databaseBindingMount" .root -}}
+{{- $tls := include "iori.databaseOpenBaoV2TLS" (dict "mount" "/var/run/iori/controller" "leaf" "openbao-audit-client") | mustFromJson -}}
+{{- $owner := dict "origin" (printf "https://openbao-native-audit.prt-openbao.svc.cluster.local:%s" $port)
+         "peerUri" "spiffe://iori-kind.local/owners/openbao-native-audit" "tls" $tls -}}
+{{- $cert := include "iori.baoProxyTLS" (dict "root" .root "leaves" (dict "openbao-audit-client" $role)) | fromJsonArray -}}
+{{- $server := dict "version" 1 "timeout" "2s" "installationId" .root.Values.installationId "deviceId" "mvp" "deviceEpoch" .epoch
+            "vaultOrigin" "https://openbao.prt-openbao.svc.cluster.local:8200" "kvMount" $kv "vaultPathPrefix" (printf "%s/data/orders" $kv)
+            "peerUri" "spiffe://iori-kind.local/ns/prt-iori/sa/iori-controller-openbao-audit" "peerSpkiSha256File" (printf "%s/client.spki.sha256" $mount)
+            "listen" (dict "address" (printf ":%s" $port) "certificateFile" (printf "%s/tls.crt" $mount)
+                      "keyFile" (printf "%s/tls.key" $mount) "clientCAFile" (printf "%s/client-ca.crt" $mount)) -}}
+{{- dict "client" (dict "owner" $owner "peerSpkiSha256" .pin) "clientSources" $cert "server" $server | mustToJson -}}
 {{- end -}}
 
 {{- define "iori.databaseOpenBaoV2AuthorityProfiles" -}}
@@ -184,7 +204,11 @@
 {{- end -}}
 
 {{- define "iori.databaseOpenBaoV2EndpointLabels" -}}
-{{- dict "app.kubernetes.io/name" . "app.kubernetes.io/instance" (ternary "iori" . (eq . "iori-openbao-binding-lease")) | toJson -}}
+{{- $labels := dict "app.kubernetes.io/name" . "app.kubernetes.io/instance" (ternary "iori" . (eq . "iori-openbao-binding-lease")) -}}
+{{- if eq . "openbao" -}}
+  {{- $_ := set $labels "component" "server" -}}
+{{- end -}}
+{{- $labels | toJson -}}
 {{- end -}}
 
 {{- define "iori.databaseOpenBaoV2NetworkRule" -}}

@@ -1,0 +1,57 @@
+{{- if eq .Values.certificateProfile "iori-database" -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: openbao-native-audit-client
+  namespace: prt-openbao
+  annotations:
+    helm.sh/resource-policy: keep
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: openbao-native-audit-client
+  namespace: prt-openbao
+rules:
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [openbao-native-audit-client]
+    verbs: [get, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: openbao-native-audit-client
+  namespace: prt-openbao
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: openbao-native-audit-client}
+subjects:
+  - {kind: ServiceAccount, name: bao-certificates-verify, namespace: prt-iori}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: openbao-native-audit
+  namespace: prt-openbao
+spec:
+  type: ClusterIP
+  selector: {app.kubernetes.io/name: openbao, app.kubernetes.io/instance: openbao, component: server}
+  ports:
+    - {name: native-audit, port: 22443, targetPort: 22443, protocol: TCP}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: openbao-native-audit
+  namespace: prt-openbao
+spec:
+  podSelector:
+    matchLabels: {app.kubernetes.io/name: openbao, app.kubernetes.io/instance: openbao, component: server}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: prt-iori}
+          podSelector:
+            matchLabels: {app.kubernetes.io/name: iori-controller, app.kubernetes.io/instance: iori-controller}
+      ports: [{protocol: TCP, port: 22443}]
+{{- end -}}

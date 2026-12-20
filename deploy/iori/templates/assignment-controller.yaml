@@ -233,6 +233,13 @@
     {{- end -}}
   {{- end -}}
   {{- $_ := set $runtime "openBao" (merge $openBao $databaseV2.runtime) -}}
+  {{- if and (hasKey $config "databaseOpenBaoAudit") (not (deepEqual $config.databaseOpenBaoAudit $databaseV2.audit.client)) -}}
+    {{- fail "databaseOpenBaoAudit must use the enrolled OpenBao journal reader" -}}
+  {{- end -}}
+  {{- $_ := set $config "databaseOpenBaoAudit" $databaseV2.audit.client -}}
+  {{- $_ := set $databaseV2.audit.server "clockUncertainty" ($openBao.auditClockUncertainty | default "0s") -}}
+  {{- $_ := set $databaseV2.platformData "audit.json" ($databaseV2.audit.server | mustToJson) -}}
+  {{- $_ := set $baoMaterials "sources" (concat $baoMaterials.sources $databaseV2.audit.clientSources) -}}
   {{- range $key, $value := $directory.publicationPeer -}}
     {{- if not (and (hasKey $databaseV2.publicationPeer $key) (deepEqual (get $databaseV2.publicationPeer $key) $value)) -}}
       {{- fail "databaseOrderDirectory.publicationPeer must use the installed OpenBao controller identity" -}}
@@ -442,6 +449,8 @@ spec:
     {{- range $peer, $ns := dict "iori-proxy" "prt-iori" "iori-openbao-binding-lease" "prt-iori" "openbao-platform-controller" "prt-openbao" }}
     {{- include "iori.databaseOpenBaoV2NetworkRule" (dict "direction" "to" "namespace" $ns "peer" $peer "port" $port) | nindent 4 }}
     {{- end }}
+    {{- include "iori.databaseOpenBaoV2NetworkRule" (dict "direction" "to" "namespace" "prt-openbao" "peer" "openbao"
+          "port" (include "iori.databaseOpenBaoNativeAuditPort" .)) | nindent 4 }}
     {{- end }}
     {{- if $databaseOfferReader }}
     - to:

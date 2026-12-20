@@ -53,6 +53,7 @@ type assignmentDatabaseOpenBaoAudit struct {
 
 type assignmentDatabaseOpenBaoAuditReader struct {
 	client    *ownerhttp.Client
+	coverage  *ownerhttp.Client
 	origin    string
 	serverKey [sha256.Size]byte
 	clientKey [sha256.Size]byte
@@ -84,7 +85,12 @@ func (cfg *assignmentDatabaseOpenBaoAudit) open(budget time.Duration, claims *co
 	if err != nil {
 		return nil, errors.New("could not open the OpenBao audit projection transport")
 	}
-	return &assignmentDatabaseOpenBaoAuditReader{client: client, origin: pin.Origin, serverKey: serverKey, clientKey: clientKey}, nil
+	transport.Path = openBaoAuditCoveragePath
+	coverage, err := ownerhttp.New(transport)
+	if err != nil {
+		return nil, errors.New("could not open the OpenBao audit coverage transport")
+	}
+	return &assignmentDatabaseOpenBaoAuditReader{client: client, coverage: coverage, origin: pin.Origin, serverKey: serverKey, clientKey: clientKey}, nil
 }
 
 func (r *assignmentDatabaseOpenBaoAuditReader) bind(lifetime context.Context, owner *dborderbridge.NativeOwnerConfig) error {
@@ -114,6 +120,24 @@ func (r *assignmentDatabaseOpenBaoAuditReader) bind(lifetime context.Context, ow
 		return dbordereffect.ReadOpenBaoAuditProjection(ctx, policy, query, r.post)
 	}
 	observer.ReadAuditProjection = bindAssignmentDatabaseRead(lifetime, read)
+	if confirm := bao.ConfirmAuditEnrollment; confirm != nil {
+		bao.ConfirmAuditEnrollment = bindAssignmentDatabaseRead(lifetime, func(ctx context.Context, readback dbordereffect.OpenBaoBindingEnrollmentReadback) (time.Time, error) {
+			if readback.Enrollment.Generation != enrollment.Generation || readback.Lease.Query.Source != issuer.Audit ||
+				readback.Lease.Query.Claim.Request.Intent.Order.Key.Scope != registry.Scope {
+				return time.Time{}, dborderowner.ErrDenied
+			}
+			until, err := confirm(ctx, readback)
+			if err != nil || !time.Now().Before(until) {
+				return time.Time{}, dborderowner.ErrUnavailable
+			}
+			ctx, cancel := context.WithDeadline(ctx, until)
+			defer cancel()
+			if err := r.confirmCoverage(ctx, policy); err != nil {
+				return time.Time{}, err
+			}
+			return until, nil
+		})
+	}
 	return nil
 }
 

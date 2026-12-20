@@ -110,10 +110,26 @@ func TestOpenBaoNativeAuditSourceLive(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = s.Close() })
 	assertOpenBaoNativeAuditUnavailable(t, s, query)
+	projection, err := openOpenBaoNativeAuditProjection(OpenBaoAuditProjectionPolicy{InstallationID: "test-installation",
+		Vault: vault, DeviceID: device, DeviceEpoch: audit.DeviceEpoch, VaultPathPrefix: prefix}, func() (*os.File, error) {
+		return openOpenBaoNativeAuditFile(file)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = projection.Close() })
+	coveredFrom, observedBefore, err := projection.ConfirmCoverage(ctx)
+	if err != nil || coveredFrom.IsZero() || observedBefore.Before(coveredFrom) {
+		t.Fatalf("native journal did not confirm coverage before the write: %v", err)
+	}
 	const ca, dsn = "disposable CA value", "disposable DSN value"
 	body := map[string]any{"options": map[string]int{"cas": 0}, "data": map[string]string{"ca": ca, "dsn": dsn}}
 	consumed := time.Now().UTC().Truncate(time.Microsecond)
 	result := call("POST", binding.Reference.Path, token, correlation, body, 200)
+	coveredAfter, observedAfter, err := projection.ConfirmCoverage(ctx)
+	if err != nil || coveredAfter != coveredFrom || !observedAfter.After(observedBefore) {
+		t.Fatalf("native append did not preserve the coverage lifetime: %v", err)
+	}
 	batch, err := s.ReadAudit(ctx, query)
 	if err != nil || !batch.Complete || len(batch.Records) != 2 {
 		t.Fatalf("OpenBao 2.7.3 native CAS0 audit pair unavailable: %v", err)

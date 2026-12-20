@@ -307,6 +307,13 @@ prt-iori:
         - iori-controller-native-create.prt-iori.svc.cluster.local
       uris:
         - spiffe://iori-kind.local/owners/iori-database-provider
+    iori-controller-openbao-audit-client:
+      certificateName: tls-iori-controller-openbao-audit-client
+      authority: proxy-client
+      usage: client auth
+      persistent: true
+      uris:
+        - spiffe://iori-kind.local/ns/prt-iori/sa/iori-controller-openbao-audit
     d5-reference-wal:
       certificateName: tls-iori-database-reference-to-proxy-client
       authority: proxy-client

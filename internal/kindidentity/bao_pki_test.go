@@ -250,6 +250,7 @@ var kindFullOnlyTestRoles = []string{
 	"iori-proxy-to-database-target-client",
 	"iori-proxy-to-kaname-registration-client",
 	"iori-controller-database-provider-server",
+	"iori-controller-openbao-audit-client",
 }
 
 func kindPKIFixture(t *testing.T) ([]kindPKITestStep, map[string]string) {
@@ -354,6 +355,7 @@ func kindPKIProfileFixture(t *testing.T, pkiProfile kindPKIProfile) ([]kindPKITe
 		{"iori-proxy-to-database-target-client", "prt-iori", "candidate-client", "", []string{}, []string{"spiffe://iori-kind.local/ns/prt-iori/sa/iori-proxy-to-database-target"}},
 		{"iori-proxy-to-kaname-registration-client", "prt-iori", "kaname-internal", "", []string{}, []string{"spiffe://kaname.local/ns/prt-iori/sa/kacho-iori"}},
 		{"iori-controller-database-provider-server", "prt-iori", "backend-servers", "", []string{"iori-controller-native-create.prt-iori.svc.cluster.local"}, []string{"spiffe://iori-kind.local/owners/iori-database-provider"}},
+		{"iori-controller-openbao-audit-client", "prt-iori", "proxy-client", "", []string{}, []string{"spiffe://iori-kind.local/ns/prt-iori/sa/iori-controller-openbao-audit"}},
 		{"d5-reference-wal", "prt-iori", "proxy-client", "", []string{}, []string{"spiffe://iori-kind.local/ns/prt-iori/sa/iori-database-reference-owner"}},
 		{"d5-signer-wal", "prt-iori", "proxy-client", "", []string{}, []string{"spiffe://iori-kind.local/ns/prt-iori/sa/iori-openbao-binding-lease"}},
 		{"d5-manager-wal", "prt-iori", "proxy-client", "", []string{}, []string{"spiffe://iori-kind.local/ns/prt-iori/sa/iori-openbao-binding-lease-manager"}},
@@ -369,10 +371,12 @@ func kindPKIProfileFixture(t *testing.T, pkiProfile kindPKIProfile) ([]kindPKITe
 		{"iori-acl-controller-to-proxy-client", "prt-iori", "proxy-client", "", []string{}, []string{"spiffe://iori-kind.local/ns/prt-iori/sa/iori-acl-controller-to-proxy"}},
 		{"openbao-platform-database-server", "prt-openbao", "backend-servers", "", []string{"openbao-platform-controller.prt-openbao.svc.cluster.local"}, []string{"spiffe://iori-kind.local/owners/openbao-platform-database"}},
 		{"openbao-platform-database-client", "prt-openbao", "proxy-client", "", []string{}, []string{"spiffe://iori-kind.local/ns/prt-openbao/sa/openbao-platform-database"}},
+		{"openbao-native-audit-server", "prt-openbao", "backend-servers", "", []string{"openbao-native-audit.prt-openbao.svc.cluster.local"}, []string{"spiffe://iori-kind.local/owners/openbao-native-audit"}},
 		{"", "", "d5-binding-client", "", nil, nil},
 		{"", "", "operator-client", "", nil, nil},
 	} {
-		if pkiProfile != databaseKindPKIProfile && (profile.name == "openbao-platform-database-server" || profile.name == "openbao-platform-database-client") {
+		if pkiProfile != databaseKindPKIProfile && (profile.name == "openbao-platform-database-server" || profile.name == "openbao-platform-database-client" ||
+			profile.name == "openbao-native-audit-server") {
 			continue
 		}
 		if pkiProfile != fullKindPKIProfile && slices.Contains(kindFullOnlyTestRoles, profile.name) &&

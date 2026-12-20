@@ -17,6 +17,7 @@ var kindDatabaseTestRoles = []string{
 	"d5-lease-server",
 	"d5-signer-wal",
 	"iori-controller-database-provider-server",
+	"iori-controller-openbao-audit-client",
 	"iori-postgres-db-order-lease",
 	"iori-postgres-db-order-qualification",
 	"iori-postgres-db-order-qualification-directory",
@@ -39,7 +40,8 @@ func TestIoriDatabaseCertificateProfile(t *testing.T) {
 	for _, name := range kindDatabaseTestRoles {
 		want = append(want, "prt-iori/"+name)
 	}
-	want = append(want, "prt-openbao/openbao-platform-database-client", "prt-openbao/openbao-platform-database-server")
+	want = append(want, "prt-openbao/openbao-platform-database-client", "prt-openbao/openbao-platform-database-server",
+		"prt-openbao/openbao-native-audit-server")
 	got := roles(databaseKindPKIProfile)
 	slices.Sort(got)
 	slices.Sort(want)

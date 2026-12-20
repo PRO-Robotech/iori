@@ -144,6 +144,26 @@ openbao:
         emptyDir:
           medium: Memory
           sizeLimit: 1Mi
+      - name: native-audit-projection
+        projected:
+          defaultMode: 288
+          sources:
+            - configMap:
+                name: openbao-database-v2-runtime
+                optional: true
+                items: [{key: audit.json, path: audit.json}]
+            - configMap:
+                name: openbao-native-audit-client
+                optional: true
+                items: [{key: iori-controller-openbao-audit-client.spki.sha256, path: client.spki.sha256}]
+            - configMap:
+                name: trust-proxy-client
+                optional: true
+                items: [{key: ca.crt, path: client-ca.crt}]
+            - secret:
+                name: tls-openbao-native-audit-server
+                optional: true
+                items: [{key: tls.crt, path: tls.crt}, {key: tls.key, path: tls.key}]
       - name: no-api-token
         emptyDir: {}
       - name: mvp-tmp
@@ -243,6 +263,9 @@ openbao:
         args:
           - openbao-tls
           - maintain
+        env:
+          - name: IORI_OPENBAO_NATIVE_AUDIT_PROFILE
+            value: '{{ if eq .Values.server.extraEnvironmentVars.IORI_CERTIFICATE_PROFILE "iori-database" }}/var/run/iori/openbao-native-audit/audit.json{{ end }}'
         securityContext:
           runAsNonRoot: true
           runAsUser: 10001
@@ -264,6 +287,12 @@ openbao:
             readOnly: true
           - name: openbao-listener
             mountPath: /var/run/iori/openbao-listener
+          - name: native-audit-projection
+            mountPath: /var/run/iori/openbao-native-audit
+            readOnly: true
+          - name: '{{ if eq .Values.server.extraEnvironmentVars.IORI_CERTIFICATE_PROFILE "iori-database" }}audit{{ else }}no-api-token{{ end }}'
+            mountPath: /bao/audit
+            readOnly: true
           - name: no-api-token
             mountPath: /var/run/secrets/kubernetes.io/serviceaccount
             readOnly: true

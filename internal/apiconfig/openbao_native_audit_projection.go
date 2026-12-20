@@ -10,6 +10,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -26,21 +27,23 @@ import (
 const (
 	openBaoAuditProjectionName = "OpenBao native audit projection"
 	openBaoAuditProjectionPath = "/internal/iori/v1/openbao-native-audit-projection"
+	openBaoAuditCoveragePath   = "/internal/iori/v1/openbao-native-audit-coverage"
 )
 
 type openBaoAuditProjectionConfig struct {
-	Version          int                `json:"version"`
-	Timeout          Duration           `json:"timeout"`
-	Listen           ControllerListener `json:"listen"`
-	PeerURI          string             `json:"peerUri"`
-	PeerSPKISHA256   string             `json:"peerSpkiSha256"`
-	InstallationID   string             `json:"installationId"`
-	VaultOrigin      string             `json:"vaultOrigin"`
-	KVMount          string             `json:"kvMount"`
-	VaultPathPrefix  string             `json:"vaultPathPrefix"`
-	DeviceID         string             `json:"deviceId"`
-	DeviceEpoch      string             `json:"deviceEpoch"`
-	ClockUncertainty string             `json:"clockUncertainty"`
+	Version            int                `json:"version"`
+	Timeout            Duration           `json:"timeout"`
+	Listen             ControllerListener `json:"listen"`
+	PeerURI            string             `json:"peerUri"`
+	PeerSPKISHA256     string             `json:"peerSpkiSha256"`
+	PeerSPKISHA256File string             `json:"peerSpkiSha256File,omitempty"`
+	InstallationID     string             `json:"installationId"`
+	VaultOrigin        string             `json:"vaultOrigin"`
+	KVMount            string             `json:"kvMount"`
+	VaultPathPrefix    string             `json:"vaultPathPrefix"`
+	DeviceID           string             `json:"deviceId"`
+	DeviceEpoch        string             `json:"deviceEpoch"`
+	ClockUncertainty   string             `json:"clockUncertainty"`
 }
 
 // OpenNativeOpenBaoAuditProjection exposes only a typed projection from the
@@ -58,6 +61,16 @@ func OpenNativeOpenBaoAuditProjection(ctx context.Context, path string) (*http.S
 	if err := decodeStrictJSON(raw, &cfg, openBaoAuditProjectionName); err != nil {
 		return nil, nil, err
 	}
+	if cfg.PeerSPKISHA256File != "" {
+		if cfg.PeerSPKISHA256 != "" || !openBaoProjectionMaterialPath(cfg.PeerSPKISHA256File) {
+			return nil, nil, dborderowner.ErrInvalid
+		}
+		pin, err := databaseProjectedPin(cfg.PeerSPKISHA256File)
+		if err != nil {
+			return nil, nil, err
+		}
+		cfg.PeerSPKISHA256 = fmt.Sprintf("%x", pin)
+	}
 	policy, err := cfg.policy()
 	if err != nil {
 		return nil, nil, err
@@ -66,12 +79,27 @@ func OpenNativeOpenBaoAuditProjection(ctx context.Context, path string) (*http.S
 	if err != nil {
 		return nil, nil, err
 	}
+	if cfg.PeerSPKISHA256File != "" {
+		leaf := server.TLSConfig.Certificates[0].Leaf
+		serverKey := sha256.Sum256(leaf.RawSubjectPublicKeyInfo)
+		serverURI := leaf.URIs[0].String()
+		server.TLSConfig.Certificates = nil
+		server.TLSConfig.GetCertificate = func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+			pair, err := loadKeyPair(cfg.Listen.CertificateFile, cfg.Listen.KeyFile)
+			if err != nil || pair.Leaf == nil || sha256.Sum256(pair.Leaf.RawSubjectPublicKeyInfo) != serverKey ||
+				!ownerhttp.MatchesPeerURI(pair.Leaf, serverURI) || !ownerhttp.CertificateChainValidAt([]*x509.Certificate{pair.Leaf}, time.Now()) ||
+				!slices.Contains(pair.Leaf.ExtKeyUsage, x509.ExtKeyUsageServerAuth) {
+				return nil, dborderowner.ErrUnavailable
+			}
+			return &pair, nil
+		}
+	}
 	journal, err := dbordereffect.NewOpenBaoNativeAuditProjection(policy)
 	if err != nil {
 		return nil, nil, errors.New("could not pin the dedicated read-only OpenBao audit journal")
 	}
 	server.BaseContext = func(net.Listener) context.Context { return ctx }
-	server.Handler = cfg.handler(journal.Project)
+	server.Handler = cfg.handler(journal.Project, journal.ConfirmCoverage)
 	return server, journal.Close, nil
 }
 
@@ -126,12 +154,14 @@ func (cfg openBaoAuditProjectionConfig) listener() (*http.Server, error) {
 }
 
 func (cfg openBaoAuditProjectionConfig) handler(project func(context.Context, dbordereffect.OpenBaoAuditProjectionRequest) (dbordereffect.OpenBaoAuditProjectionResponse, error),
+	coverage func(context.Context) (time.Time, time.Time, error),
 ) http.Handler {
 	pin, _ := ownerFingerprint(cfg.PeerSPKISHA256)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		started := time.Now()
 		w.Header().Set("Cache-Control", "no-store")
-		if r.URL.RequestURI() != openBaoAuditProjectionPath {
+		path := r.URL.RequestURI()
+		if path != openBaoAuditProjectionPath && (path != openBaoAuditCoveragePath || coverage == nil) {
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
@@ -166,12 +196,27 @@ func (cfg openBaoAuditProjectionConfig) handler(project func(context.Context, db
 		defer cancel()
 		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
 		defer clear(raw)
-		var request dbordereffect.OpenBaoAuditProjectionRequest
-		if err != nil || !decodeDatabaseOwnerPacket(raw, &request) || request.Version != dbordereffect.OpenBaoAuditProjectionVersion {
+		if err != nil {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		projection, err := project(ctx, request)
+		var projection any
+		if path == openBaoAuditCoveragePath {
+			request, ok := cfg.coverageRequest(raw)
+			if !ok {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			coveredFrom, observed, readErr := coverage(ctx)
+			projection, err = openBaoAuditCoverageResponse{Request: request, CoveredFrom: coveredFrom, ObservedAt: observed}, readErr
+		} else {
+			var request dbordereffect.OpenBaoAuditProjectionRequest
+			if !decodeDatabaseOwnerPacket(raw, &request) || request.Version != dbordereffect.OpenBaoAuditProjectionVersion {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			projection, err = project(ctx, request)
+		}
 		if errors.Is(err, dborderowner.ErrDenied) {
 			w.WriteHeader(http.StatusForbidden)
 			return

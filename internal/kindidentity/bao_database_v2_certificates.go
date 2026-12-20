@@ -11,13 +11,20 @@ import (
 	"time"
 )
 
-const databaseV2EndpointMap = "openbao-database-v2-endpoints"
+const (
+	databaseV2EndpointMap   = "openbao-database-v2-endpoints"
+	databaseAuditClientMap  = "openbao-native-audit-client"
+	databaseAuditClientName = "iori-controller-openbao-audit-client"
+	databaseAuditClientSPKI = databaseAuditClientName + ".spki.sha256"
+)
 
 var databaseV2EndpointRoles = [...]kindPKIRole{
 	{name: "openbao-platform-database-server", namespace: "prt-openbao", authority: "backend-servers",
 		dns: []string{"openbao-platform-controller.prt-openbao.svc.cluster.local"}, uri: "spiffe://iori-kind.local/owners/openbao-platform-database"},
 	{name: "openbao-platform-database-client", namespace: "prt-openbao", authority: "proxy-client",
 		uri: "spiffe://iori-kind.local/ns/prt-openbao/sa/openbao-platform-database"},
+	{name: "openbao-native-audit-server", namespace: "prt-openbao", authority: "backend-servers",
+		dns: []string{"openbao-native-audit.prt-openbao.svc.cluster.local"}, uri: "spiffe://iori-kind.local/owners/openbao-native-audit"},
 }
 
 func databaseV2EndpointPins(now time.Time, read func(string) ([]byte, error)) (map[string]string, error) {

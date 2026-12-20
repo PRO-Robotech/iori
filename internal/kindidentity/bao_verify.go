@@ -145,7 +145,7 @@ func VerifyBaoCertificates(ctx context.Context, namespace, profile, rolesSHA256 
 	}
 	defer api.client.CloseIdleConnections()
 	for name, data := range publications {
-		if name == databaseV2EndpointMap {
+		if name == databaseV2EndpointMap || name == databaseAuditClientMap {
 			if err := api.sealPublicTrust(ctx, name, data, nil); err != nil {
 				return err
 			}
@@ -250,6 +250,10 @@ func verifiedPublications(ns, profile, rolesSHA256 string, now time.Time, read f
 			out[kanamePublicMap] = map[string]string{kanamePublicDigest: digest(pub)}
 		case role.name == "kaname-server":
 			out[kanameServerMap] = map[string]string{kanameServerDigest: hash}
+		case role.name == databaseAuditClientName:
+			if profile == ioriDatabaseCertificateProfile {
+				out[databaseAuditClientMap] = map[string]string{databaseAuditClientSPKI: hash}
+			}
 		case databasePin:
 			d5Pins[role.name+".spki.sha256"] = hash
 		case role.authority == "projection-client":
@@ -323,7 +327,7 @@ func validD5CertificatePins(data map[string]string, profile string) bool {
 	}
 	seen := make(map[string]bool)
 	for _, role := range selected.roles() {
-		if role.namespace != "prt-iori" || (!role.d5Pin && role.name != "iori-proxy-server") {
+		if role.namespace != "prt-iori" || role.name == databaseAuditClientName || (!role.d5Pin && role.name != "iori-proxy-server") {
 			continue
 		}
 		hash := data[role.name+".spki.sha256"]

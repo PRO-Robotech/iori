@@ -150,6 +150,10 @@ func TestOpenBaoNativeAuditProjectionRefusesLossOfJournalContinuity(t *testing.T
 			if _, err := p.Project(t.Context(), projectionTestRequest(q)); err != nil {
 				t.Fatal(err)
 			}
+			coveredFrom, observed, err := p.ConfirmCoverage(t.Context())
+			if err != nil || coveredFrom != p.coveredFrom || observed.Before(coveredFrom) {
+				t.Fatalf("the pinned audit journal has no coverage: %v", err)
+			}
 			switch fault {
 			case "replace":
 				if err := os.Rename(path, path+".old"); err != nil {
@@ -178,6 +182,11 @@ func TestOpenBaoNativeAuditProjectionRefusesLossOfJournalContinuity(t *testing.T
 				// A forged newer dispatch time cannot adopt even intact pre-start bytes.
 				q.DispatchedAt = time.Now().UTC()
 				q.WriteBefore = q.DispatchedAt.Add(time.Second)
+			}
+			if fault != "restart" {
+				if _, _, err := p.ConfirmCoverage(t.Context()); !errors.Is(err, dborderowner.ErrUnavailable) {
+					t.Fatalf("a discontinuous journal retained pre-dispatch coverage: %v", err)
+				}
 			}
 			if result, err := p.Project(t.Context(), projectionTestRequest(q)); !errors.Is(err, dborderowner.ErrUnavailable) || result != (OpenBaoAuditProjectionResponse{}) {
 				t.Fatalf("projection survived a continuity loss: %v", err)
