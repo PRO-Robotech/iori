@@ -254,6 +254,7 @@ func (s *Service) prepareStatus(ctx context.Context, request *store.StatusReques
 		ControllerSubjectID: request.ControllerSubjectID,
 		Retirements:         state.RouteRetirements, ProtectedTargets: record.Targets, ProtectedTargetsDigest: record.TargetsDigest,
 		InitialWorkloadPlacement: record.InitialWorkloadPlacement,
+		InitialJobComponent:      record.InitialJobComponent,
 		WorkloadRetirements:      state.WorkloadRetirements, MoreWorkloadRetirements: state.MoreWorkloadRetirements,
 		Now: now, LoadSpec: loadSpec,
 	}, report)

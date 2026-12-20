@@ -11,6 +11,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/apigrpc"
 	"github.com/PRO-Robotech/iori/internal/apiruntime"
 	"github.com/PRO-Robotech/iori/internal/effectreadback"
+	"github.com/PRO-Robotech/iori/internal/jobledger"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/PRO-Robotech/iori/internal/registry"
 	"github.com/PRO-Robotech/iori/internal/store"
@@ -212,6 +213,10 @@ func (c Config) LoadEffectAuthorities(ctx context.Context, controllers apigrpc.C
 	if (p.Fixed != nil || p.InitialWorkload != nil) && p.Owner != (ReadOwner{}) {
 		return nil, nil, errors.New("configure exactly one placement authority")
 	}
+	if p.InitialWorkload != nil && p.InitialWorkload.JobTargetID != "" &&
+		!c.Runtime.AssignmentProof.hasDedicatedJobProof(p.InitialWorkload.JobTargetID) {
+		return nil, nil, errors.New("installation Job placement requires dedicated proof keys for the exact Job fence")
+	}
 	config := effectreadback.Config{
 		InstallationID: c.InstallationID, Timeout: e.Timeout.Value(), ParallelOwners: e.ParallelOwners,
 		Owners:  make([]effectreadback.OwnerConfig, 0, len(e.Owners)),
@@ -257,6 +262,28 @@ func (c Config) LoadEffectAuthorities(ctx context.Context, controllers apigrpc.C
 		return nil, nil, err
 	}
 	return reader, planner, nil
+}
+
+func (p AssignmentProof) hasDedicatedJobProof(targetID string) bool {
+	want := FenceScope{Kind: "jobs", TargetID: targetID, Mechanism: jobledger.FenceMechanism}
+	var found bool
+	for _, key := range p.Keys {
+		for _, scope := range key.Scopes {
+			if scope.Kind != want.Kind || scope.TargetID != want.TargetID {
+				continue
+			}
+			if scope != want || len(key.Scopes) != 1 {
+				return false
+			}
+			for _, other := range p.Keys {
+				if other.PublicKey == key.PublicKey && (len(other.Scopes) != 1 || other.Scopes[0] != want) {
+					return false
+				}
+			}
+			found = true
+		}
+	}
+	return found
 }
 
 func (p PlacementConfig) openAuthorities(ctx context.Context, installation string, catalogue []store.FenceTarget,

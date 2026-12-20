@@ -290,6 +290,52 @@ func TestJobAuthorityPlanChecksExactApprovedRender(t *testing.T) {
 	}
 }
 
+func TestJobAuthorityInstallationRequiresFederationAndProtectedPlan(t *testing.T) {
+	cfg, target, gate, key, _ := jobAuthorityFixture(t)
+	source := cfg.Targets.(*targetFixture)
+	const home = "installation-home"
+	cfg.ControllerHomeAccountID, cfg.InitialJobComponent = home, key.ComponentID
+	source.Account = home
+	gate.Open, gate.Pair.Generation = true, 1
+	target.Target.Generation, target.TrustedBuildState.AssignmentGeneration = 1, 1
+	declaration := target.Current.Spec
+	declaration.Components = slices.DeleteFunc(declaration.Components, func(c *ioriv1.ComponentSpec) bool { return c.GetKind() != "job" })
+	normalized, err := spec.NormalizeV1(declaration, target.Current.NormalizationVersion)
+	if err != nil {
+		t.Fatal(err)
+	}
+	definition := normalized.ComponentFingerprints[key.ComponentID]
+	target.Current.Spec, target.Current.SpecDigest = normalized.Spec, normalized.Digest
+	target.Current.ComponentFingerprints = []*ioriv1.ComponentFingerprint{{ComponentId: key.ComponentID, Fingerprint: definition}}
+	setJobAuthorityInventory(t, target, &gate, []store.FenceTarget{{Kind: "jobs", TargetID: cfg.Scope.TargetID}})
+	cfg.Plans = jobPlanFunc(func(_ context.Context, q JobPlanQuery) (*ApprovedJobPlan, error) {
+		return &ApprovedJobPlan{Gate: q.Gate, Key: q.Key, DefinitionDigest: q.DefinitionDigest, Plan: jobledger.Plan{
+			Slot:        jobledger.Slot{ClusterID: cfg.ClusterID, Namespace: key.Address.AccountID, NamespaceUID: cfg.NamespaceUID, Name: jobledger.JobName(key)},
+			ImageDigest: jobAuthorityDigest, PodTemplate: json.RawMessage(`{}`),
+		}}, nil
+	})
+	authority := installedJobAuthority(t, cfg)
+	admission := jobledger.PolicyAdmission{Gate: gate}
+	if err := authority.VerifyJobActivation(t.Context(), admission); !errors.Is(err, jobledger.ErrUnavailable) {
+		t.Fatalf("native admission accepted a missing federation enrollment: %v", err)
+	}
+	target.LiveWorkloadIdentity = &ioriv1.LiveWorkloadIdentity{ClusterId: cfg.ClusterID, Audience: "urn:iori:workload",
+		ServiceAccountId: "sva00000000000000001", ClientId: "soc00000000000000001", ExpiresAt: timestamppb.New(time.Now().Add(time.Minute))}
+	if err := authority.AuthorizeRun(t.Context(), gate, key, definition); err != nil {
+		t.Fatal(err)
+	}
+	if err := authority.VerifyJobActivation(t.Context(), admission); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := authority.Plan(t.Context(), gate, key, definition); !errors.Is(err, jobledger.ErrDenied) {
+		t.Fatalf("native Job accepted a template without the protected launcher: %v", err)
+	}
+	source.Account = cfg.Scope.Address.AccountID
+	if err := authority.AuthorizeRun(t.Context(), gate, key, definition); !errors.Is(err, jobledger.ErrDenied) {
+		t.Fatalf("native Job accepted credentials for another controller home: %v", err)
+	}
+}
+
 func TestJobAuthorityRequiresExplicitBaseForOpeningAndNewDispatch(t *testing.T) {
 	cfg, target, closed, key, definition := jobAuthorityFixture(t)
 	open := closed

@@ -485,6 +485,9 @@ func (c *Controller) confirmNativeDiscovery(ctx context.Context, candidate targe
 	if restartedTarget && restarted.confirmed.target != nil && !proto.Equal(live.target, restarted.confirmed.target) {
 		return errTargetChanged
 	}
+	if enrollment.installationJobCluster != "" {
+		return c.recheck(ctx, enrollment, live)
+	}
 	if live.mode == pendingMode {
 		return c.confirmNativePending(ctx, candidate, live, restarted == nil)
 	}

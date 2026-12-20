@@ -96,6 +96,12 @@ func (c *PlacementClient) ResolveReadTargets(ctx context.Context, request status
 	if len(request.Items) == 0 {
 		return []TargetSelection{}, nil
 	}
+	if request.InitialJobComponent != "" {
+		if c.initialWorkload == nil {
+			return nil, errUnresolvedTarget
+		}
+		return c.initialWorkload.resolveInitialJob(scope, request)
+	}
 	if c.initialWorkload != nil && c.initialWorkload.applies(scope.Address) {
 		return c.initialWorkload.resolveReadTargets(ctx, scope, request)
 	}

@@ -44,6 +44,7 @@ type assignmentControllerInstallationWorkload struct {
 	DeploymentTokenFile   string                           `json:"deploymentTokenFile"`
 	NativeAdmission       *assignmentNativeCreateAdmission `json:"nativeAdmission,omitempty"`
 	OrdinaryStatus        *assignmentInstallationStatus    `json:"ordinaryStatus,omitempty"`
+	Job                   *assignmentInstallationJob       `json:"job,omitempty"`
 }
 
 type assignmentInstallationStatus struct {
@@ -78,6 +79,7 @@ type loadedAssignmentInstallationWorkload struct {
 	federationCredential    kubeobserve.CredentialProvider
 	statusObserver          ownerhttp.Config
 	statusReadback          *effectreadback.WorkloadSnapshotClient
+	job                     *assignmentcontroller.InstallationJobOwner
 }
 
 func (cfg assignmentControllerConfig) loadInstallationWorkload(ctx context.Context, iori controllerEndpointPin,
@@ -169,10 +171,16 @@ func (cfg assignmentControllerConfig) loadInstallationWorkload(ctx context.Conte
 		embedded.close()
 		return nil, fmt.Errorf("load installed database order provider: %w", err)
 	}
+	job, err := profile.Job.open(profile.ClusterID, cfg.Proofs, cfg.Timeout.Value(), claims)
+	if err != nil {
+		embedded.close()
+		return nil, err
+	}
 	// Keep the native creation binding stable across observer enrollment and
 	// rotation. The status endpoints are validated separately.
 	creationProfile := profile
 	creationProfile.OrdinaryStatus = nil
+	creationProfile.Job = nil
 	if creationProfile.NativeAdmission != nil {
 		nativeAdmission := *creationProfile.NativeAdmission
 		nativeAdmission.ManagedHTTPS = nil
@@ -200,6 +208,7 @@ func (cfg assignmentControllerConfig) loadInstallationWorkload(ctx context.Conte
 		federationCredential: tokens[kube.TokenFile], deploymentCredential: tokens[profile.DeploymentTokenFile],
 		effectCredential: tokens[owner.EmbeddedWorkload.KubernetesTokenFile],
 		statusObserver:   statusObserver, statusReadback: statusReadback,
+		job: job,
 	}, nil
 }
 
@@ -290,10 +299,17 @@ func (w *loadedAssignmentInstallationWorkload) factory(ctx context.Context, cfg 
 			openDatabase = w.openDatabaseOrderScope(cfg, registry, enroll)
 		}
 	}
+	job := w.job
+	if job != nil {
+		loaded := *job
+		loaded.StatusReporter = reporter
+		job = &loaded
+	}
 	return assignmentcontroller.InstallationWorkloadFactory{
 		ReconcileDatabaseScope: reconcileDatabase,
 		OpenDatabaseScope:      openDatabase,
 		ProvisionIdentity:      provisioner.Ensure,
+		Job:                    job,
 		Build: func(ctx context.Context, scope ownercontrol.Scope, component string, identity kubeobserve.ProfileIdentityQuery,
 		) (assignmentcontroller.InstallationWorkloadEnrollment, error) {
 			var empty assignmentcontroller.InstallationWorkloadEnrollment

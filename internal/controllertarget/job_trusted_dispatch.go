@@ -39,6 +39,9 @@ func (a *JobAuthority) VerifyTrustedJobAdmission(ctx context.Context, admission 
 	if err != nil {
 		return err
 	}
+	if err := a.requireCurrentJobFederation(target.ControllerTarget); err != nil {
+		return err
+	}
 	if err := a.confirmJobDispatchAdmission(admission, target); err != nil {
 		return err
 	}
@@ -56,6 +59,9 @@ func (a *JobAuthority) VerifyTrustedJobAdmission(ctx context.Context, admission 
 		!admission.Fresh(now) || !now.Before(until) {
 		return jobledger.ErrStale
 	}
+	if err := a.requireCurrentJobFederation(readback.ControllerTarget); err != nil {
+		return err
+	}
 	return a.confirmJobDispatchAdmission(admission, readback)
 }
 
@@ -66,6 +72,9 @@ func (a *JobAuthority) VerifyJobActivation(ctx context.Context, admission jobled
 	}
 	target, err := a.freshJobTarget(ctx, admission.Gate, false)
 	if err != nil {
+		return err
+	}
+	if err := a.requireCurrentJobFederation(target.ControllerTarget); err != nil {
 		return err
 	}
 	if admission.ActivationBundleDigest != "" {

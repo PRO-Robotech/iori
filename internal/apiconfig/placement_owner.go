@@ -54,6 +54,7 @@ type InitialWorkloadPlacementConfig struct {
 	ControllerID      string `json:"controllerId"`
 	ControllerPeerURI string `json:"controllerPeerUri"`
 	WorkloadTargetID  string `json:"workloadTargetId"`
+	JobTargetID       string `json:"jobTargetId,omitempty"`
 }
 
 func (cfg InitialWorkloadPlacementConfig) load(ctx context.Context, profiles apigrpc.ControllerProfileReader,
@@ -78,7 +79,7 @@ func (cfg InitialWorkloadPlacementConfig) load(ctx context.Context, profiles api
 		return found && !current.InstallationProjects && matches(current), err
 	}
 	return &effectreadback.InitialWorkloadPlacement{
-		AccountID: cfg.AccountID, ControllerID: cfg.ControllerID, TargetID: cfg.WorkloadTargetID,
+		AccountID: cfg.AccountID, ControllerID: cfg.ControllerID, TargetID: cfg.WorkloadTargetID, JobTargetID: cfg.JobTargetID,
 		InstallationProjects: profile.InstallationProjects, ControllerAvailable: available,
 	}, nil
 }

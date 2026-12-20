@@ -20,7 +20,8 @@ import (
 func (s *Service) controllerWorkloadIdentity(ctx context.Context, state store.AssignmentState, mode string) (*ioriv1.LiveWorkloadIdentity, error) {
 	enrollment := s.workloadEnrollment
 	if enrollment == nil || mode != "active" || state.Current == nil || state.Latest == nil ||
-		!slices.ContainsFunc(state.Latest.Targets, func(target store.FenceTarget) bool { return target.Kind == "workloads" }) {
+		(state.Latest.InitialJobComponent == "" &&
+			!slices.ContainsFunc(state.Latest.Targets, func(target store.FenceTarget) bool { return target.Kind == "workloads" })) {
 		return nil, nil
 	}
 	address := applicationAddress(state.Address)

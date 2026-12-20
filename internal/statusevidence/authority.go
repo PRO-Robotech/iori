@@ -86,6 +86,7 @@ type Query struct {
 	ProtectedTargets         []store.FenceTarget
 	ProtectedTargetsDigest   string
 	InitialWorkloadPlacement bool
+	InitialJobComponent      string
 	Now                      time.Time
 	LoadSpec                 func(context.Context, int64) (*ioriv1.SpecSnapshot, error)
 }
@@ -111,6 +112,7 @@ type ReadRequest struct {
 	ProtectedTargets         []store.FenceTarget
 	Items                    []ReadItem
 	InitialWorkloadPlacement bool
+	InitialJobComponent      string
 	// Historical is set by Iori for a superseded declaration. The recorded
 	// traffic can still contradict the current route without proving readiness.
 	Historical bool

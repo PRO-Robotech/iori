@@ -43,6 +43,7 @@ type AssignmentRecord struct {
 	Targets                  []FenceTarget
 	TargetsDigest            string
 	InitialWorkloadPlacement bool
+	InitialJobComponent      string
 	ControllerHomeAccountID  string
 }
 
@@ -57,13 +58,14 @@ type AssignmentState struct {
 }
 
 type AssignmentRequest struct {
-	Receipt                              Receipt
-	RequestID, ControllerSubjectID       string
-	ExpectedGeneration, ExpectedRevision int64
-	Targets                              []FenceTarget
-	TargetsDigest                        string
-	InitialWorkloadPlacement             bool
-	ControllerHomeAccountID              string
+	Receipt                                 Receipt
+	RequestID, ControllerSubjectID          string
+	ExpectedGeneration, ExpectedRevision    int64
+	Targets                                 []FenceTarget
+	TargetsDigest                           string
+	InitialWorkloadPlacement                bool
+	InitialJobComponent, ExpectedSpecDigest string
+	ControllerHomeAccountID                 string
 }
 
 // RequestAssignment appends a pending generation and its receipt in one transaction.
@@ -102,7 +104,14 @@ func (s *Store) RequestAssignment(ctx context.Context, request AssignmentRequest
 		}
 		args := append(address.args(), request.ControllerSubjectID, request.ExpectedGeneration, request.ExpectedRevision,
 			request.Targets, request.TargetsDigest, receipt.ID)
-		if request.ControllerHomeAccountID != "" {
+		if request.InitialJobComponent != "" {
+			if request.InitialWorkloadPlacement {
+				return false, ErrAssignmentConflict
+			}
+			appendGeneration = `SELECT assigned_generation, assigned_at
+				FROM iori.request_installation_job_assignment($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`
+			args = append(args, request.ControllerHomeAccountID, request.InitialJobComponent, request.ExpectedSpecDigest)
+		} else if request.ControllerHomeAccountID != "" {
 			appendGeneration = `SELECT assigned_generation, assigned_at
 				FROM iori.request_installation_workload_assignment($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`
 			args = append(args, request.ControllerHomeAccountID)
@@ -160,7 +169,7 @@ func (s *Store) FindAssignmentReceipt(ctx context.Context, address Address, subj
 const assignmentRecordColumns = `g.generation, g.controller_subject_id, g.requested_at, a.activated_at,
 	COALESCE(g.requested_boundary, g.requested_at + interval '1 second'),
 	COALESCE(a.activated_boundary, a.activated_at + interval '1 second'), g.targets, g.targets_digest,
-	g.initial_workload_placement, g.controller_home_account_id`
+		g.initial_workload_placement, g.initial_job_component, g.controller_home_account_id`
 
 // ReadAssignment returns the assignment, declaration, image policy, and open retirements in one snapshot.
 // An activation is historical whenever its generation differs from the latest request.
@@ -374,7 +383,7 @@ func (s *Store) listControllerTargets(ctx context.Context, project Address, subj
 func scanAssignmentRecord(row pgx.Row, record *AssignmentRecord, trailing ...any) error {
 	fields := []any{&record.Generation, &record.ControllerSubjectID, &record.RequestedAt, &record.ActivatedAt,
 		&record.RequestedBoundary, &record.ActivatedBoundary, &record.Targets, &record.TargetsDigest,
-		&record.InitialWorkloadPlacement, &record.ControllerHomeAccountID}
+		&record.InitialWorkloadPlacement, &record.InitialJobComponent, &record.ControllerHomeAccountID}
 	if err := row.Scan(append(fields, trailing...)...); err != nil {
 		return err
 	}

@@ -40,15 +40,16 @@ type protectedJobPlanOwnerConfiguration struct {
 
 // The strict configuration decoder requires explicit JSON tags for each field.
 type protectedJobPlanSlot struct {
-	AccountID         string            `json:"accountId"`
-	ProjectID         string            `json:"projectId"`
-	ApplicationID     string            `json:"applicationId"`
-	EnvironmentID     string            `json:"environmentId"`
-	ClusterID         string            `json:"clusterId"`
-	NamespaceUID      string            `json:"namespaceUid"`
-	SelectorLabels    map[string]string `json:"selectorLabels"`
-	ComponentID       string            `json:"componentId"`
-	ServiceAccountUID string            `json:"serviceAccountUid"`
+	AccountID               string            `json:"accountId"`
+	ProjectID               string            `json:"projectId"`
+	ApplicationID           string            `json:"applicationId"`
+	EnvironmentID           string            `json:"environmentId"`
+	ClusterID               string            `json:"clusterId"`
+	NamespaceUID            string            `json:"namespaceUid"`
+	SelectorLabels          map[string]string `json:"selectorLabels"`
+	ComponentID             string            `json:"componentId"`
+	ServiceAccountUID       string            `json:"serviceAccountUid"`
+	ControllerHomeAccountID string            `json:"controllerHomeAccountId,omitempty"`
 }
 
 type protectedJobPlanRendering struct {
@@ -118,10 +119,14 @@ func (cfg workloadPlanOwnerConfiguration) openProtectedJob(ctx context.Context, 
 			cleanup()
 		}
 	}()
+	account, initialJob := slot.AccountID, ""
+	if slot.ControllerHomeAccountID != "" {
+		account, initialJob = slot.ControllerHomeAccountID, slot.ComponentID
+	}
 	targets, err := controllertarget.Open(controllertarget.Config{
 		Origin: transport.Origin, PeerURI: transport.PeerURI, RootCAs: transport.RootCAs,
 		ClientCertificate: transport.ClientCertificate, Timeout: budget, Credential: effectTokenFile(job.Controller.BearerFile, false),
-		ControllerID: job.Controller.ID, AccountID: slot.AccountID, PrivateAudience: job.Controller.PrivateAudience,
+		ControllerID: job.Controller.ID, AccountID: account, PrivateAudience: job.Controller.PrivateAudience,
 	})
 	if err != nil {
 		return nil, err
@@ -135,7 +140,7 @@ func (cfg workloadPlanOwnerConfiguration) openProtectedJob(ctx context.Context, 
 	closeSteps = append(closeSteps, closeTrustedImages)
 	definitions, err := controllertarget.NewJobAuthority(controllertarget.JobAuthorityConfig{
 		Scope: scope, ControllerID: job.Controller.ID, ClusterID: slot.ClusterID, NamespaceUID: slot.NamespaceUID, Targets: targets,
-		TrustedImages: trustedImages,
+		ControllerHomeAccountID: slot.ControllerHomeAccountID, InitialJobComponent: initialJob, TrustedImages: trustedImages,
 	})
 	if err != nil {
 		return nil, err

@@ -28,6 +28,7 @@ import (
 type InstallationWorkloadFactory struct {
 	ProvisionIdentity func(ctx context.Context, query kubeobserve.WorkloadIdentityQuery, authorize func(context.Context) error) (kubeobserve.ProfileIdentityQuery, error)
 	Build             func(ctx context.Context, scope ownercontrol.Scope, componentID string, identity kubeobserve.ProfileIdentityQuery) (InstallationWorkloadEnrollment, error)
+	Job               *InstallationJobOwner
 
 	// ReconcileDatabaseScope optionally registers an existing Environment.
 	// The controller calls it serially and independently of workload effects.

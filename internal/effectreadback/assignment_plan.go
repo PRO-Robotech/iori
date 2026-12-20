@@ -226,7 +226,8 @@ func (p *initialWorkloadPlacement) appliesToPlan(query service.AssignmentPlanQue
 		return false
 	}
 	if query.Latest == nil {
-		return query.ControllerSubjectID == p.config.ControllerID && query.Generation == 1 && query.Revision == 0
+		return query.ControllerSubjectID == p.config.ControllerID && query.Generation == 1 && (query.Revision == 0 ||
+			(p.jobTarget.TargetID != "" && store.InitialJobComponent(query.Current) != ""))
 	}
 	return query.Latest.ControllerHomeAccountID == p.config.AccountID
 }
@@ -239,6 +240,10 @@ func (p *initialWorkloadPlacement) planAssignment(ctx context.Context, installat
 	state, ok := projectAssignmentState(query)
 	if !ok || !validPlacementAssignmentState(state, scope) {
 		return service.AssignmentPlan{}, errAssignmentPlan
+	}
+	if (query.Latest != nil && query.Latest.InitialJobComponent != "") ||
+		(query.Latest == nil && query.Revision > 0 && p.jobTarget.TargetID != "") {
+		return p.planInitialJob(ctx, query)
 	}
 	if scope.PinnedTargetsDigest == "" {
 		if scope.Generation != 1 || scope.SpecRevision != 0 || scope.ControllerSubjectID != p.config.ControllerID {

@@ -74,13 +74,15 @@ func (cfg jobAdmissionProfile) listener() jobOwnerListener {
 }
 
 type jobOwnerSlot struct {
-	AccountID      string            `json:"accountId"`
-	ProjectID      string            `json:"projectId"`
-	ApplicationID  string            `json:"applicationId"`
-	EnvironmentID  string            `json:"environmentId"`
-	ClusterID      string            `json:"clusterId"`
-	NamespaceUID   string            `json:"namespaceUid"`
-	SelectorLabels map[string]string `json:"selectorLabels"`
+	AccountID               string            `json:"accountId"`
+	ProjectID               string            `json:"projectId"`
+	ApplicationID           string            `json:"applicationId"`
+	EnvironmentID           string            `json:"environmentId"`
+	ClusterID               string            `json:"clusterId"`
+	NamespaceUID            string            `json:"namespaceUid"`
+	SelectorLabels          map[string]string `json:"selectorLabels"`
+	ControllerHomeAccountID string            `json:"controllerHomeAccountId,omitempty"`
+	InitialJobComponent     string            `json:"initialJobComponent,omitempty"`
 }
 
 type jobOwnerKubernetes struct {
@@ -149,6 +151,12 @@ func (cfg jobEffectConfiguration) validate() ([]string, error) {
 	}
 	if cfg.PlanAuthority != nil && !cfg.Authority.ProtectedLaunch {
 		return nil, errors.New("separate Job plan authority requires protected launch")
+	}
+	if cfg.Slot.ControllerHomeAccountID != "" || cfg.Slot.InitialJobComponent != "" {
+		if cfg.Slot.ControllerHomeAccountID == "" || cfg.Slot.InitialJobComponent == "" ||
+			cfg.PlanAuthority == nil || cfg.PodRegistration == nil {
+			return nil, errors.New("installation Job effect requires an exact foreign home, component, protected plan and durable Pod registration")
+		}
 	}
 	if cfg.TrustedImageRegistry != nil && (cfg.PlanAuthority == nil || cfg.TransitionProofs == nil) {
 		return nil, errors.New("trusted Job launch requires a protected plan authority and transition proof pins")
@@ -294,6 +302,7 @@ func (cfg jobEffectConfiguration) install(ctx context.Context, control, reader, 
 	}
 	authority, err := controllertarget.NewJobAuthority(controllertarget.JobAuthorityConfig{Scope: scope,
 		ControllerID: cfg.Controller.ID, ClusterID: slot.ClusterID, NamespaceUID: slot.NamespaceUID,
+		ControllerHomeAccountID: slot.ControllerHomeAccountID, InitialJobComponent: slot.InitialJobComponent,
 		Targets: targets, Barrier: verifier, TransitionBarrier: transitionVerifier, TrustedImages: trustedImages,
 		ClosedFences: journal, Plans: plans})
 	if err != nil {
@@ -409,10 +418,14 @@ func (cfg jobEffectConfiguration) authorityClients(timeout time.Duration, peers 
 			return nil, nil, nil, nil, err
 		}
 	}
+	account := cfg.Slot.AccountID
+	if cfg.Slot.ControllerHomeAccountID != "" {
+		account = cfg.Slot.ControllerHomeAccountID
+	}
 	targets, err := controllertarget.Open(controllertarget.Config{Origin: controller.Origin, PeerURI: controller.PeerURI,
 		RootCAs: controller.RootCAs, ClientCertificate: controller.ClientCertificate, Timeout: timeout,
 		Credential: effectTokenFile(cfg.Controller.BearerFile, false), ControllerID: cfg.Controller.ID,
-		AccountID: cfg.Slot.AccountID, PrivateAudience: cfg.Controller.PrivateAudience})
+		AccountID: account, PrivateAudience: cfg.Controller.PrivateAudience})
 	if err != nil {
 		platform.Close()
 		if plans != platform {

@@ -81,6 +81,9 @@ type AssignmentPlan struct {
 	// InitialWorkloadPlacement binds the new Environment to the installation's
 	// workload owner in the same transaction as the assignment receipt.
 	InitialWorkloadPlacement bool
+	// InitialJobComponent selects the installed Job-only placement for an
+	// Environment that already has an accepted Job declaration.
+	InitialJobComponent string
 	// ControllerHomeAccountID pins the enrolled installation identity for a
 	// first logical assignment in a different Account.
 	ControllerHomeAccountID string
@@ -220,8 +223,9 @@ func (s *Service) prepareAssignment(ctx context.Context, intent store.Receipt, c
 	if !ok || plan.Outdated {
 		return store.AssignmentRequest{}, apierror.Dependency()
 	}
+	jobPlacement := plan.InitialJobComponent != ""
 	if plan.ControllerHomeAccountID != "" {
-		if !plan.InitialWorkloadPlacement || !kanameIDPattern.MatchString(plan.ControllerHomeAccountID) ||
+		if !(plan.InitialWorkloadPlacement || jobPlacement) || !kanameIDPattern.MatchString(plan.ControllerHomeAccountID) ||
 			plan.ControllerHomeAccountID == intent.Address.AccountID {
 			return store.AssignmentRequest{}, apierror.Dependency()
 		}
@@ -233,6 +237,17 @@ func (s *Service) prepareAssignment(ctx context.Context, intent store.Receipt, c
 		if generation != 0 || query.Revision != 0 || len(targets) != 1 || targets[0].Kind != "workloads" {
 			return store.AssignmentRequest{}, apierror.Dependency()
 		}
+	}
+	var specDigest string
+	if jobPlacement {
+		if plan.InitialWorkloadPlacement || generation != 0 || plan.ControllerHomeAccountID == "" ||
+			len(targets) != 1 || targets[0].Kind != "jobs" || store.InitialJobComponent(query.Current) != plan.InitialJobComponent ||
+			len(query.RouteRetirements) != 0 || len(query.WorkloadRetirements) != 0 || query.MoreWorkloadRetirements {
+			return store.AssignmentRequest{}, apierror.Dependency()
+		}
+		specDigest = query.Current.Digest
+	}
+	if plan.InitialWorkloadPlacement || jobPlacement {
 		checker, ok := s.authority.(controllerTargetChecker)
 		if !ok {
 			return store.AssignmentRequest{}, apierror.Dependency()
@@ -249,7 +264,7 @@ func (s *Service) prepareAssignment(ctx context.Context, intent store.Receipt, c
 	return store.AssignmentRequest{
 		Receipt: intent, RequestID: caller.requestID, ControllerSubjectID: subject, ExpectedGeneration: expected,
 		ExpectedRevision: query.Revision, Targets: targets, TargetsDigest: digest, InitialWorkloadPlacement: plan.InitialWorkloadPlacement,
-		ControllerHomeAccountID: plan.ControllerHomeAccountID,
+		InitialJobComponent: plan.InitialJobComponent, ExpectedSpecDigest: specDigest, ControllerHomeAccountID: plan.ControllerHomeAccountID,
 	}, nil
 }
 
@@ -411,7 +426,7 @@ func (s *Service) assignmentPlanState(ctx context.Context, state store.Assignmen
 	if !ok {
 		return "", apierror.Dependency()
 	}
-	if plan.Outdated || plan.ControllerHomeAccountID != latest.ControllerHomeAccountID {
+	if plan.Outdated || plan.ControllerHomeAccountID != latest.ControllerHomeAccountID || plan.InitialJobComponent != latest.InitialJobComponent {
 		return "outdated", nil
 	}
 	for _, target := range required {

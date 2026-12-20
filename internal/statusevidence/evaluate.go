@@ -85,6 +85,7 @@ func Evaluate(ctx context.Context, authority Authority, query Query, report *ior
 			},
 			ProtectedTargets:         slices.Clone(query.ProtectedTargets),
 			InitialWorkloadPlacement: query.InitialWorkloadPlacement,
+			InitialJobComponent:      query.InitialJobComponent,
 			Historical:               report.GetSpecRevision() < query.DesiredRevision,
 		},
 	}

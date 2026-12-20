@@ -47,6 +47,9 @@ func NewForInstallation(reader AccountReader, reporter Reporter, journal *Journa
 		if factories[0].ProvisionIdentity == nil || factories[0].Build == nil {
 			return nil, errInstallationEnrollment
 		}
+		if job := factories[0].Job; job != nil && !job.valid() {
+			return nil, errInstallationJobEnrollment
+		}
 		if owner.Transport == nil {
 			template.Owners = slices.Clone(template.Owners)
 			template.Owners[0].Transport = unboundInstallationWorkload{}
@@ -59,6 +62,10 @@ func NewForInstallation(reader AccountReader, reporter Reporter, journal *Journa
 	c.account.installation = installation
 	if len(factories) != 0 {
 		factory := factories[0]
+		if factory.Job != nil {
+			job := *factory.Job
+			factory.Job = &job
+		}
 		c.account.workloadFactory = &factory
 	}
 	return c, nil
@@ -75,7 +82,14 @@ func (c *Controller) readInstallationCandidate(ctx context.Context, address fenc
 		return Enrollment{}, snapshot{}, false, errInstallationEnrollment
 	}
 	enrollment := bindProjectTemplate(template, address)
-	live, err := c.readTarget(ctx, enrollment)
+	target, err := c.reader.GetTarget(ctx, address.EnvironmentID)
+	if err != nil {
+		return Enrollment{}, snapshot{}, false, classifyControllerTargetRead(err)
+	}
+	if job := c.account.workloadFactory; job != nil && job.Job != nil && hasInstalledJobTarget(target, job.Job.TargetID) {
+		return c.readInstallationJobCandidate(enrollment, candidate, target, *job.Job)
+	}
+	live, err := c.checkTarget(enrollment, target)
 	if err != nil {
 		return Enrollment{}, snapshot{}, false, err
 	}
@@ -129,6 +143,12 @@ func (c *Controller) discoverInstallationTarget(ctx context.Context, address fen
 	enrollment, live, ready, err := c.readInstallationCandidate(ctx, address, candidate, false)
 	if err != nil || !ready {
 		return Enrollment{}, false, err
+	}
+	if enrollment.installationJobCluster != "" {
+		if err := c.recheck(ctx, enrollment, live); err != nil {
+			return Enrollment{}, false, err
+		}
+		return enrollment, true, nil
 	}
 	owner := enrollment.Owners[0]
 	if c.account.workloadFactory != nil {

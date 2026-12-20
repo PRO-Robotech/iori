@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/PRO-Robotech/corelib/ids"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
@@ -49,16 +50,20 @@ type ApprovedJobPlan struct {
 }
 
 type JobAuthorityConfig struct {
-	Scope             jobledger.Scope
-	ControllerID      string
-	ClusterID         string
-	NamespaceUID      string
-	Targets           TargetReader         // Bound to the controller's mTLS and Kaname credentials.
-	Barrier           *fenceproof.Verifier // Required for opening the gate.
-	TransitionBarrier *fenceproof.TransitionVerifier
-	TrustedImages     JobTrustedImageChecker
-	ClosedFences      JobFenceReader // The installed Job journal for this target.
-	Plans             JobPlanReader  // Required for rendering a Job.
+	Scope        jobledger.Scope
+	ControllerID string
+	// Installation placements authenticate the controller's foreign home, while
+	// limiting it to the accepted Job component of its one-target assignment.
+	ControllerHomeAccountID string
+	InitialJobComponent     string
+	ClusterID               string
+	NamespaceUID            string
+	Targets                 TargetReader         // Bound to the controller's mTLS and Kaname credentials.
+	Barrier                 *fenceproof.Verifier // Required for opening the gate.
+	TransitionBarrier       *fenceproof.TransitionVerifier
+	TrustedImages           JobTrustedImageChecker
+	ClosedFences            JobFenceReader // The installed Job journal for this target.
+	Plans                   JobPlanReader  // Required for rendering a Job.
 }
 
 // JobAuthority binds Job effect authorization to one installed owner scope,
@@ -77,11 +82,26 @@ func NewJobAuthority(cfg JobAuthorityConfig) (*JobAuthority, error) {
 		!subjectPattern.MatchString(address.EnvironmentID) {
 		return nil, jobledger.ErrInvalid
 	}
-	controller, account := cfg.Targets.BoundController()
-	if controller != cfg.ControllerID || account != address.AccountID {
+	if home := cfg.ControllerHomeAccountID; home != "" {
+		if !subjectPattern.MatchString(home) || home == address.AccountID || !componentPattern.MatchString(cfg.InitialJobComponent) {
+			return nil, jobledger.ErrInvalid
+		}
+	} else if cfg.InitialJobComponent != "" {
+		return nil, jobledger.ErrInvalid
+	}
+	if !cfg.matchesController() {
 		return nil, jobledger.ErrInvalid
 	}
 	return &JobAuthority{cfg: cfg}, nil
+}
+
+func (cfg JobAuthorityConfig) matchesController() bool {
+	home := cfg.ControllerHomeAccountID
+	if home == "" {
+		home = cfg.Scope.Address.AccountID
+	}
+	controller, account := cfg.Targets.BoundController()
+	return controller == cfg.ControllerID && account == home
 }
 
 func (a *JobAuthority) AuthorizeGate(ctx context.Context, action jobledger.Action, gate jobledger.Gate) error {
@@ -124,13 +144,19 @@ func (a *JobAuthority) ReadFenceTransition(ctx context.Context, gate jobledger.G
 }
 
 func (a *JobAuthority) AuthorizeRun(ctx context.Context, gate jobledger.Gate, key jobledger.Key, definition string) error {
-	_, _, _, err := a.jobDefinition(ctx, gate, key, definition)
-	return err
+	_, _, target, err := a.jobDefinition(ctx, gate, key, definition)
+	if err != nil {
+		return err
+	}
+	return a.requireCurrentJobFederation(target.ControllerTarget)
 }
 
 func (a *JobAuthority) AuthorizeDispatch(ctx context.Context, admission jobledger.PolicyAdmission, key jobledger.Key, definition string) error {
 	_, _, target, err := a.jobDefinition(ctx, admission.Gate, key, definition)
 	if err != nil {
+		return err
+	}
+	if err := a.requireCurrentJobFederation(target.ControllerTarget); err != nil {
 		return err
 	}
 	if !admission.Fresh(time.Now()) {
@@ -181,6 +207,9 @@ func (a *JobAuthority) Plan(ctx context.Context, gate jobledger.Gate, key jobled
 	if err != nil {
 		return jobledger.Plan{}, jobledger.PolicyAdmission{}, err
 	}
+	if err := a.requireCurrentJobFederation(target.ControllerTarget); err != nil {
+		return jobledger.Plan{}, jobledger.PolicyAdmission{}, err
+	}
 	policy := target.GetTrustedBuildState()
 	if policy.GetTransition() != nil && a.cfg.TransitionBarrier == nil {
 		return jobledger.Plan{}, jobledger.PolicyAdmission{}, jobledger.ErrDenied
@@ -212,7 +241,7 @@ func (a *JobAuthority) Plan(ctx context.Context, gate jobledger.Gate, key jobled
 		plan.ImageDigest != imageDigest || len(plan.PodTemplate) == 0 {
 		return jobledger.Plan{}, jobledger.PolicyAdmission{}, jobledger.ErrUnavailable
 	}
-	if admission.Trusted() || admission.ActivationBundleDigest != "" {
+	if a.cfg.InitialJobComponent != "" || admission.Trusted() || admission.ActivationBundleDigest != "" {
 		launch, ok := jobadmission.ReadProtectedTemplate(plan.PodTemplate, gate.Scope.Address.ApplicationID)
 		if !ok || launch.Generation != strconv.FormatInt(gate.Pair.Generation, 10) || launch.Revision != strconv.FormatInt(gate.Pair.Revision, 10) {
 			return jobledger.Plan{}, jobledger.PolicyAdmission{}, jobledger.ErrDenied
@@ -238,6 +267,12 @@ func (a *JobAuthority) Plan(ctx context.Context, gate jobledger.Gate, key jobled
 	}
 	if !proto.Equal(readback.current, current) {
 		return jobledger.Plan{}, jobledger.PolicyAdmission{}, jobledger.ErrUnavailable
+	}
+	if err := a.requireCurrentJobFederation(readback.ControllerTarget); err != nil {
+		return jobledger.Plan{}, jobledger.PolicyAdmission{}, err
+	}
+	if a.cfg.InitialJobComponent != "" && !proto.Equal(target.GetLiveWorkloadIdentity(), readback.GetLiveWorkloadIdentity()) {
+		return jobledger.Plan{}, jobledger.PolicyAdmission{}, jobledger.ErrStale
 	}
 	plan.PodTemplate = slices.Clone(plan.PodTemplate)
 	return plan, admission, nil
@@ -368,8 +403,7 @@ func (a *JobAuthority) freshJobTarget(ctx context.Context, gate jobledger.Gate, 
 }
 
 func (a *JobAuthority) readJobTarget(ctx context.Context) (*ioriv1.ControllerTarget, error) {
-	controller, account := a.cfg.Targets.BoundController()
-	if controller != a.cfg.ControllerID || account != a.cfg.Scope.Address.AccountID {
+	if !a.cfg.matchesController() {
 		return nil, jobledger.ErrDenied
 	}
 	target, err := a.cfg.Targets.GetTarget(ctx, a.cfg.Scope.Address.EnvironmentID)
@@ -384,7 +418,38 @@ func (a *JobAuthority) readJobTarget(ctx context.Context) (*ioriv1.ControllerTar
 			return nil, jobledger.ErrUnavailable
 		}
 	}
+	if component := a.cfg.InitialJobComponent; component != "" {
+		if !a.cfg.matchesController() || !matchesInitialJobTarget(component, a.cfg.Scope.TargetID, target) {
+			return nil, jobledger.ErrDenied
+		}
+	}
 	return target, nil
+}
+
+func matchesInitialJobTarget(componentID, targetID string, target *ioriv1.ControllerTarget) bool {
+	summary := target.GetTarget()
+	saved := target.GetCurrent()
+	components := saved.GetSpec().GetComponents()
+	inventory := target.GetProtectedTargets()
+	return summary.GetGeneration() == 1 && summary.GetRevision() > 0 &&
+		len(inventory) == 1 && inventory[0].GetKind() == "jobs" && inventory[0].GetTargetId() == targetID &&
+		len(components) == 1 && components[0].GetComponentId() == componentID && components[0].GetKind() == "job" &&
+		len(saved.GetSpec().GetDatabaseRequests()) == 0 && !target.GetMoreWorkloadRetirements() &&
+		len(target.GetRouteRetirements()) == 0 && len(target.GetWorkloadRetirements()) == 0
+}
+
+func (a *JobAuthority) requireCurrentJobFederation(target *ioriv1.ControllerTarget) error {
+	if a.cfg.InitialJobComponent == "" {
+		return nil
+	}
+	identity := target.GetLiveWorkloadIdentity()
+	expires := identity.GetExpiresAt()
+	if identity == nil || len(identity.ProtoReflect().GetUnknown()) != 0 || identity.GetClusterId() != a.cfg.ClusterID || identity.GetAudience() == "" ||
+		!ids.IsValid(identity.GetServiceAccountId(), "sva") || !ids.IsValid(identity.GetClientId(), "soc") || expires == nil ||
+		len(expires.ProtoReflect().GetUnknown()) != 0 || expires.CheckValid() != nil || !time.Now().Before(expires.AsTime()) {
+		return jobledger.ErrUnavailable
+	}
+	return nil
 }
 
 func verifyJobTarget(target *ioriv1.ControllerTarget, gate jobledger.Gate, preparing bool) (*ioriv1.SpecSnapshot, []store.FenceTarget, error) {

@@ -151,6 +151,7 @@ func sameStatusAssignment(before, after *store.AssignmentRecord) bool {
 	}
 	if before.Generation != after.Generation || before.ControllerSubjectID != after.ControllerSubjectID ||
 		before.InitialWorkloadPlacement != after.InitialWorkloadPlacement ||
+		before.InitialJobComponent != after.InitialJobComponent ||
 		before.ControllerHomeAccountID != after.ControllerHomeAccountID ||
 		before.TargetsDigest != after.TargetsDigest || !slices.Equal(before.Targets, after.Targets) || !before.RequestedAt.Equal(after.RequestedAt) {
 		return false

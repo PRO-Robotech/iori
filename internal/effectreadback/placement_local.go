@@ -63,16 +63,21 @@ func NewLocalPlacement(ctx context.Context, cfg LocalPlacementConfig, seal Place
 // InitialWorkloadPlacement pins one enrolled controller and one workload owner.
 type InitialWorkloadPlacement struct {
 	AccountID, ControllerID, TargetID string
-	ControllerAvailable               func(context.Context) (bool, error)
+	// JobTargetID enables the separate Job-only placement for foreign Projects.
+	// The installed catalogue must include both its readback and proof trust.
+	JobTargetID         string
+	ControllerAvailable func(context.Context) (bool, error)
 	// InstallationProjects also allows logical placement when the target Project
 	// grants the controller access from a different Account.
 	InstallationProjects bool
 }
 
 type initialWorkloadPlacement struct {
-	config InitialWorkloadPlacement
-	policy fixedPlacement
-	exact  map[wireAddress]*fixedPlacement
+	config           InitialWorkloadPlacement
+	policy           fixedPlacement
+	jobTarget        store.FenceTarget
+	jobTargetsDigest string
+	exact            map[wireAddress]*fixedPlacement
 }
 
 func newInitialWorkloadPlacement(cfg InitialWorkloadPlacement, catalogue map[store.FenceTarget]struct{}) (*initialWorkloadPlacement, error) {
@@ -85,13 +90,21 @@ func newInitialWorkloadPlacement(cfg InitialWorkloadPlacement, catalogue map[sto
 	if !ok {
 		return nil, errOwnerConfig
 	}
-	return &initialWorkloadPlacement{
+	placement := &initialWorkloadPlacement{
 		config: cfg,
 		policy: fixedPlacement{
 			targets: targets, targetsDigest: digest,
 			workloadTarget: target,
 		},
-	}, nil
+	}
+	if cfg.JobTargetID != "" {
+		placement.jobTarget = store.FenceTarget{Kind: "jobs", TargetID: cfg.JobTargetID}
+		if _, installed := catalogue[placement.jobTarget]; !installed || !cfg.InstallationProjects {
+			return nil, errors.New("initial Job placement requires a provable Job target and an enrolled installation controller")
+		}
+		_, placement.jobTargetsDigest, _ = store.CanonicalFenceTargets([]store.FenceTarget{placement.jobTarget})
+	}
+	return placement, nil
 }
 
 func (p *initialWorkloadPlacement) applies(address wireAddress) bool {

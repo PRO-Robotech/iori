@@ -60,6 +60,7 @@ type Enrollment struct {
 	// this discovery pass. The journal binding separately pins the native slot.
 	installationPair            pair
 	installationInitialWorkload bool
+	installationJobCluster      string
 	installationStatus          *InstallationWorkloadStatus
 	installationManagedHTTPS    *InstallationManagedHTTPS
 	installationHTTPSResult     *installationHTTPSResult
@@ -504,12 +505,19 @@ func (c *Controller) readTarget(ctx context.Context, enrollment Enrollment) (sna
 	if err != nil {
 		return snapshot{}, classifyControllerTargetRead(err)
 	}
+	return c.checkTarget(enrollment, result)
+}
+
+func (c *Controller) checkTarget(enrollment Enrollment, result *ioriv1.ControllerTarget) (snapshot, error) {
 	target := result.GetTarget()
 	if environmentAddress(target.GetAddress()) != enrollment.Address || target.GetGeneration() <= 0 ||
 		result.GetPlanState() != "usable" || (target.GetMode() != activeMode && target.GetMode() != pendingMode) {
 		return snapshot{}, errTargetChanged
 	}
 	if enrollment.installationInitialWorkload && !c.acceptsInstallationWorkloadTarget(enrollment, result) {
+		return snapshot{}, errTargetChanged
+	}
+	if enrollment.installationJobCluster != "" && !c.acceptsInstallationJobTarget(enrollment, result) {
 		return snapshot{}, errTargetChanged
 	}
 	revision := target.GetRevision()
@@ -830,6 +838,9 @@ func (c *Controller) applyActiveRevision(ctx context.Context, enrollment Enrollm
 	}
 	if fresh.target.GetCurrent().GetSpec() == nil {
 		return errTargetChanged
+	}
+	if cluster := enrollment.installationJobCluster; cluster != "" && !nativeDiscoveryIdentity(fresh, cluster) {
+		return errInstallationJobEnrollment
 	}
 	if timing := enrollment.installationTiming; timing != nil {
 		timing.effectsStartedAt = time.Now()
