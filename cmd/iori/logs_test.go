@@ -189,7 +189,8 @@ func TestLogsRejectInvalidArgumentsBeforeNetwork(t *testing.T) {
 		{"short invalid database", []string{"env/" + logEnvironment, "--source", "db", "--database", "orders&limit=1"}},
 		{"short database on app", []string{"env/" + logEnvironment, "--database="}},
 		{"short database on ingress", []string{"env/" + logEnvironment, "--source", "ingress", "--database", "orders"}},
-		{"short follow", []string{"env/" + logEnvironment, "--follow"}},
+		{"follow with fixed bounds", []string{"env/" + logEnvironment, "--follow", "--start", "1700000000", "--end", "1700000001"}},
+		{"follow with JSON", []string{"env/" + logEnvironment, "-f", "-o", "json"}},
 		{"short tail", []string{"env/" + logEnvironment, "--tail=5"}},
 		{"short query", []string{"env/" + logEnvironment, "--query=*"}},
 		{"short invalid format", []string{"env/" + logEnvironment, "-o", "yaml"}},
@@ -402,6 +403,7 @@ func TestLogsHelp(t *testing.T) {
 	}{
 		{"help logs", "logs build --env ID -o json"},
 		{"logs -h", "logs env/ID [--source app|ingress|build|db]"},
+		{"logs --help", "logs env/ID -f --since 30s"},
 		{"help logs env", "logs env/ID --source ingress --limit 20"},
 		{"logs env --help", "logs env/ID --source ingress --limit 20"},
 		{"logs env -h", "logs env/ID --source ingress --limit 20"},

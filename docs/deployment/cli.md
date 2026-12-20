@@ -69,7 +69,7 @@ source <(iori completion bash)
    |---|---|
    | Приложение и окружение | `get app/APP_ID`, `describe app/APP_ID`, `get env/ENV_ID`, `describe env/ENV_ID` |
    | Назначение, ревизия и статус | `get assignment --env env/ENV_ID`, `get revisions --env env/ENV_ID -o wide`, `status env/ENV_ID --revision N` |
-   | Журналы | `logs env/ENV_ID --since 5m`, `logs env/ENV_ID --source ingress`, `logs env/ENV_ID --source build`, `logs env/ENV_ID --source db --database REQUEST_ID` |
+   | Журналы | `logs env/ENV_ID --since 5m`, `logs env/ENV_ID -f`, `logs env/ENV_ID --source ingress`, `logs env/ENV_ID --source build`, `logs env/ENV_ID --source db --database REQUEST_ID` |
    | HTTP, CPU и память | `top env/ENV_ID --since 15m`, `top env/ENV_ID --resources -o wide`, `describe env/ENV_ID --resources` |
    | Действия в окружении | `get events --for env/ENV_ID -o wide` показывает аудит Iori |
    | PostgreSQL | `get databases --env env/ENV_ID -o wide`, `describe database/SOURCE_ID --env env/ENV_ID` |
@@ -1143,6 +1143,10 @@ describe env/ENV_ID --resources
 | `"$IORI_BUNDLE/bin/iori" logs db --env ID --database REQUEST_ID` | `GET /iori/v1/environments/{id}/databaseLogs` с `database`, равным ID заявки из `get databases --env ID` |
 
 По умолчанию `--since 5m` читает последние пять минут. Задайте положительную длительность до `15m` или обе явные границы `--start` и `--end` в целых Unix-секундах. Конец интервала исключён, длина интервала ограничена 15 минутами. Относительный интервал заканчивается ближайшей прошедшей границей секунды, дробная длительность округляется вверх до целой секунды. Все команды передают `start`, `end` и `limit`. `--limit` принимает от 1 до 100, по умолчанию 100. Параметр `--database` обязателен для источника `db`.
+
+Чтобы следить за новыми записями приложения, в приглашении `iori>` выполните `logs env/ENV_ID -f --since 30s`. При прямом входе через HTTPS выполните `iori logs env/ENV_ID --follow --since 30s`. Для HTTP-запросов добавьте `--source ingress`. Режим чтения использует текстовый вывод. `--since` задаёт начальную историю, затем CLI запрашивает новые записи каждые две секунды с перекрытием в 30 секунд и не повторяет уже показанные записи. Нажмите Ctrl-C для остановки. При подключении через `admin attach console` Ctrl-C завершает сеанс консоли.
+
+Если страница достигла лимита, CLI показывает предупреждение с границами интервала. Для проверки пропущенных из-за лимита или поздно доставленных записей вызовите `logs` для того же источника с более узкими `--start` и `--end`.
 
 Для маршрута, который выдаёт Iori в Kind, `logs --source ingress` показывает время начала запроса в Envoy в UTC. Записи поступают пачками. Если запрос вернул ответ только что, повторите чтение того же интервала через 15 секунд. Чтобы сопоставить запрос со статистикой, выберите окно, которое захватывает и начало запроса, и следующую точку `top`. Путь, параметры и заголовки запроса в журнал не попадают.
 

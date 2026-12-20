@@ -11,7 +11,7 @@ import (
 
 const logsWindowUsage = " [--since 5m | --start UNIX --end UNIX] [--limit N]"
 
-const logsEnvironmentUsage = " [--source app|ingress|build|db] [--database REQUEST_ID]" + logsWindowUsage + " [-o text|json]"
+const logsEnvironmentUsage = " [--source app|ingress|build|db] [--database REQUEST_ID]" + logsWindowUsage + " [-f|--follow] [-o text|json]"
 
 const logsUsage = `  iori logs env ID` + logsEnvironmentUsage + `
   iori logs env/ID` + logsEnvironmentUsage + `
@@ -34,7 +34,7 @@ func showLogsHelp(args []string, inside bool, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "Unknown logs help topic. Use %slogs --help.\n", prefix)
 		return 2
 	}
-	fmt.Fprintln(stdout, "Read one bounded page of logs for an environment.")
+	fmt.Fprintln(stdout, "Read an environment's logs or follow new events.")
 	showEnvReferenceHelp(stdout, inside)
 	fmt.Fprintln(stdout)
 	fmt.Fprintln(stdout, "Usage:")
@@ -51,6 +51,7 @@ func showLogsHelp(args []string, inside bool, stdout, stderr io.Writer) int {
 	fmt.Fprintln(stdout, "Use database/SOURCE_ID for describe and wait.")
 	fmt.Fprintln(stdout, "Use --since up to 15m (default 5m), or supply both Unix-second bounds. The end is exclusive.")
 	fmt.Fprintln(stdout, "Use --limit from 1 to 100 (default 100).")
+	fmt.Fprintln(stdout, "Use -f or --follow with env ID or env/ID and text output. Set the initial history with --since, then press Ctrl-C to stop.")
 	if inside {
 		fmt.Fprintln(stdout, "The console uses its installed profile.")
 	} else {
@@ -66,6 +67,7 @@ func showLogsHelp(args []string, inside bool, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "  %slogs %s --env ID%s -o json\n", prefix, topic, database)
 	} else {
 		fmt.Fprintf(stdout, "  %slogs env ID --since 2m\n", prefix)
+		fmt.Fprintf(stdout, "  %slogs env/ID -f --since 30s\n", prefix)
 		fmt.Fprintf(stdout, "  %slogs env/ID --source ingress --limit 20\n", prefix)
 		fmt.Fprintf(stdout, "  %slogs env ID --source db --database orders -o json\n", prefix)
 		if !shortForm {

@@ -5,6 +5,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -425,5 +426,40 @@ func TestGetDatabaseOrdersDistinguishesMissingFromUnreadable(t *testing.T) {
 				t.Errorf("exit %d, stdout %q, stderr %q, calls %d", code, &out, &diag, calls.Load())
 			}
 		})
+	}
+}
+
+func TestLogFollowBindsTypedDatabaseBeforePolling(t *testing.T) {
+	raw, err := protojson.Marshal(databaseOrderCatalogFixture())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	var lookups, polls atomic.Int32
+	configureReadCommandFixture(t, protectedFixtureDir(t), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.Header.Get(wirejson.VaultAuthorizationHeader) != "" ||
+			r.Header.Get(wirejson.RegistrationAuthorizationHeader) != "" {
+			t.Error("unexpected delegated credentials during follow")
+		}
+		switch r.URL.Path {
+		case "/iori/v1/environments/" + dbCatalogEnv:
+			lookups.Add(1)
+			_, _ = w.Write(raw)
+		case logEnvPath + "databaseLogs":
+			polls.Add(1)
+			if r.URL.Query().Get("database") != "primary" || strings.Contains(r.URL.RequestURI(), dbCatalogSource) {
+				t.Error("the log request did not bind the selected order")
+			}
+			cancel()
+		default:
+			t.Error("unexpected route")
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	var out, diag bytes.Buffer
+	run(ctx, []string{"logs", "env/" + dbCatalogEnv, "--source", "db", "--database", "database/" + dbCatalogSource, "-f"}, &out, &diag)
+	if lookups.Load() != 1 || polls.Load() != 1 || !errors.Is(ctx.Err(), context.Canceled) || out.Len() != 0 {
+		t.Fatalf("typed follow: lookups=%d requests=%d diagnostics=%q", lookups.Load(), polls.Load(), &diag)
 	}
 }

@@ -22,6 +22,7 @@ type logOptions struct {
 	query    ioriclient.LogQuery
 	source   string
 	database string
+	follow   bool
 }
 
 func parseLogsCommand(args []string, profile string) (command, error) {
@@ -48,6 +49,8 @@ func parseLogsCommand(args []string, profile string) (command, error) {
 	case shortForm:
 		cmd.envID = envID
 		flags.StringVar(&cmd.logs.source, "source", "app", "source of the log events")
+		flags.BoolVar(&cmd.logs.follow, "follow", false, "follow new log events")
+		flags.BoolVar(&cmd.logs.follow, "f", false, "follow new log events")
 		defaultOutput = "text"
 	case validLogSource(selection):
 		cmd.logs.source = selection
@@ -105,6 +108,9 @@ func parseLogsCommand(args []string, profile string) (command, error) {
 	if explicitDatabase && cmd.logs.source != "db" {
 		return cmd, errors.New("--database is only available for Iori database logs")
 	}
+	if cmd.logs.follow && (explicitBounds || cmd.output != "text") {
+		return cmd, errors.New("--follow uses text output and a moving window. Use --since to select the initial lookback")
+	}
 	switch {
 	case explicitBounds && explicitSince:
 		return cmd, errors.New("choose --since or both --start and --end")
@@ -143,7 +149,8 @@ func unixLogSecond(raw string) int64 {
 
 func runLogs(ctx context.Context, cmd command, stdout, stderr io.Writer) int {
 	mode := singleExchange
-	if strings.HasPrefix(cmd.logs.database, "database/") {
+	typedDatabase := strings.HasPrefix(cmd.logs.database, "database/")
+	if typedDatabase || cmd.logs.follow {
 		mode = boundReads
 	}
 	session, code, err := profileClient(ctx, cmd.profile, mode)
@@ -154,35 +161,30 @@ func runLogs(ctx context.Context, cmd command, stdout, stderr io.Writer) int {
 	client := session.client
 	defer client.CloseIdleConnections()
 
-	var result any
-	var meta ioriclient.ResponseMeta
-	switch cmd.logs.source {
-	case "ingress":
-		result, meta, err = client.ReadIngressLogs(ctx, cmd.envID, cmd.logs.query)
-	case "build":
-		result, meta, err = client.ReadBuildLogs(ctx, cmd.envID, cmd.logs.query)
-	case "app":
-		result, meta, err = client.ReadApplicationLogs(ctx, cmd.envID, cmd.logs.query)
-	case "db":
-		requestID := cmd.logs.database
-		if mode == boundReads {
-			view, receipt, readErr := client.GetEnvironment(ctx, cmd.envID)
-			if readErr != nil {
-				writeRequestError(stderr, receipt, readErr)
-				return ioriclient.ExitCode(readErr)
-			}
-			order, lookupErr := selectedDatabaseOrder(view, cmd.envID, requestID)
-			if lookupErr != nil {
-				fmt.Fprintln(stderr, lookupErr)
-				if errors.Is(lookupErr, errDatabaseOrderNotFound) {
-					return 5
-				}
-				return 1
-			}
-			requestID = order.RequestID
+	// Resolve the typed reference once under the same user's bound session.
+	// Poll only the selected environment and the resulting request ID.
+	if typedDatabase {
+		view, receipt, readErr := client.GetEnvironment(ctx, cmd.envID)
+		if readErr != nil {
+			writeRequestError(stderr, receipt, readErr)
+			return ioriclient.ExitCode(readErr)
 		}
-		result, meta, err = client.ReadDatabaseLogs(ctx, cmd.envID, requestID, cmd.logs.query)
+		order, lookupErr := selectedDatabaseOrder(view, cmd.envID, cmd.logs.database)
+		if lookupErr != nil {
+			fmt.Fprintln(stderr, lookupErr)
+			if errors.Is(lookupErr, errDatabaseOrderNotFound) {
+				return 5
+			}
+			return 1
+		}
+		cmd.logs.database = order.RequestID
 	}
+	if cmd.logs.follow {
+		return runLogFollow(ctx, cmd.logs.query, func(ctx context.Context, query ioriclient.LogQuery) (any, ioriclient.ResponseMeta, error) {
+			return cmd.logs.read(ctx, client, cmd.envID, query)
+		}, stdout, stderr)
+	}
+	result, meta, err := cmd.logs.read(ctx, client, cmd.envID, cmd.logs.query)
 	if err != nil {
 		writeRequestError(stderr, meta, err)
 		return ioriclient.ExitCode(err)
@@ -199,37 +201,68 @@ func runLogs(ctx context.Context, cmd command, stdout, stderr io.Writer) int {
 	return 0
 }
 
-func writeLogText(w, diagnostics io.Writer, result any) error {
+func (o logOptions) read(ctx context.Context, client *ioriclient.Client, envID string, query ioriclient.LogQuery) (any, ioriclient.ResponseMeta, error) {
+	switch o.source {
+	case "ingress":
+		return client.ReadIngressLogs(ctx, envID, query)
+	case "build":
+		return client.ReadBuildLogs(ctx, envID, query)
+	case "app":
+		return client.ReadApplicationLogs(ctx, envID, query)
+	case "db":
+		return client.ReadDatabaseLogs(ctx, envID, o.database, query)
+	default:
+		return nil, ioriclient.ResponseMeta{}, errors.New("unsupported Iori log source")
+	}
+}
+
+type logTextLine struct {
+	at   time.Time
+	text string
+}
+
+func logTextLines(result any) ([]logTextLine, int, error) {
 	// Quote remote strings so each event occupies one terminal line, even when
 	// the payload contains newlines, terminal controls, or Unicode formatting characters.
-	var count, limit int
 	switch page := result.(type) {
 	case *ioriclient.LogPage[ioriclient.IngressLogEvent]:
+		lines := make([]logTextLine, 0, len(page.Events))
 		for _, event := range page.Events {
-			_, err := fmt.Fprintf(w, "%s method=%q status=%d duration=%dms received=%dB sent=%dB\n",
-				event.Timestamp.UTC().Format(time.RFC3339Nano), event.Method, event.Status, event.DurationMS, event.BytesReceived, event.BytesSent)
-			if err != nil {
-				return err
-			}
+			at := event.Timestamp.UTC()
+			line := fmt.Sprintf("%s method=%q status=%d duration=%dms received=%dB sent=%dB\n",
+				at.Format(time.RFC3339Nano), event.Method, event.Status, event.DurationMS, event.BytesReceived, event.BytesSent)
+			lines = append(lines, logTextLine{at: at, text: line})
 		}
-		count, limit = len(page.Events), page.Limit
+		return lines, page.Limit, nil
 	case *ioriclient.LogPage[ioriclient.WorkloadLogEvent]:
+		lines := make([]logTextLine, 0, len(page.Events))
 		for _, event := range page.Events {
-			_, err := fmt.Fprintf(w, "%s pod=%q container=%q stream=%q %q\n",
-				event.Timestamp.UTC().Format(time.RFC3339Nano), event.PodName, event.Container, event.Stream, event.Message)
-			if err != nil {
-				return err
-			}
+			at := event.Timestamp.UTC()
+			line := fmt.Sprintf("%s pod=%q container=%q stream=%q %q\n",
+				at.Format(time.RFC3339Nano), event.PodName, event.Container, event.Stream, event.Message)
+			lines = append(lines, logTextLine{at: at, text: line})
 		}
-		count, limit = len(page.Events), page.Limit
+		return lines, page.Limit, nil
 	default:
-		return errors.New("unsupported Iori log response")
+		return nil, 0, errors.New("unsupported Iori log response")
+	}
+}
+
+func writeLogText(w, diagnostics io.Writer, result any) error {
+	lines, limit, err := logTextLines(result)
+	if err != nil {
+		return err
+	}
+	for _, line := range lines {
+		if _, err := io.WriteString(w, line.text); err != nil {
+			return err
+		}
 	}
 	switch {
-	case count == 0:
+	case len(lines) == 0:
 		_, err := fmt.Fprintln(w, "No log events in the requested window.")
 		return err
-	case count == limit:
+	case len(lines) == limit:
 		_, err := fmt.Fprintf(diagnostics, "Log event limit reached (%d). Narrow the window with a shorter --since or a smaller interval between --start and --end.\n", limit)
 		return err
 	default:
