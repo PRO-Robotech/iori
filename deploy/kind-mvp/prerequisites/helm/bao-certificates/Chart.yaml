@@ -1,5 +1,0 @@
-apiVersion: v2
-name: bao-certificates
-description: OpenBao-backed certificate issuance and public trust for the Iori Kind installation
-type: application
-version: 0.1.0

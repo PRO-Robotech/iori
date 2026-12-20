@@ -4,22 +4,22 @@
 
 ## Артефакт чарта
 
-Упаковщик `iori-kaname` извлекает из `kaname-installation-0.1.23.tgz` дочерний чарт `kaname` версии 0.1.0 и `PROVENANCE`. В родительском чарте они находятся в `charts/kaname/` и `files/kaname/PROVENANCE`. Источник дочернего чарта закреплён на `f564026b1a9776b19a08a781a6ddbbd8fe239764`. В `PROVENANCE` записаны ревизия, дерево `deploy` и SHA-256 патчей. [Упаковщик родительских чартов](../../../../scripts/release_namespace_charts.py)
+Упаковщик `iori-kaname` извлекает из `kaname-installation-0.1.24.tgz` дочерний чарт `kaname` версии 0.1.0 и `PROVENANCE`. В родительском чарте они находятся в `charts/kaname/` и `files/kaname/PROVENANCE`. Источник дочернего чарта закреплён на `f564026b1a9776b19a08a781a6ddbbd8fe239764`. В `PROVENANCE` записаны ревизия, дерево `deploy` и SHA-256 патчей. [Упаковщик родительских чартов](../../../../scripts/release_namespace_charts.py)
 
-В дочерний чарт входят шесть патчей. Два добавляют [CA PostgreSQL](patches/postgres-ca.patch) и [mTLS PostgreSQL](patches/postgres-mtls.patch). Три задают [sidecar миграций](patches/migration-sidecar.patch), [проверку готовности миграций](patches/native-migration.patch) и [стадии публикации](patches/publication-lifecycle.patch). Шестой подключает закрытый Agent и сертификатный профиль отзыва регистрации окружений. Патч образа Kaname задаёт хранение закрытых материалов через OpenBao и нативную транзакцию отзыва. [Патч дочернего чарта](patches/private-agent-socket.patch) · [Патч образа Kaname](../kaname-runtime/patches/openbao-private-material.patch)
+Сборщик применяет шесть патчей подключения и заключительный [патч нативной публикации](patches/native-publication.patch). Он заменяет временные стадии подготовки модели на конечные команды Kaname. [Список и порядок патчей](assemble-chart.py) закреплены вместе с [профилем сборки](../kaname-runtime/native-runtime.json).
 
-Сборщик включает `README.md.in` в архив `kaname-installation-0.1.23.tgz`. Для подготовки архива из локального Git-репозитория выполните команду ниже. Сборщик фиксирует время в `Chart.lock`, порядок записей tar и время gzip.
+Для подготовки архива из локального Git-репозитория Kaname используйте тот же профиль, что и в CI.
 
 ```bash
 python3 deploy/kind-mvp/prerequisites/kaname/assemble-chart.py \
-  "$kaname_repository" "$artifact_directory"
+  --native-publication "$kaname_repository" "$artifact_directory"
 ```
 
 ## Входы установки
 
 ### Поставка в Kind
 
-Выполните [каноническую последовательность установки](../../../../docs/deployment/openbao-kind.md#последовательность-установки). Команда для `prt-kaname` использует архив `iori-kaname-0.2.0.tgz`, закреплённые по digest образы Kaname и адаптера и флаг `--wait-for-jobs`. Чарт включает публичные IAM-манифесты. Сертификаты, Job `bao-certificates-verify`, `bao-agent-keys` и `iori-kind-identity` создаются релизом `kaname`. Job `bao-agent-keys` проверяет появившийся Deployment перед первой записью ключей. [Федерация и входы публикации](../helm/kind-identity/README.md)
+Выполните [последовательность установки Kind](../../../../docs/deployment/openbao-kind.md#последовательность-установки). Родительский чарт `iori-kaname-0.2.0.tgz` включает закреплённую версию Kaname, публичные IAM-манифесты и ресурсы cert-manager. В `prt-openbao` работающий `openbao-platform-controller` сверяет [ключи приложения](../helm/bao-agent-keys/README.md), открытые данные выпущенных сертификатов и параметры федерации. Отдельные установочные Job для этого не нужны.
 
 Helm принимает публичные параметры и ссылки на сертификаты. Cert-manager выпускает пары `tls-kaname-server` и `tls-kaname-client`. Отдельные Bundle trust-manager доставляют следующие публичные CA в `prt-kaname`.
 
@@ -49,7 +49,7 @@ Kaname читает сертификат PostgreSQL и ключ при созд�
 
 ### Первое федеративное удостоверение
 
-Job `iori-kind-identity` в релизе `kaname` проверяет issuer и JWKS Kubernetes, затем публикует неизменяемую квитанцию федерации. Init-контейнеры Kaname сверяют её отпечаток при начальной публикации модели. [Закреплённые параметры федерации и проверка Job](../helm/kind-identity/README.md)
+[Контроллер OpenBao](../../../../internal/kindidentity/publish.go) проверяет issuer и JWKS Kubernetes через закреплённый адрес API-сервера и публикует неизменяемый открытый профиль `iori-kind-identity`. Kaname читает его из тома при начальной публикации модели.
 
 ### Профиль читателя регистрации
 
@@ -57,13 +57,9 @@ Job `iori-kind-identity` в релизе `kaname` проверяет issuer и J
 
 ## Готовность и повторный запуск
 
-В Pod выполняются типизированные команды закреплённого `iori-adapter`. Для вызова штатного `kaname-migrator` адаптер монтируется только для чтения в образ Kaname. Нативный sidecar `migrate` проводит миграцию при каждом запуске. До её завершения `/readyz` на порту 18081 недоступен. [Патч условий готовности](patches/native-migration.patch)
+Один OpenBao Agent доставляет разрешённые секреты Kaname. Команда `kaname-migrator up` применяет SQL-миграции и завершается. Команда `kaname-migrator model startup` получает ролевые модели из ConfigMap, публикует их и проверяет состояние модели в PostgreSQL перед запуском `kaname serve`.
 
-Версия `20261216120000` поставляется с закреплённым патчем Kaname. При подключении TOTP Kaname резервирует поколение, записывает секрет под обёрткой через Agent с CAS 0 и подтверждает чтением. В базе остаются ссылка и состояние фактора. Новая схема рассчитана на чистую установку и отказывает при наличии старых данных TOTP.
-
-После миграции конечные init-контейнеры проверяют логины и миграцию, закрепляют в ConfigMap `kaname-publication-receipt` идентичность PostgreSQL и отпечаток поставки, подготавливают исходный каталог и применяют объявленные системные роли командой `apply-module-roles --gen1` владельца миграций. Транзакция Gen1 выбирает схему `kaname` локально, поэтому DSN владельца миграций подходит для этого шага. Затем штатная команда `kaname-migrator authority-bundle bootstrap-publication` публикует первую редакцию. Следующие стадии устанавливают writer seats и подготавливают module seed. Контейнер `publish-receipt` сверяет `revision`, `digest` и `CatalogID` из `bootstrap-publication` и `verify-full --publication` с первой строкой журнала PostgreSQL. В запечатанной квитанции сохраняются эти три поля, `deliveryFingerprint`, `systemIdentifier` и `databaseOID`.
-
-Deployment, шаблон Pod и квитанция несут профиль `initial-full-pod-v1` и отпечаток `kaname.cloud/publication-delivery-fingerprint`. Запись привязки и запечатывание используют прочитанные `resourceVersion` и UID. После потери ответа повторное чтение подтверждает только тот же объект с ожидаемыми данными. При перезапуске незавершённая установка продолжает работу с той же базой и тем же отпечатком. Уже запечатанная квитанция переводит init-контейнеры в режим чтения. Они проверяют первую строку журнала и текущую активную редакцию. Токен Kubernetes API смонтирован в `claim-receipt` и `publish-receipt`. Его роль даёт `get` и `update` только для этой квитанции.
+Ресурсы Kubernetes принадлежат [родительскому чарту](../../../platform/kaname/templates/authority-publication.yaml) и [постоянному контроллеру](../../../../internal/kindidentity/kaname_model.go). Чарт резервирует `kaname-model-database` и `kaname-publication-receipt`. Контроллер сверяет привязку к CNPG, UID и `resourceVersion`, затем публикует открытые подтверждения. Мигратор Kaname читает эти объекты из томов. При перезапуске сохраняются идентичность базы и отпечаток поставки. Профиль публикации называется `kaname-model-installation/v1`.
 
 При установке следующего релиза Iori Helm сверяет готовый Deployment Kaname, рабочую ревизию образов, фактические стадии инициализации и квитанцию публикации. Во время приёмки сопоставьте UID и версию квитанции до и после перезапуска, готовность Deployment и публичный набор ключей.
 

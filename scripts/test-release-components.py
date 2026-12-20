@@ -283,8 +283,12 @@ def archived_inputs(version, restored):
             destination.parent.mkdir(parents=True, exist_ok=True)
             if path in restored:
                 destination.write_bytes(restored[path])
-                shutil.copymode(SCRIPTS.parent / path, destination)
+                if path in HELM_INVENTORY["V78_HELM_REMOVALS"]:
+                    destination.chmod(0o644)
+                else:
+                    shutil.copymode(SCRIPTS.parent / path, destination)
             elif version == 77 and path in {
+                *HELM_INVENTORY["V78_HELM_REMOVALS"],
                 "deploy/platform/kaname/templates/bao-agent.yaml",
                 "deploy/platform/openbao/templates/authorization-controller.yaml",
             }:
@@ -325,7 +329,7 @@ V78_PLATFORM_ADDITIONS = (
 def v77_inputs():
     # Recover the sources of the last v77 candidate, including its OpenBao verifier policy.
     previous = archived_inputs(77, {})
-    return checked_inputs(previous, "7def09e68cfb6e792ecaebe38d08a9ec88931d115875eb60e00f80670a0f8958")
+    return checked_inputs(previous, "fa43503e4541e72162a4de87cc368506b197593affbb1396317f5355130285bf")
 
 
 @cache
@@ -343,6 +347,7 @@ def v77_chart_source():
             (root / path).unlink()
     for path, data in v77_inputs().items():
         if path.startswith(("deploy/", "internal/dborderowner/")):
+            (root / path).parent.mkdir(parents=True, exist_ok=True)
             (root / path).write_bytes(data)
     return root
 
@@ -1205,6 +1210,13 @@ class ReleaseComponentsFixture(unittest.TestCase):
         (self.bundle / "examples/config-secret-postgres").rmdir()
         (self.bundle / "examples").rmdir()
         previous = v77_inputs()
+        for path in HELM_INVENTORY["V78_HELM_REMOVALS"]:
+            self.assertNotIn(path, site)
+            target = self.bundle / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(previous[path])
+            target.chmod(0o644)
+            site[path] = {"path": path, "sha256": hashlib.sha256(previous[path]).hexdigest()}
         for path in (previous.keys() & site.keys()) - {KIND_RUNBOOK}:
             self.replace_site_asset(path, previous[path])
         book = HELM_INVENTORY["kind_runbook"](
@@ -6585,6 +6597,19 @@ class ReleaseComponentsV77Test(ReleaseComponentsFixture):
 
 
 class ReleaseComponentsV78Test(ReleaseComponentsFixture):
+    def test_retired_bootstrap_jobs_cannot_be_installed_from_the_package(self):
+        for component in ("bao-agent-keys", "bao-certificates"):
+            base = Path(HELM_INVENTORY["PREREQUISITES"]) / "helm" / component
+            expected = {"README.md"}
+            if component == "bao-certificates":
+                expected.update({"files/inventory.yaml", "files/iori-base.yaml"})
+            for root in (SCRIPTS.parent, self.bundle):
+                directory = root / base
+                self.assertEqual({str(p.relative_to(directory)) for p in directory.rglob("*")
+                                  if p.is_file() and "__pycache__" not in p.parts}, expected)
+            self.assertIn(str(base / "Chart.yaml"), v77_inputs())
+
+
     def test_kaname_parent_chart_carries_the_current_iori_authority(self):
         source = (SCRIPTS.parent / "deploy/kaname/iori.iam.yaml").read_bytes()
         self.assertNotEqual(source, v77_inputs()["deploy/kaname/iori.iam.yaml"])
@@ -6602,7 +6627,9 @@ class ReleaseComponentsV78Test(ReleaseComponentsFixture):
         self.assertEqual(set(inventory(78)) - set(inventory(77)), {
             V78_KANAME_INSTALLATION, *HELM_INVENTORY["V78_HELM_ADDITIONS"],
         })
-        self.assertEqual(set(inventory(77)) - set(inventory(78)), {V75_KANAME_INSTALLATION})
+        self.assertEqual(set(inventory(77)) - set(inventory(78)), {
+            V75_KANAME_INSTALLATION, *HELM_INVENTORY["V78_HELM_REMOVALS"],
+        })
         assets = runpy.run_path(str(SCRIPTS / "build-release-oci.py"))["SITE_ASSETS"]
         self.assertEqual(self.metadata["siteAssets"].keys(), set(assets))
         self.assertEqual(set(self.metadata["components"]), runpy.run_path(str(SCRIPTS / "release-evidence.py"))["COMPONENTS"][78])

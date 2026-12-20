@@ -528,7 +528,7 @@ V78_PLATFORM_CHARTS = {
     "deploy/platform/helm/iori-kyverno-0.2.0.tgz": "e412d558d241518c6f97c88b63f1615c59dcfcc0f57cf02e2557e13b146e32b9",
     "deploy/platform/helm/iori-kaname-0.2.0.tgz": "647caf75b23025fe48dce7b241fffdf38a166b0e95c900bd7dd7c9a3320283e6",
     "deploy/platform/helm/iori-oci-publish-0.2.0.tgz": "46b02ff78532840911f2a88da278e0547c293f107ccf44187cbede7d92ec130e",
-    "deploy/platform/helm/iori-0.2.0.tgz": "94533633db6344cd65dba4f5fe944ea5eda98c86c18170425319c046eb9b77aa",
+    "deploy/platform/helm/iori-0.2.0.tgz": "31825d6ff21f57a779865ac094d369efe08f7d9e824f617ecc8081ac744bfaad",
 }
 PLATFORM_CHARTS_SHA256 = {
     60: V60_PLATFORM_CHARTS,
@@ -1537,9 +1537,28 @@ V77_HELM_ADDITIONS = (
 )
 
 
+# Public PKI inventories remain inputs to the namespace charts. Previous
+# standalone installers must not be executable from a current package.
+V78_HELM_REMOVALS = tuple(
+    f"{PREREQUISITES}/helm/{name}" for name in (
+        "bao-agent-keys/.helmignore",
+        "bao-agent-keys/Chart.yaml",
+        "bao-agent-keys/values.yaml",
+        "bao-agent-keys/templates/initializer.yaml",
+        "bao-agent-keys/tests/render.py",
+        "bao-certificates/Chart.yaml",
+        "bao-certificates/values.yaml",
+        "bao-certificates/templates/certificates.yaml",
+        "bao-certificates/templates/kind-zot.yaml",
+        "bao-certificates/tests/render.py",
+        "bao-certificates/tests/zot.py",
+    )
+)
+
 V78_HELM_ADDITIONS = (
     *KANAME_NATIVE_ASSETS,
     "deploy/iori/files/kind/cnpg-migration-ingress.cel",
+    "deploy/iori/templates/_api-database-migration.tpl",
     "deploy/iori/templates/_job-storage.tpl",
     "deploy/iori/templates/_kind-cnpg-migration-proof.tpl",
     "deploy/iori/templates/_kind-cnpg-migration.tpl",
@@ -1631,7 +1650,7 @@ def helm_assets_for_version(version):
     if version >= 77:
         assets += V77_HELM_ADDITIONS
     if version >= 78:
-        assets += V78_HELM_ADDITIONS
+        assets = tuple(asset for asset in assets if asset not in V78_HELM_REMOVALS) + V78_HELM_ADDITIONS
     if version >= 53 and len(assets) != len(set(assets)):
         raise ValueError("duplicate release Helm asset")
     return assets

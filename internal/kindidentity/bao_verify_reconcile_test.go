@@ -25,7 +25,7 @@ const publicationTestWriterUID = "5e9f20ba-502c-4b09-9783-1d9b5c8be0cd"
 
 func TestCertificatePublicationReconcilesCurrentIssuerAndPreservesSealedPins(t *testing.T) {
 	for _, fault := range []string{"", "foreign creator", "foreign owner", "non-controller owner", "older revision",
-		"unapproved request", "stale status", "wrong leaf key", "moved Certificate", "moved CertificateRequest"} {
+		"unapproved request", "stale status", "wrong leaf key", "publisher server instead of client", "moved Certificate", "moved CertificateRequest"} {
 		t.Run(fault, func(t *testing.T) {
 			f := newCertificatePublicationFixture(t, fault)
 			if err := f.reconcile(t); fault != "" {
@@ -214,10 +214,16 @@ func (f *certificatePublicationFixture) install(t *testing.T, index int, role ki
 	expires := f.now.Add(time.Hour + time.Duration(revision)*time.Second)
 	cert := &x509.Certificate{SerialNumber: big.NewInt(revision), Subject: subject, DNSNames: role.dns, URIs: csr.URIs,
 		NotAfter: expires, NotBefore: f.now.Add(-time.Minute), KeyUsage: x509.KeyUsageDigitalSignature}
-	if role.codeSigning {
+	switch {
+	case role.codeSigning:
 		cert.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageCodeSigning}
-	} else {
-		cert.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}
+	case role.name == kindPublisherClient:
+		cert.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}
+		if f.fault == "publisher server instead of client" {
+			cert.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}
+		}
+	default:
+		t.Fatalf("unexpected publisher certificate %q", role.name)
 	}
 	ca := f.authorities[role.authority]
 	leaf, err := x509.CreateCertificate(rand.Reader, cert, ca, &key.PublicKey, f.caKeys[role.authority])

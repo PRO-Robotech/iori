@@ -389,10 +389,17 @@ class KindStateOwnershipTests(NATIVE["KindNativeDatabaseRenderTests"]):
     def render_releases(self, native=False):
         self.assertEqual(set(FIXTURE["PLAN"]), RELEASES)
         for domain in FIXTURE["PLAN"]:
-            self.setUp()
-            if not native:
-                FIXTURE["install_pki"](self.server.documents, self.inventory)
-            yield from self.render_release(domain, native)
+            # Scope discovery, public PKI and node identity to this render.
+            case = type(self)("test_active_release_ownership")
+            try:
+                case.setUp()
+                if native:
+                    case.install_kind_control_plane()
+                else:
+                    FIXTURE["install_pki"](case.server.documents, case.inventory)
+                yield from case.render_release(domain, native)
+            finally:
+                case.doCleanups()
 
     def test_active_release_ownership(self):
         for native in (False, True):

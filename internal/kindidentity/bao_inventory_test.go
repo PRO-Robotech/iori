@@ -158,8 +158,8 @@ func TestBaoChartMatchesIoriBaseVerificationRoles(t *testing.T) {
 		t.Fatal(err)
 	}
 	names = slices.DeleteFunc(names, func(name string) bool { return name == "iori-oauth-mint" || name == "kaname-internal" })
-	if len(names) != 35 || !slices.Equal(names, ioriBaseCertificateRoles[:]) {
-		t.Fatal("the active Iori chart and Go must verify the same 35 sorted certificate roles")
+	if len(names) != 34 || !slices.Equal(names, ioriBaseCertificateRoles[:]) {
+		t.Fatal("the active Iori chart and Go must verify the same 34 sorted certificate roles")
 	}
 	checksum := digest([]byte(strings.Join(names, "\n")))
 	if _, err := baoCertificateVerificationRoles("prt-iori", ioriBaseCertificateProfile, checksum); err != nil {

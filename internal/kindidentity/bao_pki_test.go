@@ -41,10 +41,10 @@ func TestPrepareKindPKI(t *testing.T) {
 		issuerCount  int
 		nativeJobs   bool
 	}{
-		{"iori-base", unifiedKindPKIProfile, 29, 26, false},
-		{"iori-database", databaseKindPKIProfile, 30, 27, false},
-		{"iori-database-with-jobs", databaseKindPKIProfile, 30, 27, true},
-		{"full", fullKindPKIProfile, 33, 30, false},
+		{"iori-base", unifiedKindPKIProfile, 28, 25, false},
+		{"iori-database", databaseKindPKIProfile, 29, 26, false},
+		{"iori-database-with-jobs", databaseKindPKIProfile, 29, 26, true},
+		{"full", fullKindPKIProfile, 32, 29, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			steps, want := kindPKIInstallationFixture(t, tc.profile, tc.nativeJobs)
