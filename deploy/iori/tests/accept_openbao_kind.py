@@ -170,6 +170,9 @@ CATALOG_AUDIT_FIELDS = {"eventId", "operationId", "requestId", "eventAt", "subje
                         "outcome", "revision", "assignmentGeneration", "address"}
 REGISTRATION_BUDGET = 250
 REGISTRATION_DELAYS = (2, 5, 10)
+WORKLOAD_RECOVERY_NOTICE = re.compile(
+    rb"Iori registration stage=workload phase=(recover|verify) http=(0|[1-5][0-9]{2}) retry=false"
+)
 REGISTRATION_NOTICE = re.compile(
     rb"Iori registration stage=(application|environment|workload) phase=(register|confirm|federate|enroll)-(transport|body|response|journal) "
     rb"http=(0|[1-5][0-9]{2}) retry=(true|false)"
@@ -521,6 +524,11 @@ def check_registration_failure(lines, intent):
     # may resume. A lost Kaname workload issuance is never a retry signal.
     if len(lines) not in (2, 3) or (len(lines) == 3 and not REQUEST_ID_NOTICE.fullmatch(lines[2])):
         return
+    recovery = WORKLOAD_RECOVERY_NOTICE.fullmatch(lines[0])
+    if recovery:
+        action, status = recovery.groups()
+        outcome = "no HTTP response" if status == b"0" else f"HTTP {status.decode()}"
+        raise AcceptanceFailure(f"workload registration {action.decode()} failed ({outcome})")
     notice = REGISTRATION_NOTICE.fullmatch(lines[0])
     if notice is None:
         return
@@ -908,7 +916,8 @@ class AdminStream:
 
     def reply(self, timeout=55, *, notices=None, status_read=False, assignment_write=False,
               revision_intent=None, registration_intent=None, catalog_retry=False, catalog_delete_intent=None,
-              include_assignment_request_id=True, spec_validation=False, workload_binding_id=None, reservation_intent=None):
+              include_assignment_request_id=True, spec_validation=False, workload_binding_id=None, reservation_intent=None,
+              recovery_operation=False):
         body = self.reply_body(timeout)
         if reservation_intent is not None:
             return reservation_reply(body, reservation_intent)
@@ -934,6 +943,15 @@ class AdminStream:
             lines = body.splitlines()
         if registration_intent:
             check_registration_failure(lines, registration_intent)
+        elif recovery_operation:
+            # A journal may be created before the failure. Do not infer
+            # permission to repeat an enrollment from a recovered operation.
+            checked = lines
+            if lines and lines[0].startswith(REVISION_INTENT_PREFIX):
+                path = lines[0][len(REVISION_INTENT_PREFIX):]
+                require(REVISION_INTENT_PATH.fullmatch(path), "unexpected recovery journal path")
+                checked = lines[1:]
+            check_registration_failure(checked, None)
         if assignment_write:
             check_assignment_failure(lines, include_request_id=include_assignment_request_id)
         if notices is not None:
@@ -2481,6 +2499,7 @@ class Acceptance:
                     "reservation must specify its expected journal")
         receipt = console.reply(timeout=timeout, notices=notices, assignment_write=assignment_write,
                                 reservation_intent=args[-1] if reservation else None,
+                                recovery_operation=args[:2] == ("resume", "--operation"),
                                 catalog_retry=catalog_retry, catalog_delete_intent=catalog_delete_intent,
                                 spec_validation=args[:2] == ("spec", "validate"),
                                 workload_binding_id=binding_id,

@@ -1578,6 +1578,21 @@ class AdminStreamTest(unittest.TestCase):
                 self.assertEqual(isinstance(error.exception, acceptance.ConfirmationUnavailable), retry)
                 self.assertNotIn("private body", str(error.exception))
 
+    def test_workload_recovery_errors_are_terminal_and_never_echo_the_cause(self):
+        for phase, status in (("recover", "503"), ("verify", "0")):
+            for by_operation in (True, False):
+                with self.subTest(phase=phase, by_operation=by_operation):
+                    stream, writer = self.stream()
+                    prefix = self.revision_intent if by_operation else b""
+                    notice = f"Iori registration stage=workload phase={phase} http={status} retry=false\n".encode()
+                    writer.write(prefix + notice + b"private detail\n" + self.request_id + b"iori> ")
+                    with self.assertRaises(acceptance.AcceptanceFailure) as error:
+                        stream.reply(registration_intent=None if by_operation else "first.intent.json",
+                                     recovery_operation=by_operation, notices=acceptance.COMMAND_NOTICE)
+                    expected = "no HTTP response" if status == "0" else "HTTP " + status
+                    self.assertEqual(str(error.exception), f"workload registration {phase} failed ({expected})")
+                    self.assertNotIsInstance(error.exception, acceptance.ConfirmationUnavailable)
+
     def test_only_classified_registration_failures_can_resume(self):
         retry = b"Iori registration stage=environment phase=confirm-response http=503 retry=true\n"
         failure = b"Iori mutation outcome is unknown\n"
@@ -3336,6 +3351,9 @@ class TeamAccessTest(unittest.TestCase):
         neighbor_reservation = {"operation": {"id": self.neighbor_reservation, "done": True, "principalType": "user",
                                 "principalId": self.first.principal, "createdBy": self.first.principal, "response": {
                                     "environment": self.neighbor_scope}}}
+        neighbor_reservation = (b"Iori intent file /workspace/session/second.intent.json\n"
+                                + b"Iori reservation operation " + self.neighbor_reservation.encode() + b"\n"
+                                + self.frame(neighbor_reservation))
         neighbor_grants = self.project_grant_reply([
             ("iori.operator", self.first.principal, [{"type": "iori.environment", "id": self.neighbor}]),
             ("iori.controller", acceptance.KIND_CONTROLLER, [{"type": "iori.environment", "id": self.neighbor}]),
