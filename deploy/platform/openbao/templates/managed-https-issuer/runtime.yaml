@@ -44,11 +44,9 @@ listener "unix" {
 {{- if ne .Release.Namespace $namespace -}}
   {{- fail "managed-https-issuer requires namespace prt-openbao" -}}
 {{- end -}}
-{{- range $field := list "image" "agentImage" -}}
-  {{- $image := get $runtime $field -}}
-  {{- if not (and (kindIs "string" $image) (regexMatch `^[^@[:space:]]+@sha256:[a-f0-9]{64}$` $image)) -}}
-    {{- fail (printf "iori.platform.openbao.managedHTTPS.runtime.%s must pin an image by sha256 digest" $field) -}}
-  {{- end -}}
+{{- $adapter := include "iori.platform.openbao.adapterImage" . -}}
+{{- if not (and (kindIs "string" $runtime.agentImage) (regexMatch `^[^@[:space:]]+@sha256:[a-f0-9]{64}$` $runtime.agentImage)) -}}
+  {{- fail "runtime.agentImage must pin an image by sha256 digest" -}}
 {{- end -}}
 {{- $idPattern := `^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$` -}}
 {{- $installation := get $runtime "installationId" -}}
@@ -183,7 +181,7 @@ spec:
         {{- end }}
       containers:
         - name: issuer
-          image: {{ $runtime.image | quote }}
+          image: {{ $adapter | quote }}
           imagePullPolicy: IfNotPresent
           command: [/iori-adapter]
           args: [managed-https-issuer, --config, {{ printf "%s/config.json" $configDir | quote }}]

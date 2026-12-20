@@ -107,8 +107,7 @@ class ServiceHooksTest(unittest.TestCase):
                                                 "apiEndpointIp": "172.18.0.2", "apiEndpointPort": 6443})},
         }
         overrides = {
-            "openbao": ["--set-string", f"openbao.ioriAdapterImage={fixture.IMAGE}",
-                        "--set-string", f"runtime.image={fixture.IMAGE}", "--set-string", f"runtime.controllerImage={fixture.IMAGE}"],
+            "openbao": ["--set-string", f"openbao.ioriAdapterImage={fixture.IMAGE}"],
             "zot": ["--set-string", f"carrierDigest={cls.digest}"],
             "application-publisher": ["--set-string", f"toolingImage={TOOLING}",
                                       "--set-string", "source.registry=172.18.0.1:30555",
@@ -126,7 +125,9 @@ class ServiceHooksTest(unittest.TestCase):
             chart.write_bytes(data)
             command = ["helm", "template", item.release, str(chart), "--namespace", item.namespace,
                        "--dry-run=server", "--disable-openapi-validation", "--kubeconfig", str(cls.kubeconfig),
-                       "--set-string", f"adapterImage={fixture.IMAGE}", *overrides[item.release]]
+                       *overrides[item.release]]
+            if item.release != "openbao":
+                command.extend(["--set-string", f"adapterImage={fixture.IMAGE}"])
             if item.release == "zot":
                 cls.zot_command = command
             elif item.release == "application-publisher":

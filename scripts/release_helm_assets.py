@@ -382,7 +382,7 @@ KIND_INSTALL_PLAN_SHA256 = {
     75: "6153417cb1082686707757ca29e78070ece274ce66e51f449a280badc9d5fa86",
     76: "6153417cb1082686707757ca29e78070ece274ce66e51f449a280badc9d5fa86",
     77: "8bb16779ff496598ee6ad8140c63f2338a505d8dc5d57a5ca2c0000824b60470",
-    78: "bb9dd61f369cb073ff5557ba93f1fffe3c7a783334f4edd70eddc0e1f3ed7c00",
+    78: "b567c208bce83cc6baebeea58013466123c1d2ea6f9625461ce58d329b6c09f9",
 }
 V60_PLATFORM = "deploy/platform"
 PLATFORM_INSTALLATIONS = f"{V60_PLATFORM}/installations.json"
@@ -523,7 +523,7 @@ V77_PLATFORM_CHARTS = {
 V78_PLATFORM_CHARTS = {
     **V77_PLATFORM_CHARTS,
     "deploy/platform/helm/iori-trust-manager-0.2.0.tgz": "70ccb228fda53d9295d1290a7d061770115f3b5df291b314e60d055e5ed53d68",
-    "deploy/platform/helm/iori-openbao-0.2.0.tgz": "2976eb69afd51dbbffa493efca6fecc881d41ddb6d3c067314d09f974e00abd8",
+    "deploy/platform/helm/iori-openbao-0.2.0.tgz": "e48b5e082da7b84ad62d255d85195a80e416ba74eb882cab73d78a217daa11d8",
     "deploy/platform/helm/iori-cnpg-0.2.0.tgz": "9c71aa23a5f4f583695f78929ecd312cf51d73f4714929865b6805c2260939d9",
     "deploy/platform/helm/iori-zot-0.2.0.tgz": "e82f066c33974e71e6e73721f6901c50a52ac42d2a8edabc9e654f0d0854b33b",
     "deploy/platform/helm/iori-envoy-0.2.0.tgz": "3d97785a42d05cb3701eceb4079ee8da0577254bc0ba077b3e0a241c5bd25c1f",
@@ -531,7 +531,7 @@ V78_PLATFORM_CHARTS = {
     "deploy/platform/helm/iori-kyverno-0.2.0.tgz": "911b4ec2fd0f3cc0b01e2326adfc19d5ce4723b3325d24442cb76fa34c15f916",
     "deploy/platform/helm/iori-kaname-0.2.0.tgz": "1b4849f8997297077ea64426173543ae4b6b9ba31bacac137a6cb16ac8b75e79",
     "deploy/platform/helm/iori-oci-publish-0.2.0.tgz": "804cb48057d7f538dd582d8c565bb47ed9a26cdbfc994f36fc5c7e19e4c5fc96",
-    "deploy/platform/helm/iori-0.2.0.tgz": "e923c399c0a6ffd762e0825ea590ebd95caca521e402d29faf08bbd81ffe5285",
+    "deploy/platform/helm/iori-0.2.0.tgz": "85ab4def952d62019c93124915612f8319dde77c4c055158e03ae1e6ea09e65c",
 }
 PLATFORM_CHARTS_SHA256 = {
     60: V60_PLATFORM_CHARTS,
@@ -649,6 +649,10 @@ MANAGED_HTTPS_ISSUERS_MIGRATION = "20261220213000_managed_https_issuers.sql"
 MANAGED_HTTPS_ISSUERS_MIGRATION_SHA256 = "c3506819b53fb52399f1973b09160e3847d9c9190a60e4122d0773ca18fb1a03"
 CNPG_KIND_WRITER_FENCE_MIGRATION = "20261220214500_cnpg_kind_writer_fence.sql"
 CNPG_KIND_WRITER_FENCE_MIGRATION_SHA256 = "394ccf0397ea440f116064268a02a0f75a1bc1afda13e1299d81886fc1f63fa4"
+CNPG_KIND_WRITER_GUARD_MIGRATION = "20261220220000_cnpg_kind_writer_guard.sql"
+CNPG_KIND_WRITER_GUARD_MIGRATION_SHA256 = "3241ce9a0eda32c12fffdb1019c9608a263e6dfc67c75a004215841a5f2ed99b"
+DATABASE_ENROLLMENT_WITNESSES_MIGRATION = "20261220221000_database_enrollment_witnesses.sql"
+DATABASE_ENROLLMENT_WITNESSES_MIGRATION_SHA256 = "74b25d4b9610298e26d31c5d229dfae4785cee05aac4c87e457ed3a22dc8dc4a"
 V60_TRUST_MANAGER = ("quay.io/jetstack/trust-manager", "783afe31d39f122a811b96ac3aedab9f358488088df21622ae5b057b4a38b5c2")
 V60_HELM_ADDITIONS = (
     "deploy/iori/tests/trust_manager_fixture.py",
@@ -761,9 +765,13 @@ def verify_release_migration_tail(names, digest, version):
                  (MANAGED_HTTPS_ISSUERS_MIGRATION, MANAGED_HTTPS_ISSUERS_MIGRATION_SHA256,
                   "managed HTTPS issuer assignments"),
                  (CNPG_KIND_WRITER_FENCE_MIGRATION, CNPG_KIND_WRITER_FENCE_MIGRATION_SHA256,
-                  "Kind CNPG writer fence"))
+                  "Kind CNPG writer fence"),
+                 (CNPG_KIND_WRITER_GUARD_MIGRATION, CNPG_KIND_WRITER_GUARD_MIGRATION_SHA256,
+                  "Kind CNPG writer guard"),
+                 (DATABASE_ENROLLMENT_WITNESSES_MIGRATION, DATABASE_ENROLLMENT_WITNESSES_MIGRATION_SHA256,
+                  "database enrollment witnesses"))
         missing = ("release requires the previous migration sequence followed by environment withdrawal, "
-                   "installation Job assignments, application image imports, publisher cleanup, managed HTTPS issuer assignments and Kind CNPG writer fence")
+                   "installation Job assignments, application image imports, publisher cleanup, managed HTTPS issuer assignments, Kind CNPG writer fence, Kind CNPG writer guard and database enrollment witnesses")
     if tuple(names[-len(pins):]) != tuple(name for name, _, _ in pins):
         raise ValueError(missing)
     for name, expected, description in pins:

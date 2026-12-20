@@ -1,3 +1,11 @@
+{{- define "iori.platform.openbao.adapterImage" -}}
+{{- $image := .Values.openbao.ioriAdapterImage -}}
+{{- if not (and (kindIs "string" $image) (regexMatch `^[^@[:space:]]+/iori-adapter@sha256:[a-f0-9]{64}$` $image)) -}}
+  {{- fail "openbao.ioriAdapterImage must be pinned by sha256 digest" -}}
+{{- end -}}
+{{- $image -}}
+{{- end -}}
+
 {{- define "iori.platform.openbao.agentHCL" -}}
 log_level = "warn"
 
@@ -77,10 +85,7 @@ template {
 {{- $apiBackend := include "iori.platform.openbao.controlPlaneBackend" $name | mustFromJson -}}
 {{- $consumerTrust := keys (include "iori.trust.distribution" . | mustFromJson) | sortAlpha -}}
 {{- $namespace := "prt-openbao" -}}
-{{- $image := .Values.adapterImage -}}
-{{- if not (and (kindIs "string" $image) (regexMatch `^[^@[:space:]]+@sha256:[a-f0-9]{64}$` $image)) -}}
-  {{- fail "openbao.adapterImage must be pinned by sha256 digest" -}}
-{{- end -}}
+{{- $image := include "iori.platform.openbao.adapterImage" . -}}
 {{- $agentConfig := printf "%s-agent" $name -}}
 {{- $agentConfigPath := "/etc/iori/bao-agent" -}}
 {{- $trustPath := "/etc/iori/openbao-trust" -}}

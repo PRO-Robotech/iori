@@ -330,7 +330,7 @@ V78_PLATFORM_ADDITIONS = (
 def v77_inputs():
     # Recover the sources of the last v77 candidate, including its OpenBao verifier policy.
     previous = archived_inputs(77, {})
-    return checked_inputs(previous, "3ad53bdd659dc332113c0c20423d0b642e8b4bcf8d854fcea7f47bc0647bea93")
+    return checked_inputs(previous, "45c632c3bf77123fd7647e9b23e148394f855be5222efb3bd0e41eed3f92c27e")
 
 
 @cache
@@ -1200,6 +1200,8 @@ class ReleaseComponentsFixture(unittest.TestCase):
     def downgrade_to_v77(self):
         self.assertEqual(self.metadata["version"], 78)
         self.remove_component("iori-notes")
+        self.remove_last_migration(HELM_INVENTORY["DATABASE_ENROLLMENT_WITNESSES_MIGRATION"], "databaseEnrollmentWitnessesSQL")
+        self.remove_last_migration(HELM_INVENTORY["CNPG_KIND_WRITER_GUARD_MIGRATION"], "cnpgKindWriterGuardSQL")
         self.remove_last_migration(HELM_INVENTORY["CNPG_KIND_WRITER_FENCE_MIGRATION"], "cnpgKindWriterFenceSQL")
         self.remove_last_migration(HELM_INVENTORY["MANAGED_HTTPS_ISSUERS_MIGRATION"], "managedHTTPSIssuersSQL")
         self.remove_last_migration(HELM_INVENTORY["APPLICATION_IMAGE_IMPORT_CLEANUP_MIGRATION"], "applicationImageImportCleanupSQL")
@@ -6640,7 +6642,7 @@ class ReleaseComponentsV78Test(ReleaseComponentsFixture):
 
     def test_pins_withdrawal_and_native_job_storage(self):
         self.assertEqual(self.metadata["version"], 78)
-        self.assertEqual(self.metadata["migrations"]["latestVersion"], "20261220214500")
+        self.assertEqual(self.metadata["migrations"]["latestVersion"], "20261220221000")
         self.assert_kaname_migration(V78_KANAME_INSTALLATION, b"20261220130000", [
             b"20261220050000_iori_environment_withdrawal.sql", HELM_INVENTORY["KANAME_NATIVE_MODEL_MIGRATION"],
         ])
@@ -6704,7 +6706,9 @@ class ReleaseComponentsV78Test(ReleaseComponentsFixture):
                 self.update_bundle()
 
     def test_requires_the_v78_migrations_in_order(self):
-        for key, variable in (("CNPG_KIND_WRITER_FENCE_MIGRATION", "cnpgKindWriterFenceSQL"),
+        for key, variable in (("DATABASE_ENROLLMENT_WITNESSES_MIGRATION", "databaseEnrollmentWitnessesSQL"),
+                              ("CNPG_KIND_WRITER_GUARD_MIGRATION", "cnpgKindWriterGuardSQL"),
+                              ("CNPG_KIND_WRITER_FENCE_MIGRATION", "cnpgKindWriterFenceSQL"),
                               ("MANAGED_HTTPS_ISSUERS_MIGRATION", "managedHTTPSIssuersSQL"),
                               ("APPLICATION_IMAGE_IMPORT_CLEANUP_MIGRATION", "applicationImageImportCleanupSQL"),
                               ("APPLICATION_IMAGE_IMPORTS_MIGRATION", "applicationImageImportsSQL"),
@@ -6715,7 +6719,7 @@ class ReleaseComponentsV78Test(ReleaseComponentsFixture):
                 self.update_bundle()
                 result = self.verify()
                 self.assertEqual(result.returncode, 1)
-                self.assertIn("environment withdrawal, installation Job assignments, application image imports, publisher cleanup, managed HTTPS issuer assignments and Kind CNPG writer fence", result.stderr)
+                self.assertIn("environment withdrawal, installation Job assignments, application image imports, publisher cleanup, managed HTTPS issuer assignments, Kind CNPG writer fence, Kind CNPG writer guard and database enrollment witnesses", result.stderr)
 
 
 class SignedArchiveOpenTest(unittest.TestCase):

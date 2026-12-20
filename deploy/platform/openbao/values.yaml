@@ -1,4 +1,3 @@
-adapterImage: ''
 certificateProfile: iori-base
 vaultOrigin: https://openbao.prt-openbao.svc.cluster.local:8200
 certManagerServiceAccount: cert-manager
@@ -8,6 +7,7 @@ runtime:
   clusterId: iori-kind
   stateSize: 1Gi
 openbao:
+  ioriAdapterImage: ''
   fullnameOverride: openbao
   global:
     tlsDisable: false
@@ -203,7 +203,7 @@ openbao:
     extraInitContainers:
       - name: install-openbao-hook
         image: '{{ $image := required "ioriAdapterImage is required" .Values.ioriAdapterImage }}{{ if not (regexMatch `^[^@[:space:]]+@sha256:[a-f0-9]{64}$`
-          $image) }}{{ fail "ioriAdapterImage must be pinned by digest" }}{{ end }}{{ $image }}'
+          $image) }}{{ fail "ioriAdapterImage must be pinned by sha256 digest" }}{{ end }}{{ $image }}'
         imagePullPolicy: IfNotPresent
         args:
           - install-openbao-hook
@@ -226,7 +226,7 @@ openbao:
             readOnly: true
       - name: prepare-openbao-tls
         image: '{{ $image := required "ioriAdapterImage is required" .Values.ioriAdapterImage }}{{ if not (regexMatch `^[^@[:space:]]+@sha256:[a-f0-9]{64}$`
-          $image) }}{{ fail "ioriAdapterImage must be pinned by digest" }}{{ end }}{{ $image }}'
+          $image) }}{{ fail "ioriAdapterImage must be pinned by sha256 digest" }}{{ end }}{{ $image }}'
         imagePullPolicy: IfNotPresent
         args:
           - openbao-tls
@@ -258,7 +258,7 @@ openbao:
     extraContainers:
       - name: openbao-tls
         image: '{{ $image := required "ioriAdapterImage is required" .Values.ioriAdapterImage }}{{ if not (regexMatch `^[^@[:space:]]+@sha256:[a-f0-9]{64}$`
-          $image) }}{{ fail "ioriAdapterImage must be pinned by digest" }}{{ end }}{{ $image }}'
+          $image) }}{{ fail "ioriAdapterImage must be pinned by sha256 digest" }}{{ end }}{{ $image }}'
         imagePullPolicy: IfNotPresent
         args:
           - openbao-tls

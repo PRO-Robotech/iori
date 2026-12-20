@@ -150,7 +150,9 @@ SET LOCAL ROLE iori_owner;
 -- +goose StatementBegin
 DO $guard$
 BEGIN
-    LOCK TABLE iori.database_enrollment_witnesses IN ACCESS EXCLUSIVE MODE NOWAIT;
+    -- Dropping the foreign key also needs the referenced table. Refuse a
+    -- busy environment immediately, before removing functions or state.
+    LOCK TABLE iori.environments, iori.database_enrollment_witnesses IN ACCESS EXCLUSIVE MODE NOWAIT;
     IF EXISTS (SELECT FROM iori.database_enrollment_witnesses) THEN
         RAISE EXCEPTION 'cannot remove persisted database enrollment witnesses' USING ERRCODE = '0A000';
     END IF;

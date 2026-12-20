@@ -322,7 +322,7 @@ class NamespaceChartTests(unittest.TestCase):
                 "--kube-version", "1.37.0"]
         if domain == "envoy":
             args.append("--no-hooks")
-        if domain != "cert-manager" and "adapterImage" not in (values or {}):
+        if domain not in ("cert-manager", "openbao") and "adapterImage" not in (values or {}):
             args.extend(["--set-string", f"adapterImage={IMAGE}"])
         if values:
             inputs = Path(self.work.name) / "overrides.json"
@@ -2537,7 +2537,7 @@ class NamespaceChartTests(unittest.TestCase):
         return self.render("openbao", error=error, values={"certificateProfile": profile,
                                               "openbao": {"ioriAdapterImage": IMAGE, "server": {
                                                   "extraEnvironmentVars": {"IORI_CERTIFICATE_PROFILE": profile}}},
-                                              "runtime": {"image": IMAGE, "controllerImage": IMAGE}, **extra})
+                                              **extra})
 
     def test_openbao_rejects_crossed_certificate_profiles_before_startup(self):
         for server, trust_profile in (("iori-database", "iori-base"), ("iori-base", "iori-database")):

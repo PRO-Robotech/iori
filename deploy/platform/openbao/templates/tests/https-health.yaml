@@ -1,8 +1,5 @@
 {{- $name := "iori-openbao-https-health" -}}
-{{- $image := .Values.adapterImage -}}
-{{- if not (and (kindIs "string" $image) (regexMatch `^[^@[:space:]]+/iori-adapter@sha256:[a-f0-9]{64}$` $image)) -}}
-  {{- fail "OpenBao acceptance requires adapterImage pinned by digest" -}}
-{{- end -}}
+{{- $image := include "iori.platform.openbao.adapterImage" . -}}
 {{- $labels := dict "app.kubernetes.io/name" "openbao-server-test" "app.kubernetes.io/instance" .Release.Name
                     "app.kubernetes.io/component" "acceptance" -}}
 apiVersion: networking.k8s.io/v1

@@ -103,8 +103,7 @@ class OpenBaoBootstrapTest(unittest.TestCase):
         result = subprocess.run([
             "helm", "template", release, str(self.chart), "-n", namespace, "--kube-version", "1.37.0",
             "--dry-run=server", "--disable-openapi-validation", "--kubeconfig", str(self.kubeconfig),
-            "--set-string", f"adapterImage={image}", "--set-string", f"openbao.ioriAdapterImage={fixture.IMAGE}",
-            "--set-string", f"runtime.image={fixture.IMAGE}",
+            "--set-string", f"openbao.ioriAdapterImage={image}",
             *args,
         ], env={**os.environ, "KUBECONFIG": "/dev/null", "KACHO_REMOTE_KUBECONFIG": "/dev/null"},
             text=True, capture_output=True, timeout=40, check=False)
@@ -406,8 +405,8 @@ class OpenBaoBootstrapTest(unittest.TestCase):
                          {"policyName": "managed-https-issuer-status.iori.pro-robotech.io", "validationActions": ["Deny"]})
 
     def test_managed_https_runtime_confines_local_state_and_credentials(self):
-        adapter = "registry.example/iori/adapter@sha256:" + "a" * 64
-        docs = self.render("--set-string", f"runtime.image={adapter}")
+        adapter = "registry.example/iori/iori-adapter@sha256:" + "b" * 64
+        docs = self.render(image=adapter)
         name = "iori-managed-https-issuer-owner"
         cfg_dir = "/etc/iori/managed-https"
         data = docs["ConfigMap", name]["data"]
@@ -457,6 +456,12 @@ class OpenBaoBootstrapTest(unittest.TestCase):
                     "allowPrivilegeEscalation": False, "readOnlyRootFilesystem": True, "capabilities": {"drop": ["ALL"]},
                 })
         self.assertEqual(owner["image"], adapter)
+        for kind, workload in (("StatefulSet", "openbao"), ("Deployment", "openbao-platform-controller")):
+            spec = docs[kind, workload]["spec"]["template"]["spec"]
+            adapters = [c["image"] for c in spec.get("initContainers", []) + spec["containers"]
+                        if "/iori-adapter@" in c["image"]]
+            self.assertTrue(adapters)
+            self.assertEqual(set(adapters), {adapter})
         self.assertEqual(owner["command"], ["/iori-adapter"])
         self.assertEqual(owner["args"], ["managed-https-issuer", "--config", cfg_dir + "/config.json"])
         self.assertCountEqual([m["name"] for m in owner["volumeMounts"]], [
@@ -580,10 +585,10 @@ class OpenBaoBootstrapTest(unittest.TestCase):
                 self.render(error="requires exactly one Ready IPv4 backend")
 
     def test_managed_https_requires_pinned_runtime_images(self):
-        for field, value in (("image", ""), ("agentImage", "openbao:latest")):
-            with self.subTest(image=field):
-                self.render("--set-string", f"runtime.{field}={value}",
-                            error=f"runtime.{field} must pin an image by sha256 digest")
+        self.render(image="registry.example/iori/iori-controller@sha256:" + "b" * 64,
+                    error="openbao.ioriAdapterImage must be pinned by sha256 digest")
+        self.render("--set-string", "runtime.agentImage=openbao:latest",
+                    error="runtime.agentImage must pin an image by sha256 digest")
 
     def test_managed_https_admission_uses_pinned_api_server_cel(self):
         docs = self.render()
