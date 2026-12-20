@@ -157,6 +157,14 @@ func showHelp(args []string, mode helpMode, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "An absent claim is shown separately. The API checks access when you request a resource.")
 	case "deploy":
 		fmt.Fprintln(stdout, "Validate the spec before deployment. Save an intent file to resume the same request after an interruption.")
+		fmt.Fprintln(stdout, "Use --if-empty for the first revision in an environment. If another write wins, recover the original intent or use a different destination.")
+		fmt.Fprintln(stdout, "Use --if-revision N to require the exact existing base before sending a change.")
+	case "copy":
+		fmt.Fprintln(stdout, "Reserve a new environment or application from an exact source revision. For an application, select the environment to place first with --from-env. Copy other environments individually.")
+		fmt.Fprintln(stdout, "For Kaname registration use the destination grants and resume with the original reservation. Save its operation ID before closing the console.")
+		fmt.Fprintln(stdout, "After registration and assignment, use --into and --out-file to prepare a private declaration. Explicitly select --reuse-image and --copy-command for reviewed source fields, or supply destination fields in --connections.")
+		fmt.Fprintln(stdout, "Then use deploy --if-empty --wait with that file. Use a new route, Secret and Config bindings, database orders and Job run key where required.")
+		fmt.Fprintln(stdout, "If you already prepared the destination in a separate revision, pass its number with --if-revision to both copy and deploy.")
 	case "stop", "start":
 		fmt.Fprintln(stdout, "Change the current ordinary worker or web declaration while retaining its configured replica count. Use --revision N to require a specific current revision.")
 		fmt.Fprintln(stdout, "The command waits for the saved revision by default. Stop confirms that its Pods are gone. Start confirms Ready on the restored revision.")

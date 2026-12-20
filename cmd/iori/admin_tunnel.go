@@ -385,11 +385,11 @@ func validAdminTunnelFile(workspace, path string) bool {
 // Keep the default name in the same namespace as explicit console files.
 // The journal still enforces exclusive creation, owner identity, and mode.
 func setAttachedIntent(workspace string, cmd *command) {
-	if cmd.intentFile != "" || workspace == "" {
+	if cmd.intentFile != "" || workspace == "" || (cmd.name == "copy" && cmd.copy.targetEnv != "") {
 		return
 	}
 	switch cmd.name {
-	case "app create", "env create", "env assign", "deploy", "rollback", "promote",
+	case "copy", "app create", "env create", "env assign", "deploy", "rollback", "promote",
 		"secret create", "secret update", "secret delete", "config create", "config update", "config delete":
 		cmd.intentFile = filepath.Join(workspace, "intent-"+rand.Text()+".intent.json")
 	}
@@ -420,7 +420,7 @@ func runAttachedAdminCommand(ctx context.Context, args []string, stdout, stderr 
 		return 2
 	}
 	setAttachedIntent(adminTunnelWorkspace(ctx), &cmd)
-	for _, path := range []string{cmd.specFile, cmd.intentFile, cmd.preconditionFile, cmd.valuesFile, cmd.outFile} {
+	for _, path := range []string{cmd.specFile, cmd.intentFile, cmd.preconditionFile, cmd.valuesFile, cmd.outFile, cmd.copy.connections} {
 		if !validAdminTunnelFile(adminTunnelWorkspace(ctx), path) {
 			fmt.Fprintln(stderr, "The attached console uses files in the current session only.")
 			return 2

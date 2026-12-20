@@ -82,12 +82,17 @@ func parseRegistrationCommand(cmd *command, flags *commandFlags, args []string) 
 }
 
 func reserve(ctx context.Context, session profileSession, cmd command, stderr io.Writer) (mutationResult, error) {
+	result, _, err := reserveWithRecord(ctx, session, cmd, stderr)
+	return result, err
+}
+
+func reserveWithRecord(ctx context.Context, session profileSession, cmd command, stderr io.Writer) (mutationResult, cliintent.Record, error) {
 	if driver := session.nativeRegistration; driver != nil {
 		if driver.unavailable != nil {
-			return mutationResult{}, driver.unavailable
+			return mutationResult{}, cliintent.Record{}, driver.unavailable
 		}
 		if cmd.name == "app create" && driver.workloadIdentityErr != nil {
-			return mutationResult{}, driver.workloadIdentityErr
+			return mutationResult{}, cliintent.Record{}, driver.workloadIdentityErr
 		}
 	}
 	write := cmd.reservation
@@ -97,25 +102,26 @@ func reserve(ctx context.Context, session profileSession, cmd command, stderr io
 		var err error
 		write, err = ioriclient.PrepareReservation(input)
 		if err != nil {
-			return mutationResult{}, err
+			return mutationResult{}, cliintent.Record{}, err
 		}
 	}
 	journal, err := cliintent.CreateReservation(ctx, cmd.intentFile, session.client.Origin(), session.actor, write)
 	if err != nil {
-		return mutationResult{}, err
+		return mutationResult{}, cliintent.Record{}, err
 	}
 	defer journal.Close()
 	if err := bindNativeRegistration(session.nativeRegistration, journal); err != nil {
-		return mutationResult{}, err
+		return mutationResult{}, journal.Record(), err
 	}
 	result, err := applyReservation(ctx, session, journal, write, stderr)
 	if cmd.reserveOnly {
 		if result.operation != nil {
 			reportReservationGuidance(ctx, stderr, journal, err)
 		}
-		return result, err
+		return result, journal.Record(), err
 	}
-	return completeReservation(ctx, session, journal, result, err, stderr)
+	result, err = completeReservation(ctx, session, journal, result, err, stderr)
+	return result, journal.Record(), err
 }
 
 func applyReservation(ctx context.Context, session profileSession, journal *cliintent.Journal,
@@ -134,13 +140,12 @@ func applyReservation(ctx context.Context, session profileSession, journal *clii
 		observeFailedAttempt(journal, meta, ioriclient.ErrAmbiguous, stderr)
 		return mutationResult{meta: meta}, ioriclient.ErrAmbiguous
 	}
-	result := mutationResult{operation: op, meta: meta}
+	receipt := cliintent.Receipt{OperationID: op.GetId(), RequestID: meta.RequestID, ReservationTarget: cliintent.TargetFrom(address)}
+	result := mutationResult{operation: op, meta: meta, reservation: &receipt}
 	if write.Input().RecoveryProfile != "" {
 		fmt.Fprintln(stderr, "Iori reservation operation", op.GetId())
 	}
-	return result, journal.SaveReceipt(cliintent.Receipt{
-		OperationID: op.GetId(), RequestID: meta.RequestID, ReservationTarget: cliintent.TargetFrom(address),
-	})
+	return result, journal.SaveReceipt(receipt)
 }
 
 func resumeReservation(ctx context.Context, session profileSession, journal *cliintent.Journal,
@@ -157,8 +162,10 @@ func completeReservation(ctx context.Context, session profileSession, journal *c
 	result mutationResult, err error, stderr io.Writer,
 ) (mutationResult, error) {
 	accepted := result.operation != nil
+	reservation := result.reservation
 	before := journal.Record().NativeRegistration
 	result, err = finishReservation(ctx, session, journal, result, err)
+	result.reservation = reservation
 	reportNativeRegistrationFailure(stderr, result.meta, err)
 	if accepted && err != nil {
 		reportReservationGuidance(ctx, stderr, journal, err)

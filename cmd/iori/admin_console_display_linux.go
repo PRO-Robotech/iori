@@ -12,7 +12,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/spec"
 )
 
-const adminConsoleVerbs = "help --help -h exit put get describe wait top account member grant auth app env spec operation status logs deploy rollback promote resume secret config image web project workload audit"
+const adminConsoleVerbs = "help --help -h exit put get describe wait top account member grant auth app env copy spec operation status logs deploy rollback promote resume secret config image web project workload audit"
 const adminConsoleSubcommands = "create status invite revoke login list get assign validate history show update delete import grant probe resume --help -h"
 const adminConsoleGetResources = "account accounts member project projects grant grants app apps application applications env envs environment environments assignment revision revisions database databases db secret secrets config configs"
 
@@ -97,6 +97,11 @@ func adminConsoleVisiblePrefix(line []byte) int {
 				return offset
 			}
 			resource = word
+		case verb == "copy" && resource == "":
+			if !adminConsoleValue(word, "copy-source", partial) {
+				return offset
+			}
+			resource = word
 		case verb == "grant" && resource == "revoke" && !grantBindingSeen:
 			id, qualified := strings.CutPrefix(word, "grant/")
 			if !ids.IsValid(id, "acb") {
@@ -147,6 +152,26 @@ func adminConsoleEchoFlag(verb, subcommand, flag string, partial bool) (string, 
 		case adminConsoleWord(flag, "--timeout", partial):
 			return "duration", true
 		}
+	}
+	if verb == "copy" {
+		switch name {
+		case "to":
+			return "copy-parent", true
+		case "from-env", "into":
+			return "env-ref", true
+		case "if-revision":
+			return "number", true
+		case "name", "env-name", "intent-file", "connections", "out-file":
+			return "hidden", true
+		case "reserve-only", "reuse-image", "copy-command":
+			return "", true
+		}
+	}
+	if verb == "deploy" && adminConsoleWord(flag, "--if-empty", partial) {
+		return "", true
+	}
+	if verb == "deploy" && adminConsoleWord(flag, "--if-revision", partial) {
+		return "number", true
 	}
 	if verb == "logs" && adminConsoleWord(flag, "--source", partial) {
 		return "log-source", true
@@ -281,6 +306,10 @@ func adminConsoleValue(word, kind string, partial bool) bool {
 		prefix := resource + "/"
 		return partial && strings.HasPrefix(prefix, word) ||
 			adminConsoleValue(strings.TrimPrefix(word, prefix), adminConsoleResourceID(resource), partial)
+	case "copy-source":
+		return adminConsoleValue(word, "app-ref", partial) || adminConsoleValue(word, "env-ref", partial)
+	case "copy-parent":
+		return adminConsoleValue(word, "app-ref", partial) || adminConsoleValue(word, "project-ref", partial)
 	case "grant-user":
 		return ids.IsValid(resourceArgument("member", word), "usr")
 	case "grant-role":

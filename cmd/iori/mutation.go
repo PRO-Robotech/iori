@@ -34,6 +34,7 @@ type mutationResult struct {
 	operation     *operation.Operation
 	receipt       *ioriv1.ReplaceSpecReceipt
 	vaultReceipt  *ioriv1.VaultItemMutationReceipt
+	reservation   *cliintent.Receipt
 	meta          ioriclient.ResponseMeta
 	waitCondition cliwait.Condition
 }
@@ -146,6 +147,12 @@ func deploy(ctx context.Context, session profileSession, cmd command, spec *iori
 		environment := view.GetEnvironment()
 		if environment.GetRegistration() != "confirmed" {
 			return result, errors.New("Iori deploy requires a confirmed environment")
+		}
+		if cmd.ifEmpty && view.GetSpecState() != "absent" {
+			return result, errCopyConflict
+		}
+		if cmd.baseRevision > 0 && view.GetCurrent().GetRevision() != cmd.baseRevision {
+			return result, errCopyBaseChanged
 		}
 		address = &ioriv1.EnvironmentAddress{
 			AccountId: environment.GetAccountId(), ProjectId: environment.GetProjectId(),
@@ -352,7 +359,7 @@ func mutationExitCode(err error) int {
 	switch {
 	case errors.Is(err, cliintent.ErrIdentityMismatch):
 		return 3
-	case errors.Is(err, errSavedConflict), errors.Is(err, errWorkloadStateBase):
+	case errors.Is(err, errSavedConflict), errors.Is(err, errWorkloadStateBase), errors.Is(err, errCopyConflict), errors.Is(err, errCopyBaseChanged):
 		return 6
 	case errors.Is(err, errPrecondition), errors.Is(err, errResumeSource), errors.Is(err, errUnsupportedKind),
 		errors.Is(err, errRollbackPlan), errors.Is(err, errPromotionPlan), errors.Is(err, errWorkloadState),

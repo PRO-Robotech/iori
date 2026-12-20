@@ -64,6 +64,9 @@ const usage = `Usage:
   iori app create --project ID [--name NAME] [--env-name NAME] [--intent-file PATH] [--reserve-only]
   iori image import --app APP_ID --source REGISTRY:PORT/iori/imports/NAME@sha256:DIGEST
   iori env create --app ID [--name NAME] [--intent-file PATH] [--reserve-only]
+  iori copy env/SOURCE --revision N --to app/DEST --name NAME [--intent-file PATH] [--reserve-only] [-o table|name|json]
+  iori copy app/SOURCE --from-env env/SOURCE_ENV --revision N --to project/DEST --name NAME [--env-name NAME] [--intent-file PATH] [--reserve-only] [-o table|name|json]
+  iori copy env/SOURCE --revision N --into env/DEST --out-file PATH [--if-revision N] [--reuse-image] [--copy-command] [--connections FILE] [-o table|name|json]
   iori env assign --env ID --controller ID --expected-generation N [--intent-file PATH]
   iori spec validate --env ID --spec FILE
   iori spec history --env ID [--page-size N] [--page-token TOKEN]
@@ -78,7 +81,7 @@ const usage = `Usage:
   iori status env/ENV_ID [--revision N] [--watch --timeout 10m] [-o table|wide|json]
   iori status --env ENV_ID [--revision N] [--watch --timeout 10m] [-o table|wide|json]
 ` + logsUsage + `
-  iori deploy --env ID --spec FILE [--intent-file PATH] [--write-precondition-file PATH] [--wait --timeout 10m]
+  iori deploy --env ID --spec FILE [--intent-file PATH] [--if-empty | --if-revision N | --write-precondition-file PATH] [--wait --timeout 10m]
   iori stop env/ENV_ID [--revision N] [--intent-file PATH] [--wait=false] [--timeout 10m]
   iori start env/ENV_ID [--revision N] [--intent-file PATH] [--wait=false] [--timeout 10m]
   iori rollback --env ID --to N [--intent-file PATH] [--wait --timeout 10m]
@@ -115,14 +118,15 @@ type command struct {
 	reservation                                                              ioriclient.ReservationWrite
 	assignment                                                               ioriclient.AssignmentWrite
 	catalogPage                                                              ioriclient.CatalogPage
-	rollbackTo, sourceRevision, vaultVersion                                 int64
+	rollbackTo, sourceRevision, baseRevision, vaultVersion                   int64
 	pageSize                                                                 int
 	watch, wait, includeValues                                               bool
-	reserveOnly                                                              bool
+	reserveOnly, ifEmpty                                                     bool
 	timeout                                                                  time.Duration
 	login                                                                    loginOptions
 	logs                                                                     logOptions
 	imageImport                                                              imageImportOptions
+	copy                                                                     copyOptions
 	teamAccount, teamGrantRole                                               string
 	teamGrantTarget                                                          ioriclient.ProjectObserverTarget
 	expectedAccount                                                          string
@@ -216,6 +220,8 @@ func runParsedCommand(ctx context.Context, cmd command, stdout, stderr io.Writer
 		return runLogs(ctx, cmd, stdout, stderr)
 	case "image import":
 		return runImageImport(ctx, cmd, stdout, stderr)
+	case "copy":
+		return runCopy(ctx, cmd, stdout, stderr)
 	case "deploy", "rollback", "promote", "stop", "start", "resume", "app create", "env create", "env assign":
 		return runMutation(ctx, cmd, stdout, stderr)
 	case "secret list", "config list", "secret get", "config get", "secret read":
@@ -375,7 +381,7 @@ func parseCommand(args []string) (command, error) {
 	flags.StringVar(&cmd.profile, "profile", profile, "Iori profile")
 	defaultOutput := "json"
 	switch cmd.name {
-	case "top", "account create", "account status", "member invite", "member status", "grant create", "grant revoke", "auth status", "project create", "project status":
+	case "top", "copy", "account create", "account status", "member invite", "member status", "grant create", "grant revoke", "auth status", "project create", "project status":
 		defaultOutput = "table"
 	}
 	flags.StringVar(&cmd.output, "output", defaultOutput, "output format")
@@ -387,6 +393,8 @@ func parseCommand(args []string) (command, error) {
 		return parseTop(&cmd, flags, args)
 	case "status":
 		return parseStatus(&cmd, flags, args)
+	case "copy":
+		return parseCopy(&cmd, flags, args)
 	case "stop", "start":
 		return parseWorkloadState(&cmd, flags, args)
 	case "grant create", "grant revoke":
@@ -461,6 +469,8 @@ func parseCommand(args []string) (command, error) {
 		case "deploy":
 			flags.StringVar(&cmd.specFile, "spec", "", "declaration file")
 			flags.StringVar(&cmd.preconditionFile, "write-precondition-file", "", "trusted write precondition file")
+			flags.BoolVar(&cmd.ifEmpty, "if-empty", false, "write the first declaration only")
+			singleStringFlag(flags, "if-revision", &cmd.revision)
 		case "resume":
 			flags.StringVar(&cmd.operationID, "operation", "", "Iori registration reservation operation ID")
 		case "rollback":
@@ -524,6 +534,17 @@ func parseCommand(args []string) (command, error) {
 	}
 	if cmd.timeout < 0 {
 		return cmd, flags.argumentError("--timeout must be nonnegative")
+	}
+	if cmd.name == "deploy" {
+		if cmd.revision != "" {
+			cmd.baseRevision = parseRevisionNumber(cmd.revision)
+			if cmd.baseRevision == 0 {
+				return cmd, flags.argumentError("--if-revision requires a positive revision")
+			}
+		}
+		if (cmd.ifEmpty && cmd.baseRevision > 0) || ((cmd.ifEmpty || cmd.baseRevision > 0) && cmd.preconditionFile != "") {
+			return cmd, flags.argumentError("choose one of --if-empty, --if-revision or --write-precondition-file")
+		}
 	}
 	if cmd.name == "resume" && cmd.operationID != "" &&
 		(cmd.intentFile != "" || cmd.wait || !ids.IsValid(cmd.operationID, "ior")) {

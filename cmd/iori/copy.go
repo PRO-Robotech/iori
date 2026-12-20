@@ -1,0 +1,384 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"google.golang.org/protobuf/proto"
+
+	"github.com/PRO-Robotech/iori/internal/cliintent"
+	"github.com/PRO-Robotech/iori/internal/clispec"
+	"github.com/PRO-Robotech/iori/internal/ioriclient"
+	"github.com/PRO-Robotech/iori/internal/jwsv1"
+	"github.com/PRO-Robotech/iori/internal/spec"
+	"github.com/PRO-Robotech/iori/internal/trustedfile"
+	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
+)
+
+type copyOptions struct {
+	sourceApp, sourceEnv, targetEnv string
+	connections                     string
+	reuseImage, copyCommand         bool
+}
+
+var (
+	errCopyInput       = errors.New("cannot prepare the Iori copy")
+	errCopyConflict    = errors.New("destination environment already has a revision. Choose a new environment")
+	errCopyBaseChanged = errors.New("destination no longer has the revision requested by --if-revision. Read its current revision before proceeding")
+)
+
+func parseCopy(cmd *command, flags *commandFlags, args []string) (command, error) {
+	var fromEnv, to, into, name, envName, baseRevision string
+	singleStringFlag(flags, "from-env", &fromEnv)
+	singleStringFlag(flags, "to", &to)
+	singleStringFlag(flags, "into", &into)
+	singleStringFlag(flags, "name", &name)
+	singleStringFlag(flags, "env-name", &envName)
+	singleStringFlag(flags, "revision", &cmd.revision)
+	singleStringFlag(flags, "if-revision", &baseRevision)
+	singleStringFlag(flags, "intent-file", &cmd.intentFile)
+	singleStringFlag(flags, "out-file", &cmd.outFile)
+	singleStringFlag(flags, "connections", &cmd.copy.connections)
+	flags.BoolVar(&cmd.reserveOnly, "reserve-only", false, "return the new resource IDs for Kaname registration")
+	flags.BoolVar(&cmd.copy.reuseImage, "reuse-image", false, "reuse the source image if the destination can use its repository")
+	flags.BoolVar(&cmd.copy.copyCommand, "copy-command", false, "copy source command and args into the private file")
+	positionals, err := flags.parseArgs(args, true)
+	if err != nil {
+		return *cmd, err
+	}
+	if err := flags.validateOutput(cmd.output, "table", "name", "json"); err != nil {
+		return *cmd, err
+	}
+	if len(positionals) == 1 {
+		positionals = strings.Split(positionals[0], "/")
+	}
+	if len(positionals) != 2 {
+		return *cmd, flags.argumentError("use a single source env/ID or app/ID")
+	}
+	switch getResourceKind(positionals[0]) {
+	case "app":
+		cmd.copy.sourceApp = positionals[1]
+		cmd.copy.sourceEnv = resourceArgument("env", fromEnv)
+		if !jwsv1.ValidApplicationID(cmd.copy.sourceApp) || !jwsv1.ValidEnvironmentID(cmd.copy.sourceEnv) {
+			return *cmd, flags.argumentError("copy app requires an application ID and --from-env env/ID")
+		}
+	case "env":
+		cmd.copy.sourceEnv = positionals[1]
+		if !jwsv1.ValidEnvironmentID(cmd.copy.sourceEnv) || fromEnv != "" || envName != "" {
+			return *cmd, flags.argumentError("copy env requires env/ID and uses --name for a new environment")
+		}
+	default:
+		return *cmd, flags.argumentError("use a single source env/ID or app/ID")
+	}
+	cmd.sourceRevision = parseRevisionNumber(resourceArgument("revision", cmd.revision))
+	if cmd.sourceRevision == 0 {
+		return *cmd, flags.argumentError("copy requires an explicit positive --revision")
+	}
+	if baseRevision != "" {
+		cmd.baseRevision = parseRevisionNumber(resourceArgument("revision", baseRevision))
+		if cmd.baseRevision == 0 {
+			return *cmd, flags.argumentError("--if-revision requires a positive destination revision")
+		}
+	}
+	if into != "" {
+		cmd.copy.targetEnv = resourceArgument("env", into)
+		if !jwsv1.ValidEnvironmentID(cmd.copy.targetEnv) || cmd.copy.targetEnv == cmd.copy.sourceEnv || cmd.copy.sourceApp != "" ||
+			to != "" || name != "" || cmd.intentFile != "" || cmd.reserveOnly || cmd.outFile == "" {
+			return *cmd, flags.argumentError("use copy env with a distinct --into env/ID and --out-file PATH to prepare a declaration")
+		}
+		return *cmd, nil
+	}
+	if to == "" || name == "" || cmd.outFile != "" || cmd.copy.connections != "" || cmd.copy.reuseImage || cmd.copy.copyCommand || cmd.baseRevision > 0 {
+		return *cmd, flags.argumentError("use --to and --name to reserve a copy. Use --into and --out-file to prepare its declaration")
+	}
+	input := ioriclient.ReservationInput{Name: name, InitialEnvironmentName: envName}
+	if cmd.copy.sourceApp != "" {
+		input.ProjectID = resourceArgument("project", to)
+	} else {
+		input.ApplicationID = resourceArgument("app", to)
+	}
+	cmd.reservation, err = ioriclient.PrepareReservation(input)
+	return *cmd, err
+}
+
+type copyReport struct {
+	Source                  cliintent.Target `json:"source"`
+	SourceRevision          int64            `json:"sourceRevision"`
+	SourceSpecDigest        string           `json:"sourceSpecDigest"`
+	Destination             cliintent.Target `json:"destination"`
+	DestinationBaseRevision int64            `json:"destinationBaseRevision,omitempty"`
+	Phase                   string           `json:"phase"`
+	ReservationOperationID  string           `json:"reservationOperationId,omitempty"`
+	DatabaseRequests        int              `json:"databaseRequests,omitempty"`
+	Components              []copyComponent  `json:"components,omitempty"`
+}
+
+type copyComponent struct {
+	ComponentID string        `json:"componentId"`
+	CommandArgs bool          `json:"commandArgs,omitempty"`
+	Route       bool          `json:"route,omitempty"`
+	RunKey      bool          `json:"runKey,omitempty"`
+	Bindings    []copyBinding `json:"bindings,omitempty"`
+}
+
+type copyBinding struct {
+	Kind    string `json:"kind"`
+	EnvName string `json:"envName"`
+}
+
+func runCopy(ctx context.Context, cmd command, stdout, stderr io.Writer) int {
+	mode := boundReads
+	if cmd.copy.targetEnv == "" {
+		mode = boundWithRegistration
+	}
+	session, code, err := profileClient(ctx, cmd.profile, mode)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return code
+	}
+	defer session.client.CloseIdleConnections()
+	report, meta, err := executeCopy(ctx, session, cmd, stderr)
+	if err != nil {
+		writeRequestError(stderr, meta, err)
+		var remote *ioriclient.APIError
+		if errors.As(err, &remote) && remote.Reason == "NAME_CONFLICT" {
+			fmt.Fprintln(stderr, "Choose a different destination name and use a new --intent-file. To recover an interrupted reservation, use resume with the original intent.")
+		}
+	}
+	if report.Phase != "" {
+		if writeCopyReport(stdout, cmd, report) != nil {
+			fmt.Fprintln(stderr, "cannot write the Iori copy result")
+			return 1
+		}
+	}
+	switch {
+	case errors.Is(err, errCopyInput):
+		return 2
+	default:
+		return mutationExitCode(err)
+	}
+}
+
+func executeCopy(ctx context.Context, session profileSession, cmd command, stderr io.Writer) (copyReport, ioriclient.ResponseMeta, error) {
+	var report copyReport
+	env, source, meta, err := readCopySource(ctx, session.client, cmd)
+	if err != nil {
+		return report, meta, err
+	}
+	report.Source = copyTarget(env)
+	report.SourceRevision, report.SourceSpecDigest = cmd.sourceRevision, source.Digest
+	if cmd.copy.targetEnv != "" {
+		meta, err = prepareCopy(ctx, session.client, cmd, source.Spec, &report)
+		return report, meta, err
+	}
+	if cmd.copy.sourceApp != "" {
+		cmd.name = "app create"
+		input := cmd.reservation.Input()
+		if input.InitialEnvironmentName == "" {
+			input.InitialEnvironmentName = env.GetName()
+			cmd.reservation, err = ioriclient.PrepareReservation(input)
+			if err != nil {
+				return report, meta, err
+			}
+		}
+	} else {
+		cmd.name = "env create"
+	}
+	result, record, err := reserveWithRecord(ctx, session, cmd, stderr)
+	receipt := record.Receipt
+	if receipt == nil {
+		receipt = result.reservation
+	}
+	if receipt == nil {
+		return report, result.meta, err
+	}
+	report.Destination = receipt.ReservationTarget
+	report.ReservationOperationID = receipt.OperationID
+	report.Phase = "reserved"
+	if err == nil && !cmd.reserveOnly && record.NativeRegistration != nil && record.NativeRegistration.Environment.OperationID != "" &&
+		(record.Kind != cliintent.ReserveApplication || record.NativeRegistration.WorkloadIdentity.EnrollmentOperationID != "") {
+		report.Phase = "registered"
+	}
+	report.DatabaseRequests = len(source.Spec.GetDatabaseRequests())
+	for _, component := range source.Spec.GetComponents() {
+		row := copyComponent{ComponentID: component.GetComponentId(), CommandArgs: component.GetCommand() != nil || component.GetArgs() != nil,
+			Route: component.GetRoute() != nil, RunKey: component.GetKind() == "job"}
+		for _, binding := range component.GetBindings() {
+			row.Bindings = append(row.Bindings, copyBinding{binding.GetKind(), binding.GetEnvName()})
+		}
+		report.Components = append(report.Components, row)
+	}
+	return report, result.meta, err
+}
+
+func readCopySource(ctx context.Context, client *ioriclient.Client, cmd command) (*ioriv1.Environment, spec.Normalized, ioriclient.ResponseMeta, error) {
+	var empty spec.Normalized
+	view, meta, err := client.GetEnvironmentForDisplay(ctx, cmd.copy.sourceEnv)
+	if err != nil {
+		return nil, empty, meta, err
+	}
+	env := view.GetEnvironment()
+	if env.GetRegistration() != "confirmed" {
+		return nil, empty, meta, fmt.Errorf("%w: the source environment must be registered", errCopyInput)
+	}
+	if cmd.copy.sourceApp != "" {
+		app, meta, err := client.GetApplication(ctx, cmd.copy.sourceApp)
+		if err != nil {
+			return nil, empty, meta, err
+		}
+		if app.GetRegistration() != "confirmed" || app.GetId() != env.GetApplicationId() ||
+			app.GetAccountId() != env.GetAccountId() || app.GetProjectId() != env.GetProjectId() {
+			return nil, empty, meta, fmt.Errorf("%w: --from-env must be a registered environment of the source application", errCopyInput)
+		}
+	}
+	snapshot, meta, err := client.GetSpecRevision(ctx, env.GetId(), cmd.sourceRevision)
+	if err != nil {
+		return nil, empty, meta, err
+	}
+	normalized, err := spec.NormalizeV1(snapshot.GetSpec(), snapshot.GetNormalizationVersion())
+	if err != nil || normalized.Digest != snapshot.GetSpecDigest() {
+		return nil, empty, meta, fmt.Errorf("%w: source revision digest could not be verified", errCopyInput)
+	}
+	return env, normalized, meta, nil
+}
+
+func prepareCopy(ctx context.Context, client *ioriclient.Client, cmd command, source *ioriv1.ApplicationSpec, report *copyReport) (ioriclient.ResponseMeta, error) {
+	view, meta, err := client.GetEnvironment(ctx, cmd.copy.targetEnv)
+	if err != nil {
+		return meta, err
+	}
+	env := view.GetEnvironment()
+	if env.GetRegistration() != "confirmed" {
+		return meta, fmt.Errorf("%w: finish registering the destination environment", errCopyInput)
+	}
+	if cmd.baseRevision == 0 && view.GetSpecState() != "absent" {
+		return meta, errCopyConflict
+	}
+	if cmd.baseRevision > 0 && view.GetCurrent().GetRevision() != cmd.baseRevision {
+		return meta, errCopyBaseChanged
+	}
+	var connections *ioriv1.ApplicationSpec
+	if cmd.copy.connections != "" {
+		connections, err = readSpec(cmd.copy.connections)
+		if err != nil {
+			return meta, fmt.Errorf("%w: cannot read --connections as an Iori declaration", errCopyInput)
+		}
+	}
+	declaration, err := clispec.Copy(source, connections, clispec.CopyOptions{
+		AccountID: env.GetAccountId(), ApplicationID: env.GetApplicationId(),
+		ReuseImage: cmd.copy.reuseImage, CopyCommand: cmd.copy.copyCommand,
+	})
+	if err != nil {
+		return meta, fmt.Errorf("%w: %s", errCopyInput, err)
+	}
+	validated, meta, err := client.ValidateSpec(ctx, env.GetId(), declaration)
+	if err != nil {
+		return meta, err
+	}
+	if validated.GetNormalizationVersion() != spec.WriteVersion(declaration) || !proto.Equal(validated.GetSpec(), declaration) {
+		return meta, fmt.Errorf("%w: Iori returned a different validated declaration", errCopyInput)
+	}
+	if err := saveCopySpec(cmd.outFile, declaration); err != nil {
+		return meta, err
+	}
+	report.Destination, report.Phase = copyTarget(env), "prepared"
+	report.DestinationBaseRevision = cmd.baseRevision
+	return meta, nil
+}
+
+func copyTarget(env *ioriv1.Environment) cliintent.Target {
+	return cliintent.Target{AccountID: env.GetAccountId(), ProjectID: env.GetProjectId(),
+		ApplicationID: env.GetApplicationId(), EnvironmentID: env.GetId()}
+}
+
+func saveCopySpec(path string, declaration *ioriv1.ApplicationSpec) error {
+	if path == "" || os.IsPathSeparator(path[len(path)-1]) {
+		return fmt.Errorf("%w: invalid --out-file path", errCopyInput)
+	}
+	path, err := filepath.Abs(path)
+	if err != nil {
+		return fmt.Errorf("%w: invalid --out-file path", errCopyInput)
+	}
+	raw, err := ioriclient.EncodeSpec(declaration)
+	if err != nil {
+		return err
+	}
+	raw = append(raw, '\n')
+	defer clear(raw)
+	err = trustedfile.CreatePrivate(path, raw)
+	if errors.Is(err, trustedfile.ErrExists) {
+		existing, readErr := trustedfile.Read(path, len(raw), true)
+		defer clear(existing)
+		if readErr == nil && bytes.Equal(raw, existing) {
+			return nil
+		}
+		return fmt.Errorf("%w: --out-file already exists with different contents or protections. Choose a new path", errCopyInput)
+	}
+	if err != nil {
+		return fmt.Errorf("%w: cannot save a private declaration in --out-file", errCopyInput)
+	}
+	return nil
+}
+
+func writeCopyReport(out io.Writer, cmd command, report copyReport) error {
+	switch cmd.output {
+	case "json":
+		return json.NewEncoder(out).Encode(report)
+	case "name":
+		if cmd.copy.sourceApp != "" {
+			_, err := fmt.Fprintln(out, "app/"+report.Destination.ApplicationID)
+			return err
+		}
+		_, err := fmt.Fprintln(out, "env/"+report.Destination.EnvironmentID)
+		return err
+	}
+	var result strings.Builder
+	fmt.Fprintf(&result, "%s env/%s in app/%s from env/%s revision %d\n", report.Phase, report.Destination.EnvironmentID,
+		report.Destination.ApplicationID, report.Source.EnvironmentID, report.SourceRevision)
+	if report.ReservationOperationID != "" {
+		fmt.Fprintln(&result, "Reservation operation", report.ReservationOperationID)
+	}
+	switch report.Phase {
+	case "reserved":
+		fmt.Fprintf(&result, "Finish registration with the original grants and resume --operation %s.\n", report.ReservationOperationID)
+	case "registered":
+		fmt.Fprintln(&result, "Assign the destination controller, then use copy env/SOURCE --into env/DESTINATION to prepare its declaration.")
+	case "prepared":
+		if report.DestinationBaseRevision > 0 {
+			fmt.Fprintf(&result, "The private declaration is ready for deploy --if-revision %d.\n", report.DestinationBaseRevision)
+		} else {
+			fmt.Fprintln(&result, "The private declaration is ready for deploy --if-empty.")
+		}
+	}
+	for _, component := range report.Components {
+		fmt.Fprintf(&result, "Component %s needs a destination image choice", component.ComponentID)
+		if component.CommandArgs {
+			fmt.Fprint(&result, ", command and args confirmation")
+		}
+		if component.Route {
+			fmt.Fprint(&result, ", a destination route")
+		}
+		if component.RunKey {
+			fmt.Fprint(&result, ", a new Job run key")
+		}
+		for _, binding := range component.Bindings {
+			fmt.Fprintf(&result, ", %s binding %s", binding.Kind, binding.EnvName)
+		}
+		fmt.Fprintln(&result, ".")
+	}
+	if report.DatabaseRequests != 0 {
+		fmt.Fprintf(&result, "Prepare %d new database orders in the destination.\n", report.DatabaseRequests)
+	}
+	_, err := io.WriteString(out, result.String())
+	return err
+}
