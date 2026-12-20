@@ -16,7 +16,7 @@ import tarfile
 
 HELM_INVENTORY = runpy.run_path(str(Path(__file__).resolve().with_name("release_helm_assets.py")))
 PLATFORM_CHARTS = runpy.run_path(str(Path(__file__).resolve().with_name("release_namespace_charts.py")))
-RELEASE_VERSION = 71
+RELEASE_VERSION = 72
 HELM_ASSETS = HELM_INVENTORY["helm_assets_for_version"](RELEASE_VERSION)
 HELM_EXECUTABLES = (*HELM_INVENTORY["HELM_EXECUTABLES"], *HELM_INVENTORY.get("V38_HELM_EXECUTABLES", ()))
 
@@ -206,9 +206,6 @@ def copy_migrations(source, bundle):
     embedded = sorted(re.findall(r"^//go:embed migrations/(\d{14}_[a-z0-9_]+\.sql)$", migration_source, re.MULTILINE))
     if not embedded or len(set(name[:14] for name in embedded)) != len(embedded):
         raise ValueError("Expected uniquely versioned embedded migrations")
-    scope_migration = HELM_INVENTORY["DATABASE_ORDER_SCOPE_PROVIDER_MIGRATION"]
-    if embedded[-1] != scope_migration:
-        raise ValueError("Expected the database order scope provider migration as the latest embedded migration")
     (bundle / "migrations").mkdir()
     files = [
         {
@@ -217,8 +214,8 @@ def copy_migrations(source, bundle):
         }
         for name in embedded
     ]
-    if files[-1]["sha256"] != HELM_INVENTORY["DATABASE_ORDER_SCOPE_PROVIDER_MIGRATION_SHA256"]:
-        raise ValueError(f"unexpected database order scope provider migration digest: {scope_migration}")
+    digests = {name: entry["sha256"] for name, entry in zip(embedded, files, strict=True)}
+    HELM_INVENTORY["verify_release_migration_tail"](embedded, digests.get, RELEASE_VERSION)
     return {
         "latestVersion": files[-1]["version"],
         "files": files,

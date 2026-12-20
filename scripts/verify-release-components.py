@@ -138,6 +138,7 @@ IMAGES = {
     69: (*V32_IMAGES, "iori-admin"),
     70: (*V32_IMAGES, "iori-admin"),
     71: (*V32_IMAGES, "iori-admin"),
+    72: (*V32_IMAGES, "iori-admin"),
 }
 V7_NATIVE_COMPONENTS = ("iori", "iori-admin", "iori-launch")
 V17_NATIVE_COMPONENTS = (*V7_NATIVE_COMPONENTS, "iori-runtime-guard")
@@ -193,6 +194,7 @@ NATIVE_COMPONENTS = {
     69: ("iori", "iori-launch", "iori-runtime-guard"),
     70: ("iori", "iori-launch", "iori-runtime-guard"),
     71: ("iori", "iori-launch", "iori-runtime-guard"),
+    72: ("iori", "iori-launch", "iori-runtime-guard"),
 }
 KANAME_CONTRACTS = {
     "kanameCatalog": "contracts/kaname-catalog.iam.yaml",
@@ -594,11 +596,10 @@ def verify_migrations(root, migrations, checksums, version):
     if version >= 52:
         require(VAULT_HUMAN_PROJECTION_MIGRATION in expected, "release requires the Vault human projection migration")
     if version >= 62:
-        scope_migration = HELM_INVENTORY["DATABASE_ORDER_SCOPE_PROVIDER_MIGRATION"]
-        require(expected[-1][0] == scope_migration,
-                "release requires the database order scope provider as the latest embedded migration")
-        require(checksums.get(f"migrations/{scope_migration}") == HELM_INVENTORY["DATABASE_ORDER_SCOPE_PROVIDER_MIGRATION_SHA256"],
-                f"unexpected database order scope provider migration digest: {scope_migration}")
+        names = [name for name, _ in expected]
+        HELM_INVENTORY["verify_release_migration_tail"](
+            names, lambda name: checksums.get(f"migrations/{name}"), version,
+        )
         migration_paths = {f"migrations/{filename}" for filename, _ in expected}
         require(migration_paths == {path for path in checksums if path.startswith("migrations/")},
                 "unexpected release migration inventory")
