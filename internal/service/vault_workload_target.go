@@ -21,7 +21,7 @@ import (
 func (s *Service) ReadVaultWorkloadTarget(ctx context.Context, address store.Address,
 	componentID, targetID string,
 ) (*ioriv1.ControllerTarget, error) {
-	return s.readVaultWorkloadTarget(ctx, address, componentID, targetID, nil, false)
+	return s.readVaultWorkloadTarget(ctx, address, componentID, targetID, nil, workloadACLTarget)
 }
 
 // ReadInstallationVaultWorkloadTarget rechecks the exact current assignment
@@ -32,7 +32,7 @@ func (s *Service) ReadInstallationVaultWorkloadTarget(ctx context.Context, pin V
 	if !pin.valid() || !validInstallationWorkloadProject(address) {
 		return nil, apierror.NotFound()
 	}
-	return s.readVaultWorkloadTarget(ctx, address, componentID, pin.TargetID, &pin, false)
+	return s.readVaultWorkloadTarget(ctx, address, componentID, pin.TargetID, &pin, workloadACLTarget)
 }
 
 // ReadInstallationDatabaseTarget is reserved for the metadata broker. A
@@ -44,14 +44,22 @@ func (s *Service) ReadInstallationDatabaseTarget(ctx context.Context, pin VaultW
 	if !pin.valid() || !validInstallationWorkloadProject(address) || address.AccountID == pin.ControllerHomeAccountID {
 		return nil, apierror.NotFound()
 	}
-	return s.readVaultWorkloadTarget(ctx, address, componentID, pin.TargetID, &pin, true)
+	return s.readVaultWorkloadTarget(ctx, address, componentID, pin.TargetID, &pin, workloadDatabaseTarget)
 }
 
+type vaultWorkloadTargetUse uint8
+
+const (
+	workloadACLTarget vaultWorkloadTargetUse = iota
+	workloadDatabaseTarget
+	workloadJobTarget
+)
+
 func (s *Service) readVaultWorkloadTarget(ctx context.Context, address store.Address, componentID, targetID string,
-	pin *VaultWorkloadInstallation, database bool,
+	pin *VaultWorkloadInstallation, use vaultWorkloadTargetUse,
 ) (*ioriv1.ControllerTarget, error) {
 	if !s.AssignmentsEnabled() || !validApplicationAddress(applicationAddress(address), address.ApplicationID) ||
-		!environmentIDPattern.MatchString(address.EnvironmentID) || !jwsv1.ValidID(componentID) || !jwsv1.ValidID(targetID) {
+		!environmentIDPattern.MatchString(address.EnvironmentID) || (use != workloadJobTarget && !jwsv1.ValidID(componentID)) || !jwsv1.ValidID(targetID) {
 		return nil, apierror.NotFound()
 	}
 	if ctx == nil || ctx.Err() != nil {
@@ -81,11 +89,14 @@ func (s *Service) readVaultWorkloadTarget(ctx context.Context, address store.Add
 		return nil, apierror.Dependency()
 	}
 	target := store.FenceTarget{Kind: "workloads", TargetID: targetID}
+	if use == workloadJobTarget {
+		target.Kind = "jobs"
+	}
 	var controller string
 	if pin == nil {
 		controller = first.Latest.ControllerSubjectID
 	} else {
-		selected, err := pin.selects(first)
+		selected, err := pin.selectsTarget(first, target.Kind)
 		if err != nil || !selected {
 			return nil, err
 		}
@@ -113,7 +124,7 @@ func (s *Service) readVaultWorkloadTarget(ctx context.Context, address store.Add
 		return nil, storageError(err)
 	}
 	if pin != nil && current.Address == address {
-		selected, err := pin.selects(current)
+		selected, err := pin.selectsTarget(current, target.Kind)
 		if err != nil || !selected {
 			return nil, err
 		}
@@ -135,7 +146,10 @@ func (s *Service) readVaultWorkloadTarget(ctx context.Context, address store.Add
 		return nil, nil
 	}
 
-	if database {
+	switch use {
+	case workloadJobTarget:
+		return s.installedJobWorkloadTarget(ctx, current, latest, mode, planState)
+	case workloadDatabaseTarget:
 		return s.databaseWorkloadTarget(ctx, current, latest, mode, planState, componentID)
 	}
 	reply := &ioriv1.ControllerTarget{

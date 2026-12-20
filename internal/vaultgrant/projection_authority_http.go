@@ -196,6 +196,11 @@ func NewProjectionAuthorityHandler(authority *ProjectionAuthority, cfg Projectio
 		} else if routes.ReadDatabaseTarget != nil {
 			return nil, invalid
 		}
+		if (routes.JobTargetID == "") != (routes.ReadJobTarget == nil) ||
+			(routes.JobTargetID != "" && (!jwsv1.ValidID(routes.JobTargetID) || routes.JobTargetID == routes.TargetID ||
+				NativeJobTargetPeer(routes.RuntimeCallerURI, routes.ProofCallerURI) == "")) {
+			return nil, invalid
+		}
 		if capture := routes.QualificationCallerURI; capture != "" {
 			if _, reserved := peers[capture]; reserved || routes.ReadDatabaseTarget == nil || !ownerhttp.ValidPeerURI(capture) {
 				return nil, invalid
@@ -228,8 +233,9 @@ func (h *projectionAuthorityHandler) ServeHTTP(w http.ResponseWriter, r *http.Re
 	}
 	native := h.isNativeWorkloadPeer(peer)
 	targetReader := h.isWorkloadTargetReader(peer)
+	jobReader := h.nativeWorkloads != nil && peer == NativeJobTargetPeer(h.nativeWorkloads.RuntimeCallerURI, h.nativeWorkloads.ProofCallerURI)
 	qualification := h.nativeWorkloads != nil && peer == h.nativeWorkloads.QualificationCallerURI
-	if (targetReader && path != WorkloadTargetPath && path != DatabaseTargetPath) || (qualification && path != DatabaseTargetPath) {
+	if (targetReader && path != WorkloadTargetPath && path != DatabaseTargetPath && path != JobTargetPath) || (qualification && path != DatabaseTargetPath) {
 		projectionAuthorityError(w, http.StatusForbidden)
 		return
 	}
@@ -237,7 +243,7 @@ func (h *projectionAuthorityHandler) ServeHTTP(w http.ResponseWriter, r *http.Re
 	humanPath := humanReconciler && (path == HumanProjectionPath || path == PendingProjectionPath || path == PublishedProjectionPath)
 	humanCandidate := path == ProjectionAuthorityPath && (humanReconciler || h.isHumanProofPeer(peer))
 	if native && path != NativeWorkloadCatalogPath && path != NativeWorkloadHistoryPath && path != RuntimeBindingPath &&
-		path != WorkloadTargetPath && !humanPath && !humanCandidate {
+		path != WorkloadTargetPath && !(jobReader && path == JobTargetPath) && !humanPath && !humanCandidate {
 		projectionAuthorityError(w, http.StatusForbidden)
 		return
 	}
@@ -300,6 +306,15 @@ func (h *projectionAuthorityHandler) ServeHTTP(w http.ResponseWriter, r *http.Re
 			return
 		}
 		if h.nativeWorkloads.ReadDatabaseTarget == nil {
+			http.NotFound(w, r)
+			return
+		}
+	case JobTargetPath:
+		if !jobReader {
+			projectionAuthorityError(w, http.StatusForbidden)
+			return
+		}
+		if h.nativeWorkloads.ReadJobTarget == nil {
 			http.NotFound(w, r)
 			return
 		}
@@ -368,6 +383,8 @@ func (h *projectionAuthorityHandler) ServeHTTP(w http.ResponseWriter, r *http.Re
 		h.serveWorkloadTarget(ctx, w, r.TLS, peer, raw)
 	case DatabaseTargetPath:
 		h.serveDatabaseTarget(ctx, w, r.TLS, raw)
+	case JobTargetPath:
+		h.serveJobTarget(ctx, w, r.TLS, raw)
 	case PublishedProjectionPath:
 		h.servePublishedVersions(ctx, w, r.TLS, peer, raw)
 	case ProjectProjectionPath:
@@ -501,7 +518,7 @@ func projectionAuthorityRequestLimit(path string) int {
 		return maxNativeWorkloadCatalogRequest
 	case RuntimeBindingPath:
 		return maxRuntimeBindingRequest
-	case DatabaseTargetPath, WorkloadTargetPath:
+	case DatabaseTargetPath, WorkloadTargetPath, JobTargetPath:
 		return maxWorkloadTargetRequest
 	default:
 		return maxRoleOwnerRequest

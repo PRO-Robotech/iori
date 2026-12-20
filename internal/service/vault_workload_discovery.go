@@ -48,6 +48,10 @@ func (pin VaultWorkloadInstallation) valid() bool {
 }
 
 func (pin VaultWorkloadInstallation) selects(state store.AssignmentState) (bool, error) {
+	return pin.selectsTarget(state, "workloads")
+}
+
+func (pin VaultWorkloadInstallation) selectsTarget(state store.AssignmentState, kind string) (bool, error) {
 	record := state.Latest
 	if record == nil {
 		return false, nil
@@ -62,7 +66,7 @@ func (pin VaultWorkloadInstallation) selects(state store.AssignmentState) (bool,
 	if state.Address.AccountID == home {
 		home = ""
 	}
-	target := store.FenceTarget{Kind: "workloads", TargetID: pin.TargetID}
+	target := store.FenceTarget{Kind: kind, TargetID: pin.TargetID}
 	return record.ControllerSubjectID == pin.ControllerSubjectID && record.ControllerHomeAccountID == home && slices.Contains(targets, target), nil
 }
 

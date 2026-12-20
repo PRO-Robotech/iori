@@ -57,13 +57,22 @@ func (r databaseTargetRequest) validPins() bool {
 }
 
 func (h *projectionAuthorityHandler) serveDatabaseTarget(ctx context.Context, w http.ResponseWriter, state *tls.ConnectionState, raw []byte) {
+	h.serveInstalledNativeTarget(ctx, w, state, raw, h.nativeWorkloads.TargetID, h.nativeWorkloads.ReadDatabaseTarget, decodeDatabaseTarget)
+}
+
+type installedNativeTargetReader func(context.Context, store.Address) (*ioriv1.ControllerTarget, error)
+type installedNativeTargetDecoder func([]byte, databaseTargetRequest) *ioriv1.ControllerTarget
+
+func (h *projectionAuthorityHandler) serveInstalledNativeTarget(ctx context.Context, w http.ResponseWriter, state *tls.ConnectionState,
+	raw []byte, targetID string, read installedNativeTargetReader, decode installedNativeTargetDecoder,
+) {
 	var request databaseTargetRequest
 	if !jwsv1.DecodeCanonical(raw, &request) || !request.validPins() || !jwsv1.ValidJTI(request.AttemptID) || !request.Address.valid() {
 		projectionAuthorityError(w, http.StatusBadRequest)
 		return
 	}
 	if request.InstallationID != h.authority.profile.InstallationID || request.VaultProfileDigest != h.authority.profile.VaultProfileDigest ||
-		request.TargetID != h.nativeWorkloads.TargetID {
+		request.TargetID != targetID {
 		projectionAuthorityError(w, http.StatusForbidden)
 		return
 	}
@@ -71,7 +80,7 @@ func (h *projectionAuthorityHandler) serveDatabaseTarget(ctx context.Context, w 
 		projectionAuthorityError(w, http.StatusServiceUnavailable)
 		return
 	}
-	target, err := h.nativeWorkloads.ReadDatabaseTarget(ctx, request.Address.storeAddress())
+	target, err := read(ctx, request.Address.storeAddress())
 	if err != nil || ctx.Err() != nil {
 		projectionAuthorityError(w, http.StatusServiceUnavailable)
 		return
@@ -85,7 +94,7 @@ func (h *projectionAuthorityHandler) serveDatabaseTarget(ctx context.Context, w 
 			return
 		}
 		encoded, err := (proto.MarshalOptions{Deterministic: true}).Marshal(target)
-		if err != nil || decodeDatabaseTarget(encoded, request) == nil {
+		if err != nil || decode(encoded, request) == nil {
 			projectionAuthorityError(w, http.StatusServiceUnavailable)
 			return
 		}
@@ -119,10 +128,18 @@ func NewDatabaseTargetClient(cfg ownerhttp.Config, installation, vaultProfileDig
 // ReadDatabaseTarget distinguishes an authenticated withdrawal from an
 // unavailable or unusable response.
 func (c *DatabaseTargetClient) ReadDatabaseTarget(ctx context.Context, address store.Address) (*ioriv1.ControllerTarget, error) {
-	if c == nil || c.client == nil || ctx == nil || ctx.Err() != nil {
+	if c == nil {
 		return nil, vaultkv.ErrUnavailable
 	}
-	request := c.request
+	return readInstalledNativeTarget(ctx, c.client, c.request, address, decodeDatabaseTarget)
+}
+
+func readInstalledNativeTarget(ctx context.Context, client *ownerhttp.Client, request databaseTargetRequest, address store.Address,
+	decode installedNativeTargetDecoder,
+) (*ioriv1.ControllerTarget, error) {
+	if client == nil || ctx == nil || ctx.Err() != nil {
+		return nil, vaultkv.ErrUnavailable
+	}
 	request.Address = databaseTargetAddress{
 		NativeWorkloadApplication: NativeWorkloadApplication{
 			AccountID: address.AccountID, ProjectID: address.ProjectID, ApplicationID: address.ApplicationID,
@@ -141,7 +158,7 @@ func (c *DatabaseTargetClient) ReadDatabaseTarget(ctx context.Context, address s
 	if err != nil {
 		return nil, vaultkv.ErrUnavailable
 	}
-	raw, err := c.client.Post(ctx, body)
+	raw, err := client.Post(ctx, body)
 	var reply workloadTargetReply
 	if err != nil || !jwsv1.DecodeCanonical(raw, &reply) || reply.Version != request.Version ||
 		reply.AttemptID != request.AttemptID || reply.RequestDigest != taggedSHA256(body) || ctx.Err() != nil {
@@ -153,7 +170,7 @@ func (c *DatabaseTargetClient) ReadDatabaseTarget(ctx context.Context, address s
 	if reply.Result != workloadTargetCurrent {
 		return nil, vaultkv.ErrUnavailable
 	}
-	target := decodeDatabaseTarget(reply.Target, request)
+	target := decode(reply.Target, request)
 	if target == nil || ctx.Err() != nil {
 		return nil, vaultkv.ErrUnavailable
 	}
@@ -161,6 +178,12 @@ func (c *DatabaseTargetClient) ReadDatabaseTarget(ctx context.Context, address s
 }
 
 func decodeDatabaseTarget(raw []byte, request databaseTargetRequest) *ioriv1.ControllerTarget {
+	return decodeInstalledNativeTarget(raw, request, validDatabaseTarget)
+}
+
+func decodeInstalledNativeTarget(raw []byte, request databaseTargetRequest,
+	valid func(*ioriv1.ControllerTarget, databaseTargetRequest) bool,
+) *ioriv1.ControllerTarget {
 	if len(raw) == 0 || len(raw) > maxWorkloadTargetProto {
 		return nil
 	}
@@ -169,7 +192,7 @@ func decodeDatabaseTarget(raw []byte, request databaseTargetRequest) *ioriv1.Con
 		return nil
 	}
 	canonical, err := (proto.MarshalOptions{Deterministic: true}).Marshal(target)
-	if err != nil || !bytes.Equal(raw, canonical) || !validDatabaseTarget(target, request) {
+	if err != nil || !bytes.Equal(raw, canonical) || !valid(target, request) {
 		return nil
 	}
 	return target

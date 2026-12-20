@@ -52,6 +52,7 @@ type nativeVaultWorkloads struct {
 	ControllerHomeAccountID string    `json:"controllerHomeAccountId"`
 	ControllerSubjectID     string    `json:"controllerSubjectId"`
 	TargetID                string    `json:"targetId"`
+	JobTargetID             string    `json:"jobTargetId,omitempty"`
 	ComponentID             string    `json:"componentId"`
 	ProfileID               string    `json:"profileId"`
 	ProfileDigest           string    `json:"profileDigest"`
@@ -133,6 +134,11 @@ func (c Config) loadVaultProjectionAuthority(loaded apiruntime.Config) (*apirunt
 			}
 			reserved = append(reserved, capture)
 		}
+		if configured.JobTargetID != "" && (vaultgrant.NativeJobTargetPeer(configured.RuntimeCallerURI, configured.ProofCallerURI) == "" ||
+			c.Platform.Placement.InitialWorkload == nil ||
+			c.Platform.Placement.InitialWorkload.JobTargetID != configured.JobTargetID) {
+			return nil, kanameauthority.Peer{}, errors.New("native Job projection must match the installed Job placement target")
+		}
 		fenceTransport, err := loadWorkloadOwnerTransport(configured.Fence, profile.Timeout.Value(), reserved...)
 		if err != nil {
 			return nil, kanameauthority.Peer{}, fmt.Errorf("load native workload fence TLS: %w", err)
@@ -149,6 +155,7 @@ func (c Config) loadVaultProjectionAuthority(loaded apiruntime.Config) (*apirunt
 				ControllerSubjectID: configured.ControllerSubjectID, TargetID: configured.TargetID},
 			CallerURI: configured.CallerURI, ProofCallerURI: configured.ProofCallerURI, RuntimeCallerURI: configured.RuntimeCallerURI,
 			QualificationCallerURI: configured.QualificationCallerURI,
+			JobTargetID:            configured.JobTargetID,
 			ComponentID:            configured.ComponentID, ProfileID: configured.ProfileID,
 			ProfileDigest: configured.ProfileDigest, Fence: fence,
 		}

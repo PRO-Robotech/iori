@@ -33,6 +33,7 @@ type NativeWorkloadProjectionConfig struct {
 	CallerURI, ComponentID           string
 	ProofCallerURI, RuntimeCallerURI string
 	QualificationCallerURI           string
+	JobTargetID                      string
 	ProfileID, ProfileDigest         string
 	Fence                            effectreadback.WorkloadFenceReader
 }
@@ -78,6 +79,13 @@ func (r nativeWorkloadProjection) routes() (*vaultgrant.NativeWorkloadRoutes, er
 	}
 	if _, ok := r.assignments.(vaultDatabaseAssignmentReader); ok && r.config.RuntimeCallerURI != "" {
 		routes.ReadDatabaseTarget = r.readDatabaseTarget
+	}
+	if r.config.JobTargetID != "" {
+		if _, ok := r.assignments.(vaultJobAssignmentReader); !ok || vaultgrant.NativeJobTargetPeer(r.config.RuntimeCallerURI, r.config.ProofCallerURI) == "" ||
+			!jwsv1.ValidID(r.config.JobTargetID) || r.config.JobTargetID == pin.TargetID {
+			return nil, errors.New("native Job projection requires its own installed runtime target")
+		}
+		routes.JobTargetID, routes.ReadJobTarget = r.config.JobTargetID, r.readJobTarget
 	}
 	if r.historyStore != nil {
 		routes.History = r.history
