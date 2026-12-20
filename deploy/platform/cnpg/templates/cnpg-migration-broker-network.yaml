@@ -1,0 +1,16 @@
+{{- if and (.Values.managedQualification | default dict).kindAudit (include "iori.cnpgTenantMigrationInstalled" .) }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: iori-cnpg-migration-broker, namespace: prt-cnpg}
+spec:
+  podSelector:
+    matchLabels: {cnpg.io/podRole: instance, cnpg.io/instanceRole: primary}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: prt-iori}
+          podSelector:
+            matchLabels: {app.kubernetes.io/name: iori-proxy, app.kubernetes.io/instance: iori-proxy}
+      ports: [{protocol: TCP, port: 5432}]
+{{- end }}

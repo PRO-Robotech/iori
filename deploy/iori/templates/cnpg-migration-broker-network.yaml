@@ -1,0 +1,16 @@
+{{- if include "iori.kindCNPGMigrationProfile" . | mustFromJson }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: iori-cnpg-migration-broker, namespace: prt-iori}
+spec:
+  podSelector:
+    matchLabels: {app.kubernetes.io/name: iori-proxy, app.kubernetes.io/instance: iori-proxy}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: prt-cnpg}
+          podSelector:
+            matchLabels: {cnpg.io/podRole: instance, cnpg.io/instanceRole: primary}
+      ports: [{protocol: TCP, port: 5432}]
+{{- end }}

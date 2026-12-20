@@ -1,0 +1,14 @@
+{{- if and (.Values.managedQualification | default dict).kindAudit (include "iori.cnpgTenantMigrationInstalled" .) }}
+{{- $sql := .Files.Get "files/migration-bootstrap.sql" }}
+{{- if empty $sql }}{{ fail "the CNPG migration bootstrap SQL is missing" }}{{ end }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: iori-cnpg-migration-bootstrap-v1
+  namespace: {{ .Release.Namespace }}
+  labels: {app.kubernetes.io/managed-by: Helm}
+  annotations: {meta.helm.sh/release-name: cnpg, meta.helm.sh/release-namespace: prt-cnpg}
+immutable: true
+data:
+  bootstrap.sql: {{ $sql | quote }}
+{{- end }}

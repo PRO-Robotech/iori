@@ -180,6 +180,35 @@ class KindCNPGChartTests(fixture.NamespaceChartTests):
             self.assertFalse(record.get("immutable"))
             self.assertEqual(record["metadata"]["annotations"]["meta.helm.sh/release-name"], "cnpg")
 
+    def test_native_jobs_install_only_the_migration_issuer_and_bootstrap_resources(self):
+        path = "/api/v1/namespaces/prt-openbao/configmaps/openbao-native-job-public"
+        record = {"apiVersion": "v1", "kind": "ConfigMap", "immutable": True,
+                  "metadata": {"name": "openbao-native-job-public", "namespace": "prt-openbao",
+                               "uid": NODE_UID, "resourceVersion": "12",
+                               "labels": {"app.kubernetes.io/managed-by": "Helm"},
+                               "annotations": {"meta.helm.sh/release-name": "openbao",
+                                               "meta.helm.sh/release-namespace": "prt-openbao"}},
+                  "data": {"job-owner.ed25519": "B" + "A" * 42}}
+        bootstrap = ("ConfigMap", NAMESPACE, "iori-cnpg-migration-bootstrap-v1")
+        self.assertNotIn(bootstrap, self.render_kind_mode())
+        self.server.documents[path] = record
+        active = self.render_kind_mode()
+        self.assertNotIn(bootstrap, self.render_kind_mode(kind_audit=False))
+        self.assertTrue(active[bootstrap]["immutable"])
+        sql = (fixture.SOURCE / "internal/dbordereffect/cnpg_migration_bootstrap.sql").read_text()
+        self.assertEqual(active[bootstrap]["data"], {"bootstrap.sql": sql})
+        rule, = active["Role", NAMESPACE, "bao-certificates-tokenrequest"]["rules"]
+        for role in ("iori-cnpg-replication-client", "iori-cnpg-migration-broker-client"):
+            name = f"bao-{role}"
+            self.assertIn(name, rule["resourceNames"])
+            self.assertIn(("ServiceAccount", NAMESPACE, name), active)
+            self.assertNotIn(("Certificate", NAMESPACE, f"tls-{role}"), active)
+            issuer = active["Issuer", NAMESPACE, name]["spec"]["vault"]
+            self.assertEqual(issuer["path"], f"pki-iori-postgres/sign/{role}")
+            self.assertEqual(issuer["auth"]["kubernetes"]["role"], name)
+        record["immutable"] = False
+        self.render_kind_mode(error="requires the sealed OpenBao native Job installation")
+
     def test_kind_audit_refuses_conflicting_modes_and_unverified_control_plane(self):
         self.render_kind_mode(kind_audit="true", error="managedQualification.kindAudit must be a boolean")
         legacy = self.render_kind_mode(kind_audit=False, legacy=True)

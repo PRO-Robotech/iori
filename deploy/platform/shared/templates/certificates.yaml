@@ -54,9 +54,13 @@
 {{- end -}}
 {{/* Only the managed Kind order path can request a tenant leaf, and only
      after enrollment. Do not create a placeholder Certificate or key. */}}
-{{- $tenant := "iori-cnpg-tenant-server" -}}
+{{- $tenant := list -}}
 {{- if and (eq $namespace "prt-cnpg") $kindAudit -}}
-  {{- $roles = append $roles $tenant -}}
+  {{- $tenant = append $tenant "iori-cnpg-tenant-server" -}}
+  {{- if include "iori.cnpgTenantMigrationInstalled" . -}}
+    {{- $tenant = concat $tenant (list "iori-cnpg-replication-client" "iori-cnpg-migration-broker-client") -}}
+  {{- end -}}
+  {{- $roles = concat $roles $tenant -}}
 {{- end -}}
 {{- $pki := include "iori.platform.pki" . | mustFromJson -}}
 {{- $transportCA := get $pki "openbao-server.ca.crt" -}}
@@ -102,7 +106,7 @@ roleRef:
   name: bao-certificates-tokenrequest
 {{- range $role := $roles }}
 {{- $certificate := get $profile.certificates $role }}
-{{- if eq $role $tenant }}
+{{- if has $role $tenant }}
   {{- $certificate = dict "authority" "iori-postgres" }}
 {{- end }}
 {{- $identity := printf "bao-%s" $role }}
@@ -130,7 +134,7 @@ spec:
         role: {{ $identity }}
         serviceAccountRef:
           name: {{ $identity }}
-{{- if ne $role $tenant }}
+{{- if not (has $role $tenant) }}
 ---
 apiVersion: cert-manager.io/v1
 kind: Certificate

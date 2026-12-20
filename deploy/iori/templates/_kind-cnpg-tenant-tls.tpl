@@ -6,6 +6,9 @@
 {{- $pattern := "^iori-[a-f0-9]{24}-pg-server-tls$" -}}
 {{- $certManager := printf "request.userInfo.username == '%s' && request.userInfo.uid == '%s'" $signer.username $signer.uid -}}
 {{- $active := printf "namespaceObject != null && dyn(namespaceObject.metadata).uid == '%s' && namespaceObject.status.phase == 'Active' && !has(namespaceObject.metadata.deletionTimestamp)" $enrolled.namespaceUid -}}
+{{- if .Values.databaseOrder.nativeEnrollment.migration }}
+{{ include "iori.cnpgTenantTLSGuardV3" . }}
+{{- else }}
 {{- range $kind := list "certificates" "certificaterequests" "secrets" }}
 {{- $secret := eq $kind "secrets" -}}
 {{- $name := printf "iori-cnpg-tenant-%s" $kind }}
@@ -97,6 +100,7 @@ metadata: {name: {{ $name }}}
 spec:
   policyName: {{ $name }}
   validationActions: [Deny]
+{{- end }}
 {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1

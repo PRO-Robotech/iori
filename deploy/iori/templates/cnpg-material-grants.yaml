@@ -2,7 +2,11 @@
 {{- $q := include "iori.managedCNPGQualification" . | mustFromJson -}}
 {{- $name := "iori-cnpg-material-grants" -}}
 {{- $capture := dict "kind" "ServiceAccount" "name" "iori-cnpg-qualification-capture" "namespace" "prt-cnpg" -}}
-{{- $spec := .Files.Get "files/kind/cnpg-material-grants-policy.json" | replace "@NAMESPACE_UID@" $q.namespaceUid | replace "@CAPTURE_UID@" $q.qualifierUid | mustFromJson -}}
+{{- $policy := .Files.Get "files/kind/cnpg-material-grants-policy.json" -}}
+{{- if include "iori.kindCNPGMigrationProfile" . | mustFromJson -}}
+  {{- $policy = include "iori.cnpgMigrationMaterialGrantPolicy" $policy -}}
+{{- end -}}
+{{- $spec := $policy | replace "@NAMESPACE_UID@" $q.namespaceUid | replace "@CAPTURE_UID@" $q.qualifierUid | mustFromJson -}}
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:

@@ -76,7 +76,17 @@ data:
 {{- end -}}
 {{- $_ := set $kube "serverCA" (include "iori.cnpgServerCA" (dict "uid" $uid) | mustFromJson) -}}
 {{- $_ := mergeOverwrite $kube (dict "origin" $apiOrigin "serverSpkiSha256" $api.spkiSha256 "clusterId" "iori-kind" "timeout" "3s") -}}
-{{- dict "kubernetes" $kube "webhookName" $authority.createWebhookName "verification" $verification | mustToJson -}}
+{{- $result := dict "kubernetes" $kube "webhookName" $authority.createWebhookName "verification" $verification -}}
+{{- if $root.Values.nativeJobs.enabled -}}
+  {{- with include "iori.cnpgMigrationEnrollment" (dict "uid" $uid) | mustFromJson -}}
+    {{- $uids := list .bootstrapUid .replicationIssuer.uid .brokerIssuer.uid $namespaceUID $kube.serverCA.issuerUid $kube.serverCA.secretUid -}}
+    {{- if ne (len (uniq $uids)) (len $uids) -}}
+      {{- fail "CNPG migration identities must use distinct live objects" -}}
+    {{- end -}}
+    {{- $_ := set $result "migration" . -}}
+  {{- end -}}
+{{- end -}}
+{{- $result | mustToJson -}}
 {{- end -}}
 
 {{- define "iori.kindNativeCNPGProfile" -}}
@@ -84,6 +94,9 @@ data:
 {{- $kube := mergeOverwrite (deepCopy $enrolled.kubernetes) (dict "caFile" .caFile "readTokenFile" .tokenFile) -}}
 {{- $profile := dict "version" 1 "kubernetes" $kube "webhookName" $enrolled.webhookName
                      "approvalPublicKeyFile" .approvalFile "approvedDirectory" .approvedDirectory -}}
+{{- if $enrolled.migration -}}
+  {{- $_ := set $profile "migration" $enrolled.migration -}}
+{{- end -}}
 {{- if and $kube.managedQualification .activation -}}
   {{- $_ := set $profile "qualificationActivation" .activation -}}
 {{- end -}}

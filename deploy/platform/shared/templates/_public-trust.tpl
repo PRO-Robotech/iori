@@ -109,3 +109,26 @@ true
 {{- define "iori.platform.pki" -}}
 {{- include "iori.platform.publicPKI" (include "iori.platform.pkiKeys" . | mustFromJson) -}}
 {{- end -}}
+
+{{/* The native Job registration is sealed by the OpenBao installation
+     that installs the two order-specific database client issuer roles. */}}
+{{- define "iori.cnpgTenantMigrationInstalled" -}}
+{{- $name := "openbao-native-job-public" -}}
+{{- $record := lookup "v1" "ConfigMap" "prt-openbao" $name | default dict -}}
+{{- if $record -}}
+  {{- $meta := $record.metadata | default dict -}}
+  {{- $values := $record.data | default dict -}}
+  {{- $key := get $values "job-owner.ed25519" -}}
+  {{- if not (and (eq $record.apiVersion "v1") (eq $record.kind "ConfigMap") (eq $record.immutable true)
+                  (eq $meta.name $name) (eq $meta.namespace "prt-openbao") $meta.uid $meta.resourceVersion
+                  (empty $meta.deletionTimestamp) (empty $meta.ownerReferences) (empty $record.binaryData)
+                  (eq (dig "annotations" "meta.helm.sh/release-name" "" $meta) "openbao")
+                  (eq (dig "annotations" "meta.helm.sh/release-namespace" "" $meta) "prt-openbao")
+                  (eq (dig "labels" "app.kubernetes.io/managed-by" "" $meta) "Helm")
+                  (eq (len $values) 1) (kindIs "string" $key)
+                  (regexMatch `^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$` $key) (ne $key (repeat 43 "A"))) -}}
+    {{- fail "the CNPG migration bootstrap requires the sealed OpenBao native Job installation" -}}
+  {{- end -}}
+  true
+{{- end -}}
+{{- end -}}
