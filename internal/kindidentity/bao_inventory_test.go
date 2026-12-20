@@ -98,10 +98,11 @@ func TestBaoChartMatchesSigningRoles(t *testing.T) {
 			t.Errorf("unexpected private key algorithm for %s", role.name)
 		}
 		_, epochPin := auditRoles[role.name]
-		if c.Persistent != (epochPin || strings.HasPrefix(role.name, "d5-") || role.d5Pin || role.codeSigning || role.ed25519 || role.authority == "proxy-client" || role.authority == "projection-client" || role.name == "kaname-server" || role.name == "kaname-bootstrap-signer" || role.name == "openbao-server") {
+		if c.Persistent != (epochPin || strings.HasPrefix(role.name, "d5-") || role.d5Pin || role.codeSigning || (role.ed25519 && !role.proofCertificate) || role.authority == "proxy-client" || role.authority == "projection-client" || role.name == "kaname-server" || role.name == "kaname-bootstrap-signer" || role.name == "openbao-server") {
 			t.Errorf("unexpected key rotation policy for %s", role.name)
 		}
 		expectedSecret := map[string]string{
+			"kaname-environment-withdrawal-receipt":   "tls-kaname-environment-withdrawal-receipt-signer",
 			"iori-cnpg-audit-cut-signing":             "tls-iori-cnpg-audit-cut-signer",
 			"iori-cnpg-qualification-capture-signing": "tls-iori-cnpg-qualification-capture-signer",
 			"iori-cnpg-guard-lease-signing":           "tls-iori-cnpg-guard-lease-signer",
@@ -146,8 +147,8 @@ func TestBaoChartMatchesIoriBaseVerificationRoles(t *testing.T) {
 	if err := yaml.Unmarshal(raw, &names); err != nil {
 		t.Fatal(err)
 	}
-	if len(names) != 36 || !slices.Equal(names, ioriBaseCertificateRoles[:]) {
-		t.Fatal("expected the same 36 sorted certificate roles in Helm and Go")
+	if len(names) != 37 || !slices.Equal(names, ioriBaseCertificateRoles[:]) {
+		t.Fatal("expected the same 37 sorted certificate roles in Helm and Go")
 	}
 	checksum := digest([]byte(strings.Join(names, "\n")))
 	if _, err := baoCertificateVerificationRoles("prt-iori", ioriBaseCertificateProfile, checksum); err != nil {

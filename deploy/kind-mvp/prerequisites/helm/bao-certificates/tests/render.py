@@ -365,7 +365,7 @@ data:
         self.assertTrue(audit_roles <= inventory.keys())
         omitted.update(audit_roles)
         roles = sorted(inventory.keys() - omitted)
-        self.assertEqual(len(roles), 36)
+        self.assertEqual(len(roles), 37)
         for name in audit_roles:
             self.assertNotIn(("Certificate", inventory[name]["certificateName"]), docs)
             self.assertNotIn(("Issuer", f"bao-{name}"), docs)
@@ -416,7 +416,7 @@ data:
         self.assertNotIn(("Certificate", "tls-kaname-bootstrap-seeder-client"), kaname)
         self.assertNotIn(("Issuer", "bao-kaname-bootstrap-seeder"), kaname)
         self.assertNotIn(("ServiceAccount", "bao-kaname-bootstrap-seeder"), kaname)
-        self.assertEqual(sum(kind == "Certificate" for kind, _ in kaname), 9)
+        self.assertEqual(sum(kind == "Certificate" for kind, _ in kaname), 10)
 
         for profile in ("full", "iori-base"):
             with self.subTest(profile=profile):

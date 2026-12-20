@@ -378,7 +378,7 @@ class TrustDistributionTest(unittest.TestCase):
         inventory = yaml.safe_load(path.read_text())
         base = yaml.safe_load(path.with_name("iori-base.yaml").read_text())
         self.assertEqual(len(base), len(set(base)))
-        self.assertEqual(len(base), 36)
+        self.assertEqual(len(base), 37)
         authorities = {inventory["prt-iori"]["certificates"]["d5-lease-client"]["authority"]}
         for namespace, profile in inventory.items():
             certificates = profile["certificates"]

@@ -731,7 +731,7 @@ class NamespaceChartTests(unittest.TestCase):
 
         database_certificates = self.database_inventory["prt-iori"]["certificates"]
         self.assert_issued_certificates(docs, database_certificates)
-        self.assertEqual(len(database_certificates), 50)
+        self.assertEqual(len(database_certificates), 51)
         self.assertEqual(docs[proxy]["spec"]["privateKey"]["rotationPolicy"], "Never")
         verify, = docs["Job", "bao-certificates-verify"]["spec"]["template"]["spec"]["containers"]
         self.assertEqual(verify["args"], ["verify-bao-certificates", "prt-iori", "iori-database",
@@ -956,7 +956,7 @@ class NamespaceChartTests(unittest.TestCase):
         image_policy = docs["ImageValidatingPolicy", "iori-base-signed-images"]["spec"]
         self.assertIn(applications.CARRIER, image_policy["validations"][-1]["expression"])
         profile = self.inventory["prt-iori"]["certificates"]
-        self.assertEqual(len(profile), 36)
+        self.assertEqual(len(profile), 37)
         database = self.database_inventory["prt-iori"]["certificates"]
         full = self.full_inventory["prt-iori"]["certificates"]
         self.assertLess(profile.keys(), database.keys())
