@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -17,29 +18,27 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/google/go-containerregistry/pkg/authn"
 )
 
 const (
 	signingConfig = `{"mediaType":"application/vnd.dev.sigstore.signingconfig.v0.2+json","rekorTlogConfig":{},"tsaConfig":{}}`
 	trustedRoot   = `{"mediaType":"application/vnd.dev.sigstore.trustedroot+json;version=0.1"}`
-	maxManifest   = 4 << 20
 	maxBundle     = 32 << 10
 )
 
 var cosignVersion = regexp.MustCompile(`(?m)^GitVersion:[[:blank:]]+v3\.1\.6[[:blank:]]*$`)
 
 type tooling struct {
-	dir, cosign, skopeo string
-	publicKey           []byte
-	env                 []string
+	dir, cosign string
+	publicKey   []byte
+	env         []string
+	zot         publisherRegistry
 }
 
 func openTooling(verify certificateVerifier, validateToken func([]byte) error) (result tooling, release func(), err error) {
 	cosign, err := installedExecutable("cosign")
-	if err != nil {
-		return result, nil, err
-	}
-	skopeo, err := installedExecutable("skopeo")
 	if err != nil {
 		return result, nil, err
 	}
@@ -106,11 +105,21 @@ func openTooling(verify certificateVerifier, validateToken func([]byte) error) (
 	if err := writeDockerCredential(dir, token); err != nil {
 		return result, nil, err
 	}
-	return tooling{dir: dir, cosign: cosign, skopeo: skopeo, publicKey: publicKey, env: []string{
-		"PATH=/usr/bin:/usr/local/bin", "HOME=" + dir, "TMPDIR=" + dir, "DOCKER_CONFIG=" + filepath.Join(dir, "docker"),
-		"SSL_CERT_FILE=" + zotCA, "SSL_CERT_DIR=/inputs/zot", "TUF_ROOT=" + filepath.Join(dir, "tuf"),
-		"XDG_CACHE_HOME=" + filepath.Join(dir, "cache"), "XDG_CONFIG_HOME=" + filepath.Join(dir, "config"),
-	}}, closeWork, nil
+	ca, err := readLocal(zotCA, 64<<10)
+	roots := x509.NewCertPool()
+	if err != nil || !roots.AppendCertsFromPEM(ca) {
+		return result, nil, errors.New("invalid Zot registry CA")
+	}
+	auth := authn.FromConfig(authn.AuthConfig{Username: "zot", Password: string(bytes.TrimSpace(token))})
+	zot, closeZot := openPublisherRegistry(destinationHost, zotTokenService, roots, auth)
+	return tooling{dir: dir, cosign: cosign, zot: zot, publicKey: publicKey, env: []string{
+			"PATH=/usr/bin:/usr/local/bin", "HOME=" + dir, "TMPDIR=" + dir, "DOCKER_CONFIG=" + filepath.Join(dir, "docker"),
+			"SSL_CERT_FILE=" + zotCA, "SSL_CERT_DIR=/inputs/zot", "TUF_ROOT=" + filepath.Join(dir, "tuf"),
+			"XDG_CACHE_HOME=" + filepath.Join(dir, "cache"), "XDG_CONFIG_HOME=" + filepath.Join(dir, "config"),
+		}}, func() {
+			closeZot()
+			closeWork()
+		}, nil
 }
 
 func installedExecutable(name string) (string, error) {
@@ -141,7 +150,11 @@ func (t tooling) copyAndSign(ctx context.Context, expected subject) (map[string]
 	if err := t.verifyVersion(ctx); err != nil {
 		return nil, err
 	}
-	if err := t.copyCarrier(ctx, expected); err != nil {
+	image, err := carrierImage(carrierDir, expected.digest)
+	if err != nil {
+		return nil, err
+	}
+	if err := t.zot.pushImage(ctx, expected.destinationTag, expected.digest, image); err != nil {
 		return nil, err
 	}
 	if err := t.verifyZotManifest(ctx, expected.image, expected.digest); err != nil {
@@ -153,40 +166,6 @@ func (t tooling) copyAndSign(ctx context.Context, expected subject) (map[string]
 	}
 	return map[string]string{imageField: expected.image, publicKeyField: string(t.publicKey),
 		keyDigestField: hashBytes(t.publicKey), bundleField: string(bundle)}, nil
-}
-
-func (t tooling) copyCarrier(ctx context.Context, expected subject) error {
-	if err := t.inspectManifest(ctx, expected.digest, "carrier OCI", carrierReference); err != nil {
-		return err
-	}
-	// Skopeo применяет политику OCI по полному пути. Имя образа и дайджест закреплены проверкой layout.
-	return t.copyWithPolicy(ctx, "oci", carrierDir, carrierReference, expected.destinationTag, "--preserve-digests")
-}
-
-func (t tooling) copyImage(ctx context.Context, source, destination string, options ...string) error {
-	// Приложения импортируются из разрешённого реестра по TLS и закреплённому дайджесту.
-	options = append(options, "--preserve-digests", "--src-tls-verify=true", "--src-cert-dir", filepath.Dir(sourceCA))
-	return t.copyWithPolicy(ctx, "docker", source, "docker://"+source, destination, options...)
-}
-
-func (t tooling) copyWithPolicy(ctx context.Context, transport, scope, source, destination string, options ...string) error {
-	policy, err := json.Marshal(map[string]any{
-		"default": []map[string]string{{"type": "reject"}},
-		"transports": map[string]any{transport: map[string]any{
-			scope: []map[string]string{{"type": "insecureAcceptAnything"}},
-		}},
-	})
-	if err != nil || os.WriteFile(t.path("copy-policy.json"), policy, 0600) != nil {
-		return errors.New("could not pin the copy policy to the authenticated source")
-	}
-	auth := t.path("docker/config.json")
-	args := []string{"--tmpdir", t.dir, "--policy", t.path("copy-policy.json"), "copy"}
-	args = append(args, options...)
-	args = append(args, "--dest-tls-verify=true",
-		"--dest-cert-dir", filepath.Dir(zotCA), "--dest-authfile", auth,
-		source, "docker://"+destination)
-	_, err = t.command(ctx, "copy the exact image to Zot", t.skopeo, 0, args...)
-	return err
 }
 
 // Cosign 3 loads only its encrypted key format from --key. Import the
@@ -257,20 +236,8 @@ func (t tooling) verifyVersion(ctx context.Context) error {
 }
 
 func (t tooling) verifyZotManifest(ctx context.Context, image, digest string) error {
-	return t.inspectManifest(ctx, digest, "Zot", "--tls-verify=true", "--authfile", t.path("docker/config.json"),
-		"--cert-dir", filepath.Dir(zotCA), "docker://"+image)
-}
-
-func (t tooling) inspectManifest(ctx context.Context, digest, label string, args ...string) error {
-	options := append([]string{"inspect", "--raw"}, args...)
-	raw, err := t.command(ctx, "read the "+label+" image manifest", t.skopeo, maxManifest, options...)
-	if err != nil {
-		return err
-	}
-	if "sha256:"+hashBytes(raw) != digest {
-		return errors.New("the " + label + " image manifest differs from the pinned digest")
-	}
-	return nil
+	_, err := t.zot.readManifest(ctx, image, digest)
+	return err
 }
 
 func (t tooling) verifySignatures(ctx context.Context, expected subject) error {

@@ -15,7 +15,6 @@ import (
 	"encoding/pem"
 	"errors"
 	"math/big"
-	"os"
 	"strings"
 	"testing"
 	"time"
@@ -53,68 +52,6 @@ func TestCarrierPublicationValidatesDigestAndPrivateAPIEndpoint(t *testing.T) {
 func TestPublisherValidatesLocalImageBeforeLookingForAnExistingReceipt(t *testing.T) {
 	if err := ReconcileCarrier(t.Context(), "sha256:"+strings.Repeat("0", 64), "172.18.0.2:6443"); !errors.Is(err, errCarrierInput) {
 		t.Fatalf("expected invalid input before any interaction with Kubernetes, got %v", err)
-	}
-}
-
-func TestCarrierSkopeoUsesExactLocalOCIPolicy(t *testing.T) {
-	const manifest = `{"schemaVersion":2}`
-	for _, tc := range []struct {
-		name, inspected string
-	}{
-		{"pinned manifest", manifest},
-		{"different manifest", `{"schemaVersion":1}`},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			dir := t.TempDir()
-			tools := tooling{dir: dir, skopeo: dir + "/skopeo", env: []string{"PATH=/usr/bin:/bin"}}
-			for name, raw := range map[string]string{
-				"manifest": tc.inspected,
-				"skopeo": `#!/bin/sh
-printf '%s\n' "$*" >> trace
-case "$1" in
-  inspect) cat manifest;;
-  --tmpdir) exit 0;;
-  *) exit 1;;
-esac
-`,
-			} {
-				if err := os.WriteFile(tools.path(name), []byte(raw), 0700); err != nil {
-					t.Fatal(err)
-				}
-			}
-			expected := carrierSubject("sha256:" + hashBytes([]byte(manifest)))
-			err := tools.copyCarrier(t.Context(), expected)
-			wantCopy := tc.inspected == manifest
-			if (err == nil) != wantCopy {
-				t.Fatalf("want copied=%t, got %v", wantCopy, err)
-			}
-			trace, err := os.ReadFile(tools.path("trace"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			steps := strings.Split(strings.TrimSpace(string(trace)), "\n")
-			if steps[0] != "inspect --raw oci:/inputs/carrier:iori-launch-init" {
-				t.Fatalf("unexpected Skopeo inspect command: %s", steps[0])
-			}
-			if !wantCopy {
-				if len(steps) != 1 {
-					t.Fatal("Skopeo copy ran after a manifest mismatch")
-				}
-				return
-			}
-			if len(steps) != 2 || !strings.Contains(steps[1], "copy --preserve-digests --dest-tls-verify=true "+
-				"--dest-cert-dir /inputs/zot --dest-authfile "+tools.path("docker/config.json")) ||
-				!strings.HasSuffix(steps[1], " oci:/inputs/carrier:iori-launch-init docker://"+expected.destinationTag) {
-				t.Fatalf("unexpected Skopeo copy command: %v", steps)
-			}
-			policy, err := os.ReadFile(tools.path("copy-policy.json"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			if string(policy) != `{"default":[{"type":"reject"}],"transports":{"oci":{"/inputs/carrier":[{"type":"insecureAcceptAnything"}]}}}` {
-				t.Fatalf("unexpected carrier copy policy: %s", policy)
-			}
-		})
 	}
 }
 

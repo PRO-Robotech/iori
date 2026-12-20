@@ -14,6 +14,10 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/google/go-containerregistry/pkg/authn"
+	v1 "github.com/google/go-containerregistry/pkg/v1"
+	"github.com/google/go-containerregistry/pkg/v1/remote"
+
 	"github.com/PRO-Robotech/iori/internal/kindidentity"
 	"github.com/PRO-Robotech/iori/internal/registry"
 	"github.com/PRO-Robotech/iori/internal/spec"
@@ -59,7 +63,18 @@ func RunApplication(ctx context.Context, cfg ApplicationConfig) error {
 	if err != nil {
 		return errors.New("could not read the bootstrap registry CA")
 	}
-	if err := verifyApplicationSource(ctx, cfg.Registry, expected, ca); err != nil {
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(ca) {
+		return errors.New("invalid bootstrap registry CA")
+	}
+	config, err := verifyApplicationSource(ctx, cfg.Registry, expected, roots)
+	if err != nil {
+		return err
+	}
+	source, closeSource := openPublisherRegistry(cfg.Registry, "", roots, authn.Anonymous)
+	defer closeSource()
+	image, err := source.applicationImage(ctx, expected, config)
+	if err != nil {
 		return err
 	}
 	tools, release, err := openTooling(kindidentity.VerifyApplicationPublisherCertificate, func(token []byte) error {
@@ -69,7 +84,7 @@ func RunApplication(ctx context.Context, cfg ApplicationConfig) error {
 		return err
 	}
 	defer release()
-	return tools.publishApplication(ctx, expected)
+	return tools.publishApplication(ctx, expected, image)
 }
 
 func (cfg ApplicationConfig) subject() (subject, error) {
@@ -88,31 +103,67 @@ func (cfg ApplicationConfig) subject() (subject, error) {
 		referenceAnnotation: applicationAnnotation}, nil
 }
 
-func verifyApplicationSource(ctx context.Context, authority string, expected subject, ca []byte) error {
+func verifyApplicationSource(ctx context.Context, authority string, expected subject, roots *x509.CertPool) ([]byte, error) {
 	invalid := errors.New("could not confirm the single Linux/amd64 OCI manifest at the pinned bootstrap digest")
-	roots := x509.NewCertPool()
-	if !roots.AppendCertsFromPEM(ca) {
-		return errors.New("invalid bootstrap registry CA")
-	}
 	source, err := registry.NewOCIBackend(registry.OCIConfig{Origin: "https://" + authority, RootCAs: roots})
 	if err != nil {
-		return invalid
+		return nil, invalid
 	}
 	defer source.Close()
 	image, err := source.ReadLaunchImage(ctx, expected.source, "linux/amd64")
 	// For an index the reader returns the selected child's digest. Require
 	// the exact requested digest to identify the platform manifest directly.
 	if err != nil || image.ManifestDigest != expected.digest {
-		return invalid
+		return nil, invalid
 	}
-	return nil
+	return image.Config, nil
 }
 
-func (t tooling) publishApplication(ctx context.Context, expected subject) error {
+func (r publisherRegistry) applicationImage(ctx context.Context, expected subject, config []byte) (v1.Image, error) {
+	descriptor, err := r.readManifest(ctx, expected.source, expected.digest)
+	if err != nil {
+		return nil, err
+	}
+	image, err := descriptor.Image()
+	if err != nil {
+		return nil, errors.New("could not open the pinned application OCI manifest")
+	}
+	manifest, err := image.Manifest()
+	if err != nil || int64(len(config)) != manifest.Config.Size || "sha256:"+hashBytes(config) != manifest.Config.Digest.String() {
+		return nil, errors.New("OCI manifest does not identify the approved application configuration")
+	}
+	return applicationImage{Image: image, config: config}, nil
+}
+
+type applicationImage struct {
+	v1.Image
+	config []byte
+}
+
+func (i applicationImage) RawConfigFile() ([]byte, error) {
+	return i.config, nil
+}
+
+func (i applicationImage) Layers() ([]v1.Layer, error) {
+	layers, err := i.Image.Layers()
+	if err != nil {
+		return nil, err
+	}
+	// Stream bytes from the approved source and keep Zot's upload credentials
+	// scoped to the destination repository.
+	for index, layer := range layers {
+		if mounted, ok := layer.(*remote.MountableLayer); ok {
+			layers[index] = mounted.Layer
+		}
+	}
+	return layers, nil
+}
+
+func (t tooling) publishApplication(ctx context.Context, expected subject, image v1.Image) error {
 	if err := t.verifyVersion(ctx); err != nil {
 		return err
 	}
-	if err := t.copyImage(ctx, expected.source, expected.image, "--src-no-creds", "--remove-signatures"); err != nil {
+	if err := t.zot.pushImage(ctx, expected.image, expected.digest, image); err != nil {
 		return err
 	}
 	if err := t.verifyZotManifest(ctx, expected.image, expected.digest); err != nil {

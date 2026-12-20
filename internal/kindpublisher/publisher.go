@@ -35,7 +35,6 @@ const (
 	destinationRepo  = destinationHost + "/iori/system/iori-launch-init"
 	carrierDir       = "/inputs/carrier"
 	carrierName      = "iori-launch-init"
-	carrierReference = "oci:" + carrierDir + ":" + carrierName
 	workMount        = "/work"
 	privateKeyPath   = "/inputs/signer/tls.key"
 	certificatePath  = "/inputs/signer/tls.crt"

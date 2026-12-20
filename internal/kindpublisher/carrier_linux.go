@@ -51,7 +51,7 @@ func validateCarrierLayout(ctx context.Context, path, digest string, requireRead
 		return errors.New("could not open the pinned carrier OCI layout")
 	}
 	defer dir.Close()
-	// Один и тот же том доступен с Go и Skopeo по неизменяемому пути в Pod.
+	// Keep the verified release image on the read-only mount during publication.
 	if requireReadOnly {
 		var stat unix.Statfs_t
 		if unix.Fstatfs(int(dir.Fd()), &stat) != nil || stat.Flags&unix.ST_RDONLY == 0 {

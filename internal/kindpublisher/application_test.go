@@ -4,9 +4,9 @@
 package kindpublisher
 
 import (
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
-	"encoding/pem"
 	"fmt"
 	"io"
 	"net/http"
@@ -14,6 +14,11 @@ import (
 	"os"
 	"strings"
 	"testing"
+
+	"github.com/google/go-containerregistry/pkg/authn"
+	"github.com/google/go-containerregistry/pkg/v1/empty"
+	"github.com/google/go-containerregistry/pkg/v1/mutate"
+	"github.com/google/go-containerregistry/pkg/v1/types"
 )
 
 const (
@@ -56,7 +61,7 @@ func TestApplicationImageRequiresCanonicalScopeAndPinnedImport(t *testing.T) {
 		{"carrier source", func(c *ApplicationConfig) {
 			c.Source = strings.Replace(c.Source, fixtureRepository, "iori/iori-launch-init", 1)
 		}},
-		{"local carrier reference", func(c *ApplicationConfig) { c.Source = carrierReference }},
+		{"local carrier reference", func(c *ApplicationConfig) { c.Source = "oci:" + carrierDir + ":" + carrierName }},
 		{"nested import", func(c *ApplicationConfig) {
 			c.Source = strings.Replace(c.Source, fixtureRepository, fixtureRepository+"/sub", 1)
 		}},
@@ -142,8 +147,9 @@ func TestApplicationSourceRequiresSinglePinnedLinuxAMD64Manifest(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			ca := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw})
-			if err := verifyApplicationSource(t.Context(), authority, expected, ca); (err == nil) != tc.want {
+			roots := x509.NewCertPool()
+			roots.AddCert(server.Certificate())
+			if _, err := verifyApplicationSource(t.Context(), authority, expected, roots); (err == nil) != tc.want {
 				t.Fatalf("want accepted=%t, got %v", tc.want, err)
 			}
 		})
@@ -199,41 +205,62 @@ func TestApplicationTokenRequiresExactPodBoundPublisherScope(t *testing.T) {
 }
 
 func TestApplicationPublishRequiresSignatureAndFinalManifestReadback(t *testing.T) {
-	const manifest = `{"schemaVersion":2}`
-	digest := "sha256:" + hashBytes([]byte(manifest))
-	cfg := ApplicationConfig{AccountID: fixtureAccount, ApplicationID: fixtureApplication,
-		Registry: fixtureImporter, Source: fixtureImporter + "/" + fixtureRepository + "@" + digest}
-	expected, err := cfg.subject()
+	image := mutate.ConfigMediaType(mutate.MediaType(empty.Image, types.OCIManifestSchema1), types.OCIConfigJSON)
+	raw, err := image.RawManifest()
 	if err != nil {
 		t.Fatal(err)
 	}
-	otherImage := strings.Replace(expected.image, cfg.ApplicationID, "iap-00000000000000003", 1)
+	manifest := string(raw)
+	digest := "sha256:" + hashBytes(raw)
 	for _, tc := range []struct {
-		name, bundleReference, registryReference string
-		finalManifest                            string
-		want                                     bool
+		name, bundle, signature, finalManifest string
+		want                                   bool
 	}{
-		{"exact readback", expected.image, expected.image, manifest, true},
-		{"bundle from another application at the same digest", otherImage, expected.image, manifest, false},
-		{"registry signature from another application at the same digest", expected.image, otherImage, manifest, false},
-		{"registry signature lacks a signed reference", expected.image, "", manifest, false},
-		{"manifest unavailable after signature readback", expected.image, expected.image, "", false},
-		{"manifest changed after signature readback", expected.image, expected.image, `{}`, false},
+		{"exact readback", "current", "current", manifest, true},
+		{"bundle from another application at the same digest", "other", "current", manifest, false},
+		{"registry signature from another application at the same digest", "current", "other", manifest, false},
+		{"registry signature lacks a signed reference", "current", "", manifest, false},
+		{"manifest unavailable after signature readback", "current", "current", "", false},
+		{"manifest changed after signature readback", "current", "current", `{}`, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			work := t.TempDir()
-			tools := tooling{dir: work, cosign: work + "/cosign", skopeo: work + "/skopeo", publicKey: []byte("fixture"), env: []string{"PATH=/usr/bin:/bin"}}
+			repository := "iori/apps/" + fixtureAccount + "--" + fixtureApplication
+			registry := newFixtureOCIRegistry()
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodGet && r.URL.Path == "/v2/"+repository+"/manifests/"+digest {
+					if _, err := os.Stat(work + "/verified"); err == nil {
+						if tc.finalManifest == "" {
+							http.NotFound(w, r)
+							return
+						}
+						w.Header().Set("Content-Type", string(types.OCIManifestSchema1))
+						_, _ = io.WriteString(w, tc.finalManifest)
+						return
+					}
+				}
+				registry.ServeHTTP(w, r)
+			}))
+			defer server.Close()
+			authority := strings.TrimPrefix(server.URL, "https://")
+			roots := x509.NewCertPool()
+			roots.AddCert(server.Certificate())
+			zot, closeZot := openPublisherRegistry(authority, "", roots, authn.Anonymous)
+			defer closeZot()
+			expected := subject{image: authority + "/" + repository + "@" + digest, digest: digest, referenceAnnotation: applicationAnnotation}
+			refs := map[string]string{"current": expected.image, "other": strings.Replace(expected.image, fixtureApplication, "iap-00000000000000003", 1)}
+			tools := tooling{dir: work, cosign: work + "/cosign", zot: zot, publicKey: []byte("fixture"), env: []string{"PATH=/usr/bin:/bin"}}
 			statement := fmt.Sprintf(`{"_type":"https://in-toto.io/Statement/v1","predicateType":%q,"subject":[{"digest":{"sha256":%q},"annotations":{%q:%q}}]}`,
-				signatureType, strings.TrimPrefix(digest, "sha256:"), applicationAnnotation, tc.bundleReference)
+				signatureType, strings.TrimPrefix(digest, "sha256:"), applicationAnnotation, refs[tc.bundle])
 			bundle := fmt.Sprintf(`{"mediaType":%q,"verificationMaterial":{"publicKey":{"hint":"kid"}},"dsseEnvelope":{"payloadType":"application/vnd.in-toto+json","payload":%q,"signatures":[{"sig":"U0lH"}]}}`,
 				bundleMedia, base64.StdEncoding.EncodeToString([]byte(statement)))
 			annotation := "{}"
-			if tc.registryReference != "" {
-				annotation = fmt.Sprintf(`{%q:%q}`, applicationAnnotation, tc.registryReference)
+			if tc.signature != "" {
+				annotation = fmt.Sprintf(`{%q:%q}`, applicationAnnotation, refs[tc.signature])
 			}
 			reply := fmt.Sprintf(`[{"critical":{"type":%q,"identity":{"docker-reference":%q},"image":{"docker-manifest-digest":%q}},"optional":%s}]`,
 				signatureType, expected.image, digest, annotation)
-			for name, content := range map[string]string{"bundle": bundle, "reply": reply, "manifest": manifest, "final": tc.finalManifest} {
+			for name, content := range map[string]string{"bundle": bundle, "reply": reply} {
 				if err := os.WriteFile(tools.path(name), []byte(content), 0600); err != nil {
 					t.Fatal(err)
 				}
@@ -249,20 +276,10 @@ case "$1" in
   *) exit 1;;
 esac
 `
-			skopeo := `#!/bin/sh
-printf '%s\n' "$*" >> trace
-case "$1" in
-  --tmpdir) exit 0;;
-  inspect) if [ -f verified ]; then test -s final && cat final; else cat manifest; fi;;
-  *) exit 1;;
-esac
-`
-			for path, script := range map[string]string{tools.cosign: cosign, tools.skopeo: skopeo} {
-				if err := os.WriteFile(path, []byte(script), 0700); err != nil {
-					t.Fatal(err)
-				}
+			if err := os.WriteFile(tools.cosign, []byte(cosign), 0700); err != nil {
+				t.Fatal(err)
 			}
-			if err := tools.publishApplication(t.Context(), expected); (err == nil) != tc.want {
+			if err := tools.publishApplication(t.Context(), expected, image); (err == nil) != tc.want {
 				t.Fatalf("want published=%t, got %v", tc.want, err)
 			}
 			if !tc.want {
@@ -273,21 +290,10 @@ esac
 				t.Fatal(err)
 			}
 			steps := strings.Split(strings.TrimSpace(string(trace)), "\n")
-			if len(steps) != 8 || !strings.Contains(steps[1], "--src-no-creds --remove-signatures --preserve-digests") ||
-				!strings.Contains(steps[1], "--src-tls-verify=true --src-cert-dir /inputs/source") ||
-				!strings.HasSuffix(steps[1], "docker://"+expected.source+" docker://"+expected.image) ||
-				!strings.HasPrefix(steps[3], "import-key-pair ") || !strings.Contains(steps[4], applicationAnnotation+"="+expected.image) ||
-				!strings.HasPrefix(steps[5], "verify ") || !strings.HasPrefix(steps[6], "verify-blob-attestation ") ||
-				!strings.HasPrefix(steps[7], "inspect --raw ") || !strings.HasSuffix(steps[7], "docker://"+expected.image) {
+			if len(steps) != 5 || !strings.HasPrefix(steps[1], "import-key-pair ") ||
+				!strings.Contains(steps[2], applicationAnnotation+"="+expected.image) ||
+				!strings.HasPrefix(steps[3], "verify ") || !strings.HasPrefix(steps[4], "verify-blob-attestation ") {
 				t.Fatal("publication did not copy, sign and read back the exact expected reference")
-			}
-			policy, err := os.ReadFile(tools.path("copy-policy.json"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			wantPolicy := fmt.Sprintf(`{"default":[{"type":"reject"}],"transports":{"docker":{%q:[{"type":"insecureAcceptAnything"}]}}}`, expected.source)
-			if string(policy) != wantPolicy {
-				t.Fatalf("unexpected application copy policy: %s", policy)
 			}
 		})
 	}

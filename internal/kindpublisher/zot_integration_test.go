@@ -11,6 +11,7 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
@@ -23,11 +24,12 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/google/go-containerregistry/pkg/authn"
 )
 
-// Exercise the pinned OCI clients against a disposable loopback Zot. This
-// checks their actual wire formats. Pod identity and repository ACLs are
-// separate acceptance checks on the installed cluster.
+// Exercise native image copy and the pinned signature tools against Zot and
+// the shipped repository policy using a local OIDC issuer.
 func TestPinnedZotCosignRoundTrip(t *testing.T) {
 	zot := os.Getenv("IORI_TEST_ZOT_2_1_24")
 	cosign := os.Getenv("IORI_TEST_COSIGN_3_1_6")
@@ -64,10 +66,13 @@ func TestPinnedZotCosignRoundTrip(t *testing.T) {
 	}
 	certFile := write("public/ca.crt", cert)
 	_, port, _ := strings.Cut(addr, ":")
+	issuer := newZotFixtureIssuer(t)
+	httpConfig := map[string]any{"address": "127.0.0.1", "port": port, "tls": map[string]string{"cert": certFile, "key": keyFile}}
+	issuer.configure(t, addr, write("issuer-ca.crt", issuer.caPEM()), httpConfig)
 	config, _ := json.Marshal(map[string]any{
 		"distSpecVersion": "1.1.1",
 		"storage":         map[string]any{"rootDirectory": filepath.Join(root, "storage")},
-		"http":            map[string]any{"address": "127.0.0.1", "port": port, "tls": map[string]string{"cert": certFile, "key": keyFile}},
+		"http":            httpConfig,
 		"log":             map[string]string{"level": "error"},
 	})
 	runtime, cancel := context.WithCancel(t.Context())
@@ -85,7 +90,7 @@ func TestPinnedZotCosignRoundTrip(t *testing.T) {
 	defer client.CloseIdleConnections()
 	deadline := time.Now().Add(15 * time.Second)
 	for {
-		res, err := client.Get("https://" + addr + "/v2/")
+		res, err := client.Get("https://" + addr + "/readyz")
 		if err == nil {
 			_ = res.Body.Close()
 			if res.StatusCode == 200 {
@@ -97,23 +102,39 @@ func TestPinnedZotCosignRoundTrip(t *testing.T) {
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-	policy, _ := json.Marshal(map[string]any{"default": []any{map[string]string{"type": "reject"}}, "transports": map[string]any{"oci": map[string]any{layout: []any{map[string]string{"type": "insecureAcceptAnything"}}}}})
 	index, err := os.ReadFile(filepath.Join(layout, "index.json"))
 	var single struct{ Manifests []struct{ Digest string } }
 	if err != nil || json.Unmarshal(index, &single) != nil || len(single.Manifests) != 1 {
 		t.Fatal("expected one OCI descriptor")
 	}
 	digest := single.Manifests[0].Digest
+	source, err := carrierImage(layout, digest)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, annotation := range []string{"", applicationAnnotation} {
 		name := "carrier"
+		sa, audience, repositoryName := "application-publisher", carrierAudience, "iori/system/"+carrierName
 		if annotation != "" {
 			name = "app"
+			sa, audience = fixtureAccount+"--"+fixtureApplication, applicationAudience
+			repositoryName = "iori/apps/" + sa
 		}
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()
-			tools := tooling{dir: dir, cosign: cosign, skopeo: skopeo, env: []string{
+			token := issuer.token(t, sa, audience)
+			auth := authn.FromConfig(authn.AuthConfig{Username: "zot", Password: token})
+			zotRegistry, closeZot := openPublisherRegistry(addr, zotTokenService, trust, auth)
+			defer closeZot()
+			tools := tooling{dir: dir, cosign: cosign, zot: zotRegistry, env: []string{
 				"HOME=" + dir, "TMPDIR=" + dir, "TUF_ROOT=" + dir, "PATH=/usr/bin:/bin", "SSL_CERT_FILE=" + certFile, "SSL_CERT_DIR=" + filepath.Dir(certFile), "DOCKER_CONFIG=" + dir,
 			}}
+			authFile := tools.path("config.json")
+			basic := base64.StdEncoding.EncodeToString([]byte("zot:" + token))
+			raw := fmt.Sprintf(`{"auths":{%q:{"auth":%q}}}`, addr, basic)
+			if err := os.WriteFile(authFile, []byte(raw), 0600); err != nil {
+				t.Fatal(err)
+			}
 			signer, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 			if err != nil {
 				t.Fatal(err)
@@ -133,13 +154,27 @@ func TestPinnedZotCosignRoundTrip(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			image := addr + "/iori/" + name
-			seed := exec.CommandContext(t.Context(), skopeo, "--policy", write(name+".json", policy), "copy", "--dest-cert-dir", filepath.Dir(certFile), "--preserve-digests", "oci:"+layout, "docker://"+image+":fixture")
-			seed.Env = tools.env
-			if output, err := seed.CombinedOutput(); err != nil {
-				t.Fatalf("seed loopback Zot: %s", output)
+			repository := addr + "/" + repositoryName
+			target := subject{digest: digest, image: repository + "@" + digest, referenceAnnotation: annotation}
+			writeRef := target.image
+			if annotation == "" {
+				writeRef = repository + ":carrier-" + strings.TrimPrefix(digest, "sha256:")
 			}
-			target := subject{digest: digest, image: image + "@" + digest, referenceAnnotation: annotation}
+			foreign := strings.Replace(repository, repositoryName, "iori/apps/acc10000000000000001--"+fixtureApplication, 1)
+			if err := tools.zot.pushImage(t.Context(), foreign+"@"+digest, digest, source); err == nil {
+				t.Fatal("Zot accepted a publication to a different repository")
+			}
+			if err := tools.zot.pushImage(t.Context(), writeRef, digest, source); err != nil {
+				t.Fatal(err)
+			}
+			if err := tools.verifyZotManifest(t.Context(), target.image, digest); err != nil {
+				t.Fatal(err)
+			}
+			inspect := exec.CommandContext(t.Context(), skopeo, "inspect", "--tls-verify=true", "--cert-dir", filepath.Dir(certFile), "--authfile", authFile, "--raw", "docker://"+writeRef)
+			inspect.Env = tools.env
+			if raw, err := inspect.Output(); err != nil || "sha256:"+hashBytes(raw) != digest {
+				t.Fatalf("Skopeo could not confirm the exact copied manifest: %v", err)
+			}
 			bundle, err := tools.signAndVerify(t.Context(), target)
 			if err != nil {
 				t.Fatal(err)
