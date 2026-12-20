@@ -93,6 +93,8 @@ func (c Config) openVaultProjectionAuthority(repository *store.Store, model vaul
 		}
 		peers = append(peers, restrictedProjectionClient{uri: kindidentity.DatabaseEnrollmentDirectoryClientURI, pin: func() ([sha256.Size]byte, error) {
 			return enrollment.ClientSPKI, nil
+		}}, restrictedProjectionClient{uri: kindidentity.DatabaseWriterDirectoryClientURI, pin: func() ([sha256.Size]byte, error) {
+			return enrollment.WriterSPKI, nil
 		}})
 	}
 	if cfg.CNPGKindWriterFence != nil {

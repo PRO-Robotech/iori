@@ -44,9 +44,11 @@
     {{- fail "database enrollment requires the central API workload projection" }}
   {{- end }}
   {{- $pins := include "iori.databaseOpenBaoV2EndpointPins" . | mustFromJson }}
+  {{- $public := include "iori.baoPublicPins" . | mustFromJson }}
   {{- $_ := set $config "databaseEnrollmentDirectory" (dict
        "clientCaFile" "/var/run/iori/api/database-enrollment-client-ca.crt"
        "clientSpkiSha256" (get $pins "openbao-platform-database-client.spki.sha256")
+       "writerSpkiSha256" (get $public "iori-controller-to-proxy-client.spki.sha256")
        "openBaoSpkiSha256" (get $pins "openbao-server.spki.sha256")) }}
 {{- end }}
 {{- $platform := get $config "platform" | default dict }}

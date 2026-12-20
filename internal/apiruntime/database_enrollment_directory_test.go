@@ -66,6 +66,7 @@ func TestDatabaseEnrollmentDirectoryHTTPS(t *testing.T) {
 	}
 	var reads atomic.Int32
 	var reports atomic.Int32
+	var persisted atomic.Pointer[[]byte]
 	var changeIdentity, deferScope atomic.Bool
 	authority := &databaseEnrollmentAuthority{
 		installation: scope.InstallationID, controller: "service_account:" + controller,
@@ -85,7 +86,20 @@ func TestDatabaseEnrollmentDirectoryHTTPS(t *testing.T) {
 				return store.ErrDatabaseEnrollmentWitnessConflict
 			}
 			reports.Add(1)
+			if w.Available {
+				raw := bytes.Clone(w.Payload)
+				persisted.Store(&raw)
+			} else {
+				persisted.Store(nil)
+			}
 			return nil
+		},
+		readWitness: func(_ context.Context, asked dborderowner.Scope, uuid string) ([]byte, error) {
+			raw := persisted.Load()
+			if asked != scope || uuid != generation || raw == nil {
+				return nil, dborderowner.ErrNotFound
+			}
+			return *raw, nil
 		},
 		target: func(_ context.Context, a store.Address) (*ioriv1.ControllerTarget, error) {
 			if a != scope.Address {
@@ -109,8 +123,10 @@ func TestDatabaseEnrollmentDirectoryHTTPS(t *testing.T) {
 	platform := newEnrollmentTestCertificate(t, &platformCA, kindidentity.DatabaseEnrollmentDirectoryClientURI, 12, nil)
 	candidate := newEnrollmentTestCertificate(t, &candidateCA, "spiffe://test/projection-client", 13, nil)
 	guardReader := newEnrollmentTestCertificate(t, &platformCA, dbordereffect.CNPGKindWriterGuardReaderURI, 14, nil)
+	writer := newEnrollmentTestCertificate(t, &platformCA, kindidentity.DatabaseWriterDirectoryClientURI, 15, nil)
 	guardPin := sha256.Sum256(guardReader.Leaf.RawSubjectPublicKeyInfo)
 	authority.clientSPKI = sha256.Sum256(platform.Leaf.RawSubjectPublicKeyInfo)
+	authority.writerSPKI = sha256.Sum256(writer.Leaf.RawSubjectPublicKeyInfo)
 	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 	}))
@@ -130,6 +146,9 @@ func TestDatabaseEnrollmentDirectoryHTTPS(t *testing.T) {
 		}},
 		restrictedProjectionClient{uri: dbordereffect.CNPGKindWriterGuardReaderURI, pin: func() ([sha256.Size]byte, error) {
 			return guardPin, nil
+		}},
+		restrictedProjectionClient{uri: kindidentity.DatabaseWriterDirectoryClientURI, pin: func() ([sha256.Size]byte, error) {
+			return authority.writerSPKI, nil
 		}})
 	if err != nil {
 		t.Fatal(err)
@@ -195,6 +214,12 @@ func TestDatabaseEnrollmentDirectoryHTTPS(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	writerTransport := transport
+	writerTransport.ClientCertificate = writer
+	readWitness, err := kindidentity.NewDatabaseEnrollmentWitnessClient(scope.InstallationID, writerTransport)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, available := range []bool{true, false} {
 		current, err := confirm(t.Context(), scope, generation)
 		if err != nil {
@@ -209,6 +234,17 @@ func TestDatabaseEnrollmentDirectoryHTTPS(t *testing.T) {
 		var got kindidentity.BaoDatabaseEnrollmentSubmission
 		if err != nil || json.Unmarshal(raw, &got) != nil || got != request.Submission() {
 			t.Fatalf("incorrect enrollment submission acknowledgment: %+v, %v", got, err)
+		}
+		witness, err := readWitness(t.Context(), scope, generation)
+		if available {
+			if err != nil || !witness.Available || witness.ReceiptSHA256 != got.ReceiptSHA256 || witness.ReportNonce != got.Nonce {
+				t.Fatalf("writer did not recover its exact pending witness: %+v, %v", witness, err)
+			}
+			if _, err := readWitness(t.Context(), scope, uuid.NewString()); !errors.Is(err, dborderowner.ErrUnavailable) {
+				t.Fatalf("writer read a witness for a different enrollment generation: %v", err)
+			}
+		} else if witness.Available || !errors.Is(err, dborderowner.ErrUnavailable) {
+			t.Fatalf("writer recovered a revoked witness: %+v, %v", witness, err)
 		}
 	}
 	wrong, err := confirm(t.Context(), scope, generation)
@@ -295,6 +331,10 @@ func TestDatabaseEnrollmentDirectoryHTTPS(t *testing.T) {
 	wantStatus(platform, http.MethodPost, "/projection", body, "", http.StatusNotFound)
 	wantStatus(candidate, http.MethodPost, path, body, "", http.StatusForbidden)
 	wantStatus(candidate, http.MethodPost, kindidentity.BaoDatabaseEnrollmentReportPath, packet, "", http.StatusForbidden)
+	wantStatus(platform, http.MethodPost, kindidentity.DatabaseEnrollmentWitnessPath, packet, "", http.StatusForbidden)
+	wantStatus(guardReader, http.MethodPost, kindidentity.DatabaseEnrollmentWitnessPath, packet, "", http.StatusForbidden)
+	wantStatus(writer, http.MethodPost, kindidentity.BaoDatabaseEnrollmentReportPath, packet, "", http.StatusForbidden)
+	wantStatus(writer, http.MethodPost, "/projection", body, "", http.StatusForbidden)
 	wantStatus(guardReader, http.MethodPost, dbordereffect.CNPGKindWriterGuardStatePath, body, "", http.StatusOK)
 	wantStatus(guardReader, http.MethodPost, dbordereffect.CNPGKindCreateAuditStatePath, body, "", http.StatusOK)
 	wantStatus(platform, http.MethodPost, dbordereffect.CNPGKindCreateAuditStatePath, body, "", http.StatusNotFound)

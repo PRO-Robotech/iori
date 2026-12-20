@@ -36,6 +36,7 @@ const databaseEnrollmentReportProfileFile = databaseControllerMount + "openbao-p
 type assignmentDatabaseEnrollmentReport struct {
 	OpenBaoProfileFile string `json:"openBaoProfileFile"`
 	EnrollmentVersion  int    `json:"enrollmentVersion,omitempty"`
+	PublicPinRecordUID string `json:"publicPinRecordUid,omitempty"`
 }
 
 // AssignmentDatabaseAdmissionProviderPeer enrolls a separate client for the

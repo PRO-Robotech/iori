@@ -57,8 +57,11 @@ func TestDatabaseEnrollmentWitnessesPostgres(t *testing.T) {
 		REVOKE ALL ON FUNCTION witness_test.pair() FROM PUBLIC;
 		GRANT EXECUTE ON FUNCTION witness_test.pair() TO iori_api`)
 	api := reservationFixturePool(t, socket, "iori_api", database)
-	reader := reservationFixturePool(t, socket, "iori_db_order_scope_registrar", database)
+	reader := reservationFixturePool(t, socket, "iori_api", database)
 	if err := CheckDatabaseEnrollmentWitnessWrites(ctx, api); err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckDatabaseEnrollmentWitnessReads(ctx, api); err != nil {
 		t.Fatal(err)
 	}
 	address := Address{AccountID: "acc00000000000000001", ProjectID: "prj00000000000000001",
@@ -120,7 +123,7 @@ func TestDatabaseEnrollmentWitnessesPostgres(t *testing.T) {
 	}
 	read(installation, generation, original.Payload)
 	reader.Close()
-	reader = reservationFixturePool(t, socket, "iori_db_order_scope_registrar", database)
+	reader = reservationFixturePool(t, socket, "iori_api", database)
 	read(installation, generation, original.Payload)
 	read("other-install", generation, nil)
 	read(installation, uuid.NewString(), nil)
@@ -167,7 +170,7 @@ func TestDatabaseEnrollmentWitnessesPostgres(t *testing.T) {
 		{"iori_api", "DELETE FROM iori.database_enrollment_witnesses"},
 		{"iori_db_order_scope_registrar", "SELECT * FROM iori.database_enrollment_witnesses"},
 		{"iori_db_order_scope_registrar", "SELECT iori.submit_database_enrollment_witness(NULL,NULL)"},
-		{"iori_api", "SELECT iori_database_enrollment.read_witness('','','','','',NULL)"},
+		{"iori_db_order_scope_registrar", "SELECT iori_database_enrollment.read_witness('','','','','',NULL)"},
 	} {
 		pool := reservationFixturePool(t, socket, check.role, database)
 		_, err := pool.Exec(ctx, check.query)

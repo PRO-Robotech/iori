@@ -31,6 +31,7 @@ import (
 type DatabaseEnrollmentDirectoryConfig struct {
 	ClientCA    []byte
 	ClientSPKI  [sha256.Size]byte
+	WriterSPKI  [sha256.Size]byte
 	OpenBaoSPKI [sha256.Size]byte
 }
 
@@ -50,8 +51,10 @@ type databaseEnrollmentAuthority struct {
 	cursor       *service.DatabaseEnrollmentCursor
 	slots        chan struct{}
 	clientSPKI   [sha256.Size]byte
+	writerSPKI   [sha256.Size]byte
 	openBaoSPKI  [sha256.Size]byte
 	submitReport func(context.Context, store.DatabaseEnrollmentWitness) error
+	readWitness  func(context.Context, dborderowner.Scope, string) ([]byte, error)
 }
 
 func (c Config) mountDatabaseEnrollmentDirectory(ctx context.Context, server *http.Server, pool *pgxpool.Pool,
@@ -63,8 +66,10 @@ func (c Config) mountDatabaseEnrollmentDirectory(ctx context.Context, server *ht
 		c.WorkloadEnrollment == nil || !svc.AssignmentsEnabled() {
 		return errors.New("database enrollment directory requires the native workload projection")
 	}
-	if configuration.OpenBaoSPKI == ([sha256.Size]byte{}) || configuration.OpenBaoSPKI == configuration.ClientSPKI {
-		return errors.New("database enrollment directory requires independent OpenBao server and platform client pins")
+	if configuration.OpenBaoSPKI == ([sha256.Size]byte{}) || configuration.WriterSPKI == ([sha256.Size]byte{}) ||
+		configuration.OpenBaoSPKI == configuration.ClientSPKI || configuration.WriterSPKI == configuration.ClientSPKI ||
+		configuration.WriterSPKI == configuration.OpenBaoSPKI {
+		return errors.New("database enrollment directory requires independent OpenBao, platform and writer pins")
 	}
 	native := projection.NativeWorkloads
 	directory, err := dborderowner.NewScopeEnrollmentDirectory(c.Vault.InstallationID, pool, wal)
@@ -78,6 +83,9 @@ func (c Config) mountDatabaseEnrollmentDirectory(ctx context.Context, server *ht
 		return err
 	}
 	if err := store.CheckDatabaseEnrollmentWitnessWrites(ctx, pool); err != nil {
+		return err
+	}
+	if err := store.CheckDatabaseEnrollmentWitnessReads(ctx, pool); err != nil {
 		return err
 	}
 	installation := native.Installation
@@ -94,6 +102,10 @@ func (c Config) mountDatabaseEnrollmentDirectory(ctx context.Context, server *ht
 		cluster: c.WorkloadEnrollment.ClusterID, audience: c.WorkloadEnrollment.VaultAudience,
 		directory: directory, cursor: cursor, slots: make(chan struct{}, 4), clientSPKI: configuration.ClientSPKI,
 		openBaoSPKI: configuration.OpenBaoSPKI,
+		writerSPKI:  configuration.WriterSPKI,
+		readWitness: func(ctx context.Context, scope dborderowner.Scope, generation string) ([]byte, error) {
+			return store.ReadDatabaseEnrollmentWitness(ctx, pool, wal, scope.InstallationID, scope.Address, generation)
+		},
 		submitReport: func(ctx context.Context, witness store.DatabaseEnrollmentWitness) error {
 			scope := dborderowner.Scope{InstallationID: witness.InstallationID, Address: witness.Address}
 			return store.SubmitDatabaseEnrollmentWitness(ctx, pool, wal, witness, func(ctx context.Context, tx pgx.Tx) error {
@@ -123,7 +135,9 @@ func (c Config) mountDatabaseEnrollmentDirectory(ctx context.Context, server *ht
 func (a *databaseEnrollmentAuthority) mount(server *http.Server) {
 	projection := server.Handler
 	server.Handler = http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
-		if enrollmentDirectoryPeer(request.TLS) || isDatabaseEnrollmentDirectoryPath(request.URL.Path) {
+		if enrollmentDirectoryPeer(request.TLS, kindidentity.DatabaseEnrollmentDirectoryClientURI) ||
+			enrollmentDirectoryPeer(request.TLS, kindidentity.DatabaseWriterDirectoryClientURI) ||
+			isDatabaseEnrollmentDirectoryPath(request.URL.Path) {
 			a.ServeHTTP(w, request)
 			return
 		}
@@ -133,23 +147,27 @@ func (a *databaseEnrollmentAuthority) mount(server *http.Server) {
 
 func isDatabaseEnrollmentDirectoryPath(path string) bool {
 	return path == kindidentity.BaoDatabaseControllerWorkPath || path == kindidentity.BaoDatabaseEnrollmentConfirmationPath ||
-		path == kindidentity.BaoDatabaseEnrollmentReportPath
+		path == kindidentity.BaoDatabaseEnrollmentReportPath || path == kindidentity.DatabaseEnrollmentWitnessPath
 }
 
-func enrollmentDirectoryPeer(state *tls.ConnectionState) bool {
+func enrollmentDirectoryPeer(state *tls.ConnectionState, uri string) bool {
 	return state != nil && len(state.PeerCertificates) != 0 &&
-		ownerhttp.MatchesPeerURI(state.PeerCertificates[0], kindidentity.DatabaseEnrollmentDirectoryClientURI)
+		ownerhttp.MatchesPeerURI(state.PeerCertificates[0], uri)
 }
 
-func (a *databaseEnrollmentAuthority) allowed(state *tls.ConnectionState, at time.Time) bool {
-	return enrollmentDirectoryPeer(state) && ownerhttp.PeerValidAt(*state, at) &&
-		sha256.Sum256(state.PeerCertificates[0].RawSubjectPublicKeyInfo) == a.clientSPKI
+func (a *databaseEnrollmentAuthority) allowed(state *tls.ConnectionState, path string, at time.Time) bool {
+	uri, pin := kindidentity.DatabaseEnrollmentDirectoryClientURI, a.clientSPKI
+	if path == kindidentity.DatabaseEnrollmentWitnessPath {
+		uri, pin = kindidentity.DatabaseWriterDirectoryClientURI, a.writerSPKI
+	}
+	return enrollmentDirectoryPeer(state, uri) && ownerhttp.PeerValidAt(*state, at) &&
+		sha256.Sum256(state.PeerCertificates[0].RawSubjectPublicKeyInfo) == pin
 }
 
 func (a *databaseEnrollmentAuthority) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	started := time.Now()
 	w.Header().Set("Cache-Control", "no-store")
-	if !a.allowed(r.TLS, started) || len(r.Header.Values("Authorization")) != 0 ||
+	if !a.allowed(r.TLS, r.URL.Path, started) || len(r.Header.Values("Authorization")) != 0 ||
 		len(r.Header.Values("Proxy-Authorization")) != 0 || len(r.Header.Values("X-Vault-Token")) != 0 ||
 		len(r.Header.Values("Cookie")) != 0 {
 		w.WriteHeader(http.StatusForbidden)
@@ -163,6 +181,8 @@ func (a *databaseEnrollmentAuthority) ServeHTTP(w http.ResponseWriter, r *http.R
 		limit = kindidentity.BaoDatabaseEnrollmentConfirmationLimit
 	case kindidentity.BaoDatabaseEnrollmentReportPath:
 		limit = kindidentity.BaoDatabaseEnrollmentReportLimit
+	case kindidentity.DatabaseEnrollmentWitnessPath:
+		limit = kindidentity.DatabaseEnrollmentWitnessPacketLimit
 	default:
 		w.WriteHeader(http.StatusNotFound)
 		return
@@ -224,6 +244,12 @@ func (a *databaseEnrollmentAuthority) ServeHTTP(w http.ResponseWriter, r *http.R
 		if submitUntil.Before(deadline) {
 			deadline = submitUntil
 		}
+	case kindidentity.DatabaseEnrollmentWitnessPath:
+		var witnessUntil time.Time
+		body, status, witnessUntil = a.witness(ctx, raw)
+		if witnessUntil.Before(deadline) {
+			deadline = witnessUntil
+		}
 	}
 	if status != http.StatusOK {
 		w.WriteHeader(status)
@@ -231,7 +257,7 @@ func (a *databaseEnrollmentAuthority) ServeHTTP(w http.ResponseWriter, r *http.R
 	}
 	encoded, err := json.Marshal(body)
 	now := time.Now()
-	if err != nil || len(encoded) > limit || ctx.Err() != nil || !now.Before(deadline) || !a.allowed(r.TLS, now) ||
+	if err != nil || len(encoded) > limit || ctx.Err() != nil || !now.Before(deadline) || !a.allowed(r.TLS, r.URL.Path, now) ||
 		response.SetWriteDeadline(deadline) != nil {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return

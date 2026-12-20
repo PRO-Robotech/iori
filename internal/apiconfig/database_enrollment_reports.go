@@ -4,11 +4,9 @@
 package apiconfig
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"slices"
 	"sync"
@@ -19,7 +17,6 @@ import (
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/kindidentity"
-	"github.com/PRO-Robotech/iori/internal/store"
 )
 
 const (
@@ -48,7 +45,7 @@ type DatabaseEnrollmentReports struct {
 	installation string
 	version      int
 	observe      DatabaseEnrollmentReportObserver
-	readWitness  func(context.Context, dborderowner.Scope, string) ([]byte, error)
+	readWitness  kindidentity.DatabaseEnrollmentWitnessReadback
 	mu           sync.Mutex
 	pins         map[dborderowner.Scope]databaseEnrollmentReportPin
 }
@@ -277,14 +274,8 @@ func (s *DatabaseEnrollmentReports) readSubmittedWitness(ctx context.Context, sc
 func (s *DatabaseEnrollmentReports) submittedWitness(ctx context.Context, scope dborderowner.Scope, generation string) (
 	kindidentity.BaoDatabaseFoundationAuditWitness, error,
 ) {
-	var witness kindidentity.BaoDatabaseFoundationAuditWitness
-	raw, err := s.readWitness(ctx, scope, generation)
-	if err != nil || len(raw) == 0 || len(raw) > store.DatabaseEnrollmentWitnessLimit ||
-		json.Unmarshal(raw, &witness) != nil || !witness.Available || !time.Now().Before(witness.ValidUntil()) {
-		return kindidentity.BaoDatabaseFoundationAuditWitness{}, dborderowner.ErrUnavailable
-	}
-	canonical, err := json.Marshal(witness)
-	if err != nil || !bytes.Equal(raw, canonical) || ctx.Err() != nil {
+	witness, err := s.readWitness(ctx, scope, generation)
+	if err != nil || !witness.Available || !time.Now().Before(witness.ValidUntil()) || ctx.Err() != nil {
 		return kindidentity.BaoDatabaseFoundationAuditWitness{}, dborderowner.ErrUnavailable
 	}
 	return witness, nil

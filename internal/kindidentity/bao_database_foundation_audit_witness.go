@@ -68,6 +68,13 @@ func (w BaoDatabaseFoundationAuditWitness) ValidForEnrollmentReadback(receipt Da
 		!now.Before(w.ObservedAt) && now.Before(w.ValidUntil()) && now.Before(assignment.ValidUntil)
 }
 
+func (w BaoDatabaseFoundationAuditWitness) MatchesCurrentAssignment(server [sha256.Size]byte,
+	assignment DatabaseEnrollmentConfirmation, now time.Time,
+) bool {
+	return w.Available && w.DeviceID == databaseBindingAuditDevice && w.matches(w.ReceiptSHA256, server, assignment) &&
+		!now.Before(w.ObservedAt) && now.Before(w.ValidUntil()) && now.Before(assignment.ValidUntil)
+}
+
 func (w BaoDatabaseFoundationAuditWitness) validForReport(request BaoDatabaseEnrollmentReportRequest, digest [sha256.Size]byte,
 	now time.Time,
 ) bool {

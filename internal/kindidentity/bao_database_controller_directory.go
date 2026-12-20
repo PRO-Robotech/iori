@@ -213,11 +213,15 @@ func NewBaoDatabaseEnrollmentConfirmationClient(installation string, transport o
 }
 
 func newDatabaseEnrollmentDirectoryClient(transport ownerhttp.Config, path string, limit int) (*ownerhttp.Client, time.Duration, error) {
+	return newInstalledDatabaseDirectoryClient(transport, DatabaseEnrollmentDirectoryClientURI, path, limit)
+}
+
+func newInstalledDatabaseDirectoryClient(transport ownerhttp.Config, clientURI, path string, limit int) (*ownerhttp.Client, time.Duration, error) {
 	if transport.PeerURI != DatabaseEnrollmentDirectoryServerURI || len(transport.ClientCertificate.Certificate) == 0 {
 		return nil, 0, dborderowner.ErrInvalid
 	}
 	leaf, err := x509.ParseCertificate(transport.ClientCertificate.Certificate[0])
-	if err != nil || !ownerhttp.MatchesPeerURI(leaf, DatabaseEnrollmentDirectoryClientURI) ||
+	if err != nil || !ownerhttp.MatchesPeerURI(leaf, clientURI) ||
 		len(leaf.ExtKeyUsage) != 1 || leaf.ExtKeyUsage[0] != x509.ExtKeyUsageClientAuth || len(leaf.UnknownExtKeyUsage) != 0 {
 		return nil, 0, dborderowner.ErrInvalid
 	}

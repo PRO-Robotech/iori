@@ -102,6 +102,8 @@
             "namespaceSelector" (dict "matchLabels" (dict "kubernetes.io/metadata.name" "prt-openbao"))
             "podSelector" (dict "matchLabels" (dict "app.kubernetes.io/name" "openbao-platform-controller"
                                                    "app.kubernetes.io/instance" "openbao-platform-controller"))) }}
+      {{- $sources = append $sources (dict "podSelector"
+            (dict "matchLabels" (dict "app.kubernetes.io/name" "iori-controller" "app.kubernetes.io/instance" "iori-controller"))) }}
     {{- end }}
   {{- end }}
   {{- if eq .name "image-imports" }}

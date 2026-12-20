@@ -224,8 +224,25 @@
   {{- fail "databaseOrderDirectory.statusPeer requires an installed database order directory and API metadata owner" -}}
 {{- end -}}
 {{- $databaseV2 := dict -}}
+{{- $enrollmentPinRecordUID := "" -}}
 {{- if include "iori.databaseOpenBaoV2Enabled" . -}}
   {{- $databaseV2 = include "iori.databaseOpenBaoV2Config" . | mustFromJson -}}
+  {{- $report := get $directory "enrollmentReport" | default dict -}}
+  {{- if not (and $report (eq (toJson $report.enrollmentVersion) "2")) -}}
+    {{- fail "the installed OpenBao database controller requires the central enrollment witness reader" -}}
+  {{- end -}}
+  {{- $record := lookup "v1" "ConfigMap" "prt-cnpg" "iori-cnpg-qualification-clients" | default dict -}}
+  {{- $metadata := get $record "metadata" | default dict -}}
+  {{- if not (and (eq $record.kind "ConfigMap") (eq $record.apiVersion "v1")
+                  (eq $metadata.name "iori-cnpg-qualification-clients") (eq $metadata.namespace "prt-cnpg")
+                  (regexMatch `^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$` (default "" $metadata.uid))
+                  (not $metadata.deletionTimestamp) (empty $metadata.ownerReferences)
+                  (eq (dig "annotations" "meta.helm.sh/release-name" "" $metadata) "cnpg")
+                  (eq (dig "annotations" "meta.helm.sh/release-namespace" "" $metadata) "prt-cnpg")
+                  (eq (dig "labels" "app.kubernetes.io/managed-by" "" $metadata) "Helm")) -}}
+    {{- fail "database enrollment witness reader requires the installed prt-cnpg/iori-cnpg-qualification-clients reservation" -}}
+  {{- end -}}
+  {{- $enrollmentPinRecordUID = $metadata.uid -}}
   {{- $runtime := get $config "databaseOrderRuntime" -}}
   {{- $openBao := get $runtime "openBao" | default dict -}}
   {{- range $key, $value := $databaseV2.runtime -}}
@@ -303,6 +320,9 @@
 {{- if and $databaseV2 (not $kubernetesReport) -}}
   {{- fail "databaseOrderRuntime requires the installed Kubernetes enrollment report" -}}
 {{- end -}}
+{{- if $databaseV2 -}}
+  {{- $_ := set $directory.enrollmentReport "publicPinRecordUid" $enrollmentPinRecordUID -}}
+{{- end -}}
 {{- $materialFiles := set $baoMaterials.public "config.json" ($config | toJson) -}}
 {{- $installationReadiness := $coldStart -}}
 {{- if not (and (kindIs "slice" $profile.egressPeers) $profile.egressPeers) }}
@@ -327,6 +347,10 @@
   {{- $peer := dict "podSelector" (dict "matchLabels" (include "iori.workloadGuardLabels" . | fromJson)) -}}
   {{- $egress = append $egress (dict "to" (list $peer) "ports" (list
       (dict "protocol" "TCP" "port" (include "iori.databaseMetadataPort" . | int)))) -}}
+{{- end -}}
+{{- if $databaseV2 -}}
+  {{- $peer := dict "podSelector" (dict "matchLabels" (dict "app.kubernetes.io/name" "iori-api" "app.kubernetes.io/instance" "iori-api")) -}}
+  {{- $egress = append $egress (dict "to" (list $peer) "ports" (list (dict "protocol" "TCP" "port" 11443))) -}}
 {{- end -}}
 {{- if $ordinaryWorkloadStatus -}}
   {{- $peer := dict "podSelector" (dict "matchLabels" (include "iori.workloadStatusLabels" . | fromJson)) -}}
@@ -433,6 +457,24 @@ metadata:
 immutable: true
 data: {{ $databaseV2.platformData | toYaml | nindent 2 }}
 {{- include "iori.databaseOpenBaoV2RBAC" . | nindent 0 }}
+{{- end }}
+{{- if or $databaseV2 (and (include "iori.kindNativeDatabaseOrders" .) ((.Values.databaseOrder | default dict).kindWriterFence)) }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: iori-cnpg-writer-guard-public
+  namespace: prt-cnpg
+rules:
+  - {apiGroups: [""], resources: [configmaps], resourceNames: [iori-cnpg-qualification-clients], verbs: [get]}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: iori-cnpg-writer-guard-public
+  namespace: prt-cnpg
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: iori-cnpg-writer-guard-public}
+subjects: [{kind: ServiceAccount, name: iori-controller, namespace: prt-iori}]
 {{- end }}
 {{- with $journalConnections }}
 ---

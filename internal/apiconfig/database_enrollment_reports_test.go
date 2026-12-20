@@ -336,10 +336,7 @@ func TestSubmittedDatabaseEnrollmentNeedsIndependentLiveReadAfterRestart(t *test
 	receipt.AuthMount, receipt.AuthMountAccessor = kindidentity.FoundationAuthMount, "auth_kubernetes_one"
 	receipt.IssuerSPKI, receipt.Identities, fact.IssuerSPKISHA256 = "", nil, [sha256.Size]byte{}
 	request := databaseEnrollmentV2ReportTestRequest(t, fact, "8d78bbfb-2615-4845-a8cf-6adf471efa12", true)
-	persisted, err := json.Marshal(request.FoundationAudit)
-	if err != nil {
-		t.Fatal(err)
-	}
+	persisted := request.FoundationAudit
 	scope, generation := receipt.Scope, receipt.Generation
 	var providerUnavailable, revokeDuringRead, changedReceipt bool
 	observations := 0
@@ -352,7 +349,7 @@ func TestSubmittedDatabaseEnrollmentNeedsIndependentLiveReadAfterRestart(t *test
 					return DatabaseEnrollmentReportReadback{}, dborderowner.ErrUnavailable
 				}
 				if revokeDuringRead {
-					persisted = nil
+					persisted = kindidentity.BaoDatabaseFoundationAuditWitness{}
 				}
 				current := databaseEnrollmentReportTestFresh(fact)
 				if changedReceipt {
@@ -363,9 +360,9 @@ func TestSubmittedDatabaseEnrollmentNeedsIndependentLiveReadAfterRestart(t *test
 		if err != nil {
 			t.Fatal(err)
 		}
-		api.readWitness = func(_ context.Context, requested dborderowner.Scope, uuid string) ([]byte, error) {
+		api.readWitness = func(_ context.Context, requested dborderowner.Scope, uuid string) (kindidentity.BaoDatabaseFoundationAuditWitness, error) {
 			if requested != scope || uuid != generation {
-				return nil, dborderowner.ErrDenied
+				return kindidentity.BaoDatabaseFoundationAuditWitness{}, dborderowner.ErrDenied
 			}
 			return persisted, nil
 		}

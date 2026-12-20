@@ -4,6 +4,7 @@
 package apiruntime
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -13,6 +14,42 @@ import (
 	"github.com/PRO-Robotech/iori/internal/kindidentity"
 	"github.com/PRO-Robotech/iori/internal/store"
 )
+
+func (a *databaseEnrollmentAuthority) witness(ctx context.Context, raw []byte) (kindidentity.DatabaseEnrollmentWitnessResponse, int, time.Time) {
+	var none kindidentity.DatabaseEnrollmentWitnessResponse
+	var request kindidentity.DatabaseEnrollmentWitnessRequest
+	if !kindidentity.DecodeDatabaseEnrollmentWitnessPacket(raw, &request) || !request.Valid() {
+		return none, http.StatusBadRequest, time.Time{}
+	}
+	if request.Scope.InstallationID != a.installation {
+		return none, http.StatusForbidden, time.Time{}
+	}
+	if a.readWitness == nil {
+		return none, http.StatusServiceUnavailable, time.Time{}
+	}
+	observed, err := a.readWitness(ctx, request.Scope, request.Generation)
+	var witness kindidentity.BaoDatabaseFoundationAuditWitness
+	if err != nil || len(observed) == 0 || len(observed) > store.DatabaseEnrollmentWitnessLimit ||
+		json.Unmarshal(observed, &witness) != nil || ctx.Err() != nil {
+		return none, http.StatusServiceUnavailable, time.Time{}
+	}
+	canonical, err := json.Marshal(witness)
+	if err != nil || !bytes.Equal(observed, canonical) {
+		return none, http.StatusServiceUnavailable, time.Time{}
+	}
+	current, _, err := a.observe(ctx, request.Scope)
+	reply := kindidentity.DatabaseEnrollmentWitnessResponse{Request: request, Witness: witness}
+	now := time.Now()
+	if err != nil || current.EnrollmentGeneration != request.Generation || !witness.MatchesCurrentAssignment(a.openBaoSPKI, current, now) ||
+		!reply.Valid(request, now) || ctx.Err() != nil {
+		return none, http.StatusServiceUnavailable, time.Time{}
+	}
+	until := current.ValidUntil
+	if audit := witness.ValidUntil(); audit.Before(until) {
+		until = audit
+	}
+	return reply, http.StatusOK, until
+}
 
 func (a *databaseEnrollmentAuthority) report(ctx context.Context, raw []byte) (kindidentity.BaoDatabaseEnrollmentSubmission, int, time.Time) {
 	var none kindidentity.BaoDatabaseEnrollmentSubmission

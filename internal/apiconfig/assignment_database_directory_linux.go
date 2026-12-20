@@ -12,15 +12,12 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/jackc/pgx/v5/pgxpool"
-
 	"github.com/PRO-Robotech/iori/internal/dborderbridge"
 	"github.com/PRO-Robotech/iori/internal/dbordereffect"
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
 	"github.com/PRO-Robotech/iori/internal/kindidentity"
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
-	"github.com/PRO-Robotech/iori/internal/store"
 )
 
 func (w *loadedAssignmentInstallationWorkload) openAssignmentDatabaseDirectory(ctx context.Context, cfg assignmentControllerConfig,
@@ -63,17 +60,9 @@ func (w *loadedAssignmentInstallationWorkload) openAssignmentDatabaseDirectory(c
 			return nil, err
 		}
 		if report.EnrollmentVersion == kindidentity.DatabaseEnrollmentKubernetesVersion {
-			reports.readWitness = func(ctx context.Context, scope dborderowner.Scope, generation string) ([]byte, error) {
-				database, err := w.databaseOrderRegistrar()
-				if err != nil {
-					return nil, dborderowner.ErrUnavailable
-				}
-				pool, err := pgxpool.NewWithConfig(ctx, database)
-				if err != nil {
-					return nil, dborderowner.ErrUnavailable
-				}
-				defer pool.Close()
-				return store.ReadDatabaseEnrollmentWitness(ctx, pool, w.embedded.wal, scope.InstallationID, scope.Address, generation)
+			reports.readWitness, err = w.openDatabaseEnrollmentWitnessReader(cfg.InstallationID, kubePin, report.PublicPinRecordUID)
+			if err != nil {
+				return nil, err
 			}
 		}
 	}
