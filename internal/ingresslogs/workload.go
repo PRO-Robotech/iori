@@ -10,9 +10,9 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"regexp"
-	"strconv"
 	"time"
 
+	"github.com/PRO-Robotech/iori/internal/databaseidentity"
 	"github.com/PRO-Robotech/iori/internal/observabilityhttp"
 	"github.com/PRO-Robotech/iori/internal/store"
 )
@@ -58,7 +58,7 @@ func (source WorkloadSource) ValidDatabase(database string) bool {
 	case BuildLogs, ApplicationLogs:
 		return database == ""
 	case DatabaseLogs:
-		return scopeName.MatchString(database)
+		return databaseidentity.ValidRequestID(database)
 	default:
 		return false
 	}
@@ -67,37 +67,40 @@ func (source WorkloadSource) ValidDatabase(database string) bool {
 func (c *Client) ReadWorkload(ctx context.Context, address store.Address, source WorkloadSource,
 	database string, query Query,
 ) ([]WorkloadEvent, error) {
-	if !observabilityhttp.ValidReadWindow(time.Now(), query.End, query.Valid) || !source.ValidDatabase(database) ||
+	if !observabilityhttp.ValidReadWindow(time.Now(), query.End, query.Valid) || source == DatabaseLogs || !source.ValidDatabase(database) ||
 		address.AccountID == "" || address.ProjectID == "" || address.ApplicationID == "" || address.EnvironmentID == "" {
 		return nil, ErrUnavailable
 	}
-	raw, err := c.read(ctx, address, query, workloadExpression(address, source, database))
+	raw, err := c.read(ctx, address, query, workloadExpression(address, source))
 	if err != nil {
 		return nil, err
 	}
-	return projectWorkload(raw, address, source, database, query)
+	return projectWorkload(raw, address, source, query)
 }
 
-func workloadExpression(address store.Address, source WorkloadSource, database string) string {
-	filter := scopeExpression(string(source), address)
-	if source == DatabaseLogs {
-		filter += " AND database_id:=" + strconv.Quote(database)
-	}
-	return filter + " | fields _time, source, cluster_id, account_id, project_id, application_id, environment_id, database_id, pod_name, container, stream, _msg"
+func workloadExpression(address store.Address, source WorkloadSource) string {
+	return scopeExpression(string(source), address) +
+		" | fields _time, source, cluster_id, account_id, project_id, application_id, environment_id, database_id, pod_name, container, stream, _msg"
 }
 
-func projectWorkload(raw []byte, address store.Address, source WorkloadSource, database string, query Query) ([]WorkloadEvent, error) {
+func projectWorkload(raw []byte, address store.Address, source WorkloadSource, query Query) ([]WorkloadEvent, error) {
+	return scanWorkload(raw, query.Limit, func(line []byte) (WorkloadEvent, bool) {
+		return readWorkloadEvent(line, address, source, query)
+	})
+}
+
+func scanWorkload(raw []byte, limit int64, project func([]byte) (WorkloadEvent, bool)) ([]WorkloadEvent, error) {
 	if len(raw) > 0 && raw[len(raw)-1] != '\n' {
 		return nil, ErrUnavailable
 	}
-	events := make([]WorkloadEvent, 0, query.Limit)
+	events := make([]WorkloadEvent, 0, limit)
 	rows := bufio.NewScanner(bytes.NewReader(raw))
 	rows.Buffer(make([]byte, 1024), maxWorkloadLine)
 	for rows.Scan() {
-		if int64(len(events)) >= query.Limit {
+		if int64(len(events)) >= limit {
 			return nil, ErrUnavailable
 		}
-		event, ok := readWorkloadEvent(rows.Bytes(), address, source, database, query)
+		event, ok := project(rows.Bytes())
 		if !ok {
 			return nil, ErrUnavailable
 		}
@@ -109,22 +112,14 @@ func projectWorkload(raw []byte, address store.Address, source WorkloadSource, d
 	return events, nil
 }
 
-func readWorkloadEvent(line []byte, address store.Address, source WorkloadSource, database string, query Query) (WorkloadEvent, bool) {
+func readWorkloadEvent(line []byte, address store.Address, source WorkloadSource, query Query) (WorkloadEvent, bool) {
 	fields, ok := object(line)
-	if !ok {
+	if !ok || !workloadScope(fields, address, source) {
 		return WorkloadEvent{}, false
 	}
-	for key, value := range map[string]string{
-		"source": string(source), "account_id": address.AccountID, "project_id": address.ProjectID,
-		"application_id": address.ApplicationID, "environment_id": address.EnvironmentID,
-	} {
-		if stringField(fields[key]) != value {
-			return WorkloadEvent{}, false
-		}
-	}
-	if rawDB, hasDB := fields["database_id"]; database != "" || hasDB {
+	if rawDB, hasDB := fields["database_id"]; hasDB {
 		var actualDB *string
-		if json.Unmarshal(rawDB, &actualDB) != nil || actualDB == nil || *actualDB != database {
+		if json.Unmarshal(rawDB, &actualDB) != nil || actualDB == nil || *actualDB != "" {
 			return WorkloadEvent{}, false
 		}
 	}
@@ -143,4 +138,10 @@ func readWorkloadEvent(line []byte, address store.Address, source WorkloadSource
 	}
 	event.Message = *message
 	return event, true
+}
+
+func workloadScope(fields map[string]json.RawMessage, address store.Address, source WorkloadSource) bool {
+	return stringField(fields["source"]) == string(source) && stringField(fields["account_id"]) == address.AccountID &&
+		stringField(fields["project_id"]) == address.ProjectID && stringField(fields["application_id"]) == address.ApplicationID &&
+		stringField(fields["environment_id"]) == address.EnvironmentID
 }

@@ -12,6 +12,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/PRO-Robotech/iori/internal/cnpgmetrics/contract"
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
 	"github.com/PRO-Robotech/iori/internal/dborderstatus"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
@@ -77,7 +78,7 @@ func newDatabaseOrderStatusClient(installation string, transport ownerhttp.Confi
 			return none, ownerhttp.ErrUnavailable
 		}
 		request := dborderstatus.OwnerStatusRequest{Version: dborderstatus.OwnerStatusVersion, Nonce: nonce.String(), Basis: basis,
-			IncludeCNPGMetrics: dborderstatus.CNPGMetricsRequested(ctx)}
+			IncludeCNPGMetrics: dborderstatus.CNPGMetricsRequested(ctx), IncludeCNPGLogs: dborderstatus.CNPGLogsRequested(ctx)}
 		if !request.Valid(installation) {
 			return none, ownerhttp.ErrInvalidRequest
 		}
@@ -96,8 +97,10 @@ func newDatabaseOrderStatusClient(installation string, transport ownerhttp.Confi
 			reply.Observation.ObservedAt.Before(started) || reply.EvaluatedAt.After(now) || !now.Before(reply.Observation.FreshUntil) {
 			return none, ownerhttp.ErrInvalidResponse
 		}
-		if proof := reply.Observation.CNPGMetrics; proof != nil && proof.ObservedAt.Before(started) {
-			return none, ownerhttp.ErrInvalidResponse
+		for _, proof := range []*contract.Ownership{reply.Observation.CNPGMetrics, reply.Observation.CNPGLogs} {
+			if proof != nil && proof.ObservedAt.Before(started) {
+				return none, ownerhttp.ErrInvalidResponse
+			}
 		}
 		return reply.Observation, nil
 	}, nil

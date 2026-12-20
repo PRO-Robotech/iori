@@ -13,6 +13,8 @@ import (
 	"github.com/PRO-Robotech/iori/internal/dborderbridge"
 	"github.com/PRO-Robotech/iori/internal/dbordereffect"
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
+	"github.com/PRO-Robotech/iori/internal/kubeobserve"
+	"github.com/PRO-Robotech/iori/internal/observationregistry"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
@@ -169,9 +171,10 @@ func publishCNPGMetricsCandidates(pending chan []dborderbridge.SourceOrder, orde
 	}
 }
 
-func runDatabaseTenantMetrics(ctx context.Context, owner *dborderbridge.NativeOwner,
-	scrapes *dbordereffect.CNPGTenantMetricsScrapes, pending <-chan []dborderbridge.SourceOrder,
+func runDatabaseTenantObservations(ctx context.Context, owner *dborderbridge.NativeOwner,
+	scrapes *dbordereffect.CNPGTenantMetricsScrapes, registry observationregistry.Store, pending <-chan []dborderbridge.SourceOrder,
 ) {
+	renewals := make(map[dborderowner.Key]time.Time)
 	for {
 		var orders []dborderbridge.SourceOrder
 		select {
@@ -179,24 +182,76 @@ func runDatabaseTenantMetrics(ctx context.Context, owner *dborderbridge.NativeOw
 			return
 		case orders = <-pending:
 		}
+		nextRenewals := make(map[dborderowner.Key]time.Time, len(orders))
 		for _, order := range orders {
 			if ctx.Err() != nil {
 				return
 			}
-			reconcile, cancel := context.WithTimeout(ctx, cnpgMetricsItemBudget)
-			desired, err := owner.ReadTenantMetrics(reconcile, order)
-			if err == nil && desired != nil {
-				err = scrapes.Ensure(reconcile, desired.Target, desired.Confirm)
+			nextRenewals[order.Key] = renewals[order.Key]
+			logDue := registry != nil && !time.Now().Before(renewals[order.Key])
+			if scrapes == nil && !logDue {
+				continue
 			}
+			read, cancel := context.WithTimeout(ctx, cnpgMetricsItemBudget)
+			desired, err := owner.ReadTenantObservations(read, order, scrapes != nil, logDue)
 			cancel()
 			if err != nil && ctx.Err() == nil {
-				slog.Debug("CNPG metrics reconcile pending")
+				slog.Debug("CNPG observation reconcile pending")
+			}
+			if desired.Metrics != nil {
+				reconcile, done := context.WithTimeout(ctx, cnpgMetricsItemBudget)
+				err := scrapes.Ensure(reconcile, desired.Metrics.Target, desired.Metrics.Confirm)
+				done()
+				if err != nil && ctx.Err() == nil {
+					slog.Debug("CNPG metrics reconcile pending")
+				}
+			}
+			if desired.Logs != nil {
+				reconcile, done := context.WithTimeout(ctx, cnpgMetricsItemBudget)
+				err := publishDatabaseLogBinding(reconcile, registry, order, *desired.Logs)
+				done()
+				if err == nil {
+					nextRenewals[order.Key] = time.Now().Add(observationregistry.DatabaseLogRefreshInterval)
+				} else if ctx.Err() == nil {
+					slog.Debug("CNPG log routing pending")
+				}
 			}
 		}
+		renewals = nextRenewals
 		if !waitCNPGMetrics(ctx, cnpgMetricsPoll) {
 			return
 		}
 	}
+}
+
+func publishDatabaseLogBinding(ctx context.Context, registry observationregistry.Store, order dborderbridge.SourceOrder,
+	desired dborderbridge.NativeTenantLogs,
+) error {
+	proof, err := desired.Observe(ctx)
+	if err != nil {
+		return err
+	}
+	// Vector uses milliseconds. Round the lower bound up and the upper
+	// bound down to retain only the interval that was actually observed.
+	since := proof.Since.UnixMilli()
+	if time.UnixMilli(since).Before(proof.Since) {
+		since++
+	}
+	binding := observationregistry.DatabaseLogBinding{
+		InstallationID: order.Key.Scope.InstallationID, Address: kubeobserve.RouteReferenceAddress(order.Key.Scope.Address),
+		RequestID: order.Key.RequestID, DecisionID: desired.DecisionID, ClusterID: proof.ClusterID, ClusterName: proof.ClusterName,
+		ClusterUID: proof.ClusterUID, DatabaseUID: proof.DatabaseUID, PodName: proof.PodName, PodUID: proof.PodUID,
+		Since: since, ObservedThrough: proof.ObservedAt.UnixMilli(),
+	}
+	return observationregistry.PublishDatabaseLogs(ctx, registry, binding, func(ctx context.Context) error {
+		if err := desired.Confirm(ctx); err != nil {
+			return err
+		}
+		if !proof.Valid(time.Now()) {
+			return dborderowner.ErrUnavailable
+		}
+		return nil
+	})
 }
 
 func waitCNPGMetrics(ctx context.Context, delay time.Duration) bool {

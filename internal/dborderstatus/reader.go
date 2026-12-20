@@ -32,6 +32,7 @@ type Observation struct {
 	ObservedAt, FreshUntil                           time.Time
 	SQLReachable                                     bool
 	CNPGMetrics                                      *contract.Ownership `json:"cnpgMetrics,omitempty"`
+	CNPGLogs                                         *contract.Ownership `json:"cnpgLogs,omitempty"`
 }
 
 type Reader func(context.Context, Basis) (Observation, error)

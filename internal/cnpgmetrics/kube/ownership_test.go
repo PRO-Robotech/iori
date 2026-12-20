@@ -56,6 +56,8 @@ func TestCNPGMetricsOwnershipStrictNativeReads(t *testing.T) {
 		databaseUID  string
 		readUID      string
 		exporterTLS  bool
+		logs         bool
+		databaseAge  time.Duration
 		want         error
 	}{
 		{name: "current primary", ownerUID: target.ClusterUID, databaseUID: target.DatabaseUID, readUID: uid(17), exporterTLS: true},
@@ -64,9 +66,15 @@ func TestCNPGMetricsOwnershipStrictNativeReads(t *testing.T) {
 		{name: "replaced Database", ownerUID: target.ClusterUID, databaseUID: uid(7), readUID: uid(17), exporterTLS: true, want: contract.ErrOwnership},
 		{name: "wrong reader identity", ownerUID: target.ClusterUID, databaseUID: target.DatabaseUID, readUID: uid(18), exporterTLS: true, want: contract.ErrOwnership},
 		{name: "old non-TLS profile", ownerUID: target.ClusterUID, databaseUID: target.DatabaseUID, readUID: uid(17), want: contract.ErrOwnership},
+		{name: "logs without exporter", ownerUID: target.ClusterUID, databaseUID: target.DatabaseUID, readUID: uid(17), logs: true, databaseAge: time.Minute},
+		{name: "logs with a replaced Database", ownerUID: target.ClusterUID, databaseUID: uid(7), readUID: uid(17), logs: true, want: contract.ErrOwnership},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			nativeReads := 0
+			databaseAge := tc.databaseAge
+			if databaseAge == 0 {
+				databaseAge = time.Hour
+			}
 			marshal := func(w http.ResponseWriter, apiVersion, kind string, metadata, body map[string]any) {
 				t.Helper()
 				base := map[string]any{"apiVersion": apiVersion, "kind": kind, "metadata": metadata}
@@ -112,7 +120,7 @@ func TestCNPGMetricsOwnershipStrictNativeReads(t *testing.T) {
 							"spec": map[string]any{"monitoring": map[string]any{"tls": map[string]bool{"enabled": tc.exporterTLS},
 								"disableDefaultQueries": false}}})
 				case cnpgPath + "databases/" + target.DatabaseName:
-					marshal(w, cnpgAPI, "Database", meta(target.DatabaseName, namespace, tc.databaseUID, now.Add(-time.Hour)),
+					marshal(w, cnpgAPI, "Database", meta(target.DatabaseName, namespace, tc.databaseUID, now.Add(-databaseAge)),
 						map[string]any{"spec": map[string]any{"name": database, "cluster": map[string]string{"name": target.ClusterName}}})
 				case corePath + namespace + "/pods/" + podName:
 					podMeta := meta(podName, namespace, uid(19), now.Add(-30*time.Minute))
@@ -138,12 +146,16 @@ func TestCNPGMetricsOwnershipStrictNativeReads(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			proof, err := reader.Observe(t.Context(), target)
+			read := reader.Observe
+			if tc.logs {
+				read = reader.ObserveLogs
+			}
+			proof, err := read(t.Context(), target)
 			if !errors.Is(err, tc.want) {
 				t.Fatalf("observe returned %v, want %v", err, tc.want)
 			}
 			if err == nil && (!proof.Valid(time.Now()) || proof.PodName != podName || proof.PodUID != uid(19) ||
-				proof.ClusterUID != target.ClusterUID || proof.DatabaseUID != target.DatabaseUID || !proof.Since.Equal(now.Add(-5*time.Minute))) {
+				proof.ClusterUID != target.ClusterUID || proof.DatabaseUID != target.DatabaseUID || !proof.Since.Equal(now.Add(-min(5*time.Minute, databaseAge)))) {
 				t.Fatalf("incorrect ownership interval: %+v", proof)
 			}
 		})

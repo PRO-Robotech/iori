@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"net/url"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/observabilityhttp"
@@ -27,20 +26,20 @@ func ValidateQueryForm(form url.Values, now time.Time) (store.Address, int64) {
 	start, _ := time.Parse(time.RFC3339, form.Get("start"))
 	end, _ := time.Parse(time.RFC3339, form.Get("end"))
 	limit, _ := strconv.ParseInt(form.Get("limit"), 10, 64)
+	if source == string(DatabaseLogs) {
+		if validateDatabaseLogForm(form, address, start, end, now, limit) {
+			return address, maxWorkloadReply
+		}
+		return store.Address{}, 0
+	}
 	query := Query{Start: start.Unix(), End: end.Unix(), Limit: limit}
 	expected, maxBytes := expression(address), int64(maxReply)
 	if source != dataset {
 		workload := WorkloadSource(source)
-		var database string
-		if workload == DatabaseLogs {
-			_, suffix, _ := strings.Cut(raw, " AND database_id:=")
-			quoted, _, _ := strings.Cut(suffix, " | fields ")
-			database, _ = strconv.Unquote(quoted)
-		}
-		if !workload.ValidDatabase(database) {
+		if !workload.ValidDatabase("") {
 			return store.Address{}, 0
 		}
-		expected, maxBytes = workloadExpression(address, workload, database), maxWorkloadReply
+		expected, maxBytes = workloadExpression(address, workload), maxWorkloadReply
 	}
 	if !observabilityhttp.ValidReadWindow(now, query.End, query.Valid) || queryForm(query, expected).Encode() != form.Encode() {
 		return store.Address{}, 0

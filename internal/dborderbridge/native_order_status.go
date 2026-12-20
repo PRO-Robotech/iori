@@ -38,6 +38,7 @@ type nativeOrderStatusReader struct {
 	readOrder   func(context.Context, dborderowner.Key) (dborderowner.ProviderOrderStatus, error)
 	readBinding func(context.Context, dborderowner.ProviderOrderStatus) (nativeBindingObservation, error)
 	readMetrics func(context.Context, cnpgkube.Target) (contract.Ownership, error)
+	readLogs    func(context.Context, cnpgkube.Target) (contract.Ownership, error)
 }
 
 // DatabaseOrderStatusReader binds a read-only status reader to this owner and
@@ -67,6 +68,7 @@ func (o *NativeOwner) nativeOrderReader(config NativeOwnerConfig, probe NativeDa
 	reader := nativeOrderStatusReader{
 		authority: authority, readOrder: o.registry.ReadProviderOrderStatus, readBinding: readBinding,
 		readMetrics: config.CNPG.ReadCNPGMetricsOwnership,
+		readLogs:    config.CNPG.ReadCNPGLogsOwnership,
 	}
 	return reader, nil
 }
@@ -142,13 +144,18 @@ func (r nativeOrderStatusReader) observe(ctx context.Context, basis dborderstatu
 
 	ctx, cancelObservation := context.WithDeadline(ctx, until)
 	defer cancelObservation()
-	var metrics *contract.Ownership
-	if reason == dborderstatus.PostgreSQLReady && dborderstatus.CNPGMetricsRequested(ctx) && r.readMetrics != nil {
+	var ownership *contract.Ownership
+	readOwnership := r.readMetrics
+	if dborderstatus.CNPGLogsRequested(ctx) {
+		readOwnership = r.readLogs
+	}
+	if reason == dborderstatus.PostgreSQLReady && readOwnership != nil &&
+		(dborderstatus.CNPGMetricsRequested(ctx) || dborderstatus.CNPGLogsRequested(ctx)) {
 		target, err := cnpgkube.TargetFromPublication(*order.Publication, accepted.DecisionID)
 		if err == nil {
-			proof, err := r.readMetrics(ctx, target)
-			if err == nil && proof.Valid(time.Now()) {
-				metrics = &proof
+			proof, err := readOwnership(ctx, target)
+			if err == nil && target.Matches(proof) && proof.Valid(time.Now()) {
+				ownership = &proof
 			}
 		}
 	}
@@ -172,17 +179,21 @@ func (r nativeOrderStatusReader) observe(ctx context.Context, basis dborderstatu
 	if ctx.Err() != nil || !dborderstatus.FreshWindow(now, now, freshUntil) {
 		return none, dborderowner.ErrUnavailable
 	}
-	if metrics != nil {
-		metrics.FreshUntil = minDeadline(metrics.FreshUntil, freshUntil).UTC()
-		if !metrics.Valid(now) {
-			metrics = nil
+	if ownership != nil {
+		ownership.FreshUntil = minDeadline(ownership.FreshUntil, freshUntil).UTC()
+		if !ownership.Valid(now) {
+			ownership = nil
 		}
 	}
 	observed := dborderstatus.Observation{
 		Basis: basis, AdmissionDecisionID: accepted.DecisionID, AdmissionSpecDigest: accepted.SpecDigest,
 		AdmissionRevision: accepted.SpecRevision, AdmissionAssignmentGeneration: accepted.AssignmentGeneration,
 		Reason: reason, ObservedAt: now.UTC(), FreshUntil: freshUntil.UTC(), SQLReachable: reason == dborderstatus.PostgreSQLReady,
-		CNPGMetrics: metrics,
+	}
+	if dborderstatus.CNPGLogsRequested(ctx) {
+		observed.CNPGLogs = ownership
+	} else {
+		observed.CNPGMetrics = ownership
 	}
 	return nativeOrderObservation{Observation: observed, snapshot: snapshot, migrationPrimary: binding.migrationPrimary,
 		tlsValidUntil: binding.tlsValidUntil}, nil

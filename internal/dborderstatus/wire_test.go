@@ -58,6 +58,20 @@ func TestOwnerStatusWireBindsExactRequestAndFreshEvidence(t *testing.T) {
 	if reply.Valid(requested) {
 		t.Fatal("proof outlived status authority")
 	}
+	proof.FreshUntil = reply.Observation.FreshUntil
+	reply.Observation.CNPGMetrics, reply.Observation.CNPGLogs = nil, &proof
+	if reply.Valid(requested) {
+		t.Fatal("metrics response accepted an unsolicited logs proof")
+	}
+	requested.IncludeCNPGLogs = true
+	if requested.Valid(b.InstallationID) {
+		t.Fatal("combined metrics and logs authority was accepted")
+	}
+	requested.IncludeCNPGMetrics = false
+	reply.Request = requested
+	if !requested.Valid(b.InstallationID) || !reply.Valid(requested) {
+		t.Fatal("status rejected its requested and current logs proof")
+	}
 
 	for _, tc := range []struct {
 		name   string

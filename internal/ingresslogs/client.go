@@ -93,7 +93,11 @@ func (c *Client) Read(ctx context.Context, address store.Address, query Query) (
 }
 
 func (c *Client) read(ctx context.Context, address store.Address, query Query, expression string) ([]byte, error) {
-	raw, err := c.transport.PostForm(ctx, queryForm(query, expression), &observabilityhttp.ApplicationTenant{
+	return c.readForm(ctx, address, queryForm(query, expression))
+}
+
+func (c *Client) readForm(ctx context.Context, address store.Address, form url.Values) ([]byte, error) {
+	raw, err := c.transport.PostForm(ctx, form, &observabilityhttp.ApplicationTenant{
 		AccountID: address.AccountID, ApplicationID: address.ApplicationID,
 	})
 	if err != nil {

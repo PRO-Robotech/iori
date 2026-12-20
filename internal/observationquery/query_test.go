@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/appmetrics"
+	"github.com/PRO-Robotech/iori/internal/cnpgmetrics/contract"
 	"github.com/PRO-Robotech/iori/internal/ingresslogs"
 	"github.com/PRO-Robotech/iori/internal/observationregistry"
 	"github.com/PRO-Robotech/iori/internal/store"
@@ -35,6 +36,11 @@ var address = store.Address{
 const (
 	otherApplication = "iap-00000000000000005"
 	otherProject     = "prj-00000000000000006"
+	dbClusterUID     = "00000000-0000-4000-8000-000000000007"
+	dbDatabaseUID    = "00000000-0000-4000-8000-000000000008"
+	dbPodUID         = "00000000-0000-4000-8000-000000000009"
+	dbClusterName    = "iori-000000000000000000000000-pg"
+	dbPodName        = dbClusterName + "-1"
 	registryJSON     = `{"version":1,"tenants":{
 		"acc-00000000000000001/iap-00000000000000003":{"project_id":"prj-00000000000000002","account_number":17,"project_number":31},
 		"acc-00000000000000001/iap-00000000000000005":{"project_id":"prj-00000000000000006","account_number":17,"project_number":32}
@@ -163,6 +169,9 @@ func TestQueryProxyWithIoriClients(t *testing.T) {
 				entry["stream"], entry["_msg"] = "stdout", "fixture workload message"
 				if database != "" {
 					entry["database_id"] = database
+					entry["cnpg_cluster_uid"], entry["cnpg_database_uid"], entry["pod_uid"] = dbClusterUID, dbDatabaseUID, dbPodUID
+					entry["pod_name"], entry["container"] = dbPodName, "postgres"
+					entry["severity"], entry["sqlstate"] = "ERROR", "23505"
 				}
 			}
 			if err := json.NewEncoder(w).Encode(entry); err != nil {
@@ -197,15 +206,19 @@ func TestQueryProxyWithIoriClients(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, source := range []ingresslogs.WorkloadSource{ingresslogs.BuildLogs, ingresslogs.ApplicationLogs, ingresslogs.DatabaseLogs} {
-		database := ""
-		if source == ingresslogs.DatabaseLogs {
-			database = "primary"
-		}
-		events, err := workload.ReadWorkload(t.Context(), address, source, database, logQuery)
+	for _, source := range []ingresslogs.WorkloadSource{ingresslogs.BuildLogs, ingresslogs.ApplicationLogs} {
+		events, err := workload.ReadWorkload(t.Context(), address, source, "", logQuery)
 		if err != nil || len(events) != 1 || events[0].Message != "fixture workload message" {
 			t.Fatalf("workload %s through proxy: %v, %v", source, events, err)
 		}
+	}
+	at := time.Now().UTC()
+	db := contract.Ownership{ClusterID: "site-a", ClusterName: dbClusterName, ClusterUID: dbClusterUID,
+		DatabaseUID: dbDatabaseUID, PodUID: dbPodUID, PodName: dbPodName, Since: time.Unix(logQuery.Start, 0).UTC(),
+		ObservedAt: at, FreshUntil: at.Add(time.Second)}
+	if events, err := workload.ReadDatabase(t.Context(), address, "primary", db, logQuery); err != nil ||
+		len(events) != 1 || events[0].Message != "ERROR 23505 unique constraint violation" {
+		t.Fatalf("database through proxy: %v, %v", events, err)
 	}
 	other := address
 	other.ApplicationID, other.ProjectID = otherApplication, otherProject
@@ -286,6 +299,10 @@ func TestInvalidQueryNeverReachesBackend(t *testing.T) {
 		{"foreign tenant", func(r *http.Request, _ url.Values) { r.Header.Set("X-Iori-Application-Id", otherApplication) }, http.StatusNotFound},
 		{"wildcard LogsQL", func(_ *http.Request, form url.Values) { form.Set("query", "*") }, http.StatusBadRequest},
 		{"append LogsQL", func(_ *http.Request, form url.Values) { form.Set("query", form.Get("query")+" | fields *") }, http.StatusBadRequest},
+		{"legacy database LogsQL", func(_ *http.Request, form url.Values) {
+			base, _, _ := strings.Cut(form.Get("query"), " | fields ")
+			form.Set("query", strings.Replace(base, "envoy_access", string(ingresslogs.DatabaseLogs), 1)+` AND database_id:="primary" | fields _msg`)
+		}, http.StatusBadRequest},
 		{"duplicate expression", func(_ *http.Request, form url.Values) { form.Add("query", form.Get("query")) }, http.StatusBadRequest},
 		{"partial logs", func(_ *http.Request, form url.Values) { form.Set("allow_partial_response", "true") }, http.StatusBadRequest},
 		{"unknown parameter", func(_ *http.Request, form url.Values) { form.Set("extra_filters", "*") }, http.StatusBadRequest},
@@ -562,16 +579,21 @@ func logForm(scope store.Address, q ingresslogs.Query, source, database string) 
 	expression := fmt.Sprintf("source:=%q AND account_id:=%q AND project_id:=%q AND application_id:=%q AND environment_id:=%q",
 		source, scope.AccountID, scope.ProjectID, scope.ApplicationID, scope.EnvironmentID)
 	if database != "" {
-		expression += fmt.Sprintf(" AND database_id:=%q", database)
+		expression += fmt.Sprintf(` AND database_id:=%q AND cluster_id:="site-a" AND cnpg_cluster_uid:=%q AND cnpg_database_uid:=%q AND pod_uid:=%q AND pod_name:=%q AND container:="postgres" AND stream:="stdout"`,
+			database, dbClusterUID, dbDatabaseUID, dbPodUID, dbPodName)
 	}
+	end := time.Unix(q.End, 0).UTC()
 	if source == "envoy_access" {
 		expression += " | fields _time, source, account_id, project_id, application_id, environment_id, method, status, duration_ms, bytes_received, bytes_sent"
+	} else if source == string(ingresslogs.DatabaseLogs) {
+		expression += " | fields _time, source, account_id, project_id, application_id, environment_id, database_id, cluster_id, cnpg_cluster_uid, cnpg_database_uid, pod_uid, pod_name, container, stream, severity, sqlstate"
+		end = end.Add(-time.Nanosecond)
 	} else {
 		expression += " | fields _time, source, cluster_id, account_id, project_id, application_id, environment_id, database_id, pod_name, container, stream, _msg"
 	}
 	return url.Values{
 		"query": {expression}, "start": {time.Unix(q.Start, 0).UTC().Format(time.RFC3339)},
-		"end": {time.Unix(q.End, 0).UTC().Format(time.RFC3339)}, "limit": {fmt.Sprint(q.Limit)},
+		"end": {end.Format(time.RFC3339Nano)}, "limit": {fmt.Sprint(q.Limit)},
 		"timeout": {"1s"}, "allow_partial_response": {"false"},
 	}
 }

@@ -6,21 +6,23 @@ package service
 import (
 	"context"
 	"errors"
-	"slices"
 	"time"
 
 	"google.golang.org/grpc/codes"
-	"google.golang.org/protobuf/encoding/protojson"
 
 	"github.com/PRO-Robotech/iori/internal/apierror"
+	"github.com/PRO-Robotech/iori/internal/cnpgmetrics/contract"
+	"github.com/PRO-Robotech/iori/internal/dborderstatus"
 	"github.com/PRO-Robotech/iori/internal/ingresslogs"
-	"github.com/PRO-Robotech/iori/internal/spec"
 	"github.com/PRO-Robotech/iori/internal/store"
-	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
 type WorkloadLogsReader interface {
 	ReadWorkload(context.Context, store.Address, ingresslogs.WorkloadSource, string, ingresslogs.Query) ([]ingresslogs.WorkloadEvent, error)
+}
+
+type databaseLogsReader interface {
+	ReadDatabase(context.Context, store.Address, string, contract.Ownership, ingresslogs.Query) ([]ingresslogs.WorkloadEvent, error)
 }
 
 func (s *Service) WithWorkloadLogs(reader WorkloadLogsReader) (*Service, error) {
@@ -64,20 +66,25 @@ func (s *Service) ReadWorkloadLogs(ctx context.Context, environmentID string, so
 	if err := s.chargeRequest(ctx, caller, address, false); err != nil {
 		return page, err
 	}
+	var events []ingresslogs.WorkloadEvent
+	var until time.Time
+	var readErr error
 	if source == ingresslogs.DatabaseLogs {
-		if err := s.requireOrderedDatabase(ctx, address, database); err != nil {
-			if checkErr := s.recheckPlannedEnvironment(ctx, caller, address, action, readEnvironment); checkErr != nil {
-				return page, checkErr
-			}
-			return page, err
+		events, until, readErr = s.readDatabaseLogs(ctx, address, database, query)
+	} else {
+		events, readErr = s.workloadLogs.ReadWorkload(ctx, address, source, database, query)
+		if readErr != nil {
+			readErr = apierror.DependencyFor(apierror.SourceVictoriaLogs, readErr)
 		}
 	}
-	events, readErr := s.workloadLogs.ReadWorkload(ctx, address, source, database, query)
 	if err := s.recheckPlannedEnvironment(ctx, caller, address, action, readEnvironment); err != nil {
 		return page, err
 	}
 	if readErr != nil {
-		return page, apierror.DependencyFor(apierror.SourceVictoriaLogs, readErr)
+		return page, readErr
+	}
+	if source == ingresslogs.DatabaseLogs && (ctx.Err() != nil || !time.Now().Before(until)) {
+		return page, apierror.Dependency()
 	}
 	if events == nil {
 		events = []ingresslogs.WorkloadEvent{}
@@ -85,22 +92,59 @@ func (s *Service) ReadWorkloadLogs(ctx context.Context, environmentID string, so
 	return ingresslogs.WorkloadPage{Query: query, Events: events}, nil
 }
 
-func (s *Service) requireOrderedDatabase(ctx context.Context, address store.Address, database string) error {
-	environment, current, err := s.repo.ReadEnvironment(ctx, address)
+func (s *Service) readDatabaseLogs(ctx context.Context, address store.Address, database string, query ingresslogs.Query) (
+	[]ingresslogs.WorkloadEvent, time.Time, error,
+) {
+	basis, err := s.databaseStatusBasis(ctx, address, database)
 	if err != nil {
-		return storageError(err)
+		return nil, time.Time{}, err
 	}
-	if !environment.Confirmed || environment.Address != address || current == nil || current.NormalizationVersion < spec.Version4 {
-		return apierror.NotFound()
+	reader, ok := s.workloadLogs.(databaseLogsReader)
+	if !ok || s.databaseOrderStatus == nil || basis.AssignmentGeneration <= 0 {
+		return nil, time.Time{}, apierror.Dependency()
 	}
-	var declaration ioriv1.ApplicationSpec
-	if protojson.Unmarshal(current.Spec, &declaration) != nil || declaration.GetSchemaVersion() != "2" {
-		return apierror.Dependency()
+	observe := func(ctx context.Context) (dborderstatus.Observation, error) {
+		bounded, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		observation, err := dborderstatus.ReadCNPGLogs(bounded, s.databaseOrderStatus.read, basis)
+		now := time.Now()
+		if err != nil || bounded.Err() != nil || observation.CNPGLogs == nil || !observation.CNPGLogs.Valid(now) ||
+			observation.CNPGLogs.ObservedAt.After(observation.ObservedAt) || observation.CNPGLogs.FreshUntil.After(observation.FreshUntil) ||
+			databaseObservedReason(observation, basis, now) != dborderstatus.PostgreSQLReady {
+			return dborderstatus.Observation{}, apierror.Dependency()
+		}
+		return observation, nil
 	}
-	if !slices.ContainsFunc(declaration.GetDatabaseRequests(), func(order *ioriv1.DatabaseRequest) bool {
-		return order.GetId() == database
-	}) {
-		return apierror.NotFound()
+	first, err := observe(ctx)
+	if err != nil {
+		return nil, time.Time{}, err
 	}
-	return nil
+	before := *first.CNPGLogs
+	bounded, cancel := context.WithDeadline(ctx, before.FreshUntil)
+	defer cancel()
+	events, err := reader.ReadDatabase(bounded, address, database, before, query)
+	if err != nil {
+		return nil, time.Time{}, apierror.DependencyFor(apierror.SourceVictoriaLogs, err)
+	}
+	last, err := observe(bounded)
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+	if first.AdmissionDecisionID != last.AdmissionDecisionID || first.AdmissionRevision != last.AdmissionRevision ||
+		first.AdmissionSpecDigest != last.AdmissionSpecDigest || first.AdmissionAssignmentGeneration != last.AdmissionAssignmentGeneration ||
+		!last.CNPGLogs.ObservedAt.After(before.ObservedAt) || !before.SameLifetime(*last.CNPGLogs) {
+		return nil, time.Time{}, apierror.Dependency()
+	}
+	current, err := s.databaseStatusBasis(bounded, address, database)
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+	if current != basis || bounded.Err() != nil {
+		return nil, time.Time{}, apierror.Dependency()
+	}
+	until := before.FreshUntil
+	if last.CNPGLogs.FreshUntil.Before(until) {
+		until = last.CNPGLogs.FreshUntil
+	}
+	return events, until, nil
 }

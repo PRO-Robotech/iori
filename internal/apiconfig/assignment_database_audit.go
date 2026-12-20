@@ -207,7 +207,7 @@ func (r *assignmentDatabaseOrderAuditReader) bind(lifetime context.Context, runt
 		if err != nil {
 			return err
 		}
-		if cnpg.TenantMetrics {
+		if cnpg.TenantMetrics || runtime.tenantLogs != nil {
 			if r.itemReader.Username != cnpgkube.ReaderUsername {
 				return dborderowner.ErrDenied
 			}
@@ -219,7 +219,12 @@ func (r *assignmentDatabaseOrderAuditReader) bind(lifetime context.Context, runt
 			if err != nil {
 				return err
 			}
-			cnpg.ReadCNPGMetricsOwnership = bindAssignmentDatabaseRead(lifetime, ownership.Observe)
+			if cnpg.TenantMetrics {
+				cnpg.ReadCNPGMetricsOwnership = bindAssignmentDatabaseRead(lifetime, ownership.Observe)
+			}
+			if runtime.tenantLogs != nil {
+				cnpg.ReadCNPGLogsOwnership = bindAssignmentDatabaseRead(lifetime, ownership.ObserveLogs)
+			}
 		}
 		cnpg.Observer.ReadItem = bindAssignmentDatabaseRead(lifetime, items)
 		cnpg.Observer.VerifyNamespace = cnpg.Writer.VerifyNamespace

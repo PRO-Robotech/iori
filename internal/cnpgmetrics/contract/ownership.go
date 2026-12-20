@@ -54,3 +54,8 @@ func (o Ownership) Valid(now time.Time) bool {
 		!o.Since.After(o.ObservedAt) && !o.ObservedAt.After(now) && now.Before(o.FreshUntil) &&
 		!o.FreshUntil.After(o.ObservedAt.Add(MaxOwnershipLifetime))
 }
+
+func (o Ownership) SameLifetime(other Ownership) bool {
+	return o.ClusterID == other.ClusterID && o.ClusterName == other.ClusterName && o.ClusterUID == other.ClusterUID &&
+		o.DatabaseUID == other.DatabaseUID && o.PodName == other.PodName && o.PodUID == other.PodUID && o.Since.Equal(other.Since)
+}

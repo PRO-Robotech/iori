@@ -17,6 +17,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/dborderbridge"
 	"github.com/PRO-Robotech/iori/internal/dbordereffect"
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
+	"github.com/PRO-Robotech/iori/internal/observationregistry"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 )
 
@@ -37,6 +38,7 @@ type NativeDatabaseOrderRuntime struct {
 	ReconcileTimeout time.Duration
 
 	tenantMetrics *dbordereffect.CNPGTenantMetricsScrapes
+	tenantLogs    observationregistry.Store
 	activeWriter  *activeDatabaseWriterRegistration // Mounted admission shares its writer with the installation directory.
 }
 
@@ -133,10 +135,10 @@ func runNativeDatabaseOrderOwner(ctx context.Context, config NativeDatabaseOrder
 		})
 	}
 	var metricsOrders chan []dborderbridge.SourceOrder
-	if config.tenantMetrics != nil {
+	if config.tenantMetrics != nil || config.tenantLogs != nil {
 		metricsOrders = make(chan []dborderbridge.SourceOrder, 1)
 		workers = append(workers, func(running context.Context) error {
-			runDatabaseTenantMetrics(running, owner, config.tenantMetrics, metricsOrders)
+			runDatabaseTenantObservations(running, owner, config.tenantMetrics, config.tenantLogs, metricsOrders)
 			return nil
 		})
 	}

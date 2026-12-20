@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/access"
+	"github.com/PRO-Robotech/iori/internal/cnpgmetrics/contract"
+	"github.com/PRO-Robotech/iori/internal/dborderstatus"
 	"github.com/PRO-Robotech/iori/internal/ingresslogs"
 	"github.com/PRO-Robotech/iori/internal/service"
 	"github.com/PRO-Robotech/iori/internal/spec"
@@ -49,6 +51,12 @@ func (read workloadLogRead) ReadWorkload(ctx context.Context, address store.Addr
 	return read(ctx, address, source, database, query)
 }
 
+func (read workloadLogRead) ReadDatabase(ctx context.Context, address store.Address, database string, _ contract.Ownership,
+	query ingresslogs.Query,
+) ([]ingresslogs.WorkloadEvent, error) {
+	return read(ctx, address, ingresslogs.DatabaseLogs, database, query)
+}
+
 func TestWorkloadLogRoutesSeparateRightsAndDatabaseOrders(t *testing.T) {
 	tests := []struct {
 		name, path, params, action, database string
@@ -59,6 +67,8 @@ func TestWorkloadLogRoutesSeparateRightsAndDatabaseOrders(t *testing.T) {
 		{"build", "buildLogs", "", "v_readbuildlogs", "", ingresslogs.BuildLogs, true, false, 200, 1, 2},
 		{"application", "applicationLogs", "", "v_readapplicationlogs", "", ingresslogs.ApplicationLogs, true, false, 200, 1, 2},
 		{"database", "databaseLogs", "&database=primary", "v_readdatabaselogs", "primary", ingresslogs.DatabaseLogs, true, false, 200, 1, 2},
+		{"database grant revoked during Victoria read", "databaseLogs", "&database=primary", "v_readdatabaselogs", "primary", ingresslogs.DatabaseLogs, true, true, 403, 1, 3},
+		{"database name reused during Victoria read", "databaseLogs", "&database=primary", "v_readdatabaselogs", "primary", ingresslogs.DatabaseLogs, true, false, 503, 1, 2},
 		{"unauthorized database", "databaseLogs", "&database=primary", "v_readdatabaselogs", "primary", ingresslogs.DatabaseLogs, false, false, 403, 0, 2},
 		{"unknown database", "databaseLogs", "&database=other-db", "v_readdatabaselogs", "other-db", ingresslogs.DatabaseLogs, true, false, 404, 0, 2},
 		{"database cannot use build", "buildLogs", "&database=primary", "v_readbuildlogs", "", ingresslogs.BuildLogs, true, false, 400, 0, 0},
@@ -76,8 +86,38 @@ func TestWorkloadLogRoutesSeparateRightsAndDatabaseOrders(t *testing.T) {
 			registration := metricsRegistration(func(_ context.Context, addr store.Address) (bool, error) {
 				return addr == metricsAddress, nil
 			})
-			svc, err := service.New(&workloadLogRepository{metricsRepository{address: metricsAddress}}, authority,
-				registration, metricsManifest{}, keys, service.SpecRules{CurrentVersion: spec.Version4, Normalize: spec.NormalizeV1})
+			repo := &databaseStatusTestRepository{
+				workloadLogRepository: workloadLogRepository{metricsRepository{address: metricsAddress}}, generation: 3,
+			}
+			svc, err := service.New(repo, authority, registration, metricsManifest{}, keys,
+				service.SpecRules{CurrentVersion: spec.Version4, Normalize: spec.NormalizeV1, DatabaseInstallationID: "installation-test"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			since := time.Now().UTC().Add(-time.Hour)
+			ownerCalls := 0
+			svc, err = svc.WithDatabaseOrderStatus(func(ctx context.Context, basis service.DatabaseOrderStatusBasis) (service.DatabaseOrderStatusObservation, error) {
+				ownerCalls++
+				if !dborderstatus.CNPGLogsRequested(ctx) || dborderstatus.CNPGMetricsRequested(ctx) || basis.Address != metricsAddress ||
+					basis.RequestID != "primary" || basis.AssignmentGeneration != 3 {
+					t.Fatalf("invalid database log ownership request: %+v", basis)
+				}
+				at := time.Now().UTC()
+				proof := contract.Ownership{ClusterID: "site-a", ClusterName: "iori-000000000000000000000000-pg",
+					ClusterUID: "00000000-0000-4000-8000-000000000001", DatabaseUID: "00000000-0000-4000-8000-000000000002",
+					PodUID: "00000000-0000-4000-8000-000000000003", PodName: "iori-000000000000000000000000-pg-1",
+					Since: since, ObservedAt: at, FreshUntil: at.Add(time.Second)}
+				if ownerCalls == 2 && test.name == "database name reused during Victoria read" {
+					proof.ClusterUID = "00000000-0000-4000-8000-000000000004"
+					proof.DatabaseUID = "00000000-0000-4000-8000-000000000005"
+					proof.PodUID = "00000000-0000-4000-8000-000000000006"
+				}
+				return dborderstatus.Observation{
+					Basis: basis, Reason: dborderstatus.PostgreSQLReady, SQLReachable: true,
+					AdmissionDecisionID: "00000000-0000-4000-8000-000000000007", AdmissionSpecDigest: basis.SpecDigest,
+					AdmissionRevision: 1, AdmissionAssignmentGeneration: 3, ObservedAt: at, FreshUntil: proof.FreshUntil, CNPGLogs: &proof,
+				}, nil
+			})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -117,6 +157,13 @@ func TestWorkloadLogRoutesSeparateRightsAndDatabaseOrders(t *testing.T) {
 			if response.Code != test.status || calls != test.calls || len(authority.checks) != test.checks ||
 				(test.checks > 0 && authority.checks[0] != test.action) {
 				t.Fatalf("status=%d calls=%d checks=%v body=%s", response.Code, calls, authority.checks, response.Body.String())
+			}
+			wantOwnerCalls := 0
+			if test.source == ingresslogs.DatabaseLogs && test.calls > 0 {
+				wantOwnerCalls = 2
+			}
+			if ownerCalls != wantOwnerCalls {
+				t.Fatalf("owner checks = %d, want %d", ownerCalls, wantOwnerCalls)
 			}
 			if strings.Contains(response.Body.String(), "confirmed-resource-log") != (test.status == http.StatusOK) {
 				t.Fatalf("unexpected log visibility: %s", response.Body.String())

@@ -29,7 +29,9 @@ func (c *collector) serveWorkloadBindings(w http.ResponseWriter, r *http.Request
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
+	now := c.clock()
 	_ = json.NewEncoder(w).Encode(struct {
-		Snapshot map[string]observationregistry.WorkloadRoute `json:"snapshot"`
-	}{Snapshot: registry.WorkloadRoutes(c.clock())})
+		Snapshot         map[string]observationregistry.WorkloadRoute    `json:"snapshot"`
+		DatabaseSnapshot map[string]observationregistry.DatabaseLogRoute `json:"database_snapshot,omitempty"`
+	}{Snapshot: registry.WorkloadRoutes(now), DatabaseSnapshot: registry.DatabaseLogRoutes(now)})
 }

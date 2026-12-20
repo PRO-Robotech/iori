@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/PRO-Robotech/iori/internal/cnpgmetrics/contract"
 	"github.com/PRO-Robotech/iori/internal/databaseidentity"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/spec"
@@ -28,6 +29,7 @@ type OwnerStatusRequest struct {
 	Nonce              string `json:"nonce"`
 	Basis              Basis  `json:"basis"`
 	IncludeCNPGMetrics bool   `json:"includeCnpgMetrics,omitempty"`
+	IncludeCNPGLogs    bool   `json:"includeCnpgLogs,omitempty"`
 }
 
 type OwnerStatusReply struct {
@@ -41,6 +43,7 @@ func (r OwnerStatusRequest) Valid(installation string) bool {
 	a := b.Address
 	controller, serviceAccount := strings.CutPrefix(b.ControllerSubjectID, "service_account:")
 	return r.Version == OwnerStatusVersion && jwsv1.ValidJTI(r.Nonce) && b.InstallationID == installation &&
+		!(r.IncludeCNPGMetrics && r.IncludeCNPGLogs) &&
 		jwsv1.ValidID(installation) && jwsv1.ValidID(a.AccountID) && jwsv1.ValidID(a.ProjectID) &&
 		jwsv1.ValidApplicationID(a.ApplicationID) && jwsv1.ValidEnvironmentID(a.EnvironmentID) &&
 		databaseidentity.ValidRequestID(b.RequestID) && databaseidentity.ValidSourceID(b.SourceID) &&
@@ -53,17 +56,20 @@ func (r OwnerStatusRequest) Valid(installation string) bool {
 func (r OwnerStatusReply) Valid(request OwnerStatusRequest) bool {
 	obs, b := r.Observation, request.Basis
 	phase, _ := Condition(obs.Reason)
-	if proof := obs.CNPGMetrics; proof != nil && (!request.IncludeCNPGMetrics || phase != Ready || !proof.Valid(r.EvaluatedAt) ||
-		proof.ObservedAt.After(obs.ObservedAt) || proof.FreshUntil.After(obs.FreshUntil)) {
-		return false
-	}
 	return r.Request == request && obs.Basis == b && jwsv1.ValidJTI(obs.AdmissionDecisionID) &&
+		validCNPGOwnership(request.IncludeCNPGMetrics, obs.CNPGMetrics, obs, phase, r.EvaluatedAt) &&
+		validCNPGOwnership(request.IncludeCNPGLogs, obs.CNPGLogs, obs, phase, r.EvaluatedAt) &&
 		basisDigest.MatchString(obs.AdmissionSpecDigest) &&
 		obs.AdmissionRevision > 0 && obs.AdmissionRevision <= b.Revision &&
 		(obs.AdmissionRevision != b.Revision || obs.AdmissionSpecDigest == b.SpecDigest) &&
 		obs.AdmissionAssignmentGeneration > 0 && obs.AdmissionAssignmentGeneration <= b.AssignmentGeneration &&
 		(phase == Pending || phase == Failed || phase == Ready) && obs.SQLReachable == (phase == Ready) &&
 		FreshWindow(obs.ObservedAt, r.EvaluatedAt, obs.FreshUntil)
+}
+
+func validCNPGOwnership(requested bool, proof *contract.Ownership, obs Observation, phase string, at time.Time) bool {
+	return proof == nil || requested && phase == Ready && proof.Valid(at) &&
+		!proof.ObservedAt.After(obs.ObservedAt) && !proof.FreshUntil.After(obs.FreshUntil)
 }
 
 // DecodeOwnerStatusPacket accepts only the exact JSON emitted by these peers.

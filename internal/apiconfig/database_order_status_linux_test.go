@@ -67,7 +67,7 @@ func TestDatabaseOrderStatusUsesExistingAPICredentialAndAnIsolatedRoute(t *testi
 	check := func(context.Context) (time.Time, error) { return time.Time{}, dborderowner.ErrUnavailable }
 	var reads atomic.Int32
 	var corrupt atomic.Bool
-	var staleMetrics atomic.Bool
+	var staleOwnership atomic.Bool
 	cfg := NativeDatabaseInstallationDirectory{
 		InstallationID: scope.InstallationID,
 		Provider: NativeDatabaseProviderRuntime{VaultAudience: f.session.VaultAudience,
@@ -96,16 +96,21 @@ func TestDatabaseOrderStatusUsesExistingAPICredentialAndAnIsolatedRoute(t *testi
 			if corrupt.Load() {
 				fact.Basis.SourceID = "db-" + strings.Repeat("c", 64)
 			}
-			if dborderstatus.CNPGMetricsRequested(ctx) {
+			if dborderstatus.CNPGMetricsRequested(ctx) || dborderstatus.CNPGLogsRequested(ctx) {
 				const cluster = "iori-fedcba987654321001234567-pg"
 				proofTime := now
-				if staleMetrics.Load() {
+				if staleOwnership.Load() {
 					proofTime = now.Add(-time.Second)
 				}
-				fact.CNPGMetrics = &contract.Ownership{ClusterID: "fixture", ClusterName: cluster,
+				proof := &contract.Ownership{ClusterID: "fixture", ClusterName: cluster,
 					ClusterUID: "00000000-0000-4000-8000-000000000011", DatabaseUID: "00000000-0000-4000-8000-000000000012",
 					PodName: cluster + "-1", PodUID: "00000000-0000-4000-8000-000000000013",
 					Since: now.Add(-time.Minute), ObservedAt: proofTime, FreshUntil: fact.FreshUntil}
+				if dborderstatus.CNPGLogsRequested(ctx) {
+					fact.CNPGLogs = proof
+				} else {
+					fact.CNPGMetrics = proof
+				}
 			}
 			return fact, ctx.Err()
 		},
@@ -213,8 +218,16 @@ func TestDatabaseOrderStatusUsesExistingAPICredentialAndAnIsolatedRoute(t *testi
 	if err != nil || got.CNPGMetrics == nil || got.CNPGMetrics.PodUID != "00000000-0000-4000-8000-000000000013" || reads.Load() != 3 {
 		t.Fatalf("opt-in proof lost on the installed status transport: %+v, %v", got.CNPGMetrics, err)
 	}
-	staleMetrics.Store(true)
+	staleOwnership.Store(true)
 	if _, err := dborderstatus.ReadCNPGMetrics(t.Context(), read, basis); !errors.Is(err, ownerhttp.ErrUnavailable) || reads.Load() != 4 {
 		t.Fatalf("cached ownership accepted as a new read: %v %d", err, reads.Load())
+	}
+	if _, err := dborderstatus.ReadCNPGLogs(t.Context(), read, basis); !errors.Is(err, ownerhttp.ErrUnavailable) || reads.Load() != 5 {
+		t.Fatalf("cached database log proof accepted as a new read: %v %d", err, reads.Load())
+	}
+	staleOwnership.Store(false)
+	got, err = dborderstatus.ReadCNPGLogs(t.Context(), read, basis)
+	if err != nil || got.CNPGLogs == nil || got.CNPGMetrics != nil || got.CNPGLogs.DatabaseUID != "00000000-0000-4000-8000-000000000012" || reads.Load() != 6 {
+		t.Fatalf("database log proof lost on the installed status transport: %+v, %v", got.CNPGLogs, err)
 	}
 }

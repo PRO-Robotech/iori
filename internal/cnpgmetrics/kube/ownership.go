@@ -78,6 +78,11 @@ func (t Target) valid(now time.Time) bool {
 		!t.PublishedAt.IsZero() && !t.PublishedAt.After(now)
 }
 
+func (t Target) Matches(o Ownership) bool {
+	return o.ClusterID == t.ClusterID && o.ClusterName == t.ClusterName && o.ClusterUID == t.ClusterUID &&
+		o.DatabaseUID == t.DatabaseUID && !o.Since.Before(t.PublishedAt)
+}
+
 type Ownership = contract.Ownership
 
 type OwnershipReaderConfig struct {
@@ -149,8 +154,19 @@ type primaryObservation struct {
 }
 
 func (r *OwnershipReader) Observe(ctx context.Context, target Target) (Ownership, error) {
+	return r.observe(ctx, target, true)
+}
+
+// ObserveLogs confirms the same PostgreSQL lifetime without requiring an
+// enabled exporter. Container logs come from the existing CRI log source.
+func (r *OwnershipReader) ObserveLogs(ctx context.Context, target Target) (Ownership, error) {
+	return r.observe(ctx, target, false)
+}
+
+func (r *OwnershipReader) observe(ctx context.Context, target Target, exporter bool) (Ownership, error) {
 	var empty Ownership
-	if ctx == nil || ctx.Err() != nil || !target.valid(time.Now()) {
+	observedAt := time.Now().UTC()
+	if ctx == nil || ctx.Err() != nil || !target.valid(observedAt) {
 		return empty, contract.ErrOwnership
 	}
 	ctx, cancel := context.WithTimeout(ctx, r.config.Timeout)
@@ -165,18 +181,22 @@ func (r *OwnershipReader) Observe(ctx context.Context, target Target) (Ownership
 	if err := r.namespace(ctx, token, target.NamespaceUID); err != nil {
 		return empty, err
 	}
-	before, err := r.primary(ctx, token, target)
+	before, err := r.primary(ctx, token, target, exporter)
 	if err != nil {
 		return empty, err
 	}
-	if err := r.database(ctx, token, target); err != nil {
+	databaseCreated, err := r.database(ctx, token, target)
+	if err != nil {
 		return empty, err
+	}
+	if databaseCreated.Before(before.created) {
+		return empty, contract.ErrOwnership
 	}
 	owned, err := r.pod(ctx, token, target, before)
 	if err != nil {
 		return empty, err
 	}
-	after, err := r.primary(ctx, token, target)
+	after, err := r.primary(ctx, token, target, exporter)
 	if err != nil {
 		return empty, err
 	}
@@ -186,15 +206,20 @@ func (r *OwnershipReader) Observe(ctx context.Context, target Target) (Ownership
 	if err := r.namespace(ctx, token, target.NamespaceUID); err != nil {
 		return empty, err
 	}
-	owned.ObservedAt = time.Now().UTC()
-	owned.FreshUntil = owned.ObservedAt.Add(contract.MaxOwnershipLifetime)
-	if ctx.Err() != nil || !owned.Valid(owned.ObservedAt) {
+	if databaseCreated.After(owned.Since) {
+		owned.Since = databaseCreated
+	}
+	// The upper bound precedes every read. Events emitted while the proof
+	// was being assembled are eligible only after a later observation.
+	owned.ObservedAt = observedAt
+	owned.FreshUntil = observedAt.Add(contract.MaxOwnershipLifetime)
+	if ctx.Err() != nil || !owned.Valid(time.Now()) {
 		return empty, contract.ErrOwnership
 	}
 	return owned, nil
 }
 
-func (r *OwnershipReader) primary(ctx context.Context, token string, target Target) (primaryObservation, error) {
+func (r *OwnershipReader) primary(ctx context.Context, token string, target Target, exporter bool) (primaryObservation, error) {
 	var cluster struct {
 		kubeObject[clusterStatus]
 		Spec struct {
@@ -211,7 +236,7 @@ func (r *OwnershipReader) primary(ctx context.Context, token string, target Targ
 	}
 	status := cluster.Status
 	monitoring := cluster.Spec.Monitoring
-	if !monitoring.TLS.Enabled || monitoring.DisableDefaultQueries == nil || *monitoring.DisableDefaultQueries ||
+	if exporter && (!monitoring.TLS.Enabled || monitoring.DisableDefaultQueries == nil || *monitoring.DisableDefaultQueries) ||
 		cluster.APIVersion != cnpgAPI || cluster.Kind != "Cluster" || !cluster.Metadata.matches(namespace, target.ClusterName, target.ClusterUID) ||
 		!contract.ValidPodName(target.ClusterName, status.CurrentPrimary) || status.TargetPrimary != status.CurrentPrimary ||
 		!slices.Contains(status.InstanceNames, status.CurrentPrimary) || cluster.Metadata.CreationTimestamp.IsZero() ||
@@ -221,7 +246,7 @@ func (r *OwnershipReader) primary(ctx context.Context, token string, target Targ
 	return primaryObservation{name: status.CurrentPrimary, since: status.CurrentPrimaryTimestamp.UTC(), created: cluster.Metadata.CreationTimestamp.UTC()}, nil
 }
 
-func (r *OwnershipReader) database(ctx context.Context, token string, target Target) error {
+func (r *OwnershipReader) database(ctx context.Context, token string, target Target) (time.Time, error) {
 	var entry struct {
 		kubeObject[json.RawMessage]
 		Spec struct {
@@ -232,13 +257,13 @@ func (r *OwnershipReader) database(ctx context.Context, token string, target Tar
 		} `json:"spec"`
 	}
 	if err := r.exchange(ctx, token, cnpgPath+"databases/"+target.DatabaseName, "", &entry); err != nil {
-		return err
+		return time.Time{}, err
 	}
 	if entry.APIVersion != cnpgAPI || entry.Kind != "Database" || !entry.Metadata.matches(namespace, target.DatabaseName, target.DatabaseUID) ||
-		entry.Spec.Name != database || entry.Spec.Cluster.Name != target.ClusterName {
-		return contract.ErrOwnership
+		entry.Spec.Name != database || entry.Spec.Cluster.Name != target.ClusterName || entry.Metadata.CreationTimestamp.IsZero() {
+		return time.Time{}, contract.ErrOwnership
 	}
-	return nil
+	return entry.Metadata.CreationTimestamp.UTC(), nil
 }
 
 type podStatus struct {

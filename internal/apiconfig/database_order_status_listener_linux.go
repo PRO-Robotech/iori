@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/PRO-Robotech/iori/internal/cnpgmetrics/contract"
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
 	"github.com/PRO-Robotech/iori/internal/dborderstatus"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
@@ -132,12 +133,19 @@ func (s databaseOrderStatusListener) serve(w http.ResponseWriter, r *http.Reques
 	if request.IncludeCNPGMetrics {
 		ctx = dborderstatus.WithCNPGMetrics(ctx)
 	}
+	if request.IncludeCNPGLogs {
+		ctx = dborderstatus.WithCNPGLogs(ctx)
+	}
 	observation, err := s.read(ctx, request.Basis)
 	now := time.Now().UTC()
 	if deadline.Before(observation.FreshUntil) {
 		observation.FreshUntil = deadline.UTC()
 	}
-	if proof := observation.CNPGMetrics; proof != nil {
+	for _, field := range []**contract.Ownership{&observation.CNPGMetrics, &observation.CNPGLogs} {
+		proof := *field
+		if proof == nil {
+			continue
+		}
 		if proof.ObservedAt.Before(started) {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
@@ -145,7 +153,7 @@ func (s databaseOrderStatusListener) serve(w http.ResponseWriter, r *http.Reques
 		if observation.FreshUntil.Before(proof.FreshUntil) {
 			narrowed := *proof
 			narrowed.FreshUntil = observation.FreshUntil
-			observation.CNPGMetrics = &narrowed
+			*field = &narrowed
 		}
 	}
 	reply := dborderstatus.OwnerStatusReply{Request: request, EvaluatedAt: now, Observation: observation}

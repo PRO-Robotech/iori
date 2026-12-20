@@ -61,11 +61,12 @@ type Registry struct {
 }
 
 type document struct {
-	Version   int                        `json:"version"`
-	Tenants   map[string]reservation     `json:"tenants"`
-	Routes    map[string]routeRecord     `json:"routes"`
-	Revoked   map[string]routeStamp      `json:"revoked"`
-	Workloads map[string]WorkloadBinding `json:"workloads,omitempty"`
+	Version      int                           `json:"version"`
+	Tenants      map[string]reservation        `json:"tenants"`
+	Routes       map[string]routeRecord        `json:"routes"`
+	Revoked      map[string]routeStamp         `json:"revoked"`
+	Workloads    map[string]WorkloadBinding    `json:"workloads,omitempty"`
+	DatabaseLogs map[string]DatabaseLogBinding `json:"database_logs,omitempty"`
 }
 
 // New returns the empty v1 snapshot for initial enrollment.
@@ -145,6 +146,9 @@ func (d document) validate() error {
 		return err
 	}
 	if err := d.validateWorkloads(); err != nil {
+		return err
+	}
+	if err := d.validateDatabaseLogs(); err != nil {
 		return err
 	}
 	return d.validateRoutes()

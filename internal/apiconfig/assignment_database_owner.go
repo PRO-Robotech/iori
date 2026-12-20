@@ -263,6 +263,10 @@ func (w *loadedAssignmentInstallationWorkload) databaseOrderOwnerRuntime(ctx con
 		runtime.activeWriter.enrollment = session.Enrollment
 	}
 	if w.databaseOrderAudit != nil {
+		if managed := w.managedHTTPS(); managed != nil && managed.registry != nil &&
+			w.databaseOrderAudit.itemReader != (assignmentDatabaseOrderItemReader{}) {
+			runtime.tenantLogs = managed.registry
+		}
 		if err := w.databaseOrderAudit.bind(ctx, &runtime); err != nil {
 			return empty, err
 		}

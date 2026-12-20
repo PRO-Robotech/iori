@@ -61,6 +61,19 @@ data:
           pod_labels: ""
         node_annotation_fields:
           node_labels: ""
+      cnpg_stdout:
+        type: kubernetes_logs
+        glob_minimum_cooldown_ms: 1000
+        extra_field_selector: metadata.namespace=prt-cnpg
+        extra_label_selector: cnpg.io/podRole=instance,cnpg.io/cluster
+        include_paths_glob_patterns: ["/var/log/pods/prt-cnpg_iori-*_*/postgres/*.log*"]
+        insert_namespace_fields: false
+        max_line_bytes: 32768
+        max_merged_line_bytes: 32768
+        pod_annotation_fields:
+          pod_annotations: ""
+        node_annotation_fields:
+          node_labels: ""
     transforms:
       install_workload_bindings:
         type: remap
@@ -73,6 +86,10 @@ data:
           for_each(object!(.snapshot)) -> |uid, binding| {
             binding = set!(object!(binding), ["snapshot"], current)
             entries = set!(entries, [uid], binding)
+          }
+          for_each(object(.database_snapshot) ?? {}) -> |uid, binding| {
+            binding = set!(object!(binding), ["snapshot"], current)
+            entries = set!(entries, ["database:" + uid], binding)
           }
           . = entries
       managed_edge:
@@ -167,13 +184,60 @@ data:
           }
       distinguish_workload_binding:
         type: route
-        inputs: [managed_workload]
+        inputs: [managed_workload, managed_database]
         route:
           present: |
+            key = string!(.pod_uid)
+            database = .namespace == "prt-cnpg"
+            if database { key = "database:" + key }
             current, missing_snapshot = get_enrichment_table_record("workload_bindings", {"key": "current"})
-            found, missing_pod = get_enrichment_table_record("workload_bindings", {"key": string!(.pod_uid)})
+            found, missing_pod = get_enrichment_table_record("workload_bindings", {"key": key})
             missing_snapshot == null && missing_pod == null && found.value.snapshot == current.value &&
-              int!(found.value.expires_at) > to_unix_timestamp(now(), unit: "milliseconds")
+              int!(found.value.expires_at) > to_unix_timestamp(now(), unit: "milliseconds") &&
+              (!database || to_unix_timestamp(timestamp!(.timestamp), unit: "milliseconds") < int!(found.value.observed_through))
+      managed_database:
+        type: remap
+        inputs: [cnpg_stdout]
+        drop_on_abort: true
+        drop_on_error: true
+        source: |
+          pod = string!(.kubernetes.pod_name)
+          uid = string!(.kubernetes.pod_uid)
+          cluster = string!(.kubernetes.pod_labels."cnpg.io/cluster")
+          if .kubernetes.pod_namespace != "prt-cnpg" || .kubernetes.container_name != "postgres" || .stream != "stdout" ||
+            .kubernetes.pod_labels."cnpg.io/podRole" != "instance" || !match(cluster, r'^iori-[0-9a-f]{24}-pg$') ||
+            !match(pod, r'^iori-[0-9a-f]{24}-pg-[1-9][0-9]{0,8}$') || !starts_with(pod, cluster + "-") ||
+            !match(uid, r'^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$') ||
+            !starts_with(string!(.file), "/var/log/pods/prt-cnpg_" + pod + "_" + uid + "/postgres/") {
+            abort
+          }
+
+          envelope = object!(parse_json!(string!(.message)))
+          if envelope.logger != "postgres" || envelope.msg != "record" || envelope.logging_pod != pod {
+            abort
+          }
+          record = object!(envelope.record)
+          state = string!(record.sql_state_code)
+          if record.database_name != "application" || record.user_name != "iori_example_app" ||
+            record.backend_type != "client backend" || record.error_severity != "ERROR" ||
+            !includes(["22001", "22P02", "23502", "23503", "23505", "23514", "40001", "40P01", "42601", "42703", "42P01", "55P03", "57014"], state) {
+            abort
+          }
+
+          # Replace the raw event before routing or buffering. CNPG record
+          # text and metadata such as query, detail and audit never leave here.
+          . = {
+            "timestamp": timestamp!(.timestamp),
+            "namespace": "prt-cnpg",
+            "cnpg_cluster": cluster,
+            "pod_name": pod,
+            "pod_uid": uid,
+            "container": "postgres",
+            "stream": "stdout",
+            "message": "PostgreSQL diagnostic",
+            "severity": "ERROR",
+            "sqlstate": state
+          }
       hold_workload_logs:
         type: remap
         inputs: [distinguish_workload_binding._unmatched]
@@ -192,8 +256,11 @@ data:
         drop_on_abort: true
         drop_on_error: true
         source: |
+          key = string!(.pod_uid)
+          database = .namespace == "prt-cnpg"
+          if database { key = "database:" + key }
           current = get_enrichment_table_record!("workload_bindings", {"key": "current"})
-          found = get_enrichment_table_record!("workload_bindings", {"key": string!(.pod_uid)})
+          found = get_enrichment_table_record!("workload_bindings", {"key": key})
           binding = object!(found.value)
           cluster = {{ required "managedObservations requires clusterId" .Values.clusterId | toJson }}
           time_ms = to_unix_timestamp(timestamp!(.timestamp), unit: "milliseconds")
@@ -201,13 +268,13 @@ data:
           account = int!(binding.account_number)
           project = int!(binding.project_number)
           if binding.snapshot != current.value || binding.cluster_id != cluster ||
-            binding.account_id != .namespace || binding.pod_name != .pod_name ||
+            binding.pod_name != .pod_name ||
             account < 1 || account > 4294967295 || project < 1 || project > 4294967295 ||
             time_ms < int!(binding.created_at) || time_ms >= expires_at ||
             to_unix_timestamp(now(), unit: "milliseconds") >= expires_at {
             abort
           }
-          . = {
+          event = {
             "source": "iori_app",
             "message": .message,
             "timestamp": .timestamp,
@@ -223,6 +290,20 @@ data:
             "tenant_account": account,
             "tenant_project": project
           }
+          if database {
+            if binding.cnpg_cluster != .cnpg_cluster || time_ms >= int!(binding.observed_through) {
+              abort
+            }
+            event.source = "iori_database"
+            event.database_id = binding.database_id
+            event.cnpg_cluster_uid = binding.cnpg_cluster_uid
+            event.cnpg_database_uid = binding.cnpg_database_uid
+            event.severity = .severity
+            event.sqlstate = .sqlstate
+          } else if binding.account_id != .namespace {
+            abort
+          }
+          . = event
     sinks:
       managed_collector:
         type: http
