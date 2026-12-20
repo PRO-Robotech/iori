@@ -455,7 +455,7 @@ V76_PLATFORM_CHARTS = {
 }
 V77_PLATFORM_CHARTS = {
     **V76_PLATFORM_CHARTS,
-    "deploy/platform/helm/iori-openbao-0.2.0.tgz": "002614f90338c255d8332ee447622b33a493751186b33df66822363e63982ed2",
+    "deploy/platform/helm/iori-openbao-0.2.0.tgz": "be9fb365fd88c675e511e76bce79a543b7748807882a9af8bfb4e91c67f8e773",
     "deploy/platform/helm/iori-cnpg-0.2.0.tgz": "6cb5bf89845c48c72838f31ff9d66ddcb98583ecd47d935e5d6254c9ef28af0c",
     "deploy/platform/helm/iori-zot-0.2.0.tgz": "030d6657f7c24a10064d822eb73c917f32a76cde988dc38558db80e470f7077f",
     "deploy/platform/helm/iori-envoy-0.2.0.tgz": "139e28c77378b9ce7c3368fe148ff4768a478bc26d61214f6e8200a5574bb017",
