@@ -170,6 +170,8 @@ class OpenBaoBootstrapTest(unittest.TestCase):
         ])
         server, = [container for container in pod["containers"] if container["name"] == "openbao"]
         self.assertEqual(server["lifecycle"]["postStart"]["exec"]["command"][-1], "openbao-post-start")
+        self.assertEqual(pod["runtimeClassName"], "iori-openbao")
+        self.assertEqual(docs["RuntimeClass", "iori-openbao"]["handler"], pod["runtimeClassName"])
         self.assertEqual(server["command"], ["/usr/bin/bao"])
         self.assertEqual(server["args"], ["server", "-config=/openbao/config/extraconfig-from-values.hcl"])
         self.assertEqual(set(server["lifecycle"]["preStop"]), {"sleep"})

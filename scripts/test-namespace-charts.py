@@ -21,6 +21,7 @@ import socket
 import ssl
 import subprocess
 import sys
+import tomllib
 import tarfile
 from tempfile import TemporaryDirectory
 import time
@@ -230,6 +231,26 @@ def check_named_ports(case, obj):
 
 
 class OpenBaoPackageTests(unittest.TestCase):
+    def test_openbao_runtime_disables_core_dumps_before_server_start(self):
+        prerequisites = SOURCE / "deploy/kind-mvp/prerequisites"
+        config = yaml.safe_load((prerequisites / "kind-openbao.yaml").read_bytes())
+        node, = config["nodes"]
+        self.assertIn({"hostPath": "./node", "containerPath": "/etc/kubernetes/iori-registry",
+                       "readOnly": True}, node["extraMounts"])
+        plugins = tomllib.loads("\n".join(config["containerdConfigPatches"]))["plugins"]
+        self.assertEqual(plugins["io.containerd.grpc.v1.cri"]["containerd"]["runtimes"], {
+            "iori-openbao": {"runtime_type": "io.containerd.runc.v2",
+                             "base_runtime_spec": "/etc/kubernetes/iori-registry/openbao-runtime.json",
+                             "options": {"SystemdCgroup": True}},
+        })
+        runtime = json.loads((prerequisites / "node/openbao-runtime.json").read_bytes())
+        self.assertNotIn("hooks", runtime)
+        self.assertEqual(runtime["process"].pop("rlimits"), [{"type": "RLIMIT_CORE", "soft": 0, "hard": 0}])
+        # Compare every other field to /etc/containerd/cri-base.json in the pinned Kind node.
+        runtime["hooks"] = {"createContainer": [{"path": "/kind/bin/mount-product-files.sh"}]}
+        self.assertEqual(sha256((json.dumps(runtime, indent=2) + "\n").encode()).hexdigest(),
+                         "5d1898b2d65a2bb27ca989d9c59a32348b8f39f88bfbb7a65829f17757a98fe4")
+
     def test_only_v78_derives_the_openbao_subchart(self):
         item = PLAN["openbao"]
         name = "openbao-0.30.8.tgz"
@@ -257,7 +278,7 @@ class OpenBaoPackageTests(unittest.TestCase):
             with tarfile.open(fileobj=BytesIO(data), mode="r:gz") as archive:
                 return {entry.name: archive.extractfile(entry).read() for entry in archive}
 
-        # The two documented changes are direct startup and the native preStop delay.
+        # Limit the vendor delta to the guarded, non-dumping server and its lifecycle.
         source = contents(upstream)
         derived = contents(patched)
         self.assertEqual(derived.keys(), source.keys())
@@ -2640,6 +2661,10 @@ class NamespaceChartTests(unittest.TestCase):
                 self.assertEqual(new_server["args"], ["server", "-config=/openbao/config/extraconfig-from-values.hcl"])
                 self.assertEqual(new_server["lifecycle"]["preStop"], {"sleep": {"seconds": 5}})
 
+                self.assertNotIn("runtimeClassName", before)
+                self.assertEqual(after["runtimeClassName"], "iori-openbao")
+                self.assertEqual(current["RuntimeClass", "iori-openbao"]["handler"], "iori-openbao")
+                before["runtimeClassName"] = after["runtimeClassName"]
                 old_server["command"] = new_server["command"]
                 old_server["args"] = new_server["args"]
                 old_server["lifecycle"]["preStop"] = new_server["lifecycle"]["preStop"]

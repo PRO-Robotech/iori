@@ -8,6 +8,12 @@ containerdConfigPatches:
   - |-
     [plugins."io.containerd.cri.v1.images".registry]
       config_path = "/etc/kubernetes/iori-registry/registries:/etc/containerd/certs.d"
+  - |-
+    [plugins."io.containerd.grpc.v1.cri".containerd.runtimes.iori-openbao]
+      runtime_type = "io.containerd.runc.v2"
+      base_runtime_spec = "/etc/kubernetes/iori-registry/openbao-runtime.json"
+      [plugins."io.containerd.grpc.v1.cri".containerd.runtimes.iori-openbao.options]
+        SystemdCgroup = true
 nodes:
   - role: control-plane
     image: kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5

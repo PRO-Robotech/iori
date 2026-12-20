@@ -32,3 +32,9 @@
     (contains `file_path = "/bao/audit/private/events.jsonl"` $vendor.server.standalone.config)) -}}
   {{- fail "openbao requires a separate retained audit claim and the enrolled private journal" -}}
 {{- end -}}
+{{/* The pinned node supplies the zero-core runc profile before PID 1 starts. */}}
+apiVersion: node.k8s.io/v1
+kind: RuntimeClass
+metadata:
+  name: iori-openbao
+handler: iori-openbao

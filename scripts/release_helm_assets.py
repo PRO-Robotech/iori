@@ -250,8 +250,10 @@ V77_BUILD_REGISTRY_SHA256 = {
 }
 V78_BUILD_REGISTRY_SHA256 = {
     **{path: pin for path, pin in V77_BUILD_REGISTRY_SHA256.items() if path not in STANDALONE_HTTPS_ISSUER_ASSETS},
-    "deploy/iori/templates/_database-workload.tpl": "9639d59bb5b3e87c110e3f3ce69c06fd93706b06d6c470d2f4cf0065fd7a33be",
+    "deploy/kind-mvp/prerequisites/kind-openbao.yaml": "cbe9232601788a39ff068f92517ccb93595cee91747e1f7e52fec211062732f8",
+    "deploy/iori/templates/_database-workload.tpl": "b2f0a0bfac2229b5e5ce0c542633f9adb9f31c35c36e78af180295a7d1068da4",
     "deploy/kind-mvp/prerequisites/helm/bao-certificates/files/inventory.yaml": "d09784f78f3beea3a61f778737967e499c9d3b5c1ae2e8fd8b475c1f54dfd7a0",
+    "deploy/kind-mvp/prerequisites/node/openbao-runtime.json": "f4cb89dae48555e02039430cb756800b5b0ac69f8f85afc4a95c09147b7cf406",
     "deploy/postgresql/20261205130000_job_ledger.sql": "90109e60277fd35faf1266894c9547a7dcdf3a81c6a08e6505cebc31945f497f",
     "deploy/postgresql/20261205140000_job_outcomes.sql": "bfec444e0164f17010332a375ad188e356c4f60c68dad61d16e80cc969debe15",
     "deploy/postgresql/20261213020000_job_fence_dispatch.sql": "d4bf736f7f2769d33319e12bfb642deb51e120f038dc8b5ddc2953dbe4623d66",
@@ -275,8 +277,8 @@ V78_BUILD_REGISTRY_SHA256 = {
     "examples/config-secret-postgres/migrate.go": "1110962e2a9c6287ed4d0c8aab85498fbd1eabba67f7371c9e02c0f4f0b164c9",
     "examples/config-secret-postgres/migrate_test.go": "d34494850397a8dd77114fb95a03138b13fc104a98ef588a1972b0c210bbc61d",
     "examples/config-secret-postgres/migrations/001_notes.sql": "e301b43bb4f64f902a35a68c67dfba997bd2569a65a18c3b715aeec75e160a7f",
-    "examples/config-secret-postgres/README.md": "f53b6c626698c366a3999532d5896bb1533143dec21acb581c4e8fce794ee9d6",
-    "examples/config-secret-postgres/iori.yaml": "8533d0340feadb3b62f2ff815f1659efa91eb9313e7283f84515725d006e8c96",
+    "examples/config-secret-postgres/README.md": "bfeed079b595aad699a07bd17c8fac20fb203921dc668f198bd91858a43a82fb",
+    "examples/config-secret-postgres/iori.yaml": "3683798c6cfad612113f7845ea3b1d1935b4b2d653d205685c9c83bbb858b2ed",
 }
 KIND_BUILD_REGISTRY_SHA256 = {
     59: V59_BUILD_REGISTRY_SHA256,
@@ -523,15 +525,15 @@ V77_PLATFORM_CHARTS = {
 V78_PLATFORM_CHARTS = {
     **V77_PLATFORM_CHARTS,
     "deploy/platform/helm/iori-trust-manager-0.2.0.tgz": "70ccb228fda53d9295d1290a7d061770115f3b5df291b314e60d055e5ed53d68",
-    "deploy/platform/helm/iori-openbao-0.2.0.tgz": "e48b5e082da7b84ad62d255d85195a80e416ba74eb882cab73d78a217daa11d8",
+    "deploy/platform/helm/iori-openbao-0.2.0.tgz": "4b5e624c75223f5505f80dbc95cf71dcfb727ba063f1e5e22b8cfcd4eaf0a490",
     "deploy/platform/helm/iori-cnpg-0.2.0.tgz": "9c71aa23a5f4f583695f78929ecd312cf51d73f4714929865b6805c2260939d9",
     "deploy/platform/helm/iori-zot-0.2.0.tgz": "e82f066c33974e71e6e73721f6901c50a52ac42d2a8edabc9e654f0d0854b33b",
     "deploy/platform/helm/iori-envoy-0.2.0.tgz": "3d97785a42d05cb3701eceb4079ee8da0577254bc0ba077b3e0a241c5bd25c1f",
     "deploy/platform/helm/iori-observability-0.2.0.tgz": "c59944e4527f47283145bfa1f735f1441312b6d19b623c48a8b7aa9a52e93caa",
     "deploy/platform/helm/iori-kyverno-0.2.0.tgz": "911b4ec2fd0f3cc0b01e2326adfc19d5ce4723b3325d24442cb76fa34c15f916",
-    "deploy/platform/helm/iori-kaname-0.2.0.tgz": "1b4849f8997297077ea64426173543ae4b6b9ba31bacac137a6cb16ac8b75e79",
+    "deploy/platform/helm/iori-kaname-0.2.0.tgz": "59378dc95918d3eae8a9286666d36da40fe645a29ce9b5cbb0a9f3fe80a19c73",
     "deploy/platform/helm/iori-oci-publish-0.2.0.tgz": "804cb48057d7f538dd582d8c565bb47ed9a26cdbfc994f36fc5c7e19e4c5fc96",
-    "deploy/platform/helm/iori-0.2.0.tgz": "85ab4def952d62019c93124915612f8319dde77c4c055158e03ae1e6ea09e65c",
+    "deploy/platform/helm/iori-0.2.0.tgz": "966ad34b2b5f04cdcc10738a9b6cd332a979cfaa63b14dd78799e075b682596f",
 }
 PLATFORM_CHARTS_SHA256 = {
     60: V60_PLATFORM_CHARTS,
@@ -1609,6 +1611,7 @@ V78_HELM_ADDITIONS = (
     "deploy/iori/templates/_native-job-signing.tpl",
     "deploy/iori/templates/_openbao-database-admission.tpl",
     "deploy/iori/templates/cnpg-migration-broker-network.yaml",
+    "deploy/kind-mvp/prerequisites/node/openbao-runtime.json",
     "deploy/postgresql/20261205130000_job_ledger.sql",
     "deploy/postgresql/20261205140000_job_outcomes.sql",
     "deploy/postgresql/20261207020000_job_plans.sql",

@@ -151,6 +151,8 @@ def openbao_v78_dependency(raw):
   {{- fail "Iori OpenBao v78 requires the pinned standalone HCL, a private process namespace, HTTP readiness and no server argument or exec probe overrides" }}
 {{- end }}
 '''
+    old_spec = b'    spec:\n      {{ template "openbao.affinity" . }}'
+    protected_spec = b'    spec:\n      runtimeClassName: iori-openbao\n      {{ template "openbao.affinity" . }}'
     old_command = b'''          command:
           - "/bin/sh"
           - "-ec"
@@ -178,7 +180,8 @@ def openbao_v78_dependency(raw):
                 seconds: {{ .Values.server.preStopSleepSeconds | toJson }}
 '''
     for upstream, replacement in (
-        (old_mode, standalone_mode), (old_command, direct_command), (old_shutdown, native_shutdown),
+        (old_mode, standalone_mode), (old_spec, protected_spec),
+        (old_command, direct_command), (old_shutdown, native_shutdown),
     ):
         if statefulset.count(upstream) != 1:
             raise ValueError("the pinned OpenBao StatefulSet no longer matches the v78 patch")
