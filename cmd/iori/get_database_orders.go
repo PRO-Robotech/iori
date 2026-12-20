@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"slices"
+	"strings"
 
 	"github.com/PRO-Robotech/iori/internal/databaseidentity"
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
@@ -47,6 +48,32 @@ func runGetDatabaseOrders(ctx context.Context, client *ioriclient.Client, cmd co
 		fmt.Fprintln(stderr, "cannot write the Iori response")
 	}
 	return 1
+}
+
+// The request ID names the order within an environment. Only the typed
+// resource printed by get -o name can select a registration by source ID.
+func validOrderArgument(value string) bool {
+	if source, typed := strings.CutPrefix(value, "database/"); typed {
+		return databaseidentity.ValidSourceID(source)
+	}
+	return databaseidentity.ValidRequestID(value)
+}
+
+func selectedDatabaseOrder(view *ioriv1.EnvironmentView, envID, arg string) (databaseOrderCatalogEntry, error) {
+	var empty databaseOrderCatalogEntry
+	if view.GetEnvironment().GetId() != envID || view.GetEnvironment().GetRegistration() != "confirmed" {
+		return empty, errDatabaseOrderTargets
+	}
+	entries, err := databaseOrderCatalog(view)
+	if err != nil {
+		return empty, err
+	}
+	for _, order := range entries {
+		if arg == order.RequestID || arg == "database/"+order.SourceID {
+			return order, nil
+		}
+	}
+	return empty, errDatabaseOrderNotFound
 }
 
 func databaseOrderCatalog(view *ioriv1.EnvironmentView) ([]databaseOrderCatalogEntry, error) {

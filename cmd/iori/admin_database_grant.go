@@ -18,15 +18,6 @@ import (
 
 type adminDatabaseVersionReader func(ctx context.Context, savedVersion string) (string, error)
 
-func databaseSourceForRequest(view *ioriv1.EnvironmentView, requestID string) string {
-	for _, target := range view.GetDatabaseOrderTargets() {
-		if target.GetRequestId() == requestID {
-			return target.GetSourceId()
-		}
-	}
-	return ""
-}
-
 func (target adminWorkloadTarget) recoverDatabaseVersion(ctx context.Context, iori *ioriclient.Client,
 	kaname *ioriclient.ChildRegistrationClient, subject, requestID, bindingID, savedVersion string, diagnostics io.Writer,
 ) (string, error) {
@@ -61,9 +52,10 @@ func (target adminWorkloadTarget) recoverDatabaseVersion(ctx context.Context, io
 		return "", fmt.Errorf("recheck the current Iori Environment for the PostgreSQL grant: %w", err)
 	}
 	environment := view.GetEnvironment()
-	if environment.GetRegistration() != "confirmed" || environment.GetId() != target.address.GetEnvironmentId() ||
+	order, orderErr := selectedDatabaseOrder(view, target.address.GetEnvironmentId(), requestID)
+	if orderErr != nil || environment.GetRegistration() != "confirmed" || environment.GetId() != target.address.GetEnvironmentId() ||
 		environment.GetAccountId() != target.address.GetAccountId() || environment.GetProjectId() != target.address.GetProjectId() ||
-		environment.GetApplicationId() != target.address.GetApplicationId() || databaseSourceForRequest(view, requestID) != scope.SourceID {
+		environment.GetApplicationId() != target.address.GetApplicationId() || order.SourceID != scope.SourceID {
 		return "", errors.New("the Iori Environment or its accepted PostgreSQL request changed during the binding check")
 	}
 	app := &ioriv1.ApplicationAddress{

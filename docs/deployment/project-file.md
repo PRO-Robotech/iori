@@ -97,8 +97,8 @@ get databases --env env/ENV_ID
 ```text
 describe database/SOURCE_ID --env env/ENV_ID
 wait --for=condition=Ready database/SOURCE_ID --env env/ENV_ID --timeout 15m
-workload grant --app APP_ID --env ENV_ID --database notes-db
-workload grant --app APP_ID --env ENV_ID --database notes-db --binding BINDING_ID
+workload grant --app app/APP_ID --env env/ENV_ID --database database/SOURCE_ID
+workload grant --app app/APP_ID --env env/ENV_ID --database database/SOURCE_ID --binding grant/BINDING_ID
 ```
 
 Команды выполняйте по очереди. Дождитесь `Ready` и причины `PostgreSQLReady`. В случае задержки посмотрите `reason` и `nextAction` в `describe database/SOURCE_ID --env env/ENV_ID -o json`. При `Unknown` проверьте состояние назначения и повторите чтение. Не отправляйте новый заказ.

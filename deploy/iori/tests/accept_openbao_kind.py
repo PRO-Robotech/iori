@@ -4713,7 +4713,7 @@ class Acceptance:
                 previous = status["reason"]
                 self.phase("database provisioning " + previous)
             time.sleep(min(10, seconds_left(deadline, message)))
-        target = ("--app", app, "--env", env, "--database", request)
+        target = ("--app", "app/" + app, "--env", "env/" + env, "--database", "database/" + source)
         grant = self.command(console, "grant the federated application access to this database",
                              "workload", "grant", *target)
         version = grant.get("databaseVersion")

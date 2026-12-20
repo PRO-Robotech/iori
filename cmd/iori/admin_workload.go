@@ -21,7 +21,6 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/PRO-Robotech/iori/internal/cliintent"
-	"github.com/PRO-Robotech/iori/internal/databaseidentity"
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/registrationversion"
@@ -38,6 +37,7 @@ Use --app-intent to pin the original enrollment in the current session.
 In an interactive session, save the check command printed before confirmation.
 Use workload get to find your existing grant after a lost reply. It sends only read requests.
 Use --binding with get or grant to check that exact binding after reconnecting.
+Use --database database/SOURCE_ID from get databases -o name, or --database REQUEST_ID.
 A PostgreSQL binding check reads the exact databaseVersion from Kaname after reconnecting.
 If Kaname cannot confirm the version, the check can report ACTIVE with databaseVersionStatus=unavailable.
 Sign in with auth login --acr 2 and auth login --registration --acr 2.`
@@ -58,9 +58,10 @@ type adminWorkloadOptions struct {
 }
 
 type adminWorkloadTarget struct {
-	grant      ioriclient.KanameProjectGrant
-	address    *ioriv1.EnvironmentAddress
-	enrollment *ioriv1.WorkloadEnrollment
+	databaseRequestID string
+	grant             ioriclient.KanameProjectGrant
+	address           *ioriv1.EnvironmentAddress
+	enrollment        *ioriv1.WorkloadEnrollment
 }
 
 type adminWorkloadResult struct {
@@ -120,7 +121,7 @@ func parseAdminWorkload(args []string) (adminWorkloadOptions, error) {
 		options.itemKind, options.itemID = "secret", secret
 	case vaultinput.ValidItemID("config", config) && secret == "" && database == "":
 		options.itemKind, options.itemID = "config", config
-	case databaseidentity.ValidRequestID(database) && secret == "" && config == "":
+	case validOrderArgument(database) && secret == "" && config == "":
 		options.itemKind, options.itemID = "database", database
 	default:
 		return options, errors.New("select one Secret ID, Config ID or PostgreSQL request ID")
@@ -250,6 +251,8 @@ func executeAdminWorkload(ctx context.Context, primary profile, options adminWor
 		return err
 	}
 	if options.checksDatabaseBinding() {
+		// Freeze the resolved request for the post-Kaname readback, even when the user selected a source.
+		options.itemID = target.databaseRequestID
 		ctx = context.WithValue(ctx, registrationAccountKey{}, target.address.GetAccountId())
 	}
 	read := func(ctx context.Context, subject string, grant ioriclient.KanameProjectGrant, bindingID string) (*iamv1.AccessBinding, error) {
@@ -481,11 +484,13 @@ func resolveAdminWorkloadGrant(ctx context.Context, iori *ioriclient.Client, kan
 		return empty, errors.New("the Environment is outside this confirmed Application")
 	}
 	kind, itemID := options.itemKind, options.itemID
+	var requestID string
 	if kind == "database" {
-		itemID = databaseSourceForRequest(view, options.itemID)
-		if itemID == "" {
-			return empty, errors.New("no accepted PostgreSQL order with this request ID in the selected Environment")
+		order, err := selectedDatabaseOrder(view, options.envID, options.itemID)
+		if err != nil {
+			return empty, err
 		}
+		requestID, itemID = order.RequestID, order.SourceID
 	} else {
 		item, _, _, err := iori.GetVaultItem(ctx, kind, itemID, false)
 		if err != nil {
@@ -511,9 +516,10 @@ func resolveAdminWorkloadGrant(ctx context.Context, iori *ioriclient.Client, kan
 		return empty, invalid
 	}
 	return adminWorkloadTarget{
-		grant:      ioriclient.WorkloadProjectGrant(app.ProjectId, enrollment.GetServiceAccountId(), kind, itemID),
-		address:    expected,
-		enrollment: enrollment,
+		databaseRequestID: requestID,
+		grant:             ioriclient.WorkloadProjectGrant(app.ProjectId, enrollment.GetServiceAccountId(), kind, itemID),
+		address:           expected,
+		enrollment:        enrollment,
 	}, nil
 }
 

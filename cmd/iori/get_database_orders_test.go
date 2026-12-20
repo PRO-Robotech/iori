@@ -247,6 +247,88 @@ func TestGetDatabaseOrdersRejectsInvalidSyntax(t *testing.T) {
 	}
 }
 
+func TestDatabaseSelectionKeepsOrderAndSourceTogether(t *testing.T) {
+	view := databaseOrderCatalogFixture()
+	for _, name := range []string{"primary", "database/" + dbCatalogSource} {
+		entry, err := selectedDatabaseOrder(view, dbCatalogEnv, name)
+		if err != nil || entry.SourceID != dbCatalogSource || entry.RequestID != "primary" {
+			t.Fatalf("wrong selection for %s: %+v, %v", name, entry, err)
+		}
+		for _, verb := range []string{"get", "grant", "revoke"} {
+			args := []string{verb, "--env", "env/" + dbCatalogEnv, "--app", "app/" + getTestApp, "--database", name,
+				"--binding", "grant/acb00000000000000001"}
+			opts, err := parseAdminWorkload(args)
+			if err != nil || opts.envID != dbCatalogEnv || opts.itemKind != "database" || opts.itemID != name ||
+				opts.lookup != (verb == "get") || opts.revoke != (verb == "revoke") {
+				t.Fatalf("workload %s changed the selection: %+v, %v", verb, opts, err)
+			}
+		}
+	}
+	for _, wrong := range []string{"database/primary", dbCatalogSource, "database/", "database/" + dbCatalogSource + "/x", "secret/" + dbCatalogSource} {
+		if validOrderArgument(wrong) {
+			t.Errorf("invalid typed database selector %q", wrong)
+		}
+	}
+	for _, change := range []func(*ioriv1.EnvironmentView){
+		func(v *ioriv1.EnvironmentView) { v.Environment.Id = "ien-00000000000000002" },
+		func(v *ioriv1.EnvironmentView) { v.Environment.Registration = "pending" },
+		func(v *ioriv1.EnvironmentView) { v.DatabaseOrderTargets[0].SourceId = dbCatalogSource },
+		func(v *ioriv1.EnvironmentView) { v.DatabaseOrderTargets[1].RequestId = "foreign" },
+		func(v *ioriv1.EnvironmentView) { v.DatabaseOrderTargets = nil },
+	} {
+		changed := proto.CloneOf(view)
+		change(changed)
+		if _, err := selectedDatabaseOrder(changed, dbCatalogEnv, "database/"+dbCatalogSource); !errors.Is(err, errDatabaseOrderTargets) {
+			t.Errorf("accepted a stale or mismatched environment: %v", err)
+		}
+	}
+}
+
+func TestLogsResolveTypedDatabaseOnlyInsideSelectedEnvironment(t *testing.T) {
+	raw, err := protojson.Marshal(databaseOrderCatalogFixture())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var lookups, reads atomic.Int32
+	configureReadCommandFixture(t, protectedFixtureDir(t), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.Header.Get(wirejson.VaultAuthorizationHeader) != "" ||
+			r.Header.Get(wirejson.RegistrationAuthorizationHeader) != "" {
+			t.Error("typed log reads must use the Iori user only")
+		}
+		switch r.URL.Path {
+		case "/iori/v1/environments/" + dbCatalogEnv:
+			lookups.Add(1)
+			_, _ = w.Write(raw)
+		case logEnvPath + "databaseLogs":
+			reads.Add(1)
+			if r.URL.Query().Get("database") != "primary" || strings.Contains(r.URL.RequestURI(), dbCatalogSource) {
+				t.Error("databaseLogs did not receive the canonical request ID")
+			}
+			fmt.Fprint(w, `{"start":1700000000,"end":1700000120,"limit":100,"events":[]}`)
+		default:
+			t.Error("unexpected database log request")
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	for _, tc := range []struct {
+		argument               string
+		code                   int
+		wantLookups, wantReads int32
+	}{
+		{"database/" + dbCatalogSource, 0, 1, 1},
+		{"database/db-" + strings.Repeat("c", 64), 5, 2, 1},
+		{"primary", 0, 2, 2},
+	} {
+		var out, diag bytes.Buffer
+		code := run(t.Context(), []string{"logs", "env/" + dbCatalogEnv, "--source", "db", "--database", tc.argument,
+			"--start", "1700000000", "--end", "1700000120", "-o", "json"}, &out, &diag)
+		if code != tc.code || lookups.Load() != tc.wantLookups || reads.Load() != tc.wantReads ||
+			(code != 0 && out.Len() != 0) || strings.Contains(out.String()+diag.String(), "private") {
+			t.Fatalf("%s code=%d lookups=%d reads=%d output=%q diagnostic=%q", tc.argument, code, lookups.Load(), reads.Load(), out.String(), diag.String())
+		}
+	}
+}
+
 func TestGetDatabaseOrdersNameRoundTrip(t *testing.T) {
 	body, err := protojson.Marshal(databaseOrderCatalogFixture())
 	if err != nil {

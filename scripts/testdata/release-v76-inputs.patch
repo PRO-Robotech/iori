@@ -1196,7 +1196,7 @@ index e5b44072f072b0890f9327d237d4524c162bbd29..07054c0f714c5fbf0fdc6cc19b710bc4
 +{{- end }}
  {{- end -}}
 diff --git a/deploy/iori/tests/accept_openbao_kind.py b/deploy/iori/tests/accept_openbao_kind.py
-index e2c4ecf08f77d1633978ca812712f68631735ba7..bf18aeaa6c9e0ff7ae77becfea40923e7f1f62c4 100644
+index e2c4ecf08f77d1633978ca812712f68631735ba7..204d1c17ad2650ed1efbbeb03ad99fe01a5dfcfc 100644
 --- a/deploy/iori/tests/accept_openbao_kind.py
 +++ b/deploy/iori/tests/accept_openbao_kind.py
 @@ -11,7 +11,7 @@ The browser simulation uses verified HTTPS over local port-forwards.
@@ -2037,7 +2037,7 @@ index e2c4ecf08f77d1633978ca812712f68631735ba7..bf18aeaa6c9e0ff7ae77becfea40923e
 +                previous = status["reason"]
 +                self.phase("database provisioning " + previous)
 +            time.sleep(min(10, seconds_left(deadline, message)))
-+        target = ("--app", app, "--env", env, "--database", request)
++        target = ("--app", "app/" + app, "--env", "env/" + env, "--database", "database/" + source)
 +        grant = self.command(console, "grant the federated application access to this database",
 +                             "workload", "grant", *target)
 +        version = grant.get("databaseVersion")
@@ -2280,10 +2280,10 @@ index 10d178d3c2a51319459bb99f66704d1a7adc4551..10f2aaa2722daa6b74bf45afcf3af395
          component_subjects = {subject for subject, _ in fixture.POSTGRES_COMPONENT_LOGINS.values()}
          component_logins = {user for _, users in fixture.POSTGRES_COMPONENT_LOGINS.values() for user in users}
 diff --git a/deploy/iori/tests/test_accept_openbao_kind.py b/deploy/iori/tests/test_accept_openbao_kind.py
-index 22972d2f52a33174937812c14eb23434bfc992c7..d05bc55fb94c6c5e3f80eae8d320aaa413db624c 100644
+index 22972d2f52a33174937812c14eb23434bfc992c7..6ea7219e2f411471c5c01c8866f0a9f0bb469bb6 100644
 --- a/deploy/iori/tests/test_accept_openbao_kind.py
 +++ b/deploy/iori/tests/test_accept_openbao_kind.py
-@@ -843,6 +843,169 @@ class CarrierReceiptTest(unittest.TestCase):
+@@ -843,6 +843,170 @@ class CarrierReceiptTest(unittest.TestCase):
              acceptance.verify_carrier_publication(self.read, self.package)
 
 
@@ -2329,7 +2329,8 @@ index 22972d2f52a33174937812c14eb23434bfc992c7..d05bc55fb94c6c5e3f80eae8d320aaa4
 +        self.assertEqual(commands[0], ("get", "databases", "--env", "env/" + env, "-o", "json"))
 +        self.assertEqual(commands[1], ("describe", "database/" + self.source, "--env", "env/" + env, "-o", "json"))
 +        self.assertEqual(commands[2], commands[1])
-+        self.assertEqual(commands[3][-2:], ("--database", "notes-db"))
++        self.assertEqual(commands[3], ("workload", "grant", "--app", "app/" + self.address["applicationId"],
++                                       "--env", "env/" + env, "--database", "database/" + self.source))
 +        self.assertEqual(commands[4], (*commands[3], "--binding", self.grant["bindingId"]))
 +        name, spec = self.console.put.call_args.args
 +        self.assertEqual(name, "bound.yaml")
@@ -2453,7 +2454,7 @@ index 22972d2f52a33174937812c14eb23434bfc992c7..d05bc55fb94c6c5e3f80eae8d320aaa4
  class WorkerSpecTest(unittest.TestCase):
      def test_delivery_reads_only_the_ready_replica_of_the_bound_revision(self):
          check = acceptance.Acceptance()
-@@ -1109,6 +1272,21 @@ class AdminStreamTest(unittest.TestCase):
+@@ -1109,6 +1273,21 @@ class AdminStreamTest(unittest.TestCase):
                      stream.reply(notices=acceptance.COMMAND_NOTICE, workload_binding_id=self.binding_id)
                  self.assertEqual(str(error.exception), message)
 
@@ -2475,7 +2476,7 @@ index 22972d2f52a33174937812c14eb23434bfc992c7..d05bc55fb94c6c5e3f80eae8d320aaa4
      def test_exact_grant_rejects_extra_output_and_unexpected_notices(self):
          success = b'{"status":"ACTIVE"}\n'
          revoked = b"Kaname revoked the exact workload grant\n"
-@@ -2893,6 +3071,20 @@ class WebObservationTest(unittest.TestCase):
+@@ -2893,6 +3072,20 @@ class WebObservationTest(unittest.TestCase):
                               ("top", *args, "--step", "15s", "-o", "json")])
          self.assertEqual(commands, expected)
 
@@ -2496,7 +2497,7 @@ index 22972d2f52a33174937812c14eb23434bfc992c7..d05bc55fb94c6c5e3f80eae8d320aaa4
      def test_ingress_rejects_cri_flush_outside_completed_requests(self):
          frames = []
          for i in range(acceptance.WEB_OBSERVATION_ATTEMPTS):
-@@ -3672,6 +3864,30 @@ class TeamAccessTest(unittest.TestCase):
+@@ -3672,6 +3865,30 @@ class TeamAccessTest(unittest.TestCase):
          self.runner.team_read.assert_called_once_with(console, self.history[:-2], missing=acceptance.TARGET_NOT_FOUND,
                                                         deadline=10, settling=acceptance.TEAM_ACTION_FORBIDDEN)
 
@@ -2527,7 +2528,7 @@ index 22972d2f52a33174937812c14eb23434bfc992c7..d05bc55fb94c6c5e3f80eae8d320aaa4
      def test_invitation_must_confirm_existing_active_user_before_any_grant(self):
          for result in ({**self.member, "state": "PENDING"}, {**self.member, "userId": "usr" + "9" * 17},
                         {**self.member, "email": self.email}):
-@@ -3855,6 +4071,100 @@ class AssignmentTest(unittest.TestCase):
+@@ -3855,6 +4072,100 @@ class AssignmentTest(unittest.TestCase):
                  self.assertEqual(console.command.call_count, calls)
 
 
@@ -2628,7 +2629,7 @@ index 22972d2f52a33174937812c14eb23434bfc992c7..d05bc55fb94c6c5e3f80eae8d320aaa4
  class WorkerBindingTrialTest(unittest.TestCase):
      def test_both_exact_grant_reads_refuse_confirmation_before_unbound_rollback(self):
          runner = acceptance.Acceptance()
-@@ -3907,7 +4217,7 @@ class WorkerBindingTrialTest(unittest.TestCase):
+@@ -3907,7 +4218,7 @@ class WorkerBindingTrialTest(unittest.TestCase):
          self.assertEqual(events.mock_calls, [
              call.write(console, ANY, "deploy", "--env", env, "--spec", "bindings.yaml",
                         intent="bound.intent.json", timeout=110),
@@ -2637,7 +2638,7 @@ index 22972d2f52a33174937812c14eb23434bfc992c7..d05bc55fb94c6c5e3f80eae8d320aaa4
                         intent="scaled.intent.json", timeout=110),
              *reads, *recovered("grant"), *recovered("revoke"), *recovered("grant"),
              call.write(console, ANY, "rollback", "--env", env, "--to", "1",
-@@ -4512,11 +4822,14 @@ class WorkerExperienceTest(unittest.TestCase):
+@@ -4512,11 +4823,14 @@ class WorkerExperienceTest(unittest.TestCase):
          self.runner.verify_audit = Mock()
          scaled = acceptance.ScaledWorker({"applicationId": self.app}, "image", "1", "3", "uid", ())
          self.runner.deploy.return_value = scaled
@@ -2653,7 +2654,7 @@ index 22972d2f52a33174937812c14eb23434bfc992c7..d05bc55fb94c6c5e3f80eae8d320aaa4
          self.runner.verify_audit.assert_called_once_with(resumed, scaled.address, scaled.first)
          self.runner.deploy.assert_called_once_with(self.console, self.project)
          list_projects = call("get", "projects", "--account", self.account, "-o", "json")
-@@ -4571,7 +4884,7 @@ class WorkerExperienceTest(unittest.TestCase):
+@@ -4571,7 +4885,7 @@ class WorkerExperienceTest(unittest.TestCase):
                  self.runner.recover_reservation(self.console, reservation)
 
      def test_other_fresh_user_scenarios_use_the_original_default_project(self):
@@ -2662,7 +2663,7 @@ index 22972d2f52a33174937812c14eb23434bfc992c7..d05bc55fb94c6c5e3f80eae8d320aaa4
              with self.subTest(scenario=scenario), redirect_stdout(io.StringIO()):
                  self.runner.scenario = scenario
                  self.runner.deploy.reset_mock()
-@@ -4625,7 +4938,8 @@ class WorkerExperienceTest(unittest.TestCase):
+@@ -4625,7 +4939,8 @@ class WorkerExperienceTest(unittest.TestCase):
                         "observedAt": self.expires, "components": [{"id": "app", "kind": "worker", "state": "ready"}]}
          entry = {"environmentId": self.env, "revision": self.revision, "createdAt": self.expires,
                   "specDigest": "sha256:" + "1" * 64}
@@ -2672,7 +2673,7 @@ index 22972d2f52a33174937812c14eb23434bfc992c7..d05bc55fb94c6c5e3f80eae8d320aaa4
 
      def test_worker_assignment_reads_pin_the_address_generation_and_active_controller(self):
          address = {"accountId": self.account, "projectId": self.project_id, "applicationId": self.app,
-@@ -4716,6 +5030,7 @@ class WorkerExperienceTest(unittest.TestCase):
+@@ -4716,6 +5031,7 @@ class WorkerExperienceTest(unittest.TestCase):
              call("describe", "env/" + self.env, "-o", "json"),
              call("get", "revisions", "--env", "env/" + self.env, "-o", "json"),
              call("get", "revision/" + self.revision, "--env", "env/" + self.env, "-o", "json"),
@@ -2680,7 +2681,7 @@ index 22972d2f52a33174937812c14eb23434bfc992c7..d05bc55fb94c6c5e3f80eae8d320aaa4
          ])
 
      def test_worker_stops_before_reusing_a_malformed_or_unexpected_name(self):
-@@ -4747,6 +5062,8 @@ class WorkerExperienceTest(unittest.TestCase):
+@@ -4747,6 +5063,8 @@ class WorkerExperienceTest(unittest.TestCase):
              (3, ("revisions",), []), (3, ("revisions", 0, "specDigest"), "sha256:" + "2" * 64),
              (3, ("nextPageToken",), "private-response"), (4, ("revision",), "2"),
              (4, ("environmentId",), "ien-" + "9" * 17), (4, ("spec",), "private-response"),
@@ -2689,7 +2690,7 @@ index 22972d2f52a33174937812c14eb23434bfc992c7..d05bc55fb94c6c5e3f80eae8d320aaa4
          ):
              with self.subTest(path=path):
                  frames = self.worker_frames()
-@@ -4873,6 +5190,61 @@ class SignInTest(unittest.TestCase):
+@@ -4873,6 +5191,61 @@ class SignInTest(unittest.TestCase):
                  runner.sign_in(console, *acceptance.PORTALS[0])
              self.assertNotIn("private", str(error.exception))
 
@@ -2751,7 +2752,7 @@ index 22972d2f52a33174937812c14eb23434bfc992c7..d05bc55fb94c6c5e3f80eae8d320aaa4
 
  class AcceptanceInputTest(unittest.TestCase):
      @staticmethod
-@@ -4977,7 +5349,7 @@ class AcceptanceInputTest(unittest.TestCase):
+@@ -4977,7 +5350,7 @@ class AcceptanceInputTest(unittest.TestCase):
              call.admin(runner.read_kube, Path("/fixture/bin/iori")),
              call.carrier(runner.read_kube, Path("/fixture")),
              call.output(*kubectl, "get", "certificates.cert-manager.io,issuers.cert-manager.io", "-A", "-o", "json"),
@@ -2760,7 +2761,7 @@ index 22972d2f52a33174937812c14eb23434bfc992c7..d05bc55fb94c6c5e3f80eae8d320aaa4
              call.public_gateway(runner),
              call.admission(runner),
              call.issuer_admission(runner),
-@@ -5027,7 +5399,7 @@ class AcceptanceInputTest(unittest.TestCase):
+@@ -5027,7 +5400,7 @@ class AcceptanceInputTest(unittest.TestCase):
              with self.assertRaises(acceptance.AcceptanceFailure):
                  acceptance.admission_readiness(runner, baseline)
 
@@ -2769,7 +2770,7 @@ index 22972d2f52a33174937812c14eb23434bfc992c7..d05bc55fb94c6c5e3f80eae8d320aaa4
          def address(number):
              suffix = str(number) * 17
              return "/".join(prefix + suffix for prefix in ("acc", "prj", "iap-", "ien-"))
-@@ -5052,6 +5424,8 @@ class AcceptanceInputTest(unittest.TestCase):
+@@ -5052,6 +5425,8 @@ class AcceptanceInputTest(unittest.TestCase):
                  runner.confirmed_managed_https_routes[scope] = "verified hostname"
          runner.deploy_as_fresh_user = Mock(side_effect=trial)
          runner.account_replay = Mock(side_effect=trial)
@@ -2778,7 +2779,7 @@ index 22972d2f52a33174937812c14eb23434bfc992c7..d05bc55fb94c6c5e3f80eae8d320aaa4
          releases = [{"namespace": ns, "name": name, "status": "deployed", "revision": 1}
                      for ns, names in acceptance.RELEASES.items() for name in names]
          with (redirect_stdout(io.StringIO()),
-@@ -5065,7 +5439,7 @@ class AcceptanceInputTest(unittest.TestCase):
+@@ -5065,7 +5440,7 @@ class AcceptanceInputTest(unittest.TestCase):
                patch.object(acceptance, "port_forward", side_effect=[nullcontext(port) for port in (1234, 48123, 443, 9096)])):
              runner.run(*parsed[:4], (prior,))
          self.assertEqual(admission.call_args_list, [call(runner), call(runner)])
@@ -2787,7 +2788,7 @@ index 22972d2f52a33174937812c14eb23434bfc992c7..d05bc55fb94c6c5e3f80eae8d320aaa4
          self.assertEqual(events, [
              ("inventory", (prior,)), ("scenario", "worker"), ("inventory", (prior,)),
              ("scenario", "web"), ("inventory", (prior, web)),
-@@ -5074,7 +5448,57 @@ class AcceptanceInputTest(unittest.TestCase):
+@@ -5074,7 +5449,57 @@ class AcceptanceInputTest(unittest.TestCase):
              ("scenario", "account-replay"), ("inventory", (prior, web, left, right)),
              ("scenario", "web-update"), ("inventory", (prior, web, left, right, update)),
              ("scenario", "revocation"), ("inventory", (prior, web, left, right, update)),
@@ -3758,7 +3759,7 @@ index 0ebc970d210bb13b1aa819f81d179941cf085170..b28de20fd9db1936c45a69069d99d5c1
    - {kind: ServiceAccount, name: openbao-platform-controller, namespace: prt-openbao}
 +{{- end }}
 diff --git a/docs/deployment/cli.md b/docs/deployment/cli.md
-index 6a679634e25d973a627f963a5961aae45472f01c..b68c18d8d6915c53ea871b10f1c98c9e840483ac 100644
+index 6a679634e25d973a627f963a5961aae45472f01c..18518893715896548a0071818f74003f7a0d1437 100644
 --- a/docs/deployment/cli.md
 +++ b/docs/deployment/cli.md
 @@ -14,6 +14,72 @@
@@ -3858,7 +3859,12 @@ index 6a679634e25d973a627f963a5961aae45472f01c..b68c18d8d6915c53ea871b10f1c98c9e
  Ссылки можно копировать и при создании ресурсов. Например, в консоли после `get accounts -o name` передайте выбранную строку в `project create --account account/ACCOUNT_ID --name notes`. Затем используйте `app create --project project/PROJECT_ID --name api --env-name dev` и `env create --app app/APP_ID --name stage`. В командах `project grant` и `grant revoke` тип ссылки в `--confirm` должен совпадать с целью. Обычные ID и ссылки на ту же цель дают один и тот же запрос.
 
  Для приглашения подойдёт `member invite --account account/ACCOUNT_ID --email-file address`. Когда коллега примет приглашение, проверьте его через `get member/USER_ID --account account/ACCOUNT_ID`. Для выдачи прав передайте `--user member/USER_ID`, для отзыва укажите `grant revoke grant/BINDING_ID --project project/PROJECT_ID --confirm grant/BINDING_ID`. Для оператора укажите также исходные `--account account/ACCOUNT_ID --app app/APP_ID --env env/ENV_ID`.
-@@ -143,6 +220,18 @@ export IORI_PROFILE=demo
+@@ -139,10 +216,22 @@ export IORI_PROFILE=demo
+
+ Для Secret и Config выводятся метаданные, включая версию. Значения доступны только через отдельные [команды чтения](#vault-и-чтение-метаданных) с записью в защищённый файл. При работе со значениями используйте [вход для Vault](#браузерный-вход-для-vault).
+
+-В `get databases` одна строка соответствует принятой заявке PostgreSQL в текущей декларации. `REQUEST ID` берётся из `databaseRequests[].id`, `SOURCE ID` возвращает сервер для регистрации источника, `CLASS` задаёт класс обслуживания. Для чтения одной заявки передайте с тем же `--env` строку `database/SOURCE_ID` из `-o name` или используйте `get database SOURCE_ID --env ENV_ID`. Для выдачи приложению права в консоли используйте `REQUEST ID` в параметре `workload grant --database REQUEST_ID`.
++В `get databases` одна строка соответствует принятой заявке PostgreSQL в текущей декларации. `REQUEST ID` берётся из `databaseRequests[].id`, `SOURCE ID` возвращает сервер для регистрации источника, `CLASS` задаёт класс обслуживания. Для чтения одной заявки передайте с тем же `--env` строку `database/SOURCE_ID` из `-o name` или используйте `get database SOURCE_ID --env ENV_ID`. Команда `workload grant` принимает `--database database/SOURCE_ID` или `--database REQUEST_ID`.
 
  Формат `-o wide` добавляет ID окружения и номер текущей ревизии. Формат `-o json` выводит объект заявки с полями `requestId`, `class`, `sourceId`. У списка эти объекты находятся в массиве `databases`. Обе команды читают одну текущую декларацию окружения и не принимают параметры пагинации. Если в доступной декларации нет указанного `SOURCE_ID`, одиночное чтение завершится с кодом `5`. Если для принятой заявки нет однозначной цели регистрации, команда сообщит об ошибке каталога. Строка в каталоге сама по себе не подтверждает готовность PostgreSQL или доступ приложения.
 
@@ -3926,22 +3932,30 @@ index 6a679634e25d973a627f963a5961aae45472f01c..b68c18d8d6915c53ea871b10f1c98c9e
  ### Как продолжить выдачу прав после разрыва консоли
 
  Войдите в Iori тем же пользователем через основной вход и вход для регистрации. Сохраните исходные Project и ID операции резервирования. Для второго окружения также нужен ID его родительского App.
-@@ -708,6 +832,15 @@ workload grant --app APP_ID --env ENV_ID --config CONFIG_ID --binding CONFIG_BIN
+@@ -706,11 +830,20 @@ workload grant --app APP_ID --env ENV_ID --config CONFIG_ID --binding CONFIG_BIN
 
- Передайте ID принятой заявки `REQUEST_ID` из `get databases --env ENV_ID`. Сохраните команду проверки с `--binding`, которую консоль напечатает до завершения начальной выдачи. После обрыва откройте новую консоль, войдите тем же пользователем через `auth login --acr 2` и `auth login --registration --acr 2` и выполните сохранённую команду.
+ ### Доступ приложения к PostgreSQL
 
+-Передайте ID принятой заявки `REQUEST_ID` из `get databases --env ENV_ID`. Сохраните команду проверки с `--binding`, которую консоль напечатает до завершения начальной выдачи. После обрыва откройте новую консоль, войдите тем же пользователем через `auth login --acr 2` и `auth login --registration --acr 2` и выполните сохранённую команду.
++Скопируйте ссылку на базу из `get databases --env ENV_ID -o name` или ID принятой заявки из `get databases --env ENV_ID`. Сохраните команду проверки с `--binding`, которую консоль напечатает до завершения начальной выдачи. После обрыва откройте новую консоль, войдите тем же пользователем через `auth login --acr 2` и `auth login --registration --acr 2` и выполните сохранённую команду.
++
 +```text
 +get databases --env env/ENV_ID
 +describe database/SOURCE_ID --env env/ENV_ID
 +wait --for=condition=Ready database/SOURCE_ID --env env/ENV_ID
-+logs env/ENV_ID --source db --database REQUEST_ID
++logs env/ENV_ID --source db --database database/SOURCE_ID
 +```
 +
-+Подставьте колонку `SOURCE ID` в ссылку `database/SOURCE_ID` для чтения статуса владельца. Для параметра `--database` в журналах и в выдаче прав workload используйте колонку `REQUEST ID`, которая совпадает с `databaseRequests[].id` в декларации.
-+
++Скопируйте строку `database/SOURCE_ID` из `get databases --env env/ENV_ID -o name`. Её можно передать в `describe`, `wait`, `logs --source db` и `workload get|grant|revoke` с тем же окружением. Для журналов и прав также подходит `REQUEST_ID` из декларации. При передаче ссылки CLI сверяет её с принятым заказом через `GetEnvironment`. Для чтения только журналов без доступа к декларации передавайте `REQUEST_ID`.
+
  ```text
- workload grant --app APP_ID --env ENV_ID --database REQUEST_ID
- workload grant --app APP_ID --env ENV_ID --database REQUEST_ID --binding BINDING_ID
+-workload grant --app APP_ID --env ENV_ID --database REQUEST_ID
+-workload grant --app APP_ID --env ENV_ID --database REQUEST_ID --binding BINDING_ID
++workload grant --app app/APP_ID --env env/ENV_ID --database database/SOURCE_ID
++workload grant --app app/APP_ID --env env/ENV_ID --database database/SOURCE_ID --binding grant/BINDING_ID
+ ```
+
+ Команда с `--binding` только читает данные. Она сверяет текущую заявку и удостоверение рабочей нагрузки в Iori, проверяет применение исходной привязки Kaname и восстанавливает `databaseVersion` из точной регистрации PostgreSQL в Kaname. Если пользователю доступно текущее назначение контроллера, консоль также сверяет его до и после чтения версии. Проверка возможна до первого назначения. Для ссылки на базу используйте пару `target.id` и `databaseVersion` из результата.
 @@ -734,6 +867,21 @@ status --env ENVIRONMENT_ID --revision REVISION
 
  Используйте разрешённый неизменяемый digest образа и правильный целевой Env. `deploy` возвращает `.operation.id` и `revision`, а `--wait` проверяет `result=ready` именно для этой ревизии. При потере ответа в новом сеансе используйте показанную перед отправкой команду `operation get --id IOR_ID`. Если Iori ещё не показывает операцию, её исход остаётся неизвестным. Повторите запрос чтения, если первая запись ещё может выполняться. Для отката выберите нужную запись `spec history` и проверьте её через `spec show`. Откат сохраняет новую ревизию по истории. Для продвижения исходная ревизия должна иметь `ready`, а целевой Env должен быть зарегистрирован, назначен и доступен этому пользователю. Подготовьте его полную декларацию с согласованными компонентами и неизменяемыми digest.
@@ -4200,7 +4214,7 @@ index 13e6a3f4edf0ca8bbcae76f571b3fd1e67b7d2a4..a16126bbc54c5a513b46bf087a854aa3
  По контракту первый запрос PostgreSQL может входить в первую декларацию. [Проверка перед назначением](../product/production/readiness.md#первый-заказ-в-пустом-окружении-в-v67) должна подтвердить регистрацию окружения и его родителей в Kaname, состояние основной БД, WAL и готовность провайдера. У приложения в этот момент может ещё не быть Pod и собственной роли PostgreSQL.
 
 diff --git a/docs/deployment/project-file.md b/docs/deployment/project-file.md
-index f3eeab788130506f9c57eb3733be3b0d9ff6665a..f1362fa32ea995fceb7d5a7e4ecbe18eb5b6c4d4 100644
+index f3eeab788130506f9c57eb3733be3b0d9ff6665a..b8b95e1072fd4cd9498ec3b9742c3829862ceda1 100644
 --- a/docs/deployment/project-file.md
 +++ b/docs/deployment/project-file.md
 @@ -69,28 +69,71 @@ IMAGE_REF=$(scripts/publish-project-image.sh "$build_dir/image" "$example_commit
@@ -4239,8 +4253,8 @@ index f3eeab788130506f9c57eb3733be3b0d9ff6665a..f1362fa32ea995fceb7d5a7e4ecbe18e
 +```text
 +describe database/SOURCE_ID --env env/ENV_ID
 +wait --for=condition=Ready database/SOURCE_ID --env env/ENV_ID --timeout 15m
-+workload grant --app APP_ID --env ENV_ID --database notes-db
-+workload grant --app APP_ID --env ENV_ID --database notes-db --binding BINDING_ID
++workload grant --app app/APP_ID --env env/ENV_ID --database database/SOURCE_ID
++workload grant --app app/APP_ID --env env/ENV_ID --database database/SOURCE_ID --binding grant/BINDING_ID
 +```
 
 -Подача заявки и публикация логических ссылок требуют установленного владельца заказов БД с D5/D6 read-back. Для демонстрационного профиля администратор может применить chart напрямую. Chart и Job подтверждают PostgreSQL и физическую KV-версию, после чего владелец площадки регистрирует логическую версию в своём профиле. Пользовательский CLI и сервер Iori работают без учётных данных Kubernetes и PostgreSQL. [Граница D5/D6](../product/production/platform-adapters.md#d5-проверка-версии-маршрута-и-привязки-бд)

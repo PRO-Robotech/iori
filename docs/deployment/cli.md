@@ -216,7 +216,7 @@ iori deploy env/ENV_ID -f updated.yaml --if-revision 1 --wait --intent-file upda
 
 Для Secret и Config выводятся метаданные, включая версию. Значения доступны только через отдельные [команды чтения](#vault-и-чтение-метаданных) с записью в защищённый файл. При работе со значениями используйте [вход для Vault](#браузерный-вход-для-vault).
 
-В `get databases` одна строка соответствует принятой заявке PostgreSQL в текущей декларации. `REQUEST ID` берётся из `databaseRequests[].id`, `SOURCE ID` возвращает сервер для регистрации источника, `CLASS` задаёт класс обслуживания. Для чтения одной заявки передайте с тем же `--env` строку `database/SOURCE_ID` из `-o name` или используйте `get database SOURCE_ID --env ENV_ID`. Для выдачи приложению права в консоли используйте `REQUEST ID` в параметре `workload grant --database REQUEST_ID`.
+В `get databases` одна строка соответствует принятой заявке PostgreSQL в текущей декларации. `REQUEST ID` берётся из `databaseRequests[].id`, `SOURCE ID` возвращает сервер для регистрации источника, `CLASS` задаёт класс обслуживания. Для чтения одной заявки передайте с тем же `--env` строку `database/SOURCE_ID` из `-o name` или используйте `get database SOURCE_ID --env ENV_ID`. Команда `workload grant` принимает `--database database/SOURCE_ID` или `--database REQUEST_ID`.
 
 Формат `-o wide` добавляет ID окружения и номер текущей ревизии. Формат `-o json` выводит объект заявки с полями `requestId`, `class`, `sourceId`. У списка эти объекты находятся в массиве `databases`. Обе команды читают одну текущую декларацию окружения и не принимают параметры пагинации. Если в доступной декларации нет указанного `SOURCE_ID`, одиночное чтение завершится с кодом `5`. Если для принятой заявки нет однозначной цели регистрации, команда сообщит об ошибке каталога. Строка в каталоге сама по себе не подтверждает готовность PostgreSQL или доступ приложения.
 
@@ -830,20 +830,20 @@ workload grant --app APP_ID --env ENV_ID --config CONFIG_ID --binding CONFIG_BIN
 
 ### Доступ приложения к PostgreSQL
 
-Передайте ID принятой заявки `REQUEST_ID` из `get databases --env ENV_ID`. Сохраните команду проверки с `--binding`, которую консоль напечатает до завершения начальной выдачи. После обрыва откройте новую консоль, войдите тем же пользователем через `auth login --acr 2` и `auth login --registration --acr 2` и выполните сохранённую команду.
+Скопируйте ссылку на базу из `get databases --env ENV_ID -o name` или ID принятой заявки из `get databases --env ENV_ID`. Сохраните команду проверки с `--binding`, которую консоль напечатает до завершения начальной выдачи. После обрыва откройте новую консоль, войдите тем же пользователем через `auth login --acr 2` и `auth login --registration --acr 2` и выполните сохранённую команду.
 
 ```text
 get databases --env env/ENV_ID
 describe database/SOURCE_ID --env env/ENV_ID
 wait --for=condition=Ready database/SOURCE_ID --env env/ENV_ID
-logs env/ENV_ID --source db --database REQUEST_ID
+logs env/ENV_ID --source db --database database/SOURCE_ID
 ```
 
-Подставьте колонку `SOURCE ID` в ссылку `database/SOURCE_ID` для чтения статуса владельца. Для параметра `--database` в журналах и в выдаче прав workload используйте колонку `REQUEST ID`, которая совпадает с `databaseRequests[].id` в декларации.
+Скопируйте строку `database/SOURCE_ID` из `get databases --env env/ENV_ID -o name`. Её можно передать в `describe`, `wait`, `logs --source db` и `workload get|grant|revoke` с тем же окружением. Для журналов и прав также подходит `REQUEST_ID` из декларации. При передаче ссылки CLI сверяет её с принятым заказом через `GetEnvironment`. Для чтения только журналов без доступа к декларации передавайте `REQUEST_ID`.
 
 ```text
-workload grant --app APP_ID --env ENV_ID --database REQUEST_ID
-workload grant --app APP_ID --env ENV_ID --database REQUEST_ID --binding BINDING_ID
+workload grant --app app/APP_ID --env env/ENV_ID --database database/SOURCE_ID
+workload grant --app app/APP_ID --env env/ENV_ID --database database/SOURCE_ID --binding grant/BINDING_ID
 ```
 
 Команда с `--binding` только читает данные. Она сверяет текущую заявку и удостоверение рабочей нагрузки в Iori, проверяет применение исходной привязки Kaname и восстанавливает `databaseVersion` из точной регистрации PostgreSQL в Kaname. Если пользователю доступно текущее назначение контроллера, консоль также сверяет его до и после чтения версии. Проверка возможна до первого назначения. Для ссылки на базу используйте пару `target.id` и `databaseVersion` из результата.

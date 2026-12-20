@@ -46,7 +46,9 @@ func showLogsHelp(args []string, inside bool, stdout, stderr io.Writer) int {
 	}
 	fmt.Fprintln(stdout, "\nThe env ID and env/ID forms default to app logs and text output. Use -o json or --output json for the API page.")
 	fmt.Fprintln(stdout, "The source --env ID form always prints JSON.")
-	fmt.Fprintf(stdout, "For database logs, pass the REQUEST ID from %sget databases --env ID as --database. Use database/SOURCE_ID for describe and wait.\n", prefix)
+	fmt.Fprintf(stdout, "For database logs, pass the REQUEST ID from %sget databases --env ID or use --database database/SOURCE_ID.\n", prefix)
+	fmt.Fprintln(stdout, "The database/SOURCE_ID form also reads the selected environment to find its request ID.")
+	fmt.Fprintln(stdout, "Use database/SOURCE_ID for describe and wait.")
 	fmt.Fprintln(stdout, "Use --since up to 15m (default 5m), or supply both Unix-second bounds. The end is exclusive.")
 	fmt.Fprintln(stdout, "Use --limit from 1 to 100 (default 100).")
 	if inside {

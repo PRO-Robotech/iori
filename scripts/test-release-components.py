@@ -2105,7 +2105,10 @@ class ReleaseComponentsTest(ReleaseComponentsFixture):
         self.assertIn("docs/deployment/project-file.md", assets)
         for name, entry in assets.items():
             with self.subTest(name=name):
-                content = (SCRIPTS.parent / name).read_bytes()
+                # The v77 walkthrough replaced the old project guide. Use the
+                # byte-pinned guide restored by the v76 fixture for older releases.
+                content = (v76_inputs()[name] if name == "docs/deployment/project-file.md"
+                           else (SCRIPTS.parent / name).read_bytes())
                 self.assertEqual((self.bundle / name).read_bytes(), content)
                 self.assertEqual(entry, {"path": name, "sha256": hashlib.sha256(content).hexdigest()})
         result = self.verify()

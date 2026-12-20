@@ -885,7 +885,8 @@ class DatabaseAcceptanceTest(unittest.TestCase):
         self.assertEqual(commands[0], ("get", "databases", "--env", "env/" + env, "-o", "json"))
         self.assertEqual(commands[1], ("describe", "database/" + self.source, "--env", "env/" + env, "-o", "json"))
         self.assertEqual(commands[2], commands[1])
-        self.assertEqual(commands[3][-2:], ("--database", "notes-db"))
+        self.assertEqual(commands[3], ("workload", "grant", "--app", "app/" + self.address["applicationId"],
+                                       "--env", "env/" + env, "--database", "database/" + self.source))
         self.assertEqual(commands[4], (*commands[3], "--binding", self.grant["bindingId"]))
         name, spec = self.console.put.call_args.args
         self.assertEqual(name, "bound.yaml")

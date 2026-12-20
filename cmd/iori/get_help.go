@@ -127,7 +127,7 @@ Examples:
   iori get events --env env/ENV_ID --page-size 20 -o json`,
 	"database": `List accepted PostgreSQL orders in the current declaration for one environment or show one order by SOURCE ID.
 Find ENV_ID with iori get envs --app APP_ID. Use database/SOURCE_ID with the same --env.
-Pass REQUEST ID as --database to logs db and workload grant.
+Pass REQUEST ID or database/SOURCE_ID as --database to logs db and workload grant.
 Use describe database/SOURCE_ID or wait --for=condition=Ready database/SOURCE_ID with the same --env for owner status.
 
 Usage:

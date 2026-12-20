@@ -14,7 +14,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/PRO-Robotech/iori/internal/databaseidentity"
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 )
@@ -64,7 +63,7 @@ func parseLogsCommand(args []string, profile string) (command, error) {
 	since := flags.Duration("since", 5*time.Minute, "look back from the current time")
 	flags.IntVar(&cmd.logs.query.Limit, "limit", ioriclient.MaxLogEvents, "maximum number of log events")
 	if shortForm || cmd.logs.source == "db" {
-		flags.StringVar(&cmd.logs.database, "database", "", "PostgreSQL order request ID")
+		singleStringFlag(flags, "database", &cmd.logs.database)
 	}
 	if err := flags.parse(flagArgs); err != nil {
 		return cmd, err
@@ -88,8 +87,8 @@ func parseLogsCommand(args []string, profile string) (command, error) {
 	if !validLogSource(cmd.logs.source) {
 		return cmd, errors.New("Iori logs source must be app, ingress, build or db")
 	}
-	if cmd.logs.source == "db" && !databaseidentity.ValidRequestID(cmd.logs.database) {
-		return cmd, errors.New("Iori database logs require --database REQUEST_ID from iori get databases --env ENV_ID")
+	if cmd.logs.source == "db" && !validOrderArgument(cmd.logs.database) {
+		return cmd, errors.New("Iori database logs require --database REQUEST_ID or --database database/SOURCE_ID from iori get databases --env ENV_ID")
 	}
 
 	var explicitBounds, explicitSince, explicitDatabase bool
@@ -143,7 +142,11 @@ func unixLogSecond(raw string) int64 {
 }
 
 func runLogs(ctx context.Context, cmd command, stdout, stderr io.Writer) int {
-	session, code, err := profileClient(ctx, cmd.profile, singleExchange)
+	mode := singleExchange
+	if strings.HasPrefix(cmd.logs.database, "database/") {
+		mode = boundReads
+	}
+	session, code, err := profileClient(ctx, cmd.profile, mode)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return code
@@ -161,7 +164,24 @@ func runLogs(ctx context.Context, cmd command, stdout, stderr io.Writer) int {
 	case "app":
 		result, meta, err = client.ReadApplicationLogs(ctx, cmd.envID, cmd.logs.query)
 	case "db":
-		result, meta, err = client.ReadDatabaseLogs(ctx, cmd.envID, cmd.logs.database, cmd.logs.query)
+		requestID := cmd.logs.database
+		if mode == boundReads {
+			view, receipt, readErr := client.GetEnvironment(ctx, cmd.envID)
+			if readErr != nil {
+				writeRequestError(stderr, receipt, readErr)
+				return ioriclient.ExitCode(readErr)
+			}
+			order, lookupErr := selectedDatabaseOrder(view, cmd.envID, requestID)
+			if lookupErr != nil {
+				fmt.Fprintln(stderr, lookupErr)
+				if errors.Is(lookupErr, errDatabaseOrderNotFound) {
+					return 5
+				}
+				return 1
+			}
+			requestID = order.RequestID
+		}
+		result, meta, err = client.ReadDatabaseLogs(ctx, cmd.envID, requestID, cmd.logs.query)
 	}
 	if err != nil {
 		writeRequestError(stderr, meta, err)
