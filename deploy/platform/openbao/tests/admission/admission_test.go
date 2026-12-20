@@ -155,6 +155,7 @@ func compilePolicy(t *testing.T, env *environment.EnvSet, spec admissionregistra
 	kind := map[string]string{
 		"pods": "Pod", "serviceaccounts": "ServiceAccount", "roles": "Role", "rolebindings": "RoleBinding",
 		"certificates": "Certificate", "issuers": "Issuer", "certificaterequests": "CertificateRequest", "secrets": "Secret",
+		"networkpolicies": "NetworkPolicy",
 	}[resource]
 	if resource == "serviceaccounts" && subresource == "token" {
 		kind, objectVersion.Group = "TokenRequest", "authentication.k8s.io"
