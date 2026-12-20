@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -82,21 +83,26 @@ func runBaoController(ctx context.Context, origin string, log io.Writer) error {
 	go func() { stopped <- server.Serve(listener) }()
 	timer := time.NewTimer(0)
 	defer timer.Stop()
-	var databaseStatus <-chan string
-	if reconcileDatabase != nil {
-		workCtx, stop := context.WithCancel(ctx)
-		updates := make(chan string)
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			runBaoDatabaseController(workCtx, &health, reconcileDatabase, updates)
-		}()
-		defer func() {
-			stop()
-			<-done
-		}()
-		databaseStatus = updates
+	// Consumer releases are installed later. Their retries must not block
+	// foundation readiness, each other or the database admission handlers.
+	workCtx, stop := context.WithCancel(ctx)
+	updates := make(chan string)
+	var workers sync.WaitGroup
+	defer func() {
+		stop()
+		workers.Wait()
+	}()
+	start := func(name string, interval time.Duration, reconcile func(context.Context) error) {
+		workers.Go(func() {
+			runBaoConsumerController(workCtx, &health, name, interval, reconcile, updates)
+		})
 	}
+	if reconcileDatabase != nil {
+		start("OpenBao database controller", 5*time.Second, reconcileDatabase)
+	}
+	start("Kaname federation", baoAuditPeriod, func(ctx context.Context) error {
+		return kindidentity.ReconcileKanameFederation(ctx, origin)
+	})
 	fenceStatus, stopFence := startBaoCNPGWriterFence(ctx, origin)
 	defer stopFence()
 	stageStatus, stopStage := startBaoCNPGMigrationStage(ctx)
@@ -108,7 +114,7 @@ func runBaoController(ctx context.Context, origin string, log io.Writer) error {
 			return nil
 		case <-stopped:
 			return errors.New("OpenBao platform readiness server stopped")
-		case update := <-databaseStatus:
+		case update := <-updates:
 			fmt.Fprintln(log, update)
 		case err := <-fenceStatus:
 			if err != nil && ctx.Err() == nil {
@@ -127,7 +133,10 @@ func runBaoController(ctx context.Context, origin string, log io.Writer) error {
 				if err := kindidentity.ReconcileBaoFoundation(attempt); err != nil {
 					return err
 				}
-				return kindidentity.ReconcileConsumerCAs(attempt, origin)
+				if err := kindidentity.ReconcileConsumerCAs(attempt, origin); err != nil {
+					return err
+				}
+				return kindidentity.ReconcileNativeJobSigningPublication(attempt, origin)
 			}); err != nil {
 				if ctx.Err() != nil {
 					return nil
@@ -144,7 +153,9 @@ func runBaoController(ctx context.Context, origin string, log io.Writer) error {
 	}
 }
 
-func runBaoDatabaseController(ctx context.Context, health *foundationHealth, reconcile func(context.Context) error, updates chan<- string) {
+func runBaoConsumerController(ctx context.Context, health *foundationHealth, name string, interval time.Duration,
+	reconcile func(context.Context) error, updates chan<- string,
+) {
 	timer := time.NewTimer(0)
 	defer timer.Stop()
 	var status string
@@ -153,16 +164,19 @@ func runBaoDatabaseController(ctx context.Context, health *foundationHealth, rec
 		case <-ctx.Done():
 			return
 		case <-timer.C:
-			timer.Reset(5 * time.Second)
 			if !health.available(time.Now()) {
+				timer.Reset(5 * time.Second)
 				continue
 			}
 			attempt, cancel := context.WithTimeout(ctx, baoAuditTimeout)
 			err := reconcile(attempt)
 			cancel()
-			result := "OpenBao database controller available"
+			result := name + " available"
 			if err != nil {
-				result = "OpenBao database controller: " + err.Error()
+				result = name + ": " + err.Error()
+				timer.Reset(5 * time.Second)
+			} else {
+				timer.Reset(interval)
 			}
 			if result == status {
 				continue

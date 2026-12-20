@@ -77,6 +77,7 @@ func TestKindIdentityRejectsForeignDiscoveryKeyAndDestination(t *testing.T) {
 				f.keys.Keys[0].KeyID = "x" + kid[1:]
 			}
 		}},
+		{"retired identity release", func(f *apiFixture) { f.config.Metadata.Annotations[releaseOwner] = ConfigMapName }},
 		{"foreign owner of ConfigMap", func(f *apiFixture) { f.config.Metadata.Annotations[releaseOwner] = "other" }},
 		{"ConfigMap with a controller owner", func(f *apiFixture) {
 			f.config.Metadata.OwnerReferences = []json.RawMessage{json.RawMessage(`{"name":"other"}`)}
@@ -147,6 +148,62 @@ func TestKindIdentityRejectsUnexpectedFederationSelection(t *testing.T) {
 	}
 }
 
+func TestPlatformControllerReconcilesKanameFederation(t *testing.T) {
+	cfg := fixtureConfig()
+	body, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name   string
+		change func(*apiFixture)
+		fail   bool
+		writes int
+	}{
+		{"not installed", func(f *apiFixture) { f.absent = true }, false, 0},
+		{"installed", func(f *apiFixture) {}, false, 1},
+		{"lost response", func(f *apiFixture) { f.writeStatus = http.StatusGatewayTimeout }, false, 1},
+		{"missing selection", func(f *apiFixture) { f.selection = nil }, true, 0},
+		{"different chart", func(f *apiFixture) { f.selection.Metadata.Annotations[releaseOwner] = "other" }, true, 0},
+		{"unsealed input", func(f *apiFixture) { f.selection.Immutable = false }, true, 0},
+		{"replacement", func(f *apiFixture) { f.replacement = true }, true, 1},
+		{"extra JSON field", func(f *apiFixture) { f.selection.Data["config.json"] = `{"other":true,` + string(body[1:]) }, true, 0},
+		{"duplicate JSON field", func(f *apiFixture) { f.selection.Data["config.json"] = `{"version":1,` + string(body[1:]) }, true, 0},
+		{"foreign API", func(f *apiFixture) {
+			foreign := cfg
+			foreign.APIEndpointIP = "192.0.2.30"
+			raw, _ := json.Marshal(foreign)
+			f.selection.Data["config.json"] = string(raw)
+			f.discovery.JWKSURI = foreign.advertisedJWKS()
+		}, true, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := fixtureAPI(t, cfg)
+			source := f.config
+			source.Metadata.Name += "-config"
+			source.Metadata.UID = "selection-original"
+			source.Metadata.Annotations = maps.Clone(f.config.Metadata.Annotations)
+			source.Immutable = true
+			source.Data = map[string]string{"config.json": string(body)}
+			f.selection = &source
+			tc.change(f)
+			api := f.start(t)
+			err := api.reconcileFederation(t.Context(), cfg.apiAuthority())
+			if (err != nil) != tc.fail {
+				t.Fatalf("unexpected federation result: %v", err)
+			}
+			if !tc.fail {
+				if err := api.reconcileFederation(t.Context(), cfg.apiAuthority()); err != nil {
+					t.Fatalf("replay failed: %v", err)
+				}
+			}
+			if _, count := f.saved(); count != tc.writes {
+				t.Fatalf("got %d writes, want %d", count, tc.writes)
+			}
+		})
+	}
+}
+
 func fixtureConfig() Config {
 	return Config{Version: 1, APIServiceIP: "10.96.0.1", APIEndpointIP: "172.19.0.2", APIEndpointPort: 6443,
 		Federation: Selection{Module: "iori-controller-installation", AccountID: "acc1a18042d81fb438d6", ServiceAccountName: "kacho-iori-controller",
@@ -154,6 +211,9 @@ func fixtureConfig() Config {
 }
 
 type apiFixture struct {
+	selection   *publishedConfigMap
+	absent      bool
+	replacement bool
 	mu          sync.Mutex
 	discovery   discovery
 	keys        signingKeySet
@@ -178,7 +238,7 @@ func fixtureAPI(t *testing.T, cfg Config) *apiFixture {
 		keys:      signingKeySet{Keys: []signingJWK{key}},
 		config: publishedConfigMap{APIVersion: "v1", Kind: "ConfigMap", Metadata: configMetadata{
 			Name: ConfigMapName, Namespace: Namespace, UID: "initial-uid", ResourceVersion: "42",
-			Annotations: map[string]string{releaseOwner: ConfigMapName, "meta.helm.sh/release-namespace": Namespace},
+			Annotations: map[string]string{releaseOwner: kanameRelease, "meta.helm.sh/release-namespace": Namespace},
 			Labels:      map[string]string{"app.kubernetes.io/managed-by": "Helm"},
 		}},
 		writeStatus: http.StatusOK,
@@ -216,6 +276,21 @@ func (f *apiFixture) start(t *testing.T) *kubernetesAPI {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		switch r.Method + " " + r.URL.Path {
+		case http.MethodGet + " /api/v1/namespaces/" + Namespace:
+			if f.absent {
+				http.NotFound(w, r)
+				return
+			}
+			_, _ = w.Write([]byte(`{"apiVersion":"v1","kind":"Namespace","metadata":{"name":"prt-kaname","uid":"kaname-uid","resourceVersion":"11"},"status":{"phase":"Active"}}`))
+		case http.MethodGet + " " + federationConfigPath:
+			if f.selection == nil {
+				http.NotFound(w, r)
+				return
+			}
+			if f.replacement && f.writes > 0 {
+				f.selection.Metadata.UID = "replacement"
+			}
+			_ = json.NewEncoder(w).Encode(f.selection)
 		case http.MethodGet + " " + discoveryPath:
 			_ = json.NewEncoder(w).Encode(f.discovery)
 		case http.MethodGet + " " + jwksPath:

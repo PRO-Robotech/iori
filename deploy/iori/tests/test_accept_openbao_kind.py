@@ -5301,9 +5301,9 @@ class AcceptanceInputTest(unittest.TestCase):
         ]
 
     def test_install_jobs_reject_failure_target_foreign_owner_and_partial_completion(self):
-        self.assertEqual(len(acceptance.INSTALL_JOBS), 8)
+        self.assertEqual(len(acceptance.INSTALL_JOBS), 7)
         self.assertEqual(len(acceptance.RELEASES), 11)
-        self.assertEqual(len({(ns, job) for ns, job, *_ in acceptance.INSTALL_JOBS}), 8)
+        self.assertEqual(len({(ns, job) for ns, job, *_ in acceptance.INSTALL_JOBS}), 7)
         for ns, _, owner, release, _ in acceptance.INSTALL_JOBS:
             self.assertEqual(owner, ns)
             self.assertEqual(acceptance.RELEASES[ns], (release,))
@@ -5325,6 +5325,42 @@ class AcceptanceInputTest(unittest.TestCase):
                 runner.read_kube = Mock(side_effect=jobs)
                 with self.assertRaisesRegex(acceptance.AcceptanceFailure, "installation Job"):
                     runner.verify_install_jobs()
+
+    def test_federation_receipt_and_absence_of_obsolete_job(self):
+        name, namespace = "iori-kind-identity", "prt-kaname"
+        spki = b"fixture public signing key"
+        intent = {"module": "iori-controller-installation", "accountId": "acc1a18042d81fb438d6",
+                  "serviceAccountName": "kacho-iori-controller", "audience": "https://iori-api-private.prt-iori.svc.cluster.local:9443",
+                  "issuer": "https://kubernetes.default.svc.cluster.local", "keyAlgorithm": "RS256",
+                  "subject": "system:serviceaccount:prt-iori:iori-controller", "expiresAt": int(acceptance.time.time()) + 3600,
+                  "clientId": "soc" + "a" * 17, "publicKeyPem": "-----BEGIN PUBLIC KEY-----\n" +
+                  base64.b64encode(spki).decode() + "\n-----END PUBLIC KEY-----\n"}
+        for fault in (None, "job", "digest", "key", "subject", "expiry", "release", "unsealed"):
+            with self.subTest(fault=fault):
+                body = dict(intent)
+                if fault == "subject":
+                    body["subject"] = "system:serviceaccount:prt-iori:iori-api"
+                if fault == "expiry":
+                    body["expiresAt"] = 1
+                raw = json.dumps(body)
+                data = {"initial-federation.json": raw, "initial-federation.sha256": hashlib.sha256(raw.encode()).hexdigest(),
+                        "signer.kid": base64.urlsafe_b64encode(hashlib.sha256(spki).digest()).rstrip(b"=").decode()}
+                if fault == "digest":
+                    data["initial-federation.sha256"] = "0" * 64
+                if fault == "key":
+                    data["signer.kid"] = "foreign"
+                record = {"kind": "ConfigMap", "metadata": {"name": name, "namespace": namespace, "uid": "uid",
+                          "labels": {"app.kubernetes.io/managed-by": "Helm"}, "annotations": {
+                              "meta.helm.sh/release-name": "other" if fault == "release" else "kaname",
+                              "meta.helm.sh/release-namespace": namespace}}, "data": data, "immutable": fault != "unsealed"}
+                read = Mock(side_effect=[{"items": [{"metadata": {"name": name}}] if fault == "job" else []}, record])
+                if fault:
+                    with self.assertRaises(acceptance.AcceptanceFailure):
+                        acceptance.verify_kaname_federation(read)
+                else:
+                    acceptance.verify_kaname_federation(read)
+                    self.assertEqual(read.call_args_list, [call("-n", namespace, "get", "jobs.batch"),
+                                                          call("-n", namespace, "get", "configmap", name)])
 
     def test_active_job_must_finish_under_its_original_uid(self):
         for replace in (False, True):
@@ -5372,6 +5408,7 @@ class AcceptanceInputTest(unittest.TestCase):
         with (
             redirect_stdout(io.StringIO()),
             patch.object(acceptance, "output", checks.output),
+            patch.object(acceptance, "verify_kaname_federation", checks.federation),
             patch.object(acceptance, "verify_console_candidate", checks.admin),
             patch.object(acceptance, "verify_carrier_publication", checks.carrier),
             patch.object(acceptance, "verify_installed_certificates", checks.certificates),
@@ -5388,6 +5425,7 @@ class AcceptanceInputTest(unittest.TestCase):
             call.output("helm", "--kube-context", "kind-isolated", "list", "-A", "-o", "json"),
             *(call.output(*kubectl, "-n", ns, "get", "job.batch", name, "-o", "json")
               for ns, name, *_ in acceptance.INSTALL_JOBS),
+            call.federation(runner.read_kube),
             call.admin(runner.read_kube, Path("/fixture/bin/iori"), args[2]),
             call.carrier(runner.read_kube, Path("/fixture")),
             call.output(*kubectl, "get", "certificates.cert-manager.io,issuers.cert-manager.io", "-A", "-o", "json"),
@@ -5472,6 +5510,7 @@ class AcceptanceInputTest(unittest.TestCase):
                     for ns, names in acceptance.RELEASES.items() for name in names]
         with (redirect_stdout(io.StringIO()),
               patch.object(acceptance, "output", side_effect=[b"kind-isolated\n", json.dumps(releases).encode()]),
+              patch.object(acceptance, "verify_kaname_federation"),
               patch.object(acceptance, "verify_console_candidate", return_value=("a" * 40, "sha256:" + "b" * 64)),
               patch.object(acceptance, "verify_carrier_publication"),
               patch.object(acceptance, "verify_public_gateway"),
@@ -5530,6 +5569,7 @@ class AcceptanceInputTest(unittest.TestCase):
                     for ns, names in acceptance.RELEASES.items() for name in names]
         with (redirect_stdout(io.StringIO()),
               patch.object(acceptance, "output", side_effect=[b"kind-isolated\n", json.dumps(releases).encode()]),
+              patch.object(acceptance, "verify_kaname_federation"),
               patch.object(acceptance, "verify_console_candidate", return_value=("a" * 40, "sha256:" + "b" * 64)),
               patch.object(acceptance, "verify_carrier_publication"),
               patch.object(acceptance, "read_bundle_ca", return_value=b"public-ca"),
@@ -5560,6 +5600,7 @@ class AcceptanceInputTest(unittest.TestCase):
                     for ns, names in acceptance.RELEASES.items() for name in names]
         with (redirect_stdout(io.StringIO()),
               patch.object(acceptance, "output", side_effect=[b"kind-isolated\n", json.dumps(releases).encode()]),
+              patch.object(acceptance, "verify_kaname_federation"),
               patch.object(acceptance, "verify_console_candidate", return_value=("a" * 40, "sha256:" + "b" * 64)),
               patch.object(acceptance, "verify_carrier_publication"), patch.object(acceptance, "read_bundle_ca"),
               patch.object(acceptance, "verify_public_gateway"), patch.object(acceptance, "verify_admission_transport"),

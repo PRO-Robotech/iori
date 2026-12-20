@@ -58,7 +58,7 @@ func TestBaoDatabaseControllerWaitsForFoundation(t *testing.T) {
 		var checks int
 		go func() {
 			defer close(done)
-			runBaoDatabaseController(ctx, &health, func(check context.Context) error {
+			runBaoConsumerController(ctx, &health, "OpenBao database controller", 5*time.Second, func(check context.Context) error {
 				checks++
 				if _, ok := check.Deadline(); !ok {
 					t.Error("database attempt has no deadline")

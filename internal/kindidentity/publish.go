@@ -42,18 +42,67 @@ type kubernetesAPI struct {
 
 var errKubernetesNotFound = errors.New("the pinned Kubernetes API resource was not found")
 
-// Publish reads the projected Pod credential and public issuer documents,
-// then seals the chart's single precreated ConfigMap.
-func Publish(ctx context.Context, cfg Config) error {
-	if err := cfg.validate(); err != nil {
-		return err
-	}
-	api, err := openAPIAddress(cfg.apiAuthority())
+const federationConfigPath = ConfigMapPath + "-config"
+
+// ReconcileKanameFederation observes the Kaname release when it exists. The
+// caller supplies its own independently pinned apiserver endpoint. Nothing
+// read from a consumer ConfigMap can redirect the platform token.
+func ReconcileKanameFederation(ctx context.Context, kubernetesOrigin string) error {
+	api, err := openPlatformAPIOrigin(kubernetesOrigin)
 	if err != nil {
 		return err
 	}
 	defer api.client.CloseIdleConnections()
-	return api.publish(ctx, cfg)
+	return api.reconcileFederation(ctx, api.origin.Host)
+}
+
+func (api *kubernetesAPI) reconcileFederation(ctx context.Context, authority string) error {
+	active, err := api.consumerCANamespaceActive(ctx, Namespace)
+	if err != nil || !active {
+		return err
+	}
+	cfg, uid, err := api.federationSelection(ctx, authority)
+	if err != nil {
+		return err
+	}
+	if err := api.publish(ctx, cfg); err != nil {
+		return err
+	}
+	confirmed, current, err := api.federationSelection(ctx, authority)
+	if err != nil || current != uid || confirmed != cfg {
+		return errors.New("Kaname federation inputs changed during reconciliation")
+	}
+	return nil
+}
+
+func (api *kubernetesAPI) federationSelection(ctx context.Context, authority string) (Config, string, error) {
+	var source publishedConfigMap
+	if err := api.get(ctx, federationConfigPath, &source); err != nil {
+		return Config{}, "", err
+	}
+	meta := source.Metadata
+	raw := []byte(source.Data["config.json"])
+	if source.APIVersion != "v1" || source.Kind != "ConfigMap" || meta.Name != ConfigMapName+"-config" ||
+		meta.Namespace != Namespace || meta.UID == "" || meta.ResourceVersion == "" || meta.DeletionTimestamp != nil ||
+		len(meta.OwnerReferences) != 0 || meta.Labels["app.kubernetes.io/managed-by"] != "Helm" ||
+		meta.Annotations[releaseOwner] != kanameRelease || meta.Annotations["meta.helm.sh/release-namespace"] != Namespace ||
+		!source.Immutable || len(source.BinaryData) != 0 || len(source.Data) != 1 || len(raw) == 0 || len(raw) > 4096 {
+		return Config{}, "", errors.New("invalid Kaname federation release configuration")
+	}
+	var cfg Config
+	canonical, err := jcs.Transform(raw)
+	if err != nil || json.Unmarshal(canonical, &cfg) != nil || cfg.validate() != nil || cfg.apiAuthority() != authority {
+		return Config{}, "", errors.New("unexpected Kaname federation configuration or API endpoint")
+	}
+	encoded, err := json.Marshal(cfg)
+	if err != nil {
+		return Config{}, "", errors.New("invalid Kaname federation selection")
+	}
+	expected, err := jcs.Transform(encoded)
+	if err != nil || !bytes.Equal(canonical, expected) {
+		return Config{}, "", errors.New("unexpected fields in the Kaname federation selection")
+	}
+	return cfg, meta.UID, nil
 }
 
 func openAPI(serviceIP string) (*kubernetesAPI, error) {
@@ -155,7 +204,7 @@ func (api *kubernetesAPI) readDestination(ctx context.Context) (publishedConfigM
 	owner := meta.Annotations[releaseOwner]
 	if result.APIVersion != "v1" || result.Kind != "ConfigMap" || meta.Namespace != Namespace || meta.Name != ConfigMapName ||
 		meta.UID == "" || meta.ResourceVersion == "" || meta.DeletionTimestamp != nil || len(result.BinaryData) != 0 ||
-		len(meta.OwnerReferences) != 0 || (owner != kanameRelease && owner != ConfigMapName) ||
+		len(meta.OwnerReferences) != 0 || owner != kanameRelease ||
 		meta.Annotations["meta.helm.sh/release-namespace"] != Namespace ||
 		meta.Labels["app.kubernetes.io/managed-by"] != "Helm" {
 		return publishedConfigMap{}, errors.New("invalid Kind identity publication ConfigMap")
@@ -292,7 +341,8 @@ func (api *kubernetesAPI) requestAt(ctx context.Context, method string, endpoint
 	if err != nil || len(raw) > limit {
 		return status, errors.New("invalid bounded Kubernetes API JSON")
 	}
-	if method == http.MethodGet && path == vaultAuthorizationReceiptPath {
+	if method == http.MethodGet && (path == vaultAuthorizationReceiptPath || path == ConfigMapPath ||
+		path == federationConfigPath || path == discoveryPath || path == jwksPath) {
 		if _, err := jcs.Transform(raw); err != nil {
 			return status, errors.New("invalid bounded Kubernetes API JSON")
 		}

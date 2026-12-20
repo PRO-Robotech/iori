@@ -14,14 +14,6 @@ import (
 	"github.com/PRO-Robotech/iori/internal/kindidentity"
 )
 
-func publishKindIdentity(ctx context.Context, path string) error {
-	var cfg kindidentity.Config
-	if err := readKindConfig(path, &cfg); err != nil {
-		return err
-	}
-	return kindidentity.Publish(ctx, cfg)
-}
-
 func projectKindKeys(ctx context.Context, path string) error {
 	var cfg kindidentity.ProjectionConfig
 	if err := readKindConfig(path, &cfg); err != nil {

@@ -170,7 +170,14 @@ data:
         cert_requests = [path for path in self.server.requests if f"/namespaces/{NAMESPACE}/certificates/" in path]
         self.assertEqual(len(cert_requests), len(set(cert_requests)))
         self.assertEqual(docs["ConfigMap", IDENTITY]["metadata"]["annotations"]["meta.helm.sh/release-name"], "kaname")
-        self.assertNotIn("helm.sh/hook", docs["Job", IDENTITY]["metadata"].get("annotations", {}))
+        for kind in ("Job", "ServiceAccount", "NetworkPolicy"):
+            self.assertNotIn((kind, IDENTITY), docs)
+        for kind in ("RoleBinding", "ClusterRoleBinding"):
+            self.assertEqual(docs[kind, IDENTITY]["subjects"], [
+                {"kind": "ServiceAccount", "name": "openbao-platform-controller", "namespace": "prt-openbao"}])
+        self.assertEqual(docs["Role", IDENTITY]["rules"], [
+            {"apiGroups": [""], "resources": ["configmaps"], "resourceNames": [IDENTITY], "verbs": ["get", "patch"]},
+            {"apiGroups": [""], "resources": ["configmaps"], "resourceNames": [IDENTITY+"-config"], "verbs": ["get"]}])
 
         workload = docs["Deployment", "kaname"]["spec"]["template"]
         receipt = docs["ConfigMap", RECEIPT]["metadata"]["annotations"]

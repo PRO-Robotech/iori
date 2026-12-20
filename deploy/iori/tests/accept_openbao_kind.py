@@ -60,7 +60,6 @@ def installation_job(namespace, name, count=1):
 INSTALL_JOBS = (
     installation_job("prt-openbao", "openbao-authorization-controller"),
     *(installation_job(ns, "bao-certificates-verify") for ns in ("prt-kaname", "prt-oci-publish", "prt-iori")),
-    installation_job("prt-kaname", "iori-kind-identity"),
     *(installation_job(namespace, "bao-agent-keys", 2)
       for namespace in ("prt-envoy", "prt-kaname", "prt-iori")),
 )
@@ -1957,6 +1956,45 @@ def verify_console_candidate(read, client, registry):
     return revision, notes_digest
 
 
+def verify_kaname_federation(read):
+    namespace, name = "prt-kaname", "iori-kind-identity"
+    jobs = read("-n", namespace, "get", "jobs.batch")
+    require(isinstance(jobs.get("items"), list) and
+            all(j["metadata"]["name"] != name for j in jobs["items"]), "obsolete Kaname federation Job")
+    record = read("-n", namespace, "get", "configmap", name)
+    meta = record.get("metadata", {})
+    annotations = meta.get("annotations", {})
+    data = record.get("data", {})
+    require(record.get("kind") == "ConfigMap" and record.get("immutable") is True and
+            meta.get("uid") and meta.get("name") == name and meta.get("namespace") == namespace and
+            not meta.get("deletionTimestamp") and not meta.get("ownerReferences") and not record.get("binaryData") and
+            meta.get("labels", {}).get("app.kubernetes.io/managed-by") == "Helm" and
+            annotations.get("meta.helm.sh/release-name") == "kaname" and
+            annotations.get("meta.helm.sh/release-namespace") == namespace and
+            set(data) == {"initial-federation.json", "initial-federation.sha256", "signer.kid"},
+            "Kaname federation reservation was not sealed by the installed release")
+    raw = data["initial-federation.json"]
+    require(hashlib.sha256(raw.encode()).hexdigest() == data["initial-federation.sha256"],
+            "Kaname federation receipt digest mismatch")
+    try:
+        intent = json.loads(raw)
+        pem = intent["publicKeyPem"].splitlines()
+        spki = base64.b64decode("".join(pem[1:-1]), validate=True)
+    except (ValueError, TypeError, AttributeError, KeyError) as exc:
+        raise AcceptanceFailure("invalid Kaname federation public record") from exc
+    expected = {"module": "iori-controller-installation", "accountId": "acc1a18042d81fb438d6",
+                "serviceAccountName": "kacho-iori-controller", "audience": "https://iori-api-private.prt-iori.svc.cluster.local:9443",
+                "issuer": "https://kubernetes.default.svc.cluster.local", "keyAlgorithm": "RS256",
+                "subject": "system:serviceaccount:prt-iori:iori-controller"}
+    require(set(intent) == set(expected) | {"clientId", "expiresAt", "publicKeyPem"} and
+            all(intent.get(k) == value for k, value in expected.items()) and
+            isinstance(intent.get("clientId"), str) and re.fullmatch(r"soc[0-9a-hjkmnp-tv-z]{17}", intent["clientId"]) and
+            isinstance(intent.get("expiresAt"), int) and time.time() < intent["expiresAt"] <= time.time() + 48 * 3600 and
+            len(pem) >= 3 and pem[0] == "-----BEGIN PUBLIC KEY-----" and pem[-1] == "-----END PUBLIC KEY-----" and
+            spki and base64.urlsafe_b64encode(hashlib.sha256(spki).digest()).rstrip(b"=").decode() == data["signer.kid"],
+            "Kaname federation signer or controller binding does not match this installation")
+
+
 def verify_carrier_publication(read, package):
     """Bind the pre-verified package to the immutable Zot input and publication receipt."""
     component = release_manifest(package)["components"]["iori-launch-init"]
@@ -3012,6 +3050,8 @@ class Acceptance:
         require(all(str(release.get("revision")) == "1" for release in releases), "expected first Helm revisions")
         self.phase(f"verify {len(INSTALL_JOBS)} completed installation Jobs and their Helm owners")
         self.verify_install_jobs()
+        self.phase("verify the Kaname federation reservation and controller binding")
+        verify_kaname_federation(self.read_kube)
         self.phase("check the packaged attach client and the live admin revision and image")
         revision, self.notes_digest = verify_console_candidate(self.read_kube, client, registry)
         print("CHECK verified installed admin source", revision, flush=True)
