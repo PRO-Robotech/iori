@@ -187,7 +187,7 @@ func openAssignmentDatabaseAuthoritiesFixture(t *testing.T, f *assignmentDatabas
 	supplied NativeDatabaseOrderRuntime,
 ) (func(context.Context) error, error) {
 	t.Helper()
-	confirmed := dborderbridge.ConfirmedScopeEnrollment{Binding: f.session.Binding, Enrollment: f.session.Enrollment}
+	confirmed := f.session.ConfirmedScopeEnrollment
 	f.workload.databaseOrderRuntime = func(_ context.Context, got dborderbridge.ConfirmedScopeEnrollment) (NativeDatabaseOrderRuntime, time.Time, error) {
 		if got != confirmed {
 			t.Fatal("unexpected confirmed enrollment")

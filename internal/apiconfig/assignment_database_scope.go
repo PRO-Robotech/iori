@@ -117,7 +117,7 @@ func (w *loadedAssignmentInstallationWorkload) openDatabaseOrderScope(cfg assign
 			return empty, dborderowner.ErrUnavailable
 		}
 		return assignmentcontroller.InstallationDatabaseSession{ValidUntil: expires, Run: func(lifetime context.Context) error {
-			session := assignmentDatabaseOwnerSession{Enrollment: confirmed.Enrollment, Binding: binding, ValidUntil: expires, Runtime: runtime}
+			session := assignmentDatabaseOwnerSession{ConfirmedScopeEnrollment: confirmed, ValidUntil: expires, Runtime: runtime}
 			running, stop := context.WithDeadline(lifetime, expires)
 			defer stop()
 			confirm := func(ctx context.Context) error {

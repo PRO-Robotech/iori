@@ -19,6 +19,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/dbordereffect"
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
+	"github.com/PRO-Robotech/iori/internal/store"
 	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
@@ -34,8 +35,7 @@ type AssignmentDatabaseOrderRuntimeFactory func(ctx context.Context, enrollment 
 // enrollment. Its context is canceled on withdrawal or replacement. A new
 // session can take over after the previous call has returned and drained.
 type assignmentDatabaseOwnerSession struct {
-	Enrollment dborderowner.ScopeEnrollment
-	Binding    dborderbridge.InstallationScopeBinding
+	dborderbridge.ConfirmedScopeEnrollment
 	ValidUntil time.Time
 	Runtime    NativeDatabaseOrderRuntime
 }
@@ -74,6 +74,35 @@ func (w *loadedAssignmentInstallationWorkload) runDatabaseOrderOwner(ctx context
 	}
 	runtime.Owner.Targets = &assignmentDatabaseSessionTargets{registry: registry, binding: session.Binding, lifetime: ctx, stop: stop}
 	return runNativeDatabaseOrderOwner(ctx, runtime, w.databaseAdmission)
+}
+
+// The periodic assignment read can lag behind a failover. Check the actual
+// authority on each writer transaction so a new primary or WAL generation
+// must first obtain a fresh enrollment. The pin never replaces confirmation.
+type assignmentDatabaseSessionWAL struct {
+	live     store.WALAuthority
+	enrolled store.WALApproval
+}
+
+func (a assignmentDatabaseSessionWAL) Open(ctx context.Context, primary store.Primary) (store.WALApproval, error) {
+	if primary != a.enrolled.Primary || a.enrolled.Generation == 0 || a.enrolled.Standby == "" {
+		return store.WALApproval{}, dborderowner.ErrUnavailable
+	}
+	current, err := a.live.Open(ctx, primary)
+	if err != nil {
+		return store.WALApproval{}, err
+	}
+	if current != a.enrolled {
+		return store.WALApproval{}, dborderowner.ErrUnavailable
+	}
+	return current, nil
+}
+
+func (a assignmentDatabaseSessionWAL) Confirm(ctx context.Context, approval store.WALApproval, boundary store.WALBoundary) error {
+	if approval != a.enrolled || approval.Generation == 0 || approval.Standby == "" || boundary.Primary != approval.Primary {
+		return dborderowner.ErrUnavailable
+	}
+	return a.live.Confirm(ctx, approval, boundary)
 }
 
 // Native reconciliation and admission make their own target reads. Constrain
@@ -123,8 +152,7 @@ func (w *loadedAssignmentInstallationWorkload) databaseOrderOwnerRuntime(ctx con
 			TargetID: w.owner.TargetID, ComponentID: w.owner.WorkloadComponentID, RequiredPlatforms: slices.Clone(profile.RequiredPlatforms),
 		},
 	}
-	confirmed := dborderbridge.ConfirmedScopeEnrollment{Enrollment: session.Enrollment, Binding: session.Binding}
-	if err := validateAssignmentDatabaseEnrollment(confirmed, scope, installation); err != nil {
+	if err := validateAssignmentDatabaseEnrollment(session.ConfirmedScopeEnrollment, scope, installation); err != nil {
 		return empty, err
 	}
 	runtime := session.Runtime
@@ -186,7 +214,7 @@ func (w *loadedAssignmentInstallationWorkload) databaseOrderOwnerRuntime(ctx con
 	if err != nil {
 		return empty, err
 	}
-	owner.WAL = w.embedded.wal
+	owner.WAL = assignmentDatabaseSessionWAL{live: w.embedded.wal, enrolled: session.Approval}
 	owner.InstallationWorkload = installation.Workload
 	owner.CNPG.Writer.VerifyNamespace = func(read context.Context, asked dbordereffect.NamespaceTarget) error {
 		if asked != namespace || read == nil || read.Err() != nil || ctx.Err() != nil {

@@ -47,6 +47,7 @@ type InstallationScopeBinding struct {
 // ConfirmedScopeEnrollment binds the WAL-confirmed native SQL pair to the
 // exact live assignment and workload federation identity used to enroll it.
 type ConfirmedScopeEnrollment struct {
+	Approval   store.WALApproval
 	Enrollment dborderowner.ScopeEnrollment
 	Binding    InstallationScopeBinding
 }
@@ -221,7 +222,14 @@ func (r InstallationRegistry) ConfirmEnrollment(ctx context.Context, enrollment 
 		return err
 	}
 	defer registrar.Close()
-	return registrar.ConfirmEnrolled(ctx, enrollment.Enrollment, proof)
+	approval, err := registrar.ConfirmEnrolled(ctx, enrollment.Enrollment, proof)
+	if err != nil {
+		return err
+	}
+	if approval.Generation == 0 || approval != enrollment.Approval {
+		return dborderowner.ErrUnavailable
+	}
+	return nil
 }
 
 func (r InstallationRegistry) openRegistrar(ctx context.Context, binding InstallationScopeBinding, config *pgxpool.Config,
@@ -239,7 +247,7 @@ func (r InstallationRegistry) openRegistrar(ctx context.Context, binding Install
 type installationScopeRegistrar interface {
 	Allocate(context.Context, dborderowner.Scope) (dborderowner.ScopeEnrollment, error)
 	Enroll(context.Context, dborderowner.ScopeEnrollment, []byte) error
-	ConfirmEnrolled(context.Context, dborderowner.ScopeEnrollment, []byte) error
+	ConfirmEnrolled(context.Context, dborderowner.ScopeEnrollment, []byte) (store.WALApproval, error)
 }
 
 func (r InstallationRegistry) enrollScope(ctx context.Context, binding InstallationScopeBinding, registrar installationScopeRegistrar,
@@ -255,7 +263,8 @@ func (r InstallationRegistry) enrollScope(ctx context.Context, binding Installat
 	if err := registrar.Enroll(ctx, pair, proof); err != nil {
 		return ConfirmedScopeEnrollment{}, err
 	}
-	if err := registrar.ConfirmEnrolled(ctx, pair, proof); err != nil {
+	approval, err := registrar.ConfirmEnrolled(ctx, pair, proof)
+	if err != nil {
 		return ConfirmedScopeEnrollment{}, err
 	}
 	current, err := r.observe(ctx, binding.Scope)
@@ -268,5 +277,8 @@ func (r InstallationRegistry) enrollScope(ctx context.Context, binding Installat
 	if ctx.Err() != nil || !time.Now().Before(binding.ExpiresAt) {
 		return ConfirmedScopeEnrollment{}, dborderowner.ErrUnavailable
 	}
-	return ConfirmedScopeEnrollment{Enrollment: pair, Binding: binding}, nil
+	if approval.Generation == 0 || approval.Standby == "" {
+		return ConfirmedScopeEnrollment{}, dborderowner.ErrUnavailable
+	}
+	return ConfirmedScopeEnrollment{Enrollment: pair, Binding: binding, Approval: approval}, nil
 }

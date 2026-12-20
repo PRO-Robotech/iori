@@ -33,7 +33,7 @@ import (
 func TestConfirmedAssignmentStartsBoundNativeOwner(t *testing.T) {
 	f := newAssignmentDatabaseOwnerFixture(t)
 	f.cfg.PollInterval, f.cfg.Timeout = Duration(time.Second), Duration(time.Second)
-	confirmed := dborderbridge.ConfirmedScopeEnrollment{Binding: f.session.Binding, Enrollment: f.session.Enrollment}
+	confirmed := f.session.ConfirmedScopeEnrollment
 	reader, runtime := f.targets, f.session.Runtime
 	runtime.Owner.Targets = nil
 	registry := &dborderbridge.InstallationRegistry{
@@ -92,7 +92,7 @@ func TestAssignmentDatabaseOwnerUsesInstalledWriterSession(t *testing.T) {
 	db := config.Owner.Database.ConnConfig
 	if db.User != f.session.Enrollment.Writer.Name || db.Password != "" || db.Database != "iori" ||
 		db.TLSConfig == nil || db.TLSConfig.ServerName != db.Host || db.TLSConfig.InsecureSkipVerify ||
-		config.Owner.Database.AfterConnect == nil || config.Owner.WAL != f.workload.embedded.wal {
+		config.Owner.Database.AfterConnect == nil || config.Owner.WAL != (assignmentDatabaseSessionWAL{live: f.workload.embedded.wal, enrolled: f.session.Approval}) {
 		t.Fatal("scoped owner did not acquire the installed TLS, scope login and WAL authority")
 	}
 	if f.session.Runtime.Owner.Database != nil || f.session.Runtime.Owner.WAL != nil || f.session.Runtime.Owner.CNPG.Writer.Credentials != nil {
@@ -125,6 +125,7 @@ func TestAssignmentDatabaseOwnerRejectsForeignSessions(t *testing.T) {
 		edit func(*assignmentDatabaseOwnerFixture)
 		want error
 	}{
+		{"unconfirmed WAL", func(f *assignmentDatabaseOwnerFixture) { f.session.Approval = store.WALApproval{} }, dborderowner.ErrDenied},
 		{"another installation", func(f *assignmentDatabaseOwnerFixture) { f.cfg.InstallationID = "other" }, dborderowner.ErrDenied},
 		{"another account", func(f *assignmentDatabaseOwnerFixture) { f.session.Enrollment.Scope.Address.AccountID = "other" }, dborderowner.ErrDenied},
 		{"another project", func(f *assignmentDatabaseOwnerFixture) { f.session.Enrollment.Scope.Address.ProjectID = "other" }, dborderowner.ErrDenied},
@@ -263,12 +264,14 @@ func newAssignmentDatabaseOwnerFixture(t *testing.T) *assignmentDatabaseOwnerFix
 	return &assignmentDatabaseOwnerFixture{t: t, workload: workload, scope: scope, targets: targets, token: token,
 		cfg: assignmentControllerConfig{InstallationID: scope.InstallationID, Iori: assignmentControllerIori{ControllerID: controller, AccountID: home}},
 		session: assignmentDatabaseOwnerSession{Runtime: runtime, ValidUntil: expires,
-			Binding: dborderbridge.InstallationScopeBinding{Scope: scope, ExpiresAt: expires, Generation: 1, Revision: 2,
-				ControllerID: controller, HomeAccountID: home, ClusterID: namespace.ClusterID, VaultAudience: audience,
-				ServiceAccountID: "sva00000000000000001", ClientID: "soc00000000000000001",
-				SpecDigest: "sha256:" + strings.Repeat("f", 64), TargetsDigest: targetsDigest},
-			Enrollment: dborderowner.ScopeEnrollment{Scope: scope, Generation: 1,
-				Writer: dborderowner.ScopeLogin{Name: writer, OID: 10}, Reader: dborderowner.ScopeLogin{Name: reader, OID: 20}}},
+			ConfirmedScopeEnrollment: dborderbridge.ConfirmedScopeEnrollment{
+				Approval: store.WALApproval{Generation: 5, Standby: "sync-replica", Primary: store.Primary{NodeName: "primary"}},
+				Binding: dborderbridge.InstallationScopeBinding{Scope: scope, ExpiresAt: expires, Generation: 1, Revision: 2,
+					ControllerID: controller, HomeAccountID: home, ClusterID: namespace.ClusterID, VaultAudience: audience,
+					ServiceAccountID: "sva00000000000000001", ClientID: "soc00000000000000001",
+					SpecDigest: "sha256:" + strings.Repeat("f", 64), TargetsDigest: targetsDigest},
+				Enrollment: dborderowner.ScopeEnrollment{Scope: scope, Generation: 1,
+					Writer: dborderowner.ScopeLogin{Name: writer, OID: 10}, Reader: dborderowner.ScopeLogin{Name: reader, OID: 20}}}},
 	}
 }
 
@@ -353,5 +356,62 @@ func TestAssignmentDatabaseAdmissionBindsCandidateAndLifetime(t *testing.T) {
 	}
 	if err := port.VerifyNamespace(t.Context(), dbordereffect.NamespaceTarget{}); !errors.Is(err, dborderowner.ErrDenied) {
 		t.Fatal("foreign namespace reached the installation reader")
+	}
+}
+
+type enrollmentWALFixture struct {
+	current   store.WALApproval
+	err       error
+	confirmed int
+}
+
+func (f *enrollmentWALFixture) Open(context.Context, store.Primary) (store.WALApproval, error) {
+	return f.current, f.err
+}
+
+func (f *enrollmentWALFixture) Confirm(_ context.Context, approval store.WALApproval, boundary store.WALBoundary) error {
+	if approval != f.current || boundary.Primary != approval.Primary || boundary.InsertLSN != "0/1" {
+		return dborderowner.ErrInvalid
+	}
+	f.confirmed++
+	return f.err
+}
+
+func TestDatabaseWriterPinsReadbackWithoutBypassingLiveWAL(t *testing.T) {
+	pin := store.WALApproval{Generation: 3, Standby: "replica-1", Primary: store.Primary{
+		NodeName: "primary", Timeline: "00000001", SystemIdentifier: "1", FSYNC: true, FullPageWrites: true,
+	}}
+	boundary := store.WALBoundary{Primary: pin.Primary, InsertLSN: "0/1"}
+	f := &enrollmentWALFixture{current: pin}
+	a := assignmentDatabaseSessionWAL{live: f, enrolled: pin}
+	ctx := t.Context()
+	got, err := a.Open(ctx, pin.Primary)
+	if err != nil || got != pin {
+		t.Fatalf("did not open the pinned WAL authority: %v", err)
+	}
+	if err := a.Confirm(ctx, got, boundary); err != nil || f.confirmed != 1 {
+		t.Fatalf("did not confirm the current boundary: %v", err)
+	}
+	for _, change := range []func(*store.WALApproval){
+		func(p *store.WALApproval) { p.Generation++ },
+		func(p *store.WALApproval) { p.Standby = "replica-2" },
+		func(p *store.WALApproval) { p.Primary.Timeline = "00000002" },
+		func(p *store.WALApproval) { p.Primary.SystemIdentifier = "2" },
+	} {
+		f.current = pin
+		change(&f.current)
+		if approval, err := a.Open(ctx, f.current.Primary); err == nil || approval != (store.WALApproval{}) {
+			t.Fatal("writer accepted a replacement WAL authority before a new enrollment")
+		}
+		if err := a.Confirm(ctx, f.current, boundary); err == nil || f.confirmed != 1 {
+			t.Fatal("writer forwarded a foreign approval")
+		}
+	}
+	f.current, f.err = pin, errors.New("authority unavailable")
+	if got, err := a.Open(ctx, pin.Primary); !errors.Is(err, f.err) || got != (store.WALApproval{}) {
+		t.Fatal("cached enrollment replaced live WAL verification")
+	}
+	if err := a.Confirm(ctx, pin, boundary); !errors.Is(err, f.err) || f.confirmed != 2 {
+		t.Fatal("writer hid a live boundary rejection")
 	}
 }

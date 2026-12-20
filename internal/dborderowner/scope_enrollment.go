@@ -117,25 +117,31 @@ func (r *ScopeRegistrar) Enroll(ctx context.Context, enrollment ScopeEnrollment,
 // transaction. An active pair returns success without a write. PostgreSQL
 // rejects any attempt to insert a missing enrollment. Read Committed lets
 // the function observe changes committed before it acquires the lifecycle lock.
-func (r *ScopeRegistrar) ConfirmEnrolled(ctx context.Context, enrollment ScopeEnrollment, proof []byte) error {
+func (r *ScopeRegistrar) ConfirmEnrolled(ctx context.Context, enrollment ScopeEnrollment, proof []byte) (store.WALApproval, error) {
 	fingerprint, deadline, err := r.scopeEnrollmentEvidence(ctx, enrollment, proof, r.verifyEnrollment)
 	if err != nil {
-		return err
+		return store.WALApproval{}, err
 	}
 	ctx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
 	var outcome error
-	err = store.WithWAL(ctx, r.registry.pool, r.registry.wal, pgx.ReadCommitted, pgx.ReadOnly, func(tx pgx.Tx) (bool, error) {
-		outcome = changeScopeEnrollment(ctx, tx, enrollment, false, fingerprint)
-		if confirmRegistryOutcome(outcome) {
-			return true, nil
-		}
-		return false, outcome
-	})
+	var approval store.WALApproval
+	err = store.WithWALApproval(ctx, r.registry.pool, r.registry.wal, pgx.ReadCommitted, pgx.ReadOnly,
+		func(tx pgx.Tx, opened store.WALApproval) (bool, error) {
+			outcome = changeScopeEnrollment(ctx, tx, enrollment, false, fingerprint)
+			if confirmRegistryOutcome(outcome) {
+				approval = opened
+				return true, nil
+			}
+			return false, outcome
+		})
 	if err != nil || ctx.Err() != nil || !time.Now().Before(deadline) {
-		return ErrUnavailable
+		return store.WALApproval{}, ErrUnavailable
 	}
-	return outcome
+	if outcome != nil {
+		return store.WALApproval{}, outcome
+	}
+	return approval, nil
 }
 
 func (r *ScopeRegistrar) verifyEnrollment(ctx context.Context, enrollment ScopeEnrollment, proof []byte) (ProofVerification, error) {

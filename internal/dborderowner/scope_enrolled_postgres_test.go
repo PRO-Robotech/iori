@@ -7,6 +7,8 @@ import (
 	"context"
 	"testing"
 	"time"
+
+	"github.com/PRO-Robotech/iori/internal/store"
 )
 
 func TestDatabaseOrderScopeEnrollmentReadbackPostgres(t *testing.T) {
@@ -35,20 +37,35 @@ func TestDatabaseOrderScopeEnrollmentReadbackPostgres(t *testing.T) {
 	providerTestError(t, err, nil)
 	f.logins = append(f.logins, pair.Writer.Name, pair.Reader.Name)
 	proof := fixtureProof("enroll", pair)
-	providerTestError(t, registrar.ConfirmEnrolled(ctx, pair, proof), ErrUnavailable)
+	confirm := func(current ScopeEnrollment, want error) {
+		t.Helper()
+		approval, err := registrar.ConfirmEnrolled(ctx, current, proof)
+		providerTestError(t, err, want)
+		if want != nil {
+			if approval != (store.WALApproval{}) {
+				t.Fatal("rejected registration returned a WAL approval")
+			}
+			return
+		}
+		if approval.Generation != 1 || approval.Standby != "database-order-test-standby" ||
+			approval.Primary.NodeName != "iori-dl01" || approval.Primary.SystemIdentifier == "" {
+			t.Fatal("the registration did not return the confirmed WAL authority")
+		}
+	}
+	confirm(pair, ErrUnavailable)
 	if f.rows("runtime_scopes") != 0 {
 		t.Fatal("read-only confirmation registered an allocated pair")
 	}
 	providerTestError(t, registrar.Enroll(ctx, pair, proof), nil)
-	providerTestError(t, registrar.ConfirmEnrolled(ctx, pair, proof), nil)
+	confirm(pair, nil)
 	if f.rows("runtime_scopes") != 2 || f.rows("scope_provider_pairs") != 1 {
 		t.Fatal("read-only confirmation changed the provider enrollment")
 	}
 	wrongGeneration := pair
 	wrongGeneration.Generation++
-	providerTestError(t, registrar.ConfirmEnrolled(ctx, wrongGeneration, proof), ErrDenied)
+	confirm(wrongGeneration, ErrDenied)
 	wal.unavailable.Store(true)
-	providerTestError(t, registrar.ConfirmEnrolled(ctx, pair, proof), ErrUnavailable)
+	confirm(pair, ErrUnavailable)
 	wal.unavailable.Store(false)
 
 	blocker, err := f.dba.Begin(ctx)
@@ -64,7 +81,11 @@ func TestDatabaseOrderScopeEnrollmentReadbackPostgres(t *testing.T) {
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		done <- registrar.ConfirmEnrolled(readbackCtx, pair, proof)
+		approval, err := registrar.ConfirmEnrolled(readbackCtx, pair, proof)
+		if approval != (store.WALApproval{}) {
+			t.Error("a revoked registration leaked a stale WAL approval")
+		}
+		done <- err
 	}()
 	monitor := f.connect("iori_dl01_admin", f.database)
 	const wait = `SELECT EXISTS (SELECT FROM pg_catalog.pg_locks AS lock JOIN pg_catalog.pg_stat_activity AS activity USING(pid)

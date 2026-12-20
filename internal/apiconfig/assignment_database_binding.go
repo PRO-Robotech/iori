@@ -28,7 +28,8 @@ func validateAssignmentDatabaseEnrollment(confirmed dborderbridge.ConfirmedScope
 	binding, pair := confirmed.Binding, confirmed.Enrollment
 	writer, reader, err := dborderowner.ScopeProviderLoginNames(scope, pair.Generation)
 	_, targetsDigest, validTargets := store.CanonicalFenceTargets([]store.FenceTarget{{Kind: "workloads", TargetID: registry.Workload.TargetID}})
-	if err != nil || binding.Scope != scope || pair.Scope != scope || writer != pair.Writer.Name || reader != pair.Reader.Name ||
+	if err != nil || confirmed.Approval.Generation == 0 || confirmed.Approval.Standby == "" ||
+		binding.Scope != scope || pair.Scope != scope || writer != pair.Writer.Name || reader != pair.Reader.Name ||
 		pair.Writer.OID == 0 || pair.Reader.OID == 0 || pair.Writer.OID == pair.Reader.OID ||
 		scope.InstallationID != registry.InstallationID || scope.Address.AccountID == registry.HomeAccountID ||
 		binding.ControllerID == "" || binding.ControllerID != registry.ControllerID ||

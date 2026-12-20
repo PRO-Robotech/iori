@@ -17,6 +17,7 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
+	"github.com/PRO-Robotech/iori/internal/store"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
@@ -179,8 +180,10 @@ func TestInstallationRegistryReturnsOnlyReconfirmedEnrollment(t *testing.T) {
 		want         error
 		steps        []string
 		readback     bool
+		noApproval   bool
 	}{
 		{name: "exact pair and live assignment", steps: fullAttempt, readback: true},
+		{name: "readback without WAL approval", noApproval: true, steps: fullAttempt, readback: true, want: dborderowner.ErrUnavailable},
 		{name: "allocation failed", failAt: "allocate", failure: dborderowner.ErrUnavailable, want: dborderowner.ErrUnavailable,
 			steps: fullAttempt[:1]},
 		{name: "foreign allocated scope", allocation: func(p *dborderowner.ScopeEnrollment) { p.Scope.Address.ProjectID = "foreign" },
@@ -234,6 +237,9 @@ func TestInstallationRegistryReturnsOnlyReconfirmedEnrollment(t *testing.T) {
 						cancel()
 					}
 				}}
+			if !tc.noApproval {
+				registrar.approval = store.WALApproval{Generation: 3, Standby: "sync-replica", Primary: store.Primary{Timeline: "00000007"}}
+			}
 			got, err := r.enrollScope(ctx, binding, registrar)
 			if !errors.Is(err, tc.want) {
 				t.Fatalf("registration error = %v, want %v", err, tc.want)
@@ -249,7 +255,7 @@ func TestInstallationRegistryReturnsOnlyReconfirmedEnrollment(t *testing.T) {
 				t.Fatalf("unexpected target reads %v, want %v", target.calls, reads)
 			}
 			if tc.want == nil {
-				if got != (ConfirmedScopeEnrollment{Enrollment: pair, Binding: binding}) || !time.Now().Before(got.Binding.ExpiresAt) {
+				if got != (ConfirmedScopeEnrollment{Enrollment: pair, Binding: binding, Approval: registrar.approval}) || !time.Now().Before(got.Binding.ExpiresAt) {
 					t.Fatalf("lost verified enrollment or observation %+v", got)
 				}
 			} else if got != (ConfirmedScopeEnrollment{}) {
@@ -260,6 +266,7 @@ func TestInstallationRegistryReturnsOnlyReconfirmedEnrollment(t *testing.T) {
 }
 
 type installationScopeRegistrarFixture struct {
+	approval     store.WALApproval
 	t            *testing.T
 	binding      InstallationScopeBinding
 	pair         dborderowner.ScopeEnrollment
@@ -283,11 +290,11 @@ func (f *installationScopeRegistrarFixture) Enroll(_ context.Context, pair dbord
 	return f.step("enroll")
 }
 
-func (f *installationScopeRegistrarFixture) ConfirmEnrolled(_ context.Context, pair dborderowner.ScopeEnrollment, proof []byte) error {
+func (f *installationScopeRegistrarFixture) ConfirmEnrolled(_ context.Context, pair dborderowner.ScopeEnrollment, proof []byte) (store.WALApproval, error) {
 	f.t.Helper()
 	f.checkEvidence(pair, proof)
 	f.afterConfirm()
-	return f.step("confirm")
+	return f.approval, f.step("confirm")
 }
 
 func (f *installationScopeRegistrarFixture) checkEvidence(pair dborderowner.ScopeEnrollment, proof []byte) {
