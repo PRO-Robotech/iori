@@ -54,7 +54,7 @@ func TestInstalledJobMigrationApprovalOverMTLS(t *testing.T) {
 		fixture.definitions.Load() != 2 || fixture.storage.reads.Load() != 1 {
 		t.Fatalf("current unapproved Job returned %v", err)
 	}
-	if err := writer.PutJobMigrationApproval(t.Context(), fixture.target, fixture.evidence); err != nil ||
+	if _, err := writer.ConfirmJobMigrationApproval(t.Context(), fixture.target, fixture.evidence); err != nil ||
 		fixture.definitions.Load() != 4 || fixture.storage.writes.Load() != 1 {
 		t.Fatalf("API could not record the exact current approval: %v", err)
 	}
@@ -62,12 +62,12 @@ func TestInstalledJobMigrationApprovalOverMTLS(t *testing.T) {
 	if err != nil || got.Selection != fixture.evidence.Selection || !bytes.Equal(got.Receipt, fixture.evidence.Receipt) {
 		t.Fatalf("controller could not read the exact receipt: %v", err)
 	}
-	if err := writer.PutJobMigrationApproval(t.Context(), fixture.target, fixture.evidence); err != nil {
+	if _, err := writer.ConfirmJobMigrationApproval(t.Context(), fixture.target, fixture.evidence); err != nil {
 		t.Fatalf("exact authenticated replay failed: %v", err)
 	}
 	conflicting := fixture.approval
 	conflicting.DecisionID = uuid.NewString()
-	if err := writer.PutJobMigrationApproval(t.Context(), fixture.target, signJobMigrationRPCApproval(t, conflicting)); !errors.Is(err, jobledger.ErrConflict) {
+	if _, err := writer.ConfirmJobMigrationApproval(t.Context(), fixture.target, signJobMigrationRPCApproval(t, conflicting)); !errors.Is(err, jobledger.ErrConflict) {
 		t.Fatalf("approval replacement returned %v", err)
 	}
 
@@ -119,6 +119,40 @@ func TestInstalledJobMigrationApprovalOverMTLS(t *testing.T) {
 	if _, err := impostor.ReadJobMigrationApproval(t.Context(), fixture.target); !errors.Is(err, jobledger.ErrUnavailable) ||
 		fixture.definitions.Load() != before {
 		t.Fatalf("incorrect proxy server key reached the Job authority: %v", err)
+	}
+}
+
+func TestInstalledJobMigrationApprovalRecoversOriginalDecisionAfterResponseLoss(t *testing.T) {
+	fixture := newJobMigrationRPCFixture(t)
+	writer, err := NewJobMigrationApprovalWriter(pinnedAuthorityHandlerConfig(t,
+		installedJobPlanProxyURI, installedJobPlanAPIURI, "", fixture.handler(t)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close()
+	// First write reached WAL. The API restarted before it could reply.
+	fixture.storage.saved = fixture.evidence
+	retry := fixture.approval
+	retry.IssuedAt = retry.IssuedAt.Add(time.Second)
+	retry.ExpiresAt = retry.ExpiresAt.Add(time.Second)
+	got, err := writer.ConfirmJobMigrationApproval(t.Context(), fixture.target, signJobMigrationRPCApproval(t, retry))
+	if err != nil || got.Selection != fixture.evidence.Selection || !bytes.Equal(got.Receipt, fixture.evidence.Receipt) ||
+		fixture.storage.reads.Load() != 1 || fixture.definitions.Load() != 2 {
+		t.Fatalf("lost response changed the original grant or skipped closing reads: %v", err)
+	}
+	for _, change := range []func(*dbordereffect.CNPGMigrationApproval){
+		func(a *dbordereffect.CNPGMigrationApproval) { a.SubjectID = "user:usr00000000000000002" },
+		func(a *dbordereffect.CNPGMigrationApproval) { a.DecisionID = uuid.NewString() },
+		func(a *dbordereffect.CNPGMigrationApproval) {
+			a.Target.Database.Resources.DatabaseUID = uuid.NewString()
+		},
+	} {
+		other := retry
+		change(&other)
+		got, err = writer.ConfirmJobMigrationApproval(t.Context(), fixture.target, signJobMigrationRPCApproval(t, other))
+		if !errors.Is(err, jobledger.ErrConflict) || len(got.Receipt) != 0 {
+			t.Fatalf("another decision recovered the saved grant: %v", err)
+		}
 	}
 }
 
@@ -215,7 +249,7 @@ func TestInstalledJobMigrationApprovalRechecksCurrentStateAfterStorage(t *testin
 					t.Fatal(createErr)
 				}
 				defer writer.Close()
-				err = writer.PutJobMigrationApproval(t.Context(), fixture.target, fixture.evidence)
+				got, err = writer.ConfirmJobMigrationApproval(t.Context(), fixture.target, fixture.evidence)
 			} else {
 				reader, createErr := NewJobMigrationApprovalReader(
 					pinnedAuthorityHandlerConfig(t, installedJobPlanProxyURI, installedJobPlanControllerURI, "", route))

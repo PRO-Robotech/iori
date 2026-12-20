@@ -112,27 +112,52 @@ func (c *JobMigrationApprovalReader) ReadJobMigrationApproval(ctx context.Contex
 	return evidence, nil
 }
 
-func (c *JobMigrationApprovalWriter) PutJobMigrationApproval(ctx context.Context,
+// ConfirmJobMigrationApproval returns the exact receipt committed by the owner.
+// Repeating the same human decision must never extend its lifetime.
+func (c *JobMigrationApprovalWriter) ConfirmJobMigrationApproval(ctx context.Context,
 	target workloadplans.JobMigrationApprovalTarget, evidence workloadplans.JobMigrationApprovalEvidence,
-) error {
+) (workloadplans.JobMigrationApprovalEvidence, error) {
+	var empty workloadplans.JobMigrationApprovalEvidence
 	if c == nil || c.transport == nil || ctx == nil || ctx.Err() != nil {
-		return jobledger.ErrUnavailable
+		return empty, jobledger.ErrUnavailable
 	}
 	input, deadline, err := makeJobMigrationApprovalInput(ctx, target)
 	if err != nil {
-		return err
+		return empty, err
 	}
 	approval, err := decodeJobMigrationApproval(target, evidence)
 	if err != nil {
-		return err
+		return empty, err
 	}
 	deadline = minTime(deadline, approval.ExpiresAt)
 	input.ExpiresAt = deadline.UTC().Format(time.RFC3339Nano)
 	ctx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
-	_, err = c.transport.read(ctx, writeNativeJobMigrationApproval,
-		jobMigrationApprovalPut{Target: input, Evidence: wireJobMigrationApproval(evidence)}, false)
-	return err
+	reply, err := c.transport.read(ctx, writeNativeJobMigrationApproval,
+		jobMigrationApprovalPut{Target: input, Evidence: wireJobMigrationApproval(evidence)}, true)
+	if err != nil {
+		return empty, err
+	}
+	var data jobMigrationApprovalData
+	if !decodeExactPlanInput(reply.Data, &data) || ctx.Err() != nil {
+		return empty, jobledger.ErrUnavailable
+	}
+	saved := data.evidence()
+	if !sameMigrationDecision(target, evidence, saved) {
+		return empty, jobledger.ErrConflict
+	}
+	return saved, nil
+}
+
+// The signed timestamp and signature can differ when the first response was
+// lost. The entire target and the person approving it must still match.
+func sameMigrationDecision(target workloadplans.JobMigrationApprovalTarget, requested, saved workloadplans.JobMigrationApprovalEvidence) bool {
+	a, err := decodeJobMigrationApproval(target, requested)
+	if err != nil {
+		return false
+	}
+	b, err := decodeJobMigrationApproval(target, saved)
+	return err == nil && a.SubjectID == b.SubjectID && a.DecisionID == b.DecisionID && a.Target == b.Target
 }
 
 type jobMigrationApprovalInput struct {

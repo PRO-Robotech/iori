@@ -60,6 +60,21 @@ func (cfg InstalledJobPlanOwnerConfig) jobMigrationApprovalOperation(write bool)
 			writeCtx, cancel := context.WithDeadline(ctx, expires)
 			defer cancel()
 			err = cfg.MigrationApprovals.PutJobMigrationApproval(writeCtx, target, evidence)
+			if errors.Is(err, workloadplans.ErrJobMigrationApprovalConflict) {
+				// Only the same human, decision and target can recover the
+				// original evidence. Never overwrite a concurrent decision.
+				saved, readErr := cfg.MigrationApprovals.ReadJobMigrationApproval(writeCtx, target)
+				switch {
+				case errors.Is(readErr, workloadplans.ErrJobMigrationApprovalNotFound):
+					return nil, err
+				case readErr != nil:
+					return nil, readErr
+				case !sameMigrationDecision(target, evidence, saved):
+					return nil, err
+				}
+				evidence = saved
+				expires, err = before.checkEvidence(target, evidence)
+			}
 		} else {
 			evidence, err = cfg.MigrationApprovals.ReadJobMigrationApproval(ctx, target)
 			if err == nil {
@@ -82,7 +97,7 @@ func (cfg InstalledJobPlanOwnerConfig) jobMigrationApprovalOperation(write bool)
 		if ctx.Err() != nil {
 			return nil, jobledger.ErrUnavailable
 		}
-		if write || err != nil {
+		if err != nil {
 			return nil, err
 		}
 		return json.Marshal(wireJobMigrationApproval(evidence))
