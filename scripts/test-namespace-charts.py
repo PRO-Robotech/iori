@@ -2920,7 +2920,10 @@ class NamespaceChartTests(unittest.TestCase):
         self.assertNotIn(("ConfigMap", "openbao-cnpg-writer-fence"), docs)
         self.assertNotIn(("Certificate", "tls-iori-cnpg-operator-fence-signer"), docs)
         self.assertNotIn(("Issuer", "bao-iori-cnpg-operator-fence-signing"), docs)
-        self.assertNotIn(20447, [item["port"] for item in docs["Service", name]["spec"]["ports"]])
+        self.assertNotIn(("Service", name), docs)
+        self.assertFalse(any(port.get("port") == 20447 or port.get("targetPort") == 20447
+                             for (kind, _), resource in docs.items() if kind == "Service"
+                             for port in resource["spec"]["ports"]))
         pod = docs["Deployment", name]["spec"]["template"]["spec"]
         self.assertFalse(any(v["name"] == "cnpg-writer-fence" for v in pod["volumes"]))
         self.assertFalse(any(port["port"] == 20447 for rule in docs["NetworkPolicy", name]["spec"]["ingress"]
@@ -3275,6 +3278,20 @@ class NamespaceChartTests(unittest.TestCase):
         self.assertEqual(docs["RoleBinding", sa]["subjects"], [principal])
         self.assertFalse(any(k == "ClusterRoleBinding" and principal in obj.get("subjects", [])
                              for (k, _), obj in docs.items()))
+        writer = "iori-cnpg-tenant-metrics"
+        self.assertEqual(docs["Role", writer]["rules"], [{
+            "apiGroups": ["operator.victoriametrics.com"], "resources": ["vmpodscrapes"],
+            "verbs": ["get", "list", "create", "delete"]}])
+        self.assertEqual(docs["RoleBinding", writer]["subjects"], [
+            {"kind": "ServiceAccount", "name": "iori-controller", "namespace": "prt-iori"}])
+        guard = writer + ".iori.pro-robotech.io"
+        self.assertEqual(docs["ValidatingAdmissionPolicyBinding", guard]["spec"], {
+            "policyName": guard, "validationActions": ["Deny", "Audit"]})
+        policy = docs["ValidatingAdmissionPolicy", guard]["spec"]
+        self.assertEqual(policy["failurePolicy"], "Fail")
+        self.assertEqual(policy["matchConstraints"]["resourceRules"], [{
+            "apiGroups": ["operator.victoriametrics.com"], "apiVersions": ["v1beta1"],
+            "resources": ["vmpodscrapes"], "scope": "Namespaced", "operations": ["CREATE", "UPDATE", "DELETE"]}])
         agent, = [obj for (k, _), obj in docs.items() if k == "VMAgent"]
         cfg = agent["spec"]
         self.assertEqual(cfg["serviceAccountName"], sa)
@@ -3310,8 +3327,9 @@ class NamespaceChartTests(unittest.TestCase):
             cluster = app + "-postgres"
             source = docs["VMPodScrape", cluster]
             self.assertEqual(source["metadata"]["annotations"]["helm.sh/hook"], "post-install")
-            self.assertEqual(source["metadata"]["labels"]["iori.pro-robotech.io/scrape"],
-                             cfg["podScrapeSelector"]["matchLabels"]["iori.pro-robotech.io/scrape"])
+            self.assertEqual(source["metadata"]["labels"]["iori.pro-robotech.io/scrape"], "cnpg-system")
+            self.assertEqual(cfg["podScrapeSelector"], {"matchExpressions": [
+                {"key": "iori.pro-robotech.io/scrape", "operator": "In", "values": ["cnpg-system", "cnpg-tenant"]}]})
             spec = source["spec"]
             self.assertEqual(spec["namespaceSelector"], {"matchNames": [namespace]})
             self.assertEqual(spec["selector"], {"matchLabels": {"cnpg.io/cluster": cluster, "cnpg.io/podRole": "instance"}})

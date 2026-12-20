@@ -15,8 +15,10 @@ spec:
   enableKubernetesAPISelectors: true
   ignoreNamespaceSelectors: false
   podScrapeSelector:
-    matchLabels:
-      iori.pro-robotech.io/scrape: cnpg-system
+    matchExpressions:
+      - key: iori.pro-robotech.io/scrape
+        operator: In
+        values: [cnpg-system, cnpg-tenant]
   podMetadata:
     labels:
       app.kubernetes.io/part-of: iori-observability

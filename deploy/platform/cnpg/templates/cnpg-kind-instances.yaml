@@ -13,6 +13,28 @@ spec:
         - podSelector:
             matchLabels: {app.kubernetes.io/name: cloudnative-pg, app.kubernetes.io/instance: {{ .Release.Name }}}
       ports: [{protocol: TCP, port: 8000}]
+    - from:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: prt-observability}
+          podSelector:
+            matchLabels:
+              {{- include "iori.platform.vmagentLabels" . | nindent 14 }}
+      ports: [{protocol: TCP, port: 9187}]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: iori-cnpg-metrics-discovery, namespace: {{ .Release.Namespace }}}
+rules:
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: iori-cnpg-metrics-discovery, namespace: {{ .Release.Namespace }}}
+subjects:
+  - {kind: ServiceAccount, name: iori-observability-vmagent, namespace: prt-observability}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: iori-cnpg-metrics-discovery}
 ---
 # Verify the database identity and runtime role over the same TLS-protected
 # endpoint a client will use. The capture reader never opens this connection.

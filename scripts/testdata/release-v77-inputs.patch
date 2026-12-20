@@ -1203,7 +1203,7 @@ index bb85c8e660090e9a9c75f18ac4aff687df7b69d3..1012c57f5479b841477c65d984cd3dba
  apiVersion: rbac.authorization.k8s.io/v1
  kind: ClusterRole
 diff --git a/deploy/iori/templates/_kind-native-database.tpl b/deploy/iori/templates/_kind-native-database.tpl
-index 6e26f68dcdb52c23737f2362c20fe440fdf7c430..86173097c0f5858a41eee8bde180395ef02360a1 100644
+index 6e26f68dcdb52c23737f2362c20fe440fdf7c430..44e3dcea4c5517f4b9d74c4a78363955fdc2a80d 100644
 --- a/deploy/iori/templates/_kind-native-database.tpl
 +++ b/deploy/iori/templates/_kind-native-database.tpl
 @@ -76,7 +76,17 @@ data:
@@ -1225,7 +1225,7 @@ index 6e26f68dcdb52c23737f2362c20fe440fdf7c430..86173097c0f5858a41eee8bde180395e
  {{- end -}}
 
  {{- define "iori.kindNativeCNPGProfile" -}}
-@@ -84,6 +94,9 @@ data:
+@@ -84,8 +94,12 @@ data:
  {{- $kube := mergeOverwrite (deepCopy $enrolled.kubernetes) (dict "caFile" .caFile "readTokenFile" .tokenFile) -}}
  {{- $profile := dict "version" 1 "kubernetes" $kube "webhookName" $enrolled.webhookName
                       "approvalPublicKeyFile" .approvalFile "approvedDirectory" .approvedDirectory -}}
@@ -1234,6 +1234,9 @@ index 6e26f68dcdb52c23737f2362c20fe440fdf7c430..86173097c0f5858a41eee8bde180395e
 +{{- end -}}
  {{- if and $kube.managedQualification .activation -}}
    {{- $_ := set $profile "qualificationActivation" .activation -}}
++  {{- $_ := set $profile "tenantMetrics" true -}}
+ {{- end -}}
+ {{- $profile | mustToJson -}}
  {{- end -}}
 diff --git a/deploy/iori/templates/_openbao-agent.tpl b/deploy/iori/templates/_openbao-agent.tpl
 index c0093390ecbb745758bfae747a605937b28d5492..8dcd2e933235017596b18c7f6f13f4cb5f5c2a4a 100644
@@ -15459,6 +15462,39 @@ index b937ed3b74c5be258974008f89bed1694141fd72..05b0309923eb1633f0684c7b4848d60e
 -            matchLabels: {app.kubernetes.io/name: openbao-platform-controller, app.kubernetes.io/instance: openbao-platform-controller}
 -      ports: [{protocol: TCP, port: 20447}]
  {{- end }}
+diff --git a/deploy/platform/cnpg/templates/cnpg-kind-instances.yaml b/deploy/platform/cnpg/templates/cnpg-kind-instances.yaml
+index 54fc9558b30c2563fe1427588ff65d5dfb839cd8..501d5a7999496726d974d643c78410a8f790da75 100644
+--- a/deploy/platform/cnpg/templates/cnpg-kind-instances.yaml
++++ b/deploy/platform/cnpg/templates/cnpg-kind-instances.yaml
+@@ -13,6 +13,28 @@ spec:
+         - podSelector:
+             matchLabels: {app.kubernetes.io/name: cloudnative-pg, app.kubernetes.io/instance: {{ .Release.Name }}}
+       ports: [{protocol: TCP, port: 8000}]
++    - from:
++        - namespaceSelector:
++            matchLabels: {kubernetes.io/metadata.name: prt-observability}
++          podSelector:
++            matchLabels:
++              {{- include "iori.platform.vmagentLabels" . | nindent 14 }}
++      ports: [{protocol: TCP, port: 9187}]
++---
++apiVersion: rbac.authorization.k8s.io/v1
++kind: Role
++metadata: {name: iori-cnpg-metrics-discovery, namespace: {{ .Release.Namespace }}}
++rules:
++  - apiGroups: [""]
++    resources: [pods]
++    verbs: [list, watch]
++---
++apiVersion: rbac.authorization.k8s.io/v1
++kind: RoleBinding
++metadata: {name: iori-cnpg-metrics-discovery, namespace: {{ .Release.Namespace }}}
++subjects:
++  - {kind: ServiceAccount, name: iori-observability-vmagent, namespace: prt-observability}
++roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: iori-cnpg-metrics-discovery}
+ ---
+ # Verify the database identity and runtime role over the same TLS-protected
+ # endpoint a client will use. The capture reader never opens this connection.
 diff --git a/deploy/platform/installations.json b/deploy/platform/installations.json
 index beb2fbae58b4e416b44130e6c753a3b287d32f89..d36cb7884012a037bd9b191e58d42c265a18e90e 100644
 --- a/deploy/platform/installations.json
@@ -22380,7 +22416,7 @@ index 421ecf13e9561a191f133195b1e7a773af49eae8..7e281dfbb8a51407ebae940617cf266e
 -
 -Установочный Job активации ждёт завершённую квитанцию `vault` и пины Iori. При запуске новой реплики `iori-gateway` повторяется проверка OAuth-регистрации через init-контейнер, а состояние пользовательской роли OpenBao остаётся привязано к опубликованной квитанции.
 diff --git a/docs/deployment/openbao-kind.md b/docs/deployment/openbao-kind.md
-index e7d72e823d5a313ff0e9078ecfae2924ae775b7d..7afe638ff7c73b90940d355874bd4c8198151a20 100644
+index e7d72e823d5a313ff0e9078ecfae2924ae775b7d..1107aeb80ccc5f03ff3ada5c3529e0f7209164ee 100644
 --- a/docs/deployment/openbao-kind.md
 +++ b/docs/deployment/openbao-kind.md
 @@ -1,6 +1,10 @@
@@ -22506,19 +22542,19 @@ index e7d72e823d5a313ff0e9078ecfae2924ae775b7d..7afe638ff7c73b90940d355874bd4c81
 +У Envoy флаг `--no-hooks` отключает штатную генерацию закрытых ключей. TLS Secret заполняет cert-manager. Helm создаёт CRD, закрытый `WALAdmission` поколения 0, исходную NetworkPolicy и единственный Cluster Iori из двух экземпляров PostgreSQL. `iori-controller` сверяет UID кластера, дисков и экземпляров, подтверждает репликацию исходного WAL и меняет список разрешённых клиентов. `iori-migrate --require-wal` в Pod API читает допуск, выполняет SQL и завершается. У него нет полномочий изменять объекты Kubernetes. [Условия допуска и поведение при отказе](openbao-bootstrap-calls.md#как-открывается-доступ-к-postgresql). В единственном Cluster Iori задан `wal_level=replica` для физической синхронной репликации. Если локальная запись отстаёт, Iori может ускорить её отправку пустым маркером. Для каждой защищённой операции остаётся обязательным отдельное подтверждение исходной границы WAL на назначенной реплике через `WALAdmission`.
 +
 +Две реплики `iori-gateway` стартуют последовательно. Единственный init-контейнер `prepare-gateway` читает Deployment Iori и три подтверждения регистрации, проверяет их и подготавливает локальные файлы. Регистрацию клиентов, сверку прав и активацию JWT в OpenBao выполняет `openbao-platform-controller`. Envoy направляет запросы в общий шлюз, который проверяет пользователя и права на защищённые методы Iori.
-
--У Envoy параметр `--no-hooks` отключает штатную генерацию закрытых ключей. Имена TLS Secret заполняет cert-manager. Релиз `iori` объявляет CRD, закрытый `WALAdmission` поколения 0 и единственный Cluster с двумя экземплярами PostgreSQL. Штатный init-контейнер прокси связывает запись допуска с реальными UID кластера, дисков и реплик. Клиенты получают сетевой доступ к БД после подтверждения исходного WAL. Схема PostgreSQL Iori мигрирует в init-контейнере того же Pod API. В единственном Cluster Iori задан `wal_level=replica` для физической синхронной репликации. Если локальная запись отстаёт, Iori может ускорить её отправку пустым маркером. Для каждой защищённой операции остаётся обязательным отдельное подтверждение исходной границы WAL на назначенной реплике через `WALAdmission`.
++
 +Объекты Kubernetes создаёт Helm, дальнейшие изменения выполняют контроллеры при сверке состояния. Init-контейнеры и проверки готовности могут читать входные данные, готовить локальные файлы и выполнять миграции БД. Изменять через них политики, RBAC, допуски, Secret или ConfigMap запрещено. Повторное развёртывание проходит через Helm либо согласованный GitOps-контроллер. Для этой чистой приёмки используются только приведённые команды Helm.
 
--Два Pod прикладного шлюза `iori-gateway` стартуют последовательно. Перед первым запуском процесса инициализатор сверяет Deployment Iori и регистрирует в Kaname клиентов `primary`, `registration` и `vault` в этом порядке. Сохранённые квитанции и значения в OpenBao проверяются при каждом следующем старте. Для отдельного клиента Job не создаётся. Секреты и права регистрации доступны только на этапе инициализации. Envoy отправляет запросы в общий шлюз, который проверяет пользователя и права на защищённые методы Iori.
+-У Envoy параметр `--no-hooks` отключает штатную генерацию закрытых ключей. Имена TLS Secret заполняет cert-manager. Релиз `iori` объявляет CRD, закрытый `WALAdmission` поколения 0 и единственный Cluster с двумя экземплярами PostgreSQL. Штатный init-контейнер прокси связывает запись допуска с реальными UID кластера, дисков и реплик. Клиенты получают сетевой доступ к БД после подтверждения исходного WAL. Схема PostgreSQL Iori мигрирует в init-контейнере того же Pod API. В единственном Cluster Iori задан `wal_level=replica` для физической синхронной репликации. Если локальная запись отстаёт, Iori может ускорить её отправку пустым маркером. Для каждой защищённой операции остаётся обязательным отдельное подтверждение исходной границы WAL на назначенной реплике через `WALAdmission`.
 +### Публикация образов в Zot
 
--Инициализатор `gateway-oauth` читает три профиля из `/run/iori/portal-enrollment` и токен Kubernetes из `/run/iori/portal-enrollment-kubernetes`. В закреплённом образе OpenBao каталог `/var/run` является символьной ссылкой на `/run`. Загрузчик допускает штатные ссылки внутри проекции Kubernetes, но запрещает их в пути к точке монтирования. Сообщение `missing or unsafe projection` означает, что нужно сверить прямые пути, режим доступа и наличие файлов. При `invalid JSON configuration` проверьте схему профиля, не выводя токены и ключи. Дочерний OpenBao Agent получает только `HOME=/etc/iori/bao-agent`. В этой проекции доступны только для чтения `agent.hcl` и публичный `ca.crt`. Для входа Agent читает отдельный проецируемый токен Kubernetes. Если `openbao-access` сопровождается `Agent stopped unexpectedly`, проверьте на тестовых данных окружение запуска и доступ к этим файлам. Пока нет квитанций OAuth, прокси ожидает разрешения запуска, а PostgreSQL ожидает файл `intake.json` от прокси.
+-Два Pod прикладного шлюза `iori-gateway` стартуют последовательно. Перед первым запуском процесса инициализатор сверяет Deployment Iori и регистрирует в Kaname клиентов `primary`, `registration` и `vault` в этом порядке. Сохранённые квитанции и значения в OpenBao проверяются при каждом следующем старте. Для отдельного клиента Job не создаётся. Секреты и права регистрации доступны только на этапе инициализации. Envoy отправляет запросы в общий шлюз, который проверяет пользователя и права на защищённые методы Iori.
 +В релизе `application-publisher` один контейнер `/iori-adapter`. При старте издатель сверяет в Zot служебный образ лаунчера, его digest и подпись. Для импорта приложения по запросу пользователя он запускает Job с одним контейнером из того же образа. У лаунчера и приложения разные ключи подписи. Приватный ключ монтируется только нужному процессу через Secret cert-manager.
 
--При импорте OCI-образа сервер публикации создаёт Job в `prt-oci-publish`. В нём `trust-zot-server` задаёт доверие к HTTPS-адресу Zot. Из `trust-openbao-root` и `trust-image-signing` берутся два отдельных файла для проверки цепочки подписи. В каждой ConfigMap используется поле `ca.crt`. Команда `iori image import` проверяет результат публикации по адресу и digest.
+-Инициализатор `gateway-oauth` читает три профиля из `/run/iori/portal-enrollment` и токен Kubernetes из `/run/iori/portal-enrollment-kubernetes`. В закреплённом образе OpenBao каталог `/var/run` является символьной ссылкой на `/run`. Загрузчик допускает штатные ссылки внутри проекции Kubernetes, но запрещает их в пути к точке монтирования. Сообщение `missing or unsafe projection` означает, что нужно сверить прямые пути, режим доступа и наличие файлов. При `invalid JSON configuration` проверьте схему профиля, не выводя токены и ключи. Дочерний OpenBao Agent получает только `HOME=/etc/iori/bao-agent`. В этой проекции доступны только для чтения `agent.hcl` и публичный `ca.crt`. Для входа Agent читает отдельный проецируемый токен Kubernetes. Если `openbao-access` сопровождается `Agent stopped unexpectedly`, проверьте на тестовых данных окружение запуска и доступ к этим файлам. Пока нет квитанций OAuth, прокси ожидает разрешения запуска, а PostgreSQL ожидает файл `intake.json` от прокси.
 +Издатель вызывает OCI Distribution API по HTTPS. Он сверяет исходный манифест, копирует образ по digest, формирует подпись DSSE в Sigstore Bundle v0.3 и проверяет запись через OCI Referrers API. При повторной сверке он переиспользует подпись, если совпадают целевой образ, назначение и доверенный ключ. В рабочих Pod нет отдельных утилит Skopeo и Cosign. Проверка подписи в Kyverno остаётся обязательной.
-+
+
+-При импорте OCI-образа сервер публикации создаёт Job в `prt-oci-publish`. В нём `trust-zot-server` задаёт доверие к HTTPS-адресу Zot. Из `trust-openbao-root` и `trust-image-signing` берутся два отдельных файла для проверки цепочки подписи. В каждой ConfigMap используется поле `ca.crt`. Команда `iori image import` проверяет результат публикации по адресу и digest.
 +При импорте OCI-образа публичный API сохраняет в PostgreSQL заявку с подтверждением WAL. Контроллер `application-publisher` забирает заявки по mTLS с `iori-api.prt-iori.svc.cluster.local:18443`. Перед созданием Job в `prt-oci-publish` он запрашивает разрешение у API, который заново проверяет допуск. В Job `trust-zot-server` задаёт доверие к HTTPS-адресу Zot, а `trust-openbao-root` и `trust-image-signing` дают два отдельных файла для проверки цепочки подписи. Команда `iori image import` читает сохранённый результат и сверяет адрес и digest. [Контракт импорта](../product/production/image-import.md)
 
  ### Откуда компоненты получают доверенные CA
@@ -22534,22 +22570,26 @@ index e7d72e823d5a313ff0e9078ecfae2924ae775b7d..7afe638ff7c73b90940d355874bd4c81
  5. [CNPG](https://github.com/cloudnative-pg/cloudnative-pg/blob/v1.31.0/pkg/reconciler/instance/certificate/reconciler.go#L238-L265) и [Kyverno](https://github.com/kyverno/kyverno/blob/v1.20.0/pkg/tls/reader.go#L12-L27) ожидают CA в Secret. Уже работающий `openbao-platform-controller` сверяет проекции всех CA с отпечатком первичного каталога и создаёт ещё четыре неизменяемых объекта помимо `openbao-serving-ca`. Для двух PostgreSQL это раздельные `ca.crt`, для обоих вебхуков Kyverno это `tls.crt`. В этих объектах нет закрытых ключей. Разрешения контроллера ограничены именами, а trust-manager не получает чтение Secret приложений. Ключи пользователей БД остаются в клиентских TLS Secret от cert-manager. Отдельные объекты для владельцев initdb содержат открытое имя и пустое поле пароля, чтобы оператор не выпустил пароль.
 
  При недоступности Bundle проверьте `Synced`, UID владельца целевой ConfigMap и `status.conditions` у Issuer. При расхождении отпечатков контроллер снимает готовность, существующие CA не перезаписываются. Текущая схема не предусматривает автоматическую смену корня или замещение утраченного ключа выпуска. Перевыпуск рабочих сертификатов обслуживает cert-manager.
-@@ -164,6 +181,14 @@ helm install --create-namespace --wait --timeout 15m iori ../../platform/helm/io
+@@ -164,6 +181,18 @@ helm install --create-namespace --wait --timeout 15m iori ../../platform/helm/io
 
  В релизе `iori-observability` сначала запускается оператор Victoria. Его вебхук использует сертификат cert-manager, проверку с `failurePolicy: Fail` и цепочку доверия OpenBao. После готовности оператора Helm создаёт VLSingle и VMSingle через `post-install`. Параметр `--server-side=false` задаёт создание через POST. Если после проверки имени другой процесс успел создать объект с тем же именем, Helm завершится с конфликтом и сохранит появившийся объект. Эти два объекта и ограничивающая входящий трафик NetworkPolicy сохраняются при удалении релиза. Очистка самого кластера Kind уничтожает его локальные тома. Не используйте этот способ для сохранения журналов между разными кластерами.
 
-+С формата v78 оператор Victoria также получает один `VMAgent` и два `VMPodScrape` через тот же декларативный механизм Helm. Для них нужны образы `vmagent` v1.158.0 и `config-reloader` v0.76.0 из Docker Hub с дайджестами из таблицы выше. Установка не добавляет отдельный релиз, Job или контейнер в PostgreSQL.
++С формата v78 оператор Victoria также получает один `VMAgent` и два системных `VMPodScrape` через тот же декларативный механизм Helm. Для них нужны образы `vmagent` v1.158.0 и `config-reloader` v0.76.0 из Docker Hub с дайджестами из таблицы выше. Установка не добавляет отдельный релиз, Job или контейнер в PostgreSQL.
 +
-+Каждые 30 секунд vmagent запрашивает `https://<IP Pod>:9187/metrics` у экземпляров `iori-postgres` и `kaname-postgres`. Встроенный экспортёр CNPG использует имеющийся серверный сертификат кластера. TLS-клиент проверяет имя `<cluster>-rw.<namespace>.svc` и соответствующий якорь trust-manager. Для обнаружения экземпляров ServiceAccount читает список Pod и отслеживает изменения в двух пространствах имён. Доступ к SQL ему не требуется. Оператор создаёт свою конфигурацию с именем `vmagent-iori-observability`. Только её разрешено читать двум штатным контейнерам загрузки конфигурации через общий ServiceAccount.
++Каждые 30 секунд vmagent запрашивает `https://<IP Pod>:9187/metrics` у экземпляров `iori-postgres` и `kaname-postgres`. Встроенный экспортёр CNPG использует имеющийся серверный сертификат кластера. TLS-клиент проверяет имя `<cluster>-rw.<namespace>.svc` и соответствующий якорь trust-manager. Для обнаружения экземпляров ServiceAccount читает список Pod и отслеживает изменения в `prt-iori`, `prt-kaname` и `prt-cnpg`. Доступ к SQL ему не требуется. Оператор создаёт свою конфигурацию с именем `vmagent-iori-observability`. Только её разрешено читать двум штатным контейнерам загрузки конфигурации через общий ServiceAccount.
 +
-+Во время приёмки `verify-kind-pki.py` проверяет каждый сервер на порту `9187`, его действующий сертификат, владельца Pod и результат штатного SQL-запроса `pg_is_in_recovery()`. Затем он ожидает до 100 секунд свежую пару `up=1` и `cnpg_pg_replication_in_recovery` в VMSingle по UID каждого Pod. Проверка повторяет чтение ролей и UID после сбора. Во время смены первичного экземпляра проверка требует повторного запуска после стабилизации.
++Для заказных баз профиль v4 фиксирует TLS и стандартные запросы экспортёра в подписанном плане. Предыдущие планы сохраняют исходные параметры. После публикации заказа `iori-controller` сверяет действующее назначение, план, подтверждение WAL и UID кластера CNPG. Он создаёт отдельный `VMPodScrape` в `prt-observability` на каждую подтверждённую базу. Это объект конфигурации уже работающего агента. Он нужен для точной проверки имени `<cluster>-rw.prt-cnpg.svc`. Все такие объекты используют общий фильтр Pod `cnpg.io/podRole=instance`. Метрики получают метки `cnpg_cluster_uid` и `pod_uid`. Историю разных экземпляров нельзя объединять по имени.
 +
-+В VictoriaMetrics попадают системные ряды `cnpg_*` с именем кластера, ролью экземпляра и UID Pod. Внутри `prt-observability` агент отправляет их на `/api/v1/write` VMSingle по HTTP. Сетевые политики ограничивают доступ к порту. Эти данные предназначены для диагностики платформы. Доступ пользователя к показателям его базы требует проверенной связи заказа с конкретным кластером и окружением. Системный сбор не является подтверждением такой связи.
++`ValidatingAdmissionPolicy` разрешает контроллеру только фиксированную форму сбора с порта `9187`, без перехода по редиректам и передачи токена экспортёру. Снятие заказа или подтверждение исчезновения прежнего UID приводит к удалению объекта сбора со сверкой его UID и `resourceVersion`. Ошибка чтения сама по себе не подтверждает удаление. Сбой VictoriaMetrics не блокирует готовность PostgreSQL.
++
++Во время приёмки `verify-kind-pki.py` проверяет каждый системный сервер на порту `9187`, его действующий сертификат, владельца Pod и результат штатного SQL-запроса `pg_is_in_recovery()`. Затем он ожидает до 100 секунд свежую пару `up=1` и `cnpg_pg_replication_in_recovery` в VMSingle по UID каждого Pod. Проверка повторяет чтение ролей и UID после сбора. Во время смены первичного экземпляра проверка требует повторного запуска после стабилизации.
++
++В VictoriaMetrics попадают ряды `cnpg_*` с именем кластера, ролью экземпляра и UID Pod. Внутри `prt-observability` агент отправляет их на `/api/v1/write` VMSingle по HTTP. Сетевые политики ограничивают доступ к порту. Эти данные предназначены для диагностики платформы. Доступ пользователя к показателям его базы требует проверенной связи заказа с конкретным кластером и окружением. Системный сбор не является подтверждением такой связи.
 +
  С формата v71 управляемый HTTPS-маршрут получает уникальную отметку при создании. Контроллер сверяет Gateway и HTTPRoute, затем сохраняет привязку к аккаунту, проекту, приложению и окружению в `prt-observability/iori-observation-registry`. Он может читать и обновлять только эту ConfigMap в пространстве наблюдаемости. Helm сохраняет реестр при удалении релиза. При повторной установке чарт проверяет владельца и останавливается, если хранилища сохранились без реестра. Резервная копия хранилищ должна включать соответствующий реестр, чтобы номера клиентов VictoriaLogs не достались другим приложениям.
 
  Vector на каждом узле читает журналы контейнеров Envoy в `prt-envoy`. Для новых файлов задан интервал поиска в одну секунду. Для этого у него есть доступ только на чтение к каталогу узла `/var/log/pods`, а также `list` и `watch` для Pod и Node. Фильтр выбирает стандартный вывод прокси по меткам. Соседний контейнер `observation-collector` получает по локальному HTTP только разрешённые поля, проверяет привязку и отправляет записи в VictoriaLogs и счётчики в VictoriaMetrics. У этого контейнера нет токена Kubernetes и тома с журналами узла. В записи нет пути, параметров запроса, тела или заголовков HTTP.
-@@ -174,20 +199,21 @@ Vector на каждом узле читает журналы контейнер
+@@ -174,20 +203,21 @@ Vector на каждом узле читает журналы контейнер
 
  ### Имена и границы доступа
 
@@ -22575,7 +22615,7 @@ index e7d72e823d5a313ff0e9078ecfae2924ae775b7d..7afe638ff7c73b90940d355874bd4c81
 
  ### DNS для обращений к владельцу WAL
 
-@@ -205,22 +231,21 @@ Kubernetes вызывает Service `iori-controller-native-create.prt-iori.svc:
+@@ -205,22 +235,21 @@ Kubernetes вызывает Service `iori-controller-native-create.prt-iori.svc:
 
  В профиле с отдельным [хранилищем аудита OpenBao](../product/production/openbao-platform.md) к StatefulSet подключается PVC `audit` на 2 GiB с доступом ReadWriteOnce. Проверьте состояние `Bound` и отдельный том `data` для PebbleDB. Установочный контейнер создаёт закрытый каталог на диске аудита. Журнал не нужно передавать в консоль пользователя или монтировать вместе с данными OpenBao в Iori.
 
@@ -22609,7 +22649,7 @@ index e7d72e823d5a313ff0e9078ecfae2924ae775b7d..7afe638ff7c73b90940d355874bd4c81
 
  ## Приёмка чартов
 
-@@ -232,7 +257,7 @@ helm test iori-kyverno -n prt-kyverno --kube-context kind-iori-rollout
+@@ -232,7 +261,7 @@ helm test iori-kyverno -n prt-kyverno --kube-context kind-iori-rollout
  python3 -IB "$IORI_PACKAGE/scripts/verify-kind-pki.py" --context kind-iori-rollout
  ```
 
@@ -22618,7 +22658,7 @@ index e7d72e823d5a313ff0e9078ecfae2924ae775b7d..7afe638ff7c73b90940d355874bd4c81
 
  Должны завершиться три проверки родительских чартов OpenBao и Zot и пять штатных тестов Kyverno. Стандартный тест Zot ожидает открытый каталог, а стандартный тест OpenBao наследует серверные тома. Они не входят в эти восемь проверок. Выбор закрытых проверок сверяет имя, источник и свежесть результата каждого Pod.
 
-@@ -272,11 +297,11 @@ python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" --context ki
+@@ -272,11 +301,11 @@ python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" --context ki
 
  Через 45 секунд после успешной проверки всего списка контроллер при очередном опросе начинает следующую полную проверку назначений. Одно чтение списка не продлевает готовность. Ошибка получения списка снимает готовность и останавливает выдачу новых задач. При подтверждённой смене ревизии контроллер приостанавливает выдачу задач для затронутого приложения на время повторного обхода. Остальные приложения продолжают свои проверки. Маркер готовности действует две минуты.
 

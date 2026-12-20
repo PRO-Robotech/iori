@@ -1,0 +1,112 @@
+{{- $name := "iori-cnpg-tenant-metrics" -}}
+{{- $policy := printf "%s.iori.pro-robotech.io" $name -}}
+{{- $writer := "system:serviceaccount:prt-iori:iori-controller" -}}
+{{- $pattern := "^iori-[0-9a-f]{24}-pg$" -}}
+{{- if not (regexMatch "^[a-z0-9][-a-z0-9]{0,62}$" .Values.clusterId) -}}
+  {{- fail "CNPG metrics require a valid clusterId" -}}
+{{- end -}}
+# RBAC cannot restrict CREATE by resourceNames. Restrict the writer to a
+# complete scrape profile. A scrape must never supply credentials, redirect
+# the agent, select another namespace or override the verified dimensions.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $policy }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    matchPolicy: Exact
+    resourceRules:
+      - apiGroups: [operator.victoriametrics.com]
+        apiVersions: [v1beta1]
+        operations: [CREATE, UPDATE, DELETE]
+        resources: [vmpodscrapes]
+        scope: Namespaced
+  matchConditions:
+    - name: tenant-scrapes
+      expression: >-
+        request.namespace == '{{ .Release.Namespace }}' &&
+        (request.userInfo.username == '{{ $writer }}' ||
+         [object, oldObject].exists(o, o != null &&
+           ((has(o.metadata.name) && o.metadata.name.matches('{{ $pattern }}')) ||
+            (has(o.metadata.labels) && 'iori.pro-robotech.io/scrape' in o.metadata.labels &&
+             o.metadata.labels['iori.pro-robotech.io/scrape'] == 'cnpg-tenant'))))
+  variables:
+    - name: target
+      expression: "request.operation == 'DELETE' ? oldObject : object"
+    - name: name
+      expression: "variables.target.metadata.name"
+    - name: clusterUID
+      expression: "variables.target.metadata.labels['iori.pro-robotech.io/cnpg-cluster-uid']"
+  validations:
+    - expression: >-
+        request.userInfo.username == '{{ $writer }}' &&
+        request.operation in ['CREATE', 'DELETE'] &&
+        variables.name.matches('{{ $pattern }}') &&
+        variables.clusterUID.matches('^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$') &&
+        variables.target.metadata.labels == {
+          'iori.pro-robotech.io/scrape': 'cnpg-tenant',
+          'app.kubernetes.io/managed-by': 'iori-controller',
+          'iori.pro-robotech.io/cnpg-cluster-uid': string(variables.clusterUID)
+        } &&
+        !has(dyn(variables.target.metadata).ownerReferences) && !has(dyn(variables.target.metadata).finalizers) &&
+        has(variables.target.metadata.annotations) && size(variables.target.metadata.annotations) == 1 &&
+        'iori.pro-robotech.io/cnpg-metrics-order' in variables.target.metadata.annotations &&
+        size(variables.target.metadata.annotations['iori.pro-robotech.io/cnpg-metrics-order']) > 1 &&
+        size(bytes(variables.target.metadata.annotations['iori.pro-robotech.io/cnpg-metrics-order'])) <= 2048
+      message: Only Iori can create or retire an identified database scrape.
+    - expression: >-
+        request.operation != 'DELETE' ||
+        (has(request.options) && has(request.options.preconditions) &&
+         has(request.options.preconditions.uid) && has(request.options.preconditions.resourceVersion) &&
+         request.options.preconditions.uid == oldObject.metadata.uid &&
+         request.options.preconditions.resourceVersion == oldObject.metadata.resourceVersion)
+      message: Require both the observed scrape UID and resourceVersion before deletion.
+    - expression: >-
+        variables.target.spec == {
+          'namespaceSelector': dyn({'matchNames': ['prt-cnpg']}),
+          'selector': dyn({'matchLabels': {'cnpg.io/podRole': 'instance'}}),
+          'podMetricsEndpoints': dyn([{
+            'port': dyn('metrics'), 'path': dyn('/metrics'), 'scheme': dyn('https'),
+            'follow_redirects': dyn(false), 'honorLabels': dyn(false), 'honorTimestamps': dyn(false),
+            'interval': dyn('30s'), 'scrapeTimeout': dyn('10s'), 'sampleLimit': dyn(20000), 'max_scrape_size': dyn('4MiB'),
+            'tlsConfig': dyn({
+              'caFile': '/etc/iori/cnpg/iori/ca.crt',
+              'serverName': string(variables.name) + '-rw.prt-cnpg.svc'
+            }),
+            'relabelConfigs': dyn([
+              {'action': dyn('keep'), 'sourceLabels': dyn(['__meta_kubernetes_pod_label_cnpg_io_cluster']), 'regex': variables.name},
+              {'action': dyn('keep'), 'sourceLabels': dyn(['__meta_kubernetes_pod_container_name', '__meta_kubernetes_pod_container_port_number']), 'regex': dyn('postgres;9187')},
+              {'targetLabel': dyn('cluster_id'), 'replacement': dyn('{{ .Values.clusterId }}')},
+              {'targetLabel': dyn('cnpg_cluster'), 'replacement': variables.name},
+              {'targetLabel': dyn('cnpg_cluster_uid'), 'replacement': variables.clusterUID},
+              {'sourceLabels': dyn(['__meta_kubernetes_pod_uid']), 'targetLabel': dyn('pod_uid')},
+              {'sourceLabels': dyn(['__meta_kubernetes_pod_label_cnpg_io_instanceRole']), 'targetLabel': dyn('cnpg_role')}
+            ]),
+            'metricRelabelConfigs': dyn([{'action': dyn('keep'), 'sourceLabels': dyn(['__name__']), 'regex': dyn('cnpg_.+')}])
+          }])
+        }
+      message: Require the exact CNPG HTTPS exporter, tenant selector and trusted labels.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ $policy }}
+spec:
+  policyName: {{ $policy }}
+  validationActions: [Deny, Audit]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: {{ $name }}, namespace: {{ .Release.Namespace }}}
+rules:
+  - apiGroups: [operator.victoriametrics.com]
+    resources: [vmpodscrapes]
+    verbs: [get, list, create, delete]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: {{ $name }}, namespace: {{ .Release.Namespace }}}
+subjects:
+  - {kind: ServiceAccount, name: iori-controller, namespace: prt-iori}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $name }}}

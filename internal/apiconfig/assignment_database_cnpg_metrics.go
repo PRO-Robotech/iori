@@ -153,25 +153,44 @@ func cnpgMetricsRetired(ctx context.Context, target dbordereffect.CNPGTenantMetr
 	return clusterGone(ctx, target)
 }
 
-func runDatabaseTenantMetrics(ctx context.Context, owner *dborderbridge.NativeOwner, config NativeDatabaseOrderRuntime) {
-	for ctx.Err() == nil {
-		read, cancel := context.WithTimeout(ctx, config.DiscoveryTimeout)
-		orders, err := owner.Coordinator.Discover(read)
-		cancel()
-		if err == nil {
-			for _, order := range orders {
-				if ctx.Err() != nil {
-					return
-				}
-				reconcile, cancel := context.WithTimeout(ctx, cnpgMetricsItemBudget)
-				desired, err := owner.ReadTenantMetrics(reconcile, order)
-				if err == nil && desired != nil {
-					err = config.tenantMetrics.Ensure(reconcile, desired.Target, desired.Confirm)
-				}
-				cancel()
-				if err != nil && ctx.Err() == nil {
-					slog.Debug("CNPG metrics reconcile pending")
-				}
+// The scoped poll is the sole producer. Drop superseded hints, including
+// after withdrawal, without making database reconciliation wait on metrics.
+// Every write still requires independent live order and Cluster confirmation.
+func publishCNPGMetricsCandidates(pending chan []dborderbridge.SourceOrder, orders []dborderbridge.SourceOrder) {
+	if pending == nil {
+		return
+	}
+	select {
+	case <-pending:
+	default:
+	}
+	if len(orders) > 0 {
+		pending <- orders
+	}
+}
+
+func runDatabaseTenantMetrics(ctx context.Context, owner *dborderbridge.NativeOwner,
+	scrapes *dbordereffect.CNPGTenantMetricsScrapes, pending <-chan []dborderbridge.SourceOrder,
+) {
+	for {
+		var orders []dborderbridge.SourceOrder
+		select {
+		case <-ctx.Done():
+			return
+		case orders = <-pending:
+		}
+		for _, order := range orders {
+			if ctx.Err() != nil {
+				return
+			}
+			reconcile, cancel := context.WithTimeout(ctx, cnpgMetricsItemBudget)
+			desired, err := owner.ReadTenantMetrics(reconcile, order)
+			if err == nil && desired != nil {
+				err = scrapes.Ensure(reconcile, desired.Target, desired.Confirm)
+			}
+			cancel()
+			if err != nil && ctx.Err() == nil {
+				slog.Debug("CNPG metrics reconcile pending")
 			}
 		}
 		if !waitCNPGMetrics(ctx, cnpgMetricsPoll) {

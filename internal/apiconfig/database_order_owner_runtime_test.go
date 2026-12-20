@@ -241,6 +241,35 @@ func TestDatabaseOrderPollDropsPriorDiscoveryOnWithdrawal(t *testing.T) {
 	}
 }
 
+func TestCNPGMetricsReuseOrderDiscoveryAndForgetWithdrawnCandidates(t *testing.T) {
+	config := NativeDatabaseOrderRuntime{DiscoveryTimeout: time.Second, ReconcileTimeout: time.Second}
+	pending := make(chan []dborderbridge.SourceOrder, 1)
+	coordinator := &orderPollingFixture{}
+	poll := func() {
+		t.Helper()
+		publishCNPGMetricsCandidates(pending, pollDatabaseOrders(t.Context(), coordinator, config))
+	}
+	for _, name := range []string{"old", "current"} {
+		coordinator.orders = []dborderbridge.SourceOrder{{Key: dborderowner.Key{RequestID: name}}}
+		poll()
+	}
+	select {
+	case newest := <-pending:
+		if !slices.Equal(newest, coordinator.orders) {
+			t.Fatalf("retained a stale database candidate: %v", newest)
+		}
+	default:
+		t.Fatal("lost the latest candidate while metrics reconciliation was busy")
+	}
+	poll()
+	coordinator.discoveryError = dborderowner.ErrDenied
+	poll()
+	if len(pending) != 0 || !slices.Equal(coordinator.attempts, []string{"old", "current", "current"}) {
+		t.Fatal("denied discovery left pending work or repeated a database effect")
+	}
+	publishCNPGMetricsCandidates(nil, coordinator.orders)
+}
+
 func TestDatabaseOrderPollStopsBetweenAttempts(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()

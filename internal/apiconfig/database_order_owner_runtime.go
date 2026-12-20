@@ -132,16 +132,18 @@ func runNativeDatabaseOrderOwner(ctx context.Context, config NativeDatabaseOrder
 			return apiserver.ServeBoundOwner(running, providerListener, providerServer, "database provider probe")
 		})
 	}
-	workers = append(workers, func(running context.Context) error {
-		runDatabaseOrderPoll(running, owner.Coordinator, config)
-		return nil
-	})
+	var metricsOrders chan []dborderbridge.SourceOrder
 	if config.tenantMetrics != nil {
+		metricsOrders = make(chan []dborderbridge.SourceOrder, 1)
 		workers = append(workers, func(running context.Context) error {
-			runDatabaseTenantMetrics(running, owner, config)
+			runDatabaseTenantMetrics(running, owner, config.tenantMetrics, metricsOrders)
 			return nil
 		})
 	}
+	workers = append(workers, func(running context.Context) error {
+		runDatabaseOrderPoll(running, owner.Coordinator, config, metricsOrders)
+		return nil
+	})
 	if config.activeWriter == nil {
 		return runDatabaseOrderOwnerWorkers(ctx, installed, owner.Admission, workers...)
 	}
@@ -269,18 +271,22 @@ type databaseOrderCoordinator interface {
 	Reconcile(context.Context, string) (dborderbridge.Result, error)
 }
 
-func runDatabaseOrderPoll(ctx context.Context, owner databaseOrderCoordinator, config NativeDatabaseOrderRuntime) {
+func runDatabaseOrderPoll(ctx context.Context, owner databaseOrderCoordinator, config NativeDatabaseOrderRuntime,
+	metricsOrders chan []dborderbridge.SourceOrder,
+) {
 	cnpg := config.Owner.CNPG
 	for ctx.Err() == nil {
 		read, cancel := context.WithTimeout(ctx, config.DiscoveryTimeout)
 		validUntil, err := cnpg.Guard.Confirm(read, cnpg.Writer.Namespace, cnpg.Writer.Writer)
 		confirmed := err == nil && read.Err() == nil && time.Now().Before(validUntil)
 		cancel()
+		var orders []dborderbridge.SourceOrder
 		if confirmed {
-			pollDatabaseOrders(ctx, owner, config)
+			orders = pollDatabaseOrders(ctx, owner, config)
 		} else if ctx.Err() == nil {
 			slog.Warn("database order admission guard unavailable")
 		}
+		publishCNPGMetricsCandidates(metricsOrders, orders)
 		timer := time.NewTimer(config.PollInterval)
 		select {
 		case <-ctx.Done():
@@ -290,7 +296,7 @@ func runDatabaseOrderPoll(ctx context.Context, owner databaseOrderCoordinator, c
 	}
 }
 
-func pollDatabaseOrders(ctx context.Context, owner databaseOrderCoordinator, config NativeDatabaseOrderRuntime) {
+func pollDatabaseOrders(ctx context.Context, owner databaseOrderCoordinator, config NativeDatabaseOrderRuntime) []dborderbridge.SourceOrder {
 	read, cancel := context.WithTimeout(ctx, config.DiscoveryTimeout)
 	orders, err := owner.Discover(read)
 	cancel()
@@ -298,11 +304,11 @@ func pollDatabaseOrders(ctx context.Context, owner databaseOrderCoordinator, con
 		if ctx.Err() == nil && !errors.Is(err, dborderowner.ErrDenied) {
 			slog.Warn("database order discovery unavailable")
 		}
-		return
+		return nil
 	}
 	for _, order := range orders {
 		if ctx.Err() != nil {
-			return
+			return nil
 		}
 		attempt, cancel := context.WithTimeout(ctx, config.ReconcileTimeout)
 		// Reconcile resolves its own current target and does its own WAL reads.
@@ -313,4 +319,5 @@ func pollDatabaseOrders(ctx context.Context, owner databaseOrderCoordinator, con
 			slog.Warn("database order reconcile pending")
 		}
 	}
+	return orders
 }

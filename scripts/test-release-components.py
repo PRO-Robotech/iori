@@ -319,6 +319,7 @@ V78_PLATFORM_ADDITIONS = (
     "deploy/platform/kaname/templates/environment-withdrawal.yaml",
     "deploy/platform/kaname/templates/postgresql-ingress.yaml",
     "deploy/platform/observability/templates/_cnpg-scrapes.tpl",
+    "deploy/platform/observability/templates/cnpg-tenant-metrics.yaml",
     "deploy/platform/observability/templates/vmagent.yaml",
     "deploy/platform/oci-publish/templates/import-cleanup.yaml",
     "deploy/platform/openbao/templates/_native-job-signing.tpl",
@@ -332,7 +333,7 @@ V78_PLATFORM_ADDITIONS = (
 def v77_inputs():
     # Recover the sources of the last v77 candidate, including its OpenBao verifier policy.
     previous = archived_inputs(77, {})
-    return checked_inputs(previous, "bdaba45ea14a15852649d28d1e95e05a6f8fb9076da5f94613124507eeafa8e7")
+    return checked_inputs(previous, "c1ea213bded8898d276c869a9d81b22180997d4254bad3f8e210060e99a9d703")
 
 
 @cache

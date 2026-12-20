@@ -99,6 +99,7 @@ data:
 {{- end -}}
 {{- if and $kube.managedQualification .activation -}}
   {{- $_ := set $profile "qualificationActivation" .activation -}}
+  {{- $_ := set $profile "tenantMetrics" true -}}
 {{- end -}}
 {{- $profile | mustToJson -}}
 {{- end -}}

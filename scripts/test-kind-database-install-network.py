@@ -334,6 +334,11 @@ class KindDatabaseInstallNetworkTests(cnpg.KindCNPGChartTests):
         self.assertTrue(permits_pod(openbao["NetworkPolicy", "openbao-iori-ingress"], "ingress", "prt-openbao",
                                     "prt-cert-manager", cert_manager_labels, 8200))
 
+        discovery = "iori-cnpg-metrics-discovery"
+        self.assertEqual(cnpg_docs["Role", "prt-cnpg", discovery]["rules"], [
+            {"apiGroups": [""], "resources": ["pods"], "verbs": ["list", "watch"]}])
+        self.assertEqual(cnpg_docs["RoleBinding", "prt-cnpg", discovery]["subjects"], [
+            {"kind": "ServiceAccount", "name": "iori-observability-vmagent", "namespace": "prt-observability"}])
         instances = cnpg_docs["NetworkPolicy", "prt-cnpg", "iori-cnpg-instances"]
         sql = cnpg_docs["NetworkPolicy", "prt-cnpg", "iori-cnpg-verify-primary"]
         operator = cnpg_docs["Deployment", "prt-cnpg", "cnpg"]
@@ -379,6 +384,11 @@ class KindDatabaseInstallNetworkTests(cnpg.KindCNPGChartTests):
         reader = {"app.kubernetes.io/name": "vmagent", "app.kubernetes.io/instance": "iori-observability",
                   "app.kubernetes.io/part-of": "iori-observability", "app.kubernetes.io/component": "monitoring",
                   "managed-by": "vm-operator"}
+        self.assertTrue(permits_pod(instances, "ingress", "prt-cnpg", "prt-observability", reader, 9187))
+        for ns, pod, port in (("prt-observability", reader, 5432), ("prt-observability", reader, 8000),
+                              ("prt-cnpg", reader, 9187), ("prt-observability", {}, 9187)):
+            for guarded in (instances, sql):
+                self.assertFalse(permits_pod(guarded, "ingress", "prt-cnpg", ns, pod, port))
         self.assertTrue(permits_pod(fence, "ingress", "prt-iori", "prt-observability", reader, 9187))
         for ns, peer, port in (("prt-observability", reader, 5432), ("prt-observability", reader, 8000),
                                ("prt-iori", reader, 9187), ("prt-observability", {}, 9187)):
