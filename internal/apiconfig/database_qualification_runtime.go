@@ -38,6 +38,7 @@ type AssignmentDatabaseQualificationReadConfig struct {
 	ReadTarget       func(context.Context, dborderowner.Scope) (*ioriv1.ControllerTarget, error)
 	Database         func(context.Context, dborderowner.Scope) (*pgxpool.Config, error)
 	SQL              *AssignmentDatabaseQualificationSQLConfig
+	Migration        *dborderbridge.CNPGQualificationMigrationConfig
 	WAL              store.WALAuthority
 	CapturePublicKey ed25519.PublicKey
 	Timeout          time.Duration
@@ -70,6 +71,13 @@ func (r AssignmentDatabaseQualificationReadConfig) prepare() (AssignmentDatabase
 		sql := *r.SQL
 		r.SQL = &sql
 	}
+	if r.Migration != nil {
+		migration := *r.Migration
+		if migration.ReadClientSecret == nil {
+			return none, dborderowner.ErrInvalid
+		}
+		r.Migration = &migration
+	}
 	r.CapturePublicKey = bytes.Clone(r.CapturePublicKey)
 	r.Registry.Workload.RequiredPlatforms = slices.Clone(reg.Workload.RequiredPlatforms)
 	return r, nil
@@ -100,9 +108,14 @@ func (r AssignmentDatabaseQualificationReadConfig) open(ctx context.Context, ord
 	if profile.Writer.Username != "system:serviceaccount:prt-iori:iori-controller" {
 		return nil, nil, dborderowner.ErrDenied
 	}
-	renderer, err := dbordereffect.NewCNPGOrderPlanRenderer(dbordereffect.CNPGOrderPlanConfig{
-		Profile: profile, ApprovedDirectory: r.CNPG.file.ApprovedDirectory, ApprovalKey: r.CNPG.approvalKey,
-	})
+	plan := dbordereffect.CNPGOrderPlanConfig{Profile: profile, ApprovedDirectory: r.CNPG.file.ApprovedDirectory, ApprovalKey: r.CNPG.approvalKey}
+	if profile.MigrationBootstrap && r.Migration != nil {
+		plan.ReadMigration, err = profiles.MigrationReader(*r.Migration)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	renderer, err := dbordereffect.NewCNPGOrderPlanRenderer(plan)
 	if err != nil {
 		return nil, nil, err
 	}

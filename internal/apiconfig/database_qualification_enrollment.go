@@ -18,9 +18,10 @@ import (
 // AssignmentDatabaseQualificationReadProfile names the installed read-only
 // SQL material and the independently enrolled capture proof key.
 type AssignmentDatabaseQualificationReadProfile struct {
-	Timeout              Duration                                 `json:"timeout"`
-	SQL                  AssignmentDatabaseQualificationSQLConfig `json:"sql"`
-	CapturePublicKeyFile string                                   `json:"capturePublicKeyFile"`
+	Timeout              Duration                                         `json:"timeout"`
+	SQL                  AssignmentDatabaseQualificationSQLConfig         `json:"sql"`
+	CapturePublicKeyFile string                                           `json:"capturePublicKeyFile"`
+	Migration            *AssignmentCNPGMigrationQualificationReadProfile `json:"migration,omitempty"`
 }
 
 func (p AssignmentDatabaseQualificationReadProfile) load(cnpg *AssignmentDatabaseCNPG, registry dborderbridge.InstallationRegistry,
@@ -35,8 +36,15 @@ func (p AssignmentDatabaseQualificationReadProfile) load(cnpg *AssignmentDatabas
 	if err != nil {
 		return AssignmentDatabaseQualificationReadConfig{}, dborderowner.ErrUnavailable
 	}
-	return AssignmentDatabaseQualificationReadConfig{CNPG: cnpg, Registry: registry, SQL: &p.SQL,
-		WAL: wal, CapturePublicKey: key, Timeout: p.Timeout.Value()}, nil
+	read := AssignmentDatabaseQualificationReadConfig{CNPG: cnpg, Registry: registry, SQL: &p.SQL,
+		WAL: wal, CapturePublicKey: key, Timeout: p.Timeout.Value()}
+	if p.Migration != nil {
+		read.Migration, err = p.Migration.load(p.Timeout.Value())
+		if err != nil {
+			return AssignmentDatabaseQualificationReadConfig{}, err
+		}
+	}
+	return read, nil
 }
 
 // AssignmentDatabaseQualificationEndpoint identifies one distinct role on a
