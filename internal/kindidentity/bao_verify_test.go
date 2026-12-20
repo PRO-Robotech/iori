@@ -407,11 +407,21 @@ func verifyIoriDatabaseProjection(t *testing.T, public map[string]string, full m
 		t.Fatal("missing CNPG audit reader")
 	}
 	readerLeaf, err := x509.ParseCertificate(readerBlock.Bytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	targetBlock, _ := pem.Decode([]byte(public["iori-api-server.crt"]))
+	if targetBlock == nil {
+		t.Fatal("missing API target server leaf")
+	}
+	targetLeaf, err := x509.ParseCertificate(targetBlock.Bytes)
 	if err != nil || !maps.Equal(database[cnpgCaptureClientsMap], map[string]string{
-		"reader.spki.sha256":   digest(readerLeaf.RawSubjectPublicKeyInfo),
-		"verifier.spki.sha256": database[d5CertificatePublicMap]["iori-proxy-to-database-metadata-client.spki.sha256"],
+		"reader.spki.sha256":        digest(readerLeaf.RawSubjectPublicKeyInfo),
+		"verifier.spki.sha256":      database[d5CertificatePublicMap]["iori-proxy-to-database-metadata-client.spki.sha256"],
+		"target-server.spki.sha256": digest(targetLeaf.RawSubjectPublicKeyInfo),
+		"wal-server.spki.sha256":    database[d5CertificatePublicMap]["iori-proxy-server.spki.sha256"],
 	}) || len(full[cnpgCaptureClientsMap]) != 0 {
-		t.Fatal("incorrect CNPG capture client pins")
+		t.Fatal("incorrect CNPG capture public verification profile")
 	}
 	databasePins, fullPins := database[d5CertificatePublicMap], full[d5CertificatePublicMap]
 	want := make(map[string]string)

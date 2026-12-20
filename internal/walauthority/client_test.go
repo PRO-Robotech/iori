@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
@@ -22,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/PRO-Robotech/iori/internal/store"
 )
 
@@ -30,6 +32,30 @@ const (
 	testPeer         = "spiffe://infra.example/postgres/wal-authority"
 	testChannel      = "remote-eu-west-stream"
 )
+
+func TestWALClientPinsServingKey(t *testing.T) {
+	ca := newAuthorityTestCA(t)
+	cfg := testConfig(t, ca)
+	server := startTestServer(t, ca, ca.issue(t, x509.ExtKeyUsageServerAuth, "127.0.0.1", testPeer),
+		tls.RequireAndVerifyClientCert, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
+	cfg.Origin = server.URL
+	cfg.PeerSPKISHA256 = sha256.Sum256(server.Certificate().RawSubjectPublicKeyInfo)
+	client, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := client.transport.PostNoContent(t.Context(), []byte(`{}`)); err != nil {
+		t.Fatalf("WAL client rejected the enrolled serving key: %v", err)
+	}
+	cfg.PeerSPKISHA256[0] ^= 1
+	client, err = New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := client.transport.PostNoContent(t.Context(), []byte(`{}`)); !errors.Is(err, ownerhttp.ErrUnavailable) {
+		t.Fatalf("WAL client accepted a different serving key: %v", err)
+	}
+}
 
 func testPrimary() store.Primary {
 	return store.Primary{

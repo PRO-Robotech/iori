@@ -3,6 +3,7 @@
 {{- if and (hasKey $orders "nativeRuntime") (not (kindIs "bool" $orders.nativeRuntime)) -}}
   {{- fail "databaseOrder.nativeRuntime must be a boolean" -}}
 {{- end -}}
+
 {{- if $orders.nativeRuntime -}}
   {{- if not (and (.Values.kindApplication | default dict).enabled (include "iori.kindUnifiedWALInstallation" .)
                   (eq .Values.certificateProfile "iori-database") (.Values.openBaoBindingLease | default dict).enabled
@@ -10,6 +11,19 @@
     {{- fail "databaseOrder.nativeRuntime requires the unified Kind iori-database profile, OpenBao binding lease and managed CNPG qualification" -}}
   {{- end -}}
   true
+{{- end -}}
+{{- end -}}
+
+{{- define "iori.kindNativeDatabaseCaptureResource" -}}
+{{- if include "iori.kindNativeDatabaseOrders" . -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: iori-cnpg-qualification-runtime
+  namespace: prt-cnpg
+immutable: true
+data:
+  {{- include "iori.kindCNPGQualificationCaptureProfiles" . | mustFromJson | toYaml | nindent 2 }}
 {{- end -}}
 {{- end -}}
 

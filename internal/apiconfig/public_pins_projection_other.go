@@ -8,3 +8,7 @@ package apiconfig
 func loadInstalledPublicPinValues([]string) (map[string]string, error) {
 	return nil, errInstalledPublicPins
 }
+
+func loadProjectedPublicPinValues(string, []string) (map[string]string, error) {
+	return nil, errInstalledPublicPins
+}

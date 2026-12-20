@@ -35,7 +35,9 @@ type databaseQualificationCaptureEnrollment struct {
 	VaultProfileDigest string                                     `json:"vaultProfileDigest"`
 	Workload           qualificationWorkload                      `json:"workload"`
 	Target             AssignmentDatabaseQualificationEndpoint    `json:"target"`
+	TargetTimeout      Duration                                   `json:"targetTimeout,omitempty"`
 	WAL                WALConfig                                  `json:"wal"`
+	WALPeerSPKISHA256  string                                     `json:"walPeerSpkiSha256,omitempty"`
 	Read               AssignmentDatabaseQualificationReadProfile `json:"read"`
 	Caller             qualificationPeerFile                      `json:"caller"`
 	CaptureSeedFile    string                                     `json:"captureSeedFile"`
@@ -113,7 +115,11 @@ func (p databaseQualificationCaptureEnrollment) readConfig(cnpg *AssignmentDatab
 	caller AssignmentDatabaseQualificationPeer,
 ) (AssignmentDatabaseQualificationReadConfig, error) {
 	var none AssignmentDatabaseQualificationReadConfig
-	target, err := p.Target.load(p.Read.Timeout.Value())
+	targetTimeout := p.TargetTimeout.Value()
+	if targetTimeout == 0 {
+		targetTimeout = p.Read.Timeout.Value()
+	}
+	target, err := p.Target.load(targetTimeout)
 	if err != nil {
 		return none, err
 	}
@@ -134,9 +140,18 @@ func (p databaseQualificationCaptureEnrollment) readConfig(cnpg *AssignmentDatab
 	if err != nil {
 		return none, err
 	}
+	var walPin [sha256.Size]byte
+	if p.WALPeerSPKISHA256 != "" {
+		var ok bool
+		walPin, ok = canonicalPublicPin(p.WALPeerSPKISHA256, false)
+		if !ok || walPin == target.PeerSPKISHA256 || walPin == caller.SPKISHA256 ||
+			walPin == sha256.Sum256(walPeer.ClientCertificate.Leaf.RawSubjectPublicKeyInfo) {
+			return none, dborderowner.ErrDenied
+		}
+	}
 	wal, err := walauthority.New(walauthority.Config{InstallationID: installation, Profile: p.WAL.Profile,
 		Origin: walPeer.Origin, PeerURI: walPeer.PeerURI, ClientCertificate: walPeer.ClientCertificate,
-		RootCAs: walPeer.RootCAs, Timeout: walPeer.Timeout})
+		PeerSPKISHA256: walPin, RootCAs: walPeer.RootCAs, Timeout: walPeer.Timeout})
 	if err != nil {
 		return none, err
 	}

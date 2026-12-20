@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/PRO-Robotech/iori/internal/dborderbridge"
+	"github.com/PRO-Robotech/iori/internal/walauthority"
 )
 
 func TestRenderedKindNativeDatabaseProfiles(t *testing.T) {
@@ -38,7 +39,7 @@ func TestRenderedKindNativeDatabaseProfiles(t *testing.T) {
 
 	dir := protectedFixtureDir(t)
 	qualifiedProfiles := map[string]*AssignmentDatabaseCNPG{}
-	for _, name := range []string{"controller-cnpg.json", "proxy-cnpg.json"} {
+	for _, name := range []string{"controller-cnpg.json", "proxy-cnpg.json", "capture-cnpg.json"} {
 		var wire assignmentDatabaseCNPGFile
 		raw := readRenderedDatabaseProfile(t, profiles, name, &wire)
 		var material map[string]json.RawMessage
@@ -67,6 +68,31 @@ func TestRenderedKindNativeDatabaseProfiles(t *testing.T) {
 	ca, caKey := writeTLSFiles(t, dir)
 	var api Config
 	readRenderedDatabaseProfile(t, profiles, "api.json", &api)
+	var captureProfile databaseQualificationCaptureEnrollment
+	captureRaw := readRenderedDatabaseProfile(t, profiles, "capture.json", &captureProfile)
+	captureProfile, err := captureProfile.resolveKindPublicReferencesWithLoader(captureRaw, controller.InstallationID,
+		func() (map[string]string, error) { return syntheticKindQualificationCapturePins(), nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if captureProfile.VaultProfileDigest != api.Platform.Vault.ProfileDigest || api.VaultProjectionAuthority == nil ||
+		api.VaultProjectionAuthority.NativeWorkloads == nil || api.VaultProjectionAuthority.NativeWorkloads.QualificationCallerURI != qualificationCaptureTargetURI {
+		t.Fatal("the deferred capture does not match the API target authorization and Vault profile")
+	}
+	captureCNPG := qualifiedProfiles["capture-cnpg.json"]
+	if captureCNPG.file.QualificationActivation != nil || captureCNPG.serverPin != ownedCNPG.serverPin ||
+		captureCNPG.file.Kubernetes.TokenFile == captureProfile.DryRunTokenFile || !captureCNPG.approvalKey.Equal(ownedCNPG.approvalKey) {
+		t.Fatal("the deferred capture profile does not share the enrolled control plane and approval key with separate projected credentials")
+	}
+	captureProfile.Read.CapturePublicKeyFile = filepath.Join(profiles, filepath.Base(captureProfile.Read.CapturePublicKeyFile))
+	captureProfile.Target.Owner.TLS = effectTestCertificate(t, dir, ca, caKey, "capture-target", qualificationCaptureTargetURI, x509.ExtKeyUsageClientAuth, 98)
+	captureProfile.WAL.Owner.TLS = effectTestCertificate(t, dir, ca, caKey, "capture-wal", walauthority.QualificationCaptureURI, x509.ExtKeyUsageClientAuth, 99)
+	captureCaller := AssignmentDatabaseQualificationPeer{URI: captureProfile.Caller.URI}
+	captureCaller.SPKISHA256, _ = canonicalPublicPin(captureProfile.Caller.SPKISHA256, false)
+	if _, err := captureProfile.readConfig(captureCNPG, controller.InstallationID, kindDeliveryCluster, captureCaller); err != nil {
+		t.Fatalf("could not load the rendered deferred capture profile: %v", err)
+	}
+
 	catalog := api.Platform.References.Databases
 	status := api.Runtime.DatabaseOrderStatus
 	if catalog.Owner == nil || status == nil || catalog.Owner.Origin != installedDatabaseMetadataOrigin ||

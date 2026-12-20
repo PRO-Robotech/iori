@@ -22,6 +22,7 @@ const (
 func newTransport(config Config, connectionLimit int) (*ownerhttp.Client, error) {
 	client, err := ownerhttp.New(ownerhttp.Config{
 		Origin: config.Origin, Path: verifyPath, PeerURI: config.PeerURI,
+		PeerSPKISHA256:    config.PeerSPKISHA256,
 		ClientCertificate: config.ClientCertificate, RootCAs: config.RootCAs, Timeout: config.Timeout,
 		RequestLimit: maxRequestBytes, ResponseLimit: maxResponseBytes, ConnectionLimit: connectionLimit,
 		CancelDialWithRequest: true,

@@ -264,6 +264,7 @@ class NamespaceChartTests(unittest.TestCase):
         self.assertFalse("%!" in result.stdout, f"Go template formatting error in {item.archive}")
         resources = {}
         managed = domain == "iori" and (values or {}).get("databaseOrder", {}).get("managedQualification") is True
+        native = managed and values["databaseOrder"].get("nativeRuntime") is True
         for doc in yaml.load_all(result.stdout, Loader=yaml.CSafeLoader):
             if not doc:
                 continue
@@ -276,6 +277,8 @@ class NamespaceChartTests(unittest.TestCase):
                 ("RoleBinding", "iori-cnpg-writer-fence"),
             }:
                 pass
+            elif native and key == ("ConfigMap", "iori-cnpg-qualification-runtime"):
+                self.assertEqual(meta.get("namespace"), "prt-cnpg")
             elif managed and meta.get("namespace") == "prt-cnpg":
                 self.assertIn(doc["kind"], {"Role", "RoleBinding"})
                 self.assertRegex(meta["name"], r"^iori-(?:cnpg-qualify-[0-9a-f]{24}|managed-cnpg-qualification-(?:reader|activation)|cnpg-(?:native-writer|item-request))$")

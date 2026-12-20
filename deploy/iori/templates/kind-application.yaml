@@ -21,4 +21,8 @@
 ---
 {{ . }}
 {{- end -}}
+{{- with (include "iori.kindNativeDatabaseCaptureResource" $root | trim) }}
+---
+{{ . }}
+{{- end -}}
 {{- end -}}

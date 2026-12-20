@@ -14,7 +14,11 @@ import (
 )
 
 func loadInstalledPublicPinValues(names []string) (map[string]string, error) {
-	mount, err := openProjectedMount(installedPublicPinsMount)
+	return loadProjectedPublicPinValues(installedPublicPinsMount, names)
+}
+
+func loadProjectedPublicPinValues(path string, names []string) (map[string]string, error) {
+	mount, err := openProjectedMount(path)
 	if err != nil {
 		return nil, errInstalledPublicPins
 	}

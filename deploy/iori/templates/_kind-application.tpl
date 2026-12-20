@@ -277,6 +277,7 @@
     {{- end -}}
   {{- else if and $nativeDatabaseOrders (eq $name "api") -}}
     {{- $_ := set $node.platform.references "databases" (include "iori.kindNativeDatabaseMetadata" $ | mustFromJson) -}}
+    {{- $_ := set $node.vaultProjectionAuthority.nativeWorkloads "qualificationCallerUri" "spiffe://iori-kind.local/ns/prt-cnpg/sa/iori-cnpg-qualification-capture" -}}
   {{- end -}}
   {{- if and (eq $name "assignment-controller") (include "iori.kindUnifiedWALInstallation" $) -}}
     {{- $registry := (get $configs "api" | mustFromJson).platform.registry -}}

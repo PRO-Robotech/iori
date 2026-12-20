@@ -206,6 +206,10 @@ func (r publicPinReferences) pinNames() []string {
 }
 
 func (r publicPinReferences) resolveWithLoader(raw []byte, load func() (map[string]string, error)) error {
+	return r.resolveWithPins(raw, r.pinNames(), load)
+}
+
+func (r publicPinReferences) resolveWithPins(raw []byte, names []string, load func() (map[string]string, error)) error {
 	count, err := countPublicReferences(raw)
 	if err != nil || r.invalid || count != len(r.pins)+len(r.profiles) {
 		return errInstalledPublicPins
@@ -217,7 +221,7 @@ func (r publicPinReferences) resolveWithLoader(raw []byte, load func() (map[stri
 		return errInstalledPublicPins
 	}
 	values, err := load()
-	if err != nil || !validInstalledPublicPins(values, r.pinNames()) {
+	if err != nil || !validInstalledPublicPins(values, names) {
 		return errInstalledPublicPins
 	}
 	for _, profile := range r.profiles {

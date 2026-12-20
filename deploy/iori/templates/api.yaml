@@ -84,6 +84,9 @@
     {{- if $.Values.proxy.workloadGuard.enabled }}
       {{- $sources = append $sources (dict "podSelector" (dict "matchLabels" (include "iori.workloadGuardLabels" $ | fromJson))) }}
     {{- end }}
+    {{- if include "iori.kindNativeDatabaseOrders" $ }}
+      {{- $sources = append $sources (include "iori.cnpgQualificationCapturePeer" $ | mustFromJson) }}
+    {{- end }}
   {{- end }}
   {{- if and (eq .name "maintenance") $.Values.admin.enabled }}
     {{- $sources = list (include "iori.internalGatewayProxyPeer" $ | fromJson) }}

@@ -49,6 +49,7 @@ type Config struct {
 	Profile           Profile
 	Origin            string
 	PeerURI           string
+	PeerSPKISHA256    [32]byte
 	ClientCertificate tls.Certificate
 	RootCAs           *x509.CertPool
 	Timeout           time.Duration
