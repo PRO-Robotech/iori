@@ -885,7 +885,10 @@ class NamespaceChartTests(unittest.TestCase):
 
         database_certificates = self.database_inventory["prt-iori"]["certificates"]
         self.assert_issued_certificates(docs, database_certificates)
-        self.assertEqual(len(database_certificates), 48)
+        self.assertEqual(len(database_certificates), 49)
+        fence_key = docs["Certificate", "tls-iori-cnpg-operator-fence-signer"]["spec"]["privateKey"]
+        self.assertEqual(fence_key["algorithm"], "Ed25519")
+        self.assertEqual(fence_key["rotationPolicy"], "Never")
         self.assertEqual(docs[proxy]["spec"]["privateKey"]["rotationPolicy"], "Never")
         self.assertEqual(docs[api_server]["spec"]["privateKey"]["rotationPolicy"], "Never")
         certificate_plan = json.loads(docs["ConfigMap", "bao-certificate-publication"]["data"]["certificates.json"])
@@ -1115,8 +1118,17 @@ class NamespaceChartTests(unittest.TestCase):
         database = self.database_inventory["prt-iori"]["certificates"]
         full = self.full_inventory["prt-iori"]["certificates"]
         self.assertLess(profile.keys(), database.keys())
-        self.assertLess(database.keys(), full.keys())
-        self.assertEqual(len(database) - len(profile), 14)
+        # The Kind writer fence belongs only to the managed database profile.
+        self.assertEqual(database.keys() - full.keys(), {"iori-cnpg-operator-fence-signing"})
+        self.assertEqual((database.keys() & full.keys()) - profile.keys(), {
+            "d5-lease-server", "d5-signer-wal", "iori-controller-cnpg-audit-reader-client",
+            "iori-controller-database-provider-server", "iori-controller-openbao-audit-client",
+            "iori-postgres-db-order-lease", "iori-postgres-db-order-qualification",
+            "iori-postgres-db-order-qualification-directory", "iori-postgres-db-order-proxy-qualification",
+            "iori-proxy-to-database-binding-lease-client", "iori-proxy-to-database-data-lease-client",
+            "iori-proxy-to-database-metadata-client", "iori-proxy-to-database-target-client",
+            "iori-proxy-to-kaname-registration-client",
+        })
         self.assertEqual(full.keys() - database.keys(), {
             "controller-owner-control", "controller-plan-owner",
             "d5-lease-client", "d5-manager-wal", "d5-mount-read", "d5-reference-api-client",

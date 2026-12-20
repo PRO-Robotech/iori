@@ -164,14 +164,17 @@ KIND_UPSTREAM_ROOTS = {
     f"{PREREQUISITES}/upstream/{role}.{'manifest' if role in KIND_DIRECT_MANIFESTS else 'index'}.json": pin
     for role, (_, pin) in KIND_UPSTREAM.items()
 }
-V59_HELM_ADDITIONS = (
-    KIND_BUILD_REGISTRY, KIND_BUILD_REGISTRY_TEST, f"{PREREQUISITES}/cert-manager-kind.yaml",
+STANDALONE_HTTPS_ISSUER_ASSETS = (
     KIND_MANAGED_HTTPS_ISSUER,
     *(f"{PREREQUISITES}/helm/managed-https-issuer/{name}" for name in (
         "Chart.yaml", "values.yaml", "templates/_helpers.tpl", "templates/authorization.yaml",
         "templates/guard-certificates.yaml", "templates/guard-credentials.yaml", "templates/guard-resources.yaml",
         "templates/runtime.yaml", "tests/authorization.py", "tests/runtime.py",
     )),
+)
+V59_HELM_ADDITIONS = (
+    KIND_BUILD_REGISTRY, KIND_BUILD_REGISTRY_TEST, f"{PREREQUISITES}/cert-manager-kind.yaml",
+    *STANDALONE_HTTPS_ISSUER_ASSETS,
     *KIND_PROVIDER_INDEXES, *KIND_UPSTREAM_ROOTS,
     *(f"{PREREQUISITES}/upstream/{role}.manifest.json" for role in KIND_UPSTREAM if role not in KIND_DIRECT_MANIFESTS),
     *(f"{PREREQUISITES}/upstream/{role}.oci.json" for role in KIND_UPSTREAM if role in KIND_CONVERTED),
@@ -246,7 +249,7 @@ V77_BUILD_REGISTRY_SHA256 = {
     KIND_PKI_INVENTORY: "fc0afb64d6e21599784859ff98d07c58e61ce555213ee0468b93a9f196d95d55",
 }
 V78_BUILD_REGISTRY_SHA256 = {
-    **V77_BUILD_REGISTRY_SHA256,
+    **{path: pin for path, pin in V77_BUILD_REGISTRY_SHA256.items() if path not in STANDALONE_HTTPS_ISSUER_ASSETS},
     "deploy/iori/templates/_database-workload.tpl": "9639d59bb5b3e87c110e3f3ce69c06fd93706b06d6c470d2f4cf0065fd7a33be",
     "deploy/kind-mvp/prerequisites/helm/bao-certificates/files/inventory.yaml": "d09784f78f3beea3a61f778737967e499c9d3b5c1ae2e8fd8b475c1f54dfd7a0",
     "deploy/postgresql/20261205130000_job_ledger.sql": "90109e60277fd35faf1266894c9547a7dcdf3a81c6a08e6505cebc31945f497f",
@@ -1569,7 +1572,7 @@ V78_HELM_REMOVALS = tuple(
         "bao-certificates/tests/render.py",
         "bao-certificates/tests/zot.py",
     )
-)
+) + STANDALONE_HTTPS_ISSUER_ASSETS
 
 V78_HELM_ADDITIONS = (
     *KANAME_NATIVE_ASSETS,

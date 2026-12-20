@@ -330,7 +330,7 @@ V78_PLATFORM_ADDITIONS = (
 def v77_inputs():
     # Recover the sources of the last v77 candidate, including its OpenBao verifier policy.
     previous = archived_inputs(77, {})
-    return checked_inputs(previous, "657d2938b1f550d5dd3bb9c82d839c97378dfdae0aed1140a19fa9a16e365fe0")
+    return checked_inputs(previous, "3ad53bdd659dc332113c0c20423d0b642e8b4bcf8d854fcea7f47bc0647bea93")
 
 
 @cache
@@ -6617,6 +6617,19 @@ class ReleaseComponentsV78Test(ReleaseComponentsFixture):
                                   if p.is_file() and "__pycache__" not in p.parts}, expected)
             self.assertIn(str(base / "Chart.yaml"), v77_inputs())
 
+    def test_managed_https_is_only_installed_by_the_openbao_parent(self):
+        values = "deploy/kind-mvp/prerequisites/managed-https-issuer.yaml"
+        for root in (SCRIPTS.parent, self.bundle):
+            self.assertFalse((root / MANAGED_HTTPS_ISSUER_CHART).exists())
+            self.assertFalse((root / values).exists())
+        self.assertNotIn(values, HELM_INVENTORY["KIND_BUILD_REGISTRY_SHA256"][78])
+        self.assertIn(values, v77_inputs())
+        self.assertIn(f"{MANAGED_HTTPS_ISSUER_CHART}/Chart.yaml", v77_inputs())
+        with tarfile.open(self.bundle / PLATFORM_OPENBAO_CHART, "r:gz") as archive:
+            for template in ("authorization", "guard-certificates", "guard-credentials", "guard-resources", "runtime"):
+                path = f"templates/managed-https-issuer/{template}.yaml"
+                with archive.extractfile(f"iori-openbao/{path}") as packed:
+                    self.assertEqual(packed.read(), (SCRIPTS.parent / "deploy/platform/openbao" / path).read_bytes())
 
     def test_kaname_parent_chart_carries_the_current_iori_authority(self):
         source = (SCRIPTS.parent / "deploy/kaname/iori.iam.yaml").read_bytes()
