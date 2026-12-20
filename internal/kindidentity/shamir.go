@@ -155,7 +155,7 @@ func OpenBaoPostStart(ctx context.Context) error {
 					return err
 				}
 			}
-			anchors, err := bao.prepareKindPKI(ctx, token, profile)
+			anchors, err := bao.prepareKindPKI(ctx, token, profile, nativeJobSigning)
 			if err != nil {
 				return err
 			}

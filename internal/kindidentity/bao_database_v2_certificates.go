@@ -22,6 +22,21 @@ const (
 	databaseAuditClientSPKI     = databaseAuditClientName + ".spki.sha256"
 )
 
+// The migration issuer authenticates to CNPG by common name. This key may
+// rotate independently of the immutable endpoint pins used by the V2 broker.
+var migrationIssuerPostgres = kindPKIRole{
+	name: "openbao-platform-to-iori-postgres-client", namespace: openBaoNamespace, authority: "iori-postgres",
+	commonName: "openbao_platform_controller", databaseUser: true,
+}
+
+func (profile kindPKIProfile) installationRoles(nativeJobs bool) []kindPKIRole {
+	roles := profile.roles()
+	if profile == databaseKindPKIProfile && nativeJobs {
+		roles = append(roles, migrationIssuerPostgres)
+	}
+	return roles
+}
+
 var databaseV2EndpointRoles = [...]kindPKIRole{
 	{name: "openbao-platform-database-server", namespace: "prt-openbao", authority: "backend-servers",
 		dns: []string{"openbao-platform-controller.prt-openbao.svc.cluster.local"}, uri: "spiffe://iori-kind.local/owners/openbao-platform-database"},
@@ -34,19 +49,30 @@ var databaseV2EndpointRoles = [...]kindPKIRole{
 }
 
 func databaseV2EndpointPins(now time.Time, read func(string) ([]byte, error)) (map[string]string, error) {
-	leaves, err := verifyBaoCertificates(databaseV2EndpointRoles[:], now, read)
+	nativeJobs, err := ConfiguredNativeJobs()
+	if err != nil {
+		return nil, err
+	}
+	roles := databaseV2EndpointRoles[:]
+	if nativeJobs {
+		roles = append(roles, migrationIssuerPostgres)
+	}
+	leaves, err := verifyBaoCertificates(roles, now, read)
 	if err != nil {
 		return nil, err
 	}
 	pins := make(map[string]string, len(databaseV2EndpointRoles))
 	seen := make(map[[sha256.Size]byte]bool)
-	for _, role := range databaseV2EndpointRoles {
+	for _, role := range roles {
 		leaf := leaves[role.name]
 		pin := sha256.Sum256(leaf.RawSubjectPublicKeyInfo)
 		if seen[pin] {
 			return nil, errors.New("OpenBao database endpoints share a TLS key")
 		}
 		seen[pin] = true
+		if role.name == migrationIssuerPostgres.name {
+			continue
+		}
 		if role.name == databaseOperatorFenceRole {
 			public, ok := leaf.PublicKey.(ed25519.PublicKey)
 			if !ok || len(public) != ed25519.PublicKeySize || ([ed25519.PublicKeySize]byte)(public) == ([ed25519.PublicKeySize]byte{}) {

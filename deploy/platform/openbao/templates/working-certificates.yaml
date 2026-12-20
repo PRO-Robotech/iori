@@ -25,6 +25,13 @@
       "dns" (list "openbao-native-audit.prt-openbao.svc.cluster.local")
       "uri" "spiffe://iori-kind.local/owners/openbao-native-audit")) -}}
 {{- end -}}
+{{- $migrationIssuer := and $databaseV2 (include "iori.openBaoNativeJobSigning" .) -}}
+{{- if $migrationIssuer -}}
+  {{- $roles = append $roles (dict "name" "openbao-platform-to-iori-postgres-client"
+    "secret" "tls-openbao-platform-to-iori-postgres-client" "authority" "iori-postgres"
+    "port" 8200 "trustSecret" "openbao-serving-ca" "trustKey" "ca.crt" "rotation" "Always"
+    "client" true "commonName" "openbao_platform_controller") -}}
+{{- end -}}
 {{- $verify := "bao-certificates-verify" -}}
 {{- $image := .Values.adapterImage -}}
 {{- if not (and (kindIs "string" $image) (regexMatch `^[^@[:space:]]+@sha256:[a-f0-9]{64}$` $image)) -}}
@@ -116,6 +123,9 @@ spec:
   usages: [digital signature]
   {{- else }}
   usages: [digital signature, {{ ternary "client auth" "server auth" (default false .client) }}]
+  {{- end }}
+  {{- with .commonName }}
+  commonName: {{ . | quote }}
   {{- end }}
   {{- with .dns }}
   dnsNames: {{ . | toJson }}
@@ -231,6 +241,9 @@ spec:
             - {name: IORI_OPENBAO_VERIFY_PUBLIC_TRUST, value: "1"}
             {{- if $databaseV2 }}
             - {name: IORI_OPENBAO_VERIFY_DATABASE_V2, value: "1"}
+            {{- if $migrationIssuer }}
+            - {name: IORI_NATIVE_JOBS, value: "true"}
+            {{- end }}
             {{- end }}
           securityContext:
             allowPrivilegeEscalation: false

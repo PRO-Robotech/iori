@@ -212,7 +212,7 @@ func TestBaoFoundationLimitsRequestsDuringStartup(t *testing.T) {
 			if err := auditBaoFoundation(t.Context(), auditClient, writerClient, unifiedKindPKIProfile); err != nil {
 				t.Fatalf("healthy retry must complete the whole audit: %v", err)
 			}
-			if seen, want := int(reads.Load()), 1+len(baoFoundationAuditRoles(unifiedKindPKIProfile)); seen != want {
+			if seen, want := int(reads.Load()), 1+len(baoFoundationAuditRoles(unifiedKindPKIProfile, false)); seen != want {
 				t.Fatalf("healthy retry sent %d reads, want %d", seen, want)
 			}
 		})

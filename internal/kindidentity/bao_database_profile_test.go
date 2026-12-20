@@ -214,7 +214,7 @@ func TestIoriDatabaseFoundationAddsOnlyDatabaseRolesAndAuditAuthority(t *testing
 		}
 	}
 	var checked []string
-	for _, expected := range baoFoundationAuditRoles(databaseKindPKIProfile) {
+	for _, expected := range baoFoundationAuditRoles(databaseKindPKIProfile, false) {
 		if slices.Contains(audited, expected.role.Name) && !expected.createIfAbsent {
 			checked = append(checked, expected.role.Name)
 		}

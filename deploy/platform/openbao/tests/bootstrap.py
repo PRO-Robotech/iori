@@ -290,6 +290,37 @@ class OpenBaoBootstrapTest(unittest.TestCase):
              "ports": [{"protocol": "UDP", "port": 53}, {"protocol": "TCP", "port": 53}]},
         ])
 
+    def test_migration_reader_uses_a_rotating_client_only_in_the_database_job_profile(self):
+        leaf = "openbao-platform-to-iori-postgres-client"
+        issuer = "bao-" + leaf
+        secret = "tls-" + leaf
+        jobs = ["--set-string", "openbao.server.extraEnvironmentVars.IORI_NATIVE_JOBS=true"]
+        self.assertNotIn(("Certificate", secret), self.render(*jobs))
+        source = self.server.documents["/api/v1/namespaces/prt-trust-manager/configmaps/openbao-trust-source"]
+        source["metadata"]["annotations"]["iori.pro-robotech.io/certificate-profile"] = "iori-database"
+        database = ["--set-string", "certificateProfile=iori-database",
+                    "--set-string", "openbao.server.extraEnvironmentVars.IORI_CERTIFICATE_PROFILE=iori-database"]
+        inactive = self.render(*database)
+        for resource, name in (("Certificate", secret), ("Issuer", issuer), ("ServiceAccount", issuer)):
+            self.assertNotIn((resource, name), inactive)
+        docs = self.render(*database, *jobs)
+        cert = docs["Certificate", secret]["spec"]
+        self.assertEqual(cert["commonName"], "openbao_platform_controller")
+        self.assertEqual(cert["secretName"], secret)
+        self.assertEqual(cert["usages"], ["digital signature", "client auth"])
+        self.assertEqual(cert["privateKey"]["rotationPolicy"], "Always")
+        self.assertEqual(cert["issuerRef"]["name"], issuer)
+        self.assertFalse({"uris", "dnsNames", "ipAddresses"} & cert.keys())
+        vault = docs["Issuer", issuer]["spec"]["vault"]
+        self.assertEqual(vault["path"], "pki-iori-postgres/sign/" + leaf)
+        self.assertEqual(vault["auth"]["kubernetes"]["serviceAccountRef"], {"name": issuer})
+        self.assertIn(issuer, docs["Role", "bao-certificates-tokenrequest"]["rules"][0]["resourceNames"])
+        check = docs["Job", "bao-certificates-verify"]["spec"]["template"]["spec"]
+        self.assertIn({"name": "IORI_NATIVE_JOBS", "value": "true"}, check["containers"][0]["env"])
+        files = next(v["projected"]["sources"] for v in check["volumes"] if v["name"] == "certificates")
+        self.assertEqual([v["secret"] for v in files if v.get("secret", {}).get("name") == secret], [
+            {"name": secret, "items": [{"key": "tls.crt", "path": leaf + ".crt"}]}])
+
     def test_database_jwts_are_projected_only_into_the_platform_controller(self):
         docs = self.render()
         pod = docs["Deployment", CONTROLLER]["spec"]["template"]["spec"]

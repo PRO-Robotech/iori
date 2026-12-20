@@ -136,7 +136,7 @@ func checkNativeFoundation(t *testing.T, binary string, profile kindPKIProfile) 
 	t.Run("Kaname private Agent", func(t *testing.T) {
 		checkOpenBaoKanameAgent(t, ctx, bao, init.Root)
 	})
-	anchors, err = bao.prepareKindPKI(ctx, init.Root, profile)
+	anchors, err = bao.prepareKindPKI(ctx, init.Root, profile, false)
 	if err != nil {
 		t.Fatal(err)
 	}

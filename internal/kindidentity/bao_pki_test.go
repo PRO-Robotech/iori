@@ -39,15 +39,17 @@ func TestPrepareKindPKI(t *testing.T) {
 		profile      kindPKIProfile
 		catalogueLen int
 		issuerCount  int
+		nativeJobs   bool
 	}{
-		{"iori-base", unifiedKindPKIProfile, 29, 26},
-		{"iori-database", databaseKindPKIProfile, 30, 27},
-		{"full", fullKindPKIProfile, 33, 30},
+		{"iori-base", unifiedKindPKIProfile, 29, 26, false},
+		{"iori-database", databaseKindPKIProfile, 30, 27, false},
+		{"iori-database-with-jobs", databaseKindPKIProfile, 30, 27, true},
+		{"full", fullKindPKIProfile, 33, 30, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			steps, want := kindPKIProfileFixture(t, tc.profile)
+			steps, want := kindPKIInstallationFixture(t, tc.profile, tc.nativeJobs)
 			bao, calls := serveKindPKIFixture(t, steps)
-			anchors, err := bao.prepareKindPKI(t.Context(), kindPKITestToken, tc.profile)
+			anchors, err := bao.prepareKindPKI(t.Context(), kindPKITestToken, tc.profile, tc.nativeJobs)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -140,7 +142,7 @@ func TestPrepareKindPKIStopsOnInvalidCA(t *testing.T) {
 			steps, _ := kindPKIFixture(t)
 			tt.edit(steps)
 			bao, calls := serveKindPKIFixture(t, steps[:tt.step+1])
-			anchors, err := bao.prepareKindPKI(t.Context(), kindPKITestToken, unifiedKindPKIProfile)
+			anchors, err := bao.prepareKindPKI(t.Context(), kindPKITestToken, unifiedKindPKIProfile, false)
 			if anchors != nil || err == nil || !strings.Contains(err.Error(), tt.want) {
 				t.Fatal("invalid PKI did not fail closed at the expected step")
 			}
@@ -262,6 +264,11 @@ func kindPKIFixture(t *testing.T) ([]kindPKITestStep, map[string]string) {
 }
 
 func kindPKIProfileFixture(t *testing.T, pkiProfile kindPKIProfile) ([]kindPKITestStep, map[string]string) {
+	t.Helper()
+	return kindPKIInstallationFixture(t, pkiProfile, false)
+}
+
+func kindPKIInstallationFixture(t *testing.T, pkiProfile kindPKIProfile, nativeJobs bool) ([]kindPKITestStep, map[string]string) {
 	t.Helper()
 	now := time.Now().UTC()
 	rootKey := kindPKITestKey(t)
@@ -394,9 +401,13 @@ func kindPKIProfileFixture(t *testing.T, pkiProfile kindPKIProfile) ([]kindPKITe
 		{"iori-cnpg-guard-lease-signing", "prt-cnpg", "iori-signing", "iori-cnpg-guard-lease-signing", []string{}, []string{}},
 		{"iori-cnpg-qualification-capture-signing", "prt-cnpg", "iori-signing", "iori-cnpg-qualification-capture-signing", []string{}, []string{}},
 		{"iori-cnpg-tenant-server", "prt-cnpg", "iori-postgres", "", []string{"iori-*-pg-rw.prt-cnpg.svc"}, []string{}},
+		{"openbao-platform-to-iori-postgres-client", "prt-openbao", "iori-postgres", "openbao_platform_controller", []string{}, []string{}},
 		{"", "", "d5-binding-client", "", nil, nil},
 		{"", "", "operator-client", "", nil, nil},
 	} {
+		if profile.name == "openbao-platform-to-iori-postgres-client" && (!nativeJobs || pkiProfile != databaseKindPKIProfile) {
+			continue
+		}
 		if pkiProfile != databaseKindPKIProfile && (profile.name == "iori-cnpg-tenant-server" || slices.Contains(kindCNPGNativeAuditTestRoles, profile.name) || profile.name == databaseOperatorFenceRole ||
 			profile.name == "openbao-platform-database-server" || profile.name == "openbao-platform-database-client" ||
 			profile.name == "openbao-native-audit-server") {

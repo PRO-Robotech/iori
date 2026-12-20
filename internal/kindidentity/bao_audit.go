@@ -45,8 +45,12 @@ func auditBaoFoundation(ctx context.Context, client, roleWriter *http.Client, pr
 		return fmt.Errorf("OpenBao foundation %s: cas_required must be true", FoundationKVConfigPath)
 	}
 
+	nativeJobs, err := ConfiguredNativeJobs()
+	if err != nil {
+		return err
+	}
 	var problems []error
-	for _, expected := range baoFoundationAuditRoles(profile) {
+	for _, expected := range baoFoundationAuditRoles(profile, nativeJobs) {
 		if ctx.Err() != nil {
 			return errors.Join(append(problems, ctx.Err())...)
 		}
@@ -82,12 +86,15 @@ type baoAuditRole struct {
 	createIfAbsent bool
 }
 
-func baoFoundationAuditRoles(profile kindPKIProfile) []baoAuditRole {
+func baoFoundationAuditRoles(profile kindPKIProfile, nativeJobs bool) []baoAuditRole {
 	var roles []baoAuditRole
 	for _, role := range foundationConsumerRoles() {
 		roles = append(roles, baoAuditRole{role: role, audience: role.Audience(), ttl: FoundationTokenTTLSeconds, createIfAbsent: true})
 	}
 	fixedRoles := []FoundationRole{FoundationProxyReader().Role, foundationOAuthInitializer(), foundationKanameSigning(), authorizationControllerRole()}
+	if nativeJobs {
+		fixedRoles = append(fixedRoles, nativeJobSigningRole())
+	}
 	if profile == databaseKindPKIProfile {
 		fixedRoles = append(fixedRoles, foundationD5LeaseKeyInitializer(), foundationD5LeaseSigner())
 		for _, reader := range databaseV2MaterialReaders {
@@ -97,7 +104,7 @@ func baoFoundationAuditRoles(profile kindPKIProfile) []baoAuditRole {
 	for _, role := range fixedRoles {
 		roles = append(roles, baoAuditRole{role: role, audience: role.Audience(), ttl: FoundationTokenTTLSeconds})
 	}
-	for _, issuer := range profile.roles() {
+	for _, issuer := range profile.installationRoles(nativeJobs) {
 		name := "bao-" + issuer.name
 		role := FoundationRole{Name: name, Namespace: issuer.namespace, ServiceAccount: name}
 		roles = append(roles, baoAuditRole{role: role, audience: "vault://" + role.Namespace + "/" + name, ttl: 60})

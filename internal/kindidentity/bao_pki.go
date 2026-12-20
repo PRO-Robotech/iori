@@ -284,7 +284,7 @@ type kindPKIIssuerData struct {
 
 // prepareKindPKI is part of first initialization, while the initial system
 // token is still available. It returns only the verified public trust anchors.
-func (b baoClient) prepareKindPKI(ctx context.Context, token string, profile kindPKIProfile) (map[string]string, error) {
+func (b baoClient) prepareKindPKI(ctx context.Context, token string, profile kindPKIProfile, nativeJobs bool) (map[string]string, error) {
 	if err := b.mountKindPKI(ctx, token, kindPKIRootMount, kindPKIRootTTL); err != nil {
 		return nil, err
 	}
@@ -307,7 +307,7 @@ func (b baoClient) prepareKindPKI(ctx context.Context, token string, profile kin
 	anchors := map[string]string{"root.crt": rootPEM}
 	keys := map[[sha256.Size]byte]bool{sha256.Sum256(rootCA.RawSubjectPublicKeyInfo): true}
 	issuers := make(map[string]string)
-	for _, role := range profile.roles() {
+	for _, role := range profile.installationRoles(nativeJobs) {
 		mount := "pki-" + role.authority
 		if id := issuers[role.authority]; id != "" {
 			if err := b.configureKindPKILeaf(ctx, token, mount, role, id); err != nil {
