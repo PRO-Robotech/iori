@@ -1,6 +1,10 @@
 {{- if include "iori.kindNativeDatabaseOrders" . -}}
 {{- $q := include "iori.managedCNPGQualification" . | mustFromJson -}}
 {{- $name := "iori-cnpg-material-grants" -}}
+{{- $slots := list -}}
+{{- range $slot := until 16 -}}
+  {{- $slots = append $slots (printf "iori-cnpg-material-slot-%x" $slot) -}}
+{{- end -}}
 {{- $capture := dict "kind" "ServiceAccount" "name" "iori-cnpg-qualification-capture" "namespace" "prt-cnpg" -}}
 {{- $policy := .Files.Get "files/kind/cnpg-material-grants-policy.json" -}}
 {{- if include "iori.kindCNPGMigrationProfile" . | mustFromJson -}}
@@ -23,8 +27,8 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata: {name: {{ $name }}, namespace: prt-cnpg}
 rules:
-  - {apiGroups: [rbac.authorization.k8s.io], resources: [roles, rolebindings], verbs: [get, create, delete]}
-  - {apiGroups: [rbac.authorization.k8s.io], resources: [roles], verbs: [escalate, bind]}
+  - {apiGroups: [rbac.authorization.k8s.io], resources: [roles, rolebindings], resourceNames: {{ $slots | toJson }}, verbs: [get, create, patch, delete]}
+  - {apiGroups: [rbac.authorization.k8s.io], resources: [roles], resourceNames: {{ $slots | toJson }}, verbs: [escalate, bind]}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

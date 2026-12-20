@@ -60,6 +60,16 @@ class KindCNPGMigrationRenderTests(database.KindNativeDatabaseRenderTests):
         self.assertEqual(len(cnpg_config), 3)
         self.assertTrue(all(p["migration"] == expected for p in cnpg_config))
         self.assert_migration_proof(old, active)
+        grant_role = ("Role", "iori-cnpg-material-grants")
+        slots = [f"iori-cnpg-material-slot-{i:x}" for i in range(16)]
+        expected_rules = [
+            {"apiGroups": ["rbac.authorization.k8s.io"], "resources": ["roles", "rolebindings"],
+             "resourceNames": slots, "verbs": ["get", "create", "patch", "delete"]},
+            {"apiGroups": ["rbac.authorization.k8s.io"], "resources": ["roles"],
+             "resourceNames": slots, "verbs": ["escalate", "bind"]},
+        ]
+        self.assertEqual(old[grant_role]["rules"], expected_rules)
+        self.assertEqual(active[grant_role]["rules"], expected_rules)
         self.assertEqual({k for k in old if k[0] in {"Deployment", "Job", "Pod"}},
                          {k for k in active if k[0] in {"Deployment", "Job", "Pod"}})
         self.assertEqual(active[readers]["rules"], old[readers]["rules"] + [

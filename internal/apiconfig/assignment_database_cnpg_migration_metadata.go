@@ -17,7 +17,7 @@ func (p databaseQualificationCaptureEnrollment) bindLocalMigrationMetadata(cnpg 
 	if cnpg.file.Migration == nil {
 		return nil
 	}
-	if !p.ServerMetadata || p.materialGrants == nil || !p.materialGrants.migration || cnpg.migrationMetadata != nil {
+	if !p.ServerMetadata || p.materialGrants == nil || cnpg.migrationMetadata != nil {
 		return dborderowner.ErrInvalid
 	}
 	credential := effectTokenFile(p.DryRunTokenFile, true)
@@ -40,7 +40,8 @@ func (p databaseQualificationCaptureEnrollment) bindLocalMigrationMetadata(cnpg 
 			return empty, dborderowner.ErrDenied
 		}
 		var revision dbordereffect.CNPGMaterialRevision
-		err = p.materialGrants.withOrder(ctx, query.Order, query.Namespace, purpose, func(ctx context.Context) error {
+		err = p.materialGrants.readWithGrant(ctx, cnpgMaterialGrantIntent{order: query.Order, namespace: query.Namespace,
+			purpose: purpose, migration: true}, func(ctx context.Context) error {
 			var err error
 			revision, err = profiles.ReadMigrationSecretMetadata(ctx, query, credential)
 			return err

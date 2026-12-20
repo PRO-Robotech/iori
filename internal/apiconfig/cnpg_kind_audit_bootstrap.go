@@ -228,7 +228,9 @@ func (b cnpgKindAuditBootstrap) open(ctx context.Context) ([]*http.Server, *cnpg
 	a.guard = &cnpgKindGuardService{open: func(ctx context.Context) (*dbordereffect.CNPGGuardWitness, error) {
 		return k.guardWitness(ctx, window, keys)
 	}}
-	installCNPGKindReader(server, a, pins)
+	reader := installCNPGKindReader(server, a, pins)
+	reader.grants = newCNPGMaterialGrants(k, reader.confirmMaterialGrant)
+	a.kindGrants = reader.grants
 	ops := ownerHTTPServer(":18081", nil, cnpgKindAuditTimeout)
 	ops.Handler = http.HandlerFunc(a.serveOps)
 	active = true

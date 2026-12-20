@@ -21,10 +21,10 @@ import (
 )
 
 const (
-	cnpgMigrationMaterialGrantGuardSpecHash = "0562f5096e4340d6d2526836b6a285277fb612e5cec711d47016db6b129ce57a"
+	cnpgMigrationMaterialGrantGuardSpecHash = "3613564b5dc0b237bd12c2976bc57371cb47ba4e2c03244f5873043fd4a62177"
 	cnpgMaterialGrantGuardName              = "iori-cnpg-material-grants"
 	cnpgMaterialGrantGuardVersion           = "admissionregistration.k8s.io/v1"
-	cnpgMaterialGrantGuardSpecHash          = "99b1e3767d6f24d394edad2ed0a235b0624f24b7fb6c3d2f77f0aeac9be3987e"
+	cnpgMaterialGrantGuardSpecHash          = "bbaae7d5e48049ba6f741548ed370efeda6b7648196cb9d64216d8fc25a103eb"
 )
 
 type cnpgMaterialGrantGuardObject struct {
@@ -41,16 +41,18 @@ type cnpgMaterialGrantGuardObject struct {
 	}
 }
 
-func (m *cnpgMaterialGrants) confirmGuard(ctx context.Context, token string, namespace dbordereffect.NamespaceTarget, owner cnpgMaterialGrantOwner) error {
+func (m *cnpgMaterialGrants) confirmGuard(ctx context.Context, token string, namespace dbordereffect.NamespaceTarget,
+	owner cnpgMaterialGrantOwner, actor dbordereffect.WriterIdentity, slot string, migration bool,
+) error {
 	policy, err := m.readGuard(ctx, token, "validatingadmissionpolicies", "ValidatingAdmissionPolicy")
 	if err != nil {
 		return err
 	}
-	template := strings.NewReplacer("'"+namespace.NamespaceUID+"'", "'@NAMESPACE_UID@'", "'"+m.reader.UID+"'", "'@CAPTURE_UID@'")
+	template := strings.NewReplacer("'"+namespace.NamespaceUID+"'", "'@NAMESPACE_UID@'", "'"+actor.UID+"'", "'@CAPTURE_UID@'")
 	normalized, err := jcs.Transform([]byte(template.Replace(string(policy.Spec))))
 	hash := sha256.Sum256(normalized)
 	want := cnpgMaterialGrantGuardSpecHash
-	if m.migration {
+	if migration {
 		want = cnpgMigrationMaterialGrantGuardSpecHash
 	}
 	if err != nil || hex.EncodeToString(hash[:]) != want || policy.Status.TypeChecking == nil ||
@@ -66,7 +68,7 @@ func (m *cnpgMaterialGrants) confirmGuard(ctx context.Context, token string, nam
 	if err != nil || !reflect.DeepEqual(normalized, expected) || binding.Metadata.UID == policy.Metadata.UID {
 		return dborderowner.ErrDenied
 	}
-	return m.probeGuard(ctx, token, namespace.Namespace, owner)
+	return m.probeGuard(ctx, token, namespace.Namespace, slot, owner)
 }
 
 func (m *cnpgMaterialGrants) readGuard(ctx context.Context, token, resource, kind string) (cnpgMaterialGrantGuardObject, error) {
@@ -81,19 +83,19 @@ func (m *cnpgMaterialGrants) readGuard(ctx context.Context, token, resource, kin
 	return object, nil
 }
 
-func (m *cnpgMaterialGrants) probeGuard(ctx context.Context, token, namespace string, owner cnpgMaterialGrantOwner) error {
+func (m *cnpgMaterialGrants) probeGuard(ctx context.Context, token, namespace, slot string, owner cnpgMaterialGrantOwner) error {
 	id, err := uuid.NewRandom()
 	if err != nil {
 		return dborderowner.ErrUnavailable
 	}
 	name := "iori-cnpg-grant-canary-" + id.String()
 	role := cnpgMaterialGrantObject{APIVersion: cnpgMaterialGrantAPIVersion, Kind: "Role",
-		Metadata: cnpgMaterialGrantMeta{Name: name, Namespace: namespace, OwnerReferences: []cnpgMaterialGrantOwner{owner}}}
+		Metadata: cnpgMaterialGrantMeta{Name: slot, Namespace: namespace, OwnerReferences: []cnpgMaterialGrantOwner{owner}}}
 	body, err := json.Marshal(role)
 	if err != nil {
 		return dborderowner.ErrInvalid
 	}
-	raw, code, err := m.exchange(ctx, token, http.MethodPost, cnpgMaterialGrantCollection("roles", namespace)+
+	raw, code, err := m.exchange(ctx, token, http.MethodPatch, cnpgMaterialGrantCollection("roles", namespace)+"/"+slot+
 		"?dryRun=All&fieldManager="+name+"&fieldValidation=Strict", body)
 	var status struct {
 		APIVersion, Kind, Message, Reason string

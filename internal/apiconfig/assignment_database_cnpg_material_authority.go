@@ -117,7 +117,8 @@ func (p databaseQualificationCaptureEnrollment) readMaterial(ctx context.Context
 		return none, err
 	}
 	reply := cnpgMaterialResponse{Request: request}
-	err = p.materialGrants.withOrder(ctx, order, q.Namespace, cnpgMaterialBindingGrant, func(ctx context.Context) error {
+	err = p.materialGrants.readWithGrant(ctx, cnpgMaterialGrantIntent{order: order, namespace: q.Namespace,
+		purpose: cnpgMaterialBindingGrant, migration: cfg.CNPG.file.Migration != nil}, func(ctx context.Context) error {
 		current, err := reader.ReadCurrent(ctx, q)
 		if err != nil {
 			return err

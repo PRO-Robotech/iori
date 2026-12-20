@@ -48,11 +48,5 @@
 {{- end -}}
 
 {{- define "iori.cnpgMigrationMaterialGrantPolicy" -}}
-{{- $policy := . | replace "(tls|material)-read-" "(tls|material|migration|broker|replica)-read-"
-                | replace "g.metadata.name.startsWith('iori-cnpg-tls-read-')" "variables.purpose in ['tls','broker','replica']"
-                | replace "variables.order + '-server-tls'" "variables.order + (variables.purpose == 'tls' ? '-server-tls' : (variables.purpose == 'broker' ? '-migration-broker-tls' : '-replication-tls'))"
-                | replace "variables.order + '-runtime-password'" "variables.order + (variables.purpose == 'migration' ? '-migration-broker-tls' : '-runtime-password')"
-                | mustFromJson -}}
-{{- $_ := set $policy "variables" (append $policy.variables (dict "name" "purpose" "expression" "variables.grant.metadata.name.split('-')[2]")) -}}
-{{- $policy | mustToJson -}}
+{{- . | replace "['tls-read','material-read']" "['tls-read','material-read','migration-read','broker-read','replica-read']" -}}
 {{- end -}}

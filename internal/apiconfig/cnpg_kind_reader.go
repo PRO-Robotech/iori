@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/PRO-Robotech/iori/internal/dbordereffect"
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 )
@@ -30,9 +31,11 @@ type cnpgKindReader struct {
 	mu          sync.Mutex
 	pinned      map[string]string
 	capture     http.Handler
+	grants      *cnpgMaterialGrants
+	grantRead   *AssignmentDatabaseQualificationReadConfig
 }
 
-func installCNPGKindReader(server *http.Server, a *cnpgAuditCutAuthority, local map[string]string) {
+func installCNPGKindReader(server *http.Server, a *cnpgAuditCutAuthority, local map[string]string) *cnpgKindReader {
 	r := &cnpgKindReader{audit: a, local: local, load: func() (map[string]string, error) {
 		return loadProjectedPublicPinValues(kindQualificationCapturePublicMount, kindQualificationCapturePublicPins[:])
 	}, readProfile: func() ([]byte, error) { return readMaterial(cnpgKindAuditProfile+"capture.json", maxConfigSize, false) }}
@@ -53,6 +56,7 @@ func installCNPGKindReader(server *http.Server, a *cnpgAuditCutAuthority, local 
 	server.Protocols = new(http.Protocols)
 	server.Protocols.SetHTTP1(true)
 	server.Handler = r
+	return r
 }
 
 func (r *cnpgKindReader) enrolled() (map[string]string, error) {
@@ -168,7 +172,11 @@ func (r *cnpgKindReader) openCapture(ctx context.Context, pins map[string]string
 		cnpg.file.Kubernetes.NamespaceUID != r.audit.epoch.Namespace.NamespaceUID {
 		return nil, dborderowner.ErrDenied
 	}
-	p.materialGrants, err = newCNPGMaterialGrants(cnpg, p.DryRunTokenFile)
+	if r.grants == nil {
+		return nil, dborderowner.ErrUnavailable
+	}
+	p.materialGrants = r.grants
+	grantRead, err := p.openServerMetadata(r.audit, caller)
 	if err != nil {
 		return nil, err
 	}
@@ -199,6 +207,7 @@ func (r *cnpgKindReader) openCapture(ctx context.Context, pins map[string]string
 			return nil, err
 		}
 	}
+	r.grantRead = &grantRead
 	r.capture = http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		switch req.URL.Path {
 		case assignmentCNPGMaterialPath:
@@ -216,4 +225,51 @@ func (r *cnpgKindReader) openCapture(ctx context.Context, pins map[string]string
 		}
 	})
 	return r.capture, nil
+}
+
+// Confirm uses the same independently authenticated API and SQL/WAL read
+// authorities as the capture path. Its state read never requests a Secret grant.
+func (r *cnpgKindReader) confirmMaterialGrant(ctx context.Context, intent cnpgMaterialGrantIntent,
+	actor dbordereffect.WriterIdentity,
+) (time.Time, error) {
+	r.mu.Lock()
+	config := r.grantRead
+	r.mu.Unlock()
+	if config == nil || config.CNPG.qualificationActor() != actor ||
+		intent.namespace != config.CNPG.namespace(intent.order.Key.Scope, config.Registry.ClusterID) ||
+		intent.migration != (config.CNPG.file.Migration != nil) || !r.audit.armed(ctx) {
+		return time.Time{}, dborderowner.ErrUnavailable
+	}
+	_, state, err := config.open(ctx, intent.order)
+	if err != nil {
+		return time.Time{}, err
+	}
+	defer state.Close()
+	fact, err := state.ReadForMaterialGrant(ctx, intent.order)
+	if err != nil || fact.Namespace != intent.namespace || ctx.Err() != nil {
+		return time.Time{}, dborderowner.ErrDenied
+	}
+	switch intent.purpose {
+	case cnpgMaterialTLSGrant:
+		if fact.Closed {
+			return time.Time{}, dborderowner.ErrDenied
+		}
+	case cnpgMaterialBindingGrant:
+		if !fact.Frozen || fact.Closed {
+			return time.Time{}, dborderowner.ErrDenied
+		}
+	case cnpgMaterialMigrationGrant:
+		if !intent.migration || !fact.Frozen {
+			return time.Time{}, dborderowner.ErrDenied
+		}
+	case cnpgMaterialReplicaGrant, cnpgMaterialBrokerGrant:
+		if !intent.migration || fact.Closed && !fact.Frozen {
+			return time.Time{}, dborderowner.ErrDenied
+		}
+	default:
+		return time.Time{}, dborderowner.ErrDenied
+	}
+	// A closed order can be checked by the existing migration drain, which
+	// uses the machine certificate to revoke PostgreSQL sessions.
+	return state.ValidUntil(), nil
 }

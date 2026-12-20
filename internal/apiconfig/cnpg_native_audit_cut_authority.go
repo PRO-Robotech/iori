@@ -65,6 +65,7 @@ type cnpgAuditCutAuthority struct {
 	guard       *cnpgKindGuardService
 	password    *cnpgKindPasswordWriter
 	kindReady   func(context.Context) bool
+	kindGrants  *cnpgMaterialGrants
 	epoch       dbordereffect.CNPGNativeAuditCoverageEpoch
 	webhookName string
 	signingKey  ed25519.PrivateKey

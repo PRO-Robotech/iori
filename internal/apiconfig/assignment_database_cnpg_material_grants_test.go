@@ -15,10 +15,14 @@ import (
 	"os"
 	"reflect"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/PRO-Robotech/iori/internal/dbordereffect"
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
+	"github.com/PRO-Robotech/iori/internal/kubeobserve"
 	"github.com/PRO-Robotech/iori/internal/store"
 )
 
@@ -31,7 +35,10 @@ const (
 func TestCNPGMaterialNamedGrantsAndRevocation(t *testing.T) {
 	f := newCNPGGrantFixture(t)
 	order, ns := materialGrantTestOrder("preview")
-	err := f.manager.withOrder(t.Context(), order, ns, cnpgMaterialBindingGrant, func(context.Context) error {
+	f.start()
+	err := f.manager.readWithGrant(t.Context(), cnpgMaterialGrantIntent{order: order, namespace: ns, purpose: cnpgMaterialBindingGrant}, func(context.Context) error {
+		f.mu.Lock()
+		defer f.mu.Unlock()
 		if len(f.objects) != 2 {
 			t.Fatal("transient RBAC was not established")
 		}
@@ -50,8 +57,8 @@ func TestCNPGMaterialNamedGrantsAndRevocation(t *testing.T) {
 		}
 		return nil
 	})
-	if err != nil || len(f.objects) != 0 || !strings.Contains(strings.Join(f.operations, ","), "create Role,create RoleBinding,delete RoleBinding,delete Role") {
-		t.Fatalf("grant was not revoked in order: %v %v", f.operations, err)
+	if objects, operations := f.snapshot(); err != nil || objects != 0 || !strings.Contains(operations, "create Role,create RoleBinding,delete RoleBinding,delete Role") {
+		t.Fatalf("grant was not revoked in order: %v %v", operations, err)
 	}
 	other, otherNS := materialGrantTestOrder("production")
 	a, err := dbordereffect.CNPGMaterialTargetForOrder(ns, order)
@@ -62,7 +69,9 @@ func TestCNPGMaterialNamedGrantsAndRevocation(t *testing.T) {
 	if err != nil || a == b || otherNS.NamespaceUID != ns.NamespaceUID {
 		t.Fatal("shared namespace did not produce independently named Environment resources")
 	}
-	err = f.manager.withOrder(t.Context(), other, otherNS, cnpgMaterialTLSGrant, func(context.Context) error {
+	err = f.manager.readWithGrant(t.Context(), cnpgMaterialGrantIntent{order: other, namespace: otherNS, purpose: cnpgMaterialTLSGrant}, func(context.Context) error {
+		f.mu.Lock()
+		defer f.mu.Unlock()
 		for _, object := range f.objects {
 			if object.Kind == "Role" && (len(object.Rules) != 1 || !reflect.DeepEqual(object.Rules[0].Names, []string{b.ClusterName + "-server-tls"})) {
 				t.Fatalf("TLS metadata grant includes foreign access: %+v", object.Rules)
@@ -70,7 +79,7 @@ func TestCNPGMaterialNamedGrantsAndRevocation(t *testing.T) {
 		}
 		return nil
 	})
-	if err != nil || len(f.objects) != 0 {
+	if objects, _ := f.snapshot(); err != nil || objects != 0 {
 		t.Fatalf("TLS metadata grant did not drain: %v", err)
 	}
 }
@@ -78,14 +87,16 @@ func TestCNPGMaterialNamedGrantsAndRevocation(t *testing.T) {
 func TestCNPGMaterialGrantClosesAfterCanceledRead(t *testing.T) {
 	f := newCNPGGrantFixture(t)
 	order, ns := materialGrantTestOrder("preview")
+	f.start()
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	if err := f.manager.withOrder(ctx, order, ns, cnpgMaterialBindingGrant, func(context.Context) error {
+	if err := f.manager.readWithGrant(ctx, cnpgMaterialGrantIntent{order: order, namespace: ns, purpose: cnpgMaterialBindingGrant}, func(context.Context) error {
 		cancel()
 		return context.Canceled
-	}); !errors.Is(err, context.Canceled) || len(f.objects) != 0 {
-		t.Fatalf("cleanup was canceled with the read: %v %v", f.operations, err)
+	}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("the canceled read succeeded: %v", err)
 	}
+	f.awaitObjects(0)
 }
 
 func TestCNPGMaterialGrantRefusesMissingGuardAndForeignOwner(t *testing.T) {
@@ -111,28 +122,165 @@ func TestCNPGMaterialGrantRefusesMissingGuardAndForeignOwner(t *testing.T) {
 			}
 			order, ns := materialGrantTestOrder("preview")
 			if fault == "foreign binding" {
-				target, _ := dbordereffect.CNPGMaterialTargetForOrder(ns, order)
-				foreignOwner := cnpgMaterialGrantOwner{APIVersion: "v1", Kind: "Pod", Name: "foreign", UID: "99999999-9999-4999-8999-999999999999"}
-				_, binding, err := cnpgMaterialGrantObjects(ns.Namespace, cnpgMaterialTLSGrant, target, foreignOwner)
-				if err != nil {
-					t.Fatal(err)
-				}
-				binding.Metadata.UID, binding.Metadata.ResourceVersion = materialTestPodUID, "721"
-				f.objects[cnpgMaterialGrantCollection("rolebindings", ns.Namespace)+"/"+binding.Metadata.Name] = binding
+				f.seed(order, ns, foreignMaterialGrantOwner(), time.Now().Add(4*time.Second), true)
 			}
-			err := f.manager.withOrder(t.Context(), order, ns, cnpgMaterialTLSGrant, func(context.Context) error {
+			f.start()
+			err := f.manager.readWithGrant(t.Context(), cnpgMaterialGrantIntent{order: order, namespace: ns, purpose: cnpgMaterialTLSGrant}, func(context.Context) error {
 				t.Fatal("unsafe native state reached the protected read")
 				return nil
 			})
-			if err == nil || len(f.operations) != 0 {
-				t.Fatalf("unsafe grant mutated Kubernetes: %v %v", f.operations, err)
+			if _, operations := f.snapshot(); err == nil || operations != "" {
+				t.Fatalf("unsafe grant mutated Kubernetes: %v %v", operations, err)
 			}
+
 		})
 	}
 }
 
+func TestCNPGMaterialStartupReapsOrphansAndPreservesAnotherPod(t *testing.T) {
+	f := newCNPGGrantFixture(t)
+	order, ns := materialGrantTestOrder("preview")
+	other, otherNS := materialGrantTestOrder("production")
+	target, _ := dbordereffect.CNPGMaterialTargetForOrder(ns, order)
+	foreign, _ := dbordereffect.CNPGMaterialTargetForOrder(otherNS, other)
+	if target.ClusterName[5] == foreign.ClusterName[5] {
+		t.Fatal("fixture must exercise distinct controller slots")
+	}
+	own := cnpgMaterialGrantOwner{APIVersion: "v1", Kind: "Pod", Name: "capture", UID: materialTestPodUID}
+	f.seed(order, ns, own, time.Now().Add(3*time.Second), true)
+	f.seed(other, otherNS, foreignMaterialGrantOwner(), time.Now().Add(1500*time.Millisecond), true)
+	f.start()
+	f.awaitObjects(2)
+	if _, operations := f.snapshot(); operations != "delete RoleBinding,delete Role" {
+		t.Fatalf("startup touched live foreign RBAC: %s", operations)
+	}
+	// The next reconciliation pass reaps the expired former Pod's grant
+	// even though it never received a read request for either environment.
+	f.awaitObjects(0)
+}
+
+func TestCNPGMaterialTwoControllersNeverAdoptAnotherPodsLease(t *testing.T) {
+	f := newCNPGGrantFixture(t)
+	other := &cnpgMaterialGrants{origin: f.manager.origin, client: f.manager.client,
+		credentials:  projectedMaterialToken(t, foreignMaterialGrantOwner().Name, foreignMaterialGrantOwner().UID),
+		namespaceUID: f.manager.namespaceUID, confirm: f.manager.confirm}
+	for i := range other.slots {
+		other.slots[i] = make(chan *cnpgMaterialGrantAttempt)
+	}
+	f.start()
+	f.startManager(other)
+	order, ns := materialGrantTestOrder("preview")
+	intent := cnpgMaterialGrantIntent{order: order, namespace: ns, purpose: cnpgMaterialTLSGrant}
+	reading := make(chan struct{})
+	finish := make(chan struct{})
+	result := make(chan error, 1)
+	go func() {
+		result <- f.manager.readWithGrant(t.Context(), intent, func(ctx context.Context) error {
+			close(reading)
+			select {
+			case <-finish:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		})
+	}()
+	select {
+	case <-reading:
+	case err := <-result:
+		t.Fatalf("first Pod never opened its own lease: %v", err)
+	}
+	if err := other.readWithGrant(t.Context(), intent, func(context.Context) error {
+		t.Fatal("second Pod accepted a foreign live lease")
+		return nil
+	}); !errors.Is(err, dborderowner.ErrUnavailable) {
+		t.Fatalf("unexpected conflict result: %v", err)
+	}
+	if count, operations := f.snapshot(); count != 2 || operations != "create Role,create RoleBinding" {
+		t.Fatalf("second Pod altered another Pod's live grant: %s", operations)
+	}
+	close(finish)
+	if err := <-result; err != nil {
+		t.Fatal(err)
+	}
+	if err := other.readWithGrant(t.Context(), intent, func(context.Context) error {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		for _, object := range f.objects {
+			if object.Metadata.OwnerReferences[0] != foreignMaterialGrantOwner() {
+				t.Fatalf("unexpected lease owner: %+v", object.Metadata.OwnerReferences)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("second Pod was unable to establish its own fresh grant: %v", err)
+	}
+	f.awaitObjects(0)
+}
+
+func TestCNPGMaterialGrantRequiresIndependentCurrentOrder(t *testing.T) {
+	f := newCNPGGrantFixture(t)
+	f.manager.confirm = func(context.Context, cnpgMaterialGrantIntent, dbordereffect.WriterIdentity) (time.Time, error) {
+		return time.Time{}, dborderowner.ErrDenied
+	}
+	f.start()
+	order, ns := materialGrantTestOrder("preview")
+	err := f.manager.readWithGrant(t.Context(), cnpgMaterialGrantIntent{order: order, namespace: ns, purpose: cnpgMaterialTLSGrant}, func(context.Context) error {
+		t.Fatal("denied order was allowed to use a Secret")
+		return nil
+	})
+	if objects, operations := f.snapshot(); !errors.Is(err, dborderowner.ErrDenied) || objects != 0 || operations != "" {
+		t.Fatalf("denied authority altered Kubernetes: %v %s", err, operations)
+	}
+}
+
+func TestCNPGMaterialGrantRevokesOnIndependentDriftDuringRead(t *testing.T) {
+	f := newCNPGGrantFixture(t)
+	verify := f.manager.confirm
+	var denied atomic.Bool
+	f.manager.confirm = func(ctx context.Context, intent cnpgMaterialGrantIntent, actor dbordereffect.WriterIdentity) (time.Time, error) {
+		if denied.Load() {
+			return time.Time{}, dborderowner.ErrDenied
+		}
+		return verify(ctx, intent, actor)
+	}
+	f.start()
+	order, ns := materialGrantTestOrder("preview")
+	err := f.manager.readWithGrant(t.Context(), cnpgMaterialGrantIntent{order: order, namespace: ns, purpose: cnpgMaterialTLSGrant}, func(ctx context.Context) error {
+		denied.Store(true)
+		<-ctx.Done()
+		return nil
+	})
+	if objects, operations := f.snapshot(); !errors.Is(err, dborderowner.ErrDenied) || objects != 0 {
+		t.Fatalf("withdrawn grant was not closed: %v %s", err, operations)
+	}
+}
+
+func TestCNPGMaterialLostApplyResponseUsesExactReadback(t *testing.T) {
+	f := newCNPGGrantFixture(t)
+	f.fault = "lost apply response"
+	f.start()
+	order, ns := materialGrantTestOrder("preview")
+	called := false
+	err := f.manager.readWithGrant(t.Context(), cnpgMaterialGrantIntent{order: order, namespace: ns, purpose: cnpgMaterialBindingGrant}, func(context.Context) error {
+		called = true
+		return nil
+	})
+	if objects, operations := f.snapshot(); err != nil || !called || objects != 0 ||
+		operations != "create Role,create RoleBinding,delete RoleBinding,delete Role" {
+		t.Fatalf("ambiguous apply was not confirmed and drained: %v %s", err, operations)
+	}
+}
+
+func foreignMaterialGrantOwner() cnpgMaterialGrantOwner {
+	return cnpgMaterialGrantOwner{APIVersion: "v1", Kind: "Pod", Name: "another-capture", UID: "99999999-9999-4999-8999-999999999999"}
+}
+
 type cnpgGrantFixture struct {
 	test       *testing.T
+	mu         sync.Mutex
+	created    map[string]time.Time
+	revision   uint64
 	manager    *cnpgMaterialGrants
 	objects    map[string]cnpgMaterialGrantObject
 	operations []string
@@ -161,27 +309,99 @@ func newCNPGGrantFixture(t *testing.T) *cnpgGrantFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
+	f := &cnpgGrantFixture{test: t, objects: make(map[string]cnpgMaterialGrantObject), created: make(map[string]time.Time),
+		policy: json.RawMessage(strings.NewReplacer("@NAMESPACE_UID@", materialTestNamespaceUID, "@CAPTURE_UID@", materialTestActorUID).Replace(string(policy)))}
+	f.manager = &cnpgMaterialGrants{origin: "https://api.example.test", credentials: projectedMaterialToken(t, "capture", materialTestPodUID),
+		namespaceUID: materialTestNamespaceUID, client: &http.Client{Transport: f},
+		confirm: func(_ context.Context, intent cnpgMaterialGrantIntent, actor dbordereffect.WriterIdentity) (time.Time, error) {
+			if actor.UID != materialTestActorUID || intent.order.Key.Scope != intent.namespace.Scope {
+				return time.Time{}, dborderowner.ErrDenied
+			}
+			return time.Now().Add(time.Minute), nil
+		}}
+	for i := range f.manager.slots {
+		f.manager.slots[i] = make(chan *cnpgMaterialGrantAttempt)
+	}
+	return f
+}
+
+func projectedMaterialToken(t *testing.T, pod, uid string) func(context.Context) (string, error) {
+	t.Helper()
 	projected, err := json.Marshal(map[string]any{
 		"sub": dbordereffect.CNPGQualificationActorUsername,
 		"kubernetes.io": map[string]any{
 			"namespace":      "prt-cnpg",
 			"serviceaccount": map[string]string{"name": cnpgMaterialGrantSA, "uid": materialTestActorUID},
-			"pod":            map[string]string{"name": "capture", "uid": materialTestPodUID},
+			"pod":            map[string]string{"name": pod, "uid": uid},
 		},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	token := "e30." + base64.RawURLEncoding.EncodeToString(projected) + ".c2ln"
-	f := &cnpgGrantFixture{test: t, objects: make(map[string]cnpgMaterialGrantObject),
-		policy: json.RawMessage(strings.NewReplacer("@NAMESPACE_UID@", materialTestNamespaceUID, "@CAPTURE_UID@", materialTestActorUID).Replace(string(policy)))}
-	f.manager = &cnpgMaterialGrants{origin: "https://api.example.test", credentials: func(context.Context) (string, error) { return token, nil },
-		reader:       dbordereffect.WriterIdentity{Username: dbordereffect.CNPGQualificationActorUsername, UID: materialTestActorUID},
-		namespaceUID: materialTestNamespaceUID, client: &http.Client{Transport: f}}
-	for i := range f.manager.slots {
-		f.manager.slots[i] = make(chan struct{}, 1)
+	return func(context.Context) (string, error) { return token, nil }
+}
+
+func (f *cnpgGrantFixture) start() {
+	f.startManager(f.manager)
+}
+
+func (f *cnpgGrantFixture) startManager(manager *cnpgMaterialGrants) {
+	ctx, cancel := context.WithCancel(f.test.Context())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = manager.run(ctx)
+	}()
+	f.test.Cleanup(func() { cancel(); <-done })
+}
+
+func (f *cnpgGrantFixture) snapshot() (int, string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.objects), strings.Join(f.operations, ",")
+}
+
+func (f *cnpgGrantFixture) awaitObjects(want int) {
+	f.test.Helper()
+	ctx, cancel := context.WithTimeout(f.test.Context(), 4*time.Second)
+	defer cancel()
+	for {
+		count, operations := f.snapshot()
+		if count == want {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			f.test.Fatalf("found %d grant objects, wanted %d (%s)", count, want, operations)
+		case <-time.After(10 * time.Millisecond):
+		}
 	}
-	return f
+}
+
+func (f *cnpgGrantFixture) seed(order dborderowner.EffectOrder, ns dbordereffect.NamespaceTarget, owner cnpgMaterialGrantOwner, expires time.Time, pair bool) {
+	f.test.Helper()
+	target, err := dbordereffect.CNPGMaterialTargetForOrder(ns, order)
+	if err != nil {
+		f.test.Fatal(err)
+	}
+	role, binding, err := cnpgMaterialGrantObjects(cnpgMaterialTLSGrant, target.ClusterName, owner,
+		"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", expires)
+	if err != nil {
+		f.test.Fatal(err)
+	}
+	f.save(cnpgMaterialGrantCollection("roles", ns.Namespace)+"/"+role.Metadata.Name, role)
+	if pair {
+		f.save(cnpgMaterialGrantCollection("rolebindings", ns.Namespace)+"/"+binding.Metadata.Name, binding)
+	}
+}
+
+func (f *cnpgGrantFixture) save(path string, grant cnpgMaterialGrantObject) {
+	f.revision++
+	grant.Metadata.UID = fmt.Sprintf("88888888-8888-4888-8888-%012x", f.revision)
+	grant.Metadata.ResourceVersion = fmt.Sprint(f.revision)
+	f.objects[path] = grant
+	f.created[path] = time.Now().UTC().Truncate(time.Second)
 }
 
 func materialGrantTestOrder(environment string) (dborderowner.EffectOrder, dbordereffect.NamespaceTarget) {
@@ -193,14 +413,20 @@ func materialGrantTestOrder(environment string) (dborderowner.EffectOrder, dbord
 }
 
 func (f *cnpgGrantFixture) RoundTrip(request *http.Request) (*http.Response, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	const status = `{"apiVersion":"v1","kind":"Status"}`
 	code, data := http.StatusOK, []byte(status)
 	path := request.URL.Path
 	switch {
 	case strings.HasSuffix(path, "/selfsubjectreviews") && request.Method == "POST":
 		code = http.StatusCreated
-		data = fmt.Appendf(nil, `{"apiVersion":"authentication.k8s.io/v1","kind":"SelfSubjectReview","status":{"userInfo":{"username":%q,"uid":%q,"extra":{"authentication.kubernetes.io/pod-name":["capture"],"authentication.kubernetes.io/pod-uid":[%q]}}}}`,
-			dbordereffect.CNPGQualificationActorUsername, materialTestActorUID, materialTestPodUID)
+		actor, err := kubeobserve.ManagedHTTPSProjectedWriter(strings.TrimPrefix(request.Header.Get("Authorization"), "Bearer "))
+		if err != nil {
+			return nil, err
+		}
+		data = fmt.Appendf(nil, `{"apiVersion":"authentication.k8s.io/v1","kind":"SelfSubjectReview","status":{"userInfo":{"username":%q,"uid":%q,"extra":{"authentication.kubernetes.io/pod-name":[%q],"authentication.kubernetes.io/pod-uid":[%q]}}}}`,
+			actor.Username, actor.UID, actor.PodName, actor.PodUID)
 	case strings.HasSuffix(path, "/selfsubjectaccessreviews") && request.Method == "POST":
 		code = http.StatusCreated
 		var query struct {
@@ -209,7 +435,7 @@ func (f *cnpgGrantFixture) RoundTrip(request *http.Request) (*http.Response, err
 			}
 		}
 		if err := json.NewDecoder(request.Body).Decode(&query); err != nil {
-			f.test.Fatal(err)
+			return nil, err
 		}
 		attrs := query.Spec.ResourceAttributes
 		allowed := false
@@ -236,22 +462,31 @@ func (f *cnpgGrantFixture) RoundTrip(request *http.Request) (*http.Response, err
 	case strings.Contains(path, "/validatingadmissionpolicybindings/"):
 		data = fmt.Appendf(nil, `{"apiVersion":%q,"kind":"ValidatingAdmissionPolicyBinding","metadata":{"name":%q,"generation":1,"uid":"77777777-7777-4777-8777-777777777777","resourceVersion":"11"},"spec":{"policyName":%q,"validationActions":["Deny"]}}`,
 			cnpgMaterialGrantGuardVersion, cnpgMaterialGrantGuardName, cnpgMaterialGrantGuardName)
-	case request.Method == "POST" && request.URL.Query().Get("dryRun") == "All":
+	case request.Method == "PATCH" && request.URL.Query().Get("dryRun") == "All":
 		code = http.StatusForbidden
 		name := request.URL.Query().Get("fieldManager")
 		if f.fault == "wrong canary nonce" {
 			name = "foreign"
 		}
 		data = fmt.Appendf(nil, `{"apiVersion":"v1","kind":"Status","code":403,"reason":"Forbidden","message":"ValidatingAdmissionPolicy 'iori-cnpg-material-grants' denied request: Iori CNPG material grant denied %s"}`, name)
-	case request.Method == "POST":
+	case request.Method == "PATCH":
 		code = http.StatusCreated
 		var grant cnpgMaterialGrantObject
 		if err := json.NewDecoder(request.Body).Decode(&grant); err != nil {
-			f.test.Fatal(err)
+			return nil, err
 		}
-		grant.Metadata.UID, grant.Metadata.ResourceVersion = "88888888-8888-4888-8888-888888888888", "732"
-		f.objects[path+"/"+grant.Metadata.Name] = grant
+		if !strings.HasSuffix(path, "/"+grant.Metadata.Name) || request.Header.Get("Content-Type") != "application/apply-patch+yaml" {
+			return nil, errors.New("grant missing named apply envelope")
+		}
+		if _, exists := f.objects[path]; exists {
+			code = http.StatusConflict
+			break
+		}
+		f.save(path, grant)
 		f.operations = append(f.operations, "create "+grant.Kind)
+		if f.fault == "lost apply response" {
+			return nil, errors.New("lost response after successful apply")
+		}
 	case request.Method == "DELETE":
 		object := f.objects[path]
 		var options struct {
@@ -259,18 +494,25 @@ func (f *cnpgGrantFixture) RoundTrip(request *http.Request) (*http.Response, err
 		}
 		if err := json.NewDecoder(request.Body).Decode(&options); err != nil ||
 			options.Preconditions.UID != object.Metadata.UID || options.Preconditions.ResourceVersion != object.Metadata.ResourceVersion {
-			f.test.Fatal("unsafe DELETE did not select the same UID and revision")
+			return nil, errors.New("unsafe DELETE did not select the same UID and revision")
 		}
 		delete(f.objects, path)
+		delete(f.created, path)
 		f.operations = append(f.operations, "delete "+object.Kind)
 	case request.Method == "GET" && strings.HasPrefix(path, "/apis/"+cnpgMaterialGrantAPIVersion+"/"):
 		if grant, exists := f.objects[path]; exists {
-			data, _ = json.Marshal(grant)
+			raw, _ := json.Marshal(grant)
+			var object map[string]any
+			if err := json.Unmarshal(raw, &object); err != nil {
+				return nil, err
+			}
+			object["metadata"].(map[string]any)["creationTimestamp"] = f.created[path]
+			data, _ = json.Marshal(object)
 		} else {
 			code = http.StatusNotFound
 		}
 	default:
-		f.test.Fatalf("unexpected Kubernetes request %s %s", request.Method, path)
+		return nil, fmt.Errorf("unexpected Kubernetes request %s %s", request.Method, path)
 	}
 	return &http.Response{StatusCode: code, Header: http.Header{"Content-Type": {"application/json"}},
 		Body: io.NopCloser(bytes.NewReader(data)), ContentLength: int64(len(data))}, nil

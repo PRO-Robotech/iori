@@ -31,23 +31,91 @@
       "expression": "request.operation == 'DELETE' ? dyn(oldObject) : dyn(object)"
     },
     {
-      "name": "reserved",
-      "expression": "variables.grant.metadata.name.matches('^iori-cnpg-(tls|material)-read-[0-9a-f]{24}$')"
+      "name": "slot",
+      "expression": "variables.grant.metadata.name.matches('^iori-cnpg-material-slot-[0-9a-f]$')"
+    },
+    {
+      "name": "legacy",
+      "expression": "variables.grant.metadata.name.matches('^iori-cnpg-(tls|material|migration|broker|replica)-read-[0-9a-f]{24}$')"
     },
     {
       "name": "order",
-      "expression": "'iori-' + variables.grant.metadata.name.split('-')[4] + '-pg'"
+      "expression": "has(variables.grant.metadata.annotations) && 'iori.pro-robotech.io/cnpg-order' in variables.grant.metadata.annotations ? variables.grant.metadata.annotations['iori.pro-robotech.io/cnpg-order'] : ''"
+    },
+    {
+      "name": "purpose",
+      "expression": "has(variables.grant.metadata.annotations) && 'iori.pro-robotech.io/cnpg-purpose' in variables.grant.metadata.annotations ? variables.grant.metadata.annotations['iori.pro-robotech.io/cnpg-purpose'] : ''"
+    },
+    {
+      "name": "deadline",
+      "expression": "has(variables.grant.metadata.annotations) && 'iori.pro-robotech.io/cnpg-expires-at' in variables.grant.metadata.annotations ? variables.grant.metadata.annotations['iori.pro-robotech.io/cnpg-expires-at'] : ''"
+    },
+    {
+      "name": "allowedPurpose",
+      "expression": "variables.purpose in ['tls-read','material-read']"
+    },
+    {
+      "name": "slotPurpose",
+      "expression": "variables.purpose in ['tls-read','broker-read','replica-read']"
+    },
+    {
+      "name": "secretSuffix",
+      "expression": "variables.purpose == 'tls-read' ? '-server-tls' : (variables.purpose == 'replica-read' ? '-replication-tls' : (variables.purpose in ['broker-read','migration-read'] ? '-migration-broker-tls' : '-runtime-password'))"
+    },
+    {
+      "name": "capture",
+      "expression": "request.userInfo.username == 'system:serviceaccount:prt-cnpg:iori-cnpg-qualification-capture' && has(request.userInfo.uid) && request.userInfo.uid == '@CAPTURE_UID@'"
+    },
+    {
+      "name": "inNamespace",
+      "expression": "request.namespace == 'prt-cnpg' && namespaceObject != null && dyn(namespaceObject.metadata).uid == '@NAMESPACE_UID@'"
+    },
+    {
+      "name": "active",
+      "expression": "variables.inNamespace && !has(namespaceObject.metadata.deletionTimestamp) && namespaceObject.status.phase == 'Active'"
+    },
+    {
+      "name": "podOwned",
+      "expression": "has(variables.grant.metadata.ownerReferences) && size(variables.grant.metadata.ownerReferences) == 1 && variables.grant.metadata.ownerReferences.all(o, o.apiVersion == 'v1' && o.kind == 'Pod' && o.name != '' && o.uid.matches('^[0-9a-f-]{36}$') && !has(o.controller) && !has(o.blockOwnerDeletion))"
+    },
+    {
+      "name": "podCaller",
+      "expression": "has(request.userInfo.extra) && 'authentication.kubernetes.io/pod-name' in request.userInfo.extra && 'authentication.kubernetes.io/pod-uid' in request.userInfo.extra && size(request.userInfo.extra['authentication.kubernetes.io/pod-name']) == 1 && size(request.userInfo.extra['authentication.kubernetes.io/pod-uid']) == 1"
+    },
+    {
+      "name": "ownPod",
+      "expression": "variables.podCaller && request.userInfo.extra['authentication.kubernetes.io/pod-name'] == [variables.grant.metadata.ownerReferences[0].name] && request.userInfo.extra['authentication.kubernetes.io/pod-uid'] == [variables.grant.metadata.ownerReferences[0].uid]"
+    },
+    {
+      "name": "managed",
+      "expression": "has(variables.grant.metadata.labels) && variables.grant.metadata.labels == {'app.kubernetes.io/managed-by': 'iori-cnpg-qualification-capture'} && (!has(variables.grant.metadata.finalizers) || size(variables.grant.metadata.finalizers) == 0) && variables.podOwned"
+    },
+    {
+      "name": "shape",
+      "expression": "variables.slot && variables.managed && variables.allowedPurpose && variables.order.matches('^iori-[0-9a-f]{24}-pg$') && variables.grant.metadata.name == 'iori-cnpg-material-slot-' + variables.order.substring(5,6) && size(variables.grant.metadata.annotations) == 4 && 'iori.pro-robotech.io/cnpg-lease' in variables.grant.metadata.annotations && variables.grant.metadata.annotations['iori.pro-robotech.io/cnpg-lease'].matches('^[0-9a-f-]{36}$') && variables.deadline.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]{1,9})?Z$')"
+    },
+    {
+      "name": "rules",
+      "expression": "[variables.grant].all(g, request.resource.resource == 'roles' ? has(g.rules) && (variables.slotPurpose ? size(g.rules) == 1 && [g.rules[0]].all(r, r.apiGroups == [''] && r.resources == ['secrets'] && r.resourceNames == [variables.order + variables.secretSuffix] && r.verbs == ['get'] && (!has(r.nonResourceURLs) || size(r.nonResourceURLs) == 0)) : size(g.rules) == 4 && [g.rules[0]].all(r, r.apiGroups == ['postgresql.cnpg.io'] && r.resources == ['clusters'] && r.resourceNames == [variables.order] && r.verbs == ['get'] && (!has(r.nonResourceURLs) || size(r.nonResourceURLs) == 0)) && [g.rules[1]].all(r, r.apiGroups == ['postgresql.cnpg.io'] && r.resources == ['databases'] && r.resourceNames == [variables.order + '-application'] && r.verbs == ['get'] && (!has(r.nonResourceURLs) || size(r.nonResourceURLs) == 0)) && [g.rules[2]].all(r, r.apiGroups == ['postgresql.cnpg.io'] && r.resources == ['databaseroles'] && r.resourceNames == [variables.order + '-runtime'] && r.verbs == ['get'] && (!has(r.nonResourceURLs) || size(r.nonResourceURLs) == 0)) && [g.rules[3]].all(r, r.apiGroups == [''] && r.resources == ['secrets'] && r.resourceNames == [variables.order + variables.secretSuffix] && r.verbs == ['get'] && (!has(r.nonResourceURLs) || size(r.nonResourceURLs) == 0))) : g.roleRef.apiGroup == 'rbac.authorization.k8s.io' && g.roleRef.kind == 'Role' && g.roleRef.name == g.metadata.name && has(g.subjects) && size(g.subjects) == 1 && g.subjects.all(s, s.kind == 'ServiceAccount' && s.name == 'iori-cnpg-qualification-capture' && s.namespace == 'prt-cnpg' && (!has(s.apiGroup) || s.apiGroup == '')))"
+    },
+    {
+      "name": "withinLifetime",
+      "expression": "has(variables.grant.metadata.creationTimestamp) && timestamp(variables.deadline) > timestamp(string(variables.grant.metadata.creationTimestamp)) && timestamp(variables.deadline) <= timestamp(string(variables.grant.metadata.creationTimestamp)) + duration('6s')"
+    },
+    {
+      "name": "exactDelete",
+      "expression": "has(dyn(request.options).preconditions) && dyn(request.options).preconditions.uid == variables.grant.metadata.uid && dyn(request.options).preconditions.resourceVersion == variables.grant.metadata.resourceVersion"
     }
   ],
   "matchConditions": [
     {
       "name": "capture-or-reserved",
-      "expression": "(request.userInfo.username == 'system:serviceaccount:prt-cnpg:iori-cnpg-qualification-capture') || (request.namespace == 'prt-cnpg' && (request.operation == 'DELETE' ? oldObject.metadata.name : object.metadata.name).matches('^iori-cnpg-(tls|material)-read-[0-9a-f]{24}$'))"
+      "expression": "(request.userInfo.username == 'system:serviceaccount:prt-cnpg:iori-cnpg-qualification-capture') || (request.namespace == 'prt-cnpg' && (request.operation == 'DELETE' ? oldObject.metadata.name : object.metadata.name).matches('^iori-cnpg-material-slot-[0-9a-f]$|^iori-cnpg-(tls|material|migration|broker|replica)-read-[0-9a-f]{24}$'))"
     }
   ],
   "validations": [
     {
-      "expression": "(request.namespace == 'prt-cnpg' && namespaceObject != null && dyn(namespaceObject.metadata).uid == '@NAMESPACE_UID@' && !has(namespaceObject.metadata.deletionTimestamp) && namespaceObject.status.phase == 'Active') && variables.reserved && ([variables.grant].all(g, has(g.metadata.labels) && g.metadata.labels == {'app.kubernetes.io/managed-by': 'iori-cnpg-qualification-capture'} && has(g.metadata.annotations) && g.metadata.annotations == {'iori.pro-robotech.io/cnpg-order': variables.order} && (!has(g.metadata.finalizers) || size(g.metadata.finalizers) == 0) && has(g.metadata.ownerReferences) && size(g.metadata.ownerReferences) == 1 && g.metadata.ownerReferences.all(o, o.apiVersion == 'v1' && o.kind == 'Pod' && !has(o.controller) && !has(o.blockOwnerDeletion)))) && [variables.grant].all(g, request.resource.resource == 'roles' ? has(g.rules) && (g.metadata.name.startsWith('iori-cnpg-tls-read-') ? size(g.rules) == 1 && [g.rules[0]].all(r, r.apiGroups == [''] && r.resources == ['secrets'] && r.resourceNames == [variables.order + '-server-tls'] && r.verbs == ['get'] && (!has(r.nonResourceURLs) || size(r.nonResourceURLs) == 0)) : size(g.rules) == 4 && [g.rules[0]].all(r, r.apiGroups == ['postgresql.cnpg.io'] && r.resources == ['clusters'] && r.resourceNames == [variables.order] && r.verbs == ['get'] && (!has(r.nonResourceURLs) || size(r.nonResourceURLs) == 0)) && [g.rules[1]].all(r, r.apiGroups == ['postgresql.cnpg.io'] && r.resources == ['databases'] && r.resourceNames == [variables.order + '-application'] && r.verbs == ['get'] && (!has(r.nonResourceURLs) || size(r.nonResourceURLs) == 0)) && [g.rules[2]].all(r, r.apiGroups == ['postgresql.cnpg.io'] && r.resources == ['databaseroles'] && r.resourceNames == [variables.order + '-runtime'] && r.verbs == ['get'] && (!has(r.nonResourceURLs) || size(r.nonResourceURLs) == 0)) && [g.rules[3]].all(r, r.apiGroups == [''] && r.resources == ['secrets'] && r.resourceNames == [variables.order + '-runtime-password'] && r.verbs == ['get'] && (!has(r.nonResourceURLs) || size(r.nonResourceURLs) == 0))) : g.roleRef.apiGroup == 'rbac.authorization.k8s.io' && g.roleRef.kind == 'Role' && g.roleRef.name == g.metadata.name && has(g.subjects) && size(g.subjects) == 1 && g.subjects.all(s, s.kind == 'ServiceAccount' && s.name == 'iori-cnpg-qualification-capture' && s.namespace == 'prt-cnpg' && (!has(s.apiGroup) || s.apiGroup == ''))) && ((request.operation in ['CREATE','DELETE'] && (request.userInfo.username == 'system:serviceaccount:prt-cnpg:iori-cnpg-qualification-capture' && has(request.userInfo.uid) && request.userInfo.uid == '@CAPTURE_UID@') && (has(request.userInfo.extra) && 'authentication.kubernetes.io/pod-name' in request.userInfo.extra && 'authentication.kubernetes.io/pod-uid' in request.userInfo.extra && request.userInfo.extra['authentication.kubernetes.io/pod-name'] == [variables.grant.metadata.ownerReferences[0].name] && request.userInfo.extra['authentication.kubernetes.io/pod-uid'] == [variables.grant.metadata.ownerReferences[0].uid])) || (request.operation == 'DELETE' && request.userInfo.username in ['system:kube-controller-manager','system:serviceaccount:kube-system:generic-garbage-collector']))",
+      "expression": "variables.inNamespace && ((request.operation == 'DELETE' && request.userInfo.username in ['system:kube-controller-manager','system:serviceaccount:kube-system:generic-garbage-collector'] && variables.managed && (variables.slot || variables.legacy)) || (variables.shape && variables.rules && variables.capture && ((request.operation == 'CREATE' && variables.active && variables.ownPod && variables.withinLifetime) || (request.operation == 'DELETE' && variables.podCaller && variables.exactDelete))))",
       "reason": "Forbidden",
       "message": "Iori CNPG material grant denied",
       "messageExpression": "'Iori CNPG material grant denied ' + (has(dyn(request.options).fieldManager) ? dyn(request.options).fieldManager : '')"

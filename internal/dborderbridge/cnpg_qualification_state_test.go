@@ -6,6 +6,7 @@ package dborderbridge
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -115,6 +116,42 @@ func TestCNPGQualificationStateBindsCurrentTargetAndJournal(t *testing.T) {
 			}
 		})
 	}
+	t.Run("material grant reads the live order without asking for the protected Secret", func(t *testing.T) {
+		scoped := profile
+		scoped.AccountCA = dbordereffect.CNPGAccountCAEnrollment{
+			AccountID: scoped.Namespace.Scope.Address.AccountID, RootDERSHA256: "sha256:" + strings.Repeat("d", 64),
+			CASecret:        dbordereffect.CNPGMaterialItem{Name: "account-server-ca", UID: nativePlanUID(60)},
+			CASecretWriter:  dbordereffect.WriterIdentity{Username: "system:serviceaccount:pki:root-publisher", UID: nativePlanUID(64)},
+			TLSSecretWriter: dbordereffect.WriterIdentity{Username: "system:serviceaccount:cert-manager:issuer", UID: nativePlanUID(65)},
+		}
+		cfg := CNPGQualificationStateConfig{
+			Namespace: scoped.Namespace, ControllerID: bridge.controller, Targets: bridge,
+			ReadProfile: func(context.Context) (dbordereffect.CNPGOrderPlanProfile, error) { return scoped, nil },
+		}
+		target, err := cfg.bindTarget()
+		if err != nil {
+			t.Fatal(err)
+		}
+		journal := dborderowner.QualificationOrder{Accepted: accepted, Frozen: true}
+		reader := &CNPGQualificationStateReader{config: cfg, target: target,
+			readOrder: func(_ context.Context, got dborderowner.EffectOrder) (dborderowner.QualificationOrder, error) {
+				if got != order {
+					t.Fatalf("wanted the exact order, got %+v", got)
+				}
+				return journal, nil
+			}}
+		state, err := reader.ReadForMaterialGrant(t.Context(), order)
+		if err != nil || state.Namespace != cfg.Namespace || state.Accepted != accepted || !state.Frozen || state.TLSSecretUID != "" {
+			t.Fatalf("incorrect material grant basis %+v (%v)", state, err)
+		}
+		if _, err := reader.Read(t.Context(), order); !errors.Is(err, dborderowner.ErrUnavailable) {
+			t.Fatalf("qualification can skip the required TLS Secret UID: %v", err)
+		}
+		journal.Accepted.AssignmentGeneration++
+		if _, err := reader.ReadForMaterialGrant(t.Context(), order); !errors.Is(err, dborderowner.ErrDenied) {
+			t.Fatalf("stale target reached the material grant: %v", err)
+		}
+	})
 	t.Run("confirmed enrollment bounds WAL state", func(t *testing.T) {
 		until := time.Now().Add(time.Minute)
 		var checks, reads int

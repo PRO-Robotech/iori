@@ -183,7 +183,8 @@ func (p databaseQualificationCaptureEnrollment) bindLocalServerMetadata(cnpg *As
 		if p.materialGrants == nil {
 			return profile.ReadServerSecretMetadata(ctx, query, credential)
 		}
-		err = p.materialGrants.withOrder(ctx, query.Order, query.Namespace, cnpgMaterialTLSGrant, func(ctx context.Context) error {
+		err = p.materialGrants.readWithGrant(ctx, cnpgMaterialGrantIntent{order: query.Order, namespace: query.Namespace,
+			purpose: cnpgMaterialTLSGrant, migration: cnpg.file.Migration != nil}, func(ctx context.Context) error {
 			var err error
 			revision, err = profile.ReadServerSecretMetadata(ctx, query, credential)
 			return err

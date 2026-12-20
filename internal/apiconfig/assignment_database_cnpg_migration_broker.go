@@ -213,7 +213,8 @@ func (p databaseQualificationCaptureEnrollment) readMigrationBroker(ctx context.
 			clear(reply.TLSKey)
 		}
 	}()
-	if err := p.materialGrants.withOrder(ctx, order, ns, cnpgMaterialMigrationGrant, func(ctx context.Context) error {
+	if err := p.materialGrants.readWithGrant(ctx, cnpgMaterialGrantIntent{order: order, namespace: ns,
+		purpose: cnpgMaterialMigrationGrant, migration: true}, func(ctx context.Context) error {
 		var err error
 		reply, err = reader.ReadMigrationBrokerPEM(ctx, db, plan, observation, brokerRevision, certificate.LeafDERSHA256)
 		return err
