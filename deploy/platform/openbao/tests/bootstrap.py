@@ -196,7 +196,8 @@ class OpenBaoBootstrapTest(unittest.TestCase):
         role = docs["Role", "bao-certificates-tokenrequest"]
         self.assertEqual(role["rules"], [{
             "apiGroups": [""], "resources": ["serviceaccounts/token"], "verbs": ["create"],
-            "resourceNames": ["bao-openbao-server", "bao-openbao-platform-to-kaname-postgres-client", "bao-managed-https-issuer-server"],
+            "resourceNames": ["bao-openbao-server", "bao-openbao-platform-to-kaname-postgres-client",
+                              "bao-managed-https-issuer-server", "bao-iori-oauth-mint", "bao-kaname-internal"],
         }])
         self.assertEqual(docs["RoleBinding", "bao-certificates-tokenrequest"]["subjects"], [
             {"kind": "ServiceAccount", "name": "cert-manager", "namespace": "prt-cert-manager"},
@@ -214,7 +215,7 @@ class OpenBaoBootstrapTest(unittest.TestCase):
         self.assertEqual(binding["subjects"], [{"kind": "ServiceAccount", "name": controller, "namespace": NAMESPACE}])
         self.assertEqual(docs["ClusterRole", "openbao-public-ca-namespaces"]["rules"], [
             {"apiGroups": [""], "resources": ["namespaces"], "verbs": ["get"],
-             "resourceNames": ["prt-iori", "prt-kaname", "prt-kyverno", "prt-openbao"]},
+             "resourceNames": ["prt-envoy", "prt-iori", "prt-kaname", "prt-kyverno", "prt-openbao"]},
         ])
         guard = docs["ValidatingAdmissionPolicy", "openbao-consumer-cas"]["spec"]
         self.assertEqual(guard["failurePolicy"], "Fail")
@@ -360,9 +361,8 @@ class OpenBaoBootstrapTest(unittest.TestCase):
         self.assertEqual(config["version"], 2)
         origin = config["kubernetes"]["origin"]
         self.assertEqual(origin, "https://172.18.0.2:6443")
-        auth = docs["Job", "openbao-authorization-controller"]["spec"]["template"]["spec"]
-        self.assertEqual(auth["initContainers"][0]["args"][-1], origin)
-        self.assertEqual(auth["containers"][0]["args"][-1], origin)
+        controller, = docs["Deployment", "openbao-platform-controller"]["spec"]["template"]["spec"]["containers"]
+        self.assertEqual(controller["args"], ["openbao-platform-controller", origin])
         self.assertIn({
             "to": [{"ipBlock": {"cidr": "172.18.0.2/32"}}],
             "ports": [{"port": 6443, "protocol": "TCP"}],
@@ -482,52 +482,25 @@ class OpenBaoBootstrapTest(unittest.TestCase):
             "ports": [{"protocol": "TCP", "port": 5432}],
         }, egress)
 
-    def test_openbao_owns_authorization_job_and_waits_before_agent(self):
+    def test_authorization_runs_only_in_the_platform_controller(self):
         docs = self.render()
         name = "openbao-authorization-controller"
-        job = docs["Job", name]
-        self.assertEqual(job["metadata"]["namespace"], NAMESPACE)
-        self.assertNotIn("helm.sh/hook", job["metadata"].get("annotations", {}))
-        self.assertNotIn("activeDeadlineSeconds", job["spec"])
-        account = docs["ServiceAccount", name]
-        self.assertEqual(account["metadata"]["namespace"], NAMESPACE)
-        self.assertFalse(account["automountServiceAccountToken"])
-        agent_config = docs["ConfigMap", name + "-agent"]
-        self.assertEqual(agent_config["metadata"]["namespace"], NAMESPACE)
-        self.assertTrue(agent_config["immutable"])
-
-        template = job["spec"]["template"]
-        pod = template["spec"]
-        self.assertEqual(pod["serviceAccountName"], name)
-        self.assertFalse(pod["automountServiceAccountToken"])
-        self.assertNotIn("activeDeadlineSeconds", pod)
-        wait, agent = pod["initContainers"]
-        controller, = pod["containers"]
-        self.assertEqual(wait["args"], ["wait-openbao-vault-enrollment", "https://172.18.0.2:6443"])
-        self.assertEqual(wait["volumeMounts"], [
-            {"name": "kube-api", "mountPath": "/var/run/iori/kind-identity/kubernetes", "readOnly": True},
-        ])
-        self.assertEqual(agent["name"], "openbao-agent")
-        self.assertEqual(agent["restartPolicy"], "Always")
-        self.assertNotIn("kube-api", {mount["name"] for mount in agent["volumeMounts"]})
-        self.assertEqual(controller["args"], [name, "https://172.18.0.2:6443"])
-        self.assertEqual({mount["name"] for mount in controller["volumeMounts"]},
-                         {"agent-socket", "kube-api", "authorities"})
-        token, = [source["serviceAccountToken"] for volume in pod["volumes"] if volume["name"] == "kube-api"
-                  for source in volume["projected"]["sources"] if "serviceAccountToken" in source]
-        self.assertEqual(token, {"expirationSeconds": 600, "path": "token"})
-
-        policy = docs["NetworkPolicy", name]["spec"]
-        self.assertEqual(policy["podSelector"]["matchLabels"], template["metadata"]["labels"])
-        self.assertEqual(policy["ingress"], [])
-        self.assertEqual(policy["egress"][0], {"to": [{"ipBlock": {"cidr": "172.18.0.2/32"}}],
-                                                "ports": [{"protocol": "TCP", "port": 6443}]})
-        ingress = docs["NetworkPolicy", "openbao-iori-ingress"]["spec"]["ingress"]
-        self.assertIn({"podSelector": {"matchLabels": policy["podSelector"]["matchLabels"]}}, ingress[0]["from"])
-        self.assertNotIn(("ConfigMap", "openbao-iori-projection-cert-profile"), docs)
-        self.assertNotIn(("Role", name), docs)
-        self.assertNotIn(("RoleBinding", name), docs)
+        self.assertFalse([ref for ref in docs if ref[1] in (name, name + "-agent")])
         self.assertFalse([path for path in self.server.requests if "/namespaces/prt-iori/" in path])
+        pod = docs["Deployment", "openbao-platform-controller"]["spec"]["template"]["spec"]
+        self.assertEqual(pod["serviceAccountName"], "openbao-platform-controller")
+        self.assertIs(pod["automountServiceAccountToken"], False)
+        main, = pod["containers"]
+        creds = {"portal-auth", "portal-enrollment"}
+        self.assertLessEqual(creds, {m["name"] for m in main["volumeMounts"] if m.get("readOnly")})
+        for init in pod.get("initContainers", []):
+            self.assertTrue(creds.isdisjoint(m["name"] for m in init.get("volumeMounts", [])))
+        auth, = [v for v in pod["volumes"] if v["name"] == "portal-auth"]
+        tokens = [source["serviceAccountToken"] for source in auth["projected"]["sources"]]
+        self.assertEqual([t["audience"] for t in tokens],
+                         ["iori://kind/openbao-platform-authorization", "iori://kind/openbao-platform-oauth"])
+        self.assertEqual({t["expirationSeconds"] for t in tokens}, {600})
+        self.assertNotIn(("ConfigMap", "openbao-iori-projection-cert-profile"), docs)
 
     def test_rejects_wrong_identity_or_uncertain_bootstrap(self):
         self.render(release="foreign", error="install openbao in prt-openbao")

@@ -50,16 +50,13 @@ RELEASES = {
 }
 
 
-def installation_job(namespace, name, count=1):
-    release, = RELEASES[namespace]
-    return namespace, name, namespace, release, count
-
-
-# Ordinary Jobs may still be running after Helm --wait. Helm records successful
-# post-install hooks separately and deletes their Pods as part of the hook policy.
-INSTALL_JOBS = (
-    installation_job("prt-openbao", "openbao-authorization-controller"),
+RETIRED_INSTALL_JOBS = (
+    "bao-agent-keys", "bao-certificates-verify", "bao-cnpg-profile", "iori-d5-lease-key-initializer",
+    "iori-kind-key-projection", "iori-kind-identity", "iori-kind-admission-client", "iori-api-oauth-",
+    "openbao-authorization-controller", "iori-launch-publisher",
 )
+KANAME_NATIVE_DIGEST = "sha256:02831a23e63c418166b7e61fc0578a29e43682f87bbc83871cea64d34b70d979"
+OPENBAO_AGENT_DIGEST = "sha256:b9418c63e2185157d8ee8689a8a93265d5aadad677d6320156172bd42ad3b10b"
 ALPINE_DIGEST = "sha256:d56c381f961d307a21b3ca004cf1e3910f106644aefb1f43e654c8a56c4fd395"
 # The Kind publication and admin commands pin these Kaname subjects and roles.
 REGISTRATION_READER = "svadb6b252c4ed0dc58f"
@@ -1420,10 +1417,10 @@ def web_probe_metrics(receipt, env, start, end, after):
 
 # Pin the public names, peers and signing roles. The local test derives this
 # digest from both packaged inventories. Installed acceptance needs no YAML parser.
-CERTIFICATE_BINDINGS_SHA256 = "dac4082ae58c26e1a91903d44aa24b734ec43e48da44c884b7535921ac634e43"
+CERTIFICATE_BINDINGS_SHA256 = "41b965af028ca13a5066ef2c23c8e007aa7132533701f0c36637f07baa52aab3"
 
 
-DATABASE_CERTIFICATE_BINDINGS_SHA256 = "d09f5c1171ce4da26b8384116a802e0fc080cb6974342846bbf36748a71d1224"
+DATABASE_CERTIFICATE_BINDINGS_SHA256 = "3d616499731549cf70dc0791c779dda993d53cc75a1975f44de9f5f739ab799d"
 TENANT_DATABASE_ISSUER = ("prt-cnpg", "bao-iori-cnpg-tenant-server")
 
 
@@ -1859,18 +1856,7 @@ PUBLIC_GATEWAY_CONTROLLER = "gateway.envoyproxy.io/prt-envoy"
 PUBLIC_GATEWAY_LABELS = {"app.kubernetes.io/name": PUBLIC_GATEWAY, "app.kubernetes.io/instance": PUBLIC_GATEWAY}
 PUBLIC_GATEWAY_ROUTE_NAMES = {"primary": "iori-api", "registration": "iori-registration-login", "vault": "iori-vault-login"}
 PUBLIC_GATEWAY_INIT_MOUNTS = {
-    "prepare-gateway": {
-        "adapter": ("/var/run/iori/hook", False),
-        "kube-api": ("/var/run/iori/kind-identity/kubernetes", True),
-    },
-    "gateway-oauth": {
-        "adapter": ("/run/iori/hook", True),
-        "enrollment": ("/run/iori/portal-enrollment", True),
-        "kube-api": ("/run/iori/portal-enrollment-kubernetes", True),
-        "agent-auth": ("/run/iori/bao-agent-auth", True),
-        "agent-config": ("/etc/iori/bao-agent", True),
-        "agent-socket": ("/run/iori/bao-agent", False),
-    },
+    "prepare-gateway": {"kube-api": ("/var/run/iori/kind-identity/kubernetes", True)},
 }
 
 
@@ -1951,6 +1937,124 @@ def verify_console_candidate(read, client, registry):
             require(pins == ([notes_env] if group == "containers" else []),
                     "admin Notes source differs from the verified package or import registry")
     return revision, notes_digest
+
+
+def installed_public_map(read, namespace, name, keys, *, keep=False):
+    obj = read("-n", namespace, "get", "configmap", name)
+    meta = installed_object(obj, "v1", "ConfigMap", namespace, name, RELEASES[namespace][0])
+    data = obj.get("data")
+    require(meta.get("resourceVersion") and obj.get("immutable") is True and not obj.get("binaryData")
+            and (not keep or meta["annotations"].get("helm.sh/resource-policy") == "keep")
+            and isinstance(data, dict) and set(data) == set(keys)
+            and all(isinstance(value, str) and value for value in data.values()),
+            f"missing or unsealed controller record {namespace}/{name}")
+    return meta["annotations"], data
+
+
+def verify_platform_keys(read):
+    for ns in ("prt-envoy", "prt-kaname", "prt-iori"):
+        _, data = installed_public_map(read, ns, "bao-agent-keys-state", {"phase", "format"}, keep=True)
+        require(data == {"phase": "ready", "format": "1"}, f"OpenBao application keys pending in {ns}")
+    ann, data = installed_public_map(read, "prt-iori", "iori-d5-lease-key", {"phase", "ed25519"}, keep=True)
+    key = data["ed25519"]
+    require(ann.get("iori.pro-robotech.io/installation-id") == "iori-mvp" and data["phase"] == "ready"
+            and re.fullmatch(r"[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]", key)
+            and ann.get("iori.pro-robotech.io/d5-public-key", key) == key,
+            "invalid D5 lease signing key or installation")
+
+
+def verify_no_installation_jobs(read):
+    # CNPG and the workload controllers legitimately own runtime Jobs.
+    for ns in ("prt-openbao", "prt-envoy", "prt-zot", "prt-kaname", "prt-oci-publish", "prt-iori"):
+        jobs = read("-n", ns, "get", "jobs.batch").get("items")
+        require(isinstance(jobs, list), f"missing Job inventory in {ns}")
+        for job in jobs:
+            meta = job.get("metadata", {})
+            name = meta.get("name")
+            require(meta.get("namespace") == ns and isinstance(name, str) and name
+                    and not name.startswith(RETIRED_INSTALL_JOBS)
+                    and meta.get("annotations", {}).get("meta.helm.sh/release-name") != RELEASES[ns][0],
+                    f"unexpected installation Job in {ns}")
+
+
+def kaname_delivery_hash(data):
+    # Helm mustToJson canonicalizes string maps with Go encoding/json.
+    raw = json.dumps(data, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    for char in "<>&\u2028\u2029":
+        raw = raw.replace(char, f"\\u{ord(char):04x}")
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
+def verify_kaname_publication(read, registry):
+    ns, profile = "prt-kaname", "kaname-model-installation/v1"
+    image = f"{registry}/iori/kaname@{KANAME_NATIVE_DIGEST}"
+    owner_ann, owner = installed_public_map(read, ns, "kaname-publication-owner", {"delivery.json", "migration-version"})
+    db_ann, pin = installed_public_map(read, ns, "kaname-model-database", {"database.json"})
+    pub_ann, pub = installed_public_map(read, ns, "kaname-publication-receipt", {"state.json", "receipt.json"})
+    _, manifests = installed_public_map(read, ns, "kaname-authority-delivery",
+                                        {"iori-controller.iam.yaml", "iori-installation.iam.yaml", "iori.iam.yaml"})
+    _, bootstrap = installed_public_map(read, ns, "bao-certificates-public", {"bootstrap-public.sha256"})
+    _, identity = installed_public_map(read, ns, "iori-kind-identity",
+                                       {"initial-federation.json", "initial-federation.sha256", "signer.kid"})
+    descriptor = console_json_object(owner["delivery.json"])
+    database = console_json_object(pin["database.json"])
+    state = console_json_object(pub["state.json"])
+    receipt = console_json_object(pub["receipt.json"])
+    fingerprint = "sha256:" + hashlib.sha256(owner["delivery.json"].encode()).hexdigest()
+    manifest_hash = kaname_delivery_hash(manifests)
+    head, db_image = descriptor.get("migrationHead"), descriptor.get("databaseImage")
+    require(len(descriptor) == 5 and descriptor.get("profile") == profile and descriptor.get("kanameImage") == image
+            and descriptor.get("manifestSha256") == manifest_hash and isinstance(db_image, str)
+            and re.fullmatch(r"[^@\s]+@sha256:[a-f0-9]{64}", db_image) and head == 20261220130000
+            and owner["migration-version"].strip() == str(head), "unexpected Kaname model inputs")
+    cluster = read("-n", ns, "get", "clusters.postgresql.cnpg.io", "kaname-postgres")
+    meta = installed_object(cluster, "postgresql.cnpg.io/v1", "Cluster", ns, "kaname-postgres", "kaname")
+    spec, status = cluster.get("spec", {}), cluster.get("status", {})
+    initdb = spec.get("bootstrap", {}).get("initdb", {})
+    require(meta.get("resourceVersion") and spec.get("imageName") == db_image and spec.get("enableSuperuserAccess") is False
+            and initdb.get("database") == "kaname" and initdb.get("owner") == "kaname_migrator"
+            and [c.get("status") for c in status.get("conditions", []) if c.get("type") == "Ready"] == ["True"]
+            and status.get("readyInstances", 0) > 0 and re.fullmatch(r"kaname-postgres-[1-9][0-9]*", status.get("currentPrimary", ""))
+            and re.fullmatch(r"-?[1-9][0-9]{0,18}", status.get("systemID", ""))
+            and len(database) == 3 and database.get("clusterUID") == meta["uid"]
+            and database.get("systemIdentifier") == status["systemID"]
+            and re.fullmatch("[1-9][0-9]{0,9}", database.get("databaseOID", ""))
+            and state == {"phase": "sealed", "database": database}, "Kaname receipt does not match live PostgreSQL")
+    delivery = {"profile": profile, "manifestSha256": manifest_hash, "bootstrapPemSha256": bootstrap["bootstrap-public.sha256"],
+                "initialFederationSha256": hashlib.sha256(identity["initial-federation.json"].encode()).hexdigest()}
+    digest = "sha256:" + hashlib.sha256(json.dumps(delivery, separators=(",", ":")).encode()).hexdigest()
+    require(re.fullmatch("[0-9a-f]{64}", delivery["bootstrapPemSha256"])
+            and identity["initial-federation.sha256"] == delivery["initialFederationSha256"]
+            and len(receipt) == 7 and receipt.get("profile") == profile and receipt.get("database") == database
+            and receipt.get("migrationHead") == head and receipt.get("delivery") == delivery
+            and receipt.get("deliveryDigest") == digest, "Kaname receipt differs from the sealed model inputs")
+    origin, active = receipt.get("origin"), receipt.get("active")
+    for revision in (origin, active):
+        require(isinstance(revision, dict) and type(revision.get("revision")) is int and revision["revision"] > 0
+                and re.fullmatch("sha256:[a-f0-9]{64}", revision.get("digest", ""))
+                and re.fullmatch("[a-f0-9]{64}", revision.get("catalogId", "")), "invalid Kaname authority revision")
+    require(len(origin) == 3 and origin["revision"] == 1 and len(active) == 4 and active.get("projectorVersion") == "granteffect/v2"
+            and (active["revision"] > 1 or origin.items() <= active.items()), "Kaname origin or active projection changed")
+    app = read("-n", ns, "get", "deployment.apps", "kaname")
+    meta = installed_object(app, "apps/v1", "Deployment", ns, "kaname", "kaname")
+    template = app.get("spec", {}).get("template", {})
+    for ann in (owner_ann, db_ann, pub_ann, meta["annotations"], template.get("metadata", {}).get("annotations", {})):
+        require(ann.get("kaname.cloud/publication-profile") == profile
+                and ann.get("kaname.cloud/publication-delivery-fingerprint") == fingerprint, "foreign Kaname publication")
+    spec, status = template.get("spec", {}), app.get("status", {})
+    init, main = spec.get("initContainers", []), spec.get("containers", [])
+    replicas = app["spec"].get("replicas", 1)
+    require(meta.get("resourceVersion") and meta.get("generation") and status.get("observedGeneration") == meta["generation"]
+            and replicas >= 1 and all(status.get(k) == replicas for k in ("updatedReplicas", "replicas", "readyReplicas", "availableReplicas"))
+            and spec.get("serviceAccountName") == "kaname" and spec.get("automountServiceAccountToken") is False
+            and [c.get("name") for c in init] == ["openbao-private-agent", "migrate", "publish-model"]
+            and [c.get("name") for c in main] == ["kaname"] and init[0].get("restartPolicy") == "Always"
+            and init[0].get("image", "").endswith("/openbao/openbao:2.7.3@" + OPENBAO_AGENT_DIGEST)
+            and all(c.get("image") == image and not c.get("restartPolicy") for c in [*init[1:], *main])
+            and init[1].get("command") == ["/usr/local/bin/kaname-migrator", "up"]
+            and init[2].get("command") == ["/usr/local/bin/kaname-migrator"]
+            and init[2].get("args", [])[:2] == ["model", "startup"]
+            and main[0].get("command") == ["/usr/local/bin/kaname", "serve"], "unready or foreign Kaname Pod template")
 
 
 def verify_kaname_federation(read):
@@ -2106,7 +2210,7 @@ def verify_public_gateway_pods(read):
         require([container.get("name") for container in init] == list(PUBLIC_GATEWAY_INIT_MOUNTS)
                 and len(init_statuses) == len(init) and {item.get("name") for item in init_statuses} == set(PUBLIC_GATEWAY_INIT_MOUNTS)
                 and all(item.get("state", {}).get("terminated", {}).get("exitCode") == 0 for item in init_statuses),
-                "public gateway installation init containers did not both succeed")
+                "public gateway read-only init did not succeed")
         for container in init:
             verify_public_gateway_mounts(container, PUBLIC_GATEWAY_INIT_MOUNTS[container["name"]])
         containers = pod_spec.get("containers", [])
@@ -2127,7 +2231,13 @@ def verify_public_gateway_pods(read):
         verify_public_gateway_mounts(containers[0], {"gateway": ("/var/run/iori/gateway", True)})
         volumes = pod_spec.get("volumes", [])
         runtime_volumes = [volume for volume in volumes if volume.get("name") == "gateway"]
-        require(len(runtime_volumes) == 1, "public gateway runtime lacks its isolated volume")
+        require(len(runtime_volumes) == 1 and len(volumes) == 2 and {v.get("name") for v in volumes} == {"kube-api", "gateway"},
+                "public gateway does not have exactly two isolated volumes")
+        kube, = [v for v in volumes if v["name"] == "kube-api"]
+        require(kube.get("projected", {}).get("sources") == [
+            {"configMap": {"name": "kube-root-ca.crt", "items": [{"key": "ca.crt", "path": "ca.crt"}]}},
+            {"serviceAccountToken": {"expirationSeconds": 600, "path": "token"}},
+        ], "unexpected gateway API credentials")
         verify_public_gateway_runtime_projection(runtime_volumes[0])
     require(len(pod_uids) == 2, "public gateway Pod identities are not distinct")
 
@@ -2454,10 +2564,10 @@ def verify_trust_manager_identity(pair):
 
 
 def verify_installed_certificates(items, managed=None, *, database=False):
-    counts = {"prt-iori": 37, "prt-kaname": 10, "prt-openbao": 5, "prt-envoy": 4,
+    counts = {"prt-iori": 35, "prt-kaname": 10, "prt-openbao": 7, "prt-envoy": 4,
               "prt-cnpg": 1, "prt-zot": 2, "prt-oci-publish": 2, "prt-observability": 2, "prt-kyverno": 2}
     if database:
-        counts.update({"prt-iori": 51, "prt-cnpg": 9, "prt-openbao": 9})
+        counts.update({"prt-iori": 49, "prt-cnpg": 9, "prt-openbao": 11})
     total = sum(counts.values())
     unbound = {TENANT_DATABASE_ISSUER} if database else set()
     expected_digest = DATABASE_CERTIFICATE_BINDINGS_SHA256 if database else CERTIFICATE_BINDINGS_SHA256
@@ -3005,30 +3115,10 @@ class Acceptance:
                                              "environmentId": env}, "assignment changed scope")
         return result
 
-    def verify_install_jobs(self):
-        deadline = time.monotonic() + 180
-        for namespace, name, owner_namespace, release, count in INSTALL_JOBS:
-            identity = namespace + "/" + name
-            uid = None
-            while True:
-                job = self.read_kube("-n", namespace, "get", "job.batch", name)
-                meta, status = job["metadata"], job.get("status", {})
-                labels, annotations = meta.get("labels", {}), meta.get("annotations", {})
-                require(job.get("kind") == "Job" and meta.get("namespace") == namespace and meta.get("name") == name
-                        and meta.get("uid") and not meta.get("deletionTimestamp") and uid in (None, meta["uid"])
-                        and labels.get("app.kubernetes.io/managed-by") == "Helm"
-                        and annotations.get("meta.helm.sh/release-name") == release
-                        and annotations.get("meta.helm.sh/release-namespace") == owner_namespace
-                        and job["spec"].get("completions") == count, "unexpected installation Job " + identity)
-                uid = meta["uid"]
-                conditions = {c["type"] for c in status.get("conditions", []) if c["status"] == "True"}
-                require(not {"Failed", "FailureTarget"} & conditions, "failed installation Job " + identity)
-                if "Complete" in conditions:
-                    require(status.get("completionTime") and status.get("succeeded") == count
-                            and not status.get("active") and not status.get("terminating"),
-                            "inconsistent completion of installation Job " + identity)
-                    break
-                time.sleep(min(2, seconds_left(deadline, "timed out waiting for installation Job " + identity)))
+    def verify_controller_state(self):
+        verify_no_installation_jobs(self.read_kube)
+        verify_platform_keys(self.read_kube)
+        verify_kaname_publication(self.read_kube, self.registry)
 
     def run(self, context, client, registry, scenario="worker", managed_https_routes=()):
         self.scenario = scenario
@@ -3045,8 +3135,8 @@ class Acceptance:
         actual = {(release["namespace"], release["name"], release["status"]) for release in releases}
         require(len(releases) == len(RELEASES) == 11 and actual == expected, "expected release inventory is not deployed")
         require(all(str(release.get("revision")) == "1" for release in releases), "expected first Helm revisions")
-        self.phase(f"verify {len(INSTALL_JOBS)} completed installation Jobs and their Helm owners")
-        self.verify_install_jobs()
+        self.phase("verify controller-owned OpenBao and Kaname records and the absence of setup Jobs")
+        self.verify_controller_state()
         self.phase("verify the Kaname federation reservation and controller binding")
         verify_kaname_federation(self.read_kube)
         self.phase("check the packaged attach client and the live admin revision and image")

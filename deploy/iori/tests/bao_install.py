@@ -43,7 +43,8 @@ KUBE_SLICE = "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices/kubern
 API_BACKEND = "172.19.0.2"
 API_ORIGIN = f"https://{API_BACKEND}:6443"
 DORMANT_IMAGE = "registry.k8s.io/pause@sha256:278fb9dbcca9518083ad1e11276933a2e96f23de604a3a08cc3c80002767d24c"
-CONTROLLER = "openbao-authorization-controller"
+CONTROLLER = "openbao-platform-controller"
+AUTHORIZATION = "openbao-platform-authorization"
 GATEWAY = "iori-gateway"
 GATEWAY_ACCOUNT = "kacho-iori-gateway"
 PURPOSES = ("primary", "vault", "registration")
@@ -286,15 +287,15 @@ class BaoInstallTests(CNPGMutualTLS):
     def assert_receipt_permissions(self, docs):
         receipts = [f"iori-api-oauth-{purpose}-receipt" for purpose in PURPOSES]
         self.assertEqual(docs["Role", GATEWAY_ACCOUNT]["rules"], [
-            {"apiGroups": [""], "resources": ["configmaps"], "resourceNames": receipts, "verbs": ["get", "update"]},
+            {"apiGroups": [""], "resources": ["configmaps"], "resourceNames": receipts, "verbs": ["get"]},
             {"apiGroups": ["apps"], "resources": ["deployments"], "resourceNames": ["iori-api"], "verbs": ["get"]},
         ])
-        self.assertEqual(docs["Role", CONTROLLER]["rules"], [
+        self.assertEqual(docs["Role", AUTHORIZATION]["rules"], [
             {"apiGroups": [""], "resources": ["configmaps"],
              "resourceNames": ["iori-api-oauth-vault-receipt", "iori-projection-public"], "verbs": ["get"]},
             {"apiGroups": [""], "resources": ["configmaps"], "resourceNames": [PROFILE], "verbs": ["get", "patch"]},
         ])
-        self.assertEqual(docs["RoleBinding", CONTROLLER]["subjects"], [
+        self.assertEqual(docs["RoleBinding", AUTHORIZATION]["subjects"], [
             {"kind": "ServiceAccount", "name": CONTROLLER, "namespace": OPENBAO_NAMESPACE},
         ])
         self.assertNotIn(("Role", "iori-admin-exec"), docs)
@@ -357,20 +358,18 @@ class BaoInstallTests(CNPGMutualTLS):
             ("Deployment", "iori-api", "api"), ("Deployment", "iori-controller", "controller"),
             ("Deployment", "iori-acl-controller", "projection"), ("Deployment", "iori-proxy", "adapter"),
             ("StatefulSet", "iori-admin", "admin"), ("StatefulSet", GATEWAY, "adapter"),
-            ("Job", CONTROLLER, "adapter"),
         ):
             with self.subTest(workload=name):
                 workload = pod(docs, kind, name)
                 self.assertEqual(workload["containers"][0]["image"], IMAGES[image])
                 self.assertFalse(workload["automountServiceAccountToken"])
-                self.assertEqual(docs[kind, name]["metadata"]["namespace"], OPENBAO_NAMESPACE if name == CONTROLLER else NAMESPACE)
-                if name != CONTROLLER:
-                    for volume in workload["volumes"]:
-                        sources = [volume, *volume.get("projected", {}).get("sources", [])]
-                        for source in sources:
-                            self.assertNotEqual(source.get("configMap", {}).get("name"), "bao-certificates-trust")
-                            if source.get("configMap", {}).get("name", "").startswith("trust-"):
-                                self.assertEqual({item["key"] for item in source["configMap"]["items"]}, {"ca.crt"})
+                self.assertEqual(docs[kind, name]["metadata"]["namespace"], NAMESPACE)
+                for volume in workload["volumes"]:
+                    sources = [volume, *volume.get("projected", {}).get("sources", [])]
+                    for source in sources:
+                        self.assertNotEqual(source.get("configMap", {}).get("name"), "bao-certificates-trust")
+                        if source.get("configMap", {}).get("name", "").startswith("trust-"):
+                            self.assertEqual({item["key"] for item in source["configMap"]["items"]}, {"ca.crt"})
 
         api = pod(docs, "Deployment", "iori-api")
         hcl = self.assert_key_agent(docs, api, "iori-reader")
@@ -425,19 +424,17 @@ class BaoInstallTests(CNPGMutualTLS):
 
         gateway = pod(docs, "StatefulSet", GATEWAY)
         self.assertEqual(gateway["serviceAccountName"], GATEWAY_ACCOUNT)
-        prepare, bootstrap = gateway["initContainers"]
+        prepare, = gateway["initContainers"]
         self.assertEqual(prepare["args"], ["prepare-gateway", API_ORIGIN])
-        self.assertEqual((prepare["image"], bootstrap["image"]), (IMAGES["adapter"], OPENBAO_IMAGE))
-        self.assertEqual(bootstrap["args"], ["gateway-oauth"])
-        self.assertNotIn("restartPolicy", bootstrap)
+        self.assertEqual(prepare["image"], IMAGES["adapter"])
+        self.assertEqual(prepare["volumeMounts"], [
+            {"name": "kube-api", "mountPath": "/var/run/iori/kind-identity/kubernetes", "readOnly": True}])
         serve, = gateway["containers"]
         self.assertEqual(serve["args"], ["public-gateway"])
         self.assertEqual(serve["volumeMounts"], [
             {"name": "gateway", "mountPath": "/var/run/iori/gateway", "readOnly": True},
         ])
-        self.assertEqual(set(secret_sources(gateway, "enrollment")), {
-            "tls-iori-bootstrap-to-kaname-client", "tls-iori-oauth-bootstrap-to-kaname-client",
-        })
+        self.assertEqual(set(volumes(gateway)), {"kube-api", "gateway"})
         self.assertEqual(secret_sources(gateway, "gateway"), {
             f"tls-iori-gateway-{role}": [{"key": "tls.crt", "path": f"{peer}.crt"},
                                          {"key": "tls.key", "path": f"{peer}.key"}]
@@ -450,20 +447,9 @@ class BaoInstallTests(CNPGMutualTLS):
         self.assertIn("tls-iori-acl-controller-to-openbao-metadata-client", secret_sources(acl, "material"))
         self.assertEqual(volumes(acl)["openbao-readback"]["configMap"]["name"], PROFILE)
         self.assertFalse(docs["ConfigMap", PROFILE].get("data"))
-        auditor = pod(docs, "Job", CONTROLLER)
-        agent, = auditor["initContainers"]
-        self.assertEqual((agent["name"], agent["restartPolicy"]), ("openbao-agent", "Always"))
-        self.assertEqual(agent["image"], OPENBAO_IMAGE)
-        self.assertEqual(auditor["serviceAccountName"], CONTROLLER)
-        controller, = auditor["containers"]
-        self.assertEqual(controller["args"], [CONTROLLER, API_ORIGIN])
-        api_routes = [rule for rule in docs["NetworkPolicy", CONTROLLER]["spec"]["egress"]
-                      if any("ipBlock" in target for target in rule["to"])]
-        self.assertEqual(api_routes, [{"to": [{"ipBlock": {"cidr": f"{API_BACKEND}/32"}}],
-                                      "ports": [{"protocol": "TCP", "port": 6443}]}])
-        self.assertEqual(volumes(auditor)["agent-auth"]["projected"]["sources"], [
-            {"serviceAccountToken": {"audience": f"iori://kind/{CONTROLLER}", "expirationSeconds": 600, "path": "token"}},
-        ])
+        self.assertNotIn(("ServiceAccount", CONTROLLER), docs)
+        self.assertEqual(docs["RoleBinding", "openbao-platform-oauth"]["subjects"], [
+            {"kind": "ServiceAccount", "name": CONTROLLER, "namespace": OPENBAO_NAMESPACE}])
 
         proxy = pod(docs, "Deployment", "iori-proxy")
         self.assert_key_agent(docs, proxy, "iori-proxy-reader")
@@ -524,7 +510,7 @@ class BaoInstallTests(CNPGMutualTLS):
             ("Deployment", "iori-api"), ("Deployment", "iori-controller"), ("Deployment", "iori-acl-controller"),
             ("Deployment", "iori-proxy"), ("StatefulSet", "iori-admin"), ("StatefulSet", GATEWAY),
         })
-        self.assertEqual({name for kind, name in docs if kind == "Job"}, {CONTROLLER})
+        self.assertEqual({name for kind, name in docs if kind == "Job"}, set())
         gateway = docs["StatefulSet", GATEWAY]["spec"]
         self.assertEqual((gateway["replicas"], gateway["podManagementPolicy"]), (2, "OrderedReady"))
         pod = docs["Deployment", "iori-proxy"]["spec"]["template"]

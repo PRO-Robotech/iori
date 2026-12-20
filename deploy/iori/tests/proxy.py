@@ -1647,31 +1647,12 @@ data:
         self.assertIn("!has(oldObject.spec.ingress) || size(oldObject.spec.ingress) == 0", conditions)
         self.assertIn("object.spec.ingress[0].ports[0].port == 5432", conditions)
 
-    def test_openbao_authorization_controller_mounts_its_kubernetes_credentials(self):
+    def test_authorization_reuses_the_platform_identity_without_a_setup_pod(self):
         docs = self.render(self.install_vault_fixture(), release="iori")
-        name = "openbao-authorization-controller"
-        job = docs["Job", name]
-        self.assertEqual(job["metadata"]["namespace"], "prt-openbao")
-        pod = job["spec"]["template"]["spec"]
-        self.assertFalse(pod["automountServiceAccountToken"])
-        self.assertEqual(pod["serviceAccountName"], name)
-        agent, = pod["initContainers"]
-        controller, = pod["containers"]
-        self.assertEqual(agent["restartPolicy"], "Always")
-        self.assertEqual(controller["args"], [name, "https://10.96.0.1:443"])
-        mounts = {item["name"]: item for item in controller["volumeMounts"]}
-        self.assertEqual(mounts["kube-api"], {"name": "kube-api", "mountPath": "/var/run/iori/kind-identity/kubernetes",
-                                             "readOnly": True})
-        self.assertTrue(mounts["agent-socket"]["readOnly"])
-        self.assertNotIn("agent-auth", mounts)
-        volumes = {volume["name"]: volume for volume in pod["volumes"]}
-        self.assertEqual(volumes["kube-api"]["projected"]["sources"], [
-            {"configMap": {"name": "kube-root-ca.crt", "items": [{"key": "ca.crt", "path": "ca.crt"}]}},
-            {"serviceAccountToken": {"expirationSeconds": 600, "path": "token"}},
-        ])
-        self.assertEqual(volumes["agent-auth"]["projected"]["sources"], [
-            {"serviceAccountToken": {"audience": f"iori://kind/{name}", "expirationSeconds": 600, "path": "token"}},
-        ])
+        self.assertFalse([ref for ref in docs if ref[1].startswith("openbao-authorization-controller")])
+        self.assertEqual(docs["RoleBinding", "openbao-platform-authorization"]["subjects"], [
+            {"kind": "ServiceAccount", "name": "openbao-platform-controller", "namespace": "prt-openbao"}])
+        self.assertNotIn(("ServiceAccount", "openbao-platform-controller"), docs)
 
     def test_one_iori_release_serves_vault_proof_after_genesis_and_keeps_acl_separate(self):
         values = self.install_vault_fixture()
@@ -1683,7 +1664,7 @@ data:
         self.assertNotIn(("NetworkPolicy", proof), docs)
         self.assertIn(("StatefulSet", "iori-gateway"), docs)
         self.assertEqual({name for kind, name in docs if kind in {"Pod", "Job", "CronJob"}},
-                         {"openbao-authorization-controller"})
+                         set())
         template = docs["Deployment", "iori-proxy"]["spec"]["template"]
         pod = template["spec"]
         selector = {"app.kubernetes.io/name": "iori-proxy", "app.kubernetes.io/instance": "iori-proxy",
@@ -1895,7 +1876,7 @@ data:
         self.assertIn(("Deployment", "iori-acl-controller"), native_docs)
         self.assertIn(("StatefulSet", "iori-gateway"), native_docs)
         self.assertEqual({name for kind, name in native_docs if kind in {"Job", "CronJob", "Pod"}},
-                         {"openbao-authorization-controller"})
+                         set())
         human_docs = native_docs
         projected = json.loads(human_docs["ConfigMap", "iori-api-config"]["data"]["config.json"])
         self.assertEqual(projected["vaultProjectionAuthority"]["humanProjection"], {
@@ -1912,7 +1893,7 @@ data:
         self.assertEqual(writer["humanPrimaryClientIdFile"], "/run/iori/vault-projection-reconcile/human-primary-client-id")
         self.assertIn({"configMap": {"name": "iori-api-oauth-primary-receipt",
                                   "items": [{"key": "client-id", "path": "human-primary-client-id"}]}}, sources)
-        self.assertEqual(human_docs["Role", "openbao-authorization-controller"]["rules"], [
+        self.assertEqual(human_docs["Role", "openbao-platform-authorization"]["rules"], [
             {"apiGroups": [""], "resources": ["configmaps"], "verbs": ["get"],
              "resourceNames": ["iori-api-oauth-vault-receipt", "iori-projection-public"]},
             {"apiGroups": [""], "resources": ["configmaps"], "verbs": ["get", "patch"],

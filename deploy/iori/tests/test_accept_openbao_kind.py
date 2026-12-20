@@ -52,7 +52,8 @@ def installed_profile():
             vault = {"path": f"pki-{cert['authority']}/sign/{role}", "auth": {"kubernetes": {
                 "mountPath": "/v1/auth/k8s-kind", "role": issuer, "serviceAccountRef": {"name": issuer}}}}
             names = {k: cert[k] for k in ("commonName", "dnsNames", "ipAddresses", "uris") if k in cert}
-            add(ns, issuer, {"vault": vault}, name, secretName=secret, usages=usages, **names)
+            target = "prt-openbao" if ns == "prt-iori" and role in ("iori-oauth-mint", "kaname-internal") else ns
+            add(target, issuer, {"vault": vault}, name, secretName=secret, usages=usages, **names)
     listener = bootstrap["prt-openbao"]["listeners"]["openbao"]
     add("prt-openbao", "iori-kind-selfsigned", {"selfSigned": {}}, "tls-openbao-bootstrap-ca",
         commonName="openbao-ca", isCA=True, secretName="iori-kind-openbao-ca",
@@ -321,9 +322,9 @@ class CertificateInventoryTest(unittest.TestCase):
         system = acceptance.verify_installed_certificates(self.items)
         leaves = [obj for obj in system if obj["kind"] == "Certificate"]
         self.assertEqual(len(leaves), 65)
-        self.assertEqual(sum(obj["metadata"]["namespace"] == "prt-iori" for obj in leaves), 37)
+        self.assertEqual(sum(obj["metadata"]["namespace"] == "prt-iori" for obj in leaves), 35)
         self.assertEqual(sum(obj["metadata"]["namespace"] == "prt-kaname" for obj in leaves), 10)
-        self.assertEqual(sum(obj["metadata"]["namespace"] == "prt-openbao" for obj in leaves), 5)
+        self.assertEqual(sum(obj["metadata"]["namespace"] == "prt-openbao" for obj in leaves), 7)
         reader, = [obj for obj in leaves if obj["metadata"]["name"] == "tls-openbao-platform-to-kaname-postgres-client"]
         self.assertEqual(reader["metadata"]["namespace"], "prt-openbao")
         self.assertEqual(reader["spec"]["commonName"], "kaname_publication_reader")
@@ -562,16 +563,7 @@ class PublicGatewayTest(unittest.TestCase):
                 "serviceAccountName": "kacho-iori-gateway", "automountServiceAccountToken": False,
                 "initContainers": [
                     {"name": "prepare-gateway", "volumeMounts": [
-                        mount("adapter", "/var/run/iori/hook"),
                         mount("kube-api", "/var/run/iori/kind-identity/kubernetes", True),
-                    ]},
-                    {"name": "gateway-oauth", "volumeMounts": [
-                        mount("adapter", "/run/iori/hook", True),
-                        mount("enrollment", "/run/iori/portal-enrollment", True),
-                        mount("kube-api", "/run/iori/portal-enrollment-kubernetes", True),
-                        mount("agent-config", "/etc/iori/bao-agent", True),
-                        mount("agent-auth", "/run/iori/bao-agent-auth", True),
-                        mount("agent-socket", "/run/iori/bao-agent"),
                     ]},
                 ],
                 "containers": [{"name": "iori-gateway", "args": ["public-gateway"],
@@ -590,6 +582,9 @@ class PublicGatewayTest(unittest.TestCase):
                     source("secret", "tls-iori-gateway-to-kaname-login-client", **{"tls.crt": "login.crt", "tls.key": "login.key"}),
                     source("configMap", "iori-api-oauth-primary-receipt", **{"client-id": "primary.id"}),
                     source("configMap", "iori-api-oauth-registration-receipt", **{"client-id": "registration.id"}),
+                ]}}, {"name": "kube-api", "projected": {"sources": [
+                    source("configMap", "kube-root-ca.crt", **{"ca.crt": "ca.crt"}),
+                    {"serviceAccountToken": {"expirationSeconds": 600, "path": "token"}},
                 ]}}],
             })
             pod["metadata"]["labels"].update(labels, **{"controller-revision-hash": "gateway-2"})
@@ -598,7 +593,7 @@ class PublicGatewayTest(unittest.TestCase):
             ]
             pod["status"] = {"phase": "Running", "conditions": [{"type": kind, "status": "True"} for kind in ("Ready", "Initialized")],
                              "initContainerStatuses": [{"name": name, "state": {"terminated": {"exitCode": 0}}}
-                                                       for name in ("prepare-gateway", "gateway-oauth")],
+                                                       for name in ("prepare-gateway",)],
                              "containerStatuses": [{"name": "iori-gateway", "state": {"running": {}}, "ready": True}]}
             pods.append(pod)
         selector = "app.kubernetes.io/name=iori-gateway,app.kubernetes.io/instance=iori-gateway"
@@ -686,7 +681,10 @@ class PublicGatewayTest(unittest.TestCase):
         for fault, expected in (
             (lambda: self.sts["status"].update(readyReplicas=1), "ready replicas"),
             (lambda: self.pods[1]["metadata"]["ownerReferences"][0].update(uid="foreign"), "foreign owner"),
-            (lambda: self.pods[1]["status"]["initContainerStatuses"][1]["state"]["terminated"].update(exitCode=1), "did not both succeed"),
+            (lambda: self.pods[1]["status"]["initContainerStatuses"][0]["state"]["terminated"].update(exitCode=1), "did not succeed"),
+            (lambda: self.pods[1]["spec"]["initContainers"].append({"name": "gateway-oauth"}), "did not succeed"),
+            (lambda: self.pods[0]["spec"]["volumes"].append({"name": "enrollment"}), "two isolated volumes"),
+            (lambda: self.pods[1]["spec"]["volumes"][1]["projected"]["sources"].pop(), "API credentials"),
             (lambda: self.pods[1]["spec"].update(automountServiceAccountToken=True), "exposes installation credentials"),
             (lambda: self.pods[0]["spec"]["containers"][0]["volumeMounts"].append({"name": "agent-auth"}), "unexpected volume access"),
             (lambda: self.pods[0]["spec"]["volumes"][0]["projected"]["sources"].append({"serviceAccountToken": {}}), "unexpected credentials"),
@@ -5294,41 +5292,82 @@ print(json.dumps({"status": "verified", "next": "synthetic next command"}), flus
 
 class AcceptanceInputTest(unittest.TestCase):
     @staticmethod
-    def completed_jobs():
-        return [
-            {"kind": "Job", "metadata": {"name": name, "namespace": ns, "uid": ns + "/" + name,
-              "labels": {"app.kubernetes.io/managed-by": "Helm"},
-              "annotations": {"meta.helm.sh/release-name": release, "meta.helm.sh/release-namespace": owner}},
-             "spec": {"completions": count}, "status": {"succeeded": count, "completionTime": "2026-12-17T19:01:00Z",
-              "conditions": [{"type": "Complete", "status": "True"}]}}
-            for ns, name, owner, release, count in acceptance.INSTALL_JOBS
-        ]
+    def key_receipts():
+        records = {}
+        names = [(ns, "bao-agent-keys-state") for ns in ("prt-envoy", "prt-iori", "prt-kaname")]
+        for ns, name in names + [("prt-iori", "iori-d5-lease-key")]:
+            meta = {"namespace": ns, "name": name, "resourceVersion": "2", "uid": "a40616d3-3170-4d91-8dfa-72e928801606",
+                    "annotations": {"meta.helm.sh/release-name": acceptance.RELEASES[ns][0],
+                                    "meta.helm.sh/release-namespace": ns, "helm.sh/resource-policy": "keep"},
+                    "labels": {"app.kubernetes.io/managed-by": "Helm"}}
+            data = {"phase": "ready", "format": "1"}
+            if name == "iori-d5-lease-key":
+                meta["annotations"]["iori.pro-robotech.io/installation-id"] = "iori-mvp"
+                data = {"phase": "ready", "ed25519": base64.urlsafe_b64encode(bytes(range(32))).decode().rstrip("=")}
+            records[("-n", ns, "get", "configmap", name)] = {
+                "kind": "ConfigMap", "apiVersion": "v1", "metadata": meta, "immutable": True, "data": data,
+            }
+        return records
 
-    def test_install_jobs_reject_failure_target_foreign_owner_and_partial_completion(self):
-        self.assertEqual(len(acceptance.INSTALL_JOBS), 1)
-        self.assertEqual(len(acceptance.RELEASES), 11)
-        self.assertEqual(len({(ns, job) for ns, job, *_ in acceptance.INSTALL_JOBS}), 1)
-        for ns, _, owner, release, _ in acceptance.INSTALL_JOBS:
-            self.assertEqual(owner, ns)
-            self.assertEqual(acceptance.RELEASES[ns], (release,))
-        for fault in ("Failed", "FailureTarget", "changed release", "missing completion", "active", "partial"):
+    def test_platform_key_receipts_require_immutable_ready_state_and_exact_helm_owner(self):
+        records = self.key_receipts()
+        read = Mock(side_effect=lambda *args: records[args])
+        acceptance.verify_platform_keys(read)
+        self.assertCountEqual([call(*args) for args in records], read.call_args_list)
+        for key in records:
+            for fault in ("foreign", "pending", "mutable", "deleting", "binary", "extra", "no-keep", "missing-version"):
+                with self.subTest(key=key, fault=fault):
+                    records = self.key_receipts()
+                    obj = records[key]
+                    meta = obj["metadata"]
+                    if fault == "foreign":
+                        meta["annotations"]["meta.helm.sh/release-name"] = "other"
+                    elif fault == "pending":
+                        obj["data"]["phase"] = "pending"
+                    elif fault == "mutable":
+                        obj["immutable"] = False
+                    elif fault == "deleting":
+                        meta["deletionTimestamp"] = "2026-12-20T00:00:00Z"
+                    elif fault == "binary":
+                        obj["binaryData"] = {"opaque": "Yg=="}
+                    elif fault == "extra":
+                        obj["data"]["unexpected"] = "extra"
+                    elif fault == "no-keep":
+                        del meta["annotations"]["helm.sh/resource-policy"]
+                    else:
+                        del meta["resourceVersion"]
+                    with self.assertRaises(acceptance.AcceptanceFailure):
+                        acceptance.verify_platform_keys(read)
+        for fault in ("installation", "pin", "noncanonical", "wrong-size"):
             with self.subTest(fault=fault):
-                jobs = self.completed_jobs()
-                job = jobs[-1] if fault == "partial" else jobs[0]
-                if fault in ("Failed", "FailureTarget"):
-                    job["status"]["conditions"].append({"type": fault, "status": "True"})
-                elif fault == "changed release":
-                    job["metadata"]["annotations"]["meta.helm.sh/release-namespace"] = "prt-iori"
-                elif fault == "missing completion":
-                    del job["status"]["completionTime"]
-                elif fault == "active":
-                    job["status"]["active"] = 1
+                records = self.key_receipts()
+                obj = records["-n", "prt-iori", "get", "configmap", "iori-d5-lease-key"]
+                ann = obj["metadata"]["annotations"]
+                if fault == "installation":
+                    ann["iori.pro-robotech.io/installation-id"] = "other"
+                elif fault == "pin":
+                    ann["iori.pro-robotech.io/d5-public-key"] = "A" * 43
                 else:
-                    job["status"]["succeeded"] = job["spec"]["completions"] - 1
-                runner = acceptance.Acceptance()
-                runner.read_kube = Mock(side_effect=jobs)
-                with self.assertRaisesRegex(acceptance.AcceptanceFailure, "installation Job"):
-                    runner.verify_install_jobs()
+                    obj["data"]["ed25519"] = "B" * (43 if fault == "noncanonical" else 42)
+                with self.assertRaises(acceptance.AcceptanceFailure):
+                    acceptance.verify_platform_keys(read)
+
+    def test_setup_jobs_rejected_without_rejecting_cnpg_or_workload_jobs(self):
+        def read(flag, ns, action, resource):
+            self.assertEqual((flag, action, resource), ("-n", "get", "jobs.batch"))
+            return {"items": [{"metadata": {"name": name, "namespace": ns, "annotations": ann}}]}
+
+        name, ann = "kaname-postgres-1-initdb", {}
+        acceptance.verify_no_installation_jobs(read)
+        name = "iori-workload-backup"
+        acceptance.verify_no_installation_jobs(read)
+        for prefix in acceptance.RETIRED_INSTALL_JOBS:
+            name = prefix + "-abcde"
+            with self.subTest(name=name), self.assertRaises(acceptance.AcceptanceFailure):
+                acceptance.verify_no_installation_jobs(read)
+        name, ann = "renamed-setup", {"meta.helm.sh/release-name": "iori"}
+        with self.assertRaises(acceptance.AcceptanceFailure):
+            acceptance.verify_no_installation_jobs(read)
 
     def test_federation_receipt_and_absence_of_obsolete_job(self):
         name, namespace = "iori-kind-identity", "prt-kaname"
@@ -5366,22 +5405,6 @@ class AcceptanceInputTest(unittest.TestCase):
                     self.assertEqual(read.call_args_list, [call("-n", namespace, "get", "jobs.batch"),
                                                           call("-n", namespace, "get", "configmap", name)])
 
-    def test_active_job_must_finish_under_its_original_uid(self):
-        for replace in (False, True):
-            jobs = self.completed_jobs()
-            pending = {**jobs[0], "metadata": dict(jobs[0]["metadata"]), "status": {"active": 1}}
-            if replace:
-                jobs[0]["metadata"]["uid"] = "replacement"
-            runner = acceptance.Acceptance()
-            runner.read_kube = Mock(side_effect=[pending, *jobs])
-            with patch.object(acceptance.time, "sleep") as sleep:
-                if replace:
-                    with self.assertRaisesRegex(acceptance.AcceptanceFailure, "unexpected installation Job"):
-                        runner.verify_install_jobs()
-                else:
-                    runner.verify_install_jobs()
-                sleep.assert_called_once()
-
     def test_context_mismatch_stops_before_helm_or_port_forward(self):
         with (
             patch.object(acceptance, "output", return_value=b"kind-another\n") as output,
@@ -5406,12 +5429,13 @@ class AcceptanceInputTest(unittest.TestCase):
         checks = Mock()
         checks.admin.return_value = ("a" * 40, "sha256:" + "b" * 64)
         checks.output.side_effect = [b"kind-isolated\n", json.dumps(releases).encode(),
-                                     *(json.dumps(job).encode() for job in self.completed_jobs()), b'{"items":[]}',
+                                     b'{"items":[]}',
                                      *(json.dumps(bundle_documents()[k]).encode() for k in (TRUST_SOURCE_READ, TRUST_GATEWAY_READ))]
         checks.forward.side_effect = [nullcontext(port) for port in (1234, acceptance.CALLBACK_PORT, 443, 9096)]
         with (
             redirect_stdout(io.StringIO()),
             patch.object(acceptance, "output", checks.output),
+            patch.object(runner, "verify_controller_state", checks.controller),
             patch.object(acceptance, "verify_kaname_federation", checks.federation),
             patch.object(acceptance, "verify_console_candidate", checks.admin),
             patch.object(acceptance, "verify_carrier_publication", checks.carrier),
@@ -5427,8 +5451,7 @@ class AcceptanceInputTest(unittest.TestCase):
         self.assertEqual(checks.mock_calls, [
             call.output("kubectl", "config", "current-context"),
             call.output("helm", "--kube-context", "kind-isolated", "list", "-A", "-o", "json"),
-            *(call.output(*kubectl, "-n", ns, "get", "job.batch", name, "-o", "json")
-              for ns, name, *_ in acceptance.INSTALL_JOBS),
+            call.controller(),
             call.federation(runner.read_kube),
             call.admin(runner.read_kube, Path("/fixture/bin/iori"), args[2]),
             call.carrier(runner.read_kube, Path("/fixture")),
@@ -5497,7 +5520,7 @@ class AcceptanceInputTest(unittest.TestCase):
             parsed = acceptance.arguments()
         self.assertEqual(parsed[3:], ("all", (prior, web)))
         runner = acceptance.Acceptance()
-        runner.verify_install_jobs = Mock()
+        runner.verify_controller_state = Mock()
         runner.read_kube = Mock(side_effect=lambda *args: bundle_documents()[args[1:]])
         events = []
         runner.verify_certificate_inventory = Mock(side_effect=lambda targets: events.append(("inventory", targets)))
@@ -5564,7 +5587,7 @@ class AcceptanceInputTest(unittest.TestCase):
             parsed = acceptance.arguments()
         self.assertEqual(parsed[3:], ("admin-auth-context", ()))
         runner = acceptance.Acceptance()
-        runner.verify_install_jobs = Mock()
+        runner.verify_controller_state = Mock()
         runner.verify_certificate_inventory = Mock()
         runner.admin_auth_context = Mock()
         runner.deploy_as_fresh_user = Mock()
@@ -5596,7 +5619,7 @@ class AcceptanceInputTest(unittest.TestCase):
             parsed = acceptance.arguments()
         self.assertEqual(parsed[3:], ("revocation", routes))
         runner = acceptance.Acceptance()
-        runner.verify_install_jobs = Mock()
+        runner.verify_controller_state = Mock()
         runner.verify_certificate_inventory = Mock()
         runner.deploy_as_fresh_user = Mock()
         runner.account_replay = Mock()

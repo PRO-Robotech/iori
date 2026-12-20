@@ -203,6 +203,12 @@ class NamespaceChartTests(unittest.TestCase):
         cls.full_inventory = yaml.safe_load((platform / "inventory.yaml").read_text())
         iori_roles = yaml.safe_load((platform / "iori-base.yaml").read_text())
         profile = cls.full_inventory["prt-iori"]
+        # The historical vendor inventory lists both bootstrap clients under
+        # Iori. The current release places their keys only on the platform controller.
+        for role in ("iori-oauth-mint", "kaname-internal"):
+            iori_roles.remove(role)
+            cert = profile["certificates"].pop(role)
+            cls.full_inventory["prt-openbao"]["certificates"][role] = dict(cert, secretName=cert["certificateName"])
         cls.inventory = {**cls.full_inventory, "prt-iori": {
             **profile, "certificates": {role: profile["certificates"][role] for role in iori_roles},
         }}
@@ -376,8 +382,6 @@ class NamespaceChartTests(unittest.TestCase):
                 self.assert_certificate_publication(resources, item.namespace, inventory)
         jobs = {(name, doc["spec"].get("completions", 1)) for (kind, name), doc in resources.items()
                 if kind == "Job" and "helm.sh/hook" not in doc["metadata"].get("annotations", {})}
-        expected_jobs = {(name, count) for ns, name, owner_ns, owner, count in acceptance.INSTALL_JOBS
-                         if ns == owner_ns == item.namespace and owner == item.release}
         if domain in ("envoy", "iori", "kaname"):
             self.assertNotIn(("Job", "bao-agent-keys"), resources)
             self.assertNotIn(("ServiceAccount", "bao-agent-keys"), resources)
@@ -394,7 +398,7 @@ class NamespaceChartTests(unittest.TestCase):
             if (values or {}).get("openBaoBindingLease", {}).get("enabled"):
                 self.assertEqual(resources["RoleBinding", "openbao-platform-d5-lease-key"]["subjects"], [
                     {"kind": "ServiceAccount", "name": "openbao-platform-controller", "namespace": "prt-openbao"}])
-        self.assertEqual(jobs, expected_jobs, domain)
+        self.assertEqual(jobs, set(), domain)
         return resources
 
     def assert_certificate_publication(self, resources, namespace, inventory):
@@ -489,7 +493,6 @@ class NamespaceChartTests(unittest.TestCase):
                       for row in table.splitlines()[2:]]
         self.assertEqual(documented, [(item.release, item.namespace, item.chart) for item in PLAN.values()])
         self.assertEqual({item.namespace: (item.release,) for item in PLAN.values()}, acceptance.RELEASES)
-        self.assertEqual(len(acceptance.INSTALL_JOBS), len(set(acceptance.INSTALL_JOBS)))
         for domain, item in PLAN.items():
             with self.subTest(domain=domain):
                 meta = yaml.safe_load((SOURCE / charts.PLATFORM / domain / "Chart.yaml").read_bytes())
@@ -555,6 +558,67 @@ class NamespaceChartTests(unittest.TestCase):
         self.assertIn(("ConfigMap", "bao-agent-keys-state"), docs)
         self.assertIn(("ConfigMap", "kaname-authority-delivery"), docs)
         self.assert_gateway_backends(docs, "kaname")
+
+    def test_acceptance_binds_the_native_kaname_receipt_to_the_live_helm_release(self):
+        self.iori_inputs()
+        docs = self.server.documents
+        prefix = kaname_fixture.PUBLIC_PATH
+        deployment, cluster = kaname_fixture.DEPLOYMENT_PATH, kaname_fixture.CLUSTER_PATH
+        docs[cluster]["status"] = {"systemID": "1020304050607080", "currentPrimary": "kaname-postgres-1",
+                                   "readyInstances": 1, "conditions": [{"type": "Ready", "status": "True"}]}
+        originals = {key: value for key, value in docs.items() if key in (deployment, cluster) or key.startswith(prefix)}
+
+        def read(flag, ns, action, resource, name):
+            self.assertEqual((flag, ns, action), ("-n", "prt-kaname", "get"))
+            key = {"deployment.apps": deployment, "clusters.postgresql.cnpg.io": cluster,
+                   "configmap": prefix + name}[resource]
+            self.assertEqual(name, cases[key]["metadata"]["name"])
+            return cases[key]
+
+        cases = originals
+        acceptance.verify_kaname_publication(read, "registry.kind")
+        for fault in ("uid", "system", "database-oid", "unsealed", "owner", "admin", "manifest", "digest",
+                      "agent", "app", "extra-init", "stale", "active", "origin", "migration", "bootstrap"):
+            with self.subTest(fault=fault):
+                cases = deepcopy(originals)
+                publish = cases[prefix + "kaname-publication-receipt"]
+                receipt = json.loads(publish["data"]["receipt.json"])
+                pod = cases[deployment]["spec"]["template"]["spec"]
+                if fault == "uid":
+                    cases[cluster]["metadata"]["uid"] = "df975ba6-742a-4474-bbf7-0f7b59f33e59"
+                elif fault == "system":
+                    cases[cluster]["status"]["systemID"] = "123456"
+                elif fault == "database-oid":
+                    receipt["database"]["databaseOID"] = "4"
+                elif fault == "unsealed":
+                    publish["immutable"] = False
+                elif fault == "owner":
+                    publish["metadata"]["annotations"]["meta.helm.sh/release-name"] = "foreign"
+                elif fault == "admin":
+                    cases[cluster]["spec"]["enableSuperuserAccess"] = True
+                elif fault == "manifest":
+                    cases[prefix + "kaname-authority-delivery"]["data"]["iori.iam.yaml"] += "# changed"
+                elif fault == "digest":
+                    receipt["deliveryDigest"] = "sha256:" + "1" * 64
+                elif fault == "agent":
+                    pod["initContainers"][0]["image"] = IMAGE
+                elif fault == "app":
+                    pod["containers"][0]["image"] = IMAGE
+                elif fault == "extra-init":
+                    pod["initContainers"].append({"name": "postprocessing"})
+                elif fault == "stale":
+                    cases[deployment]["status"]["observedGeneration"] = 0
+                elif fault == "active":
+                    receipt["active"]["revision"] = 1
+                elif fault == "origin":
+                    receipt["origin"]["revision"] = 2
+                elif fault == "migration":
+                    receipt["migrationHead"] -= 1
+                elif fault == "bootstrap":
+                    cases[prefix + "bao-certificates-public"]["data"]["bootstrap-public.sha256"] = "5" * 64
+                publish["data"]["receipt.json"] = json.dumps(receipt)
+                with self.assertRaises(acceptance.AcceptanceFailure):
+                    acceptance.verify_kaname_publication(read, "registry.kind")
 
     def test_project_grant_reads_are_exact_and_use_the_application_gateway(self):
         for enabled in (True, False):
@@ -765,7 +829,7 @@ class NamespaceChartTests(unittest.TestCase):
 
         database_certificates = self.database_inventory["prt-iori"]["certificates"]
         self.assert_issued_certificates(docs, database_certificates)
-        self.assertEqual(len(database_certificates), 51)
+        self.assertEqual(len(database_certificates), 49)
         self.assertEqual(docs[proxy]["spec"]["privateKey"]["rotationPolicy"], "Never")
         certificate_plan = json.loads(docs["ConfigMap", "bao-certificate-publication"]["data"]["certificates.json"])
         self.assertEqual(certificate_plan["profile"], "iori-database")
@@ -990,7 +1054,7 @@ class NamespaceChartTests(unittest.TestCase):
         image_policy = docs["ImageValidatingPolicy", "iori-base-signed-images"]["spec"]
         self.assertIn(applications.CARRIER, image_policy["validations"][-1]["expression"])
         profile = self.inventory["prt-iori"]["certificates"]
-        self.assertEqual(len(profile), 37)
+        self.assertEqual(len(profile), 35)
         database = self.database_inventory["prt-iori"]["certificates"]
         full = self.full_inventory["prt-iori"]["certificates"]
         self.assertLess(profile.keys(), database.keys())
@@ -2474,14 +2538,14 @@ class NamespaceChartTests(unittest.TestCase):
         gateway = iori["StatefulSet", "iori-gateway"]["spec"]["template"]
         server = bao["StatefulSet", "openbao"]["spec"]["template"]
         self.assertEqual(gateway["spec"]["serviceAccountName"], "kacho-iori-gateway")
-        self.assertIn("gateway-oauth", {item["name"] for item in gateway["spec"]["initContainers"]})
+        self.assertEqual([item["name"] for item in gateway["spec"]["initContainers"]], ["prepare-gateway"])
         gateway_labels = {"app.kubernetes.io/name": "iori-gateway", "app.kubernetes.io/instance": "iori-gateway"}
         server_labels = {"app.kubernetes.io/name": "openbao", "app.kubernetes.io/instance": "openbao",
                          "component": "server"}
         for labels, pod in ((gateway_labels, gateway), (server_labels, server)):
             self.assertLessEqual(labels.items(), pod["metadata"]["labels"].items())
 
-        def assert_path(doc, policy, direction, local, peer_namespace, remote):
+        def assert_path(doc, policy, direction, local, peer_namespace, remote, *, granted=True):
             spec = doc["NetworkPolicy", policy]["spec"]
             self.assertEqual(spec["podSelector"], {"matchLabels": local})
             self.assertIn(direction.title(), spec["policyTypes"])
@@ -2489,7 +2553,7 @@ class NamespaceChartTests(unittest.TestCase):
                       "podSelector": {"matchLabels": remote}}
             key = "from" if direction == "ingress" else "to"
             grants = [rule["ports"] for rule in spec[direction] if target in rule.get(key, [])]
-            self.assertEqual(grants, [[{"protocol": "TCP", "port": 8200}]])
+            self.assertEqual(grants, [[{"protocol": "TCP", "port": 8200}]] if granted else [])
 
         controller_labels = {"app.kubernetes.io/name": "iori-controller", "app.kubernetes.io/instance": "iori-controller"}
         controller = iori["Deployment", "iori-controller"]["spec"]["template"]
@@ -2497,8 +2561,8 @@ class NamespaceChartTests(unittest.TestCase):
         self.assertEqual(controller["spec"]["serviceAccountName"], "iori-controller")
         assert_path(iori, "iori-controller", "egress", controller_labels, "prt-openbao", server_labels)
         assert_path(bao, "openbao-iori-ingress", "ingress", server_labels, "prt-iori", controller_labels)
-        assert_path(iori, "iori-gateway", "egress", gateway_labels, "prt-openbao", server_labels)
-        assert_path(bao, "openbao-iori-ingress", "ingress", server_labels, "prt-iori", gateway_labels)
+        assert_path(iori, "iori-gateway", "egress", gateway_labels, "prt-openbao", server_labels, granted=False)
+        assert_path(bao, "openbao-iori-ingress", "ingress", server_labels, "prt-iori", gateway_labels, granted=False)
         self.assertNotIn("iori-oauth-initializer", json.dumps(bao["NetworkPolicy", "openbao-iori-ingress"]))
 
     def test_openbao(self):
@@ -2513,7 +2577,7 @@ class NamespaceChartTests(unittest.TestCase):
             self.assertNotIn(("ConfigMap", name), docs)
         self.assertFalse(docs["ConfigMap", "openbao-iori-jwt-bootstrap"].get("data"))
         self.assertIn(("Deployment", "openbao-platform-controller"), docs)
-        self.assertIn(("Job", "openbao-authorization-controller"), docs)
+        self.assertNotIn(("Job", "openbao-authorization-controller"), docs)
         self.assertEqual({name for kind, name in docs if kind == "Bundle"}, set(expected_bundles))
         self.assertEqual(len(expected_bundles), 29)
         self.assertEqual(sum(len(consumers) for _, consumers in expected_bundles.values()), 68)

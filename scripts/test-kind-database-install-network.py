@@ -86,8 +86,12 @@ class KindDatabaseInstallNetworkTests(cnpg.KindCNPGChartTests):
         openbao = self.render_openbao("iori-database", cnpgWriterFence={
             "enabled": True, "installationId": "iori-mvp", "controlPlaneNode": node,
         })
-        for doc in openbao.values():
-            self.assertEqual(doc["metadata"].get("namespace", "prt-openbao"), "prt-openbao")
+        for (kind, name), doc in openbao.items():
+            ns = "prt-openbao"
+            if name == "openbao-certificate-publication-issuer-readback":
+                self.assertIn(kind, {"Role", "RoleBinding"})
+                ns = "prt-cert-manager"
+            self.assertEqual(doc["metadata"].get("namespace", "prt-openbao"), ns)
         fence = json.loads(openbao["ConfigMap", "openbao-cnpg-writer-fence"]["data"]["profile.json"])
         self.assertEqual(fence, {"version": 1, "installationId": "iori-mvp", "controlPlaneNode": node})
 
@@ -200,7 +204,7 @@ class KindDatabaseInstallNetworkTests(cnpg.KindCNPGChartTests):
         # either namespace cannot stand in for the other authority.
         counts = Counter(x["metadata"]["namespace"] for x in system if x["kind"] == "Certificate")
         self.assertEqual(counts, {
-            "prt-iori": 51, "prt-kaname": 10, "prt-openbao": 8, "prt-cnpg": 9,
+            "prt-iori": 49, "prt-kaname": 10, "prt-openbao": 11, "prt-cnpg": 9,
             "prt-envoy": 4, "prt-kyverno": 2, "prt-observability": 2, "prt-oci-publish": 2, "prt-zot": 2,
         })
         # Compare the actual rendered names to the independent live X.509
@@ -280,14 +284,15 @@ class KindDatabaseInstallNetworkTests(cnpg.KindCNPGChartTests):
                          openbao["Service", "openbao-native-audit"], 22443)
         self.assert_path("prt-iori", controller, controller_policy, "prt-openbao", platform, platform_policy,
                          openbao["Service", PLATFORM], 21443)
-        initializer = "iori-d5-lease-key-initializer"
-        initializer_job, = [job for (kind, name), job in iori.items() if kind == "Job" and name.startswith(initializer + "-")]
+        self.assertFalse([name for kind, name in iori if name.startswith("iori-d5-lease-key-initializer")])
+        self.assertEqual(iori["RoleBinding", "openbao-platform-d5-lease-key"]["subjects"], [
+            {"kind": "ServiceAccount", "name": PLATFORM, "namespace": "prt-openbao"}])
         lease = "iori-openbao-binding-lease"
-        for name, sender in ((initializer, initializer_job), (lease, iori["Deployment", lease])):
-            self.assert_path("prt-iori", sender, iori["NetworkPolicy", name], "prt-openbao", openbao_server,
-                             native_audit_policy, openbao_service, 8200)
-            self.assertFalse(permits_pod(native_audit_policy, "ingress", "prt-openbao", "prt-iori", labels(sender), 22443))
-            self.assertFalse(permits_pod(native_audit_policy, "ingress", "prt-openbao", "other", labels(sender), 8200))
+        sender = iori["Deployment", lease]
+        self.assert_path("prt-iori", sender, iori["NetworkPolicy", lease], "prt-openbao", openbao_server,
+                         native_audit_policy, openbao_service, 8200)
+        self.assertFalse(permits_pod(native_audit_policy, "ingress", "prt-openbao", "prt-iori", labels(sender), 22443))
+        self.assertFalse(permits_pod(native_audit_policy, "ingress", "prt-openbao", "other", labels(sender), 8200))
         cert_manager_labels = {"app.kubernetes.io/name": "cert-manager", "app.kubernetes.io/instance": "cert-manager"}
         self.assertTrue(permits_pod(openbao["NetworkPolicy", "openbao-iori-ingress"], "ingress", "prt-openbao",
                                     "prt-cert-manager", cert_manager_labels, 8200))

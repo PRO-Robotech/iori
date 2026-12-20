@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/PRO-Robotech/iori/internal/apiconfig"
 	"github.com/PRO-Robotech/iori/internal/kindidentity"
 )
 
@@ -101,25 +102,33 @@ func runBaoController(ctx context.Context, origin string, log io.Writer) error {
 		stop()
 		workers.Wait()
 	}()
-	start := func(name string, interval time.Duration, reconcile func(context.Context) error) {
+	start := func(name string, interval, timeout time.Duration, reconcile func(context.Context) error) {
 		workers.Go(func() {
-			runBaoConsumerController(workCtx, &health, name, interval, reconcile, updates)
+			runBaoConsumerController(workCtx, &health, name, interval, timeout, reconcile, updates)
 		})
 	}
 	if reconcileDatabase != nil {
-		start("OpenBao database controller", 5*time.Second, reconcileDatabase)
+		start("OpenBao database controller", 5*time.Second, baoAuditTimeout, reconcileDatabase)
 	}
-	start("Consumer certificates", baoAuditPeriod, func(ctx context.Context) error {
+	start("Consumer certificates", baoAuditPeriod, baoAuditTimeout, func(ctx context.Context) error {
 		return kindidentity.ReconcileBaoCertificatePublications(ctx, origin)
 	})
-	start("Platform application keys", baoAuditPeriod, func(ctx context.Context) error {
+	start("Platform application keys", baoAuditPeriod, baoAuditTimeout, func(ctx context.Context) error {
 		return kindidentity.ReconcileOpenBaoPlatformKeys(ctx, origin)
 	})
-	start("Kaname federation", baoAuditPeriod, func(ctx context.Context) error {
+	start("Kaname federation", baoAuditPeriod, baoAuditTimeout, func(ctx context.Context) error {
 		return kindidentity.ReconcileKanameFederation(ctx, origin)
 	})
-	start("Kaname model", baoAuditPeriod, func(ctx context.Context) error {
+	start("Kaname model", baoAuditPeriod, baoAuditTimeout, func(ctx context.Context) error {
 		return kindidentity.ReconcileKanameModel(ctx, origin)
+	})
+	// First enrollment can make three sequential Kaname calls. It has its
+	// own deadline and must not delay any other reconciliation loop.
+	start("Gateway OAuth clients", baoAuditPeriod, 3*time.Minute, func(ctx context.Context) error {
+		return apiconfig.ReconcileGatewayOAuth(ctx, origin)
+	})
+	start("OpenBao authorization", baoAuditPeriod, baoAuditTimeout, func(ctx context.Context) error {
+		return kindidentity.ReconcileOpenBaoAuthorization(ctx, origin)
 	})
 	fenceStatus, stopFence := startBaoCNPGWriterFence(ctx, origin)
 	defer stopFence()
@@ -203,7 +212,7 @@ func awaitBaoBootstrap(ctx context.Context, stopped <-chan error, log io.Writer,
 	}
 }
 
-func runBaoConsumerController(ctx context.Context, health *foundationHealth, name string, interval time.Duration,
+func runBaoConsumerController(ctx context.Context, health *foundationHealth, name string, interval, timeout time.Duration,
 	reconcile func(context.Context) error, updates chan<- string,
 ) {
 	timer := time.NewTimer(0)
@@ -218,7 +227,7 @@ func runBaoConsumerController(ctx context.Context, health *foundationHealth, nam
 				timer.Reset(5 * time.Second)
 				continue
 			}
-			attempt, cancel := context.WithTimeout(ctx, baoAuditTimeout)
+			attempt, cancel := context.WithTimeout(ctx, timeout)
 			err := reconcile(attempt)
 			cancel()
 			result := name + " available"
