@@ -62,7 +62,7 @@ func TestNativeActivationRequiresCurrentAcceptedRunOnBothSides(t *testing.T) {
 		}
 		component := &ioriv1.ComponentSpec{Kind: "job", ComponentId: request.Key.ComponentID, RunKey: &runKey}
 		if declaredMigration {
-			component.DatabaseMigration = &ioriv1.JobDatabaseMigration{EnvironmentId: "ien-0123456789abcdefh", RequestId: "postgres"}
+			component.DatabaseMigration = &ioriv1.JobDatabaseMigration{EnvironmentId: "ien-0123456789abcdefh", RequestId: "postgres", RegisteredVersion: "initial-1796389931234567"}
 		}
 		return &ioriv1.ControllerTarget{Target: &ioriv1.ControllerTargetSummary{Mode: "active", Generation: 1, Revision: proto.Int64(4),
 			Address: &ioriv1.EnvironmentAddress{AccountId: address.AccountID, ProjectId: address.ProjectID,

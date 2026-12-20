@@ -345,3 +345,35 @@ func TestNativeJobMigrationIngressDetectsAdditiveCNPGPolicy(t *testing.T) {
 		})
 	}
 }
+
+func TestNativeJobMigrationNetworkClosesKnownGrantAfterFailedList(t *testing.T) {
+	intent, _ := migrationNetworkFixture(t, 0)
+	api, fake := migrationNetworkKubeFixture(t, intent)
+	fake.additional = []json.RawMessage{migrationCNPGInstances}
+	log := &cnpgNetworkObserverTransport{allowed: true, next: api.client.Transport}
+	api.client.Transport = log
+	network := newNativeJobMigrationNetwork(api)
+	read := migrationNetworkJournalFixture(t, intent)
+	check := func(context.Context, cnpgMigrationNetworkIntent) error { return nil }
+	network.sweep(t.Context(), read, check, nil)
+	if fake.object == nil || len(fake.object.Spec.Ingress) != 1 {
+		t.Fatal("missing initial ingress")
+	}
+	log.failList = true
+	unavailable := func(context.Context, string, int) ([]dbordereffect.CNPGMigrationNetworkRow, error) {
+		return nil, dborderowner.ErrUnavailable
+	}
+	network.sweep(t.Context(), unavailable, check, nil)
+	if fake.object == nil || len(fake.object.Spec.Ingress) != 0 || network.observations[intent.Lease.Key.DecisionID].err == nil {
+		t.Fatal("last known ingress stayed open during partial discovery")
+	}
+	network.sweep(t.Context(), read, check, nil)
+	if len(fake.object.Spec.Ingress) != 0 {
+		t.Fatal("reopened without a complete list")
+	}
+	log.failList = false
+	network.sweep(t.Context(), read, check, nil)
+	if len(fake.object.Spec.Ingress) != 1 {
+		t.Fatal("failed to recover from journal after list recovery")
+	}
+}

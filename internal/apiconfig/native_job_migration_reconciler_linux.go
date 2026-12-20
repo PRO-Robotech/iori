@@ -129,7 +129,11 @@ func (m *nativeJobMigrationNetwork) shutdown(ctx context.Context) {
 	m.mu.Unlock()
 	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	for _, intent := range m.installedIntents(cleanup) {
+	installed, err := m.installedIntents(cleanup)
+	if err != nil {
+		m.collectForWithdrawal(installed, nil)
+	}
+	for _, intent := range installed {
 		if cleanup.Err() != nil {
 			return
 		}
@@ -141,7 +145,21 @@ func (m *nativeJobMigrationNetwork) sweep(ctx context.Context, read readMigratio
 	check checkMigrationNetwork, revoke revokeCNPGMigrationNetworkLease,
 ) {
 	intents, err := m.durableIntents(ctx, read)
-	installed := m.installedIntents(ctx)
+	installed, listErr := m.installedIntents(ctx)
+	if listErr != nil {
+		// A partial view cannot establish isolation. Close known exact
+		// grants even when a following page or the journal is unavailable.
+		m.collectForWithdrawal(installed, intents)
+		for _, intent := range installed {
+			if ctx.Err() != nil {
+				return
+			}
+			started := time.Now()
+			_ = m.closeGrant(ctx, intent, false)
+			m.publish(intent, started, workloadfederation.ErrApprovalUnavailable)
+		}
+		return
+	}
 	now := time.Now()
 	m.mu.Lock()
 	for id, observation := range m.observations {
@@ -221,17 +239,33 @@ func (m *nativeJobMigrationNetwork) durableIntents(ctx context.Context,
 	return nil, ctx.Err()
 }
 
-func (m *nativeJobMigrationNetwork) installedIntents(ctx context.Context) map[string]cnpgMigrationNetworkIntent {
+func (m *nativeJobMigrationNetwork) collectForWithdrawal(installed map[string]cnpgMigrationNetworkIntent, durable []cnpgMigrationNetworkIntent) {
+	add := func(intent cnpgMigrationNetworkIntent) {
+		if _, found := installed[intent.name()]; !found {
+			installed[intent.name()] = intent
+		}
+	}
+	for _, intent := range durable {
+		add(intent)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, observation := range m.observations {
+		add(observation.intent)
+	}
+}
+
+func (m *nativeJobMigrationNetwork) installedIntents(ctx context.Context) (map[string]cnpgMigrationNetworkIntent, error) {
 	bounded, cancel := context.WithTimeout(ctx, m.kube.timeout)
 	defer cancel()
 	installed := make(map[string]cnpgMigrationNetworkIntent)
-	_ = m.kube.visitPolicies(bounded, cnpgMigrationNetworkOwnerLabel+"=true", func(raw json.RawMessage) error {
+	err := m.kube.visitPolicies(bounded, cnpgMigrationNetworkOwnerLabel+"=true", func(raw json.RawMessage) error {
 		if intent, ok := decodeCNPGMigrationNetworkPolicy(raw, m.kube.namespaceUID); ok {
 			installed[intent.name()] = intent
 		}
 		return nil
 	})
-	return installed
+	return installed, err
 }
 
 func (m *nativeJobMigrationNetwork) reconcile(ctx context.Context, intent cnpgMigrationNetworkIntent,

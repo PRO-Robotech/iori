@@ -12986,10 +12986,10 @@ index 4e88d1ae299c126ff41dca8ef4c8b7a8294fc02b..4400af611b1ba42d89bc4123cc6aab4b
  В [профилях выдачи](../../deploy/kind-mvp/prerequisites/helm/bao-certificates/files/inventory.yaml) двум издателям образов задано назначение `CodeSigning`. У четырёх подписантов Iori и `tls-kaname-bootstrap-signer` задано `DigitalSignature`, расширение EKU отсутствует. Само отсутствие EKU не исключает TLS. Клиенты и серверы должны проверять удостоверение своего контрагента, включая ожидаемую роль, имя или URI. Разные политики двух Agent [контроллера OpenBao](../../deploy/kind-mvp/prerequisites/helm/bao-platform-controller/templates/controller.yaml) ограничивают действия на стороне OpenBao. Одному процессу контроллера доступны оба сокета.
 
 diff --git a/docs/deployment/openbao-bootstrap-calls.md b/docs/deployment/openbao-bootstrap-calls.md
-index 421ecf13e9561a191f133195b1e7a773af49eae8..da8574dd731a9fb31750f30c3293144daf51a432 100644
+index 421ecf13e9561a191f133195b1e7a773af49eae8..7ffbacb0a1995dce02837dc538223ad3e8cb660e 100644
 --- a/docs/deployment/openbao-bootstrap-calls.md
 +++ b/docs/deployment/openbao-bootstrap-calls.md
-@@ -1,23 +1,31 @@
+@@ -1,23 +1,49 @@
  # Кто вызывает API при установке Iori на Kind
 
 -Команды Helm приведены в [инструкции установки](openbao-kind.md). Здесь описаны вызовы, предусмотренные текущими шаблонами Kind и кодом адаптера для OpenBao 2.7.3. Измерения раннего прогона вынесены отдельно. В путях OpenBao префикс `/v1` относится к HTTP API, а `/v1` на конце некоторых логических имён обозначает версию формата Iori.
@@ -13002,6 +13002,24 @@ index 421ecf13e9561a191f133195b1e7a773af49eae8..da8574dd731a9fb31750f30c3293144d
 +3. [Тот же контроллер](../../internal/kubeobserve/wal_database_clients.go) читает допуск и текущую политику. Только для подтверждённой установки и ожидаемой исходной спецификации он отправляет `PUT` именованной NetworkPolicy с текущей `resourceVersion`. После записи проверяет UID и фактическую спецификацию. Право изменения выдано ServiceAccount контроллера. Политика допуска Kubernetes ограничивает переход разрешёнными списками клиентов.
 +4. `iori-migrate --require-wal` в Pod API через GET дожидается допуска и требуемой спецификации политики. Затем подключается под ролью миграции по TLS и выполняет SQL. При ошибке процесс завершается, Kubernetes задерживает запуск API. Никакое изменение Kubernetes после миграции от этого Pod не требуется.
 +5. После первого успешного прохода контроллер повторяет сверку каждые 30 секунд. Подтверждённый отзыв исходного допуска приводит к закрытию доступа. При потере связи, замене UID или чужой спецификации контроллер останавливает зависимые обработчики и сообщает об ошибке. Последняя сохранённая NetworkPolicy может оставаться открытой, пока API недоступен. Остановка процесса сама по себе не отзывает сетевой доступ.
++
++## Кто разрешает доступ к пользовательской базе
++
++Для базы самой Iori действует `WALAdmission` из предыдущего раздела. Для приложений и миграций правила в `prt-cnpg` поддерживает отдельный цикл уже работающего `iori-proxy`. Эти правила относятся к конкретной базе пользователя.
++
++| Событие | Что может сделать обработчик | Что сверяет контроллер |
++|---|---|---|
++| Запрос приложения на чтение DSN | Проверить полномочия в Kaname, сверить полученные параметры с заказом, передать адрес окружения для ускорения проверки, дождаться точного результата через GET | [Подписанное свидетельство допуска Deployment](../../internal/apiconfig/cnpg_workload_network_source_linux.go), действующую ревизию и назначение, открытый барьер запуска, применённую политику OpenBao, все привязки и UID кластера |
++| Подготовка миграции | В одной транзакции с подтверждением аренды зафиксировать исходную квитанцию `Prepare` и координаты доступа в PostgreSQL. Дождаться результата, затем через GET перепроверить защиту и сеть | [Журнал подтверждённых намерений](../../internal/apiconfig/native_job_migration_reconciler_linux.go), независимое подтверждение выдачи, точные Job и Pod, активную аренду и изоляцию трафика |
++| Запуск или перезапуск прокси | Повторный запрос пользователя не требуется | Оба цикла читают подтверждённые данные из PostgreSQL и сравнивают их с установленными политиками. Правило, удалённое во время простоя, восстанавливается только после свежей проверки полномочий |
++
++Для обычного приложения у реплик с одной федеративной учётной записью общий доступ в пределах разрешённой ревизии. Разрешение распространяется на порт PostgreSQL основного экземпляра. Для миграции действуют более узкие ограничения по конкретному запуску и сроку аренды. Содержимое DSN, пароли и токены не попадают в аннотации, очередь уведомлений или данные сетевой политики.
++
++[Обработчик чтения](../../internal/apiconfig/cnpg_workload_network_read_linux.go) сверяет тело правила, UID и `resourceVersion` с последним подтверждением контроллера. Если результата нет или срок проверки вышел, выдача прекращается. [Контроллер приложения](../../internal/apiconfig/cnpg_workload_network_reconcile_linux.go) не открывает заменяющее правило до подтверждения отзыва старого. При неполном LIST он пытается закрыть известные правила точечными запросами. Когда API полностью недоступен, Kubernetes продолжает применять последнюю принятую политику. После восстановления связи контроллер повторяет сверку. Ручное редактирование политики в этот процесс не входит.
++
++## Кто публикует исходное состояние аудита CNPG
++
++Helm резервирует две ConfigMap для начального состояния журнала и открытых ключей. [Контроллер внутри службы аудита](../../internal/apiconfig/cnpg_kind_publication.go) сверяет исходный файл, период непрерывного наблюдения и публичные удостоверения OpenBao. Он заполняет только пустые резервы, проверяет UID и результат записи и регулярно перечитывает их. При конфликте с уже закреплённым значением перезапись запрещена. Обработчики запросов и проверка готовности получают результат последней сверки. Потеря подтверждения закрывает зависимые операции.
 
  ## Как создаётся и распространяется доверие OpenBao
 
@@ -13033,7 +13051,7 @@ index 421ecf13e9561a191f133195b1e7a773af49eae8..da8574dd731a9fb31750f30c3293144d
 
  Источником служит только `prt-trust-manager/openbao-trust-source`. В `prt-openbao` больше нет ConfigMap `openbao-pki` и `openbao-ca`. Базовый каталог содержит ровно 29 полей `data`, включая `root.crt`, отдельные `<issuer>.ca.crt` и два PostgreSQL `<issuer>.anchor.crt`. `PATCH` допускается для пустого резерва с ожидаемым владельцем Helm, прежним UID и текущей `resourceVersion`. Он одновременно устанавливает `immutable: true`, аннотацию `iori.pro-robotech.io/openbao-pki-uid` с UID объекта и `iori.pro-robotech.io/openbao-pki-sha256` с SHA-256 сериализованной JSON-карты PEM. При чтении проверяются владелец, UID, отпечаток и сертификаты. При активном namespace admission-политика запрещает удаление и пересоздание источника и допускает только начальную запись от OpenBao. Для целевых ConfigMap она разрешает запись только от trust-manager. Отдельная неизменяемая квитанция `prt-openbao/openbao-iori-jwt-bootstrap` сохраняет UID и отпечаток каталога, отпечаток CA Kaname и параметры сверки JWT без копии PEM. [Публикация и проверка каталога](../../internal/kindidentity/shamir_ca.go), [правила admission](../../deploy/platform/openbao/templates/trust-guard.yaml), [квитанция JWT](../../internal/kindidentity/bao_login_public.go).
 
-@@ -31,11 +39,7 @@ Cert-manager создаёт ключ и CSR. Через `POST /api/v1/namespaces
+@@ -31,11 +57,7 @@ Cert-manager создаёт ключ и CSR. Через `POST /api/v1/namespaces
 
  ### Какие CA распространяет trust-manager
 
@@ -13046,7 +13064,7 @@ index 421ecf13e9561a191f133195b1e7a773af49eae8..da8574dd731a9fb31750f30c3293144d
 
  Для этого профиля при **первой** установке выбирают `certificateProfile=iori-database` в trust-manager, OpenBao и Iori, а также `openbao.server.extraEnvironmentVars.IORI_CERTIFICATE_PROFILE=iori-database` в OpenBao и `openBaoBindingLease.enabled=true` в Iori. Расхождение профилей останавливает установку. Этот режим проверен отдельно на уровне шаблонов и Go. Для заказа пользовательской базы ещё требуется полномочный обработчик заказа. В опубликованной последовательности установки сохранён базовый профиль.
 
-@@ -61,32 +65,11 @@ CloudNativePG и вебхуки Kyverno ожидают доверенный CA 
+@@ -61,32 +83,11 @@ CloudNativePG и вебхуки Kyverno ожидают доверенный CA 
 
  Контроллер через `GET /api/v1/namespaces/<namespace>` проверяет, что конкретный namespace существует и имеет фазу `Active`. После `GET /api/v1/namespaces/<namespace>/secrets/<name>` именованный SSA `PATCH` допускается только при подтверждённом 404. Следующий GET сверяет владельца, неизменяемость и точное содержимое публичного `Opaque` Secret. Совпадающие объекты сохраняются как есть, расхождение останавливает проверку. Роль разрешает `get`, `create` и `patch` только этих имён, без `list`, `watch`, `delete` или создания через POST коллекции. Эти пять объектов содержат только сертификаты CA из проверенных проекций trust-manager. `openbao-platform-controller` продолжает аудит ролей OpenBao и сообщает готовность после проверки обеих частей. Вместо прежних Job публикации профилей работает этот цикл сверки. [Ограничение Role](../../deploy/platform/shared/templates/consumer-ca.yaml), [цикл контроллера](../../cmd/iori-adapter/bao_controller.go).
 
@@ -13084,7 +13102,7 @@ index 421ecf13e9561a191f133195b1e7a773af49eae8..da8574dd731a9fb31750f30c3293144d
 
  ## Как Kubernetes вызывает вебхук
 
-@@ -115,89 +98,17 @@ Kubernetes передаёт в `POST` объект `AdmissionReview`. Поле `
+@@ -115,89 +116,17 @@ Kubernetes передаёт в `POST` объект `AdmissionReview`. Поле `
 
  [Решение о допуске](../../internal/assignmentcontroller/native_create_witness.go) ещё не доказывает, что Kubernetes сохранил объект. Контроллер отдельно проверяет объект и его владельца. UID экземпляра нужен для этого сопоставления. Права на секреты выдаются общей учётной записи приложения.
 
@@ -13113,9 +13131,11 @@ index 421ecf13e9561a191f133195b1e7a773af49eae8..da8574dd731a9fb31750f30c3293144d
 -| Контроллер, [Agent создания ролей](../../internal/kindidentity/bao_reconcile.go) | `POST /v1/auth/k8s-kind/role/R` | Создаёт отсутствующую роль только после подтверждённого 404. Аудитор повторно читает результат и проверяет его целиком. |
 -
 -Инициализатор получает `create` и `read` для точных путей данных и `read` для их метаданных. Ему недоступны обновление существующей записи, перечисление чужих путей, уничтожение версий и изменение самих политик. Kubernetes RBAC разрешает ему читать один Deployment и читать и менять одну ConfigMap в своём namespace. Закрывает возможность первичного создания в алгоритме Job неизменяемая отметка. Сама по себе отметка не удаляет роль в OpenBao.
--
++## Откуда берутся ключи приложений
+
 -### Какие вызовы выполняются и зачем
--
++[Сверка ключей](../../internal/kindidentity/bao_platform_keys.go) выполняется в существующем `openbao-platform-controller`. Для Envoy, Kaname и Iori он проверяет активность namespace, ожидаемый Deployment и его UID, владельца ConfigMap `bao-agent-keys-state` и наличие исходных версий в KV. Один Job на каждый namespace больше не требуется.
+
 -1. Init-контейнер `wait-for-consumer` вызывает `GET /apis/apps/v1/namespaces/{namespace}/deployments/{deployment}`. Он проверяет владельца Helm, ServiceAccount, образ и команду Agent, наличие реплики актуального поколения. Envoy дополнительно требует закреплённого образа и тома HMAC в памяти. Готовность приложения здесь ещё не требуется, поскольку его собственный Agent ждёт ключи.
 -2. Контейнер `openbao-agent` получает отдельный JWT с аудиторией `iori://kind/{роль}` на 600 секунд. Kubernetes выдаёт его через projected volume. В OpenBao 2.7.3 [метод входа](https://github.com/openbao/openbao/blob/v2.7.3/internal/command/agentproxyshared/auth/kubernetes/kubernetes.go#L72-L84) передаёт имя роли и JWT. [Agent](https://github.com/openbao/openbao/blob/v2.7.3/internal/command/agentproxyshared/auth/auth.go#L284) вызывает [WriteWithContext](https://github.com/openbao/openbao/blob/v2.7.3/api/logical.go#L311), который отправляет `PUT /v1/auth/k8s-kind/login`. В [справке Kubernetes Auth](https://openbao.org/docs/api/auth/kubernetes/) эта операция приведена с методом `POST`. OpenBao проверяет JWT через Kubernetes `POST /apis/authentication.k8s.io/v1/tokenreviews` и сверяет namespace, ServiceAccount и аудиторию с ролью. Срок токена OpenBao ограничен 300 секундами.
 -3. [Инициализатор](../../internal/kindidentity/bao_initializer.go) вызывает `GET /api/v1/namespaces/{namespace}/configmaps/bao-agent-keys-state` и повторно проверяет Deployment. Для этих запросов есть отдельный JWT с аудиторией Kubernetes. Запросы к хранилищу идут через Unix-сокет Agent `/var/run/iori/bao-agent/initializer.sock` с правами `0600`. Agent сам добавляет токен OpenBao и устанавливает TLS до `openbao.prt-openbao.svc.cluster.local:8200`.
@@ -13128,11 +13148,9 @@ index 421ecf13e9561a191f133195b1e7a773af49eae8..da8574dd731a9fb31750f30c3293144d
 -Родительские чарты поддерживают установку через `helm install`. Если отметка уже существует, общий шаблон Job проверяет, что сохранённая ConfigMap принадлежит этому релизу, неизменяема и содержит только `phase=ready` и `format=1`. Аннотацию `helm.sh/resource-policy: keep` чарт задаёт сам. Если первый Pod завершился с ошибкой до отметки, повторная попытка проверит уже созданные записи и создаст только недостающие. При запуске по сохранённой отметке каждый Pod только проверяет существующие записи, выполняя два GET на ключ без POST в KV и без PATCH ConfigMap. Завершившийся Job не следит за хранилищем и не ротирует ключи. Если ключ исчезнет, следующее проверочное чтение завершится ошибкой. В отметке отсутствует отпечаток ключа, поэтому она не доказывает тождество байтов после внешней замены записи другой корректной версией 1. Для восстановления сессий и зашифрованных данных нужен исходный ключ.
 -
 -### Где искать вызовы в коде
-+## Откуда берутся ключи приложений
-
+-
 -В [шаблоне Job](../../deploy/platform/shared/templates/initialize-keys.yaml) есть три контейнера. Две команды [`iori-adapter`](../../cmd/iori-adapter/main.go) получают только имя namespace. Соответствие namespace, ролей и ключей фиксирует [`FoundationConsumers()`](../../internal/kindidentity/bao_foundation.go). Произвольный путь KV в команду передать нельзя.
-+[Сверка ключей](../../internal/kindidentity/bao_platform_keys.go) выполняется в существующем `openbao-platform-controller`. Для Envoy, Kaname и Iori он проверяет активность namespace, ожидаемый Deployment и его UID, владельца ConfigMap `bao-agent-keys-state` и наличие исходных версий в KV. Один Job на каждый namespace больше не требуется.
-
+-
 -| Этап | Метод | Проверяемый результат |
 -|---|---|---|
 -| `wait-for-consumer` | `wait-platform-key-consumer` → `WaitForPlatformKeyConsumer` → `waitForPlatformKeyConsumer` → `platformKeyConsumerUID` | Контроллер Deployment увидел текущую конфигурацию и создал хотя бы одну реплику этого поколения. Если Deployment ещё не создан или ожидает реплику, повторная проверка происходит раз в секунду. |
@@ -13183,29 +13201,29 @@ index 421ecf13e9561a191f133195b1e7a773af49eae8..da8574dd731a9fb31750f30c3293144d
 
  ### Для чего нужны девять записей
 
-@@ -213,13 +124,17 @@ Kubernetes передаёт в `POST` объект `AdmissionReview`. Поле `
+@@ -213,13 +142,17 @@ Kubernetes передаёт в `POST` объект `AdmissionReview`. Поле `
  | `prt-iori/cli-session/v1` | [Защита сессий CLI](../../internal/cliportal/session_seal.go) позволяет разным репликам API расшифровать одну сессию. |
  | `prt-iori/vault-route-body/v1` | API и прокси сверяют HMAC тела запроса к хранилищу. Из этих девяти записей роль прокси читает только эту. |
 
 -На старте приложения его собственный Agent проходит вход под ролью чтения. Envoy получает файл `hmac-secret`, Iori получает двоичные файлы в памяти Pod. Для двух ключей Kaname [адаптер запуска](../../internal/platformsecrets/kaname_linux.go) преобразует файлы в переменные окружения процесса согласно контракту закреплённого образа. Ключ почтовых кодов запрашивается отдельно через приватный Agent. Эти Job не вызывают API Kaname, не выпускают TLS-сертификаты, не регистрируют OAuth-клиентов и не обрабатывают доли Shamir.
 +Ключ подписи аренды БД создаётся отдельно при подготовке профиля БД. В `prt-iori/iori-d5-lease-key` хранится только открытый ключ Ed25519 с привязкой к установке. Контроллер подтверждает исходную запись в OpenBao и не заменяет её при утрате.
-+
-+## Как Kaname публикует модель
 
 -Для проверки достаточно `kubectl -n prt-iori get job bao-agent-keys` и `kubectl -n prt-iori get configmap bao-agent-keys-state -o jsonpath='{.immutable} {.data.phase} {.data.format}'`. Ожидаются `2/2` и `true ready 1`. Повторите чтение в `prt-envoy` и `prt-kaname`. Содержимое ключей, JWT и файлы Agent для такой проверки не требуются.
-+Helm передаёт три манифеста через `kaname-authority-delivery`. В Pod Kaname работают OpenBao Agent, конечный init-контейнер Goose, нативный мигратор модели и основной процесс. Бинарников Iori в этом Pod нет.
++## Как Kaname публикует модель
 
 -## Как `iori-gateway` регистрирует три OAuth-клиента Kaname
-+[Контроллер платформы](../../internal/kindidentity/kaname_model.go) проверяет UID и состояние `kaname-postgres`. Клиентский сертификат допускает роль `kaname_publication_reader`, которая читает только идентификаторы базы и публичное подтверждение установки через две SQL-функции. До запуска миграций контроллер фиксирует UID Cluster, system identifier и OID базы в `kaname-model-database`. После применения модельный мигратор ждёт подтверждения. Контроллер сверяет три манифеста, миграцию, привязку федерации и исходную ревизию модели и запечатывает `kaname-publication-receipt`. Лишь затем мигратор завершает работу. При повторном запуске проверяется сохранённое происхождение модели.
++Helm передаёт три манифеста через `kaname-authority-delivery`. В Pod Kaname работают OpenBao Agent, конечный init-контейнер Goose, нативный мигратор модели и основной процесс. Бинарников Iori в этом Pod нет.
 
 -Регистрация выполняется при запуске двух реплик StatefulSet `prt-iori/iori-gateway` с политикой `OrderedReady`. Прежние три Job `iori-api-oauth-primary`, `iori-api-oauth-registration` и `iori-api-oauth-vault` удалены. Их имена сохранились в ConfigMap квитанций с суффиксом `-receipt`. Каждый клиент получает собственный адрес возврата и профиль аудитории. [Шаблон StatefulSet](../../deploy/iori/templates/_bao-oauth.tpl).
++[Контроллер платформы](../../internal/kindidentity/kaname_model.go) проверяет UID и состояние `kaname-postgres`. Клиентский сертификат допускает роль `kaname_publication_reader`, которая читает только идентификаторы базы и публичное подтверждение установки через две SQL-функции. До запуска миграций контроллер фиксирует UID Cluster, system identifier и OID базы в `kaname-model-database`. После применения модельный мигратор ждёт подтверждения. Контроллер сверяет три манифеста, миграцию, привязку федерации и исходную ревизию модели и запечатывает `kaname-publication-receipt`. Лишь затем мигратор завершает работу. При повторном запуске проверяется сохранённое происхождение модели.
++
 +## Регистрация трёх клиентов CLI
 +
 +[Контроллер OpenBao](../../internal/apiconfig/gateway_bootstrap.go) регистрирует три клиента Kaname. Проверка модели и выдача клиентских TLS-сертификатов разрешают служебный вызов. Для пользовательского входа нужны отдельные адреса возврата, аудитории и реквизиты зарегистрированных клиентов.
 
  | Назначение | Клиент в Kaname | Origin портала для `/cli/v1/oauth/callback` | Ожидаемый `aud` |
  |---|---|---|---|
-@@ -227,21 +142,14 @@ Kubernetes передаёт в `POST` объект `AdmissionReview`. Поле `
+@@ -227,21 +160,14 @@ Kubernetes передаёт в `POST` объект `AdmissionReview`. Поле `
  | `registration` | `iori-cli-registration` | `https://iori-registration-login.prt-iori.svc.cluster.local` | `https://kaname.prt-kaname.svc.cluster.local:9096` |
  | `vault` | `iori-cli-vault` | `https://iori-vault-portal.prt-iori.svc.cluster.local` | `https://openbao.prt-openbao.svc.cluster.local:8200` |
 
@@ -13231,15 +13249,15 @@ index 421ecf13e9561a191f133195b1e7a773af49eae8..da8574dd731a9fb31750f30c3293144d
 
  ### Куда направляет запросы готовый gateway
 
-@@ -261,15 +169,11 @@ Envoy передаёт эти публичные маршруты в `Service/io
+@@ -261,15 +187,11 @@ Envoy передаёт эти публичные маршруты в `Service/io
 
  ## Как активируется вход пользователей в OpenBao
 
 -[openbao-authorization-controller](../../internal/kindidentity/bao_authorization.go) — установочный Job в `prt-openbao`. Вход для workload и параметры двух JWT-методов создаются раньше при инициализации OpenBao. Для пользовательской роли нужен ID зарегистрированного клиента `vault`.
+-
+-До запуска Agent init-контейнер `wait-vault-enrollment` запрашивает `GET /api/v1/namespaces/prt-iori/configmaps/iori-api-oauth-vault-receipt`. Релиз OpenBao устанавливается раньше Iori. До появления доступа допустим только ожидаемый ответ Kubernetes для этого ServiceAccount, глагола и объекта. После первого 404 или успешного чтения ответ 403 прерывает запуск. С момента получения UID квитанции её исчезновение или замена также прерывают запуск. Пока квитанция не завершена, Job продолжает ждать с обновляемым токеном Kubernetes. В это время он не получает токен OpenBao.
 +[Второй цикл того же контроллера](../../internal/kindidentity/bao_authorization.go) работает независимо от регистрации клиентов. Для него предусмотрена собственная аудитория Kubernetes Auth. Контроллер перепроверяет UID и версии исходных записей перед публикацией `profile.json`.
 
--До запуска Agent init-контейнер `wait-vault-enrollment` запрашивает `GET /api/v1/namespaces/prt-iori/configmaps/iori-api-oauth-vault-receipt`. Релиз OpenBao устанавливается раньше Iori. До появления доступа допустим только ожидаемый ответ Kubernetes для этого ServiceAccount, глагола и объекта. После первого 404 или успешного чтения ответ 403 прерывает запуск. С момента получения UID квитанции её исчезновение или замена также прерывают запуск. Пока квитанция не завершена, Job продолжает ждать с обновляемым токеном Kubernetes. В это время он не получает токен OpenBao.
--
 -1. Job читает через Kubernetes GET две ConfigMap в `prt-iori` — `iori-api-oauth-vault-receipt` и `iori-projection-public`. Проверяет привязку квитанции и открытые отпечатки ключей.
 +1. Контроллер читает через Kubernetes GET две ConfigMap в `prt-iori` — `iori-api-oauth-vault-receipt` и `iori-projection-public`. Проверяет привязку квитанции и открытые отпечатки ключей.
  2. Через HTTPS проверяет OpenBao `GET /v1/sys/health` и Kaname `GET https://kaname-internal.prt-kaname.svc.cluster.local:9097/.well-known/kaname/jwks.json`.

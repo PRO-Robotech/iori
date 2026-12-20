@@ -233,7 +233,7 @@ func TestMigrationJobMayOnlySettleAfterPrepareFails(t *testing.T) {
 			component := &ioriv1.ComponentSpec{ComponentId: "migrate", Kind: "job",
 				Image: "registry.example/migrate@" + testWorkloadDigest("a"), RunKey: proto.String(runKey)}
 			if tc.migration {
-				component.DatabaseMigration = &ioriv1.JobDatabaseMigration{EnvironmentId: "ien-0123456789abcdefh", RequestId: "postgres"}
+				component.DatabaseMigration = &ioriv1.JobDatabaseMigration{EnvironmentId: "ien-0123456789abcdefh", RequestId: "postgres", RegisteredVersion: "initial-1796389931234567"}
 			}
 			definition := setOpenJobSnapshot(t, f.live, &ioriv1.ApplicationSpec{SchemaVersion: "1", Components: []*ioriv1.ComponentSpec{component}})["migrate"]
 			f.live.Target.Mode = activeMode
