@@ -373,6 +373,8 @@ https://iori-workload-fence-readback.prt-iori.svc.cluster.local
   {{- $profiles = append $profiles $guard -}}
 {{- end -}}
 {{- $database := dict -}}
+{{- $databaseV2 := include "iori.databaseOpenBaoV2Enabled" . -}}
+{{- $databaseV2Port := include "iori.databaseOpenBaoV2Port" . -}}
 {{- $databaseValues := .Values.proxy.databaseWorkload | default dict -}}
 {{- if $databaseValues.enabled -}}
   {{- $database = include "iori.databaseWorkloadProfile" (dict "root" . "guard" $guard) | mustFromJson -}}
@@ -520,6 +522,9 @@ spec:
     - {name: https, port: 443, targetPort: {{ $portName }}, protocol: TCP}
     {{- if and $database (eq $mode "openbao-workload") }}
     - {name: db-metadata, port: {{ $database.port }}, targetPort: db-metadata, protocol: TCP}
+    {{- if $databaseV2 }}
+    - {name: db-v2-values, port: {{ $databaseV2Port }}, targetPort: db-v2-values, protocol: TCP}
+    {{- end }}
     {{- end }}
 {{- end -}}
 {{- if $database -}}
@@ -534,6 +539,18 @@ spec:
   {{- $egress = concat $egress $database.egress }}
 ---
 {{ include "iori.privateAdapterMaterialResource" (dict "material" $material "namespace" $namespace) }}
+{{- end -}}
+{{- $databaseV2Agent := dict -}}
+{{- if $databaseV2 -}}
+  {{- $volumes = concat $volumes (include "iori.databaseOpenBaoV2Volume" (dict "root" . "purpose" "values") | fromYamlArray) -}}
+  {{- $mounts = append $mounts (dict "name" "database-openbao-v2" "mountPath" (include "iori.databaseOpenBaoV2Mount" .) "readOnly" true) -}}
+  {{- $ports = append $ports (dict "name" "db-v2-values" "containerPort" (int $databaseV2Port) "protocol" "TCP") -}}
+  {{- $databaseV2Agent = include "iori.openBaoAgent" (dict "root" . "role" "iori-database-v2-proxy-material" "volume" "openbao-v2-proof"
+           "mount" "/var/run/iori/database-v2-proof-keys" "keys" (include "iori.databaseOpenBaoV2ProxyKeys" . | mustFromJson)) | mustFromJson -}}
+  {{- $volumes = concat $volumes $databaseV2Agent.volumes -}}
+  {{- $mounts = append $mounts $databaseV2Agent.mount }}
+---
+{{ $databaseV2Agent.configMap | toYaml }}
 {{- end -}}
 {{- if $observation -}}
   {{- if $openBao -}}
@@ -672,6 +689,9 @@ spec:
             matchLabels: {{ $guardLabels | toYaml | nindent 14 }}
       ports: [{protocol: TCP, port: db-metadata}]
     {{- end }}
+    {{- if $databaseV2 }}
+    {{- include "iori.databaseOpenBaoV2NetworkRule" (dict "direction" "from" "namespace" "prt-iori" "peer" "iori-controller" "port" $databaseV2Port) | nindent 4 }}
+    {{- end }}
     {{- if $delivery }}
     - from:
         - namespaceSelector: {}
@@ -741,14 +761,19 @@ spec:
       {{- with $pullSecrets }}
       imagePullSecrets: {{ . | uniq | toYaml | nindent 8 }}
       {{- end }}
-      {{- if $wal }}
+      {{- if or $wal $databaseV2Agent }}
       initContainers:
         {{- if $openBaoAgent }}
         {{- list $openBaoAgent.container | toYaml | nindent 8 }}
         {{- end }}
+        {{- if $databaseV2Agent }}
+        {{- list $databaseV2Agent.container | toYaml | nindent 8 }}
+        {{- end }}
+        {{- if $wal }}
         {{- include "iori.walGenesisContainer" $wal | nindent 8 }}
         {{- if include "iori.singleReleaseKindDatabase" . }}
         {{- include "iori.databaseClientsContainer" (dict "root" . "open" true) | nindent 8 }}
+        {{- end }}
         {{- end }}
       {{- end }}
       containers:
@@ -764,6 +789,9 @@ spec:
               valueFrom: {fieldRef: {fieldPath: metadata.name}}
             - name: IORI_PROXY_POD_UID
               valueFrom: {fieldRef: {fieldPath: metadata.uid}}
+            {{- end }}
+            {{- if $databaseV2 }}
+            {{- include "iori.databaseOpenBaoV2AuthorityEnv" (dict "root" . "purpose" "values") | nindent 12 }}
             {{- end }}
           {{- end }}
           ports: {{ $ports | toYaml | nindent 12 }}

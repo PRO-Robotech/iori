@@ -50,6 +50,11 @@ KANAME_POSTGRES_CA = "kaname-postgres.ca.crt"
 INACTIVE_CA_KEYS = {authority + ".ca.crt" for authority in (
     "d5-lease-client", "d5-reference-client", "owner-control-client", "plan-owner-client",
 )}
+DATABASE_V2_PEER_NAMESPACES = {
+    ("ConfigMap", "openbao-database-v2-runtime"): "prt-openbao",
+    **{(kind, "iori-database-v2-broker-auditor"): "prt-openbao" for kind in ("Role", "RoleBinding")},
+    **{(kind, "iori-database-v2-platform-certificate-requester"): "prt-cert-manager" for kind in ("Role", "RoleBinding")},
+}
 UNUSED_TRUST_TARGETS = {
     "prt-cnpg": {"trust-cnpg-webhook", "trust-openbao-root", "trust-openbao-server"},
     "prt-envoy": {"trust-envoy-control", "trust-openbao-root", "trust-public-gateway"},
@@ -257,12 +262,13 @@ class NamespaceChartTests(unittest.TestCase):
             if not doc:
                 continue
             meta = doc["metadata"]
-            self.assertEqual(meta.get("namespace", item.namespace), item.namespace, doc["kind"])
+            key = doc["kind"], meta["name"]
+            expected_namespace = DATABASE_V2_PEER_NAMESPACES.get(key, item.namespace) if domain == "iori" else item.namespace
+            self.assertEqual(meta.get("namespace", item.namespace), expected_namespace, doc["kind"])
             if doc["kind"] == "Secret":
                 self.assertTrue(doc == owner, f"{domain} rendered a Secret outside its exact public CNPG owner")
             annotations = meta.get("annotations") or {}
             self.assertEqual(annotations.get("meta.helm.sh/release-name", item.release), item.release)
-            key = doc["kind"], meta["name"]
             self.assertNotIn(key, resources)
             resources[key] = doc
         self.assertEqual({name for kind, name in resources if kind == "Secret"},
@@ -1078,6 +1084,75 @@ class NamespaceChartTests(unittest.TestCase):
             self.assertEqual(request["auth"]["kubernetes"]["serviceAccountRef"]["name"], issuer)
             self.assertEqual(verified[secret], [{"key": "tls.crt", "path": role + ".crt"}])
 
+    def test_iori_native_openbao_connects_only_the_three_installed_authorities(self):
+        values = self.iori_inputs() | {"proxy": {"databaseWorkload": {"enabled": True, "componentId": "app"}}}
+        calls = self.server.documents
+        prefix = "/api/v1/namespaces/prt-openbao/configmaps/"
+        pins = {role + ".spki.sha256": sha256(role.encode()).hexdigest() for role in (
+            "openbao-server", "openbao-platform-database-client", "openbao-platform-database-server",
+        )}
+        key_names = ("issuance", "grant", "enrollment-lease", "permit", "outcome", "resources", "publication", "admission", "approval", "close")
+        public = {name + ".ed25519": base64.urlsafe_b64encode(sha256(name.encode()).digest()).decode().rstrip("=") for name in key_names}
+        public |= {"auditEpoch": "2b304cd8-53f6-46c2-97c5-d03e711151b7", "auditEpochHmac": "hmac-sha256:" + sha256(b"epoch").hexdigest()}
+        for name, data in (("openbao-database-v2-endpoints", pins), ("openbao-database-v2-public", public)):
+            calls[prefix + name] = publication("prt-openbao", "openbao", name, data)
+        original = charts.members
+        metadata = {"timeout": "2s", "owner": {
+            "origin": "https://iori-vault-workload-route.prt-iori.svc.cluster.local:19443",
+            "peerUri": "spiffe://iori-kind.local/owners/iori-proxy",
+            "tls": {"caFile": "/var/run/iori/api/backend-servers-ca.crt", "certificateFile": "/var/run/iori/api/api-to-fence.crt",
+                    "keyFile": "/var/run/iori/api/api-to-fence.key"},
+        }}
+
+        def with_runtime(source, item):
+            members = original(source, item)
+            if item.domain != "iori":
+                return members
+            api = "files/kind/api.yaml"
+            cfg = yaml.safe_load(members[api])
+            cfg["platform"]["references"]["databases"] = metadata
+            members[api] = yaml.safe_dump(cfg).encode()
+            controller = "files/kind/assignment-controller.yaml"
+            cfg = yaml.safe_load(members[controller])
+            cfg["databaseOrderDirectory"] = {"listen": {"address": ":20443"}, "publicationPeer": {"useActiveAssignment": True},
+                "enrollmentReport": {"enrollmentVersion": 2, "openBaoProfileFile": "/var/run/iori/kubernetes/openbao-profile.json"}}
+            cfg["databaseOrderRuntime"] = {"openBao": {"tokenTTL": "10s", "auditClockUncertainty": "1s"}}
+            members[controller] = yaml.safe_dump(cfg).encode()
+            return members
+
+        def service_account_reads(start):
+            actors = ("iori-proxy", "iori-openbao-binding-lease", "openbao-platform-controller")
+            return sorted(path for path in self.server.requests[start:] if path.endswith(tuple(f"/serviceaccounts/{a}" for a in actors)))
+
+        start = len(self.server.requests)
+        inactive = self.render_database_qualification(values)
+        baseline_reads = service_account_reads(start)
+        start = len(self.server.requests)
+        with patch.object(charts, "members", side_effect=with_runtime):
+            active = self.render_database_qualification(values)
+            self.assertEqual(service_account_reads(start), baseline_reads)
+            calls[prefix + "openbao-database-v2-public"]["immutable"] = False
+            self.render_database_qualification(values, error="requires the sealed OpenBao ConfigMap")
+        self.assertEqual({key for key in active if key[0] in ("Deployment", "Job", "Pod")},
+                         {key for key in inactive if key[0] in ("Deployment", "Job", "Pod")})
+        for service, port_name in (("iori-vault-workload-route", "db-v2-values"), ("iori-openbao-binding-lease", "db-v2-metadata")):
+            self.assertIn({"name": port_name, "port": 21443, "targetPort": port_name, "protocol": "TCP"},
+                          active["Service", service]["spec"]["ports"])
+        platform = active["ConfigMap", "openbao-database-v2-runtime"]["data"]
+        runtime = json.loads(platform["controller.json"])
+        self.assertEqual(runtime["enrollmentVersion"], 2)
+        self.assertNotIn("scopes", runtime)
+        self.assertEqual(runtime["kubernetes"]["tokenFile"], "/var/run/iori/kind-identity/kubernetes/token")
+        self.assertEqual(json.loads(platform["authority.json"])["platform"]["auditDeviceEpoch"], public["auditEpoch"])
+        controller, = [json.loads(doc["data"]["config.json"]) for (kind, name), doc in active.items()
+                       if kind == "ConfigMap" and name.startswith("iori-controller-material-")]
+        bao = controller["databaseOrderRuntime"]["openBao"]
+        self.assertEqual(bao["auditEpochHmac"], public["auditEpochHmac"])
+        self.assertEqual(bao["ports"]["values"]["peerSpkiSha256File"], "/var/run/iori/database-v2/iori-proxy-server.spki.sha256")
+        self.assertEqual(controller["databaseOrderDirectory"]["publicationPeer"]["peerSpkiSha256"], pins["openbao-platform-database-client.spki.sha256"])
+        closed = "database-v2/close-seed/v1"
+        self.assertFalse(any(closed in json.dumps(doc) for doc in active.values()))
+
     def test_iori_database_order_status_uses_the_installed_directory(self):
         values = self.iori_inputs() | {"proxy": {"databaseWorkload": {"enabled": True, "componentId": "app"}}}
         metadata = {
@@ -1627,7 +1702,7 @@ class NamespaceChartTests(unittest.TestCase):
         self.assert_issued_certificates(docs, self.full_inventory["prt-iori"]["certificates"])
         self.assertIn(("ConfigMap", "iori-d5-certificates-public"), docs)
 
-    def render_openbao(self):
+    def render_openbao(self, profile="iori-base"):
         docs = self.server.documents
         expected_bundles = trust_bundle_plan(self.inventory)
         del docs[trust.SOURCE]
@@ -1636,8 +1711,30 @@ class NamespaceChartTests(unittest.TestCase):
         docs["/api/v1/namespaces/prt-cert-manager/serviceaccounts/cert-manager"] = {
             "apiVersion": "v1", "kind": "ServiceAccount",
             "metadata": {"namespace": "prt-cert-manager", "name": "cert-manager", "uid": fixture.UID}}
-        return self.render("openbao", values={"openbao": {"ioriAdapterImage": IMAGE},
+        return self.render("openbao", values={"certificateProfile": profile,
+                                              "openbao": {"ioriAdapterImage": IMAGE, "server": {
+                                                  "extraEnvironmentVars": {"IORI_CERTIFICATE_PROFILE": profile}}},
                                               "runtime": {"image": IMAGE, "controllerImage": IMAGE}})
+
+    def test_openbao_database_v2_extends_the_platform_pod(self):
+        docs = self.render_openbao("iori-database")
+        name = "openbao-platform-controller"
+        self.assertEqual(docs["Service", name]["spec"]["ports"], [
+            {"name": "db-v2-audit", "port": 21443, "targetPort": "db-v2-audit", "protocol": "TCP"},
+        ])
+        pod = docs["Deployment", name]["spec"]["template"]["spec"]
+        authority = next(v for v in pod["volumes"] if v["name"] == "database-v2")["projected"]["sources"]
+        self.assertIn({"configMap": {"name": "openbao-database-v2-runtime", "optional": True}}, authority)
+        self.assertTrue(all(source["secret"]["optional"] for source in authority if "secret" in source))
+        self.assertEqual({doc["metadata"]["name"] for (kind, _), doc in docs.items()
+                          if kind == "Certificate" and "platform-database" in doc["metadata"]["name"]},
+                         {"tls-openbao-platform-database-client", "tls-openbao-platform-database-server"})
+        agent = docs["ConfigMap", name + "-agent"]["data"]["database-v2.hcl"]
+        self.assertIn("database-v2/grant-seed/v1", agent)
+        self.assertIn("database-v2/enrollment-lease-seed/v1", agent)
+        self.assertNotIn("database-v2/close-seed", agent)
+        self.assertIn({"serviceAccountToken": {"audience": "iori://kind/iori-database-current-audit",
+                                               "expirationSeconds": 600, "path": "audience-token"}}, authority)
 
     def test_gateway_oauth_network_path(self):
         iori = self.render("iori", values=self.iori_inputs())

@@ -32,7 +32,42 @@ listener "unix" {
   require_request_header = true
 }
 {{- end -}}
+{{- define "iori.platform.openbao.databaseV2AgentHCL" -}}
+log_level = "warn"
+exit_after_auth = true
+
+vault {
+  address = "https://openbao.prt-openbao.svc.cluster.local:8200"
+  ca_cert = "/etc/iori/openbao-trust/ca.crt"
+}
+
+auto_auth {
+  method "kubernetes" {
+    mount_path = "auth/k8s-kind"
+    config = {
+      role = "iori-database-v2-platform-material"
+      token_path = "/var/run/iori/database-v2-agent-auth/token"
+    }
+  }
+}
+
+template_config {
+  exit_on_retry_failure = true
+}
+{{- $decode := `{{ $data := .Data.data }}{{ $raw := base64Decode $data.value }}{{ if or (ne (printf "%v" .Data.metadata.version) "1") .Data.metadata.destroyed .Data.metadata.deletion_time (ne (len $data) 1) (ne (len $raw) 32) (ne (base64Encode $raw) $data.value) }}{{ sprig_fail "invalid platform database signing key" }}{{ end }}{{ $raw }}` }}
+{{- range $purpose := list "grant" "enrollment-lease" }}
+template {
+  contents = {{ printf "{{ with secret %q }}%s{{ end }}" (printf "platform-secrets/data/prt-iori/database-v2/%s-seed/v1" $purpose) $decode | quote }}
+  destination = "/var/run/iori/openbao-keys/{{ $purpose }}.seed"
+  create_dest_dirs = false
+  error_on_missing_key = true
+  perms = "0400"
+  backup = false
+}
+{{- end }}
+{{- end -}}
 {{- $name := "openbao-platform-controller" -}}
+{{- $databaseV2 := eq (.Values.certificateProfile | default "iori-base") "iori-database" -}}
 {{- $apiBackend := include "iori.platform.openbao.controlPlaneBackend" $name | mustFromJson -}}
 {{- $consumerTrust := keys (include "iori.trust.distribution" . | mustFromJson) | sortAlpha -}}
 {{- $namespace := "prt-openbao" -}}
@@ -68,6 +103,10 @@ data:
     {{- $hcl | nindent 4 }}
   role-writer.hcl: |-
     {{- $writerHCL | nindent 4 }}
+  {{- if $databaseV2 }}
+  database-v2.hcl: |-
+    {{- include "iori.platform.openbao.databaseV2AgentHCL" . | nindent 4 }}
+  {{- end }}
 ---
 apiVersion: v1
 kind: ServiceAccount
@@ -135,7 +174,7 @@ spec:
     metadata:
       labels: {{- toYaml $labels | nindent 8 }}
       annotations:
-        checksum/agent-config: {{ list $hcl $writerHCL | toJson | sha256sum | quote }}
+        checksum/agent-config: {{ list $hcl $writerHCL (ternary (include "iori.platform.openbao.databaseV2AgentHCL" .) "" $databaseV2) | toJson | sha256sum | quote }}
     spec:
       serviceAccountName: {{ $name }}
       automountServiceAccountToken: false
@@ -148,6 +187,25 @@ spec:
         seccompProfile:
           type: RuntimeDefault
       initContainers:
+        {{- if $databaseV2 }}
+        - name: openbao-database-v2-agent
+          image: 172.18.0.1:30555/iori/upstream/ghcr.io/openbao/openbao:2.7.3@sha256:b9418c63e2185157d8ee8689a8a93265d5aadad677d6320156172bd42ad3b10b
+          imagePullPolicy: IfNotPresent
+          command: [/usr/bin/bao]
+          args: [agent, -config={{ $agentConfigPath }}/database-v2.hcl]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          resources:
+            requests: {cpu: 25m, memory: 32Mi}
+            limits: {cpu: 250m, memory: 128Mi}
+          volumeMounts:
+            - {name: agent-config, mountPath: {{ $agentConfigPath }}, readOnly: true}
+            - {name: openbao-trust, mountPath: {{ $trustPath }}, readOnly: true}
+            - {name: database-v2-agent-auth, mountPath: /var/run/iori/database-v2-agent-auth, readOnly: true}
+            - {name: database-v2-keys, mountPath: /var/run/iori/openbao-keys}
+        {{- end }}
         {{- range $agent := $agents }}
         - name: {{ $agent.name }}
           image: 172.18.0.1:30555/iori/upstream/ghcr.io/openbao/openbao:2.7.3@sha256:b9418c63e2185157d8ee8689a8a93265d5aadad677d6320156172bd42ad3b10b
@@ -189,6 +247,9 @@ spec:
             - name: http
               containerPort: 8080
               protocol: TCP
+            {{- if $databaseV2 }}
+            - {name: db-v2-audit, containerPort: 21443, protocol: TCP}
+            {{- end }}
           readinessProbe:
             httpGet:
               path: /readyz
@@ -215,17 +276,61 @@ spec:
               valueFrom: {fieldRef: {fieldPath: metadata.name}}
             - name: IORI_CONTROLLER_POD_UID
               valueFrom: {fieldRef: {fieldPath: metadata.uid}}
+            {{- if $databaseV2 }}
+            - {name: IORI_OPENBAO_DATABASE_CONTROLLER_PROFILE, value: /var/run/iori/database-v2/controller.json}
+            - {name: IORI_OPENBAO_V2_AUTHORITY_PROFILE, value: /var/run/iori/database-v2/authority.json}
+            - {name: IORI_OPENBAO_V2_POD_NAME, valueFrom: {fieldRef: {fieldPath: metadata.name}}}
+            - {name: IORI_OPENBAO_V2_POD_UID, valueFrom: {fieldRef: {fieldPath: metadata.uid}}}
+            {{- end }}
           volumeMounts:
             - {name: ca-api, mountPath: /var/run/iori/kind-identity/kubernetes, readOnly: true}
             - {name: consumer-ca, mountPath: /var/run/iori/consumer-ca, readOnly: true}
             - {name: database-auth, mountPath: /var/run/iori/bao-database-auth, readOnly: true}
             - {name: database-pki-auth, mountPath: /var/run/iori/bao-database-pki-auth, readOnly: true}
+            {{- if $databaseV2 }}
+            - {name: database-v2, mountPath: /var/run/iori/database-v2, readOnly: true}
+            - {name: database-v2-keys, mountPath: /var/run/iori/openbao-keys, readOnly: true}
+            {{- end }}
             {{- range $agent := $agents }}
             - name: {{ $agent.socketVolume }}
               mountPath: {{ $agent.socketPath }}
               readOnly: true
             {{- end }}
       volumes:
+        {{- if $databaseV2 }}
+        - name: database-v2-agent-auth
+          projected:
+            defaultMode: 0440
+            sources:
+              - serviceAccountToken: {audience: "iori://kind/iori-database-v2-platform-material", expirationSeconds: 600, path: token}
+        - name: database-v2-keys
+          emptyDir: {medium: Memory, sizeLimit: 1Mi}
+        - name: database-v2
+          projected:
+            defaultMode: 0440
+            sources:
+              - configMap:
+                  name: openbao-database-v2-runtime
+                  optional: true
+              - secret:
+                  name: tls-openbao-platform-database-server
+                  optional: true
+                  items: [{key: tls.crt, path: server.crt}, {key: tls.key, path: server.key}]
+              - secret:
+                  name: tls-openbao-platform-database-client
+                  optional: true
+                  items: [{key: tls.crt, path: client.crt}, {key: tls.key, path: client.key}]
+              - configMap:
+                  name: trust-openbao-root
+                  items: [{key: ca.crt, path: openbao-root.crt}]
+              - configMap:
+                  name: trust-backend-servers
+                  items: [{key: ca.crt, path: backend-servers-ca.crt}]
+              - configMap:
+                  name: trust-proxy-client
+                  items: [{key: ca.crt, path: proxy-client-ca.crt}]
+              - serviceAccountToken: {audience: "iori://kind/iori-database-current-audit", expirationSeconds: 600, path: audience-token}
+        {{- end }}
         - name: ca-api
           projected:
             defaultMode: 0440
@@ -278,6 +383,10 @@ spec:
                 path: agent.hcl
               - key: role-writer.hcl
                 path: role-writer.hcl
+              {{- if $databaseV2 }}
+              - key: database-v2.hcl
+                path: database-v2.hcl
+              {{- end }}
         - name: openbao-trust
           configMap:
             name: trust-openbao-server
@@ -298,6 +407,19 @@ spec:
             medium: Memory
             sizeLimit: 1Mi
         {{- end }}
+{{- if $databaseV2 }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  namespace: {{ $namespace }}
+spec:
+  type: ClusterIP
+  selector: {{- toYaml $labels | nindent 4 }}
+  ports:
+    - {name: db-v2-audit, port: 21443, targetPort: db-v2-audit, protocol: TCP}
+{{- end }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -308,8 +430,26 @@ spec:
   podSelector:
     matchLabels: {{- toYaml $labels | nindent 6 }}
   policyTypes: [Ingress, Egress]
+  {{- if $databaseV2 }}
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: prt-iori}
+          podSelector:
+            matchLabels: {app.kubernetes.io/name: iori-controller, app.kubernetes.io/instance: iori-controller}
+      ports: [{protocol: TCP, port: 21443}]
+  {{- else }}
   ingress: []
+  {{- end }}
   egress:
+    {{- if $databaseV2 }}
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: prt-iori}
+          podSelector:
+            matchLabels: {app.kubernetes.io/name: iori-controller, app.kubernetes.io/instance: iori-controller}
+      ports: [{protocol: TCP, port: 20443}]
+    {{- end }}
     - to: [{ipBlock: {cidr: {{ printf "%s/32" $apiBackend.address | quote }}}}]
       ports: [{protocol: TCP, port: {{ $apiBackend.port }}}]
     - to:

@@ -198,6 +198,8 @@ data: {{- .agent.data | toYaml | nindent 2 }}
 {{- $owner := .owner -}}
 {{- $orderInstaller := .databaseOrderInstall | default dict -}}
 {{- $keyAgent := .d5KeyAgent | default dict -}}
+{{- $databaseV2 := and .databaseV2 (eq .mode "openbao-binding-lease") (not .job) -}}
+{{- $databaseV2Port := include "iori.databaseOpenBaoV2Port" .root -}}
 {{- $pullSecrets := $owner.imagePullSecrets | default list -}}
 {{- if $orderInstaller -}}
   {{- if or .job (ne .mode "openbao-binding-lease") -}}
@@ -333,6 +335,9 @@ spec:
     {{- with .extraIngress }}
     {{- toYaml . | nindent 4 }}
     {{- end }}
+    {{- if $databaseV2 }}
+    {{- include "iori.databaseOpenBaoV2NetworkRule" (dict "direction" "from" "namespace" "prt-iori" "peer" "iori-controller" "port" $databaseV2Port) | nindent 4 }}
+    {{- end }}
   {{- end }}
   egress:
     - to:
@@ -452,9 +457,16 @@ spec:
           image: {{ $image | quote }}
           imagePullPolicy: IfNotPresent
           args: [{{ .mode | quote }}, --config, {{ printf "%s/config.json" .mount | quote }}]
+          {{- if $databaseV2 }}
+          env:
+            {{- include "iori.databaseOpenBaoV2AuthorityEnv" (dict "root" .root "purpose" "metadata") | nindent 12 }}
+          {{- end }}
           {{- if not .job }}
           ports:
             - {name: https, containerPort: 8443, protocol: TCP}
+            {{- if $databaseV2 }}
+            - {name: db-v2-metadata, containerPort: {{ $databaseV2Port }}, protocol: TCP}
+            {{- end }}
           startupProbe:
             tcpSocket: {port: https}
             periodSeconds: 2
@@ -471,11 +483,17 @@ spec:
             limits: {cpu: 250m, memory: 128Mi}
           volumeMounts:
             - {name: material, mountPath: {{ .mount | quote }}, readOnly: true}
+            {{- if $databaseV2 }}
+            - {name: database-openbao-v2, mountPath: {{ include "iori.databaseOpenBaoV2Mount" .root | quote }}, readOnly: true}
+            {{- end }}
             {{- if $keyAgent }}
             - {name: d5-agent-output, mountPath: /var/run/iori/d5-agent, readOnly: true}
             - {name: d5-key-receipt, mountPath: /var/run/iori/d5-key-receipt, readOnly: true}
             {{- end }}
       volumes:
+        {{- if $databaseV2 }}
+        {{- include "iori.databaseOpenBaoV2Volume" (dict "root" .root "purpose" "metadata") | nindent 8 }}
+        {{- end }}
         {{- with $orderInstaller }}
         {{- include "iori.databaseOrderInitVolumes" . | nindent 8 }}
         {{- end }}
@@ -503,6 +521,9 @@ spec:
   selector: {{ $labels | toYaml | nindent 4 }}
   ports:
     - {name: https, port: 443, targetPort: https, protocol: TCP}
+    {{- if $databaseV2 }}
+    - {name: db-v2-metadata, port: {{ $databaseV2Port }}, targetPort: db-v2-metadata, protocol: TCP}
+    {{- end }}
 {{- end }}
 {{- end -}}
 

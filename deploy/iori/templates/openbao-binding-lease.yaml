@@ -89,7 +89,7 @@
     "walAdmissionEnabled" .Values.walAdmission.enabled "walProfile" .Values.walAdmission.profile "walWorkload" (include "iori.walOwnerWorkload" .)
     "installationId" .Values.installationId "dbUser" "iori_db_order_lease"
     "config" $config "d5KeyAgent" $keyAgent "ingress" $ingress "extraIngress" $extraIngress "projectedSources" $projected
-    "databaseOrderInstall" $orderInstaller "unifiedLease" $unified) }}
+    "databaseOrderInstall" $orderInstaller "unifiedLease" $unified "databaseV2" (include "iori.databaseOpenBaoV2Enabled" .)) }}
 {{- end }}
 {{- end }}
 

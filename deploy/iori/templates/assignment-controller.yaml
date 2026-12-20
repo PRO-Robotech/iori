@@ -222,6 +222,24 @@
 {{- else if and (include "iori.useProjectedPins" .) (hasKey $directory "statusPeer") -}}
   {{- fail "databaseOrderDirectory.statusPeer requires an installed database order directory and API metadata owner" -}}
 {{- end -}}
+{{- $databaseV2 := dict -}}
+{{- if include "iori.databaseOpenBaoV2Enabled" . -}}
+  {{- $databaseV2 = include "iori.databaseOpenBaoV2Config" . | mustFromJson -}}
+  {{- $runtime := get $config "databaseOrderRuntime" -}}
+  {{- $openBao := get $runtime "openBao" | default dict -}}
+  {{- range $key, $value := $databaseV2.runtime -}}
+    {{- if and (hasKey $openBao $key) (not (deepEqual (get $openBao $key) $value)) -}}
+      {{- fail (printf "the installed database authority owns databaseOrderRuntime.openBao.%s" $key) -}}
+    {{- end -}}
+  {{- end -}}
+  {{- $_ := set $runtime "openBao" (merge $openBao $databaseV2.runtime) -}}
+  {{- range $key, $value := $directory.publicationPeer -}}
+    {{- if not (and (hasKey $databaseV2.publicationPeer $key) (deepEqual (get $databaseV2.publicationPeer $key) $value)) -}}
+      {{- fail "databaseOrderDirectory.publicationPeer must use the installed OpenBao controller identity" -}}
+    {{- end -}}
+  {{- end -}}
+  {{- $_ := set $directory "publicationPeer" $databaseV2.publicationPeer -}}
+{{- end -}}
 {{- $report := hasKey $directory "enrollmentReport" -}}
 {{- $kubernetesReport := false -}}
 {{- if $report -}}
@@ -239,6 +257,9 @@
                 (or $kubernetesReport $certificateReport)) -}}
     {{- fail "database enrollment requires the installed registry, publication peer and projected OpenBao authorization profile" -}}
   {{- end -}}
+{{- end -}}
+{{- if and $databaseV2 (not $kubernetesReport) -}}
+  {{- fail "databaseOrderRuntime requires the installed Kubernetes enrollment report" -}}
 {{- end -}}
 {{- $materialFiles := set $baoMaterials.public "config.json" ($config | toJson) -}}
 {{- $installationReadiness := $coldStart -}}
@@ -333,6 +354,27 @@ metadata:
   namespace: {{ .Release.Namespace | quote }}
 immutable: true
 data: {{ $materialFiles | toYaml | nindent 2 }}
+{{- if $databaseV2 }}
+---
+{{ $databaseV2.agent.configMap | toYaml }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: iori-openbao-database-v2
+  namespace: prt-iori
+immutable: true
+data: {{ $databaseV2.ioriData | toYaml | nindent 2 }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: openbao-database-v2-runtime
+  namespace: prt-openbao
+immutable: true
+data: {{ $databaseV2.platformData | toYaml | nindent 2 }}
+{{- include "iori.databaseOpenBaoV2RBAC" . | nindent 0 }}
+{{- end }}
 {{- with $journalConnections }}
 ---
 apiVersion: v1
@@ -386,11 +428,21 @@ spec:
             matchLabels: {{ include "iori.workloadStatusLabels" . | fromJson | toJson }}
       ports: [{protocol: TCP, port: {{ include "iori.databaseProviderPort" . }}}]
     {{- end }}
+    {{- if $databaseV2 }}
+    {{- include "iori.databaseOpenBaoV2NetworkRule" (dict "direction" "from" "namespace" "prt-openbao" "peer" "openbao-platform-controller"
+            "port" (include "iori.databaseProviderPort" .)) | nindent 4 }}
+    {{- end }}
   {{- else }}
   ingress: []
   {{- end }}
   egress:
     {{- $egress | toYaml | nindent 4 }}
+    {{- if $databaseV2 }}
+    {{- $port := include "iori.databaseOpenBaoV2Port" . }}
+    {{- range $peer, $ns := dict "iori-proxy" "prt-iori" "iori-openbao-binding-lease" "prt-iori" "openbao-platform-controller" "prt-openbao" }}
+    {{- include "iori.databaseOpenBaoV2NetworkRule" (dict "direction" "to" "namespace" $ns "peer" $peer "port" $port) | nindent 4 }}
+    {{- end }}
+    {{- end }}
     {{- if $databaseOfferReader }}
     - to:
         - namespaceSelector:
@@ -722,8 +774,12 @@ spec:
       {{- with $profile.imagePullSecrets }}
       imagePullSecrets: {{ toYaml . | nindent 8 }}
       {{- end }}
-      {{- if not $coldStart }}
+      {{- if or (not $coldStart) $databaseV2 }}
       initContainers:
+        {{- if $databaseV2 }}
+        {{- list $databaseV2.agent.container | toYaml | nindent 8 }}
+        {{- end }}
+        {{- if not $coldStart }}
         - name: prepare-state
           image: {{ $profile.image | quote }}
           args: [prepare-state, --volume, /var/lib/iori-controller-bootstrap]
@@ -733,6 +789,7 @@ spec:
             limits: {cpu: 150m, memory: 64Mi}
           volumeMounts:
             - {name: state, mountPath: /var/lib/iori-controller-bootstrap}
+        {{- end }}
       {{- end }}
       containers:
         - name: {{ $name }}
@@ -778,6 +835,10 @@ spec:
             {{- end }}
             {{- end }}
             - {name: controller-kubernetes, mountPath: {{ $kubeMount | quote }}, readOnly: true}
+            {{- if $databaseV2 }}
+            - {name: database-openbao-v2, mountPath: {{ include "iori.databaseOpenBaoV2Mount" . | quote }}, readOnly: true}
+            {{- list $databaseV2.agent.mount | toYaml | nindent 12 }}
+            {{- end }}
             {{- if $qualificationSQL }}
             - {name: database-qualification, mountPath: {{ $qualificationMount | quote }}, readOnly: true}
             {{- end }}
@@ -789,6 +850,10 @@ spec:
             {{- end }}
             - {name: ops, mountPath: {{ $ops | quote }}}
       volumes:
+        {{- if $databaseV2 }}
+        {{- include "iori.databaseOpenBaoV2Volume" (dict "root" . "purpose" "broker") | nindent 8 }}
+        {{- $databaseV2.agent.volumes | toYaml | nindent 8 }}
+        {{- end }}
         {{- if include "iori.useProjectedPins" . }}
         {{- include "iori.projectedPinVolume" . | nindent 8 }}
         {{- end }}
@@ -843,6 +908,12 @@ spec:
                   path: database-enrollment-token
                   expirationSeconds: 600
                   audience: iori://kind/iori-database-enrollment-reader
+              {{- if $databaseV2 }}
+              - serviceAccountToken:
+                  path: database-audit-token
+                  expirationSeconds: 600
+                  audience: iori://kind/iori-database-audit
+              {{- end }}
               - configMap:
                   name: openbao-iori-projection-cert-profile
                   optional: true
