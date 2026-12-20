@@ -119,6 +119,11 @@
 - secret:
     name: {{ include "iori.baoCertificateSecret" "api-route-proof" }}
     items: [{key: tls.key, path: api-route-proof.seed}]
+{{- if and (.Values.nativeJobs | default dict).enabled (dig "nativeEnrollment" "migration" (dict) (.Values.databaseOrder | default dict)) }}
+- secret:
+    name: tls-iori-api-migration-approval-signer
+    items: [{key: tls.key, path: migration-approval.seed}]
+{{- end }}
 {{- end -}}
 
 {{- define "iori.validateApiBaoInputs" -}}
@@ -237,6 +242,9 @@
     items:
       {{- range $key := keys (include "iori.baoPublicPins" . | mustFromJson) | sortAlpha }}
       - {key: {{ $key }}, path: {{ $key }}}
+      {{- end }}
+      {{- if and (.Values.nativeJobs | default dict).enabled (dig "nativeEnrollment" "migration" (dict) (.Values.databaseOrder | default dict)) }}
+      - {key: iori-api-migration-approval.ed25519, path: iori-api-migration-approval.ed25519}
       {{- end }}
 {{- end -}}
 

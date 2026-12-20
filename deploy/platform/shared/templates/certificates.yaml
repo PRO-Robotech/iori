@@ -43,6 +43,12 @@
 {{- else if $base -}}
   {{- $roles = include "iori.certificates.ioriBaseRoles" (dict "root" . "certificates" $profile.certificates) | mustFromJson -}}
 {{- end -}}
+{{- if and $database (.Values.nativeJobs | default dict).enabled (include "iori.kindCNPGMigrationProfile" . | mustFromJson) -}}
+  {{- $signer := "iori-api-migration-approval" -}}
+  {{- $_ := set $profile.certificates $signer (dict "certificateName" "tls-iori-api-migration-approval-signer"
+      "authority" "iori-signing" "commonName" $signer "algorithm" "Ed25519" "persistent" true) -}}
+  {{- $roles = append $roles $signer | sortAlpha -}}
+{{- end -}}
 {{- $secretNames := dict -}}
 {{- range $role := $roles -}}
   {{- $cert := get $profile.certificates $role -}}
