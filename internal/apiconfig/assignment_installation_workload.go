@@ -70,6 +70,7 @@ type loadedAssignmentInstallationWorkload struct {
 	databaseAdmissionWriter dbordereffect.WriterIdentity
 	databaseOrderRuntime    AssignmentDatabaseOrderRuntimeFactory
 	databaseNative          *loadedAssignmentDatabaseNative
+	databaseMetrics         *dbordereffect.CNPGTenantMetricsScrapes
 	databaseOrderAudit      *assignmentDatabaseOrderAuditReader
 	databaseOpenBaoAudit    *assignmentDatabaseOpenBaoAuditReader
 	databaseWriterSessions  *activeDatabaseWriterSessions
@@ -273,6 +274,7 @@ func (w *loadedAssignmentInstallationWorkload) factory(ctx context.Context, cfg 
 		return assignmentcontroller.InstallationWorkloadFactory{}, err
 	}
 	var reconcileDatabase func(context.Context, fenceproof.Address) error
+	var sweepDatabaseMetrics func(context.Context)
 	var openDatabase func(context.Context, fenceproof.Address, int64, int64) (assignmentcontroller.InstallationDatabaseSession, error)
 	if registry != nil {
 		if dir := cfg.DatabaseOrderDirectory; dir != nil && dir.PublicationPeer != nil {
@@ -296,6 +298,10 @@ func (w *loadedAssignmentInstallationWorkload) factory(ctx context.Context, cfg 
 				return assignmentcontroller.InstallationWorkloadFactory{}, errors.New("invalid database order provider or enrollment directory")
 			}
 			w.databaseOrderRuntime = w.databaseNative.factory(w, cfg, *registry)
+			w.databaseMetrics, sweepDatabaseMetrics, err = w.openCNPGTenantMetrics(ctx, registry)
+			if err != nil {
+				return assignmentcontroller.InstallationWorkloadFactory{}, err
+			}
 		}
 		if w.databaseOrderRuntime != nil {
 			openDatabase = w.openDatabaseOrderScope(cfg, registry, enroll)
@@ -316,6 +322,7 @@ func (w *loadedAssignmentInstallationWorkload) factory(ctx context.Context, cfg 
 	return assignmentcontroller.InstallationWorkloadFactory{
 		ReconcileDatabaseScope: reconcileDatabase,
 		OpenDatabaseScope:      openDatabase,
+		SweepDatabaseMetrics:   sweepDatabaseMetrics,
 		ProvisionIdentity:      provisioner.Ensure,
 		Job:                    job,
 		Build: func(ctx context.Context, scope ownercontrol.Scope, component string, identity kubeobserve.ProfileIdentityQuery,

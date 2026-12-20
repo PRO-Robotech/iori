@@ -36,7 +36,8 @@ type NativeDatabaseOrderRuntime struct {
 	DiscoveryTimeout time.Duration
 	ReconcileTimeout time.Duration
 
-	activeWriter *activeDatabaseWriterRegistration // Mounted admission shares its writer with the installation directory.
+	tenantMetrics *dbordereffect.CNPGTenantMetricsScrapes
+	activeWriter  *activeDatabaseWriterRegistration // Mounted admission shares its writer with the installation directory.
 }
 
 // RunNativeDatabaseOrderOwner joins the installed native owner, its protected
@@ -135,6 +136,12 @@ func runNativeDatabaseOrderOwner(ctx context.Context, config NativeDatabaseOrder
 		runDatabaseOrderPoll(running, owner.Coordinator, config)
 		return nil
 	})
+	if config.tenantMetrics != nil {
+		workers = append(workers, func(running context.Context) error {
+			runDatabaseTenantMetrics(running, owner, config)
+			return nil
+		})
+	}
 	if config.activeWriter == nil {
 		return runDatabaseOrderOwnerWorkers(ctx, installed, owner.Admission, workers...)
 	}

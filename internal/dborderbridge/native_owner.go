@@ -47,6 +47,7 @@ type NativeProofAuthorities struct {
 }
 
 type NativeCNPGAuthorities struct {
+	TenantMetrics        bool
 	Writer               dbordereffect.CNPGCreateClientConfig
 	Guard                *dbordereffect.CNPGWriterGuard
 	Admission            dbordereffect.Config
@@ -74,9 +75,10 @@ type NativeOpenBaoAuthorities struct {
 // NativeOwner exposes protected write-side entry points. The metadata listener
 // uses a separately opened MetadataReader and its own mTLS profile.
 type NativeOwner struct {
-	Coordinator *Coordinator
-	Admission   http.Handler
-	registry    *dborderowner.Store
+	Coordinator   *Coordinator
+	Admission     http.Handler
+	registry      *dborderowner.Store
+	tenantMetrics *nativeTenantMetricsSource
 }
 
 func (o *NativeOwner) Close() { o.registry.Close() }
@@ -172,7 +174,12 @@ func openNativeOwner(config NativeOwnerConfig, ports *nativeCNPGPorts, plan *Nat
 	if err != nil {
 		return nil, err
 	}
-	return &NativeOwner{Coordinator: coordinator, Admission: ports.admission, registry: registry}, nil
+	owner := &NativeOwner{Coordinator: coordinator, Admission: ports.admission, registry: registry}
+	if config.CNPG.TenantMetrics {
+		owner.tenantMetrics = &nativeTenantMetricsSource{target: coordinator.target, readStatus: registry.ReadProviderOrderStatus,
+			resolvePlan: plan.load, readCluster: config.CNPG.Observer.ReadItem}
+	}
+	return owner, nil
 }
 
 func openNativeCNPG(cfg NativeCNPGAuthorities, fence *dborderowner.EffectFence, plan *NativePlan,

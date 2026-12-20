@@ -38,6 +38,10 @@ type InstallationWorkloadFactory struct {
 	// OpenDatabaseScope reconfirms enrollment and prepares a scoped owner.
 	// Its operation context ends before Run starts on the installation lease.
 	OpenDatabaseScope func(context.Context, fenceproof.Address, int64, int64) (InstallationDatabaseSession, error)
+
+	// SweepDatabaseMetrics retires obsolete scrapes in bounded background
+	// batches for this installation, including after an owner restarts.
+	SweepDatabaseMetrics func(context.Context)
 }
 
 // InstallationDatabaseSession occupies the installation's single database

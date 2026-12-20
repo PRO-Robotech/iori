@@ -21,6 +21,7 @@ import (
 
 type assignmentDatabaseCNPGFile struct {
 	Version                 int                                      `json:"version"`
+	TenantMetrics           bool                                     `json:"tenantMetrics,omitempty"`
 	Kubernetes              qualificationKube                        `json:"kubernetes"`
 	WebhookName             string                                   `json:"webhookName"`
 	ApprovedDirectory       string                                   `json:"approvedDirectory"`
@@ -68,6 +69,11 @@ func LoadAssignmentDatabaseCNPG(path string) (*AssignmentDatabaseCNPG, error) {
 		!distinctAssignmentDatabaseFiles(append(reserved, file.ApprovedDirectory, file.ApprovalPublicKeyFile, kube.CAFile), activation.CAFile, activation.CertificateFile) ||
 		!validMaterialPath(activation.WriterTokenFile) || activation.WriterTokenFile == activation.CAFile || activation.WriterTokenFile == activation.CertificateFile) {
 		return nil, dborderowner.ErrInvalid
+	}
+	if file.TenantMetrics && (!kube.ManagedQualification || kube.ServerCA == nil ||
+		kube.ServerCA.IssuerName != tenantCertificateIssuer ||
+		kube.ServerCA.CASecretWriter.Username != "system:serviceaccount:prt-openbao:openbao-platform-controller") {
+		return nil, dborderowner.ErrDenied
 	}
 	key, err := loadD5LeasePublicKey(file.ApprovalPublicKeyFile)
 	if err != nil {
@@ -143,6 +149,7 @@ func (c *AssignmentDatabaseCNPG) Bind(ctx context.Context, enrollment Assignment
 			return err
 		}
 	}
+	cnpg.TenantMetrics = c.file.TenantMetrics
 	probe.CNPGProfile = reader
 	runtime.Owner.CNPG, runtime.ProviderProbe = cnpg, &probe
 	return nil

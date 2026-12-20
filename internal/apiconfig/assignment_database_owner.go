@@ -81,6 +81,7 @@ func (w *loadedAssignmentInstallationWorkload) runDatabaseOrderOwner(ctx context
 	if err != nil {
 		return err
 	}
+	runtime.tenantMetrics = w.databaseMetrics
 	runtime.Owner.Targets = &assignmentDatabaseSessionTargets{registry: registry, binding: session.Binding, lifetime: ctx, stop: stop}
 	return runNativeDatabaseOrderOwner(ctx, runtime, w.databaseAdmission)
 }

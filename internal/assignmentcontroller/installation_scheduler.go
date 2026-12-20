@@ -106,6 +106,9 @@ func (c *Controller) runNativeInstallation(ctx context.Context, interval time.Du
 	listings := make(chan installationListing)
 	events := make(chan installationWorkerEvent, 2*installationWorkers)
 	workers.Go(func() { c.listNativeInstallation(ctx, interval, listings) })
+	if sweep := c.account.workloadFactory.SweepDatabaseMetrics; sweep != nil {
+		workers.Go(func() { sweep(ctx) })
+	}
 	scheduler := installationScheduler{
 		targets:        make(map[string]*queuedInstallationTarget),
 		apps:           make(map[installationApplication]bool),
