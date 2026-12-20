@@ -53,6 +53,7 @@ func TestOnlyOneAdapterModeStarts(t *testing.T) {
 		{"admission readiness removed", []string{"kind-admission-cert", "ready"}, 2, usage},
 		{"controller flags", []string{"openbao-platform-controller", "--config", cfg}, 2, "usage: iori-adapter openbao-platform-controller"},
 		{"retired certificate verifier", []string{"verify-bao-certificates", "prt-openbao"}, 2, "usage:"},
+		{"retired launcher publisher", []string{"kind-publisher", "--config", cfg}, 2, usage},
 		{"retired bootstrap verifier", []string{"kind-key-projection", "--config", "/tmp/unused"}, 2, "usage:"},
 		{"platform key initializer retired", []string{"initialize-platform-keys", "prt-iori"}, 2, "usage: iori-adapter"},
 		{"standalone consumer check retired", []string{"wait-platform-key-consumer", "prt-iori"}, 2, "usage: iori-adapter"},

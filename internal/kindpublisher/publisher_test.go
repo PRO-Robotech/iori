@@ -14,7 +14,6 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
-	"io"
 	"math/big"
 	"os"
 	"strings"
@@ -24,60 +23,36 @@ import (
 	"github.com/PRO-Robotech/iori/internal/kindidentity"
 )
 
-func TestCarrierPublisherUsesOnlyThePinnedLocalLayout(t *testing.T) {
+func TestCarrierPublicationValidatesDigestAndPrivateAPIEndpoint(t *testing.T) {
 	digest := "sha256:" + strings.Repeat("a", 64)
 	for _, tc := range []struct {
-		name  string
-		field string
-		want  bool
+		name, digest, endpoint string
+		want                   bool
 	}{
-		{name: "release digest", field: `"carrierDigest":"` + digest + `"`, want: true},
-		{name: "remote source", field: `"source":"bootstrap.fixture.test:5055/iori/iori-launch-init@` + digest + `"`},
-		{name: "local path override", field: `"source":"oci:/tmp/other:iori-launch-init"`},
-		{name: "upper-case digest", field: `"carrierDigest":"sha256:` + strings.Repeat("A", 64) + `"`},
-		{name: "malformed digest", field: `"carrierDigest":"` + digest + `/../"`},
-		{name: "missing digest", field: `"carrierDigest":""`},
+		{"pinned installation", digest, "172.18.0.2:6443", true},
+		{"old service address", digest, "10.96.0.1:443", false},
+		{"public endpoint", digest, "203.0.113.10:6443", false},
+		{"hostname", digest, "kubernetes.default.svc:6443", false},
+		{"ipv6 endpoint", digest, "[fd00::1]:6443", false},
+		{"arbitrary local path", "/tmp/other", "172.18.0.2:6443", false},
+		{"upper-case digest", "sha256:" + strings.Repeat("A", 64), "172.18.0.2:6443", false},
+		{"missing digest", "", "172.18.0.2:6443", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			dec := json.NewDecoder(strings.NewReader(`{"version":1,"action":"publish","apiServiceIp":"10.96.0.1",` + tc.field + `}`))
-			dec.DisallowUnknownFields()
-			var cfg Config
-			err := dec.Decode(&cfg)
-			if err == nil && dec.Decode(new(any)) != io.EOF {
-				t.Fatal("configuration test input contains trailing JSON")
-			}
-			var expected subject
-			if err == nil {
-				expected, err = cfg.subject()
-			}
-			if (err == nil) != tc.want {
+			if err := ValidateCarrierPublication(tc.digest, tc.endpoint); (err == nil) != tc.want {
 				t.Fatalf("want accepted=%t, got %v", tc.want, err)
 			}
-			if tc.want && (expected.image != destinationRepo+"@"+digest || expected.destinationTag != destinationRepo+":carrier-"+strings.Repeat("a", 64)) {
-				t.Fatalf("unexpected publication subject %+v", expected)
-			}
 		})
+	}
+	expected := carrierSubject(digest)
+	if expected.image != destinationRepo+"@"+digest || expected.destinationTag != destinationRepo+":carrier-"+strings.Repeat("a", 64) {
+		t.Fatalf("unexpected publication subject %+v", expected)
 	}
 }
 
 func TestPublisherValidatesLocalImageBeforeLookingForAnExistingReceipt(t *testing.T) {
-	cfg := Config{Version: 1, Action: "publish", APIServiceIP: "10.96.0.1", CarrierDigest: "sha256:" + strings.Repeat("0", 64)}
-	if err := Run(t.Context(), cfg); !errors.Is(err, errCarrierInput) {
+	if err := ReconcileCarrier(t.Context(), "sha256:"+strings.Repeat("0", 64), "172.18.0.2:6443"); !errors.Is(err, errCarrierInput) {
 		t.Fatalf("expected invalid input before any interaction with Kubernetes, got %v", err)
-	}
-}
-
-func TestCarrierPublisherBinaryConfigForbidsDigest(t *testing.T) {
-	const config = `{"version":1,"action":"install-binary"`
-	for _, field := range []string{`""`, `null`, `"sha256:` + strings.Repeat("a", 64) + `"`} {
-		var cfg Config
-		if err := json.Unmarshal([]byte(config+`,"carrierDigest":`+field+`}`), &cfg); err == nil {
-			t.Fatalf("install-binary accepted carrierDigest=%s", field)
-		}
-	}
-	var cfg Config
-	if err := json.Unmarshal([]byte(config+`}`), &cfg); err != nil || cfg.Action != "install-binary" {
-		t.Fatalf("install-binary without a digest did not decode: %v", err)
 	}
 }
 
@@ -107,11 +82,8 @@ esac
 					t.Fatal(err)
 				}
 			}
-			expected, err := (Config{CarrierDigest: "sha256:" + hashBytes([]byte(manifest)), APIServiceIP: "10.96.0.1"}).subject()
-			if err != nil {
-				t.Fatal(err)
-			}
-			err = tools.copyCarrier(t.Context(), expected)
+			expected := carrierSubject("sha256:" + hashBytes([]byte(manifest)))
+			err := tools.copyCarrier(t.Context(), expected)
 			wantCopy := tc.inspected == manifest
 			if (err == nil) != wantCopy {
 				t.Fatalf("want copied=%t, got %v", wantCopy, err)
@@ -261,12 +233,7 @@ func TestPublishersValidateSeparateCertManagerSigningIdentities(t *testing.T) {
 
 func TestCarrierReceiptRequiresScopedDigestAndKeyOnlyBundle(t *testing.T) {
 	foreign := "bootstrap.fixture.test:5055/iori/iori-launch-init@sha256:" + strings.Repeat("a", 64)
-	cfg := Config{Version: 1, Action: "publish", APIServiceIP: "10.96.0.1",
-		CarrierDigest: "sha256:" + strings.Repeat("a", 64)}
-	expected, err := cfg.subject()
-	if err != nil {
-		t.Fatal(err)
-	}
+	expected := carrierSubject("sha256:" + strings.Repeat("a", 64))
 	statement := `{"_type":"https://in-toto.io/Statement/v1","predicateType":"` + signatureType +
 		`","subject":[{"digest":{"sha256":"` + strings.TrimPrefix(expected.digest, "sha256:") + `"}}]}`
 	bundle := `{"mediaType":"` + bundleMedia + `","verificationMaterial":{"publicKey":{"hint":"kid"},"tlogEntries":[]},` +

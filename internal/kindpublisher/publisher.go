@@ -18,7 +18,6 @@ import (
 	"encoding/pem"
 	"errors"
 	"maps"
-	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -26,7 +25,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/PRO-Robotech/iori/internal/adapterstage"
 	"github.com/PRO-Robotech/iori/internal/kindidentity"
 )
 
@@ -39,7 +37,6 @@ const (
 	carrierName      = "iori-launch-init"
 	carrierReference = "oci:" + carrierDir + ":" + carrierName
 	workMount        = "/work"
-	adapterPath      = workMount + "/iori-adapter"
 	privateKeyPath   = "/inputs/signer/tls.key"
 	certificatePath  = "/inputs/signer/tls.crt"
 	signerIssuerPath = "/inputs/signer-trust/ca.crt"
@@ -62,58 +59,6 @@ var (
 	carrierSHA256   = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 )
 
-// Config фиксирует дайджест OCI-манифеста и IP-адрес Kubernetes Service.
-type Config struct {
-	Version       int    `json:"version"`
-	Action        string `json:"action"`
-	CarrierDigest string `json:"carrierDigest,omitempty"`
-	APIServiceIP  string `json:"apiServiceIp,omitempty"`
-}
-
-func (cfg *Config) UnmarshalJSON(raw []byte) error {
-	type fields Config
-	var wire struct {
-		fields
-		Digest json.RawMessage `json:"carrierDigest"`
-	}
-	decoder := json.NewDecoder(bytes.NewReader(raw))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&wire); err != nil {
-		return err
-	}
-	if wire.Digest != nil {
-		if wire.Action == "install-binary" {
-			return errors.New("launch publisher binary staging requires its own configuration")
-		}
-		if err := json.Unmarshal(wire.Digest, &wire.CarrierDigest); err != nil {
-			return err
-		}
-	}
-	*cfg = Config(wire.fields)
-	return nil
-}
-
-func Run(ctx context.Context, cfg Config) error {
-	if cfg.Version != 1 {
-		return errors.New("invalid launch publisher configuration version")
-	}
-	switch cfg.Action {
-	case "install-binary":
-		if cfg.CarrierDigest != "" || cfg.APIServiceIP != "" {
-			return errors.New("launch publisher binary staging requires its own configuration")
-		}
-		return adapterstage.Install(workMount)
-	case "publish":
-		expected, err := cfg.subject()
-		if err != nil {
-			return err
-		}
-		return reconcileCarrier(ctx, expected, net.JoinHostPort(cfg.APIServiceIP, "443"), nil)
-	default:
-		return errors.New("invalid launch publisher configuration action")
-	}
-}
-
 type subject struct {
 	source, image, digest, destinationTag string
 	referenceAnnotation                   string
@@ -125,9 +70,28 @@ func ReconcileCarrier(ctx context.Context, digest, apiEndpoint string) error {
 	if err := ValidateCarrierPublication(digest, apiEndpoint); err != nil {
 		return err
 	}
-	return reconcileCarrier(ctx, carrierSubject(digest), apiEndpoint, func(token []byte) error {
+	expected := carrierSubject(digest)
+	// The local release is verified even on retries that find a sealed receipt.
+	if err := verifyCarrierInput(ctx, expected.digest); err != nil {
+		return errors.Join(errCarrierInput, err)
+	}
+	target, err := openDestination(apiEndpoint)
+	if err != nil {
+		return err
+	}
+	defer target.client.CloseIdleConnections()
+	current, err := target.read(ctx)
+	if err != nil {
+		return err
+	}
+	tools, release, err := openTooling(kindidentity.VerifyLaunchPublisherCertificate, func(token []byte) error {
 		return validatePublisherToken(token, applicationNamespace, "application-publisher", carrierAudience)
 	})
+	if err != nil {
+		return err
+	}
+	defer release()
+	return reconcileCarrierReceipt(ctx, target, current, expected, tools)
 }
 
 // ValidateCarrierPublication checks the two immutable controller inputs.
@@ -138,37 +102,6 @@ func ValidateCarrierPublication(digest, apiEndpoint string) error {
 		return errors.New("invalid carrier digest or pinned Kubernetes endpoint")
 	}
 	return nil
-}
-
-func reconcileCarrier(ctx context.Context, expected subject, endpoint string, validateToken func([]byte) error) error {
-	// The local release is verified even on retries that find a sealed receipt.
-	if err := verifyCarrierInput(ctx, expected.digest); err != nil {
-		return errors.Join(errCarrierInput, err)
-	}
-	target, err := openDestination(endpoint)
-	if err != nil {
-		return err
-	}
-	defer target.client.CloseIdleConnections()
-	current, err := target.read(ctx)
-	if err != nil {
-		return err
-	}
-	tools, release, err := openTooling(kindidentity.VerifyLaunchPublisherCertificate, validateToken)
-	if err != nil {
-		return err
-	}
-	defer release()
-	return reconcileCarrierReceipt(ctx, target, current, expected, tools)
-}
-
-func (cfg Config) subject() (subject, error) {
-	ip, ipErr := netip.ParseAddr(cfg.APIServiceIP)
-	if !carrierSHA256.MatchString(cfg.CarrierDigest) ||
-		ipErr != nil || ip.String() != cfg.APIServiceIP || ip.IsLoopback() || ip.IsUnspecified() || ip.IsMulticast() || ip.Zone() != "" {
-		return subject{}, errors.New("invalid digest-pinned carrier source or Kubernetes Service pin")
-	}
-	return carrierSubject(cfg.CarrierDigest), nil
 }
 
 func carrierSubject(digest string) subject {
