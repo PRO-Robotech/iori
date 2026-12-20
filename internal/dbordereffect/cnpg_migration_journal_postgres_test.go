@@ -9,11 +9,13 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"regexp"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
@@ -76,33 +78,161 @@ func migrationJournalDatabase(t *testing.T) (*pgxpool.Pool, *pgxpool.Config, *pg
 		t.Fatal(err)
 	}
 	admin := connect("iori")
-	sql, err := os.ReadFile("../../deploy/postgresql/20261220070000_job_migration_leases.sql")
-	if err != nil {
-		t.Fatal(err)
-	}
-	networkSQL, err := os.ReadFile("../../deploy/postgresql/20261220191000_job_migration_network.sql")
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = admin.Exec(ctx, `
+	_, err := admin.Exec(ctx, `
         REVOKE ALL ON DATABASE iori FROM public;
+        CREATE ROLE iori_runtime NOLOGIN;
         CREATE ROLE iori_job_migration_owner NOLOGIN;
         CREATE ROLE iori_job_migration_runtime NOLOGIN;
         CREATE ROLE iori_job_migration_read NOLOGIN;
         CREATE ROLE iori_job_migration LOGIN IN ROLE iori_job_migration_runtime;
         CREATE ROLE iori_job_migration_reader LOGIN IN ROLE iori_job_migration_read;
-        GRANT CONNECT ON DATABASE iori TO iori_job_migration_runtime,iori_job_migration_read;
-        GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO iori_job_migration_runtime,iori_job_migration_read;
-        GRANT CREATE ON DATABASE iori TO iori_job_migration_owner;
-        SET ROLE iori_job_migration_owner;
-    `+string(sql)+string(networkSQL)+`
-        RESET ROLE;
-        REVOKE CREATE ON DATABASE iori FROM iori_job_migration_owner;
+        GRANT CONNECT ON DATABASE iori TO iori_runtime, iori_job_migration_runtime, iori_job_migration_read;
+        GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO iori_runtime;
     `, pgx.QueryExecModeSimpleProtocol)
 	if err != nil {
 		t.Fatal(err)
 	}
+	contract := cnpgMigrationJournalFixtureSQL(t)
+	if _, err := admin.Exec(ctx, contract, pgx.QueryExecModeSimpleProtocol); err != nil {
+		t.Fatal(err)
+	}
+	// In a Jobs-only profile the API login can appear after postInit SQL.
+	if _, err := admin.Exec(ctx, `CREATE ROLE iori_api LOGIN IN ROLE iori_runtime;
+        CREATE ROLE iori_job_migration_neighbor LOGIN IN ROLE iori_runtime`, pgx.QueryExecModeSimpleProtocol); err != nil {
+		t.Fatal(err)
+	}
 	return admin, config("iori_job_migration", "iori"), config("iori_job_migration_reader", "iori")
+}
+
+func cnpgMigrationJournalFixtureSQL(t *testing.T) string {
+	t.Helper()
+	if path := os.Getenv("IORI_CNPG_MIGRATION_RENDERED_SQL"); path != "" {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(raw)
+	}
+	parts := []string{
+		"20261220070000_job_migration_leases.sql",
+		"20261220191000_job_migration_network.sql",
+		"20261220234000_job_migration_api_readback.sql",
+	}
+	transaction := regexp.MustCompile(`(?m)^(BEGIN|COMMIT);[ \t]*\r?$`)
+	sql := `BEGIN;
+        SET LOCAL search_path = pg_catalog, pg_temp;
+        GRANT CREATE ON DATABASE iori TO iori_job_migration_owner;
+        SET LOCAL ROLE iori_job_migration_owner;
+    `
+	for _, name := range parts {
+		data, err := os.ReadFile("../../deploy/postgresql/" + name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sql += transaction.ReplaceAllString(string(data), "")
+	}
+	return sql + `RESET ROLE;
+        REVOKE CREATE ON DATABASE iori FROM iori_job_migration_owner;
+        GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO iori_job_migration_runtime, iori_job_migration_read;
+        COMMIT;`
+}
+
+func checkCNPGMigrationAPILeaseFixture(t *testing.T, admin *pgxpool.Pool, base *pgxpool.Config, wal *migrationFixtureWAL, request CNPGMigrationLeaseRequest) {
+	t.Helper()
+	ctx := t.Context()
+	open := func(user string) *pgxpool.Pool {
+		t.Helper()
+		config := base.Copy()
+		config.ConnConfig.User = user
+		pool, err := pgxpool.NewWithConfig(ctx, config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(pool.Close)
+		return pool
+	}
+	api, neighbor := open("iori_api"), open("iori_job_migration_neighbor")
+	read, err := NewCNPGMigrationAPILeaseReader(ctx, api, wal)
+	if err != nil {
+		t.Fatal("API exact lease readback is unavailable after login enrollment", err)
+	}
+	record, err := read(ctx, request)
+	if err != nil || record.Request != request || record.Phase != CNPGMigrationRetired || record.Version != 4 || record.LoginOID != 71 {
+		t.Fatal("API did not confirm the exact retired lease", err)
+	}
+	for _, key := range []string{"pod", "job", "deadline", "decision"} {
+		candidate := request
+		switch key {
+		case "pod":
+			candidate.Key.PodUID = uid(970)
+		case "job":
+			candidate.Key.JobUID = uid(971)
+		case "deadline":
+			candidate.ExpiresAt = candidate.ExpiresAt.Add(time.Second)
+		case "decision":
+			candidate.Key.DecisionID = uid(972)
+		}
+		if got, err := read(ctx, candidate); got.Valid() || !errors.Is(err, dborderowner.ErrDenied) {
+			t.Fatalf("API lease readback accepted unmatched %s: %v", key, err)
+		}
+	}
+	wal.reject.Store(true)
+	if got, err := read(ctx, request); got.Valid() || !errors.Is(err, dborderowner.ErrUnavailable) {
+		t.Fatal("API published an unconfirmed lease", err)
+	}
+	wal.reject.Store(false)
+	raw, err := json.Marshal(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewCNPGMigrationAPILeaseReader(ctx, neighbor, wal); !errors.Is(err, dborderowner.ErrUnavailable) {
+		t.Fatal("neighbor login was admitted through the API pool", err)
+	}
+	var version int64
+	if err := neighbor.QueryRow(ctx, `SELECT lease_version FROM iori_job_migration_api.read_lease($1::jsonb)`, raw).Scan(&version); !errors.Is(err, pgx.ErrNoRows) {
+		t.Fatal("a different runtime member could read the API's exact request", err)
+	}
+	for _, check := range []struct {
+		pool *pgxpool.Pool
+		sql  string
+	}{
+		{api, `SELECT lease_version FROM iori_job_migration.read_lease($1::jsonb)`},
+		{api, `SELECT version FROM iori_job_migration.leases WHERE request = $1::jsonb`},
+		{open("iori_job_migration_reader"), `SELECT lease_version FROM iori_job_migration_api.read_lease($1::jsonb)`},
+	} {
+		var pgErr *pgconn.PgError
+		if err := check.pool.QueryRow(ctx, check.sql, raw).Scan(&version); !errors.As(err, &pgErr) || pgErr.Code != "42501" {
+			t.Fatal("API readback changed permissions on an adjacent lane", err)
+		}
+	}
+	const updateDeadline = `UPDATE iori_job_migration.leases SET expires_at = $1 WHERE decision_id = $2::uuid`
+	if _, err := admin.Exec(ctx, updateDeadline, request.ExpiresAt.Add(time.Second), request.Key.DecisionID); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := read(ctx, request); got.Valid() || !errors.Is(err, dborderowner.ErrDenied) {
+		t.Fatalf("unchanged lease request masked a different stored deadline: %v", err)
+	}
+	if _, err := admin.Exec(ctx, updateDeadline, request.ExpiresAt, request.Key.DecisionID); err != nil {
+		t.Fatal(err)
+	}
+	for _, change := range []struct{ apply, restore string }{
+		{"GRANT EXECUTE ON FUNCTION iori_job_migration_api.read_lease(jsonb) TO PUBLIC",
+			"REVOKE EXECUTE ON FUNCTION iori_job_migration_api.read_lease(jsonb) FROM PUBLIC"},
+		{"ALTER FUNCTION iori_job_migration_api.read_lease(jsonb) SET search_path TO pg_catalog",
+			"ALTER FUNCTION iori_job_migration_api.read_lease(jsonb) SET search_path TO pg_catalog, pg_temp"},
+		{"ALTER FUNCTION iori_job_migration_api.read_lease(jsonb) OWNER TO iori_dl01_admin",
+			"ALTER FUNCTION iori_job_migration_api.read_lease(jsonb) OWNER TO iori_job_migration_owner"},
+	} {
+		if _, err := admin.Exec(ctx, change.apply); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := read(ctx, request); got.Valid() || !errors.Is(err, dborderowner.ErrUnavailable) {
+			t.Fatalf("an existing API connection accepted contract drift: %v", err)
+		}
+		if _, err := admin.Exec(ctx, change.restore); err != nil {
+			t.Fatal(err)
+		}
+	}
 }
 
 func TestCNPGMigrationLeaseJournalPostgres(t *testing.T) {
@@ -222,6 +352,9 @@ func TestCNPGMigrationLeaseJournalPostgres(t *testing.T) {
 	if got, err := r.ReadLease(ctx, q); err != nil || got.Phase != CNPGMigrationRetired || got.Version != 4 || got.LoginOID != 71 {
 		t.Fatal("retired read", err)
 	}
+	t.Run("central API can only confirm a complete lease", func(t *testing.T) {
+		checkCNPGMigrationAPILeaseFixture(t, admin, writeCfg, wal, q)
+	})
 	_, err = w.Reserve(ctx, q)
 	check(err, denied)
 	early := request(303)

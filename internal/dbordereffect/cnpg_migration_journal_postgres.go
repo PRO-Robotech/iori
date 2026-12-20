@@ -143,8 +143,21 @@ func checkMigrationJournal(ctx context.Context, conn interface {
 }
 
 func (s *CNPGMigrationLeaseReaderPostgres) ReadLease(ctx context.Context, q CNPGMigrationLeaseRequest) (CNPGMigrationLeaseRecord, error) {
+	if s == nil || s.journal == nil {
+		return CNPGMigrationLeaseRecord{}, dborderowner.ErrUnavailable
+	}
+	return readCNPGMigrationLease(ctx, s.journal.pool, s.journal.authority, q,
+		`SELECT lease_version,lease_phase,lease_oid FROM iori_job_migration.read_lease($1)`,
+		func(ctx context.Context, tx pgx.Tx) error {
+			return checkMigrationJournal(ctx, tx, "iori_job_migration_reader")
+		})
+}
+
+func readCNPGMigrationLease(ctx context.Context, pool *pgxpool.Pool, authority store.WALAuthority, q CNPGMigrationLeaseRequest,
+	query string, check func(context.Context, pgx.Tx) error,
+) (CNPGMigrationLeaseRecord, error) {
 	var empty CNPGMigrationLeaseRecord
-	if s == nil || s.journal == nil || s.journal.pool == nil || ctx == nil || ctx.Err() != nil {
+	if pool == nil || ctx == nil || ctx.Err() != nil {
 		return empty, dborderowner.ErrUnavailable
 	}
 	if !q.Valid() {
@@ -156,11 +169,11 @@ func (s *CNPGMigrationLeaseReaderPostgres) ReadLease(ctx context.Context, q CNPG
 	}
 	var version, oid int64
 	var phase string
-	err = store.WithWALLocalFlush(ctx, s.journal.pool, s.journal.authority, pgx.ReadCommitted, pgx.ReadOnly, func(tx pgx.Tx) (bool, error) {
-		if err := checkMigrationJournal(ctx, tx, "iori_job_migration_reader"); err != nil {
+	err = store.WithWALLocalFlush(ctx, pool, authority, pgx.ReadCommitted, pgx.ReadOnly, func(tx pgx.Tx) (bool, error) {
+		if err := check(ctx, tx); err != nil {
 			return false, err
 		}
-		err := tx.QueryRow(ctx, `SELECT lease_version,lease_phase,lease_oid FROM iori_job_migration.read_lease($1)`, encoded).Scan(&version, &phase, &oid)
+		err := tx.QueryRow(ctx, query, encoded).Scan(&version, &phase, &oid)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return false, dborderowner.ErrDenied
 		}
