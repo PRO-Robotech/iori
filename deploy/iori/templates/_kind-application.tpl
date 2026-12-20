@@ -285,6 +285,15 @@
     {{- $_ := set $node.platform.references "databases" (include "iori.kindNativeDatabaseMetadata" $ | mustFromJson) -}}
     {{- $_ := set $node.vaultProjectionAuthority.nativeWorkloads "qualificationCallerUri" "spiffe://iori-kind.local/ns/prt-cnpg/sa/iori-cnpg-qualification-capture" -}}
   {{- end -}}
+  {{- if and (eq $name "api") (hasKey $.Values.kindApplication "workloadUsageSource") -}}
+    {{- $usageSource := $.Values.kindApplication.workloadUsageSource -}}
+    {{- if not (and (kindIs "string" $usageSource) (has $usageSource (list "" "cadvisor"))) -}}
+      {{- fail "kindApplication.workloadUsageSource must be empty or cadvisor" -}}
+    {{- end -}}
+    {{- if $usageSource -}}
+      {{- $_ := set $node.runtime.workloadUsage "source" $usageSource -}}
+    {{- end -}}
+  {{- end -}}
   {{- if and (eq $name "assignment-controller") (include "iori.kindUnifiedWALInstallation" $) -}}
     {{- $registry := (get $configs "api" | mustFromJson).platform.registry -}}
     {{- $profile := get $registry.profiles $registry.defaultProfileId -}}

@@ -33,10 +33,21 @@ type Selection struct {
 	PodUIDs   []string
 	Start     time.Time
 	End       time.Time
+	source    Source
 }
 
+// Source selects the installed private workload usage measurement format.
+type Source string
+
+const (
+	SourceCgroup   Source = ""
+	SourceCADvisor Source = "cadvisor"
+)
+
+func (s Source) valid() bool { return s == SourceCgroup || s == SourceCADvisor }
+
 func (q Selection) Valid(now time.Time) bool {
-	if !jwsv1.ValidID(q.ClusterID) || len(q.PodUIDs) == 0 || len(q.PodUIDs) > MaxPods ||
+	if !q.source.valid() || !jwsv1.ValidID(q.ClusterID) || len(q.PodUIDs) == 0 || len(q.PodUIDs) > MaxPods ||
 		q.Start.UnixMilli() <= 0 || !q.Start.Before(q.End) ||
 		q.End.After(now) || !now.Before(q.Start.Add(contract.Freshness)) ||
 		!q.Start.Equal(q.Start.Truncate(time.Millisecond)) || !q.End.Equal(q.End.Truncate(time.Millisecond)) {
@@ -53,10 +64,14 @@ func (q Selection) Valid(now time.Time) bool {
 }
 
 func (q Selection) form() url.Values {
-	return url.Values{
+	form := url.Values{
 		"cluster": {q.ClusterID}, "pod": slices.Clone(q.PodUIDs),
 		"start": {strconv.FormatInt(q.Start.UnixMilli(), 10)}, "end": {strconv.FormatInt(q.End.UnixMilli(), 10)},
 	}
+	if q.source != SourceCgroup {
+		form.Set("source", string(q.source))
+	}
+	return form
 }
 
 // VictoriaForm accepts only the typed query emitted by the Iori API and builds
@@ -65,13 +80,17 @@ func VictoriaForm(form url.Values, clusterID string, now time.Time) (url.Values,
 	start, startErr := strconv.ParseInt(form.Get("start"), 10, 64)
 	end, endErr := strconv.ParseInt(form.Get("end"), 10, 64)
 	q := Selection{ClusterID: form.Get("cluster"), PodUIDs: form["pod"],
-		Start: time.UnixMilli(start), End: time.UnixMilli(end)}
+		Start: time.UnixMilli(start), End: time.UnixMilli(end), source: Source(form.Get("source"))}
 	if startErr != nil || endErr != nil || q.ClusterID != clusterID || !q.Valid(now) || q.form().Encode() != form.Encode() {
 		return nil, false
 	}
 	// Both UID alternatives and the cluster label have already passed their
 	// respective canonical grammars.
-	selector := `{__name__=~"` + CPUCounter + "|" + Memory + `",cluster_id=` + strconv.Quote(q.ClusterID) +
+	names := CPUCounter + "|" + Memory
+	if q.source == SourceCADvisor {
+		names = cadvisorCPU + "|" + cadvisorMemory + "|" + cadvisorStart
+	}
+	selector := `{__name__=~"` + names + `",cluster_id=` + strconv.Quote(q.ClusterID) +
 		`,pod_uid=~"` + strings.Join(q.PodUIDs, "|") + `"}`
 	return url.Values{
 		"match[]": {selector}, "start": {q.Start.UTC().Format(time.RFC3339Nano)}, "end": {q.End.UTC().Format(time.RFC3339Nano)},

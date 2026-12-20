@@ -21,16 +21,26 @@ import (
 
 var ErrUnavailable = errors.New("workload usage source unavailable")
 
-type Client struct{ transport *observabilityhttp.Client }
+type Client struct {
+	transport *observabilityhttp.Client
+	source    Source
+}
 
 func New(queryURL string, loadTLS func() (*tls.Config, error)) (*Client, error) {
+	return NewWithSource(queryURL, loadTLS, SourceCgroup)
+}
+
+func NewWithSource(queryURL string, loadTLS func() (*tls.Config, error), source Source) (*Client, error) {
+	if !source.valid() {
+		return nil, errors.New("invalid workload usage source")
+	}
 	transport, err := observabilityhttp.New(observabilityhttp.Config{
 		URL: queryURL, PathSuffix: QueryPath, LoadTLS: loadTLS, ReplyType: StreamType, MaxReplyBytes: MaxReplyBytes,
 	})
 	if err != nil {
 		return nil, err
 	}
-	return &Client{transport: transport}, nil
+	return &Client{transport: transport, source: source}, nil
 }
 
 // PodMeasurement covers the interval between two real counter samples and
@@ -42,6 +52,7 @@ type PodMeasurement struct {
 }
 
 func (c *Client) Read(ctx context.Context, q Selection) (map[string]PodMeasurement, error) {
+	q.source = c.source
 	if !q.Valid(time.Now()) {
 		return nil, ErrUnavailable
 	}
@@ -49,7 +60,21 @@ func (c *Client) Read(ctx context.Context, q Selection) (map[string]PodMeasureme
 	if err != nil {
 		return nil, ErrUnavailable
 	}
+	if c.source == SourceCADvisor {
+		return readCADvisorSamples(raw, q)
+	}
 	return readSamples(raw, q)
+}
+
+type exportSeries struct {
+	Metric     map[string]string `json:"metric"`
+	Timestamps []int64           `json:"timestamps"`
+	Values     []*float64        `json:"values"`
+}
+
+func (s *exportSeries) decode(raw []byte, cluster string) bool {
+	return json.Unmarshal(raw, s) == nil && s.Metric["cluster_id"] == cluster &&
+		len(s.Timestamps) > 0 && len(s.Timestamps) == len(s.Values)
 }
 
 type samples struct {
@@ -67,14 +92,9 @@ func readSamples(raw []byte, q Selection) (map[string]PodMeasurement, error) {
 	}
 	scanner := bufio.NewScanner(bytes.NewReader(raw))
 	for scanner.Scan() {
-		var series struct {
-			Metric     map[string]string `json:"metric"`
-			Timestamps []int64           `json:"timestamps"`
-			Values     []*float64        `json:"values"`
-		}
-		if json.Unmarshal(scanner.Bytes(), &series) != nil || len(series.Metric) != 5 ||
-			len(series.Timestamps) == 0 || len(series.Timestamps) != len(series.Values) ||
-			series.Metric["cluster_id"] != q.ClusterID || !contract.ValidPodUID(series.Metric["collector_uid"]) {
+		var series exportSeries
+		if !series.decode(scanner.Bytes(), q.ClusterID) || len(series.Metric) != 5 ||
+			!contract.ValidPodUID(series.Metric["collector_uid"]) {
 			return nil, ErrUnavailable
 		}
 		pod := selected[series.Metric["pod_uid"]]

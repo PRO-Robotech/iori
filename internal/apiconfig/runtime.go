@@ -60,9 +60,10 @@ type applicationMetricsConfig struct {
 }
 
 type workloadUsageConfig struct {
-	QueryURL  string `json:"queryUrl"`
-	ClusterID string `json:"clusterId"`
-	TLS       MTLS   `json:"tls"`
+	QueryURL  string               `json:"queryUrl"`
+	ClusterID string               `json:"clusterId"`
+	Source    workloadusage.Source `json:"source,omitempty"`
+	TLS       MTLS                 `json:"tls"`
 }
 
 type environmentWithdrawalConfig struct {
@@ -299,7 +300,7 @@ func (c Config) LoadRuntime() (apiruntime.Config, error) {
 	if runtime.WorkloadUsage != nil {
 		cfg := runtime.WorkloadUsage
 		result.WorkloadUsageCluster = cfg.ClusterID
-		if result.WorkloadUsage, err = workloadusage.New(cfg.QueryURL, cfg.TLS.Load); err != nil {
+		if result.WorkloadUsage, err = workloadusage.NewWithSource(cfg.QueryURL, cfg.TLS.Load, cfg.Source); err != nil {
 			return apiruntime.Config{}, fmt.Errorf("load runtime.workloadUsage: %w", err)
 		}
 	}

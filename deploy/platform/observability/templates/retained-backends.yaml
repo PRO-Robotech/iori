@@ -1,6 +1,9 @@
 {{- $owner := dict "meta.helm.sh/release-name" .Release.Name "meta.helm.sh/release-namespace" .Release.Namespace -}}
 {{- $rendered := include (print .Template.BasePath "/_observability-backends.tpl") . -}}
 {{- $rendered = printf "%s\n---\n%s" (trim $rendered) (trim (include (print .Template.BasePath "/_cnpg-scrapes.tpl") .)) -}}
+{{- if .Values.kubeletWorkloadUsage.enabled -}}
+  {{- $rendered = printf "%s\n---\n%s" $rendered (trim (include (print .Template.BasePath "/_kubelet-workload-scrape.tpl") .)) -}}
+{{- end -}}
 {{- range $document := splitList "\n---\n" (trim $rendered) -}}
   {{- $desired := fromYaml $document -}}
   {{- $name := $desired.metadata.name -}}

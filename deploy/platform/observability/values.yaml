@@ -8,6 +8,8 @@ edgeWriterUsernames:
   - system:serviceaccount:prt-iori:iori-controller
 routeBindings: []
 workloadBindings: []
+kubeletWorkloadUsage:
+  enabled: false
 storage:
   className: standard
   logs: 2Gi

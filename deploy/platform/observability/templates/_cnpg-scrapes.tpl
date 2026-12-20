@@ -14,6 +14,11 @@ spec:
   selectAllByDefault: false
   enableKubernetesAPISelectors: true
   ignoreNamespaceSelectors: false
+  {{- if .Values.kubeletWorkloadUsage.enabled }}
+  nodeScrapeSelector:
+    matchLabels:
+      iori.pro-robotech.io/scrape: kubelet-workload-usage
+  {{- end }}
   podScrapeSelector:
     matchExpressions:
       - key: iori.pro-robotech.io/scrape

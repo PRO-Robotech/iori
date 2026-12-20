@@ -1,0 +1,42 @@
+{{- $parts := list `[0-9a-f]{8}` `[0-9a-f]{4}` `[0-9a-f]{4}` `[0-9a-f]{4}` `[0-9a-f]{12}` -}}
+{{- $uid := join "-" $parts -}}
+{{- $sliceUID := join "_" $parts -}}
+{{- $root := printf `/(kubepods/(burstable/|besteffort/)?pod%s|kubepods\.slice/(kubepods-pod%s\.slice|kubepods-burstable\.slice/kubepods-burstable-pod%s\.slice|kubepods-besteffort\.slice/kubepods-besteffort-pod%s\.slice))` $uid $sliceUID $sliceUID $sliceUID -}}
+apiVersion: operator.victoriametrics.com/v1beta1
+kind: VMNodeScrape
+metadata:
+  name: iori-kubelet-workload-usage
+  namespace: {{ .Release.Namespace }}
+  labels:
+    iori.pro-robotech.io/scrape: kubelet-workload-usage
+spec:
+  scheme: https
+  path: /metrics/cadvisor
+  follow_redirects: false
+  honorLabels: false
+  honorTimestamps: false
+  interval: 10s
+  scrapeTimeout: 4s
+  sampleLimit: 4000
+  max_scrape_size: 16MiB
+  bearerTokenFile: /var/run/secrets/kubernetes.io/serviceaccount/token
+  tlsConfig:
+    caFile: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+  relabelConfigs:
+    # Use the live Node's InternalIP and validate that IP in the serving certificate.
+    - {action: keep, sourceLabels: [__meta_kubernetes_node_address_InternalIP], regex: '(?:[0-9]{1,3}\.){3}[0-9]{1,3}|[0-9a-fA-F:]*:[0-9a-fA-F:]+'}
+    - {sourceLabels: [__meta_kubernetes_node_address_InternalIP], regex: '((?:[0-9]{1,3}\.){3}[0-9]{1,3})', targetLabel: __address__, replacement: '${1}:10250'}
+    - {sourceLabels: [__meta_kubernetes_node_address_InternalIP], regex: '([0-9a-fA-F:]*:[0-9a-fA-F:]+)', targetLabel: __address__, replacement: '[${1}]:10250'}
+    - {sourceLabels: [__meta_kubernetes_node_name], targetLabel: node_name}
+    - {sourceLabels: [__address__], targetLabel: kubelet_endpoint}
+    - {targetLabel: cluster_id, replacement: {{ .Values.clusterId | quote }}}
+  metricRelabelConfigs:
+    # The Pod root is the aggregate. Child containers and per-CPU samples would double count.
+    - {action: keep, sourceLabels: [__name__, cpu, container], regex: 'container_cpu_usage_seconds_total;total;|container_memory_working_set_bytes;;|container_start_time_seconds;;'}
+    - {action: keep, sourceLabels: [id], regex: {{ $root | quote }}}
+    - sourceLabels: [id]
+      regex: '.*pod([0-9a-f]{8})[-_]([0-9a-f]{4})[-_]([0-9a-f]{4})[-_]([0-9a-f]{4})[-_]([0-9a-f]{12})(?:\.slice)?'
+      targetLabel: pod_uid
+      replacement: '${1}-${2}-${3}-${4}-${5}'
+    - {sourceLabels: [__name__], regex: 'container_(.+)', targetLabel: __name__, replacement: 'iori_cadvisor_pod_${1}'}
+    - {action: labelkeep, regex: '__name__|cluster_id|node_name|kubelet_endpoint|pod_uid|id'}

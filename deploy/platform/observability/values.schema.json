@@ -6,6 +6,12 @@
   "properties": {
     "clusterId": {"$ref": "#/definitions/name"},
     "managedObservations": {"type": "boolean"},
+    "kubeletWorkloadUsage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled"],
+      "properties": {"enabled": {"type": "boolean"}}
+    },
     "adapterImage": {"type": "string", "pattern": "^[^@\\s]+@sha256:[a-f0-9]{64}$"},
     "certificateProfile": {"const": "full"},
     "victoria-metrics-operator": {"type": "object"},
