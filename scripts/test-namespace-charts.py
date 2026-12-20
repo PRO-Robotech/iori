@@ -461,7 +461,7 @@ class NamespaceChartTests(unittest.TestCase):
                     for archive in item.dependencies])
                 for name, pin in item.dependencies.items():
                     self.assertEqual(sha256((VENDOR / name).read_bytes()).hexdigest(), pin)
-        self.assertEqual(sum(len(profile["certificates"]) for profile in self.inventory.values()), 60)
+        self.assertEqual(sum(len(profile["certificates"]) for profile in self.inventory.values()), 62)
 
     def test_standalone_kaname_guide_matches_the_pinned_package(self):
         archive, = PLAN["kaname"].dependencies
@@ -1564,9 +1564,18 @@ class NamespaceChartTests(unittest.TestCase):
                 with archive.extractfile(prefix + store + ".sql") as content:
                     self.assertEqual(content.read(), b"\n".join((root / name).read_bytes() for name in parts))
 
+    def publish_native_job_key(self):
+        # Mirror the immutable public record established by OpenBao. Keep the
+        # default fixture empty so enabling Jobs without a key still fails.
+        name = "openbao-native-job-public"
+        public = base64.urlsafe_b64encode(sha256(b"native-job-owner").digest()).decode().rstrip("=")
+        self.server.documents["/api/v1/namespaces/prt-openbao/configmaps/" + name] = publication(
+            "prt-openbao", "openbao", name, {"job-owner.ed25519": public})
+
     def test_iori_job_storage(self):
         values = self.iori_inputs()
         values["nativeJobs"] = {"enabled": True}
+        self.publish_native_job_key()
         docs = self.render("iori", values=values)
         self.assert_job_storage(docs)
         self.assertEqual(docs["NetworkPolicy", "iori-postgres-clients"]["spec"]["ingress"], [])
@@ -1969,6 +1978,7 @@ class NamespaceChartTests(unittest.TestCase):
     def test_iori_order_sql_on_postgres(self):
         values = self.iori_inputs()
         values["nativeJobs"] = {"enabled": True}
+        self.publish_native_job_key()
         docs = self.render("iori", values=values)
         self.assert_database_order_genesis(docs)
         cluster = docs["Cluster", "iori-postgres"]["spec"]
@@ -2336,6 +2346,7 @@ class NamespaceChartTests(unittest.TestCase):
     def test_iori_migration_stage_uses_only_the_installed_wal_peer(self):
         platform = "openbao-platform-controller"
         values = self.iori_inputs() | {"nativeJobs": {"enabled": True}}
+        self.publish_native_job_key()
         self.render_database_qualification(values, error="requires the sealed OpenBao ConfigMap")
         pins = self.publish_database_endpoints()
         iori = self.render_database_qualification(values)
@@ -2436,7 +2447,8 @@ class NamespaceChartTests(unittest.TestCase):
         self.assertIn(("Job", "openbao-authorization-controller"), docs)
         self.assertEqual({name for kind, name in docs if kind == "Bundle"}, set(expected_bundles))
         self.assertEqual(len(expected_bundles), 29)
-        self.assertEqual(sum(len(consumers) for _, consumers in expected_bundles.values()), 67)
+        self.assertEqual(sum(len(consumers) for _, consumers in expected_bundles.values()), 68)
+        self.assertEqual(expected_bundles["trust-iori-signing"][1], ["prt-iori", "prt-kaname", "prt-openbao"])
         self.assertEqual(expected_bundles["bao-certificates-trust"], (KANAME_POSTGRES_CA, ["prt-kaname", "prt-openbao"]))
         for name, (key, consumers) in expected_bundles.items():
             with self.subTest(bundle=name):

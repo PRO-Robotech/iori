@@ -1,5 +1,5 @@
 diff --git a/deploy/iori/templates/_api-postgres.tpl b/deploy/iori/templates/_api-postgres.tpl
-index b8009e78d93add752d8c2d7b811725b1b3d096e1..b902883aaf85fdacc22083f130ca6900247597e8 100644
+index b8009e78d93add752d8c2d7b811725b1b3d096e1..00b08b4badcc9facc96200ad15706f1f300ba0d6 100644
 --- a/deploy/iori/templates/_api-postgres.tpl
 +++ b/deploy/iori/templates/_api-postgres.tpl
 @@ -58,6 +58,9 @@ metadata:
@@ -34,11 +34,11 @@ index b8009e78d93add752d8c2d7b811725b1b3d096e1..b902883aaf85fdacc22083f130ca6900
                         "users" (list "iori_vault_projection_proof" "iori_vault_route" "iori_vault_workload_guard"
 -                                     "iori_workload_fence_reader" "iori_workload_readback" "iori_db_order_scope_directory"))
 +                                     "iori_workload_fence_reader" "iori_workload_readback" "iori_job_plan" "iori_job_issuance" "iori_job_issuance_reader" "iori_job_activation" "iori_job_migration"
-+                                     "iori_db_order_scope_directory"))
++                                     "iori_job_pod_reader" "iori_db_order_scope_directory"))
      | mustToJson -}}
  {{- end -}}
 
-@@ -102,7 +110,10 @@ data:
+@@ -102,7 +110,11 @@ data:
  {{- $root := .root -}}
  {{- $roles := dict "vault-route" "iori_vault_route_runtime" "vault-workload-guard" "iori_vault_route_runtime"
                     "vault-projection-proof" "iori_vault_projection_reader" "vault-projection-reconcile" "iori_vault_projection_runtime"
@@ -46,11 +46,12 @@ index b8009e78d93add752d8c2d7b811725b1b3d096e1..b902883aaf85fdacc22083f130ca6900
 +                   "workload-fence-reader" "" "workload-readback" "iori_workload_readback_runtime"
 +                   "job-plan" "iori_job_plan_runtime" "job-issuance" "iori_job_issuance_native_runtime"
 +                   "job-issuance-reader" "iori_job_issuance_native_reader"
-+                   "job-activation" "iori_job_activation_runtime" "job-migration" "iori_job_migration_runtime" -}}
++                   "job-activation" "iori_job_activation_runtime" "job-migration" "iori_job_migration_runtime"
++                   "job-pod-reader" "iori_job_pod_reader_runtime" -}}
  {{- if not (hasKey $roles .role) -}}
    {{- fail "the OpenBao adapter requires a known CNPG mTLS role" -}}
  {{- end -}}
-@@ -137,14 +148,21 @@ data:
+@@ -137,14 +149,21 @@ data:
  {{- end -}}
 
  {{- define "iori.adapterPostgresConnections" -}}
@@ -65,7 +66,7 @@ index b8009e78d93add752d8c2d7b811725b1b3d096e1..b902883aaf85fdacc22083f130ca6900
 -  "readback" (dict "role" "workload-readback" "mount" "/var/run/iori/workload-observation" "path" "readback.dsn") | toJson -}}
 +  "readback" (dict "role" "workload-readback" "mount" "/var/run/iori/workload-observation" "path" "readback.dsn") -}}
 +{{- if include "iori.nativeJobsEnabled" . -}}
-+  {{- range $store := list "plan" "issuance" "issuance-reader" "activation" "migration" -}}
++  {{- range $store := list "plan" "issuance" "issuance-reader" "activation" "migration" "pod-reader" -}}
 +    {{- $name := printf "job-%s" $store -}}
 +    {{- $_ := set $connections $name (dict "role" $name "mount" (printf "/var/run/iori/%s" $name) "path" (printf "%s.dsn" $store)) -}}
 +  {{- end -}}
@@ -446,8 +447,37 @@ index 309311be205fcca91f3805fba5220f61f6db4436..897383cbba7ce6fc062049faead0b9ca
          {{- if $localWorkloadPlan }}
          {{- include "iori.assignmentBaoJournalVolume" (dict "root" . "name" "workload-plan-journal" "dsn" "plan.dsn") | nindent 8 }}
          {{- end }}
+diff --git a/deploy/iori/templates/database-reference.yaml b/deploy/iori/templates/database-reference.yaml
+index 04e1e0330566404599160b345fedf8b46d0c81b4..f4b5b8b4a6915bf96fd606b7a13b09714b71eb26 100644
+--- a/deploy/iori/templates/database-reference.yaml
++++ b/deploy/iori/templates/database-reference.yaml
+@@ -366,6 +366,7 @@ spec:
+       ports:
+         - {protocol: UDP, port: 53}
+         - {protocol: TCP, port: 53}
++{{- if not $unifiedLease }}
+ ---
+ apiVersion: networking.k8s.io/v1
+ kind: NetworkPolicy
+@@ -382,6 +383,7 @@ spec:
+             matchLabels: {{ $podSelector | toYaml | nindent 14 }}
+       ports:
+         - {protocol: TCP, port: 5432}
++{{- end }}
+ ---
+ apiVersion: networking.k8s.io/v1
+ kind: NetworkPolicy
+@@ -473,7 +475,7 @@ spec:
+             tcpSocket: {port: https}
+             periodSeconds: 2
+             timeoutSeconds: 1
+-            failureThreshold: 30
++            failureThreshold: {{ ternary 150 30 (not (empty $unifiedLease)) }}
+           readinessProbe:
+             tcpSocket: {port: https}
+             periodSeconds: 5
 diff --git a/deploy/iori/templates/postgresql.yaml b/deploy/iori/templates/postgresql.yaml
-index af985f0d0fc35cd9952b1b8fdebff94c0a423289..b76ec868e1ec01cfb45cc49602252d7f97651199 100644
+index af985f0d0fc35cd9952b1b8fdebff94c0a423289..832b9a0d6c15ed1f1af455990c54c97eadf7da76 100644
 --- a/deploy/iori/templates/postgresql.yaml
 +++ b/deploy/iori/templates/postgresql.yaml
 @@ -51,13 +51,17 @@
@@ -581,7 +611,7 @@ index af985f0d0fc35cd9952b1b8fdebff94c0a423289..b76ec868e1ec01cfb45cc49602252d7f
    namespace: {{ $.Release.Namespace | quote }}
    annotations:
      helm.sh/resource-policy: keep
-@@ -345,13 +382,32 @@ data:
+@@ -345,13 +382,37 @@ data:
    contract.sql: |-
      BEGIN;
      SET LOCAL search_path = pg_catalog, pg_temp;
@@ -596,6 +626,11 @@ index af985f0d0fc35cd9952b1b8fdebff94c0a423289..b76ec868e1ec01cfb45cc49602252d7f
 +    GRANT SELECT ON iori_job_ledger.pod_attempts, iori_job_plan.approved_plans TO iori_job_issuance_owner;
 +    GRANT SELECT, UPDATE (installation_id) ON iori_job_ledger.gates, iori_job_ledger.runs,
 +        iori_job_ledger.pod_admission_lifetimes, iori_job_ledger.pod_admission_activations TO iori_job_issuance_owner;
++    {{- else if eq $name "job-pod-reader" }}
++    GRANT USAGE ON SCHEMA iori_job_ledger, iori_job_plan TO iori_job_pod_reader_owner;
++    GRANT SELECT ON iori_job_ledger.gates, iori_job_ledger.runs, iori_job_ledger.pod_attempts,
++        iori_job_ledger.pod_admission_lifetimes, iori_job_ledger.pod_admission_activations,
++        iori_job_plan.approved_plans TO iori_job_pod_reader_owner;
 +    {{- end }}
 +    SET LOCAL ROLE {{ $role }}_owner;
      {{- $body | trim | nindent 4 }}
@@ -657,6 +692,21 @@ index d4d3a54eb60f07bf747f8b0862620c51c6ca4d8d..7c5130f8c2ed9a77083f0f03325bb4dd
  {{- $ingressPeers = concat $ingressPeers (include "iori.vaultProjectionCallerPeers" (dict "root" . "callers" $additional) | fromJsonArray) -}}
  {{- $postgresPeer := dict "podSelector" (dict "matchLabels" (dict "cnpg.io/cluster" $clusterName)) -}}
  {{- $egress := append $api.egress (dict "to" (list $postgresPeer) "ports" (list (dict "port" 5432 "protocol" "TCP"))) -}}
+diff --git a/deploy/iori/templates/wal/_database-clients.tpl b/deploy/iori/templates/wal/_database-clients.tpl
+index c4d95af2f69c5bd6da0e81266d84721a5c609c24..20abd2c19abf960faec2865fea8bcd6ae68f9d8e 100644
+--- a/deploy/iori/templates/wal/_database-clients.tpl
++++ b/deploy/iori/templates/wal/_database-clients.tpl
+@@ -28,6 +28,10 @@ true
+ {{- if and (include "iori.vaultProjectionProofInProxy" .) (not (hasKey $callers "projectionProof")) -}}
+   {{- $clients = append $clients (include "iori.vaultProjectionPeerLabels" (dict "root" . "mode" "proof") | fromJson) -}}
+ {{- end -}}
++{{- if and (include "iori.kindUnifiedWALInstallation" .) (.Values.openBaoBindingLease | default dict).enabled -}}
++  {{- /* The signer must remain isolated from PostgreSQL until WAL admission. */ -}}
++  {{- $clients = append $clients (dict "app.kubernetes.io/name" "iori-openbao-binding-lease" "app.kubernetes.io/instance" .Release.Name) -}}
++{{- end -}}
+ {{- $clients | toJson -}}
+ {{- end -}}
+
 diff --git a/deploy/iori/templates/wal/database-clients.yaml b/deploy/iori/templates/wal/database-clients.yaml
 index 07054c0f714c5fbf0fdc6cc19b710bc43c951378..5a8c07f6c74b9eca4e1c9fb2ba76bd17ac3f2ff3 100644
 --- a/deploy/iori/templates/wal/database-clients.yaml
@@ -4869,10 +4919,10 @@ index 65832331d71f9c8c18edeffdd43a9252127333e3..cbb8577cc1aca83b72d9cb07744526c2
          docs = self.render()
          pod = docs["Deployment", CONTROLLER]["spec"]["template"]["spec"]
 diff --git a/docs/deployment/cli.md b/docs/deployment/cli.md
-index b113688c4d4b4ecec3e2ffccaa892367487251c3..d9eab1ba14d45602b6d7266ebac684ebb7c9831a 100644
+index b113688c4d4b4ecec3e2ffccaa892367487251c3..5572c9bd534453a9c7cdcec8eeedaab02b5a4ed5 100644
 --- a/docs/deployment/cli.md
 +++ b/docs/deployment/cli.md
-@@ -57,13 +57,14 @@ source <(iori completion bash)
+@@ -57,20 +57,21 @@ source <(iori completion bash)
     get projects --account account/ACCOUNT_ID -o name
     context use --account account/ACCOUNT_ID --project project/PROJECT_ID
     context current -o name
@@ -4884,13 +4934,21 @@ index b113688c4d4b4ecec3e2ffccaa892367487251c3..d9eab1ba14d45602b6d7266ebac684eb
     ```
 
 -   При прямом доступе на проект вместо списка по аккаунту выполните `get projects -o name` и `context use --project project/PROJECT_ID`. Для первой выкладки сначала зарегистрируйте App и Env и подтвердите назначение контроллера. [Создание первого приложения](#первый-project-app-и-environment)
-+   При прямом доступе на проект вместо списка по аккаунту выполните `get projects -o name` и `context use --project project/PROJECT_ID`. Если приложение ещё не создано, выполните `app create --name api --env-name staging --plan` и скопируйте команду подтверждения из плана. Для отдельного нового окружения существующего приложения используйте план и подтверждение `apply -f`. [Создание приложения](#создание-приложения-и-федерации-из-выбранного-проекта) · [Первый запуск из манифеста](#первый-запуск-нового-окружения-из-манифеста)
++   При прямом доступе на проект вместо списка по аккаунту выполните `get projects -o name` и `context use --project project/PROJECT_ID`. Если приложение ещё не создано, выполните `app create --name api --env-name staging --plan` и скопируйте команду подтверждения из плана. Для отдельного нового окружения существующего приложения используйте план и подтверждение `apply -f`. [Создание приложения](#создание-приложения-и-федерации-из-выбранного-проекта) · [Первый запуск из манифеста](#первый-запуск-нового-окружения-из-манифеста) · [Notes с PostgreSQL](#notes-с-postgresql-из-консоли-admin)
 
 -3. Прочитайте состояние, журналы и события. `help`, `get --help` и `help top` работают в той же консоли.
 +3. Прочитайте состояние, журналы и события. После выбора приложения вместо `env/ENV_ID` в командах чтения ниже можно указать `env/ENV_NAME`. `help`, `get --help` и `help top` работают в той же консоли. [Обращение к окружению по имени](#обращение-к-окружению-по-имени)
 
     | Что проверить | Команды в `iori>` |
     |---|---|
+    | Приложение и окружение | `get app/APP_ID`, `describe app/APP_ID`, `get env/ENV_ID`, `describe env/ENV_ID` |
+    | Назначение, ревизия и статус | `get assignment --env env/ENV_ID`, `get revisions --env env/ENV_ID -o wide`, `status env/ENV_ID --revision N` |
+    | Журналы | `logs env/ENV_ID --since 5m`, `logs env/ENV_ID -f`, `logs env/ENV_ID --source ingress`, `logs env/ENV_ID --source build`, `logs env/ENV_ID --source db --database REQUEST_ID` |
+-   | HTTP, CPU и память | `top env/ENV_ID --since 15m`, `top env/ENV_ID --resources -o wide`, `describe env/ENV_ID --resources` |
++   | HTTP, журналы и ресурсы | `describe env/ENV_ID --observability --resources`, `top env/ENV_ID --since 15m`, `top env/ENV_ID --resources -o wide` |
+    | Действия в окружении | `get events --for env/ENV_ID -o wide` показывает аудит Iori |
+    | PostgreSQL | `get databases --env env/ENV_ID -o wide`, `describe database/SOURCE_ID --env env/ENV_ID` |
+
 @@ -80,15 +81,18 @@ source <(iori completion bash)
 
     | Действие | Команда или последовательность в `iori>` |
@@ -5065,7 +5123,60 @@ index b113688c4d4b4ecec3e2ffccaa892367487251c3..d9eab1ba14d45602b6d7266ebac684eb
 
  Консоль ждёт до четырёх минут. При HTTP 503 по проверенному TLS-соединению она повторяет тот же запрос с тем же ID приложения и исходным digest. Допускается до трёх повторов с интервалом в секунду в пределах общего срока. Ответ 202 сохраняет остаток попыток. При потере ответа повторите ту же команду. Только подтверждённый ответ содержит `image` со ссылкой вида `zot.prt-zot.svc.cluster.local:5000/iori/apps/ACCOUNT_ID--APP_ID@sha256:DIGEST`. Используйте её в описании компонента. Проверка `useImageRepository` при записи спецификации независима от разрешения публикации.
 
-@@ -942,6 +1051,25 @@ iori start env/ENVIRONMENT_ID --revision STOPPED_REVISION --intent-file start.in
+@@ -871,6 +980,52 @@ workload grant --app app/APP_ID --env env/ENV_ID --database database/SOURCE_ID -
+
+ Если привязка применена, но Kaname не подтвердил версию, результат содержит `status: ACTIVE` и `databaseVersionStatus: unavailable`. Причина выводится в диагностике. Если после проверки нужна ссылка на базу, запросите её у владельца для того же `target.id` и проверьте декларацию через `spec validate --env ENV_ID --spec FILE`. Для автоматизации проверяйте наличие `databaseVersion` отдельно от `status`.
+
++### Notes с PostgreSQL из консоли `admin`
++
++1. Используйте выбранное App с действующей федерацией и новое подтверждённое пустое окружение. В командах ниже оно называется `staging`. Для оформления заявки установка должна предлагать `postgres-small` этому Env и проверять ваше право `requestDatabase`. [Регистрация приложения и выбор контекста](#создание-приложения-и-федерации-из-выбранного-проекта)
++
++   ```console
++   context current -o name
++   image import --example notes
++   spec render notes env/staging --stage order -o yaml --out-file order.yaml
++   ```
++
++   Генератор готовит одну заявку `notes-db` и приостановленный компонент. Выполните напечатанную команду `apply env/ENV_ID -f order.yaml --if-empty`. Получите точный `SOURCE ID` заказа и дождитесь подтверждения базы у её владельца.
++
++   ```console
++   get databases --env env/staging -o wide
++   wait --for=condition=Ready database/SOURCE_ID --env env/ENV_ID
++   ```
++
++2. Войдите в Vault через `auth login --vault --acr 2`. В этой консоли подготовьте `put notes-config.json` с JSON-объектом и строковым ключом `marker`. Через `put notes-secret.json` передайте отдельный JSON-объект со случайным строковым токеном `write_token` длиной от 32 символов. Каждый ввод завершите отдельной строкой с точкой. Используйте исходные ID операций создания для подтверждения объектов.
++
++   ```console
++   config create --env env/ENV_ID --name notes-config --values-file notes-config.json
++   secret create --env env/ENV_ID --name notes-writer --values-file notes-secret.json
++   config confirm-registration --operation CONFIG_OPERATION_ID
++   secret confirm-registration --operation SECRET_OPERATION_ID
++   ```
++
++3. Сверьте точные ID созданных ресурсов в этом окружении. Запросите три отдельные выдачи действующему ServiceAccount приложения под исходным пользователем. При неопределённом результате используйте `workload get` с теми же координатами. [Проверка и восстановление выдачи](#доступ-приложения-к-одному-secret-или-config)
++
++   ```console
++   get configs --env env/staging -o name
++   get secrets --env env/staging -o name
++   workload grant --app app/APP_ID --env env/ENV_ID --config config/CONFIG_ID
++   workload grant --app app/APP_ID --env env/ENV_ID --secret secret/SECRET_ID
++   workload grant --app app/APP_ID --env env/ENV_ID --database notes-db
++   ```
++
++4. Подготовьте финальную декларацию. Для Config и Secret можно указать `--config-version N` и `--secret-version N` при выборе сохранённых версий. Без этих параметров CLI закрепляет версии из текущих метаданных. Версия PostgreSQL берётся из точной регистрации принятого заказа и действующей выдачи. CLI сверяет ссылки и права через публичные проверки, сохраняет приватный файл только после успеха и печатает команду с точной исходной ревизией.
++
++   ```console
++   spec render notes env/staging --stage application --config config/CONFIG_ID --secret secret/SECRET_ID --out-file notes.yaml
++   ```
++
++5. Подтвердите выполнение отдельной миграции схемы для `database/SOURCE_ID` из исходного `env/ENV_ID`. Миграции нужен отдельный разрешённый Job Env того же приложения. Подтверждение PostgreSQL относится к соединению с базой. Проверка Notes `/readyz` подтверждает доступ к своей таблице. После подтверждённой миграции выполните напечатанную команду `apply env/ENV_ID -f notes.yaml --if-revision N --wait`. В профиле Kind используйте `web check --env ENV_ID --component app` для проверки HTTPS. [Проверка Notes из консоли](../../examples/config-secret-postgres/README.md#проверка-из-консоли-iori)
++
++Обе команды `spec render` выводят YAML по умолчанию и принимают `-o json`. Для просмотра декларации используйте команду без `--out-file`. Повтор с тем же файлом допускается при совпадении содержимого. После изменения версии или исходной ревизии укажите новый файл. Если права отозваны, владелец сообщает о неготовой базе или проверка точной ссылки отклонена, сначала разберите указанный этап и повторите подготовку.
++
+ ### Файлы, Vault, деплой и управление ревизиями
+
+ Введите `put spec.yaml`, вставьте один YAML-документ декларации и завершите точкой на отдельной строке. Консоль читает ввод в память со скрытым эхом в Linux TTY, затем сохраняет новый файл с ограниченными правами в каталоге сеанса. Для команды Iori укажите относительный путь `spec.yaml`. Для JSON используйте имя с расширением `.json`. Таким способом можно передать отдельный `target.yaml` для продвижения и защищённый `values.json` для операций Vault.
+@@ -942,6 +1097,25 @@ iori start env/ENVIRONMENT_ID --revision STOPPED_REVISION --intent-file start.in
 
  `copy` берёт одну сохранённую ревизию и создаёт отдельную резервацию. У копии окружения свой ID. В пределах того же App окружения используют общую федеративную учётку и репозиторий образов. `copy app` создаёт новый App со своей учёткой и первым Env из указанного источника. Для остальных окружений повторите `copy env` с новым App в `--to`. Копирование сохраняет выбранную структуру workload. Значения Vault, данные PostgreSQL, выдачи Kaname, история и наблюдения остаются у источника.
 
@@ -5091,7 +5202,7 @@ index b113688c4d4b4ecec3e2ffccaa892367487251c3..d9eab1ba14d45602b6d7266ebac684eb
  В примерах показан прямой клиент. В `admin attach console` вводите те же команды без `iori`. Команды `project grant` выполняются в установленной консоли с основным и регистрационным входами одного пользователя. Нужен доступ к метаданным и истории источника. Iori и Kaname отдельно проверяют права на создание, назначение и выкладку по новому адресу.
 
  ```text
-@@ -952,6 +1080,8 @@ iori copy env/SOURCE_ENV --revision SOURCE_REVISION --to app/APP_ID --name stagi
+@@ -952,6 +1126,8 @@ iori copy env/SOURCE_ENV --revision SOURCE_REVISION --to app/APP_ID --name stagi
 
  Из результата сохраните `destination.environmentId` и `reservationOperationId`. Для копии целого приложения укажите целевой проект и первую декларацию явно. Подготовьте проект штатной сервисной выдачей, если она требуется в установке.
 
@@ -5100,6 +5211,39 @@ index b113688c4d4b4ecec3e2ffccaa892367487251c3..d9eab1ba14d45602b6d7266ebac684eb
  ```text
  project grant --project PROJECT_ID --confirm PROJECT_ID
  copy app/SOURCE_APP --from-env env/SOURCE_ENV --revision SOURCE_REVISION --to project/PROJECT_ID --name app-copy --env-name staging --reserve-only --intent-file copy-app.intent.json -o json
+@@ -1072,6 +1248,32 @@ web check --env ENVIRONMENT_ID
+
+ Конфликт `SPEC_CONFLICT` завершает исходное намерение отказом. Разрешённый читатель перечитывает окружение, сравнивает изменения и после согласования передаёт новую базу. Запись происходит как новое намерение с новым ключом. Совпадение текста локального файла с текущей декларацией при устаревшей предпосылке не даёт обход CAS. [Предпосылка и повторы](../product/production/api-contract.md)
+
++### Сводка наблюдаемости окружения
++
++В консоли `admin` запросите сводку для имени в выбранном App или для точного ID окружения.
++
++```console
++describe env/staging --observability --since 5m --resources
++```
++
++Сводка читает журналы приложения, сборки и маршрута и обе серии HTTP в общем окне UTC. У каждого источника свой результат, число возвращённых записей или точек и время последней из них. Скорость `0` соответствует измеренному нулю. `empty` означает успешный ответ без наблюдений, `limit_reached` — получены все 20 строк лимита, `forbidden` — отказ в праве чтения, `not_found` — ответ 404, а `unavailable` — сбой чтения источника. Ответ 404 сохраняет границы публичного API и сам по себе не объясняет, какой компонент установки отсутствует.
++
++Скопируйте показанную команду `logs` или `top`, чтобы перечитать тот же интервал после задержки доставки. Для самой сводки можно указать `--start` и `--end` в секундах Unix или RFC3339. Для передачи формы в скрипт используйте `-o json`: `observability.sources` содержит результаты отдельных запросов и проверенные идентификаторы корреляции при их наличии. Сводка содержит числа и время, сообщения журнала доступны через `logs`. Код выхода `0` подтверждает получение сводки доступного окружения. Проверяйте состояние каждого источника отдельно.
++
++`--resources` добавляет текущий снимок CPU и памяти, проверенный по владельцу Pod. Исторические запросы HTTP и журналов относятся к окружению и указанному окну. HTTP-точка показывает скользящую скорость всего маршрута за пять минут. [CPU и память](#cpu-и-память-компонентов)
++
++#### Источники в управляемом профиле Kind
++
++| Источник | Команда в `admin` | Проверка в поставке |
++| --- | --- | --- |
++| HTTP ingress и частоты | `logs env/ENV_ID --source ingress --since 5m`, `top env/ENV_ID --since 5m --step 15s -o wide` | Сценарий `web` сверяет HTTPS-запрос с записью Envoy и обеими сериями. |
++| CPU и память Pod | `top env/ENV_ID --resources -o wide` | Сценарий `database` проверяет свежий снимок своего готового worker. |
++| Приложение и сборка | `logs env/ENV_ID --source app`, `logs env/ENV_ID --source build` | Публичные команды требуют подключённого сбора CRI соответствующих Pod и `runtime.workloadLogs` в Iori API. Управляемый Kind-профиль выбирает только записи Envoy. |
++| PostgreSQL | `get databases --env env/ENV_ID`, `logs env/ENV_ID --source db --database REQUEST_ID` | Сценарий `database` подтверждает подключение и права. Для журнала нужны отдельный сбор CRI CNPG и настроенный reader. |
++| Диск и сеть Pod | `logs env/ENV_ID --source ingress` содержит число байт конкретного HTTP-события. | Потребление диска и сетевые счётчики Pod в этой поставке не измеряются через публичный Iori API. |
++
++Сценарии `web` и `database` из поставляемого `accept_openbao_kind.py` создают синтетическое окружение и выполняют соответствующие проверки из пользовательской консоли. Для чтения уже работающего окружения выполните команды выше в исходном пользовательском сеансе. [Приёмка Kind](openbao-kind.md#приёмка-из-pod-admin)
++
+ ### Частота запросов и ошибок HTTP
+
+ В консоли `admin` проверьте опубликованный HTTPS-адрес своего web-приложения. Откройте его в браузере и выполните команды с идентификатором того же окружения.
 diff --git a/docs/deployment/job-effect-owner.md b/docs/deployment/job-effect-owner.md
 index 63ec5323ffc54cb0a7cd8f4ffef2d63cd8c84b03..e29de4fde2b5efbe17171e9d565f55c576630fda 100644
 --- a/docs/deployment/job-effect-owner.md
