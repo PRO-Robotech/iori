@@ -111,6 +111,9 @@ const (
 	accessBindings  = "/iam/v1/accessBindings"
 	accessBinding   = accessBindings + "/acb" + resourceIDSuffix
 	kanameOp        = "/operations/iop" + resourceIDSuffix
+
+	databaseRegistrationRoute  = "ChildRegistrationService_GetIoriDatabaseRegistration"
+	databaseRegistrationPrefix = "/iam/v1/childRegistrations/iori/database/"
 )
 
 // The Iori API is published on the primary host. The shared operations have
@@ -208,6 +211,7 @@ var kanameCatalog = routeGroup{backend: Catalog, protected: true, rules: []route
 	pattern(http.MethodGet, "/iam/v1/accounts/acc"+resourceIDSuffix+"/memberships", teamMemberRoute),
 	exact(http.MethodPost, "/iam/v1/memberships", "MembershipService_Create"),
 	exact(http.MethodPost, "/iam/v1/childRegistrations:register", "ChildRegistrationService_Register"),
+	pattern(http.MethodGet, databaseRegistrationPrefix+`db-[0-9a-f]{64}`, databaseRegistrationRoute),
 	exact(http.MethodPost, serviceAccounts, "ServiceAccountService_Create"),
 	pattern(http.MethodGet, serviceAccount, "ServiceAccountService_Get"),
 	pattern(http.MethodGet, serviceAccount+"/keys", "SAKeyService_List"),

@@ -185,6 +185,9 @@ func newUpstreamProxy(upstream Upstream, backend Backend) (*upstreamProxy, error
 			if !allowsBrowserCookies(route) {
 				resp.Header.Del("Set-Cookie")
 			}
+			if route.Name == databaseRegistrationRoute {
+				resp.Header.Set("Cache-Control", "no-store")
+			}
 			return nil
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, _ error) {
@@ -224,7 +227,8 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeGatewayFailure(w, Route{}, ErrNotFound)
 		return
 	}
-	if _, err := url.ParseQuery(r.URL.RawQuery); err != nil {
+	query, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
 		writeGatewayFailure(w, route, ErrInvalidRequest)
 		return
 	}
@@ -250,6 +254,13 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if route.Name == projectGrantsRoute && !validProjectGrantsRequest(r, headers) {
 		writeGatewayFailure(w, route, ErrInvalidRequest)
 		return
+	}
+	if route.Name == databaseRegistrationRoute {
+		if !validDatabaseRegistrationRequest(r, query, headers) {
+			writeGatewayFailure(w, route, ErrInvalidRequest)
+			return
+		}
+		headers.Set("Cache-Control", "no-cache, no-store")
 	}
 	forward := r.WithContext(context.WithValue(r.Context(), requestRouteKey{}, route))
 	forward.Header = headers

@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/PRO-Robotech/corelib/ids"
 	iamv1 "github.com/PRO-Robotech/kaname/pkg/api/kaname/cloud/iam/v1"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
@@ -110,6 +111,7 @@ var catalogPermissions = map[string]permission{
 	teamMemberRoute:                     {source: pathObject, kind: "account", relation: "viewer", level: 1},
 	"MembershipService_Create":          {source: bodyParent, kind: "account", relation: "editor", level: 2},
 	"ChildRegistrationService_Register": exactPermission(bodyParent, "project", "admin", ""),
+	databaseRegistrationRoute:           {source: serviceDecision, level: 2}, // Kaname checks original authorship and the live exact grant.
 	"ServiceAccountService_Create":      exactPermission(bodyParent, "account", "service_account_creator", ""),
 	"ServiceAccountService_Get":         exactPermission(pathObject, "iam_service_account", "v_get", ""),
 	"SAKeyService_List":                 exactPermission(pathObject, "iam_service_account", "v_list", ""),
@@ -169,6 +171,9 @@ func (p *Policy) Authorize(ctx context.Context, route Route, r *http.Request) er
 		return ErrUnauthorized
 	}
 	if route.registrationClaim && actor.DirectAudience == "" {
+		return ErrUnauthorized
+	}
+	if route.Name == databaseRegistrationRoute && (actor.DirectAudience != "https://"+r.Host || !ids.IsValid(user, "usr")) {
 		return ErrUnauthorized
 	}
 	if actor.Level < rule.level {

@@ -175,6 +175,10 @@ spec:
             - {type: RegularExpression, name: Authorization, value: '(?i)^bearer [A-Za-z0-9._~-]+$'}
         {{- end }}
         {{- if $edge.childRegistrationEnabled }}
+        - method: GET
+          path: {type: RegularExpression, value: '^/iam/v1/childRegistrations/iori/database/db-[0-9a-f]{64}$'}
+          headers:
+            - {type: RegularExpression, name: Authorization, value: '(?i)^bearer [A-Za-z0-9._~-]+$'}
         {{- range $route := list (dict "type" "Exact" "value" "/iam/v1/childRegistrations:register")
               (dict "type" "Exact" "value" "/iam/v1/serviceAccounts")
               (dict "type" "RegularExpression" "value" `^/iam/v1/serviceAccounts/sva[0-9a-hjkmnp-tv-z]{17}/keys$`) }}

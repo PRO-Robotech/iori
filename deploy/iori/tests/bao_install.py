@@ -786,6 +786,7 @@ class BaoInstallTests(CNPGMutualTLS):
             ("GET", "^/operations/iop[0-9a-hjkmnp-tv-z]{17}$"), ("POST", "/iam/v1/memberships"),
             ("POST", "/iam/v1/accounts"), ("GET", "^/iam/v1/accounts/acc[0-9a-hjkmnp-tv-z]{17}/memberships$"),
             ("POST", "/iam/v1/childRegistrations:register"), ("POST", "/iam/v1/serviceAccounts"),
+            ("GET", "^/iam/v1/childRegistrations/iori/database/db-[0-9a-f]{64}$"),
             ("POST", "/iam/v1/accessBindings"),
         }.issubset(proxied))
         self.assertEqual(served, {

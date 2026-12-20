@@ -456,6 +456,28 @@ class NamespaceChartTests(unittest.TestCase):
                 self.assertFalse(any("ioriGrants" in match["path"]["value"] and match["method"] != "GET"
                                      for rule in rules for match in rule["matches"]))
 
+    def test_database_registration_read_is_exact_and_uses_the_application_gateway(self):
+        for enabled in (True, False):
+            with self.subTest(enabled=enabled):
+                docs = self.render("kaname", values={"kaname": {"image": IMAGE},
+                                                    "authEdge": {"childRegistrationEnabled": enabled}})
+                self.assert_gateway_backends(docs, "kaname")
+                rules = docs["HTTPRoute", "kaname-auth-edge"]["spec"]["rules"]
+                matches = [(rule, match) for rule in rules for match in rule["matches"]
+                           if "/iam/v1/childRegistrations/" in match["path"]["value"]]
+                if not enabled:
+                    self.assertEqual(matches, [])
+                    continue
+                (rule, match), = matches
+                self.assertEqual(match, {
+                    "method": "GET",
+                    "path": {"type": "RegularExpression", "value": r"^/iam/v1/childRegistrations/iori/database/db-[0-9a-f]{64}$"},
+                    "headers": [{"type": "RegularExpression", "name": "Authorization", "value": "(?i)^bearer [A-Za-z0-9._~-]+$"}],
+                })
+                self.assertIn({"type": "ResponseHeaderModifier",
+                               "responseHeaderModifier": {"set": [{"name": "Cache-Control", "value": "no-store"}]}},
+                              rule["filters"])
+
     def test_kaname_team_routes_follow_membership_and_catalog(self):
         for enabled in (False, True):
             docs = self.render("kaname", values={"kaname": {"image": IMAGE},
