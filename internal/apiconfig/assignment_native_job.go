@@ -322,6 +322,28 @@ func (r installedNativeJobRuntime) prepare(ctx context.Context, identity kubeobs
 	if err := confirmGate(ctx); err != nil {
 		return err
 	}
+	componentSpec := installedJobComponent(query)
+	if componentSpec == nil {
+		return jobledger.ErrStale
+	}
+	var migration *installedJobMigrationApproval
+	var preparation *workloadplanapproval.JobMigrationApproval
+	if componentSpec.GetDatabaseMigration() != nil {
+		key, approvals, err := openInstalledJobMigrationApprovalReader(r.planOwner)
+		if err != nil {
+			return err
+		}
+		defer approvals.Close()
+		migration, err = newInstalledJobMigrationApproval(ctx, query, key, approvals.ReadJobMigrationApproval,
+			authority, r.config.readAssignmentMigrationDatabase, confirmGate)
+		if err != nil {
+			return err
+		}
+		preparation = &migration.preparation
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, migration.receipt.Approval.ExpiresAt)
+		defer cancel()
+	}
 	local := r.config.embedded.local
 	material := local.preparation.material
 	material.Identity, material.ComponentID, material.ProfileID, material.DatabaseMounts = identity, component, local.profile, nil
@@ -334,7 +356,7 @@ func (r installedNativeJobRuntime) prepare(ctx context.Context, identity kubeobs
 		return err
 	}
 	preparer, err := workloadplanapproval.NewJobPreparer(workloadplanapproval.JobPreparationConfig{
-		Definitions: authority, Material: factory, Policy: r.policy, Plans: r.publishPlans,
+		Migration: preparation, Definitions: authority, Material: factory, Policy: r.policy, Plans: r.publishPlans,
 		Write: func(ctx context.Context, definition controllertarget.JobPlanQuery, digest string,
 			cm workloadplanapproval.DeliveryConfigMap, authorize func(context.Context) error,
 		) error {
@@ -359,8 +381,7 @@ func (r installedNativeJobRuntime) prepare(ctx context.Context, identity kubeobs
 	if err := preparer.Prepare(ctx, query); err != nil {
 		return err
 	}
-	receipt, err := r.activation.Activate(ctx, jobeffectapi.NativeActivationQuery{Gate: query.Gate, Key: query.Key,
-		NamespaceUID: slot.NamespaceUID, DefinitionDigest: query.DefinitionDigest})
+	receipt, err := activatePreparedNativeJob(ctx, query, slot.NamespaceUID, migration, r.activation.Activate)
 	if err != nil {
 		return err
 	}
