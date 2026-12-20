@@ -89,7 +89,7 @@ func (p assignmentDatabaseOrderDirectory) pins() (peer, kube [sha256.Size]byte, 
 }
 
 func (w *loadedAssignmentInstallationWorkload) bindDatabaseDirectoryWriter(cfg assignmentControllerConfig,
-	runtime *NativeDatabaseOrderRuntime, enrollment dborderowner.ScopeEnrollment,
+	runtime *NativeDatabaseOrderRuntime,
 ) error {
 	profile := cfg.DatabaseOrderDirectory
 	if profile == nil {
@@ -115,7 +115,6 @@ func (w *loadedAssignmentInstallationWorkload) bindDatabaseDirectoryWriter(cfg a
 		sessions: w.databaseWriterSessions, probe: *runtime.ProviderProbe,
 		vaultAudience: w.embedded.local.preparation.material.VaultAudience,
 		publication:   profile.PublicationPeer != nil && profile.PublicationPeer.allowsWriter(runtime.Owner.Registry.Scope, cfg.InstallationID),
-		enrollment:    enrollment,
 	}
 	runtime.ProviderProbe = nil
 	return nil
