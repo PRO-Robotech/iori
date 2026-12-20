@@ -4,6 +4,7 @@
 """Check the distributable archives against an isolated, read-only Helm discovery fixture."""
 
 import base64
+from copy import deepcopy
 from dataclasses import replace
 from hashlib import sha256
 from io import BytesIO
