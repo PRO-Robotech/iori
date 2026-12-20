@@ -62,7 +62,7 @@ source <(iori completion bash)
    get envs
    ```
 
-   При прямом доступе на проект вместо списка по аккаунту выполните `get projects -o name` и `context use --project project/PROJECT_ID`. Если приложение ещё не создано, выполните `app create --name api --env-name staging --plan` и скопируйте команду подтверждения из плана. Для отдельного нового окружения существующего приложения используйте план и подтверждение `apply -f`. [Создание приложения](#создание-приложения-и-федерации-из-выбранного-проекта) · [Первый запуск из манифеста](#первый-запуск-нового-окружения-из-манифеста)
+   При прямом доступе на проект вместо списка по аккаунту выполните `get projects -o name` и `context use --project project/PROJECT_ID`. Если приложение ещё не создано, выполните `app create --name api --env-name staging --plan` и скопируйте команду подтверждения из плана. Для отдельного нового окружения существующего приложения используйте план и подтверждение `apply -f`. [Создание приложения](#создание-приложения-и-федерации-из-выбранного-проекта) · [Первый запуск из манифеста](#первый-запуск-нового-окружения-из-манифеста) · [Notes с PostgreSQL](#notes-с-postgresql-из-консоли-admin)
 
 3. Прочитайте состояние, журналы и события. После выбора приложения вместо `env/ENV_ID` в командах чтения ниже можно указать `env/ENV_NAME`. `help`, `get --help` и `help top` работают в той же консоли. [Обращение к окружению по имени](#обращение-к-окружению-по-имени)
 
@@ -979,6 +979,52 @@ workload grant --app app/APP_ID --env env/ENV_ID --database database/SOURCE_ID -
 Команда с `--binding` только читает данные. Она сверяет текущую заявку и удостоверение рабочей нагрузки в Iori, проверяет применение исходной привязки Kaname и восстанавливает `databaseVersion` из точной регистрации PostgreSQL в Kaname. Если пользователю доступно текущее назначение контроллера, консоль также сверяет его до и после чтения версии. Проверка возможна до первого назначения. Для ссылки на базу используйте пару `target.id` и `databaseVersion` из результата.
 
 Если привязка применена, но Kaname не подтвердил версию, результат содержит `status: ACTIVE` и `databaseVersionStatus: unavailable`. Причина выводится в диагностике. Если после проверки нужна ссылка на базу, запросите её у владельца для того же `target.id` и проверьте декларацию через `spec validate --env ENV_ID --spec FILE`. Для автоматизации проверяйте наличие `databaseVersion` отдельно от `status`.
+
+### Notes с PostgreSQL из консоли `admin`
+
+1. Используйте выбранное App с действующей федерацией и новое подтверждённое пустое окружение. В командах ниже оно называется `staging`. Для оформления заявки установка должна предлагать `postgres-small` этому Env и проверять ваше право `requestDatabase`. [Регистрация приложения и выбор контекста](#создание-приложения-и-федерации-из-выбранного-проекта)
+
+   ```console
+   context current -o name
+   image import --example notes
+   spec render notes env/staging --stage order -o yaml --out-file order.yaml
+   ```
+
+   Генератор готовит одну заявку `notes-db` и приостановленный компонент. Выполните напечатанную команду `apply env/ENV_ID -f order.yaml --if-empty`. Получите точный `SOURCE ID` заказа и дождитесь подтверждения базы у её владельца.
+
+   ```console
+   get databases --env env/staging -o wide
+   wait --for=condition=Ready database/SOURCE_ID --env env/ENV_ID
+   ```
+
+2. Войдите в Vault через `auth login --vault --acr 2`. В этой консоли подготовьте `put notes-config.json` с JSON-объектом и строковым ключом `marker`. Через `put notes-secret.json` передайте отдельный JSON-объект со случайным строковым токеном `write_token` длиной от 32 символов. Каждый ввод завершите отдельной строкой с точкой. Используйте исходные ID операций создания для подтверждения объектов.
+
+   ```console
+   config create --env env/ENV_ID --name notes-config --values-file notes-config.json
+   secret create --env env/ENV_ID --name notes-writer --values-file notes-secret.json
+   config confirm-registration --operation CONFIG_OPERATION_ID
+   secret confirm-registration --operation SECRET_OPERATION_ID
+   ```
+
+3. Сверьте точные ID созданных ресурсов в этом окружении. Запросите три отдельные выдачи действующему ServiceAccount приложения под исходным пользователем. При неопределённом результате используйте `workload get` с теми же координатами. [Проверка и восстановление выдачи](#доступ-приложения-к-одному-secret-или-config)
+
+   ```console
+   get configs --env env/staging -o name
+   get secrets --env env/staging -o name
+   workload grant --app app/APP_ID --env env/ENV_ID --config config/CONFIG_ID
+   workload grant --app app/APP_ID --env env/ENV_ID --secret secret/SECRET_ID
+   workload grant --app app/APP_ID --env env/ENV_ID --database notes-db
+   ```
+
+4. Подготовьте финальную декларацию. Для Config и Secret можно указать `--config-version N` и `--secret-version N` при выборе сохранённых версий. Без этих параметров CLI закрепляет версии из текущих метаданных. Версия PostgreSQL берётся из точной регистрации принятого заказа и действующей выдачи. CLI сверяет ссылки и права через публичные проверки, сохраняет приватный файл только после успеха и печатает команду с точной исходной ревизией.
+
+   ```console
+   spec render notes env/staging --stage application --config config/CONFIG_ID --secret secret/SECRET_ID --out-file notes.yaml
+   ```
+
+5. Подтвердите выполнение отдельной миграции схемы для `database/SOURCE_ID` из исходного `env/ENV_ID`. Миграции нужен отдельный разрешённый Job Env того же приложения. Подтверждение PostgreSQL относится к соединению с базой. Проверка Notes `/readyz` подтверждает доступ к своей таблице. После подтверждённой миграции выполните напечатанную команду `apply env/ENV_ID -f notes.yaml --if-revision N --wait`. В профиле Kind используйте `web check --env ENV_ID --component app` для проверки HTTPS. [Проверка Notes из консоли](../../examples/config-secret-postgres/README.md#проверка-из-консоли-iori)
+
+Обе команды `spec render` выводят YAML по умолчанию и принимают `-o json`. Для просмотра декларации используйте команду без `--out-file`. Повтор с тем же файлом допускается при совпадении содержимого. После изменения версии или исходной ревизии укажите новый файл. Если права отозваны, владелец сообщает о неготовой базе или проверка точной ссылки отклонена, сначала разберите указанный этап и повторите подготовку.
 
 ### Файлы, Vault, деплой и управление ревизиями
 
