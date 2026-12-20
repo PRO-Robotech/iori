@@ -170,7 +170,7 @@ func TestW3StoreJobRuns(t *testing.T) {
 	}
 	original := jobRunsFixtureSnapshot(t, spec.Version3, 1, job("migrate", "J1", "upgrade"))
 	t.Run("clean_round_trip_and_upgrade_refuses_untracked_history", func(t *testing.T) {
-		for _, relation := range []string{"iori.spec_revisions", "iori.operation_receipts"} {
+		for _, relation := range []string{"iori.spec_revisions", "iori.operation_receipts", "iori.environments"} {
 			reader, err := admin.Begin(t.Context())
 			if err != nil {
 				t.Fatal(err)

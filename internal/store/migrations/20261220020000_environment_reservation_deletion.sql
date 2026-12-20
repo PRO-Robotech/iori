@@ -205,6 +205,11 @@ $function$;
 -- +goose Down
 SET LOCAL ROLE iori_owner;
 
+-- Protect the discarded-name check until both table changes commit. An
+-- active reader or writer must cause an immediate, retryable rollback error
+-- before any trigger or constraint can be removed.
+LOCK TABLE iori.environments, iori.operation_receipts IN ACCESS EXCLUSIVE MODE NOWAIT;
+
 -- Older layouts cannot preserve both a retired reservation and a reused name.
 -- +goose StatementBegin
 DO $guard$
