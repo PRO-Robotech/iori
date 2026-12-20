@@ -430,11 +430,13 @@ func checkOpenAPI(t *testing.T, policy policyDocument, api openAPIDocument) {
 		}{op, endpoint}
 	}
 	httpOnly := map[string]struct{ permission, action string }{
-		"GET /environments/{environment_id}/metrics":         {"iori.environments.getRevisionStatus", "readRevisionStatus"},
-		"GET /environments/{environment_id}/ingressLogs":     {"iori.environments.readIngressLogs", "readIngressLogs"},
-		"GET /environments/{environment_id}/buildLogs":       {"iori.environments.readBuildLogs", "readBuildLogs"},
-		"GET /environments/{environment_id}/applicationLogs": {"iori.environments.readApplicationLogs", "readApplicationLogs"},
-		"GET /environments/{environment_id}/databaseLogs":    {"iori.environments.readDatabaseLogs", "readDatabaseLogs"},
+		"GET /environments/{environment_id}/metrics":                              {"iori.environments.getRevisionStatus", "readRevisionStatus"},
+		"GET /environments/{environment_id}/resources":                            {"iori.environments.getRevisionStatus", "readRevisionStatus"},
+		"GET /environments/{environment_id}/databaseRequests/{request_id}/status": {"iori.environments.readEnvironment", "readEnvironment"},
+		"GET /environments/{environment_id}/ingressLogs":                          {"iori.environments.readIngressLogs", "readIngressLogs"},
+		"GET /environments/{environment_id}/buildLogs":                            {"iori.environments.readBuildLogs", "readBuildLogs"},
+		"GET /environments/{environment_id}/applicationLogs":                      {"iori.environments.readApplicationLogs", "readApplicationLogs"},
+		"GET /environments/{environment_id}/databaseLogs":                         {"iori.environments.readDatabaseLogs", "readDatabaseLogs"},
 	}
 	for path, methods := range api.Paths {
 		for method, op := range methods {
@@ -448,7 +450,7 @@ func checkOpenAPI(t *testing.T, policy policyDocument, api openAPIDocument) {
 				continue
 			}
 			if op.HTTPOnly {
-				t.Errorf("%s cannot declare an HTTP-only operation outside the approved observability bindings", endpoint)
+				t.Errorf("%s cannot declare an HTTP-only operation outside the approved Environment read bindings", endpoint)
 			}
 			add(op, endpoint)
 		}
@@ -460,7 +462,7 @@ func checkOpenAPI(t *testing.T, policy policyDocument, api openAPIDocument) {
 		add(op, "private-grpc")
 	}
 	for endpoint := range httpOnly {
-		t.Errorf("OpenAPI is missing the observability HTTP binding %s", endpoint)
+		t.Errorf("OpenAPI is missing the Environment HTTP binding %s", endpoint)
 	}
 	if len(api.Paths) == 0 || len(api.Private) == 0 {
 		t.Fatal("must compare both HTTP and private gRPC surfaces")
@@ -555,6 +557,10 @@ func checkContextualTargets(t *testing.T, policy policyDocument) {
 		"EnvironmentService/ConfirmRegistration": {
 			{"first_environment_initiator", "project", "editor"},
 			{"additional_environment_initiator", "iori_application", "reserveEnvironment"},
+		},
+		"EnvironmentService/PrepareDeletion": {
+			{"active_environment", "iori_environment", "writeSpec"},
+			{"suspension", "iori_environment", "readRevisionStatus"},
 		},
 		"EnvironmentService/ValidateSpec": {
 			{"application_image_repository", "iori_application", "useImageRepository"},
