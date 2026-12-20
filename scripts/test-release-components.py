@@ -1197,6 +1197,7 @@ class ReleaseComponentsFixture(unittest.TestCase):
     def downgrade_to_v77(self):
         self.assertEqual(self.metadata["version"], 78)
         self.remove_component("iori-notes")
+        self.remove_last_migration(HELM_INVENTORY["APPLICATION_IMAGE_IMPORT_CLEANUP_MIGRATION"], "applicationImageImportCleanupSQL")
         self.remove_last_migration(HELM_INVENTORY["APPLICATION_IMAGE_IMPORTS_MIGRATION"], "applicationImageImportsSQL")
         self.remove_last_migration(HELM_INVENTORY["INSTALLATION_JOB_ASSIGNMENTS_MIGRATION"],
                                    "installationJobAssignmentsSQL")
@@ -6619,7 +6620,7 @@ class ReleaseComponentsV78Test(ReleaseComponentsFixture):
 
     def test_pins_withdrawal_and_native_job_storage(self):
         self.assertEqual(self.metadata["version"], 78)
-        self.assertEqual(self.metadata["migrations"]["latestVersion"], "20261220160000")
+        self.assertEqual(self.metadata["migrations"]["latestVersion"], "20261220193000")
         self.assert_kaname_migration(V78_KANAME_INSTALLATION, b"20261220130000", [
             b"20261220050000_iori_environment_withdrawal.sql", HELM_INVENTORY["KANAME_NATIVE_MODEL_MIGRATION"],
         ])
@@ -6681,7 +6682,8 @@ class ReleaseComponentsV78Test(ReleaseComponentsFixture):
                 self.update_bundle()
 
     def test_requires_the_withdrawal_job_assignment_and_image_import_migrations(self):
-        for key, variable in (("APPLICATION_IMAGE_IMPORTS_MIGRATION", "applicationImageImportsSQL"),
+        for key, variable in (("APPLICATION_IMAGE_IMPORT_CLEANUP_MIGRATION", "applicationImageImportCleanupSQL"),
+                              ("APPLICATION_IMAGE_IMPORTS_MIGRATION", "applicationImageImportsSQL"),
                               ("INSTALLATION_JOB_ASSIGNMENTS_MIGRATION", "installationJobAssignmentsSQL"),
                               ("ENVIRONMENT_WITHDRAWAL_MIGRATION", "environmentWithdrawalSQL")):
             with self.subTest(migration=key):
