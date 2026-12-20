@@ -8,16 +8,19 @@ package apiconfig
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"os"
-	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/PRO-Robotech/iori/internal/dbordereffect"
+	"github.com/PRO-Robotech/iori/internal/dborderowner"
+	"github.com/PRO-Robotech/iori/internal/store"
 )
 
 func TestCNPGKindAuditProjectsOnlySignedCreateToReader(t *testing.T) {
@@ -48,36 +51,39 @@ func TestCNPGKindAuditProjectsOnlySignedCreateToReader(t *testing.T) {
 	authority := cnpgAuditCutAuthority{epoch: epoch, kind: window, publication: confirmedAuditPublicationFixture(), webhookName: f.config.CreateWebhookName, signingKey: f.authority.signingKey}
 	server.Handler = port.protect(4*time.Second, http.HandlerFunc(authority.serveReader))
 	effectTestServe(t, server, listener)
-	profile := assignmentDatabaseOrderAudit{
-		Owner: f.readerEndpoint.Owner, KindConfigurationSHA256: f.config.ConfigurationSHA256, KindPeerSPKISHA256: f.readerEndpoint.PeerSPKISHA256,
-		CutPublicKey: base64.RawURLEncoding.EncodeToString(f.signingPublic),
-		ItemReader:   &assignmentDatabaseOrderItemReader{Username: cnpgItemReaderUsername, KindNode: cnpgKindNode{Name: "db-test-control-plane", UID: "00000000-0000-4000-8000-0000000000b0"}, UID: "00000000-0000-4000-8000-000000000091", TokenFile: "/var/run/reader/token"},
+	epochUID := uuid.NewString()
+	peer := cnpgGuardStatePeer{epoch: cnpgKindWriterFenceEpoch{APIServer: f.config.APIServer, Namespace: f.config.Namespace,
+		CreateWebhookName: f.config.CreateWebhookName, ConfigurationSHA256: f.config.ConfigurationSHA256}, auditKey: f.signingPublic}
+	persistent := &cnpgCreateAuditTestStore{epoch: epochUID, records: map[string]store.CNPGKindCreateAuditRecord{}}
+	central := cnpgKindCreateAuditAuthority{peers: &cnpgKindWriterFenceAuthority{profile: cnpgKindWriterFenceProfile{AuditEpochUID: epochUID}}, store: persistent}
+	call := func(witness bool) cnpgKindCreateAuditCall {
+		return func(ctx context.Context, q cnpgKindCreateAuditRequest) (cnpgKindCreateAuditResponse, error) {
+			q.Nonce = uuid.NewString()
+			return central.exchange(ctx, peer, witness, q)
+		}
 	}
-	profile.Owner.Origin = "https://" + listener.Addr().String()
-	open := func(cfg assignmentDatabaseOrderAudit) (*assignmentDatabaseOrderAuditReader, error) {
-		return cfg.open(4*time.Second, &controllerEndpointClaims{origins: map[string]bool{}, identities: map[string]bool{}})
-	}
-	bad := profile
-	bad.AuditFile = f.config.AuditFile
-	if _, err := open(bad); err == nil {
-		t.Fatal("mixed local and Kind authority")
-	}
-	bad = profile
-	bad.KindPeerSPKISHA256 = ""
-	if _, err := open(bad); err == nil {
-		t.Fatal("missing server pin")
-	}
-	reader, err := open(profile)
-	if err != nil {
-		t.Fatal(err)
-	}
+	worker := cnpgKindCreateAuditWorker{audit: &authority}
+	reader := assignmentDatabaseOrderAuditReader{kindConfiguration: epoch.ConfigurationSHA256}
 	readerEpoch := epoch
 	readerEpoch.Namespace = f.query.Create.Target.NamespaceTarget
-	read, err := dbordereffect.NewCNPGKindCreateAudit(readerEpoch, f.signingPublic, reader.readKindObservation)
+	read, err := dbordereffect.NewCNPGKindCreateAudit(readerEpoch, f.signingPublic, func(ctx context.Context, q dbordereffect.CNPGNativeAuditCutQuery) (dbordereffect.CNPGKindAuditObservation, []byte, error) {
+		transport := call(false)
+		run := func(ctx context.Context, p cnpgKindCreateAuditRequest) (cnpgKindCreateAuditResponse, error) {
+			reply, err := transport(ctx, p)
+			if err == nil && p.Action == "request" {
+				worker.step(ctx, call(true))
+			}
+			return reply, err
+		}
+		signed, err := reader.readKindCreateAudit(ctx, run, q)
+		return signed.Observation, signed.Signature, err
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := read(ctx, f.query.Create); err == nil {
+	short, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+	defer cancel()
+	if _, err := read(short, f.query.Create); err == nil {
 		t.Fatal("accepted empty log")
 	}
 	prefix, complete := assignmentDatabaseAuditEvents(f.query.Create, time.Now().UTC())
@@ -104,15 +110,73 @@ func TestCNPGKindAuditProjectsOnlySignedCreateToReader(t *testing.T) {
 	if err != nil || len(batch.Events) != 1 || !bytes.Equal(batch.Events[0], final) {
 		t.Fatalf("failed to project complete native event: %v", err)
 	}
-	f.expect(t, f.readerClient, profile.Owner.Origin+assignmentDatabaseAuditPath, assignmentDatabaseAuditRequest{Version: 1, Query: f.query}, http.StatusBadRequest)
+	base := "https://" + listener.Addr().String()
+	f.expect(t, f.readerClient, base+assignmentDatabaseAuditPath, assignmentDatabaseAuditRequest{Version: 2, Query: f.query}, http.StatusNotFound)
 	f.expect(t, f.readerClient, f.readerURL+assignmentDatabaseAuditPath, assignmentDatabaseAuditRequest{Version: 2, Query: f.query}, http.StatusBadRequest)
-	bad = profile
-	bad.KindPeerSPKISHA256 = strings.Repeat("41", 32)
-	foreign, err := open(bad)
+	selector := cnpgKindCreateAuditSelector{Query: f.query, ExpiresAt: time.Now().Add(time.Second).UTC().Truncate(time.Microsecond)}
+	if _, err := call(true)(ctx, cnpgKindCreateAuditRequest{Action: "request", Selector: &selector}); err == nil {
+		t.Fatal("capture could reserve a writer selection")
+	}
+	if _, err := call(false)(ctx, cnpgKindCreateAuditRequest{Action: "pending"}); err == nil {
+		t.Fatal("writer could scan pending audit work")
+	}
+	foreign := selector
+	foreign.Query.APIServer.UID = uuid.NewString()
+	if _, err := call(false)(ctx, cnpgKindCreateAuditRequest{Action: "request", Selector: &foreign}); err == nil {
+		t.Fatal("accepted a foreign API server lifetime")
+	}
+	if _, err := call(false)(ctx, cnpgKindCreateAuditRequest{Action: "request", Selector: &selector}); err != nil {
+		t.Fatal(err)
+	}
+	signed, err := authority.signKindCreateObservation(ctx, selector.Query)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := foreign.readKindObservation(ctx, f.query); err == nil {
-		t.Fatal("accepted unpinned source")
+	signed.Observation.Event[0] ^= 1
+	if _, err := call(true)(ctx, cnpgKindCreateAuditRequest{Action: "publish", Selector: &selector, Observation: &signed}); err == nil {
+		t.Fatal("changed audit event with original signature was accepted")
 	}
+}
+
+type cnpgCreateAuditTestStore struct {
+	mu      sync.Mutex
+	epoch   string
+	records map[string]store.CNPGKindCreateAuditRecord
+}
+
+func (s *cnpgCreateAuditTestStore) ReadCNPGKindCreateAudit(_ context.Context, epoch, id string) ([]store.CNPGKindCreateAuditRecord, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if epoch != s.epoch {
+		return nil, dborderowner.ErrDenied
+	}
+	var out []store.CNPGKindCreateAuditRecord
+	now := time.Now()
+	for _, record := range s.records {
+		if now.Before(record.ExpiresAt) && (id == record.Challenge || id == "" && record.Observation == nil) {
+			out = append(out, record)
+		}
+	}
+	return out, nil
+}
+
+func (s *cnpgCreateAuditTestStore) AdvanceCNPGKindCreateAudit(_ context.Context, epoch string, record store.CNPGKindCreateAuditRecord) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if epoch != s.epoch {
+		return dborderowner.ErrDenied
+	}
+	existing, exists := s.records[record.Challenge]
+	if exists {
+		if !existing.ExpiresAt.Equal(record.ExpiresAt) || !bytes.Equal(existing.Selector, record.Selector) {
+			return store.ErrCNPGKindCreateAuditConflict
+		}
+		if record.Observation == nil {
+			return nil
+		}
+	} else if record.Observation != nil {
+		return store.ErrCNPGKindCreateAuditConflict
+	}
+	s.records[record.Challenge] = record
+	return nil
 }

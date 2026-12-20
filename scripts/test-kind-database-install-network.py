@@ -149,6 +149,7 @@ class KindDatabaseInstallNetworkTests(cnpg.KindCNPGChartTests):
             "qualificationPublicUid": documents[CNPG_MAPS + public_name]["metadata"]["uid"],
             "qualificationClientsUid": documents[CNPG_MAPS + clients_name]["metadata"]["uid"],
             "leasePublicKey": native.proof_key("lease"),
+            "auditPublicKey": native.proof_key("audit"),
         })
         guards = {"openbao-consumer-cas": openbao,
                   **{"iori-cnpg-tenant-" + r: iori for r in ("certificates", "certificaterequests", "secrets")}}

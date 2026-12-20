@@ -13,14 +13,21 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-func TestCNPGKindWriterGuardKeepsOneWALConfirmedTranscript(t *testing.T) {
+type cnpgKindStateFixture struct {
+	admin                             *pgxpool.Pool
+	first, second, uncertain, foreign *Store
+}
+
+func newCNPGKindStateFixture(t *testing.T, db, other string) cnpgKindStateFixture {
+	t.Helper()
 	socket := os.Getenv("IORI_DL01_SOCKET")
 	if socket == "" {
 		t.Skip("requires the isolated PostgreSQL fixture (IORI_DL01_SOCKET)")
 	}
-	const db, login, other = "iori_cnpg_writer_guard_test", "iori_api", "iori_cnpg_guard_test_other"
+	const login = "iori_api"
 	ctx := t.Context()
 	cluster := reservationFixturePool(t, socket, "iori_dl01_admin", "postgres")
 	var isolated bool
@@ -37,7 +44,7 @@ func TestCNPGKindWriterGuardKeepsOneWALConfirmedTranscript(t *testing.T) {
 		defer cancel()
 		for _, query := range []string{"DROP DATABASE " + db, "DROP ROLE " + login, "DROP ROLE " + other} {
 			if _, err := cluster.Exec(cleanup, query); err != nil {
-				t.Errorf("clean up CNPG writer guard fixture: %v", err)
+				t.Errorf("clean up isolated CNPG state fixture: %v", err)
 			}
 		}
 	})
@@ -62,6 +69,13 @@ func TestCNPGKindWriterGuardKeepsOneWALConfirmedTranscript(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	return cnpgKindStateFixture{admin: admin, first: first, second: second, uncertain: uncertain, foreign: foreign}
+}
+
+func TestCNPGKindWriterGuardKeepsOneWALConfirmedTranscript(t *testing.T) {
+	f := newCNPGKindStateFixture(t, "iori_cnpg_writer_guard_test", "iori_cnpg_guard_test_other")
+	ctx := t.Context()
+	admin, first, second, uncertain, foreign := f.admin, f.first, f.second, f.uncertain, f.foreign
 	epoch, exchange := uuid.NewString(), uuid.NewString()
 	challenge, receipts, lease := []byte("challenge transcript"), []byte("receipt transcript"), []byte("signed lease transcript")
 	deadline := time.Now().Add(20 * time.Second).UTC().Truncate(time.Microsecond)

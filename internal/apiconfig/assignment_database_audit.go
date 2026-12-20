@@ -102,23 +102,25 @@ func (cfg *assignmentDatabaseOrderAudit) open(budget time.Duration, claims *cont
 	if key.Equal(clientKey) || !claimControllerEndpoint(pin, claims.origins, claims.identities) {
 		return nil, errors.New("database order audit requires a separate authority endpoint and client identity")
 	}
-	transport.Path = assignmentDatabaseAuditPath
-	transport.RequestLimit = assignmentDatabaseAuditLimit
-	transport.ResponseLimit = assignmentDatabaseAuditLimit
+	reader := &assignmentDatabaseOrderAuditReader{path: cfg.AuditFile, kindConfiguration: kindConfig, key: key, itemReader: itemReader, timeout: budget}
 	if kindConfig != zero {
 		if kindPeer == sha256.Sum256(transport.ClientCertificate.Leaf.RawSubjectPublicKeyInfo) {
 			return nil, dborderowner.ErrDenied
 		}
-		transport.PeerSPKISHA256 = kindPeer
-		transport.ResponseLimit = cnpgKindObservationLimit
+		// The remaining capture material readers use the enrolled direct
+		// endpoint. The native CREATE evidence itself comes from Iori API.
+		return reader, nil
 	}
+	transport.Path = assignmentDatabaseAuditPath
+	transport.RequestLimit = assignmentDatabaseAuditLimit
+	transport.ResponseLimit = assignmentDatabaseAuditLimit
 	transport.MinTLSVersion = tls.VersionTLS13
 	transport.CancelDialWithRequest = true
-	client, err := ownerhttp.New(transport)
+	reader.client, err = ownerhttp.New(transport)
 	if err != nil {
 		return nil, errors.New("could not open the database order audit authority transport")
 	}
-	return &assignmentDatabaseOrderAuditReader{path: cfg.AuditFile, kindConfiguration: kindConfig, key: key, client: client, itemReader: itemReader, timeout: budget}, nil
+	return reader, nil
 }
 
 func (r *assignmentDatabaseOrderAuditReader) readCut(ctx context.Context, query dbordereffect.CNPGNativeAuditCutQuery,
@@ -169,7 +171,11 @@ func (r *assignmentDatabaseOrderAuditReader) bind(lifetime context.Context, runt
 	var read dbordereffect.ReadCNPGCreateAudit
 	if r.kindConfiguration != ([sha256.Size]byte{}) {
 		epoch := dbordereffect.CNPGNativeAuditCoverageEpoch{APIServer: cnpg.Guard.APIServer(), Namespace: cnpg.Writer.Namespace, ConfigurationSHA256: r.kindConfiguration}
-		observation, err := dbordereffect.NewCNPGKindCreateAudit(epoch, r.key, r.readKindObservation)
+		source, err := r.openKindCreateAudit(lifetime, runtime.GuardConfigFile, cnpg.Writer.CAFile, epoch.APIServer)
+		if err != nil {
+			return err
+		}
+		observation, err := dbordereffect.NewCNPGKindCreateAudit(epoch, r.key, source)
 		if err != nil {
 			return err
 		}

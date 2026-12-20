@@ -230,6 +230,7 @@ func (b cnpgKindAuditBootstrap) open(ctx context.Context) ([]*http.Server, *cnpg
 		},
 		ready: a.publicationReady, armed: a.armed,
 	}
+	a.createAudit = &cnpgKindCreateAuditWorker{audit: a, open: keys.createAuditClient}
 	reader := installCNPGKindReader(server, a, pins)
 	reader.grants = newCNPGMaterialGrants(k, reader.confirmMaterialGrant)
 	a.kindGrants = reader.grants

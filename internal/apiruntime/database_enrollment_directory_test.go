@@ -142,7 +142,7 @@ func TestDatabaseEnrollmentDirectoryHTTPS(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	})
 	server.Config.Handler = kindCNPGWriterFenceRoutes(server.Config.Handler, CNPGKindWriterFenceHandlers{
-		Fence: http.NotFoundHandler(), GuardState: guarded,
+		Fence: http.NotFoundHandler(), GuardState: guarded, CreateAudit: guarded,
 	})
 	authority.mount(server.Config)
 	server.Listener = tls.NewListener(server.Listener, server.Config.TLSConfig)
@@ -296,6 +296,9 @@ func TestDatabaseEnrollmentDirectoryHTTPS(t *testing.T) {
 	wantStatus(candidate, http.MethodPost, path, body, "", http.StatusForbidden)
 	wantStatus(candidate, http.MethodPost, kindidentity.BaoDatabaseEnrollmentReportPath, packet, "", http.StatusForbidden)
 	wantStatus(guardReader, http.MethodPost, dbordereffect.CNPGKindWriterGuardStatePath, body, "", http.StatusOK)
+	wantStatus(guardReader, http.MethodPost, dbordereffect.CNPGKindCreateAuditStatePath, body, "", http.StatusOK)
+	wantStatus(platform, http.MethodPost, dbordereffect.CNPGKindCreateAuditStatePath, body, "", http.StatusNotFound)
+	wantStatus(candidate, http.MethodPost, dbordereffect.CNPGKindCreateAuditStatePath, body, "", http.StatusForbidden)
 	wantStatus(guardReader, http.MethodPost, "/projection", body, "", http.StatusNotFound)
 	wantStatus(guardReader, http.MethodPost, path, body, "", http.StatusForbidden)
 	wantStatus(guardReader, http.MethodPost, kindidentity.BaoDatabaseEnrollmentConfirmationPath, body, "", http.StatusForbidden)

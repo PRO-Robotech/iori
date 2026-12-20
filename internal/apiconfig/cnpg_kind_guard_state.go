@@ -69,7 +69,7 @@ type cnpgGuardStateAuthority struct {
 type cnpgGuardStatePeer struct {
 	epoch                cnpgKindWriterFenceEpoch
 	targetPin, readerPin [sha256.Size]byte
-	leaseKey             ed25519.PublicKey
+	leaseKey, auditKey   ed25519.PublicKey
 }
 
 func (a *cnpgKindWriterFenceAuthority) guardReaderPin(ctx context.Context) ([sha256.Size]byte, error) {
@@ -107,79 +107,118 @@ func (a *cnpgKindWriterFenceAuthority) guardStatePeer(ctx context.Context) (cnpg
 	if a.stopped || ctx.Err() != nil {
 		return zero, dborderowner.ErrUnavailable
 	}
-	return cnpgGuardStatePeer{epoch: a.admitted.Epoch, targetPin: targetPin, readerPin: readerPin, leaseKey: a.leaseKey}, nil
+	return cnpgGuardStatePeer{epoch: a.admitted.Epoch, targetPin: targetPin, readerPin: readerPin, leaseKey: a.leaseKey, auditKey: a.auditKey}, nil
 }
 
-func (a cnpgGuardStateAuthority) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+type cnpgKindProjectionRequest struct {
+	ctx     context.Context
+	peer    cnpgGuardStatePeer
+	witness bool
+	release func()
+}
+
+func (a *cnpgKindWriterFenceAuthority) beginStateRequest(w http.ResponseWriter, r *http.Request, path string,
+	slots chan struct{},
+) *cnpgKindProjectionRequest {
 	w.Header().Set("Cache-Control", "no-store")
-	if !cnpgAuditExactPath(r, dbordereffect.CNPGKindWriterGuardStatePath) {
+	if !cnpgAuditExactPath(r, path) {
 		w.WriteHeader(http.StatusNotFound)
-		return
+		return nil
 	}
 	if r.TLS == nil || r.TLS.Version != tls.VersionTLS13 || !ownerhttp.PeerValidAt(*r.TLS, time.Now()) {
 		w.WriteHeader(http.StatusForbidden)
-		return
+		return nil
 	}
 	leaf := r.TLS.PeerCertificates[0]
 	witness := ownerhttp.MatchesPeerURI(leaf, qualificationCaptureTargetURI)
 	if !witness && !ownerhttp.MatchesPeerURI(leaf, cnpgKindReaderURI) {
 		w.WriteHeader(http.StatusForbidden)
-		return
+		return nil
 	}
 	for _, name := range []string{"Authorization", "Proxy-Authorization", "X-Vault-Token", "Cookie"} {
 		if len(r.Header.Values(name)) != 0 {
 			w.WriteHeader(http.StatusForbidden)
-			return
+			return nil
 		}
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), cnpgKindGuardRPCBudget)
-	defer cancel()
-	stop := context.AfterFunc(a.fence.lifetime, cancel)
-	defer stop()
 	select {
-	case a.slots <- struct{}{}:
-		defer func() { <-a.slots }()
+	case slots <- struct{}{}:
 	default:
 		w.WriteHeader(http.StatusServiceUnavailable)
-		return
+		return nil
 	}
-	peer, err := a.fence.guardStatePeer(ctx)
-	if err != nil {
+	ctx, cancel := context.WithTimeout(r.Context(), cnpgKindGuardRPCBudget)
+	stop := context.AfterFunc(a.lifetime, cancel)
+	release := func() {
+		stop()
+		cancel()
+		<-slots
+	}
+	peer, err := a.guardStatePeer(ctx)
+	if err != nil || a.lifetime.Err() != nil {
+		release()
 		w.WriteHeader(http.StatusServiceUnavailable)
-		return
+		return nil
 	}
 	if !peer.allows(r.TLS, witness) {
+		release()
 		w.WriteHeader(http.StatusForbidden)
-		return
+		return nil
 	}
-	var request cnpgGuardStateRequest
-	if !readBoundedCNPGNativeAuditPacket(w, r.WithContext(ctx), &request, cnpgKindGuardStateLimit) {
-		return
-	}
-	reply, err := a.exchange(ctx, peer, witness, request)
-	switch {
-	case errors.Is(err, dborderowner.ErrInvalid):
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	case errors.Is(err, dborderowner.ErrDenied):
-		w.WriteHeader(http.StatusForbidden)
-		return
-	case errors.Is(err, store.ErrCNPGKindWriterGuardConflict):
-		w.WriteHeader(http.StatusConflict)
-		return
-	case err != nil:
-		w.WriteHeader(http.StatusServiceUnavailable)
-		return
-	}
-	current, err := a.fence.guardStatePeer(ctx)
-	body, encodeErr := json.Marshal(reply)
-	if err != nil || current.epoch != peer.epoch || !current.allows(r.TLS, witness) ||
-		ctx.Err() != nil || encodeErr != nil || len(body) > cnpgKindGuardStateLimit {
+	return &cnpgKindProjectionRequest{ctx: ctx, peer: peer, witness: witness, release: release}
+}
+
+func (a *cnpgKindWriterFenceAuthority) writeStateResponse(w http.ResponseWriter, state *tls.ConnectionState,
+	auth *cnpgKindProjectionRequest, result any, limit int, until time.Time,
+) {
+	current, err := a.guardStatePeer(auth.ctx)
+	body, encodeErr := json.Marshal(result)
+	if err != nil || current.epoch != auth.peer.epoch || !ownerhttp.PeerValidAt(*state, time.Now()) ||
+		!current.allows(state, auth.witness) || auth.ctx.Err() != nil || a.lifetime.Err() != nil ||
+		encodeErr != nil || len(body) > limit || !until.IsZero() && !time.Now().Before(until) {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_, _ = w.Write(body)
+}
+
+func cnpgProjectionStateError(err, conflict error) int {
+	switch {
+	case errors.Is(err, dborderowner.ErrInvalid):
+		return http.StatusBadRequest
+	case errors.Is(err, dborderowner.ErrDenied):
+		return http.StatusForbidden
+	case errors.Is(err, conflict):
+		return http.StatusConflict
+	default:
+		return http.StatusServiceUnavailable
+	}
+}
+
+func (a cnpgGuardStateAuthority) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	auth := a.fence.beginStateRequest(w, r, dbordereffect.CNPGKindWriterGuardStatePath, a.slots)
+	if auth == nil {
+		return
+	}
+	defer auth.release()
+	var request cnpgGuardStateRequest
+	if !readBoundedCNPGNativeAuditPacket(w, r.WithContext(auth.ctx), &request, cnpgKindGuardStateLimit) {
+		return
+	}
+	reply, err := a.exchange(auth.ctx, auth.peer, auth.witness, request)
+	if err != nil {
+		w.WriteHeader(cnpgProjectionStateError(err, store.ErrCNPGKindWriterGuardConflict))
+		return
+	}
+	var deadline time.Time
+	if reply.Signed != nil {
+		deadline = reply.Signed.Lease.ValidUntil.Add(-2 * time.Second)
+		if !auth.witness && reply.WitnessUntil.Before(deadline) {
+			deadline = reply.WitnessUntil
+		}
+	}
+	a.fence.writeStateResponse(w, r.TLS, auth, reply, cnpgKindGuardStateLimit, deadline)
 }
 
 func (p cnpgGuardStatePeer) allows(state *tls.ConnectionState, witness bool) bool {
@@ -208,10 +247,7 @@ func (a cnpgGuardStateAuthority) exchange(ctx context.Context, peer cnpgGuardSta
 			if !decodeDatabaseOwnerPacket(state.Lease, &signed) || !peer.acceptsLease(signed, state.ExchangeID, now) {
 				return cnpgGuardStateResponse{}, dborderowner.ErrDenied
 			}
-			result.ExchangeID, result.Signed = state.ExchangeID, &signed
-			if witness {
-				result.WitnessUntil = state.WitnessUntil
-			}
+			result.ExchangeID, result.Signed, result.WitnessUntil = state.ExchangeID, &signed, state.WitnessUntil
 			return result, nil
 		}
 		if now.Before(state.ExchangeUntil) && len(state.Lease) == 0 {
@@ -359,7 +395,9 @@ func (p cnpgGuardStatePeer) acceptsLease(signed dbordereffect.CNPGSignedWriterGu
 	return err == nil && ed25519.Verify(p.leaseKey, wire, signed.Signature)
 }
 
-func newCNPGGuardStateClient(endpoint AssignmentDatabaseQualificationEndpoint, clientURI string) (cnpgGuardStateCall, error) {
+func newCNPGKindProjectionClient(endpoint AssignmentDatabaseQualificationEndpoint, clientURI, path string,
+	requestLimit, responseLimit int,
+) (*ownerhttp.Client, error) {
 	if endpoint.Owner.Origin != cnpgKindWriterFenceOrigin || endpoint.Owner.PeerURI != cnpgKindWriterFenceServer ||
 		(clientURI != cnpgKindReaderURI && clientURI != qualificationCaptureTargetURI) {
 		return nil, dborderowner.ErrInvalid
@@ -369,11 +407,15 @@ func newCNPGGuardStateClient(endpoint AssignmentDatabaseQualificationEndpoint, c
 		sha256.Sum256(transport.ClientCertificate.Leaf.RawSubjectPublicKeyInfo) == transport.PeerSPKISHA256 {
 		return nil, dborderowner.ErrDenied
 	}
-	transport.Path = dbordereffect.CNPGKindWriterGuardStatePath
+	transport.Path = path
 	transport.MinTLSVersion, transport.CancelDialWithRequest = tls.VersionTLS13, true
-	transport.RequestLimit, transport.ResponseLimit = cnpgKindGuardStateLimit, cnpgKindGuardStateLimit
+	transport.RequestLimit, transport.ResponseLimit = requestLimit, responseLimit
 	transport.ReadClientCertificate = currentAdmissionClientCertificate(endpoint.Owner.TLS)
-	client, err := ownerhttp.New(transport)
+	return ownerhttp.New(transport)
+}
+
+func newCNPGGuardStateClient(endpoint AssignmentDatabaseQualificationEndpoint, clientURI string) (cnpgGuardStateCall, error) {
+	client, err := newCNPGKindProjectionClient(endpoint, clientURI, dbordereffect.CNPGKindWriterGuardStatePath, cnpgKindGuardStateLimit, cnpgKindGuardStateLimit)
 	if err != nil {
 		return nil, err
 	}

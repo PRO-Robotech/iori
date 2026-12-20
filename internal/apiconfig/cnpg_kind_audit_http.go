@@ -6,14 +6,9 @@ package apiconfig
 import (
 	"context"
 	"crypto/ed25519"
-	"crypto/sha256"
-	"encoding/json"
-	"net/http"
-	"time"
 
 	"github.com/PRO-Robotech/iori/internal/dbordereffect"
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
-	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/google/uuid"
 )
 
@@ -25,61 +20,26 @@ type cnpgKindObservationResponse struct {
 	Signature   []byte                                 `json:"signature"`
 }
 
-func (r *assignmentDatabaseOrderAuditReader) readKindObservation(ctx context.Context, query dbordereffect.CNPGNativeAuditCutQuery) (dbordereffect.CNPGKindAuditObservation, []byte, error) {
-	var none dbordereffect.CNPGKindAuditObservation
-	if r == nil || r.client == nil || ctx == nil || ctx.Err() != nil || r.kindConfiguration == ([sha256.Size]byte{}) ||
-		query.Create == (dbordereffect.CNPGCreateAuditQuery{}) || query.Qualification != (dbordereffect.CNPGQualificationAuditQuery{}) {
-		return none, nil, dborderowner.ErrInvalid
+// Sign a positive CREATE observation from the local original source. The
+// central journal cannot produce this proof, and never attests absence.
+func (a *cnpgAuditCutAuthority) signKindCreateObservation(ctx context.Context, query dbordereffect.CNPGNativeAuditCutQuery) (cnpgKindObservationResponse, error) {
+	var none cnpgKindObservationResponse
+	if a.kind == nil || query.Create.WebhookName != a.webhookName || !a.epoch.AllowsCreateCutRequest(query) {
+		return none, dborderowner.ErrDenied
 	}
-	body, err := json.Marshal(assignmentDatabaseAuditRequest{Version: 2, Query: query})
+	if !a.publicationReady() {
+		return none, dborderowner.ErrUnavailable
+	}
+	observation, err := a.kind.ReadObservation(ctx, query)
 	if err != nil {
-		return none, nil, dborderowner.ErrInvalid
+		return none, err
 	}
-	raw, err := r.client.Post(ctx, body)
-	defer clear(raw)
-	if err != nil || ctx.Err() != nil {
-		return none, nil, dborderowner.ErrUnavailable
-	}
-	var response cnpgKindObservationResponse
-	if !decodeDatabaseOwnerPacket(raw, &response) || response.Version != 2 || response.Observation.Cut.Query != query ||
-		response.Observation.ConfigurationSHA256 != r.kindConfiguration || len(response.Signature) != ed25519.SignatureSize {
-		return none, nil, dborderowner.ErrDenied
-	}
-	return response.Observation, response.Signature, nil
-}
-
-// The Kind listener exposes the signed, matched CREATE only. Qualification
-// observations stay inside the capture process. Protocol v1 never falls back
-// to this route if an external barrier is absent.
-func (a *cnpgAuditCutAuthority) serveKindObservation(w http.ResponseWriter, r *http.Request, request assignmentDatabaseAuditRequest) {
-	q := request.Query
-	if request.Version != 2 || q.Create == (dbordereffect.CNPGCreateAuditQuery{}) || q.Qualification != (dbordereffect.CNPGQualificationAuditQuery{}) {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if q.Create.WebhookName != a.webhookName || r.TLS == nil || !ownerhttp.PeerValidAt(*r.TLS, time.Now()) {
-		w.WriteHeader(http.StatusForbidden)
-		return
-	}
-	observation, err := a.kind.ReadObservation(r.Context(), q)
-	if err != nil {
-		w.WriteHeader(http.StatusServiceUnavailable)
-		return
-	}
-	defer clear(observation.Event)
 	message, err := observation.ProofBody()
-	if err != nil || r.Context().Err() != nil || !ownerhttp.PeerValidAt(*r.TLS, time.Now()) {
-		w.WriteHeader(http.StatusServiceUnavailable)
-		return
+	if err != nil || ctx.Err() != nil || !a.publicationReady() {
+		clear(observation.Event)
+		return none, dborderowner.ErrUnavailable
 	}
-	body, err := json.Marshal(cnpgKindObservationResponse{Version: 2, Observation: observation, Signature: ed25519.Sign(a.signingKey, message)})
-	defer clear(body)
-	if err != nil || len(body) > cnpgKindObservationLimit || r.Context().Err() != nil {
-		w.WriteHeader(http.StatusServiceUnavailable)
-		return
-	}
-	w.Header().Set("Content-Type", "application/json")
-	_, _ = w.Write(body)
+	return cnpgKindObservationResponse{Version: 2, Observation: observation, Signature: ed25519.Sign(a.signingKey, message)}, nil
 }
 
 func (a *cnpgAuditCutAuthority) kindQualificationAudit(ctx context.Context, q dbordereffect.CNPGQualificationAuditQuery) (dbordereffect.CNPGQualificationAuditBatch, error) {

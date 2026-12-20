@@ -30,8 +30,8 @@ type VaultProjectionAuthorityConfig struct {
 }
 
 type CNPGKindWriterFenceHandlers struct {
-	Fence, GuardState http.Handler
-	GuardReaderPin    func() ([sha256.Size]byte, error)
+	Fence, GuardState, CreateAudit http.Handler
+	GuardReaderPin                 func() ([sha256.Size]byte, error)
 }
 
 func (c Config) openVaultProjectionAuthority(repository *store.Store, model vaultgrant.ModelReader, svc *service.Service) (*http.Server, error) {
@@ -121,6 +121,8 @@ func kindCNPGWriterFenceRoutes(base http.Handler, routes CNPGKindWriterFenceHand
 		switch {
 		case r.URL.Path == dbordereffect.CNPGKindWriterGuardStatePath:
 			routes.GuardState.ServeHTTP(w, r)
+		case r.URL.Path == dbordereffect.CNPGKindCreateAuditStatePath:
+			routes.CreateAudit.ServeHTTP(w, r)
 		case r.TLS != nil && len(r.TLS.PeerCertificates) != 0 &&
 			ownerhttp.MatchesPeerURI(r.TLS.PeerCertificates[0], dbordereffect.CNPGKindWriterGuardReaderURI):
 			w.WriteHeader(http.StatusNotFound)

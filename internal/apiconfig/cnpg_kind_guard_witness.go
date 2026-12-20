@@ -182,15 +182,31 @@ func (keys cnpgKindPublicKeys) operatorFence() (ed25519.PublicKey, dbordereffect
 	return operator, fence, err
 }
 
-func (keys cnpgKindPublicKeys) guardStateClient() (cnpgGuardStateCall, error) {
+func (keys cnpgKindPublicKeys) projectionEndpoint() (AssignmentDatabaseQualificationEndpoint, error) {
 	const operatorPin = "cnpg-operator-fence.ed25519"
 	pins, err := loadProjectedPublicPinValues(cnpgKindAuditRoot+"writer-fence-pins", []string{kindQualificationTargetServerPin, operatorPin})
 	if err != nil || pins[kindQualificationTargetServerPin] == keys.platformServer {
-		return nil, dborderowner.ErrUnavailable
+		return AssignmentDatabaseQualificationEndpoint{}, dborderowner.ErrUnavailable
 	}
-	return newCNPGGuardStateClient(AssignmentDatabaseQualificationEndpoint{
+	return AssignmentDatabaseQualificationEndpoint{
 		Owner: ReadOwner{Origin: cnpgKindWriterFenceOrigin, PeerURI: cnpgKindWriterFenceServer,
 			TLS: MTLS{CAFile: cnpgKindAuditTLS + "backend-ca.crt", CertificateFile: cnpgKindAuditTLS + "target.crt", KeyFile: cnpgKindAuditTLS + "target.key"}},
 		PeerSPKISHA256: pins[kindQualificationTargetServerPin],
-	}, qualificationCaptureTargetURI)
+	}, nil
+}
+
+func (keys cnpgKindPublicKeys) guardStateClient() (cnpgGuardStateCall, error) {
+	endpoint, err := keys.projectionEndpoint()
+	if err != nil {
+		return nil, err
+	}
+	return newCNPGGuardStateClient(endpoint, qualificationCaptureTargetURI)
+}
+
+func (keys cnpgKindPublicKeys) createAuditClient() (cnpgKindCreateAuditCall, error) {
+	endpoint, err := keys.projectionEndpoint()
+	if err != nil {
+		return nil, err
+	}
+	return newCNPGKindCreateAuditClient(endpoint, qualificationCaptureTargetURI)
 }

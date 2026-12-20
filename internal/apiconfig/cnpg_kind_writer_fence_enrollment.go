@@ -46,6 +46,7 @@ type cnpgKindWriterFenceProfile struct {
 	QualificationPublicUID  string                 `json:"qualificationPublicUid"`
 	QualificationClientsUID string                 `json:"qualificationClientsUid"`
 	LeasePublicKey          string                 `json:"leasePublicKey"`
+	AuditPublicKey          string                 `json:"auditPublicKey"`
 }
 
 type cnpgKindWriterFenceEpoch struct {
@@ -93,8 +94,9 @@ func (c Config) attachCNPGKindWriterFence(lifetime context.Context, projection *
 		listener.Certificates = nil
 		listener.SessionTicketsDisabled = true
 		return apiruntime.CNPGKindWriterFenceHandlers{
-			Fence:      authority,
-			GuardState: cnpgGuardStateAuthority{fence: authority, state: repository, slots: make(chan struct{}, 8)},
+			Fence:       authority,
+			GuardState:  cnpgGuardStateAuthority{fence: authority, state: repository, slots: make(chan struct{}, 8)},
+			CreateAudit: cnpgKindCreateAuditAuthority{peers: authority, store: repository, slots: make(chan struct{}, 8)},
 			GuardReaderPin: func() ([sha256.Size]byte, error) {
 				ctx, cancel := context.WithTimeout(lifetime, cnpgKindGuardRPCBudget)
 				defer cancel()
@@ -148,9 +150,10 @@ func (p cnpgKindWriterFenceProfile) newAuthority(lifetime context.Context, liste
 		return nil, dborderowner.ErrUnavailable
 	}
 	leaseKey, leaseErr := decodeProofKey(p.LeasePublicKey)
+	auditKey, auditErr := decodeProofKey(p.AuditPublicKey)
 	signingDER, err := x509.MarshalPKIXPublicKey(private.Public())
 	signingPin, servingPin := sha256.Sum256(signingDER), sha256.Sum256(leaf.RawSubjectPublicKeyInfo)
-	if err != nil || leaseErr != nil || leaseKey.Equal(operator) || !private.Public().(ed25519.PublicKey).Equal(operator) ||
+	if err != nil || leaseErr != nil || auditErr != nil || auditKey.Equal(leaseKey) || auditKey.Equal(operator) || leaseKey.Equal(operator) || !private.Public().(ed25519.PublicKey).Equal(operator) ||
 		signingPin == servingPin || pin == signingPin || pin == servingPin {
 		clear(private)
 		return nil, dborderowner.ErrDenied
@@ -161,7 +164,7 @@ func (p cnpgKindWriterFenceProfile) newAuthority(lifetime context.Context, liste
 		return nil, err
 	}
 	a := &cnpgKindWriterFenceAuthority{profile: p, kubeCAFile: caFile, tokenFile: cnpgKindFenceMount + "token",
-		lifetime: lifetime, roots: roots, webhookCA: ca, leaseKey: leaseKey, signingKey: private, signingPin: signingPin, servingPin: servingPin, kubePin: pin,
+		lifetime: lifetime, roots: roots, webhookCA: ca, leaseKey: leaseKey, auditKey: auditKey, signingKey: private, signingPin: signingPin, servingPin: servingPin, kubePin: pin,
 		kube: &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		}}, confirmInterval: repository.ConfirmCNPGKindWriterFence}
@@ -190,7 +193,7 @@ type cnpgKindWriterFenceAuthority struct {
 	stopped                         bool
 	admitted                        cnpgKindWriterFenceAdmission
 	signingKey                      ed25519.PrivateKey
-	leaseKey                        ed25519.PublicKey
+	leaseKey, auditKey              ed25519.PublicKey
 	fence                           *dbordereffect.CNPGKindWriterFence
 }
 
@@ -296,7 +299,8 @@ func (a *cnpgKindWriterFenceAuthority) open(ctx context.Context) (*dbordereffect
 	peerPin, err := ownerFingerprint(peer.Data["target-client.spki.sha256"])
 	if peer.Metadata.UID != a.profile.QualificationPublicUID || len(peer.Data) != 7 || err != nil || peerPin == empty ||
 		peerPin == a.signingPin || peerPin == a.servingPin || peerPin == a.kubePin ||
-		(a.profile.LeasePublicKey != "" && peer.Data["lease.ed25519"] != a.profile.LeasePublicKey) {
+		(a.profile.LeasePublicKey != "" && peer.Data["lease.ed25519"] != a.profile.LeasePublicKey) ||
+		(a.profile.AuditPublicKey != "" && peer.Data["audit.ed25519"] != a.profile.AuditPublicKey) {
 		return nil, empty, dborderowner.ErrDenied
 	}
 	admitted := cnpgKindWriterFenceAdmission{Epoch: epoch, EpochUID: record.Metadata.UID, PeerUID: peer.Metadata.UID,

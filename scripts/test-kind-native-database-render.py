@@ -67,7 +67,7 @@ class KindNativeDatabaseRenderTests(audit.KindCNPGChartTests):
                  "namespace": {"name": "prt-cnpg", "uid": fixture.CNPG_NAMESPACE_UID, "installationId": "iori-mvp", "clusterId": "iori-kind"}}
         authority = self.publish("prt-cnpg", "cnpg", "iori-cnpg-native-audit-epoch", {"authority.json": json.dumps(epoch)})
         verification = {"capture.ed25519": proof_key("capture"), "approval.ed25519": proof_key("approval"),
-                        "cut.ed25519": proof_key("cut"), "reader-server.spki.sha256": pin("capture-server"),
+                        "reader-server.spki.sha256": pin("capture-server"),
                         "audit.ed25519": proof_key("control-plane-audit"), "lease.ed25519": proof_key("writer-guard-lease"),
                         "wal-client.spki.sha256": pin("capture-wal"), "target-client.spki.sha256": pin("capture-target")}
         pins = self.publish("prt-cnpg", "cnpg", "iori-cnpg-qualification-public", verification)
@@ -156,6 +156,7 @@ class KindNativeDatabaseRenderTests(audit.KindCNPGChartTests):
             "auditEpochUid": epoch["metadata"]["uid"], "qualificationPublicUid": "d4262515-4053-4edb-a07f-94d60d68fba8",
             "qualificationClientsUid": "c8f18ee7-babd-4dde-ace6-14e128425d56",
             "leasePublicKey": proof_key("writer-guard-lease"),
+            "auditPublicKey": proof_key("control-plane-audit"),
         })
         guard = json.loads(active["ConfigMap", "iori-cnpg-writer-guard"]["data"]["guard.json"])
         self.assertEqual(guard["version"], 3)

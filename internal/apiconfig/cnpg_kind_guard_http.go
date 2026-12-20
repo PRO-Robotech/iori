@@ -89,29 +89,36 @@ func submitCNPGGuardReceipts(ctx context.Context, call cnpgGuardStateCall, probe
 	}
 }
 
-func (p *cnpgKindGuardEnrollment) leaseReader(cfg dbordereffect.CNPGWriterGuardConfig, caFile, tokenFile string) (dbordereffect.ReadCNPGWriterGuardLease, error) {
+func (p *cnpgKindGuardEnrollment) centralServerPinReader(api dbordereffect.CNPGWriterGuardAPIServer, caFile, tokenFile string) (func(context.Context) (string, error), error) {
 	if p.Reader.Origin != cnpgKindWriterFenceOrigin || p.Reader.PeerURI != cnpgKindWriterFenceServer ||
-		!jwsv1.ValidJTI(p.ClientPinsUID) || p.ClientPinsUID == cfg.APIServer.UID ||
+		!jwsv1.ValidJTI(p.ClientPinsUID) || p.ClientPinsUID == api.UID ||
 		p.Reader.TLS.CertificateFile != "/var/run/iori/database-qualification/audit-reader.crt" ||
 		p.Reader.TLS.KeyFile != "/var/run/iori/database-qualification/audit-reader.key" {
 		return nil, dborderowner.ErrInvalid
 	}
-	transport, err := dbordereffect.NewCNPGKubernetesTransport(caFile, nil, cfg.APIServer.SPKISHA256)
+	transport, err := dbordereffect.NewCNPGKubernetesTransport(caFile, nil, api.SPKISHA256)
 	if err != nil {
 		return nil, err
 	}
 	kube := &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	readToken := effectTokenFile(tokenFile, true)
-	getPin := func(ctx context.Context) (string, error) {
+	return func(ctx context.Context) (string, error) {
 		token, err := readToken(ctx)
 		if err != nil {
 			return "", err
 		}
-		record, err := readCNPGKindSealedConfigMap(ctx, kube, cfg.APIServer.Origin, token, cnpgKindGuardPinsRecord)
+		record, err := readCNPGKindSealedConfigMap(ctx, kube, api.Origin, token, cnpgKindGuardPinsRecord)
 		if err != nil || record.Metadata.UID != p.ClientPinsUID || len(record.Data) != 5 {
 			return "", dborderowner.ErrUnavailable
 		}
 		return record.Data[kindQualificationTargetServerPin], nil
+	}, nil
+}
+
+func (p *cnpgKindGuardEnrollment) leaseReader(cfg dbordereffect.CNPGWriterGuardConfig, caFile, tokenFile string) (dbordereffect.ReadCNPGWriterGuardLease, error) {
+	getPin, err := p.centralServerPinReader(cfg.APIServer, caFile, tokenFile)
+	if err != nil {
+		return nil, err
 	}
 	token := effectTokenFile(databaseControllerMount+"effect-token", true)
 	prober, err := dbordereffect.NewCNPGGuardProber(cfg, p.Profile, caFile, func(ctx context.Context, namespace dbordereffect.NamespaceTarget, writer dbordereffect.WriterIdentity) (string, error) {
