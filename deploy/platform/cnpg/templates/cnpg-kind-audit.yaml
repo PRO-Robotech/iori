@@ -1,0 +1,319 @@
+{{- $managed := .Values.managedQualification | default dict -}}
+{{- if and (hasKey $managed "kindAudit") (not (kindIs "bool" $managed.kindAudit)) -}}
+  {{- fail "managedQualification.kindAudit must be a boolean" -}}
+{{- end -}}
+{{- if $managed.kindAudit -}}
+{{- if not (and $managed.enabled (not (.Values.cnpgNativeAudit | default dict).enabled) (eq .Release.Name "cnpg") (eq .Release.Namespace "prt-cnpg")) -}}
+  {{- fail "managedQualification.kindAudit requires the managed cnpg release in prt-cnpg with cnpgNativeAudit disabled" -}}
+{{- end -}}
+{{- $namespace := .Release.Namespace -}}
+{{- $name := "iori-cnpg-qualification-capture" -}}
+{{- $rbac := "iori-cnpg-kind-audit" -}}
+{{- $mount := "/var/run/iori/cnpg-native-audit" -}}
+{{- $labels := dict "app.kubernetes.io/name" $name "app.kubernetes.io/instance" .Release.Name -}}
+{{- $trust := include "iori.trust.distribution" . | mustFromJson -}}
+{{- if not (has $namespace (get $trust "iori-postgres.anchor.crt")) -}}
+  {{- fail "managedQualification.kindAudit requires the installed iori-database OpenBao certificate profile" -}}
+{{- end -}}
+{{- $nodes := lookup "v1" "Node" "" "" | default dict -}}
+{{- $controlPlanes := list -}}
+{{- range $node := $nodes.items -}}
+  {{- if hasKey (dig "metadata" "labels" (dict) $node) "node-role.kubernetes.io/control-plane" -}}
+    {{- $controlPlanes = append $controlPlanes $node -}}
+  {{- end -}}
+{{- end -}}
+{{- if not (and (eq $nodes.apiVersion "v1") (eq $nodes.kind "NodeList") (eq (len $controlPlanes) 1)) -}}
+  {{- fail "managedQualification.kindAudit requires exactly one installed Kind control-plane Node" -}}
+{{- end -}}
+{{- $node := first $controlPlanes -}}
+{{- $nodeName := dig "metadata" "name" "" $node -}}
+{{- $nodeUid := dig "metadata" "uid" "" $node -}}
+{{- $u := `^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$` -}}
+{{- if not (and (eq $node.kind "Node") (eq $node.apiVersion "v1") (empty $node.metadata.deletionTimestamp)
+                (regexMatch `^[a-z0-9]([a-z0-9-]{0,47}[a-z0-9])?-control-plane$` $nodeName)
+                (regexMatch $u $nodeUid) (eq (dig "metadata" "labels" "kubernetes.io/hostname" "" $node) $nodeName)) -}}
+  {{- fail "managedQualification.kindAudit requires the live Kind control-plane Node identity and hostname" -}}
+{{- end -}}
+{{- $mirrorName := printf "kube-apiserver-%s" $nodeName -}}
+{{- $mirror := lookup "v1" "Pod" "kube-system" $mirrorName | default dict -}}
+{{- $mirrorUid := dig "metadata" "uid" "" $mirror -}}
+{{- $address := dig "status" "hostIP" "" $mirror -}}
+{{- $v4 := `(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])` -}}
+{{- $ipv4 := printf `^(%s\.){3}%s$` $v4 $v4 -}}
+{{- $nodeIPs := list -}}
+{{- range $entry := dig "status" "addresses" (list) $node -}}
+  {{- if and (eq $entry.type "InternalIP") (regexMatch $ipv4 ($entry.address | default "")) -}}
+    {{- $nodeIPs = append $nodeIPs $entry.address -}}
+  {{- end -}}
+{{- end -}}
+{{- if not (and (eq $mirror.kind "Pod") (eq $mirror.apiVersion "v1")
+                (eq (dig "metadata" "name" "" $mirror) $mirrorName) (eq (dig "metadata" "namespace" "" $mirror) "kube-system")
+                (regexMatch $u $mirrorUid) (ne $mirrorUid $nodeUid) (empty (dig "metadata" "deletionTimestamp" "" $mirror))
+                (eq (dig "metadata" "labels" "component" "" $mirror) "kube-apiserver")
+                (eq (dig "metadata" "annotations" "kubernetes.io/config.source" "" $mirror) "file")
+                (dig "metadata" "annotations" "kubernetes.io/config.mirror" "" $mirror)
+                (eq (dig "spec" "nodeName" "" $mirror) $nodeName) (eq (dig "status" "phase" "" $mirror) "Running")
+                (eq (len $nodeIPs) 1) (eq (first $nodeIPs) $address) (ne $address "0.0.0.0")) -}}
+  {{- fail "managedQualification.kindAudit requires the running kube-apiserver mirror and the control-plane IPv4 address" -}}
+{{- end -}}
+{{- $nodeCIDR := printf "%s/32" $address -}}
+{{- $authority := dict "version" 2 "kind" (dict "node" $nodeName "nodeUid" $nodeUid "address" $address "podUid" $mirrorUid) -}}
+{{- $epoch := "iori-cnpg-native-audit-epoch" -}}
+{{- $public := "iori-cnpg-qualification-public" -}}
+{{- $owned := dict "labels" (dict "app.kubernetes.io/managed-by" "Helm")
+      "annotations" (dict "helm.sh/resource-policy" "keep" "meta.helm.sh/release-name" .Release.Name "meta.helm.sh/release-namespace" $namespace) -}}
+{{- $roleRules := dict
+      $namespace (list (dict "apiGroups" (list "") "resources" (list "configmaps") "resourceNames" (list $epoch $public) "verbs" (list "get" "patch"))
+                      (dict "apiGroups" (list "") "resources" (list "configmaps") "resourceNames" (list "iori-cnpg-qualification-profile") "verbs" (list "get"))
+                      (dict "apiGroups" (list "") "resources" (list "serviceaccounts") "resourceNames" (list $name) "verbs" (list "get")))
+      "kube-system" (list (dict "apiGroups" (list "") "resources" (list "pods") "resourceNames" (list $mirrorName) "verbs" (list "get")))
+      "prt-openbao" (list (dict "apiGroups" (list "") "resources" (list "configmaps")
+                            "resourceNames" (list "openbao-database-v2-public" "openbao-database-v2-endpoints") "verbs" (list "get")))
+      "prt-iori" (list (dict "apiGroups" (list "") "resources" (list "serviceaccounts") "resourceNames" (list "iori-controller") "verbs" (list "get"))) -}}
+{{- $certificates := dict "reader" "tls-iori-cnpg-audit-reader-server" -}}
+{{- range $leaf := list "target" "wal" "postgres" "directory" -}}
+  {{- $_ := set $certificates $leaf (printf "tls-iori-cnpg-qualification-%s-client" $leaf) -}}
+{{- end }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: iori-cnpg-kind-audit-config
+  namespace: {{ $namespace }}
+immutable: true
+data:
+  authority.json: {{ $authority | mustToJson | quote }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: iori-cnpg-qualification-sql
+  namespace: {{ $namespace }}
+immutable: true
+data:
+  postgres.dsn: {{ printf "postgresql://iori_db_order_qualification@iori-postgres-rw.prt-iori.svc.cluster.local:5432/iori?sslmode=verify-full&sslcert=%s/tls/postgres.crt&sslkey=%s/tls/postgres.key" $mount $mount | quote }}
+  directory.dsn: {{ printf "postgresql://iori_db_order_scope_directory@iori-postgres-rw.prt-iori.svc.cluster.local:5432/iori?sslmode=verify-full&sslcert=%s/tls/directory.crt&sslkey=%s/tls/directory.key" $mount $mount | quote }}
+{{- range $record := list $epoch $public }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $record }}
+  namespace: {{ $namespace }}
+  {{- $owned | toYaml | nindent 2 }}
+{{- end }}
+{{- range $targetNamespace, $rules := $roleRules }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $rbac }}
+  namespace: {{ $targetNamespace }}
+rules: {{- $rules | toYaml | nindent 2 }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $rbac }}
+  namespace: {{ $targetNamespace }}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $rbac }}}
+subjects: [{kind: ServiceAccount, name: {{ $name }}, namespace: {{ $namespace }}}]
+{{- end }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ $rbac }}
+rules:
+  - {apiGroups: [""], resources: [namespaces], resourceNames: [{{ $namespace }}], verbs: [get]}
+  - {apiGroups: [admissionregistration.k8s.io], resources: [validatingwebhookconfigurations], verbs: [list]}
+  - {nonResourceURLs: [/metrics], verbs: [get]}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ $rbac }}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: {{ $rbac }}}
+subjects: [{kind: ServiceAccount, name: {{ $name }}, namespace: {{ $namespace }}}]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  namespace: {{ $namespace }}
+spec:
+  type: ClusterIP
+  selector: {{- $labels | toYaml | nindent 4 }}
+  ports: [{name: reader, protocol: TCP, port: 18447, targetPort: reader}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  namespace: {{ $namespace }}
+  labels: {{- $labels | toYaml | nindent 4 }}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {{- $labels | toYaml | nindent 6 }}
+  template:
+    metadata:
+      labels: {{- $labels | toYaml | nindent 8 }}
+    spec:
+      serviceAccountName: {{ $name }}
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      nodeSelector:
+        kubernetes.io/hostname: {{ $nodeName | quote }}
+      tolerations:
+        - {key: node-role.kubernetes.io/control-plane, operator: Exists, effect: NoSchedule}
+      securityContext:
+        runAsUser: 0
+        runAsGroup: 0
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: audit
+          image: {{ .Values.adapterImage | quote }}
+          args: [cnpg-audit-cut, --config, {{ printf "%s/config/authority.json" $mount | quote }}]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          ports:
+            - {name: reader, containerPort: 18447}
+            - {name: ops, containerPort: 18081}
+          readinessProbe:
+            httpGet: {path: /readyz, port: ops}
+            timeoutSeconds: 2
+          livenessProbe:
+            httpGet: {path: /livez, port: ops}
+            timeoutSeconds: 2
+          resources:
+            requests: {cpu: 20m, memory: 48Mi}
+            limits: {memory: 384Mi}
+          volumeMounts:
+            - {name: audit-events, mountPath: /var/log/iori-cnpg-audit/private, readOnly: true}
+            - {name: apiserver-cert, mountPath: /etc/kubernetes/pki/apiserver.crt, readOnly: true}
+            - {name: audit-policy, mountPath: /etc/kubernetes/iori-registry/cnpg-audit-policy.yaml, readOnly: true}
+            {{- range $path := list "config" "tls" "qualifier" "qualification" "qualification-pins" }}
+            - {name: {{ $path }}, mountPath: {{ printf "%s/%s" $mount $path | quote }}, readOnly: true}
+            {{- end }}
+      volumes:
+        - name: audit-events
+          hostPath: {path: /var/log/iori-cnpg-audit/private, type: Directory}
+        - name: apiserver-cert
+          hostPath: {path: /etc/kubernetes/pki/apiserver.crt, type: File}
+        - name: audit-policy
+          hostPath: {path: /etc/kubernetes/iori-registry/cnpg-audit-policy.yaml, type: File}
+        - name: config
+          configMap:
+            name: iori-cnpg-kind-audit-config
+            defaultMode: 0400
+            items: [{key: authority.json, path: authority.json}]
+        - name: tls
+          projected:
+            defaultMode: 0400
+            sources:
+              {{- range $leaf, $secret := $certificates }}
+              - secret:
+                  name: {{ $secret }}
+                  items: [{key: tls.crt, path: {{ $leaf }}.crt}, {key: tls.key, path: {{ $leaf }}.key}]
+              {{- end }}
+              {{- range $key, $role := dict "cut" "audit-cut" "capture" "qualification-capture" "lease" "guard-lease" }}
+              - secret:
+                  name: tls-iori-cnpg-{{ $role }}-signing
+                  items: [{key: tls.key, path: {{ $key }}.key}]
+              {{- end }}
+              {{- range $stem, $trust := dict "client" "proxy-client" "backend" "backend-servers" "postgres" "iori-postgres-anchor" "webhook" "native-admission-server" }}
+              - configMap:
+                  name: trust-{{ $trust }}
+                  items: [{key: ca.crt, path: {{ $stem }}-ca.crt}]
+              {{- end }}
+        - name: qualifier
+          projected:
+            defaultMode: 0400
+            sources:
+              - serviceAccountToken: {path: token, expirationSeconds: 600}
+              - serviceAccountToken: {path: profile-reader.token, expirationSeconds: 600}
+              - configMap:
+                  name: kube-root-ca.crt
+                  items: [{key: ca.crt, path: ca.crt}]
+        - name: qualification
+          projected:
+            defaultMode: 0400
+            sources:
+              - configMap:
+                  name: iori-cnpg-qualification-runtime
+                  optional: true
+                  items: [{key: cnpg.json, path: cnpg.json}, {key: capture.json, path: capture.json}]
+              - configMap:
+                  name: {{ $public }}
+                  optional: true
+                  items: [{key: capture.ed25519, path: capture.ed25519}, {key: approval.ed25519, path: approval.ed25519}]
+              - configMap:
+                  name: iori-cnpg-qualification-sql
+                  items: [{key: postgres.dsn, path: postgres.dsn}, {key: directory.dsn, path: directory.dsn}]
+        - name: qualification-pins
+          projected:
+            defaultMode: 0400
+            sources:
+              - configMap:
+                  name: iori-cnpg-qualification-clients
+                  optional: true
+                  items:
+                    {{- range $peer := list "reader" "verifier" "target-server" "wal-server" }}
+                    - {key: {{ $peer }}.spki.sha256, path: {{ $peer }}.spki.sha256}
+                    {{- end }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $name }}
+  namespace: {{ $namespace }}
+spec:
+  podSelector:
+    matchLabels: {{- $labels | toYaml | nindent 6 }}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        {{- range $peer := list "iori-controller" "iori-proxy" }}
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: prt-iori}
+          podSelector:
+            matchLabels: {app.kubernetes.io/name: {{ $peer }}, app.kubernetes.io/instance: {{ $peer }}}
+        {{- end }}
+      ports: [{protocol: TCP, port: 18447}]
+    - from:
+        - ipBlock: {cidr: {{ $nodeCIDR | quote }}}
+      ports: [{protocol: TCP, port: 18081}]
+  egress:
+    - to:
+        - ipBlock: {cidr: {{ $nodeCIDR | quote }}}
+      ports: [{protocol: TCP, port: 6443}]
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: kube-system}
+          podSelector:
+            matchLabels: {k8s-app: kube-dns}
+      ports: [{protocol: UDP, port: 53}, {protocol: TCP, port: 53}]
+    {{- range $peer, $port := dict "iori-api" 11443 "iori-proxy" 10443 }}
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: prt-iori}
+          podSelector:
+            matchLabels: {app.kubernetes.io/name: {{ $peer }}, app.kubernetes.io/instance: {{ $peer }}}
+      ports: [{protocol: TCP, port: {{ $port }}}]
+    {{- end }}
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: prt-iori}
+          podSelector:
+            matchLabels: {cnpg.io/cluster: iori-postgres}
+      ports: [{protocol: TCP, port: 5432}]
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: prt-openbao}
+          podSelector:
+            matchLabels: {app.kubernetes.io/name: openbao-platform-controller, app.kubernetes.io/instance: openbao-platform-controller}
+      ports: [{protocol: TCP, port: 20447}]
+{{- end }}

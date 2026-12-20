@@ -67,3 +67,9 @@ iori-cnpg-qualification-capture-signing:
   algorithm: Ed25519
   persistent: true
   commonName: iori-cnpg-qualification-capture-signing
+iori-cnpg-guard-lease-signing:
+  certificateName: tls-iori-cnpg-guard-lease-signing
+  authority: iori-signing
+  algorithm: Ed25519
+  persistent: true
+  commonName: iori-cnpg-guard-lease-signing

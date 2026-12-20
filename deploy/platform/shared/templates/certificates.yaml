@@ -5,14 +5,19 @@
   {{- fail "bao-certificates requires an inventoried downstream namespace" -}}
 {{- end -}}
 {{- $nativeAudit := (.Values.cnpgNativeAudit | default dict).enabled -}}
-{{- if and (eq $namespace "prt-cnpg") (or $nativeAudit (.Values.managedQualification | default dict).enabled) -}}
+{{- $managed := .Values.managedQualification | default dict -}}
+{{- $kindAudit := and $managed.enabled $managed.kindAudit (not $nativeAudit) -}}
+{{- if and (eq $namespace "prt-cnpg") (or $nativeAudit $managed.enabled) -}}
   {{- $auditRoles := .Files.Get "files/audit-certificates.yaml" | fromYaml -}}
   {{- if or (empty $auditRoles) $auditRoles.Error -}}
     {{- fail "cnpgNativeAudit requires its installed certificate role inventory" -}}
   {{- end -}}
-  {{- if not $nativeAudit -}}
+  {{- if $nativeAudit -}}
+    {{- $_ := unset $auditRoles "iori-cnpg-guard-lease-signing" -}}
+  {{- else -}}
+    {{- $kindAuditRoles := list "iori-cnpg-audit-cut-signing" "iori-cnpg-audit-reader-server" "iori-cnpg-guard-lease-signing" -}}
     {{- range $role := keys $auditRoles -}}
-      {{- if not (hasPrefix "iori-cnpg-qualification-" $role) -}}
+      {{- if not (or (hasPrefix "iori-cnpg-qualification-" $role) (and $kindAudit (has $role $kindAuditRoles))) -}}
         {{- $_ := unset $auditRoles $role -}}
       {{- end -}}
     {{- end -}}

@@ -4,6 +4,7 @@ cnpgNativeAudit:
   enabled: false
 managedQualification:
   enabled: false
+  kindAudit: false
 cloudnative-pg:
   fullnameOverride: cnpg
   image:
