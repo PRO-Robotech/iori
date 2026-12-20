@@ -28,7 +28,7 @@ SIGNER = "db-data-" + "b" * 51 + "q"
 CERTIFICATE = "tls-iori-database-" + "b" * 32 + "-client"
 
 
-def render_policies():
+def render_guard_documents():
     with TemporaryDirectory(prefix="iori-openbao-admission-") as directory:
         chart = Path(directory)
         (chart / "Chart.yaml").write_text("apiVersion: v2\nname: openbao\nversion: 0.2.0\n", encoding="utf-8")
@@ -44,10 +44,12 @@ def render_policies():
         if rendered.returncode:
             raise RuntimeError(f"helm template exited with status {rendered.returncode}\n{rendered.stderr}")
 
+    return [resource for resource in yaml.safe_load_all(rendered.stdout) if resource is not None]
+
+
+def render_policies():
     policies, bindings = {}, {}
-    for resource in yaml.safe_load_all(rendered.stdout):
-        if resource is None:
-            continue
+    for resource in render_guard_documents():
         kind, name, spec = resource["kind"], resource["metadata"]["name"], resource["spec"]
         if kind == "ValidatingAdmissionPolicy":
             if name in policies:
@@ -233,21 +235,43 @@ def rbac_cases(cases):
         record(cases, name, f"openbao-database-{family}.iori.pro-robotech.io", expectation,
                actor, new, old, operation, phase, ns)
 
+    owner = {"apiVersion": "cert-manager.io/v1", "kind": "Certificate", "name": CERTIFICATE,
+             "uid": "11111111-2222-4333-8444-555555555555"}
+    annotations = {"iori.pro-robotech.io/database-data-enrollment-sha256": "a" * 64,
+                   "iori.pro-robotech.io/database-data-publication": "sha256:" + "b" * 64}
+    proxy_pin = "iori.pro-robotech.io/database-data-proxy-uid"
     for name, resource, verb, account, namespace in (
         (SIGNER, "serviceaccounts/token", "create", "cert-manager", "prt-cert-manager"),
         (CERTIFICATE, "secrets", "get", "iori-proxy", "prt-iori"),
     ):
-        role = {"metadata": {"name": name}, "rules": [
+        pins = {**annotations, proxy_pin: "11111111-2222-4333-8444-555555555556"} if name == CERTIFICATE else annotations
+        metadata = {"name": name, "ownerReferences": [owner], "annotations": pins}
+        role = {"metadata": metadata, "rules": [
             {"apiGroups": [""], "resourceNames": [name], "resources": [resource], "verbs": [verb]},
         ]}
         subject = {"kind": "ServiceAccount", "namespace": namespace, "name": account}
-        binding = {"metadata": {"name": name}, "subjects": [subject],
+        binding = {"metadata": metadata, "subjects": [subject],
                    "roleRef": {"kind": "Role", "apiGroup": "rbac.authorization.k8s.io", "name": name}}
         for family, obj in (("roles", role), ("rolebindings", binding)):
             add(f"{family} intended {resource}", family, "allow", CONTROLLER, obj)
             add(f"{family} other principal {resource}", family, "deny", OTHER, obj)
             add(f"{family} immutable {resource}", family, "deny", CONTROLLER, obj, obj, "UPDATE")
             add(f"{family} other namespace {resource}", family, "deny", CONTROLLER, obj, ns="prt-other")
+            add(f"{family} controller other name {resource}", family, "deny", CONTROLLER,
+                changing(obj, "metadata.name", "arbitrary"))
+            add(f"{family} controller generated name {resource}", family, "deny", CONTROLLER,
+                changing(obj, "metadata.generateName", "arbitrary-"))
+            add(f"{family} requires Certificate owner {resource}", family, "deny", CONTROLLER,
+                changing(obj, "metadata.ownerReferences", []))
+            add(f"{family} foreign Certificate owner {resource}", family, "deny", CONTROLLER,
+                changing(obj, "metadata.ownerReferences", [{**owner, "name": "other"}]))
+            add(f"{family} blocking owner reference {resource}", family, "deny", CONTROLLER,
+                changing(obj, "metadata.ownerReferences", [{**owner, "blockOwnerDeletion": True}]))
+            add(f"{family} extra annotation {resource}", family, "deny", CONTROLLER,
+                changing(obj, "metadata.annotations", {**pins, "example.org/other": "anything"}))
+            if name == CERTIFICATE:
+                add(f"{family} TLS grant requires proxy UID", family, "deny", CONTROLLER,
+                    changing(obj, "metadata.annotations", {**pins, proxy_pin: "foreign"}))
             add(f"{family} GC {resource}", family, "allow", "system:serviceaccount:kube-system:generic-garbage-collector",
                 old=obj, operation="DELETE")
             add(f"{family} teardown {resource}", family, "allow", "system:serviceaccount:kube-system:namespace-controller",
@@ -257,9 +281,16 @@ def rbac_cases(cases):
             changing(binding, "subjects", [{**subject, "namespace": "other"}]))
         add(f"additional subject {resource}", "rolebindings", "deny", CONTROLLER,
             changing(binding, "subjects", [subject, subject]))
+        add(f"self binding {resource}", "rolebindings", "deny", CONTROLLER,
+            changing(binding, "subjects", [{"kind": "ServiceAccount", "namespace": "prt-openbao", "name": "openbao-platform-controller"}]))
+        add(f"cluster-wide role ref {resource}", "rolebindings", "deny", CONTROLLER,
+            changing(binding, "roleRef.kind", "ClusterRole"))
+        add(f"other in-namespace role ref {resource}", "rolebindings", "deny", CONTROLLER,
+            changing(binding, "roleRef.name", "other"))
         for description, field, value in (
-            ("wildcard verb", "verbs", ["*"]), ("wildcard resource", "resources", ["*"]),
-            ("unnamed resource", "resourceNames", []), ("additional resource name", "resourceNames", [name, "second"]),
+            ("wildcard verb", "verbs", ["*"]), ("wildcard resource", "resources", ["*"]), ("wildcard group", "apiGroups", ["*"]),
+            ("unnamed resource", "resourceNames", []), ("other resource name", "resourceNames", ["second"]),
+            ("additional resource name", "resourceNames", [name, "second"]),
         ):
             wrong = deepcopy(role)
             wrong["rules"][0][field] = value

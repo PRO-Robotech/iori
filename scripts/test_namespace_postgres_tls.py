@@ -1,10 +1,75 @@
 # Copyright (c) PRO-Robotech
 # SPDX-License-Identifier: Apache-2.0
 
-"""Certificate authentication fixture for the namespace chart PostgreSQL test."""
+"""PostgreSQL certificate and D5 admission fixtures for namespace chart tests."""
 
+from copy import deepcopy
+from functools import cache
+import json
+from pathlib import Path
 import re
+import runpy
 import subprocess
+from uuid import NAMESPACE_URL, uuid5
+
+
+def render_fixture_namespace_chart(test, item, chart_bytes, values, *, release=None, flags=()):
+    """Render to the shared test's read-only discovery and lookup API."""
+    chart = Path(test.work.name) / item.archive
+    chart.write_bytes(chart_bytes)
+    overrides = Path(test.work.name) / "fixture-values.json"
+    overrides.write_text(json.dumps(values))
+    options = ["--no-hooks"] if item.domain == "envoy" else []
+    return subprocess.run([
+        "helm", "template", release or item.release, str(chart), "--namespace", item.namespace,
+        "--kubeconfig", str(test.kubeconfig), "--dry-run=server", "--disable-openapi-validation",
+        "--kube-version", "1.37.0", "--values", str(overrides), *options, *flags,
+    ], text=True, capture_output=True, timeout=30, check=False)
+
+
+@cache
+def _d5_admission_guards():
+    admission_fixture = Path(__file__).resolve().parents[1] / "deploy/platform/openbao/tests/admission/fixture.py"
+    return runpy.run_path(str(admission_fixture))["render_guard_documents"]()
+
+
+def install_d5_admission_guards(documents, rendered=None):
+    """Supply the prior OpenBao release's live D5 guard objects to Helm lookup."""
+    group = "admissionregistration.k8s.io"
+    version = f"{group}/v1"
+    root = f"/apis/{version}"
+    kinds = {"ValidatingAdmissionPolicy": "validatingadmissionpolicies",
+             "ValidatingAdmissionPolicyBinding": "validatingadmissionpolicybindings"}
+    api = {"groupVersion": version, "version": "v1"}
+    groups = documents.setdefault("/apis", {"apiVersion": "v1", "kind": "APIGroupList", "groups": []})["groups"]
+    if not any(existing["name"] == group for existing in groups):
+        groups.append({"name": group, "versions": [api], "preferredVersion": api})
+    resources = documents.setdefault(root, {"apiVersion": "v1", "kind": "APIResourceList",
+                                           "groupVersion": version, "resources": []})["resources"]
+    for kind, name in kinds.items():
+        if not any(existing["name"] == name for existing in resources):
+            resources.append({"name": name, "kind": kind, "namespaced": False, "verbs": ["get"]})
+
+    expected = {(doc["kind"], doc["metadata"]["name"]) for doc in _d5_admission_guards()}
+    objects = {}
+    for manifest in _d5_admission_guards() if rendered is None else rendered:
+        kind, name = manifest["kind"], manifest["metadata"]["name"]
+        if (kind, name) not in expected:
+            continue
+        path = f"{root}/{kinds[kind]}/{name}"
+        doc = deepcopy(manifest)
+        metadata = doc["metadata"]
+        metadata.update({"uid": str(uuid5(NAMESPACE_URL, path)), "resourceVersion": "1"})
+        metadata.setdefault("labels", {})["app.kubernetes.io/managed-by"] = "Helm"
+        metadata.setdefault("annotations", {}).update({"meta.helm.sh/release-name": "openbao",
+                                                        "meta.helm.sh/release-namespace": "prt-openbao"})
+        if kind == "ValidatingAdmissionPolicy":
+            for selector in ("namespaceSelector", "objectSelector"):
+                doc["spec"]["matchConstraints"].setdefault(selector, {})
+            metadata["generation"] = 1
+            doc["status"] = {"observedGeneration": 1, "typeChecking": {}}
+        documents[path] = objects[path] = doc
+    return objects
 
 
 def prepare_order_role_tls(openssl, data, postgresql):

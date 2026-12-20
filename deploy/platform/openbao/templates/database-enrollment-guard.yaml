@@ -5,6 +5,8 @@ apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
   name: {{ $tokens }}
+  annotations:
+    helm.sh/resource-policy: keep
 spec:
   failurePolicy: Fail
   matchConstraints:
@@ -54,6 +56,8 @@ apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
   name: {{ $pods }}
+  annotations:
+    helm.sh/resource-policy: keep
 spec:
   failurePolicy: Fail
   matchConstraints:
@@ -81,6 +85,8 @@ apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
   name: {{ $legacy }}
+  annotations:
+    helm.sh/resource-policy: keep
 spec:
   failurePolicy: Fail
   matchConstraints:

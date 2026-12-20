@@ -5,6 +5,10 @@
 {{- $reserved := printf "^(%s|%s)$" $signerName $secretName | quote -}}
 {{- $secret := printf "^%s$" $secretName | quote -}}
 {{- $controller := "system:serviceaccount:prt-openbao:openbao-platform-controller" | quote -}}
+{{- $enrollment := "iori.pro-robotech.io/database-data-enrollment-sha256" -}}
+{{- $publication := "iori.pro-robotech.io/database-data-publication" -}}
+{{- $proxyUID := "iori.pro-robotech.io/database-data-proxy-uid" -}}
+{{- $uid := "^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$" -}}
 {{- range $resource := list "roles" "rolebindings" }}
 {{- $name := printf "openbao-database-%s.iori.pro-robotech.io" $resource }}
 ---
@@ -12,6 +16,8 @@ apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
   name: {{ $name }}
+  annotations:
+    helm.sh/resource-policy: keep
 spec:
   failurePolicy: Fail
   matchConstraints:
@@ -36,14 +42,22 @@ spec:
           ))
         ))
   variables:
+    - name: reservedName
+      expression: >-
+        has(object.metadata.name) && object.metadata.name.matches({{ $reserved }})
     - name: tlsGrant
       expression: >-
-        object.metadata.name.matches({{ $secret }})
+        variables.reservedName && object.metadata.name.matches({{ $secret }})
+    - name: certificateName
+      expression: >-
+        variables.tlsGrant ? object.metadata.name : 'tls-iori-database-' + object.metadata.name.substring(8, 40) + '-client'
+    - name: annotations
+      expression: dyn(object.metadata).annotations
   validations:
     - expression: >-
         request.namespace == 'prt-iori' && (
           (request.operation == 'CREATE' && request.userInfo.username == {{ $controller }} &&
-           has(object.metadata.name) && object.metadata.name.matches({{ $reserved }}) &&
+           variables.reservedName &&
            (!has(object.metadata.generateName) || object.metadata.generateName == '')) ||
           (request.operation == 'DELETE' && (
             request.userInfo.username in [
@@ -56,6 +70,23 @@ spec:
         )
       reason: Forbidden
       message: Reserved database RBAC objects permit only platform controller creation or Kubernetes cleanup in prt-iori.
+    - expression: >-
+        request.operation != 'CREATE' || (
+          variables.reservedName &&
+          {{- include "iori.platform.openbao.databaseIssuance.cleanMetadata" . | nindent 10 }} &&
+          has(dyn(object.metadata).ownerReferences) && size(dyn(object.metadata).ownerReferences) == 1 &&
+          dyn(object.metadata).ownerReferences.all(ref,
+            ref.apiVersion == 'cert-manager.io/v1' && ref.kind == 'Certificate' &&
+            ref.name == variables.certificateName && ref.uid.matches({{ $uid | quote }}) &&
+            (!has(ref.controller) || !ref.controller) && (!has(ref.blockOwnerDeletion) || !ref.blockOwnerDeletion)) &&
+          has(dyn(object.metadata).annotations) && size(variables.annotations) == (variables.tlsGrant ? 3 : 2) &&
+          '{{ $enrollment }}' in variables.annotations && '{{ $publication }}' in variables.annotations &&
+          variables.annotations['{{ $enrollment }}'].matches('^[a-f0-9]{64}$') &&
+          variables.annotations['{{ $publication }}'].matches('^sha256:[a-f0-9]{64}$') &&
+          (!variables.tlsGrant || ('{{ $proxyUID }}' in variables.annotations && variables.annotations['{{ $proxyUID }}'].matches({{ $uid | quote }})))
+        )
+      reason: Forbidden
+      message: Database RBAC must identify the matching Certificate and enrollment, and the proxy UID for a TLS grant.
     {{- if eq $resource "roles" }}
     - expression: >-
         request.operation != 'CREATE' || (
@@ -90,6 +121,8 @@ apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding
 metadata:
   name: {{ $name }}
+  annotations:
+    helm.sh/resource-policy: keep
 spec:
   policyName: {{ $name }}
   validationActions: [Deny]

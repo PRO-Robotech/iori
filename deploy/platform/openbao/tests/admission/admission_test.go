@@ -8,6 +8,8 @@ import (
 	"encoding/json"
 	"errors"
 	"maps"
+	"net/http"
+	"net/http/httptest"
 	"os/exec"
 	"slices"
 	"strings"
@@ -24,12 +26,14 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	kubejson "k8s.io/apimachinery/pkg/util/json"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apiserver/pkg/admission"
 	admissioncel "k8s.io/apiserver/pkg/admission/plugin/cel"
 	"k8s.io/apiserver/pkg/admission/plugin/webhook/matchconditions"
 	celconfig "k8s.io/apiserver/pkg/apis/cel"
 	"k8s.io/apiserver/pkg/authentication/user"
 	"k8s.io/apiserver/pkg/cel/environment"
+	requestinfo "k8s.io/apiserver/pkg/endpoints/request"
 )
 
 type variable admissionregistration.Variable
@@ -57,6 +61,25 @@ type compiledPolicy struct {
 	rule            admissionregistration.NamedRuleWithOperations
 	resource        schema.GroupVersionResource
 	kind            schema.GroupVersionKind
+}
+
+func TestDatabaseTokenRequestAuthorizationAttributes(t *testing.T) {
+	factory := &requestinfo.RequestInfoFactory{APIPrefixes: sets.NewString("api", "apis"), GrouplessAPIPrefixes: sets.NewString("api")}
+	const prefix = "/api/v1/namespaces/prt-openbao/serviceaccounts"
+	for _, tt := range []struct {
+		url, name, subresource string
+	}{
+		{prefix + "/openbao-platform-controller/token", "openbao-platform-controller", "token"},
+		{prefix + "/other/token", "other", "token"},
+		{prefix, "", ""},
+	} {
+		info, err := factory.NewRequestInfo(httptest.NewRequest(http.MethodPost, tt.url, nil))
+		if err != nil || !info.IsResourceRequest || info.APIVersion != "v1" || info.APIGroup != "" ||
+			info.Verb != "create" || info.Namespace != "prt-openbao" || info.Resource != "serviceaccounts" ||
+			info.Name != tt.name || info.Subresource != tt.subresource {
+			t.Fatalf("unexpected authorizer attributes for %s: %+v, %v", tt.url, info, err)
+		}
+	}
 }
 
 // TestDatabaseGuardCEL evaluates the rendered policies with the API server CEL

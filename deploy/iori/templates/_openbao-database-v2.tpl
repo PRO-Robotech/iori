@@ -242,6 +242,7 @@ true
 {{- end -}}
 
 {{- define "iori.databaseOpenBaoV2RBAC" -}}
+{{- include "iori.databaseOpenBaoV2KubernetesWriter" . -}}
 {{- range $entry := list
        (dict "id" "broker-observers" "namespace" "prt-iori" "actor" "iori-controller" "actorNS" "prt-iori" "accounts" (list "iori-proxy" "iori-openbao-binding-lease"))
        (dict "id" "broker-auditor" "namespace" "prt-openbao" "actor" "iori-controller" "actorNS" "prt-iori" "accounts" (list "openbao-platform-controller"))
