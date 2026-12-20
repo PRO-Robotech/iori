@@ -290,7 +290,7 @@ func newEnrollmentFixture(t *testing.T) *enrollmentFixture {
 		t.Skip("requires the isolated PostgreSQL fixture (IORI_DL01_SOCKET)")
 	}
 	const admin, installer = "iori_dl01_admin", "iori_scope_fixture_installer"
-	port := os.Getenv("IORI_SCOPE_ENROLLMENT_PORT")
+	port := os.Getenv("PGPORT")
 	if port == "" {
 		port = "5432"
 	}

@@ -44,13 +44,52 @@ trap cleanup EXIT
     --auth-local=trust --auth-host=reject --no-instructions >/dev/null
 port=5432
 listen_addresses=
-if [[ -n ${IORI_API_TEST_BINARY:-} || $pattern == --controller-startup ]]; then
+if [[ -n ${IORI_API_TEST_BINARY:-} || $pattern == --controller-startup || $pattern == --database-orders ]]; then
     if [[ -n ${IORI_API_TEST_BINARY:-} && ( $IORI_API_TEST_BINARY != /* || ! -x $IORI_API_TEST_BINARY ) ]]; then
         echo 'IORI_API_TEST_BINARY requires an absolute path to an executable iori-api.' >&2
         exit 1
     fi
     port=$(python3 -c 'import socket; sock = socket.socket(); sock.bind(("127.0.0.1", 0)); print(sock.getsockname()[1])')
     listen_addresses=127.0.0.1
+fi
+if [[ $pattern == --database-orders ]]; then
+    # A disposable CA inside the private fixture exercises PostgreSQL cert auth.
+    # The SQL installer and replication tests still use the private Unix socket.
+    (
+        umask 077
+        cd "$scratch"
+        openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 \
+            -subj /CN=iori-dl01-test-ca -addext 'basicConstraints=critical,CA:TRUE' \
+            -addext 'keyUsage=critical,keyCertSign' -keyout ca.key -out ca.crt 2>/dev/null
+        for name in server iori_db_order_scope_registrar iori_scope_writer_first iori_scope_reader_first qualification writer; do
+            cn=$name
+            if [[ $name == server ]]; then
+                printf '%s\n' 'extendedKeyUsage=serverAuth' 'subjectAltName=IP:127.0.0.1' > ext
+            else
+                [[ $name != qualification ]] || cn=iori_database_qualification
+                [[ $name != writer ]] || cn=iori_controller
+                printf '%s\n' 'extendedKeyUsage=clientAuth' > ext
+            fi
+            openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+                -subj "/CN=$cn" -keyout "$name.key" -out "$name.csr" 2>/dev/null
+            openssl x509 -req -in "$name.csr" -CA ca.crt -CAkey ca.key -CAcreateserial \
+                -days 1 -extfile ext -out "$name.crt" 2>/dev/null
+        done
+    )
+    cat > "$scratch/data/pg_hba.conf" <<'HBA'
+local all all trust
+local replication iori_dl01_admin trust
+hostssl iori_scope_enrollment_test iori_db_order_scope_registrar,iori_scope_writer_first,iori_scope_reader_first 127.0.0.1/32 cert
+hostssl iori_scope_enrollment_test +iori_db_order_qualification 127.0.0.1/32 cert map=iori_database_qualification
+HBA
+    echo 'iori_database_qualification iori_database_qualification /^iori_dbo_q_[0-9a-f]{48}$' > "$scratch/data/pg_ident.conf"
+    cat >> "$scratch/data/postgresql.conf" <<CONF
+ssl = on
+ssl_ca_file = '$scratch/ca.crt'
+ssl_cert_file = '$scratch/server.crt'
+ssl_key_file = '$scratch/server.key'
+CONF
+elif [[ -n ${IORI_API_TEST_BINARY:-} || $pattern == --controller-startup ]]; then
     (umask 077; openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=iori-api-test \
         -addext 'subjectAltName=IP:127.0.0.1' -keyout "$scratch/server.key" -out "$scratch/server.crt" 2>/dev/null)
     login='hostssl postgres iori_api_binary_login 127.0.0.1/32 trust'
@@ -79,7 +118,7 @@ if [[ $pattern == --database-orders ]]; then
     database_order_tests+='|RegisteredDatabaseOfferRequiresConfirmedPostgresReadiness'
     database_order_tests+='|OpenBao(BindingLeaseRequiresPublishedFenceAndWAL|DatabaseDataLeaseRequiresExactPublicationAndWAL'
     database_order_tests+='|PublicationPairsFollowRegisteredOrders|PublicationExpiredUnderLockRollsBackGeneration))$'
-    IORI_DL01_SOCKET="$scratch" IORI_SCOPE_ENROLLMENT_PORT="$port" IORI_SCOPE_ENROLLMENT_TLS_DIR= \
+    IORI_DL01_SOCKET="$scratch" PGPORT="$port" IORI_SCOPE_ENROLLMENT_TLS_DIR="$scratch" IORI_SCOPE_QUALIFICATION_TLS_DIR="$scratch" \
         IORI_SCOPE_PROVIDER_RESTART_BINDIR="$pg_bindir" PG_CLIENT_BINDIR="$pg_client_bindir" \
         go test -mod=readonly -count=1 -p=1 -parallel=1 -v ./internal/dborderbridge ./internal/dborderowner \
         -run "$database_order_tests"

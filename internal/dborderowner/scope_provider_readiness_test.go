@@ -51,14 +51,18 @@ func TestDatabaseOrderScopeProviderReadinessPostgres(t *testing.T) {
 	t.Run("requires a canonical installation ID", func(t *testing.T) {
 		providerTestError(t, ConfirmScopeProviderReadiness(t.Context(), registrar, wal, ""), ErrInvalid)
 	})
-	setInstallation := func(value string) {
+	var qualificationEnabled bool
+	readErr := f.dba.QueryRow(t.Context(), `SELECT qualification_enabled FROM iori_db_order.scope_provider_installation WHERE singleton`).Scan(&qualificationEnabled)
+	providerTestError(t, readErr, nil)
+	parent := t.Context()
+	setInstallation := func(t *testing.T, value string) {
 		t.Helper()
-		_, err := f.dba.Exec(t.Context(), `INSERT INTO iori_db_order.scope_provider_installation (singleton, installation_id)
-			VALUES (true, $1) ON CONFLICT (singleton) DO UPDATE SET installation_id = EXCLUDED.installation_id`, value)
+		_, err := f.dba.Exec(parent, `INSERT INTO iori_db_order.scope_provider_installation (singleton, installation_id, qualification_enabled)
+			VALUES (true, $1, $2) ON CONFLICT (singleton) DO UPDATE SET installation_id = EXCLUDED.installation_id`, value, qualificationEnabled)
 		providerTestError(t, err, nil)
 	}
 	t.Run("requires the bootstrap record", func(t *testing.T) {
-		t.Cleanup(func() { setInstallation(installation) })
+		t.Cleanup(func() { setInstallation(t, installation) })
 		f.exec(f.dba, `DELETE FROM iori_db_order.scope_provider_installation`)
 		check(t, installationPhase)
 		if count := f.rows("scope_provider_installation"); count != 0 {
@@ -66,9 +70,9 @@ func TestDatabaseOrderScopeProviderReadinessPostgres(t *testing.T) {
 		}
 	})
 	t.Run("requires the exact bootstrap installation", func(t *testing.T) {
-		t.Cleanup(func() { setInstallation(installation) })
+		t.Cleanup(func() { setInstallation(t, installation) })
 		const otherInstallation = "other-installation"
-		setInstallation(otherInstallation)
+		setInstallation(t, otherInstallation)
 		check(t, installationPhase)
 		var recorded string
 		err := f.dba.QueryRow(t.Context(), `SELECT installation_id FROM iori_db_order.scope_provider_installation`).Scan(&recorded)

@@ -460,7 +460,7 @@ func ownerFixture(t *testing.T, scope, otherScope Scope) (*pgxpool.Config, *pgxp
 	const otherLogin = "iori_database_order_fixture_other_login"
 	const metadataLogin = "iori_database_order_fixture_metadata_login"
 	parse := func(user, db string) *pgxpool.Config {
-		config, err := pgxpool.ParseConfig(fmt.Sprintf("host=%s port=5432 user=%s dbname=%s sslmode=disable", socket, user, db))
+		config, err := pgxpool.ParseConfig(fmt.Sprintf("host=%s user=%s dbname=%s sslmode=disable", socket, user, db))
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -35,7 +35,7 @@ func TestNativeCloseVerifierPostgres(t *testing.T) {
 	const operator = "iori_dl01_admin"
 	const database = "iori_close_verifier_test"
 	const reader = "iori_close_verifier_readonly"
-	base, err := pgxpool.ParseConfig("host=" + path + " port=5432 user=" + operator + " dbname=postgres sslmode=disable")
+	base, err := pgxpool.ParseConfig("host=" + path + " user=" + operator + " dbname=postgres sslmode=disable")
 	if err != nil {
 		t.Fatal(err)
 	}

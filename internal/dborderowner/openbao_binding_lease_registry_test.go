@@ -209,7 +209,7 @@ func openBaoLeaseFixture(t *testing.T) (*pgx.Conn, *pgxpool.Config, *pgxpool.Con
 	const database = "iori_lease_fixture"
 	const manager = "iori_lease_fixture_manager"
 	parse := func(user, database string) *pgxpool.Config {
-		cfg, err := pgxpool.ParseConfig(fmt.Sprintf("host=%s port=5432 user=%s dbname=%s sslmode=disable", socket, user, database))
+		cfg, err := pgxpool.ParseConfig(fmt.Sprintf("host=%s user=%s dbname=%s sslmode=disable", socket, user, database))
 		if err != nil {
 			t.Fatal(err)
 		}
