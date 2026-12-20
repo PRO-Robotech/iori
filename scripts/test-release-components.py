@@ -5461,8 +5461,10 @@ class ReleaseComponentsTest(ReleaseComponentsFixture):
         self.assertEqual(self.metadata["version"], 32)
         self.assertEqual(set(self.metadata["components"]), set(V32_COMPONENTS))
         self.assertFalse((self.bundle / "oci" / LAUNCH_ADMISSION).exists())
+        # These two runbooks changed in v78. Pin archived bytes independently
+        # of the current admission implementation and its installation guide.
         for name in V32_DEPLOYMENT_ASSETS:
-            self.assertEqual((self.bundle / name).read_bytes(), (SCRIPTS.parent / name).read_bytes())
+            self.assertEqual((self.bundle / name).read_bytes(), v77_inputs()[name])
         result = self.render("launch-admission")
         self.assertEqual(result.returncode, 0, result.stderr)
         deployment, service, identity = json.loads(result.stdout)["items"]

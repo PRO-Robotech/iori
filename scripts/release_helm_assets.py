@@ -1561,6 +1561,7 @@ V78_HELM_REMOVALS = tuple(
 
 V78_HELM_ADDITIONS = (
     *KANAME_NATIVE_ASSETS,
+    "docs/deployment/kind-certificates.md",
     "deploy/iori/files/kind/cnpg-migration-ingress.cel",
     "deploy/iori/templates/_api-database-migration.tpl",
     "deploy/iori/templates/_job-storage.tpl",
