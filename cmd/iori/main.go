@@ -99,6 +99,8 @@ const usage = `Usage:
   iori describe database REQUEST_ID --env ENV_ID [-o table|json]
   iori describe database/SOURCE_ID --env ENV_ID [-o table|json]
   iori wait --for=condition=Ready database/SOURCE_ID --env ENV_ID [--timeout 10m] [-o table|json]
+  iori database migration preview --env env/NAME|env/ID` + profileSelectionUsage + ` [-o table|json]
+  iori database migration approve --env env/NAME|env/ID --target-digest sha256:DIGEST [--decision-id UUID]` + profileSelectionUsage + ` [-o table|json]
   iori top env ENV_ID [--since 15m | --start UNIX --end UNIX] [--step 1m] [-o table|wide|json]
   iori top env/NAME [--since 15m] [-o table|wide|json]
   iori top env/ENV_ID --resources [-o table|wide|json]
@@ -160,6 +162,7 @@ type command struct {
 	contextScope                                                             contextScope
 	logs                                                                     logOptions
 	imageImport                                                              imageImportOptions
+	databaseMigration                                                        databaseMigrationOptions
 	copy                                                                     copyOptions
 	firstApplyConfirmation                                                   string
 	notesSpec                                                                notesSpecOptions
@@ -336,6 +339,8 @@ func runParsedCommand(ctx context.Context, cmd command, stdout, stderr io.Writer
 		return runGetDatabaseOrders(ctx, client, cmd, stdout, stderr)
 	case "database describe", "database wait":
 		return runDatabaseOrderStatus(ctx, client, cmd, stdout, stderr)
+	case "database migration preview", "database migration approve":
+		return runDatabaseMigration(ctx, session, cmd, stdout, stderr)
 	case "assignment get":
 		result, metadata, err = client.GetControllerAssignment(ctx, cmd.envID)
 	case "top":
@@ -445,6 +450,8 @@ func parseCommand(args []string) (command, error) {
 		return parseLogsCommand(args, profile)
 	case "wait":
 		return parseDatabaseWait(args, profile)
+	case "database":
+		return parseDatabaseMigration(args, profile)
 	}
 	flags := newCommandFlags(cmd.name)
 	// An explicit target keeps apply and deploy on the same ReplaceSpec path.

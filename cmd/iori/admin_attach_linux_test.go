@@ -351,6 +351,14 @@ func TestAdminConsoleVisibleRegistrationValues(t *testing.T) {
 		{"web check --env ien-0123456789abcdefg --component web", "web check --env ien-0123456789abcdefg --component web"},
 		{"web check --component web --notes-token-file private-value", "web check --component web --notes-token-file "},
 		{"web check --component web --note-ref private-value", "web check --component web --note-ref "},
+		{"help database migration approve", "help database migration approve"},
+		{"database migration preview --env env/" + migrationEnv, "database migration preview --env env/" + migrationEnv},
+		{"database migration preview --env env/private", "database migration preview --env "},
+		{"database migration preview --target-digest=private", "database migration preview "},
+		{"database migration approve --target-digest=" + migrationTarget, "database migration approve --target-digest=" + migrationTarget},
+		{"database migration approve --target-digest=private", "database migration approve --target-digest="},
+		{"database migration approve --decision-id 40a03bdc-b55f-4944-97dd-dc8a43aecae8", "database migration approve --decision-id 40a03bdc-b55f-4944-97dd-dc8a43aecae8"},
+		{"database migration approve --decision-id=private", "database migration approve --decision-id="},
 	} {
 		visible := adminConsoleVisiblePrefix([]byte(tc.line))
 		if got := tc.line[:visible]; got != tc.want {

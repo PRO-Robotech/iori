@@ -74,6 +74,7 @@ source <(iori completion bash)
    | HTTP, журналы и ресурсы | `describe env/ENV_ID --observability --resources`, `top env/ENV_ID --since 15m`, `top env/ENV_ID --resources -o wide` |
    | Действия в окружении | `get events --for env/ENV_ID -o wide` показывает аудит Iori |
    | PostgreSQL | `get databases --env env/ENV_ID -o wide`, `describe database/SOURCE_ID --env env/ENV_ID` |
+   | Согласование миграции PostgreSQL | `database migration preview --env env/JOB_ENV_ID`, затем ручное подтверждение выбранного отпечатка. [Проверка цели и подтверждение](#подтверждение-миграции-postgresql) |
 
    В таблице базы `REQUEST ID` передаётся в `logs --database` и `workload grant --database`. Ссылка `database/SOURCE_ID` подходит для `get`, `describe` и `wait`. [Диагностика PostgreSQL](#доступ-приложения-к-postgresql)
 
@@ -980,6 +981,32 @@ workload grant --app app/APP_ID --env env/ENV_ID --database database/SOURCE_ID -
 
 Если привязка применена, но Kaname не подтвердил версию, результат содержит `status: ACTIVE` и `databaseVersionStatus: unavailable`. Причина выводится в диагностике. Если после проверки нужна ссылка на базу, запросите её у владельца для того же `target.id` и проверьте декларацию через `spec validate --env ENV_ID --spec FILE`. Для автоматизации проверяйте наличие `databaseVersion` отдельно от `status`.
 
+### Подтверждение миграции PostgreSQL
+
+Используйте отдельное окружение того же приложения с сохранённой декларацией одного Job с `databaseMigration`. В ней укажите исходное окружение заказа PostgreSQL, `requestId` и точную `registeredVersion`. Для согласования войдите под своим пользователем. Нужны `writeSpec` на окружение Job и `migrateDatabase` на точный объект `iori_database:SOURCE_ID`. Эти команды используют обычный вход в Iori.
+
+1. Просмотрите цель в `admin`. Передавайте окружение Job. Если App выбран через `context use --app app/NAME`, можно указать имя Job Env, например `env/migration`.
+
+   ```console
+   database migration preview --env env/JOB_ENV_ID
+   ```
+
+   Сверьте ID окружения, ревизию, `runKey`, digest декларации и образа, а также исходный Env, заявку, `database/SOURCE_ID` и версию регистрации базы. `-o json` возвращает те же данные и передаёт `revision` десятичной строкой.
+
+2. После проверки вручную подставьте полный `TARGET DIGEST` из просмотра, включая префикс `sha256:`. CLI показывает ID решения и точный Job Env до отправки запроса. При успехе сохраните квитанцию с временем выдачи и истечения.
+
+   ```console
+   database migration approve --env env/JOB_ENV_ID --target-digest sha256:DIGEST
+   ```
+
+   Для запуска тех же команд в локальном терминале добавьте `iori` перед командой. Квитанция относится к разрешению для одной проверенной цели с ограниченным сроком. Состояние выполнения проверяйте отдельно через `status --env env/JOB_ENV_ID --revision N` с ревизией из просмотра.
+
+3. При потере ответа повторите запрос в той же установке под тем же пользователем и аккаунтом. Подставьте исходные Job Env, digest и напечатанный `DECISION_ID`. Повтор сохраняет исходное время истечения. Если решение просрочено или сервер сообщает о конфликте, повторите просмотр актуальной цели перед новым решением.
+
+   ```console
+   database migration approve --env env/JOB_ENV_ID --target-digest sha256:DIGEST --decision-id DECISION_ID -o json
+   ```
+
 ### Notes с PostgreSQL из консоли `admin`
 
 1. Используйте выбранное App с действующей федерацией и новое подтверждённое пустое окружение. В командах ниже оно называется `staging`. Для оформления заявки установка должна предлагать `postgres-small` этому Env и проверять ваше право `requestDatabase`. [Регистрация приложения и выбор контекста](#создание-приложения-и-федерации-из-выбранного-проекта)
@@ -1022,7 +1049,7 @@ workload grant --app app/APP_ID --env env/ENV_ID --database database/SOURCE_ID -
    spec render notes env/staging --stage application --config config/CONFIG_ID --secret secret/SECRET_ID --out-file notes.yaml
    ```
 
-5. Подтвердите выполнение отдельной миграции схемы для `database/SOURCE_ID` из исходного `env/ENV_ID`. Миграции нужен отдельный разрешённый Job Env того же приложения. Подтверждение PostgreSQL относится к соединению с базой. Проверка Notes `/readyz` подтверждает доступ к своей таблице. После подтверждённой миграции выполните напечатанную команду `apply env/ENV_ID -f notes.yaml --if-revision N --wait`. В профиле Kind используйте `web check --env ENV_ID --component app` для проверки HTTPS. [Проверка Notes из консоли](../../examples/config-secret-postgres/README.md#проверка-из-консоли-iori)
+5. Для отдельного Job того же приложения согласуйте миграцию схемы для `database/SOURCE_ID` из исходного `env/ENV_ID`. Дождитесь результата Job. После подтверждённой миграции выполните напечатанную команду `apply env/ENV_ID -f notes.yaml --if-revision N --wait`. В профиле Kind используйте `web check --env ENV_ID --component app` для проверки HTTPS. Проверка Notes `/readyz` подтверждает доступ к своей таблице. [Согласование миграции](#подтверждение-миграции-postgresql) · [Проверка Notes из консоли](../../examples/config-secret-postgres/README.md#проверка-из-консоли-iori)
 
 Обе команды `spec render` выводят YAML по умолчанию и принимают `-o json`. Для просмотра декларации используйте команду без `--out-file`. Повтор с тем же файлом допускается при совпадении содержимого. После изменения версии или исходной ревизии укажите новый файл. Если права отозваны, владелец сообщает о неготовой базе или проверка точной ссылки отклонена, сначала разберите указанный этап и повторите подготовку.
 
@@ -1216,6 +1243,8 @@ web check --env ENVIRONMENT_ID
 | `"$IORI_BUNDLE/bin/iori" spec history --env ID` | `GET /environments/{environment_id}/specRevisions` с правом чтения истории. Через `--page-size N` и `--page-token TOKEN` передаются `pageSize` и `pageToken`. Каждая запись содержит ревизию, время и digest декларации. |
 | `"$IORI_BUNDLE/bin/iori" audit list --env ID` | `GET /environments/{environment_id}/auditEvents` с правом `readAudit`. Возвращает `auditEvents` и при наличии продолжения `nextPageToken`. Через `--page-size N` и `--page-token TOKEN` передаются `pageSize` и `pageToken`. |
 | `"$IORI_BUNDLE/bin/iori" spec show --env ID --revision N` | `GET /environments/{environment_id}/specRevisions/{revision}` возвращает историческую декларацию и отпечатки без значений Vault. |
+| `iori database migration preview --env env/JOB_ENV_ID` | `GET /environments/{environmentId}/databaseMigration` возвращает точную ревизию Job, исходную регистрацию PostgreSQL и `targetDigest` для ручной проверки. |
+| `iori database migration approve --env env/JOB_ENV_ID --target-digest sha256:DIGEST [--decision-id UUID]` | `POST /environments/{environmentId}/databaseMigration:approve` передаёт `targetDigest` и `decisionId`. Заголовок `Idempotency-Key` совпадает с `decisionId`. Квитанция возвращает ID, digest и время действия решения в UTC. |
 | `"$IORI_BUNDLE/bin/iori" deploy --env ID --spec FILE [--wait --timeout 10m] [--intent-file PATH]` | По умолчанию сначала `GET /environments/{environment_id}` с чтением канонической цели и `writePrecondition` из одного снимка. `--if-empty` требует пустое окружение, `--if-revision N` — точную базовую ревизию. `--write-precondition-file PATH` использует заранее подтверждённую предпосылку и применяется отдельно от этих флагов. `POST /environments/{environment_id}:replaceSpec` возвращает `saved` или `already_current` с ревизией. `--wait` проверяет эту ревизию. |
 | `"$IORI_BUNDLE/bin/iori" status --env ID [--revision N] [--watch --timeout 10m] [-o table\|wide\|json]` | `GET /environments/{environment_id}/status` для текущей декларации. `--revision N` передаёт `?revision=N`. `--watch` закрепляет переданный номер либо номер из первого успешного ответа, затем опрашивает только его. |
 | `"$IORI_BUNDLE/bin/iori" operation get --id ID [-o table\|wide\|json]` | `GET /operations/{id}` на том же origin. Восстанавливает типизированную квитанцию для допущенного владельца операции. |

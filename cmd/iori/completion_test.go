@@ -87,6 +87,8 @@ func TestConsoleCompletion(t *testing.T) {
 		{"image import --ex", "ample ", ""}, {"image import --example n", "otes ", ""},
 		{"image import --example other", "", ""},
 		{"image import --source hidden", "", ""},
+		{"database mi", "gration ", ""}, {"database migration appr", "ove ", ""},
+		{"database migration approve --dec", "ision-id ", ""}, {"database migration preview --targ", "", ""},
 		{"copy en", "v ", ""},
 		{"secret read --out-file ", "", ""}, {"--profile", "", ""}, {"auth login --", "", ""},
 	} {
@@ -140,6 +142,10 @@ check "--example" image import --ex
 check "notes" image import --example n
 check "" image import --example other
 check "" image import --source hidden
+check "migration" database mi
+check "approve" database migration appr
+check "--decision-id" database migration approve --dec
+check "" database migration preview --targ
 check "env" copy en
 check "" context use --app hidden
 check "console" admin attach co

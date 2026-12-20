@@ -96,6 +96,13 @@ func showHelp(args []string, mode helpMode, stdout, stderr io.Writer) int {
 					prefix = "describe database"
 				}
 			}
+		case "database":
+			if len(args) > 1 && !strings.HasPrefix(args[1], "-") {
+				prefix += " " + args[1]
+				if prefix == "database migration" && len(args) > 2 && !strings.HasPrefix(args[2], "-") {
+					prefix += " " + args[2]
+				}
+			}
 		case "profile", "auth", "context", "account", "member", "grant", "project", "app", "env", "spec", "audit", "operation", "image", "secret", "config":
 			if len(args) > 1 && !strings.HasPrefix(args[1], "-") {
 				prefix += " " + args[1]
@@ -291,6 +298,11 @@ func showHelp(args []string, mode helpMode, stdout, stderr io.Writer) int {
 		}
 	case "describe database":
 		fmt.Fprintln(stdout, "Show the database owner's status and next action. Use the REQUEST ID or database/SOURCE_ID from get databases with the same --env.")
+	case "database", "database migration", "database migration preview", "database migration approve":
+		fmt.Fprintln(stdout, "Use the environment of the saved migration Job. Preview shows the exact Job revision, image and registered database.")
+		fmt.Fprintln(stdout, "After review, pass the exact value sha256:... from TARGET DIGEST as --target-digest to approve. This records a time-limited decision.")
+		fmt.Fprintln(stdout, "If the result is unknown, repeat with the printed --decision-id, the exact Job environment ID and the same digest. The original expiry applies.")
+		showEnvReferenceHelp(stdout, inside)
 	case "wait":
 		fmt.Fprintln(stdout, "Wait for the owner to confirm PostgreSQL readiness for this database order. Use database/SOURCE_ID from get databases or database REQUEST_ID with the same --env.")
 		fmt.Fprintln(stdout, "Use --timeout 0 for one check. The default timeout is 10m. An unavailable owner reader keeps PostgreSQL readiness unconfirmed.")

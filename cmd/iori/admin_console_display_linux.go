@@ -9,10 +9,12 @@ import (
 	"strings"
 
 	"github.com/PRO-Robotech/corelib/ids"
+	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/spec"
+	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
 )
 
-const adminConsoleVerbs = "version help --help -h exit put get describe wait top account member grant auth context app env copy delete spec operation status logs deploy apply rollback promote stop start resume secret config image web project workload audit"
+const adminConsoleVerbs = "version help --help -h exit put get describe wait top account member grant auth context app env copy delete spec operation status logs deploy apply rollback promote stop start resume secret config image web project workload audit database"
 const adminConsoleSubcommands = "create status invite revoke login list get assign validate history show export render update delete import grant probe resume read confirm-registration --help -h"
 const adminConsoleGetResources = "account accounts member project projects grant grants app apps application applications env envs environment environments assignment revision revisions events database databases db secret secrets config configs"
 
@@ -130,6 +132,16 @@ func adminConsoleVisiblePrefix(line []byte) int {
 				return offset
 			}
 			resource = word
+		case verb == "database" && resource == "" || verb == "help" && resource == "database":
+			if !adminConsoleWord(word, "migration", partial) {
+				return offset
+			}
+			resource = "database migration"
+		case resource == "database migration":
+			if !adminConsoleWord(word, databaseMigrationActions, partial) {
+				return offset
+			}
+			resource = word
 		case resource == "" && adminConsoleWord(verb, "account member grant auth app env spec operation secret config image project workload audit help", false):
 			if !adminConsoleWord(word, adminConsoleSubcommands+" "+adminConsoleVerbs, partial) {
 				return offset
@@ -167,6 +179,16 @@ func adminConsoleEchoFlag(verb, subcommand, flag string, partial bool) (string, 
 	}
 	if verb == "auth" && subcommand == "login" && adminConsoleWord(flag, "--acr", partial) {
 		return "number", true
+	}
+	if verb == "database" {
+		switch {
+		case adminConsoleWord(flag, "--env", partial):
+			return "env-ref", true
+		case subcommand == "approve" && adminConsoleWord(flag, "--target-digest", partial):
+			return "migration-target", true
+		case subcommand == "approve" && adminConsoleWord(flag, "--decision-id", partial):
+			return "migration-decision", true
+		}
 	}
 	if verb == "wait" {
 		switch {
@@ -389,6 +411,10 @@ func adminConsoleValue(word, kind string, partial bool) bool {
 	switch kind {
 	case "image-example":
 		return adminConsoleWord(word, imageImportNotesExample, partial)
+	case "migration-target":
+		return workloaddelivery.ValidMaterialDigest(word) || partial && strings.HasPrefix("sha256:", word)
+	case "migration-decision":
+		return jwsv1.ValidJTI(word)
 	case "notes-stage":
 		return adminConsoleWord(word, "order application", partial)
 	case "spec-format":

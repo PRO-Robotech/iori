@@ -13,12 +13,15 @@ import (
 const contextSelectionFlags = "--account --app --project"
 const appCreationFlags = "--confirm-grant --env-name --name --plan --project --reserve-only --timeout"
 const imageImportFlags = "--app --example --source"
+const databaseMigrationActions = "approve preview"
+const databaseMigrationPreviewFlags = "--env --output -o"
+const databaseMigrationApproveFlags = "--decision-id --env --output --target-digest -o"
 
 // Only fixed words are eligible. No lookup of IDs, user profiles or files.
 // The local shell and the attached console share the application vocabulary.
 func completionWords(attached bool) map[string]string {
 	words := map[string]string{
-		"":          "account app apply audit auth config context copy delete deploy describe env get grant help image logs member operation project promote resume rollback secret spec start status stop top version wait",
+		"":          "account app apply audit auth config context copy database delete deploy describe env get grant help image logs member operation project promote resume rollback secret spec start status stop top version wait",
 		"account":   "create status",
 		"app":       "create list",
 		"audit":     "list",
@@ -26,6 +29,7 @@ func completionWords(attached bool) map[string]string {
 		"config":    "confirm-registration create delete get list update",
 		"context":   "clear current use",
 		"copy":      "app env",
+		"database":  "migration",
 		"describe":  "app database env",
 		"env":       "assign create list",
 		"get":       "account accounts app apps assignment config configs databases env envs events grant grants member project projects revision revisions secret secrets",
@@ -79,6 +83,19 @@ func consoleCompletion(line string) (string, string) {
 			words = contextSelectionFlags
 		case "app create":
 			words = appCreationFlags
+		case "database migration":
+			words = databaseMigrationActions
+			if action, tail, found := strings.Cut(prefix, " "); found {
+				prefix = strings.TrimLeft(tail, " \t")
+				switch action {
+				case "preview":
+					words = databaseMigrationPreviewFlags
+				case "approve":
+					words = databaseMigrationApproveFlags
+				default:
+					words = ""
+				}
+			}
 		case "image import":
 			words = imageImportFlags
 			if example, found := strings.CutPrefix(prefix, "--example "); found {
@@ -150,6 +167,8 @@ _iori_complete() {
                choices='` + contextSelectionFlags + `'
            elif [[ ${COMP_WORDS[1]} == app && ${COMP_WORDS[2]} == create ]]; then
                choices='` + appCreationFlags + `'
+           elif [[ ${COMP_WORDS[1]} == database && ${COMP_WORDS[2]} == migration ]]; then
+               choices='` + databaseMigrationActions + `'
            elif [[ ${COMP_WORDS[1]} == image && ${COMP_WORDS[2]} == import ]]; then
                choices='` + imageImportFlags + `'
            elif [[ ${COMP_WORDS[1]} == spec && ${COMP_WORDS[2]} == render ]]; then
@@ -159,6 +178,10 @@ _iori_complete() {
            fi ;;
         4) if [[ ${COMP_WORDS[1]} == image && ${COMP_WORDS[2]} == import && ${COMP_WORDS[3]} == --example ]]; then
                choices='` + imageImportNotesExample + `'
+           elif [[ ${COMP_WORDS[1]} == database && ${COMP_WORDS[2]} == migration && ${COMP_WORDS[3]} == preview ]]; then
+               choices='` + databaseMigrationPreviewFlags + ` --profile'
+           elif [[ ${COMP_WORDS[1]} == database && ${COMP_WORDS[2]} == migration && ${COMP_WORDS[3]} == approve ]]; then
+               choices='` + databaseMigrationApproveFlags + ` --profile'
            elif [[ ${COMP_WORDS[1]} == admin && ${COMP_WORDS[2]} == attach && ${COMP_WORDS[3]} == auth ]]; then
                choices='recover register verify-email'
            fi ;;

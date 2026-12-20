@@ -324,7 +324,7 @@ func adminSession(ctx context.Context, root string, p profile, stdin io.Reader, 
 				continue
 			}
 			fallthrough
-		case "get", "describe", "wait", "top", "account", "member", "grant", "auth", "context", "app", "env", "copy", "delete", "spec", "operation", "status", "deploy", "apply", "rollback", "promote", "stop", "start", "resume", "secret", "config", "image":
+		case "get", "describe", "wait", "top", "account", "member", "grant", "auth", "context", "app", "env", "copy", "delete", "spec", "operation", "status", "deploy", "apply", "rollback", "promote", "stop", "start", "resume", "secret", "config", "image", "database":
 			if attached {
 				exit = runAttachedAdminCommand(ctx, args, stdout, stderr)
 			} else {
