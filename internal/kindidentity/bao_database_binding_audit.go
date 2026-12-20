@@ -13,7 +13,10 @@ import (
 
 const (
 	databaseBindingAuditDevice = "mvp"
-	databaseBindingAuditFile   = "/bao/data/audit.jsonl"
+	databaseBindingAuditMount  = "/bao/audit"
+	databaseBindingAuditDir    = "private"
+	databaseBindingAuditName   = "events.jsonl"
+	databaseBindingAuditFile   = databaseBindingAuditMount + "/" + databaseBindingAuditDir + "/" + databaseBindingAuditName
 )
 
 // Bootstrap configures this header with the initial root token. Reconciliation

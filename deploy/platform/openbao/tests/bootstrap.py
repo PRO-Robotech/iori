@@ -114,6 +114,42 @@ class OpenBaoBootstrapTest(unittest.TestCase):
         self.assertFalse([path for path in self.server.requests if "secrets" in path.split("/")])
         return resources
 
+    def test_separate_retained_audit_claim_without_database_or_api_access_in_installer(self):
+        docs = self.render()
+        stateful = docs["StatefulSet", "openbao"]["spec"]
+        self.assertEqual(stateful["persistentVolumeClaimRetentionPolicy"], {"whenDeleted": "Retain", "whenScaled": "Retain"})
+        claims = {claim["metadata"]["name"]: claim["spec"] for claim in stateful["volumeClaimTemplates"]}
+        self.assertEqual(set(claims), {"audit", "data"})
+        self.assertEqual(claims["audit"]["accessModes"], ["ReadWriteOnce"])
+        self.assertEqual(claims["audit"]["storageClassName"], "standard")
+        pod = stateful["template"]["spec"]
+        volumes = {v["name"]: v for v in pod["volumes"]}
+        self.assertEqual(volumes["no-api-token"], {"name": "no-api-token", "emptyDir": {}})
+        containers = {c["name"]: c for group in ("initContainers", "containers") for c in pod[group]}
+        mounts = {name: {v["name"]: v for v in c["volumeMounts"]} for name, c in containers.items()}
+        self.assertEqual({name for name, m in mounts.items() if "data" in m}, {"openbao"})
+        self.assertEqual({name for name, m in mounts.items() if "audit" in m}, {"openbao", "install-openbao-hook"})
+        installer = mounts["install-openbao-hook"]
+        self.assertEqual(set(installer), {"audit", "iori-hook", "no-api-token"})
+        self.assertTrue(installer["no-api-token"]["readOnly"])
+        self.assertEqual(installer["no-api-token"]["mountPath"], "/var/run/secrets/kubernetes.io/serviceaccount")
+        for name in ("install-openbao-hook", "openbao"):
+            self.assertEqual(mounts[name]["audit"], {"name": "audit", "mountPath": "/bao/audit"})
+        self.assertEqual(mounts["openbao"]["data"]["mountPath"], "/bao/data")
+        configs = [v for (kind, _), c in docs.items() if kind == "ConfigMap"
+                   for v in c.get("data", {}).values() if 'audit "file" "mvp"' in v]
+        config, = configs
+        self.assertEqual(config.count("file_path ="), 1)
+        for line in ('file_path = "/bao/audit/private/events.jsonl"', 'mode = "0600"', 'log_raw = "false"',
+                     'hmac_accessor = "true"', 'path = "/bao/data/storage"'):
+            self.assertIn(line, config)
+        for override in ("auditStorage.enabled=false", "auditStorage.mountPath=/bao/data",
+                         "dataStorage.mountPath=/bao/audit", "auditStorage.accessMode=ReadWriteMany",
+                         "persistentVolumeClaimRetentionPolicy.whenDeleted=Delete",
+                         "persistentVolumeClaimRetentionPolicy.whenScaled=Delete"):
+            with self.subTest(override=override):
+                self.render("--set", "openbao.server." + override, error="separate retained audit claim")
+
     def test_vendor_server_and_issuers_can_start_without_existing_certificate_secrets(self):
         docs = self.render()
         bootstrap = docs["Certificate", "tls-openbao-bootstrap-server"]["spec"]

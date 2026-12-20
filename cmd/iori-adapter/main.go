@@ -254,7 +254,12 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		}
 		var err error
 		if mode == "install-openbao-hook" || mode == "install-kaname-hook" {
-			err = adapterstage.Install("/var/run/iori/hook")
+			if mode == "install-openbao-hook" {
+				err = kindidentity.PrepareOpenBaoAudit()
+			}
+			if err == nil {
+				err = adapterstage.Install("/var/run/iori/hook")
+			}
 		} else {
 			attempt, cancel := context.WithTimeout(ctx, 4*time.Minute)
 			defer cancel()

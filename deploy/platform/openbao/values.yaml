@@ -51,6 +51,12 @@ openbao:
       size: 2Gi
       mountPath: /bao/data
       storageClass: standard
+    auditStorage:
+      enabled: true
+      size: 2Gi
+      mountPath: /bao/audit
+      accessMode: ReadWriteOnce
+      storageClass: standard
     persistentVolumeClaimRetentionPolicy:
       whenDeleted: Retain
       whenScaled: Retain
@@ -86,7 +92,7 @@ openbao:
         audit "file" "mvp" {
           description = "Iori local MVP audit log"
           options {
-            file_path = "/bao/data/audit.jsonl"
+            file_path = "/bao/audit/private/events.jsonl"
             mode = "0600"
             log_raw = "false"
             hmac_accessor = "true"
@@ -193,6 +199,11 @@ openbao:
         volumeMounts:
           - name: iori-hook
             mountPath: /var/run/iori/hook
+          - name: audit
+            mountPath: /bao/audit
+          - name: no-api-token
+            mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+            readOnly: true
       - name: prepare-openbao-tls
         image: '{{ $image := required "ioriAdapterImage is required" .Values.ioriAdapterImage }}{{ if not (regexMatch `^[^@[:space:]]+@sha256:[a-f0-9]{64}$`
           $image) }}{{ fail "ioriAdapterImage must be pinned by digest" }}{{ end }}{{ $image }}'

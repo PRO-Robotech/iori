@@ -153,7 +153,11 @@ def verify_openbao_server(namespace, tls):
     pod = statefulset["template"]["spec"]
     install, = [container for container in pod["initContainers"] if container["name"] == "install-openbao-hook"]
     require(install["image"] == image and install["args"] == ["install-openbao-hook"]
-            and install["volumeMounts"] == [{"name": "iori-hook", "mountPath": "/var/run/iori/hook"}],
+            and install["volumeMounts"] == [
+                {"name": "iori-hook", "mountPath": "/var/run/iori/hook"},
+                {"name": "audit", "mountPath": "/bao/audit"},
+                {"name": "no-api-token", "mountPath": "/var/run/secrets/kubernetes.io/serviceaccount", "readOnly": True},
+            ],
             "the postStart installer must run the pinned adapter in the shared hook volume")
     server, = [container for container in pod["containers"] if container["name"] == "openbao"]
     require(server["lifecycle"]["postStart"]["exec"]["command"] == [

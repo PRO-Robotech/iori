@@ -10,3 +10,12 @@
 {{- if not (and (kindIs "string" $hookProfile) (eq $hookProfile $profile)) -}}
   {{- fail "openbao.server.extraEnvironmentVars.IORI_CERTIFICATE_PROFILE must match certificateProfile" -}}
 {{- end -}}
+{{- $audit := $vendor.server.auditStorage | default dict -}}
+{{- $retention := $vendor.server.persistentVolumeClaimRetentionPolicy | default dict -}}
+{{- if not (and (kindIs "bool" $audit.enabled) $audit.enabled
+    (eq $audit.mountPath "/bao/audit") (eq $audit.accessMode "ReadWriteOnce")
+    (eq $vendor.server.dataStorage.mountPath "/bao/data")
+    (eq $retention.whenDeleted "Retain") (eq $retention.whenScaled "Retain")
+    (contains `file_path = "/bao/audit/private/events.jsonl"` $vendor.server.standalone.config)) -}}
+  {{- fail "openbao requires a separate retained audit claim and the enrolled private journal" -}}
+{{- end -}}
