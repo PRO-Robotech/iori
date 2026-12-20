@@ -45,6 +45,8 @@ type databaseWorkloadConfiguration struct {
 	BindingClientCertificateFile string                    `json:"bindingClientCertificateFile"`
 	BindingClientKeyFile         string                    `json:"bindingClientKeyFile"`
 	Data                         databaseDataProfileConfig `json:"data"`
+
+	QualificationIssuer *databaseQualificationIssuerEnrollment `json:"qualificationIssuer,omitempty"`
 }
 
 type databaseWorkloadCaller struct {
@@ -136,6 +138,7 @@ func (c databaseWorkloadConfiguration) runtime(ctx context.Context, guard vaultW
 		Registration: DatabaseRegistrationRuntime{Kaname: c.Kaname, IAM: c.IAM, Probe: probe,
 			Model: kanameregistry.ModelPin{Revision: c.ModelRevision, Digest: c.ModelDigest}},
 		Provider: provider, DataProfile: openData,
+		qualificationIssuer: c.QualificationIssuer,
 	}, nil
 }
 

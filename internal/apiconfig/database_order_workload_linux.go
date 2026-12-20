@@ -30,6 +30,8 @@ type DatabaseWorkloadRuntime struct {
 	MetadataVerifier ReadOwner
 	Provider         OpenDatabaseProviderSession
 	DataProfile      OpenDatabaseDataProfile
+
+	qualificationIssuer *databaseQualificationIssuerEnrollment
 }
 
 type databaseWorkloadOpen struct {
@@ -143,6 +145,13 @@ func (p *databaseWorkloadOpen) open(ctx context.Context, cfg vaultWorkloadRouteC
 	})
 	if err != nil {
 		return nil, err
+	}
+	if issuer := runtime.qualificationIssuer; issuer != nil {
+		if err := issuer.mount(p.server, o, runtime.ComponentID, runtime.MetadataPeers, read, wal); err != nil {
+			p.release()
+			p.release = nil
+			return nil, err
+		}
 	}
 	return workloadMountHandler{primary: base, database: guard, prefix: "/v1/" + db.KVMount + "/data/"}, nil
 }
