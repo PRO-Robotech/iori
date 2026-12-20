@@ -38,7 +38,22 @@ type NativeOutcomePostgres struct {
 }
 
 func OpenNativeOutcomePostgres(ctx context.Context, config *pgxpool.Config, wal store.WALAuthority) (*NativeOutcomePostgres, error) {
-	if ctx == nil || config == nil || config.ConnConfig == nil || config.ConnConfig.User != "iori_job_outcome_reader" ||
+	pool, err := openNativeJobReadPool(ctx, config, wal, nativeOutcomeAccess)
+	if err != nil {
+		return nil, err
+	}
+	return &NativeOutcomePostgres{pool: pool, wal: wal}, nil
+}
+
+type nativeJobReadAccess struct {
+	login, role, schema, function, bodyDigest string
+}
+
+var nativeOutcomeAccess = nativeJobReadAccess{"iori_job_outcome_reader", "iori_job_outcome_read_runtime", "iori_job_outcome_native",
+	nativeOutcomeFunction, nativeOutcomeBody}
+
+func openNativeJobReadPool(ctx context.Context, config *pgxpool.Config, wal store.WALAuthority, access nativeJobReadAccess) (*pgxpool.Pool, error) {
+	if ctx == nil || config == nil || config.ConnConfig == nil || config.ConnConfig.User != access.login ||
 		config.ConnConfig.Database != "iori" || wal == nil || config.BeforeConnect != nil || config.AfterConnect != nil ||
 		config.ConnConfig.AfterConnect != nil || config.PrepareConn != nil || config.BeforeAcquire != nil ||
 		config.AfterRelease != nil || config.BeforeClose != nil {
@@ -50,7 +65,7 @@ func OpenNativeOutcomePostgres(ctx context.Context, config *pgxpool.Config, wal 
 	}
 	config.ConnConfig.RuntimeParams["search_path"] = "pg_catalog, pg_temp"
 	config.ConnConfig.ValidateConnect = pgconn.ValidateConnectTargetSessionAttrsPrimary
-	config.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error { return checkNativeOutcomePostgres(ctx, conn) }
+	config.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error { return access.check(ctx, conn) }
 	pool, err := pgxpool.NewWithConfig(ctx, config)
 	if err != nil {
 		return nil, ErrUnavailable
@@ -59,7 +74,7 @@ func OpenNativeOutcomePostgres(ctx context.Context, config *pgxpool.Config, wal 
 		pool.Close()
 		return nil, ErrUnavailable
 	}
-	return &NativeOutcomePostgres{pool: pool, wal: wal}, nil
+	return pool, nil
 }
 
 func (p *NativeOutcomePostgres) Close() { p.pool.Close() }
@@ -75,7 +90,7 @@ func (p *NativeOutcomePostgres) ReadNativeOutcome(ctx context.Context, q NativeJ
 	}
 	var result *OutcomeRecord
 	err := store.WithWALLocalFlush(ctx, p.pool, p.wal, pgx.ReadCommitted, pgx.ReadOnly, func(tx pgx.Tx) (bool, error) {
-		if err := checkNativeOutcomePostgres(ctx, tx); err != nil {
+		if err := nativeOutcomeAccess.check(ctx, tx); err != nil {
 			return false, err
 		}
 		first, err := readNativeOutcome(ctx, tx, q)
@@ -87,7 +102,7 @@ func (p *NativeOutcomePostgres) ReadNativeOutcome(ctx context.Context, q NativeJ
 			return false, ErrUnavailable
 		}
 		result = after
-		return true, checkNativeOutcomePostgres(ctx, tx)
+		return true, nativeOutcomeAccess.check(ctx, tx)
 	})
 	if err != nil || ctx.Err() != nil {
 		return nil, ErrUnavailable
@@ -125,15 +140,15 @@ func readNativeOutcome(ctx context.Context, tx pgx.Tx, q NativeJobOutcomeQuery) 
 	return result, nil
 }
 
-func checkNativeOutcomePostgres(ctx context.Context, conn jobActivationQueryer) error {
+func (a nativeJobReadAccess) check(ctx context.Context, conn jobActivationQueryer) error {
 	const query = `WITH members AS (
 		SELECT oid, rolname, rolsuper, rolbypassrls, rolcreaterole, rolcreatedb, rolreplication
 		FROM pg_catalog.pg_roles WHERE pg_catalog.pg_has_role(session_user, oid, 'MEMBER')
 	)
-	SELECT current_user = session_user AND session_user = 'iori_job_outcome_reader' AND NOT role.rolcanlogin
+	SELECT current_user = session_user AND session_user = $3::name AND NOT role.rolcanlogin
 	AND NOT pg_catalog.pg_is_in_recovery() AND pg_catalog.current_setting('search_path') = 'pg_catalog, pg_temp'
 	AND pg_catalog.pg_has_role(session_user, role.oid, 'USAGE')
-	AND NOT EXISTS (SELECT FROM members m WHERE m.rolname NOT IN ('iori_job_outcome_reader', 'iori_job_outcome_read_runtime')
+	AND NOT EXISTS (SELECT FROM members m WHERE m.rolname NOT IN ($3::name, $4::name)
 		OR m.rolsuper OR m.rolbypassrls OR m.rolcreaterole OR m.rolcreatedb OR m.rolreplication)
 	AND NOT EXISTS (SELECT FROM pg_catalog.pg_auth_members m WHERE m.member IN (SELECT oid FROM members) AND m.admin_option)
 	AND NOT pg_catalog.has_database_privilege(session_user, current_database(), 'CREATE')
@@ -145,18 +160,18 @@ func checkNativeOutcomePostgres(ctx context.Context, conn jobActivationQueryer) 
 	AND fn.proconfig = ARRAY['search_path=pg_catalog, pg_temp']
 	AND pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(fn.prosrc, 'UTF8')), 'hex') = $2
 	AND NOT EXISTS (SELECT FROM pg_catalog.pg_proc AS other JOIN pg_catalog.pg_namespace AS ns ON ns.oid = other.pronamespace
-		WHERE ns.nspname IN ('iori_job_ledger', 'iori_job_plan', 'iori_job_issuance', 'iori_job_issuance_native', 'iori_job_outcome_native')
+		WHERE pg_catalog.left(ns.nspname, 9) = 'iori_job_'
 		AND other.oid <> fn.oid AND pg_catalog.has_function_privilege(session_user, other.oid, 'EXECUTE'))
 	AND NOT EXISTS (SELECT FROM pg_catalog.pg_class AS rel JOIN pg_catalog.pg_namespace AS ns ON ns.oid = rel.relnamespace
-		WHERE ns.nspname IN ('iori_job_ledger', 'iori_job_plan', 'iori_job_issuance', 'iori_job_issuance_native', 'iori_job_outcome_native')
+		WHERE pg_catalog.left(ns.nspname, 9) = 'iori_job_'
 		AND rel.relkind IN ('r','p','v','m','f') AND (pg_catalog.has_table_privilege(session_user, rel.oid,
 			'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, TRIGGER, MAINTAIN')
 			OR pg_catalog.has_any_column_privilege(session_user, rel.oid, 'SELECT, INSERT, UPDATE, REFERENCES')))
 	FROM pg_catalog.pg_namespace schema, pg_catalog.pg_proc fn, pg_catalog.pg_roles role
-	WHERE schema.nspname = 'iori_job_outcome_native' AND fn.pronamespace = schema.oid AND fn.oid = pg_catalog.to_regprocedure($1)
-	AND role.rolname = 'iori_job_outcome_read_runtime'`
+	WHERE schema.nspname = $5::name AND fn.pronamespace = schema.oid AND fn.oid = pg_catalog.to_regprocedure($1)
+	AND role.rolname = $4::name`
 	var admitted bool
-	if err := conn.QueryRow(ctx, query, nativeOutcomeFunction, nativeOutcomeBody).Scan(&admitted); err != nil || !admitted {
+	if err := conn.QueryRow(ctx, query, a.function, a.bodyDigest, a.login, a.role, a.schema).Scan(&admitted); err != nil || !admitted {
 		return ErrDenied
 	}
 	return ctx.Err()
