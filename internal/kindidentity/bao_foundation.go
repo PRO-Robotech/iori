@@ -299,14 +299,16 @@ func foundationPlan(kubernetesCA string, profile kindPKIProfile) ([]baoRequest, 
 		if err != nil {
 			return nil, err
 		}
-		hashPolicyPath := "sys/policies/acl/" + DatabaseBindingAuditRole
-		writes = append(writes, foundationWrite{hashPolicyPath, map[string]string{"policy": hashPolicy}})
 		auditRules = append(auditRules, foundationACLRule{path: foundationD5LeaseKeyInitializer().Path()},
 			foundationACLRule{path: foundationD5LeaseSigner().Path()},
 			foundationACLRule{path: dbordereffect.OpenBaoAuditDevicesPath, capabilities: `"read", "sudo"`},
-			foundationACLRule{path: dbordereffect.OpenBaoEffectAuditHeaderPath(), capabilities: `"read", "sudo"`},
-			foundationACLRule{path: hashPolicyPath},
-			foundationACLRule{path: databaseBindingAuditHashIdentity().Path()})
+			foundationACLRule{path: dbordereffect.OpenBaoEffectAuditHeaderPath(), capabilities: `"read", "sudo"`})
+		profile, _ := databaseCurrentBindingProfileFor(DatabaseCurrentBindingAudit)
+		for _, role := range [...]FoundationRole{databaseBindingAuditHashIdentity(), profile.identity} {
+			policyPath := "sys/policies/acl/" + role.Name
+			writes = append(writes, foundationWrite{policyPath, map[string]string{"policy": hashPolicy}})
+			auditRules = append(auditRules, foundationACLRule{path: policyPath}, foundationACLRule{path: role.Path()})
+		}
 	}
 	writer := foundationRoleWriter()
 	writerPolicy, err := foundationRoleWriterPolicy(writer, profile)
@@ -444,6 +446,8 @@ func foundationRoleWriterPolicy(writer FoundationRole, profile kindPKIProfile) (
 	}
 	if profile == databaseKindPKIProfile {
 		forRole(databaseBindingAuditHashIdentity(), databaseBindingAuditHashParameters())
+		audit, _ := databaseCurrentBindingProfileFor(DatabaseCurrentBindingAudit)
+		forRole(audit.identity, audit.parameters(audit.identity.Name))
 	}
 	policy, err := json.Marshal(map[string]any{"path": paths})
 	if err != nil {

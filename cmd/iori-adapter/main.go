@@ -120,7 +120,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintln(stderr, "usage: iori-adapter openbao-platform-controller KUBERNETES_ORIGIN")
 			return 2
 		}
-		if err := runBaoController(ctx, args[1], stderr); err != nil {
+		if err := runWithOpenBaoV2Authority(ctx, kindidentity.DatabaseCurrentBindingAudit, func(ctx context.Context) error {
+			return runBaoController(ctx, args[1], stderr)
+		}); err != nil {
 			fmt.Fprintln(stderr, err)
 			return 1
 		}
@@ -317,7 +319,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 	if mode == "proxy" {
-		if err := runProxy(ctx, *path); err != nil {
+		if err := runWithOpenBaoV2Authority(ctx, kindidentity.DatabaseCurrentBindingValues, func(ctx context.Context) error {
+			return runProxy(ctx, *path)
+		}); err != nil {
 			fmt.Fprintln(stderr, err)
 			return 1
 		}
@@ -379,7 +383,13 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
-	err = apiserver.ServeOwner(ctx, server, mode)
+	if mode == "openbao-binding-lease" {
+		err = runWithOpenBaoV2Authority(ctx, kindidentity.DatabaseCurrentBindingMetadata, func(ctx context.Context) error {
+			return apiserver.ServeOwner(ctx, server, mode)
+		})
+	} else {
+		err = apiserver.ServeOwner(ctx, server, mode)
+	}
 	if release != nil {
 		err = errors.Join(err, release())
 	}

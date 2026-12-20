@@ -157,11 +157,20 @@ func reconcileDatabaseInitialBinding(ctx context.Context, cfg DatabaseInitialBin
 	if err := installer.provisionDatabaseInitialBinding(write, reader, writer, plan); err != nil {
 		return none, err
 	}
-	useRoles := make([]DatabaseEnrollmentKubernetesRole, 0, len(plan.reads)+2)
+	entry := plan.enrollment
+	current, err := databaseCurrentBindingRoles(DatabaseCurrentBindingTarget{
+		Order: dborderowner.EffectOrder{Key: key, AttemptID: entry.Order.AttemptID, DecisionID: entry.Order.DecisionID},
+		Vault: entry.Vault, Binding: entry.Binding, Enrollment: entry.OpenBao,
+	})
+	if err != nil {
+		return none, err
+	}
+	useRoles := make([]DatabaseEnrollmentKubernetesRole, 0, len(plan.reads)+2+len(current))
 	for _, route := range plan.reads {
 		useRoles = append(useRoles, route.role)
 	}
 	useRoles = append(useRoles, plan.issue.role, plan.lookup.role)
+	useRoles = append(useRoles, current...)
 	if err := issuer.issue(ctx, useRoles, checkWrite); err != nil {
 		return none, err
 	}

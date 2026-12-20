@@ -226,12 +226,14 @@ func decodeDatabaseProbeServiceLogin(raw []byte, actor FoundationRole, accountUI
 	entity, _ := auth["entity_id"].(string)
 	seconds := databaseTokenInteger(auth["lease_duration"])
 	_, hasRenewable := auth["renewable"].(bool)
+	external, externalMap := auth["external_namespace_policies"].(map[string]any)
 	if err != nil || reply["wrap_info"] != nil || reply["errors"] != nil || reply["data"] != nil ||
 		(reply["mount_type"] != nil && reply["mount_type"] != "kubernetes") || !databaseDataEmptyArray(reply["warnings"]) ||
 		len(token) > 16<<10 || !databaseDataProbeToken.MatchString(token) ||
 		len(accessor) > 128 || !databaseDataProbeToken.MatchString(accessor) || accessor == token || !jwsv1.ValidID(entity) ||
 		seconds <= 0 || seconds > int64(ttl/time.Second) ||
 		auth["token_type"] != "service" || auth["num_uses"] != json.Number(strconv.Itoa(uses)) || auth["orphan"] != true || !hasRenewable ||
+		(auth["external_namespace_policies"] != nil && (!externalMap || len(external) != 0)) ||
 		auth["mfa_requirement"] != nil || !baoAuditSingleton(auth["policies"], actor.Name) || !baoAuditSingleton(auth["token_policies"], actor.Name) ||
 		!databaseDataEmptyArray(auth["identity_policies"]) || metadata["role"] != actor.Name || metadata["service_account_name"] != actor.ServiceAccount ||
 		metadata["service_account_namespace"] != actor.Namespace || metadata["service_account_uid"] != accountUID {

@@ -70,6 +70,25 @@ func TestOpenBaoNativeDatabaseInitialBindingEnrollment(t *testing.T) {
 	actor := databaseOfferReaderIdentity()
 	observerJWT := databaseOfferFixtureJWT(t, readerKey, time.Now(), actor, DatabaseEnrollmentObserverAudience, nil)
 	tokens[DatabaseEnrollmentObserverAudience] = databaseDataProbeReviewCredential{jwt: observerJWT, role: actor, uid: databaseTokenTestSAUID}
+	current := make(map[DatabaseCurrentBindingPurpose]DatabaseCurrentBindingLogin)
+	for i, purpose := range [...]DatabaseCurrentBindingPurpose{DatabaseCurrentBindingValues, DatabaseCurrentBindingMetadata} {
+		profile, _ := databaseCurrentBindingProfileFor(purpose)
+		uid := kindPKITestID(50 + i)
+		makeJWT := func(audience string) string {
+			return databaseOfferFixtureJWT(t, readerKey, time.Now(), profile.identity, audience, func(claims map[string]any) {
+				claims["kubernetes.io"].(map[string]any)["serviceaccount"].(map[string]string)["uid"] = uid
+			})
+		}
+		dir := t.TempDir()
+		projected := DatabaseOfferReadConfig{OpenBaoOrigin: bao.origin, PodName: databaseTokenTestPod, PodUID: databaseTokenTestPodUID,
+			OpenBaoCAFile: filepath.Join(dir, "root.pem"), KubernetesTokenFile: filepath.Join(dir, "api"), OfferTokenFile: filepath.Join(dir, "reader")}
+		jwt := makeJWT(profile.audience)
+		tokens[profile.audience] = databaseDataProbeReviewCredential{jwt: jwt, role: profile.identity, uid: uid}
+		writeDatabaseTokenFixture(t, projected.OpenBaoCAFile, string(ca))
+		writeDatabaseTokenFixture(t, projected.KubernetesTokenFile, makeJWT(kubernetesIssuer))
+		writeDatabaseTokenFixture(t, projected.OfferTokenFile, jwt)
+		current[purpose] = DatabaseCurrentBindingLogin{Projection: projected, Purpose: purpose, ActorUID: uid}
+	}
 	reviewer := databaseEnrollmentFixtureJWT(t, "fixture.kubernetes")
 	reviews := new(atomic.Int64)
 	handler := new(atomic.Pointer[http.HandlerFunc])
@@ -189,7 +208,13 @@ func TestOpenBaoNativeDatabaseInitialBindingEnrollment(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	target := DatabaseCurrentBindingTarget{
+		Order: dborderowner.EffectOrder{Key: key, AttemptID: entry.Order.AttemptID, DecisionID: entry.Order.DecisionID},
+		Vault: entry.Vault, Binding: entry.Binding, Enrollment: entry.OpenBao, ServerSPKI: serverPin,
+	}
+	checkNativeCurrentBindingReads(t, bao, current, target, false)
 	checkNativeInitialBindingIssuer(t, bao, root, device, credential, plan, serverPin, ca)
+	checkNativeCurrentBindingReads(t, bao, current, target, true)
 
 	policyPath, _ := plan.recordPaths()
 	bad := []byte(`{"policy":"path \"sys/mounts\" { capabilities = [\"read\"] }","cas":"1","cas_required":true}`)
@@ -198,6 +223,55 @@ func TestOpenBaoNativeDatabaseInitialBindingEnrollment(t *testing.T) {
 	}
 	if found, err := reconcileDatabaseInitialBinding(ctx, config, key, tokenSource); !errors.Is(err, dborderowner.ErrDenied) || found.Role != "" {
 		t.Fatalf("native policy drift was accepted: %v", err)
+	}
+}
+
+func checkNativeCurrentBindingReads(t *testing.T, bao baoClient, owners map[DatabaseCurrentBindingPurpose]DatabaseCurrentBindingLogin,
+	target DatabaseCurrentBindingTarget, committed bool,
+) {
+	t.Helper()
+	ctx := t.Context()
+	expiry := func() time.Time { return time.Now().Add(databaseOfferReaderTTL) }
+	for purpose, owner := range owners {
+		path, err := ValidateDatabaseCurrentBindingTarget(target, purpose)
+		if err != nil {
+			t.Fatal(err)
+		}
+		credential, err := owner.login(ctx, target, expiry())
+		if err != nil || credential.Path != path || credential.Namespace != target.Vault.Namespace || credential.ExpiresAt.After(expiry()) {
+			t.Fatalf("the exact reader role could not log in: %s, %v", purpose, err)
+		}
+		route := credential.Namespace + "/" + credential.Path
+		err = bao.call(ctx, http.MethodGet, route, credential.Token, nil, nil)
+		if committed && err != nil || !committed && (err == nil || !strings.HasSuffix(err.Error(), "HTTP 404")) {
+			t.Fatalf("unexpected current binding response with committed=%t: %s, %v", committed, purpose, err)
+		}
+		if err := bao.call(ctx, http.MethodGet, route, credential.Token, nil, nil); err == nil || !strings.HasSuffix(err.Error(), "HTTP 403") {
+			t.Fatalf("a current token could read twice: %s, %v", purpose, err)
+		}
+		other := purpose
+		if purpose == DatabaseCurrentBindingValues {
+			other = DatabaseCurrentBindingMetadata
+		} else {
+			other = DatabaseCurrentBindingValues
+		}
+		credential, err = owner.login(ctx, target, expiry())
+		if err != nil {
+			t.Fatal(err)
+		}
+		otherPath, err := ValidateDatabaseCurrentBindingTarget(target, other)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := bao.call(ctx, http.MethodGet, target.Vault.Namespace+"/"+otherPath, credential.Token, nil, nil); err == nil ||
+			!strings.HasSuffix(err.Error(), "HTTP 403") {
+			t.Fatalf("the current reader reached another owner's route: %s, %v", purpose, err)
+		}
+		target.Order.DecisionID = kindPKITestID(62)
+		if credential, err := owner.login(ctx, target, expiry()); err == nil || credential.Token != "" {
+			t.Fatalf("a different decision obtained a current reader token: %s", purpose)
+		}
+		target.Order.DecisionID = kindPKITestID(26)
 	}
 }
 

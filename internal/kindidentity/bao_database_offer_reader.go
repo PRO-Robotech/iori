@@ -177,6 +177,10 @@ func (b baoClient) checkDatabaseOffer(ctx context.Context, cfg DatabaseOfferRead
 }
 
 func (cfg DatabaseOfferReadConfig) projectedReader(ctx context.Context, audience string) (string, string, time.Time, error) {
+	return cfg.projectedReaderFor(ctx, audience, databaseOfferReaderIdentity())
+}
+
+func (cfg DatabaseOfferReadConfig) projectedReaderFor(ctx context.Context, audience string, identity FoundationRole) (string, string, time.Time, error) {
 	if len(cfg.PodName) > 253 || !jwsv1.ValidJTI(cfg.PodUID) {
 		return "", "", time.Time{}, errDatabaseKubernetesToken
 	}
@@ -185,11 +189,11 @@ func (cfg DatabaseOfferReadConfig) projectedReader(ctx context.Context, audience
 			return "", "", time.Time{}, errDatabaseKubernetesToken
 		}
 	}
-	_, base, err := cfg.readToken(cfg.KubernetesTokenFile, kubernetesIssuer)
+	_, base, err := cfg.readTokenFor(cfg.KubernetesTokenFile, kubernetesIssuer, identity)
 	if err != nil {
 		return "", "", time.Time{}, err
 	}
-	credential, projected, err := cfg.readToken(cfg.OfferTokenFile, audience)
+	credential, projected, err := cfg.readTokenFor(cfg.OfferTokenFile, audience, identity)
 	if err != nil || projected.accountUID != base.accountUID || projected.expiresAt-projected.issuedAt > databaseKubernetesTokenLifetime {
 		return "", "", time.Time{}, errDatabaseKubernetesToken
 	}
@@ -200,7 +204,7 @@ func (cfg DatabaseOfferReadConfig) projectedReader(ctx context.Context, audience
 	return credential, projected.accountUID, until, nil
 }
 
-func (cfg DatabaseOfferReadConfig) readToken(path, audience string) (string, databaseTokenClaims, error) {
+func (cfg DatabaseOfferReadConfig) readTokenFor(path, audience string, identity FoundationRole) (string, databaseTokenClaims, error) {
 	var none databaseTokenClaims
 	raw, err := readProjected(path)
 	defer clear(raw)
@@ -209,7 +213,6 @@ func (cfg DatabaseOfferReadConfig) readToken(path, audience string) (string, dat
 	}
 	credential := strings.TrimSpace(string(raw))
 	actor, err := kubeobserve.ManagedHTTPSProjectedWriter(credential)
-	identity := databaseOfferReaderIdentity()
 	if err != nil || actor.Namespace != identity.Namespace || actor.ServiceAccount != identity.ServiceAccount ||
 		actor.PodName != cfg.PodName || actor.PodUID != cfg.PodUID || !jwsv1.ValidJTI(actor.UID) {
 		return "", none, errDatabaseKubernetesToken
