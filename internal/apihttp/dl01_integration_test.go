@@ -36,7 +36,7 @@ import (
 )
 
 const (
-	fixtureAccount     = "acc-00000000000000001"
+	fixtureAccount     = "acc00000000000000001"
 	fixtureProject     = "prj-00000000000000001"
 	fixtureApplication = "iap-00000000000000001"
 	fixtureEnvironment = "ien-00000000000000001"

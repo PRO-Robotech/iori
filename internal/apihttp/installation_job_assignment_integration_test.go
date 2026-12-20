@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
 	"errors"
 	"net/http"
 	"os"
@@ -16,6 +17,8 @@ import (
 	"time"
 
 	operation "github.com/PRO-Robotech/corelib/api/corelib/operation"
+	"github.com/PRO-Robotech/corelib/ids"
+	"github.com/google/uuid"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
@@ -25,6 +28,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/effectreadback"
 	"github.com/PRO-Robotech/iori/internal/fenceproof"
 	"github.com/PRO-Robotech/iori/internal/jobledger"
+	"github.com/PRO-Robotech/iori/internal/regproof"
 	"github.com/PRO-Robotech/iori/internal/service"
 	"github.com/PRO-Robotech/iori/internal/spec"
 	"github.com/PRO-Robotech/iori/internal/statusevidence"
@@ -39,15 +43,9 @@ func TestD6InstallationJobAssignment(t *testing.T) {
 	}
 	const database, runtime = "iori_installation_job", "iori_installation_job_runtime"
 	ctx := t.Context()
-	home := "acc-00000000000000042"
+	home := "acc00000000000000042"
 	admin := newTestDatabase(t, socket, database)
 	mustExec(t, admin, `CREATE ROLE iori_installation_job_runtime LOGIN IN ROLE iori_runtime`)
-	mustExec(t, admin, `INSERT INTO iori.applications (account_id, project_id, application_id, name, confirmed)
-		VALUES ($1,$2,$3,'jobs',true)`, fixtureAccount, fixtureProject, fixtureApplication)
-	mustExec(t, admin, `INSERT INTO iori.environments (account_id, project_id, application_id, environment_id, name, confirmed)
-		VALUES ($1,$2,$3,$4,'run',true), ($1,$2,$3,$5,'neighbor',true)`,
-		fixtureAccount, fixtureProject, fixtureApplication, fixtureEnvironment, secondEnvironment)
-
 	jobTarget := store.FenceTarget{Kind: "jobs", TargetID: "fixture-job-owner"}
 	workloadTarget := store.FenceTarget{Kind: "workloads", TargetID: "fixture-owner-a"}
 	authorities := &assignmentAuthorities{testAuthorities: new(testAuthorities)}
@@ -86,9 +84,63 @@ func TestD6InstallationJobAssignment(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	const cluster, audience = "fixture-cluster", "https://openbao.example/workload"
+	app := store.Address{AccountID: fixtureAccount, ProjectID: fixtureProject, ApplicationID: fixtureApplication}
+	creator := store.Creator{SubjectID: "user:dl01", SubjectKind: "user", ClientID: "dl01"}
+	version := time.Now().UTC().Truncate(time.Microsecond)
+	initial := app
+	initial.EnvironmentID = fixtureEnvironment
+	requestHash := sha256.Sum256([]byte("jobs/run"))
+	if _, err = repo.ReserveApplication(ctx, store.ReservationRequest{
+		Address: initial, ApplicationName: "jobs", EnvironmentName: "run", SubjectID: creator.SubjectID, SubjectKind: creator.SubjectKind, ClientID: creator.ClientID,
+		Key: uuid.NewString(), OperationID: ids.NewID("ior"), RequestID: uuid.NewString(), RequestHash: requestHash[:], RuleVersion: 1,
+	}); err != nil {
+		t.Fatalf("reserve application: %v", err)
+	}
+	for _, item := range []struct {
+		address store.Address
+		rpc     string
+	}{{app, store.ConfirmApplicationRPC}, {initial, store.ConfirmEnvironmentRPC}} {
+		hash := sha256.Sum256([]byte(item.rpc))
+		_, err = repo.ConfirmRegistration(ctx, store.ConfirmationRequest{
+			Address: item.address, RPC: item.rpc, SubjectID: creator.SubjectID, SubjectKind: creator.SubjectKind, ClientID: creator.ClientID,
+			Key: uuid.NewString(), OperationID: ids.NewID("ior"), RequestID: uuid.NewString(), RequestHash: hash[:], RuleVersion: 1, NativeSourceVersion: version,
+		}, func(store.Registration, *store.Receipt) (store.ProofBinding, error) {
+			return store.ProofBinding{NativeSourceVersion: version}, nil
+		})
+		if err != nil {
+			t.Fatalf("%s: %v", item.rpc, err)
+		}
+	}
+	mustExec(t, admin, `INSERT INTO iori.environments (account_id,project_id,application_id,environment_id,name,confirmed)
+        VALUES ($1,$2,$3,$4,'neighbor',true)`, fixtureAccount, fixtureProject, fixtureApplication, secondEnvironment)
 	svc := assignmentService(t, repo, authorities, fences, service.SpecRules{
 		CurrentVersion: spec.Version4, Normalize: spec.NormalizeV1, SelectWriteVersion: spec.WriteVersion,
 	})
+	registration := &workloadEnrollmentAuthority{confirmationAuthority: &confirmationAuthority{testAuthorities: authorities.testAuthorities}, account: fixtureAccount, project: fixtureProject, version: version}
+	verifier, err := regproof.NewVerifier("test-audience", []regproof.TrustedKey{{Issuer: "approver", KeyID: "test-key", PublicKey: publicKey,
+		Scopes: []regproof.Scope{{Kind: regproof.Application, AccountID: fixtureAccount, ProjectID: fixtureProject, ProvisionerProfile: "test-profile"}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc, err = svc.WithConfirmation(service.ConfirmationConfig{Registry: registration, Initiators: registration, Proofs: verifier, CatalogRevision: "catalog",
+		ModelRevision: "model", ModelDigest: "sha256:" + strings.Repeat("0", 64),
+		Provisioners: []service.ProvisionerProfile{{SubjectID: "service_account:provisioner", ClientID: "test-key", Name: "test-profile"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// This controller test reads a confirmed enrollment. The public registration
+	// exchange has a separate integration test and cannot run through this fixture.
+	svc, err = svc.WithWorkloadEnrollment(service.WorkloadEnrollmentConfig{ClusterID: cluster, Audience: audience,
+		Authenticate: func(context.Context, string) (access.Actor, error) {
+			return access.Actor{}, service.ErrWorkloadIssuanceRejected
+		},
+		Verify: func(context.Context, store.WorkloadEnrollment, access.Actor, string) error {
+			return service.ErrWorkloadIssuanceRejected
+		}})
+	if err != nil {
+		t.Fatal(err)
+	}
 	public := serveAssignmentHTTPS(t, svc, authorities)
 	private, foreign := serveAssignmentControllers(t, svc, authorities)
 	controller := ioriv1.NewInternalControllerServiceClient(private)
@@ -164,10 +216,19 @@ func TestD6InstallationJobAssignment(t *testing.T) {
 	}
 	authority, err := controllertarget.NewJobAuthority(controllertarget.JobAuthorityConfig{
 		Scope:        jobledger.Scope{InstallationID: fenceAudience, OwnerID: jobTarget.TargetID, TargetID: jobTarget.TargetID, Address: address},
-		ControllerID: controllerA, ControllerHomeAccountID: home, InitialJobComponent: "catalog", ClusterID: "fixture-cluster", NamespaceUID: "fixture-namespace",
+		ControllerID: controllerA, ControllerHomeAccountID: home, InitialJobComponent: "catalog", ClusterID: cluster, NamespaceUID: "fixture-namespace",
 		Targets: installationJobAuthorityTarget{controller: controller, home: home},
 	})
 	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = authority.ReadCurrentJobDefinition(ctx, "catalog"); !errors.Is(err, jobledger.ErrUnavailable) {
+		t.Fatalf("Job owner resolved a run without live federation: %v", err)
+	}
+	identity := store.WorkloadEnrollment{Address: app, ClusterID: cluster, Audience: audience, NativeSourceVersion: version, ExpiresAt: version.Add(time.Hour),
+		ServiceAccountOperationID: ids.NewID("iop"), KanameOperationID: ids.NewID("iop"), ServiceAccountID: ids.NewID("sva"), ClientID: ids.NewID("soc")}
+	if _, err = repo.EnrollWorkloadIdentity(ctx, store.WorkloadEnrollmentRequest{Enrollment: identity, Creator: creator, Key: uuid.NewString(),
+		OperationID: ids.NewID("ior"), RequestID: uuid.NewString()}); err != nil {
 		t.Fatal(err)
 	}
 	definition, err := authority.ReadCurrentJobDefinition(ctx, "catalog")
@@ -175,6 +236,14 @@ func TestD6InstallationJobAssignment(t *testing.T) {
 		definition.DefinitionDigest != active.GetCurrent().GetComponentFingerprints()[0].GetFingerprint() {
 		t.Fatalf("Job owner resolved the wrong accepted run: %+v, %v", definition.Key, err)
 	}
+	if definition.Federation.GetServiceAccountId() != identity.ServiceAccountID || definition.Federation.GetClientId() != identity.ClientID ||
+		definition.Federation.GetClusterId() != cluster || definition.Federation.GetAudience() != audience {
+		t.Fatal("accepted Job did not carry its application's current federation enrollment")
+	}
+	if err := authority.AuthorizeRun(ctx, definition.Gate, definition.Key, definition.DefinitionDigest); err != nil {
+		t.Fatalf("enrolled Job run refused: %v", err)
+	}
+	mustExec(t, admin, `UPDATE iori.workload_enrollments SET expires_at=$1 WHERE client_id=$2`, version.Add(-time.Minute), identity.ClientID)
 	if err := authority.AuthorizeRun(ctx, definition.Gate, definition.Key, definition.DefinitionDigest); !errors.Is(err, jobledger.ErrUnavailable) {
 		t.Fatalf("Job owner admitted a run without a live federation enrollment: %v", err)
 	}
