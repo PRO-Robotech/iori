@@ -1222,6 +1222,11 @@ class NamespaceChartTests(unittest.TestCase):
         fence_name = "iori-cnpg-writer-fence"
         self.assertNotIn(("ValidatingAdmissionPolicy", fence_name), docs)
         values["databaseOrder"]["kindWriterFence"] = True
+        self.render_database_qualification(values, error="requires the installed CNPG operator service account")
+        operator = deepcopy(cnpg["ServiceAccount", "cnpg"])
+        operator["metadata"].update(uid="d6350823-2e73-49cc-a82b-f2dc2bac5026", namespace="prt-cnpg", resourceVersion="72",
+                                    annotations={"meta.helm.sh/release-name": "cnpg", "meta.helm.sh/release-namespace": "prt-cnpg"})
+        documents[base + "serviceaccounts/cnpg"] = operator
         fenced = self.render_database_qualification(values)
         policy = fenced["ValidatingAdmissionPolicy", fence_name]["spec"]
         self.assertEqual(policy, json.loads((SOURCE / "deploy/iori/files/kind/cnpg-writer-fence-policy.json").read_text()))
