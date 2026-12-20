@@ -1,5 +1,0 @@
-apiVersion: v2
-name: launch-publisher
-description: Seed the digest-pinned and signed Iori launch carrier into the private Zot registry
-type: application
-version: 0.1.0

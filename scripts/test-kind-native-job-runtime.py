@@ -9,7 +9,6 @@ import json
 import os
 from pathlib import Path
 import runpy
-import sys
 import unittest
 
 import yaml
@@ -20,9 +19,6 @@ from test_namespace_postgres_tls import install_d5_admission_guards, render_fixt
 HERE = Path(__file__).resolve().parent
 NATIVE = runpy.run_path(str(HERE / "test-kind-native-database-render.py"))
 FIXTURE = runpy.run_path(str(HERE / "test-namespace-charts.py"))
-PLATFORM_TESTS = HERE.parent / "deploy/platform/tests"
-sys.path.append(str(PLATFORM_TESTS))
-PUBLISHER = runpy.run_path(str(PLATFORM_TESTS / "test_helm_service_checks.py"))
 CREATOR_UID = "b3a67545-10b7-4d84-a84b-49e2bac2df82"
 CREATOR_PATH = "/api/v1/namespaces/kube-system/serviceaccounts/job-controller"
 JOB_WRITER = "iori-native-job-writer"
@@ -47,8 +43,6 @@ class NativeJobRuntimeRenderTests(NATIVE["KindNativeDatabaseRenderTests"]):
     def render(self, domain, *, values=None, error=None, release=None, flags=()):
         item = FIXTURE["PLAN"][domain]
         overrides = {"adapterImage": FIXTURE["IMAGE"], **(values or {})}
-        if domain == "oci-publish":
-            overrides["toolingImage"] = PUBLISHER["TOOLING"]
         archive = FIXTURE["charts"].package(FIXTURE["SOURCE"], item)
         result = render_fixture_namespace_chart(self, item, archive, overrides, release=release, flags=flags)
         if error is not None:

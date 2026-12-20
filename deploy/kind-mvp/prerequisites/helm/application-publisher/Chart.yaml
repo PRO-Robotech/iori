@@ -1,5 +1,0 @@
-apiVersion: v2
-name: application-publisher
-description: Private Iori application image publication service for Kind
-type: application
-version: 0.1.0

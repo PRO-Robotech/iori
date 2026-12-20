@@ -1,7 +1,0 @@
-adapterImage: ""
-toolingImage: ""
-imagePullSecrets: []
-source:
-  image: ""
-  ip: ""
-  caPEM: ""

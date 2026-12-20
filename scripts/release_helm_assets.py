@@ -394,7 +394,7 @@ KIND_INSTALL_PLAN_SHA256 = {
     75: "6153417cb1082686707757ca29e78070ece274ce66e51f449a280badc9d5fa86",
     76: "6153417cb1082686707757ca29e78070ece274ce66e51f449a280badc9d5fa86",
     77: "8bb16779ff496598ee6ad8140c63f2338a505d8dc5d57a5ca2c0000824b60470",
-    78: "b567c208bce83cc6baebeea58013466123c1d2ea6f9625461ce58d329b6c09f9",
+    78: "9c52ae0dbc0b3f242081c05750d713b2c9e3676d5e6c5a71f966db05e426fca0",
 }
 V60_PLATFORM = "deploy/platform"
 PLATFORM_INSTALLATIONS = f"{V60_PLATFORM}/installations.json"
@@ -542,8 +542,8 @@ V78_PLATFORM_CHARTS = {
     "deploy/platform/helm/iori-observability-0.2.0.tgz": "b1aed48e48c35b5f1d3c41a616f1d815a4aa5e9bf35a5fcbf2ada2f45c326cf4",
     "deploy/platform/helm/iori-kyverno-0.2.0.tgz": "45f41475b2da7a486ce8635f41d2edd4b90884b12970d092cb00ab569b76a9d0",
     "deploy/platform/helm/iori-kaname-0.2.0.tgz": "4510319dba3b21bcb07e820e0ff56b93b980339cab83bedbd9d25c539c014092",
-    "deploy/platform/helm/iori-oci-publish-0.2.0.tgz": "0227c89b3b17b4b72c8cc30b700d61ce465bccc5c0a58c505c8bd2fc8196838c",
-    "deploy/platform/helm/iori-0.2.0.tgz": "1199c4206cd749129698ca7a109e8349747d5b8ed92e698ed5cf9333baeb8562",
+    "deploy/platform/helm/iori-oci-publish-0.2.0.tgz": "67f6a038767419a6a77a5db238f5d0355193bb4d5121ed53272395e29921dae3",
+    "deploy/platform/helm/iori-0.2.0.tgz": "1323427ed2c152db4cb75e780c638ab97eff730c2aed8abeddf32b6c198aaba1",
 }
 PLATFORM_CHARTS_SHA256 = {
     60: V60_PLATFORM_CHARTS,
@@ -1615,6 +1615,9 @@ V78_HELM_REMOVALS = tuple(
         "bao-certificates/templates/kind-zot.yaml",
         "bao-certificates/tests/render.py",
         "bao-certificates/tests/zot.py",
+        *(f"{chart}/{entry}" for chart, template in (
+            ("application-publisher", "publisher.yaml"), ("launch-publisher", "publish.yaml"),
+        ) for entry in ("Chart.yaml", "README.md", "values.yaml", f"templates/{template}", "tests/render.py")),
     )
 ) + STANDALONE_HTTPS_ISSUER_ASSETS + ("deploy/iori/templates/openbao-binding-enrollment.yaml",)
 

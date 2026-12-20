@@ -1090,7 +1090,7 @@ index 91eb16303135482527b2f57155935167b3993f9a..aa7d926b7dabd7627dcb59a1cdb09b73
 -{{- dict "modelRevision" $data.revision "modelDigest" $data.digest "catalogRevision" $data.catalogId | toJson -}}
  {{- end -}}
 diff --git a/deploy/iori/templates/_kind-application.tpl b/deploy/iori/templates/_kind-application.tpl
-index 5ea9ed3ff85d1a14479a382690351cafdd941f1e..dec2d91f635b7d9e784b407182ad332b4ef72637 100644
+index 5ea9ed3ff85d1a14479a382690351cafdd941f1e..02def804c350e08cdd22be234e63f712bdb571ce 100644
 --- a/deploy/iori/templates/_kind-application.tpl
 +++ b/deploy/iori/templates/_kind-application.tpl
 @@ -52,21 +52,19 @@
@@ -1139,9 +1139,9 @@ index 5ea9ed3ff85d1a14479a382690351cafdd941f1e..dec2d91f635b7d9e784b407182ad332b
              (and (eq $registryIP $backend) (eq $registryPort (int $api.apiEndpointPort))) -}}
      {{- fail "application-publisher registry must be separate from Kubernetes and Zot" -}}
    {{- end -}}
-+  {{- if not (and (eq (get $import "carrierDigest") $carrierDigest)
-+                 (hasSuffix "/iori-launch-init-publisher-tools@sha256:9175dca89d06299c41885ba7d1c20d6e7038acb91258e98ad6153a341cb38545" (get $import "toolingImage"))) -}}
-+    {{- fail "application-publisher server.json does not match the installed carrier and publisher tools" -}}
++  {{- if not (and (eq (len $import) 5) (eq (get $import "installationId") "iori-mvp")
++                 (eq (get $import "carrierDigest") $carrierDigest)) -}}
++    {{- fail "application-publisher server.json does not match the native publisher profile and carrier digest" -}}
 +  {{- end -}}
    {{- $adapter := get $import "adapterImage" -}}
    {{- $endpoint := get $import "apiEndpoint" -}}
@@ -6601,23 +6601,33 @@ index 8132e6947b18964a8fb0740d18b62e97b6d758b5..4bc76406c624964a45d35ce6c6c4d089
 
  ### Приёмка после последнего Helm install
 
+diff --git a/deploy/kind-mvp/prerequisites/helm/application-publisher/Chart.yaml b/deploy/kind-mvp/prerequisites/helm/application-publisher/Chart.yaml
+deleted file mode 100644
+index 5878c2d99a74ba374dbf6f53a1f3a551ffecd00c..0000000000000000000000000000000000000000
+--- a/deploy/kind-mvp/prerequisites/helm/application-publisher/Chart.yaml
++++ /dev/null
+@@ -1,5 +0,0 @@
+-apiVersion: v2
+-name: application-publisher
+-description: Private Iori application image publication service for Kind
+-type: application
+-version: 0.1.0
 diff --git a/deploy/kind-mvp/prerequisites/helm/application-publisher/README.md b/deploy/kind-mvp/prerequisites/helm/application-publisher/README.md
-index e71f9b8173e53d4a8e1bf10b78b52fdbc802fbe9..45a3f1314bb2a064fd919a29ee8bf01a715a6197 100644
+deleted file mode 100644
+index e71f9b8173e53d4a8e1bf10b78b52fdbc802fbe9..0000000000000000000000000000000000000000
 --- a/deploy/kind-mvp/prerequisites/helm/application-publisher/README.md
-+++ b/deploy/kind-mvp/prerequisites/helm/application-publisher/README.md
-@@ -1,28 +1,11 @@
- # Публикация образов приложений Iori в Kind
-
++++ /dev/null
+@@ -1,28 +0,0 @@
+-# Публикация образов приложений Iori в Kind
+-
 -В [порядке установки Kind](../../../../../docs/deployment/openbao-kind.md#последовательность-установки) родительский чарт `iori-oci-publish` устанавливается после Kaname. Релиз `application-publisher` включает внутренний HTTPS-сервис и сертификаты в `prt-oci-publish`. Для работы требуются Zot, сборочный TLS-реестр и опубликованные в `prt-kaname` открытые данные федерации. Iori API обращается к издателю с клиентским сертификатом после проверки полномочий в Kaname.
-+Родительский чарт `iori-oci-publish` устанавливает Deployment `application-publisher` в `prt-oci-publish` после Kaname и до Iori. Контроллер сверяет публикацию launcher в Zot и обрабатывает заказы на импорт образов приложений. Готовность этого релиза зависит от подтверждённой публикации launcher. Забор заказов начинается по мере доступности API Iori. [Порядок установки Kind](../../../../../docs/deployment/openbao-kind.md#последовательность-установки) · [Публикация launcher](../launch-publisher/README.md)
-
+-
 -Оба образа должны быть доступны узлам Kind по точным ссылкам `@sha256`.
 -Образ адаптера должен содержать команду `application-publisher`. Образ
 -публикации содержит Skopeo и Cosign v3.1.6. Укажите в `source.registry`
 -доверенный `IPv4:port`. Сертификат bootstrap-реестра должен содержать этот
 -IPv4 в SAN. В `source.caPEM` передаётся открытая цепочка CA для реестра.
-+Узлам Kind нужны два образа по точным ссылкам `@sha256`. Init `stage-adapter` переносит `iori-adapter` в приватный том в памяти. Основной контейнер с Skopeo и Cosign v3.1.6 запускает из этого тома `application-publisher`. Для импортируемых образов передайте `source.registry` с доверенным `IPv4:port` и `source.caPEM` с открытой цепочкой CA. Сертификат реестра должен содержать этот IPv4 в SAN.
-
+-
 -Job `iori-kind-identity` входит в релиз `kaname`. Helm сверяет неизменяемую ConfigMap `iori-kind-identity-config`, доверенные CA из Bundle trust-manager, адреса
 -Service Kubernetes и Zot и готовые адреса в `default/kubernetes` EndpointSlice.
 -Чарт сверяет единственный готовый IPv4-адрес API с ранее опубликованным
@@ -6628,8 +6638,7 @@ index e71f9b8173e53d4a8e1bf10b78b52fdbc802fbe9..45a3f1314bb2a064fd919a29ee8bf01a
 -`application-publisher.prt-oci-publish.svc.cluster.local:443`. Его ключ
 -HTTPS выдаёт cert-manager. Контроллер использует короткоживущее удостоверение
 -Kubernetes для чтения и создания Job и ServiceAccount в `prt-oci-publish`.
-+Чарт сверяет неизменяемую `prt-kaname/iori-kind-identity-config`, которую объявляет родительский чарт Kaname, проекции доверия OpenBao и Service Zot. Выделенный IPv4 из готового `default/kubernetes` EndpointSlice должен совпадать с адресом в конфигурации федерации. NetworkPolicy разрешает контроллеру этот `/32` на TCP `6443`. Клиент сверяет `kubernetes.default.svc` и CA кластера. [Шаблон издателя](../../../../platform/oci-publish/templates/publisher.yaml)
-
+-
 -Сервис создаёт Job по поступившему запросу. Pod Job получает отдельный
 -сертификат подписи `tls-iori-application-publisher-signer` из Secret
 -`tls-application-publisher`, а также короткоживущий
@@ -6637,9 +6646,630 @@ index e71f9b8173e53d4a8e1bf10b78b52fdbc802fbe9..45a3f1314bb2a064fd919a29ee8bf01a
 -bootstrap-реестр, публиковать в Zot и обращаться к кластерному DNS.
 -`helm install --wait` подтверждает готовность управляющего сервиса и
 -завершается до поступления заявок на публикацию.
-+Контроллер забирает заказы из PostgreSQL через приватный HTTPS-слушатель `iori-api.prt-iori.svc.cluster.local:18443`. Он предъявляет `tls-application-publisher-client` с URI `spiffe://iori-kind.local/owners/application-publication-client` и проверяет DNS, CA `backend-servers` и URI сервера `spiffe://iori-kind.local/owners/iori-api`. Сервер предъявляет `tls-iori-api-server` и проверяет клиентский CA и точный URI издателя. Публичный POST импорта сохраняет намерение после проверки Kaname. Перед Kubernetes CREATE контроллер получает краткоживущее разрешение для точной заявки и заново сверенного допуска. [Контракт импорта](../../../../../docs/product/production/image-import.md) · [Удостоверения](../../../../../docs/deployment/kind-certificates.md)
-+
-+RBAC даёт основному контроллеру `get`, `create` и `delete` для Job и ServiceAccount в `prt-oci-publish`. Для очистки действует admission с проверкой владельца, UID, `resourceVersion` и удаления Foreground. Job импорта получает отдельный ServiceAccount `ACCOUNT_ID--APP_ID`, краткоживущий JWT для Zot и сертификат подписи `tls-iori-application-publisher-signer` из Secret `tls-application-publisher`. Доступ в Zot ограничен репозиторием этого Application. Сеть Job допускает реестр поставки, Zot и DNS. Издатель сверяет точный Job, сохраняет результат через API и удаляет завершённые временные объекты. [Шаблон Job](../../../../../internal/applicationjob/template.go) · [Ограничения очистки](../../../../platform/oci-publish/templates/import-cleanup.yaml)
+diff --git a/deploy/kind-mvp/prerequisites/helm/application-publisher/templates/publisher.yaml b/deploy/kind-mvp/prerequisites/helm/application-publisher/templates/publisher.yaml
+deleted file mode 100644
+index 9ef79c0f732f51c56fb4a3eabae619298b2ccefc..0000000000000000000000000000000000000000
+--- a/deploy/kind-mvp/prerequisites/helm/application-publisher/templates/publisher.yaml
++++ /dev/null
+@@ -1,295 +0,0 @@
+-{{- $name := "application-publisher" -}}
+-{{- $namespace := "prt-oci-publish" -}}
+-{{- $trustName := "bao-certificates-trust" -}}
+-{{- if not (and (eq .Release.Name $name) (eq .Release.Namespace $namespace)) -}}
+-  {{- fail "Application publication requires the application-publisher release in prt-oci-publish" -}}
+-{{- end -}}
+-{{- $adapter := required "application-publisher.adapterImage is required" .Values.adapterImage -}}
+-{{- $tooling := required "application-publisher.toolingImage is required" .Values.toolingImage -}}
+-{{- $hostnamePart := `[a-z0-9]+([a-z0-9-]*[a-z0-9])?` -}}
+-{{- $repositoryPart := `[a-z0-9]+(([._]|__|-+)[a-z0-9]+)*` -}}
+-{{- $imagePattern := printf `^%s(\.%s)*(:[1-9][0-9]{0,4})?(/%s)+@sha256:[a-f0-9]{64}$` $hostnamePart $hostnamePart $repositoryPart -}}
+-{{- range $image := list $adapter $tooling -}}
+-  {{- if or (gt (len $image) 512) (not (regexMatch $imagePattern $image)) -}}
+-    {{- fail "application-publisher adapter and tooling images must be exact registry references pinned by SHA-256" -}}
+-  {{- end -}}
+-  {{- $authority := splitList ":" (first (splitList "/" $image)) -}}
+-  {{- if and (eq (len $authority) 2) (gt (int (last $authority)) 65535) -}}
+-    {{- fail "application-publisher adapter and tooling registries require a valid port" -}}
+-  {{- end -}}
+-{{- end -}}
+-{{- $ipv4 := `((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])` -}}
+-{{- $literalIPv4 := printf `^%s$` $ipv4 -}}
+-{{- $localIP := `^(0\.|127\.|169\.254\.|22[4-9]\.|23[0-9]\.|24[0-9]\.|25[0-5]\.)` -}}
+-{{- $source := required "application-publisher.source.registry is required" .Values.source.registry -}}
+-{{- if not (regexMatch (printf `^%s:[1-9][0-9]{0,4}$` $ipv4) $source) -}}
+-  {{- fail "application-publisher.source.registry must be a literal IPv4:port authority" -}}
+-{{- end -}}
+-{{- $sourceIP := first (splitList ":" $source) -}}
+-{{- $sourcePort := last (splitList ":" $source) | int -}}
+-{{- if or (gt $sourcePort 65535) (regexMatch $localIP $sourceIP) -}}
+-  {{- fail "application-publisher.source.registry requires a reachable IPv4 authority with a valid port" -}}
+-{{- end -}}
+-{{- $sourceCA := required "application-publisher.source.caPEM is required" .Values.source.caPEM -}}
+-{{- $certificatePEM := `-----BEGIN CERTIFICATE-----\r?\n([A-Za-z0-9+/=]+\r?\n)+-----END CERTIFICATE-----` -}}
+-{{- if not (regexMatch (printf `^(%s[ \t\r\n]*)+$` $certificatePEM) (trim $sourceCA)) -}}
+-  {{- fail "application-publisher.source.caPEM must contain only public PEM CA certificates" -}}
+-{{- end -}}
+-
+-{{- $trust := lookup "v1" "ConfigMap" $namespace $trustName | default dict -}}
+-{{- $trustMetadata := $trust.metadata | default dict -}}
+-{{- if not (and (eq $trust.apiVersion "v1") (eq $trust.kind "ConfigMap") $trust.immutable
+-                (eq $trustMetadata.name $trustName) (eq $trustMetadata.namespace $namespace)
+-                (not $trustMetadata.deletionTimestamp) (empty $trustMetadata.ownerReferences) (empty $trust.binaryData)
+-                (eq (dig "labels" "app.kubernetes.io/managed-by" "" $trustMetadata) "Helm")
+-                (eq (dig "annotations" "meta.helm.sh/release-name" "" $trustMetadata) "bao-certificates")
+-                (eq (dig "annotations" "meta.helm.sh/release-namespace" "" $trustMetadata) $namespace)) -}}
+-  {{- fail "application-publisher requires immutable prt-oci-publish/bao-certificates-trust owned by bao-certificates" -}}
+-{{- end -}}
+-{{- range $key := list "root.crt" "image-signing.ca.crt" "application-publisher-server.ca.crt"
+-                       "application-publisher-client.ca.crt" "zot-server.ca.crt" -}}
+-  {{- if not (regexMatch (printf `^%s$` $certificatePEM) (get ($trust.data | default dict) $key | trim)) -}}
+-    {{- fail (printf "application-publisher requires one public PEM certificate in bao-certificates-trust/%s" $key) -}}
+-  {{- end -}}
+-{{- end -}}
+-
+-{{- $kube := lookup "v1" "Service" "default" "kubernetes" | default dict -}}
+-{{- $apiIP := dig "spec" "clusterIP" "" $kube -}}
+-{{- $apiPort := 0 -}}
+-{{- range (dig "spec" "ports" (list) $kube) -}}
+-  {{- if and (eq .name "https") (eq (int .port) 443) (eq .protocol "TCP") -}}
+-    {{- $apiPort = int .targetPort -}}
+-  {{- end -}}
+-{{- end -}}
+-{{- if not (and (eq $kube.apiVersion "v1") (eq $kube.kind "Service")
+-                (eq (dig "metadata" "name" "" $kube) "kubernetes") (eq (dig "metadata" "namespace" "" $kube) "default")
+-                (not (dig "metadata" "deletionTimestamp" "" $kube)) (eq (dig "spec" "type" "" $kube) "ClusterIP")
+-                (regexMatch $literalIPv4 $apiIP) (not (regexMatch $localIP $apiIP)) (gt $apiPort 0) (le $apiPort 65535)) -}}
+-  {{- fail "application-publisher requires the installed default/kubernetes HTTPS ClusterIP Service" -}}
+-{{- end -}}
+-{{/* The API server reconciles the canonical default/kubernetes EndpointSlice itself. */}}
+-{{- $apiSlice := lookup "discovery.k8s.io/v1" "EndpointSlice" "default" "kubernetes" | default dict -}}
+-{{- $sliceMetadata := $apiSlice.metadata | default dict -}}
+-{{- $apiBackends := list -}}
+-{{- if and (eq $apiSlice.apiVersion "discovery.k8s.io/v1") (eq $apiSlice.kind "EndpointSlice")
+-           (eq $sliceMetadata.name "kubernetes") (eq $sliceMetadata.namespace "default") (not $sliceMetadata.deletionTimestamp)
+-           (eq (dig "labels" "kubernetes.io/service-name" "" $sliceMetadata) "kubernetes") (eq $apiSlice.addressType "IPv4") -}}
+-  {{- $apiPortFound := false -}}
+-  {{- range $apiSlice.ports -}}
+-    {{- if and (eq .name "https") (eq .protocol "TCP") (eq (int .port) $apiPort) -}}
+-      {{- $apiPortFound = true -}}
+-    {{- end -}}
+-  {{- end -}}
+-  {{- if $apiPortFound -}}
+-    {{- range $apiSlice.endpoints -}}
+-      {{- if and (dig "conditions" "ready" false .) (not (dig "conditions" "terminating" false .)) -}}
+-        {{- $apiBackends = concat $apiBackends .addresses -}}
+-      {{- end -}}
+-    {{- end -}}
+-  {{- end -}}
+-{{- end -}}
+-{{- $apiBackend := first $apiBackends | default "" -}}
+-{{- if not (and (eq (len $apiBackends) 1) (regexMatch $literalIPv4 $apiBackend) (not (regexMatch $localIP $apiBackend))
+-                (ne $apiBackend $apiIP) (ne $apiBackend "10.244.0.1")) -}}
+-  {{- fail "application-publisher requires exactly one Ready IPv4 backend in the default/kubernetes HTTPS EndpointSlice" -}}
+-{{- end -}}
+-
+-{{/* The current endpoint must match the API observed by the identity chart. */}}
+-{{- $identity := lookup "v1" "ConfigMap" "prt-kaname" "iori-kind-identity-config" | default dict -}}
+-{{- $meta := $identity.metadata | default dict -}}
+-{{- if not (and (eq $identity.apiVersion "v1") (eq $identity.kind "ConfigMap") $identity.immutable
+-                (eq $meta.name "iori-kind-identity-config") (eq $meta.namespace "prt-kaname")
+-                (not $meta.deletionTimestamp) (empty $meta.ownerReferences) (empty $identity.binaryData)
+-                (eq (dig "labels" "app.kubernetes.io/managed-by" "" $meta) "Helm")
+-                (eq (dig "annotations" "meta.helm.sh/release-namespace" "" $meta) "prt-kaname")
+-                (eq (dig "annotations" "meta.helm.sh/release-name" "" $meta) "iori-kind-identity")) -}}
+-  {{- fail "application-publisher requires the immutable iori-kind-identity-config publication" -}}
+-{{- end -}}
+-{{- $profile := mustFromJson (get ($identity.data | default dict) "config.json") -}}
+-{{- if not (and (eq $profile.version 1.0) (eq $profile.apiServiceIp $apiIP) (eq $apiIP "10.96.0.1")
+-                (eq $profile.apiEndpointIp $apiBackend) (eq $profile.apiEndpointPort 6443.0) (eq $apiPort 6443)) -}}
+-  {{- fail "application-publisher requires the published Kind API endpoint and Service to match the live cluster" -}}
+-{{- end -}}
+-
+-{{- $zot := lookup "v1" "Service" "prt-zot" "zot" | default dict -}}
+-{{- $zotIP := dig "spec" "clusterIP" "" $zot -}}
+-{{- $zotPortFound := false -}}
+-{{- range (dig "spec" "ports" (list) $zot) -}}
+-  {{- if and (eq (int .port) 5000) (eq .protocol "TCP") -}}
+-    {{- $zotPortFound = true -}}
+-  {{- end -}}
+-{{- end -}}
+-{{- if not (and (eq $zot.apiVersion "v1") (eq $zot.kind "Service")
+-                (eq (dig "metadata" "name" "" $zot) "zot") (eq (dig "metadata" "namespace" "" $zot) "prt-zot")
+-                (not (dig "metadata" "deletionTimestamp" "" $zot)) (eq (dig "spec" "type" "" $zot) "ClusterIP")
+-                (regexMatch $literalIPv4 $zotIP) (not (regexMatch $localIP $zotIP)) $zotPortFound) -}}
+-  {{- fail "application-publisher requires the installed prt-zot/zot TCP 5000 ClusterIP Service" -}}
+-{{- end -}}
+-{{- if or (eq $sourceIP $apiIP) (eq $sourceIP "10.244.0.1") (eq $sourceIP $zotIP) (and (eq $sourceIP $apiBackend) (eq $sourcePort $apiPort)) -}}
+-  {{- fail "application-publisher requires a bootstrap registry separate from Kubernetes and Zot" -}}
+-{{- end }}
+-apiVersion: v1
+-kind: ConfigMap
+-metadata:
+-  name: {{ $name }}-config
+-  namespace: {{ $namespace }}
+-immutable: true
+-data:
+-  source-ca.crt: {{ $sourceCA | quote }}
+-  server.json: {{ dict "registry" $source "apiEndpoint" (printf "%s:%d" $apiBackend $apiPort) "adapterImage" $adapter "toolingImage" $tooling | mustToJson | quote }}
+----
+-apiVersion: v1
+-kind: ServiceAccount
+-metadata:
+-  name: {{ $name }}
+-  namespace: {{ $namespace }}
+-automountServiceAccountToken: false
+----
+-apiVersion: rbac.authorization.k8s.io/v1
+-kind: Role
+-metadata:
+-  name: {{ $name }}
+-  namespace: {{ $namespace }}
+-rules:
+-  - apiGroups: [batch]
+-    resources: [jobs]
+-    verbs: [get, create]
+-  - apiGroups: [""]
+-    resources: [serviceaccounts]
+-    verbs: [get, create]
+----
+-apiVersion: rbac.authorization.k8s.io/v1
+-kind: RoleBinding
+-metadata:
+-  name: {{ $name }}
+-  namespace: {{ $namespace }}
+-subjects:
+-  - {kind: ServiceAccount, name: {{ $name }}, namespace: {{ $namespace }}}
+-roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $name }}}
+----
+-apiVersion: networking.k8s.io/v1
+-kind: NetworkPolicy
+-metadata:
+-  name: {{ $name }}
+-  namespace: {{ $namespace }}
+-spec:
+-  podSelector:
+-    matchLabels: {app.kubernetes.io/name: {{ $name }}}
+-  policyTypes: [Ingress, Egress]
+-  ingress:
+-    - from:
+-        - namespaceSelector:
+-            matchLabels: {kubernetes.io/metadata.name: prt-iori}
+-          podSelector:
+-            matchLabels: {app.kubernetes.io/name: iori-api, app.kubernetes.io/instance: iori-api}
+-      ports: [{protocol: TCP, port: 9443}]
+-  egress:
+-    - to: [{ipBlock: {cidr: {{ printf "%s/32" $apiBackend | quote }}}}]
+-      ports: [{protocol: TCP, port: {{ $apiPort }}}]
+----
+-apiVersion: networking.k8s.io/v1
+-kind: NetworkPolicy
+-metadata:
+-  name: {{ $name }}-worker
+-  namespace: {{ $namespace }}
+-spec:
+-  podSelector:
+-    matchLabels: {app.kubernetes.io/name: {{ $name }}-worker}
+-  policyTypes: [Ingress, Egress]
+-  ingress: []
+-  egress:
+-    - to: [{ipBlock: {cidr: {{ printf "%s/32" $sourceIP | quote }}}}]
+-      ports: [{protocol: TCP, port: {{ $sourcePort }}}]
+-    - to:
+-        - ipBlock: {cidr: {{ printf "%s/32" $zotIP | quote }}}
+-        - namespaceSelector:
+-            matchLabels: {kubernetes.io/metadata.name: prt-zot}
+-          podSelector:
+-            matchLabels: {app.kubernetes.io/name: zot, app.kubernetes.io/instance: zot}
+-      ports: [{protocol: TCP, port: 5000}]
+-    - to:
+-        - namespaceSelector:
+-            matchLabels: {kubernetes.io/metadata.name: kube-system}
+-          podSelector:
+-            matchLabels: {k8s-app: kube-dns}
+-      ports: [{protocol: UDP, port: 53}, {protocol: TCP, port: 53}]
+----
+-apiVersion: apps/v1
+-kind: Deployment
+-metadata:
+-  name: {{ $name }}
+-  namespace: {{ $namespace }}
+-spec:
+-  replicas: 1
+-  selector:
+-    matchLabels: {app.kubernetes.io/name: {{ $name }}}
+-  template:
+-    metadata:
+-      labels: {app.kubernetes.io/name: {{ $name }}}
+-      annotations:
+-        sidecar.istio.io/inject: "false"
+-        linkerd.io/inject: disabled
+-        vault.hashicorp.com/agent-inject: "false"
+-    spec:
+-      serviceAccountName: {{ $name }}
+-      automountServiceAccountToken: false
+-      enableServiceLinks: false
+-      securityContext:
+-        runAsNonRoot: true
+-        runAsUser: 65532
+-        runAsGroup: 65532
+-        fsGroup: 65532
+-        seccompProfile: {type: RuntimeDefault}
+-      containers:
+-        - name: {{ $name }}
+-          image: {{ $adapter | quote }}
+-          args: [application-publisher]
+-          ports: [{name: https, containerPort: 9443, protocol: TCP}]
+-          readinessProbe:
+-            tcpSocket: {port: https}
+-          securityContext:
+-            allowPrivilegeEscalation: false
+-            readOnlyRootFilesystem: true
+-            capabilities: {drop: [ALL]}
+-          resources:
+-            requests: {cpu: 25m, memory: 64Mi}
+-            limits: {cpu: 250m, memory: 128Mi}
+-          volumeMounts:
+-            - {name: config, mountPath: /inputs/config, readOnly: true}
+-            - {name: kubernetes, mountPath: /inputs/kubernetes, readOnly: true}
+-            - {name: tls, mountPath: /inputs/tls, readOnly: true}
+-            - {name: client, mountPath: /inputs/client, readOnly: true}
+-      volumes:
+-        - name: config
+-          configMap:
+-            name: {{ $name }}-config
+-            defaultMode: 0440
+-            items: [{key: server.json, path: server.json}]
+-        - name: kubernetes
+-          projected:
+-            defaultMode: 0440
+-            sources:
+-              - serviceAccountToken: {path: token, expirationSeconds: 600}
+-              - configMap:
+-                  name: kube-root-ca.crt
+-                  items: [{key: ca.crt, path: ca.crt}]
+-        - name: tls
+-          secret:
+-            secretName: tls-application-publisher-server
+-            defaultMode: 0440
+-            items: [{key: tls.crt, path: tls.crt}, {key: tls.key, path: tls.key}]
+-        - name: client
+-          configMap:
+-            name: {{ $trustName }}
+-            defaultMode: 0440
+-            items: [{key: application-publisher-client.ca.crt, path: ca.crt}]
+----
+-apiVersion: v1
+-kind: Service
+-metadata:
+-  name: {{ $name }}
+-  namespace: {{ $namespace }}
+-spec:
+-  type: ClusterIP
+-  selector: {app.kubernetes.io/name: {{ $name }}}
+-  ports: [{name: https, protocol: TCP, port: 443, targetPort: 9443}]
+diff --git a/deploy/kind-mvp/prerequisites/helm/application-publisher/tests/render.py b/deploy/kind-mvp/prerequisites/helm/application-publisher/tests/render.py
+deleted file mode 100644
+index a7782badaf528c8e7e5e76fc110721d3b8f8d9c7..0000000000000000000000000000000000000000
+--- a/deploy/kind-mvp/prerequisites/helm/application-publisher/tests/render.py
++++ /dev/null
+@@ -1,306 +0,0 @@
+-#!/usr/bin/env python3
+-"""Render the application publisher using private, read-only Kubernetes discovery."""
+-
+-import json
+-from pathlib import Path
+-import subprocess
+-import sys
+-import unittest
+-
+-import yaml
+-
+-sys.path.insert(0, str(Path(__file__).resolve().parents[5] / "iori" / "tests"))
+-import proxy as fixture
+-
+-
+-CHART = Path(__file__).resolve().parents[1]
+-NAME = "application-publisher"
+-NAMESPACE = "prt-oci-publish"
+-REGISTRY = "172.18.0.2:30555"
+-ADAPTER = fixture.IMAGE
+-TOOLING = fixture.IMAGE.replace("iori-adapter", "publisher-tooling")
+-CA = "-----BEGIN CERTIFICATE-----\nZml4dHVyZQ==\n-----END CERTIFICATE-----\n"
+-TRUST = f"/api/v1/namespaces/{NAMESPACE}/configmaps/bao-certificates-trust"
+-KUBE_SERVICE = "/api/v1/namespaces/default/services/kubernetes"
+-ZOT_SERVICE = "/api/v1/namespaces/prt-zot/services/zot"
+-IDENTITY = "/api/v1/namespaces/prt-kaname/configmaps/iori-kind-identity-config"
+-KUBE_SLICE = "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices/kubernetes"
+-API_BACKEND = "172.19.0.2"
+-TRUST_KEYS = (
+-    "root.crt", "image-signing.ca.crt", "application-publisher-server.ca.crt",
+-    "application-publisher-client.ca.crt", "zot-server.ca.crt",
+-)
+-
+-
+-class ApplicationPublisherRenderTests(unittest.TestCase):
+-    @classmethod
+-    def setUpClass(cls):
+-        fixture.ProxyRenderTests.setUpClass.__func__(cls)
+-
+-    def setUp(self):
+-        self.server.documents = fixture.kube_documents()
+-        self.server.requests = []
+-        docs = self.server.documents
+-        docs[TRUST] = {
+-            "apiVersion": "v1", "kind": "ConfigMap", "immutable": True,
+-            "metadata": {
+-                "name": "bao-certificates-trust", "namespace": NAMESPACE,
+-                "labels": {"app.kubernetes.io/managed-by": "Helm"},
+-                "annotations": {"meta.helm.sh/release-name": "bao-certificates",
+-                                "meta.helm.sh/release-namespace": NAMESPACE},
+-            },
+-            "data": dict.fromkeys(TRUST_KEYS, CA),
+-        }
+-        docs[IDENTITY] = {
+-            "apiVersion": "v1", "kind": "ConfigMap", "immutable": True,
+-            "metadata": {
+-                "name": "iori-kind-identity-config", "namespace": "prt-kaname",
+-                "labels": {"app.kubernetes.io/managed-by": "Helm"},
+-                "annotations": {"meta.helm.sh/release-name": "iori-kind-identity",
+-                                "meta.helm.sh/release-namespace": "prt-kaname"},
+-            },
+-            "data": {"config.json": json.dumps({"version": 1, "apiServiceIp": "10.96.0.1",
+-                                                 "apiEndpointIp": API_BACKEND, "apiEndpointPort": 6443})},
+-        }
+-        docs[KUBE_SERVICE] = {
+-            "apiVersion": "v1", "kind": "Service", "metadata": {"namespace": "default", "name": "kubernetes"},
+-            "spec": {"type": "ClusterIP", "clusterIP": "10.96.0.1",
+-                     "ports": [{"name": "https", "protocol": "TCP", "port": 443, "targetPort": 6443}]},
+-        }
+-        docs[ZOT_SERVICE] = {
+-            "apiVersion": "v1", "kind": "Service", "metadata": {"namespace": "prt-zot", "name": "zot"},
+-            "spec": {"type": "ClusterIP", "clusterIP": "10.96.0.50",
+-                     "ports": [{"name": "zot", "protocol": "TCP", "port": 5000, "targetPort": "zot"}]},
+-        }
+-        group = {"groupVersion": "discovery.k8s.io/v1", "version": "v1"}
+-        docs["/apis"]["groups"].append({"name": "discovery.k8s.io", "versions": [group], "preferredVersion": group})
+-        docs["/apis/discovery.k8s.io/v1"] = fixture.discovery("discovery.k8s.io/v1", [("endpointslices", "EndpointSlice", True)])
+-        docs[KUBE_SLICE] = {
+-            "apiVersion": "discovery.k8s.io/v1", "kind": "EndpointSlice", "addressType": "IPv4",
+-            "metadata": {"name": "kubernetes", "namespace": "default",
+-                         "labels": {"kubernetes.io/service-name": "kubernetes"}},
+-            "ports": [{"name": "https", "protocol": "TCP", "port": 6443}],
+-            "endpoints": [{"addresses": [API_BACKEND], "conditions": {"ready": True}}],
+-        }
+-
+-    def render(self, expected=None, *, registry=REGISTRY, source_ca=CA, adapter=ADAPTER, tooling=TOOLING,
+-               namespace=NAMESPACE, name=NAME):
+-        values = {"adapterImage": adapter, "toolingImage": tooling,
+-                  "source": {"registry": registry, "caPEM": source_ca}}
+-        path = Path(self.work.name) / "publisher.json"
+-        path.write_text(json.dumps(values))
+-        result = subprocess.run([
+-            "helm", "template", name, str(CHART), "-n", namespace, "--kubeconfig", str(self.kubeconfig),
+-            "--dry-run=server", "--disable-openapi-validation", "-f", str(path),
+-        ], text=True, capture_output=True, timeout=15)
+-        if expected is not None:
+-            self.assertNotEqual(result.returncode, 0)
+-            self.assertIn(expected, result.stderr)
+-            return {}
+-        self.assertEqual(result.returncode, 0, result.stderr)
+-        return {(item["kind"], item["metadata"]["name"]): item for item in yaml.safe_load_all(result.stdout) if item}
+-
+-    def test_server_mounts_only_the_projected_identity_and_its_mtls_profile(self):
+-        docs = self.render()
+-        self.assertEqual(set(docs), {
+-            ("ConfigMap", NAME + "-config"), ("ServiceAccount", NAME), ("Role", NAME), ("RoleBinding", NAME),
+-            ("Deployment", NAME), ("Service", NAME), ("NetworkPolicy", NAME), ("NetworkPolicy", NAME + "-worker"),
+-        })
+-        self.assertTrue(all(doc["metadata"]["namespace"] == NAMESPACE for doc in docs.values()))
+-        self.assertTrue(all("helm.sh/hook" not in doc["metadata"].get("annotations", {}) for doc in docs.values()))
+-        self.assertFalse([p for p in self.server.requests if "secrets" in p.split("/")])
+-        config = docs["ConfigMap", NAME + "-config"]
+-        self.assertIs(config["immutable"], True)
+-        self.assertEqual(set(config["data"]), {"source-ca.crt", "server.json"})
+-        self.assertEqual(config["data"]["source-ca.crt"], CA)
+-        self.assertEqual(json.loads(config["data"]["server.json"]), {
+-            "registry": REGISTRY, "apiEndpoint": f"{API_BACKEND}:6443", "adapterImage": ADAPTER, "toolingImage": TOOLING,
+-        })
+-        self.assertIs(docs["ServiceAccount", NAME]["automountServiceAccountToken"], False)
+-        deployed = docs["Deployment", NAME]["spec"]
+-        labels = {"app.kubernetes.io/name": NAME}
+-        self.assertEqual(deployed["selector"], {"matchLabels": labels})
+-        self.assertEqual(deployed["template"]["metadata"]["labels"], labels)
+-        self.assertEqual(deployed["template"]["metadata"]["annotations"]["vault.hashicorp.com/agent-inject"], "false")
+-        pod = deployed["template"]["spec"]
+-        self.assertEqual(pod["serviceAccountName"], NAME)
+-        self.assertIs(pod["automountServiceAccountToken"], False)
+-        self.assertIs(pod["enableServiceLinks"], False)
+-        self.assertNotIn("initContainers", pod)
+-        self.assertEqual(pod["securityContext"], {
+-            "runAsNonRoot": True, "runAsUser": 65532, "runAsGroup": 65532, "fsGroup": 65532,
+-            "seccompProfile": {"type": "RuntimeDefault"},
+-        })
+-        self.assertEqual(len(pod["containers"]), 1)
+-        server = pod["containers"][0]
+-        self.assertEqual((server["image"], server["args"]), (ADAPTER, [NAME]))
+-        self.assertEqual(server["ports"], [{"name": "https", "containerPort": 9443, "protocol": "TCP"}])
+-        self.assertEqual(server["readinessProbe"], {"tcpSocket": {"port": "https"}})
+-        self.assertEqual(server["securityContext"], {
+-            "allowPrivilegeEscalation": False, "readOnlyRootFilesystem": True, "capabilities": {"drop": ["ALL"]},
+-        })
+-        self.assertEqual(server["volumeMounts"], [
+-            {"name": name, "mountPath": f"/inputs/{name}", "readOnly": True}
+-            for name in ("config", "kubernetes", "tls", "client")
+-        ])
+-        volumes = {volume["name"]: volume for volume in pod["volumes"]}
+-        self.assertEqual(set(volumes), {"config", "kubernetes", "tls", "client"})
+-        self.assertEqual(volumes["config"]["configMap"]["items"], [{"key": "server.json", "path": "server.json"}])
+-        self.assertEqual(volumes["kubernetes"]["projected"], {"defaultMode": 0o440, "sources": [
+-            {"serviceAccountToken": {"path": "token", "expirationSeconds": 600}},
+-            {"configMap": {"name": "kube-root-ca.crt", "items": [{"key": "ca.crt", "path": "ca.crt"}]}},
+-        ]})
+-        self.assertEqual(volumes["tls"]["secret"], {
+-            "secretName": "tls-application-publisher-server", "defaultMode": 0o440,
+-            "items": [{"key": key, "path": key} for key in ("tls.crt", "tls.key")],
+-        })
+-        self.assertEqual(volumes["client"]["configMap"], {
+-            "name": "bao-certificates-trust", "defaultMode": 0o440,
+-            "items": [{"key": "application-publisher-client.ca.crt", "path": "ca.crt"}],
+-        })
+-        self.assertEqual(docs["Service", NAME]["spec"], {
+-            "type": "ClusterIP", "selector": labels,
+-            "ports": [{"name": "https", "protocol": "TCP", "port": 443, "targetPort": 9443}],
+-        })
+-
+-    def test_role_can_only_get_and_create_namespace_jobs_and_service_accounts(self):
+-        docs = self.render()
+-        self.assertEqual(docs["Role", NAME]["rules"], [
+-            {"apiGroups": ["batch"], "resources": ["jobs"], "verbs": ["get", "create"]},
+-            {"apiGroups": [""], "resources": ["serviceaccounts"], "verbs": ["get", "create"]},
+-        ])
+-        binding = docs["RoleBinding", NAME]
+-        self.assertEqual(binding["subjects"], [{"kind": "ServiceAccount", "name": NAME, "namespace": NAMESPACE}])
+-        self.assertEqual(binding["roleRef"], {"kind": "Role", "apiGroup": "rbac.authorization.k8s.io", "name": NAME})
+-
+-    def test_publisher_requires_installed_kind_identity_and_exact_api_gateway(self):
+-        message = "requires the immutable iori-kind-identity-config publication"
+-        doc = self.server.documents.pop(IDENTITY)
+-        self.render(message)
+-        self.server.documents[IDENTITY] = doc
+-        doc["immutable"] = False
+-        self.render(message)
+-        doc["immutable"] = True
+-        doc["metadata"]["annotations"]["meta.helm.sh/release-name"] = "unrelated"
+-        self.render(message)
+-        doc["metadata"]["annotations"]["meta.helm.sh/release-name"] = "iori-kind-identity"
+-        original = json.loads(doc["data"]["config.json"])
+-        for field, value in [("version", 2), ("apiServiceIp", "10.96.0.9"),
+-                             ("apiEndpointIp", "10.244.0.1"), ("apiEndpointPort", 443)]:
+-            with self.subTest(field=field):
+-                doc["data"]["config.json"] = json.dumps({**original, field: value})
+-                self.render("requires the published Kind API endpoint and Service to match the live cluster")
+-
+-    def test_server_network_is_limited_to_iori_and_the_published_api_backend(self):
+-        self.server.documents[KUBE_SLICE]["endpoints"] += [
+-            {"addresses": ["172.19.0.4"], "conditions": {"ready": False}},
+-            {"addresses": ["172.19.0.5"], "conditions": {"ready": True, "terminating": True}},
+-        ]
+-        policy = self.render()["NetworkPolicy", NAME]["spec"]
+-        self.assertEqual(policy, {
+-            "podSelector": {"matchLabels": {"app.kubernetes.io/name": NAME}}, "policyTypes": ["Ingress", "Egress"],
+-            "ingress": [{"from": [{
+-                "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "prt-iori"}},
+-                "podSelector": {"matchLabels": {"app.kubernetes.io/name": "iori-api", "app.kubernetes.io/instance": "iori-api"}},
+-            }], "ports": [{"protocol": "TCP", "port": 9443}]}],
+-            "egress": [
+-                {"to": [{"ipBlock": {"cidr": f"{API_BACKEND}/32"}}],
+-                 "ports": [{"protocol": "TCP", "port": 6443}]},
+-            ],
+-        })
+-        self.assertIn(IDENTITY, self.server.requests)
+-        replacement = "172.20.0.7"
+-        self.server.documents[KUBE_SLICE]["endpoints"][0]["addresses"] = [replacement]
+-        self.render("requires the published Kind API endpoint and Service to match the live cluster")
+-        identity = self.server.documents[IDENTITY]["data"]
+-        identity["config.json"] = json.dumps({**json.loads(identity["config.json"]), "apiEndpointIp": replacement})
+-        rendered = self.render()
+-        self.assertEqual(rendered["NetworkPolicy", NAME]["spec"]["egress"], [{
+-            "to": [{"ipBlock": {"cidr": f"{replacement}/32"}}], "ports": [{"protocol": "TCP", "port": 6443}],
+-        }])
+-        config = json.loads(rendered["ConfigMap", NAME + "-config"]["data"]["server.json"])
+-        self.assertEqual(config["apiEndpoint"], f"{replacement}:6443")
+-        self.assertIn(KUBE_SLICE, self.server.requests)
+-        self.assertNotIn(KUBE_SLICE.rsplit("/", 1)[0], self.server.requests)
+-
+-    def test_worker_network_restricts_bootstrap_zot_and_dns(self):
+-        worker = NAME + "-worker"
+-        policy = self.render()["NetworkPolicy", worker]["spec"]
+-        self.assertEqual(policy, {
+-            "podSelector": {"matchLabels": {"app.kubernetes.io/name": worker}},
+-            "policyTypes": ["Ingress", "Egress"], "ingress": [],
+-            "egress": [
+-                {"to": [{"ipBlock": {"cidr": "172.18.0.2/32"}}], "ports": [{"protocol": "TCP", "port": 30555}]},
+-                {"to": [{"ipBlock": {"cidr": "10.96.0.50/32"}}, {
+-                    "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "prt-zot"}},
+-                    "podSelector": {"matchLabels": {"app.kubernetes.io/name": "zot", "app.kubernetes.io/instance": "zot"}},
+-                }], "ports": [{"protocol": "TCP", "port": 5000}]},
+-                {"to": [{
+-                    "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "kube-system"}},
+-                    "podSelector": {"matchLabels": {"k8s-app": "kube-dns"}},
+-                }], "ports": [{"protocol": "UDP", "port": 53}, {"protocol": "TCP", "port": 53}]},
+-            ],
+-        })
+-
+-    def test_rejects_unpinned_images_invalid_registries_and_private_pem(self):
+-        for registry in ("bootstrap.example.test:30555", "https://172.18.0.2:30555", "172.18.0.2:0",
+-                         "172.18.0.256:30555", "172.18.0.02:30555", "172.18.0.2:30555/imports"):
+-            with self.subTest(registry=registry):
+-                self.render("must be a literal IPv4:port authority", registry=registry)
+-        self.render("with a valid port", registry="172.18.0.2:65536")
+-        self.render("requires a reachable IPv4 authority", registry="127.0.0.1:30555")
+-        self.render("separate from Kubernetes and Zot", registry="10.96.0.50:5000")
+-        self.render("separate from Kubernetes and Zot", registry="10.244.0.1:6443")
+-        self.render("separate from Kubernetes and Zot", registry=f"{API_BACKEND}:6443")
+-        self.render("pinned by SHA-256", adapter="registry.example.test/iori:latest")
+-        self.render("pinned by SHA-256", tooling="https://" + TOOLING)
+-        self.render("must contain only public PEM CA certificates", source_ca=CA +
+-                    "-----BEGIN PRIVATE KEY-----\nZmFrZQ==\n-----END PRIVATE KEY-----\n")
+-
+-    def test_requires_the_existing_bao_certificates_trust_publication(self):
+-        missing = "requires immutable prt-oci-publish/bao-certificates-trust owned by bao-certificates"
+-        trust = self.server.documents.pop(TRUST)
+-        self.render(missing)
+-        self.server.documents[TRUST] = trust
+-        trust["immutable"] = False
+-        self.render(missing)
+-        trust["immutable"] = True
+-        annotations = trust["metadata"]["annotations"]
+-        annotations["meta.helm.sh/release-name"] = "other"
+-        self.render(missing)
+-        annotations["meta.helm.sh/release-name"] = "bao-certificates"
+-        for key in TRUST_KEYS:
+-            with self.subTest(key=key):
+-                trust["data"][key] = CA + CA
+-                self.render(f"requires one public PEM certificate in bao-certificates-trust/{key}")
+-                trust["data"][key] = CA
+-
+-    def test_rejects_missing_mismatched_or_terminating_discovery(self):
+-        spec = self.server.documents[KUBE_SERVICE]["spec"]
+-        spec["clusterIP"] = "None"
+-        self.render("requires the installed default/kubernetes HTTPS ClusterIP Service")
+-        spec["clusterIP"] = "10.96.0.1"
+-        absent = "requires exactly one Ready IPv4 backend in the default/kubernetes HTTPS EndpointSlice"
+-        endpoint = self.server.documents.pop(KUBE_SLICE)
+-        self.render(absent)
+-        self.server.documents[KUBE_SLICE] = endpoint
+-        endpoint["ports"][0]["port"] = 443
+-        self.render(absent)
+-        endpoint["ports"][0]["port"] = 6443
+-        endpoint["endpoints"][0]["conditions"]["terminating"] = True
+-        self.render(absent)
+-        endpoint["endpoints"][0]["conditions"]["terminating"] = False
+-        endpoint["endpoints"].append({"addresses": ["172.19.0.3"], "conditions": {"ready": True}})
+-        self.render(absent)
+-        endpoint["endpoints"].pop()
+-        self.server.documents[ZOT_SERVICE]["spec"]["ports"][0]["port"] = 5001
+-        self.render("requires the installed prt-zot/zot TCP 5000 ClusterIP Service")
+-
+-    def test_rejects_wrong_release_or_namespace(self):
+-        expected = "requires the application-publisher release in prt-oci-publish"
+-        self.render(expected, name="other-publisher")
+-        self.render(expected, namespace="prt-iori")
+-
+-
+-if __name__ == "__main__":
+-    unittest.main()
+diff --git a/deploy/kind-mvp/prerequisites/helm/application-publisher/values.yaml b/deploy/kind-mvp/prerequisites/helm/application-publisher/values.yaml
+deleted file mode 100644
+index 02f53c7204853b7eb7bb9202a704d4696d4f9ed0..0000000000000000000000000000000000000000
+--- a/deploy/kind-mvp/prerequisites/helm/application-publisher/values.yaml
++++ /dev/null
+@@ -1,5 +0,0 @@
+-adapterImage: ""
+-toolingImage: ""
+-source:
+-  registry: ""
+-  caPEM: ""
 diff --git a/deploy/kind-mvp/prerequisites/helm/bao-agent-keys/.helmignore b/deploy/kind-mvp/prerequisites/helm/bao-agent-keys/.helmignore
 deleted file mode 100644
 index 2bfa6a4d9598cc19bdc5727afdfa5c1c4c45caa6..0000000000000000000000000000000000000000
@@ -9026,25 +9656,35 @@ index f6efe3806b758de6bc6a1d743c579fec6b97ec34..9cccd05d63e4ad58b6701f7d6d9594da
 
 -Самостоятельный чарт рассчитан на первичную установку под именем `iori-kind-certificates` в `prt-openbao`. Он создаёт те же два объекта `Certificate` и их Secret. Его hook `iori-kind-key-projection` проверяет два публичных `tls.crt` локально. Для него отключено монтирование токена ServiceAccount, сеть закрыта в обе стороны и права на Kubernetes API отсутствуют. Для продолжения этой схемы применяется [отдельный чарт `bao-certificates`](../bao-certificates/README.md#отдельный-чарт-bao-certificates). [Шаблон проверки отдельного чарта](templates/readiness.yaml).
 +Самостоятельный чарт рассчитан на первичную установку под именем `iori-kind-certificates` в `prt-openbao`. Он создаёт те же два объекта `Certificate` и их Secret. Локальная проверка двух публичных `tls.crt` выполняется с закрытой сетью и без токена ServiceAccount. Для полного профиля Kind используется последовательность родительских чартов. [Шаблон проверки отдельного чарта](templates/readiness.yaml) · [Порядок установки Kind](../../../../../docs/deployment/openbao-kind.md#последовательность-установки)
+diff --git a/deploy/kind-mvp/prerequisites/helm/launch-publisher/Chart.yaml b/deploy/kind-mvp/prerequisites/helm/launch-publisher/Chart.yaml
+deleted file mode 100644
+index 6de40a2cd02c94d658fce2269ee383bf692db0d3..0000000000000000000000000000000000000000
+--- a/deploy/kind-mvp/prerequisites/helm/launch-publisher/Chart.yaml
++++ /dev/null
+@@ -1,5 +0,0 @@
+-apiVersion: v2
+-name: launch-publisher
+-description: Seed the digest-pinned and signed Iori launch carrier into the private Zot registry
+-type: application
+-version: 0.1.0
 diff --git a/deploy/kind-mvp/prerequisites/helm/launch-publisher/README.md b/deploy/kind-mvp/prerequisites/helm/launch-publisher/README.md
-index 4f1c810ec5820d78e3b4b0b1939bcac30811fafa..6b33184f166a2fec20d0d03e2ce26e545147d6ea 100644
+deleted file mode 100644
+index 4f1c810ec5820d78e3b4b0b1939bcac30811fafa..0000000000000000000000000000000000000000
 --- a/deploy/kind-mvp/prerequisites/helm/launch-publisher/README.md
-+++ b/deploy/kind-mvp/prerequisites/helm/launch-publisher/README.md
-@@ -1,37 +1,13 @@
- # Публикация служебного образа Iori в Zot
-
++++ /dev/null
+@@ -1,37 +0,0 @@
+-# Публикация служебного образа Iori в Zot
+-
 -В [порядке установки Kind](../../../../../docs/deployment/openbao-kind.md#последовательность-установки) Job `iori-launch-publisher` входит в чарт `iori-zot` в `prt-zot`. Helm выполняет его в ходе `post-install` и удаляет при успешном завершении. Результат публикации можно проверить по открытой квитанции. Установочные Job, за которыми следит сценарий Pod admin, учитываются отдельно.
-+Релиз `zot` резервирует ConfigMap `prt-zot/iori-launch-publisher` для открытой квитанции и объявляет ожидаемый `carrierDigest`. Постоянный контроллер `application-publisher` из `prt-oci-publish` сверяет исходный образ, публикацию и подпись. Готовность релиза издателя подтверждает этот результат до установки Iori. [Последовательность установки Kind](../../../../../docs/deployment/openbao-kind.md#последовательность-установки) · [Резерв квитанции Zot](../../../../platform/zot/templates/publish.yaml)
-
- ## Что получает издатель
-
+-
+-## Что получает издатель
+-
 -В чарт передаются закреплённые ссылки `adapterImage` и `toolingImage` и отдельно `carrierDigest` вида `sha256:…`. Kubelet загружает образы адаптера и инструментов Skopeo и Cosign. Служебный образ `iori-launch-init` уже входит в проверенный архив. На узле Kind отдельный том подключает только каталог `oci/iori-launch-init`, в контейнере `publisher` он доступен по пути `/inputs/carrier`. Оба монтирования разрешают только чтение. Для вложенных монтирований нужен [режим recursiveReadOnly](https://kubernetes.io/docs/concepts/storage/volumes/#recursive-read-only-mounts) в Linux и контейнерной среде. Сохраните каталог распакованного пакета на всё время жизни узла.
 -
 -Издатель сверяет манифест Linux/amd64 с `carrierDigest`, проверяет размеры и SHA-256 конфигурации и слоя. Skopeo читает `oci:/inputs/carrier:iori-launch-init` и сохраняет digest при копировании в `zot.prt-zot.svc.cluster.local:5000/iori/system/iori-launch-init`. Политика копирования допускает только этот каталог. При ошибке установки проверьте контрольные суммы файлов пакета и доступность тома для UID 65532. Повторного скачивания служебного образа из сети нет. На уровне Pod политикой исходящего трафика разрешены только Kubernetes API, DNS и внутренний Zot.
-+Закреплённый служебный образ `iori-launch-init` берётся из каталога `oci/iori-launch-init` проверенного пакета. В Kind этот каталог доступен издателю в `/inputs/carrier` с рекурсивным монтированием только для чтения. Сохраните распакованный каталог на время жизни узла. Издатель сверяет Linux/amd64, `carrierDigest`, размеры и SHA-256 конфигурации и слоя. Затем Skopeo копирует `oci:/inputs/carrier:iori-launch-init` с сохранением digest по адресу `zot.prt-zot.svc.cluster.local:5000/iori/system/iori-launch-init`. При ошибке проверьте контрольные суммы файлов пакета и доступность тома для UID 65532. [Проверка и копирование образа](../../../../../internal/kindpublisher/publisher.go)
-
- ## Кто подписывает образ
-
+-
+-## Кто подписывает образ
+-
 -Релиз `zot` запрашивает через cert-manager сертификат
 -`tls-iori-launch-publisher-signer` у OpenBao `pki-image-signing/sign/launch-publisher`.
 -Закрытый ключ поступает из Secret `tls-launch-publisher`.
@@ -9066,12 +9706,455 @@ index 4f1c810ec5820d78e3b4b0b1939bcac30811fafa..6b33184f166a2fec20d0d03e2ce26e54
 -`prt-zot/iori-launch-publisher`. ConfigMap содержит `carrier-image`,
 -`publisher-public.pem`, `publisher-key.sha256` и `signature-bundle.json`.
 -При повторе Job подтверждает уже запечатанную публикацию и сохранённую подпись.
-+В `prt-oci-publish` cert-manager выпускает `tls-iori-launch-publisher-signer` у OpenBao `pki-image-signing/sign/launch-publisher`. Основной контейнер `application-publisher` монтирует закрытый ключ из Secret `tls-launch-publisher`. Издатель сверяет назначение `CodeSigning` и цепочку от `image-signing` до корня Kind. Для подписи Cosign он использует проверенный ключ ECDSA P-256 и временную рабочую копию. `stage-adapter` монтирует только том с исполняемым файлом. Удостоверение Zot издателя ограничено одним репозиторием launcher. [Монтирования и сетевые ограничения](../../../../platform/oci-publish/templates/publisher.yaml)
-
+-
 -Этот Job удостоверяет только платформенный carrier. Для образов приложений
 -нужен [отдельный издатель](../application-publisher/README.md). Политика
 -приёма workload проверяет подпись каждого вида образов своим публичным ключом.
-+Контроллер сверяет исходный и опубликованный digest, подписывает точный адрес Zot и перечитывает OCI-подпись. Cosign проверяет Sigstore Bundle v0.3 ключом из сертификата. Только после сверки контроллер запечатывает `prt-zot/iori-launch-publisher` с полями `carrier-image`, `publisher-public.pem`, `publisher-key.sha256` и `signature-bundle.json`. При повторном запуске он проверяет сохранённую квитанцию, опубликованный образ и подпись. Подписант образов приложений использует отдельный ключ. [Цикл сверки](../../../../../cmd/iori-adapter/application_publisher.go) · [Издатель образов приложений](../application-publisher/README.md)
+diff --git a/deploy/kind-mvp/prerequisites/helm/launch-publisher/templates/publish.yaml b/deploy/kind-mvp/prerequisites/helm/launch-publisher/templates/publish.yaml
+deleted file mode 100644
+index 6a280dc5d221fb12facee273eb14774d62204ebf..0000000000000000000000000000000000000000
+--- a/deploy/kind-mvp/prerequisites/helm/launch-publisher/templates/publish.yaml
++++ /dev/null
+@@ -1,287 +0,0 @@
+-{{- $name := "iori-launch-publisher" -}}
+-{{- $signer := "tls-launch-publisher" -}}
+-{{- $signerTrust := "bao-certificates-trust" -}}
+-{{- $namespace := "prt-zot" -}}
+-{{- if not (and .Release.IsInstall (eq .Release.Name $name) (eq .Release.Namespace $namespace)) -}}
+-  {{- fail "Carrier publication requires a fresh iori-launch-publisher release in prt-zot" -}}
+-{{- end -}}
+-{{- $adapter := required "launch-publisher.adapterImage is required" .Values.adapterImage -}}
+-{{- $tooling := required "launch-publisher.toolingImage is required" .Values.toolingImage -}}
+-{{- range list $adapter $tooling -}}
+-  {{- if not (regexMatch `^[^@[:space:]]+@sha256:[a-f0-9]{64}$` .) -}}
+-    {{- fail "launch-publisher adapter and tooling images must be pinned by digest" -}}
+-  {{- end -}}
+-{{- end -}}
+-{{- $source := required "launch-publisher.source.image is required" .Values.source.image -}}
+-{{- if not (regexMatch `^[a-z0-9.-]+:[1-9][0-9]{0,4}/iori/iori-launch-init@sha256:[a-f0-9]{64}$` $source) -}}
+-  {{- fail "launch-publisher requires the exact digest-pinned carrier in a trusted bootstrap OCI registry" -}}
+-{{- end -}}
+-{{- $authority := first (splitList "/" $source) -}}
+-{{- $host := first (splitList ":" $authority) -}}
+-{{- $sourcePort := last (splitList ":" $authority) | int -}}
+-{{- if or (eq $authority "zot.prt-zot.svc.cluster.local:5000") (gt $sourcePort 65535) -}}
+-  {{- fail "launch-publisher requires a separate bootstrap registry and a valid TLS port" -}}
+-{{- end -}}
+-{{- $sourceIP := required "launch-publisher.source.ip requires the bootstrap registry's egress IP" .Values.source.ip -}}
+-{{- $ipv4 := `^((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])$` -}}
+-{{- $sourceIsIP := regexMatch $ipv4 $host -}}
+-{{- if and (regexMatch `^[0-9.]+$` $host) (not $sourceIsIP) -}}
+-  {{- fail "launch-publisher requires a valid IPv4 address in the bootstrap registry reference" -}}
+-{{- end -}}
+-{{- if and $sourceIsIP (ne $host $sourceIP) -}}
+-  {{- fail "launch-publisher.source.ip must match the literal registry IP in source.image" -}}
+-{{- end -}}
+-{{- $sourceCA := required "launch-publisher.source.caPEM is required" .Values.source.caPEM -}}
+-{{- $certificatePEM := `-----BEGIN CERTIFICATE-----\r?\n([A-Za-z0-9+/=]+\r?\n)+-----END CERTIFICATE-----` -}}
+-{{- if not (regexMatch (printf `^(%s[ \t\r\n]*)+$` $certificatePEM) (trim $sourceCA)) -}}
+-  {{- fail "launch-publisher.source.caPEM must contain the bootstrap registry's public PEM CA" -}}
+-{{- end -}}
+-{{- $trust := lookup "v1" "ConfigMap" $namespace $signerTrust | default dict -}}
+-{{- $metadata := $trust.metadata | default dict -}}
+-{{- if not (and $trust.immutable (eq $metadata.name $signerTrust) (eq $metadata.namespace $namespace)
+-                (not $metadata.deletionTimestamp) (empty $metadata.ownerReferences) (empty $trust.binaryData)
+-                (eq (dig "labels" "app.kubernetes.io/managed-by" "" $metadata) "Helm")
+-                (eq (dig "annotations" "meta.helm.sh/release-name" "" $metadata) "bao-certificates")
+-                (eq (dig "annotations" "meta.helm.sh/release-namespace" "" $metadata) $namespace)) -}}
+-  {{- fail "launch-publisher requires immutable prt-zot/bao-certificates-trust owned by bao-certificates" -}}
+-{{- end -}}
+-{{- range $key := list "root.crt" "image-signing.ca.crt" -}}
+-  {{- if not (regexMatch (printf `^%s$` $certificatePEM) (get ($trust.data | default dict) $key | trim)) -}}
+-    {{- fail (printf "launch-publisher requires one public PEM certificate in bao-certificates-trust/%s" $key) -}}
+-  {{- end -}}
+-{{- end -}}
+-{{- $zotCA := lookup "v1" "ConfigMap" $namespace "zot-ca" -}}
+-{{- if not (and $zotCA (not $zotCA.metadata.deletionTimestamp) (get ($zotCA.data | default dict) "ca.crt")) -}}
+-  {{- fail "launch-publisher requires the installed public Zot CA" -}}
+-{{- end -}}
+-{{- $kube := lookup "v1" "Service" "default" "kubernetes" -}}
+-{{- $apiIP := dig "spec" "clusterIP" "" $kube -}}
+-{{- $apiPort := 0 -}}
+-{{- range (dig "spec" "ports" (list) $kube) -}}
+-  {{- if and (eq .name "https") (eq (int .port) 443) (eq .protocol "TCP") -}}
+-    {{- $apiPort = int .targetPort -}}
+-  {{- end -}}
+-{{- end -}}
+-{{- if not (and $apiIP (gt $apiPort 0)) -}}
+-  {{- fail "launch-publisher requires the installed default/kubernetes HTTPS Service" -}}
+-{{- end -}}
+-{{- $apiBackends := dict -}}
+-{{- $slices := lookup "discovery.k8s.io/v1" "EndpointSlice" "default" "" -}}
+-{{- range $slices.items -}}
+-  {{- if and (eq (dig "metadata" "labels" "kubernetes.io/service-name" "" .) "kubernetes") (not .metadata.deletionTimestamp) -}}
+-    {{- $validPort := false -}}
+-    {{- range .ports -}}
+-      {{- if and (eq .name "https") (eq .protocol "TCP") (eq (int .port) $apiPort) -}}
+-        {{- $validPort = true -}}
+-      {{- end -}}
+-    {{- end -}}
+-    {{- if $validPort -}}
+-      {{- range .endpoints -}}
+-        {{- if and (dig "conditions" "ready" false .) (not (dig "conditions" "terminating" false .)) -}}
+-          {{- range .addresses -}}
+-            {{- $_ := set $apiBackends . $apiPort -}}
+-          {{- end -}}
+-        {{- end -}}
+-      {{- end -}}
+-    {{- end -}}
+-  {{- end -}}
+-{{- end -}}
+-{{- if ne (len $apiBackends) 1 -}}
+-  {{- fail "launch-publisher requires exactly one Ready Kubernetes Service backend" -}}
+-{{- end -}}
+-{{- $zot := lookup "v1" "Service" $namespace "zot" -}}
+-{{- $zotIP := dig "spec" "clusterIP" "" $zot -}}
+-{{- if not $zotIP -}}
+-  {{- fail "launch-publisher requires the installed prt-zot/zot Service" -}}
+-{{- end -}}
+-{{- $targets := list (dict "ip" $sourceIP "port" $sourcePort) (dict "ip" $apiIP "port" 443)
+-                      (dict "ip" (first (keys $apiBackends)) "port" $apiPort) (dict "ip" $zotIP "port" 5000) -}}
+-{{- $egress := list -}}
+-{{- range $target := $targets -}}
+-  {{- $bits := 32 -}}
+-  {{- if and (contains ":" $target.ip) (regexMatch `^[0-9a-f:]+$` $target.ip) -}}
+-    {{- $bits = 128 -}}
+-  {{- else if not (regexMatch $ipv4 $target.ip) -}}
+-    {{- fail "launch-publisher egress pins must be literal IP addresses" -}}
+-  {{- end -}}
+-  {{- $egress = append $egress (dict "to" (list (dict "ipBlock" (dict "cidr" (printf "%s/%d" $target.ip $bits))))
+-      "ports" (list (dict "protocol" "TCP" "port" $target.port))) -}}
+-{{- end }}
+-apiVersion: v1
+-kind: ConfigMap
+-metadata:
+-  name: {{ $name }}
+-  namespace: {{ $namespace }}
+-  labels:
+-    app.kubernetes.io/managed-by: Helm
+-  annotations:
+-    meta.helm.sh/release-name: {{ $name }}
+-    meta.helm.sh/release-namespace: {{ $namespace }}
+----
+-apiVersion: v1
+-kind: ConfigMap
+-metadata:
+-  name: {{ $name }}-config
+-  namespace: {{ $namespace }}
+-immutable: true
+-data:
+-  install.json: {{ dict "version" 1 "action" "install-binary" | mustToJson | quote }}
+-  publish.json: {{ dict "version" 1 "action" "publish" "source" $source "apiServiceIp" $apiIP | mustToJson | quote }}
+-  source-ca.crt: {{ $sourceCA | quote }}
+----
+-apiVersion: v1
+-kind: ServiceAccount
+-metadata:
+-  name: {{ $name }}
+-  namespace: {{ $namespace }}
+-automountServiceAccountToken: false
+----
+-apiVersion: rbac.authorization.k8s.io/v1
+-kind: Role
+-metadata:
+-  name: {{ $name }}
+-  namespace: {{ $namespace }}
+-rules:
+-  - apiGroups: [""]
+-    resources: [configmaps]
+-    resourceNames: [{{ $name }}]
+-    verbs: [get, patch]
+----
+-apiVersion: rbac.authorization.k8s.io/v1
+-kind: RoleBinding
+-metadata:
+-  name: {{ $name }}
+-  namespace: {{ $namespace }}
+-subjects:
+-  - {kind: ServiceAccount, name: {{ $name }}, namespace: {{ $namespace }}}
+-roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $name }}}
+----
+-apiVersion: networking.k8s.io/v1
+-kind: NetworkPolicy
+-metadata:
+-  name: {{ $name }}
+-  namespace: {{ $namespace }}
+-spec:
+-  podSelector:
+-    matchLabels: {app.kubernetes.io/name: {{ $name }}}
+-  policyTypes: [Ingress, Egress]
+-  ingress: []
+-  egress:
+-    {{- $egress | toYaml | nindent 4 }}
+-    - to:
+-        - podSelector:
+-            matchLabels: {app.kubernetes.io/name: zot, app.kubernetes.io/instance: zot}
+-      ports: [{protocol: TCP, port: 5000}]
+-    - to:
+-        - namespaceSelector:
+-            matchLabels: {kubernetes.io/metadata.name: kube-system}
+-          podSelector:
+-            matchLabels: {k8s-app: kube-dns}
+-      ports: [{protocol: UDP, port: 53}, {protocol: TCP, port: 53}]
+----
+-apiVersion: batch/v1
+-kind: Job
+-metadata:
+-  name: {{ $name }}
+-  namespace: {{ $namespace }}
+-  annotations:
+-    helm.sh/hook: post-install
+-    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+-spec:
+-  activeDeadlineSeconds: 540
+-  backoffLimit: 2
+-  template:
+-    metadata:
+-      labels: {app.kubernetes.io/name: {{ $name }}}
+-    spec:
+-      serviceAccountName: {{ $name }}
+-      automountServiceAccountToken: false
+-      enableServiceLinks: false
+-      restartPolicy: Never
+-      {{- if not $sourceIsIP }}
+-      hostAliases:
+-        - {ip: {{ $sourceIP | quote }}, hostnames: [{{ $host | quote }}]}
+-      {{- end }}
+-      nodeSelector: {kubernetes.io/os: linux, kubernetes.io/arch: amd64}
+-      securityContext:
+-        runAsNonRoot: true
+-        runAsUser: 65532
+-        runAsGroup: 65532
+-        fsGroup: 65532
+-        seccompProfile: {type: RuntimeDefault}
+-      {{- with .Values.imagePullSecrets }}
+-      imagePullSecrets: {{ . | toYaml | nindent 8 }}
+-      {{- end }}
+-      initContainers:
+-        - name: stage-adapter
+-          image: {{ $adapter | quote }}
+-          args: [kind-publisher, --config, /inputs/config/install.json]
+-          securityContext:
+-            allowPrivilegeEscalation: false
+-            readOnlyRootFilesystem: true
+-            capabilities: {drop: [ALL]}
+-          volumeMounts:
+-            - {name: config, mountPath: /inputs/config, readOnly: true}
+-            - {name: work, mountPath: /work}
+-      containers:
+-        - name: publisher
+-          image: {{ $tooling | quote }}
+-          command: [/work/iori-adapter]
+-          args: [kind-publisher, --config, /inputs/config/publish.json]
+-          securityContext:
+-            allowPrivilegeEscalation: false
+-            readOnlyRootFilesystem: true
+-            capabilities: {drop: [ALL]}
+-          resources:
+-            requests: {cpu: 50m, memory: 128Mi}
+-            limits: {cpu: 500m, memory: 384Mi}
+-          volumeMounts:
+-            - {name: config, mountPath: /inputs/config, readOnly: true}
+-            - {name: source-ca, mountPath: /inputs/source, readOnly: true}
+-            - {name: zot-ca, mountPath: /inputs/zot, readOnly: true}
+-            - {name: signer, mountPath: /inputs/signer, readOnly: true}
+-            - {name: signer-trust, mountPath: /inputs/signer-trust, readOnly: true}
+-            - {name: zot-identity, mountPath: /inputs/zot-identity, readOnly: true}
+-            - {name: kubernetes, mountPath: /inputs/kubernetes, readOnly: true}
+-            - {name: work, mountPath: /work}
+-      volumes:
+-        - name: config
+-          configMap:
+-            name: {{ $name }}-config
+-            defaultMode: 0440
+-            items: [{key: install.json, path: install.json}, {key: publish.json, path: publish.json}]
+-        - name: source-ca
+-          configMap:
+-            name: {{ $name }}-config
+-            items: [{key: source-ca.crt, path: ca.crt}]
+-        - name: zot-ca
+-          configMap:
+-            name: zot-ca
+-            items: [{key: ca.crt, path: ca.crt}]
+-        - name: signer
+-          secret:
+-            secretName: {{ $signer }}
+-            defaultMode: 0440
+-            items: [{key: tls.key, path: tls.key}, {key: tls.crt, path: tls.crt}]
+-        - name: signer-trust
+-          configMap:
+-            name: {{ $signerTrust }}
+-            items: [{key: root.crt, path: root.crt}, {key: image-signing.ca.crt, path: ca.crt}]
+-        - name: zot-identity
+-          projected:
+-            defaultMode: 0440
+-            sources:
+-              - serviceAccountToken:
+-                  path: token
+-                  audience: https://zot.prt-zot.svc.cluster.local:5000/platform-publisher
+-                  expirationSeconds: 600
+-        - name: kubernetes
+-          projected:
+-            defaultMode: 0440
+-            sources:
+-              - serviceAccountToken: {path: token, expirationSeconds: 600}
+-              - configMap:
+-                  name: kube-root-ca.crt
+-                  items: [{key: ca.crt, path: ca.crt}]
+-        - name: work
+-          emptyDir: {medium: Memory, sizeLimit: 256Mi}
+diff --git a/deploy/kind-mvp/prerequisites/helm/launch-publisher/tests/render.py b/deploy/kind-mvp/prerequisites/helm/launch-publisher/tests/render.py
+deleted file mode 100644
+index 5c7e27b301df2a885f5fab46835d1875f8b287bc..0000000000000000000000000000000000000000
+--- a/deploy/kind-mvp/prerequisites/helm/launch-publisher/tests/render.py
++++ /dev/null
+@@ -1,133 +0,0 @@
+-#!/usr/bin/env python3
+-"""Check the carrier publisher's cert-manager and Zot authorities."""
+-
+-import json
+-from pathlib import Path
+-import subprocess
+-import sys
+-import unittest
+-
+-import yaml
+-
+-PREREQUISITES = Path(__file__).resolve().parents[3]
+-sys.path.insert(0, str(Path(__file__).resolve().parents[5] / "iori" / "tests"))
+-import proxy as fixture
+-
+-
+-CHART = Path(__file__).resolve().parents[1]
+-NAME = "iori-launch-publisher"
+-NAMESPACE = "prt-zot"
+-SIGNER = "tls-launch-publisher"
+-SOURCE = "bootstrap.fixture.test:5055/iori/iori-launch-init@sha256:" + "b" * 64
+-AUDIENCE = "https://zot.prt-zot.svc.cluster.local:5000/platform-publisher"
+-CA = "-----BEGIN CERTIFICATE-----\nZml4dHVyZQ==\n-----END CERTIFICATE-----\n"
+-TRUST_PATH = "/api/v1/namespaces/prt-zot/configmaps/bao-certificates-trust"
+-
+-
+-class LaunchPublisherRenderTest(unittest.TestCase):
+-    @classmethod
+-    def setUpClass(cls):
+-        fixture.ProxyRenderTests.setUpClass.__func__(cls)
+-
+-    def setUp(self):
+-        self.server.documents = fixture.kube_documents()
+-        self.server.requests = []
+-        docs = self.server.documents
+-        docs[TRUST_PATH] = {"apiVersion": "v1", "kind": "ConfigMap", "immutable": True, "metadata": {
+-            "name": "bao-certificates-trust", "namespace": NAMESPACE,
+-            "labels": {"app.kubernetes.io/managed-by": "Helm"},
+-            "annotations": {"meta.helm.sh/release-name": "bao-certificates", "meta.helm.sh/release-namespace": NAMESPACE},
+-        }, "data": {"root.crt": CA, "image-signing.ca.crt": CA}}
+-        docs["/api/v1/namespaces/default/services/kubernetes"] = {
+-            "apiVersion": "v1", "kind": "Service", "metadata": {"namespace": "default", "name": "kubernetes"},
+-            "spec": {"clusterIP": "10.96.0.1", "ports": [{"name": "https", "protocol": "TCP", "port": 443, "targetPort": 6443}]},
+-        }
+-        docs["/api/v1/namespaces/prt-zot/services/zot"] = {
+-            "apiVersion": "v1", "kind": "Service", "metadata": {"namespace": "prt-zot", "name": "zot"},
+-            "spec": {"clusterIP": "10.96.0.50"},
+-        }
+-        group = {"groupVersion": "discovery.k8s.io/v1", "version": "v1"}
+-        docs["/apis"]["groups"].append({"name": "discovery.k8s.io", "versions": [group], "preferredVersion": group})
+-        docs["/apis/discovery.k8s.io/v1"] = fixture.discovery("discovery.k8s.io/v1", [("endpointslices", "EndpointSlice", True)])
+-        docs["/apis/discovery.k8s.io/v1/namespaces/default/endpointslices"] = {
+-            "apiVersion": "discovery.k8s.io/v1", "kind": "EndpointSliceList",
+-            "items": [{
+-                "metadata": {"name": "kubernetes-ab", "labels": {"kubernetes.io/service-name": "kubernetes"}},
+-                "addressType": "IPv4", "ports": [{"name": "https", "protocol": "TCP", "port": 6443}],
+-                "endpoints": [{"addresses": ["172.19.0.2"], "conditions": {"ready": True}}],
+-            }],
+-        }
+-
+-    def render(self, source=SOURCE, expected=None, *, source_ip="172.30.251.17", source_ca=CA):
+-        values = {
+-            "adapterImage": fixture.IMAGE, "toolingImage": fixture.IMAGE.replace("iori-adapter", "tooling"),
+-            "source": {"image": source, "ip": source_ip, "caPEM": source_ca},
+-        }
+-        path = Path(self.work.name) / "publisher.json"
+-        path.write_text(json.dumps(values))
+-        command = [
+-            "helm", "template", NAME, str(CHART), "-n", NAMESPACE, "--kubeconfig", str(self.kubeconfig),
+-            "--dry-run=server", "--disable-openapi-validation", "-f", str(path),
+-        ]
+-        result = subprocess.run(command, text=True, capture_output=True, timeout=15)
+-        if expected is not None:
+-            self.assertNotEqual(result.returncode, 0)
+-            self.assertIn(expected, result.stderr)
+-            return {}
+-        self.assertEqual(result.returncode, 0, result.stderr)
+-        return {(item["kind"], item["metadata"]["name"]): item for item in yaml.safe_load_all(result.stdout) if item}
+-
+-    def test_hook_mounts_the_issued_signer_and_the_two_public_certificates(self):
+-        docs = self.render()
+-        self.assertFalse({"Issuer", "Certificate", "Secret"} & {kind for kind, _ in docs})
+-        self.assertFalse([path for path in self.server.requests if "secrets" in path.split("/")])
+-        job = docs["Job", NAME]
+-        self.assertEqual(job["metadata"]["annotations"]["helm.sh/hook"], "post-install")
+-        pod = job["spec"]["template"]["spec"]
+-        self.assertEqual(pod["serviceAccountName"], NAME)
+-        self.assertFalse(pod["automountServiceAccountToken"])
+-        self.assertEqual(pod["hostAliases"], [{"ip": "172.30.251.17", "hostnames": ["bootstrap.fixture.test"]}])
+-        self.assertEqual(pod["containers"][0]["command"], ["/work/iori-adapter"])
+-        self.assertNotIn("signer", {mount["name"] for mount in pod["initContainers"][0]["volumeMounts"]})
+-        volumes = {volume["name"]: volume for volume in pod["volumes"]}
+-        self.assertEqual(volumes["work"]["emptyDir"]["medium"], "Memory")
+-        self.assertEqual(volumes["signer"]["secret"]["secretName"], SIGNER)
+-        self.assertEqual(volumes["signer-trust"]["configMap"], {
+-            "name": "bao-certificates-trust",
+-            "items": [{"key": "root.crt", "path": "root.crt"}, {"key": "image-signing.ca.crt", "path": "ca.crt"}],
+-        })
+-        self.assertEqual(volumes["zot-identity"]["projected"]["sources"][0]["serviceAccountToken"]["audience"], AUDIENCE)
+-        self.assertEqual(docs["Role", NAME]["rules"], [
+-            {"apiGroups": [""], "resources": ["configmaps"], "resourceNames": [NAME], "verbs": ["get", "patch"]},
+-        ])
+-        self.assertNotIn("data", docs["ConfigMap", NAME])
+-
+-    def test_literal_source_ip_is_pinned_as_egress_without_a_hostname_alias(self):
+-        source = SOURCE.replace("bootstrap.fixture.test:5055", "172.18.0.2:30555")
+-        docs = self.render(source, source_ip="172.18.0.2")
+-        self.assertNotIn("hostAliases", docs["Job", NAME]["spec"]["template"]["spec"])
+-        self.assertIn({"to": [{"ipBlock": {"cidr": "172.18.0.2/32"}}], "ports": [{"protocol": "TCP", "port": 30555}]},
+-                      docs["NetworkPolicy", NAME]["spec"]["egress"])
+-        self.render(source, expected="source.ip must match the literal registry IP")
+-
+-    def test_needs_the_exact_public_signing_authority(self):
+-        self.server.documents[TRUST_PATH]["data"]["image-signing.ca.crt"] += CA
+-        self.render(expected="requires one public PEM certificate in bao-certificates-trust/image-signing.ca.crt")
+-        key = "-----BEGIN PRIVATE KEY-----\nZmFrZQ==\n-----END PRIVATE KEY-----\n"
+-        self.render(expected="source.caPEM must contain the bootstrap registry's public PEM CA", source_ca=CA + key)
+-
+-    def test_requires_pinned_upstream_and_scopes_zot_write_to_carrier(self):
+-        self.render(SOURCE.split("@")[0] + ":latest", expected="requires the exact digest-pinned carrier")
+-        overlay = yaml.safe_load((PREREQUISITES / "zot-workload-identity.yaml").read_text())
+-        registry = json.loads(overlay["configFiles"]["config.json"])["http"]
+-        publisher = next(item for item in registry["auth"]["bearer"]["oidc"] if item["audiences"] == [AUDIENCE])
+-        checks = [item["expression"] for item in publisher["claimMapping"]["validations"]]
+-        self.assertIn("claims.sub == 'system:serviceaccount:prt-zot:iori-launch-publisher'", checks)
+-        policies = registry["accessControl"]["repositories"]
+-        selected = {repository for repository, policy in policies.items()
+-                    if any("iori-platform-publisher" in scope.get("groups", []) for scope in policy.get("policies", []))}
+-        self.assertEqual(selected, {"iori/system/iori-launch-init"})
+-
+-
+-if __name__ == "__main__":
+-    unittest.main()
+diff --git a/deploy/kind-mvp/prerequisites/helm/launch-publisher/values.yaml b/deploy/kind-mvp/prerequisites/helm/launch-publisher/values.yaml
+deleted file mode 100644
+index 13fdd4e44a2cab9e4a8cdcdd72392f47a7615962..0000000000000000000000000000000000000000
+--- a/deploy/kind-mvp/prerequisites/helm/launch-publisher/values.yaml
++++ /dev/null
+@@ -1,7 +0,0 @@
+-adapterImage: ""
+-toolingImage: ""
+-imagePullSecrets: []
+-source:
+-  image: ""
+-  ip: ""
+-  caPEM: ""
 diff --git a/deploy/kind-mvp/prerequisites/helm/managed-https-issuer/Chart.yaml b/deploy/kind-mvp/prerequisites/helm/managed-https-issuer/Chart.yaml
 deleted file mode 100644
 index 64c62854daa9deeec38d9192cb3ddaffcc2c3f1b..0000000000000000000000000000000000000000
@@ -14282,6 +15365,35 @@ index 2cf1c547ec62a9d346fbe99afbf8b1783ce61118..00000000000000000000000000000000
 -  installationId: iori-mvp
 -  clusterId: iori-kind
 -  stateSize: 1Gi
+diff --git a/deploy/kind-mvp/prerequisites/zot-workload-identity.md b/deploy/kind-mvp/prerequisites/zot-workload-identity.md
+index 7315818fe3a0554cdb65628c106f335ed12be870..8bd964b7dd2ed0c57fd5f6c6444df0378a1a19b7 100644
+--- a/deploy/kind-mvp/prerequisites/zot-workload-identity.md
++++ b/deploy/kind-mvp/prerequisites/zot-workload-identity.md
+@@ -1,6 +1,8 @@
+ # Zot с удостоверениями ServiceAccount в Kind
+
+-В [порядке установки Kind](../../../docs/deployment/openbao-kind.md#последовательность-установки) один релиз `zot` в `prt-zot` включает штатный чарт Zot 0.1.124, сертификаты, правила доступа и [публикацию служебного образа](helm/launch-publisher/README.md). Узел использует DNS-имя `zot.prt-zot.svc.cluster.local`, Service IP `10.96.0.50` и HTTPS на порту 5000. TLS-сертификат поступает из `tls-zot-server`. Доверенный публичный CA предоставляет Bundle `trust-zot-server`.
++В [порядке установки Kind](../../../docs/deployment/openbao-kind.md#последовательность-установки) один релиз `zot` в `prt-zot` включает штатный чарт Zot 0.1.124, сертификаты, правила доступа и профиль служебного образа. [Публикацию в Zot](../../../docs/deployment/openbao-kind.md#публикация-образов-в-zot) выполняет контроллер релиза `application-publisher`. Узел использует DNS-имя `zot.prt-zot.svc.cluster.local`, Service IP `10.96.0.50` и HTTPS на порту 5000. TLS-сертификат поступает из `tls-zot-server`. Доверенный публичный CA предоставляет Bundle `trust-zot-server`.
++
++Политику текущей установки задаёт родительский чарт `zot`. Файл `zot-workload-identity.yaml` относится к прежней установке с отдельным издателем служебного образа. Его значения несовместимы с учётной записью текущего издателя.
+
+ Для проверки Kubernetes JWT Zot читает открытые документы discovery и JWKS издателя `https://kubernetes.default.svc.cluster.local`. Их чтение разрешает стандартная роль `system:service-account-issuer-discovery`. Для HTTPS Kubernetes API используется `kube-root-ca.crt`. Чтение каталога Zot и манифестов без удостоверения запрещено.
+
+@@ -9,7 +11,7 @@
+ | Приёмка Zot | `https://zot.prt-zot.svc.cluster.local:5000/acceptance` | Только чтение `iori/system/iori-launch-init`. Релиз `zot` создаёт ServiceAccount `prt-zot/zot-acceptance` без автоматического монтирования токена. Для проверки манифеста Pod получает привязанный к нему JWT на 600 секунд. |
+ | Kubelet/runtime | `https://zot.prt-zot.svc.cluster.local:5000/runtime` | Чтение своего `iori/apps/<accountId>--<applicationId>` и платформенного `iori/system/iori-launch-init`. |
+ | Издатель приложения | `https://zot.prt-zot.svc.cluster.local:5000/publisher` | `read`, `create`, `update` своего репозитория. ServiceAccount `<accountId>--<applicationId>` принадлежит доверенному Pod в `prt-oci-publish`. |
+-| Издатель служебного образа | `https://zot.prt-zot.svc.cluster.local:5000/platform-publisher` | `read`, `create`, `update` только `iori/system/iori-launch-init`. ServiceAccount `prt-zot/iori-launch-publisher`. |
++| Издатель служебного образа | `https://zot.prt-zot.svc.cluster.local:5000/platform-publisher` | `read`, `create`, `update` только `iori/system/iori-launch-init`. ServiceAccount `prt-oci-publish/application-publisher`. |
+ | Kyverno admission | `https://zot.prt-zot.svc.cluster.local:5000/verifier` | Чтение приложений под `iori/apps/` и `iori/system/iori-launch-init`. ServiceAccount `prt-kyverno/kyverno-admission-controller`. |
+ | Читатели Iori | `https://zot.prt-zot.svc.cluster.local:5000/registry-read` | Чтение приложений под `iori/apps/` и `iori/system/iori-launch-init`. ServiceAccount `prt-iori/iori-proxy`, `prt-iori/iori-registry-owner` при отдельном запуске и `prt-iori/iori-vault-projection-reconcile`. |
+
+@@ -17,4 +19,4 @@ Kyverno, kubelet и издатели проходят штатный OCI challen
+
+ Релиз `iori-kyverno` в `prt-kyverno` включает RBAC и правила доступа к Zot. Контроллер admission использует короткоживущий JWT с назначением `/verifier`. В `credHelpers` указан точный адрес Zot. Подписи служебного образа и пользовательских образов проверяются разными открытыми ключами.
+
+-[Проверки после установки](../../../docs/deployment/openbao-kind.md#приёмка-чартов) подтверждают отказ анонимному клиенту и чтение манифеста служебного образа с ожидаемым digest по JWT. Перед регистрацией пользователя приёмка сверяет digest из `release.json` с параметрами издателя и его неизменяемой квитанцией. При доставке значений она сверяет адрес и `imageID` обоих init-контейнеров с образом во внутреннем Zot.
++[Проверки после установки](../../../docs/deployment/openbao-kind.md#приёмка-чартов) подтверждают отказ анонимному клиенту и чтение манифеста служебного образа с ожидаемым digest по JWT. Перед регистрацией пользователя приёмка сверяет digest из `release.json` с параметрами издателя и его неизменяемой квитанцией. При доставке значений она сверяет адрес, `imageID` и аргументы единственного init-контейнера `iori-launch-init`. Он устанавливает лаунчер и готовит значения за один запуск.
 diff --git a/deploy/platform/cnpg/templates/cnpg-capture-clients.yaml b/deploy/platform/cnpg/templates/cnpg-capture-clients.yaml
 index 206c6cfdf36730fe497551b32842ea66c0e6b6f6..322044b94fc3c6a6a04806d827fcd1b6d707709d 100644
 --- a/deploy/platform/cnpg/templates/cnpg-capture-clients.yaml
@@ -15520,20 +16632,39 @@ index e005e73698d3fcdfbca3bbd1f8856bb59e1f4c84..f4d4612199cdfb53733a2ec84b7c2a58
  {{ toYaml $desired }}
    {{- end -}}
 diff --git a/deploy/platform/oci-publish/templates/publisher.yaml b/deploy/platform/oci-publish/templates/publisher.yaml
-index dabfbce294114e05f5aea7f6dad11d2796e43553..34637c3b1357ec38e4e1f655d7fb50062e698e08 100644
+index dabfbce294114e05f5aea7f6dad11d2796e43553..72a90420b7a44050e6c2b2e06a239b05e203872b 100644
 --- a/deploy/platform/oci-publish/templates/publisher.yaml
 +++ b/deploy/platform/oci-publish/templates/publisher.yaml
-@@ -17,6 +17,9 @@
-     {{- fail "application-publisher adapter and tooling registries require a valid port" -}}
-   {{- end -}}
+@@ -3,19 +3,19 @@
+ {{- if not (and (eq .Release.Name $name) (eq .Release.Namespace $namespace)) -}}
+   {{- fail "Application publication requires the application-publisher release in prt-oci-publish" -}}
  {{- end -}}
-+{{- if not (hasSuffix "/iori-launch-init-publisher-tools@sha256:9175dca89d06299c41885ba7d1c20d6e7038acb91258e98ad6153a341cb38545" $tooling) -}}
-+  {{- fail "application-publisher requires the pinned launcher publication tooling image" -}}
++{{- if hasKey .Values "toolingImage" -}}
++  {{- fail "application-publisher runs only adapterImage; remove toolingImage" -}}
 +{{- end -}}
+ {{- $adapter := required "application-publisher.adapterImage is required" .Values.adapterImage -}}
+-{{- $tooling := required "application-publisher.toolingImage is required" .Values.toolingImage -}}
+ {{- $hostnamePart := `[a-z0-9]+([a-z0-9-]*[a-z0-9])?` -}}
+ {{- $repositoryPart := `[a-z0-9]+(([._]|__|-+)[a-z0-9]+)*` -}}
+ {{- $imagePattern := printf `^%s(\.%s)*(:[1-9][0-9]{0,4})?(/%s)+@sha256:[a-f0-9]{64}$` $hostnamePart $hostnamePart $repositoryPart -}}
+-{{- range $image := list $adapter $tooling -}}
+-  {{- if or (gt (len $image) 512) (not (regexMatch $imagePattern $image)) -}}
+-    {{- fail "application-publisher adapter and tooling images must be exact registry references pinned by SHA-256" -}}
+-  {{- end -}}
+-  {{- $authority := splitList ":" (first (splitList "/" $image)) -}}
+-  {{- if and (eq (len $authority) 2) (gt (int (last $authority)) 65535) -}}
+-    {{- fail "application-publisher adapter and tooling registries require a valid port" -}}
+-  {{- end -}}
++{{- if or (gt (len $adapter) 512) (not (regexMatch $imagePattern $adapter)) -}}
++  {{- fail "application-publisher adapter image must be an exact registry reference pinned by SHA-256" -}}
++{{- end -}}
++{{- $authority := splitList ":" (first (splitList "/" $adapter)) -}}
++{{- if and (eq (len $authority) 2) (gt (int (last $authority)) 65535) -}}
++  {{- fail "application-publisher adapter registry requires a valid port" -}}
+ {{- end -}}
  {{- $ipv4 := `((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])` -}}
  {{- $literalIPv4 := printf `^%s$` $ipv4 -}}
- {{- $localIP := `^(0\.|127\.|169\.254\.|22[4-9]\.|23[0-9]\.|24[0-9]\.|25[0-5]\.)` -}}
-@@ -36,7 +39,7 @@
+@@ -36,7 +36,7 @@
  {{- end -}}
 
  {{- $pki := include "iori.platform.pki" . | mustFromJson -}}
@@ -15542,7 +16673,7 @@ index dabfbce294114e05f5aea7f6dad11d2796e43553..34637c3b1357ec38e4e1f655d7fb5006
                         "application-publisher-client.ca.crt" "zot-server.ca.crt" -}}
    {{- if not (hasKey $pki $key) -}}
      {{- fail (printf "application-publisher requires one public PEM certificate from the trust-manager Bundle for %s" $key) -}}
-@@ -117,6 +120,20 @@
+@@ -117,6 +117,20 @@
  {{- end -}}
  {{- if or (eq $sourceIP $apiIP) (eq $sourceIP "10.244.0.1") (eq $sourceIP $zotIP) (and (eq $sourceIP $apiBackend) (eq $sourcePort $apiPort)) -}}
    {{- fail "application-publisher requires a bootstrap registry separate from Kubernetes and Zot" -}}
@@ -15563,16 +16694,16 @@ index dabfbce294114e05f5aea7f6dad11d2796e43553..34637c3b1357ec38e4e1f655d7fb5006
  {{- end }}
  apiVersion: v1
  kind: ConfigMap
-@@ -126,7 +143,7 @@ metadata:
+@@ -126,7 +140,7 @@ metadata:
  immutable: true
  data:
    source-ca.crt: {{ $sourceCA | quote }}
 -  server.json: {{ dict "registry" $source "apiEndpoint" (printf "%s:%d" $apiBackend $apiPort) "adapterImage" $adapter "toolingImage" $tooling | mustToJson | quote }}
-+  server.json: {{ dict "installationId" "iori-mvp" "registry" $source "apiEndpoint" (printf "%s:%d" $apiBackend $apiPort) "adapterImage" $adapter "toolingImage" $tooling "carrierDigest" $carrierDigest | mustToJson | quote }}
++  server.json: {{ dict "installationId" "iori-mvp" "registry" $source "apiEndpoint" (printf "%s:%d" $apiBackend $apiPort) "adapterImage" $adapter "carrierDigest" $carrierDigest | mustToJson | quote }}
  ---
  apiVersion: v1
  kind: ServiceAccount
-@@ -143,10 +160,10 @@ metadata:
+@@ -143,10 +157,10 @@ metadata:
  rules:
    - apiGroups: [batch]
      resources: [jobs]
@@ -15585,7 +16716,7 @@ index dabfbce294114e05f5aea7f6dad11d2796e43553..34637c3b1357ec38e4e1f655d7fb5006
  ---
  apiVersion: rbac.authorization.k8s.io/v1
  kind: RoleBinding
-@@ -166,16 +183,29 @@ spec:
+@@ -166,16 +180,29 @@ spec:
    podSelector:
      matchLabels: {app.kubernetes.io/name: {{ $name }}}
    policyTypes: [Ingress, Egress]
@@ -15619,7 +16750,7 @@ index dabfbce294114e05f5aea7f6dad11d2796e43553..34637c3b1357ec38e4e1f655d7fb5006
  ---
  apiVersion: networking.k8s.io/v1
  kind: NetworkPolicy
-@@ -211,6 +241,7 @@ metadata:
+@@ -211,6 +238,7 @@ metadata:
    namespace: {{ $namespace }}
  spec:
    replicas: 1
@@ -15627,7 +16758,7 @@ index dabfbce294114e05f5aea7f6dad11d2796e43553..34637c3b1357ec38e4e1f655d7fb5006
    selector:
      matchLabels: {app.kubernetes.io/name: {{ $name }}}
    template:
-@@ -224,32 +255,60 @@ spec:
+@@ -224,6 +252,7 @@ spec:
        serviceAccountName: {{ $name }}
        automountServiceAccountToken: false
        enableServiceLinks: false
@@ -15635,27 +16766,11 @@ index dabfbce294114e05f5aea7f6dad11d2796e43553..34637c3b1357ec38e4e1f655d7fb5006
        securityContext:
          runAsNonRoot: true
          runAsUser: 65532
-         runAsGroup: 65532
-         fsGroup: 65532
-         seccompProfile: {type: RuntimeDefault}
-+      initContainers:
-+        - name: stage-adapter
-+          image: {{ $adapter | quote }}
-+          args: [install-application-publisher]
-+          securityContext:
-+            allowPrivilegeEscalation: false
-+            readOnlyRootFilesystem: true
-+            capabilities: {drop: [ALL]}
-+          resources:
-+            requests: {cpu: 10m, memory: 32Mi}
-+            limits: {cpu: 250m, memory: 192Mi}
-+          volumeMounts:
-+            - {name: binary, mountPath: /work}
+@@ -233,22 +262,32 @@ spec:
        containers:
          - name: {{ $name }}
--          image: {{ $adapter | quote }}
-+          image: {{ $tooling | quote }}
-+          command: [/inputs/adapter/iori-adapter]
+           image: {{ $adapter | quote }}
++          command: [/iori-adapter]
            args: [application-publisher]
 -          ports: [{name: https, containerPort: 9443, protocol: TCP}]
 +          ports:
@@ -15676,7 +16791,6 @@ index dabfbce294114e05f5aea7f6dad11d2796e43553..34637c3b1357ec38e4e1f655d7fb5006
 +            requests: {cpu: 75m, memory: 192Mi}
 +            limits: {cpu: 750m, memory: 512Mi}
            volumeMounts:
-+            - {name: binary, mountPath: /inputs/adapter, readOnly: true}
              - {name: config, mountPath: /inputs/config, readOnly: true}
              - {name: kubernetes, mountPath: /inputs/kubernetes, readOnly: true}
 -            - {name: tls, mountPath: /inputs/tls, readOnly: true}
@@ -15688,14 +16802,10 @@ index dabfbce294114e05f5aea7f6dad11d2796e43553..34637c3b1357ec38e4e1f655d7fb5006
 +            - {name: carrier-signer, mountPath: /inputs/signer, readOnly: true}
 +            - {name: signer-trust, mountPath: /inputs/signer-trust, readOnly: true}
 +            - {name: zot-identity, mountPath: /inputs/zot-identity, readOnly: true}
-+            - {name: work, mountPath: /work}
        volumes:
-+        - name: binary
-+          emptyDir: {medium: Memory, sizeLimit: 128Mi}
          - name: config
            configMap:
-             name: {{ $name }}-config
-@@ -263,23 +322,49 @@ spec:
+@@ -263,23 +302,47 @@ spec:
                - configMap:
                    name: kube-root-ca.crt
                    items: [{key: ca.crt, path: ca.crt}]
@@ -15760,8 +16870,17 @@ index dabfbce294114e05f5aea7f6dad11d2796e43553..34637c3b1357ec38e4e1f655d7fb5006
 +                  path: token
 +                  audience: https://zot.prt-zot.svc.cluster.local:5000/platform-publisher
 +                  expirationSeconds: 600
-+        - name: work
-+          emptyDir: {medium: Memory, sizeLimit: 256Mi}
+diff --git a/deploy/platform/oci-publish/values.yaml b/deploy/platform/oci-publish/values.yaml
+index 12a0af7909a0e90ca449896c30ff19f19b7d60a5..68e8188b027730a9a29a66185d070d0bbb81f55e 100644
+--- a/deploy/platform/oci-publish/values.yaml
++++ b/deploy/platform/oci-publish/values.yaml
+@@ -1,6 +1,5 @@
+ certificateProfile: full
+ adapterImage: ''
+-toolingImage: ''
+ source:
+   registry: ''
+   caPEM: ''
 diff --git a/deploy/platform/openbao/templates/authorization-controller.yaml b/deploy/platform/openbao/templates/authorization-controller.yaml
 deleted file mode 100644
 index 4c6039586cd2b3f194f558b7cf80877f5d1ebd97..0000000000000000000000000000000000000000
@@ -19352,19 +20471,10 @@ index 21de1c430502ad68dbd592def3c8cf6e666cc5e2..e2d210366aaa3f4ba425285059a06660
 +  - {kind: ServiceAccount, name: openbao-platform-controller, namespace: prt-openbao}
 +roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $name }}}
 diff --git a/deploy/platform/tests/test_helm_service_checks.py b/deploy/platform/tests/test_helm_service_checks.py
-index d8b3b6fb4dcc457fdd4246296fe7fbf8c893db6c..f8dbd569329503cd1c59b69996aeccccaa129d70 100644
+index d8b3b6fb4dcc457fdd4246296fe7fbf8c893db6c..ce605c5e3ea0190c4625d464a3e1f722c275c72e 100644
 --- a/deploy/platform/tests/test_helm_service_checks.py
 +++ b/deploy/platform/tests/test_helm_service_checks.py
-@@ -24,6 +24,8 @@ REPO = Path(__file__).resolve().parents[3]
- CHECKS = acceptance.CHECKS
- VENDOR = {"openbao": {"openbao-server-test"}, "zot": {"zot-test-connection", "zot-test-connection-fails"}}
- AUDIENCE = "https://zot.prt-zot.svc.cluster.local:5000/acceptance"
-+TOOLING = ("fixture.test/iori/iori-launch-init-publisher-tools"
-+           "@sha256:9175dca89d06299c41885ba7d1c20d6e7038acb91258e98ad6153a341cb38545")
-
- sys.path.insert(0, str(REPO / "deploy/iori/tests"))
- sys.path.insert(0, str(REPO / "scripts"))
-@@ -96,13 +98,23 @@ class ServiceHooksTest(unittest.TestCase):
+@@ -96,34 +96,56 @@ class ServiceHooksTest(unittest.TestCase):
 
          cls.rendered = {}
          cls.digest = "sha256:" + "b" * 64
@@ -19382,8 +20492,7 @@ index d8b3b6fb4dcc457fdd4246296fe7fbf8c893db6c..f8dbd569329503cd1c59b69996aecccc
 -            "zot": ["--set-string", f"carrierDigest={cls.digest}", "--set-string", f"toolingImage={fixture.IMAGE}"],
 +            "openbao": ["--set-string", f"openbao.ioriAdapterImage={fixture.IMAGE}"],
 +            "zot": ["--set-string", f"carrierDigest={cls.digest}"],
-+            "application-publisher": ["--set-string", f"toolingImage={TOOLING}",
-+                                      "--set-string", "source.registry=172.18.0.1:30555",
++            "application-publisher": ["--set-string", "source.registry=172.18.0.1:30555",
 +                                      "--set-string", f"source.caPEM={pki['root.crt']}"],
          }
          for item in charts.installations(REPO):
@@ -19392,7 +20501,13 @@ index d8b3b6fb4dcc457fdd4246296fe7fbf8c893db6c..f8dbd569329503cd1c59b69996aecccc
                  continue
              data = charts.package(REPO, item)
              with tarfile.open(fileobj=BytesIO(data)) as archive:
-@@ -113,17 +125,28 @@ class ServiceHooksTest(unittest.TestCase):
+                 for vendor in item.dependencies:
+-                    if archive.extractfile(f"{item.chart}/charts/{vendor}").read() != (REPO / charts.VENDOR / vendor).read_bytes():
++                    upstream = (REPO / charts.VENDOR / vendor).read_bytes()
++                    expected = charts.openbao_v78_dependency(upstream) if vendor == charts.OPENBAO_ARCHIVE else upstream
++                    if archive.extractfile(f"{item.chart}/charts/{vendor}").read() != expected:
+                         raise AssertionError(f"the packaged {vendor} dependency changed")
+             chart = Path(cls.work.name) / item.archive
              chart.write_bytes(data)
              command = ["helm", "template", item.release, str(chart), "--namespace", item.namespace,
                         "--dry-run=server", "--disable-openapi-validation", "--kubeconfig", str(cls.kubeconfig),
@@ -19423,7 +20538,7 @@ index d8b3b6fb4dcc457fdd4246296fe7fbf8c893db6c..f8dbd569329503cd1c59b69996aecccc
          site = REPO / charts.VENDOR.parent
          node, = yaml.safe_load((site / "kind-openbao.yaml").read_text())["nodes"]
          path = "/opt/iori/oci/iori-launch-init"
-@@ -134,34 +157,119 @@ class ServiceHooksTest(unittest.TestCase):
+@@ -134,34 +156,120 @@ class ServiceHooksTest(unittest.TestCase):
          name = "iori-launch-publisher"
          config = docs["ConfigMap", name + "-config"]
          self.assertTrue(config["immutable"])
@@ -19464,6 +20579,8 @@ index d8b3b6fb4dcc457fdd4246296fe7fbf8c893db6c..f8dbd569329503cd1c59b69996aecccc
 +        name = "application-publisher"
 +        config = json.loads(docs["ConfigMap", name + "-config"]["data"]["server.json"])
 +        self.assertEqual(config["carrierDigest"], self.digest)
++        self.assertEqual(config["adapterImage"], fixture.IMAGE)
++        self.assertNotIn("toolingImage", config)
 +        deployment = docs["Deployment", name]["spec"]
 +        self.assertEqual((deployment["replicas"], deployment["strategy"]), (1, {"type": "Recreate"}))
 +        pod = deployment["template"]["spec"]
@@ -19477,12 +20594,10 @@ index d8b3b6fb4dcc457fdd4246296fe7fbf8c893db6c..f8dbd569329503cd1c59b69996aecccc
 -        self.assertEqual(readers, [("publisher", {"name": "carrier", "mountPath": "/inputs/carrier",
 -                                                 "readOnly": True, "recursiveReadOnly": "Enabled"})])
 -        self.assertEqual([key for key, r in docs.items() if path in json.dumps(r)], [("Job", name)])
-+        init, = pod["initContainers"]
++        self.assertNotIn("initContainers", pod)
 +        main, = pod["containers"]
-+        self.assertEqual((init["image"], init["args"], init["volumeMounts"]), (
-+            fixture.IMAGE, ["install-application-publisher"], [{"name": "binary", "mountPath": "/work"}]))
 +        self.assertEqual((main["image"], main["command"], main["args"]), (
-+            TOOLING, ["/inputs/adapter/iori-adapter"], ["application-publisher"]))
++            fixture.IMAGE, ["/iori-adapter"], ["application-publisher"]))
 +        self.assertEqual(main["readinessProbe"]["httpGet"], {"path": "/readyz", "port": "readiness"})
 +        self.assertNotIn(("Service", name), docs)
 +        self.assertEqual(main["ports"], [{"name": "readiness", "containerPort": 8080, "protocol": "TCP"}])
@@ -19502,14 +20617,15 @@ index d8b3b6fb4dcc457fdd4246296fe7fbf8c893db6c..f8dbd569329503cd1c59b69996aecccc
 +                "policyName": guard, "validationActions": ["Deny"],
 +                "matchResources": {"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "prt-oci-publish"}}},
 +            })
-+        self.assertTrue(all(c["securityContext"] == {
++        self.assertEqual(main["securityContext"], {
 +            "allowPrivilegeEscalation": False, "readOnlyRootFilesystem": True, "capabilities": {"drop": ["ALL"]},
-+        } for c in (init, main)))
++        })
 +        mounts = {m["name"]: m for m in main["volumeMounts"]}
 +        self.assertEqual(mounts["carrier"], {"name": "carrier", "mountPath": "/inputs/carrier",
 +                                            "readOnly": True, "recursiveReadOnly": "Enabled"})
-+        self.assertEqual(mounts["binary"], {"name": "binary", "mountPath": "/inputs/adapter", "readOnly": True})
++        self.assertTrue(all(mount["readOnly"] for mount in mounts.values()))
 +        volumes = {v["name"]: v for v in pod["volumes"]}
++        self.assertFalse(any("emptyDir" in volume for volume in volumes.values()))
 +        self.assertEqual(mounts["import"], {"name": "import", "mountPath": "/inputs/import", "readOnly": True})
 +        self.assertEqual(volumes["import"]["projected"]["sources"], [
 +            {"secret": {"name": "tls-application-publisher-client",
@@ -21264,7 +22380,7 @@ index 421ecf13e9561a191f133195b1e7a773af49eae8..7e281dfbb8a51407ebae940617cf266e
 -
 -Установочный Job активации ждёт завершённую квитанцию `vault` и пины Iori. При запуске новой реплики `iori-gateway` повторяется проверка OAuth-регистрации через init-контейнер, а состояние пользовательской роли OpenBao остаётся привязано к опубликованной квитанции.
 diff --git a/docs/deployment/openbao-kind.md b/docs/deployment/openbao-kind.md
-index e7d72e823d5a313ff0e9078ecfae2924ae775b7d..09fe615906ed431c4c50ac040d928767fa7c601b 100644
+index e7d72e823d5a313ff0e9078ecfae2924ae775b7d..7afe638ff7c73b90940d355874bd4c8198151a20 100644
 --- a/docs/deployment/openbao-kind.md
 +++ b/docs/deployment/openbao-kind.md
 @@ -1,6 +1,10 @@
@@ -21324,7 +22440,7 @@ index e7d72e823d5a313ff0e9078ecfae2924ae775b7d..09fe615906ed431c4c50ac040d928767
  * Остальные образы, необходимые до запуска внутрикластерного Zot, должны быть доступны через отдельный TLS-реестр. [Сборочный реестр на отдельном Kind](../../deploy/kind-mvp/prerequisites/README.md#сборочный-реестр-на-отдельном-kind) использует [профиль с привязкой к мосту Docker](../../deploy/kind-mvp/prerequisites/kind-build-registry.yaml). В этой сети его постоянный адрес — `172.18.0.1:30555`. Перед установкой сверьте адрес моста, IP SAN сертификата и доступность digest образов, загружаемых из этого реестра. В `IORI_BOOTSTRAP_REGISTRY` укажите адрес реестра в формате `IPv4:порт`. В `IORI_BOOTSTRAP_REGISTRY_IP` укажите его IP, в `IORI_BOOTSTRAP_REGISTRY_CA` путь к открытому сертификату его CA. Каталог `certs.d` рядом с распакованным пакетом содержит настройки публичного доверия узла к этому реестру. Для строк с репозиторием добавьте префикс реестра и косую черту. В строке `IORI_CARRIER_DIGEST` скопируйте только значение `sha256:…`. Ключи, пароли и пользовательские токены в параметры Helm не передаются.
 
  | Переменная | Образ или digest linux/amd64 |
-@@ -58,13 +64,16 @@ IORI_WAL_IMAGE=docker.io/prorobotech/iori-wal-owner@sha256:c6a84da64e02de53f7874
+@@ -58,13 +64,15 @@ IORI_WAL_IMAGE=docker.io/prorobotech/iori-wal-owner@sha256:c6a84da64e02de53f7874
  | `IORI_ENVOY_GATEWAY_IMAGE` | `iori/iori-envoy-gateway@sha256:002f05b7b626289908cdeeac46229dd9070d0247bb5274031af0200da238b632` |
  | `IORI_ADAPTER_IMAGE` | `iori/iori-adapter@sha256:da44f79cc2c053399f240b96d1739ed6670d37a7facaabe4bab3505076326e67` |
  | `IORI_ADMIN_IMAGE` | `iori/iori-admin@sha256:45658229e05b903c7780133303a23db961cbe31c66ac4a12ae880321004e1858` |
@@ -21334,7 +22450,7 @@ index e7d72e823d5a313ff0e9078ecfae2924ae775b7d..09fe615906ed431c4c50ac040d928767
  | `IORI_PROJECTION_IMAGE` | `iori/iori-vault-projection-owner@sha256:00f007a72f2c5f05259bb1eea5e0c706f0eee72798fe0c0ec699c13ceea157f2` |
  | `IORI_CARRIER_DIGEST` | `sha256:54bd86d9b4ba2cc9e690545a0ebafb76e4a7509e2afeb07ff06aa83b2caeb5bf` |
  | `IORI_WAL_IMAGE` | `iori/iori-wal-owner@sha256:c6a84da64e02de53f787496d46951fad072c004ae82a489b2b6ea89f8b9c6170` |
- | `IORI_PUBLISHER_TOOLING_IMAGE` | `iori/iori-launch-init-publisher-tools@sha256:9175dca89d06299c41885ba7d1c20d6e7038acb91258e98ad6153a341cb38545` |
+-| `IORI_PUBLISHER_TOOLING_IMAGE` | `iori/iori-launch-init-publisher-tools@sha256:9175dca89d06299c41885ba7d1c20d6e7038acb91258e98ad6153a341cb38545` |
 -| `KANAME_IMAGE` | `iori/kaname@sha256:8ec8960bdda96f3d5ef8d8bfea7d34ce70a647eb78d1b839f49edfd712fa5686` |
 +| `KANAME_IMAGE` | `iori/kaname@sha256:02831a23e63c418166b7e61fc0578a29e43682f87bbc83871cea64d34b70d979` |
 +
@@ -21342,7 +22458,7 @@ index e7d72e823d5a313ff0e9078ecfae2924ae775b7d..09fe615906ed431c4c50ac040d928767
 
  Для проверки пользовательского импорта в тестовом реестре подготовлен одноархитектурный образ `iori/imports/alpine@sha256:d56c381f961d307a21b3ca004cf1e3910f106644aefb1f43e654c8a56c4fd395`. К ссылке добавляется тот же адрес реестра. Для запуска системных служб этот тестовый образ не требуется.
 
-@@ -111,6 +120,8 @@ IORI_WAL_IMAGE=docker.io/prorobotech/iori-wal-owner@sha256:c6a84da64e02de53f7874
+@@ -111,6 +119,8 @@ IORI_WAL_IMAGE=docker.io/prorobotech/iori-wal-owner@sha256:c6a84da64e02de53f7874
  | `docker.io/victoriametrics/operator:v0.76.0` | [`sha256:c0655485e33b4bcac00839f4842778fa807a9344d33729684a14f26e5a1e2755`](../../deploy/kind-mvp/prerequisites/upstream/victoria-operator.index.json) | [`sha256:6ac82f92bf6a0985432147663a9fef3891b8181ac233dbf8430ae86467bdc2aa`](../../deploy/kind-mvp/prerequisites/upstream/victoria-operator.manifest.json) | [`172.18.0.1:30555/iori/upstream/docker.io/victoriametrics/operator:v0.76.0@sha256:6ac82f92bf6a0985432147663a9fef3891b8181ac233dbf8430ae86467bdc2aa`](../../deploy/kind-mvp/prerequisites/upstream/victoria-operator.manifest.json) |
  | `docker.io/victoriametrics/victoria-logs` | [`sha256:66f069eca6c23ac2480e4344df62e70875834d90659d54897ab8ab46380ab673`](../../deploy/kind-mvp/prerequisites/upstream/victoria-logs.index.json) | [`sha256:7d586655fd870c28e8b7625227fd3f95b60b49fe51a57e8ac9c07a7f2b718c0a`](../../deploy/kind-mvp/prerequisites/upstream/victoria-logs.manifest.json) | [`172.18.0.1:30555/iori/upstream/docker.io/victoriametrics/victoria-logs@sha256:7d586655fd870c28e8b7625227fd3f95b60b49fe51a57e8ac9c07a7f2b718c0a`](../../deploy/kind-mvp/prerequisites/upstream/victoria-logs.manifest.json) |
  | `docker.io/victoriametrics/victoria-metrics` | [`sha256:ba4d76cc1259e3cd11333778b303a9ba3e0929c7d6331888596abb056b31e4af`](../../deploy/kind-mvp/prerequisites/upstream/victoria-metrics.index.json) | [`sha256:91d2db57e6bdb694e3131ab906c183d9c9e9ae48a4653331268e32f3d7eecd14`](../../deploy/kind-mvp/prerequisites/upstream/victoria-metrics.manifest.json) | [`172.18.0.1:30555/iori/upstream/docker.io/victoriametrics/victoria-metrics@sha256:91d2db57e6bdb694e3131ab906c183d9c9e9ae48a4653331268e32f3d7eecd14`](../../deploy/kind-mvp/prerequisites/upstream/victoria-metrics.manifest.json) |
@@ -21351,7 +22467,7 @@ index e7d72e823d5a313ff0e9078ecfae2924ae775b7d..09fe615906ed431c4c50ac040d928767
  | `ghcr.io/kyverno/readiness-checker:v1.20.0` | [`sha256:6079a30d75fe7ba868a5a7e5dfa71ee92a3a8bae97adcea1c8cfb1009280ee6c`](../../deploy/kind-mvp/prerequisites/upstream/kyverno-tests.index.json) | [`sha256:db5b8331335ff4b799daf3b6f112a744ed2891a1ef8507ee4e42669a8b576e18`](../../deploy/kind-mvp/prerequisites/upstream/kyverno-tests.manifest.json) | [`ghcr.io/kyverno/readiness-checker:v1.20.0@sha256:6079a30d75fe7ba868a5a7e5dfa71ee92a3a8bae97adcea1c8cfb1009280ee6c`](../../deploy/kind-mvp/prerequisites/upstream/kyverno-tests.index.json) |
 
  При старте узла kubeadm читает шесть деклараций из смонтированного только для чтения каталога `node/bootstrap`. Для четырёх статических Pod, DaemonSet kube-proxy и Deployment CoreDNS kubeadm проверяет исходный образ перед заменой. Несовпадение прерывает создание узла. Используются [встроенные цели kubeadm 1.37.0](https://github.com/kubernetes/kubernetes/blob/v1.37.0/cmd/kubeadm/app/util/patches/patches.go). Проверка доступа kubelet остаётся в режиме `AlwaysVerify`.
-@@ -119,43 +130,44 @@ IORI_WAL_IMAGE=docker.io/prorobotech/iori-wal-owner@sha256:c6a84da64e02de53f7874
+@@ -119,43 +129,50 @@ IORI_WAL_IMAGE=docker.io/prorobotech/iori-wal-owner@sha256:c6a84da64e02de53f7874
 
  ## Последовательность установки
 
@@ -21376,7 +22492,7 @@ index e7d72e823d5a313ff0e9078ecfae2924ae775b7d..09fe615906ed431c4c50ac040d928767
 -helm install --create-namespace --wait --timeout 10m application-publisher ../../platform/helm/iori-oci-publish-0.2.0.tgz -n prt-oci-publish --wait-for-jobs --set-string adapterImage="$IORI_ADAPTER_IMAGE" --set-string toolingImage="$IORI_PUBLISHER_TOOLING_IMAGE" --set-string source.registry="$IORI_BOOTSTRAP_REGISTRY" --set-file source.caPEM="$IORI_BOOTSTRAP_REGISTRY_CA"
 -helm install --create-namespace --wait --timeout 15m iori ../../platform/helm/iori-0.2.0.tgz -n prt-iori --wait-for-jobs --set-string adapterImage="$IORI_ADAPTER_IMAGE" --set-string kindApplication.sourceRevision=044eca450142dfdcb33ee467eb39ee658f66bc2e --set-string kindApplication.images.api="$IORI_API_IMAGE" --set-string kindApplication.images.controller="$IORI_CONTROLLER_IMAGE" --set-string kindApplication.images.adapter="$IORI_ADAPTER_IMAGE" --set-string kindApplication.images.admin="$IORI_ADMIN_IMAGE" --set-string kindApplication.images.projection="$IORI_PROJECTION_IMAGE" --set-string kindApplication.carrierDigest="$IORI_CARRIER_DIGEST" --set-string kindApplication.images.wal="$IORI_WAL_IMAGE" --set-string kindApplication.kanameImage="$KANAME_IMAGE" --set-string certificateProfile=iori-database --set openBaoBindingLease.enabled=true --set databaseOrder.nativeRuntime=true --set databaseOrder.managedQualification=true --set databaseOrder.kindWriterFence=true
 +helm install --create-namespace --wait --timeout 15m kaname ../../platform/helm/iori-kaname-0.2.0.tgz -n prt-kaname --set-string adapterImage="$IORI_ADAPTER_IMAGE" --set-string kaname.image="$KANAME_IMAGE"
-+helm install --create-namespace --wait --timeout 10m application-publisher ../../platform/helm/iori-oci-publish-0.2.0.tgz -n prt-oci-publish --set-string adapterImage="$IORI_ADAPTER_IMAGE" --set-string toolingImage="$IORI_PUBLISHER_TOOLING_IMAGE" --set-string source.registry="$IORI_BOOTSTRAP_REGISTRY" --set-file source.caPEM="$IORI_BOOTSTRAP_REGISTRY_CA"
++helm install --create-namespace --wait --timeout 10m application-publisher ../../platform/helm/iori-oci-publish-0.2.0.tgz -n prt-oci-publish --set-string adapterImage="$IORI_ADAPTER_IMAGE" --set-string source.registry="$IORI_BOOTSTRAP_REGISTRY" --set-file source.caPEM="$IORI_BOOTSTRAP_REGISTRY_CA"
 +helm install --create-namespace --wait --timeout 15m iori ../../platform/helm/iori-0.2.0.tgz -n prt-iori --set-string adapterImage="$IORI_ADAPTER_IMAGE" --set-string kindApplication.sourceRevision=044eca450142dfdcb33ee467eb39ee658f66bc2e --set-string kindApplication.images.api="$IORI_API_IMAGE" --set-string kindApplication.images.controller="$IORI_CONTROLLER_IMAGE" --set-string kindApplication.images.adapter="$IORI_ADAPTER_IMAGE" --set-string kindApplication.images.admin="$IORI_ADMIN_IMAGE" --set-string kindApplication.notesDigest="$IORI_NOTES_DIGEST" --set-string kindApplication.images.projection="$IORI_PROJECTION_IMAGE" --set-string kindApplication.carrierDigest="$IORI_CARRIER_DIGEST" --set-string kindApplication.images.wal="$IORI_WAL_IMAGE" --set-string kindApplication.kanameImage="$KANAME_IMAGE" --set-string certificateProfile=iori-database --set openBaoBindingLease.enabled=true --set databaseOrder.nativeRuntime=true --set databaseOrder.managedQualification=true --set databaseOrder.kindWriterFence=true
  ```
 
@@ -21384,18 +22500,24 @@ index e7d72e823d5a313ff0e9078ecfae2924ae775b7d..09fe615906ed431c4c50ac040d928767
 
 -У Kaname и издателя образов параметр `--wait-for-jobs` гарантирует, что следующая установка сможет проверить опубликованные идентификаторы и открытые ключи. У Iori он также дожидается завершения начальной настройки. Для OpenBao этот параметр не используется. Его Job `openbao-authorization-controller` ждёт регистрации OAuth-клиента `vault` последним релизом. После установки Iori приёмка проверяет восемь обычных установочных Job, включая этот. Helm hooks учитываются отдельно.
 +Каждая команда ждёт готовности релиза. Контроллер платформы связывает квитанцию модели Kaname с реальными UID и состоянием PostgreSQL. Перед готовностью `application-publisher` сверяет закреплённый OCI-образ лаунчера в Zot, его подпись и открытое подтверждение. Дальнейшие установки читают эти данные. Для настройки не требуется запускать Job или изменять Kubernetes вручную.
-
--У Envoy параметр `--no-hooks` отключает штатную генерацию закрытых ключей. Имена TLS Secret заполняет cert-manager. Релиз `iori` объявляет CRD, закрытый `WALAdmission` поколения 0 и единственный Cluster с двумя экземплярами PostgreSQL. Штатный init-контейнер прокси связывает запись допуска с реальными UID кластера, дисков и реплик. Клиенты получают сетевой доступ к БД после подтверждения исходного WAL. Схема PostgreSQL Iori мигрирует в init-контейнере того же Pod API. В единственном Cluster Iori задан `wal_level=replica` для физической синхронной репликации. Если локальная запись отстаёт, Iori может ускорить её отправку пустым маркером. Для каждой защищённой операции остаётся обязательным отдельное подтверждение исходной границы WAL на назначенной реплике через `WALAdmission`.
++
 +В [штатном чарте Kyverno 3.10.0](https://github.com/kyverno/kyverno/blob/v1.20.0/charts/kyverno/templates/admission-controller/deployment.yaml) есть обязательный init-контейнер `kyverno-pre`. Он [выбирает лидера и очищает данные старой установки](https://github.com/kyverno/kyverno/blob/v1.20.0/cmd/kyverno-init/main.go). На чистом Kind старая установка отсутствует. Вместе с защитой служебных учётных записей Helm в релизе OpenBao устанавливает политики `iori-kyverno-fresh-install` и `iori-kyverno-init-isolation` с их привязками. Перед установкой Kyverno его родительский чарт читает все четыре объекта и сверяет владельца и спецификации. При создании Pod только для `prt-kyverno/kyverno-admission-controller` встроенная [MutatingAdmissionPolicy](https://kubernetes.io/docs/reference/access-authn-authz/mutating-admission-policy/) исключает из шаблона закреплённую версию `kyverno-pre`. ValidatingAdmissionPolicy требует единственный локальный помощник реестра с двумя томами `emptyDir`. В Deployment остаётся исходный шаблон вендора. Приёмка проверяет запущенные Pod и отсутствие Lease `kyvernopre` и `kyvernopre-lock`. Этот профиль предназначен только для новой установки.
-
--Два Pod прикладного шлюза `iori-gateway` стартуют последовательно. Перед первым запуском процесса инициализатор сверяет Deployment Iori и регистрирует в Kaname клиентов `primary`, `registration` и `vault` в этом порядке. Сохранённые квитанции и значения в OpenBao проверяются при каждом следующем старте. Для отдельного клиента Job не создаётся. Секреты и права регистрации доступны только на этапе инициализации. Envoy отправляет запросы в общий шлюз, который проверяет пользователя и права на защищённые методы Iori.
++
 +У Envoy флаг `--no-hooks` отключает штатную генерацию закрытых ключей. TLS Secret заполняет cert-manager. Helm создаёт CRD, закрытый `WALAdmission` поколения 0, исходную NetworkPolicy и единственный Cluster Iori из двух экземпляров PostgreSQL. `iori-controller` сверяет UID кластера, дисков и экземпляров, подтверждает репликацию исходного WAL и меняет список разрешённых клиентов. `iori-migrate --require-wal` в Pod API читает допуск, выполняет SQL и завершается. У него нет полномочий изменять объекты Kubernetes. [Условия допуска и поведение при отказе](openbao-bootstrap-calls.md#как-открывается-доступ-к-postgresql). В единственном Cluster Iori задан `wal_level=replica` для физической синхронной репликации. Если локальная запись отстаёт, Iori может ускорить её отправку пустым маркером. Для каждой защищённой операции остаётся обязательным отдельное подтверждение исходной границы WAL на назначенной реплике через `WALAdmission`.
-
--Инициализатор `gateway-oauth` читает три профиля из `/run/iori/portal-enrollment` и токен Kubernetes из `/run/iori/portal-enrollment-kubernetes`. В закреплённом образе OpenBao каталог `/var/run` является символьной ссылкой на `/run`. Загрузчик допускает штатные ссылки внутри проекции Kubernetes, но запрещает их в пути к точке монтирования. Сообщение `missing or unsafe projection` означает, что нужно сверить прямые пути, режим доступа и наличие файлов. При `invalid JSON configuration` проверьте схему профиля, не выводя токены и ключи. Дочерний OpenBao Agent получает только `HOME=/etc/iori/bao-agent`. В этой проекции доступны только для чтения `agent.hcl` и публичный `ca.crt`. Для входа Agent читает отдельный проецируемый токен Kubernetes. Если `openbao-access` сопровождается `Agent stopped unexpectedly`, проверьте на тестовых данных окружение запуска и доступ к этим файлам. Пока нет квитанций OAuth, прокси ожидает разрешения запуска, а PostgreSQL ожидает файл `intake.json` от прокси.
++
 +Две реплики `iori-gateway` стартуют последовательно. Единственный init-контейнер `prepare-gateway` читает Deployment Iori и три подтверждения регистрации, проверяет их и подготавливает локальные файлы. Регистрацию клиентов, сверку прав и активацию JWT в OpenBao выполняет `openbao-platform-controller`. Envoy направляет запросы в общий шлюз, который проверяет пользователя и права на защищённые методы Iori.
 
--При импорте OCI-образа сервер публикации создаёт Job в `prt-oci-publish`. В нём `trust-zot-server` задаёт доверие к HTTPS-адресу Zot. Из `trust-openbao-root` и `trust-image-signing` берутся два отдельных файла для проверки цепочки подписи. В каждой ConfigMap используется поле `ca.crt`. Команда `iori image import` проверяет результат публикации по адресу и digest.
+-У Envoy параметр `--no-hooks` отключает штатную генерацию закрытых ключей. Имена TLS Secret заполняет cert-manager. Релиз `iori` объявляет CRD, закрытый `WALAdmission` поколения 0 и единственный Cluster с двумя экземплярами PostgreSQL. Штатный init-контейнер прокси связывает запись допуска с реальными UID кластера, дисков и реплик. Клиенты получают сетевой доступ к БД после подтверждения исходного WAL. Схема PostgreSQL Iori мигрирует в init-контейнере того же Pod API. В единственном Cluster Iori задан `wal_level=replica` для физической синхронной репликации. Если локальная запись отстаёт, Iori может ускорить её отправку пустым маркером. Для каждой защищённой операции остаётся обязательным отдельное подтверждение исходной границы WAL на назначенной реплике через `WALAdmission`.
 +Объекты Kubernetes создаёт Helm, дальнейшие изменения выполняют контроллеры при сверке состояния. Init-контейнеры и проверки готовности могут читать входные данные, готовить локальные файлы и выполнять миграции БД. Изменять через них политики, RBAC, допуски, Secret или ConfigMap запрещено. Повторное развёртывание проходит через Helm либо согласованный GitOps-контроллер. Для этой чистой приёмки используются только приведённые команды Helm.
+
+-Два Pod прикладного шлюза `iori-gateway` стартуют последовательно. Перед первым запуском процесса инициализатор сверяет Deployment Iori и регистрирует в Kaname клиентов `primary`, `registration` и `vault` в этом порядке. Сохранённые квитанции и значения в OpenBao проверяются при каждом следующем старте. Для отдельного клиента Job не создаётся. Секреты и права регистрации доступны только на этапе инициализации. Envoy отправляет запросы в общий шлюз, который проверяет пользователя и права на защищённые методы Iori.
++### Публикация образов в Zot
+
+-Инициализатор `gateway-oauth` читает три профиля из `/run/iori/portal-enrollment` и токен Kubernetes из `/run/iori/portal-enrollment-kubernetes`. В закреплённом образе OpenBao каталог `/var/run` является символьной ссылкой на `/run`. Загрузчик допускает штатные ссылки внутри проекции Kubernetes, но запрещает их в пути к точке монтирования. Сообщение `missing or unsafe projection` означает, что нужно сверить прямые пути, режим доступа и наличие файлов. При `invalid JSON configuration` проверьте схему профиля, не выводя токены и ключи. Дочерний OpenBao Agent получает только `HOME=/etc/iori/bao-agent`. В этой проекции доступны только для чтения `agent.hcl` и публичный `ca.crt`. Для входа Agent читает отдельный проецируемый токен Kubernetes. Если `openbao-access` сопровождается `Agent stopped unexpectedly`, проверьте на тестовых данных окружение запуска и доступ к этим файлам. Пока нет квитанций OAuth, прокси ожидает разрешения запуска, а PostgreSQL ожидает файл `intake.json` от прокси.
++В релизе `application-publisher` один контейнер `/iori-adapter`. При старте издатель сверяет в Zot служебный образ лаунчера, его digest и подпись. Для импорта приложения по запросу пользователя он запускает Job с одним контейнером из того же образа. У лаунчера и приложения разные ключи подписи. Приватный ключ монтируется только нужному процессу через Secret cert-manager.
+
+-При импорте OCI-образа сервер публикации создаёт Job в `prt-oci-publish`. В нём `trust-zot-server` задаёт доверие к HTTPS-адресу Zot. Из `trust-openbao-root` и `trust-image-signing` берутся два отдельных файла для проверки цепочки подписи. В каждой ConfigMap используется поле `ca.crt`. Команда `iori image import` проверяет результат публикации по адресу и digest.
++Издатель вызывает OCI Distribution API по HTTPS. Он сверяет исходный манифест, копирует образ по digest, формирует подпись DSSE в Sigstore Bundle v0.3 и проверяет запись через OCI Referrers API. При повторной сверке он переиспользует подпись, если совпадают целевой образ, назначение и доверенный ключ. В рабочих Pod нет отдельных утилит Skopeo и Cosign. Проверка подписи в Kyverno остаётся обязательной.
 +
 +При импорте OCI-образа публичный API сохраняет в PostgreSQL заявку с подтверждением WAL. Контроллер `application-publisher` забирает заявки по mTLS с `iori-api.prt-iori.svc.cluster.local:18443`. Перед созданием Job в `prt-oci-publish` он запрашивает разрешение у API, который заново проверяет допуск. В Job `trust-zot-server` задаёт доверие к HTTPS-адресу Zot, а `trust-openbao-root` и `trust-image-signing` дают два отдельных файла для проверки цепочки подписи. Команда `iori image import` читает сохранённый результат и сверяет адрес и digest. [Контракт импорта](../product/production/image-import.md)
 
@@ -21412,7 +22534,7 @@ index e7d72e823d5a313ff0e9078ecfae2924ae775b7d..09fe615906ed431c4c50ac040d928767
  5. [CNPG](https://github.com/cloudnative-pg/cloudnative-pg/blob/v1.31.0/pkg/reconciler/instance/certificate/reconciler.go#L238-L265) и [Kyverno](https://github.com/kyverno/kyverno/blob/v1.20.0/pkg/tls/reader.go#L12-L27) ожидают CA в Secret. Уже работающий `openbao-platform-controller` сверяет проекции всех CA с отпечатком первичного каталога и создаёт ещё четыре неизменяемых объекта помимо `openbao-serving-ca`. Для двух PostgreSQL это раздельные `ca.crt`, для обоих вебхуков Kyverno это `tls.crt`. В этих объектах нет закрытых ключей. Разрешения контроллера ограничены именами, а trust-manager не получает чтение Secret приложений. Ключи пользователей БД остаются в клиентских TLS Secret от cert-manager. Отдельные объекты для владельцев initdb содержат открытое имя и пустое поле пароля, чтобы оператор не выпустил пароль.
 
  При недоступности Bundle проверьте `Synced`, UID владельца целевой ConfigMap и `status.conditions` у Issuer. При расхождении отпечатков контроллер снимает готовность, существующие CA не перезаписываются. Текущая схема не предусматривает автоматическую смену корня или замещение утраченного ключа выпуска. Перевыпуск рабочих сертификатов обслуживает cert-manager.
-@@ -164,6 +176,14 @@ helm install --create-namespace --wait --timeout 15m iori ../../platform/helm/io
+@@ -164,6 +181,14 @@ helm install --create-namespace --wait --timeout 15m iori ../../platform/helm/io
 
  В релизе `iori-observability` сначала запускается оператор Victoria. Его вебхук использует сертификат cert-manager, проверку с `failurePolicy: Fail` и цепочку доверия OpenBao. После готовности оператора Helm создаёт VLSingle и VMSingle через `post-install`. Параметр `--server-side=false` задаёт создание через POST. Если после проверки имени другой процесс успел создать объект с тем же именем, Helm завершится с конфликтом и сохранит появившийся объект. Эти два объекта и ограничивающая входящий трафик NetworkPolicy сохраняются при удалении релиза. Очистка самого кластера Kind уничтожает его локальные тома. Не используйте этот способ для сохранения журналов между разными кластерами.
 
@@ -21427,7 +22549,7 @@ index e7d72e823d5a313ff0e9078ecfae2924ae775b7d..09fe615906ed431c4c50ac040d928767
  С формата v71 управляемый HTTPS-маршрут получает уникальную отметку при создании. Контроллер сверяет Gateway и HTTPRoute, затем сохраняет привязку к аккаунту, проекту, приложению и окружению в `prt-observability/iori-observation-registry`. Он может читать и обновлять только эту ConfigMap в пространстве наблюдаемости. Helm сохраняет реестр при удалении релиза. При повторной установке чарт проверяет владельца и останавливается, если хранилища сохранились без реестра. Резервная копия хранилищ должна включать соответствующий реестр, чтобы номера клиентов VictoriaLogs не достались другим приложениям.
 
  Vector на каждом узле читает журналы контейнеров Envoy в `prt-envoy`. Для новых файлов задан интервал поиска в одну секунду. Для этого у него есть доступ только на чтение к каталогу узла `/var/log/pods`, а также `list` и `watch` для Pod и Node. Фильтр выбирает стандартный вывод прокси по меткам. Соседний контейнер `observation-collector` получает по локальному HTTP только разрешённые поля, проверяет привязку и отправляет записи в VictoriaLogs и счётчики в VictoriaMetrics. У этого контейнера нет токена Kubernetes и тома с журналами узла. В записи нет пути, параметров запроса, тела или заголовков HTTP.
-@@ -174,20 +194,21 @@ Vector на каждом узле читает журналы контейнер
+@@ -174,20 +199,21 @@ Vector на каждом узле читает журналы контейнер
 
  ### Имена и границы доступа
 
@@ -21453,7 +22575,7 @@ index e7d72e823d5a313ff0e9078ecfae2924ae775b7d..09fe615906ed431c4c50ac040d928767
 
  ### DNS для обращений к владельцу WAL
 
-@@ -205,22 +226,21 @@ Kubernetes вызывает Service `iori-controller-native-create.prt-iori.svc:
+@@ -205,22 +231,21 @@ Kubernetes вызывает Service `iori-controller-native-create.prt-iori.svc:
 
  В профиле с отдельным [хранилищем аудита OpenBao](../product/production/openbao-platform.md) к StatefulSet подключается PVC `audit` на 2 GiB с доступом ReadWriteOnce. Проверьте состояние `Bound` и отдельный том `data` для PebbleDB. Установочный контейнер создаёт закрытый каталог на диске аудита. Журнал не нужно передавать в консоль пользователя или монтировать вместе с данными OpenBao в Iori.
 
@@ -21487,7 +22609,7 @@ index e7d72e823d5a313ff0e9078ecfae2924ae775b7d..09fe615906ed431c4c50ac040d928767
 
  ## Приёмка чартов
 
-@@ -232,7 +252,7 @@ helm test iori-kyverno -n prt-kyverno --kube-context kind-iori-rollout
+@@ -232,7 +257,7 @@ helm test iori-kyverno -n prt-kyverno --kube-context kind-iori-rollout
  python3 -IB "$IORI_PACKAGE/scripts/verify-kind-pki.py" --context kind-iori-rollout
  ```
 
@@ -21496,7 +22618,7 @@ index e7d72e823d5a313ff0e9078ecfae2924ae775b7d..09fe615906ed431c4c50ac040d928767
 
  Должны завершиться три проверки родительских чартов OpenBao и Zot и пять штатных тестов Kyverno. Стандартный тест Zot ожидает открытый каталог, а стандартный тест OpenBao наследует серверные тома. Они не входят в эти восемь проверок. Выбор закрытых проверок сверяет имя, источник и свежесть результата каждого Pod.
 
-@@ -272,11 +292,11 @@ python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" --context ki
+@@ -272,11 +297,11 @@ python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" --context ki
 
  Через 45 секунд после успешной проверки всего списка контроллер при очередном опросе начинает следующую полную проверку назначений. Одно чтение списка не продлевает готовность. Ошибка получения списка снимает готовность и останавливает выдачу новых задач. При подтверждённой смене ревизии контроллер приостанавливает выдачу задач для затронутого приложения на время повторного обхода. Остальные приложения продолжают свои проверки. Маркер готовности действует две минуты.
 

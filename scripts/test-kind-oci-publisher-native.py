@@ -28,6 +28,10 @@ class NativePublisherChartTest(FIXTURE["NamespaceChartTests"]):
         rendered = self.render("oci-publish", values={
             "source": {"registry": FIXTURE["REGISTRY"], "caPEM": FIXTURE["pem"]("registry")},
         })
+        self.render("oci-publish", values={
+            "source": {"registry": FIXTURE["REGISTRY"], "caPEM": FIXTURE["pem"]("registry")},
+            "toolingImage": "fixture.test/oci-tools@sha256:" + "a" * 64,
+        }, error="remove toolingImage")
         pod = rendered[("Deployment", "application-publisher")]["spec"]["template"]["spec"]
         self.assertEqual(pod["serviceAccountName"], "application-publisher")
         self.assertIs(pod["automountServiceAccountToken"], False)

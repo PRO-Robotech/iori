@@ -3,6 +3,9 @@
 {{- if not (and (eq .Release.Name $name) (eq .Release.Namespace $namespace)) -}}
   {{- fail "Application publication requires the application-publisher release in prt-oci-publish" -}}
 {{- end -}}
+{{- if hasKey .Values "toolingImage" -}}
+  {{- fail "application-publisher runs only adapterImage; remove toolingImage" -}}
+{{- end -}}
 {{- $adapter := required "application-publisher.adapterImage is required" .Values.adapterImage -}}
 {{- $hostnamePart := `[a-z0-9]+([a-z0-9-]*[a-z0-9])?` -}}
 {{- $repositoryPart := `[a-z0-9]+(([._]|__|-+)[a-z0-9]+)*` -}}

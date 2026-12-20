@@ -6,10 +6,7 @@
 from importlib.util import module_from_spec, spec_from_file_location
 import json
 from pathlib import Path
-import subprocess
 import unittest
-
-import yaml
 
 
 spec = spec_from_file_location("namespace_chart_tests", Path(__file__).with_name("test-namespace-charts.py"))
@@ -21,24 +18,6 @@ PUBLISHER = {"kind": "ServiceAccount", "name": "openbao-platform-controller", "n
 
 
 class KindCertificatePublicationTests(fixture.NamespaceChartTests):
-    def render(self, domain, *, error=None, values=None, release=None, flags=()):
-        item = fixture.PLAN[domain]
-        package = Path(self.work.name) / item.archive
-        package.write_bytes(fixture.charts.package(fixture.SOURCE, item))
-        overrides = Path(self.work.name) / "certificate-publication-overrides.json"
-        overrides.write_text(json.dumps({"adapterImage": fixture.IMAGE} | (values or {})))
-        args = ["helm", "template", release or item.release, str(package), "--namespace", item.namespace,
-                "--kubeconfig", str(self.kubeconfig), "--dry-run=server", "--disable-openapi-validation",
-                "--kube-version", "1.37.0", "--values", str(overrides), *flags]
-        result = subprocess.run(args, text=True, capture_output=True, timeout=30)
-        if error is not None:
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn(error, result.stderr)
-            return None
-        self.assertEqual(result.returncode, 0, result.stderr)
-        return {(doc["kind"], doc["metadata"]["name"]): doc
-                for doc in yaml.load_all(result.stdout, Loader=yaml.CSafeLoader) if doc}
-
     def assert_publication(self, resources, namespace):
         self.assertNotIn(("Job", "bao-certificates-verify"), resources)
         self.assertNotIn(("ServiceAccount", "bao-certificates-verify"), resources)
@@ -71,7 +50,7 @@ class KindCertificatePublicationTests(fixture.NamespaceChartTests):
         self.assert_publication(iori, "prt-iori")
         kaname = self.render("kaname", values={"kaname": {"image": fixture.applications.KANAME_IMAGE}})
         self.assert_publication(kaname, "prt-kaname")
-        publisher = self.render("oci-publish", values={"toolingImage": fixture.PUBLISHER_TOOLING,
+        publisher = self.render("oci-publish", values={
             "source": {"registry": fixture.IMPORT_REGISTRY, "caPEM": fixture.pem("import-only CA")}})
         self.assert_publication(publisher, "prt-oci-publish")
         openbao = self.render_openbao()

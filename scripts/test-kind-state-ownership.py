@@ -447,8 +447,7 @@ class KindStateOwnershipTests(NATIVE["KindNativeDatabaseRenderTests"]):
             "kaname": {"kaname": {"image": fixture["NATIVE_KANAME_IMAGE"]}},
             "envoy": {"gateway-helm": {"global": {"images": {"envoyGateway": {"image": image}}}}},
             "zot": {"carrierDigest": fixture["applications"].CARRIER_DIGEST},
-            "oci-publish": {"toolingImage": fixture["PUBLISHER_TOOLING"],
-                            "source": {"registry": registry, "caPEM": fixture["pem"]("registry")}},
+            "oci-publish": {"source": {"registry": registry, "caPEM": fixture["pem"]("registry")}},
             "trust-manager": {"certificateProfile": "iori-database"} if native else {},
             "cnpg": {"managedQualification": {"enabled": True, "kindAudit": True}} if native else {},
         }.get(domain)

@@ -51,8 +51,6 @@ PLAN = {item.domain: item for item in charts.installations(SOURCE)}
 VENDOR = SOURCE / charts.VENDOR
 IMAGE = fixture.IMAGE
 REGISTRY = "172.18.0.1:30555"
-PUBLISHER_TOOLING = (REGISTRY + "/iori/iori-launch-init-publisher-tools"
-                     "@sha256:9175dca89d06299c41885ba7d1c20d6e7038acb91258e98ad6153a341cb38545")
 IMPORT_REGISTRY = "192.0.2.17:5443"
 IMPORT_CONFIG = "/api/v1/namespaces/prt-oci-publish/configmaps/application-publisher-config"
 CNPG_NAMESPACE_PATH = "/api/v1/namespaces/prt-cnpg"
@@ -894,7 +892,7 @@ class NamespaceChartTests(unittest.TestCase):
                              {"publisher-public.pem": applications.APPLICATION_SIGNER})
         docs["/api/v1/namespaces/prt-zot/services/zot"] = service("prt-zot", "zot", "10.96.0.50", 5000, "zot", "zot")
         publisher = self.render("oci-publish", values={
-            "adapterImage": applications.IMAGES["adapter"], "toolingImage": PUBLISHER_TOOLING,
+            "adapterImage": applications.IMAGES["adapter"],
             "source": {"registry": IMPORT_REGISTRY, "caPEM": pem("import-only CA")},
         })
         installed.public_map("prt-oci-publish", "application-publisher-config", "application-publisher",
@@ -3443,7 +3441,7 @@ class NamespaceChartTests(unittest.TestCase):
                 "version": 1, "apiServiceIp": "10.96.0.1", "apiEndpointIp": "172.19.0.2", "apiEndpointPort": 6443})})
         docs["/api/v1/namespaces/prt-zot/configmaps/iori-launch-publisher-config"] = publication(
             "prt-zot", "zot", "iori-launch-publisher-config", {"carrier-digest": applications.CARRIER_DIGEST})
-        docs = self.render("oci-publish", values={"toolingImage": PUBLISHER_TOOLING, "source": {"registry": REGISTRY, "caPEM": pem("registry")}})
+        docs = self.render("oci-publish", values={"source": {"registry": REGISTRY, "caPEM": pem("registry")}})
         self.assertIn(("Deployment", "application-publisher"), docs)
 
 

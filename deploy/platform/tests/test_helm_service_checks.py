@@ -116,7 +116,9 @@ class ServiceHooksTest(unittest.TestCase):
             data = charts.package(REPO, item)
             with tarfile.open(fileobj=BytesIO(data)) as archive:
                 for vendor in item.dependencies:
-                    if archive.extractfile(f"{item.chart}/charts/{vendor}").read() != (REPO / charts.VENDOR / vendor).read_bytes():
+                    upstream = (REPO / charts.VENDOR / vendor).read_bytes()
+                    expected = charts.openbao_v78_dependency(upstream) if vendor == charts.OPENBAO_ARCHIVE else upstream
+                    if archive.extractfile(f"{item.chart}/charts/{vendor}").read() != expected:
                         raise AssertionError(f"the packaged {vendor} dependency changed")
             chart = Path(cls.work.name) / item.archive
             chart.write_bytes(data)
