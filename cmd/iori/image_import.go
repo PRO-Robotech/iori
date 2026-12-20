@@ -34,7 +34,11 @@ const (
 	imageImportPollInterval       = time.Second
 	imageImportUnavailableRetries = 3
 	imageImportResponseLimit      = 2048
+	imageImportNotesExample       = "notes"
+	imageImportNotesRepository    = "iori/imports/" + imageImportNotesExample
 )
+
+type adminNotesImageKey struct{}
 
 var (
 	imageImportRepository     = regexp.MustCompile(`^iori/imports/[a-z0-9]+([._-][a-z0-9]+)*$`)
@@ -43,11 +47,14 @@ var (
 	errImageImportDenied      = errors.New("Iori denied image publication for this Application")
 	errImageImportRejected    = errors.New("Iori rejected image publication permanently")
 	errImageImportUnavailable = errors.New("Iori image publication returned HTTP 503")
+	errImageImportSource      = errors.New("image import requires a canonical digest-pinned source in REGISTRY:PORT/iori/imports")
+	errImageImportNotes       = errors.New("the notes example is unavailable in this console. Use image import --source with an approved digest-pinned image")
 )
 
 type imageImportOptions struct {
 	applicationID string
 	accountID     string
+	example       string
 	source        string
 	digest        string
 }
@@ -65,6 +72,7 @@ func parseImageImportCommand(cmd *command, flags *commandFlags, args []string) (
 	options := &cmd.imageImport
 	singleStringFlag(flags, "app", &options.applicationID)
 	singleStringFlag(flags, "source", &options.source)
+	singleStringFlag(flags, "example", &options.example)
 	if err := flags.parse(args); err != nil {
 		return *cmd, err
 	}
@@ -79,16 +87,38 @@ func parseImageImportCommand(cmd *command, flags *commandFlags, args []string) (
 			return *cmd, errors.New("image import requires --app to be an exact application ID or app/NAME")
 		}
 	}
-	ref, err := spec.ParseImage(options.source)
-	if err != nil || !strings.Contains(ref.Registry, ":") || ref.Registry == imageImportRegistry ||
-		!imageImportRepository.MatchString(ref.Repository) || options.source != ref.Registry+"/"+ref.Repository+"@"+ref.Digest {
-		return *cmd, errors.New("image import requires a canonical digest-pinned source in REGISTRY:PORT/iori/imports")
+	if options.example != "" {
+		if options.example != imageImportNotesExample || options.source != "" {
+			return *cmd, errors.New("use either --source IMAGE or --example notes")
+		}
+		return *cmd, nil
 	}
-	options.digest = ref.Digest
-	return *cmd, nil
+	digest, err := imageImportSourceDigest(options.source, "")
+	options.digest = digest
+	return *cmd, err
+}
+
+func imageImportSourceDigest(source, exactRepository string) (string, error) {
+	ref, err := spec.ParseImage(source)
+	if err != nil || !strings.Contains(ref.Registry, ":") || ref.Registry == imageImportRegistry ||
+		!imageImportRepository.MatchString(ref.Repository) || source != ref.Registry+"/"+ref.Repository+"@"+ref.Digest ||
+		(exactRepository != "" && ref.Repository != exactRepository) {
+		return "", errImageImportSource
+	}
+	return ref.Digest, nil
 }
 
 func runImageImport(ctx context.Context, cmd command, stdout, stderr io.Writer) int {
+	options := cmd.imageImport
+	if options.example == imageImportNotesExample {
+		source, _ := ctx.Value(adminNotesImageKey{}).(string)
+		digest, err := imageImportSourceDigest(source, imageImportNotesRepository)
+		if err != nil {
+			fmt.Fprintln(stderr, errImageImportNotes)
+			return 2
+		}
+		options.source, options.digest = source, digest
+	}
 	if _, hasFileToken := os.LookupEnv("IORI_TOKEN_FILE"); hasFileToken {
 		fmt.Fprintln(stderr, errImageImportAuth)
 		return 3
@@ -130,7 +160,6 @@ func runImageImport(ctx context.Context, cmd command, stdout, stderr io.Writer) 
 	}
 	ctx, cancel := context.WithTimeout(ctx, imageImportTimeout)
 	defer cancel()
-	options := cmd.imageImport
 	if !jwsv1.ValidApplicationID(options.applicationID) {
 		meta, err := resolveImageImportApplication(ctx, p, cmd.profile, verified.Credential, &options)
 		if err != nil {

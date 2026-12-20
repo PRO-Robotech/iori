@@ -184,6 +184,7 @@ func adminTunnelEnvironment(workspace string) []string {
 		"REGISTRATION_ORIGIN", "REGISTRATION_CLIENT_ID",
 		"VAULT_ORIGIN", "VAULT_AUDIENCE", "VAULT_CLIENT_ID",
 		"MAILBOX_ORIGIN", "MAILBOX_CA_FILE",
+		"NOTES_IMAGE",
 	} {
 		name := "IORI_ADMIN_" + key
 		if value, ok := os.LookupEnv(name); ok {

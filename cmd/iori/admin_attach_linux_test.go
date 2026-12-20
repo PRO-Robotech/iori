@@ -208,6 +208,8 @@ func TestAdminAttachConsoleTerminalEditsCommandsAndProtectsTypeahead(t *testing.
 		{"top env " + envID + " -o wide", "top env " + envID + " -o wide"},
 		{"auth login --registration --acr 2 --no-browser --callback-port 48123", "auth login --registration --acr 2 --no-browser --callback-port 48123"},
 		{"image import --source=" + password, "image import *"},
+		{"image import --example notes", "image import --example notes"},
+		{"image import --example " + password, "image import --example *"},
 		{"iori logs build --env " + envID, "iori logs build --env " + envID},
 		{projectGrant + " --reservation=" + operation, projectGrant + " --reservation=" + operation},
 		{projectGrant + " --resume iam.project.view/" + controllerID, projectGrant + " --resume iam.project.view/" + controllerID},

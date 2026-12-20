@@ -207,6 +207,9 @@ func adminConsoleEchoFlag(verb, subcommand, flag string, partial bool) (string, 
 	if verb == "logs" && adminConsoleWord(flag, "--source", partial) {
 		return "log-source", true
 	}
+	if verb == "image" && subcommand == "import" && adminConsoleWord(flag, "--example", partial) {
+		return "image-example", true
+	}
 	if verb == "logs" && adminConsoleWord(flag, "--limit", partial) {
 		return "number", true
 	}
@@ -356,6 +359,8 @@ func adminConsoleResourceID(kind string) string {
 
 func adminConsoleValue(word, kind string, partial bool) bool {
 	switch kind {
+	case "image-example":
+		return adminConsoleWord(word, imageImportNotesExample, partial)
 	case "", "hidden":
 		return false
 	case "account-ref", "project-ref", "app-ref", "env-ref":

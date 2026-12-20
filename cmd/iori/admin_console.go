@@ -192,6 +192,9 @@ func adminSession(ctx context.Context, root string, p profile, stdin io.Reader, 
 		}
 	}
 	ctx = context.WithValue(ctx, vaultRecoveryPolicyKey{}, adminVaultRecovery)
+	if image := os.Getenv("IORI_ADMIN_NOTES_IMAGE"); image != "" {
+		ctx = context.WithValue(ctx, adminNotesImageKey{}, image)
+	}
 	fmt.Fprintln(stderr, adminConsoleUsage)
 	input := bufio.NewReaderSize(stdin, 16<<10)
 	requestInput, _ := ctx.Value(adminConsoleInputKey{}).(func(string) error)

@@ -154,6 +154,7 @@ func showHelp(args []string, mode helpMode, stdout, stderr io.Writer) int {
 	case "image", "image import":
 		fmt.Fprintln(stdout, "Import an approved digest-pinned iori/imports image after auth login --acr 2. Use the returned image digest in your declaration.")
 		fmt.Fprintln(stdout, "Omit --app to use the selected application, or pass app/NAME under the selected project. An exact application ID works without a context.")
+		fmt.Fprintln(stdout, "In an installed admin console with the notes example configured, use image import --example notes in place of --source.")
 	case "delete":
 		fmt.Fprintln(stdout, "Use --if-revision 0 for your unused, unconfirmed environment reservation after auth login --acr 2.")
 		fmt.Fprintln(stdout, "With Kaname withdrawal enabled, pass a dependency-free worker environment's exact stopped revision and sign in with auth login --registration --acr 2.")

@@ -12,7 +12,7 @@ import (
 
 const contextSelectionFlags = "--account --app --project"
 const appCreationFlags = "--confirm-grant --env-name --name --plan --project --reserve-only --timeout"
-const imageImportFlags = "--app --source"
+const imageImportFlags = "--app --example --source"
 
 // Only fixed words are eligible. No lookup of IDs, user profiles or files.
 // The local shell and the attached console share the application vocabulary.
@@ -81,6 +81,10 @@ func consoleCompletion(line string) (string, string) {
 			words = appCreationFlags
 		case "image import":
 			words = imageImportFlags
+			if example, found := strings.CutPrefix(prefix, "--example "); found {
+				prefix = strings.TrimLeft(example, " \t")
+				words = imageImportNotesExample
+			}
 		default:
 			words = ""
 		}
@@ -149,7 +153,9 @@ _iori_complete() {
            elif [[ ${COMP_WORDS[1]} == admin && ${COMP_WORDS[2]} == attach ]]; then
                choices='--port auth console register'
            fi ;;
-        4) if [[ ${COMP_WORDS[1]} == admin && ${COMP_WORDS[2]} == attach && ${COMP_WORDS[3]} == auth ]]; then
+        4) if [[ ${COMP_WORDS[1]} == image && ${COMP_WORDS[2]} == import && ${COMP_WORDS[3]} == --example ]]; then
+               choices='` + imageImportNotesExample + `'
+           elif [[ ${COMP_WORDS[1]} == admin && ${COMP_WORDS[2]} == attach && ${COMP_WORDS[3]} == auth ]]; then
                choices='recover register verify-email'
            fi ;;
         5) if [[ ${COMP_WORDS[1]} == admin && ${COMP_WORDS[2]} == attach && ${COMP_WORDS[3]} == --port ]]; then
