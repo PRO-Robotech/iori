@@ -43,11 +43,12 @@ type TargetResolver interface {
 }
 
 type Config struct {
-	InstallationID string
-	Owners         []OwnerConfig
-	Targets        []TargetBinding
-	Timeout        time.Duration
-	ParallelOwners int
+	InstallationID   string
+	Owners           []OwnerConfig
+	Targets          []TargetBinding
+	Timeout          time.Duration
+	ParallelOwners   int
+	NativeJobOutcome *NativeJobOutcomeConfig
 
 	// RetirementTargets optionally overrides the owner for retirement evidence
 	// on an existing workload or route target.
@@ -62,6 +63,7 @@ type Client struct {
 	timeout          time.Duration
 	parallel         int
 	limit            *semaphore.Weighted
+	nativeJobOutcome *NativeJobOutcomeConfig
 }
 
 var _ statusevidence.Authority = (*Client)(nil)
@@ -73,7 +75,7 @@ func New(config Config, resolver TargetResolver) (*Client, error) {
 	if config.ParallelOwners == 0 {
 		config.ParallelOwners = 8
 	}
-	if !wireIDPattern.MatchString(config.InstallationID) || resolver == nil || len(config.Targets) == 0 ||
+	if !wireIDPattern.MatchString(config.InstallationID) || resolver == nil || (len(config.Targets) == 0 && config.NativeJobOutcome == nil) ||
 		config.Timeout < 0 || config.Timeout > 3*time.Second || config.ParallelOwners < 1 || config.ParallelOwners > 64 {
 		return nil, errors.New("invalid effect owner installation configuration")
 	}
@@ -100,6 +102,15 @@ func New(config Config, resolver TargetResolver) (*Client, error) {
 		}
 		owners[binding.Target] = connection
 	}
+	var nativeJobOutcome *NativeJobOutcomeConfig
+	if config.NativeJobOutcome != nil {
+		if config.InstallationID != "iori-mvp" || !config.NativeJobOutcome.valid() || owners[nativeJobOutcomeTarget] != nil {
+			return nil, errOwnerConfig
+		}
+		native := *config.NativeJobOutcome
+		nativeJobOutcome = &native
+		owners[nativeJobOutcomeTarget] = &ownerConnection{nativeJobOutcome: nativeJobOutcome}
+	}
 	retirementOwners := make(map[store.FenceTarget]*ownerConnection, len(config.RetirementTargets))
 	for _, binding := range config.RetirementTargets {
 		connection := connections[binding.OwnerID]
@@ -110,7 +121,13 @@ func New(config Config, resolver TargetResolver) (*Client, error) {
 		retirementOwners[binding.Target] = connection
 	}
 	return &Client{installation: config.InstallationID, owners: owners, retirementOwners: retirementOwners, resolver: resolver, timeout: config.Timeout,
-		parallel: config.ParallelOwners, limit: semaphore.NewWeighted(int64(config.ParallelOwners))}, nil
+		parallel: config.ParallelOwners, limit: semaphore.NewWeighted(int64(config.ParallelOwners)), nativeJobOutcome: nativeJobOutcome}, nil
+}
+
+func (c *Client) Close() {
+	if c != nil && c.nativeJobOutcome != nil {
+		c.nativeJobOutcome.Reader.Close()
+	}
 }
 
 func (c *Client) ReadStatusEvidence(ctx context.Context, request statusevidence.ReadRequest) (statusevidence.ReadResult, error) {
@@ -132,6 +149,9 @@ func (c *Client) ReadStatusEvidence(ctx context.Context, request statusevidence.
 				return errOwnerUnavailable
 			}
 			defer c.limit.Release(1)
+			if owner.nativeJobOutcome != nil {
+				return owner.nativeJobOutcome.read(ctx, scope, group, result.Items)
+			}
 			if err := readGroup(ctx, owner, scope, group, result.Items); err != nil {
 				return err
 			}

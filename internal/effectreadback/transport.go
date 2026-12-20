@@ -50,8 +50,9 @@ type OwnerConfig struct {
 }
 
 type ownerConnection struct {
-	endpoint string
-	client   *http.Client
+	endpoint         string
+	client           *http.Client
+	nativeJobOutcome *NativeJobOutcomeConfig
 }
 
 func newOwnerConnection(config OwnerConfig, timeout time.Duration) (*ownerConnection, error) {

@@ -135,6 +135,7 @@ type EvidenceConfig struct {
 	ParallelOwners          int                                  `json:"parallelOwners"`
 	KubernetesReadback      []kubernetesStatusReadbackConfig     `json:"kubernetesReadback,omitempty"`
 	InitialWorkloadReadback *initialWorkloadStatusReadbackConfig `json:"initialWorkloadReadback,omitempty"`
+	NativeJobOutcome        *Database                            `json:"nativeJobOutcome,omitempty"`
 }
 
 type PlacementConfig struct {
@@ -253,12 +254,27 @@ func (c Config) LoadEffectAuthorities(ctx context.Context, controllers apigrpc.C
 			catalogue = append(catalogue, target)
 		}
 	}
+	if e.NativeJobOutcome != nil {
+		if p.InitialWorkload == nil || p.InitialWorkload.JobTargetID != "native-jobs" || p.Fixed != nil {
+			return nil, nil, errors.New("native Job outcome readback requires the installed Job placement")
+		}
+		catalogue = append(catalogue, store.FenceTarget{Kind: "jobs", TargetID: "native-jobs"})
+	}
 	resolver, planner, err := p.openAuthorities(ctx, c.InstallationID, catalogue, e.Owners, controllers, controllerClients)
 	if err != nil {
 		return nil, nil, err
 	}
+	if e.NativeJobOutcome != nil {
+		config.NativeJobOutcome, err = c.loadNativeJobOutcome(ctx)
+		if err != nil {
+			return nil, nil, fmt.Errorf("load native Job evidence: %w", err)
+		}
+	}
 	reader, err := effectreadback.New(config, resolver)
 	if err != nil {
+		if config.NativeJobOutcome != nil {
+			config.NativeJobOutcome.Reader.Close()
+		}
 		return nil, nil, err
 	}
 	return reader, planner, nil

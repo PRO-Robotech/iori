@@ -13,6 +13,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/access"
 	"github.com/PRO-Robotech/iori/internal/apiruntime"
 	"github.com/PRO-Robotech/iori/internal/cliportal"
+	"github.com/PRO-Robotech/iori/internal/effectreadback"
 	"github.com/PRO-Robotech/iori/internal/kanameauthority"
 	"github.com/PRO-Robotech/iori/internal/kanameregistry"
 	"github.com/PRO-Robotech/iori/internal/service"
@@ -149,8 +150,15 @@ func (config Config) openRuntime(ctx context.Context, owners InstalledAuthoritie
 	}
 	var planner service.AssignmentPlanAuthority
 	var statusEvidence statusevidence.Authority
+	var evidence *effectreadback.Client
+	defer func() {
+		if err != nil {
+			evidence.Close()
+		}
+	}()
 	if !loaded.EmptyControllerCatalog {
-		evidence, plans, err := config.LoadEffectAuthorities(ctx, loaded.Controllers, loaded.PrivateKaname.ServiceAccountClients)
+		var plans *effectreadback.AssignmentPlanner
+		evidence, plans, err = config.LoadEffectAuthorities(ctx, loaded.Controllers, loaded.PrivateKaname.ServiceAccountClients)
 		if err != nil {
 			return nil, nil, fmt.Errorf("configure effect evidence: %w", err)
 		}
@@ -206,6 +214,7 @@ func (config Config) openRuntime(ctx context.Context, owners InstalledAuthoritie
 	}
 	return runtime, func() error {
 		defer manifests.Close()
+		defer evidence.Close()
 		err := errors.Join(runtime.Close(), effectReader.Close(), closeScoped())
 		if closeKaname != nil {
 			err = errors.Join(err, closeKaname())

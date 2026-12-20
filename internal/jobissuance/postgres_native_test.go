@@ -294,7 +294,8 @@ func nativeIssuanceFixture(t *testing.T) (*pgxpool.Pool, *jobledger.Postgres, *N
 		`CREATE ROLE iori_job_native_ledger_fixture LOGIN IN ROLE iori_job_ledger_runtime`, `CREATE ROLE iori_job_plan_runtime NOLOGIN`,
 		`CREATE ROLE iori_job_issuance_runtime NOLOGIN`, `CREATE ROLE iori_job_issuance_native_runtime NOLOGIN`,
 		`CREATE ROLE iori_job_issuance LOGIN IN ROLE iori_job_issuance_native_runtime`, `CREATE ROLE iori_job_issuance_native_reader NOLOGIN`,
-		`CREATE ROLE iori_job_issuance_reader LOGIN IN ROLE iori_job_issuance_native_reader`} {
+		`CREATE ROLE iori_job_issuance_reader LOGIN IN ROLE iori_job_issuance_native_reader`, `CREATE ROLE iori_job_outcome_read_runtime NOLOGIN`,
+		`CREATE ROLE iori_job_outcome_reader LOGIN IN ROLE iori_job_outcome_read_runtime`} {
 		if _, err := cluster.Exec(ctx, query); err != nil {
 			t.Fatal(err)
 		}
@@ -302,6 +303,7 @@ func nativeIssuanceFixture(t *testing.T) (*pgxpool.Pool, *jobledger.Postgres, *N
 	t.Cleanup(func() {
 		for _, query := range []string{`DROP DATABASE iori`, `DROP ROLE iori_job_issuance`, `DROP ROLE iori_job_issuance_native_runtime`,
 			`DROP ROLE iori_job_issuance_reader`, `DROP ROLE iori_job_issuance_native_reader`,
+			`DROP ROLE iori_job_outcome_reader`, `DROP ROLE iori_job_outcome_read_runtime`,
 			`DROP ROLE iori_job_issuance_runtime`, `DROP ROLE iori_job_plan_runtime`, `DROP ROLE iori_job_native_ledger_fixture`, `DROP ROLE iori_job_ledger_runtime`} {
 			if _, err := cluster.Exec(context.Background(), query); err != nil {
 				t.Error(err)
@@ -315,7 +317,7 @@ func nativeIssuanceFixture(t *testing.T) (*pgxpool.Pool, *jobledger.Postgres, *N
 	t.Cleanup(owner.Close)
 	for _, name := range []string{"20261205130000_job_ledger.sql", "20261205140000_job_outcomes.sql", "20261213020000_job_fence_dispatch.sql",
 		"20261213030000_job_pod_attempts.sql", "20261207020000_job_plans.sql", "20261213010000_job_issuance.sql", "20261220080000_kind_job_native_issuance.sql",
-		"20261220090000_kind_job_native_issuance_readback.sql"} {
+		"20261220090000_kind_job_native_issuance_readback.sql", "20261220100000_kind_job_outcome_readback.sql"} {
 		raw, err := os.ReadFile("../../deploy/postgresql/" + name)
 		if err != nil {
 			t.Fatal(err)
@@ -327,7 +329,7 @@ func nativeIssuanceFixture(t *testing.T) (*pgxpool.Pool, *jobledger.Postgres, *N
 		}
 	}
 	if _, err := owner.Exec(ctx, `GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system()
-		TO iori_job_ledger_runtime, iori_job_issuance_native_runtime, iori_job_issuance_native_reader`); err != nil {
+		TO iori_job_ledger_runtime, iori_job_issuance_native_runtime, iori_job_issuance_native_reader, iori_job_outcome_read_runtime`); err != nil {
 		t.Fatal(err)
 	}
 	ledger, err := jobledger.OpenPodAdmissionPostgres(ctx, parse(ledgerLogin, "iori"), &issuanceFixtureWAL{})
