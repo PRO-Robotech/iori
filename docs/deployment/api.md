@@ -1,16 +1,18 @@
 # Установка сервера Iori API
 
-Установочный пакет включает образ `iori-api`. Подготовьте зависимости и отдельную учётную запись для init-контейнера `iori-migrate`. Он применяет миграции до старта API в том же Pod. Серверу выдайте PostgreSQL login с ролью `iori_runtime` и DSN с `sslmode=verify-full`. Первые соединения проверяют права роли, версии и контрольные суммы обязательных миграций. [Подготовка платформы](platform.md#2-зафиксировать-кандидата-и-подготовить-зависимости) · [Сборка и проверка пакета](platform.md#собрать-и-проверить-пакет-компонентов)
+Для чистого Kind используйте [инструкцию из проверенного комплекта](openbao-kind.md#профиль-v78-и-граница-проверки). Закреплённый чарт Iori разворачивает API с остальными компонентами установки. Для Flux или Argo CD требуется проверка порядка установки зависимостей и Helm `lookup` на целевой площадке. Изменения ресурсов задаются в версии чарта и его параметрах. Сертификаты и рабочие материалы поступают через контроллеры платформы. [Исходный чарт Iori](../../deploy/iori/Chart.yaml)
+
+Init-контейнер `iori-migrate` применяет миграции до старта API в том же Pod. У него отдельная роль PostgreSQL. Сервер работает под логином с ролью `iori_runtime` и DSN с `sslmode=verify-full`. Первые соединения проверяют права роли, версии и контрольные суммы обязательных миграций. [Шаблон API](../../deploy/iori/templates/api.yaml) · [Материалы PostgreSQL](../../deploy/iori/templates/_api-postgres.tpl)
 
 В production `iori-api` передаёт исходный JWT Kaname и подписанное доказательство операции защищённому маршруту по mTLS. Маршрут предъявляет Vault тот же JWT. До открытия доступа подтвердите D5/D6 на целевой установке. [Контракт Vault](../product/production/vault-contract.md#роли-и-удостоверения)
 
 ## Конфигурация процесса
 
-`iori-api --config /var/run/iori/api/config.json` читает один JSON-профиль установки `version=1`. Передайте ссылки на защищённые файлы с абсолютными путями. Для Kubernetes поместите эти файлы в плоский каталог. Разделы профиля и формат описаны рядом с загрузчиками. [Общий профиль](../../internal/apiconfig/config.go) · [Kaname и ключи доказательств](../../internal/apiconfig/runtime.go) · [Профили площадки](../../internal/apiconfig/platform.go) · [Профиль Vault](../../internal/apiconfig/vault.go)
+`iori-api --config /var/run/iori/api/config.json` читает один JSON-профиль установки `version=1`. Пути к материалам абсолютны и относятся к файловым проекциям процесса. Профиль описывает входы API. Способ доставки этих материалов задаёт чарт. [Общий профиль](../../internal/apiconfig/config.go) · [Kaname и ключи доказательств](../../internal/apiconfig/runtime.go) · [Профили площадки](../../internal/apiconfig/platform.go) · [Профиль Vault](../../internal/apiconfig/vault.go)
 
 | Раздел | Что закрепить |
 |---|---|
-| `public`, `private`, `ops`, `shutdownTimeout` | `public.address` на `0.0.0.0:8443` с серверной TLS-парой. `private.address` на `0.0.0.0:9443` с отдельной серверной парой и CA контроллеров. `ops.address` на `0.0.0.0:8081` для проб kubelet. `shutdownTimeout` до `25s` оставляет запас в 30 секундах завершения Pod. Рендерер передаёт `--kubernetes`, чтобы процесс проверял профиль портов и время завершения перед запуском. |
+| `public`, `private`, `ops`, `shutdownTimeout` | `public.address` на `0.0.0.0:8443` с серверной TLS-парой. `private.address` на `0.0.0.0:9443` с серверной парой и CA контроллеров. `ops.address` на `0.0.0.0:8081` для проб kubelet. `shutdownTimeout` до `25s` оставляет запас в 30 секундах завершения Pod. Чарт передаёт `--kubernetes`, чтобы процесс проверял профиль портов и время завершения перед запуском. |
 | `database`, `preconditionKeys`, `cursorKeys`, `vaultDigestKeys` | DSN и отдельный CA базы. Для каждого из трёх назначений свои ключи. При замене активного ключа учитывайте проверку уже выпущенных предпосылок, курсоров и квитанций. |
 | `runtime` | Точный issuer Kaname, разные аудитории публичного и приватного API, профили контроллеров, ключи регистрации и подписанного барьера. `runtime.kanameAuthorities` закрепляет дескриптор и mTLS-профиль регистрации. |
 | `platform` | Для каждой зависимости закрепите endpoint, доверенный CA и разрешённую идентичность. Нужны владельцы WAL, OCI, маршрута, привязок БД, размещения, свидетельств исполнения и подтверждения профиля Vault. Для `protected-oauth` закрепите выделенную аудиторию того же issuer Kaname, параметры Vault и ключи доказательств. |
@@ -19,11 +21,11 @@
 
 Для первого запуска площадки без зарегистрированных контроллеров укажите `runtime.emptyControllerCatalog: true`. В `runtime.privateKaname` оставьте только отдельную аудиторию. Опустите `runtime.assignmentProof`, настройки переходов trusted-build, `platform.placement` и `platform.evidence`. Приватный mTLS-слушатель отклоняет запросы контроллеров до обращения к Kaname. Публичное чтение статуса использует Kaname и WAL. Новая ревизия без назначения возвращает `unassigned`, а текущее назначение из сохранённой истории остаётся в состоянии `fence_plan_changed` до проверки действующей схемы размещения. После регистрации контроллеров установите их удостоверения, размещение и источники доказательств в одном согласованном профиле.
 
-Для предварительно зарегистрированных ключей передайте имена Secrets в `api.controllerEnrollmentSecrets` и перечислите их проекции по порядку в `runtime.controllerEnrollmentFiles`. Первый путь — `/var/run/iori/controller-enrollment/0.json`. API монтирует только `profile.json` и сверяет установку, issuer Kaname, приватную аудиторию, ServiceAccount и SPIFFE URI. Один профиль задаёт одновременно разрешённый OAuth client ID и соответствие TLS-пира служебной учётке. Срок действия проверяется при допуске контроллера, а публичный контур может стартовать и с истёкшей регистрацией. Для этого способа опустите `runtime.controllerProfilesFile` и `runtime.privateKaname.serviceAccountClients`. Закрытый ключ из Secret монтируется только в контроллер.
+Контракт предварительной регистрации использует `api.controllerEnrollmentSecrets` для ссылок на материалы, доставленные площадкой, и `runtime.controllerEnrollmentFiles` для упорядоченного списка файлов. Первый путь — `/var/run/iori/controller-enrollment/0.json`. API читает только `profile.json` и сверяет установку, issuer Kaname, приватную аудиторию, ServiceAccount и SPIFFE URI. Профиль связывает OAuth client ID с TLS-пиром служебной учётки. Срок действия проверяется при допуске контроллера. Этому способу соответствуют пустые `runtime.controllerProfilesFile` и `runtime.privateKaname.serviceAccountClients`. Закрытый ключ получает только контроллер. Для штатного профиля Kind действуют удостоверения и порядок выпуска из [runbook](openbao-kind.md#имена-и-границы-доступа).
 
 ### Пин нативных RPC Kaname
 
-Доставьте `kaname-api.pb` в формате protobuf `FileDescriptorSet` с зависимостями из точной ревизии сборки владельца Kaname. Сверьте исходный SHA и SHA-256 дескриптора по доверенной записи выпуска Kaname. Укажите их в `runtime.kanameAuthorities` как `sourceRevision` (40 символов) и `descriptorSha256` (64 символа). `descriptorFile` указывает на `/var/run/iori/api/kaname-api.pb`. Для регистрации нужен унарный `kaname.cloud.iam.v1.InternalIAMService.CheckRegistration`.
+Профиль закрепляет `kaname-api.pb` в формате protobuf `FileDescriptorSet` с зависимостями из той же ревизии сборки Kaname. `runtime.kanameAuthorities` содержит `sourceRevision` (40 символов) и `descriptorSha256` (64 символа). `descriptorFile` указывает на `/var/run/iori/api/kaname-api.pb`. Для регистрации используется унарный `kaname.cloud.iam.v1.InternalIAMService.CheckRegistration`.
 
 Для production задайте `platform.vault.authMode: "protected-oauth"`. В `runtime.kanameAuthorities` оставьте только дескриптор и peer регистрации. Клиент и аудитория настраиваются в Kaname как обычные параметры OAuth. Настройки Vault и выпуска доказательств принадлежат внешнему контуру интеграции. [Граница Kaname](../product/production/kaname-adapter.md#d5-штатная-выдача-oauth-и-проверки-iam)
 
@@ -31,7 +33,7 @@
 
 ### Прямой профиль Vault
 
-В Kaname настройте обычную выдачу OAuth на зарегистрированного клиента и аудиторию. Для Vault настройте OAuth Resource Server и сопоставьте субъекта с Vault Identity. Для стендового OpenBao настройте JWT mount, inline-роль и точное соответствие entity alias по инструкции владельца проекции. Внешний провижионер Iori сверяет профиль и синхронизирует производные ACL. Доступ прикладных субъектов к значениям проходит только через защищённый маршрут. Маршрут проверяет отдельное доказательство операции до запроса к KV. Для поставляемой конфигурации нужен Vault Enterprise 2.2+, поскольку провижионер проверяет поле `authorization_details_claim` в конфигурации Vault. Профиль использует `optional_authorization_details=true`, поэтому Kaname выдаёт штатный JWT. [Границы прямого доступа](../product/production/vault-contract.md#роли-и-удостоверения) · [Настройка провижионера](platform.md#владелец-проекции-acl-vault) · [Vault OAuth Resource Server](https://developer.hashicorp.com/vault/api-docs/system/config-oauth-resource-server)
+Kaname выдаёт обычный OAuth JWT зарегистрированному клиенту для точной аудитории. Защищённый маршрут проверяет доказательство операции до запроса к KV. Владельцы проекции синхронизируют производные ACL. Для Kind контур OpenBao и его параметры задаёт поставка из [runbook](openbao-kind.md#профиль-v78-и-граница-проверки). Внешний профиль Vault OAuth Resource Server — отдельный контракт площадки. В нём провижионер проверяет `authorization_details_claim`, а `optional_authorization_details=true` позволяет Kaname выдавать штатный JWT. [Границы прямого доступа](../product/production/vault-contract.md#роли-и-удостоверения) · [Владелец проекции](platform.md#владелец-проекции-acl-vault)
 
 Для production задайте `platform.vault.authMode=protected-oauth`. `origin`, `namespace`, `kvMount` и `profileDigest` закрепляют авторитетный Vault. `protected.route.owner` задаёт отдельный origin, SPIFFE URI и mTLS-материалы защищённого маршрута. API передаёт туда Vault-аудиторный JWT в `Authorization`. Маршрут пересобирает точный запрос к Vault и предъявляет токен в `X-Vault-Token`. Vault OAuth Resource Server проверяет issuer, подпись, аудиторию и срок JWT, сопоставляет `sub` с Identity и активной записью Agent Registry и применяет проекцию ACL. [Vault OAuth Resource Server](https://developer.hashicorp.com/vault/ai/iam/concepts/oauth-profiles)
 
@@ -51,39 +53,23 @@
 
 ### Экспериментальный gRPC-профиль Vault
 
+Этот профиль относится к изолированным проверкам интеграционного контракта. Путь установки Kind использует защищённый профиль OpenBao.
+
 Для воспроизведения стендовой проверки настройте `platform.vault.authMode=kaname-jwt`, пустой `jwtMount` и нулевые `tokenTtlSeconds` и `tokenExplicitMaxTtlSeconds`. Укажите точные `origin`, `namespace`, `kvMount`, доверенный `caFile` и утверждённый `profileDigest`. В `grant` закрепите issuer, выделенную аудиторию, `keyId` и RSA public key стендового издателя. `exchangeAudience` задаёт аудиторию JWS для этого адаптера. [Конфигурация экспериментального профиля](../../internal/apiconfig/vault.go)
 
 `runtime.kanameAuthorities.vaultIssuerMethod` фиксирует совместимый стендовый унарный метод. В `vaultExchange` задайте адрес, `peerUri` и отдельное mTLS-удостоверение стендового издателя. URI клиента совпадает с `platform.vault.caller`. Этот издатель подписывает JWT с `authorization_details`, `projection_revision` и `projection_digest`. [Стендовый формат](../product/production/vault-adapter.md#утверждения-и-версия-формата)
 
 ### Лабораторный JWT login
 
-Для стенда с Vault Community оставьте `authMode` пустым, укажите JWT auth mount и допустимые положительные TTL. В `runtime.kanameAuthorities.vaultExchange` закрепите адрес и mTLS-идентичность стендового издателя JWT. При пустом `vaultIssuerMethod` Iori вызывает у этого издателя тестовый метод `ExchangeVaultGrant`. `POST /v1/read-back-role` подтверждает роль, после чего Iori получает `auth.client_token` при входе в Vault. [Лабораторный профиль](../product/production/vault-adapter.md#лабораторный-jwt-login)
+Это лабораторный контракт для Vault Community с пустым `authMode`, JWT auth mount и положительными TTL. `runtime.kanameAuthorities.vaultExchange` закрепляет адрес и mTLS-идентичность тестового издателя JWT. При пустом `vaultIssuerMethod` Iori вызывает `ExchangeVaultGrant`. `POST /v1/read-back-role` подтверждает роль, после чего Iori получает `auth.client_token` при входе в Vault. [Лабораторный профиль](../product/production/vault-adapter.md#лабораторный-jwt-login)
 
 ## Манифест Kubernetes
 
-Опубликуйте проверенный OCI-образ в целевом реестре и сверьте digest. Подготовьте защищённый каталог `IORI_API_MATERIAL` с `config.json`, `kaname-api.pb` и файлами TLS, ключей, контроллеров и DSN. Создайте Secret с отдельным именем на каждую конфигурацию. Рендерер монтирует его только для чтения с группой `65532`. Создайте отдельный `iori-migrate-material` с ключами `dsn` и `ca.crt` для миграционной роли. Флаг `--migration-secret` позволяет указать версионированное имя. Для публичного и приватного входов отдельно укажите точные namespace и метки Pod, которым разрешён доступ. Повторите флаг для каждого разрешённого набора.
+Чарт создаёт Deployment и отдельные входы `iori-api:443` для HTTPS и `iori-api-private:9443` для gRPC с mTLS. NetworkPolicy различают публичных и приватных клиентов. Контроллер на приватном входе предъявляет сертификат и Kaname-удостоверение. Служебный порт предназначен для проб kubelet. Мигратор получает DSN и CA из отдельной проекции. Параметры и образы берутся из комплекта одной ревизии. [Порядок установки](openbao-kind.md#профиль-v78-и-граница-проверки) · [Настройка входов API](../../deploy/iori/templates/api.yaml)
 
-```bash
-kubectl -n "$IORI_NAMESPACE" create secret generic "$IORI_API_SECRET" \
-  --from-file="$IORI_API_MATERIAL" --dry-run=client -o json \
-  | jq '.immutable = true' | kubectl create -f -
+Три зоны отказа, свободная ёмкость для rolling update, физические копии PostgreSQL и независимый региональный WAL относятся к целевому профилю HA. Для него нужны отдельная поставка площадки и результаты проверки на этой площадке. [Эксплуатационный профиль](../product/production/implementation.md#5-целевой-профиль-нагрузки-и-slo)
 
-python3 scripts/render-release-components.py api --release "$IORI_BUNDLE/release.json" \
-  --namespace "$IORI_NAMESPACE" --image-repository "$IORI_API_IMAGE_REPOSITORY" \
-  --secret "$IORI_API_SECRET" --profile production-ha \
-  --public-peer 'edge:app=iori-ingress' --private-peer 'controllers:app=iori-controller' \
-  > "$IORI_API_MANIFEST"
-
-jq '.items[] | select(.kind == "NetworkPolicy")' "$IORI_API_MANIFEST" | kubectl apply -f -
-kubectl apply -f "$IORI_API_MANIFEST"
-kubectl -n "$IORI_NAMESPACE" rollout status deployment/iori-api
-```
-
-Манифест создаёт Deployment и сервисы `iori-api:443` для HTTPS и `iori-api-private:9443` для gRPC с mTLS. Закрепите сертификаты за именами, по которым клиенты обращаются к сервисам. Перед открытием входов подтвердите действие NetworkPolicy в используемом CNI, включая отказ из Pod без нужной метки. TLS должен доходить до процесса Iori. Для приватного канала сертификат и Kaname-удостоверение предъявляет контроллер. Служебный порт доступен для проб kubelet, Service для него отсутствует. Профиль `production-ha` устанавливает три API-реплики по умолчанию. Параметр `--replicas` принимает от 3 до 9. На каждую реплику выделяются 4 vCPU и 4 ГиБ памяти. Допуск планировщика требует распределения по трём доступным зонам с меткой `topology.kubernetes.io/zone`. PodDisruptionBudget допускает одну добровольную потерю реплики, а rolling update сохраняет действующие реплики и требует место для одной дополнительной. Для профиля `default` предусмотрены две реплики с запросами 100m CPU и 128 МиБ памяти.
-
-Внешний edge разворачивается площадкой в трёх зонах с тремя репликами по 2 vCPU и 2 ГиБ. TLS до публичного ClusterIP и выбор разрешённых Pod остаются частью конфигурации установки. Перед замерами HA подтвердите на целевой площадке размещение и свободную ёмкость, физические копии PostgreSQL и региональный кворум WAL. [Эксплуатационный профиль](../product/production/implementation.md#5-целевой-профиль-нагрузки-и-slo)
-
-Если нужен операторский интерфейс, настройте `maintenance.listen.address` на `127.0.0.1:10443`, отдельные TLS-материалы и узкий контур операций. `--with-maintenance` объявляет порт контейнера для доступа через разрешённый оператору port-forward к Pod. При пробросе сохраните проверку DNS-имени в сертификате API, mTLS и полномочия оператора. [Закрытие зависшего намерения Vault](platform.md#закрыть-зависшее-намерение-vault)
+Операторский вход `maintenance` имеет отдельные TLS-материалы и узкие полномочия. В Kind его подключает чарт для установленного контура операций. [Закрытие зависшего намерения Vault](platform.md#закрыть-зависшее-намерение-vault)
 
 ## Проверка установки
 

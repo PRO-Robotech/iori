@@ -1,25 +1,22 @@
-# Установить узловой CRI guard
+# Контракт узлового CRI guard
 
-Пакет v17 содержит `bin/iori-runtime-guard` для Linux amd64. Guard принимает CRI RuntimeService и ImageService от kubelet на одном Unix-сокете, проверяет CREATE допущенных контейнеров и сохраняет выбранный containerd манифест перед Start. Узловой процесс выдаёт записи текущей эпохи через закрытый mTLS-вход `POST /v1/container-create:read`. [Проверка пакета и подписи](platform.md#собрать-и-проверить-пакет-компонентов) · [Контракт истории CREATE](../product/production/platform-adapters.md)
+Архивный пакет v17 содержит `bin/iori-runtime-guard` для Linux amd64. Guard принимает CRI RuntimeService и ImageService от kubelet на одном Unix-сокете, проверяет CREATE допущенных контейнеров и сохраняет выбранный containerd манифест перед Start. Узловой процесс выдаёт записи текущей эпохи через закрытый mTLS-вход `POST /v1/container-create:read`.
+
+Это отдельный узловой профиль. Для его эксплуатации нужна поставка образа узла или управляемого профиля хоста, а для RBAC и RuntimeClass — чарт либо постоянный контроллер. Терминальные доказательства Job требуют отдельного подключения Guard и сквозной проверки. [Штатная установка Kind](openbao-kind.md#профиль-v78-и-граница-проверки) · [Проверка пакета и подписи](platform.md#собрать-и-проверить-пакет-компонентов) · [Контракт истории CREATE](../product/production/platform-adapters.md)
 
 ## Подготовить узел
 
-Используйте зарегистрированный worker с доступом к действующему Kubernetes API. Введите узел в обслуживание и завершите размещённые на нём нагрузки перед сменой runtime. Сохраните точные `metadata.uid` Node и каждого разрешённого namespace из API. `nodeName` должен совпадать с `spec.nodeName` Pod на этом узле.
+Контур управления узлами переводит зарегистрированный worker в обслуживание и завершает размещённые нагрузки перед сменой runtime. Профиль сохраняет `metadata.uid` Node и разрешённых namespace из Kubernetes API. `nodeName` совпадает с `spec.nodeName` Pod на этом узле.
 
 Запускайте отдельно штатный containerd `2.2.10-k3s1` из закреплённого K3s `v1.34.13+k3s1` через распакованный `bin/containerd`. K3s использует имя запуска для выбора команды общего бинарника. Включите этот же каталог в `PATH` узлового сервиса для `runc` и shim. Возьмите настройки CRI образов, CNI, snapshotter и runtime handlers из конфигурации этого K3s. Подготовьте новый каталог данных containerd. Укажите прямой digest sandbox-образа в `pinned_images.sandbox` и включите `use_local_image_pull = true`. Перенесите настройки доверенных реестров и CNI для данного узла. [Сборка бинарников K3s](https://github.com/k3s-io/k3s/blob/v1.34.13%2Bk3s1/scripts/build#L115-L126) · [Версия containerd](https://github.com/k3s-io/k3s/blob/v1.34.13%2Bk3s1/go.mod#L8-L11) · [Шаблон containerd v3](https://github.com/k3s-io/k3s/blob/v1.34.13%2Bk3s1/pkg/agent/templates/templates.go#L181-L248)
 
 Разместите backend в `/run/iori-containerd/containerd.sock` с отдельным каталогом владельца процесса `0700`. Guard держит блокировку этого каталога и оставляет в нём маркер инкарнации до остановки соответствующего процесса containerd. Запускайте guard на хосте в PID namespace runtime с доступом к его `/proc`. Kubelet получает только `/run/iori-runtime-guard/cri.sock`. Закройте доступ Pod, preload, `ctr` и других узловых клиентов к нативным операциям с образами, контейнерами и задачами. Проведите загрузку образов kubelet через ImageService guard. Контроль этого доступа нужен на всём интервале CREATE, подтверждения записи и Start.
 
-На узле установите бинарник и подготовьте каталоги. Хранилище журнала должно поддерживать `fsync` и атомарное переименование без замены файла. Сохраните его при перезапуске или обновлении процесса.
-
-```bash
-install -o root -g root -m 0755 "$IORI_BUNDLE/bin/iori-runtime-guard" /usr/local/sbin/iori-runtime-guard
-install -d -o root -g root -m 0700 /etc/iori/runtime-guard /var/lib/iori-runtime-guard
-```
+Управляемый профиль хоста закрепляет бинарник по `/usr/local/sbin/iori-runtime-guard` с владельцем `root:root` и правами `0755`. Каталоги `/etc/iori/runtime-guard` и `/var/lib/iori-runtime-guard` имеют права `0700`. Хранилище журнала поддерживает `fsync` и атомарное переименование без замены файла. Оно сохраняется при перезапуске или обновлении.
 
 ## Настроить доверие и правила допуска
 
-Выделите узлу отдельное удостоверение Kubernetes. Через ClusterRole и ClusterRoleBinding дайте `get` на `nodes` с `resourceNames` для точного `nodeName` и `get` на `namespaces` со списком закреплённых namespace. В каждом таком namespace дайте `get` на `pods` через Role и RoleBinding. Guard сверяет UID Node по API до и после проверки области Pod. Сохраните CA Kubernetes и ограниченный bearer token в файлах узла. Обновляйте token до истечения и сохраняйте права `0400` или `0600` для владельца процесса. [Права Kubernetes RBAC](https://v1-34.docs.kubernetes.io/docs/reference/access-authn-authz/rbac/#referring-to-resources)
+В профиле отдельного узлового удостоверения ClusterRole ограничивает `get` на `nodes` точным `nodeName`, а `get` на `namespaces` списком закреплённых namespace. В каждом таком namespace Role ограничивает доступ `get` к `pods`. Эти права доставляются через чарт или контроллер площадки. Guard сверяет UID Node до и после проверки области Pod. Профиль узла обеспечивает проекцию CA и обновление ограниченного bearer-токена до истечения срока. Файлы закрыты правами `0400` или `0600`. [Права Kubernetes RBAC](https://v1-34.docs.kubernetes.io/docs/reference/access-authn-authz/rbac/#referring-to-resources)
 
 Профиль `managed: true` проверяет обычный контейнер `app`. Возьмите ссылку платформенного manifest из допущенного плана и укажите её в Pod в форме `registry/repository@sha256:…`. Guard связывает точный Pod UID, переданную kubelet ссылку, CRI config digest и манифест, выбранный containerd. Для двух init-контейнеров закрепите `containerName`, образ и OCI config digest. Сохраняйте соответствие namespace идентификатору `accountId` и имени ServiceAccount идентификатору `applicationId`.
 
@@ -96,7 +93,7 @@ install -d -o root -g root -m 0700 /etc/iori/runtime-guard /var/lib/iori-runtime
 
 В примере systemd `iori-containerd.service` запускает закреплённый внешний containerd и сигнализирует о готовности через `Type=notify`. Для его backend задайте `RuntimeDirectory=iori-containerd` и `RuntimeDirectoryMode=0700`. Укажите этот же сокет в `[grpc].address` конфигурации containerd. Сохраните зависимости и параметры штатного сервиса containerd для cgroup и CNI. [Unit containerd закреплённой версии](https://github.com/k3s-io/containerd/blob/203605655a9ab5f95ef12485464f9b0ec78f634d/containerd.service)
 
-Установите `/etc/systemd/system/iori-runtime-guard.service`.
+Пример unit для управляемого профиля узла.
 
 ```ini
 [Unit]
@@ -115,16 +112,16 @@ StateDirectoryMode=0700
 ExecStart=/usr/local/sbin/iori-runtime-guard --config /etc/iori/runtime-guard/config.json
 ```
 
-В drop-in узлового сервиса K3s добавьте `Requires=iori-runtime-guard.service` и `After=iori-runtime-guard.service` в секцию `[Unit]`. Укажите оба endpoint в действующем конфигурационном файле K3s. `container-runtime-endpoint` переводит K3s на внешний CRI. [Флаги K3s v1.34.13+k3s1](https://github.com/k3s-io/k3s/blob/v1.34.13%2Bk3s1/pkg/cli/cmds/agent.go#L131-L144)
+Узловой сервис K3s зависит от Guard через `Requires=iori-runtime-guard.service` и `After=iori-runtime-guard.service`. Оба CRI endpoint в конфигурации K3s указывают на frontend Guard. [Флаги K3s v1.34.13+k3s1](https://github.com/k3s-io/k3s/blob/v1.34.13%2Bk3s1/pkg/cli/cmds/agent.go#L131-L144)
 
 ```yaml
 container-runtime-endpoint: /run/iori-runtime-guard/cri.sock
 image-service-endpoint: /run/iori-runtime-guard/cri.sock
 ```
 
-После `systemctl daemon-reload` запустите `iori-runtime-guard.service`, дождитесь нового `scopeFile` и проверьте frontend командой `k3s crictl --runtime-endpoint unix:///run/iori-runtime-guard/cri.sock --timeout 15s version`. Затем поднимите узловой сервис K3s с указанными зависимостями. Проверьте URI сервера и передайте наблюдателю текущие `installationId`, `clusterId`, `nodeUid`, `runtimeEpoch` и `runtimeIncarnation` из защищённого `scopeFile`. Верните узел в планирование для проверочной нагрузки штатного контроллера. По точному container ID, UID Pod, sandbox и номеру попытки запросите историю mTLS-наблюдателем. Проверьте SHA-256 платформенного манифеста, текущий `scope` и время сохранения записи до CRI StartedAt. Для отклонённого CREATE проверьте отсутствие записи и старта. [Параметры CRI клиента](https://github.com/kubernetes-sigs/cri-tools/blob/v1.34.0/cmd/crictl/main.go#L231-L250)
+До допуска проверочной нагрузки профиль узла подтверждает актуальный `scopeFile` и доступность CRI frontend. Наблюдатель использует точный URI сервера и `installationId`, `clusterId`, `nodeUid`, `runtimeEpoch`, `runtimeIncarnation` из защищённого `scopeFile`. Для Pod штатного контроллера приёмка сверяет container ID, UID Pod, sandbox, номер попытки, SHA-256 платформенного манифеста и запись до CRI StartedAt. Для отклонённого CREATE проверяется отсутствие записи и старта. [Параметры CRI клиента](https://github.com/kubernetes-sigs/cri-tools/blob/v1.34.0/cmd/crictl/main.go#L231-L250)
 
-Guard сериализует изменение образов и жизненного цикла. Пока выполняется `PullImage` или остановка, другие мутации ждут в пределах срока вызова kubelet. Неопределённый результат мутации или записи закрывает эпоху. Для восстановления снимите узел с размещения, остановите kubelet и guard, запустите новый процесс containerd и поднимите guard с тем же долговечным корневым каталогом журнала. Guard выделит новую эпоху и новый каталог. Создайте нагрузки заново и передайте наблюдателю новый `scopeFile`. Запись предыдущей эпохи сохраняется для аудита.
+Guard сериализует изменение образов и жизненного цикла. Пока выполняется `PullImage` или остановка, другие мутации ждут в пределах срока вызова kubelet. Неопределённый результат мутации или записи закрывает эпоху. Управляемое восстановление выводит узел из размещения, останавливает kubelet и Guard и меняет процесс containerd. Guard использует тот же долговечный корень журнала, выделяет новую эпоху и новый каталог. Штатный контроллер создаёт Pod заново, наблюдатель получает новый `scopeFile`. Запись предыдущей эпохи сохраняется для аудита.
 
 ## Подтвердить запуск процесса после launcher
 

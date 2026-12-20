@@ -1,5 +1,7 @@
 # Чтение фактического состояния Deployment
 
+В штатном профиле Kind чарт Iori связывает читателя ограждения и наблюдение workload с `iori-proxy`. Ниже описаны их проверки и интерфейсы отдельных адаптеров для площадок со своей поставкой. Готовность подтверждается для точной ревизии в конкретной установке. [Runbook Kind](openbao-kind.md#профиль-v78-и-граница-проверки) · [Шаблон наблюдения](../../deploy/iori/templates/_workload-observation.tpl)
+
 ## Проверка открытого fence при синхронизации ACL
 
 Включите `proxy.enabled` и `proxy.fence.enabled` в релизе Iori. Профиль задаёт установку, кластер, ID контроллера и его домашний Account, доверие к kube-apiserver и mTLS-удостоверения читателей. В `proxy.fence.readers.aclController` укажите URI ACL-контроллера. В `walOwner.allowedCallers.workloadFenceReadback` закрепите URI и SHA-256 SPKI отдельного клиентского сертификата для чтения WAL. Используйте образ `iori-adapter` того же SHA и digest, что и остальные адаптеры в `iori-proxy`.
@@ -26,27 +28,13 @@ ACL-контроллер собирает окружения одного при
 
 `iori-adapter kubernetes --config /var/run/iori/kubernetes/config.json` запускает отдельный read-only процесс. У него собственный ServiceAccount, удостоверение mTLS и сетевой доступ к kube-apiserver. Вход разрешён только удостоверению Iori API, закреплённому в `listener.callerUri`.
 
-Конфигурация версии 1 закрепляет `installationId`, `targetId`, таймаут до `3s`, адрес и TLS-материалы в `listener.listen`, а также `kubernetes.origin`, `caFile` и абсолютный `tokenFile`. В `slot` укажите точные `accountId`, `projectId`, `applicationId`, `environmentId`, `componentId`, `clusterId`, `namespaceUid`, `serviceAccountUid`, `deploymentName`, `deploymentUid` и `selectorLabels`. Имя namespace равно ID аккаунта, имя ServiceAccount приклада равно ID приложения. В качестве Kubernetes-учётных данных адаптера используйте отдельный проецируемый токен с аудиторией kube-apiserver. Выдайте адаптеру `get` для закреплённых Namespace, ServiceAccount и Deployment и `list` для ReplicaSet и Pod в этом namespace.
+Конфигурация версии 1 закрепляет `installationId`, `targetId`, таймаут до `3s`, адрес и TLS-материалы в `listener.listen`, а также `kubernetes.origin`, `caFile` и абсолютный `tokenFile`. `slot` содержит точные `accountId`, `projectId`, `applicationId`, `environmentId`, `componentId`, `clusterId`, `namespaceUid`, `serviceAccountUid`, `deploymentName`, `deploymentUid` и `selectorLabels`. Имя namespace равно ID аккаунта, имя ServiceAccount приложения равно ID приложения. Профиль RBAC ограничивает отдельный проецируемый токен правами `get` для закреплённых Namespace, ServiceAccount и Deployment и `list` для ReplicaSet и Pod в этом namespace.
 
-## Установка из пакета v32
+## Контракт отдельного адаптера
 
-Опубликуйте OCI-образ `iori-adapter` из проверенного пакета с сохранением digest. В `config.json` задайте адрес listener `0.0.0.0:8443`, путь `/var/run/iori/kubernetes-identity/token` для `kubernetes.tokenFile` и пути к доверенным материалам под `/var/run/iori/kubernetes`. Укажите DNS-имя Service в SAN сертификата адаптера. Включите в сертификат отдельный URI удостоверения. Параметр `--peer` указывает точный namespace и метку Pod Iori API для входящей NetworkPolicy. Подставьте те же имена Namespace, ServiceAccount и Deployment, которые закреплены в конфигурации слота.
+Отдельный процесс требует собственной поставки площадки через Helm или непрерывную сверку. Её входы включают закреплённый digest `iori-adapter`, отдельный ServiceAccount, Service, NetworkPolicy и привязки RBAC для одного физического слота. `config.json` использует `0.0.0.0:8443`, путь проецируемого токена `/var/run/iori/kubernetes-identity/token` и материалы под `/var/run/iori/kubernetes`. Сертификат содержит DNS SAN Service и отдельный URI. Входящая NetworkPolicy ограничена точным namespace и метками Pod Iori API.
 
-```bash
-kubectl -n "$IORI_NAMESPACE" create secret generic "$IORI_READBACK_SECRET" \
-  --from-file=config.json --from-file=tls.crt --from-file=tls.key \
-  --from-file=iori-api-ca.crt --from-file=kubernetes-ca.crt
-python3 scripts/render-release-components.py kubernetes-readback --release "$IORI_BUNDLE/release.json" \
-  --namespace "$IORI_NAMESPACE" --name "$IORI_READBACK_NAME" --secret "$IORI_READBACK_SECRET" \
-  --image-repository "$IORI_ADAPTER_REPOSITORY" --peer "$IORI_NAMESPACE:app.kubernetes.io/name=iori-api" \
-  --workload-namespace "$IORI_ACCOUNT_ID" --workload-service-account "$IORI_APPLICATION_ID" \
-  --workload-deployment "$IORI_DEPLOYMENT" --kubernetes-token-audience "$KUBERNETES_TOKEN_AUDIENCE" \
-  > kubernetes-readback-k8s.json
-kubectl apply -f kubernetes-readback-k8s.json
-kubectl -n "$IORI_NAMESPACE" rollout status "deployment/$IORI_READBACK_NAME" --timeout=2m
-```
-
-Рендерер устанавливает отдельный ServiceAccount, Service, NetworkPolicy, Deployment и пары RBAC. Используйте операторский namespace, где право создавать Pod принадлежит администрации площадки. Задайте отдельное имя адаптера для каждого физического слота. В namespace аккаунта RBAC разрешает `list` для Pod и ReplicaSet, а сам адаптер отбирает их по меткам и владельцу. Проверяйте доступ с выданной идентичностью адаптера, включая отказ чтения Secret и доступа к соседнему namespace. При переводе слота в другой аккаунт создайте новую установку адаптера. После переключения удалите прежние привязки и ServiceAccount, чтобы отозвать выданные права.
+В namespace аккаунта адаптер отбирает Pod и ReplicaSet по меткам и владельцу. Приёмка проверяет отказ чтения Secret и доступа к соседнему namespace. При переводе слота в другой аккаунт поставка закрепляет новую идентичность и отзывает прежние привязки после переключения.
 
 Приватный запрос `POST /v1/kubernetes/deployment:observe` содержит `version: 1`, полную область `scope`, `generation`, `revision`, `replicas`, `commandMarker`, `launchPlanDigest`, `profileDigest` и точную `manifestReference` выбранной платформы OCI. Область равна закреплённой установке, цели, аккаунту, проекту, приложению, окружению, компоненту и кластеру. Адрес кластера и имена читаемых объектов берутся из доверенной конфигурации процесса.
 
@@ -64,30 +52,11 @@ kubectl -n "$IORI_NAMESPACE" rollout status "deployment/$IORI_READBACK_NAME" --t
 
 ## Источник статуса Deployment без маршрута
 
-Запустите отдельный процесс `iori-workload-readback --native-sampler-config /абсолютный/путь/sampler.json --native-sampler-serve` для каждого физического Deployment. Задайте `installationId`, `workloadOwnerId`, `slotTargetId`, `evidenceTargetId` и `slot` по каталогу и конфигурации писателя Deployment. Используйте ту же конфигурацию рендера, проверенные Registry и `profileAuthority`. В `ordinaryCommandOwner` задайте выделенное mTLS-подключение к читателю установленной команды. Добавьте его URI к `installedDeploymentReaders` владельца workload в точной области этого слота. Поля `managedRoute`, `runtime` и `audit` опустите. Для `listener.callerUri` закрепите отдельное удостоверение контроллера. Для `publisher` выдайте наблюдателю собственное удостоверение на публикацию снимка этой цели.
+Штатный конечный источник статуса Kind подключается через чарт. Ниже приведён контракт отдельного наблюдателя из архивной редакции v34. Его `sampler.json` закрепляет `installationId`, `workloadOwnerId`, `slotTargetId`, `evidenceTargetId` и `slot` по каталогу и конфигурации писателя физического Deployment. Наблюдатель использует ту же конфигурацию рендера, проверенные Registry и `profileAuthority`. В `ordinaryCommandOwner` закреплено отдельное mTLS-подключение к читателю установленной команды. Его URI входит в `installedDeploymentReaders` владельца workload в точной области слота. `listener.callerUri` и `publisher` используют отдельные удостоверения. Поля `managedRoute`, `runtime` и `audit` относятся к другим профилям.
 
-Для установки в Kubernetes используйте рендерер из того же проверенного пакета формата v34. Положите `sampler.json` и TLS-материалы в версионированный Secret наблюдателя. В конфигурации задайте `listener.listen.address` как `0.0.0.0:8443`, пути к материалам под `/var/run/iori/workload-readback`, а `kubernetes.tokenFile` и `profileAuthority.kubernetes.readTokenFile` как `/var/run/iori/kubernetes-identity/token`. Сертификат слушателя должен содержать точное имя Service и отдельный URI наблюдателя.
+Внешняя поставка закрепляет Service и DNS SAN слушателя, файловые проекции под `/var/run/iori/workload-readback` и отдельный Kubernetes-токен по `/var/run/iori/kubernetes-identity/token`. NetworkPolicy ограничивает egress точными kube-apiserver, API Iori, владельцами команды, плана, профиля и снимка, Registry и DNS. При Service с DNAT учитывается фактический порт Pod. Для профилей с проекцией ACL учитывается точный владелец проекции или OpenBao.
 
-```bash
-python3 "$IORI_BUNDLE/scripts/render-release-components.py" ordinary-workload-sampler \
-  --release "$IORI_BUNDLE/release.json" --image-repository "$IORI_WORKLOAD_READBACK_REPOSITORY" \
-  --namespace "$IORI_NAMESPACE" --name "$IORI_SAMPLER_NAME" --secret "$IORI_SAMPLER_SECRET" \
-  --workload-namespace "$IORI_ACCOUNT_ID" --workload-service-account "$IORI_APPLICATION_ID" \
-  --workload-deployment "$IORI_DEPLOYMENT" --workload-node "$IORI_WORKLOAD_NODE" \
-  --kubernetes-token-audience "$KUBERNETES_TOKEN_AUDIENCE" \
-  --peer "$IORI_NAMESPACE:app=iori-controller" \
-  --egress-endpoint "$KUBERNETES_API_ENDPOINT" --egress-endpoint "$IORI_API_PEER" \
-  --egress-endpoint "$WORKLOAD_COMMAND_READER_PEER" --egress-endpoint "$WORKLOAD_PLAN_READER_PEER" \
-  --egress-endpoint "$WORKLOAD_PROFILE_READER_PEER" --egress-endpoint "$REGISTRY_READER_PEER" \
-  --egress-endpoint "$WORKLOAD_SNAPSHOT_PUBLISHER_PEER" --dns-peer "$CLUSTER_DNS_PEER" \
-  > ordinary-workload-sampler.json
-kubectl apply -f ordinary-workload-sampler.json
-kubectl -n "$IORI_NAMESPACE" rollout status "deployment/$IORI_SAMPLER_NAME" --timeout=2m
-```
-
-Каждое значение `--egress-endpoint` указывает ровно один IP и TCP-порт либо точный селектор `NAMESPACE:LABEL=VALUE:PORT`. Укажите ingress-порт самого upstream Pod, если Service меняет порт через DNAT. Добавьте OpenBao или владельца прямой проекции в соответствии с используемым профилем и проверьте выбор адреса CNI на площадке. Параметр `--dns-peer` открывает UDP и TCP 53 указанным DNS Pod. Доступ контроллера к Service наблюдателя должен также разрешать его исходящий сетевой профиль.
-
-Рендер выдаёт один ServiceAccount, точечные права чтения Namespace, ServiceAccount приложения и Deployment, а также `list` Pod и ReplicaSet в namespace приложения. Параметр `--workload-node` можно повторять для всех узлов, где разрешён этот Deployment. Наблюдатель читает UID только этих узлов. На площадке с проверенными числовыми монотонными версиями Pod из etcd можно задать `podResourceVersions: "native-etcd-monotonic"` и включить `--watch-pods`. Небольшой разрыв версий наблюдатель проверяет точными LIST по селектору слота. Для большего разрыва он читает WATCH в пределах namespace и применяет селектор локально. В остальных профилях разные версии одной выборки срывают окно, и контроллер пробует собрать свежий снимок.
+У наблюдателя отдельный ServiceAccount с точечными правами чтения Namespace, ServiceAccount приложения и Deployment, `list` Pod и ReplicaSet в namespace приложения и чтением UID только допущенных узлов. Режим `podResourceVersions: "native-etcd-monotonic"` с WATCH требует подтверждённых числовых монотонных версий Pod из etcd. Небольшой разрыв версий наблюдатель проверяет точными LIST по селектору слота. Для большего разрыва он читает WATCH в пределах namespace и применяет селектор локально. В остальных профилях разные версии одной выборки срывают окно, и контроллер пробует собрать свежий снимок.
 
 В `environments[].ordinaryStatus[]` контроллера задайте `componentId`, `evidenceTargetId`, `clusterId`, `namespaceUid`, `deploymentUid`, а также отдельные mTLS-подключения `observer` и `readback`. Первое открывает и завершает окно наблюдения. Второе читает опубликованный снимок. Цель снимка входит в защищённую группу `owners` как `kind: workloads`. Для уже активного поколения без журнала отправки статусов откройте новое поколение. Сохраняйте `stateDirectory` контроллера при рестарте.
 

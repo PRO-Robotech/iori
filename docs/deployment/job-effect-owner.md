@@ -1,10 +1,10 @@
 # Установка владельца Job
 
-Пакет v27 содержит OCI-образ `iori-job-effect-owner` и четыре SQL-контракта журнала. Контроллер вызывает этот отдельный процесс для допуска, запуска и подтверждения исхода Job. Iori читает проверенный исход из журнала для `ReportStatus`. Один процесс обслуживает точную цель одного Environment, а общий admission обслуживает закреплённый namespace аккаунта. [Контракт D6](../product/production/platform-adapters.md#долговечная-запись-job)
+Закреплённый чарт Kind описывает нативный профиль Job с хранилищем и admission в составе Iori. Отдельный `iori-job-effect-owner` и его SQL-контракты из архивного пакета v27 описывают внешнюю интеграцию с собственным чартом или постоянным контроллером. В ней один владелец обслуживает точную цель одного Environment, а общий admission закреплён за namespace аккаунта. Iori читает подтверждённый исход для `ReportStatus`. [Runbook Kind](openbao-kind.md#профиль-v78-и-граница-проверки) · [Контракт D6](../product/production/platform-adapters.md#долговечная-запись-job)
 
 ## Хранение Job в едином релизе Iori
 
-В профиле Kind с `nativeJobs.enabled=true` чарт помещает SQL журналов в неизменяемые ConfigMap. При создании `iori-postgres` CNPG выполняет их в базе `iori`. Схемы разделены по владельцам без права входа. Миграции основной схемы Iori по-прежнему запускает init-контейнер API. Ручное создание ролей и отдельный Job для инициализации не требуются.
+В профиле Kind с `nativeJobs.enabled=true` чарт помещает SQL журналов в неизменяемые ConfigMap. При создании `iori-postgres` CNPG выполняет их в базе `iori`. Схемы разделены по владельцам без права входа. Миграции основной схемы Iori запускает init-контейнер API. Роли и логины входят в декларацию CNPG. [Шаблон хранилища Job](../../deploy/iori/templates/_job-storage.tpl)
 
 | Компонент | Логин PostgreSQL | Область |
 | --- | --- | --- |
@@ -15,11 +15,13 @@
 
 Каждый логин использует TLS-сертификат своего компонента и одну группу PostgreSQL. Пароли отключены. Правила CNPG проверяют одновременно метки Pod, имя из сертификата и логин. Внутри одного процесса эти логины разделяют права подключений, но один скомпрометированный процесс имеет доступ ко всем своим ролям.
 
-Роль `iori_job_activation` вызывает `iori_job_ledger.activate_job_pod_admission_for_plan`. Она сверяет установку `iori-mvp`, кластер `iori-kind`, UID namespace аккаунта, контроллер, ревизию, компонент, ключ запуска и отпечаток определения с сохранённым планом. Вызывающий компонент предварительно проверяет действующую конфигурацию webhook. Для миграции требуется подписанное разрешение именно на эту регистрацию базы в Kaname и этот Job. PostgreSQL проверяет срок до активации и ещё раз после получения блокировки. Если срок истёк за время ожидания, транзакция откатывается. Точный повтор возвращает прежний ID. При расхождении профиля или UID владельца функция отказывает. Отозванный профиль повторно активировать нельзя. Вызывающей роли закрыты таблица активаций и внутренняя функция `activate_job_pod_admission`. Пока весь путь от проверки webhook до запуска не подтверждён на Kind, профиль выключен по умолчанию.
+Роль `iori_job_activation` вызывает `iori_job_ledger.activate_job_pod_admission_for_plan`. Она сверяет установку `iori-mvp`, кластер `iori-kind`, UID namespace аккаунта, контроллер, ревизию, компонент, ключ запуска и отпечаток определения с сохранённым планом. Вызывающий компонент предварительно проверяет действующую конфигурацию webhook. Для миграции требуется подписанное разрешение именно на эту регистрацию базы в Kaname и этот Job. PostgreSQL проверяет срок до активации и после получения блокировки. Точный повтор возвращает прежний ID. Просрочка, отозванный профиль, расхождение профиля или UID приводят к отказу. Вызывающей роли закрыты таблица активаций и внутренняя функция `activate_job_pod_admission`.
+
+Нативный профиль в чарте опционален. Владелец в нативном контроллере открывает журнал и проверяет допуск запуска. Для подтверждения `Settle` и цепочки миграции нужно отдельно подключить независимый источник терминального доказательства и проверить сохранённый исход Job. [Нативный runtime Job](../../internal/apiconfig/assignment_native_job.go) · [Проверка исхода Job](../../internal/jobledger/terminal_verifier.go)
 
 ## Подготовить хранение и удостоверения отдельного владельца
 
-1. Откройте подписанный архив штатной командой `open-release-archive.py` и закрепите его ревизию и digest образа. Создайте выделенную PostgreSQL-базу UTF-8 и ограниченную `NOLOGIN`-роль `iori_job_ledger_runtime`. Выдайте её отдельному login службы. Администратор БД выдаёт этой роли `EXECUTE` на `pg_catalog.pg_control_system()`. Владелец схемы применяет из проверенного `IORI_BUNDLE` последовательно `contracts/job-ledger.sql`, `contracts/job-outcomes.sql`, `contracts/job-fence-dispatch.sql` и `contracts/job-pod-attempts.sql`. Подключите утверждённый primary и удалённую границу WAL. При обновлении остановите процессы владельца и webhook, примените недостающие контракты в том же порядке и запустите процессы из одной редакции до открытия записи. Сохраняйте строки прежних запусков и UID. [Открытие подписанного архива](platform.md#собрать-и-проверить-пакет-компонентов)
+1. Внешний профиль закрепляет ревизию и digest образа, выделенную PostgreSQL-базу UTF-8, утверждённый primary и удалённую границу WAL. Логин службы получает `iori_job_ledger_runtime` с `NOLOGIN` и `EXECUTE` на `pg_catalog.pg_control_system()`. Поставка применяет владельцем схемы в указанном порядке `contracts/job-ledger.sql`, `contracts/job-outcomes.sql`, `contracts/job-fence-dispatch.sql` и `contracts/job-pod-attempts.sql`. Обновление сохраняет строки прежних запусков и UID. Владелец и webhook используют одну подтверждённую редакцию до открытия записи. [Проверка подписанного архива](platform.md#собрать-и-проверить-пакет-компонентов)
 2. Закрепите `clusterId` и живой UID namespace `accountId`. Настройте одному общему удостоверению автора Job чтение этого namespace по имени и `get,create` для Job в нём. Проверка admission ограничивает `create` точным резервом. Удостоверение независимого наблюдателя имеет только чтение этого namespace и Job. Укажите короткоживущие раздельно ротируемые файлы токенов. Автор статуса соответствует фактическому Job controller kube-apiserver.
 3. Для control, readback и webhook настройте серверные сертификаты с DNS SAN соответствующего Service. У каждого входа свой точный URI SAN клиента. Исходящие соединения с Iori, владельцем WAL и владельцем фактов Job используют собственные mTLS-профили. Подключите действующий Kaname-токен исходного контроллера для аудитории приватного Iori. Храните выделенный seed Ed25519 рядом с закреплённым открытым ключом полного набора `proofs`.
 4. В одном namespace используйте общий fail-closed webhook и один общий журнал физических имён для предшественников, преемников и остальных окружений аккаунта. Согласуйте у всех процессов этого namespace удостоверение автора Job, точные одинаковые `selectorLabels` и digest служебного образа. Только профиль webhook требует допуск `verifyRunTemplate` для всех точных резервов этого namespace. Право построения плана и подтверждения результата остаётся ограничено точной областью соответствующего процесса.
@@ -30,10 +32,10 @@
 
 Установка `contracts/job-pod-attempts.sql` создаёт схему журнала. Для включения регистрации нужен профиль `podRegistration` владельца Job, согласованный профиль `jobPodRegistrations` launcher и отдельная запись активации покрытия namespace. Владелец отказывает при запуске с `podRegistration`, если в базе отсутствует контракт, его структура или права расходятся с ожидаемыми либо активное покрытие не подтверждено удалённым WAL.
 
-1. Приостановите выпуск защищённых Job для namespace и разрешите исход уже выданных резервов на прежнем профиле. Установите контракт версии v27 владельцем схемы в той же базе, где хранится журнал Job. После активации журнал связывает с покрытием только новые резервы в транзакции их создания. Сохраните ранее выданные резервы с их исходной историей.
-2. Установите версии владельцев Job и launcher из одной проверенной редакции. Подготовьте `podRegistration` у каждой обслуживающей реплики владельца и полный список `jobPodRegistrations` в прямом профиле launcher. Для всех действующих kube-apiserver проверьте, что каждый CREATE Pod в защищённом namespace проходит итоговый validating webhook `failurePolicy: Fail`, включая проверку одинакового профиля на всех репликах webhook. Выпуск Job остаётся приостановленным, пока владельцы ожидают активацию. [Регистрация webhook launcher](launcher-admission.md#зарегистрировать-webhooks)
-3. Владелец схемы добавляет в `iori_job_ledger.pod_admission_activations` новый `activation_id`, `installation_id`, `cluster_id`, `object_namespace`, живой `namespace_uid`, `profile_digest` утверждённого покрытия, а также точные `creator_name` и `creator_uid` нативного Job controller. Для namespace допускается одна активная запись. Укажите её `activation_id` и `profile_digest` в `podRegistration` для этого namespace. Проверьте подтверждение записи удалённым владельцем WAL, готовность всех владельцев Job и регистрацию попытки на пробном Job, затем возобновите выпуск.
-4. Перед изменением покрытия приостановите выпуск и дождитесь разрешения исходов затронутых запусков. Владелец схемы выводит запись из действия, устанавливая `retired_at`, и подтверждает запись удалённым WAL до смены webhook. Для нового покрытия повторите проверку и используйте новый `activation_id`.
+1. Поставка удерживает выпуск защищённых Job при смене покрытия, пока исход ранее выданных резервов подтверждается по прежнему профилю. Новые резервы связываются с активным покрытием в транзакции создания, прежние сохраняют исходную историю.
+2. На всех kube-apiserver и репликах webhook действует согласованный профиль. Каждый CREATE Pod в защищённом namespace проходит итоговую проверку с `failurePolicy: Fail`. Владелец Job и launcher используют `podRegistration` и `jobPodRegistrations` одной редакции. [Контракт webhook launcher](launcher-admission.md#зарегистрировать-webhooks)
+3. Запись `iori_job_ledger.pod_admission_activations` связывает `activation_id`, установку, кластер, namespace и его живой UID, `profile_digest` и точного автора Job Pod. Для namespace допускается одна активная запись. До открытия выпуска проверяются удалённый WAL, действующее покрытие и регистрация попытки через штатный контроллер.
+4. При смене покрытия прежняя запись получает `retired_at` с подтверждением удалённым WAL до смены webhook. Новому покрытию соответствует новый `activation_id`.
 
 При включённом `podRegistration` результат Job проходит два подтверждения. Владелец фактов проверяет запуск, доставку и остановку эффектов. Владелец Job закрывает набор зарегистрированных попыток в PostgreSQL под текущим gate и сверяет единственного кандидата с точным Pod в Kubernetes. Для этой проверки дайте `readTokenFile` права `list` и `get` на Pod в namespace аккаунта. Привязка использует UID Job и Pod, `resourceVersion`, имя ServiceAccount и digest финальной формы CREATE. Текущая реализация принимает ровно одну зарегистрированную попытку с сохранённым терминальным Pod. При нескольких кандидатах или отсутствии соответствующего Pod исход остаётся неподтверждённым. Уже сохранённый исход читается по тому же `runKey` после уборки Kubernetes-ресурсов.
 
@@ -63,13 +65,13 @@
 
 ## Установить отдельного владельца защищённого плана
 
-Используйте `iori-workload-plan-owner` из пакета v20 и примените `contracts/job-plans.sql` в выделенной PostgreSQL-базе. Администратор выдаёт `iori_job_plan_runtime` отдельному login, а этой `NOLOGIN`-роли даёт `EXECUTE` на `pg_catalog.pg_control_system()`. В `config.json` задайте `version`, `installationId`, `timeout`, раздельные `reader` и `publisher`, `database`, `wal` и блок `protectedJob`. Для существующих планов Deployment используйте отдельный процесс со штатной конфигурацией.
+Внешний владелец `iori-workload-plan-owner` использует выделенную PostgreSQL-базу с `contracts/job-plans.sql`. У отдельного логина есть `iori_job_plan_runtime` с `NOLOGIN` и `EXECUTE` на `pg_catalog.pg_control_system()`. `config.json` содержит `version`, `installationId`, `timeout`, раздельные `reader` и `publisher`, `database`, `wal` и блок `protectedJob`. Для существующих планов Deployment предусмотрен отдельный процесс.
 
 В `protectedJob` закрепите `ownerId`, `targetId`, `kubernetesVersion` (`v1.34.13+k3s1`), `readerUri` и `publisherUri`. Укажите `slot` с теми же адресом, кластером, namespace UID и метками, что у владельца Job, а также `componentId` и `serviceAccountUid`. Блок `render` закрепляет `podCreator`, `podCreatorUid` при наличии, `carrierImage` по дайджесту, `runtimeClassName`, `runAsUser` и `runAsGroup`. `controller` читает точный `GetTarget` по приватному mTLS и штатному токену Kaname. `registry` получает OCI-манифест и конфиг образа. `material` закрепляет неизменяемый ConfigMap и живые UID через HTTPS API Kubernetes с правом `GET /version`. Используйте однородную версию kube-apiserver и защищённый namespace с контролируемыми admission-мутациями. Итоговая форма Job должна совпасть с полным ожидаемым шаблоном.
 
 Провижионер отправляет точный отпечаток декларации и профиль доставки в `POST /v1/publish-protected-job-plan` с операцией `publishProtectedJobPlan`. Владелец сам читает декларацию и материал, рендерит шаблон и подтверждает WAL. Совпадающий повтор возвращает тот же план. Изменение после утверждения требует нового сохранённого определения. Удостоверение публикации даёт право настройки профиля. Доступ к значениям выдаётся по текущему допуску исходного пользователя или Pod. [Контракт ролей и данных](../product/production/vault-contract.md#роли-и-удостоверения)
 
-Для защищённой доставки добавьте в `protectedJob.deliveryReaderUris` отдельные клиентские SPIFFE URI владельца доставки и маршрута Vault. Их сертификаты допускает `reader.clientCAFile`. Они читают закрытый `/v1/read-protected-job-delivery` и используют отдельные удостоверения для `activeRunPeers`. При обновлении схемы повторно примените проверенный `contracts/job-plans.sql` владельцем схемы. Старые строки закрепляют прежний запуск и доступны для сверки Job. Для доставки требуется новая подтверждённая строка с неизменяемым профилем. [Настройка наблюдения Job](platform.md#защищённая-доставка-значений-в-workload)
+Для защищённой доставки `protectedJob.deliveryReaderUris` содержит отдельные клиентские SPIFFE URI владельца доставки и маршрута Vault. Их сертификаты допускает `reader.clientCAFile`. Они читают закрытый `/v1/read-protected-job-delivery` и используют отдельные удостоверения для `activeRunPeers`. При обновлении контракта поставка сохраняет старые строки для сверки прежних запусков. Для доставки требуется подтверждённая строка с неизменяемым профилем. [Контракт наблюдения Job](platform.md#защищённая-доставка-значений-в-workload)
 
 Для `trusted-build` добавьте `protectedJob.trustedImageRegistry` с той же политикой и точным Environment. Выдайте владельцу плана отдельное клиентское удостоверение для OCI-владельца. Поднимите отдельный доверенный endpoint OCI для каждого вызывающего процесса. В конфигурациях Iori API, владельца Job и владельца плана закрепите их собственные endpoint и mTLS. На всех трёх сверяйте один и тот же утверждённый digest политики, репозиторий и набор платформ. Владелец Job проверяет происхождение выбранного манифеста и записывает эпоху политики, digest манифеста и срок доказательства вместе с резервом. Webhook сравнивает разрешённый манифест с фактическим PodTemplate, затем владелец плана независимо проверяет происхождение и действующую политику. Истёкший допуск требует разрешить исход прежнего резерва по штатному протоколу Job.
 
@@ -77,61 +79,10 @@
 
 ## Установить Service и webhook
 
-Загрузите образ в доверенный реестр с сохранением digest. Подготовьте Secret с `config.json` и файлами материалов. Для первого процесса namespace добавьте `--with-webhook`. Если writer использует проекцию ServiceAccount, передайте пару `--service-account` и `--kubernetes-token-audience` и укажите `kubernetes.tokenFile` как `/var/run/iori/job-effect-owner/kubernetes-token`. Отдельный `readTokenFile` поставляет провижионер удостоверений.
+Встроенный webhook контроллера в Kind использует [серверный TLS с cert-manager](openbao-bootstrap-calls.md#как-kubernetes-вызывает-вебхук). Его профиль и сетевые правила входят в закреплённый чарт. [Шаблон нативного допуска](../../deploy/iori/templates/_native-job-admission.tpl)
 
-```bash
-skopeo copy --preserve-digests \
-  "oci:$IORI_BUNDLE/oci/iori-job-effect-owner:iori-job-effect-owner" \
-  "docker://$IORI_JOB_REPOSITORY:$IORI_REVISION"
-python3 scripts/render-release-components.py job-effect-owner --release "$IORI_BUNDLE/release.json" \
-  --namespace "$IORI_NAMESPACE" --image-repository "$IORI_JOB_REPOSITORY" \
-  --name "$IORI_JOB_OWNER" --secret "$IORI_JOB_MATERIAL" --with-webhook > job-effect-owner-k8s.json
-kubectl apply -f job-effect-owner-k8s.json
-kubectl -n "$IORI_NAMESPACE" rollout status "deployment/$IORI_JOB_OWNER" --timeout=2m
-```
+Для внешнего владельца поставка площадки закрепляет DNS-имя webhook Service, доверенный CA, `webhook.peerUri` для mTLS-клиентов всех kube-apiserver и отдельные Service для control и readback. `ValidatingWebhookConfiguration` использует `failurePolicy: Fail`, `sideEffects: None`, `matchPolicy: Exact` и обслуживает `/v1/admission`. Охват включает CREATE, UPDATE и DELETE Job и `jobs/status`, а также UPDATE и DELETE namespace, `namespaces/status` и `namespaces/finalize`. Условие выбирает закреплённый аккаунт по namespace запроса, имени или имени предыдущего объекта. Покрытие должно действовать до допуска Job. [Контракт webhook launcher](launcher-admission.md#зарегистрировать-webhooks)
 
-Этот внешний профиль владельца Job не входит в [базовую установку Kind](openbao-kind.md). Встроенный вебхук контроллера использует [серверный TLS с cert-manager](openbao-bootstrap-calls.md#как-kubernetes-вызывает-вебхук).
-
-Для отдельного владельца Job настройте mTLS-клиента каждого kube-apiserver для `$IORI_JOB_OWNER-webhook.$IORI_NAMESPACE.svc` в `ValidatingAdmissionWebhook` через `--admission-control-config-file`. Сертификат клиента должен соответствовать `webhook.peerUri`. Зарегистрируйте `ValidatingWebhookConfiguration` до допуска любых Job. Используйте точное имя аккаунта в условиях запроса и предыдущего объекта. Это охватывает групповое удаление Job и запросы `namespace/finalize`. [Настройка удостоверения kube-apiserver](launcher-admission.md#зарегистрировать-webhooks)
-
-```bash
-python3 - "$IORI_NAMESPACE" "$IORI_JOB_OWNER" "$ACCOUNT_ID" "$IORI_JOB_WEBHOOK_CA" <<'PY' > job-admission-k8s.json
-import base64
-import json
-import sys
-from pathlib import Path
-
-namespace, name, account, ca = sys.argv[1:]
-account_literal = json.dumps(account)
-print(json.dumps({
-    "apiVersion": "admissionregistration.k8s.io/v1",
-    "kind": "ValidatingWebhookConfiguration",
-    "metadata": {"name": f"iori-job-{account}"},
-    "webhooks": [{
-        "name": f"{account}.jobs.iori.example",
-        "admissionReviewVersions": ["v1"],
-        "failurePolicy": "Fail", "sideEffects": "None", "matchPolicy": "Exact", "timeoutSeconds": 5,
-        "clientConfig": {
-            "service": {"name": f"{name}-webhook", "namespace": namespace, "port": 443, "path": "/v1/admission"},
-            "caBundle": base64.b64encode(Path(ca).read_bytes()).decode("ascii"),
-        },
-        "matchConditions": [{"name": "pinned-account", "expression": (
-            f"(request.resource.group == 'batch' && request.namespace == {account_literal}) || "
-            f"(request.resource.group == '' && (request.name == {account_literal} || "
-            f"(oldObject != null && oldObject.metadata.name == {account_literal})))"
-        )}],
-        "rules": [
-            {"apiGroups": ["batch"], "apiVersions": ["v1"], "scope": "Namespaced",
-             "operations": ["CREATE", "UPDATE", "DELETE"], "resources": ["jobs", "jobs/status"]},
-            {"apiGroups": [""], "apiVersions": ["v1"], "scope": "Cluster",
-             "operations": ["UPDATE", "DELETE"], "resources": ["namespaces", "namespaces/status", "namespaces/finalize"]},
-        ],
-    }],
-}))
-PY
-kubectl apply -f job-admission-k8s.json
-```
-
-Подтвердите вызов webhook через kube-apiserver и отказ защищённого изменения или удаления. Привяжите контроллер к `$IORI_JOB_OWNER-controller:9443` и Iori к `$IORI_JOB_OWNER:8443`. При передаче поколения `settle` принимает текущую пару, `componentId`, `runKey` и `open: false` для закрытого преемника. При завершении в открытой паре используйте `open: true`. Доказательства Job получает владелец из своих источников. Сохранённый `executionEvidenceRef` передаётся в `ReportStatus`. [Парная приёмка](../product/production/quality.md#живые-условия-d1d6-и-сквозные-прогоны)
+Внешний контроллер вызывает control на `9443`, API читает результат на `8443`. При передаче поколения `settle` принимает текущую пару, `componentId`, `runKey` и `open: false` для закрытого преемника. Для открытой пары используется `open: true`. Владелец получает независимые доказательства Job и передаёт сохранённый `executionEvidenceRef` в `ReportStatus`. Живая приёмка проверяет вызов webhook самим kube-apiserver и отказ защищённого изменения или удаления. [Парная приёмка](../product/production/quality.md#живые-условия-d1d6-и-сквозные-прогоны)
 
 Для защищённой доставки `POST /v1/read-back-active-job` принимает через mTLS с TLS 1.3 ограниченный канонический JSON `version=1`. Запрос содержит свежий `requestId`, ожидаемые `ownerId`, `targetId`, `controllerId`, точную пару поколения и ревизии с дайджестом инвентаря, `key` с адресом ресурса и `runKey`, `definitionDigest`, `changeDigest`, координаты `slot` и UID Job. `changeDigest` берите из утверждённого канонического рендера до применения Kubernetes defaults. Владелец подтверждает тот же UID Job в Kubernetes и журнале с удалённым WAL и повторно проверяет действующий открытый допуск. Если Pod появился первым, владелец может подтвердить уже созданный Job и связать его UID с устойчивым резервом. Ответ `confirmed` возвращает тот же `requestId`. Проверка ограничена происхождением Job. Подключение проверки происхождения Pod и профиля доставки к брокеру и маршруту Vault проходит отдельно.

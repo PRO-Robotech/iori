@@ -1,8 +1,8 @@
 # Подготовка и развёртывание платформы Iori
 
-Эта инструкция для владельца установки. На чистом Kind начните с закреплённой последовательности Helm. Профиль разворачивает `iori-api`, `iori-controller`, `iori-acl-controller`, `iori-proxy`, `iori-admin` и один CNPG Cluster Iori. Миграция и обработчики OAuth-входа находятся в Pod API, регистрацию пользователя обслуживает Kaname. Допуск production требует подтверждённых D1–D6, E1–E4 и применимых O01–O08 на том же кандидате. [Установка на чистый Kind](openbao-kind.md) · [Состав production v1](../product/production/implementation.md#7-целевая-поставка-iori)
+Для чистого Kind используйте [инструкцию из проверенного комплекта](openbao-kind.md#профиль-v78-и-граница-проверки). Она закрепляет версии чартов, образы и порядок зависимостей. Владелец устанавливает релиз через `helm install`, либо установку выполняет проверенный контур CD на Flux или Argo CD. Ресурсы Kubernetes создают Helm и контроллеры, которые постоянно сверяют состояние. Ключи, сертификаты и конфигурация поступают из предусмотренных чартами источников. [Чарт Iori](../../deploy/iori/Chart.yaml) · [Чарты зависимостей](../../deploy/platform)
 
-Приведённые настройки JWT login и Kubernetes login для Vault воспроизводят лабораторную установку. В production клиент получает штатный OAuth JWT Kaname. Защищённый маршрут проверяет текущее право и доказательство операции, а затем предъявляет тот же JWT Vault. Закрепите и проверьте выбранный профиль прямого доступа в D5 и D6 до допуска установки. [Контракт Vault](../product/production/vault-contract.md#роли-и-удостоверения) · [Текущая готовность](../product/production/readiness.md)
+Ниже приведены локальные проверки и контракты компонентов. Контракты отдельных внешних владельцев требуют собственной поставки площадки и совместной приёмки. Для допуска production требуются D1–D6, E1–E4 и применимые O01–O08 на одной ревизии. [Состав production v1](../product/production/implementation.md#7-целевая-поставка-iori) · [Текущая готовность](../product/production/readiness.md)
 
 ## 1. Собрать и проверить контракт локально
 
@@ -121,7 +121,7 @@ GOWORK=off go test -race -mod=readonly -count=1 ./internal/apiconfig ./internal/
 
 Для установки соберите паспорт одного кандидата. В него входят ревизия исходников, SHA-256 дескриптора и OpenAPI, digest образов Iori, мигратора, контроллера и используемых клиентов, подписанное происхождение сборки и SBOM, версия схемы, точные версии и конфигурации внешних сервисов. Пакет поставки должен содержать инсталляционный артефакт и команду установки, которую проверил его владелец. Закрепите исполняемые версии провижионера и компонентов доставки в Pod. Параметры площадки и доверия фиксируйте в паспорте по безопасным локаторам, без самих закрытых ключей и токенов. [Артефакты выпуска и совместимость](../product/production/implementation.md#4-обновление-приватное-наблюдение-и-поставка-образов)
 
-В Kaname примените доставленный посев идентичности регистрации, настройте допуск писателя к точным Account и опубликуйте каталог Iori отдельным Plan/Apply. В паспорт внесите отпечатки обоих манифестов, полученную ревизию модели и доказанные области допуска. [Порядок подготовки Kaname](../../deploy/kaname/README.md#подготовить-писателя-регистрации)
+В штатном профиле модель Iori поступает в Kaname из ConfigMap закреплённого чарта. Мигратор модели применяет её через PostgreSQL, а постоянный контроллер проверяет публичное подтверждение и привязку к установке. В паспорте сохраняются контрольные суммы манифестов и подтверждённая ревизия модели. [Чарт Kaname](../../deploy/platform/kaname/Chart.yaml) · [Порядок установки](openbao-kind.md#профиль-v78-и-граница-проверки)
 
 ### Собрать и проверить пакет компонентов
 
@@ -146,21 +146,11 @@ python3 scripts/open-release-archive.py "$IORI_ARCHIVE" "$IORI_BUNDLE" \
 
 Команда проверяет SHA-256 собственной копии архива до распаковки и проверяет подписанную опись, происхождение и состав компонентов в закрытом временном каталоге. Проверенный пакет появляется на месте `IORI_BUNDLE` одним переименованием. Имеющийся каталог назначения защищён от перезаписи.
 
-Начиная с v24 пакет содержит чарты Envoy Gateway и демонстрационной базы CloudNativePG по путям `deploy/envoy-gateway` и `deploy/database-example`, а также `docs/deployment/project-file.md`. Паспорт `release.json` перечисляет каждый файл в `siteAssets`. После проверки подписи указывайте Helm пути к чартам внутри `IORI_BUNDLE` и передавайте значения площадки отдельным файлом. Для пакетов v23 и более ранних форматов берите чарты из checkout точного `IORI_REVISION`. Такой checkout также нужен для сборки образа демонстрационного издателя привязки и для связанных примеров приложения. [Чарт Envoy Gateway](../../deploy/envoy-gateway/README.md) · [Чарт CloudNativePG](../../deploy/database-example/README.md) · [Декларация приложения](project-file.md)
+Для установки используйте закреплённые чарты из `platform/helm` того же комплекта. Сверяйте digest образов по `release.json`, а контрольные суммы файлов по `SHA256SUMS`. Примеры values и команды для конкретного пакета предоставляет его [runbook](openbao-kind.md#профиль-v78-и-граница-проверки).
 
-Пакет v33 закрепляет манифесты и скрипт запуска сборочного Job в `deploy/project-build`. Установите клиент из проверенного `IORI_BUNDLE` в namespace с `enforce=restricted`. Площадка отдельно предоставляет образ клиента с закреплённым digest, PVC для исходников и результата и BuildKit с mTLS. [Установка сборочного клиента](../../deploy/project-build/README.md)
+В архивных форматах пакета OCI и SQL-контракты добавлялись независимо от поставки чартов. Например, v24 содержит примеры Envoy и CNPG, v25 добавляет образ контроллера, v26 и v27 добавляют контракты Job fence и регистрации попыток. v28 закрепляет старый профиль наблюдаемости и его проверочные материалы. v33 содержит контракт внешнего сборочного клиента. Состав и назначение этих файлов проверяются по паспорту соответствующей редакции. [Декларация приложения](project-file.md) · [Контракт наблюдаемости](../product/production/ingress-logs.md) · [Журнал Job](job-effect-owner.md)
 
-Пакет v25 добавляет OCI `iori-controller` для активации защищённого назначения с политикой `base`. Его SBOM и SLSA Build Provenance относятся к digest собственного OCI-манифеста. [Установка контроллера](#установить-контроллер-базового-назначения)
-
-Пакет v26 включает `contracts/job-fence-dispatch.sql`. Контракт фиксирует точный `Audit-ID` одноразового запроса Job fence в той же записи PostgreSQL, которая выдаёт право отправки. [Установка и обновление владельца Job](job-effect-owner.md)
-
-Пакет v27 добавляет `contracts/job-pod-attempts.sql`. `release.json` и `SHA256SUMS` закрепляют точные байты SQL в подписанной описи выпуска. Новый контракт входит в пакет с тем же набором исполняемых компонентов. Регистрация попыток Pod включается после согласованной установки webhook и подтверждения активации через WAL. [Активация регистрации попыток Pod](job-effect-owner.md#включить-регистрацию-попыток-pod)
-
-Пакет v28 включает чарт `deploy/observability`, пострендерер Envoy, примеры значений и проверки стенда. Опись выпуска закрепляет их пути, контрольные суммы и режимы запуска. Для установки используйте чарт из открытого подписанного пакета и примените каталог Kaname из того же пакета. [Установка наблюдаемости](../../deploy/observability/README.md) · [Чтение ingress логов](../product/production/ingress-logs.md)
-
-Начиная с v4 пакеты включают `contracts/kaname-installation.iam.yaml` для начальной доставки и `contracts/kaname-catalog.iam.yaml` для Plan/Apply. Начиная с v5 они включают `contracts/workload-readback.sql` для отдельной базы истории workload, с v7 — `bin/iori-launch`, с v8 — OCI `iori-launch-init`. Проверяющий сверяет байты внутри init-образа с `bin/iori-launch` и точку входа с `/iori-launch --install`. Пакет v9 добавляет OCI `iori-launch-admission`, v10 добавляет OCI `iori-workload-plan-owner` и `contracts/workload-plans.sql`. Для ранее собранного пакета без манифестов Kaname возьмите их из точной исходной редакции и проверьте по паспорту установки. [Манифесты Kaname](../../deploy/kaname/README.md) · [Установка webhook launcher](launcher-admission.md)
-
-Пакет формата 49 включает два шаблона чарта Iori для нативной доставки в Pod и guard OpenBao внутри одного `iori-proxy`. `release.json` перечисляет оба файла в `siteAssets`, а проверяющий требует их точные пути, контрольные суммы и режимы. Для установки используйте чарт `deploy/iori` из проверенного пакета. [Профиль нативной доставки](../../deploy/iori/README.md#нативная-доставка-значений-в-pod)
+`bin/iori-launch` и OCI `iori-launch-init` в архиве проверяются вместе. Верификатор сверяет байты бинарника внутри init-образа и точку входа `/iori-launch --install`. Нативный чарт объединяет владельца доставки и Guard OpenBao в `iori-proxy`. [Допуск запуска](launcher-admission.md) · [Шаблон доставки](../../deploy/iori/templates/_workload-delivery.tpl)
 
 ### Проверить подписанные материалы выпуска
 
@@ -197,43 +187,11 @@ python3 scripts/release-evidence.py verify "$IORI_BUNDLE" "$IORI_EVIDENCE" \
 
 ### Подготовить образы и объекты установки
 
-Скопируйте образы из проверенных OCI layout в свои репозитории с сохранением digest. Учётной записи загрузки нужны права push в целевые репозитории. Узлам Kubernetes нужны права pull. `$IORI_PORTAL_REPOSITORY` и `$IORI_API_REPOSITORY` содержат `registry/path` целевого образа. Init-контейнер API использует тот же образ по digest и выполняет команду `migrate`.
+Издатель выпуска размещает OCI-образы с сохранением digest. В установке Kind издатель приложений сверяет защищённые образы, подписи и опубликованное подтверждение для launcher. Kyverno проверяет допустимый digest для пользовательских namespace. Профиль `trusted-build` дополнительно требует подтверждения происхождения. Точные источники образов и связь релизов указаны в [проверенном комплекте](openbao-kind.md#профиль-v78-и-граница-проверки).
 
-До допуска пользовательских нагрузок установите и проверьте политику подписи образов для namespace приложений. Базовый профиль проверяет подпись точного digest. Профиль `trusted-build` дополнительно проверяет происхождение сборки. Манифест политики и инструменты подписанной публикации входят в проверенный пакет. [Установка Kyverno и проверка политики](../../deploy/kyverno-admission/README.md)
+Helm закрепляет Deployment, Service, NetworkPolicy, ServiceAccount и проекции материалов. Контроллеры платформы выпускают сертификаты и подтверждают публикацию. API, портал и издатель используют образы одной ревизии. Владелец установки проверяет метки и DNS-имена конечных сервисов, цепочки CA и фактические ограничения сетевого доступа. [API](api.md#манифест-kubernetes) · [Сертификаты Kind](kind-certificates.md)
 
-```bash
-skopeo copy --preserve-digests \
-  "oci:$IORI_BUNDLE/oci/iori-portal:iori-portal" \
-  "docker://$IORI_PORTAL_REPOSITORY:$IORI_REVISION"
-skopeo copy --preserve-digests \
-  "oci:$IORI_BUNDLE/oci/iori-api:iori-api" \
-  "docker://$IORI_API_REPOSITORY:$IORI_REVISION"
-
-python3 scripts/render-release-components.py portal --release "$IORI_BUNDLE/release.json" \
-  --namespace "$IORI_NAMESPACE" --image-repository "$IORI_PORTAL_REPOSITORY" > portal-k8s.json
-```
-
-Для init-контейнера площадки задайте `$IORI_LAUNCHER_REPOSITORY` и опубликуйте OCI `iori-launch-init`. В Pod template укажите полученный образ по digest компонента `iori-launch-init` из проверенного паспорта. [Прямая доставка в Pod](../product/production/vault-contract.md#прямая-доставка-значений-в-pod) · [Лабораторный пример с Vault Agent Injector](../product/production/vault-contract.md#пример-deployment-с-vault-agent-injector)
-
-```bash
-skopeo copy --preserve-digests \
-  "oci:$IORI_BUNDLE/oci/iori-launch-init:iori-launch-init" \
-  "docker://$IORI_LAUNCHER_REPOSITORY:$IORI_REVISION"
-```
-
-Подготовьте namespace и секреты установки до применения объектов. Для приватного реестра передайте рендереру `--pull-secret` с именем Secret типа `kubernetes.io/dockerconfigjson` в том же namespace. Для миграции создайте Secret `iori-migrate-material` с DSN отдельной административной PostgreSQL-роли в ключе `dsn` и доверенным CA в `ca.crt`. Bootstrap схемы требует права управления владельцами объектов и выдачи доступа к `pg_control_system()`. Используйте `sslmode=verify-full` и DNS-имя PostgreSQL из SAN серверного сертификата. Миграционный Secret монтируется в init-контейнер `iori-migrate`. Основной контейнер `iori-api` получает отдельный Secret с runtime DSN.
-
-Для портала создайте Secret `iori-portal-material`. Поместите конфигурацию приложения в ключ `portal.json` этого Secret. В конфигурации задайте адрес `0.0.0.0:8443` и абсолютные пути к плоским файлам в `/var/run/iori/portal`. Например, ключи Secret `tls.crt`, `tls.key`, `oauth-client-secret`, `kaname-public-ca.pem`, `kaname-signing.pub`, `inspection.crt`, `inspection.key` и `kaname-internal-ca.pem` соответствуют одноимённым файлам. Дополнительные PEM-пины указывайте в массиве `kaname.keys`. Храните материалы в защищённом контуре площадки. [Пример конфигурации портала](#портал-браузерного-входа)
-
-```bash
-(
-  set -e
-  kubectl apply -f portal-k8s.json
-  kubectl -n "$IORI_NAMESPACE" rollout status deployment/iori-portal --timeout=2m
-)
-```
-
-Миграции выполняются при запуске каждого нового Pod API. PostgreSQL сериализует их транзакционной блокировкой. Повторный запуск сверяет уже применённые версии и контрольные суммы. При ошибке `kubectl logs deployment/iori-api -c iori-migrate` показывает журнал init-контейнера, а Pod остаётся неготовым до успешного прогона. [Порядок установки API](api.md#манифест-kubernetes) Внешний L4 вход направляет TLS на Service портала. Проверьте сертификат и `Host`, а затем проведите вход из CLI через действующий Kaname. Для ротации файлов доверия и ключей выполните rollout портала. Перед допуском полного кандидата добавьте образы API и внешнего контроллера, подписанное происхождение и SBOM, затем выполните разделы 3–5 на одном стенде.
+Миграции API выполняет конечный init-контейнер `iori-migrate` под отдельной ролью PostgreSQL. Повторный старт сверяет уже применённые версии и контрольные суммы под транзакционной блокировкой. При ошибке журнал контейнера показывает стадию сбоя, а Pod остаётся неготовым. [Шаблон API](../../deploy/iori/templates/api.yaml)
 
 Версионированная конфигурация транспорта и базы использует `version: 1`, `installationId`, три адреса `public`, `private`, `ops` и `shutdownTimeout`. Укажите абсолютные файловые пути к серверным цепочкам и ключам, CA клиентских сертификатов контроллера, `database.dsnFile` и `database.caFile`. Настройте DSN с `sslmode=verify-full` на каждом адресе. Пул проверяет роль PostgreSQL и исключает узлы в recovery при подключении. Доказательство допуска primary приходит отдельным запросом к операционному владельцу. [Операционный интерфейс допуска](../product/production/postgresql-authority.md)
 
@@ -267,51 +225,28 @@ skopeo copy --preserve-digests \
 
 При приёмке переключите активный узел между выдачей JWT Kaname и прямым чтением. На лабораторном профиле проверьте переключение между JWT login и чтением. Отдельно проверьте переключение между потерей ответа на `CAS=0` и проверкой маркера `subkeys`. Сверьте отсутствие подтверждённого результата в период неопределённости и одну сохранённую версию с исходной квитанцией после восстановления. Для read-back владельца роли подтвердите тот же первичный кластер. [Статусы Vault](https://developer.hashicorp.com/vault/api-docs/system/health) · [Маршрутизация в Vault HA](https://developer.hashicorp.com/vault/docs/concepts/ha)
 
-В `controllerProfilesFile` хранится отдельный защищённый JSON с `version: 1`, тем же `installationId` и `profiles`. Каждая запись содержит точный `peerUri` из URI SAN, `subjectId` вида `service_account:<ID>`, `clientId` и `accountId`. При каждом допуске gRPC Iori перечитывает текущий файл. Чтобы отозвать профиль, опубликуйте новое поколение проекции или атомарно замените файл на каждой реплике. Отсутствие записи в действительном файле отзывает допуск, а недоступный или недостоверный снимок закрывает его целиком. [Чтение профилей](../../internal/apiconfig/controller_profiles.go)
+Контракт `controllerProfilesFile` задаёт защищённый JSON с `version: 1`, тем же `installationId` и списком `profiles`. Запись содержит точный URI SAN, `subjectId` вида `service_account:<ID>`, `clientId` и `accountId`. При каждом допуске gRPC Iori перечитывает проекцию. Отзыв публикуется новым поколением через владельца профиля. Отсутствие записи в действительном файле отзывает допуск, а недоступный или недостоверный снимок закрывает его целиком. [Чтение профилей](../../internal/apiconfig/controller_profiles.go)
 
 В `preconditionKeys`, `cursorKeys` и `vaultDigestKeys` задайте текущую версию и пути к файлам с исходными байтами ключей. Сохраняйте предыдущие версии на время жизни предпосылок, курсоров и квитанций. Закрытые обычные файлы монтируйте с правами `0400` или `0600` владельцу процесса. Для Kubernetes Secret загрузчик также поддерживает плоскую read-only проекцию и файлы с ограниченным чтением через заданный `fsGroup`. Смена содержимого применяется при новом запуске реплики. [Форма конфигурации](../../internal/apiconfig/config.go)
 
-| Этап и владелец | Действие оператора | Свидетельство для допуска production |
+| Этап и владелец | Что закрепляет поставка | Свидетельство для допуска production |
 |---|---|---|
-| Канонический Project и IAM · Kaname, портал, провижионер | Настройте issuer, ключи, клиенты и redirect URI, актуальную проверку состояния токена/учётных данных, браузерную церемонию и ACR. Опубликуйте каталог Iori через `CatalogPublicationService.PlanPublication` и `ApplyPublication`. Определите нативный Kaname Account/Project и дайте узкие права. Отдельный провижионер регистрирует App/Env с точным родительством и подтверждает регистрацию в Iori. Для Secret/Config он регистрирует точные ID после Create, Iori проверяет их авторитетным D2. | Оба плеча живой проверки различают допустимое удостоверение, отзыв, отсутствие права и недоступность источника. Подтверждены `CheckRegistration`, актуальный каталог и эффективные права на точных объектах. [D1/D2](../product/production/integration-contracts.md) |
+| Канонический Project и IAM · Kaname, портал, провижионер | Закреплены issuer, ключи, клиенты, redirect URI, проверка состояния удостоверения и ACR. В Kind каталог Iori применяет мигратор модели Kaname. App, Env, Secret и Config регистрируются по точным родителям и подтверждаются в Iori. | Парная проверка различает допустимое удостоверение, отзыв, отсутствие права и недоступность источника. Проверяются `CheckRegistration`, актуальный каталог и эффективные права на точных объектах. [D1/D2](../product/production/integration-contracts.md) |
 | Прямой доступ к Vault · владелец интеграции Iori и оператор Vault | Настройте обычную выдачу JWT Kaname под исходным субъектом для зарегистрированной аудитории. Владелец интеграции подтверждает привязки Vault Identity и применённую ACL. Защищённый маршрут связывает этот JWT с отдельным доказательством на точный объект, путь, версию и действие. Для подтверждения записи нужен отдельный допуск `subkeys`. | D5 доказывает отсутствие login и `auth.client_token`, отказ для чужого пути и версии, ограничение CAS, возврат отказа для ещё действующего JWT после отзыва и закрытие при отставании проекции. [Контракт Vault](../product/production/vault-contract.md) · [B09](../product/production/quality.md#vault-и-выдача-приложению-b01b09) |
 | Доступ OCI и внешние привязки · реестр, вычислительная площадка, владельцы маршрутов и БД | Настройте read-only `CheckManifest` для точного Environment и поддерживаемых платформ. Начальный профиль — `linux/amd64` до назначения контроллера. Реестр подтверждает digest manifest или нужные дочерние manifest index. Установите отдельный runtime-допуск для pull. Включите авторитетные проверки версии, ключа и области привязок `secret`, `config`, `database` и маршрутов. | На одном артефакте независимо доказаны предварительная проверка и реальный pull. Авторитетно отсутствующая версия или ключ дают предметный отказ. Недоступная обязательная проверка даёт временный отказ. [D4/D5](../product/production/integration-contracts.md) |
 | PostgreSQL, WAL и архив · SRE / владелец базы | Настройте авторитетный primary, `fsync`, `full_page_writes`, `synchronous_commit=on` и ровно назначенный синхронный поток в другой регион. Обеспечьте операционный кворум допуска primary, отслеживание номера конфигурации, `system identifier` и timeline, проверку `flush_lsn` для аутентифицированного потока и независимое ограждение прежнего писателя. Подготовьте неизменяемые резервные копии, архив WAL, восстановление ключей и отдельное восстановление Vault. | На той же физической сессии фиксируется граница WAL после снимка или `COMMIT`. Нужный удалённый standby подтвердил её, конфигурация primary действительна. При неизвестной линии WAL, отставшей копии или невозможности оградить прежнего писателя защищённый успех закрыт. Пройдены O01/O02 и B08. Целевой RPO 0 для подтверждённых результатов при потере одного узла, зоны или региона проверяется на выбранной схеме. [HA и восстановление](../product/production/implementation.md#3-доступность-резервирование-и-возврат-записи) |
 
 ### Владелец допуска WAL
 
-Сначала подготовьте считываемый ключ допуска в etcd, узкие SQL-проекции и сертификаты PostgreSQL. Начиная с пакета v31, оба инфраструктурных владельца используют один образ `iori-wal-owner`. Оператор публикует его в `IORI_WAL_OWNER_REPOSITORY` с сохранением digest, а рендерер запускает PostgreSQL-режим командой `iori-wal-owner postgres-wal` в Deployment и ServiceAccount `iori-wal-owner`. Защищённый Secret `iori-wal-owner-material` содержит `wal-owner.json`, CA, ключи и файлы DSN. В профиле задайте адрес `0.0.0.0:8443` и абсолютные пути под `/var/run/iori/wal-owner`. Сертификат listener покрывает DNS-имя Service и закреплённый URI. [Профиль владельца, SQL и etcd](../product/production/postgresql-authority.md#установка-владельца-wal)
+В Kind владелец WAL работает в `iori-proxy`. Чарт закрепляет удостоверения читателей и соединения с PostgreSQL. Отдельный режим `iori-wal-owner postgres-wal` описывает внешний профиль с собственным контуром допуска, узкими SQL-проекциями и доверенным чтением etcd. Для него нужна отдельная поставка площадки. [Шаблон владельца WAL](../../deploy/iori/templates/wal-owner.yaml) · [Контракт владельца, SQL и etcd](../product/production/postgresql-authority.md#установка-владельца-wal)
 
-```bash
-python3 scripts/verify-release-components.py "$IORI_BUNDLE" --revision "$IORI_REVISION"
-skopeo copy --preserve-digests \
-  "oci:$IORI_BUNDLE/oci/iori-wal-owner:iori-wal-owner" \
-  "docker://$IORI_WAL_OWNER_REPOSITORY:$IORI_REVISION"
-python3 scripts/render-release-components.py wal-owner --release "$IORI_BUNDLE/release.json" \
-  --namespace "$IORI_NAMESPACE" --image-repository "$IORI_WAL_OWNER_REPOSITORY" > wal-owner-k8s.json
-kubectl apply -f wal-owner-k8s.json
-kubectl -n "$IORI_NAMESPACE" rollout status deployment/iori-wal-owner --timeout=2m
-```
-
-В `platform.wal.owner` задайте origin внутреннего Service, закреплённый URI и отдельный клиентский профиль Iori. После запуска проверьте подтверждение защищённой операции с её WAL-границей. Готовность Pod подтверждает запуск listener. Операционная приёмка проверяет доступ к кворуму и обеим сторонам физической репликации.
-
-По умолчанию рендерер размещает две реплики владельца на разных узлах и выполняет rolling update без планового отключения доступной реплики. PodDisruptionBudget сохраняет одну доступную реплику при добровольных нарушениях. Для одновузловой изолированной пробы передайте рендереру `--replicas 1`. Для эксплуатации закрепите одинаковый профиль доверия у всех реплик и включите разнесение площадки в проверку отказа узла.
+В `platform.wal.owner` закрепляются origin Service, URI слушателя и отдельный клиентский профиль Iori. Наблюдение готовности Pod подтверждает запуск listener. Операционная приёмка отдельно проверяет допуск primary, удалённую физическую реплику и WAL-границу защищённой операции.
 
 ### Владелец допуска истории регистрации Kaname
 
-Команда `iori-wal-owner kaname-history` запускает отдельный процесс владельца истории в Deployment и ServiceAccount `iori-kaname-history-owner`. Оба ServiceAccount отключают автоматическое монтирование токена. Владелец обслуживает `POST /v1/kaname/iori-history/confirm` по mTLS 1.3 и подписывает подтверждение точной записи из etcd. Для запуска подготовьте отдельный ключ допуска с правами чтения, сертификат Kaname с точным SPIFFE URI и независимый ключ подписи Ed25519. [Профиль, запись и процедура перевода допуска](../product/production/postgresql-authority.md#допуск-истории-регистрации-kaname)
+Режим `iori-wal-owner kaname-history` описывает отдельного внешнего владельца. Его `POST /v1/kaname/iori-history/confirm` по mTLS 1.3 подтверждает точную запись из etcd. Профиль использует отдельный доступ к etcd только на чтение, закреплённый URI Kaname и независимый ключ подписи. Сертификат слушателя покрывает имя Service из `authn.ioriHistory.origin`. Для такого контура нужна отдельно проверенная поставка площадки. [Контракт истории регистрации](../product/production/postgresql-authority.md#допуск-истории-регистрации-kaname)
 
-Создайте отдельный версионированный Secret с файлами `config.json`, `tls.crt`, `tls.key`, `kaname-client-ca.pem`, `etcd-ca.pem`, `etcd-reader.crt`, `etcd-reader.key` и `signing.key`. Укажите в `config.json` адрес `0.0.0.0:8443` и абсолютные пути к этим файлам под `/var/run/iori/kaname-history-owner`. Сертификат listener покрывает DNS-имя Service, выбранное для `authn.ioriHistory.origin` в Kaname. Укажите уже опубликованный репозиторий общего образа в `IORI_WAL_OWNER_REPOSITORY`, имя отдельного Secret в `IORI_KANAME_HISTORY_OWNER_SECRET` и селектор вызывающих Pod Kaname формата `NAMESPACE:LABEL=VALUE` в `KANAME_HISTORY_CALLER_PEER`.
-
-```bash
-python3 scripts/render-release-components.py kaname-history-owner --release "$IORI_BUNDLE/release.json" \
-  --namespace "$IORI_NAMESPACE" --image-repository "$IORI_WAL_OWNER_REPOSITORY" \
-  --secret "$IORI_KANAME_HISTORY_OWNER_SECRET" --peer "$KANAME_HISTORY_CALLER_PEER" > kaname-history-owner-k8s.json
-kubectl apply -f kaname-history-owner-k8s.json
-kubectl -n "$IORI_NAMESPACE" rollout status deployment/iori-kaname-history-owner --timeout=2m
-```
-
-Рендерер закрепляет digest образа, создаёт внутренний Service на 443 и разрешает вход на listener для заданных Pod Kaname. TCP-готовность Pod подтверждает доступность listener. Проверку истории выполняйте вызовом `CheckRegistration` из штатного профиля Kaname после независимой публикации допуска. Сверьте положительный результат на точной первичной БД и закрытый отказ при остановленном кворуме, закрытом допуске или отставании относительно границы WAL. [Договор D2](../product/production/integration-contracts.md#d1d2-kaname-доверенный-край-и-регистрация)
+Приёмка проверяет `CheckRegistration` после подтверждённого допуска на точной первичной БД. Отдельные сценарии проверяют закрытый отказ при остановленном кворуме, закрытом допуске и отставании от границы WAL. [Договор D2](../product/production/integration-contracts.md#d1d2-kaname-доверенный-край-и-регистрация)
 
 ### Владелец метаданных OCI
 
@@ -319,25 +254,7 @@ kubectl -n "$IORI_NAMESPACE" rollout status deployment/iori-kaname-history-owner
 
 Для базового профиля D4 оператор реестра может запустить `iori-adapter registry`. Сервис отвечает на входящий `/v1/check-manifest` по mTLS. Он сверяет URI сертификата Iori, `installationId`, `registryId`, точные Environment, профиль платформ и разрешённые пути репозиториев. Upstream задаётся одним доверенным HTTPS origin. Сервис запрашивает у него манифесты и связанные image config по SHA-256. За загрузку слоёв и допуск к запуску отвечает отдельный runtime-профиль. [Договор D4](../product/production/platform-adapters.md#d4-checkmanifest-и-runtime)
 
-Для Kubernetes опубликуйте проверенный образ `iori-adapter` в `IORI_ADAPTER_REPOSITORY` с сохранением digest. Тот же образ используется для режимов OpenBao и выдачи значений, каждый в собственном Deployment и ServiceAccount с отдельным Secret. Создайте Secret `iori-registry-owner-material` с ключом `oci-owner.json` и плоскими PEM-файлами, ключом и при необходимости файлом пароля upstream. В `oci-owner.json` задайте адрес `0.0.0.0:8443` и абсолютные пути к файлам под `/var/run/iori/registry-owner`. Сертификат сервера должен покрывать DNS-имя Service, по которому подключается Iori, и точный URI, закреплённый в профиле клиента. Рендерер создаёт Deployment и внутренний Service.
-
-```bash
-skopeo copy --preserve-digests \
-  "oci:$IORI_BUNDLE/oci/iori-adapter:iori-adapter" \
-  "docker://$IORI_ADAPTER_REPOSITORY:$IORI_REVISION"
-python3 scripts/render-release-components.py registry-owner --release "$IORI_BUNDLE/release.json" \
-  --namespace "$IORI_NAMESPACE" --image-repository "$IORI_ADAPTER_REPOSITORY" > registry-owner-k8s.json
-kubectl apply -f registry-owner-k8s.json
-kubectl -n "$IORI_NAMESPACE" rollout status deployment/iori-registry-owner --timeout=2m
-```
-
-Базовый upstream раздаёт OCI manifest, index и image config напрямую с настроенного HTTPS origin. Для Basic-аутентификации укажите `username` и `passwordFile` учётной записи чтения точных репозиториев. Публичный upstream допускает отсутствие этих двух полей. Для отдельной токен-выдачи или redirect к хранилищу оператор предоставляет доверенный endpoint метаданных. `timeout` ограничивает запрос целиком и задаётся положительным значением до `5s`. Для установки вне Kubernetes соберите бинарь из закреплённой редакции и поместите конфигурацию в доверенный каталог.
-
-```bash
-GOWORK=off CGO_ENABLED=0 go build -buildvcs=false -mod=readonly -trimpath \
-  -o iori-adapter ./cmd/iori-adapter
-./iori-adapter registry --config /etc/iori/oci-owner.json
-```
+В Kind слушатель метаданных OCI подключается с закреплённым профилем Zot и TLS из поставки. `oci-owner.json` закрепляет HTTPS origin upstream, лимит до `5s` и точное удостоверение. Базовый upstream отвечает на чтение OCI manifest, index и image config. Для чтения закрытых репозиториев допускается отдельная пара `username` и `passwordFile`. Профиль с отдельной выдачей токена или перенаправлением к хранилищу требует проверенного endpoint метаданных. [Шаблон OCI-владельца](../../deploy/iori/templates/registry-owner.yaml)
 
 ```json
 {
@@ -402,18 +319,9 @@ GOWORK=off CGO_ENABLED=0 go build -buildvcs=false -mod=readonly -trimpath \
 
 Миграция `20261208010000` связывает смену политики с новым поколением действующего назначения. Прямая правка колонок каталога блокируется. У защищённых Environment, перенесённых с прежней схемы, состояние допуска в `GetTarget` равно `closed`, пока барьер владельцев не подтвердит опубликованную политику.
 
-При включённой проверке владельцев оператор с ролью `iori_owner` фиксирует намерение под блокировкой точного Environment. Передайте действующие пару, digest и поколение политики, текущее активное поколение назначения и ревизию декларации. Для первой активации из base пара и digest пусты, поколение политики равно `0`. Для целевого base передайте пустые пару и digest.
+SQL-контракт защищённого перехода `iori.stage_trusted_build_transition` принимает точный адрес, действующие пару, digest и поколение политики, активное поколение назначения, ревизию декларации и целевую пару с digest. Для перехода из base исходная пара и digest пусты, поколение политики равно `0`. Для целевого base его пара и digest пусты. Контракт проверяется локально. Для эксплуатации требуется штатный координатор, который оформит намерение с полномочием `iori_owner`, и приёмка владельцев Deployment и Job. [Миграция защищённого перехода](../../internal/store/migrations/20261208010000_trusted_build_transitions.sql)
 
-```sql
-SELECT iori.stage_trusted_build_transition(
-    :'account_id', :'project_id', :'application_id', :'environment_id',
-    :'old_policy_id', :'old_policy_revision', :'old_policy_digest', :'old_generation'::bigint,
-    :'assignment_generation'::bigint, :'desired_revision'::bigint,
-    :'policy_id', :'policy_revision', :'policy_digest'
-);
-```
-
-Намерение приостанавливает новые `ReplaceSpec` до завершения перехода. Точный повтор принятой операции использует сохранённую квитанцию и текущие права. Вызовите штатный `AssignController` с тем же контроллером и текущим поколением назначения. Переход закрепляет новое назначение и его полный план. `ReportAssignmentBarrier` публикует политику вместе с активацией назначения и квитанцией после проверки доказательств владельцев.
+Намерение приостанавливает новые `ReplaceSpec` до завершения перехода. Точный повтор принятой операции использует сохранённую квитанцию и текущие права. Штатный `AssignController` с тем же контроллером и текущим поколением закрепляет следующее назначение и его полный план. `ReportAssignmentBarrier` публикует политику вместе с активацией назначения и квитанцией после проверки доказательств владельцев.
 
 Для установки защищённых переходов `runtime.trustedBuildTransition.reportDatabase` задаёт отдельные DSN и CA для приватного пула отчётов. Логин этого пула получает обычную роль runtime и членство `iori_barrier_verifier`. Остальные пулы используют основную конфигурацию и отдельный логин. При подключении и после переключения PostgreSQL проверяются роли и та же база данных. В `runtime.trustedBuildTransition.proofs` закрепите отдельные Ed25519-ключи по каждой фактической цели Deployment и Job и тот же audience барьера, что в `runtime.assignmentProof`. Ключи обычного барьера остаются для Route и других целей.
 
@@ -425,17 +333,13 @@ SELECT iori.stage_trusted_build_transition(
 
 ### Журнал попыток защищённого маршрута Vault
 
-Для всех реплик маршрута одной установки закрепите одну логическую базу PostgreSQL. Администратор базы создаёт группу `iori_vault_route_runtime` без LOGIN, выдаёт её выделенному логину маршрута и устанавливает схему от отдельного владельца. Логин маршрута получает `EXECUTE` на `pg_catalog.pg_control_system()` для проверки идентичности primary. Его права в схеме журнала ограничены вызовом `consume_attempt`. Схема хранит только установку, ID попытки и подписанный срок. [SQL журнала](../../deploy/postgresql/20261207010000_vault_route_attempts.sql)
-
-Для чистого Kind этот шаг выполняет CNPG во время `helm install iori-postgres`. Передайте `postgresql.vaultRouteAttemptSQL` из проверенного пакета. CNPG создаёт схему в базе `iori` под `iori_vault_route_owner` и управляет выделенным логином `iori_vault_route`. Чарт передаёт маршруту публичный DSN и удостоверение `tls-iori-proxy-to-postgres-client` от cert-manager. CNPG разрешает этому удостоверению вход под логином маршрута из Pod `iori-proxy`. [Последовательность установки Kind](../../deploy/kind-mvp/prerequisites/README.md)
+Маршрут использует одну логическую базу PostgreSQL. Логин `iori_vault_route` получает ограниченную роль `iori_vault_route_runtime`, вызов `pg_catalog.pg_control_system()` и доступ к `consume_attempt`. Журнал хранит установку, ID попытки и подписанный срок. В Kind SQL из проверенного комплекта применяет CNPG при инициализации базы Iori. Чарт проецирует DSN, CA и удостоверение `tls-iori-proxy-to-postgres-client`, а CNPG ограничивает вход логином и удостоверением процесса. [SQL журнала](../../deploy/postgresql/20261207010000_vault_route_attempts.sql) · [Runbook Kind](openbao-kind.md#профиль-v78-и-граница-проверки)
 
 Маршрут получает подтверждение коммита и WAL на назначенной физической реплике до обращения к Vault. При переключении используйте только primary с подтверждённым префиксом журнала. Для очистки отдельный владелец базы вызывает `iori_vault_route.prune_attempts(max_rows)` с размером пачки от 1 до 10 000. Функция сохраняет монотонную границу очистки в той же транзакции, что и удаление просроченных записей. [Контракт допуска к Vault](../product/production/vault-contract.md#роли-и-удостоверения)
 
 ### Защищённый маршрут Vault
 
-`iori-adapter openbao-user --config /var/run/iori/vault-route/config.json` запускает отдельный mTLS-слушатель. Используйте один JSON `version=1` с абсолютными путями к материалам. `listen` задаёт адрес, сертификат, ключ и CA клиентов. `callerUri` закрепляет SPIFFE URI сертификата клиента `platform.vault.protected.route.owner` в Iori. Для установки в Kubernetes укажите `:8443` и смонтируйте материалы в `/var/run/iori/vault-route`. [Схема конфигурации маршрута](../../internal/apiconfig/vault_route.go)
-
-При установке Kind используйте `vaultRoute.enabled` в основном Helm-релизе Iori с журналом из начального запуска CNPG. Чарт привязывает слушатель, DSN, CA, секрет HMAC и точные сетевые направления. [Параметры Helm маршрута](../../deploy/iori/README.md#защищённый-маршрут-openbao)
+В Kind `vaultRoute.enabled` включает защищённый маршрут в основном релизе Iori. Слушатель получает из чарта маршруты трафика, проекции HMAC, workload-удостоверения, DSN и CA. Для отдельного внешнего профиля `openbao-user` конфигурация версии 1 закрепляет `listen` и `callerUri` из `platform.vault.protected.route.owner`. [Шаблон защищённого маршрута](../../deploy/iori/templates/_vault-route.tpl)
 
 | Раздел | Что закрепить |
 |---|---|
@@ -445,19 +349,7 @@ SELECT iori.stage_trusted_build_transition(
 | `projection` | Отдельные mTLS-настройки read-back в `owner`, `audience` владельца ответа и его открытый `key`. Каждый допуск сверяется с текущей проекцией для точной области. |
 | `database`, `wal` | Логин и CA общей базы журнала и отдельный mTLS-владелец подтверждения WAL. |
 
-Создайте отдельный версионированный Secret для материалов маршрута. Укажите проверенный release-манифест, репозиторий образа и точный селектор Iori API.
-
-```bash
-python3 scripts/render-release-components.py vault-route \
-  --release "$IORI_BUNDLE/release.json" --namespace "$IORI_NAMESPACE" \
-  --image-repository "$IORI_ADAPTER_REPOSITORY" \
-  --secret "$IORI_VAULT_ROUTE_SECRET" --peer "$IORI_NAMESPACE:app.kubernetes.io/name=iori-api" \
-  > "$IORI_VAULT_ROUTE_MANIFEST"
-kubectl apply -f "$IORI_VAULT_ROUTE_MANIFEST"
-kubectl -n "$IORI_NAMESPACE" rollout status deployment/iori-vault-route
-```
-
-Разрешите прикладной трафик к Vault только от маршрута. Допуск к его входу закрепите за Iori API и проверьте отказ с чужим клиентским сертификатом. Приёмка также проверяет попытку обращения непосредственно к KV, потерю WAL после погашения, повтор доказательства на другой реплике и отказ сразу после отзыва права в Kaname. [Сценарии D5](../product/production/quality.md#живые-условия-d1d6-и-сквозные-прогоны)
+Вход к маршруту ограничен удостоверением Iori API. Прикладной трафик к Vault проходит через маршрут. Приёмка проверяет отказ с чужим сертификатом, прямой доступ к KV, потерю WAL после погашения, повтор доказательства на другой реплике и отзыв в Kaname. [Сценарии D5](../product/production/quality.md#живые-условия-d1d6-и-сквозные-прогоны)
 
 ### Защищённая доставка значений в workload
 
@@ -465,7 +357,7 @@ kubectl -n "$IORI_NAMESPACE" rollout status deployment/iori-vault-route
 
 После проверки Guard возвращает промежуточный ответ `103` с одноразовым UUID в `Iori-Workload-Challenge`. Владелец подписывает тот же запрос с этим UUID и свежим сроком, затем завершает тело `application/jose`. Guard повторно проверяет исходный JWT, подпись, Pod, согласованную область, версию и упорядоченный список ключей по данным этого запроса. Только после регистрации одноразовой попытки через общий журнал и WALAdmission Guard может выполнить один `GET` в OpenBao. На завершение обмена и чтение отведено до трёх секунд с момента отправки UUID. Срок также ограничен временем действия JWT, проверенной регистрацией Kaname и родительским запросом. Если до выдачи UUID Guard явно вернул HTTP 503, владелец может один раз заново подписать запрос наблюдения в рамках того же обмена OAuth. При отказе в доступе, потере ответа или после выдачи UUID повтора нет. Новых сертификатов для этого обмена нет. Прямые маршруты с фиксированным наблюдателем и Job используют прежний протокол.
 
-Образ `iori-adapter` запускает `workload-delivery` для HTTPS-запросов launcher и `openbao-workload` для отдельной mTLS-службы доступа к OpenBao. Оба режима получают свой файл через `--config`. Слушатели используют TLS 1.3. Launcher предъявляет владельцу доставки две проекции токена конкретного Pod. Маршрут принимает сертификат владельца доставки и отдельное доказательство на каждое чтение. В Kaname зарегистрируйте штатную федеративную идентичность ServiceAccount и аудиторию ресурса. Источник применённой ACL обслуживает отдельный mTLS-протокол проекции. [Контракт доставки](../product/production/vault-contract.md#прямая-доставка-значений-в-pod)
+Режимы `workload-delivery` и `openbao-workload` задают границы служб доставки и Guard. В Kind их слушатели находятся в одном `iori-proxy`. Launcher предъявляет две проекции токена точного Pod. Guard принимает закреплённый сертификат владельца доставки и отдельное доказательство чтения. Регистрацию ServiceAccount подтверждает Kaname, применённую ACL — владелец проекции. [Контракт доставки](../product/production/vault-contract.md#прямая-доставка-значений-в-pod) · [Шаблоны delivery и Guard](../../deploy/iori/templates/_workload-guard.tpl)
 
 | Настройки | Что закрепить |
 |---|---|
@@ -474,24 +366,7 @@ kubectl -n "$IORI_NAMESPACE" rollout status deployment/iori-vault-route
 | Владелец доставки | `kanameTokenCaFile`, `tokenReview.issuer` и отдельный `tokenReview.credentialFile` с `create` для `tokenreviews`. `profileId`, `profileDigest` и `observationVault` связывают службу с планом и Vault. Каждая запись `routes` задаёт точный `kvMount`, mTLS `guard`, `proofAudience` и отдельный Ed25519 `signer`. [Схема владельца доставки](../../internal/apiconfig/workload_delivery_owner_linux.go) |
 | Маршрут workload | `callerUri` закрепляет SPIFFE URI клиента из `routes[].guard`. `vault` закрепляет точные origin, namespace, mount, CA и digest профиля. В `proof` укажите `profileId`, `audience` и открытый `key`, соответствующий `signer` владельца доставки. `database` и `wal` используют авторитетный общий журнал попыток установки. [Схема маршрута workload](../../internal/apiconfig/vault_workload_route_linux.go) |
 
-Дайте наблюдателям `list` и `get` для Pod в закреплённом Namespace, `get` для Namespace, ServiceAccount, ReplicaSet и Deployment. Читатель материала использует отдельное удостоверение с `get` для закреплённого ConfigMap и объектов идентичности. В `audit.path` укажите активный файл доверенного Metadata-аудита CREATE Pod под `/var/run/iori/pod-audit`. Владелец аудита сохраняет записи CREATE активных Pod и готовит обычный файл `root:65532` с правами `0440` или `0640` в защищённом каталоге, доступном для прохода UID `65532`. При размещении служб на разных узлах используйте общий PVC с `ReadOnlyMany` или `ReadWriteMany` либо раздельные доверенные реплики одного журнала. Службы монтируют свои claims только для чтения.
-
-```bash
-python3 scripts/render-release-components.py vault-workload-route \
-  --release "$IORI_BUNDLE/release.json" --namespace "$IORI_NAMESPACE" \
-  --image-repository "$IORI_ADAPTER_REPOSITORY" \
-  --secret "$IORI_WORKLOAD_ROUTE_SECRET" --audit-claim "$IORI_WORKLOAD_ROUTE_AUDIT_CLAIM" \
-  --peer "$IORI_NAMESPACE:app.kubernetes.io/instance=iori-workload-delivery-owner" \
-  > "$IORI_WORKLOAD_ROUTE_MANIFEST"
-python3 scripts/render-release-components.py workload-delivery-owner \
-  --release "$IORI_BUNDLE/release.json" --namespace "$IORI_NAMESPACE" \
-  --image-repository "$IORI_ADAPTER_REPOSITORY" \
-  --secret "$IORI_WORKLOAD_DELIVERY_SECRET" --audit-claim "$IORI_WORKLOAD_DELIVERY_AUDIT_CLAIM" \
-  --peer "$IORI_WORKLOAD_PEER" > "$IORI_WORKLOAD_DELIVERY_MANIFEST"
-kubectl apply -f "$IORI_WORKLOAD_ROUTE_MANIFEST" -f "$IORI_WORKLOAD_DELIVERY_MANIFEST"
-kubectl -n "$IORI_NAMESPACE" rollout status deployment/iori-vault-workload-route
-kubectl -n "$IORI_NAMESPACE" rollout status deployment/iori-workload-delivery-owner
-```
+Для внешнего профиля с отдельными слушателями поставка закрепляет им разные mTLS-удостоверения, сетевые правила и доступ только к своему материалу. Профиль с Metadata-аудитом требует доверенного источника CREATE Pod. Наблюдатель использует `list` и `get` для Pod своего namespace и точечное чтение Namespace, ServiceAccount, ReplicaSet и Deployment. Чтение материала ограничено точным ConfigMap. `audit.path` указывает на защищённый журнал с доступом только на чтение для наблюдателей. Подключение таких внешних слушателей требует проверки профиля площадки.
 
 Привяжите HTTPS origin и CA владельца доставки в материал утверждённого плана. Для нескольких KV mounts установите маршрут с собственным endpoint на каждый mount. Владелец ACL подтверждает одну ожидаемую пару ревизии и digest плана для каждого разрешённого endpoint отдельно. Сквозная проверка фиксирует нативный Pod, чтение точных версий и отказ другой ревизии, Vault endpoint и отозванному субъекту. [Условия D6](../product/production/quality.md#живые-условия-d1d6-и-сквозные-прогоны)
 
@@ -503,7 +378,7 @@ kubectl -n "$IORI_NAMESPACE" rollout status deployment/iori-workload-delivery-ow
 
 Установленный профиль `observation.job` требует журнала выдачи. Добавьте в конфигурацию `iori-workload-delivery-owner` блок `jobIssuance`. В `jobIssuance.database` укажите отдельные `dsnFile` и `caFile`. DSN использует отдельный логин и TLS с `sslmode=verify-full`. В `jobIssuance.wal` задайте `timeout` до `3s` и `owner` с `origin`, `peerUri` и `tls` (`certificateFile`, `keyFile`, `caFile`). Зарегистрируйте отдельный клиентский сертификат службы в настроенном владельце WAL. Владелец защищённого Job отклоняет конфигурацию без `jobIssuance`. Для Deployment этот блок отсутствует.
 
-В базе журнала под администратором создайте группу `iori_job_issuance_runtime` с `NOLOGIN` и выдайте ей `EXECUTE` на `pg_catalog.pg_control_system()`. Из проверенного пакета v25 примените `contracts/job-issuance.sql` от имени выделенного владельца схемы. Владельцу нужен `CREATE` на базе для установки и повторного применения контракта. Если выдача была временной, отзовите её после применения. Для каждой точной области заведите отдельный наследующий LOGIN и добавьте его в группу. Владельцем схемы запишите в `iori_job_issuance.writer_slots` OID и имя логина из `pg_catalog.pg_roles` в столбцы `writer_role` и `writer_name` и заполните `installation_id`, `account_id`, `project_id`, `application_id`, `environment_id` и `component_id`. Разные области могут использовать одну базу. RLS проверяет аутентифицированный LOGIN и разрешает ему читать и добавлять записи своей области. Управлять отображением логина может владелец схемы. При ротации сначала зарегистрируйте новый логин и обновите DSN. Затем удалите старую привязку, отзовите старый доступ и завершите прежние подключения, включая открытые транзакции. Prepare ждёт подтверждения позиции WAL назначенной репликой в пределах общего бюджета 15 секунд. [SQL-контракт журнала](../../deploy/postgresql/20261213010000_job_issuance.sql)
+Контракт `contracts/job-issuance.sql` выделяет роль `iori_job_issuance_runtime` без LOGIN и право `EXECUTE` на `pg_catalog.pg_control_system()`. Логин выдачи использует только полномочия журнала. В Kind поставку SQL и роли обеспечивает CNPG через чарт Iori. [Хранилище Job](job-effect-owner.md#хранение-job-в-едином-релизе-iori)
 
 Запись содержит `AttemptID` из Prepare, точную установку, адрес и профиль, пару назначения, Job и Pod с UID и ссылку на событие CREATE из аудита. Канонические метаданные привязок отсортированы по имени файла. Для каждого файла сохранены тип, физическая версия и SHA-256 от метаданных Vault namespace, пути и ключа. Запись появляется после всех ограждённых чтений, в том числе для утверждённого пустого набора. Значения, хеши значений и учётные данные в журнал не попадают. Для повтора той же попытки требуется свежая авторизация и повторное чтение. Точный повтор сохраняет исходные метаданные и время записи, изменение исходных координат или привязок отклоняется.
 
@@ -552,31 +427,15 @@ kubectl -n "$IORI_NAMESPACE" rollout status deployment/iori-workload-delivery-ow
 }
 ```
 
-Создайте Secret `iori-vault-role-owner-material` с перечисленными файлами и `vault-role-owner.json`. Опубликуйте образ из проверенного пакета с сохранением digest и установите внутренний Service.
-
-```bash
-python3 scripts/render-release-components.py vault-role-owner --release "$IORI_BUNDLE/release.json" \
-  --namespace "$IORI_NAMESPACE" --image-repository "$IORI_VAULT_ROLE_OWNER_REPOSITORY" > vault-role-owner-k8s.json
-kubectl apply -f vault-role-owner-k8s.json
-kubectl -n "$IORI_NAMESPACE" rollout status deployment/iori-vault-role-owner --timeout=2m
-```
+Для отдельного лабораторного владельца нужен проверенный контур площадки, который поставляет конфигурацию, сертификаты, подпись и сетевой допуск. Штатный профиль Kind использует защищённый маршрут и подтверждение проекции.
 
 Отсутствующую пару готовит отдельный уполномоченный провижионер. После её чтения можно повторить исходное намерение Iori с тем же ключом. Для новой попытки владелец подтверждает роль, а стендовый издатель выпускает свежий JWT для входа в Vault. [Лабораторный JWT login](../product/production/vault-adapter.md#лабораторный-jwt-login) · [Контракт восстановления](../product/production/vault-adapter.md#границы-времени-и-восстановление)
 
 ### Владелец истории workload D6
 
-Разверните `iori-workload-readback` с отдельной базой владельца площадки. Оператор базы создаёт группу `iori_workload_readback_runtime` с `NOLOGIN` и узкую login-роль сервиса в этой группе. Примените `contracts/workload-readback.sql` из проверенного пакета от владельца схемы. Для чтения идентификатора PostgreSQL оператор выполняет `GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO iori_workload_readback_runtime` в этой же базе. Для очистки владелец схемы выполняет `SELECT iori_workload_readback.prune_expired_snapshots(1000)`. Хранилище удерживает факты как минимум 128 секунд и сохраняет границу очистки. [Протокол публикации](../product/production/platform-adapters.md#публикация-снимка-workload)
+Внешний `iori-workload-readback` использует выделенную базу с `contracts/workload-readback.sql` и ограниченную `NOLOGIN`-роль `iori_workload_readback_runtime`. Логин получает `EXECUTE` на `pg_catalog.pg_control_system()` для сверки идентичности базы. Для него требуется отдельно проверенная поставка площадки.
 
-Поместите `config.json` и защищённые файлы для путей из него в `iori-workload-readback-material`. `reader` и `publisher` имеют поля `listen` (`address`, `certificateFile`, `keyFile`, `clientCAFile`) и `callerUri`. В `reader` укажите удостоверение Iori и порт `8443`, в `publisher` — отдельное удостоверение доверенного наблюдателя и порт `9443`. В `scopes` перечислите точные объекты `{accountId,projectId,targetIds}`. Задайте `version=1`, `installationId`, `timeout`, `database.dsnFile` и `database.caFile`. В DSN укажите авторитетный PostgreSQL primary с `sslmode=verify-full`. Используйте абсолютные пути под `/var/run/iori/workload-readback`.
-
-В обязательном блоке `wal` задайте `owner.origin`, `owner.peerUri`, `owner.tls` и `timeout` по схеме `platform.wal`. Подключите отдельный профиль WAL-владельца с текущим допуском и аутентифицированной удалённой копией базы истории. Укажите тот же `installationId` и выдайте владельцу точное клиентское удостоверение workload-сервиса. Уложите оба вызова владельца и SQL в общий бюджет запроса. После восстановления или смены primary откройте новый допуск после ограждения прежнего primary и сверки полноты истории в окне чтения. [Договор допуска PostgreSQL](../product/production/postgresql-authority.md)
-
-```bash
-python3 scripts/render-release-components.py workload-readback --release "$IORI_BUNDLE/release.json" \
-  --namespace "$IORI_NAMESPACE" --image-repository "$IORI_WORKLOAD_READBACK_REPOSITORY" > workload-readback-k8s.json
-kubectl apply -f workload-readback-k8s.json
-kubectl -n "$IORI_NAMESPACE" rollout status deployment/iori-workload-readback --timeout=2m
-```
+В `config.json` читатель на `8443` закрепляет `callerUri` Iori, а издатель на `9443` — отдельное удостоверение наблюдателя. `scopes` ограничивает операции точными `accountId`, `projectId` и `targetIds`. Приватные файлы поступают в отдельную проекцию. `database` использует `sslmode=verify-full` и отдельный CA. `wal` закрепляет физического владельца допуска и удалённую копию. После смены primary открытие требует ограждения старого писателя и сверки истории. [Договор допуска PostgreSQL](../product/production/postgresql-authority.md)
 
 Для проверки истории `instances` привяжите `workloads/targetId` в каталоге Iori к Service `iori-workload-readback` на `8443`. Service `iori-workload-readback-publisher` на `9443` принимает только наблюдателя.
 
@@ -596,9 +455,9 @@ Kubernetes-читателю дайте точечный `get` на Namespace а�
 
 ### Владелец утверждённых планов workload D6
 
-Для `iori-workload-plan-owner` подготовьте отдельную базу PostgreSQL в UTF-8, группу `iori_workload_plan_runtime` с `NOLOGIN` и узкую login-роль в этой группе. Владелец схемы применяет `contracts/workload-plans.sql`. Оператор выдаёт группе `EXECUTE` на `pg_catalog.pg_control_system()` в этой базе. Приложение проверяет роль при каждом подключении. Для подтверждения записи и чтения, включая подтверждённое отсутствие, укажите авторитетный primary и владельца удалённой границы WAL.
+Во внешнем профиле `iori-workload-plan-owner` использует выделенную базу UTF-8 с `contracts/workload-plans.sql`. Логин получает ограниченную группу `iori_workload_plan_runtime` и `EXECUTE` на `pg_catalog.pg_control_system()`. Для записи, чтения и подтверждённого отсутствия нужен подтверждённый primary и удалённый WAL.
 
-Положите `config.json` и защищённые файлы в `iori-workload-plan-owner-material`. Используйте абсолютные пути под `/var/run/iori/workload-plan-owner`. Задайте `version=1`, `installationId`, `timeout` до `3s`, `database` с `dsnFile` и `caFile`, `wal` по схеме `platform.wal`. `reader` и `publisher` содержат `address`, `certificateFile`, `keyFile` и `clientCAFile` для портов `8443` и `9443` соответственно. В `readers` и `provisioners` перечислите отдельные `peerUri` и `scopes` из `{accountId,projectId,targetIds}`. Область читателя охватывает назначенные ему планы и их закрытые поля `render[]`.
+`config.json` задаёт `version=1`, `installationId`, `timeout` до `3s`, `database` с `dsnFile` и `caFile`, `wal` по схеме `platform.wal`. `reader` и `publisher` используют отдельные TLS-удостоверения на `8443` и `9443`. `readers` и `provisioners` задают точные `peerUri` и `scopes` по аккаунту, проекту и целям. Материалы поступают в отдельную файловую проекцию.
 
 В `fenceOwners` закрепите для каждого `targetId` адрес и mTLS действующего владельца ограждения (`origin`, `peerUri`, `tls`). Удостоверение этого исходящего чтения отличается от всех клиентских удостоверений сервиса планов. Владелец ограждения подтверждает точный защищённый инвентарь для активных `g/r` и выпускает свежие наблюдения из журнала эффектов. В `profileAuthorities[].planOwner` сервиса чтения истории укажите `iori-workload-plan-owner` с отдельной парой для чтения.
 
@@ -606,12 +465,6 @@ Kubernetes-читателю дайте точечный `get` на Namespace а�
 
 Дайте выделенному Kubernetes-читателю `get` на Namespace аккаунта, ServiceAccount приложения и запланированные ConfigMap по точным ресурсным именам. Namespace проверяется через кластерный API. Для ServiceAccount и ConfigMap используйте `Role` в namespace аккаунта. Выделенное удостоверение читателя не даёт допуска к Vault или записи в Kubernetes. Разрешите egress владельца планов к закреплённому API кластера. Перед включением прямого допуска обновите установленные approval и выдавайте их по подтверждённым планам владельца. Перед откатом владельца планов на редакцию без `directMaterials` закройте публикацию и допуск новых прямых Pod до восстановления этой проверки. [Проверка материала](../product/production/vault-contract.md#прямая-доставка-значений-в-pod)
 
-```bash
-python3 scripts/render-release-components.py workload-plan-owner --release "$IORI_BUNDLE/release.json" \
-  --namespace "$IORI_NAMESPACE" --image-repository "$IORI_WORKLOAD_PLAN_OWNER_REPOSITORY" > workload-plan-owner-k8s.json
-kubectl apply -f workload-plan-owner-k8s.json
-kubectl -n "$IORI_NAMESPACE" rollout status deployment/iori-workload-plan-owner --timeout=2m
-```
 
 Провижионер публикует утверждённый план через `iori-workload-plan-owner-publisher`. Для проверки установки повторите ту же публикацию после потери ответа, прочитайте план через `iori-workload-plan-owner` и сверьте исходные `snapshotId` и `measuredAt`. При закрытии ограждения чтение и подтверждение публикации прекращаются. [Протокол утверждения плана](../product/production/platform-adapters.md#публикация-утверждённого-плана-workload)
 
@@ -637,17 +490,15 @@ Iori резервирует шаг Plan только после того, как
 
 В Guard укажите `scopedObservation.profile.owner` с адресом Profile и TLS-парой Guard→Profile и укажите `scopedObservation.profile.step` из `layout.profile`. Guard передаёт в Profile исходное подписанное доказательство, два адресных открытия и квитанцию заключительного Effect. Profile начинает чтение после сверки принятой записи Effect. Подтверждённое несовпадение UID закрывает операцию отказом. Ошибка чтения Kubernetes делает проверку недоступной.
 
-Пакет v22 рендерит установку командой `workload-profile-owner` в `render-release-components.py`. Передайте Secret с материалами, имя готового ServiceAccount, Kubernetes audience и сетевой источник Guard через `--secret`, `--service-account`, `--kubernetes-token-audience` и `--peer`.
-
-В Secret задайте `config.json`, `tls.crt`, `tls.key`, `guard-ca.crt`, `coordinator-ca.crt`, `coordinator-client.crt`, `coordinator-client.key`, `kubernetes-ca.crt` и `receipt.seed`. В конфигурации ссылайтесь на эти файлы под `/var/run/iori/workload-profile-owner`. Kubernetes проецирует токен ServiceAccount в `/var/run/iori/workload-profile-owner/kubernetes-token`.
+Внешний Profile требует собственной поставки. Её контракт закрепляет отдельный ServiceAccount, аудиторию проекции Kubernetes, точный сетевой источник Guard и файловые материалы под `/var/run/iori/workload-profile-owner`.
 
 ### Внешний исполнитель Deployment D6
 
-Подготовьте отдельную базу PostgreSQL с авторизованным primary, синхронной копией и владельцем границы WAL. Примените `contracts/workload-fence.sql` из проверенного пакета. Создайте login-роль в группе `iori_workload_fence_runtime` и выдайте группе `EXECUTE` на `pg_catalog.pg_control_system()` в этой базе. Исполнитель проверяет права, индексы, ссылки и триггеры при подключении.
+Внешний исполнитель описывает контракт площадки. Для него нужна поставка с непрерывной сверкой Deployment и отдельная база PostgreSQL с авторитетным primary, синхронной копией и владельцем WAL. `contracts/workload-fence.sql` задаёт схему, а логин `iori_workload_fence_runtime` получает `EXECUTE` на `pg_catalog.pg_control_system()`. Исполнитель проверяет права, индексы, ссылки и триггеры при подключении.
 
-Заранее создайте Deployment с нулём реплик в Namespace с именем `accountId`. Закрепите UID Namespace, Deployment и ServiceAccount с именем `applicationId`. Метки селектора должны присутствовать в `metadata.labels` Deployment и в `spec.template.metadata.labels`. Начальные аннотации Deployment — `iori.pro-robotech.io/workload-gate=bootstrap` и `iori.pro-robotech.io/workload-command=none`. Отдельной учётной записи исполнителя выдайте `get` на точный Namespace и ServiceAccount и `get`/`patch` на точное имя Deployment. Граница площадки защищает управляемые поля, удаление объекта и отдельные пути записи вроде `/scale`.
+Поставка площадки резервирует Deployment с нулём реплик в namespace с именем `accountId` и закрепляет UID Namespace, Deployment и ServiceAccount `applicationId`. Метки селектора присутствуют у Deployment и в Pod template. Начальный слот имеет `iori.pro-robotech.io/workload-gate=bootstrap` и `iori.pro-robotech.io/workload-command=none`. Учётная запись владельца получает точечные `get` для Namespace и ServiceAccount и `get`/`patch` для закреплённого Deployment. Токен принадлежит контроллеру этого эффекта.
 
-Положите `config.json` и файлы материалов в Secret `iori-workload-effect-owner-material`. Все пути укажите абсолютными под `/var/run/iori/workload-effect-owner`. В конфигурации заполните следующие группы полей.
+Внешний профиль владельца и его материалы проецируются только для чтения под `/var/run/iori/workload-effect-owner`. Следующие поля задают границы владельца и его зависимостей.
 
 | Поля | Установка |
 |---|---|
@@ -666,16 +517,9 @@ Iori резервирует шаг Plan только после того, как
 
 Для опубликованного перехода физическое открытие использует полный смешанный барьер, принятый Iori для той же пары поколения и ревизии. Новая запись шаблона trusted-build требует собственной актуальной OCI-аттестации для заявленного образа и нативного манифеста из утверждённого шаблона. Срок подписи открытия относится к переходу в состояние `open`. Kubernetes проверяет Pod, повторно созданный из уже утверждённого шаблона, через штатный защищённый admission. Проверка при записи Deployment выпускает новый допуск только для этой записи.
 
-Контракт `contracts/workload-fence.sql` и образ владельца Deployment обновляйте совместно. Сначала остановите процессы старой редакции, установите SQL из того же пакета и затем запустите новый образ. Проверка запуска сверяет точное тело триггера. Перед возвратом к прежнему SQL завершите все незакрытые защищённые резервы и физически закройте допуск новым владельцем. История защищённых команд остаётся в журнале. Проверка результата таких команд и повторное открытие по trusted-build требуют поддерживающей их редакции.
+Поставка обновляет `contracts/workload-fence.sql` и образ владельца в согласованном закрытом переходе. Проверка запуска сверяет точное тело триггера. Перед возвратом к прежней схеме новый владелец подтверждает исход незакрытых резервов и физически закрывает допуск. История защищённых команд сохраняется.
 
-```bash
-python3 scripts/render-release-components.py workload-effect-owner --release "$IORI_BUNDLE/release.json" \
-  --namespace "$IORI_NAMESPACE" --image-repository "$IORI_WORKLOAD_EFFECT_OWNER_REPOSITORY" > workload-effect-owner-k8s.json
-kubectl apply -f workload-effect-owner-k8s.json
-kubectl -n "$IORI_NAMESPACE" rollout status deployment/iori-workload-effect-owner --timeout=2m
-```
-
-При работе в том же кластере можно передать рендереру `--service-account` и `--kubernetes-token-audience`. Тогда `kubernetes.tokenFile` указывает на `/var/run/iori/workload-effect-owner/kubernetes-token`. Рендерер не выдаёт RBAC. В `fenceOwners` владельца планов закрепите Service `iori-workload-effect-owner:8443`. Координатор управляет `iori-workload-effect-owner-controller:9443` через `/v1/control`.
+В одном кластере владелец использует проецируемый токен выделенного ServiceAccount с аудиторией kube-apiserver. Путь `kubernetes.tokenFile` — `/var/run/iori/workload-effect-owner/kubernetes-token`. Профиль `fenceOwners` обращается к читателю на `8443`. Координатор использует управляющий Service на `9443` и `/v1/control`.
 
 Для `measure-retirement` передайте в `kubernetes.retirementReadTokenFile` путь к отдельному удостоверению с правами `list` на `pods` и `apps/replicasets` в Namespace аккаунта. Политика площадки должна сохранять исключительность селектора слота и обязательные метки на его ReplicaSet и Pod. Читатель отправляет этот селектор со всеми запросами списка. Если отдельное удостоверение отсутствует, владелец возвращает `503` на запрос подтверждения вывода.
 
@@ -683,13 +527,13 @@ kubectl -n "$IORI_NAMESPACE" rollout status deployment/iori-workload-effect-owne
 
 Внешний координатор на Go импортирует `github.com/PRO-Robotech/iori/pkg/controllerclient`. `OpenReader` даёт `ListTargets` и `GetTarget`, а `OpenReporter` открывает отдельное соединение для `ReportAssignmentBarrier` и `ReportStatus`. Задайте для каждого соединения точный HTTPS origin приватного gRPC, SPIFFE URI сервера, корневой CA, клиентский сертификат, идентификаторы контроллера и Account, private audience и ограниченный таймаут. `Credential` получает действующий исходный bearer этого контроллера от Kaname при вызове. Координатор сам выбирает время чтения, сохраняет тело отчёта вместе с idempotency key перед отправкой и повторяет эту пару после потери ответа. Клиент сверяет координаты квитанции, включая поколение, а для статуса также ревизию и sequence. Соединения установленных владельцев эффектов сохраняют доступ только к `GetTarget`. [Клиент контроллера](../../pkg/controllerclient/client.go)
 
-При смене сервисного аккаунта контроллера разверните новый экземпляр с отдельным Secret и его `controller`-профилем. Через `--name` задайте этому экземпляру отдельные Service. Сохраните адрес слота, идентичность владельца, назначение подписанта и общий журнал PostgreSQL. Переключите координатор и исходящие вызовы `fenceOwners` на профиль преемника в ходе закрытого перехода. Преемник завершает незаконченный `closing`, затем устанавливает ограждение своего поколения. До открытия по новому барьеру чтение активного fence прежнего поколения закрывается.
+Смена ServiceAccount контроллера требует отдельного профиля преемника в поставке площадки. Сохраняются адрес слота, идентичность владельца, назначение подписанта и общий журнал PostgreSQL. Координатор и `fenceOwners` переходят на профиль преемника при закрытом допуске. Преемник завершает незаконченный `closing` перед установкой ограждения своего поколения.
 
 ### Установить контроллер базового назначения
 
 `iori-controller` читает назначение по приватному gRPC Iori и подтверждает открытие полной группы ограждений у владельцев для политики `base`. Вызовы владельцев используют `POST /v2/control` с точным `installationId`, `controllerId`, адресом Environment и `kind/targetId`. После открытия ограждений контроллер может применять обычные Deployment, запускать Job и первично публиковать HTTPS-пул через явно назначенных владельцев. Последующие переключения HTTPS-пула, trusted-build и подтверждение готовности приложения используют отдельные протоколы площадки. [Клиенты и область контроллера](../../internal/apiconfig/assignment_controller.go) · [Протокол владельца](../../internal/ownercontrol/protocol.go)
 
-В namespace контроллера подготовьте Secret с `config.json` и плоским набором указанных в нём файлов. Контроллер читает их из `/var/run/iori/controller`. Укажите точные адреса и закреплённые удостоверения установленного Iori и каждого владельца.
+В штатном Kind Deployment контроллера, проекции материалов, сетевой доступ и хранилище журнала создаёт закреплённый чарт. Контроллер читает профиль под `/var/run/iori/controller`. [Runbook Kind](openbao-kind.md#профиль-v78-и-граница-проверки) · [Шаблон контроллера](../../deploy/iori/templates/assignment-controller.yaml)
 
 | Поля `config.json` | Что указать |
 |---|---|
@@ -706,22 +550,11 @@ kubectl -n "$IORI_NAMESPACE" rollout status deployment/iori-workload-effect-owne
 
 Выдайте контроллеру `reportstatus` на точный Environment. Для нового поколения он создаёт курсор отчётов до активации барьера и хранит его в том же защищённом каталоге. Подтверждённый исход Job попадает в отчёт для всей декларации. Соседние компоненты без собственных наблюдений передаются как `pending`. Квитанция сообщает о принятом отчёте, а `Ready` определяется независимым чтением Iori. При потере ответа контроллер повторяет сохранённый отчёт. Если в активном поколении утрачен журнал, проведите авторизованный переход через новое `pending_barrier`, чтобы начать новую последовательность отчётов. [Выдачи контроллера](../../deploy/kaname/README.md)
 
-Обновляйте `bearerFile` короткоживущим токеном того же контроллера Kaname с теми же `controllerId`, Account и private audience. Клиенты перечитывают файл при запросах. Для неизменяемого Secret укажите новую версию через `--secret` и сохраните тот же PVC. Разрешите egress к приватному Iori, управляющим портам владельцев и DNS при использовании имён. В правилах этих сервисов укажите namespace контроллера и метку `app=iori-controller`.
+Контракт внешнего `bearerFile` требует короткоживущий токен Kaname того же контроллера, аккаунта и приватной аудитории. Клиент перечитывает файл при запросах. Штатный профиль Kind использует доставляемые платформой OAuth-удостоверения. Сетевой профиль разрешает только приватный Iori, назначенных владельцев и DNS.
 
-До установки подготовьте отдельный PVC в том же namespace. Его файловая система должна сохранять UID, GID и права файлов, поддерживать эксклюзивный `flock`, атомарный `rename` и `fsync` файла и каталога. Создайте каталог `journal` на томе с владельцем `65532:65532` и режимом `0700`. Для kubelet, который сам применяет `fsGroup`, подготовьте корень тома с GID `65532` и режимом `2770`, чтобы `OnRootMismatch` сохранил права журнала. Если CSI применяет группу тома сам, проверьте права в смонтированном томе на первом старте и после повторного монтирования. Deployment монтирует непосредственно `journal` через `subPath`. Сохраняйте PVC при замене Pod в рамках того же назначения. [Управление правами тома Kubernetes](https://kubernetes.io/docs/tasks/configure-pod-container/security-context/#configure-volume-permission-and-ownership-change-policy-for-pods) · [Проверка журнала](../../internal/assignmentcontroller/journal_unix.go)
+Хранилище журнала контроллера сохраняет UID, GID и права файлов. Ему нужны эксклюзивный `flock`, атомарный `rename` и `fsync` для файла и каталога. Для каталога `journal` закреплены UID и GID `65532` и режим `0700`. Совместимость `fsGroup` и CSI подтверждается на том же PVC при замене Pod.
 
-```bash
-skopeo copy --preserve-digests \
-  "oci:$IORI_BUNDLE/oci/iori-controller:iori-controller" \
-  "docker://$IORI_CONTROLLER_REPOSITORY:$IORI_RELEASE_TAG"
-python3 scripts/render-release-components.py controller --release "$IORI_BUNDLE/release.json" \
-  --namespace "$IORI_CONTROLLER_NAMESPACE" --image-repository "$IORI_CONTROLLER_REPOSITORY" \
-  --secret "$IORI_CONTROLLER_SECRET" --state-claim "$IORI_CONTROLLER_STATE_CLAIM" \
-  > iori-controller-k8s.json
-kubectl apply -f iori-controller-k8s.json
-```
-
-Рендерер создаёт один Deployment с `Recreate`, исходящими соединениями и заданным Secret. Журнал остаётся на PVC и удерживает блокировку на время работы процесса. Для приёмки снимите состояние назначения в Iori и подтверждения открытого ограждения у владельцев до и после замены Pod с тем же PVC. Используйте `read-open` для маршрута и Deployment и `read_open` для Job.
+Чарт задаёт стратегию `Recreate`. Журнал удерживает блокировку на время работы процесса и остаётся на PVC. Приёмка сверяет точные назначения и открытые ограждения до и после замены Pod с тем же хранилищем. В протоколах владельцев для этого служат `read-open` у маршрута и Deployment и `read_open` у Job.
 
 Если готовый Pod остался в состоянии `stale` в Iori, проверьте доступность владельца истории workload и подтверждение WAL. Контроллер сначала повторяет запрос из защищённого журнала. При `UNAVAILABLE` исходные байты и ключ остаются в журнале. Если владелец подтвердил истечение срока снимка и API отклонил доказательство либо вернул уже принятую квитанцию устаревшего отчёта, контроллер сохраняет номер и время попытки. Затем он снова читает активное назначение и в том же проходе открывает новый замер. Следующий отчёт получает новый ключ, больший номер и более позднее `observedAt`. Для готовности действует прежний срок в 120 секунд. Контроллер сверяет свежесть после сохранения квитанции. Время получения ответа не продлевает срок.
 
@@ -793,7 +626,7 @@ Guard обращается на тот же приватный HTTP/2 mTLS-вх�
 
 ### Подключение узлового relay маршрута D6
 
-Модуль `kubeobserve.SandboxRelay` выполняется на том же Linux-узле, что и доверенный containerd. Выделите узловому процессу доступ к закрытому Unix-сокету CRI и закрепите UID процесса runtime. Kubernetes-удостоверению relay нужны точечные `get` закреплённых Namespace, Pod и ServiceAccount. Оператор передаёт точный namespace UID, метки workload, имя контейнера и один порт приложения из доверенного профиля. CRI-доступ и streaming URL остаются внутри узла. Контроллер и приложения получают свои рабочие удостоверения.
+Узловой relay — часть внешнего контракта RouteEdge. `kubeobserve.SandboxRelay` выполняется на том же Linux-узле, что и доверенный containerd. Поставка узла ограничивает доступ к Unix-сокету CRI и закрепляет UID процесса runtime. Kubernetes-удостоверение relay имеет точечные `get` для Namespace, Pod и ServiceAccount. Профиль закрепляет UID namespace, метки workload, имя контейнера и один порт приложения. CRI-доступ и streaming URL остаются внутри узла.
 
 Для закреплённого containerd настройте streaming server на явном loopback-адресе и порте. Включите `enable_tls_streaming` и укажите сертификат с SAN точного loopback IP и ключ через `x509_key_pair_streaming`. Настройте relay на тот же HTTPS origin и выделенный корень доверия. На проверенной версии K3s `v1.34.13+k3s1` параметры применяются в секции `plugins."io.containerd.grpc.v1.cri"` через `config-v3.toml.d/*.toml`. После настройки подтвердите совместимость штатных CRI-потоков узла. Relay требует TLS 1.3 и протокол `v4.channel.k8s.io`. [Шаблон K3s v3](https://github.com/k3s-io/k3s/blob/v1.34.13%2Bk3s1/pkg/agent/templates/templates.go#L163-L179)
 
@@ -807,58 +640,33 @@ Guard обращается на тот же приватный HTTP/2 mTLS-вх�
 
 ### Владелец снимков снятого маршрута D6
 
-Пакет v15 содержит `iori-retired-route-owner` и `contracts/route-ledger.sql`. Внешний HTTPS-процесс, управляющий адаптер и владелец снимков используют одну логическую базу журнала по точному `targetId`. Перед применением контракта создайте три ограниченные PostgreSQL NOLOGIN-группы с наследуемыми правами. `iori_route_runtime` обслуживает трафик и команды. `iori_route_snapshot_reader` читает точные снимки, `iori_route_snapshot_collector` фиксирует новый снимок через SQL-функцию. Создайте отдельный логин для каждой роли. Группам требуется `EXECUTE` на `pg_catalog.pg_control_system()` для подтверждения WAL. Используйте для WAL отдельное mTLS-удостоверение. [Журнал и удалённый WAL](../product/production/platform-adapters.md#маршрут-и-доказательство-пробы)
+Архивный пакет v15 содержит `iori-retired-route-owner` и `contracts/route-ledger.sql`. Это контракт внешнего журнала маршрута и отдельной поставки площадки. Внешний HTTPS-процесс, управляющий адаптер и владелец снимков используют одну логическую базу журнала по точному `targetId`. Перед применением контракта создайте три ограниченные PostgreSQL NOLOGIN-группы с наследуемыми правами. `iori_route_runtime` обслуживает трафик и команды. `iori_route_snapshot_reader` читает точные снимки, `iori_route_snapshot_collector` фиксирует новый снимок через SQL-функцию. Создайте отдельный логин для каждой роли. Группам требуется `EXECUTE` на `pg_catalog.pg_control_system()` для подтверждения WAL. Используйте для WAL отдельное mTLS-удостоверение. [Журнал и удалённый WAL](../product/production/platform-adapters.md#маршрут-и-доказательство-пробы)
 
 Владелец схемы связывает каждый логин снимков с одной областью через `iori_route.snapshot_access`. `login_oid` берётся из `pg_roles`, `scope` повторяет полный ключ маршрута. Поля ключа имеют вид `InstallationID`, `TargetID`, `RouteID`, `RouteVersion`, `Address` с полями `AccountID`, `ProjectID`, `ApplicationID`, `EnvironmentID`. Для читателя задайте SQL `NULL` в `controller_id`. Для сборщика задайте точный ID контроллера, привязанный к его SPIFFE URI. При ротации логина удалите его старую привязку и привяжите новый OID. После логического восстановления заново сверяйте OID логинов и их области. При обновлении снимите старые процессы с входа, отключите их логины и завершите оставшиеся SQL-сессии до смены прав. Сверьте WAL изменений с физической репликой перед запуском новой группы. [Контракт PostgreSQL](../../deploy/postgresql/20261205170000_route_ledger.sql)
 
-Для установки образа опубликуйте его из проверенного OCI layout с сохранением digest. В Secret с материалами запишите `config.json` и восемь файлов `tls.crt`, `tls.key`, `ca.crt`, `postgres-dsn`, `postgres-ca.crt`, `wal-ca.crt`, `wal-client.crt`, `wal-client.key`. В конфигурации версии `1` задайте `listener.address=0.0.0.0:8443`, пути под `/var/run/iori/retired-route-owner`, `installationId`, `targetId`, `timeout` до `3s` и точный `readerPeerUri` Iori. Объект `slot` содержит `accountId`, `projectId`, `applicationId`, `environmentId`, `routeId`, `routeVersion`. В `database` укажите DSN читателя и `caFile`. В `wal` задайте `owner` с `origin`, `peerUri`, `tls` и `timeout`. Для сбора добавьте в Secret `capture-postgres-dsn` и в профиль `captureDatabase` с путём к нему и PostgreSQL CA. Одновременно задайте `controller` с `id` и отдельным `peerUri`. Профиль только для точного чтения использует один DSN читателя. [Загрузчик профиля](../../internal/apiconfig/retired_route_owner.go)
+Профиль версии 1 закрепляет digest образа, `listener.address=0.0.0.0:8443`, `installationId`, `targetId`, таймаут до `3s` и mTLS-профили. Проекции под `/var/run/iori/retired-route-owner` передают конфигурацию, цепочки TLS и отдельные материалы PostgreSQL и WAL.
 
-```bash
-skopeo copy --preserve-digests \
-  "oci:$IORI_BUNDLE/oci/iori-retired-route-owner:iori-retired-route-owner" \
-  "docker://$IORI_RETIRED_ROUTE_REPOSITORY:$IORI_RELEASE_TAG"
-python3 scripts/render-release-components.py retired-route-owner --release "$IORI_BUNDLE/release.json" \
-  --namespace "$IORI_OWNER_NAMESPACE" --image-repository "$IORI_RETIRED_ROUTE_REPOSITORY" \
-  --name "$IORI_RETIRED_ROUTE_NAME" --secret "$IORI_RETIRED_ROUTE_SECRET" \
-  --peer "$IORI_API_NAMESPACE:app=iori-api" --peer "$IORI_CONTROLLER_NAMESPACE:app=iori-controller" \
-  > retired-route-owner-k8s.json
-kubectl apply -f retired-route-owner-k8s.json
-kubectl -n "$IORI_OWNER_NAMESPACE" rollout status "deployment/$IORI_RETIRED_ROUTE_NAME" --timeout=2m
-```
-
-Выберите фактические метки доверенных клиентов для `--peer`. Отдельная egress NetworkPolicy должна разрешить доступ к PostgreSQL, владельцу WAL и DNS при использовании имён. Закрепите SAN DNS сервиса и SPIFFE URI владельца в клиентском профиле Iori. В `platform.evidence.targets` сохраните `ownerId` действующего маршрута и укажите `retirementOwnerId` для нового Service. Закрепите единый `targetId` за одной областью и парой ID и версии маршрута. При снятии внешний контроллер получает назначение и эпизод через `GetTarget`, выполняет защищённый `Withdraw` у владельца, собирает снимок и передаёт его ID в `ReportStatus`. Сверьте отказ новых допусков, непустой снимок со старым запросом и затем текущий нулевой снимок после подтверждённого завершения. [Размещение снятого маршрута](placement-owner.md#публикация-размещения-снятого-маршрута) · [Протокол read-back](../product/production/platform-adapters.md#маршрут-и-доказательство-пробы)
+Сетевой профиль ограничивает вход точными клиентами. Исходящий доступ ограничен PostgreSQL, владельцем WAL и DNS. `platform.evidence.targets` сохраняет `ownerId` действующего маршрута и добавляет `retirementOwnerId` отдельного читателя. Обе цели связываются с одной точной областью, ID и версией маршрута.
 
 ### Управляющий владелец маршрута D6
 
-Пакет v16 добавляет `iori-route-effect-owner` для одной пары маршрута и контроллера. Используйте общую логическую БД `contracts/route-ledger.sql` с владельцем HTTPS и владельцем снимков. Выделите управляющему процессу собственный логин группы `iori_route_runtime`. При смене контроллера запустите отдельный профиль для его ID и SPIFFE URI с той же областью журнала. Старый профиль проверяет назначение при каждом вызове. Обновляйте PostgreSQL-контракт и процессы журнала согласованной группой. [Роли журнала](#владелец-снимков-снятого-маршрута-d6)
+Архивный пакет v16 описывает отдельного `iori-route-effect-owner` для одной пары маршрута и контроллера. Этот профиль требует поставки площадки. Используйте общую логическую БД `contracts/route-ledger.sql` с владельцем HTTPS и владельцем снимков. Выделите управляющему процессу собственный логин группы `iori_route_runtime`. При смене контроллера запустите отдельный профиль для его ID и SPIFFE URI с той же областью журнала. Старый профиль проверяет назначение при каждом вызове. Обновляйте PostgreSQL-контракт и процессы журнала согласованной группой. [Роли журнала](#владелец-снимков-снятого-маршрута-d6)
 
 В `config.json` укажите `version: 1`, `installationId`, `targetId`, `timeout` до `15s`, точный `slot` маршрута, `database` и `wal`. В `control` укажите `address: "0.0.0.0:8443"`, `certificateFile`, `keyFile` и `clientCAFile`. Профиль `controller` содержит `id`, `controlPeerUri`, `privateAudience`, `bearerFile` и `connection` с адресом и закреплённым SPIFFE URI приватного gRPC Iori. Ротация файла bearer используется при следующем `GetTarget`. В `proofs` установите аудиторию и открытые ключи всего барьера. Объект `signer` с `issuer`, `keyId`, `seedFile` указывает на 32-байтовый Ed25519 seed своего `routes/targetId/fenced_at_owner` из этого набора. [Загрузчик профиля](../../internal/apiconfig/route_effect_owner.go)
 
-Secret `route-effect-material` содержит `config.json`, `tls.crt`, `tls.key`, `ca.crt`, `postgres-dsn`, `postgres-ca.crt`, `wal-ca.crt`, `wal-client.crt`, `wal-client.key`, `iori-target-ca.crt`, `iori-target-client.crt`, `iori-target-client.key`, `controller-bearer`, `fence-signing-seed`. В `config.json` используйте абсолютные пути под `/var/run/iori/route-effect-owner`. Для `--peer` укажите закреплённые метки внешнего контроллера. Отдельной egress NetworkPolicy разрешите подключения к приватному gRPC Iori, владельцу WAL и PostgreSQL, а при использовании имён также к DNS. Сверьте DNS SAN сервиса и SPIFFE URI с профилем клиента.
+Профиль проецирует `config.json` и отдельные материалы слушателя, PostgreSQL, WAL, приватного Iori и подписи `fence-signing-seed` под `/var/run/iori/route-effect-owner`. NetworkPolicy закрепляет точные удостоверения и адреса внешнего контроллера и владельцев, а TLS сверяет DNS SAN и SPIFFE URI.
 
-Для публикации и восстановления пула задайте `pool.workloadTargetId` и два объекта `pool.placement` и `pool.workload` с параметрами `origin`, `peerUri`, `tls`. Назначьте владельцу маршрута отдельное удостоверение для каждого чтения. Разрешите эти удостоверения у владельцев размещения и `instances` в точной области установки, аккаунта и проекта. Дополните egress NetworkPolicy адресами этих владельцев. Рендерер подключает дополнительные ключи `pool-placement-ca.crt`, `pool-placement-client.crt`, `pool-placement-client.key`, `pool-workload-ca.crt`, `pool-workload-client.crt`, `pool-workload-client.key`. Установка без `pool` обслуживает ограждение и снятие, а команды публикации требуют этого профиля. [Владелец наблюдений workload](#владелец-истории-workload-d6)
-
-```bash
-skopeo copy --preserve-digests \
-  "oci:$IORI_BUNDLE/oci/iori-route-effect-owner:iori-route-effect-owner" \
-  "docker://$IORI_ROUTE_EFFECT_REPOSITORY:$IORI_RELEASE_TAG"
-python3 scripts/render-release-components.py route-effect-owner --release "$IORI_BUNDLE/release.json" \
-  --namespace "$IORI_OWNER_NAMESPACE" --image-repository "$IORI_ROUTE_EFFECT_REPOSITORY" \
-  --name "$IORI_ROUTE_EFFECT_NAME" --secret route-effect-material \
-  --peer "$IORI_CONTROLLER_NAMESPACE:app=iori-controller" > route-effect-owner-k8s.json
-kubectl apply -f route-effect-owner-k8s.json
-kubectl -n "$IORI_OWNER_NAMESPACE" rollout status "deployment/$IORI_ROUTE_EFFECT_NAME" --timeout=2m
-```
+Для публикации и восстановления пула задайте `pool.workloadTargetId` и два объекта `pool.placement` и `pool.workload` с параметрами `origin`, `peerUri`, `tls`. Назначьте владельцу маршрута отдельное удостоверение для каждого чтения. Разрешите эти удостоверения у владельцев размещения и `instances` в точной области установки, аккаунта и проекта. Дополните egress NetworkPolicy адресами этих владельцев. Поставка площадки подключает дополнительные ключи `pool-placement-ca.crt`, `pool-placement-client.crt`, `pool-placement-client.key`, `pool-workload-ca.crt`, `pool-workload-client.crt`, `pool-workload-client.key`. Установка без `pool` обслуживает ограждение и снятие, а команды публикации требуют этого профиля. [Владелец наблюдений workload](#владелец-истории-workload-d6)
 
 Контроллер вызывает `close-gate`, читает `measure-closed` у владельцев и выбирает общую точку целым числом миллисекунд. Точка должна быть не раньше последнего точного `closedAt` и уже наступить на часах владельца. `attest-closed` подписывает измеренный checkpoint. При новом назначении передайте полный барьер в Iori, затем тот же набор доказательств в `open-gate`. Для следующей ревизии действующего назначения используйте свежий полный набор для её пары. После потери ответа `read-open` восстанавливает состояние точной открытой пары. Для снятия маршрута после открытия вызовите `withdraw` с эпизодом, CAS-версией и стабильным ID команды, затем соберите снимок владельца и отправьте `ReportStatus`. [Контракт управления](../product/production/platform-adapters.md#управляющий-владелец-маршрута)
 
 ### Связь владельцев маршрута и Deployment
 
-Для двухслотового профиля создайте два закреплённых Deployment с разными UID и селекторами. Внесите оба `workloads` target и `routes` target в защищённый инвентарь. Примените `contracts/workload-fence.sql` и `contracts/route-ledger.sql` из одного кандидата и используйте новые процессы владельцев. Первый журнал фиксирует неизменяемую привязку слота к маршруту. Для включения профиля используйте свежие журналы физических слотов без прежних команд.
+Двухслотовый профиль относится к внешнему контракту RouteEdge. Его поставка резервирует два Deployment с разными UID и селекторами. Оба `workloads` target и `routes` target входят в защищённый инвентарь. Журналы `contracts/workload-fence.sql` и `contracts/route-ledger.sql` берутся из одного кандидата. Журнал закрепляет неизменяемую привязку физического слота к маршруту. Этот переход требует проверки на целевой площадке.
 
 В `rollout.slots[]` владельца маршрута укажите для каждого физического слота `targetId`, `clusterId`, `namespaceUid`, `deploymentUid`, `permitPeerUri` и `settlementOwner`. Последний содержит `origin`, `peerUri` и `tls` с собственной клиентской парой и CA. Для обоих слотов нужны отдельные клиентские роли. В каждом `iori-workload-effect-owner` заполните `rollout` с `targetId` владельца маршрута, `routeId`, `routeVersion`, `permitOwner` и `settlementPeerUri`. Внешний `targetId` workload-владельца остаётся физической целью этой записи. `rollout.permitOwner` содержит `origin`, закреплённый URI сервера и отдельную клиентскую TLS-пару. Согласуйте её SPIFFE URI с `permitPeerUri` соответствующего слота и SPIFFE URI читателя исхода с `settlementPeerUri`.
 
-Добавьте точечных владельцев Deployment в разрешённые `--peer` управляющего Service маршрута. Разрешите egress управляющего владельца к reader Service обоих владельцев Deployment. Профили проверяют клиентские удостоверения и точный слот на каждом маршруте HTTP. Обновите файлы доверия в защищённых томах обоих владельцев. Контроллер регистрирует слоты через `enable-rollout` после открытия ограждения. Для выбора слота и восстановления после рестарта он вызывает `read-rollout` с текущей парой. Слот с `accepting=false` и `inFlight="0"` завершил трафик на момент чтения. Контроллер резервирует точную команду и эпоху через `reserve-slot`, выполняет запись через `execute` и подтверждает исход через `settle-slot`. [Контракт ограждения](../product/production/platform-adapters.md#ограждение-двух-слотов-https)
+Сетевые правила открывают владельцам Deployment только управляющий вход маршрута, а его egress — только к reader Service обоих владельцев. Клиентские сертификаты привязаны к точному слоту. Контроллер регистрирует слоты через `enable-rollout` после открытия ограждения. Действующий пул и историю переключений подтверждает владелец маршрута.
 
 ### Первичная публикация HTTPS-пула контроллером
 
@@ -893,7 +701,7 @@ kubectl -n "$IORI_OWNER_NAMESPACE" rollout status "deployment/$IORI_ROUTE_EFFECT
 
 ### Узловой снимок одного Deployment
 
-Запустите Linux-бинарник `iori-workload-readback --native-sampler-config /абсолютный/путь/native-sampler.json` на узле с закреплённым runtime guard. Профиль `version: 1` содержит `installationId`, `workloadOwnerId`, `slotTargetId`, `evidenceTargetId` и `timeout` до `3s` на зависимость. Скопируйте `slot` и `render` из профиля физического Deployment. Требуются утверждённый `runtimeClassName` и `readOnlyRootFilesystem: true`. Для web со штатным управляемым маршрутом явно закрепите `managedRoute.targetId`, `routeId` и `routeVersion`.
+Внешний узловой читатель `iori-workload-readback` использует профиль `native-sampler.json` и узловой runtime guard. Профиль `version: 1` закрепляет `installationId`, `workloadOwnerId`, `slotTargetId`, `evidenceTargetId` и таймаут до `3s` на зависимость. `slot` и `render` совпадают с профилем физического Deployment. Требуются утверждённый RuntimeClass и `readOnlyRootFilesystem: true`. Этот узловой профиль квалифицируется отдельно от поставки Kind. [Контракт узлового guard](runtime-guard.md)
 
 Укажите согласованные с физическим слотом `registry`, `controller`, `kubernetes`, `planOwner` и `profileAuthority`. Kubernetes-чтение и проверка профиля закрепляют origin одного кластера. Для прямой доставки используйте `profileAuthority.directProjection` с отдельным удостоверением проекции и оставьте `render.vaultAgentImage` и `render.vaultAddress` пустыми. Для лабораторного рендера Injector `profileAuthority.vault.origin` совпадает с `render.vaultAddress`. Оба обращения используют корневой Vault namespace. У чтения цели контроллера своё удостоверение. У `publisher` отдельный origin и клиентская TLS-пара с полномочием публикации в журнал группы `evidenceTargetId`. `runtime` указывает локальный Unix-сокет containerd, `nodeName`, точный `peerUid`, защищённый файл области guard, `birthOwner` с mTLS, `launcherSha256` и `applications` с SHA-256 исполняемого файла для каждой разрешённой прямой ссылки OCI по digest.
 
@@ -909,25 +717,15 @@ kubectl -n "$IORI_OWNER_NAMESPACE" rollout status "deployment/$IORI_ROUTE_EFFECT
 
 ### Наблюдатель двухслотовой выкладки
 
-Установите по одному наблюдателю для каждого физического Deployment. Рендер `routed-workload-sampler` запускает образ `iori-workload-readback` из того же пакета с `--sampler-config`. В `sampler.json` укажите `version: 1`, `timeout` до `3s`, `installationId`, `workloadOwnerId`, `slotTargetId`, `routeTargetId`, `routeId` и `routeVersion`. Перенесите `slot` из конфигурации соответствующего писателя Deployment. Поле `evidenceTargetId` должно совпадать с `pool.workloadTargetId` владельца маршрута. Профиль на этой цели должен подтверждать тот же действующий план, который применён к выбранному Deployment.
+Контракт двухслотового наблюдения задаёт отдельный `iori-workload-readback` для каждого физического Deployment. В `sampler.json` закреплены `version: 1`, `timeout` до `3s`, `installationId`, `workloadOwnerId`, `slotTargetId`, `routeTargetId`, `routeId` и `routeVersion`. `slot` совпадает с профилем писателя, а `evidenceTargetId` закрепляет цель опубликованного наблюдения.
 
-В `listener` укажите `listen` с адресом `:8443`, серверной парой и клиентским CA и `callerUri` контроллера. Для `routeOwner`, `planOwner`, `runtimeReader` и `publisher` задайте по отдельному `origin`, `peerUri` и клиентской паре `tls`. У каждого канала свой SPIFFE URI. URI клиентской пары `routeOwner` внесите в `observerPeerUri` соответствующего слота маршрута. Добавьте Pod наблюдателя в разрешённые `--peer` Service владельца маршрута. `planOwner` читает утверждённый план физического слота, `runtimeReader` — историю независимого владельца фактического исполнения. `publisher` пишет только в конечный журнал свидетельств, который читают Iori и владелец маршрута. Источник runtime использует отдельный журнал. Его снимок должен покрывать точку запроса и содержать факты OCI и версий привязок, полученные на исполняющем узле.
+В `listener` укажите `listen` с адресом `:8443`, серверной парой и клиентским CA и `callerUri` контроллера. Для `routeOwner`, `planOwner`, `runtimeReader` и `publisher` задайте по отдельному `origin`, `peerUri` и клиентской паре `tls`. У каждого канала свой SPIFFE URI. URI клиентской пары `routeOwner` внесите в `observerPeerUri` соответствующего слота маршрута. NetworkPolicy разрешает наблюдателю точный Service владельца маршрута. `planOwner` читает утверждённый план физического слота, `runtimeReader` — историю независимого владельца фактического исполнения. `publisher` пишет только в конечный журнал свидетельств, который читают Iori и владелец маршрута. Источник runtime использует отдельный журнал. Его снимок должен покрывать точку запроса и содержать факты OCI и версий привязок, полученные на исполняющем узле.
 
-Каждый слушатель `iori-workload-readback` закрепляет один `callerUri`. Разверните отдельные профили читателя Iori и читателя маршрута с разными `--name`, Secret и клиентскими URI над одной конечной базой. Для двух разных удостоверений наблюдателей так же выделите разные профили публикации. Один процесс readback может обслуживать пару из одного читателя и одного наблюдателя.
+Каждый слушатель закрепляет один `callerUri`. Для разных клиентов нужны отдельные профили чтения над одной конечной базой. Один процесс может обслуживать одну пару из читателя и наблюдателя с отдельными удостоверениями.
 
 Для `kubernetes.origin` и `kubernetes.caFile` закрепите API фактического кластера. Укажите `kubernetes.tokenFile` как `/var/run/iori/workload-readback/kubernetes-token`. Выдайте выделенному ServiceAccount точечный `get` на Namespace, ServiceAccount приложения и Deployment. В namespace приложения дайте `list` на ReplicaSet и Pod. Наблюдатель выбирает оба списка по закреплённому селектору. Политика записи площадки должна защищать этот селектор и ссылки владельцев от подмены.
 
-```bash
-python3 scripts/render-release-components.py routed-workload-sampler \
-  --release "$IORI_BUNDLE/release.json" --namespace "$IORI_OWNER_NAMESPACE" \
-  --image-repository "$IORI_WORKLOAD_READBACK_REPOSITORY" \
-  --name "$IORI_SAMPLER_NAME" --secret "$IORI_SAMPLER_SECRET" \
-  --service-account "$IORI_SAMPLER_SA" --kubernetes-token-audience "$KUBERNETES_AUDIENCE" \
-  --peer "$IORI_CONTROLLER_NAMESPACE:app=iori-controller" > routed-workload-sampler.json
-kubectl apply -f routed-workload-sampler.json
-```
-
-Secret содержит `sampler.json` и указанные в нём TLS-файлы. Разрешите egress наблюдателя к Kubernetes API, четырём владельцам и DNS установки. Штатный рендер разрешает вход только от указанных контроллеров и закрывает исходящий трафик до подключения сетевых правил площадки.
+Поставка площадки проецирует `sampler.json` и его TLS-материалы. Egress ограничен Kubernetes API, доверенными владельцами и DNS установки. Вход разрешён только точным контроллерам.
 
 После потери ответа на применение Deployment передайте в `recover` прежний `commandId`, `changeDigest` и ту же пару поколения и ревизии. Владелец workload читает исход команды на закреплённом Deployment. Для незавершённой записи он подтверждает то же резервирование слота у владельца маршрута и сверяет допуск перед сохранением результата. Повторная отправка PATCH из `recover` исключена. Пока исход неопределён, следующий шаг переключения остаётся закрытым. [Восстановление команды](../../internal/workloadfence/command.go)
 
@@ -941,13 +739,13 @@ Secret содержит `sampler.json` и указанные в нём TLS-фа�
 
 Примените `contracts/route-ledger.sql` из кандидата в базе журнала маршрута. До установки профиля подготовьте две NOLOGIN-группы `iori_route_active_reader` и `iori_route_active_collector` и отдельные наследующие логины. Дайте обеим группам `EXECUTE` на `pg_catalog.pg_control_system()` для контроля WAL. Свяжите логины с точным `scope` в `iori_route.snapshot_access`, у логина сборщика заполните `controller_id`. Логины работают через ограниченные функции, которые проверяют область и назначение. [Структура области и SQL-профилей](#владелец-снимков-снятого-маршрута-d6)
 
-Используйте образ `iori-retired-route-owner` из того же пакета, отдельный Secret и имя ресурса `iori-active-route-owner` в команде рендера `retired-route-owner --name iori-active-route-owner`. В `config.json` добавьте `active.componentId` и `active.endpoint` с точным HTTPS URL пробы. Для эталонного RouteEdge URL использует стандартный HTTPS-порт 443. Для профиля со сбором задайте `active.probeCaFile` по пути к проецируемому `probe-ca.crt` и отдельный `captureDatabase`. Дайте сборщику сетевой путь к точному обычному HTTPS endpoint, обоим профилям — к PostgreSQL и владельцу WAL. Удостоверения чтения, сборщика и WAL проверяются раздельно. Iori читает `kind=route` через штатный `/v1/readback`. [Контракт снимка](../product/production/platform-adapters.md#снимок-действующего-https-маршрута)
+Контракт внешнего читателя `iori-active-route-owner` использует тот же образ, что и `iori-retired-route-owner`, с отдельной конфигурацией. `active.componentId` и `active.endpoint` закрепляют компонент и точный HTTPS URL пробы. Для сборщика `active.probeCaFile` задаёт CA пробы, а `captureDatabase` — отдельный логин. Сборщик обращается к точному URL, оба профиля подключаются к PostgreSQL и владельцу WAL. Удостоверения разделены. Iori читает `kind=route` через `/v1/readback`. [Контракт снимка](../product/production/platform-adapters.md#снимок-действующего-https-маршрута)
 
 ### Портал браузерного входа
 
-`iori-portal` обслуживает одну пару origin портала и Iori API. Закрепите его версию вместе с API и CLI. До создания confidential-клиента настройте на стороне Kaname единственную аудиторию Iori. Создайте клиент с точным callback `https://portal.example.org/cli/v1/oauth/callback`, проверьте опубликованные `client_id`, issuer и аудиторию Iori. Для первого входа нужен браузерный маршрут `/login?returnTo=…` на origin издателя, который после входа возвращает браузер к `/iam/v1/authorize` того же origin. Закреплённый Kaname предоставляет JSON API входа и OAuth, а браузерный маршрут предоставляет владелец установки Kaname. Прогон v14 использовал форму Kachō. Для отдельной поставки владелец Kaname публикует вход на origin издателя и предъявляет сквозное подтверждение регистрации, приглашения и восстановления сессии. Защищённый слушатель входа остаётся за краем Kaname, включая проверку его mTLS-идентичности. Настройте защищённый путь к интроспекции и отдельный read-only путь к `IsRevoked`. Держите секрет OAuth-клиента в защищённом файле портала. [Каналы Kaname](../product/production/integration-contracts.md#d1d2-kaname-доверенный-край-и-регистрация) · [Слушатель входа Kaname](https://github.com/PRO-Robotech/kaname/blob/979a77fc8f713938e019e0b34ee5e5b16e853ab3/docs/content/api/auth-lane.mdx#кто-вправе-звать--ровно-край-и-это-судится-до-тела-запроса) · [Договор CLI](cli.md#http-контракт-портального-моста)
+В штатном Kind браузерный вход на origin Iori использует OAuth-клиентов, регистрацию которых подтверждает установленный контроллер. Для отдельного браузерного портала конфигурация закрепляет пару origin портала и API, точный callback, client ID, issuer Kaname и одну аудиторию Iori. Браузер идёт от `/login?returnTo=…` к `/iam/v1/authorize` того же issuer. [Профиль и вход CLI](cli.md#профиль-и-вход) · [Параметры портала](../../deploy/iori/templates/_portal-api.tpl)
 
-Для чтения переданной ревизии `iori-portal` обслуживает `/environments/<environmentId>/revisions/<revision>` на том же origin. Портал проверяет текущую сессию Kaname при каждом чтении и обращается к настроенному `apiOrigin` с удостоверением получателя. Для указанного в пакете контейнерного образа положите доверенный PEM-набор CA издателя сертификата API в ключ `api-ca.pem` Secret `iori-portal-material` и укажите `apiCaFile` со значением `/var/run/iori/portal/api-ca.pem`. При запуске бинаря на хосте без `apiCaFile` используются системные корни. Портал запрашивает самый низкий уровень из `allowedAcrs` для ссылки. Если список пуст, применяется профиль входа Kaname. [Передача проверки ревизии](../product/production/release-design.md#передача-проверки-ревизии)
+Портал обслуживает `/environments/<environmentId>/revisions/<revision>` на своём origin. Он проверяет текущую сессию Kaname при каждом чтении и обращается к `apiOrigin` с удостоверением получателя. `apiCaFile` закрепляет доверенный CA API через файловую проекцию. При пустом `allowedAcrs` действует профиль Kaname. [Передача проверки ревизии](../product/production/release-design.md#передача-проверки-ревизии)
 
 ```json
 {
@@ -989,18 +787,13 @@ Secret содержит `sampler.json` и указанные в нём TLS-фа�
 }
 ```
 
-```bash
-GOWORK=off go build -buildvcs=false -mod=readonly -trimpath -o iori-portal ./cmd/iori-portal
-./iori-portal --config /etc/iori/portal.json
-```
-
 Трафик до процесса идёт по TLS с исходным `Host`. Исключите OAuth callback query, cookie, authorization-заголовки и тела обмена из журналов ingress и трассировок. Первый профиль запускает одну реплику с временными сессиями в памяти. Перезапуск завершает незаконченные церемонии, пользователь начинает вход заново. Лимиты создания сессий учитывают IP прямого соединения, поэтому на установке с общим прокси проверьте суммарную квоту. Сроки и границы хранилища проверяйте вместе с задержками и нагрузкой на выбранной схеме. [Загрузчик портала](../../internal/apiconfig/portal.go)
 
 ### Владелец проекции ACL Vault
 
-При использовании Vault Enterprise 2.2+ настройте OAuth Resource Server, Identity и Agent Registry для `protected-oauth`. Закрепите issuer, JWKS, аудиторию, разрешённые алгоритмы и соответствие типизированного субъекта Kaname конкретному Vault entity ID. При первичной настройке прикрепите к entity его единственную управляемую политику. Имя политики выводится из `installationId`, `profileDigest` и `subjectId`. Проверьте, что эта политика назначена только закреплённому entity в данном namespace. Издатель токенов и источник IAM остаются в Kaname. [Контракт Vault](../product/production/vault-contract.md#роли-и-удостоверения) · [Профиль OAuth Resource Server](https://developer.hashicorp.com/vault/api-docs/system/config-oauth-resource-server) · [Вывод имени политики](../../internal/vaultprojection/projection.go)
+В Kind постоянный ACL-контроллер синхронизирует политики OpenBao, а слушатель в `iori-proxy` подтверждает применённое состояние. Отдельный профиль Vault OAuth Resource Server описывает внешний вариант, в котором issuer, JWKS, аудитория и Vault Identity закрепляются за точным субъектом Kaname. Производная policy принадлежит только сопоставленному entity. [Чарт проекции](../../deploy/iori/templates/vault-projection.yaml) · [Профиль OpenBao](openbao-kind.md#профиль-v78-и-граница-проверки)
 
-Для стендовой установки с OpenBao 2.7.3 задайте `vault.openBao` у владельца проекции. Закрепите `authMount`, `role`, `mountAccessor`, `namespaceId`, `issuer`, `jwksUrl`, `audiences`, `supportedAlgorithms` и `tokenTtlSeconds`. `jwksCaPem` задаёт точное значение доверенного сертификата из конфигурации JWT mount. У `vault.profile` остаётся пустое значение. В `vault.openBao` защищённых маршрутов пользователя и workload укажите те же `authMount` и `role`. В конфигурациях маршрутов и владельцев проекции укажите одинаковый `vault.openBao.revisionDigest` с SHA-256 утверждённой редакции установки. Общий `profileDigest` вычисляется из точных origin, namespace, JWT mount, роли и редакции по команде ниже. Укажите одинаковый результат в API, маршрутах, владельце проекции и планах доставки. Маршруты и владелец проекции сверяют вычисленный digest при запуске. При смене бэкенда или редакции подтвердите начальную проекцию перед открытием запросов. [JWT mount и роли OpenBao](https://openbao.org/docs/api/auth/jwt/) · [Настройки маршрута](../../internal/apiconfig/vault_route.go)
+В контракте OpenBao `vault.openBao` закрепляет `authMount`, `role`, `mountAccessor`, `namespaceId`, issuer, JWKS, аудитории, алгоритмы и срок токена. `jwksCaPem` совпадает с CA JWT mount, `vault.profile` пуст. Маршруты и владелец проекции используют одни `authMount`, `role` и `revisionDigest`. Следующая команда только вычисляет digest из открытых координат профиля.
 
 ```bash
 profile_sha=$(printf '%s\0%s\0%s\0%s\0%s\0%s' \
@@ -1011,9 +804,9 @@ printf 'sha256:%s\n' "${profile_sha%% *}"
 
 Выделенный JWT mount OpenBao использует чувствительные к регистру aliases. Установщик заранее связывает исходный `sub` Kaname с указанным entity из `subjectEntityIds` через закреплённый accessor. Роль `jwt` выбирает `sub` и ожидаемые аудитории. Задайте одинаковые короткие `token_ttl` и `token_explicit_max_ttl`, отключите `default` и оставьте политики роли пустыми. Управляемую политику закрепите на entity. Для проверки нативного профиля `profileReadTokenFile` даёт только `read` на три точных пути: `sys/mounts/auth/<authMount>`, `auth/<authMount>/config` и `auth/<authMount>/role/<role>`. Храните токены проекции отдельно от защищённых маршрутов и закройте нативный OpenBao KV и auth для клиентских сетей. Проверяйте аудит с HMAC и исключайте полные запросы inline-аутентификации из логов оболочек и прокси. [OpenBao API для mounts](https://openbao.org/docs/api/system/mounts/) · [Устройства аудита OpenBao](https://openbao.org/docs/audit/)
 
-Примените `contracts/vault-projection-journal.sql` к выделенной БД. Предварительно создайте группы `iori_vault_projection_runtime` и `iori_vault_projection_reader` без LOGIN и административных привилегий. Используйте отдельные LOGIN для записи и чтения и предоставьте им только соответствующую группу. Дайте обеим группам `EXECUTE` на `pg_catalog.pg_control_system()` для сверки физического WAL. Выделите владельцу проекции собственные mTLS-удостоверения чтения кандидатов и доступа к WAL. Оба процесса читают один журнал, а WAL-сервис подтверждает запись на авторитетной границе установки. [Роли и журнал PostgreSQL](../../deploy/postgresql/20261207030000_vault_projection_journal.sql)
+Контракт `contracts/vault-projection-journal.sql` разделяет роли `iori_vault_projection_runtime` и `iori_vault_projection_reader` без LOGIN. У процессов разные логины и удостоверения. Обе роли читают идентичность PostgreSQL через `pg_catalog.pg_control_system()`. WAL-владелец подтверждает запись в общем журнале. На Kind SQL и роли доставляет чарт через CNPG.
 
-Откройте приватный слушатель Iori `/v1/read-vault-projection-candidate` двум точным mTLS-идентичностям владельца. Настройте `vaultProjectionAuthority.listen`, `callerUris`, `projects`, `timeout` и выделенный `kaname` peer для штатного IAM Check. Kubernetes-рендер с `--projection-authority-peer NAMESPACE:LABEL=VALUE` публикует порт `11443` только для указанных Pod. Слушатель проверяет установленный проект, действующее решение Kaname и точное WAL-подтверждённое состояние ресурса или намерения. Слушатель доказательств `/v1/read-back-projection` открывается API Iori и защищённому маршруту Vault с их отдельными удостоверениями. В `roleOwner.owner` закрепите его origin и SPIFFE URI. Публичный KV-трафик проходит через защищённый маршрут. [Настройки API](api.md#прямой-профиль-vault)
+Приватный `/v1/read-vault-projection-candidate` принимает точные mTLS-идентичности. `vaultProjectionAuthority.listen`, `callerUris`, `projects`, `timeout` и Kaname peer задают установленную область. API проверяет актуальное IAM-решение и WAL-подтверждённое состояние ресурса или намерения. Отдельный `/v1/read-back-projection` возвращает подтверждение применения.
 
 Конфигурации владельца содержат `version`, `installationId`, `timeout`, `database`, `wal` и `vault`. Провижионеру и читателю доказательств CRUD также нужен `candidateAuthority`. В блоке `vault` укажите `origin` активного узла первичного кластера, `namespace`, `kvMount`, `caFile`, `profileDigest`, `subjectEntityIds`, `metadataTokenFile` и `profileReadTokenFile`. На Vault Enterprise добавьте `profile` и выделите отдельное удостоверение с `read` и `sudo` на одном точном пути `sys/config/oauth-resource-server/<name>`. Metadata token читателя открывает чтение управляемых ACL и Identity, а на Vault Enterprise дополнительно сведения Agent Registry. Metadata token писателя дополнительно меняет только названные управляемые политики. Обоим процессам выдаются только права на метаданные. Прикладное чтение и запись KV происходят под исходным access token Kaname. [Загрузчик установки](../../internal/apiconfig/vault_projection_owner.go) · [Нативный API политики](https://developer.hashicorp.com/vault/api-docs/system/policies)
 
@@ -1033,27 +826,11 @@ printf 'sha256:%s\n' "${profile_sha%% *}"
 
 В уже настроенных областях очередная сверка подхватывает новые опубликованные версии после подтверждения их регистрации в Kaname. Изменение каталога для новых версий не требуется. Для `Secret.ReadValue` проверяются опубликованные версии, для `Config.Get` со значениями — текущая, для ссылок в `ValidateSpec` и `ReplaceSpec` — точные доступные версии обоих видов. Новые субъекты и Projects текущая поставка добавляет через конфигурацию. После подключения Project его новые приложения и окружения обнаруживаются при очередной сверке. Если проекция ещё готовится, повторите запрос после очередной сверки. Для повторной отправки `ReplaceSpec` сохраните исходный ключ идемпотентности. [Операции Vault](../product/production/api-contract.md) · [Проверка кандидатов](../../internal/vaultprojection/catalog.go)
 
-Разверните читателя и писателя из одного проверенного пакета v21. Создайте для них два разных версионированных Secret с `immutable: true` в namespace платформы. Используйте плоские имена ключей и указывайте в `config.json` абсолютные пути к файлам в `/run/iori/vault-projection-proof` и `/run/iori/vault-projection-reconcile` соответственно. Для читателя задайте `proof.listen.address` со значением `:8443`. Service слушает `443`. Политика входа разрешает трафик от Pod из списка `--peer`, а читатель проверяет их mTLS-идентичности. Укажите `--peer` для каждого клиента читателя. Vault и PostgreSQL предоставляют разные полномочия для двух процессов.
+Читатель и писатель используют отдельные файловые проекции и удостоверения одной редакции поставки. Владельцы проекции ограничены точными PostgreSQL, Vault и mTLS-стыками Iori. В Kind их сетевые правила и материалы входят в закреплённые чарты.
 
-```bash
-python3 scripts/render-release-components.py vault-projection-proof \
-  --release "$IORI_BUNDLE/release.json" --namespace "$PLATFORM_NS" \
-  --image-repository "$REGISTRY/iori-vault-projection-owner" \
-  --secret "$VAULT_PROJECTION_PROOF_SECRET" \
-  --peer "$PLATFORM_NS:app.kubernetes.io/name=iori-api" \
-  --peer "$PLATFORM_NS:app.kubernetes.io/instance=iori-vault-route" \
-  | kubectl apply -f -
+API ограничивает чтение кандидатов сетевыми профилями ACL-контроллера и proxy и точным mTLS-допуском из установочного профиля.
 
-python3 scripts/render-release-components.py vault-projection-reconcile \
-  --release "$IORI_BUNDLE/release.json" --namespace "$PLATFORM_NS" \
-  --image-repository "$REGISTRY/iori-vault-projection-owner" \
-  --secret "$VAULT_PROJECTION_RECONCILE_SECRET" --attempt "$ATTEMPT" \
-  | kubectl create -f -
-```
-
-Для доступа читателя и писателя к слушателю кандидатов Iori задайте `--projection-authority-peer` с селекторами `app.kubernetes.io/component=vault-projection-proof` и `app.kubernetes.io/component=vault-projection-reconcile` в namespace установки. Настройте точные mTLS-идентичности обоих процессов в конфигурации слушателя.
-
-Внешний провижионер создаёт одноразовый Job при обновлении каталога и для очередной периодической сверки. Он выделяет каждой попытке новый `ATTEMPT` и запускает следующую только после завершения предыдущей для того же профиля. При потере ответа Kubernetes на создание найдите `iori-vault-projection-reconcile-$ATTEMPT` и продолжите наблюдение той же попытки. После подтверждённого завершения Pod и сохранения результата провижионер удаляет Job и его одноимённую NetworkPolicy. Запуски для одного профиля используют один актуальный каталог.
+Постоянный ACL-контроллер повторяет сверку актуального каталога. Подтверждённая проекция связана с исходными правами и фактической политикой. При потере ответа следующая сверка сначала устанавливает исход прежней записи, сохраняя область и её журнал.
 
 Во время обновления журнал помечает проекцию ожидающей. Подтверждённая ревизия появляется после чтения фактической политики и повторной проверки исходных прав. При неизвестном исходе изменения Vault ожидающая ревизия блокирует доступ и новую запись проекции. Владелец установки сначала останавливает писателя, устанавливает исход запроса на авторитетном Vault и разрешает существующую запись журнала. После этого он запускает новую сверку. [Протокол применения](../../internal/vaultprojection/journal.go)
 
@@ -1061,7 +838,7 @@ python3 scripts/render-release-components.py vault-projection-reconcile \
 
 #### Проекция привязок workload
 
-Для манифеста читателя доказательств D6 передайте `--peer` с селекторами экземпляров `iori-workload-delivery-owner` и `iori-vault-workload-route`.
+Читатель доказательств D6 допускает только закреплённые сетевые и mTLS-удостоверения владельца доставки и Guard.
 
 Добавьте точные `workloadEnrollments` в приватную конфигурацию Iori. В каждом элементе `identity` закрепляет Account, Project, Application, Environment, кластер, компонент, UID Namespace и ServiceAccount, ID и дайджест профиля, типизированного субъекта и ID OAuth-клиента. В `callerUris` запишите отдельные удостоверения провижионера и проверяющего D6 из списка разрешённых клиентов слушателя. Их `runtimeBindingAuthority` обращается к `/v1/check-workload-vault-bindings` только по mTLS. Метод читает метаданные опубликованной версии после WAL и сверяет регистрацию, ключ и штатное `v_usesecret` либо `v_useconfig` для данного ServiceAccount. [Настройки Iori](../../internal/apiconfig/vault_projection_authority.go) · [Проверка привязок](../../internal/vaultgrant/projection_workload_binding.go)
 
@@ -1132,12 +909,12 @@ python3 scripts/render-release-components.py vault-projection-reconcile \
 
 Перед отправкой `ReportStatus.workloadRetirements` обновите обработчик `/v1/resolve-read-targets` до [схемы с `retired_workload`](../product/production/placement-v1.schema.json) и все реплики приватного API. Авторитет размещения должен подтвердить полный снимок исторических слотов под действующим ограждением. Для одного закреплённого Deployment в слоте без управляемого маршрута на всём протяжении его истории укажите `iori-workload-effect-owner:8443` в `retirementOwnerId` и разрешите mTLS-профиль Iori в `retirementReaders`. Владельцу потребуются Kubernetes-права `list` через `retirementReadTokenFile` и доверенный mTLS-профиль `retirementRuntimeOwner={origin,peerUri,tls}` для сведений о завершении процессов. Для нескольких исторических слотов установите владельца свидетельства, который подтверждает каждый слот и возвращает полный массив за одно чтение. [Протокол подтверждения](../product/production/platform-adapters.md#формат-закрытого-интерфейса)
 
-В пакетах начиная с v13 установите `iori-api` через Deployment, два отдельных Service и входную NetworkPolicy. До открытия слушателей процесс проверяет защищённый профиль и пин дескриптора Kaname. `CheckRegistration` подтверждает точный отпечаток ресурса. Стендовый gRPC-адаптер Iori использует `runtime.kanameAuthorities.vaultIssuerMethod` для управляемого издателя. Для production нужны обычный JWT Kaname и проверка отдельного доказательства операции на стороне защищённого маршрута Vault в D5/D6. В фиксированном контуре из пакета v14 подключите `iori-placement-owner` с полным инвентарём целей. [Установка API](api.md) · [Пин метода текущего адаптера](api.md#пин-нативных-rpc-kaname) · [Установка владельца размещения](placement-owner.md) · [Контракт Kaname](../product/production/kaname-adapter.md)
+Штатный API разворачивает закреплённый чарт. До открытия слушателей API сверяет профиль площадки и пин нативного дескриптора Kaname. `CheckRegistration` проверяет точный отпечаток ресурса. [Установка API](api.md#манифест-kubernetes) · [Runbook Kind](openbao-kind.md#профиль-v78-и-граница-проверки)
 
-1. **Миграции.** Запустите API с нативным миграционным sidecar из пакета кандидата. Он использует отдельную роль и единую блокировку миграций. Сначала проверьте пустую базу, затем переход со схемы предыдущего поддерживаемого бинаря. Приложение использует runtime-роль без владения таблицами и `BYPASSRLS`. До открытия слушателей API сверяет версии и контрольные суммы обязательного для него префикса миграций. Проба готовности повторяет эту проверку и сверяет допуск обслуживающего primary. `mutationsReady` отдельно показывает доступность подтверждения на удалённой копии. Каждая защищённая операция выполняет собственную проверку WAL. [Группы миграций](../product/production/implementation.md#2-миграции-и-фиксация)
-2. **Публичный HTTPS.** Поднимите собственный HTTP/JSON-вход Iori с TLS и опубликованными схемами. Разрешите `/iori/v1` и общие `/operations/{operation_id}` и `/operations/{operation_id}:cancel` на этом же хосте. Сверьте сертификат, цепочку доверия, схему ошибок и нейтральный `401` с `WWW-Authenticate` для Iori. Для записи проверьте `Idempotency-Key`, транспортный ответ на отказ и получение терминальной операции после удалённого WAL. Закройте внешний доступ к приватному gRPC, `/livez`, `/readyz` и `/metrics`. Автоматизация может использовать только согласованные публичные методы с актуальным Kaname удостоверением. [Контракт HTTP и операций](../product/production/api-contract.md) · [W01–W03 и O08](../product/production/quality.md)
-3. **Приватный gRPC контроллера.** Выпустите отдельные mTLS удостоверения и ограничьте сетевой путь. Контроллер сам опрашивает `InternalControllerService.ListTargets` и `GetTarget`. Оператор читает `GET /iori/v1/environments/{environment_id}/controllerAssignment` и переносит `AssignmentView.lastGeneration` в `expectedGeneration`, включая случай pending. При отсутствии назначений используется `"0"`. В `POST /iori/v1/environments/{environment_id}:assignController` он отправляет эту предпосылку, канонический `controllerSubjectId` и устойчивый `Idempotency-Key` под правом `assignController`. Pending не даёт права на обычные эффекты. Дождитесь проверенного полного `ReportAssignmentBarrier` и повторного чтения актуального active контроллером. Установите защиту поколения и ревизии на каждой границе записи эффекта, включая Kubernetes workload, маршруты и журнал Job. [Назначение и отчётность](../product/production/api-contract.md#операции-контроллера-и-оператора) · [D6](../product/production/integration-contracts.md#d6-назначение-и-подтверждение)
-4. **Идентичность workload и доставка.** Провижионер создаёт стабильный ServiceAccount приложения в каждом кластере с `namespace=accountId`, `serviceAccountName=applicationId` и сверяет UID Namespace и SA. Для каждой среды, компонента, ревизии и поколения нужен собственный профиль доставки с точными KV-путями и привязанной к профилю аудиторией проекции Kubernetes. Владелец доставки проверяет привязанный к Pod JWT и получает обычный JWT Kaname с зарегистрированной OAuth-аудиторией. В Vault запрос проходит через защищённый маршрут с доказательством на конкретный Pod и операцию. В лабораторной установке применяется Kubernetes login Vault. Admission закрывает лишние проекции и подмену профиля. У приложения, тенанта и контроллера нет произвольного `TokenRequest` для управляемого SA. Контроллер выставляет готовый профиль через разрешённые аннотации. Приложению доступны только итоговые файлы или переменные. Проверьте отсутствие синхронизации значений в Kubernetes Secrets. [Профиль и аннотации](../product/production/vault-contract.md#прямая-доставка-значений-в-pod)
+1. **Миграции.** Чарт запускает конечный init-контейнер `iori-migrate` из пакета кандидата. Он использует отдельную роль и единую блокировку миграций. Сначала проверьте пустую базу, затем переход со схемы предыдущего поддерживаемого бинаря. Приложение использует runtime-роль без владения таблицами и `BYPASSRLS`. До открытия слушателей API сверяет версии и контрольные суммы обязательного для него префикса миграций. Проба готовности повторяет эту проверку и сверяет допуск обслуживающего primary. `mutationsReady` отдельно показывает доступность подтверждения на удалённой копии. Каждая защищённая операция выполняет собственную проверку WAL. [Группы миграций](../product/production/implementation.md#2-миграции-и-фиксация)
+2. **Публичный HTTPS.** Чарт задаёт вход Iori с TLS и опубликованными схемами. Разрешите `/iori/v1` и общие `/operations/{operation_id}` и `/operations/{operation_id}:cancel` на этом же хосте. Сверьте сертификат, цепочку доверия, схему ошибок и нейтральный `401` с `WWW-Authenticate` для Iori. Для записи проверьте `Idempotency-Key`, транспортный ответ на отказ и получение терминальной операции после удалённого WAL. Закройте внешний доступ к приватному gRPC, `/livez`, `/readyz` и `/metrics`. Автоматизация может использовать только согласованные публичные методы с актуальным Kaname удостоверением. [Контракт HTTP и операций](../product/production/api-contract.md) · [W01–W03 и O08](../product/production/quality.md)
+3. **Приватный gRPC контроллера.** Чарт и контроллер сертификатов закрепляют отдельное mTLS-удостоверение и сетевой путь. Контроллер сам опрашивает `InternalControllerService.ListTargets` и `GetTarget`. Оператор читает `GET /iori/v1/environments/{environment_id}/controllerAssignment` и переносит `AssignmentView.lastGeneration` в `expectedGeneration`, включая случай pending. При отсутствии назначений используется `"0"`. В `POST /iori/v1/environments/{environment_id}:assignController` он отправляет эту предпосылку, канонический `controllerSubjectId` и устойчивый `Idempotency-Key` под правом `assignController`. Pending не даёт права на обычные эффекты. Дождитесь проверенного полного `ReportAssignmentBarrier` и повторного чтения актуального active контроллером. Установите защиту поколения и ревизии на каждой границе записи эффекта, включая Kubernetes workload, маршруты и журнал Job. [Назначение и отчётность](../product/production/api-contract.md#операции-контроллера-и-оператора) · [D6](../product/production/integration-contracts.md#d6-назначение-и-подтверждение)
+4. **Идентичность workload и доставка.** Контроллер создаёт стабильный ServiceAccount приложения в каждом кластере с `namespace=accountId`, `serviceAccountName=applicationId` и сверяет UID Namespace и SA. Для каждой среды, компонента, ревизии и поколения нужен собственный профиль доставки с точными KV-путями и привязанной к профилю аудиторией проекции Kubernetes. Владелец доставки проверяет привязанный к Pod JWT и получает обычный JWT Kaname с зарегистрированной OAuth-аудиторией. В Vault запрос проходит через защищённый маршрут с доказательством на конкретный Pod и операцию. Kubernetes login Vault относится к отдельному лабораторному профилю. Admission закрывает лишние проекции и подмену профиля. У приложения, тенанта и контроллера нет произвольного `TokenRequest` для управляемого SA. Контроллер выставляет готовый профиль через разрешённые аннотации. Приложению доступны только итоговые файлы или переменные. Проверьте отсутствие синхронизации значений в Kubernetes Secrets. [Профиль и аннотации](../product/production/vault-contract.md#прямая-доставка-значений-в-pod)
 5. **Проверка полного пути.** Выдайте отдельные точные права автору, CI, читающему QA и контроллеру. Сначала пройдите валидный сценарий, затем независимые негативные пары. Для CI, у которого есть только `writeSpec`, актуальную предпосылку передаёт уполномоченный читатель. После `ReplaceSpec` сохранённая операция подтверждает запись. Готовность берите из `GetRevisionStatus` для конкретной ревизии и сверяйте с независимым снимком владельцев эффекта. [Пользовательский проход](README.md) · [Приёмка](../product/production/quality.md)
 
 Задайте в runtime DSN `pool_max_conns=12` для начального профиля O05. Это суммарный лимит PostgreSQL на реплику API. При лимите 12 обычный пул получает пять соединений, тяжёлые публичные запросы и приватные отчёты получают по три, служебные пробы получают одно. При меньшем лимите одно соединение резервируется для проб. По трети остатка с округлением вниз получают тяжёлые запросы и отчёты, остальные соединения получает обычный пул. API требует минимум четыре соединения и ограничивает суммарный лимит двенадцатью. Настройки `pool_min_conns` и `pool_min_idle_conns` распределяются пропорционально с округлением вниз. Каждый пул проверяет логин и обязательные миграции до открытия слушателей. Сравнивайте метрики `iori_db_pool_*` по метке `pool` со значениями `ordinary`, `heavy`, `reports`, `probes`. [Профиль O05](../product/production/implementation.md#5-целевой-профиль-нагрузки-и-slo)
@@ -1180,9 +957,11 @@ D1–D6 должны быть подтверждены на том же канд
 | D4/D5/D6 · внешний эффект | Реальный pull нужного digest, подтверждение доступа исходного субъекта по проекции ACL и доставки конкретной версии и ключа, точные UID и наблюдения Kubernetes, полный снимок активного маршрута и долговечный журнал Job. Несовпадающий или неизвестный эффект закрывает `ready`. Отдельно проверяются чужой профиль, просроченное назначение, поздний старый запрос и потеря ответа. |
 | E1/E2 · первый и приглашённый пользователь | В E1 новая учётная запись доходит до готовой первой ревизии, потеря ответа не удваивает эффекты. В E2 издатель CI имеет доступ к staging, QA — свой доступ к состоянию, релиз-инженер переносит тот же digest на отдельной базе production. Есть независимые снимки обеих сред. |
 | E3/E4 · отказ, возврат и перенос | В E3 виден сохранённый отказ новой ревизии и отдельно прежний трафик, разрешённый возврат проходит новой ревизией и сохраняет Job-ключ. В E4 смена поколения требует нового барьера и свежего отчёта. Смешанный маршрут, старая конфигурация и 1/3 Ready при HTTPS 200 дают ноль успешных ожиданий. |
-| Эксплуатационный допуск | В целевом профиле 8 Project, 320 окружений и 240 запросов/с проведите штатные 24 часа и отдельный 10-минутный пик. На изолированном стенде отдельно смоделируйте потерю primary, синхронной копии, региона, обязательного IAM/Vault авторитета и исполнителя. Подтвердите fail-closed, безопасный failover, восстановление и сохранность подтверждённых квитанций. [Ёмкость и SLO](../product/production/implementation.md#5-целевой-профиль-нагрузки-и-slo) |
+| Эксплуатационный допуск | Целевой профиль из 8 Project, 320 окружений и 240 запросов/с требует отдельной проверки на протяжении 24 часов и 10-минутного пика. Проверки отказа primary, синхронной копии, региона, IAM/Vault и исполнителя подтверждают закрытый отказ, безопасный failover, восстановление и сохранность квитанций. [Ёмкость и SLO](../product/production/implementation.md#5-целевой-профиль-нагрузки-и-slo) |
 
 ## 5. Обновить установку или восстановить её
+
+Ниже приведены требования к отдельной процедуре обновления и восстановления площадки. Установка на чистый Kind проверяет первоначальный релиз. Смена ресурсов действующей установки проходит через согласованную версию поставки в CD или непрерывную сверку владельца с сохранением журналов и ограждений. [Граница проверки Kind](openbao-kind.md#профиль-v78-и-граница-проверки)
 
 - **Обновление API.** Сохраните старый образ, рабочую конфигурацию и доказанную границу WAL. Примените совместимую расширяющую миграцию и проверьте параллельную работу N и N−1, прежние квитанции и версии канонизации. Затем продвигайте canary по 5% → 25% → 100% с выдержкой по 15 минут на первых двух долях. Следите за ошибками допуска и фиксации, задержками, синхронным WAL, свежестью отчётов и изоляцией. При регрессии остановите продвижение и верните предыдущий подписанный бинарь на совместимой схеме. [Rollout и миграции](../product/production/implementation.md#4-обновление-приватное-наблюдение-и-поставка-образов)
 - **Несовместимая схема.** До изменения выведите прежние реплики из обслуживания, закройте допуск писателей и сохраните согласованный снимок с доказанной границей WAL. Проверка запуска сверяет обязательный префикс конкретного бинаря. Допустимость более поздних миграций для предыдущего бинаря устанавливается приёмкой совместимости. При наличии новых подтверждённых записей возобновляйте обслуживание с бинарём, который понимает эти записи. [Проверка O03](../product/production/quality.md#отказоустойчивость-восстановление-и-ёмкость)
