@@ -37,6 +37,15 @@ func (w *loadedAssignmentInstallationWorkload) openAssignmentDatabaseDirectory(c
 	if err != nil {
 		return nil, err
 	}
+	if profile.PublicationActivation != nil {
+		if profile.PublicationPeer == nil {
+			return nil, dborderowner.ErrInvalid
+		}
+		sessions.activation, err = profile.PublicationActivation.load()
+		if err != nil {
+			return nil, err
+		}
+	}
 	identities, err := kubeobserve.NewProfileIdentityReader(w.identity)
 	if err != nil {
 		return nil, err

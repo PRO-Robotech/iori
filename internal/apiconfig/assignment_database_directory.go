@@ -14,14 +14,15 @@ import (
 )
 
 type assignmentDatabaseOrderDirectory struct {
-	Listen               ControllerListener                       `json:"listen"`
-	PeerURI              string                                   `json:"peerUri"`
-	PeerSPKISHA256       string                                   `json:"peerSpkiSha256"`
-	GuardConfigFile      string                                   `json:"guardConfigFile"`
-	CNPGWebhookName      string                                   `json:"cnpgWebhookName"`
-	KubernetesSPKISHA256 string                                   `json:"kubernetesSpkiSha256"`
-	AdmissionPeer        *AssignmentDatabaseAdmissionProviderPeer `json:"admissionPeer,omitempty"`
-	PublicationPeer      *AssignmentDatabasePublicationPeer       `json:"publicationPeer,omitempty"`
+	Listen                ControllerListener                       `json:"listen"`
+	PeerURI               string                                   `json:"peerUri"`
+	PeerSPKISHA256        string                                   `json:"peerSpkiSha256"`
+	GuardConfigFile       string                                   `json:"guardConfigFile"`
+	CNPGWebhookName       string                                   `json:"cnpgWebhookName"`
+	KubernetesSPKISHA256  string                                   `json:"kubernetesSpkiSha256"`
+	AdmissionPeer         *AssignmentDatabaseAdmissionProviderPeer `json:"admissionPeer,omitempty"`
+	PublicationPeer       *AssignmentDatabasePublicationPeer       `json:"publicationPeer,omitempty"`
+	PublicationActivation *AssignmentDatabasePublicationActivation `json:"publicationActivation,omitempty"`
 }
 
 // AssignmentDatabaseAdmissionProviderPeer enrolls a separate client for the
@@ -33,11 +34,12 @@ type AssignmentDatabaseAdmissionProviderPeer struct {
 }
 
 // AssignmentDatabasePublicationPeer enrolls a dedicated controller client to
-// read publication confirmations for one Environment on the installation directory.
+// use the publication routes for one configured or currently assigned Environment.
 type AssignmentDatabasePublicationPeer struct {
-	Address        fenceproof.Address `json:"address"`
-	PeerURI        string             `json:"peerUri"`
-	PeerSPKISHA256 string             `json:"peerSpkiSha256"`
+	Address             fenceproof.Address `json:"address,omitzero"`
+	PeerURI             string             `json:"peerUri"`
+	PeerSPKISHA256      string             `json:"peerSpkiSha256"`
+	UseActiveAssignment bool               `json:"useActiveAssignment,omitempty"`
 }
 
 func databaseDirectoryPeerFingerprint(uri, fingerprint string) ([sha256.Size]byte, error) {
@@ -54,6 +56,13 @@ func (p AssignmentDatabaseAdmissionProviderPeer) fingerprint() ([sha256.Size]byt
 
 func (p AssignmentDatabasePublicationPeer) scope(installation string) dborderowner.Scope {
 	return dborderowner.Scope{InstallationID: installation, Address: store.Address(p.Address)}
+}
+
+func (p AssignmentDatabasePublicationPeer) allowsWriter(scope dborderowner.Scope, installation string) bool {
+	if p.UseActiveAssignment {
+		return scope.InstallationID == installation && p.Address == (fenceproof.Address{}) && validDatabaseMetadataScope(scope)
+	}
+	return scope == p.scope(installation)
 }
 
 func (p AssignmentDatabaseAdmissionProviderPeer) pin(metadata NativeDatabaseProviderRuntime) ([sha256.Size]byte, error) {
@@ -80,7 +89,7 @@ func (p assignmentDatabaseOrderDirectory) pins() (peer, kube [sha256.Size]byte, 
 }
 
 func (w *loadedAssignmentInstallationWorkload) bindDatabaseDirectoryWriter(cfg assignmentControllerConfig,
-	runtime *NativeDatabaseOrderRuntime,
+	runtime *NativeDatabaseOrderRuntime, enrollment dborderowner.ScopeEnrollment,
 ) error {
 	profile := cfg.DatabaseOrderDirectory
 	if profile == nil {
@@ -105,7 +114,8 @@ func (w *loadedAssignmentInstallationWorkload) bindDatabaseDirectoryWriter(cfg a
 	runtime.activeWriter = &activeDatabaseWriterRegistration{
 		sessions: w.databaseWriterSessions, probe: *runtime.ProviderProbe,
 		vaultAudience: w.embedded.local.preparation.material.VaultAudience,
-		publication:   profile.PublicationPeer != nil && runtime.Owner.Registry.Scope == profile.PublicationPeer.scope(cfg.InstallationID),
+		publication:   profile.PublicationPeer != nil && profile.PublicationPeer.allowsWriter(runtime.Owner.Registry.Scope, cfg.InstallationID),
+		enrollment:    enrollment,
 	}
 	runtime.ProviderProbe = nil
 	return nil

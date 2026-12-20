@@ -242,7 +242,7 @@ func (w *loadedAssignmentInstallationWorkload) databaseOrderOwnerRuntime(ctx con
 		}
 		return token, nil
 	}
-	if err := w.bindDatabaseDirectoryWriter(cfg, &runtime); err != nil {
+	if err := w.bindDatabaseDirectoryWriter(cfg, &runtime, session.Enrollment); err != nil {
 		return empty, err
 	}
 	if w.databaseOrderAudit != nil {
@@ -270,7 +270,11 @@ func assignmentDatabaseWriterDatabase(base *pgxpool.Config, pair dborderowner.Sc
 	if err != nil {
 		return nil, dborderowner.ErrUnavailable
 	}
-	config.ConnConfig.User = writer
+	return pinAssignmentDatabaseScopeLogin(config, pair.Writer), nil
+}
+
+func pinAssignmentDatabaseScopeLogin(config *pgxpool.Config, login dborderowner.ScopeLogin) *pgxpool.Config {
+	config.ConnConfig.User = login.Name
 	previous := config.AfterConnect
 	config.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error {
 		if previous != nil {
@@ -285,10 +289,10 @@ func assignmentDatabaseWriterDatabase(base *pgxpool.Config, pair dborderowner.Sc
 			AND EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = session_user AND oid = $2::oid AND rolcanlogin)
 			AND EXISTS (SELECT FROM pg_catalog.pg_stat_ssl WHERE pid = pg_catalog.pg_backend_pid() AND ssl AND client_dn IS NOT NULL)`
 		var allowed bool
-		if err := conn.QueryRow(ctx, query, writer, pair.Writer.OID).Scan(&allowed); err != nil || !allowed {
+		if err := conn.QueryRow(ctx, query, login.Name, login.OID).Scan(&allowed); err != nil || !allowed {
 			return dborderowner.ErrUnavailable
 		}
 		return nil
 	}
-	return config, nil
+	return config
 }

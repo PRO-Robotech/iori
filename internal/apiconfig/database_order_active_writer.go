@@ -22,6 +22,7 @@ import (
 // that only receives resolve cannot publish or change the active writer.
 type activeDatabaseWriterSessions struct {
 	installationID string
+	activation     *assignmentDatabasePublicationActivation
 	mu             sync.Mutex
 	current        *activeDatabaseWriterSession
 }
@@ -29,6 +30,7 @@ type activeDatabaseWriterSessions struct {
 type activeDatabaseWriterSession struct {
 	profile         dborderbridge.NativeDatabaseProviderProfileSession
 	readPublication func(context.Context, dborderowner.Key) (dborderbridge.NativePublicationObservation, error)
+	activate        activateScopedDatabasePublication
 	publicationID   string
 	lifetime        context.Context
 	cancel          context.CancelFunc
@@ -41,6 +43,7 @@ type activeDatabaseWriterRegistration struct {
 	probe         dborderbridge.NativeDatabaseProviderProbeConfig
 	vaultAudience string
 	publication   bool
+	enrollment    dborderowner.ScopeEnrollment
 }
 
 func newActiveDatabaseWriterSessions(installationID string) (*activeDatabaseWriterSessions, error) {
@@ -58,7 +61,14 @@ func (r *activeDatabaseWriterRegistration) register(ctx context.Context, owner *
 		if err != nil {
 			return nil, err
 		}
-		return r.sessions.registerWithPublication(ctx, authority.ProviderProfile(), authority.Read)
+		var activate activateScopedDatabasePublication
+		if r.sessions.activation != nil {
+			activate, err = r.sessions.activation.bind(config, r.enrollment)
+			if err != nil {
+				return nil, err
+			}
+		}
+		return r.sessions.registerWriter(ctx, authority.ProviderProfile(), authority.Read, activate)
 	}
 	session, err := owner.ProviderProfileSession(config, r.probe, r.vaultAudience)
 	if err != nil {
@@ -74,13 +84,19 @@ func (s *activeDatabaseWriterSessions) register(ctx context.Context, profile dbo
 func (s *activeDatabaseWriterSessions) registerWithPublication(ctx context.Context, profile dborderbridge.NativeDatabaseProviderProfileSession,
 	readPublication func(context.Context, dborderowner.Key) (dborderbridge.NativePublicationObservation, error),
 ) (func(), error) {
+	return s.registerWriter(ctx, profile, readPublication, nil)
+}
+
+func (s *activeDatabaseWriterSessions) registerWriter(ctx context.Context, profile dborderbridge.NativeDatabaseProviderProfileSession,
+	readPublication func(context.Context, dborderowner.Key) (dborderbridge.NativePublicationObservation, error), activate activateScopedDatabasePublication,
+) (func(), error) {
 	if s == nil || ctx == nil || !validDatabaseMetadataScope(profile.Scope) || !jwsv1.ValidID(profile.TargetID) ||
 		!spec.ValidComponentID(profile.ComponentID) || !jwsv1.ValidID(profile.ClusterID) || profile.VaultAudience == "" ||
 		!jwsv1.ValidJTI(profile.ProviderNamespaceUID) || profile.Vault.Validate() != nil ||
 		profile.ReadTarget == nil || profile.ConfirmWriter == nil || profile.ReadProvider == nil {
 		return nil, dborderowner.ErrInvalid
 	}
-	if profile.Scope.InstallationID != s.installationID {
+	if profile.Scope.InstallationID != s.installationID || (activate != nil && readPublication == nil) {
 		return nil, dborderowner.ErrDenied
 	}
 	until, bounded := ctx.Deadline()
@@ -104,7 +120,7 @@ func (s *activeDatabaseWriterSessions) registerWithPublication(ctx context.Conte
 		return nil, dborderowner.ErrConflict
 	}
 	lifetime, cancel := context.WithCancel(ctx)
-	entry := &activeDatabaseWriterSession{profile: profile, readPublication: readPublication, publicationID: publicationID,
+	entry := &activeDatabaseWriterSession{profile: profile, readPublication: readPublication, activate: activate, publicationID: publicationID,
 		lifetime: lifetime, cancel: cancel, until: until}
 	s.current = entry
 	return sync.OnceFunc(func() {
@@ -206,6 +222,40 @@ func (s *activeDatabaseWriterSessions) confirmPublication(ctx context.Context, k
 		return kindidentity.BaoDatabaseDataPKIConfirmation{}, dborderowner.ErrUnavailable
 	}
 	return result, nil
+}
+
+func (s *activeDatabaseWriterSessions) activatePublication(ctx context.Context, receipt kindidentity.BaoDatabasePublicationReceipt,
+	respond func(context.Context) error,
+) error {
+	if ctx == nil || respond == nil || !jwsv1.ValidJTI(receipt.Assignment.WriterSessionID) || receipt.Assignment.Scope != receipt.Key.Scope {
+		return dborderowner.ErrInvalid
+	}
+	entry, err := s.lookup(ctx, receipt.Key.Scope)
+	if err != nil {
+		return err
+	}
+	if receipt.Assignment.WriterSessionID != entry.publicationID {
+		return dborderowner.ErrDenied
+	}
+	if entry.activate == nil {
+		return dborderowner.ErrUnavailable
+	}
+	ctx, cancel := context.WithDeadline(ctx, receipt.Assignment.ValidUntil)
+	defer cancel()
+	_, err = readActiveDatabaseWriter(ctx, s, entry, func(read context.Context) (struct{}, error) {
+		if err := entry.activate(read, receipt, s.confirmPublication); err != nil {
+			return struct{}{}, err
+		}
+		// Hold the session lock only while sending the bounded reply. A
+		// withdrawing writer can cancel any of the SQL and authority calls.
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.current != entry || !entry.active() || read.Err() != nil {
+			return struct{}{}, dborderowner.ErrUnavailable
+		}
+		return struct{}{}, respond(read)
+	})
+	return err
 }
 
 func (s *activeDatabaseWriterSessions) usePublication(ctx context.Context, key dborderowner.Key,
