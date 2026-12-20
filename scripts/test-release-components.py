@@ -865,7 +865,7 @@ class ReleaseComponentsFixture(unittest.TestCase):
         (self.bundle / "contracts").mkdir()
         (self.bundle / "contracts/iori.pb").write_bytes(b"fixture descriptor\n")
         (self.bundle / KANAME_REGISTRATION_CONTRACT).write_bytes(b"fixture Kaname registration descriptor\n")
-        for name in V32_COMPONENTS:
+        for name in (*V32_COMPONENTS, "iori-notes"):
             if name == LAUNCH_INIT:
                 continue
             (binaries / name).write_text(f"fixture executable for {name}\n", encoding="ascii")
@@ -1072,6 +1072,7 @@ class ReleaseComponentsFixture(unittest.TestCase):
 
     def downgrade_to_v77(self):
         self.assertEqual(self.metadata["version"], 78)
+        self.remove_component("iori-notes")
         self.remove_last_migration(HELM_INVENTORY["INSTALLATION_JOB_ASSIGNMENTS_MIGRATION"],
                                    "installationJobAssignmentsSQL")
         self.remove_last_migration(HELM_INVENTORY["ENVIRONMENT_WITHDRAWAL_MIGRATION"], "environmentWithdrawalSQL")
@@ -1080,6 +1081,9 @@ class ReleaseComponentsFixture(unittest.TestCase):
         for path in HELM_INVENTORY["V78_HELM_ADDITIONS"]:
             (self.bundle / path).unlink()
             del site[path]
+        (self.bundle / "examples/config-secret-postgres/migrations").rmdir()
+        (self.bundle / "examples/config-secret-postgres").rmdir()
+        (self.bundle / "examples").rmdir()
         previous = v77_inputs()
         for path in (previous.keys() & site.keys()) - {KIND_RUNBOOK}:
             self.replace_site_asset(path, previous[path])
@@ -6480,6 +6484,28 @@ class ReleaseComponentsV78Test(ReleaseComponentsFixture):
         for check in (self.verify, self.render):
             result = check()
             self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_notes_is_a_standalone_application_image_with_its_own_module(self):
+        self.assertEqual(self.metadata["components"]["iori-notes"]["path"], "oci/iori-notes")
+        self.assertEqual(self.metadata["components"]["iori-notes"]["buildInfo"]["path"],
+                         "evidence/iori-notes.go-version-m.txt")
+        self.assertIn(b"module github.com/PRO-Robotech/iori/examples/config-secret-postgres\n",
+                      (self.bundle / "examples/config-secret-postgres/go.mod").read_bytes())
+        for path in ("go.sum", "iori.yaml", "migrations/001_notes.sql", "main.go", "config.go", "notes.go", "migrate.go"):
+            self.assertTrue((self.bundle / "examples/config-secret-postgres" / path).is_file())
+        self.remove_component("iori-notes")
+        self.update_bundle()
+        self.assertNotEqual(self.verify().returncode, 0)
+
+    def test_notes_sbom_requires_the_exact_example_module(self):
+        inventory = runpy.run_path(str(SCRIPTS / "build-release-sbom.py"))["go_inventory"]
+        build = self.bundle / self.metadata["components"]["iori-notes"]["buildInfo"]["path"]
+        example = "github.com/PRO-Robotech/iori/examples/config-secret-postgres"
+        build.write_text(f"path\t{example}\nmod\t{example}\t(devel)\n"
+                         "dep\tgithub.com/jackc/pgx/v5\tv5.10.0\n", encoding="ascii")
+        self.assertIn((example, "UNKNOWN"), inventory(build, "iori-notes", "go1.26.12"))
+        with self.assertRaisesRegex(ValueError, "unexpected Go build target"):
+            inventory(build, "iori", "go1.26.12")
 
     def test_rejects_previous_controller_chart_and_changed_job_sql(self):
         for path, data in ((PLATFORM_IORI_CHART, v77_charts()[PLATFORM_IORI_CHART]),

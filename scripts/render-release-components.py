@@ -142,7 +142,7 @@ RENDERABLE_IMAGES = {
     75: V32_IMAGES | {"iori-admin"},
     76: V32_IMAGES | {"iori-admin"},
     77: V32_IMAGES | {"iori-admin"},
-    78: V32_IMAGES | {"iori-admin"},
+    78: V32_IMAGES | {"iori-admin", "iori-notes"},
 }
 V7_NATIVE_COMPONENTS = {"iori", "iori-admin", "iori-launch"}
 V17_NATIVE_COMPONENTS = V7_NATIVE_COMPONENTS | {"iori-runtime-guard"}

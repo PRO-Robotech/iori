@@ -79,6 +79,11 @@ fi
             -o "$binaries/$component" "./cmd/$component"
         go version -m "$binaries/$component" | sed '1d' > "$bundle/evidence/$component.go-version-m.txt"
     done
+    # Build the sample in its own module, with the same pinned toolchain and
+    # reproducible Linux target. It has no dependencies on the Iori CLI.
+    GOOS=linux GOARCH=amd64 GOAMD64=v1 go build -C examples/config-secret-postgres \
+        -buildvcs=false -mod=readonly -trimpath -ldflags=-buildid= -o "$binaries/iori-notes" .
+    go version -m "$binaries/iori-notes" | sed '1d' > "$bundle/evidence/iori-notes.go-version-m.txt"
     bash ./scripts/build-proto.sh "$bundle/contracts/iori.pb" "$bundle/contracts/kaname-registration.pb"
     cmp -- "$bundle/contracts/kaname-registration.pb" deploy/iori/files/kind/kaname-registration.pb
 )

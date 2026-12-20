@@ -144,7 +144,7 @@ IMAGES = {
     75: (*V32_IMAGES, "iori-admin"),
     76: (*V32_IMAGES, "iori-admin"),
     77: (*V32_IMAGES, "iori-admin"),
-    78: (*V32_IMAGES, "iori-admin"),
+    78: (*V32_IMAGES, "iori-admin", "iori-notes"),
 }
 V7_NATIVE_COMPONENTS = ("iori", "iori-admin", "iori-launch")
 V17_NATIVE_COMPONENTS = (*V7_NATIVE_COMPONENTS, "iori-runtime-guard")
@@ -345,7 +345,7 @@ def verify_image(root, name, component, revision, checksums, version):
         VAULT_PROJECTION_OWNER, WORKLOAD_PROFILE_OWNER, KANAME_HISTORY_OWNER, CONTROLLER, ADAPTER,
     )
     admin = name == "iori-admin"
-    strict_image = admin or help_command or name in (
+    strict_image = admin or help_command or name == "iori-notes" or name in (
         LAUNCH_INIT, LAUNCH_ADMISSION, WORKLOAD_PLAN_OWNER, WORKLOAD_EFFECT_OWNER, JOB_EFFECT_OWNER,
     ) or (name == WAL_OWNER and version >= 31)
     if strict_image:
@@ -470,6 +470,8 @@ def verify_site_assets(root, assets, checksums, version):
         expected |= helm_assets
         executables |= set(HELM_EXECUTABLES)
         mode_checked |= helm_assets
+    if version >= 78:
+        helm_directories = (*helm_directories, "examples/config-secret-postgres")
     if version >= 38:
         executables |= V38_HELM_EXECUTABLES
         helm_directories = (*helm_directories, *V38_HELM_SITE_DIRECTORIES)

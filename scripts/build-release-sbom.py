@@ -105,11 +105,14 @@ def bundle_timestamp(bundle, components):
 
 def go_inventory(path, component, go_version):
     rows = [line.strip().split("\t") for line in path.read_text(encoding="utf-8").splitlines()]
-    package = f"github.com/PRO-Robotech/iori/cmd/{component}"
+    module = "github.com/PRO-Robotech/iori"
+    package = f"{module}/cmd/{component}"
+    if component == "iori-notes":
+        package = module = f"{module}/examples/config-secret-postgres"
     require([row for row in rows if row[0] == "path"] == [["path", package]],
             f"unexpected Go build target in {component} build information")
     modules = [row for row in rows if row[0] == "mod"]
-    require(len(modules) == 1 and len(modules[0]) >= 3 and modules[0][1] == "github.com/PRO-Robotech/iori",
+    require(len(modules) == 1 and len(modules[0]) >= 3 and modules[0][1] == module,
             f"missing Iori main module in {component} build information")
     # Syft represents Go's unversioned main module as UNKNOWN in SPDX.
     main_version = "UNKNOWN" if modules[0][2] == "(devel)" else modules[0][2]
