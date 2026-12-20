@@ -325,6 +325,12 @@ $function$;
 -- +goose Down
 SET LOCAL ROLE iori_owner;
 
+-- Freeze both the withdrawal ledger and the tables whose triggers, policies
+-- or foreign keys will be removed. Report lock_not_available before DDL.
+LOCK TABLE iori.environments, iori.operation_receipts, iori.spec_revisions,
+    iori.assignment_activations, iori.environment_deletion_intents
+    IN ACCESS EXCLUSIVE MODE NOWAIT;
+
 -- +goose StatementBegin
 DO $guard$
 BEGIN

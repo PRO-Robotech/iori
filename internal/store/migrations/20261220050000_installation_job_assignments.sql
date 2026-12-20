@@ -85,6 +85,19 @@ RESET ROLE;
 -- +goose Down
 SET LOCAL ROLE iori_owner;
 
+-- The previous layout cannot represent an assignment to an initial Job.
+LOCK TABLE iori.assignment_generations IN ACCESS EXCLUSIVE MODE NOWAIT;
+
+-- +goose StatementBegin
+DO $guard$
+BEGIN
+    IF EXISTS (SELECT FROM iori.assignment_generations WHERE initial_job_component <> '') THEN
+        RAISE EXCEPTION 'cannot remove initial Job placement after assigning a Job';
+    END IF;
+END;
+$guard$;
+-- +goose StatementEnd
+
 DROP FUNCTION iori.request_installation_job_assignment(text, text, text, text, text, bigint, bigint, jsonb, text, text, text, text, text);
 ALTER TABLE iori.assignment_generations
     DROP CONSTRAINT controller_home_account_shape,
