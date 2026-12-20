@@ -29,8 +29,9 @@ var (
 )
 
 type databaseInstallationChecks struct {
-	registry func(context.Context) error
-	bao      func(context.Context) (time.Time, error)
+	registry        func(context.Context) error
+	bao             func(context.Context) (time.Time, error)
+	offerProjection kindidentity.DatabaseOfferReadConfig
 }
 
 // Always load the projected controller client certificate from disk. The
@@ -80,6 +81,7 @@ func (w *loadedAssignmentInstallationWorkload) databaseInstallation(cfg assignme
 		bao: func(ctx context.Context) (time.Time, error) {
 			return kindidentity.CheckBaoDatabaseOffer(ctx, projection)
 		},
+		offerProjection: projection,
 	}, nil
 }
 

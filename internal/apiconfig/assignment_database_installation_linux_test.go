@@ -36,6 +36,7 @@ func TestAssignmentDatabaseDirectoryStartsBeforeTheFirstWriter(t *testing.T) {
 		t.Fatalf("unconfigured directory opened: %v", err)
 	}
 	w.config.DatabaseOrderRegistry = &assignmentDatabaseOrderRegistry{InfraNamespaceUID: databaseInstallationFixtureNamespaceUID}
+	w.databaseEnrollments = &databaseEnrollmentDirectory{}
 	admission, err := w.openNativeWorkloadAdmission(f.config, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -90,6 +91,38 @@ func TestAssignmentDatabaseDirectoryStartsBeforeTheFirstWriter(t *testing.T) {
 	admission.Handler.ServeHTTP(res, req)
 	if res.Code != http.StatusNotFound {
 		t.Fatalf("database profile exposed on admission: %d", res.Code)
+	}
+	if w.databaseWriterSessions.enrollments != w.databaseEnrollments || w.databaseEnrollments.reports != nil {
+		t.Fatal("unconfigured directory opened an enrollment report observer")
+	}
+
+	cfg.Iori.FederatedCredential = &assignmentControllerFederation{Kubernetes: controllerTokenRequest{
+		Issuer: installationFixtureIssuer, ServiceAccount: w.tokenScope.serviceAccount, TokenFile: databaseControllerMount + "token",
+	}}
+	w.tokenScope.audience = installationFixtureIssuer
+	w.embedded.local.preparation.material.Vault.Origin = databaseOpenBaoOrigin
+	cfg.Iori.Connection.TLS = MTLS{CertificateFile: filepath.Join(dir, "controller.crt"), KeyFile: filepath.Join(dir, "controller.key")}
+	checks, err := w.databaseInstallation(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	profile := cfg.DatabaseOrderDirectory
+	profile.EnrollmentReport = &assignmentDatabaseEnrollmentReport{OpenBaoProfileFile: databaseEnrollmentReportProfileFile}
+	if _, _, err := profile.pins(); err == nil {
+		t.Fatal("enabled reports without a publication peer")
+	}
+	publicationPin := sha256.Sum256([]byte("publication peer"))
+	profile.PublicationPeer = &AssignmentDatabasePublicationPeer{
+		PeerURI: "spiffe://provider.example/publication", PeerSPKISHA256: hex.EncodeToString(publicationPin[:]), UseActiveAssignment: true,
+	}
+	profile.EnrollmentReport.OpenBaoProfileFile = filepath.Join(dir, "untrusted-profile.json")
+	if _, _, err := profile.pins(); err == nil {
+		t.Fatal("accepted a path outside the installed projection")
+	}
+	profile.EnrollmentReport.OpenBaoProfileFile = databaseEnrollmentReportProfileFile
+	if server, err := w.openAssignmentDatabaseDirectory(t.Context(), cfg, checks, admission); err != nil || server == nil ||
+		w.databaseWriterSessions.enrollments != w.databaseEnrollments || w.databaseEnrollments.reports == nil {
+		t.Fatalf("assignment controller failed to initialize report verification before material exists: %v", err)
 	}
 }
 

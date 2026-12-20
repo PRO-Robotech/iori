@@ -23,6 +23,15 @@ type assignmentDatabaseOrderDirectory struct {
 	AdmissionPeer         *AssignmentDatabaseAdmissionProviderPeer `json:"admissionPeer,omitempty"`
 	PublicationPeer       *AssignmentDatabasePublicationPeer       `json:"publicationPeer,omitempty"`
 	PublicationActivation *AssignmentDatabasePublicationActivation `json:"publicationActivation,omitempty"`
+	EnrollmentReport      *assignmentDatabaseEnrollmentReport      `json:"enrollmentReport,omitempty"`
+}
+
+const databaseEnrollmentReportProfileFile = databaseControllerMount + "openbao-profile.json"
+
+// The installation projects the current OpenBao server pin alongside the
+// controller's Kubernetes tokens and public OpenBao trust anchors.
+type assignmentDatabaseEnrollmentReport struct {
+	OpenBaoProfileFile string `json:"openBaoProfileFile"`
 }
 
 // AssignmentDatabaseAdmissionProviderPeer enrolls a separate client for the
@@ -84,6 +93,9 @@ func (p assignmentDatabaseOrderDirectory) pins() (peer, kube [sha256.Size]byte, 
 		!ownerhttp.ValidPeerURI(p.PeerURI) || !validMaterialPath(p.GuardConfigFile) || p.CNPGWebhookName == "" ||
 		peerErr != nil || kubeErr != nil || peer == ([sha256.Size]byte{}) || kube == ([sha256.Size]byte{}) {
 		err = errors.New("invalid assignment database order directory configuration")
+	}
+	if report := p.EnrollmentReport; report != nil && (p.PublicationPeer == nil || report.OpenBaoProfileFile != databaseEnrollmentReportProfileFile) {
+		err = errors.New("database enrollment reports require a publication peer and the installed OpenBao profile projection")
 	}
 	return peer, kube, err
 }
