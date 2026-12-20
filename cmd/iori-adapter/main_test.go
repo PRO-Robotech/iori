@@ -32,6 +32,9 @@ func TestOnlyOneAdapterModeStarts(t *testing.T) {
 		want string
 	}{
 		{"choose a mode", nil, 2, usage},
+		{"CNPG cut requires config", []string{"cnpg-audit-cut"}, 2, "cnpg-audit-cut --config PATH"},
+		{"CNPG cut usage", []string{"cnpg-audit-cut", "--help"}, 0, "cnpg-audit-cut --config PATH"},
+		{"CNPG cut rejects unknown input", []string{"cnpg-audit-cut", "--config", cfg}, 1, "CNPG native audit authority has an unknown JSON property"},
 		{"gateway rejects alternate routes", []string{"public-gateway", "endpoint"}, 2, usage},
 		{"gateway preparation requires Kubernetes origin", []string{"prepare-gateway"}, 2, usage},
 		{"gateway enrollment rejects overrides", []string{"gateway-oauth", "--config", cfg}, 2, usage},

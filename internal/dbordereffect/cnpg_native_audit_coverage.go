@@ -170,9 +170,7 @@ type CNPGNativeAuditVerifiedPrefix struct {
 }
 
 func (p CNPGNativeAuditVerifiedPrefix) covers(server CNPGWriterGuardAPIServer, scope NamespaceTarget, challenge string) bool {
-	return p.epoch.APIServer == server && p.challenge == challenge &&
-		(p.epoch.Namespace == scope || p.epoch.Namespace.Namespace == cnpgInfrastructureNamespace &&
-			p.epoch.Namespace == cnpgInstallationNamespace(scope))
+	return p.epoch.APIServer == server && p.challenge == challenge && cnpgNativeAuditCoversNamespace(p.epoch.Namespace, scope)
 }
 
 func (p CNPGNativeAuditVerifiedPrefix) NativeCut(query CNPGNativeAuditCutQuery) (CNPGNativeAuditCut, error) {
