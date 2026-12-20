@@ -18,3 +18,40 @@
                 (has (dict "name" $isolation "emptyDir" (dict)) .Values.kyverno.admissionController.extraVolumes)) -}}
   {{- fail "Kyverno registry helper requires an empty read-only volume at the Kubernetes token path" -}}
 {{- end -}}
+{{/* A missing or modified guard would let an upstream migration run with
+     the permissions of the live admission controller. Read before install. */}}
+{{- $policies := required "missing Kyverno Pod guards" (.Files.Get "files/platform/kyverno-admission-pods.yaml") -}}
+{{- $objects := splitList "\n---\n" $policies -}}
+{{- if ne (len $objects) 4 }}{{ fail "incomplete Kyverno Pod guards" }}{{ end -}}
+{{- range $doc := $objects -}}
+  {{- $want := $doc | fromYaml -}}
+  {{- $got := lookup $want.apiVersion $want.kind "" $want.metadata.name | default dict -}}
+  {{- $meta := $got.metadata | default dict -}}
+  {{- $annotations := $meta.annotations | default dict -}}
+  {{- if not (and (eq $got.apiVersion $want.apiVersion) (eq $got.kind $want.kind)
+                  (eq $meta.name $want.metadata.name) $meta.uid $meta.resourceVersion
+                  (not $meta.deletionTimestamp) (empty $meta.ownerReferences)
+                  (eq (get ($meta.labels | default dict) "app.kubernetes.io/managed-by") "Helm")
+                  (eq (get $annotations "meta.helm.sh/release-name") "openbao")
+                  (eq (get $annotations "meta.helm.sh/release-namespace") "prt-openbao")) -}}
+    {{- fail (printf "Kyverno requires OpenBao's installed %s %s" $want.kind $want.metadata.name) -}}
+  {{- end -}}
+  {{- $actual := deepCopy $got.spec -}}
+  {{- if hasSuffix "Binding" $want.kind -}}
+    {{- if eq $actual.matchResources.matchPolicy "Equivalent" -}}
+      {{- $_ := unset $actual.matchResources "matchPolicy" -}}
+    {{- end -}}
+    {{- if empty $actual.matchResources.objectSelector -}}
+      {{- $_ := unset $actual.matchResources "objectSelector" -}}
+    {{- end -}}
+  {{- else -}}
+    {{- range $field := list "namespaceSelector" "objectSelector" -}}
+      {{- if empty (get $actual.matchConstraints $field) -}}
+        {{- $_ := unset $actual.matchConstraints $field -}}
+      {{- end -}}
+    {{- end -}}
+  {{- end -}}
+  {{- if not (deepEqual $want.spec $actual) -}}
+    {{- fail (printf "unexpected Kyverno Pod guard %s %s" $want.kind $want.metadata.name) -}}
+  {{- end -}}
+{{- end -}}

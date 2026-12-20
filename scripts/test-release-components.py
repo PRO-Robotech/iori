@@ -307,11 +307,15 @@ def checked_inputs(previous, expected):
 
 
 V78_PLATFORM_ADDITIONS = (
+    "deploy/platform/cnpg/files/migration-bootstrap.sql",
+    "deploy/platform/cnpg/templates/cnpg-migration-bootstrap.yaml",
+    "deploy/platform/cnpg/templates/cnpg-migration-broker-network.yaml",
     "deploy/platform/kaname/files/publication-reader.sql",
     "deploy/platform/kaname/templates/environment-withdrawal.yaml",
     "deploy/platform/kaname/templates/postgresql-ingress.yaml",
     "deploy/platform/openbao/templates/_native-job-signing.tpl",
     "deploy/platform/openbao/templates/certificate-publication-prerequisites.yaml",
+    "deploy/platform/openbao/templates/kyverno-admission-pods.yaml",
     "deploy/platform/openbao/templates/platform-key-publication.yaml",
 )
 
@@ -320,7 +324,7 @@ V78_PLATFORM_ADDITIONS = (
 def v77_inputs():
     # Recover the sources of the last v77 candidate, including its OpenBao verifier policy.
     previous = archived_inputs(77, {})
-    return checked_inputs(previous, "84ff0229aad19a895f5bda5e4330295ccaae252f53882edb0964d17dc8f8db36")
+    return checked_inputs(previous, "5ea37d32df7e2f4724e561f1805e9abad9564eee14617c21f5686c7028dc026e")
 
 
 @cache
