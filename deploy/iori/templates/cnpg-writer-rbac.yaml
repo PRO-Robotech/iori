@@ -1,0 +1,17 @@
+{{- if include "iori.kindNativeDatabaseOrders" . }}
+{{- range $name, $rule := dict
+      "iori-cnpg-native-writer" (dict "apiGroups" (list "postgresql.cnpg.io") "resources" (list "clusters" "databases" "databaseroles") "verbs" (list "create"))
+      "iori-cnpg-item-request" (dict "apiGroups" (list "") "resources" (list "serviceaccounts/token") "resourceNames" (list "iori-cnpg-item-reader") "verbs" (list "create")) }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: {{ $name }}, namespace: prt-cnpg}
+rules: {{ list $rule | mustToJson }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: {{ $name }}, namespace: prt-cnpg}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $name }}}
+subjects: [{kind: ServiceAccount, namespace: prt-iori, name: iori-controller}]
+{{- end }}
+{{- end }}

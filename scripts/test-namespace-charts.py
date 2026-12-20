@@ -272,7 +272,7 @@ class NamespaceChartTests(unittest.TestCase):
             expected_namespace = DATABASE_V2_PEER_NAMESPACES.get(key, item.namespace) if domain == "iori" else item.namespace
             if managed and meta.get("namespace") == "prt-cnpg":
                 self.assertIn(doc["kind"], {"Role", "RoleBinding"})
-                self.assertRegex(meta["name"], r"^iori-(?:cnpg-qualify-[0-9a-f]{24}|managed-cnpg-qualification-(?:reader|activation))$")
+                self.assertRegex(meta["name"], r"^iori-(?:cnpg-qualify-[0-9a-f]{24}|managed-cnpg-qualification-(?:reader|activation)|cnpg-(?:native-writer|item-request))$")
             else:
                 self.assertEqual(meta.get("namespace", item.namespace), expected_namespace, doc["kind"])
             if doc["kind"] == "Secret":

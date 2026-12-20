@@ -352,7 +352,11 @@
 {{- $labels := dict "app.kubernetes.io/name" $name "app.kubernetes.io/instance" $name -}}
 {{- $containerSecurity := dict "allowPrivilegeEscalation" false "readOnlyRootFilesystem" true "capabilities" (dict "drop" (list "ALL")) -}}
 {{- $material := printf "%s-material-%s" $name ($materialFiles | toJson | sha256sum | trunc 16) -}}
-{{- include "iori.controllerFederationRBAC" (dict "namespace" .Release.Namespace "name" $name "audience" $fedIssuer) }}
+{{- $itemNode := dig "databaseOrderAudit" "itemReader" "kindNode" (dict) $config -}}
+{{- if and $itemNode (not (include "iori.kindNativeDatabaseOrders" .)) -}}
+  {{- fail "a node-bound item reader is confined to the native Kind database installation" -}}
+{{- end -}}
+{{- include "iori.controllerFederationRBAC" (dict "namespace" .Release.Namespace "name" $name "audience" $fedIssuer "itemNode" $itemNode) }}
 ---
 apiVersion: v1
 kind: ConfigMap
@@ -725,6 +729,9 @@ metadata:
   name: {{ $webhook }}
 rules:
   - {apiGroups: [""], resources: [namespaces, serviceaccounts], verbs: [get, create]}
+  {{- if $itemNode }}
+  - {apiGroups: [admissionregistration.k8s.io], resources: [validatingwebhookconfigurations], verbs: [list]}
+  {{- end }}
   - {apiGroups: [apps], resources: [deployments], verbs: [get, create, patch]}
   {{- if $prepareDeliveryMaterial }}
   - {apiGroups: [apps], resources: [replicasets], verbs: [get]}
@@ -858,6 +865,9 @@ spec:
             {{- end }}
             {{- if $qualificationSQL }}
             - {name: database-qualification, mountPath: {{ $qualificationMount | quote }}, readOnly: true}
+            {{- if $itemNode }}
+            - {name: cnpg-native, mountPath: /var/run/iori/cnpg-native, readOnly: true}
+            {{- end }}
             {{- end }}
             {{- if $managedHTTPS.auditClaim }}
             - {name: managed-https-audit, mountPath: {{ $managedHTTPS.auditMount | quote }}, readOnly: true}
@@ -899,6 +909,17 @@ spec:
         {{- end }}
         {{- if $qualificationSQL }}
         {{- include "iori.databaseOrderQualificationVolume" . | nindent 8 }}
+        {{- if $itemNode }}
+        - name: cnpg-native
+          projected:
+            defaultMode: 0440
+            sources:
+              - serviceAccountToken: {path: item-request.token, expirationSeconds: 600, audience: "https://kubernetes.default.svc.cluster.local"}
+              - serviceAccountToken: {path: webhook-inventory.token, expirationSeconds: 600, audience: "https://kubernetes.default.svc.cluster.local"}
+              - configMap:
+                  name: iori-cnpg-writer-guard
+                  items: [{key: guard.json, path: guard.json}]
+        {{- end }}
         {{- end }}
         - name: controller-kubernetes
           projected:
@@ -999,12 +1020,32 @@ spec:
   matchConditions:
     - name: controller
       expression: 'request.userInfo.username == {{ $subject | toJson }}'
+  {{- if .itemNode }}
+  variables:
+    - name: itemReader
+      expression: >-
+        request.namespace == 'prt-cnpg' && request.name == 'iori-cnpg-item-reader' &&
+        object.spec.audiences == ['https://kubernetes.default.svc.cluster.local'] && object.spec.expirationSeconds == 600 &&
+        has(object.spec.boundObjectRef) && object.spec.boundObjectRef.apiVersion == 'v1' &&
+        object.spec.boundObjectRef.kind == 'Node' &&
+        object.spec.boundObjectRef.name == {{ .itemNode.name | toJson }} && object.spec.boundObjectRef.uid == {{ .itemNode.uid | toJson }} &&
+        'authentication.kubernetes.io/node-name' in request.userInfo.extra &&
+        request.userInfo.extra['authentication.kubernetes.io/node-name'] == [object.spec.boundObjectRef.name] &&
+        'authentication.kubernetes.io/node-uid' in request.userInfo.extra &&
+        request.userInfo.extra['authentication.kubernetes.io/node-uid'] == [object.spec.boundObjectRef.uid]
+  {{- end }}
   validations:
     - expression: >-
+        {{- if .itemNode }}
+        variables.itemReader ||
+        {{- end }}
         request.namespace == {{ .namespace | toJson }} && request.name == {{ .name | toJson }} &&
         object.spec.audiences == [{{ .audience | toJson }}] && object.spec.expirationSeconds == 600
       message: Controller federation requires its own ServiceAccount and one short-lived issuer assertion
     - expression: >-
+        {{- if .itemNode }}
+        variables.itemReader ||
+        {{- end }}
         has(object.spec.boundObjectRef) && object.spec.boundObjectRef.apiVersion == 'v1' &&
         object.spec.boundObjectRef.kind == 'Pod' &&
         'authentication.kubernetes.io/pod-name' in request.userInfo.extra &&

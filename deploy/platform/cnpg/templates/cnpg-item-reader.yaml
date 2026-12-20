@@ -1,0 +1,36 @@
+{{- if (.Values.managedQualification | default dict).enabled }}
+{{- $reader := "iori-cnpg-item-reader" }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $reader }}
+  namespace: {{ .Release.Namespace }}
+  labels: {app.kubernetes.io/managed-by: Helm}
+  annotations: {meta.helm.sh/release-name: cnpg, meta.helm.sh/release-namespace: prt-cnpg}
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: {{ $reader }}, namespace: {{ .Release.Namespace }}}
+rules:
+  - {apiGroups: [postgresql.cnpg.io], resources: [clusters, databases, databaseroles], verbs: [get]}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: {{ $reader }}, namespace: {{ .Release.Namespace }}}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $reader }}}
+subjects: [{kind: ServiceAccount, name: {{ $reader }}, namespace: {{ .Release.Namespace }}}]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: {name: {{ $reader }}}
+rules:
+  - {apiGroups: [""], resources: [namespaces], resourceNames: [{{ .Release.Namespace }}], verbs: [get]}
+  - {apiGroups: [authentication.k8s.io], resources: [selfsubjectreviews], verbs: [create]}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: {name: {{ $reader }}}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: {{ $reader }}}
+subjects: [{kind: ServiceAccount, name: {{ $reader }}, namespace: {{ .Release.Namespace }}}]
+{{- end }}
