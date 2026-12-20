@@ -265,6 +265,16 @@ func (r installedNativeJobRuntime) open(ctx context.Context, owner ownercontrol.
 	if err != nil {
 		return empty, err
 	}
+	var prepared *atomic.Pointer[installedJobStartApproval]
+	if components[0].GetDatabaseMigration() != nil {
+		prepared = new(atomic.Pointer[installedJobStartApproval])
+		local, err = local.WithStartDeadline(func(gate jobledger.Gate, key jobledger.Key, definition string) (time.Time, error) {
+			return prepared.Load().deadline(gate, key, definition)
+		})
+		if err != nil {
+			return empty, err
+		}
+	}
 	render := r.config.embedded.effect.Render
 	renderer, err := deploymentrender.NewJobRenderer(deploymentrender.JobRendererConfig{Scope: scope, ComponentID: component,
 		ControllerID: r.controller, ClusterID: identity.ClusterID, NamespaceUID: string(identity.NamespaceUID),
@@ -275,7 +285,10 @@ func (r installedNativeJobRuntime) open(ctx context.Context, owner ownercontrol.
 		return empty, err
 	}
 	prepare := func(ctx context.Context, target *ioriv1.ControllerTarget) error {
-		return r.prepare(ctx, identity, authority, renderer, component, target)
+		if prepared != nil {
+			prepared.Store(nil)
+		}
+		return r.prepare(ctx, identity, authority, renderer, component, target, prepared)
 	}
 	material := fmt.Sprintf("iori/installation-job-identity/v1\x00%s\x00%s\x00%s", identity.ClusterID, identity.NamespaceUID, identity.ServiceAccountUID)
 	return assignmentcontroller.InstallationJobSession{
@@ -295,6 +308,7 @@ func (r installedNativeJobRuntime) backend(namespace string, uid kubeobserve.UID
 
 func (r installedNativeJobRuntime) prepare(ctx context.Context, identity kubeobserve.ProfileIdentityQuery,
 	authority *controllertarget.JobAuthority, renderer *deploymentrender.JobRenderer, component string, hinted *ioriv1.ControllerTarget,
+	prepared *atomic.Pointer[installedJobStartApproval],
 ) error {
 	query, err := authority.ReadCurrentJobDefinition(ctx, component)
 	if err != nil {
@@ -323,7 +337,7 @@ func (r installedNativeJobRuntime) prepare(ctx context.Context, identity kubeobs
 		return err
 	}
 	componentSpec := installedJobComponent(query)
-	if componentSpec == nil {
+	if componentSpec == nil || (componentSpec.GetDatabaseMigration() != nil) != (prepared != nil) {
 		return jobledger.ErrStale
 	}
 	var migration *installedJobMigrationApproval
@@ -388,10 +402,16 @@ func (r installedNativeJobRuntime) prepare(ctx context.Context, identity kubeobs
 	if receipt.Admission.CreatorUID != r.creatorUID {
 		return jobledger.ErrDenied
 	}
-	return r.materialWriter.EnsureNativeJobWriter(ctx, identity, func(ctx context.Context) error {
+	if err := r.materialWriter.EnsureNativeJobWriter(ctx, identity, func(ctx context.Context) error {
 		if err := r.ledger.CheckPodAdmissionActivation(ctx, scope, slot, receipt.ID, receipt.Admission.ProfileDigest); err != nil {
 			return err
 		}
 		return confirmGate(ctx)
-	})
+	}); err != nil {
+		return err
+	}
+	if migration != nil {
+		prepared.Store(&installedJobStartApproval{target: migration.target, expiresAt: migration.receipt.Approval.ExpiresAt})
+	}
+	return nil
 }

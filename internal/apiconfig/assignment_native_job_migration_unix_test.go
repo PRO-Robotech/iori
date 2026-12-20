@@ -181,6 +181,27 @@ func TestNativeJobActivationReadsTheExactStoredApprovalDeadline(t *testing.T) {
 	}
 }
 
+func TestInstalledNativeJobStartDeadlineBindsThePreparedRun(t *testing.T) {
+	fixture := newInstalledJobMigrationFixture(t)
+	target := installedJobMigrationTarget(fixture.query)
+	approval := &installedJobStartApproval{target: target, expiresAt: fixture.approval.ExpiresAt}
+	gate, key, definition := target.Selection.Gate, target.Selection.Key, target.DefinitionDigest
+	if deadline, err := approval.deadline(gate, key, definition); err != nil || !deadline.Equal(approval.expiresAt) {
+		t.Fatalf("exact prepared Job lost its permission deadline: %v", err)
+	}
+	if _, err := approval.deadline(gate, key, fixture.approval.Target.Database.SourceDigest); !errors.Is(err, jobledger.ErrDenied) {
+		t.Fatalf("another Job definition inherited the deadline: %v", err)
+	}
+	gate.Pair.Revision++
+	if _, err := approval.deadline(gate, key, definition); !errors.Is(err, jobledger.ErrDenied) {
+		t.Fatalf("another Job revision inherited the deadline: %v", err)
+	}
+	var absent *installedJobStartApproval
+	if _, err := absent.deadline(target.Selection.Gate, key, definition); !errors.Is(err, jobledger.ErrDenied) {
+		t.Fatalf("Start without a successful migration Prepare was authorized: %v", err)
+	}
+}
+
 func unexpectedMigrationActivation(t *testing.T) func(context.Context, jobeffectapi.NativeActivationQuery) (jobledger.JobActivationReceipt, error) {
 	t.Helper()
 	return func(context.Context, jobeffectapi.NativeActivationQuery) (jobledger.JobActivationReceipt, error) {

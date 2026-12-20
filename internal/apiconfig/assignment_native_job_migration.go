@@ -58,6 +58,18 @@ type installedJobMigrationApproval struct {
 	read        installedJobMigrationApprovalReader
 }
 
+type installedJobStartApproval struct {
+	target    workloadplans.JobMigrationApprovalTarget
+	expiresAt time.Time
+}
+
+func (a *installedJobStartApproval) deadline(gate jobledger.Gate, key jobledger.Key, definition string) (time.Time, error) {
+	if a == nil || a.target.Selection.Gate != gate || a.target.Selection.Key != key || a.target.DefinitionDigest != definition {
+		return time.Time{}, jobledger.ErrDenied
+	}
+	return a.expiresAt, nil
+}
+
 func installedJobComponent(query controllertarget.JobPlanQuery) *ioriv1.ComponentSpec {
 	components := query.Current.GetSpec().GetComponents()
 	if len(components) != 1 || components[0].GetKind() != "job" || components[0].GetComponentId() != query.Key.ComponentID ||

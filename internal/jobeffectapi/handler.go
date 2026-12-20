@@ -56,9 +56,10 @@ type Owner interface {
 var _ Owner = (*jobledger.Owner)(nil)
 
 type handler struct {
-	scope  ownercontrol.Scope
-	config Config
-	owner  Owner
+	scope         ownercontrol.Scope
+	config        Config
+	owner         Owner
+	startDeadline func(jobledger.Gate, jobledger.Key, string) (time.Time, error)
 }
 
 // New создаёт обработчик для выделенного TLS-сервера с RequireAndVerifyClientCert
@@ -253,9 +254,24 @@ func (h *handler) dispatch(ctx context.Context, r request) (response, error) {
 		if r.action == seal {
 			entry, err = h.owner.Seal(ctx, gate, key)
 		} else {
+			if h.startDeadline != nil {
+				deadline, err := h.startDeadline(gate, key, r.definitionDigest)
+				if err != nil {
+					return response{}, err
+				}
+				if !time.Now().Before(deadline) {
+					return response{}, jobledger.ErrStale
+				}
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithDeadline(ctx, deadline)
+				defer cancel()
+			}
 			entry, err = h.owner.Start(ctx, gate, key, r.definitionDigest)
 		}
 		if err == nil {
+			if ctx.Err() != nil {
+				return response{}, jobledger.ErrUnavailable
+			}
 			if entry.Ticket.Key != key || entry.State == jobledger.Reserved ||
 				(r.action == start && entry.Ticket.DefinitionDigest != r.definitionDigest) {
 				return response{}, jobledger.ErrUnavailable

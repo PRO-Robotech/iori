@@ -6,6 +6,7 @@ package jobeffectapi
 import (
 	"context"
 	"net/http"
+	"time"
 
 	"github.com/PRO-Robotech/iori/internal/jobledger"
 	"github.com/PRO-Robotech/iori/internal/ownercontrol"
@@ -24,6 +25,17 @@ func NewLocalControl(config Config, owner Owner) (*LocalControl, error) {
 		return nil, err
 	}
 	return &LocalControl{handler: handler}, nil
+}
+
+// WithStartDeadline bounds the exact Start of a local Job session. All read,
+// settlement and fence actions retain their original authorization.
+func (l *LocalControl) WithStartDeadline(deadline func(jobledger.Gate, jobledger.Key, string) (time.Time, error)) (*LocalControl, error) {
+	if l == nil || l.handler == nil || deadline == nil {
+		return nil, jobledger.ErrInvalid
+	}
+	configured := *l.handler
+	configured.startDeadline = deadline
+	return &LocalControl{handler: &configured}, nil
 }
 
 func (l *LocalControl) PostStatus(ctx context.Context, raw []byte) ([]byte, int, error) {
