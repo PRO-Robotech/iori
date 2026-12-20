@@ -157,7 +157,7 @@ func matchesAlgorithm(algorithm string, key crypto.PublicKey) bool {
 	case *ecdsa.PublicKey:
 		return algorithm == tokenpolicy.AlgES256 && k.Curve == elliptic.P256()
 	case *rsa.PublicKey:
-		return algorithm == tokenpolicy.AlgRS256 && k.N.BitLen() >= 2048
+		return algorithm == tokenpolicy.AlgRS256 && k.N.BitLen() >= tokenpolicy.MinRSAModulusBits
 	case ed25519.PublicKey:
 		return algorithm == tokenpolicy.AlgEdDSA && len(k) == ed25519.PublicKeySize
 	default:

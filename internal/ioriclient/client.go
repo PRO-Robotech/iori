@@ -21,6 +21,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/PRO-Robotech/corelib/validate/nameform"
 	"github.com/PRO-Robotech/iori/internal/trustedfile"
 	"github.com/PRO-Robotech/iori/internal/wirejson"
 )
@@ -34,7 +35,6 @@ const (
 )
 
 var (
-	dnsLabel      = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
 	bearerToken   = regexp.MustCompile(`^[A-Za-z0-9._~+/-]+=*$`)
 	compactJWT    = regexp.MustCompile(`^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$`)
 	environmentID = regexp.MustCompile(`^ien-[0-9a-hjkmnp-tv-z]{17}$`)
@@ -130,7 +130,7 @@ func validDNSHost(host string) bool {
 		return false
 	}
 	for label := range strings.SplitSeq(host, ".") {
-		if !dnsLabel.MatchString(label) {
+		if !nameform.OK(label) {
 			return false
 		}
 	}

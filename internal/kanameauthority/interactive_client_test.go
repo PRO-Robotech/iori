@@ -45,6 +45,23 @@ const (
 
 var testEnrollmentSecret = base64.RawURLEncoding.EncodeToString(make([]byte, 32))
 
+func TestBootstrapMetadataCarriesExactPrincipal(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	ctx = metadata.AppendToOutgoingContext(ctx, "authorization", "ambient", "x-kacho-principal-type", "user",
+		"x-kacho-principal-id", "another-caller")
+	scoped := bootstrapMetadata(ctx, bootstrapPrincipalID)
+	md, _ := metadata.FromOutgoingContext(scoped)
+	principal, kind := md.Get("x-kacho-principal-id"), md.Get("x-kacho-principal-type")
+	if len(md) != 2 || len(principal) != 1 || principal[0] != bootstrapPrincipalID || len(kind) != 1 || kind[0] != "service_account" {
+		t.Fatal("bootstrap metadata must contain only the confirmed service account type and ID")
+	}
+	wantDeadline, _ := ctx.Deadline()
+	if got, ok := scoped.Deadline(); !ok || !got.Equal(wantDeadline) {
+		t.Fatal("bootstrap metadata lost the caller's deadline")
+	}
+}
+
 func TestInteractiveClientEnrollment(t *testing.T) {
 	for _, tc := range []struct {
 		name           string

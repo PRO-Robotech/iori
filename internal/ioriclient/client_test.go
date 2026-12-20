@@ -151,18 +151,53 @@ func TestStrictOrigin(t *testing.T) {
 		"https://iori.example.org:0", "https://iori.example.org:65536", "https://iori.example.org:",
 		"https://::1", "https://[fe80::1%25eth0]", "https://iori.example.org\\evil",
 		"https://[iori.example.org]", "https://iori..example.org",
+		"https://-iori.example.org", "https://iori-.example.org", "https://io_ri.example.org",
+		"https://ióri.example.org", "https://" + strings.Repeat("a", 64) + ".example.org",
 	} {
 		if _, err := NormalizeOrigin(origin); ExitCode(err) != 2 {
 			t.Errorf("accepted invalid origin %q", origin)
 		}
 	}
 	for raw, want := range map[string]string{
-		"https://Iori.Example.org:443/": "https://iori.example.org",
-		"https://127.0.0.1:8443":        "https://127.0.0.1:8443",
-		"https://[2001:0DB8::1]:8443":   "https://[2001:db8::1]:8443",
+		"https://Iori.Example.org:443/":               "https://iori.example.org",
+		"https://127.0.0.1:8443":                      "https://127.0.0.1:8443",
+		"https://[2001:0DB8::1]:8443":                 "https://[2001:db8::1]:8443",
+		"https://" + strings.Repeat("A", 63) + ".org": "https://" + strings.Repeat("a", 63) + ".org",
 	} {
 		if got, err := NormalizeOrigin(raw); err != nil || got != want {
 			t.Errorf("origin %q = %q, %v", raw, got, err)
+		}
+	}
+}
+
+func TestCatalogAndReservationNames(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		want bool
+	}{
+		{"7", true},
+		{"long--name", true},
+		{strings.Repeat("a", 63), true},
+		{strings.Repeat("a", 64), false},
+		{"", false},
+		{"-edge", false},
+		{"edge-", false},
+		{"in_side", false},
+		{"Upper", false},
+		{"aéz", false},
+		{"ok\n", false},
+	} {
+		if got := ValidCatalogName(tc.name); got != tc.want {
+			t.Errorf("catalog name %q = %v, want %v", tc.name, got, tc.want)
+		}
+		for _, input := range []ReservationInput{
+			{ProjectID: "prj00000000000000001", Name: tc.name},
+			{ProjectID: "prj00000000000000001", InitialEnvironmentName: tc.name},
+		} {
+			want := tc.want || tc.name == ""
+			if _, err := PrepareReservation(input); (err == nil) != want {
+				t.Errorf("reservation input %+v: %v, want valid=%v", input, err, want)
+			}
 		}
 	}
 }

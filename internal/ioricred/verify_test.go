@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"math/big"
 	"os"
 	"path/filepath"
 	"strings"
@@ -111,6 +112,35 @@ func jwtFixture(t *testing.T, signer crypto.Signer, header map[string]any, claim
 
 func accessHeader(algorithm string) map[string]any {
 	return map[string]any{"typ": tokenpolicy.TokenTypeAccess, "alg": algorithm, "kid": fixtureKeyID}
+}
+
+func TestRSAModulusSizeBoundary(t *testing.T) {
+	for _, tc := range []struct {
+		bits int
+		want bool
+	}{
+		{2047, false},
+		{2048, true},
+		{2049, true},
+	} {
+		modulus := big.NewInt(1)
+		modulus.SetBit(modulus, tc.bits-1, 1)
+		key := &rsa.PublicKey{N: modulus, E: 65537}
+		der, err := x509.MarshalPKIXPublicKey(key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = New(Config{
+			Issuer: fixtureIssuer, Audience: fixtureAudience, PortalClientID: fixtureClient,
+			Keys: []KeyConfig{{ID: fixtureKeyID, Algorithm: tokenpolicy.AlgRS256, PEMFile: "fixture-key"}},
+			ReadKeyPEM: func(string, int) ([]byte, error) {
+				return pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}), nil
+			},
+		})
+		if (err == nil) != tc.want {
+			t.Errorf("%d-bit RSA modulus: %v, want accepted=%v", tc.bits, err, tc.want)
+		}
+	}
 }
 
 func TestKanameClaimsAndPinnedAlgorithms(t *testing.T) {

@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	operation "github.com/PRO-Robotech/corelib/api/corelib/operation"
+	"github.com/PRO-Robotech/corelib/validate/nameform"
 	"github.com/gowebpki/jcs"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
@@ -49,8 +50,8 @@ func PrepareReservation(input ReservationInput) (ReservationWrite, error) {
 		}
 		recoveryProfile = proto.String(input.RecoveryProfile)
 	}
-	if (input.Name != "" && !dnsLabel.MatchString(input.Name)) ||
-		(input.InitialEnvironmentName != "" && !dnsLabel.MatchString(input.InitialEnvironmentName)) {
+	if (input.Name != "" && !nameform.OK(input.Name)) ||
+		(input.InitialEnvironmentName != "" && !nameform.OK(input.InitialEnvironmentName)) {
 		return ReservationWrite{}, inputError("invalid Iori reservation name")
 	}
 	var path string

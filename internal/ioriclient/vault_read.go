@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 
+	"github.com/PRO-Robotech/corelib/validate/nameform"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/PRO-Robotech/iori/internal/vaultinput"
@@ -157,7 +158,7 @@ func (shape vaultReadMetadataShape) matches(item *ioriv1.VaultItemMetadata, kind
 
 func validVaultMetadata(item *ioriv1.VaultItemMetadata, kind string) bool {
 	if item.GetKind() != kind || !vaultinput.ValidItemID(kind, item.GetId()) || !completeAddress(item.GetAddress()) ||
-		!dnsLabel.MatchString(item.GetName()) || item.GetVersion() < 1 || item.GetCreatedAt().CheckValid() != nil ||
+		!nameform.OK(item.GetName()) || item.GetVersion() < 1 || item.GetCreatedAt().CheckValid() != nil ||
 		item.GetUpdatedAt().CheckValid() != nil || (item.GetDeletedAt() != nil && item.GetDeletedAt().CheckValid() != nil) || len(item.GetKeys()) == 0 ||
 		(item.GetRegistration() != "pending" && item.GetRegistration() != "registered") {
 		return false

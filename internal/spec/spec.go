@@ -19,6 +19,7 @@ import (
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/PRO-Robotech/corelib/validate/nameform"
 	"github.com/PRO-Robotech/iori/internal/databaseidentity"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
@@ -50,14 +51,13 @@ func WriteVersion(request *ioriv1.ApplicationSpec) int64 {
 }
 
 var (
-	namePattern   = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
 	imagePattern  = regexp.MustCompile(`^[a-z0-9][a-z0-9.:-]*/[a-z0-9][a-z0-9._/-]*@sha256:[0-9a-f]{64}$`)
 	probePattern  = regexp.MustCompile(`^/[A-Za-z0-9._~/-]*$`)
 	opaquePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$`)
 )
 
 // ValidComponentID applies the declaration grammar to installed component slots.
-func ValidComponentID(id string) bool { return namePattern.MatchString(id) }
+func ValidComponentID(id string) bool { return nameform.OK(id) }
 
 type Violation struct {
 	Field       string
@@ -170,7 +170,7 @@ func normalizeDatabaseRequests(requests []*ioriv1.DatabaseRequest) error {
 		if request == nil || len(request.ProtoReflect().GetUnknown()) != 0 {
 			return invalid(field, "provide only an ID and an offered database class")
 		}
-		if !namePattern.MatchString(request.GetId()) {
+		if !nameform.OK(request.GetId()) {
 			return invalid(field+"/id", "use a valid database request ID")
 		}
 		if _, found := seen[request.GetId()]; found {

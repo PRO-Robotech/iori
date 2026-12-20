@@ -22,6 +22,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/PRO-Robotech/corelib/principalwire"
 	corevalidate "github.com/PRO-Robotech/corelib/validate"
 	iamv1 "github.com/PRO-Robotech/kaname/pkg/api/kaname/cloud/iam/v1"
 	"google.golang.org/grpc"
@@ -395,7 +396,7 @@ func ValidInteractiveClientSecret(value string) bool {
 
 func bootstrapMetadata(ctx context.Context, principal string) context.Context {
 	return metadata.NewOutgoingContext(ctx, metadata.Pairs(
-		"x-kacho-principal-type", "service_account",
-		"x-kacho-principal-id", principal,
+		principalwire.MetaPrincipalType, "service_account",
+		principalwire.MetaPrincipalID, principal,
 	))
 }

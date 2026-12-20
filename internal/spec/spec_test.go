@@ -28,6 +28,33 @@ func testWeb(id string, route *ioriv1.ExternalRef) *ioriv1.ComponentSpec {
 	}
 }
 
+func TestNameFormForComponentAndDatabaseIDs(t *testing.T) {
+	for _, tc := range []struct {
+		id   string
+		want bool
+	}{
+		{"7", true},
+		{"a--z", true},
+		{"a" + strings.Repeat("-", 61) + "9", true},
+		{"a" + strings.Repeat("-", 62) + "9", false},
+		{"", false},
+		{"-edge", false},
+		{"edge-", false},
+		{"in_side", false},
+		{"Upper", false},
+		{"aéz", false},
+		{"a\nz", false},
+	} {
+		if got := ValidComponentID(tc.id); got != tc.want {
+			t.Errorf("component ID %q = %v, want %v", tc.id, got, tc.want)
+		}
+		request := &ioriv1.DatabaseRequest{Id: tc.id, Class: DatabaseClassPostgresSmall}
+		if err := normalizeDatabaseRequests([]*ioriv1.DatabaseRequest{request}); (err == nil) != tc.want {
+			t.Errorf("database request ID %q: %v, want valid=%v", tc.id, err, tc.want)
+		}
+	}
+}
+
 func TestNormalizeV1LegacyCompatibility(t *testing.T) {
 	web := testWeb("web", nil)
 	web.Args = &ioriv1.StringValues{}

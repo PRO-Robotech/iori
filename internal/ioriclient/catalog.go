@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"strconv"
 
+	"github.com/PRO-Robotech/corelib/validate/nameform"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
@@ -20,7 +21,7 @@ type CatalogPage struct {
 }
 
 // ValidCatalogName recognizes the names used in exact Iori catalog filters.
-func ValidCatalogName(name string) bool { return dnsLabel.MatchString(name) }
+func ValidCatalogName(name string) bool { return nameform.OK(name) }
 
 // GetApplication reads an application by its exact ID.
 func (c *Client) GetApplication(ctx context.Context, id string) (*ioriv1.Application, ResponseMeta, error) {
@@ -163,5 +164,5 @@ func validCatalogApplication(app *ioriv1.Application) bool {
 }
 
 func validCatalogResource(name, registration string) bool {
-	return dnsLabel.MatchString(name) && (registration == "pending" || registration == "confirmed")
+	return ValidCatalogName(name) && (registration == "pending" || registration == "confirmed")
 }

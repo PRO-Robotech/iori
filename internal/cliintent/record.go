@@ -20,6 +20,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/PRO-Robotech/corelib/ids"
+	"github.com/PRO-Robotech/corelib/validate/nameform"
 	"github.com/google/uuid"
 
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
@@ -55,7 +56,6 @@ var (
 	idempotencyKey  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._~-]{15,127}$`)
 	preconditionKey = regexp.MustCompile(`^[A-Za-z0-9._~-]+$`)
 	sha256Digest    = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
-	componentID     = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
 	correlationID   = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
 )
 
@@ -327,7 +327,7 @@ func (p *PromotionSource) valid(target Target) bool {
 		return false
 	}
 	for i, part := range p.Components {
-		if !componentID.MatchString(part.ID) || (part.Kind != "web" && part.Kind != "worker") ||
+		if !nameform.OK(part.ID) || (part.Kind != "web" && part.Kind != "worker") ||
 			!sha256Digest.MatchString(part.Digest) || (i > 0 && part.ID <= p.Components[i-1].ID) {
 			return false
 		}

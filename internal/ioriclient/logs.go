@@ -10,6 +10,8 @@ import (
 	"net/url"
 	"strconv"
 	"time"
+
+	"github.com/PRO-Robotech/corelib/validate/nameform"
 )
 
 const (
@@ -57,7 +59,7 @@ type WorkloadLogEvent struct {
 
 func (e WorkloadLogEvent) validLogEvent(query LogQuery) bool {
 	return query.contains(e.Timestamp) && e.PodName != "" && len(e.PodName) <= 253 &&
-		dnsLabel.MatchString(e.Container) && (e.Stream == "stdout" || e.Stream == "stderr")
+		nameform.OK(e.Container) && (e.Stream == "stdout" || e.Stream == "stderr")
 }
 
 type LogPage[Event any] struct {
@@ -78,7 +80,7 @@ func (c *Client) ReadApplicationLogs(ctx context.Context, id string, query LogQu
 }
 
 func (c *Client) ReadDatabaseLogs(ctx context.Context, id, database string, query LogQuery) (*LogPage[WorkloadLogEvent], ResponseMeta, error) {
-	if !dnsLabel.MatchString(database) {
+	if !nameform.OK(database) {
 		return nil, ResponseMeta{}, inputError("invalid Iori database request ID")
 	}
 	return readLogs[WorkloadLogEvent](ctx, c, id, "databaseLogs", database, query)
