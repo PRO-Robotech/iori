@@ -242,10 +242,16 @@ func qualificationOwnerHandler(path string, limit int, budget time.Duration, cal
 			w.WriteHeader(http.StatusRequestEntityTooLarge)
 			return
 		}
-		ctx, cancel := context.WithTimeout(r.Context(), budget)
+		deadline := time.Now().Add(budget)
+		if expiry := r.TLS.PeerCertificates[0].NotAfter; expiry.Before(deadline) {
+			deadline = expiry
+		}
+		ctx, cancel := context.WithDeadline(r.Context(), deadline)
 		defer cancel()
-		deadline, _ := ctx.Deadline()
-		_ = http.NewResponseController(w).SetReadDeadline(deadline)
+		deadline, _ = ctx.Deadline()
+		controller := http.NewResponseController(w)
+		_ = controller.SetReadDeadline(deadline)
+		_ = controller.SetWriteDeadline(deadline)
 		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, int64(limit)))
 		defer clear(raw)
 		if err != nil || int64(len(raw)) != r.ContentLength {

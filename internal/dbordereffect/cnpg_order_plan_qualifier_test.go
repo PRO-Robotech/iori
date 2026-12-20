@@ -106,6 +106,10 @@ func TestCNPGOrderInstallerResumesPersistedEvidence(t *testing.T) {
 			t.Fatalf("retry did not finish with the original independent captures: %v", err)
 		}
 	}
+	f.state.Closed = true
+	if err := f.installer.Ensure(t.Context(), f.draft.Order, issue); !errors.Is(err, dborderowner.ErrDenied) || issued != 1 {
+		t.Fatalf("a saved approval bypassed the order's live close fence: %v", err)
+	}
 	if plan, err := f.renderer.Load(t.Context(), f.draft.Order); err != nil || len(plan.Objects) != cnpgResourceCount {
 		t.Fatalf("settled qualification did not load through the native renderer: %v", err)
 	}

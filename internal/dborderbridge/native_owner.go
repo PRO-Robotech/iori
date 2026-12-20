@@ -47,13 +47,14 @@ type NativeProofAuthorities struct {
 }
 
 type NativeCNPGAuthorities struct {
-	Writer        dbordereffect.CNPGCreateClientConfig
-	Guard         *dbordereffect.CNPGWriterGuard
-	Admission     dbordereffect.Config
-	Observer      dbordereffect.CNPGCreateObserverConfig
-	Plan          dbordereffect.CNPGOrderPlanConfig
-	SignOutcome   dbordereffect.SignCNPGOutcome
-	SignResources dbordereffect.SignCNPGResources
+	Writer               dbordereffect.CNPGCreateClientConfig
+	Guard                *dbordereffect.CNPGWriterGuard
+	Admission            dbordereffect.Config
+	Observer             dbordereffect.CNPGCreateObserverConfig
+	Plan                 dbordereffect.CNPGOrderPlanConfig
+	PrepareQualification func(context.Context, dborderowner.EffectOrder) error
+	SignOutcome          dbordereffect.SignCNPGOutcome
+	SignResources        dbordereffect.SignCNPGResources
 }
 
 type NativeOpenBaoAuthorities struct {
@@ -199,7 +200,8 @@ func openNativeCNPG(cfg NativeCNPGAuthorities, fence *dborderowner.EffectFence, 
 		return nil, nil, nil, err
 	}
 	reconciler, err := dbordereffect.NewCNPGReconciler(dbordereffect.CNPGReconcilerConfig{Writer: writer, Observer: observer, Journal: fence,
-		ResolveObjects: plan.ResolveObjects, SignOutcome: cfg.SignOutcome, SignResources: cfg.SignResources})
+		ResolveObjects: plan.ResolveObjects, PrepareQualification: cfg.PrepareQualification,
+		SignOutcome: cfg.SignOutcome, SignResources: cfg.SignResources})
 	return reconciler, observer, handler, err
 }
 

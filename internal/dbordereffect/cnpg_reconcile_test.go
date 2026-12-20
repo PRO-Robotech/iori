@@ -44,6 +44,34 @@ func TestCNPGReconcileExactOrderAndCurrentResourceReport(t *testing.T) {
 	}
 }
 
+func TestCNPGReconcileQualifiesAnAcceptedOrderBeforeItsFirstFreeze(t *testing.T) {
+	f := newCNPGReconcileFixture(t)
+	r := f.reconciler()
+	var preparations int
+	r.prepareQualification = func(_ context.Context, order dborderowner.EffectOrder) error {
+		preparations++
+		if order != f.order || f.freezeCalls != 0 || len(f.writes) != 0 {
+			t.Fatal("qualification did not receive the exact accepted, unfrozen order")
+		}
+		if preparations == 1 {
+			return dborderowner.ErrUnavailable
+		}
+		return nil
+	}
+	if _, _, err := r.Reconcile(t.Context(), f.accepted); !errors.Is(err, dborderowner.ErrUnavailable) ||
+		f.freezeCalls != 0 || len(f.writes) != 0 {
+		t.Fatalf("an unavailable qualifier allowed plan freezing or writes: %v", err)
+	}
+	for range 2 {
+		if fact, _, err := r.Reconcile(t.Context(), f.accepted); err != nil || fact == nil {
+			t.Fatalf("qualified order did not reconcile or recover: %v", err)
+		}
+	}
+	if preparations != 2 || f.freezeCalls != 1 || len(f.writes) != cnpgResourceCount {
+		t.Fatalf("recovery repeated preparation or native effects: preparations=%d, freezes=%d, writes=%v", preparations, f.freezeCalls, f.writes)
+	}
+}
+
 func TestCNPGReconcileUnconfirmedAdmissionBlocksSecondSend(t *testing.T) {
 	f := newCNPGReconcileFixture(t)
 	f.dropBeforeAdmission = true

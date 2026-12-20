@@ -59,8 +59,11 @@ type CNPGReconcilerConfig struct {
 	Observer       *CNPGCreateObserver
 	Journal        *dborderowner.EffectFence
 	ResolveObjects ResolveCNPGCreateObjects
-	SignOutcome    SignCNPGOutcome
-	SignResources  SignCNPGResources
+	// PrepareQualification installs the independently verified plan evidence
+	// for an accepted order that has no frozen plan yet.
+	PrepareQualification func(context.Context, dborderowner.EffectOrder) error
+	SignOutcome          SignCNPGOutcome
+	SignResources        SignCNPGResources
 }
 
 type cnpgReconcileJournal interface {
@@ -72,15 +75,16 @@ type cnpgReconcileJournal interface {
 }
 
 type CNPGReconciler struct {
-	journal        cnpgReconcileJournal
-	namespace      NamespaceTarget
-	writer         WriterIdentity
-	resolvePlan    ResolveCreatePlan
-	resolveObjects ResolveCNPGCreateObjects
-	create         func(context.Context, dborderowner.EffectOrder, CreateTarget, dborderowner.EffectOperation, []byte) error
-	observe        func(context.Context, CreateTarget, dborderowner.EffectOrder, dborderowner.EffectOperation) (CNPGCreateObservation, error)
-	signOutcome    SignCNPGOutcome
-	signResources  SignCNPGResources
+	journal              cnpgReconcileJournal
+	namespace            NamespaceTarget
+	writer               WriterIdentity
+	resolvePlan          ResolveCreatePlan
+	resolveObjects       ResolveCNPGCreateObjects
+	prepareQualification func(context.Context, dborderowner.EffectOrder) error
+	create               func(context.Context, dborderowner.EffectOrder, CreateTarget, dborderowner.EffectOperation, []byte) error
+	observe              func(context.Context, CreateTarget, dborderowner.EffectOrder, dborderowner.EffectOperation) (CNPGCreateObservation, error)
+	signOutcome          SignCNPGOutcome
+	signResources        SignCNPGResources
 }
 
 func NewCNPGReconciler(cfg CNPGReconcilerConfig) (*CNPGReconciler, error) {
@@ -96,7 +100,8 @@ func NewCNPGReconciler(cfg CNPGReconcilerConfig) (*CNPGReconciler, error) {
 	observer.cfg.ReadDispatch = cfg.Journal.Find
 	return &CNPGReconciler{journal: cfg.Journal, namespace: writer.cfg.Namespace, writer: writer.cfg.Writer,
 		resolvePlan: writer.cfg.ResolvePlan, resolveObjects: cfg.ResolveObjects, create: writer.Create, observe: observer.ObserveApplied,
-		signOutcome: cfg.SignOutcome, signResources: cfg.SignResources}, nil
+		prepareQualification: cfg.PrepareQualification,
+		signOutcome:          cfg.SignOutcome, signResources: cfg.SignResources}, nil
 }
 
 type cnpgReconcileObject struct {
@@ -157,6 +162,11 @@ func (r *CNPGReconciler) approvedObjects(ctx context.Context, order dborderowner
 	}
 	frozen, err := r.journal.FindFrozenPlan(ctx, order)
 	if errors.Is(err, dborderowner.ErrNotFound) && ctx.Err() == nil {
+		if r.prepareQualification != nil {
+			if err := r.prepareQualification(ctx, order); err != nil || ctx.Err() != nil {
+				return result, bindingPortError(err)
+			}
+		}
 		frozen, err = r.journal.FreezePlan(ctx, order)
 	}
 	if err != nil || ctx.Err() != nil {

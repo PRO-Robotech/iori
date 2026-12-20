@@ -53,8 +53,7 @@ func (i *CNPGOrderPlanInstaller) Ensure(ctx context.Context, order dborderowner.
 	}
 	path := filepath.Join(renderer.directory, draft.ApprovalFile)
 	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
-		_, err := renderer.Load(ctx, order)
-		return err
+		return i.confirmInstalled(ctx, draft)
 	}
 	result, exists, err := readPendingCNPGQualification(path + ".evidence")
 	if err != nil {
@@ -75,7 +74,7 @@ func (i *CNPGOrderPlanInstaller) Ensure(ctx context.Context, order dborderowner.
 	}
 	// Another installer may have won the publication race with evidence
 	// from a different set of dry runs for the same accepted order.
-	if _, err := renderer.Load(ctx, order); err == nil {
+	if err := i.confirmInstalled(ctx, draft); err == nil {
 		return nil
 	}
 	winner, present, readErr := readPendingCNPGQualification(path + ".evidence")
@@ -83,6 +82,21 @@ func (i *CNPGOrderPlanInstaller) Ensure(ctx context.Context, order dborderowner.
 		return err
 	}
 	return i.Install(ctx, winner)
+}
+
+func (i *CNPGOrderPlanInstaller) confirmInstalled(ctx context.Context, draft CNPGOrderPlanDraft) error {
+	plan, err := i.verifier.renderer.Load(ctx, draft.Order)
+	if err != nil {
+		return err
+	}
+	current, _, err := i.verifier.currentDraft(ctx, draft)
+	if err != nil {
+		return err
+	}
+	if plan.ServerTrust != current.ServerTrust {
+		return dborderowner.ErrDenied
+	}
+	return nil
 }
 
 func readPendingCNPGQualification(path string) (CNPGQualifiedOrderApproval, bool, error) {

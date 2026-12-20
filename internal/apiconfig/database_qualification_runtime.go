@@ -22,6 +22,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/PRO-Robotech/iori/internal/store"
+	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
 // AssignmentDatabaseQualificationReadConfig supplies each role with its
@@ -30,8 +31,11 @@ import (
 // its own scoped Database callback. The qualification reader independently
 // verifies SQL RLS and privileges and confirms transaction snapshots via WAL.
 type AssignmentDatabaseQualificationReadConfig struct {
-	CNPG             *AssignmentDatabaseCNPG
-	Registry         dborderbridge.InstallationRegistry
+	CNPG     *AssignmentDatabaseCNPG
+	Registry dborderbridge.InstallationRegistry
+	// ReadTarget is the installation's independently authorized, scoped API
+	// reader. A controller using its existing target transport sets Registry.Targets instead.
+	ReadTarget       func(context.Context, dborderowner.Scope) (*ioriv1.ControllerTarget, error)
 	Database         func(context.Context, dborderowner.Scope) (*pgxpool.Config, error)
 	SQL              *AssignmentDatabaseQualificationSQLConfig
 	WAL              store.WALAuthority
@@ -42,7 +46,8 @@ type AssignmentDatabaseQualificationReadConfig struct {
 func (r AssignmentDatabaseQualificationReadConfig) prepare() (AssignmentDatabaseQualificationReadConfig, error) {
 	var none AssignmentDatabaseQualificationReadConfig
 	reg := r.Registry
-	if r.CNPG == nil || (r.Database == nil) == (r.SQL == nil) || r.WAL == nil || reg.Targets == nil || !jwsv1.ValidID(reg.InstallationID) ||
+	if r.CNPG == nil || (r.Database == nil) == (r.SQL == nil) || r.WAL == nil || (reg.Targets == nil) == (r.ReadTarget == nil) ||
+		!jwsv1.ValidID(reg.InstallationID) ||
 		!jwsv1.ValidID(reg.ControllerID) || !jwsv1.ValidID(reg.HomeAccountID) || !jwsv1.ValidID(reg.ClusterID) ||
 		reg.VaultAudience == "" || r.Timeout <= 0 || r.Timeout > qualificationMaxTimeout {
 		return none, dborderowner.ErrInvalid
@@ -53,8 +58,10 @@ func (r AssignmentDatabaseQualificationReadConfig) prepare() (AssignmentDatabase
 	if cluster := r.CNPG.file.Kubernetes.ClusterID; cluster != "" && cluster != reg.ClusterID {
 		return none, dborderowner.ErrDenied
 	}
-	if controller, home := reg.Targets.BoundController(); controller != reg.ControllerID || home != reg.HomeAccountID {
-		return none, dborderowner.ErrDenied
+	if reg.Targets != nil {
+		if controller, home := reg.Targets.BoundController(); controller != reg.ControllerID || home != reg.HomeAccountID {
+			return none, dborderowner.ErrDenied
+		}
 	}
 	if r.SQL != nil {
 		if !r.SQL.valid() {
@@ -75,6 +82,9 @@ func (r AssignmentDatabaseQualificationReadConfig) open(ctx context.Context, ord
 		return nil, nil, dborderowner.ErrDenied
 	}
 	scope := order.Key.Scope
+	if r.ReadTarget != nil {
+		reg.Targets = databaseScopeTarget(reg, scope, r.ReadTarget)
+	}
 	if _, err := reg.ReadTarget(ctx, scope); err != nil {
 		return nil, nil, err
 	}
@@ -132,6 +142,34 @@ func (r AssignmentDatabaseQualificationReadConfig) open(ctx context.Context, ord
 		return nil, nil, err
 	}
 	return renderer, state, nil
+}
+
+// A read-only installation authority accepts the exact four IDs. Keep that
+// scope fixed when adapting it to the controller target interface.
+type qualificationScopeTarget struct {
+	scope                   dborderowner.Scope
+	controllerID, accountID string
+	read                    func(context.Context, dborderowner.Scope) (*ioriv1.ControllerTarget, error)
+}
+
+func databaseScopeTarget(reg dborderbridge.InstallationRegistry, scope dborderowner.Scope,
+	read func(context.Context, dborderowner.Scope) (*ioriv1.ControllerTarget, error),
+) dborderbridge.TargetReader {
+	return qualificationScopeTarget{scope: scope, controllerID: reg.ControllerID, accountID: reg.HomeAccountID, read: read}
+}
+
+func (t qualificationScopeTarget) BoundController() (string, string) {
+	return t.controllerID, t.accountID
+}
+
+func (t qualificationScopeTarget) GetTarget(ctx context.Context, environmentID string) (*ioriv1.ControllerTarget, error) {
+	if ctx == nil || ctx.Err() != nil || t.read == nil {
+		return nil, dborderowner.ErrUnavailable
+	}
+	if environmentID != t.scope.Address.EnvironmentID {
+		return nil, dborderowner.ErrDenied
+	}
+	return t.read(ctx, t.scope)
 }
 
 // AssignmentDatabaseQualificationIssuerConfig enrolls the approval signer
