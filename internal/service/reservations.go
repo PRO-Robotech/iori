@@ -12,6 +12,7 @@ import (
 
 	operation "github.com/PRO-Robotech/corelib/api/corelib/operation"
 	"github.com/PRO-Robotech/corelib/ids"
+	"github.com/PRO-Robotech/corelib/validate/nameform"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
@@ -25,7 +26,6 @@ const reservationRuleVersion int64 = 1
 var (
 	kanameIDPattern      = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$`)
 	applicationIDPattern = regexp.MustCompile(`^iap-[0-9a-hjkmnp-tv-z]{17}$`)
-	resourceNamePattern  = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
 )
 
 // ReservationRepository stores metadata and reserves resources and their receipts atomically.
@@ -197,7 +197,7 @@ func reservationName(name *string, id, field string) (string, error) {
 	if name == nil || *name == "" {
 		return id, nil
 	}
-	if !resourceNamePattern.MatchString(*name) {
+	if !nameform.OK(*name) {
 		return "", apierror.Field(codes.InvalidArgument, "BAD_REQUEST", field, "FORMAT", "use a valid resource name")
 	}
 	return *name, nil

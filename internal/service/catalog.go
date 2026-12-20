@@ -17,6 +17,7 @@ import (
 	"github.com/PRO-Robotech/corelib/filter"
 	"github.com/PRO-Robotech/corelib/pagetoken"
 	"github.com/PRO-Robotech/corelib/validate"
+	"github.com/PRO-Robotech/corelib/validate/nameform"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -381,7 +382,7 @@ func parseCatalogPage(size int32, expression, token *string) (catalogPage, error
 	}
 	if expression != nil {
 		parsed, err := filter.Parse(*expression, []string{"name"})
-		if err != nil || parsed == nil || parsed.Op != filter.OpEquals || !resourceNamePattern.MatchString(parsed.Value) ||
+		if err != nil || parsed == nil || parsed.Op != filter.OpEquals || !nameform.OK(parsed.Value) ||
 			*expression != `name="`+parsed.Value+`"` {
 			return catalogPage{}, apierror.Field(codes.InvalidArgument, "BAD_REQUEST", "/filter", "FORMAT", "use one exact name filter")
 		}
