@@ -8,6 +8,7 @@ package apiconfig
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"net/http"
 	"sync/atomic"
@@ -38,6 +39,7 @@ func TestDatabasePublicationActivationDirectoryMTLS(t *testing.T) {
 	}
 	endpoint := assignmentAdmissionProviderTestServe(t, server).URL
 	transport.Origin, metadata.Origin = endpoint, endpoint
+	transport.PeerSPKISHA256 = sha256.Sum256(server.TLSConfig.Certificates[0].Leaf.RawSubjectPublicKeyInfo)
 	path := kindidentity.BaoDatabasePublicationActivationPath
 	publisher, wrongPeer := publicationRawClient(t, transport, path), publicationRawClient(t, metadata, path)
 	submit, err := kindidentity.NewBaoDatabasePublicationActivationClient(f.session.Scope, transport)
