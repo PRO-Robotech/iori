@@ -24,9 +24,10 @@ const (
 var basisDigest = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 
 type OwnerStatusRequest struct {
-	Version int    `json:"version"`
-	Nonce   string `json:"nonce"`
-	Basis   Basis  `json:"basis"`
+	Version            int    `json:"version"`
+	Nonce              string `json:"nonce"`
+	Basis              Basis  `json:"basis"`
+	IncludeCNPGMetrics bool   `json:"includeCnpgMetrics,omitempty"`
 }
 
 type OwnerStatusReply struct {
@@ -52,6 +53,10 @@ func (r OwnerStatusRequest) Valid(installation string) bool {
 func (r OwnerStatusReply) Valid(request OwnerStatusRequest) bool {
 	obs, b := r.Observation, request.Basis
 	phase, _ := Condition(obs.Reason)
+	if proof := obs.CNPGMetrics; proof != nil && (!request.IncludeCNPGMetrics || phase != Ready || !proof.Valid(r.EvaluatedAt) ||
+		proof.ObservedAt.After(obs.ObservedAt) || proof.FreshUntil.After(obs.FreshUntil)) {
+		return false
+	}
 	return r.Request == request && obs.Basis == b && jwsv1.ValidJTI(obs.AdmissionDecisionID) &&
 		basisDigest.MatchString(obs.AdmissionSpecDigest) &&
 		obs.AdmissionRevision > 0 && obs.AdmissionRevision <= b.Revision &&

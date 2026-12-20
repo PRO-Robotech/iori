@@ -6,6 +6,8 @@ package dborderstatus
 import (
 	"context"
 	"time"
+
+	"github.com/PRO-Robotech/iori/internal/cnpgmetrics/contract"
 )
 
 // Basis binds an owner read to the current declaration and assignment. Its
@@ -29,6 +31,7 @@ type Observation struct {
 	Reason                                           string
 	ObservedAt, FreshUntil                           time.Time
 	SQLReachable                                     bool
+	CNPGMetrics                                      *contract.Ownership `json:"cnpgMetrics,omitempty"`
 }
 
 type Reader func(context.Context, Basis) (Observation, error)

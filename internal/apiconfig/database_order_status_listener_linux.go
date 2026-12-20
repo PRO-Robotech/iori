@@ -129,10 +129,24 @@ func (s databaseOrderStatusListener) serve(w http.ResponseWriter, r *http.Reques
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
+	if request.IncludeCNPGMetrics {
+		ctx = dborderstatus.WithCNPGMetrics(ctx)
+	}
 	observation, err := s.read(ctx, request.Basis)
 	now := time.Now().UTC()
 	if deadline.Before(observation.FreshUntil) {
 		observation.FreshUntil = deadline.UTC()
+	}
+	if proof := observation.CNPGMetrics; proof != nil {
+		if proof.ObservedAt.Before(started) {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		if observation.FreshUntil.Before(proof.FreshUntil) {
+			narrowed := *proof
+			narrowed.FreshUntil = observation.FreshUntil
+			observation.CNPGMetrics = &narrowed
+		}
 	}
 	reply := dborderstatus.OwnerStatusReply{Request: request, EvaluatedAt: now, Observation: observation}
 	if err != nil || ctx.Err() != nil || !reply.Valid(request) || observation.ObservedAt.Before(started) ||

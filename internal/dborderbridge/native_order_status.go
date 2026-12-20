@@ -8,6 +8,8 @@ import (
 	"crypto/subtle"
 	"time"
 
+	"github.com/PRO-Robotech/iori/internal/cnpgmetrics/contract"
+	cnpgkube "github.com/PRO-Robotech/iori/internal/cnpgmetrics/kube"
 	"github.com/PRO-Robotech/iori/internal/databaseidentity"
 	"github.com/PRO-Robotech/iori/internal/dbordereffect"
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
@@ -35,6 +37,7 @@ type nativeOrderStatusReader struct {
 	authority   *NativePublicationAuthority
 	readOrder   func(context.Context, dborderowner.Key) (dborderowner.ProviderOrderStatus, error)
 	readBinding func(context.Context, dborderowner.ProviderOrderStatus) (nativeBindingObservation, error)
+	readMetrics func(context.Context, cnpgkube.Target) (contract.Ownership, error)
 }
 
 // DatabaseOrderStatusReader binds a read-only status reader to this owner and
@@ -63,6 +66,7 @@ func (o *NativeOwner) nativeOrderReader(config NativeOwnerConfig, probe NativeDa
 	}
 	reader := nativeOrderStatusReader{
 		authority: authority, readOrder: o.registry.ReadProviderOrderStatus, readBinding: readBinding,
+		readMetrics: config.CNPG.ReadCNPGMetricsOwnership,
 	}
 	return reader, nil
 }
@@ -138,6 +142,16 @@ func (r nativeOrderStatusReader) observe(ctx context.Context, basis dborderstatu
 
 	ctx, cancelObservation := context.WithDeadline(ctx, until)
 	defer cancelObservation()
+	var metrics *contract.Ownership
+	if reason == dborderstatus.PostgreSQLReady && dborderstatus.CNPGMetricsRequested(ctx) && r.readMetrics != nil {
+		target, err := cnpgkube.TargetFromPublication(*order.Publication, accepted.DecisionID)
+		if err == nil {
+			proof, err := r.readMetrics(ctx, target)
+			if err == nil && proof.Valid(time.Now()) {
+				metrics = &proof
+			}
+		}
+	}
 	current, err := r.readOrder(ctx, key)
 	if err != nil {
 		return none, safeError(err)
@@ -158,10 +172,17 @@ func (r nativeOrderStatusReader) observe(ctx context.Context, basis dborderstatu
 	if ctx.Err() != nil || !dborderstatus.FreshWindow(now, now, freshUntil) {
 		return none, dborderowner.ErrUnavailable
 	}
+	if metrics != nil {
+		metrics.FreshUntil = minDeadline(metrics.FreshUntil, freshUntil).UTC()
+		if !metrics.Valid(now) {
+			metrics = nil
+		}
+	}
 	observed := dborderstatus.Observation{
 		Basis: basis, AdmissionDecisionID: accepted.DecisionID, AdmissionSpecDigest: accepted.SpecDigest,
 		AdmissionRevision: accepted.SpecRevision, AdmissionAssignmentGeneration: accepted.AssignmentGeneration,
 		Reason: reason, ObservedAt: now.UTC(), FreshUntil: freshUntil.UTC(), SQLReachable: reason == dborderstatus.PostgreSQLReady,
+		CNPGMetrics: metrics,
 	}
 	return nativeOrderObservation{Observation: observed, snapshot: snapshot, migrationPrimary: binding.migrationPrimary,
 		tlsValidUntil: binding.tlsValidUntil}, nil

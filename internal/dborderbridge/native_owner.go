@@ -11,6 +11,8 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/PRO-Robotech/iori/internal/cnpgmetrics/contract"
+	cnpgkube "github.com/PRO-Robotech/iori/internal/cnpgmetrics/kube"
 	"github.com/PRO-Robotech/iori/internal/dbordereffect"
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
 	"github.com/PRO-Robotech/iori/internal/dborderproof"
@@ -47,15 +49,16 @@ type NativeProofAuthorities struct {
 }
 
 type NativeCNPGAuthorities struct {
-	TenantMetrics        bool
-	Writer               dbordereffect.CNPGCreateClientConfig
-	Guard                *dbordereffect.CNPGWriterGuard
-	Admission            dbordereffect.Config
-	Observer             dbordereffect.CNPGCreateObserverConfig
-	Plan                 dbordereffect.CNPGOrderPlanConfig
-	PrepareQualification func(context.Context, dborderowner.EffectOrder) error
-	SignOutcome          dbordereffect.SignCNPGOutcome
-	SignResources        dbordereffect.SignCNPGResources
+	TenantMetrics            bool
+	ReadCNPGMetricsOwnership func(context.Context, cnpgkube.Target) (contract.Ownership, error)
+	Writer                   dbordereffect.CNPGCreateClientConfig
+	Guard                    *dbordereffect.CNPGWriterGuard
+	Admission                dbordereffect.Config
+	Observer                 dbordereffect.CNPGCreateObserverConfig
+	Plan                     dbordereffect.CNPGOrderPlanConfig
+	PrepareQualification     func(context.Context, dborderowner.EffectOrder) error
+	SignOutcome              dbordereffect.SignCNPGOutcome
+	SignResources            dbordereffect.SignCNPGResources
 }
 
 type NativeOpenBaoAuthorities struct {

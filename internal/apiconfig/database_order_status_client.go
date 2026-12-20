@@ -76,7 +76,8 @@ func newDatabaseOrderStatusClient(installation string, transport ownerhttp.Confi
 		if err != nil {
 			return none, ownerhttp.ErrUnavailable
 		}
-		request := dborderstatus.OwnerStatusRequest{Version: dborderstatus.OwnerStatusVersion, Nonce: nonce.String(), Basis: basis}
+		request := dborderstatus.OwnerStatusRequest{Version: dborderstatus.OwnerStatusVersion, Nonce: nonce.String(), Basis: basis,
+			IncludeCNPGMetrics: dborderstatus.CNPGMetricsRequested(ctx)}
 		if !request.Valid(installation) {
 			return none, ownerhttp.ErrInvalidRequest
 		}
@@ -93,6 +94,9 @@ func newDatabaseOrderStatusClient(installation string, transport ownerhttp.Confi
 		now := time.Now()
 		if ctx.Err() != nil || !dborderstatus.DecodeOwnerStatusPacket(raw, &reply) || !reply.Valid(request) ||
 			reply.Observation.ObservedAt.Before(started) || reply.EvaluatedAt.After(now) || !now.Before(reply.Observation.FreshUntil) {
+			return none, ownerhttp.ErrInvalidResponse
+		}
+		if proof := reply.Observation.CNPGMetrics; proof != nil && proof.ObservedAt.Before(started) {
 			return none, ownerhttp.ErrInvalidResponse
 		}
 		return reply.Observation, nil

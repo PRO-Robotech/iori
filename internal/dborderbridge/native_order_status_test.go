@@ -12,6 +12,8 @@ import (
 
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	"github.com/PRO-Robotech/iori/internal/cnpgmetrics/contract"
+	cnpgkube "github.com/PRO-Robotech/iori/internal/cnpgmetrics/kube"
 	"github.com/PRO-Robotech/iori/internal/databaseidentity"
 	"github.com/PRO-Robotech/iori/internal/dbordereffect"
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
@@ -32,6 +34,9 @@ func TestNativeOrderStatusBindsLiveDatabaseToCurrentAcceptedOrder(t *testing.T) 
 		{"pinned CNPG resources", "unpublished", dborderstatus.WaitingForBinding, nil, 2, 0},
 		{"definitive stopped order", "stopped", dborderstatus.ProvisioningFailed, nil, 2, 0},
 		{"verified PostgreSQL", "", dborderstatus.PostgreSQLReady, nil, 2, 1},
+		{"metrics prove the exact published Cluster", "metrics", dborderstatus.PostgreSQLReady, nil, 2, 1},
+		{"metrics unavailable leaves status intact", "metrics-failed", dborderstatus.PostgreSQLReady, nil, 2, 1},
+		{"metrics revoked at closing WAL read", "metrics-wal-changed", "", dborderowner.ErrUnavailable, 2, 1},
 		{"configured publication alone", "no-sql-reader", "", dborderowner.ErrUnavailable, 1, 0},
 		{"SQL refused", "without-sql", "", dborderowner.ErrUnavailable, 1, 1},
 		{"different published material", "wrong-digest", "", dborderowner.ErrUnavailable, 1, 1},
@@ -73,6 +78,7 @@ func TestNativeOrderStatusBindsLiveDatabaseToCurrentAcceptedOrder(t *testing.T) 
 			sourceID := databaseidentity.SourceID(key.Scope.InstallationID, a.AccountID, a.ProjectID, a.ApplicationID, a.EnvironmentID, key.RequestID)
 			publication := dborderowner.Publication{
 				Key: key, AttemptID: accepted.AttemptID, Resources: fixture.resources, Vault: fixture.vault,
+				SourceDigest: bridgeDigest, EvidenceDigest: bridgeDigest, PublishedAt: time.Now().Add(-time.Hour).UTC(),
 				Binding: dborderowner.Binding{SourceID: sourceID, LogicalVersion: "initial",
 					Reference: workloaddelivery.Reference{Path: "database/data/orders/" + sourceID, Version: "1"}},
 				Enrollment: databaseidentity.OpenBaoEnrollment{Generation: bridgeAttempt, NamespaceID: "provider", MountAccessor: "kv_provider"},
@@ -93,7 +99,7 @@ func TestNativeOrderStatusBindsLiveDatabaseToCurrentAcceptedOrder(t *testing.T) 
 				profile: NativeDatabaseProviderProfileSession{Scope: key.Scope, ClusterID: fixture.resources.ClusterID,
 					ProviderNamespaceUID: fixture.resources.NamespaceUID, Vault: fixture.vault, ReadTarget: registry.ReadTarget},
 			}
-			var orderReads, probes int
+			var orderReads, probes, ownershipReads int
 			evidenceUntil := time.Now().Add(time.Second).UTC()
 			reader := nativeOrderStatusReader{
 				authority: authority,
@@ -108,7 +114,7 @@ func TestNativeOrderStatusBindsLiveDatabaseToCurrentAcceptedOrder(t *testing.T) 
 					result := snapshot
 					if orderReads == 2 {
 						switch tc.changes {
-						case "wal-changed":
+						case "wal-changed", "metrics-wal-changed":
 							result.WAL.Primary.Timeline = "2"
 						case "publication-changed":
 							replacement := publication
@@ -117,6 +123,20 @@ func TestNativeOrderStatusBindsLiveDatabaseToCurrentAcceptedOrder(t *testing.T) 
 						}
 					}
 					return result, ctx.Err()
+				},
+				readMetrics: func(_ context.Context, target cnpgkube.Target) (contract.Ownership, error) {
+					ownershipReads++
+					if target.ClusterUID != publication.Resources.DatabaseClusterUID || target.DatabaseUID != publication.Resources.DatabaseUID ||
+						!target.PublishedAt.Equal(publication.PublishedAt) {
+						t.Fatal("metrics received an unrelated physical target")
+					}
+					if tc.changes == "metrics-failed" {
+						return contract.Ownership{}, contract.ErrOwnership
+					}
+					now := time.Now().UTC()
+					return contract.Ownership{ClusterID: target.ClusterID, ClusterName: target.ClusterName, ClusterUID: target.ClusterUID,
+						DatabaseUID: target.DatabaseUID, PodName: target.ClusterName + "-1", PodUID: "00000000-0000-4000-8000-000000000027",
+						Since: now.Add(-time.Minute), ObservedAt: now, FreshUntil: now.Add(time.Second)}, nil
 				},
 				readBinding: func(ctx context.Context, state dborderowner.ProviderOrderStatus) (nativeBindingObservation, error) {
 					probes++
@@ -170,7 +190,15 @@ func TestNativeOrderStatusBindsLiveDatabaseToCurrentAcceptedOrder(t *testing.T) 
 			case "bad-admission":
 				snapshot.Order.Accepted.ProtectedTargetsDigest = ""
 			}
-			got, err := reader.read(t.Context(), basis)
+			ctx := t.Context()
+			metricsRequested := strings.HasPrefix(tc.changes, "metrics")
+			if metricsRequested {
+				ctx = dborderstatus.WithCNPGMetrics(ctx)
+			}
+			got, err := reader.read(ctx, basis)
+			if (ownershipReads == 1) != metricsRequested || (got.CNPGMetrics != nil) != (tc.changes == "metrics") {
+				t.Fatalf("ownership reads=%d, proof present=%t, returned error=%v", ownershipReads, got.CNPGMetrics != nil, err)
+			}
 			if !errors.Is(err, tc.want) || orderReads != tc.orderReads || probes != tc.probes {
 				t.Fatalf("status %+v, error %v, order reads %d, probes %d", got, err, orderReads, probes)
 			}

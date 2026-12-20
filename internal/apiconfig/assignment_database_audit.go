@@ -13,6 +13,7 @@ import (
 	"errors"
 	"time"
 
+	cnpgkube "github.com/PRO-Robotech/iori/internal/cnpgmetrics/kube"
 	"github.com/PRO-Robotech/iori/internal/dbordereffect"
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
@@ -205,6 +206,20 @@ func (r *assignmentDatabaseOrderAuditReader) bind(lifetime context.Context, runt
 		})
 		if err != nil {
 			return err
+		}
+		if cnpg.TenantMetrics {
+			if r.itemReader.Username != cnpgkube.ReaderUsername {
+				return dborderowner.ErrDenied
+			}
+			ownership, err := cnpgkube.NewOwnershipReader(cnpgkube.OwnershipReaderConfig{
+				Origin: cnpg.Writer.Origin, CAFile: cnpg.Writer.CAFile, Roots: cnpg.Writer.RootCAs,
+				ServerSPKI: cnpg.Writer.ServerSPKISHA256, ReaderUID: r.itemReader.UID,
+				Credentials: credentials, Timeout: min(r.timeout, dborderowner.DatabaseProviderProbeLifetime),
+			})
+			if err != nil {
+				return err
+			}
+			cnpg.ReadCNPGMetricsOwnership = bindAssignmentDatabaseRead(lifetime, ownership.Observe)
 		}
 		cnpg.Observer.ReadItem = bindAssignmentDatabaseRead(lifetime, items)
 		cnpg.Observer.VerifyNamespace = cnpg.Writer.VerifyNamespace

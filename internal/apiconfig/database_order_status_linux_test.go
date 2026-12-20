@@ -21,6 +21,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/PRO-Robotech/iori/internal/cnpgmetrics/contract"
 	"github.com/PRO-Robotech/iori/internal/databaseidentity"
 	"github.com/PRO-Robotech/iori/internal/dborderbridge"
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
@@ -66,6 +67,7 @@ func TestDatabaseOrderStatusUsesExistingAPICredentialAndAnIsolatedRoute(t *testi
 	check := func(context.Context) (time.Time, error) { return time.Time{}, dborderowner.ErrUnavailable }
 	var reads atomic.Int32
 	var corrupt atomic.Bool
+	var staleMetrics atomic.Bool
 	cfg := NativeDatabaseInstallationDirectory{
 		InstallationID: scope.InstallationID,
 		Provider: NativeDatabaseProviderRuntime{VaultAudience: f.session.VaultAudience,
@@ -93,6 +95,17 @@ func TestDatabaseOrderStatusUsesExistingAPICredentialAndAnIsolatedRoute(t *testi
 				ObservedAt: now, FreshUntil: now.Add(time.Second)}
 			if corrupt.Load() {
 				fact.Basis.SourceID = "db-" + strings.Repeat("c", 64)
+			}
+			if dborderstatus.CNPGMetricsRequested(ctx) {
+				const cluster = "iori-fedcba987654321001234567-pg"
+				proofTime := now
+				if staleMetrics.Load() {
+					proofTime = now.Add(-time.Second)
+				}
+				fact.CNPGMetrics = &contract.Ownership{ClusterID: "fixture", ClusterName: cluster,
+					ClusterUID: "00000000-0000-4000-8000-000000000011", DatabaseUID: "00000000-0000-4000-8000-000000000012",
+					PodName: cluster + "-1", PodUID: "00000000-0000-4000-8000-000000000013",
+					Since: now.Add(-time.Minute), ObservedAt: proofTime, FreshUntil: fact.FreshUntil}
 			}
 			return fact, ctx.Err()
 		},
@@ -194,5 +207,14 @@ func TestDatabaseOrderStatusUsesExistingAPICredentialAndAnIsolatedRoute(t *testi
 	corrupt.Store(true)
 	if _, err := read(t.Context(), basis); !errors.Is(err, ownerhttp.ErrUnavailable) || reads.Load() != 2 {
 		t.Fatalf("mismatched owner observation became public: %v %d", err, reads.Load())
+	}
+	corrupt.Store(false)
+	got, err := dborderstatus.ReadCNPGMetrics(t.Context(), read, basis)
+	if err != nil || got.CNPGMetrics == nil || got.CNPGMetrics.PodUID != "00000000-0000-4000-8000-000000000013" || reads.Load() != 3 {
+		t.Fatalf("opt-in proof lost on the installed status transport: %+v, %v", got.CNPGMetrics, err)
+	}
+	staleMetrics.Store(true)
+	if _, err := dborderstatus.ReadCNPGMetrics(t.Context(), read, basis); !errors.Is(err, ownerhttp.ErrUnavailable) || reads.Load() != 4 {
+		t.Fatalf("cached ownership accepted as a new read: %v %d", err, reads.Load())
 	}
 }

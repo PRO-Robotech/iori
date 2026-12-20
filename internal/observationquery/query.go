@@ -16,6 +16,7 @@ import (
 
 	"github.com/PRO-Robotech/corelib/httpbody"
 	"github.com/PRO-Robotech/iori/internal/appmetrics"
+	"github.com/PRO-Robotech/iori/internal/cnpgmetrics"
 	"github.com/PRO-Robotech/iori/internal/ingresslogs"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/observationregistry"
@@ -78,6 +79,13 @@ func (h *queryHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case metricsPath:
 		backend = endpoint{"http://vmsingle-iori-observability.prt-observability.svc:8428" + metricsPath,
 			"application/json", appmetrics.ValidateQueryForm}
+	case cnpgmetrics.QueryPath:
+		if !jwsv1.ValidID(h.workloadCluster) {
+			http.NotFound(w, r)
+			return
+		}
+		backend = endpoint{url: "http://vmsingle-iori-observability.prt-observability.svc:8428" + cnpgmetrics.ExportPath,
+			reply: cnpgmetrics.StreamType}
 	case workloadusage.QueryPath:
 		if !jwsv1.ValidID(h.workloadCluster) {
 			http.NotFound(w, r)
@@ -118,8 +126,14 @@ func (h *queryHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusBadRequest)
 		return
 	}
-	if r.RequestURI == workloadusage.QueryPath {
-		h.serveWorkloadUsage(w, r, backend, form)
+	switch r.RequestURI {
+	case workloadusage.QueryPath:
+		export, ok := workloadusage.VictoriaForm(form, h.workloadCluster, time.Now())
+		h.serveMetricsExport(w, r, backend, export, ok, workloadusage.MaxReplyBytes)
+		return
+	case cnpgmetrics.QueryPath:
+		export, ok := cnpgmetrics.VictoriaForm(form, h.workloadCluster, time.Now())
+		h.serveMetricsExport(w, r, backend, export, ok, cnpgmetrics.MaxReplyBytes)
 		return
 	}
 	address, maxReply := backend.validate(form, time.Now())
@@ -171,8 +185,7 @@ func (h *queryHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.reply(w, request, backend.reply, maxReply)
 }
 
-func (h *queryHandler) serveWorkloadUsage(w http.ResponseWriter, r *http.Request, backend endpoint, form url.Values) {
-	export, ok := workloadusage.VictoriaForm(form, h.workloadCluster, time.Now())
+func (h *queryHandler) serveMetricsExport(w http.ResponseWriter, r *http.Request, backend endpoint, export url.Values, ok bool, maxReply int64) {
 	if !ok {
 		fail(w, http.StatusBadRequest)
 		return
@@ -184,7 +197,7 @@ func (h *queryHandler) serveWorkloadUsage(w http.ResponseWriter, r *http.Request
 	}
 	request.Header.Set("Content-Type", formType)
 	request.Header.Set("Accept", backend.reply)
-	h.reply(w, request, backend.reply, workloadusage.MaxReplyBytes)
+	h.reply(w, request, backend.reply, maxReply)
 }
 
 func (h *queryHandler) reply(w http.ResponseWriter, request *http.Request, replyType string, maxReply int64) {

@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/PRO-Robotech/iori/internal/cnpgmetrics/contract"
 	"github.com/PRO-Robotech/iori/internal/databaseidentity"
 )
 
@@ -34,6 +35,28 @@ func TestOwnerStatusWireBindsExactRequestAndFreshEvidence(t *testing.T) {
 	var decoded OwnerStatusReply
 	if err != nil || !DecodeOwnerStatusPacket(data, &decoded) || !decoded.Valid(request) {
 		t.Fatalf("rejected scoped evidence: %v", err)
+	}
+
+	const cluster = "iori-fedcba987654321001234567-pg"
+	proof := contract.Ownership{
+		ClusterID: "test-cluster", ClusterName: cluster, PodName: cluster + "-1",
+		ClusterUID: "00000000-0000-4000-8000-000000000011", DatabaseUID: "00000000-0000-4000-8000-000000000012",
+		PodUID: "00000000-0000-4000-8000-000000000013",
+		Since:  now.Add(-time.Minute), ObservedAt: now.Add(-2 * time.Second), FreshUntil: now.Add(time.Second),
+	}
+	reply.Observation.CNPGMetrics = &proof
+	if reply.Valid(request) {
+		t.Fatal("ordinary status accepted an unsolicited ownership proof")
+	}
+	requested := request
+	requested.IncludeCNPGMetrics = true
+	reply.Request = requested
+	if !reply.Valid(requested) {
+		t.Fatal("status rejected its requested and current ownership proof")
+	}
+	proof.FreshUntil = now.Add(2 * time.Second)
+	if reply.Valid(requested) {
+		t.Fatal("proof outlived status authority")
 	}
 
 	for _, tc := range []struct {
