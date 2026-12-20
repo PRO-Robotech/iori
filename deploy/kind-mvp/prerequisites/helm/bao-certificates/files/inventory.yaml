@@ -474,6 +474,16 @@ prt-iori:
       authority: iori-postgres
       usage: client auth
       commonName: iori_db_order_lease_manager
+    iori-postgres-db-order-qualification:
+      certificateName: tls-iori-qualification-to-postgres-client
+      authority: iori-postgres
+      usage: client auth
+      commonName: iori_database_qualification
+    iori-postgres-db-order-qualification-directory:
+      certificateName: tls-iori-qualification-directory-to-postgres-client
+      authority: iori-postgres
+      usage: client auth
+      commonName: iori_database_qualification_directory
     kaname-internal:
       certificateName: tls-iori-bootstrap-to-kaname-client
       authority: kaname-internal

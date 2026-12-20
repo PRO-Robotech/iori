@@ -21,6 +21,8 @@
   "iori-postgres-db-order-installer" "tls-iori-database-installer-to-postgres-client"
   "iori-postgres-db-order-lease" "tls-iori-database-lease-to-postgres-client"
   "iori-postgres-db-order-lease-manager" "tls-iori-database-lease-manager-to-postgres-client"
+  "iori-postgres-db-order-qualification" "tls-iori-qualification-to-postgres-client"
+  "iori-postgres-db-order-qualification-directory" "tls-iori-qualification-directory-to-postgres-client"
   "iori-postgres-db-order-reader" "tls-iori-database-reader-to-postgres-client"
   "iori-postgres-migrate" "tls-iori-migrator-to-postgres-client"
   "iori-postgres-replication" "tls-iori-postgres-replication-client"

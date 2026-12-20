@@ -109,8 +109,9 @@ class CNPGMutualTLS(fixture.ProxyRenderTests):
 
         inventory_path = PREREQUISITES / "helm/bao-certificates/files/inventory.yaml"
         inventory = yaml.safe_load(inventory_path.read_text())[fixture.NAMESPACE]["certificates"]
-        postgres_clients = {item["commonName"] for item in inventory.values()
-                            if item["authority"] == RELEASE and item["usage"] == "client auth"}
+        unified_only = {"iori-postgres-db-order-qualification", "iori-postgres-db-order-qualification-directory"}
+        postgres_clients = {item["commonName"] for role, item in inventory.items()
+                            if item["authority"] == RELEASE and item["usage"] == "client auth" and role not in unified_only}
         managed = {role["name"]: role for role in spec["managed"]["roles"]}
         component_subjects = {subject for subject, _ in fixture.POSTGRES_COMPONENT_LOGINS.values()}
         component_logins = {user for _, users in fixture.POSTGRES_COMPONENT_LOGINS.values() for user in users}

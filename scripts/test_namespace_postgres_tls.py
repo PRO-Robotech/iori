@@ -17,7 +17,8 @@ def prepare_order_role_tls(openssl, data, postgresql):
     issue("req", "-x509", "-newkey", "ed25519", "-noenc", "-days", "1", "-subj", "/CN=iori-order-test-ca",
           "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign,cRLSign",
           "-keyout", "ca.key", "-out", "ca.crt")
-    for name, purpose in (("localhost", "serverAuth"), ("iori_controller", "clientAuth"), ("iori_proxy", "clientAuth")):
+    clients = ("iori_controller", "iori_proxy", "iori_database_qualification", "iori_database_qualification_directory")
+    for name, purpose in (("localhost", "serverAuth"), *((client, "clientAuth") for client in clients)):
         extensions = ["basicConstraints=critical,CA:FALSE", "keyUsage=critical,digitalSignature",
                       f"extendedKeyUsage={purpose}"]
         if purpose == "serverAuth":
@@ -29,17 +30,25 @@ def prepare_order_role_tls(openssl, data, postgresql):
         issue("x509", "-req", "-in", f"{name}.csr", "-CA", "ca.crt", "-CAkey", "ca.key", "-CAcreateserial",
               "-days", "1", "-extfile", ext_file.name, "-out", f"{name}.crt")
 
-    hba = ["local all postgres trust"]
-    hba.extend(re.sub(r"\$\{podselector:[^}]+\}", "127.0.0.1/32", line) for line in postgresql["pg_hba"])
-    (data / "pg_hba.conf").write_text("\n".join(hba) + "\n")
-    (data / "pg_ident.conf").write_text("\n".join(postgresql["pg_ident"]) + "\n")
+    write_order_role_tls_rules(data, postgresql)
     with (data / "postgresql.conf").open("a") as config:
         config.write("\nssl = on\nssl_ca_file = 'tls/ca.crt'\nssl_cert_file = 'tls/localhost.crt'\n"
                      "ssl_key_file = 'tls/localhost.key'\n")
     return tls
 
 
-def assert_order_role_tls(test, admin, psql, port, tls, env):
+def write_order_role_tls_rules(data, postgresql, *, controller_only=False):
+    # Put proxy Pods on a distinct address while the fixture acts as controller.
+    hba = ["local all postgres trust"]
+    for line in postgresql["pg_hba"]:
+        if controller_only:
+            line = line.replace("${podselector:iori-proxy}", "127.0.0.2/32")
+        hba.append(re.sub(r"\$\{podselector:[^}]+\}", "127.0.0.1/32", line))
+    (data / "pg_hba.conf").write_text("\n".join(hba) + "\n")
+    (data / "pg_ident.conf").write_text("\n".join(postgresql["pg_ident"]) + "\n")
+
+
+def assert_order_role_tls(test, admin, psql, port, tls, env, switch_to_qualification):
     def connect(role, statement, certificate, *, rejection=None, sslmode="verify-full"):
         credentials = {"PGSSLCERTMODE": "disable"}
         if certificate:
@@ -139,3 +148,20 @@ def assert_order_role_tls(test, admin, psql, port, tls, env):
     ):
         with test.subTest(role=role, certificate=certificate, sslmode=mode):
             connect(role, auth_query, certificate, sslmode=mode, rejection=rejection)
+
+    switch_to_qualification()
+    directory_cert = "iori_database_qualification_directory"
+    qualification_cert = "iori_database_qualification"
+    lookup = f"SELECT outcome, qualifier_name FROM iori_db_order.lookup_scope_directory({scope});"
+    outcome, qualification = connect(directory, lookup, directory_cert).split("|")
+    test.assertEqual(outcome, "ok")
+    test.assertRegex(qualification, r"^iori_dbo_q_[0-9a-f]{48}$")
+    test.assertEqual(connect(qualification, auth_query, qualification_cert), f"{qualification}|t")
+    test.assertEqual(connect(qualification, "SELECT count(*) FROM iori_db_order.orders;", qualification_cert), "0")
+    for role, certificate in ((qualification, directory_cert), (qualification, "iori_controller"),
+                              (directory, qualification_cert), (directory, "iori_proxy"),
+                              (writer, qualification_cert), (writer, directory_cert),
+                              (registrar, qualification_cert), (registrar, directory_cert)):
+        with test.subTest(role=role, certificate=certificate):
+            connect(role, auth_query, certificate, rejection=certificate_rejected)
+    connect(qualification, auth_query, None, sslmode="disable", rejection=hba_rejected)

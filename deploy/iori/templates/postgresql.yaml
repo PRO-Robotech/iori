@@ -136,6 +136,12 @@
     {{- $ident = append $ident (printf "%s %s /^iori_dbo_%s_[0-9a-f]{48}$" $map $cn (index $side 2)) }}
   {{- end }}
 {{- end }}
+{{- if include "iori.databaseOrderQualificationInstalled" $ }}
+  {{- $componentHBA = append $componentHBA "hostssl iori +iori_db_order_qualification ${podselector:iori-controller} cert map=iori_database_qualification" }}
+  {{- $componentHBA = append $componentHBA "hostssl iori iori_db_order_scope_directory ${podselector:iori-controller} cert map=iori_database_qualification_directory" }}
+  {{- $ident = append $ident "iori_database_qualification iori_database_qualification /^iori_dbo_q_[0-9a-f]{48}$" }}
+  {{- $ident = append $ident "iori_database_qualification_directory iori_database_qualification_directory iori_db_order_scope_directory" }}
+{{- end }}
 {{- if $leaseSigner }}
   {{- $name := "iori-openbao-binding-lease" }}
   {{- $labels := dict "app.kubernetes.io/name" $name "app.kubernetes.io/instance" $.Release.Name }}

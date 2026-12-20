@@ -23,7 +23,7 @@ from unittest.mock import patch
 import yaml
 
 import release_namespace_charts as charts
-from test_namespace_postgres_tls import assert_order_role_tls, prepare_order_role_tls
+from test_namespace_postgres_tls import assert_order_role_tls, prepare_order_role_tls, write_order_role_tls_rules
 
 SOURCE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SOURCE / "deploy/iori/tests"))
@@ -160,6 +160,7 @@ class NamespaceChartTests(unittest.TestCase):
         }}
         database_roles = [*iori_roles, "d5-lease-client", "d5-lease-server", "d5-signer-wal",
                           "iori-controller-database-provider-server", "iori-postgres-db-order-lease",
+                          "iori-postgres-db-order-qualification", "iori-postgres-db-order-qualification-directory",
                           "iori-proxy-to-database-binding-lease-client", "iori-proxy-to-database-data-lease-client",
                           "iori-proxy-to-database-metadata-client", "iori-proxy-to-database-target-client",
                           "iori-proxy-to-kaname-registration-client"]
@@ -648,7 +649,7 @@ class NamespaceChartTests(unittest.TestCase):
 
         database_certificates = self.database_inventory["prt-iori"]["certificates"]
         self.assert_issued_certificates(docs, database_certificates)
-        self.assertEqual(len(database_certificates), 46)
+        self.assertEqual(len(database_certificates), 48)
         verify, = docs["Job", "bao-certificates-verify"]["spec"]["template"]["spec"]["containers"]
         self.assertEqual(verify["args"], ["verify-bao-certificates", "prt-iori", "iori-database",
                                           sha256("\n".join(sorted(database_certificates)).encode()).hexdigest()])
@@ -879,7 +880,7 @@ class NamespaceChartTests(unittest.TestCase):
         full = self.full_inventory["prt-iori"]["certificates"]
         self.assertLess(profile.keys(), database.keys())
         self.assertLess(database.keys(), full.keys())
-        self.assertEqual(len(database) - len(profile), 10)
+        self.assertEqual(len(database) - len(profile), 12)
         self.assertEqual(full.keys() - database.keys(), {
             "controller-owner-control", "controller-plan-owner",
             "d5-manager-wal", "d5-mount-read", "d5-reference-api-client",
@@ -1000,6 +1001,79 @@ class NamespaceChartTests(unittest.TestCase):
             with self.subTest(change=change):
                 docs[CNPG_NAMESPACE_PATH] = namespace | change
                 self.render("iori", values=values, error="Namespace prt-cnpg")
+
+    def render_database_qualification(self, values):
+        public = install_pki(self.server.documents, self.database_inventory)
+        public["metadata"]["annotations"]["iori.pro-robotech.io/certificate-profile"] = "iori-database"
+        return self.render("iori", values=values | {
+            "certificateProfile": "iori-database", "openBaoBindingLease": {"enabled": True},
+        })
+
+    def test_iori_database_qualification_mounts_separate_postgres_clients(self):
+        values = self.iori_inputs()
+        base = self.render("iori", values=values)
+        docs = self.render_database_qualification(values)
+        material = ("ConfigMap", "iori-controller-qualification-postgres")
+        self.assertNotIn(material, base)
+        self.assertTrue(docs[material]["immutable"])
+        mount = "/var/run/iori/database-qualification"
+        host = "iori-postgres-rw.prt-iori.svc:5432/iori?sslmode=verify-full"
+        self.assertEqual(docs[material]["data"], {
+            source: f"postgresql://{role}@{host}&sslcert={mount}/{identity}.crt&sslkey={mount}/{identity}.key"
+            for source, role, identity in (
+                ("qualification.dsn", "iori_db_order_qualification", "qualification"),
+                ("qualification-directory.dsn", "iori_db_order_scope_directory", "directory"),
+            )
+        })
+        q_roles = {
+            "iori-postgres-db-order-qualification": ("tls-iori-qualification-to-postgres-client",
+                                                     "iori_database_qualification", "qualification"),
+            "iori-postgres-db-order-qualification-directory": ("tls-iori-qualification-directory-to-postgres-client",
+                                                               "iori_database_qualification_directory", "directory"),
+        }
+        postgres = docs["Cluster", "iori-postgres"]["spec"]["postgresql"]
+        base_postgres = base["Cluster", "iori-postgres"]["spec"]["postgresql"]
+        self.assertFalse(any("qualification" in line for line in base_postgres["pg_hba"]))
+        self.assertEqual([line for line in postgres["pg_hba"] if "qualification" in line], [
+            "hostssl iori +iori_db_order_qualification ${podselector:iori-controller} cert map=iori_database_qualification",
+            "hostssl iori iori_db_order_scope_directory ${podselector:iori-controller} cert map=iori_database_qualification_directory",
+        ])
+        self.assertEqual([line for line in postgres["pg_ident"] if "qualification" in line], [
+            "iori_database_qualification iori_database_qualification /^iori_dbo_q_[0-9a-f]{48}$",
+            "iori_database_qualification_directory iori_database_qualification_directory iori_db_order_scope_directory",
+        ])
+        self.assertEqual(docs["NetworkPolicy", "iori-controller"], base["NetworkPolicy", "iori-controller"])
+        for key, document in base.items():
+            if key[0] in {"Role", "RoleBinding", "ClusterRole", "ClusterRoleBinding"} and key[1].startswith("iori-controller"):
+                self.assertEqual(docs[key], document)
+
+        controller = docs["Deployment", "iori-controller"]["spec"]["template"]["spec"]
+        container, = controller["containers"]
+        self.assertIn({"name": "database-qualification", "mountPath": mount, "readOnly": True}, container["volumeMounts"])
+        volume, = [entry["projected"] for entry in controller["volumes"] if entry["name"] == "database-qualification"]
+        self.assertEqual(volume["defaultMode"], 0o440)
+        self.assertEqual([source["configMap"] for source in volume["sources"] if "configMap" in source], [
+            {"name": material[1], "items": [{"key": key, "path": key} for key in docs[material]["data"]]},
+            {"name": "trust-iori-postgres-anchor", "items": [{"key": "ca.crt", "path": "ca.crt"}]},
+        ])
+        secrets = applications.secret_sources(controller, "database-qualification")
+        self.assertEqual(secrets, {
+            secret: [{"key": "tls.crt", "path": f"{identity}.crt"}, {"key": "tls.key", "path": f"{identity}.key"}]
+            for secret, _, identity in q_roles.values()
+        })
+        verifier = docs["Job", "bao-certificates-verify"]["spec"]["template"]["spec"]
+        verified = applications.secret_sources(verifier, "certificates")
+        for role, (secret, common_name, _) in q_roles.items():
+            issuer = "bao-" + role
+            self.assertNotIn(("Certificate", secret), base)
+            cert = docs["Certificate", secret]["spec"]
+            self.assertEqual((cert["secretName"], cert["commonName"], cert["usages"]),
+                             (secret, common_name, ["digital signature", "client auth"]))
+            self.assertEqual(cert["issuerRef"], {"group": "cert-manager.io", "kind": "Issuer", "name": issuer})
+            request = docs["Issuer", issuer]["spec"]["vault"]
+            self.assertEqual(request["path"], "pki-iori-postgres/sign/" + role)
+            self.assertEqual(request["auth"]["kubernetes"]["serviceAccountRef"]["name"], issuer)
+            self.assertEqual(verified[secret], [{"key": "tls.crt", "path": role + ".crt"}])
 
     def assert_database_order_genesis(self, docs):
         cluster = docs["Cluster", "iori-postgres"]["spec"]
@@ -1187,11 +1261,14 @@ class NamespaceChartTests(unittest.TestCase):
 
     @unittest.skipUnless(os.environ.get("IORI_TEST_POSTGRES_BIN"), "requires an isolated PostgreSQL 18 binary directory")
     def test_iori_order_sql_on_postgres(self):
-        docs = self.render("iori", values=self.iori_inputs())
+        values = self.iori_inputs()
+        docs = self.render("iori", values=values)
         self.assert_database_order_genesis(docs)
         cluster = docs["Cluster", "iori-postgres"]["spec"]
         init = cluster["bootstrap"]["initdb"]
-        sql = docs["ConfigMap", "iori-db-order-bootstrap"]["data"]["application.sql"]
+        database = self.render_database_qualification(values)
+        sql = database["ConfigMap", "iori-db-order-bootstrap"]["data"]["application.sql"]
+        self.assertEqual(sql, docs["ConfigMap", "iori-db-order-bootstrap"]["data"]["application.sql"])
         binaries = Path(os.environ["IORI_TEST_POSTGRES_BIN"]).resolve(strict=True)
         directory = Path(self.work.name) / "postgres"
         directory.mkdir(mode=0o700)
@@ -1229,12 +1306,15 @@ class NamespaceChartTests(unittest.TestCase):
 
         def stop():
             if (data / "postmaster.pid").is_file():
-                run("pg_ctl", "-D", data, "-m", "immediate", "-w", "-t", "20", "stop")
+                run("pg_ctl", "-D", data, "-m", "fast", "-w", "-t", "20", "stop")
+
+        def start():
+            run("pg_ctl", "-D", data, "-l", directory / "postgres.log", "-w", "-t", "20", "start",
+                "-o", f"-c listen_addresses={listen} -c port={port} -c unix_socket_permissions=0700 "
+                      f"-k {quote(str(directory))}")
 
         self.addCleanup(stop)
-        run("pg_ctl", "-D", data, "-l", directory / "postgres.log", "-w", "-t", "20", "start",
-            "-o", f"-c listen_addresses={listen} -c port={port} -c unix_socket_permissions=0700 "
-                  f"-k {quote(str(directory))}")
+        start()
 
         def query(statement, database="iori", *, expected_error=None):
             return run(psql, "-XwqAt", "-h", directory, "-p", port, "-U", "postgres", "-d", database,
@@ -1364,7 +1444,14 @@ class NamespaceChartTests(unittest.TestCase):
         with self.subTest("database order client certificates"):
             if not openssl:
                 self.skipTest("requires OpenSSL to issue temporary PostgreSQL test certificates")
-            assert_order_role_tls(self, query, psql, port, tls, env)
+
+            def switch_to_qualification():
+                stop()
+                postgres = database["Cluster", "iori-postgres"]["spec"]["postgresql"]
+                write_order_role_tls_rules(data, postgres, controller_only=True)
+                start()
+
+            assert_order_role_tls(self, query, psql, port, tls, env, switch_to_qualification)
 
     def test_iori_rejects_unified_carrier_input_drift(self):
         values = self.iori_inputs()

@@ -31,6 +31,7 @@
 {{- $roles := include "iori.certificates.ioriBaseRoles" . | mustFromJson -}}
 {{- range $role := list "d5-lease-client" "d5-lease-server" "d5-signer-wal"
       "iori-controller-database-provider-server" "iori-postgres-db-order-lease"
+      "iori-postgres-db-order-qualification" "iori-postgres-db-order-qualification-directory"
       "iori-proxy-to-database-binding-lease-client" "iori-proxy-to-database-data-lease-client"
       "iori-proxy-to-database-metadata-client" "iori-proxy-to-database-target-client"
       "iori-proxy-to-kaname-registration-client" -}}

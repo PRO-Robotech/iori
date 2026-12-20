@@ -12,6 +12,7 @@
 {{- $kubeMount := "/var/run/iori/kubernetes" -}}
 {{- $journalMount := "/var/run/iori/workload-journal" -}}
 {{- $planJournalMount := "/var/run/iori/workload-plan-journal" -}}
+{{- $qualificationMount := "/var/run/iori/database-qualification" -}}
 {{- if not (and (regexMatch `^[^@[:space:]]+@sha256:[a-f0-9]{64}$` $profile.image)
                  (regexMatch `^[a-f0-9]{40}$` $profile.sourceRevision)) }}
   {{- fail "assignmentController requires a digest-pinned controller image and source revision" }}
@@ -173,6 +174,10 @@
   {{- $journalConnections = include "iori.assignmentBaoJournal" (dict "root" . "fenceMount" $journalMount
         "planMount" $planJournalMount "localPlan" $localWorkloadPlan) | fromJson -}}
 {{- end -}}
+{{- $qualificationSQL := include "iori.databaseOrderQualificationInstalled" . -}}
+{{- if and $qualificationSQL (not $databaseOfferReader) -}}
+  {{- fail "database order qualification requires the installed database order registry" -}}
+{{- end -}}
 {{- $bindRuntimeClass := and $nativeCreate .Values.nativeWorkloadRuntimeClass -}}
 {{- if and $prepareDeliveryMaterial (not $bindRuntimeClass) -}}
   {{- fail "assignmentController localPlan preparation requires nativeWorkloadRuntimeClass for delivery and ACL verification" -}}
@@ -315,6 +320,10 @@ metadata:
   namespace: {{ $.Release.Namespace | quote }}
 immutable: true
 data: {{ . | toYaml | nindent 2 }}
+{{- end }}
+{{- if $qualificationSQL }}
+---
+{{ include "iori.databaseOrderQualificationConnections" (dict "root" . "mount" $qualificationMount) }}
 {{- end }}
 {{- if not $coldStart }}
 ---
@@ -733,6 +742,9 @@ spec:
             {{- end }}
             {{- end }}
             - {name: controller-kubernetes, mountPath: {{ $kubeMount | quote }}, readOnly: true}
+            {{- if $qualificationSQL }}
+            - {name: database-qualification, mountPath: {{ $qualificationMount | quote }}, readOnly: true}
+            {{- end }}
             {{- if $managedHTTPS.auditClaim }}
             - {name: managed-https-audit, mountPath: {{ $managedHTTPS.auditMount | quote }}, readOnly: true}
             {{- end }}
@@ -766,6 +778,9 @@ spec:
         {{- if $localWorkloadPlan }}
         {{- include "iori.assignmentBaoJournalVolume" (dict "root" . "name" "workload-plan-journal" "dsn" "plan.dsn") | nindent 8 }}
         {{- end }}
+        {{- end }}
+        {{- if $qualificationSQL }}
+        {{- include "iori.databaseOrderQualificationVolume" . | nindent 8 }}
         {{- end }}
         - name: controller-kubernetes
           projected:
