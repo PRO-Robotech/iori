@@ -33,6 +33,9 @@ type config struct {
 var bearerToken = regexp.MustCompile(`^[A-Za-z0-9._~+/-]+={0,2}$`)
 
 func loadConfig() (config, error) {
+	if bindingProvided("MIGRATION_DATABASE_URL") || bindingProvided("MIGRATION_DATABASE_CA") {
+		return config{}, errors.New("the HTTP service cannot receive migration credentials")
+	}
 	marker, err := readBinding("APP_MARKER", 128, true)
 	if err != nil {
 		return config{}, err
@@ -59,6 +62,9 @@ func loadConfig() (config, error) {
 	if err != nil {
 		return config{}, err
 	}
+	if pool.ConnConfig.User != "iori_example_app" {
+		return config{}, errors.New("DATABASE_URL must select the application runtime login")
+	}
 	port := os.Getenv("PORT")
 	if port == "" {
 		port = "8080"
@@ -67,6 +73,12 @@ func loadConfig() (config, error) {
 		return config{}, errors.New("PORT must be a valid TCP port")
 	}
 	return config{marker: marker, secret: sha256.Sum256([]byte(token)), port: port, pool: pool}, nil
+}
+
+func bindingProvided(name string) bool {
+	_, value := os.LookupEnv(name)
+	_, file := os.LookupEnv(name + "_FILE")
+	return value || file
 }
 
 // readBinding accepts the value supplied by the Iori launcher or a plain

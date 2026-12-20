@@ -144,7 +144,7 @@ iori config create --env "$ENV_ID" --name notes-config --values-file "$CONFIG_VA
 iori secret create --env "$ENV_ID" --name notes-writer --values-file "$SECRET_VALUES"
 ```
 
-От имени миграционной роли примените [SQL](../../examples/config-secret-postgres/migrations/001_notes.sql). Например, при настроенном защищённом `PGSERVICE=iori-notes-migration` выполните `psql -X --set=ON_ERROR_STOP=1 --file examples/config-secret-postgres/migrations/001_notes.sql`. Роль `iori_example_app` из привязки имеет `SELECT` и `INSERT` на таблицу заметок. Для рабочих подключений используйте `sslmode=verify-full` и цепочку из `DATABASE_CA`. Параметры доступа к миграционной роли остаются у площадки. [Клиентская настройка TLS CNPG](https://cloudnative-pg.io/docs/1.31/ssl_connections/)
+Пример [«Заметки»](../../examples/config-secret-postgres/README.md#миграция-из-образа-приложения) содержит отдельную команду `notes migrate` в образе приложения. Она подготавливает таблицу и индекс от имени краткосрочного миграционного логина. В рабочем процессе роль `iori_example_app` имеет только `SELECT` и `INSERT` на таблицу заметок. Перед запуском HTTP-компонента требуется успешное завершение миграции. Самостоятельный запуск через Kind пока требует подтверждения выдачи и отзыва миграционного доступа. Для отдельной базы разработки используйте локальный вариант из инструкции примера.
 
 В копии `iori.yaml` укажите `IMAGE_REF`, назначенный HTTPS-маршрут и точные ссылки. `APP_MARKER` берёт `marker` из Config, `APP_WRITE_TOKEN` берёт `write_token` из Secret. Обе привязки базы используют одну опубликованную версию с ключами `dsn` и `ca`. Значения передаются процессу через штатный launcher.
 
