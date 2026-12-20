@@ -133,11 +133,6 @@ func TestDatabasePublicationDirectoryMTLS(t *testing.T) {
 	post(transport, databaseProviderProfilePath, packet, http.StatusForbidden)
 	post(transport, path, append([]byte(`{"version":1,`), packet[1:]...), http.StatusBadRequest)
 	post(transport, path, append(bytes.Clone(packet[:len(packet)-1]), []byte(`,"extra":true}`)...), http.StatusBadRequest)
-	pinned := request
-	pinned.DecisionID = base.DecisionID
-	post(transport, path, directoryWireJSON(t, pinned), http.StatusOK)
-	pinned.DecisionID = uuid.NewString()
-	post(transport, path, directoryWireJSON(t, pinned), http.StatusServiceUnavailable)
 	if raw, status, err := publicationRawClient(t, transport, path).PostAuthorizedStatus(ctx, packet, "fixture"); err != nil ||
 		status != http.StatusForbidden || len(raw) != 0 {
 		t.Fatalf("accepted bearer authorization: %d, %v", status, err)
@@ -162,6 +157,15 @@ func TestDatabasePublicationDirectoryMTLS(t *testing.T) {
 	if err != nil || newFact.Publication != first.Publication || newFact.Assignment.WriterSessionID == assignment.WriterSessionID ||
 		newFact.Assignment.WALGeneration != second.Assignment.WALGeneration+1 {
 		t.Fatalf("replacement writer reused an old confirmation: %+v, %v", newFact.Assignment, err)
+	}
+	// Only an authenticated read of the admitted order can check the decision.
+	pinned := request
+	pinned.DecisionID = base.DecisionID
+	post(transport, path, directoryWireJSON(t, pinned), http.StatusOK)
+	pinned.DecisionID = uuid.NewString()
+	post(transport, path, directoryWireJSON(t, pinned), http.StatusServiceUnavailable)
+	if reads.Load() != 5 {
+		t.Fatalf("expected the replacement writer and two independent decision reads, got %d", reads.Load())
 	}
 }
 
