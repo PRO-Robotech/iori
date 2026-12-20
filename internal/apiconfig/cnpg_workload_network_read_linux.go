@@ -52,11 +52,7 @@ func (m *cnpgWorkloadNetwork) awaitIngress(ctx context.Context, intent cnpgNetwo
 			}
 		}
 		if !woken {
-			select {
-			case m.wake <- intent.address():
-			default:
-				// Periodic discovery also covers a full wake-up queue.
-			}
+			m.notify(intent.address())
 			woken = true
 		}
 		select {
@@ -93,4 +89,22 @@ func (m *cnpgWorkloadNetwork) readIngress(ctx context.Context, intent cnpgNetwor
 		return none, nil
 	}
 	return cnpgIngressObservation{uid: object.Metadata.UID, version: object.Metadata.ResourceVersion}, nil
+}
+
+// Concurrent replicas share a single address hint. The queue is bounded
+// because a full background pass will also discover a missed notification.
+func (m *cnpgWorkloadNetwork) notify(address store.Address) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.queued == nil {
+		m.queued = make(map[store.Address]bool)
+	}
+	if m.queued[address] {
+		return
+	}
+	select {
+	case m.wake <- address:
+		m.queued[address] = true
+	default:
+	}
 }

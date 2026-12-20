@@ -21,29 +21,38 @@ import (
 
 // A receipt is a discovery hint. The current assignment, fence, approved
 // plan, applied ACL and all database bindings are independently re-read.
+type cnpgNetworkCandidate struct {
+	address   store.Address
+	admission *workloadplans.DeploymentPodAdmission
+}
+
 type cnpgNetworkSource struct {
 	observation *nativeWorkloadObservation
 	network     *cnpgWorkloadNetwork
 }
 
-func (s cnpgNetworkSource) page(ctx context.Context, after store.Address) ([]store.Address, error) {
+func (s cnpgNetworkSource) page(ctx context.Context, after store.Address) ([]cnpgNetworkCandidate, error) {
 	o := s.observation
 	records, err := o.plans.ListAdmittedDeploymentCandidates(ctx, o.installation, o.cluster, o.config.TargetID,
 		s.network.directory.component, o.profile.ID, after)
 	if err != nil {
 		return nil, dborderowner.ErrUnavailable
 	}
-	addresses := make([]store.Address, 0, len(records))
-	for _, record := range records {
-		addresses = append(addresses, record.Selection.Scope.Address)
+	candidates := make([]cnpgNetworkCandidate, 0, len(records))
+	for i := range records {
+		candidates = append(candidates, cnpgNetworkCandidate{address: records[i].Selection.Scope.Address, admission: &records[i]})
 	}
-	return addresses, nil
+	return candidates, nil
 }
 
-func (s cnpgNetworkSource) desired(ctx context.Context, address store.Address) ([]cnpgNetworkIntent, error) {
+func (s cnpgNetworkSource) desired(ctx context.Context, candidate cnpgNetworkCandidate) ([]cnpgNetworkIntent, error) {
 	o := s.observation
-	record, err := o.plans.FindAdmittedDeploymentCandidate(ctx, o.installation, o.cluster, o.config.TargetID,
-		s.network.directory.component, o.profile.ID, address)
+	address, record := candidate.address, candidate.admission
+	var err error
+	if record == nil {
+		record, err = o.plans.FindAdmittedDeploymentCandidate(ctx, o.installation, o.cluster, o.config.TargetID,
+			s.network.directory.component, o.profile.ID, address)
+	}
 	if err != nil || ctx.Err() != nil {
 		return nil, dborderowner.ErrUnavailable
 	}

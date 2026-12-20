@@ -348,6 +348,10 @@ func (k *cnpgNetworkKubernetes) requireGuard(ctx context.Context, token string, 
 	if err := k.readGuard(ctx, token, migration); err != nil {
 		return err
 	}
+	return k.probeGuard(ctx, token)
+}
+
+func (k *cnpgNetworkKubernetes) probeGuard(ctx context.Context, token string) error {
 	id, err := uuid.NewRandom()
 	if err != nil {
 		return dborderowner.ErrUnavailable

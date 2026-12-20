@@ -98,12 +98,15 @@ type cnpgWorkloadNetwork struct {
 	directory databaseMetadataDirectory
 	observe   func(context.Context, referencemeta.DatabaseWorkloadQuery) ([]referencemeta.DatabaseWorkloadBinding, time.Time, error)
 	kube      *cnpgNetworkKubernetes
-	page      func(context.Context, store.Address) ([]store.Address, error)
-	desired   func(context.Context, store.Address) ([]cnpgNetworkIntent, error)
+	page      func(context.Context, store.Address) ([]cnpgNetworkCandidate, error)
+	desired   func(context.Context, cnpgNetworkCandidate) ([]cnpgNetworkIntent, error)
 	verify    func(context.Context, cnpgNetworkIntent) (time.Time, error)
 	mu        sync.Mutex
 	observed  map[string]cnpgIngressObservation
+	known     map[string]cnpgNetworkIntent
+	synced    bool
 	changed   chan struct{}
+	queued    map[store.Address]bool
 	wake      chan store.Address
 	done      chan struct{}
 	stop      func()
