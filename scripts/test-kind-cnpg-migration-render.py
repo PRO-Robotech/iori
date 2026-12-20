@@ -25,8 +25,7 @@ ISSUERS = {
 
 class KindCNPGMigrationRenderTests(database.KindNativeDatabaseRenderTests):
     def test_v3_enrolls_public_issuers_and_installs_guarded_metadata(self):
-        self.publish("prt-openbao", "openbao", "openbao-native-job-public",
-                     {"job-owner.ed25519": database.proof_key("native-job-owner")})
+        self.publish_native_job_key()
         cnpg = self.render_kind_mode()
         self.install_cnpg()
         self.install_openbao()
@@ -60,6 +59,7 @@ class KindCNPGMigrationRenderTests(database.KindNativeDatabaseRenderTests):
                        if kind == "ConfigMap" and "cnpg.json" in doc.get("data", {})]
         self.assertEqual(len(cnpg_config), 3)
         self.assertTrue(all(p["migration"] == expected for p in cnpg_config))
+        self.assert_migration_proof(old, active)
         self.assertEqual({k for k in old if k[0] in {"Deployment", "Job", "Pod"}},
                          {k for k in active if k[0] in {"Deployment", "Job", "Pod"}})
         self.assertEqual(active[readers]["rules"], old[readers]["rules"] + [
@@ -89,6 +89,76 @@ class KindCNPGMigrationRenderTests(database.KindNativeDatabaseRenderTests):
             guards = [active[kind, name] for name in names
                       for kind in ("ValidatingAdmissionPolicy", "ValidatingAdmissionPolicyBinding")]
             (Path(directory) / "migration-guards.json").write_text(json.dumps(guards))
+
+    def assert_migration_proof(self, old, active):
+        def controller_directory(resources):
+            raw, = [doc["data"]["config.json"] for (kind, name), doc in resources.items()
+                    if kind == "ConfigMap" and name.startswith("iori-controller-material-")]
+            return json.loads(raw)["databaseOrderDirectory"]
+
+        before, after = controller_directory(old), controller_directory(active)
+        self.assertNotIn("migrationProof", before)
+        proof = after.pop("migrationProof")
+        self.assertEqual(before, after)
+        mount = "/var/run/iori/controller"
+        self.assertEqual(proof["peer"], {
+            "peerUri": before["peerUri"],
+            "peerSpkiSha256File": "/var/run/iori/public-pins/iori-proxy-internal-client.spki.sha256",
+        })
+        self.assertEqual(proof["approvalPeer"], {
+            "peerUri": before["statusPeer"]["peerUri"],
+            "peerSpkiSha256File": "/var/run/iori/public-pins/iori-api-to-proxy-client.spki.sha256",
+        })
+        self.assertEqual(proof["kaname"]["descriptorFile"], f"{mount}/migration-kaname-api.pb")
+        for config, role in ((proof["kaname"]["registration"], "registration"), (proof["iam"], "iam")):
+            self.assertEqual(config, {
+                "address": "kaname-internal.prt-kaname.svc.cluster.local:9091",
+                "peerUri": "spiffe://kaname.local/ns/prt-kaname/sa/kaname",
+                "tls": {"caFile": f"{mount}/migration-kaname-ca.crt", "certificateFile": f"{mount}/migration-{role}.crt",
+                        "keyFile": f"{mount}/migration-{role}.key"},
+            })
+        api_config = json.loads(active["ConfigMap", "iori-api-config"]["data"]["config.json"])
+        authority = api_config["runtime"]["kanameAuthorities"]
+        self.assertEqual(proof["kaname"]["descriptorSha256"], authority["descriptorSha256"])
+        self.assertEqual(proof["kaname"]["sourceRevision"], authority["sourceRevision"])
+        receipt = self.server.documents["/api/v1/namespaces/prt-kaname/configmaps/kaname-publication-receipt"]
+        origin = json.loads(receipt["data"]["receipt.json"])["origin"]
+        self.assertEqual(proof["model"], {"Revision": str(origin["revision"]), "Digest": origin["digest"]})
+        old_deploy = old["Deployment", "iori-controller"]["spec"]["template"]["spec"]
+        new_deploy = active["Deployment", "iori-controller"]["spec"]["template"]["spec"]
+        def projected_material(pod):
+            volume, = [v for v in pod["volumes"] if v["name"] == "material"]
+            return volume["projected"]["sources"]
+
+        previous_material = projected_material(old_deploy)
+        sources = [s for s in projected_material(new_deploy) if s not in previous_material]
+        self.assertEqual([s["secret"] for s in sources if "secret" in s], [
+            {"name": "tls-d5-reference-kaname", "items": [{"key": "tls.crt", "path": "migration-iam.crt"},
+                                                       {"key": "tls.key", "path": "migration-iam.key"}]},
+            {"name": "tls-iori-registration-to-kaname-client", "items": [{"key": "tls.crt", "path": "migration-registration.crt"},
+                                                                       {"key": "tls.key", "path": "migration-registration.key"}]},
+        ])
+        self.assertIn({"configMap": {"name": "trust-kaname-server", "items": [
+            {"key": "ca.crt", "path": "migration-kaname-ca.crt"}]}}, sources)
+        self.assertIn({"configMap": {"name": "iori-api-config", "items": [
+            {"key": "kaname-api.pb", "path": "migration-kaname-api.pb"}]}}, sources)
+        pin_volume, = [v["configMap"] for v in new_deploy["volumes"] if v["name"] == "iori-public-pins"]
+        self.assertEqual(pin_volume["name"], "iori-certificates-public")
+        for role in ("peer", "approvalPeer"):
+            name = Path(proof[role]["peerSpkiSha256File"]).name
+            self.assertIn({"key": name, "path": name}, pin_volume["items"])
+        self.assertEqual(new_deploy["containers"][0]["ports"], old_deploy["containers"][0]["ports"])
+        self.assertEqual(new_deploy["initContainers"], old_deploy["initContainers"])
+        self.assertEqual(new_deploy["serviceAccountName"], old_deploy["serviceAccountName"])
+        self.assertEqual(new_deploy["automountServiceAccountToken"], False)
+        old_np = old["NetworkPolicy", "iori-controller"]["spec"]
+        new_np = active["NetworkPolicy", "iori-controller"]["spec"]
+        self.assertEqual(new_np["ingress"], old_np["ingress"])
+        self.assertEqual([p for p in new_np["egress"] if p not in old_np["egress"]], [{
+            "to": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "prt-kaname"}},
+                    "podSelector": {"matchLabels": {"app": "kaname"}}}],
+            "ports": [{"protocol": "TCP", "port": 9091}],
+        }])
 
 
 if __name__ == "__main__":

@@ -248,6 +248,15 @@
   {{- end -}}
   {{- $_ := set $directory "publicationPeer" $databaseV2.publicationPeer -}}
 {{- end -}}
+{{- if hasKey $directory "migrationProof" -}}
+  {{- fail "databaseOrderDirectory.migrationProof is supplied by the installed native CNPG migration profile" -}}
+{{- end -}}
+{{- $migrationProof := include "iori.kindCNPGMigrationProof" (dict "root" . "mount" $mount
+      "status" $databaseStatus "publication" ($directory.publicationPeer | default dict)) | mustFromJson -}}
+{{- if $migrationProof -}}
+  {{- $_ := set $directory "migrationProof" $migrationProof.config -}}
+  {{- $_ := set $baoMaterials "sources" (concat $baoMaterials.sources $migrationProof.sources) -}}
+{{- end -}}
 {{- $controllerKeys := dict -}}
 {{- $nativeJobSigning := and (get (.Values.nativeJobs | default dict) "enabled") (include "iori.nativeJobsEnabled" .) -}}
 {{- if $nativeJobSigning -}}
@@ -295,6 +304,9 @@
   {{- fail "assignmentController requires exact egress peers" }}
 {{- end }}
 {{- $egress := list -}}
+{{- if $migrationProof -}}
+  {{- $egress = append $egress $migrationProof.egress -}}
+{{- end -}}
 {{- range $peer := $profile.egressPeers }}
   {{- if not (and (kindIs "map" $peer) (regexMatch `^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$` $peer.namespace)
                    (kindIs "map" $peer.podLabels) $peer.podLabels (regexMatch `^[1-9][0-9]{0,4}$` (toString $peer.port))
