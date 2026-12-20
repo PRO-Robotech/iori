@@ -15,6 +15,7 @@ import (
 
 	"github.com/PRO-Robotech/iori/internal/cliintent"
 	"github.com/PRO-Robotech/iori/internal/clispec"
+	"github.com/PRO-Robotech/iori/internal/cliwait"
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/spec"
@@ -35,6 +36,7 @@ var (
 
 func parseCopy(cmd *command, flags *commandFlags, args []string) (command, error) {
 	var fromEnv, to, into, name, envName, baseRevision string
+	var plan bool
 	singleStringFlag(flags, "from-env", &fromEnv)
 	singleStringFlag(flags, "to", &to)
 	singleStringFlag(flags, "into", &into)
@@ -45,6 +47,9 @@ func parseCopy(cmd *command, flags *commandFlags, args []string) (command, error
 	singleStringFlag(flags, "intent-file", &cmd.intentFile)
 	singleStringFlag(flags, "out-file", &cmd.outFile)
 	singleStringFlag(flags, "connections", &cmd.copy.connections)
+	singleStringFlag(flags, "confirm-grant", &cmd.firstApplyConfirmation)
+	flags.BoolVar(&plan, "plan", false, "preview first deployment of a new copy")
+	flags.DurationVar(&cmd.timeout, "timeout", cliwait.DefaultTimeout, "first deployment timeout")
 	flags.BoolVar(&cmd.reserveOnly, "reserve-only", false, "return the new resource IDs for Kaname registration")
 	flags.BoolVar(&cmd.copy.reuseImage, "reuse-image", false, "reuse the source image if the destination can use its repository")
 	flags.BoolVar(&cmd.copy.copyCommand, "copy-command", false, "copy source command and args into the private file")
@@ -80,6 +85,13 @@ func parseCopy(cmd *command, flags *commandFlags, args []string) (command, error
 	if cmd.sourceRevision == 0 {
 		return *cmd, flags.argumentError("copy requires an explicit positive --revision")
 	}
+	first := flagWasSet(flags, "plan") || flagWasSet(flags, "confirm-grant")
+	if first {
+		return parseFirstCopy(cmd, flags, plan, to, name)
+	}
+	if flagWasSet(flags, "timeout") {
+		return *cmd, flags.argumentError("--timeout requires copy env with --plan or --confirm-grant")
+	}
 	if baseRevision != "" {
 		cmd.baseRevision = parseRevisionNumber(resourceArgument("revision", baseRevision))
 		if cmd.baseRevision == 0 {
@@ -104,6 +116,29 @@ func parseCopy(cmd *command, flags *commandFlags, args []string) (command, error
 		input.ApplicationID = resourceArgument("app", to)
 	}
 	cmd.reservation, err = ioriclient.PrepareReservation(input)
+	return *cmd, err
+}
+
+func parseFirstCopy(cmd *command, flags *commandFlags, plan bool, to, name string) (command, error) {
+	if cmd.copy.sourceApp != "" || to == "" || name == "" || cmd.timeout < 0 {
+		return *cmd, flags.argumentError("use copy env/SOURCE --revision N --to app/DEST --name NAME with a nonnegative timeout")
+	}
+	for _, flag := range []string{"from-env", "into", "env-name", "if-revision", "intent-file", "out-file", "reserve-only"} {
+		if flagWasSet(flags, flag) {
+			return *cmd, flags.argumentError("a first copy reserves a new environment, keeps its journals and waits for revision 1")
+		}
+	}
+	if err := validateFirstDeploymentConfirmation(flags, plan, cmd.firstApplyConfirmation); err != nil {
+		return *cmd, err
+	}
+	if err := flags.validateOutput(cmd.output, "table", "json"); err != nil {
+		return *cmd, err
+	}
+	cmd.name = "copy first"
+	var err error
+	cmd.reservation, err = ioriclient.PrepareReservation(ioriclient.ReservationInput{
+		ApplicationID: resourceArgument("app", to), Name: name,
+	})
 	return *cmd, err
 }
 

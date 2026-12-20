@@ -95,34 +95,12 @@ func TestFirstApplyManifestAndArguments(t *testing.T) {
 
 func TestFirstApplyThroughAttachedAdminRecoversExactWrites(t *testing.T) {
 	f := newFirstApplyFixture(t)
-	server := newAdminRegistrationTestServer(t, func(w http.ResponseWriter, r *http.Request) { f.serve(w, r, false) })
-	kaname := newAdminRegistrationTestServer(t, func(w http.ResponseWriter, r *http.Request) { f.serve(w, r, true) })
-	fixture := configureDirectKanameProfile(t, kaname)
-	fixture.profile.APIURL, fixture.profile.Audience = server.URL, server.URL
-	fixture.profile.Registration.GrantAccounts = ioriclient.ProjectGrantAccounts{
-		ReaderID: adminProjectReader, ControllerID: adminProjectControl,
-	}
+	profile, signIn := configureFirstDeploymentAdmin(t, f, nil)
 	root := protectedFixtureDir(t)
 	ctx := context.WithValue(t.Context(), adminTunnelWorkspaceKey{}, root)
 	var out, diag bytes.Buffer
 	login := func() string {
-		t.Helper()
-		f.mu.Lock()
-		defer f.mu.Unlock()
-		path, err := credentialPath("default")
-		if err != nil {
-			t.Fatal(err)
-		}
-		f.primary = fixture.save(t, path, fixture.profile, adminProjectUserID, adminProjectAccount, "2", server.URL, fixture.expires)
-		path, err = registrationCredentialPath("default")
-		if err != nil {
-			t.Fatal(err)
-		}
-		native, err := fixture.profile.registrationLoginProfile()
-		if err != nil {
-			t.Fatal(err)
-		}
-		f.registration = fixture.save(t, path, native, adminProjectUserID, adminProjectAccount, "2", kaname.URL, fixture.expires)
+		signIn()
 		return "put first.yaml\n" + firstApplyTestManifest + ".\n"
 	}
 	const choose = "context use --project project/" + adminProjectFixtureID + "\n"
@@ -220,14 +198,14 @@ func TestFirstApplyThroughAttachedAdminRecoversExactWrites(t *testing.T) {
 			return "exit\n"
 		},
 	}}
-	if code := adminSession(ctx, root, fixture.profile, &script, &out, &diag); code != 0 {
+	if code := adminSession(ctx, root, profile, &script, &out, &diag); code != 0 {
 		t.Fatalf("admin console exited with %d", code)
 	}
 	f.mu.Lock()
 	f.newSession = true
 	f.mu.Unlock()
 	reconnect := firstApplyScript{steps: []func() string{login, func() string { return choose + confirmed + "exit\n" }}}
-	if code := adminSession(ctx, root, fixture.profile, &reconnect, &out, &diag); code != 6 ||
+	if code := adminSession(ctx, root, profile, &reconnect, &out, &diag); code != 6 ||
 		!strings.Contains(diag.String(), "NAME_CONFLICT") || count("nameConflict") != 1 {
 		t.Fatalf("new session adopted the occupied name or missed its conflict, exit=%d", code)
 	}
@@ -238,6 +216,36 @@ func TestFirstApplyThroughAttachedAdminRecoversExactWrites(t *testing.T) {
 	}
 	if dirs, err := os.ReadDir(root); err != nil || len(dirs) != 0 {
 		t.Fatal("the console left its private workspace behind")
+	}
+}
+
+func configureFirstDeploymentAdmin(t *testing.T, f *firstApplyFixture, read func(http.ResponseWriter, *http.Request) bool) (profile, func()) {
+	t.Helper()
+	server := newAdminRegistrationTestServer(t, func(w http.ResponseWriter, r *http.Request) { f.serve(w, r, false, read) })
+	kaname := newAdminRegistrationTestServer(t, func(w http.ResponseWriter, r *http.Request) { f.serve(w, r, true, nil) })
+	fixture := configureDirectKanameProfile(t, kaname)
+	fixture.profile.APIURL, fixture.profile.Audience = server.URL, server.URL
+	fixture.profile.Registration.GrantAccounts = ioriclient.ProjectGrantAccounts{
+		ReaderID: adminProjectReader, ControllerID: adminProjectControl,
+	}
+	return fixture.profile, func() {
+		t.Helper()
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		path, err := credentialPath("default")
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.primary = fixture.save(t, path, fixture.profile, adminProjectUserID, adminProjectAccount, "2", server.URL, fixture.expires)
+		path, err = registrationCredentialPath("default")
+		if err != nil {
+			t.Fatal(err)
+		}
+		native, err := fixture.profile.registrationLoginProfile()
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.registration = fixture.save(t, path, native, adminProjectUserID, adminProjectAccount, "2", kaname.URL, fixture.expires)
 	}
 }
 
@@ -304,7 +312,7 @@ func newFirstApplyFixture(t *testing.T) *firstApplyFixture {
 	return f
 }
 
-func (f *firstApplyFixture) serve(w http.ResponseWriter, r *http.Request, registrationOrigin bool) {
+func (f *firstApplyFixture) serve(w http.ResponseWriter, r *http.Request, registrationOrigin bool, read func(http.ResponseWriter, *http.Request) bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	w.Header().Set("Content-Type", "application/json")
@@ -322,6 +330,9 @@ func (f *firstApplyFixture) serve(w http.ResponseWriter, r *http.Request, regist
 	}
 	if kaname {
 		f.serveKaname(w, r)
+		return
+	}
+	if read != nil && read(w, r) {
 		return
 	}
 	switch r.Method + " " + path {

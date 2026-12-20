@@ -210,6 +210,8 @@ func showHelp(args []string, mode helpMode, stdout, stderr io.Writer) int {
 	case "audit", "audit list":
 		fmt.Fprintln(stdout, "Read one authorized page of environment audit events as JSON. Use get events --for env/ENV_ID for a table.")
 	case "copy":
+		fmt.Fprintln(stdout, "To start a copy of a self-contained workload in a new environment, preview copy env/SOURCE --revision N --to app/DEST --name NAME --plan.")
+		fmt.Fprintln(stdout, "Use --reuse-image to select the saved image pins and --copy-command to allow source command and args. Supply destination choices in --connections FILE. Copy the command printed by the plan to confirm the two grants and wait for revision 1.")
 		fmt.Fprintln(stdout, "Reserve a new environment or application from an exact source revision. For an application, select the environment to place first with --from-env. Copy other environments individually.")
 		fmt.Fprintln(stdout, "For Kaname registration use the destination grants and resume with the original reservation. Save its operation ID before closing the console.")
 		fmt.Fprintln(stdout, "After registration and assignment, use --into and --out-file to prepare a private declaration. Explicitly select --reuse-image and --copy-command for reviewed source fields, or supply destination fields in --connections.")

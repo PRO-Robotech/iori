@@ -249,7 +249,9 @@ func resumeSpecIntent(ctx context.Context, session profileSession, journal *clii
 		return result, fmt.Errorf("%w (%s)", errSavedConflict, record.Attempt.Conflict)
 	}
 	var err error
-	if spec == nil {
+	if spec == nil && record.Source.Copy != nil {
+		spec, result.meta, err = resumeFirstCopy(ctx, session.client, record)
+	} else if spec == nil {
 		switch record.Kind {
 		case cliintent.Deploy, cliintent.Promote:
 			if record.Source.EnvironmentDeployment {
@@ -374,10 +376,11 @@ func mutationExitCode(err error) int {
 	switch {
 	case errors.Is(err, cliintent.ErrIdentityMismatch):
 		return 3
-	case errors.Is(err, errSavedConflict), errors.Is(err, errWorkloadStateBase), errors.Is(err, errCopyConflict), errors.Is(err, errCopyBaseChanged):
+	case errors.Is(err, errSavedConflict), errors.Is(err, errWorkloadStateBase), errors.Is(err, errCopyConflict),
+		errors.Is(err, errCopyBaseChanged), errors.Is(err, errFirstApplyConflict):
 		return 6
 	case errors.Is(err, errPrecondition), errors.Is(err, errResumeSource), errors.Is(err, errUnsupportedKind),
-		errors.Is(err, errRollbackPlan), errors.Is(err, errPromotionPlan), errors.Is(err, errWorkloadState),
+		errors.Is(err, errRollbackPlan), errors.Is(err, errPromotionPlan), errors.Is(err, errWorkloadState), errors.Is(err, errCopyInput),
 		errors.Is(err, cliintent.ErrExists), errors.Is(err, cliintent.ErrNotFound), errors.Is(err, cliintent.ErrUnsafeFile),
 		errors.Is(err, cliintent.ErrInvalidRecord), errors.Is(err, cliintent.ErrBodyMismatch),
 		errors.Is(err, cliintent.ErrIntegrity), errors.Is(err, errVaultValues), errors.Is(err, errVaultWait),

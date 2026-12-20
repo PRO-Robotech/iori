@@ -11,15 +11,23 @@ import (
 	"io"
 	"path/filepath"
 
+	"google.golang.org/protobuf/proto"
+
 	"github.com/PRO-Robotech/iori/internal/cliintent"
 	"github.com/PRO-Robotech/iori/internal/cliwait"
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
+	"github.com/PRO-Robotech/iori/internal/spec"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
 func executeFirstApply(ctx context.Context, session profileSession, catalog *projectCatalog, plan firstApplyPlan,
 	cmd command, stdout, stderr io.Writer,
 ) int {
+	action := "apply"
+	if plan.source.Copy != nil {
+		action = "copy"
+	}
+	repeat := "Repeat the confirmed " + action + " command in this session to recover the original request."
 	state, err := ioriStateDir()
 	if err != nil {
 		return firstApplyError(ctx, stderr, "opening the protected journals", ioriclient.ResponseMeta{}, err, "")
@@ -27,7 +35,7 @@ func executeFirstApply(ctx context.Context, session profileSession, catalog *pro
 	prefix := filepath.Join(state, "apply-"+plan.journalKey)
 	journal, result, err := reserveFirstApply(ctx, session, plan, prefix+"-environment.json", stderr)
 	if err != nil {
-		hint := "To recover an interrupted request, repeat the confirmed apply in this session."
+		hint := repeat
 		switch ioriclient.ExitCode(err) {
 		case 4, 5:
 			hint = "Check get apps and ask the application owner for reserveEnvironment access."
@@ -48,7 +56,7 @@ func executeFirstApply(ctx context.Context, session profileSession, catalog *pro
 	if err != nil {
 		reportNativeRegistrationFailure(stderr, result.meta, err)
 		return firstApplyError(ctx, stderr, "confirming the registration", result.meta, err,
-			"Check both sessions with auth status. Repeat the confirmed apply after resolving the registration error.")
+			"Check both sessions with auth status. "+repeat)
 	}
 
 	specPath := prefix + "-" + plan.confirmation + "-revision.json"
@@ -59,7 +67,7 @@ func executeFirstApply(ctx context.Context, session profileSession, catalog *pro
 	if revisionJournal != nil {
 		defer revisionJournal.Close()
 		record := revisionJournal.Record()
-		if err := checkFirstApplySpec(session, plan.manifest.spec, record, target); err != nil {
+		if err := checkFirstApplySpec(session, plan, record, target); err != nil {
 			return firstApplyError(ctx, stderr, "verifying the saved revision intent", ioriclient.ResponseMeta{}, err, "")
 		}
 	}
@@ -75,9 +83,14 @@ func executeFirstApply(ctx context.Context, session profileSession, catalog *pro
 			fmt.Sprintf("Inspect the target with describe env/%s.", target.EnvironmentID))
 	}
 	if revisionJournal == nil {
-		if _, meta, err := session.client.ValidateSpec(ctx, target.EnvironmentID, plan.manifest.spec); err != nil {
+		validated, meta, err := session.client.ValidateSpec(ctx, target.EnvironmentID, plan.manifest.spec)
+		if err == nil && plan.source.Copy != nil &&
+			(validated.GetNormalizationVersion() != spec.WriteVersion(plan.manifest.spec) || !proto.Equal(validated.GetSpec(), plan.manifest.spec)) {
+			err = fmt.Errorf("%w. Iori returned a different validated declaration for the copy", errCopyInput)
+		}
+		if err != nil {
 			return firstApplyError(ctx, stderr, "validating the declaration in the new environment", meta, err,
-				"Check the image and required references. Preview the manifest again after editing it.")
+				"Check the image and required references. Preview the deployment again after editing its inputs.")
 		}
 	}
 	meta, err = assignFirstApply(ctx, session, target, plan.controller, prefix+"-assignment.json", stderr)
@@ -89,8 +102,7 @@ func executeFirstApply(ctx context.Context, session profileSession, catalog *pro
 		result, err = resumeSpecIntent(ctx, session, revisionJournal, revisionJournal.Record(), plan.manifest.spec, stderr)
 	} else {
 		input := &ioriv1.ReplaceSpecInput{WritePrecondition: view.GetWritePrecondition(), Spec: plan.manifest.spec}
-		source := cliintent.Source{SpecPath: cmd.specFile, EnvironmentDeployment: true}
-		revisionJournal, err = createSpecIntent(ctx, session, specPath, cliintent.Deploy, target.Address(), input, source)
+		revisionJournal, err = createSpecIntent(ctx, session, specPath, cliintent.Deploy, target.Address(), input, plan.source)
 		if err == nil {
 			defer revisionJournal.Close()
 			result, err = applyIntent(ctx, session, revisionJournal, input, stderr)
@@ -103,8 +115,7 @@ func executeFirstApply(ctx context.Context, session profileSession, catalog *pro
 		err = fmt.Errorf("%w. The revision receipt did not confirm this user's first deployment", errFirstApplyConflict)
 	}
 	if err != nil {
-		return firstApplyError(ctx, stderr, "saving revision 1", result.meta, err,
-			"Repeat the confirmed apply in this session to recover the original request.")
+		return firstApplyError(ctx, stderr, "saving revision 1", result.meta, err, repeat)
 	}
 	reportRevisionReceiptGuidance(ctx, stderr, result.operation.GetId(), target.EnvironmentID, 1)
 	_ = revisionJournal.Close()
@@ -144,6 +155,8 @@ func reserveFirstApply(ctx context.Context, session profileSession, plan firstAp
 		address := journal.Record().Receipt.ReservationTarget
 		if address.AccountID != plan.project.AccountID || address.ProjectID != plan.project.ID || address.ApplicationID != plan.appID {
 			err = fmt.Errorf("%w. The reservation response differs from the selected project and application", errFirstApplyConflict)
+		} else if plan.source.Copy != nil && address.EnvironmentID == plan.source.Copy.Address.EnvironmentID {
+			err = fmt.Errorf("%w. The reservation response points to the source environment", errFirstApplyConflict)
 		}
 	}
 	if err != nil {
@@ -209,14 +222,19 @@ func firstApplyEnvironmentMatches(view *ioriv1.EnvironmentView, target cliintent
 		env.GetProjectId() == target.ProjectID && env.GetApplicationId() == target.ApplicationID && env.GetId() == target.EnvironmentID
 }
 
-func checkFirstApplySpec(session profileSession, spec *ioriv1.ApplicationSpec, record cliintent.Record, target cliintent.Target) error {
+func checkFirstApplySpec(session profileSession, plan firstApplyPlan, record cliintent.Record, target cliintent.Target) error {
 	if err := record.CheckIdentity(session.client.Origin(), session.actor); err != nil {
 		return err
 	}
-	if record.Kind != cliintent.Deploy || !record.Source.EnvironmentDeployment || record.Target != target {
+	if record.Kind != cliintent.Deploy || record.Target != target ||
+		record.Source.EnvironmentDeployment != plan.source.EnvironmentDeployment {
 		return cliintent.ErrBodyMismatch
 	}
-	body, err := ioriclient.EncodeReplaceSpec(&ioriv1.ReplaceSpecInput{WritePrecondition: record.WritePrecondition, Spec: spec})
+	saved, requested := record.Source.Copy, plan.source.Copy
+	if (saved == nil) != (requested == nil) || requested != nil && *saved != *requested {
+		return cliintent.ErrBodyMismatch
+	}
+	body, err := ioriclient.EncodeReplaceSpec(&ioriv1.ReplaceSpecInput{WritePrecondition: record.WritePrecondition, Spec: plan.manifest.spec})
 	if err != nil {
 		return err
 	}

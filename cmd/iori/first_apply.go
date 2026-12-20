@@ -12,6 +12,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"strconv"
 
 	"github.com/PRO-Robotech/iori/internal/cliintent"
 	"github.com/PRO-Robotech/iori/internal/cliwait"
@@ -31,6 +32,7 @@ type environmentDeployment struct {
 
 type firstApplyPlan struct {
 	manifest     environmentDeployment
+	source       cliintent.Source
 	project      ioriclient.KanameProject
 	appID        string
 	operator     string
@@ -58,19 +60,25 @@ func parseFirstApply(cmd command, flags *commandFlags, plan bool) (command, erro
 			return cmd, flags.argumentError("apply -f MANIFEST uses its own journals and waits for the first revision. Use --timeout")
 		}
 	}
-	if flagWasSet(flags, "confirm-grant") {
-		key, err := hex.DecodeString(cmd.firstApplyConfirmation)
-		if plan || err != nil || len(key) != sha256.Size || hex.EncodeToString(key) != cmd.firstApplyConfirmation {
-			return cmd, flags.argumentError("use --plan or the exact --confirm-grant value from the plan")
-		}
-	} else if !plan {
-		return cmd, flags.argumentError("use --plan or the exact --confirm-grant value from the plan")
+	if err := validateFirstDeploymentConfirmation(flags, plan, cmd.firstApplyConfirmation); err != nil {
+		return cmd, err
 	}
 	if !flagWasSet(flags, "o") && !flagWasSet(flags, "output") {
 		cmd.output = "table"
 	}
 	cmd.name = "apply first"
 	return cmd, flags.validateOutput(cmd.output, "table", "json")
+}
+
+func validateFirstDeploymentConfirmation(flags *commandFlags, plan bool, confirmation string) error {
+	if plan && !flagWasSet(flags, "confirm-grant") {
+		return nil
+	}
+	key, err := hex.DecodeString(confirmation)
+	if plan || err != nil || len(key) != sha256.Size || hex.EncodeToString(key) != confirmation {
+		return flags.argumentError("use --plan or the exact --confirm-grant value from the plan")
+	}
+	return nil
 }
 
 func readEnvironmentDeployment(path string) (environmentDeployment, error) {
@@ -108,11 +116,15 @@ func readEnvironmentDeployment(path string) (environmentDeployment, error) {
 	return manifest, nil
 }
 
-func runFirstApply(ctx context.Context, cmd command, stdout, stderr io.Writer) int {
-	manifest, err := readEnvironmentDeployment(cmd.specFile)
-	if err != nil {
-		fmt.Fprintln(stderr, err)
-		return 2
+func runFirstDeployment(ctx context.Context, cmd command, stdout, stderr io.Writer) int {
+	var manifest environmentDeployment
+	if cmd.name == "apply first" {
+		var err error
+		manifest, err = readEnvironmentDeployment(cmd.specFile)
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return 2
+		}
 	}
 	selected, err := readSelectedContext(cmd.profile)
 	if err != nil || selected.Scope.ProjectID == "" {
@@ -141,9 +153,14 @@ func runFirstApply(ctx context.Context, cmd command, stdout, stderr io.Writer) i
 		return firstApplyError(ctx, stderr, "reading the selected project", ioriclient.ResponseMeta{}, catalogLoginHint(cmd.profile, err), "")
 	}
 	defer catalog.kaname.CloseIdleConnections()
-	plan, meta, err := prepareFirstApply(ctx, selected, session, catalog, manifest)
+	plan, meta, err := prepareFirstApply(ctx, selected, session, catalog, cmd, manifest)
 	if err != nil {
-		return firstApplyError(ctx, stderr, "preparing the deployment", meta, err, "")
+		hint := ""
+		if cmd.name == "copy first" && (ioriclient.ExitCode(err) == 4 || ioriclient.ExitCode(err) == 5) {
+			hint = fmt.Sprintf("Check the source with get revisions --env env/%s and the destination with get app/%s.",
+				cmd.copy.sourceEnv, cmd.reservation.Input().ApplicationID)
+		}
+		return firstApplyError(ctx, stderr, "preparing the deployment", meta, err, hint)
 	}
 	if cmd.firstApplyConfirmation == "" {
 		if err := plan.write(stdout, cmd); err != nil {
@@ -153,14 +170,19 @@ func runFirstApply(ctx context.Context, cmd command, stdout, stderr io.Writer) i
 		return 0
 	}
 	if cmd.firstApplyConfirmation != plan.confirmation {
-		fmt.Fprintln(stderr, "The confirmation is for a different manifest, context, user or controller. Run apply -f MANIFEST --plan again.")
+		if plan.source.Copy != nil {
+			fmt.Fprintln(stderr, "The confirmation differs from the current source, destination or copy choices. Preview this copy again.")
+			fmt.Fprintln(stderr, plan.copyCommand(cmd, false))
+		} else {
+			fmt.Fprintln(stderr, "The confirmation is for a different manifest, context, user or controller. Run apply -f MANIFEST --plan again.")
+		}
 		return 6
 	}
 	return executeFirstApply(ctx, session, catalog, plan, cmd, stdout, stderr)
 }
 
 func prepareFirstApply(ctx context.Context, selected selectedContext, session profileSession, catalog *projectCatalog,
-	manifest environmentDeployment,
+	cmd command, manifest environmentDeployment,
 ) (firstApplyPlan, ioriclient.ResponseMeta, error) {
 	var plan firstApplyPlan
 	if catalog.actor != session.actor || !selected.matchesProfile(selected.Profile, catalog.primary) {
@@ -180,9 +202,27 @@ func prepareFirstApply(ctx context.Context, selected selectedContext, session pr
 		session.nativeRegistration.unavailable != nil {
 		return plan, ioriclient.ResponseMeta{}, errors.New("the installed Iori registration profile or controller grant target is unavailable. Check the installed profile and auth status")
 	}
-	app, meta, err := findFirstApplyApplication(ctx, session.client, plan.project, manifest.application)
+	var app *ioriv1.Application
+	var meta ioriclient.ResponseMeta
+	var err error
+	if cmd.name == "copy first" {
+		app, meta, err = session.client.GetApplication(ctx, cmd.reservation.Input().ApplicationID)
+	} else {
+		app, meta, err = findFirstApplyApplication(ctx, session.client, plan.project, manifest.application)
+	}
 	if err != nil {
 		return plan, meta, err
+	}
+	if app.GetRegistration() != "confirmed" || app.GetAccountId() != plan.project.AccountID || app.GetProjectId() != plan.project.ID {
+		return plan, meta, fmt.Errorf("%w. Select the destination application's project and check get apps", errFirstApplyConflict)
+	}
+	if cmd.name == "copy first" {
+		manifest, plan.source, meta, err = prepareFirstCopy(ctx, session.client, cmd, app)
+		if err != nil {
+			return plan, meta, err
+		}
+	} else {
+		plan.source = cliintent.Source{SpecPath: cmd.specFile, EnvironmentDeployment: true}
 	}
 	body, err := ioriclient.EncodeSpec(manifest.spec)
 	if err != nil {
@@ -196,6 +236,12 @@ func prepareFirstApply(ctx context.Context, selected selectedContext, session pr
 		session.actor.SubjectID, session.actor.ClientID, plan.project.AccountID, plan.project.ID, plan.appID,
 		manifest.environment, plan.controller, session.nativeRegistration.recoveryDigest(false))
 	plan.confirmation = firstApplyDigest(plan.journalKey, string(body))
+	if from := plan.source.Copy; from != nil {
+		address := from.Address
+		plan.journalKey = firstApplyDigest("iori-copy-environment-v1", plan.journalKey, address.AccountID, address.ProjectID,
+			address.ApplicationID, address.EnvironmentID, strconv.FormatInt(from.Revision, 10), from.Digest)
+		plan.confirmation = firstApplyDigest(plan.journalKey, string(body), strconv.FormatBool(from.ReuseImage), strconv.FormatBool(from.CopyCommand))
+	}
 	return plan, meta, nil
 }
 
@@ -243,6 +289,9 @@ func findFirstApplyApplication(ctx context.Context, client *ioriclient.Client, p
 }
 
 func (p firstApplyPlan) repeatCommand(cmd command) string {
+	if p.source.Copy != nil {
+		return p.copyCommand(cmd, true)
+	}
 	file := "MANIFEST"
 	if profileName.MatchString(cmd.specFile) {
 		file = cmd.specFile
@@ -259,22 +308,34 @@ func (p firstApplyPlan) write(out io.Writer, cmd command) error {
 		Name     string `json:"name"`
 		Kind     string `json:"kind"`
 		Replicas int32  `json:"replicas,omitempty"`
+		Image    string `json:"image,omitempty"`
 	}
 	components := make([]component, 0, len(p.manifest.spec.GetComponents()))
 	for _, item := range p.manifest.spec.GetComponents() {
-		components = append(components, component{item.GetComponentId(), item.GetKind(), item.GetReplicas()})
+		itemPreview := component{Name: item.GetComponentId(), Kind: item.GetKind(), Replicas: item.GetReplicas()}
+		if p.source.Copy != nil {
+			itemPreview.Image = item.GetImage()
+		}
+		components = append(components, itemPreview)
 	}
 	if cmd.output == "json" {
 		return json.NewEncoder(out).Encode(struct {
-			Account      string      `json:"accountId"`
-			Project      string      `json:"projectId"`
-			Application  string      `json:"applicationId"`
-			Environment  string      `json:"newEnvironment"`
-			Operator     string      `json:"environmentOperatorUserId"`
-			Controller   string      `json:"environmentControllerServiceAccountId"`
-			Components   []component `json:"components"`
-			Confirmation string      `json:"confirmGrant"`
-		}{p.project.AccountID, p.project.ID, p.appID, p.manifest.environment, p.operator, p.controller, components, p.confirmation})
+			Account      string                `json:"accountId"`
+			Project      string                `json:"projectId"`
+			Application  string                `json:"applicationId"`
+			Environment  string                `json:"newEnvironment"`
+			Operator     string                `json:"environmentOperatorUserId"`
+			Controller   string                `json:"environmentControllerServiceAccountId"`
+			Components   []component           `json:"components"`
+			CopySource   *cliintent.CopySource `json:"copySource,omitempty"`
+			Confirmation string                `json:"confirmGrant"`
+		}{p.project.AccountID, p.project.ID, p.appID, p.manifest.environment, p.operator, p.controller, components, p.source.Copy, p.confirmation})
+	}
+	if from := p.source.Copy; from != nil {
+		if _, err := fmt.Fprintf(out, "Copy env/%s revision %d (%s) from app/%s in project/%s.\n",
+			from.Address.EnvironmentID, from.Revision, from.Digest, from.Address.ApplicationID, from.Address.ProjectID); err != nil {
+			return err
+		}
 	}
 	if _, err := fmt.Fprintf(out, "Create environment %s in app/%s (%s), project/%s, account/%s.\n",
 		p.manifest.environment, p.appID, p.manifest.application, p.project.ID, p.project.AccountID); err != nil {
@@ -284,12 +345,19 @@ func (p firstApplyPlan) write(out io.Writer, cmd command) error {
 		return err
 	}
 	table := resourceTable{header: []string{"COMPONENT", "KIND", "REPLICAS"}}
+	if p.source.Copy != nil {
+		table.header = append(table.header, "IMAGE")
+	}
 	for _, item := range components {
 		replicas := ""
 		if item.Replicas > 0 {
 			replicas = fmt.Sprint(item.Replicas)
 		}
-		table.add(item.Name, item.Kind, replicas)
+		if p.source.Copy != nil {
+			table.add(item.Name, item.Kind, replicas, item.Image)
+		} else {
+			table.add(item.Name, item.Kind, replicas)
+		}
 	}
 	if err := table.write(out, "table"); err != nil {
 		return err
@@ -299,7 +367,7 @@ func (p firstApplyPlan) write(out io.Writer, cmd command) error {
 }
 
 func firstApplyError(ctx context.Context, stderr io.Writer, stage string, meta ioriclient.ResponseMeta, err error, hint string) int {
-	fmt.Fprintf(stderr, "First apply stopped while %s.\n", stage)
+	fmt.Fprintf(stderr, "First deployment stopped while %s.\n", stage)
 	writeRequestError(stderr, meta, err)
 	if hint != "" {
 		fmt.Fprintln(stderr, hint)
@@ -307,7 +375,7 @@ func firstApplyError(ctx context.Context, stderr io.Writer, stage string, meta i
 	if ctx.Err() != nil {
 		return cliwait.ExitCode(ctx.Err())
 	}
-	if errors.Is(err, errFirstApplyConflict) || errors.Is(err, ioriclient.ErrProjectGrantConflict) {
+	if errors.Is(err, ioriclient.ErrProjectGrantConflict) {
 		return 6
 	}
 	var account *credentialAccountMismatch

@@ -114,6 +114,15 @@ type Source struct {
 	Promotion             *PromotionSource     `json:"promotion,omitempty"`
 	WorkloadState         *WorkloadStateSource `json:"workloadState,omitempty"`
 	EnvironmentDeployment bool                 `json:"environmentDeployment,omitempty"`
+	Copy                  *CopySource          `json:"copy,omitempty"`
+}
+
+type CopySource struct {
+	Address     Target `json:"address"`
+	Revision    int64  `json:"revision"`
+	Digest      string `json:"digest"`
+	ReuseImage  bool   `json:"reuseImage,omitempty"`
+	CopyCommand bool   `json:"copyCommand,omitempty"`
 }
 
 type RollbackSource struct {
@@ -279,6 +288,10 @@ func (i Intent) valid() bool {
 	if source.EnvironmentDeployment && (i.Kind != Deploy || source.PreconditionOnly) {
 		return false
 	}
+	if from := source.Copy; from != nil && (i.Kind != Deploy || source.PreconditionOnly || source.EnvironmentDeployment ||
+		!from.Address.valid() || from.Address.EnvironmentID == i.Target.EnvironmentID || from.Revision <= 0 || !sha256Digest.MatchString(from.Digest)) {
+		return false
+	}
 	if (i.Kind == Stop || i.Kind == Start) != (source.WorkloadState != nil) {
 		return false
 	}
@@ -291,7 +304,8 @@ func (i Intent) valid() bool {
 	}
 	switch i.Kind {
 	case Deploy:
-		return validAbsolutePath(source.SpecPath) && source.Rollback == nil && source.Promotion == nil
+		return (validAbsolutePath(source.SpecPath) || source.Copy != nil && source.SpecPath == "") &&
+			source.Rollback == nil && source.Promotion == nil
 	case Rollback:
 		r := source.Rollback
 		return source.SpecPath == "" && source.Promotion == nil && r != nil && r.SelectedRevision > 0 &&
@@ -322,6 +336,9 @@ func (p *PromotionSource) valid(target Target) bool {
 }
 
 func (s Source) clone() Source {
+	if s.Copy != nil {
+		s.Copy = new(*s.Copy)
+	}
 	if s.Rollback != nil {
 		s.Rollback = new(*s.Rollback)
 	}
