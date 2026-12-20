@@ -138,9 +138,7 @@ func (p *WorkloadIdentityProvisioner) Ensure(parent context.Context, query Workl
 	}
 	// Namespace and ServiceAccount each require their own live authorization,
 	// admission round trip and readback. Both stay within the caller's deadline.
-	key := WorkloadIdentityKey{ClusterID: p.native.clusterID, AccountID: query.AccountID}
-	namespace := workloadIdentityResource{key: key, kind: "Namespace", resource: "namespaces",
-		name: query.AccountID, collection: "/api/v1/namespaces"}
+	namespace := nativeWorkloadNamespace(p.native.clusterID, query.AccountID)
 	nsRecord, err := func() (WorkloadIdentityRecord, error) {
 		ctx, cancel := context.WithTimeout(parent, p.native.timeout)
 		defer cancel()
@@ -162,10 +160,7 @@ func (p *WorkloadIdentityProvisioner) Ensure(parent context.Context, query Workl
 	if err != nil {
 		return ProfileIdentityQuery{}, err
 	}
-	key.ApplicationID = query.ApplicationID
-	account := workloadIdentityResource{key: key, kind: "ServiceAccount", resource: "serviceaccounts",
-		name: query.ApplicationID, namespace: query.AccountID, parentUID: nsRecord.UID,
-		collection: namespace.objectPath() + "/serviceaccounts"}
+	account := namespace.serviceAccount(query.ApplicationID, nsRecord.UID)
 	saRecord, err := p.ensureResource(ctx, credential, account, query.CreateScope, func(ctx context.Context) error {
 		if err := p.confirm(ctx, credential, namespace, nsRecord); err != nil {
 			return err
@@ -184,8 +179,44 @@ func (p *WorkloadIdentityProvisioner) Ensure(parent context.Context, query Workl
 	if ctx.Err() != nil {
 		return ProfileIdentityQuery{}, unavailable(ctx)
 	}
-	return ProfileIdentityQuery{ClusterID: key.ClusterID, AccountID: key.AccountID, ApplicationID: key.ApplicationID,
+	return ProfileIdentityQuery{ClusterID: account.key.ClusterID, AccountID: account.key.AccountID, ApplicationID: account.key.ApplicationID,
 		NamespaceUID: nsRecord.UID, ServiceAccountUID: saRecord.UID}, nil
+}
+
+// ReadConfirmed reads the protected native identity of an already enrolled
+// application. It verifies the admitted creation and current lifetime of
+// both objects without provisioning or completing an outstanding CREATE.
+func (p *WorkloadIdentityProvisioner) ReadConfirmed(ctx context.Context, account, application string) (ProfileIdentityQuery, error) {
+	var empty ProfileIdentityQuery
+	if p == nil || p.native == nil || p.readWitness == nil || ctx == nil {
+		return empty, ErrInvalidConfig
+	}
+	if !dnsLabel.MatchString(account) || !jwsv1.ValidApplicationID(application) {
+		return empty, ErrInvalidProfileIdentityQuery
+	}
+	ctx, cancel := context.WithTimeout(ctx, p.native.timeout)
+	defer cancel()
+	credential, err := readCredential(ctx, p.native.credentials)
+	if err != nil {
+		return empty, err
+	}
+	namespace := nativeWorkloadNamespace(p.native.clusterID, account)
+	ns, err := p.readConfirmedResource(ctx, credential, namespace)
+	if err != nil {
+		return empty, err
+	}
+	sa, err := p.readConfirmedResource(ctx, credential, namespace.serviceAccount(application, ns.UID))
+	if err != nil {
+		return empty, err
+	}
+	if err := p.confirm(ctx, credential, namespace, ns); err != nil {
+		return empty, err
+	}
+	if ctx.Err() != nil {
+		return empty, unavailable(ctx)
+	}
+	return ProfileIdentityQuery{ClusterID: p.native.clusterID, AccountID: account, ApplicationID: application,
+		NamespaceUID: ns.UID, ServiceAccountUID: sa.UID}, nil
 }
 
 type workloadIdentityResource struct {
@@ -193,6 +224,20 @@ type workloadIdentityResource struct {
 	kind, resource, name, namespace string
 	collection                      string
 	parentUID                       UID
+}
+
+func nativeWorkloadNamespace(cluster, account string) workloadIdentityResource {
+	return workloadIdentityResource{
+		key: WorkloadIdentityKey{ClusterID: cluster, AccountID: account}, kind: "Namespace",
+		resource: "namespaces", name: account, collection: "/api/v1/namespaces",
+	}
+}
+
+func (r workloadIdentityResource) serviceAccount(application string, namespaceUID UID) workloadIdentityResource {
+	key := r.key
+	key.ApplicationID = application
+	return workloadIdentityResource{key: key, kind: "ServiceAccount", resource: "serviceaccounts",
+		name: application, namespace: r.name, parentUID: namespaceUID, collection: r.objectPath() + "/serviceaccounts"}
 }
 
 func (r workloadIdentityResource) objectPath() string { return r.collection + "/" + r.name }
@@ -350,6 +395,27 @@ func (p *WorkloadIdentityProvisioner) readRecorded(ctx context.Context, credenti
 		return WorkloadIdentityRecord{}, ErrWorkloadIdentityUnconfirmed
 	}
 	return p.complete(ctx, credential, resource, record, uid)
+}
+
+func (p *WorkloadIdentityProvisioner) readConfirmedResource(ctx context.Context, credential string,
+	resource workloadIdentityResource,
+) (WorkloadIdentityRecord, error) {
+	record, err := p.journal.LoadWorkloadIdentity(ctx, resource.key)
+	if err != nil || record == nil || !record.AdmissionRequired || record.UID == "" {
+		return WorkloadIdentityRecord{}, ErrWorkloadIdentityUnconfirmed
+	}
+	prepared := record.Prepared
+	expected := PreparedWorkloadCreateKey{ClusterID: resource.key.ClusterID, Kind: resource.kind,
+		Namespace: resource.namespace, Name: resource.name, Marker: record.Marker}
+	if !prepared.Valid() || prepared.Key != expected || prepared.NamespaceUID != resource.parentUID ||
+		prepared.AuditID != record.AuditID {
+		return WorkloadIdentityRecord{}, ErrWorkloadIdentityMismatch
+	}
+	uid, err := p.readWitness(ctx, prepared)
+	if err != nil || uid != record.UID {
+		return WorkloadIdentityRecord{}, ErrWorkloadIdentityUnconfirmed
+	}
+	return p.readRecorded(ctx, credential, resource, resource.binding(p.native.origin.String()), *record)
 }
 
 func (p *WorkloadIdentityProvisioner) complete(ctx context.Context, credential string, resource workloadIdentityResource,

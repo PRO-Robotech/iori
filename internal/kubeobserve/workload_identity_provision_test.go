@@ -50,6 +50,51 @@ func TestWorkloadIdentityProvisionResumesAndSharesNamespace(t *testing.T) {
 	}
 }
 
+func TestWorkloadIdentityReadConfirmedRequiresAdmittedCurrentLifetimes(t *testing.T) {
+	f, query := preparedIdentityFixture(t)
+	p := f.provisioner(t, WorkloadIdentityCreateAudit{})
+	want := identityReceipt(identityApplication)
+	witnessAvailable := true
+	p.readWitness = func(_ context.Context, prepared PreparedWorkloadCreate) (UID, error) {
+		if !witnessAvailable {
+			return "", ErrWorkloadIdentityUnconfirmed
+		}
+		if prepared.Key.Kind == "Namespace" {
+			return want.NamespaceUID, nil
+		}
+		return want.ServiceAccountUID, nil
+	}
+	read := func(application string) (ProfileIdentityQuery, error) {
+		return p.ReadConfirmed(t.Context(), identityAccount, application)
+	}
+	if got, err := read(identityApplication); got != (ProfileIdentityQuery{}) || !errors.Is(err, ErrWorkloadIdentityUnconfirmed) {
+		t.Fatalf("unrecorded read = %+v, %v", got, err)
+	}
+	if got, err := p.Ensure(t.Context(), query, allowIdentityProvision); got != want || err != nil {
+		t.Fatalf("fixture provisioning = %+v, %v", got, err)
+	}
+	if got, err := read(identityApplication); got != want || err != nil {
+		t.Fatalf("confirmed read = %+v, %v, want %+v", got, err, want)
+	}
+	if got, err := read(identityApplicationB); got != (ProfileIdentityQuery{}) || !errors.Is(err, ErrWorkloadIdentityUnconfirmed) {
+		t.Fatalf("neighboring application read = %+v, %v", got, err)
+	}
+	witnessAvailable = false
+	if got, err := read(identityApplication); got != (ProfileIdentityQuery{}) || !errors.Is(err, ErrWorkloadIdentityUnconfirmed) {
+		t.Fatalf("missing creation witness read = %+v, %v", got, err)
+	}
+	witnessAvailable = true
+	f.mu.Lock()
+	f.replaceNamespaceAfterServiceRead = true
+	f.mu.Unlock()
+	if got, err := read(identityApplication); got != (ProfileIdentityQuery{}) || !errors.Is(err, ErrWorkloadIdentityMismatch) {
+		t.Fatalf("replaced Namespace read = %+v, %v", got, err)
+	}
+	if ns, sa := f.postCounts(); ns != 1 || sa != 1 {
+		t.Fatalf("readback issued writes: Namespace=%d ServiceAccount=%d", ns, sa)
+	}
+}
+
 func TestWorkloadIdentityProvisionPreparesCurrentReceiptForBothNativeWrites(t *testing.T) {
 	f, query := preparedIdentityFixture(t)
 	p := f.provisioner(t, WorkloadIdentityCreateAudit{})

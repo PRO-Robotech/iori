@@ -31,6 +31,17 @@ class KindNativeJobSigningTests(database.KindNativeDatabaseRenderTests):
         self.assertEqual(public.get("data", {}), {})
         self.assertEqual({key for key in baseline if key[0] in {"Job", "Deployment", "StatefulSet"}},
                          {key for key in enabled if key[0] in {"Job", "Deployment", "StatefulSet"}})
+        flag = {"name": "IORI_NATIVE_JOBS", "value": "true"}
+        for objects, active in ((baseline, False), (enabled, True)):
+            server, = [c for c in objects["StatefulSet", "openbao"]["spec"]["template"]["spec"]["containers"]
+                       if c["name"] == "openbao"]
+            auditor, = [c for c in objects["Deployment", "openbao-platform-controller"]["spec"]["template"]["spec"]["containers"]
+                        if c["name"] == "controller"]
+            self.assertEqual(server["lifecycle"]["postStart"]["exec"]["command"][-1], "openbao-post-start")
+            self.assertEqual(flag in server["env"], active)
+            self.assertEqual(flag in auditor["env"], active)
+            self.assertNotIn("migration-stage", {p["name"] for p in auditor.get("ports", [])})
+            self.assertFalse(any(v["name"] == "IORI_CNPG_MIGRATION_STAGE_PROFILE" for v in auditor["env"]))
         self.render_openbao(error="IORI_NATIVE_JOBS must be the string true or false", openbao={
             "ioriAdapterImage": database.fixture.IMAGE, "server": {"extraEnvironmentVars": {
                 "IORI_CERTIFICATE_PROFILE": "iori-base", "IORI_NATIVE_JOBS": True,

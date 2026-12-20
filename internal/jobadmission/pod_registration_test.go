@@ -118,3 +118,27 @@ func TestPodRegistrationOwnerBindsTheIndependentJobAndCoverage(t *testing.T) {
 		})
 	}
 }
+
+func TestPodRegistrationOwnerRequiresVerifiedSelectedManifestForAnImageIndex(t *testing.T) {
+	fixture, cfg, pod := newPodRegistrationFixture(t)
+	template, valid := ReadProtectedTemplate(fixture.template, pod.ServiceAccount)
+	if !valid {
+		t.Fatal("fixture has no protected manifest")
+	}
+	fixture.reservation.Ticket.ImageDigest = "sha256:" + strings.Repeat("5", 64)
+	if fixture.reservation.Ticket.ImageDigest == template.Image.Digest {
+		t.Fatal("fixture does not distinguish the declaration and selected manifest")
+	}
+	registrar, err := NewPodRegistrationOwner(cfg, fixture, fixture, fixture.evidence)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixture.templateErr = jobledger.ErrDenied
+	if err := registrar.RegisterJobPod(t.Context(), pod); !errors.Is(err, jobledger.ErrDenied) || fixture.records != 0 {
+		t.Fatalf("unverified manifest reached Pod registration: %v", err)
+	}
+	fixture.templateErr = nil
+	if err := registrar.RegisterJobPod(t.Context(), pod); err != nil || fixture.records != 1 {
+		t.Fatalf("approved selected manifest did not reach exact Pod registration: %v", err)
+	}
+}

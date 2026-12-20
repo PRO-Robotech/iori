@@ -83,14 +83,13 @@ func (o *podRegistrationOwner) RegisterJobPod(ctx context.Context, pod launchadm
 		return err
 	}
 	proof, ok := ReadProtectedTemplate(template, o.cfg.Scope.Address.ApplicationID)
-	imageDigest := entry.Ticket.ImageDigest
-	if entry.Admission.Trusted() {
-		imageDigest = entry.Admission.ManifestDigest
-	}
 	if !ok || proof.ProfileID != pod.ProfileID || proof.ProfileDigest != pod.ProfileDigest || proof.LaunchPlanDigest != pod.LaunchPlanDigest ||
-		proof.Generation != pod.AssignmentGeneration || proof.Revision != pod.Revision || proof.Image.Digest != imageDigest {
+		proof.Generation != pod.AssignmentGeneration || proof.Revision != pod.Revision ||
+		(entry.Admission.Trusted() && proof.Image.Digest != entry.Admission.ManifestDigest) {
 		return jobledger.ErrDenied
 	}
+	// For a base run the declaration can name an OCI index. The protected
+	// plan binds the selected platform manifest to this exact template.
 	if entry.Admission.Trusted() || entry.Admission.ActivationBundleDigest != "" {
 		err = verifyPolicyTemplate(ctx, o.plans, *entry, template)
 	} else {
