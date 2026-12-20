@@ -48,13 +48,8 @@ func parseTeamGrant(cmd *command, flags *commandFlags, args []string) (command, 
 		if !ids.IsValid(cmd.teamAccount, "acc") || !ids.IsValid(cmd.resourceID, "usr") {
 			return *cmd, bad
 		}
-		switch role {
-		case grantRoleName(ioriclient.ProjectGrantViewerRole):
-		case grantRoleName(ioriclient.ProjectGrantObserverRole):
-			cmd.teamGrantRole = ioriclient.ProjectGrantObserverRole
-		case grantRoleName(ioriclient.ProjectGrantOperatorRole):
-			cmd.teamGrantRole = ioriclient.ProjectGrantOperatorRole
-		default:
+		cmd.teamGrantRole = teamGrantRoleID(role)
+		if cmd.teamGrantRole == "" {
 			return *cmd, bad
 		}
 		if cmd.teamGrantRole != ioriclient.ProjectGrantViewerRole && !cmd.teamGrantTarget.Valid() ||
@@ -75,8 +70,14 @@ func parseTeamGrant(cmd *command, flags *commandFlags, args []string) (command, 
 	return *cmd, nil
 }
 
-func validTeamGrantRole(role string) bool {
-	return role == grantRoleName(ioriclient.ProjectGrantViewerRole) || role == grantRoleName(ioriclient.ProjectGrantObserverRole)
+// Command parsing and the terminal editor expose the same finite role set.
+func teamGrantRoleID(role string) string {
+	for _, id := range []string{ioriclient.ProjectGrantViewerRole, ioriclient.ProjectGrantObserverRole, ioriclient.ProjectGrantOperatorRole} {
+		if grantRoleName(id) == role {
+			return id
+		}
+	}
+	return ""
 }
 
 func runTeamGrant(ctx context.Context, cmd command, stdout, stderr io.Writer) int {

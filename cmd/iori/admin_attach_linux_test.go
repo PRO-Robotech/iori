@@ -201,7 +201,17 @@ func TestAdminAttachConsoleTerminalEditsCommandsAndProtectsTypeahead(t *testing.
 		{"grant create --user " + badUser, "grant create --user *"},
 		{"grant create --user=" + badUser[:len(badUser)-1], "grant create --user=*"},
 		{"grant create --role=" + badRole, "grant create --role=*"},
-		{"grant create --role=iori.operator", "grant create --role=*"},
+		{"grant create --role=iori.operator --app " + appID + " --env " + envID,
+			"grant create --role=iori.operator --app " + appID + " --env " + envID},
+		{"grant create --role iori.operator-private", "grant create --role *"},
+		{"get apps --project project/" + projectID, "get apps --project project/" + projectID},
+		{"get envs --app=app/" + appID, "get envs --app=app/" + appID},
+		{"status env/" + envID + " --revision 3", "status env/" + envID + " --revision 3"},
+		{"status --env env/" + envID, "status --env env/" + envID},
+		{"status env " + envID, "status env " + envID},
+		{"resume --operation " + operation, "resume --operation " + operation},
+		{"get envs --app app/" + password, "get envs --app *"},
+		{"status --env=env/" + password, "status --env=*"},
 		{"grant revoke " + badGrant, "grant revoke *"},
 		{"grant revoke grant/" + badGrant, "grant revoke grant/*"},
 		{grantRevoke + " --confirm=" + badGrant, grantRevoke + " --confirm=*"},
@@ -228,7 +238,7 @@ func TestAdminAttachConsoleTerminalEditsCommandsAndProtectsTypeahead(t *testing.
 	readAdminRegistrationTestPTY(t, master, &output, "\x1b[?2004l")
 	_, _ = transcript.Write(output.Bytes())
 	for _, private := range []string{password, address, cursor, queuedID, pastedEnv, intent, "iori.controller/" + userID,
-		badUser[:len(badUser)-1], badGrant[:len(badGrant)-1], badRole, "iori.operator"} {
+		badUser[:len(badUser)-1], badGrant[:len(badGrant)-1], badRole, "iori.operator-private"} {
 		if bytes.Contains(transcript.Bytes(), []byte(private)) || bytes.Contains(stdout.Bytes(), []byte(private)) {
 			t.Fatal("the console exposed protected input")
 		}

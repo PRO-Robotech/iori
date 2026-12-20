@@ -78,12 +78,12 @@ func adminConsoleVisiblePrefix(line []byte) int {
 				}
 				resource = "-"
 			}
-		case (verb == "logs" || verb == "top") && resource == "env":
+		case (verb == "logs" || verb == "top" || verb == "status") && resource == "env":
 			if !adminConsoleValue(word, "ien-", partial) {
 				return offset
 			}
 			resource = "-"
-		case (verb == "logs" || verb == "top") && resource == "":
+		case (verb == "logs" || verb == "top" || verb == "status") && resource == "":
 			choices := "env env/"
 			if verb == "logs" {
 				choices += " app ingress build db"
@@ -180,6 +180,20 @@ func adminConsoleEchoFlag(verb, subcommand, flag string, partial bool) (string, 
 			return "", true
 		}
 	}
+	if verb == "get" {
+		if name == "project" && getResourceKind(subcommand) == "app" {
+			return "project-ref", true
+		}
+		if name == "app" && getResourceKind(subcommand) == "env" {
+			return "app-ref", true
+		}
+	}
+	if verb == "status" && name == "env" {
+		return "env-ref", true
+	}
+	if verb == "resume" && name == "operation" {
+		return "ior", true
+	}
 	switch name {
 	case "account":
 		return "acc", true
@@ -235,10 +249,15 @@ func adminConsoleValue(word, kind string, partial bool) bool {
 	switch kind {
 	case "", "hidden":
 		return false
+	case "project-ref", "app-ref", "env-ref":
+		resource := strings.TrimSuffix(kind, "-ref")
+		prefix := resource + "/"
+		return partial && strings.HasPrefix(prefix, word) ||
+			adminConsoleValue(strings.TrimPrefix(word, prefix), adminConsoleResourceID(resource), partial)
 	case "grant-user":
 		return ids.IsValid(word, "usr")
 	case "grant-role":
-		return validTeamGrantRole(word)
+		return teamGrantRoleID(word) != ""
 	case "grant-binding":
 		return ids.IsValid(word, "acb")
 	case "controller-id":
