@@ -10,6 +10,7 @@ import (
 	"errors"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
@@ -45,10 +46,65 @@ type CNPGKindAuditWindow struct {
 	start, through time.Time
 	size           int
 	digest         [sha256.Size]byte
-	failed         bool
+	failed         atomic.Bool
+	ready          atomic.Bool
+}
+
+// CNPGKindAuditStart is sealed once when the native file and both counters
+// are empty. An installed reader can resume only against the same source,
+// policy, API server process and namespace, revalidating every recorded pair.
+type CNPGKindAuditStart struct {
+	Epoch                     CNPGNativeAuditCoverageEpoch
+	ProcessStart, CoveredFrom time.Time
+	Source                    [sha256.Size]byte
+}
+
+func (w *CNPGKindAuditWindow) Start() (CNPGKindAuditStart, error) {
+	if w == nil {
+		return CNPGKindAuditStart{}, dborderowner.ErrUnavailable
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.failed.Load() || w.file == nil || w.last.ProcessStart.IsZero() || w.start.Before(w.last.ProcessStart) {
+		return CNPGKindAuditStart{}, dborderowner.ErrUnavailable
+	}
+	source, err := cnpgAuditFileIdentity(w.file)
+	if err != nil {
+		return CNPGKindAuditStart{}, err
+	}
+	return CNPGKindAuditStart{Epoch: w.epoch, ProcessStart: w.last.ProcessStart, CoveredFrom: w.start, Source: source}, nil
+}
+
+func ResumeCNPGKindAuditWindow(ctx context.Context, epoch CNPGNativeAuditCoverageEpoch, path string, sample ReadCNPGKindAuditSample, initial CNPGKindAuditStart) (*CNPGKindAuditWindow, error) {
+	if initial.Epoch != epoch || initial.ProcessStart.IsZero() || initial.CoveredFrom.Before(initial.ProcessStart) ||
+		initial.CoveredFrom.After(time.Now()) || initial.Source == ([sha256.Size]byte{}) {
+		return nil, dborderowner.ErrDenied
+	}
+	return openCNPGKindWindow(ctx, epoch, path, sample, &initial)
+}
+
+func (w *CNPGKindAuditWindow) resume(ctx context.Context, initial CNPGKindAuditStart) error {
+	identity, err := cnpgAuditFileIdentity(w.file)
+	if err != nil || identity != initial.Source {
+		return dborderowner.ErrDenied
+	}
+	info, err := w.file.Stat()
+	if err != nil {
+		return dborderowner.ErrUnavailable
+	}
+	w.info = info
+	w.start, w.through = initial.CoveredFrom.UTC(), initial.CoveredFrom.UTC()
+	w.last.ProcessStart = initial.ProcessStart.UTC()
+	_, raw, err := w.inspect(ctx)
+	clear(raw)
+	return err
 }
 
 func OpenCNPGKindAuditWindow(ctx context.Context, epoch CNPGNativeAuditCoverageEpoch, path string, sample ReadCNPGKindAuditSample) (*CNPGKindAuditWindow, error) {
+	return openCNPGKindWindow(ctx, epoch, path, sample, nil)
+}
+
+func openCNPGKindWindow(ctx context.Context, epoch CNPGNativeAuditCoverageEpoch, path string, sample ReadCNPGKindAuditSample, initial *CNPGKindAuditStart) (*CNPGKindAuditWindow, error) {
 	if ctx == nil || !epoch.APIServer.valid() || !cnpgWriterGuardNamespaceValid(epoch.Namespace) ||
 		epoch.ConfigurationSHA256 == ([sha256.Size]byte{}) || !validCNPGNativeAuditPath(path) || sample == nil {
 		return nil, dborderowner.ErrInvalid
@@ -58,10 +114,16 @@ func OpenCNPGKindAuditWindow(ctx context.Context, epoch CNPGNativeAuditCoverageE
 		return nil, err
 	}
 	w := &CNPGKindAuditWindow{file: file, path: path, epoch: epoch, sample: sample}
-	if err = w.initialize(ctx); err != nil {
+	if initial == nil {
+		err = w.initialize(ctx)
+	} else {
+		err = w.resume(ctx, *initial)
+	}
+	if err != nil {
 		file.Close()
 		return nil, err
 	}
+	w.ready.Store(true)
 	return w, nil
 }
 
@@ -86,12 +148,12 @@ func (w *CNPGKindAuditWindow) initialize(ctx context.Context) error {
 
 func (w *CNPGKindAuditWindow) read(ctx context.Context) (CNPGKindAuditSample, error) {
 	var none CNPGKindAuditSample
-	if ctx == nil || ctx.Err() != nil || w.failed || w.file == nil {
+	if ctx == nil || ctx.Err() != nil || w.failed.Load() || w.file == nil {
 		return none, dborderowner.ErrUnavailable
 	}
 	s, err := w.sample(ctx)
 	if errors.Is(err, dborderowner.ErrDenied) {
-		w.failed = true
+		w.failed.Store(true)
 	}
 	if err != nil || ctx.Err() != nil {
 		return none, dborderowner.ErrUnavailable
@@ -101,7 +163,7 @@ func (w *CNPGKindAuditWindow) read(ctx context.Context) (CNPGKindAuditSample, er
 		(!w.last.ProcessStart.IsZero() && s.ProcessStart != w.last.ProcessStart) ||
 		s.Requests < w.last.Requests || s.Events < w.last.Events || s.Requests > cnpgNativeAuditMaxExchanges ||
 		s.Events > 2*cnpgNativeAuditMaxExchanges || s.SinkErrors != 0 || s.RejectedRequests != 0 {
-		w.failed = true
+		w.failed.Store(true)
 		return none, dborderowner.ErrUnavailable
 	}
 	w.last = s
@@ -121,7 +183,7 @@ func (w *CNPGKindAuditWindow) sameFile(size int64) bool {
 func (w *CNPGKindAuditWindow) Close() error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	w.failed = true
+	w.failed.Store(true)
 	if w.file == nil {
 		return nil
 	}
@@ -259,7 +321,7 @@ func (w *CNPGKindAuditWindow) inspect(ctx context.Context) (CNPGNativeAuditCut, 
 	through := time.Now().UTC()
 	info, err := w.file.Stat()
 	if err != nil || info.Size() < int64(w.size) || info.Size() > cnpgWriterGuardMaxAuditFile || through.Before(w.through) {
-		w.failed = true
+		w.failed.Store(true)
 		return none, nil, dborderowner.ErrUnavailable
 	}
 	raw := make([]byte, info.Size())
@@ -270,7 +332,7 @@ func (w *CNPGKindAuditWindow) inspect(ctx context.Context) (CNPGNativeAuditCut, 
 		}
 	}
 	if w.size > 0 && sha256.Sum256(raw[:w.size]) != w.digest {
-		w.failed = true
+		w.failed.Store(true)
 		return none, nil, dborderowner.ErrUnavailable
 	}
 	after, err := w.read(ctx)
@@ -279,13 +341,13 @@ func (w *CNPGKindAuditWindow) inspect(ctx context.Context) (CNPGNativeAuditCut, 
 	}
 	active, err := openCNPGNativeAuditFile(w.path)
 	if err != nil {
-		w.failed = true
+		w.failed.Store(true)
 		return none, nil, dborderowner.ErrUnavailable
 	}
 	live, err := active.Stat()
 	active.Close()
 	if err != nil || !os.SameFile(w.info, live) || live.Size() < info.Size() {
-		w.failed = true
+		w.failed.Store(true)
 		return none, nil, dborderowner.ErrUnavailable
 	}
 	if before != after || live.Size() != info.Size() || ctx.Err() != nil {
@@ -298,7 +360,7 @@ func (w *CNPGKindAuditWindow) inspect(ctx context.Context) (CNPGNativeAuditCut, 
 	}
 	if !validateCNPGNativeAuditPairs(ctx, raw, w.epoch.Namespace.Namespace, w.start, through, int(after.Requests), nil) {
 		if ctx.Err() == nil {
-			w.failed = true
+			w.failed.Store(true)
 		}
 		return none, nil, dborderowner.ErrUnavailable
 	}
@@ -320,7 +382,5 @@ func (w *CNPGKindAuditWindow) IntakeReady() bool {
 	if w == nil {
 		return false
 	}
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	return !w.failed && w.file != nil
+	return w.ready.Load() && !w.failed.Load()
 }

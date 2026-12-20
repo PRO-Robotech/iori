@@ -215,12 +215,12 @@ func TestCNPGKindAuditEpochAndSinkFailures(t *testing.T) {
 				t.Fatal("accepted an uncertain observation")
 			}
 			if fault == "cancel" || fault == "bracket" {
-				if w.failed {
+				if w.failed.Load() {
 					t.Fatal("transient race poisoned the epoch")
 				}
 				return
 			}
-			if !w.failed {
+			if !w.failed.Load() {
 				t.Fatal("permanent continuity loss was retriable")
 			}
 			if err := w.Check(t.Context()); err == nil {
@@ -244,5 +244,80 @@ func TestCNPGKindAuditRequiresZeroEnrollment(t *testing.T) {
 	if w, err := OpenCNPGKindAuditWindow(t.Context(), epoch, f.path, read); err == nil {
 		w.Close()
 		t.Fatal("accepted an existing file without matching process coverage")
+	}
+}
+
+func TestCNPGKindAuditRestartRequiresSameEnrolledSource(t *testing.T) {
+	f := newCNPGNativeAuditCoverageFixture(t)
+	epoch := f.start.Epoch
+	w, s := kindAuditFixture(t, f, epoch)
+	initial, err := w.Start()
+	if err != nil {
+		t.Fatal(err)
+	}
+	read := func(context.Context) (CNPGKindAuditSample, error) { return *s, nil }
+	if err := w.Close(); err != nil || w.IntakeReady() {
+		t.Fatal("closed source reported ready")
+	}
+	a, b := f.events()
+	f.write(t, a, b)
+	s.Requests, s.Events = 1, 2
+	resumed, err := ResumeCNPGKindAuditWindow(t.Context(), epoch, f.path, read, initial)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resumed.Close()
+	if again, err := resumed.Start(); err != nil || again != initial {
+		t.Fatal("start of coverage was silently moved")
+	}
+	q := CNPGNativeAuditCutQuery{APIServer: epoch.APIServer, Qualification: f.query, Challenge: uid(1192)}
+	got, err := resumed.ReadObservation(t.Context(), q)
+	if err != nil || !bytes.Equal(got.Event, encodeCNPGNativeAuditTestEvent(t, b)) {
+		t.Fatalf("original evidence unavailable after restart: %v", err)
+	}
+	for _, fault := range []string{"start", "epoch", "file", "process", "partial", "errors", "rotated"} {
+		t.Run(fault, func(t *testing.T) {
+			boundary, live := initial, *s
+			switch fault {
+			case "start":
+				boundary.CoveredFrom = live.ProcessStart.Add(-time.Second)
+			case "epoch":
+				boundary.Epoch.Namespace.NamespaceUID = uid(171)
+			case "file":
+				boundary.Source[0] ^= 1
+			case "process":
+				live.ProcessStart = live.ProcessStart.Add(time.Second)
+			case "partial":
+				live.Events = 1
+			case "errors":
+				live.SinkErrors = 1
+			case "rotated":
+				if err := os.Rename(f.path, f.path+".retired"); err != nil {
+					t.Fatal(err)
+				}
+				f.write(t, a, b)
+			}
+			if r, err := ResumeCNPGKindAuditWindow(t.Context(), epoch, f.path, func(context.Context) (CNPGKindAuditSample, error) { return live, nil }, boundary); err == nil {
+				r.Close()
+				t.Fatal("resumed a changed or incomplete audit source")
+			}
+		})
+	}
+}
+
+func TestCNPGKindIntakeReadyDoesNotWaitForLargeScrape(t *testing.T) {
+	f := newCNPGNativeAuditCoverageFixture(t)
+	w, _ := kindAuditFixture(t, f, f.start.Epoch)
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	done := make(chan bool, 1)
+	go func() { done <- w.IntakeReady() }()
+	select {
+	case ok := <-done:
+		if !ok {
+			t.Fatal("active window not ready")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("local readiness waited for API metrics")
 	}
 }

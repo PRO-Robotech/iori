@@ -6,6 +6,7 @@
 package dbordereffect
 
 import (
+	"crypto/sha256"
 	"os"
 
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
@@ -17,4 +18,8 @@ func readCNPGNativeAuditPrefix(string, int) ([]byte, error) {
 
 func openCNPGNativeAuditFile(string) (*os.File, error) {
 	return nil, dborderowner.ErrUnavailable
+}
+
+func cnpgAuditFileIdentity(*os.File) ([sha256.Size]byte, error) {
+	return [sha256.Size]byte{}, dborderowner.ErrUnavailable
 }

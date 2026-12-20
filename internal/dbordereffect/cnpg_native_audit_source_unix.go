@@ -6,6 +6,8 @@
 package dbordereffect
 
 import (
+	"crypto/sha256"
+	"encoding/binary"
 	"io"
 	"os"
 	"path/filepath"
@@ -53,4 +55,13 @@ func openCNPGNativeAuditFile(path string) (*os.File, error) {
 		return nil, dborderowner.ErrUnavailable
 	}
 	return file, nil
+}
+
+func cnpgAuditFileIdentity(file *os.File) ([sha256.Size]byte, error) {
+	var stat unix.Stat_t
+	if err := unix.Fstat(int(file.Fd()), &stat); err != nil {
+		return [sha256.Size]byte{}, dborderowner.ErrUnavailable
+	}
+	data := binary.BigEndian.AppendUint64([]byte("iori/cnpg/audit/file/v1\x00"), uint64(stat.Dev))
+	return sha256.Sum256(binary.BigEndian.AppendUint64(data, uint64(stat.Ino))), nil
 }
