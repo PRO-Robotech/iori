@@ -70,6 +70,7 @@ type WorkloadPlan struct {
 	Bindings                    []statusevidence.Binding
 	Render                      []WorkloadRenderBinding
 	DirectDelivery              *DirectDeliveryPlan
+	JobMigrationApproval        json.RawMessage
 }
 
 // DirectDeliveryPlan pins the material and token audiences used by the direct launcher.
@@ -122,19 +123,20 @@ type workloadPlanSelector struct {
 }
 
 type workloadPlanData struct {
-	ProfileID         string                  `json:"profileId"`
-	ClusterID         string                  `json:"clusterId"`
-	NamespaceUID      string                  `json:"namespaceUid"`
-	ServiceAccountUID string                  `json:"serviceAccountUid"`
-	VaultAuthMount    string                  `json:"vaultAuthMount"`
-	VaultRole         string                  `json:"vaultRole"`
-	VaultAudience     string                  `json:"vaultAudience"`
-	ACLDigest         string                  `json:"aclDigest"`
-	LaunchPlanDigest  string                  `json:"launchPlanDigest"`
-	ProfileDigest     string                  `json:"profileDigest"`
-	Bindings          []bindingData           `json:"bindings"`
-	Render            []WorkloadRenderBinding `json:"render"`
-	DirectDelivery    *DirectDeliveryPlan     `json:"directDelivery,omitempty"`
+	ProfileID            string                  `json:"profileId"`
+	ClusterID            string                  `json:"clusterId"`
+	NamespaceUID         string                  `json:"namespaceUid"`
+	ServiceAccountUID    string                  `json:"serviceAccountUid"`
+	VaultAuthMount       string                  `json:"vaultAuthMount"`
+	VaultRole            string                  `json:"vaultRole"`
+	VaultAudience        string                  `json:"vaultAudience"`
+	ACLDigest            string                  `json:"aclDigest"`
+	LaunchPlanDigest     string                  `json:"launchPlanDigest"`
+	ProfileDigest        string                  `json:"profileDigest"`
+	Bindings             []bindingData           `json:"bindings"`
+	Render               []WorkloadRenderBinding `json:"render"`
+	DirectDelivery       *DirectDeliveryPlan     `json:"directDelivery,omitempty"`
+	JobMigrationApproval json.RawMessage         `json:"jobMigrationApproval,omitempty"`
 }
 
 func NewWorkloadPlanClient(config WorkloadPlanConfig) (*WorkloadPlanClient, error) {
@@ -284,7 +286,7 @@ func (data workloadPlanData) workloadPlan(scope statusevidence.Scope, target sto
 		ClusterID: data.ClusterID, NamespaceUID: data.NamespaceUID, ServiceAccountUID: data.ServiceAccountUID,
 		VaultAuthMount: data.VaultAuthMount, VaultRole: data.VaultRole, VaultAudience: data.VaultAudience,
 		ACLDigest: data.ACLDigest, LaunchPlanDigest: data.LaunchPlanDigest, ProfileDigest: data.ProfileDigest,
-		Bindings: bindings, Render: data.Render, DirectDelivery: data.DirectDelivery,
+		Bindings: bindings, Render: data.Render, DirectDelivery: data.DirectDelivery, JobMigrationApproval: data.JobMigrationApproval,
 	}
 }
 
@@ -293,7 +295,7 @@ func decodeWorkloadPlanData(raw []byte, profileID string, requireBindingDigest b
 	if decodeObject(raw, &data) != nil || !wireIDPattern.MatchString(data.ProfileID) ||
 		(profileID != "" && profileID != data.ProfileID) || !referencePattern.MatchString(data.ClusterID) ||
 		!referencePattern.MatchString(data.NamespaceUID) || !referencePattern.MatchString(data.ServiceAccountUID) ||
-		!validProviderStrings(data.VaultAudience) || !validWorkloadPlanDelivery(data) ||
+		!validProviderStrings(data.VaultAudience) || !validWorkloadPlanDelivery(data) || !validJobMigrationReceipt(data) ||
 		!wireDigestPattern.MatchString(data.ACLDigest) || !wireDigestPattern.MatchString(data.LaunchPlanDigest) ||
 		!wireDigestPattern.MatchString(data.ProfileDigest) || data.Bindings == nil || data.Render == nil || len(data.Bindings) != len(data.Render) {
 		return workloadPlanData{}, nil, errMalformedEvidence

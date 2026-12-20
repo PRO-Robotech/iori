@@ -6,11 +6,12 @@ package workloaddelivery
 import "github.com/PRO-Robotech/iori/internal/jwsv1"
 
 const (
-	MigrationDatabaseURLEnv  = "MIGRATION_DATABASE_URL"
-	MigrationDatabaseCAEnv   = "MIGRATION_DATABASE_CA"
-	MigrationDatabaseURLFile = "migration-database-url"
-	MigrationDatabaseCAFile  = "migration-database-ca"
-	MigrationFileVersion     = 1
+	MigrationDatabaseURLEnv      = "MIGRATION_DATABASE_URL"
+	MigrationDatabaseCAEnv       = "MIGRATION_DATABASE_CA"
+	MigrationDatabaseURLFile     = "migration-database-url"
+	MigrationDatabaseCAFile      = "migration-database-ca"
+	MigrationFileVersion         = 1
+	MaxJobMigrationApprovalBytes = 16 << 10
 )
 
 // JobMigrationSelection pins the exact human decision already accepted for the
