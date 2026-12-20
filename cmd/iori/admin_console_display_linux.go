@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/PRO-Robotech/corelib/ids"
+	"github.com/PRO-Robotech/iori/internal/databaseidentity"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/spec"
 	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
@@ -81,6 +82,15 @@ func adminConsoleVisiblePrefix(line []byte) int {
 				}
 				resource = "-"
 			}
+		case verb == "top" && resource == "" && (word == "database" || word == "db" || strings.HasPrefix(word, "database/") || strings.HasPrefix(word, "db/")):
+			kind, id, qualified := strings.Cut(word, "/")
+			if qualified && !databaseidentity.ValidSourceID(id) {
+				return offset + len(kind) + 1
+			}
+			resource = "database"
+			if qualified {
+				resource = "-"
+			}
 		case consoleEnvTarget(verb) && resource == "env":
 			if !adminConsoleValue(word, "ien-", partial) {
 				return offset
@@ -88,6 +98,9 @@ func adminConsoleVisiblePrefix(line []byte) int {
 			resource = "-"
 		case consoleEnvTarget(verb) && resource == "":
 			choices := "env env/"
+			if verb == "top" {
+				choices += " database database/ db db/"
+			}
 			if verb == "logs" {
 				choices += " app ingress build db"
 			}
@@ -263,7 +276,7 @@ func adminConsoleEchoFlag(verb, subcommand, flag string, partial bool) (string, 
 	if verb == "describe" && adminConsoleWord(flag, "--observability", partial) {
 		return "", true
 	}
-	if verb == "describe" && adminConsoleWord(flag, "--start --end", partial) {
+	if (verb == "describe" || verb == "top") && adminConsoleWord(flag, "--start --end", partial) {
 		return "observation-time", true
 	}
 	if (verb == "top" || verb == "describe") && adminConsoleWord(flag, "--resources", partial) {

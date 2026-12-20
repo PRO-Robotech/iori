@@ -1255,6 +1255,57 @@ def verify_usage_snapshot(reply, address, revision, *, kind="worker", replicas=1
     return True
 
 
+DATABASE_METRICS = (
+    "cnpg_pg_database_size_bytes", "cnpg_pg_stat_database_xact_commit", "cnpg_pg_stat_database_xact_rollback",
+    "cnpg_pg_stat_database_blks_hit", "cnpg_pg_stat_database_blks_read", "cnpg_pg_stat_database_temp_bytes",
+    "cnpg_pg_stat_database_deadlocks",
+)
+
+
+def verify_database_metrics(reply, address, revision, now):
+    require(isinstance(reply, dict) and set(reply) == {
+        "environmentId", "requestId", "sourceId", "revision", "start", "end", "series"
+    } and reply["environmentId"] == address["environmentId"] and reply["requestId"] == POSTGRES_ORDER["id"]
+            and reply["sourceId"] == database_source_id(address) and reply["revision"] == str(revision),
+            "unexpected database metrics identity or fields")
+    start, end, series = reply["start"], reply["end"], reply["series"]
+    require(type(start) is int and type(end) is int and start > 0 and end - start == 300 and now - 60 <= end <= now + 1
+            and isinstance(series, list) and len(series) == len(DATABASE_METRICS), "invalid database metrics window or series")
+    current = True
+    for name, row in zip(DATABASE_METRICS, series):
+        require(isinstance(row, dict) and set(row) == {"metric", "samples"} and row["metric"] == name
+                and isinstance(row["samples"], list) and len(row["samples"]) <= 4096, "invalid database metric")
+        previous = start * 1000 - 1
+        for sample in row["samples"]:
+            require(isinstance(sample, dict) and set(sample) == {"timestampMillis", "value"}
+                    and type(sample["timestampMillis"]) is int and previous < sample["timestampMillis"] <= end * 1000
+                    and type(sample["value"]) in (float, int) and 0 <= sample["value"] < float("inf"),
+                    "invalid database metric sample")
+            previous = sample["timestampMillis"]
+        if not row["samples"] or previous < (now - 120) * 1000:
+            current = False
+        elif name == "cnpg_pg_database_size_bytes":
+            require(row["samples"][-1]["value"] > 0, "the connected database cannot have zero size")
+    return current
+
+
+def verify_worker_log_page(reply, pods, now):
+    require(isinstance(reply, dict) and set(reply) == {"start", "end", "limit", "events"}
+            and type(reply["start"]) is int and type(reply["end"]) is int and reply["end"] - reply["start"] == 900
+            and now - 60 <= reply["end"] <= now + 1 and reply["limit"] == 20
+            and isinstance(reply["events"], list) and len(reply["events"]) <= 20, "invalid application log page")
+    seen = set()
+    for entry in reply["events"]:
+        require(isinstance(entry, dict) and set(entry) == {"podName", "container", "stream", "timestamp", "message"}
+                and isinstance(entry["podName"], str) and entry["podName"] in pods and entry["container"] == "app"
+                and entry["stream"] == "stdout" and entry["message"] == "iori-bindings-ok",
+                "unexpected application log source or message")
+        instant = verified_instant(entry["timestamp"])
+        require(reply["start"] <= instant.timestamp() < reply["end"], "application log outside requested window")
+        seen.add(entry["podName"])
+    return bool(pods) and seen == pods
+
+
 def verified_database_status(status, address, revision):
     require(isinstance(status, dict) and status.get("environmentId") == address["environmentId"] and status.get("requestId") == POSTGRES_ORDER["id"]
             and status.get("class") == POSTGRES_ORDER["class"] and status.get("revision") == str(revision)
@@ -4844,6 +4895,32 @@ class Acceptance:
                 return
             time.sleep(min(10, seconds_left(deadline, message)))
 
+    def verify_live_database_metrics(self, console, address, revision):
+        deadline = time.monotonic() + 240
+        message = "no recent samples for all seven PostgreSQL metrics on the current primary"
+        while True:
+            reply = self.command(console, "read the ordered PostgreSQL database size and counters",
+                                 "top", "database/" + database_source_id(address), "--env", "env/" + address["environmentId"],
+                                 "--since", "5m", "-o", "json", timeout=min(45, seconds_left(deadline, message)), notices=None)
+            if verify_database_metrics(reply, address, revision, int(time.time())):
+                return
+            time.sleep(min(10, seconds_left(deadline, message)))
+
+    def verify_live_worker_logs(self, console, address, expected):
+        items = self.read_kube("-n", address["accountId"], "get", "pods")["items"]
+        pods = {pod["metadata"]["name"] for pod in items if pod["metadata"]["uid"] in expected}
+        require(pods and len(pods) == len(expected), "the worker changed before the log check")
+        deadline = time.monotonic() + 210
+        message = "no startup marker for the verified worker in application logs"
+        while True:
+            reply = self.command(console, "read only the current worker startup marker through Iori",
+                                 "logs", "env/" + address["environmentId"], "--source", "app",
+                                 "--since", "15m", "--limit", "20", "-o", "json",
+                                 timeout=min(45, seconds_left(deadline, message)), notices=None)
+            if verify_worker_log_page(reply, pods, int(time.time())):
+                return
+            time.sleep(min(5, seconds_left(deadline, message)))
+
     def database_trial(self, console, address, image, first):
         env, app = address["environmentId"], address["applicationId"]
         request, source = POSTGRES_ORDER["id"], database_source_id(address)
@@ -4889,6 +4966,7 @@ class Acceptance:
                 "database access changed the workload service account")
         self.verify_database_delivery(address, revision, image, grant, uid)
         self.verify_live_usage(console, address, revision)
+        self.verify_live_database_metrics(console, address, revision)
         self.import_notes(console, address)
 
     def import_notes(self, console, address):
@@ -5399,6 +5477,7 @@ class Acceptance:
         require(int(revision) == int(first) + 1, "the bound revision was not committed")
         self.observe(console, env, revision)
         original = self.verify_delivery(account, app, env, revision, image)
+        self.verify_live_worker_logs(console, address, original)
         require(self.service_account_uid(account, app) == account_uid, "bound revision replaced the ServiceAccount")
 
         self.phase("scale the same worker with its existing grants")

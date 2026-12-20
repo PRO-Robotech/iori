@@ -41,7 +41,7 @@ func completionWords(attached bool) map[string]string {
 		"project":   "create status",
 		"secret":    "confirm-registration create delete get list read update",
 		"spec":      "export history render show validate",
-		"top":       "env",
+		"top":       "env database",
 	}
 	if attached {
 		words[""] += " exit put web workload"

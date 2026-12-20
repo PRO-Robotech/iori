@@ -73,7 +73,7 @@ source <(iori completion bash)
    | Журналы | `logs env/ENV_ID --since 5m`, `logs env/ENV_ID -f`, `logs env/ENV_ID --source ingress`, `logs env/ENV_ID --source build`, `logs env/ENV_ID --source db --database REQUEST_ID` |
    | HTTP, журналы и ресурсы | `describe env/ENV_ID --observability --resources`, `top env/ENV_ID --since 15m`, `top env/ENV_ID --resources -o wide` |
    | Действия в окружении | `get events --for env/ENV_ID -o wide` показывает аудит Iori |
-   | PostgreSQL | `get databases --env env/ENV_ID -o wide`, `describe database/SOURCE_ID --env env/ENV_ID` |
+   | PostgreSQL | `get databases --env env/ENV_ID -o wide`, `describe database/SOURCE_ID --env env/ENV_ID`, `top database/SOURCE_ID --env env/ENV_ID` |
    | Согласование миграции PostgreSQL | `database migration preview --env env/JOB_ENV_ID`, затем ручное подтверждение выбранного отпечатка. [Проверка цели и подтверждение](#подтверждение-миграции-postgresql) |
 
    В таблице базы `REQUEST ID` передаётся в `logs --database` и `workload grant --database`. Ссылка `database/SOURCE_ID` подходит для `get`, `describe` и `wait`. [Диагностика PostgreSQL](#доступ-приложения-к-postgresql)
@@ -967,10 +967,11 @@ workload grant --app APP_ID --env ENV_ID --config CONFIG_ID --binding CONFIG_BIN
 get databases --env env/ENV_ID
 describe database/SOURCE_ID --env env/ENV_ID
 wait --for=condition=Ready database/SOURCE_ID --env env/ENV_ID
+top database/SOURCE_ID --env env/ENV_ID
 logs env/ENV_ID --source db --database database/SOURCE_ID
 ```
 
-Скопируйте строку `database/SOURCE_ID` из `get databases --env env/ENV_ID -o name`. Её можно передать в `describe`, `wait`, `logs --source db` и `workload get|grant|revoke` с тем же окружением. Для журналов и прав также подходит `REQUEST_ID` из декларации. При передаче ссылки CLI сверяет её с принятым заказом через `GetEnvironment`. Для чтения только журналов без доступа к декларации передавайте `REQUEST_ID`.
+Скопируйте строку `database/SOURCE_ID` из `get databases --env env/ENV_ID -o name`. Её можно передать в `describe`, `wait`, `top`, `logs --source db` и `workload get|grant|revoke` с тем же окружением. Для журналов и прав также подходит `REQUEST_ID` из декларации. При передаче ссылки CLI сверяет её с принятым заказом через `GetEnvironment`. Для чтения только журналов без доступа к декларации передавайте `REQUEST_ID`.
 
 ```text
 workload grant --app app/APP_ID --env env/ENV_ID --database database/SOURCE_ID
@@ -1297,8 +1298,10 @@ describe env/staging --observability --since 5m --resources
 | --- | --- | --- |
 | HTTP ingress и частоты | `logs env/ENV_ID --source ingress --since 5m`, `top env/ENV_ID --since 5m --step 15s -o wide` | Сценарий `web` сверяет HTTPS-запрос с записью Envoy и обеими сериями. |
 | CPU и память Pod | `top env/ENV_ID --resources -o wide` | Сценарий `database` проверяет свежий снимок своего готового worker. |
-| Приложение и сборка | `logs env/ENV_ID --source app`, `logs env/ENV_ID --source build` | Публичные команды требуют подключённого сбора CRI соответствующих Pod и `runtime.workloadLogs` в Iori API. Управляемый Kind-профиль выбирает только записи Envoy. |
-| PostgreSQL | `get databases --env env/ENV_ID`, `logs env/ENV_ID --source db --database REQUEST_ID` | Сценарий `database` подтверждает подключение и права. Для журнала нужны отдельный сбор CRI CNPG и настроенный reader. |
+| Приложение | `logs env/ENV_ID --source app --since 15m` | Сценарий `bindings` ищет в журнале выбранного worker строку `iori-bindings-ok`. Встроенный источник охватывает контейнер `app` в Pod подтверждённых Deployment. |
+| Сборка | `logs env/ENV_ID --source build` | Чтобы получить сообщения, нужен подключённый источник журналов сборки. |
+| PostgreSQL | `get databases --env env/ENV_ID`, `top database REQUEST_ID --env env/ENV_ID` | Сценарий `database` сверяет заявку с источником и требует семь свежих рядов на текущем primary. |
+| Журнал PostgreSQL | `logs env/ENV_ID --source db --database REQUEST_ID` | Для чтения нужен отдельный источник событий CNPG. Мониторинг на порту `9187` даёт числовые метрики. |
 | Диск и сеть Pod | `logs env/ENV_ID --source ingress` содержит число байт конкретного HTTP-события. | Потребление диска и сетевые счётчики Pod в этой поставке не измеряются через публичный Iori API. |
 
 Сценарии `web` и `database` из поставляемого `accept_openbao_kind.py` создают синтетическое окружение и выполняют соответствующие проверки из пользовательской консоли. Для чтения уже работающего окружения выполните команды выше в исходном пользовательском сеансе. [Приёмка Kind](openbao-kind.md#приёмка-из-pod-admin)
@@ -1351,6 +1354,26 @@ describe env/ENV_ID --resources
 После первой выкладки, переноса или замены Pod дождитесь двух свежих отчётов с одинаковым набором подтверждённых UID. Строка показывает состояние компонента и причину отсутствия потребления, например ожидание отчёта, смену состава Pod, нехватку замеров или недоступность источника. Если для готового компонента ещё нет замеров, повторите команду через 15 секунд. Прочерк означает отсутствие измерения. Ноль означает измеренное нулевое потребление. У приостановленных компонентов и Job есть собственный статус без значений CPU и памяти.
 
 Режим `top env/ENV_ID` с `--since` и `--step` показывает историю HTTP-метрик. Режим `--resources` читает текущую ревизию и использует время подтверждённых наблюдений.
+
+### Статистика PostgreSQL
+
+В консоли `admin` выберите окружение и найдите заказ базы. Подставьте его `REQUEST_ID` или целую ссылку `database/SOURCE_ID` из `get databases -o name`.
+
+```text
+get databases --env env/ENV_ID -o wide
+describe database REQUEST_ID --env env/ENV_ID
+top database REQUEST_ID --env env/ENV_ID
+top database/SOURCE_ID --env env/ENV_ID --since 1h -o wide
+top database REQUEST_ID --env env/ENV_ID --since 5m -o json
+```
+
+При выбранном приложении подходит и имя окружения, например `top database notes-db --env env/staging`. Для запуска из локальной оболочки добавьте `iori` перед командой. Пользователю нужны `readEnvironment` и `readRevisionStatus` в этом окружении.
+
+По умолчанию таблица показывает последнее значение каждого ряда за 15 минут, время его измерения по UTC и число замеров. Размер базы указан в байтах. Завершённые и отменённые транзакции, попадания в буферный кеш, прочитанные блоки, байты временных файлов и взаимоблокировки представляют собой накопительные счётчики PostgreSQL. Они могут сброситься. Параметр `--since` ограничивает окно поиска. Он не обнуляет счётчики на начало окна.
+
+`-o wide` выводит исходные замеры. Для точного диапазона используйте `--start UNIX --end UNIX` в секундах UTC вместо `--since`. Доступно до 24 часов за последние семь суток. В JSON поле `timestampMillis` содержит время замера в миллисекундах. Прочерк и пустой массив обозначают отсутствие замеров. Число `0` означает, что измерение выполнено и значение равно нулю.
+
+Iori показывает текущий primary с момента последней подтверждённой смены экземпляра, публикации базы или запуска PostgreSQL. После переключения дождитесь новых замеров. При пустом ответе проверьте `describe database`, дождитесь следующего опроса через 30 секунд и повторите чтение. Если база остаётся `Ready` и через несколько опросов все ряды пусты, передайте оператору окружение, заявку и время проверки. При временном отказе Iori повторите запрос после стабилизации primary.
 
 ### Журналы окружения
 

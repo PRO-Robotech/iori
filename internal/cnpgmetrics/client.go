@@ -9,13 +9,15 @@ import (
 	"cmp"
 	"context"
 	"crypto/tls"
-	"encoding/json"
 	"maps"
 	"math"
 	"slices"
 	"time"
 
+	"github.com/gowebpki/jcs"
+
 	"github.com/PRO-Robotech/iori/internal/cnpgmetrics/contract"
+	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/observabilityhttp"
 )
 
@@ -92,6 +94,10 @@ func measureEmpty(q Query) Result {
 }
 
 func readSamples(raw []byte, s selection, q Query) (Result, error) {
+	// Victoria's JSON Lines export terminates every row, including the last.
+	if len(raw) > 0 && raw[len(raw)-1] != '\n' {
+		return Result{}, ErrUnavailable
+	}
 	type points struct {
 		labels map[string]string
 		values map[int64]float64
@@ -109,7 +115,10 @@ func readSamples(raw []byte, s selection, q Query) (Result, error) {
 			Timestamps []int64           `json:"timestamps"`
 			Values     []*float64        `json:"values"`
 		}
-		if json.Unmarshal(scanner.Bytes(), &row) != nil || len(row.Timestamps) == 0 ||
+		// The exporter may split one series across lines. Reject ambiguous
+		// labels and duplicate fields before they can replace a scope check.
+		canonical, err := jcs.Transform(scanner.Bytes())
+		if err != nil || !jwsv1.DecodeCanonical(canonical, &row) || len(row.Timestamps) == 0 ||
 			len(row.Timestamps) != len(row.Values) || len(row.Timestamps) > contract.MaxSamples {
 			return Result{}, ErrUnavailable
 		}

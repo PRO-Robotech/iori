@@ -907,6 +907,7 @@ class DatabaseAcceptanceTest(unittest.TestCase):
                           + "--" + self.address["applicationId"] + "@" + self.runner.notes_digest)
         self.runner.verify_database_delivery = Mock()
         self.runner.verify_live_usage = Mock()
+        self.runner.verify_live_database_metrics = Mock()
 
     def test_order_precedes_grant_and_both_keys_share_the_confirmed_version(self):
         order = acceptance.database_probe_spec("image")
@@ -946,6 +947,7 @@ class DatabaseAcceptanceTest(unittest.TestCase):
         self.runner.verify_database_delivery.assert_called_once_with(self.address, "2", "image",
                                                                       dict(self.grant, operationId="iop" + "7" * 17), "expected-uid")
         self.runner.verify_live_usage.assert_called_once_with(self.console, self.address, "2")
+        self.runner.verify_live_database_metrics.assert_called_once_with(self.console, self.address, "2")
 
     def test_notes_example_checks_digest_account_and_app_after_import(self):
         for replacement in (self.address["accountId"], self.address["applicationId"], self.runner.notes_digest):
@@ -953,6 +955,41 @@ class DatabaseAcceptanceTest(unittest.TestCase):
                 self.runner.command = Mock(return_value={"image": self.published.replace(replacement, "other")})
                 with self.assertRaisesRegex(acceptance.AcceptanceFailure, "published Notes image"):
                     self.runner.import_notes(self.console, self.address)
+
+    def test_metrics_need_a_fresh_complete_series_for_the_current_database(self):
+        now = 1800000000
+        rows = [{"metric": name, "samples": [{"timestampMillis": now * 1000 - 123, "value": 0}]}
+                for name in acceptance.DATABASE_METRICS]
+        rows[0]["samples"][0]["value"] = 8192
+        page = dict(environmentId=self.address["environmentId"], requestId="notes-db", sourceId=self.source,
+                    revision="2", start=now-300, end=now, series=rows)
+        check = lambda response: acceptance.verify_database_metrics(response, self.address, "2", now)
+        self.assertTrue(check(page))
+        for samples in ([], [{"timestampMillis": (now-121)*1000, "value": 0}]):
+            self.assertFalse(check(dict(page, series=[*rows[:-1], dict(rows[-1], samples=samples)])))
+        for changed in ({"sourceId": "other"}, {"revision": "1"}, {"requestId": "sibling"}, {"start": now-3600},
+                        {"podUid": "private"}, {"series": rows[:-1]}, {"series": list(reversed(rows))}):
+            with self.subTest(changed=tuple(changed)), self.assertRaises(acceptance.AcceptanceFailure):
+                check(dict(page, **changed))
+        sample = rows[0]["samples"][0]
+        for malformed in ([sample, sample], [dict(sample, value=0)], [dict(sample, value=True)],
+                          [dict(sample, value=float("nan"))], [dict(sample, timestampMillis=now*1000+1)]):
+            with self.assertRaises(acceptance.AcceptanceFailure):
+                check(dict(page, series=[dict(rows[0], samples=malformed), *rows[1:]]))
+
+    def test_metrics_read_uses_public_cli_and_retries_incomplete_samples(self):
+        now = 1800000000
+        rows = [{"metric": name, "samples": [{"timestampMillis": now * 1000 - 125, "value": 42}]}
+                for name in acceptance.DATABASE_METRICS]
+        page = dict(environmentId=self.address["environmentId"], requestId="notes-db", sourceId=self.source,
+                    revision="2", start=now-300, end=now, series=rows)
+        self.runner.command = Mock(side_effect=[dict(page, series=[dict(row, samples=[]) for row in rows]), page])
+        with patch.object(acceptance.time, "time", return_value=now), patch.object(acceptance.time, "sleep"):
+            acceptance.Acceptance.verify_live_database_metrics(self.runner, self.console, self.address, "2")
+        self.assertEqual(self.runner.command.call_count, 2)
+        self.assertEqual(self.runner.command.call_args.args[2:],
+                         ("top", "database/" + self.source, "--env", "env/" + self.address["environmentId"],
+                          "--since", "5m", "-o", "json"))
 
     def test_database_ingress_pins_logical_version_owner_and_port(self):
         prefix = "iori.pro-robotech.io/"
@@ -4217,6 +4254,25 @@ class WorkerLifecycleTest(unittest.TestCase):
 
 
 class WorkerBindingTrialTest(unittest.TestCase):
+    def test_verified_app_marker_must_arrive_through_the_user_log_api(self):
+        now = 1800000000
+        log = dict(stream="stdout", message="iori-bindings-ok", container="app", podName="bound",
+                   timestamp=acceptance.datetime.fromtimestamp(now-60, acceptance.timezone.utc).isoformat().replace("+00:00", "Z"))
+        page = dict(start=now-900, end=now, limit=20, events=[log])
+        runner, console = acceptance.Acceptance(), Mock()
+        runner.command = Mock(side_effect=[dict(page, events=[]), page])
+        runner.read_kube = Mock(return_value={"items": [{"metadata": {"uid": "verified", "name": "bound"}},
+                                                      {"metadata": {"uid": "other", "name": "sibling"}}]})
+        with patch.object(acceptance.time, "time", return_value=now), patch.object(acceptance.time, "sleep"):
+            runner.verify_live_worker_logs(console, {"accountId": "account", "environmentId": "env"}, {"verified"})
+        self.assertEqual(runner.command.call_count, 2)
+        self.assertEqual(runner.command.call_args.args[2:],
+                         ("logs", "env/env", "--source", "app", "--since", "15m", "--limit", "20", "-o", "json"))
+        for changed in ({"podName": "sibling"}, {"container": "init"}, {"message": "unexpected"},
+                        {"timestamp": "2000-01-01T00:00:00Z"}, {"stream": "stderr"}, {"private": True}):
+            with self.subTest(changed=tuple(changed)), self.assertRaises(acceptance.AcceptanceFailure):
+                acceptance.verify_worker_log_page(dict(page, events=[dict(log, **changed)]), {"bound"}, now)
+
     def test_both_exact_grant_reads_refuse_confirmation_before_unbound_rollback(self):
         runner = acceptance.Acceptance()
         console = Mock(spec=acceptance.AdminStream)
@@ -4225,6 +4281,7 @@ class WorkerBindingTrialTest(unittest.TestCase):
         runner.validate_spec = Mock(return_value={"valid": True})
         runner.write_revision = Mock(side_effect=[{"revision": value} for value in ("2", "3", "4")])
         runner.observe = Mock()
+        runner.verify_live_worker_logs = Mock()
         runner.verify_delivery = Mock(side_effect=[set(), {"bound-pod"}, {"scaled-1", "scaled-2"}, set()])
         runner.service_account_uid = Mock(return_value="initial-sa-uid")
         account, app, env, image = "account", "app", "environment", "image"
@@ -4257,6 +4314,7 @@ class WorkerBindingTrialTest(unittest.TestCase):
         with redirect_stdout(io.StringIO()):
             address = {"accountId": account, "applicationId": app, "environmentId": env}
             saved = runner.bindings_trial(console, address, image, "1")
+            runner.verify_live_worker_logs.assert_called_once_with(console, address, {"bound-pod"})
             self.assertNotIn("first.intent.json", repr(saved))
             runner.recover_worker(console, saved)
 

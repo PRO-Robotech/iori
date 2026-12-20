@@ -54,11 +54,15 @@ func startProxy(t *testing.T, read func() (*observationregistry.Registry, error)
 	config *tls.Config,
 ) string {
 	t.Helper()
+	return startQueryProxy(t, newQueryServer(newQueryHandler(read, transport), config))
+}
+
+func startQueryProxy(t *testing.T, server *http.Server) string {
+	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	server := newQueryServer(newQueryHandler(read, transport), config)
 	ctx, cancel := context.WithCancel(t.Context())
 	stopped := make(chan error, 1)
 	go func() { stopped <- serve(ctx, server, listener) }()

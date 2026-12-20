@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"slices"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -28,6 +27,21 @@ func validDatabaseStatusSelector(id string, qualified bool) bool {
 	return databaseidentity.ValidSourceID(id) || !qualified && databaseidentity.ValidRequestID(id)
 }
 
+func databaseStatusSelector(names []string) string {
+	switch len(names) {
+	case 1:
+		kind, id, ok := strings.Cut(names[0], "/")
+		if ok && getResourceKind(kind) == "database" && validDatabaseStatusSelector(id, true) {
+			return id
+		}
+	case 2:
+		if getResourceKind(names[0]) == "database" && validDatabaseStatusSelector(names[1], false) {
+			return names[1]
+		}
+	}
+	return ""
+}
+
 func parseDatabaseWait(args []string, profile string) (command, error) {
 	cmd := command{name: "database wait"}
 	flags := newCommandFlags("wait")
@@ -43,20 +57,9 @@ func parseDatabaseWait(args []string, profile string) (command, error) {
 	if err != nil {
 		return cmd, err
 	}
-	var qualified bool
-	switch len(names) {
-	case 1:
-		kind, id, ok := strings.Cut(names[0], "/")
-		if ok && getResourceKind(kind) == "database" {
-			cmd.resourceID, qualified = id, true
-		}
-	case 2:
-		if getResourceKind(names[0]) == "database" {
-			cmd.resourceID = names[1]
-		}
-	}
+	cmd.resourceID = databaseStatusSelector(names)
 	cmd.envID = resourceArgument("env", cmd.envID)
-	if !validDatabaseStatusSelector(cmd.resourceID, qualified) || !jwsv1.ValidEnvironmentID(cmd.envID) {
+	if cmd.resourceID == "" || !jwsv1.ValidEnvironmentID(cmd.envID) {
 		return cmd, flags.argumentError("wait requires one database request ID or database/SOURCE_ID and --env ENV_ID")
 	}
 	if condition != databaseReadyCondition {
@@ -71,6 +74,31 @@ func parseDatabaseWait(args []string, profile string) (command, error) {
 	return cmd, flags.validateOutput(cmd.output, "table", "json")
 }
 
+func resolveDatabaseOrder(ctx context.Context, client *ioriclient.Client, cmd command, stderr io.Writer) (databaseOrderCatalogEntry, int64, int) {
+	var empty databaseOrderCatalogEntry
+	view, meta, err := client.GetEnvironment(ctx, cmd.envID)
+	if ctx.Err() != nil {
+		return empty, 0, databaseStatusContextExit(ctx, stderr)
+	}
+	if err != nil {
+		writeRequestError(stderr, meta, err)
+		return empty, 0, ioriclient.ExitCode(err)
+	}
+	selector := cmd.resourceID
+	if databaseidentity.ValidSourceID(selector) {
+		selector = "database/" + selector
+	}
+	order, err := selectedDatabaseOrder(view, cmd.envID, selector)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		if errors.Is(err, errDatabaseOrderNotFound) {
+			return empty, 0, 5
+		}
+		return empty, 0, 1
+	}
+	return order, view.GetCurrent().GetRevision(), 0
+}
+
 func runDatabaseOrderStatus(ctx context.Context, client *ioriclient.Client, cmd command, stdout, stderr io.Writer) int {
 	wait := cmd.name == "database wait"
 	if wait && cmd.timeout > 0 {
@@ -78,28 +106,10 @@ func runDatabaseOrderStatus(ctx context.Context, client *ioriclient.Client, cmd 
 		ctx, cancel = context.WithTimeout(ctx, cmd.timeout)
 		defer cancel()
 	}
-	view, meta, err := client.GetEnvironment(ctx, cmd.envID)
-	if ctx.Err() != nil {
-		return databaseStatusContextExit(ctx, stderr)
+	entry, initialRevision, code := resolveDatabaseOrder(ctx, client, cmd, stderr)
+	if code != 0 {
+		return code
 	}
-	if err != nil {
-		writeRequestError(stderr, meta, err)
-		return ioriclient.ExitCode(err)
-	}
-	entries, err := databaseOrderCatalog(view)
-	if err != nil {
-		fmt.Fprintln(stderr, err)
-		return 1
-	}
-	index := slices.IndexFunc(entries, func(entry databaseOrderCatalogEntry) bool {
-		return entry.RequestID == cmd.resourceID || entry.SourceID == cmd.resourceID
-	})
-	if index < 0 {
-		fmt.Fprintln(stderr, errDatabaseOrderNotFound)
-		return 5
-	}
-	entry := entries[index]
-	initialRevision := view.GetCurrent().GetRevision()
 	var previousReason string
 	for {
 		started := time.Now()

@@ -10,11 +10,13 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"strings"
 
 	"github.com/PRO-Robotech/iori/internal/access"
 	"github.com/PRO-Robotech/iori/internal/apiruntime"
 	"github.com/PRO-Robotech/iori/internal/applicationpublish"
 	"github.com/PRO-Robotech/iori/internal/appmetrics"
+	"github.com/PRO-Robotech/iori/internal/cnpgmetrics"
 	"github.com/PRO-Robotech/iori/internal/envwithdrawal"
 	"github.com/PRO-Robotech/iori/internal/fenceproof"
 	"github.com/PRO-Robotech/iori/internal/ingresslogs"
@@ -53,6 +55,7 @@ type RuntimeConfig struct {
 
 type applicationMetricsConfig struct {
 	QueryRangeURL string `json:"queryRangeUrl"`
+	Database      bool   `json:"database,omitempty"`
 	TLS           MTLS   `json:"tls"`
 }
 
@@ -279,6 +282,18 @@ func (c Config) LoadRuntime() (apiruntime.Config, error) {
 	if runtime.ApplicationMetrics != nil {
 		if result.ApplicationMetrics, err = runtime.ApplicationMetrics.load(); err != nil {
 			return apiruntime.Config{}, fmt.Errorf("load runtime.applicationMetrics: %w", err)
+		}
+		if cfg := runtime.ApplicationMetrics; cfg.Database {
+			if result.DatabaseOrderStatus == nil {
+				return apiruntime.Config{}, errors.New("database metrics require runtime.databaseOrderStatus")
+			}
+			origin, ok := strings.CutSuffix(cfg.QueryRangeURL, "/api/v1/query_range")
+			if !ok {
+				return apiruntime.Config{}, errors.New("database metrics require the installed observation query endpoint")
+			}
+			if result.DatabaseMetrics, err = cnpgmetrics.NewReloading(origin+cnpgmetrics.QueryPath, cfg.TLS.Load); err != nil {
+				return apiruntime.Config{}, fmt.Errorf("load runtime.applicationMetrics.database: %w", err)
+			}
 		}
 	}
 	if runtime.WorkloadUsage != nil {

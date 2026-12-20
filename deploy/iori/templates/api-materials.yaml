@@ -29,6 +29,13 @@
     {{- fail "the installed database order status transport owns runtime.databaseOrderStatus" }}
   {{- end }}
   {{- $_ := set $runtime "databaseOrderStatus" $databaseStatus.api }}
+  {{- if include "iori.kindNativeDatabaseOrders" . }}
+    {{- $metrics := get $runtime "applicationMetrics" | default dict }}
+    {{- if ne $metrics.queryRangeUrl "https://iori-observability-query.prt-observability.svc.cluster.local/api/v1/query_range" }}
+      {{- fail "ordered database metrics require the installed observation query endpoint" }}
+    {{- end }}
+    {{- $_ := set $metrics "database" true }}
+  {{- end }}
 {{- else if and (include "iori.useProjectedPins" .) (hasKey (get $config "runtime" | default dict) "databaseOrderStatus") }}
   {{- fail "runtime.databaseOrderStatus requires an installed database order directory and API metadata owner" }}
 {{- end }}

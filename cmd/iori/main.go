@@ -25,6 +25,7 @@ import (
 
 	"github.com/PRO-Robotech/iori/internal/appmetrics/contract"
 	"github.com/PRO-Robotech/iori/internal/cliwait"
+	dbmetrics "github.com/PRO-Robotech/iori/internal/cnpgmetrics/contract"
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/wirejson"
@@ -104,6 +105,8 @@ const usage = `Usage:
   iori top env ENV_ID [--since 15m | --start UNIX --end UNIX] [--step 1m] [-o table|wide|json]
   iori top env/NAME [--since 15m] [-o table|wide|json]
   iori top env/ENV_ID --resources [-o table|wide|json]
+  iori top database REQUEST_ID --env env/NAME|env/ENV_ID [--since 15m | --start UNIX --end UNIX] [-o table|wide|json]
+  iori top database/SOURCE_ID --env env/NAME|env/ENV_ID [--since 15m] [-o table|wide|json]
   iori status env/ENV_ID [--revision N] [--watch --timeout 10m] [-o table|wide|json]
   iori status --env ENV_ID [--revision N] [--watch --timeout 10m] [-o table|wide|json]
 ` + logsUsage + `
@@ -170,6 +173,7 @@ type command struct {
 	teamGrantTarget                                                          ioriclient.ProjectObserverTarget
 	expectedAccount                                                          string
 	metrics                                                                  contract.Query
+	databaseWindow                                                           dbmetrics.PublicWindow
 	profileUpdate                                                            profileOptions
 }
 

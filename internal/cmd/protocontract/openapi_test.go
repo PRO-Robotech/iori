@@ -14,6 +14,8 @@ import (
 	authzv1 "github.com/PRO-Robotech/corelib/api/corelib/authz/v1"
 	"go.yaml.in/yaml/v3"
 	"google.golang.org/protobuf/proto"
+
+	"github.com/PRO-Robotech/iori/internal/cnpgmetrics/contract"
 )
 
 type openAPIOperation struct {
@@ -81,6 +83,7 @@ func TestIoriOpenAPITracksProtoAndAcceptance(t *testing.T) {
 		"ApplicationMetrics_Read": "metrics", "WorkloadUsage_Read": "resources", "IngressLogs_Read": "ingressLogs", "BuildLogs_Read": "buildLogs",
 		"ApplicationLogs_Read": "applicationLogs", "DatabaseLogs_Read": "databaseLogs",
 		"DatabaseOrderStatus_Read": "databaseRequests/{request_id}/status",
+		"DatabaseMetrics_Read":     "databaseRequests/{request_id}/metrics",
 	}
 	for path, ops := range doc.Paths {
 		for verb, op := range ops {
@@ -148,5 +151,54 @@ func TestOpenAPIWorkloadSuspension(t *testing.T) {
 	if min := models["ComponentStatus"].Properties["requestedReplicas"].Minimum; min == nil || *min != 0 ||
 		!slices.Contains(models["RevisionStatus"].Properties["result"].Enum, "suspended") {
 		t.Fatal("a confirmed stop must be representable as a zero-scale terminal result")
+	}
+}
+
+func TestDatabaseMetricsOpenAPIMatchesTypedHTTPOnlyContract(t *testing.T) {
+	data, err := os.ReadFile("../../../docs/product/production/openapi-v1.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	type property struct {
+		Enum       []string            `yaml:"enum"`
+		MinItems   int                 `yaml:"minItems"`
+		MaxItems   int                 `yaml:"maxItems"`
+		Items      *property           `yaml:"items"`
+		Properties map[string]property `yaml:"properties"`
+	}
+	var doc struct {
+		Paths map[string]map[string]struct {
+			HTTPOnly   bool     `yaml:"x-iori-http-only"`
+			Permission string   `yaml:"x-kaname-permission"`
+			Additional []string `yaml:"x-kaname-additional-permissions"`
+			Parameters []struct {
+				In       string
+				Name     string
+				Required bool
+				Ref      string `yaml:"$ref"`
+			}
+		}
+		Components struct{ Schemas map[string]property }
+	}
+	if err := yaml.Unmarshal(data, &doc); err != nil {
+		t.Fatal(err)
+	}
+	op := doc.Paths["/environments/{environment_id}/databaseRequests/{request_id}/metrics"]["get"]
+	if !op.HTTPOnly || op.Permission != "iori.environments.getRevisionStatus" ||
+		!slices.Equal(op.Additional, []string{"iori.environments.readEnvironment"}) || len(op.Parameters) != 4 ||
+		op.Parameters[0].Ref != "#/components/parameters/environment_id" {
+		t.Fatal("database permissions or public scope differ from the HTTP contract")
+	}
+	for i, name := range []string{"request_id", "start", "end"} {
+		p := op.Parameters[i+1]
+		if p.Name != name || !p.Required || i == 0 && p.In != "path" || i > 0 && p.In != "query" {
+			t.Fatalf("parameter %s: %+v", name, p)
+		}
+	}
+	set := doc.Components.Schemas["DatabaseMetrics"].Properties["series"]
+	if set.Items == nil || set.MinItems != len(contract.Metrics()) || set.MaxItems != set.MinItems ||
+		!slices.Equal(set.Items.Properties["metric"].Enum, contract.Metrics()) ||
+		set.Items.Properties["samples"].MaxItems != contract.MaxSamples {
+		t.Fatal("published PostgreSQL series or sample limits differ from the reader")
 	}
 }

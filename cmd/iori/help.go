@@ -84,6 +84,13 @@ func showHelp(args []string, mode helpMode, stdout, stderr io.Writer) int {
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
 		prefix = args[0]
 		switch args[0] {
+		case "top":
+			if len(args) > 1 {
+				kind, _, _ := strings.Cut(args[1], "/")
+				if getResourceKind(kind) == "database" {
+					prefix = "top database"
+				}
+			}
 		case "describe":
 			if len(args) > 1 {
 				kind, _, _ := strings.Cut(args[1], "/")
@@ -134,7 +141,7 @@ func showHelp(args []string, mode helpMode, stdout, stderr io.Writer) int {
 			}
 		}
 		if prefix != "" && command != prefix && !strings.HasPrefix(command, prefix+" ") &&
-			!(prefix == "describe database" && strings.HasPrefix(command, prefix+"/")) {
+			!((prefix == "describe database" || prefix == "top database") && strings.HasPrefix(command, prefix+"/")) {
 			continue
 		}
 		if mode == attachedConsoleHelp {
@@ -281,6 +288,11 @@ func showHelp(args []string, mode helpMode, stdout, stderr io.Writer) int {
 		showEnvReferenceHelp(stdout, inside)
 		fmt.Fprintln(stdout, "Default window 15m, step 1m. Use -o wide for UTC history or -o json for both verified series. A dash means no observation at that time.")
 		fmt.Fprintln(stdout, "Use --resources for observed CPU and working-set memory of web and worker Pods. The current revision needs two ownership reports for the same Pods. The table includes the last sample time or the reason data is missing.")
+		fmt.Fprintln(stdout, "For PostgreSQL, use top database REQUEST_ID --env env/NAME. See top database --help.")
+	case "top database":
+		fmt.Fprintln(stdout, "Select the request ID or database/SOURCE_ID from get databases. Use --env env/NAME in the selected application or --env ENV_ID.")
+		fmt.Fprintln(stdout, "Shows the latest database size and cumulative PostgreSQL counters on the current primary. Counters can reset. Missing observations appear as a dash.")
+		fmt.Fprintln(stdout, "Default window 15m. Use --since up to 24h, or Unix seconds within the past 7 days. Use -o wide for raw UTC history or -o json for all seven series.")
 	case "describe app":
 		fmt.Fprintln(stdout, "Show the application and its visible environments. Pass app/APP_ID or app APP_ID from get apps --project PROJECT_ID.")
 		fmt.Fprintln(stdout, "Use describe app/NAME in the selected project.")

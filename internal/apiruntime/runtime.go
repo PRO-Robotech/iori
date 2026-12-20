@@ -28,6 +28,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/applicationpublish"
 	"github.com/PRO-Robotech/iori/internal/appmetrics"
 	"github.com/PRO-Robotech/iori/internal/cliportal"
+	"github.com/PRO-Robotech/iori/internal/cnpgmetrics"
 	"github.com/PRO-Robotech/iori/internal/dbmigrationapi"
 	"github.com/PRO-Robotech/iori/internal/fenceproof"
 	"github.com/PRO-Robotech/iori/internal/ingresslogs"
@@ -131,6 +132,7 @@ type Config struct {
 	Maintenance              *MaintenanceConfig
 	VaultProjectionAuthority *VaultProjectionAuthorityConfig
 	ApplicationMetrics       *appmetrics.Client
+	DatabaseMetrics          *cnpgmetrics.Client
 	WorkloadUsage            *workloadusage.Client
 	WorkloadUsageCluster     string
 	EnvironmentWithdrawal    *service.EnvironmentWithdrawalConfig

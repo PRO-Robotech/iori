@@ -17,7 +17,8 @@ import (
 )
 
 func parseTop(cmd *command, flags *commandFlags, args []string) (command, error) {
-	var since, step, start, end string
+	var since, step, start, end, databaseEnv string
+	singleStringFlag(flags, "env", &databaseEnv)
 	singleStringFlag(flags, "since", &since)
 	singleStringFlag(flags, "step", &step)
 	singleStringFlag(flags, "start", &start)
@@ -31,7 +32,18 @@ func parseTop(cmd *command, flags *commandFlags, args []string) (command, error)
 	if err := flags.validateOutput(cmd.output, "table", "wide", "json"); err != nil {
 		return *cmd, err
 	}
-	cmd.envID = positionalEnvironmentID(names)
+	cmd.resourceID = databaseStatusSelector(names)
+	if cmd.resourceID != "" {
+		cmd.envID = resourceArgument("env", databaseEnv)
+		if !validEnvironmentSelection(cmd.envID) || !profileName.MatchString(cmd.profile) || cmd.resources || step != "" {
+			return *cmd, flags.argumentError("top database requires --env and uses PostgreSQL sample times. Omit --step and --resources")
+		}
+	} else {
+		if databaseEnv != "" {
+			return *cmd, flags.argumentError("use top database REQUEST_ID or top database/SOURCE_ID with --env")
+		}
+		cmd.envID = positionalEnvironmentID(names)
+	}
 	if !validEnvironmentSelection(cmd.envID) || !profileName.MatchString(cmd.profile) {
 		return *cmd, bad
 	}
@@ -45,7 +57,7 @@ func parseTop(cmd *command, flags *commandFlags, args []string) (command, error)
 	q := contract.Query{Metric: contract.RequestRate, End: now.Unix(), Step: 60}
 	if start != "" || end != "" {
 		if since != "" || start == "" || end == "" {
-			return *cmd, bad
+			return *cmd, flags.argumentError("choose --since or both --start and --end")
 		}
 		q.Start, q.End = unixLogSecond(start), unixLogSecond(end)
 	} else {
@@ -57,6 +69,13 @@ func parseTop(cmd *command, flags *commandFlags, args []string) (command, error)
 			return *cmd, errors.New("choose a whole-second --since from 15s to 24h")
 		}
 		q.Start = q.End - int64(d/time.Second)
+	}
+	if cmd.resourceID != "" {
+		cmd.databaseWindow.Start, cmd.databaseWindow.End = q.Start, q.End
+		if _, ok := cmd.databaseWindow.Query(now); !ok {
+			return *cmd, flags.argumentError("choose a window of up to 24h within the past 7 days")
+		}
+		return *cmd, nil
 	}
 	if step == "" && q.Start > 0 && q.Start < q.End {
 		q.Step = min(q.Step, q.End-q.Start)
@@ -81,6 +100,9 @@ type environmentMetrics struct {
 }
 
 func runTop(ctx context.Context, c *ioriclient.Client, cmd command, stdout, stderr io.Writer) int {
+	if cmd.resourceID != "" {
+		return runTopDatabase(ctx, c, cmd, stdout, stderr)
+	}
 	if cmd.resources {
 		snapshot, meta, err := c.ReadWorkloadUsage(ctx, cmd.envID)
 		if err != nil {

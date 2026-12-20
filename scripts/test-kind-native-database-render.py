@@ -56,6 +56,10 @@ class KindNativeDatabaseRenderTests(audit.KindCNPGChartTests):
             installed = deepcopy(cnpg[kind, name])
             installed["metadata"].update(uid=uid, resourceVersion="900")
             documents[base + resource + "/" + name] = installed
+        self.assertEqual(cnpg["Role", "iori-cnpg-item-reader"]["rules"], [
+            {"apiGroups": ["postgresql.cnpg.io"], "resources": ["clusters", "databases", "databaseroles"], "verbs": ["get"]},
+            {"apiGroups": [""], "resources": ["pods"], "verbs": ["get"]},
+        ])
         item_reader = deepcopy(documents[base + "serviceaccounts/" + actor])
         item_reader["metadata"].update(name="iori-cnpg-item-reader", uid="67280e3d-9ee4-4bdc-a067-d79289346a5c")
         documents[base + "serviceaccounts/iori-cnpg-item-reader"] = item_reader
@@ -260,6 +264,8 @@ class KindNativeDatabaseRenderTests(audit.KindCNPGChartTests):
         self.assertEqual(proxy_cnpg["kubernetes"]["profileConfigMapUid"], profile_uid)
         self.assertEqual(controller_cnpg["qualificationActivation"]["writerTokenFile"], "/var/run/iori/kubernetes/effect-token")
         self.assertIs(controller_cnpg["tenantMetrics"], True)
+        self.assertIs(api_config["runtime"]["applicationMetrics"]["database"], True)
+        self.assertNotIn("database", json.loads(inactive["ConfigMap", "iori-api-config"]["data"]["config.json"])["runtime"]["applicationMetrics"])
         self.assertNotIn("tenantMetrics", proxy_cnpg)
         self.assertNotIn("tenantMetrics", capture_cnpg)
         self.assertNotIn("qualificationActivation", proxy_cnpg)

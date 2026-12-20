@@ -221,7 +221,7 @@ func (e *edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch rpc {
-	case applicationMetricsOperation, workloadUsageOperation, ingressLogsOperation, buildLogsOperation, applicationLogsOperation, databaseLogsOperation, databaseOrderStatusOperation:
+	case applicationMetricsOperation, workloadUsageOperation, ingressLogsOperation, buildLogsOperation, applicationLogsOperation, databaseLogsOperation, databaseOrderStatusOperation, databaseMetricsOperation:
 		if _, err := readBody(bodyWriter, r, nil); err != nil {
 			writeError(w, err)
 			return
@@ -238,6 +238,8 @@ func (e *edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			e.serveIngressLogs(w, req)
 		case databaseOrderStatusOperation:
 			e.serveDatabaseOrderStatus(w, req)
+		case databaseMetricsOperation:
+			e.serveDatabaseMetrics(w, req)
 		default:
 			e.serveWorkloadLogs(w, req, rpc)
 		}
@@ -342,6 +344,9 @@ func (e *edge) route(method, path string) (protoreflect.MessageDescriptor, strin
 	if method == http.MethodGet && e.observability != nil {
 		if databaseOrderStatusPath.MatchString(path) {
 			return nil, databaseOrderStatusOperation, true
+		}
+		if e.observability.DatabaseMetricsEnabled() && databaseMetricsPath.MatchString(path) {
+			return nil, databaseMetricsOperation, true
 		}
 		if e.observability.ApplicationMetricsEnabled() && applicationMetricsPath.MatchString(path) {
 			return nil, applicationMetricsOperation, true

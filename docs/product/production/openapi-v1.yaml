@@ -1457,6 +1457,56 @@ paths:
           $ref: '#/components/responses/Status429'
         '503':
           $ref: '#/components/responses/Status503'
+  /environments/{environment_id}/databaseRequests/{request_id}/metrics:
+    get:
+      operationId: DatabaseMetrics_Read
+      summary: Прочитать статистику PostgreSQL для одной заявки окружения
+      description: >-
+        Для чтения нужны readEnvironment и readRevisionStatus. Iori повторно проверяет права,
+        текущую декларацию и назначение после запроса. Диапазон от start до end включительно
+        задаётся целыми секундами Unix UTC, start меньше end. Доступно до 24 часов за последние
+        семь суток. Возвращаются только замеры текущего primary после назначения, старта PostgreSQL
+        и подтверждённой публикации базы. При смене primary во время запроса или недоступности
+        достоверного подтверждения Iori отвечает 503. Пустой ряд означает отсутствие замеров.
+      x-iori-http-only: true
+      x-kaname-action: readRevisionStatus
+      x-kaname-permission: iori.environments.getRevisionStatus
+      x-kaname-additional-permissions: [iori.environments.readEnvironment]
+      x-kaname-resource: iori_environment
+      x-authz-lane: scope_filtered
+      parameters:
+      - $ref: '#/components/parameters/environment_id'
+      - name: request_id
+        in: path
+        required: true
+        schema: {type: string, pattern: '^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$'}
+      - name: start
+        in: query
+        required: true
+        schema: {type: integer, format: int64, minimum: 1}
+      - name: end
+        in: query
+        required: true
+        schema: {type: integer, format: int64, minimum: 1}
+      responses:
+        '200':
+          description: Семь рядов для одной базы. Ответ использует Cache-Control no-store.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DatabaseMetrics'
+        '400':
+          $ref: '#/components/responses/Status400'
+        '401':
+          $ref: '#/components/responses/Status401'
+        '403':
+          $ref: '#/components/responses/Status403'
+        '404':
+          $ref: '#/components/responses/Status404'
+        '429':
+          $ref: '#/components/responses/Status429'
+        '503':
+          $ref: '#/components/responses/Status503'
   /environments/{environment_id}/auditEvents:
     get:
       operationId: EnvironmentService_ListAuditEvents
@@ -2685,6 +2735,48 @@ components:
         decisionId: {$ref: '#/components/schemas/CorrelationId'}
         issuedAt: {type: string, format: date-time, pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$'}
         expiresAt: {type: string, format: date-time, pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$'}
+    DatabaseMetrics:
+      type: object
+      additionalProperties: false
+      required: [environmentId, requestId, sourceId, revision, start, end, series]
+      properties:
+        environmentId: {type: string, pattern: '^ien-[0-9a-hjkmnp-tv-z]{17}$'}
+        requestId: {type: string, pattern: '^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$'}
+        sourceId: {type: string, pattern: '^db-[0-9a-f]{64}$'}
+        revision: {type: string, pattern: '^[1-9][0-9]{0,18}$'}
+        start: {type: integer, format: int64, minimum: 1}
+        end: {type: integer, format: int64, minimum: 1}
+        series:
+          type: array
+          minItems: 7
+          maxItems: 7
+          description: По одному ряду на каждую метрику в порядке перечисления. Размер базы измеряется в байтах. Остальные показатели накопительные и могут сбрасываться.
+          items:
+            type: object
+            additionalProperties: false
+            required: [metric, samples]
+            properties:
+              metric:
+                type: string
+                enum:
+                - cnpg_pg_database_size_bytes
+                - cnpg_pg_stat_database_xact_commit
+                - cnpg_pg_stat_database_xact_rollback
+                - cnpg_pg_stat_database_blks_hit
+                - cnpg_pg_stat_database_blks_read
+                - cnpg_pg_stat_database_temp_bytes
+                - cnpg_pg_stat_database_deadlocks
+              samples:
+                type: array
+                maxItems: 4096
+                description: Исходные замеры без интерполяции по строго возрастающему времени Unix UTC в миллисекундах.
+                items:
+                  type: object
+                  additionalProperties: false
+                  required: [timestampMillis, value]
+                  properties:
+                    timestampMillis: {type: integer, format: int64, minimum: 1}
+                    value: {type: number, format: double, minimum: 0}
     DatabaseOrderStatus:
       type: object
       additionalProperties: false

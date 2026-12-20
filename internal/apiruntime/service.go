@@ -133,6 +133,12 @@ func assembleService(repo *store.Store, public *access.Kaname, cfg Config, owner
 			return nil, fmt.Errorf("configure database order status: %w", err)
 		}
 	}
+	if cfg.DatabaseMetrics != nil {
+		svc, err = svc.WithDatabaseMetrics(cfg.DatabaseMetrics)
+		if err != nil {
+			return nil, fmt.Errorf("configure database metrics: %w", err)
+		}
+	}
 	if cfg.DatabaseMigration != nil {
 		authority, err := dbmigrationapi.New(cfg.DatabaseMigration, public, svc)
 		if err != nil {

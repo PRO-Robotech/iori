@@ -14,6 +14,7 @@ kind: Role
 metadata: {name: {{ $reader }}, namespace: {{ .Release.Namespace }}}
 rules:
   - {apiGroups: [postgresql.cnpg.io], resources: [clusters, databases, databaseroles], verbs: [get]}
+  - {apiGroups: [""], resources: [pods], verbs: [get]}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

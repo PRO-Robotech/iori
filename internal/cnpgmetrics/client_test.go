@@ -146,3 +146,35 @@ func TestCNPGMetricsEmptyWindowStillRechecksOwnership(t *testing.T) {
 		}
 	}
 }
+
+func TestCNPGMetricsExportRejectsAmbiguousRows(t *testing.T) {
+	const cluster = "iori-fedcba987654321001234567-pg"
+	scope := selection{Query: Query{Start: 1000, End: 2000}, ClusterID: "iori-kind", ClusterName: cluster,
+		ClusterUID: "00000000-0000-4000-8000-000000000031", PodName: cluster + "-1", PodUID: "00000000-0000-4000-8000-000000000033"}
+	labels := map[string]string{"__name__": contract.DatabaseSizeBytes, "cluster_id": scope.ClusterID,
+		"cnpg_cluster": cluster, "cnpg_cluster_uid": scope.ClusterUID, "namespace": namespace, "pod": scope.PodName,
+		"pod_uid": scope.PodUID, "container": "postgres", "cnpg_role": "primary", "datname": database}
+	row, err := json.Marshal(map[string]any{"metric": labels, "timestamps": []int64{1500}, "values": []float64{3}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := string(row) + "\n"
+	series, err := readSamples([]byte(raw+raw), scope, scope.Query)
+	if err != nil || len(series.Series[0].Samples) != 1 {
+		t.Fatalf("identical rows: %+v %v", series, err)
+	}
+	for _, other := range []string{
+		string(row),
+		strings.Replace(raw, `"pod_uid":`, `"pod_uid":"other","pod_uid":`, 1),
+		strings.Replace(raw, `"metric":`, `"Metric":`, 1),
+		strings.Replace(raw, `"values":`, `"values":[8],"values":`, 1),
+		strings.Replace(raw, `"values":[3]`, `"values":[null]`, 1),
+		strings.Replace(raw, `"values":[3]`, `"values":[4]`, 1),
+		strings.Replace(raw, `"timestamps":[1500]`, `"timestamps":[999]`, 1),
+		strings.Replace(raw, `"pod_uid":`, `"unexpected":"row change","pod_uid":`, 1),
+	} {
+		if got, err := readSamples([]byte(raw+other), scope, scope.Query); err == nil || got.Series != nil {
+			t.Fatalf("returned ambiguous result %+v", got)
+		}
+	}
+}
