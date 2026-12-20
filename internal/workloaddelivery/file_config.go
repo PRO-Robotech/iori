@@ -42,7 +42,7 @@ func (config FileConfig) ApprovedPaths() bool {
 			config.Protected.FederationTokenAudience == config.Delivery.Issuer &&
 			ValidFederatedAudiences(config.Delivery.SubjectTokenAudience, config.Protected.FederationTokenAudience, config.Delivery.VaultAudience)
 	}
-	return config.KanameCAFile == InputMount+"/"+KanameCAFileName &&
+	return config.Delivery.JobMigration.IsZero() && config.KanameCAFile == InputMount+"/"+KanameCAFileName &&
 		config.VaultCAFile == InputMount+"/"+VaultCAFileName &&
 		config.KanamePublicKeyFile == InputMount+"/"+SigningKeyFileName
 }

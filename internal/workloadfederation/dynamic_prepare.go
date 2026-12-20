@@ -40,10 +40,11 @@ type ResolvedDeploymentDelivery struct {
 // ResolvedJobDelivery binds the same reviewed Pod to the protected Job observer
 // and its WAL-confirmed issuance recorder. Close releases request-local clients.
 type ResolvedJobDelivery struct {
-	Observer *JobApprovalObserver
-	Token    *TokenClient
-	Issuance jobissuance.Recorder
-	Close    func()
+	Observer  *JobApprovalObserver
+	Token     *TokenClient
+	Issuance  jobissuance.Recorder
+	Migration DeliverJobMigration
+	Close     func()
 }
 
 // NewDynamicPrepareHandler serves the existing Prepare protocol. Only two
@@ -172,6 +173,7 @@ func (cfg DynamicPrepareConfig) prepareJob(ctx context.Context, pod PodBinding, 
 		recordPrepareFailure(ctx, prepareStageJobIssuance)
 		return nil, nil, err
 	}
+	owner.jobMigration = resolved.Migration
 	return owner.prepare(ctx, request, &reviews)
 }
 

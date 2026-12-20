@@ -105,6 +105,7 @@ type ApprovalObserverConfig struct {
 type DeliveryApproval struct {
 	Approval
 	Bindings            []workloaddelivery.Binding
+	jobMigration        JobMigrationWitness
 	enrollmentExpiresAt time.Time
 }
 

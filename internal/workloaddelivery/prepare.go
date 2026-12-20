@@ -211,6 +211,7 @@ func prepareProtectedBatch(ctx context.Context, config Config, ownerOrigin strin
 	pod PrepareQuery, attemptID string, jobPrepareVersion int, profileAssertion, federationAssertion []byte) (ProtectedBatch, error) {
 	if _, err := config.references(); err != nil || !validTrust(roots) || !validProtectedOwnerOrigin(config, ownerOrigin) ||
 		!ValidFederatedAudiences(config.SubjectTokenAudience, config.Issuer, config.VaultAudience) ||
+		(!config.JobMigration.IsZero() && jobPrepareVersion != DurableJobPrepareVersion) ||
 		pod.ProfileID != config.Scope.ProfileID || pod.LaunchPlanDigest != config.Scope.LaunchPlanDigest {
 		return ProtectedBatch{}, ErrConfig
 	}
@@ -249,15 +250,12 @@ func prepareProtectedBatch(ctx context.Context, config Config, ownerOrigin strin
 	defer clear(raw)
 	var response PrepareResponse
 	defer func() { clear(response.Values) }()
+	expected := preparedFileVersions(config)
 	if !jwsv1.DecodeCanonical(raw, &response) || response.Version != PrepareWireVersion || response.AttemptID != request.AttemptID ||
-		response.Pod != request.Pod || response.Values == nil || len(response.Values) != len(config.Bindings) || ctx.Err() != nil ||
+		response.Pod != request.Pod || response.Values == nil || len(response.Values) != len(expected) || ctx.Err() != nil ||
 		(response.JobAcknowledgement != nil) != (jobPrepareVersion == DurableJobPrepareVersion) ||
 		(jobPrepareVersion == DurableJobPrepareVersion && !response.JobAcknowledgement.Matches(config.Scope, pod, attemptID)) {
 		return ProtectedBatch{}, ErrVault
-	}
-	expected := make(map[string]string, len(config.Bindings))
-	for _, binding := range config.Bindings {
-		expected[binding.FileName] = binding.Version
 	}
 	values := make([]Value, 0, len(response.Values))
 	for _, item := range response.Values {
@@ -275,4 +273,16 @@ func prepareProtectedBatch(ctx context.Context, config Config, ownerOrigin strin
 		marker.ReceiptDigest = response.JobAcknowledgement.ReceiptDigest
 	}
 	return ProtectedBatch{Marker: marker, Values: values}, nil
+}
+
+func preparedFileVersions(config Config) map[string]string {
+	expected := make(map[string]string, len(config.Bindings)+2)
+	for _, binding := range config.Bindings {
+		expected[binding.FileName] = binding.Version
+	}
+	if config.JobMigration.Valid() {
+		version := strconv.Itoa(MigrationFileVersion)
+		expected[MigrationDatabaseURLFile], expected[MigrationDatabaseCAFile] = version, version
+	}
+	return expected
 }

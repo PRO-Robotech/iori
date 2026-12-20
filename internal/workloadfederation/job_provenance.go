@@ -195,7 +195,15 @@ func (o *JobApprovalObserver) ObserveDelivery(ctx context.Context, query Approva
 			return nil, err
 		}
 	}
-	return &DeliveryApproval{Approval: Approval{Query: query, Scope: scope, AuditID: birth.AuditID,
+	var migration JobMigrationWitness
+	if selection := plan.DirectDelivery.JobMigration; !selection.IsZero() {
+		if !selection.MatchesBindings(bindings) {
+			return nil, nil
+		}
+		migration = JobMigrationWitness{Selection: selection, Run: run, Pod: query, ServiceAccountUID: string(birth.ServiceAccountUID),
+			AuditID: birth.AuditID, ImageDigest: approved.ImageDigest, TemplateDigest: birth.TemplateDigest}
+	}
+	return &DeliveryApproval{jobMigration: migration, Approval: Approval{Query: query, Scope: scope, AuditID: birth.AuditID,
 		PodOwnerUID: job.UID, RootControllerUID: job.UID, FenceTargetID: cfg.Scope.TargetID, Job: job,
 		ProtectedTargetsDigest: run.Gate.Pair.TargetsDigest, FenceInventoryDigest: digest, ACLDigest: plan.ACLDigest,
 		Projection: projection, ProfileTokenAudience: plan.DirectDelivery.SubjectTokenAudience, VaultAudience: cfg.VaultAudience,

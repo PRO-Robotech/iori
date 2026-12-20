@@ -120,7 +120,7 @@ func (r *JobRenderer) render(ctx context.Context, q controllertarget.JobPlanQuer
 	}
 	plan := approval.Workload
 	entries, err := renderBindings(component.Bindings, plan)
-	if err != nil {
+	if err != nil || !jobMigrationBindingsMatch(plan) {
 		return nil, jobDenied("approved Job bindings differ from the current declaration")
 	}
 	declared, err := spec.ParseImage(component.Image)
@@ -249,29 +249,30 @@ func ProtectedJobLaunchPlanDigest(q controllertarget.JobPlanQuery, image registr
 	gate, key := q.Gate, q.Key
 	address := key.Address
 	raw, err := json.Marshal(struct {
-		Version          int               `json:"version"`
-		InstallationID   string            `json:"installationId"`
-		OwnerID          string            `json:"ownerId"`
-		Target           store.FenceTarget `json:"target"`
-		AccountID        string            `json:"accountId"`
-		ProjectID        string            `json:"projectId"`
-		ApplicationID    string            `json:"applicationId"`
-		EnvironmentID    string            `json:"environmentId"`
-		ControllerID     string            `json:"controllerId"`
-		Generation       string            `json:"assignmentGeneration"`
-		Revision         string            `json:"revision"`
-		TargetsDigest    string            `json:"protectedTargetsDigest"`
-		ComponentID      string            `json:"componentId"`
-		RunKey           string            `json:"runKey"`
-		DefinitionDigest string            `json:"definitionDigest"`
-		PayloadDigest    string            `json:"federatedLaunchDigest"`
+		Version          int                                    `json:"version"`
+		InstallationID   string                                 `json:"installationId"`
+		OwnerID          string                                 `json:"ownerId"`
+		Target           store.FenceTarget                      `json:"target"`
+		AccountID        string                                 `json:"accountId"`
+		ProjectID        string                                 `json:"projectId"`
+		ApplicationID    string                                 `json:"applicationId"`
+		EnvironmentID    string                                 `json:"environmentId"`
+		ControllerID     string                                 `json:"controllerId"`
+		Generation       string                                 `json:"assignmentGeneration"`
+		Revision         string                                 `json:"revision"`
+		TargetsDigest    string                                 `json:"protectedTargetsDigest"`
+		ComponentID      string                                 `json:"componentId"`
+		RunKey           string                                 `json:"runKey"`
+		DefinitionDigest string                                 `json:"definitionDigest"`
+		PayloadDigest    string                                 `json:"federatedLaunchDigest"`
+		JobMigration     workloaddelivery.JobMigrationSelection `json:"jobMigration,omitzero"`
 	}{
 		Version: 1, InstallationID: key.InstallationID, OwnerID: gate.Scope.OwnerID,
 		Target:    store.FenceTarget{Kind: jobTargetKind, TargetID: gate.Scope.TargetID},
 		AccountID: address.AccountID, ProjectID: address.ProjectID, ApplicationID: address.ApplicationID, EnvironmentID: address.EnvironmentID,
 		ControllerID: gate.ControllerID, Generation: strconv.FormatInt(gate.Pair.Generation, 10), Revision: strconv.FormatInt(gate.Pair.Revision, 10),
 		TargetsDigest: gate.Pair.TargetsDigest, ComponentID: key.ComponentID, RunKey: key.RunKey,
-		DefinitionDigest: q.DefinitionDigest, PayloadDigest: payloadDigest,
+		DefinitionDigest: q.DefinitionDigest, PayloadDigest: payloadDigest, JobMigration: direct.JobMigration,
 	})
 	if err != nil {
 		return "", err

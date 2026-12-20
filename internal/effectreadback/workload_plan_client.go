@@ -75,10 +75,11 @@ type WorkloadPlan struct {
 // DirectDeliveryPlan pins the material and token audiences used by the direct launcher.
 // A federation audience selects the protected plan with two bound Pod tokens.
 type DirectDeliveryPlan struct {
-	ConfigMap               string `json:"configMap"`
-	MaterialDigest          string `json:"materialDigest"`
-	SubjectTokenAudience    string `json:"subjectTokenAudience"`
-	FederationTokenAudience string `json:"federationTokenAudience,omitempty"`
+	ConfigMap               string                                 `json:"configMap"`
+	MaterialDigest          string                                 `json:"materialDigest"`
+	SubjectTokenAudience    string                                 `json:"subjectTokenAudience"`
+	FederationTokenAudience string                                 `json:"federationTokenAudience,omitempty"`
+	JobMigration            workloaddelivery.JobMigrationSelection `json:"jobMigration,omitzero"`
 }
 
 type WorkloadRenderBinding struct {
@@ -268,7 +269,8 @@ func decodeWorkloadPlan(value *wireValue, query WorkloadPlanQuery, target store.
 		return nil, errMalformedEvidence
 	}
 	data, bindings, err := decodeWorkloadPlanData(value.Data, query.ProfileID, true)
-	if err != nil || !pinnedWorkloadRender(data.Render) {
+	if err != nil || !pinnedWorkloadRender(data.Render) ||
+		(data.DirectDelivery != nil && !data.DirectDelivery.JobMigration.IsZero()) {
 		return nil, errMalformedEvidence
 	}
 	plan := data.workloadPlan(query.Scope, target, query.ComponentID, bindings)
@@ -310,6 +312,7 @@ func validWorkloadPlanDelivery(data workloadPlanData) bool {
 		return literalVaultPath(data.VaultAuthMount, 255) && referencePattern.MatchString(data.VaultRole)
 	}
 	return data.VaultAuthMount == "" && data.VaultRole == "" && pinnedWorkloadRender(data.Render) &&
+		(direct.JobMigration.IsZero() || direct.JobMigration.Valid() && direct.FederationTokenAudience != "") &&
 		workloaddelivery.ValidConfigMapName(direct.ConfigMap) &&
 		workloaddelivery.ValidMaterialDigest(direct.MaterialDigest) &&
 		validDirectTokenAudiences(direct.SubjectTokenAudience, direct.FederationTokenAudience, data.VaultAudience)

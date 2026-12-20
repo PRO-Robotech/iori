@@ -84,7 +84,8 @@ func (v *SealedJobPodVerifier) Open(run jobledger.ActiveRunQuery, plan *effectre
 		return nil, jobDenied("Job Pod template differs from the approved seal")
 	}
 	var shape launchPod
-	if json.Unmarshal(canonical, &shape) != nil || len(shape.Spec.Containers) != 1 {
+	if json.Unmarshal(canonical, &shape) != nil || len(shape.Spec.Containers) != 1 || !jobMigrationBindingsMatch(plan) ||
+		(plan.DirectDelivery.JobMigration.Valid() && !hasMigrationLaunchArguments(shape.Spec.Containers[0].Args)) {
 		return nil, jobDenied("sealed Job Pod template has an invalid application shape")
 	}
 	native := v.runtime

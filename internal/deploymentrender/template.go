@@ -73,6 +73,11 @@ func (cfg podTemplateConfig) template(component *ioriv1.ComponentSpec, plan *eff
 		}
 		args = append(args, "--value-file", entry.EnvName+"="+version+":"+valueDirectory+"/"+entry.FileName)
 	}
+	if plan.DirectDelivery != nil && plan.DirectDelivery.JobMigration.Valid() {
+		args = append(args,
+			"--value-file", migrationValueArgument(workloaddelivery.MigrationDatabaseURLEnv, workloaddelivery.MigrationDatabaseURLFile),
+			"--value-file", migrationValueArgument(workloaddelivery.MigrationDatabaseCAEnv, workloaddelivery.MigrationDatabaseCAFile))
+	}
 	args = append(args, "--")
 	for _, arg := range argv {
 		args = append(args, strings.ReplaceAll(arg, "$", "$$"))

@@ -89,16 +89,17 @@ type Binding struct {
 
 // Config comes from a trusted, read-only delivery plan.
 type Config struct {
-	Version              int       `json:"version"`
-	Scope                Scope     `json:"scope"`
-	KanameOrigin         string    `json:"kanameOrigin"`
-	VaultOrigin          string    `json:"vaultOrigin"`
-	SubjectTokenAudience string    `json:"subjectTokenAudience"`
-	VaultAudience        string    `json:"vaultAudience"`
-	Issuer               string    `json:"issuer"`
-	SubjectID            string    `json:"subjectId"`
-	KeyID                string    `json:"keyId"`
-	Bindings             []Binding `json:"bindings"`
+	Version              int                   `json:"version"`
+	Scope                Scope                 `json:"scope"`
+	KanameOrigin         string                `json:"kanameOrigin"`
+	VaultOrigin          string                `json:"vaultOrigin"`
+	SubjectTokenAudience string                `json:"subjectTokenAudience"`
+	VaultAudience        string                `json:"vaultAudience"`
+	Issuer               string                `json:"issuer"`
+	SubjectID            string                `json:"subjectId"`
+	KeyID                string                `json:"keyId"`
+	Bindings             []Binding             `json:"bindings"`
+	JobMigration         JobMigrationSelection `json:"jobMigration,omitzero"`
 }
 
 type Trust struct {
@@ -114,7 +115,7 @@ type Value struct {
 }
 
 func deliveryReferences(c Config, trust Trust, podUID string, assertion []byte) ([]Reference, error) {
-	if !jwsv1.ValidJTI(podUID) || len(assertion) > 16<<10 || !compactJWT.Match(assertion) ||
+	if !c.JobMigration.IsZero() || !jwsv1.ValidJTI(podUID) || len(assertion) > 16<<10 || !compactJWT.Match(assertion) ||
 		!validTrust(trust.KanameRootCAs) || !validTrust(trust.VaultRootCAs) || !validWorkloadGrantKey(trust.SigningKey) {
 		return nil, ErrConfig
 	}
@@ -131,7 +132,7 @@ func (c Config) references() ([]Reference, error) {
 	if c.Version != configVersion || !c.Scope.Valid() || !validOrigin(c.KanameOrigin, "") || !validOrigin(c.VaultOrigin, c.Scope.VaultNamespace) ||
 		!validTrustName(c.SubjectTokenAudience) || !validTrustName(c.VaultAudience) || c.SubjectTokenAudience == c.VaultAudience ||
 		!validTrustName(c.Issuer) || !jwsv1.ValidID(c.KeyID) || !ValidSubjectID(c.SubjectID) ||
-		c.Bindings == nil || len(c.Bindings) > maxBindings {
+		c.Bindings == nil || len(c.Bindings) > maxBindings || !c.JobMigration.MatchesBindings(c.Bindings) {
 		return nil, ErrConfig
 	}
 	files := make(map[string]bool, len(c.Bindings))

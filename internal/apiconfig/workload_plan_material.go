@@ -122,7 +122,8 @@ func (a workloadPlanMaterialAuthority) matches(installation string, plan *effect
 	}
 	kaname, kanameErr := ioriclient.NormalizeOrigin(delivery.KanameOrigin)
 	vault, vaultErr := ioriclient.NormalizeOrigin(delivery.VaultOrigin)
-	return delivery.Scope == expected && delivery.SubjectID == a.Subjects[address.AccountID+"/"+address.ApplicationID] &&
+	return delivery.Scope == expected && delivery.JobMigration == plan.DirectDelivery.JobMigration &&
+		(delivery.JobMigration.IsZero() || plan.Target.Kind == "jobs") && delivery.SubjectID == a.Subjects[address.AccountID+"/"+address.ApplicationID] &&
 		delivery.SubjectTokenAudience == plan.DirectDelivery.SubjectTokenAudience &&
 		delivery.VaultAudience == plan.VaultAudience && delivery.Issuer == a.Issuer && delivery.KeyID == a.KeyID &&
 		kanameErr == nil && vaultErr == nil && kaname == a.KanameOrigin && vault == a.VaultOrigin &&

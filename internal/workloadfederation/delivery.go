@@ -38,6 +38,7 @@ type DeliveryOwner struct {
 	routes           map[string]ProtectedReadRoute
 	jobTargetID      string
 	jobIssuance      jobissuance.Recorder
+	jobMigration     DeliverJobMigration
 	nativeDeployment bool
 }
 
@@ -190,7 +191,16 @@ func (o *DeliveryOwner) prepare(ctx context.Context, request workloaddelivery.Pr
 					return err
 				}
 			}
-			if job && len(prepared) != 0 && !hasDatabaseBindings(current.Bindings) {
+			if current.jobMigration.Selection.Valid() {
+				migration, err := o.prepareMigration(ctx, request.AttemptID, current, committed)
+				if err != nil {
+					recordPrepareFailure(ctx, prepareStageJobIssuance)
+					return err
+				}
+				prepared = append(prepared, migration...)
+				clear(migration)
+			}
+			if job && len(current.Bindings) != 0 && !hasDatabaseBindings(current.Bindings) {
 				// The completed reads or issuance receipts do not extend the caller's credential.
 				if err := o.token.revalidate(ctx, credential.Actor); err != nil {
 					recordPrepareFailure(ctx, prepareStageCredentialRecheck)

@@ -22,7 +22,12 @@ func DecodeProtectedJobProfile(raw []byte, scope statusevidence.Scope, target st
 	if err != nil || data.DirectDelivery == nil || data.DirectDelivery.FederationTokenAudience == "" || target.Kind != "jobs" {
 		return nil, errMalformedEvidence
 	}
-	return data.workloadPlan(scope, target, component, bindings), nil
+	plan := data.workloadPlan(scope, target, component, bindings)
+	files, ok := plan.DeliveryBindings()
+	if !ok || !data.DirectDelivery.JobMigration.MatchesBindings(files) {
+		return nil, errMalformedEvidence
+	}
+	return plan, nil
 }
 
 // ApprovedWorkloadPlan is an immutable plan and the approval time assigned by
@@ -114,7 +119,8 @@ func canonicalWorkloadPlan(record ApprovedWorkloadPlan, requirePinnedRender bool
 		return nil, errMalformedEvidence
 	}
 	data, _, err := decodeWorkloadPlanData(record.Data, record.Selection.ProfileID, requirePinnedRender)
-	if err != nil || requirePinnedRender && !pinnedWorkloadRender(data.Render) {
+	if err != nil || requirePinnedRender && !pinnedWorkloadRender(data.Render) ||
+		(data.DirectDelivery != nil && !data.DirectDelivery.JobMigration.IsZero()) {
 		return nil, errMalformedEvidence
 	}
 	slices.SortFunc(data.Bindings, func(left, right bindingData) int { return cmp.Compare(left.Slot, right.Slot) })

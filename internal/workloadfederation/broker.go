@@ -172,8 +172,15 @@ func (b *Broker) withApproval(ctx context.Context, query ApprovalQuery, profileA
 			recordPrepareFailure(ctx, prepareStageCredentialRecheck)
 			return ErrApprovalDenied
 		}
-		if err := use(ctx, current, credential); err != nil || !database {
+		if err := use(ctx, current, credential); err != nil {
 			return err
+		}
+		if current.jobMigration.Selection.Valid() {
+			_, err := b.confirmPrepareApproval(ctx, approved, prepareStageReleaseApproval)
+			return err
+		}
+		if !database {
+			return nil
 		}
 		// Guard receipts are held until the same approval and every binding
 		// are observed live after all reads have completed.
@@ -232,6 +239,7 @@ func (b *Broker) confirmPrepareApproval(ctx context.Context, expected DeliveryAp
 		return DeliveryApproval{}, err
 	}
 	if current.Approval != expected.Approval || current.enrollmentExpiresAt != expected.enrollmentExpiresAt ||
+		current.jobMigration != expected.jobMigration ||
 		!slices.Equal(current.Bindings, expected.Bindings) {
 		recordPrepareFailure(ctx, prepareStageApprovalChanged)
 		return DeliveryApproval{}, ErrApprovalDenied
@@ -275,6 +283,10 @@ func (b *Broker) readApproval(ctx context.Context, query ApprovalQuery) (Deliver
 		!workloaddelivery.ValidMaterialDigest(approval.ACLDigest) || !approval.Projection.Valid() || !jwsv1.ValidID(approval.ServiceAccountID) ||
 		!jwsv1.ValidID(approval.ClientID) || approval.VaultAudience != b.token.Audience() || approval.ProfileTokenAudience == "" ||
 		approval.ProfileTokenAudience == b.token.Issuer() || approval.ProfileTokenAudience == approval.VaultAudience {
+		return DeliveryApproval{}, ErrApprovalDenied
+	}
+	if approval.jobMigration != (JobMigrationWitness{}) &&
+		(!approval.jobMigration.valid(approval.Approval) || !approval.jobMigration.Selection.MatchesBindings(approval.Bindings)) {
 		return DeliveryApproval{}, ErrApprovalDenied
 	}
 	verified := *approval

@@ -25,6 +25,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/spec"
 	"github.com/PRO-Robotech/iori/internal/statusevidence"
 	"github.com/PRO-Robotech/iori/internal/store"
+	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
 	"github.com/PRO-Robotech/iori/internal/workloadgrant"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
@@ -119,10 +120,13 @@ type jobProvenanceFixture struct {
 	activeError      error
 }
 
-func newJobProvenanceFixture(t *testing.T, empty bool) *jobProvenanceFixture {
+func newJobProvenanceFixture(t *testing.T, empty bool, migration ...workloaddelivery.JobMigrationSelection) *jobProvenanceFixture {
 	t.Helper()
 	f := newProvenanceFixture(t)
 	plan := f.plan
+	if len(migration) == 1 {
+		plan.DirectDelivery.JobMigration = migration[0]
+	}
 	plan.Target.Kind = "jobs"
 	inventory, digest, _ := store.CanonicalFenceTargets([]store.FenceTarget{plan.Target})
 	plan.Scope.ProtectedTargetsDigest = digest
