@@ -15,9 +15,10 @@ import (
 )
 
 type cnpgKindQualificationWorker struct {
-	ready   func() bool
-	open    func() (cnpgKindQualificationCall, error)
-	capture func(context.Context, dbordereffect.CNPGQualificationRequest) (dbordereffect.SignedCNPGQualificationCapture, error)
+	ready    func() bool
+	open     func() (cnpgKindQualificationCall, error)
+	capture  func(context.Context, dbordereffect.CNPGQualificationRequest) (dbordereffect.SignedCNPGQualificationCapture, error)
+	metadata func(context.Context, cnpgKindQualificationSelector) (cnpgKindTLSMetadataProof, error)
 }
 
 func (w cnpgKindQualificationWorker) run(ctx context.Context) error {
@@ -41,7 +42,7 @@ func (w cnpgKindQualificationWorker) run(ctx context.Context) error {
 
 func (w cnpgKindQualificationWorker) step(ctx context.Context, client cnpgKindQualificationCall) bool {
 	reply, err := client(ctx, cnpgKindQualificationStateRequest{Action: "pending"})
-	if err != nil || len(reply.Pending) == 0 || len(reply.Pending) > 4 || reply.Capture != nil {
+	if err != nil || len(reply.Pending) == 0 || len(reply.Pending) > 4 || reply.Capture != nil || reply.Metadata != nil {
 		return false
 	}
 	for _, selector := range reply.Pending {
@@ -72,11 +73,23 @@ func (w cnpgKindQualificationWorker) collect(ctx context.Context, client cnpgKin
 	if ctx.Err() != nil {
 		return
 	}
-	capture, err := w.capture(ctx, selector.Request)
-	if err != nil || ctx.Err() != nil || !w.ready() {
+	packet.Action = "publish"
+	if selector.Metadata == nil {
+		capture, err := w.capture(ctx, selector.Request)
+		if err != nil {
+			return
+		}
+		packet.Capture = &capture
+	} else {
+		metadata, err := w.metadata(ctx, selector)
+		if err != nil {
+			return
+		}
+		packet.Metadata = &metadata
+	}
+	if ctx.Err() != nil || !w.ready() {
 		return
 	}
-	packet.Action, packet.Capture = "publish", &capture
 	for ctx.Err() == nil {
 		_, err := client(ctx, packet)
 		if err == nil || errors.Is(err, store.ErrCNPGKindQualificationConflict) || !waitCNPGGuard(ctx, cnpgKindGuardPoll) {

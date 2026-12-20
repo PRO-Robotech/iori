@@ -89,7 +89,7 @@ func TestCNPGKindQualificationStateRequiresTheInstalledActorLane(t *testing.T) {
 	}
 	act := cnpgKindQualificationAuthority{}
 	for _, witness := range []bool{false, true} {
-		if _, err := act.exchange(t.Context(), cnpgGuardStatePeer{}, witness, cnpgKindQualificationStateRequest{Action: "pending", Nonce: "not-a-nonce"}); !errors.Is(err, dborderowner.ErrDenied) {
+		if _, err := act.exchange(t.Context(), cnpgGuardStatePeer{}, witness, cnpgKindCaptureCaller, cnpgKindQualificationStateRequest{Action: "pending", Nonce: "not-a-nonce"}); !errors.Is(err, dborderowner.ErrDenied) {
 			t.Fatal("unbound packet reached the capture state", err)
 		}
 	}

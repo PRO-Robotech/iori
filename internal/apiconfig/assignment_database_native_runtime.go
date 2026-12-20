@@ -129,7 +129,11 @@ func (cfg assignmentControllerConfig) openDatabaseRuntime(claims *controllerEndp
 	if err != nil {
 		return nil, err
 	}
-	err = cnpg.bindRemoteCertificateMetadata(transport)
+	if audit.KindConfigurationSHA256 != "" {
+		err = cnpg.bindKindControllerTLSMetadata(dir.GuardConfigFile, p.CapturePublicKeyFile, audit.Owner.TLS)
+	} else {
+		err = cnpg.bindRemoteCertificateMetadata(transport)
+	}
 	if err != nil {
 		return nil, err
 	}

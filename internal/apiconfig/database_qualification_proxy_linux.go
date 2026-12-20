@@ -10,7 +10,6 @@ import (
 	"crypto/sha256"
 	"net/http"
 	"slices"
-	"sync"
 
 	"github.com/PRO-Robotech/iori/internal/dborderbridge"
 	"github.com/PRO-Robotech/iori/internal/dbordereffect"
@@ -70,7 +69,7 @@ func (p databaseQualificationIssuerEnrollment) mount(server *http.Server, o *nat
 	if leaf == nil || ownerhttp.MatchesPeerURI(leaf, caller.URI) || sha256.Sum256(leaf.RawSubjectPublicKeyInfo) == caller.SPKISHA256 {
 		return dborderowner.ErrDenied
 	}
-	if cnpg.file.Kubernetes.ServerCA != nil {
+	if p.CentralCapture == nil && cnpg.file.Kubernetes.ServerCA != nil {
 		err = cnpg.bindRemoteCertificateMetadata(transport)
 		if err != nil {
 			return err
@@ -124,49 +123,19 @@ func (p cnpgKindQualificationEndpoint) client(installation string, cnpg *Assignm
 	if err != nil {
 		return nil, err
 	}
-	var mu sync.Mutex
-	var client cnpgKindQualificationCall
-	var admitted string
-	open := func(ctx context.Context) (cnpgKindQualificationCall, string, error) {
-		mu.Lock()
-		defer mu.Unlock()
-		if client == nil {
-			pin, err := getPin(ctx)
-			if err != nil {
-				return nil, "", err
-			}
-			pinValue, err := ownerFingerprint(pin)
-			if err != nil || pinValue == caller.SPKISHA256 || pinValue == capturePin {
-				return nil, "", dborderowner.ErrDenied
-			}
-			current, err := newCNPGKindQualificationClient(AssignmentDatabaseQualificationEndpoint{
-				Owner: p.Owner, PeerSPKISHA256: pin,
-			}, cnpgKindCaptureCaller)
-			if err != nil {
-				return nil, "", err
-			}
-			admitted, client = pin, current
-		}
-		return client, admitted, nil
+	client := deferredCNPGKindQualificationClient(p.Owner, cnpgKindCaptureCaller, getPin, caller.SPKISHA256, capturePin)
+	readers, err := newCNPGKindTLSMetadataReaders(client, cnpgKindCaptureCaller, read.CapturePublicKey)
+	if err != nil {
+		return nil, err
+	}
+	if err := cnpg.bindKindTLSMetadata(readers); err != nil {
+		return nil, err
 	}
 	return &AssignmentDatabaseQualificationCaptureClient{
 		installation: installation, key: slices.Clone(read.CapturePublicKey),
 		serverPeer: AssignmentDatabaseQualificationPeer{URI: p.Owner.PeerURI},
 		readInstalled: func(ctx context.Context, request dbordereffect.CNPGQualificationRequest) (dbordereffect.SignedCNPGQualificationCapture, error) {
-			var empty dbordereffect.SignedCNPGQualificationCapture
-			client, pin, err := open(ctx)
-			if err != nil {
-				return empty, err
-			}
-			result, err := readCNPGKindQualificationCapture(ctx, client, request)
-			if err != nil {
-				return empty, err
-			}
-			current, err := getPin(ctx)
-			if err != nil || current != pin || ctx.Err() != nil {
-				return empty, dborderowner.ErrDenied
-			}
-			return result, nil
+			return readCNPGKindQualificationCapture(ctx, client, request)
 		},
 	}, nil
 }

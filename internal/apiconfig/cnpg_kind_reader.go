@@ -5,6 +5,7 @@ package apiconfig
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
@@ -32,6 +33,7 @@ type cnpgKindReader struct {
 	pinned      map[string]string
 	capture     http.Handler
 	qualify     dbordereffect.CaptureCNPGQualificationDryRun
+	metadataKey ed25519.PrivateKey
 	grants      *cnpgMaterialGrants
 	grantRead   *AssignmentDatabaseQualificationReadConfig
 }
@@ -115,13 +117,10 @@ func (r *cnpgKindReader) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		w.WriteHeader(http.StatusForbidden)
 		return
 	}
-	if req.URL.Path == AssignmentCNPGServerMetadataPath ||
-		req.URL.Path == AssignmentCNPGMigrationMetadataPath || req.URL.Path == assignmentCNPGMigrationBrokerPath ||
-		req.URL.Path == assignmentCNPGMaterialPath {
+	if req.URL.Path == assignmentCNPGMigrationBrokerPath || req.URL.Path == assignmentCNPGMaterialPath {
 		verifier := databaseOwnerPeerIdentity(cnpgKindCaptureCaller, cnpgAuditSHA256(pins[kindQualificationIssuerCallerPin]), req.TLS)
 		reader := databaseOwnerPeerIdentity(cnpgKindReaderURI, cnpgAuditSHA256(pins[kindQualificationReadCallerPin]), req.TLS)
-		allowed := (req.URL.Path == AssignmentCNPGServerMetadataPath || req.URL.Path == AssignmentCNPGMigrationMetadataPath) && (verifier || reader) ||
-			req.URL.Path == assignmentCNPGMaterialPath && reader ||
+		allowed := req.URL.Path == assignmentCNPGMaterialPath && reader ||
 			req.URL.Path == assignmentCNPGMigrationBrokerPath && verifier
 		if !allowed {
 			w.WriteHeader(http.StatusForbidden)
@@ -191,35 +190,26 @@ func (r *cnpgKindReader) openCapture(ctx context.Context, pins map[string]string
 	if !p.ServerMetadata {
 		return nil, dborderowner.ErrDenied
 	}
-	metadata := p.protectedServerMetadataHandler(r.audit, caller, func(state tls.ConnectionState) error {
-		if !databaseOwnerPeerIdentity(cnpgKindReaderURI, cnpgAuditSHA256(pins[kindQualificationReadCallerPin]), &state) {
-			return dborderowner.ErrDenied
-		}
-		return nil
-	})
+
 	materialReader := AssignmentDatabaseQualificationPeer{URI: cnpgKindReaderURI, SPKISHA256: cnpgAuditSHA256(pins[kindQualificationReadCallerPin])}
 	material, err := p.protectedMaterialHandler(r.audit, caller, materialReader, r.audit.confirmRuntimePasswordWriter,
 		(*AssignmentDatabaseCNPG).confirmTenantTLSGuards)
 	if err != nil {
 		return nil, err
 	}
-	var migrationMetadata, migrationBroker http.Handler = http.NotFoundHandler(), http.NotFoundHandler()
+	var migrationBroker http.Handler = http.NotFoundHandler()
 	if cnpg.file.Migration != nil {
 		migrationBroker = p.protectedMigrationBrokerHandler(r.audit, caller)
-		migrationMetadata, err = p.protectedMigrationMetadataHandler(r.audit, caller, materialReader)
-		if err != nil {
-			return nil, err
-		}
 	}
-	r.grantRead, r.qualify = &grantRead, qualify
+	metadataKey, err := qualificationSigningKey(cfg.Read.CNPG, caller, cfg.Read.CapturePublicKey, cfg.CaptureSeedFile)
+	if err != nil {
+		return nil, err
+	}
+	r.grantRead, r.qualify, r.metadataKey = &grantRead, qualify, metadataKey
 	r.capture = http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		switch req.URL.Path {
 		case assignmentCNPGMaterialPath:
 			material.ServeHTTP(w, req)
-		case AssignmentCNPGServerMetadataPath:
-			metadata.ServeHTTP(w, req)
-		case AssignmentCNPGMigrationMetadataPath:
-			migrationMetadata.ServeHTTP(w, req)
 		case assignmentCNPGMigrationBrokerPath:
 			migrationBroker.ServeHTTP(w, req)
 		default:

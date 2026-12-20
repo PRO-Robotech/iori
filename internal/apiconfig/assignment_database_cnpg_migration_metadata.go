@@ -5,8 +5,6 @@ package apiconfig
 
 import (
 	"context"
-	"net/http"
-	"sync"
 
 	"github.com/PRO-Robotech/iori/internal/dborderbridge"
 	"github.com/PRO-Robotech/iori/internal/dbordereffect"
@@ -54,62 +52,24 @@ func (p databaseQualificationCaptureEnrollment) bindLocalMigrationMetadata(cnpg 
 	return nil
 }
 
-func (p databaseQualificationCaptureEnrollment) protectedMigrationMetadataHandler(audit *cnpgAuditCutAuthority,
-	caller, reader AssignmentDatabaseQualificationPeer,
-) (http.Handler, error) {
-	// The CNPG process can start before the Iori projections exist. Keep
-	// failed enrollment retryable on subsequent authenticated requests.
-	var mu sync.Mutex
-	var authority *AssignmentDatabaseQualificationReadConfig
-	open := func() *AssignmentDatabaseQualificationReadConfig {
-		mu.Lock()
-		defer mu.Unlock()
-		if authority == nil {
-			cfg, err := p.openServerMetadata(audit, caller)
-			if err != nil {
-				return nil
-			}
-			authority = &cfg
-		}
-		return authority
+func readCNPGMigrationCertificateMetadata(ctx context.Context, cfg AssignmentDatabaseQualificationReadConfig,
+	query dborderbridge.CNPGMigrationSecretQuery,
+) (dbordereffect.CNPGMaterialRevision, error) {
+	var empty dbordereffect.CNPGMaterialRevision
+	if ctx.Err() != nil || cfg.CNPG.migrationMetadata == nil {
+		return empty, dborderowner.ErrUnavailable
 	}
-	installation := audit.epoch.Namespace.Scope.InstallationID
-	read := func(ctx context.Context, query dborderbridge.CNPGMigrationSecretQuery) (dbordereffect.CNPGMaterialRevision, error) {
-		var empty dbordereffect.CNPGMaterialRevision
-		if !audit.armed(ctx) {
-			return empty, dborderowner.ErrUnavailable
-		}
-		cfg := open()
-		if cfg == nil || ctx.Err() != nil || cfg.CNPG.migrationMetadata == nil {
-			return empty, dborderowner.ErrUnavailable
-		}
-		if query.Namespace != cfg.CNPG.namespace(query.Order.Key.Scope, cfg.Registry.ClusterID) {
-			return empty, dborderowner.ErrDenied
-		}
-		_, state, err := cfg.open(ctx, query.Order)
-		if err != nil {
-			return empty, err
-		}
-		defer state.Close()
-		fact, err := state.Read(ctx, query.Order)
-		if err != nil || fact.Closed || fact.Namespace != query.Namespace {
-			return empty, dborderowner.ErrDenied
-		}
-		return cfg.CNPG.migrationMetadata(ctx, query)
+	if query.Namespace != cfg.CNPG.namespace(query.Order.Key.Scope, cfg.Registry.ClusterID) {
+		return empty, dborderowner.ErrDenied
 	}
-	issuer, err := NewAssignmentCNPGMigrationMetadataHandler(installation, caller, p.Read.Timeout.Value(), read)
+	_, state, err := cfg.open(ctx, query.Order)
 	if err != nil {
-		return nil, err
+		return empty, err
 	}
-	controller, err := NewAssignmentCNPGMigrationMetadataHandler(installation, reader, p.Read.Timeout.Value(), read)
-	if err != nil {
-		return nil, err
+	defer state.Close()
+	fact, err := state.Read(ctx, query.Order)
+	if err != nil || fact.Closed || fact.Namespace != query.Namespace {
+		return empty, dborderowner.ErrDenied
 	}
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if databaseOwnerPeerIdentity(caller.URI, caller.SPKISHA256, r.TLS) {
-			issuer.ServeHTTP(w, r)
-			return
-		}
-		controller.ServeHTTP(w, r)
-	}), nil
+	return cfg.CNPG.migrationMetadata(ctx, query)
 }

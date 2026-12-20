@@ -109,23 +109,9 @@ func (p databaseQualificationCaptureEnrollment) protectedServerMetadataHandler(a
 		}
 		cfg := *authority
 		mu.Unlock()
-		query := request.Query
-		if !validCNPGQualificationOrder(cfg.Registry.InstallationID, query.Order) ||
-			query.Namespace != cfg.CNPG.namespace(query.Order.Key.Scope, cfg.Registry.ClusterID) {
-			return nil, dborderowner.ErrDenied
-		}
-		_, state, err := cfg.open(ctx, query.Order)
+		current, err := readCNPGServerCertificateMetadata(ctx, cfg, request.Query)
 		if err != nil {
 			return nil, err
-		}
-		defer state.Close()
-		fact, err := state.Read(ctx, query.Order)
-		if err != nil || ctx.Err() != nil || fact.Closed || !jwsv1.ValidJTI(fact.TLSSecretUID) {
-			return nil, dborderowner.ErrDenied
-		}
-		current, err := cfg.CNPG.serverCertificate(ctx, query)
-		if err != nil || current.Item.UID != fact.TLSSecretUID || ctx.Err() != nil {
-			return nil, dborderowner.ErrDenied
 		}
 		return json.Marshal(cnpgServerMetadataResponse{Request: request, Revision: current})
 	}
@@ -144,6 +130,30 @@ func (p databaseQualificationCaptureEnrollment) protectedServerMetadataHandler(a
 		peer := AssignmentDatabaseQualificationPeer{URI: leaf.URIs[0].String(), SPKISHA256: sha256.Sum256(leaf.RawSubjectPublicKeyInfo)}
 		qualificationOwnerHandler(AssignmentCNPGServerMetadataPath, assignmentCNPGServerMetadataLimit, p.Read.Timeout.Value(), peer, read).ServeHTTP(w, r)
 	})
+}
+
+func readCNPGServerCertificateMetadata(ctx context.Context, cfg AssignmentDatabaseQualificationReadConfig,
+	query dborderbridge.CNPGServerCertificateQuery,
+) (dbordereffect.CNPGMaterialRevision, error) {
+	var empty dbordereffect.CNPGMaterialRevision
+	if !validCNPGQualificationOrder(cfg.Registry.InstallationID, query.Order) ||
+		query.Namespace != cfg.CNPG.namespace(query.Order.Key.Scope, cfg.Registry.ClusterID) {
+		return empty, dborderowner.ErrDenied
+	}
+	_, state, err := cfg.open(ctx, query.Order)
+	if err != nil {
+		return empty, err
+	}
+	defer state.Close()
+	fact, err := state.Read(ctx, query.Order)
+	if err != nil || ctx.Err() != nil || fact.Closed || !jwsv1.ValidJTI(fact.TLSSecretUID) {
+		return empty, dborderowner.ErrDenied
+	}
+	current, err := cfg.CNPG.serverCertificate(ctx, query)
+	if err != nil || current.Item.UID != fact.TLSSecretUID || ctx.Err() != nil {
+		return empty, dborderowner.ErrDenied
+	}
+	return current, nil
 }
 
 func (p databaseQualificationCaptureEnrollment) openServerMetadata(audit *cnpgAuditCutAuthority, caller AssignmentDatabaseQualificationPeer) (
