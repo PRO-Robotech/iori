@@ -18111,7 +18111,7 @@ index 63ec5323ffc54cb0a7cd8f4ffef2d63cd8c84b03..72522365de790c4c5c94f7033190a4b2
 
  Для защищённой доставки `POST /v1/read-back-active-job` принимает через mTLS с TLS 1.3 ограниченный канонический JSON `version=1`. Запрос содержит свежий `requestId`, ожидаемые `ownerId`, `targetId`, `controllerId`, точную пару поколения и ревизии с дайджестом инвентаря, `key` с адресом ресурса и `runKey`, `definitionDigest`, `changeDigest`, координаты `slot` и UID Job. `changeDigest` берите из утверждённого канонического рендера до применения Kubernetes defaults. Владелец подтверждает тот же UID Job в Kubernetes и журнале с удалённым WAL и повторно проверяет действующий открытый допуск. Если Pod появился первым, владелец может подтвердить уже созданный Job и связать его UID с устойчивым резервом. Ответ `confirmed` возвращает тот же `requestId`. Проверка ограничена происхождением Job. Подключение проверки происхождения Pod и профиля доставки к брокеру и маршруту Vault проходит отдельно.
 diff --git a/docs/deployment/kind-certificates.md b/docs/deployment/kind-certificates.md
-index 4e88d1ae299c126ff41dca8ef4c8b7a8294fc02b..0e450158edf4c150a7f21c1b1f6b62b3681149b9 100644
+index 4e88d1ae299c126ff41dca8ef4c8b7a8294fc02b..9678b0affb1afaccf2d740fd151764badb593d06 100644
 --- a/docs/deployment/kind-certificates.md
 +++ b/docs/deployment/kind-certificates.md
 @@ -1,25 +1,54 @@
@@ -18189,7 +18189,7 @@ index 4e88d1ae299c126ff41dca8ef4c8b7a8294fc02b..0e450158edf4c150a7f21c1b1f6b62b3
 
  **Граница доверия Kind.** Все пять долей доступны из одного Kubernetes Secret. Доступ к нему даёт достаточно материала для самостоятельного снятия печати. Порог 3 из 5 здесь не обеспечивает разделения полномочий между людьми. Значения долей и ключей не входят в чарт или values. Для промышленной площадки нужно отдельно проверить защиту etcd и резервных копий, доступ на чтение Secret и создание Pod в этом пространстве имён, а также утрату или компрометацию узла. Если требуется независимость от администратора кластера, распечатывание должно зависеть от внешней службы ключей либо раздельно хранимых долей. [Модель печати OpenBao](https://openbao.org/docs/concepts/seal/) и [защита Secret в Kubernetes](https://kubernetes.io/docs/concepts/security/secrets-good-practices/).
 
-@@ -46,17 +75,21 @@ python3 -IB scripts/test-verify-kind-pki.py
+@@ -46,17 +75,23 @@ python3 -IB scripts/test-verify-kind-pki.py
  python3 -IB scripts/verify-kind-pki.py --context kind-iori-rollout
  ```
 
@@ -18201,21 +18201,23 @@ index 4e88d1ae299c126ff41dca8ef4c8b7a8294fc02b..0e450158edf4c150a7f21c1b1f6b62b3
  Для каждого web-компонента Iori вычисляет одно имя из идентификаторов установки, кластера, аккаунта, проекта, приложения, окружения и компонента. В профиле Kind адрес имеет вид `https://iori-web-<32 шестнадцатеричных знака>.prt-envoy.svc.cluster.local`. Это внутренний DNS-адрес кластера. Смена версии приложения сохраняет имя. Для сверки уже созданной пары к команде проверки добавьте `--managed-https-route ACCOUNT/PROJECT/APPLICATION/ENVIRONMENT` для каждого ожидаемого адреса. Неожиданные пары прерывают проверку.
 
 -Контроллер использует имеющееся удостоверение `tls-iori-controller-to-api-client` на приватном канале к владельцу Issuer. Сервер предъявляет `tls-iori-managed-https-issuer-server`. Перед записью обе стороны сверяют назначение или состояние объектов Kubernetes. Политика OpenBao в пространстве `iori-managed-https` разрешает подпись для одного имени. По запросу Certificate cert-manager создаёт закрытый ключ в пространстве приложения и отправляет в OpenBao запрос подписи. Контроллеру Iori запрещено чтение Secret. У вебхука при этом остаётся отдельный серверный сертификат, а аутентификацию обращений контроллера к Kubernetes выполняет API-сервер по токену ServiceAccount.
-+Контроллер приложения читает подтверждённый UID издателя через `GetTarget`. Контроллер выпуска с удостоверением `tls-iori-managed-https-issuer-client` сам запрашивает у Iori API задания на порту `18443`. У него нет входящего Service. Удостоверения издателя образов и контроллера выпуска проверяются по разным промежуточным CA и точным SPIFFE URI. Каждый клиент имеет доступ только к своим методам.
-+
-+Iori API получает декларацию из базы, сверяет текущие полномочия Kaname, регистрацию приложения и Kubernetes UID. Для операции выделяется уникальное назначение с SHA-256 от параметров, версии и идентификаторов ресурсов. Контроллер использует методы `pull`, `recheck` и `report` под `/v1/managed-https/assignments/`. Перед каждой записью он заново подтверждает назначение. Истечение окна допуска в 12 секунд останавливает попытку. Подтверждённый результат хранится в PostgreSQL с проверкой WAL. Повторный отчёт по той же версии может подтвердить только прежний UID. Потеря связи с API не разрешает удаление ресурсов.
++Релиз `openbao` из чарта `iori-openbao` в `prt-openbao` устанавливает контроллер выпуска HTTPS, его ServiceAccount и политики допуска. Отдельного чарта и второго шага установки для этого контроллера нет.
 
 -## Получатели в prt-iori
-+Политика OpenBao в пространстве `iori-managed-https` разрешает подпись для одного имени. По запросу Certificate cert-manager создаёт закрытый ключ в пространстве приложения и отправляет в OpenBao запрос подписи. Контроллеру Iori запрещено чтение Secret. У вебхука при этом остаётся отдельный серверный сертификат, а аутентификацию обращений контроллера к Kubernetes выполняет API-сервер по токену ServiceAccount.
++Контроллер приложения читает подтверждённый UID издателя через `GetTarget`. Контроллер выпуска с удостоверением `tls-iori-managed-https-issuer-client` сам запрашивает у Iori API задания на порту `18443`. У него нет входящего Service. Удостоверения издателя образов и контроллера выпуска проверяются по разным промежуточным CA и точным SPIFFE URI. Каждый клиент имеет доступ только к своим методам.
 
 -Всего 27 клиентских, 5 серверных и 4 для подписи. Три нужны только при инициализации. Последний столбец показывает ServiceAccount и контейнер либо поле CNPG. `iori-migrate` входит в init-контейнеры обоих Pod API с `restartPolicy: Always`.
++Iori API получает декларацию из базы, сверяет текущие полномочия Kaname, регистрацию приложения и Kubernetes UID. Для операции выделяется уникальное назначение с SHA-256 от параметров, версии и идентификаторов ресурсов. Контроллер использует методы `pull`, `recheck` и `report` под `/v1/managed-https/assignments/`. Перед каждой записью он заново подтверждает назначение. Истечение окна допуска в 12 секунд останавливает попытку. Подтверждённый результат хранится в PostgreSQL с проверкой WAL. Повторный отчёт по той же версии может подтвердить только прежний UID. Потеря связи с API не разрешает удаление ресурсов.
++
++Политика OpenBao в пространстве `iori-managed-https` разрешает подпись для одного имени. По запросу Certificate cert-manager создаёт закрытый ключ в пространстве приложения и отправляет в OpenBao запрос подписи. Контроллеру Iori запрещено чтение Secret. У вебхука при этом остаётся отдельный серверный сертификат, а аутентификацию обращений контроллера к Kubernetes выполняет API-сервер по токену ServiceAccount.
++
 +## Получатели базового профиля в prt-iori
 +
 +Всего 24 клиентских, 5 серверных и 5 для подписи. Последний столбец показывает ServiceAccount и контейнер либо поле CNPG. `iori-migrate` — конечный init-контейнер каждого Pod API. Он монтирует отдельную пару для миграции PostgreSQL. Закрытые ключи TLS и подписи основного контейнера API проецируются отдельно. [Шаблон API](../../deploy/iori/templates/api.yaml)
 
  | Certificate и Secret | Роль | Потребители |
  |---|---|---|
-@@ -67,23 +100,21 @@ python3 -IB scripts/verify-kind-pki.py --context kind-iori-rollout
+@@ -67,23 +102,21 @@ python3 -IB scripts/verify-kind-pki.py --context kind-iori-rollout
  | `tls-iori-acl-controller-to-proxy-client` | Клиент | `iori-vault-projection-reconcile/iori-vault-projection-owner` |
  | `tls-iori-api-route-signer` | Подпись | `iori-api/iori-api` |
  | `tls-iori-api-server` | Сервер | `iori-api/iori-api` |
@@ -18242,7 +18244,7 @@ index 4e88d1ae299c126ff41dca8ef4c8b7a8294fc02b..0e450158edf4c150a7f21c1b1f6b62b3
  | `tls-iori-proxy-delivery-signer` | Подпись | `iori-proxy/iori-proxy` |
  | `tls-iori-proxy-internal-client` | Клиент | `iori-proxy/iori-proxy` |
  | `tls-iori-proxy-server` | Сервер | `iori-proxy/iori-proxy` |
-@@ -94,16 +125,20 @@ python3 -IB scripts/verify-kind-pki.py --context kind-iori-rollout
+@@ -94,16 +127,20 @@ python3 -IB scripts/verify-kind-pki.py --context kind-iori-rollout
  | `tls-iori-proxy-to-postgres-client` | Клиент | `iori-proxy/iori-proxy` |
  | `tls-iori-proxy-vault-projection-signer` | Подпись | `iori-proxy/iori-proxy` |
  | `tls-iori-registration-to-kaname-client` | Клиент | `iori-api/iori-api` |
@@ -18269,7 +18271,7 @@ index 4e88d1ae299c126ff41dca8ef4c8b7a8294fc02b..0e450158edf4c150a7f21c1b1f6b62b3
 
  | Namespace | Certificate | Роль | Secret |
  |---|---|---|---|
-@@ -113,6 +148,7 @@ python3 -IB scripts/verify-kind-pki.py --context kind-iori-rollout
+@@ -113,6 +150,7 @@ python3 -IB scripts/verify-kind-pki.py --context kind-iori-rollout
  | `prt-envoy` | `tls-envoy-rate-limit-peer` | Клиент и сервер | `envoy-rate-limit` |
  | `prt-envoy` | `tls-public-gateway-server` | Сервер | `tls-public-gateway` |
  | `prt-kaname` | `tls-kaname-bootstrap-signer` | Подпись | совпадает |
@@ -18277,7 +18279,7 @@ index 4e88d1ae299c126ff41dca8ef4c8b7a8294fc02b..0e450158edf4c150a7f21c1b1f6b62b3
  | `prt-kaname` | `tls-kaname-client` | Клиент | совпадает |
  | `prt-kaname` | `tls-kaname-mailbox-server` | Сервер | `tls-kaname-mailbox` |
  | `prt-kaname` | `tls-kaname-postgres-server` | Сервер | совпадает |
-@@ -123,22 +159,22 @@ python3 -IB scripts/verify-kind-pki.py --context kind-iori-rollout
+@@ -123,22 +161,22 @@ python3 -IB scripts/verify-kind-pki.py --context kind-iori-rollout
  | `prt-kaname` | `tls-kaname-to-postgres-runtime-client` | Клиент | `tls-kaname-postgres-runtime` |
  | `prt-kyverno` | `tls-kyverno-admission-server` | Сервер | `iori-kyverno-svc.prt-kyverno.svc.kyverno-tls-pair` |
  | `prt-kyverno` | `tls-kyverno-cleanup-server` | Сервер | `kyverno-cleanup-controller.prt-kyverno.svc.kyverno-tls-pair` |
