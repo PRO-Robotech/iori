@@ -15,6 +15,10 @@ import (
 // same read boundary on the active Environment-scoped writer. The approval
 // is returned only after the independent WAL authority confirms the boundary.
 func (s *Store) FindProviderPublication(ctx context.Context, key Key) (Order, store.WALApproval, error) {
+	return s.findProviderPublication(ctx, key, false)
+}
+
+func (s *Store) findProviderPublication(ctx context.Context, key Key, metadataOnly bool) (Order, store.WALApproval, error) {
 	if s == nil || s.pool == nil || ctx == nil || ctx.Err() != nil || !s.config.EnvironmentScoped {
 		return Order{}, store.WALApproval{}, ErrUnavailable
 	}
@@ -25,11 +29,13 @@ func (s *Store) FindProviderPublication(ctx context.Context, key Key) (Order, st
 	var approval store.WALApproval
 	var found bool
 	err := store.WithWALApproval(ctx, s.pool, s.wal, pgx.RepeatableRead, pgx.ReadOnly, func(tx pgx.Tx, opened store.WALApproval) (bool, error) {
-		if err := checkRegistryRole(ctx, tx.Conn(), key.Scope, false); err != nil {
+		if err := checkRegistryRole(ctx, tx.Conn(), key.Scope, metadataOnly); err != nil {
 			return false, err
 		}
-		if err := checkEffectFenceRole(ctx, tx); err != nil {
-			return false, err
+		if !metadataOnly {
+			if err := checkEffectFenceRole(ctx, tx); err != nil {
+				return false, err
+			}
 		}
 		accepted, err := readAccepted(ctx, tx, key)
 		if err != nil {

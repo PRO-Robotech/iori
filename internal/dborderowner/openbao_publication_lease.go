@@ -9,10 +9,15 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
 
 	"github.com/PRO-Robotech/iori/internal/databaseidentity"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
+	"github.com/PRO-Robotech/iori/internal/store"
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
+	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
 )
 
 // OpenBaoDatabaseMetadataRoleName is separate from both the initial write
@@ -32,8 +37,109 @@ func OpenBaoDatabaseMetadataRoleName(scope Scope, generation, sourceID string) (
 // A legacy fixed generation cannot be extended using this method.
 func (m *OpenBaoBindingLeaseManager) ActivateDatabasePublication(ctx context.Context, owner *MetadataReader, key Key,
 	signer string, metadata OpenBaoBindingFenceRequest, data OpenBaoDatabaseDataFenceRequest,
+	guards ...OpenBaoPublicationActivationGuard,
 ) error {
-	return m.activateDatabaseData(ctx, owner, key, signer, &metadata, data)
+	if len(guards) == 0 {
+		return m.activateDatabaseData(ctx, owner, key, signer, &metadata, data, nil)
+	}
+	guard := guards[0]
+	if len(guards) != 1 || ctx == nil || guard.Confirm == nil || guard.Publication.Key != key ||
+		!workloaddelivery.ValidMaterialDigest(guard.Publication.SourceDigest) || guard.WALGeneration == 0 ||
+		!validTime(guard.ValidUntil) {
+		return ErrInvalid
+	}
+	ctx, cancel := context.WithDeadline(ctx, guard.ValidUntil)
+	defer cancel()
+	if ctx.Err() != nil {
+		return ErrUnavailable
+	}
+	return m.activateDatabaseData(ctx, owner, key, signer, &metadata, data, &guard)
+}
+
+// OpenBaoPublicationActivationGuard pins the immutable order and WAL generation
+// observed by the active writer. Confirm rechecks the same writer session and
+// provider and returns their current deadline. It reads independently of the
+// manager transaction and must honor cancellation.
+type OpenBaoPublicationActivationGuard struct {
+	Publication   Publication
+	WALGeneration uint64
+	ValidUntil    time.Time
+	Confirm       func(context.Context) (time.Time, error)
+}
+
+func (g OpenBaoPublicationActivationGuard) confirm(ctx context.Context) (time.Time, error) {
+	until, err := g.Confirm(ctx)
+	if err != nil || ctx.Err() != nil || !validTime(until) || !time.Now().Before(until) {
+		return time.Time{}, ErrUnavailable
+	}
+	return until, nil
+}
+
+func activateConfirmedOpenBaoPublication(ctx context.Context, manager *Store, approval store.WALApproval,
+	guard OpenBaoPublicationActivationGuard, apply func(context.Context, pgx.Tx) (bool, error),
+) (bool, error) {
+	before, err := guard.confirm(ctx)
+	if err != nil {
+		return false, err
+	}
+	ctx, cancel := context.WithDeadline(ctx, before)
+	defer cancel()
+	registry := *manager
+	registry.wal = openBaoPublicationWAL{WALAuthority: registry.wal, approval: approval}
+	var expiry *time.Timer
+	defer func() {
+		if expiry != nil {
+			expiry.Stop()
+		}
+	}()
+	accepted, err := transact(ctx, &registry, pgx.ReadWrite, func(tx pgx.Tx) (bool, error) {
+		accepted, err := apply(ctx, tx)
+		if err != nil || !accepted {
+			return accepted, err
+		}
+		// SQL may have waited for the generation lock. Recheck under
+		// that lock while the pair is still invisible to other sessions.
+		current, err := guard.confirm(ctx)
+		if err != nil {
+			return false, err
+		}
+		deadline, _ := ctx.Deadline()
+		if current.Before(deadline) {
+			deadline = current
+			expiry = time.AfterFunc(time.Until(deadline), cancel)
+		}
+		var live bool
+		if err := tx.QueryRow(ctx, `SELECT pg_catalog.clock_timestamp() < $1::timestamptz`, deadline.UTC()).Scan(&live); err != nil ||
+			!live || !time.Now().Before(deadline) {
+			return false, ErrUnavailable
+		}
+		return true, nil
+	})
+	if err != nil || !accepted {
+		return accepted, err
+	}
+	// COMMIT and WAL confirmation may outlast the writer session. Return
+	// an unavailable result if the caller must recover by exact replay.
+	_, err = guard.confirm(ctx)
+	return err == nil, err
+}
+
+// The reader and manager must serve the same primary, standby and approval
+// epoch. The manager still opens and confirms against its live WAL authority.
+type openBaoPublicationWAL struct {
+	store.WALAuthority
+	approval store.WALApproval
+}
+
+func (w openBaoPublicationWAL) Open(ctx context.Context, primary store.Primary) (store.WALApproval, error) {
+	if primary != w.approval.Primary || w.approval.Generation == 0 || w.approval.Standby == "" {
+		return store.WALApproval{}, ErrUnavailable
+	}
+	current, err := w.WALAuthority.Open(ctx, primary)
+	if err != nil || current != w.approval {
+		return store.WALApproval{}, ErrUnavailable
+	}
+	return current, nil
 }
 
 type openBaoPublicationLease struct {

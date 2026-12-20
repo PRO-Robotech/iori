@@ -4,11 +4,14 @@
 package dborderowner
 
 import (
+	"context"
 	"crypto/sha256"
 	"errors"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/PRO-Robotech/iori/internal/store"
 )
 
 func TestOpenBaoPublicationPairsFollowRegisteredOrders(t *testing.T) {
@@ -42,17 +45,6 @@ func TestOpenBaoPublicationPairsFollowRegisteredOrders(t *testing.T) {
 	reader, err := signer.DatabaseData(key.Scope)
 	ok(err)
 	generation := data.Pin.Enrollment.Enrollment.Generation
-	metaFor := func(data OpenBaoDatabaseDataFenceRequest) OpenBaoBindingFenceRequest {
-		t.Helper()
-		pin := data.Pin
-		name, err := OpenBaoDatabaseMetadataRoleName(pin.Scope, generation, pin.Enrollment.SourceID)
-		ok(err)
-		read := OpenBaoBindingRead{Scope: pin.Scope, Vault: pin.Vault, Path: strings.Replace(pin.Path, "/data/", "/subkeys/", 1), Version: "1"}
-		return OpenBaoBindingFenceRequest{Generation: generation, NamespaceID: pin.Enrollment.Enrollment.NamespaceID,
-			MountAccessor: pin.Enrollment.Enrollment.MountAccessor, ServerSPKISHA256: pin.ServerSPKISHA256,
-			Enrollment: OpenBaoBindingFenceEnrollment{PolicyVersion: 1, TokenExplicitMaxTTL: OpenBaoScopedBindingMetadataTokenTTL,
-				Enrollment: OpenBaoBindingIssuerEnrollment{Role: name, Policy: name, Read: read}}}
-	}
 	checkRows := func(n int) {
 		t.Helper()
 		var all, metadata, paired int
@@ -63,7 +55,7 @@ func TestOpenBaoPublicationPairsFollowRegisteredOrders(t *testing.T) {
 			t.Fatalf("expected %d pairs, got %d rows, %d metadata, %d data", n, all, metadata, paired)
 		}
 	}
-	meta := metaFor(data)
+	meta := openBaoPublicationMetadataRequest(t, data)
 	reject(manager.ActivateDatabasePublication(ctx, owner, key, testLeaseSigner, meta, data), ErrNotFound)
 	checkRows(0)
 	publishOpenBaoDatabaseDataLeaseFixture(t, writer, key, access, 100)
@@ -98,10 +90,10 @@ func TestOpenBaoPublicationPairsFollowRegisteredOrders(t *testing.T) {
 	publishOpenBaoDatabaseDataLeaseFixture(t, writer, nextKey, nextAccess, 200)
 	foreignKey := second
 	foreignKey.Pin.ServerSPKISHA256 = sha256.Sum256([]byte("other server"))
-	reject(manager.ActivateDatabasePublication(ctx, owner, nextKey, testLeaseSigner, metaFor(foreignKey), foreignKey), ErrDenied)
+	reject(manager.ActivateDatabasePublication(ctx, owner, nextKey, testLeaseSigner, openBaoPublicationMetadataRequest(t, foreignKey), foreignKey), ErrDenied)
 	reject(manager.ActivateDatabasePublication(ctx, owner, nextKey, testLeaseSigner, meta, second), ErrDenied)
 	checkRows(1)
-	secondMeta := metaFor(second)
+	secondMeta := openBaoPublicationMetadataRequest(t, second)
 	ok(manager.ActivateDatabasePublication(ctx, owner, nextKey, testLeaseSigner, secondMeta, second))
 	checkRows(2)
 	for _, p := range []OpenBaoBindingFenceRequest{meta, secondMeta} {
@@ -131,6 +123,160 @@ func TestOpenBaoPublicationPairsFollowRegisteredOrders(t *testing.T) {
 	_, err = reader.ResolveEnrollment(ctx, access)
 	reject(err, ErrNotFound)
 	checkRows(2)
+}
+
+func TestOpenBaoPublicationActivationPostgres(t *testing.T) {
+	db, _, managerDB := openBaoLeaseFixture(t)
+	key, access, data := openBaoDatabaseDataLeaseFixture(t)
+	other := key.Scope
+	other.Address.EnvironmentID = "ien-00000000000000002"
+	writerDB, _, metadataDB := ownerFixture(t, key.Scope, other)
+	ctx := t.Context()
+	wal := new(fixtureWAL)
+	writer, reader := openPublicationStores(t, ctx, wal, key, access, data, writerDB, metadataDB)
+	publishOpenBaoDatabaseDataLeaseFixture(t, writer, key, access, 100)
+	order, err := reader.store.Find(ctx, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	managerWAL := &publicationActivationTestWAL{generation: 1}
+	manager, err := OpenOpenBaoBindingLeaseManager(ctx, managerDB, managerWAL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(manager.Close)
+	metadata := openBaoPublicationMetadataRequest(t, data)
+	observe := func(context.Context) (time.Time, error) { return time.Now().Add(time.Second), nil }
+	guard := OpenBaoPublicationActivationGuard{
+		Publication: *order.Publication, WALGeneration: 1, ValidUntil: time.Now().Add(5 * time.Second), Confirm: observe,
+	}
+
+	activate := func(g OpenBaoPublicationActivationGuard, want error) {
+		t.Helper()
+		if err := manager.ActivateDatabasePublication(ctx, reader, key, testLeaseSigner, metadata, data, g); !errors.Is(err, want) {
+			t.Fatalf("activation returned %v, expected %v", err, want)
+		}
+	}
+	checkRows := func(want int) {
+		t.Helper()
+		var generations, bindings, paired int
+		if err := db.QueryRow(ctx, `SELECT (SELECT count(*) FROM iori_openbao_lease.generations), count(*),
+			count(*) FILTER (WHERE metadata_enrollment IS NOT NULL AND data_pin IS NOT NULL)
+			FROM iori_openbao_lease.bindings`).Scan(&generations, &bindings, &paired); err != nil ||
+			generations != want || bindings != 2*want || paired != want {
+			t.Fatalf("want %d complete pairs, got generations=%d bindings=%d paired=%d: %v", want, generations, bindings, paired, err)
+		}
+	}
+	stale := guard
+	stale.Publication.SourceDigest = digest([]byte("another publication"))
+	activate(stale, ErrDenied)
+	stale = guard
+	stale.WALGeneration++
+	activate(stale, ErrUnavailable)
+	managerWAL.generation++
+	activate(guard, ErrUnavailable)
+	managerWAL.generation--
+	for _, roles := range []struct{ role, member string }{
+		{"iori_db_order_metadata", "iori_openbao_lease_manager"},
+		{"iori_openbao_lease_manager", "iori_db_order_metadata"},
+	} {
+		if _, err := db.Exec(ctx, "GRANT "+roles.role+" TO "+roles.member); err != nil {
+			t.Fatal(err)
+		}
+		activate(guard, ErrUnavailable)
+		if _, err := db.Exec(ctx, "REVOKE "+roles.role+" FROM "+roles.member); err != nil {
+			t.Fatal(err)
+		}
+	}
+	checkRows(0)
+
+	// The second confirmation runs after the SQL function returned success,
+	// while the pair can still be rolled back if the writer session changed.
+	calls := 0
+	changed := guard
+	changed.Confirm = func(ctx context.Context) (time.Time, error) {
+		calls++
+		if calls == 2 {
+			return time.Time{}, ErrDenied
+		}
+		return observe(ctx)
+	}
+	activate(changed, ErrUnavailable)
+	if calls != 2 {
+		t.Fatalf("the in-transaction confirmation ran %d times", calls)
+	}
+	checkRows(0)
+
+	calls = 0
+	changed.Confirm = func(ctx context.Context) (time.Time, error) {
+		calls++
+		if calls == 1 {
+			return time.Now().Add(500 * time.Millisecond), nil
+		}
+		<-ctx.Done()
+		return time.Time{}, ctx.Err()
+	}
+	activate(changed, ErrUnavailable)
+	if calls != 2 {
+		t.Fatalf("the activation did not reach the bound in-transaction read: %d checks", calls)
+	}
+	checkRows(0)
+
+	// An independently unconfirmed response can follow a real COMMIT. The
+	// next request must confirm the same pair without creating additional rows.
+	managerWAL.lost = true
+	activate(guard, ErrUnavailable)
+	checkRows(1)
+	managerWAL.lost = false
+	calls = 0
+	changed.Confirm = func(ctx context.Context) (time.Time, error) {
+		calls++
+		if calls == 3 {
+			return time.Time{}, ErrDenied
+		}
+		return observe(ctx)
+	}
+	activate(changed, ErrUnavailable)
+	if calls != 3 {
+		t.Fatalf("the post-WAL confirmation ran %d times", calls)
+	}
+	activate(guard, nil)
+	activate(guard, nil)
+	checkRows(1)
+}
+
+type publicationActivationTestWAL struct {
+	fixtureWAL
+	generation uint64
+	lost       bool
+}
+
+func (w *publicationActivationTestWAL) Open(ctx context.Context, primary store.Primary) (store.WALApproval, error) {
+	approval, err := w.fixtureWAL.Open(ctx, primary)
+	approval.Generation = w.generation
+	return approval, err
+}
+
+func (w *publicationActivationTestWAL) Confirm(ctx context.Context, approval store.WALApproval, boundary store.WALBoundary) error {
+	if w.lost || approval.Generation != w.generation {
+		return ErrUnavailable
+	}
+	return w.fixtureWAL.Confirm(ctx, approval, boundary)
+}
+
+func openBaoPublicationMetadataRequest(t *testing.T, data OpenBaoDatabaseDataFenceRequest) OpenBaoBindingFenceRequest {
+	t.Helper()
+	pin := data.Pin
+	enrollment := pin.Enrollment.Enrollment
+	name, err := OpenBaoDatabaseMetadataRoleName(pin.Scope, enrollment.Generation, pin.Enrollment.SourceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	read := OpenBaoBindingRead{Scope: pin.Scope, Vault: pin.Vault, Path: strings.Replace(pin.Path, "/data/", "/subkeys/", 1), Version: "1"}
+	return OpenBaoBindingFenceRequest{Generation: enrollment.Generation, NamespaceID: enrollment.NamespaceID,
+		MountAccessor: enrollment.MountAccessor, ServerSPKISHA256: pin.ServerSPKISHA256,
+		Enrollment: OpenBaoBindingFenceEnrollment{PolicyVersion: 1, TokenExplicitMaxTTL: OpenBaoScopedBindingMetadataTokenTTL,
+			Enrollment: OpenBaoBindingIssuerEnrollment{Role: name, Policy: name, Read: read}}}
 }
 
 func TestOpenBaoPublicationExpiredUnderLockRollsBackGeneration(t *testing.T) {

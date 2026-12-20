@@ -159,6 +159,7 @@ func checkRegistryRole(ctx context.Context, conn *pgx.Conn, scope Scope, metadat
 			WHERE pg_catalog.pg_has_role(session_user, role.oid, 'MEMBER')
 			AND (role.rolsuper OR role.rolbypassrls OR role.rolcreaterole OR role.rolcreatedb OR role.rolreplication
 				OR role.rolname IN ('pg_database_owner','pg_read_all_data','pg_write_all_data','pg_read_server_files','pg_write_server_files','pg_execute_server_program')
+				OR role.rolname = 'iori_openbao_lease_manager'
 				OR ($6 AND role.rolname IN ('iori_db_order_runtime', 'iori_db_order_effect_runtime'))
 				OR pg_catalog.has_schema_privilege(role.oid, 'iori_db_order', 'CREATE')
 				OR pg_catalog.has_table_privilege(role.oid, 'iori_db_order.runtime_scopes', 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, TRIGGER')
