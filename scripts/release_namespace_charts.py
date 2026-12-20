@@ -52,6 +52,7 @@ V77_IORI_DATABASE_ORDER_SQL = (
 IORI_DATABASE_ORDER_SQL = (
     *V77_IORI_DATABASE_ORDER_SQL,
     Path("internal/dborderowner/scope_directory_enrollment.sql"),
+    Path("internal/dborderowner/scope_directory_enrollment_witness.sql"),
 )
 
 

@@ -576,6 +576,7 @@ V77_DATABASE_ORDER_SCOPE_SQL_SHA256 = {
 V78_DATABASE_ORDER_SCOPE_SQL_SHA256 = {
     **V77_DATABASE_ORDER_SCOPE_SQL_SHA256,
     "scope_directory_enrollment.sql": "7ee819c3ea66c93168a8cbd45abfcb313824e64ad9ed3d9ee84b55142fd5a1db",
+    "scope_directory_enrollment_witness.sql": "705b250c9ad77305b76f688c1ae8585e3ff262a9c71fb78ad320faf97fbb3ad6",
 }
 DATABASE_ORDER_SCOPE_SQL_SHA256 = {
     62: V62_DATABASE_ORDER_SCOPE_SQL_SHA256,
@@ -1616,6 +1617,7 @@ V78_HELM_ADDITIONS = (
     "examples/config-secret-postgres/migrations/001_notes.sql",
     "examples/config-secret-postgres/notes.go",
     "internal/dborderowner/scope_directory_enrollment.sql",
+    "internal/dborderowner/scope_directory_enrollment_witness.sql",
 )
 
 

@@ -2099,7 +2099,8 @@ class NamespaceChartTests(unittest.TestCase):
                   "CREATE FUNCTION iori_db_order.lookup_scope_directory(",
                   "CREATE FUNCTION iori_db_order.lookup_scope_directory_pair(",
                   "CREATE FUNCTION iori_db_order.lookup_scope_directory_enrollment(",
-                  "CREATE FUNCTION iori_db_order.list_scope_directory_enrollment_candidates(")
+                  "CREATE FUNCTION iori_db_order.list_scope_directory_enrollment_candidates(",
+                  "CREATE FUNCTION iori_db_order.lock_scope_enrollment_witness_pair(")
         positions = [sql.index(token) for token in tokens]
         self.assertEqual(positions, sorted(positions))
         self.assertEqual([line for line in sql.splitlines() if line in ("BEGIN;", "COMMIT;")],
@@ -2210,7 +2211,7 @@ class NamespaceChartTests(unittest.TestCase):
         paths = [owners / filename for filename in (
             "schema.sql", "effects.sql", "qualification.sql", "scope_enrollment_grants.sql",
             "scope_provider.sql", "scope_provider_openbao_generation.sql", "scope_directory.sql",
-            "scope_directory_enrollment.sql",
+            "scope_directory_enrollment.sql", "scope_directory_enrollment_witness.sql",
         )]
         paths.append(SOURCE / "deploy/postgresql/openbao-binding-leases.sql")
         prefix = f"{item.chart}/files/kind/sql/database-order/"
@@ -2306,14 +2307,17 @@ class NamespaceChartTests(unittest.TestCase):
             FROM pg_authid WHERE rolname = 'iori_api';
         """), "t")
         self.assertEqual(query("""
-            SELECT count(*) = 2 AND bool_and(
-                has_function_privilege('iori_api', p.oid, 'EXECUTE')
+            SELECT count(*) = 3 AND bool_and(
+                p.proowner = 'iori_db_order_scope_provider'::regrole
+                AND p.prosecdef AND p.proconfig @> ARRAY['search_path=pg_catalog, pg_temp']
+                AND has_function_privilege('iori_api', p.oid, 'EXECUTE')
                 AND NOT has_function_privilege('iori_api', p.oid, 'EXECUTE WITH GRANT OPTION')
                 AND NOT has_function_privilege('iori_runtime', p.oid, 'EXECUTE')
                 AND NOT has_function_privilege('iori_migrate', p.oid, 'EXECUTE')
                 AND NOT has_function_privilege('iori_db_order_scope_directory', p.oid, 'EXECUTE'))
             FROM pg_proc AS p WHERE p.pronamespace = 'iori_db_order'::regnamespace
-              AND p.proname IN ('list_scope_directory_enrollment_candidates', 'lookup_scope_directory_enrollment');
+              AND p.proname IN ('list_scope_directory_enrollment_candidates', 'lookup_scope_directory_enrollment',
+                                'lock_scope_enrollment_witness_pair');
         """), "t")
         self.assert_job_storage(docs, query)
         self.assertEqual(query("""
