@@ -64,10 +64,16 @@ type handler struct {
 // New создаёт обработчик для выделенного TLS-сервера с RequireAndVerifyClientCert
 // и ограничениями времени чтения заголовков, тела запроса и записи ответа.
 func New(config Config, owner Owner) (http.Handler, error) {
+	if !ownerhttp.ValidPeerURI(config.PeerURI) {
+		return nil, jobledger.ErrInvalid
+	}
+	return buildHandler(config, owner)
+}
+
+func buildHandler(config Config, owner Owner) (*handler, error) {
 	scope := config.Scope
 	if owner == nil || (reflect.ValueOf(owner).Kind() == reflect.Pointer && reflect.ValueOf(owner).IsNil()) ||
-		config.Signer == nil || config.Timeout < 0 || !ownerhttp.ValidPeerURI(config.PeerURI) ||
-		!namePattern.MatchString(scope.Address.AccountID) {
+		config.Signer == nil || config.Timeout < 0 || !namePattern.MatchString(scope.Address.AccountID) {
 		return nil, jobledger.ErrInvalid
 	}
 	for _, id := range []string{config.ControllerID, scope.InstallationID, scope.OwnerID, scope.TargetID,
