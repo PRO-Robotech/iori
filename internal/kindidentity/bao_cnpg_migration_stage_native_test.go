@@ -30,8 +30,9 @@ import (
 )
 
 func TestCNPGMigrationStageNativeOpenBaoRoundTrip(t *testing.T) {
+	t.Setenv("IORI_NATIVE_JOBS", "true")
+	t.Setenv(ioriCertificateProfileEnv, ioriDatabaseCertificateProfile)
 	bao, root, ca := startDatabaseEnrollmentBaoWithCA(t)
-	parent, _, _ := strings.Cut(CNPGMigrationStageVaultNamespace, "/")
 	writeRole, err := PlanCNPGMigrationStageIssuer()
 	if err != nil {
 		t.Fatal(err)
@@ -51,20 +52,15 @@ func TestCNPGMigrationStageNativeOpenBaoRoundTrip(t *testing.T) {
 	kube := httptest.NewTLSServer(databaseDataProbeTokenReview(projected, reviewer, &reviews))
 	defer kube.Close()
 	kubeCA := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: kube.Certificate().Raw})
-	if err := bao.configureDatabaseEnrollmentDelegationIssuer(t.Context(), root, map[string]any{
+	kubeConfig := map[string]any{
 		"kubernetes_host": kube.URL, "kubernetes_ca_cert": string(kubeCA), "token_reviewer_jwt": reviewer,
 		"disable_local_ca_jwt": true, "disable_iss_validation": true,
-	}); err != nil {
+	}
+	if err := bao.configureDatabaseEnrollmentDelegationIssuer(t.Context(), root, kubeConfig); err != nil {
 		t.Fatal(err)
 	}
-	writeDatabaseDataProbeFixture(t, bao, root, parent+"/sys/namespaces/migration", map[string]any{}, nil)
-	writeDatabaseDataProbeFixture(t, bao, root, CNPGMigrationStageVaultNamespace+"/sys/mounts/"+dbordereffect.CNPGMigrationStagingMount,
-		map[string]any{"type": "kv", "options": map[string]string{"version": "2"}}, nil)
-	writeDatabaseDataProbeFixture(t, bao, root, CNPGMigrationStageVaultNamespace+"/"+dbordereffect.CNPGMigrationStagingMount+"/config",
-		map[string]any{"cas_required": true}, nil)
-	for _, role := range platformRoles {
-		writeDatabaseDataProbeFixture(t, bao, root, role.PolicyPath, role.PolicyBody, nil)
-		writeDatabaseDataProbeFixture(t, bao, root, role.RolePath, role.RoleBody, nil)
+	if err := bao.configureCNPGMigrationStage(t.Context(), root, kubeConfig); err != nil {
+		t.Fatalf("exact installation did not survive readback: %v", err)
 	}
 	response, err := bao.http.Get(bao.origin + "/v1/sys/health")
 	if err != nil {
@@ -97,7 +93,7 @@ func TestCNPGMigrationStageNativeOpenBaoRoundTrip(t *testing.T) {
 			}
 			calls = append(calls, method+" "+path)
 			projection := projected[platformRoles[method].Audience]
-			token, expires, err := bao.loginDatabaseInitialBindingService(ctx, projection.jwt, projection.uid, projection.role, 0)
+			token, expires, err := bao.loginDatabaseEnrollmentService(ctx, cnpgMigrationStageAuthPrefix, projection.jwt, projection.uid, projection.role, 0)
 			if err != nil || token == root {
 				return dbordereffect.OpenBaoBindingNativeRequestCredential{}, dborderowner.ErrUnavailable
 			}

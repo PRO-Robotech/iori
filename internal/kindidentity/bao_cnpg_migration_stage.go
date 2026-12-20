@@ -21,6 +21,10 @@ const (
 	CNPGMigrationStageIssuerAudience = "iori://kind/" + CNPGMigrationStageIssuerRole
 	CNPGMigrationStageReaderRole     = "iori-db-migration-stage-reader"
 	CNPGMigrationStageReaderAudience = "iori://kind/" + CNPGMigrationStageReaderRole
+
+	cnpgMigrationStageAuthMount  = "k8s-migration"
+	cnpgMigrationStageAuthPrefix = dbordereffect.DatabaseEnrollmentParentNamespace + "/auth/" + cnpgMigrationStageAuthMount
+	cnpgMigrationStageLoginTTL   = min(30*time.Second, databaseOfferReaderTTL)
 )
 
 func cnpgMigrationStageActor(name string) FoundationRole {
@@ -63,7 +67,7 @@ func PlanCNPGMigrationStageReader() (DatabaseEnrollmentKubernetesRole, error) {
 func planCNPGMigrationStageLogin(roleName string, policy map[string]databaseEnrollmentACL) (DatabaseEnrollmentKubernetesRole, error) {
 	role := cnpgMigrationStageActor(roleName)
 	parameters := databaseEnrollmentKubernetesParameters(role.Name, role.Audience())
-	ttl := min(30*time.Second, databaseOfferReaderTTL).String()
+	ttl := cnpgMigrationStageLoginTTL.String()
 	parameters["token_ttl"], parameters["token_max_ttl"], parameters["token_explicit_max_ttl"] = ttl, ttl, ttl
 	parameters["token_type"], parameters["token_num_uses"] = "service", "0"
 	roleBody, err := json.Marshal(parameters)
@@ -79,7 +83,7 @@ func planCNPGMigrationStageLogin(roleName string, policy map[string]databaseEnro
 		return DatabaseEnrollmentKubernetesRole{}, dborderowner.ErrUnavailable
 	}
 	return DatabaseEnrollmentKubernetesRole{Name: role.Name, Audience: role.Audience(),
-		RolePath: databaseEnrollmentAuthPrefix + "/role/" + role.Name, RoleBody: roleBody,
+		RolePath: cnpgMigrationStageAuthPrefix + "/role/" + role.Name, RoleBody: roleBody,
 		PolicyPath: databaseEnrollmentPolicyPrefix + role.Name, PolicyBody: policyBody}, nil
 }
 
@@ -135,7 +139,7 @@ func (c CNPGMigrationStagePlatformLogin) Credential(ctx context.Context, claim d
 	bao.pinDatabaseEnrollmentServer(c.ServerSPKISHA256)
 	loginCtx, finish := context.WithDeadline(ctx, projectedUntil)
 	defer finish()
-	token, until, err := bao.loginDatabaseInitialBindingService(loginCtx, jwt, uid, actor, 0)
+	token, until, err := bao.loginDatabaseEnrollmentService(loginCtx, cnpgMigrationStageAuthPrefix, jwt, uid, actor, 0)
 	until = earlierDatabaseEnrollmentDeadline(until, projectedUntil)
 	if err != nil || loginCtx.Err() != nil || !time.Now().Before(until) {
 		return empty, dborderowner.ErrUnavailable

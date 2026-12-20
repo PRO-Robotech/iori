@@ -152,6 +152,10 @@ func (c *BaoDatabaseInitialBindingCredentials) login(ctx context.Context, select
 }
 
 func (b baoClient) loginDatabaseInitialBindingService(ctx context.Context, jwt, uid string, actor FoundationRole, uses int) (string, time.Time, error) {
+	return b.loginDatabaseEnrollmentService(ctx, databaseEnrollmentAuthPrefix, jwt, uid, actor, uses)
+}
+
+func (b baoClient) loginDatabaseEnrollmentService(ctx context.Context, mount, jwt, uid string, actor FoundationRole, uses int) (string, time.Time, error) {
 	body, err := json.Marshal(map[string]string{"role": actor.Name, "jwt": jwt})
 	if err != nil {
 		return "", time.Time{}, dborderowner.ErrUnavailable
@@ -160,7 +164,7 @@ func (b baoClient) loginDatabaseInitialBindingService(ctx context.Context, jwt, 
 	var raw json.RawMessage
 	defer func() { clear(raw) }()
 	started := time.Now()
-	if err := b.call(ctx, http.MethodPost, databaseEnrollmentAuthPrefix+"/login", "", body, &raw); err != nil {
+	if err := b.call(ctx, http.MethodPost, mount+"/login", "", body, &raw); err != nil {
 		return "", time.Time{}, dborderowner.ErrUnavailable
 	}
 	token, ttl, ok := decodeDatabaseProbeServiceLogin(raw, actor, uid, uses, databaseOfferReaderTTL)

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"os"
 	"regexp"
 	"slices"
 	"time"
@@ -152,7 +153,17 @@ func (b baoClient) configureDatabaseEnrollmentDelegationIssuer(ctx context.Conte
 	if err := b.checkDatabaseEnrollmentIssuers(ctx, token, issuers); err != nil {
 		return err
 	}
-	return b.configureDatabaseOfferReader(ctx, token, issuers)
+	if err := b.configureDatabaseOfferReader(ctx, token, issuers); err != nil {
+		return err
+	}
+	jobs, err := ConfiguredNativeJobs()
+	if err != nil {
+		return err
+	}
+	if jobs && os.Getenv(ioriCertificateProfileEnv) == ioriDatabaseCertificateProfile {
+		return b.configureCNPGMigrationStage(ctx, token, kubernetesConfig)
+	}
+	return nil
 }
 
 // IssueBaoDatabaseEnrollmentDelegation creates the exact authorization records
