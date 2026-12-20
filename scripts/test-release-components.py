@@ -300,7 +300,7 @@ def checked_inputs(previous, expected):
 def v76_inputs():
     # Recover the installed v76 sources at 03eaead72f035f1133f982fd45a5a8fb89554987.
     previous = archived_inputs(76, {})
-    return checked_inputs(previous, "7ffd8fefc108849fc854f2289abcf6553938d937e3b17feafa59af26a3ee7f5d")
+    return checked_inputs(previous, "51007e73536bbefa40b2fbcf5189b2166149a3fdcc4ce4f00bc15db9705a1f7b")
 
 
 @cache
@@ -1012,6 +1012,7 @@ class ReleaseComponentsFixture(unittest.TestCase):
 
     def downgrade_to_v76(self):
         self.assertEqual(self.metadata["version"], 77)
+        self.remove_last_migration(HELM_INVENTORY["WORKLOAD_USAGE_MIGRATION"], "workloadUsageObservationsSQL")
         self.remove_last_migration(HELM_INVENTORY["ENVIRONMENT_RESERVATION_DELETION_MIGRATION"],
                                    "environmentReservationDeletionSQL")
         site = self.metadata["siteAssets"]
@@ -2803,8 +2804,7 @@ class ReleaseComponentsTest(ReleaseComponentsFixture):
         chart = self.bundle / HELM_INVENTORY["UNIFIED_OPENBAO_CHART"]
         with tarfile.open(chart, "r:gz") as archive:
             with archive.extractfile("iori-openbao/values.yaml") as packaged:
-                source = SCRIPTS.parent / "deploy/platform/openbao/values.yaml"
-                self.assertEqual(packaged.read(), source.read_bytes())
+                self.assertEqual(packaged.read(), v74_source_bytes("deploy/platform/openbao/values.yaml"))
             for name in ("database-issuance-guard.yaml", "database-rbac-guard.yaml", "database-enrollment-guard.yaml"):
                 member = f"iori-openbao/templates/{name}"
                 source = SCRIPTS.parent / "deploy/platform/openbao/templates" / name
@@ -2941,7 +2941,7 @@ class ReleaseComponentsTest(ReleaseComponentsFixture):
         registry = HELM_INVENTORY["KIND_BUILD_REGISTRY_SHA256"][72]
         for path in (*V70_OBSERVABILITY_TEMPLATES, inventory):
             data = (self.bundle / path).read_bytes()
-            self.assertEqual(data, (SCRIPTS.parent / path).read_bytes())
+            self.assertEqual(data, v74_source_bytes(path))
             self.assertEqual(registry[path], hashlib.sha256(data).hexdigest())
             self.assertEqual(self.metadata["siteAssets"][path], {"path": path, "sha256": registry[path]})
         observation_sources = {
@@ -2955,12 +2955,11 @@ class ReleaseComponentsTest(ReleaseComponentsFixture):
         with tarfile.open(self.bundle / PLATFORM_OBSERVABILITY_CHART, "r:gz") as archive:
             for member, path in observation_sources.items():
                 with self.subTest(path=path):
-                    expected = v75_inputs()[path] if path == MANAGED_VECTOR_TEMPLATE else (SCRIPTS.parent / path).read_bytes()
+                    expected = v74_source_bytes(path)
                     self.assertEqual(archive.extractfile(f"iori-observability/{member}").read(), expected)
         with tarfile.open(self.bundle / PLATFORM_IORI_CHART, "r:gz") as archive:
             name = "files/kind/api.yaml"
-            self.assertEqual(archive.extractfile(f"iori/{name}").read(),
-                             (SCRIPTS.parent / "deploy/iori" / name).read_bytes())
+            self.assertEqual(archive.extractfile(f"iori/{name}").read(), v74_source_bytes("deploy/iori/" + name))
 
     def test_v72_pins_the_database_order_sql_from_its_canonical_sources(self):
         self.downgrade_to_v72()
@@ -2974,7 +2973,7 @@ class ReleaseComponentsTest(ReleaseComponentsFixture):
                 member = f"iori/files/kind/sql/database-order/{name}"
                 with self.subTest(name=name), archive.extractfile(member) as packaged:
                     path = f"internal/dborderowner/{name}"
-                    source = (SCRIPTS.parent / path).read_bytes()
+                    source = v74_source_bytes(path)
                     self.assertEqual(hashlib.sha256(source).hexdigest(), digest)
                     self.assertEqual(packaged.read(), source)
                     if name in HELM_INVENTORY["V63_DATABASE_ORDER_WAL_SQL_SHA256"]:
@@ -6313,7 +6312,7 @@ class ReleaseComponentsV77Test(ReleaseComponentsFixture):
                          ("cnpg", "envoy", "kaname", "kyverno", "observability", "oci-publish", "openbao", "zot")})
         evidence = runpy.run_path(str(SCRIPTS / "release-evidence.py"))
         self.assertEqual(evidence["COMPONENTS"][77], set(self.metadata["components"]))
-        self.assertEqual(self.metadata["migrations"]["latestVersion"], "20261220020000")
+        self.assertEqual(self.metadata["migrations"]["latestVersion"], "20261220030000")
         book = (self.bundle / KIND_RUNBOOK).read_text()
         self.assertEqual(sum(line.startswith("helm install --create-namespace --wait ") for line in book.splitlines()), 11)
         for flag in ("--set cnpgWriterFence.enabled=true", "--set managedQualification.kindAudit=true",
@@ -6346,7 +6345,15 @@ class ReleaseComponentsV77Test(ReleaseComponentsFixture):
                 self.replace_site_asset(name, original)
                 self.update_bundle()
 
+    def test_requires_the_workload_usage_migration(self):
+        self.remove_last_migration(HELM_INVENTORY["WORKLOAD_USAGE_MIGRATION"], "workloadUsageObservationsSQL")
+        self.update_bundle()
+        result = self.verify()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("workload usage observations", result.stderr)
+
     def test_requires_the_environment_reservation_deletion_migration(self):
+        self.remove_last_migration(HELM_INVENTORY["WORKLOAD_USAGE_MIGRATION"], "workloadUsageObservationsSQL")
         self.remove_last_migration(HELM_INVENTORY["ENVIRONMENT_RESERVATION_DELETION_MIGRATION"],
                                    "environmentReservationDeletionSQL")
         self.update_bundle()

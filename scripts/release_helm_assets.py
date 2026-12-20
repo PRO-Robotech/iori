@@ -239,6 +239,7 @@ V75_BUILD_REGISTRY_SHA256 = {
 }
 V77_BUILD_REGISTRY_SHA256 = {
     **V75_BUILD_REGISTRY_SHA256,
+    "deploy/observability/templates/query.yaml": "ebad3d904d20e17a3f9b817b75a567d7a905a0cb80279947e5f4a68ca8177e51",
     KIND_CNPG_AUDIT_POLICY: "527fa5e1dfcc3498b95919f6c96541eae0e38955bfbadf1a863b5f87559e489f",
     DATABASE_WORKLOAD_TEMPLATE: "1bee60317133d2a1e3ef31d8838cb878c8b2696c08845390f7203936e3ef4394",
     KIND_PKI_INVENTORY: "fc0afb64d6e21599784859ff98d07c58e61ce555213ee0468b93a9f196d95d55",
@@ -454,15 +455,15 @@ V76_PLATFORM_CHARTS = {
 }
 V77_PLATFORM_CHARTS = {
     **V76_PLATFORM_CHARTS,
-    "deploy/platform/helm/iori-openbao-0.2.0.tgz": "6ebe94f0ab9472670720ffc7731eb7fea43ca0082e0e9a34c6edd256ffc72a20",
-    "deploy/platform/helm/iori-cnpg-0.2.0.tgz": "ab3d3f79478cc510397df0ea3cf74a85daf54c894d37b42577d05eeca742962d",
+    "deploy/platform/helm/iori-openbao-0.2.0.tgz": "5825f5a66c0d59b9d02732bbbb75101435dc48d49a5465216560488bf7ca44e6",
+    "deploy/platform/helm/iori-cnpg-0.2.0.tgz": "b37d067dbeb2c1446ac598af743202023bc5343a7599752fb94b570a8e5776e2",
     "deploy/platform/helm/iori-zot-0.2.0.tgz": "2921b32e4c3fc5a1ec37956224e5cdb176b7893162da02fbe6b28bced185259e",
     "deploy/platform/helm/iori-envoy-0.2.0.tgz": "923e1a8a3903c18b01905ad995374c86c94f44ea3642cad186a7ffc24531f1ec",
-    "deploy/platform/helm/iori-observability-0.2.0.tgz": "b7b4257180963fd9bec378b73b5b4f36e1067a28dbf18ea562bc54cb74572086",
+    "deploy/platform/helm/iori-observability-0.2.0.tgz": "b3d7ff59d10a74b02b0406d1781d94a73f006b780afad54fbfbe801c7135c5e5",
     "deploy/platform/helm/iori-kyverno-0.2.0.tgz": "4e9c49dc5e1458b64e332b72ee22c00f7b156d6982b1bedd997cb2b47a921596",
     "deploy/platform/helm/iori-kaname-0.2.0.tgz": "5ca23eff68b5ab5ca86f86d4d11f221eefff3c18a0853b8e1b1af6dcafa75c3c",
     "deploy/platform/helm/iori-oci-publish-0.2.0.tgz": "1989193b83cc3ece1237155ebacfdae3121d61631468f0edae659bf7ccf56d57",
-    UNIFIED_IORI_CHART: "368a2dce2919c655f60bbf4199e7daf10337dbc710697dc2c25be599d4347763",
+    UNIFIED_IORI_CHART: "c13303c1f150540c7f9c1f37f09cfa7aaff57d84ef5720cc21f999fc94ee8dd8",
 }
 PLATFORM_CHARTS_SHA256 = {
     60: V60_PLATFORM_CHARTS,
@@ -554,6 +555,8 @@ RESERVATION_RECOVERY_MIGRATION = "20261220010000_reservation_recovery.sql"
 RESERVATION_RECOVERY_MIGRATION_SHA256 = "7e541251c6d5b2391220329c887fed597118a0df7473f21640d77f358bee229d"
 ENVIRONMENT_RESERVATION_DELETION_MIGRATION = "20261220020000_environment_reservation_deletion.sql"
 ENVIRONMENT_RESERVATION_DELETION_MIGRATION_SHA256 = "55ce5bbb743b00b555933d8ace4c95c76bd46521ceff2922beac17f7aa146d04"
+WORKLOAD_USAGE_MIGRATION = "20261220030000_workload_usage_observations.sql"
+WORKLOAD_USAGE_MIGRATION_SHA256 = "bbce9f7cb09a18319405166218fb05252ba2b878d44ebbb3e4347245ff7a667e"
 V60_TRUST_MANAGER = ("quay.io/jetstack/trust-manager", "783afe31d39f122a811b96ac3aedab9f358488088df21622ae5b057b4a38b5c2")
 V60_HELM_ADDITIONS = (
     "deploy/iori/tests/trust_manager_fixture.py",
@@ -651,8 +654,10 @@ def verify_release_migration_tail(names, digest, version):
         missing = "release requires the database order scope provider as the latest embedded migration"
     if version >= 77:
         pins += ((ENVIRONMENT_RESERVATION_DELETION_MIGRATION, ENVIRONMENT_RESERVATION_DELETION_MIGRATION_SHA256,
-                  "environment reservation deletion"),)
-        missing = "release requires the scope provider, reservation recovery and environment reservation deletion migrations in order"
+                  "environment reservation deletion"),
+                 (WORKLOAD_USAGE_MIGRATION, WORKLOAD_USAGE_MIGRATION_SHA256, "workload usage observations"))
+        missing = ("release requires the scope provider, reservation recovery, environment reservation deletion "
+                   "and workload usage observations migrations in order")
     if tuple(names[-len(pins):]) != tuple(name for name, _, _ in pins):
         raise ValueError(missing)
     for name, expected, description in pins:

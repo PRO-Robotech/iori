@@ -1,3 +1,21 @@
+diff --git a/deploy/iori/files/kind/api.yaml b/deploy/iori/files/kind/api.yaml
+index 7e88a3df5cb2e710e00f48f1a26868bea6c86908..927b7a953f23baa76f46a161f6aaf2695c2a4367 100644
+--- a/deploy/iori/files/kind/api.yaml
++++ b/deploy/iori/files/kind/api.yaml
+@@ -194,6 +194,13 @@ runtime:
+       caFile: /var/run/iori/api/backend-servers-ca.crt
+       certificateFile: /var/run/iori/api/api-to-route.crt
+       keyFile: /var/run/iori/api/api-to-route.key
++  workloadUsage:
++    queryUrl: https://iori-observability-query.prt-observability.svc.cluster.local/iori-observations/workload-usage
++    clusterId: iori-kind
++    tls:
++      caFile: /var/run/iori/api/backend-servers-ca.crt
++      certificateFile: /var/run/iori/api/api-to-route.crt
++      keyFile: /var/run/iori/api/api-to-route.key
+   ingressLogs:
+     queryUrl: https://iori-observability-query.prt-observability.svc.cluster.local/select/logsql/query
+     tls:
 diff --git a/deploy/iori/files/kind/assignment-controller.yaml b/deploy/iori/files/kind/assignment-controller.yaml
 index 24bd85254f31bbe8b8d6367eeb9751646ed2dd3a..8e1a1154300523b0fa6974d19cd6401b119b33e1 100644
 --- a/deploy/iori/files/kind/assignment-controller.yaml
@@ -1055,7 +1073,7 @@ index e5b44072f072b0890f9327d237d4524c162bbd29..07054c0f714c5fbf0fdc6cc19b710bc4
 +{{- end }}
  {{- end -}}
 diff --git a/deploy/iori/tests/accept_openbao_kind.py b/deploy/iori/tests/accept_openbao_kind.py
-index e2c4ecf08f77d1633978ca812712f68631735ba7..3f425e59208051dba5de40ade866cdc36082593a 100644
+index e2c4ecf08f77d1633978ca812712f68631735ba7..437d5975df61a351baf9bb1293d096e82dfb0be5 100644
 --- a/deploy/iori/tests/accept_openbao_kind.py
 +++ b/deploy/iori/tests/accept_openbao_kind.py
 @@ -11,7 +11,7 @@ The browser simulation uses verified HTTPS over local port-forwards.
@@ -1090,7 +1108,18 @@ index e2c4ecf08f77d1633978ca812712f68631735ba7..3f425e59208051dba5de40ade866cdc3
  WEB_OBSERVATION_LOG_LIMIT = 20
  NANOSECONDS_PER_SECOND = 1_000_000_000
 
-@@ -1307,6 +1312,8 @@ MANAGED_HTTPS_CONDITION_REASONS = frozenset({
+@@ -1264,6 +1269,10 @@ def web_probe_metrics(receipt, env, start, end, after):
+ CERTIFICATE_BINDINGS_SHA256 = "a3ef2094855dde83b53b936e84e015e5610681d77f7d073730a7673596cee0b2"
+
+
++DATABASE_CERTIFICATE_BINDINGS_SHA256 = "b57f820ab605d9ca00272a98081850bd5b3d3ead7ef111fcc56e92382e5b81de"
++TENANT_DATABASE_ISSUER = ("prt-cnpg", "bao-iori-cnpg-tenant-server")
++
++
+ def certificate_bindings_digest(items):
+     records = []
+     for obj in items:
+@@ -1307,6 +1316,8 @@ MANAGED_HTTPS_CONDITION_REASONS = frozenset({
  })
  MANAGED_HTTPS_VAULT_CODE = re.compile(r"\b(?:HTTP(?: status)? |Code: )(400|401|403|404|429|500|502|503|504)\b")
  ACCEPTANCE_SCENARIOS = ("worker", "web", "promote", "catalog", "account-replay", "web-update", "revocation")
@@ -1099,7 +1128,95 @@ index e2c4ecf08f77d1633978ca812712f68631735ba7..3f425e59208051dba5de40ade866cdc3
  REVOCATION_OBSERVATION_SECONDS = 8 * 60
  IORI_API_LABELS = "app.kubernetes.io/name=iori-api,app.kubernetes.io/instance=iori-api"
  WORKLOAD_ENVIRONMENT_LABEL = "iori.pro-robotech.io/environment-id"
-@@ -2808,6 +2815,10 @@ class Acceptance:
+@@ -2240,9 +2251,14 @@ def verify_trust_manager_identity(pair):
+                     "unexpected trust-manager webhook certificate profile")
+
+
+-def verify_installed_certificates(items, managed=None):
++def verify_installed_certificates(items, managed=None, *, database=False):
+     counts = {"prt-iori": 36, "prt-kaname": 9, "prt-openbao": 4, "prt-envoy": 4,
+               "prt-cnpg": 1, "prt-zot": 2, "prt-oci-publish": 2, "prt-observability": 2, "prt-kyverno": 2}
++    if database:
++        counts.update({"prt-iori": 52, "prt-cnpg": 9, "prt-openbao": 8})
++    total = sum(counts.values())
++    unbound = {TENANT_DATABASE_ISSUER} if database else set()
++    expected_digest = DATABASE_CERTIFICATE_BINDINGS_SHA256 if database else CERTIFICATE_BINDINGS_SHA256
+     issuers, references, leaves, outputs = set(), set(), set(), set()
+     system, dynamic, trust_manager = [], [], []
+     for obj in items:
+@@ -2287,9 +2303,10 @@ def verify_installed_certificates(items, managed=None):
+             role = "ca"
+         require(name.startswith("tls-") and name.endswith("-" + role), f"{ns}/{name} differs from its certificate usage")
+     verify_trust_manager_identity(trust_manager)
+-    require(not any(counts.values()) and len(leaves) == len(outputs) == len(issuers) == 62 and issuers == references,
++    require(not any(counts.values()) and len(leaves) == len(outputs) == len(references) == total
++            and references.isdisjoint(unbound) and issuers == references | unbound,
+             "unexpected certificate, output or issuer inventory")
+-    require(len(system) == 2 * len(leaves) and certificate_bindings_digest(system) == CERTIFICATE_BINDINGS_SHA256,
++    require(len(system) == total + len(issuers) and certificate_bindings_digest(system) == expected_digest,
+             "installed certificate identities, signing roles or output names differ from the Kind package")
+     if managed:
+         verify_managed_https_certificates(dynamic, managed)
+@@ -2363,6 +2380,50 @@ def verify_admission_bundles(configs, root):
+         require(not remaining, "missing Iori admission routes")
+
+
++CNPG_ADMISSION_REGISTRATION = "iori-controller-cnpg-create"
++CNPG_DRY_RUN_CONDITION_SHA256 = "0087350a2703fe0203c39b9828f92e5600d8db12f2f9eab4c60c7ac08319e6b6"
++
++
++def verify_cnpg_admission(read, root):
++    namespace = read("namespace", "prt-cnpg")
++    actor = read("serviceaccount", "iori-cnpg-qualification-capture", "-n", "prt-cnpg")
++    ns_uid, actor_uid = (obj["metadata"]["uid"] for obj in (namespace, actor))
++    require(ns_uid != actor_uid and all(MANAGED_HTTPS_UID.fullmatch(uid) for uid in (ns_uid, actor_uid))
++            and not any(obj["metadata"].get("deletionTimestamp") for obj in (namespace, actor))
++            and actor.get("automountServiceAccountToken") is False, "invalid CNPG qualification identity")
++    registration = read("validatingwebhookconfigurations.admissionregistration.k8s.io", CNPG_ADMISSION_REGISTRATION)
++    annotations = registration["metadata"]["annotations"]
++    require(registration["metadata"]["name"] == CNPG_ADMISSION_REGISTRATION
++            and annotations.get("cert-manager.io/inject-ca-from") == ADMISSION_SOURCE
++            and not {"cert-manager.io/inject-ca-from-secret", "cert-manager.io/inject-apiserver-ca"} & annotations.keys()
++            and len(registration["webhooks"]) == 1, "unexpected CNPG admission registration")
++    hook = registration["webhooks"][0]
++    client = hook["clientConfig"]
++    require(hook["name"] == "cnpg-create.iori.pro-robotech.io" and hook["failurePolicy"] == "Fail"
++            and hook["admissionReviewVersions"] == ["v1"] and hook["sideEffects"] == "NoneOnDryRun"
++            and hook["timeoutSeconds"] == 5 and hook["matchPolicy"] == "Exact"
++            and hook.get("objectSelector", {}) == {}
++            and hook["namespaceSelector"] == {"matchLabels": {"kubernetes.io/metadata.name": "prt-cnpg"}}
++            and hook["rules"] == [{"operations": ["CREATE"], "apiGroups": ["postgresql.cnpg.io"], "apiVersions": ["v1"],
++                                  "resources": ["clusters", "databases", "databaseroles"], "scope": "Namespaced"}]
++            and set(client) == {"service", "caBundle"} and client["service"] == {
++                "name": ADMISSION_SERVICE, "namespace": "prt-iori", "path": "/validate-cnpg-create", "port": 443},
++            "invalid CNPG admission targets or failure policy")
++    try:
++        bundle = base64.b64decode(client["caBundle"], validate=True)
++    except (ValueError, TypeError) as error:
++        raise AcceptanceFailure("invalid CNPG admission CA") from error
++    require(bundle and bundle.strip() == root.encode("ascii").strip(), "unexpected CNPG admission CA")
++    conditions = hook.get("matchConditions", [])
++    digest = hashlib.sha256(f"{ns_uid}/{actor_uid}".encode()).hexdigest()
++    require(len(conditions) == 1 and conditions[0].get("name") == "qualify-" + digest[:24],
++            "CNPG admission condition does not match the installed qualification identity")
++    expression = conditions[0].get("expression", "")
++    normalized = expression.replace(actor_uid, "__CAPTURE_UID__")
++    require(expression.count(actor_uid) == 1 and hashlib.sha256(normalized.encode()).hexdigest() == CNPG_DRY_RUN_CONDITION_SHA256,
++            "CNPG admission dry-run exception differs from the packaged rule")
++
++
+ def verify_admission_control_plane(pods, daemonsets):
+     require(len(pods) == 1, "expected one Kind API server")
+     spec = pods[0]["spec"]
+@@ -2498,6 +2559,7 @@ def verify_admission_transport(runner):
+     configs = [read("get", kind.lower() + "s.admissionregistration.k8s.io", ADMISSION_SERVICE)
+                for kind in ADMISSION_PATHS]
+     verify_admission_bundles(configs, root)
++    verify_cnpg_admission(lambda *args: read("get", *args), root)
+     # Complete a real HTTP exchange with no client key. GET cannot submit a review.
+     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+     context.minimum_version = ssl.TLSVersion.TLSv1_2
+@@ -2808,6 +2870,10 @@ class Acceptance:
                      self.phase("run acceptance scenario " + current)
                  if current == "account-replay":
                      self.account_replay(attach, browser_settings)
@@ -1110,16 +1227,27 @@ index e2c4ecf08f77d1633978ca812712f68631735ba7..3f425e59208051dba5de40ade866cdc3
                  else:
                      self.deploy_as_fresh_user(attach, Browser(*browser_settings))
                  if scenario in ("all", "revocation") or self.confirmed_managed_https_routes:
-@@ -2830,7 +2841,7 @@ class Acceptance:
+@@ -2822,15 +2888,15 @@ class Acceptance:
+         print("PASS OpenBao Kind acceptance", flush=True)
+
+     def verify_certificate_inventory(self, managed_https_routes):
+-        self.phase("verify 62 platform certificate pairs and the separate trust-manager webhook identity")
++        self.phase("verify the managed database PKI, platform identities and trust-manager webhook")
+         certificates = self.read_kube("get", "certificates.cert-manager.io,issuers.cert-manager.io", "-A")["items"]
+         if managed_https_routes:
+             managed = expected_managed_https_certificates(lambda *args: self.read_kube("get", *args), managed_https_routes)
+-            verify_installed_certificates(certificates, managed)
++            verify_installed_certificates(certificates, managed, database=True)
          else:
-             verify_installed_certificates(certificates)
+-            verify_installed_certificates(certificates)
++            verify_installed_certificates(certificates, database=True)
 
 -    def register_user(self, attach, browser):
 +    def register_through_mailbox(self, attach):
          self.phase("register a fresh user through admin")
          password = secrets.token_urlsafe(26) + "!Qi7"
          with running((*attach, "register", "--test-mailbox")) as process:
-@@ -2841,7 +2852,10 @@ class Acceptance:
+@@ -2841,7 +2907,10 @@ class Acceptance:
              reply = register.expect(VERIFIED_EMAIL, timeout=105)
              email = VERIFIED_EMAIL.search(reply)[1].decode()
              register.wait()
@@ -1130,7 +1258,7 @@ index e2c4ecf08f77d1633978ca812712f68631735ba7..3f425e59208051dba5de40ade866cdc3
          self.phase("sign in on the public Kaname login page")
          browser.login(email, password)
          self.phase("enroll and verify the Kaname second factor at ACR 2")
-@@ -2852,7 +2866,7 @@ class Acceptance:
+@@ -2852,7 +2921,7 @@ class Acceptance:
          browser.verified_email = email
 
      @contextmanager
@@ -1139,7 +1267,7 @@ index e2c4ecf08f77d1633978ca812712f68631735ba7..3f425e59208051dba5de40ade866cdc3
          # A plain deployment must not create or refresh a Vault session.
          # The worker, catalog and revocation flows exercise the KV login.
          if portals is None:
-@@ -2879,11 +2893,166 @@ class Acceptance:
+@@ -2879,11 +2948,166 @@ class Acceptance:
                      console.wait()
 
              with self.checked_cleanup(close_console):
@@ -1306,7 +1434,7 @@ index e2c4ecf08f77d1633978ca812712f68631735ba7..3f425e59208051dba5de40ade866cdc3
      def deploy_as_fresh_user(self, attach, browser):
          self.register_user(attach, browser)
          with self.open_console(attach, browser) as console:
-@@ -2906,6 +3075,7 @@ class Acceptance:
+@@ -2906,6 +3130,7 @@ class Acceptance:
          require(isinstance(result, ScaledWorker), "missing scaled worker receipt")
          self.phase("reconnect as the original user without any files from the first admin session")
          with self.open_console(attach, browser) as console:
@@ -1314,7 +1442,7 @@ index e2c4ecf08f77d1633978ca812712f68631735ba7..3f425e59208051dba5de40ade866cdc3
              self.recover_worker(console, result)
              self.verify_audit(console, result.address, result.first)
 
-@@ -3225,6 +3395,13 @@ class Acceptance:
+@@ -3225,6 +3450,13 @@ class Acceptance:
                  and isinstance(entry["specDigest"], str) and re.fullmatch(r"sha256:[0-9a-f]{64}", entry["specDigest"])
                  and history == {"revisions": [entry]},
                  "worker revision catalog differed from the exact first revision")
@@ -1328,7 +1456,7 @@ index e2c4ecf08f77d1633978ca812712f68631735ba7..3f425e59208051dba5de40ade866cdc3
 
      def account_replay(self, attach, browser_settings):
          first_browser = Browser(*browser_settings)
-@@ -3534,9 +3711,10 @@ class Acceptance:
+@@ -3534,9 +3766,10 @@ class Acceptance:
              # catalog read after confirming both history and sibling denial.
              self.verify_team_projects(console, account, shared, sibling, visible=True, converging=False)
 
@@ -1341,7 +1469,7 @@ index e2c4ecf08f77d1633978ca812712f68631735ba7..3f425e59208051dba5de40ade866cdc3
          app, env = environment["applicationId"], environment["id"]
          address = {"accountId": account, "projectId": project, "applicationId": app, "environmentId": env}
          targets = [{"type": "iori.environment", "id": env}]
-@@ -3558,7 +3736,7 @@ class Acceptance:
+@@ -3558,7 +3791,7 @@ class Acceptance:
                  operator = self.team_grant_change(console, ("create", "--account", account, "--project", project,
                                                   "--user", user, "--role", "iori.operator", "--app", app, "--env", env,
                                                   "--intent-file", "operator.json"), project, user, role=TEAM_OPERATOR_ROLE,
@@ -1350,7 +1478,7 @@ index e2c4ecf08f77d1633978ca812712f68631735ba7..3f425e59208051dba5de40ade866cdc3
                  self.wait_team_read(console, ("get", "grant/" + operator["bindingId"], "--project", project),
                                      operator, None, TEAM_GRANT_HIDDEN, pending={**operator, "status": "PENDING"})
              with self.open_console(attach, recipient_browser, portals=portals) as console:
-@@ -3574,7 +3752,21 @@ class Acceptance:
+@@ -3574,7 +3807,21 @@ class Acceptance:
                               ("get", "env/" + neighbor), neighbor_history):
                      require(self.team_read(console, args, missing=TARGET_NOT_FOUND, deadline=deadline) is None,
                              "operator accessed resources outside the exact environment")
@@ -1373,7 +1501,7 @@ index e2c4ecf08f77d1633978ca812712f68631735ba7..3f425e59208051dba5de40ade866cdc3
          with self.open_console(attach, recipient_browser, portals=portals) as console:
              deadline = time.monotonic() + TEAM_READ_BUDGET
              self.phase("confirm operator revocation hides the environment and its declaration history again")
-@@ -3583,8 +3775,16 @@ class Acceptance:
+@@ -3583,8 +3830,16 @@ class Acceptance:
                                  deadline=deadline, settling=TEAM_ACTION_FORBIDDEN)
              require(self.team_read(console, neighbor_history, missing=TARGET_NOT_FOUND, deadline=deadline) is None,
                      "neighboring environment history changed visibility after operator revocation")
@@ -1392,7 +1520,7 @@ index e2c4ecf08f77d1633978ca812712f68631735ba7..3f425e59208051dba5de40ade866cdc3
 
      def verify_team_projects(self, console, account, shared, sibling, *, visible, converging):
          self.phase("confirm the recipient's team project visibility")
-@@ -3602,9 +3802,7 @@ class Acceptance:
+@@ -3602,9 +3857,7 @@ class Acceptance:
          require(catalog == {"projects": [shared] if visible else []},
                  "recipient team catalog did not match the exact intended projects")
 
@@ -1403,7 +1531,7 @@ index e2c4ecf08f77d1633978ca812712f68631735ba7..3f425e59208051dba5de40ade866cdc3
          portals = PORTALS[:2]
          name = "iori-accept-team-" + secrets.token_hex(8)
          with self.open_console(attach, owner_browser, portals=portals) as console:
-@@ -3614,8 +3812,7 @@ class Acceptance:
+@@ -3614,8 +3867,7 @@ class Acceptance:
              account, sibling = result.get("accountId"), result.get("defaultProjectId")
              require(set(result) == {"accountId", "defaultProjectId"}
                      and catalog_id(account, r"acc[0-9a-hjkmnp-tv-z]{17}") and catalog_id(sibling, r"prj[0-9a-hjkmnp-tv-z]{17}")
@@ -1413,7 +1541,7 @@ index e2c4ecf08f77d1633978ca812712f68631735ba7..3f425e59208051dba5de40ade866cdc3
                      "team account receipt did not confirm a new account and default project")
              team = {"accountId": account, "name": name}
              self.wait_team_read(console, ("get", "account", account), team, None, TEAM_ACCOUNT_HIDDEN)
-@@ -3628,7 +3825,7 @@ class Acceptance:
+@@ -3628,7 +3880,7 @@ class Acceptance:
              project, operation = created.get("projectId"), created.get("operationId")
              project_identity = {"accountId": account, "projectId": project, "name": TEAM_PROJECT_NAME}
              require(catalog_id(project, r"prj[0-9a-hjkmnp-tv-z]{17}")
@@ -1422,7 +1550,7 @@ index e2c4ecf08f77d1633978ca812712f68631735ba7..3f425e59208051dba5de40ade866cdc3
                      and catalog_id(operation, TEAM_OPERATION_ID)
                      and created == {**project_identity, "operationId": operation, "status": "succeeded",
                                      "result": {**project_identity, "accountName": ""}},
-@@ -3645,11 +3842,44 @@ class Acceptance:
+@@ -3645,11 +3897,44 @@ class Acceptance:
                                           {"accountId": account})
              membership = member.get("membershipId")
              require(catalog_id(membership, r"mbr-[0-9a-hjkmnp-tv-z]{17}")
@@ -1469,7 +1597,7 @@ index e2c4ecf08f77d1633978ca812712f68631735ba7..3f425e59208051dba5de40ade866cdc3
 
          with self.open_console(attach, recipient_browser, portals=portals) as console:
              self.phase("confirm the second user can see the team account before project access")
-@@ -3686,7 +3916,8 @@ class Acceptance:
+@@ -3686,7 +3971,8 @@ class Acceptance:
                          "access denials changed the recipient's project visibility")
              self.verify_team_observer(attach, owner_browser, recipient_browser, shared, sibling, grant, reads,
                                        environment, first.address["environmentId"], application)
@@ -1479,7 +1607,7 @@ index e2c4ecf08f77d1633978ca812712f68631735ba7..3f425e59208051dba5de40ade866cdc3
 
          with self.open_console(attach, recipient_browser, portals=portals) as console:
              self.verify_team_projects(console, account, shared, sibling, visible=False, converging=True)
-@@ -4136,7 +4367,7 @@ class Acceptance:
+@@ -4136,7 +4422,7 @@ class Acceptance:
          wire = f"GET {WEB_OBSERVATION_PATH} HTTP/1.1\r\nHost: {dns}\r\nConnection: close\r\n\r\n".encode("ascii")
          target = "env/" + env
          probes = []
@@ -1488,7 +1616,7 @@ index e2c4ecf08f77d1633978ca812712f68631735ba7..3f425e59208051dba5de40ade866cdc3
              with ExitStack() as stack:
                  conn = connect(stack, port, min(10, seconds_left(deadline, message)))
                  sent = time.time_ns()
-@@ -4160,6 +4391,9 @@ class Acceptance:
+@@ -4160,6 +4446,9 @@ class Acceptance:
              receipt = self.web_observation_read(console, deadline, "top", target, *window,
                                                  "--step", f"{WEB_OBSERVATION_STEP}s")
              rates = web_probe_metrics(receipt, env, start, end, observed if observed is not None else start)
@@ -1498,7 +1626,7 @@ index e2c4ecf08f77d1633978ca812712f68631735ba7..3f425e59208051dba5de40ade866cdc3
              if observed is not None and rates:
                  self.phase("verified the HTTPS ingress event, positive request rate and measured zero HTTP 5xx rate")
                  return
-@@ -4221,11 +4455,12 @@ class Acceptance:
+@@ -4221,11 +4510,12 @@ class Acceptance:
                      and any(c["image"] == image for c in spec["containers"]), "promoted workload is unavailable")
          self.phase("verified two ready deployments with matching content and unchanged source")
 
@@ -1513,7 +1641,7 @@ index e2c4ecf08f77d1633978ca812712f68631735ba7..3f425e59208051dba5de40ade866cdc3
 
          def record(state):
              # Only validated states and local elapsed time. Never log response bodies or identities.
-@@ -4257,12 +4492,12 @@ class Acceptance:
+@@ -4257,12 +4547,12 @@ class Acceptance:
                  if result == "superseded" and state == "superseded":
                      raise AcceptanceFailure("worker revision was superseded")
                  require(status.get("desiredRevision") == revision, "worker status refers to a different desired revision")
@@ -1530,7 +1658,7 @@ index e2c4ecf08f77d1633978ca812712f68631735ba7..3f425e59208051dba5de40ade866cdc3
                  require(result == "wait" and state in WAITING_STATES, "unexpected worker revision status")
                  if state != previous_state:
                      print("CHECK worker revision state", state, flush=True)
-@@ -4705,7 +4940,8 @@ class Acceptance:
+@@ -4705,7 +4995,8 @@ class Acceptance:
          spec = ("--env", env, "--spec", "scaled.yaml")
          valid = self.validate_spec(console, "validate the two worker replicas", *spec)
          require(valid["valid"] is True, "invalid scaled specification")
@@ -1540,7 +1668,7 @@ index e2c4ecf08f77d1633978ca812712f68631735ba7..3f425e59208051dba5de40ade866cdc3
                                       intent="scaled.intent.json", timeout=110)["revision"]
          require(int(scaled) == int(revision) + 1, "scaling did not create a new revision")
          self.observe(console, env, scaled)
-@@ -4720,6 +4956,91 @@ class Acceptance:
+@@ -4720,6 +5011,91 @@ class Acceptance:
          return ScaledWorker(address, image, first, scaled, account_uid,
                              (("secret", secret["ref"]["id"], secret_grant), ("config", config["ref"]["id"], config_grant)))
 
@@ -1632,7 +1760,7 @@ index e2c4ecf08f77d1633978ca812712f68631735ba7..3f425e59208051dba5de40ade866cdc3
      def recover_worker(self, console, worker):
          address = worker.address
          account, app, env = address["accountId"], address["applicationId"], address["environmentId"]
-@@ -4857,8 +5178,8 @@ def arguments():
+@@ -4857,8 +5233,8 @@ def arguments():
      parser.add_argument("--context", required=True, help="current context of the isolated kind cluster")
      parser.add_argument("--package", type=Path, required=True, help="unpacked installation package containing bin/iori")
      parser.add_argument("--registry", required=True, help="bootstrap registry IPv4:port hosting the pinned Alpine image")
@@ -2099,6 +2227,20 @@ index 6d443d26ddb95e8b597bdafde1b0c219daaba996..2f5ebf1fd59cddddb2a228eea907ee7e
    - level: RequestResponse
      verbs: ["create"]
      namespaces: ["prt-cnpg"]
+diff --git a/deploy/observability/templates/query.yaml b/deploy/observability/templates/query.yaml
+index a4daee12a58e0c5087807c689d65584910a5c6c6..f112549738b7920835372c61afcfc058a37ece81 100644
+--- a/deploy/observability/templates/query.yaml
++++ b/deploy/observability/templates/query.yaml
+@@ -36,6 +36,9 @@ spec:
+         - name: query
+           image: {{ required "managed observations require the adapter image" .Values.adapterImage | quote }}
+           args: ["observation-query"]
++          env:
++            - name: IORI_WORKLOAD_USAGE_CLUSTER_ID
++              value: {{ required "managed observations require clusterId" .Values.clusterId | quote }}
+         {{- else }}
+         - name: envoy
+           {{- if .Values.kindBuildRegistry }}
 diff --git a/deploy/platform/cnpg/values.yaml b/deploy/platform/cnpg/values.yaml
 index 2bfc065fdad741fbba56d277952ea1fc3a3bf4a2..4ef586f49e6f9a02e9641f568a3c4a5382c8db89 100644
 --- a/deploy/platform/cnpg/values.yaml
@@ -2186,6 +2328,44 @@ index 0da579ff78eab2aed0ac5d549d3d3a2f84d2c231..4de100a58753cfcf014305b360a95f03
          extra_field_selector: metadata.namespace=prt-envoy
          extra_label_selector: app.kubernetes.io/name=envoy,app.kubernetes.io/component=proxy,app.kubernetes.io/managed-by=envoy-gateway
          include_paths_glob_patterns: ["/var/log/pods/prt-envoy_*/envoy/*.log*"]
+diff --git a/deploy/platform/observability/templates/managed-vector.yaml b/deploy/platform/observability/templates/managed-vector.yaml
+index 03be2589ebaa405e9443d2cb7fb0ca8cdbfdd135..502a68c778902ce63cf3c393274ea711bff1bbea 100644
+--- a/deploy/platform/observability/templates/managed-vector.yaml
++++ b/deploy/platform/observability/templates/managed-vector.yaml
+@@ -100,6 +100,13 @@ spec:
+         - name: observation-collector
+           image: {{ required "managedObservations requires adapterImage" .Values.adapterImage | quote }}
+           args: [observation-collector]
++          env:
++            - name: IORI_WORKLOAD_USAGE_CLUSTER_ID
++              value: {{ required "managedObservations requires clusterId" .Values.clusterId | quote }}
++            - name: IORI_OBSERVATION_COLLECTOR_UID
++              valueFrom:
++                fieldRef:
++                  fieldPath: metadata.uid
+           securityContext:
+             runAsNonRoot: true
+             runAsUser: 65532
+@@ -118,6 +125,10 @@ spec:
+             - name: registry
+               mountPath: /etc/iori/observations
+               readOnly: true
++            - name: cgroups
++              mountPath: /var/run/iori/cgroups
++              readOnly: true
++              recursiveReadOnly: IfPossible
+       volumes:
+         - name: vector-config
+           configMap:
+@@ -154,4 +165,8 @@ spec:
+             items:
+               - key: registry.json
+                 path: registry.json
++        - name: cgroups
++          hostPath:
++            path: /sys/fs/cgroup
++            type: Directory
+ {{- end }}
 diff --git a/deploy/platform/openbao/templates/consumer-ca-guard.yaml b/deploy/platform/openbao/templates/consumer-ca-guard.yaml
 index f4e2f7873a01d92f0a9fefa009a8c983725d3131..6f3115804ba6e3dc06ad0bb73cc7deca71b43c78 100644
 --- a/deploy/platform/openbao/templates/consumer-ca-guard.yaml
@@ -2246,7 +2426,7 @@ index 0fbf78c7a827ac2c743d7f43065a2a222efe6e78..76bf80bd9a87ee164fb10778f31b1eb3
  ---
  apiVersion: rbac.authorization.k8s.io/v1
 diff --git a/deploy/platform/openbao/templates/platform-controller.yaml b/deploy/platform/openbao/templates/platform-controller.yaml
-index f6e6fe6d0a5615c5879f197536f76ca5afa0e3e8..ecb91349eeb944cf151c8dbd0f6b8d18df307146 100644
+index f6e6fe6d0a5615c5879f197536f76ca5afa0e3e8..c6be0092314797af92e570c6bbcaf28038c006b3 100644
 --- a/deploy/platform/openbao/templates/platform-controller.yaml
 +++ b/deploy/platform/openbao/templates/platform-controller.yaml
 @@ -32,7 +32,43 @@ listener "unix" {
@@ -2409,7 +2589,7 @@ index f6e6fe6d0a5615c5879f197536f76ca5afa0e3e8..ecb91349eeb944cf151c8dbd0f6b8d18
 +                  optional: true
 +                  items: [{key: ca.crt, path: webhook-ca.crt}]
 +              - secret:
-+                  name: tls-iori-cnpg-operator-fence-signing
++                  name: tls-iori-cnpg-operator-fence-signer
 +                  optional: true
 +                  items: [{key: tls.key, path: operator-fence.key}]
 +        {{- end }}
@@ -2520,7 +2700,7 @@ index f6e6fe6d0a5615c5879f197536f76ca5afa0e3e8..ecb91349eeb944cf151c8dbd0f6b8d18
        ports: [{protocol: TCP, port: {{ $apiBackend.port }}}]
      - to:
 diff --git a/deploy/platform/openbao/templates/working-certificates.yaml b/deploy/platform/openbao/templates/working-certificates.yaml
-index 073f31437fafbb8b81d874731dd017e137c90485..3b3b78394b64256a0d1949ad2bda694b2985e29b 100644
+index 073f31437fafbb8b81d874731dd017e137c90485..3b69822cd1adfd8f8503fd3c42911dc96e0170bb 100644
 --- a/deploy/platform/openbao/templates/working-certificates.yaml
 +++ b/deploy/platform/openbao/templates/working-certificates.yaml
 @@ -8,6 +8,23 @@
@@ -2530,7 +2710,7 @@ index 073f31437fafbb8b81d874731dd017e137c90485..3b3b78394b64256a0d1949ad2bda694b
 +{{- $databaseV2 := eq (.Values.certificateProfile | default "iori-base") "iori-database" -}}
 +{{- if $databaseV2 -}}
 +  {{- $roles = concat $roles (list
-+    (dict "name" "iori-cnpg-operator-fence-signing" "secret" "tls-iori-cnpg-operator-fence-signing" "authority" "iori-signing"
++    (dict "name" "iori-cnpg-operator-fence-signing" "secret" "tls-iori-cnpg-operator-fence-signer" "authority" "iori-signing"
 +      "port" 8200 "trustSecret" "openbao-serving-ca" "trustKey" "ca.crt" "rotation" "Never" "signing" true)
 +    (dict "name" "openbao-platform-database-server" "secret" "tls-openbao-platform-database-server" "authority" "backend-servers"
 +      "port" 8200 "trustSecret" "openbao-serving-ca" "trustKey" "ca.crt" "rotation" "Never"
@@ -2858,10 +3038,83 @@ index 0ebc970d210bb13b1aa819f81d179941cf085170..b28de20fd9db1936c45a69069d99d5c1
    - {kind: ServiceAccount, name: openbao-platform-controller, namespace: prt-openbao}
 +{{- end }}
 diff --git a/docs/deployment/cli.md b/docs/deployment/cli.md
-index 6a679634e25d973a627f963a5961aae45472f01c..bbe0aba411ed44a19d744a184bbb28d51eca5841 100644
+index 6a679634e25d973a627f963a5961aae45472f01c..b68c18d8d6915c53ea871b10f1c98c9e840483ac 100644
 --- a/docs/deployment/cli.md
 +++ b/docs/deployment/cli.md
-@@ -94,12 +94,23 @@ export IORI_PROFILE=demo
+@@ -14,6 +14,72 @@
+
+ Для входа через Pod следуйте [инструкции подключения к admin](#работа-через-iori-admin-0). В приглашении `iori>` вводите команды без пути к бинарнику. При прямом доступе к HTTPS API используйте [клиентский профиль](#профиль-и-вход). Формы запросов определены в согласованных [Protobuf](../../proto/kacho/cloud/iori/v1/iori_service.proto), [OpenAPI](../product/production/openapi-v1.yaml) и [контракте API](../product/production/api-contract.md).
+
++## Короткий маршрут пользователя в admin
++
++1. Возьмите клиент из комплекта установленной версии. Оператор площадки предоставляет канал к `iori-admin-0` и браузерный callback. Новый пользователь регистрируется и подтверждает адрес кодом из письма. При обрыве используйте `verify-email` с полученным кодом. Вариант с `--resend` запрашивает новое письмо. Две команды `recover` нужны только для сброса пароля. На изолированном Kind есть отдельный режим `register --test-mailbox` для тестового адреса. [Вход, подтверждение и восстановление](kaname-cli-quickstart.md#вход-через-установленный-iori-admin-0) · [Регистрация в Kind](#регистрация-и-вход)
++
++   ```bash
++   "$IORI_BUNDLE/bin/iori" admin attach --port 17240 auth register
++   "$IORI_BUNDLE/bin/iori" admin attach --port 17240 auth verify-email
++   "$IORI_BUNDLE/bin/iori" admin attach --port 17240 auth verify-email --resend
++   "$IORI_BUNDLE/bin/iori" admin attach --port 17240 auth recover
++   "$IORI_BUNDLE/bin/iori" admin attach --port 17240 auth recover --complete
++   ```
++
++2. Откройте `"$IORI_BUNDLE/bin/iori" admin attach --port 17240 console`. Дальше вводите команды в `iori>` без префикса `iori`. Пройдите оба браузерных входа одним пользователем и подтвердите MFA. Выберите ID из фактической выдачи. Для одного выданного окружения с известным ID можно сразу перейти к его чтению.
++
++   ```console
++   auth login --acr 2
++   auth login --registration --acr 2
++   auth status
++   get accounts -o name
++   get projects --account account/ACCOUNT_ID -o name
++   context use --account account/ACCOUNT_ID --project project/PROJECT_ID
++   context current -o name
++   get apps -o name
++   get envs --app app/APP_ID -o name
++   ```
++
++   При прямом доступе на проект вместо списка по аккаунту выполните `get projects -o name` и `context use --project project/PROJECT_ID`. Для первой выкладки сначала зарегистрируйте App и Env и подтвердите назначение контроллера. [Создание первого приложения](#первый-project-app-и-environment)
++
++3. Прочитайте состояние, журналы и события. `help`, `get --help` и `help top` работают в той же консоли.
++
++   | Что проверить | Команды в `iori>` |
++   |---|---|
++   | Приложение и окружение | `get app/APP_ID`, `describe app/APP_ID`, `get env/ENV_ID`, `describe env/ENV_ID` |
++   | Назначение, ревизия и статус | `get assignment --env env/ENV_ID`, `get revisions --env env/ENV_ID -o wide`, `status env/ENV_ID --revision N` |
++   | Журналы | `logs env/ENV_ID --since 5m`, `logs env/ENV_ID --source ingress`, `logs env/ENV_ID --source build`, `logs env/ENV_ID --source db --database REQUEST_ID` |
++   | HTTP, CPU и память | `top env/ENV_ID --since 15m`, `top env/ENV_ID --resources -o wide`, `describe env/ENV_ID --resources` |
++   | Действия в окружении | `get events --for env/ENV_ID -o wide` показывает аудит Iori |
++   | PostgreSQL | `get databases --env env/ENV_ID -o wide`, `describe database/SOURCE_ID --env env/ENV_ID` |
++
++   В таблице базы `REQUEST ID` передаётся в `logs --database` и `workload grant --database`. Ссылка `database/SOURCE_ID` подходит для `get`, `describe` и `wait`. [Диагностика PostgreSQL](#доступ-приложения-к-postgresql)
++
++4. Выполните нужное действие с точным Env и ревизией. Подготовьте файл через `put spec.yaml` и завершите ввод отдельной строкой с точкой. Проверьте квитанцию и состояние её ревизии.
++
++   | Действие | Команда или последовательность в `iori>` |
++   |---|---|
++   | Первый запуск | `deploy --env env/ENV_ID --spec spec.yaml --if-empty --wait --intent-file first.intent.json` |
++   | Обновление | `spec export env/ENV_ID`, затем `apply env/ENV_ID -f update.json --if-revision N --wait --intent-file update.intent.json`. Подставьте ревизию из экспорта и передайте полную исправленную декларацию. |
++   | Откат | `rollback --env ENV_ID --to PREVIOUS_REVISION --wait --intent-file rollback.intent.json` сохраняет новую ревизию из истории. |
++   | Продвижение | `promote --from-env SOURCE_ENV_ID --revision READY_REVISION --env ENV_ID --spec target.yaml --wait --intent-file promote.intent.json` выкладывает полную декларацию назначения с привязкой к готовой исходной ревизии. |
++   | Остановка и запуск | `stop env/ENV_ID --revision RUNNING_REVISION` и `start env/ENV_ID --revision STOPPED_REVISION` для окружения с одним обычным `worker` или `web` без явного `route`. Команды ждут соответственно `suspended` и `ready`. |
++   | Копирование | `copy env/ENV_ID --revision N --to app/APP_ID --name env-copy --reserve-only` или `copy app/APP_ID --from-env env/ENV_ID --revision N --to project/PROJECT_ID --name app-copy --env-name dev --reserve-only`. Для запуска завершите регистрацию, назначьте контроллер и явно подключите зависимости копии. |
++   | Удаление только незавершённой резервации окружения | `delete env/DRAFT_ID --app app/APP_ID --if-revision 0 --confirm env/DRAFT_ID`. Только создатель незавершённой резервации дополнительного Env без подтверждения, ревизии, назначения и объектов Vault может освободить имя. |
++
++   При обрыве в исходном сеансе используйте `resume --intent-file FILE --wait`. Если сеанс завершён, прочитайте напечатанную квитанцию через `operation get --id OPERATION_ID`. [Копирование](#копирование-окружения-или-приложения) · [Повторное использование освобождённого имени](#удаление-незавершённой-резервации-окружения)
++
++5. Для командного доступа действуйте под учётной записью с нужными правами. Сохраните адрес для приглашения через `put address`. После принятия приглашения проверьте активное членство и выдайте доступ к выбранному ресурсу. Для отзыва используйте ID привязки из `get grants --project PROJECT_ID`. [Командный доступ и отзыв](#командный-аккаунт-и-доступ-коллеги-к-проекту)
++
++   ```console
++   member invite --account account/ACCOUNT_ID --email-file address
++   project grant --project project/PROJECT_ID --confirm project/PROJECT_ID
++   grant create --account ACCOUNT_ID --project PROJECT_ID --user USER_ID --role iori.observer --app APP_ID --env ENV_ID
++   grant revoke BINDING_ID --project PROJECT_ID --confirm BINDING_ID
++   ```
++
++   Встроенный путь Kaname охватывает вход, каталог, приглашение и выдачи, необходимые для Iori. Общие административные операции выполняются в Kaname. Для Secret и Config используйте отдельный `auth login --vault --acr 2`. По завершении введите `exit`.
++
+ ## Профиль и вход
+
+ ### Локальная сборка и профиль оператора
+@@ -94,12 +160,23 @@ export IORI_PROFILE=demo
  "$IORI_BUNDLE/bin/iori" get projects --account account/ACCOUNT_ID -o name
  "$IORI_BUNDLE/bin/iori" get apps --project project/PROJECT_ID -o name
  "$IORI_BUNDLE/bin/iori" get app/APP_ID -o wide
@@ -2885,7 +3138,7 @@ index 6a679634e25d973a627f963a5961aae45472f01c..bbe0aba411ed44a19d744a184bbb28d5
  Ссылки можно копировать и при создании ресурсов. Например, в консоли после `get accounts -o name` передайте выбранную строку в `project create --account account/ACCOUNT_ID --name notes`. Затем используйте `app create --project project/PROJECT_ID --name api --env-name dev` и `env create --app app/APP_ID --name stage`. В командах `project grant` и `grant revoke` тип ссылки в `--confirm` должен совпадать с целью. Обычные ID и ссылки на ту же цель дают один и тот же запрос.
 
  Для приглашения подойдёт `member invite --account account/ACCOUNT_ID --email-file address`. Когда коллега примет приглашение, проверьте его через `get member/USER_ID --account account/ACCOUNT_ID`. Для выдачи прав передайте `--user member/USER_ID`, для отзыва укажите `grant revoke grant/BINDING_ID --project project/PROJECT_ID --confirm grant/BINDING_ID`. Для оператора укажите также исходные `--account account/ACCOUNT_ID --app app/APP_ID --env env/ENV_ID`.
-@@ -143,6 +154,18 @@ export IORI_PROFILE=demo
+@@ -143,6 +220,18 @@ export IORI_PROFILE=demo
 
  Формат `-o wide` добавляет ID окружения и номер текущей ревизии. Формат `-o json` выводит объект заявки с полями `requestId`, `class`, `sourceId`. У списка эти объекты находятся в массиве `databases`. Обе команды читают одну текущую декларацию окружения и не принимают параметры пагинации. Если в доступной декларации нет указанного `SOURCE_ID`, одиночное чтение завершится с кодом `5`. Если для принятой заявки нет однозначной цели регистрации, команда сообщит об ошибке каталога. Строка в каталоге сама по себе не подтверждает готовность PostgreSQL или доступ приложения.
 
@@ -2904,7 +3157,7 @@ index 6a679634e25d973a627f963a5961aae45472f01c..bbe0aba411ed44a19d744a184bbb28d5
  При ошибке `DATABASE_REQUESTS_IMMUTABLE` сохраните все показанные пары `REQUEST ID` и `CLASS` в следующей декларации, затем повторите `"$IORI_BUNDLE/bin/iori" spec validate --env ENV_ID --spec iori.yaml`.
 
  В табличном выводе `auth status` после основного входа могут появиться подсказки `auth login --registration --acr 2` и `auth login --vault --acr 2`. Первый вход нужен для каталога и регистрации ресурсов. Второй понадобится при работе со значениями секретов и конфигураций. Войдите под тем же пользователем. При `account-mismatch` сравните идентификаторы в колонке `ACCOUNT` или поле `accountId` в JSON. Повторите вход для нужной сессии и выберите тот же аккаунт, что в строке Iori. CLI показывает только проверенные идентификаторы аккаунтов одного пользователя. При `subject-mismatch` идентификатор чужого аккаунта скрыт. Это предупреждение о разных контекстах сеансов. Доступ к проекту может быть выдан напрямую. Без `--account` код `0` у `auth status` означает успешную проверку основного удостоверения. Доступ к выбранному проекту проверяется при запросе.
-@@ -442,6 +465,26 @@ get grants --project PROJECT_ID -o wide
+@@ -442,6 +531,26 @@ get grants --project PROJECT_ID -o wide
 
  В выдаче должна быть одна цель `iori.environment/ENV_ID`. Аргумент `--app` проверяет родителя окружения. Передайте коллеге `ENV_ID` для прямого обращения командами `get env/ENV_ID`, `status --env ENV_ID` и `deploy --env ENV_ID --spec FILE`. Роль позволяет работать с декларациями, статусом и журналами окружения, а также с его Secret и Config в пределах установленных прав Kaname. Навигация по Project и App, использование образов из управляемого репозитория и дополнительная регистрация требуют своих разрешений.
 
@@ -2931,7 +3184,7 @@ index 6a679634e25d973a627f963a5961aae45472f01c..bbe0aba411ed44a19d744a184bbb28d5
  Сохраните готовую команду отзыва и идентификатор операции создания из результата. При `-o json` они находятся в `revokeCommand` и `operationId`. Повтор команды создания с исходным файлом намерения читает ту же операцию. Если текущая запись уже отозвана, CLI сообщает её состояние. Новый запрос на дублирующую активную выдачу обрабатывает Kaname.
 
  **6. Владелец отзывает конкретную выдачу.** Проверьте привязку перед подтверждением.
-@@ -567,6 +610,21 @@ resume --intent-file second-env.intent.json
+@@ -567,6 +676,21 @@ resume --intent-file second-env.intent.json
  env assign --env SECOND_ENV_ID --controller CONTROLLER_SUBJECT_ID --expected-generation 0 --intent-file second-assignment.intent.json
  ```
 
@@ -2953,7 +3206,7 @@ index 6a679634e25d973a627f963a5961aae45472f01c..bbe0aba411ed44a19d744a184bbb28d5
  ### Как продолжить выдачу прав после разрыва консоли
 
  Войдите в Iori тем же пользователем через основной вход и вход для регистрации. Сохраните исходные Project и ID операции резервирования. Для второго окружения также нужен ID его родительского App.
-@@ -708,6 +766,15 @@ workload grant --app APP_ID --env ENV_ID --config CONFIG_ID --binding CONFIG_BIN
+@@ -708,6 +832,15 @@ workload grant --app APP_ID --env ENV_ID --config CONFIG_ID --binding CONFIG_BIN
 
  Передайте ID принятой заявки `REQUEST_ID` из `get databases --env ENV_ID`. Сохраните команду проверки с `--binding`, которую консоль напечатает до завершения начальной выдачи. После обрыва откройте новую консоль, войдите тем же пользователем через `auth login --acr 2` и `auth login --registration --acr 2` и выполните сохранённую команду.
 
@@ -2969,7 +3222,7 @@ index 6a679634e25d973a627f963a5961aae45472f01c..bbe0aba411ed44a19d744a184bbb28d5
  ```text
  workload grant --app APP_ID --env ENV_ID --database REQUEST_ID
  workload grant --app APP_ID --env ENV_ID --database REQUEST_ID --binding BINDING_ID
-@@ -734,6 +801,21 @@ status --env ENVIRONMENT_ID --revision REVISION
+@@ -734,6 +867,21 @@ status --env ENVIRONMENT_ID --revision REVISION
 
  Используйте разрешённый неизменяемый digest образа и правильный целевой Env. `deploy` возвращает `.operation.id` и `revision`, а `--wait` проверяет `result=ready` именно для этой ревизии. При потере ответа в новом сеансе используйте показанную перед отправкой команду `operation get --id IOR_ID`. Если Iori ещё не показывает операцию, её исход остаётся неизвестным. Повторите запрос чтения, если первая запись ещё может выполняться. Для отката выберите нужную запись `spec history` и проверьте её через `spec show`. Откат сохраняет новую ревизию по истории. Для продвижения исходная ревизия должна иметь `ready`, а целевой Env должен быть зарегистрирован, назначен и доступен этому пользователю. Подготовьте его полную декларацию с согласованными компонентами и неизменяемыми digest.
 
@@ -2991,7 +3244,7 @@ index 6a679634e25d973a627f963a5961aae45472f01c..bbe0aba411ed44a19d744a184bbb28d5
  ```text
  spec history --env ENVIRONMENT_ID
  spec show --env ENVIRONMENT_ID --revision PREVIOUS_REVISION
-@@ -741,15 +823,89 @@ rollback --env ENVIRONMENT_ID --to PREVIOUS_REVISION --wait --intent-file rollba
+@@ -741,15 +889,89 @@ rollback --env ENVIRONMENT_ID --to PREVIOUS_REVISION --wait --intent-file rollba
  promote --from-env SOURCE_ENV_ID --revision READY_REVISION --env TARGET_ENV_ID --spec target.yaml --wait --intent-file promote.intent.json
  ```
 
@@ -3084,7 +3337,7 @@ index 6a679634e25d973a627f963a5961aae45472f01c..bbe0aba411ed44a19d744a184bbb28d5
  ### Проверка HTTPS внутри Kind
 
  В подключённой консоли после первой успешной выкладки выполните команды со своим идентификатором окружения.
-@@ -788,13 +944,16 @@ web check --env ENVIRONMENT_ID
+@@ -788,13 +1010,16 @@ web check --env ENVIRONMENT_ID
  | `"$IORI_BUNDLE/bin/iori" env list --app ID` | `GET /environments?applicationId=ID`. Возвращает разрешённую страницу `ListEnvironmentsResponse`. `--page-size N` передаёт `pageSize`, `--page-token TOKEN` — `pageToken`. Отсутствие `nextPageToken` завершает список. |
  | `"$IORI_BUNDLE/bin/iori" app create --project ID --name NAME --env-name NAME` | `POST /applications` с `projectId`, `name`, `initialEnvironmentName`. В `ApplicationReservationReceipt` доступны `.application.applicationId` и `.initialEnvironment.environmentId`. С `--reserve-only` CLI возвращает эту квитанцию. При настроенной регистрации обычный вызов продолжает регистрацию приложения и окружения, затем подключает федерацию, если она настроена. |
  | `"$IORI_BUNDLE/bin/iori" env create --app ID --name NAME` | `POST /environments` с `applicationId`, `name`. В `EnvironmentReservationReceipt` находится `.environment.environmentId`. С `--reserve-only` CLI возвращает квитанцию резервирования. При настроенной регистрации обычный вызов продолжает регистрацию и подтверждение окружения. |
@@ -3102,7 +3355,38 @@ index 6a679634e25d973a627f963a5961aae45472f01c..bbe0aba411ed44a19d744a184bbb28d5
  | `"$IORI_BUNDLE/bin/iori" status --env ID [--revision N] [--watch --timeout 10m] [-o table\|wide\|json]` | `GET /environments/{environment_id}/status` для текущей декларации. `--revision N` передаёт `?revision=N`. `--watch` закрепляет переданный номер либо номер из первого успешного ответа, затем опрашивает только его. |
  | `"$IORI_BUNDLE/bin/iori" operation get --id ID [-o table\|wide\|json]` | `GET /operations/{id}` на том же origin. Восстанавливает типизированную квитанцию для допущенного владельца операции. |
  | `"$IORI_BUNDLE/bin/iori" resume --intent-file PATH [--wait --timeout 10m]` | Восстанавливает исходную цель, операцию и ключ. При известном ID читает `GET /operations/{id}`. При неопределённом результате и доступном исходном запросе повторяет тот же метод с тем же ключом и входом. Если намерение связано со `spec`, `--wait` берёт только ревизию из восстановленной квитанции. |
-@@ -870,7 +1029,7 @@ top env/ENV_ID --since 5m --step 15s -o wide
+@@ -851,6 +1076,30 @@ top env/ENV_ID --since 5m --step 15s -o wide
+
+ Клиент делает два авторизованных `GET /iori/v1/environments/{id}/metrics` в рамках одного сеанса. Если один запрос завершился ошибкой или ответ не соответствует заданному окну, CLI возвращает ошибку без частичной выдачи. При отказе в доступе проверьте выбранный профиль и право чтения состояния окружения. При недоступности источника проверьте подключение VictoriaMetrics и сбор событий маршрута в установке.
+
++### CPU и память компонентов
++
++В консоли `admin` войдите как обычный пользователь, выберите проект и найдите ID приложения и окружения. Для ресурса требуется право `readRevisionStatus` на подтверждённом окружении.
++
++```console
++auth login --acr 2
++auth login --registration --acr 2
++get projects -o name
++context use --project project/PROJECT_ID
++context current -o name
++get apps -o name
++get envs --app app/APP_ID -o name
++top env/ENV_ID --resources -o wide
++describe env/ENV_ID --resources
++```
++
++Если вам выдан доступ к конкретному окружению и известен его ID, передайте его сразу в `top` или `describe`. Доступ к каталогу для чтения по ID не требуется.
++
++Команда показывает CPU в миллиядрах и рабочий набор памяти в MiB по Pod каждого готового компонента `web` или `worker`. Потребление включает все процессы в границах Pod. Колонки времени показывают границы исходных замеров в UTC. В JSON рабочий набор передаётся в байтах.
++
++После первой выкладки, переноса или замены Pod дождитесь двух свежих отчётов с одинаковым набором подтверждённых UID. Строка показывает состояние компонента и причину отсутствия потребления, например ожидание отчёта, смену состава Pod, нехватку замеров или недоступность источника. Если для готового компонента ещё нет замеров, повторите команду через 15 секунд. Прочерк означает отсутствие измерения. Ноль означает измеренное нулевое потребление. У приостановленных компонентов и Job есть собственный статус без значений CPU и памяти.
++
++Режим `top env/ENV_ID` с `--since` и `--step` показывает историю HTTP-метрик. Режим `--resources` читает текущую ревизию и использует время подтверждённых наблюдений.
++
+ ### Журналы окружения
+
+ Найдите ID окружения с помощью `"$IORI_BUNDLE/bin/iori" get envs --app APP_ID`. Формы `"$IORI_BUNDLE/bin/iori" logs env/ID` и `"$IORI_BUNDLE/bin/iori" logs env ID` читают журнал приложения и по умолчанию выводят текст. Если число полученных строк достигло `--limit` (от 1 до 100), CLI предлагает в stderr сузить временное окно. Достижение лимита само по себе не доказывает, что есть следующая страница. Для вызова `logs SOURCE --env ID` форматом по умолчанию остаётся JSON. Для другого журнала укажите `--source ingress`, `--source build` или `--source db --database NAME`.
+@@ -870,7 +1119,7 @@ top env/ENV_ID --since 5m --step 15s -o wide
  | `"$IORI_BUNDLE/bin/iori" logs ingress --env ID` | `GET /iori/v1/environments/{id}/ingressLogs` |
  | `"$IORI_BUNDLE/bin/iori" logs build --env ID` | `GET /iori/v1/environments/{id}/buildLogs` |
  | `"$IORI_BUNDLE/bin/iori" logs app --env ID` | `GET /iori/v1/environments/{id}/applicationLogs` |
@@ -3111,7 +3395,7 @@ index 6a679634e25d973a627f963a5961aae45472f01c..bbe0aba411ed44a19d744a184bbb28d5
 
  По умолчанию `--since 5m` читает последние пять минут. Задайте положительную длительность до `15m` или обе явные границы `--start` и `--end` в целых Unix-секундах. Конец интервала исключён, длина интервала ограничена 15 минутами. Относительный интервал заканчивается ближайшей прошедшей границей секунды, дробная длительность округляется вверх до целой секунды. Все команды передают `start`, `end` и `limit`. `--limit` принимает от 1 до 100, по умолчанию 100. Параметр `--database` обязателен для источника `db`.
 
-@@ -919,7 +1078,7 @@ JSON содержит `start`, `end`, `limit` и массив `events`. У `ingr
+@@ -919,7 +1168,7 @@ JSON содержит `start`, `end`, `limit` и массив `events`. У `ingr
 
  Ключ одной мутации создаётся до первого запроса и связан с одним намерением. Запись намерения сначала атомарно фиксируется локально. `--intent-file PATH` указывает новый путь с эксклюзивным созданием. При отсутствии флага CLI сохраняет новый файл в `${XDG_STATE_HOME:-$HOME/.local/state}/iori/intents/` и сообщает путь в stderr до отправки. Владелец использует защищённый каталог и файл с правами `0600` либо эквивалентным ограничением. Существующий путь означает восстановление через `resume` или отдельное новое намерение по другому пути. CLI сериализует продолжения одного файла и атомарно обновляет только состояние того же намерения.
 
@@ -3120,7 +3404,7 @@ index 6a679634e25d973a627f963a5961aae45472f01c..bbe0aba411ed44a19d744a184bbb28d5
 
  Для чтения квитанции `deploy`, `promote` или `rollback` по ID, показанному перед записью, используйте [чтение через `operation get`](#чтение-квитанции-после-потери-ответа).
 
-@@ -935,7 +1094,7 @@ JSON содержит `start`, `end`, `limit` и массив `events`. У `ingr
+@@ -935,7 +1184,7 @@ JSON содержит `start`, `end`, `limit` и массив `events`. У `ingr
 
  ## Ожидание нужной ревизии
 
