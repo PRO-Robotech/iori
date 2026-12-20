@@ -157,6 +157,19 @@
   {{- $_ := set $fence "origin" (include "iori.workloadFenceReadbackOrigin" .) }}
   {{- $_ := set $nativeWorkloads "fence" $fence }}
 {{- end }}
+{{- if and (get (.Values.nativeJobs | default dict) "enabled") (include "iori.nativeJobsEnabled" .) }}
+  {{- $initial := dig "placement" "initialWorkload" (dict) $platform }}
+  {{- $proofs := dig "runtime" "assignmentProof" (dict) $config }}
+  {{- if not (and $nativeWorkloads $initial .Values.proxy.workloadGuard.enabled (get $evidence "nativeJobOutcome") (eq (get $proofs "audience") "iori-assignment")) }}
+    {{- fail "native Jobs require installed workload placement, proxy, outcome readback and assignment proof audience" }}
+  {{- end }}
+  {{- if or (hasKey $initial "jobTargetId") (hasKey $nativeWorkloads "jobTargetId") }}
+    {{- fail "nativeJobs owns the installed Job placement and projection target IDs" }}
+  {{- end }}
+  {{- $_ := set $initial "jobTargetId" "native-jobs" }}
+  {{- $_ := set $nativeWorkloads "jobTargetId" "native-jobs" }}
+  {{- $_ := set $proofs "keys" (append $proofs.keys (include "iori.nativeJobProof" . | mustFromJson)) }}
+{{- end }}
 {{- range $field, $key := include "iori.kindRuntimeRings" . | fromJson }}
   {{- $file := printf "%s-v1.key" $key }}
   {{- if hasKey $config $field }}

@@ -27,6 +27,9 @@ func (c *Config) installedPublicReferences() publicPinReferences {
 		r.vaultRoleKey(&vault.RoleKey, publicPinVaultProjectionProof, installedVaultProjectionIssuer)
 	}
 	r.workloadProof(&c.Runtime.AssignmentProof)
+	if placement := c.Platform.Placement.InitialWorkload; placement != nil && placement.JobTargetID == "native-jobs" {
+		r.nativeJobProof(&c.Runtime.AssignmentProof)
+	}
 	if authority := c.VaultProjectionAuthority; authority != nil && authority.NativeWorkloads != nil &&
 		authority.NativeWorkloads.ProfileID == kindDeliveryProfile && authority.NativeWorkloads.TargetID == "initial-workload" &&
 		authority.NativeWorkloads.ComponentID == "app" {
@@ -60,6 +63,9 @@ func (c *assignmentControllerConfig) installedPublicReferences() publicPinRefere
 		}
 	}
 	r.workloadProof(&c.Proofs)
+	if job := template.InstallationWorkload.Job; job != nil && job.TargetID == "native-jobs" {
+		r.nativeJobProof(&c.Proofs)
+	}
 	for index := range template.Owners {
 		owner := &template.Owners[index]
 		embedded := owner.EmbeddedWorkload

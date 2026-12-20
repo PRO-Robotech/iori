@@ -67,6 +67,9 @@ template_config {
 {{ range $path, $file := .keys }}
 {{- $key := printf "platform-secrets/data/prt-iori/%s" $path }}
 {{- $decode := `{{ $raw := base64Decode .Data.data.value }}{{ if or (ne (len $raw) 32) (ne (base64Encode $raw) .Data.data.value) }}{{ sprig_fail "expected canonical base64 for a 32-byte platform key" }}{{ end }}{{ $raw }}` }}
+{{- if eq $path "native-jobs/job-owner-seed/v1" }}
+  {{- $decode = print `{{ if or (ne (printf "%v" .Data.metadata.version) "1") .Data.metadata.destroyed .Data.metadata.deletion_time }}{{ sprig_fail "invalid native Job signing material version" }}{{ end }}` $decode }}
+{{- end }}
 template {
   destination = {{ printf "%s/%s" $mount $file | quote }}
   contents = {{ printf "{{ with secret %q }}%s{{ end }}" $key $decode | quote }}

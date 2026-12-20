@@ -247,6 +247,14 @@
   {{- end -}}
   {{- $_ := set $directory "publicationPeer" $databaseV2.publicationPeer -}}
 {{- end -}}
+{{- $controllerKeys := dict -}}
+{{- $nativeJobSigning := and (get (.Values.nativeJobs | default dict) "enabled") (include "iori.nativeJobsEnabled" .) -}}
+{{- if $databaseV2 -}}
+  {{- $controllerKeys = $databaseV2.agent -}}
+{{- else if $nativeJobSigning -}}
+  {{- $controllerKeys = include "iori.openBaoAgent" (dict "root" . "role" "iori-job-owner-material"
+         "keys" (include "iori.nativeJobControllerKey" . | mustFromJson)) | mustFromJson -}}
+{{- end -}}
 {{- $report := hasKey $directory "enrollmentReport" -}}
 {{- $kubernetesReport := false -}}
 {{- if $report -}}
@@ -369,9 +377,15 @@ metadata:
   namespace: {{ .Release.Namespace | quote }}
 immutable: true
 data: {{ $materialFiles | toYaml | nindent 2 }}
-{{- if $databaseV2 }}
+{{- if $controllerKeys }}
 ---
-{{ $databaseV2.agent.configMap | toYaml }}
+{{ $controllerKeys.configMap | toYaml }}
+{{- end }}
+{{- if $nativeJobSigning }}
+---
+{{ include "iori.nativeJobPublicRecord" . }}
+{{- end }}
+{{- if $databaseV2 }}
 ---
 apiVersion: v1
 kind: ConfigMap
@@ -471,7 +485,7 @@ spec:
     {{- include "iori.databaseOpenBaoV2NetworkRule" (dict "direction" "to" "namespace" "prt-openbao" "peer" "openbao"
           "port" (include "iori.databaseOpenBaoNativeAuditPort" .)) | nindent 4 }}
     {{- end }}
-    {{- if $databaseOfferReader }}
+    {{- if or $databaseOfferReader $controllerKeys }}
     - to:
         - namespaceSelector:
             matchLabels: {kubernetes.io/metadata.name: prt-openbao}
@@ -809,10 +823,10 @@ spec:
       {{- with $profile.imagePullSecrets }}
       imagePullSecrets: {{ toYaml . | nindent 8 }}
       {{- end }}
-      {{- if or (not $coldStart) $databaseV2 }}
+      {{- if or (not $coldStart) $controllerKeys }}
       initContainers:
-        {{- if $databaseV2 }}
-        {{- list $databaseV2.agent.container | toYaml | nindent 8 }}
+        {{- if $controllerKeys }}
+        {{- list $controllerKeys.container | toYaml | nindent 8 }}
         {{- end }}
         {{- if not $coldStart }}
         - name: prepare-state
@@ -875,7 +889,9 @@ spec:
             - {name: controller-kubernetes, mountPath: {{ $kubeMount | quote }}, readOnly: true}
             {{- if $databaseV2 }}
             - {name: database-openbao-v2, mountPath: {{ include "iori.databaseOpenBaoV2Mount" . | quote }}, readOnly: true}
-            {{- list $databaseV2.agent.mount | toYaml | nindent 12 }}
+            {{- end }}
+            {{- if $controllerKeys }}
+            {{- list $controllerKeys.mount | toYaml | nindent 12 }}
             {{- end }}
             {{- if $qualificationSQL }}
             - {name: database-qualification, mountPath: {{ $qualificationMount | quote }}, readOnly: true}
@@ -893,7 +909,9 @@ spec:
       volumes:
         {{- if $databaseV2 }}
         {{- include "iori.databaseOpenBaoV2Volume" (dict "root" . "purpose" "broker") | nindent 8 }}
-        {{- $databaseV2.agent.volumes | toYaml | nindent 8 }}
+        {{- end }}
+        {{- if $controllerKeys }}
+        {{- $controllerKeys.volumes | toYaml | nindent 8 }}
         {{- end }}
         {{- if include "iori.useProjectedPins" . }}
         {{- include "iori.projectedPinVolume" . | nindent 8 }}

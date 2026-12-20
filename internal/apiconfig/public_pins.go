@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"slices"
 	"strings"
 )
 
@@ -28,6 +29,7 @@ const (
 	publicPinDeliveryProof        = "delivery-proof.ed25519"
 	publicPinWorkloadOwner        = "workload-owner.ed25519"
 	publicPinDatabaseProvider     = "iori-controller-database-provider-server.spki.sha256"
+	publicPinJobOwner             = "job-owner.ed25519"
 
 	kindDeliveryDomain        = "iori-kind-protected-delivery-v1"
 	kindDeliveryInstallation  = "iori-mvp"
@@ -84,6 +86,19 @@ func (r *publicPinReferences) workloadProof(proof *AssignmentProof) {
 		key := &proof.Keys[index]
 		if key.Issuer == "iori-workload-owner" && key.KeyID == "v1" && len(key.Scopes) == 1 && key.Scopes[0] == expected {
 			r.pin(&key.PublicKey, publicPinWorkloadOwner)
+		}
+	}
+}
+
+func (r *publicPinReferences) nativeJobProof(proof *AssignmentProof) {
+	if proof.Audience != "iori-assignment" {
+		return
+	}
+	expected := FenceScope{Kind: "jobs", TargetID: "native-jobs", Mechanism: "fenced_at_owner"}
+	for index := range proof.Keys {
+		key := &proof.Keys[index]
+		if key.Issuer == "iori-job-owner" && key.KeyID == "v1" && len(key.Scopes) == 1 && key.Scopes[0] == expected {
+			r.pin(&key.PublicKey, publicPinJobOwner)
 		}
 	}
 }
@@ -197,12 +212,13 @@ func (r publicPinReferences) resolve(raw []byte) error {
 }
 
 func (r publicPinReferences) pinNames() []string {
-	for _, binding := range r.pins {
-		if binding.name == publicPinDatabaseProvider {
-			return append(installedPublicPinNames[:], publicPinDatabaseProvider)
+	names := installedPublicPinNames[:]
+	for _, name := range [...]string{publicPinDatabaseProvider, publicPinJobOwner} {
+		if slices.ContainsFunc(r.pins, func(binding publicPinBinding) bool { return binding.name == name }) {
+			names = append(names, name)
 		}
 	}
-	return installedPublicPinNames[:]
+	return names
 }
 
 func (r publicPinReferences) resolveWithLoader(raw []byte, load func() (map[string]string, error)) error {

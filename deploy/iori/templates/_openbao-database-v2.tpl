@@ -87,6 +87,9 @@ true
 {{- range $purpose := list "issuance" "permit" "outcome" "resources" "publication" -}}
   {{- $_ := set $agentKeys (printf "database-v2/%s-seed/v1" $purpose) (printf "database-v2-%s.seed" $purpose) -}}
 {{- end -}}
+{{- if and (get (.Values.nativeJobs | default dict) "enabled") (include "iori.nativeJobsEnabled" .) -}}
+  {{- $agentKeys = merge $agentKeys (include "iori.nativeJobControllerKey" . | mustFromJson) -}}
+{{- end -}}
 {{- $agent := include "iori.openBaoAgent" (dict "root" . "role" "iori-database-v2-runtime-material" "keys" $agentKeys) | mustFromJson -}}
 {{- $brokerTLS := include "iori.databaseOpenBaoV2TLS" (dict "mount" "/var/run/iori/controller" "leaf" "controller-plan-policy") | mustFromJson -}}
 {{- $principal := dict "origin" "https://kubernetes.default.svc" "caFile" "/var/run/iori/kubernetes/ca.crt"

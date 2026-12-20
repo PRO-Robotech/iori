@@ -244,7 +244,9 @@ spec:
             timeoutSeconds: 2
             failureThreshold: 2
       volumes:
-        {{- if $databaseStatus }}
+        {{- if and (get (.Values.nativeJobs | default dict) "enabled") (include "iori.nativeJobsEnabled" .) }}
+        {{- include "iori.nativeJobPublicPinsVolume" (dict "root" . "databaseStatus" $databaseStatus) | nindent 8 }}
+        {{- else if $databaseStatus }}
         {{- include "iori.databaseOrderStatusPublicPinsVolume" . | nindent 8 }}
         {{- else if include "iori.useProjectedPins" . }}
         {{- include "iori.projectedPinVolume" . | nindent 8 }}
