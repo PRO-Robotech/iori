@@ -122,6 +122,7 @@ func (p databaseQualificationCaptureEnrollment) readConfig(cnpg *AssignmentDatab
 		return none, dborderowner.ErrUnavailable
 	}
 	if !ownerhttp.MatchesPeerURI(target.ClientCertificate.Leaf, qualificationCaptureTargetURI) ||
+		walIdentity.ClientURI != walauthority.QualificationCaptureURI ||
 		caller.URI == qualificationCaptureTargetURI || walIdentity.ClientURI == caller.URI ||
 		ownerhttp.MatchesPeerURI(target.ClientCertificate.Leaf, walIdentity.ClientURI) ||
 		sha256.Sum256(target.ClientCertificate.Leaf.RawSubjectPublicKeyInfo) == caller.SPKISHA256 ||

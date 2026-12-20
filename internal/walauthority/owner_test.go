@@ -305,6 +305,65 @@ func TestWALOwnerAuthenticatesExactTLSCaller(t *testing.T) {
 	}
 }
 
+func TestWALOwnerRestrictsCNPGQualificationCaptureToItsInstalledPin(t *testing.T) {
+	ca := newAuthorityTestCA(t)
+	certificate := ca.issue(t, x509.ExtKeyUsageClientAuth, "", QualificationCaptureURI)
+	pinned := testPinnedWALCaller(t, QualificationCaptureURI, certificate)
+	pinned.Role = QualificationCaptureRole
+	config := testOwnerConfig()
+	config.Profile = ProfileKindSingleNode
+	config.AllowedCallers = []OwnerCaller{pinned}
+	admission := testAdmission()
+	admission.Profile = ProfileKindSingleNode
+	admission.Standby.Channel = "_cnpg_iori_postgres_2"
+	admission.Standby.Remote = false
+	reader := admissionReaderFunc(func(context.Context, string) (Admission, error) { return admission, nil })
+	observer := streamObserverFunc(stableTestStream)
+	owner := mustTestOwner(t, config, reader, observer)
+	server := startTestServer(t, ca, ca.issue(t, x509.ExtKeyUsageServerAuth, "127.0.0.1", testPeer),
+		tls.RequireAndVerifyClientCert, owner.ServeHTTP)
+	for _, trial := range []struct {
+		phase string
+		cert  tls.Certificate
+		want  int
+	}{
+		{openPhase, certificate, http.StatusOK},
+		{confirmPhase, certificate, http.StatusOK},
+		{"write", certificate, http.StatusBadRequest},
+		{openPhase, ca.issue(t, x509.ExtKeyUsageClientAuth, "", QualificationCaptureURI), http.StatusForbidden},
+		{openPhase, reissueWALCaller(t, ca, certificate, QualificationCaptureURI+"-other"), http.StatusForbidden},
+	} {
+		packet := testOwnerPacket(trial.phase)
+		if trial.phase == confirmPhase {
+			packet.StandbyChannel = admission.Standby.Channel
+		}
+		transport := server.Client().Transport.(*http.Transport).Clone()
+		transport.TLSClientConfig.GetClientCertificate = func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+			return &trial.cert, nil
+		}
+		request, err := http.NewRequestWithContext(t.Context(), http.MethodPost, server.URL+verifyPath,
+			strings.NewReader(testOwnerBody(t, packet)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		request.Header.Set("Content-Type", "application/json")
+		response, err := (&http.Client{Transport: transport}).Do(request)
+		transport.CloseIdleConnections()
+		if err != nil {
+			t.Fatal(err)
+		}
+		response.Body.Close()
+		if response.StatusCode != trial.want {
+			t.Fatalf("capture WAL %s status = %d, want %d", trial.phase, response.StatusCode, trial.want)
+		}
+	}
+	config.CallerURI = QualificationCaptureURI
+	config.AllowedCallers = nil
+	if _, err := NewOwner(config, reader, observer); !errors.Is(err, errInvalidConfig) {
+		t.Fatalf("capture URI acquired the unpinned primary role: %v", err)
+	}
+}
+
 func testPinnedWALCaller(t *testing.T, uri string, certificate tls.Certificate) OwnerCaller {
 	t.Helper()
 	leaf, err := x509.ParseCertificate(certificate.Certificate[0])

@@ -29,6 +29,11 @@ const (
 	maxPinnedOwnerCallers    = 7
 )
 
+const (
+	QualificationCaptureRole = "qualificationCapture"
+	QualificationCaptureURI  = "spiffe://iori-kind.local/ns/prt-cnpg/sa/iori-cnpg-qualification-wal"
+)
+
 // OwnerConfig scopes read-only verification to an installation and trusted
 // caller identities. Additional callers need an exact URI and leaf key pin.
 type OwnerConfig struct {
@@ -50,7 +55,7 @@ type OwnerCaller struct {
 func ValidPinnedCallerRole(name string) bool {
 	switch name {
 	case "proxy", "assignmentController", "databaseReader", "leaseSigner", "leaseManager", "vaultRoute",
-		"vaultWorkloadGuard", "projectionProof", "projectionReconciler", "workloadFenceReadback":
+		"vaultWorkloadGuard", "projectionProof", "projectionReconciler", "workloadFenceReadback", QualificationCaptureRole:
 		return true
 	default:
 		return false
@@ -81,7 +86,7 @@ func NewOwner(config OwnerConfig, reader AdmissionReader, observer StreamObserve
 		config.Timeout = defaultTimeout
 	}
 	if !wireID.MatchString(config.InstallationID) || !config.Profile.Valid() ||
-		!ownerhttp.ValidPeerURI(config.CallerURI) ||
+		!ownerhttp.ValidPeerURI(config.CallerURI) || config.CallerURI == QualificationCaptureURI ||
 		config.Timeout < 0 || config.Timeout > maxTimeout || reader == nil || observer == nil {
 		return nil, errInvalidConfig
 	}
@@ -91,8 +96,10 @@ func NewOwner(config OwnerConfig, reader AdmissionReader, observer StreamObserve
 	seenURIs := map[string]bool{config.CallerURI: true}
 	seenPins := make(map[[sha256.Size]byte]bool, len(config.AllowedCallers))
 	for _, caller := range config.AllowedCallers {
+		capture := caller.Role == QualificationCaptureRole
 		if !ownerhttp.ValidPeerURI(caller.URI) || caller.SPKISHA256 == ([sha256.Size]byte{}) ||
-			seenURIs[caller.URI] || seenPins[caller.SPKISHA256] || (caller.Role != "" && !ValidPinnedCallerRole(caller.Role)) {
+			seenURIs[caller.URI] || seenPins[caller.SPKISHA256] || (caller.Role != "" && !ValidPinnedCallerRole(caller.Role)) ||
+			capture != (caller.URI == QualificationCaptureURI) || capture && config.Profile != ProfileKindSingleNode {
 			return nil, errInvalidConfig
 		}
 		seenURIs[caller.URI], seenPins[caller.SPKISHA256] = true, true

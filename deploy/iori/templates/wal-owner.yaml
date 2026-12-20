@@ -194,6 +194,15 @@
   {{- $key := "d5-signer-wal.spki.sha256" -}}
   {{- $sources = append $sources (dict "configMap" (dict "name" "iori-d5-certificates-public" "items" (list (dict "key" $key "path" $key)))) -}}
 {{- end -}}
+{{- with include "iori.cnpgQualificationCaptureWAL" . -}}
+  {{- $capture := . | fromJson -}}
+  {{- range $role, $identity := $additional -}}
+    {{- if or (eq $capture.uri $identity.uri) (eq $capture.spkiSha256 (get $identity "spkiSha256")) -}}
+      {{- fail (printf "qualification capture requires a separate WAL identity from %s" $role) -}}
+    {{- end -}}
+  {{- end -}}
+  {{- $_ := set $additional "qualificationCapture" $capture -}}
+{{- end -}}
 {{- range .Values.components -}}
   {{- if and (eq .metadata.name $name) (has .kind (list "Deployment" "Service" "NetworkPolicy" "Role" "RoleBinding")) -}}
   {{- fail "native WAL owner and prepackaged WAL owner resources cannot be enabled together" -}}
@@ -378,6 +387,9 @@
 {{- end -}}
 {{- if hasKey $additional "proxy" -}}
   {{- $ingressPeers = append $ingressPeers (dict "podSelector" (dict "matchLabels" (include "iori.walOwnerLabels" "iori-proxy" | fromJson))) -}}
+{{- end -}}
+{{- if hasKey $additional "qualificationCapture" -}}
+  {{- $ingressPeers = append $ingressPeers (include "iori.cnpgQualificationCapturePeer" . | fromJson) -}}
 {{- end -}}
 {{- $ingressPeers = concat $ingressPeers (include "iori.vaultProjectionCallerPeers" (dict "root" . "callers" $additional) | fromJsonArray) -}}
 {{- $postgresPeer := dict "podSelector" (dict "matchLabels" (dict "cnpg.io/cluster" $clusterName)) -}}
