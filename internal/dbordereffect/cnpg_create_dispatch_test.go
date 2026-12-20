@@ -277,6 +277,12 @@ func TestCNPGWriterArmsServerOnlyAdmissionAfterReservation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	short, stop := context.WithTimeout(t.Context(), writer.Timeout/2)
+	err = client.Create(short, order, target, dborderowner.CreateCluster, body)
+	stop()
+	if !errors.Is(err, dborderowner.ErrUnavailable) || reserved.Load() != nil || signCalls.Load() != 0 {
+		t.Fatal("a partial exchange window reserved or sent a CREATE")
+	}
 	if err := client.Create(t.Context(), order, target, dborderowner.CreateCluster, body); err != nil || signCalls.Load() != 1 {
 		t.Fatal("the writer's WAL-reserved request failed server-only admission")
 	}

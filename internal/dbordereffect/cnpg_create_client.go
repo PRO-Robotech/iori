@@ -157,9 +157,14 @@ func (c *CNPGCreateClient) Create(ctx context.Context, order dborderowner.Effect
 	if !ok {
 		return dborderowner.ErrInvalid
 	}
-	ctx, cancel := context.WithTimeout(ctx, c.cfg.Timeout)
+	exchangeUntil := time.Now().Add(c.cfg.Timeout)
+	ctx, cancel := context.WithDeadline(ctx, exchangeUntil)
 	defer cancel()
-	if ctx.Err() != nil {
+	deadline, _ := ctx.Deadline()
+	// The server-only writer cannot recover a sent CREATE from missing audit
+	// evidence. Let a later reconcile start a full exchange if this pass or
+	// the current assignment session is already close to its deadline.
+	if ctx.Err() != nil || (c.cfg.dispatches != nil && deadline.Before(exchangeUntil)) {
 		return dborderowner.ErrUnavailable
 	}
 	plan, err := c.cfg.ResolvePlan(ctx, target, c.cfg.Writer)
