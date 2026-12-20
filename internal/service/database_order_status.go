@@ -21,31 +21,11 @@ import (
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
-// DatabaseOrderStatusBasis binds an owner read to the current scoped declaration
-// and active assignment. These are server-side selectors.
-type DatabaseOrderStatusBasis struct {
-	InstallationID string
-	Address        store.Address
-
-	RequestID, SourceID, Class, SpecDigest, ControllerSubjectID, ProtectedTargetsDigest string
-	Revision, AssignmentGeneration                                                      int64
-}
-
-// DatabaseOrderStatusObservation is returned only by the installed, trusted
-// owner reader. The reader verifies the signed original admission and its
-// durable registry record. SQLReachable requires live SQL against the exact
-// physical PostgreSQL order under this basis. The freshness window bounds
-// both the owner observations and all live authority used to obtain them.
-type DatabaseOrderStatusObservation struct {
-	Basis                                            DatabaseOrderStatusBasis
-	AdmissionDecisionID, AdmissionSpecDigest         string
-	AdmissionRevision, AdmissionAssignmentGeneration int64
-	Reason                                           string
-	ObservedAt, FreshUntil                           time.Time
-	SQLReachable                                     bool
-}
-
-type DatabaseOrderStatusReader func(context.Context, DatabaseOrderStatusBasis) (DatabaseOrderStatusObservation, error)
+type (
+	DatabaseOrderStatusBasis       = dborderstatus.Basis
+	DatabaseOrderStatusObservation = dborderstatus.Observation
+	DatabaseOrderStatusReader      = dborderstatus.Reader
+)
 
 type databaseOrderAssignmentRepository interface {
 	ReadAssignment(context.Context, store.Address) (store.AssignmentState, error)
