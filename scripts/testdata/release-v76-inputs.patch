@@ -2912,7 +2912,7 @@ index 368dbbf624d103f6180240765c4824c6d0f18840..a6f93933f5f9e37a95ccbc35b5a7de35
      - digital signature
      {{- if $certificate.usage }}
 diff --git a/deploy/kind-mvp/prerequisites/helm/bao-certificates/tests/render.py b/deploy/kind-mvp/prerequisites/helm/bao-certificates/tests/render.py
-index 0cf135118d3f9f0059a8631561190445c9ac3ae7..b8561c2e8cd7437993ef4b57fac7f660e854cc25 100644
+index 0cf135118d3f9f0059a8631561190445c9ac3ae7..f389c97f483fdf57eb71681c04c84149eeb9d66f 100644
 --- a/deploy/kind-mvp/prerequisites/helm/bao-certificates/tests/render.py
 +++ b/deploy/kind-mvp/prerequisites/helm/bao-certificates/tests/render.py
 @@ -264,6 +264,8 @@ data:
@@ -2924,6 +2924,24 @@ index 0cf135118d3f9f0059a8631561190445c9ac3ae7..b8561c2e8cd7437993ef4b57fac7f660
              {"level": "RequestResponse", "verbs": ["create"], "namespaces": ["prt-cnpg"], "resources": [
                  {"group": "postgresql.cnpg.io", "resources": ["clusters", "databases", "databaseroles"]}]},
              {"level": "None"},
+@@ -357,8 +359,17 @@ data:
+         omitted.update(("iori-proxy-to-database-metadata-client", "iori-proxy-to-database-target-client",
+                         "iori-proxy-to-kaname-registration-client", "iori-controller-database-provider-server"))
+         omitted.update(("iori-proxy-to-database-binding-lease-client", "iori-proxy-to-database-data-lease-client"))
++        # Database qualification has two independent audit readers. Neither
++        # identity may be issued by the standalone base profile.
++        audit_roles = {"iori-controller-cnpg-audit-reader-client", "iori-controller-openbao-audit-client"}
++        self.assertTrue(audit_roles <= inventory.keys())
++        omitted.update(audit_roles)
+         roles = sorted(inventory.keys() - omitted)
+         self.assertEqual(len(roles), 36)
++        for name in audit_roles:
++            self.assertNotIn(("Certificate", inventory[name]["certificateName"]), docs)
++            self.assertNotIn(("Issuer", f"bao-{name}"), docs)
++            self.assertNotIn(("ServiceAccount", f"bao-{name}"), docs)
+         identities = [f"bao-{role}" for role in roles]
+         certificates = {name: doc["spec"]["secretName"] for (kind, name), doc in docs.items() if kind == "Certificate"}
+         self.assertEqual(set(certificates), {inventory[role]["certificateName"] for role in roles})
 diff --git a/deploy/kind-mvp/prerequisites/node/cnpg-audit-policy.yaml b/deploy/kind-mvp/prerequisites/node/cnpg-audit-policy.yaml
 index 6d443d26ddb95e8b597bdafde1b0c219daaba996..2f5ebf1fd59cddddb2a228eea907ee7eb147b6c5 100644
 --- a/deploy/kind-mvp/prerequisites/node/cnpg-audit-policy.yaml
@@ -3145,7 +3163,7 @@ index 0fbf78c7a827ac2c743d7f43065a2a222efe6e78..76bf80bd9a87ee164fb10778f31b1eb3
  ---
  apiVersion: rbac.authorization.k8s.io/v1
 diff --git a/deploy/platform/openbao/templates/platform-controller.yaml b/deploy/platform/openbao/templates/platform-controller.yaml
-index f6e6fe6d0a5615c5879f197536f76ca5afa0e3e8..c6be0092314797af92e570c6bbcaf28038c006b3 100644
+index f6e6fe6d0a5615c5879f197536f76ca5afa0e3e8..ebb7f7e805f024ad9dd9a8e964350aa78ce18ff6 100644
 --- a/deploy/platform/openbao/templates/platform-controller.yaml
 +++ b/deploy/platform/openbao/templates/platform-controller.yaml
 @@ -32,7 +32,43 @@ listener "unix" {
@@ -3255,7 +3273,7 @@ index f6e6fe6d0a5615c5879f197536f76ca5afa0e3e8..c6be0092314797af92e570c6bbcaf280
 +            - {name: db-v2-audit, containerPort: 21443, protocol: TCP}
 +            {{- end }}
 +            {{- if $writerFence }}
-+            - {name: cnpg-writer-fence, containerPort: 20447, protocol: TCP}
++            - {name: cnpg-fence, containerPort: 20447, protocol: TCP}
 +            {{- end }}
            readinessProbe:
              httpGet:
@@ -3377,7 +3395,7 @@ index f6e6fe6d0a5615c5879f197536f76ca5afa0e3e8..c6be0092314797af92e570c6bbcaf280
 +  ports:
 +    - {name: db-v2-audit, port: 21443, targetPort: db-v2-audit, protocol: TCP}
 +    {{- if $writerFence }}
-+    - {name: cnpg-writer-fence, port: 20447, targetPort: cnpg-writer-fence, protocol: TCP}
++    - {name: cnpg-fence, port: 20447, targetPort: cnpg-fence, protocol: TCP}
 +    {{- end }}
 +{{- end }}
  ---
@@ -3759,10 +3777,37 @@ index 0ebc970d210bb13b1aa819f81d179941cf085170..b28de20fd9db1936c45a69069d99d5c1
    - {kind: ServiceAccount, name: openbao-platform-controller, namespace: prt-openbao}
 +{{- end }}
 diff --git a/docs/deployment/cli.md b/docs/deployment/cli.md
-index 6a679634e25d973a627f963a5961aae45472f01c..18518893715896548a0071818f74003f7a0d1437 100644
+index 6a679634e25d973a627f963a5961aae45472f01c..8f8cfc5b26e951cee924015a097fd352090719b6 100644
 --- a/docs/deployment/cli.md
 +++ b/docs/deployment/cli.md
-@@ -14,6 +14,72 @@
+@@ -8,12 +8,99 @@
+ "$IORI_BUNDLE/bin/iori" admin attach --help
+ ```
+
++### Подсказки по Tab
++
++В Bash подключите автодополнение на время текущего сеанса. Вызовите `iori` из той же поставки.
++
++```bash
++export PATH="$IORI_BUNDLE/bin:$PATH"
++source <(iori completion bash)
++```
++
++Введите `iori get dat` и нажмите Tab. Bash дополнит строку до `iori get databases `. В приглашении `iori>` после `iori admin attach console` подсказки уже включены. Наберите `get dat` и нажмите Tab. Если есть несколько вариантов, например после `get app`, консоль покажет `app` и `apps`. Для выполнения команды нажмите Enter.
++
++Подсказки используют только встроенные названия команд и ресурсов. Они работают без обращения к API, чтения профиля и перечисления ваших приложений. Ввод пароля, кода подтверждения и содержимого файла через `put` остаётся приватным. В интерактивной консоли доступны команды `workload` и `web`. Для регистрации, подтверждения почты и восстановления доступа подсказки доступны в локальном терминале через `iori admin attach auth`.
++
++### Как разобраться в сбое
++
++Выполните `describe env/ENV_ID`. При известной ошибке в конце вывода появятся команды, которые можно скопировать в `iori>`. Например, после неудачной проверки работоспособности компонента консоль предложит посмотреть сохранённое описание конкретной ревизии, журналы приложения за последние 15 минут и историю действий. При ошибке маршрута она предложит журнал ingress. Все команды в этом блоке читают данные и требуют обычных прав пользователя на соответствующий ресурс.
++
++Сверяйте номер ревизии и время сбоя. Журнал за интервал может включать несколько ревизий. Если образ поступил из внешнего реестра без сборки в Iori, журнал сборки может быть пустым. В этом случае сверьте имя, digest и доступность образа в указанном реестре. Команда `describe` не загружает журналы автоматически.
++
++### Справка
++
+ До входа откройте справку по командам установленной консоли через `iori project grant --help`, `iori workload get --help`, `iori workload grant --help`, `iori workload revoke --help` или `iori web check --help`. Справка доступна без профиля и подключения к кластеру. Для выполнения этих команд откройте `iori admin attach --port PORT console` и войдите под своей учётной записью. В приглашении консоли вводите команды без префикса `admin`.
+
+ Команда `version` работает без профиля и подключения к сети. Сверьте `clientVersion.gitCommit` с `sourceRevision` из `release.json` проверенного пакета. В приглашении `iori>` выполните `version` ещё раз. В консоли вывод относится к бинарнику в Pod `admin`. Если идентификаторы различаются, для подключения возьмите клиент из пакета установленной ревизии. У локальной сборки без метки выпуска вместо идентификатора отображается `development`.
 
  Для входа через Pod следуйте [инструкции подключения к admin](#работа-через-iori-admin-0). В приглашении `iori>` вводите команды без пути к бинарнику. При прямом доступе к HTTPS API используйте [клиентский профиль](#профиль-и-вход). Формы запросов определены в согласованных [Protobuf](../../proto/kacho/cloud/iori/v1/iori_service.proto), [OpenAPI](../product/production/openapi-v1.yaml) и [контракте API](../product/production/api-contract.md).
 
@@ -3835,7 +3880,7 @@ index 6a679634e25d973a627f963a5961aae45472f01c..18518893715896548a0071818f74003f
  ## Профиль и вход
 
  ### Локальная сборка и профиль оператора
-@@ -94,12 +160,23 @@ export IORI_PROFILE=demo
+@@ -94,12 +181,23 @@ export IORI_PROFILE=demo
  "$IORI_BUNDLE/bin/iori" get projects --account account/ACCOUNT_ID -o name
  "$IORI_BUNDLE/bin/iori" get apps --project project/PROJECT_ID -o name
  "$IORI_BUNDLE/bin/iori" get app/APP_ID -o wide
@@ -3859,7 +3904,7 @@ index 6a679634e25d973a627f963a5961aae45472f01c..18518893715896548a0071818f74003f
  Ссылки можно копировать и при создании ресурсов. Например, в консоли после `get accounts -o name` передайте выбранную строку в `project create --account account/ACCOUNT_ID --name notes`. Затем используйте `app create --project project/PROJECT_ID --name api --env-name dev` и `env create --app app/APP_ID --name stage`. В командах `project grant` и `grant revoke` тип ссылки в `--confirm` должен совпадать с целью. Обычные ID и ссылки на ту же цель дают один и тот же запрос.
 
  Для приглашения подойдёт `member invite --account account/ACCOUNT_ID --email-file address`. Когда коллега примет приглашение, проверьте его через `get member/USER_ID --account account/ACCOUNT_ID`. Для выдачи прав передайте `--user member/USER_ID`, для отзыва укажите `grant revoke grant/BINDING_ID --project project/PROJECT_ID --confirm grant/BINDING_ID`. Для оператора укажите также исходные `--account account/ACCOUNT_ID --app app/APP_ID --env env/ENV_ID`.
-@@ -139,10 +216,22 @@ export IORI_PROFILE=demo
+@@ -139,10 +237,22 @@ export IORI_PROFILE=demo
 
  Для Secret и Config выводятся метаданные, включая версию. Значения доступны только через отдельные [команды чтения](#vault-и-чтение-метаданных) с записью в защищённый файл. При работе со значениями используйте [вход для Vault](#браузерный-вход-для-vault).
 
@@ -3883,7 +3928,7 @@ index 6a679634e25d973a627f963a5961aae45472f01c..18518893715896548a0071818f74003f
  При ошибке `DATABASE_REQUESTS_IMMUTABLE` сохраните все показанные пары `REQUEST ID` и `CLASS` в следующей декларации, затем повторите `"$IORI_BUNDLE/bin/iori" spec validate --env ENV_ID --spec iori.yaml`.
 
  В табличном выводе `auth status` после основного входа могут появиться подсказки `auth login --registration --acr 2` и `auth login --vault --acr 2`. Первый вход нужен для каталога и регистрации ресурсов. Второй понадобится при работе со значениями секретов и конфигураций. Войдите под тем же пользователем. При `account-mismatch` сравните идентификаторы в колонке `ACCOUNT` или поле `accountId` в JSON. Повторите вход для нужной сессии и выберите тот же аккаунт, что в строке Iori. CLI показывает только проверенные идентификаторы аккаунтов одного пользователя. При `subject-mismatch` идентификатор чужого аккаунта скрыт. Это предупреждение о разных контекстах сеансов. Доступ к проекту может быть выдан напрямую. Без `--account` код `0` у `auth status` означает успешную проверку основного удостоверения. Доступ к выбранному проекту проверяется при запросе.
-@@ -442,6 +531,26 @@ get grants --project PROJECT_ID -o wide
+@@ -442,6 +552,26 @@ get grants --project PROJECT_ID -o wide
 
  В выдаче должна быть одна цель `iori.environment/ENV_ID`. Аргумент `--app` проверяет родителя окружения. Передайте коллеге `ENV_ID` для прямого обращения командами `get env/ENV_ID`, `status --env ENV_ID` и `deploy --env ENV_ID --spec FILE`. Роль позволяет работать с декларациями, статусом и журналами окружения, а также с его Secret и Config в пределах установленных прав Kaname. Навигация по Project и App, использование образов из управляемого репозитория и дополнительная регистрация требуют своих разрешений.
 
@@ -3910,7 +3955,7 @@ index 6a679634e25d973a627f963a5961aae45472f01c..18518893715896548a0071818f74003f
  Сохраните готовую команду отзыва и идентификатор операции создания из результата. При `-o json` они находятся в `revokeCommand` и `operationId`. Повтор команды создания с исходным файлом намерения читает ту же операцию. Если текущая запись уже отозвана, CLI сообщает её состояние. Новый запрос на дублирующую активную выдачу обрабатывает Kaname.
 
  **6. Владелец отзывает конкретную выдачу.** Проверьте привязку перед подтверждением.
-@@ -567,6 +676,21 @@ resume --intent-file second-env.intent.json
+@@ -567,6 +697,21 @@ resume --intent-file second-env.intent.json
  env assign --env SECOND_ENV_ID --controller CONTROLLER_SUBJECT_ID --expected-generation 0 --intent-file second-assignment.intent.json
  ```
 
@@ -3932,7 +3977,7 @@ index 6a679634e25d973a627f963a5961aae45472f01c..18518893715896548a0071818f74003f
  ### Как продолжить выдачу прав после разрыва консоли
 
  Войдите в Iori тем же пользователем через основной вход и вход для регистрации. Сохраните исходные Project и ID операции резервирования. Для второго окружения также нужен ID его родительского App.
-@@ -706,11 +830,20 @@ workload grant --app APP_ID --env ENV_ID --config CONFIG_ID --binding CONFIG_BIN
+@@ -706,11 +851,20 @@ workload grant --app APP_ID --env ENV_ID --config CONFIG_ID --binding CONFIG_BIN
 
  ### Доступ приложения к PostgreSQL
 
@@ -3956,7 +4001,7 @@ index 6a679634e25d973a627f963a5961aae45472f01c..18518893715896548a0071818f74003f
  ```
 
  Команда с `--binding` только читает данные. Она сверяет текущую заявку и удостоверение рабочей нагрузки в Iori, проверяет применение исходной привязки Kaname и восстанавливает `databaseVersion` из точной регистрации PostgreSQL в Kaname. Если пользователю доступно текущее назначение контроллера, консоль также сверяет его до и после чтения версии. Проверка возможна до первого назначения. Для ссылки на базу используйте пару `target.id` и `databaseVersion` из результата.
-@@ -734,6 +867,21 @@ status --env ENVIRONMENT_ID --revision REVISION
+@@ -734,6 +888,21 @@ status --env ENVIRONMENT_ID --revision REVISION
 
  Используйте разрешённый неизменяемый digest образа и правильный целевой Env. `deploy` возвращает `.operation.id` и `revision`, а `--wait` проверяет `result=ready` именно для этой ревизии. При потере ответа в новом сеансе используйте показанную перед отправкой команду `operation get --id IOR_ID`. Если Iori ещё не показывает операцию, её исход остаётся неизвестным. Повторите запрос чтения, если первая запись ещё может выполняться. Для отката выберите нужную запись `spec history` и проверьте её через `spec show`. Откат сохраняет новую ревизию по истории. Для продвижения исходная ревизия должна иметь `ready`, а целевой Env должен быть зарегистрирован, назначен и доступен этому пользователю. Подготовьте его полную декларацию с согласованными компонентами и неизменяемыми digest.
 
@@ -3978,7 +4023,7 @@ index 6a679634e25d973a627f963a5961aae45472f01c..18518893715896548a0071818f74003f
  ```text
  spec history --env ENVIRONMENT_ID
  spec show --env ENVIRONMENT_ID --revision PREVIOUS_REVISION
-@@ -741,15 +889,89 @@ rollback --env ENVIRONMENT_ID --to PREVIOUS_REVISION --wait --intent-file rollba
+@@ -741,15 +910,89 @@ rollback --env ENVIRONMENT_ID --to PREVIOUS_REVISION --wait --intent-file rollba
  promote --from-env SOURCE_ENV_ID --revision READY_REVISION --env TARGET_ENV_ID --spec target.yaml --wait --intent-file promote.intent.json
  ```
 
@@ -4071,7 +4116,16 @@ index 6a679634e25d973a627f963a5961aae45472f01c..18518893715896548a0071818f74003f
  ### Проверка HTTPS внутри Kind
 
  В подключённой консоли после первой успешной выкладки выполните команды со своим идентификатором окружения.
-@@ -788,13 +1010,16 @@ web check --env ENVIRONMENT_ID
+@@ -763,7 +1006,7 @@ web check --env ENVIRONMENT_ID
+
+ Проверка выполняет GET по пути readiness-пробы из декларации и возвращает JSON с `url`, `revision` и `httpStatus`. Консоль подтверждает доступ и готовность ревизии до и после запроса, проверяет цепочку до корня OpenBao и точное DNS-имя сертификата. Запрос идёт напрямую, без учётных данных и переходов по перенаправлениям. Допускается ответ 2xx объёмом до 64 КиБ. Тело и заголовки ответа не выводятся.
+
+-Для [примера с PostgreSQL](../../examples/config-secret-postgres/README.md#проверка-из-консоли-iori) `--notes-token-file NAME` включает запись и чтение одной демонстрационной заметки после успешного `/readyz`. Токен передаётся через приватный `put NAME` и используется только для `POST /notes` на выбранном HTTPS-адресе. Результат дополнительно содержит `noteId`.
++Для [примера с PostgreSQL](../../examples/config-secret-postgres/README.md#проверка-из-консоли-iori) `--notes-token-file NAME` включает запись и чтение одной демонстрационной заметки после успешного `/readyz`. Токен передаётся через приватный `put NAME` и используется только для `POST /notes` на выбранном HTTPS-адресе. Результат дополнительно содержит `noteId` и `noteRef`. Сохраните `noteRef` для проверки после обновления, отката или перезапуска приложения. Команда `web check --env env/ENVIRONMENT_ID --component app --note-ref NOTE_REF` сверяет сохранённый ID и контрольную сумму текста через GET без токена записи. Флаги `--notes-token-file` и `--note-ref` взаимоисключающие.
+
+ При смене порта укажите новый `containerPort` и тот же порт в readiness-пробе. После выкладки посмотрите `status --env ENVIRONMENT_ID --revision N` и повторите `web check`. При ошибке DNS или TLS дождитесь выдачи сертификата. При ошибке HTTP проверьте путь и порт пробы, затем статус и журналы компонента.
+
+@@ -788,13 +1031,16 @@ web check --env ENVIRONMENT_ID
  | `"$IORI_BUNDLE/bin/iori" env list --app ID` | `GET /environments?applicationId=ID`. Возвращает разрешённую страницу `ListEnvironmentsResponse`. `--page-size N` передаёт `pageSize`, `--page-token TOKEN` — `pageToken`. Отсутствие `nextPageToken` завершает список. |
  | `"$IORI_BUNDLE/bin/iori" app create --project ID --name NAME --env-name NAME` | `POST /applications` с `projectId`, `name`, `initialEnvironmentName`. В `ApplicationReservationReceipt` доступны `.application.applicationId` и `.initialEnvironment.environmentId`. С `--reserve-only` CLI возвращает эту квитанцию. При настроенной регистрации обычный вызов продолжает регистрацию приложения и окружения, затем подключает федерацию, если она настроена. |
  | `"$IORI_BUNDLE/bin/iori" env create --app ID --name NAME` | `POST /environments` с `applicationId`, `name`. В `EnvironmentReservationReceipt` находится `.environment.environmentId`. С `--reserve-only` CLI возвращает квитанцию резервирования. При настроенной регистрации обычный вызов продолжает регистрацию и подтверждение окружения. |
@@ -4089,7 +4143,7 @@ index 6a679634e25d973a627f963a5961aae45472f01c..18518893715896548a0071818f74003f
  | `"$IORI_BUNDLE/bin/iori" status --env ID [--revision N] [--watch --timeout 10m] [-o table\|wide\|json]` | `GET /environments/{environment_id}/status` для текущей декларации. `--revision N` передаёт `?revision=N`. `--watch` закрепляет переданный номер либо номер из первого успешного ответа, затем опрашивает только его. |
  | `"$IORI_BUNDLE/bin/iori" operation get --id ID [-o table\|wide\|json]` | `GET /operations/{id}` на том же origin. Восстанавливает типизированную квитанцию для допущенного владельца операции. |
  | `"$IORI_BUNDLE/bin/iori" resume --intent-file PATH [--wait --timeout 10m]` | Восстанавливает исходную цель, операцию и ключ. При известном ID читает `GET /operations/{id}`. При неопределённом результате и доступном исходном запросе повторяет тот же метод с тем же ключом и входом. Если намерение связано со `spec`, `--wait` берёт только ревизию из восстановленной квитанции. |
-@@ -851,6 +1076,30 @@ top env/ENV_ID --since 5m --step 15s -o wide
+@@ -851,6 +1097,30 @@ top env/ENV_ID --since 5m --step 15s -o wide
 
  Клиент делает два авторизованных `GET /iori/v1/environments/{id}/metrics` в рамках одного сеанса. Если один запрос завершился ошибкой или ответ не соответствует заданному окну, CLI возвращает ошибку без частичной выдачи. При отказе в доступе проверьте выбранный профиль и право чтения состояния окружения. При недоступности источника проверьте подключение VictoriaMetrics и сбор событий маршрута в установке.
 
@@ -4120,7 +4174,7 @@ index 6a679634e25d973a627f963a5961aae45472f01c..18518893715896548a0071818f74003f
  ### Журналы окружения
 
  Найдите ID окружения с помощью `"$IORI_BUNDLE/bin/iori" get envs --app APP_ID`. Формы `"$IORI_BUNDLE/bin/iori" logs env/ID` и `"$IORI_BUNDLE/bin/iori" logs env ID` читают журнал приложения и по умолчанию выводят текст. Если число полученных строк достигло `--limit` (от 1 до 100), CLI предлагает в stderr сузить временное окно. Достижение лимита само по себе не доказывает, что есть следующая страница. Для вызова `logs SOURCE --env ID` форматом по умолчанию остаётся JSON. Для другого журнала укажите `--source ingress`, `--source build` или `--source db --database NAME`.
-@@ -870,7 +1119,7 @@ top env/ENV_ID --since 5m --step 15s -o wide
+@@ -870,7 +1140,7 @@ top env/ENV_ID --since 5m --step 15s -o wide
  | `"$IORI_BUNDLE/bin/iori" logs ingress --env ID` | `GET /iori/v1/environments/{id}/ingressLogs` |
  | `"$IORI_BUNDLE/bin/iori" logs build --env ID` | `GET /iori/v1/environments/{id}/buildLogs` |
  | `"$IORI_BUNDLE/bin/iori" logs app --env ID` | `GET /iori/v1/environments/{id}/applicationLogs` |
@@ -4129,7 +4183,7 @@ index 6a679634e25d973a627f963a5961aae45472f01c..18518893715896548a0071818f74003f
 
  По умолчанию `--since 5m` читает последние пять минут. Задайте положительную длительность до `15m` или обе явные границы `--start` и `--end` в целых Unix-секундах. Конец интервала исключён, длина интервала ограничена 15 минутами. Относительный интервал заканчивается ближайшей прошедшей границей секунды, дробная длительность округляется вверх до целой секунды. Все команды передают `start`, `end` и `limit`. `--limit` принимает от 1 до 100, по умолчанию 100. Параметр `--database` обязателен для источника `db`.
 
-@@ -919,7 +1168,7 @@ JSON содержит `start`, `end`, `limit` и массив `events`. У `ingr
+@@ -919,7 +1189,7 @@ JSON содержит `start`, `end`, `limit` и массив `events`. У `ingr
 
  Ключ одной мутации создаётся до первого запроса и связан с одним намерением. Запись намерения сначала атомарно фиксируется локально. `--intent-file PATH` указывает новый путь с эксклюзивным созданием. При отсутствии флага CLI сохраняет новый файл в `${XDG_STATE_HOME:-$HOME/.local/state}/iori/intents/` и сообщает путь в stderr до отправки. Владелец использует защищённый каталог и файл с правами `0600` либо эквивалентным ограничением. Существующий путь означает восстановление через `resume` или отдельное новое намерение по другому пути. CLI сериализует продолжения одного файла и атомарно обновляет только состояние того же намерения.
 
@@ -4138,7 +4192,7 @@ index 6a679634e25d973a627f963a5961aae45472f01c..18518893715896548a0071818f74003f
 
  Для чтения квитанции `deploy`, `promote` или `rollback` по ID, показанному перед записью, используйте [чтение через `operation get`](#чтение-квитанции-после-потери-ответа).
 
-@@ -935,7 +1184,7 @@ JSON содержит `start`, `end`, `limit` и массив `events`. У `ingr
+@@ -935,7 +1205,7 @@ JSON содержит `start`, `end`, `limit` и массив `events`. У `ingr
 
  ## Ожидание нужной ревизии
 
@@ -4214,7 +4268,7 @@ index 13e6a3f4edf0ca8bbcae76f571b3fd1e67b7d2a4..a16126bbc54c5a513b46bf087a854aa3
  По контракту первый запрос PostgreSQL может входить в первую декларацию. [Проверка перед назначением](../product/production/readiness.md#первый-заказ-в-пустом-окружении-в-v67) должна подтвердить регистрацию окружения и его родителей в Kaname, состояние основной БД, WAL и готовность провайдера. У приложения в этот момент может ещё не быть Pod и собственной роли PostgreSQL.
 
 diff --git a/docs/deployment/project-file.md b/docs/deployment/project-file.md
-index f3eeab788130506f9c57eb3733be3b0d9ff6665a..b8b95e1072fd4cd9498ec3b9742c3829862ceda1 100644
+index f3eeab788130506f9c57eb3733be3b0d9ff6665a..be4fd95aba31fc986d76827296259c5ec10bd45e 100644
 --- a/docs/deployment/project-file.md
 +++ b/docs/deployment/project-file.md
 @@ -69,28 +69,71 @@ IMAGE_REF=$(scripts/publish-project-image.sh "$build_dir/image" "$example_commit
@@ -4302,6 +4356,68 @@ index f3eeab788130506f9c57eb3733be3b0d9ff6665a..b8b95e1072fd4cd9498ec3b9742c3829
 
  ## Подать значения и выполнить деплой
 
+@@ -101,7 +144,7 @@ iori config create --env "$ENV_ID" --name notes-config --values-file "$CONFIG_VA
+ iori secret create --env "$ENV_ID" --name notes-writer --values-file "$SECRET_VALUES"
+ ```
+
+-От имени миграционной роли примените [SQL](../../examples/config-secret-postgres/migrations/001_notes.sql). Например, при настроенном защищённом `PGSERVICE=iori-notes-migration` выполните `psql -X --set=ON_ERROR_STOP=1 --file examples/config-secret-postgres/migrations/001_notes.sql`. Роль `iori_example_app` из привязки имеет `SELECT` и `INSERT` на таблицу заметок. Для рабочих подключений используйте `sslmode=verify-full` и цепочку из `DATABASE_CA`. Параметры доступа к миграционной роли остаются у площадки. [Клиентская настройка TLS CNPG](https://cloudnative-pg.io/docs/1.31/ssl_connections/)
++Пример [«Заметки»](../../examples/config-secret-postgres/README.md#миграция-из-образа-приложения) содержит отдельную команду `notes migrate` в образе приложения. Она подготавливает таблицу и индекс от имени краткосрочного миграционного логина. В рабочем процессе роль `iori_example_app` имеет только `SELECT` и `INSERT` на таблицу заметок. Перед запуском HTTP-компонента требуется успешное завершение миграции. Самостоятельный запуск через Kind пока требует подтверждения выдачи и отзыва миграционного доступа. Для отдельной базы разработки используйте локальный вариант из инструкции примера.
+
+ В копии `iori.yaml` укажите `IMAGE_REF`, назначенный HTTPS-маршрут и точные ссылки. `APP_MARKER` берёт `marker` из Config, `APP_WRITE_TOKEN` берёт `write_token` из Secret. Обе привязки базы используют одну опубликованную версию с ключами `dsn` и `ca`. Значения передаются процессу через штатный launcher.
+
+diff --git a/examples/config-secret-postgres/README.md b/examples/config-secret-postgres/README.md
+index 72ea8831be01b68b4626a3eb8e71b52434442786..1aa73dc1934dc34bebc10fc3579ba2ced4489f45 100644
+--- a/examples/config-secret-postgres/README.md
++++ b/examples/config-secret-postgres/README.md
+@@ -18,20 +18,28 @@ URI имеет вид `postgresql://iori_example_app:<password>@<postgres-host>:
+
+ ## Подготовка PostgreSQL
+
+-Создайте в отдельной базе непривилегированный логин `iori_example_app` и задайте ему пароль. Например, из сеанса `psql` с разрешением на создание роли:
++### Миграция из образа приложения
++
++Соберите пример командой `go build -o notes .`. У приложения два режима. `notes` запускает HTTP-сервис, а `notes migrate` выполняет одну транзакцию и завершает процесс. Для миграции не нужны HTTP-токен и пароль рабочего приложения.
++
++Профиль миграции предполагает, что платформа уже подготовила базу `application`, схему `iori_example`, роль `iori_schema_migrator` с правами `USAGE` и `CREATE` на схему и роль `iori_example_app` с `USAGE`. Миграционный процесс получает отдельную пару привязок `MIGRATION_DATABASE_URL` и `MIGRATION_DATABASE_CA` или файлы с суффиксом `_FILE`. Ему нужен временный логин вида `iori_migrate_` с 32 шестнадцатеричными знаками, доступом к этой базе и правом переключиться на `iori_schema_migrator` внутри транзакции. Требуется проверка TLS `sslmode=verify-full`. Не передавайте эти привязки HTTP-сервису.
++
++Транзакция блокирует одновременное изменение версии, применяет встроенный [SQL](migrations/001_notes.sql) и сохраняет SHA-256 в `iori_example.notes_migrations`. При повторе та же версия проверяет права и наличие таблицы и индекса. Изменение уже применённого SQL останавливает миграцию. Откат транзакции при ошибке сохраняет прежние данные. После успешного завершения процесс возвращает код 0. При ошибке проверьте срок доступа, состояние primary, доверенный CA и права на схему.
++
++Автоматическую выдачу и отзыв временного логина в Kind ещё нужно подтвердить сквозным прогоном. Для отдельной проверки на рабочей станции укажите в `IORI_NOTES_POSTGRES_BIN` путь к серверным программам PostgreSQL 18 и выполните `go test -race -count=1 -v .` из каталога примера. Тест создаёт временный сервер с TLS, проверяет параллельные попытки, повтор после записи и отказ при избыточных правах. В журнале должна быть строка `PASS: TestMigrationAndHTTPPostgres`.
++
++### Отдельная локальная база для разработки
++
++Для разработки вне Iori создайте в отдельной базе непривилегированный логин и схему под владельцем базы.
+
+ ```sql
+ CREATE ROLE iori_example_app LOGIN;
+ \password iori_example_app
++CREATE SCHEMA iori_example;
++GRANT USAGE ON SCHEMA iori_example TO iori_example_app;
+ ```
+
+-От имени владельца базы один раз примените миграцию. Выберите нужный профиль соединения, например через `PGSERVICE`.
+-
+-```bash
+-psql -X --set=ON_ERROR_STOP=1 --file migrations/001_notes.sql
+-```
+-
+-Миграция выдаёт runtime-логину доступ к схеме `iori_example` и права `SELECT` и `INSERT` на таблицу `notes`. Схему создаёт миграция; приложению при запуске достаточно этого логина.
++В этом режиме один раз выполните от имени владельца схемы `psql -X --single-transaction --set=ON_ERROR_STOP=1 --file migrations/001_notes.sql`. SQL выдаёт рабочему логину только `SELECT` и `INSERT` на таблицу заметок. Локальная команда не создаёт журнал управляемой миграции. Разделяйте две базы.
+
+ ## Запуск
+
+@@ -73,4 +81,10 @@ web check --env ENVIRONMENT_ID --component app
+ web check --env ENVIRONMENT_ID --component app --notes-token-file notes-token
+ ```
+
+-Команда создаёт одну новую заметку со случайным текстом, читает её по выданному ID и сравнивает ID и текст. Заметка остаётся в таблице. Поле `noteId` в выводе можно использовать для повторного чтения после перезапуска приложения. Если ответ потерян после записи, перед повтором посмотрите последние записи через `GET /notes`, поскольку повтор создаст новую заметку.
++Команда создаёт одну новую заметку со случайным текстом, читает её по выданному ID и сравнивает ID и текст. Заметка остаётся в таблице. Сохраните `noteRef` из ответа. В нём зафиксированы `noteId` и SHA-256 ID и текста. После перезапуска, обновления или отката приложения откройте консоль и выполните команду со своим `noteRef`.
++
++```text
++web check --env env/ENVIRONMENT_ID --component app --note-ref NOTE_REF
++```
++
++Проверьте, что ответ содержит прежние `noteId` и `noteRef` вместе с номером проверенной ревизии. Для этого чтения не нужен файл с токеном. Консоль выполняет только GET к приложению. Изменение текста, отсутствие записи или смена активного маршрута во время проверки приводят к ошибке. При потере ответа на исходную запись сначала проверьте список через `GET /notes`. Повтор команды с `--notes-token-file` создаст ещё одну заметку.
 diff --git a/internal/dborderowner/qualification.sql b/internal/dborderowner/qualification.sql
 index fe2ee05cc4e45ff8277944dfa177491f98b49324..32f16b0a8cd91f9620322e03ca32cd2f3ee641dd 100644
 --- a/internal/dborderowner/qualification.sql

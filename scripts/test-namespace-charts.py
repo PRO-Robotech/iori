@@ -234,6 +234,38 @@ class NamespaceChartTests(unittest.TestCase):
         }
         docs[slices] = {"kind": "EndpointSliceList", "apiVersion": "discovery.k8s.io/v1", "items": [endpoint]}
 
+    def check_named_ports(self, obj):
+        # Helm rendering does not enforce the Kubernetes IANA service name
+        # constraint for container ports and string port references.
+        def check(port):
+            if not isinstance(port, str):
+                return
+            resource = (obj["kind"], obj["metadata"]["name"], port)
+            self.assertLessEqual(len(port), 15, resource)
+            self.assertRegex(port, r"^[a-z0-9]+(?:-[a-z0-9]+)*$", resource)
+            self.assertRegex(port, "[a-z]", resource)
+
+        spec = obj.get("spec") or {}
+        if obj["kind"] == "Service":
+            for port in spec.get("ports", []):
+                check(port.get("targetPort"))
+        if obj["kind"] == "NetworkPolicy":
+            for rule in (spec.get("ingress") or []) + (spec.get("egress") or []):
+                for port in rule.get("ports") or []:
+                    check(port.get("port"))
+        if obj["kind"] == "CronJob":
+            spec = spec["jobTemplate"]["spec"]
+        if obj["kind"] in ("Deployment", "StatefulSet", "DaemonSet", "Job", "ReplicaSet", "CronJob"):
+            spec = spec["template"]["spec"]
+        elif obj["kind"] != "Pod":
+            return
+        for container in (spec.get("initContainers") or []) + spec["containers"]:
+            for port in container.get("ports", []):
+                check(port.get("name"))
+            for probe in ("startupProbe", "livenessProbe", "readinessProbe"):
+                for method in ("httpGet", "tcpSocket"):
+                    check((container.get(probe) or {}).get(method, {}).get("port"))
+
     def render(self, domain, *, error=None, values=None, release=None, flags=()):
         item = PLAN[domain]
         path = Path(self.work.name) / item.archive
@@ -273,6 +305,7 @@ class NamespaceChartTests(unittest.TestCase):
                 continue
             meta = doc["metadata"]
             key = doc["kind"], meta["name"]
+            self.check_named_ports(doc)
             expected_namespace = DATABASE_V2_PEER_NAMESPACES.get(key, item.namespace) if domain == "iori" else item.namespace
             fence = managed and (values or {}).get("databaseOrder", {}).get("kindWriterFence") is True
             if fence and meta.get("namespace") == "prt-cnpg" and key in {
@@ -2000,9 +2033,12 @@ class NamespaceChartTests(unittest.TestCase):
         self.assertTrue(profile["immutable"])
         self.assertEqual(json.loads(profile["data"]["profile.json"]),
                          {"version": 1, "installationId": "iori-kind", "controlPlaneNode": "iori-control-plane"})
-        self.assertIn({"name": "cnpg-writer-fence", "port": 20447, "targetPort": "cnpg-writer-fence", "protocol": "TCP"},
+        self.assertIn({"name": "cnpg-fence", "port": 20447, "targetPort": "cnpg-fence", "protocol": "TCP"},
                       docs["Service", name]["spec"]["ports"])
         pod = docs["Deployment", name]["spec"]["template"]["spec"]
+        self.assertEqual([(c["name"], p["name"], p["containerPort"], p["protocol"])
+                          for c in pod["containers"] for p in c.get("ports", []) if p.get("name") == "cnpg-fence"],
+                         [("controller", "cnpg-fence", 20447, "TCP")])
         self.assertEqual(pod["serviceAccountName"], name)
         mounts = {c["name"] for c in pod["containers"] + pod.get("initContainers", [])
                   if any(mount["name"] == "cnpg-writer-fence" for mount in c.get("volumeMounts", []))}

@@ -252,7 +252,7 @@ spec:
             - {name: db-v2-audit, containerPort: 21443, protocol: TCP}
             {{- end }}
             {{- if $writerFence }}
-            - {name: cnpg-writer-fence, containerPort: 20447, protocol: TCP}
+            - {name: cnpg-fence, containerPort: 20447, protocol: TCP}
             {{- end }}
           readinessProbe:
             httpGet:
@@ -447,7 +447,7 @@ spec:
   ports:
     - {name: db-v2-audit, port: 21443, targetPort: db-v2-audit, protocol: TCP}
     {{- if $writerFence }}
-    - {name: cnpg-writer-fence, port: 20447, targetPort: cnpg-writer-fence, protocol: TCP}
+    - {name: cnpg-fence, port: 20447, targetPort: cnpg-fence, protocol: TCP}
     {{- end }}
 {{- end }}
 ---
