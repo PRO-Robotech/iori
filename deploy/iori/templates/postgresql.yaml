@@ -233,9 +233,9 @@ spec:
       postInitApplicationSQL:
         - CREATE ROLE iori_owner NOLOGIN NOBYPASSRLS
         - CREATE ROLE iori_runtime NOLOGIN NOBYPASSRLS
-        {{- if and $orderBootstrap $unified }}
+        {{- if or (and $orderBootstrap $unified) (hasKey $journals "job-migration") }}
         # CNPG applies the SQL references before reconciling spec.managed.roles.
-        # Enrollment grants below require the certificate-only API login at initdb.
+        # Enrollment and migration grants target the certificate-only API login directly.
         - CREATE ROLE iori_api LOGIN INHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD NULL IN ROLE iori_runtime
         {{- end }}
         - CREATE ROLE iori_resolver NOLOGIN NOBYPASSRLS

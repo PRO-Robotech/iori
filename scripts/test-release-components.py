@@ -330,7 +330,7 @@ V78_PLATFORM_ADDITIONS = (
 def v77_inputs():
     # Recover the sources of the last v77 candidate, including its OpenBao verifier policy.
     previous = archived_inputs(77, {})
-    return checked_inputs(previous, "af1111900d6237a10369fadd607d9eacd3635ad21b70321cdcfa6f28bf269e90")
+    return checked_inputs(previous, "f6e55016ccf5129bc650410a1c747023c81e821433ed02c74508c25e7effbd72")
 
 
 @cache
@@ -6769,6 +6769,7 @@ class ReleaseComponentsV78Test(ReleaseComponentsFixture):
                            ("deploy/postgresql/20261220100000_kind_job_outcome_readback.sql", b"SELECT 1;\n"),
                            ("deploy/postgresql/20261220190000_kind_job_activation_expiry.sql", b"SELECT 1;\n"),
                            ("deploy/postgresql/20261220191000_job_migration_network.sql", b"SELECT 1;\n"),
+                           ("deploy/postgresql/20261220234000_job_migration_api_readback.sql", b"SELECT 1;\n"),
                            ("internal/dborderowner/scope_directory_enrollment.sql", b"SELECT 1;\n"),
                            ("internal/dborderowner/scope_directory_enrollment_witness.sql", b"SELECT 1;\n")):
             with self.subTest(path=path):

@@ -1855,7 +1855,8 @@ class NamespaceChartTests(unittest.TestCase):
             "plan": ["20261207020000_job_plans.sql", "20261220180000_job_migration_approvals.sql"],
             "issuance": ["20261213010000_job_issuance.sql", "20261220080000_kind_job_native_issuance.sql",
                          "20261220090000_kind_job_native_issuance_readback.sql"],
-            "migration": ["20261220070000_job_migration_leases.sql", "20261220191000_job_migration_network.sql"],
+            "migration": ["20261220070000_job_migration_leases.sql", "20261220191000_job_migration_network.sql",
+                          "20261220234000_job_migration_api_readback.sql"],
             "pod-reader": ["20261220120000_kind_job_admitted_pod_readback.sql"],
         }
         with tarfile.open(fileobj=BytesIO(charts.package(SOURCE, item)), mode="r:gz") as archive:
@@ -1903,6 +1904,10 @@ class NamespaceChartTests(unittest.TestCase):
         self.assertEqual(set(managed), {"iori_job_ledger", "iori_job_plan", "iori_job_issuance", "iori_job_activation",
                                         "iori_job_migration", "iori_job_migration_reader", "iori_job_issuance_reader",
                                         "iori_job_outcome_reader", "iori_job_pod_reader"})
+        api_roles = [statement for statement in cluster["bootstrap"]["initdb"]["postInitApplicationSQL"]
+                     if statement.startswith("CREATE ROLE iori_api ")]
+        self.assertEqual(api_roles, ["CREATE ROLE iori_api LOGIN INHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE "
+                                     "NOREPLICATION NOBYPASSRLS PASSWORD NULL IN ROLE iori_runtime"])
         ordered = [ref["name"] for ref in refs]
         for required in ("iori-job-ledger-init", "iori-job-plan-init"):
             self.assertLess(ordered.index(required), ordered.index("iori-job-issuance-init"))
@@ -2044,6 +2049,14 @@ class NamespaceChartTests(unittest.TestCase):
                    AND NOT has_table_privilege('iori_job_outcome_reader', 'iori_job_ledger.gates', 'SELECT,INSERT,UPDATE,DELETE');
             """), "t")
             query("CREATE ROLE iori_job_migration_reader LOGIN INHERIT PASSWORD NULL IN ROLE iori_job_migration_read")
+            self.assertEqual(query("""
+                SELECT count(*) = 4 AND bool_and(
+                    has_schema_privilege(oid, 'iori_job_migration_api', 'USAGE') = (rolname = 'iori_api')
+                    AND NOT has_schema_privilege(oid, 'iori_job_migration_api', 'CREATE')
+                    AND has_function_privilege(oid, 'iori_job_migration_api.read_lease(jsonb)', 'EXECUTE') = (rolname = 'iori_api')
+                    AND NOT has_table_privilege(oid, 'iori_job_migration.leases', 'SELECT,INSERT,UPDATE,DELETE'))
+                FROM pg_roles WHERE rolname IN ('iori_api','iori_runtime','iori_job_migration_reader','iori_job_migration');
+            """), "t")
             self.assertEqual(query("""
                 SELECT bool_and(has_function_privilege(r.oid, p.oid, 'EXECUTE') =
                                 ((p.proname = 'read_lease') = (r.rolname = 'iori_job_migration_reader')))
