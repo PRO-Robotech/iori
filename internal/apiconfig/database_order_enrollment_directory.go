@@ -22,6 +22,7 @@ import (
 // live assignment read, a matching native role pair and a WAL confirmation.
 type databaseEnrollmentDirectory struct {
 	targetID string
+	reports  *DatabaseEnrollmentReports
 	loadKeys func(context.Context, dborderbridge.ConfirmedScopeEnrollment) ([]dborderowner.Key, error)
 	confirm  func(context.Context, dborderbridge.ConfirmedScopeEnrollment) (string, error)
 
@@ -179,4 +180,29 @@ func (d *databaseEnrollmentDirectory) observe(ctx context.Context, entry *databa
 		WorkloadServiceAccountID: binding.ServiceAccountID, WorkloadClientID: binding.ClientID,
 		WALGeneration: entry.confirmed.Approval.Generation, ObservedAt: started, ValidUntil: until.UTC(),
 	}, nil
+}
+
+// confirmCurrent is the local counterpart of the controller confirmation
+// route. A report or writer read may only use an active, rechecked SQL pair.
+func (d *databaseEnrollmentDirectory) confirmCurrent(ctx context.Context, scope dborderowner.Scope, generation string) (kindidentity.DatabaseEnrollmentConfirmation, error) {
+	var none kindidentity.DatabaseEnrollmentConfirmation
+	if d == nil || !jwsv1.ValidJTI(generation) || !dborderbridge.ValidNativePublicationScope(scope) {
+		return none, dborderowner.ErrDenied
+	}
+	started := time.Now()
+	entry := d.candidate(&scope, func(s dborderowner.Scope) bool { return s == scope })
+	if entry == nil {
+		return none, dborderowner.ErrUnavailable
+	}
+	observation, err := d.observe(ctx, entry)
+	if err != nil {
+		return none, err
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	current := d.byScope[scope]
+	if current == nil || current.Value != entry || ctx.Err() != nil || !observation.ValidEnrollment(scope, generation, started, time.Now()) {
+		return none, dborderowner.ErrUnavailable
+	}
+	return observation, nil
 }

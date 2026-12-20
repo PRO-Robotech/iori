@@ -52,6 +52,7 @@ type databaseEnrollmentReportPin struct {
 	receipt    [sha256.Size]byte
 	serverSPKI [sha256.Size]byte
 	assignment kindidentity.DatabaseEnrollmentConfirmation
+	observedAt time.Time
 	expiresAt  time.Time
 	revoked    bool
 }
@@ -86,6 +87,9 @@ func (s *DatabaseEnrollmentReports) Report(ctx context.Context, request kindiden
 	}
 	ctx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
+	s.mu.Lock()
+	previous, hadPrevious := s.pins[scope]
+	s.mu.Unlock()
 	readStarted := time.Now()
 	readback, digest, err := s.readCurrent(ctx, scope, generation)
 	if err != nil {
@@ -114,11 +118,20 @@ func (s *DatabaseEnrollmentReports) Report(ctx context.Context, request kindiden
 	if found && current.generation == generation && (current.receipt != digest || current.serverSPKI != readback.OpenBaoServerSPKISHA256) {
 		return none, dborderowner.ErrDenied
 	}
+	// A slower observer must never restore an older assignment, generation
+	// or WAL decision after a concurrent refresh or revocation.
+	next := databaseEnrollmentReportPin{generation: generation, receipt: digest, serverSPKI: readback.OpenBaoServerSPKISHA256,
+		assignment: observation, observedAt: readback.Assignment.ObservedAt, expiresAt: now.Add(databaseEnrollmentReportRetention)}
+	if found && (!hadPrevious || previous != current) {
+		if current.revoked || current.observedAt.After(next.observedAt) ||
+			current.observedAt.Equal(next.observedAt) && !current.sameAuthorization(next) {
+			return none, dborderowner.ErrUnavailable
+		}
+	}
 	if !found && len(s.pins) >= databaseEnrollmentReportLimit {
 		return none, dborderowner.ErrUnavailable
 	}
-	s.pins[scope] = databaseEnrollmentReportPin{generation: generation, receipt: digest, serverSPKI: readback.OpenBaoServerSPKISHA256,
-		assignment: observation, expiresAt: now.Add(databaseEnrollmentReportRetention)}
+	s.pins[scope] = next
 	return reply, nil
 }
 
@@ -160,11 +173,15 @@ func (s *DatabaseEnrollmentReports) Read(ctx context.Context, scope dborderowner
 		return none, dborderowner.ErrUnavailable
 	}
 	// An identical report can refresh retention during this read.
-	pin.expiresAt = current.expiresAt
-	if current != pin {
+	if !current.sameAuthorization(pin) {
 		return none, dborderowner.ErrUnavailable
 	}
 	return readback, nil
+}
+
+func (p databaseEnrollmentReportPin) sameAuthorization(other databaseEnrollmentReportPin) bool {
+	p.expiresAt, p.observedAt = other.expiresAt, other.observedAt
+	return p == other
 }
 
 func (s *DatabaseEnrollmentReports) revoke(scope dborderowner.Scope, expected databaseEnrollmentReportPin) {

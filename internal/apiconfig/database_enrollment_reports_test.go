@@ -129,7 +129,11 @@ func newDatabaseEnrollmentReportReadback(t *testing.T) DatabaseEnrollmentReportR
 	t.Helper()
 	scope := dborderowner.Scope{InstallationID: "installation-a", Address: store.Address{
 		AccountID: "account-a", ProjectID: "project-a", ApplicationID: "iap-00000000000000001", EnvironmentID: "ien-00000000000000001"}}
-	const generation = "8d78bbfb-2615-4845-a8cf-6adf471efa01"
+	return databaseEnrollmentReportAt(t, scope, "8d78bbfb-2615-4845-a8cf-6adf471efa01")
+}
+
+func databaseEnrollmentReportAt(t *testing.T, scope dborderowner.Scope, generation string) DatabaseEnrollmentReportReadback {
+	t.Helper()
 	names, err := dbordereffect.DatabaseEnrollmentNames(scope, generation)
 	if err != nil {
 		t.Fatal(err)
@@ -159,4 +163,48 @@ func databaseEnrollmentReportTestFresh(fact DatabaseEnrollmentReportReadback) Da
 func databaseEnrollmentReportTestRequest(fact DatabaseEnrollmentReportReadback) kindidentity.BaoDatabaseEnrollmentReportRequest {
 	return kindidentity.BaoDatabaseEnrollmentReportRequest{Version: 1, Nonce: "8d78bbfb-2615-4845-a8cf-6adf471efa02", Receipt: fact.Receipt,
 		OpenBaoServerSPKISHA256: fact.OpenBaoServerSPKISHA256, Assignment: databaseEnrollmentReportTestFresh(fact).Assignment}
+}
+
+func TestDatabaseEnrollmentReportsDoesNotRestoreStaleObservation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		old := newDatabaseEnrollmentReportReadback(t)
+		fresh := old
+		fresh.Assignment.WALGeneration++
+		selected := old
+		started, resume := make(chan struct{}), make(chan struct{})
+		observations := 0
+		service, err := NewDatabaseEnrollmentReports(old.Receipt.Scope.InstallationID,
+			func(context.Context, dborderowner.Scope, string) (DatabaseEnrollmentReportReadback, error) {
+				observations++
+				value := databaseEnrollmentReportTestFresh(selected)
+				if observations == 1 {
+					close(started)
+					<-resume
+				}
+				return value, nil
+			})
+		if err != nil {
+			t.Fatal(err)
+		}
+		late := make(chan error, 1)
+		go func() {
+			_, err := service.Report(t.Context(), databaseEnrollmentReportTestRequest(old), time.Now())
+			late <- err
+		}()
+		<-started
+		time.Sleep(time.Millisecond)
+		selected = fresh
+		_, err = service.Report(t.Context(), databaseEnrollmentReportTestRequest(fresh), time.Now())
+		close(resume)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := <-late; !errors.Is(err, dborderowner.ErrUnavailable) {
+			t.Fatalf("delayed observer restored stale state: %v", err)
+		}
+		got, err := service.Read(t.Context(), fresh.Receipt.Scope, fresh.Receipt.Generation)
+		if err != nil || got.Assignment.WALGeneration != fresh.Assignment.WALGeneration {
+			t.Fatalf("new WAL observation disappeared: %v", err)
+		}
+	})
 }

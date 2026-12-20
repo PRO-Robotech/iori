@@ -71,6 +71,19 @@ func TestDatabasePreWriterDirectoryMTLS(t *testing.T) {
 			return generation, nil
 		},
 	}
+	receipt := databaseEnrollmentReportAt(t, scope, generation)
+	var observations atomic.Int32
+	sessions.enrollments.reports, err = NewDatabaseEnrollmentReports(scope.InstallationID,
+		func(ctx context.Context, selected dborderowner.Scope, gen string) (DatabaseEnrollmentReportReadback, error) {
+			observations.Add(1)
+			next := receipt
+			var err error
+			next.Assignment, err = sessions.enrollments.confirmCurrent(ctx, selected, gen)
+			return next, err
+		})
+	if err != nil {
+		t.Fatal(err)
+	}
 	cfg, transport, metadata, _, _ := publicationDirectoryTLS(t, f, sessions)
 	cfg.PublicationPeer.UseActiveAssignment = true
 	cfg.PublicationPeer.Address = fenceproof.Address{}
@@ -107,6 +120,22 @@ func TestDatabasePreWriterDirectoryMTLS(t *testing.T) {
 		fact.WriterSessionID != "" || reads.Load() != 2 {
 		t.Fatalf("failed to freshly confirm a pre-writer assignment: %+v, %v", fact, err)
 	}
+	submit, err := kindidentity.NewBaoDatabaseEnrollmentReportClient(scope, transport,
+		receipt.OpenBaoServerSPKISHA256, receipt.IssuerSPKISHA256, confirm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := submit(ctx, receipt.Receipt); err != nil || observations.Load() != 1 {
+		t.Fatalf("active OpenBao enrollment was not acknowledged: %v", err)
+	}
+	if _, err := sessions.enrollments.reports.Read(ctx, scope, generation); err != nil || observations.Load() != 2 {
+		t.Fatalf("writer failed to recheck a reported enrollment: %v", err)
+	}
+	changed := receipt.Receipt
+	changed.NamespaceID = "unconfirmed"
+	if err := submit(ctx, changed); err == nil || observations.Load() != 3 {
+		t.Fatal("directory accepted changed OpenBao evidence")
+	}
 	denied := func(s dborderowner.Scope, g string) {
 		t.Helper()
 		if got, err := confirm(ctx, s, g); !errors.Is(err, dborderowner.ErrUnavailable) || got != (kindidentity.DatabaseEnrollmentConfirmation{}) {
@@ -137,6 +166,26 @@ func TestDatabasePreWriterDirectoryMTLS(t *testing.T) {
 	wire.InstallationID = "other-installation"
 	if body, status, err := client.PostStatus(ctx, directoryWireJSON(t, wire)); err != nil || status != http.StatusForbidden || len(body) > 0 {
 		t.Fatalf("work escaped installation: %v %d", err, status)
+	}
+	reportPath := kindidentity.BaoDatabaseEnrollmentReportPath
+	untrusted := databaseEnrollmentReportTestRequest(receipt)
+	untrusted.Assignment = fact
+	body := directoryWireJSON(t, untrusted)
+	if out, status, err := publicationRawClient(t, metadata, reportPath).PostStatus(ctx, body); err != nil || status != http.StatusForbidden || len(out) > 0 {
+		t.Fatalf("metadata peer could submit a report: %v %d", err, status)
+	}
+	reportClient := publicationRawClient(t, transport, reportPath)
+	if out, status, err := reportClient.PostStatus(ctx, append(body, ' ')); err != nil || status != http.StatusBadRequest || len(out) > 0 {
+		t.Fatalf("accepted noncanonical report: %v %d", err, status)
+	}
+	foreign := scope
+	foreign.InstallationID = "other"
+	forged := databaseEnrollmentReportTestRequest(databaseEnrollmentReportAt(t, foreign, generation))
+	if out, status, err := reportClient.PostStatus(ctx, directoryWireJSON(t, forged)); err != nil || status != http.StatusForbidden || len(out) > 0 {
+		t.Fatalf("report escaped installation: %v %d", err, status)
+	}
+	if observations.Load() != 3 {
+		t.Fatal("an unauthorized request reached the OpenBao reader")
 	}
 	if err := sessions.enrollments.remember(ctx, other); err != nil {
 		t.Fatal(err)

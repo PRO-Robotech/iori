@@ -27,6 +27,7 @@ func (d databasePublicationDirectory) serveEnrollment(ctx context.Context, w htt
 	}
 	var work kindidentity.BaoDatabaseControllerWorkRequest
 	var confirm kindidentity.BaoDatabaseEnrollmentConfirmationRequest
+	var report kindidentity.BaoDatabaseEnrollmentReportRequest
 	var scope *dborderowner.Scope
 	limit := kindidentity.BaoDatabaseControllerWorkLimit
 	switch r.RequestURI {
@@ -50,6 +51,17 @@ func (d databasePublicationDirectory) serveEnrollment(ctx context.Context, w htt
 		}
 		limit = kindidentity.BaoDatabaseEnrollmentConfirmationLimit
 		scope = &confirm.Scope
+	case kindidentity.BaoDatabaseEnrollmentReportPath:
+		if !kindidentity.DecodeBaoDatabaseEnrollmentReportPacket(raw, &report) || !report.Valid(time.Now()) {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if !d.allowsScope(report.Receipt.Scope) {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		limit = kindidentity.BaoDatabaseEnrollmentReportLimit
+		scope = &report.Receipt.Scope
 	default:
 		w.WriteHeader(http.StatusForbidden)
 		return
@@ -75,7 +87,25 @@ func (d databasePublicationDirectory) serveEnrollment(ctx context.Context, w htt
 	}
 
 	var reply any
-	if scope != nil {
+	if r.RequestURI == kindidentity.BaoDatabaseEnrollmentReportPath {
+		if entry == nil || directory.reports == nil ||
+			databaseEnrollmentReportAuthorization(observation) != databaseEnrollmentReportAuthorization(report.Assignment) {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		value, err := directory.reports.Report(ctx, report, started)
+		if err != nil || !value.Valid(report, started, time.Now()) {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		if value.Observation.Assignment.ValidUntil.Before(deadline) {
+			deadline = value.Observation.Assignment.ValidUntil
+		}
+		if report.Assignment.ValidUntil.Before(deadline) {
+			deadline = report.Assignment.ValidUntil
+		}
+		reply = value
+	} else if scope != nil {
 		value := kindidentity.BaoDatabaseEnrollmentConfirmationResponse{Request: confirm, Confirmation: observation}
 		if entry == nil || !value.Valid(confirm, started, time.Now()) {
 			w.WriteHeader(http.StatusServiceUnavailable)
