@@ -5,7 +5,6 @@ package kindidentity
 
 import (
 	"bytes"
-	"context"
 	"crypto/ed25519"
 	"crypto/rsa"
 	"crypto/sha256"
@@ -15,8 +14,6 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
-	"net/netip"
-	"os"
 	"slices"
 	"strings"
 	"time"
@@ -101,62 +98,6 @@ func validateKindAnchors(data map[string]string, now time.Time, profile kindPKIP
 	}
 	if len(data) != expected {
 		return errors.New("unexpected OpenBao public PKI inventory")
-	}
-	return nil
-}
-
-// VerifyBaoCertificates publishes pins from the same public certificate bytes
-// that passed role, usage, lifetime and issuer checks. It never mounts a key.
-func VerifyBaoCertificates(ctx context.Context, namespace, profile, rolesSHA256 string) error {
-	read := func(name string) ([]byte, error) {
-		return readProjected("/var/run/iori/bao-certificates/" + name)
-	}
-	now := time.Now()
-	publications, err := verifiedPublications(namespace, profile, rolesSHA256, now, read)
-	if err != nil {
-		return err
-	}
-	if namespace == openBaoNamespace && os.Getenv("IORI_OPENBAO_VERIFY_PUBLIC_TRUST") == "1" {
-		if err := verifyOpenBaoTransportAnchors(now, read); err != nil {
-			return err
-		}
-	}
-	if namespace == openBaoNamespace && os.Getenv("IORI_OPENBAO_VERIFY_DATABASE_V2") == "1" {
-		pins, err := databaseV2EndpointPins(now, read)
-		if err != nil {
-			return err
-		}
-		if publications == nil {
-			publications = make(map[string]map[string]string)
-		}
-		publications[databaseV2EndpointMap] = pins
-	}
-	if len(publications) == 0 {
-		return nil
-	}
-	host := os.Getenv("KUBERNETES_SERVICE_HOST")
-	ip, err := netip.ParseAddr(host)
-	if err != nil || ip.String() != host || !usableAPIAddress(ip) {
-		return errors.New("invalid Kubernetes Service IP for public key publication")
-	}
-	api, err := openAPI(host)
-	if err != nil {
-		return err
-	}
-	defer api.client.CloseIdleConnections()
-	for name, data := range publications {
-		if name == cnpgCaptureClientsMap && os.Getenv("IORI_CNPG_VERIFY_CAPTURE_CLIENTS") != "1" {
-			continue
-		}
-		if name == databaseV2EndpointMap || name == databaseAuditClientMap || name == cnpgCaptureClientsMap {
-			if err := api.sealPublicTrust(ctx, name, data, nil); err != nil {
-				return err
-			}
-			continue
-		}
-		if err := api.publishProfilePublicTrust(ctx, name, data, profile); err != nil {
-			return err
-		}
 	}
 	return nil
 }

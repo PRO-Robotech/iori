@@ -4,8 +4,11 @@ kind: ConfigMap
 metadata:
   name: openbao-native-audit-client
   namespace: prt-openbao
+  labels: {app.kubernetes.io/managed-by: Helm}
   annotations:
     helm.sh/resource-policy: keep
+    meta.helm.sh/release-name: {{ .Release.Name | quote }}
+    meta.helm.sh/release-namespace: {{ .Release.Namespace | quote }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
@@ -25,7 +28,7 @@ metadata:
   namespace: prt-openbao
 roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: openbao-native-audit-client}
 subjects:
-  - {kind: ServiceAccount, name: bao-certificates-verify, namespace: prt-iori}
+  - {kind: ServiceAccount, name: openbao-platform-controller, namespace: prt-openbao}
 ---
 apiVersion: v1
 kind: Service

@@ -36,11 +36,6 @@
     "port" 8200 "trustSecret" "openbao-serving-ca" "trustKey" "ca.crt" "rotation" "Always"
     "client" true "commonName" "openbao_platform_controller") -}}
 {{- end -}}
-{{- $verify := "bao-certificates-verify" -}}
-{{- $image := .Values.adapterImage -}}
-{{- if not (and (kindIs "string" $image) (regexMatch `^[^@[:space:]]+@sha256:[a-f0-9]{64}$` $image)) -}}
-  {{- fail "openbao.adapterImage must be pinned by sha256 digest" -}}
-{{- end -}}
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -105,6 +100,10 @@ kind: Certificate
 metadata:
   name: {{ .secret }}
   namespace: {{ $namespace }}
+  labels: {app.kubernetes.io/managed-by: Helm}
+  annotations:
+    meta.helm.sh/release-name: {{ $.Release.Name | quote }}
+    meta.helm.sh/release-namespace: {{ $namespace | quote }}
 spec:
   secretName: {{ .secret }}
   issuerRef:
@@ -138,13 +137,52 @@ spec:
   uris: [{{ . | quote }}]
   {{- end }}
 {{- end }}
+{{- $inventoryName := "bao-certificate-publication" -}}
+{{- $targets := dict -}}
+{{- $names := list -}}
+{{- range $roles -}}
+  {{- $_ := set $targets .name (dict "name" .secret "secretName" .secret) -}}
+  {{- $names = append $names .secret -}}
+{{- end }}
 ---
 apiVersion: v1
-kind: ServiceAccount
+kind: ConfigMap
 metadata:
-  name: {{ $verify }}
+  name: {{ $inventoryName }}
   namespace: {{ $namespace }}
-automountServiceAccountToken: false
+  labels: {app.kubernetes.io/managed-by: Helm}
+  annotations:
+    meta.helm.sh/release-name: {{ $.Release.Name | quote }}
+    meta.helm.sh/release-namespace: {{ $namespace | quote }}
+immutable: true
+data:
+  certificates.json: {{ dict "version" 1 "certificates" $targets | mustToJson | quote }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $inventoryName }}
+  namespace: {{ $namespace }}
+rules:
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [{{ $inventoryName }}]
+    verbs: [get]
+  - apiGroups: [cert-manager.io]
+    resources: [certificates]
+    resourceNames: {{ $names | toJson }}
+    verbs: [get]
+  - apiGroups: [cert-manager.io]
+    resources: [certificaterequests]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $inventoryName }}
+  namespace: {{ $namespace }}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $inventoryName }}}
+subjects: [{kind: ServiceAccount, name: openbao-platform-controller, namespace: prt-openbao}]
 {{- if $databaseV2 }}
 ---
 apiVersion: v1
@@ -152,7 +190,10 @@ kind: ConfigMap
 metadata:
   name: openbao-database-v2-endpoints
   namespace: {{ $namespace }}
+  labels: {app.kubernetes.io/managed-by: Helm}
   annotations:
+    meta.helm.sh/release-name: {{ $.Release.Name | quote }}
+    meta.helm.sh/release-namespace: {{ $namespace | quote }}
     helm.sh/resource-policy: keep
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -171,131 +212,6 @@ kind: RoleBinding
 metadata:
   name: openbao-database-v2-endpoints
   namespace: {{ $namespace }}
-roleRef:
-  apiGroup: rbac.authorization.k8s.io
-  kind: Role
-  name: openbao-database-v2-endpoints
-subjects:
-  - kind: ServiceAccount
-    name: {{ $verify }}
-    namespace: {{ $namespace }}
----
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata:
-  name: openbao-database-v2-endpoints
-  namespace: {{ $namespace }}
-spec:
-  podSelector:
-    matchLabels: {app.kubernetes.io/name: bao-certificates-verify, app.kubernetes.io/instance: bao-certificates}
-  policyTypes: [Ingress, Egress]
-  ingress: []
-  egress:
-    {{- $api := include "iori.platform.openbao.controlPlaneBackend" $verify | mustFromJson }}
-    - to: [{ipBlock: {cidr: {{ printf "%s/32" $api.address | quote }}}}]
-      ports: [{protocol: TCP, port: {{ $api.port }}}]
-    - to:
-        - podSelector:
-            matchLabels:
-              app.kubernetes.io/name: openbao
-              app.kubernetes.io/instance: openbao
-              component: server
-      ports: [{protocol: TCP, port: 8200}]
-    - to:
-        - namespaceSelector:
-            matchLabels: {kubernetes.io/metadata.name: kube-system}
-          podSelector:
-            matchLabels: {k8s-app: kube-dns}
-      ports: [{protocol: UDP, port: 53}, {protocol: TCP, port: 53}]
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: openbao-database-v2-endpoints}
+subjects: [{kind: ServiceAccount, name: openbao-platform-controller, namespace: prt-openbao}]
 {{- end }}
----
-apiVersion: batch/v1
-kind: Job
-metadata:
-  name: {{ $verify }}
-  namespace: {{ $namespace }}
-  annotations:
-    helm.sh/hook: post-install
-    helm.sh/hook-weight: "10"
-    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
-spec:
-  activeDeadlineSeconds: 300
-  backoffLimit: 0
-  template:
-    metadata:
-      labels:
-        app.kubernetes.io/name: bao-certificates-verify
-        app.kubernetes.io/instance: bao-certificates
-    spec:
-      serviceAccountName: {{ $verify }}
-      automountServiceAccountToken: false
-      enableServiceLinks: false
-      restartPolicy: Never
-      securityContext:
-        runAsNonRoot: true
-        runAsUser: 65532
-        runAsGroup: 65532
-        fsGroup: 65532
-        seccompProfile: {type: RuntimeDefault}
-      containers:
-        - name: verify
-          image: {{ $image | quote }}
-          args: [verify-bao-certificates, {{ $namespace | quote }}]
-          env:
-            - {name: IORI_OPENBAO_VERIFY_PUBLIC_TRUST, value: "1"}
-            {{- if $databaseV2 }}
-            - {name: IORI_OPENBAO_VERIFY_DATABASE_V2, value: "1"}
-            {{- if $migrationIssuer }}
-            - {name: IORI_NATIVE_JOBS, value: "true"}
-            {{- end }}
-            {{- end }}
-          securityContext:
-            allowPrivilegeEscalation: false
-            readOnlyRootFilesystem: true
-            capabilities: {drop: [ALL]}
-          volumeMounts:
-            - name: certificates
-              mountPath: /var/run/iori/bao-certificates
-              readOnly: true
-            {{- if $databaseV2 }}
-            - {name: kubernetes-api, mountPath: /var/run/iori/kind-identity/kubernetes, readOnly: true}
-            {{- end }}
-      volumes:
-        {{- if $databaseV2 }}
-        - name: kubernetes-api
-          projected:
-            defaultMode: 0440
-            sources:
-              - serviceAccountToken: {expirationSeconds: 600, path: token}
-              - configMap:
-                  name: kube-root-ca.crt
-                  items: [{key: ca.crt, path: ca.crt}]
-        {{- end }}
-        - name: certificates
-          projected:
-            defaultMode: 0444
-            sources:
-              - configMap:
-                  name: trust-openbao-root
-                  items: [{key: ca.crt, path: root.crt}]
-              {{- range $roles }}
-              - configMap:
-                  name: trust-{{ .authority }}
-                  items: [{key: ca.crt, path: {{ .name }}.issuer.crt}]
-              {{- end }}
-              - secret:
-                  name: openbao-serving-ca
-                  items: [{key: ca.crt, path: openbao-transport.ca.crt}]
-              - secret:
-                  name: iori-kind-openbao-ca
-                  items: [{key: tls.crt, path: openbao-bootstrap-ca.crt}]
-              - secret:
-                  name: openbao-tls
-                  items:
-                    - {key: ca.crt, path: openbao-renewal.ca.crt}
-              {{- range $roles }}
-              - secret:
-                  name: {{ .secret }}
-                  items:
-                    - {key: tls.crt, path: {{ .name }}.crt}
-              {{- end }}
