@@ -84,6 +84,16 @@ func showHelp(args []string, mode helpMode, stdout, stderr io.Writer) int {
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
 		prefix = args[0]
 		switch args[0] {
+		case "describe":
+			if len(args) > 1 {
+				kind, _, _ := strings.Cut(args[1], "/")
+				switch getResourceKind(kind) {
+				case "env":
+					prefix = "describe env"
+				case "database":
+					prefix = "describe database"
+				}
+			}
 		case "profile", "auth", "account", "member", "grant", "project", "app", "env", "spec", "audit", "operation", "image", "secret", "config":
 			if len(args) > 1 && !strings.HasPrefix(args[1], "-") {
 				prefix += " " + args[1]
@@ -103,7 +113,8 @@ func showHelp(args []string, mode helpMode, stdout, stderr io.Writer) int {
 		if inside && (strings.HasPrefix(command, "admin ") || strings.HasPrefix(command, "kubelet-") || strings.HasPrefix(command, "profile ")) {
 			continue
 		}
-		if prefix != "" && command != prefix && !strings.HasPrefix(command, prefix+" ") {
+		if prefix != "" && command != prefix && !strings.HasPrefix(command, prefix+" ") &&
+			!(prefix == "describe database" && strings.HasPrefix(command, prefix+"/")) {
 			continue
 		}
 		if mode == attachedConsoleHelp {
@@ -183,11 +194,15 @@ func showHelp(args []string, mode helpMode, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "Show HTTP requests and 5xx responses per second, each measured over five minutes. Use env/ENV_ID or env ENV_ID.")
 		showEnvReferenceHelp(stdout, inside)
 		fmt.Fprintln(stdout, "Default window 15m, step 1m. Use -o wide for UTC history or -o json for both verified series. A dash means no observation at that time.")
-	case "describe":
-		fmt.Fprintln(stdout, "For an environment, show registration, the saved revision, its status and next action.")
+	case "describe", "describe env":
+		fmt.Fprintln(stdout, "Show registration, the saved revision, its exact status and next action. Use env/ENV_ID or env ENV_ID.")
 		showEnvReferenceHelp(stdout, inside)
 		showEnvDiagnosticsHelp(stdout, inside)
-		fmt.Fprintln(stdout, "For a database order, show its owner status and next action. Use the REQUEST ID or database/SOURCE_ID from get databases with the same --env.")
+		if prefix == "describe" {
+			fmt.Fprintln(stdout, "Use describe database --help for PostgreSQL order status.")
+		}
+	case "describe database":
+		fmt.Fprintln(stdout, "Show the database owner's status and next action. Use the REQUEST ID or database/SOURCE_ID from get databases with the same --env.")
 	case "wait":
 		fmt.Fprintln(stdout, "Wait for the owner to confirm PostgreSQL readiness for this database order. Use database/SOURCE_ID from get databases or database REQUEST_ID with the same --env.")
 		fmt.Fprintln(stdout, "Use --timeout 0 for one check. The default timeout is 10m. An unavailable owner reader keeps PostgreSQL readiness unconfirmed.")

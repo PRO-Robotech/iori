@@ -244,6 +244,8 @@ func TestGetAndSubcommandHelpNeedsNoSession(t *testing.T) {
 		{"help auth login", "--registration", "spec history"},
 		{"auth status --help", "locally", "secret create"},
 		{"describe env --help", "exact status", "deploy --env"},
+		{"describe database --help", "describe database/SOURCE_ID", "describe env"},
+		{"wait --help", "--for=condition=Ready", "describe env"},
 		{"status --help", "--watch", "admin --help"},
 		{"app --help", "app create", "secret list"},
 	} {
