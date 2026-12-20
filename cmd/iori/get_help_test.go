@@ -94,7 +94,7 @@ func TestGetHelpCatalogAndUnknownTopics(t *testing.T) {
 }
 
 func TestEnvironmentHelpLinksLogsAndMetrics(t *testing.T) {
-	for _, mode := range []helpMode{localHelp, consoleHelp} {
+	for _, mode := range []helpMode{localHelp, consoleHelp, attachedConsoleHelp} {
 		inside := mode != localHelp
 		prefix := "iori "
 		if inside {
@@ -104,9 +104,12 @@ func TestEnvironmentHelpLinksLogsAndMetrics(t *testing.T) {
 			line string
 			want []string
 		}{
-			{"get env --help", []string{prefix + "logs env/ENV_ID.", "iori.observer", prefix + "logs env/ENV_ID --source ingress", prefix + "top env/ENV_ID"}},
-			{"describe env --help", []string{prefix + "logs env/ENV_ID.", "iori.observer", prefix + "logs env/ENV_ID --source ingress", prefix + "top env/ENV_ID"}},
-			{"top --help", []string{prefix + "get envs --app APP_ID", "HTTP requests and 5xx responses"}},
+			{"get apps --help", []string{prefix + "get apps --project project/PROJECT_ID -o name", prefix + "get envs --app app/APP_ID"}},
+			{"get env --help", []string{prefix + "get envs --app app/APP_ID -o name", prefix + "describe env/ENV_ID", prefix + "status env/ENV_ID --revision N", prefix + "logs env/ENV_ID.", "iori.observer", prefix + "logs env/ENV_ID --source ingress", prefix + "top env/ENV_ID"}},
+			{"describe env --help", []string{prefix + "get envs --app APP_ID -o name", prefix + "status env/ENV_ID --revision N", prefix + "logs env/ENV_ID.", "iori.observer", prefix + "logs env/ENV_ID --source ingress", prefix + "top env/ENV_ID"}},
+			{"logs env/ENV_ID --help", []string{prefix + "get envs --app APP_ID -o name", prefix + "logs env/ID"}},
+			{"top --help", []string{prefix + "get envs --app APP_ID -o name", "HTTP requests and 5xx responses"}},
+			{"status env/ENV_ID --help", []string{prefix + "get envs --app APP_ID -o name", prefix + "status env/ENV_ID", prefix + "status --env ENV_ID", "describe env/ENV_ID"}},
 		} {
 			var out, diag bytes.Buffer
 			code := runStandardCommand(t.Context(), strings.Fields(tc.line), mode, &out, &diag)

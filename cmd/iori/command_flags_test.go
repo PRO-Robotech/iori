@@ -27,6 +27,11 @@ func TestCLIFlagDiagnostics(t *testing.T) {
 		{"missing flag value", []string{"status", "--env", "--watch"}, "flag --env requires a value", "status"},
 		{"missing flag value before help", []string{"status", "--env", "-h"}, "flag --env requires a value", "status"},
 		{"missing flag value before terminator", []string{"status", "--env", "--", hidden}, "flag --env requires a value", "status"},
+		{"two status targets", []string{"status", "env/" + logEnvironment, "--env=" + unsafe}, "use either a positional environment reference or --env", "status"},
+		{"explicit empty status flag with positional target", []string{"status", "--env=", "env", logEnvironment}, "use either a positional environment reference or --env", "status"},
+		{"wrong kind in status", []string{"status", "app/" + logEnvironment}, "specify one environment", "status"},
+		{"nested status reference", []string{"status", "--env", "env/" + logEnvironment + "/" + unsafe}, "specify one environment", "status"},
+		{"extra status target", []string{"status", "env/" + logEnvironment, unsafe}, "specify one environment", "status"},
 		{"unknown flag with sensitive value", []string{"spec", "show", "--wat=" + unsafe}, "unknown flag", "spec show"},
 		{"unknown subcommand with sensitive value", []string{"spec", unsafe}, "unknown Iori subcommand", "spec"},
 		{"unsafe flag name", []string{"spec", "show", "--wat" + unsafe}, "unknown flag", "spec show"},
@@ -58,6 +63,22 @@ func TestCLIFlagDiagnostics(t *testing.T) {
 				t.Fatalf("stderr exposed a value or unsafe character: %q", message)
 			}
 		})
+	}
+}
+
+func TestStatusSelectorsKeepExactRevisionAndWatchOptions(t *testing.T) {
+	for _, target := range []string{
+		"env/" + logEnvironment,
+		"env " + logEnvironment,
+		"--env env/" + logEnvironment,
+		"--env " + logEnvironment,
+	} {
+		args := strings.Fields("status --revision 17 " + target + " --profile selected --watch --timeout 90s -o wide")
+		cmd, err := parseCommand(args)
+		if err != nil || cmd.envID != logEnvironment || cmd.revision != "17" || cmd.profile != "selected" ||
+			!cmd.watch || cmd.timeout != 90*time.Second || cmd.output != "wide" {
+			t.Fatalf("%q parsed as %+v, error = %v", args, cmd, err)
+		}
 	}
 }
 

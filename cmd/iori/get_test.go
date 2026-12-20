@@ -49,6 +49,56 @@ func TestGetCommandReadsIDsWithoutChangingExistingJSONCommands(t *testing.T) {
 	}
 }
 
+func TestCatalogReferencesNavigateToEnvironmentDiagnostics(t *testing.T) {
+	t.Setenv("IORI_PROFILE", "selected")
+	var output bytes.Buffer
+	if err := writeProjectCatalog(&output, "name", []ioriclient.KanameProject{{ID: getTestProject}}); err != nil {
+		t.Fatal(err)
+	}
+	project := strings.TrimSuffix(output.String(), "\n")
+	appList, err := parseCommand([]string{"get", "apps", "--project", project, "-o", "name"})
+	if err != nil || appList.name != "app list" || appList.parentID != getTestProject {
+		t.Fatalf("apps for %q parsed as %+v, error = %v", project, appList, err)
+	}
+	output.Reset()
+	apps := &ioriv1.ListApplicationsResponse{Applications: []*ioriv1.Application{{Id: getTestApp}}}
+	if err := writeCatalogResult(&output, io.Discard, appList, apps); err != nil {
+		t.Fatal(err)
+	}
+	app := strings.TrimSuffix(output.String(), "\n")
+	envList, err := parseCommand([]string{"get", "envs", "--app", app, "-o", "name"})
+	if err != nil || envList.name != "env list" || envList.parentID != getTestApp {
+		t.Fatalf("envs for %q parsed as %+v, error = %v", app, envList, err)
+	}
+	output.Reset()
+	envs := &ioriv1.ListEnvironmentsResponse{Environments: []*ioriv1.Environment{{Id: getTestEnv}}}
+	if err := writeCatalogResult(&output, io.Discard, envList, envs); err != nil {
+		t.Fatal(err)
+	}
+	env := strings.TrimSuffix(output.String(), "\n")
+	for _, tc := range []struct {
+		verb, name, output string
+		catalogRead        bool
+	}{
+		{"get", "env get", "table", true},
+		{"describe", "env describe", "table", true},
+		{"logs", "logs", "text", false},
+		{"top", "top", "table", false},
+		{"status", "status", "json", false},
+	} {
+		t.Run(tc.verb, func(t *testing.T) {
+			cmd, err := parseCommand([]string{tc.verb, env})
+			id := cmd.envID
+			if tc.catalogRead {
+				id = cmd.resourceID
+			}
+			if err != nil || cmd.name != tc.name || id != getTestEnv || cmd.profile != "selected" || cmd.output != tc.output {
+				t.Fatalf("%s %q parsed as %+v, error = %v", tc.verb, env, cmd, err)
+			}
+		})
+	}
+}
+
 func TestGetRejectsUnsupportedScopeAndNeverEchoesInput(t *testing.T) {
 	t.Setenv("IORI_PROFILE", "default")
 	for _, args := range []string{"get apps", "get envs", "get envs --project " + getTestProject, "get env foo-private",
@@ -66,7 +116,9 @@ func TestGetRejectsUnsupportedScopeAndNeverEchoesInput(t *testing.T) {
 		"get secrets --env " + getTestEnv + " --project " + getTestProject, "get projects --env=",
 		"get env/" + getTestEnv + " " + getTestEnv, "get env/", "get app/" + getTestApp + "/suffix",
 		"auth status --profile ../private", "auth status -o wide", "auth status --vault",
-		"get projects --profile ../private", "get env " + getTestApp, "get envs --app " + getTestApp + " --page-size 101"} {
+		"get projects --profile ../private", "get env " + getTestApp, "get envs --app " + getTestApp + " --page-size 101",
+		"get apps --project app/" + getTestProject, "get apps --project project/" + getTestProject + "/private",
+		"get envs --app env/" + getTestApp, "get envs --app app/" + getTestApp + "/private"} {
 		var out, diag bytes.Buffer
 		if code := run(t.Context(), strings.Fields(args), &out, &diag); code != 2 || out.Len() != 0 || diag.Len() == 0 || strings.Contains(diag.String(), "private") {
 			t.Fatalf("invalid get %q returned %d, %q, %q", args, code, &out, &diag)

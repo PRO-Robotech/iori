@@ -26,6 +26,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/appmetrics/contract"
 	"github.com/PRO-Robotech/iori/internal/cliwait"
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
+	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/wirejson"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
@@ -71,7 +72,8 @@ const usage = `Usage:
   iori operation get --id ID [-o table|wide|json]
   iori describe env ENV_ID [-o table|json]
   iori top env ENV_ID [--since 15m | --start UNIX --end UNIX] [--step 1m] [-o table|wide|json]
-  iori status --env ID [--revision N] [--watch --timeout 10m] [-o table|wide|json]
+  iori status env/ENV_ID [--revision N] [--watch --timeout 10m] [-o table|wide|json]
+  iori status --env ENV_ID [--revision N] [--watch --timeout 10m] [-o table|wide|json]
 ` + logsUsage + `
   iori deploy --env ID --spec FILE [--intent-file PATH] [--write-precondition-file PATH] [--wait --timeout 10m]
   iori rollback --env ID --to N [--intent-file PATH] [--wait --timeout 10m]
@@ -364,6 +366,8 @@ func parseCommand(args []string) (command, error) {
 		return parseTeamCommand(&cmd, flags, args)
 	case "top":
 		return parseTop(&cmd, flags, args)
+	case "status":
+		return parseStatus(&cmd, flags, args)
 	case "grant create", "grant revoke":
 		return parseTeamGrant(&cmd, flags, args)
 	case "project create":
@@ -421,10 +425,6 @@ func parseCommand(args []string) (command, error) {
 		catalogFlags(flags, &cmd.catalogPage)
 	case "operation get":
 		flags.StringVar(&cmd.operationID, "id", "", "operation ID")
-	case "status":
-		flags.StringVar(&cmd.revision, "revision", "", "revision number")
-		flags.BoolVar(&cmd.watch, "watch", false, "wait for the exact revision")
-		flags.DurationVar(&cmd.timeout, "timeout", 10*time.Minute, "watch timeout")
 	case "deploy", "rollback", "promote", "resume":
 		flags.StringVar(&cmd.intentFile, "intent-file", "", "mutation recovery file")
 		flags.BoolVar(&cmd.wait, "wait", false, "wait for the committed revision")
@@ -452,7 +452,7 @@ func parseCommand(args []string) (command, error) {
 		return cmd, err
 	}
 	formats := []string{"json"}
-	if cmd.name == "status" || cmd.name == "operation get" {
+	if cmd.name == "operation get" {
 		formats = []string{"table", "wide", "json"}
 	}
 	if err := flags.validateOutput(cmd.output, formats...); err != nil {
@@ -529,6 +529,56 @@ func parseCommand(args []string) (command, error) {
 		cmd.sourceRevision = number
 	}
 	return cmd, nil
+}
+
+func parseStatus(cmd *command, flags *commandFlags, args []string) (command, error) {
+	var suppliedEnv bool
+	flags.Func("env", "environment ID or env/ENV_ID", func(value string) error {
+		suppliedEnv = true
+		cmd.envID = strings.TrimPrefix(value, "env/")
+		return nil
+	})
+	flags.StringVar(&cmd.revision, "revision", "", "revision number")
+	flags.BoolVar(&cmd.watch, "watch", false, "wait for the exact revision")
+	flags.DurationVar(&cmd.timeout, "timeout", 10*time.Minute, "watch timeout")
+
+	names, err := flags.parseArgs(args, true)
+	if err != nil {
+		return *cmd, err
+	}
+	if err := flags.validateOutput(cmd.output, "table", "wide", "json"); err != nil {
+		return *cmd, err
+	}
+	if len(names) > 0 {
+		if suppliedEnv {
+			return *cmd, flags.argumentError("use either a positional environment reference or --env")
+		}
+		cmd.envID = positionalEnvironmentID(names)
+	} else if cmd.envID == "" {
+		return *cmd, flags.argumentError("missing required flag --env or positional environment reference env/ENV_ID")
+	}
+	if cmd.timeout < 0 {
+		return *cmd, flags.argumentError("--timeout must be nonnegative")
+	}
+	if !jwsv1.ValidEnvironmentID(cmd.envID) {
+		return *cmd, flags.argumentError("specify one environment as env/ENV_ID, env ENV_ID or --env ENV_ID")
+	}
+	return *cmd, nil
+}
+
+func positionalEnvironmentID(args []string) string {
+	switch len(args) {
+	case 1:
+		kind, id, _ := strings.Cut(args[0], "/")
+		if getResourceKind(kind) == "env" {
+			return id
+		}
+	case 2:
+		if getResourceKind(args[0]) == "env" {
+			return args[1]
+		}
+	}
+	return ""
 }
 
 func parseRevisionNumber(raw string) int64 {

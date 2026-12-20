@@ -64,7 +64,9 @@ Examples:
   iori get grants --project PROJECT_ID -o wide
   iori get grant/BINDING_ID --project PROJECT_ID -o json`,
 	"app": `List applications in one project or show one by ID.
-Find PROJECT_ID with iori get projects. For the list, use --page-size N and --page-token TOKEN.
+Copy project/PROJECT_ID from iori get projects -o name, or use the project ID.
+Reuse app/APP_ID from -o name with iori get envs --app app/APP_ID.
+For the list, use --page-size N and --page-token TOKEN.
 
 Usage:
   iori get apps --project PROJECT_ID
@@ -72,10 +74,12 @@ Usage:
   iori get app/APP_ID
 
 Examples:
-  iori get apps --project PROJECT_ID --page-size 20 -o json
+  iori get apps --project project/PROJECT_ID -o name
   iori get app/APP_ID -o wide`,
 	"env": `List environments in one application or show one by ID.
-Find APP_ID with iori get apps --project PROJECT_ID. For the list, use --page-size N and --page-token TOKEN.
+Copy app/APP_ID from iori get apps --project PROJECT_ID -o name, or use the application ID.
+Use iori describe env/ENV_ID to see registration and component state.
+For the list, use --page-size N and --page-token TOKEN.
 
 Usage:
   iori get envs --app APP_ID
@@ -83,7 +87,7 @@ Usage:
   iori get env/ENV_ID
 
 Examples:
-  iori get envs --app APP_ID -o name
+  iori get envs --app app/APP_ID -o name
   iori get env/ENV_ID -o wide`,
 	"assignment": `Show the requested controller assignment generation and its state for one environment.
 Find ENV_ID with iori get envs --app APP_ID. Use -o wide to see the previous active controller during pending_barrier.

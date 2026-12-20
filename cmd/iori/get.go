@@ -50,6 +50,8 @@ const getUsage = `Browse the resources available to your current identity.
 Use iori get RESOURCE --help for resource-specific help.
 ` + getOutputHelp + `
 Use kind/ID for account, member, project, grant, app, env, assignment, secret or config returned by -o name.
+Pass project/PROJECT_ID to iori get apps --project and app/APP_ID to iori get envs --app.
+Reuse env/ENV_ID with iori describe, iori logs, iori top and iori status.
 Use --page-size N and --page-token TOKEN on app, env, secret and config lists.
 ` + getProfileHelp + `
 
@@ -245,8 +247,9 @@ func parseGet(args []string, profile, commandName string) (command, error) {
 			}
 			cmd.name = "app get"
 		} else {
+			project = strings.TrimPrefix(project, "project/")
 			if suppliedApp || suppliedEnv || !ids.IsValid(project, "prj") {
-				return cmd, errors.New("use iori get apps --project PROJECT_ID. Find the ID with iori get projects")
+				return cmd, errors.New("use iori get apps --project PROJECT_ID or --project project/PROJECT_ID. Find the project with iori get projects -o name")
 			}
 			cmd.name, cmd.parentID = "app list", project
 		}
@@ -257,8 +260,9 @@ func parseGet(args []string, profile, commandName string) (command, error) {
 			}
 			cmd.name = "env get"
 		} else {
+			app = strings.TrimPrefix(app, "app/")
 			if suppliedProject || suppliedEnv || !jwsv1.ValidApplicationID(app) {
-				return cmd, errors.New("use iori get envs --app APP_ID. Find the ID with iori get apps --project PROJECT_ID")
+				return cmd, errors.New("use iori get envs --app APP_ID or --app app/APP_ID. Find the application with iori get apps --project PROJECT_ID -o name")
 			}
 			cmd.name, cmd.parentID = "env list", app
 		}

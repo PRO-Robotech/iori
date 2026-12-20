@@ -172,21 +172,20 @@ func showHelp(args []string, mode helpMode, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "Check your original Kaname project creation with a single read. Pending and succeeded return 0. A failed operation prints the receipt and returns its error code.")
 	case "top":
 		fmt.Fprintln(stdout, "Show HTTP requests and 5xx responses per second, each measured over five minutes. Use env/ENV_ID or env ENV_ID.")
-		if inside {
-			fmt.Fprintln(stdout, "Find ENV_ID with get envs --app APP_ID.")
-		} else {
-			fmt.Fprintln(stdout, "Find ENV_ID with iori get envs --app APP_ID.")
-		}
+		showEnvReferenceHelp(stdout, inside)
 		fmt.Fprintln(stdout, "Default window 15m, step 1m. Use -o wide for UTC history or -o json for both verified series. A dash means no observation at that time.")
 	case "describe":
 		fmt.Fprintln(stdout, "Show registration, the saved revision, its exact status and next action. Use env/ENV_ID or env ENV_ID.")
+		showEnvReferenceHelp(stdout, inside)
 		showEnvDiagnosticsHelp(stdout, inside)
 	case "operation", "operation get":
 		fmt.Fprintln(stdout, "Read the receipt for a completed Iori operation. Use -o table to see its target and revision. Check a saved revision with status --env ENV_ID --revision N.")
 	case "status":
+		fmt.Fprintln(stdout, "Use env/ENV_ID, env ENV_ID, --env ENV_ID or --env env/ENV_ID to select the target.")
+		showEnvReferenceHelp(stdout, inside)
 		fmt.Fprintln(stdout, "Use --watch to wait for a revision. Use --revision N to follow an exact revision.")
 		fmt.Fprintln(stdout, "Use -o table for the revision and first reported reason, or -o wide for the desired revision and next action.")
-		fmt.Fprintln(stdout, "Use describe env ENV_ID for current environment diagnostics. Use -o json for details about the selected revision.")
+		fmt.Fprintln(stdout, "Use describe env/ENV_ID for current environment diagnostics. Use -o json for details about the selected revision.")
 	case "app create", "env create":
 		fmt.Fprintln(stdout, "A configured registration profile continues registration after reservation. Use --reserve-only to stop after reservation.")
 		if inside {
@@ -209,11 +208,20 @@ func showHelp(args []string, mode helpMode, stdout, stderr io.Writer) int {
 	return 0
 }
 
+func showEnvReferenceHelp(stdout io.Writer, inside bool) {
+	prefix := "iori "
+	if inside {
+		prefix = ""
+	}
+	fmt.Fprintf(stdout, "Copy env/ENV_ID from %sget envs --app APP_ID -o name.\n", prefix)
+}
+
 func showEnvDiagnosticsHelp(stdout io.Writer, inside bool) {
 	prefix := "iori "
 	if inside {
 		prefix = ""
 	}
+	fmt.Fprintf(stdout, "Check the exact revision with %sstatus env/ENV_ID --revision N.\n", prefix)
 	fmt.Fprintf(stdout, "Read application logs with %slogs env/ENV_ID.\n", prefix)
 	fmt.Fprintf(stdout, "With iori.observer, read ingress logs with %slogs env/ENV_ID --source ingress.\n", prefix)
 	fmt.Fprintf(stdout, "See HTTP request and 5xx rates with %stop env/ENV_ID.\n", prefix)

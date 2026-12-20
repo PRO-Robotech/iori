@@ -35,7 +35,8 @@ func showLogsHelp(args []string, inside bool, stdout, stderr io.Writer) int {
 		return 2
 	}
 	fmt.Fprintln(stdout, "Read one bounded page of logs for an environment.")
-	fmt.Fprintf(stdout, "Find the environment ID with %sget envs --app APP_ID.\n\n", prefix)
+	showEnvReferenceHelp(stdout, inside)
+	fmt.Fprintln(stdout)
 	fmt.Fprintln(stdout, "Usage:")
 	for line := range strings.SplitSeq(logsUsage, "\n") {
 		form := strings.TrimPrefix(line, "  iori logs ")

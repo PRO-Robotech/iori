@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"io"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/appmetrics/contract"
@@ -32,15 +31,10 @@ func parseTop(cmd *command, flags *commandFlags, args []string) (command, error)
 	if err := flags.validateOutput(cmd.output, "table", "wide", "json"); err != nil {
 		return *cmd, err
 	}
-	if len(names) == 1 {
-		if kind, id, ok := strings.Cut(names[0], "/"); ok {
-			names = []string{kind, id}
-		}
-	}
-	if len(names) != 2 || getResourceKind(names[0]) != "env" || !jwsv1.ValidEnvironmentID(names[1]) || !profileName.MatchString(cmd.profile) {
+	cmd.envID = positionalEnvironmentID(names)
+	if !jwsv1.ValidEnvironmentID(cmd.envID) || !profileName.MatchString(cmd.profile) {
 		return *cmd, bad
 	}
-	cmd.envID = names[1]
 	now := time.Now()
 	q := contract.Query{Metric: contract.RequestRate, End: now.Unix(), Step: 60}
 	if start != "" || end != "" {
