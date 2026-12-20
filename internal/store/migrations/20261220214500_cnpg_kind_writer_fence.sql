@@ -51,7 +51,15 @@ $function$;
 -- +goose StatementEnd
 
 REVOKE ALL ON FUNCTION iori.confirm_cnpg_kind_writer_fence(text, bytea) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION iori.confirm_cnpg_kind_writer_fence(text, bytea) TO iori_runtime;
+-- +goose StatementBegin
+DO $permissions$
+BEGIN
+    IF EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = 'iori_api') THEN
+        GRANT EXECUTE ON FUNCTION iori.confirm_cnpg_kind_writer_fence(text, bytea) TO iori_api;
+    END IF;
+END;
+$permissions$;
+-- +goose StatementEnd
 
 -- +goose Down
 SET LOCAL ROLE iori_owner;

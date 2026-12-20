@@ -83,11 +83,29 @@ $function$;
 
 REVOKE ALL ON FUNCTION iori.read_cnpg_kind_create_audit(uuid, uuid) FROM PUBLIC;
 REVOKE ALL ON FUNCTION iori.advance_cnpg_kind_create_audit(uuid, uuid, timestamptz, bytea, bytea) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION iori.read_cnpg_kind_create_audit(uuid, uuid) TO iori_runtime;
-GRANT EXECUTE ON FUNCTION iori.advance_cnpg_kind_create_audit(uuid, uuid, timestamptz, bytea, bytea) TO iori_runtime;
+-- +goose StatementBegin
+DO $permissions$
+BEGIN
+    IF EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = 'iori_api') THEN
+        GRANT EXECUTE ON FUNCTION iori.read_cnpg_kind_create_audit(uuid, uuid) TO iori_api;
+        GRANT EXECUTE ON FUNCTION iori.advance_cnpg_kind_create_audit(uuid, uuid, timestamptz, bytea, bytea) TO iori_api;
+    END IF;
+END;
+$permissions$;
+-- +goose StatementEnd
 
 -- +goose Down
 SET LOCAL ROLE iori_owner;
+LOCK TABLE iori.cnpg_kind_create_audit IN ACCESS EXCLUSIVE MODE NOWAIT;
+-- +goose StatementBegin
+DO $guard$
+BEGIN
+    IF EXISTS (SELECT FROM iori.cnpg_kind_create_audit WHERE expires_at > pg_catalog.clock_timestamp()) THEN
+        RAISE EXCEPTION 'cannot remove a live CNPG CREATE audit request' USING ERRCODE = '0A000';
+    END IF;
+END;
+$guard$;
+-- +goose StatementEnd
 DROP FUNCTION iori.advance_cnpg_kind_create_audit(uuid, uuid, timestamptz, bytea, bytea);
 DROP FUNCTION iori.read_cnpg_kind_create_audit(uuid, uuid);
 DROP TABLE iori.cnpg_kind_create_audit;

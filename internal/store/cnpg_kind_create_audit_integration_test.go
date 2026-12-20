@@ -27,7 +27,7 @@ func TestCNPGKindCreateAuditConfirmsTheExactRecordAcrossReplicas(t *testing.T) {
 			t.Fatalf("unexpected write result: %v, wanted %v", err, expected)
 		}
 	}
-	write(f.foreign, epoch, record, ErrCNPGKindCreateAuditConflict)
+	assertReservationSQLState(t, f.foreign.AdvanceCNPGKindCreateAudit(ctx, epoch, record), "42501")
 	write(f.first, epoch, proof, ErrCNPGKindCreateAuditConflict)
 	if err := f.uncertain.AdvanceCNPGKindCreateAudit(ctx, epoch, record); err == nil {
 		t.Fatal("the first API reported a request without WAL confirmation")
@@ -57,7 +57,7 @@ func TestCNPGKindCreateAuditConfirmsTheExactRecordAcrossReplicas(t *testing.T) {
 	if got, err := f.uncertain.ReadCNPGKindCreateAudit(ctx, epoch, record.Challenge); err == nil || len(got) != 0 {
 		t.Fatal("an unconfirmed read returned the protected event")
 	}
-	if got, err := f.foreign.ReadCNPGKindCreateAudit(ctx, epoch, record.Challenge); err != nil || len(got) != 0 {
+	if got, err := f.foreign.ReadCNPGKindCreateAudit(ctx, epoch, record.Challenge); !hasSQLState(err, "42501") || len(got) != 0 {
 		t.Fatal("foreign login read the protected event", err)
 	}
 	if got, err := f.first.ReadCNPGKindCreateAudit(ctx, epoch, ""); err != nil || len(got) != 0 {
@@ -67,6 +67,7 @@ func TestCNPGKindCreateAuditConfirmsTheExactRecordAcrossReplicas(t *testing.T) {
 		t.Fatal("API login directly edited the audit table", err)
 	}
 
+	assertReservationSQLState(t, Rollback(ctx, f.admin), "0A000")
 	reservationFixtureExec(t, f.admin, `UPDATE iori.cnpg_kind_create_audit
 		SET expires_at = clock_timestamp() - interval '1 second', requested_at = clock_timestamp() - interval '5 seconds'`)
 	if got, err := f.first.ReadCNPGKindCreateAudit(ctx, epoch, record.Challenge); err != nil || len(got) != 0 {

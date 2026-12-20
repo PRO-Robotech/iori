@@ -129,8 +129,16 @@ $function$;
 
 REVOKE ALL ON FUNCTION iori.read_cnpg_kind_writer_guard(text, uuid) FROM PUBLIC;
 REVOKE ALL ON FUNCTION iori.advance_cnpg_kind_writer_guard(text, uuid, text, uuid, uuid, timestamptz, bytea) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION iori.read_cnpg_kind_writer_guard(text, uuid) TO iori_runtime;
-GRANT EXECUTE ON FUNCTION iori.advance_cnpg_kind_writer_guard(text, uuid, text, uuid, uuid, timestamptz, bytea) TO iori_runtime;
+-- +goose StatementBegin
+DO $permissions$
+BEGIN
+    IF EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = 'iori_api') THEN
+        GRANT EXECUTE ON FUNCTION iori.read_cnpg_kind_writer_guard(text, uuid) TO iori_api;
+        GRANT EXECUTE ON FUNCTION iori.advance_cnpg_kind_writer_guard(text, uuid, text, uuid, uuid, timestamptz, bytea) TO iori_api;
+    END IF;
+END;
+$permissions$;
+-- +goose StatementEnd
 
 -- +goose Down
 SET LOCAL ROLE iori_owner;

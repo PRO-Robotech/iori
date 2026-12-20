@@ -87,7 +87,7 @@ func TestCNPGKindWriterGuardKeepsOneWALConfirmedTranscript(t *testing.T) {
 		}
 	}
 	advance(first, "open", exchange, "", deadline, challenge, ErrCNPGKindWriterGuardConflict)
-	advance(foreign, "request", "", "", noTime, nil, ErrCNPGKindWriterGuardConflict)
+	assertReservationSQLState(t, foreign.AdvanceCNPGKindWriterGuard(ctx, epoch, "request", "", "", noTime, nil), "42501")
 	advance(first, "request", "", "", noTime, nil, nil)
 	if err := uncertain.AdvanceCNPGKindWriterGuard(ctx, epoch, "open", exchange, "", deadline, challenge); err == nil {
 		t.Fatal("opening returned success without WAL confirmation")
@@ -148,7 +148,7 @@ func TestCNPGKindWriterGuardKeepsOneWALConfirmedTranscript(t *testing.T) {
 		!time.Now().Before(state.WitnessUntil) || state.WitnessUntil.After(time.Now().Add(8*time.Second)) {
 		t.Fatalf("lease did not preserve the exact transcript and bounded witness: %+v %v", state, err)
 	}
-	if state, err := foreign.ReadCNPGKindWriterGuard(ctx, epoch); err != nil || state.ExchangeID != "" {
+	if state, err := foreign.ReadCNPGKindWriterGuard(ctx, epoch); !hasSQLState(err, "42501") || state.ExchangeID != "" {
 		t.Fatal("foreign login read a protected transcript", err)
 	}
 	if state, err := first.ReadCNPGKindWriterGuard(ctx, uuid.NewString()); err != nil || state.ExchangeID != "" {

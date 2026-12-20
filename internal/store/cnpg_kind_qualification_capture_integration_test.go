@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5/pgconn"
 )
 
 func TestCNPGKindQualificationRecordsOnlyOneClaimThroughWAL(t *testing.T) {
@@ -26,10 +25,6 @@ func TestCNPGKindQualificationRecordsOnlyOneClaimThroughWAL(t *testing.T) {
 		if !errors.Is(err, expected) {
 			t.Fatalf("qualification write: %v, wanted %v", err, expected)
 		}
-	}
-	hasSQLState := func(err error, code string) bool {
-		var pgErr *pgconn.PgError
-		return errors.As(err, &pgErr) && pgErr.Code == code
 	}
 	if err := f.foreign.AdvanceCNPGKindQualificationCapture(ctx, epoch, request); !hasSQLState(err, "42501") {
 		t.Fatal("foreign login has function execution privileges", err)

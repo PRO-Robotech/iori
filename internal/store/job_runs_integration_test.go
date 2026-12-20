@@ -174,7 +174,8 @@ func TestW3StoreJobRuns(t *testing.T) {
 			"iori.spec_revisions", "iori.operation_receipts", "iori.environments",
 			"iori.assignment_generations", "iori.assignment_activations", "iori.environment_deletion_intents",
 			"iori.managed_https_issuers", "iori.cnpg_kind_writer_fences", "iori.cnpg_kind_writer_guards",
-			"iori.database_enrollment_witnesses",
+			"iori.database_enrollment_witnesses", "iori.cnpg_kind_create_audit",
+			"iori.cnpg_kind_qualification_captures", "iori.database_publication_activations",
 		} {
 			reader, err := admin.Begin(t.Context())
 			if err != nil {

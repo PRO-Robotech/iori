@@ -117,7 +117,7 @@ CREATE FUNCTION iori_database_enrollment.read_witness(
     JOIN iori.environments AS env USING (account_id, project_id, application_id, environment_id)
     JOIN iori.assignment_heads AS assignment USING (account_id, project_id, application_id, environment_id)
     JOIN iori.spec_heads AS spec USING (account_id, project_id, application_id, environment_id)
-    WHERE session_user = 'iori_db_order_scope_registrar' AND NOT pg_catalog.pg_is_in_recovery()
+    WHERE session_user = 'iori_api' AND NOT pg_catalog.pg_is_in_recovery()
       AND (witness.installation_id, witness.account_id, witness.project_id, witness.application_id, witness.environment_id) =
           (installation, account, project, application, environment)
       AND witness.enrollment_generation = generation AND witness.state = 'pending' AND env.confirmed
@@ -135,11 +135,8 @@ DO $permissions$
 BEGIN
     IF EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = 'iori_api') THEN
         GRANT EXECUTE ON FUNCTION iori.submit_database_enrollment_witness(iori.database_enrollment_witnesses, timestamptz) TO iori_api;
-    END IF;
-    IF EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = 'iori_db_order_scope_registrar') THEN
-        GRANT USAGE ON SCHEMA iori_database_enrollment TO iori_db_order_scope_registrar;
-        GRANT EXECUTE ON FUNCTION iori_database_enrollment.read_witness(text, text, text, text, text, uuid)
-            TO iori_db_order_scope_registrar;
+        GRANT USAGE ON SCHEMA iori_database_enrollment TO iori_api;
+        GRANT EXECUTE ON FUNCTION iori_database_enrollment.read_witness(text, text, text, text, text, uuid) TO iori_api;
     END IF;
 END
 $permissions$;

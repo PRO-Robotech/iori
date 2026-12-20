@@ -97,7 +97,7 @@ func TestCNPGKindWriterFenceSharesDurableIntervalAcrossAPIReplicas(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, _, err := foreignReader.ConfirmCNPGKindWriterFence(ctx, installation, logical); !errors.Is(err, ErrCNPGKindWriterFenceConflict) {
+	if _, _, _, err := foreignReader.ConfirmCNPGKindWriterFence(ctx, installation, logical); !hasSQLState(err, "42501") {
 		t.Fatalf("foreign login could reserve the fence: %v", err)
 	}
 	for _, sql := range []string{"DELETE FROM iori.cnpg_kind_writer_fences",

@@ -6,7 +6,7 @@
 
 - Релиз `trust-manager` проверяет TLS и ответ вебхука валидации через Kubernetes Service перед установкой OpenBao. OpenBao публикует каталог публичных CA. Trust-manager распространяет их через `Bundle` в namespace потребителей. Рабочие TLS-пары выпускает cert-manager.
 - Релиз `iori` создаёт один CNPG Cluster `iori-postgres` с двумя экземплярами, закрытый `WALAdmission/iori-mvp` поколения 0, API, прокси, контроллеры и Pod `admin`. Контроллер `iori-controller` подтверждает исходный WAL и управляет сетевым доступом к PostgreSQL. В каждом Pod API завершающийся init-контейнер `iori-migrate` проверяет допуск и применяет схему.
-- Init-контейнер `gateway-oauth` в StatefulSet `iori-gateway` регистрирует клиентов Kaname `primary`, `registration` и `vault` по порядку. При повторном старте он сверяет сохранённые квитанции с данными OpenBao. [Последовательность вызовов и границы доступа](../../docs/deployment/openbao-bootstrap-calls.md#как-iori-gateway-регистрирует-три-oauth-клиента-kaname)
+- Контроллер `openbao-platform-controller` регистрирует в Kaname клиентов `primary`, `registration` и `vault`. При повторном запуске он сверяет квитанции с данными OpenBao. В Pod шлюза `prepare-gateway` проверяет готовность API и квитанции, затем готовит локальные файлы. [Последовательность вызовов и границы доступа](../../docs/deployment/openbao-bootstrap-calls.md#регистрация-трёх-клиентов-cli)
 
 ## Допуск образов приложений
 
@@ -164,49 +164,11 @@ Iori подключается к `prt-envoy/public-gw` через секции `
 
 ### Реестр заказов БД и подтверждение OpenBao
 
-При начальной настройке CNPG параметр `databaseOrder.bootstrap=true` создаёт схемы `iori_db_order` и `iori_openbao_lease` в базе `iori`. Ниже приведён пример отдельного профиля D5 с подготовленными сертификатами и исходной базой. Установочный логин владеет этими схемами и может делегировать чтение `pg_control_system()`. PostgreSQL проверяет клиентские сертификаты D5 и записывает события аутентификации и авторизации. OpenBao и cert-manager выдают отдельные сертификаты для установщика, читателя, подписанта и менеджера привязок. CNPG отключает пароли этих логинов. После открытия первого поколения `WALAdmission` установите отдельный Helm-релиз реестра и передайте рабочие идентификаторы аккаунта, проекта, приложения и окружения в `databaseOrder.scope`. Helm сохраняет SQL и параметры установки в неизменяемом ConfigMap. Init-контейнер `iori-openbao-binding-lease` подключается с сертификатом установщика, проверяет физическую базу и допуск WAL и создаёт объекты в выделенных схемах. Затем он подключается с сертификатом читателя и сверяет доступ к закреплённой области.
+В профиле чистого Kind параметр `databaseOrder.bootstrap=true` подключает SQL из ConfigMap к штатному `initdb` единственного кластера CNPG. При первом запуске PostgreSQL создаёт роли, схемы `iori_db_order` и `iori_openbao_lease`. Init-контейнер `iori-migrate` в Pod API применяет миграции после допуска WAL. Для этой последовательности достаточно общего релиза `iori`.
 
-```bash
-helm install iori-db-order deploy/iori -n prt-iori --create-namespace --wait --skip-crds \
-  -f "$database_order_values" \
-  --set postgresql.enabled=false,walAdmission.enabled=false,walAdmission.profile=kind-single-node,databaseOrder.enabled=true \
-  --set-file databaseOrder.schemaSQL=internal/dborderowner/schema.sql \
-  --set-file databaseOrder.effectsSQL=internal/dborderowner/effects.sql \
-  --set-file databaseOrder.qualificationSQL=internal/dborderowner/qualification.sql \
-  --set-file databaseOrder.leaseSQL=deploy/postgresql/openbao-binding-leases.sql
-```
+Проверку свидетельств создания объекта, регистрации и публикации выполняет Iori API. Функции доступа к этим данным разрешены логину `iori_api`. Членство в общей роли `iori_runtime` такого доступа не даёт. Контроллеры получают только назначенные им данные через внутренний API с проверкой клиентского сертификата, поколения и срока действия. При смене назначения подтверждение нужно получить заново.
 
-Включите `databaseReference.enabled` и `openBaoBindingLease.enabled` в релизе адаптеров. `databaseOrder.signerReleaseName` закрепляет имя релиза подписанта, а `openBaoBindingLease.databaseOrderReleaseName` указывает на подготовленный релиз SQL. Адаптеры используют закреплённый образ `iori-adapter` и разные логины CNPG. OpenBao Agent доставляет подписанту ключ из KV v2. Остальные закрытые ключи доставляет cert-manager. Helm хранит публичную конфигурацию и ссылается на выпущенные пары по имени.
-
-Укажите `https://iori-database-reference-owner.prt-iori.svc.cluster.local:443` как `platform.references.databases.owner.origin` и `spiffe://iori-kind.local/owners/iori-database-reference-owner` как `peerUri`. В `tls` используйте файлы `/var/run/iori/api/d5-reference-api-client.crt`, `/var/run/iori/api/d5-reference-api-client.key` и `/var/run/iori/api/backend-servers-ca.crt`. Читатель проверяет допуск исходного субъекта в Kaname отдельным клиентским удостоверением и запрашивает подтверждение точной привязки у подписанта по mTLS. Передайте только публичные текущие листы в `databaseReference.openBao.servingCertificate` и `databaseReference.openBao.leaseSigner.servingCertificate`. Для обоих соединений сохраняется привязка к точному листу. При замене листа согласуйте новое закрепление с состоянием поколения привязки.
-
-Для WAL зарегистрируйте три независимых удостоверения в `walOwner.allowedCallers`. SPIFFE URI находится в сертификате соответствующего клиента, а его SHA-256 SPKI опубликован в `prt-iori/iori-d5-certificates-public`.
-
-| Роль WAL | Ключ публичного отпечатка | Суффикс URI после `spiffe://iori-kind.local/ns/prt-iori/sa/` |
-| --- | --- | --- |
-| `databaseReader` | `d5-reference-wal.spki.sha256` | `iori-database-reference-owner` |
-| `leaseSigner` | `d5-signer-wal.spki.sha256` | `iori-openbao-binding-lease` |
-| `leaseManager` | `d5-manager-wal.spki.sha256` | `iori-openbao-binding-lease-manager` |
-
-Во время регистрации заказа его владелец добавляет три отдельные роли выпуска сертификатов `d5-role-read-<digest>`, `d5-policy-read-<digest>` и `d5-issue-<digest>`. `digest` содержит первые 24 hex-символа SHA-256 от компактного JSON массива `[installationId, clusterId, namespaceUid, accountId, projectId, applicationId, environmentId, generation, requestId]`. Для каждого имени `<role>` выпустите в `prt-iori` Certificate `tls-<role>` с таким же `secretName`, CN `<role>`, ECDSA P-256 PKCS8, `rotationPolicy: Never` и назначениями `digital signature` и `client auth`. Issuer `bao-<role>` использует `/v1/auth/k8s-kind` с отдельной учётной записью `bao-<role>`. Разрешите контроллеру cert-manager TokenRequest для этой записи. Роль Kubernetes auth связывает только `prt-iori/bao-<role>` с аудиторией `vault://prt-iori/bao-<role>` и разрешает подпись исключительно на `pki-d5-binding-client/sign/<role>`. Промежуточный CA создаётся из общего корня OpenBao. Ограничьте каждую роль подписи её CN и ClientAuth. Уже выпущенная пара `tls-iori-database-lease-to-openbao-client` доставляет отдельное удостоверение чтения mount.
-
-При регистрации cert auth свяжите эти сертификаты с отдельными нативными ролями, ACL и entities, указанными в `openBao.mountRead` и `orders[].roleRead`, `orders[].policyRead`, `orders[].issue`. Чтение mount, чтение роли, чтение ACL и выпуск нативного токена сохраняют свои отдельные неизменные разрешения. Читатель ожидает Ready Certificate и Issuer с точной связью по имени, пути, учётной записи и CA. При запуске он проверяет CN, назначение и CA выпущенной пары.
-
-Подписант выпускает подтверждение только после записи срока действия в PostgreSQL и независимого подтверждения WAL. Привязка включает проверенные параметры конкретной роли и ACL OpenBao. За предельное время действия отвечает запись поколения, за неизменность нативной роли, ACL и mount отвечает установочный владелец OpenBao. Ключ подписанта, материал чтения метаданных и учётные данные для изменений OpenBao имеют раздельные назначения.
-
-Для действий установочного владельца включите `databaseOrder.leaseManagerEnabled` при создании реестра и задайте `walOwner.allowedCallers.leaseManager`. Для каждого действия используйте отдельное имя Helm-релиза. При активации передайте `openBaoBindingEnrollment.enrollmentsJSON` как файл. В массиве точных запросов `challenge` заполнен нулями. Передайте фактический mount accessor, отпечаток TLS OpenBao, установленные имена роли и ACL и параметры их действия. Менеджер получает свою пару WAL из `tls-iori-database-enrollment-to-proxy-client`. Перед активацией требуется готовая нативная настройка OpenBao.
-
-```bash
-helm install iori-ob-activate-first deploy/iori -n prt-iori --create-namespace --wait --wait-for-jobs --skip-crds \
-  -f "$enrollment_values" \
-  --set postgresql.enabled=false,walAdmission.enabled=false,walAdmission.profile=kind-single-node \
-  --set openBaoBindingEnrollment.enabled=true,openBaoBindingEnrollment.action=activate \
-  --set-file "openBaoBindingEnrollment.enrollmentsJSON=$enrollments_json"
-```
-
-Job запускает режим `iori-adapter openbao-binding-enrollment --config PATH`. При неопределённом результате активации повторите тот же профиль в новом Helm-релизе или доведите поколение до подтверждённого `retire` перед изменением нативных объектов. Для `drain` и `retire` укажите действие и тот же `generation`, опустив `enrollmentsJSON`.
-
-`drain` закрывает выдачу для поколения и возвращает время окончания последнего подтверждения. После подтверждённой WAL остановки установочный процесс перед завершением `retire` выдерживает полное окно действия подписанных подтверждений по монотонным часам. Успешный `retire` разрешает удаление нативной привязки. Для нового поколения используйте новые имена роли и ACL.
+В [описании регистрации базы](../../docs/deployment/openbao-bootstrap-calls.md#регистрация-пользовательской-базы) указаны методы API, участники и порядок повторной сверки. При задержке проверьте состояние `WALAdmission`, текущую сессию записи и результаты работы контроллеров.
 
 ### Прокси провайдеров
 

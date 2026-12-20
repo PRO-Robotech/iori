@@ -648,11 +648,17 @@ APPLICATION_IMAGE_IMPORT_CLEANUP_MIGRATION_SHA256 = "33e4c6d003deedead3a6ee2530a
 MANAGED_HTTPS_ISSUERS_MIGRATION = "20261220213000_managed_https_issuers.sql"
 MANAGED_HTTPS_ISSUERS_MIGRATION_SHA256 = "c3506819b53fb52399f1973b09160e3847d9c9190a60e4122d0773ca18fb1a03"
 CNPG_KIND_WRITER_FENCE_MIGRATION = "20261220214500_cnpg_kind_writer_fence.sql"
-CNPG_KIND_WRITER_FENCE_MIGRATION_SHA256 = "394ccf0397ea440f116064268a02a0f75a1bc1afda13e1299d81886fc1f63fa4"
+CNPG_KIND_WRITER_FENCE_MIGRATION_SHA256 = "1f664ec607e713cb8e0ce1f96da209e8f57c854861173a5add0a12f2b42a9618"
 CNPG_KIND_WRITER_GUARD_MIGRATION = "20261220220000_cnpg_kind_writer_guard.sql"
-CNPG_KIND_WRITER_GUARD_MIGRATION_SHA256 = "3241ce9a0eda32c12fffdb1019c9608a263e6dfc67c75a004215841a5f2ed99b"
+CNPG_KIND_WRITER_GUARD_MIGRATION_SHA256 = "5885945b00357d2434aab8560327cc31715c6e66a83afd17197c9e580bde3a0a"
 DATABASE_ENROLLMENT_WITNESSES_MIGRATION = "20261220221000_database_enrollment_witnesses.sql"
-DATABASE_ENROLLMENT_WITNESSES_MIGRATION_SHA256 = "74b25d4b9610298e26d31c5d229dfae4785cee05aac4c87e457ed3a22dc8dc4a"
+DATABASE_ENROLLMENT_WITNESSES_MIGRATION_SHA256 = "15b633a3699067e3ec6e72070d8b72771b8e252ce81098c52b36bbc90894b783"
+CNPG_KIND_CREATE_AUDIT_MIGRATION = "20261220222000_cnpg_kind_create_audit.sql"
+CNPG_KIND_CREATE_AUDIT_MIGRATION_SHA256 = "7653983e33a8f0bf73dff9892bd10036c7acb4cf0ffc48a861af3f1afc10c0f4"
+CNPG_KIND_QUALIFICATION_CAPTURE_MIGRATION = "20261220224000_cnpg_kind_qualification_capture.sql"
+CNPG_KIND_QUALIFICATION_CAPTURE_MIGRATION_SHA256 = "36023155dd2dda3669bf53155857401ea812cf0e8f2a7868f7bc23ef331904a8"
+DATABASE_PUBLICATION_ACTIVATIONS_MIGRATION = "20261220225000_database_publication_activations.sql"
+DATABASE_PUBLICATION_ACTIVATIONS_MIGRATION_SHA256 = "0255f4f0a7c387512b7d2208acafccb107110665231f9969004e0a2474ce760e"
 V60_TRUST_MANAGER = ("quay.io/jetstack/trust-manager", "783afe31d39f122a811b96ac3aedab9f358488088df21622ae5b057b4a38b5c2")
 V60_HELM_ADDITIONS = (
     "deploy/iori/tests/trust_manager_fixture.py",
@@ -769,9 +775,14 @@ def verify_release_migration_tail(names, digest, version):
                  (CNPG_KIND_WRITER_GUARD_MIGRATION, CNPG_KIND_WRITER_GUARD_MIGRATION_SHA256,
                   "Kind CNPG writer guard"),
                  (DATABASE_ENROLLMENT_WITNESSES_MIGRATION, DATABASE_ENROLLMENT_WITNESSES_MIGRATION_SHA256,
-                  "database enrollment witnesses"))
-        missing = ("release requires the previous migration sequence followed by environment withdrawal, "
-                   "installation Job assignments, application image imports, publisher cleanup, managed HTTPS issuer assignments, Kind CNPG writer fence, Kind CNPG writer guard and database enrollment witnesses")
+                  "database enrollment witnesses"),
+                 (CNPG_KIND_CREATE_AUDIT_MIGRATION, CNPG_KIND_CREATE_AUDIT_MIGRATION_SHA256,
+                  "Kind CNPG CREATE audit"),
+                 (CNPG_KIND_QUALIFICATION_CAPTURE_MIGRATION, CNPG_KIND_QUALIFICATION_CAPTURE_MIGRATION_SHA256,
+                  "Kind CNPG qualification capture"),
+                 (DATABASE_PUBLICATION_ACTIVATIONS_MIGRATION, DATABASE_PUBLICATION_ACTIVATIONS_MIGRATION_SHA256,
+                  "database publication activation"))
+        missing = "release requires these final migrations in order: " + ", ".join(name for name, _, _ in pins)
     if tuple(names[-len(pins):]) != tuple(name for name, _, _ in pins):
         raise ValueError(missing)
     for name, expected, description in pins:

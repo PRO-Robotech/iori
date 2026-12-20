@@ -149,9 +149,6 @@ var databaseEnrollmentWitnessesSQL string
 //go:embed migrations/20261220222000_cnpg_kind_create_audit.sql
 var cnpgKindCreateAuditSQL string
 
-//go:embed migrations/20261220223000_database_enrollment_witness_api.sql
-var databaseEnrollmentWitnessAPISQL string
-
 //go:embed migrations/20261220224000_cnpg_kind_qualification_capture.sql
 var cnpgKindQualificationCaptureSQL string
 
@@ -218,7 +215,6 @@ var migrations = []migration{
 	{20261220220000, cnpgKindWriterGuardSQL},
 	{20261220221000, databaseEnrollmentWitnessesSQL},
 	{20261220222000, cnpgKindCreateAuditSQL},
-	{20261220223000, databaseEnrollmentWitnessAPISQL},
 	{20261220224000, cnpgKindQualificationCaptureSQL},
 	{20261220225000, databasePublicationActivationsSQL},
 }

@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/PRO-Robotech/corelib/db/pgfault"
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -485,10 +485,13 @@ func assertReservationCount(t *testing.T, admin *pgxpool.Pool, want int, query s
 	}
 }
 
+func hasSQLState(err error, code string) bool {
+	return code != "" && pgfault.Classify(err).SQLState == code
+}
+
 func assertReservationSQLState(t *testing.T, err error, code string) {
 	t.Helper()
-	var dbErr *pgconn.PgError
-	if !errors.As(err, &dbErr) || dbErr.Code != code {
+	if !hasSQLState(err, code) {
 		t.Fatalf("want PostgreSQL SQLSTATE %s, got %v", code, err)
 	}
 }
