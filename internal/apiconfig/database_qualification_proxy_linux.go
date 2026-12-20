@@ -65,6 +65,12 @@ func (p databaseQualificationIssuerEnrollment) mount(server *http.Server, o *nat
 	if leaf == nil || ownerhttp.MatchesPeerURI(leaf, caller.URI) || sha256.Sum256(leaf.RawSubjectPublicKeyInfo) == caller.SPKISHA256 {
 		return dborderowner.ErrDenied
 	}
+	if cnpg.file.Kubernetes.ServerCA != nil {
+		cnpg.serverCertificate, err = newAssignmentCNPGServerMetadataClient(transport)
+		if err != nil {
+			return err
+		}
+	}
 	capture, err := NewAssignmentDatabaseQualificationCaptureClient(o.installation, read.CapturePublicKey, transport)
 	if err != nil {
 		return err

@@ -42,6 +42,7 @@ type databaseQualificationCaptureEnrollment struct {
 	Caller             qualificationPeerFile                      `json:"caller"`
 	CaptureSeedFile    string                                     `json:"captureSeedFile"`
 	DryRunTokenFile    string                                     `json:"dryRunTokenFile"`
+	ServerMetadata     bool                                       `json:"serverMetadata,omitempty"`
 }
 
 func (p databaseQualificationCaptureEnrollment) mount(server *http.Server, audit *cnpgAuditCutAuthority, auditFile string,
@@ -51,7 +52,14 @@ func (p databaseQualificationCaptureEnrollment) mount(server *http.Server, audit
 	if err != nil {
 		return err
 	}
-	return mountQualificationAuthority(server, AssignmentDatabaseQualificationCapturePath, caller, handler)
+	if server == nil || server.TLSConfig == nil {
+		return dborderowner.ErrInvalid
+	}
+	verifyAuditReader := server.TLSConfig.VerifyConnection
+	if err := mountQualificationAuthority(server, AssignmentDatabaseQualificationCapturePath, caller, handler); err != nil {
+		return err
+	}
+	return p.mountServerMetadata(server, audit, caller, verifyAuditReader)
 }
 
 func (p databaseQualificationCaptureEnrollment) protectedCaptureHandler(audit *cnpgAuditCutAuthority, auditFile string, caller AssignmentDatabaseQualificationPeer) (http.Handler, error) {
@@ -104,6 +112,9 @@ func (p databaseQualificationCaptureEnrollment) open(audit *cnpgAuditCutAuthorit
 	if cnpg.file.Kubernetes.Origin != epoch.APIServer.Origin || cnpg.serverPin != epoch.APIServer.SPKISHA256 ||
 		cnpg.file.Kubernetes.NamespaceUID != epoch.Namespace.NamespaceUID || cnpg.file.WebhookName != audit.webhookName {
 		return nil, dborderowner.ErrDenied
+	}
+	if err := p.bindLocalServerMetadata(cnpg); err != nil {
+		return nil, err
 	}
 	read, err := p.readConfig(cnpg, epoch.Namespace.Scope.InstallationID, epoch.Namespace.ClusterID, caller)
 	if err != nil {

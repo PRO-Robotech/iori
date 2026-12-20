@@ -54,6 +54,8 @@ type CNPGQualificationProfileConfig struct {
 	Namespace        dbordereffect.NamespaceTarget
 	Actor            dbordereffect.WriterIdentity
 	Managed          bool
+	ServerCA         *CNPGQualificationServerCA
+	ReadServerCert   ReadCNPGServerCertificate
 
 	ProfileConfigMap, ProfileConfigMapUID                    string
 	GuardName, LiveWebhookConfig                             string
@@ -72,6 +74,15 @@ func NewCNPGQualificationProfileReader(cfg CNPGQualificationProfileConfig) (*CNP
 	if err != nil || origin != cfg.Origin || cfg.CAFile == "" || cfg.ServerSPKISHA256 == ([sha256.Size]byte{}) || cfg.Credentials == nil || cfg.Timeout <= 0 || cfg.Timeout > 30*time.Second ||
 		!validQualificationNamespace(cfg.Namespace) || !jwsv1.ValidJTI(cfg.ProfileConfigMapUID) ||
 		!qualificationLabel.MatchString(cfg.OperatorNamespace) || !qualificationLabel.MatchString(cfg.OperatorContainer) {
+		return nil, dborderowner.ErrInvalid
+	}
+	if cfg.ServerCA != nil {
+		if !cfg.Managed || !cfg.ServerCA.valid(cfg.Namespace) {
+			return nil, dborderowner.ErrInvalid
+		}
+		serverCA := *cfg.ServerCA
+		cfg.ServerCA = &serverCA
+	} else if cfg.ReadServerCert != nil {
 		return nil, dborderowner.ErrInvalid
 	}
 	if _, ok := qualificationServiceAccount(cfg.Namespace.Namespace, cfg.Actor); !ok {
@@ -211,6 +222,11 @@ func (r *CNPGQualificationProfileReader) Read(ctx context.Context) (dbordereffec
 		writerNamespace, writer, writerOK = "prt-iori", "iori-controller", true
 		profile.Namespace = cfg.Namespace
 		profile.Writer.Username = "system:serviceaccount:" + writerNamespace + ":" + writer
+		if cfg.ServerCA != nil {
+			profile.AccountCA = cfg.ServerCA.accountEnrollment(cfg.Namespace)
+		}
+	} else if cfg.ServerCA != nil {
+		return empty, dborderowner.ErrDenied
 	}
 	actor, _ := qualificationServiceAccount(ns, cfg.Actor)
 	if profile.Namespace != cfg.Namespace || !writerOK || profile.Writer.Username == cfg.Actor.Username || profile.Writer.UID == cfg.Actor.UID {
@@ -233,6 +249,23 @@ func (r *CNPGQualificationProfileReader) Read(ctx context.Context) (dbordereffec
 	}
 	hash := sha256.New()
 	_, _ = io.WriteString(hash, "iori/database/cnpg/live-admission-profile/v1\x00"+configMap.Metadata.UID+"\x00")
+	if cfg.ServerCA != nil {
+		issuerResource := qualificationResource{cnpgServerCertificateVersion, "Issuer", "issuers", ns, cfg.ServerCA.IssuerName, cfg.ServerCA.IssuerUID}
+		issuer, err := read(issuerResource)
+		if err != nil || !cnpgServerIssuerReady(issuer) {
+			return empty, dborderowner.ErrUnavailable
+		}
+		caResource := qualificationResource{"v1", "Secret", "secrets", ns, cfg.ServerCA.SecretName, cfg.ServerCA.SecretUID}
+		ca, err := read(caResource)
+		if err != nil {
+			return empty, err
+		}
+		if _, err := cnpgServerPublicCA(ca, cfg.ServerCA.RootDERSHA256); err != nil {
+			return empty, err
+		}
+		recordQualificationResource(hash, issuerResource, issuer)
+		recordQualificationResource(hash, caResource, ca)
+	}
 	recordQualificationResource(hash, namespace, activeNamespace)
 	recordQualificationResource(hash, policy, activePolicy)
 	for _, resource := range resources {
@@ -302,6 +335,13 @@ func (r *CNPGQualificationProfileReader) ReadServerTLSSecretUID(ctx context.Cont
 	trust, err := dbordereffect.CNPGAccountServerTrustCoordinates(profile, order)
 	if err != nil {
 		return "", err
+	}
+	if r.config.ServerCA != nil {
+		leaf, err := r.ReadServerCertificate(ctx, profile, order)
+		if err != nil {
+			return "", err
+		}
+		return leaf.Secret.Item.UID, nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, r.config.Timeout)
 	defer cancel()

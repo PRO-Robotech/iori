@@ -115,6 +115,18 @@ func (cfg assignmentControllerConfig) openDatabaseRuntime(claims *controllerEndp
 	if err != nil || cnpg.serverPin != api || cnpg.file.WebhookName != dir.CNPGWebhookName {
 		return nil, dborderowner.ErrDenied
 	}
+	if cnpg.file.Kubernetes.ServerCA != nil {
+		audit := cfg.DatabaseOrderAudit
+		endpoint := AssignmentDatabaseQualificationEndpoint{Owner: audit.Owner, PeerSPKISHA256: audit.KindPeerSPKISHA256}
+		transport, err := endpoint.load(cfg.Timeout.Value())
+		if err != nil {
+			return nil, err
+		}
+		cnpg.serverCertificate, err = newAssignmentCNPGServerMetadataClient(transport)
+		if err != nil {
+			return nil, err
+		}
+	}
 	if !distinctAssignmentDatabaseFiles(files, cnpg.file.ApprovalPublicKeyFile, p.CapturePublicKeyFile) || p.Admission.ServingPinFile == "" {
 		return nil, dborderowner.ErrInvalid
 	}

@@ -31,9 +31,10 @@ type assignmentDatabaseCNPGFile struct {
 // AssignmentDatabaseCNPG holds the installed native provider pins shared by
 // every Environment assigned to this controller.
 type AssignmentDatabaseCNPG struct {
-	file        assignmentDatabaseCNPGFile
-	serverPin   [sha256.Size]byte
-	approvalKey ed25519.PublicKey
+	file              assignmentDatabaseCNPGFile
+	serverPin         [sha256.Size]byte
+	approvalKey       ed25519.PublicKey
+	serverCertificate dborderbridge.ReadCNPGServerCertificate
 }
 
 // LoadAssignmentDatabaseCNPG reads operator-installed CNPG settings and the
@@ -157,6 +158,7 @@ func (c *AssignmentDatabaseCNPG) qualificationReader(namespace dbordereffect.Nam
 	return dborderbridge.NewCNPGQualificationProfileReader(dborderbridge.CNPGQualificationProfileConfig{
 		Origin: kube.Origin, CAFile: kube.CAFile, RootCAs: roots, ServerSPKISHA256: c.serverPin, Timeout: kube.Timeout.Value(),
 		Credentials: effectTokenFile(kube.TokenFile, true), Namespace: namespace,
+		ServerCA: kube.ServerCA, ReadServerCert: c.serverCertificate,
 		Actor: c.qualificationActor(), ProfileConfigMap: kube.ProfileConfigMap, ProfileConfigMapUID: kube.ProfileConfigMapUID,
 		GuardName: kube.GuardName, LiveWebhookConfig: kube.LiveWebhookConfig, Managed: kube.ManagedQualification,
 		CNPGValidatingWebhookConfig: kube.CNPGValidatingWebhookConfig, CNPGMutatingWebhookConfig: kube.CNPGMutatingWebhookConfig,

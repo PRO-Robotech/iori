@@ -106,8 +106,10 @@ func (r *cnpgKindReader) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		w.WriteHeader(http.StatusForbidden)
 		return
 	}
-	if req.URL.Path == AssignmentDatabaseQualificationCapturePath {
-		if !databaseOwnerPeerIdentity(cnpgKindCaptureCaller, cnpgAuditSHA256(pins[kindQualificationIssuerCallerPin]), req.TLS) {
+	if req.URL.Path == AssignmentDatabaseQualificationCapturePath || req.URL.Path == AssignmentCNPGServerMetadataPath {
+		verifier := databaseOwnerPeerIdentity(cnpgKindCaptureCaller, cnpgAuditSHA256(pins[kindQualificationIssuerCallerPin]), req.TLS)
+		reader := databaseOwnerPeerIdentity(cnpgKindReaderURI, cnpgAuditSHA256(pins[kindQualificationReadCallerPin]), req.TLS)
+		if !verifier && !(reader && req.URL.Path == AssignmentCNPGServerMetadataPath) {
 			w.WriteHeader(http.StatusForbidden)
 			return
 		}
@@ -152,6 +154,24 @@ func (r *cnpgKindReader) openCapture(ctx context.Context, pins map[string]string
 	if err != nil {
 		return nil, err
 	}
-	r.capture = handler
-	return handler, nil
+	if !p.ServerMetadata {
+		return nil, dborderowner.ErrDenied
+	}
+	metadata := p.protectedServerMetadataHandler(r.audit, caller, func(state tls.ConnectionState) error {
+		if !databaseOwnerPeerIdentity(cnpgKindReaderURI, cnpgAuditSHA256(pins[kindQualificationReadCallerPin]), &state) {
+			return dborderowner.ErrDenied
+		}
+		return nil
+	})
+	r.capture = http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		switch req.URL.Path {
+		case AssignmentCNPGServerMetadataPath:
+			metadata.ServeHTTP(w, req)
+		case AssignmentDatabaseQualificationCapturePath:
+			handler.ServeHTTP(w, req)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+	return r.capture, nil
 }

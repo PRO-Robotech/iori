@@ -59,26 +59,27 @@ type qualificationWorkload struct {
 }
 
 type qualificationKube struct {
-	Origin                      string   `json:"origin"`
-	CAFile                      string   `json:"caFile"`
-	ServerSPKISHA256            string   `json:"serverSpkiSha256"`
-	Timeout                     Duration `json:"timeout"`
-	TokenFile                   string   `json:"readTokenFile"`
-	ClusterID                   string   `json:"clusterId"`
-	Namespace                   string   `json:"namespace"`
-	NamespaceUID                string   `json:"namespaceUid"`
-	QualifierUsername           string   `json:"qualifierUsername"`
-	QualifierUID                string   `json:"qualifierUid"`
-	ProfileConfigMap            string   `json:"profileConfigMap"`
-	ProfileConfigMapUID         string   `json:"profileConfigMapUid"`
-	GuardName                   string   `json:"guardName"`
-	ManagedQualification        bool     `json:"managedQualification,omitempty"`
-	LiveWebhookConfig           string   `json:"liveWebhookConfig"`
-	CNPGValidatingWebhookConfig string   `json:"cnpgValidatingWebhookConfig"`
-	CNPGMutatingWebhookConfig   string   `json:"cnpgMutatingWebhookConfig"`
-	OperatorNamespace           string   `json:"operatorNamespace"`
-	OperatorDeployment          string   `json:"operatorDeployment"`
-	OperatorContainer           string   `json:"operatorContainer"`
+	Origin                      string                                   `json:"origin"`
+	CAFile                      string                                   `json:"caFile"`
+	ServerSPKISHA256            string                                   `json:"serverSpkiSha256"`
+	Timeout                     Duration                                 `json:"timeout"`
+	TokenFile                   string                                   `json:"readTokenFile"`
+	ClusterID                   string                                   `json:"clusterId"`
+	Namespace                   string                                   `json:"namespace"`
+	NamespaceUID                string                                   `json:"namespaceUid"`
+	QualifierUsername           string                                   `json:"qualifierUsername"`
+	QualifierUID                string                                   `json:"qualifierUid"`
+	ProfileConfigMap            string                                   `json:"profileConfigMap"`
+	ProfileConfigMapUID         string                                   `json:"profileConfigMapUid"`
+	GuardName                   string                                   `json:"guardName"`
+	ManagedQualification        bool                                     `json:"managedQualification,omitempty"`
+	ServerCA                    *dborderbridge.CNPGQualificationServerCA `json:"serverCA,omitempty"`
+	LiveWebhookConfig           string                                   `json:"liveWebhookConfig"`
+	CNPGValidatingWebhookConfig string                                   `json:"cnpgValidatingWebhookConfig"`
+	CNPGMutatingWebhookConfig   string                                   `json:"cnpgMutatingWebhookConfig"`
+	OperatorNamespace           string                                   `json:"operatorNamespace"`
+	OperatorDeployment          string                                   `json:"operatorDeployment"`
+	OperatorContainer           string                                   `json:"operatorContainer"`
 }
 
 // InstallCNPGQualificationApproval installs a signed approval using only public
