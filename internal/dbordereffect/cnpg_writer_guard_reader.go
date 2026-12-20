@@ -5,8 +5,7 @@ package dbordereffect
 
 import (
 	"context"
-	"crypto/sha256"
-	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"io"
 	"mime"
@@ -16,7 +15,6 @@ import (
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
-	"github.com/PRO-Robotech/iori/internal/ioriclient"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/trustedfile"
 )
@@ -29,6 +27,7 @@ const cnpgWriterGuardVWCPath = "/apis/" + cnpgVWCVersion + "/validatingwebhookco
 type CNPGWriterGuardVWCReaderConfig struct {
 	Query       CNPGWriterGuardVWCQuery
 	CAFile      string
+	RootCAs     *x509.CertPool
 	Timeout     time.Duration
 	Credentials func(context.Context, CNPGWriterGuardAPIServer) (string, error)
 }
@@ -41,7 +40,7 @@ func NewCNPGWriterGuardVWCReader(cfg CNPGWriterGuardVWCReaderConfig) (ReadCNPGWr
 		cfg.CAFile == "" || cfg.Timeout <= 0 || cfg.Timeout > cnpgWriterGuardMaxExchange || cfg.Credentials == nil {
 		return nil, dborderowner.ErrInvalid
 	}
-	client, err := cnpgWriterGuardClient(cfg.Query.APIServer, cfg.CAFile)
+	client, err := cnpgWriterGuardClient(cfg.Query.APIServer, cfg.CAFile, cfg.RootCAs)
 	if err != nil {
 		return nil, err
 	}
@@ -59,17 +58,10 @@ func NewCNPGWriterGuardVWCReader(cfg CNPGWriterGuardVWCReaderConfig) (ReadCNPGWr
 	}, nil
 }
 
-func cnpgWriterGuardClient(server CNPGWriterGuardAPIServer, caFile string) (*http.Client, error) {
-	transport, err := ioriclient.NewSingleExchangeTransport(caFile)
+func cnpgWriterGuardClient(server CNPGWriterGuardAPIServer, caFile string, roots *x509.CertPool) (*http.Client, error) {
+	transport, err := NewCNPGKubernetesTransport(caFile, roots, server.SPKISHA256)
 	if err != nil {
 		return nil, dborderowner.ErrInvalid
-	}
-	transport.TLSClientConfig.VerifyConnection = func(state tls.ConnectionState) error {
-		if len(state.VerifiedChains) == 0 || len(state.PeerCertificates) == 0 ||
-			sha256.Sum256(state.PeerCertificates[0].RawSubjectPublicKeyInfo) != server.SPKISHA256 {
-			return dborderowner.ErrUnavailable
-		}
-		return nil
 	}
 	return &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, nil
 }

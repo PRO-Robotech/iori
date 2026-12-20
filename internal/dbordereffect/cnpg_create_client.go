@@ -8,6 +8,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
+	"crypto/x509"
 	"fmt"
 	"io"
 	"mime"
@@ -64,6 +65,7 @@ type RetireCNPGCreate func(context.Context, dborderowner.EffectIntent, string) e
 type CNPGCreateClientConfig struct {
 	Origin           string
 	CAFile           string
+	RootCAs          *x509.CertPool // Installed roots read from CAFile when it is a Kubernetes projection.
 	ServerSPKISHA256 [sha256.Size]byte
 	Timeout          time.Duration
 	Namespace        NamespaceTarget
@@ -96,22 +98,42 @@ func NewCNPGCreateClient(cfg CNPGCreateClientConfig) (*CNPGCreateClient, error) 
 	if err != nil {
 		return nil, dborderowner.ErrInvalid
 	}
-	transport, err := ioriclient.NewSingleExchangeTransport(cfg.CAFile)
+	transport, err := NewCNPGKubernetesTransport(cfg.CAFile, cfg.RootCAs, cfg.ServerSPKISHA256)
 	if err != nil {
 		return nil, dborderowner.ErrInvalid
-	}
-	transport.TLSClientConfig.VerifyConnection = func(state tls.ConnectionState) error {
-		if len(state.VerifiedChains) == 0 || len(state.PeerCertificates) == 0 ||
-			sha256.Sum256(state.PeerCertificates[0].RawSubjectPublicKeyInfo) != cfg.ServerSPKISHA256 {
-			return dborderowner.ErrDenied
-		}
-		return nil
 	}
 	client := &http.Client{
 		Transport:     transport,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 	return &CNPGCreateClient{cfg: cfg, origin: *endpoint, client: client}, nil
+}
+
+// NewCNPGKubernetesTransport verifies the Kubernetes serving key after normal
+// TLS verification. Supply installed roots when the CA came from a trusted
+// Kubernetes projection reader, or let the transport open a regular CA file.
+func NewCNPGKubernetesTransport(caFile string, roots *x509.CertPool, serverPin [sha256.Size]byte) (*http.Transport, error) {
+	if caFile == "" || serverPin == ([sha256.Size]byte{}) || roots != nil && roots.Equal(x509.NewCertPool()) {
+		return nil, dborderowner.ErrInvalid
+	}
+	if roots != nil {
+		caFile = ""
+	}
+	transport, err := ioriclient.NewSingleExchangeTransport(caFile)
+	if err != nil {
+		return nil, err
+	}
+	if roots != nil {
+		transport.TLSClientConfig.RootCAs = roots.Clone()
+	}
+	transport.TLSClientConfig.VerifyConnection = func(state tls.ConnectionState) error {
+		if len(state.VerifiedChains) == 0 || len(state.PeerCertificates) == 0 ||
+			sha256.Sum256(state.PeerCertificates[0].RawSubjectPublicKeyInfo) != serverPin {
+			return dborderowner.ErrDenied
+		}
+		return nil
+	}
+	return transport, nil
 }
 
 // Create makes one live native POST of an exact frozen plan object. Render the

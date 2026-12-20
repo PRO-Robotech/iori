@@ -24,14 +24,17 @@ import (
 
 func TestCNPGQualificationProfileReadsLiveKubernetes(t *testing.T) {
 	t.Run("same namespace", func(t *testing.T) {
-		checkCNPGQualificationProfileRead(t, "db-infra", "db-infra", "effect-writer")
+		checkCNPGQualificationProfileRead(t, "db-infra", "db-infra", "effect-writer", false)
 	})
 	t.Run("installed controller", func(t *testing.T) {
-		checkCNPGQualificationProfileRead(t, "prt-cnpg", "prt-iori", "iori-controller")
+		checkCNPGQualificationProfileRead(t, "prt-cnpg", "prt-iori", "iori-controller", false)
+	})
+	t.Run("installation profile for new environments", func(t *testing.T) {
+		checkCNPGQualificationProfileRead(t, "prt-cnpg", "prt-iori", "iori-controller", true)
 	})
 }
 
-func checkCNPGQualificationProfileRead(t *testing.T, namespace, writerNamespace, writerName string) {
+func checkCNPGQualificationProfileRead(t *testing.T, namespace, writerNamespace, writerName string, installationProfile bool) {
 	t.Helper()
 	plan, draft := nativePlanFixture(t)
 	profile := plan.CNPG.Profile
@@ -64,12 +67,17 @@ func checkCNPGQualificationProfileRead(t *testing.T, namespace, writerNamespace,
 	ns := cfg.Namespace.Namespace
 	namespaceObject := add("v1", "namespaces", "Namespace", "", ns, cfg.Namespace.NamespaceUID,
 		map[string]any{"status": map[string]string{"phase": "Active"}})
-	raw, err := json.Marshal(profile)
+	settings, key := profile, "profile.json"
+	if installationProfile {
+		key = "installation-profile.json"
+		settings.Namespace, settings.Writer = dbordereffect.NamespaceTarget{}, dbordereffect.WriterIdentity{}
+	}
+	raw, err := json.Marshal(settings)
 	if err != nil {
 		t.Fatal(err)
 	}
-	add("v1", "configmaps", "ConfigMap", ns, cfg.ProfileConfigMap, cfg.ProfileConfigMapUID,
-		map[string]any{"immutable": true, "data": map[string]string{"profile.json": string(raw)}})
+	profileObject := add("v1", "configmaps", "ConfigMap", ns, cfg.ProfileConfigMap, cfg.ProfileConfigMapUID,
+		map[string]any{"immutable": true, "data": map[string]string{key: string(raw)}})
 	guard := add(qualificationAdmission, "validatingadmissionpolicies", "ValidatingAdmissionPolicy", "", cfg.GuardName, nativePlanUID(22),
 		map[string]any{"spec": map[string]string{"failurePolicy": "Fail"}, "status": map[string]any{"observedGeneration": 2, "typeChecking": map[string]any{}}})
 	add(qualificationAdmission, "validatingadmissionpolicybindings", "ValidatingAdmissionPolicyBinding", "", cfg.GuardName, nativePlanUID(23),
@@ -160,11 +168,53 @@ func checkCNPGQualificationProfileRead(t *testing.T, namespace, writerNamespace,
 	if err != nil || repeat != initial {
 		t.Fatalf("unchanged Kubernetes enrollment moved: %+v (%v)", repeat, err)
 	}
+	if installationProfile {
+		other := cfg
+		other.Namespace.Scope.Address.EnvironmentID = "ien-00000000000000002"
+		otherReader, err := NewCNPGQualificationProfileReader(other)
+		if err != nil {
+			t.Fatal(err)
+		}
+		observed, err := otherReader.Read(t.Context())
+		expected := initial
+		expected.Namespace = other.Namespace
+		if err != nil || observed != expected {
+			t.Fatalf("installation profile did not bind the second Environment: %+v (%v)", observed, err)
+		}
+		firstDigest, err := dbordereffect.CNPGOrderPlanProfileDigest(initial)
+		if err != nil {
+			t.Fatal(err)
+		}
+		otherDigest, err := dbordereffect.CNPGOrderPlanProfileDigest(observed)
+		if err != nil || firstDigest == otherDigest {
+			t.Fatalf("different Environments shared a frozen plan profile: %v", err)
+		}
+		spoofed := settings
+		spoofed.Writer = profile.Writer
+		forged, err := json.Marshal(spoofed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mu.Lock()
+		profileObject["data"] = map[string]string{key: string(forged)}
+		mu.Unlock()
+		if _, err := reader.Read(t.Context()); !errors.Is(err, dborderowner.ErrDenied) {
+			t.Fatalf("installation profile accepted a supplied writer UID: %v", err)
+		}
+		mu.Lock()
+		profileObject["data"] = map[string]string{key: string(raw)}
+		mu.Unlock()
+	}
 	mu.Lock()
 	writer["metadata"].(map[string]any)["uid"] = nativePlanUID(51)
 	mu.Unlock()
-	if _, err := reader.Read(t.Context()); !errors.Is(err, dborderowner.ErrDenied) {
-		t.Fatalf("read accepted a replacement writer ServiceAccount: %v", err)
+	changedWriter, err := reader.Read(t.Context())
+	if installationProfile {
+		if err != nil || changedWriter.Writer.UID != nativePlanUID(51) || changedWriter.AdmissionProfileDigest == initial.AdmissionProfileDigest {
+			t.Fatalf("installation read did not reflect the live writer lifetime: %+v (%v)", changedWriter, err)
+		}
+	} else if !errors.Is(err, dborderowner.ErrDenied) {
+		t.Fatalf("scoped read accepted a replacement writer ServiceAccount: %v", err)
 	}
 	mu.Lock()
 	writer["metadata"].(map[string]any)["uid"] = profile.Writer.UID

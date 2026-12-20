@@ -88,7 +88,7 @@ func NewCNPGWriterGuardCollector(cfg CNPGWriterGuardCollectorConfig) (*CNPGWrite
 		cfg.Credentials == nil || cfg.VerifyNamespace == nil || cfg.ReadFence == nil || cfg.ReadAudit == nil {
 		return nil, dborderowner.ErrInvalid
 	}
-	client, err := cnpgWriterGuardClient(cfg.APIServer, cfg.CAFile)
+	client, err := cnpgWriterGuardClient(cfg.APIServer, cfg.CAFile, nil)
 	if err != nil {
 		return nil, err
 	}

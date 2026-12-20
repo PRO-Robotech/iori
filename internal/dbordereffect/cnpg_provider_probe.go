@@ -36,7 +36,7 @@ func NewCNPGProviderProbe(writer CNPGCreateClientConfig, guard *CNPGWriterGuard,
 		writer.Timeout > 30*time.Second || writer.Credentials == nil || writer.VerifyNamespace == nil || readProfile == nil {
 		return nil, dborderowner.ErrInvalid
 	}
-	client, err := cnpgWriterGuardClient(guard.APIServer(), writer.CAFile)
+	client, err := cnpgWriterGuardClient(guard.APIServer(), writer.CAFile, writer.RootCAs)
 	if err != nil {
 		return nil, err
 	}

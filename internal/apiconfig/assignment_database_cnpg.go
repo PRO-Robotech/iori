@@ -1,0 +1,142 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package apiconfig
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/sha256"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/PRO-Robotech/iori/internal/dborderbridge"
+	"github.com/PRO-Robotech/iori/internal/dbordereffect"
+	"github.com/PRO-Robotech/iori/internal/dborderowner"
+	"github.com/PRO-Robotech/iori/internal/ioriclient"
+	"github.com/PRO-Robotech/iori/internal/jwsv1"
+)
+
+type assignmentDatabaseCNPGFile struct {
+	Version               int               `json:"version"`
+	Kubernetes            qualificationKube `json:"kubernetes"`
+	WebhookName           string            `json:"webhookName"`
+	ApprovedDirectory     string            `json:"approvedDirectory"`
+	ApprovalPublicKeyFile string            `json:"approvalPublicKeyFile"`
+}
+
+// AssignmentDatabaseCNPG holds the installed native provider pins shared by
+// every Environment assigned to this controller.
+type AssignmentDatabaseCNPG struct {
+	file        assignmentDatabaseCNPGFile
+	serverPin   [sha256.Size]byte
+	approvalKey ed25519.PublicKey
+}
+
+// LoadAssignmentDatabaseCNPG reads operator-installed CNPG settings and the
+// independent public approval key from protected files. The qualification
+// reader uses a dedicated projected credential when Bind observes a scope.
+func LoadAssignmentDatabaseCNPG(path string) (*AssignmentDatabaseCNPG, error) {
+	raw, err := readMaterial(path, maxConfigSize, false)
+	if err != nil {
+		return nil, fmt.Errorf("could not read trusted assignment CNPG configuration: %w", dborderowner.ErrUnavailable)
+	}
+	defer clear(raw)
+	var file assignmentDatabaseCNPGFile
+	if err := decodeStrictJSON(raw, &file, "assignment CNPG configuration"); err != nil {
+		return nil, err
+	}
+	kube := file.Kubernetes
+	serverPin, pinErr := ownerFingerprint(kube.ServerSPKISHA256)
+	origin, originErr := ioriclient.NormalizeOrigin(kube.Origin)
+	reserved := []string{path, databaseControllerMount + "token", databaseControllerMount + "effect-token",
+		databaseControllerMount + "deployment-token", databaseControllerMount + "identity-token"}
+	if file.Version != 1 || pinErr != nil || serverPin == ([sha256.Size]byte{}) || originErr != nil || origin != kube.Origin ||
+		kube.Timeout.Value() <= 0 || kube.Timeout.Value() > 30*time.Second ||
+		(kube.Namespace != "" && kube.Namespace != databaseInfrastructureNamespace) || !jwsv1.ValidJTI(kube.NamespaceUID) ||
+		!strings.Contains(file.WebhookName, ".") || strings.TrimSpace(file.WebhookName) != file.WebhookName ||
+		!distinctAssignmentDatabaseFiles(reserved, file.ApprovedDirectory, file.ApprovalPublicKeyFile, kube.CAFile, kube.TokenFile) {
+		return nil, fmt.Errorf("invalid assignment CNPG configuration: %w", dborderowner.ErrInvalid)
+	}
+	key, err := loadD5LeasePublicKey(file.ApprovalPublicKeyFile)
+	if err != nil {
+		return nil, fmt.Errorf("could not read trusted CNPG plan approval key: %w", dborderowner.ErrUnavailable)
+	}
+	return &AssignmentDatabaseCNPG{file: file, serverPin: serverPin, approvalKey: key}, nil
+}
+
+// Bind observes the live qualification profile for a confirmed assignment
+// and joins its CNPG pins to the factory runtime. The installation supplies
+// writer credentials, the guard and admission/audit ports. The caller joins
+// the independent OpenBao and proof authorities to the same runtime.
+func (c *AssignmentDatabaseCNPG) Bind(ctx context.Context, enrollment AssignmentDatabaseOrderRuntimeEnrollment,
+	runtime *NativeDatabaseOrderRuntime,
+) error {
+	if c == nil || runtime == nil || ctx == nil {
+		return dborderowner.ErrInvalid
+	}
+	binding := enrollment.Binding
+	if ctx.Err() != nil || !time.Now().Before(binding.ExpiresAt) {
+		return dborderowner.ErrUnavailable
+	}
+	kube := c.file.Kubernetes
+	if !validDatabaseMetadataScope(binding.Scope) || binding.Scope != enrollment.Enrollment.Scope || !jwsv1.ValidID(binding.ClusterID) ||
+		(kube.ClusterID != "" && kube.ClusterID != binding.ClusterID) {
+		return dborderowner.ErrDenied
+	}
+	cnpg := runtime.Owner.CNPG
+	var probe dborderbridge.NativeDatabaseProviderProbeConfig
+	if runtime.ProviderProbe != nil {
+		probe = *runtime.ProviderProbe
+	}
+	if probe.CNPGProfile != nil || cnpg.Plan.ApprovedDirectory != "" || cnpg.Plan.ApprovalKey != nil ||
+		cnpg.Plan.Profile != (dbordereffect.CNPGOrderPlanProfile{}) {
+		return dborderowner.ErrInvalid
+	}
+	namespace := dbordereffect.NamespaceTarget{Scope: binding.Scope, ClusterID: binding.ClusterID,
+		Namespace: databaseInfrastructureNamespace, NamespaceUID: kube.NamespaceUID}
+	if !pinAssignmentDatabaseNamespaces(namespace, &cnpg.Writer.Namespace, &cnpg.Admission.Namespace, &cnpg.Observer.Namespace) ||
+		!pinAssignmentDatabaseValue(kube.Origin, &cnpg.Writer.Origin) || !pinAssignmentDatabaseValue(kube.CAFile, &cnpg.Writer.CAFile) ||
+		!pinAssignmentDatabaseValue(c.serverPin, &cnpg.Writer.ServerSPKISHA256) ||
+		!pinAssignmentDatabaseValue(kube.Timeout.Value(), &cnpg.Writer.Timeout) ||
+		!pinAssignmentDatabaseValue(c.file.WebhookName, &cnpg.Observer.WebhookName) {
+		return dborderowner.ErrDenied
+	}
+	roots, err := LoadRoots(kube.CAFile)
+	if err != nil {
+		return fmt.Errorf("could not read trusted CNPG Kubernetes roots: %w", dborderowner.ErrUnavailable)
+	}
+	reader, err := dborderbridge.NewCNPGQualificationProfileReader(dborderbridge.CNPGQualificationProfileConfig{
+		Origin: kube.Origin, CAFile: kube.CAFile, RootCAs: roots, ServerSPKISHA256: c.serverPin, Timeout: kube.Timeout.Value(),
+		Credentials: effectTokenFile(kube.TokenFile, true), Namespace: namespace,
+		Actor:            dbordereffect.WriterIdentity{Username: kube.QualifierUsername, UID: kube.QualifierUID},
+		ProfileConfigMap: kube.ProfileConfigMap, ProfileConfigMapUID: kube.ProfileConfigMapUID,
+		GuardName: kube.GuardName, LiveWebhookConfig: kube.LiveWebhookConfig,
+		CNPGValidatingWebhookConfig: kube.CNPGValidatingWebhookConfig, CNPGMutatingWebhookConfig: kube.CNPGMutatingWebhookConfig,
+		OperatorNamespace: kube.OperatorNamespace, OperatorDeployment: kube.OperatorDeployment, OperatorContainer: kube.OperatorContainer,
+	})
+	if err != nil {
+		return fmt.Errorf("open assignment CNPG qualification reader: %w", err)
+	}
+	read, cancel := context.WithDeadline(ctx, binding.ExpiresAt)
+	defer cancel()
+	profile, err := reader.Read(read)
+	if err != nil {
+		return fmt.Errorf("read installed assignment CNPG qualification profile: %w", err)
+	}
+	if read.Err() != nil {
+		return dborderowner.ErrUnavailable
+	}
+	if profile.Writer.Username != "system:serviceaccount:prt-iori:iori-controller" ||
+		!pinAssignmentDatabaseWriters(profile.Writer, &cnpg.Writer.Writer, &cnpg.Admission.Writer, &cnpg.Observer.Writer) {
+		return dborderowner.ErrDenied
+	}
+	cnpg.Plan = dbordereffect.CNPGOrderPlanConfig{
+		Profile: profile, ApprovedDirectory: c.file.ApprovedDirectory, ApprovalKey: bytes.Clone(c.approvalKey),
+	}
+	probe.CNPGProfile = reader
+	runtime.Owner.CNPG, runtime.ProviderProbe = cnpg, &probe
+	return nil
+}

@@ -7,7 +7,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -41,11 +41,13 @@ var (
 
 // CNPGQualificationProfileConfig selects the current installed resources on a
 // trusted Kubernetes API. Enroll a dedicated read-only credential with named
-// get grants. The immutable ProfileConfigMap contains profile.json and is pinned
-// by UID. The installation operator enrolls the guard only after the native
-// checks in deploy/database-qualification.
+// get grants. The immutable ProfileConfigMap is pinned by UID. It contains
+// profile.json for an exact Environment or installation-profile.json for the
+// installed prt-cnpg controller. The installation operator enrolls the guard
+// only after the native checks in deploy/database-qualification.
 type CNPGQualificationProfileConfig struct {
 	Origin, CAFile   string
+	RootCAs          *x509.CertPool
 	ServerSPKISHA256 [sha256.Size]byte
 	Timeout          time.Duration
 	Credentials      func(context.Context) (string, error)
@@ -84,16 +86,9 @@ func NewCNPGQualificationProfileReader(cfg CNPGQualificationProfileConfig) (*CNP
 	if err != nil {
 		return nil, dborderowner.ErrInvalid
 	}
-	transport, err := ioriclient.NewSingleExchangeTransport(cfg.CAFile)
+	transport, err := dbordereffect.NewCNPGKubernetesTransport(cfg.CAFile, cfg.RootCAs, cfg.ServerSPKISHA256)
 	if err != nil {
 		return nil, dborderowner.ErrInvalid
-	}
-	transport.TLSClientConfig.VerifyConnection = func(connection tls.ConnectionState) error {
-		if len(connection.PeerCertificates) == 0 ||
-			sha256.Sum256(connection.PeerCertificates[0].RawSubjectPublicKeyInfo) != cfg.ServerSPKISHA256 {
-			return dborderowner.ErrDenied
-		}
-		return nil
 	}
 	// Reuse the authenticated connection for the named read-only GETs.
 	transport.DisableKeepAlives = false
@@ -189,18 +184,28 @@ func (r *CNPGQualificationProfileReader) Read(ctx context.Context) (dbordereffec
 	if err != nil {
 		return empty, err
 	}
-	profile, err := qualificationProfile(configMap)
+	profile, installationProfile, err := qualificationProfile(configMap)
 	if err != nil {
 		return empty, err
 	}
 	writerNamespace, writer, writerOK := dbordereffect.CNPGWriterServiceAccount(ns, profile.Writer)
+	if installationProfile {
+		if ns != "prt-cnpg" || profile.Namespace != (dbordereffect.NamespaceTarget{}) ||
+			profile.Writer != (dbordereffect.WriterIdentity{}) || profile.AccountCA != (dbordereffect.CNPGAccountCAEnrollment{}) {
+			return empty, dborderowner.ErrDenied
+		}
+		writerNamespace, writer, writerOK = "prt-iori", "iori-controller", true
+		profile.Namespace = cfg.Namespace
+		profile.Writer.Username = "system:serviceaccount:" + writerNamespace + ":" + writer
+	}
 	actor, _ := qualificationServiceAccount(ns, cfg.Actor)
 	if profile.Namespace != cfg.Namespace || !writerOK || profile.Writer.Username == cfg.Actor.Username || profile.Writer.UID == cfg.Actor.UID {
 		return empty, dborderowner.ErrDenied
 	}
+	writerAccount := qualificationResource{"v1", "ServiceAccount", "serviceaccounts", writerNamespace, writer, profile.Writer.UID}
 	resources := []qualificationResource{
 		{"v1", "ServiceAccount", "serviceaccounts", ns, actor, cfg.Actor.UID},
-		{"v1", "ServiceAccount", "serviceaccounts", writerNamespace, writer, profile.Writer.UID},
+		writerAccount,
 		{qualificationAdmission, "ValidatingAdmissionPolicyBinding", "validatingadmissionpolicybindings", "", cfg.GuardName, ""},
 		{qualificationRBAC, "Role", "roles", ns, cfg.GuardName, ""},
 		{qualificationRBAC, "RoleBinding", "rolebindings", ns, cfg.GuardName, ""},
@@ -220,6 +225,12 @@ func (r *CNPGQualificationProfileReader) Read(ctx context.Context) (dbordereffec
 		observed, err := read(resource)
 		if err != nil {
 			return empty, err
+		}
+		if resource == writerAccount && installationProfile {
+			profile.Writer.UID = observed.Metadata.UID
+			if profile.Writer.UID == cfg.Actor.UID || profile.Writer.UID == cfg.Namespace.NamespaceUID {
+				return empty, dborderowner.ErrDenied
+			}
 		}
 		switch resource.kind {
 		case "ValidatingAdmissionPolicyBinding":
@@ -372,7 +383,7 @@ func recordQualificationResource(hash io.Writer, resource qualificationResource,
 	}{resource.path(), resource.kind, observation.Metadata.UID, version, observation.Metadata.Labels, observation.Material})
 }
 
-func qualificationProfile(configMap qualificationObservation) (dbordereffect.CNPGOrderPlanProfile, error) {
+func qualificationProfile(configMap qualificationObservation) (dbordereffect.CNPGOrderPlanProfile, bool, error) {
 	var profile dbordereffect.CNPGOrderPlanProfile
 	var immutable bool
 	var binaryData map[string]json.RawMessage
@@ -380,18 +391,22 @@ func qualificationProfile(configMap qualificationObservation) (dbordereffect.CNP
 	if json.Unmarshal(configMap.Material["immutable"], &immutable) != nil || !immutable ||
 		(len(configMap.Material["binaryData"]) > 0 && json.Unmarshal(configMap.Material["binaryData"], &binaryData) != nil) ||
 		len(binaryData) != 0 || json.Unmarshal(configMap.Material["data"], &data) != nil || len(data) != 1 {
-		return profile, dborderowner.ErrDenied
+		return profile, false, dborderowner.ErrDenied
 	}
-	raw, err := jcs.Transform([]byte(data["profile.json"]))
+	settings, installation := data["installation-profile.json"]
+	if !installation {
+		settings = data["profile.json"]
+	}
+	raw, err := jcs.Transform([]byte(settings))
 	if err != nil || len(raw) == 0 || len(raw) > 16<<10 || raw[0] != '{' {
-		return profile, dborderowner.ErrDenied
+		return profile, false, dborderowner.ErrDenied
 	}
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&profile); err != nil {
-		return dbordereffect.CNPGOrderPlanProfile{}, dborderowner.ErrDenied
+		return dbordereffect.CNPGOrderPlanProfile{}, false, dborderowner.ErrDenied
 	}
-	return profile, nil
+	return profile, installation, nil
 }
 
 func activeQualificationNamespace(observed qualificationObservation) bool {

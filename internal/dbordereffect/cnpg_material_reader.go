@@ -24,6 +24,7 @@ const cnpgMaterialAPIVersion = cnpgGroup + "/" + cnpgVersion
 type CNPGMaterialReaderConfig struct {
 	APIServer   CNPGWriterGuardAPIServer
 	CAFile      string
+	RootCAs     *x509.CertPool
 	Timeout     time.Duration
 	Target      CNPGMaterialQuery
 	Reader      WriterIdentity
@@ -50,7 +51,7 @@ func NewCNPGMaterialReader(cfg CNPGMaterialReaderConfig) (*CNPGMaterialReader, e
 			return nil, dborderowner.ErrInvalid
 		}
 	}
-	client, err := cnpgWriterGuardClient(cfg.APIServer, cfg.CAFile)
+	client, err := cnpgWriterGuardClient(cfg.APIServer, cfg.CAFile, cfg.RootCAs)
 	if err != nil {
 		return nil, dborderowner.ErrInvalid
 	}

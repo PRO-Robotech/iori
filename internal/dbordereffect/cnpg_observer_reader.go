@@ -38,7 +38,7 @@ func NewCNPGCreateItemReader(cfg CNPGCreateItemReaderConfig) (ReadCNPGCreateItem
 		return nil, dborderowner.ErrInvalid
 	}
 	server := cfg.Guard.APIServer()
-	client, err := cnpgWriterGuardClient(server, cfg.Writer.CAFile)
+	client, err := cnpgWriterGuardClient(server, cfg.Writer.CAFile, cfg.Writer.RootCAs)
 	if err != nil {
 		return nil, err
 	}

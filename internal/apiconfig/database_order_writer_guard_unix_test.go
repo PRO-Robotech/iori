@@ -14,6 +14,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -28,6 +29,16 @@ import (
 func TestNativeDatabaseOrderRuntimeLoadsWriterGuard(t *testing.T) {
 	dir := protectedFixtureDir(t)
 	writer := databaseOrderGuardWriter(t, dir)
+	projection := filepath.Join(dir, testGeneration)
+	if err := os.Mkdir(projection, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(writer.CAFile, filepath.Join(projection, "kubernetes-ca.crt")); err != nil {
+		t.Fatal(err)
+	}
+	link(t, testGeneration, filepath.Join(dir, "..data"))
+	writer.CAFile = filepath.Join(dir, "kubernetes-ca.crt")
+	link(t, "..data/kubernetes-ca.crt", writer.CAFile)
 	cnpg := dborderbridge.NativeCNPGAuthorities{
 		Writer: writer, Observer: dbordereffect.CNPGCreateObserverConfig{WebhookName: "create.iori.example"},
 	}

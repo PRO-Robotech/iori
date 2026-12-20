@@ -167,7 +167,7 @@ func (w *loadedAssignmentInstallationWorkload) databaseOrderOwnerRuntime(ctx con
 	runtime := session.Runtime
 	owner := &runtime.Owner
 	if runtime.Admission != (ControllerListener{}) || runtime.Provider != nil || owner.Database != nil || owner.WAL != nil ||
-		owner.CNPG.Writer.Credentials != nil || owner.CNPG.Writer.VerifyNamespace != nil {
+		owner.CNPG.Writer.Credentials != nil || owner.CNPG.Writer.VerifyNamespace != nil || owner.CNPG.Writer.RootCAs != nil {
 		return empty, dborderowner.ErrInvalid
 	}
 	if ctx == nil || ctx.Err() != nil || !time.Now().Before(session.ValidUntil) ||
@@ -225,6 +225,10 @@ func (w *loadedAssignmentInstallationWorkload) databaseOrderOwnerRuntime(ctx con
 	}
 	owner.WAL = assignmentDatabaseSessionWAL{live: w.embedded.wal, enrolled: session.Approval}
 	owner.InstallationWorkload = installation.Workload
+	owner.CNPG.Writer.RootCAs, err = LoadRoots(writer.CAFile)
+	if err != nil {
+		return empty, dborderowner.ErrUnavailable
+	}
 	owner.CNPG.Writer.VerifyNamespace = func(read context.Context, asked dbordereffect.NamespaceTarget) error {
 		if asked != namespace || read == nil || read.Err() != nil || ctx.Err() != nil {
 			return dborderowner.ErrDenied

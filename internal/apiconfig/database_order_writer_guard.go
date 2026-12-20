@@ -76,9 +76,13 @@ func loadNativeCNPGWriterGuard(path string, cnpg dborderbridge.NativeCNPGAuthori
 	}
 	token := effectTokenFile(cfg.ReadTokenFile, true)
 	webhook := cnpg.Observer.WebhookName
+	roots, err := LoadRoots(writer.CAFile)
+	if err != nil {
+		return nil, dborderowner.ErrUnavailable
+	}
 	readVWC, err := dbordereffect.NewCNPGWriterGuardVWCReader(dbordereffect.CNPGWriterGuardVWCReaderConfig{
 		Query:  dbordereffect.CNPGWriterGuardVWCQuery{APIServer: server, Name: cfg.VWCName, WebhookName: webhook},
-		CAFile: writer.CAFile, Timeout: cfg.Timeout.Value(),
+		CAFile: writer.CAFile, RootCAs: roots, Timeout: cfg.Timeout.Value(),
 		Credentials: func(ctx context.Context, _ dbordereffect.CNPGWriterGuardAPIServer) (string, error) {
 			return token(ctx)
 		},
