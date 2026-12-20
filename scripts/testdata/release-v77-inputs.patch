@@ -1188,6 +1188,25 @@ index c4c435b68a9a76bd11bf507309eedbf3cb98e864..57cd5e7b57de353800b0c3c5aefe4847
       "timeout" "25s" "endpoint" (dict "serviceNamespace" "prt-iori" "serviceName" "iori-controller-native-create" "servicePort" 443)
       "qualifier" (dict "username" $kubernetes.qualifierUsername "uid" $kubernetes.qualifierUid)
       "vwcReadTokenFile" "/var/run/iori/cnpg-native/webhook-inventory.token" "leasePublicKey" (get $pub.data "lease.ed25519") "kind" $kind -}}
+diff --git a/deploy/iori/templates/_kind-cnpg-qualification-runtime.tpl b/deploy/iori/templates/_kind-cnpg-qualification-runtime.tpl
+index cb2261bc0764f891b6e6c491ad98a68a5c34017f..ad23dc98b3e05f7ff60779969446b5e03dca0d34 100644
+--- a/deploy/iori/templates/_kind-cnpg-qualification-runtime.tpl
++++ b/deploy/iori/templates/_kind-cnpg-qualification-runtime.tpl
+@@ -44,5 +44,13 @@
+       "wal" $wal "walPeerSpkiSha256" "@iori-public:wal-server.spki.sha256" "read" $read
+       "caller" (dict "peerUri" "spiffe://iori-kind.local/database-workload/verifier" "peerSpkiSha256" "@iori-public:verifier.spki.sha256")
+       "captureSeedFile" (printf "%s/capture.key" $tls) "dryRunTokenFile" (printf "%s/qualifier/token" $mount) -}}
+-{{- dict "cnpg.json" $cnpg "capture.json" ($capture | mustToJson) | mustToJson -}}
++{{- $profiles := dict "cnpg.json" $cnpg "capture.json" ($capture | mustToJson) -}}
++{{- if include "iori.kindMigrationBrokerCustody" . -}}
++  {{- $pins := include "iori.databaseOpenBaoV2EndpointPins" . | mustFromJson -}}
++  {{- $_ := set $profiles "migration-broker.json" (dict "version" 1
++           "recipientUid" .Values.databaseOrder.nativeEnrollment.kubernetes.qualifierUid
++           "openBaoServerSpkiSha256" (get $pins "openbao-server.spki.sha256") | mustToJson) -}}
++  {{- $_ := set $profiles "migration-openbao-ca.crt" (include "iori.trust.pem" "openbao-server.ca.crt") -}}
++{{- end -}}
++{{- $profiles | mustToJson -}}
+ {{- end -}}
 diff --git a/deploy/iori/templates/_kind-cnpg-tenant-tls.tpl b/deploy/iori/templates/_kind-cnpg-tenant-tls.tpl
 index bb85c8e660090e9a9c75f18ac4aff687df7b69d3..1012c57f5479b841477c65d984cd3dba0e23357f 100644
 --- a/deploy/iori/templates/_kind-cnpg-tenant-tls.tpl
@@ -1211,10 +1230,32 @@ index bb85c8e660090e9a9c75f18ac4aff687df7b69d3..1012c57f5479b841477c65d984cd3dba
  apiVersion: rbac.authorization.k8s.io/v1
  kind: ClusterRole
 diff --git a/deploy/iori/templates/_kind-native-database.tpl b/deploy/iori/templates/_kind-native-database.tpl
-index 6e26f68dcdb52c23737f2362c20fe440fdf7c430..44e3dcea4c5517f4b9d74c4a78363955fdc2a80d 100644
+index 6e26f68dcdb52c23737f2362c20fe440fdf7c430..2cc06e0da713a08583ced2b42cd0e0d9ea6af5cb 100644
 --- a/deploy/iori/templates/_kind-native-database.tpl
 +++ b/deploy/iori/templates/_kind-native-database.tpl
-@@ -76,7 +76,17 @@ data:
+@@ -25,6 +25,21 @@ immutable: true
+ data:
+   {{- include "iori.kindCNPGQualificationCaptureProfiles" . | mustFromJson | toYaml | nindent 2 }}
+ {{ include "iori.cnpgTenantTLSGuard" . }}
++{{- if include "iori.kindMigrationBrokerCustody" . }}
++---
++apiVersion: rbac.authorization.k8s.io/v1
++kind: Role
++metadata: {name: iori-cnpg-migration-approval-public, namespace: prt-iori}
++rules:
++  - {apiGroups: [""], resources: [configmaps], resourceNames: [iori-certificates-public], verbs: [get]}
++---
++apiVersion: rbac.authorization.k8s.io/v1
++kind: RoleBinding
++metadata: {name: iori-cnpg-migration-approval-public, namespace: prt-iori}
++roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: iori-cnpg-migration-approval-public}
++subjects:
++  - {kind: ServiceAccount, name: iori-cnpg-qualification-capture, namespace: prt-cnpg}
++{{- end }}
+ {{- end -}}
+ {{- end -}}
+
+@@ -76,7 +91,17 @@ data:
  {{- end -}}
  {{- $_ := set $kube "serverCA" (include "iori.cnpgServerCA" (dict "uid" $uid) | mustFromJson) -}}
  {{- $_ := mergeOverwrite $kube (dict "origin" $apiOrigin "serverSpkiSha256" $api.spkiSha256 "clusterId" "iori-kind" "timeout" "3s") -}}
@@ -1233,7 +1274,7 @@ index 6e26f68dcdb52c23737f2362c20fe440fdf7c430..44e3dcea4c5517f4b9d74c4a78363955
  {{- end -}}
 
  {{- define "iori.kindNativeCNPGProfile" -}}
-@@ -84,8 +94,12 @@ data:
+@@ -84,8 +109,12 @@ data:
  {{- $kube := mergeOverwrite (deepCopy $enrolled.kubernetes) (dict "caFile" .caFile "readTokenFile" .tokenFile) -}}
  {{- $profile := dict "version" 1 "kubernetes" $kube "webhookName" $enrolled.webhookName
                       "approvalPublicKeyFile" .approvalFile "approvedDirectory" .approvedDirectory -}}
@@ -15637,10 +15678,25 @@ index 6ec4a35e37729494fc2fdeb1a00ca8c63c22715a..4457133694cab89da7980219265d2882
  apiVersion: rbac.authorization.k8s.io/v1
  kind: RoleBinding
 diff --git a/deploy/platform/cnpg/templates/cnpg-kind-audit.yaml b/deploy/platform/cnpg/templates/cnpg-kind-audit.yaml
-index b937ed3b74c5be258974008f89bed1694141fd72..05b0309923eb1633f0684c7b4848d60e728a458c 100644
+index b937ed3b74c5be258974008f89bed1694141fd72..f78868b4695af6eafc4818bd25821666b07f3763 100644
 --- a/deploy/platform/cnpg/templates/cnpg-kind-audit.yaml
 +++ b/deploy/platform/cnpg/templates/cnpg-kind-audit.yaml
-@@ -205,7 +205,7 @@ spec:
+@@ -192,6 +192,14 @@ spec:
+           ports:
+             - {name: reader, containerPort: 18447}
+             - {name: ops, containerPort: 18081}
++          {{- if $managed.migrationBrokerCustody }}
++          env:
++            - {name: IORI_NATIVE_MIGRATION_BROKER, value: "true"}
++            - name: IORI_CONTROLLER_POD_NAME
++              valueFrom: {fieldRef: {fieldPath: metadata.name}}
++            - name: IORI_CONTROLLER_POD_UID
++              valueFrom: {fieldRef: {fieldPath: metadata.uid}}
++          {{- end }}
+           readinessProbe:
+             httpGet: {path: /readyz, port: ops}
+             timeoutSeconds: 2
+@@ -205,7 +213,7 @@ spec:
              - {name: audit-events, mountPath: /var/log/iori-cnpg-audit/private, readOnly: true}
              - {name: apiserver-cert, mountPath: /etc/kubernetes/pki/apiserver.crt, readOnly: true}
              - {name: audit-policy, mountPath: /etc/kubernetes/iori-registry/cnpg-audit-policy.yaml, readOnly: true}
@@ -15649,7 +15705,32 @@ index b937ed3b74c5be258974008f89bed1694141fd72..05b0309923eb1633f0684c7b4848d60e
              - {name: {{ $path }}, mountPath: {{ printf "%s/%s" $mount $path | quote }}, readOnly: true}
              {{- end }}
        volumes:
-@@ -276,6 +276,16 @@ spec:
+@@ -247,6 +255,9 @@ spec:
+             sources:
+               - serviceAccountToken: {path: token, expirationSeconds: 600}
+               - serviceAccountToken: {path: profile-reader.token, expirationSeconds: 600}
++              {{- if $managed.migrationBrokerCustody }}
++              - serviceAccountToken: {path: migration-holder.token, expirationSeconds: 600, audience: "iori://kind/cnpg-migration-holder"}
++              {{- end }}
+               - configMap:
+                   name: kube-root-ca.crt
+                   items: [{key: ca.crt, path: ca.crt}]
+@@ -257,7 +268,13 @@ spec:
+               - configMap:
+                   name: iori-cnpg-qualification-runtime
+                   optional: true
+-                  items: [{key: cnpg.json, path: cnpg.json}, {key: capture.json, path: capture.json}]
++                  items:
++                    - {key: cnpg.json, path: cnpg.json}
++                    - {key: capture.json, path: capture.json}
++                    {{- if $managed.migrationBrokerCustody }}
++                    - {key: migration-broker.json, path: migration-broker.json}
++                    - {key: migration-openbao-ca.crt, path: migration-openbao-ca.crt}
++                    {{- end }}
+               - configMap:
+                   name: {{ $public }}
+                   optional: true
+@@ -276,6 +293,16 @@ spec:
                      {{- range $peer := list "reader" "verifier" "target-server" "wal-server" }}
                      - {key: {{ $peer }}.spki.sha256, path: {{ $peer }}.spki.sha256}
                      {{- end }}
@@ -15666,7 +15747,7 @@ index b937ed3b74c5be258974008f89bed1694141fd72..05b0309923eb1633f0684c7b4848d60e
  ---
  apiVersion: networking.k8s.io/v1
  kind: NetworkPolicy
-@@ -322,10 +332,4 @@ spec:
+@@ -322,10 +349,4 @@ spec:
            podSelector:
              matchLabels: {cnpg.io/cluster: iori-postgres}
        ports: [{protocol: TCP, port: 5432}]
@@ -17850,7 +17931,7 @@ index da119890bc805fe5e89cddbde4510c52419a2d3c..a6abb623ebab6eb5bb6c09849df28429
    failurePolicy: Fail
    matchConstraints:
 diff --git a/deploy/platform/openbao/templates/database-native-audit.yaml b/deploy/platform/openbao/templates/database-native-audit.yaml
-index 408b40851c5e3e5906dfbde4327261c2f872b014..20b8e9933ee2c3f3c94961b74a320f5b1fc3b7a4 100644
+index 408b40851c5e3e5906dfbde4327261c2f872b014..47535b2350c3a95c362238abe0f301ddd16057e8 100644
 --- a/deploy/platform/openbao/templates/database-native-audit.yaml
 +++ b/deploy/platform/openbao/templates/database-native-audit.yaml
 @@ -4,8 +4,11 @@ kind: ConfigMap
@@ -17874,17 +17955,34 @@ index 408b40851c5e3e5906dfbde4327261c2f872b014..20b8e9933ee2c3f3c94961b74a320f5b
  ---
  apiVersion: v1
  kind: Service
-@@ -55,10 +58,6 @@ spec:
-             matchLabels: {app.kubernetes.io/name: iori-controller, app.kubernetes.io/instance: iori-controller}
-       ports: [{protocol: TCP, port: 22443}]
-     - from:
--        - namespaceSelector:
--            matchLabels: {kubernetes.io/metadata.name: prt-iori}
--          podSelector:
--            matchLabels: {app.kubernetes.io/name: iori-d5-lease-key-initializer, app.kubernetes.io/instance: iori}
+@@ -43,6 +46,9 @@ kind: NetworkPolicy
+ metadata:
+   name: openbao-native-audit
+   namespace: prt-openbao
++  {{- if eq (dig "server" "extraEnvironmentVars" "IORI_NATIVE_MIGRATION_BROKER" "" .Values.openbao) "true" }}
++  annotations: {iori.pro-robotech.io/migration-broker-custody: "true"}
++  {{- end }}
+ spec:
+   podSelector:
+     matchLabels: {app.kubernetes.io/name: openbao, app.kubernetes.io/instance: openbao, component: server}
+@@ -58,10 +64,14 @@ spec:
          - namespaceSelector:
              matchLabels: {kubernetes.io/metadata.name: prt-iori}
            podSelector:
+-            matchLabels: {app.kubernetes.io/name: iori-d5-lease-key-initializer, app.kubernetes.io/instance: iori}
++            matchLabels: {app.kubernetes.io/name: iori-openbao-binding-lease, app.kubernetes.io/instance: iori}
++      ports: [{protocol: TCP, port: 8200}]
++    {{- if eq (dig "server" "extraEnvironmentVars" "IORI_NATIVE_MIGRATION_BROKER" "" .Values.openbao) "true" }}
++    - from:
+         - namespaceSelector:
+-            matchLabels: {kubernetes.io/metadata.name: prt-iori}
++            matchLabels: {kubernetes.io/metadata.name: prt-cnpg}
+           podSelector:
+-            matchLabels: {app.kubernetes.io/name: iori-openbao-binding-lease, app.kubernetes.io/instance: iori}
++            matchLabels: {app.kubernetes.io/name: iori-cnpg-qualification-capture, app.kubernetes.io/instance: cnpg}
+       ports: [{protocol: TCP, port: 8200}]
++    {{- end }}
+ {{- end -}}
 diff --git a/deploy/platform/openbao/templates/database-rbac-guard.yaml b/deploy/platform/openbao/templates/database-rbac-guard.yaml
 index 284eee036b454469d83eeb8721767aab402dfca7..90cbd57de56fbb4d4b28e2d4e673d5f153e5dbb5 100644
 --- a/deploy/platform/openbao/templates/database-rbac-guard.yaml
@@ -18280,7 +18378,7 @@ index aa60e888de5d4cea5a571774195d6941bb2e18a7..bf6a347304e809269bdac65b16ae537c
          - ipBlock: {cidr: {{ printf "%s/32" $apiBackend.address | quote }}}
        ports: [{port: {{ $apiBackend.port }}, protocol: TCP}]
 diff --git a/deploy/platform/openbao/templates/platform-controller.yaml b/deploy/platform/openbao/templates/platform-controller.yaml
-index ebb7f7e805f024ad9dd9a8e964350aa78ce18ff6..abda30d7f090bced415a4050d8782cf3d0a673c8 100644
+index ebb7f7e805f024ad9dd9a8e964350aa78ce18ff6..14d34b66e235add2925d5301c85a5908c6223e6c 100644
 --- a/deploy/platform/openbao/templates/platform-controller.yaml
 +++ b/deploy/platform/openbao/templates/platform-controller.yaml
 @@ -1,44 +1,20 @@
@@ -18321,9 +18419,9 @@ index ebb7f7e805f024ad9dd9a8e964350aa78ce18ff6..abda30d7f090bced415a4050d8782cf3
 +{{- $image := .Values.openbao.ioriAdapterImage -}}
 +{{- if not (and (kindIs "string" $image) (regexMatch `^[^@[:space:]]+/iori-adapter@sha256:[a-f0-9]{64}$` $image)) -}}
 +  {{- fail "openbao.ioriAdapterImage must be pinned by sha256 digest" -}}
- {{- end -}}
-+{{- $image -}}
 +{{- end -}}
++{{- $image -}}
+ {{- end -}}
 +
  {{- define "iori.platform.openbao.databaseV2AgentHCL" -}}
  log_level = "warn"
@@ -18347,13 +18445,17 @@ index ebb7f7e805f024ad9dd9a8e964350aa78ce18ff6..abda30d7f090bced415a4050d8782cf3
  }
  {{- $decode := `{{ $data := .Data.data }}{{ $raw := base64Decode $data.value }}{{ if or (ne (printf "%v" .Data.metadata.version) "1") .Data.metadata.destroyed .Data.metadata.deletion_time (ne (len $data) 1) (ne (len $raw) 32) (ne (base64Encode $raw) $data.value) }}{{ sprig_fail "invalid platform database signing key" }}{{ end }}{{ $raw }}` }}
  {{- range $purpose := list "grant" "enrollment-lease" }}
-@@ -68,47 +44,31 @@ template {
+@@ -68,47 +44,35 @@ template {
  {{- end -}}
  {{- $name := "openbao-platform-controller" -}}
  {{- $databaseV2 := eq (.Values.certificateProfile | default "iori-base") "iori-database" -}}
 -{{- $writerFence := include "iori.platform.openbao.cnpgWriterFence" . | mustFromJson -}}
 +{{- $nativeJobs := include "iori.openBaoNativeJobSigning" . -}}
 +{{- $migrationStage := and $databaseV2 $nativeJobs -}}
++{{- $migrationBroker := eq (dig "server" "extraEnvironmentVars" "IORI_NATIVE_MIGRATION_BROKER" "" .Values.openbao) "true" -}}
++{{- if and $migrationBroker (not $migrationStage) -}}
++  {{- fail "IORI_NATIVE_MIGRATION_BROKER requires the database migration stage profile" -}}
++{{- end -}}
 +{{- $migrationPort := 21444 -}}
 +{{- $migrationMount := "/var/run/iori/cnpg-migration-stage" -}}
  {{- $apiBackend := include "iori.platform.openbao.controlPlaneBackend" $name | mustFromJson -}}
@@ -18402,7 +18504,7 @@ index ebb7f7e805f024ad9dd9a8e964350aa78ce18ff6..abda30d7f090bced415a4050d8782cf3
  apiVersion: v1
  kind: ServiceAccount
  metadata:
-@@ -123,7 +83,7 @@ metadata:
+@@ -123,7 +87,7 @@ metadata:
  rules:
    - apiGroups: [""]
      resources: [namespaces]
@@ -18411,7 +18513,7 @@ index ebb7f7e805f024ad9dd9a8e964350aa78ce18ff6..abda30d7f090bced415a4050d8782cf3
      verbs: [get]
  ---
  apiVersion: rbac.authorization.k8s.io/v1
-@@ -175,7 +135,10 @@ spec:
+@@ -175,7 +139,10 @@ spec:
      metadata:
        labels: {{- toYaml $labels | nindent 8 }}
        annotations:
@@ -18423,7 +18525,7 @@ index ebb7f7e805f024ad9dd9a8e964350aa78ce18ff6..abda30d7f090bced415a4050d8782cf3
      spec:
        serviceAccountName: {{ $name }}
        automountServiceAccountToken: false
-@@ -187,59 +150,13 @@ spec:
+@@ -187,59 +154,13 @@ spec:
          fsGroup: {{ $uid }}
          seccompProfile:
            type: RuntimeDefault
@@ -18488,7 +18590,7 @@ index ebb7f7e805f024ad9dd9a8e964350aa78ce18ff6..abda30d7f090bced415a4050d8782cf3
          - name: controller
            image: {{ $image | quote }}
            imagePullPolicy: IfNotPresent
-@@ -248,12 +165,17 @@ spec:
+@@ -248,12 +169,17 @@ spec:
              - name: http
                containerPort: 8080
                protocol: TCP
@@ -18511,7 +18613,7 @@ index ebb7f7e805f024ad9dd9a8e964350aa78ce18ff6..abda30d7f090bced415a4050d8782cf3
            readinessProbe:
              httpGet:
                path: /readyz
-@@ -276,8 +198,11 @@ spec:
+@@ -276,8 +202,14 @@ spec:
            env:
              - name: IORI_CERTIFICATE_PROFILE
                value: {{ .Values.certificateProfile | quote }}
@@ -18519,13 +18621,16 @@ index ebb7f7e805f024ad9dd9a8e964350aa78ce18ff6..abda30d7f090bced415a4050d8782cf3
 -            - {name: IORI_CNPG_WRITER_FENCE_PROFILE, value: /var/run/iori/cnpg-writer-fence/profile.json}
 +            {{- if $nativeJobs }}
 +            - {name: IORI_NATIVE_JOBS, value: "true"}
++            {{- if $migrationBroker }}
++            - {name: IORI_NATIVE_MIGRATION_BROKER, value: "true"}
++            {{- end }}
 +            {{- end }}
 +            {{- if $migrationStage }}
 +            - {name: IORI_CNPG_MIGRATION_STAGE_PROFILE, value: {{ printf "%s/profile.json" $migrationMount | quote }}}
              {{- end }}
              - name: IORI_CONTROLLER_POD_NAME
                valueFrom: {fieldRef: {fieldPath: metadata.name}}
-@@ -286,43 +211,67 @@ spec:
+@@ -286,43 +218,71 @@ spec:
              {{- if $databaseV2 }}
              - {name: IORI_OPENBAO_DATABASE_CONTROLLER_PROFILE, value: /var/run/iori/database-v2/controller.json}
              - {name: IORI_OPENBAO_V2_AUTHORITY_PROFILE, value: /var/run/iori/database-v2/authority.json}
@@ -18606,10 +18711,14 @@ index ebb7f7e805f024ad9dd9a8e964350aa78ce18ff6..abda30d7f090bced415a4050d8782cf3
 +                  items: [{key: tls.crt, path: postgres-client.crt}, {key: tls.key, path: postgres-client.key}]
 +              - serviceAccountToken: {audience: "iori://kind/iori-db-migration-stage-issuer", expirationSeconds: 600, path: issuer-token}
 +              - serviceAccountToken: {audience: "iori://kind/iori-db-migration-stage-reader", expirationSeconds: 600, path: reader-token}
++              {{- if $migrationBroker }}
++              - serviceAccountToken: {audience: "iori://kind/iori-db-migration-holder-reader", expirationSeconds: 600, path: holder-reader-token}
++              - serviceAccountToken: {audience: "iori://kind/iori-db-migration-holder-writer", expirationSeconds: 600, path: holder-writer-token}
++              {{- end }}
          {{- end }}
          {{- if $databaseV2 }}
          - name: database-v2-agent-auth
-@@ -339,24 +288,28 @@ spec:
+@@ -339,24 +299,28 @@ spec:
                - configMap:
                    name: openbao-database-v2-runtime
                    optional: true
@@ -18639,7 +18748,7 @@ index ebb7f7e805f024ad9dd9a8e964350aa78ce18ff6..abda30d7f090bced415a4050d8782cf3
          {{- end }}
          - name: ca-api
            projected:
-@@ -390,51 +343,106 @@ spec:
+@@ -390,51 +354,106 @@ spec:
                    audience: "iori://kind/iori-database-pki-writer"
                    expirationSeconds: 600
                    path: writer-token
@@ -18764,7 +18873,7 @@ index ebb7f7e805f024ad9dd9a8e964350aa78ce18ff6..abda30d7f090bced415a4050d8782cf3
  ---
  apiVersion: v1
  kind: Service
-@@ -445,10 +453,7 @@ spec:
+@@ -445,10 +464,7 @@ spec:
    type: ClusterIP
    selector: {{- toYaml $labels | nindent 4 }}
    ports:
@@ -18776,7 +18885,7 @@ index ebb7f7e805f024ad9dd9a8e964350aa78ce18ff6..abda30d7f090bced415a4050d8782cf3
  {{- end }}
  ---
  apiVersion: networking.k8s.io/v1
-@@ -460,34 +465,52 @@ spec:
+@@ -460,34 +476,52 @@ spec:
    podSelector:
      matchLabels: {{- toYaml $labels | nindent 6 }}
    policyTypes: [Ingress, Egress]

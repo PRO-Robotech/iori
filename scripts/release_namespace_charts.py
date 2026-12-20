@@ -44,7 +44,8 @@ IORI_JOB_SQL = {
                  "20261220090000_kind_job_native_issuance_readback.sql"),
     "migration": ("20261220070000_job_migration_leases.sql", "20261220191000_job_migration_network.sql",
                   "20261220234000_job_migration_api_readback.sql",
-                  "20261220234100_job_migration_job_observations.sql"),
+                  "20261220234100_job_migration_job_observations.sql",
+                  "20261220234200_job_migration_broker_work.sql"),
     "pod-reader": ("20261220120000_kind_job_admitted_pod_readback.sql",),
 }
 V77_IORI_DATABASE_ORDER_SQL = (
