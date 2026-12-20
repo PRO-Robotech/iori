@@ -43,6 +43,7 @@ type kindPKIRole struct {
 	ip                         string
 	dualTLS                    bool
 	ed25519                    bool
+	proofCertificate           bool
 	codeSigning                bool
 	d5Pin                      bool
 	// The pinned Victoria webhook uses an RSA-2048 serving key.
@@ -72,6 +73,7 @@ var kindPKIRoles = [...]kindPKIRole{
 	{name: "iori-gateway-to-kaname-login-client", namespace: "prt-iori", authority: "kaname-login-edge", uri: "spiffe://kaname.local/ns/prt-kaname/sa/kacho-api-gateway"},
 	{name: "openbao-server", namespace: "prt-openbao", authority: "openbao-server", dns: []string{"openbao", "openbao.prt-openbao.svc", "openbao.prt-openbao.svc.cluster.local"}},
 	{name: "kaname-bootstrap-signer", namespace: "prt-kaname", authority: "kaname-bootstrap-signer", commonName: "kaname-bootstrap-signer"},
+	{name: "kaname-environment-withdrawal-receipt", namespace: "prt-kaname", authority: "iori-signing", commonName: "kaname-environment-withdrawal-receipt", ed25519: true, proofCertificate: true},
 	{name: "kaname-client", namespace: "prt-kaname", authority: "kaname-internal", uri: "spiffe://kaname.local/ns/prt-kaname/sa/kacho-kaname"},
 	{name: "kaname-mailbox", namespace: "prt-kaname", authority: "kaname-server", dns: []string{"kaname-mailbox", "kaname-mailbox.prt-kaname.svc", "kaname-mailbox.prt-kaname.svc.cluster.local"}},
 	{name: "kaname-registration-reader", namespace: "prt-iori", authority: "kaname-internal", uri: "spiffe://kaname.local/ns/prt-iori/sa/kacho-iori"},
@@ -112,6 +114,7 @@ var kindPKIRoles = [...]kindPKIRole{
 	{name: "envoy-rate-limit", namespace: "prt-envoy", authority: "envoy-control", dns: []string{"envoy-rate-limit", "envoy-rate-limit.prt-envoy", "envoy-rate-limit.prt-envoy.svc", "envoy-rate-limit.prt-envoy.svc.cluster.local"}, dualTLS: true},
 	{name: "public-gateway", namespace: "prt-envoy", authority: "public-gateway", dns: []string{"iori-api.prt-iori.svc.cluster.local", "iori-registration-login.prt-iori.svc.cluster.local", "iori-vault-portal.prt-iori.svc.cluster.local", "kaname.prt-kaname.svc.cluster.local"}},
 	{name: "api-route-proof", namespace: "prt-iori", authority: "iori-signing", commonName: "api-route-proof", ed25519: true},
+	{name: "iori-environment-withdrawal-permit", namespace: "prt-iori", authority: "iori-signing", commonName: "iori-environment-withdrawal-permit", ed25519: true, proofCertificate: true},
 	{name: "vault-projection-proof-signing", namespace: "prt-iori", authority: "iori-signing", commonName: "vault-projection-proof-signing", ed25519: true},
 	{name: "delivery-proof", namespace: "prt-iori", authority: "iori-signing", commonName: "delivery-proof", ed25519: true},
 	{name: "workload-owner", namespace: "prt-iori", authority: "iori-signing", commonName: "workload-owner", ed25519: true},
@@ -171,6 +174,7 @@ var ioriBaseCertificateRoles = [...]string{
 	"iori-api-to-proxy-client",
 	"iori-controller-to-postgres-client",
 	"iori-controller-to-proxy-client",
+	"iori-environment-withdrawal-permit",
 	"iori-gateway-server",
 	"iori-gateway-to-kaname-client",
 	"iori-gateway-to-kaname-login-client",

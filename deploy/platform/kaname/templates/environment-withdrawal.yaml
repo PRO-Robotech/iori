@@ -1,0 +1,11 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kaname-iori-environment-withdrawal
+  namespace: {{ .Release.Namespace | quote }}
+immutable: true
+data:
+  config.json: {{ dict "installation" "iori-mvp"
+                       "receiptCertificateFile" "/var/run/kaname/iori-environment-withdrawal/receipt.crt"
+                       "receiptKeyFile" "/var/run/kaname/iori-environment-withdrawal/receipt.key"
+                       "issuerCaFile" "/var/run/kaname/iori-environment-withdrawal/issuer.crt" | mustToJson | quote }}

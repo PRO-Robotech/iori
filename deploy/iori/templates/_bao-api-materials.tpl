@@ -46,7 +46,20 @@
 {{- if (.Values.kindApplication | default dict).enabled -}}
   {{- $_ := set $files "publisher-ca.crt" "application-publisher-server" -}}
 {{- end -}}
+{{- if (include "iori.apiEnvironmentWithdrawal" . | mustFromJson) -}}
+  {{- $_ := set $files "withdrawal-issuer.crt" "iori-signing" -}}
+{{- end -}}
 {{- $files | mustToJson -}}
+{{- end -}}
+
+{{- define "iori.apiEnvironmentWithdrawal" -}}
+{{- if and (.Values.kindApplication | default dict).enabled (include "iori.kindUnifiedWALInstallation" .) -}}
+  {{- dict "permitCertificateFile" "/var/run/iori/api/withdrawal-permit.crt"
+           "permitKeyFile" "/var/run/iori/api/withdrawal-permit.key"
+           "issuerCaFile" "/var/run/iori/api/withdrawal-issuer.crt" | mustToJson -}}
+{{- else -}}
+  {{- dict | mustToJson -}}
+{{- end -}}
 {{- end -}}
 
 {{- define "iori.apiD5Owner" -}}
@@ -66,6 +79,9 @@
 
 {{- define "iori.apiBaoLeaves" -}}
 {{- $leaves := dict "kaname-registration-reader" "kaname-registration-reader" "api-to-kaname" "iori-api-to-kaname-client" -}}
+{{- if (include "iori.apiEnvironmentWithdrawal" . | mustFromJson) -}}
+  {{- $_ := set $leaves "withdrawal-permit" "iori-environment-withdrawal-permit" -}}
+{{- end -}}
 {{- if include "iori.apiD5Owner" . -}}
   {{- $_ := set $leaves "d5-reference-api-client" "d5-reference-api-client" -}}
 {{- end -}}

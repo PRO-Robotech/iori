@@ -52,9 +52,11 @@ func (t Target) Valid() bool {
 
 type claims struct {
 	Target
-	IssuedAt    int64     `json:"iat"`
-	ExpiresAt   int64     `json:"exp"`
-	WithdrawnAt time.Time `json:"withdrawnAt"`
+	IssuedAt           int64     `json:"iat"`
+	ExpiresAt          int64     `json:"exp"`
+	WithdrawnAt        time.Time `json:"withdrawnAt"`
+	Certificate        string    `json:"certificate,omitempty"`
+	RegistrationClient string    `json:"registrationClientId,omitempty"`
 }
 
 type Proof struct {
@@ -64,10 +66,15 @@ type Proof struct {
 }
 
 func Sign(key ed25519.PrivateKey, kind string, target Target, withdrawnAt, now time.Time) (string, error) {
+	return sign(key, kind, target, withdrawnAt, now, "", "")
+}
+
+func sign(key ed25519.PrivateKey, kind string, target Target, withdrawnAt, now time.Time, certificate, client string) (string, error) {
 	if len(key) != ed25519.PrivateKeySize || !target.Valid() || !validKind(kind, withdrawnAt, now) {
 		return "", ErrInvalid
 	}
-	body := claims{Target: target, IssuedAt: now.Unix(), ExpiresAt: now.Add(Lifetime).Unix(), WithdrawnAt: withdrawnAt}
+	body := claims{Target: target, IssuedAt: now.Unix(), ExpiresAt: now.Add(Lifetime).Unix(), WithdrawnAt: withdrawnAt,
+		Certificate: certificate, RegistrationClient: client}
 	proof, err := jwsv1.Sign(key, kind, keyID(key.Public().(ed25519.PublicKey)), body)
 	if err != nil {
 		return "", ErrInvalid
@@ -76,18 +83,28 @@ func Sign(key ed25519.PrivateKey, kind string, target Target, withdrawnAt, now t
 }
 
 func Verify(key ed25519.PublicKey, kind, raw string, now time.Time) (Proof, error) {
-	if len(key) != ed25519.PublicKeySize {
+	c, wire, ok := decode(kind, raw, now)
+	if !ok || c.Certificate != "" || c.RegistrationClient != "" || !validSignature(key, wire) {
 		return Proof{}, ErrInvalid
 	}
+	return c.proof(), nil
+}
+
+func decode(kind, raw string, now time.Time) (claims, jwsv1.Compact, bool) {
 	var c claims
-	proof, ok := jwsv1.Decode(raw, kind, &c)
-	if !ok || proof.KeyID != keyID(key) || !ed25519.Verify(key, proof.SigningInput, proof.Signature) ||
-		!c.Valid() || !validKind(kind, c.WithdrawnAt, now) ||
-		c.IssuedAt <= 0 || c.IssuedAt > now.Add(2*time.Second).Unix() ||
-		c.ExpiresAt-c.IssuedAt != int64(Lifetime/time.Second) || c.ExpiresAt <= now.Unix() {
-		return Proof{}, ErrInvalid
-	}
-	return Proof{Target: c.Target, WithdrawnAt: c.WithdrawnAt, Deadline: time.Unix(c.ExpiresAt, 0).UTC()}, nil
+	wire, ok := jwsv1.Decode(raw, kind, &c)
+	return c, wire, ok && c.Valid() && validKind(kind, c.WithdrawnAt, now) &&
+		c.IssuedAt > 0 && c.IssuedAt <= now.Add(2*time.Second).Unix() &&
+		c.ExpiresAt-c.IssuedAt == int64(Lifetime/time.Second) && c.ExpiresAt > now.Unix()
+}
+
+func validSignature(key ed25519.PublicKey, wire jwsv1.Compact) bool {
+	return len(key) == ed25519.PublicKeySize && wire.KeyID == keyID(key) &&
+		ed25519.Verify(key, wire.SigningInput, wire.Signature)
+}
+
+func (c claims) proof() Proof {
+	return Proof{Target: c.Target, WithdrawnAt: c.WithdrawnAt, Deadline: time.Unix(c.ExpiresAt, 0).UTC()}
 }
 
 func validKind(kind string, withdrawnAt, now time.Time) bool {

@@ -32,6 +32,7 @@ type EnvironmentWithdrawalConfig struct {
 	Installation           string
 	PermitSigningKey       ed25519.PrivateKey
 	ReceiptVerificationKey ed25519.PublicKey
+	Installed              *envwithdrawal.InstalledAuthority
 }
 
 type environmentWithdrawal struct {
@@ -42,9 +43,7 @@ type environmentWithdrawal struct {
 
 func (s *Service) WithEnvironmentWithdrawal(repo EnvironmentWithdrawalRepository, cfg EnvironmentWithdrawalConfig) (*Service, error) {
 	if repo == nil || s.statuses == nil || s.reservations == nil ||
-		!jwsv1.ValidID(cfg.Installation) || len(cfg.PermitSigningKey) != ed25519.PrivateKeySize ||
-		len(cfg.ReceiptVerificationKey) != ed25519.PublicKeySize ||
-		bytes.Equal(cfg.PermitSigningKey.Public().(ed25519.PublicKey), cfg.ReceiptVerificationKey) {
+		!jwsv1.ValidID(cfg.Installation) || !cfg.validAuthority() {
 		return nil, errors.New("environment withdrawal needs a scoped repository, live status and two separate authority keys")
 	}
 	verifier, ok := s.statuses.evidence.(statusevidence.CurrentSuspensionVerifier)
@@ -56,6 +55,28 @@ func (s *Service) WithEnvironmentWithdrawal(repo EnvironmentWithdrawalRepository
 	enabled := *s
 	enabled.withdrawal = &environmentWithdrawal{EnvironmentWithdrawalConfig: cfg, repo: repo, verifier: verifier}
 	return &enabled, nil
+}
+
+func (c EnvironmentWithdrawalConfig) validAuthority() bool {
+	if c.Installed != nil {
+		return len(c.PermitSigningKey) == 0 && len(c.ReceiptVerificationKey) == 0
+	}
+	return len(c.PermitSigningKey) == ed25519.PrivateKeySize && len(c.ReceiptVerificationKey) == ed25519.PublicKeySize &&
+		!bytes.Equal(c.PermitSigningKey.Public().(ed25519.PublicKey), c.ReceiptVerificationKey)
+}
+
+func (c EnvironmentWithdrawalConfig) signPermit(target envwithdrawal.Target, now time.Time) (string, error) {
+	if c.Installed != nil {
+		return c.Installed.SignPermit(target, now)
+	}
+	return envwithdrawal.Sign(c.PermitSigningKey, envwithdrawal.Intent, target, time.Time{}, now)
+}
+
+func (c EnvironmentWithdrawalConfig) verifyReceipt(raw string, now time.Time) (envwithdrawal.Proof, error) {
+	if c.Installed != nil {
+		return c.Installed.VerifyReceipt(raw, now)
+	}
+	return envwithdrawal.Verify(c.ReceiptVerificationKey, envwithdrawal.Receipt, raw, now)
 }
 
 func (s *Service) EnvironmentWithdrawalEnabled() bool { return s.withdrawal != nil }
@@ -115,8 +136,7 @@ func (s *Service) PrepareDeletion(ctx context.Context, request *ioriv1.PrepareEn
 		AccountId: address.AccountID, ProjectId: address.ProjectID, ApplicationId: address.ApplicationID, EnvironmentId: address.EnvironmentID},
 		Revision: revision, OperationId: intent.OperationID, Completed: intent.WithdrawnAt != nil}
 	if !prepared.Completed {
-		prepared.WithdrawalPermit, err = envwithdrawal.Sign(s.withdrawal.PermitSigningKey, envwithdrawal.Intent,
-			s.withdrawal.target(intent), time.Time{}, time.Now())
+		prepared.WithdrawalPermit, err = s.withdrawal.signPermit(s.withdrawal.target(intent), time.Now())
 		if err != nil {
 			return nil, apierror.Dependency()
 		}
@@ -206,8 +226,7 @@ func (s *Service) CompleteDeletion(ctx context.Context, request *ioriv1.Complete
 	if err := matchWithdrawalIntent(intent, caller, revision); err != nil {
 		return nil, err
 	}
-	proof, err := envwithdrawal.Verify(s.withdrawal.ReceiptVerificationKey, envwithdrawal.Receipt,
-		input.GetWithdrawalReceipt(), time.Now())
+	proof, err := s.withdrawal.verifyReceipt(input.GetWithdrawalReceipt(), time.Now())
 	if err != nil || proof.Target != s.withdrawal.target(intent) || proof.WithdrawnAt.Before(intent.PreparedAt) {
 		return nil, environmentWithdrawalError(store.ErrRetirementWithdrawal)
 	}

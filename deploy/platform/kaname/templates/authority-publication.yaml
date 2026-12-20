@@ -63,7 +63,7 @@ subjects:
   - {kind: ServiceAccount, name: {{ $serviceAccount }}, namespace: {{ .Release.Namespace }}}
 ---
 {{- $installation := dict "root" . "annotations" $annotations "serviceAccount" $serviceAccount
-    "adapterImage" .Values.adapterImage "kindIdentity" true -}}
+    "adapterImage" .Values.adapterImage "kindIdentity" true "environmentWithdrawal" true -}}
 {{- $subchart := required "the standalone Kaname chart dependency is required" .Subcharts.kaname -}}
 {{- $template := dict "BasePath" (printf "%s/charts/kaname/templates" (trimSuffix "/templates" .Template.BasePath)) -}}
 {{ include "kaname-installation.apiDeployment" (merge (dict "Installation" $installation "Template" $template) $subchart) | nindent 0 }}

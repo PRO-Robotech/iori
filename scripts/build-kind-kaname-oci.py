@@ -28,7 +28,7 @@ REVISION = "f564026b1a9776b19a08a781a6ddbbd8fe239764"
 PATCH = Path(__file__).resolve().parent.parent / (
     "deploy/kind-mvp/prerequisites/kaname-runtime/patches/openbao-private-material.patch"
 )
-PATCH_DIGEST = "sha256:4a25a028b8af5b398ae35463b514ada0e0c556da95ee9da5169941a473ad26e3"
+PATCH_DIGEST = "sha256:50024ebab7b39bc8727b1cbdbc2d03601565ab6927086f7847b7fcfdf8556e85"
 PATCH_LABEL = "io.iori.kaname.patch.digest"
 TOTP_MIGRATION = b"internal/migrations/20261216120000_totp_seed_generations_in_bao.sql"
 MAIL_MIGRATION = b"internal/migrations/20261217120000_mail_code_references.sql"
@@ -67,6 +67,7 @@ ENVIRONMENT_WITHDRAWAL_FILES = frozenset({
     b"cmd/kaname/iori_environment_withdrawal.go",
     b"internal/apps/kaname/api/child_registration/iori_withdrawal.go",
     b"internal/repo/kaname/pg/iori_environment_withdrawal.go",
+    b"internal/ioriwithdrawal/certificates.go",
     b"internal/ioriwithdrawal/config.go",
     b"internal/ioriwithdrawal/proof.go",
 })
@@ -283,7 +284,7 @@ def build_binaries(repository, go, scratch):
 
     # Keep the caller's local cache locations available for the offline build.
     go_env = {
-        **{name: os.environ[name] for name in ("HOME", "GOMODCACHE", "GOPATH", "GOCACHE", "XDG_CACHE_HOME")
+        **{name: os.environ[name] for name in ("HOME", "GOMODCACHE", "GOPATH", "GOCACHE", "GOMAXPROCS", "XDG_CACHE_HOME")
            if name in os.environ},
         "PATH": os.defpath,
         "LC_ALL": "C",

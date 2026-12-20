@@ -21191,7 +21191,7 @@ index 0000000..d6f389e
 +}
 diff --git a/internal/apps/kaname/api/child_registration/iori_withdrawal.go b/internal/apps/kaname/api/child_registration/iori_withdrawal.go
 new file mode 100644
-index 0000000..ad036d5
+index 0000000..84c49be
 --- /dev/null
 +++ b/internal/apps/kaname/api/child_registration/iori_withdrawal.go
 @@ -0,0 +1,75 @@
@@ -21238,12 +21238,12 @@ index 0000000..ad036d5
 +	}
 +	flow := h.ioriWithdrawal
 +	now := time.Now()
-+	if actor.Type != "user" || credential.ClientID != flow.cfg.RegistrationClient || !now.Before(credential.ExpiresAt) ||
++	if actor.Type != "user" || !now.Before(credential.ExpiresAt) ||
 +		req == nil || len(req.ProtoReflect().GetUnknown()) != 0 {
 +		return nil, authzguard.PermissionDenied()
 +	}
 +	permit, err := flow.cfg.VerifyPermit(req.GetPermit(), now)
-+	if err != nil || permit.Subject != "user:"+actor.ID || permit.Project != req.GetProjectId() ||
++	if err != nil || !flow.cfg.MatchesClient(permit, credential.ClientID) || permit.Subject != "user:"+actor.ID || permit.Project != req.GetProjectId() ||
 +		permit.Environment != req.GetEnvironmentId() {
 +		return nil, authzguard.PermissionDenied()
 +	}
@@ -21264,7 +21264,7 @@ index 0000000..ad036d5
 +	case err != nil:
 +		return nil, authzguard.AuthzBackendUnavailable()
 +	}
-+	wire, err := flow.cfg.SignReceipt(permit.Target, withdrawn, time.Now())
++	wire, err := flow.cfg.SignReceiptForPermit(permit, withdrawn, time.Now())
 +	if err != nil {
 +		return nil, authzguard.AuthzBackendUnavailable()
 +	}
@@ -21436,12 +21436,215 @@ index e493e75..ca4c7d0 100644
  )
  
  // CatalogDeclaration формирует владелец операции по тем же проверкам,
+diff --git a/internal/ioriwithdrawal/certificates.go b/internal/ioriwithdrawal/certificates.go
+new file mode 100644
+index 0000000..794c519
+--- /dev/null
++++ b/internal/ioriwithdrawal/certificates.go
+@@ -0,0 +1,92 @@
++// Copyright (c) PRO-Robotech
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++package ioriwithdrawal
++
++import (
++	"bytes"
++	"crypto/ed25519"
++	"crypto/tls"
++	"crypto/x509"
++	"encoding/pem"
++	"path/filepath"
++	"time"
++)
++
++const (
++	permitSignerRole  = "iori-environment-withdrawal-permit"
++	receiptSignerRole = "kaname-environment-withdrawal-receipt"
++)
++
++type installedCertificates struct {
++	certificate string
++	key         string
++	issuer      string
++}
++
++func newInstalledConfig(installation, certificate, key, issuer string) (*Config, error) {
++	if !identifier.MatchString(installation) || !filepath.IsAbs(certificate) || !filepath.IsAbs(key) || !filepath.IsAbs(issuer) {
++		return nil, ErrInvalid
++	}
++	profile := &installedCertificates{certificate: certificate, key: key, issuer: issuer}
++	private, _, err := profile.signer(time.Now())
++	if err != nil {
++		return nil, err
++	}
++	clear(private)
++	return &Config{Installation: installation, certificates: profile}, nil
++}
++
++func (p *installedCertificates) signer(now time.Time) (ed25519.PrivateKey, *x509.Certificate, error) {
++	certPEM, err := readFile(p.certificate, 8<<10, false)
++	if err != nil {
++		return nil, nil, ErrInvalid
++	}
++	keyPEM, err := readFile(p.key, 8<<10, true)
++	if err != nil {
++		return nil, nil, ErrInvalid
++	}
++	defer clear(keyPEM)
++	pair, err := tls.X509KeyPair(certPEM, keyPEM)
++	if err != nil || len(pair.Certificate) == 0 {
++		return nil, nil, ErrInvalid
++	}
++	key, ok := pair.PrivateKey.(ed25519.PrivateKey)
++	if !ok {
++		return nil, nil, ErrInvalid
++	}
++	leaf, err := p.authorizedLeaf(pair.Certificate[0], receiptSignerRole, now)
++	if err != nil {
++		clear(key)
++		return nil, nil, err
++	}
++	return key, leaf, nil
++}
++
++func (p *installedCertificates) authorizedLeaf(der []byte, role string, now time.Time) (*x509.Certificate, error) {
++	leaf, err := x509.ParseCertificate(der)
++	if err != nil || leaf.IsCA || !leaf.BasicConstraintsValid || leaf.Subject.CommonName != role ||
++		leaf.PublicKeyAlgorithm != x509.Ed25519 || leaf.KeyUsage != x509.KeyUsageDigitalSignature ||
++		len(leaf.ExtKeyUsage)+len(leaf.UnknownExtKeyUsage)+len(leaf.DNSNames)+len(leaf.IPAddresses)+len(leaf.URIs)+len(leaf.EmailAddresses) != 0 {
++		return nil, ErrInvalid
++	}
++	pemData, err := readFile(p.issuer, 8<<10, false)
++	if err != nil {
++		return nil, ErrInvalid
++	}
++	block, rest := pem.Decode(pemData)
++	if block == nil || block.Type != "CERTIFICATE" || len(block.Headers) != 0 || len(bytes.TrimSpace(rest)) != 0 {
++		return nil, ErrInvalid
++	}
++	issuer, err := x509.ParseCertificate(block.Bytes)
++	if err != nil || !issuer.IsCA || !issuer.BasicConstraintsValid || issuer.KeyUsage&x509.KeyUsageCertSign == 0 ||
++		!bytes.Equal(issuer.RawSubject, leaf.RawIssuer) {
++		return nil, ErrInvalid
++	}
++	roots := x509.NewCertPool()
++	roots.AddCert(issuer)
++	if _, err := leaf.Verify(x509.VerifyOptions{Roots: roots, CurrentTime: now, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageAny}}); err != nil {
++		return nil, ErrInvalid
++	}
++	return leaf, nil
++}
+diff --git a/internal/ioriwithdrawal/certificates_test.go b/internal/ioriwithdrawal/certificates_test.go
+new file mode 100644
+index 0000000..f03bfe3
+--- /dev/null
++++ b/internal/ioriwithdrawal/certificates_test.go
+@@ -0,0 +1,99 @@
++// Copyright (c) PRO-Robotech
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++package ioriwithdrawal
++
++import (
++	"crypto/ed25519"
++	"crypto/rand"
++	"crypto/x509"
++	"crypto/x509/pkix"
++	"encoding/json"
++	"encoding/pem"
++	"math/big"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/PRO-Robotech/corelib/ids"
++	"github.com/stretchr/testify/require"
++)
++
++func TestInstalledPermitBindsExactEnrollmentAndCertificateRole(t *testing.T) {
++	now := time.Now().UTC().Truncate(time.Second)
++	issuerTemplate := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "fixture-ca"},
++		NotBefore: now.Add(-time.Minute), NotAfter: now.Add(time.Hour), BasicConstraintsValid: true, IsCA: true, KeyUsage: x509.KeyUsageCertSign}
++	issuer, issuerKey := fixtureCertificate(t, issuerTemplate, nil, nil)
++	makeLeaf := func(role string, serial int64) (*x509.Certificate, ed25519.PrivateKey) {
++		template := &x509.Certificate{SerialNumber: big.NewInt(serial), Subject: pkix.Name{CommonName: role},
++			NotBefore: now.Add(-time.Minute), NotAfter: now.Add(time.Hour), BasicConstraintsValid: true, KeyUsage: x509.KeyUsageDigitalSignature}
++		return fixtureCertificate(t, template, issuer, issuerKey)
++	}
++	local, localKey := makeLeaf(receiptSignerRole, 2)
++	dir := t.TempDir()
++	certPath, keyPath := filepath.Join(dir, "receipt.crt"), filepath.Join(dir, "receipt.key")
++	issuerPath, configPath := filepath.Join(dir, "issuer.crt"), filepath.Join(dir, "config.json")
++	pkcs8, err := x509.MarshalPKCS8PrivateKey(localKey)
++	require.NoError(t, err)
++	require.NoError(t, os.WriteFile(certPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: local.Raw}), 0600))
++	require.NoError(t, os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: pkcs8}), 0600))
++	require.NoError(t, os.WriteFile(issuerPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: issuer.Raw}), 0600))
++	configJSON, err := json.Marshal(map[string]string{"installation": "installation", "receiptCertificateFile": certPath,
++		"receiptKeyFile": keyPath, "issuerCaFile": issuerPath})
++	require.NoError(t, err)
++	require.NoError(t, os.WriteFile(configPath, configJSON, 0600))
++	config, err := LoadConfig(configPath)
++	require.NoError(t, err)
++	const client = "oic-00000000000000001"
++	target := Target{Installation: "installation", ID: ids.NewID("ior"), Account: ids.NewID("acc"), Project: ids.NewID("prj"),
++		Application: "iap-00000000000000001", Environment: "ien-00000000000000001", Subject: "user:" + ids.NewID("usr"),
++		Revision: 9007199254740993, Generation: 1, RegisteredAt: now.Add(-time.Minute)}
++	signer, key := makeLeaf(permitSignerRole, 3)
++	makePermit := func(certificate *x509.Certificate, key ed25519.PrivateKey, clientID string) string {
++		h, err := canonical(header{Algorithm: "Ed25519", KeyID: keyID(key.Public().(ed25519.PublicKey)), Type: intentType})
++		require.NoError(t, err)
++		body, err := canonical(claims{Target: target, IssuedAt: now.Unix(), ExpiresAt: now.Add(maxAge).Unix(),
++			Certificate: encoding.EncodeToString(certificate.Raw), RegistrationClient: clientID})
++		require.NoError(t, err)
++		input := encoding.EncodeToString(h) + "." + encoding.EncodeToString(body)
++		return input + "." + encoding.EncodeToString(ed25519.Sign(key, []byte(input)))
++	}
++	permit, err := config.VerifyPermit(makePermit(signer, key, client), now)
++	require.NoError(t, err)
++	require.Equal(t, target, permit.Target)
++	require.True(t, config.MatchesClient(permit, client))
++	require.False(t, config.MatchesClient(permit, "oic-00000000000000002"))
++	_, err = config.VerifyPermit(makePermit(local, localKey, client), now)
++	require.ErrorIs(t, err, ErrInvalid)
++	_, err = config.VerifyPermit(makePermit(signer, key, ""), now)
++	require.ErrorIs(t, err, ErrInvalid)
++
++	receipt, err := config.SignReceiptForPermit(permit, now, now)
++	require.NoError(t, err)
++	parts := strings.SplitN(receipt, ".", 4)
++	require.Len(t, parts, 3)
++	var contents claims
++	require.True(t, decode(parts[1], &contents))
++	require.Equal(t, client, contents.RegistrationClient)
++	require.Equal(t, target, contents.Target)
++	require.Equal(t, encoding.EncodeToString(local.Raw), contents.Certificate)
++	signature, err := encoding.DecodeString(parts[2])
++	require.NoError(t, err)
++	require.True(t, ed25519.Verify(localKey.Public().(ed25519.PublicKey), []byte(parts[0]+"."+parts[1]), signature))
++}
++
++func fixtureCertificate(t *testing.T, template, issuer *x509.Certificate, signer ed25519.PrivateKey) (*x509.Certificate, ed25519.PrivateKey) {
++	t.Helper()
++	public, key, err := ed25519.GenerateKey(rand.Reader)
++	require.NoError(t, err)
++	if issuer == nil {
++		issuer, signer = template, key
++	}
++	der, err := x509.CreateCertificate(rand.Reader, template, issuer, public, signer)
++	require.NoError(t, err)
++	certificate, err := x509.ParseCertificate(der)
++	require.NoError(t, err)
++	return certificate, key
++}
 diff --git a/internal/ioriwithdrawal/config.go b/internal/ioriwithdrawal/config.go
 new file mode 100644
-index 0000000..8b68f9d
+index 0000000..eeb6bc6
 --- /dev/null
 +++ b/internal/ioriwithdrawal/config.go
-@@ -0,0 +1,76 @@
+@@ -0,0 +1,96 @@
 +// Copyright (c) PRO-Robotech
 +// SPDX-License-Identifier: AGPL-3.0-or-later
 +
@@ -21462,14 +21665,18 @@ index 0000000..8b68f9d
 +	RegistrationClient string
 +	permitKey          ed25519.PublicKey
 +	receiptKey         ed25519.PrivateKey
++	certificates       *installedCertificates
 +}
 +
 +func LoadConfig(path string) (*Config, error) {
 +	var input struct {
-+		Installation       string `json:"installation"`
-+		RegistrationClient string `json:"registrationClientId"`
-+		PermitPublicKey    string `json:"permitPublicKey"`
-+		ReceiptSeedFile    string `json:"receiptSeedFile"`
++		Installation           string `json:"installation"`
++		RegistrationClient     string `json:"registrationClientId,omitempty"`
++		PermitPublicKey        string `json:"permitPublicKey,omitempty"`
++		ReceiptSeedFile        string `json:"receiptSeedFile,omitempty"`
++		ReceiptCertificateFile string `json:"receiptCertificateFile,omitempty"`
++		ReceiptKeyFile         string `json:"receiptKeyFile,omitempty"`
++		IssuerCAFile           string `json:"issuerCaFile,omitempty"`
 +	}
 +	wire, err := readFile(path, 4096, false)
 +	if err != nil {
@@ -21477,8 +21684,17 @@ index 0000000..8b68f9d
 +	}
 +	decoder := json.NewDecoder(bytes.NewReader(wire))
 +	decoder.DisallowUnknownFields()
-+	if decoder.Decode(&input) != nil || decoder.Decode(new(json.RawMessage)) != io.EOF || !filepath.IsAbs(input.ReceiptSeedFile) {
++	if decoder.Decode(&input) != nil || decoder.Decode(new(json.RawMessage)) != io.EOF {
 +		return nil, errors.New("invalid Iori environment withdrawal configuration")
++	}
++	if input.ReceiptCertificateFile != "" || input.ReceiptKeyFile != "" || input.IssuerCAFile != "" {
++		if input.ReceiptSeedFile != "" || input.PermitPublicKey != "" || input.RegistrationClient != "" {
++			return nil, errors.New("Iori environment withdrawal certificate configuration requires a client bound by the permit")
++		}
++		return newInstalledConfig(input.Installation, input.ReceiptCertificateFile, input.ReceiptKeyFile, input.IssuerCAFile)
++	}
++	if !filepath.IsAbs(input.ReceiptSeedFile) {
++		return nil, errors.New("invalid Iori environment withdrawal seed path")
 +	}
 +	permit, err := encoding.DecodeString(input.PermitPublicKey)
 +	if err != nil || encoding.EncodeToString(permit) != input.PermitPublicKey {
@@ -21501,6 +21717,13 @@ index 0000000..8b68f9d
 +	return &Config{Installation: installation, RegistrationClient: client, permitKey: bytes.Clone(permit), receiptKey: bytes.Clone(receipt)}, nil
 +}
 +
++func (c *Config) MatchesClient(permit Permit, client string) bool {
++	if c.certificates != nil {
++		return registrationClientID.MatchString(client) && permit.RegistrationClient == client
++	}
++	return c.RegistrationClient == client
++}
++
 +func readFile(path string, limit int64, secret bool) ([]byte, error) {
 +	f, err := os.Open(path)
 +	if err != nil {
@@ -21520,10 +21743,10 @@ index 0000000..8b68f9d
 +}
 diff --git a/internal/ioriwithdrawal/proof.go b/internal/ioriwithdrawal/proof.go
 new file mode 100644
-index 0000000..49dae19
+index 0000000..1a4ee65
 --- /dev/null
 +++ b/internal/ioriwithdrawal/proof.go
-@@ -0,0 +1,149 @@
+@@ -0,0 +1,195 @@
 +// Copyright (c) PRO-Robotech
 +// SPDX-License-Identifier: AGPL-3.0-or-later
 +
@@ -21535,6 +21758,7 @@ index 0000000..49dae19
 +	"bytes"
 +	"crypto/ed25519"
 +	"crypto/sha256"
++	"crypto/x509"
 +	"encoding/base64"
 +	"encoding/json"
 +	"errors"
@@ -21554,11 +21778,12 @@ index 0000000..49dae19
 +)
 +
 +var (
-+	identifier    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$`)
-+	applicationID = regexp.MustCompile(`^iap-[0-9a-hjkmnp-tv-z]{17}$`)
-+	environmentID = regexp.MustCompile(`^ien-[0-9a-hjkmnp-tv-z]{17}$`)
-+	encoding      = base64.RawURLEncoding.Strict()
-+	ErrInvalid    = errors.New("invalid Iori environment withdrawal proof")
++	identifier           = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$`)
++	applicationID        = regexp.MustCompile(`^iap-[0-9a-hjkmnp-tv-z]{17}$`)
++	environmentID        = regexp.MustCompile(`^ien-[0-9a-hjkmnp-tv-z]{17}$`)
++	registrationClientID = regexp.MustCompile(`^oic-[0-9a-hjkmnp-tv-z]{17}$`)
++	encoding             = base64.RawURLEncoding.Strict()
++	ErrInvalid           = errors.New("invalid Iori environment withdrawal proof")
 +)
 +
 +// Target binds the stopped Iori revision to one Kaname incarnation.
@@ -21591,14 +21816,17 @@ index 0000000..49dae19
 +
 +type claims struct {
 +	Target
-+	IssuedAt    int64     `json:"iat"`
-+	ExpiresAt   int64     `json:"exp"`
-+	WithdrawnAt time.Time `json:"withdrawnAt"`
++	IssuedAt           int64     `json:"iat"`
++	ExpiresAt          int64     `json:"exp"`
++	WithdrawnAt        time.Time `json:"withdrawnAt"`
++	Certificate        string    `json:"certificate,omitempty"`
++	RegistrationClient string    `json:"registrationClientId,omitempty"`
 +}
 +
 +type Permit struct {
 +	Target
-+	Expires time.Time
++	Expires            time.Time
++	RegistrationClient string
 +}
 +
 +func (c *Config) VerifyPermit(wire string, now time.Time) (Permit, error) {
@@ -21610,35 +21838,76 @@ index 0000000..49dae19
 +		return Permit{}, ErrInvalid
 +	}
 +	signature, err := encoding.DecodeString(parts[2])
-+	if err != nil || !ed25519.Verify(c.permitKey, []byte(parts[0]+"."+parts[1]), signature) {
++	if err != nil || len(signature) != ed25519.SignatureSize {
 +		return Permit{}, ErrInvalid
 +	}
 +	var h header
 +	var body claims
-+	if !decode(parts[0], &h) || h != (header{Algorithm: "Ed25519", KeyID: keyID(c.permitKey), Type: intentType}) ||
++	if !decode(parts[0], &h) || h.Algorithm != "Ed25519" || h.Type != intentType ||
 +		!decode(parts[1], &body) || !body.Valid() || body.Installation != c.Installation ||
 +		!body.WithdrawnAt.IsZero() || body.IssuedAt <= 0 || body.IssuedAt > now.Add(clockSkew).Unix() ||
 +		body.ExpiresAt != body.IssuedAt+int64(maxAge/time.Second) || body.ExpiresAt <= now.Unix() {
 +		return Permit{}, ErrInvalid
 +	}
-+	return Permit{Target: body.Target, Expires: time.Unix(body.ExpiresAt, 0).UTC()}, nil
++	key := c.permitKey
++	if c.certificates != nil {
++		der, err := encoding.DecodeString(body.Certificate)
++		if err != nil || encoding.EncodeToString(der) != body.Certificate || !registrationClientID.MatchString(body.RegistrationClient) {
++			return Permit{}, ErrInvalid
++		}
++		leaf, err := c.certificates.authorizedLeaf(der, permitSignerRole, now)
++		if err != nil {
++			return Permit{}, ErrInvalid
++		}
++		key = leaf.PublicKey.(ed25519.PublicKey)
++	} else if body.Certificate != "" || body.RegistrationClient != "" {
++		return Permit{}, ErrInvalid
++	}
++	if h.KeyID != keyID(key) || !ed25519.Verify(key, []byte(parts[0]+"."+parts[1]), signature) {
++		return Permit{}, ErrInvalid
++	}
++	return Permit{Target: body.Target, Expires: time.Unix(body.ExpiresAt, 0).UTC(), RegistrationClient: body.RegistrationClient}, nil
 +}
 +
 +func (c *Config) SignReceipt(target Target, committed, now time.Time) (string, error) {
-+	if c == nil || !target.Valid() || target.Installation != c.Installation ||
-+		!validTime(committed) || committed.Before(target.RegisteredAt) || committed.After(now.Add(clockSkew)) {
++	return c.SignReceiptForPermit(Permit{Target: target}, committed, now)
++}
++
++func (c *Config) SignReceiptForPermit(permit Permit, committed, now time.Time) (string, error) {
++	if c == nil || !permit.Target.Valid() || permit.Installation != c.Installation ||
++		!validTime(committed) || committed.Before(permit.RegisteredAt) || committed.After(now.Add(clockSkew)) {
 +		return "", ErrInvalid
 +	}
-+	h, err := canonical(header{Algorithm: "Ed25519", KeyID: keyID(c.receiptKey.Public().(ed25519.PublicKey)), Type: receiptType})
++	body := claims{Target: permit.Target, IssuedAt: now.Unix(), ExpiresAt: now.Add(maxAge).Unix(), WithdrawnAt: committed}
++	key := c.receiptKey
++	if c.certificates != nil {
++		if !registrationClientID.MatchString(permit.RegistrationClient) {
++			return "", ErrInvalid
++		}
++		var leaf *x509.Certificate
++		var err error
++		key, leaf, err = c.certificates.signer(now)
++		if err != nil {
++			return "", err
++		}
++		defer clear(key)
++		body.Certificate = encoding.EncodeToString(leaf.Raw)
++		body.RegistrationClient = permit.RegistrationClient
++	}
++	h, err := canonical(header{Algorithm: "Ed25519", KeyID: keyID(key.Public().(ed25519.PublicKey)), Type: receiptType})
 +	if err != nil {
 +		return "", ErrInvalid
 +	}
-+	body, err := canonical(claims{Target: target, IssuedAt: now.Unix(), ExpiresAt: now.Add(maxAge).Unix(), WithdrawnAt: committed})
++	payload, err := canonical(body)
 +	if err != nil {
 +		return "", ErrInvalid
 +	}
-+	input := encoding.EncodeToString(h) + "." + encoding.EncodeToString(body)
-+	return input + "." + encoding.EncodeToString(ed25519.Sign(c.receiptKey, []byte(input))), nil
++	input := encoding.EncodeToString(h) + "." + encoding.EncodeToString(payload)
++	signed := input + "." + encoding.EncodeToString(ed25519.Sign(key, []byte(input)))
++	if len(signed) > MaxProofBytes {
++		return "", ErrInvalid
++	}
++	return signed, nil
 +}
 +
 +func decode(segment string, value any) bool {
@@ -22574,10 +22843,10 @@ index 0000000..10294bf
 +}
 diff --git a/internal/repo/kaname/pg/iori_environment_withdrawal.go b/internal/repo/kaname/pg/iori_environment_withdrawal.go
 new file mode 100644
-index 0000000..8d57e30
+index 0000000..6bd61c0
 --- /dev/null
 +++ b/internal/repo/kaname/pg/iori_environment_withdrawal.go
-@@ -0,0 +1,225 @@
+@@ -0,0 +1,226 @@
 +// Copyright (c) PRO-Robotech
 +// SPDX-License-Identifier: AGPL-3.0-or-later
 +
@@ -22630,6 +22899,7 @@ index 0000000..8d57e30
 +	now := time.Now()
 +	if err != nil || !direct || actor != principal || actor.Type != "user" || !permit.Target.Valid() ||
 +		permit.Subject != "user:"+actor.ID || client == "" || client != credential.ClientID || !ids.IsValid(tokenID, "tok") ||
++		(permit.RegistrationClient != "" && permit.RegistrationClient != client) ||
 +		!now.Before(permit.Expires) || !now.Before(credential.ExpiresAt) {
 +		return time.Time{}, kaname.ErrIoriWithdrawalRefused
 +	}
@@ -22805,10 +23075,10 @@ index 0000000..8d57e30
 +var _ kaname.IoriEnvironmentWithdrawalTransactions = (*ResourceDecisionRunner)(nil)
 diff --git a/internal/repo/kaname/pg/iori_environment_withdrawal_integration_test.go b/internal/repo/kaname/pg/iori_environment_withdrawal_integration_test.go
 new file mode 100644
-index 0000000..7c34e57
+index 0000000..506613e
 --- /dev/null
 +++ b/internal/repo/kaname/pg/iori_environment_withdrawal_integration_test.go
-@@ -0,0 +1,262 @@
+@@ -0,0 +1,267 @@
 +// Copyright (c) PRO-Robotech
 +// SPDX-License-Identifier: AGPL-3.0-or-later
 +
@@ -22941,7 +23211,8 @@ index 0000000..7c34e57
 +	makePermit := func(id string, source time.Time) ioriwithdrawal.Permit {
 +		return ioriwithdrawal.Permit{Target: ioriwithdrawal.Target{Installation: "iori-fixture", ID: ids.NewID("ior"),
 +			Account: scene.Account, Project: scene.Project, Application: app, Environment: id, Subject: "user:" + author,
-+			Revision: 3, Generation: 1, RegisteredAt: source.UTC()}, Expires: time.Now().UTC().Truncate(time.Second).Add(55 * time.Second)}
++			Revision: 3, Generation: 1, RegisteredAt: source.UTC()}, Expires: time.Now().UTC().Truncate(time.Second).Add(55 * time.Second),
++			RegistrationClient: client}
 +	}
 +	permit := makePermit(env, version)
 +	stale := permit
@@ -22949,6 +23220,10 @@ index 0000000..7c34e57
 +	_, err = runner.WithdrawIoriEnvironment(userCtx, stale, client, principal)
 +	require.ErrorIs(t, err, kaname.ErrIoriWithdrawalRefused)
 +	_, err = runner.WithdrawIoriEnvironment(userCtx, permit, "another-client", principal)
++	require.ErrorIs(t, err, kaname.ErrIoriWithdrawalRefused)
++	wrongClient := permit
++	wrongClient.RegistrationClient = "oic-00000000000000002"
++	_, err = runner.WithdrawIoriEnvironment(userCtx, wrongClient, client, principal)
 +	require.ErrorIs(t, err, kaname.ErrIoriWithdrawalRefused)
 +	_, err = runner.WithdrawIoriEnvironment(userCtx, makePermit(occupied, occupiedVersion), client, principal)
 +	require.ErrorIs(t, err, kaname.ErrIoriWithdrawalDependents)
@@ -23051,7 +23326,7 @@ index 0000000..7c34e57
 +
 +func ioriWithdrawalFixtureSession(t *testing.T, r protocolRig, user string) (string, string, string, time.Time) {
 +	t.Helper()
-+	const client = "iori-fixture-registration"
++	const client = "oic-00000000000000001"
 +	session, family, token := "hss-"+ids.NewID("tst")[3:], "tfm-"+ids.NewID("tst")[3:], ids.NewID("tok")
 +	sessionDigest := sha256.Sum256([]byte(session))
 +	now := time.Now().UTC().Truncate(time.Second).Add(-time.Second)

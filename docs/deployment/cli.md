@@ -87,6 +87,7 @@ source <(iori completion bash)
    | Остановка и запуск | `stop env/ENV_ID --revision RUNNING_REVISION` и `start env/ENV_ID --revision STOPPED_REVISION` для окружения с одним обычным `worker` или `web` без явного `route`. Команды ждут соответственно `suspended` и `ready`. |
    | Копирование | `copy env/ENV_ID --revision N --to app/APP_ID --name env-copy --reserve-only` или `copy app/APP_ID --from-env env/ENV_ID --revision N --to project/PROJECT_ID --name app-copy --env-name dev --reserve-only`. Для запуска завершите регистрацию, назначьте контроллер и явно подключите зависимости копии. |
    | Удаление только незавершённой резервации окружения | `delete env/DRAFT_ID --app app/APP_ID --if-revision 0 --confirm env/DRAFT_ID`. Только создатель незавершённой резервации дополнительного Env без подтверждения, ревизии, назначения и объектов Vault может освободить имя. |
+   | Удаление остановленного дополнительного worker | `delete env/ENV_ID --app app/APP_ID --if-revision STOPPED_REVISION --confirm env/ENV_ID`. Требуются действующий регистрационный вход с ACR 2 и подтверждённая остановка окружения без зависимостей. После удаления имя можно использовать для нового Env. |
 
    При обрыве в исходном сеансе используйте `resume --intent-file FILE --wait`. Если сеанс завершён, прочитайте напечатанную квитанцию через `operation get --id OPERATION_ID`. [Копирование](#копирование-окружения-или-приложения) · [Повторное использование освобождённого имени](#удаление-незавершённой-резервации-окружения)
 

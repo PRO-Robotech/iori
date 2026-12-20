@@ -30,6 +30,9 @@
 {{- if hasKey $kaname.env "KANAME_BOOTSTRAP_SA_PRIVATE_KEY_PEM" -}}
   {{- fail "Kind Kaname requires the bootstrap signer Secret reference" -}}
 {{- end -}}
+{{- if or (hasKey $kaname.env "KANAME_IORI_ENV_WITHDRAWAL_CONFIG_FILE") (hasKey $kaname.secrets "KANAME_IORI_ENV_WITHDRAWAL_CONFIG_FILE") -}}
+  {{- fail "Kind Kaname configures Iori environment withdrawal through its projected certificate profile" -}}
+{{- end -}}
 {{- range $env := list "KANAME_JWKS_ENC_KEY" "KANAME_SECOND_FACTOR_ENC_KEY"
      "KANAME_AUTHN__JWKS_ENCRYPTION_KEY_HEX" "KANAME_AUTHN__JWKS_ENCRYPTION_KEY_HEX_ENV"
      "KANAME_AUTHN__SECOND_FACTOR_ENCRYPTION_KEY_HEX" "KANAME_AUTHN__SECOND_FACTOR_ENCRYPTION_KEY_HEX_ENV"

@@ -15,6 +15,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/apiruntime"
 	"github.com/PRO-Robotech/iori/internal/applicationpublish"
 	"github.com/PRO-Robotech/iori/internal/appmetrics"
+	"github.com/PRO-Robotech/iori/internal/envwithdrawal"
 	"github.com/PRO-Robotech/iori/internal/fenceproof"
 	"github.com/PRO-Robotech/iori/internal/ingresslogs"
 	"github.com/PRO-Robotech/iori/internal/kanameauthority"
@@ -61,11 +62,30 @@ type workloadUsageConfig struct {
 }
 
 type environmentWithdrawalConfig struct {
-	PermitSeedFile   string `json:"permitSeedFile"`
-	ReceiptPublicKey string `json:"receiptPublicKey"`
+	PermitSeedFile        string `json:"permitSeedFile,omitempty"`
+	ReceiptPublicKey      string `json:"receiptPublicKey,omitempty"`
+	PermitCertificateFile string `json:"permitCertificateFile,omitempty"`
+	PermitKeyFile         string `json:"permitKeyFile,omitempty"`
+	IssuerCAFile          string `json:"issuerCaFile,omitempty"`
 }
 
-func (c environmentWithdrawalConfig) load(installation string) (*service.EnvironmentWithdrawalConfig, error) {
+func (c environmentWithdrawalConfig) load(installation string, login *CLILoginConfig) (*service.EnvironmentWithdrawalConfig, error) {
+	if c.PermitCertificateFile != "" || c.PermitKeyFile != "" || c.IssuerCAFile != "" {
+		if c.PermitSeedFile != "" || c.ReceiptPublicKey != "" || login == nil || login.Registration == nil ||
+			login.Registration.Kaname.EnrollmentReceipt == "" {
+			return nil, errors.New("environment withdrawal requires the installed registration enrollment and its certificate profile")
+		}
+		clientID, err := login.Registration.Kaname.oauthClientID()
+		if err != nil {
+			return nil, err
+		}
+		installed, err := envwithdrawal.NewInstalledAuthority(c.PermitCertificateFile, c.PermitKeyFile, c.IssuerCAFile, clientID,
+			func(path string, secret bool) ([]byte, error) { return readMaterial(path, 8<<10, secret) })
+		if err != nil {
+			return nil, err
+		}
+		return &service.EnvironmentWithdrawalConfig{Installation: installation, Installed: installed}, nil
+	}
 	permit, err := loadEd25519SigningKey(c.PermitSeedFile, true)
 	if err != nil {
 		return nil, err
@@ -244,7 +264,7 @@ func (c Config) LoadRuntime() (apiruntime.Config, error) {
 	}
 	runtime := c.Runtime
 	if runtime.EnvironmentWithdrawal != nil {
-		result.EnvironmentWithdrawal, err = runtime.EnvironmentWithdrawal.load(c.InstallationID)
+		result.EnvironmentWithdrawal, err = runtime.EnvironmentWithdrawal.load(c.InstallationID, c.CLILogin)
 		if err != nil {
 			return apiruntime.Config{}, fmt.Errorf("load runtime.environmentWithdrawal: %w", err)
 		}

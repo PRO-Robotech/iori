@@ -84,6 +84,21 @@
       - serviceAccountToken: {audience: "iori://kind/kaname-signing", path: token, expirationSeconds: 600}
 - name: bao-private
   emptyDir: {medium: Memory, sizeLimit: 1Mi}
+- name: iori-environment-withdrawal
+  projected:
+    defaultMode: 0440
+    sources:
+      - configMap:
+          name: kaname-iori-environment-withdrawal
+          items: [{key: config.json, path: config.json}]
+      - secret:
+          name: tls-kaname-environment-withdrawal-receipt-signer
+          items:
+            - {key: tls.crt, path: receipt.crt}
+            - {key: tls.key, path: receipt.key}
+      - configMap:
+          name: trust-iori-signing
+          items: [{key: ca.crt, path: issuer.crt}]
 - name: iori-hook
   emptyDir: {sizeLimit: 128Mi}
 - name: tls-login-edge-ca

@@ -249,6 +249,10 @@ func verifiedPublications(ns, profile, rolesSHA256 string, now time.Time, read f
 			return nil, errors.New("different pinned identities share a key")
 		}
 		seen[hash] = true
+		if role.proofCertificate {
+			// The signed withdrawal proof carries the validated leaf certificate.
+			continue
+		}
 		switch {
 		case role.name == "kaname-bootstrap-signer":
 			pub := pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: cert.RawSubjectPublicKeyInfo})
@@ -322,7 +326,7 @@ func validProjectionPins(data map[string]string) bool {
 func validIoriPins(data map[string]string) bool {
 	seen := make(map[string]bool)
 	for _, role := range kindPKIRoles {
-		if role.namespace != "prt-iori" || role.d5Pin || !(role.ed25519 || role.authority == "proxy-client") {
+		if role.namespace != "prt-iori" || role.d5Pin || role.proofCertificate || !(role.ed25519 || role.authority == "proxy-client") {
 			continue
 		}
 		value := data[role.name+".spki.sha256"]

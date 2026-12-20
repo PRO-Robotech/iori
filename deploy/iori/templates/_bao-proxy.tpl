@@ -2,6 +2,7 @@
 {{- define "iori.baoCertificateSecret" -}}
 {{- $names := dict
   "api-route-proof" "tls-iori-api-route-signer"
+  "iori-environment-withdrawal-permit" "tls-iori-environment-withdrawal-permit-signer"
   "application-publisher-client" "tls-iori-api-to-application-publisher-client"
   "controller" "tls-iori-controller-to-api-client"
   "controller-owner-control" "tls-iori-controller-to-owner-control-client"

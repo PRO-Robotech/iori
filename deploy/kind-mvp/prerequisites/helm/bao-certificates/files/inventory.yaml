@@ -138,6 +138,11 @@ prt-iori:
       commonName: api-route-proof
       algorithm: Ed25519
       persistent: true
+    iori-environment-withdrawal-permit:
+      certificateName: tls-iori-environment-withdrawal-permit-signer
+      authority: iori-signing
+      commonName: iori-environment-withdrawal-permit
+      algorithm: Ed25519
     vault-projection-proof-signing:
       certificateName: tls-iori-proxy-vault-projection-signer
       authority: iori-signing
@@ -559,6 +564,12 @@ prt-iori:
     - application-publisher-server
 prt-kaname:
   certificates:
+    kaname-environment-withdrawal-receipt:
+      certificateName: tls-kaname-environment-withdrawal-receipt-signer
+      secretName: tls-kaname-environment-withdrawal-receipt-signer
+      authority: iori-signing
+      commonName: kaname-environment-withdrawal-receipt
+      algorithm: Ed25519
     kaname-postgres-server:
       certificateName: tls-kaname-postgres-server
       authority: kaname-postgres
