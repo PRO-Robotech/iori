@@ -83,20 +83,21 @@ export IORI_PROFILE=demo
 
 ### Как найти проект, приложение и окружение
 
-В обычном терминале сначала выберите профиль. Для каталога проектов войдите в Iori и в регистрационный портал под одним пользователем. На каждом шаге выберите одну строку из вывода `-o name` и передайте её целиком следующей команде. Чтобы выбрать проект или приложение по названию, откройте список без `-o name` и передайте значение из колонки `ID`. [Настройка профиля](#профиль-и-браузерный-вход)
+В обычном терминале сначала выберите профиль. Для каталога проектов войдите в Iori и в регистрационный портал под одним пользователем. На каждом шаге выберите одну строку из вывода `-o name` и передайте её целиком следующей команде. Родительские флаги `get` принимают такие ссылки и обычные ID из таблицы. Для всего доступного каталога проектов выполните `get projects -o name` без `--account`. [Настройка профиля](#профиль-и-браузерный-вход)
 
 ```sh
 export IORI_PROFILE=demo
 "$IORI_BUNDLE/bin/iori" auth login --acr 2
 "$IORI_BUNDLE/bin/iori" auth login --registration --acr 2
 "$IORI_BUNDLE/bin/iori" auth status
-"$IORI_BUNDLE/bin/iori" get accounts
-"$IORI_BUNDLE/bin/iori" get projects -o name
+"$IORI_BUNDLE/bin/iori" get accounts -o name
+"$IORI_BUNDLE/bin/iori" get projects --account account/ACCOUNT_ID -o name
 "$IORI_BUNDLE/bin/iori" get apps --project project/PROJECT_ID -o name
 "$IORI_BUNDLE/bin/iori" get app/APP_ID -o wide
 "$IORI_BUNDLE/bin/iori" get envs --app app/APP_ID -o name
 "$IORI_BUNDLE/bin/iori" get env/ENV_ID
 "$IORI_BUNDLE/bin/iori" describe env/ENV_ID
+"$IORI_BUNDLE/bin/iori" get revisions --env env/ENV_ID -o name
 ```
 
 В [консоли admin](#работа-через-iori-admin-0) профиль уже установлен. Выполните оба входа по инструкции консоли. Команды `get` и `auth status` одинаковы в обоих режимах. Команда `"$IORI_BUNDLE/bin/iori" get --help` показывает весь каталог. Для форм конкретного ресурса, обязательных ID и примеров используйте `"$IORI_BUNDLE/bin/iori" get RESOURCE --help` или `-h`, например `"$IORI_BUNDLE/bin/iori" get grants --help`. В консоли вводите `get --help` или `get RESOURCE --help` без пути к бинарнику.
@@ -116,7 +117,7 @@ export IORI_PROFILE=demo
 "$IORI_BUNDLE/bin/iori" top env/ENV_ID
 ```
 
-Для команд `get` по умолчанию выводится таблица. Вариант `-o wide` добавляет сведения о родительских ресурсах или времени изменения. Формат `-o name` даёт по одной ссылке на строку. Для аккаунтов, проектов, приложений, окружений, секретов и конфигураций эту ссылку можно передать обратно, например `"$IORI_BUNDLE/bin/iori" get env/ENV_ID`. Для назначения контроллера используйте `"$IORI_BUNDLE/bin/iori" get assignment/ENV_ID`, для ревизии — `"$IORI_BUNDLE/bin/iori" get revision/N --env ENV_ID` с исходным ID окружения. Используйте `-o json` для автоматизации. Ответ `get env -o json` содержит только метаданные окружения, состояние и при наличии номер ревизии. Содержимое декларации и ключ предварительной проверки записи исключены.
+Для команд `get` по умолчанию выводится таблица. Вариант `-o wide` добавляет сведения о родительских ресурсах или времени изменения. Формат `-o name` даёт по одной ссылке на строку. Для аккаунтов, проектов, приложений, окружений, секретов и конфигураций эту ссылку можно передать обратно, например `"$IORI_BUNDLE/bin/iori" get env/ENV_ID`. Для назначения контроллера используйте `"$IORI_BUNDLE/bin/iori" get assignment --env env/ENV_ID`, для ревизии — `"$IORI_BUNDLE/bin/iori" get revision/N --env env/ENV_ID` с той же ссылкой на окружение. Используйте `-o json` для автоматизации. Ответ `get env -o json` содержит только метаданные окружения, состояние и при наличии номер ревизии. Содержимое декларации и ключ предварительной проверки записи исключены.
 
 Для списков приложений, окружений, секретов и конфигураций CLI читает одну страницу. Когда есть продолжение, в терминале появляется подсказка. Возьмите `nextPageToken` из JSON и повторите тот же запрос с `--page-token TOKEN`. Старые формы `app list` и `env list` по умолчанию выводят JSON.
 
@@ -354,12 +355,12 @@ auth login --registration --acr 2
 
 Этот раздел нужен для совместной работы. Для первого приложения одного пользователя переходите к [созданию проекта](#первый-project-app-и-environment). Примеры выполняются в консоли `iori-admin-0`. В локальном CLI запускайте `"$IORI_BUNDLE/bin/iori"` с теми же аргументами и выберите тот же профиль. Подставляйте фактические ID из ответов. Для приглашения и изменения прав войдите под одним пользователем через `auth login --acr 2` и `auth login --registration --acr 2`.
 
-**1. Владелец выбирает командный аккаунт.** Если у команды уже есть аккаунт и проект, выберите их через `get accounts` и `get projects --account ACCOUNT_ID`. Для нового аккаунта выберите свободное имя в формате DNS-метки.
+**1. Владелец выбирает командный аккаунт.** Если у команды уже есть аккаунт и проект, возьмите строку из `get accounts -o name` и передайте её в `get projects --account account/ACCOUNT_ID`. Для нового аккаунта выберите свободное имя в формате DNS-метки.
 
 ```text
 account create --name store-team --intent-file team.json -o json
-get accounts
-get projects --account ACCOUNT_ID -o wide
+get accounts -o name
+get projects --account account/ACCOUNT_ID -o wide
 ```
 
 После `succeeded` скопируйте `result.accountId` и `result.defaultProjectId`. У разных аккаунтов могут быть проекты с одинаковым именем `default`. Сверьте оба ID. Для доступа к другому проекту этого же аккаунта выберите его `prj…` в таблице.
@@ -387,8 +388,8 @@ get member/USER_ID --account ACCOUNT_ID -o json
 
 ```text
 grant create --account ACCOUNT_ID --project PROJECT_ID --user USER_ID --role iam.project.view --intent-file view.json
-get grants --project PROJECT_ID -o wide
-get grant/BINDING_ID --project PROJECT_ID
+get grants --project project/PROJECT_ID -o wide
+get grant/BINDING_ID --project project/PROJECT_ID
 ```
 
 Сверьте `ACTIVE`, роль `iam.project.view`, получателя `user/USER_ID` и единственную цель `iam.project/PROJECT_ID`. Сохраните идентификатор привязки `acb…`. В отдельном сеансе коллега проверяет `get project PROJECT_ID` и `get projects --account ACCOUNT_ID`. Вторая команда должна показывать только доступные ему проекты. Видимость у получателя может появиться позже завершения операции Kaname.

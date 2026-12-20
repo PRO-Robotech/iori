@@ -239,10 +239,15 @@ func TestIoriProjectCatalogUsesOnlyTheSelectedUsersRegistration(t *testing.T) {
 		accountFilter.Store(true)
 		defer accountFilter.Store(false)
 		defer directGrant.Store(false)
+		var names, hints bytes.Buffer
+		if code := run(t.Context(), []string{"get", "accounts", "-o", "name", "--profile", name}, &names, &hints); code != 0 || hints.Len() != 0 {
+			t.Fatalf("could not select an account: code %d, diagnostic %q", code, &hints)
+		}
+		account := strings.TrimSuffix(names.String(), "\n")
 		for _, mixed := range []bool{false, true} {
 			directGrant.Store(mixed)
 			var out, diag bytes.Buffer
-			code := run(t.Context(), []string{"get", "projects", "--account", adminProjectAccount, "--profile", name}, &out, &diag)
+			code := run(t.Context(), []string{"get", "projects", "--account", account, "--profile", name}, &out, &diag)
 			if !mixed && (code != 0 || !strings.Contains(out.String(), adminProjectFixtureID) || diag.Len() != 0) {
 				t.Fatal("missing visible project in selected account")
 			}

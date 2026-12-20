@@ -181,11 +181,9 @@ func adminConsoleEchoFlag(verb, subcommand, flag string, partial bool) (string, 
 		}
 	}
 	if verb == "get" {
-		if name == "project" && getResourceKind(subcommand) == "app" {
-			return "project-ref", true
-		}
-		if name == "app" && getResourceKind(subcommand) == "env" {
-			return "app-ref", true
+		switch name {
+		case "account", "project", "app", "env":
+			return name + "-ref", true
 		}
 	}
 	if verb == "status" && name == "env" {
@@ -249,7 +247,7 @@ func adminConsoleValue(word, kind string, partial bool) bool {
 	switch kind {
 	case "", "hidden":
 		return false
-	case "project-ref", "app-ref", "env-ref":
+	case "account-ref", "project-ref", "app-ref", "env-ref":
 		resource := strings.TrimSuffix(kind, "-ref")
 		prefix := resource + "/"
 		return partial && strings.HasPrefix(prefix, word) ||

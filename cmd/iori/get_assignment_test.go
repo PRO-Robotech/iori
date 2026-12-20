@@ -131,7 +131,7 @@ func TestGetAssignmentFormatsAndAttachedConsole(t *testing.T) {
 			writeFixture(t, filepath.Join(profiles, "default.json"), data)
 			t.Setenv("IORI_PROFILE", "default")
 			out.Reset()
-			args := strings.Fields(base + " -o json")
+			args := []string{"get", "assignment", "--env", "env/" + getTestEnv, "-o", "json"}
 			before := calls.Load()
 			if code := runAttachedAdminCommand(t.Context(), args, &out, &diag); code != 0 ||
 				canonicalOutput() != tc.body || diag.Len() != 0 || calls.Load()-before != 1 {

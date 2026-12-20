@@ -36,10 +36,10 @@ Usage:
 
 Examples:
   iori get member USER_ID --account ACCOUNT_ID -o wide
-  iori get member/USER_ID --account ACCOUNT_ID -o json`,
+  iori get member/USER_ID --account account/ACCOUNT_ID -o json`,
 	"project": `List the projects visible to you or show one by ID.
 Sign in as the same user with iori auth login and iori auth login --registration.
-To filter the list by account, find ACCOUNT_ID with iori get accounts.
+To filter by account, use account/ACCOUNT_ID from iori get accounts -o name or the account ID.
 
 Usage:
   iori get projects [--account ACCOUNT_ID]
@@ -47,11 +47,12 @@ Usage:
   iori get project/PROJECT_ID
 
 Examples:
-  iori get projects --account ACCOUNT_ID
+  iori get projects --account account/ACCOUNT_ID -o name
   iori get project/PROJECT_ID -o wide`,
 	"grant": `List the Iori grants visible to you in one project or show one binding.
 Sign in as the same user with iori auth login and iori auth login --registration.
-Find PROJECT_ID with iori get projects. Use an ID from the list or the bindingId from the project grant receipt.
+Use project/PROJECT_ID from iori get projects -o name or the project ID.
+Use an ID from the grant list or the bindingId from the project grant receipt.
 For iori.observer, TARGETS shows the exact application and environment.
 The status describes the recorded assignment. Check effective access as the recipient.
 
@@ -61,8 +62,8 @@ Usage:
   iori get grant/BINDING_ID --project PROJECT_ID
 
 Examples:
-  iori get grants --project PROJECT_ID -o wide
-  iori get grant/BINDING_ID --project PROJECT_ID -o json`,
+  iori get grants --project project/PROJECT_ID -o wide
+  iori get grant/BINDING_ID --project project/PROJECT_ID -o json`,
 	"app": `List applications in one project or show one by ID.
 Copy project/PROJECT_ID from iori get projects -o name, or use the project ID.
 Reuse app/APP_ID from -o name with iori get envs --app app/APP_ID.
@@ -97,7 +98,7 @@ Usage:
   iori get assignment/ENV_ID
 
 Examples:
-  iori get assignment --env ENV_ID -o name
+  iori get assignment --env env/ENV_ID -o name
   iori get assignment/ENV_ID -o wide`,
 	"revision": `List saved revisions for one environment or show a revision by number.
 Find ENV_ID with iori get envs --app APP_ID. Use revision/N with the same --env.
@@ -109,8 +110,8 @@ Usage:
   iori get revision/N --env ENV_ID
 
 Examples:
-  iori get revisions --env ENV_ID -o name
-  iori get revision/17 --env ENV_ID -o wide`,
+  iori get revisions --env env/ENV_ID -o name
+  iori get revision/17 --env env/ENV_ID -o wide`,
 	"database": `List accepted PostgreSQL orders in the current declaration for one environment or show one order by SOURCE ID.
 Find ENV_ID with iori get envs --app APP_ID. Use database/SOURCE_ID with the same --env.
 Use REQUEST ID from the order with workload grant --database REQUEST_ID.
@@ -121,8 +122,8 @@ Usage:
   iori get database/SOURCE_ID --env ENV_ID
 
 Examples:
-  iori get databases --env ENV_ID -o name
-  iori get database/SOURCE_ID --env ENV_ID -o json`,
+  iori get databases --env env/ENV_ID -o name
+  iori get database/SOURCE_ID --env env/ENV_ID -o json`,
 	"secret": `List secret metadata for one environment or show metadata for one secret by ID.
 Find ENV_ID with iori get envs --app APP_ID. For the list, use --page-size N and --page-token TOKEN.
 
@@ -132,7 +133,7 @@ Usage:
   iori get secret/SECRET_ID
 
 Examples:
-  iori get secrets --env ENV_ID -o name
+  iori get secrets --env env/ENV_ID -o name
   iori get secret/SECRET_ID -o wide`,
 	"config": `List config metadata for one environment or show metadata for one config by ID.
 Find ENV_ID with iori get envs --app APP_ID. For the list, use --page-size N and --page-token TOKEN.
@@ -143,7 +144,7 @@ Usage:
   iori get config/CONFIG_ID
 
 Examples:
-  iori get configs --env ENV_ID -o name
+  iori get configs --env env/ENV_ID -o name
   iori get config/CONFIG_ID -o json`,
 }
 

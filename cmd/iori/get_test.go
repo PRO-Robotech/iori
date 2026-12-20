@@ -52,10 +52,38 @@ func TestGetCommandReadsIDsWithoutChangingExistingJSONCommands(t *testing.T) {
 func TestCatalogReferencesNavigateToEnvironmentDiagnostics(t *testing.T) {
 	t.Setenv("IORI_PROFILE", "selected")
 	var output bytes.Buffer
+	const accountID = "acc00000000000000009"
+	if err := writeAccountCatalog(&output, "name", []ioriclient.KanameAccount{{ID: accountID}}); err != nil {
+		t.Fatal(err)
+	}
+	account := strings.TrimSuffix(output.String(), "\n")
+	for _, tc := range []struct {
+		resource, name string
+	}{
+		{"projects", "project list"},
+		{"member/usr00000000000000001", "member get"},
+	} {
+		cmd, err := parseCommand([]string{"get", tc.resource, "--account", account})
+		if err != nil || cmd.name != tc.name || cmd.parentID != accountID {
+			t.Errorf("get %s for %q: command = %q, account = %q, error = %v", tc.resource, account, cmd.name, cmd.parentID, err)
+		}
+	}
+	output.Reset()
 	if err := writeProjectCatalog(&output, "name", []ioriclient.KanameProject{{ID: getTestProject}}); err != nil {
 		t.Fatal(err)
 	}
 	project := strings.TrimSuffix(output.String(), "\n")
+	for _, tc := range []struct {
+		resource, name string
+	}{
+		{"grants", "grant list"},
+		{"grant/" + getGrantTestBinding, "grant get"},
+	} {
+		cmd, err := parseCommand([]string{"get", tc.resource, "--project", project})
+		if err != nil || cmd.name != tc.name || cmd.parentID != getTestProject {
+			t.Errorf("get %s for %q: command = %q, project = %q, error = %v", tc.resource, project, cmd.name, cmd.parentID, err)
+		}
+	}
 	appList, err := parseCommand([]string{"get", "apps", "--project", project, "-o", "name"})
 	if err != nil || appList.name != "app list" || appList.parentID != getTestProject {
 		t.Fatalf("apps for %q parsed as %+v, error = %v", project, appList, err)
@@ -97,6 +125,22 @@ func TestCatalogReferencesNavigateToEnvironmentDiagnostics(t *testing.T) {
 			}
 		})
 	}
+	for _, tc := range []struct {
+		resource, name string
+	}{
+		{"assignment", "assignment get"},
+		{"revisions", "revision list"},
+		{"revision/17", "revision get"},
+		{"databases", "database list"},
+		{"database/" + dbCatalogSource, "database get"},
+		{"secrets", "secret list"},
+		{"configs", "config list"},
+	} {
+		cmd, err := parseCommand([]string{"get", tc.resource, "--env=" + env})
+		if err != nil || cmd.name != tc.name || cmd.envID != getTestEnv {
+			t.Errorf("get %s for %q: command = %q, environment = %q, error = %v", tc.resource, env, cmd.name, cmd.envID, err)
+		}
+	}
 }
 
 func TestGetRejectsUnsupportedScopeAndNeverEchoesInput(t *testing.T) {
@@ -118,7 +162,10 @@ func TestGetRejectsUnsupportedScopeAndNeverEchoesInput(t *testing.T) {
 		"auth status --profile ../private", "auth status -o wide", "auth status --vault",
 		"get projects --profile ../private", "get env " + getTestApp, "get envs --app " + getTestApp + " --page-size 101",
 		"get apps --project app/" + getTestProject, "get apps --project project/" + getTestProject + "/private",
-		"get envs --app env/" + getTestApp, "get envs --app app/" + getTestApp + "/private"} {
+		"get envs --app env/" + getTestApp, "get envs --app app/" + getTestApp + "/private",
+		"get projects --account project/acc00000000000000009", "get projects --account account/acc00000000000000009/private",
+		"get grants --project app/" + getTestProject, "get grants --project project/" + getTestProject + "/private",
+		"get assignment --env app/" + getTestEnv, "get databases --env env/" + getTestEnv + "/private"} {
 		var out, diag bytes.Buffer
 		if code := run(t.Context(), strings.Fields(args), &out, &diag); code != 2 || out.Len() != 0 || diag.Len() == 0 || strings.Contains(diag.String(), "private") {
 			t.Fatalf("invalid get %q returned %d, %q, %q", args, code, &out, &diag)
