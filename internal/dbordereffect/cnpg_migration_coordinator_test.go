@@ -24,7 +24,7 @@ func TestCNPGMigrationCoordinatorRequiresAllDurableStepsBeforeRelease(t *testing
 	record.Request.Key.ApprovalDigest = plan.Digest()
 	record.Request.ExpiresAt = f.approval.ExpiresAt
 	pod := CNPGMigrationPod{Name: "fixture", UID: record.Request.Key.PodUID}
-	for _, name := range []string{"completed", "control commit uncertain", "lease fenced", "foreign reservation", "store unavailable"} {
+	for _, name := range []string{"completed", "control commit uncertain", "lease fenced", "foreign reservation", "store unavailable", "grant revoked during issue"} {
 		t.Run(name, func(t *testing.T) {
 			j := &migrationCoordinatorFixture{record: record, mode: name}
 			owner := &CNPGMigrationCoordinator{broker: j, journal: j, stage: j}
@@ -47,6 +47,10 @@ func TestCNPGMigrationCoordinatorRequiresAllDurableStepsBeforeRelease(t *testing
 			if name == "store unavailable" && !slices.Equal(j.events, []string{"prepare", "reserve", "stage"}) {
 				t.Fatalf("failed staging entered tenant SQL: %v", j.events)
 			}
+			if name == "grant revoked during issue" && (!errors.Is(err, dborderowner.ErrDenied) || j.record.Phase != CNPGMigrationClosing ||
+				!slices.Equal(j.events, []string{"prepare", "reserve", "stage", "tenant", "begin revoke"})) {
+				t.Fatalf("revoked grant left the lease open after tenant dispatch: %v, %v", j.events, err)
+			}
 		})
 	}
 }
@@ -58,6 +62,11 @@ func TestCNPGMigrationCoordinatorReconcilesClosingLeaseAfterRestart(t *testing.T
 	if err := c.Revoke(t.Context(), record.Request); !errors.Is(err, dborderowner.ErrUnavailable) ||
 		j.record.Phase != CNPGMigrationClosing || !slices.Equal(j.events, []string{"begin revoke", "drain", "destroy"}) {
 		t.Fatalf("uncertain destroy advanced the durable fence: %v, %v", j.events, err)
+	}
+	j.mode, j.events = "tenant unavailable", nil
+	if err := c.Revoke(t.Context(), record.Request); !errors.Is(err, dborderowner.ErrUnavailable) ||
+		j.record.Phase != CNPGMigrationClosing || !slices.Equal(j.events, []string{"begin revoke", "drain", "destroy"}) {
+		t.Fatalf("tenant loss prevented cleanup or advanced the journal without a drain: %v, %v", j.events, err)
 	}
 	j.mode, j.events = "", nil
 	restarted := &CNPGMigrationCoordinator{broker: j, journal: j, stage: j}
@@ -105,7 +114,7 @@ func (f *migrationCoordinatorFixture) Issue(_ context.Context, key CNPGMigration
 	_ []byte, _ CNPGMigrationPod, secret []byte,
 ) (CNPGMigrationCredential, error) {
 	f.events = append(f.events, "tenant")
-	if key != f.record.Request.Key || !validMigrationPassword(secret) {
+	if key != f.record.Request.Key || !validMigrationPassword(secret) || f.mode == "grant revoked during issue" {
 		return CNPGMigrationCredential{}, dborderowner.ErrDenied
 	}
 	return CNPGMigrationCredential{Lease: key, Identity: CNPGMigrationSQLIdentity{
@@ -134,6 +143,9 @@ func (f *migrationCoordinatorFixture) BeginRevoke(_ context.Context, request CNP
 
 func (f *migrationCoordinatorFixture) Retire(context.Context, CNPGMigrationLeaseKey) (bool, error) {
 	f.events = append(f.events, "drain")
+	if f.mode == "tenant unavailable" {
+		return false, dborderowner.ErrUnavailable
+	}
 	return f.record.Phase == CNPGMigrationClosing, nil
 }
 

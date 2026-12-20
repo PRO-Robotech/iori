@@ -7,7 +7,6 @@ import (
 	"context"
 	"errors"
 	"strconv"
-	"time"
 
 	"github.com/PRO-Robotech/iori/internal/deploymentrender"
 	"github.com/PRO-Robotech/iori/internal/effectreadback"
@@ -132,14 +131,14 @@ func (o *JobApprovalObserver) ObserveDelivery(ctx context.Context, query Approva
 		return nil, nil
 	}
 	plan, run := approved.Profile, approved.Run
-	var enrollmentExpiresAt time.Time
+	var enrollment jobEnrollment
 	if cfg.LiveTargets != nil {
-		enrollmentExpiresAt, err = o.liveJobEnrollment(ctx, run)
-		if err != nil || enrollmentExpiresAt.IsZero() {
+		enrollment, err = o.liveJobEnrollment(ctx, run)
+		if err != nil || enrollment.expires.IsZero() {
 			return nil, err
 		}
 		var cancelEnrollment context.CancelFunc
-		ctx, cancelEnrollment = context.WithDeadline(ctx, enrollmentExpiresAt)
+		ctx, cancelEnrollment = context.WithDeadline(ctx, enrollment.expires)
 		defer cancelEnrollment()
 	}
 	material, err := cfg.Material(ctx, plan)
@@ -195,24 +194,24 @@ func (o *JobApprovalObserver) ObserveDelivery(ctx context.Context, query Approva
 		return nil, err
 	}
 	if cfg.LiveTargets != nil {
-		expires, err := o.liveJobEnrollment(ctx, run)
-		if err != nil || expires != enrollmentExpiresAt {
+		currentEnrollment, err := o.liveJobEnrollment(ctx, run)
+		if err != nil || currentEnrollment != enrollment {
 			return nil, err
 		}
 	}
 	var migration JobMigrationWitness
 	if selection := plan.DirectDelivery.JobMigration; !selection.IsZero() {
-		if !selection.MatchesBindings(bindings) {
+		if !selection.MatchesBindings(bindings) || !workloaddelivery.ValidMaterialDigest(enrollment.specDigest) {
 			return nil, nil
 		}
 		migration = JobMigrationWitness{Selection: selection, Run: run, Pod: query, ServiceAccountUID: string(birth.ServiceAccountUID),
-			AuditID: birth.evidenceID, ImageDigest: approved.ImageDigest, TemplateDigest: birth.TemplateDigest}
+			AuditID: birth.evidenceID, ImageDigest: approved.ImageDigest, TemplateDigest: birth.TemplateDigest, SpecDigest: enrollment.specDigest}
 	}
 	return &DeliveryApproval{jobMigration: migration, Approval: Approval{Query: query, Scope: scope, AuditID: birth.evidenceID,
 		PodOwnerUID: job.UID, RootControllerUID: job.UID, FenceTargetID: cfg.Scope.TargetID, Job: job,
 		ProtectedTargetsDigest: run.Gate.Pair.TargetsDigest, FenceInventoryDigest: digest, ACLDigest: plan.ACLDigest,
 		Projection: projection, ProfileTokenAudience: plan.DirectDelivery.SubjectTokenAudience, VaultAudience: cfg.VaultAudience,
-		ServiceAccountID: cfg.ServiceAccountID, ClientID: cfg.ClientID}, Bindings: bindings, enrollmentExpiresAt: enrollmentExpiresAt}, nil
+		ServiceAccountID: cfg.ServiceAccountID, ClientID: cfg.ClientID}, Bindings: bindings, enrollmentExpiresAt: enrollment.expires}, nil
 }
 
 func (o *JobApprovalObserver) matchesPlan(run jobledger.ActiveRunQuery, plan *effectreadback.WorkloadPlan, query ApprovalQuery) bool {

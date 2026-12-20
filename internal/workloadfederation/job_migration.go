@@ -22,6 +22,7 @@ type JobMigrationWitness struct {
 	Pod                         ApprovalQuery
 	ServiceAccountUID, AuditID  string
 	ImageDigest, TemplateDigest string
+	SpecDigest                  string
 }
 
 func (w JobMigrationWitness) valid(approval Approval) bool {
@@ -29,7 +30,8 @@ func (w JobMigrationWitness) valid(approval Approval) bool {
 		w.Run.Key.RunKey == approval.Job.RunKey && w.Run.JobUID == approval.Job.UID &&
 		w.Run.DefinitionDigest == approval.Job.DefinitionDigest && w.Run.ChangeDigest == approval.Job.ChangeDigest &&
 		w.Pod == approval.Query && w.ServiceAccountUID == approval.Scope.ServiceAccountUID && w.AuditID == approval.AuditID &&
-		workloaddelivery.ValidMaterialDigest(w.ImageDigest) && workloaddelivery.ValidMaterialDigest(w.TemplateDigest)
+		workloaddelivery.ValidMaterialDigest(w.ImageDigest) && workloaddelivery.ValidMaterialDigest(w.TemplateDigest) &&
+		workloaddelivery.ValidMaterialDigest(w.SpecDigest)
 }
 
 // JobMigrationHandoff authorizes a provider to attempt a separate SQL lease.

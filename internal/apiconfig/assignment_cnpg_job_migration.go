@@ -4,11 +4,13 @@
 package apiconfig
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"errors"
 	"time"
 
+	"github.com/PRO-Robotech/iori/internal/dborderbridge"
 	"github.com/PRO-Robotech/iori/internal/dbordereffect"
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
 	"github.com/PRO-Robotech/iori/internal/jobledger"
@@ -17,35 +19,36 @@ import (
 
 type AssignmentCNPGJobMigrationDeliveryConfig struct {
 	ApprovalKey    ed25519.PublicKey
-	ReadState      dbordereffect.ReadCNPGMigrationState
+	ReadDatabase   dborderbridge.ReadNativeMigrationDatabaseOrder
 	ReadMachineTLS dbordereffect.ReadCNPGMigrationMachineTLS
 	Journal        dbordereffect.CNPGMigrationLeaseJournal
+	ReadLease      dbordereffect.ReadCNPGMigrationLease
 	Stage          *dbordereffect.CNPGMigrationOpenBaoStage
+	OpenNetwork    OpenCNPGMigrationNetwork
 }
+
+type OpenCNPGMigrationNetwork func(context.Context, dbordereffect.CNPGMigrationLeaseRequest, workloadfederation.JobMigrationHandoff) error
 
 // AssignmentCNPGJobMigrationDelivery binds existing scoped authorities to the
 // native Job Prepare handler. It has no general secret-read route.
 type AssignmentCNPGJobMigrationDelivery struct {
-	verifier *dbordereffect.CNPGMigrationVerifier
-	config   AssignmentCNPGJobMigrationDeliveryConfig
+	config AssignmentCNPGJobMigrationDeliveryConfig
 }
 
 func NewAssignmentCNPGJobMigrationDelivery(cfg AssignmentCNPGJobMigrationDeliveryConfig) (*AssignmentCNPGJobMigrationDelivery, error) {
-	if cfg.ReadMachineTLS == nil || cfg.Journal == nil || cfg.Stage == nil {
+	if len(cfg.ApprovalKey) != ed25519.PublicKeySize || ([ed25519.PublicKeySize]byte)(cfg.ApprovalKey) == ([ed25519.PublicKeySize]byte{}) ||
+		cfg.ReadDatabase == nil || cfg.ReadMachineTLS == nil || cfg.Journal == nil || cfg.ReadLease == nil ||
+		cfg.Stage == nil || cfg.OpenNetwork == nil {
 		return nil, dborderowner.ErrInvalid
 	}
-	verifier, err := dbordereffect.NewCNPGMigrationVerifier(cfg.ApprovalKey, cfg.ReadState)
-	if err != nil {
-		return nil, err
-	}
-	cfg.ApprovalKey, cfg.ReadState = nil, nil
-	return &AssignmentCNPGJobMigrationDelivery{verifier: verifier, config: cfg}, nil
+	cfg.ApprovalKey = bytes.Clone(cfg.ApprovalKey)
+	return &AssignmentCNPGJobMigrationDelivery{config: cfg}, nil
 }
 
 // ForObserver is assigned to ResolvedJobDelivery.Migration for each reviewed
 // Job scope. The approval and current Pod are independently re-read.
 func (d *AssignmentCNPGJobMigrationDelivery) ForObserver(observer *workloadfederation.JobApprovalObserver) workloadfederation.DeliverJobMigration {
-	if d == nil || d.verifier == nil || observer == nil {
+	if d == nil || d.config.ReadDatabase == nil || observer == nil {
 		return nil
 	}
 	return func(ctx context.Context, handoff workloadfederation.JobMigrationHandoff) (workloadfederation.JobMigrationMaterial, error) {
@@ -57,65 +60,218 @@ func (d *AssignmentCNPGJobMigrationDelivery) deliver(ctx context.Context, observ
 	handoff workloadfederation.JobMigrationHandoff,
 ) (workloadfederation.JobMigrationMaterial, error) {
 	var empty workloadfederation.JobMigrationMaterial
-	witness := handoff.Witness
-	selection := witness.Selection
-	raw, err := observer.ReadSignedMigrationApproval(ctx, handoff, selection.DecisionID)
-	if err != nil {
-		return empty, err
-	}
-	receipt, err := dbordereffect.DecodeCNPGMigrationApprovalReceipt(selection, raw)
-	if err != nil {
-		return empty, workloadfederation.ErrApprovalDenied
-	}
-	job := receipt.Approval.Target.Job
-	if job.Key != witness.Run.Key || job.Gate != witness.Run.Gate ||
-		job.DefinitionDigest != witness.Run.DefinitionDigest || job.ImageDigest != witness.ImageDigest {
-		return empty, workloadfederation.ErrApprovalDenied
-	}
 	ctx, cancel := context.WithDeadline(ctx, handoff.ValidUntil)
 	defer cancel()
-	pod := dbordereffect.CNPGMigrationPod{Name: witness.Pod.PodName, UID: witness.Pod.PodUID}
-	readJob := func(ctx context.Context, key jobledger.Key, requested dbordereffect.CNPGMigrationPod) (dbordereffect.CNPGMigrationJobWitness, error) {
-		var empty dbordereffect.CNPGMigrationJobWitness
-		if key != job.Key || pod != requested {
-			return empty, dborderowner.ErrDenied
-		}
-		if err := observer.ConfirmMigrationHandoff(ctx, handoff); err != nil {
-			if errors.Is(err, workloadfederation.ErrApprovalDenied) {
-				return empty, dborderowner.ErrDenied
-			}
-			return empty, dborderowner.ErrUnavailable
-		}
-		return dbordereffect.CNPGMigrationJobWitness{Run: witness.Run, Pod: pod, ServiceAccountUID: witness.ServiceAccountUID,
-			PodAuditID: witness.AuditID, ImageDigest: witness.ImageDigest, AdmittedTemplateDigest: witness.TemplateDigest,
-			ValidUntil: handoff.ValidUntil}, nil
-	}
-	broker, err := dbordereffect.NewCNPGMigrationBroker(d.verifier, readJob, d.config.ReadMachineTLS)
+	broker, receipt, pod, err := d.migrationBroker(ctx, observer, handoff)
 	if err != nil {
-		return empty, workloadfederation.ErrApprovalUnavailable
+		return empty, err
 	}
 	coordinator, err := dbordereffect.NewCNPGMigrationCoordinator(broker, d.config.Journal, d.config.Stage)
 	if err != nil {
 		return empty, workloadfederation.ErrApprovalUnavailable
 	}
 	material, err := coordinator.Issue(ctx, receipt.Approval, receipt.Signature, pod)
-	if errors.Is(err, dborderowner.ErrDenied) || errors.Is(err, dborderowner.ErrNotFound) {
-		return empty, workloadfederation.ErrApprovalDenied
+	if err != nil {
+		return empty, migrationDeliveryError(err)
 	}
-	if err != nil || ctx.Err() != nil {
+	lease := migrationLeaseRequest(material.Lease, receipt.Approval)
+	if err := d.revokeDeniedMigration(ctx, lease, d.confirmNetworkLease(ctx, broker, receipt, pod, lease)); err != nil {
+		return empty, err
+	}
+	if err := d.config.OpenNetwork(ctx, lease, handoff); err != nil {
+		if errors.Is(err, workloadfederation.ErrApprovalDenied) {
+			return empty, d.revokeDeniedMigration(ctx, lease, err)
+		}
 		return empty, workloadfederation.ErrApprovalUnavailable
 	}
-	// The control journal commits after tenant SQL and its readback. Recheck
-	// the human grant and current database after that commit before release.
-	_, err = d.verifier.Verify(ctx, receipt.Approval, receipt.Signature)
-	if errors.Is(err, dborderowner.ErrDenied) {
-		_ = coordinator.Revoke(ctx, dbordereffect.CNPGMigrationLeaseRequest{
-			Key: material.Lease, Job: job.Key, ExpiresAt: receipt.Approval.ExpiresAt.UTC().Truncate(time.Microsecond),
-		})
-		return empty, workloadfederation.ErrApprovalDenied
-	}
-	if err != nil || ctx.Err() != nil {
-		return empty, workloadfederation.ErrApprovalUnavailable
+	if err := d.revokeDeniedMigration(ctx, lease, d.confirmNetworkLease(ctx, broker, receipt, pod, lease)); err != nil {
+		return empty, err
 	}
 	return workloadfederation.JobMigrationMaterial{DSN: material.DSN, CA: string(material.CA), ValidUntil: material.Identity.ValidUntil}, nil
+}
+
+// ConfirmNetwork reconstructs the lease from the currently admitted Job and
+// reads the issued phase independently from the writer before allowing egress.
+func (d *AssignmentCNPGJobMigrationDelivery) ConfirmNetwork(ctx context.Context, observer *workloadfederation.JobApprovalObserver,
+	lease dbordereffect.CNPGMigrationLeaseRequest, handoff workloadfederation.JobMigrationHandoff,
+) error {
+	if d == nil || d.config.ReadLease == nil || observer == nil || ctx == nil || ctx.Err() != nil {
+		return workloadfederation.ErrApprovalUnavailable
+	}
+	if !lease.Valid() || !time.Now().Before(lease.ExpiresAt) || !time.Now().Before(handoff.ValidUntil) {
+		return workloadfederation.ErrApprovalDenied
+	}
+	ctx, cancel := context.WithDeadline(ctx, handoff.ValidUntil)
+	defer cancel()
+	broker, receipt, pod, err := d.migrationBroker(ctx, observer, handoff)
+	if err != nil {
+		return err
+	}
+	approval, witness := receipt.Approval, handoff.Witness
+	if lease.Job != approval.Target.Job.Key || lease.Key.Database != approval.Target.Database ||
+		lease.Key.DecisionID != approval.DecisionID || lease.Key.ApprovalDigest != witness.Selection.ApprovalDigest ||
+		lease.Key.JobUID != witness.Run.JobUID || lease.Key.PodUID != pod.UID || !lease.ExpiresAt.Equal(approval.ExpiresAt) {
+		return workloadfederation.ErrApprovalDenied
+	}
+	// Confirm the reconciler's whole lease before a definitive grant denial
+	// is allowed to close it. A copied or incomplete policy cannot do so.
+	if err := d.readIssuedMigration(ctx, lease); err != nil {
+		return err
+	}
+	return d.revokeDeniedMigration(ctx, lease, d.confirmNetworkLease(ctx, broker, receipt, pod, lease))
+}
+
+// RevokeNetworkLease fences a lease after the network reconciler has
+// confirmed withdrawal of the exact Pod, run or assignment. Its input is
+// restricted to the reconciler's installed, authenticated policy.
+func (d *AssignmentCNPGJobMigrationDelivery) RevokeNetworkLease(ctx context.Context, lease dbordereffect.CNPGMigrationLeaseRequest) error {
+	if d == nil || d.config.ReadLease == nil || d.config.Journal == nil || ctx == nil || ctx.Err() != nil {
+		return workloadfederation.ErrApprovalUnavailable
+	}
+	record, err := d.config.ReadLease(ctx, lease)
+	if err != nil {
+		return migrationDeliveryError(err)
+	}
+	if !record.Valid() || record.Request != lease {
+		return workloadfederation.ErrApprovalDenied
+	}
+	switch record.Phase {
+	case dbordereffect.CNPGMigrationClosing, dbordereffect.CNPGMigrationRetired:
+		return nil
+	case dbordereffect.CNPGMigrationIssued:
+		return d.beginMigrationRevocation(ctx, lease)
+	default:
+		return workloadfederation.ErrApprovalDenied
+	}
+}
+
+func (d *AssignmentCNPGJobMigrationDelivery) migrationBroker(ctx context.Context, observer *workloadfederation.JobApprovalObserver,
+	handoff workloadfederation.JobMigrationHandoff,
+) (*dbordereffect.CNPGMigrationBroker, dbordereffect.CNPGMigrationApprovalReceipt, dbordereffect.CNPGMigrationPod, error) {
+	var none dbordereffect.CNPGMigrationApprovalReceipt
+	var noPod dbordereffect.CNPGMigrationPod
+	witness := handoff.Witness
+	selection := witness.Selection
+	raw, err := observer.ReadSignedMigrationApproval(ctx, handoff, selection.DecisionID)
+	if err != nil {
+		return nil, none, noPod, err
+	}
+	receipt, err := dbordereffect.DecodeCNPGMigrationApprovalReceipt(selection, raw)
+	if err != nil {
+		return nil, none, noPod, workloadfederation.ErrApprovalDenied
+	}
+	job := dbordereffect.CNPGMigrationJob{Key: witness.Run.Key, Gate: witness.Run.Gate, SpecDigest: witness.SpecDigest,
+		DefinitionDigest: witness.Run.DefinitionDigest, ImageDigest: witness.ImageDigest}
+	if job != receipt.Approval.Target.Job {
+		return nil, none, noPod, workloadfederation.ErrApprovalDenied
+	}
+	pod := dbordereffect.CNPGMigrationPod{Name: witness.Pod.PodName, UID: witness.Pod.PodUID}
+	readJob := func(ctx context.Context, key jobledger.Key, requested dbordereffect.CNPGMigrationPod) (dbordereffect.CNPGMigrationJobWitness, error) {
+		var empty dbordereffect.CNPGMigrationJobWitness
+		if key != job.Key || pod != requested {
+			return empty, dborderowner.ErrDenied
+		}
+		if err := confirmMigrationHandoff(ctx, observer, handoff); err != nil {
+			return empty, err
+		}
+		return dbordereffect.CNPGMigrationJobWitness{Run: witness.Run, Pod: pod, ServiceAccountUID: witness.ServiceAccountUID,
+			PodAuditID: witness.AuditID, ImageDigest: witness.ImageDigest, AdmittedTemplateDigest: witness.TemplateDigest,
+			ValidUntil: handoff.ValidUntil}, nil
+	}
+	verify, err := dbordereffect.NewCNPGMigrationVerifier(d.config.ApprovalKey,
+		func(ctx context.Context, subject string, key jobledger.Key, order dborderowner.EffectOrder, version string) (dbordereffect.CNPGMigrationState, error) {
+			var empty dbordereffect.CNPGMigrationState
+			if key != job.Key {
+				return empty, dborderowner.ErrDenied
+			}
+			fact, err := d.config.ReadDatabase(ctx, subject, order, version)
+			if err != nil {
+				return empty, err
+			}
+			return cnpgMigrationState(order, version, job, fact)
+		})
+	if err != nil {
+		return nil, none, noPod, workloadfederation.ErrApprovalUnavailable
+	}
+	broker, err := dbordereffect.NewCNPGMigrationBroker(verify, readJob, d.config.ReadMachineTLS)
+	if err != nil {
+		return nil, none, noPod, workloadfederation.ErrApprovalUnavailable
+	}
+	return broker, receipt, pod, nil
+}
+
+func confirmMigrationHandoff(ctx context.Context, observer *workloadfederation.JobApprovalObserver, handoff workloadfederation.JobMigrationHandoff) error {
+	err := observer.ConfirmMigrationHandoff(ctx, handoff)
+	switch {
+	case errors.Is(err, workloadfederation.ErrApprovalDenied):
+		return dborderowner.ErrDenied
+	case err != nil:
+		return dborderowner.ErrUnavailable
+	default:
+		return nil
+	}
+}
+
+func (d *AssignmentCNPGJobMigrationDelivery) confirmNetworkLease(ctx context.Context, broker *dbordereffect.CNPGMigrationBroker,
+	receipt dbordereffect.CNPGMigrationApprovalReceipt, pod dbordereffect.CNPGMigrationPod, lease dbordereffect.CNPGMigrationLeaseRequest,
+) error {
+	key, err := broker.Prepare(ctx, receipt.Approval, receipt.Signature, pod)
+	if err != nil {
+		return migrationDeliveryError(err)
+	}
+	if migrationLeaseRequest(key, receipt.Approval) != lease || !time.Now().Before(lease.ExpiresAt) {
+		return workloadfederation.ErrApprovalDenied
+	}
+	return d.readIssuedMigration(ctx, lease)
+}
+
+func (d *AssignmentCNPGJobMigrationDelivery) readIssuedMigration(ctx context.Context, lease dbordereffect.CNPGMigrationLeaseRequest) error {
+	record, err := d.config.ReadLease(ctx, lease)
+	if err != nil {
+		return migrationDeliveryError(err)
+	}
+	if !record.Valid() || record.Request != lease || record.Phase != dbordereffect.CNPGMigrationIssued ||
+		!time.Now().Before(lease.ExpiresAt) {
+		return workloadfederation.ErrApprovalDenied
+	}
+	if ctx.Err() != nil {
+		return workloadfederation.ErrApprovalUnavailable
+	}
+	return nil
+}
+
+func (d *AssignmentCNPGJobMigrationDelivery) revokeDeniedMigration(ctx context.Context, lease dbordereffect.CNPGMigrationLeaseRequest, err error) error {
+	if errors.Is(err, workloadfederation.ErrApprovalDenied) {
+		// Stop new issuance even when this Prepare cannot wait for drain.
+		cleanup, stop := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+		defer stop()
+		if closeErr := d.beginMigrationRevocation(cleanup, lease); closeErr != nil {
+			return closeErr
+		}
+	}
+	return err
+}
+
+func (d *AssignmentCNPGJobMigrationDelivery) beginMigrationRevocation(ctx context.Context, lease dbordereffect.CNPGMigrationLeaseRequest) error {
+	record, err := d.config.Journal.BeginRevoke(ctx, lease)
+	if err != nil {
+		return migrationDeliveryError(err)
+	}
+	if !record.Valid() || record.Request != lease ||
+		(record.Phase != dbordereffect.CNPGMigrationClosing && record.Phase != dbordereffect.CNPGMigrationRetired) {
+		return workloadfederation.ErrApprovalUnavailable
+	}
+	return nil
+}
+
+func migrationLeaseRequest(key dbordereffect.CNPGMigrationLeaseKey, approval dbordereffect.CNPGMigrationApproval) dbordereffect.CNPGMigrationLeaseRequest {
+	return dbordereffect.CNPGMigrationLeaseRequest{Key: key, Job: approval.Target.Job.Key,
+		ExpiresAt: approval.ExpiresAt.UTC().Truncate(time.Microsecond)}
+}
+
+func migrationDeliveryError(err error) error {
+	if errors.Is(err, dborderowner.ErrDenied) || errors.Is(err, dborderowner.ErrNotFound) {
+		return workloadfederation.ErrApprovalDenied
+	}
+	return workloadfederation.ErrApprovalUnavailable
 }

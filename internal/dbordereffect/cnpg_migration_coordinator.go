@@ -44,7 +44,7 @@ func NewCNPGMigrationCoordinator(broker *CNPGMigrationBroker, journal CNPGMigrat
 // OpenBao CAS readback, tenant PostgreSQL and control-journal confirmation.
 func (c *CNPGMigrationCoordinator) Issue(ctx context.Context, approval CNPGMigrationApproval, signature []byte,
 	pod CNPGMigrationPod,
-) (CNPGMigrationCredential, error) {
+) (_ CNPGMigrationCredential, issueErr error) {
 	var empty CNPGMigrationCredential
 	if c == nil || c.broker == nil || ctx == nil || ctx.Err() != nil {
 		return empty, dborderowner.ErrUnavailable
@@ -66,6 +66,20 @@ func (c *CNPGMigrationCoordinator) Issue(ctx context.Context, approval CNPGMigra
 	if !reserved.Valid() || reserved.Request != request || !reserved.open() {
 		return empty, dborderowner.ErrDenied
 	}
+	defer func() {
+		if !errors.Is(issueErr, dborderowner.ErrDenied) {
+			return
+		}
+		// A grant can be revoked after tenant SQL has committed. Preserve
+		// uncertain I/O for exact retry, and fence authoritative denials.
+		closeCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+		defer stop()
+		record, err := c.journal.BeginRevoke(closeCtx, request)
+		if err != nil || !record.Valid() || record.Request != request ||
+			(record.Phase != CNPGMigrationClosing && record.Phase != CNPGMigrationRetired) {
+			issueErr = dborderowner.ErrUnavailable
+		}
+	}()
 	password, err := c.stage.Stage(ctx, reserved)
 	defer clear(password)
 	if err != nil || ctx.Err() != nil {
@@ -125,12 +139,15 @@ func (c *CNPGMigrationCoordinator) Revoke(ctx context.Context, request CNPGMigra
 	default:
 		return dborderowner.ErrDenied
 	}
-	drained, err := c.broker.Retire(ctx, request.Key)
-	if err != nil || !drained || ctx.Err() != nil {
-		return migrationBrokerError(err)
+	drained, drainErr := c.broker.Retire(ctx, request.Key)
+	if ctx.Err() != nil {
+		return dborderowner.ErrUnavailable
 	}
-	if err := c.stage.Destroy(ctx, closed); err != nil || ctx.Err() != nil {
-		return migrationBrokerError(err)
+	// Closing already authorizes consuming the staged value. Stop retaining
+	// it if the tenant is unreachable while its SQL fence is still pending.
+	stageErr := c.stage.Destroy(ctx, closed)
+	if drainErr != nil || !drained || stageErr != nil || ctx.Err() != nil {
+		return migrationBrokerError(errors.Join(drainErr, stageErr))
 	}
 	return c.journal.FinishRevoke(ctx, closed)
 }

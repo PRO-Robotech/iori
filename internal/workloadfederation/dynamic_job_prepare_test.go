@@ -14,7 +14,6 @@ import (
 	"testing"
 	"time"
 
-	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/PRO-Robotech/iori/internal/jobissuance"
@@ -55,26 +54,15 @@ func TestDynamicPrepareJobConfirmsFederationAndDurableIssuance(t *testing.T) {
 				expires = timestamppb.New(time.Now().Add(-time.Second))
 			}
 			run := f.delivery.Run
-			pair := run.Gate.Pair
 			address := run.Key.Address
+			specDigest := provenanceDigest("e")
 			var targetReads int
 			config.LiveTargets = dynamicPrepareTarget(func(_ context.Context, environment string) (*ioriv1.ControllerTarget, error) {
 				if environment != address.EnvironmentID {
 					t.Fatal("Job federation read another Environment")
 				}
 				targetReads++
-				return &ioriv1.ControllerTarget{Target: &ioriv1.ControllerTargetSummary{
-					Address: &ioriv1.EnvironmentAddress{AccountId: address.AccountID, ProjectId: address.ProjectID,
-						ApplicationId: address.ApplicationID, EnvironmentId: address.EnvironmentID},
-					Mode: "active", Generation: pair.Generation, Revision: proto.Int64(pair.Revision),
-				}, PlanState: "usable", ProtectedTargetsDigest: pair.TargetsDigest,
-					ProtectedTargets: []*ioriv1.FenceTarget{{Kind: "jobs", TargetId: config.Scope.TargetID}},
-					Current: &ioriv1.SpecSnapshot{Revision: pair.Revision, Spec: &ioriv1.ApplicationSpec{Components: []*ioriv1.ComponentSpec{
-						{Kind: "job", ComponentId: run.Key.ComponentID, RunKey: proto.String(run.Key.RunKey)},
-					}}, ComponentFingerprints: []*ioriv1.ComponentFingerprint{{ComponentId: run.Key.ComponentID, Fingerprint: run.DefinitionDigest}}},
-					LiveWorkloadIdentity: &ioriv1.LiveWorkloadIdentity{ClusterId: config.ClusterID, Audience: config.VaultAudience,
-						ServiceAccountId: config.ServiceAccountID, ClientId: config.ClientID, ExpiresAt: expires},
-				}, nil
+				return nativeJobTestTarget(config, run, specDigest, expires), nil
 			})
 			pod := PodBinding{Namespace: address.AccountID, ServiceAccount: address.ApplicationID, ServiceAccountUID: config.ServiceAccountUID,
 				PodName: f.query.PodName, PodUID: f.query.PodUID}
@@ -128,7 +116,7 @@ func TestDynamicPrepareJobConfirmsFederationAndDurableIssuance(t *testing.T) {
 					if response.Body.Len() != 0 || records != 1 || reviews.Load() != 2 || handoff.Prepare.Digest != receipt ||
 						handoff.AttemptID != attemptID || !time.Now().Before(handoff.ValidUntil) || witness.Selection != selection ||
 						witness.Pod != f.query || witness.Run.JobUID != f.jobUID || witness.Run.Gate != run.Gate ||
-						witness.Run.Key != run.Key || witness.ImageDigest != f.delivery.ImageDigest ||
+						witness.Run.Key != run.Key || witness.ImageDigest != f.delivery.ImageDigest || witness.SpecDigest != specDigest ||
 						witness.ServiceAccountUID != config.ServiceAccountUID || witness.AuditID != brokerUID("4") ||
 						!workloaddelivery.ValidMaterialDigest(witness.TemplateDigest) {
 						t.Fatal("migration provider escaped the sealed run, live birth or confirmed delivery attempt")

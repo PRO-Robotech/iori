@@ -61,6 +61,10 @@ type CNPGMigrationLeaseRecord struct {
 	LoginOID uint32
 }
 
+// ReadCNPGMigrationLease confirms an exact immutable lease request in the WAL
+// journal. It does not reserve or change a lease.
+type ReadCNPGMigrationLease func(context.Context, CNPGMigrationLeaseRequest) (CNPGMigrationLeaseRecord, error)
+
 func (r CNPGMigrationLeaseRecord) Valid() bool {
 	if !r.Request.Valid() || r.Version <= 0 {
 		return false

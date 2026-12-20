@@ -132,7 +132,12 @@ func OpenAssignmentCNPGMigrationStage(ctx context.Context, path string) (*http.S
 		release()
 		return nil, nil, err
 	}
+	readback := cnpgMigrationLeaseReadbackHandler(caller, journal.ReadLease)
 	server.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == AssignmentCNPGMigrationLeaseReadbackPath {
+			readback.ServeHTTP(w, r)
+			return
+		}
 		attempt, cancel := context.WithTimeout(r.Context(), cnpgMigrationStageRequestTimeout)
 		defer cancel()
 		handler.ServeHTTP(w, r.WithContext(attempt))
