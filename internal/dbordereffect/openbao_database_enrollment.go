@@ -59,6 +59,13 @@ func DatabaseEnrollmentNames(scope dborderowner.Scope, generation string) (OpenB
 	}, nil
 }
 
+// RoleNames returns the provisioner followed by the five readback
+// identities in the stable enrollment receipt order.
+func (n OpenBaoDatabaseEnrollmentNames) RoleNames() [6]string {
+	p := n.Provisioner
+	return [6]string{p, p + "-auth", p + "-role", p + "-policy", p + "-lookup", p + "-binding"}
+}
+
 func openBaoEnvironmentNamespace(scope dborderowner.Scope) string {
 	a := scope.Address
 	return databaseidentity.OpenBaoNamespace(scope.InstallationID, a.AccountID, a.ProjectID, a.ApplicationID, a.EnvironmentID)

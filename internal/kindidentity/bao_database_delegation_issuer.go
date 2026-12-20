@@ -53,6 +53,12 @@ func planDatabaseEnrollmentIssuers() (databaseEnrollmentIssuers, error) {
 	rolePattern := databaseEnrollmentRoleNamePrefix + "*"
 	bindings[managedRole] = databaseEnrollmentCreateKubernetesRole(databaseEnrollmentKubernetesParameters(rolePattern, "iori://kind/"+rolePattern))
 
+	observerPattern := databaseEnrollmentObserverPrefix + "*"
+	policies[rolePath+"/"+observerPattern] = databaseEnrollmentRead()
+	policies[policyPath+observerPattern] = databaseEnrollmentWrite(map[string][]any{"policy": {}, "cas": {"-1"}, "cas_required": {true}})
+	bindings[policyPath+observerPattern] = databaseEnrollmentRead()
+	bindings[rolePath+"/"+observerPattern] = databaseEnrollmentCreateKubernetesRole(databaseEnrollmentObserverParameters(observerPattern))
+
 	for _, probe := range []struct {
 		prefix, audience string
 		uses             int
@@ -174,7 +180,11 @@ func (b baoClient) issueDatabaseEnrollmentRoles(ctx context.Context, kubernetesJ
 	if err != nil {
 		return err
 	}
-	return issuer.issue(ctx, []DatabaseEnrollmentKubernetesRole{delegation.Reader, delegation.Writer}, checkCurrent)
+	observer, err := planDatabaseEnrollmentObserver(before.Scope, before.EnrollmentGeneration)
+	if err != nil {
+		return err
+	}
+	return issuer.issue(ctx, []DatabaseEnrollmentKubernetesRole{delegation.Reader, delegation.Writer, observer}, checkCurrent)
 }
 
 type databaseEnrollmentRoleIssuer struct {
@@ -297,6 +307,8 @@ func (b baoClient) verifyDatabaseEnrollmentDelegationRecords(ctx context.Context
 
 func matchesDatabaseManagedKubernetesRole(data map[string]any, role DatabaseEnrollmentKubernetesRole) bool {
 	switch {
+	case databaseEnrollmentObserverName.MatchString(role.Name):
+		return matchesDatabaseEnrollmentObserver(data, role)
 	case databaseDataProbeRoleName.MatchString(role.Name):
 		return matchesDatabaseProxyProbeKubernetesRole(data, role, DatabaseDataProbeAudience, 1)
 	case databaseBindingReadRoleName.MatchString(role.Name):
@@ -324,7 +336,7 @@ func (b baoClient) checkNoDatabaseEnrollmentPolicyBinding(ctx context.Context, t
 	for _, key := range keys {
 		name, _ := key.(string)
 		if name != DatabaseEnrollmentPolicyIssuerRole && name != DatabaseEnrollmentRoleIssuerRole && name != DatabaseOfferReaderRole &&
-			!databaseEnrollmentManagedRoleName.MatchString(name) &&
+			!databaseEnrollmentManagedRoleName.MatchString(name) && !databaseEnrollmentObserverName.MatchString(name) &&
 			!databaseDataProbeRoleName.MatchString(name) && !databaseBindingReadRoleName.MatchString(name) && !databaseBindingIssueRoleName.MatchString(name) {
 			return errors.New("unexpected role in the OpenBao database authorization catalog")
 		}

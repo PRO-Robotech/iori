@@ -225,8 +225,7 @@ func (r *OpenBaoDatabaseEnrollmentReader) readScope(ctx context.Context, names O
 		incarnation.PrimaryConfig == nil || incarnation.BindingConfig == nil {
 		return none, dborderowner.ErrUnavailable
 	}
-	for i, suffix := range [...]string{"", "-auth", "-role", "-policy", "-lookup", "-binding"} {
-		name := names.Provisioner + suffix
+	for i, name := range names.RoleNames() {
 		role := OpenBaoDatabaseEnrollmentNativeRole{Name: name,
 			Certificate: read(child+"auth/"+databaseEnrollmentCertMount+"/certs/"+name, "cert"),
 			Policy:      read(child+"sys/policies/acl/"+name, ""), Entity: read(child+"identity/entity/name/"+name, "identity")}

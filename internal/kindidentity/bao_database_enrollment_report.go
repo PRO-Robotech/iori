@@ -92,13 +92,13 @@ func DatabaseEnrollmentReceiptSHA256(r DatabaseEnrollmentReceipt) ([sha256.Size]
 		baoDatabaseControllerPin(r.IssuerSPKI) == none || baoDatabaseControllerPin(r.PlanSHA256) == none {
 		return none, dborderowner.ErrInvalid
 	}
-	suffixes := [...]string{"", "-auth", "-role", "-policy", "-lookup", "-binding"}
-	if len(r.Identities) != len(suffixes) {
+	roleNames := names.RoleNames()
+	if len(r.Identities) != len(roleNames) {
 		return none, dborderowner.ErrInvalid
 	}
-	entities, keys := make(map[string]bool, len(suffixes)), make(map[string]bool, len(suffixes))
+	entities, keys := make(map[string]bool, len(roleNames)), make(map[string]bool, len(roleNames))
 	for i, identity := range r.Identities {
-		name := names.Provisioner + suffixes[i]
+		name := roleNames[i]
 		if identity.Role != name || identity.Policy != name || !jwsv1.ValidID(identity.EntityID) || entities[identity.EntityID] ||
 			baoDatabaseControllerPin(identity.SPKISHA256) == none || keys[identity.SPKISHA256] {
 			return none, dborderowner.ErrInvalid

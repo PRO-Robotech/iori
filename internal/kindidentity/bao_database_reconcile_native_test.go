@@ -9,6 +9,7 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
@@ -119,6 +120,8 @@ func TestOpenBaoNativeDatabaseKubernetesReconcile(t *testing.T) {
 	} {
 		*role.public, _ = nativeDatabaseEnrollmentCertificate(t, bao, root, issuerID, names.Provisioner+role.suffix)
 	}
+	controllerCert, controllerKey := nativeDatabaseEnrollmentCertificate(t, bao, root, issuerID, "iori-controller")
+	controller := tls.Certificate{Certificate: [][]byte{decodeKindPKIPEM(controllerCert, "CERTIFICATE")}, PrivateKey: controllerKey}
 	delegation, err := PlanDatabaseEnrollmentDelegation(desired, anchors)
 	if err != nil {
 		t.Fatal(err)
@@ -131,6 +134,12 @@ func TestOpenBaoNativeDatabaseKubernetesReconcile(t *testing.T) {
 	for _, role := range []DatabaseEnrollmentKubernetesRole{delegation.Reader, delegation.Writer, issuers.policy, issuers.binding} {
 		tokens[role.Audience] = databaseEnrollmentFixtureJWT(t, role.Audience)
 	}
+	readerKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	readerJWT := databaseOfferFixtureJWT(t, readerKey, time.Now(), databaseOfferReaderIdentity(), DatabaseEnrollmentObserverAudience, nil)
+	tokens[DatabaseEnrollmentObserverAudience] = readerJWT
 	reviewer := databaseEnrollmentFixtureJWT(t, "fixture.kubernetes")
 	reviews := new(atomic.Int64)
 	kube := httptest.NewTLSServer(databaseEnrollmentTokenReview(t, tokens, reviewer, reviews))
@@ -207,7 +216,7 @@ func TestOpenBaoNativeDatabaseKubernetesReconcile(t *testing.T) {
 			return tokens[audience], time.Now().Add(10 * time.Second), ctx.Err()
 		},
 	}
-	if err := IssueBaoDatabaseEnrollmentDelegation(ctx, config, desired); err != nil || confirmations != 6 || reviews.Load() != 2 {
+	if err := IssueBaoDatabaseEnrollmentDelegation(ctx, config, desired); err != nil || confirmations != 8 || reviews.Load() != 2 {
 		t.Fatalf("initial delegation: confirmations=%d, TokenReviews=%d, err=%v", confirmations, reviews.Load(), err)
 	}
 	confirmations = 0
@@ -224,6 +233,10 @@ func TestOpenBaoNativeDatabaseKubernetesReconcile(t *testing.T) {
 	if err != nil || !reflect.DeepEqual(first, second) || confirmations != 2 || reviews.Load() != 8 {
 		t.Fatalf("repeat did not recover the same enrollment: confirmations=%d, TokenReviews=%d, err=%v", confirmations, reviews.Load(), err)
 	}
+	t.Run("independent assignment controller", func(t *testing.T) {
+		apiJWT := databaseOfferFixtureJWT(t, readerKey, time.Now(), databaseOfferReaderIdentity(), kubernetesIssuer, nil)
+		checkNativeEnrollmentObserver(t, bao, first, anchors, controller, tlsCA, apiJWT, readerJWT)
+	})
 	confirmations, rejectFinal = 0, true
 	if receipt, err := ReconcileBaoDatabaseEnrollment(ctx, config, desired); err == nil || receipt.Version != 0 {
 		t.Fatalf("changed final WAL was published: %+v, %v", receipt, err)
@@ -334,12 +347,15 @@ func databaseEnrollmentTokenReview(t *testing.T, tokens map[string]string, revie
 			w.WriteHeader(http.StatusForbidden)
 			return
 		}
-		auditor := FoundationAuditor()
+		auditor, uid := FoundationAuditor(), fixtureControllerUID
+		if review.Spec.Audiences[0] == DatabaseEnrollmentObserverAudience {
+			auditor, uid = databaseOfferReaderIdentity(), databaseTokenTestSAUID
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"apiVersion": "authentication.k8s.io/v1", "kind": "TokenReview",
 			"status": map[string]any{"authenticated": true, "audiences": review.Spec.Audiences, "user": map[string]string{
-				"username": "system:serviceaccount:" + auditor.Namespace + ":" + auditor.ServiceAccount, "uid": fixtureControllerUID,
+				"username": "system:serviceaccount:" + auditor.Namespace + ":" + auditor.ServiceAccount, "uid": uid,
 			}},
 		})
 	}

@@ -143,25 +143,9 @@ func databaseOfferMaterialPaths(paths ...string) bool {
 func (b baoClient) checkDatabaseOffer(ctx context.Context, cfg DatabaseOfferReadConfig) (time.Time, error) {
 	ctx, cancel := context.WithTimeout(ctx, databaseOfferReaderTTL)
 	defer cancel()
-	if len(cfg.PodName) > 253 || !jwsv1.ValidJTI(cfg.PodUID) {
-		return time.Time{}, errDatabaseKubernetesToken
-	}
-	for label := range strings.SplitSeq(cfg.PodName, ".") {
-		if !databaseTokenPodLabel.MatchString(label) {
-			return time.Time{}, errDatabaseKubernetesToken
-		}
-	}
-	_, base, err := cfg.readToken(cfg.KubernetesTokenFile, kubernetesIssuer)
+	credential, uid, until, err := cfg.projectedReader(ctx, DatabaseOfferReaderAudience)
 	if err != nil {
 		return time.Time{}, err
-	}
-	credential, projected, err := cfg.readToken(cfg.OfferTokenFile, DatabaseOfferReaderAudience)
-	if err != nil || projected.accountUID != base.accountUID || projected.expiresAt-projected.issuedAt > databaseKubernetesTokenLifetime {
-		return time.Time{}, errDatabaseKubernetesToken
-	}
-	until, _ := ctx.Deadline()
-	for _, expiry := range [...]int64{base.expiresAt, projected.expiresAt} {
-		until = earlierDatabaseEnrollmentDeadline(until, time.Unix(expiry, 0))
 	}
 	ctx, expire := context.WithDeadline(ctx, until)
 	defer expire()
@@ -173,7 +157,7 @@ func (b baoClient) checkDatabaseOffer(ctx context.Context, cfg DatabaseOfferRead
 	if err != nil {
 		return time.Time{}, err
 	}
-	token, expiry, err := b.loginDatabaseOfferReader(ctx, credential, projected.accountUID)
+	token, expiry, err := b.loginDatabaseOfferReader(ctx, credential, uid)
 	if err != nil {
 		return time.Time{}, err
 	}
@@ -190,6 +174,30 @@ func (b baoClient) checkDatabaseOffer(ctx context.Context, cfg DatabaseOfferRead
 		return time.Time{}, err
 	}
 	return until.UTC(), nil
+}
+
+func (cfg DatabaseOfferReadConfig) projectedReader(ctx context.Context, audience string) (string, string, time.Time, error) {
+	if len(cfg.PodName) > 253 || !jwsv1.ValidJTI(cfg.PodUID) {
+		return "", "", time.Time{}, errDatabaseKubernetesToken
+	}
+	for label := range strings.SplitSeq(cfg.PodName, ".") {
+		if !databaseTokenPodLabel.MatchString(label) {
+			return "", "", time.Time{}, errDatabaseKubernetesToken
+		}
+	}
+	_, base, err := cfg.readToken(cfg.KubernetesTokenFile, kubernetesIssuer)
+	if err != nil {
+		return "", "", time.Time{}, err
+	}
+	credential, projected, err := cfg.readToken(cfg.OfferTokenFile, audience)
+	if err != nil || projected.accountUID != base.accountUID || projected.expiresAt-projected.issuedAt > databaseKubernetesTokenLifetime {
+		return "", "", time.Time{}, errDatabaseKubernetesToken
+	}
+	until, _ := ctx.Deadline()
+	for _, expiry := range [...]int64{base.expiresAt, projected.expiresAt} {
+		until = earlierDatabaseEnrollmentDeadline(until, time.Unix(expiry, 0))
+	}
+	return credential, projected.accountUID, until, nil
 }
 
 func (cfg DatabaseOfferReadConfig) readToken(path, audience string) (string, databaseTokenClaims, error) {
@@ -225,12 +233,16 @@ func (cfg DatabaseOfferReadConfig) readToken(path, audience string) (string, dat
 }
 
 func (b baoClient) loginDatabaseOfferReader(ctx context.Context, credential, accountUID string) (string, time.Time, error) {
+	return b.loginDatabaseControllerReader(ctx, credential, accountUID, databaseOfferReaderIdentity())
+}
+
+func (b baoClient) loginDatabaseControllerReader(ctx context.Context, credential, accountUID string, identity FoundationRole) (string, time.Time, error) {
 	if err := databaseEnrollmentContextErr(ctx); err != nil {
 		return "", time.Time{}, err
 	}
-	body, err := json.Marshal(map[string]string{"role": DatabaseOfferReaderRole, "jwt": credential})
+	body, err := json.Marshal(map[string]string{"role": identity.Name, "jwt": credential})
 	if err != nil {
-		return "", time.Time{}, errors.New("could not encode OpenBao database offer login")
+		return "", time.Time{}, errors.New("could not encode OpenBao database reader login")
 	}
 	defer clear(body)
 	var raw json.RawMessage
@@ -239,9 +251,9 @@ func (b baoClient) loginDatabaseOfferReader(ctx context.Context, credential, acc
 	if err := b.call(ctx, http.MethodPost, databaseEnrollmentAuthPrefix+"/login", "", body, &raw); err != nil {
 		return "", time.Time{}, err
 	}
-	token, ttl, ok := decodeDatabaseOfferReaderLogin(raw, accountUID)
+	token, ttl, ok := decodeDatabaseControllerLogin(raw, accountUID, identity)
 	if !ok {
-		return "", time.Time{}, errors.New("OpenBao database offer login returned unexpected authority")
+		return "", time.Time{}, errors.New("OpenBao database reader login returned unexpected authority")
 	}
 	expiry := started.Add(ttl)
 	if err := checkDatabaseEnrollmentDeadline(ctx, expiry); err != nil {
@@ -251,10 +263,13 @@ func (b baoClient) loginDatabaseOfferReader(ctx context.Context, credential, acc
 }
 
 func decodeDatabaseOfferReaderLogin(raw []byte, accountUID string) (string, time.Duration, bool) {
+	return decodeDatabaseControllerLogin(raw, accountUID, databaseOfferReaderIdentity())
+}
+
+func decodeDatabaseControllerLogin(raw []byte, accountUID string, identity FoundationRole) (string, time.Duration, bool) {
 	response, err := nativecreate.DecodeObject(raw)
 	auth, _ := response["auth"].(map[string]any)
 	metadata, _ := auth["metadata"].(map[string]any)
-	identity := databaseOfferReaderIdentity()
 	token, _ := auth["client_token"].(string)
 	entity, _ := auth["entity_id"].(string)
 	seconds := databaseTokenInteger(auth["lease_duration"])

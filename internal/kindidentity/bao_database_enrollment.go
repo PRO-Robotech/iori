@@ -226,8 +226,8 @@ func databaseEnrollmentRoles(names dbordereffect.OpenBaoDatabaseEnrollmentNames,
 	issuer *x509.Certificate,
 ) ([]databaseEnrollmentRole, error) {
 	type spec struct {
-		suffix, cert string
-		paths        map[string]any
+		cert  string
+		paths map[string]any
 	}
 	rule := func(verbs ...string) map[string]any { return map[string]any{"capabilities": verbs} }
 	paths := make(map[string]any, 2)
@@ -235,18 +235,19 @@ func databaseEnrollmentRoles(names dbordereffect.OpenBaoDatabaseEnrollmentNames,
 		paths[path] = rule("read", "update")
 	}
 	inputs := [...]spec{
-		{"", certs.Provisioner, paths},
-		{"-auth", certs.AuthMountRead, map[string]any{"sys/mounts/auth/" + databaseCertMount: rule("read", "sudo")}},
-		{"-role", certs.RoleRead, map[string]any{"auth/" + databaseCertMount + "/certs/" + names.Provisioner: rule("read")}},
-		{"-policy", certs.PolicyRead, map[string]any{"sys/policies/acl/" + names.Provisioner: rule("read")}},
-		{"-lookup", certs.AccessorLookup, map[string]any{"auth/token/lookup-accessor": rule("update")}},
-		{"-binding", certs.BindingMountRead, map[string]any{"sys/mounts/" + databaseBindingMount: rule("read")}},
+		{certs.Provisioner, paths},
+		{certs.AuthMountRead, map[string]any{"sys/mounts/auth/" + databaseCertMount: rule("read", "sudo")}},
+		{certs.RoleRead, map[string]any{"auth/" + databaseCertMount + "/certs/" + names.Provisioner: rule("read")}},
+		{certs.PolicyRead, map[string]any{"sys/policies/acl/" + names.Provisioner: rule("read")}},
+		{certs.AccessorLookup, map[string]any{"auth/token/lookup-accessor": rule("update")}},
+		{certs.BindingMountRead, map[string]any{"sys/mounts/" + databaseBindingMount: rule("read")}},
 	}
 	roles := make([]databaseEnrollmentRole, 0, len(inputs))
 	keys := make(map[[sha256.Size]byte]bool, len(inputs))
 	now := time.Now()
-	for _, input := range inputs {
-		name := names.Provisioner + input.suffix
+	roleNames := names.RoleNames()
+	for i, input := range inputs {
+		name := roleNames[i]
 		cert, err := x509.ParseCertificate(decodeKindPKIPEM(input.cert, "CERTIFICATE"))
 		if err != nil || cert.IsCA || !kindPKISubject(cert.RawSubject, name) || !kindPKIP256(cert.PublicKey) ||
 			cert.KeyUsage != x509.KeyUsageDigitalSignature || !slices.Equal(cert.ExtKeyUsage, []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}) ||
