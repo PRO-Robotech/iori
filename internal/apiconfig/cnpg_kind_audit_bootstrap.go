@@ -12,6 +12,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"time"
 
@@ -195,20 +196,20 @@ func (b cnpgKindAuditBootstrap) open(ctx context.Context) ([]*http.Server, *cnpg
 	}
 	k, err := plane.open(ctx, 5*time.Second)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, fmt.Errorf("CNPG: open Kind control plane: %w", err)
 	}
 	records := kindidentity.CNPGKindRecords{Origin: k.epoch.APIServer.Origin, Client: k.client, Token: k.readToken}
 	server, err := cnpgKindReaderService(cnpgKindAuditTimeout)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, fmt.Errorf("CNPG: load audit reader TLS: %w", err)
 	}
 	keys, cut, pins, err := loadCNPGKindKeys(ctx, records, server)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, fmt.Errorf("CNPG: verify audit signing and TLS identities: %w", err)
 	}
 	window, err := b.openWindow(ctx, k, records)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, fmt.Errorf("CNPG: open audit coverage window: %w", err)
 	}
 	active := false
 	defer func() {
@@ -218,7 +219,7 @@ func (b cnpgKindAuditBootstrap) open(ctx context.Context) ([]*http.Server, *cnpg
 	}()
 	start, err := window.Start()
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, fmt.Errorf("CNPG: read audit coverage identity: %w", err)
 	}
 	body, err := json.Marshal(b.epochRecord(start))
 	if err != nil {

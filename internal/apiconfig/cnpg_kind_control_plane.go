@@ -11,6 +11,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"fmt"
 	"io"
 	"mime"
 	"net/http"
@@ -90,7 +91,7 @@ func (p cnpgKindControlPlane) open(ctx context.Context, timeout time.Duration) (
 		return nil, dborderowner.ErrDenied
 	}
 	if !p.validPolicy() {
-		return nil, dborderowner.ErrDenied
+		return nil, fmt.Errorf("verify mounted Kind CNPG audit policy: %w", dborderowner.ErrDenied)
 	}
 	pin := sha256.Sum256(cert.RawSubjectPublicKeyInfo)
 	transport, err := dbordereffect.NewCNPGKubernetesTransport(p.CAFile, roots, pin)
@@ -113,6 +114,11 @@ func (p cnpgKindControlPlane) open(ctx context.Context, timeout time.Duration) (
 }
 
 func (p cnpgKindControlPlane) validPolicy() bool {
+	// This public hostPath is a file bind mount from the unpacked release.
+	// The installer and the audit process need not share a Unix identity.
+	if p.PolicyFile == cnpgKindAuditPolicyFile {
+		return verifyCNPGKindPolicyMount()
+	}
 	body, err := readMaterial(p.PolicyFile, 8192, false)
 	return err == nil && sha256.Sum256(body) == cnpgAuditSHA256(cnpgKindAuditPolicyDigest)
 }
