@@ -2887,8 +2887,7 @@ class ReleaseComponentsTest(ReleaseComponentsFixture):
             source = SCRIPTS.parent / KANAME_PLATFORM_ROOT / "values.yaml"
             self.assertEqual(archive.extractfile("iori-kaname/values.yaml").read(), source.read_bytes())
             with archive.extractfile("iori-kaname/files/authority/iori.iam.yaml") as packaged:
-                source = SCRIPTS.parent / "deploy/kaname/iori.iam.yaml"
-                self.assertEqual(packaged.read(), source.read_bytes())
+                self.assertEqual(packaged.read(), v74_source_bytes("deploy/kaname/iori.iam.yaml"))
         chart = self.bundle / HELM_INVENTORY["UNIFIED_IORI_CHART"]
         with tarfile.open(chart, "r:gz") as archive:
             with archive.extractfile("iori/templates/assignment-controller.yaml") as packaged:
@@ -6464,6 +6463,13 @@ class ReleaseComponentsV77Test(ReleaseComponentsFixture):
 
 
 class ReleaseComponentsV78Test(ReleaseComponentsFixture):
+    def test_kaname_parent_chart_carries_the_current_iori_authority(self):
+        source = (SCRIPTS.parent / "deploy/kaname/iori.iam.yaml").read_bytes()
+        self.assertNotEqual(source, v77_inputs()["deploy/kaname/iori.iam.yaml"])
+        with tarfile.open(self.bundle / PLATFORM_KANAME_CHART, "r:gz") as archive:
+            with archive.extractfile("iori-kaname/files/authority/iori.iam.yaml") as packaged:
+                self.assertEqual(packaged.read(), source)
+
     def test_pins_withdrawal_and_native_job_storage(self):
         self.assertEqual(self.metadata["version"], 78)
         self.assertEqual(self.metadata["migrations"]["latestVersion"], "20261220050000")
