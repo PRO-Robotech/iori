@@ -104,9 +104,7 @@ func TestO08StoreOperationIDs(t *testing.T) {
 
 	t.Run("migration_rejects_existing_ambiguity", func(t *testing.T) {
 		request := ordinaryRequest("preexisting-duplicate", "preexisting-close")
-		if _, err := repo.ReserveEnvironment(ctx, request); err != nil {
-			t.Fatalf("create collision under the old schema: %v", err)
-		}
+		writeHistoricalReservation(t, repo, request, CreateEnvironmentRPC)
 		defer reservationFixtureExec(t, admin, `DELETE FROM iori.audit_events WHERE operation_id = 'preexisting-close';
 			DELETE FROM iori.operation_receipts WHERE operation_id = 'preexisting-close'`)
 		assertOperationIDConflict(t, Migrate(ctx, admin))

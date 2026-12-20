@@ -73,10 +73,7 @@ func TestW2StoreConfirmationBoundaries(t *testing.T) {
 		t.Fatal(err)
 	}
 	reservation := fixtureReservation("confirm-project", "confirm-app", "confirm-env", "reserve-confirm")
-	reserved, err := repo.ReserveApplication(ctx, reservation)
-	if err != nil {
-		t.Fatal(err)
-	}
+	reserved := writeHistoricalReservation(t, repo, reservation, CreateApplicationRPC)
 	appAddress := reserved.Address
 	appAddress.EnvironmentID = ""
 	app := confirmationFixtureRequest(appAddress, ConfirmApplicationRPC, "confirm-app")

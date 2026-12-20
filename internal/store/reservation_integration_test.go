@@ -407,6 +407,47 @@ func fixtureReservation(project, app, env, key string) ReservationRequest {
 	}
 }
 
+// writeHistoricalReservation creates a fresh reservation on the schema before
+// registration recovery. It uses the runtime transaction and receipt writer
+// that also record the audit row. Today's idempotency read requires the later
+// recovery_profile column.
+func writeHistoricalReservation(t *testing.T, repo *Store, request ReservationRequest, rpc string) Receipt {
+	t.Helper()
+	if request.RecoveryProfile != "" || (rpc != CreateApplicationRPC && rpc != CreateEnvironmentRPC) {
+		t.Fatal("invalid historical reservation fixture")
+	}
+	ctx := t.Context()
+	receipt := Receipt{
+		Address: request.Address, ID: request.OperationID, Key: request.Key, RPC: rpc, Result: ResultReserved,
+		SubjectID: request.SubjectID, SubjectKind: request.SubjectKind, ClientID: request.ClientID,
+		RequestHash: request.RequestHash, RuleVersion: request.RuleVersion,
+		OwnerAccountID: receiptOwnerAccount(request.Address, request.OwnerAccountID),
+	}
+	err := repo.protected(ctx, request.Address, pgx.ReadCommitted, pgx.ReadWrite, func(tx pgx.Tx) (bool, error) {
+		if err := lockReservationParent(ctx, tx, request.Address, rpc); err != nil {
+			return false, err
+		}
+		at, err := databaseCommitTime(ctx, tx)
+		if err != nil {
+			return false, err
+		}
+		if rpc == CreateApplicationRPC {
+			if err := insertApplication(ctx, tx, request, at); err != nil {
+				return false, err
+			}
+		}
+		if err := insertEnvironment(ctx, tx, request, at); err != nil {
+			return false, err
+		}
+		receipt.CommittedAt = at
+		return true, writeReceipt(ctx, tx, receipt, request.RequestID, nil)
+	})
+	if err != nil {
+		t.Fatalf("write reservation on the historical schema: %v", err)
+	}
+	return receipt
+}
+
 func raceReservations(t *testing.T, reserve func(context.Context, ReservationRequest) (*Receipt, error), first, second ReservationRequest) {
 	t.Helper()
 	start := make(chan struct{})
