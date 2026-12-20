@@ -258,10 +258,26 @@
   {{- fail "the Kind application profile owns the installation switches for database and workloads" -}}
 {{- end -}}
 {{- $bindings := include "iori.kindApplicationBindings" . | mustFromJson -}}
+{{- $nativeDatabaseOrders := include "iori.kindNativeDatabaseOrders" . -}}
+{{- $nativeEnrollment := dict -}}
+{{- if $nativeDatabaseOrders -}}
+  {{- $nativeEnrollment = include "iori.kindNativeDatabaseEnrollment" (dict "root" . "bindings" $bindings) | mustFromJson -}}
+  {{- $_ := set $bindings "database.kubernetesSPKI" $nativeEnrollment.kubernetes.serverSpkiSha256 -}}
+{{- end -}}
 {{- $configs := dict -}}
 {{- range $name := list "api" "controller-profiles" "assignment-controller" "workload-delivery" "workload-guard"
                         "workload-observation" "vault-projection-proof" "vault-projection-reconcile" "vault-projection-catalog" "vault-route" -}}
   {{- $node := required (printf "missing Kind configuration %s" $name) ($.Files.Get (printf "files/kind/%s.yaml" $name)) | fromYaml -}}
+  {{- if eq $name "assignment-controller" -}}
+    {{- $nativeProfile := get $node "nativeDatabaseProfile" -}}
+    {{- $_ := unset $node "nativeDatabaseProfile" -}}
+    {{- if $nativeDatabaseOrders -}}
+      {{- $_ := mergeOverwrite $node (required "missing Kind native database profile" $nativeProfile) -}}
+      {{- $_ := set $node "databaseOrderAudit" (include "iori.kindCNPGOrderAudit" $ | mustFromJson) -}}
+    {{- end -}}
+  {{- else if and $nativeDatabaseOrders (eq $name "api") -}}
+    {{- $_ := set $node.platform.references "databases" (include "iori.kindNativeDatabaseMetadata" $ | mustFromJson) -}}
+  {{- end -}}
   {{- if and (eq $name "assignment-controller") (include "iori.kindUnifiedWALInstallation" $) -}}
     {{- $registry := (get $configs "api" | mustFromJson).platform.registry -}}
     {{- $profile := get $registry.profiles $registry.defaultProfileId -}}
@@ -290,6 +306,15 @@
   {{- $profile := required "missing Kind CNPG profile" (.Files.Get "files/kind/database.yaml") | fromYaml -}}
   {{- $db := mergeOverwrite $result.postgresql $profile.postgresql -}}
   {{- $_ := set $result "databaseOrder" (mergeOverwrite ($result.databaseOrder | default dict) $profile.databaseOrder) -}}
+  {{- if $nativeDatabaseOrders -}}
+    {{- $_ := set $result.databaseOrder "nativeEnrollment" $nativeEnrollment -}}
+    {{- $capture := dict "walClientSpkiSha256" (get $nativeEnrollment.verification "wal-client.spki.sha256") -}}
+    {{- if and (hasKey $result.databaseOrder "qualificationCapture") (not (deepEqual $result.databaseOrder.qualificationCapture $capture)) -}}
+      {{- fail "databaseOrder.qualificationCapture must match the verified CNPG WAL client" -}}
+    {{- end -}}
+    {{- $_ := set $result.databaseOrder "qualificationCapture" $capture -}}
+    {{- $_ := set $result.proxy "databaseWorkload" (dict "enabled" true "componentId" "app") -}}
+  {{- end -}}
   {{- $_ := set $result.walAdmission "enabled" true -}}
   {{- $_ := set $db "vaultWorkloadGuardCredentials" true -}}
   {{- range $key := list "walObservationSQL" "walGenesisSQL" "vaultRouteAttemptSQL" "vaultProjectionJournalSQL"

@@ -3,6 +3,78 @@ installationId: iori-mvp
 stateDirectory: /var/lib/iori-controller/journal
 pollInterval: 5s
 timeout: 3s
+nativeDatabaseProfile:
+  databaseOrderDirectory:
+    listen:
+      address: :20443
+    peerUri: spiffe://iori-kind.local/ns/prt-iori/sa/iori-proxy-internal
+    peerSpkiSha256: "@iori-public:iori-proxy-internal-client.spki.sha256"
+    guardConfigFile: /var/run/iori/cnpg-native/guard.json
+    cnpgWebhookName: cnpg-create.iori.pro-robotech.io
+    kubernetesSpkiSha256: {$ref: database.kubernetesSPKI}
+    publicationPeer:
+      useActiveAssignment: true
+    enrollmentReport:
+      openBaoProfileFile: /var/run/iori/kubernetes/openbao-profile.json
+      enrollmentVersion: 2
+  databaseOrderRuntime:
+    cnpgFile: /var/run/iori/database-qualification/cnpg.json
+    audience: iori-database-order
+    maxPermit: 20s
+    pollInterval: 1s
+    discoveryTimeout: 5s
+    reconcileTimeout: 12s
+    capturePublicKeyFile: /var/run/iori/database-qualification/capture.ed25519
+    admission:
+      owner:
+        origin: https://iori-vault-workload-route.prt-iori.svc.cluster.local:19443
+        peerUri: spiffe://iori-kind.local/owners/iori-proxy
+        tls:
+          caFile: /var/run/iori/controller/backend-servers-ca.crt
+          certificateFile: /var/run/iori/controller/controller-plan-policy.crt
+          keyFile: /var/run/iori/controller/controller-plan-policy.key
+      servingPinFile: /var/run/iori/database-v2/iori-proxy-server.spki.sha256
+      proof:
+        issuer: iori-database-order-admission
+        keyId: installation-v1
+        publicKeyFile: /var/run/iori/database-v2/admission.ed25519
+    close:
+      proof:
+        issuer: iori-database-order-close
+        keyId: installation-v1
+        publicKeyFile: /var/run/iori/database-v2/close.ed25519
+      sql:
+        clientCommonName: iori_database_qualification
+        directory:
+          dsnFile: /var/run/iori/database-qualification/qualification-directory.dsn
+          caFile: /var/run/iori/database-qualification/ca.crt
+        connection:
+          dsnFile: /var/run/iori/database-qualification/qualification.dsn
+          caFile: /var/run/iori/database-qualification/ca.crt
+    signing:
+      permit:
+        issuer: iori-database-order-permit
+        keyId: installation-v1
+        seedFile: /var/run/iori/openbao-keys/database-v2-permit.seed
+        publicKeyFile: /var/run/iori/database-v2/permit.ed25519
+      outcome:
+        issuer: iori-database-order-outcome
+        keyId: installation-v1
+        seedFile: /var/run/iori/openbao-keys/database-v2-outcome.seed
+        publicKeyFile: /var/run/iori/database-v2/outcome.ed25519
+      resources:
+        issuer: iori-database-order-resources
+        keyId: installation-v1
+        seedFile: /var/run/iori/openbao-keys/database-v2-resources.seed
+        publicKeyFile: /var/run/iori/database-v2/resources.ed25519
+      publication:
+        issuer: iori-database-order-publication
+        keyId: installation-v1
+        seedFile: /var/run/iori/openbao-keys/database-v2-publication.seed
+        publicKeyFile: /var/run/iori/database-v2/publication.ed25519
+    openBao:
+      tokenTTL: 10s
+      auditClockUncertainty: 1s
 iori:
   accountId: {$ref: federation.accountId}
   controllerId: {$ref: federation.serviceAccountId}

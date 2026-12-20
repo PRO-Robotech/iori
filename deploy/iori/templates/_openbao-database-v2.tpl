@@ -62,6 +62,11 @@
   {{- $_ := set $fields (printf "%s.ed25519" $purpose) "^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$" -}}
 {{- end -}}
 {{- $public := include "iori.databaseOpenBaoV2PublicRecord" (dict "name" "openbao-database-v2-public" "fields" $fields) | mustFromJson -}}
+{{- if include "iori.kindNativeDatabaseOrders" . -}}
+  {{- if ne (get .Values.databaseOrder.nativeEnrollment.verification "approval.ed25519") (get $public "approval.ed25519") -}}
+    {{- fail "native CNPG qualification approval key differs from the installed OpenBao approval signer" -}}
+  {{- end -}}
+{{- end -}}
 {{- $platformPins := include "iori.databaseOpenBaoV2PublicRecord" (dict "name" "openbao-database-v2-endpoints" "fields"
       (dict "openbao-server.spki.sha256" $hex "openbao-platform-database-server.spki.sha256" $hex
             "openbao-platform-database-client.spki.sha256" $hex "openbao-native-audit-server.spki.sha256" $hex)) | mustFromJson -}}

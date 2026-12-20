@@ -105,7 +105,50 @@
       (dict "to" (list (dict "podSelector" (dict "matchLabels" (dict "app.kubernetes.io/name" "iori-openbao-binding-lease"
                                                                     "app.kubernetes.io/instance" $root.Release.Name))))
             "ports" (list (dict "protocol" "TCP" "port" 8443))) -}}
+{{- $files := dict -}}
+{{- if include "iori.kindNativeDatabaseOrders" $root -}}
+  {{- $native := include "iori.kindNativeDatabaseWorkload" (dict "root" $root "mount" $mount "captureTLS" $tls.verifier) | mustFromJson -}}
+  {{- $_ := mergeOverwrite $cfg $native.config -}}
+  {{- $files = $native.files -}}
+  {{- $sources = concat $sources $native.sources -}}
+  {{- $egress = append $egress (dict "to" (list (include "iori.cnpgQualificationCapturePeer" $root | mustFromJson))
+        "ports" (list (dict "protocol" "TCP" "port" 18447))) -}}
+{{- end -}}
 {{- dict "name" $name "mode" "openbao-database-workload" "mount" $mount "config" $cfg "port" $metaPort
-      "files" (dict) "materialKind" "ConfigMap" "tlsLeaf" "tls-iori-proxy-server" "projectedSources" $sources
+      "files" $files "materialKind" "ConfigMap" "tlsLeaf" "tls-iori-proxy-server" "projectedSources" $sources
       "kubernetesToken" true "egress" $egress | toJson -}}
+{{- end -}}
+
+{{- define "iori.kindNativeDatabaseWorkload" -}}
+{{- $root := .root -}}
+{{- $mount := .mount -}}
+{{- $public := include "iori.databaseOpenBaoV2Mount" $root -}}
+{{- $seeds := "/var/run/iori/database-v2-proof-keys" -}}
+{{- $controller := get $root.Values.assignmentController.materialFiles "config.json" | mustFromJson -}}
+{{- $enrollment := $root.Values.databaseOrder.nativeEnrollment -}}
+{{- $capture := dict "owner" (dict "origin" "https://iori-cnpg-qualification-capture.prt-cnpg.svc.cluster.local:18447"
+      "peerUri" "spiffe://iori-kind.local/owners/iori-cnpg-qualification-capture" "tls" .captureTLS)
+      "peerSpkiSha256" (get $enrollment.verification "reader-server.spki.sha256") -}}
+{{- $ca := printf "%s/postgres-ca.crt" $mount -}}
+{{- $sql := dict "clientCommonName" "iori_database_qualification_proxy"
+      "directory" (dict "dsnFile" (printf "%s/qualification-directory.dsn" $mount) "caFile" $ca)
+      "connection" (dict "dsnFile" (printf "%s/qualification.dsn" $mount) "caFile" $ca) -}}
+{{- $issuer := dict "controllerId" $controller.iori.controllerId "homeAccountId" $controller.iori.accountId
+      "cnpgFile" (printf "%s/cnpg.json" $mount) "approvalSeedFile" (printf "%s/database-v2-approval.seed" $seeds)
+      "read" (dict "timeout" $controller.databaseOrderRuntime.reconcileTimeout "sql" $sql
+                "capturePublicKeyFile" (printf "%s/capture.ed25519" $mount)) "capture" $capture -}}
+{{- $admission := dict "audience" $controller.databaseOrderRuntime.audience
+      "proof" $controller.databaseOrderRuntime.admission.proof "seedFile" (printf "%s/database-v2-admission.seed" $seeds) -}}
+{{- $cnpg := include "iori.kindNativeCNPGProfile" (dict "root" $root "caFile" (printf "%s/kube-ca.crt" $mount)
+                 "tokenFile" (printf "%s/kube-token" $mount) "approvalFile" (printf "%s/approval.ed25519" $public)
+                 "approvedDirectory" "/var/lib/iori-controller/journal") -}}
+{{- $host := printf "%s-rw.%s.svc" $root.Values.postgresql.name $root.Release.Namespace -}}
+{{- $files := dict "cnpg.json" $cnpg "capture.ed25519" (get $enrollment.verification "capture.ed25519")
+      "qualification.dsn" (include "iori.walCertificateDSN" (dict "role" "iori_db_order_qualification" "host" $host "identity" (printf "%s/qualification" $mount)))
+      "qualification-directory.dsn" (include "iori.walCertificateDSN" (dict "role" "iori_db_order_scope_directory" "host" $host "identity" (printf "%s/qualification-directory" $mount))) -}}
+{{- $leaves := dict "qualification" "iori-postgres-db-order-proxy-qualification"
+                    "qualification-directory" "iori-postgres-db-order-proxy-qualification-directory" -}}
+{{- $sources := include "iori.baoProxyTLS" (dict "root" $root "leaves" $leaves) | fromJsonArray -}}
+{{- $sources = append $sources (include "iori.postgresCASource" (dict "projected" true "cluster" $root.Values.postgresql.name "path" "postgres-ca.crt") | mustFromJson) -}}
+{{- dict "config" (dict "orderAdmission" $admission "qualificationIssuer" $issuer) "files" $files "sources" $sources | mustToJson -}}
 {{- end -}}

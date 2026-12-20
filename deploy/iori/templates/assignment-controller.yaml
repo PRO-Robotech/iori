@@ -444,6 +444,11 @@ spec:
   {{- end }}
   egress:
     {{- $egress | toYaml | nindent 4 }}
+    {{- if include "iori.kindNativeDatabaseOrders" . }}
+    - to:
+        - {{ include "iori.cnpgQualificationCapturePeer" . | mustFromJson | toJson }}
+      ports: [{protocol: TCP, port: 18447}]
+    {{- end }}
     {{- if $databaseV2 }}
     {{- $port := include "iori.databaseOpenBaoV2Port" . }}
     {{- range $peer, $ns := dict "iori-proxy" "prt-iori" "iori-openbao-binding-lease" "prt-iori" "openbao-platform-controller" "prt-openbao" }}
