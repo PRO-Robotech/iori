@@ -45,6 +45,12 @@ type CNPGMigrationSQLIdentity struct {
 // and a durable reservation. Expiry stops future logins, while revocation must
 // also terminate existing sessions.
 func (p CNPGMigrationPlan) VerifySQL(ctx context.Context, probe CNPGMigrationSQLProbe) (CNPGMigrationSQLIdentity, error) {
+	return p.verifySQL(ctx, probe, pgx.ConnectConfig)
+}
+
+type connectCNPGMigrationPostgres func(context.Context, *pgx.ConnConfig) (*pgx.Conn, error)
+
+func (p CNPGMigrationPlan) verifySQL(ctx context.Context, probe CNPGMigrationSQLProbe, connect connectCNPGMigrationPostgres) (CNPGMigrationSQLIdentity, error) {
 	var empty CNPGMigrationSQLIdentity
 	if ctx == nil || ctx.Err() != nil || p.digest == "" || !time.Now().Before(p.approval.ExpiresAt) {
 		return empty, dborderowner.ErrDenied
@@ -57,7 +63,7 @@ func (p CNPGMigrationPlan) VerifySQL(ctx context.Context, probe CNPGMigrationSQL
 	defer deadline()
 	ctx, cancel := context.WithTimeout(ctx, 7*time.Second)
 	defer cancel()
-	conn, err := pgx.ConnectConfig(ctx, config)
+	conn, err := connect(ctx, config)
 	if err != nil {
 		return empty, dborderowner.ErrUnavailable
 	}

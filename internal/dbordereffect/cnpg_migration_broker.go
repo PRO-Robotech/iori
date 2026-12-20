@@ -45,6 +45,7 @@ type CNPGMigrationBroker struct {
 	verifier *CNPGMigrationVerifier
 	readJob  ReadCNPGMigrationJobWitness
 	readTLS  ReadCNPGMigrationMachineTLS
+	connect  connectCNPGMigrationPostgres
 }
 
 // NewCNPGMigrationBroker installs the independent authorities for the
@@ -53,7 +54,7 @@ func NewCNPGMigrationBroker(verifier *CNPGMigrationVerifier, readJob ReadCNPGMig
 	if verifier == nil || verifier.readState == nil || readJob == nil || readTLS == nil {
 		return nil, dborderowner.ErrInvalid
 	}
-	return &CNPGMigrationBroker{verifier: verifier, readJob: readJob, readTLS: readTLS}, nil
+	return &CNPGMigrationBroker{verifier: verifier, readJob: readJob, readTLS: readTLS, connect: pgx.ConnectConfig}, nil
 }
 
 type CNPGMigrationCredential struct {
@@ -161,7 +162,7 @@ func (b *CNPGMigrationBroker) Issue(ctx context.Context, key CNPGMigrationLeaseK
 	endpoint := url.URL{Scheme: "postgresql", User: url.UserPassword(key.Login, string(password)),
 		Host: net.JoinHostPort(config.Host, "5432"), Path: "/" + cnpgApplicationDB, RawQuery: "connect_timeout=5&sslmode=verify-full"}
 	dsn := endpoint.String()
-	identity, err := plan.VerifySQL(ctx, CNPGMigrationSQLProbe{DSN: dsn, TLS: config.TLSConfig})
+	identity, err := plan.verifySQL(ctx, CNPGMigrationSQLProbe{DSN: dsn, TLS: config.TLSConfig}, b.connect)
 	if err != nil || identity.LoginOID != oid {
 		return empty, migrationBrokerError(err)
 	}

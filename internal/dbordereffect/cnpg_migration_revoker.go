@@ -6,6 +6,8 @@ package dbordereffect
 import (
 	"context"
 
+	"github.com/jackc/pgx/v5"
+
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
 )
 
@@ -21,7 +23,7 @@ func NewCNPGMigrationRevoker(readTLS ReadCNPGMigrationMachineTLS, journal CNPGMi
 	if readTLS == nil || journal == nil || stage == nil || stage.client == nil {
 		return nil, dborderowner.ErrInvalid
 	}
-	broker := &CNPGMigrationBroker{readTLS: readTLS}
+	broker := &CNPGMigrationBroker{readTLS: readTLS, connect: pgx.ConnectConfig}
 	return &CNPGMigrationRevoker{coordinator: &CNPGMigrationCoordinator{broker: broker, journal: journal, stage: stage}}, nil
 }
 

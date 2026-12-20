@@ -25,8 +25,10 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
+	"github.com/PRO-Robotech/iori/internal/jobledger"
 )
 
 func TestCNPGMigrationBrokerPostgresCertOnlyAndScopedDML(t *testing.T) {
@@ -38,6 +40,7 @@ func TestCNPGMigrationBrokerPostgresCertOnlyAndScopedDML(t *testing.T) {
 	db := f.approval.Target.Database
 	cfg, _, _, _ := cnpgOrderRuntimeHBAFixture(t)
 	profile := cfg.Profile
+	profile.MigrationBootstrap = true
 	expiry := time.Now().UTC().Truncate(time.Second).Add(time.Hour)
 	ca, root, signer := testMaterialRoot(t, expiry)
 	profile.AccountCA.RootDERSHA256 = cnpgCertificateDigest(root)
@@ -56,9 +59,11 @@ func TestCNPGMigrationBrokerPostgresCertOnlyAndScopedDML(t *testing.T) {
 		LeafDERSHA256: cnpgCertificateDigest(client.Leaf), NotAfter: expiry}
 	materials := CNPGMigrationMachineTLS{Profile: profile, Client: observation, ClientPair: client,
 		PublicCA: ca, ServerLeafDERSHA256: f.current.ServerLeafDERSHA256}
+	other := migrationTestClientCertificate(t, root, signer, targets.Replication.CommonName, expiry)
+	materials.Frozen = testCNPGMigrationNativeObservation(t, profile, db.Order,
+		CNPGMaterialItem{Name: targets.ServerTrust.TLSSecret.Name, UID: uid(65)}, expiry)
 	materials.Frozen.Broker = observation
-	materials.Frozen.ServerTLSSecret = CNPGMaterialItem{Name: targets.ServerTrust.TLSSecret.Name, UID: uid(65)}
-	materials.Frozen.Replication.Secret = CNPGMaterialItem{Name: targets.Replication.Name, UID: uid(66)}
+	materials.Frozen.Replication.LeafDERSHA256 = cnpgCertificateDigest(other.Leaf)
 	cnf, leaf, err := materials.brokerConfig(db, f.current.ServerLeafDERSHA256)
 	if err != nil {
 		t.Fatal(err)
@@ -68,7 +73,6 @@ func TestCNPGMigrationBrokerPostgresCertOnlyAndScopedDML(t *testing.T) {
 	if _, _, err := changed.brokerConfig(db, f.current.ServerLeafDERSHA256); !errors.Is(err, dborderowner.ErrDenied) {
 		t.Fatalf("replaced machine Secret was accepted: %v", err)
 	}
-	other := migrationTestClientCertificate(t, root, signer, targets.Replication.CommonName, expiry)
 	changed = materials
 	changed.ClientPair, changed.Client.LeafDERSHA256 = other, cnpgCertificateDigest(other.Leaf)
 	if _, _, err := changed.brokerConfig(db, f.current.ServerLeafDERSHA256); !errors.Is(err, dborderowner.ErrDenied) {
@@ -81,6 +85,24 @@ func TestCNPGMigrationBrokerPostgresCertOnlyAndScopedDML(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	objects, err := DraftCNPGMigrationNativeObjects(profile, db.Order, materials.Frozen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec := jsonObject(objects[cnpgClusterIndex].Object)["spec"].(map[string]any)
+	postgres := spec["postgresql"].(map[string]any)
+	hba := "local all postgres trust\n" +
+		"hostssl postgres streaming_replica all cert map=cnpg_streaming_replica\n" +
+		"hostssl replication streaming_replica all cert map=cnpg_streaming_replica\n" +
+		"hostssl all cnpg_pooler_pgbouncer all cert map=cnpg_pooler_pgbouncer\n"
+	for _, line := range postgres["pg_hba"].([]any) {
+		hba += line.(string) + "\n"
+	}
+	hba += "host all all all scram-sha-256\n"
+	ident := "cnpg_streaming_replica streaming_replica streaming_replica\n"
+	for _, line := range postgres["pg_ident"].([]any) {
+		ident += line.(string) + "\n"
+	}
 	run := func(ctx context.Context, program string, args ...string) {
 		t.Helper()
 		out, err := exec.CommandContext(ctx, filepath.Join(bin, program), args...).CombinedOutput()
@@ -91,9 +113,7 @@ func TestCNPGMigrationBrokerPostgresCertOnlyAndScopedDML(t *testing.T) {
 	run(t.Context(), "initdb", "-D", data, "-U", "postgres", "--locale=C", "--encoding=UTF8", "--auth-local=trust", "--auth-host=reject", "--no-instructions")
 	for name, body := range map[string][]byte{
 		"root.crt": ca, "server.crt": serverPEM, "server.key": pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: key}),
-		"data/pg_hba.conf": []byte("local all postgres trust\nhostssl application iori_migration_broker all cert map=iori_migration_broker\n" +
-			"hostssl application +iori_schema_migrator,iori_example_app all scram-sha-256\nhost all all all reject\n"),
-		"data/pg_ident.conf": []byte("iori_migration_broker " + targets.Broker.CommonName + " iori_migration_broker\n"),
+		"data/pg_hba.conf": []byte(hba), "data/pg_ident.conf": []byte(ident),
 	} {
 		if err := os.WriteFile(filepath.Join(dir, name), body, 0o600); err != nil {
 			t.Fatal(err)
@@ -169,29 +189,70 @@ func TestCNPGMigrationBrokerPostgresCertOnlyAndScopedDML(t *testing.T) {
 		}
 	}
 
-	plan, err := f.verifier.Verify(t.Context(), f.approval, f.sign(t, f.approval))
+	job := &f.approval.Target.Job
+	job.Key.Address.EnvironmentID = "ien-00000000000000002"
+	job.Gate.Scope.Address = job.Key.Address
+	f.current.Target = f.approval.Target
+	now := time.Now().UTC().Truncate(time.Second)
+	f.approval.IssuedAt, f.approval.ExpiresAt = now.Add(-time.Second), now.Add(6*time.Second)
+	pod := CNPGMigrationPod{Name: "migration-pod", UID: uid(69)}
+	witness := CNPGMigrationJobWitness{Pod: pod, ServiceAccountUID: uid(51), PodAuditID: uid(52),
+		ImageDigest: job.ImageDigest, AdmittedTemplateDigest: domainDigest("fixture", []byte("template")), ValidUntil: f.approval.ExpiresAt,
+		Run: jobledger.ActiveRunQuery{Key: job.Key, Gate: job.Gate, DefinitionDigest: job.DefinitionDigest,
+			ChangeDigest: domainDigest("fixture", []byte("change")), JobUID: uid(68),
+			Slot: jobledger.Slot{ClusterID: db.Namespace.ClusterID, Namespace: job.Key.Address.AccountID,
+				NamespaceUID: uid(53), Name: jobledger.JobName(job.Key)}}}
+	migrationBroker, err := NewCNPGMigrationBroker(f.verifier,
+		func(context.Context, jobledger.Key, CNPGMigrationPod) (CNPGMigrationJobWitness, error) {
+			return witness, nil
+		},
+		func(_ context.Context, requested CNPGMigrationDatabase) (CNPGMigrationMachineTLS, error) {
+			if requested != db {
+				return CNPGMigrationMachineTLS{}, dborderowner.ErrDenied
+			}
+			return materials, nil
+		})
 	if err != nil {
 		t.Fatal(err)
 	}
-	password := strings.Repeat("A", 43)
-	var oid uint32
-	err = broker.QueryRow(t.Context(), "SELECT iori_migration.issue($1::text::uuid,$2,$3,$4::text::uuid,$5::text::uuid,$6,$7)",
-		plan.Approval().DecisionID, plan.Login(), plan.Digest(), uid(68), uid(69), plan.Approval().ExpiresAt, password).Scan(&oid)
-	if err != nil || oid == 0 {
+	migrationBroker.connect = func(ctx context.Context, config *pgx.ConnConfig) (*pgx.Conn, error) {
+		if config.Host != targets.ServerTrust.ServerDNS || config.Port != 5432 {
+			return nil, dborderowner.ErrDenied
+		}
+		local := config.Copy()
+		localRoute(local)
+		return pgx.ConnectConfig(ctx, local)
+	}
+	signature := f.sign(t, f.approval)
+	lease, err := migrationBroker.Prepare(t.Context(), f.approval, signature, pod)
+	if err != nil {
+		t.Fatal(err)
+	}
+	password := []byte(strings.Repeat("A", 43))
+	defer clear(password)
+	credential, err := migrationBroker.Issue(t.Context(), lease, f.approval, signature, pod, password)
+	if err != nil || credential.Lease != lease || credential.Identity.LoginOID == 0 || !credential.Identity.ValidUntil.Equal(f.approval.ExpiresAt) {
 		t.Fatalf("cert-authenticated broker could not issue the exact role: %v", err)
 	}
-	endpoint := url.URL{Scheme: "postgresql", Host: net.JoinHostPort(cnf.Host, "5432"), User: url.UserPassword(plan.Login(), password),
-		Path: "/application", RawQuery: "connect_timeout=5&sslmode=verify-full"}
-	migrator, err := plan.postgresConfig(CNPGMigrationSQLProbe{DSN: endpoint.String(), TLS: cnf.TLSConfig})
+	endpoint, err := url.Parse(credential.DSN)
+	if err != nil || endpoint.User == nil || endpoint.User.Username() != lease.Login || endpoint.Hostname() != targets.ServerTrust.ServerDNS {
+		t.Fatal("credential did not select the authorized SQL route")
+	}
+	plan, err := f.verifier.Verify(t.Context(), f.approval, signature)
+	if err != nil {
+		t.Fatal(err)
+	}
+	migrator, err := plan.postgresConfig(CNPGMigrationSQLProbe{DSN: credential.DSN, TLS: cnf.TLSConfig})
 	if err != nil {
 		t.Fatal(err)
 	}
 	localRoute(migrator)
 	worker := connect(migrator)
-	if got, err := plan.readSQLContract(t.Context(), worker); err != nil || got.LoginOID != oid {
-		t.Fatalf("migration login contract was not installed: %+v, %v", got, err)
+	ddl, err := os.ReadFile("../../examples/config-secret-postgres/migrations/001_notes.sql")
+	if err != nil {
+		t.Fatal(err)
 	}
-	sql(worker, "BEGIN; SET LOCAL ROLE iori_schema_migrator; CREATE TABLE iori_example.fixture (id integer PRIMARY KEY); GRANT SELECT, INSERT ON iori_example.fixture TO iori_example_app; COMMIT")
+	sql(worker, "BEGIN; SET LOCAL ROLE iori_schema_migrator;\n"+string(ddl)+"\nCOMMIT;")
 	runtime := migrator.Copy()
 	runtime.User, runtime.Password = "iori_example_app", "fixture-runtime-password"
 	reader := connect(runtime)
@@ -204,13 +265,49 @@ func TestCNPGMigrationBrokerPostgresCertOnlyAndScopedDML(t *testing.T) {
 		cnpgMigrationUser, &runtimeIdentity); !errors.Is(err, ErrUnresolvedCNPGMaterial) {
 		t.Fatalf("V3 database was accepted by a legacy runtime profile: %v", err)
 	}
-	sql(reader, "INSERT INTO iori_example.fixture VALUES (17)")
-	var value int
-	if err := reader.QueryRow(t.Context(), "SELECT id FROM iori_example.fixture").Scan(&value); err != nil || value != 17 {
-		t.Fatalf("runtime could not read its own DML: %d, %v", value, err)
+	sql(reader, "INSERT INTO iori_example.notes (id,body) VALUES (repeat('A',26),'first note')")
+	var value string
+	if err := reader.QueryRow(t.Context(), "SELECT body FROM iori_example.notes").Scan(&value); err != nil || value != "first note" {
+		t.Fatalf("runtime could not read its own DML: %v", err)
 	}
-	if _, err := reader.Exec(t.Context(), "CREATE TABLE iori_example.outside_runtime (id integer)"); err == nil {
-		t.Fatal("runtime obtained schema CREATE after the migration")
+	for _, denied := range []string{"CREATE TABLE iori_example.outside_runtime (id integer)", "SET ROLE iori_schema_migrator",
+		"UPDATE iori_example.notes SET body = 'unexpected'", "DELETE FROM iori_example.notes"} {
+		var detail *pgconn.PgError
+		if _, err := reader.Exec(t.Context(), denied); !errors.As(err, &detail) || detail.Code != "42501" {
+			t.Fatalf("runtime lacked an exact privilege denial for %q", denied)
+		}
+	}
+	sql(worker, "SET ROLE iori_schema_migrator")
+	timer := time.NewTimer(time.Until(credential.Identity.ValidUntil) + 20*time.Millisecond)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+	case <-t.Context().Done():
+		t.Fatal("timed out waiting for the broker's PostgreSQL password expiry")
+	}
+	if expired, err := pgx.ConnectConfig(t.Context(), migrator); err == nil {
+		expired.Close(t.Context())
+		t.Fatal("expired migration login authenticated again")
+	} else {
+		var detail *pgconn.PgError
+		if !errors.As(err, &detail) || detail.Code != "28P01" {
+			t.Fatalf("expected PostgreSQL to reject the expired password: %v", err)
+		}
+	}
+	if drained, err := migrationBroker.Retire(t.Context(), lease); err != nil || !drained {
+		t.Fatalf("broker could not retire the expired login: %v", err)
+	}
+	if _, err := worker.Exec(t.Context(), "SELECT 1"); err == nil {
+		t.Fatal("an existing session retained SET ROLE after the broker drained it")
+	}
+	var owner string
+	if err := admin.QueryRow(t.Context(), "SELECT pg_get_userbyid(relowner) FROM pg_class WHERE oid='iori_example.notes'::regclass").Scan(&owner); err != nil || owner != cnpgMigrationDDLRole {
+		t.Fatal("retirement lost the Notes table's stable NOLOGIN owner")
+	}
+	sql(reader, "INSERT INTO iori_example.notes (id,body) VALUES (repeat('B',26),'after retirement')")
+	var count int
+	if err := connect(runtime).QueryRow(t.Context(), "SELECT count(*) FROM iori_example.notes").Scan(&count); err != nil || count != 2 {
+		t.Fatal("runtime access did not survive migration retirement and reconnection")
 	}
 	sql(admin, "ALTER EVENT TRIGGER iori_migration_role_ceiling DISABLE")
 	if err := verifyCNPGMigrationBrokerSession(t.Context(), broker, leaf); !errors.Is(err, dborderowner.ErrDenied) {

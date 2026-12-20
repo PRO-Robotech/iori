@@ -48,7 +48,7 @@ func (b *CNPGMigrationBroker) open(ctx context.Context, database CNPGMigrationDa
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	conn, err := pgx.ConnectConfig(ctx, config)
+	conn, err := b.connect(ctx, config)
 	if err != nil {
 		return nil, nil, nil, dborderowner.ErrUnavailable
 	}
