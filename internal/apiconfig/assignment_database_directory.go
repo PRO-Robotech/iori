@@ -23,6 +23,7 @@ type assignmentDatabaseOrderDirectory struct {
 	KubernetesSPKISHA256  string                                   `json:"kubernetesSpkiSha256"`
 	AdmissionPeer         *AssignmentDatabaseAdmissionProviderPeer `json:"admissionPeer,omitempty"`
 	PublicationPeer       *AssignmentDatabasePublicationPeer       `json:"publicationPeer,omitempty"`
+	StatusPeer            *AssignmentDatabaseStatusPeer            `json:"statusPeer,omitempty"`
 	PublicationActivation *AssignmentDatabasePublicationActivation `json:"publicationActivation,omitempty"`
 	EnrollmentReport      *assignmentDatabaseEnrollmentReport      `json:"enrollmentReport,omitempty"`
 }
@@ -51,6 +52,17 @@ type AssignmentDatabasePublicationPeer struct {
 	PeerURI             string             `json:"peerUri"`
 	PeerSPKISHA256      string             `json:"peerSpkiSha256"`
 	UseActiveAssignment bool               `json:"useActiveAssignment,omitempty"`
+}
+
+// AssignmentDatabaseStatusPeer enrolls the Iori API's existing database
+// reader identity for the status route on the controller directory listener.
+type AssignmentDatabaseStatusPeer struct {
+	PeerURI        string `json:"peerUri"`
+	PeerSPKISHA256 string `json:"peerSpkiSha256"`
+}
+
+func (p AssignmentDatabaseStatusPeer) fingerprint() ([sha256.Size]byte, error) {
+	return databaseDirectoryPeerFingerprint(p.PeerURI, p.PeerSPKISHA256)
 }
 
 func databaseDirectoryPeerFingerprint(uri, fingerprint string) ([sha256.Size]byte, error) {
@@ -96,6 +108,9 @@ func (p assignmentDatabaseOrderDirectory) pins() (peer, kube [sha256.Size]byte, 
 		peerErr != nil || kubeErr != nil || peer == ([sha256.Size]byte{}) || kube == ([sha256.Size]byte{}) {
 		err = errors.New("invalid assignment database order directory configuration")
 	}
+	if p.StatusPeer != nil && p.PublicationPeer == nil {
+		return peer, kube, errors.New("database order status requires the publication peer for the same assignment")
+	}
 	if report := p.EnrollmentReport; report != nil {
 		if p.PublicationPeer == nil || report.OpenBaoProfileFile != databaseEnrollmentReportProfileFile {
 			err = errors.New("database enrollment reports require a publication peer and the installed OpenBao profile projection")
@@ -137,10 +152,12 @@ func (w *loadedAssignmentInstallationWorkload) bindDatabaseDirectoryWriter(cfg a
 		return dborderowner.ErrDenied
 	}
 	runtime.GuardConfigFile = profile.GuardConfigFile
+	publication := profile.PublicationPeer != nil && profile.PublicationPeer.allowsWriter(runtime.Owner.Registry.Scope, cfg.InstallationID)
 	runtime.activeWriter = &activeDatabaseWriterRegistration{
 		sessions: w.databaseWriterSessions, probe: *runtime.ProviderProbe,
 		vaultAudience: w.embedded.local.preparation.material.VaultAudience,
-		publication:   profile.PublicationPeer != nil && profile.PublicationPeer.allowsWriter(runtime.Owner.Registry.Scope, cfg.InstallationID),
+		publication:   publication,
+		status:        profile.StatusPeer != nil && publication,
 	}
 	runtime.ProviderProbe = nil
 	return nil

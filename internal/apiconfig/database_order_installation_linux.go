@@ -12,6 +12,7 @@ import (
 
 	"github.com/PRO-Robotech/iori/internal/dborderbridge"
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
+	"github.com/PRO-Robotech/iori/internal/dborderstatus"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/spec"
 	"github.com/PRO-Robotech/iori/internal/store"
@@ -28,6 +29,8 @@ type NativeDatabaseInstallationDirectory struct {
 	WAL                store.WALAuthority
 	AdmissionPeer      *AssignmentDatabaseAdmissionProviderPeer
 	PublicationPeer    *AssignmentDatabasePublicationPeer
+	StatusPeer         *AssignmentDatabaseStatusPeer
+	ReadStatus         dborderstatus.Reader
 	CheckCNPG          func(context.Context, dborderowner.Scope) (time.Time, error)
 	CheckOpenBao       func(context.Context) (time.Time, error)
 	// ResolveWriter looks up an active session. It must never open a new
@@ -67,6 +70,16 @@ func OpenNativeDatabaseInstallationDirectory(cfg NativeDatabaseInstallationDirec
 			return nil, err
 		}
 	}
+	if cfg.StatusPeer != nil {
+		if cfg.PublicationPeer == nil {
+			return nil, dborderowner.ErrInvalid
+		}
+		if err := attachDatabaseOrderStatus(server, cfg.InstallationID, *cfg.StatusPeer, cfg.Provider, cfg.AdmissionPeer,
+			cfg.PublicationPeer, cfg.ReadStatus); err != nil {
+			return nil, err
+		}
+	}
+
 	return server, nil
 }
 

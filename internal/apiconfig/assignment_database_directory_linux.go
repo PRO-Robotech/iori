@@ -99,6 +99,7 @@ func (w *loadedAssignmentInstallationWorkload) openAssignmentDatabaseDirectory(c
 			VaultAudience: w.embedded.local.preparation.material.VaultAudience,
 		},
 		AdmissionPeer: profile.AdmissionPeer, PublicationPeer: profile.PublicationPeer,
+		StatusPeer: profile.StatusPeer, ReadStatus: sessions.databaseStatus,
 		CheckOpenBao: checks.bao, ResolveWriter: sessions.resolve, publicationWriters: sessions,
 		CheckCNPG: func(ctx context.Context, _ dborderowner.Scope) (time.Time, error) {
 			liveTarget, liveWriter, err := w.confirmCNPGInstallationWriter(ctx, cfg.InstallationID, identities)
@@ -136,6 +137,16 @@ func (w *loadedAssignmentInstallationWorkload) openAssignmentDatabaseDirectory(c
 			return nil, errors.New("assignment database publication requires an identity distinct from Kubernetes and CNPG admission")
 		}
 	}
+	if peer := profile.StatusPeer; peer != nil {
+		pin, err := peer.fingerprint()
+		if err != nil {
+			return nil, err
+		}
+		if pin == admissionPin || pin == kubePin || ownerhttp.MatchesPeerURI(admissionCertificate.Leaf, peer.PeerURI) {
+			return nil, errors.New("assignment database status requires an identity distinct from Kubernetes and CNPG admission")
+		}
+	}
+
 	if reports != nil {
 		sessions.enrollments.reports = reports
 	}

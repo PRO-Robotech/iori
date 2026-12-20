@@ -40,6 +40,7 @@ type RuntimeConfig struct {
 	TrustedBuildTransition    *TrustedBuildTransition           `json:"trustedBuildTransition,omitempty"`
 	ScopedObservation         *scopedObservationAPIConfig       `json:"scopedObservation,omitempty"`
 	DatabaseRequests          []apiruntime.DatabaseRequestOffer `json:"databaseRequests,omitempty"`
+	DatabaseOrderStatus       *databaseOrderStatusConfig        `json:"databaseOrderStatus,omitempty"`
 	ApplicationMetrics        *applicationMetricsConfig         `json:"applicationMetrics,omitempty"`
 	IngressLogs               *ingressLogsConfig                `json:"ingressLogs,omitempty"`
 	WorkloadLogs              *ingressLogsConfig                `json:"workloadLogs,omitempty"`
@@ -217,6 +218,11 @@ func (c Config) LoadRuntime() (apiruntime.Config, error) {
 	}
 	runtime := c.Runtime
 	result.DatabaseRequests = runtime.DatabaseRequests
+	if runtime.DatabaseOrderStatus != nil {
+		if result.DatabaseOrderStatus, err = runtime.DatabaseOrderStatus.load(c.InstallationID, c.Platform.References.Databases); err != nil {
+			return apiruntime.Config{}, fmt.Errorf("load runtime.databaseOrderStatus: %w", err)
+		}
+	}
 	if runtime.ApplicationMetrics != nil {
 		if result.ApplicationMetrics, err = runtime.ApplicationMetrics.load(); err != nil {
 			return apiruntime.Config{}, fmt.Errorf("load runtime.applicationMetrics: %w", err)
