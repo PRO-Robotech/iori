@@ -5,6 +5,7 @@ package statusevidence
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"strings"
 
@@ -13,6 +14,33 @@ import (
 	"github.com/PRO-Robotech/iori/internal/apierror"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
+
+func (e *evaluator) evaluateSuspension(ctx context.Context, item work, authority Authority) (*ioriv1.ComponentStatus, error) {
+	input := item.input
+	status := &ioriv1.ComponentStatus{ComponentId: input.GetComponentId(), Kind: input.GetKind(), State: input.GetState(),
+		RequestedReplicas: proto.Int32(0), MatchingReadyReplicas: proto.Int32(0), ExpectedImageDigest: item.spec.imageDigest}
+	if input.GetState() != "suspended" {
+		return status, nil
+	}
+	if !e.query.InitialWorkloadPlacement || e.request.Historical || !e.query.Now.Before(e.observedAt.Add(SuspensionObservationWindow)) {
+		return nil, invalid(item.field+"/state", "confirm suspension with a fresh report for the current declaration")
+	}
+	verifier, ok := authority.(CurrentSuspensionVerifier)
+	if !ok {
+		return nil, apierror.Dependency()
+	}
+	err := verifier.VerifyCurrentSuspension(ctx, CurrentSuspension{
+		Scope: e.request.Scope, ProtectedTargets: e.request.ProtectedTargets, ControllerSubjectID: e.query.ControllerSubjectID,
+		ComponentID: input.GetComponentId(), ObservedAt: e.observedAt, InitialWorkloadPlacement: e.query.InitialWorkloadPlacement,
+	})
+	if errors.Is(err, ErrCurrentWorkloadMismatch) {
+		return nil, invalid(item.field+"/state", "the live Kubernetes workload has not confirmed suspension")
+	}
+	if err != nil || ctx.Err() != nil {
+		return nil, apierror.Dependency()
+	}
+	return status, nil
+}
 
 func (e *evaluator) evaluateWorkload(ctx context.Context, item work, result *Result) (*ioriv1.ComponentStatus, bool, bool, error) {
 	input := item.input

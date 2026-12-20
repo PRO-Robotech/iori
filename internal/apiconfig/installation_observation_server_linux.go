@@ -142,8 +142,12 @@ func OpenInstallationObservation(ctx context.Context, path string) (sample, read
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	readSuspension := func(ctx context.Context, query effectreadback.WorkloadSuspensionQuery) (time.Time, error) {
+		return journalReader.ObserveSuspension(ctx, query.Scope.Address, ordinaryObservationPair(query.Scope), query.ComponentID,
+			native.materialReader.VerifyOrdinaryDeploymentDrain)
+	}
 	reader.Handler, err = effectreadback.NewInstallationWorkloadOwner(fenceConfig.InstallationID, fenceConfig.TargetID,
-		cfg.Readback.CallerURIs, budget, journalReader.AllowsAddress, snapshots, native.ordinaryProfiles(journalReader))
+		cfg.Readback.CallerURIs, budget, journalReader.AllowsAddress, snapshots, native.ordinaryProfiles(journalReader), readSuspension)
 	if err != nil {
 		return nil, nil, nil, err
 	}

@@ -39,7 +39,10 @@ func (r *Renderer) RenderApprovedLaunch(ctx context.Context, key workloadfence.K
 	if r == nil || !r.config.ReadOnlyRootFilesystem || r.config.RuntimeClassName == "" {
 		return nil, denied("launch observation requires the protected read-only runtime class")
 	}
-	_, launch, err := r.RenderBaselineLaunch(ctx, key, target, plan)
+	change, launch, err := r.RenderBaselineLaunch(ctx, key, target, plan)
+	if err == nil && change.Replicas == 0 {
+		return nil, denied("the ordinary workload is suspended")
+	}
 	return launch, err
 }
 

@@ -59,6 +59,7 @@ type installationWorkloadStatusEvidence struct {
 	profileID, profileDigest          string
 	readback, fallback                statusevidence.Authority
 	fence                             effectreadback.WorkloadFenceReader
+	suspension                        *effectreadback.WorkloadSnapshotClient
 }
 
 func (c Config) loadInitialWorkloadStatusReadback(base statusevidence.Authority,
@@ -113,10 +114,35 @@ func (c Config) loadInitialWorkloadStatusReadback(base statusevidence.Authority,
 	if err != nil {
 		return nil, err
 	}
+	suspension, err := effectreadback.NewWorkloadSnapshotClient(c.InstallationID, target.TargetID, readback)
+	if err != nil {
+		return nil, err
+	}
 	return &installationWorkloadStatusEvidence{
 		placement: resolver, installation: c.InstallationID, cluster: profile.ClusterID, controller: placement.ControllerID,
-		profileID: native.ProfileID, profileDigest: native.ProfileDigest, readback: reader, fallback: base, fence: native.Fence,
+		profileID: native.ProfileID, profileDigest: native.ProfileDigest, readback: reader, fallback: base, fence: native.Fence, suspension: suspension,
 	}, nil
+}
+
+func (e *installationWorkloadStatusEvidence) VerifyCurrentSuspension(ctx context.Context, query statusevidence.CurrentSuspension) error {
+	if ctx.Err() != nil || e.suspension == nil || !e.placement.applies(query.Scope, query.InitialWorkloadPlacement) ||
+		!e.placement.matches(query.Scope, query.ProtectedTargets) || query.ControllerSubjectID != e.controller || !jwsv1.ValidID(query.ComponentID) {
+		return errUnavailableDeploymentObservation
+	}
+	measured, err := e.suspension.ReadWorkloadSuspension(ctx, effectreadback.WorkloadSuspensionQuery{
+		InstallationID: e.installation, Scope: query.Scope, Target: e.placement.target, ComponentID: query.ComponentID,
+	})
+	if errors.Is(err, effectreadback.ErrWorkloadSnapshotPending) {
+		return statusevidence.ErrCurrentWorkloadMismatch
+	}
+	if err != nil || ctx.Err() != nil {
+		return errUnavailableDeploymentObservation
+	}
+	if measured.Before(query.ObservedAt.Add(-statusevidence.MaxFutureSkew)) ||
+		!measured.Before(query.ObservedAt.Add(statusevidence.SuspensionObservationWindow)) {
+		return statusevidence.ErrCurrentWorkloadMismatch
+	}
+	return nil
 }
 
 func (e *installationWorkloadStatusEvidence) ReadStatusEvidence(ctx context.Context, request statusevidence.ReadRequest) (statusevidence.ReadResult, error) {

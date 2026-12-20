@@ -31,10 +31,11 @@ var (
 )
 
 type mutationResult struct {
-	operation    *operation.Operation
-	receipt      *ioriv1.ReplaceSpecReceipt
-	vaultReceipt *ioriv1.VaultItemMutationReceipt
-	meta         ioriclient.ResponseMeta
+	operation     *operation.Operation
+	receipt       *ioriv1.ReplaceSpecReceipt
+	vaultReceipt  *ioriv1.VaultItemMutationReceipt
+	meta          ioriclient.ResponseMeta
+	waitCondition cliwait.Condition
 }
 
 func runMutation(ctx context.Context, cmd command, stdout, stderr io.Writer) int {
@@ -66,6 +67,8 @@ func runMutation(ctx context.Context, cmd command, stdout, stderr io.Writer) int
 		result, err = rollback(ctx, session, cmd, stderr)
 	case "promote":
 		result, err = promote(ctx, session, cmd, spec, stderr)
+	case "stop", "start":
+		result, err = changeWorkloadState(ctx, session, cmd, stderr)
 	case "resume":
 		if cmd.operationID != "" {
 			result, err = resumeRegistrationOperation(ctx, session, cmd.operationID, stderr)
@@ -98,7 +101,7 @@ func runMutation(ctx context.Context, cmd command, stdout, stderr io.Writer) int
 		revision := result.receipt.GetRevision()
 		var previous string
 		waited, waitErr := cliwait.Wait(ctx, session.client, address.GetEnvironmentId(), &revision, cliwait.Options{
-			Timeout: cmd.timeout, ExpectedAddress: address,
+			Timeout: cmd.timeout, ExpectedAddress: address, Condition: result.waitCondition,
 			OnStatus: func(current cliwait.Result) {
 				state := current.Status.GetState()
 				if state != previous {
@@ -110,6 +113,8 @@ func runMutation(ctx context.Context, cmd command, stdout, stderr io.Writer) int
 		status, code = waited.Status, cliwait.ExitCode(waitErr)
 		if waitErr != nil {
 			writeRequestError(stderr, waited.Meta, waitErr)
+		} else if status.GetResult() == "suspended" && status.GetLastObservation().GetComponents()[0].GetKind() == "web" {
+			fmt.Fprintln(stderr, "The HTTPS address and certificate are retained. Its backend will be unavailable until the workload starts.")
 		}
 	}
 	if err := writeMutationResult(stdout, result, status); err != nil {
@@ -205,7 +210,9 @@ func resume(ctx context.Context, session profileSession, path string, wait bool,
 		}
 		return resumeAssignment(ctx, session, journal, record, stderr)
 	}
-	if record.Kind != cliintent.Deploy && record.Kind != cliintent.Rollback && record.Kind != cliintent.Promote {
+	switch record.Kind {
+	case cliintent.Deploy, cliintent.Rollback, cliintent.Promote, cliintent.Stop, cliintent.Start:
+	default:
 		return result, errUnsupportedKind
 	}
 	if record.Receipt != nil {
@@ -221,7 +228,7 @@ func resume(ctx context.Context, session profileSession, path string, wait bool,
 		if receipt.GetRevision() != record.Receipt.Revision {
 			return result, errors.New("Iori operation revision differs from the saved receipt")
 		}
-		return mutationResult{operation: op, receipt: receipt, meta: meta}, nil
+		return mutationResult{operation: op, receipt: receipt, meta: meta, waitCondition: revisionCondition(record.Kind)}, nil
 	}
 	if record.Attempt != nil && record.Attempt.Conflict != "" {
 		result.meta.RequestID = record.Attempt.RequestID
@@ -236,6 +243,8 @@ func resume(ctx context.Context, session profileSession, path string, wait bool,
 		}
 	case cliintent.Rollback:
 		spec, result.meta, err = resumeRollback(ctx, session.client, record)
+	case cliintent.Stop, cliintent.Start:
+		spec, result.meta, err = resumeWorkloadState(ctx, session.client, record)
 	}
 	if err != nil {
 		return result, err
@@ -277,9 +286,20 @@ func applyIntent(ctx context.Context, session profileSession, journal *cliintent
 	if err != nil {
 		return mutationResult{meta: meta}, ioriclient.ErrAmbiguous
 	}
-	result := mutationResult{operation: op, receipt: receipt, meta: meta}
+	result := mutationResult{operation: op, receipt: receipt, meta: meta, waitCondition: revisionCondition(intent.Kind)}
 	err = journal.SaveReceipt(cliintent.Receipt{OperationID: op.GetId(), Revision: receipt.GetRevision(), RequestID: meta.RequestID})
 	return result, err
+}
+
+func revisionCondition(kind cliintent.Kind) cliwait.Condition {
+	switch kind {
+	case cliintent.Stop:
+		return cliwait.Suspended
+	case cliintent.Start:
+		return cliwait.Ready
+	default:
+		return cliwait.Converged
+	}
 }
 
 func observeFailedAttempt(journal *cliintent.Journal, meta ioriclient.ResponseMeta, requestErr error, stderr io.Writer) {
@@ -332,10 +352,10 @@ func mutationExitCode(err error) int {
 	switch {
 	case errors.Is(err, cliintent.ErrIdentityMismatch):
 		return 3
-	case errors.Is(err, errSavedConflict):
+	case errors.Is(err, errSavedConflict), errors.Is(err, errWorkloadStateBase):
 		return 6
 	case errors.Is(err, errPrecondition), errors.Is(err, errResumeSource), errors.Is(err, errUnsupportedKind),
-		errors.Is(err, errRollbackPlan), errors.Is(err, errPromotionPlan),
+		errors.Is(err, errRollbackPlan), errors.Is(err, errPromotionPlan), errors.Is(err, errWorkloadState),
 		errors.Is(err, cliintent.ErrExists), errors.Is(err, cliintent.ErrNotFound), errors.Is(err, cliintent.ErrUnsafeFile),
 		errors.Is(err, cliintent.ErrInvalidRecord), errors.Is(err, cliintent.ErrBodyMismatch),
 		errors.Is(err, cliintent.ErrIntegrity), errors.Is(err, errVaultValues), errors.Is(err, errVaultWait),

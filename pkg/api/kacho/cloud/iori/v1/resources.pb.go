@@ -5227,6 +5227,7 @@ type ComponentSpec struct {
 	ReadinessProbe *Probe                 `protobuf:"bytes,10,opt,name=readiness_probe,json=readinessProbe,proto3" json:"readiness_probe,omitempty"`
 	Route          *ExternalRef           `protobuf:"bytes,11,opt,name=route,proto3" json:"route,omitempty"`
 	RunKey         *string                `protobuf:"bytes,12,opt,name=run_key,json=runKey,proto3,oneof" json:"run_key,omitempty"`
+	Suspended      bool                   `protobuf:"varint,13,opt,name=suspended,proto3" json:"suspended,omitempty"`
 	unknownFields  protoimpl.UnknownFields
 	sizeCache      protoimpl.SizeCache
 }
@@ -5336,6 +5337,13 @@ func (x *ComponentSpec) GetRunKey() string {
 		return *x.RunKey
 	}
 	return ""
+}
+
+func (x *ComponentSpec) GetSuspended() bool {
+	if x != nil {
+		return x.Suspended
+	}
+	return false
 }
 
 type ComponentObservation struct {
@@ -6924,7 +6932,7 @@ const file_kacho_cloud_iori_v1_resources_proto_rawDesc = "" +
 	"\x0fnext_page_token\x18\x02 \x01(\tH\x00R\rnextPageToken\x88\x01\x01B\x12\n" +
 	"\x10_next_page_token\"&\n" +
 	"\fStringValues\x12\x16\n" +
-	"\x06values\x18\x01 \x03(\tR\x06values\"\xb3\x04\n" +
+	"\x06values\x18\x01 \x03(\tR\x06values\"\xd1\x04\n" +
 	"\rComponentSpec\x12!\n" +
 	"\fcomponent_id\x18\x01 \x01(\tR\vcomponentId\x12\x14\n" +
 	"\x05image\x18\x02 \x01(\tR\x05image\x12;\n" +
@@ -6937,7 +6945,8 @@ const file_kacho_cloud_iori_v1_resources_proto_rawDesc = "" +
 	"\x0freadiness_probe\x18\n" +
 	" \x01(\v2\x1a.kacho.cloud.iori.v1.ProbeR\x0ereadinessProbe\x126\n" +
 	"\x05route\x18\v \x01(\v2 .kacho.cloud.iori.v1.ExternalRefR\x05route\x12\x1c\n" +
-	"\arun_key\x18\f \x01(\tH\x02R\x06runKey\x88\x01\x01B\v\n" +
+	"\arun_key\x18\f \x01(\tH\x02R\x06runKey\x88\x01\x01\x12\x1c\n" +
+	"\tsuspended\x18\r \x01(\bR\tsuspendedB\v\n" +
 	"\t_replicasB\x11\n" +
 	"\x0f_container_portB\n" +
 	"\n" +

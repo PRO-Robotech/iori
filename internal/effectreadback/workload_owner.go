@@ -61,6 +61,7 @@ type workloadOwner struct {
 	reader       WorkloadSnapshotReader
 	profiles     map[string]WorkloadProfileReader
 	profileLimit *semaphore.Weighted
+	suspension   WorkloadSuspensionReader
 }
 
 const parallelProfileReads = 8
@@ -78,7 +79,11 @@ func NewWorkloadOwner(config WorkloadOwnerConfig, reader WorkloadSnapshotReader)
 	if err != nil {
 		return nil, err
 	}
-	return newWorkloadOwner(access, config.Timeout, reader, config.Profiles)
+	owner, err := newWorkloadOwner(access, config.Timeout, reader, config.Profiles)
+	if err != nil {
+		return nil, err
+	}
+	return owner, nil
 }
 
 // NewInstallationWorkloadOwner serves the installed workloads target to its
@@ -86,10 +91,11 @@ func NewWorkloadOwner(config WorkloadOwnerConfig, reader WorkloadSnapshotReader)
 // checked before any storage or profile lookup.
 func NewInstallationWorkloadOwner(installation, targetID string, callerURIs []string, timeout time.Duration,
 	allowsAddress func(store.Address) bool, reader WorkloadSnapshotReader, profile WorkloadProfileReader,
+	suspension ...WorkloadSuspensionReader,
 ) (http.Handler, error) {
 	if !wireIDPattern.MatchString(installation) || !referencePattern.MatchString(targetID) ||
 		timeout <= 0 || timeout > 3*time.Second || len(callerURIs) == 0 || len(callerURIs) > 4 ||
-		allowsAddress == nil || reader == nil {
+		allowsAddress == nil || reader == nil || len(suspension) > 1 {
 		return nil, errOwnerConfig
 	}
 	for i, uri := range callerURIs {
@@ -103,12 +109,19 @@ func NewInstallationWorkloadOwner(installation, targetID string, callerURIs []st
 	if profile != nil {
 		profiles[targetID] = profile
 	}
-	return newWorkloadOwner(access, timeout, reader, profiles)
+	owner, err := newWorkloadOwner(access, timeout, reader, profiles)
+	if err != nil {
+		return nil, err
+	}
+	if len(suspension) == 1 {
+		owner.suspension = suspension[0]
+	}
+	return owner, nil
 }
 
 func newWorkloadOwner(access *workloadAccess, timeout time.Duration, reader WorkloadSnapshotReader,
 	config map[string]WorkloadProfileReader,
-) (http.Handler, error) {
+) (*workloadOwner, error) {
 	profiles := make(map[string]WorkloadProfileReader, len(config))
 	for target, profile := range config {
 		if !referencePattern.MatchString(target) || profile == nil {
@@ -192,8 +205,9 @@ func (o *workloadOwner) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 type workloadReadSelections struct {
-	instances []WorkloadSnapshotQuery
-	profiles  []WorkloadProfileQuery
+	instances  []WorkloadSnapshotQuery
+	profiles   []WorkloadProfileQuery
+	suspension *WorkloadSuspensionQuery
 }
 
 func decodeWorkloadReadRequest(body []byte) (workloadReadRequest, workloadReadSelections, error) {
@@ -241,6 +255,13 @@ func decodeWorkloadReadRequest(body []byte) (workloadReadRequest, workloadReadSe
 			}
 			queries.profiles = append(queries.profiles, WorkloadProfileQuery{InstallationID: wire.InstallationID, Scope: scope,
 				Target: item.Target, ComponentID: selector.ComponentID, ProfileID: selector.ProfileID})
+		case workloadSuspensionKind:
+			var selector workloadSuspensionSelector
+			if len(request.Items) != 1 || decodeObject(item.Selector, &selector) != nil || !componentIDPattern.MatchString(selector.ComponentID) {
+				return workloadReadRequest{}, queries, errMalformedEvidence
+			}
+			queries.suspension = &WorkloadSuspensionQuery{InstallationID: wire.InstallationID, Scope: scope,
+				Target: item.Target, ComponentID: selector.ComponentID}
 		default:
 			return workloadReadRequest{}, queries, errMalformedEvidence
 		}
@@ -306,6 +327,10 @@ func (o *workloadOwner) read(ctx context.Context, request workloadReadRequest, q
 				result.Result, result.Value = fact.result, fact.value
 			}
 			profileIndex++
+		case workloadSuspensionKind:
+			if value := o.readSuspension(ctx, *queries.suspension); value != nil {
+				result.Result, result.Value = statusevidence.Confirmed, value
+			}
 		}
 		encoded, err := json.Marshal(result)
 		if err != nil {

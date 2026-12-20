@@ -65,6 +65,7 @@ type Enrollment struct {
 	installationTiming          *installationAttemptTiming
 	releaseInstallationOwner    func()
 	observeReady                func(pair, time.Time)
+	observeSuspended            func(pair, time.Time)
 }
 
 type Reader interface {

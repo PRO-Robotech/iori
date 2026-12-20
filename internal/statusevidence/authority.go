@@ -44,6 +44,24 @@ type CurrentWorkloadVerifier interface {
 	VerifyCurrentWorkload(context.Context, CurrentWorkload) error
 }
 
+// CurrentSuspensionVerifier independently verifies that the exact native
+// Deployment and its Pod inventory have converged to zero for this revision.
+type CurrentSuspensionVerifier interface {
+	VerifyCurrentSuspension(context.Context, CurrentSuspension) error
+}
+
+type CurrentSuspension struct {
+	Scope                            Scope
+	ProtectedTargets                 []store.FenceTarget
+	ControllerSubjectID, ComponentID string
+	ObservedAt                       time.Time
+	InitialWorkloadPlacement         bool
+}
+
+// SuspensionObservationWindow bounds the independent live check around the
+// controller's report. Sustained delays require a new controller observation.
+const SuspensionObservationWindow = 15 * time.Second
+
 type CurrentWorkload struct {
 	Scope                                                   Scope
 	ProtectedTargets                                        []store.FenceTarget

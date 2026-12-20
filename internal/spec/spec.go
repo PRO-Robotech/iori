@@ -122,6 +122,10 @@ func normalize(request *ioriv1.ApplicationSpec, version int64) (Normalized, erro
 		if _, found := seen[c.ComponentId]; found {
 			return Normalized{}, invalid(field+"/componentId", "use a unique component ID")
 		}
+		if c.GetSuspended() && (version < Version3 || len(normalized.Components) != 1 || c.GetRoute() != nil ||
+			(c.GetKind() != "web" && c.GetKind() != "worker")) {
+			return Normalized{}, invalid(field+"/suspended", "suspend a single ordinary web or worker without an explicit route")
+		}
 		seen[c.ComponentId] = struct{}{}
 		if err := normalizeComponent(c, field, version, seenRoutes); err != nil {
 			return Normalized{}, err

@@ -79,6 +79,8 @@ const usage = `Usage:
   iori status --env ENV_ID [--revision N] [--watch --timeout 10m] [-o table|wide|json]
 ` + logsUsage + `
   iori deploy --env ID --spec FILE [--intent-file PATH] [--write-precondition-file PATH] [--wait --timeout 10m]
+  iori stop env/ENV_ID [--revision N] [--intent-file PATH] [--wait=false] [--timeout 10m]
+  iori start env/ENV_ID [--revision N] [--intent-file PATH] [--wait=false] [--timeout 10m]
   iori rollback --env ID --to N [--intent-file PATH] [--wait --timeout 10m]
   iori promote --from-env SRC --revision R --env DST --spec FILE [--intent-file PATH] [--wait --timeout 10m]
   iori resume --intent-file PATH [--wait --timeout 10m]
@@ -214,7 +216,7 @@ func runParsedCommand(ctx context.Context, cmd command, stdout, stderr io.Writer
 		return runLogs(ctx, cmd, stdout, stderr)
 	case "image import":
 		return runImageImport(ctx, cmd, stdout, stderr)
-	case "deploy", "rollback", "promote", "resume", "app create", "env create", "env assign":
+	case "deploy", "rollback", "promote", "stop", "start", "resume", "app create", "env create", "env assign":
 		return runMutation(ctx, cmd, stdout, stderr)
 	case "secret list", "config list", "secret get", "config get", "secret read":
 		return runVaultRead(ctx, cmd, stdout, stderr)
@@ -290,7 +292,7 @@ func runParsedCommand(ctx context.Context, cmd command, stdout, stderr io.Writer
 			break
 		}
 		var previous string
-		watched, watchErr := cliwait.Wait(ctx, client, cmd.envID, revision, cliwait.Options{Timeout: cmd.timeout, OnStatus: func(current cliwait.Result) {
+		watched, watchErr := cliwait.Wait(ctx, client, cmd.envID, revision, cliwait.Options{Timeout: cmd.timeout, Condition: cliwait.Converged, OnStatus: func(current cliwait.Result) {
 			status := current.Status.GetState()
 			if status != previous {
 				fmt.Fprintf(stderr, "Revision %d is %s\n", current.Revision, status)
@@ -385,6 +387,8 @@ func parseCommand(args []string) (command, error) {
 		return parseTop(&cmd, flags, args)
 	case "status":
 		return parseStatus(&cmd, flags, args)
+	case "stop", "start":
+		return parseWorkloadState(&cmd, flags, args)
 	case "grant create", "grant revoke":
 		return parseTeamGrant(&cmd, flags, args)
 	case "project create":

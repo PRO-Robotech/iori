@@ -117,10 +117,10 @@ func (recent installationReadiness) record(hint targetCandidate, confirmed bool)
 }
 
 type installationAttempt struct {
-	hint            targetCandidate
-	retryAfter      time.Time
-	readyObservedAt time.Time
-	failed          bool
+	hint        targetCandidate
+	retryAfter  time.Time
+	convergedAt time.Time
+	failed      bool
 }
 
 type installationAttemptTiming struct {
@@ -297,26 +297,30 @@ func (c *Controller) attemptInstallationTarget(ctx context.Context, interval tim
 	priority bool, recent installationReadiness, emit func(Event),
 ) installationAttempt {
 	started := time.Now()
-	var readyObservedAt time.Time
-	target.enrollment.observeReady = func(accepted pair, observedAt time.Time) {
+	var convergedAt time.Time
+	var state string
+	record := func(accepted pair, observedAt time.Time, acceptedState string) {
 		listed := target.candidate.version()
 		if accepted.Generation == listed.Generation && accepted.Revision == listed.Revision {
-			readyObservedAt = observedAt
+			convergedAt = observedAt
+			state = acceptedState
 		}
 	}
+	target.enrollment.observeReady = func(accepted pair, at time.Time) { record(accepted, at, "ready") }
+	target.enrollment.observeSuspended = func(accepted pair, at time.Time) { record(accepted, at, "suspended") }
 	reconcileErr := c.reconcileTarget(ctx, target.enrollment, emit)
 	hint := target.candidate
-	ready := !readyObservedAt.IsZero()
-	logInstallationTargetTiming(ctx, hint, priority, started, ready, reconcileErr != nil, target.enrollment.installationTiming)
-	attempt := installationAttempt{hint: hint, readyObservedAt: readyObservedAt, failed: reconcileErr != nil}
-	if recent.record(hint, ready) && target.enrollment.installationStatus != nil && target.enrollment.StatusReporter != nil {
+	confirmed := !convergedAt.IsZero()
+	logInstallationTargetTiming(ctx, hint, priority, started, state, reconcileErr != nil, target.enrollment.installationTiming)
+	attempt := installationAttempt{hint: hint, convergedAt: convergedAt, failed: reconcileErr != nil}
+	if recent.record(hint, confirmed) && target.enrollment.installationStatus != nil && target.enrollment.StatusReporter != nil {
 		attempt.retryAfter = time.Now().Add(interval)
 	}
 	return attempt
 }
 
 func logInstallationTargetTiming(ctx context.Context, hint targetCandidate, priority bool, started time.Time,
-	ready, failed bool, timing *installationAttemptTiming,
+	state string, failed bool, timing *installationAttemptTiming,
 ) {
 	// Listing is a scheduling hint, never authority for the observed revision.
 	// Do not conflate this interval with the time since the user submitted a spec.
@@ -325,7 +329,10 @@ func logInstallationTargetTiming(ctx context.Context, hint targetCandidate, prio
 	}
 	fields := []any{"environment", hint.address().EnvironmentID,
 		"listed_generation", hint.version().Generation, "listed_revision", hint.version().Revision,
-		"priority", priority, "ready_report_accepted", ready}
+		"priority", priority, "ready_report_accepted", state == "ready"}
+	if state == "suspended" {
+		fields = append(fields, "suspended_report_accepted", true)
+	}
 	if !started.IsZero() {
 		fields = append(fields, "listed_to_start_ms", started.Sub(hint.listedAt).Milliseconds(),
 			"reconcile_ms", time.Since(started).Milliseconds())

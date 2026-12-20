@@ -37,8 +37,8 @@ func TestInstallationSchedulerRefreshesSixTargetsDuringSlowAndUnavailableEffects
 	}
 	for _, candidate := range candidates[:6] {
 		target := scheduler.targets[candidate.address().EnvironmentID]
-		target.readyObservedAt = at.Add(-15 * time.Second)
-		target.due = target.readyObservedAt.Add(installationStatusRefresh)
+		target.convergedAt = at.Add(-15 * time.Second)
+		target.due = target.convergedAt.Add(installationStatusRefresh)
 	}
 	type inFlight struct {
 		attempt installationAttempt
@@ -70,11 +70,11 @@ func TestInstallationSchedulerRefreshesSixTargetsDuringSlowAndUnavailableEffects
 			}
 			scheduler.start(selected, now)
 			counts[address.EnvironmentID]++
-			outcome, duration := installationAttempt{hint: hint, readyObservedAt: now}, 22*time.Second
+			outcome, duration := installationAttempt{hint: hint, convergedAt: now}, 22*time.Second
 			switch address.EnvironmentID {
 			case candidates[6].address().EnvironmentID:
 				// The target stays unavailable and receives bounded backoff.
-				outcome.readyObservedAt = time.Time{}
+				outcome.convergedAt = time.Time{}
 				duration = 5 * time.Second
 			case candidates[7].address().EnvironmentID:
 				duration = 74 * time.Second
@@ -82,7 +82,7 @@ func TestInstallationSchedulerRefreshesSixTargetsDuringSlowAndUnavailableEffects
 			active = append(active, inFlight{attempt: outcome, end: now.Add(duration)})
 		}
 		for _, hint := range candidates[:6] {
-			confirmed := scheduler.targets[hint.address().EnvironmentID].readyObservedAt
+			confirmed := scheduler.targets[hint.address().EnvironmentID].convergedAt
 			if !now.Before(confirmed.Add(statusevidence.Freshness)) {
 				t.Fatalf("healthy target %s exhausted its reporting budget, age %s", hint.address().EnvironmentID, now.Sub(confirmed))
 			}
@@ -197,9 +197,9 @@ func TestInstallationSchedulerDiscardsSupersededCompletionAndPinsEnvironmentOwne
 	if overlap, _ := scheduler.next(at.Add(time.Second)); overlap != nil {
 		t.Fatal("new revision started before its original effect completed")
 	}
-	scheduler.finish(at.Add(3*time.Second), time.Second, installationAttempt{hint: old, readyObservedAt: at})
+	scheduler.finish(at.Add(3*time.Second), time.Second, installationAttempt{hint: old, convergedAt: at})
 	current, _ := scheduler.next(at.Add(3 * time.Second))
-	if current == nil || current.hint.version() != replacement.version() || !current.readyObservedAt.IsZero() {
+	if current == nil || current.hint.version() != replacement.version() || !current.convergedAt.IsZero() {
 		t.Fatal("an old report rescheduled the replacement revision")
 	}
 	foreign := targetCandidate{summary: pollTestRow(1, 2)}
@@ -257,9 +257,9 @@ func TestInstallationSchedulerKeepsReadyActivationUntilRefresh(t *testing.T) {
 					if test.stale {
 						now = observed.Add(installationStatusRefresh)
 					}
-					attempt := installationAttempt{hint: pending, readyObservedAt: observed, failed: test.failed}
+					attempt := installationAttempt{hint: pending, convergedAt: observed, failed: test.failed}
 					if test.unconfirmed {
-						attempt.readyObservedAt = time.Time{}
+						attempt.convergedAt = time.Time{}
 					}
 					interval := time.Second
 					if test.longPoll {
@@ -279,7 +279,7 @@ func TestInstallationSchedulerKeepsReadyActivationUntilRefresh(t *testing.T) {
 					}
 					next, due := scheduler.next(now)
 					if test.failed || test.unconfirmed || test.stale || test.changed || test.longPoll {
-						if next != queued || next.hint.version() != active.version() || !next.readyObservedAt.IsZero() {
+						if next != queued || next.hint.version() != active.version() || !next.convergedAt.IsZero() {
 							t.Fatal("active target did not get its own reconciliation")
 						}
 						return
@@ -287,7 +287,7 @@ func TestInstallationSchedulerKeepsReadyActivationUntilRefresh(t *testing.T) {
 					if next != nil {
 						t.Fatal("activation scheduled another attempt before refresh")
 					}
-					if !due.Equal(observed.Add(installationStatusRefresh)) || !queued.readyObservedAt.Equal(observed) {
+					if !due.Equal(observed.Add(installationStatusRefresh)) || !queued.convergedAt.Equal(observed) {
 						t.Fatalf("wrong refresh time %s for observation at %s", due, observed)
 					}
 					newTarget := targetCandidate{summary: pollTestRow(2, 1), foreign: true}
@@ -562,7 +562,7 @@ func TestInstallationSchedulerAgesOrdinaryWithAnotherOrdinaryInFlight(t *testing
 	}
 	for _, candidate := range rows[:healthy] {
 		target := scheduler.targets[candidate.address().EnvironmentID]
-		target.readyObservedAt = at.Add(-installationStatusRefresh)
+		target.convergedAt = at.Add(-installationStatusRefresh)
 	}
 	scheduler.start(scheduler.targets[rows[healthy].address().EnvironmentID], at)
 	waiting := rows[healthy+1].address().EnvironmentID
@@ -578,7 +578,7 @@ func TestInstallationSchedulerAgesOrdinaryWithAnotherOrdinaryInFlight(t *testing
 				pending = append(pending, refresh)
 			} else {
 				scheduler.finish(now, time.Second, installationAttempt{
-					hint: refresh.target, readyObservedAt: now.Add(-installationStatusRefresh),
+					hint: refresh.target, convergedAt: now.Add(-installationStatusRefresh),
 				})
 			}
 		}

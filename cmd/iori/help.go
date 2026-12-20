@@ -157,6 +157,11 @@ func showHelp(args []string, mode helpMode, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "An absent claim is shown separately. The API checks access when you request a resource.")
 	case "deploy":
 		fmt.Fprintln(stdout, "Validate the spec before deployment. Save an intent file to resume the same request after an interruption.")
+	case "stop", "start":
+		fmt.Fprintln(stdout, "Change the current ordinary worker or web declaration while retaining its configured replica count. Use --revision N to require a specific current revision.")
+		fmt.Fprintln(stdout, "The command waits for the saved revision by default. Stop confirms that its Pods are gone. Start confirms Ready on the restored revision.")
+		fmt.Fprintln(stdout, "A stopped web app keeps its HTTPS address and certificate. Its backend stays unavailable until start.")
+		fmt.Fprintln(stdout, "After an interruption, use resume --intent-file PATH --wait with the original intent.")
 	case "account", "account create":
 		fmt.Fprintln(stdout, "Create a team account with its own default project. Use the two IDs in the result to select the right project. Check access with get accounts and get projects --account ACCOUNT_ID.")
 	case "member", "member invite":

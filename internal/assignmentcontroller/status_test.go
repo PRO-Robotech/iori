@@ -110,6 +110,29 @@ func TestStatusJournalReceiptCrossingFreshnessDeadline(t *testing.T) {
 	}
 }
 
+func TestSuspensionReceiptSignalsConvergenceWithoutReady(t *testing.T) {
+	f := newFixture(t)
+	active := prepareStatusFixture(t, f, 1, 2)
+	at := time.Now().UTC().Truncate(time.Millisecond)
+	candidate := statusSample(active, at)
+	candidate.Components[0].State, candidate.Components[0].ReadyInstances = "suspended", nil
+	f.enrollment.observeReady = func(pair, time.Time) { t.Error("suspension signaled readiness") }
+	confirmed := false
+	f.enrollment.observeSuspended = func(p pair, observed time.Time) {
+		confirmed = p == active.pair && observed.Equal(at)
+	}
+	reporter := statusReportFunc(func(_ context.Context, req *ioriv1.ReportStatusRequest, _ string) (*operation.Operation, error) {
+		if confirmed {
+			t.Error("convergence was signaled before receipt validation")
+		}
+		return statusReply(t, f, req, at, store.ResultAccepted, nil), nil
+	})
+	receipt, progress, err := f.journal.reportStatus(t.Context(), reporter, f.enrollment, active, candidate, statusClockAt(at))
+	if err != nil || receipt == nil || progress != statusSent || !confirmed {
+		t.Fatalf("suspension got receipt %v, progress %v, confirmed %t, error %v", receipt, progress, confirmed, err)
+	}
+}
+
 func TestStatusJournalReplaysExactReportAfterRestart(t *testing.T) {
 	f := newFixture(t)
 	now := time.Now().UTC().Truncate(time.Millisecond)

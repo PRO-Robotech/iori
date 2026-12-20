@@ -29,6 +29,8 @@ func TestRevisionStatusFreshnessAndPrecedence(t *testing.T) {
 	}
 	ready := statusFixture(18, 2, observed)
 	ready.Complete = true
+	suspended := statusFixture(18, 5, observed)
+	suspended.View = json.RawMessage(`{"lastObservation":{"components":[{"componentId":"web","kind":"web","state":"suspended","requestedReplicas":0,"matchingReadyReplicas":0}]}}`)
 	contradiction := statusFixture(17, 3, observed.Add(time.Second))
 	terminal := statusFixture(18, 4, observed.Add(2*time.Second))
 	terminal.Terminal = true
@@ -49,6 +51,8 @@ func TestRevisionStatusFreshnessAndPrecedence(t *testing.T) {
 		{name: "before observation deadline", now: observed.Add(statusFreshness - time.Millisecond), last: ready, verified: ready, state: "ready", result: "ready", endpoint: true},
 		{name: "pending workload retirement overrides complete", now: observed, last: ready, verified: ready, state: "partial", result: "wait", workloadPending: true},
 		{name: "at observation deadline", now: observed.Add(statusFreshness), last: ready, verified: ready, state: "stale", result: "wait"},
+		{name: "fresh confirmed suspension", now: observed.Add(statusFreshness - time.Millisecond), last: suspended, state: "suspended", result: "suspended"},
+		{name: "suspension at freshness deadline", now: observed.Add(statusFreshness), last: suspended, state: "stale", result: "wait"},
 		{name: "fresh contradiction after readiness expires", now: observed.Add(statusFreshness), last: ready, verified: ready, dispute: contradiction, state: "partial", result: "wait", contradicting: true},
 		{name: "at contradiction deadline", now: contradiction.ObservedAt.Add(statusFreshness), last: ready, verified: ready, dispute: contradiction, state: "stale", result: "wait"},
 		{name: "terminal above fresh contradiction", now: terminal.ReceivedAt, last: terminal, verified: ready, dispute: contradiction, state: "needs_intervention", result: "attempt_failed", contradicting: true},

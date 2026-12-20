@@ -65,6 +65,8 @@ const (
 	Deploy   Kind = "deploy"
 	Rollback Kind = "rollback"
 	Promote  Kind = "promote"
+	Stop     Kind = "stop"
+	Start    Kind = "start"
 	Secret   Kind = "secret"
 	Config   Kind = "config"
 )
@@ -106,16 +108,22 @@ func (t Target) validPreconditionTarget() bool {
 }
 
 type Source struct {
-	SpecPath         string           `json:"specPath,omitempty"`
-	PreconditionOnly bool             `json:"preconditionOnly,omitempty"`
-	Rollback         *RollbackSource  `json:"rollback,omitempty"`
-	Promotion        *PromotionSource `json:"promotion,omitempty"`
+	SpecPath         string               `json:"specPath,omitempty"`
+	PreconditionOnly bool                 `json:"preconditionOnly,omitempty"`
+	Rollback         *RollbackSource      `json:"rollback,omitempty"`
+	Promotion        *PromotionSource     `json:"promotion,omitempty"`
+	WorkloadState    *WorkloadStateSource `json:"workloadState,omitempty"`
 }
 
 type RollbackSource struct {
 	SelectedRevision int64 `json:"selectedRevision"`
 	BaseRevision     int64 `json:"baseRevision"`
 	RuleVersion      int   `json:"ruleVersion"`
+}
+
+type WorkloadStateSource struct {
+	BaseRevision int64 `json:"baseRevision"`
+	RuleVersion  int   `json:"ruleVersion"`
 }
 
 type PromotionSource struct {
@@ -267,6 +275,9 @@ func (i Intent) valid() bool {
 		return false
 	}
 	source := i.Source
+	if (i.Kind == Stop || i.Kind == Start) != (source.WorkloadState != nil) {
+		return false
+	}
 	if source.PreconditionOnly {
 		if i.Kind != Deploy || !i.Target.validPreconditionTarget() {
 			return false
@@ -283,6 +294,9 @@ func (i Intent) valid() bool {
 			r.BaseRevision >= r.SelectedRevision && r.RuleVersion > 0
 	case Promote:
 		return validAbsolutePath(source.SpecPath) && source.Rollback == nil && source.Promotion.valid(i.Target)
+	case Stop, Start:
+		return source.SpecPath == "" && source.Rollback == nil && source.Promotion == nil &&
+			source.WorkloadState.BaseRevision > 0 && source.WorkloadState.RuleVersion > 0
 	default:
 		return false
 	}
@@ -310,6 +324,9 @@ func (s Source) clone() Source {
 	if s.Promotion != nil {
 		s.Promotion = new(*s.Promotion)
 		s.Promotion.Components = slices.Clone(s.Promotion.Components)
+	}
+	if s.WorkloadState != nil {
+		s.WorkloadState = new(*s.WorkloadState)
 	}
 	return s
 }
@@ -384,7 +401,7 @@ func (i Intent) AllowsConflict(reason string) bool {
 	case "IDEMPOTENCY_CONFLICT":
 		return true
 	case "SPEC_CONFLICT":
-		return i.Kind == Deploy || i.Kind == Rollback || i.Kind == Promote
+		return i.Kind == Deploy || i.Kind == Rollback || i.Kind == Promote || i.Kind == Stop || i.Kind == Start
 	case "ASSIGNMENT_CONFLICT":
 		return i.Kind == AssignController
 	case "VAULT_VERSION_CONFLICT":

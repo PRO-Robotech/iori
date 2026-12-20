@@ -288,6 +288,10 @@ func projectLatestStatus(view *ioriv1.RevisionStatus, state store.RevisionStatus
 			return apierror.Dependency()
 		}
 		view.State, view.Result, view.NextAction = "ready", "ready", "none"
+	case view.GetPendingRouteRetirements() == 0 && !pendingWorkloads &&
+		len(view.LastObservation.GetComponents()) == 1 && len(view.LastObservation.GetReadyComponents()) == 0 &&
+		view.LastObservation.GetComponents()[0].GetState() == "suspended":
+		view.State, view.Result, view.NextAction = "suspended", "suspended", "none"
 	case pendingWorkloads || statusPartiallyReady(view):
 		view.State = "partial"
 	default:

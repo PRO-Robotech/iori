@@ -138,7 +138,11 @@ func (r *Renderer) render(ctx context.Context, key workloadfence.Key, target *io
 	if err != nil {
 		return workloadfence.WorkloadChange{}, registry.LaunchImage{}, unavailable("cannot encode the approved Pod template")
 	}
-	change, _, err := workloadfence.NormalizeChange(workloadfence.WorkloadChange{Replicas: component.GetReplicas(), Template: body})
+	replicas := component.GetReplicas()
+	if component.GetSuspended() {
+		replicas = 0
+	}
+	change, _, err := workloadfence.NormalizeChange(workloadfence.WorkloadChange{Replicas: replicas, Template: body})
 	if err != nil {
 		return workloadfence.WorkloadChange{}, registry.LaunchImage{}, unavailable("the approved Pod template exceeds the supported format")
 	}

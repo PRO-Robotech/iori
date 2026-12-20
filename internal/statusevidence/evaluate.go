@@ -120,6 +120,9 @@ func Evaluate(ctx context.Context, authority Authority, query Query, report *ior
 		var ready, terminal bool
 		if item.spec.spec.GetKind() == "job" {
 			status, ready, terminal, err = e.evaluateJob(ctx, item, &result)
+		} else if item.spec.spec.GetSuspended() {
+			status, err = e.evaluateSuspension(ctx, item, authority)
+			terminal = item.input.GetState() == "failed"
 		} else {
 			status, ready, terminal, err = e.evaluateWorkload(ctx, item, &result)
 		}

@@ -254,7 +254,7 @@ func (a *managedHTTPSAuthority) planFromDeclaration(selected directDeploymentSel
 	fingerprint := snapshot.GetComponentFingerprints()[0]
 	id := selected.plan.ComponentID
 	if fingerprint.GetComponentId() != id || fingerprint.GetFingerprint() != normalized.ComponentFingerprints[id] ||
-		component.GetComponentId() != id || component.GetKind() != "web" || component.GetRoute() != nil {
+		component.GetComponentId() != id || component.GetKind() != "web" || component.GetRoute() != nil || component.GetSuspended() {
 		return nil, workloadfence.ErrDenied
 	}
 	address := selected.plan.Scope.Address

@@ -61,7 +61,7 @@ type queuedInstallationTarget struct {
 	hint            targetCandidate
 	sequence        uint64
 	due             time.Time
-	readyObservedAt time.Time
+	convergedAt     time.Time
 	activationReady bool
 	retries         int
 	running         bool
@@ -245,7 +245,7 @@ func (c *Controller) runNativeTarget(ctx context.Context, interval time.Duration
 		if err != nil && ctx.Err() == nil {
 			result.events = append(result.events, hint.failure(err))
 		}
-		logInstallationTargetTiming(ctx, hint, refresh, time.Time{}, false, err != nil, timing)
+		logInstallationTargetTiming(ctx, hint, refresh, time.Time{}, "", err != nil, timing)
 	}
 	return result
 }
@@ -571,10 +571,10 @@ func (s *installationScheduler) accept(now time.Time, candidates []targetCandida
 			// The worker can verify a Ready receipt before this LIST reflects
 			// the barrier it accepted. Retain the scheduled refresh for that
 			// exact activation until the regular refresh is due.
-			if !target.activationReady || !beforeInstallationRefresh(now, target.due, target.readyObservedAt) ||
+			if !target.activationReady || !beforeInstallationRefresh(now, target.due, target.convergedAt) ||
 				!installationActivation(target.hint, candidate) {
 				target.due, target.retries = now, 0
-				target.readyObservedAt = time.Time{}
+				target.convergedAt = time.Time{}
 			}
 			target.hint, target.activationReady = candidate, false
 		} else if !target.running && now.Before(target.due) {
@@ -594,7 +594,7 @@ func (s *installationScheduler) accept(now time.Time, candidates []targetCandida
 }
 
 func (t *queuedInstallationTarget) refreshing(now time.Time) bool {
-	return !t.readyObservedAt.IsZero() && now.Before(t.readyObservedAt.Add(statusevidence.Freshness))
+	return !t.convergedAt.IsZero() && now.Before(t.convergedAt.Add(statusevidence.Freshness))
 }
 
 func installationActivation(before, after targetCandidate) bool {
@@ -688,7 +688,7 @@ func (s *installationScheduler) finish(now time.Time, interval time.Duration, at
 	if target.hint.version() != attempt.hint.version() {
 		return
 	}
-	observed := attempt.readyObservedAt
+	observed := attempt.convergedAt
 	refreshDue := now.Add(max(interval, observed.Add(installationStatusRefresh).Sub(now)))
 	activationReady := !attempt.failed && beforeInstallationRefresh(now, refreshDue, observed)
 	if target.hint.summary.GetMode() != attempt.hint.summary.GetMode() &&
@@ -696,7 +696,7 @@ func (s *installationScheduler) finish(now time.Time, interval time.Duration, at
 		return
 	}
 	if !observed.IsZero() {
-		target.readyObservedAt = observed
+		target.convergedAt = observed
 		target.due = refreshDue
 		target.activationReady = activationReady && target.hint.summary.GetMode() == pendingMode
 		target.retries = 0

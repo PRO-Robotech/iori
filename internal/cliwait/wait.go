@@ -41,10 +41,20 @@ type StatusReader interface {
 	GetRevisionStatus(context.Context, string, *int64) (*ioriv1.RevisionStatus, ioriclient.ResponseMeta, error)
 }
 
+// Condition selects the fresh revision outcome to wait for.
+type Condition uint8
+
+const (
+	Ready Condition = iota
+	Suspended
+	Converged
+)
+
 type Options struct {
 	Timeout         time.Duration
 	PollInterval    time.Duration
 	ExpectedAddress *ioriv1.EnvironmentAddress
+	Condition       Condition
 	// OnStatus receives an independent copy of each accepted intermediate status.
 	// It runs synchronously and should return promptly.
 	OnStatus func(Result)
@@ -64,7 +74,7 @@ type Result struct {
 // status, when that status is still available to the caller.
 func Wait(ctx context.Context, reader StatusReader, environmentID string, revision *int64, options Options) (Result, error) {
 	if reader == nil || !hyphenID(environmentID, "ien") || (revision != nil && *revision <= 0) ||
-		options.Timeout < 0 || options.PollInterval < 0 ||
+		options.Timeout < 0 || options.PollInterval < 0 || options.Condition > Converged ||
 		(options.ExpectedAddress != nil && !completeAddress(options.ExpectedAddress, environmentID)) {
 		return Result{}, ErrInvalidInput
 	}
@@ -127,7 +137,7 @@ func Wait(ctx context.Context, reader StatusReader, environmentID string, revisi
 			address = proto.CloneOf(status.GetAddress())
 		}
 		result.Revision = status.GetRevision()
-		if status.GetResult() == "ready" {
+		if options.Condition.matches(status.GetResult()) {
 			freshUntil := readinessDeadline(status, started, received)
 			now := time.Now()
 			if err := deadlineError(ctx, now); err != nil {
@@ -151,6 +161,10 @@ func Wait(ctx context.Context, reader StatusReader, environmentID string, revisi
 			return result, err
 		}
 	}
+}
+
+func (c Condition) matches(result string) bool {
+	return result == "ready" && c != Suspended || result == "suspended" && c != Ready
 }
 
 func deadlineError(ctx context.Context, now time.Time) error {

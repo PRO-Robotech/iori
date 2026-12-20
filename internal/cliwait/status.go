@@ -63,9 +63,29 @@ func validProjection(status *ioriv1.RevisionStatus, environmentID string, pinned
 		return result == "attempt_failed" && validFailure(status)
 	case "ready":
 		return result == "ready" && validReady(status)
+	case "suspended":
+		return result == "suspended" && validSuspended(status)
 	default:
 		return false
 	}
+}
+
+func validSuspended(status *ioriv1.RevisionStatus) bool {
+	generation, last := status.GetCurrentAssignmentGeneration(), status.GetLastObservation()
+	if generation <= 0 || !observationMatches(status, last, generation) || status.GetNextAction() != "none" ||
+		status.GetFreshUntil().CheckValid() != nil || status.GetPendingRouteRetirements() != 0 ||
+		status.GetContradictingObservation() != nil || len(status.GetLatestServingObservations()) != 0 ||
+		len(last.GetComponents()) != 1 || len(last.GetReadyComponents()) != 0 {
+		return false
+	}
+	deadline := status.GetFreshUntil().AsTime()
+	component := last.GetComponents()[0]
+	return status.GetEvaluatedAt().AsTime().Before(deadline) && !deadline.After(last.GetObservedAt().AsTime().Add(observationFreshness)) &&
+		(component.GetKind() == "worker" || component.GetKind() == "web") && component.GetState() == "suspended" &&
+		validate.Name("componentId", component.GetComponentId()) == nil && imageDigest.MatchString(component.GetExpectedImageDigest()) &&
+		component.RequestedReplicas != nil && component.GetRequestedReplicas() == 0 &&
+		component.MatchingReadyReplicas != nil && component.GetMatchingReadyReplicas() == 0 &&
+		len(component.GetObservedImages()) == 0 && component.GetRoute() == nil && component.VerifiedEndpoint == nil
 }
 
 func terminalStatus(status *ioriv1.RevisionStatus) error {

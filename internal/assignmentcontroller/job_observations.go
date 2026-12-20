@@ -105,6 +105,11 @@ func (c *Controller) reportObservations(ctx context.Context, enrollment Enrollme
 func (c *Controller) collectWorkloadRows(ctx context.Context, enrollment Enrollment,
 	target *ioriv1.ControllerTarget,
 ) (time.Time, []*ioriv1.ComponentObservation, *effectreadback.WorkloadSnapshot, error) {
+	components := target.GetCurrent().GetSpec().GetComponents()
+	if len(components) == 1 && components[0].GetSuspended() {
+		at, row, err := c.collectSuspension(ctx, enrollment, target, components[0])
+		return at, []*ioriv1.ComponentObservation{row}, nil, err
+	}
 	captures, beginErr := beginOrdinaryStatus(ctx, enrollment, target, c.now)
 	at := c.now().UTC().Truncate(time.Millisecond)
 	for _, capture := range captures {

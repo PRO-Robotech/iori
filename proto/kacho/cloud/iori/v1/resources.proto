@@ -541,7 +541,7 @@ message ComponentStatus {
   string component_id = 1;
   // web, worker, job.
   string kind = 2;
-  // pending, ready, retrying, failed, running, succeeded, unknown.
+  // pending, ready, retrying, failed, running, succeeded, suspended, unknown.
   string state = 3;
   optional int32 requested_replicas = 4;
   optional int32 matching_ready_replicas = 5;
@@ -586,9 +586,9 @@ message RevisionStatus {
   optional int64 desired_revision = 3;
   optional int64 current_assignment_generation = 4;
   google.protobuf.Timestamp evaluated_at = 5;
-  // spec_absent, unassigned, handoff, fence_plan_changed, waiting_first_report, first_report_overdue, reconciling, partial, ready, stale, needs_intervention, superseded.
+  // spec_absent, unassigned, handoff, fence_plan_changed, waiting_first_report, first_report_overdue, reconciling, partial, ready, suspended, stale, needs_intervention, superseded.
   string state = 6;
-  // wait, ready, attempt_failed, superseded.
+  // wait, ready, suspended, attempt_failed, superseded.
   string result = 7;
   // wait, contact_platform_operator, fix_spec, contact_dependency_owner, inspect_desired_revision, none.
   string next_action = 8;
@@ -653,13 +653,15 @@ message ComponentSpec {
   Probe readiness_probe = 10;
   ExternalRef route = 11;
   optional string run_key = 12;
+  // For one ordinary web or worker, stop all Pods and retain the requested replicas for a later start.
+  bool suspended = 13;
 }
 
 // Плоская форма компонента отчёта. Допустимые поля и свидетельства зависят от kind и state.
 message ComponentObservation {
   string component_id = 1;
   string kind = 2;
-  // web/worker: pending, ready, retrying, failed. job: pending, running, succeeded, failed, unknown.
+  // web/worker: pending, ready, retrying, failed, suspended. job: pending, running, succeeded, failed, unknown.
   string state = 3;
   repeated InstanceEvidence ready_instances = 4;
   RouteEvidence route = 5;

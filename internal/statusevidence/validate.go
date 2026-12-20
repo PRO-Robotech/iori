@@ -105,10 +105,19 @@ func (e *evaluator) prepareComponents(config map[string]componentConfig) ([]work
 
 func (e *evaluator) prepareWorkload(item *work) error {
 	input := item.input
-	if !oneOf(input.GetKind(), "web", "worker") || !oneOf(input.GetState(), "pending", "ready", "retrying", "failed") ||
+	if !oneOf(input.GetKind(), "web", "worker") || !oneOf(input.GetState(), "pending", "ready", "retrying", "failed", "suspended") ||
 		input.RunKey != nil || input.RunDefinitionDigest != nil || input.CompletedAt != nil ||
 		input.ImageDigest != nil || input.RuntimeImageDigest != nil || input.ExecutionEvidenceRef != nil || input.PreviousResult != nil {
 		return invalid(item.field, "fields do not match the observed workload kind or state")
+	}
+	if item.spec.spec.GetSuspended() {
+		if input.GetState() == "ready" || len(input.GetReadyInstances()) != 0 || input.GetRoute() != nil {
+			return invalid(item.field, "a suspended workload cannot report serving instances or a route")
+		}
+		return nil
+	}
+	if input.GetState() == "suspended" {
+		return invalid(item.field+"/state", "suspension must match the saved declaration")
 	}
 	instances := input.GetReadyInstances()
 	if err := validateInstanceList(instances, maxInstances, item.field+"/readyInstances"); err != nil {

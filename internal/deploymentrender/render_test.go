@@ -167,6 +167,33 @@ func TestRenderDirectDelivery(t *testing.T) {
 	}
 }
 
+func TestRenderSuspensionScalesToZeroAndDeniesLaunch(t *testing.T) {
+	cfg, target, plan := directRenderFixture(t)
+	renderer, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	running, err := renderer.Render(t.Context(), cfg.Key, target, plan)
+	if err != nil || running.Replicas != 3 {
+		t.Fatalf("running Deployment: replicas=%d, err=%v", running.Replicas, err)
+	}
+	target.Current.Spec.Components[0].Suspended = true
+	setSpecDigest(t, target)
+	stopped, err := renderer.Render(t.Context(), cfg.Key, target, plan)
+	if err != nil || stopped.Replicas != 0 || !bytes.Equal(stopped.Template, running.Template) {
+		t.Fatalf("suspension changed the rendered template or missed scale zero: replicas=%d, err=%v", stopped.Replicas, err)
+	}
+	if launch, err := renderer.RenderApprovedLaunch(t.Context(), cfg.Key, target, plan); launch != nil || err == nil {
+		t.Fatal("the suspended declaration still grants Pod launch approval")
+	}
+	target.Current.Spec.Components[0].Suspended = false
+	setSpecDigest(t, target)
+	started, err := renderer.Render(t.Context(), cfg.Key, target, plan)
+	if err != nil || started.Replicas != running.Replicas || !bytes.Equal(started.Template, running.Template) {
+		t.Fatalf("start did not restore the exact configured scale and template: replicas=%d, err=%v", started.Replicas, err)
+	}
+}
+
 func TestRenderSealsAllFederatedAudiences(t *testing.T) {
 	cfg, target, plan := directRenderFixture(t)
 	stagedDigest := plan.LaunchPlanDigest

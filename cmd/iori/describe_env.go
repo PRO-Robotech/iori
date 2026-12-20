@@ -162,7 +162,7 @@ func (description *environmentDescription) setStatus(status *ioriv1.RevisionStat
 			return invalid
 		}
 		switch row.State {
-		case "pending", "ready", "retrying", "failed", "running", "succeeded", "unknown":
+		case "pending", "ready", "retrying", "failed", "running", "succeeded", "suspended", "unknown":
 		default:
 			return invalid
 		}
