@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/PRO-Robotech/iori/internal/dborderowner"
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
@@ -136,19 +137,44 @@ func (s *BaoDatabaseEnrollmentTokenSource) ForEnrollment(cfg DatabaseEnrollmentR
 	if err != nil {
 		return nil, err
 	}
+	return s.forDatabaseEnrollment(delegation.Reader, delegation.Writer, func(ctx context.Context) (DatabaseEnrollmentConfirmation, error) {
+		return confirmDatabaseEnrollment(ctx, cfg, desired)
+	}), nil
+}
+
+// ForKubernetesEnrollment obtains only the installed issuer JWTs and the
+// two Pod-bound JWTs for this exact V2 scope and generation.
+func (s *BaoDatabaseEnrollmentTokenSource) ForKubernetesEnrollment(cfg DatabaseEnrollmentReconcileConfig, scope dborderowner.Scope,
+	generation string,
+) (DatabaseEnrollmentKubernetesJWT, error) {
+	if s == nil || s.api.client == nil || cfg.Confirm == nil {
+		return nil, errors.New("OpenBao database token source requires live enrollment confirmation")
+	}
+	plan, err := planDatabaseKubernetesEnrollment(scope, generation)
+	if err != nil {
+		return nil, err
+	}
+	return s.forDatabaseEnrollment(plan.roles[0], plan.roles[1], func(ctx context.Context) (DatabaseEnrollmentConfirmation, error) {
+		return confirmDatabaseKubernetesEnrollment(ctx, cfg.Confirm, scope, generation)
+	}), nil
+}
+
+func (s *BaoDatabaseEnrollmentTokenSource) forDatabaseEnrollment(reader, writer DatabaseEnrollmentKubernetesRole,
+	confirm func(context.Context) (DatabaseEnrollmentConfirmation, error),
+) DatabaseEnrollmentKubernetesJWT {
 	type authorization struct{ audience, projectedPath string }
 	allowed := map[string]authorization{
 		DatabaseEnrollmentPolicyIssuerRole: {(FoundationRole{Name: DatabaseEnrollmentPolicyIssuerRole}).Audience(), s.policyTokenPath},
 		DatabaseEnrollmentRoleIssuerRole:   {(FoundationRole{Name: DatabaseEnrollmentRoleIssuerRole}).Audience(), s.roleTokenPath},
-		delegation.Reader.Name:             {audience: delegation.Reader.Audience},
-		delegation.Writer.Name:             {audience: delegation.Writer.Audience},
+		reader.Name:                        {audience: reader.Audience},
+		writer.Name:                        {audience: writer.Audience},
 	}
 	return func(ctx context.Context, role, audience string, before DatabaseEnrollmentConfirmation) (string, time.Time, error) {
 		entry, ok := allowed[role]
 		if !ok || audience != entry.audience || ctx == nil {
 			return "", time.Time{}, errDatabaseKubernetesAudience
 		}
-		fact, err := confirmDatabaseEnrollment(ctx, cfg, desired)
+		fact, err := confirm(ctx)
 		if err != nil {
 			return "", time.Time{}, err
 		}
@@ -156,7 +182,7 @@ func (s *BaoDatabaseEnrollmentTokenSource) ForEnrollment(cfg DatabaseEnrollmentR
 			return "", time.Time{}, errDatabaseKubernetesToken
 		}
 		return s.enrollmentCredential(ctx, entry.projectedPath, audience, fact.ValidUntil)
-	}, nil
+	}
 }
 
 func (s *BaoDatabaseEnrollmentTokenSource) enrollmentCredential(ctx context.Context, path, audience string, until time.Time) (string, time.Time, error) {

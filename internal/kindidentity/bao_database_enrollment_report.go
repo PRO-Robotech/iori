@@ -40,7 +40,7 @@ type BaoDatabaseEnrollmentReportRequest struct {
 type BaoDatabaseEnrollmentReportObservation struct {
 	ReceiptSHA256           [sha256.Size]byte              `json:"receiptSha256"`
 	OpenBaoServerSPKISHA256 [sha256.Size]byte              `json:"openBaoServerSpkiSha256"`
-	IssuerSPKISHA256        [sha256.Size]byte              `json:"issuerSpkiSha256"`
+	IssuerSPKISHA256        [sha256.Size]byte              `json:"issuerSpkiSha256,omitzero"`
 	Assignment              DatabaseEnrollmentConfirmation `json:"assignment"`
 }
 
@@ -52,7 +52,7 @@ type BaoDatabaseEnrollmentReportResponse struct {
 func (r BaoDatabaseEnrollmentReportRequest) Valid(now time.Time) bool {
 	receipt := r.Receipt
 	_, err := DatabaseEnrollmentReceiptSHA256(receipt)
-	return err == nil && r.Version == 1 && jwsv1.ValidJTI(r.Nonce) && r.OpenBaoServerSPKISHA256 != ([sha256.Size]byte{}) &&
+	return err == nil && r.Version == receipt.Version && jwsv1.ValidJTI(r.Nonce) && r.OpenBaoServerSPKISHA256 != ([sha256.Size]byte{}) &&
 		r.OpenBaoServerSPKISHA256 != baoDatabaseControllerPin(receipt.IssuerSPKI) &&
 		r.Assignment.ValidEnrollment(receipt.Scope, receipt.Generation, r.Assignment.ObservedAt, now)
 }
@@ -84,32 +84,54 @@ func DecodeBaoDatabaseEnrollmentReportPacket[T BaoDatabaseEnrollmentReportReques
 func DatabaseEnrollmentReceiptSHA256(r DatabaseEnrollmentReceipt) ([sha256.Size]byte, error) {
 	var none [sha256.Size]byte
 	names, err := dbordereffect.DatabaseEnrollmentNames(r.Scope, r.Generation)
-	if err != nil || r.Version != 1 || r.Namespace != names.Namespace || r.OrderPrefix != names.OrderPrefix ||
+	if err != nil || r.Namespace != names.Namespace || r.OrderPrefix != names.OrderPrefix ||
 		!jwsv1.ValidID(r.NamespaceID) || r.NamespaceID == "root" || r.PrimaryMount != databasePrimaryMount ||
-		r.BindingMount != databaseBindingMount || r.AuthMount != databaseCertMount || r.PrimaryAccessor == r.BindingAccessor ||
+		r.BindingMount != databaseBindingMount || r.PrimaryAccessor == r.BindingAccessor ||
 		!validEnrollmentReportAccessor(r.PrimaryAccessor, "kv_") || !validEnrollmentReportAccessor(r.BindingAccessor, "kv_") ||
-		!validEnrollmentReportAccessor(r.AuthMountAccessor, "auth_cert_") ||
-		baoDatabaseControllerPin(r.IssuerSPKI) == none || baoDatabaseControllerPin(r.PlanSHA256) == none {
+		baoDatabaseControllerPin(r.PlanSHA256) == none {
 		return none, dborderowner.ErrInvalid
 	}
-	roleNames := names.RoleNames()
-	if len(r.Identities) != len(roleNames) {
+	var domain string
+	switch r.Version {
+	case 1:
+		if !validDatabaseCertificateEnrollmentReceipt(r, names) {
+			return none, dborderowner.ErrInvalid
+		}
+		domain = "iori/database/openbao/enrollment-report/v1\x00"
+	case DatabaseEnrollmentKubernetesVersion:
+		manifest, digest, err := DatabaseKubernetesEnrollmentManifest(r.Scope, r.Generation)
+		if err != nil || r.AuthMount != FoundationAuthMount || !validEnrollmentReportAccessor(r.AuthMountAccessor, "auth_kubernetes_") ||
+			r.IssuerSPKI != "" || r.Identities != nil || r.Kubernetes == nil || *r.Kubernetes != manifest || r.PlanSHA256 != digest {
+			return none, dborderowner.ErrInvalid
+		}
+		domain = "iori/database/openbao/enrollment-report/v2\x00"
+	default:
 		return none, dborderowner.ErrInvalid
+	}
+	raw, err := json.Marshal(r)
+	if err != nil {
+		return none, dborderowner.ErrInvalid
+	}
+	return sha256.Sum256(append([]byte(domain), raw...)), nil
+}
+
+func validDatabaseCertificateEnrollmentReceipt(r DatabaseEnrollmentReceipt, names dbordereffect.OpenBaoDatabaseEnrollmentNames) bool {
+	var none [sha256.Size]byte
+	roleNames := names.RoleNames()
+	if r.AuthMount != databaseCertMount || !validEnrollmentReportAccessor(r.AuthMountAccessor, "auth_cert_") ||
+		baoDatabaseControllerPin(r.IssuerSPKI) == none || r.Kubernetes != nil || len(r.Identities) != len(roleNames) {
+		return false
 	}
 	entities, keys := make(map[string]bool, len(roleNames)), make(map[string]bool, len(roleNames))
 	for i, identity := range r.Identities {
 		name := roleNames[i]
 		if identity.Role != name || identity.Policy != name || !jwsv1.ValidID(identity.EntityID) || entities[identity.EntityID] ||
 			baoDatabaseControllerPin(identity.SPKISHA256) == none || keys[identity.SPKISHA256] {
-			return none, dborderowner.ErrInvalid
+			return false
 		}
 		entities[identity.EntityID], keys[identity.SPKISHA256] = true, true
 	}
-	raw, err := json.Marshal(r)
-	if err != nil {
-		return none, dborderowner.ErrInvalid
-	}
-	return sha256.Sum256(append([]byte("iori/database/openbao/enrollment-report/v1\x00"), raw...)), nil
+	return true
 }
 
 func validEnrollmentReportAccessor(accessor, prefix string) bool {
@@ -122,8 +144,17 @@ func validEnrollmentReportAccessor(accessor, prefix string) bool {
 func NewBaoDatabaseEnrollmentReportClient(scope dborderowner.Scope, transport ownerhttp.Config, serverSPKI, issuerSPKI [sha256.Size]byte,
 	confirm BaoDatabaseEnrollmentConfirmationSource,
 ) (func(context.Context, DatabaseEnrollmentReceipt) error, error) {
+	if issuerSPKI == ([sha256.Size]byte{}) {
+		return nil, dborderowner.ErrInvalid
+	}
+	return newBaoDatabaseEnrollmentReportClient(scope, transport, serverSPKI, issuerSPKI, 1, confirm)
+}
+
+func newBaoDatabaseEnrollmentReportClient(scope dborderowner.Scope, transport ownerhttp.Config, serverSPKI, issuerSPKI [sha256.Size]byte,
+	version int, confirm BaoDatabaseEnrollmentConfirmationSource,
+) (func(context.Context, DatabaseEnrollmentReceipt) error, error) {
 	if !dborderbridge.ValidNativePublicationScope(scope) || confirm == nil || serverSPKI == ([sha256.Size]byte{}) ||
-		issuerSPKI == ([sha256.Size]byte{}) || serverSPKI == issuerSPKI || serverSPKI == transport.PeerSPKISHA256 {
+		serverSPKI == issuerSPKI || serverSPKI == transport.PeerSPKISHA256 {
 		return nil, dborderowner.ErrInvalid
 	}
 	client, timeout, err := newBaoDatabaseControllerDirectoryClient(transport, BaoDatabaseEnrollmentReportPath, BaoDatabaseEnrollmentReportLimit)
@@ -136,7 +167,7 @@ func NewBaoDatabaseEnrollmentReportClient(scope dborderowner.Scope, transport ow
 		return reply, err
 	}
 	return func(ctx context.Context, receipt DatabaseEnrollmentReceipt) error {
-		if receipt.Scope != scope || baoDatabaseControllerPin(receipt.IssuerSPKI) != issuerSPKI {
+		if receipt.Scope != scope || receipt.Version != version || baoDatabaseControllerPin(receipt.IssuerSPKI) != issuerSPKI {
 			return dborderowner.ErrDenied
 		}
 		return sendBaoDatabaseEnrollmentReport(ctx, receipt, serverSPKI, timeout, confirm, post)
@@ -167,7 +198,7 @@ func sendBaoDatabaseEnrollmentReport(ctx context.Context, receipt DatabaseEnroll
 	if err != nil {
 		return dborderowner.ErrUnavailable
 	}
-	request := BaoDatabaseEnrollmentReportRequest{Version: 1, Nonce: nonce.String(), Receipt: receipt,
+	request := BaoDatabaseEnrollmentReportRequest{Version: receipt.Version, Nonce: nonce.String(), Receipt: receipt,
 		OpenBaoServerSPKISHA256: serverSPKI, Assignment: before}
 	sent := time.Now()
 	reply, err := post(attempt, request)

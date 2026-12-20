@@ -31,13 +31,14 @@ const baoDatabaseControllerProfileEnv = "IORI_OPENBAO_DATABASE_CONTROLLER_PROFIL
 var errBaoDatabaseControllerProfile = errors.New("invalid OpenBao database controller profile")
 
 type baoDatabaseControllerProfile struct {
+	EnrollmentVersion    int                                 `json:"enrollmentVersion,omitempty"`
 	InstallationID       string                              `json:"installationId"`
 	VaultPathPrefix      string                              `json:"vaultPathPrefix"`
 	OpenBaoServerSPKIPin string                              `json:"openBaoServerSpkiSha256"`
 	CertManagerUID       string                              `json:"certManagerUid"`
 	ProxyUID             string                              `json:"proxyUid"`
 	Directory            baoDatabaseControllerDirectoryTLS   `json:"directory"`
-	Scopes               []baoDatabaseControllerScopeProfile `json:"scopes"`
+	Scopes               []baoDatabaseControllerScopeProfile `json:"scopes,omitempty"`
 	serverPin            [sha256.Size]byte
 }
 
@@ -113,7 +114,7 @@ func (p *baoDatabaseControllerProfile) valid(profileFile string) bool {
 	peerPin := baoDatabaseControllerPin(directory.PeerSPKISHA256)
 	probe := workloaddelivery.Reference{Path: p.VaultPathPrefix + "/db-" + strings.Repeat("0", 64), Version: "1"}
 	const dataPrefix = databaseBindingMount + "/data/"
-	if !jwsv1.ValidID(p.InstallationID) || !jwsv1.ValidJTI(p.CertManagerUID) || !jwsv1.ValidJTI(p.ProxyUID) || p.CertManagerUID == p.ProxyUID ||
+	if !jwsv1.ValidID(p.InstallationID) ||
 		!strings.HasPrefix(p.VaultPathPrefix, dataPrefix) || p.VaultPathPrefix == dataPrefix || !probe.Valid() ||
 		p.serverPin == ([sha256.Size]byte{}) || peerPin == ([sha256.Size]byte{}) || p.serverPin == peerPin ||
 		!ownerhttp.ValidPeerURI(directory.PeerURI) {
@@ -124,6 +125,18 @@ func (p *baoDatabaseControllerProfile) valid(profileFile string) bool {
 		return false
 	}
 	paths := []string{profileFile, directory.CAFile, directory.ClientCertificateFile, directory.ClientKeyFile}
+	certManager, proxy := p.CertManagerUID, p.ProxyUID
+	publicationIdentities := jwsv1.ValidJTI(certManager) && jwsv1.ValidJTI(proxy) && certManager != proxy
+	switch p.EnrollmentVersion {
+	case DatabaseEnrollmentKubernetesVersion:
+		return p.Scopes == nil && (publicationIdentities || (certManager == "" && proxy == "")) && databaseOfferMaterialPaths(paths...)
+	case 0, 1:
+		if !publicationIdentities {
+			return false
+		}
+	default:
+		return false
+	}
 	seen := make(map[dborderowner.Scope]bool, len(p.Scopes))
 	generations := make(map[string]bool, len(p.Scopes))
 	for _, plan := range p.Scopes {
@@ -153,6 +166,12 @@ func baoDatabaseControllerPin(encoded string) [sha256.Size]byte {
 func (p baoDatabaseControllerProfile) resolveEnrollment(ctx context.Context, confirmed DatabaseEnrollmentConfirmation) (DatabaseEnrollmentDesired, error) {
 	var none DatabaseEnrollmentDesired
 	scope, generation := confirmed.Scope, confirmed.EnrollmentGeneration
+	if p.EnrollmentVersion == DatabaseEnrollmentKubernetesVersion {
+		if ctx.Err() != nil || scope.InstallationID != p.InstallationID || !dborderbridge.ValidNativePublicationScope(scope) || !jwsv1.ValidJTI(generation) {
+			return none, dborderowner.ErrDenied
+		}
+		return DatabaseEnrollmentDesired{Scope: scope, Generation: generation}, nil
+	}
 	for _, plan := range p.Scopes {
 		if plan.scope(p.InstallationID) != scope || plan.EnrollmentGeneration != generation {
 			continue

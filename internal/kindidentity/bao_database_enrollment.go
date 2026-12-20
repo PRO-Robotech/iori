@@ -48,21 +48,22 @@ type DatabaseEnrollmentCertificates struct {
 // public identifiers and pins. Certificate private keys and active credentials
 // remain with the components that own them.
 type DatabaseEnrollmentReceipt struct {
-	Version           int                          `json:"version"`
-	Scope             dborderowner.Scope           `json:"scope"`
-	Generation        string                       `json:"generation"`
-	Namespace         string                       `json:"namespace"`
-	NamespaceID       string                       `json:"namespaceId"`
-	PrimaryMount      string                       `json:"primaryMount"`
-	PrimaryAccessor   string                       `json:"primaryAccessor"`
-	BindingMount      string                       `json:"bindingMount"`
-	BindingAccessor   string                       `json:"bindingAccessor"`
-	AuthMount         string                       `json:"authMount"`
-	AuthMountAccessor string                       `json:"authMountAccessor"`
-	OrderPrefix       string                       `json:"orderPrefix"`
-	IssuerSPKI        string                       `json:"issuerSpkiSha256"`
-	PlanSHA256        string                       `json:"planSha256"`
-	Identities        []DatabaseEnrollmentIdentity `json:"identities"`
+	Version           int                                  `json:"version"`
+	Scope             dborderowner.Scope                   `json:"scope"`
+	Generation        string                               `json:"generation"`
+	Namespace         string                               `json:"namespace"`
+	NamespaceID       string                               `json:"namespaceId"`
+	PrimaryMount      string                               `json:"primaryMount"`
+	PrimaryAccessor   string                               `json:"primaryAccessor"`
+	BindingMount      string                               `json:"bindingMount"`
+	BindingAccessor   string                               `json:"bindingAccessor"`
+	AuthMount         string                               `json:"authMount"`
+	AuthMountAccessor string                               `json:"authMountAccessor"`
+	OrderPrefix       string                               `json:"orderPrefix"`
+	IssuerSPKI        string                               `json:"issuerSpkiSha256,omitempty"`
+	PlanSHA256        string                               `json:"planSha256"`
+	Identities        []DatabaseEnrollmentIdentity         `json:"identities,omitempty"`
+	Kubernetes        *DatabaseEnrollmentKubernetesReceipt `json:"kubernetes,omitempty"`
 }
 
 type DatabaseEnrollmentIdentity struct {

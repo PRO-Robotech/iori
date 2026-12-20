@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/PRO-Robotech/iori/internal/dbordereffect"
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
@@ -58,6 +59,10 @@ func planDatabaseEnrollmentObserver(scope dborderowner.Scope, generation string)
 		paths[base+"sys/policies/acl/"+role] = databaseEnrollmentRead()
 		paths[base+"identity/entity/name/"+role] = databaseEnrollmentRead()
 	}
+	return newDatabaseEnrollmentObserverRole(name, paths)
+}
+
+func newDatabaseEnrollmentObserverRole(name string, paths map[string]databaseEnrollmentACL) (DatabaseEnrollmentKubernetesRole, error) {
 	reader, err := newDatabaseEnrollmentKubernetesRole(name, paths)
 	if err != nil {
 		return DatabaseEnrollmentKubernetesRole{}, err
@@ -92,30 +97,92 @@ func (cfg DatabaseEnrollmentObserverLogin) ReadCredential(ctx context.Context, s
 
 func (cfg DatabaseEnrollmentObserverLogin) readCredential(ctx context.Context, scope dborderowner.Scope, generation string) (dbordereffect.OpenBaoDatabaseEnrollmentReadCredential, error) {
 	var none dbordereffect.OpenBaoDatabaseEnrollmentReadCredential
-	if ctx == nil || ctx.Err() != nil || cfg.ServerSPKISHA256 == ([sha256.Size]byte{}) ||
-		!databaseOfferMaterialPaths(cfg.OpenBaoCAFile, cfg.KubernetesTokenFile, cfg.ReaderTokenFile) {
-		return none, dborderowner.ErrInvalid
-	}
 	role, err := planDatabaseEnrollmentObserver(scope, generation)
 	if err != nil {
 		return none, err
 	}
+	if ctx == nil {
+		return none, dborderowner.ErrInvalid
+	}
 	ctx, cancel := context.WithTimeout(ctx, databaseOfferReaderTTL)
 	defer cancel()
-	pod := DatabaseOfferReadConfig{PodName: cfg.PodName, PodUID: cfg.PodUID, KubernetesTokenFile: cfg.KubernetesTokenFile, OfferTokenFile: cfg.ReaderTokenFile}
-	jwt, uid, until, err := pod.projectedReader(ctx, role.Audience)
-	if err != nil {
-		return none, err
-	}
-	ca, err := readProjected(cfg.OpenBaoCAFile)
-	if err != nil {
-		return none, dborderowner.ErrUnavailable
-	}
-	bao, err := databaseEnrollmentBao(cfg.OpenBaoOrigin, ca)
+	bao, token, until, err := cfg.open(ctx, role)
 	if err != nil {
 		return none, err
 	}
 	defer bao.http.CloseIdleConnections()
+	return dbordereffect.OpenBaoDatabaseEnrollmentReadCredential{
+		Scope: scope, Generation: generation, Namespace: dbordereffect.DatabaseEnrollmentParentNamespace, Token: token, ExpiresAt: until.UTC(),
+	}, nil
+}
+
+// ReadKubernetesEnrollment independently observes a V2 enrollment using the
+// assignment controller's Kubernetes-auth role. Callers bracket this read
+// with current assignment and SQL/WAL confirmations for the same scope.
+func (cfg DatabaseEnrollmentObserverLogin) ReadKubernetesEnrollment(ctx context.Context, scope dborderowner.Scope, generation string) (BaoDatabaseEnrollmentVerifiedReadback, error) {
+	if cfg.OpenBaoOrigin != platformLoginOrigin {
+		return BaoDatabaseEnrollmentVerifiedReadback{}, dborderowner.ErrInvalid
+	}
+	return cfg.readKubernetesEnrollment(ctx, scope, generation)
+}
+
+func (cfg DatabaseEnrollmentObserverLogin) readKubernetesEnrollment(ctx context.Context, scope dborderowner.Scope, generation string) (BaoDatabaseEnrollmentVerifiedReadback, error) {
+	var none BaoDatabaseEnrollmentVerifiedReadback
+	plan, err := planDatabaseKubernetesEnrollment(scope, generation)
+	if err != nil {
+		return none, err
+	}
+	if ctx == nil {
+		return none, dborderowner.ErrInvalid
+	}
+	ctx, cancel := context.WithTimeout(ctx, dborderowner.DatabaseProviderProbeLifetime)
+	defer cancel()
+	bao, token, expiry, err := cfg.open(ctx, plan.roles[2])
+	if err != nil {
+		return none, err
+	}
+	defer bao.http.CloseIdleConnections()
+	deadline, _ := ctx.Deadline()
+	until := earlierDatabaseEnrollmentDeadline(deadline, expiry)
+	ctx, stop := context.WithDeadline(ctx, until)
+	defer stop()
+	receipt, err := bao.readDatabaseKubernetesEnrollment(ctx, token, plan)
+	if err != nil {
+		return none, err
+	}
+	if checkDatabaseEnrollmentDeadline(ctx, until) != nil {
+		return none, dborderowner.ErrUnavailable
+	}
+	return BaoDatabaseEnrollmentVerifiedReadback{
+		Receipt: receipt, OpenBaoServerSPKISHA256: cfg.ServerSPKISHA256, ValidUntil: until.UTC(),
+	}, nil
+}
+
+func (cfg DatabaseEnrollmentObserverLogin) open(ctx context.Context, role DatabaseEnrollmentKubernetesRole) (baoClient, string, time.Time, error) {
+	var none baoClient
+	if ctx.Err() != nil || cfg.ServerSPKISHA256 == ([sha256.Size]byte{}) ||
+		!databaseOfferMaterialPaths(cfg.OpenBaoCAFile, cfg.KubernetesTokenFile, cfg.ReaderTokenFile) {
+		return none, "", time.Time{}, dborderowner.ErrInvalid
+	}
+	pod := DatabaseOfferReadConfig{PodName: cfg.PodName, PodUID: cfg.PodUID, KubernetesTokenFile: cfg.KubernetesTokenFile, OfferTokenFile: cfg.ReaderTokenFile}
+	jwt, uid, until, err := pod.projectedReader(ctx, role.Audience)
+	if err != nil {
+		return none, "", time.Time{}, err
+	}
+	ca, err := readProjected(cfg.OpenBaoCAFile)
+	if err != nil {
+		return none, "", time.Time{}, dborderowner.ErrUnavailable
+	}
+	bao, err := databaseEnrollmentBao(cfg.OpenBaoOrigin, ca)
+	if err != nil {
+		return none, "", time.Time{}, err
+	}
+	ready := false
+	defer func() {
+		if !ready {
+			bao.http.CloseIdleConnections()
+		}
+	}()
 	bao.pinDatabaseEnrollmentServer(cfg.ServerSPKISHA256)
 	actor := databaseOfferReaderIdentity()
 	actor.Name = role.Name
@@ -123,22 +190,21 @@ func (cfg DatabaseEnrollmentObserverLogin) readCredential(ctx context.Context, s
 	defer stop()
 	token, expiry, err := bao.loginDatabaseControllerReader(ctx, jwt, uid, actor)
 	if err != nil {
-		return none, dborderowner.ErrUnavailable
+		return none, "", time.Time{}, dborderowner.ErrUnavailable
 	}
 	until = earlierDatabaseEnrollmentDeadline(until, expiry)
 	ctx, done := context.WithDeadline(ctx, until)
 	defer done()
 	if err := bao.checkDatabaseEnrollmentPolicy(ctx, token, role); err != nil {
-		return none, dborderowner.ErrDenied
+		return none, "", time.Time{}, dborderowner.ErrDenied
 	}
 	record, err := bao.readDatabaseEnrollmentRecord(ctx, token, role.RolePath)
 	if err != nil || !matchesDatabaseEnrollmentObserver(record, role) {
-		return none, dborderowner.ErrDenied
+		return none, "", time.Time{}, dborderowner.ErrDenied
 	}
 	if err := checkDatabaseEnrollmentDeadline(ctx, until); err != nil {
-		return none, dborderowner.ErrUnavailable
+		return none, "", time.Time{}, dborderowner.ErrUnavailable
 	}
-	return dbordereffect.OpenBaoDatabaseEnrollmentReadCredential{
-		Scope: scope, Generation: generation, Namespace: dbordereffect.DatabaseEnrollmentParentNamespace, Token: token, ExpiresAt: until.UTC(),
-	}, nil
+	ready = true
+	return bao, token, until, nil
 }

@@ -180,6 +180,27 @@ func TestBaoDatabaseControllerProfileRequiresExplicitPinnedScope(t *testing.T) {
 	if _, err := readBaoDatabaseControllerProfile(path); !errors.Is(err, errBaoDatabaseControllerProfile) {
 		t.Fatalf("accepted an ambiguous plan for the same scope: %v", err)
 	}
+	profile.EnrollmentVersion = DatabaseEnrollmentKubernetesVersion
+	write(profile)
+	if _, err := readBaoDatabaseControllerProfile(path); !errors.Is(err, errBaoDatabaseControllerProfile) {
+		t.Fatalf("accepted preconfigured scopes for V2: %v", err)
+	}
+	profile.Scopes = nil
+	profile.CertManagerUID, profile.ProxyUID = "", ""
+	write(profile)
+	loaded, err = readBaoDatabaseControllerProfile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fact := DatabaseEnrollmentConfirmation{Scope: work.Scope, EnrollmentGeneration: work.EnrollmentGeneration}
+	if desired, err := loaded.resolveEnrollment(t.Context(), fact); err != nil ||
+		desired != (DatabaseEnrollmentDesired{Scope: work.Scope, Generation: work.EnrollmentGeneration}) {
+		t.Fatalf("V2 did not use the confirmed coordinates directly: %v", err)
+	}
+	fact.Scope.InstallationID = "foreign"
+	if _, err := loaded.resolveEnrollment(t.Context(), fact); !errors.Is(err, dborderowner.ErrDenied) {
+		t.Fatalf("V2 resolved a foreign installation: %v", err)
+	}
 	t.Setenv(baoDatabaseControllerProfileEnv, "")
 	if err := os.Unsetenv(baoDatabaseControllerProfileEnv); err != nil {
 		t.Fatal(err)

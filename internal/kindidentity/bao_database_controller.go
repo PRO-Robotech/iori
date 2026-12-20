@@ -96,29 +96,60 @@ func (p baoDatabaseControllerProfile) reconcileEnrollment(ctx context.Context, k
 			}
 			return fact, nil
 		}}
-	setup.KubernetesJWT, err = tokens.ForEnrollment(setup, desired)
+	receipt, err := p.installEnrollment(ctx, &setup, tokens, desired)
 	if err != nil {
-		return errors.New("OpenBao database enrollment delegation plan unavailable")
+		return err
 	}
-	if err := IssueBaoDatabaseEnrollmentDelegation(ctx, setup, desired); err != nil {
-		return errors.New("OpenBao database enrollment delegation unconfirmed")
+	var issuerPin [sha256.Size]byte
+	if receipt.Version == 1 {
+		issuer := databaseEnrollmentIssuer(setup.Anchors)
+		if issuer == nil {
+			return errors.New("OpenBao database enrollment reporting issuer unavailable")
+		}
+		issuerPin = sha256.Sum256(issuer.RawSubjectPublicKeyInfo)
 	}
-	receipt, err := ReconcileBaoDatabaseEnrollment(ctx, setup, desired)
-	if err != nil {
-		return errors.New("OpenBao database environment enrollment unconfirmed")
-	}
-	issuer := databaseEnrollmentIssuer(setup.Anchors)
-	if issuer == nil {
-		return errors.New("OpenBao database enrollment reporting issuer unavailable")
-	}
-	report, err := NewBaoDatabaseEnrollmentReportClient(receipt.Scope, transport, p.serverPin, sha256.Sum256(issuer.RawSubjectPublicKeyInfo), setup.Confirm)
+	report, err := newBaoDatabaseEnrollmentReportClient(receipt.Scope, transport, p.serverPin, issuerPin, receipt.Version, setup.Confirm)
 	if err != nil || report(ctx, receipt) != nil {
 		return errors.New("OpenBao database enrollment report unconfirmed")
 	}
 	if len(keys) == 0 {
 		return nil
 	}
+	if p.CertManagerUID == "" || p.ProxyUID == "" {
+		return errors.New("OpenBao database publication Kubernetes identities unavailable")
+	}
 	return p.reconcilePublications(ctx, setup, transport, tokens, receipt, keys)
+}
+
+func (p baoDatabaseControllerProfile) installEnrollment(ctx context.Context, setup *DatabaseEnrollmentReconcileConfig,
+	tokens *BaoDatabaseEnrollmentTokenSource, desired DatabaseEnrollmentDesired,
+) (DatabaseEnrollmentReceipt, error) {
+	var none DatabaseEnrollmentReceipt
+	if p.EnrollmentVersion == DatabaseEnrollmentKubernetesVersion {
+		jwt, err := tokens.ForKubernetesEnrollment(*setup, desired.Scope, desired.Generation)
+		if err != nil {
+			return none, errors.New("OpenBao database Kubernetes delegation plan unavailable")
+		}
+		setup.KubernetesJWT = jwt
+		receipt, err := ReconcileBaoDatabaseKubernetesEnrollment(ctx, *setup, desired.Scope, desired.Generation)
+		if err != nil {
+			return none, errors.New("OpenBao database Kubernetes enrollment unconfirmed")
+		}
+		return receipt, nil
+	}
+	jwt, err := tokens.ForEnrollment(*setup, desired)
+	if err != nil {
+		return none, errors.New("OpenBao database enrollment delegation plan unavailable")
+	}
+	setup.KubernetesJWT = jwt
+	if err := IssueBaoDatabaseEnrollmentDelegation(ctx, *setup, desired); err != nil {
+		return none, errors.New("OpenBao database enrollment delegation unconfirmed")
+	}
+	receipt, err := ReconcileBaoDatabaseEnrollment(ctx, *setup, desired)
+	if err != nil {
+		return none, errors.New("OpenBao database environment enrollment unconfirmed")
+	}
+	return receipt, nil
 }
 
 func (p baoDatabaseControllerProfile) reconcilePublications(ctx context.Context, setup DatabaseEnrollmentReconcileConfig, transport ownerhttp.Config,
@@ -194,7 +225,11 @@ func (p baoDatabaseControllerProfile) matchesPublicationEnrollment(fact BaoDatab
 	publication := fact.Publication
 	pin := databaseidentity.OpenBaoEnrollment{Generation: enrollment.Generation,
 		NamespaceID: enrollment.NamespaceID, MountAccessor: enrollment.BindingAccessor}
-	return enrollment.Version == 1 && pin.Valid() && enrollment.Scope == key.Scope && publication.Key == key &&
+	version := 1
+	if p.EnrollmentVersion == DatabaseEnrollmentKubernetesVersion {
+		version = DatabaseEnrollmentKubernetesVersion
+	}
+	return enrollment.Version == version && pin.Valid() && enrollment.Scope == key.Scope && publication.Key == key &&
 		fact.Assignment.Scope == key.Scope && fact.Assignment.EnrollmentGeneration == enrollment.Generation &&
 		publication.Enrollment == pin && publication.Vault.Origin == platformLoginOrigin && publication.Vault.Namespace == enrollment.Namespace &&
 		publication.Vault.KVMount == enrollment.BindingMount && fact.ServerSPKISHA256 == p.serverPin &&
