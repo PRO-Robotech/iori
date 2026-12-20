@@ -140,6 +140,46 @@ func TestQualificationCaptureSQLPeerRemainsClosedUntilWALPublication(t *testing.
 	}
 }
 
+func TestMigrationIssuerSQLRequiresPinnedNamespaceAndPublishedWAL(t *testing.T) {
+	for _, capture := range []bool{false, true} {
+		cfg := KindDatabaseClientsConfig{ClusterName: "iori-postgres", Clients: fullKindDatabaseClients(), QualificationCapture: capture}
+		closed, plain := cfg.policySpecs()
+		cfg.MigrationIssuer = true
+		if err := EnsureKindDatabaseClients(t.Context(), cfg, true); !errors.Is(err, ErrInvalidConfig) {
+			t.Fatalf("unbound issuer: %v", err)
+		}
+		unchanged, extended := cfg.policySpecs()
+		if string(closed) != string(unchanged) {
+			t.Fatal("issuer changed closed policy")
+		}
+		peers := func(data []byte) []json.RawMessage {
+			t.Helper()
+			var doc struct {
+				Ingress []struct {
+					From []json.RawMessage `json:"from"`
+				} `json:"ingress"`
+			}
+			if err := json.Unmarshal(data, &doc); err != nil || len(doc.Ingress) != 1 {
+				t.Fatal("invalid ingress", err)
+			}
+			return doc.Ingress[0].From
+		}
+		before, after := peers(plain), peers(extended)
+		if len(after) != len(before)+1 {
+			t.Fatal("expected one new SQL peer")
+		}
+		for i, peer := range before {
+			if !sameGenesisJSON(after[i], string(peer)) {
+				t.Fatalf("existing peer %d changed", i)
+			}
+		}
+		const wanted = `{"namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":"prt-openbao"}},"podSelector":{"matchLabels":{"app.kubernetes.io/instance":"openbao-platform-controller","app.kubernetes.io/name":"openbao-platform-controller"}}}`
+		if !sameGenesisJSON(after[len(before)], wanted) {
+			t.Fatal("unexpected issuer peer")
+		}
+	}
+}
+
 func TestKindDatabaseClientLabels(t *testing.T) {
 	combined := fullKindDatabaseClients()
 	eighth := map[string]string{"app.kubernetes.io/name": "eighth", "app.kubernetes.io/instance": "eighth"}

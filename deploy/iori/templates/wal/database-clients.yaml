@@ -12,7 +12,18 @@
 {{- end -}}
 {{- $clientSelectors := include "iori.databaseClientsSelectors" . | fromJsonArray -}}
 {{- $capture := include "iori.cnpgQualificationCaptureWAL" . -}}
-{{- $peerCount := add (len $clientSelectors) (ternary 1 0 (not (empty $capture))) -}}
+{{- $migrationIssuer := include "iori.nativeJobsEnabled" . -}}
+{{- $external := list -}}
+{{- if $capture -}}
+  {{- $external = append $external (include "iori.cnpgQualificationCapturePeer" . | mustFromJson) -}}
+{{- end -}}
+{{- if $migrationIssuer -}}
+  {{- $issuer := "openbao-platform-controller" -}}
+  {{- $external = append $external (dict
+      "namespaceSelector" (dict "matchLabels" (dict "kubernetes.io/metadata.name" "prt-openbao"))
+      "podSelector" (dict "matchLabels" (dict "app.kubernetes.io/name" $issuer "app.kubernetes.io/instance" $issuer))) -}}
+{{- end -}}
+{{- $peerCount := add (len $clientSelectors) (len $external) -}}
 {{- $mount := "/var/run/iori/database-clients" -}}
 {{- $cliLogin := include "iori.apiCLILogin" . | fromJson -}}
 {{- $apiAccount := include "iori.apiServiceAccount" (dict "root" . "cliLogin" $cliLogin) -}}
@@ -26,6 +37,9 @@
 {{- end }}
 {{- if $capture -}}
   {{- $_ := set $config "qualificationCapture" true -}}
+{{- end -}}
+{{- if $migrationIssuer -}}
+  {{- $_ := set $config "migrationIssuer" true -}}
 {{- end }}
 apiVersion: v1
 kind: ConfigMap
@@ -116,17 +130,16 @@ spec:
         {{ $peer }}.podSelector.matchLabels == {{ $selector | toJson }}
       message: This client must use the pinned same-namespace Pod selector.
     {{- end }}
-    {{- if $capture }}
-    {{- $peer := printf "object.spec.ingress[0].from[%d]" (len $clientSelectors) }}
-    {{- $capturePeer := include "iori.cnpgQualificationCapturePeer" . | fromJson }}
+    {{- range $index, $externalPeer := $external }}
+    {{- $peer := printf "object.spec.ingress[0].from[%d]" (add (len $clientSelectors) $index) }}
     - expression: >-
         size(object.spec.ingress) == 1 && size(object.spec.ingress[0].from) == {{ $peerCount }} &&
         has({{ $peer }}.namespaceSelector) && has({{ $peer }}.podSelector) && !has({{ $peer }}.ipBlock) &&
         (!has({{ $peer }}.namespaceSelector.matchExpressions) || size({{ $peer }}.namespaceSelector.matchExpressions) == 0) &&
         (!has({{ $peer }}.podSelector.matchExpressions) || size({{ $peer }}.podSelector.matchExpressions) == 0) &&
-        {{ $peer }}.namespaceSelector.matchLabels == {{ $capturePeer.namespaceSelector.matchLabels | toJson }} &&
-        {{ $peer }}.podSelector.matchLabels == {{ $capturePeer.podSelector.matchLabels | toJson }}
-      message: Qualification capture requires both the pinned namespace and Pod selector.
+        {{ $peer }}.namespaceSelector.matchLabels == {{ $externalPeer.namespaceSelector.matchLabels | toJson }} &&
+        {{ $peer }}.podSelector.matchLabels == {{ $externalPeer.podSelector.matchLabels | toJson }}
+      message: An external SQL client requires both its pinned namespace and Pod selector.
     {{- end }}
 ---
 apiVersion: admissionregistration.k8s.io/v1

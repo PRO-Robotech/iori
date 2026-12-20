@@ -36,6 +36,7 @@ type KindDatabaseClientsConfig struct {
 	ClusterName          string
 	Clients              []map[string]string
 	QualificationCapture bool
+	MigrationIssuer      bool
 }
 
 // EnsureKindDatabaseClients verifies the published WAL and the same-release
@@ -44,7 +45,7 @@ type KindDatabaseClientsConfig struct {
 func EnsureKindDatabaseClients(ctx context.Context, cfg KindDatabaseClientsConfig, open bool) error {
 	c := cfg.Admission
 	if !dnsLabel.MatchString(cfg.ClusterName) || !validKindDatabaseClientLabels(cfg.Clients) ||
-		cfg.QualificationCapture && (cfg.TemplateIdentity == "" || cfg.ClusterName != "iori-postgres" || c.Namespace != "prt-iori") {
+		(cfg.QualificationCapture || cfg.MigrationIssuer) && (cfg.TemplateIdentity == "" || cfg.ClusterName != "iori-postgres" || c.Namespace != "prt-iori") {
 		return ErrInvalidConfig
 	}
 	if err := cfg.verifyPublished(ctx); err != nil {
@@ -199,6 +200,12 @@ func (c KindDatabaseClientsConfig) policySpecs() (closed, open json.RawMessage) 
 		from = append(from, map[string]any{
 			"namespaceSelector": selector(map[string]string{"kubernetes.io/metadata.name": "prt-cnpg"}),
 			"podSelector":       selector(map[string]string{"app.kubernetes.io/name": "iori-cnpg-qualification-capture", "app.kubernetes.io/instance": "cnpg"}),
+		})
+	}
+	if c.MigrationIssuer {
+		from = append(from, map[string]any{
+			"namespaceSelector": selector(map[string]string{"kubernetes.io/metadata.name": "prt-openbao"}),
+			"podSelector":       selector(map[string]string{"app.kubernetes.io/name": "openbao-platform-controller", "app.kubernetes.io/instance": "openbao-platform-controller"}),
 		})
 	}
 	spec["ingress"] = []map[string]any{{

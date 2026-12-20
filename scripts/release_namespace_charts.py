@@ -37,6 +37,7 @@ IORI_JOB_SQL = {
     ),
     "plan": ("20261207020000_job_plans.sql",),
     "issuance": ("20261213010000_job_issuance.sql",),
+    "migration": ("20261220070000_job_migration_leases.sql",),
 }
 IORI_DATABASE_ORDER_SQL = (
     *(Path("internal/dborderowner") / name for name in (

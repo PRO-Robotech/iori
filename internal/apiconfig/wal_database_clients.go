@@ -25,6 +25,7 @@ type databaseClientsConfig struct {
 	IntakeFile           string              `json:"intakeFile"`
 	Clients              []map[string]string `json:"clients"`
 	QualificationCapture bool                `json:"qualificationCapture,omitempty"`
+	MigrationIssuer      bool                `json:"migrationIssuer,omitempty"`
 }
 
 // ConfigureKindDatabaseClients checks or opens the exact installed SQL policy.
@@ -61,6 +62,7 @@ func ConfigureKindDatabaseClients(ctx context.Context, path string, open bool) e
 		ClusterName: intake.Cluster, Clients: config.Clients, TemplateIdentity: config.TemplateIdentity,
 		ClusterUID: intake.ClusterUID, NodeName: config.NodeName,
 		QualificationCapture: config.QualificationCapture,
+		MigrationIssuer:      config.MigrationIssuer,
 	}
 	// An open attempt issues at most one CAS. If its outcome is uncertain,
 	// Kubernetes restarts the init container and it checks the stored policy.

@@ -1184,6 +1184,7 @@ class NamespaceChartTests(unittest.TestCase):
         self.assertEqual(docs[sql_policy]["spec"]["ingress"], [])
         cm = json.loads(docs["ConfigMap", "iori-postgres-clients"]["data"]["config.json"])
         self.assertTrue(cm["qualificationCapture"])
+        self.assertNotIn("migrationIssuer", cm)
         admission = docs["ValidatingAdmissionPolicy", "iori-kind-database-clients"]["spec"]["validations"][-1]["expression"]
         for selector, setting in peer.items():
             self.assertIn(f"{selector}.matchLabels == {json.dumps(setting['matchLabels'], sort_keys=True, separators=(',', ':'))}", admission)
@@ -1547,6 +1548,7 @@ class NamespaceChartTests(unittest.TestCase):
                        "20261220060000_kind_job_activation.sql"],
             "plan": ["20261207020000_job_plans.sql"],
             "issuance": ["20261213010000_job_issuance.sql"],
+            "migration": ["20261220070000_job_migration_leases.sql"],
         }
         with tarfile.open(fileobj=BytesIO(charts.package(SOURCE, item)), mode="r:gz") as archive:
             members = [m for m in archive.getmembers() if m.name.startswith(prefix)]
@@ -1558,7 +1560,16 @@ class NamespaceChartTests(unittest.TestCase):
     def test_iori_job_storage(self):
         values = self.iori_inputs()
         values["nativeJobs"] = {"enabled": True}
-        self.assert_job_storage(self.render("iori", values=values))
+        docs = self.render("iori", values=values)
+        self.assert_job_storage(docs)
+        self.assertEqual(docs["NetworkPolicy", "iori-postgres-clients"]["spec"]["ingress"], [])
+        cm = json.loads(docs["ConfigMap", "iori-postgres-clients"]["data"]["config.json"])
+        self.assertIs(cm["migrationIssuer"], True)
+        rule = docs["ValidatingAdmissionPolicy", "iori-kind-database-clients"]["spec"]["validations"][-1]["expression"]
+        index = len(cm["clients"]) + int(cm.get("qualificationCapture", False))
+        self.assertIn(f"from[{index}].namespaceSelector.matchLabels == " + '{"kubernetes.io/metadata.name":"prt-openbao"}', rule)
+        self.assertIn(f"from[{index}].podSelector.matchLabels == " +
+                      '{"app.kubernetes.io/instance":"openbao-platform-controller","app.kubernetes.io/name":"openbao-platform-controller"}', rule)
         values["nativeJobs"]["enabled"] = "true"
         self.render("iori", values=values, error="nativeJobs.enabled must be a boolean")
 
@@ -1567,9 +1578,19 @@ class NamespaceChartTests(unittest.TestCase):
         postgres = cluster["postgresql"]
         refs = cluster["bootstrap"]["initdb"]["postInitApplicationSQLRefs"]["configMapRefs"]
         managed = {role["name"]: role for role in cluster["managed"]["roles"] if role["name"].startswith("iori_job_")}
-        self.assertEqual(set(managed), {"iori_job_ledger", "iori_job_plan", "iori_job_issuance", "iori_job_activation"})
+        self.assertEqual(set(managed), {"iori_job_ledger", "iori_job_plan", "iori_job_issuance", "iori_job_activation",
+                                        "iori_job_migration", "iori_job_migration_reader"})
+        self.assertEqual(managed["iori_job_migration_reader"], {
+            "name": "iori_job_migration_reader", "login": True, "inherit": True, "disablePassword": True,
+            "inRoles": ["iori_job_migration_read"],
+            **{field: False for field in ("superuser", "createdb", "createrole", "replication", "bypassrls")},
+        })
+        self.assertEqual([r for r in postgres["pg_hba"] if "iori_job_migration_reader" in r], [
+            "hostssl iori iori_job_migration_reader 10.244.0.0/16 cert map=iori_migration_issuer"])
+        self.assertEqual([r for r in postgres["pg_ident"] if "iori_job_migration_reader" in r], [
+            "iori_migration_issuer openbao_platform_controller iori_job_migration_reader"])
         for store, component in (("ledger", "iori-controller"), ("plan", "iori-proxy"),
-                                 ("issuance", "iori-proxy"), ("activation", "iori-proxy")):
+                                 ("issuance", "iori-proxy"), ("activation", "iori-proxy"), ("migration", "iori-proxy")):
             with self.subTest(job_store=store):
                 login = "iori_job_" + store
                 group = login + "_runtime"
@@ -1578,8 +1599,8 @@ class NamespaceChartTests(unittest.TestCase):
                     "name": login, "login": True, "inherit": True, "disablePassword": True, "inRoles": [group],
                     **{field: False for field in ("superuser", "createdb", "createrole", "replication", "bypassrls")},
                 })
-                self.assertEqual([line for line in postgres["pg_ident"] if login in line], [f"{cn} {cn} {login}"])
-                rule, = [line for line in postgres["pg_hba"] if login in line]
+                self.assertEqual([line for line in postgres["pg_ident"] if line.split()[-1] == login], [f"{cn} {cn} {login}"])
+                rule, = [line for line in postgres["pg_hba"] if login in line.split()[2].split(",")]
                 self.assertIn(login, rule.split()[2].split(","))
                 self.assertEqual(rule.split()[3:], ["${podselector:" + component + "}", "cert", "map=" + cn])
                 name = f"iori-job-{store}-init"
@@ -1619,15 +1640,25 @@ class NamespaceChartTests(unittest.TestCase):
                 """), "t\nt")
         if query is not None:
             self.assert_job_pod_activation(query)
+            query("CREATE ROLE iori_job_migration_reader LOGIN INHERIT PASSWORD NULL IN ROLE iori_job_migration_read")
             self.assertEqual(query("""
-                SELECT count(*) = 9 AND bool_and(
+                SELECT bool_and(has_function_privilege(r.oid, p.oid, 'EXECUTE') =
+                                ((p.proname = 'read_lease') = (r.rolname = 'iori_job_migration_reader')))
+                    AND count(*) = 6
+                    AND NOT bool_or(has_table_privilege(r.oid, 'iori_job_migration.leases', 'SELECT,INSERT,UPDATE,DELETE'))
+                FROM pg_roles r CROSS JOIN pg_proc p
+                WHERE r.rolname IN ('iori_job_migration_reader','iori_job_migration')
+                  AND p.pronamespace = 'iori_job_migration'::regnamespace;
+            """), "t")
+            self.assertEqual(query("""
+                SELECT count(*) = 16 AND bool_and(
                     has_schema_privilege(r.oid, n.oid, 'USAGE') = (r.rolname = n.nspname)
                     AND NOT has_schema_privilege(r.oid, n.oid, 'CREATE')
                     AND has_function_privilege(r.oid, 'pg_catalog.pg_control_system()', 'EXECUTE')
                 )
                 FROM pg_roles r CROSS JOIN pg_namespace n
-                WHERE r.rolname IN ('iori_job_ledger','iori_job_plan','iori_job_issuance')
-                  AND n.nspname IN ('iori_job_ledger','iori_job_plan','iori_job_issuance');
+                WHERE r.rolname IN ('iori_job_ledger','iori_job_plan','iori_job_issuance','iori_job_migration')
+                  AND n.nspname IN ('iori_job_ledger','iori_job_plan','iori_job_issuance','iori_job_migration');
             """), "t")
 
     def assert_job_pod_activation(self, query):

@@ -17,7 +17,8 @@ def prepare_order_role_tls(openssl, data, postgresql):
     issue("req", "-x509", "-newkey", "ed25519", "-noenc", "-days", "1", "-subj", "/CN=iori-order-test-ca",
           "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign,cRLSign",
           "-keyout", "ca.key", "-out", "ca.crt")
-    clients = ("iori_controller", "iori_proxy", "iori_database_qualification", "iori_database_qualification_directory")
+    clients = ("iori_controller", "iori_proxy", "iori_database_qualification", "iori_database_qualification_directory",
+               "openbao_platform_controller")
     for name, purpose in (("localhost", "serverAuth"), *((client, "clientAuth") for client in clients)):
         extensions = ["basicConstraints=critical,CA:FALSE", "keyUsage=critical,digitalSignature",
                       f"extendedKeyUsage={purpose}"]
@@ -43,6 +44,8 @@ def write_order_role_tls_rules(data, postgresql, *, controller_only=False):
     for line in postgresql["pg_hba"]:
         if controller_only:
             line = line.replace("${podselector:iori-proxy}", "127.0.0.2/32")
+        if line == "hostssl iori iori_job_migration_reader 10.244.0.0/16 cert map=iori_migration_issuer":
+            line = line.replace("10.244.0.0/16", "127.0.0.1/32")
         hba.append(re.sub(r"\$\{podselector:[^}]+\}", "127.0.0.1/32", line))
     (data / "pg_hba.conf").write_text("\n".join(hba) + "\n")
     (data / "pg_ident.conf").write_text("\n".join(postgresql["pg_ident"]) + "\n")
@@ -139,6 +142,8 @@ def assert_order_role_tls(test, admin, psql, port, tls, env, switch_to_qualifica
     for role, peer, other in (("iori_job_ledger", "iori_controller", "iori_proxy"),
                               ("iori_job_activation", "iori_proxy", "iori_controller"),
                               ("iori_job_plan", "iori_proxy", "iori_controller"),
+                              ("iori_job_migration", "iori_proxy", "openbao_platform_controller"),
+                              ("iori_job_migration_reader", "openbao_platform_controller", "iori_proxy"),
                               ("iori_job_issuance", "iori_proxy", "iori_controller")):
         with test.subTest(job_role=role, certificate=peer):
             test.assertEqual(connect(role, auth_query, peer), f"{role}|t")
