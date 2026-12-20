@@ -44,7 +44,7 @@ func validSPKIHash(value string) bool {
 
 func publicTrustTarget(name string) (namespace, release, path string) {
 	switch name {
-	case platformLoginMap:
+	case platformLoginMap, databaseV2PublicMap, databaseV2EndpointMap:
 		return openBaoNamespace, "openbao", openBaoConfigMaps + name
 	case trustManagerPublicMap:
 		return trustManagerNamespace, "trust-manager", "/api/v1/namespaces/" + trustManagerNamespace + "/configmaps/" + name

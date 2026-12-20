@@ -8,6 +8,17 @@
     "port" 8200 "trustSecret" "openbao-serving-ca" "trustKey" "ca.crt" "rotation" "Always"
     "dns" (list "iori-managed-https-issuer-owner.prt-openbao.svc.cluster.local")
     "uri" "spiffe://iori-kind.local/owners/iori-managed-https-issuer") -}}
+{{- $databaseV2 := eq (.Values.certificateProfile | default "iori-base") "iori-database" -}}
+{{- if $databaseV2 -}}
+  {{- $roles = concat $roles (list
+    (dict "name" "openbao-platform-database-server" "secret" "tls-openbao-platform-database-server" "authority" "backend-servers"
+      "port" 8200 "trustSecret" "openbao-serving-ca" "trustKey" "ca.crt" "rotation" "Never"
+      "dns" (list "openbao-platform-controller.prt-openbao.svc.cluster.local")
+      "uri" "spiffe://iori-kind.local/owners/openbao-platform-database")
+    (dict "name" "openbao-platform-database-client" "secret" "tls-openbao-platform-database-client" "authority" "proxy-client"
+      "port" 8200 "trustSecret" "openbao-serving-ca" "trustKey" "ca.crt" "rotation" "Never" "client" true
+      "uri" "spiffe://iori-kind.local/ns/prt-openbao/sa/openbao-platform-database")) -}}
+{{- end -}}
 {{- $verify := "bao-certificates-verify" -}}
 {{- $image := .Values.adapterImage -}}
 {{- if not (and (kindIs "string" $image) (regexMatch `^[^@[:space:]]+@sha256:[a-f0-9]{64}$` $image)) -}}
@@ -90,8 +101,10 @@ spec:
     size: 256
     encoding: PKCS8
     rotationPolicy: {{ .rotation }}
-  usages: [digital signature, server auth]
-  dnsNames: {{ .dns | toJson }}
+  usages: [digital signature, {{ ternary "client auth" "server auth" (default false .client) }}]
+  {{- with .dns }}
+  dnsNames: {{ . | toJson }}
+  {{- end }}
   {{- with .uri }}
   uris: [{{ . | quote }}]
   {{- end }}
@@ -103,6 +116,55 @@ metadata:
   name: {{ $verify }}
   namespace: {{ $namespace }}
 automountServiceAccountToken: false
+{{- if $databaseV2 }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: openbao-database-v2-endpoints
+  namespace: {{ $namespace }}
+  annotations:
+    helm.sh/resource-policy: keep
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: openbao-database-v2-endpoints
+  namespace: {{ $namespace }}
+rules:
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [openbao-database-v2-endpoints]
+    verbs: [get, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: openbao-database-v2-endpoints
+  namespace: {{ $namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: openbao-database-v2-endpoints
+subjects:
+  - kind: ServiceAccount
+    name: {{ $verify }}
+    namespace: {{ $namespace }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: openbao-database-v2-endpoints
+  namespace: {{ $namespace }}
+spec:
+  podSelector:
+    matchLabels: {app.kubernetes.io/name: bao-certificates-verify, app.kubernetes.io/instance: bao-certificates}
+  policyTypes: [Egress]
+  egress:
+    {{- $api := include "iori.platform.openbao.controlPlaneBackend" $verify | mustFromJson }}
+    - to: [{ipBlock: {cidr: {{ printf "%s/32" $api.address | quote }}}}]
+      ports: [{protocol: TCP, port: {{ $api.port }}}]
+{{- end }}
 ---
 apiVersion: batch/v1
 kind: Job
@@ -138,6 +200,9 @@ spec:
           args: [verify-bao-certificates, {{ $namespace | quote }}]
           env:
             - {name: IORI_OPENBAO_VERIFY_PUBLIC_TRUST, value: "1"}
+            {{- if $databaseV2 }}
+            - {name: IORI_OPENBAO_VERIFY_DATABASE_V2, value: "1"}
+            {{- end }}
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -146,7 +211,20 @@ spec:
             - name: certificates
               mountPath: /var/run/iori/bao-certificates
               readOnly: true
+            {{- if $databaseV2 }}
+            - {name: kubernetes-api, mountPath: /var/run/iori/kind-identity/kubernetes, readOnly: true}
+            {{- end }}
       volumes:
+        {{- if $databaseV2 }}
+        - name: kubernetes-api
+          projected:
+            defaultMode: 0440
+            sources:
+              - serviceAccountToken: {expirationSeconds: 600, path: token}
+              - configMap:
+                  name: kube-root-ca.crt
+                  items: [{key: ca.crt, path: ca.crt}]
+        {{- end }}
         - name: certificates
           projected:
             defaultMode: 0444

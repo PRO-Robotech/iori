@@ -39,6 +39,7 @@ func TestIoriDatabaseCertificateProfile(t *testing.T) {
 	for _, name := range kindDatabaseTestRoles {
 		want = append(want, "prt-iori/"+name)
 	}
+	want = append(want, "prt-openbao/openbao-platform-database-client", "prt-openbao/openbao-platform-database-server")
 	got := roles(databaseKindPKIProfile)
 	slices.Sort(got)
 	slices.Sort(want)
@@ -83,7 +84,7 @@ func TestUnifiedCertificateProfileSelection(t *testing.T) {
 	}
 }
 
-func TestIoriDatabaseFoundationAddsOnlyLeaseKeyRolesAndAuditAuthority(t *testing.T) {
+func TestIoriDatabaseFoundationAddsOnlyDatabaseRolesAndAuditAuthority(t *testing.T) {
 	_, anchors := kindPKIProfileFixture(t, unifiedKindPKIProfile)
 	base, err := foundationPlan(anchors["root.crt"], unifiedKindPKIProfile)
 	if err != nil {
@@ -93,8 +94,8 @@ func TestIoriDatabaseFoundationAddsOnlyLeaseKeyRolesAndAuditAuthority(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(database) != len(base)+6 {
-		t.Fatalf("database foundation added %d requests, want six", len(database)-len(base))
+	if len(database) != len(base)+12 {
+		t.Fatalf("database foundation added %d requests, want twelve", len(database)-len(base))
 	}
 	hashPaths := [...]string{"sys/policies/acl/iori-database-audit", "sys/policies/acl/iori-database-current-audit"}
 	const hashACL = `{"path":{"sys/audit-hash/mvp":{"capabilities":["update"],"required_parameters":["input"],"allowed_parameters":{"input":[]}}}}`
@@ -109,6 +110,25 @@ func TestIoriDatabaseFoundationAddsOnlyLeaseKeyRolesAndAuditAuthority(t *testing
 		}
 		database = slices.Delete(database, index, index+1)
 	}
+	for _, role := range [...]struct {
+		name, account, ns string
+		paths             []string
+	}{
+		{"iori-database-v2-runtime-material", "iori-controller", "prt-iori", []string{"fingerprint/v1", "issuance-seed/v1", "permit-seed/v1", "outcome-seed/v1", "resources-seed/v1", "publication-seed/v1"}},
+		{"iori-database-v2-platform-material", "openbao-platform-controller", "prt-openbao", []string{"grant-seed/v1", "enrollment-lease-seed/v1"}},
+		{"iori-database-v2-proxy-material", "iori-proxy", "prt-iori", []string{"admission-seed/v1", "approval-seed/v1"}},
+	} {
+		index := slices.IndexFunc(database, func(r baoRequest) bool { return r.Path == "sys/policies/acl/"+role.name })
+		if index < 0 || index+1 >= len(database) {
+			t.Fatalf("database foundation lacks %s", role.name)
+		}
+		paths := make(map[string]string, len(role.paths))
+		for _, path := range role.paths {
+			paths[databaseV2MountPath+path] = `"read"`
+		}
+		checkFoundationRole(t, database[index:index+2], role.name, role.ns, role.account, paths)
+		database = slices.Delete(database, index, index+2)
+	}
 	additional := database[len(base):]
 	checkFoundationRole(t, additional[:2], "iori-d5-lease-key-initializer", "prt-iori", "iori-d5-lease-key-initializer", map[string]string{
 		"platform-secrets/data/prt-iori/d5-lease-signing-seed/v1":       `"create", "read"`,
@@ -120,8 +140,14 @@ func TestIoriDatabaseFoundationAddsOnlyLeaseKeyRolesAndAuditAuthority(t *testing
 		"platform-secrets/data/prt-iori/d5-lease-signing-seed/v1": `"read"`,
 	})
 	audited := []string{"iori-d5-lease-key-initializer", "iori-d5-lease-signer"}
+	for _, reader := range databaseV2MaterialReaders {
+		audited = append(audited, reader.role.Name)
+	}
 	for _, name := range kindDatabaseTestRoles {
 		audited = append(audited, "bao-"+name)
+	}
+	for _, role := range databaseV2EndpointRoles {
+		audited = append(audited, "bao-"+role.name)
 	}
 	for i, request := range base {
 		if request.Path == "sys/policies/acl/openbao-platform-role-writer" {

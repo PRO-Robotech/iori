@@ -128,6 +128,13 @@ func OpenBaoPostStart(ctx context.Context) error {
 				if err := bao.configureDatabaseBindingAudit(ctx, token); err != nil {
 					return err
 				}
+				material, err := bao.initializeDatabaseV2Materials(ctx, token)
+				if err != nil {
+					return err
+				}
+				if err := api.sealPublicTrust(ctx, databaseV2PublicMap, material, nil); err != nil {
+					return err
+				}
 			}
 			anchors, err := bao.prepareKindPKI(ctx, token, profile)
 			if err != nil {

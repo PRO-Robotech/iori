@@ -90,6 +90,9 @@ func baoFoundationAuditRoles(profile kindPKIProfile) []baoAuditRole {
 	fixedRoles := []FoundationRole{FoundationProxyReader().Role, foundationOAuthInitializer(), foundationKanameSigning(), authorizationControllerRole()}
 	if profile == databaseKindPKIProfile {
 		fixedRoles = append(fixedRoles, foundationD5LeaseKeyInitializer(), foundationD5LeaseSigner())
+		for _, reader := range databaseV2MaterialReaders {
+			fixedRoles = append(fixedRoles, reader.role)
+		}
 	}
 	for _, role := range fixedRoles {
 		roles = append(roles, baoAuditRole{role: role, audience: role.Audience(), ttl: FoundationTokenTTLSeconds})

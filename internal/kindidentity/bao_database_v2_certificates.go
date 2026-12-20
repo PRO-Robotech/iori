@@ -1,0 +1,53 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package kindidentity
+
+import (
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/pem"
+	"errors"
+	"time"
+)
+
+const databaseV2EndpointMap = "openbao-database-v2-endpoints"
+
+var databaseV2EndpointRoles = [...]kindPKIRole{
+	{name: "openbao-platform-database-server", namespace: "prt-openbao", authority: "backend-servers",
+		dns: []string{"openbao-platform-controller.prt-openbao.svc.cluster.local"}, uri: "spiffe://iori-kind.local/owners/openbao-platform-database"},
+	{name: "openbao-platform-database-client", namespace: "prt-openbao", authority: "proxy-client",
+		uri: "spiffe://iori-kind.local/ns/prt-openbao/sa/openbao-platform-database"},
+}
+
+func databaseV2EndpointPins(now time.Time, read func(string) ([]byte, error)) (map[string]string, error) {
+	leaves, err := verifyBaoCertificates(databaseV2EndpointRoles[:], now, read)
+	if err != nil {
+		return nil, err
+	}
+	pins := make(map[string]string, len(databaseV2EndpointRoles))
+	seen := make(map[[sha256.Size]byte]bool)
+	for _, role := range databaseV2EndpointRoles {
+		leaf := leaves[role.name]
+		pin := sha256.Sum256(leaf.RawSubjectPublicKeyInfo)
+		if seen[pin] {
+			return nil, errors.New("OpenBao database endpoints share a TLS key")
+		}
+		seen[pin] = true
+		pins[role.name+".spki.sha256"] = digest(leaf.RawSubjectPublicKeyInfo)
+	}
+	openBaoPEM, err := read("openbao-server.crt")
+	if err != nil {
+		return nil, err
+	}
+	cert, _ := pem.Decode(openBaoPEM)
+	if cert == nil || cert.Type != "CERTIFICATE" {
+		return nil, errors.New("missing OpenBao listener certificate")
+	}
+	openBao, err := x509.ParseCertificate(cert.Bytes)
+	if err != nil || seen[sha256.Sum256(openBao.RawSubjectPublicKeyInfo)] {
+		return nil, errors.New("invalid independent OpenBao listener key")
+	}
+	pins["openbao-server.spki.sha256"] = digest(openBao.RawSubjectPublicKeyInfo)
+	return pins, nil
+}

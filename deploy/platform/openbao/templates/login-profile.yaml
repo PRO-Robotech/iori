@@ -3,6 +3,16 @@ kind: ConfigMap
 metadata:
   name: openbao-iori-jwt-bootstrap
   namespace: prt-openbao
+{{- if eq (.Values.certificateProfile | default "iori-base") "iori-database" }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: openbao-database-v2-public
+  namespace: prt-openbao
+  annotations:
+    helm.sh/resource-policy: keep
+{{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
@@ -12,7 +22,11 @@ metadata:
 rules:
   - apiGroups: [""]
     resources: [configmaps]
-    resourceNames: [openbao-iori-jwt-bootstrap]
+    resourceNames:
+      - openbao-iori-jwt-bootstrap
+      {{- if eq (.Values.certificateProfile | default "iori-base") "iori-database" }}
+      - openbao-database-v2-public
+      {{- end }}
     verbs: [get, patch]
 ---
 apiVersion: rbac.authorization.k8s.io/v1

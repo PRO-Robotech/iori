@@ -121,6 +121,16 @@ func VerifyBaoCertificates(ctx context.Context, namespace, profile, rolesSHA256 
 			return err
 		}
 	}
+	if namespace == openBaoNamespace && os.Getenv("IORI_OPENBAO_VERIFY_DATABASE_V2") == "1" {
+		pins, err := databaseV2EndpointPins(now, read)
+		if err != nil {
+			return err
+		}
+		if publications == nil {
+			publications = make(map[string]map[string]string)
+		}
+		publications[databaseV2EndpointMap] = pins
+	}
 	if len(publications) == 0 {
 		return nil
 	}
@@ -135,6 +145,12 @@ func VerifyBaoCertificates(ctx context.Context, namespace, profile, rolesSHA256 
 	}
 	defer api.client.CloseIdleConnections()
 	for name, data := range publications {
+		if name == databaseV2EndpointMap {
+			if err := api.sealPublicTrust(ctx, name, data, nil); err != nil {
+				return err
+			}
+			continue
+		}
 		if err := api.publishProfilePublicTrust(ctx, name, data, profile); err != nil {
 			return err
 		}

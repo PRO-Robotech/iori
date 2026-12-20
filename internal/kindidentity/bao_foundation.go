@@ -295,6 +295,10 @@ func foundationPlan(kubernetesCA string, profile kindPKIProfile) ([]baoRequest, 
 		auditRules = append(auditRules, foundationACLRule{path: FoundationKubernetesRolePrefix + "bao-" + role.name})
 	}
 	if profile == databaseKindPKIProfile {
+		writes = append(writes, databaseV2FoundationMaterials()...)
+		for _, reader := range databaseV2MaterialReaders {
+			auditRules = append(auditRules, foundationACLRule{path: reader.role.Path()})
+		}
 		hashPolicy, err := databaseBindingAuditHashPolicy()
 		if err != nil {
 			return nil, err
