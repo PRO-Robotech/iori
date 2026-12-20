@@ -344,11 +344,18 @@ func cnpgRuntimeHBARules() []string {
 }
 
 func (p CNPGOrderPlanProfile) clusterSpec() map[string]any {
+	// A legacy plan has no enrolled TLS identity for the metrics endpoint.
+	monitoring := map[string]any{"disableDefaultQueries": true}
+	if p.AccountCA != (CNPGAccountCAEnrollment{}) {
+		monitoring = map[string]any{
+			"disableDefaultQueries": false, "enablePodMonitor": false, "tls": map[string]bool{"enabled": true},
+		}
+	}
 	return map[string]any{"imageName": p.PostgresImage, "instances": 1, "enableSuperuserAccess": false,
 		"bootstrap": map[string]any{"initdb": map[string]string{"database": "bootstrap", "owner": "bootstrap_owner",
 			"encoding": "UTF8", "localeCollate": "C", "localeCType": "C"}},
 		"storage":    map[string]any{"size": cnpgBinaryQuantity(uint64(p.StorageGiB) * 1024), "storageClass": p.StorageClass, "resizeInUseVolumes": true},
-		"monitoring": map[string]bool{"disableDefaultQueries": true},
+		"monitoring": monitoring,
 		"resources": map[string]any{
 			"requests": map[string]string{"cpu": cnpgCPUQuantity(p.CPURequestMilli), "memory": cnpgBinaryQuantity(uint64(p.MemoryRequestMiB))},
 			"limits":   map[string]string{"cpu": cnpgCPUQuantity(p.CPULimitMilli), "memory": cnpgBinaryQuantity(uint64(p.MemoryLimitMiB))},

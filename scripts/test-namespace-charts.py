@@ -145,6 +145,8 @@ def trust_bundle_plan(inventory, *, cnpg_audit=False):
             if source != key:
                 raise AssertionError(f"multiple CA sources for {name}")
             consumers.update((namespace, "prt-openbao"))
+    for name in ("trust-iori-postgres-anchor", "trust-kaname-postgres-anchor"):
+        anchors[name][1].add("prt-observability")
     if cnpg_audit:
         for name in ("trust-backend-servers", "trust-proxy-client", "trust-iori-postgres-anchor", "trust-native-admission-server"):
             anchors[name][1].add("prt-cnpg")
@@ -352,7 +354,8 @@ class NamespaceChartTests(unittest.TestCase):
             "trust.cert-manager.io/v1alpha1": [("bundles", "Bundle", False)],
             "apiextensions.k8s.io/v1": [("customresourcedefinitions", "CustomResourceDefinition", False)],
             "operator.victoriametrics.com/v1": [("vlsingles", "VLSingle", True)],
-            "operator.victoriametrics.com/v1beta1": [("vmsingles", "VMSingle", True)],
+            "operator.victoriametrics.com/v1beta1": [
+                ("vmsingles", "VMSingle", True), ("vmagents", "VMAgent", True), ("vmpodscrapes", "VMPodScrape", True)],
         }.items():
             path = "/apis/" + group
             if path in docs:
@@ -2967,7 +2970,7 @@ class NamespaceChartTests(unittest.TestCase):
         self.assertNotIn(("Job", "openbao-authorization-controller"), docs)
         self.assertEqual({name for kind, name in docs if kind == "Bundle"}, set(expected_bundles))
         self.assertEqual(len(expected_bundles), 28)
-        self.assertEqual(sum(len(consumers) for _, consumers in expected_bundles.values()), 65)
+        self.assertEqual(sum(len(consumers) for _, consumers in expected_bundles.values()), 67)
         self.assertNotIn("trust-application-publisher-server", expected_bundles)
         self.assertEqual(expected_bundles["trust-application-publisher-client"][1], ["prt-iori", "prt-oci-publish", "prt-openbao"])
         self.assertEqual(expected_bundles["trust-iori-signing"][1], ["prt-iori", "prt-kaname", "prt-openbao"])
@@ -3256,6 +3259,84 @@ class NamespaceChartTests(unittest.TestCase):
                 self.server.documents[path] = backend
                 self.render("observability", error="cannot allocate new observation tenant numbers")
                 del self.server.documents[path]
+
+    def test_cnpg_exporters_are_scraped_by_one_private_vmagent(self):
+        docs = self.render("observability")
+        sa = "iori-observability-vmagent"
+        principal = {"kind": "ServiceAccount", "name": sa, "namespace": "prt-observability"}
+        self.assertFalse(docs["ServiceAccount", sa]["automountServiceAccountToken"])
+        self.assertEqual(docs["Role", sa]["rules"], [{
+            "apiGroups": [""], "resources": ["secrets"], "verbs": ["get", "list", "watch"],
+            "resourceNames": ["vmagent-iori-observability"]}])
+        self.assertEqual(docs["RoleBinding", sa]["subjects"], [principal])
+        self.assertFalse(any(k == "ClusterRoleBinding" and principal in obj.get("subjects", [])
+                             for (k, _), obj in docs.items()))
+        agent, = [obj for (k, _), obj in docs.items() if k == "VMAgent"]
+        cfg = agent["spec"]
+        self.assertEqual(cfg["serviceAccountName"], sa)
+        self.assertTrue(cfg["disableAutomountServiceAccountToken"])
+        self.assertTrue(cfg["useStrictSecurity"])
+        self.assertFalse(cfg["selectAllByDefault"])
+        self.assertEqual(cfg["remoteWrite"][0]["url"],
+                         "http://vmsingle-iori-observability.prt-observability.svc:8428/api/v1/write")
+        self.assertEqual(len(cfg["remoteWrite"]), 1)
+        for role, reference in [
+            ("vmagent", cfg["image"]["repository"] + "@" + cfg["image"]["tag"]),
+            ("vmagent-reloader", cfg["configReloaderImage"]),
+        ]:
+            raw = (VENDOR.parent / "upstream" / (role + ".manifest.json")).read_bytes()
+            name = "vmagent" if role == "vmagent" else "operator"
+            self.assertEqual(reference, f"docker.io/victoriametrics/{name}@sha256:{sha256(raw).hexdigest()}")
+        reader = docs["NetworkPolicy", sa]["spec"]
+        self.assertEqual(reader["ingress"], [])
+        labels = {"app.kubernetes.io/name": "vmagent", "app.kubernetes.io/instance": "iori-observability",
+                  "managed-by": "vm-operator", "app.kubernetes.io/component": "monitoring",
+                  "app.kubernetes.io/part-of": "iori-observability"}
+        self.assertEqual(reader["podSelector"]["matchLabels"], labels)
+        backend = docs["NetworkPolicy", "vmagent-write"]["spec"]
+        self.assertEqual(backend["podSelector"], docs["NetworkPolicy", "iori-observability-metrics"]["spec"]["podSelector"])
+        self.assertEqual(backend["ingress"], [{"from": [{"podSelector": reader["podSelector"]}],
+                                               "ports": [{"protocol": "TCP", "port": 8428}]}])
+        self.assertNotIn("vmagent", json.dumps(docs["NetworkPolicy", "iori-observability-logs"]))
+        self.assertEqual({n for k, n in docs if k == "VMPodScrape"}, {"kaname-postgres", "iori-postgres"})
+        self.assertEqual(len(cfg["volumes"]), 2)
+        self.assertEqual(len(cfg["volumeMounts"]), 2)
+        for app in ("iori", "kaname"):
+            namespace = "prt-" + app
+            cluster = app + "-postgres"
+            source = docs["VMPodScrape", cluster]
+            self.assertEqual(source["metadata"]["annotations"]["helm.sh/hook"], "post-install")
+            self.assertEqual(source["metadata"]["labels"]["iori.pro-robotech.io/scrape"],
+                             cfg["podScrapeSelector"]["matchLabels"]["iori.pro-robotech.io/scrape"])
+            spec = source["spec"]
+            self.assertEqual(spec["namespaceSelector"], {"matchNames": [namespace]})
+            self.assertEqual(spec["selector"], {"matchLabels": {"cnpg.io/cluster": cluster, "cnpg.io/podRole": "instance"}})
+            ep, = spec["podMetricsEndpoints"]
+            self.assertEqual((ep["port"], ep["path"], ep["scheme"]), ("metrics", "/metrics", "https"))
+            self.assertFalse(ep["follow_redirects"] or ep["honorLabels"] or ep["honorTimestamps"])
+            mount, = [m for m in cfg["volumeMounts"] if m["name"] == app + "-server-ca"]
+            self.assertTrue(mount["readOnly"])
+            self.assertNotIn("subPath", mount)
+            volume, = [v for v in cfg["volumes"] if v["name"] == mount["name"]]
+            self.assertEqual(volume["configMap"], {"name": "trust-" + cluster + "-anchor",
+                                                    "items": [{"key": "ca.crt", "path": "ca.crt"}]})
+            self.assertEqual(ep["tlsConfig"], {"caFile": mount["mountPath"] + "/ca.crt",
+                                               "serverName": f"{cluster}-rw.{namespace}.svc"})
+            self.assertEqual(ep["metricRelabelConfigs"], [{"action": "keep", "sourceLabels": ["__name__"],
+                                                            "regex": "cnpg_.+"}])
+            values = self.iori_inputs() if app == "iori" else {"kaname": {"image": IMAGE}}
+            app_docs = self.render(app, values=values)
+            self.assertEqual(app_docs["Cluster", cluster]["spec"]["monitoring"],
+                             {"disableDefaultQueries": False, "enablePodMonitor": False, "tls": {"enabled": True}})
+            discovery = "iori-cnpg-metrics-discovery"
+            self.assertEqual(app_docs["Role", discovery]["rules"], [
+                {"apiGroups": [""], "resources": ["pods"], "verbs": ["list", "watch"]}])
+            self.assertEqual(app_docs["RoleBinding", discovery]["subjects"], [principal])
+            ingress = app_docs["NetworkPolicy", "iori-cnpg-metrics"]["spec"]
+            self.assertEqual(ingress["podSelector"], spec["selector"])
+            self.assertEqual(ingress["ingress"], [{"from": [{
+                "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "prt-observability"}},
+                "podSelector": reader["podSelector"]}], "ports": [{"protocol": "TCP", "port": 9187}]}])
 
     def test_observability(self):
         docs = self.render("observability")

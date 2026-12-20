@@ -210,6 +210,11 @@ spec:
   imageName: {{ .image | quote }}
   certificates: {{ $databaseTLS | toYaml | nindent 4 }}
   {{- if $unified }}
+  monitoring:
+    disableDefaultQueries: false
+    enablePodMonitor: false
+    tls:
+      enabled: true
   affinity:
     nodeSelector:
       kubernetes.io/hostname: {{ $.Values.kindApplication.nodeName | quote }}

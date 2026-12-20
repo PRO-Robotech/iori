@@ -86,3 +86,37 @@ metadata:
 spec:
   policyName: {{ $policy }}
   validationActions: [Deny]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: iori-cnpg-metrics-discovery, namespace: {{ $namespace }}}
+rules:
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: iori-cnpg-metrics-discovery, namespace: {{ $namespace }}}
+subjects:
+  - {kind: ServiceAccount, name: iori-observability-vmagent, namespace: prt-observability}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: iori-cnpg-metrics-discovery}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: iori-cnpg-metrics, namespace: {{ $namespace }}}
+spec:
+  podSelector:
+    matchLabels:
+      cnpg.io/cluster: {{ $app }}-postgres
+      cnpg.io/podRole: instance
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: prt-observability}
+          podSelector:
+            matchLabels:
+              {{- include "iori.platform.vmagentLabels" . | nindent 14 }}
+      ports:
+        - {protocol: TCP, port: 9187}

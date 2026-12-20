@@ -147,6 +147,10 @@ KIND_UPSTREAM = {
         "6079a30d75fe7ba868a5a7e5dfa71ee92a3a8bae97adcea1c8cfb1009280ee6c",
     ),
 }
+V78_METRICS_UPSTREAM = {
+    "vmagent": ("docker.io/victoriametrics/vmagent", "3eeb7e7607687d926a2d70379575e0e087715a61a1d779c5e808ab7ca87c69d3"),
+    "vmagent-reloader": ("docker.io/victoriametrics/operator", "9cd445beaa43c3e6481918562c0aaa4e81c0afc9e10e2895f120b553b3079381"),
+}
 KIND_DIRECT_MANIFESTS = {"openbao-agent-envoy", "zot-registry"}
 KIND_KUBEADM_TARGETS = {
     "kube-apiserver": "kube-apiserver",
@@ -254,6 +258,10 @@ V78_BUILD_REGISTRY_SHA256 = {
     "deploy/iori/templates/_database-workload.tpl": "b2f0a0bfac2229b5e5ce0c542633f9adb9f31c35c36e78af180295a7d1068da4",
     "deploy/kind-mvp/prerequisites/helm/bao-certificates/files/inventory.yaml": "ab1cc21f22e729d18a2327a464e912b680568c0f583237cd23732533a72774ae",
     "deploy/kind-mvp/prerequisites/node/openbao-runtime.json": "f4cb89dae48555e02039430cb756800b5b0ac69f8f85afc4a95c09147b7cf406",
+    "deploy/kind-mvp/prerequisites/upstream/vmagent-reloader.index.json": "9cd445beaa43c3e6481918562c0aaa4e81c0afc9e10e2895f120b553b3079381",
+    "deploy/kind-mvp/prerequisites/upstream/vmagent-reloader.manifest.json": "1fd37115a62e85ef42100e7d4f2022fc656e0354eeaf36b9c5c81ad1d4b184a2",
+    "deploy/kind-mvp/prerequisites/upstream/vmagent.index.json": "3eeb7e7607687d926a2d70379575e0e087715a61a1d779c5e808ab7ca87c69d3",
+    "deploy/kind-mvp/prerequisites/upstream/vmagent.manifest.json": "81e54ab4b5b7a08ec5bf3056e2e4cf110374e7d7b96824e322f36314c90e30f5",
     "deploy/postgresql/20261205130000_job_ledger.sql": "90109e60277fd35faf1266894c9547a7dcdf3a81c6a08e6505cebc31945f497f",
     "deploy/postgresql/20261205140000_job_outcomes.sql": "bfec444e0164f17010332a375ad188e356c4f60c68dad61d16e80cc969debe15",
     "deploy/postgresql/20261213020000_job_fence_dispatch.sql": "d4bf736f7f2769d33319e12bfb642deb51e120f038dc8b5ddc2953dbe4623d66",
@@ -526,15 +534,15 @@ V77_PLATFORM_CHARTS = {
 V78_PLATFORM_CHARTS = {
     **V77_PLATFORM_CHARTS,
     "deploy/platform/helm/iori-trust-manager-0.2.0.tgz": "70ccb228fda53d9295d1290a7d061770115f3b5df291b314e60d055e5ed53d68",
-    "deploy/platform/helm/iori-openbao-0.2.0.tgz": "0483db563170a58f52191f355c5c165c63f464a8cfc20d850cc7d01863360588",
-    "deploy/platform/helm/iori-cnpg-0.2.0.tgz": "6fb38277de26426a9e0ea12afa2ae04a60e86e6d92347f4495f466c6840f548d",
-    "deploy/platform/helm/iori-zot-0.2.0.tgz": "ec11b9f99f9fe4d0a802672cfb92484e16a4d5c4a5c6cb80831e930411e92858",
-    "deploy/platform/helm/iori-envoy-0.2.0.tgz": "eaba13e12b86782e718f219a8c60d2d314a481d2efbede02f56e24a5eaabf0c8",
-    "deploy/platform/helm/iori-observability-0.2.0.tgz": "b06db6bcf85ef3b5941ad74055d8d603412cd32188ec17312ef1bc26fea0c04c",
-    "deploy/platform/helm/iori-kyverno-0.2.0.tgz": "757b6e392eeae70e8d281fce59b12c08d1a1fdbd6569f51182beb23170419882",
-    "deploy/platform/helm/iori-kaname-0.2.0.tgz": "402e63f0451bdc6d245599e18998b1407619d048f2dd9a74306e95a19fea13ab",
-    "deploy/platform/helm/iori-oci-publish-0.2.0.tgz": "7277b78a7b91c6f9e2f2af3ab4cfb51c10acf08e8c3f1900f3bbe4aef2def9d5",
-    "deploy/platform/helm/iori-0.2.0.tgz": "058e356dc0289e0b50459ac34d200331502ae4639f31ca07b2a5ce222c503f69",
+    "deploy/platform/helm/iori-openbao-0.2.0.tgz": "d0e8240c8d9fbfc3581278a70eb065bfe86dccda2db15192f8b85cec663355ff",
+    "deploy/platform/helm/iori-cnpg-0.2.0.tgz": "fdac1fa74b82401c5a12b90d06140abdedafa9d042be173d77d18740decd785a",
+    "deploy/platform/helm/iori-zot-0.2.0.tgz": "3a5586698b54e3355634aa280583f2637438d0ad1694f7c5cf82bee254f9c33f",
+    "deploy/platform/helm/iori-envoy-0.2.0.tgz": "a9bb0658e176db6a1ff5ed5a7ab03739b504f28b326b209bdd1df356f52f566a",
+    "deploy/platform/helm/iori-observability-0.2.0.tgz": "b1aed48e48c35b5f1d3c41a616f1d815a4aa5e9bf35a5fcbf2ada2f45c326cf4",
+    "deploy/platform/helm/iori-kyverno-0.2.0.tgz": "45f41475b2da7a486ce8635f41d2edd4b90884b12970d092cb00ab569b76a9d0",
+    "deploy/platform/helm/iori-kaname-0.2.0.tgz": "ad531b0cb432cdb5143d560b1a4597cc5bf76948f08bc111441f011541e58d4e",
+    "deploy/platform/helm/iori-oci-publish-0.2.0.tgz": "0227c89b3b17b4b72c8cc30b700d61ce465bccc5c0a58c505c8bd2fc8196838c",
+    "deploy/platform/helm/iori-0.2.0.tgz": "3624c5f2696fdf4be8b166ee57cc89dc63a892d1c1a8d024db43221a95822654",
 }
 PLATFORM_CHARTS_SHA256 = {
     60: V60_PLATFORM_CHARTS,
@@ -863,14 +871,18 @@ def verify_kind_kubeadm_image(site, role, source, image):
         raise ValueError(f"unexpected Kind kubeadm override for {role}")
 
 
-def verify_kind_upstream_images(root, instructions, installs):
+def verify_kind_upstream_images(root, instructions, installs, version):
     site = root / PREREQUISITES
     roots = dict(KIND_UPSTREAM)
+    if version >= 78:
+        roots.update(V78_METRICS_UPSTREAM)
     if installs is None:
         roots["trust-manager"] = V60_TRUST_MANAGER
     for role, (source, pin) in roots.items():
         digest, target = kind_oci_manifest(site, role, pin)
         image = f"172.18.0.1:30555/iori/upstream/{source}@{target}"
+        if role in V78_METRICS_UPSTREAM:
+            image = f"{source}@{target}"
         if role in KIND_KUBEADM_TARGETS:
             verify_kind_kubeadm_image(site, role, source, image)
         if role == "kyverno-tests":
@@ -974,7 +986,7 @@ def verify_kind_provider_images(root, instructions, version=59):
     """Bind Helm inputs and the publication table to the checked upstream indexes."""
     installs = [line for line in instructions.splitlines() if line.startswith("helm install ")]
     unified = version >= 60
-    verify_kind_upstream_images(root, instructions, None if unified else installs)
+    verify_kind_upstream_images(root, instructions, None if unified else installs, version)
     kyverno = (root / PREREQUISITES / "kyverno-zot-workload-identity.yaml").read_text(encoding="utf-8")
     for role, (source, field, pin) in KIND_PROVIDERS.items():
         index = json.loads((root / PREREQUISITES / "upstream" / f"{role}.json").read_bytes())
@@ -1622,6 +1634,10 @@ V78_HELM_ADDITIONS = (
     "deploy/iori/templates/_openbao-database-admission.tpl",
     "deploy/iori/templates/cnpg-migration-broker-network.yaml",
     "deploy/kind-mvp/prerequisites/node/openbao-runtime.json",
+    "deploy/kind-mvp/prerequisites/upstream/vmagent-reloader.index.json",
+    "deploy/kind-mvp/prerequisites/upstream/vmagent-reloader.manifest.json",
+    "deploy/kind-mvp/prerequisites/upstream/vmagent.index.json",
+    "deploy/kind-mvp/prerequisites/upstream/vmagent.manifest.json",
     "deploy/postgresql/20261205130000_job_ledger.sql",
     "deploy/postgresql/20261205140000_job_outcomes.sql",
     "deploy/postgresql/20261207020000_job_plans.sql",

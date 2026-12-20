@@ -21,6 +21,7 @@ import sys
 import tempfile
 import time
 from contextlib import contextmanager
+from urllib.parse import urlencode
 
 from cryptography import x509
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
@@ -157,8 +158,8 @@ def openbao_bundle_plan():
     plan = {
         "trust-openbao-root": ("root.crt", "ca.crt", {"prt-iori", "prt-kaname", "prt-oci-publish", "prt-openbao", "prt-zot"}),
         "trust-openbao-server": ("openbao-server.ca.crt", "ca.crt", {"prt-envoy", "prt-iori", "prt-kaname", "prt-openbao"}),
-        "trust-iori-postgres-anchor": ("iori-postgres.anchor.crt", "ca.crt", {"prt-cnpg", "prt-iori", "prt-openbao"}),
-        "trust-kaname-postgres-anchor": ("kaname-postgres.anchor.crt", "ca.crt", {"prt-openbao"}),
+        "trust-iori-postgres-anchor": ("iori-postgres.anchor.crt", "ca.crt", {"prt-cnpg", "prt-iori", "prt-observability", "prt-openbao"}),
+        "trust-kaname-postgres-anchor": ("kaname-postgres.anchor.crt", "ca.crt", {"prt-observability", "prt-openbao"}),
     }
     for namespace, authorities in NAMESPACE_AUTHORITIES.items():
         for authority in authorities.split():
@@ -633,6 +634,109 @@ def verify_managed_issuer_client(read, leaves):
     print("PASS managed HTTPS issuer client identity and private credential mount")
 
 
+def cnpg_metrics_targets(read):
+    targets = {}
+    for app, replicas in (("iori", 2), ("kaname", 1)):
+        ns, cluster = "prt-" + app, app + "-postgres"
+        obj = read("clusters.postgresql.cnpg.io", cluster, "-n", ns)
+        meta = live_object(obj, "postgresql.cnpg.io/v1", "Cluster", ns, cluster)
+        require(obj["spec"]["instances"] == replicas and obj["spec"]["monitoring"] == {
+            "disableDefaultQueries": False, "enablePodMonitor": False, "tls": {"enabled": True},
+            "customQueriesConfigMap": [{"key": "queries", "name": "cnpg-default-monitoring"}],
+        }, f"{cluster}: expected the native CNPG HTTPS exporter and default query set")
+        selector = f"cnpg.io/cluster={cluster},cnpg.io/podRole=instance"
+        pods = read("pods", "-n", ns, "-l", selector)["items"]
+        require(len(pods) == replicas, f"{cluster}: unexpected number of instances")
+        roles = []
+        for pod in pods:
+            name = pod["metadata"]["name"]
+            pm = live_object(pod, "v1", "Pod", ns, name)
+            uid, role = pm["uid"], pm["labels"]["cnpg.io/instanceRole"]
+            require(uid not in targets and pm["labels"]["cnpg.io/cluster"] == cluster and
+                    pm["labels"]["cnpg.io/podRole"] == "instance" and
+                    any(o.get("controller") and o.get("kind") == "Cluster" and o.get("uid") == meta["uid"]
+                        for o in pm.get("ownerReferences", [])) and pod["status"]["phase"] == "Running" and
+                    any(c["type"] == "Ready" and c["status"] == "True" for c in pod["status"]["conditions"]),
+                    f"{name}: expected a live Ready instance owned by {cluster}")
+            roles.append(role)
+            targets[uid] = (ns, cluster, name, role)
+        require(sorted(roles) == ["primary"] + ["replica"] * (replicas - 1), f"{cluster}: unexpected primary or replicas")
+    return targets
+
+
+def cnpg_metrics_observed(raw, targets, start, end):
+    # A stale sample from an earlier Pod with a reused name must never pass.
+    samples = {}
+    for line in raw.splitlines():
+        row = json.loads(line)
+        labels = row["metric"]
+        uid, metric = labels["pod_uid"], labels["__name__"]
+        identity = (labels["namespace"], labels["cnpg_cluster"], labels["pod"], labels["cnpg_role"])
+        require(targets.get(uid) == identity and labels["cluster_id"] == "iori-kind" and
+                labels["container"] == "postgres" and metric in ("up", "cnpg_pg_replication_in_recovery"),
+                "metrics do not match the exact live CNPG instance")
+        for stamp, value in zip(row["timestamps"], row["values"], strict=True):
+            require(type(stamp) is int and type(value) in (int, float) and start <= stamp <= end,
+                    "invalid or stale CNPG metrics sample")
+            key = (uid, metric)
+            old = samples.get(key)
+            if old is None or old[0] < stamp:
+                samples[key] = (stamp, value)
+            elif old[0] == stamp:
+                require(old[1] == value, "conflicting CNPG samples")
+    for uid, (_, _, _, role) in targets.items():
+        stamp, up = samples.get((uid, "up"), (None, 0))
+        recovery = samples.get((uid, "cnpg_pg_replication_in_recovery"))
+        if up != 1 or recovery != (stamp, int(role == "replica")):
+            return False
+    return bool(targets)
+
+
+def verify_cnpg_metrics(kube, read, leaves, public):
+    targets = cnpg_metrics_targets(read)
+    for ns, cluster, pod, role in targets.values():
+        dns = f"{cluster}-rw.{ns}.svc"
+        tls = ssl.create_default_context(cadata=public["data"][cluster + ".anchor.crt"])
+        tls.minimum_version = ssl.TLSVersion.TLSv1_3
+        with KIND["port_forward"](kube, ns, "pod/" + pod, 9187) as port, \
+                socket.create_connection(("127.0.0.1", port), timeout=10) as tcp, \
+                tls.wrap_socket(tcp, server_hostname=dns) as conn:
+            require(conn.getpeercert(binary_form=True) == leaves[ns, f"tls-{cluster}-server"].public_bytes(Encoding.DER),
+                    f"{pod}: exporter presented an unexpected leaf")
+            conn.sendall(f"GET /metrics HTTP/1.1\r\nHost: {dns}\r\nConnection: close\r\n\r\n".encode("ascii"))
+            response = http.client.HTTPResponse(conn)
+            response.begin()
+            body = response.read((4 << 20) + 1)
+            expected = f"cnpg_pg_replication_in_recovery {int(role == 'replica')}".encode()
+            require(response.status == 200 and len(body) <= 4 << 20 and expected in body.splitlines(),
+                    f"{pod}: missing live PostgreSQL replication state over HTTPS")
+
+    # Read only samples taken after the exporter probes. No stale last-value
+    # fallback, synthetic writes or cluster configuration during acceptance.
+    start = time.time_ns() // 1_000_000
+    deadline = time.monotonic() + 100
+    selector = ('{__name__=~"up|cnpg_pg_replication_in_recovery",cluster_id="iori-kind",'
+                'cnpg_cluster=~"iori-postgres|kaname-postgres"}')
+    with KIND["port_forward"](kube, "prt-observability", "svc/vmsingle-iori-observability", 8428) as port:
+        while True:
+            end = time.time_ns() // 1_000_000
+            query = urlencode({"match[]": selector, "start": start, "end": end})
+            client = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+            try:
+                client.request("GET", "/api/v1/export?" + query)
+                response = client.getresponse()
+                raw = response.read(262145)
+                require(response.status == 200 and len(raw) <= 262144, "CNPG metrics export failed or exceeded limit")
+            finally:
+                client.close()
+            if cnpg_metrics_observed(raw, targets, start, end):
+                break
+            require(time.monotonic() < deadline, "no fresh vmagent up and replication samples for every CNPG Pod")
+            time.sleep(3)
+    require(cnpg_metrics_targets(read) == targets, "CNPG changed during the metrics check")
+    print(f"PASS {len(targets)} CNPG HTTPS exporters, fresh vmagent scrapes and primary/replica metrics in VMSingle")
+
+
 def verify_observation_listener(kube, read, leaves, root):
     selector = {"app.kubernetes.io/instance": "iori-observability",
                 "app.kubernetes.io/part-of": "iori-observability", "app.kubernetes.io/component": "query"}
@@ -737,10 +841,11 @@ def main():
     verify_native_admission_bundles(read, root)
     verify_managed_issuer_client(read, leaves)
     verify_observation_listener(kube, read, leaves, root)
+    verify_cnpg_metrics(kube, read, leaves, public)
 
 
 if __name__ == "__main__":
     try:
         main()
-    except (KIND["AcceptanceFailure"], KeyError, ValueError, OSError, subprocess.SubprocessError) as error:
+    except (KIND["AcceptanceFailure"], KeyError, ValueError, OSError, http.client.HTTPException, subprocess.SubprocessError) as error:
         sys.exit(f"FAIL {type(error).__name__}: {error}")

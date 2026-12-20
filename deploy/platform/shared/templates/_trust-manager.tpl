@@ -110,11 +110,10 @@
     {{- end -}}
     {{- $_ := set $targets $key ($consumers | uniq | sortAlpha) -}}
     {{- if hasSuffix "-postgres" $issuer -}}
-      {{/* CNPG reads Secrets from the central controller. Only Iori also
-           mounts its self-signed anchor directly in database clients. */}}
-      {{- $anchorConsumers := list "prt-openbao" -}}
+      {{/* Metrics clients verify the same dedicated server CA as SQL clients. */}}
+      {{- $anchorConsumers := list "prt-observability" "prt-openbao" -}}
       {{- if eq $issuer "iori-postgres" -}}
-        {{- $anchorConsumers = list "prt-iori" "prt-openbao" -}}
+        {{- $anchorConsumers = prepend $anchorConsumers "prt-iori" -}}
         {{- if eq $selection "iori-database" -}}
           {{- $anchorConsumers = prepend $anchorConsumers "prt-cnpg" -}}
         {{- end -}}
@@ -158,4 +157,13 @@ roleRef:
 subjects:
   - {kind: ServiceAccount, name: trust-manager, namespace: prt-trust-manager}
 {{- end -}}
+{{- end -}}
+
+{{/* VictoriaMetrics Operator v0.76.0 labels for the sole metrics reader. */}}
+{{- define "iori.platform.vmagentLabels" -}}
+app.kubernetes.io/name: vmagent
+app.kubernetes.io/instance: iori-observability
+app.kubernetes.io/component: monitoring
+app.kubernetes.io/part-of: iori-observability
+managed-by: vm-operator
 {{- end -}}

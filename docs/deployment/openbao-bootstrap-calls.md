@@ -57,7 +57,7 @@ Cert-manager создаёт ключ и CSR. Через `POST /api/v1/namespaces
 
 ### Какие CA распространяет trust-manager
 
-В `iori-base` ожидаются 28 Bundle, 65 целевых ConfigMap и 26 разных открытых ключей. В `iori-database` ожидаются 29 Bundle, 71 целевая ConfigMap и 27 ключей. Две проекции якорей PostgreSQL используют ключи соответствующих промежуточных CA. Каждый клиент получает CA, предусмотренные его ролью. [Состав каталога](../../deploy/kind-mvp/prerequisites/helm/bao-certificates/README.md#каталог-и-распространение-доверия)
+В `iori-base` ожидаются 28 Bundle, 67 целевых ConfigMap и 26 разных открытых ключей. В `iori-database` ожидаются 29 Bundle, 73 целевые ConfigMap и 27 ключей. Две проекции якорей PostgreSQL используют ключи соответствующих промежуточных CA. Каждый клиент получает CA, предусмотренные его ролью. [Состав каталога](../../deploy/kind-mvp/prerequisites/helm/bao-certificates/README.md#каталог-и-распространение-доверия)
 
 Для установки с пользовательскими заказами PostgreSQL последовательность Kind согласует `certificateProfile=iori-database` в trust-manager, OpenBao и Iori. Она также задаёт `openbao.server.extraEnvironmentVars.IORI_CERTIFICATE_PROFILE=iori-database` и включает `openBaoBindingLease` в Iori. Расхождение профилей останавливает установку. Для заказа пользовательской базы требуется полномочный обработчик заказа. [Параметры первой установки](openbao-kind.md#последовательность-установки)
 

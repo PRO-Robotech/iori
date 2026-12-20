@@ -387,6 +387,9 @@ func cnpgOrderTestApproval(t *testing.T, draft CNPGOrderPlanDraft) CNPGOrderPlan
 			spec["postgresql"] = postgres
 		}
 		postgres["parameters"] = map[string]any{"ssl": "on", "shared_preload_libraries": ""}
+		if monitoring := spec["monitoring"].(map[string]any); monitoring["disableDefaultQueries"] == false {
+			monitoring["customQueriesConfigMap"] = []any{map[string]string{"name": "cnpg-default-monitoring", "key": "queries"}}
+		}
 		spec["probes"] = map[string]any{"liveness": map[string]bool{"enabled": true}}
 		spec["replicationSlots"] = map[string]any{"highAvailability": map[string]bool{"enabled": true}}
 	})

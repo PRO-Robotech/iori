@@ -1,0 +1,58 @@
+{{- $sa := "iori-observability-vmagent" -}}
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: {{ $sa }}, namespace: {{ .Release.Namespace }}}
+automountServiceAccountToken: false
+---
+# Both operator reloaders use a metadata.name field selector for the
+# configuration. No other Secret in this namespace can be listed or read.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: {{ $sa }}, namespace: {{ .Release.Namespace }}}
+rules:
+  - apiGroups: [""]
+    resources: [secrets]
+    resourceNames: [vmagent-iori-observability]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: {{ $sa }}, namespace: {{ .Release.Namespace }}}
+subjects:
+  - {kind: ServiceAccount, name: {{ $sa }}, namespace: {{ .Release.Namespace }}}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $sa }}}
+---
+# Keep the agent's remote write receiver and configuration private.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $sa }}
+  namespace: {{ .Release.Namespace }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "iori.platform.vmagentLabels" . | nindent 6 }}
+  policyTypes: [Ingress]
+  ingress: []
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: vmagent-write, namespace: {{ .Release.Namespace }}}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: vmsingle
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: monitoring
+      app.kubernetes.io/part-of: iori-observability
+      managed-by: vm-operator
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "iori.platform.vmagentLabels" . | nindent 14 }}
+      ports:
+        - {protocol: TCP, port: 8428}

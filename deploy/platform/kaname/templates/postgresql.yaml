@@ -52,6 +52,11 @@ spec:
   imageName: {{ $db.image | quote }}
   instances: 1
   enableSuperuserAccess: false
+  monitoring:
+    disableDefaultQueries: false
+    enablePodMonitor: false
+    tls:
+      enabled: true
   certificates: {{ $databaseTLS | toYaml | nindent 4 }}
   bootstrap:
     initdb:

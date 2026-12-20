@@ -36,7 +36,7 @@ SHELL_WRITE = re.compile(
 RETIRED_STAGE = re.compile(
     r"(?<![a-z0-9-])(?:initialize-platform-keys|initialize-d5-lease-key|wait-platform-key-consumer|"
     r"verify-bao-certificates|openbao-authorization-controller|gateway-oauth|kind-publisher|"
-    r"kaname-publication-receipt|portal-enroll|controller-enroll)(?![a-z0-9-])"
+    r"openbao-binding-enrollment|kaname-publication-receipt|portal-enroll|controller-enroll)(?![a-z0-9-])"
 )
 RBAC_WRITE = {"create", "patch", "update", "delete", "deletecollection", "bind", "escalate", "impersonate", "*"}
 EXEC_SUBRESOURCES = {"pods/exec", "pods/attach", "pods/portforward", "pods/proxy", "nodes/proxy", "services/proxy"}
@@ -177,8 +177,9 @@ def mounted_scripts(container, volumes, configs):
         for source in ([direct] if direct else []) + projected:
             data = configs.get(source["name"], {})
             for key in [item["key"] for item in source.get("items", [])] or data:
-                if key.endswith((".sh", ".bash")):
-                    yield data.get(key, "")
+                content = data.get(key, "")
+                if key.endswith((".sh", ".bash", ".py", ".pl", ".rb")) or content.startswith("#!"):
+                    yield key
 
 
 class RenderedKubernetesAccess:
@@ -228,11 +229,36 @@ class RenderedKubernetesAccess:
                    for volume in pod.get("volumes", []))
 
 
-def startup_command_violation(command):
+# Limit the two vendor diagnostics to their test hooks. They are never run
+# by Helm install. Do not exempt vendor init containers or install hooks.
+VENDOR_DIAGNOSTICS = {
+    ("openbao", "openbao-server-test"),
+    ("zot", "zot-test-connection"),
+    ("zot", "zot-test-connection-fails"),
+}
+
+
+def startup_command_violation(argv, *, diagnostic=False):
+    command = " ".join(argv)
     if RETIRED_STAGE.search(command):
         return "retired installation writer"
     if SHELL_WRITE.search(command):
         return "imperative Kubernetes write command"
+    if re.search(r"\b(?:bao|vault)\s+(?:write|delete|auth|secrets|policy|operator|token|kv)\b", command):
+        return "configuration CLI"
+    if not argv or diagnostic:
+        return None
+    tool = Path(argv[0]).name
+    if tool == "busybox" and argv[1:2] == ["test"]:
+        return None
+    if tool == "bao" and argv[1:2] in (["agent"], ["server"]):
+        return None
+    if tool in {"sh", "bash", "zsh", "ash", "dash", "ksh", "fish", "busybox", "env", "ruby", "node",
+                "perl", "pwsh", "powershell"} or re.fullmatch(r"python[0-9.]*", tool) or tool.endswith(
+                    (".sh", ".bash", ".py", ".rb", ".pl")):
+        return "setup interpreter or script"
+    if tool in {"kubectl", "oc", "helm", "bao", "vault", "psql", "curl", "wget", "skopeo", "cosign"}:
+        return "configuration CLI"
     return None
 
 
@@ -347,9 +373,16 @@ def ownership_violations(docs):
                 name = f"{doc.location} {stage}/{container['name']}"
                 arguments = (container.get("command", []) or []) + (container.get("args", []) or [])
                 configs = access.configs[doc.namespace]
-                for command in [" ".join(arguments), *mounted_scripts(container, volumes, configs)]:
+                diagnostic = (doc.vendor and doc.hook in {"test", "test-success", "test-failure"}
+                              and (doc.domain, doc.name) in VENDOR_DIAGNOSTICS and stage == "containers")
+                if violation := startup_command_violation(arguments, diagnostic=diagnostic):
+                    violations.append(f"{name} has a {violation}")
+                for script in mounted_scripts(container, volumes, configs):
+                    violations.append(f"{name} mounts setup script {script}")
+                for probe in ("startupProbe", "readinessProbe", "livenessProbe"):
+                    command = (container.get(probe) or {}).get("exec", {}).get("command", [])
                     if violation := startup_command_violation(command):
-                        violations.append(f"{name} has a {violation}")
+                        violations.append(f"{name} {probe} has a {violation}")
                 for mount in container.get("volumeMounts", []):
                     if unsafe_host_mount(doc, container, volumes.get(mount["name"], {}), mount):
                         violations.append(f"{name} mounts Kubernetes host credentials or a runtime socket through {mount['name']}")
@@ -358,7 +391,7 @@ def ownership_violations(docs):
                         and not upstream_dry_run(doc, pod, stage, container, writes)):
                     violations.append(f"{name} has write or token issuance access through {account}: {', '.join(sorted(writes))}")
                 for event_name, event in (container.get("lifecycle") or {}).items():
-                    command = " ".join(event.get("exec", {}).get("command", []))
+                    command = event.get("exec", {}).get("command", [])
                     if violation := startup_command_violation(command):
                         violations.append(f"{name} {event_name} has a {violation}")
                     if credential and writes:
@@ -448,6 +481,31 @@ class KindStateOwnershipTests(NATIVE["KindNativeDatabaseRenderTests"]):
             finally:
                 case.doCleanups()
 
+    def test_no_setup_interpreters_or_cli_in_any_stage(self):
+        def check(container, stage="containers", *, data=None):
+            pod = {stage: [{"name": "server", **container}], "automountServiceAccountToken": False,
+                   "volumes": [{"name": "config", "configMap": {"name": "config"}}]}
+            workload = Manifest("iori", "prt-iori", "iori/templates/api.yaml",
+                                {"kind": "Pod", "metadata": {"name": "api"}, "spec": pod})
+            cm = Manifest("iori", "prt-iori", "iori/templates/config.yaml",
+                          {"kind": "ConfigMap", "metadata": {"name": "config"}, "data": data or {}})
+            return ownership_violations([cm, workload])
+
+        for argv in (["/bin/bash", "-ec", "setup"], ["/usr/bin/bao", "policy", "write", "p", "data"],
+                     ["vault", "kv", "put", "a"], ["helm", "upgrade", "a"], ["psql", "-f", "config.sql"],
+                     ["curl", "-XPOST", "https://example.invalid"], ["python3", "-c", "setup()"],
+                     ["/bin/busybox", "sh", "-c", "setup"], ["openbao-binding-enrollment"]):
+            with self.subTest(tool=argv[0]):
+                self.assertTrue(check({"command": argv[:1], "args": argv[1:]}, "initContainers"))
+                self.assertTrue(check({"lifecycle": {"postStart": {"exec": {"command": argv}}}}))
+                self.assertTrue(check({"startupProbe": {"exec": {"command": argv}}}))
+        mount = {"volumeMounts": [{"name": "config", "mountPath": "/config"}]}
+        self.assertTrue(check(mount, data={"setup": "#!/bin/sh\\ntrue"}))
+        self.assertTrue(check(mount, data={"init.sh": "true"}))
+        self.assertFalse(check(mount, data={"config.yaml": "mode: reconcile"}))
+        self.assertFalse(check({"command": ["/usr/bin/bao"], "args": ["agent", "-config=a"]}))
+        self.assertFalse(check({"readinessProbe": {"exec": {"command": ["/bin/busybox", "test", "-S", "/agent"]}}}))
+
     def test_active_release_ownership(self):
         for native in (False, True):
             with self.subTest(profile="iori-database" if native else "iori-base"):
@@ -529,7 +587,8 @@ def kyverno_guard_fixture():
 
 
 def load_tests(loader, tests, pattern):
-    names = ["test_active_release_ownership", "test_kyverno_registry_helper_isolates_the_api_token"]
+    names = ["test_active_release_ownership", "test_kyverno_registry_helper_isolates_the_api_token",
+             "test_no_setup_interpreters_or_cli_in_any_stage"]
     return unittest.TestSuite(KindStateOwnershipTests(name) for name in names)
 
 

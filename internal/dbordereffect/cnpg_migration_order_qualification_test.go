@@ -90,6 +90,30 @@ func TestCNPGMigrationV3KeepsV1AndV2ApprovedArtifacts(t *testing.T) {
 		{cnpgClusterIndex, func(spec map[string]any) {
 			spec["postgresql"].(map[string]any)["parameters"].(map[string]any)["ident_file"] = "/tmp/foreign"
 		}},
+		{cnpgClusterIndex, func(spec map[string]any) {
+			delete(spec["monitoring"].(map[string]any), "tls")
+		}},
+		{cnpgClusterIndex, func(spec map[string]any) {
+			spec["monitoring"].(map[string]any)["tls"] = map[string]bool{"enabled": false}
+		}},
+		{cnpgClusterIndex, func(spec map[string]any) {
+			spec["monitoring"].(map[string]any)["disableDefaultQueries"] = true
+		}},
+		{cnpgClusterIndex, func(spec map[string]any) {
+			spec["monitoring"].(map[string]any)["enablePodMonitor"] = true
+		}},
+		{cnpgClusterIndex, func(spec map[string]any) {
+			spec["monitoring"].(map[string]any)["customQueriesSecret"] = []any{map[string]string{"name": "other", "key": "queries"}}
+		}},
+		{cnpgClusterIndex, func(spec map[string]any) {
+			delete(spec["monitoring"].(map[string]any), "customQueriesConfigMap")
+		}},
+		{cnpgClusterIndex, func(spec map[string]any) {
+			spec["monitoring"].(map[string]any)["customQueriesConfigMap"].([]any)[0].(map[string]any)["name"] = "other"
+		}},
+		{cnpgClusterIndex, func(spec map[string]any) {
+			spec["monitoring"].(map[string]any)["customQueriesConfigMap"].([]any)[0].(map[string]any)["key"] = "other"
+		}},
 		{cnpgMigrationIndex, func(spec map[string]any) { spec["inherit"] = true }},
 		{cnpgMigrationIndex, func(spec map[string]any) { spec["login"] = true }},
 	} {

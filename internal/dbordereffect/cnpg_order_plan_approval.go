@@ -303,6 +303,30 @@ func approvedCNPGRoleSpec(expected, actual map[string]any) bool {
 	return reflect.DeepEqual(expected, normalized)
 }
 
+func approvedCNPGMonitoring(expected, actual map[string]any) bool {
+	if _, enrolled := expected["certificates"]; !enrolled {
+		// Preserve the signed projection for old plans without account PKI.
+		monitoring, _ := actual["monitoring"].(map[string]any)
+		if !fields(monitoring, "disableDefaultQueries", "enablePodMonitor", "tls") || monitoring["disableDefaultQueries"] != true ||
+			(monitoring["enablePodMonitor"] != nil && monitoring["enablePodMonitor"] != false) {
+			return false
+		}
+		if raw, exists := monitoring["tls"]; exists {
+			tls, ok := raw.(map[string]any)
+			return ok && fields(tls, "enabled") && (tls["enabled"] == nil || tls["enabled"] == false)
+		}
+		return true
+	}
+	// CNPG 1.31 injects this query set into the admitted Cluster. Authorize
+	// only its exact projection, including the HTTPS exporter. A second
+	// ConfigMap or a Secret could otherwise supply arbitrary monitoring SQL.
+	return reflect.DeepEqual(actual["monitoring"], map[string]any{
+		"disableDefaultQueries": false, "enablePodMonitor": false,
+		"tls":                    map[string]any{"enabled": true},
+		"customQueriesConfigMap": []any{map[string]any{"name": "cnpg-default-monitoring", "key": "queries"}},
+	})
+}
+
 func approvedCNPGClusterSpec(expected, actual map[string]any) bool {
 	// The pinned cluster defaulter always supplies these subobjects. In
 	// particular, a signed copy of the raw draft has no parameter projection.
@@ -348,16 +372,8 @@ func approvedCNPGClusterSpec(expected, actual map[string]any) bool {
 			return false
 		}
 	}
-	monitoring, _ := actual["monitoring"].(map[string]any)
-	if !fields(monitoring, "disableDefaultQueries", "enablePodMonitor", "tls") || monitoring["disableDefaultQueries"] != true ||
-		(monitoring["enablePodMonitor"] != nil && monitoring["enablePodMonitor"] != false) {
+	if !approvedCNPGMonitoring(expected, actual) {
 		return false
-	}
-	if rawTLS, exists := monitoring["tls"]; exists {
-		tls, _ := rawTLS.(map[string]any)
-		if !fields(tls, "enabled") || (tls["enabled"] != nil && tls["enabled"] != false) {
-			return false
-		}
 	}
 	for key, want := range expected {
 		if key != "monitoring" && key != "postgresql" && !reflect.DeepEqual(want, actual[key]) {

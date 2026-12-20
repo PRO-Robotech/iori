@@ -429,7 +429,7 @@ class TrustDistributionTest(unittest.TestCase):
                                mock.call("bundles.trust.cert-manager.io"), mock.call("configmaps", "-A")])
         self.assertEqual(read.call_count, 3)
         self.assertIs(result, self.documents["configmap", PKI.TRUST_SOURCE, "-n", PKI.TRUST_NAMESPACE])
-        self.assertIn("29 Bundles and 71 exact ConfigMaps", log.getvalue())
+        self.assertIn("29 Bundles and 73 exact ConfigMaps", log.getvalue())
 
     def test_rejects_the_base_profile_with_database_trust(self):
         documents = deepcopy(self.documents)
@@ -718,6 +718,75 @@ class TrustManagerWebhookTest(unittest.TestCase):
             self.verify()
 
 
+class CNPGMetricsTest(unittest.TestCase):
+    def setUp(self):
+        self.targets = {
+            "uid-1": ("prt-iori", "iori-postgres", "iori-postgres-1", "primary"),
+            "uid-2": ("prt-iori", "iori-postgres", "iori-postgres-2", "replica"),
+            "uid-3": ("prt-kaname", "kaname-postgres", "kaname-postgres-1", "primary"),
+        }
+        self.rows = []
+        for uid, (ns, cluster, name, role) in self.targets.items():
+            meta = {"namespace": ns, "cnpg_cluster": cluster, "pod": name, "pod_uid": uid,
+                    "cnpg_role": role, "cluster_id": "iori-kind", "container": "postgres"}
+            for key, value in (("up", 1), ("cnpg_pg_replication_in_recovery", int(role == "replica"))):
+                self.rows.append({"metric": dict(meta, __name__=key), "values": [value], "timestamps": [101]})
+
+    def observed(self, rows):
+        raw = b"\n".join(json.dumps(row).encode() for row in rows)
+        return PKI.cnpg_metrics_observed(raw, self.targets, 100, 155)
+
+    def test_needs_a_paired_scrape_for_every_live_instance(self):
+        self.assertTrue(self.observed(self.rows[::-1]))
+        self.assertFalse(self.observed([]))
+        for i in range(len(self.rows)):
+            with self.subTest(row=i):
+                self.assertFalse(self.observed(self.rows[:i] + self.rows[i + 1:]))
+                changed = deepcopy(self.rows)
+                changed[i]["values"][0] ^= 1
+                self.assertFalse(self.observed(changed))
+        self.assertFalse(self.observed(self.rows + [dict(self.rows[0], timestamps=[132], values=[0])]))
+        self.assertFalse(self.observed(self.rows + [dict(self.rows[0], timestamps=[132])]))
+
+    def test_rejects_foreign_or_conflicting_or_stale_data(self):
+        for key in self.rows[0]["metric"]:
+            changed = deepcopy(self.rows)
+            changed[0]["metric"][key] = "other"
+            with self.subTest(key=key), self.assertRaises(FAILURE):
+                self.observed(changed)
+        for row in (dict(self.rows[0], timestamps=[99]), dict(self.rows[0], timestamps=[200]),
+                    dict(self.rows[0], values=[0])):
+            with self.assertRaises(FAILURE):
+                self.observed(self.rows + [row])
+
+    def test_postgres_owner_and_current_roles_are_required(self):
+        objects = {}
+        for uid, (ns, cluster, name, role) in self.targets.items():
+            cm = {"name": cluster, "namespace": ns, "uid": "id-" + cluster, "resourceVersion": "9"}
+            objects["clusters.postgresql.cnpg.io", cluster, "-n", ns] = {
+                "kind": "Cluster", "apiVersion": "postgresql.cnpg.io/v1", "metadata": cm,
+                "spec": {"instances": 2 if ns == "prt-iori" else 1, "monitoring": {
+                    "disableDefaultQueries": False, "enablePodMonitor": False, "tls": {"enabled": True},
+                    "customQueriesConfigMap": [{"key": "queries", "name": "cnpg-default-monitoring"}]}}}
+            selector = f"cnpg.io/cluster={cluster},cnpg.io/podRole=instance"
+            pm = {"name": name, "namespace": ns, "uid": uid, "resourceVersion": "22",
+                  "ownerReferences": [{"controller": True, "kind": "Cluster", "uid": cm["uid"]}],
+                  "labels": {"cnpg.io/cluster": cluster, "cnpg.io/instanceRole": role, "cnpg.io/podRole": "instance"}}
+            objects.setdefault(("pods", "-n", ns, "-l", selector), {"items": []})["items"].append({
+                "kind": "Pod", "apiVersion": "v1", "metadata": pm,
+                "status": {"phase": "Running", "conditions": [{"type": "Ready", "status": "True"}]}})
+        def read(*args):
+            return objects[args]
+        self.assertEqual(PKI.cnpg_metrics_targets(read), self.targets)
+        pm["ownerReferences"][0]["uid"] = "previous-cluster"
+        with self.assertRaises(FAILURE):
+            PKI.cnpg_metrics_targets(read)
+        pm["ownerReferences"][0]["uid"] = cm["uid"]
+        pm["labels"]["cnpg.io/instanceRole"] = "replica"
+        with self.assertRaises(FAILURE):
+            PKI.cnpg_metrics_targets(read)
+
+
 class MainTest(unittest.TestCase):
     def test_default_run_keeps_public_certificate_and_service_checks(self):
         leaves, root = object(), object()
@@ -734,6 +803,7 @@ class MainTest(unittest.TestCase):
             mock.patch.object(PKI, "verify_native_admission_bundles") as admission,
             mock.patch.object(PKI, "verify_managed_issuer_client") as issuer,
             mock.patch.object(PKI, "verify_observation_listener") as observation,
+            mock.patch.object(PKI, "verify_cnpg_metrics") as metrics,
         ):
             listeners.side_effect = lambda kube, read, leaves, root: read("pods", "-n", NAMESPACE)
             PKI.main()
@@ -752,6 +822,7 @@ class MainTest(unittest.TestCase):
         admission.assert_called_once_with(mock.ANY, root)
         issuer.assert_called_once_with(mock.ANY, leaves)
         observation.assert_called_once_with(KUBE, mock.ANY, leaves, root)
+        metrics.assert_called_once_with(KUBE, mock.ANY, leaves, {})
         self.assertEqual(output.call_args_list, [
             mock.call("kubectl", "config", "current-context"),
             mock.call(*KUBE, "get", "certificates.cert-manager.io,issuers.cert-manager.io", "-A", "-o", "json", timeout=40),
@@ -777,6 +848,7 @@ class MainTest(unittest.TestCase):
             mock.patch.object(PKI, "verify_native_admission_bundles"),
             mock.patch.object(PKI, "verify_managed_issuer_client"),
             mock.patch.object(PKI, "verify_observation_listener"),
+            mock.patch.object(PKI, "verify_cnpg_metrics"),
             redirect_stdout(io.StringIO()) as log,
         ):
             PKI.main()
