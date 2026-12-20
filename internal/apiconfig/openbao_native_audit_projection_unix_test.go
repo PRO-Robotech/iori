@@ -173,7 +173,7 @@ func testOpenBaoProjectionHTTPBoundary(t *testing.T, owner ReadOwner, clientFile
 		t.Fatal(err)
 	}
 	clientTLS.MinVersion = tls.VersionTLS13
-	client := &http.Client{Transport: &http.Transport{TLSClientConfig: clientTLS, DisableKeepAlives: true}, Timeout: time.Second}
+	client := &http.Client{Transport: &http.Transport{TLSClientConfig: clientTLS, DisableKeepAlives: true, ExpectContinueTimeout: time.Second}, Timeout: time.Second}
 	packet := dbordereffect.OpenBaoAuditProjectionRequest{Version: 1, Challenge: uuid.NewString(), RequestedAt: time.Now().UTC(), Query: q}
 	body, err := json.Marshal(packet)
 	if err != nil {
@@ -201,6 +201,10 @@ func testOpenBaoProjectionHTTPBoundary(t *testing.T, owner ReadOwner, clientFile
 				t.Fatal(err)
 			}
 			req.Header.Set("Content-Type", "application/json")
+			if req.ContentLength > dbordereffect.OpenBaoAuditProjectionLimit {
+				// Read the early 413 without sending the rejected body.
+				req.Header.Set("Expect", "100-continue")
+			}
 			if tc.header != "" {
 				req.Header.Set(tc.header, "test-credential")
 			}

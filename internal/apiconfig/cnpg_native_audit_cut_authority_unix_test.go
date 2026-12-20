@@ -19,6 +19,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
@@ -234,6 +235,11 @@ func TestCNPGNativeAuditAuthoritySeparatesTLSRolesAndRejectsForeignPackets(t *te
 				t.Fatal(err)
 			}
 			req.Header.Set("Content-Type", tc.content)
+			if req.ContentLength > assignmentDatabaseAuditLimit {
+				// The server rejects the declared length before reading. Wait
+				// for that decision instead of racing its TLS close with a write.
+				req.Header.Set("Expect", "100-continue")
+			}
 			status, body, err := cnpgAuditTestExchange(client, req)
 			if status != tc.status || len(body) != 0 || err != nil {
 				t.Fatalf("invalid request returned %d (%v), want %d", status, err, tc.status)
@@ -241,6 +247,29 @@ func TestCNPGNativeAuditAuthoritySeparatesTLSRolesAndRejectsForeignPackets(t *te
 		})
 	}
 	f.expect(t, f.lifecycleClient, challengeURL, cnpgAuditChallengeRequest{Version: 1}, http.StatusNoContent)
+}
+
+func TestCNPGNativeAuditPacketRejectsExcessBytes(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		declared  int64
+		remaining int
+	}{
+		{"declared over limit", assignmentDatabaseAuditLimit + 1, assignmentDatabaseAuditLimit + 1},
+		{"excess while reading", assignmentDatabaseAuditLimit, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := bytes.NewReader(bytes.Repeat([]byte{'a'}, assignmentDatabaseAuditLimit+1))
+			req := httptest.NewRequest(http.MethodPost, assignmentDatabaseAuditPath, data)
+			req.ContentLength = tc.declared
+			req.Header.Set("Content-Type", "application/json")
+			resp := httptest.NewRecorder()
+			var into assignmentDatabaseAuditRequest
+			if readCNPGNativeAuditPacket(resp, req, &into) || resp.Code != http.StatusRequestEntityTooLarge || resp.Body.Len() != 0 || data.Len() != tc.remaining {
+				t.Fatalf("unexpected size decision: HTTP %d, body %d, unread %d", resp.Code, resp.Body.Len(), data.Len())
+			}
+		})
+	}
 }
 
 type cnpgNativeAuditAuthorityFixture struct {
@@ -407,7 +436,8 @@ func auditFixtureJSON(t *testing.T, value any) []byte {
 
 func cnpgAuditTestClient(t *testing.T, roots *x509.CertPool, version uint16, keys ...tls.Certificate) *http.Client {
 	t.Helper()
-	transport := &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots, MinVersion: version, MaxVersion: version, Certificates: keys}, DisableKeepAlives: true}
+	transport := &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots, MinVersion: version, MaxVersion: version, Certificates: keys},
+		DisableKeepAlives: true, ExpectContinueTimeout: time.Second}
 	t.Cleanup(transport.CloseIdleConnections)
 	return &http.Client{Transport: transport, Timeout: 4 * time.Second}
 }
