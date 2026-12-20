@@ -29,10 +29,13 @@ const (
 	databaseV2AuditEpoch = "audit-epoch/v1"
 )
 
-func databaseV2MaterialReader(role FoundationRole, records ...string) []foundationWrite {
+func databaseV2MaterialReader(role FoundationRole, records []string, nativeJobSigning bool) []foundationWrite {
 	rules := make([]foundationACLRule, 0, len(records))
 	for _, record := range records {
 		rules = append(rules, foundationACLRule{path: databaseV2MountPath + record})
+	}
+	if nativeJobSigning && role.Name == databaseV2SeedAgent {
+		rules = append(rules, foundationACLRule{path: nativeJobSigningPath})
 	}
 	return foundationRoleWrites(role, rules)
 }
@@ -47,10 +50,10 @@ var databaseV2MaterialReaders = [...]struct {
 	{FoundationRole{databaseV2Proxy, "prt-iori", "iori-proxy"}, []string{"admission-seed/v1", "approval-seed/v1"}},
 }
 
-func databaseV2FoundationMaterials() []foundationWrite {
+func databaseV2FoundationMaterials(nativeJobSigning bool) []foundationWrite {
 	var writes []foundationWrite
 	for _, reader := range databaseV2MaterialReaders {
-		writes = append(writes, databaseV2MaterialReader(reader.role, reader.records...)...)
+		writes = append(writes, databaseV2MaterialReader(reader.role, reader.records, nativeJobSigning)...)
 	}
 	return writes
 }
@@ -121,7 +124,10 @@ func (b baoClient) initializeDatabaseV2Materials(ctx context.Context, token stri
 }
 
 func (b baoClient) ensureDatabaseV2Material(ctx context.Context, token, name, value string, valid func(string) bool) (string, error) {
-	path := databaseV2MountPath + name
+	return b.ensureBootstrapMaterial(ctx, token, databaseV2MountPath+name, value, valid)
+}
+
+func (b baoClient) ensureBootstrapMaterial(ctx context.Context, token, path, value string, valid func(string) bool) (string, error) {
 	data, err := b.readDatabaseEnrollmentRecord(ctx, token, path)
 	if err != nil {
 		return "", err
@@ -135,14 +141,14 @@ func (b baoClient) ensureDatabaseV2Material(ctx context.Context, token, name, va
 		clear(body)
 		data, err = b.readDatabaseEnrollmentRecord(ctx, token, path)
 		if err != nil || data == nil {
-			return "", errors.Join(errors.New("could not confirm OpenBao database V2 material"), writeErr, err)
+			return "", errors.Join(errors.New("could not confirm OpenBao bootstrap material"), writeErr, err)
 		}
 	}
 	values, _ := data["data"].(map[string]any)
 	meta, _ := data["metadata"].(map[string]any)
 	saved, _ := values["value"].(string)
 	if len(values) != 1 || meta["version"] != json.Number("1") || meta["destroyed"] != false || meta["deletion_time"] != "" || !valid(saved) {
-		return "", errors.New("invalid OpenBao database V2 material version")
+		return "", errors.New("invalid OpenBao bootstrap material version")
 	}
 	return saved, nil
 }

@@ -222,6 +222,10 @@ type foundationACLRule struct {
 }
 
 func foundationPlan(kubernetesCA string, profile kindPKIProfile) ([]baoRequest, error) {
+	return installationFoundationPlan(kubernetesCA, profile, false)
+}
+
+func installationFoundationPlan(kubernetesCA string, profile kindPKIProfile, nativeJobSigning bool) ([]baoRequest, error) {
 	if _, err := openBaoCARoots([]byte(kubernetesCA), time.Now()); err != nil {
 		return nil, fmt.Errorf("invalid Kubernetes trust for OpenBao: %w", err)
 	}
@@ -294,8 +298,12 @@ func foundationPlan(kubernetesCA string, profile kindPKIProfile) ([]baoRequest, 
 	for _, role := range profile.roles() {
 		auditRules = append(auditRules, foundationACLRule{path: FoundationKubernetesRolePrefix + "bao-" + role.name})
 	}
+	if nativeJobSigning {
+		role := nativeJobSigningRole()
+		writes = append(writes, foundationRoleWrites(role, []foundationACLRule{{path: nativeJobSigningPath}})...)
+	}
 	if profile == databaseKindPKIProfile {
-		writes = append(writes, databaseV2FoundationMaterials()...)
+		writes = append(writes, databaseV2FoundationMaterials(nativeJobSigning)...)
 		for _, reader := range databaseV2MaterialReaders {
 			auditRules = append(auditRules, foundationACLRule{path: reader.role.Path()})
 		}

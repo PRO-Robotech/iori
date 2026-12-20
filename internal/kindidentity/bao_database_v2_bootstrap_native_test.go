@@ -58,7 +58,7 @@ func TestOpenBaoNativeDatabaseV2BootstrapMaterials(t *testing.T) {
 		{FoundationKubernetesConfigPath, map[string]any{"kubernetes_host": kube.URL, "kubernetes_ca_cert": string(ca),
 			"token_reviewer_jwt": reviewer, "disable_local_ca_jwt": true, "disable_iss_validation": true}},
 	}
-	for _, write := range append(writes, databaseV2FoundationMaterials()...) {
+	for _, write := range append(writes, databaseV2FoundationMaterials(false)...) {
 		body, err := json.Marshal(write.data)
 		if err != nil {
 			t.Fatal(err)

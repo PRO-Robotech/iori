@@ -79,6 +79,10 @@ func OpenBaoPostStart(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	nativeJobSigning, err := ConfiguredNativeJobs()
+	if err != nil {
+		return err
+	}
 	host := os.Getenv("KUBERNETES_SERVICE_HOST")
 	addr, err := netip.ParseAddr(host)
 	if err != nil || addr.String() != host || !usableAPIAddress(addr) {
@@ -108,11 +112,17 @@ func OpenBaoPostStart(ctx context.Context) error {
 	bao.http.Timeout = 20 * time.Second
 	defer bao.http.CloseIdleConnections()
 	if err := bao.start(ctx, api, func() (initialSetup, error) {
+		if nativeJobSigning {
+			reservation, err := api.readPublicTrust(ctx, nativeJobSigningMap)
+			if err != nil || reservation.Immutable || len(reservation.Data) != 0 {
+				return nil, errors.New("OpenBao native Job signing requires its installed public reservation")
+			}
+		}
 		kubernetesCA, err := readProjected(caPath)
 		if err != nil {
 			return nil, errors.New("missing Kubernetes trust for OpenBao")
 		}
-		plan, err := foundationPlan(string(kubernetesCA), profile)
+		plan, err := installationFoundationPlan(string(kubernetesCA), profile, nativeJobSigning)
 		if err != nil {
 			return nil, err
 		}
@@ -123,6 +133,15 @@ func OpenBaoPostStart(ctx context.Context) error {
 		return func(ctx context.Context, token string) error {
 			if err := bao.configure(ctx, plan, token); err != nil {
 				return err
+			}
+			if nativeJobSigning {
+				material, err := bao.initializeNativeJobSigning(ctx, token)
+				if err != nil {
+					return err
+				}
+				if err := api.sealPublicTrust(ctx, nativeJobSigningMap, material, nil); err != nil {
+					return err
+				}
 			}
 			if profile == databaseKindPKIProfile {
 				if err := bao.configureDatabaseBindingAudit(ctx, token); err != nil {
@@ -156,6 +175,12 @@ func OpenBaoPostStart(ctx context.Context) error {
 		}, nil
 	}); err != nil {
 		return err
+	}
+	if nativeJobSigning {
+		publication, err := api.readPublicTrust(ctx, nativeJobSigningMap)
+		if err != nil || !validNativeJobSigningPublication(publication) {
+			return errors.New("OpenBao native Job signing was not published by this installation")
+		}
 	}
 	pki, err := api.readPublicTrust(ctx, trustManagerPublicMap)
 	if err != nil {

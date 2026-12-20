@@ -13,6 +13,16 @@ metadata:
   annotations:
     helm.sh/resource-policy: keep
 {{- end }}
+{{- if include "iori.openBaoNativeJobSigning" . }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: openbao-native-job-public
+  namespace: prt-openbao
+  annotations:
+    helm.sh/resource-policy: keep
+{{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
@@ -26,6 +36,9 @@ rules:
       - openbao-iori-jwt-bootstrap
       {{- if eq (.Values.certificateProfile | default "iori-base") "iori-database" }}
       - openbao-database-v2-public
+      {{- end }}
+      {{- if include "iori.openBaoNativeJobSigning" . }}
+      - openbao-native-job-public
       {{- end }}
     verbs: [get, patch]
 ---
