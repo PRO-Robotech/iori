@@ -49,6 +49,7 @@ type TerminalJobLineageReader struct {
 	webhook                string
 	creator, creatorUID    string
 	runs                   terminalJobJournal
+	nativeAdmission        bool
 	plans                  terminalJobPlanStore
 	audit                  terminalJobAudit
 	fenceAudit             *terminalJobFenceAudit
@@ -68,25 +69,44 @@ type TerminalJobPodIdentity struct {
 // native Job and birth of one terminal Pod. Runtime execution, applied
 // bindings, and complete inventory and drain require independent evidence.
 type TerminalJobLineage struct {
-	Ticket  jobledger.Ticket
-	Job     kubeobserve.JobObservation
-	Birth   kubeobserve.AdmittedPodProvenance
-	Profile *effectreadback.WorkloadPlan
-	Launch  *deploymentrender.ApprovedJobLaunch
+	Ticket          jobledger.Ticket
+	Job             kubeobserve.JobObservation
+	Birth           kubeobserve.AdmittedPodProvenance
+	CreatorUID      string
+	NativeAdmission *jobledger.PodAttemptCandidate
+	Profile         *effectreadback.WorkloadPlan
+	Launch          *deploymentrender.ApprovedJobLaunch
 }
 
 func NewTerminalJobLineageReader(cfg TerminalJobLineageConfig) (*TerminalJobLineageReader, error) {
+	return newTerminalJobLineageReader(cfg, false)
+}
+
+// NewNativeTerminalJobLineageReader uses the closed WAL Pod registration set
+// of the installed controller. Fence CREATE still needs its own Metadata audit.
+func NewNativeTerminalJobLineageReader(cfg TerminalJobLineageConfig) (*TerminalJobLineageReader, error) {
+	if cfg.Scope.InstallationID != "iori-mvp" || cfg.Scope.OwnerID != "native-jobs" || cfg.Scope.TargetID != "native-jobs" ||
+		cfg.ClusterID != "iori-kind" || cfg.Runtime.PodCreator != kubeobserve.NativeJobPodCreator ||
+		!jwsv1.ValidJTI(cfg.Runtime.PodCreatorUID) || cfg.Audit != nil || cfg.AuditWebhook != "" {
+		return nil, jobledger.ErrInvalid
+	}
+	return newTerminalJobLineageReader(cfg, true)
+}
+
+func newTerminalJobLineageReader(cfg TerminalJobLineageConfig, native bool) (*TerminalJobLineageReader, error) {
 	scope, kube, runtime := cfg.Scope, cfg.Kubernetes, cfg.Runtime
 	address := scope.Address
 	if !validAddress(address) || !jwsv1.ValidApplicationID(address.ApplicationID) || !jwsv1.ValidEnvironmentID(address.EnvironmentID) ||
 		!jwsv1.ValidID(scope.InstallationID) || !jwsv1.ValidID(scope.OwnerID) || !jwsv1.ValidID(scope.TargetID) ||
 		!dnsLabel.MatchString(cfg.ComponentID) || !jwsv1.ValidID(cfg.ClusterID) || !jwsv1.ValidID(string(kube.NamespaceUID)) ||
 		kube.Namespace != address.AccountID || kube.Deployment != nil || !maps.Equal(kube.MatchLabels, runtime.Labels) ||
-		!jwsv1.ValidID(runtime.PodCreatorUID) || cfg.Runs == nil || cfg.Plans == nil || cfg.Audit == nil {
+		!jwsv1.ValidID(runtime.PodCreatorUID) || cfg.Runs == nil || cfg.Plans == nil || (!native && cfg.Audit == nil) {
 		return nil, jobledger.ErrInvalid
 	}
-	if _, err := kubeobserve.NewMetadataPodCreateSelector(cfg.AuditWebhook, address.AccountID, runtime.PodCreator); err != nil {
-		return nil, jobledger.ErrInvalid
+	if !native {
+		if _, err := kubeobserve.NewMetadataPodCreateSelector(cfg.AuditWebhook, address.AccountID, runtime.PodCreator); err != nil {
+			return nil, jobledger.ErrInvalid
+		}
 	}
 	verifier, err := deploymentrender.NewSealedJobPodVerifier(runtime)
 	if err != nil {
@@ -112,7 +132,7 @@ func NewTerminalJobLineageReader(cfg TerminalJobLineageConfig) (*TerminalJobLine
 	return &TerminalJobLineageReader{
 		scope: scope, componentID: cfg.ComponentID, clusterID: cfg.ClusterID, namespaceUID: kube.NamespaceUID,
 		webhook: cfg.AuditWebhook, creator: runtime.PodCreator, creatorUID: runtime.PodCreatorUID,
-		runs: cfg.Runs, plans: cfg.Plans, audit: cfg.Audit, fenceAudit: fenceAudit, jobs: jobs, pods: pods, verifier: verifier,
+		runs: cfg.Runs, nativeAdmission: native, plans: cfg.Plans, audit: cfg.Audit, fenceAudit: fenceAudit, jobs: jobs, pods: pods, verifier: verifier,
 	}, nil
 }
 
@@ -123,7 +143,7 @@ func NewTerminalJobLineageReader(cfg TerminalJobLineageConfig) (*TerminalJobLine
 func (r *TerminalJobLineageReader) Observe(ctx context.Context, ticket jobledger.Ticket, physical jobledger.Physical,
 	observation kubeobserve.JobObservation, pod TerminalJobPodIdentity,
 ) (*TerminalJobLineage, error) {
-	if r == nil || r.jobs == nil || ctx == nil || ctx.Err() != nil {
+	if r == nil || r.nativeAdmission || r.jobs == nil || ctx == nil || ctx.Err() != nil {
 		return nil, jobledger.ErrUnavailable
 	}
 	if pod.Name == "" || !jwsv1.ValidJTI(string(pod.UID)) || string(pod.UID) == physical.UID ||
@@ -134,7 +154,7 @@ func (r *TerminalJobLineageReader) Observe(ctx context.Context, ticket jobledger
 	if err != nil {
 		return nil, err
 	}
-	lineage, err := r.verifyTerminalPod(ctx, ticket, job, pod)
+	lineage, err := r.verifyTerminalPod(ctx, ticket, job, pod, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -180,7 +200,7 @@ func (r *TerminalJobLineageReader) openTerminalJob(ctx context.Context, ticket j
 }
 
 func (r *TerminalJobLineageReader) verifyTerminalPod(ctx context.Context, ticket jobledger.Ticket,
-	job kubeobserve.JobObservation, pod TerminalJobPodIdentity,
+	job kubeobserve.JobObservation, pod TerminalJobPodIdentity, registered *jobledger.PodAttemptCandidate,
 ) (*TerminalJobLineage, error) {
 	gate := jobledger.Gate{Scope: ticket.Scope, Pair: ticket.Pair, ControllerID: ticket.ControllerID, Open: true}
 	selection := workloadplans.JobPlanSelection{Gate: gate, Key: ticket.Key}
@@ -200,6 +220,25 @@ func (r *TerminalJobLineageReader) verifyTerminalPod(ctx context.Context, ticket
 	if err != nil {
 		return nil, jobledger.ErrUnavailable
 	}
+	if registered != nil {
+		if !r.nativeAdmission || registered.PodName != pod.Name || registered.PodUID != string(pod.UID) ||
+			registered.CreatorName != r.creator || registered.CreatorUID != r.creatorUID || !jwsv1.ValidJTI(registered.AdmissionUID) {
+			return nil, jobledger.ErrUnavailable
+		}
+		birth, err := r.pods.VerifyRegisteredTerminalJobLaunch(ctx, kubeobserve.PodProvenanceQuery{
+			Name: pod.Name, UID: pod.UID, ResourceVersion: pod.ResourceVersion, ServiceAccountName: ticket.Scope.Address.ApplicationID,
+			ServiceAccountUID: kubeobserve.UID(profile.ServiceAccountUID), FinalCreateDigest: registered.ShapeDigest,
+			Owner: kubeobserve.OwnerReference{APIVersion: "batch/v1", Kind: "Job", Name: job.Name, UID: job.UID, Controller: true},
+		}, launch.VerifyPod)
+		if err != nil {
+			return nil, jobledger.ErrUnavailable
+		}
+		return &TerminalJobLineage{Ticket: ticket, Job: job, Birth: kubeobserve.AdmittedPodProvenance{PodProvenance: birth},
+			CreatorUID: r.creatorUID, NativeAdmission: registered, Profile: profile, Launch: launch}, nil
+	}
+	if r.audit == nil {
+		return nil, jobledger.ErrUnavailable
+	}
 	event, err := r.audit.ReadPodCreateAudit(ctx, pod.UID)
 	defer clear(event)
 	if err != nil || len(event) == 0 || ctx.Err() != nil {
@@ -216,7 +255,7 @@ func (r *TerminalJobLineageReader) verifyTerminalPod(ctx context.Context, ticket
 	if err != nil {
 		return nil, jobledger.ErrUnavailable
 	}
-	return &TerminalJobLineage{Ticket: ticket, Job: job, Birth: birth, Profile: profile, Launch: launch}, nil
+	return &TerminalJobLineage{Ticket: ticket, Job: job, Birth: birth, CreatorUID: r.creatorUID, Profile: profile, Launch: launch}, nil
 }
 
 func (r *TerminalJobLineageReader) readEnrolled(ctx context.Context, ticket jobledger.Ticket, physical jobledger.Physical) (jobledger.Entry, bool) {

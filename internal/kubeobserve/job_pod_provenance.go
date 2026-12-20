@@ -56,6 +56,23 @@ type RegisteredTerminalJobPodQuery struct {
 func (r *PodProvenanceReader) VerifyRegisteredJobLaunch(ctx context.Context, query PodProvenanceQuery,
 	verify func(json.RawMessage) error,
 ) (PodProvenance, error) {
+	return r.verifyRegisteredJobLaunch(ctx, query, verify, false)
+}
+
+// VerifyRegisteredTerminalJobLaunch verifies the final CREATE seal from the
+// Job's WAL registration against one retained terminal Pod resource version.
+func (r *PodProvenanceReader) VerifyRegisteredTerminalJobLaunch(ctx context.Context, query PodProvenanceQuery,
+	verify func(json.RawMessage) error,
+) (PodProvenance, error) {
+	if !validVersion(query.ResourceVersion) {
+		return PodProvenance{}, ErrInvalidPodProvenanceQuery
+	}
+	return r.verifyRegisteredJobLaunch(ctx, query, verify, true)
+}
+
+func (r *PodProvenanceReader) verifyRegisteredJobLaunch(ctx context.Context, query PodProvenanceQuery,
+	verify func(json.RawMessage) error, terminal bool,
+) (PodProvenance, error) {
 	if r == nil || r.http == nil {
 		return PodProvenance{}, ErrInvalidConfig
 	}
@@ -65,8 +82,12 @@ func (r *PodProvenanceReader) VerifyRegisteredJobLaunch(ctx context.Context, que
 		owner.UID == query.UID || query.FinalCreateDigest == "" || verify == nil {
 		return PodProvenance{}, ErrInvalidPodProvenanceQuery
 	}
-	return r.readProvenance(ctx, query, verify, &podReadCheck{controller: func(pod Pod) (OwnerReference, bool) {
-		if pod.Phase != PodPending && pod.Phase != PodRunning {
+	return r.readProvenance(ctx, query, verify, &podReadCheck{terminalJob: terminal, controller: func(pod Pod) (OwnerReference, bool) {
+		phaseMatches := pod.Phase == PodPending || pod.Phase == PodRunning
+		if terminal {
+			phaseMatches = pod.Phase == PodSucceeded || pod.Phase == PodFailed
+		}
+		if !phaseMatches {
 			return OwnerReference{}, false
 		}
 		ref, ok := jobPodController(pod, owner.Name)

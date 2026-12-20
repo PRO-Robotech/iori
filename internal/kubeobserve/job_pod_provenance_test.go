@@ -414,6 +414,61 @@ func TestVerifyRegisteredTerminalJobPodPinsPersistedIdentityAndCreateSeal(t *tes
 	}
 }
 
+func TestVerifyRegisteredTerminalJobLaunchPinsServiceAccountAndFinalShape(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		index int
+		edit  func(string) string
+		count int
+		want  error
+	}{
+		{name: "sealed terminal launch", count: 5},
+		{name: "replacement ServiceAccount after Pod observation", index: 3, count: 4, want: ErrPodProvenanceMismatch,
+			edit: func(body string) string {
+				return strings.Replace(body, "50810390-d492-40a3-afed-bce8eb66bb17", jobProvenanceOtherUID, 1)
+			}},
+		{name: "same UID but pending", index: 2, count: 3, want: ErrPodProvenanceMismatch,
+			edit: func(body string) string { return strings.Replace(body, `"phase":"Succeeded"`, `"phase":"Pending"`, 1) }},
+		{name: "another Pod resource version", index: 2, count: 3, want: ErrPodProvenanceMismatch,
+			edit: func(body string) string {
+				return strings.Replace(body, `"resourceVersion":"40"`, `"resourceVersion":"41"`, 1)
+			}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			launch, responses, _ := admittedJobPodFixture(t)
+			seal, err := admittedJobCreateDigest(responses[2].body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			const serviceAccountUID = "50810390-d492-40a3-afed-bce8eb66bb17"
+			for _, index := range []int{1, 3} {
+				responses[index].body = strings.Replace(responses[index].body, string(launch.ServiceAccountUID), serviceAccountUID, 1)
+			}
+			mutateJobFixture(t, &responses[2].body, jobTrackingMetadata, "")
+			mutateJobFixture(t, &responses[2].body, `"phase":"Pending"`, `"phase":"Succeeded"`)
+			if tc.edit != nil {
+				responses[tc.index].body = tc.edit(responses[tc.index].body)
+			}
+			reader, calls := provenanceReaderFixture(t, responses[:tc.count], nil)
+			query := PodProvenanceQuery{Name: launch.Name, UID: launch.UID, ResourceVersion: launch.ResourceVersion,
+				ServiceAccountName: launch.ServiceAccountName, ServiceAccountUID: serviceAccountUID, FinalCreateDigest: seal,
+				Owner: OwnerReference{APIVersion: "batch/v1", Kind: "Job", Name: launch.JobName, UID: jobProvenanceUID, Controller: true}}
+			verified := false
+			got, err := reader.VerifyRegisteredTerminalJobLaunch(t.Context(), query, func(json.RawMessage) error {
+				verified = true
+				return nil
+			})
+			if !errors.Is(err, tc.want) || int(calls.Load()) != tc.count {
+				t.Fatalf("registered terminal launch returned %v after %d calls, want %v after %d", err, calls.Load(), tc.want, tc.count)
+			}
+			if err == nil && (!verified || got.Pod.UID != launch.UID || got.Pod.Phase != PodSucceeded ||
+				got.ServiceAccountUID != serviceAccountUID || got.TemplateDigest != seal || got.Controller != query.Owner) {
+				t.Fatal("registered terminal launch did not confirm the exact approved Pod")
+			}
+		})
+	}
+}
+
 func admittedJobPodFixture(t *testing.T) (JobPodProvenanceQuery, []provenanceResponse, string) {
 	t.Helper()
 	base, responses, event := admittedPodFixture(t)

@@ -35,6 +35,7 @@ func (f issuanceConfirmerFunc) ConfirmReceipt(ctx context.Context, lookup jobiss
 }
 
 func TestConfirmTerminalJobPrepareRequiresNodeAndOriginalPlan(t *testing.T) {
+	const admissionUID = "9c15feb1-0e0f-407d-b145-843cb2130744"
 	ticket, approved, _, platform := terminalApprovalFixture(t)
 	profile, _, err := approved.DecodeDeliveryProfile()
 	if err != nil {
@@ -93,9 +94,19 @@ func TestConfirmTerminalJobPrepareRequiresNodeAndOriginalPlan(t *testing.T) {
 		alterStop       func(*kubeobserve.JobPodCgroupStopSample)
 		stopUnavailable bool
 		withoutStop     bool
+		nativeAdmission bool
 		wantRead        bool
 	}{
 		{name: "verified exact issuance", wantRead: true},
+		{name: "native Prepare is keyed by the validating admission", nativeAdmission: true, wantRead: true},
+		{name: "native admission cannot also claim a Metadata audit ID", nativeAdmission: true,
+			alter: func(l *TerminalJobLineage, _ *kubeobserve.TerminalContainerExec, _ *jobissuance.Receipt) {
+				l.Birth.AuditID = terminalAuditID
+			}},
+		{name: "native admission for another Pod", nativeAdmission: true,
+			alter: func(l *TerminalJobLineage, _ *kubeobserve.TerminalContainerExec, _ *jobissuance.Receipt) {
+				l.NativeAdmission.PodUID = nativeTemplateJobUID
+			}},
 		{name: "issuance profile without a stop reader", wantRead: true, withoutStop: true},
 		{name: "no recorded stop", wantRead: true, stopUnavailable: true},
 		{name: "stop journal belongs to another node incarnation", wantRead: true, alterStop: func(s *kubeobserve.JobPodCgroupStopSample) {
@@ -161,6 +172,16 @@ func TestConfirmTerminalJobPrepareRequiresNodeAndOriginalPlan(t *testing.T) {
 				Profile: profile, Launch: launch,
 			}
 			lineage.Birth.Pod.ContainerStatuses = append([]kubeobserve.ContainerStatus(nil), pod.ContainerStatuses...)
+			wantAuthorizationID := terminalAuditID
+			if test.nativeAdmission {
+				lineage.Birth.AuditID = ""
+				lineage.Birth.TemplateDigest = testManifest
+				lineage.CreatorUID = "d4855fe8-3faa-4abd-8cf1-995eb8207af0"
+				lineage.NativeAdmission = &jobledger.PodAttemptCandidate{PodUID: string(pod.UID), PodName: pod.Name,
+					ShapeDigest: testManifest, AdmissionUID: admissionUID, CreatorName: kubeobserve.NativeJobPodCreator,
+					CreatorUID: lineage.CreatorUID}
+				wantAuthorizationID = admissionUID
+			}
 			proof := kubeobserve.TerminalContainerExec{
 				JobUID: nativeTemplateJobUID, Birth: kubeobserve.ManifestBirth{Key: key, ManifestDigest: launch.ManifestDigest,
 					ImageReference: native.RequestedImage, ConfigDigest: native.ConfigDigest, ContainerCreatedAt: createdAt,
@@ -189,7 +210,7 @@ func TestConfirmTerminalJobPrepareRequiresNodeAndOriginalPlan(t *testing.T) {
 				return proof, nil
 			})
 			receipts := issuanceConfirmerFunc(func(_ context.Context, q jobissuance.ReceiptLookup) (jobissuance.Receipt, error) {
-				if !test.wantRead || q.Marker != marker || q.Pod != marker.Pod || q.AuditID != terminalAuditID ||
+				if !test.wantRead || q.Marker != marker || q.Pod != marker.Pod || q.AuditID != wantAuthorizationID ||
 					q.Job.UID != nativeTemplateJobUID || q.Job.RunKey != ticket.Key.RunKey || q.Bindings == nil {
 					t.Fatal("did not use the independently bound original issued attempt")
 				}

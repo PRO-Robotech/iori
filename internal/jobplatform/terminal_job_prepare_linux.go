@@ -9,6 +9,7 @@ import (
 
 	"github.com/PRO-Robotech/iori/internal/jobissuance"
 	"github.com/PRO-Robotech/iori/internal/jobledger"
+	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
 	"github.com/PRO-Robotech/iori/internal/statusevidence"
 	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
@@ -96,6 +97,20 @@ func (v *TerminalJobPrepareVerifier) Confirm(ctx context.Context, lineage *Termi
 		marker.Pod != expectedPod || !workloaddelivery.ValidMaterialDigest(marker.ReceiptDigest) {
 		return TerminalJobPrepareConfirmation{}, jobledger.ErrUnavailable
 	}
+	authorizationID := lineage.Birth.AuditID
+	if enrolled := lineage.NativeAdmission; enrolled != nil {
+		if authorizationID != "" || enrolled.PodUID != string(pod.UID) || enrolled.PodName != pod.Name ||
+			enrolled.ShapeDigest != lineage.Birth.TemplateDigest || enrolled.CreatorUID != lineage.CreatorUID ||
+			enrolled.CreatorName != kubeobserve.NativeJobPodCreator {
+			return TerminalJobPrepareConfirmation{}, jobledger.ErrUnavailable
+		}
+		// Native Prepare records the validating AdmissionReview UID in the
+		// receipt. The Metadata audit ID belongs to the external audit path.
+		authorizationID = enrolled.AdmissionUID
+	}
+	if !jwsv1.ValidJTI(authorizationID) {
+		return TerminalJobPrepareConfirmation{}, jobledger.ErrUnavailable
+	}
 	receipt, err := v.receipts.ConfirmReceipt(ctx, jobissuance.ReceiptLookup{
 		Scope: scope, Marker: marker, Pod: expectedPod,
 		Job: workloadgrant.JobProvenance{
@@ -103,7 +118,7 @@ func (v *TerminalJobPrepareVerifier) Confirm(ctx context.Context, lineage *Termi
 			RunKey: ticket.Key.RunKey, DefinitionDigest: ticket.DefinitionDigest, ChangeDigest: ticket.ChangeDigest,
 			Name: ticket.Slot.Name, UID: string(lineage.Job.UID),
 		},
-		AuditID: lineage.Birth.AuditID, ACLDigest: profile.ACLDigest,
+		AuditID: authorizationID, ACLDigest: profile.ACLDigest,
 		ProtectedTargetsDigest: ticket.Pair.TargetsDigest, Bindings: bindings,
 	})
 	if err != nil || ctx.Err() != nil || receipt.Digest != marker.ReceiptDigest ||

@@ -31,6 +31,36 @@ type TerminalJobPodInventory struct {
 func (r *TerminalJobLineageReader) ObserveInventory(ctx context.Context, ticket jobledger.Ticket, physical jobledger.Physical,
 	observation kubeobserve.JobObservation,
 ) (*TerminalJobPodInventory, error) {
+	if r == nil || r.nativeAdmission {
+		return nil, jobledger.ErrUnavailable
+	}
+	return r.observeInventory(ctx, ticket, physical, observation, nil)
+}
+
+func (r *TerminalJobLineageReader) CheckNativeTerminalJob(ctx context.Context, ticket jobledger.Ticket,
+	physical jobledger.Physical, observation kubeobserve.JobObservation,
+) error {
+	if r == nil || !r.nativeAdmission {
+		return jobledger.ErrUnavailable
+	}
+	_, _, err := r.openTerminalJob(ctx, ticket, physical, observation)
+	return err
+}
+
+// ObserveNativeInventory binds both complete Kubernetes Pod snapshots to the
+// one candidate in the Job's WAL-confirmed, closed admission set.
+func (r *TerminalJobLineageReader) ObserveNativeInventory(ctx context.Context, ticket jobledger.Ticket, physical jobledger.Physical,
+	observation kubeobserve.JobObservation, cut jobledger.PodAdmissionCut,
+) (*TerminalJobPodInventory, error) {
+	if r == nil || !r.nativeAdmission || !nativeTerminalCut(cut, ticket, physical) {
+		return nil, jobledger.ErrUnavailable
+	}
+	return r.observeInventory(ctx, ticket, physical, observation, &cut.Candidates[0])
+}
+
+func (r *TerminalJobLineageReader) observeInventory(ctx context.Context, ticket jobledger.Ticket, physical jobledger.Physical,
+	observation kubeobserve.JobObservation, registered *jobledger.PodAttemptCandidate,
+) (*TerminalJobPodInventory, error) {
 	entry, job, err := r.openTerminalJob(ctx, ticket, physical, observation)
 	if err != nil {
 		return nil, err
@@ -47,7 +77,7 @@ func (r *TerminalJobLineageReader) ObserveInventory(ctx context.Context, ticket 
 	if !ok {
 		return nil, jobledger.ErrUnavailable
 	}
-	lineage, err := r.verifyTerminalPod(ctx, ticket, job, pod)
+	lineage, err := r.verifyTerminalPod(ctx, ticket, job, pod, registered)
 	if err != nil || lineage.Birth.Pod.Phase != phase ||
 		(entry.Admission.Trusted() && (!entry.HasTrustedAdmission() || entry.Admission.ManifestDigest != lineage.Launch.ManifestDigest)) {
 		return nil, jobledger.ErrUnavailable
@@ -78,6 +108,12 @@ func (r *TerminalJobLineageReader) ObserveInventory(ctx context.Context, ticket 
 	lineage.Job = latest
 	return &TerminalJobPodInventory{OpeningPodListVersion: opening.ResourceVersion, ClosingPodListVersion: closing.ResourceVersion,
 		FenceClaimed: entry.FenceClaimed, FenceDispatch: fenceDispatch, Lineage: lineage}, nil
+}
+
+func nativeTerminalCut(cut jobledger.PodAdmissionCut, ticket jobledger.Ticket, physical jobledger.Physical) bool {
+	return cut.Job.Ticket == ticket && cut.Job.JobUID == physical.UID && jwsv1.ValidJTI(cut.Job.ActivationID) &&
+		sha256Pattern.MatchString(cut.Job.ProfileDigest) && len(cut.Candidates) == 1 &&
+		!cut.PreregisteredAt.IsZero() && !cut.ClosedAt.Before(cut.PreregisteredAt)
 }
 
 func singleTerminalJobPodPhase(job kubeobserve.JobObservation) kubeobserve.PodPhase {

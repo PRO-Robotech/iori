@@ -12,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
+	"github.com/PRO-Robotech/iori/internal/kubeobserve"
 )
 
 const maxPostgresPodAttempts = 1024
@@ -130,19 +131,46 @@ func (s *Postgres) RegisterPodAttempt(ctx context.Context, job PodAdmissionJob, 
 // exact current settlement gate is locked for the duration of the change.
 // Retirement allows replay of an existing cut and prevents its first seal.
 func (s *Postgres) ClosePodAdmission(ctx context.Context, gate Gate, job PodAdmissionJob) (PodAdmissionCut, error) {
-	if !gate.valid() || !job.valid() || gate.Scope != job.Ticket.Scope {
+	if !job.valid() {
 		return PodAdmissionCut{}, ErrInvalid
 	}
-	if !settlementEpochAllows(gate, job.Ticket) {
+	return s.closePodAdmission(ctx, gate, job)
+}
+
+// CloseNativePodAdmission uses the installation profile attached to the run's
+// original reservation. The caller must independently authorize settlement
+// for this exact physical Job, as with ClosePodAdmission.
+func (s *Postgres) CloseNativePodAdmission(ctx context.Context, gate Gate, ticket Ticket, jobUID string) (PodAdmissionCut, error) {
+	if !ticket.valid() || !jwsv1.ValidJTI(jobUID) || ticket.Scope.InstallationID != "iori-mvp" ||
+		ticket.Scope.OwnerID != "native-jobs" || ticket.Scope.TargetID != "native-jobs" || ticket.Slot.ClusterID != "iori-kind" ||
+		ticket.Slot.Name != JobName(ticket.Key) || !jwsv1.ValidJTI(ticket.Slot.NamespaceUID) {
+		return PodAdmissionCut{}, ErrInvalid
+	}
+	return s.closePodAdmission(ctx, gate, PodAdmissionJob{Ticket: ticket, JobUID: jobUID})
+}
+
+func (s *Postgres) closePodAdmission(ctx context.Context, gate Gate, requested PodAdmissionJob) (PodAdmissionCut, error) {
+	if !gate.valid() || gate.Scope != requested.Ticket.Scope {
+		return PodAdmissionCut{}, ErrInvalid
+	}
+	if !settlementEpochAllows(gate, requested.Ticket) {
 		return PodAdmissionCut{}, ErrStale
 	}
-	if !s.podAdmissionVerified {
+	if s == nil || !s.podAdmissionVerified || ctx == nil || ctx.Err() != nil {
 		return PodAdmissionCut{}, ErrUnavailable
 	}
 	var cut PodAdmissionCut
 	err := s.transaction(ctx, pgx.ReadWrite, func(tx pgx.Tx) error {
 		if err := lockCurrentSettlementGate(ctx, tx, gate); err != nil {
 			return err
+		}
+		job := requested
+		if job.ActivationID == "" {
+			var err error
+			job, err = readNativePodAdmissionJob(ctx, tx, requested)
+			if err != nil {
+				return err
+			}
 		}
 		lifetime, err := lockPodAdmissionLifetime(ctx, tx, job)
 		if err != nil {
@@ -185,6 +213,32 @@ func (s *Postgres) ClosePodAdmission(ctx context.Context, gate Gate, job PodAdmi
 		return PodAdmissionCut{}, err
 	}
 	return cut, nil
+}
+
+// Read the historical activation by the full run key under the same
+// settlement lock that protects the cut. Only a preregistered lifetime is
+// eligible, including after a subsequent activation has replaced it.
+func readNativePodAdmissionJob(ctx context.Context, tx pgx.Tx, job PodAdmissionJob) (PodAdmissionJob, error) {
+	const query = `SELECT activation.activation_id::text, activation.profile_digest, activation.creator_uid
+		FROM iori_job_ledger.pod_admission_lifetimes AS lifetime
+		JOIN iori_job_ledger.pod_admission_activations AS activation USING (activation_id)
+		WHERE (lifetime.installation_id, lifetime.environment_id, lifetime.component_id, lifetime.run_key) = ($1, $2, $3, $4)
+			AND activation.installation_id = $1 AND activation.cluster_id = $5
+			AND activation.object_namespace = $6 AND activation.namespace_uid = $7 AND activation.creator_name = $8`
+	slot := job.Ticket.Slot
+	args := append(postgresRunKeyArgs(job.Ticket.Key), slot.ClusterID, slot.Namespace, slot.NamespaceUID, kubeobserve.NativeJobPodCreator)
+	var creatorUID string
+	err := tx.QueryRow(ctx, query, args...).Scan(&job.ActivationID, &job.ProfileDigest, &creatorUID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return PodAdmissionJob{}, ErrUnavailable
+	}
+	if err != nil {
+		return PodAdmissionJob{}, err
+	}
+	if !job.valid() || !jwsv1.ValidJTI(creatorUID) {
+		return PodAdmissionJob{}, ErrUnavailable
+	}
+	return job, nil
 }
 
 type podAdmissionLifetime struct {
