@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"mime"
 	"net/http"
 	"strings"
@@ -179,14 +180,23 @@ func OpenOpenBaoBindingLeaseOwner(ctx context.Context, path string) (*http.Serve
 	if err != nil {
 		return nil, nil, err
 	}
-	startup, cancel := context.WithTimeout(ctx, 8*time.Second)
-	defer cancel()
-	signer, err := dborderowner.OpenOpenBaoBindingLeaseSigner(startup, database, wal, seed)
-	if err != nil {
-		return nil, nil, err
-	}
-	if err := signer.ConfirmReadiness(startup); err != nil {
-		signer.Close()
+	var signer *dborderowner.OpenBaoBindingLeaseSigner
+	if err := waitForBindingLeaseRegistry(ctx, func(attempt context.Context) error {
+		candidate, err := dborderowner.OpenOpenBaoBindingLeaseSigner(attempt, database, wal, seed)
+		if err != nil {
+			return err
+		}
+		if err := candidate.ConfirmReadiness(attempt); err != nil {
+			candidate.Close()
+			return err
+		}
+		if err := attempt.Err(); err != nil {
+			candidate.Close()
+			return err
+		}
+		signer = candidate
+		return nil
+	}); err != nil {
 		return nil, nil, err
 	}
 	metadata := openBaoBindingLeaseHandler(cfg.InstallationID, bindingCallers, timeout, signer.Sign)
@@ -200,6 +210,33 @@ func OpenOpenBaoBindingLeaseOwner(ctx context.Context, path string) (*http.Serve
 	}
 	server.Handler = openBaoBindingLeaseRoutes(metadata, data)
 	return server, signer.Close, nil
+}
+
+// PostgreSQL and the signer start in the same Helm release. The proxy
+// publishes WAL admission before opening the signer's SQL path. Retry the
+// read-only registry probe, never a signing operation or a policy denial.
+func waitForBindingLeaseRegistry(ctx context.Context, probe func(context.Context) error) error {
+	startup, stop := context.WithTimeout(ctx, 4*time.Minute)
+	defer stop()
+	for attempts := 1; ; attempts++ {
+		if err := startup.Err(); err != nil {
+			return err
+		}
+		attempt, cancel := context.WithTimeout(startup, 8*time.Second)
+		err := probe(attempt)
+		cancel()
+		if err == nil || !errors.Is(err, dborderowner.ErrUnavailable) {
+			return err
+		}
+		if attempts == 1 || attempts%10 == 0 {
+			slog.Info("Waiting for the binding lease registry and WAL admission", "attempt", attempts)
+		}
+		select {
+		case <-startup.Done():
+			return startup.Err()
+		case <-time.After(2 * time.Second):
+		}
+	}
 }
 
 func openBaoBindingLeaseListener(listen ControllerListener, peers []referencemeta.DatabaseOwnerPeer, dataCAFile string, timeout time.Duration) (*http.Server, error) {

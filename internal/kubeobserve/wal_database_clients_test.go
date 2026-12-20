@@ -182,6 +182,8 @@ func TestMigrationIssuerSQLRequiresPinnedNamespaceAndPublishedWAL(t *testing.T) 
 
 func TestKindDatabaseClientLabels(t *testing.T) {
 	combined := fullKindDatabaseClients()
+	signer := map[string]string{"app.kubernetes.io/name": "iori-openbao-binding-lease", "app.kubernetes.io/instance": "iori"}
+	foreign := map[string]string{"app.kubernetes.io/name": "iori-openbao-binding-lease", "app.kubernetes.io/instance": "other"}
 	eighth := map[string]string{"app.kubernetes.io/name": "eighth", "app.kubernetes.io/instance": "eighth"}
 	for _, tc := range []struct {
 		name    string
@@ -189,6 +191,12 @@ func TestKindDatabaseClientLabels(t *testing.T) {
 		want    bool
 	}{
 		{"all seven installed clients", combined, true},
+		{"exact lease after all clients", append(fullKindDatabaseClients(), signer), true},
+		{"lease in a smaller installation", []map[string]string{combined[0], signer}, true},
+		{"unrelated release", []map[string]string{combined[0], foreign}, false},
+		{"lease duplicated", []map[string]string{combined[0], signer, signer}, false},
+		{"signer alone", []map[string]string{signer}, false},
+		{"eight ordinary clients and signer", append(fullKindDatabaseClients(), eighth, signer), false},
 		{"eight distinct clients", append(fullKindDatabaseClients(), eighth), false},
 		{"duplicate client within the limit", []map[string]string{combined[0], combined[1], combined[1]}, false},
 		{"missing API selector", combined[1:], false},

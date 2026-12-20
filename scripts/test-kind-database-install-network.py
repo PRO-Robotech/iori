@@ -320,6 +320,24 @@ class KindDatabaseInstallNetworkTests(cnpg.KindCNPGChartTests):
                             for check in client_admission))
         client_config = json.loads(iori["ConfigMap", "iori-postgres-clients"]["data"]["config.json"])
         self.assertTrue(client_config["qualificationCapture"])
+        # NetworkPolicy ingress is additive. Even a different policy allowing
+        # a single client makes the initial WAL inventory invalid.
+        for role in ("primary", "replica"):
+            member = postgres_labels | {"cnpg.io/podRole": "instance", "cnpg.io/instanceRole": role}
+            opening = {name for (kind, name), policy in iori.items()
+                       if kind == "NetworkPolicy" and policy["spec"].get("ingress")
+                       and "Ingress" in policy["spec"].get("policyTypes", ["Ingress"])
+                       and selects(policy["spec"]["podSelector"], member)}
+            self.assertEqual(opening, {"iori-wal-genesis-fence"})
+        signer = {"app.kubernetes.io/name": lease, "app.kubernetes.io/instance": "iori"}
+        self.assertTrue(selects({"matchLabels": signer}, labels(iori["Deployment", lease])))
+        self.assertFalse(permits_pod(iori["NetworkPolicy", "iori-wal-genesis-fence"], "ingress",
+                                    "prt-iori", "prt-iori", signer, 5432))
+        self.assertEqual(client_config["clients"][-1], signer)
+        self.assertEqual(client_config["clients"].count(signer), 1)
+        self.assertTrue(any(json.dumps(signer, sort_keys=True, separators=(",", ":")) in check["expression"]
+                            for check in client_admission))
+        self.assertTrue(permits_pod(iori["NetworkPolicy", lease], "egress", "prt-iori", "prt-iori", postgres_labels, 5432))
 
         for policy in (capture_policy, platform_policy, proxy_policy, controller_policy):
             self.assertTrue(any({"ipBlock": {"cidr": f"{address}/32"}} in rule.get("to", []) and

@@ -366,6 +366,7 @@ spec:
       ports:
         - {protocol: UDP, port: 53}
         - {protocol: TCP, port: 53}
+{{- if not $unifiedLease }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -382,6 +383,7 @@ spec:
             matchLabels: {{ $podSelector | toYaml | nindent 14 }}
       ports:
         - {protocol: TCP, port: 5432}
+{{- end }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -473,7 +475,7 @@ spec:
             tcpSocket: {port: https}
             periodSeconds: 2
             timeoutSeconds: 1
-            failureThreshold: 30
+            failureThreshold: {{ ternary 150 30 (not (empty $unifiedLease)) }}
           readinessProbe:
             tcpSocket: {port: https}
             periodSeconds: 5

@@ -164,11 +164,22 @@ func (c KindDatabaseClientsConfig) verifyPublished(ctx context.Context) error {
 }
 
 func validKindDatabaseClientLabels(clients []map[string]string) bool {
-	if len(clients) == 0 || len(clients) > maxKindDatabaseClients ||
+	// A unified database installation may add exactly one signer after
+	// the ordinary client list. Do not admit an arbitrary eighth selector.
+	ordinary := len(clients)
+	if ordinary > 0 && maps.Equal(clients[ordinary-1], map[string]string{
+		"app.kubernetes.io/name": "iori-openbao-binding-lease", "app.kubernetes.io/instance": "iori",
+	}) {
+		ordinary--
+	}
+	if ordinary == 0 || ordinary > maxKindDatabaseClients ||
 		!maps.Equal(clients[0], map[string]string{"app.kubernetes.io/name": "iori-api", "app.kubernetes.io/instance": "iori-api"}) {
 		return false
 	}
 	for i, labels := range clients {
+		if labels["app.kubernetes.io/name"] == "iori-openbao-binding-lease" && i != ordinary {
+			return false
+		}
 		if _, ok := equalitySelector(labels); !ok {
 			return false
 		}

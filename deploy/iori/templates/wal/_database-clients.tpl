@@ -28,6 +28,10 @@ true
 {{- if and (include "iori.vaultProjectionProofInProxy" .) (not (hasKey $callers "projectionProof")) -}}
   {{- $clients = append $clients (include "iori.vaultProjectionPeerLabels" (dict "root" . "mode" "proof") | fromJson) -}}
 {{- end -}}
+{{- if and (include "iori.kindUnifiedWALInstallation" .) (.Values.openBaoBindingLease | default dict).enabled -}}
+  {{- /* The signer must remain isolated from PostgreSQL until WAL admission. */ -}}
+  {{- $clients = append $clients (dict "app.kubernetes.io/name" "iori-openbao-binding-lease" "app.kubernetes.io/instance" .Release.Name) -}}
+{{- end -}}
 {{- $clients | toJson -}}
 {{- end -}}
 
