@@ -150,8 +150,22 @@ index 5ea9ed3ff85d1a14479a382690351cafdd941f1e..0e2f82f8e2c536af85f29ce2949dbb57
    {{- fail "Kind requires the Kaname publication image with the approved digest" -}}
  {{- end -}}
  {{- $_ := set $bindings "kaname.image" $release.kanameImage -}}
+diff --git a/deploy/iori/templates/_openbao-agent.tpl b/deploy/iori/templates/_openbao-agent.tpl
+index c0093390ecbb745758bfae747a605937b28d5492..8dcd2e933235017596b18c7f6f13f4cb5f5c2a4a 100644
+--- a/deploy/iori/templates/_openbao-agent.tpl
++++ b/deploy/iori/templates/_openbao-agent.tpl
+@@ -67,6 +67,9 @@ template_config {
+ {{ range $path, $file := .keys }}
+ {{- $key := printf "platform-secrets/data/prt-iori/%s" $path }}
+ {{- $decode := `{{ $raw := base64Decode .Data.data.value }}{{ if or (ne (len $raw) 32) (ne (base64Encode $raw) .Data.data.value) }}{{ sprig_fail "expected canonical base64 for a 32-byte platform key" }}{{ end }}{{ $raw }}` }}
++{{- if eq $path "native-jobs/job-owner-seed/v1" }}
++  {{- $decode = print `{{ if or (ne (printf "%v" .Data.metadata.version) "1") .Data.metadata.destroyed .Data.metadata.deletion_time }}{{ sprig_fail "invalid native Job signing material version" }}{{ end }}` $decode }}
++{{- end }}
+ template {
+   destination = {{ printf "%s/%s" $mount $file | quote }}
+   contents = {{ printf "{{ with secret %q }}%s{{ end }}" $key $decode | quote }}
 diff --git a/deploy/iori/templates/_openbao-database-v2.tpl b/deploy/iori/templates/_openbao-database-v2.tpl
-index e63cf22ae06f47625b9506c96d75736679da572f..f0b85ea07c6dc496ca03f277020cfdb29fd5b1bf 100644
+index e63cf22ae06f47625b9506c96d75736679da572f..8272c8fb393c574f3658fb641efac822ae25ea82 100644
 --- a/deploy/iori/templates/_openbao-database-v2.tpl
 +++ b/deploy/iori/templates/_openbao-database-v2.tpl
 @@ -52,10 +52,25 @@
@@ -181,7 +195,7 @@ index e63cf22ae06f47625b9506c96d75736679da572f..f0b85ea07c6dc496ca03f277020cfdb2
  {{- $fields := dict "auditEpoch" "^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$"
                    "auditEpochHmac" "^hmac-sha256:[a-f0-9]{64}$" -}}
  {{- range $purpose := list "issuance" "grant" "enrollment-lease" "permit" "outcome" "resources" "publication" "admission" "approval" "close" -}}
-@@ -67,10 +82,7 @@
+@@ -67,14 +82,14 @@
      {{- fail "native CNPG qualification approval key differs from the installed OpenBao approval signer" -}}
    {{- end -}}
  {{- end -}}
@@ -193,6 +207,13 @@ index e63cf22ae06f47625b9506c96d75736679da572f..f0b85ea07c6dc496ca03f277020cfdb2
  {{- $agentKeys := dict "database-v2/fingerprint/v1" "database-v2-fingerprint.key" -}}
  {{- range $purpose := list "issuance" "permit" "outcome" "resources" "publication" -}}
    {{- $_ := set $agentKeys (printf "database-v2/%s-seed/v1" $purpose) (printf "database-v2-%s.seed" $purpose) -}}
+ {{- end -}}
++{{- if and (get (.Values.nativeJobs | default dict) "enabled") (include "iori.nativeJobsEnabled" .) -}}
++  {{- $agentKeys = merge $agentKeys (include "iori.nativeJobControllerKey" . | mustFromJson) -}}
++{{- end -}}
+ {{- $agent := include "iori.openBaoAgent" (dict "root" . "role" "iori-database-v2-runtime-material" "keys" $agentKeys) | mustFromJson -}}
+ {{- $brokerTLS := include "iori.databaseOpenBaoV2TLS" (dict "mount" "/var/run/iori/controller" "leaf" "controller-plan-policy") | mustFromJson -}}
+ {{- $principal := dict "origin" "https://kubernetes.default.svc" "caFile" "/var/run/iori/kubernetes/ca.crt"
 diff --git a/deploy/iori/templates/_private-adapter.tpl b/deploy/iori/templates/_private-adapter.tpl
 index a9d47b55bb97b03b4e35de455416e3ee005efbea..6567b5a0e6f4f17477a23109aca5cf928c402ab5 100644
 --- a/deploy/iori/templates/_private-adapter.tpl
@@ -222,7 +243,7 @@ index a9d47b55bb97b03b4e35de455416e3ee005efbea..6567b5a0e6f4f17477a23109aca5cf92
      - to:
          - namespaceSelector:
 diff --git a/deploy/iori/templates/api-materials.yaml b/deploy/iori/templates/api-materials.yaml
-index 78372de8bdf22352b6b097610e55d474e6b8a75f..2b3299639c19c03251671f1414931a23230dbe09 100644
+index 78372de8bdf22352b6b097610e55d474e6b8a75f..73eed87c3597f98387a75ed1af9d9f52b0ac38d4 100644
 --- a/deploy/iori/templates/api-materials.yaml
 +++ b/deploy/iori/templates/api-materials.yaml
 @@ -6,6 +6,16 @@
@@ -258,11 +279,102 @@ index 78372de8bdf22352b6b097610e55d474e6b8a75f..2b3299639c19c03251671f1414931a23
  {{- if hasKey $evidence "initialWorkloadReadback" }}
    {{- $profile := get $evidence "initialWorkloadReadback" }}
    {{- $placement := get (get $platform "placement" | default dict) "initialWorkload" | default dict }}
+@@ -138,6 +157,19 @@
+   {{- $_ := set $fence "origin" (include "iori.workloadFenceReadbackOrigin" .) }}
+   {{- $_ := set $nativeWorkloads "fence" $fence }}
+ {{- end }}
++{{- if and (get (.Values.nativeJobs | default dict) "enabled") (include "iori.nativeJobsEnabled" .) }}
++  {{- $initial := dig "placement" "initialWorkload" (dict) $platform }}
++  {{- $proofs := dig "runtime" "assignmentProof" (dict) $config }}
++  {{- if not (and $nativeWorkloads $initial .Values.proxy.workloadGuard.enabled (get $evidence "nativeJobOutcome") (eq (get $proofs "audience") "iori-assignment")) }}
++    {{- fail "native Jobs require installed workload placement, proxy, outcome readback and assignment proof audience" }}
++  {{- end }}
++  {{- if or (hasKey $initial "jobTargetId") (hasKey $nativeWorkloads "jobTargetId") }}
++    {{- fail "nativeJobs owns the installed Job placement and projection target IDs" }}
++  {{- end }}
++  {{- $_ := set $initial "jobTargetId" "native-jobs" }}
++  {{- $_ := set $nativeWorkloads "jobTargetId" "native-jobs" }}
++  {{- $_ := set $proofs "keys" (append $proofs.keys (include "iori.nativeJobProof" . | mustFromJson)) }}
++{{- end }}
+ {{- range $field, $key := include "iori.kindRuntimeRings" . | fromJson }}
+   {{- $file := printf "%s-v1.key" $key }}
+   {{- if hasKey $config $field }}
+diff --git a/deploy/iori/templates/api.yaml b/deploy/iori/templates/api.yaml
+index 5475589b61a721e69c4207d21eaef72dd6d9c906..10c68d72b3ecadc35eab8408644e5e4996f529f9 100644
+--- a/deploy/iori/templates/api.yaml
++++ b/deploy/iori/templates/api.yaml
+@@ -244,7 +244,9 @@ spec:
+             timeoutSeconds: 2
+             failureThreshold: 2
+       volumes:
+-        {{- if $databaseStatus }}
++        {{- if and (get (.Values.nativeJobs | default dict) "enabled") (include "iori.nativeJobsEnabled" .) }}
++        {{- include "iori.nativeJobPublicPinsVolume" (dict "root" . "databaseStatus" $databaseStatus) | nindent 8 }}
++        {{- else if $databaseStatus }}
+         {{- include "iori.databaseOrderStatusPublicPinsVolume" . | nindent 8 }}
+         {{- else if include "iori.useProjectedPins" . }}
+         {{- include "iori.projectedPinVolume" . | nindent 8 }}
 diff --git a/deploy/iori/templates/assignment-controller.yaml b/deploy/iori/templates/assignment-controller.yaml
-index 309311be205fcca91f3805fba5220f61f6db4436..b2746ccbc41daab16c6c466922fd59465c69eeb9 100644
+index 309311be205fcca91f3805fba5220f61f6db4436..897383cbba7ce6fc062049faead0b9ca3be64f03 100644
 --- a/deploy/iori/templates/assignment-controller.yaml
 +++ b/deploy/iori/templates/assignment-controller.yaml
-@@ -865,6 +865,9 @@ spec:
+@@ -247,6 +247,14 @@
+   {{- end -}}
+   {{- $_ := set $directory "publicationPeer" $databaseV2.publicationPeer -}}
+ {{- end -}}
++{{- $controllerKeys := dict -}}
++{{- $nativeJobSigning := and (get (.Values.nativeJobs | default dict) "enabled") (include "iori.nativeJobsEnabled" .) -}}
++{{- if $databaseV2 -}}
++  {{- $controllerKeys = $databaseV2.agent -}}
++{{- else if $nativeJobSigning -}}
++  {{- $controllerKeys = include "iori.openBaoAgent" (dict "root" . "role" "iori-job-owner-material"
++         "keys" (include "iori.nativeJobControllerKey" . | mustFromJson)) | mustFromJson -}}
++{{- end -}}
+ {{- $report := hasKey $directory "enrollmentReport" -}}
+ {{- $kubernetesReport := false -}}
+ {{- if $report -}}
+@@ -369,9 +377,15 @@ metadata:
+   namespace: {{ .Release.Namespace | quote }}
+ immutable: true
+ data: {{ $materialFiles | toYaml | nindent 2 }}
+-{{- if $databaseV2 }}
++{{- if $controllerKeys }}
++---
++{{ $controllerKeys.configMap | toYaml }}
++{{- end }}
++{{- if $nativeJobSigning }}
+ ---
+-{{ $databaseV2.agent.configMap | toYaml }}
++{{ include "iori.nativeJobPublicRecord" . }}
++{{- end }}
++{{- if $databaseV2 }}
+ ---
+ apiVersion: v1
+ kind: ConfigMap
+@@ -471,7 +485,7 @@ spec:
+     {{- include "iori.databaseOpenBaoV2NetworkRule" (dict "direction" "to" "namespace" "prt-openbao" "peer" "openbao"
+           "port" (include "iori.databaseOpenBaoNativeAuditPort" .)) | nindent 4 }}
+     {{- end }}
+-    {{- if $databaseOfferReader }}
++    {{- if or $databaseOfferReader $controllerKeys }}
+     - to:
+         - namespaceSelector:
+             matchLabels: {kubernetes.io/metadata.name: prt-openbao}
+@@ -809,10 +823,10 @@ spec:
+       {{- with $profile.imagePullSecrets }}
+       imagePullSecrets: {{ toYaml . | nindent 8 }}
+       {{- end }}
+-      {{- if or (not $coldStart) $databaseV2 }}
++      {{- if or (not $coldStart) $controllerKeys }}
+       initContainers:
+-        {{- if $databaseV2 }}
+-        {{- list $databaseV2.agent.container | toYaml | nindent 8 }}
++        {{- if $controllerKeys }}
++        {{- list $controllerKeys.container | toYaml | nindent 8 }}
+         {{- end }}
+         {{- if not $coldStart }}
+         - name: prepare-state
+@@ -865,6 +879,9 @@ spec:
              - {name: material, mountPath: {{ $mount | quote }}, readOnly: true}
              {{- if $workloadJournal }}
              - {name: workload-journal, mountPath: {{ $journalMount | quote }}, readOnly: true}
@@ -272,7 +384,29 @@ index 309311be205fcca91f3805fba5220f61f6db4436..b2746ccbc41daab16c6c466922fd5946
              {{- if $localWorkloadPlan }}
              - {name: workload-plan-journal, mountPath: {{ $planJournalMount | quote }}, readOnly: true}
              {{- end }}
-@@ -914,6 +917,9 @@ spec:
+@@ -872,7 +889,9 @@ spec:
+             - {name: controller-kubernetes, mountPath: {{ $kubeMount | quote }}, readOnly: true}
+             {{- if $databaseV2 }}
+             - {name: database-openbao-v2, mountPath: {{ include "iori.databaseOpenBaoV2Mount" . | quote }}, readOnly: true}
+-            {{- list $databaseV2.agent.mount | toYaml | nindent 12 }}
++            {{- end }}
++            {{- if $controllerKeys }}
++            {{- list $controllerKeys.mount | toYaml | nindent 12 }}
+             {{- end }}
+             {{- if $qualificationSQL }}
+             - {name: database-qualification, mountPath: {{ $qualificationMount | quote }}, readOnly: true}
+@@ -890,7 +909,9 @@ spec:
+       volumes:
+         {{- if $databaseV2 }}
+         {{- include "iori.databaseOpenBaoV2Volume" (dict "root" . "purpose" "broker") | nindent 8 }}
+-        {{- $databaseV2.agent.volumes | toYaml | nindent 8 }}
++        {{- end }}
++        {{- if $controllerKeys }}
++        {{- $controllerKeys.volumes | toYaml | nindent 8 }}
+         {{- end }}
+         {{- if include "iori.useProjectedPins" . }}
+         {{- include "iori.projectedPinVolume" . | nindent 8 }}
+@@ -914,6 +935,9 @@ spec:
                {{- $baoMaterials.sources | toYaml | nindent 14 }}
          {{- if $workloadJournal }}
          {{- include "iori.assignmentBaoJournalVolume" (dict "root" . "name" "workload-journal" "dsn" "dsn") | nindent 8 }}

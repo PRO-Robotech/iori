@@ -504,7 +504,7 @@ V78_PLATFORM_CHARTS = {
     "deploy/platform/helm/iori-kyverno-0.2.0.tgz": "98025081311c5692e9a9de0958ba4896d148a099ddc0d72694ddb1e6774a8f5c",
     "deploy/platform/helm/iori-kaname-0.2.0.tgz": "9df88b735a00a3cce607764890075309c11a1632076d3f5c7e20ce868f494021",
     "deploy/platform/helm/iori-oci-publish-0.2.0.tgz": "24eb3b24e8685cba5e14144cbbd28c886dfbbab79ba05cd56778b5c5e3564866",
-    "deploy/platform/helm/iori-0.2.0.tgz": "225d75d4a6481a191a2401a79ff3c74085b1bda98a1375433148eb93d10957fb",
+    "deploy/platform/helm/iori-0.2.0.tgz": "a25c431f8e1ef27513bb9ca44de474db2a1200dae136c368d987f21af141d759",
 }
 PLATFORM_CHARTS_SHA256 = {
     60: V60_PLATFORM_CHARTS,
@@ -1420,6 +1420,7 @@ V77_HELM_ADDITIONS = (
 
 V78_HELM_ADDITIONS = (
     "deploy/iori/templates/_job-storage.tpl",
+    "deploy/iori/templates/_native-job-signing.tpl",
     "deploy/postgresql/20261205130000_job_ledger.sql",
     "deploy/postgresql/20261205140000_job_outcomes.sql",
     "deploy/postgresql/20261207020000_job_plans.sql",
