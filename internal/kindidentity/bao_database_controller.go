@@ -5,6 +5,7 @@ package kindidentity
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"path/filepath"
 	"time"
@@ -105,6 +106,14 @@ func (p baoDatabaseControllerProfile) reconcileEnrollment(ctx context.Context, k
 	receipt, err := ReconcileBaoDatabaseEnrollment(ctx, setup, desired)
 	if err != nil {
 		return errors.New("OpenBao database environment enrollment unconfirmed")
+	}
+	issuer := databaseEnrollmentIssuer(setup.Anchors)
+	if issuer == nil {
+		return errors.New("OpenBao database enrollment reporting issuer unavailable")
+	}
+	report, err := NewBaoDatabaseEnrollmentReportClient(receipt.Scope, transport, p.serverPin, sha256.Sum256(issuer.RawSubjectPublicKeyInfo), setup.Confirm)
+	if err != nil || report(ctx, receipt) != nil {
+		return errors.New("OpenBao database enrollment report unconfirmed")
 	}
 	if len(keys) == 0 {
 		return nil

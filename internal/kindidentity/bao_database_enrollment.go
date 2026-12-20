@@ -61,10 +61,10 @@ type DatabaseEnrollmentReceipt struct {
 	OrderPrefix       string                       `json:"orderPrefix"`
 	IssuerSPKI        string                       `json:"issuerSpkiSha256"`
 	PlanSHA256        string                       `json:"planSha256"`
-	Identities        []databaseEnrollmentIdentity `json:"identities"`
+	Identities        []DatabaseEnrollmentIdentity `json:"identities"`
 }
 
-type databaseEnrollmentIdentity struct {
+type DatabaseEnrollmentIdentity struct {
 	Role       string `json:"role"`
 	Policy     string `json:"policy"`
 	EntityID   string `json:"entityId"`
@@ -151,7 +151,7 @@ func (b databaseEnrollmentClient) provision(ctx context.Context, reader, writer 
 		return none, err
 	}
 	issuerSPKI := sha256.Sum256(issuer.RawSubjectPublicKeyInfo)
-	manifest := make([]databaseEnrollmentIdentity, 0, len(roles))
+	manifest := make([]DatabaseEnrollmentIdentity, 0, len(roles))
 	type rolePlan struct {
 		Name        string            `json:"name"`
 		Certificate [sha256.Size]byte `json:"certificateSha256"`
@@ -159,7 +159,7 @@ func (b databaseEnrollmentClient) provision(ctx context.Context, reader, writer 
 	}
 	plan := make([]rolePlan, 0, len(roles))
 	for _, role := range roles {
-		manifest = append(manifest, databaseEnrollmentIdentity{Role: role.name, Policy: role.name, SPKISHA256: role.spki})
+		manifest = append(manifest, DatabaseEnrollmentIdentity{Role: role.name, Policy: role.name, SPKISHA256: role.spki})
 		plan = append(plan, rolePlan{Name: role.name, Certificate: sha256.Sum256(decodeKindPKIPEM(role.certificate, "CERTIFICATE")), Paths: role.paths})
 	}
 	document, err := json.Marshal(plan)

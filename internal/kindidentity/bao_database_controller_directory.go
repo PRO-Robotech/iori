@@ -89,11 +89,17 @@ type BaoDatabaseEnrollmentConfirmationResponse struct {
 }
 
 func (r BaoDatabaseEnrollmentConfirmationResponse) Valid(request BaoDatabaseEnrollmentConfirmationRequest, started, now time.Time) bool {
-	fact := r.Confirmation
+	return r.Request == request && request.Valid() && r.Confirmation.ValidEnrollment(request.Scope, request.Generation, started, now)
+}
+
+// ValidEnrollment checks a pre-provider authority observation. Such an
+// observation identifies the assignment and WAL generation independently of
+// a writer session, which may not exist yet.
+func (fact DatabaseEnrollmentConfirmation) ValidEnrollment(scope dborderowner.Scope, generation string, started, now time.Time) bool {
 	workloadValid := (fact.WorkloadServiceAccountID == "" && fact.WorkloadClientID == "") ||
 		(ids.IsValid(fact.WorkloadServiceAccountID, "sva") && ids.IsValid(fact.WorkloadClientID, "soc"))
-	return r.Request == request && request.Valid() && workloadValid && fact.WriterSessionID == "" &&
-		fact.valid(request.Scope, request.Generation, started, now) && fact.ValidUntil.Sub(fact.ObservedAt) <= dborderowner.DatabaseProviderProbeLifetime
+	return workloadValid && fact.WriterSessionID == "" && !fact.ObservedAt.IsZero() &&
+		fact.valid(scope, generation, started, now) && fact.ValidUntil.Sub(fact.ObservedAt) <= dborderowner.DatabaseProviderProbeLifetime
 }
 
 func DecodeBaoDatabaseControllerPacket[T BaoDatabaseControllerWorkRequest | BaoDatabaseControllerWorkResponse |

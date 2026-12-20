@@ -1,0 +1,186 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package kindidentity
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/PRO-Robotech/iori/internal/dborderbridge"
+	"github.com/PRO-Robotech/iori/internal/dbordereffect"
+	"github.com/PRO-Robotech/iori/internal/dborderowner"
+	"github.com/PRO-Robotech/iori/internal/jwsv1"
+	"github.com/PRO-Robotech/iori/internal/ownerhttp"
+)
+
+const (
+	BaoDatabaseEnrollmentReportPath  = "/internal/iori/v1/database-enrollment-report"
+	BaoDatabaseEnrollmentReportLimit = 16 << 10
+)
+
+// BaoDatabaseEnrollmentReportRequest carries the public receipt and the
+// dispatching controller's most recent pre-provider authority observation.
+type BaoDatabaseEnrollmentReportRequest struct {
+	Version                 int                            `json:"version"`
+	Nonce                   string                         `json:"nonce"`
+	Receipt                 DatabaseEnrollmentReceipt      `json:"receipt"`
+	OpenBaoServerSPKISHA256 [sha256.Size]byte              `json:"openBaoServerSpkiSha256"`
+	Assignment              DatabaseEnrollmentConfirmation `json:"assignment"`
+}
+
+// BaoDatabaseEnrollmentReportObservation comes from the directory's own
+// fresh OpenBao and assignment reads. Its digest covers the entire receipt.
+type BaoDatabaseEnrollmentReportObservation struct {
+	ReceiptSHA256           [sha256.Size]byte              `json:"receiptSha256"`
+	OpenBaoServerSPKISHA256 [sha256.Size]byte              `json:"openBaoServerSpkiSha256"`
+	IssuerSPKISHA256        [sha256.Size]byte              `json:"issuerSpkiSha256"`
+	Assignment              DatabaseEnrollmentConfirmation `json:"assignment"`
+}
+
+type BaoDatabaseEnrollmentReportResponse struct {
+	Request     BaoDatabaseEnrollmentReportRequest     `json:"request"`
+	Observation BaoDatabaseEnrollmentReportObservation `json:"observation"`
+}
+
+func (r BaoDatabaseEnrollmentReportRequest) Valid(now time.Time) bool {
+	receipt := r.Receipt
+	_, err := DatabaseEnrollmentReceiptSHA256(receipt)
+	return err == nil && r.Version == 1 && jwsv1.ValidJTI(r.Nonce) && r.OpenBaoServerSPKISHA256 != ([sha256.Size]byte{}) &&
+		r.OpenBaoServerSPKISHA256 != baoDatabaseControllerPin(receipt.IssuerSPKI) &&
+		r.Assignment.ValidEnrollment(receipt.Scope, receipt.Generation, r.Assignment.ObservedAt, now)
+}
+
+func (r BaoDatabaseEnrollmentReportResponse) Valid(request BaoDatabaseEnrollmentReportRequest, started, now time.Time) bool {
+	if !request.Valid(now) || !r.Observation.Assignment.ValidEnrollment(request.Receipt.Scope, request.Receipt.Generation, started, now) ||
+		!r.Observation.Assignment.sameAssignment(request.Assignment) || r.Observation.OpenBaoServerSPKISHA256 != request.OpenBaoServerSPKISHA256 ||
+		r.Observation.IssuerSPKISHA256 != baoDatabaseControllerPin(request.Receipt.IssuerSPKI) {
+		return false
+	}
+	digest, err := DatabaseEnrollmentReceiptSHA256(request.Receipt)
+	if err != nil || r.Observation.ReceiptSHA256 != digest {
+		return false
+	}
+	expected, err := json.Marshal(request)
+	if err != nil {
+		return false
+	}
+	actual, err := json.Marshal(r.Request)
+	return err == nil && bytes.Equal(expected, actual)
+}
+
+func DecodeBaoDatabaseEnrollmentReportPacket[T BaoDatabaseEnrollmentReportRequest | BaoDatabaseEnrollmentReportResponse](raw []byte, into *T) bool {
+	return len(raw) <= BaoDatabaseEnrollmentReportLimit && decodeBaoDatabaseControllerPacket(raw, into)
+}
+
+// DatabaseEnrollmentReceiptSHA256 verifies the native receipt schema and
+// fingerprints all its public fields. A digest conveys no authorization.
+func DatabaseEnrollmentReceiptSHA256(r DatabaseEnrollmentReceipt) ([sha256.Size]byte, error) {
+	var none [sha256.Size]byte
+	names, err := dbordereffect.DatabaseEnrollmentNames(r.Scope, r.Generation)
+	if err != nil || r.Version != 1 || r.Namespace != names.Namespace || r.OrderPrefix != names.OrderPrefix ||
+		!jwsv1.ValidID(r.NamespaceID) || r.NamespaceID == "root" || r.PrimaryMount != databasePrimaryMount ||
+		r.BindingMount != databaseBindingMount || r.AuthMount != databaseCertMount || r.PrimaryAccessor == r.BindingAccessor ||
+		!validEnrollmentReportAccessor(r.PrimaryAccessor, "kv_") || !validEnrollmentReportAccessor(r.BindingAccessor, "kv_") ||
+		!validEnrollmentReportAccessor(r.AuthMountAccessor, "auth_cert_") ||
+		baoDatabaseControllerPin(r.IssuerSPKI) == none || baoDatabaseControllerPin(r.PlanSHA256) == none {
+		return none, dborderowner.ErrInvalid
+	}
+	suffixes := [...]string{"", "-auth", "-role", "-policy", "-lookup", "-binding"}
+	if len(r.Identities) != len(suffixes) {
+		return none, dborderowner.ErrInvalid
+	}
+	entities, keys := make(map[string]bool, len(suffixes)), make(map[string]bool, len(suffixes))
+	for i, identity := range r.Identities {
+		name := names.Provisioner + suffixes[i]
+		if identity.Role != name || identity.Policy != name || !jwsv1.ValidID(identity.EntityID) || entities[identity.EntityID] ||
+			baoDatabaseControllerPin(identity.SPKISHA256) == none || keys[identity.SPKISHA256] {
+			return none, dborderowner.ErrInvalid
+		}
+		entities[identity.EntityID], keys[identity.SPKISHA256] = true, true
+	}
+	raw, err := json.Marshal(r)
+	if err != nil {
+		return none, dborderowner.ErrInvalid
+	}
+	return sha256.Sum256(append([]byte("iori/database/openbao/enrollment-report/v1\x00"), raw...)), nil
+}
+
+func validEnrollmentReportAccessor(accessor, prefix string) bool {
+	return jwsv1.ValidID(accessor) && strings.HasPrefix(accessor, prefix) && accessor != prefix
+}
+
+// NewBaoDatabaseEnrollmentReportClient submits a verified OpenBao receipt to
+// the scoped installation directory. Every send uses a new nonce and remains
+// bounded by an independent confirmation on both sides of the request.
+func NewBaoDatabaseEnrollmentReportClient(scope dborderowner.Scope, transport ownerhttp.Config, serverSPKI, issuerSPKI [sha256.Size]byte,
+	confirm BaoDatabaseEnrollmentConfirmationSource,
+) (func(context.Context, DatabaseEnrollmentReceipt) error, error) {
+	if !dborderbridge.ValidNativePublicationScope(scope) || confirm == nil || serverSPKI == ([sha256.Size]byte{}) ||
+		issuerSPKI == ([sha256.Size]byte{}) || serverSPKI == issuerSPKI || serverSPKI == transport.PeerSPKISHA256 {
+		return nil, dborderowner.ErrInvalid
+	}
+	client, timeout, err := newBaoDatabaseControllerDirectoryClient(transport, BaoDatabaseEnrollmentReportPath, BaoDatabaseEnrollmentReportLimit)
+	if err != nil {
+		return nil, err
+	}
+	post := func(ctx context.Context, request BaoDatabaseEnrollmentReportRequest) (BaoDatabaseEnrollmentReportResponse, error) {
+		var reply BaoDatabaseEnrollmentReportResponse
+		err := postBaoDatabaseControllerPacket(ctx, client, request, &reply)
+		return reply, err
+	}
+	return func(ctx context.Context, receipt DatabaseEnrollmentReceipt) error {
+		if receipt.Scope != scope || baoDatabaseControllerPin(receipt.IssuerSPKI) != issuerSPKI {
+			return dborderowner.ErrDenied
+		}
+		return sendBaoDatabaseEnrollmentReport(ctx, receipt, serverSPKI, timeout, confirm, post)
+	}, nil
+}
+
+func sendBaoDatabaseEnrollmentReport(ctx context.Context, receipt DatabaseEnrollmentReceipt, serverSPKI [sha256.Size]byte,
+	timeout time.Duration, confirm BaoDatabaseEnrollmentConfirmationSource,
+	post func(context.Context, BaoDatabaseEnrollmentReportRequest) (BaoDatabaseEnrollmentReportResponse, error),
+) error {
+	if ctx == nil || ctx.Err() != nil {
+		return dborderowner.ErrUnavailable
+	}
+	if _, err := DatabaseEnrollmentReceiptSHA256(receipt); err != nil {
+		return err
+	}
+	scope := receipt.Scope
+	started := time.Now()
+	attempt, cancel := context.WithDeadline(ctx, started.Add(timeout))
+	defer cancel()
+	before, err := confirm(attempt, scope, receipt.Generation)
+	if err != nil || attempt.Err() != nil || !before.ValidEnrollment(scope, receipt.Generation, started, time.Now()) {
+		return dborderowner.ErrUnavailable
+	}
+	attempt, finish := context.WithDeadline(attempt, before.ValidUntil)
+	defer finish()
+	nonce, err := uuid.NewRandom()
+	if err != nil {
+		return dborderowner.ErrUnavailable
+	}
+	request := BaoDatabaseEnrollmentReportRequest{Version: 1, Nonce: nonce.String(), Receipt: receipt,
+		OpenBaoServerSPKISHA256: serverSPKI, Assignment: before}
+	sent := time.Now()
+	reply, err := post(attempt, request)
+	if err != nil || !reply.Valid(request, sent, time.Now()) {
+		return dborderowner.ErrUnavailable
+	}
+	recheck, stop := context.WithDeadline(attempt, reply.Observation.Assignment.ValidUntil)
+	defer stop()
+	afterStarted := time.Now()
+	after, err := confirm(recheck, scope, receipt.Generation)
+	if err != nil || databaseEnrollmentContextErr(recheck) != nil || !after.ValidEnrollment(scope, receipt.Generation, afterStarted, time.Now()) ||
+		!after.sameAssignment(before) {
+		return dborderowner.ErrUnavailable
+	}
+	return nil
+}

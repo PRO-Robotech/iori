@@ -1,0 +1,210 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package apiconfig
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"slices"
+	"sync"
+	"time"
+
+	"github.com/PRO-Robotech/iori/internal/dborderbridge"
+	"github.com/PRO-Robotech/iori/internal/dborderowner"
+	"github.com/PRO-Robotech/iori/internal/jwsv1"
+	"github.com/PRO-Robotech/iori/internal/kindidentity"
+)
+
+const (
+	databaseEnrollmentReportRetention = time.Minute
+	databaseEnrollmentReportLimit     = 256
+)
+
+// DatabaseEnrollmentReportReadback comes from an independent, live read of
+// OpenBao, the active assignment and WAL. The observer supplies the serving
+// key and issuing key from its authenticated OpenBao reads.
+type DatabaseEnrollmentReportReadback struct {
+	Receipt                 kindidentity.DatabaseEnrollmentReceipt
+	OpenBaoServerSPKISHA256 [sha256.Size]byte
+	IssuerSPKISHA256        [sha256.Size]byte
+	Assignment              kindidentity.DatabaseEnrollmentConfirmation
+}
+
+// DatabaseEnrollmentReportObserver uses only selectors. It reconstructs the
+// receipt from OpenBao, verifies the current incarnation and completes the
+// assignment and WAL reads during the call before recording ObservedAt.
+type DatabaseEnrollmentReportObserver func(context.Context, dborderowner.Scope, string) (DatabaseEnrollmentReportReadback, error)
+
+// DatabaseEnrollmentReports remembers a bounded set of verified, public pins.
+// Every writer read corroborates a reported pin against the live observer.
+type DatabaseEnrollmentReports struct {
+	installation string
+	observe      DatabaseEnrollmentReportObserver
+	mu           sync.Mutex
+	pins         map[dborderowner.Scope]databaseEnrollmentReportPin
+}
+
+type databaseEnrollmentReportPin struct {
+	generation string
+	receipt    [sha256.Size]byte
+	serverSPKI [sha256.Size]byte
+	assignment kindidentity.DatabaseEnrollmentConfirmation
+	expiresAt  time.Time
+	revoked    bool
+}
+
+func NewDatabaseEnrollmentReports(installation string, observe DatabaseEnrollmentReportObserver) (*DatabaseEnrollmentReports, error) {
+	if !jwsv1.ValidID(installation) || observe == nil {
+		return nil, dborderowner.ErrInvalid
+	}
+	return &DatabaseEnrollmentReports{installation: installation, observe: observe, pins: make(map[dborderowner.Scope]databaseEnrollmentReportPin)}, nil
+}
+
+// Report validates a request already authorized by the installation directory.
+// Scope and generation only select the independent evidence for verification.
+func (s *DatabaseEnrollmentReports) Report(ctx context.Context, request kindidentity.BaoDatabaseEnrollmentReportRequest, started time.Time,
+) (kindidentity.BaoDatabaseEnrollmentReportResponse, error) {
+	var none kindidentity.BaoDatabaseEnrollmentReportResponse
+	now := time.Now()
+	if s == nil || s.observe == nil || ctx == nil || ctx.Err() != nil || started.IsZero() || now.Before(started) ||
+		!now.Before(started.Add(dborderowner.DatabaseProviderProbeLifetime)) {
+		return none, dborderowner.ErrUnavailable
+	}
+	if !request.Valid(now) {
+		return none, dborderowner.ErrInvalid
+	}
+	scope, generation := request.Receipt.Scope, request.Receipt.Generation
+	if scope.InstallationID != s.installation {
+		return none, dborderowner.ErrDenied
+	}
+	deadline := request.Assignment.ValidUntil
+	if until := started.Add(dborderowner.DatabaseProviderProbeLifetime); until.Before(deadline) {
+		deadline = until
+	}
+	ctx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+	readStarted := time.Now()
+	readback, digest, err := s.readCurrent(ctx, scope, generation)
+	if err != nil {
+		return none, err
+	}
+	if readback.OpenBaoServerSPKISHA256 != request.OpenBaoServerSPKISHA256 || readback.Receipt.IssuerSPKI != request.Receipt.IssuerSPKI {
+		return none, dborderowner.ErrDenied
+	}
+	reply := kindidentity.BaoDatabaseEnrollmentReportResponse{Request: request, Observation: kindidentity.BaoDatabaseEnrollmentReportObservation{
+		ReceiptSHA256: digest, OpenBaoServerSPKISHA256: readback.OpenBaoServerSPKISHA256,
+		IssuerSPKISHA256: readback.IssuerSPKISHA256, Assignment: readback.Assignment}}
+	observation := databaseEnrollmentReportAuthorization(readback.Assignment)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now = time.Now()
+	if ctx.Err() != nil || !now.Before(deadline) || !reply.Valid(request, readStarted, now) {
+		return none, dborderowner.ErrUnavailable
+	}
+	for key, pin := range s.pins {
+		if !now.Before(pin.expiresAt) {
+			delete(s.pins, key)
+		}
+	}
+	current, found := s.pins[scope]
+	if found && current.generation == generation && (current.receipt != digest || current.serverSPKI != readback.OpenBaoServerSPKISHA256) {
+		return none, dborderowner.ErrDenied
+	}
+	if !found && len(s.pins) >= databaseEnrollmentReportLimit {
+		return none, dborderowner.ErrUnavailable
+	}
+	s.pins[scope] = databaseEnrollmentReportPin{generation: generation, receipt: digest, serverSPKI: readback.OpenBaoServerSPKISHA256,
+		assignment: observation, expiresAt: now.Add(databaseEnrollmentReportRetention)}
+	return reply, nil
+}
+
+// Read rechecks the stored receipt digest, the provider pin and the current
+// assignment before the native writer can use the public enrollment facts.
+func (s *DatabaseEnrollmentReports) Read(ctx context.Context, scope dborderowner.Scope, generation string) (DatabaseEnrollmentReportReadback, error) {
+	var none DatabaseEnrollmentReportReadback
+	if s == nil || s.observe == nil || ctx == nil || ctx.Err() != nil {
+		return none, dborderowner.ErrUnavailable
+	}
+	if scope.InstallationID != s.installation || !dborderbridge.ValidNativePublicationScope(scope) || !jwsv1.ValidJTI(generation) {
+		return none, dborderowner.ErrDenied
+	}
+	s.mu.Lock()
+	pin, found := s.pins[scope]
+	s.mu.Unlock()
+	if !found || pin.revoked || pin.generation != generation || !time.Now().Before(pin.expiresAt) {
+		return none, dborderowner.ErrUnavailable
+	}
+	ctx, cancel := context.WithTimeout(ctx, dborderowner.DatabaseProviderProbeLifetime)
+	defer cancel()
+	readback, digest, err := s.readCurrent(ctx, scope, generation)
+	if err != nil {
+		if errors.Is(err, dborderowner.ErrDenied) {
+			s.revoke(scope, pin)
+		}
+		return none, err
+	}
+	if digest != pin.receipt || readback.OpenBaoServerSPKISHA256 != pin.serverSPKI ||
+		databaseEnrollmentReportAuthorization(readback.Assignment) != pin.assignment {
+		s.revoke(scope, pin)
+		return none, dborderowner.ErrDenied
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	current, found := s.pins[scope]
+	now := time.Now()
+	if !found || current.revoked || !now.Before(current.expiresAt) || !now.Before(readback.Assignment.ValidUntil) || ctx.Err() != nil {
+		return none, dborderowner.ErrUnavailable
+	}
+	// An identical report can refresh retention during this read.
+	pin.expiresAt = current.expiresAt
+	if current != pin {
+		return none, dborderowner.ErrUnavailable
+	}
+	return readback, nil
+}
+
+func (s *DatabaseEnrollmentReports) revoke(scope dborderowner.Scope, expected databaseEnrollmentReportPin) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if current, found := s.pins[scope]; found && current == expected {
+		current.revoked = true
+		s.pins[scope] = current
+	}
+}
+
+func (s *DatabaseEnrollmentReports) readCurrent(ctx context.Context, scope dborderowner.Scope, generation string,
+) (DatabaseEnrollmentReportReadback, [sha256.Size]byte, error) {
+	var none DatabaseEnrollmentReportReadback
+	var zero [sha256.Size]byte
+	started := time.Now()
+	readback, err := s.observe(ctx, scope, generation)
+	if err != nil {
+		return none, zero, err
+	}
+	if ctx.Err() != nil || !readback.Assignment.ValidEnrollment(scope, generation, started, time.Now()) {
+		return none, zero, dborderowner.ErrUnavailable
+	}
+	if readback.Receipt.Scope != scope || readback.Receipt.Generation != generation ||
+		readback.OpenBaoServerSPKISHA256 == zero || readback.IssuerSPKISHA256 == zero || readback.OpenBaoServerSPKISHA256 == readback.IssuerSPKISHA256 ||
+		readback.Receipt.IssuerSPKI != hex.EncodeToString(readback.IssuerSPKISHA256[:]) {
+		return none, zero, dborderowner.ErrDenied
+	}
+	readback.Receipt.Identities = slices.Clone(readback.Receipt.Identities)
+	digest, err := kindidentity.DatabaseEnrollmentReceiptSHA256(readback.Receipt)
+	if err != nil {
+		return none, zero, dborderowner.ErrDenied
+	}
+	if deadline, ok := ctx.Deadline(); ok && deadline.Before(readback.Assignment.ValidUntil) {
+		readback.Assignment.ValidUntil = deadline.UTC()
+	}
+	return readback, digest, nil
+}
+
+func databaseEnrollmentReportAuthorization(fact kindidentity.DatabaseEnrollmentConfirmation) kindidentity.DatabaseEnrollmentConfirmation {
+	fact.ObservedAt, fact.ValidUntil = time.Time{}, time.Time{}
+	return fact
+}
