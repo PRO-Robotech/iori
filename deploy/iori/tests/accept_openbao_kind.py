@@ -1313,6 +1313,7 @@ MANAGED_HTTPS_CONDITION_REASONS = frozenset({
 MANAGED_HTTPS_VAULT_CODE = re.compile(r"\b(?:HTTP(?: status)? |Code: )(400|401|403|404|429|500|502|503|504)\b")
 ACCEPTANCE_SCENARIOS = ("worker", "web", "promote", "catalog", "account-replay", "web-update", "revocation")
 ADMIN_AUTH_CONTEXT_SCENARIO = "admin-auth-context"
+ENV_GRANT_SCENARIO = "env-grant"
 REVOCATION_OBSERVATION_SECONDS = 8 * 60
 IORI_API_LABELS = "app.kubernetes.io/name=iori-api,app.kubernetes.io/instance=iori-api"
 WORKLOAD_ENVIRONMENT_LABEL = "iori.pro-robotech.io/environment-id"
@@ -2816,6 +2817,8 @@ class Acceptance:
                     self.account_replay(attach, browser_settings)
                 elif current == ADMIN_AUTH_CONTEXT_SCENARIO:
                     self.admin_auth_context(attach, browser_settings)
+                elif current == ENV_GRANT_SCENARIO:
+                    self.env_grant(attach, browser_settings)
                 else:
                     self.deploy_as_fresh_user(attach, Browser(*browser_settings))
                 if scenario in ("all", "revocation") or self.confirmed_managed_https_routes:
@@ -3708,9 +3711,10 @@ class Acceptance:
             # catalog read after confirming both history and sibling denial.
             self.verify_team_projects(console, account, shared, sibling, visible=True, converging=False)
 
-    def verify_team_operator(self, attach, owner_browser, recipient_browser, shared, viewer, environment, neighbor):
+    def verify_team_operator(self, attach, owner_browser, recipient_browser, shared, user, environment, neighbor,
+                             *, viewer_binding=None):
         portals = PORTALS[:2]
-        account, project, user = shared["accountId"], shared["projectId"], viewer["subjectId"]
+        account, project = shared["accountId"], shared["projectId"]
         app, env = environment["applicationId"], environment["id"]
         address = {"accountId": account, "projectId": project, "applicationId": app, "environmentId": env}
         targets = [{"type": "iori.environment", "id": env}]
@@ -3732,7 +3736,7 @@ class Acceptance:
                 operator = self.team_grant_change(console, ("create", "--account", account, "--project", project,
                                                  "--user", user, "--role", "iori.operator", "--app", app, "--env", env,
                                                  "--intent-file", "operator.json"), project, user, role=TEAM_OPERATOR_ROLE,
-                                                 targets=targets, different_from=viewer["bindingId"], operator_address=address)
+                                                 targets=targets, different_from=viewer_binding, operator_address=address)
                 self.wait_team_read(console, ("get", "grant/" + operator["bindingId"], "--project", project),
                                     operator, None, TEAM_GRANT_HIDDEN, pending={**operator, "status": "PENDING"})
             with self.open_console(attach, recipient_browser, portals=portals) as console:
@@ -3748,7 +3752,21 @@ class Acceptance:
                              ("get", "env/" + neighbor), neighbor_history):
                     require(self.team_read(console, args, missing=TARGET_NOT_FOUND, deadline=deadline) is None,
                             "operator accessed resources outside the exact environment")
-                self.verify_team_applications(console, project, [], deadline=deadline)
+                if viewer_binding is None:
+                    self.phase("check the explicit environment handoff without project or application visibility")
+                    require(self.team_read(console, ("get", "apps", "--project", project), missing=TARGET_NOT_FOUND,
+                                           deadline=deadline) is None,
+                            "environment operator discovered an application catalog without project visibility")
+                    description = self.team_read(console, ("describe", "env/" + env), deadline=deadline)
+                    metadata = description.get("environment", {})
+                    status = self.team_read(console, ("status", "env/" + env), deadline=deadline)
+                    require(description.get("specState") == "absent" and description.get("nextAction") == "deploy"
+                            and metadata.get("id") == env
+                            and metadata.get("applicationId") == app and status.get("address") == address
+                            and status.get("state") == "spec_absent" and status.get("revision") == "0",
+                            "operator could not describe and inspect status by exact environment ID")
+                else:
+                    self.verify_team_applications(console, project, [], deadline=deadline)
         with self.open_console(attach, recipient_browser, portals=portals) as console:
             deadline = time.monotonic() + TEAM_READ_BUDGET
             self.phase("confirm operator revocation hides the environment and its declaration history again")
@@ -3757,8 +3775,16 @@ class Acceptance:
                                 deadline=deadline, settling=TEAM_ACTION_FORBIDDEN)
             require(self.team_read(console, neighbor_history, missing=TARGET_NOT_FOUND, deadline=deadline) is None,
                     "neighboring environment history changed visibility after operator revocation")
-            require(self.team_read(console, ("get", "project", project), deadline=deadline) == shared,
-                    "operator revocation changed the recipient's project visibility")
+            if viewer_binding is None:
+                require(self.team_read(console, ("get", "project", project), missing=TEAM_PROJECT_HIDDEN,
+                                       deadline=deadline) is None,
+                        "operator revocation changed the recipient's project visibility")
+                require(self.team_read(console, ("get", "account", account), deadline=deadline) ==
+                        {"accountId": account, "name": shared["accountName"]},
+                        "operator revocation changed the recipient's account membership")
+            else:
+                require(self.team_read(console, ("get", "project", project), deadline=deadline) == shared,
+                        "operator revocation changed the recipient's project visibility")
 
     def verify_team_projects(self, console, account, shared, sibling, *, visible, converging):
         self.phase("confirm the recipient's team project visibility")
@@ -3776,9 +3802,7 @@ class Acceptance:
         require(catalog == {"projects": [shared] if visible else []},
                 "recipient team catalog did not match the exact intended projects")
 
-    def verify_team_access(self, attach, owner_browser, recipient_browser, first, second):
-        require(catalog_id(first.principal, r"usr[0-9a-hjkmnp-tv-z]{17}")
-                and catalog_id(second.principal, r"usr[0-9a-hjkmnp-tv-z]{17}"), "invalid team fixture subjects")
+    def create_team_project_for_member(self, attach, owner_browser, recipient_browser, user, personal_accounts, personal_projects):
         portals = PORTALS[:2]
         name = "iori-accept-team-" + secrets.token_hex(8)
         with self.open_console(attach, owner_browser, portals=portals) as console:
@@ -3788,8 +3812,7 @@ class Acceptance:
             account, sibling = result.get("accountId"), result.get("defaultProjectId")
             require(set(result) == {"accountId", "defaultProjectId"}
                     and catalog_id(account, r"acc[0-9a-hjkmnp-tv-z]{17}") and catalog_id(sibling, r"prj[0-9a-hjkmnp-tv-z]{17}")
-                    and account not in (first.address["accountId"], second.address["accountId"])
-                    and sibling not in (first.address["projectId"], second.address["projectId"]),
+                    and account not in personal_accounts and sibling not in personal_projects,
                     "team account receipt did not confirm a new account and default project")
             team = {"accountId": account, "name": name}
             self.wait_team_read(console, ("get", "account", account), team, None, TEAM_ACCOUNT_HIDDEN)
@@ -3802,7 +3825,7 @@ class Acceptance:
             project, operation = created.get("projectId"), created.get("operationId")
             project_identity = {"accountId": account, "projectId": project, "name": TEAM_PROJECT_NAME}
             require(catalog_id(project, r"prj[0-9a-hjkmnp-tv-z]{17}")
-                    and project not in (sibling, first.address["projectId"], second.address["projectId"])
+                    and project != sibling and project not in personal_projects
                     and catalog_id(operation, TEAM_OPERATION_ID)
                     and created == {**project_identity, "operationId": operation, "status": "succeeded",
                                     "result": {**project_identity, "accountName": ""}},
@@ -3819,11 +3842,44 @@ class Acceptance:
                                          {"accountId": account})
             membership = member.get("membershipId")
             require(catalog_id(membership, r"mbr-[0-9a-hjkmnp-tv-z]{17}")
-                    and member == {"membershipId": membership, "accountId": account, "userId": second.principal,
+                    and member == {"membershipId": membership, "accountId": account, "userId": user,
                                    "state": "ACTIVE"}, "existing recipient did not receive the exact active membership")
             self.phase("confirm the current team membership independently of the invite receipt")
-            self.wait_team_read(console, ("get", "member/" + second.principal, "--account", account),
+            self.wait_team_read(console, ("get", "member/" + user, "--account", account),
                                 member, None, TEAM_MEMBER_MISSING)
+        return team, shared, sibling
+
+    def env_grant(self, attach, browser_settings):
+        owner, recipient = Browser(*browser_settings), Browser(*browser_settings)
+        portals = PORTALS[:2]
+        identities = []
+        for browser in (owner, recipient):
+            self.register_user(attach, browser)
+            with self.open_console(attach, browser, portals=portals) as console:
+                subject, account, project = self.admin_context_identity(console)
+                identities.append((subject.removeprefix("user:"), account, project))
+        require(all(left != right for left, right in zip(*identities)),
+                "environment grant participants must have distinct identities and personal scopes")
+        (author, author_account, author_project), (user, user_account, user_project) = identities
+        team, shared, sibling = self.create_team_project_for_member(
+            attach, owner, recipient, user, (author_account, user_account), (author_project, user_project))
+        account, project = team["accountId"], shared["projectId"]
+        with self.open_console(attach, recipient, portals=portals) as console:
+            self.verify_team_projects(console, account, shared, sibling, visible=False, converging=False)
+        with self.open_console(attach, owner, portals=portals) as console:
+            _, environment = self.create_team_observer_environment(console, account, project, author)
+            neighbor = self.create_team_operator_neighbor(console, environment, author)
+        self.verify_team_operator(attach, owner, recipient, shared, user, environment, neighbor)
+
+    def verify_team_access(self, attach, owner_browser, recipient_browser, first, second):
+        require(catalog_id(first.principal, r"usr[0-9a-hjkmnp-tv-z]{17}")
+                and catalog_id(second.principal, r"usr[0-9a-hjkmnp-tv-z]{17}"), "invalid team fixture subjects")
+        portals = PORTALS[:2]
+        team, shared, sibling = self.create_team_project_for_member(
+            attach, owner_browser, recipient_browser, second.principal,
+            (first.address["accountId"], second.address["accountId"]),
+            (first.address["projectId"], second.address["projectId"]))
+        account, project = team["accountId"], shared["projectId"]
 
         with self.open_console(attach, recipient_browser, portals=portals) as console:
             self.phase("confirm the second user can see the team account before project access")
@@ -3860,7 +3916,8 @@ class Acceptance:
                         "access denials changed the recipient's project visibility")
             self.verify_team_observer(attach, owner_browser, recipient_browser, shared, sibling, grant, reads,
                                       environment, first.address["environmentId"], application)
-            self.verify_team_operator(attach, owner_browser, recipient_browser, shared, grant, environment, neighbor)
+            self.verify_team_operator(attach, owner_browser, recipient_browser, shared, second.principal,
+                                      environment, neighbor, viewer_binding=grant["bindingId"])
 
         with self.open_console(attach, recipient_browser, portals=portals) as console:
             self.verify_team_projects(console, account, shared, sibling, visible=False, converging=True)
@@ -5121,7 +5178,7 @@ def arguments():
     parser.add_argument("--context", required=True, help="current context of the isolated kind cluster")
     parser.add_argument("--package", type=Path, required=True, help="unpacked installation package containing bin/iori")
     parser.add_argument("--registry", required=True, help="bootstrap registry IPv4:port hosting the pinned Alpine image")
-    parser.add_argument("--scenario", choices=(*ACCEPTANCE_SCENARIOS, ADMIN_AUTH_CONTEXT_SCENARIO, "all"),
+    parser.add_argument("--scenario", choices=(*ACCEPTANCE_SCENARIOS, ADMIN_AUTH_CONTEXT_SCENARIO, ENV_GRANT_SCENARIO, "all"),
                         default="worker", help="one trial, or all seven standard trials in installation order")
     parser.add_argument("--managed-https-route", action="append", default=[],
                         metavar="ACCOUNT/PROJECT/APPLICATION/ENVIRONMENT",

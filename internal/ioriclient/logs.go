@@ -79,7 +79,7 @@ func (c *Client) ReadApplicationLogs(ctx context.Context, id string, query LogQu
 
 func (c *Client) ReadDatabaseLogs(ctx context.Context, id, database string, query LogQuery) (*LogPage[WorkloadLogEvent], ResponseMeta, error) {
 	if !dnsLabel.MatchString(database) {
-		return nil, ResponseMeta{}, inputError("invalid Iori database name")
+		return nil, ResponseMeta{}, inputError("invalid Iori database request ID")
 	}
 	return readLogs[WorkloadLogEvent](ctx, c, id, "databaseLogs", database, query)
 }

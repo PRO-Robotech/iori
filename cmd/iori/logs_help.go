@@ -11,14 +11,14 @@ import (
 
 const logsWindowUsage = " [--since 5m | --start UNIX --end UNIX] [--limit N]"
 
-const logsEnvironmentUsage = " [--source app|ingress|build|db] [--database NAME]" + logsWindowUsage + " [-o text|json]"
+const logsEnvironmentUsage = " [--source app|ingress|build|db] [--database REQUEST_ID]" + logsWindowUsage + " [-o text|json]"
 
 const logsUsage = `  iori logs env ID` + logsEnvironmentUsage + `
   iori logs env/ID` + logsEnvironmentUsage + `
   iori logs app --env ID` + logsWindowUsage + `
   iori logs ingress --env ID` + logsWindowUsage + `
   iori logs build --env ID` + logsWindowUsage + `
-  iori logs db --env ID --database NAME` + logsWindowUsage
+  iori logs db --env ID --database REQUEST_ID` + logsWindowUsage
 
 func showLogsHelp(args []string, inside bool, stdout, stderr io.Writer) int {
 	prefix := "iori "
@@ -45,7 +45,8 @@ func showLogsHelp(args []string, inside bool, stdout, stderr io.Writer) int {
 		}
 	}
 	fmt.Fprintln(stdout, "\nThe env ID and env/ID forms default to app logs and text output. Use -o json or --output json for the API page.")
-	fmt.Fprintln(stdout, "The source --env ID form always prints JSON. Database logs require --database NAME.")
+	fmt.Fprintln(stdout, "The source --env ID form always prints JSON.")
+	fmt.Fprintf(stdout, "For database logs, pass the REQUEST ID from %sget databases --env ID as --database. Use database/SOURCE_ID for describe and wait.\n", prefix)
 	fmt.Fprintln(stdout, "Use --since up to 15m (default 5m), or supply both Unix-second bounds. The end is exclusive.")
 	fmt.Fprintln(stdout, "Use --limit from 1 to 100 (default 100).")
 	if inside {

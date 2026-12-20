@@ -3686,6 +3686,30 @@ class TeamAccessTest(unittest.TestCase):
         self.runner.team_read.assert_called_once_with(console, self.history[:-2], missing=acceptance.TARGET_NOT_FOUND,
                                                        deadline=10, settling=acceptance.TEAM_ACTION_FORBIDDEN)
 
+    def test_exact_environment_handoff_accepts_direct_reads_without_project_visibility(self):
+        get_env = ("get", "env/" + self.env, "-o", "json")
+        get_catalog = ("get", "apps", "--project", self.project, "-o", "json")
+        describe_env = ("describe", "env/" + self.env, "-o", "json")
+        status_env = ("status", "env/" + self.env, "-o", "json")
+        give = self.console(self.grant_reply(self.operator, revoke_command=self.operator_revoke_command), self.operator)
+        use = self.console(self.empty_history, self.full_view, *[self.target_hidden] * 5,
+                           {"environment": self.description["environment"], "specState": "absent", "nextAction": "deploy"},
+                           {"address": self.env_scope, "state": "spec_absent", "revision": "0"})
+        revoke = self.console(self.operator, self.grant_reply(self.operator_revoked), self.operator_revoked)
+        after = self.console(self.target_hidden, self.target_hidden, self.target_hidden, self.hidden, self.team)
+        self.runner.open_console = Mock(side_effect=[nullcontext(c) for c in (give, use, revoke, after)])
+        with redirect_stdout(io.StringIO()):
+            self.runner.verify_team_operator(self.attach, self.owner, self.recipient, self.shared,
+                                             self.user, self.environment, self.neighbor)
+        self.assertEqual(self.commands(give), [self.create_operator, self.get_operator])
+        self.assertEqual(self.commands(use), [self.history, get_env, ("get", "app/" + self.app, "-o", "json"),
+                                             ("get", "envs", "--app", self.app, "-o", "json"),
+                                             ("get", "env/" + self.neighbor, "-o", "json"), self.neighbor_history,
+                                             get_catalog, describe_env, status_env])
+        self.assertEqual(self.commands(revoke), [self.get_operator, self.revoke_operator, self.get_operator])
+        self.assertEqual(self.commands(after), [get_env, self.history, self.neighbor_history, self.get_project,
+                                               ("get", "account", self.account, "-o", "json")])
+
     def test_invitation_must_confirm_existing_active_user_before_any_grant(self):
         for result in ({**self.member, "state": "PENDING"}, {**self.member, "userId": "usr" + "9" * 17},
                        {**self.member, "email": self.email}):
@@ -5223,6 +5247,7 @@ class AcceptanceInputTest(unittest.TestCase):
         runner.deploy_as_fresh_user = Mock(side_effect=trial)
         runner.account_replay = Mock(side_effect=trial)
         runner.admin_auth_context = Mock()
+        runner.env_grant = Mock()
         releases = [{"namespace": ns, "name": name, "status": "deployed", "revision": 1}
                     for ns, names in acceptance.RELEASES.items() for name in names]
         with (redirect_stdout(io.StringIO()),
@@ -5247,6 +5272,16 @@ class AcceptanceInputTest(unittest.TestCase):
             ("scenario", "revocation"), ("inventory", (prior, web, left, right, update)),
         ])
         runner.admin_auth_context.assert_not_called()
+        runner.env_grant.assert_not_called()
+
+    def test_environment_grant_scenario_is_opt_in(self):
+        argv = ["accept_openbao_kind.py", "--context", "kind-isolated", "--package", "/fixture",
+                "--registry", "192.0.2.1:5050", "--scenario", "env-grant"]
+        with (patch.object(Path, "is_file", return_value=True), patch.object(os, "access", return_value=True),
+              patch.object(sys, "argv", argv)):
+            parsed = acceptance.arguments()
+        self.assertEqual(parsed[3:], ("env-grant", ()))
+        self.assertNotIn("env-grant", acceptance.ACCEPTANCE_SCENARIOS)
 
     def test_admin_auth_context_runs_only_its_explicit_scenario(self):
         argv = ["accept_openbao_kind.py", "--context", "kind-isolated", "--package", "/fixture",

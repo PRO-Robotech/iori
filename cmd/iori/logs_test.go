@@ -162,6 +162,7 @@ func TestLogsRejectInvalidArgumentsBeforeNetwork(t *testing.T) {
 		{"invalid env", []string{"build", "--env", "private-path/query"}},
 		{"missing database", []string{"db", "--env", logEnvironment}},
 		{"invalid database", []string{"db", "--env", logEnvironment, "--database", "orders&limit=1"}},
+		{"database source ID", []string{"db", "--env", logEnvironment, "--database", dbCatalogSource}},
 		{"database source reference", []string{"db", "--env", "env/" + logEnvironment, "--database", "database/" + dbCatalogSource}},
 		{"database on ingress", []string{"ingress", "--env", logEnvironment, "--database", "orders"}},
 		{"database on build", []string{"build", "--env", logEnvironment, "--database", "orders"}},
@@ -413,6 +414,7 @@ func TestLogsHelp(t *testing.T) {
 			code := run(t.Context(), strings.Fields(tc.line), &out, &diagnostics)
 			if code != 0 || diagnostics.Len() != 0 || !strings.Contains(out.String(), "iori "+tc.want) ||
 				!strings.Contains(out.String(), "iori logs env ID [--source app|ingress|build|db]") ||
+				!strings.Contains(out.String(), "REQUEST ID from iori get databases") ||
 				!strings.Contains(out.String(), "--profile NAME") || strings.Contains(out.String(), "private-environment") ||
 				strings.Contains(out.String(), logEnvironment) {
 				t.Fatalf("exit %d, stdout %q, stderr %q", code, &out, &diagnostics)

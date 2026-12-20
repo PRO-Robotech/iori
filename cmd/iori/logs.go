@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/PRO-Robotech/iori/internal/databaseidentity"
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 )
@@ -63,7 +64,7 @@ func parseLogsCommand(args []string, profile string) (command, error) {
 	since := flags.Duration("since", 5*time.Minute, "look back from the current time")
 	flags.IntVar(&cmd.logs.query.Limit, "limit", ioriclient.MaxLogEvents, "maximum number of log events")
 	if shortForm || cmd.logs.source == "db" {
-		flags.StringVar(&cmd.logs.database, "database", "", "database name")
+		flags.StringVar(&cmd.logs.database, "database", "", "PostgreSQL order request ID")
 	}
 	if err := flags.parse(flagArgs); err != nil {
 		return cmd, err
@@ -87,8 +88,8 @@ func parseLogsCommand(args []string, profile string) (command, error) {
 	if !validLogSource(cmd.logs.source) {
 		return cmd, errors.New("Iori logs source must be app, ingress, build or db")
 	}
-	if cmd.logs.source == "db" && strings.TrimSpace(cmd.logs.database) == "" {
-		return cmd, errors.New("Iori database logs require --database")
+	if cmd.logs.source == "db" && !databaseidentity.ValidRequestID(cmd.logs.database) {
+		return cmd, errors.New("Iori database logs require --database REQUEST_ID from iori get databases --env ENV_ID")
 	}
 
 	var explicitBounds, explicitSince, explicitDatabase bool

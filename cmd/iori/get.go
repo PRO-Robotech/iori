@@ -66,7 +66,7 @@ describes the recorded assignment. Check effective access as the recipient.
 The controller assignment shows the latest requested generation and its state.
 Use -o wide to see the previous active controller during pending_barrier.
 Database orders show accepted requests, without provisioning or access status.
-Use database/SOURCE_ID with the same --env. Workload grants use REQUEST_ID.
+Use database/SOURCE_ID with the same --env. Database logs and workload grants use REQUEST_ID.
 Secret and config reads show metadata only.
 Use -o wide to see the revision digest and environment ID.
 Use revision/N with the same --env.

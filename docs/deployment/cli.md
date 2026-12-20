@@ -465,6 +465,26 @@ get grants --project PROJECT_ID -o wide
 
 В выдаче должна быть одна цель `iori.environment/ENV_ID`. Аргумент `--app` проверяет родителя окружения. Передайте коллеге `ENV_ID` для прямого обращения командами `get env/ENV_ID`, `status --env ENV_ID` и `deploy --env ENV_ID --spec FILE`. Роль позволяет работать с декларациями, статусом и журналами окружения, а также с его Secret и Config в пределах установленных прав Kaname. Навигация по Project и App, использование образов из управляемого репозитория и дополнительная регистрация требуют своих разрешений.
 
+**Проверка выдачи только на Env.** В свежей консоли получателя выполните основной браузерный вход и используйте ссылку, которую передал автор выдачи.
+
+```text
+auth login --acr 2
+get env/ENV_ID -o name
+describe env/ENV_ID
+status env/ENV_ID
+get envs --app app/APP_ID
+```
+
+Первые три чтения обращаются к одному выданному окружению. Список окружений по родительскому App проверяет отдельное право и при такой выдаче возвращает отказ. После отзыва повторите точное чтение `get env/ENV_ID` в сеансе получателя. При отсутствии дополнительных выдач API скрывает окружение. Для этого пути можно выбрать отдельный сценарий `--scenario env-grant` в Kind harness.
+
+```bash
+python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" \
+  --context "$IORI_CONTEXT" --package "$IORI_PACKAGE" \
+  --registry "$IORI_BOOTSTRAP_REGISTRY" --scenario env-grant
+```
+
+Сценарий регистрирует Test App и два подтверждённых Env. Он проверяет выдачу и отзыв роли на одном Env, точные чтения по его ссылке и отказ доступа к соседнему Env и каталогам.
+
 Сохраните готовую команду отзыва и идентификатор операции создания из результата. При `-o json` они находятся в `revokeCommand` и `operationId`. Повтор команды создания с исходным файлом намерения читает ту же операцию. Если текущая запись уже отозвана, CLI сообщает её состояние. Новый запрос на дублирующую активную выдачу обрабатывает Kaname.
 
 **6. Владелец отзывает конкретную выдачу.** Проверьте привязку перед подтверждением.
@@ -732,6 +752,15 @@ workload grant --app APP_ID --env ENV_ID --config CONFIG_ID --binding CONFIG_BIN
 Передайте ID принятой заявки `REQUEST_ID` из `get databases --env ENV_ID`. Сохраните команду проверки с `--binding`, которую консоль напечатает до завершения начальной выдачи. После обрыва откройте новую консоль, войдите тем же пользователем через `auth login --acr 2` и `auth login --registration --acr 2` и выполните сохранённую команду.
 
 ```text
+get databases --env env/ENV_ID
+describe database/SOURCE_ID --env env/ENV_ID
+wait --for=condition=Ready database/SOURCE_ID --env env/ENV_ID
+logs env/ENV_ID --source db --database REQUEST_ID
+```
+
+Подставьте колонку `SOURCE ID` в ссылку `database/SOURCE_ID` для чтения статуса владельца. Для параметра `--database` в журналах и в выдаче прав workload используйте колонку `REQUEST ID`, которая совпадает с `databaseRequests[].id` в декларации.
+
+```text
 workload grant --app APP_ID --env ENV_ID --database REQUEST_ID
 workload grant --app APP_ID --env ENV_ID --database REQUEST_ID --binding BINDING_ID
 ```
@@ -983,7 +1012,7 @@ top env/ENV_ID --since 5m --step 15s -o wide
 | `"$IORI_BUNDLE/bin/iori" logs ingress --env ID` | `GET /iori/v1/environments/{id}/ingressLogs` |
 | `"$IORI_BUNDLE/bin/iori" logs build --env ID` | `GET /iori/v1/environments/{id}/buildLogs` |
 | `"$IORI_BUNDLE/bin/iori" logs app --env ID` | `GET /iori/v1/environments/{id}/applicationLogs` |
-| `"$IORI_BUNDLE/bin/iori" logs db --env ID --database NAME` | `GET /iori/v1/environments/{id}/databaseLogs` с обязательным параметром `database` |
+| `"$IORI_BUNDLE/bin/iori" logs db --env ID --database REQUEST_ID` | `GET /iori/v1/environments/{id}/databaseLogs` с `database`, равным ID заявки из `get databases --env ID` |
 
 По умолчанию `--since 5m` читает последние пять минут. Задайте положительную длительность до `15m` или обе явные границы `--start` и `--end` в целых Unix-секундах. Конец интервала исключён, длина интервала ограничена 15 минутами. Относительный интервал заканчивается ближайшей прошедшей границей секунды, дробная длительность округляется вверх до целой секунды. Все команды передают `start`, `end` и `limit`. `--limit` принимает от 1 до 100, по умолчанию 100. Параметр `--database` обязателен для источника `db`.
 

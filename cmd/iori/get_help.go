@@ -116,8 +116,8 @@ Examples:
   iori get revision/17 --env env/ENV_ID -o wide`,
 	"database": `List accepted PostgreSQL orders in the current declaration for one environment or show one order by SOURCE ID.
 Find ENV_ID with iori get envs --app APP_ID. Use database/SOURCE_ID with the same --env.
-Use REQUEST ID from the order with workload grant --database REQUEST_ID.
-Use describe database/SOURCE_ID with the same --env to read the status from the database owner.
+Pass REQUEST ID as --database to logs db and workload grant.
+Use describe database/SOURCE_ID or wait --for=condition=Ready database/SOURCE_ID with the same --env for owner status.
 
 Usage:
   iori get databases --env ENV_ID
