@@ -96,6 +96,7 @@ const usage = `Usage:
   iori status env/ENV_ID [--revision N] [--watch --timeout 10m] [-o table|wide|json]
   iori status --env ENV_ID [--revision N] [--watch --timeout 10m] [-o table|wide|json]
 ` + logsUsage + `
+  iori apply -f MANIFEST (--plan | --confirm-grant PLAN) [--timeout 10m] [-o table|json]
   iori apply env/ENV_ID -f FILE [--intent-file PATH] [--if-empty | --if-revision N | --write-precondition-file PATH] [--wait --timeout 10m]
   iori deploy env/ENV_ID -f FILE [--intent-file PATH] [--if-empty | --if-revision N | --write-precondition-file PATH] [--wait --timeout 10m]
   iori deploy --env ID --spec FILE [--intent-file PATH] [--if-empty | --if-revision N | --write-precondition-file PATH] [--wait --timeout 10m]
@@ -148,6 +149,7 @@ type command struct {
 	logs                                                                     logOptions
 	imageImport                                                              imageImportOptions
 	copy                                                                     copyOptions
+	firstApplyConfirmation                                                   string
 	teamAccount, teamGrantRole                                               string
 	teamGrantTarget                                                          ioriclient.ProjectObserverTarget
 	expectedAccount                                                          string
@@ -258,6 +260,8 @@ func runParsedCommand(ctx context.Context, cmd command, stdout, stderr io.Writer
 		return runCopy(ctx, cmd, stdout, stderr)
 	case "delete":
 		return runEnvironmentDeletion(ctx, cmd, stdout, stderr)
+	case "apply first":
+		return runFirstApply(ctx, cmd, stdout, stderr)
 	case "deploy", "rollback", "promote", "stop", "start", "resume", "app create", "env create", "env assign":
 		return runMutation(ctx, cmd, stdout, stderr)
 	case "secret list", "config list", "secret get", "config get", "secret read":
@@ -429,8 +433,9 @@ func parseCommand(args []string) (command, error) {
 		return parseDatabaseWait(args, profile)
 	}
 	flags := newCommandFlags(cmd.name)
-	// Both spellings submit the same complete, conditional ReplaceSpec intent.
-	if cmd.name == "apply" {
+	// An explicit target keeps apply and deploy on the same ReplaceSpec path.
+	isApply := cmd.name == "apply"
+	if isApply {
 		cmd.name = "deploy"
 	}
 	flags.StringVar(&cmd.profile, "profile", profile, "Iori profile")
@@ -505,6 +510,7 @@ func parseCommand(args []string) (command, error) {
 	catalogList := cmd.name == "app list" || cmd.name == "env list"
 	requiresEnv := !catalogList && cmd.name != "operation get" && cmd.name != "resume"
 	var deployEnvs, deployFiles int
+	var firstApplyPlan bool
 	if cmd.name == "deploy" {
 		flags.Func("env", "environment ID", func(value string) error { deployEnvs++; cmd.envID = value; return nil })
 	} else if requiresEnv {
@@ -541,6 +547,10 @@ func parseCommand(args []string) (command, error) {
 			flags.StringVar(&cmd.preconditionFile, "write-precondition-file", "", "trusted write precondition file")
 			flags.BoolVar(&cmd.ifEmpty, "if-empty", false, "write the first declaration only")
 			singleStringFlag(flags, "if-revision", &cmd.revision)
+			if isApply {
+				flags.BoolVar(&firstApplyPlan, "plan", false, "preview a first environment deployment")
+				singleStringFlag(flags, "confirm-grant", &cmd.firstApplyConfirmation)
+			}
 		case "resume":
 			flags.StringVar(&cmd.operationID, "operation", "", "Iori registration reservation operation ID")
 		case "rollback":
@@ -575,6 +585,12 @@ func parseCommand(args []string) (command, error) {
 				return cmd, flags.argumentError("specify one environment as env/ENV_ID, env ENV_ID or --env ENV_ID")
 			}
 			cmd.envID = positionalEnvironmentID(names)
+		}
+		if isApply && (flagWasSet(flags, "plan") || flagWasSet(flags, "confirm-grant")) {
+			if deployEnvs == 0 && len(names) == 0 && deployFiles == 1 {
+				return parseFirstApply(cmd, flags, firstApplyPlan)
+			}
+			return cmd, flags.argumentError("--plan and --confirm-grant require apply -f MANIFEST without a separate target")
 		}
 	} else if err := flags.parse(args); err != nil {
 		return cmd, err
@@ -751,38 +767,54 @@ func parseRevisionNumber(raw string) int64 {
 const declarationFileLimit = 256 << 10
 
 func readSpec(path string) (*ioriv1.ApplicationSpec, error) {
+	raw, format, err := readDeclarationJSON(path)
+	if err != nil {
+		return nil, err
+	}
+	value, err := decodeApplicationSpec(raw)
+	if err != nil {
+		return nil, fmt.Errorf("invalid Iori declaration %s", format)
+	}
+	return value, nil
+}
+
+func readDeclarationJSON(path string) ([]byte, string, error) {
 	const limit = declarationFileLimit
 	info, err := os.Stat(path)
 	if err != nil {
-		return nil, errors.New("cannot read the Iori declaration")
+		return nil, "", errors.New("cannot read the Iori declaration")
 	}
 	if !info.Mode().IsRegular() || info.Size() > limit {
-		return nil, errors.New("invalid Iori declaration file")
+		return nil, "", errors.New("invalid Iori declaration file")
 	}
 	file, err := os.Open(path)
 	if err != nil {
-		return nil, errors.New("cannot read the Iori declaration")
+		return nil, "", errors.New("cannot read the Iori declaration")
 	}
 	defer file.Close()
 	info, err = file.Stat()
 	if err != nil || !info.Mode().IsRegular() || info.Size() > limit {
-		return nil, errors.New("invalid Iori declaration file")
+		return nil, "", errors.New("invalid Iori declaration file")
 	}
 	raw, err := io.ReadAll(io.LimitReader(file, limit+1))
 	if err != nil || len(raw) > limit {
-		return nil, errors.New("invalid Iori declaration file")
+		return nil, "", errors.New("invalid Iori declaration file")
 	}
 	specFormat := "JSON"
 	if extension := strings.ToLower(filepath.Ext(path)); extension == ".yaml" || extension == ".yml" {
 		specFormat = "YAML"
 		raw, err = readSpecYAML(raw)
 		if err != nil || len(raw) > limit {
-			return nil, errDeclarationYAML
+			return nil, "", errDeclarationYAML
 		}
 	}
+	return raw, specFormat, nil
+}
+
+func decodeApplicationSpec(raw []byte) (*ioriv1.ApplicationSpec, error) {
 	value := new(ioriv1.ApplicationSpec)
 	if wirejson.Validate(raw, value.ProtoReflect().Descriptor()) != nil || (protojson.UnmarshalOptions{RecursionLimit: 32}).Unmarshal(raw, value) != nil {
-		return nil, fmt.Errorf("invalid Iori declaration %s", specFormat)
+		return nil, errors.New("invalid Iori application declaration")
 	}
 	return value, nil
 }

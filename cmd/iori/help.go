@@ -191,10 +191,14 @@ func showHelp(args []string, mode helpMode, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "An absent claim is shown separately. The API checks access when you request a resource.")
 	case "context", "context use", "context current", "context clear":
 		fmt.Fprintln(stdout, "Use get accounts -o name and get projects -o name to find exact IDs. Sign into the Iori and Kaname registration profiles as the same user.")
-		fmt.Fprintln(stdout, "The selection gives get apps a default project. Mutations still take explicit resource IDs. Use auth status --account ACCOUNT_ID to inspect signed account claims.")
+		fmt.Fprintln(stdout, "get apps and the first deployment with apply -f MANIFEST use the selected project. Use auth status --account ACCOUNT_ID to inspect signed account claims.")
 		fmt.Fprintln(stdout, "Use context current to check your selection, or context clear to remove it. An attached console keeps its selection for the current session.")
 	case "deploy", "apply":
-		fmt.Fprintln(stdout, "apply and deploy replace the full Iori declaration. Use env/ENV_ID or --env ENV_ID and exactly one of -f, --filename or --spec.")
+		if prefix == "apply" {
+			fmt.Fprintln(stdout, "For a new environment in an existing application, select its project with context use. Preview an EnvironmentDeployment manifest with apply -f MANIFEST --plan.")
+			fmt.Fprintln(stdout, "Copy the printed apply command to confirm the two environment grants, register the environment, assign its controller and wait for revision 1. Repeat the same command in this session to recover an interrupted request.")
+		}
+		fmt.Fprintln(stdout, "To replace a declaration in an existing environment, use env/ENV_ID or --env ENV_ID and exactly one of -f, --filename or --spec.")
 		fmt.Fprintln(stdout, "Validate the spec before deployment. Save an intent file to resume the same request after an interruption.")
 		fmt.Fprintln(stdout, "Use --if-empty for the first revision in an environment. If another write wins, recover the original intent or use a different destination.")
 		fmt.Fprintln(stdout, "Use --if-revision N to require the exact existing base before sending a change.")

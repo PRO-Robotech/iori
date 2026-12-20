@@ -108,11 +108,12 @@ func (t Target) validPreconditionTarget() bool {
 }
 
 type Source struct {
-	SpecPath         string               `json:"specPath,omitempty"`
-	PreconditionOnly bool                 `json:"preconditionOnly,omitempty"`
-	Rollback         *RollbackSource      `json:"rollback,omitempty"`
-	Promotion        *PromotionSource     `json:"promotion,omitempty"`
-	WorkloadState    *WorkloadStateSource `json:"workloadState,omitempty"`
+	SpecPath              string               `json:"specPath,omitempty"`
+	PreconditionOnly      bool                 `json:"preconditionOnly,omitempty"`
+	Rollback              *RollbackSource      `json:"rollback,omitempty"`
+	Promotion             *PromotionSource     `json:"promotion,omitempty"`
+	WorkloadState         *WorkloadStateSource `json:"workloadState,omitempty"`
+	EnvironmentDeployment bool                 `json:"environmentDeployment,omitempty"`
 }
 
 type RollbackSource struct {
@@ -275,6 +276,9 @@ func (i Intent) valid() bool {
 		return false
 	}
 	source := i.Source
+	if source.EnvironmentDeployment && (i.Kind != Deploy || source.PreconditionOnly) {
+		return false
+	}
 	if (i.Kind == Stop || i.Kind == Start) != (source.WorkloadState != nil) {
 		return false
 	}

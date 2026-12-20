@@ -222,6 +222,13 @@ func resume(ctx context.Context, session profileSession, path string, wait bool,
 	default:
 		return result, errUnsupportedKind
 	}
+	return resumeSpecIntent(ctx, session, journal, record, nil, stderr)
+}
+
+func resumeSpecIntent(ctx context.Context, session profileSession, journal *cliintent.Journal, record cliintent.Record,
+	spec *ioriv1.ApplicationSpec, stderr io.Writer,
+) (mutationResult, error) {
+	var result mutationResult
 	if record.Receipt != nil {
 		op, meta, err := session.client.GetOperation(ctx, record.Receipt.OperationID)
 		result.meta = meta
@@ -241,17 +248,25 @@ func resume(ctx context.Context, session profileSession, path string, wait bool,
 		result.meta.RequestID = record.Attempt.RequestID
 		return result, fmt.Errorf("%w (%s)", errSavedConflict, record.Attempt.Conflict)
 	}
-	var spec *ioriv1.ApplicationSpec
-	switch record.Kind {
-	case cliintent.Deploy, cliintent.Promote:
-		spec, err = readSpec(record.Source.SpecPath)
-		if err != nil {
-			return result, errResumeSource
+	var err error
+	if spec == nil {
+		switch record.Kind {
+		case cliintent.Deploy, cliintent.Promote:
+			if record.Source.EnvironmentDeployment {
+				var manifest environmentDeployment
+				manifest, err = readEnvironmentDeployment(record.Source.SpecPath)
+				spec = manifest.spec
+			} else {
+				spec, err = readSpec(record.Source.SpecPath)
+			}
+			if err != nil {
+				return result, errResumeSource
+			}
+		case cliintent.Rollback:
+			spec, result.meta, err = resumeRollback(ctx, session.client, record)
+		case cliintent.Stop, cliintent.Start:
+			spec, result.meta, err = resumeWorkloadState(ctx, session.client, record)
 		}
-	case cliintent.Rollback:
-		spec, result.meta, err = resumeRollback(ctx, session.client, record)
-	case cliintent.Stop, cliintent.Start:
-		spec, result.meta, err = resumeWorkloadState(ctx, session.client, record)
 	}
 	if err != nil {
 		return result, err

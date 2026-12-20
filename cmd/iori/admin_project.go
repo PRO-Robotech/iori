@@ -215,15 +215,11 @@ func adminProjectReservationGrants(ctx context.Context, primary profile, credent
 	if err != nil || address.GetAccountId() != project.AccountID || address.GetProjectId() != project.ID {
 		return nil, errors.New("the Iori reservation does not match this user, Project, parent or registration profile. Check the reservation ID and auth status, then use the original profile")
 	}
-	env := &iamv1.ResourceRef{Type: "iori.environment", Id: address.GetEnvironmentId()}
-	user := &iamv1.Subject{Type: iamv1.SubjectType_SUBJECT_TYPE_USER, Id: userID}
-	grants := []ioriclient.KanameProjectGrant{
-		{ProjectID: project.ID, RoleID: adminProjectOperatorRole, Subject: user, Targets: []*iamv1.ResourceRef{env}},
-		{ProjectID: project.ID, RoleID: adminProjectControllerRole, Subject: adminProjectServiceAccount(controller), Targets: []*iamv1.ResourceRef{env}},
-	}
+	grants := adminProjectEnvironmentGrants(project.ID, address.GetEnvironmentId(), userID, controller)
 	if application == "" {
 		app := &iamv1.ResourceRef{Type: "iori.application", Id: address.GetApplicationId()}
-		grants[0].Targets = []*iamv1.ResourceRef{app, env}
+		grants[0].Targets = append([]*iamv1.ResourceRef{app}, grants[0].Targets...)
+		user := grants[0].Subject
 		grants = append(grants,
 			ioriclient.KanameProjectGrant{
 				ProjectID: project.ID, RoleID: adminProjectImageUserRole, Subject: user, Targets: []*iamv1.ResourceRef{app},
@@ -234,6 +230,14 @@ func adminProjectReservationGrants(ctx context.Context, primary profile, credent
 		)
 	}
 	return grants, nil
+}
+
+func adminProjectEnvironmentGrants(project, environment, user, controller string) []ioriclient.KanameProjectGrant {
+	target := &iamv1.ResourceRef{Type: "iori.environment", Id: environment}
+	return []ioriclient.KanameProjectGrant{
+		{ProjectID: project, RoleID: adminProjectOperatorRole, Subject: &iamv1.Subject{Type: iamv1.SubjectType_SUBJECT_TYPE_USER, Id: user}, Targets: []*iamv1.ResourceRef{target}},
+		{ProjectID: project, RoleID: adminProjectControllerRole, Subject: adminProjectServiceAccount(controller), Targets: []*iamv1.ResourceRef{target}},
+	}
 }
 
 func adminProjectServiceAccount(id string) *iamv1.Subject {
