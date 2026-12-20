@@ -11,6 +11,8 @@
   {{- $intake = mustFromJson (get ((lookup "v1" "ConfigMap" $namespace "iori-wal-genesis-intake").data | default dict) "intake.json") -}}
 {{- end -}}
 {{- $clientSelectors := include "iori.databaseClientsSelectors" . | fromJsonArray -}}
+{{- $capture := include "iori.cnpgQualificationCaptureWAL" . -}}
+{{- $peerCount := add (len $clientSelectors) (ternary 1 0 (not (empty $capture))) -}}
 {{- $mount := "/var/run/iori/database-clients" -}}
 {{- $cliLogin := include "iori.apiCLILogin" . | fromJson -}}
 {{- $apiAccount := include "iori.apiServiceAccount" (dict "root" . "cliLogin" $cliLogin) -}}
@@ -21,6 +23,9 @@
     "intakeFile" (printf "%s/intake.json" $mount) "clients" $clientSelectors -}}
 {{- if $unified -}}
   {{- $_ := set $config "templateIdentity" $intake.identity -}}
+{{- end }}
+{{- if $capture -}}
+  {{- $_ := set $config "qualificationCapture" true -}}
 {{- end }}
 apiVersion: v1
 kind: ConfigMap
@@ -100,16 +105,28 @@ spec:
         object.spec.ingress[0].ports[0].protocol == 'TCP' &&
         object.spec.ingress[0].ports[0].port == 5432 &&
         !has(object.spec.ingress[0].ports[0].endPort) &&
-        size(object.spec.ingress[0].from) == {{ len $clientSelectors }}
+        size(object.spec.ingress[0].from) == {{ $peerCount }}
       message: The policy must admit exactly the installed PostgreSQL clients on TCP port 5432.
     {{- range $i, $selector := $clientSelectors }}
     {{- $peer := printf "object.spec.ingress[0].from[%d]" $i }}
     - expression: >-
-        size(object.spec.ingress) == 1 && size(object.spec.ingress[0].from) == {{ len $clientSelectors }} &&
+        size(object.spec.ingress) == 1 && size(object.spec.ingress[0].from) == {{ $peerCount }} &&
         has({{ $peer }}.podSelector) && !has({{ $peer }}.namespaceSelector) && !has({{ $peer }}.ipBlock) &&
         (!has({{ $peer }}.podSelector.matchExpressions) || size({{ $peer }}.podSelector.matchExpressions) == 0) &&
         {{ $peer }}.podSelector.matchLabels == {{ $selector | toJson }}
       message: This client must use the pinned same-namespace Pod selector.
+    {{- end }}
+    {{- if $capture }}
+    {{- $peer := printf "object.spec.ingress[0].from[%d]" (len $clientSelectors) }}
+    {{- $capturePeer := include "iori.cnpgQualificationCapturePeer" . | fromJson }}
+    - expression: >-
+        size(object.spec.ingress) == 1 && size(object.spec.ingress[0].from) == {{ $peerCount }} &&
+        has({{ $peer }}.namespaceSelector) && has({{ $peer }}.podSelector) && !has({{ $peer }}.ipBlock) &&
+        (!has({{ $peer }}.namespaceSelector.matchExpressions) || size({{ $peer }}.namespaceSelector.matchExpressions) == 0) &&
+        (!has({{ $peer }}.podSelector.matchExpressions) || size({{ $peer }}.podSelector.matchExpressions) == 0) &&
+        {{ $peer }}.namespaceSelector.matchLabels == {{ $capturePeer.namespaceSelector.matchLabels | toJson }} &&
+        {{ $peer }}.podSelector.matchLabels == {{ $capturePeer.podSelector.matchLabels | toJson }}
+      message: Qualification capture requires both the pinned namespace and Pod selector.
     {{- end }}
 ---
 apiVersion: admissionregistration.k8s.io/v1

@@ -13,17 +13,18 @@ import (
 )
 
 type databaseClientsConfig struct {
-	TemplateIdentity string              `json:"templateIdentity,omitempty"`
-	Origin           string              `json:"origin"`
-	CAFile           string              `json:"caFile"`
-	TokenFile        string              `json:"tokenFile"`
-	Namespace        string              `json:"namespace"`
-	Cluster          string              `json:"cluster"`
-	NodeName         string              `json:"nodeName"`
-	Admission        string              `json:"admission"`
-	InstallationID   string              `json:"installationId"`
-	IntakeFile       string              `json:"intakeFile"`
-	Clients          []map[string]string `json:"clients"`
+	TemplateIdentity     string              `json:"templateIdentity,omitempty"`
+	Origin               string              `json:"origin"`
+	CAFile               string              `json:"caFile"`
+	TokenFile            string              `json:"tokenFile"`
+	Namespace            string              `json:"namespace"`
+	Cluster              string              `json:"cluster"`
+	NodeName             string              `json:"nodeName"`
+	Admission            string              `json:"admission"`
+	InstallationID       string              `json:"installationId"`
+	IntakeFile           string              `json:"intakeFile"`
+	Clients              []map[string]string `json:"clients"`
+	QualificationCapture bool                `json:"qualificationCapture,omitempty"`
 }
 
 // ConfigureKindDatabaseClients checks or opens the exact installed SQL policy.
@@ -59,6 +60,7 @@ func ConfigureKindDatabaseClients(ctx context.Context, path string, open bool) e
 		Admission: admission, Closed: intake.closedAdmission(), IntakeIdentity: intake.Identity,
 		ClusterName: intake.Cluster, Clients: config.Clients, TemplateIdentity: config.TemplateIdentity,
 		ClusterUID: intake.ClusterUID, NodeName: config.NodeName,
+		QualificationCapture: config.QualificationCapture,
 	}
 	// An open attempt issues at most one CAS. If its outcome is uncertain,
 	// Kubernetes restarts the init container and it checks the stored policy.

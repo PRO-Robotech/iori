@@ -27,14 +27,15 @@ var ErrDatabaseClientsClosed = errors.New("Kind PostgreSQL client policy is clos
 // KindDatabaseClientsConfig binds a Helm-owned NetworkPolicy to the original
 // admission, its installed CNPG cluster, and the exact permitted Pod selectors.
 type KindDatabaseClientsConfig struct {
-	TemplateIdentity string
-	ClusterUID       string
-	NodeName         string
-	Admission        WALAdmissionConfig
-	Closed           ClosedWALBootstrap
-	IntakeIdentity   string
-	ClusterName      string
-	Clients          []map[string]string
+	TemplateIdentity     string
+	ClusterUID           string
+	NodeName             string
+	Admission            WALAdmissionConfig
+	Closed               ClosedWALBootstrap
+	IntakeIdentity       string
+	ClusterName          string
+	Clients              []map[string]string
+	QualificationCapture bool
 }
 
 // EnsureKindDatabaseClients verifies the published WAL and the same-release
@@ -42,7 +43,8 @@ type KindDatabaseClientsConfig struct {
 // Read-only callers wait for that transition before loading SQL credentials.
 func EnsureKindDatabaseClients(ctx context.Context, cfg KindDatabaseClientsConfig, open bool) error {
 	c := cfg.Admission
-	if !dnsLabel.MatchString(cfg.ClusterName) || !validKindDatabaseClientLabels(cfg.Clients) {
+	if !dnsLabel.MatchString(cfg.ClusterName) || !validKindDatabaseClientLabels(cfg.Clients) ||
+		cfg.QualificationCapture && (cfg.TemplateIdentity == "" || cfg.ClusterName != "iori-postgres" || c.Namespace != "prt-iori") {
 		return ErrInvalidConfig
 	}
 	if err := cfg.verifyPublished(ctx); err != nil {
@@ -192,6 +194,12 @@ func (c KindDatabaseClientsConfig) policySpecs() (closed, open json.RawMessage) 
 	from := make([]map[string]any, 0, len(c.Clients))
 	for _, labels := range c.Clients {
 		from = append(from, map[string]any{"podSelector": selector(labels)})
+	}
+	if c.QualificationCapture {
+		from = append(from, map[string]any{
+			"namespaceSelector": selector(map[string]string{"kubernetes.io/metadata.name": "prt-cnpg"}),
+			"podSelector":       selector(map[string]string{"app.kubernetes.io/name": "iori-cnpg-qualification-capture", "app.kubernetes.io/instance": "cnpg"}),
+		})
 	}
 	spec["ingress"] = []map[string]any{{
 		"from":  from,

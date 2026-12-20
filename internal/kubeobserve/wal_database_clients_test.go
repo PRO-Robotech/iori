@@ -115,6 +115,31 @@ func fullKindDatabaseClients() []map[string]string {
 	}
 }
 
+func TestQualificationCaptureSQLPeerRemainsClosedUntilWALPublication(t *testing.T) {
+	cfg := KindDatabaseClientsConfig{ClusterName: "iori-postgres", Clients: fullKindDatabaseClients(), QualificationCapture: true}
+	if err := EnsureKindDatabaseClients(t.Context(), cfg, true); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("non-unified capture policy returned %v", err)
+	}
+	closed, opened := cfg.policySpecs()
+	cfg.QualificationCapture = false
+	plainClosed, plainOpened := cfg.policySpecs()
+	if string(closed) != string(plainClosed) || string(opened) == string(plainOpened) {
+		t.Fatal("capture must extend only the published policy")
+	}
+	var policy struct {
+		Ingress []struct {
+			From []json.RawMessage `json:"from"`
+		} `json:"ingress"`
+	}
+	if err := json.Unmarshal(opened, &policy); err != nil || len(policy.Ingress) != 1 || len(policy.Ingress[0].From) != len(cfg.Clients)+1 {
+		t.Fatalf("invalid published peer list: %v", err)
+	}
+	const wanted = `{"namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":"prt-cnpg"}},"podSelector":{"matchLabels":{"app.kubernetes.io/instance":"cnpg","app.kubernetes.io/name":"iori-cnpg-qualification-capture"}}}`
+	if got := policy.Ingress[0].From[len(cfg.Clients)]; !sameGenesisJSON(got, wanted) {
+		t.Fatalf("capture peer %s does not bind both selectors", got)
+	}
+}
+
 func TestKindDatabaseClientLabels(t *testing.T) {
 	combined := fullKindDatabaseClients()
 	eighth := map[string]string{"app.kubernetes.io/name": "eighth", "app.kubernetes.io/instance": "eighth"}

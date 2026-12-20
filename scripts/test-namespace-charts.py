@@ -1018,6 +1018,38 @@ class NamespaceChartTests(unittest.TestCase):
             "certificateProfile": "iori-database", "openBaoBindingLease": {"enabled": True},
         })
 
+    def test_iori_cnpg_capture_joins_the_published_database_policy_and_wal(self):
+        values = self.iori_inputs()
+        baseline = self.render_database_qualification(values)
+        pin = "7" * 64
+        values.setdefault("databaseOrder", {})["qualificationCapture"] = {"walClientSpkiSha256": pin}
+        docs = self.render_database_qualification(values)
+        peer = {
+            "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "prt-cnpg"}},
+            "podSelector": {"matchLabels": {"app.kubernetes.io/name": "iori-cnpg-qualification-capture",
+                                            "app.kubernetes.io/instance": "cnpg"}},
+        }
+        sql_policy = "NetworkPolicy", "iori-postgres-clients"
+        self.assertEqual(docs[sql_policy]["spec"], baseline[sql_policy]["spec"])
+        self.assertEqual(docs[sql_policy]["spec"]["ingress"], [])
+        cm = json.loads(docs["ConfigMap", "iori-postgres-clients"]["data"]["config.json"])
+        self.assertTrue(cm["qualificationCapture"])
+        admission = docs["ValidatingAdmissionPolicy", "iori-kind-database-clients"]["spec"]["validations"][-1]["expression"]
+        for selector, setting in peer.items():
+            self.assertIn(f"{selector}.matchLabels == {json.dumps(setting['matchLabels'], sort_keys=True, separators=(',', ':'))}", admission)
+        policy = docs["NetworkPolicy", "iori-proxy"]["spec"]["ingress"]
+        wal_port = next(rule for rule in policy if rule["ports"] == [{"protocol": "TCP", "port": "postgres-wal"}])
+        self.assertIn(peer, wal_port["from"])
+        wal, = [config for (kind, _), data in docs.items() if kind == "ConfigMap"
+                for body in (data.get("data", {}).get("config.json", "{}"),)
+                for config in (json.loads(body),) if config.get("allowedCallers", {}).get("qualificationCapture")]
+        self.assertEqual(wal["allowedCallers"]["qualificationCapture"], {
+            "uri": "spiffe://iori-kind.local/ns/prt-cnpg/sa/iori-cnpg-qualification-wal", "spkiSha256": pin,
+        })
+        postgres = docs["Cluster", "iori-postgres"]["spec"]["postgresql"]
+        self.assertIn("hostssl iori +iori_db_order_qualification 10.244.0.0/16 cert map=iori_q_capture", postgres["pg_hba"])
+        self.assertIn("iori_q_capture_directory iori_database_qualification_capture_directory iori_db_order_scope_directory", postgres["pg_ident"])
+
     def test_iori_database_qualification_mounts_separate_postgres_clients(self):
         values = self.iori_inputs()
         base = self.render("iori", values=values)
