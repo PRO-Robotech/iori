@@ -24,90 +24,16 @@ import (
 )
 
 const (
-	assignmentOpenBaoV2AuthorizePath  = "/internal/iori/v1/openbao-current-authorization"
-	assignmentOpenBaoV2RevalidatePath = "/internal/iori/v1/openbao-current-revalidation"
 	assignmentOpenBaoV2CredentialPath = "/internal/iori/v1/openbao-current-credential"
-	assignmentOpenBaoV2LeasePath      = "/internal/iori/v1/openbao-initial-binding-lease"
 	assignmentOpenBaoV2PortLimit      = 16 << 10
 )
 
-type assignmentOpenBaoV2GrantRequest struct {
-	ID            string                                     `json:"id"`
-	ObservationID string                                     `json:"observationId"`
-	ActorUID      string                                     `json:"actorUid"`
-	Receipt       kindidentity.DatabaseEnrollmentReceipt     `json:"receipt"`
-	Target        kindidentity.DatabaseCurrentBindingTarget  `json:"target"`
-	Purpose       kindidentity.DatabaseCurrentBindingPurpose `json:"purpose"`
-	Probe         dbordereffect.OpenBaoCurrentProbe          `json:"probe,omitzero"`
-}
-
-func (r assignmentOpenBaoV2GrantRequest) valid() bool {
-	target, receipt := r.Target, r.Receipt
-	if !jwsv1.ValidJTI(r.ID) || !jwsv1.ValidJTI(r.ObservationID) || !jwsv1.ValidJTI(r.ActorUID) ||
-		receipt.Version != kindidentity.DatabaseEnrollmentKubernetesVersion ||
-		receipt.Generation != target.Enrollment.Generation || receipt.Scope != target.Order.Key.Scope ||
-		receipt.Namespace != target.Vault.Namespace || receipt.NamespaceID != target.Enrollment.NamespaceID ||
-		receipt.BindingMount != target.Vault.KVMount || receipt.BindingAccessor != target.Enrollment.MountAccessor ||
-		target.ServerSPKI == ([sha256.Size]byte{}) || target.Vault.Origin != databaseOpenBaoOrigin {
-		return false
-	}
-	if _, err := kindidentity.DatabaseEnrollmentReceiptSHA256(receipt); err != nil {
-		return false
-	}
-	if _, err := kindidentity.ValidateDatabaseCurrentBindingTarget(target, r.Purpose); err != nil {
-		return false
-	}
-	switch r.Purpose {
-	case kindidentity.DatabaseCurrentBindingValues:
-		return r.Probe == dbordereffect.OpenBaoVersionOne
-	case kindidentity.DatabaseCurrentBindingMetadata:
-		return r.Probe == dbordereffect.OpenBaoMetadataBefore || r.Probe == dbordereffect.OpenBaoMetadataAfter
-	default:
-		return r.Purpose == kindidentity.DatabaseCurrentBindingAudit && r.Probe == ""
-	}
-}
-
-type assignmentOpenBaoV2Grant struct {
-	Request          assignmentOpenBaoV2GrantRequest `json:"request"`
-	WriterSessionID  string                          `json:"writerSessionId"`
-	AssignmentSHA256 [sha256.Size]byte               `json:"assignmentSha256"`
-	IssuedAt         time.Time                       `json:"issuedAt"`
-	ExpiresAt        time.Time                       `json:"expiresAt"`
-	Proof            []byte                          `json:"proof,omitzero"`
-}
-
-func (g assignmentOpenBaoV2Grant) body() ([]byte, error) {
-	g.Proof = nil
-	raw, err := json.Marshal(g)
-	return append([]byte("iori/database/openbao/current-binding-grant/v2\x00"), raw...), err
-}
-
-func (g assignmentOpenBaoV2Grant) verify(public ed25519.PublicKey, now time.Time) bool {
-	if len(g.Proof) != ed25519.SignatureSize || len(public) != ed25519.PublicKeySize || !g.Request.valid() ||
-		!jwsv1.ValidJTI(g.WriterSessionID) || g.AssignmentSHA256 == ([sha256.Size]byte{}) ||
-		g.IssuedAt.IsZero() || now.Before(g.IssuedAt) || !now.Before(g.ExpiresAt) || g.ExpiresAt.Sub(g.IssuedAt) > dborderowner.DatabaseProviderProbeLifetime {
-		return false
-	}
-	body, err := g.body()
-	return err == nil && ed25519.Verify(public, body, g.Proof)
-}
-
-type assignmentOpenBaoV2LeaseRequest struct {
-	Nonce   string                                    `json:"nonce"`
-	Receipt kindidentity.DatabaseEnrollmentReceipt    `json:"receipt"`
-	Server  [sha256.Size]byte                         `json:"serverSpkiSha256"`
-	Query   dbordereffect.OpenBaoBindingIssuanceQuery `json:"query"`
-}
-
-type assignmentOpenBaoV2LeaseReply struct {
-	Nonce string                                      `json:"nonce"`
-	Lease dbordereffect.OpenBaoBindingEnrollmentLease `json:"lease"`
-	Proof []byte                                      `json:"proof"`
-}
-
-type assignmentOpenBaoV2GrantAcknowledgment struct {
-	ID string `json:"id"`
-}
+type (
+	assignmentOpenBaoV2GrantRequest = kindidentity.DatabaseBindingGrantRequest
+	assignmentOpenBaoV2Grant        = kindidentity.DatabaseBindingGrant
+	assignmentOpenBaoV2LeaseRequest = kindidentity.DatabaseBindingLeaseRequest
+	assignmentOpenBaoV2LeaseReply   = kindidentity.DatabaseBindingLeaseReply
+)
 
 // AssignmentDatabaseOpenBaoV2Endpoint uses the installation's authenticated
 // mTLS client and the exact serving SPKI of one independently run owner.
@@ -143,9 +69,10 @@ type AssignmentDatabaseOpenBaoV2PortsConfig struct {
 // AssignmentDatabaseOpenBaoV2Ports joins the installed private authorities.
 // It retains the public grant key and the controller's mTLS client identities.
 type AssignmentDatabaseOpenBaoV2Ports struct {
-	grant, revalidate, lease, values, metadata, audit *ownerhttp.Client
-	public                                            ed25519.PublicKey
-	config                                            AssignmentDatabaseOpenBaoV2PortsConfig
+	values, metadata, audit *ownerhttp.Client
+	sessions                *activeDatabaseWriterSessions
+	public                  ed25519.PublicKey
+	config                  AssignmentDatabaseOpenBaoV2PortsConfig
 }
 
 func NewAssignmentDatabaseOpenBaoV2Ports(config AssignmentDatabaseOpenBaoV2PortsConfig) (*AssignmentDatabaseOpenBaoV2Ports, error) {
@@ -180,20 +107,6 @@ func NewAssignmentDatabaseOpenBaoV2Ports(config AssignmentDatabaseOpenBaoV2Ports
 		transport.PeerSPKISHA256 = pin
 		transport.RequestLimit, transport.ResponseLimit = assignmentOpenBaoV2PortLimit, assignmentOpenBaoV2PortLimit
 		transport.MinTLSVersion, transport.CancelDialWithRequest = tls.VersionTLS13, true
-		if i == 0 {
-			transport.Path = assignmentOpenBaoV2AuthorizePath
-			if p.grant, err = ownerhttp.New(transport); err != nil {
-				return nil, err
-			}
-			transport.Path = assignmentOpenBaoV2RevalidatePath
-			if p.revalidate, err = ownerhttp.New(transport); err != nil {
-				return nil, err
-			}
-			transport.Path = assignmentOpenBaoV2LeasePath
-			if p.lease, err = ownerhttp.New(transport); err != nil {
-				return nil, err
-			}
-		}
 		transport.Path = assignmentOpenBaoV2CredentialPath
 		client, err := ownerhttp.New(transport)
 		if err != nil {
@@ -243,19 +156,20 @@ func (p *AssignmentDatabaseOpenBaoV2Ports) ReadLease(ctx context.Context, report
 		return none, nil, dborderowner.ErrUnavailable
 	}
 	req := assignmentOpenBaoV2LeaseRequest{Nonce: nonce.String(), Receipt: report.Receipt, Server: report.OpenBaoServerSPKISHA256, Query: query}
-	var response assignmentOpenBaoV2LeaseReply
-	if err := postAssignmentOpenBaoV2(ctx, p.lease, req, &response); err != nil || response.Nonce != req.Nonce || response.Lease.Query != query ||
-		len(response.Proof) != ed25519.SignatureSize {
+	order := query.Claim.Request.Intent.Order
+	result, err := p.readControl(ctx, kindidentity.DatabaseBindingControlRequest{Kind: kindidentity.DatabaseBindingSignLease,
+		Nonce: req.Nonce, Key: order.Key, Generation: report.Receipt.Generation, SignLease: &req})
+	if err != nil || result.Lease == nil {
 		return none, nil, dborderowner.ErrUnavailable
 	}
-	return response.Lease, response.Proof, nil
+	return result.Lease.Lease, result.Lease.Proof, nil
 }
 
 func (p *AssignmentDatabaseOpenBaoV2Ports) OpenCurrent(ctx context.Context, report DatabaseEnrollmentReportReadback) (
 	AssignmentDatabaseOpenBaoV2Current, error,
 ) {
 	r := report.Receipt
-	if p == nil || ctx == nil || ctx.Err() != nil || r.Version != kindidentity.DatabaseEnrollmentKubernetesVersion {
+	if p == nil || p.sessions == nil || ctx == nil || ctx.Err() != nil || r.Version != kindidentity.DatabaseEnrollmentKubernetesVersion {
 		return AssignmentDatabaseOpenBaoV2Current{}, dborderowner.ErrDenied
 	}
 	uids, err := p.roleUIDs(ctx)
@@ -319,14 +233,16 @@ func (p *AssignmentDatabaseOpenBaoV2Ports) credential(ctx context.Context, clien
 		return none, dborderowner.ErrUnavailable
 	}
 	request.ID = id.String()
-	if !request.valid() {
+	if !request.Valid() {
 		return none, dborderowner.ErrDenied
 	}
-	var grant assignmentOpenBaoV2Grant
-	if err := postAssignmentOpenBaoV2(ctx, p.grant, request, &grant); err != nil || !grant.verify(p.public, time.Now()) ||
-		!sameAssignmentOpenBaoV2GrantRequest(grant.Request, request) {
+	key, generation := request.Target.Order.Key, request.Receipt.Generation
+	result, err := p.readControl(ctx, kindidentity.DatabaseBindingControlRequest{Kind: kindidentity.DatabaseBindingAuthorize,
+		Nonce: request.ID, Key: key, Generation: generation, Authorize: &request})
+	if err != nil || result.Grant == nil || !result.Grant.Verify(p.public, time.Now()) {
 		return none, dborderowner.ErrUnavailable
 	}
+	grant := *result.Grant
 	ctx, cancel := context.WithDeadline(ctx, grant.ExpiresAt)
 	defer cancel()
 	var secret dbordereffect.OpenBaoBindingNativeRequestCredential
@@ -343,20 +259,54 @@ func (p *AssignmentDatabaseOpenBaoV2Ports) credential(ctx context.Context, clien
 		secret.ExpiresAt.After(grant.ExpiresAt) || len(secret.Token) == 0 || len(secret.Token) > 16<<10 || strings.TrimSpace(secret.Token) != secret.Token {
 		return none, dborderowner.ErrUnavailable
 	}
-	var ack assignmentOpenBaoV2GrantAcknowledgment
-	if err := postAssignmentOpenBaoV2(ctx, p.revalidate, grant, &ack); err != nil || ack.ID != request.ID ||
-		ctx.Err() != nil || !time.Now().Before(secret.ExpiresAt) {
+	nonce, err := uuid.NewRandom()
+	if err != nil {
 		return none, dborderowner.ErrUnavailable
+	}
+	result, err = p.readControl(ctx, kindidentity.DatabaseBindingControlRequest{Kind: kindidentity.DatabaseBindingRevalidate,
+		Nonce: nonce.String(), Key: key, Generation: generation, Revalidate: &grant})
+	if err != nil || !result.Revalidated || ctx.Err() != nil || !time.Now().Before(secret.ExpiresAt) {
+		return none, dborderowner.ErrUnavailable
+	}
+	if result.ValidUntil.Before(secret.ExpiresAt) {
+		secret.ExpiresAt = result.ValidUntil
 	}
 	return secret, nil
 }
 
-func sameAssignmentOpenBaoV2GrantRequest(first, second assignmentOpenBaoV2GrantRequest) bool {
-	firstDigest, firstErr := kindidentity.DatabaseEnrollmentReceiptSHA256(first.Receipt)
-	secondDigest, secondErr := kindidentity.DatabaseEnrollmentReceiptSHA256(second.Receipt)
-	return firstErr == nil && secondErr == nil && firstDigest == secondDigest &&
-		first.ID == second.ID && first.ObservationID == second.ObservationID && first.ActorUID == second.ActorUID && first.Target == second.Target &&
-		first.Purpose == second.Purpose && first.Probe == second.Probe
+func (p *AssignmentDatabaseOpenBaoV2Ports) readControl(ctx context.Context, request kindidentity.DatabaseBindingControlRequest) (
+	*kindidentity.DatabaseBindingControlResult, error,
+) {
+	if p == nil || p.sessions == nil || ctx == nil || ctx.Err() != nil {
+		return nil, dborderowner.ErrUnavailable
+	}
+	writer, err := p.sessions.lookup(ctx, request.Key.Scope)
+	if err != nil || p.sessions.bindingControl == nil || !jwsv1.ValidJTI(writer.publicationID) {
+		return nil, dborderowner.ErrUnavailable
+	}
+	request.WriterSessionID = writer.publicationID
+	return readActiveDatabaseWriter(ctx, p.sessions, writer, func(live context.Context) (*kindidentity.DatabaseBindingControlResult, error) {
+		return p.requestControl(live, request, p.sessions.bindingControl)
+	})
+}
+
+func (p *AssignmentDatabaseOpenBaoV2Ports) requestControl(ctx context.Context, request kindidentity.DatabaseBindingControlRequest,
+	submit kindidentity.DatabaseBindingControlSource,
+) (*kindidentity.DatabaseBindingControlResult, error) {
+	started := time.Now().UTC()
+	until := started.Add(dborderowner.DatabaseProviderProbeLifetime)
+	if request.Revalidate != nil && request.Revalidate.ExpiresAt.Before(until) {
+		until = request.Revalidate.ExpiresAt
+	}
+	ctx, stop := context.WithDeadline(ctx, until)
+	defer stop()
+	deadline, _ := ctx.Deadline()
+	request.Version, request.StartedAt, request.Deadline = 1, started, deadline.UTC()
+	result, err := submit(ctx, request)
+	if err != nil || result == nil || ctx.Err() != nil || !result.Verify(request, p.public, time.Now()) || result.Denied {
+		return nil, dborderowner.ErrUnavailable
+	}
+	return result, nil
 }
 
 func postAssignmentOpenBaoV2[T any](ctx context.Context, client *ownerhttp.Client, request any, reply *T) error {

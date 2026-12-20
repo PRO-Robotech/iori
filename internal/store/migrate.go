@@ -158,6 +158,9 @@ var databasePublicationActivationsSQL string
 //go:embed migrations/20261220232000_database_publication_reads.sql
 var databasePublicationReadsSQL string
 
+//go:embed migrations/20261220233000_database_binding_control.sql
+var databaseBindingControlSQL string
+
 const (
 	migrationLock                    int64 = 0x694f52494d494752
 	vaultPublishedInventoryVersion         = 20261207130000
@@ -221,6 +224,7 @@ var migrations = []migration{
 	{20261220224000, cnpgKindQualificationCaptureSQL},
 	{20261220225000, databasePublicationActivationsSQL},
 	{20261220232000, databasePublicationReadsSQL},
+	{20261220233000, databaseBindingControlSQL},
 }
 
 // Migrate applies pending embedded schema migrations using an administrative connection.

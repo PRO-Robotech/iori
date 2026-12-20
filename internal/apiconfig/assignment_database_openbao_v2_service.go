@@ -46,35 +46,41 @@ type assignmentOpenBaoV2PlatformProfile struct {
 	Kubernetes                *kindidentity.DatabaseV2RuntimeKubernetes `json:"kubernetes,omitempty"`
 }
 
-// OpenAssignmentDatabaseOpenBaoV2Authority opens the private control routes
-// in the existing values, metadata or platform process.
+type AssignmentDatabaseOpenBaoV2AuthorityRuntime struct {
+	Server    *http.Server
+	Reconcile func(context.Context) error
+	Close     func()
+}
+
+// OpenAssignmentDatabaseOpenBaoV2Authority opens the purpose-specific
+// credential route and, for the platform, the central directory reconciler.
 func OpenAssignmentDatabaseOpenBaoV2Authority(ctx context.Context, path string, purpose kindidentity.DatabaseCurrentBindingPurpose) (
-	*http.Server, func(), error,
+	*AssignmentDatabaseOpenBaoV2AuthorityRuntime, error,
 ) {
 	if ctx == nil || ctx.Err() != nil {
-		return nil, nil, dborderowner.ErrUnavailable
+		return nil, dborderowner.ErrUnavailable
 	}
 	switch purpose {
 	case kindidentity.DatabaseCurrentBindingValues, kindidentity.DatabaseCurrentBindingMetadata, kindidentity.DatabaseCurrentBindingAudit:
 	default:
-		return nil, nil, dborderowner.ErrInvalid
+		return nil, dborderowner.ErrInvalid
 	}
 	raw, err := readMaterial(path, maxConfigSize, false)
 	if err != nil {
-		return nil, nil, dborderowner.ErrUnavailable
+		return nil, dborderowner.ErrUnavailable
 	}
 	defer clear(raw)
 	var cfg assignmentOpenBaoV2AuthorityProfile
 	if err := decodeStrictJSON(raw, &cfg, "OpenBao V2 authority profile"); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	if (purpose == kindidentity.DatabaseCurrentBindingAudit) != (cfg.Platform != nil) {
-		return nil, nil, dborderowner.ErrInvalid
+		return nil, dborderowner.ErrInvalid
 	}
 	var errSource error
 	if cfg.Platform != nil && cfg.Platform.Kubernetes != nil {
 		if cfg.PeerSPKISHA256 != "" || cfg.PeerSPKISHA256File != "" || cfg.Platform.WriterUID != "" || !cfg.Platform.Kubernetes.Valid() {
-			return nil, nil, dborderowner.ErrInvalid
+			return nil, dborderowner.ErrInvalid
 		}
 		cfg.PeerSPKISHA256, errSource = cfg.Platform.Kubernetes.IoriPin(ctx, kindidentity.DatabaseV2BrokerClientPin)
 	}
@@ -84,25 +90,25 @@ func OpenAssignmentDatabaseOpenBaoV2Authority(ctx context.Context, path string, 
 		cfg.Version != 1 || !jwsv1.ValidID(cfg.InstallationID) || !ownerhttp.ValidPeerURI(cfg.PeerURI) || (cfg.ActorUID != "" && !jwsv1.ValidJTI(cfg.ActorUID)) ||
 		!distinctAssignmentDatabaseFiles(nil, path, cfg.OpenBaoCAFile, cfg.KubernetesTokenFile, cfg.AudienceTokenFile, cfg.GrantPublicKeyFile,
 			cfg.Listen.CertificateFile, cfg.Listen.KeyFile, cfg.Listen.ClientCAFile) {
-		return nil, nil, dborderowner.ErrInvalid
+		return nil, dborderowner.ErrInvalid
 	}
 	podName, podUID := os.Getenv("IORI_OPENBAO_V2_POD_NAME"), os.Getenv("IORI_OPENBAO_V2_POD_UID")
 	if podName == "" || !jwsv1.ValidJTI(podUID) {
-		return nil, nil, dborderowner.ErrInvalid
+		return nil, dborderowner.ErrInvalid
 	}
 	public, err := loadD5LeasePublicKey(cfg.GrantPublicKeyFile)
 	if err != nil {
-		return nil, nil, dborderowner.ErrUnavailable
+		return nil, dborderowner.ErrUnavailable
 	}
 	server, err := ownerListener(cfg.Listen, "OpenBao V2 authority", dborderowner.DatabaseProviderProbeLifetime)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	leaf := server.TLSConfig.Certificates[0].Leaf
 	if leaf == nil || len(leaf.URIs) != 1 || leaf.URIs[0] == nil || leaf.URIs[0].String() == cfg.PeerURI ||
 		!ownerhttp.ValidPeerURI(leaf.URIs[0].String()) || !ownerhttp.MatchesPeerURI(leaf, leaf.URIs[0].String()) ||
 		sha256.Sum256(leaf.RawSubjectPublicKeyInfo) == peerPin || sha256.Sum256(leaf.RawSubjectPublicKeyInfo) == serverPin {
-		return nil, nil, dborderowner.ErrDenied
+		return nil, dborderowner.ErrDenied
 	}
 	server.TLSConfig.MinVersion = tls.VersionTLS13
 	server.TLSConfig.SessionTicketsDisabled = true
@@ -120,7 +126,7 @@ func OpenAssignmentDatabaseOpenBaoV2Authority(ctx context.Context, path string, 
 	if cfg.Platform != nil {
 		authority, release, err = cfg.openPlatform(ctx, serverPin)
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 	}
 	consumer := newAssignmentOpenBaoV2GrantConsumer(purpose, cfg.InstallationID, serverPin, public,
@@ -134,8 +140,12 @@ func OpenAssignmentDatabaseOpenBaoV2Authority(ctx context.Context, path string, 
 		})
 	server.BaseContext = func(net.Listener) context.Context { return ctx }
 	server.SetKeepAlivesEnabled(false)
-	server.Handler = assignmentOpenBaoV2AuthorityHandler(cfg.PeerURI, peerPin, consumer, authority)
-	return server, release, nil
+	server.Handler = assignmentOpenBaoV2AuthorityHandler(cfg.PeerURI, peerPin, consumer)
+	runtime := &AssignmentDatabaseOpenBaoV2AuthorityRuntime{Server: server, Close: release}
+	if authority != nil {
+		runtime.Reconcile = authority.reconcile
+	}
+	return runtime, nil
 }
 
 func (cfg assignmentOpenBaoV2AuthorityProfile) openPlatform(ctx context.Context, serverPin [sha256.Size]byte) (*assignmentOpenBaoV2Authority, func(), error) {

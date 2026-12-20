@@ -44,7 +44,7 @@ func (s *assignmentOpenBaoV2GrantConsumer) credential(ctx context.Context, grant
 	var none dbordereffect.OpenBaoBindingNativeRequestCredential
 	req := grant.Request
 	if ctx.Err() != nil || req.Purpose != s.purpose || req.Target.Order.Key.Scope.InstallationID != s.installation ||
-		req.Target.ServerSPKI != s.server || !grant.verify(s.public, time.Now()) || !s.consume(req.ID, grant.ExpiresAt) {
+		req.Target.ServerSPKI != s.server || !grant.Verify(s.public, time.Now()) || !s.consume(req.ID, grant.ExpiresAt) {
 		return none, dborderowner.ErrDenied
 	}
 	ctx, cancel := context.WithDeadline(ctx, grant.ExpiresAt)
@@ -74,14 +74,13 @@ func (s *assignmentOpenBaoV2GrantConsumer) consume(id string, expires time.Time)
 }
 
 func assignmentOpenBaoV2AuthorityHandler(uri string, peer [sha256.Size]byte,
-	consumer *assignmentOpenBaoV2GrantConsumer, platform *assignmentOpenBaoV2Authority,
+	consumer *assignmentOpenBaoV2GrantConsumer,
 ) http.Handler {
 	slots := make(chan struct{}, 32)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		path := r.URL.RequestURI()
-		if path != assignmentOpenBaoV2CredentialPath &&
-			(platform == nil || path != assignmentOpenBaoV2AuthorizePath && path != assignmentOpenBaoV2RevalidatePath && path != assignmentOpenBaoV2LeasePath) {
+		if path != assignmentOpenBaoV2CredentialPath {
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
@@ -109,7 +108,12 @@ func assignmentOpenBaoV2AuthorityHandler(uri string, peer [sha256.Size]byte,
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		response, err := dispatchAssignmentOpenBaoV2Authority(ctx, path, raw, consumer, platform)
+		var grant assignmentOpenBaoV2Grant
+		if decodeStrictJSON(raw, &grant, "OpenBao V2 grant") != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		response, err := consumer.credential(ctx, grant)
 		switch {
 		case errors.Is(err, dborderowner.ErrInvalid):
 			w.WriteHeader(http.StatusBadRequest)
@@ -130,32 +134,4 @@ func assignmentOpenBaoV2AuthorityHandler(uri string, peer [sha256.Size]byte,
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write(body)
 	})
-}
-
-func dispatchAssignmentOpenBaoV2Authority(ctx context.Context, path string, raw []byte,
-	consumer *assignmentOpenBaoV2GrantConsumer, platform *assignmentOpenBaoV2Authority,
-) (any, error) {
-	switch path {
-	case assignmentOpenBaoV2CredentialPath:
-		var grant assignmentOpenBaoV2Grant
-		if decodeStrictJSON(raw, &grant, "OpenBao V2 grant") == nil {
-			return consumer.credential(ctx, grant)
-		}
-	case assignmentOpenBaoV2AuthorizePath:
-		var request assignmentOpenBaoV2GrantRequest
-		if decodeStrictJSON(raw, &request, "OpenBao V2 grant request") == nil {
-			return platform.authorize(ctx, request)
-		}
-	case assignmentOpenBaoV2RevalidatePath:
-		var grant assignmentOpenBaoV2Grant
-		if decodeStrictJSON(raw, &grant, "OpenBao V2 grant") == nil {
-			return platform.revalidate(ctx, grant)
-		}
-	case assignmentOpenBaoV2LeasePath:
-		var request assignmentOpenBaoV2LeaseRequest
-		if decodeStrictJSON(raw, &request, "OpenBao V2 lease request") == nil {
-			return platform.signLease(ctx, request)
-		}
-	}
-	return nil, dborderowner.ErrInvalid
 }

@@ -57,6 +57,8 @@ type databaseEnrollmentAuthority struct {
 	readWitness      func(context.Context, dborderowner.Scope, string) ([]byte, error)
 	activation       databasePublicationActivationStorage
 	publicationReads databasePublicationReadStorage
+	bindingControl   databaseBindingControlStorage
+	bindingSlots     chan struct{}
 }
 
 func (c Config) mountDatabaseEnrollmentDirectory(ctx context.Context, server *http.Server, pool *pgxpool.Pool,
@@ -96,6 +98,9 @@ func (c Config) mountDatabaseEnrollmentDirectory(ctx context.Context, server *ht
 	if err := store.CheckDatabasePublicationReadStorage(ctx, pool); err != nil {
 		return err
 	}
+	if err := store.CheckDatabaseBindingControlStorage(ctx, pool); err != nil {
+		return err
+	}
 	installation := native.Installation
 	controller := "service_account:" + installation.ControllerSubjectID
 	cursor, err := c.Cursors.NewDatabaseEnrollmentCursor(c.Vault.InstallationID, kindidentity.DatabaseEnrollmentDirectoryClientURI,
@@ -112,6 +117,8 @@ func (c Config) mountDatabaseEnrollmentDirectory(ctx context.Context, server *ht
 		openBaoSPKI:      configuration.OpenBaoSPKI,
 		writerSPKI:       configuration.WriterSPKI,
 		publicationReads: newDatabasePublicationReadStorage(pool, wal, directory),
+		bindingControl:   newDatabaseBindingControlStorage(pool, wal, directory),
+		bindingSlots:     make(chan struct{}, 4),
 		readWitness: func(ctx context.Context, scope dborderowner.Scope, generation string) ([]byte, error) {
 			return store.ReadDatabaseEnrollmentWitness(ctx, pool, wal, scope.InstallationID, scope.Address, generation)
 		},
@@ -168,11 +175,11 @@ func (a *databaseEnrollmentAuthority) mount(server *http.Server) {
 func isDatabaseEnrollmentDirectoryPath(path string) bool {
 	return path == kindidentity.BaoDatabaseControllerWorkPath || path == kindidentity.BaoDatabaseEnrollmentConfirmationPath ||
 		path == kindidentity.BaoDatabaseEnrollmentReportPath || path == kindidentity.BaoDatabasePublicationActivationPath ||
-		isDatabaseWriterDirectoryPath(path) || databasePublicationReadKind(path) != ""
+		isDatabaseWriterDirectoryPath(path) || databasePublicationReadKind(path) != "" || isDatabaseBindingControlPath(path)
 }
 
 func isDatabaseWriterDirectoryPath(path string) bool {
-	return path == kindidentity.DatabaseEnrollmentWitnessPath || path == kindidentity.DatabasePublicationActivationPullPath ||
+	return path == kindidentity.DatabaseBindingControlRequestPath || path == kindidentity.DatabaseEnrollmentWitnessPath || path == kindidentity.DatabasePublicationActivationPullPath ||
 		path == kindidentity.DatabasePublicationActivationDonePath || path == kindidentity.DatabasePublicationReadClaimPath ||
 		path == kindidentity.DatabasePublicationReadDonePath
 }
@@ -215,6 +222,8 @@ func (a *databaseEnrollmentAuthority) ServeHTTP(w http.ResponseWriter, r *http.R
 	case kindidentity.BaoDatabaseInitialBindingPath, dborderbridge.NativePublicationConfirmationPath, kindidentity.DatabasePublicationCurrentPath,
 		kindidentity.DatabasePublicationReadClaimPath, kindidentity.DatabasePublicationReadDonePath:
 		limit = kindidentity.DatabasePublicationReadLimit
+	case kindidentity.DatabaseBindingControlRequestPath, kindidentity.DatabaseBindingControlClaimPath, kindidentity.DatabaseBindingControlCompletePath:
+		limit = kindidentity.DatabaseBindingControlLimit
 	default:
 		w.WriteHeader(http.StatusNotFound)
 		return
@@ -233,9 +242,13 @@ func (a *databaseEnrollmentAuthority) ServeHTTP(w http.ResponseWriter, r *http.R
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
+	slots := a.slots
+	if isDatabaseBindingControlPath(r.RequestURI) {
+		slots = a.bindingSlots
+	}
 	select {
-	case a.slots <- struct{}{}:
-		defer func() { <-a.slots }()
+	case slots <- struct{}{}:
+		defer func() { <-slots }()
 	default:
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
@@ -295,6 +308,12 @@ func (a *databaseEnrollmentAuthority) ServeHTTP(w http.ResponseWriter, r *http.R
 	default:
 		var until time.Time
 		switch r.RequestURI {
+		case kindidentity.DatabaseBindingControlRequestPath:
+			body, status, until = a.bindingControlRequest(ctx, raw)
+		case kindidentity.DatabaseBindingControlClaimPath:
+			body, status, until = a.claimBindingControl(ctx, raw)
+		case kindidentity.DatabaseBindingControlCompletePath:
+			body, status, until = a.completeBindingControl(ctx, raw)
 		case kindidentity.DatabasePublicationReadClaimPath:
 			body, status, until = a.claimPublicationRead(ctx, raw)
 		case kindidentity.DatabasePublicationReadDonePath:

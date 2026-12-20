@@ -31,14 +31,14 @@ func runWithOpenBaoV2Authority(ctx context.Context, purpose kindidentity.Databas
 			return serveOpenBaoV2PlatformAuthority(ctx, path)
 		})
 	} else {
-		server, release, err := apiconfig.OpenAssignmentDatabaseOpenBaoV2Authority(ctx, path, purpose)
+		authority, err := apiconfig.OpenAssignmentDatabaseOpenBaoV2Authority(ctx, path, purpose)
 		if err != nil {
 			return err
 		}
 		group.Go(func() error {
 			defer cancel()
-			defer release()
-			return apiserver.ServeOwner(ctx, server, "OpenBao V2 authority")
+			defer authority.Close()
+			return apiserver.ServeOwner(ctx, authority.Server, "OpenBao V2 authority")
 		})
 	}
 	group.Go(func() error {
@@ -57,10 +57,13 @@ func serveOpenBaoV2PlatformAuthority(ctx context.Context, path string) error {
 			return nil
 		case <-timer.C:
 		}
-		server, release, err := apiconfig.OpenAssignmentDatabaseOpenBaoV2Authority(ctx, path, kindidentity.DatabaseCurrentBindingAudit)
+		authority, err := apiconfig.OpenAssignmentDatabaseOpenBaoV2Authority(ctx, path, kindidentity.DatabaseCurrentBindingAudit)
 		if err == nil {
-			defer release()
-			return apiserver.ServeOwner(ctx, server, "OpenBao V2 authority")
+			defer authority.Close()
+			group, run := errgroup.WithContext(ctx)
+			group.Go(func() error { return authority.Reconcile(run) })
+			group.Go(func() error { return apiserver.ServeOwner(run, authority.Server, "OpenBao V2 authority") })
+			return group.Wait()
 		}
 		timer.Reset(2 * time.Second)
 	}

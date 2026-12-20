@@ -25,6 +25,7 @@ type activeDatabaseWriterSessions struct {
 	installationID    string
 	activation        *assignmentDatabasePublicationActivation
 	activationClient  func(context.Context) (kindidentity.DatabasePublicationActivationPull, kindidentity.DatabasePublicationActivationComplete, error)
+	bindingControl    kindidentity.DatabaseBindingControlSource
 	publicationReader func(context.Context) (kindidentity.DatabasePublicationReadClaimSource, kindidentity.DatabasePublicationReadCompletion, error)
 	enrollments       *databaseEnrollmentDirectory
 	mu                sync.Mutex

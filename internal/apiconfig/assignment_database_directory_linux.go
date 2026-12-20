@@ -85,6 +85,17 @@ func (w *loadedAssignmentInstallationWorkload) openAssignmentDatabaseDirectory(c
 				}
 				return kindidentity.NewDatabasePublicationActivationWriter(cfg.InstallationID, transport)
 			}
+			sessions.bindingControl = func(ctx context.Context, intent kindidentity.DatabaseBindingControlRequest) (*kindidentity.DatabaseBindingControlResult, error) {
+				transport, err := central(ctx)
+				if err != nil {
+					return nil, err
+				}
+				read, err := kindidentity.NewDatabaseBindingControlSource(cfg.InstallationID, transport)
+				if err != nil {
+					return nil, err
+				}
+				return read(ctx, intent)
+			}
 			sessions.publicationReader = func(ctx context.Context) (kindidentity.DatabasePublicationReadClaimSource, kindidentity.DatabasePublicationReadCompletion, error) {
 				transport, err := central(ctx)
 				if err != nil {

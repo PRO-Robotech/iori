@@ -176,7 +176,7 @@ func (n *loadedAssignmentDatabaseNative) factory(w *loadedAssignmentInstallation
 		var none NativeDatabaseOrderRuntime
 		if ctx == nil || ctx.Err() != nil || w == nil || w.embedded == nil || w.embedded.wal == nil || w.embedded.local == nil ||
 			w.embedded.local.preparation == nil || w.databaseEnrollments == nil || w.databaseEnrollments.reports == nil ||
-			w.databaseWriterSessions == nil || w.databaseWriterSessions.enrollments != w.databaseEnrollments ||
+			w.databaseWriterSessions == nil || w.databaseWriterSessions.bindingControl == nil || w.databaseWriterSessions.enrollments != w.databaseEnrollments ||
 			input.OpenBao == nil || cfg.Iori.FederatedCredential == nil {
 			return none, time.Time{}, dborderowner.ErrUnavailable
 		}
@@ -197,6 +197,8 @@ func (n *loadedAssignmentDatabaseNative) factory(w *loadedAssignmentInstallation
 			return none, time.Time{}, err
 		}
 		b := n.profile.OpenBao
+		ports := *n.ports
+		ports.sessions = w.databaseWriterSessions
 		provider, err := NewAssignmentDatabaseOpenBaoV2(AssignmentDatabaseOpenBaoV2Config{
 			Vault: vault, Observer: kindidentity.DatabaseEnrollmentObserverLogin{
 				OpenBaoOrigin: projection.OpenBaoOrigin, OpenBaoCAFile: projection.OpenBaoCAFile,
@@ -209,7 +211,7 @@ func (n *loadedAssignmentDatabaseNative) factory(w *loadedAssignmentInstallation
 			FingerprintKeyID: b.FingerprintKeyID, FingerprintKeyFile: b.FingerprintKeyFile,
 			IssuanceSeedFile: b.IssuanceSeedFile, IssuancePublicKeyFile: b.IssuancePublicKeyFile, EnrollmentLeasePublicKeyFile: b.EnrollmentLeasePublicKeyFile,
 			Confirm: w.databaseEnrollments.confirmCurrent, ConfirmFoundation: w.databaseEnrollments.reports.ConfirmFoundationAudit,
-			ConfirmInitialBinding: initial, ReadLease: n.ports.ReadLease, OpenCurrent: n.ports.OpenCurrent,
+			ConfirmInitialBinding: initial, ReadLease: ports.ReadLease, OpenCurrent: ports.OpenCurrent,
 		})
 		if err != nil {
 			return none, time.Time{}, err

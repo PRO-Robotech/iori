@@ -91,6 +91,10 @@ func TestAssignmentDatabaseOpenBaoV2GrantFencesAcceptedAndPublishedOrders(t *tes
 		t.Fatal(err)
 	}
 	defer release()
+	currentWriter, err := sessions.lookup(t.Context(), order.Key.Scope)
+	if err != nil {
+		t.Fatal(err)
+	}
 	target := kindidentity.DatabaseCurrentBindingTarget{Order: order, Vault: initial.Vault, Binding: initial.Binding, Enrollment: pin,
 		ServerSPKI: initial.ServerSPKISHA256}
 	public, private, err := ed25519.GenerateKey(rand.Reader)
@@ -115,16 +119,43 @@ func TestAssignmentDatabaseOpenBaoV2GrantFencesAcceptedAndPublishedOrders(t *tes
 	}
 	check := func() assignmentOpenBaoV2Grant {
 		t.Helper()
-		grant, err := authority.authorize(t.Context(), request())
-		if err != nil || !grant.verify(public, time.Now()) {
+		grant, err := authority.authorize(t.Context(), request(), currentWriter.publicationID)
+		if err != nil || !grant.Verify(public, time.Now()) {
 			t.Fatalf("live accepted order did not authorize current read: published=%t err=%v", published.Load(), err)
 		}
-		if ack, err := authority.revalidate(t.Context(), grant); err != nil || ack.ID != grant.Request.ID {
+		if until, err := authority.revalidate(t.Context(), grant); err != nil || !time.Now().Before(until) || until.After(grant.ExpiresAt) {
 			t.Fatalf("the current read could not be revalidated: %v", err)
 		}
 		return grant
 	}
 	before := check()
+	// The same provider checks drive the central pull contract. Only the
+	// signed request result crosses the directory and its deadline stays exact.
+	readControl := func(req kindidentity.DatabaseBindingControlRequest) *kindidentity.DatabaseBindingControlResult {
+		t.Helper()
+		ports := &AssignmentDatabaseOpenBaoV2Ports{public: public, sessions: sessions}
+		sessions.bindingControl = func(ctx context.Context, req kindidentity.DatabaseBindingControlRequest) (*kindidentity.DatabaseBindingControlResult, error) {
+			result, err := authority.bindingControlResult(ctx, req)
+			return &result, err
+		}
+		result, err := ports.readControl(t.Context(), req)
+		if err != nil {
+			t.Fatalf("signed binding control result was unavailable: %v", err)
+		}
+		return result
+	}
+	grantRequest := request()
+	authorized := readControl(kindidentity.DatabaseBindingControlRequest{Kind: kindidentity.DatabaseBindingAuthorize,
+		Nonce: grantRequest.ID, Key: order.Key, Generation: pin.Generation, Authorize: &grantRequest})
+	if authorized.Grant == nil || authorized.Grant.WriterSessionID != before.WriterSessionID ||
+		!authorized.Grant.Verify(public, time.Now()) {
+		t.Fatal("central authorization was not scoped to the current writer")
+	}
+	proof := readControl(kindidentity.DatabaseBindingControlRequest{Kind: kindidentity.DatabaseBindingRevalidate,
+		Nonce: uuid.NewString(), Key: order.Key, Generation: pin.Generation, Revalidate: authorized.Grant})
+	if !proof.Revalidated || proof.ValidUntil.After(authorized.Grant.ExpiresAt) {
+		t.Fatal("central revalidation extended the initial authorization")
+	}
 	initialRead, err := kindidentity.NewBaoDatabaseInitialBindingClient(receipt, transport, target.ServerSPKI,
 		target.Vault.Origin, target.Vault.KVMount+"/data/orders")
 	if err != nil {
@@ -153,7 +184,7 @@ func TestAssignmentDatabaseOpenBaoV2GrantFencesAcceptedAndPublishedOrders(t *tes
 	} {
 		substituted := request()
 		change(&substituted.Target)
-		if got, err := authority.authorize(t.Context(), substituted); err == nil || len(got.Proof) != 0 {
+		if got, err := authority.authorize(t.Context(), substituted, currentWriter.publicationID); err == nil || len(got.Proof) != 0 {
 			t.Fatal("the authority signed a substituted current binding target")
 		}
 	}
@@ -177,7 +208,41 @@ func TestAssignmentDatabaseOpenBaoV2GrantFencesAcceptedAndPublishedOrders(t *tes
 	if _, err := consumer.credential(t.Context(), after); !errors.Is(err, dborderowner.ErrDenied) || logins != 1 {
 		t.Fatalf("an authority reused a grant: %v", err)
 	}
-	release()
+	if got, err := authority.authorize(t.Context(), request(), uuid.NewString()); err == nil || len(got.Proof) != 0 {
+		t.Fatal("request presented by a different writer session was granted")
+	}
+
+	started, finished := make(chan struct{}), make(chan error, 1)
+	sessions.bindingControl = func(ctx context.Context, _ kindidentity.DatabaseBindingControlRequest) (*kindidentity.DatabaseBindingControlResult, error) {
+		close(started)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	go func() {
+		ports := &AssignmentDatabaseOpenBaoV2Ports{public: public, sessions: sessions}
+		pending := request()
+		_, err := ports.readControl(t.Context(), kindidentity.DatabaseBindingControlRequest{Kind: kindidentity.DatabaseBindingAuthorize,
+			Nonce: pending.ID, Key: order.Key, Generation: pin.Generation, Authorize: &pending})
+		finished <- err
+	}()
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("the request did not reach the directory")
+	}
+	released := make(chan struct{})
+	go func() {
+		release()
+		close(released)
+	}()
+	select {
+	case <-released:
+		if err := <-finished; !errors.Is(err, dborderowner.ErrUnavailable) {
+			t.Fatalf("a cancelled writer retained authority: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("the directory wait held the common writer lock")
+	}
 	if _, err := authority.revalidate(t.Context(), after); !errors.Is(err, dborderowner.ErrUnavailable) {
 		t.Fatalf("the previous writer still authorized the credential: %v", err)
 	}

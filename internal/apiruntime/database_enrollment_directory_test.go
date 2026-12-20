@@ -72,7 +72,7 @@ func TestDatabaseEnrollmentDirectoryHTTPS(t *testing.T) {
 		installation: scope.InstallationID, controller: "service_account:" + controller,
 		workload: dborderbridge.InstallationWorkloadTarget{TargetID: targetID, ComponentID: "web", RequiredPlatforms: []string{"linux/amd64"}},
 		cluster:  current.LiveWorkloadIdentity.ClusterId, audience: current.LiveWorkloadIdentity.Audience,
-		cursor: cursor, directory: directory, slots: make(chan struct{}, 4),
+		cursor: cursor, directory: directory, slots: make(chan struct{}, 4), bindingSlots: make(chan struct{}, 4),
 		openBaoSPKI: sha256.Sum256([]byte("the installed OpenBao server")),
 		submitReport: func(_ context.Context, w store.DatabaseEnrollmentWitness) error {
 			if w.InstallationID != scope.InstallationID || w.Address != scope.Address || w.EnrollmentGeneration != generation ||
@@ -378,6 +378,13 @@ func TestDatabaseEnrollmentDirectoryHTTPS(t *testing.T) {
 	}
 	verifyDatabasePublicationActivationHTTPS(t, authority, freshActivation, transport, writerTransport, &deferScope)
 	verifyDatabasePublicationReadsHTTPS(t, authority, freshActivation, transport, writerTransport, &deferScope)
+	verifyDatabaseBindingControlHTTPS(t, authority, freshActivation, transport, writerTransport, &deferScope)
+	wantStatus(platform, http.MethodPost, kindidentity.DatabaseBindingControlRequestPath, body, "", http.StatusForbidden)
+	for _, path := range []string{kindidentity.DatabaseBindingControlClaimPath, kindidentity.DatabaseBindingControlCompletePath} {
+		wantStatus(writer, http.MethodPost, path, body, "", http.StatusForbidden)
+		wantStatus(guardReader, http.MethodPost, path, body, "", http.StatusForbidden)
+	}
+
 	for _, path := range []string{kindidentity.DatabasePublicationReadClaimPath, kindidentity.DatabasePublicationReadDonePath} {
 		wantStatus(platform, http.MethodPost, path, body, "", http.StatusForbidden)
 		wantStatus(guardReader, http.MethodPost, path, body, "", http.StatusForbidden)

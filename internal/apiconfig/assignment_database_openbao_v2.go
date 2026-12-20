@@ -22,7 +22,7 @@ import (
 
 const (
 	assignmentOpenBaoAuditDevice       = "mvp"
-	assignmentOpenBaoBrokerPrincipal   = "system:serviceaccount:prt-iori:iori-controller"
+	assignmentOpenBaoBrokerPrincipal   = kindidentity.DatabaseBindingBrokerPrincipal
 	assignmentOpenBaoValuesPrincipal   = "system:serviceaccount:prt-iori:iori-proxy"
 	assignmentOpenBaoMetadataPrincipal = "system:serviceaccount:prt-iori:iori-openbao-binding-lease"
 	assignmentOpenBaoHashPrincipal     = "system:serviceaccount:prt-openbao:openbao-platform-controller"

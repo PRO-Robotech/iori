@@ -36,10 +36,10 @@ type assignmentOpenBaoV2OrderProof struct {
 	assignment kindidentity.DatabaseEnrollmentConfirmation
 }
 
-func (s assignmentOpenBaoV2Authority) authorize(ctx context.Context, request assignmentOpenBaoV2GrantRequest) (assignmentOpenBaoV2Grant, error) {
+func (s assignmentOpenBaoV2Authority) authorize(ctx context.Context, request assignmentOpenBaoV2GrantRequest, writer string) (assignmentOpenBaoV2Grant, error) {
 	var none assignmentOpenBaoV2Grant
 	target := request.Target
-	if !request.valid() || !s.allows(target) {
+	if !request.Valid() || !s.allows(target) {
 		return none, dborderowner.ErrDenied
 	}
 	read, err := s.orderReader(request.Receipt, target)
@@ -47,8 +47,8 @@ func (s assignmentOpenBaoV2Authority) authorize(ctx context.Context, request ass
 		return none, err
 	}
 	before, err := read(ctx)
-	if err != nil {
-		return none, err
+	if err != nil || before.writer != writer {
+		return none, dborderowner.ErrUnavailable
 	}
 	ctx, cancel := context.WithDeadline(ctx, before.assignment.ValidUntil)
 	defer cancel()
@@ -69,7 +69,7 @@ func (s assignmentOpenBaoV2Authority) authorize(ctx context.Context, request ass
 		return none, dborderowner.ErrUnavailable
 	}
 	grant := assignmentOpenBaoV2Grant{Request: request, WriterSessionID: current.writer, AssignmentSHA256: digest, IssuedAt: now, ExpiresAt: until}
-	body, err := grant.body()
+	body, err := grant.ProofBody()
 	if err != nil {
 		return none, dborderowner.ErrUnavailable
 	}
@@ -77,10 +77,10 @@ func (s assignmentOpenBaoV2Authority) authorize(ctx context.Context, request ass
 	return grant, nil
 }
 
-func (s assignmentOpenBaoV2Authority) revalidate(ctx context.Context, grant assignmentOpenBaoV2Grant) (assignmentOpenBaoV2GrantAcknowledgment, error) {
-	var none assignmentOpenBaoV2GrantAcknowledgment
+func (s assignmentOpenBaoV2Authority) revalidate(ctx context.Context, grant assignmentOpenBaoV2Grant) (time.Time, error) {
+	var none time.Time
 	request := grant.Request
-	if !s.allows(request.Target) || !grant.verify(s.grant.Public().(ed25519.PublicKey), time.Now()) {
+	if !s.allows(request.Target) || !grant.Verify(s.grant.Public().(ed25519.PublicKey), time.Now()) {
 		return none, dborderowner.ErrDenied
 	}
 	ctx, cancel := context.WithDeadline(ctx, grant.ExpiresAt)
@@ -101,7 +101,7 @@ func (s assignmentOpenBaoV2Authority) revalidate(ctx context.Context, grant assi
 	if err != nil || ctx.Err() != nil || !sameAssignmentOpenBaoV2OrderProof(current, after) {
 		return none, dborderowner.ErrUnavailable
 	}
-	return assignmentOpenBaoV2GrantAcknowledgment{ID: request.ID}, nil
+	return earliestAssignmentOpenBaoV2Time(ctx, current.assignment.ValidUntil, after.assignment.ValidUntil, grant.ExpiresAt), nil
 }
 
 func assignmentOpenBaoV2ProofDigest(assignment kindidentity.DatabaseEnrollmentConfirmation) [sha256.Size]byte {
@@ -152,7 +152,7 @@ func sameAssignmentOpenBaoV2OrderProof(first, second assignmentOpenBaoV2OrderPro
 		databaseEnrollmentReportAuthorization(first.assignment) == databaseEnrollmentReportAuthorization(second.assignment)
 }
 
-func (s assignmentOpenBaoV2Authority) signLease(ctx context.Context, request assignmentOpenBaoV2LeaseRequest) (
+func (s assignmentOpenBaoV2Authority) signLease(ctx context.Context, request assignmentOpenBaoV2LeaseRequest, writer string) (
 	assignmentOpenBaoV2LeaseReply, error,
 ) {
 	var none assignmentOpenBaoV2LeaseReply
@@ -180,7 +180,7 @@ func (s assignmentOpenBaoV2Authority) signLease(ctx context.Context, request ass
 		return none, err
 	}
 	before, err := read(ctx, order.Key)
-	if err != nil || !matchesAssignmentOpenBaoV2Initial(before, target) {
+	if err != nil || before.WriterSessionID != writer || !matchesAssignmentOpenBaoV2Initial(before, target) {
 		return none, dborderowner.ErrUnavailable
 	}
 	ctx, cancel := context.WithDeadline(ctx, before.Assignment.ValidUntil)
