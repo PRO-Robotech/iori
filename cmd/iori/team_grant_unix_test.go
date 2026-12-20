@@ -13,6 +13,7 @@ import (
 	"io"
 	"net/http"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -146,15 +147,14 @@ func TestTeamObserverGrantRequiresOneApplicationEnvironmentPair(t *testing.T) {
 	create := prefix + " --role iori.observer"
 	pair := " --app " + app + " --env " + env
 	cmd, err := parseCommand(strings.Fields(create + pair))
-	if err != nil || cmd.teamObserver.ApplicationID != app || cmd.teamObserver.EnvironmentID != env {
-		t.Fatalf("observer grant lost exact targets: %+v, %v", cmd.teamObserver, err)
+	if err != nil || cmd.teamGrantTarget.ApplicationID != app || cmd.teamGrantTarget.EnvironmentID != env {
+		t.Fatalf("observer grant lost exact targets: %+v, %v", cmd.teamGrantTarget, err)
 	}
 	for _, line := range []string{
 		create, create + " --app " + app, create + " --env " + env,
 		create + pair + " --app " + app, create + pair + " --env " + env,
 		create + " --app " + env + " --env " + app,
 		prefix + " --role iam.project.view" + pair,
-		prefix + " --role iori.operator" + pair,
 		"grant revoke " + teamBinding + " --project " + adminProjectFixtureID + " --confirm " + teamBinding + pair,
 	} {
 		if code := run(t.Context(), strings.Fields(line), io.Discard, io.Discard); code != 2 {
@@ -163,7 +163,40 @@ func TestTeamObserverGrantRequiresOneApplicationEnvironmentPair(t *testing.T) {
 	}
 }
 
+func TestTeamOperatorGrantRequiresExactTargetAndRevocationConfirmation(t *testing.T) {
+	t.Setenv("IORI_PROFILE", "default")
+	const app = "iap-0123456789abcdefg"
+	const env = "ien-0123456789abcdefg"
+	create := "grant create --account " + adminProjectAccount + " --project " + adminProjectFixtureID + " --user " + teamCLIConfirmedUser + " --role iori.operator"
+	revoke := "grant revoke " + teamBinding + " --project " + adminProjectFixtureID + " --confirm " + teamBinding
+	account := " --account " + adminProjectAccount
+	pair := " --app " + app + " --env " + env
+	for _, line := range []string{create + pair, revoke + account + pair} {
+		cmd, err := parseCommand(strings.Fields(line))
+		if err != nil || cmd.teamGrantRole != ioriclient.ProjectGrantOperatorRole {
+			t.Fatalf("operator grant lost its command parameters: %v", err)
+		}
+	}
+	for _, line := range []string{create + " --app " + app, create + " --env " + env,
+		create + " --app " + app + " --env " + env + " --env " + env,
+		revoke + account, revoke + pair, revoke + account + " --env " + env, revoke + account + pair + " --env " + env,
+		strings.Replace(revoke+account+pair, "--confirm "+teamBinding, "--confirm acb00000000000000013", 1)} {
+		if _, err := parseCommand(strings.Fields(line)); err == nil {
+			t.Fatalf("accepted incomplete or repeated operator arguments: %s", line)
+		}
+	}
+}
+
 func testTeamObserverGrantCLI(t *testing.T, dir, primaryToken, nativeToken string, iori, kaname *atomic.Pointer[http.HandlerFunc]) {
+	t.Helper()
+	for _, role := range []string{ioriclient.ProjectGrantObserverRole, ioriclient.ProjectGrantOperatorRole} {
+		t.Run(grantRoleName(role), func(t *testing.T) {
+			testTeamEnvironmentGrantCLI(t, dir, primaryToken, nativeToken, iori, kaname, role)
+		})
+	}
+}
+
+func testTeamEnvironmentGrantCLI(t *testing.T, dir, primaryToken, nativeToken string, iori, kaname *atomic.Pointer[http.HandlerFunc], role string) {
 	t.Helper()
 	const (
 		app         = "iap-0123456789abcdefg"
@@ -173,6 +206,19 @@ func testTeamObserverGrantCLI(t *testing.T, dir, primaryToken, nativeToken strin
 		bindingPath = "/iam/v1/accessBindings/" + teamBinding
 		prefix      = "type.googleapis.com/kaname.cloud.iam.v1."
 	)
+	operator := role == ioriclient.ProjectGrantOperatorRole
+	roleName := grantRoleName(role)
+	wantTargets := []ioriclient.KanameProjectGrantTarget{{Type: "iori.environment", ID: env}}
+	var labels string
+	if operator {
+		labels = `,"labels":{"private":"private-label-content"}`
+	} else {
+		wantTargets = append([]ioriclient.KanameProjectGrantTarget{{Type: "iori.application", ID: app}}, wantTargets...)
+	}
+	targets, err := json.Marshal(wantTargets)
+	if err != nil {
+		t.Fatal(err)
+	}
 	var catalogReads, membershipReads, creates, revokes atomic.Int32
 	var revoked atomic.Bool
 	checkBearer := func(w http.ResponseWriter, r *http.Request, token string) bool {
@@ -189,8 +235,8 @@ func testTeamObserverGrantCLI(t *testing.T, dir, primaryToken, nativeToken strin
 		if revoked {
 			status = fmt.Sprintf(`"status":"REVOKED","revokedByUserId":%q,"revocationReason":"REVOCATION_REASON_REVOKE","revokedAt":"2026-01-02T00:00:00Z"`, adminProjectUserID)
 		}
-		return fmt.Sprintf(`{"id":%q,"scopeType":"iam.project","scopeId":%q,"roleId":%q,"grantedByUserId":%q,"subjects":[{"type":"SUBJECT_TYPE_USER","id":%q}],"target":{"resources":{"resources":[{"type":"iori.application","id":%q},{"type":"iori.environment","id":%q}]}},%s}`,
-			teamBinding, getTestProject, ioriclient.ProjectGrantObserverRole, adminProjectUserID, teamCLIConfirmedUser, app, env, status)
+		return fmt.Sprintf(`{"id":%q,"scopeType":"iam.project","scopeId":%q,"roleId":%q,"grantedByUserId":%q,"subjects":[{"type":"SUBJECT_TYPE_USER","id":%q}],"target":{"resources":{"resources":%s}},%s%s}`,
+			teamBinding, getTestProject, role, adminProjectUserID, teamCLIConfirmedUser, targets, status, labels)
 	}
 	reply := func(op, action string, done bool) string {
 		basic := teamCLIOperation(op, "private", fmt.Sprintf(`{"@type":%q,"accessBindingId":%q}`, prefix+action+"AccessBindingMetadata", teamBinding))
@@ -254,8 +300,11 @@ func testTeamObserverGrantCLI(t *testing.T, dir, primaryToken, nativeToken strin
 	defer kaname.Store(nil)
 
 	create := []string{"grant", "create", "--account", adminProjectAccount, "--project", getTestProject, "--user", teamCLIConfirmedUser,
-		"--role", "iori.observer", "--intent-file", filepath.Join(dir, "observer-create.json"), "-o", "json", "--app", app, "--env", env}
-	revoke := []string{"grant", "revoke", teamBinding, "--project", getTestProject, "--confirm", teamBinding, "--intent-file", filepath.Join(dir, "observer-revoke.json"), "-o", "json"}
+		"--role", roleName, "--intent-file", filepath.Join(dir, roleName+"-create.json"), "-o", "json", "--app", app, "--env", env}
+	revoke := []string{"grant", "revoke", teamBinding, "--project", getTestProject, "--confirm", teamBinding, "--intent-file", filepath.Join(dir, roleName+"-revoke.json"), "-o", "json"}
+	if operator {
+		revoke = append(revoke, "--account", adminProjectAccount, "--app", app, "--env", env)
+	}
 	changedApp, changedEnv := append([]string(nil), create...), append([]string(nil), create...)
 	changedApp[len(changedApp)-3] = "iap-00000000000000000"
 	changedEnv[len(changedEnv)-1] = "ien-00000000000000000"
@@ -283,18 +332,46 @@ func testTeamObserverGrantCLI(t *testing.T, dir, primaryToken, nativeToken strin
 		var receipt struct {
 			OperationID string                               `json:"operationId"`
 			Grant       ioriclient.KanameProjectGrantDetails `json:"grant"`
+			Revoke      string                               `json:"revokeCommand"`
 		}
-		wantApp := ioriclient.KanameProjectGrantTarget{Type: "iori.application", ID: app}
-		wantEnv := ioriclient.KanameProjectGrantTarget{Type: "iori.environment", ID: env}
 		grant := &receipt.Grant
 		if json.Unmarshal(out.Bytes(), &receipt) != nil || receipt.OperationID != tc.op ||
-			grant.RoleID != ioriclient.ProjectGrantObserverRole || grant.Status != tc.status || grant.SubjectID != teamCLIConfirmedUser ||
-			len(grant.Targets) != 2 || grant.Targets[0] != wantApp || grant.Targets[1] != wantEnv {
-			t.Fatalf("incorrect observer receipt: %s, %s", &out, &diag)
+			grant.RoleID != role || grant.Status != tc.status || grant.SubjectID != teamCLIConfirmedUser ||
+			!slices.Equal(grant.Targets, wantTargets) || strings.Contains(out.String()+diag.String(), "private-label-content") {
+			t.Fatalf("incorrect environment grant receipt: %s, %s", &out, &diag)
+		}
+		if operator && tc.status == "ACTIVE" {
+			words := strings.Fields(receipt.Revoke)
+			if len(words) == 0 || words[0] != "iori" {
+				t.Fatal("operator grant omitted the ready revoke command")
+			}
+			cmd, err := parseCommand(words[1:])
+			if err != nil || cmd.name != "grant revoke" || cmd.resourceID != teamBinding || cmd.teamAccount != adminProjectAccount ||
+				cmd.teamGrantTarget.ApplicationID != app || cmd.teamGrantTarget.EnvironmentID != env {
+				t.Fatalf("operator grant gave an invalid revoke command: %s, %v", receipt.Revoke, err)
+			}
+			wide := slices.Clone(create)
+			wide[len(wide)-5] = "wide"
+			var table bytes.Buffer
+			if code := run(t.Context(), wide, &table, io.Discard); code != 0 ||
+				!strings.Contains(table.String(), createOp) || !strings.Contains(table.String(), receipt.Revoke) {
+				t.Fatalf("wide operator grant lost its operation or revoke command: %d, %s", code, &table)
+			}
+			var inspected bytes.Buffer
+			if code := run(t.Context(), []string{"get", "grant/" + teamBinding, "--project", getTestProject, "-o", "json"}, &inspected, io.Discard); code != 0 ||
+				!strings.Contains(inspected.String(), env) || strings.Contains(inspected.String(), "private-label-content") {
+				t.Fatalf("exact operator read did not project the grant: %d, %s", code, &inspected)
+			}
+		} else if receipt.Revoke != "" {
+			t.Fatal("unexpected revoke command")
 		}
 	}
-	if catalogReads.Load() != 2 || membershipReads.Load() != 1 || creates.Load() != 1 || revokes.Load() != 1 {
-		t.Fatal("observer replay performed another preflight, create, or revoke")
+	wantCatalogReads := int32(2)
+	if operator {
+		wantCatalogReads = 4
+	}
+	if catalogReads.Load() != wantCatalogReads || membershipReads.Load() != 1 || creates.Load() != 1 || revokes.Load() != 1 {
+		t.Fatal("environment grant replay performed another preflight, create, or revoke")
 	}
 
 	for _, tc := range []struct {
@@ -323,7 +400,7 @@ func testTeamObserverGrantCLI(t *testing.T, dir, primaryToken, nativeToken strin
 			tc.server.Store(&reject)
 			defer tc.server.Store(previous)
 			args := append([]string(nil), create...)
-			args[11] = filepath.Join(dir, "observer-unauthorized-"+tc.name+".json")
+			args[11] = filepath.Join(dir, roleName+"-unauthorized-"+tc.name+".json")
 			var out, diag bytes.Buffer
 			code := run(t.Context(), args, &out, &diag)
 			if code != 3 || out.Len() != 0 || rejected.Load() != 1 || creates.Load() != 1 ||

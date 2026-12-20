@@ -29,19 +29,8 @@ func (c *ChildRegistrationClient) verifyTeamProjectMember(ctx context.Context, s
 	if !validTeamProjectGrant(subject, projectID, userID) || !ids.IsValid(accountID, "acc") {
 		return inputError("expected a canonical account, project, and another user")
 	}
-	projects, err := c.ListKanameProjects(ctx, subject, accountID)
-	if err != nil {
+	if err := c.verifyTeamProjectAccount(ctx, subject, accountID, projectID); err != nil {
 		return err
-	}
-	visible := false
-	for _, project := range projects {
-		if project.ID == projectID && project.AccountID == accountID {
-			visible = true
-			break
-		}
-	}
-	if !visible {
-		return &requestError{message: "Kaname project is not visible in the selected account", code: 5}
 	}
 	member, err := c.GetKanameMembership(ctx, subject, accountID, userID)
 	if err != nil && !errors.Is(err, errKanameMembershipNotFound) {
@@ -51,6 +40,19 @@ func (c *ChildRegistrationClient) verifyTeamProjectMember(ctx context.Context, s
 		return &requestError{message: "the selected user must have active Kaname account membership", code: 4}
 	}
 	return nil
+}
+
+func (c *ChildRegistrationClient) verifyTeamProjectAccount(ctx context.Context, subject, accountID, projectID string) error {
+	projects, err := c.ListKanameProjects(ctx, subject, accountID)
+	if err != nil {
+		return err
+	}
+	for _, project := range projects {
+		if project.ID == projectID && project.AccountID == accountID {
+			return nil
+		}
+	}
+	return &requestError{message: "Kaname project is not visible in the selected account", code: 5}
 }
 
 func teamViewerGrant(projectID, userID string) KanameProjectGrant {
@@ -110,6 +112,9 @@ func (c *ChildRegistrationClient) StartTeamProjectGrantRevoke(ctx context.Contex
 		return KanameProjectGrantTicket{}, err
 	}
 	details, active := activeTeamProjectGrant(&binding, projectID, bindingID)
+	if details.operatorAuthor != "" {
+		return KanameProjectGrantTicket{}, inputError("team operator revocation requires --account, --app, and --env")
+	}
 	if !active {
 		return KanameProjectGrantTicket{}, inputError("expected an active team project grant eligible for revocation")
 	}
@@ -117,11 +122,16 @@ func (c *ChildRegistrationClient) StartTeamProjectGrantRevoke(ctx context.Contex
 	if details.RoleID == ProjectGrantObserverRole {
 		ticket.ObserverRevocation = details.observerRevocationFingerprint()
 	}
+	return c.startTeamProjectGrantRevoke(ctx, subject, ticket)
+}
+
+func (c *ChildRegistrationClient) startTeamProjectGrantRevoke(ctx context.Context, subject string, ticket KanameProjectGrantTicket) (KanameProjectGrantTicket, error) {
 	var op operation.Operation
-	if err := c.projectRequest(ctx, http.MethodPost, path+":revoke", nil, []byte("{}"), subject, projectOperationLimit, &op); err != nil {
+	path := projectBindingPath + "/" + ticket.BindingID + ":revoke"
+	if err := c.projectRequest(ctx, http.MethodPost, path, nil, []byte("{}"), subject, projectOperationLimit, &op); err != nil {
 		return ticket, err
 	}
-	if !teamProjectRevokeOperation(&op, subject, bindingID) {
+	if !teamProjectRevokeOperation(&op, subject, ticket.BindingID) {
 		return ticket, ambiguousMutation()
 	}
 	ticket.OperationID = op.GetId()
@@ -133,25 +143,35 @@ func (c *ChildRegistrationClient) PollTeamProjectGrantRevoke(ctx context.Context
 	if !validProjectCreateSubject(subject) || !ids.IsValid(projectID, "prj") {
 		return false, inputError("expected a canonical user and project")
 	}
-	op, err := c.readTeamProjectGrantOperation(ctx, subject, ticket)
-	if err != nil {
-		return false, err
-	}
-	if !teamProjectRevokeOperation(op, subject, ticket.BindingID) {
-		return false, protocolError("Kaname returned a different team project revocation operation")
-	}
-	binding, err := teamProjectGrantResult(op)
+	binding, err := c.readTeamProjectGrantRevocation(ctx, subject, ticket)
 	if err != nil || binding == nil {
 		return false, err
 	}
 	details, err := ProjectGrantDetails(binding, projectID, ticket.BindingID)
-	if err != nil || !details.MatchesTeamProjectRevocation(ticket) || binding.GetDeletionProtection() ||
-		binding.GetStatus() != iamv1.AccessBinding_REVOKED ||
-		!binding.GetRevokedAt().IsValid() || "user:"+binding.GetRevokedByUserId() != subject ||
-		binding.GetRevocationReason() != iamv1.AccessBinding_REVOCATION_REASON_REVOKE {
+	if err != nil || !details.MatchesTeamProjectRevocation(ticket) {
 		return false, protocolError("Kaname team project revocation receipt did not verify")
 	}
 	return true, nil
+}
+
+func (c *ChildRegistrationClient) readTeamProjectGrantRevocation(ctx context.Context, subject string, ticket KanameProjectGrantTicket) (*iamv1.AccessBinding, error) {
+	op, err := c.readTeamProjectGrantOperation(ctx, subject, ticket)
+	if err != nil {
+		return nil, err
+	}
+	if !teamProjectRevokeOperation(op, subject, ticket.BindingID) {
+		return nil, protocolError("Kaname returned a different team project revocation operation")
+	}
+	binding, err := teamProjectGrantResult(op)
+	if err != nil || binding == nil {
+		return binding, err
+	}
+	if binding.GetDeletionProtection() || binding.GetStatus() != iamv1.AccessBinding_REVOKED ||
+		!binding.GetRevokedAt().IsValid() || "user:"+binding.GetRevokedByUserId() != subject ||
+		binding.GetRevocationReason() != iamv1.AccessBinding_REVOCATION_REASON_REVOKE {
+		return nil, protocolError("Kaname team project revocation receipt did not verify")
+	}
+	return binding, nil
 }
 
 func (c *ChildRegistrationClient) readTeamProjectGrantOperation(ctx context.Context, subject string, ticket KanameProjectGrantTicket) (*operation.Operation, error) {
@@ -194,7 +214,7 @@ func teamProjectRevokeOperation(op *operation.Operation, subject, bindingID stri
 
 func activeTeamProjectGrant(binding *iamv1.AccessBinding, projectID, bindingID string) (KanameProjectGrantDetails, bool) {
 	grant, err := ProjectGrantDetails(binding, projectID, bindingID)
-	return grant, err == nil && (grant.RoleID == ProjectGrantViewerRole || grant.RoleID == ProjectGrantObserverRole) &&
+	return grant, err == nil && (grant.RoleID == ProjectGrantViewerRole || grant.RoleID == ProjectGrantObserverRole || grant.operatorAuthor != "") &&
 		grant.SubjectType == "user" && !binding.GetDeletionProtection() && binding.GetStatus() == iamv1.AccessBinding_ACTIVE &&
 		binding.GetRevokedAt() == nil && binding.GetRevokedByUserId() == "" && binding.RevocationReason == nil
 }

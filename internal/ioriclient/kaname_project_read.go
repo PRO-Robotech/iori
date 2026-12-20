@@ -65,6 +65,7 @@ type KanameProjectGrantDetails struct {
 	Status      string                     `json:"status"`
 
 	observerAuthor string
+	operatorAuthor string
 }
 
 type KanameProjectGrantTarget struct {
@@ -149,6 +150,10 @@ func ProjectGrantDetails(binding *iamv1.AccessBinding, projectID, bindingID stri
 			if !ids.IsValid(grantedBy, "usr") || subject.GetId() == grantedBy || len(binding.GetAccessLabels()) != 0 {
 				return KanameProjectGrantDetails{}, invalid
 			}
+		case ProjectGrantOperatorRole:
+			if subject.GetId() != grantedBy && !validTeamOperatorBinding(binding) {
+				return KanameProjectGrantDetails{}, invalid
+			}
 		default:
 			if subject.GetId() != grantedBy {
 				return KanameProjectGrantDetails{}, invalid
@@ -178,6 +183,9 @@ func ProjectGrantDetails(binding *iamv1.AccessBinding, projectID, bindingID stri
 	}
 	if details.RoleID == ProjectGrantObserverRole {
 		details.observerAuthor = binding.GetGrantedByUserId()
+	}
+	if details.RoleID == ProjectGrantOperatorRole && subjectType == "user" && details.SubjectID != binding.GetGrantedByUserId() {
+		details.operatorAuthor = binding.GetGrantedByUserId()
 	}
 	for _, target := range targets {
 		details.Targets = append(details.Targets, KanameProjectGrantTarget{Type: target.GetType(), ID: target.GetId()})

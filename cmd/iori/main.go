@@ -53,8 +53,9 @@ const usage = `Usage:
   iori member invite --account ACCOUNT_ID (--email EMAIL | --email-file FILE) [--intent-file PATH] [-o table|json]
   iori member status --operation OPERATION_ID [-o table|json]
   iori grant create --account ACCOUNT_ID --project PROJECT_ID --user USER_ID --role iam.project.view [--intent-file PATH] [-o table|wide|json]
-  iori grant create --account ACCOUNT_ID --project PROJECT_ID --user USER_ID --role iori.observer --app APP_ID --env ENV_ID [--intent-file PATH] [-o table|wide|json]
+  iori grant create --account ACCOUNT_ID --project PROJECT_ID --user USER_ID --role ROLE --app APP_ID --env ENV_ID [--intent-file PATH] [-o table|wide|json]
   iori grant revoke BINDING_ID --project PROJECT_ID --confirm BINDING_ID [--intent-file PATH] [-o table|wide|json]
+  iori grant revoke BINDING_ID --account ACCOUNT_ID --project PROJECT_ID --app APP_ID --env ENV_ID --confirm BINDING_ID [--intent-file PATH] [-o table|wide|json]
   iori project create --account ACCOUNT_ID --name NAME [--intent-file PATH] [-o table|name|json]
   iori project status --operation OPERATION_ID` + profileSelectionUsage + ` [-o table|json]
   iori app list --project ID [--page-size N] [--page-token TOKEN] [--output json]
@@ -115,8 +116,8 @@ type command struct {
 	login                                                                    loginOptions
 	logs                                                                     logOptions
 	imageImport                                                              imageImportOptions
-	teamAccount                                                              string
-	teamObserver                                                             ioriclient.ProjectObserverTarget
+	teamAccount, teamGrantRole                                               string
+	teamGrantTarget                                                          ioriclient.ProjectObserverTarget
 	metrics                                                                  contract.Query
 	profileUpdate                                                            profileOptions
 }

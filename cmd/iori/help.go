@@ -149,6 +149,8 @@ func showHelp(args []string, mode helpMode, stdout, stderr io.Writer) int {
 	case "grant", "grant create", "grant revoke":
 		fmt.Fprintln(stdout, "Use grant create to give a colleague who has joined the account visibility into one project. Use grant revoke to remove that access. iam.project.view only grants project navigation. Application data requires separate permissions.")
 		fmt.Fprintln(stdout, "For read-only diagnostics, choose --role iori.observer --app APP_ID --env ENV_ID. This permits status, assignment, top and ingress logs for the selected environment. The spec, secrets and configuration remain private.")
+		fmt.Fprintln(stdout, "Use --role iori.operator --app APP_ID --env ENV_ID for operations on one confirmed environment. The application identifies its parent. Save the printed revoke command and the Kaname creation operation ID.")
+		fmt.Fprintln(stdout, "To revoke a team operator grant, sign in as its author and pass --account, --app and --env. Confirm the binding ID with --confirm.")
 		if inside {
 			fmt.Fprintln(stdout, "For the controller and registration service account, use project grant --help.")
 		} else {
