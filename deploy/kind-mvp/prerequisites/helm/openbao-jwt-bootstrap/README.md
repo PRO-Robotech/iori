@@ -1,21 +1,17 @@
 # JWT-профиль OpenBao для Iori
 
-## Kind v60
+## Родительский релиз OpenBao
 
-Устанавливайте родительские чарты по [последовательности установки Kind](../../../../../docs/deployment/openbao-kind.md#последовательность-установки). Релиз `prt-openbao/openbao` создаёт `ConfigMap/openbao-iori-jwt-bootstrap`. Инициализатор OpenBao применяет и публикует профиль до запуска Kaname. `installationId` этого комплекта — `iori-mvp`. Шаблон релиза (`deploy/platform/openbao/templates/login-profile.yaml`), код настройки JWT (`internal/kindidentity/bao_login.go`).
+В последовательности установки Kind релиз `prt-openbao/openbao` резервирует `ConfigMap/openbao-iori-jwt-bootstrap`. `openbao-platform-controller` на первом запуске применяет и публикует профиль до старта Kaname. `installationId` этого комплекта — `iori-mvp`. [Порядок установки](../../../../../docs/deployment/openbao-kind.md#последовательность-установки) · [Резерв квитанции](../../../../platform/openbao/templates/login-profile.yaml) · [Настройка JWT](../../../../../internal/kindidentity/bao_login.go)
 
 Источник доверия к JWKS — публичный `kaname-server.ca.crt` из запечатанной `prt-trust-manager/openbao-trust-source`. Bundle `trust-kaname-server` распределяет его под ключом `ca.crt` в `prt-openbao`, `prt-kaname` и `prt-iori`. Контроллер авторизации монтирует проекцию из `prt-openbao`. Iori восстанавливает точный `jwt-config.json` из опубликованного CA и сверяет UID каталога и SHA-256 CA и конфигурации. В неизменяемой квитанции `openbao-iori-jwt-bootstrap` остаются отпечатки и определения ролей. Публикация JWT-квитанции (`internal/kindidentity/bao_login_public.go`), [проверка при установке Iori](../../../../iori/templates/_vault-projection-readback.tpl).
 
 Issuer закреплён на `https://kaname.prt-kaname.svc.cluster.local:9096`, а JWKS — на `https://kaname-internal.prt-kaname.svc.cluster.local:9097/.well-known/kaname/jwks.json`. Разрешён алгоритм ES256. `skip_jwks_validation` используется при первичной записи. Вход JWT проверяет подпись по JWKS, точный issuer и аудиторию. OpenBao выдаёт токен на срок до 5 секунд без политики `default`.
 
 - `iori-workload/kaname` принимает `kaname_principal_type=service_account` с аудиторией `https://openbao.prt-openbao.svc.cluster.local:8200/workload`. Политика `iori-workload-v1-<kaname_sa_key_id>` выбирается по подписанному ID ключа. Доступ к значениям появляется после публикации соответствующей ACL.
-- `iori-kind/kaname` активирует `openbao-authorization-controller` после подтверждения регистрации OAuth-клиента `vault` в Kaname. Для аудитории `https://openbao.prt-openbao.svc.cluster.local:8200` роль закрепляет `client_id` зарегистрированного клиента и `kaname_principal_type=user`. Политика выводится по `installationId` и `sub`. Контроллер проверяет действующий профиль и публикует результат проверки проекции. Код активации (`internal/kindidentity/bao_authorization.go`).
+- `iori-kind/kaname` активирует постоянный `openbao-platform-controller` после подтверждения регистрации OAuth-клиента `vault` в Kaname. Для аудитории `https://openbao.prt-openbao.svc.cluster.local:8200` роль закрепляет `client_id` зарегистрированного клиента и `kaname_principal_type=user`. Политика выводится по `installationId` и `sub`. Тот же контроллер сверяет действующий профиль и публикует подтверждение. [Цикл авторизации](../../../../../cmd/iori-adapter/bao_controller.go) · [Активация роли](../../../../../internal/kindidentity/bao_authorization.go)
 
 SHA-256 ревизии хеширует поля `iori-openbao-jwt-profile-input-v1`, имя mount, `jwt-config.json`, определение его роли и отложенную конфигурацию пользовательской роли. Последнее поле для `iori-workload` пустое. SHA-256 профиля хеширует `iori-openbao-profile-v1`, origin OpenBao, пустой namespace, имя mount, `kaname` и ревизию с префиксом `sha256:`. В обоих случаях разделитель полей — байт NUL. Результат записывается с префиксом `sha256:` и 64 строчными шестнадцатеричными символами.
-
-## Отдельный чарт с сертификатами из `bao-certificates`
-
-Этот режим самостоятельного чарта использует `baoCertificates=true` и требует релиз `openbao-jwt-authority` в `prt-openbao`. Источник — неизменяемый `prt-kaname/bao-certificates-trust` отдельного релиза `bao-certificates` с полем `kaname-server.ca.crt`. Чарт проверяет владельца и записывает UID источника в аннотацию `iori.pro-robotech.io/kaname-ca-configmap-uid`. Передайте тот же `installationId`, что и у Iori. Профиль содержит публичный CA, `jwt-config.json`, определения обеих ролей и отложенный профиль пользователя. Параметр `kindMaterials` удалён. [Валидация отдельного чарта](templates/prepare.yaml), [его сертификаты](../bao-certificates/README.md#отдельный-чарт-bao-certificates).
 
 ## Отдельная установка с внешним публичным CA
 

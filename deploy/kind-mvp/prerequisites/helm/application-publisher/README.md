@@ -1,28 +1,11 @@
 # Публикация образов приложений Iori в Kind
 
-В [порядке установки Kind](../../../../../docs/deployment/openbao-kind.md#последовательность-установки) родительский чарт `iori-oci-publish` устанавливается после Kaname. Релиз `application-publisher` включает внутренний HTTPS-сервис и сертификаты в `prt-oci-publish`. Для работы требуются Zot, сборочный TLS-реестр и опубликованные в `prt-kaname` открытые данные федерации. Iori API обращается к издателю с клиентским сертификатом после проверки полномочий в Kaname.
+Родительский чарт `iori-oci-publish` устанавливает Deployment `application-publisher` в `prt-oci-publish` после Kaname и до Iori. Контроллер сверяет публикацию launcher в Zot и обрабатывает заказы на импорт образов приложений. Готовность этого релиза зависит от подтверждённой публикации launcher. Забор заказов начинается по мере доступности API Iori. [Порядок установки Kind](../../../../../docs/deployment/openbao-kind.md#последовательность-установки) · [Публикация launcher](../launch-publisher/README.md)
 
-Оба образа должны быть доступны узлам Kind по точным ссылкам `@sha256`.
-Образ адаптера должен содержать команду `application-publisher`. Образ
-публикации содержит Skopeo и Cosign v3.1.6. Укажите в `source.registry`
-доверенный `IPv4:port`. Сертификат bootstrap-реестра должен содержать этот
-IPv4 в SAN. В `source.caPEM` передаётся открытая цепочка CA для реестра.
+Узлам Kind нужны два образа по точным ссылкам `@sha256`. Init `stage-adapter` переносит `iori-adapter` в приватный том в памяти. Основной контейнер с Skopeo и Cosign v3.1.6 запускает из этого тома `application-publisher`. Для импортируемых образов передайте `source.registry` с доверенным `IPv4:port` и `source.caPEM` с открытой цепочкой CA. Сертификат реестра должен содержать этот IPv4 в SAN.
 
-Job `iori-kind-identity` входит в релиз `kaname`. Helm сверяет неизменяемую ConfigMap `iori-kind-identity-config`, доверенные CA из Bundle trust-manager, адреса
-Service Kubernetes и Zot и готовые адреса в `default/kubernetes` EndpointSlice.
-Чарт сверяет единственный готовый IPv4-адрес API с ранее опубликованным
-адресом федерации. Для подключения к API NetworkPolicy разрешает только
-этот `/32` и TCP 6443. Клиент проверяет имя `kubernetes.default.svc` и CA
-кластера. При смене адреса одноузловой стенд устанавливают заново. Контроллер
-доступен Iori API из `prt-iori` по адресу
-`application-publisher.prt-oci-publish.svc.cluster.local:443`. Его ключ
-HTTPS выдаёт cert-manager. Контроллер использует короткоживущее удостоверение
-Kubernetes для чтения и создания Job и ServiceAccount в `prt-oci-publish`.
+Чарт сверяет неизменяемую `prt-kaname/iori-kind-identity-config`, которую объявляет родительский чарт Kaname, проекции доверия OpenBao и Service Zot. Выделенный IPv4 из готового `default/kubernetes` EndpointSlice должен совпадать с адресом в конфигурации федерации. NetworkPolicy разрешает контроллеру этот `/32` на TCP `6443`. Клиент сверяет `kubernetes.default.svc` и CA кластера. [Шаблон издателя](../../../../platform/oci-publish/templates/publisher.yaml)
 
-Сервис создаёт Job по поступившему запросу. Pod Job получает отдельный
-сертификат подписи `tls-iori-application-publisher-signer` из Secret
-`tls-application-publisher`, а также короткоживущий
-токен своей учётной записи для Zot. Правила сети разрешают Job читать
-bootstrap-реестр, публиковать в Zot и обращаться к кластерному DNS.
-`helm install --wait` подтверждает готовность управляющего сервиса и
-завершается до поступления заявок на публикацию.
+Контроллер забирает заказы из PostgreSQL через приватный HTTPS-слушатель `iori-api.prt-iori.svc.cluster.local:18443`. Он предъявляет `tls-application-publisher-client` с URI `spiffe://iori-kind.local/owners/application-publication-client` и проверяет DNS, CA `backend-servers` и URI сервера `spiffe://iori-kind.local/owners/iori-api`. Сервер предъявляет `tls-iori-api-server` и проверяет клиентский CA и точный URI издателя. Публичный POST импорта сохраняет намерение после проверки Kaname. Перед Kubernetes CREATE контроллер получает краткоживущее разрешение для точной заявки и заново сверенного допуска. [Контракт импорта](../../../../../docs/product/production/image-import.md) · [Удостоверения](../../../../../docs/deployment/kind-certificates.md)
+
+RBAC даёт основному контроллеру `get`, `create` и `delete` для Job и ServiceAccount в `prt-oci-publish`. Для очистки действует admission с проверкой владельца, UID, `resourceVersion` и удаления Foreground. Job импорта получает отдельный ServiceAccount `ACCOUNT_ID--APP_ID`, краткоживущий JWT для Zot и сертификат подписи `tls-iori-application-publisher-signer` из Secret `tls-application-publisher`. Доступ в Zot ограничен репозиторием этого Application. Сеть Job допускает реестр поставки, Zot и DNS. Издатель сверяет точный Job, сохраняет результат через API и удаляет завершённые временные объекты. [Шаблон Job](../../../../../internal/applicationjob/template.go) · [Ограничения очистки](../../../../platform/oci-publish/templates/import-cleanup.yaml)
