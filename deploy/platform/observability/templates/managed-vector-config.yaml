@@ -9,7 +9,31 @@ data:
     data_dir: /var/lib/vector
     schema:
       log_namespace: false
+    enrichment_tables:
+      workload_bindings:
+        type: memory
+        inputs: [install_workload_bindings]
+        ttl: 10
+        scan_interval: 1
+        max_byte_size: 1048576
+      early_workload_logs:
+        type: memory
+        inputs: [hold_workload_logs]
+        ttl: 90
+        scan_interval: 1
+        max_byte_size: 8388608
+        source_config:
+          source_key: replay_workload_logs
+          export_expired_items: true
     sources:
+      workload_binding_feed:
+        type: http_client
+        endpoint: http://127.0.0.1:8787/workload-bindings
+        scrape_interval_secs: 2
+        scrape_timeout_secs: 1
+        decoding:
+          codec: json
+        log_namespace: true
       envoy_stdout:
         type: kubernetes_logs
         # A new managed gateway has a new log file. Discover it before the first metric interval.
@@ -23,7 +47,34 @@ data:
           pod_annotations: ""
         node_annotation_fields:
           node_labels: ""
+      workload_stdout:
+        type: kubernetes_logs
+        glob_minimum_cooldown_ms: 1000
+        # Limit the watch to candidate workloads. The registry authorizes each Pod UID.
+        extra_label_selector: iori.pro-robotech.io/environment-id
+        include_paths_glob_patterns: ["/var/log/pods/acc?????????????????_*/app/*.log*"]
+        insert_namespace_fields: false
+        max_line_bytes: 32768
+        max_merged_line_bytes: 32768
+        pod_annotation_fields:
+          pod_annotations: ""
+          pod_labels: ""
+        node_annotation_fields:
+          node_labels: ""
     transforms:
+      install_workload_bindings:
+        type: remap
+        inputs: [workload_binding_feed]
+        drop_on_error: true
+        source: |
+          # The snapshot marker expires cached bindings removed by a newer response.
+          current = uuid_v4()
+          entries = {"current": current}
+          for_each(object!(.snapshot)) -> |uid, binding| {
+            binding = set!(object!(binding), ["snapshot"], current)
+            entries = set!(entries, [uid], binding)
+          }
+          . = entries
       managed_edge:
         type: remap
         inputs: [envoy_stdout]
@@ -71,6 +122,107 @@ data:
             "gateway_name": gateway_name,
             "record": record
           }
+      managed_workload:
+        type: remap
+        inputs: [workload_stdout]
+        drop_on_abort: true
+        drop_on_error: true
+        source: |
+          namespace = string!(.kubernetes.pod_namespace)
+          pod_name = string!(.kubernetes.pod_name)
+          pod_uid = string!(.kubernetes.pod_uid)
+          stream = string!(.stream)
+          file = string!(.file)
+          if !match(namespace, r'^acc[0-9a-hjkmnp-tv-z]{17}$') ||
+            length(pod_name) > 253 || !match(pod_name, r'^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*$') ||
+            !match(pod_uid, r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') ||
+            .kubernetes.container_name != "app" || !is_string(.kubernetes.container_image) || .kubernetes.container_image == "" ||
+            !includes(["stdout", "stderr"], stream) ||
+            !starts_with(file, "/var/log/pods/" + namespace + "_" + pod_name + "_" + pod_uid + "/app/") {
+            abort
+          }
+
+          # Keep stdout/stderr opaque. Use the CRI timestamp and bound the UTF-8 message for the Iori reader.
+          message = string!(.message)
+          message = truncate(message, length(message))
+          if length(message) > 4096 {
+            suffix = "…"
+            prefix_limit = 4096 - length(suffix)
+            prefix_chars = strlen(slice!(message, 0, prefix_limit))
+            prefix = truncate(message, prefix_chars)
+            if length(prefix) > prefix_limit {
+              prefix = truncate(prefix, prefix_chars - 1)
+            }
+            message = prefix + suffix
+          }
+
+          . = {
+            "timestamp": timestamp!(.timestamp),
+            "namespace": namespace,
+            "pod_name": pod_name,
+            "pod_uid": pod_uid,
+            "container": "app",
+            "stream": stream,
+            "message": message
+          }
+      distinguish_workload_binding:
+        type: route
+        inputs: [managed_workload]
+        route:
+          present: |
+            current, missing_snapshot = get_enrichment_table_record("workload_bindings", {"key": "current"})
+            found, missing_pod = get_enrichment_table_record("workload_bindings", {"key": string!(.pod_uid)})
+            missing_snapshot == null && missing_pod == null && found.value.snapshot == current.value &&
+              int!(found.value.expires_at) > to_unix_timestamp(now(), unit: "milliseconds")
+      hold_workload_logs:
+        type: remap
+        inputs: [distinguish_workload_binding._unmatched]
+        source: |
+          . = set!({}, [uuid_v4()], .)
+      unwrap_workload_logs:
+        type: remap
+        inputs: [replay_workload_logs.expired]
+        drop_on_error: true
+        source: |
+          . = object!(.value)
+          .timestamp = parse_timestamp!(string!(.timestamp), format: "%+")
+      workload_tenant:
+        type: remap
+        inputs: [distinguish_workload_binding.present, unwrap_workload_logs]
+        drop_on_abort: true
+        drop_on_error: true
+        source: |
+          current = get_enrichment_table_record!("workload_bindings", {"key": "current"})
+          found = get_enrichment_table_record!("workload_bindings", {"key": string!(.pod_uid)})
+          binding = object!(found.value)
+          cluster = {{ required "managedObservations requires clusterId" .Values.clusterId | toJson }}
+          time_ms = to_unix_timestamp(timestamp!(.timestamp), unit: "milliseconds")
+          expires_at = int!(binding.expires_at)
+          account = int!(binding.account_number)
+          project = int!(binding.project_number)
+          if binding.snapshot != current.value || binding.cluster_id != cluster ||
+            binding.account_id != .namespace || binding.pod_name != .pod_name ||
+            account < 1 || account > 4294967295 || project < 1 || project > 4294967295 ||
+            time_ms < int!(binding.created_at) || time_ms >= expires_at ||
+            to_unix_timestamp(now(), unit: "milliseconds") >= expires_at {
+            abort
+          }
+          . = {
+            "source": "iori_app",
+            "message": .message,
+            "timestamp": .timestamp,
+            "cluster_id": cluster,
+            "account_id": binding.account_id,
+            "project_id": binding.project_id,
+            "application_id": binding.application_id,
+            "environment_id": binding.environment_id,
+            "pod_uid": .pod_uid,
+            "pod_name": .pod_name,
+            "container": .container,
+            "stream": .stream,
+            "tenant_account": account,
+            "tenant_project": project
+          }
     sinks:
       managed_collector:
         type: http
@@ -98,6 +250,39 @@ data:
           when_full: drop_newest
         encoding:
           codec: json
+        framing:
+          method: newline_delimited
+      workload_logs:
+        type: http
+        inputs: [workload_tenant]
+        uri: http://vlsingle-{{ include "iori.observability.name" . }}.{{ .Release.Namespace }}.svc:9428/insert/jsonline?_msg_field=message&_time_field=timestamp&_stream_fields=cluster_id,account_id,project_id,application_id,environment_id,source
+        method: post
+        compression: gzip
+        healthcheck:
+          enabled: false
+        proxy:
+          enabled: false
+        request:
+          concurrency: 2
+          timeout_secs: 4
+          retry_attempts: 2
+          headers:
+            Content-Type: application/x-ndjson
+            # Decimal leading zeroes preserve VictoriaLogs tenant numbers and
+            # give both templates a fixed prefix for Vector's confinement.
+            AccountID: '0{{ `{{ tenant_account }}` }}'
+            ProjectID: '0{{ `{{ tenant_project }}` }}'
+        batch:
+          max_events: 128
+          max_bytes: 131072
+          timeout_secs: 1
+        buffer:
+          type: memory
+          max_events: 512
+          when_full: drop_newest
+        encoding:
+          codec: json
+          except_fields: [tenant_account, tenant_project]
         framing:
           method: newline_delimited
 {{- end }}

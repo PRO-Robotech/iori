@@ -207,6 +207,12 @@ runtime:
       caFile: /var/run/iori/api/backend-servers-ca.crt
       certificateFile: /var/run/iori/api/api-to-route.crt
       keyFile: /var/run/iori/api/api-to-route.key
+  workloadLogs:
+    queryUrl: https://iori-observability-query.prt-observability.svc.cluster.local/select/logsql/query
+    tls:
+      caFile: /var/run/iori/api/backend-servers-ca.crt
+      certificateFile: /var/run/iori/api/api-to-route.crt
+      keyFile: /var/run/iori/api/api-to-route.key
   imagePipeline:
     registry: {$ref: network.importRegistry}
     publisherClientCaFile: /var/run/iori/api/publisher-client-ca.crt

@@ -1,8 +1,8 @@
 // Copyright (c) PRO-Robotech
 // SPDX-License-Identifier: Apache-2.0
 
-// Package observationcollector ingests trusted Envoy access records from the
-// Vector sidecar in the same Pod and assigns them using the current registry.
+// Package observationcollector attributes Envoy access records and projects
+// confirmed workload log bindings to the Vector process in the same Pod.
 package observationcollector
 
 import (
@@ -120,6 +120,10 @@ func newCollector(read func() (*observationregistry.Registry, error), sinks sink
 }
 
 func (c *collector) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.RequestURI == "/workload-bindings" {
+		c.serveWorkloadBindings(w, r)
+		return
+	}
 	if r.RequestURI != "/edge" {
 		w.WriteHeader(http.StatusNotFound)
 		return

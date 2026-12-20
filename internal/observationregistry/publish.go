@@ -24,7 +24,16 @@ type Store interface {
 // assignment and the exact observed Gateway and HTTPRoute identities before
 // every attempt. Only a confirmed Kubernetes conflict is retryable.
 func Publish(ctx context.Context, store Store, binding kubeobserve.ManagedHTTPSAccessLogBinding, confirm func(context.Context) error) error {
-	if ctx == nil || store == nil || confirm == nil || !validDigest(binding.Digest) || !recordFor(binding).valid() {
+	if !validDigest(binding.Digest) || !recordFor(binding).valid() {
+		return ErrInvalid
+	}
+	return publishRegistry(ctx, store, func(registry *Registry) (*Registry, error) {
+		return registry.mergeVerified(binding)
+	}, confirm)
+}
+
+func publishRegistry(ctx context.Context, store Store, merge func(*Registry) (*Registry, error), confirm func(context.Context) error) error {
+	if ctx == nil || store == nil || confirm == nil {
 		return ErrInvalid
 	}
 	var uid kubeobserve.UID
@@ -52,7 +61,7 @@ func Publish(ctx context.Context, store Store, binding kubeobserve.ManagedHTTPSA
 		if err != nil {
 			return err
 		}
-		next, err := registry.mergeVerified(binding)
+		next, err := merge(registry)
 		if err != nil {
 			return err
 		}

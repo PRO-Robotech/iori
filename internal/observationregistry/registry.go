@@ -61,10 +61,11 @@ type Registry struct {
 }
 
 type document struct {
-	Version int                    `json:"version"`
-	Tenants map[string]reservation `json:"tenants"`
-	Routes  map[string]routeRecord `json:"routes"`
-	Revoked map[string]routeStamp  `json:"revoked"`
+	Version   int                        `json:"version"`
+	Tenants   map[string]reservation     `json:"tenants"`
+	Routes    map[string]routeRecord     `json:"routes"`
+	Revoked   map[string]routeStamp      `json:"revoked"`
+	Workloads map[string]WorkloadBinding `json:"workloads,omitempty"`
 }
 
 // New returns the empty v1 snapshot for initial enrollment.
@@ -143,6 +144,9 @@ func (d document) validate() error {
 	if err := validateTenants(d.Tenants); err != nil {
 		return err
 	}
+	if err := d.validateWorkloads(); err != nil {
+		return err
+	}
 	return d.validateRoutes()
 }
 
@@ -153,7 +157,10 @@ func (r *Registry) TenantForVerified(binding kubeobserve.ManagedHTTPSAccessLogBi
 	if err := r.checkObservation(binding.Digest, recordFor(binding)); err != nil {
 		return Tenant{}, err
 	}
-	address := binding.Address
+	return r.tenantFor(binding.Address)
+}
+
+func (r *Registry) tenantFor(address kubeobserve.RouteReferenceAddress) (Tenant, error) {
 	if existing, ok := r.data.Tenants[tenantKey(address.AccountID, address.ApplicationID)]; ok {
 		if existing.ProjectID != address.ProjectID {
 			return Tenant{}, ErrConflict

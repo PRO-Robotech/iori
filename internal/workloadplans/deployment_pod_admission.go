@@ -119,11 +119,21 @@ func (r *PostgresDeploymentPodAdmissionReader) FindApprovedWorkloadPlan(ctx cont
 // FindDeploymentPodAdmission confirms both a receipt and its absence against
 // WAL using one scoped snapshot. Failed confirmation returns no evidence.
 func (r *PostgresDeploymentPodAdmissionReader) FindDeploymentPodAdmission(ctx context.Context, installationID, clusterID, podUID string) (*DeploymentPodAdmission, error) {
+	return readDeploymentPodAdmission(ctx, r.pool, r.authority, installationID, clusterID, podUID)
+}
+
+// FindDeploymentPodAdmission reads a receipt with the writer's existing
+// database grant and the same read-only WAL confirmation as the observer.
+func (s *PostgresStore) FindDeploymentPodAdmission(ctx context.Context, installationID, clusterID, podUID string) (*DeploymentPodAdmission, error) {
+	return readDeploymentPodAdmission(ctx, s.pool, s.authority, installationID, clusterID, podUID)
+}
+
+func readDeploymentPodAdmission(ctx context.Context, pool *pgxpool.Pool, authority store.WALAuthority, installationID, clusterID, podUID string) (*DeploymentPodAdmission, error) {
 	if !validDeploymentPodAdmissionKey(installationID, clusterID, podUID) {
 		return nil, errPlanStore
 	}
 	var record *DeploymentPodAdmission
-	err := store.WithWAL(ctx, r.pool, r.authority, pgx.RepeatableRead, pgx.ReadOnly, func(tx pgx.Tx) (bool, error) {
+	err := store.WithWAL(ctx, pool, authority, pgx.RepeatableRead, pgx.ReadOnly, func(tx pgx.Tx) (bool, error) {
 		var err error
 		record, err = findDeploymentPodAdmission(ctx, tx, installationID, clusterID, podUID)
 		return true, err

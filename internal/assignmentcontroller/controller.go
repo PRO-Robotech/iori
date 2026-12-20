@@ -24,6 +24,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/fenceproof"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/store"
+	"github.com/PRO-Robotech/iori/internal/workloadfence"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
@@ -63,6 +64,7 @@ type Enrollment struct {
 	installationJobCluster      string
 	installationStatus          *InstallationWorkloadStatus
 	installationManagedHTTPS    *InstallationManagedHTTPS
+	reconcileWorkloadLogs       func(context.Context, workloadfence.Pair, func(context.Context) error) error
 	installationHTTPSResult     *installationHTTPSResult
 	installationTiming          *installationAttemptTiming
 	releaseInstallationOwner    func()
@@ -862,6 +864,7 @@ func (c *Controller) applyActiveRevision(ctx context.Context, enrollment Enrollm
 		timing.effects = time.Since(timing.effectsStartedAt)
 	}
 	reportErr := c.reportObservations(ctx, enrollment, fresh, outcomes)
+	c.reconcileInstallationWorkloadLogs(ctx, enrollment, fresh)
 	return errors.Join(jobErr, workloadErr, routedErr, reportErr)
 }
 

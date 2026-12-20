@@ -65,7 +65,9 @@ type InstallationWorkloadEnrollment struct {
 	StatusReporter StatusReporter
 	Status         *InstallationWorkloadStatus
 	ManagedHTTPS   *InstallationManagedHTTPS
-	Release        func()
+	// ReconcileWorkloadLogs observes application Pod ownership throughout startup and execution.
+	ReconcileWorkloadLogs func(context.Context, workloadfence.Pair, func(context.Context) error) error
+	Release               func()
 }
 
 // InstallationWorkloadStatus provides the observer and snapshot reader for the
@@ -142,6 +144,7 @@ func (c *Controller) bindInstallationWorkload(ctx context.Context, enrollment En
 		managed := *prepared.ManagedHTTPS
 		enrollment.installationManagedHTTPS = &managed
 	}
+	enrollment.reconcileWorkloadLogs = prepared.ReconcileWorkloadLogs
 	prepared.Slot.PublishBinding = true
 	material := "iori/installation-initial-workload/v1\x00" + enrollment.Binding + "\x00" + prepared.OwnerBinding
 	enrollment.Binding = fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(material)))

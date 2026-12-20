@@ -62,6 +62,11 @@ func (r *Registry) follows(previous *Registry) bool {
 			return false
 		}
 	}
+	for uid, old := range previous.data.Workloads {
+		if current, ok := r.data.Workloads[uid]; ok && (!current.samePod(old) || current.ObservedAt < old.ObservedAt) {
+			return false
+		}
+	}
 	for digest, retired := range previous.data.Revoked {
 		if r.data.Revoked[digest] != retired {
 			return false

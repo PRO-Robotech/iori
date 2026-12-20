@@ -374,7 +374,8 @@ func (w *loadedAssignmentInstallationWorkload) factory(ctx context.Context, cfg 
 			return assignmentcontroller.InstallationWorkloadEnrollment{
 				Slot: *slot, Owner: workloadOwner,
 				StatusReporter: reporter, Status: status, ManagedHTTPS: managed,
-				OwnerBinding: w.embedded.pin.EmbeddedBinding, Release: local.Close,
+				ReconcileWorkloadLogs: w.workloadLogReconciler(scope, component, identity),
+				OwnerBinding:          w.embedded.pin.EmbeddedBinding, Release: local.Close,
 			}, nil
 		},
 	}, nil

@@ -134,11 +134,11 @@ class ManagedObservationCollectorTests(unittest.TestCase):
         self.assertFalse(any("ports" in container for container in (vector, collector)))
 
         config = yaml.safe_load(docs["ConfigMap", NAME]["data"]["vector.yaml"])
-        source, = config["sources"].values()
+        source = config["sources"]["envoy_stdout"]
         self.assertEqual(source["extra_field_selector"], "metadata.namespace=prt-envoy")
         self.assertEqual(source["include_paths_glob_patterns"], ["/var/log/pods/prt-envoy_*/envoy/*.log*"])
         self.assertFalse(source["insert_namespace_fields"])
-        sink, = config["sinks"].values()
+        sink = config["sinks"]["managed_collector"]
         self.assertEqual(sink["uri"], "http://127.0.0.1:8787/edge")
         self.assertEqual(sink["request"]["headers"], {"Content-Type": "application/x-ndjson"})
         self.assertEqual(sink["request"]["concurrency"], 1)
@@ -194,7 +194,10 @@ class ManagedObservationCollectorTests(unittest.TestCase):
             thread.start()
             try:
                 config["data_dir"] = str(work)
-                config["sources"]["envoy_stdout"] = {"type": "stdin", "decoding": {"codec": "json"}}
+                config.pop("enrichment_tables")
+                config["sources"] = {"envoy_stdout": {"type": "stdin", "decoding": {"codec": "json"}}}
+                config["transforms"] = {"managed_edge": config["transforms"]["managed_edge"]}
+                config["sinks"] = {"managed_collector": config["sinks"]["managed_collector"]}
                 config["transforms"]["managed_edge"]["source"] = (
                     '.timestamp = parse_timestamp!(string!(.fixture_time), format: "%+")\n'
                     + config["transforms"]["managed_edge"]["source"]
