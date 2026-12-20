@@ -104,7 +104,15 @@ func (t *adminConsoleTerminal) inputQueueEmpty() bool {
 	if len(t.queued) != 0 || t.hasReplay {
 		return false
 	}
-	queued, err := unix.IoctlGetInt(int(t.input.Fd()), unix.TIOCINQ)
+	// A PTY write can still be on its way to the line discipline when
+	// TIOCINQ reports zero. Poll first so pending input is accounted for.
+	// Never consume typeahead here or enable display on a poll error.
+	fd := int(t.input.Fd())
+	fds := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
+	if n, err := unix.Poll(fds, 0); err != nil || n != 0 {
+		return false
+	}
+	queued, err := unix.IoctlGetInt(fd, unix.TIOCINQ)
 	return err == nil && queued == 0
 }
 

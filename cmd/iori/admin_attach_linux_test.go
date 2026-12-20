@@ -317,6 +317,38 @@ func waitForAdminTerminalFile(t *testing.T, root, name string) string {
 	return ""
 }
 
+func TestAdminConsolePendingInputBeforePrompt(t *testing.T) {
+	master, terminal := openAdminRegistrationTestPTY(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	editor, err := openAdminConsoleTerminal(ctx, terminal, terminal)
+	if err != nil || editor == nil {
+		t.Fatal("could not start terminal editor")
+	}
+	defer func() {
+		if err := editor.Restore(); err != nil {
+			t.Fatal(err)
+		}
+	}()
+	console := editor.(*adminConsoleTerminal)
+	for i := 0; i < 128; i++ {
+		if !console.inputQueueEmpty() {
+			t.Fatal("a clean prompt was masked")
+		}
+		if _, err := io.WriteString(master, "g"); err != nil {
+			t.Fatal(err)
+		}
+		// Check immediately. Waiting for a read or a prompt here would let
+		// the PTY finish moving pending bytes into the line discipline.
+		if console.inputQueueEmpty() {
+			t.Fatal("pending terminal input was classified as fresh typing")
+		}
+		if b, err := console.readByte(); err != nil || b != 'g' {
+			t.Fatal("the queue check consumed or changed terminal input")
+		}
+	}
+}
+
 func TestAdminAttachConsoleTerminalRestoresOnFailure(t *testing.T) {
 	for _, test := range []struct {
 		name   string
