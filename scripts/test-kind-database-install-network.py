@@ -222,6 +222,25 @@ class KindDatabaseInstallNetworkTests(cnpg.KindCNPGChartTests):
         self.assertTrue(permits_pod(openbao["NetworkPolicy", "openbao-iori-ingress"], "ingress", "prt-openbao",
                                     "prt-cert-manager", cert_manager_labels, 8200))
 
+        instances = cnpg_docs["NetworkPolicy", "prt-cnpg", "iori-cnpg-instances"]
+        sql = cnpg_docs["NetworkPolicy", "prt-cnpg", "iori-cnpg-verify-primary"]
+        operator = cnpg_docs["Deployment", "prt-cnpg", "cnpg"]
+        primary = {"cnpg.io/podRole": "instance", "cnpg.io/instanceRole": "primary"}
+        replica = primary | {"cnpg.io/instanceRole": "replica"}
+        for policy in (instances, sql):
+            self.assertEqual(policy["spec"]["policyTypes"], ["Ingress"])
+            self.assertTrue(selects(policy["spec"]["podSelector"], primary))
+        self.assertTrue(selects(instances["spec"]["podSelector"], replica))
+        self.assertFalse(selects(sql["spec"]["podSelector"], replica))
+        self.assertTrue(permits_pod(instances, "ingress", "prt-cnpg", "prt-cnpg", labels(operator), 8000))
+        self.assertFalse(permits_pod(instances, "ingress", "prt-cnpg", "prt-cnpg", labels(operator), 5432))
+        self.assertTrue(permits_pod(sql, "ingress", "prt-cnpg", "prt-iori", labels(controller), 5432))
+        self.assertTrue(permits_pod(controller_policy, "egress", "prt-iori", "prt-cnpg", primary, 5432))
+        for ns, pod in (("other", labels(controller)), ("prt-iori", labels(proxy)), ("prt-cnpg", labels(capture))):
+            self.assertFalse(permits_pod(sql, "ingress", "prt-cnpg", ns, pod, 5432))
+        for ns, pod in (("other", primary), ("prt-cnpg", replica), ("prt-cnpg", labels(operator))):
+            self.assertFalse(permits_pod(controller_policy, "egress", "prt-iori", ns, pod, 5432))
+
         postgres_labels = {"cnpg.io/cluster": "iori-postgres"}
         for policy, namespace in ((capture_policy, "prt-cnpg"), (proxy_policy, "prt-iori"), (controller_policy, "prt-iori")):
             self.assertTrue(permits_pod(policy, "egress", namespace, "prt-iori", postgres_labels, 5432))

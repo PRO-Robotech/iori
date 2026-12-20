@@ -1,0 +1,33 @@
+{{- if (.Values.managedQualification | default dict).kindAudit }}
+# The operator reads the instance manager on 8000. Each application gets a
+# separate database-specific grant. This rule grants no client SQL access.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: iori-cnpg-instances, namespace: {{ .Release.Namespace }}}
+spec:
+  podSelector:
+    matchLabels: {cnpg.io/podRole: instance}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels: {app.kubernetes.io/name: cloudnative-pg, app.kubernetes.io/instance: {{ .Release.Name }}}
+      ports: [{protocol: TCP, port: 8000}]
+---
+# Verify the database identity and runtime role over the same TLS-protected
+# endpoint a client will use. The capture reader never opens this connection.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: iori-cnpg-verify-primary, namespace: {{ .Release.Namespace }}}
+spec:
+  podSelector:
+    matchLabels: {cnpg.io/podRole: instance, cnpg.io/instanceRole: primary}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: prt-iori}
+          podSelector:
+            matchLabels: {app.kubernetes.io/name: iori-controller, app.kubernetes.io/instance: iori-controller}
+      ports: [{protocol: TCP, port: 5432}]
+{{- end }}

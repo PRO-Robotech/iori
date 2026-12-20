@@ -456,6 +456,12 @@ spec:
     - to:
         - {{ include "iori.cnpgQualificationCapturePeer" . | mustFromJson | toJson }}
       ports: [{protocol: TCP, port: 18447}]
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: prt-cnpg}
+          podSelector:
+            matchLabels: {cnpg.io/podRole: instance, cnpg.io/instanceRole: primary}
+      ports: [{protocol: TCP, port: 5432}]
     {{- end }}
     {{- if $databaseV2 }}
     {{- $port := include "iori.databaseOpenBaoV2Port" . }}

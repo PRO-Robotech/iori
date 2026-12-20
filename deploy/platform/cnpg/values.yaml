@@ -5,6 +5,14 @@ cnpgNativeAudit:
 managedQualification:
   enabled: false
   kindAudit: false
+  orderPlan:
+    postgresImage: 172.18.0.1:30555/iori/upstream/ghcr.io/cloudnative-pg/postgresql:18.6-system-trixie@sha256:aa3bb1c66039f4736786c004eb87bfe8c8f500718093ff2b9680fe50e5ae6bfe
+    storageClass: standard
+    storageGiB: 2
+    cpuRequestMilli: 100
+    cpuLimitMilli: 1000
+    memoryRequestMiB: 128
+    memoryLimitMiB: 512
 cloudnative-pg:
   fullnameOverride: cnpg
   image:

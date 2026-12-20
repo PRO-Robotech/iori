@@ -55,11 +55,7 @@ class KindCNPGChartTests(fixture.NamespaceChartTests):
         path = Path(self.work.name) / item.archive
         path.write_bytes(fixture.charts.package(fixture.SOURCE, item))
         overrides = Path(self.work.name) / "kind-audit-overrides.json"
-        values = {"adapterImage": fixture.IMAGE, "managedQualification": {"enabled": True, "kindAudit": kind_audit, "orderPlan": {
-            "postgresImage": fixture.REGISTRY + "/postgresql:18.6-system-trixie@sha256:" + "a" * 64,
-            "storageClass": "standard", "storageGiB": 1, "cpuRequestMilli": 50, "cpuLimitMilli": 300,
-            "memoryRequestMiB": 64, "memoryLimitMiB": 256,
-        }}}
+        values = {"adapterImage": fixture.IMAGE, "managedQualification": {"enabled": True, "kindAudit": kind_audit}}
         if legacy:
             values["cnpgNativeAudit"] = {"enabled": True, "controlPlaneNode": NODE, "apiserverCIDR": f"{ADDRESS}/32",
                                          "lifecycleCIDR": "172.18.0.1/32"}
@@ -84,6 +80,13 @@ class KindCNPGChartTests(fixture.NamespaceChartTests):
     def test_kind_audit_uses_the_live_control_plane_and_only_public_host_files(self):
         baseline = self.render_kind_mode(kind_audit=False)
         resources = self.render_kind_mode()
+        order = resources["ConfigMap", NAMESPACE, "iori-cnpg-qualification-profile"]["data"]
+        profile = json.loads(order["installation-profile.json"])
+        postgres = yaml.safe_load((fixture.SOURCE / "deploy/platform/iori/values.yaml").read_text())["postgresql"]
+        self.assertEqual(profile, {"OperatorImage": profile["OperatorImage"], "PostgresImage": postgres["image"],
+                                   "StorageClass": postgres["storageClass"], "StorageGiB": 2, "CPURequestMilli": 100,
+                                   "CPULimitMilli": 1000, "MemoryRequestMiB": 128, "MemoryLimitMiB": 512})
+        self.assertRegex(profile["OperatorImage"], r":1\.31\.0@sha256:[a-f0-9]{64}$")
         self.assertIn("/api/v1/nodes", self.server.requests)
         self.assertIn(MIRROR_PATH, self.server.requests)
         self.assertEqual({key for key in resources if key[0] in {"Secret", "Job"}},

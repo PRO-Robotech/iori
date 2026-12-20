@@ -25,11 +25,9 @@ class KindCNPGPasswordPolicyTests(fixture.KindNativeDatabaseRenderTests):
         self.install_openbao()
         values["databaseOrder"] = {"nativeRuntime": True, "managedQualification": True, "kindWriterFence": True}
         missing_operator = "the Kind runtime password policy requires the installed CNPG operator service account"
+        operator = self.server.documents.pop(OPERATOR_PATH)
         self.render_database_qualification(values, error=missing_operator)
 
-        operator = self.render("cnpg")["ServiceAccount", "cnpg"]
-        operator["metadata"].update(uid=OPERATOR_UID, namespace="prt-cnpg", resourceVersion="123",
-                                    annotations={"meta.helm.sh/release-name": "cnpg", "meta.helm.sh/release-namespace": "prt-cnpg"})
         self.server.documents[OPERATOR_PATH] = operator
         resources = self.render_database_qualification(values)
         policy = resources["ValidatingAdmissionPolicy", POLICY]["spec"]

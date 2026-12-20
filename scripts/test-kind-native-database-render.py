@@ -71,6 +71,10 @@ class KindNativeDatabaseRenderTests(audit.KindCNPGChartTests):
 
     def install_server_ca(self, cnpg, public):
         documents = self.server.documents
+        operator = deepcopy(cnpg["ServiceAccount", "cnpg"])
+        operator["metadata"].update(uid="d6350823-2e73-49cc-a82b-f2dc2bac5026", namespace="prt-cnpg", resourceVersion="123",
+                                    annotations={"meta.helm.sh/release-name": "cnpg", "meta.helm.sh/release-namespace": "prt-cnpg"})
+        documents["/api/v1/namespaces/prt-cnpg/serviceaccounts/cnpg"] = operator
         name = "bao-iori-cnpg-tenant-server"
         signer = deepcopy(cnpg["Issuer", name])
         signer["metadata"].update(uid="2a83e409-b66c-4928-8e9e-eb88b2c03f16", resourceVersion="112", generation=1,
