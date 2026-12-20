@@ -416,14 +416,18 @@ func startScopeProviderStandby(t *testing.T, primary *enrollmentFixture, bin str
 		t.Helper()
 		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 		defer cancel()
-		command := exec.CommandContext(ctx, filepath.Join(bin, binary), args...)
+		command := exec.CommandContext(ctx, binary, args...)
 		if output, err := command.CombinedOutput(); err != nil {
 			t.Fatalf("%s: %v\n%s", binary, err, output)
 		}
 	}
-	run("pg_basebackup", "-D", data, "-R", "-X", "stream", "-c", "fast", "-w", "-h", primary.socket, "-p", primary.port, "-U", "iori_dl01_admin")
+	clientBin := os.Getenv("PG_CLIENT_BINDIR")
+	if clientBin == "" {
+		clientBin = bin
+	}
+	run(filepath.Join(clientBin, "pg_basebackup"), "-D", data, "-R", "-X", "stream", "-c", "fast", "-w", "-h", primary.socket, "-p", primary.port, "-U", "iori_dl01_admin")
 	options := "-p 5432 -c listen_addresses= -c unix_socket_directories=" + scratch + " -c unix_socket_permissions=0700"
-	run("pg_ctl", "-D", data, "-l", log, "-w", "-t", "15", "-o", options, "start")
+	run(filepath.Join(bin, "pg_ctl"), "-D", data, "-l", log, "-w", "-t", "15", "-o", options, "start")
 	standby := &enrollmentFixture{t: t, socket: scratch, port: "5432", database: primary.database}
 	standby.dba = standby.connect("iori_dl01_admin", standby.database)
 	var inRecovery bool

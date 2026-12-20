@@ -4,7 +4,7 @@
 set -euo pipefail
 
 if [[ $# -gt 1 ]]; then
-    echo "Usage: $0 [test pattern | --controller-startup]" >&2
+    echo "Usage: $0 [test pattern | --controller-startup | --database-orders]" >&2
     exit 2
 fi
 if [[ -n ${IORI_API_TEST_BINARY:-} && $# -ne 0 ]]; then
@@ -21,6 +21,15 @@ for program in initdb pg_ctl postgres; do
         exit 1
     fi
 done
+if [[ $pattern == --database-orders ]]; then
+    pg_bindir=$(cd -- "$pg_bindir" && pwd)
+    pg_client_bindir=${PG_CLIENT_BINDIR:-$pg_bindir}
+    if [[ ! -x $pg_client_bindir/pg_basebackup ]]; then
+        echo 'PostgreSQL 18 pg_basebackup is required. Set PG_CLIENT_BINDIR to its directory.' >&2
+        exit 1
+    fi
+    pg_client_bindir=$(cd -- "$pg_client_bindir" && pwd)
+fi
 
 scratch=$(mktemp -d -- "${TMPDIR:-/tmp}/iori-dl01.XXXXXXXX")
 cleanup() {
@@ -64,6 +73,18 @@ fi
 
 cd "$repo"
 export GOWORK=off
+if [[ $pattern == --database-orders ]]; then
+    # These packages share fixed PostgreSQL roles. The tests install their own schemas.
+    database_order_tests='^Test(.*Postgres|DatabaseOrderMetadataReadinessRequiresWALConfirmation'
+    database_order_tests+='|RegisteredDatabaseOfferRequiresConfirmedPostgresReadiness'
+    database_order_tests+='|OpenBao(BindingLeaseRequiresPublishedFenceAndWAL|DatabaseDataLeaseRequiresExactPublicationAndWAL'
+    database_order_tests+='|PublicationPairsFollowRegisteredOrders|PublicationExpiredUnderLockRollsBackGeneration))$'
+    IORI_DL01_SOCKET="$scratch" IORI_SCOPE_ENROLLMENT_PORT="$port" IORI_SCOPE_ENROLLMENT_TLS_DIR= \
+        IORI_SCOPE_PROVIDER_RESTART_BINDIR="$pg_bindir" PG_CLIENT_BINDIR="$pg_client_bindir" \
+        go test -mod=readonly -count=1 -p=1 -parallel=1 -v ./internal/dborderbridge ./internal/dborderowner \
+        -run "$database_order_tests"
+    exit
+fi
 if [[ $pattern == --controller-startup ]]; then
     IORI_DL01_SOCKET="$scratch" IORI_EFFECT_OWNER_PG_CA="$scratch/server.crt" IORI_EFFECT_OWNER_PG_PORT="$port" \
         go test -mod=readonly -count=1 -v ./internal/apiconfig -run '^TestAssignmentControllerStartsWithLocalPlanPostgres$'
