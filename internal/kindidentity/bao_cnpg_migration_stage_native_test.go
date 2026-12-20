@@ -77,10 +77,14 @@ func TestCNPGMigrationStageNativeOpenBaoRoundTrip(t *testing.T) {
 	vault := vaultkv.Endpoint{Origin: bao.origin, Namespace: CNPGMigrationStageVaultNamespace,
 		KVMount: dbordereffect.CNPGMigrationStagingMount, AuthMode: vaultkv.AuthProtectedOAuth}
 	var calls []string
+	walAvailable := true
 	issuer, err := dbordereffect.NewCNPGMigrationStageIssuer(dbordereffect.CNPGMigrationStageIssuerConfig{
 		InstallationID: record.Request.Job.InstallationID, Vault: vault, RootCAs: roots,
 		ServerSPKISHA256: pin, Timeout: 2 * time.Second,
 		ReadLease: func(_ context.Context, request dbordereffect.CNPGMigrationLeaseRequest) (dbordereffect.CNPGMigrationLeaseRecord, error) {
+			if !walAvailable {
+				return dbordereffect.CNPGMigrationLeaseRecord{}, dborderowner.ErrUnavailable
+			}
 			if request != record.Request {
 				return dbordereffect.CNPGMigrationLeaseRecord{}, dborderowner.ErrDenied
 			}
@@ -122,6 +126,22 @@ func TestCNPGMigrationStageNativeOpenBaoRoundTrip(t *testing.T) {
 	defer clear(retry)
 	if err != nil || !bytes.Equal(password, retry) {
 		t.Fatalf("exact retry did not recover the staged password: %v (%v)", err, calls)
+	}
+	before := len(calls)
+	walAvailable = false
+	if value, err := stage.Stage(t.Context(), reserved); !errors.Is(err, dborderowner.ErrUnavailable) || value != nil {
+		t.Fatal("staged material remained available without a WAL confirmation", err)
+	}
+	walAvailable = true
+	staleJob, stalePod := reserved, reserved
+	staleJob.Request.Key.JobUID, stalePod.Request.Key.PodUID = uuid.NewString(), uuid.NewString()
+	for _, candidate := range []dbordereffect.CNPGMigrationLeaseRecord{staleJob, stalePod} {
+		if value, err := stage.Stage(t.Context(), candidate); !errors.Is(err, dborderowner.ErrDenied) || value != nil {
+			t.Fatal("a replaced Job or Pod retained the original stage grant", err)
+		}
+	}
+	if len(calls) != before {
+		t.Fatal("an unconfirmed or replaced lease reached native credential issuance")
 	}
 	record.Phase, record.Version = dbordereffect.CNPGMigrationClosing, record.Version+1
 	for range 2 {
