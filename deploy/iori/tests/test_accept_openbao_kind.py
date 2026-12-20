@@ -843,6 +843,168 @@ class CarrierReceiptTest(unittest.TestCase):
             acceptance.verify_carrier_publication(self.read, self.package)
 
 
+class DatabaseAcceptanceTest(unittest.TestCase):
+    def setUp(self):
+        self.address = dict(accountId="acc" + "1" * 17, projectId="prj" + "2" * 17,
+                            applicationId="iap-" + "3" * 17, environmentId="ien-" + "4" * 17)
+        self.source = acceptance.database_source_id(self.address)
+        self.version = "initial-1797730000000000"
+        self.status = dict(environmentId=self.address["environmentId"], requestId="notes-db", sourceId=self.source,
+                           revision="1", phase="Ready", reason="PostgreSQLReady", nextAction="VerifyApplicationAccess",
+                           observedAt="2026-12-20T05:00:00Z", evaluatedAt="2026-12-20T05:00:13Z",
+                           freshUntil="2026-12-20T05:00:30Z", **{"class": "postgres-small"})
+        self.catalog = {"databases": [{k: self.status[k] for k in ("requestId", "sourceId", "class")}]}
+        self.grant = dict(environmentId=self.address["environmentId"], projectId=self.address["projectId"],
+                          roleId=acceptance.WORKLOAD_USE_ROLE, status="ACTIVE", bindingId="acb" + "5" * 17,
+                          serviceAccountId="sva" + "6" * 17, target={"type": "iori.database", "id": self.source},
+                          databaseVersion=self.version)
+        self.runner = acceptance.Acceptance()
+        self.console = Mock()
+        self.runner.phase = Mock()
+        self.runner.observe = Mock()
+        self.runner.service_account_uid = Mock(return_value="expected-uid")
+        self.runner.validate_spec = Mock(return_value={"valid": True})
+        self.runner.write_revision = Mock(return_value={"revision": "2"})
+        self.runner.verify_database_delivery = Mock()
+        self.runner.verify_live_usage = Mock()
+
+    def test_order_precedes_grant_and_both_keys_share_the_confirmed_version(self):
+        order = acceptance.database_probe_spec("image")
+        self.assertEqual(order["schemaVersion"], "2")
+        self.assertEqual(order["databaseRequests"], [{"id": "notes-db", "class": "postgres-small"}])
+        self.assertNotIn("bindings", order["components"][0])
+        pending = dict(self.status, phase="Pending", reason="WaitingForPostgreSQL", nextAction="Wait")
+        for key in ("observedAt", "freshUntil"):
+            pending.pop(key)
+        self.runner.command = Mock(side_effect=[self.catalog, pending, self.status,
+                                                dict(self.grant, operationId="iop" + "7" * 17), self.grant])
+        with patch.object(acceptance.time, "sleep"):
+            self.runner.database_trial(self.console, self.address, "image", "1")
+        env = self.address["environmentId"]
+        commands = [item.args[2:] for item in self.runner.command.call_args_list]
+        self.assertEqual(commands[0], ("get", "databases", "--env", "env/" + env, "-o", "json"))
+        self.assertEqual(commands[1], ("describe", "database/" + self.source, "--env", "env/" + env, "-o", "json"))
+        self.assertEqual(commands[2], commands[1])
+        self.assertEqual(commands[3][-2:], ("--database", "notes-db"))
+        self.assertEqual(commands[4], (*commands[3], "--binding", self.grant["bindingId"]))
+        name, spec = self.console.put.call_args.args
+        self.assertEqual(name, "bound.yaml")
+        self.assertEqual(spec["databaseRequests"], order["databaseRequests"])
+        app, = spec["components"]
+        self.assertEqual(app["bindings"], [{"kind": "database", "ref": {"id": self.source, "version": self.version},
+                                            "key": key, "envName": name}
+                                           for key, name in (("dsn", "DATABASE_URL"), ("ca", "DATABASE_CA"))])
+        self.assertIn("unset DATABASE_URL DATABASE_CA", app["args"]["values"][1])
+        self.assertNotIn("password", json.dumps(spec).lower())
+        self.assertEqual(self.runner.write_revision.call_args.args[-2:], ("--if-revision", "1"))
+        self.runner.observe.assert_called_once_with(self.console, env, "2")
+        self.runner.verify_database_delivery.assert_called_once_with(self.address, "2", "image",
+                                                                      dict(self.grant, operationId="iop" + "7" * 17), "expected-uid")
+        self.runner.verify_live_usage.assert_called_once_with(self.console, self.address, "2")
+
+    def test_database_ingress_pins_logical_version_owner_and_port(self):
+        prefix = "iori.pro-robotech.io/"
+        cluster = "iori-" + "a" * 24 + "-pg"
+        cluster_uid = "11000000-0000-4000-8000-000000000011"
+        sa_uid = "12000000-0000-4000-8000-000000000012"
+        scope = dict(self.address, componentId="app", revision="2", serviceAccountUid=sa_uid, vaultNamespace="iori-databases")
+        label = hashlib.sha256(b"iori/database/network-source/v1\x00" +
+                               json.dumps(dict(scope, vaultNamespace=""), separators=(",", ":")).encode()).hexdigest()[:48]
+        selectors = [dict(Selector=dict(slot=key, sourceId=self.source, key=key, version=self.version)) for key in ("dsn", "ca")]
+        intent = dict(Scope=scope, Bindings=selectors, DSNSlot="dsn", ClusterName=cluster, ClusterUID=cluster_uid,
+                      ServiceAccountID=self.grant["serviceAccountId"])
+        raw = json.dumps(intent, separators=(",", ":"))
+        owner = dict(apiVersion="postgresql.cnpg.io/v1", kind="Cluster", name=cluster, uid=cluster_uid)
+        annotations = {prefix + "database-network-intent": raw, prefix + "database-network-label": label}
+        meta = dict(annotations=annotations, namespace="prt-cnpg", ownerReferences=[owner],
+                    name="iori-cnpg-workload-" + hashlib.sha256(raw.encode()).hexdigest()[:40])
+        source = {"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": self.address["accountId"]}},
+                  "podSelector": {"matchLabels": {prefix + "environment-id": self.address["environmentId"],
+                                                   prefix + "database-network": label}}}
+        labels = {"cnpg.io/cluster": cluster, "cnpg.io/podRole": "instance", "cnpg.io/instanceRole": "primary"}
+        ingress = {"from": [source], "ports": [{"protocol": "TCP", "port": 5432}]}
+        policy = dict(metadata=meta, spec=dict(policyTypes=["Ingress"], ingress=[ingress], podSelector={"matchLabels": labels}))
+        args = (self.address, "2", self.version, self.grant, sa_uid)
+        self.assertEqual(acceptance.verified_database_network(policy, *args), (cluster, cluster_uid, label))
+        for args_bad in ((self.address, "1", *args[2:]), (*args[:2], "initial-1", *args[3:]), (*args[:4], cluster_uid)):
+            with self.assertRaises(acceptance.AcceptanceFailure):
+                acceptance.verified_database_network(policy, *args_bad)
+        for change in (lambda p: p["spec"]["ingress"][0].pop("from"),
+                       lambda p: p["spec"]["ingress"][0]["ports"][0].update(port=5433),
+                       lambda p: p["metadata"]["ownerReferences"][0].update(uid=sa_uid),
+                       lambda p: p["spec"]["podSelector"]["matchLabels"].pop("cnpg.io/instanceRole")):
+            bad = deepcopy(policy)
+            change(bad)
+            with self.assertRaises(acceptance.AcceptanceFailure):
+                acceptance.verified_database_network(bad, *args)
+
+    def test_database_cert_cannot_float_between_primaries_or_issuers(self):
+        cluster = "iori-" + "a" * 24 + "-pg"
+        uid = "11000000-0000-4000-8000-000000000011"
+        secret = cluster + "-server-tls"
+        live = dict(metadata=dict(name=cluster, uid=uid, namespace="prt-cnpg"),
+                    spec=dict(certificates=dict(serverCASecret="iori-cnpg-server-ca", serverTLSSecret=secret)),
+                    status=dict(currentPrimary=cluster + "-1", readyInstances=1))
+        cert = dict(kind="Certificate", metadata=dict(name=secret, namespace="prt-cnpg", generation=1,
+                    labels={"app.kubernetes.io/managed-by": "iori-controller"}),
+                    status=dict(conditions=[dict(type="Ready", status="True", observedGeneration=1)]),
+                    spec=dict(secretName=secret, secretTemplate=dict(labels={"cnpg.io/reload": "true"}),
+                              issuerRef=dict(name="bao-iori-cnpg-tenant-server", kind="Issuer", group="cert-manager.io"),
+                              dnsNames=[cluster + "-rw.prt-cnpg.svc"], duration="24h", renewBefore="8h",
+                              privateKey=dict(algorithm="ECDSA", size=256, encoding="PKCS8", rotationPolicy="Always"),
+                              usages=["digital signature", "server auth"]))
+        acceptance.verify_database_certificate(cluster, uid, live, cert)
+        for change in (dict(dnsNames=["*.prt-cnpg.svc"]), dict(secretName="another"), dict(issuerRef={}),
+                       dict(usages=["digital signature", "client auth"])):
+            with self.assertRaises(acceptance.AcceptanceFailure):
+                acceptance.verify_database_certificate(cluster, uid, live, dict(cert, spec=dict(cert["spec"], **change)))
+        with self.assertRaises(acceptance.AcceptanceFailure):
+            acceptance.verify_database_certificate(cluster, "other", live, cert)
+
+    def test_mismatched_grant_readback_cannot_publish_references(self):
+        for changed in (dict(databaseVersion="initial-2"), dict(serviceAccountId="sva" + "7" * 17),
+                        dict(status="REVOKED"), dict(target={"type": "iori.database", "id": "db-" + "b" * 64})):
+            with self.subTest(changed=changed), self.assertRaises(acceptance.AcceptanceFailure):
+                self.runner.command = Mock(side_effect=[self.catalog, self.status, self.grant, dict(self.grant, **changed)])
+                self.runner.database_trial(self.console, self.address, "image", "1")
+        self.console.put.assert_not_called()
+        self.runner.write_revision.assert_not_called()
+
+    def test_owner_must_prove_freshness_and_exact_scope(self):
+        self.assertTrue(acceptance.verified_database_status(self.status, self.address, 1))
+        for key in self.address:
+            self.assertNotEqual(self.source, acceptance.database_source_id(dict(self.address, **{key: "other"})))
+        for changed in (dict(environmentId="other"), dict(revision="2"), dict(requestId="other"),
+                        dict(sourceId="db-" + "c" * 64), dict(phase="Unknown"), dict(nextAction="Wait"),
+                        dict(evaluatedAt=self.status["freshUntil"]), dict(freshUntil="2026-12-20T05:00:31Z"),
+                        dict(observedAt="invalid"), dict(reason="OwnerStatusNotConfigured"),
+                        dict(reason="ProvisioningFailed"), dict(password="unexpected")):
+            with self.subTest(changed=changed), self.assertRaises(acceptance.AcceptanceFailure):
+                acceptance.verified_database_status(dict(self.status, **changed), self.address, "1")
+        for fields in ((None, self.version), (self.source, None), (self.source, "initial-0"), ("notes-db", self.version)):
+            with self.subTest(fields=fields), self.assertRaises(acceptance.AcceptanceFailure):
+                acceptance.database_probe_spec("image", *fields)
+
+    def test_missing_samples_are_distinct_from_zero_and_stale_measurements(self):
+        row = dict(componentId="app", kind="worker", state="ready", observedAt="2026-12-20T05:00:06Z",
+                   usageStatus="samples_missing")
+        reply = dict(address=self.address, revision="2", evaluatedAt="2026-12-20T05:00:10Z", components=[row])
+        self.assertFalse(acceptance.verify_usage_snapshot(reply, self.address, "2"))
+        row.update(usageStatus="available", usage=dict(cpuMillicores=0, memoryWorkingSetBytes=0, podCount=1,
+                                                       sampledFrom="2026-12-20T04:59:49Z",
+                                                       sampledThrough="2026-12-20T05:00:05Z"))
+        self.assertTrue(acceptance.verify_usage_snapshot(reply, self.address, 2))
+        for changed in (dict(cpuMillicores=None), dict(cpuMillicores=False), dict(cpuMillicores=float("inf")),
+                        dict(memoryWorkingSetBytes=-1), dict(podCount=2), dict(sampledFrom=row["usage"]["sampledThrough"])):
+            with self.subTest(changed=changed), self.assertRaises(acceptance.AcceptanceFailure):
+                bad = dict(row, usage=dict(row["usage"], **changed))
+                acceptance.verify_usage_snapshot(dict(reply, components=[bad]), self.address, 2)
+        for changed in (dict(address=dict(self.address, projectId="other")), dict(revision="1"),
+                        dict(evaluatedAt="2026-12-20T05:02:06Z"), dict(components=[dict(row, usageStatus="samples_missing")])):
+            with self.subTest(changed=changed), self.assertRaises(acceptance.AcceptanceFailure):
+                acceptance.verify_usage_snapshot(dict(reply, **changed), self.address, 2)
+
+
 class WorkerSpecTest(unittest.TestCase):
     def test_delivery_reads_only_the_ready_replica_of_the_bound_revision(self):
         check = acceptance.Acceptance()
@@ -4706,7 +4868,7 @@ class WorkerExperienceTest(unittest.TestCase):
                 self.runner.recover_reservation(self.console, reservation)
 
     def test_other_fresh_user_scenarios_use_the_original_default_project(self):
-        for scenario in ("web", "promote", "web-update", "revocation"):
+        for scenario in ("web", "promote", "web-update", "revocation", "database"):
             with self.subTest(scenario=scenario), redirect_stdout(io.StringIO()):
                 self.runner.scenario = scenario
                 self.runner.deploy.reset_mock()
@@ -5273,6 +5435,15 @@ class AcceptanceInputTest(unittest.TestCase):
         ])
         runner.admin_auth_context.assert_not_called()
         runner.env_grant.assert_not_called()
+
+    def test_database_scenario_is_opt_in(self):
+        argv = ["accept_openbao_kind.py", "--context", "kind-isolated", "--package", "/fixture",
+                "--registry", "192.0.2.1:5050", "--scenario", "database"]
+        with (patch.object(Path, "is_file", return_value=True), patch.object(os, "access", return_value=True),
+              patch.object(sys, "argv", argv)):
+            parsed = acceptance.arguments()
+        self.assertEqual(parsed[3:], ("database", ()))
+        self.assertNotIn("database", acceptance.ACCEPTANCE_SCENARIOS)
 
     def test_environment_grant_scenario_is_opt_in(self):
         argv = ["accept_openbao_kind.py", "--context", "kind-isolated", "--package", "/fixture",

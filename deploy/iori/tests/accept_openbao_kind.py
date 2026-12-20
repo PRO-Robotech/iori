@@ -1189,6 +1189,155 @@ def worker_spec(image, *, bindings=None, replicas=1):
     return {"schemaVersion": "1", "components": [worker]}
 
 
+POSTGRES_ORDER = {"id": "notes-db", "class": "postgres-small"}
+
+
+def database_probe_spec(image, source=None, version=None):
+    require((source is None) == (version is None), "incomplete database reference")
+    spec = worker_spec(image)
+    spec.update(schemaVersion="2", databaseRequests=[dict(POSTGRES_ORDER)])
+    if source is not None:
+        require(isinstance(source, str) and isinstance(version, str)
+                and re.fullmatch(r"db-[a-f0-9]{64}", source) and re.fullmatch(r"initial-[1-9][0-9]{0,18}", version),
+                "invalid registered database source or version")
+        app, = spec["components"]
+        app["bindings"] = [{"kind": "database", "ref": {"id": source, "version": version},
+                            "key": key, "envName": name} for key, name in (("dsn", "DATABASE_URL"), ("ca", "DATABASE_CA"))]
+        app["command"] = {"values": ["/bin/sh"]}
+        app["readinessProbe"] = {"port": 8080, "path": "/ready"}
+        # Keep credentials out of arguments, diagnostics and the readiness listener.
+        app["args"] = {"values": ["-ec", (
+            'case "$DATABASE_URL" in postgresql://*sslmode=verify-full) ;; *) exit 1 ;; esac; '
+            'case "$DATABASE_CA" in *"-----BEGIN CERTIFICATE-----"*) ;; *) exit 1 ;; esac; '
+            'unset DATABASE_URL DATABASE_CA; exec "$@"'
+        ), "readiness", *readiness_listener("")]}
+    return spec
+
+
+def database_source_id(address):
+    parts = ["iori/database-order-source/v1", "iori-mvp", address["accountId"], address["projectId"],
+             address["applicationId"], address["environmentId"], POSTGRES_ORDER["id"]]
+    return "db-" + hashlib.sha256("\x00".join(parts).encode("ascii")).hexdigest()
+
+
+def verified_instant(value):
+    require(isinstance(value, str) and value.endswith("Z"), "expected a UTC sampling time")
+    try:
+        return datetime.fromisoformat(value)
+    except ValueError:
+        raise AcceptanceFailure("invalid sampling timestamp") from None
+
+
+def verify_usage_snapshot(reply, address, revision, *, kind="worker", replicas=1):
+    expected = {key: address[key] for key in ("accountId", "projectId", "applicationId", "environmentId")}
+    require(isinstance(reply, dict) and reply.get("address") == expected and reply.get("revision") == str(revision)
+            and isinstance(reply.get("components"), list) and len(reply["components"]) == 1, "resource usage belongs to another workload")
+    row, = reply["components"]
+    require(isinstance(row, dict) and row.get("componentId") == "app" and row.get("kind") == kind, "unexpected component in resource usage")
+    state, usage = row.get("usageStatus"), row.get("usage")
+    if state != "available":
+        require(isinstance(state, str) and state in {"unassigned", "awaiting_ownership", "ownership_changed", "samples_missing", "source_unavailable"}
+                and usage is None, "invalid or disabled resource usage")
+        return False
+    require(isinstance(usage, dict) and row.get("state") == "ready" and type(usage.get("podCount")) is int
+            and usage["podCount"] == replicas, "resource sample has an unexpected replica count")
+    cpu, memory = usage.get("cpuMillicores"), usage.get("memoryWorkingSetBytes")
+    require(type(cpu) in (float, int) and 0 <= cpu < float("inf") and type(memory) is int and memory >= 0,
+            "invalid CPU or memory measurement")
+    start = verified_instant(usage.get("sampledFrom"))
+    end = verified_instant(usage.get("sampledThrough"))
+    observed = verified_instant(row.get("observedAt"))
+    evaluated = verified_instant(reply.get("evaluatedAt"))
+    require(start < end <= observed <= evaluated and (evaluated - end).total_seconds() <= 120,
+            "stale or out-of-order workload samples")
+    return True
+
+
+def verified_database_status(status, address, revision):
+    require(isinstance(status, dict) and status.get("environmentId") == address["environmentId"] and status.get("requestId") == POSTGRES_ORDER["id"]
+            and status.get("class") == POSTGRES_ORDER["class"] and status.get("revision") == str(revision)
+            and status.get("sourceId") == database_source_id(address) and set(status) <= {
+                "environmentId", "requestId", "sourceId", "class", "revision", "phase", "reason", "nextAction",
+                "evaluatedAt", "observedAt", "freshUntil"}, "unexpected database status identity or fields")
+    reason = status.get("reason")
+    require(isinstance(reason, str), "missing database status reason")
+    if reason != "PostgreSQLReady":
+        pending = {"WaitingForResources", "WaitingForBinding", "WaitingForPostgreSQL"}
+        retry = {"OwnerStatusUnavailable", "OwnerObservationStale", "AssignmentUnavailable"}
+        if reason in {"OwnerStatusNotConfigured", "OwnerEvidenceInvalid", "ProvisioningFailed"}:
+            raise AcceptanceFailure("database owner reported " + reason)
+        require((reason in pending and status.get("phase") == "Pending" and status.get("nextAction") == "Wait")
+                or (reason in retry and status.get("phase") == "Unknown"
+                    and status.get("nextAction") == ("CheckAssignment" if reason == "AssignmentUnavailable" else "RetryStatus")), "invalid database provisioning state")
+        return False
+    observed = verified_instant(status.get("observedAt"))
+    evaluated = verified_instant(status.get("evaluatedAt"))
+    fresh = verified_instant(status.get("freshUntil"))
+    require(status.get("phase") == "Ready" and status.get("nextAction") == "VerifyApplicationAccess"
+            and observed <= evaluated < fresh and (fresh - observed).total_seconds() <= 30, "unverified database readiness")
+    return True
+
+
+def verified_database_network(policy, address, revision, version, grant, uid):
+    prefix = "iori.pro-robotech.io/"
+    meta = policy["metadata"]
+    annotations = meta["annotations"]
+    raw = annotations[prefix + "database-network-intent"]
+    intent = console_json_object(raw)
+    scope = intent["Scope"]
+    cluster = intent["ClusterName"]
+    require(re.fullmatch(r"iori-[0-9a-f]{24}-pg", cluster) and managed_https_uid(intent["ClusterUID"])
+            and meta.get("namespace") == "prt-cnpg" and not meta.get("deletionTimestamp")
+            and meta.get("name") == "iori-cnpg-workload-" + hashlib.sha256(raw.encode()).hexdigest()[:40]
+            and meta.get("ownerReferences") == [{"apiVersion": "postgresql.cnpg.io/v1", "kind": "Cluster",
+                                                  "name": cluster, "uid": intent["ClusterUID"]}],
+            "database ingress has an unexpected owner")
+    require(all(scope.get(k) == address[k] for k in ("accountId", "projectId", "applicationId", "environmentId"))
+            and scope.get("componentId") == "app" and scope.get("revision") == str(revision)
+            and scope.get("serviceAccountUid") == uid and intent["ServiceAccountID"] == grant["serviceAccountId"],
+            "database ingress is not for the enrolled workload revision")
+    selectors = [binding["Selector"] for binding in intent["Bindings"]]
+    require(len(selectors) == 2 and {s["key"] for s in selectors} == {"dsn", "ca"}
+            and all(s["sourceId"] == database_source_id(address) and s["version"] == version for s in selectors)
+            and all((s["key"] == "dsn") == (s["slot"] == intent["DSNSlot"]) for s in selectors),
+            "database ingress is not for both confirmed references")
+    normalized = json.dumps(dict(scope, vaultNamespace=""), separators=(",", ":")).encode("ascii")
+    label = hashlib.sha256(b"iori/database/network-source/v1\x00" + normalized).hexdigest()[:48]
+    peer = {"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": address["accountId"]}},
+            "podSelector": {"matchLabels": {prefix + "environment-id": address["environmentId"],
+                                             prefix + "database-network": label}}}
+    primary = {"cnpg.io/cluster": cluster, "cnpg.io/podRole": "instance", "cnpg.io/instanceRole": "primary"}
+    require(annotations.get(prefix + "database-network-label") == label and policy.get("spec") == {
+        "policyTypes": ["Ingress"], "podSelector": {"matchLabels": primary},
+        "ingress": [{"from": [peer], "ports": [{"protocol": "TCP", "port": 5432}]}]},
+        "PostgreSQL ingress must select this revision and only its primary")
+    return cluster, intent["ClusterUID"], label
+
+
+def verify_database_certificate(cluster, uid, live, certificate):
+    name = cluster + "-server-tls"
+    meta, status = live["metadata"], live["status"]
+    tls = live["spec"]["certificates"]
+    require(meta.get("name") == cluster and meta.get("uid") == uid and meta.get("namespace") == "prt-cnpg"
+            and not meta.get("deletionTimestamp") and status.get("currentPrimary")
+            and status.get("readyInstances", 0) >= 1
+            and tls.get("serverCASecret") == "iori-cnpg-server-ca" and tls.get("serverTLSSecret") == name,
+            "CNPG primary does not use the expected server identity")
+    meta = certificate["metadata"]
+    require(certificate.get("kind") == "Certificate" and meta.get("namespace") == "prt-cnpg" and meta.get("name") == name
+            and not meta.get("deletionTimestamp") and meta.get("generation") == 1
+            and meta.get("labels") == {"app.kubernetes.io/managed-by": "iori-controller"}
+            and any(c.get("type") == "Ready" and c.get("status") == "True" and c.get("observedGeneration") == 1
+                    for c in certificate.get("status", {}).get("conditions", []))
+            and certificate["spec"] == {
+                "secretName": name, "secretTemplate": {"labels": {"cnpg.io/reload": "true"}},
+                "issuerRef": {"name": TENANT_DATABASE_ISSUER[1], "kind": "Issuer", "group": "cert-manager.io"},
+                "dnsNames": [cluster + "-rw.prt-cnpg.svc"], "duration": "24h", "renewBefore": "8h",
+                "privateKey": {"algorithm": "ECDSA", "size": 256, "encoding": "PKCS8", "rotationPolicy": "Always"},
+                "usages": ["digital signature", "server auth"]},
+            "unconfirmed PostgreSQL server certificate")
+
+
 def web_spec(image, *, updated=False, observation=False):
     marker = "iori-next2" if updated else "iori-ready"
     port = 8081 if updated else 8080
@@ -1318,6 +1467,7 @@ MANAGED_HTTPS_VAULT_CODE = re.compile(r"\b(?:HTTP(?: status)? |Code: )(400|401|4
 ACCEPTANCE_SCENARIOS = ("worker", "web", "promote", "catalog", "account-replay", "web-update", "revocation")
 ADMIN_AUTH_CONTEXT_SCENARIO = "admin-auth-context"
 ENV_GRANT_SCENARIO = "env-grant"
+DATABASE_SCENARIO = "database"
 REVOCATION_OBSERVATION_SECONDS = 8 * 60
 IORI_API_LABELS = "app.kubernetes.io/name=iori-api,app.kubernetes.io/instance=iori-api"
 WORKLOAD_ENVIRONMENT_LABEL = "iori.pro-robotech.io/environment-id"
@@ -2600,6 +2750,7 @@ class Acceptance:
         self.login_expiries = {}
         self.session_portals = PORTALS
         self.confirmed_managed_https_routes = {}
+        self.confirmed_database = None
 
     def phase(self, name):
         self.stage = name
@@ -2822,6 +2973,7 @@ class Acceptance:
     def run(self, context, client, registry, scenario="worker", managed_https_routes=()):
         self.scenario = scenario
         self.confirmed_managed_https_routes.clear()
+        self.confirmed_database = None
         self.kubectl = ("kubectl", "--context", context)
         self.registry = registry
         self.phase("verify the isolated Kind context")
@@ -2876,7 +3028,7 @@ class Acceptance:
                     self.env_grant(attach, browser_settings)
                 else:
                     self.deploy_as_fresh_user(attach, Browser(*browser_settings))
-                if scenario in ("all", "revocation") or self.confirmed_managed_https_routes:
+                if scenario in ("all", "revocation", DATABASE_SCENARIO) or self.confirmed_managed_https_routes:
                     self.verify_certificate_inventory((*managed_https_routes, *self.confirmed_managed_https_routes))
                 if scenario == "all":
                     self.phase("verify continuous admission controller readiness after " + current)
@@ -2890,6 +3042,14 @@ class Acceptance:
     def verify_certificate_inventory(self, managed_https_routes):
         self.phase("verify the managed database PKI, platform identities and trust-manager webhook")
         certificates = self.read_kube("get", "certificates.cert-manager.io,issuers.cert-manager.io", "-A")["items"]
+        if self.confirmed_database is not None:
+            cluster, uid = self.confirmed_database
+            live = self.read_kube("-n", "prt-cnpg", "get", "clusters.postgresql.cnpg.io", cluster)
+            matches = [obj for obj in certificates if obj["metadata"].get("namespace") == "prt-cnpg"
+                       and obj["metadata"].get("name") == cluster + "-server-tls"]
+            require(len(matches) == 1, "missing or ambiguous tenant PostgreSQL certificate")
+            verify_database_certificate(cluster, uid, live, matches[0])
+            certificates.remove(matches[0])
         if managed_https_routes:
             managed = expected_managed_https_certificates(lambda *args: self.read_kube("get", *args), managed_https_routes)
             verify_installed_certificates(certificates, managed, database=True)
@@ -2925,7 +3085,7 @@ class Acceptance:
         # A plain deployment must not create or refresh a Vault session.
         # The worker, catalog and revocation flows exercise the KV login.
         if portals is None:
-            portals = PORTALS[:2] if self.scenario in ("web", "web-update", "promote") else PORTALS
+            portals = PORTALS[:2] if self.scenario in ("web", "web-update", "promote", DATABASE_SCENARIO) else PORTALS
         self.session_portals = portals
         self.browser = browser
         self.login_expiries.clear()
@@ -3283,7 +3443,11 @@ class Acceptance:
         self.phase("stage the application in the private console")
         web = self.scenario in ("web", "web-update", "account-replay")
         observation = self.scenario == "web"
-        console.put("spec.yaml", web_spec(image, observation=observation) if web else worker_spec(image))
+        if self.scenario == DATABASE_SCENARIO:
+            initial_spec = database_probe_spec(image)
+        else:
+            initial_spec = web_spec(image, observation=observation) if web else worker_spec(image)
+        console.put("spec.yaml", initial_spec)
         spec = ("--env", env, "--spec", "spec.yaml")
         valid = self.validate_spec(console, "validate the application specification and image", *spec)
         require(valid["valid"] is True, "invalid application specification")
@@ -3323,6 +3487,9 @@ class Acceptance:
             self.verify_managed_https(console, created["initialEnvironment"], revision, b"iori-ready", pod)
         elif destination is not None:
             self.promote(console, account, app, env, destination, image, revision)
+        elif self.scenario == DATABASE_SCENARIO:
+            self.database_trial(console, created["initialEnvironment"], image, revision)
+            return
         elif self.scenario == "revocation":
             self.revocation_trial(console, created["initialEnvironment"], image, revision)
         else:
@@ -4489,6 +4656,79 @@ class Acceptance:
                 and snap["spec"]["components"][0]["image"] == image, "historical revision does not match")
         return snap["specDigest"]
 
+    def verify_database_delivery(self, address, revision, image, grant, uid):
+        self.phase("check the primary, scoped network access and TLS for this database")
+        prefix = "iori.pro-robotech.io/"
+        account, app, env = address["accountId"], address["applicationId"], address["environmentId"]
+        policies = self.read_kube("-n", "prt-cnpg", "get", "networkpolicies", "-l",
+                                  prefix + "cnpg-workload-ingress=true")["items"]
+        candidates = [p for p in policies if p["metadata"]["annotations"].get(prefix + "database-network-account") == account
+                      and p["metadata"]["annotations"].get(prefix + "database-network-environment") == env]
+        require(len(candidates) == 1, "expected one scoped PostgreSQL ingress for the workload")
+        cluster, cluster_uid, label = verified_database_network(candidates[0], address, revision, grant["databaseVersion"], grant, uid)
+        live = self.read_kube("-n", "prt-cnpg", "get", "clusters.postgresql.cnpg.io", cluster)
+        cert = self.read_kube("-n", "prt-cnpg", "get", "certificates.cert-manager.io", cluster + "-server-tls")
+        verify_database_certificate(cluster, cluster_uid, live, cert)
+        self.confirmed_database = (cluster, cluster_uid)
+        self.verify_delivery(account, app, env, revision, image, database_label=label)
+
+    def verify_live_usage(self, console, address, revision):
+        env = "env/" + address["environmentId"]
+        deadline = time.monotonic() + 240
+        message = "no fresh resource measurements for the current revision"
+        while True:
+            reply = self.command(console, "read CPU and working memory for the current worker",
+                                 "top", env, "--resources", "-o", "json",
+                                 timeout=min(45, seconds_left(deadline, message)), notices=None)
+            if verify_usage_snapshot(reply, address, revision):
+                return
+            time.sleep(min(10, seconds_left(deadline, message)))
+
+    def database_trial(self, console, address, image, first):
+        env, app = address["environmentId"], address["applicationId"]
+        request, source = POSTGRES_ORDER["id"], database_source_id(address)
+        catalog = self.command(console, "check the accepted database order", "get", "databases", "--env", "env/" + env,
+                               "-o", "json", notices=None)
+        require(catalog == {"databases": [{"requestId": request, "sourceId": source, "class": POSTGRES_ORDER["class"]}]},
+                "unexpected database order or changed source ID")
+        deadline = time.monotonic() + 900
+        message = "database owner did not confirm the primary and its connection"
+        previous = None
+        while True:
+            status = self.command(console, "read the owner-confirmed PostgreSQL status",
+                                  "describe", "database/" + source, "--env", "env/" + env, "-o", "json",
+                                  timeout=min(60, seconds_left(deadline, message)), notices=None)
+            if verified_database_status(status, address, first):
+                break
+            if status["reason"] != previous:
+                previous = status["reason"]
+                self.phase("database provisioning " + previous)
+            time.sleep(min(10, seconds_left(deadline, message)))
+        target = ("--app", app, "--env", env, "--database", request)
+        grant = self.command(console, "grant the federated application access to this database",
+                             "workload", "grant", *target)
+        version = grant.get("databaseVersion")
+        require(isinstance(version, str) and re.fullmatch(r"initial-[1-9][0-9]{0,18}", version),
+                "database registration version was not issued")
+        check_catalog_grant({k: v for k, v in grant.items() if k != "databaseVersion"}, address, "database", source, "ACTIVE")
+        checked = self.command(console, "recover the same Kaname database grant and registration version",
+                               "workload", "grant", *target, "--binding", grant["bindingId"])
+        require(checked == {k: v for k, v in grant.items() if k != "operationId"},
+                "database grant readback changed identity or version")
+        uid = self.service_account_uid(address["accountId"], app)
+        console.put("bound.yaml", database_probe_spec(image, source, version))
+        args = ("--env", env, "--spec", "bound.yaml")
+        valid = self.validate_spec(console, "validate both connection references", *args)
+        require(valid.get("valid") is True, "the registered database references were not accepted")
+        revision = self.write_revision(console, "deploy the database references", "deploy", *args,
+                                       "--if-revision", str(first), intent="bound.intent.json", timeout=110)["revision"]
+        require(int(revision) == int(first) + 1, "unexpected database revision")
+        self.observe(console, env, revision)
+        require(self.service_account_uid(address["accountId"], app) == uid,
+                "database access changed the workload service account")
+        self.verify_database_delivery(address, revision, image, grant, uid)
+        self.verify_live_usage(console, address, revision)
+
     def promote(self, console, account, app, source, destination, image, revision):
         digest = self.history_digest(console, source, revision, image)
         status = self.command(console, "verify ready status with watch", "status", "--env", source,
@@ -5142,9 +5382,12 @@ class Acceptance:
             return
         raise AcceptanceFailure("exact workload grant GET unexpectedly succeeded after revocation")
 
-    def verify_delivery(self, account, app, env, revision, image, *, replicas=1, bound=True):
-        self.phase("verify federated delivery with version 1 bindings" if bound else
-                   "verify federated launch without bindings")
+    def verify_delivery(self, account, app, env, revision, image, *, replicas=1, bound=True, database_label=None):
+        if database_label is not None:
+            self.phase("verify the enrolled database workload and its single launcher")
+        else:
+            self.phase("verify federated delivery with version 1 bindings" if bound else
+                       "verify federated launch without bindings")
         pods = self.read_kube("-n", account, "get", "pods")["items"]
         delivered, materials = set(), set()
         for pod in pods:
@@ -5208,9 +5451,12 @@ class Acceptance:
                     and worker.get("command") == ["/opt/iori-launch-bin/iori-launch"]
                     and (("--value-file" in worker.get("args", [])) == bound),
                     "the launcher must isolate the token projections and wrap the approved application")
-            require(all(e["name"] not in ("SMOKE_SECRET", "SMOKE_CONFIG") for e in worker.get("env", [])),
+            require(all(e["name"] not in ("SMOKE_SECRET", "SMOKE_CONFIG", "DATABASE_CA", "DATABASE_URL") for e in worker.get("env", [])),
                     "a binding surfaced in the Pod specification")
-            if bound:
+            if database_label is not None:
+                require(bound and metadata["labels"].get("iori.pro-robotech.io/database-network") == database_label,
+                        "PostgreSQL ingress does not match the active Pod")
+            elif bound:
                 logs = output(*self.kubectl, "logs", "-n", account, metadata["name"], "-c", worker["name"], "--tail=8")
                 require(b"iori-bindings-ok" in logs.splitlines(), "worker did not verify version 1 of both bindings")
             uid = metadata.get("uid")
@@ -5233,7 +5479,7 @@ def arguments():
     parser.add_argument("--context", required=True, help="current context of the isolated kind cluster")
     parser.add_argument("--package", type=Path, required=True, help="unpacked installation package containing bin/iori")
     parser.add_argument("--registry", required=True, help="bootstrap registry IPv4:port hosting the pinned Alpine image")
-    parser.add_argument("--scenario", choices=(*ACCEPTANCE_SCENARIOS, ADMIN_AUTH_CONTEXT_SCENARIO, ENV_GRANT_SCENARIO, "all"),
+    parser.add_argument("--scenario", choices=(*ACCEPTANCE_SCENARIOS, ADMIN_AUTH_CONTEXT_SCENARIO, ENV_GRANT_SCENARIO, DATABASE_SCENARIO, "all"),
                         default="worker", help="one trial, or all seven standard trials in installation order")
     parser.add_argument("--managed-https-route", action="append", default=[],
                         metavar="ACCOUNT/PROJECT/APPLICATION/ENVIRONMENT",
