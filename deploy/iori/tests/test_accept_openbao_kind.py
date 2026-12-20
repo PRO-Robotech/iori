@@ -2423,7 +2423,7 @@ class ManagedHTTPSProbeTest(unittest.TestCase):
             "fieldsType": "FieldsV1", "fieldsV1": {"f:metadata": {"f:annotations": {
                 "f:gateway.envoyproxy.io/iori-observability-binding": {}}}},
         }, {"manager": "iori-managed-https-update", "fieldsV1": {"f:spec": {}}}]
-        base = ["iori.gateway.access.v1", "iori-mvp", "iori-kind", *self.scope.split("/"), "app",
+        base = ["iori.gateway.access.v2", "iori-mvp", "iori-kind", *self.scope.split("/"), "app",
                 namespace["metadata"]["uid"], self.route]
         for obj, suffix in ((self.http_route, ["HTTPRoute", deployment["metadata"]["uid"], create_id]),
                             (self.listener_gateway, ["Gateway"])):
@@ -2855,12 +2855,14 @@ class WebObservationTest(unittest.TestCase):
             self.assertEqual(seconds, acceptance.WEB_OBSERVATION_STEP)
             elapsed += seconds
 
+        # Model a 4 ms round trip around an Envoy start at .123456789.
+        offsets = iter([120_000_000, 124_000_000] * acceptance.WEB_OBSERVATION_ATTEMPTS)
         body = acceptance.WEB_OBSERVATION_BODY if probe_body is None else probe_body
         response = Mock(status=200, read=Mock(return_value=body))
         with (patch.object(acceptance.http.client, "HTTPResponse", return_value=nullcontext(response)),
               patch.object(acceptance.time, "monotonic", side_effect=lambda: elapsed),
               patch.object(acceptance.time, "time", side_effect=lambda: self.start + elapsed),
-              patch.object(acceptance.time, "time_ns", side_effect=lambda: (self.start + elapsed) * 1_000_000_000),
+              patch.object(acceptance.time, "time_ns", side_effect=lambda: (self.start + elapsed) * 1_000_000_000 + next(offsets)),
               patch.object(acceptance.time, "sleep", side_effect=sleep), redirect_stdout(io.StringIO()) as log):
             if expected_error:
                 with self.assertRaisesRegex(acceptance.AcceptanceFailure, expected_error) as failure:
@@ -2890,6 +2892,17 @@ class WebObservationTest(unittest.TestCase):
             expected.extend([("logs", target, "--source", "ingress", *window, "--limit", "20", "-o", "json"),
                              ("top", *args, "--step", "15s", "-o", "json")])
         self.assertEqual(commands, expected)
+
+    def test_ingress_rejects_cri_flush_outside_completed_requests(self):
+        frames = []
+        for i in range(acceptance.WEB_OBSERVATION_ATTEMPTS):
+            end = self.start + (i + 1) * acceptance.WEB_OBSERVATION_STEP
+            late = self.ingress_event(i * acceptance.WEB_OBSERVATION_STEP,
+                                      timestamp=acceptance.datetime.fromtimestamp(end - 15, acceptance.timezone.utc)
+                                      .strftime("%Y-%m-%dT%H:%M:%S.500000000Z"))
+            frames.extend([self.ingress_page(end, late),
+                           self.metrics(end, [(15, 0.2)], [(15, 0)])])
+        self.verify_probe(frames, expected_error="did not contain the HTTPS observation probe")
 
     def test_only_short_web_reads_observations_inside_the_verified_envoy_forward(self):
         route = "iori-web-" + "1" * 32

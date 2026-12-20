@@ -35,9 +35,9 @@ WORKLOAD = {
     "containerName": "workload", "source": "iori_app",
 }
 RECORD = {
-    "schema": "iori.gateway.access.v1", "route_resource_count": "1", "route_kind": "HTTPRoute",
+    "schema": "iori.gateway.access.v2", "route_resource_count": "1", "route_kind": "HTTPRoute",
     "route_namespace": "account", "route_name": "route", "route_binding": "c" * 64,
-    "method": "GET", "status": 200, "duration_ms": "5", "bytes_received": 0, "bytes_sent": 128,
+    "request_start": "1797717460.123456789", "method": "GET", "status": 200, "duration_ms": "5", "bytes_received": 0, "bytes_sent": 128,
 }
 EVENT = {
     "message": json.dumps(RECORD),
@@ -205,6 +205,9 @@ class ManagedObservationCollectorTests(unittest.TestCase):
                         fixtures.append(fixture)
                 fixtures.extend((
                     {**EVENT, "stream": "stderr"},
+                    {**EVENT, "message": json.dumps({**RECORD, "request_start": "1797717460.123"})},
+                    {**EVENT, "message": json.dumps({**RECORD, "schema": "iori.gateway.access.v1"})},
+                    {**EVENT, "message": json.dumps({k: v for k, v in RECORD.items() if k != "request_start"})},
                     {**EVENT, "message": EVENT["message"].replace('"status":', '"status": 500, "status":')},
                     {**EVENT, "message": EVENT["message"].replace('"status":', '"path":')},
                     {**EVENT, "message": EVENT["message"].replace('200', '2e2')},

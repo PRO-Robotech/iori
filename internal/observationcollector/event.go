@@ -18,11 +18,12 @@ import (
 )
 
 var (
-	timestampPattern = regexp.MustCompile(`^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,9})?(Z|\+00:00)$`)
-	bindingPattern   = regexp.MustCompile(`^[0-9a-f]{64}$`)
-	statusPattern    = regexp.MustCompile(`^(0|[1-5][0-9]{2})$`)
-	integerString    = regexp.MustCompile(`^[0-9]{1,19}$`)
-	canonicalNumber  = regexp.MustCompile(`^(0|[1-9][0-9]{0,18})$`)
+	requestStartPattern = regexp.MustCompile(`^[1-9][0-9]{9}\.[0-9]{9}$`)
+	timestampPattern    = regexp.MustCompile(`^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,9})?(Z|\+00:00)$`)
+	bindingPattern      = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	statusPattern       = regexp.MustCompile(`^(0|[1-5][0-9]{2})$`)
+	integerString       = regexp.MustCompile(`^[0-9]{1,19}$`)
+	canonicalNumber     = regexp.MustCompile(`^(0|[1-9][0-9]{0,18})$`)
 )
 
 var (
@@ -60,14 +61,23 @@ func parseEvent(line []byte) (incomingEvent, bool) {
 	gatewayNS, _ := envelope["gateway_namespace"].(string)
 	gatewayName, _ := envelope["gateway_name"].(string)
 	record, _ := envelope["record"].(map[string]any)
-	if len(record) != 11 || !timestampPattern.MatchString(timestamp) ||
+	if len(record) != 12 || !timestampPattern.MatchString(timestamp) ||
 		!spec.ValidComponentID(gatewayNS) || !spec.ValidComponentID(gatewayName) ||
-		record["schema"] != "iori.gateway.access.v1" || record["route_kind"] != "HTTPRoute" ||
+		record["schema"] != "iori.gateway.access.v2" || record["route_kind"] != "HTTPRoute" ||
 		decimal(record["route_resource_count"]) != "1" {
 		return event, false
 	}
-	when, err := time.Parse(time.RFC3339Nano, timestamp)
-	if err != nil {
+	// Envoy buffers stdout. CRI records when the batch was written,
+	// which can be seconds after several independent requests finished.
+	logged, err := time.Parse(time.RFC3339Nano, timestamp)
+	start, _ := record["request_start"].(string)
+	if err != nil || !requestStartPattern.MatchString(start) {
+		return event, false
+	}
+	seconds, err := strconv.ParseInt(start[:10], 10, 64)
+	nanos, nanoErr := strconv.ParseInt(start[11:], 10, 64)
+	when := time.Unix(seconds, nanos).UTC()
+	if err != nil || nanoErr != nil || when.After(logged) {
 		return event, false
 	}
 	uid, err := uuid.Parse(instance)
@@ -94,7 +104,7 @@ func parseEvent(line []byte) (incomingEvent, bool) {
 	status, _ := strconv.ParseInt(statusText, 10, 64)
 	return incomingEvent{
 		route:     routeKey{digest, gatewayNS, gatewayName, namespace, name},
-		timestamp: when.UTC(), instance: instance, method: method, status: status,
+		timestamp: when, instance: instance, method: method, status: status,
 		durationMS: duration, received: received, sent: sent,
 	}, true
 }

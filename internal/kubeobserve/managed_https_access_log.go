@@ -13,7 +13,7 @@ import (
 )
 
 const (
-	managedHTTPSAccessLogSchema     = "iori.gateway.access.v1"
+	managedHTTPSAccessLogSchema     = "iori.gateway.access.v2"
 	managedHTTPSAccessLogBindingKey = "iori-observability-binding"
 	managedHTTPSAccessLogAnnotation = managedHTTPSEnvoyGroup + "/" + managedHTTPSAccessLogBindingKey
 	managedHTTPSAccessLogResources  = "xds.route_metadata.filter_metadata['envoy-gateway']['resources']"
@@ -111,6 +111,7 @@ func (p *ManagedHTTPSRoute) accessLog() map[string]any {
 			"route_name":           "%CEL(" + managedHTTPSAccessLogRoute + "['name'])%",
 			"route_binding":        "%CEL(" + managedHTTPSAccessLogDigest + ")%",
 			"method":               "%CEL(request.method in ['GET','HEAD','POST','PUT','PATCH','DELETE','OPTIONS','CONNECT','TRACE'] ? request.method : 'OTHER')%",
+			"request_start":        "%START_TIME(%s.%9f)%",
 			"status":               "%RESPONSE_CODE%",
 			"duration_ms":          "%DURATION%",
 			"bytes_received":       "%BYTES_RECEIVED%",

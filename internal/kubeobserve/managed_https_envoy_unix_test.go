@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -105,6 +106,7 @@ func TestManagedHTTPSAccessLogWithNativeEnvoy(t *testing.T) {
 		return (&net.Dialer{}).DialContext(ctx, "unix", socket)
 	}}}
 	defer client.CloseIdleConnections()
+	started := time.Now()
 	for i := range routes {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("http://route.test/%d?hidden=redacted", i), nil)
 		if err != nil {
@@ -145,6 +147,11 @@ func TestManagedHTTPSAccessLogWithNativeEnvoy(t *testing.T) {
 					record["route_namespace"] != target.Address.AccountID || record["route_name"] != plan.name || record["route_kind"] != "HTTPRoute" ||
 					record["method"] != "GET" || fmt.Sprint(record["route_resource_count"]) != "1" || fmt.Sprint(record["status"]) != "200" {
 					t.Fatalf("unexpected structured log %d: %s", i, rows[i])
+				}
+				raw, _ := record["request_start"].(string)
+				ns, parseErr := strconv.ParseInt(strings.Replace(raw, ".", "", 1), 10, 64)
+				if parseErr != nil || len(raw) != 20 || raw[10] != '.' || ns < started.UnixNano() || ns > time.Now().UnixNano() {
+					t.Fatalf("Envoy request time not in the live request window: %q", raw)
 				}
 			}
 			return

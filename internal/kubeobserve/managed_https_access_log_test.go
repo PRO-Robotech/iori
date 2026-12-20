@@ -27,13 +27,14 @@ func TestManagedHTTPSAccessLogEnvelopeIsExactAcrossWorkloadChanges(t *testing.T)
 			row + "['namespace'] == '" + target.Address.AccountID + "' && " + row + "['name'] == '" + plan.name + "' && " +
 			"size(" + binding + ") == 64 && " + binding + ".matches('^[0-9a-f]+$')"},
 		"format": map[string]any{"type": "JSON", "json": map[string]any{
-			"schema":               "iori.gateway.access.v1",
+			"schema":               "iori.gateway.access.v2",
 			"route_resource_count": "%CEL(size(" + resource + "))%",
 			"route_kind":           "%CEL(" + row + "['kind'])%",
 			"route_namespace":      "%CEL(" + row + "['namespace'])%",
 			"route_name":           "%CEL(" + row + "['name'])%",
 			"route_binding":        "%CEL(" + binding + ")%",
 			"method":               "%CEL(request.method in ['GET','HEAD','POST','PUT','PATCH','DELETE','OPTIONS','CONNECT','TRACE'] ? request.method : 'OTHER')%",
+			"request_start":        "%START_TIME(%s.%9f)%",
 			"status":               "%RESPONSE_CODE%",
 			"duration_ms":          "%DURATION%",
 			"bytes_received":       "%BYTES_RECEIVED%",

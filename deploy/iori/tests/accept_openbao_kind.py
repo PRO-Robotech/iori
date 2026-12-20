@@ -1598,7 +1598,7 @@ MANAGED_ROUTE_CREATOR = re.compile(r"iori-managed-https-([0-9a-f]{8}-[0-9a-f]{4}
 def managed_access_binding(kind, metadata, route, address, namespace_uid, deployment_uid):
     # Recompute from the expected installation and the original field manager.
     # A port update has its own manager and cannot establish another lifetime.
-    parts = ["iori.gateway.access.v1", "iori-mvp", "iori-kind", *managed_https_address(address),
+    parts = ["iori.gateway.access.v2", "iori-mvp", "iori-kind", *managed_https_address(address),
              "app", namespace_uid, route]
     if kind == "HTTPRoute":
         entries = metadata.get("managedFields")
@@ -4143,9 +4143,9 @@ class Acceptance:
                     response.begin()
                     require(response.status == 200 and response.read(len(WEB_OBSERVATION_BODY) + 1) == WEB_OBSERVATION_BODY,
                             "HTTPS observation probe did not return its expected response")
-                # The collector preserves the CRI log time. Allow the next
-                # second for Envoy to finish writing after the response.
-                probes.append((sent, time.time_ns() + NANOSECONDS_PER_SECOND))
+                # Compare the Envoy request start with the actual round trip.
+                # A later stdout/CRI batch flush cannot widen this window.
+                probes.append((sent, time.time_ns() + 1))
 
             # Vector batches for 1s, the collector exports every 5s and the
             # first range point after the request is 15s from the start.

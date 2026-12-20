@@ -49,14 +49,15 @@ data:
           if length(raw) > 1024 {
             abort
           }
-          # The Envoy record is a flat object with eleven scalar properties.
+          # The Envoy record is a flat object with twelve scalar properties.
           # Check its raw shape before parse_json can collapse duplicate keys.
-          if !match(raw, r'^\s*\{\s*(?:"[a-z_]+"\s*:\s*(?:"[A-Za-z0-9._-]+"|0|[1-9][0-9]{0,18})\s*,\s*){10}"[a-z_]+"\s*:\s*(?:"[A-Za-z0-9._-]+"|0|[1-9][0-9]{0,18})\s*\}\s*$') {
+          if !match(raw, r'^\s*\{\s*(?:"[a-z_]+"\s*:\s*(?:"[A-Za-z0-9._-]+"|0|[1-9][0-9]{0,18})\s*,\s*){11}"[a-z_]+"\s*:\s*(?:"[A-Za-z0-9._-]+"|0|[1-9][0-9]{0,18})\s*\}\s*$') {
             abort
           }
           record = object!(parse_json!(raw))
-          if keys(record) != ["bytes_received", "bytes_sent", "duration_ms", "method", "route_binding", "route_kind", "route_name", "route_namespace", "route_resource_count", "schema", "status"] ||
-            record.schema != "iori.gateway.access.v1" || record.route_kind != "HTTPRoute" ||
+          if keys(record) != ["bytes_received", "bytes_sent", "duration_ms", "method", "request_start", "route_binding", "route_kind", "route_name", "route_namespace", "route_resource_count", "schema", "status"] ||
+            !match(string!(record.request_start), r'^[1-9][0-9]{9}\.[0-9]{9}$') ||
+            record.schema != "iori.gateway.access.v2" || record.route_kind != "HTTPRoute" ||
             (record.route_resource_count != 1 && record.route_resource_count != "1") {
             abort
           }

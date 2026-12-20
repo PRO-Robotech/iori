@@ -158,9 +158,9 @@ type bridgeEvent struct {
 }
 
 func (e bridgeEvent) vector() string {
-	return fmt.Sprintf(`{"timestamp":%q,"pod_uid":%q,"gateway_namespace":%q,"gateway_name":%q,"record":{"schema":"iori.gateway.access.v1","route_resource_count":"1","route_kind":"HTTPRoute","route_namespace":%q,"route_name":%q,"route_binding":%q,"method":"GET","status":%d,"duration_ms":"025","bytes_received":14,"bytes_sent":%d}}`,
-		e.at.Format(time.RFC3339Nano), e.instance, e.route.Gateway.Namespace, e.route.Gateway.Name,
-		e.route.HTTPRoute.Namespace, e.route.HTTPRoute.Name, e.route.Digest, e.status, e.sent)
+	return fmt.Sprintf(`{"timestamp":%q,"pod_uid":%q,"gateway_namespace":%q,"gateway_name":%q,"record":{"schema":"iori.gateway.access.v2","request_start":"%d.%09d","route_resource_count":"1","route_kind":"HTTPRoute","route_namespace":%q,"route_name":%q,"route_binding":%q,"method":"GET","status":%d,"duration_ms":"025","bytes_received":14,"bytes_sent":%d}}`,
+		e.at.Add(10*time.Second).Format(time.RFC3339Nano), e.instance, e.route.Gateway.Namespace, e.route.Gateway.Name,
+		e.at.Unix(), e.at.Nanosecond(), e.route.HTTPRoute.Namespace, e.route.HTTPRoute.Name, e.route.Digest, e.status, e.sent)
 }
 
 func (e bridgeEvent) public() ingresslogs.Event {

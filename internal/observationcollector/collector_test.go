@@ -106,6 +106,11 @@ func TestIngressDropsUnknownFieldsAmbiguityAndUnboundRoutes(t *testing.T) {
 		strings.Replace(valid, `"method":"GET"`, `"method":{"secret":true}`, 1),
 		strings.Replace(valid, `"method":"GET"`, `"method":"GET secret"`, 1),
 		strings.Replace(valid, `"schema":`, `"Schema":`, 1),
+		strings.Replace(valid, "access.v2", "access.v1", 1),
+		strings.Replace(valid, `"request_start":"1797675630.123456789",`, "", 1),
+		strings.Replace(valid, "1797675630.123456789", "1797675630.123", 1),
+		strings.Replace(valid, "1797675630.123456789", "1797675640.123456790", 1),
+		strings.Replace(valid, "1797675630.123456789", "1797675630x123456789", 1),
 		strings.Replace(valid, `"route_resource_count":"1"`, `"route_resource_count":2`, 1),
 		strings.Replace(valid, `"route_resource_count":"1"`, `"route_resource_count":1.0`, 1),
 		strings.Replace(valid, `"status":200`, `"status":"0200"`, 1),
@@ -281,7 +286,7 @@ func requireStatus(t *testing.T, c *collector, body string, status int) {
 }
 
 func eventFixture(binding kubeobserve.ManagedHTTPSAccessLogBinding) string {
-	return fmt.Sprintf(`{"timestamp":"2026-12-19T10:20:30.123456789+00:00","pod_uid":%q,"gateway_namespace":%q,"gateway_name":%q,"record":{"schema":"iori.gateway.access.v1","route_resource_count":"1","route_kind":"HTTPRoute","route_namespace":%q,"route_name":%q,"route_binding":%q,"method":"GET","status":200,"duration_ms":"025","bytes_received":9223372036854775807,"bytes_sent":150}}`,
+	return fmt.Sprintf(`{"timestamp":"2026-12-19T10:20:40.123456789+00:00","pod_uid":%q,"gateway_namespace":%q,"gateway_name":%q,"record":{"schema":"iori.gateway.access.v2","request_start":"1797675630.123456789","route_resource_count":"1","route_kind":"HTTPRoute","route_namespace":%q,"route_name":%q,"route_binding":%q,"method":"GET","status":200,"duration_ms":"025","bytes_received":9223372036854775807,"bytes_sent":150}}`,
 		uidFixture(1), binding.Gateway.Namespace, binding.Gateway.Name, binding.HTTPRoute.Namespace, binding.HTTPRoute.Name, binding.Digest)
 }
 
