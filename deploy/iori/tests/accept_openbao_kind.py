@@ -683,6 +683,28 @@ def console_json_object(raw):
     return receipt
 
 
+def reservation_reply(body, intent):
+    # The private console merges stderr and stdout. Only the requested
+    # reservation may announce its recovery ID, exactly once before its JSON.
+    require(intent in (*APP_REGISTRATION_INTENTS, "second.intent.json") and
+            body.endswith(b"\n") and b"\r" not in body, "invalid reservation response")
+    lines = body[:-1].split(b"\n")
+    require(len(lines) == 3 and lines[0].startswith(REVISION_INTENT_PREFIX),
+            "expected the reservation intent, operation notice and receipt")
+    path = lines[0][len(REVISION_INTENT_PREFIX):]
+    require(REVISION_INTENT_PATH.fullmatch(path) and path.rsplit(b"/", 1)[-1] == intent.encode("ascii"),
+            "reservation intent does not match the requested journal")
+    notice = re.fullmatch(rb"Iori reservation operation (ior[0-9a-hjkmnp-tv-z]{17})", lines[1])
+    require(notice and lines[2].startswith(b"{") and lines[2].endswith(b"}"),
+            "expected a canonical reservation operation and JSON receipt")
+    result = console_json_object(lines[2])
+    operation = result.get("operation")
+    require(isinstance(operation, dict) and operation.get("id") == notice[1].decode("ascii")
+            and operation.get("done") is True and "error" not in operation and "error" not in result,
+            "reservation notice does not match a successful receipt")
+    return result
+
+
 def team_reply_lines(body):
     require(body.endswith(b"\n") and b"\r" not in body, "incomplete team console response")
     return body[:-1].split(b"\n")
@@ -871,8 +893,10 @@ class AdminStream:
 
     def reply(self, timeout=55, *, notices=None, status_read=False, assignment_write=False,
               revision_intent=None, registration_intent=None, catalog_retry=False, catalog_delete_intent=None,
-              include_assignment_request_id=True, spec_validation=False, workload_binding_id=None):
+              include_assignment_request_id=True, spec_validation=False, workload_binding_id=None, reservation_intent=None):
         body = self.reply_body(timeout)
+        if reservation_intent is not None:
+            return reservation_reply(body, reservation_intent)
         if spec_validation:
             # ValidateSpec has no intent or progress messages. Never strip
             # arbitrary notices or retry an ambiguous/partial response.
@@ -2435,7 +2459,13 @@ class Acceptance:
         if args[:3] == ("project", "grant", "--project"):
             return console.project_grant_reply(args[3], timeout=timeout)
         binding_id = args[-1] if args[:2] == ("workload", "grant") and args[-2:-1] == ("--binding",) else None
+        reservation = args[:2] in (("app", "create"), ("env", "create")) and "--reserve-only" in args
+        if reservation:
+            require(args[-2] == "--intent-file" and
+                    (args[-1] in APP_REGISTRATION_INTENTS if args[0] == "app" else args[-1] == "second.intent.json"),
+                    "reservation must specify its expected journal")
         receipt = console.reply(timeout=timeout, notices=notices, assignment_write=assignment_write,
+                                reservation_intent=args[-1] if reservation else None,
                                 catalog_retry=catalog_retry, catalog_delete_intent=catalog_delete_intent,
                                 spec_validation=args[:2] == ("spec", "validate"),
                                 workload_binding_id=binding_id,

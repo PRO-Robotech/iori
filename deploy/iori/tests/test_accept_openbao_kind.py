@@ -1115,6 +1115,32 @@ class AdminStreamTest(unittest.TestCase):
         stdin = streams.enter_context(open(os.devnull, "wb", buffering=0))
         return acceptance.AdminStream(SimpleNamespace(stdin=stdin, stdout=read_pipe)), write_pipe
 
+    def test_reservation_notice_must_match_the_requested_intent_and_completed_json(self):
+        op = b"ior00000000000000001"
+        prefix = b"Iori intent file /work/tunnel-20/session-30/"
+        notice = b"Iori reservation operation " + op + b"\n"
+        receipt = b'{"operation":{"id":"' + op + b'","done":true}}\n'
+        for intent in ("first.intent.json", acceptance.TEAM_APP_INTENT, "second.intent.json"):
+            with self.subTest(intent=intent):
+                stream, writer = self.stream()
+                writer.write(prefix + intent.encode() + b"\n" + notice + receipt + b"iori> ")
+                self.assertEqual(stream.reply(reservation_intent=intent), json.loads(receipt))
+        header = prefix + b"first.intent.json\n"
+        valid = header + notice + receipt
+        for bad in (header + receipt, notice + receipt, header + notice * 2 + receipt,
+                    valid.replace(b"first.", b"second."), valid.replace(b"tunnel-20", b".."),
+                    valid.replace(op, b"ior00000000000000002", 1), valid.replace(op, b"iorINVALID"),
+                    valid.replace(b"true", b"false"), valid.replace(b'"done"', b'"error":null,"done"'),
+                    valid.replace(b'"done"', b'"done":true,"done"'), valid + b"untrusted output\n",
+                    header + receipt + notice, valid[:-1], valid.replace(b"\n", b"\r\n")):
+            with self.subTest(bad=bad):
+                with self.assertRaises(acceptance.AcceptanceFailure):
+                    acceptance.reservation_reply(bad, "first.intent.json")
+        stream, writer = self.stream()
+        writer.write(valid + b"iori> ")
+        with self.assertRaises(acceptance.AcceptanceFailure):
+            stream.reply(notices=acceptance.COMMAND_NOTICE)
+
     def test_keeps_reply_when_prompt_and_receipt_arrive_together(self):
         stream, writer = self.stream()
         writer.write(b"Open https://iori.example.test/cli/v1/sessions/test\n"
@@ -3262,6 +3288,8 @@ class TeamAccessTest(unittest.TestCase):
         ])
         reservation = {"operation": {"id": self.reservation, "done": True, "response": {
             "application": self.app_scope, "initialEnvironment": self.env_scope}}}
+        reservation = (b"Iori intent file /workspace/session/team-observer-app.intent.json\n"
+                       + b"Iori reservation operation " + self.reservation.encode() + b"\n" + self.frame(reservation))
         app_grants = self.project_grant_reply([
             ("iori.operator", self.first.principal, self.targets),
             ("iori.controller", acceptance.KIND_CONTROLLER, self.targets[1:]),
