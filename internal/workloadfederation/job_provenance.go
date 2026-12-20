@@ -96,6 +96,13 @@ func (o *JobApprovalObserver) Installation() ObservationInstallation {
 		FederationAudience: o.cfg.FederationTokenAudience, Vault: o.cfg.Vault, JobTargetID: o.cfg.Scope.TargetID}
 }
 
+// CloseIdleConnections releases the request-local Kubernetes connections.
+func (o *JobApprovalObserver) CloseIdleConnections() {
+	if o != nil && o.pods != nil {
+		o.pods.CloseIdleConnections()
+	}
+}
+
 func (o *JobApprovalObserver) ConfirmWorkloadRead(ctx context.Context, req workloadgrant.Request, proofDigest string) (bool, error) {
 	if o == nil {
 		return false, ErrApprovalUnavailable

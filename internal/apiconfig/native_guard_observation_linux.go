@@ -71,6 +71,7 @@ func (reader *nativeWorkloadObservation) guardJob(ctx context.Context, guard vau
 	if err != nil {
 		return resolved, err
 	}
+	resolved.Close = observer.CloseIdleConnections
 	resolved.Projection, err = workloadfederation.NewNativeJobWorkloadRouteObserver(guard, observer)
 	return resolved, err
 }

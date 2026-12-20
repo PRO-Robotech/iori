@@ -98,21 +98,27 @@ func TestCNPGDatabaseNetworkReopensTransientClosureAndRevokes(t *testing.T) {
 }
 
 type cnpgNetworkKubeFixture struct {
-	t         *testing.T
-	intent    cnpgNetworkIntent
-	policy    json.RawMessage
-	object    *cnpgNetworkPolicyObject
-	mutations []string
-	expired   bool
+	t          *testing.T
+	name       string
+	policy     json.RawMessage
+	object     *cnpgNetworkPolicyObject
+	additional []json.RawMessage
+	mutations  []string
+	expired    bool
 }
 
-func newNetworkKubeFixture(t *testing.T, intent cnpgNetworkIntent) (*cnpgNetworkKubernetes, *cnpgNetworkKubeFixture) {
+func newNetworkKubeFixture(t *testing.T, intent cnpgIngressIntent) (*cnpgNetworkKubernetes, *cnpgNetworkKubeFixture) {
 	t.Helper()
 	policy, err := os.ReadFile("../../deploy/iori/files/kind/cnpg-workload-ingress-policy.json")
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := &cnpgNetworkKubeFixture{t: t, intent: intent, policy: json.RawMessage(strings.ReplaceAll(string(policy), "@NAMESPACE_UID@", intent.NamespaceUID))}
+	expected, err := intent.policy(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	uid := intent.targetNamespaceUID()
+	f := &cnpgNetworkKubeFixture{t: t, name: expected.Metadata.Name, policy: json.RawMessage(strings.ReplaceAll(string(policy), "@NAMESPACE_UID@", uid))}
 	tokenData, err := json.Marshal(map[string]any{"sub": "system:serviceaccount:prt-iori:iori-proxy", "kubernetes.io": map[string]any{
 		"namespace": "prt-iori", "serviceaccount": map[string]string{"name": "iori-proxy", "uid": "46000000-0000-4000-8000-000000000006"},
 		"pod": map[string]string{"name": "iori-proxy", "uid": "47000000-0000-4000-8000-000000000007"},
@@ -121,7 +127,7 @@ func newNetworkKubeFixture(t *testing.T, intent cnpgNetworkIntent) (*cnpgNetwork
 		t.Fatal(err)
 	}
 	token := "e30." + base64.RawURLEncoding.EncodeToString(tokenData) + ".c2ln"
-	return &cnpgNetworkKubernetes{origin: "https://api.example.test", namespaceUID: intent.NamespaceUID, timeout: time.Second,
+	return &cnpgNetworkKubernetes{origin: "https://api.example.test", namespaceUID: uid, timeout: time.Second,
 		credentials: func(context.Context) (string, error) { return token, nil }, client: &http.Client{Transport: f}}, f
 }
 
@@ -142,7 +148,7 @@ func (f *cnpgNetworkKubeFixture) RoundTrip(request *http.Request) (*http.Respons
 	case method == http.MethodPost && path == cnpgNetworkPolicyPath && request.URL.Query().Get("dryRun") == "All":
 		code = http.StatusForbidden
 		body = fmt.Appendf(nil, `{"apiVersion":"v1","kind":"Status","reason":"Forbidden","code":403,"message":"ValidatingAdmissionPolicy 'iori-cnpg-workload-ingress' with binding 'iori-cnpg-workload-ingress' denied request: Iori CNPG workload ingress denied %s"}`, request.URL.Query().Get("fieldManager"))
-	case method == http.MethodPost && path == cnpgNetworkPolicyPath || method == http.MethodPut && path == cnpgNetworkPolicyPath+"/"+f.intent.name():
+	case method == http.MethodPost && path == cnpgNetworkPolicyPath || method == http.MethodPut && path == cnpgNetworkPolicyPath+"/"+f.name:
 		var obj cnpgNetworkPolicyObject
 		if json.NewDecoder(request.Body).Decode(&obj) != nil {
 			f.t.Fatal("malformed native policy write")
@@ -154,13 +160,23 @@ func (f *cnpgNetworkKubeFixture) RoundTrip(request *http.Request) (*http.Respons
 		obj.Metadata.ResourceVersion = fmt.Sprint(124 + len(f.mutations))
 		f.object = &obj
 		f.mutations = append(f.mutations, method)
-	case method == http.MethodGet && path == cnpgNetworkPolicyPath+"/"+f.intent.name():
+	case method == http.MethodGet && path == cnpgNetworkPolicyPath:
+		items := append([]json.RawMessage{}, f.additional...)
+		if f.object != nil {
+			raw, err := json.Marshal(map[string]any{"metadata": f.object.Metadata, "spec": f.object.Spec})
+			if err != nil {
+				f.t.Fatal(err)
+			}
+			items = append(items, raw)
+		}
+		body, _ = json.Marshal(map[string]any{"apiVersion": cnpgNetworkPolicyAPI, "kind": "NetworkPolicyList", "items": items})
+	case method == http.MethodGet && path == cnpgNetworkPolicyPath+"/"+f.name:
 		if f.object == nil {
 			code = http.StatusNotFound
 		} else {
 			body, _ = json.Marshal(f.object)
 		}
-	case method == http.MethodDelete && path == cnpgNetworkPolicyPath+"/"+f.intent.name():
+	case method == http.MethodDelete && path == cnpgNetworkPolicyPath+"/"+f.name:
 		var opts struct {
 			Preconditions struct{ UID, ResourceVersion string }
 		}

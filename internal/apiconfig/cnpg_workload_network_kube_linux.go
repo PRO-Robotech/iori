@@ -29,10 +29,11 @@ import (
 )
 
 const (
-	cnpgNetworkGuardName       = "iori-cnpg-workload-ingress"
-	cnpgNetworkGuardSpecSHA256 = "d5c7f75df74ce810fe3f45ce8659aec63c41dd71fa6074019679fb69a7512924"
-	cnpgNetworkObjectLimit     = 128 << 10
-	cnpgNetworkPageLimit       = 4 << 20
+	cnpgNetworkGuardName                = "iori-cnpg-workload-ingress"
+	cnpgNetworkGuardSpecSHA256          = "d5c7f75df74ce810fe3f45ce8659aec63c41dd71fa6074019679fb69a7512924"
+	cnpgMigrationNetworkGuardSpecSHA256 = "78ca2322162dcac4fe21938428f9cdb27581ef3575894489dca91b3dd5835688"
+	cnpgNetworkObjectLimit              = 128 << 10
+	cnpgNetworkPageLimit                = 4 << 20
 )
 
 type cnpgNetworkKubernetes struct {
@@ -40,6 +41,11 @@ type cnpgNetworkKubernetes struct {
 	timeout              time.Duration
 	credentials          func(context.Context) (string, error)
 	client               *http.Client
+}
+
+type cnpgIngressIntent interface {
+	policy(bool) (cnpgNetworkPolicyObject, error)
+	targetNamespaceUID() string
 }
 
 type cnpgNetworkPolicyObject struct {
@@ -133,8 +139,10 @@ func (i cnpgNetworkIntent) policy(open bool) (cnpgNetworkPolicyObject, error) {
 	return policy, nil
 }
 
-func (k *cnpgNetworkKubernetes) apply(ctx context.Context, intent cnpgNetworkIntent, open, remove bool) error {
-	if ctx.Err() != nil || intent.NamespaceUID != k.namespaceUID {
+func (i cnpgNetworkIntent) targetNamespaceUID() string { return i.NamespaceUID }
+
+func (k *cnpgNetworkKubernetes) apply(ctx context.Context, intent cnpgIngressIntent, open, remove bool) error {
+	if ctx.Err() != nil || intent.targetNamespaceUID() != k.namespaceUID {
 		return dborderowner.ErrDenied
 	}
 	token, err := k.credentials(ctx)
@@ -160,7 +168,8 @@ func (k *cnpgNetworkKubernetes) apply(ctx context.Context, intent cnpgNetworkInt
 		return nil
 	}
 	if open {
-		if err := k.requireGuard(ctx, token); err != nil {
+		_, migration := intent.(cnpgMigrationNetworkIntent)
+		if err := k.requireGuard(ctx, token, migration); err != nil {
 			if exists && len(old.Spec.Ingress) != 0 {
 				cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), k.timeout)
 				defer cancel()
@@ -191,7 +200,7 @@ func (k *cnpgNetworkKubernetes) apply(ctx context.Context, intent cnpgNetworkInt
 	return nil
 }
 
-func (k *cnpgNetworkKubernetes) remove(ctx context.Context, token, path string, meta cnpgMaterialGrantMeta, intent cnpgNetworkIntent) error {
+func (k *cnpgNetworkKubernetes) remove(ctx context.Context, token, path string, meta cnpgMaterialGrantMeta, intent cnpgIngressIntent) error {
 	payload, err := json.Marshal(map[string]any{"apiVersion": "v1", "kind": "DeleteOptions", "preconditions": map[string]string{
 		"uid": meta.UID, "resourceVersion": meta.ResourceVersion,
 	}})
@@ -205,7 +214,7 @@ func (k *cnpgNetworkKubernetes) remove(ctx context.Context, token, path string, 
 	return nil
 }
 
-func (k *cnpgNetworkKubernetes) read(ctx context.Context, token, path string, intent cnpgNetworkIntent) (cnpgNetworkPolicyObject, bool, error) {
+func (k *cnpgNetworkKubernetes) read(ctx context.Context, token, path string, intent cnpgIngressIntent) (cnpgNetworkPolicyObject, bool, error) {
 	var none cnpgNetworkPolicyObject
 	raw, code, err := k.exchange(ctx, token, http.MethodGet, path, nil, cnpgNetworkObjectLimit)
 	if err != nil {
@@ -221,7 +230,7 @@ func (k *cnpgNetworkKubernetes) read(ctx context.Context, token, path string, in
 	return object, true, nil
 }
 
-func cnpgNetworkPolicyMatches(actual cnpgNetworkPolicyObject, intent cnpgNetworkIntent) bool {
+func cnpgNetworkPolicyMatches(actual cnpgNetworkPolicyObject, intent cnpgIngressIntent) bool {
 	if !jwsv1.ValidJTI(actual.Metadata.UID) || !jwsv1.ValidID(actual.Metadata.ResourceVersion) ||
 		actual.Metadata.ResourceVersion == "0" || actual.Metadata.Deletion != nil {
 		return false
@@ -238,46 +247,72 @@ func cnpgNetworkPolicyMatches(actual cnpgNetworkPolicyObject, intent cnpgNetwork
 }
 
 func (k *cnpgNetworkKubernetes) list(ctx context.Context) ([]cnpgNetworkIntent, error) {
+	var intents []cnpgNetworkIntent
+	err := k.visitPolicies(ctx, cnpgNetworkOwnerLabel+"=true", func(raw json.RawMessage) error {
+		var item cnpgNetworkPolicyObject
+		if !decodeListedCNPGNetworkPolicy(raw, &item) || !strings.HasPrefix(item.Metadata.Name, cnpgNetworkPolicyPrefix) {
+			return nil
+		}
+		var intent cnpgNetworkIntent
+		if decodeDatabaseOwnerPacket([]byte(item.Metadata.Annotations[cnpgNetworkIntentAnnotation]), &intent) &&
+			intent.NamespaceUID == k.namespaceUID && cnpgNetworkPolicyMatches(item, intent) {
+			intents = append(intents, intent)
+		}
+		return nil
+	})
+	return intents, err
+}
+
+func decodeListedCNPGNetworkPolicy(raw []byte, item *cnpgNetworkPolicyObject) bool {
+	if json.Unmarshal(raw, item) != nil || !listedNetworkPolicyType(item.APIVersion, item.Kind) {
+		return false
+	}
+	// Kubernetes can omit TypeMeta on items of a typed NetworkPolicyList.
+	item.APIVersion, item.Kind = cnpgNetworkPolicyAPI, "NetworkPolicy"
+	return true
+}
+
+func listedNetworkPolicyType(version, kind string) bool {
+	return (version == "" || version == cnpgNetworkPolicyAPI) && (kind == "" || kind == "NetworkPolicy")
+}
+
+func (k *cnpgNetworkKubernetes) visitPolicies(ctx context.Context, selector string, visit func(json.RawMessage) error) error {
 	token, err := k.credentials(ctx)
 	if err != nil || validateCNPGProxyToken(token) != nil {
-		return nil, dborderowner.ErrUnavailable
+		return dborderowner.ErrUnavailable
 	}
-	var intents []cnpgNetworkIntent
-	options := url.Values{"labelSelector": {cnpgNetworkOwnerLabel + "=true"}, "limit": {"50"}}
+	options := url.Values{"limit": {"50"}}
+	if selector != "" {
+		options.Set("labelSelector", selector)
+	}
 	for {
 		raw, code, err := k.exchange(ctx, token, http.MethodGet, cnpgNetworkPolicyPath+"?"+options.Encode(), nil, cnpgNetworkPageLimit)
 		var page struct {
 			APIVersion, Kind string
 			Metadata         struct{ Continue string }
-			Items            []cnpgNetworkPolicyObject
+			Items            []json.RawMessage
 		}
 		if err != nil || code != http.StatusOK || json.Unmarshal(raw, &page) != nil ||
 			page.APIVersion != cnpgNetworkPolicyAPI || page.Kind != "NetworkPolicyList" || len(page.Items) > 50 {
-			return nil, dborderowner.ErrUnavailable
+			return dborderowner.ErrUnavailable
 		}
 		for _, item := range page.Items {
-			if !strings.HasPrefix(item.Metadata.Name, cnpgNetworkPolicyPrefix) {
-				continue
+			if err := visit(item); err != nil {
+				return err
 			}
-			var intent cnpgNetworkIntent
-			if !decodeDatabaseOwnerPacket([]byte(item.Metadata.Annotations[cnpgNetworkIntentAnnotation]), &intent) ||
-				intent.NamespaceUID != k.namespaceUID || !cnpgNetworkPolicyMatches(item, intent) {
-				continue
-			}
-			intents = append(intents, intent)
 		}
 		next := page.Metadata.Continue
 		if next == "" {
-			return intents, nil
+			return ctx.Err()
 		}
 		if len(next) > 4096 || next == options.Get("continue") {
-			return nil, dborderowner.ErrUnavailable
+			return dborderowner.ErrUnavailable
 		}
 		options.Set("continue", next)
 	}
 }
 
-func (k *cnpgNetworkKubernetes) requireGuard(ctx context.Context, token string) error {
+func (k *cnpgNetworkKubernetes) requireGuard(ctx context.Context, token string, migration bool) error {
 	const base = "/apis/admissionregistration.k8s.io/v1/"
 	for _, guard := range []struct{ resource, kind string }{
 		{"validatingadmissionpolicies", "ValidatingAdmissionPolicy"},
@@ -287,7 +322,7 @@ func (k *cnpgNetworkKubernetes) requireGuard(ctx context.Context, token string) 
 		var object cnpgMaterialGrantGuardObject
 		if err != nil || code != http.StatusOK || json.Unmarshal(raw, &object) != nil ||
 			object.APIVersion != cnpgMaterialGrantGuardVersion || object.Kind != guard.kind || object.Metadata.Name != cnpgNetworkGuardName ||
-			object.Metadata.Generation != 1 || object.Metadata.Namespace != "" || object.Metadata.DeletionTimestamp != nil ||
+			object.Metadata.Generation < 1 || object.Metadata.Namespace != "" || object.Metadata.DeletionTimestamp != nil ||
 			!jwsv1.ValidJTI(object.Metadata.UID) || !jwsv1.ValidID(object.Metadata.ResourceVersion) {
 			return dborderowner.ErrDenied
 		}
@@ -299,7 +334,9 @@ func (k *cnpgNetworkKubernetes) requireGuard(ctx context.Context, token string) 
 		}
 		spec := strings.ReplaceAll(string(object.Spec), "'"+k.namespaceUID+"'", "'@NAMESPACE_UID@'")
 		hash := sha256.Sum256([]byte(spec))
-		if hex.EncodeToString(hash[:]) != cnpgNetworkGuardSpecSHA256 || object.Status.ObservedGeneration != 1 ||
+		digest := hex.EncodeToString(hash[:])
+		if (digest != cnpgMigrationNetworkGuardSpecSHA256 && (migration || digest != cnpgNetworkGuardSpecSHA256)) ||
+			object.Status.ObservedGeneration != object.Metadata.Generation ||
 			object.Status.TypeChecking == nil || len(object.Status.TypeChecking.ExpressionWarnings) != 0 {
 			return dborderowner.ErrDenied
 		}

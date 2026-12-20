@@ -116,7 +116,14 @@ func (cfg workloadDeliveryOwnerConfiguration) installNative(ctx context.Context,
 			if err != nil {
 				return resolved, err
 			}
-			resolved.Token, resolved.Close, err = newNativeJobDeliveryToken(admission, tokenConfig, identity)
+			var closeToken func()
+			resolved.Token, closeToken, err = newNativeJobDeliveryToken(admission, tokenConfig, identity)
+			resolved.Close = func() {
+				resolved.Observer.CloseIdleConnections()
+				if closeToken != nil {
+					closeToken()
+				}
+			}
 			resolved.Issuance = issuer
 			return resolved, err
 		}
