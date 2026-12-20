@@ -181,6 +181,18 @@
   {{- $embedded := (index $config.accountTemplate.owners 0).embeddedWorkload -}}
   {{- include "iori.bindNativeWorkloadRuntimeClass" (dict "root" . "config" $embedded "profile" "assignmentController embeddedWorkload") -}}
 {{- end -}}
+{{- $directory := get $config "databaseOrderDirectory" | default dict -}}
+{{- $report := hasKey $directory "enrollmentReport" -}}
+{{- if $report -}}
+  {{- $expected := dict "openBaoProfileFile" (printf "%s/openbao-profile.json" $kubeMount) -}}
+  {{- if not (and $databaseOfferReader $strictKind (include "iori.kindUnifiedWALInstallation" .)
+                .Values.vaultProjection.enabled .Values.api.baoCertificates.enabled
+                (dig "cliLogin" "enabled" false .Values.api)
+                (kindIs "map" $directory.publicationPeer) (not (empty $directory.publicationPeer))
+                (deepEqual $directory.enrollmentReport $expected)) -}}
+    {{- fail "database enrollment requires the installed registry, publication peer and projected OpenBao authorization profile" -}}
+  {{- end -}}
+{{- end -}}
 {{- $materialFiles := set $baoMaterials.public "config.json" ($config | toJson) -}}
 {{- $installationReadiness := $coldStart -}}
 {{- if not (and (kindIs "slice" $profile.egressPeers) $profile.egressPeers) }}
@@ -749,6 +761,17 @@ spec:
                   expirationSeconds: 600
                   audience: iori://kind/iori-database-offer-reader
               {{- include "iori.caBundleSources" (dict "openbao-root.crt" "root.crt") | fromJsonArray | toYaml | nindent 14 }}
+              {{- end }}
+              {{- if $report }}
+              - serviceAccountToken:
+                  path: database-enrollment-token
+                  expirationSeconds: 600
+                  audience: iori://kind/iori-database-enrollment-reader
+              - configMap:
+                  name: openbao-iori-projection-cert-profile
+                  optional: true
+                  items: [{key: profile.json, path: openbao-profile.json}]
+              {{- include "iori.caBundleSources" (dict "d5-binding-client.ca.crt" "d5-binding-client.ca.crt") | fromJsonArray | toYaml | nindent 14 }}
               {{- end }}
               {{- if $installationKubeAudience }}
               {{- range $path := list "identity-token" "deployment-token" "effect-token" }}

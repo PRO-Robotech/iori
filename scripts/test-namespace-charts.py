@@ -1096,6 +1096,44 @@ class NamespaceChartTests(unittest.TestCase):
                        "resources": ["clusters", "databases", "databaseroles"], "scope": "Namespaced"}],
         })
 
+    def test_iori_enrollment_reader_only_mounts_public_inputs_and_scoped_token_for_receiver(self):
+        original = charts.members
+        path = "files/kind/assignment-controller.yaml"
+        profile = {"openBaoProfileFile": "/var/run/iori/kubernetes/openbao-profile.json"}
+        audience = "iori://kind/iori-database-enrollment-reader"
+
+        def render(directory, error=None):
+            def with_receiver(source, item):
+                members = original(source, item)
+                if item.domain == "iori":
+                    cfg = yaml.safe_load(members[path])
+                    cfg["databaseOrderDirectory"] = directory
+                    members[path] = yaml.safe_dump(cfg).encode()
+                return members
+            with patch.object(charts, "members", side_effect=with_receiver):
+                return self.render("iori", values=self.iori_inputs(), error=error)
+
+        peer = {"peerUri": "spiffe://iori-kind.local/ns/prt-openbao/sa/openbao-platform-controller",
+                "peerSpkiSha256": sha256(b"test controller").hexdigest(), "useActiveAssignment": True}
+        self.assertFalse(any(audience in json.dumps(doc) for doc in render({"publicationPeer": peer}).values()))
+        docs = render({"publicationPeer": peer, "enrollmentReport": profile})
+        pod = docs["Deployment", "iori-controller"]["spec"]["template"]["spec"]
+        volume, = [v for v in pod["volumes"] if v["name"] == "controller-kubernetes"]
+        sources = volume["projected"]["sources"]
+        self.assertIn({"serviceAccountToken": {"path": "database-enrollment-token", "expirationSeconds": 600,
+                                             "audience": audience}}, sources)
+        self.assertIn({"configMap": {"name": "openbao-iori-projection-cert-profile", "optional": True,
+                                     "items": [{"key": "profile.json", "path": "openbao-profile.json"}]}}, sources)
+        self.assertIn({"configMap": {"name": "trust-d5-binding-client",
+                                     "items": [{"key": "ca.crt", "path": "d5-binding-client.ca.crt"}]}}, sources)
+        self.assertFalse(any("secret" in entry for entry in sources))
+        self.assertEqual(sum(json.dumps(doc).count(audience) for doc in docs.values()), 1)
+        for change in ({"enrollmentReport": profile},
+                       {"publicationPeer": peer, "enrollmentReport": {"openBaoProfileFile": "/tmp/profile.json"}},
+                       {"publicationPeer": peer, "enrollmentReport": profile | {"spkiSha256": "a" * 64}}):
+            with self.subTest(change=change):
+                render(change, error="database enrollment requires the installed registry")
+
     def test_iori_order_sql_package_contains_canonical_contracts(self):
         item = PLAN["iori"]
         owners = SOURCE / "internal/dborderowner"
