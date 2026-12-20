@@ -2099,6 +2099,9 @@ class ReleaseComponentsTest(unittest.TestCase):
                         or name in HELM_INVENTORY["V56_HELM_REMOVALS"]
                         or name in HELM_INVENTORY["V57_HELM_REMOVALS"]):
                     original = f"historical installation fixture {name}\n".encode()
+                elif name == OPENBAO_KIND_VALUES:
+                    original = V72_OPENBAO_FIXTURES[name].read_bytes()
+                    self.assertEqual(hashlib.sha256(original).hexdigest(), HELM_INVENTORY["KIND_BUILD_REGISTRY_SHA256"][72][name])
                 else:
                     original = (SCRIPTS.parent / source_name).read_bytes()
                     if name == "deploy/kind-mvp/prerequisites/artifacts.tsv":
