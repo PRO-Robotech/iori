@@ -72,7 +72,7 @@ type tenantTLSGuard struct{ name, release, digest string }
 // extracting the spec. Only the two per-installation UIDs may differ here.
 var tenantTLSGuards = [...]tenantTLSGuard{
 	{"openbao-consumer-cas", "openbao", "6a78d2d89fab371ef4a6c009c9e5456f61a8e272928f3e5deed316e21ef46826"},
-	{"iori-cnpg-tenant-certificates", "iori", "d8db781d6e6587d55e7917dd4a08bda82bcac8b0734f979888287955473f513f"},
+	{"iori-cnpg-tenant-certificates", "iori", "ef256e136fb759be4c590095555507087c0a485721b500dca1c2a4b220384703"},
 	{"iori-cnpg-tenant-certificaterequests", "iori", "fd4e8af4319c644a3ff59b1567d677a0848cc936ea724fd4c70abb14bfdca038"},
 	{"iori-cnpg-tenant-secrets", "iori", "238639abae51e77e643b11ce7fdf2e1adc0071e8d81b26508bab71e41e704246"},
 }

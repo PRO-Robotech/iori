@@ -53,15 +53,15 @@ spec:
         (!has(object.metadata.ownerReferences) || size(object.metadata.ownerReferences) == 0) &&
         (!has(object.metadata.finalizers) || size(object.metadata.finalizers) == 0) &&
         has(object.metadata.labels) && object.metadata.labels == {'app.kubernetes.io/managed-by': 'iori-controller'} &&
-        dyn(object.spec) == {
-          'secretName': object.metadata.name,
-          'secretTemplate': {'labels': {'cnpg.io/reload': 'true'}},
-          'issuerRef': {'name': '{{ $issuer }}', 'group': 'cert-manager.io', 'kind': 'Issuer'},
-          'dnsNames': [object.metadata.name.replace('-server-tls', '-rw.prt-cnpg.svc')],
-          'privateKey': {'algorithm': 'ECDSA', 'size': 256, 'encoding': 'PKCS8', 'rotationPolicy': 'Always'},
-          'duration': '24h', 'renewBefore': '8h',
-          'usages': ['digital signature', 'server auth']
-        }
+        size(dyn(object.spec)) == 8 &&
+        object.spec.secretName == object.metadata.name &&
+        size(dyn(object.spec.secretTemplate)) == 1 && object.spec.secretTemplate.labels == {'cnpg.io/reload': 'true'} &&
+        dyn(object.spec.issuerRef) == {'name': '{{ $issuer }}', 'group': 'cert-manager.io', 'kind': 'Issuer'} &&
+        object.spec.dnsNames == [object.metadata.name.replace('-server-tls', '-rw.prt-cnpg.svc')] &&
+        size(dyn(object.spec.privateKey)) == 4 && object.spec.privateKey.algorithm == 'ECDSA' &&
+        object.spec.privateKey.size == 256 && object.spec.privateKey.encoding == 'PKCS8' && object.spec.privateKey.rotationPolicy == 'Always' &&
+        object.spec.duration == '24h' && object.spec.renewBefore == '8h' &&
+        object.spec.usages == ['digital signature', 'server auth']
       message: Only Iori can request the exact CNPG writer certificate for an order.
     {{- else if $secret }}
     - expression: >-
