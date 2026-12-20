@@ -2998,8 +2998,8 @@ class ReleaseComponentsTest(ReleaseComponentsFixture):
         with tarfile.open(self.bundle / PLATFORM_KANAME_CHART, "r:gz") as archive:
             self.assertEqual(archive.extractfile("iori-kaname/templates/auth-edge.yaml").read(),
                              v74_inputs()[KANAME_PLATFORM_ROOT + "templates/auth-edge.yaml"])
-            source = SCRIPTS.parent / KANAME_PLATFORM_ROOT / "values.yaml"
-            self.assertEqual(archive.extractfile("iori-kaname/values.yaml").read(), source.read_bytes())
+            self.assertEqual(archive.extractfile("iori-kaname/values.yaml").read(),
+                             v74_source_bytes(KANAME_PLATFORM_ROOT + "values.yaml"))
             with archive.extractfile("iori-kaname/files/authority/iori.iam.yaml") as packaged:
                 self.assertEqual(packaged.read(), v74_source_bytes("deploy/kaname/iori.iam.yaml"))
         chart = self.bundle / HELM_INVENTORY["UNIFIED_IORI_CHART"]
@@ -3012,9 +3012,11 @@ class ReleaseComponentsTest(ReleaseComponentsFixture):
                 self.assertEqual(packaged.read(), v74_source_bytes("deploy/platform/openbao/values.yaml"))
             for name in ("database-issuance-guard.yaml", "database-rbac-guard.yaml", "database-enrollment-guard.yaml"):
                 member = f"iori-openbao/templates/{name}"
-                source = SCRIPTS.parent / "deploy/platform/openbao/templates" / name
+                # These three guards are shared by v73 and v74. The current
+                # controller policy has a different set of permitted writers.
+                source = "deploy/platform/openbao/templates/" + name
                 with archive.extractfile(member) as packaged:
-                    self.assertEqual(packaged.read(), source.read_bytes())
+                    self.assertEqual(packaged.read(), v74_source_bytes(source))
         providers = self.bundle / "deploy/kind-mvp/prerequisites"
         entries = [line.split("\t") for line in (providers / "artifacts.tsv").read_text().splitlines()
                    if not line.startswith("#") and line.split("\t")[0].endswith(".tgz")]
