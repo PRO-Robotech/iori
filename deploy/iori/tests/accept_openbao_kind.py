@@ -205,11 +205,11 @@ WORKLOAD_FEDERATION_OPERATION_FAILURE = re.compile(
     rb"\(gRPC code ([0-9]|1[0-6])\)"
 )
 ASSIGNMENT_INTENT = "assignment.intent.json"
+SECOND_ASSIGNMENT_INTENT = "assignment-second.intent.json"
 DEPLOY_INTENT = "deploy.intent.json"
 REPLACE_RECEIPT = "type.googleapis.com/kacho.cloud.iori.v1.ReplaceSpecReceipt"
 ADDRESS_KEYS = ("accountId", "projectId", "applicationId", "environmentId")
 TARGET_NOT_FOUND = b"Iori request failed (HTTP 404, TARGET_NOT_FOUND)"
-ASSIGNMENT_INTENT_NOTICE = re.compile(rb"Iori intent file /\S*/assignment\.intent\.json")
 ASSIGNMENT_RESPONSE_NOTICE = re.compile(
     rb"Iori assignment response http=(0|[1-5][0-9]{2}) phase=(transport|body|response|receipt|journal) retry=(true|false)"
 )
@@ -563,10 +563,15 @@ def check_registration_failure(lines, intent):
     raise AcceptanceFailure(message)
 
 
-def check_assignment_failure(lines, *, include_request_id=True):
+def check_assignment_failure(lines, expected_intent, *, include_request_id=True):
     # Require the exact progress record, diagnostic, and failure in that order.
     # Unknown or mixed frames go through the strict JSON parser and fail.
-    if len(lines) not in (3, 4) or not ASSIGNMENT_INTENT_NOTICE.fullmatch(lines[0]):
+    if not lines or not lines[0].startswith(REVISION_INTENT_PREFIX):
+        return
+    path = lines[0][len(REVISION_INTENT_PREFIX):]
+    require(REVISION_INTENT_PATH.fullmatch(path) and path.rsplit(b"/", 1)[-1] == expected_intent.encode(),
+            "assignment reported a different or invalid journal")
+    if len(lines) not in (3, 4):
         return
     notice = ASSIGNMENT_RESPONSE_NOTICE.fullmatch(lines[1])
     if notice is None or (len(lines) == 4 and not REQUEST_ID_NOTICE.fullmatch(lines[3])):
@@ -914,7 +919,7 @@ class AdminStream:
                 "project creation status command refers to a different operation")
         return receipt
 
-    def reply(self, timeout=55, *, notices=None, status_read=False, assignment_write=False,
+    def reply(self, timeout=55, *, notices=None, status_read=False, assignment_intent=None,
               revision_intent=None, registration_intent=None, catalog_retry=False, catalog_delete_intent=None,
               include_assignment_request_id=True, spec_validation=False, workload_binding_id=None, reservation_intent=None,
               recovery_operation=False):
@@ -952,9 +957,13 @@ class AdminStream:
                 require(REVISION_INTENT_PATH.fullmatch(path), "unexpected recovery journal path")
                 checked = lines[1:]
             check_registration_failure(checked, None)
-        if assignment_write:
-            check_assignment_failure(lines, include_request_id=include_assignment_request_id)
-        if notices is not None:
+        if assignment_intent is not None:
+            require(body.endswith(b"\n") and b"\r" not in body, "incomplete assignment reply")
+            lines = body[:-1].split(b"\n")
+            check_assignment_failure(lines, assignment_intent, include_request_id=include_assignment_request_id)
+            if lines[0].startswith(REVISION_INTENT_PREFIX):
+                lines = lines[1:]
+        elif notices is not None:
             lines = [line for line in lines if not notices.fullmatch(line)]
         if len(lines) == 1 or (len(lines) == 2 and REQUEST_ID_NOTICE.fullmatch(lines[1])):
             failure = lines[0]
@@ -2537,8 +2546,13 @@ class Acceptance:
     def read_kube(self, *args):
         return json.loads(output(*self.kubectl, *args, "-o", "json"))
 
-    def command(self, console, phase, *args, timeout=75, assignment_write=False, notices=COMMAND_NOTICE,
+    def command(self, console, phase, *args, timeout=75, assignment_intent=None, notices=COMMAND_NOTICE,
                 catalog_retry=False, catalog_delete_intent=None):
+        if assignment_intent is not None:
+            require(assignment_intent in (ASSIGNMENT_INTENT, SECOND_ASSIGNMENT_INTENT)
+                    and args[-2:] == ("--intent-file", assignment_intent)
+                    and (args[:2] == ("env", "assign") or args == ("resume", "--intent-file", assignment_intent)),
+                    "assignment must specify its expected journal")
         self.phase(phase)
         self.ensure_sign_in(console, self.session_portals)
         console.command(*args)
@@ -2550,7 +2564,7 @@ class Acceptance:
             require(args[-2] == "--intent-file" and
                     (args[-1] in APP_REGISTRATION_INTENTS if args[0] == "app" else args[-1] == "second.intent.json"),
                     "reservation must specify its expected journal")
-        receipt = console.reply(timeout=timeout, notices=notices, assignment_write=assignment_write,
+        receipt = console.reply(timeout=timeout, notices=notices, assignment_intent=assignment_intent,
                                 reservation_intent=args[-1] if reservation else None,
                                 recovery_operation=args[:2] == ("resume", "--operation"),
                                 catalog_retry=catalog_retry, catalog_delete_intent=catalog_delete_intent,
@@ -2692,18 +2706,18 @@ class Acceptance:
         require(again.get("operation") == confirmation, "registration recovery changed its confirmed operation")
         return result
 
-    def assign_initial_environment(self, console, account, project_id, app, env):
+    def assign_initial_environment(self, console, account, project_id, app, env, *, intent=ASSIGNMENT_INTENT):
         try:
             result = self.command(
                 console, "assign the environment for the first time", "env", "assign", "--env", env,
-                "--controller", KIND_CONTROLLER, "--expected-generation", "0", "--intent-file", ASSIGNMENT_INTENT,
-                assignment_write=True,
+                "--controller", KIND_CONTROLLER, "--expected-generation", "0", "--intent-file", intent,
+                assignment_intent=intent,
             )
         except AssignmentUnavailable as error:
             print("NOTICE", error, flush=True)
             result = self.command(
-                console, "resume the original environment assignment", "resume", "--intent-file", ASSIGNMENT_INTENT,
-                assignment_write=True,
+                console, "resume the original environment assignment", "resume", "--intent-file", intent,
+                assignment_intent=intent,
             )
         operation = result.get("operation")
         require(isinstance(operation, dict) and operation.get("done") is True and
@@ -4141,12 +4155,7 @@ class Acceptance:
                         g["targets"] == [{"type": "iori.environment", "id": env}] for g in grants),
                 "unexpected destination grants")
         self.register_reservation(console, address, "second.intent.json")
-        assignment = self.command(
-            console, "assign the second environment", "env", "assign", "--env", env, "--controller", KIND_CONTROLLER,
-            "--expected-generation", "0", "--intent-file", "assignment-second.intent.json",
-        )["operation"]["response"]
-        require(assignment["address"] == address and assignment["generation"] == "1"
-                and assignment["result"] == "requested", "unexpected destination assignment")
+        self.assign_initial_environment(console, account, project, app, env, intent=SECOND_ASSIGNMENT_INTENT)
         apps = self.command(console, "verify the application catalog", "app", "list", "--project", project)["applications"]
         require(any(row["id"] == app and row["registration"] == "confirmed" for row in apps), "missing application")
         envs = self.command(console, "verify the environment catalog", "env", "list", "--app", app)["environments"]

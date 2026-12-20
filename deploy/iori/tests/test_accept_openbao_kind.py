@@ -1549,7 +1549,7 @@ class AdminStreamTest(unittest.TestCase):
                      b"Iori assignment response http=503 phase=response retry=true\n" + self.revision_503 +
                      self.request_id + b"iori> ")
         with self.assertRaises(acceptance.AssignmentUnavailable) as error:
-            stream.reply(assignment_write=True, include_assignment_request_id=False)
+            stream.reply(assignment_intent=acceptance.ASSIGNMENT_INTENT, include_assignment_request_id=False)
         self.assertNotIn("request ID", str(error.exception))
         self.assertNotIn("/workspace", str(error.exception))
 
@@ -1699,8 +1699,28 @@ class AdminStreamTest(unittest.TestCase):
                      b"Iori request ID 00000000-0000-4000-8000-000000000027\niori> "
                      b'{"operation":{"done":true}}\niori> ')
         with self.assertRaisesRegex(acceptance.AssignmentUnavailable, "00000000-0000-4000-8000-000000000027"):
-            stream.reply(notices=acceptance.COMMAND_NOTICE, assignment_write=True)
-        self.assertEqual(stream.reply(assignment_write=True), {"operation": {"done": True}})
+            stream.reply(notices=acceptance.COMMAND_NOTICE, assignment_intent=acceptance.ASSIGNMENT_INTENT)
+        self.assertEqual(stream.reply(assignment_intent=acceptance.ASSIGNMENT_INTENT), {"operation": {"done": True}})
+
+    def test_destination_assignment_only_accepts_its_own_journal(self):
+        intent = acceptance.SECOND_ASSIGNMENT_INTENT
+        prefix = b"Iori intent file /workspace/session/"
+        notice = prefix + intent.encode() + b"\n"
+        retry = b"Iori assignment response http=503 phase=response retry=true\nIori mutation outcome is unknown\n"
+        success = b'{"operation":{"done":true}}\n'
+        for other in (b"assignment.intent.json", b"../assignment-second.intent.json"):
+            for frame in (retry, success):
+                with self.subTest(other=other, frame=frame):
+                    stream, writer = self.stream()
+                    writer.write(prefix + other + b"\n" + frame + b"iori> ")
+                    with self.assertRaisesRegex(acceptance.AcceptanceFailure, "different or invalid journal") as error:
+                        stream.reply(notices=acceptance.COMMAND_NOTICE, assignment_intent=intent)
+                    self.assertNotIsInstance(error.exception, acceptance.AssignmentUnavailable)
+        stream, writer = self.stream()
+        writer.write(notice + retry + b"iori> " + notice + success + b"iori> ")
+        with self.assertRaises(acceptance.AssignmentUnavailable):
+            stream.reply(assignment_intent=intent)
+        self.assertEqual(stream.reply(assignment_intent=intent), {"operation": {"done": True}})
 
     def test_assignment_never_resumes_ambiguous_or_denied_console_frames(self):
         intent = b"Iori intent file /workspace/session/assignment.intent.json\n"
@@ -1719,7 +1739,7 @@ class AdminStreamTest(unittest.TestCase):
                 stream, writer = self.stream()
                 writer.write(frame + b"iori> ")
                 with self.assertRaises(acceptance.AcceptanceFailure) as error:
-                    stream.reply(notices=acceptance.COMMAND_NOTICE, assignment_write=True)
+                    stream.reply(notices=acceptance.COMMAND_NOTICE, assignment_intent=acceptance.ASSIGNMENT_INTENT)
                 self.assertNotIsInstance(error.exception, acceptance.AssignmentUnavailable)
                 self.assertNotIn("private response", str(error.exception))
 
@@ -3784,6 +3804,25 @@ class AssignmentTest(unittest.TestCase):
              "--expected-generation", "0", "--intent-file", acceptance.ASSIGNMENT_INTENT),
             ("resume", "--intent-file", acceptance.ASSIGNMENT_INTENT),
         ])
+
+    def test_destination_resume_uses_its_own_assignment_and_checks_receipt(self):
+        runner = acceptance.Acceptance()
+        runner.ensure_sign_in = Mock()
+        console = Mock()
+        console.reply.side_effect = [acceptance.AssignmentUnavailable("temporary outage"),
+                                     self.result(address={**self.address, "environmentId": "source"})]
+        intent = acceptance.SECOND_ASSIGNMENT_INTENT
+        with redirect_stdout(io.StringIO()), self.assertRaisesRegex(acceptance.AcceptanceFailure, "changed scope"):
+            runner.assign_initial_environment(console, *self.address.values(), intent=intent)
+        self.assertEqual([call.args for call in console.command.call_args_list], [
+            ("env", "assign", "--env", "env", "--controller", acceptance.KIND_CONTROLLER,
+             "--expected-generation", "0", "--intent-file", intent),
+            ("resume", "--intent-file", intent),
+        ])
+        self.assertEqual([call.kwargs["assignment_intent"] for call in console.reply.call_args_list], [intent, intent])
+        with self.assertRaisesRegex(acceptance.AcceptanceFailure, "expected journal"):
+            runner.assign_initial_environment(console, *self.address.values(), intent="another.intent.json")
+        self.assertEqual(console.command.call_count, 2)
 
     def test_repeat_failure_and_mismatched_receipt_stop_acceptance(self):
         transient = acceptance.AssignmentUnavailable("temporary outage")
