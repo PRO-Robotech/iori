@@ -130,8 +130,6 @@ func runBaoController(ctx context.Context, origin string, log io.Writer) error {
 	start("OpenBao authorization", baoAuditPeriod, baoAuditTimeout, func(ctx context.Context) error {
 		return kindidentity.ReconcileOpenBaoAuthorization(ctx, origin)
 	})
-	fenceStatus, stopFence := startBaoCNPGWriterFence(ctx, origin)
-	defer stopFence()
 	stageStatus, stopStage := startBaoCNPGMigrationStage(ctx)
 	defer stopStage()
 	var status string
@@ -143,10 +141,6 @@ func runBaoController(ctx context.Context, origin string, log io.Writer) error {
 			return errors.New("OpenBao platform readiness server stopped")
 		case update := <-updates:
 			fmt.Fprintln(log, update)
-		case err := <-fenceStatus:
-			if err != nil && ctx.Err() == nil {
-				fmt.Fprintln(log, "CNPG writer fence unavailable:", err)
-			}
 		case err, active := <-stageStatus:
 			if !active {
 				stageStatus = nil

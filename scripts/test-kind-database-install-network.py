@@ -84,17 +84,14 @@ class KindDatabaseInstallNetworkTests(cnpg.KindCNPGChartTests):
 
     def render_stages(self, node, address, *, override_iori_node=True):
         self.rename_control_plane(node, address)
-        openbao = self.render_openbao("iori-database", cnpgWriterFence={
-            "enabled": True, "installationId": "iori-mvp", "controlPlaneNode": node,
-        })
+        openbao = self.render_openbao("iori-database")
         for (kind, name), doc in openbao.items():
             ns = "prt-openbao"
             if name == "openbao-certificate-publication-issuer-readback":
                 self.assertIn(kind, {"Role", "RoleBinding"})
                 ns = "prt-cert-manager"
             self.assertEqual(doc["metadata"].get("namespace", "prt-openbao"), ns)
-        fence = json.loads(openbao["ConfigMap", "openbao-cnpg-writer-fence"]["data"]["profile.json"])
-        self.assertEqual(fence, {"version": 1, "installationId": "iori-mvp", "controlPlaneNode": node})
+        self.assertNotIn(("ConfigMap", "openbao-cnpg-writer-fence"), openbao)
 
         pki = fixture.install_pki(self.server.documents, self.database_inventory)
         pki["metadata"]["annotations"]["iori.pro-robotech.io/certificate-profile"] = "iori-database"
@@ -115,9 +112,9 @@ class KindDatabaseInstallNetworkTests(cnpg.KindCNPGChartTests):
             documents[path + name] = resource
         epoch_name = "iori-cnpg-native-audit-epoch"
         public_name = "iori-cnpg-qualification-public"
-        for name in (epoch_name, public_name):
+        for name, uid in ((epoch_name, fixture.fixture.UID), (public_name, "d4262515-4053-4edb-a07f-94d60d68fba8")):
             reservation = deepcopy(cnpg_docs["ConfigMap", "prt-cnpg", name])
-            reservation["metadata"].update(uid=fixture.fixture.UID, resourceVersion="901")
+            reservation["metadata"].update(uid=uid, resourceVersion="901")
             documents[CNPG_MAPS + name] = reservation
 
         native.KindNativeDatabaseRenderTests.install_server_ca(
@@ -143,6 +140,12 @@ class KindDatabaseInstallNetworkTests(cnpg.KindCNPGChartTests):
             "target-client.spki.sha256": native.pin("capture-target"),
         })
         iori = self.render_database_qualification(iori_values)
+        api = json.loads(iori["ConfigMap", "iori-api-config"]["data"]["config.json"])
+        self.assertEqual(api["cnpgKindWriterFence"], {
+            "apiServer": epoch["apiServer"], "controlPlaneNode": node,
+            "auditEpochUid": documents[CNPG_MAPS + epoch_name]["metadata"]["uid"],
+            "qualificationPublicUid": documents[CNPG_MAPS + public_name]["metadata"]["uid"],
+        })
         guards = {"openbao-consumer-cas": openbao,
                   **{"iori-cnpg-tenant-" + r: iori for r in ("certificates", "certificaterequests", "secrets")}}
         role = "iori-cnpg-tenant-tls-reader"
@@ -205,7 +208,7 @@ class KindDatabaseInstallNetworkTests(cnpg.KindCNPGChartTests):
         # either namespace cannot stand in for the other authority.
         counts = Counter(x["metadata"]["namespace"] for x in system if x["kind"] == "Certificate")
         self.assertEqual(counts, {
-            "prt-iori": 48, "prt-kaname": 10, "prt-openbao": 11, "prt-cnpg": 9,
+            "prt-iori": 49, "prt-kaname": 10, "prt-openbao": 10, "prt-cnpg": 9,
             "prt-envoy": 4, "prt-kyverno": 2, "prt-observability": 2, "prt-oci-publish": 3, "prt-zot": 1,
         })
         # Compare the actual rendered names to the independent live X.509
@@ -275,7 +278,8 @@ class KindDatabaseInstallNetworkTests(cnpg.KindCNPGChartTests):
         capture_service = cnpg_docs["Service", "prt-cnpg", CAPTURE]
         for sender, policy in ((proxy, proxy_policy), (controller, controller_policy)):
             self.assert_path("prt-iori", sender, policy, "prt-cnpg", capture, capture_policy, capture_service, 18447)
-        self.assert_path("prt-cnpg", capture, capture_policy, "prt-openbao", platform, platform_policy, openbao["Service", PLATFORM], 20447)
+        self.assertFalse(permits_pod(capture_policy, "egress", "prt-cnpg", "prt-openbao", labels(platform), 20447))
+        self.assertFalse(permits_pod(platform_policy, "ingress", "prt-openbao", "prt-cnpg", labels(capture), 20447))
         self.assert_path("prt-cnpg", capture, capture_policy, "prt-iori", api, api_policy, iori["Service", "iori-api-projection"], 11443)
         self.assert_path("prt-cnpg", capture, capture_policy, "prt-iori", proxy, proxy_policy, iori["Service", "iori-wal-owner"], 443)
         directory = iori["Service", "iori-controller-native-create"]
@@ -372,7 +376,13 @@ class KindDatabaseInstallNetworkTests(cnpg.KindCNPGChartTests):
                       iori["RoleBinding", "iori-managed-cnpg-qualification-reader-writer"]["subjects"])
 
     def test_default_kind_install_uses_live_node_and_endpoint(self):
-        self.render_stages(cnpg.NODE, cnpg.ADDRESS, override_iori_node=False)
+        openbao, cnpg_docs, iori = self.render_stages(cnpg.NODE, cnpg.ADDRESS, override_iori_node=False)
+        capture = cnpg_docs["Deployment", "prt-cnpg", CAPTURE]
+        policy = cnpg_docs["NetworkPolicy", "prt-cnpg", CAPTURE]
+        self.assert_path("prt-cnpg", capture, policy, "prt-iori", iori["Deployment", "iori-api"],
+                         iori["NetworkPolicy", "iori-api"], iori["Service", "iori-api-projection"], 11443)
+        self.assertFalse(permits_pod(policy, "egress", "prt-cnpg", "prt-openbao", labels(openbao["Deployment", PLATFORM]), 20447))
+        self.assertFalse(permits_pod(openbao["NetworkPolicy", PLATFORM], "ingress", "prt-openbao", "prt-cnpg", labels(capture), 20447))
 
 
 if __name__ == "__main__":

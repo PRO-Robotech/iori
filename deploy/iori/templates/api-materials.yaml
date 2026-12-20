@@ -6,6 +6,12 @@
 {{- $keyMount := include "iori.openBaoKeysMount" . }}
 {{- $files := deepCopy $api.materialFiles }}
 {{- $config := mustFromJson (get $files "config.json") }}
+{{- if hasKey $config "cnpgKindWriterFence" }}
+  {{- fail "the installed Kind writer fence owns cnpgKindWriterFence" }}
+{{- end }}
+{{- if include "iori.apiCNPGKindWriterFenceEnabled" . }}
+  {{- $_ := set $config "cnpgKindWriterFence" (include "iori.apiCNPGKindWriterFenceProfile" . | mustFromJson) }}
+{{- end }}
 {{- $withdrawal := include "iori.apiEnvironmentWithdrawal" . | mustFromJson }}
 {{- if $withdrawal }}
   {{- $runtime := get $config "runtime" }}

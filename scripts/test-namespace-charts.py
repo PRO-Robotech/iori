@@ -232,6 +232,8 @@ class NamespaceChartTests(unittest.TestCase):
         cls.full_inventory = yaml.safe_load((platform / "inventory.yaml").read_text())
         iori_roles = yaml.safe_load((platform / "iori-base.yaml").read_text())
         profile = cls.full_inventory["prt-iori"]
+        operator_fence = "iori-cnpg-operator-fence-signing"
+        operator_certificate = profile["certificates"].pop(operator_fence)
         # The historical vendor inventory lists both bootstrap clients under
         # Iori. The current release places their keys only on the platform controller.
         for role in ("iori-oauth-mint", "kaname-internal"):
@@ -250,7 +252,8 @@ class NamespaceChartTests(unittest.TestCase):
                           "iori-proxy-to-database-metadata-client", "iori-proxy-to-database-target-client",
                           "iori-proxy-to-kaname-registration-client"]
         cls.database_inventory = {**cls.full_inventory, "prt-iori": {
-            **profile, "certificates": {role: profile["certificates"][role] for role in database_roles},
+            **profile, "certificates": {**{role: profile["certificates"][role] for role in database_roles},
+                                       operator_fence: operator_certificate},
         }}
 
     def setUp(self):
@@ -861,7 +864,9 @@ class NamespaceChartTests(unittest.TestCase):
         guard_port = {"name": "https", "port": 443, "targetPort": "workload-guard", "protocol": "TCP"}
         self.assertEqual(baseline[service_key]["spec"]["ports"], [guard_port])
         proxy = ("Certificate", "tls-iori-proxy-server")
+        api_server = ("Certificate", "tls-iori-api-server")
         self.assertEqual(baseline[proxy]["spec"]["privateKey"]["rotationPolicy"], "Always")
+        self.assertEqual(baseline[api_server]["spec"]["privateKey"]["rotationPolicy"], "Always")
         signer = "iori-openbao-binding-lease"
         self.assertNotIn(("Deployment", signer), baseline)
         self.assertFalse(any(role["name"] == "iori_db_order_lease"
@@ -882,6 +887,7 @@ class NamespaceChartTests(unittest.TestCase):
         self.assert_issued_certificates(docs, database_certificates)
         self.assertEqual(len(database_certificates), 48)
         self.assertEqual(docs[proxy]["spec"]["privateKey"]["rotationPolicy"], "Never")
+        self.assertEqual(docs[api_server]["spec"]["privateKey"]["rotationPolicy"], "Never")
         certificate_plan = json.loads(docs["ConfigMap", "bao-certificate-publication"]["data"]["certificates.json"])
         self.assertEqual(certificate_plan["profile"], "iori-database")
         self.assertEqual(certificate_plan["rolesSha256"], sha256("\n".join(sorted(database_certificates)).encode()).hexdigest())
@@ -1462,7 +1468,7 @@ class NamespaceChartTests(unittest.TestCase):
         self.assertTrue(all(rule["verbs"] == ["get"] and ("resourceNames" in rule or rule.get("nonResourceURLs") == ["/metrics"])
                             for rule in fenced["ClusterRole", fence_name]["rules"]))
         self.assertEqual(fenced["ClusterRoleBinding", fence_name]["subjects"],
-                         [{"kind": "ServiceAccount", "name": "openbao-platform-controller", "namespace": "prt-openbao"}])
+                         [{"kind": "ServiceAccount", "name": "iori-api", "namespace": "prt-iori"}])
         documents[base + "configmaps/" + profile_name]["immutable"] = False
         self.render_database_qualification(values, error="requires short-lived actor credentials and the distinct immutable installation profile")
 
@@ -1535,7 +1541,6 @@ class NamespaceChartTests(unittest.TestCase):
         pins = {name + ".spki.sha256": sha256(name.encode()).hexdigest() for name in (
             "openbao-server", "openbao-platform-database-client", "openbao-platform-database-server", "openbao-native-audit-server",
         )}
-        pins["cnpg-operator-fence.ed25519"] = base64.urlsafe_b64encode(sha256(b"operator-fence").digest()).decode().rstrip("=")
         path = "/api/v1/namespaces/prt-openbao/configmaps/openbao-database-v2-endpoints"
         self.server.documents[path] = publication("prt-openbao", "openbao", "openbao-database-v2-endpoints", pins)
         return pins
@@ -2584,41 +2589,17 @@ class NamespaceChartTests(unittest.TestCase):
                 config = json.loads(doc.get("data", {}).get("config.json", "{}"))
                 self.assertNotIn("migrationStageIssuer", config.get("allowedCallers", {}))
 
-    def test_openbao_cnpg_writer_fence_reuses_the_platform_pod(self):
-        docs = self.render_openbao("iori-database", cnpgWriterFence={
-            "enabled": True, "installationId": "iori-kind", "controlPlaneNode": "iori-control-plane",
-        })
+    def test_openbao_leaves_the_cnpg_writer_fence_to_the_api(self):
+        docs = self.render_openbao("iori-database")
         name = "openbao-platform-controller"
-        profile = docs["ConfigMap", "openbao-cnpg-writer-fence"]
-        self.assertTrue(profile["immutable"])
-        self.assertEqual(json.loads(profile["data"]["profile.json"]),
-                         {"version": 1, "installationId": "iori-kind", "controlPlaneNode": "iori-control-plane"})
-        self.assertIn({"name": "cnpg-fence", "port": 20447, "targetPort": "cnpg-fence", "protocol": "TCP"},
-                      docs["Service", name]["spec"]["ports"])
+        self.assertNotIn(("ConfigMap", "openbao-cnpg-writer-fence"), docs)
+        self.assertNotIn(("Certificate", "tls-iori-cnpg-operator-fence-signer"), docs)
+        self.assertNotIn(("Issuer", "bao-iori-cnpg-operator-fence-signing"), docs)
+        self.assertNotIn(20447, [item["port"] for item in docs["Service", name]["spec"]["ports"]])
         pod = docs["Deployment", name]["spec"]["template"]["spec"]
-        self.assertEqual([(c["name"], p["name"], p["containerPort"], p["protocol"])
-                          for c in pod["containers"] for p in c.get("ports", []) if p.get("name") == "cnpg-fence"],
-                         [("controller", "cnpg-fence", 20447, "TCP")])
-        self.assertEqual(pod["serviceAccountName"], name)
-        mounts = {c["name"] for c in pod["containers"] + pod.get("initContainers", [])
-                  if any(mount["name"] == "cnpg-writer-fence" for mount in c.get("volumeMounts", []))}
-        self.assertEqual(mounts, {"controller"})
-        projected = next(v["projected"] for v in pod["volumes"] if v["name"] == "cnpg-writer-fence")
-        self.assertEqual(projected["defaultMode"], 0o440)
-        self.assertIn({"secret": {"name": "tls-iori-cnpg-operator-fence-signer", "optional": True,
-                                  "items": [{"key": "tls.key", "path": "operator-fence.key"}]}}, projected["sources"])
-        certificate = docs["Certificate", "tls-iori-cnpg-operator-fence-signer"]["spec"]
-        self.assertEqual(certificate["privateKey"], {"algorithm": "Ed25519", "encoding": "PKCS8", "rotationPolicy": "Never"})
-        self.assertEqual(certificate["usages"], ["digital signature"])
-        self.assertEqual(docs["Issuer", "bao-iori-cnpg-operator-fence-signing"]["spec"]["vault"]["path"],
-                         "pki-iori-signing/sign/iori-cnpg-operator-fence-signing")
-        ingress = docs["NetworkPolicy", name]["spec"]["ingress"][-1]
-        self.assertEqual(ingress, {
-            "from": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "prt-cnpg"}},
-                      "podSelector": {"matchLabels": {"app.kubernetes.io/name": "iori-cnpg-qualification-capture",
-                                                       "app.kubernetes.io/instance": PLAN["cnpg"].release}}}],
-            "ports": [{"protocol": "TCP", "port": 20447}],
-        })
+        self.assertFalse(any(v["name"] == "cnpg-writer-fence" for v in pod["volumes"]))
+        self.assertFalse(any(port["port"] == 20447 for rule in docs["NetworkPolicy", name]["spec"]["ingress"]
+                             for port in rule["ports"]))
 
     def test_gateway_oauth_network_path(self):
         iori = self.render("iori", values=self.iori_inputs())

@@ -205,7 +205,7 @@ spec:
             - {name: audit-events, mountPath: /var/log/iori-cnpg-audit/private, readOnly: true}
             - {name: apiserver-cert, mountPath: /etc/kubernetes/pki/apiserver.crt, readOnly: true}
             - {name: audit-policy, mountPath: /etc/kubernetes/iori-registry/cnpg-audit-policy.yaml, readOnly: true}
-            {{- range $path := list "config" "tls" "qualifier" "qualification" "qualification-pins" }}
+            {{- range $path := list "config" "tls" "qualifier" "qualification" "qualification-pins" "writer-fence-pins" }}
             - {name: {{ $path }}, mountPath: {{ printf "%s/%s" $mount $path | quote }}, readOnly: true}
             {{- end }}
       volumes:
@@ -276,6 +276,16 @@ spec:
                     {{- range $peer := list "reader" "verifier" "target-server" "wal-server" }}
                     - {key: {{ $peer }}.spki.sha256, path: {{ $peer }}.spki.sha256}
                     {{- end }}
+        - name: writer-fence-pins
+          projected:
+            defaultMode: 0400
+            sources:
+              - configMap:
+                  name: iori-cnpg-qualification-clients
+                  optional: true
+                  items:
+                    - {key: target-server.spki.sha256, path: target-server.spki.sha256}
+                    - {key: cnpg-operator-fence.ed25519, path: cnpg-operator-fence.ed25519}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -322,10 +332,4 @@ spec:
           podSelector:
             matchLabels: {cnpg.io/cluster: iori-postgres}
       ports: [{protocol: TCP, port: 5432}]
-    - to:
-        - namespaceSelector:
-            matchLabels: {kubernetes.io/metadata.name: prt-openbao}
-          podSelector:
-            matchLabels: {app.kubernetes.io/name: openbao-platform-controller, app.kubernetes.io/instance: openbao-platform-controller}
-      ports: [{protocol: TCP, port: 20447}]
 {{- end }}

@@ -36,11 +36,25 @@ const (
 )
 
 type cnpgKindFenceSnapshot struct {
-	policyUID, bindingUID, canaryUID, serviceUID string
-	writerUID, qualifierUID, ioriNamespaceUID    string
-	writerRoleUID, writerBindingUID              string
-	crdUIDs                                      [3]string
-	revision                                     CNPGWriterGuardRevision
+	protection                                cnpgKindFenceProtection
+	serviceUID                                string
+	writerUID, qualifierUID, ioriNamespaceUID string
+	writerRoleUID, writerBindingUID           string
+	crdUIDs                                   [3]string
+	revision                                  CNPGWriterGuardRevision
+}
+
+func (r cnpgKindFenceReader) confirmActiveSnapshot(ctx context.Context, processStart time.Time, snapshot cnpgKindFenceSnapshot) error {
+	protection, err := r.protection(ctx)
+	if err != nil || protection != snapshot.protection {
+		return fmt.Errorf("CNPG writer fence protection changed during interval confirmation: %w", dborderowner.ErrDenied)
+	}
+	raw, _, err := r.object(ctx, cnpgWriterGuardVWCPath, cnpgVWCVersion, "ValidatingWebhookConfiguration", "", cnpgKindWriterFenceVWC)
+	revision, revisionErr := CNPGWriterGuardVWCRevision(raw)
+	if err != nil || revisionErr != nil || revision != snapshot.revision {
+		return fmt.Errorf("CNPG writer fence webhook changed during interval confirmation: %w", dborderowner.ErrDenied)
+	}
+	return r.confirmProcess(ctx, processStart)
 }
 
 type cnpgKindFenceMetadata struct {

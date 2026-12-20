@@ -201,6 +201,7 @@ var ioriBaseCertificateRoles = [...]string{
 }
 
 var ioriDatabaseAdditionalCertificateRoles = [...]string{
+	databaseOperatorFenceRole,
 	"d5-lease-server",
 	"d5-signer-wal",
 	"iori-controller-cnpg-audit-reader-client",
@@ -242,6 +243,7 @@ func (profile kindPKIProfile) roles() []kindPKIRole {
 	}
 	if profile == databaseKindPKIProfile {
 		roles = append(roles, databaseV2EndpointRoles[:]...)
+		roles = append(roles, databaseOperatorFenceSigningRole)
 		roles = append(roles, kindCNPGNativeAuditPKIRoles[:]...)
 		roles = append(roles, kindPKIRole{name: cnpgTenantServerRole, namespace: "prt-cnpg", authority: "iori-postgres",
 			dns: []string{"iori-*" + cnpgTenantServerSuffix}})

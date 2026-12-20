@@ -40,24 +40,24 @@ func (r CNPGKindRecords) api(ctx context.Context) (*kubernetesAPI, error) {
 
 // OpenBao returns only preinstalled public verification material. The native
 // controller never needs a Vault bearer or an OpenBao signing key.
-func (r CNPGKindRecords) OpenBao(ctx context.Context) (approval, operator, server string, err error) {
+func (r CNPGKindRecords) OpenBao(ctx context.Context) (approval, server string, err error) {
 	api, err := r.api(ctx)
 	if err != nil {
-		return "", "", "", err
+		return "", "", err
 	}
 	values, err := api.readPublicTrust(ctx, databaseV2PublicMap)
 	if err != nil || !values.Immutable {
-		return "", "", "", errors.New("missing sealed database approval key")
+		return "", "", errors.New("missing sealed database approval key")
 	}
 	pins, err := api.readPublicTrust(ctx, databaseV2EndpointMap)
 	if err != nil || !pins.Immutable {
-		return "", "", "", errors.New("missing sealed database platform server identity")
+		return "", "", errors.New("missing sealed database platform server identity")
 	}
-	approval, operator, server = values.Data["approval.ed25519"], pins.Data["cnpg-operator-fence.ed25519"], pins.Data["openbao-platform-database-server.spki.sha256"]
-	if !validCNPGPublicKey(approval) || !validCNPGPublicKey(operator) || approval == operator || !validSPKIHash(server) {
-		return "", "", "", errors.New("invalid independent database platform verification keys")
+	approval, server = values.Data["approval.ed25519"], pins.Data["openbao-platform-database-server.spki.sha256"]
+	if !validCNPGPublicKey(approval) || !validSPKIHash(server) {
+		return "", "", errors.New("invalid database platform verification keys")
 	}
-	return approval, operator, server, nil
+	return approval, server, nil
 }
 
 func validCNPGPublicKey(value string) bool {

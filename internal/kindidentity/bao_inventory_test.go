@@ -77,7 +77,7 @@ func TestBaoChartMatchesSigningRoles(t *testing.T) {
 		inventory["prt-cnpg"].Certificates[name] = role
 	}
 	names := map[string]bool{}
-	for _, role := range slices.Concat(kindPKIRoles[:], kindCNPGNativeAuditPKIRoles[:]) {
+	for _, role := range slices.Concat(kindPKIRoles[:], kindCNPGNativeAuditPKIRoles[:], []kindPKIRole{databaseOperatorFenceSigningRole}) {
 		c, ok := inventory[role.namespace].Certificates[role.name]
 		if !ok || names[role.name] {
 			t.Fatalf("missing or duplicate signer %s/%s", role.namespace, role.name)

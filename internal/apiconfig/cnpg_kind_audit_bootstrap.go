@@ -19,6 +19,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
 	"github.com/PRO-Robotech/iori/internal/kindidentity"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
+	"github.com/PRO-Robotech/iori/internal/walauthority"
 )
 
 const (
@@ -111,9 +112,9 @@ func cnpgKindObservedPin(pair tls.Certificate, uri string, usage x509.ExtKeyUsag
 }
 
 type cnpgKindPublicKeys struct {
-	approval, operator ed25519.PublicKey
-	operatorServer     string
-	signer             ed25519.PrivateKey
+	approval, audit, capture ed25519.PublicKey
+	platformServer           string
+	signer                   ed25519.PrivateKey
 }
 
 func cnpgKindReaderService(timeout time.Duration) (*http.Server, error) {
@@ -130,7 +131,7 @@ func cnpgKindReaderService(timeout time.Duration) (*http.Server, error) {
 
 func loadCNPGKindKeys(ctx context.Context, records kindidentity.CNPGKindRecords, server *http.Server) (cnpgKindPublicKeys, ed25519.PrivateKey, map[string]string, error) {
 	var keys cnpgKindPublicKeys
-	approval, operator, operatorServer, err := records.OpenBao(ctx)
+	approval, platformServer, err := records.OpenBao(ctx)
 	if err != nil {
 		return keys, nil, nil, err
 	}
@@ -138,11 +139,7 @@ func loadCNPGKindKeys(ctx context.Context, records kindidentity.CNPGKindRecords,
 	if err != nil {
 		return keys, nil, nil, err
 	}
-	keys.operator, err = decodeProofKey(operator)
-	if err != nil {
-		return keys, nil, nil, err
-	}
-	keys.operatorServer = operatorServer
+	keys.platformServer = platformServer
 	pins := map[string]string{"approval.ed25519": approval}
 	var cut ed25519.PrivateKey
 	for _, role := range []string{"cut", "lease", "capture"} {
@@ -151,33 +148,35 @@ func loadCNPGKindKeys(ctx context.Context, records kindidentity.CNPGKindRecords,
 			return keys, nil, nil, err
 		}
 		public := private.Public().(ed25519.PublicKey)
-		if public.Equal(keys.operator) || public.Equal(keys.approval) {
+		if public.Equal(keys.approval) {
 			return keys, nil, nil, dborderowner.ErrDenied
 		}
 		switch role {
 		case "cut":
 			cut = private
+			keys.audit = public
 			role = "audit"
 		case "lease":
 			keys.signer = private
 		case "capture":
+			keys.capture = public
 			clear(private)
 		}
 		pins[role+".ed25519"] = base64.RawURLEncoding.EncodeToString(public)
 	}
 	pair := server.TLSConfig.Certificates[0]
 	reader, err := cnpgKindObservedPin(pair, cnpgKindReaderServerURI, x509.ExtKeyUsageServerAuth)
-	if err != nil || pair.Leaf.VerifyHostname("iori-cnpg-qualification-capture.prt-cnpg.svc.cluster.local") != nil || reader == operatorServer {
+	if err != nil || pair.Leaf.VerifyHostname("iori-cnpg-qualification-capture.prt-cnpg.svc.cluster.local") != nil || reader == platformServer {
 		return keys, nil, nil, dborderowner.ErrDenied
 	}
 	pins["reader-server.spki.sha256"] = reader
-	for role, uri := range map[string]string{"target": qualificationCaptureTargetURI, "wal": cnpgKindWriterFenceCaller} {
+	for role, uri := range map[string]string{"target": qualificationCaptureTargetURI, "wal": walauthority.QualificationCaptureURI} {
 		pair, err := loadAdmissionKeyPair(cnpgKindAuditTLS+role+".crt", cnpgKindAuditTLS+role+".key")
 		if err != nil {
 			return keys, nil, nil, err
 		}
 		pin, err := cnpgKindObservedPin(pair, uri, x509.ExtKeyUsageClientAuth)
-		if err != nil || pin == operatorServer {
+		if err != nil || pin == platformServer {
 			return keys, nil, nil, dborderowner.ErrDenied
 		}
 		pins[role+"-client.spki.sha256"] = pin
@@ -221,8 +220,7 @@ func (b cnpgKindAuditBootstrap) open(ctx context.Context) ([]*http.Server, *cnpg
 		return nil, nil, fmt.Errorf("CNPG: read audit coverage identity: %w", err)
 	}
 	a := &cnpgAuditCutAuthority{epoch: k.epoch, webhookName: dbordereffect.CNPGKindWriterFenceWebhook, kind: window, signingKey: cut}
-	a.publication = newCNPGKindPublication(records, b, window.Start, start, pins,
-		base64.RawURLEncoding.EncodeToString(keys.operator), keys.operatorServer)
+	a.publication = newCNPGKindPublication(records, b, window.Start, start, pins, keys.platformServer)
 	a.kindReady = func(ctx context.Context) bool { return k.tenantPKIReady(ctx, tenantPKI) }
 	a.password = &cnpgKindPasswordWriter{peer: k, audit: window}
 	a.guard = &cnpgKindGuardService{open: func(ctx context.Context) (*dbordereffect.CNPGGuardWitness, error) {

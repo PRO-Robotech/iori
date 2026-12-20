@@ -6,6 +6,7 @@
 package apiconfig
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"crypto/x509"
@@ -20,13 +21,15 @@ import (
 	"testing"
 	"time"
 
-	"github.com/PRO-Robotech/iori/internal/ioriclient"
+	"github.com/PRO-Robotech/iori/internal/dbordereffect"
 )
 
 func TestCNPGKindWriterFenceUsesTheInstalledAPIServerEpoch(t *testing.T) {
 	const uid = "13651b25-4f9a-4735-bfd2-c5bd0e12e561"
 	const replacement = "13651b25-4f9a-4735-bfd2-c5bd0e12e562"
-	for _, fail := range []string{"", "wrong kube pin", "mutable caller", "foreign node", "invalid cut", "replaced epoch"} {
+	const peerUID = "13651b25-4f9a-4735-bfd2-c5bd0e12e563"
+	const nodeUID = "13651b25-4f9a-4735-bfd2-c5bd0e12e564"
+	for _, fail := range []string{"", "wrong kube TLS pin", "wrong epoch pin", "mutable caller", "foreign node", "invalid cut", "replaced epoch", "foreign caller UID"} {
 		t.Run(fail, func(t *testing.T) {
 			var serverPin [sha256.Size]byte
 			var origin string
@@ -49,13 +52,13 @@ func TestCNPGKindWriterFenceUsesTheInstalledAPIServerEpoch(t *testing.T) {
 				case cnpgFenceEnrollmentPath + cnpgKindFenceEpochRecord:
 					name = cnpgKindFenceEpochRecord
 					epoch := cnpgKindWriterFenceEpoch{Version: 1, APIServer: cnpgAuditAPIServerFile{Origin: origin, UID: uid,
-						SPKISHA256: hex.EncodeToString(serverPin[:])}, Namespace: cnpgAuditNamespaceFile{InstallationID: "iori-kind",
+						SPKISHA256: hex.EncodeToString(serverPin[:])}, Namespace: cnpgAuditNamespaceFile{InstallationID: "iori-mvp",
 						ClusterID: "iori-kind", Name: "prt-cnpg", UID: uid}, ConfigurationSHA256: hex.EncodeToString(peerPin[:]),
 						CreateWebhookName: "cnpg-create.iori.pro-robotech.io", ProcessStart: start.Format(time.RFC3339Nano),
 						CoveredFrom: start.Add(time.Second).Format(time.RFC3339Nano)}
-					epoch.Node.Name, epoch.Node.UID = "iori-control-plane", uid
+					epoch.Node.Name, epoch.Node.UID = "iori-control-plane", nodeUID
 					switch fail {
-					case "wrong kube pin":
+					case "wrong epoch pin":
 						epoch.APIServer.SPKISHA256 = hex.EncodeToString(peerPin[:])
 					case "foreign node":
 						epoch.Node.Name = "foreign-control-plane"
@@ -71,9 +74,16 @@ func TestCNPGKindWriterFenceUsesTheInstalledAPIServerEpoch(t *testing.T) {
 						t.Error(err)
 					}
 					fields["authority.json"] = string(raw)
+					fields["source.sha256"] = hex.EncodeToString(peerPin[:])
 				case cnpgFenceEnrollmentPath + cnpgKindFencePinsRecord:
 					name = cnpgKindFencePinsRecord
-					fields["wal-client.spki.sha256"] = hex.EncodeToString(peerPin[:])
+					fields = map[string]string{"target-client.spki.sha256": hex.EncodeToString(peerPin[:]),
+						"approval.ed25519": "", "capture.ed25519": "", "audit.ed25519": "", "lease.ed25519": "",
+						"reader-server.spki.sha256": "", "wal-client.spki.sha256": ""}
+					id = peerUID
+					if fail == "foreign caller UID" {
+						id = replacement
+					}
 					immutable = fail != "mutable caller"
 				default:
 					t.Errorf("unexpected fence read %s", r.URL)
@@ -82,18 +92,23 @@ func TestCNPGKindWriterFenceUsesTheInstalledAPIServerEpoch(t *testing.T) {
 				}
 				w.Header().Set("Content-Type", "application/json")
 				_ = json.NewEncoder(w).Encode(map[string]any{"apiVersion": "v1", "kind": "ConfigMap", "immutable": immutable, "data": fields,
-					"metadata": map[string]string{"name": name, "namespace": "prt-cnpg", "uid": id, "resourceVersion": "31"}})
+					"metadata": map[string]any{"name": name, "namespace": "prt-cnpg", "uid": id, "resourceVersion": "31",
+						"labels":      map[string]string{"app.kubernetes.io/managed-by": "Helm"},
+						"annotations": map[string]string{"meta.helm.sh/release-name": "cnpg", "meta.helm.sh/release-namespace": "prt-cnpg"}}})
 			}))
 			defer server.Close()
 			origin, serverPin = server.URL, sha256.Sum256(server.Certificate().RawSubjectPublicKeyInfo)
 			ca := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw})
 			roots := x509.NewCertPool()
 			roots.AddCert(server.Certificate())
-			bootstrap, err := ioriclient.NewSingleExchangeTransport("")
+			kubePin := serverPin
+			if fail == "wrong kube TLS pin" {
+				kubePin = peerPin
+			}
+			transport, err := dbordereffect.NewCNPGKubernetesTransport("/test/roots", roots, kubePin)
 			if err != nil {
 				t.Fatal(err)
 			}
-			bootstrap.TLSClientConfig.RootCAs = roots
 			dir := t.TempDir()
 			token := filepath.Join(dir, "token")
 			if err := os.WriteFile(token, []byte("fixture-token"), 0o600); err != nil {
@@ -103,9 +118,16 @@ func TestCNPGKindWriterFenceUsesTheInstalledAPIServerEpoch(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			authority := cnpgKindWriterFenceAuthority{cfg: cnpgKindWriterFenceAuthorityConfig{origin: origin, kubeCAFile: filepath.Join(dir, "ca"),
-				tokenFile: token, cnpgKindWriterFenceProfile: cnpgKindWriterFenceProfile{Version: 1, InstallationID: "iori-kind", ControlPlaneNode: "iori-control-plane"}},
-				roots: roots, webhookCA: ca, signingKey: private, bootstrap: cnpgKindWriterFenceHTTPClient(bootstrap)}
+			authority := cnpgKindWriterFenceAuthority{
+				profile: cnpgKindWriterFenceProfile{APIServer: cnpgAuditAPIServerFile{Origin: origin, UID: uid, SPKISHA256: hex.EncodeToString(serverPin[:])},
+					ControlPlaneNode: "iori-control-plane", AuditEpochUID: uid, QualificationPublicUID: peerUID},
+				kubeCAFile: "/test/roots", tokenFile: token, kubePin: kubePin,
+				roots: roots, webhookCA: ca, signingKey: private, kube: &http.Client{Transport: transport},
+				confirmInterval: func(context.Context, string, [sha256.Size]byte) (string, time.Time, time.Time, error) {
+					t.Error("enrollment wrote an interval")
+					return "", time.Time{}, time.Time{}, nil
+				},
+			}
 			defer authority.stop()
 			if _, _, err := authority.open(t.Context()); err == nil {
 				t.Fatal("fence bootstrapped before the enrollment arrived")

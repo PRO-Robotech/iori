@@ -201,6 +201,12 @@ prt-iori:
         - iori-api.prt-iori.svc.cluster.local
       uris:
         - spiffe://iori-kind.local/owners/iori-api
+    iori-cnpg-operator-fence-signing:
+      certificateName: tls-iori-cnpg-operator-fence-signer
+      authority: iori-signing
+      commonName: iori-cnpg-operator-fence-signing
+      algorithm: Ed25519
+      persistent: true
     iori-gateway-server:
       certificateName: tls-iori-gateway-server
       authority: backend-servers

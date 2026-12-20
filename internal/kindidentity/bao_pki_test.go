@@ -387,7 +387,7 @@ func kindPKIInstallationFixture(t *testing.T, pkiProfile kindPKIProfile, nativeJ
 		{"openbao-platform-database-server", "prt-openbao", "backend-servers", "", []string{"openbao-platform-controller.prt-openbao.svc.cluster.local"}, []string{"spiffe://iori-kind.local/owners/openbao-platform-database"}},
 		{"openbao-platform-database-client", "prt-openbao", "proxy-client", "", []string{}, []string{"spiffe://iori-kind.local/ns/prt-openbao/sa/openbao-platform-database"}},
 		{"openbao-native-audit-server", "prt-openbao", "backend-servers", "", []string{"openbao-native-audit.prt-openbao.svc.cluster.local"}, []string{"spiffe://iori-kind.local/owners/openbao-native-audit"}},
-		{databaseOperatorFenceRole, "prt-openbao", "iori-signing", databaseOperatorFenceRole, []string{}, []string{}},
+		{databaseOperatorFenceRole, "prt-iori", "iori-signing", databaseOperatorFenceRole, []string{}, []string{}},
 		{"iori-cnpg-audit-reader-server", "prt-cnpg", "backend-servers", "", []string{"iori-cnpg-qualification-capture.prt-cnpg.svc.cluster.local"}, []string{"spiffe://iori-kind.local/owners/iori-cnpg-qualification-capture"}},
 		{"iori-cnpg-audit-lifecycle-server", "prt-cnpg", "backend-servers", "", []string{"iori-cnpg-qualification-capture.prt-cnpg.svc.cluster.local"}, []string{"spiffe://iori-kind.local/owners/iori-cnpg-audit-lifecycle"}},
 		{"iori-cnpg-audit-events-server", "prt-cnpg", "backend-servers", "", []string{"iori-cnpg-qualification-capture.prt-cnpg.svc.cluster.local"}, []string{"spiffe://iori-kind.local/owners/iori-cnpg-audit-events"}},

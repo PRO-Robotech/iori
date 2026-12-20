@@ -87,7 +87,7 @@ func TestBaoCertificateProjection(t *testing.T) {
 	authorities := make(map[string]authority)
 	publisherKey := kindPKITestKey(t)
 	var sharedPublisherClient string
-	for i, role := range kindPKIRoles {
+	for i, role := range append(slices.Clone(kindPKIRoles[:]), databaseOperatorFenceSigningRole) {
 		issuer, exists := authorities[role.authority]
 		if !exists {
 			issuer.key = kindPKITestKey(t)
@@ -390,9 +390,11 @@ func verifyIoriDatabaseProjection(t *testing.T, public map[string]string, full m
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(database) != 5 || len(database[ioriPublicMap]) != 8 || !maps.Equal(database[ioriPublicMap], full[ioriPublicMap]) ||
+	pinsWithoutFence := maps.Clone(database[ioriPublicMap])
+	delete(pinsWithoutFence, databaseOperatorFenceRole+".ed25519")
+	if len(database) != 5 || len(database[ioriPublicMap]) != 9 || !maps.Equal(pinsWithoutFence, full[ioriPublicMap]) ||
 		!maps.Equal(database[projectionPublicMap], full[projectionPublicMap]) {
-		t.Fatal("expected all eight Iori public keys and the same projection pins")
+		t.Fatal("expected all nine Iori public keys and the same projection pins")
 	}
 	block, _ := pem.Decode([]byte(public[databaseAuditClientName+".crt"]))
 	if block == nil || block.Type != "CERTIFICATE" {
@@ -421,6 +423,7 @@ func verifyIoriDatabaseProjection(t *testing.T, public map[string]string, full m
 		"verifier.spki.sha256":      database[d5CertificatePublicMap]["iori-proxy-to-database-metadata-client.spki.sha256"],
 		"target-server.spki.sha256": digest(targetLeaf.RawSubjectPublicKeyInfo),
 		"wal-server.spki.sha256":    database[d5CertificatePublicMap]["iori-proxy-server.spki.sha256"],
+		databaseOperatorFencePublic: database[ioriPublicMap][databaseOperatorFenceRole+".ed25519"],
 	}) || len(full[cnpgCaptureClientsMap]) != 0 {
 		t.Fatal("incorrect CNPG capture public verification profile")
 	}

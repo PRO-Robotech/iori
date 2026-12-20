@@ -22,28 +22,28 @@ const (
 )
 
 type cnpgPublicationRecords interface {
-	OpenBao(context.Context) (string, string, string, error)
+	OpenBao(context.Context) (string, string, error)
 	Seal(context.Context, string, string, map[string]string) error
 }
 
 // The audit service is the sole reconciler of the two public Helm
 // reservations. Its readiness and RPCs consume the last observation only.
 type cnpgKindPublication struct {
-	records          cnpgPublicationRecords
-	bootstrap        cnpgKindAuditBootstrap
-	read             func() (dbordereffect.CNPGKindAuditStart, error)
-	initial          dbordereffect.CNPGKindAuditStart
-	pins             map[string]string
-	operator, server string
-	validUntil       atomic.Pointer[time.Time]
+	records    cnpgPublicationRecords
+	bootstrap  cnpgKindAuditBootstrap
+	read       func() (dbordereffect.CNPGKindAuditStart, error)
+	initial    dbordereffect.CNPGKindAuditStart
+	pins       map[string]string
+	server     string
+	validUntil atomic.Pointer[time.Time]
 }
 
 func newCNPGKindPublication(records cnpgPublicationRecords, bootstrap cnpgKindAuditBootstrap,
 	read func() (dbordereffect.CNPGKindAuditStart, error), initial dbordereffect.CNPGKindAuditStart,
-	pins map[string]string, operator, server string,
+	pins map[string]string, server string,
 ) *cnpgKindPublication {
 	return &cnpgKindPublication{records: records, bootstrap: bootstrap, read: read, initial: initial,
-		pins: maps.Clone(pins), operator: operator, server: server}
+		pins: maps.Clone(pins), server: server}
 }
 
 func (a *cnpgAuditCutAuthority) publicationReady() bool {
@@ -64,8 +64,8 @@ func (p *cnpgKindPublication) reconcile(ctx context.Context) error {
 	if err != nil || current != p.initial || ctx.Err() != nil {
 		return dborderowner.ErrUnavailable
 	}
-	approval, operator, server, err := p.records.OpenBao(ctx)
-	if err != nil || approval != p.pins["approval.ed25519"] || operator != p.operator || server != p.server || ctx.Err() != nil {
+	approval, server, err := p.records.OpenBao(ctx)
+	if err != nil || approval != p.pins["approval.ed25519"] || server != p.server || ctx.Err() != nil {
 		return dborderowner.ErrDenied
 	}
 	body, err := json.Marshal(p.bootstrap.epochRecord(current))

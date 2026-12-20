@@ -56,8 +56,7 @@
 {{- $hex := "^[a-f0-9]{64}$" -}}
 {{- include "iori.databaseOpenBaoV2PublicRecord" (dict "name" "openbao-database-v2-endpoints" "fields"
       (dict "openbao-server.spki.sha256" $hex "openbao-platform-database-server.spki.sha256" $hex
-            "openbao-platform-database-client.spki.sha256" $hex "openbao-native-audit-server.spki.sha256" $hex
-            "cnpg-operator-fence.ed25519" "^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$")) -}}
+            "openbao-platform-database-client.spki.sha256" $hex "openbao-native-audit-server.spki.sha256" $hex)) -}}
 {{- end -}}
 
 {{- define "iori.cnpgMigrationStageEnabled" -}}

@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/PRO-Robotech/corelib/httpbody"
 	"github.com/google/uuid"
 
 	"github.com/PRO-Robotech/iori/internal/dbordereffect"
@@ -338,6 +339,10 @@ func cnpgAuditExactPath(r *http.Request, path string) bool {
 }
 
 func readCNPGNativeAuditPacket(w http.ResponseWriter, r *http.Request, into any) bool {
+	return readBoundedCNPGNativeAuditPacket(w, r, into, assignmentDatabaseAuditLimit)
+}
+
+func readBoundedCNPGNativeAuditPacket(w http.ResponseWriter, r *http.Request, into any, limit int64) bool {
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", http.MethodPost)
 		w.WriteHeader(http.StatusMethodNotAllowed)
@@ -351,11 +356,11 @@ func readCNPGNativeAuditPacket(w http.ResponseWriter, r *http.Request, into any)
 		w.WriteHeader(http.StatusBadRequest)
 		return false
 	}
-	if r.ContentLength > assignmentDatabaseAuditLimit {
+	if httpbody.Cap(w, r, limit) {
 		w.WriteHeader(http.StatusRequestEntityTooLarge)
 		return false
 	}
-	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, assignmentDatabaseAuditLimit))
+	raw, err := io.ReadAll(r.Body)
 	var tooLarge *http.MaxBytesError
 	switch {
 	case errors.As(err, &tooLarge):

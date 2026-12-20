@@ -13,6 +13,7 @@ import (
 )
 
 var kindDatabaseTestRoles = []string{
+	"iori-cnpg-operator-fence-signing",
 	"d5-lease-server",
 	"d5-signer-wal",
 	"iori-controller-cnpg-audit-reader-client",
@@ -42,7 +43,7 @@ func TestIoriDatabaseCertificateProfile(t *testing.T) {
 		want = append(want, "prt-iori/"+name)
 	}
 	want = append(want, "prt-openbao/openbao-platform-database-client", "prt-openbao/openbao-platform-database-server",
-		"prt-openbao/openbao-native-audit-server", "prt-openbao/"+databaseOperatorFenceRole)
+		"prt-openbao/openbao-native-audit-server")
 	want = append(want, "prt-cnpg/iori-cnpg-tenant-server")
 	for _, name := range kindCNPGNativeAuditTestRoles {
 		want = append(want, "prt-cnpg/"+name)

@@ -9,7 +9,7 @@ workloads, credentials and RBAC before container or admission execution.
 """
 
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 from pathlib import Path
 import re
@@ -255,6 +255,39 @@ def upstream_dry_run(doc, pod, stage, container, writes):
             and writes == {"create cert-manager.io/certificaterequests"})
 
 
+def cnpg_fence_canary_is_sealed(docs, doc, pod, permissions):
+    name = "iori-cnpg-writer-fence"
+    canary = name + "-canary"
+    if ((doc.domain, doc.namespace, doc.kind, doc.name) != ("iori", "prt-iori", "Deployment", "iori-api")
+            or pod.get("serviceAccountName") != "iori-api"
+            or [(binding.namespace, rule) for binding, rule in permissions if write_rules(rule)] != [
+                ("prt-cnpg", {"apiGroups": [""], "resources": ["configmaps"],
+                             "resourceNames": [canary], "verbs": ["get", "patch"]}),
+            ]):
+        return False
+    expected = json.loads((FIXTURE["SOURCE"] / "deploy/iori/files/kind/cnpg-writer-fence-policy.json").read_text())
+    constraints = expected["matchConstraints"]
+    deny_canary_update = (
+        "!(request.resource.group == '' && request.resource.resource == 'configmaps' && request.namespace == 'prt-cnpg' && "
+        "request.name == 'iori-cnpg-writer-fence-canary') || request.operation == 'CREATE'"
+    )
+    if (expected.get("failurePolicy") != "Fail" or expected.get("matchConditions") or expected.get("paramKind")
+            or constraints.get("matchPolicy") != "Exact" or constraints.get("excludeResourceRules")
+            or constraints.get("namespaceSelector") or constraints.get("objectSelector")
+            or {"apiGroups": [""], "apiVersions": ["v1"], "operations": ["CREATE", "UPDATE", "DELETE"],
+                "resourceNames": [canary], "resources": ["configmaps"], "scope": "Namespaced"} not in constraints["resourceRules"]
+            or not any(validation.get("expression") == deny_canary_update for validation in expected["validations"])):
+        return False
+    for kind, expected_spec in (("ValidatingAdmissionPolicy", expected),
+                                ("ValidatingAdmissionPolicyBinding", {"policyName": name, "validationActions": ["Audit", "Deny"]})):
+        specs = [item.data.get("spec") for item in docs if (item.domain, item.kind, item.name) == ("iori", kind, name)]
+        if specs != [expected_spec]:
+            return False
+    records = [item.data for item in docs if (item.domain, item.namespace, item.kind, item.name) ==
+               ("iori", "prt-cnpg", "ConfigMap", canary)]
+    return len(records) == 1 and records[0].get("immutable") is True and records[0].get("data") == {"purpose": "writer-fence-canary"}
+
+
 def admitted_kyverno_pod(docs, doc, pod):
     # Model only the checked, unconditional single removal. The Kubernetes
     # evaluator in TestKyvernoPodGuards runs the actual CEL and JSONPatch.
@@ -294,7 +327,13 @@ def ownership_violations(docs):
             pod = admitted_kyverno_pod(docs, doc, pod)
         volumes = {v["name"]: v for v in pod.get("volumes", [])}
         account = pod.get("serviceAccountName", "default")
-        writes = set().union(*(write_rules(rule) for _, rule in access.permissions(doc.namespace, account)))
+        permissions = list(access.permissions(doc.namespace, account))
+        writes = set().union(*(write_rules(rule) for _, rule in permissions))
+        # The role grants a patch of one ConfigMap. The exact Fail/Deny policy
+        # prohibits every persisted UPDATE and DELETE on it for this actor,
+        # including the token used by the existing SQL migration init.
+        if writes and cnpg_fence_canary_is_sealed(docs, doc, pod, permissions):
+            writes = set()
         for stage in ("initContainers", "containers", "ephemeralContainers"):
             for container in pod.get(stage, []):
                 name = f"{doc.location} {stage}/{container['name']}"
@@ -345,8 +384,7 @@ class KindStateOwnershipTests(NATIVE["KindNativeDatabaseRenderTests"]):
         image, registry = fixture["IMAGE"], fixture["REGISTRY"]
         documents = self.server.documents
         if domain == "openbao":
-            extra = {"cnpgWriterFence": {"enabled": True, "installationId": "iori-mvp", "controlPlaneNode": NATIVE["audit"].NODE}} if native else {}
-            self.render_openbao("iori-database" if native else "iori-base", nativeJobs={"enabled": True}, **extra)
+            self.render_openbao("iori-database" if native else "iori-base", nativeJobs={"enabled": True})
             return self.last_render
         if domain == "iori":
             values = self.iori_inputs()
@@ -410,6 +448,8 @@ class KindStateOwnershipTests(NATIVE["KindNativeDatabaseRenderTests"]):
                 for guard in ("iori-kyverno-fresh-install", "iori-kyverno-init-isolation"):
                     stripped = [doc for doc in docs if doc.name != guard]
                     self.assertTrue(any("initContainers/kyverno-pre" in problem for problem in ownership_violations(stripped)))
+                if native:
+                    self.assert_cnpg_canary_ownership(docs)
                 access = RenderedKubernetesAccess(docs)
                 token_rules = [(binding.namespace, rule) for binding, rule in access.permissions("prt-openbao", "openbao-platform-controller")
                                if {TOKEN_REQUEST, "*", "*/token"}.intersection(rule.get("resources", []))
@@ -418,6 +458,21 @@ class KindStateOwnershipTests(NATIVE["KindNativeDatabaseRenderTests"]):
                 expected = [("prt-openbao", {"apiGroups": [""], "resources": [TOKEN_REQUEST],
                                              "resourceNames": ["openbao-platform-controller"], "verbs": ["create"]})] if native else []
                 self.assertEqual(token_rules, expected)
+
+    def assert_cnpg_canary_ownership(self, docs):
+        name = "iori-cnpg-writer-fence"
+        cases = {
+            kind: [doc for doc in docs if (doc.kind, doc.name) != (kind, name)]
+            for kind in ("ValidatingAdmissionPolicy", "ValidatingAdmissionPolicyBinding")
+        }
+        role, = [doc for doc in docs if doc.key == ("Role", "prt-cnpg", name)]
+        rules = [rule | {"resourceNames": ["another-configmap"]} if "patch" in rule["verbs"] else rule for rule in role.data["rules"]]
+        cases["different resource"] = [replace(doc, data=doc.data | {"rules": rules}) if doc is role else doc for doc in docs]
+        for case, changed in cases.items():
+            with self.subTest(canary=case):
+                violations = [problem for problem in ownership_violations(changed) if "prt-iori/Deployment/iori-api " in problem]
+                for container in ("initContainers/iori-migrate", "containers/iori-api"):
+                    self.assertTrue(any(container in problem for problem in violations), violations)
 
     def test_kyverno_registry_helper_isolates_the_api_token(self):
         docs = self.render_release("kyverno", False)

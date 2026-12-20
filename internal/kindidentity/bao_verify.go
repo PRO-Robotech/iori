@@ -224,6 +224,7 @@ func verifiedPublications(ns, profile, rolesSHA256 string, now time.Time, read f
 		}
 	}
 	if ns == "prt-iori" {
+		operator := pins[databaseOperatorFenceRole+".ed25519"]
 		if !validIoriPins(pins) || !validProjectionPins(identities) {
 			return nil, errors.New("invalid pin inventory for Iori")
 		}
@@ -243,12 +244,13 @@ func verifiedPublications(ns, profile, rolesSHA256 string, now time.Time, read f
 				caller := d5Pins["iori-proxy-to-database-metadata-client.spki.sha256"]
 				wal := d5Pins["iori-proxy-server.spki.sha256"]
 				if len(clients) != 1 || !validSPKIHash(clients["reader.spki.sha256"]) || !validSPKIHash(caller) ||
-					!validSPKIHash(qualificationTargetSPKI) || !validSPKIHash(wal) {
+					!validSPKIHash(qualificationTargetSPKI) || !validSPKIHash(wal) || !validCNPGPublicKey(operator) {
 					return nil, errors.New("missing verified CNPG capture peers")
 				}
 				clients["verifier.spki.sha256"] = caller
 				clients["target-server.spki.sha256"] = qualificationTargetSPKI
 				clients["wal-server.spki.sha256"] = wal
+				clients[databaseOperatorFencePublic] = operator
 			}
 		}
 	}
@@ -272,6 +274,9 @@ func validIoriPins(data map[string]string) bool {
 	roles := kindPKIRoles[:]
 	if _, enabled := data[migrationApprovalSigner+".ed25519"]; enabled {
 		roles = append(roles, migrationApprovalSigningRole)
+	}
+	if _, enabled := data[databaseOperatorFenceRole+".ed25519"]; enabled {
+		roles = append(roles, databaseOperatorFenceSigningRole)
 	}
 	for _, role := range roles {
 		if role.namespace != "prt-iori" || role.d5Pin || role.proofCertificate || !(role.ed25519 || role.authority == "proxy-client") {

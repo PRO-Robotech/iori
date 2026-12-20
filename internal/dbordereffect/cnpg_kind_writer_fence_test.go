@@ -54,7 +54,7 @@ func TestCNPGKindWriterFenceSignsFreshCheckedInterval(t *testing.T) {
 }
 
 func TestCNPGKindWriterFenceRefusesIncompleteProtection(t *testing.T) {
-	for _, failure := range []string{"drifted policy", "stale typecheck", "warning", "binding scope", "generic denial",
+	for _, failure := range []string{"drifted policy", "stale typecheck", "warning", "binding scope", "generic denial", "lost interval acknowledgment",
 		"wrong nonce", "successful patch", "canary change", "API restart", "delegated RBAC", "foreign API service", "foreign CRD", "foreign VWC",
 		"wrong API key", "revoked writer"} {
 		t.Run(failure, func(t *testing.T) {
@@ -280,7 +280,14 @@ func cnpgKindWriterFenceFixture(t *testing.T, fail string) (*CNPGKindWriterFence
 	}
 	fence, err := NewCNPGKindWriterFence(CNPGKindWriterFenceConfig{APIServer: server, ProcessStart: start, Namespace: ns, WebhookCA: bytes.TrimSpace(ca),
 		KubernetesCAFile: "/test/roots", KubernetesRoots: roots, Timeout: 4 * time.Second, SigningKey: private,
-		Credentials: func(context.Context) (string, error) { return "fence-token", nil }})
+		Credentials:      func(context.Context) (string, error) { return "fence-token", nil },
+		EnrollmentSHA256: sha256.Sum256([]byte("active enrollment")),
+		ConfirmInterval: func(_ context.Context, installation string, fingerprint [sha256.Size]byte) (string, time.Time, time.Time, error) {
+			if failure := fail == "lost interval acknowledgment"; failure || installation != ns.Scope.InstallationID || fingerprint == ([sha256.Size]byte{}) {
+				return "", time.Time{}, time.Time{}, dborderowner.ErrUnavailable
+			}
+			return uid(699), created, created.Add(2 * time.Minute), nil
+		}})
 	if err != nil {
 		t.Fatal(err)
 	}

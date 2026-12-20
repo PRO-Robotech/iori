@@ -107,6 +107,9 @@ func (config Config) openRuntime(ctx context.Context, owners InstalledAuthoritie
 	if err != nil {
 		return nil, nil, err
 	}
+	if err := config.attachCNPGKindWriterFence(ctx, projection); err != nil {
+		return nil, nil, fmt.Errorf("configure Kind CNPG writer fence: %w", err)
+	}
 	var effectReader *kanameauthority.EffectReader
 	if projection != nil {
 		effectReader, err = kanameauthority.OpenEffectReader(effectPeer)

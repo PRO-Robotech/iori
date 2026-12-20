@@ -23,13 +23,13 @@ func confirmedAuditPublicationFixture() *cnpgKindPublication {
 }
 
 type auditPublicationFixture struct {
-	operator   string
+	server     string
 	failure    error
 	reconciles atomic.Int32
 }
 
-func (f *auditPublicationFixture) OpenBao(context.Context) (string, string, string, error) {
-	return "approval", f.operator, "server", nil
+func (f *auditPublicationFixture) OpenBao(context.Context) (string, string, error) {
+	return "approval", f.server, nil
 }
 
 func (f *auditPublicationFixture) Seal(_ context.Context, epoch, source string, pins map[string]string) error {
@@ -43,10 +43,10 @@ func (f *auditPublicationFixture) Seal(_ context.Context, epoch, source string, 
 func TestCNPGKindPublicationFollowsObservedEpochAndRecovers(t *testing.T) {
 	initial := dbordereffect.CNPGKindAuditStart{Source: [32]byte{1}}
 	current := initial
-	f := &auditPublicationFixture{operator: "operator", failure: errors.New("readback unavailable")}
+	f := &auditPublicationFixture{server: "server", failure: errors.New("readback unavailable")}
 	pins := map[string]string{"approval.ed25519": "approval"}
 	pub := newCNPGKindPublication(f, cnpgKindAuditBootstrap{}, func() (dbordereffect.CNPGKindAuditStart, error) { return current, nil },
-		initial, pins, "operator", "server")
+		initial, pins, "server")
 	pins["approval.ed25519"] = "replaced"
 	a := cnpgAuditCutAuthority{publication: pub}
 	if a.publicationReady() || f.reconciles.Load() != 0 {
@@ -64,11 +64,11 @@ func TestCNPGKindPublicationFollowsObservedEpochAndRecovers(t *testing.T) {
 		t.Fatal("changed epoch accepted")
 	}
 	current = initial
-	f.operator = "changed"
+	f.server = "changed"
 	if pub.step(t.Context()) != cnpgPublicationRetry || a.publicationReady() || f.reconciles.Load() != 2 {
 		t.Fatal("replaced issuer accepted")
 	}
-	f.operator = "operator"
+	f.server = "server"
 	pub.step(t.Context())
 	if !a.publicationReady() || f.reconciles.Load() != 3 {
 		t.Fatal("stable source was not reconciled again")
@@ -90,9 +90,9 @@ func TestCNPGKindPublicationFollowsObservedEpochAndRecovers(t *testing.T) {
 
 func TestCNPGKindPublicationFollowsControllerLifetime(t *testing.T) {
 	initial := dbordereffect.CNPGKindAuditStart{Source: [32]byte{1}}
-	f := &auditPublicationFixture{operator: "operator"}
+	f := &auditPublicationFixture{server: "server"}
 	pub := newCNPGKindPublication(f, cnpgKindAuditBootstrap{}, func() (dbordereffect.CNPGKindAuditStart, error) { return initial, nil },
-		initial, map[string]string{"approval.ed25519": "approval"}, "operator", "server")
+		initial, map[string]string{"approval.ed25519": "approval"}, "server")
 	a := cnpgAuditCutAuthority{publication: pub}
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()

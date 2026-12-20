@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 
+	"github.com/PRO-Robotech/iori/internal/dbordereffect"
 	"github.com/PRO-Robotech/iori/internal/service"
 	"github.com/PRO-Robotech/iori/internal/store"
 	"github.com/PRO-Robotech/iori/internal/vaultgrant"
@@ -17,10 +18,11 @@ import (
 // VaultProjectionAuthorityConfig supplies the dedicated projector listener and
 // its independently installed current IAM reader.
 type VaultProjectionAuthorityConfig struct {
-	Listener        *http.Server
-	Handler         vaultgrant.ProjectionAuthorityHandlerConfig
-	Subjects        vaultgrant.ProjectionSubjectChecker
-	NativeWorkloads *NativeWorkloadProjectionConfig
+	Listener            *http.Server
+	Handler             vaultgrant.ProjectionAuthorityHandlerConfig
+	Subjects            vaultgrant.ProjectionSubjectChecker
+	NativeWorkloads     *NativeWorkloadProjectionConfig
+	CNPGKindWriterFence func(*store.Store) (http.Handler, error)
 }
 
 func (c Config) openVaultProjectionAuthority(repository *store.Store, model vaultgrant.ModelReader, svc *service.Service) (*http.Server, error) {
@@ -69,6 +71,19 @@ func (c Config) openVaultProjectionAuthority(repository *store.Store, model vaul
 		return nil, fmt.Errorf("configure Vault projection authority listener: %w", err)
 	}
 	cfg.Listener.Handler = handler
+	if cfg.CNPGKindWriterFence != nil {
+		fence, err := cfg.CNPGKindWriterFence(repository)
+		if err != nil {
+			return nil, fmt.Errorf("configure Kind CNPG writer fence on the API projection listener: %w", err)
+		}
+		cfg.Listener.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == dbordereffect.CNPGKindWriterFencePath {
+				fence.ServeHTTP(w, r)
+				return
+			}
+			handler.ServeHTTP(w, r)
+		})
+	}
 	return cfg.Listener, nil
 }
 

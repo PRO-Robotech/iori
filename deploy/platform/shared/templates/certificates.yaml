@@ -37,6 +37,9 @@
 {{- if eq $namespace "prt-iori" -}}
   {{- $platformRoles := include "iori.certificates.platformPortalRoles" . | mustFromJson -}}
   {{- $roles = without $roles (first $platformRoles) (last $platformRoles) -}}
+  {{- if not $database -}}
+    {{- $roles = without $roles "iori-cnpg-operator-fence-signing" -}}
+  {{- end -}}
 {{- end -}}
 {{- if $database -}}
   {{- $roles = include "iori.certificates.ioriDatabaseRoles" (dict "root" . "certificates" $profile.certificates) | mustFromJson -}}
@@ -174,7 +177,7 @@ spec:
     size: {{ ternary 2048 256 (eq (default "ECDSA" $certificate.algorithm) "RSA") }}
     {{- end }}
     encoding: PKCS8
-    rotationPolicy: {{ if or $certificate.persistent (and (not $base) (eq $role "iori-proxy-server")) }}Never{{ else }}Always{{ end }}
+    rotationPolicy: {{ if or $certificate.persistent (and (not $base) (eq $role "iori-proxy-server")) (and $database (eq $role "iori-api-server")) }}Never{{ else }}Always{{ end }}
   usages:
     - digital signature
     {{- if $certificate.usage }}

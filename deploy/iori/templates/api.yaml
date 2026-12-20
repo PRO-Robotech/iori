@@ -21,6 +21,7 @@
 {{- $singleReleaseKind := include "iori.singleReleaseKindDatabase" . }}
 {{- $databaseStatus := include "iori.databaseOrderStatusTransport" . | mustFromJson }}
 {{- $databaseMigration := include "iori.apiDatabaseMigrationEnabled" . }}
+{{- $cnpgWriterFence := include "iori.apiCNPGKindWriterFenceEnabled" . }}
 {{- $cliLogin := include "iori.apiCLILogin" . | fromJson }}
 {{- $identity := dict "root" . "cliLogin" $cliLogin }}
 {{- $runtimeKeys := include "iori.apiOpenBaoKeys" $identity | fromJson }}
@@ -214,6 +215,9 @@ spec:
             {{- if $databaseMigration }}
             - {name: database-migration-approval, mountPath: {{ include "iori.apiDatabaseMigrationMount" . }}, readOnly: true}
             {{- end }}
+            {{- if $cnpgWriterFence }}
+            - {name: cnpg-writer-fence, mountPath: /var/run/iori/cnpg-writer-fence, readOnly: true}
+            {{- end }}
             {{- list $agent.mount | toYaml | nindent 12 }}
             {{- if $cliLogin }}
             {{- range $mode := $cliLogin.modes }}
@@ -256,6 +260,9 @@ spec:
         {{- end }}
         {{- if $databaseMigration }}
         {{- include "iori.apiDatabaseMigrationVolume" . | nindent 8 }}
+        {{- end }}
+        {{- if $cnpgWriterFence }}
+        {{- include "iori.apiCNPGKindWriterFenceVolume" . | nindent 8 }}
         {{- end }}
         {{- $agent.volumes | toYaml | nindent 8 }}
         {{- if $singleReleaseKind }}

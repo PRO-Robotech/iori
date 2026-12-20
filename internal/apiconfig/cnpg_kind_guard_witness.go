@@ -5,6 +5,7 @@ package apiconfig
 
 import (
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"time"
 
@@ -146,10 +147,7 @@ func (k *cnpgKindAuditPeer) guardWitness(ctx context.Context, window *dbordereff
 	if err != nil {
 		return nil, err
 	}
-	fence, err := NewCNPGKindWriterFenceReader(AssignmentDatabaseQualificationEndpoint{
-		Owner: ReadOwner{Origin: "https://" + cnpgKindWriterFenceHost + cnpgKindWriterFencePort, PeerURI: cnpgKindWriterFenceServer,
-			TLS: MTLS{CAFile: cnpgKindAuditTLS + "backend-ca.crt", CertificateFile: cnpgKindAuditTLS + "wal.crt", KeyFile: cnpgKindAuditTLS + "wal.key"}},
-		PeerSPKISHA256: keys.operatorServer}, cnpgKindWriterFenceTimeout)
+	operator, fence, err := keys.operatorFence()
 	if err != nil {
 		return nil, err
 	}
@@ -157,7 +155,29 @@ func (k *cnpgKindAuditPeer) guardWitness(ctx context.Context, window *dbordereff
 		Namespace: ns, Writer: writer, Qualifier: qualifier, Profile: profile, APIServer: api, CAFile: kube.CAFile, Timeout: cnpgKindAuditTimeout,
 		VWCName: query.Name, WebhookName: query.WebhookName, Endpoint: dbordereffect.CNPGWriterGuardWebhookEndpoint{
 			ServiceNamespace: "prt-iori", ServiceName: "iori-controller-native-create", ServicePort: 443, CABundleSHA256: bundle},
-		PlanApprovalKey: keys.approval, SigningKey: keys.signer, FencePublicKey: keys.operator,
+		PlanApprovalKey: keys.approval, SigningKey: keys.signer, FencePublicKey: operator,
 		ReadVWC: read, ReadFence: fence, ReadAudit: window.ReadGuardProbeAudit, VerifyNamespace: k.checkActors(writer, qualifier),
 	})
+}
+
+func (keys cnpgKindPublicKeys) operatorFence() (ed25519.PublicKey, dbordereffect.ReadCNPGWriterGuardFence, error) {
+	// The projection API certificate and the operator signer are published
+	// after Helm installs Iori. The earlier CNPG readiness checks can arm the
+	// audit window without reading either of these materials.
+	const operatorPin = "cnpg-operator-fence.ed25519"
+	pins, err := loadProjectedPublicPinValues(cnpgKindAuditRoot+"writer-fence-pins", []string{kindQualificationTargetServerPin, operatorPin})
+	if err != nil || pins[kindQualificationTargetServerPin] == keys.platformServer {
+		return nil, nil, dborderowner.ErrUnavailable
+	}
+	operator, err := decodeProofKey(pins[operatorPin])
+	if err != nil || operator.Equal(keys.approval) || operator.Equal(keys.audit) || operator.Equal(keys.capture) ||
+		operator.Equal(keys.signer.Public()) {
+		return nil, nil, dborderowner.ErrDenied
+	}
+	fence, err := newCNPGKindWriterFenceReader(AssignmentDatabaseQualificationEndpoint{
+		Owner: ReadOwner{Origin: cnpgKindWriterFenceOrigin, PeerURI: cnpgKindWriterFenceServer,
+			TLS: MTLS{CAFile: cnpgKindAuditTLS + "backend-ca.crt", CertificateFile: cnpgKindAuditTLS + "target.crt", KeyFile: cnpgKindAuditTLS + "target.key"}},
+		PeerSPKISHA256: pins[kindQualificationTargetServerPin],
+	})
+	return operator, fence, err
 }

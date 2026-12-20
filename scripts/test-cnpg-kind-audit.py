@@ -138,6 +138,11 @@ class KindCNPGChartTests(fixture.NamespaceChartTests):
         self.assertEqual({item["key"] for item in pins["configMap"]["items"]}, {
             "reader.spki.sha256", "verifier.spki.sha256", "target-server.spki.sha256", "wal-server.spki.sha256",
         })
+        fence_pins, = projections["writer-fence-pins"]
+        self.assertEqual(fence_pins["configMap"], {"name": "iori-cnpg-qualification-clients", "optional": True, "items": [
+            {"key": "target-server.spki.sha256", "path": "target-server.spki.sha256"},
+            {"key": "cnpg-operator-fence.ed25519", "path": "cnpg-operator-fence.ed25519"},
+        ]})
         new_certs = {name for kind, ns, name in set(resources) - set(baseline) if kind == "Certificate" and ns == NAMESPACE}
         self.assertEqual(new_certs, {"tls-iori-cnpg-audit-reader-server", "tls-iori-cnpg-audit-cut-signer", "tls-iori-cnpg-guard-lease-signer"})
         lease = resources["Certificate", NAMESPACE, "tls-iori-cnpg-guard-lease-signer"]["spec"]
@@ -176,7 +181,7 @@ class KindCNPGChartTests(fixture.NamespaceChartTests):
         ])
         policy = resources["NetworkPolicy", NAMESPACE, CAPTURE]["spec"]
         self.assertEqual({port["port"] for rule in policy["ingress"] for port in rule["ports"]}, {18447, 18081})
-        self.assertEqual({port["port"] for rule in policy["egress"] for port in rule["ports"]}, {53, 5432, 6443, 10443, 11443, 20447})
+        self.assertEqual({port["port"] for rule in policy["egress"] for port in rule["ports"]}, {53, 5432, 6443, 10443, 11443})
         self.assertIn({"to": [{"ipBlock": {"cidr": f"{ADDRESS}/32"}}], "ports": [{"protocol": "TCP", "port": 6443}]}, policy["egress"])
         for name in ("iori-cnpg-native-audit-epoch", "iori-cnpg-qualification-public"):
             record = resources["ConfigMap", NAMESPACE, name]

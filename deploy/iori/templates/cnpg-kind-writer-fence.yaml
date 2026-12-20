@@ -10,7 +10,7 @@
 {{- end -}}
 {{- $spec := .Files.Get "files/kind/cnpg-writer-fence-policy.json" | mustFromJson -}}
 {{- $name := "iori-cnpg-writer-fence" -}}
-{{- $reader := dict "kind" "ServiceAccount" "name" "openbao-platform-controller" "namespace" "prt-openbao" -}}
+{{- $reader := dict "kind" "ServiceAccount" "name" "iori-api" "namespace" "prt-iori" -}}
 {{- $canary := "iori-cnpg-writer-fence-canary" -}}
 {{- $metadata := dict "labels" (dict "app.kubernetes.io/managed-by" "Helm") "annotations"
               (dict "meta.helm.sh/release-name" "iori" "meta.helm.sh/release-namespace" "prt-iori") }}

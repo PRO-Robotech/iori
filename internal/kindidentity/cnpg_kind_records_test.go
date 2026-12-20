@@ -33,7 +33,7 @@ func TestCNPGKindRecordsEnrollOnlyIntoEmptyChartReservations(t *testing.T) {
 	public.Data = map[string]string{"approval.ed25519": key("approval")}
 	endpoints := docs[openBaoConfigMaps+databaseV2EndpointMap]
 	endpoints.Immutable = true
-	endpoints.Data = map[string]string{"cnpg-operator-fence.ed25519": key("operator"), "openbao-platform-database-server.spki.sha256": hash("platform")}
+	endpoints.Data = map[string]string{"openbao-platform-database-server.spki.sha256": hash("platform")}
 	var mu sync.Mutex
 	var writes, requests, tokens int
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -65,8 +65,8 @@ func TestCNPGKindRecordsEnrollOnlyIntoEmptyChartReservations(t *testing.T) {
 	}))
 	defer server.Close()
 	api := CNPGKindRecords{Origin: server.URL, Client: server.Client(), Token: func(context.Context) (string, error) { tokens++; return "fixture", nil }}
-	approval, operator, serverPin, err := api.OpenBao(t.Context())
-	if err != nil || approval != key("approval") || operator != key("operator") || serverPin != hash("platform") {
+	approval, serverPin, err := api.OpenBao(t.Context())
+	if err != nil || approval != key("approval") || serverPin != hash("platform") {
 		t.Fatal("lost independent owner pins", err)
 	}
 	if raw, source, err := api.Epoch(t.Context()); err != nil || raw != "" || source != "" {

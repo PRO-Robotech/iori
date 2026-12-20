@@ -1,0 +1,48 @@
+{{- define "iori.apiCNPGKindWriterFenceEnabled" -}}
+{{- $orders := .Values.databaseOrder | default dict -}}
+{{- if and (get $orders "kindWriterFence") (get $orders "nativeRuntime") -}}
+  {{- if not (and (include "iori.kindNativeDatabaseOrders" .) .Values.api.enabled .Values.api.generateRuntimeKeys
+                  .Values.vaultProjection.enabled (eq .Release.Namespace "prt-iori") (eq .Release.Name "iori")) -}}
+    {{- fail "Kind CNPG writer fence requires the native database profile and the central API projection" -}}
+  {{- end -}}
+  true
+{{- end -}}
+{{- end -}}
+
+{{- define "iori.apiCNPGKindWriterFenceProfile" -}}
+{{- $epoch := include "iori.kindNativeDatabasePublic" "iori-cnpg-native-audit-epoch" | mustFromJson -}}
+{{- $public := include "iori.kindNativeDatabasePublic" "iori-cnpg-qualification-public" | mustFromJson -}}
+{{- $body := required "missing CNPG authority.json" (get $epoch.data "authority.json") | mustFromJson -}}
+{{- $api := get $body "apiServer" -}}
+{{- $node := dig "node" "name" "" $body -}}
+{{- $uid := `^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$` -}}
+{{- if not (and (eq $api.origin .Values.databaseOrder.nativeEnrollment.kubernetes.origin)
+                (eq $api.spkiSha256 .Values.databaseOrder.nativeEnrollment.kubernetes.serverSpkiSha256)
+                (regexMatch `^[a-z0-9]([a-z0-9-]{0,47}[a-z0-9])?-control-plane$` $node)
+                (regexMatch $uid $epoch.metadata.uid) (regexMatch $uid $public.metadata.uid)
+                (ne $epoch.metadata.uid $public.metadata.uid)) -}}
+  {{- fail "Kind CNPG writer fence requires the same audit epoch and Kubernetes API as the qualification profile" -}}
+{{- end -}}
+{{- dict "apiServer" $api "controlPlaneNode" $node "auditEpochUid" $epoch.metadata.uid
+         "qualificationPublicUid" $public.metadata.uid | mustToJson -}}
+{{- end -}}
+
+{{- define "iori.apiCNPGKindWriterFenceVolume" -}}
+- name: cnpg-writer-fence
+  projected:
+    defaultMode: 288
+    sources:
+      - configMap:
+          name: kube-root-ca.crt
+          items: [{key: ca.crt, path: kube-ca.crt}]
+      - configMap:
+          name: trust-native-admission-server
+          items: [{key: ca.crt, path: webhook-ca.crt}]
+      - configMap:
+          name: iori-certificates-public
+          items: [{key: iori-cnpg-operator-fence-signing.ed25519, path: operator-fence.ed25519}]
+      - secret:
+          name: tls-iori-cnpg-operator-fence-signer
+          items: [{key: tls.key, path: operator-fence.key}]
+      - serviceAccountToken: {expirationSeconds: 600, path: token}
+{{- end -}}

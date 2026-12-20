@@ -29,6 +29,7 @@ type Config struct {
 	Ops                      OpsListener                     `json:"ops"`
 	Maintenance              *MaintenanceConfig              `json:"maintenance,omitempty"`
 	VaultProjectionAuthority *VaultProjectionAuthorityConfig `json:"vaultProjectionAuthority,omitempty"`
+	CNPGKindWriterFence      *cnpgKindWriterFenceProfile     `json:"cnpgKindWriterFence,omitempty"`
 	ShutdownTimeout          Duration                        `json:"shutdownTimeout"`
 	Database                 Database                        `json:"database"`
 	PreconditionKeys         KeyRing                         `json:"preconditionKeys"`

@@ -74,7 +74,6 @@ template {
 {{- $migrationStage := and $databaseV2 $nativeJobs -}}
 {{- $migrationPort := 21444 -}}
 {{- $migrationMount := "/var/run/iori/cnpg-migration-stage" -}}
-{{- $writerFence := include "iori.platform.openbao.cnpgWriterFence" . | mustFromJson -}}
 {{- $apiBackend := include "iori.platform.openbao.controlPlaneBackend" $name | mustFromJson -}}
 {{- $consumerTrust := keys (include "iori.trust.distribution" . | mustFromJson) | sortAlpha -}}
 {{- $namespace := "prt-openbao" -}}
@@ -262,9 +261,6 @@ spec:
             {{- if $migrationStage }}
             - {name: migration-stage, containerPort: {{ $migrationPort }}, protocol: TCP}
             {{- end }}
-            {{- if $writerFence }}
-            - {name: cnpg-fence, containerPort: 20447, protocol: TCP}
-            {{- end }}
           readinessProbe:
             httpGet:
               path: /readyz
@@ -293,9 +289,6 @@ spec:
             {{- if $migrationStage }}
             - {name: IORI_CNPG_MIGRATION_STAGE_PROFILE, value: {{ printf "%s/profile.json" $migrationMount | quote }}}
             {{- end }}
-            {{- if $writerFence }}
-            - {name: IORI_CNPG_WRITER_FENCE_PROFILE, value: /var/run/iori/cnpg-writer-fence/profile.json}
-            {{- end }}
             - name: IORI_CONTROLLER_POD_NAME
               valueFrom: {fieldRef: {fieldPath: metadata.name}}
             - name: IORI_CONTROLLER_POD_UID
@@ -320,9 +313,6 @@ spec:
             - {name: database-pki-auth, mountPath: /var/run/iori/bao-database-pki-auth, readOnly: true}
             {{- if $migrationStage }}
             - {name: migration-stage, mountPath: {{ $migrationMount | quote }}, readOnly: true}
-            {{- end }}
-            {{- if $writerFence }}
-            - {name: cnpg-writer-fence, mountPath: /var/run/iori/cnpg-writer-fence, readOnly: true}
             {{- end }}
             {{- if $databaseV2 }}
             - {name: database-v2, mountPath: /var/run/iori/database-v2, readOnly: true}
@@ -353,23 +343,6 @@ spec:
                   items: [{key: tls.crt, path: postgres-client.crt}, {key: tls.key, path: postgres-client.key}]
               - serviceAccountToken: {audience: "iori://kind/iori-db-migration-stage-issuer", expirationSeconds: 600, path: issuer-token}
               - serviceAccountToken: {audience: "iori://kind/iori-db-migration-stage-reader", expirationSeconds: 600, path: reader-token}
-        {{- end }}
-        {{- if $writerFence }}
-        - name: cnpg-writer-fence
-          projected:
-            defaultMode: 0440
-            sources:
-              - configMap:
-                  name: openbao-cnpg-writer-fence
-                  items: [{key: profile.json, path: profile.json}]
-              - configMap:
-                  name: trust-native-admission-server
-                  optional: true
-                  items: [{key: ca.crt, path: webhook-ca.crt}]
-              - secret:
-                  name: tls-iori-cnpg-operator-fence-signer
-                  optional: true
-                  items: [{key: tls.key, path: operator-fence.key}]
         {{- end }}
         {{- if $databaseV2 }}
         - name: database-v2-agent-auth
@@ -564,9 +537,6 @@ spec:
     {{- if $migrationStage }}
     - {name: migration-stage, port: {{ $migrationPort }}, targetPort: migration-stage, protocol: TCP}
     {{- end }}
-    {{- if $writerFence }}
-    - {name: cnpg-fence, port: 20447, targetPort: cnpg-fence, protocol: TCP}
-    {{- end }}
 {{- end }}
 ---
 apiVersion: networking.k8s.io/v1
@@ -593,14 +563,6 @@ spec:
           podSelector:
             matchLabels: {app.kubernetes.io/name: iori-proxy, app.kubernetes.io/instance: iori-proxy}
       ports: [{protocol: TCP, port: {{ $migrationPort }}}]
-    {{- end }}
-    {{- if $writerFence }}
-    - from:
-        - namespaceSelector:
-            matchLabels: {kubernetes.io/metadata.name: prt-cnpg}
-          podSelector:
-            matchLabels: {app.kubernetes.io/name: iori-cnpg-qualification-capture, app.kubernetes.io/instance: cnpg}
-      ports: [{protocol: TCP, port: 20447}]
     {{- end }}
   {{- else }}
   ingress: []

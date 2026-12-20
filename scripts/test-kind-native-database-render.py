@@ -67,7 +67,8 @@ class KindNativeDatabaseRenderTests(audit.KindCNPGChartTests):
                         "cut.ed25519": proof_key("cut"), "reader-server.spki.sha256": pin("capture-server"),
                         "audit.ed25519": proof_key("control-plane-audit"), "lease.ed25519": proof_key("writer-guard-lease"),
                         "wal-client.spki.sha256": pin("capture-wal"), "target-client.spki.sha256": pin("capture-target")}
-        self.publish("prt-cnpg", "cnpg", "iori-cnpg-qualification-public", verification)
+        pins = self.publish("prt-cnpg", "cnpg", "iori-cnpg-qualification-public", verification)
+        pins["metadata"]["uid"] = "d4262515-4053-4edb-a07f-94d60d68fba8"
         return authority, verification, actor_uid, profile_uid, cnpg["ConfigMap", "iori-cnpg-qualification-sql"]["data"]
 
     def install_server_ca(self, cnpg, public):
@@ -114,7 +115,6 @@ class KindNativeDatabaseRenderTests(audit.KindCNPGChartTests):
         endpoints = {f"{role}.spki.sha256": pin(role) for role in (
             "openbao-server", "openbao-platform-database-client", "openbao-platform-database-server", "openbao-native-audit-server",
         )}
-        endpoints["cnpg-operator-fence.ed25519"] = proof_key("operator-fence")
         self.publish("prt-openbao", "openbao", "openbao-database-v2-endpoints", endpoints)
         public = {f"{role}.ed25519": proof_key(role) for role in (
             "issuance", "grant", "enrollment-lease", "permit", "outcome", "resources", "publication", "admission", "approval", "close",
@@ -123,6 +123,44 @@ class KindNativeDatabaseRenderTests(audit.KindCNPGChartTests):
             **public, "auditEpoch": "2b304cd8-53f6-46c2-97c5-d03e711151b7", "auditEpochHmac": "hmac-sha256:" + pin("openbao-epoch"),
         })
         return public
+
+    def test_cnpg_writer_fence_runs_on_the_existing_api_projection(self):
+        values = self.iori_inputs()
+        values["databaseOrder"] = {"nativeRuntime": True, "managedQualification": True}
+        epoch, *_ = self.install_cnpg()
+        self.install_openbao()
+        inactive = self.render_database_qualification(values)
+        values["databaseOrder"]["kindWriterFence"] = True
+        active = self.render_database_qualification(values)
+        self.assertEqual({key for key in active if key[0] in ("Deployment", "Job", "Pod", "Service")},
+                         {key for key in inactive if key[0] in ("Deployment", "Job", "Pod", "Service")})
+        deployment = active["Deployment", "iori-api"]["spec"]
+        self.assertEqual(deployment["replicas"], 2)
+        pod = deployment["template"]["spec"]
+        self.assertEqual(pod["serviceAccountName"], "iori-api")
+        self.assertEqual([c["name"] for c in pod["containers"] + pod.get("initContainers", [])
+                          if any(m["name"] == "cnpg-writer-fence" for m in c.get("volumeMounts", []))], ["iori-api"])
+        projected, = [volume["projected"] for volume in pod["volumes"] if volume["name"] == "cnpg-writer-fence"]
+        self.assertEqual([s["secret"] for s in projected["sources"] if "secret" in s], [
+            {"name": "tls-iori-cnpg-operator-fence-signer", "items": [{"key": "tls.key", "path": "operator-fence.key"}]},
+        ])
+        self.assertIn("apiServer", json.loads(epoch["data"]["authority.json"]))
+        config = json.loads(active["ConfigMap", "iori-api-config"]["data"]["config.json"])
+        body = json.loads(epoch["data"]["authority.json"])
+        self.assertNotIn("cnpgKindWriterFence", json.loads(inactive["ConfigMap", "iori-api-config"]["data"]["config.json"]))
+        self.assertEqual(config["cnpgKindWriterFence"], {
+            "apiServer": body["apiServer"], "controlPlaneNode": body["node"]["name"],
+            "auditEpochUid": epoch["metadata"]["uid"], "qualificationPublicUid": "d4262515-4053-4edb-a07f-94d60d68fba8",
+        })
+        fence = "iori-cnpg-writer-fence"
+        self.assertEqual(active["ClusterRoleBinding", fence]["subjects"],
+                         [{"kind": "ServiceAccount", "name": "iori-api", "namespace": "prt-iori"}])
+        self.assertEqual([rule for rule in active["Role", fence]["rules"] if "patch" in rule["verbs"]], [
+            {"apiGroups": [""], "resources": ["configmaps"], "resourceNames": [fence + "-canary"], "verbs": ["get", "patch"]},
+        ])
+        certificate = active["Certificate", "tls-iori-cnpg-operator-fence-signer"]["spec"]
+        self.assertEqual(certificate["privateKey"], {"algorithm": "Ed25519", "encoding": "PKCS8", "rotationPolicy": "Never"})
+        self.assertEqual(certificate["issuerRef"]["name"], "bao-iori-cnpg-operator-fence-signing")
 
     def test_kind_native_database_owner_profiles(self):
         capture_key = "ConfigMap", "iori-cnpg-qualification-runtime"
@@ -295,4 +333,5 @@ class KindNativeDatabaseRenderTests(audit.KindCNPGChartTests):
 
 
 if __name__ == "__main__":
-    unittest.main(defaultTest="KindNativeDatabaseRenderTests.test_kind_native_database_owner_profiles")
+    unittest.main(defaultTest=["KindNativeDatabaseRenderTests.test_kind_native_database_owner_profiles",
+                               "KindNativeDatabaseRenderTests.test_cnpg_writer_fence_runs_on_the_existing_api_projection"])
