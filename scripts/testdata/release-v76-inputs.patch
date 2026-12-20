@@ -1196,7 +1196,7 @@ index e5b44072f072b0890f9327d237d4524c162bbd29..07054c0f714c5fbf0fdc6cc19b710bc4
 +{{- end }}
  {{- end -}}
 diff --git a/deploy/iori/tests/accept_openbao_kind.py b/deploy/iori/tests/accept_openbao_kind.py
-index e2c4ecf08f77d1633978ca812712f68631735ba7..4e8cc7c6edb8234ce5dfcac317a25ef9525a71eb 100644
+index e2c4ecf08f77d1633978ca812712f68631735ba7..9eed6c2e1e07833370b8c1ca83825cc5bbf38cf9 100644
 --- a/deploy/iori/tests/accept_openbao_kind.py
 +++ b/deploy/iori/tests/accept_openbao_kind.py
 @@ -11,7 +11,7 @@ The browser simulation uses verified HTTPS over local port-forwards.
@@ -1398,10 +1398,12 @@ index e2c4ecf08f77d1633978ca812712f68631735ba7..4e8cc7c6edb8234ce5dfcac317a25ef9
  def certificate_bindings_digest(items):
      records = []
      for obj in items:
-@@ -1307,6 +1465,9 @@ MANAGED_HTTPS_CONDITION_REASONS = frozenset({
+@@ -1306,7 +1464,10 @@ MANAGED_HTTPS_CONDITION_REASONS = frozenset({
+     "IncorrectIssuer", "SecretMismatch", "InvalidCertificate", "InvalidRequest", "Expired",
  })
  MANAGED_HTTPS_VAULT_CODE = re.compile(r"\b(?:HTTP(?: status)? |Code: )(400|401|403|404|429|500|502|503|504)\b")
- ACCEPTANCE_SCENARIOS = ("worker", "web", "promote", "catalog", "account-replay", "web-update", "revocation")
+-ACCEPTANCE_SCENARIOS = ("worker", "web", "promote", "catalog", "account-replay", "web-update", "revocation")
++ACCEPTANCE_SCENARIOS = ("worker", "web", "promote", "catalog", "account-replay", "web-update", "revocation", "database")
 +ADMIN_AUTH_CONTEXT_SCENARIO = "admin-auth-context"
 +ENV_GRANT_SCENARIO = "env-grant"
 +DATABASE_SCENARIO = "database"
@@ -1512,7 +1514,7 @@ index e2c4ecf08f77d1633978ca812712f68631735ba7..4e8cc7c6edb8234ce5dfcac317a25ef9
          self.kubectl = ("kubectl", "--context", context)
          self.registry = registry
          self.phase("verify the isolated Kind context")
-@@ -2808,9 +3022,13 @@ class Acceptance:
+@@ -2808,29 +3022,41 @@ class Acceptance:
                      self.phase("run acceptance scenario " + current)
                  if current == "account-replay":
                      self.account_replay(attach, browser_settings)
@@ -1527,7 +1529,12 @@ index e2c4ecf08f77d1633978ca812712f68631735ba7..4e8cc7c6edb8234ce5dfcac317a25ef9
                      self.verify_certificate_inventory((*managed_https_routes, *self.confirmed_managed_https_routes))
                  if scenario == "all":
                      self.phase("verify continuous admission controller readiness after " + current)
-@@ -2822,15 +3040,23 @@ class Acceptance:
+                     admission_readiness(self, controller)
+         if scenario == "all":
+-            self.phase("verify admission TLS and controller readiness after all seven scenarios")
++            self.phase("verify admission TLS and controller readiness after all eight scenarios")
+             verify_admission_transport(self)
+             admission_readiness(self, controller)
          print("PASS OpenBao Kind acceptance", flush=True)
 
      def verify_certificate_inventory(self, managed_https_routes):
@@ -2214,8 +2221,8 @@ index e2c4ecf08f77d1633978ca812712f68631735ba7..4e8cc7c6edb8234ce5dfcac317a25ef9
      parser.add_argument("--registry", required=True, help="bootstrap registry IPv4:port hosting the pinned Alpine image")
 -    parser.add_argument("--scenario", choices=(*ACCEPTANCE_SCENARIOS, "all"),
 -                        default="worker", help="one synthetic user trial, or all seven standard trials in installation order")
-+    parser.add_argument("--scenario", choices=(*ACCEPTANCE_SCENARIOS, ADMIN_AUTH_CONTEXT_SCENARIO, ENV_GRANT_SCENARIO, DATABASE_SCENARIO, "all"),
-+                        default="worker", help="one trial, or all seven standard trials in installation order")
++    parser.add_argument("--scenario", choices=(*ACCEPTANCE_SCENARIOS, ADMIN_AUTH_CONTEXT_SCENARIO, ENV_GRANT_SCENARIO, "all"),
++                        default="worker", help="one trial, or all eight standard trials in installation order")
      parser.add_argument("--managed-https-route", action="append", default=[],
                          metavar="ACCOUNT/PROJECT/APPLICATION/ENVIRONMENT",
                          help="explicitly expected existing Kind managed HTTPS route, repeatable")
@@ -2249,7 +2256,7 @@ index 10d178d3c2a51319459bb99f66704d1a7adc4551..88e20710afeb9d833b51de40630b9d37
          component_subjects = {subject for subject, _ in fixture.POSTGRES_COMPONENT_LOGINS.values()}
          component_logins = {user for _, users in fixture.POSTGRES_COMPONENT_LOGINS.values() for user in users}
 diff --git a/deploy/iori/tests/test_accept_openbao_kind.py b/deploy/iori/tests/test_accept_openbao_kind.py
-index 22972d2f52a33174937812c14eb23434bfc992c7..661ffae8853a676dbace95a3f481b4e5fe156df6 100644
+index 22972d2f52a33174937812c14eb23434bfc992c7..61de11786dbeb317eff3a93a2e7c2d43d8a7b4f6 100644
 --- a/deploy/iori/tests/test_accept_openbao_kind.py
 +++ b/deploy/iori/tests/test_accept_openbao_kind.py
 @@ -843,6 +843,169 @@ class CarrierReceiptTest(unittest.TestCase):
@@ -2707,6 +2714,15 @@ index 22972d2f52a33174937812c14eb23434bfc992c7..661ffae8853a676dbace95a3f481b4e5
              call.public_gateway(runner),
              call.admission(runner),
              call.issuer_admission(runner),
+@@ -5027,7 +5384,7 @@ class AcceptanceInputTest(unittest.TestCase):
+             with self.assertRaises(acceptance.AcceptanceFailure):
+                 acceptance.admission_readiness(runner, baseline)
+
+-    def test_all_runs_seven_scenarios_and_rechecks_only_confirmed_routes_between_them(self):
++    def test_all_runs_eight_scenarios_and_rechecks_only_confirmed_routes_between_them(self):
+         def address(number):
+             suffix = str(number) * 17
+             return "/".join(prefix + suffix for prefix in ("acc", "prj", "iap-", "ien-"))
 @@ -5052,6 +5409,8 @@ class AcceptanceInputTest(unittest.TestCase):
                  runner.confirmed_managed_https_routes[scope] = "verified hostname"
          runner.deploy_as_fresh_user = Mock(side_effect=trial)
@@ -2716,21 +2732,32 @@ index 22972d2f52a33174937812c14eb23434bfc992c7..661ffae8853a676dbace95a3f481b4e5
          releases = [{"namespace": ns, "name": name, "status": "deployed", "revision": 1}
                      for ns, names in acceptance.RELEASES.items() for name in names]
          with (redirect_stdout(io.StringIO()),
-@@ -5075,6 +5434,55 @@ class AcceptanceInputTest(unittest.TestCase):
+@@ -5065,7 +5424,7 @@ class AcceptanceInputTest(unittest.TestCase):
+               patch.object(acceptance, "port_forward", side_effect=[nullcontext(port) for port in (1234, 48123, 443, 9096)])):
+             runner.run(*parsed[:4], (prior,))
+         self.assertEqual(admission.call_args_list, [call(runner), call(runner)])
+-        self.assertEqual(readiness.call_args_list, [call(runner)] + [call(runner, readiness.return_value)] * 8)
++        self.assertEqual(readiness.call_args_list, [call(runner)] + [call(runner, readiness.return_value)] * 9)
+         self.assertEqual(events, [
+             ("inventory", (prior,)), ("scenario", "worker"), ("inventory", (prior,)),
+             ("scenario", "web"), ("inventory", (prior, web)),
+@@ -5074,7 +5433,57 @@ class AcceptanceInputTest(unittest.TestCase):
+             ("scenario", "account-replay"), ("inventory", (prior, web, left, right)),
              ("scenario", "web-update"), ("inventory", (prior, web, left, right, update)),
              ("scenario", "revocation"), ("inventory", (prior, web, left, right, update)),
++            ("scenario", "database"), ("inventory", (prior, web, left, right, update)),
          ])
 +        runner.admin_auth_context.assert_not_called()
 +        runner.env_grant.assert_not_called()
 +
-+    def test_database_scenario_is_opt_in(self):
++    def test_database_scenario_can_be_selected_individually(self):
 +        argv = ["accept_openbao_kind.py", "--context", "kind-isolated", "--package", "/fixture",
 +                "--registry", "192.0.2.1:5050", "--scenario", "database"]
 +        with (patch.object(Path, "is_file", return_value=True), patch.object(os, "access", return_value=True),
 +              patch.object(sys, "argv", argv)):
 +            parsed = acceptance.arguments()
 +        self.assertEqual(parsed[3:], ("database", ()))
-+        self.assertNotIn("database", acceptance.ACCEPTANCE_SCENARIOS)
++        self.assertEqual(acceptance.ACCEPTANCE_SCENARIOS[-1], "database")
 +
 +    def test_environment_grant_scenario_is_opt_in(self):
 +        argv = ["accept_openbao_kind.py", "--context", "kind-isolated", "--package", "/fixture",
@@ -4061,7 +4088,7 @@ index 6a679634e25d973a627f963a5961aae45472f01c..b68c18d8d6915c53ea871b10f1c98c9e
  `status` без `--watch` запрашивает один снимок. При временном ограничении частоты действуют те же правила повтора GET по `Retry-After`. При опущенном номере он показывает текущую декларацию, включая `spec_absent` с ревизией `"0"`. В режиме `--watch` CLI сначала закрепляет целевой номер. Если номер опущен и декларации ещё нет, команда выводит `spec_absent` и завершает ожидание с кодом 1. Числовое ожидание сохраняет свой номер. Более новая желаемая ревизия даёт `superseded`. Конечный отказ и подтверждённый ранее отказ с `stale / attempt_failed` завершают попытку. `stale / wait` оставляет ожидание до дедлайна либо нового факта.
 
 diff --git a/docs/deployment/openbao-kind.md b/docs/deployment/openbao-kind.md
-index 13e6a3f4edf0ca8bbcae76f571b3fd1e67b7d2a4..5d46b8c796897096f13418a5b722cbd5c0a4b9b1 100644
+index 13e6a3f4edf0ca8bbcae76f571b3fd1e67b7d2a4..a16126bbc54c5a513b46bf087a854aa3b06bab6a 100644
 --- a/docs/deployment/openbao-kind.md
 +++ b/docs/deployment/openbao-kind.md
 @@ -124,15 +124,15 @@ IORI_WAL_IMAGE=docker.io/prorobotech/iori-wal-owner@sha256:c6a84da64e02de53f7874
@@ -4098,7 +4125,7 @@ index 13e6a3f4edf0ca8bbcae76f571b3fd1e67b7d2a4..5d46b8c796897096f13418a5b722cbd5
 
  ### Имена и границы доступа
 
-@@ -240,6 +240,8 @@ python3 -IB "$IORI_PACKAGE/scripts/verify-kind-pki.py" --context kind-iori-rollo
+@@ -240,13 +240,15 @@ python3 -IB "$IORI_PACKAGE/scripts/verify-kind-pki.py" --context kind-iori-rollo
 
  Проверка начинает с локального файла `bin/iori` и Pod `iori-admin-0`. Она сверяет контрольную сумму CLI, исходную ревизию, UID владельца Pod и фактические digest обоих контейнеров с пакетом. В `worker` участник последовательно передаёт ссылки из `get accounts -o name` в списки проектов, приложений и окружений. Полученная ссылка `env/ENV_ID` должна подходить для `describe` и чтения ревизий. Инструкция для [повторения в интерактивной консоли](cli.md#работа-через-iori-admin-0) использует те же команды. Длительная нагрузка и пиковый прогон ждут отдельного подтверждения владельца после личной проверки удобства.
 
@@ -4107,18 +4134,20 @@ index 13e6a3f4edf0ca8bbcae76f571b3fd1e67b7d2a4..5d46b8c796897096f13418a5b722cbd5
  После установки сохраните текущий контекст этого Kind. До регистрации приёмка сверяет digest служебного образа из `release.json`, параметры издателя и квитанцию `prt-zot/iori-launch-publisher`. У worker при первом запуске, подключении значений, масштабировании и откате проверяются единственный init-контейнер `iori-launch-init`, адрес образа, фактический `imageID`, аргументы, монтирования и код завершения. Две проекции одного ServiceAccount с различными аудиториями доступны только этому init-контейнеру. `IORI_PACKAGE` указывает на корень того же распакованного пакета. Порт 48123 локального компьютера нужен для обратного вызова OAuth. Требуются Linux, Python 3.10+, Helm и kubectl. Проверка запускается без прав на изменение конфигурации стенда. Ей нужны чтение статуса релизов, публичных ConfigMap, Deployment, установочных Job, Pod и вывода тестового контейнера, а также перенаправление портов на loopback. Доступ к истории Helm выдавайте только оператору приёмки. Сценарий создаёт нового пользователя и тестовые ресурсы через опубликованные API. Данные остаются в изолированном кластере.
 
  ```sh
-@@ -317,7 +319,15 @@ python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" --context ki
+ python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" --context kind-iori-rollout --package "$IORI_PACKAGE" --registry "$IORI_BOOTSTRAP_REGISTRY" --scenario all
+ ```
+
+-Начиная с формата поставки v62, режим `all` выполняет по порядку `worker`, `web`, `promote`, `catalog`, `account-replay`, `web-update` и `revocation`. Каждая проверка начинает работу с новым пользователем. Между ними процесс хранит только публичные адреса подтверждённых web-приложений, чтобы каждый раз проверять полный перечень сертификатов. Для отдельного запуска вместо `all` выберите один сценарий и передайте `--managed-https-route ACCOUNT/PROJECT/APPLICATION/ENVIRONMENT` для каждой уже созданной пары. На чистом стенде этот параметр не нужен.
++В поставке v77 режим `all` выполняет по порядку `worker`, `web`, `promote`, `catalog`, `account-replay`, `web-update`, `revocation` и `database`. Каждая проверка начинает работу с новым пользователем. Между ними процесс хранит только публичные адреса подтверждённых web-приложений, чтобы каждый раз проверять полный перечень сертификатов. Для отдельного запуска вместо `all` выберите один сценарий и передайте `--managed-https-route ACCOUNT/PROJECT/APPLICATION/ENVIRONMENT` для каждой уже созданной пары. На чистом стенде этот параметр не нужен.
+
+ В сценарии `worker` из текущего дерева новый пользователь сверяет три входа, находит личный аккаунт и создаёт отдельный проект `iori-worker-smoke`. Проверяются чтение `project status`, повтор с исходным журналом и отсутствие второго проекта. Затем приёмка по ID сверяет выдачи читателю регистрации и контроллеру, запускает приложение в новом проекте и проверяет `get apps`, `get envs` и `describe env` на той же готовой ревизии. Порядок для самостоятельной проверки приведён в [руководстве консоли](cli.md#работа-через-iori-admin-0). Исполняйте приёмку из проверяемого комплекта. Ранее собранные архивы сохраняют свои сценарии.
+
+@@ -317,7 +319,9 @@ python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" --context ki
 
  Контроллер OpenBao проверяет обе родительские роли в `iori-databases` при помощи двух собственных коротких сессий. Он сверяет обе политики и привязки Kubernetes Auth. На этом этапе дочерние пространства пользовательских БД ещё не нужны. Результаты аудита не содержат JWT или токены OpenBao.
 
 -Штатный профиль Kind всё ещё задаёт `references.databases.emptyCatalog: true`. Положительный результат `--scenario all` подтверждает перечисленные выше семь сценариев. Заказ базы и подключение приложения к ней требуют отдельной проверки после подключения провайдера.
-+В профиле Kind поставки v77 включены `databaseOrder.nativeRuntime`, `databaseOrder.managedQualification` и `databaseOrder.kindWriterFence`. Семь сценариев `--scenario all` проверяются отдельно. После них выполните проверку базы с новым пользователем. Передайте по одному `--managed-https-route ACCOUNT/PROJECT/APPLICATION/ENVIRONMENT` для каждого ранее созданного HTTPS-маршрута.
-+
-+```bash
-+python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" --context kind-iori-rollout --package "$IORI_PACKAGE" --registry "$IORI_BOOTSTRAP_REGISTRY" --scenario database
-+```
-+
-+На чистом стенде команду можно выполнить без параметров маршрутов. Запускайте этот сценарий последним. Он создаёт заказ и оставляет его на стенде. Следующий прогон с нуля ожидает исходный набор инфраструктурных сертификатов.
++В профиле Kind v77 включены `databaseOrder.nativeRuntime`, `databaseOrder.managedQualification` и `databaseOrder.kindWriterFence`. Режим `--scenario all` выполняет проверку `database` восьмой, после `revocation`. Программа сохраняет ID созданных ранее HTTPS-маршрутов до конца приёмки. Для отдельной диагностики на новом стенде замените `--scenario all` на `--scenario database`. Заказ остаётся на стенде для проверки. Следующий полный прогон с нуля ожидает исходный набор системных сертификатов.
 +
 +Новый пользователь создаёт заказ `notes-db`, читает его через `get databases` и `describe database/SOURCE_ID`, дожидается свежего ответа владельца и проверяет привязку Kaname по ID. Следующая ревизия получает две ссылки одной версии. Приёмка проверяет итоги запуска единственного init-контейнера, неизменность ServiceAccount, сетевое правило для primary, точное DNS-имя сертификата базы, готовность worker и свежие измерения CPU и памяти через `top`. Worker проверяет формат URL и CA и удаляет их из окружения перед запуском пробы. Запись и чтение прикладных данных требуют отдельной проверки с SQL-клиентом. [Повторить заказ в консоли](project-file.md#порядок-действий-в-консоли-admin)
 

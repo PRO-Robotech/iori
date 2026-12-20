@@ -6305,6 +6305,11 @@ class ReleaseComponentsV76Test(ReleaseComponentsFixture):
 class ReleaseComponentsV77Test(ReleaseComponentsFixture):
     def test_managed_postgres_install(self):
         self.assertEqual(self.metadata["version"], 77)
+        source = (self.bundle / "deploy/iori/tests/accept_openbao_kind.py").read_text(encoding="utf-8")
+        scenarios, = (node.value for node in ast.parse(source).body if isinstance(node, ast.Assign)
+                      and any(isinstance(t, ast.Name) and t.id == "ACCEPTANCE_SCENARIOS" for t in node.targets))
+        self.assertEqual(ast.literal_eval(scenarios),
+                         ("worker", "web", "promote", "catalog", "account-replay", "web-update", "revocation", "database"))
         versions = HELM_INVENTORY["PLATFORM_CHARTS_SHA256"]
         self.assertEqual(versions[77].keys(), versions[76].keys())
         changed = {Path(name).name for name in versions[77] if versions[77][name] != versions[76][name]}

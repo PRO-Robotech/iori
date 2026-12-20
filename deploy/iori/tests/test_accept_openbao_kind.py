@@ -5384,7 +5384,7 @@ class AcceptanceInputTest(unittest.TestCase):
             with self.assertRaises(acceptance.AcceptanceFailure):
                 acceptance.admission_readiness(runner, baseline)
 
-    def test_all_runs_seven_scenarios_and_rechecks_only_confirmed_routes_between_them(self):
+    def test_all_runs_eight_scenarios_and_rechecks_only_confirmed_routes_between_them(self):
         def address(number):
             suffix = str(number) * 17
             return "/".join(prefix + suffix for prefix in ("acc", "prj", "iap-", "ien-"))
@@ -5424,7 +5424,7 @@ class AcceptanceInputTest(unittest.TestCase):
               patch.object(acceptance, "port_forward", side_effect=[nullcontext(port) for port in (1234, 48123, 443, 9096)])):
             runner.run(*parsed[:4], (prior,))
         self.assertEqual(admission.call_args_list, [call(runner), call(runner)])
-        self.assertEqual(readiness.call_args_list, [call(runner)] + [call(runner, readiness.return_value)] * 8)
+        self.assertEqual(readiness.call_args_list, [call(runner)] + [call(runner, readiness.return_value)] * 9)
         self.assertEqual(events, [
             ("inventory", (prior,)), ("scenario", "worker"), ("inventory", (prior,)),
             ("scenario", "web"), ("inventory", (prior, web)),
@@ -5433,18 +5433,19 @@ class AcceptanceInputTest(unittest.TestCase):
             ("scenario", "account-replay"), ("inventory", (prior, web, left, right)),
             ("scenario", "web-update"), ("inventory", (prior, web, left, right, update)),
             ("scenario", "revocation"), ("inventory", (prior, web, left, right, update)),
+            ("scenario", "database"), ("inventory", (prior, web, left, right, update)),
         ])
         runner.admin_auth_context.assert_not_called()
         runner.env_grant.assert_not_called()
 
-    def test_database_scenario_is_opt_in(self):
+    def test_database_scenario_can_be_selected_individually(self):
         argv = ["accept_openbao_kind.py", "--context", "kind-isolated", "--package", "/fixture",
                 "--registry", "192.0.2.1:5050", "--scenario", "database"]
         with (patch.object(Path, "is_file", return_value=True), patch.object(os, "access", return_value=True),
               patch.object(sys, "argv", argv)):
             parsed = acceptance.arguments()
         self.assertEqual(parsed[3:], ("database", ()))
-        self.assertNotIn("database", acceptance.ACCEPTANCE_SCENARIOS)
+        self.assertEqual(acceptance.ACCEPTANCE_SCENARIOS[-1], "database")
 
     def test_environment_grant_scenario_is_opt_in(self):
         argv = ["accept_openbao_kind.py", "--context", "kind-isolated", "--package", "/fixture",

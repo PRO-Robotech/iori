@@ -248,7 +248,7 @@ python3 -IB "$IORI_PACKAGE/scripts/verify-kind-pki.py" --context kind-iori-rollo
 python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" --context kind-iori-rollout --package "$IORI_PACKAGE" --registry "$IORI_BOOTSTRAP_REGISTRY" --scenario all
 ```
 
-Начиная с формата поставки v62, режим `all` выполняет по порядку `worker`, `web`, `promote`, `catalog`, `account-replay`, `web-update` и `revocation`. Каждая проверка начинает работу с новым пользователем. Между ними процесс хранит только публичные адреса подтверждённых web-приложений, чтобы каждый раз проверять полный перечень сертификатов. Для отдельного запуска вместо `all` выберите один сценарий и передайте `--managed-https-route ACCOUNT/PROJECT/APPLICATION/ENVIRONMENT` для каждой уже созданной пары. На чистом стенде этот параметр не нужен.
+В поставке v77 режим `all` выполняет по порядку `worker`, `web`, `promote`, `catalog`, `account-replay`, `web-update`, `revocation` и `database`. Каждая проверка начинает работу с новым пользователем. Между ними процесс хранит только публичные адреса подтверждённых web-приложений, чтобы каждый раз проверять полный перечень сертификатов. Для отдельного запуска вместо `all` выберите один сценарий и передайте `--managed-https-route ACCOUNT/PROJECT/APPLICATION/ENVIRONMENT` для каждой уже созданной пары. На чистом стенде этот параметр не нужен.
 
 В сценарии `worker` из текущего дерева новый пользователь сверяет три входа, находит личный аккаунт и создаёт отдельный проект `iori-worker-smoke`. Проверяются чтение `project status`, повтор с исходным журналом и отсутствие второго проекта. Затем приёмка по ID сверяет выдачи читателю регистрации и контроллеру, запускает приложение в новом проекте и проверяет `get apps`, `get envs` и `describe env` на той же готовой ревизии. Порядок для самостоятельной проверки приведён в [руководстве консоли](cli.md#работа-через-iori-admin-0). Исполняйте приёмку из проверяемого комплекта. Ранее собранные архивы сохраняют свои сценарии.
 
@@ -319,13 +319,7 @@ python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" --context ki
 
 Контроллер OpenBao проверяет обе родительские роли в `iori-databases` при помощи двух собственных коротких сессий. Он сверяет обе политики и привязки Kubernetes Auth. На этом этапе дочерние пространства пользовательских БД ещё не нужны. Результаты аудита не содержат JWT или токены OpenBao.
 
-В профиле Kind поставки v77 включены `databaseOrder.nativeRuntime`, `databaseOrder.managedQualification` и `databaseOrder.kindWriterFence`. Семь сценариев `--scenario all` проверяются отдельно. После них выполните проверку базы с новым пользователем. Передайте по одному `--managed-https-route ACCOUNT/PROJECT/APPLICATION/ENVIRONMENT` для каждого ранее созданного HTTPS-маршрута.
-
-```bash
-python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" --context kind-iori-rollout --package "$IORI_PACKAGE" --registry "$IORI_BOOTSTRAP_REGISTRY" --scenario database
-```
-
-На чистом стенде команду можно выполнить без параметров маршрутов. Запускайте этот сценарий последним. Он создаёт заказ и оставляет его на стенде. Следующий прогон с нуля ожидает исходный набор инфраструктурных сертификатов.
+В профиле Kind v77 включены `databaseOrder.nativeRuntime`, `databaseOrder.managedQualification` и `databaseOrder.kindWriterFence`. Режим `--scenario all` выполняет проверку `database` восьмой, после `revocation`. Программа сохраняет ID созданных ранее HTTPS-маршрутов до конца приёмки. Для отдельной диагностики на новом стенде замените `--scenario all` на `--scenario database`. Заказ остаётся на стенде для проверки. Следующий полный прогон с нуля ожидает исходный набор системных сертификатов.
 
 Новый пользователь создаёт заказ `notes-db`, читает его через `get databases` и `describe database/SOURCE_ID`, дожидается свежего ответа владельца и проверяет привязку Kaname по ID. Следующая ревизия получает две ссылки одной версии. Приёмка проверяет итоги запуска единственного init-контейнера, неизменность ServiceAccount, сетевое правило для primary, точное DNS-имя сертификата базы, готовность worker и свежие измерения CPU и памяти через `top`. Worker проверяет формат URL и CA и удаляет их из окружения перед запуском пробы. Запись и чтение прикладных данных требуют отдельной проверки с SQL-клиентом. [Повторить заказ в консоли](project-file.md#порядок-действий-в-консоли-admin)
 
