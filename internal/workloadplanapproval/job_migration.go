@@ -55,15 +55,21 @@ func (f *MaterialFactory) migrationSelection() workloaddelivery.JobMigrationSele
 }
 
 func (f *MaterialFactory) matchesJobMigration(q controllertarget.JobPlanQuery) bool {
-	if f.migration == nil {
-		return true
-	}
-	job := f.migration.signed.Approval.Target.Job
 	components := q.Current.GetSpec().GetComponents()
+	if f.migration == nil {
+		return len(components) == 1 && components[0].GetDatabaseMigration() == nil
+	}
+	target := f.migration.signed.Approval.Target
+	job := target.Job
 	if job.Key != q.Key || job.Gate != q.Gate || job.DefinitionDigest != q.DefinitionDigest ||
 		job.SpecDigest != q.Current.GetSpecDigest() || len(components) != 1 ||
 		components[0].GetComponentId() != job.Key.ComponentID || components[0].GetRunKey() != job.Key.RunKey ||
 		components[0].GetKind() != "job" {
+		return false
+	}
+	request := components[0].GetDatabaseMigration()
+	if request == nil || request.GetEnvironmentId() != target.Database.Order.Key.Scope.Address.EnvironmentID ||
+		request.GetRequestId() != target.Database.Order.Key.RequestID {
 		return false
 	}
 	image, err := spec.ParseImage(components[0].GetImage())
@@ -73,11 +79,11 @@ func (f *MaterialFactory) matchesJobMigration(q controllertarget.JobPlanQuery) b
 // Re-read the human grant, registered database, current primary and Job
 // at each existing admission boundary, including the final publication.
 func (f *MaterialFactory) confirmJobMigration(ctx context.Context, q controllertarget.JobPlanQuery) error {
-	if f.migration == nil {
-		return nil
-	}
 	if !f.matchesJobMigration(q) {
 		return jobledger.ErrStale
+	}
+	if f.migration == nil {
+		return nil
 	}
 	signed := f.migration.signed
 	if _, err := f.migration.verifier.Verify(ctx, signed.Approval, signed.Signature); err != nil {

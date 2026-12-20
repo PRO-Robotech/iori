@@ -698,6 +698,15 @@ message ComponentSpec {
   optional string run_key = 12;
   // For one ordinary web or worker, stop all Pods and retain the requested replicas for a later start.
   bool suspended = 13;
+  // For a single Job only. The declaration identifies what to review.
+  // The platform requires a separately signed human decision before launch.
+  JobDatabaseMigration database_migration = 14;
+}
+
+message JobDatabaseMigration {
+  // Database order in another environment of this same application.
+  string environment_id = 1;
+  string request_id = 2;
 }
 
 // Плоская форма компонента отчёта. Допустимые поля и свидетельства зависят от kind и state.

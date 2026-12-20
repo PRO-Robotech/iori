@@ -19,6 +19,8 @@ import (
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/PRO-Robotech/iori/internal/databaseidentity"
+	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
@@ -121,6 +123,24 @@ func normalize(request *ioriv1.ApplicationSpec, version int64) (Normalized, erro
 		}
 		if _, found := seen[c.ComponentId]; found {
 			return Normalized{}, invalid(field+"/componentId", "use a unique component ID")
+		}
+		if migration := c.GetDatabaseMigration(); migration != nil {
+			if c.GetKind() != "job" || version != Version3 || len(normalized.Components) != 1 ||
+				len(migration.ProtoReflect().GetUnknown()) != 0 {
+				return Normalized{}, invalid(field+"/databaseMigration", "use one migration Job in a separate schema 1 environment")
+			}
+			if !jwsv1.ValidEnvironmentID(migration.GetEnvironmentId()) {
+				return Normalized{}, invalid(field+"/databaseMigration/environmentId", "use the environment ID of the database order")
+			}
+			if !databaseidentity.ValidRequestID(migration.GetRequestId()) {
+				return Normalized{}, invalid(field+"/databaseMigration/requestId", "use a valid database request ID")
+			}
+			for index, binding := range c.GetBindings() {
+				if binding.GetKind() == "database" || binding.GetEnvName() == "MIGRATION_DATABASE_URL" ||
+					binding.GetEnvName() == "MIGRATION_DATABASE_CA" {
+					return Normalized{}, invalid(fmt.Sprintf("%s/bindings/%d", field, index), "a migration Job receives a dedicated database login")
+				}
+			}
 		}
 		if c.GetSuspended() && (version < Version3 || len(normalized.Components) != 1 || c.GetRoute() != nil ||
 			(c.GetKind() != "web" && c.GetKind() != "worker")) {

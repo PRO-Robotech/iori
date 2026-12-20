@@ -24,6 +24,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/jobledger"
 	"github.com/PRO-Robotech/iori/internal/spec"
 	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
+	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
 func testMigrationPermit(t *testing.T, q controllertarget.JobPlanQuery, mode string, reads *int) *JobMigrationApproval {
@@ -106,12 +107,29 @@ func testMigrationPermit(t *testing.T, q controllertarget.JobPlanQuery, mode str
 }
 
 func TestMigrationJobBindsPermitBeforePublishingMaterial(t *testing.T) {
-	for _, mode := range []string{"accepted", "foreign run", "stale gate", "wrong image", "wrong definition", "wrong spec", "same environment", "bad signature", "expired", "wrong digest", "unavailable", "withdrawn at write", "withdrawn before freeze"} {
+	for _, mode := range []string{"accepted", "foreign run", "stale gate", "wrong image", "wrong definition", "wrong spec", "wrong database", "same environment", "bad signature", "expired", "wrong digest", "unavailable", "withdrawn at write", "withdrawn before freeze"} {
 		t.Run(mode, func(t *testing.T) {
 			kube, factory, renderer, q := jobMaterialFixture(t)
 			plain, _, err := factory.PrepareJob(t.Context(), q)
 			if err != nil {
 				t.Fatal(err)
+			}
+			q.Current.Spec.Components[0].DatabaseMigration = &ioriv1.JobDatabaseMigration{
+				EnvironmentId: "ien-0123456789abcdefh", RequestId: "postgres",
+			}
+			if mode == "wrong database" {
+				q.Current.Spec.Components[0].DatabaseMigration.RequestId = "another"
+			}
+			normalized, err := spec.NormalizeV1(q.Current.Spec, spec.Version3)
+			if err != nil {
+				t.Fatal(err)
+			}
+			q.Current.Spec = normalized.Spec
+			q.Current.SpecDigest = normalized.Digest
+			q.DefinitionDigest = normalized.ComponentFingerprints[q.Key.ComponentID]
+			q.Current.ComponentFingerprints[0].Fingerprint = q.DefinitionDigest
+			if _, _, err = factory.PrepareJob(t.Context(), q); err == nil {
+				t.Fatal("migration silently fell back to an ordinary Job")
 			}
 			var reads, writes, plans int
 			permit := testMigrationPermit(t, q, mode, &reads)

@@ -192,7 +192,9 @@ func (r *JobRenderer) resolveLaunch(ctx context.Context, q controllertarget.JobP
 		return empty, jobUnavailable("Job launch context is unavailable")
 	}
 	entries, err := renderBindings(component.Bindings, plan)
-	if err != nil || plan.DirectDelivery == nil || !jobMigrationBindingsMatch(plan) {
+	wantsMigration := component.GetDatabaseMigration() != nil
+	if err != nil || plan.DirectDelivery == nil ||
+		wantsMigration != plan.DirectDelivery.JobMigration.Valid() || !jobMigrationBindingsMatch(plan) {
 		return empty, jobDenied("approved Job bindings differ from the current declaration")
 	}
 	declared, err := spec.ParseImage(component.Image)

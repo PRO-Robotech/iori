@@ -3355,6 +3355,18 @@ components:
           const: job
         runKey:
           $ref: '#/components/schemas/RunKey'
+        databaseMigration:
+          $ref: '#/components/schemas/JobDatabaseMigration'
+    JobDatabaseMigration:
+      type: object
+      additionalProperties: false
+      description: Миграция базы в другом окружении этого же приложения. До запуска Job пользователь отдельно подтверждает точный заказ, регистрацию и образ.
+      required: [environmentId, requestId]
+      properties:
+        environmentId:
+          $ref: '#/components/schemas/EnvironmentId'
+        requestId:
+          $ref: '#/components/schemas/Name'
     DatabaseRequest:
       type: object
       description: Намерение заказать базу данных по предложению установки.
@@ -3409,6 +3421,17 @@ components:
           items:
             $ref: '#/components/schemas/DatabaseRequest'
       allOf:
+      - if:
+          properties:
+            components:
+              contains:
+                required: [databaseMigration]
+        then:
+          properties:
+            schemaVersion:
+              const: '1'
+            components:
+              maxItems: 1
       - if:
           properties:
             components:
