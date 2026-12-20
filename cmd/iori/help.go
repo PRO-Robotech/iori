@@ -142,7 +142,8 @@ func showHelp(args []string, mode helpMode, stdout, stderr io.Writer) int {
 			fmt.Fprintln(stdout, "Sign in first. Use --registration with the same user for projects and app registration. Use --vault for secrets and configs.")
 		}
 	case "auth status":
-		fmt.Fprintln(stdout, "Inspect credentials locally. This does not test access to a project or an environment.")
+		fmt.Fprintln(stdout, "Inspect saved credentials locally. Use --account with a Kaname ID or account/ID to compare their account claims to that account.")
+		fmt.Fprintln(stdout, "An absent claim is shown separately. The API checks access when you request a resource.")
 	case "deploy":
 		fmt.Fprintln(stdout, "Validate the spec before deployment. Save an intent file to resume the same request after an interruption.")
 	case "account", "account create":

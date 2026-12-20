@@ -19,7 +19,11 @@ import (
 	"github.com/PRO-Robotech/iori/internal/ioricred"
 )
 
-const authStatusVerified = "verified"
+const (
+	authStatusVerified           = "verified"
+	authStatusAccountMismatch    = "account-mismatch"
+	authStatusAccountClaimAbsent = "account-claim-absent"
+)
 
 type authSessionStatus struct {
 	Source    string     `json:"source,omitempty"`
@@ -33,12 +37,13 @@ type authSessionStatus struct {
 }
 
 type authStatusResult struct {
-	Profile      string            `json:"profile"`
-	Verification string            `json:"verification"`
-	Iori         authSessionStatus `json:"iori"`
-	Registration authSessionStatus `json:"registration"`
-	Vault        authSessionStatus `json:"vault"`
-	Hint         string            `json:"hint,omitempty"`
+	Profile           string            `json:"profile"`
+	Verification      string            `json:"verification"`
+	ExpectedAccountID string            `json:"expectedAccountId,omitempty"`
+	Iori              authSessionStatus `json:"iori"`
+	Registration      authSessionStatus `json:"registration"`
+	Vault             authSessionStatus `json:"vault"`
+	Hint              string            `json:"hint,omitempty"`
 }
 
 func runAuthStatus(ctx context.Context, cmd command, stdout, stderr io.Writer) int {
@@ -68,9 +73,10 @@ func runAuthStatus(ctx context.Context, cmd command, stdout, stderr io.Writer) i
 	}
 	vaultFiles := vaultFileMode()
 	result := authStatusResult{
-		Profile: cmd.profile, Verification: "local", Iori: primary,
-		Registration: authStatusRegistration(ctx, cmd.profile, configured, primary, vaultFiles),
-		Vault:        authStatusVault(ctx, cmd.profile, configured, primary, vaultFiles),
+		Profile: cmd.profile, Verification: "local", ExpectedAccountID: cmd.expectedAccount,
+		Iori:         primary.forAccount(cmd.expectedAccount),
+		Registration: authStatusRegistration(ctx, cmd.profile, configured, primary, vaultFiles).bindTo(primary, cmd.expectedAccount),
+		Vault:        authStatusVault(ctx, cmd.profile, configured, primary, vaultFiles).bindTo(primary, cmd.expectedAccount),
 	}
 	if err := ctx.Err(); err != nil {
 		return ioriclient.ExitCode(err)
@@ -82,6 +88,9 @@ func runAuthStatus(ctx context.Context, cmd command, stdout, stderr io.Writer) i
 		if primary.Source == "file" {
 			result.Hint = "Check IORI_TOKEN_FILE and the trust settings for the selected profile."
 		}
+	} else if hint := result.accountMismatchHint(); hint != "" {
+		exitCode = 3
+		result.Hint = hint
 	}
 	if err := result.write(stdout, cmd.output); err != nil {
 		fmt.Fprintln(stderr, "cannot write the Iori auth status")
@@ -91,15 +100,44 @@ func runAuthStatus(ctx context.Context, cmd command, stdout, stderr io.Writer) i
 		if result.Hint != "" {
 			fmt.Fprintln(stderr, result.Hint)
 		}
-		result.writeBrowserLoginHints(stderr)
+		if primary.Source == "browser" && primary.State == authStatusVerified {
+			result.writeBrowserLoginHints(stderr)
+		}
 	}
 	return exitCode
 }
 
-func (result authStatusResult) writeBrowserLoginHints(stderr io.Writer) {
-	if result.Iori.Source != "browser" || result.Iori.State != authStatusVerified {
-		return
+func (result authStatusResult) accountMismatchHint() string {
+	if result.ExpectedAccountID == "" {
+		return ""
 	}
+	var hints []string
+	for _, session := range []struct {
+		name, flag string
+		status     authSessionStatus
+	}{{"Iori", "", result.Iori}, {"Registration", "--registration", result.Registration}, {"Vault", "--vault", result.Vault}} {
+		if session.status.State != authStatusAccountMismatch {
+			continue
+		}
+		hints = append(hints, describeCredentialAccountMismatch(session.name, session.status.AccountID, result.ExpectedAccountID))
+		if session.status.Source == "browser" {
+			hints = append(hints, accountLoginInstruction(result.Profile, session.flag, result.ExpectedAccountID))
+		} else {
+			hints = append(hints, "Use a credential for the requested account with the configured file source.")
+		}
+	}
+	return strings.Join(hints, " ")
+}
+
+func accountLoginInstruction(profile, flag, account string) string {
+	command := "iori auth login"
+	if flag != "" {
+		command += " " + flag
+	}
+	return fmt.Sprintf("Run %s --acr 2 --profile %s and confirm account/%s in Kaname.", command, profile, account)
+}
+
+func (result authStatusResult) writeBrowserLoginHints(stderr io.Writer) {
 	for _, login := range []struct {
 		name, flag string
 		status     authSessionStatus
@@ -115,7 +153,10 @@ func (result authStatusResult) writeBrowserLoginHints(stderr io.Writer) {
 			reason = "credentials could not be verified. Sign in again."
 		case "subject-mismatch":
 			reason = "is signed in as a different Kaname user. Select the same Kaname user as the Iori session."
-		case "account-mismatch":
+		case authStatusAccountMismatch:
+			if result.ExpectedAccountID != "" {
+				continue
+			}
 			reason = "uses a different account. Select the active account of the Iori session."
 		case "account-unverified":
 			reason = "has no verified account match. Check the active account in both sessions."
@@ -171,7 +212,7 @@ func authStatusRegistration(ctx context.Context, name string, configured profile
 		return authSessionStatus{Source: "browser", State: "invalid-configuration"}
 	}
 	path, err := registrationCredentialPath(name)
-	return authStatusBrowserSession(ctx, registration, path, err, primary, registrationACR)
+	return authStatusBrowserSession(ctx, registration, path, err, registrationACR)
 }
 
 func authStatusVault(ctx context.Context, name string, configured profile, primary authSessionStatus, vaultFiles bool) authSessionStatus {
@@ -184,7 +225,7 @@ func authStatusVault(ctx context.Context, name string, configured profile, prima
 		if err != nil {
 			return authSessionStatus{Source: "file", State: "unverified"}
 		}
-		return summarizeAuthCredential("file", credential).bindTo(primary)
+		return summarizeAuthCredential("file", credential)
 	}
 	if configured.Vault == nil {
 		return authSessionStatus{State: "not-configured"}
@@ -200,10 +241,10 @@ func authStatusVault(ctx context.Context, name string, configured profile, prima
 		return authSessionStatus{Source: "browser", State: "invalid-configuration"}
 	}
 	path, err := vaultCredentialPath(name)
-	return authStatusBrowserSession(ctx, vault, path, err, primary, "")
+	return authStatusBrowserSession(ctx, vault, path, err, "")
 }
 
-func authStatusBrowserSession(ctx context.Context, configured profile, path string, pathErr error, primary authSessionStatus, minACR string) authSessionStatus {
+func authStatusBrowserSession(ctx context.Context, configured profile, path string, pathErr error, minACR string) authSessionStatus {
 	if pathErr != nil {
 		return authSessionStatus{Source: "browser", State: "invalid-configuration"}
 	}
@@ -218,21 +259,37 @@ func authStatusBrowserSession(ctx context.Context, configured profile, path stri
 	if err != nil || !acrlevel.Satisfies(verified.ACR, minACR) || !directKanameAudience(verified.Credential.Bearer, configured.Audience) {
 		return authSessionStatus{Source: "browser", State: "unverified"}
 	}
-	return summarizeAuthCredential("browser", verified).bindTo(primary)
+	return summarizeAuthCredential("browser", verified)
 }
 
 func summarizeAuthCredential(source string, verified ioricred.Verified) authSessionStatus {
 	expiry := verified.ExpiresAt.UTC()
 	// Keep legacy claims for session comparison. Only display a canonical Kaname ID.
-	var accountID string
-	if ids.IsValid(verified.ActiveAccount, "acc") {
-		accountID = verified.ActiveAccount
-	}
 	return authSessionStatus{Source: source, State: authStatusVerified,
-		SubjectID: verified.Credential.SubjectID, ExpiresAt: &expiry, ACR: verified.ACR, AccountID: accountID, account: verified.ActiveAccount}
+		SubjectID: verified.Credential.SubjectID, ExpiresAt: &expiry, ACR: verified.ACR, AccountID: canonicalAccountClaim(verified.ActiveAccount), account: verified.ActiveAccount}
 }
 
-func (status authSessionStatus) bindTo(primary authSessionStatus) authSessionStatus {
+func canonicalAccountClaim(claim string) string {
+	if !ids.IsValid(claim, "acc") {
+		return ""
+	}
+	return claim
+}
+
+func (status authSessionStatus) forAccount(expected string) authSessionStatus {
+	if expected == "" || status.State != authStatusVerified {
+		return status
+	}
+	switch {
+	case status.account == "":
+		status.State = authStatusAccountClaimAbsent
+	case status.account != expected:
+		status.State = authStatusAccountMismatch
+	}
+	return status
+}
+
+func (status authSessionStatus) bindTo(primary authSessionStatus, expectedAccount string) authSessionStatus {
 	if status.State != authStatusVerified {
 		return status
 	}
@@ -242,11 +299,14 @@ func (status authSessionStatus) bindTo(primary authSessionStatus) authSessionSta
 	if status.SubjectID != primary.SubjectID {
 		return authSessionStatus{Source: status.Source, State: "subject-mismatch"}
 	}
+	if expectedAccount != "" {
+		return status.forAccount(expectedAccount)
+	}
 	if status.account != primary.account {
 		if status.account == "" || primary.account == "" {
 			return authSessionStatus{Source: status.Source, State: "account-unverified"}
 		}
-		return authSessionStatus{Source: status.Source, State: "account-mismatch", AccountID: status.AccountID}
+		return authSessionStatus{Source: status.Source, State: authStatusAccountMismatch, AccountID: status.AccountID}
 	}
 	return status
 }
@@ -256,6 +316,9 @@ func (result authStatusResult) write(stdout io.Writer, format string) error {
 		return json.NewEncoder(stdout).Encode(result)
 	}
 	table := resourceTable{header: []string{"PROFILE", "SESSION", "SOURCE", "LOCAL STATUS", "SUBJECT", "ACCOUNT", "EXPIRES AT (UTC)", "ACR"}}
+	if result.ExpectedAccountID != "" {
+		table.header = append(table.header, "EXPECTED ACCOUNT")
+	}
 	for _, item := range []struct {
 		name   string
 		status authSessionStatus
@@ -264,7 +327,11 @@ func (result authStatusResult) write(stdout io.Writer, format string) error {
 		if item.status.ExpiresAt != nil {
 			expiry = item.status.ExpiresAt.Format(time.RFC3339)
 		}
-		table.add(result.Profile, item.name, item.status.Source, item.status.State, item.status.SubjectID, item.status.AccountID, expiry, item.status.ACR)
+		row := []string{result.Profile, item.name, item.status.Source, item.status.State, item.status.SubjectID, item.status.AccountID, expiry, item.status.ACR}
+		if result.ExpectedAccountID != "" {
+			row = append(row, result.ExpectedAccountID)
+		}
+		table.add(row...)
 	}
 	return table.write(stdout, format)
 }

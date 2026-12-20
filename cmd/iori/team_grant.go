@@ -95,7 +95,7 @@ func runTeamGrant(ctx context.Context, cmd command, stdout, stderr io.Writer) in
 	}
 	catalog, err := openKanameCatalog(ctx, cmd.profile)
 	if err != nil {
-		return reportCatalogError(stderr, catalogLoginHint(cmd.profile, err))
+		return reportCatalogError(stderr, teamGrantLoginHint(cmd.profile, err))
 	}
 	defer catalog.kaname.CloseIdleConnections()
 	client, subject := catalog.kaname, "user:"+catalog.userID
@@ -181,13 +181,13 @@ func runTeamGrant(ctx context.Context, cmd command, stdout, stderr io.Writer) in
 			fmt.Fprintf(stderr, "An exact grant already exists. Check iori get grants --project %s -o wide before issuing another grant.\n", cmd.parentID)
 			return 6
 		}
-		return reportCatalogError(stderr, catalogLoginHint(cmd.profile, err))
+		return reportCatalogError(stderr, teamGrantLoginHint(cmd.profile, err))
 	}
 	// A completed receipt describes a past mutation. Read today's state,
 	// including a possible later revocation, before reporting to the caller.
 	details, err := readTeamGrant(ctx, client, subject, cmd.parentID, ticket.BindingID, create)
 	if err != nil {
-		return reportCatalogError(stderr, catalogLoginHint(cmd.profile, err))
+		return reportCatalogError(stderr, teamGrantLoginHint(cmd.profile, err))
 	}
 	if !matchesTeamGrant(cmd, subject, details, ticket) {
 		fmt.Fprintln(stderr, "The current binding does not match the verified project grant.")
@@ -254,6 +254,16 @@ func startTeamEnvironmentGrant(ctx context.Context, catalog *projectCatalog, sub
 }
 
 func teamGrantLoginHint(profile string, err error) error {
+	var mismatch *credentialAccountMismatch
+	if errors.As(err, &mismatch) && mismatch.expected != "" {
+		flag := ""
+		if mismatch.session == "Registration" {
+			flag = "--registration"
+		}
+		return fmt.Errorf("%w. %s %s Recheck with iori auth status --account account/%s --profile %s",
+			err, describeCredentialAccountMismatch(mismatch.session, mismatch.active, mismatch.expected),
+			accountLoginInstruction(profile, flag, mismatch.expected), mismatch.expected, profile)
+	}
 	if errors.Is(err, ioriclient.ErrOperatorPreflightAuthentication) {
 		return fmt.Errorf("%w. Run iori auth login --profile %s", err, profile)
 	}

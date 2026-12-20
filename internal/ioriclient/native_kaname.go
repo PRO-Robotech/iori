@@ -27,7 +27,7 @@ func (c *ChildRegistrationClient) nativeKanameCredential(ctx context.Context, ex
 	}
 	if err != nil || credential.SubjectID != expectedSubjectID || !kanameID.MatchString(credential.ClientID) ||
 		len(credential.Bearer) > 16<<10 || !compactJWT.MatchString(credential.Bearer) {
-		return Credential{}, &requestError{message: "Kaname registration credential verification failed", code: 3}
+		return Credential{}, &requestError{message: "Kaname registration credential verification failed", code: 3, cause: err}
 	}
 	return credential, nil
 }

@@ -20,6 +20,47 @@ import (
 
 const registrationACR = "2"
 
+type credentialAccountMismatch struct {
+	session, active, expected string
+}
+
+func (e *credentialAccountMismatch) Error() string {
+	return "the saved credential uses a different Kaname account"
+}
+
+func (e *credentialAccountMismatch) Unwrap() error { return ioricred.ErrCredential }
+
+func describeCredentialAccountMismatch(session, active, expected string) string {
+	if active == "" {
+		return fmt.Sprintf("%s carries a noncanonical account claim. Expected account/%s.", session, expected)
+	}
+	return fmt.Sprintf("%s uses account/%s. Expected account/%s.", session, active, expected)
+}
+
+func checkCredentialAccount(ctx context.Context, active, session string) error {
+	if registrationAccountMatches(ctx, active) {
+		return nil
+	}
+	expected, _ := ctx.Value(registrationAccountKey{}).(string)
+	return &credentialAccountMismatch{session: session, active: canonicalAccountClaim(active), expected: canonicalAccountClaim(expected)}
+}
+
+func boundPrimaryBrowserCredential(source func(context.Context) (ioricred.Verified, error), actor cliintent.Actor) ioriclient.CredentialProvider {
+	return func(ctx context.Context) (ioriclient.Credential, error) {
+		current, err := source(ctx)
+		if err != nil {
+			return ioriclient.Credential{}, err
+		}
+		if credentialActor(current.Credential) != actor || !strings.HasPrefix(current.Credential.SubjectID, "user:") {
+			return ioriclient.Credential{}, cliintent.ErrIdentityMismatch
+		}
+		if err := checkCredentialAccount(ctx, current.ActiveAccount, "Iori"); err != nil {
+			return ioriclient.Credential{}, err
+		}
+		return current.Credential, nil
+	}
+}
+
 type registrationProfile struct {
 	GrantAccounts      ioriclient.ProjectGrantAccounts `json:"projectGrantAccounts,omitzero"`
 	PortalURL          string                          `json:"portalUrl"`
@@ -140,15 +181,11 @@ func (p profile) registrationCredentialProvider(name string, actor cliintent.Act
 	if err != nil {
 		return nil, err
 	}
-	primarySource := storedCredentialProvider(primary, p, primaryPath, false)
+	primarySource := boundPrimaryBrowserCredential(verifiedStoredCredentialProvider(primary, p, primaryPath, false), actor)
 	nativeSource := verifiedStoredCredentialProvider(verifier, registration, nativePath, false)
 	return func(ctx context.Context) (ioriclient.Credential, error) {
-		current, err := primarySource(ctx)
-		if err != nil {
+		if _, err := primarySource(ctx); err != nil {
 			return ioriclient.Credential{}, err
-		}
-		if credentialActor(current) != actor || !strings.HasPrefix(current.SubjectID, "user:") {
-			return ioriclient.Credential{}, cliintent.ErrIdentityMismatch
 		}
 		verified, err := nativeSource(ctx)
 		if err != nil {
@@ -156,8 +193,11 @@ func (p profile) registrationCredentialProvider(name string, actor cliintent.Act
 		}
 		native := verified.Credential
 		if native.SubjectID != actor.SubjectID || !acrlevel.Satisfies(verified.ACR, registrationACR) ||
-			!registrationAccountMatches(ctx, verified.ActiveAccount) || !directKanameAudience(native.Bearer, registration.Audience) {
+			!directKanameAudience(native.Bearer, registration.Audience) {
 			return ioriclient.Credential{}, ioricred.ErrCredential
+		}
+		if err := checkCredentialAccount(ctx, verified.ActiveAccount, "Registration"); err != nil {
+			return ioriclient.Credential{}, err
 		}
 		return native, nil
 	}, nil

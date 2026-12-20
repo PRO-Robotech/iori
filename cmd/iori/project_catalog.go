@@ -101,16 +101,19 @@ func openKanameCatalog(ctx context.Context, name string) (*projectCatalog, error
 	if err != nil {
 		return nil, err
 	}
-	primaryCredentials := storedCredentialProvider(verifier, primary, primaryPath, false)
-	current, err := primaryCredentials(ctx)
-	userID, user := strings.CutPrefix(current.SubjectID, "user:")
+	primarySource := verifiedStoredCredentialProvider(verifier, primary, primaryPath, false)
+	current, err := primarySource(ctx)
+	userID, user := strings.CutPrefix(current.Credential.SubjectID, "user:")
 	if err != nil || !user || !ids.IsValid(userID, "usr") {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
 		return nil, errProjectCatalogPrimaryLogin
 	}
-	actor := credentialActor(current)
+	if err := checkCredentialAccount(ctx, current.ActiveAccount, "Iori"); err != nil {
+		return nil, fmt.Errorf("%w: %w", errProjectCatalogPrimaryLogin, err)
+	}
+	actor := credentialActor(current.Credential)
 	nativeCredentials, err := primary.registrationCredentialProvider(name, actor, verifier, native)
 	if err != nil {
 		return nil, err
@@ -124,6 +127,6 @@ func openKanameCatalog(ctx context.Context, name string) (*projectCatalog, error
 	}
 	return &projectCatalog{
 		kaname: kaname, primary: primary, userID: userID,
-		primaryCredentials: actorProvider(primaryCredentials, actor), registrationOrigin: native.Audience,
+		primaryCredentials: boundPrimaryBrowserCredential(primarySource, actor), registrationOrigin: native.Audience,
 	}, nil
 }

@@ -274,7 +274,7 @@ func (c *Client) doRequest(
 	if err != nil || credential.SubjectID == "" || credential.ClientID == "" ||
 		(expectedSubjectID != "" && credential.SubjectID != expectedSubjectID) ||
 		len(credential.Bearer) > 16<<10 || !bearerToken.MatchString(credential.Bearer) {
-		return nil, ResponseMeta{}, &requestError{message: "Iori credential verification failed", code: 3}
+		return nil, ResponseMeta{}, &requestError{message: "Iori credential verification failed", code: 3, cause: err}
 	}
 	var supplementalBearer string
 	if supplemental != nil {

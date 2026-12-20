@@ -35,7 +35,7 @@ const usage = `Usage:
   iori version [--client] [-o table|json]
   iori profile set NAME --api-url HTTPS_ORIGIN --portal-url HTTPS_ORIGIN [--ca-file PATH] [--trust-file PATH]
   iori auth login [--vault | --registration]` + profileSelectionUsage + ` [--acr ACR]` + manualCallbackUsage + `
-  iori auth status` + profileSelectionUsage + ` [-o table|json]
+  iori auth status [--account ACCOUNT_ID|account/ID]` + profileSelectionUsage + ` [-o table|json]
   iori get accounts | iori get projects [--account ACCOUNT_ID] [-o table|wide|name|json]
   iori get account ACCOUNT_ID | iori get project PROJECT_ID [-o table|wide|name|json]
   iori get member USER_ID --account ACCOUNT_ID [-o table|wide|name|json]
@@ -120,6 +120,7 @@ type command struct {
 	imageImport                                                              imageImportOptions
 	teamAccount, teamGrantRole                                               string
 	teamGrantTarget                                                          ioriclient.ProjectObserverTarget
+	expectedAccount                                                          string
 	metrics                                                                  contract.Query
 	profileUpdate                                                            profileOptions
 }
@@ -376,11 +377,18 @@ func parseCommand(args []string) (command, error) {
 		return parseProjectStatus(&cmd, flags, args)
 	}
 	if cmd.name == "auth status" {
+		singleStringFlag(flags, "account", &cmd.expectedAccount)
 		if err := flags.parse(args); err != nil {
 			return cmd, err
 		}
 		if !profileName.MatchString(cmd.profile) {
-			return cmd, errors.New("use iori auth status [--profile NAME] [-o table|json]")
+			return cmd, flags.argumentError("invalid Iori profile name")
+		}
+		if cmd.expectedAccount != "" {
+			cmd.expectedAccount = strings.TrimPrefix(cmd.expectedAccount, "account/")
+			if !ids.IsValid(cmd.expectedAccount, "acc") {
+				return cmd, flags.argumentError("expected a Kaname account ID or account/ID")
+			}
 		}
 		return cmd, flags.validateOutput(cmd.output, "table", "json")
 	}
