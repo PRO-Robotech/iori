@@ -24,7 +24,7 @@ import (
 )
 
 // DatabaseTargetPath serves a live, installed database workload target to the
-// private workload runtime peer.
+// private workload runtime and enrolled database qualification peers.
 const DatabaseTargetPath = "/v1/read-database-workload-target"
 
 type databaseTargetAddress struct {

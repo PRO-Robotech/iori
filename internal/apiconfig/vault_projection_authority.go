@@ -48,6 +48,7 @@ type nativeVaultWorkloads struct {
 	CallerURI               string    `json:"callerUri"`
 	ProofCallerURI          string    `json:"proofCallerUri,omitempty"`
 	RuntimeCallerURI        string    `json:"runtimeCallerUri,omitempty"`
+	QualificationCallerURI  string    `json:"qualificationCallerUri,omitempty"`
 	ControllerHomeAccountID string    `json:"controllerHomeAccountId"`
 	ControllerSubjectID     string    `json:"controllerSubjectId"`
 	TargetID                string    `json:"targetId"`
@@ -126,6 +127,12 @@ func (c Config) loadVaultProjectionAuthority(loaded apiruntime.Config) (*apirunt
 			}
 			reserved = append(reserved, runtime)
 		}
+		if capture := configured.QualificationCallerURI; capture != "" {
+			if configured.RuntimeCallerURI == "" || !ownerhttp.ValidPeerURI(capture) || slices.Contains(reserved, capture) || capture == configured.Fence.PeerURI {
+				return nil, kanameauthority.Peer{}, errors.New("database qualification requires a separate target reader")
+			}
+			reserved = append(reserved, capture)
+		}
 		fenceTransport, err := loadWorkloadOwnerTransport(configured.Fence, profile.Timeout.Value(), reserved...)
 		if err != nil {
 			return nil, kanameauthority.Peer{}, fmt.Errorf("load native workload fence TLS: %w", err)
@@ -141,7 +148,8 @@ func (c Config) loadVaultProjectionAuthority(loaded apiruntime.Config) (*apirunt
 			Installation: service.VaultWorkloadInstallation{ControllerHomeAccountID: configured.ControllerHomeAccountID,
 				ControllerSubjectID: configured.ControllerSubjectID, TargetID: configured.TargetID},
 			CallerURI: configured.CallerURI, ProofCallerURI: configured.ProofCallerURI, RuntimeCallerURI: configured.RuntimeCallerURI,
-			ComponentID: configured.ComponentID, ProfileID: configured.ProfileID,
+			QualificationCallerURI: configured.QualificationCallerURI,
+			ComponentID:            configured.ComponentID, ProfileID: configured.ProfileID,
 			ProfileDigest: configured.ProfileDigest, Fence: fence,
 		}
 	}

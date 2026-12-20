@@ -32,6 +32,7 @@ type NativeWorkloadProjectionConfig struct {
 	Installation                     service.VaultWorkloadInstallation
 	CallerURI, ComponentID           string
 	ProofCallerURI, RuntimeCallerURI string
+	QualificationCallerURI           string
 	ProfileID, ProfileDigest         string
 	Fence                            effectreadback.WorkloadFenceReader
 }
@@ -71,7 +72,8 @@ func (r nativeWorkloadProjection) routes() (*vaultgrant.NativeWorkloadRoutes, er
 		return nil, errors.New("native workload projection requires a pinned installation, enrollment, IAM and Kubernetes readback")
 	}
 	routes := &vaultgrant.NativeWorkloadRoutes{
-		CallerURI: r.config.CallerURI, ProofCallerURI: r.config.ProofCallerURI, RuntimeCallerURI: r.config.RuntimeCallerURI, TargetID: pin.TargetID, List: r.list, Read: r.read,
+		CallerURI: r.config.CallerURI, ProofCallerURI: r.config.ProofCallerURI, RuntimeCallerURI: r.config.RuntimeCallerURI,
+		QualificationCallerURI: r.config.QualificationCallerURI, TargetID: pin.TargetID, List: r.list, Read: r.read,
 		ListApplication: r.listApplication, ApplicationHistory: r.applicationHistory,
 	}
 	if _, ok := r.assignments.(vaultDatabaseAssignmentReader); ok && r.config.RuntimeCallerURI != "" {

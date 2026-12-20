@@ -196,6 +196,12 @@ func NewProjectionAuthorityHandler(authority *ProjectionAuthority, cfg Projectio
 		} else if routes.ReadDatabaseTarget != nil {
 			return nil, invalid
 		}
+		if capture := routes.QualificationCallerURI; capture != "" {
+			if _, reserved := peers[capture]; reserved || routes.ReadDatabaseTarget == nil || !ownerhttp.ValidPeerURI(capture) {
+				return nil, invalid
+			}
+			peers[capture] = struct{}{}
+		}
 		nativeWorkloads = &routes
 	}
 	return &projectionAuthorityHandler{
@@ -222,7 +228,8 @@ func (h *projectionAuthorityHandler) ServeHTTP(w http.ResponseWriter, r *http.Re
 	}
 	native := h.isNativeWorkloadPeer(peer)
 	targetReader := h.isWorkloadTargetReader(peer)
-	if targetReader && path != WorkloadTargetPath && path != DatabaseTargetPath {
+	qualification := h.nativeWorkloads != nil && peer == h.nativeWorkloads.QualificationCallerURI
+	if (targetReader && path != WorkloadTargetPath && path != DatabaseTargetPath) || (qualification && path != DatabaseTargetPath) {
 		projectionAuthorityError(w, http.StatusForbidden)
 		return
 	}
@@ -288,7 +295,7 @@ func (h *projectionAuthorityHandler) ServeHTTP(w http.ResponseWriter, r *http.Re
 			return
 		}
 	case DatabaseTargetPath:
-		if !targetReader {
+		if !targetReader && !qualification {
 			projectionAuthorityError(w, http.StatusForbidden)
 			return
 		}

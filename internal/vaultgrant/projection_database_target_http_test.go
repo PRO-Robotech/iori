@@ -372,3 +372,57 @@ func toDatabaseTargetWeb(component *ioriv1.ComponentSpec) {
 	component.ContainerPort = proto.Int32(8080)
 	component.ReadinessProbe = &ioriv1.Probe{Port: 8080, Path: "/healthz"}
 }
+
+func TestQualificationCallerCanOnlyReadDatabaseTarget(t *testing.T) {
+	const capture = "spiffe://test.example/cnpg/qualification"
+	f, input, profile := nativeWorkloadRouteFixture(t)
+	request, target := databaseTargetFixture(t, input)
+	cfg := nativeWorkloadRouteConfig(input)
+	routes := cfg.NativeWorkloads
+	routes.RuntimeCallerURI = databaseTargetTestPeer
+	var calls atomic.Int32
+	routes.ReadDatabaseTarget = func(ctx context.Context, address store.Address) (*ioriv1.ControllerTarget, error) {
+		calls.Add(1)
+		if address != request.Address.storeAddress() {
+			t.Error("qualification read a different installation scope")
+		}
+		return target, nil
+	}
+	authority := f.authority(t, profile)
+	for _, peer := range []string{"bad", databaseTargetTestPeer, routes.CallerURI, workloadTargetOtherPeer} {
+		routes.QualificationCallerURI = peer
+		if _, err := NewProjectionAuthorityHandler(authority, cfg); err == nil {
+			t.Fatalf("accepted invalid or reserved qualification caller %q", peer)
+		}
+	}
+	routes.QualificationCallerURI = capture
+	handler, err := NewProjectionAuthorityHandler(authority, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	transport := roleOwnerTestTLSClient(t, capture, handler.ServeHTTP)
+	client, err := NewDatabaseTargetClient(transport, request.InstallationID, request.VaultProfileDigest, request.TargetID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := client.ReadDatabaseTarget(t.Context(), request.Address.storeAddress()); err != nil || !proto.Equal(got, target) {
+		t.Fatalf("qualification target: %v %v", got, err)
+	}
+	for _, path := range []string{WorkloadTargetPath, ProjectionAuthorityPath, NativeWorkloadCatalogPath,
+		NativeWorkloadHistoryPath, RuntimeBindingPath, ProjectProjectionPath, PendingProjectionPath, PublishedProjectionPath, HumanProjectionPath} {
+		other, err := newProjectionAuthorityTransport(transport, path, maxRoleOwnerResponse)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, status, err := other.PostStatus(t.Context(), []byte(`{}`)); err != nil || status != http.StatusForbidden {
+			t.Fatalf("qualification caller reached %q: %d %v", path, status, err)
+		}
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("unexpected target reads %d", calls.Load())
+	}
+	routes.ReadDatabaseTarget = nil
+	if _, err := NewProjectionAuthorityHandler(authority, cfg); err == nil {
+		t.Fatal("enrolled a qualification reader without database target support")
+	}
+}

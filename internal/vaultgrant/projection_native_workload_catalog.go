@@ -34,9 +34,11 @@ type NativeWorkloadRoutes struct {
 	CallerURI        string
 	ProofCallerURI   string
 	RuntimeCallerURI string
-	TargetID         string
-	List             func(context.Context, string) (NativeWorkloadPage, error)
-	Read             func(context.Context, RuntimeBindingIdentity) (*ioriv1.ControllerTarget, error)
+	// QualificationCallerURI grants only the database target read used by the CNPG audit reader.
+	QualificationCallerURI string
+	TargetID               string
+	List                   func(context.Context, string) (NativeWorkloadPage, error)
+	Read                   func(context.Context, RuntimeBindingIdentity) (*ioriv1.ControllerTarget, error)
 	// History enables global key history.
 	History func(context.Context, string) (NativeWorkloadKeyPage, error)
 	// Scoped reads have dedicated callbacks so they never invoke a global scan.
