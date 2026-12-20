@@ -161,34 +161,48 @@ func cnpgNativeAuditCoverageReceipt(event map[string]any, namespace string, nati
 }
 
 func (c *CNPGNativeAuditCoverage) matchesAuditFile(ctx context.Context, raw []byte, through time.Time) bool {
-	selector := cnpgNativeAuditSelector{namespace: c.cfg.Epoch.Namespace.Namespace}
-	seen := make(map[string][]byte, len(c.receipts))
+	return validateCNPGNativeAuditPairs(ctx, raw, c.cfg.Epoch.Namespace.Namespace, c.startedAt, through, len(c.receipts),
+		func(event cnpgNativeAuditCoverageEvent) bool {
+			stages, witnessed := c.receipts[event.id]
+			if event.opening {
+				return witnessed && event.digest == stages.received
+			}
+			return witnessed && event.digest == stages.completed
+		})
+}
+
+// validateCNPGNativeAuditPairs checks the full JSONL stream, including all
+// competing attempts. Each mode supplies its own independent witness.
+func validateCNPGNativeAuditPairs(ctx context.Context, raw []byte, namespace string, start, through time.Time, count int,
+	witness func(cnpgNativeAuditCoverageEvent) bool,
+) bool {
+	selector := cnpgNativeAuditSelector{namespace: namespace}
+	seen := make(map[string][]byte, count)
 	completed := 0
 	for len(raw) > 0 && ctx.Err() == nil {
 		line, rest, newline := bytes.Cut(raw, []byte{'\n'})
 		raw = rest
 		event, valid := cnpgNativeAuditCoverageReceipt(jsonObject(line), selector.namespace, true)
-		stages, witnessed := c.receipts[event.id]
-		if !newline || !valid || !witnessed {
+		if !newline || !valid || (witness != nil && !witness(event)) {
 			return false
 		}
 		opening, inFile := seen[event.id]
 		if event.opening {
-			if event.digest != stages.received || inFile {
+			if inFile || len(seen) >= count {
 				return false
 			}
 			seen[event.id] = line
 			continue
 		}
-		if event.digest != stages.completed || opening == nil {
+		if opening == nil {
 			return false
 		}
 		started, finished := selector.pairTimestamps(&cnpgNativeAuditExchange{received: opening, completed: line, resource: event.resource})
-		if started.IsZero() || started.Before(c.startedAt) || finished.After(through) {
+		if started.IsZero() || started.Before(start) || finished.After(through) {
 			return false
 		}
 		seen[event.id] = nil
 		completed++
 	}
-	return ctx.Err() == nil && completed == len(c.receipts)
+	return ctx.Err() == nil && completed == count
 }
