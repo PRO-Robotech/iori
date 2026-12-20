@@ -13,6 +13,7 @@ import (
 	"net/netip"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/PRO-Robotech/iori/internal/applicationpublish"
 	"github.com/PRO-Robotech/iori/internal/spec"
@@ -31,6 +32,7 @@ const (
 var uidPattern = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 
 type Config struct {
+	Installation string
 	Registry     string
 	APIEndpoint  string
 	AdapterImage string
@@ -57,7 +59,7 @@ func (cfg Config) validate() error {
 	endpoint, err := netip.ParseAddrPort(cfg.APIEndpoint)
 	if err != nil || endpoint.String() != cfg.APIEndpoint || endpoint.Port() != 6443 ||
 		!endpoint.Addr().Is4() || !endpoint.Addr().IsPrivate() ||
-		!applicationpublish.ValidRegistry(cfg.Registry) {
+		!applicationpublish.ValidRegistry(cfg.Registry) || cfg.Installation == "" {
 		return errors.New("invalid application publisher registry or Kubernetes API pin")
 	}
 	for _, image := range []string{cfg.AdapterImage, cfg.ToolingImage} {
@@ -68,20 +70,32 @@ func (cfg Config) validate() error {
 	return nil
 }
 
-func (c *Controller) Reconcile(ctx context.Context, order applicationpublish.Order) (applicationpublish.Result, error) {
+func (c *Controller) Reconcile(ctx context.Context, request applicationpublish.ReconcileRequest) (applicationpublish.Result, error) {
+	order := request.Order
 	image, ok := order.Image(c.cfg.Registry)
-	if !ok {
+	if !ok || request.Installation != c.cfg.Installation {
 		return applicationpublish.Result{}, errors.New("invalid application image publication order")
 	}
 	ctx, cancel := context.WithTimeout(ctx, reconcileBudget)
 	defer cancel()
+	if !request.PermitUntil.IsZero() {
+		if !request.AllowsWrite(time.Now()) {
+			return applicationpublish.Result{}, errors.New("invalid or expired image publication permit")
+		}
+		bounded, finish := context.WithDeadline(ctx, request.PermitUntil)
+		defer finish()
+		ctx = bounded
+	}
 	client, err := c.api.session()
 	if err != nil {
 		return applicationpublish.Result{}, err
 	}
 
 	account := serviceAccount(order.AccountID + "--" + order.ApplicationID)
-	sa, err := client.ensure(ctx, accountsPath, "serviceaccounts", "", account)
+	sa, err := client.ensure(ctx, accountsPath, "serviceaccounts", "", account, request.PermitUntil)
+	if errors.Is(err, errMissing) && request.PermitUntil.IsZero() {
+		return applicationpublish.Result{State: "missing"}, nil
+	}
 	if err != nil || !matchesAccount(sa, account) {
 		return applicationpublish.Result{}, errors.New("could not confirm the owned application publisher ServiceAccount")
 	}
@@ -89,7 +103,10 @@ func (c *Controller) Reconcile(ctx context.Context, order applicationpublish.Ord
 	sum := sha256.Sum256([]byte(order.AccountID + "/" + order.ApplicationID + "/" + digest))
 	name := "import-" + strings.ToLower(base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(sum[:]))
 	expected := c.cfg.job(order, name, sa.Metadata.UID)
-	job, err := client.ensure(ctx, jobsPath, "jobs", "batch", expected)
+	job, err := client.ensure(ctx, jobsPath, "jobs", "batch", expected, request.PermitUntil)
+	if errors.Is(err, errMissing) && request.PermitUntil.IsZero() {
+		return applicationpublish.Result{State: "missing"}, nil
+	}
 	if err != nil || !matchesJob(job, expected) {
 		return applicationpublish.Result{}, errors.New("could not confirm the exact application publisher Job")
 	}

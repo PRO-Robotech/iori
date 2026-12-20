@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/PRO-Robotech/iori/internal/applicationpublish"
 )
@@ -25,7 +26,7 @@ const (
 
 func fixtureConfig() Config {
 	return Config{
-		Registry: "bootstrap.example:5443", APIEndpoint: "10.244.0.1:6443",
+		Installation: applicationpublish.KindInstallationID, Registry: "bootstrap.example:5443", APIEndpoint: "10.244.0.1:6443",
 		AdapterImage: "bootstrap.example:5443/iori/adapter@sha256:" + strings.Repeat("a", 64),
 		ToolingImage: "bootstrap.example:5443/iori/tools@sha256:" + strings.Repeat("b", 64),
 	}
@@ -35,6 +36,13 @@ func fixtureOrder() applicationpublish.Order {
 	return applicationpublish.Order{
 		AccountID: "acc0123456789abcdefg", ApplicationID: "iap-0123456789abcdefg", Subject: "user:usr0123456789abcdefg",
 		Source: "bootstrap.example:5443/iori/imports/app@sha256:" + strings.Repeat("c", 64),
+	}
+}
+
+func permitted(order applicationpublish.Order) applicationpublish.ReconcileRequest {
+	return applicationpublish.ReconcileRequest{
+		Order: order, Installation: applicationpublish.KindInstallationID,
+		PermitUntil: time.Now().Add(applicationpublish.PermitLifetime - 100*time.Millisecond),
 	}
 }
 
@@ -159,7 +167,7 @@ func TestApplicationJobReconcilesExactWorkerAndThenOnlyReads(t *testing.T) {
 	f := &apiFixture{loseCreateReply: true}
 	c := newFixture(t, f)
 	order := fixtureOrder()
-	result, err := c.Reconcile(t.Context(), order)
+	result, err := c.Reconcile(t.Context(), permitted(order))
 	if err != nil || result != (applicationpublish.Result{State: "pending"}) {
 		t.Fatalf("unexpected first result %v, %v", result, err)
 	}
@@ -176,7 +184,7 @@ func TestApplicationJobReconcilesExactWorkerAndThenOnlyReads(t *testing.T) {
 	f.Unlock()
 	image, _ := order.Image(c.cfg.Registry)
 	order.Subject = "user:usr00000000000000003"
-	result, err = c.Reconcile(t.Context(), order)
+	result, err = c.Reconcile(t.Context(), applicationpublish.ReconcileRequest{Order: order, Installation: c.cfg.Installation})
 	if err != nil || result != (applicationpublish.Result{State: "published", Image: image}) {
 		t.Fatalf("unexpected readback %v, %v", result, err)
 	}
@@ -294,17 +302,17 @@ func TestApplicationJobRejectsInvalidOrdersAndCollisions(t *testing.T) {
 			order := fixtureOrder()
 			invalid := order
 			invalid.Source = strings.Replace(invalid.Source, "/iori/imports/", "/elsewhere/", 1)
-			if _, err := c.Reconcile(t.Context(), invalid); err == nil || len(f.requests) != 0 {
+			if _, err := c.Reconcile(t.Context(), permitted(invalid)); err == nil || len(f.requests) != 0 {
 				t.Fatal("invalid order reached Kubernetes")
 			}
-			if _, err := c.Reconcile(t.Context(), order); err != nil {
+			if _, err := c.Reconcile(t.Context(), permitted(order)); err != nil {
 				t.Fatal(err)
 			}
 			f.Lock()
 			f.override = test.edit
 			f.requests = nil
 			f.Unlock()
-			if result, err := c.Reconcile(t.Context(), order); err == nil || result != (applicationpublish.Result{}) {
+			if result, err := c.Reconcile(t.Context(), permitted(order)); err == nil || result != (applicationpublish.Result{}) {
 				t.Fatalf("accepted untrusted result: %v, %v", result, err)
 			}
 			f.Lock()
@@ -321,8 +329,37 @@ func TestApplicationJobRejectsInvalidOrdersAndCollisions(t *testing.T) {
 func TestApplicationJobRequiresCreateReadbackOfTheSameUID(t *testing.T) {
 	f := &apiFixture{replaceJobUID: true}
 	c := newFixture(t, f)
-	if result, err := c.Reconcile(t.Context(), fixtureOrder()); err == nil || result != (applicationpublish.Result{}) {
+	if result, err := c.Reconcile(t.Context(), permitted(fixtureOrder())); err == nil || result != (applicationpublish.Result{}) {
 		t.Fatalf("accepted an unconfirmed Job %v, %v", result, err)
+	}
+}
+
+func TestApplicationJobDoesNotPostWithoutItsCurrentPermit(t *testing.T) {
+	f := &apiFixture{}
+	c := newFixture(t, f)
+	request := permitted(fixtureOrder())
+	expired := request
+	expired.PermitUntil = time.Now().Add(-time.Second)
+	wrongInstallation := request
+	wrongInstallation.Installation = "foreign"
+	for _, invalid := range []applicationpublish.ReconcileRequest{expired, wrongInstallation} {
+		if _, err := c.Reconcile(t.Context(), invalid); err == nil || len(f.requests) != 0 {
+			t.Fatalf("invalid permit reached Kubernetes: %v", err)
+		}
+	}
+	request.PermitUntil = time.Time{}
+	if result, err := c.Reconcile(t.Context(), request); err != nil || result.State != "missing" {
+		t.Fatalf("read-only reconciliation of an absent worker: %v, %v", result, err)
+	}
+	client, err := c.api.session()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.ensure(t.Context(), accountsPath, "serviceaccounts", "", serviceAccount("fixture"), expired.PermitUntil); err == nil {
+		t.Fatal("last writer accepted an expired permit")
+	}
+	if f.accountCreates != 0 || f.jobCreates != 0 {
+		t.Fatal("read-only or expired request created a worker")
 	}
 }
 
@@ -333,7 +370,7 @@ func TestApplicationJobConcurrentOrdersConvergeOnOneWorker(t *testing.T) {
 	var calls sync.WaitGroup
 	for range 8 {
 		calls.Go(func() {
-			if result, err := c.Reconcile(t.Context(), order); err != nil || result.State != "pending" {
+			if result, err := c.Reconcile(t.Context(), permitted(order)); err != nil || result.State != "pending" {
 				t.Errorf("concurrent reconciliation did not converge: %v, %v", result, err)
 			}
 		})

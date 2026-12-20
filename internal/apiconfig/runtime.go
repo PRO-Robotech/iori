@@ -368,7 +368,7 @@ func (c Config) LoadRuntime() (apiruntime.Config, error) {
 		if err != nil {
 			return apiruntime.Config{}, fmt.Errorf("configure image publisher identity: %w", err)
 		}
-		result.ImagePipeline = &apiruntime.ImagePipeline{Registry: pipeline.Registry, Owner: owner}
+		result.ImagePipeline = &apiruntime.ImagePipeline{Registry: pipeline.Registry, Installation: c.InstallationID, Owner: owner}
 	}
 	if runtime.WorkloadEnrollment != nil {
 		if result.WorkloadEnrollment, err = runtime.WorkloadEnrollment.load(c.CLILogin); err != nil {

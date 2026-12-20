@@ -44,7 +44,9 @@ type gateFixture struct {
 	granted       bool
 	fail          error
 	denyAuth      error
+	queueErr      error
 	calls, checks int
+	state         string
 	result        Result
 	gate          *Gate
 }
@@ -56,10 +58,10 @@ func newFixture(t *testing.T) *gateFixture {
 		actor: access.Actor{SubjectID: testSubject, AccountID: testAccount, Level: 2, ExpiresAt: time.Now().Add(time.Minute)},
 		registration: store.Registration{Confirmed: true, ParentConfirmed: true, NativeSourceVersion: time.Now().Truncate(time.Microsecond),
 			Address: store.Address{AccountID: testAccount, ProjectID: "prj0123456789abcdefg", ApplicationID: testApp}},
-		result: Result{State: "published", Image: testTarget},
+		state: "published", result: Result{State: "published", Image: testTarget},
 	}
 	var err error
-	fixture.gate, err = NewGate(testSource, fixture, fixture, fixture)
+	fixture.gate, err = NewGate(testSource, KindInstallationID, fixture, fixture, fixture)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -88,13 +90,22 @@ func (f *gateFixture) Check(_ context.Context, actor access.Actor, object, relat
 	return f.granted, f.fail
 }
 
-func (f *gateFixture) Post(_ context.Context, raw []byte) ([]byte, error) {
-	f.calls++
-	var order Order
-	if !Decode(raw, &order) || order != (Order{testAccount, testApp, testSubject, testImport}) || bytes.Contains(raw, []byte("opaque-session")) {
-		f.t.Fatal("unexpected order on channel to publisher")
+func (f *gateFixture) ImageImportTokenID(_ context.Context, actor access.Actor) (string, error) {
+	if actor != f.actor {
+		f.t.Fatal("wrong requester")
 	}
-	return json.Marshal(f.result)
+	return "token-id", nil
+}
+
+func (f *gateFixture) RequestImageImport(_ context.Context, intent store.ImageImportIntent, permit store.ImageImportPermit) (string, error) {
+	f.calls++
+	if intent != (store.ImageImportIntent{Installation: KindInstallationID, Address: f.registration.Address, Digest: testDigest, Source: testImport}) ||
+		permit.Subject != testSubject || permit.TokenID != "token-id" || permit.ID == "" ||
+		!permit.RegistrationVersion.Equal(f.registration.NativeSourceVersion) || permit.Expires.After(f.actor.ExpiresAt) ||
+		permit.Expires.After(time.Now().Add(PermitLifetime)) {
+		f.t.Fatal("unexpected durable image import request")
+	}
+	return f.state, f.queueErr
 }
 
 func request(method, path string, value any) *http.Request {
@@ -115,14 +126,14 @@ func (f *gateFixture) call(r *http.Request) *httptest.ResponseRecorder {
 	return w
 }
 
-func TestPipelineValidatesEveryRequestAndNeverForwardsCredential(t *testing.T) {
+func TestPipelineValidatesEveryRequestAndStoresOnlyTheRevocationKey(t *testing.T) {
 	f := newFixture(t)
 	r := func() *http.Request { return request("POST", testAddress, Import{testImport}) }
-	f.result = Result{State: "pending"}
+	f.state = "pending"
 	if got := f.call(r()); got.Code != 202 || strings.TrimSpace(got.Body.String()) != `{"state":"pending"}` {
 		t.Fatalf("pending %d", got.Code)
 	}
-	f.result = Result{State: "published", Image: testTarget}
+	f.state = "published"
 	got := f.call(r())
 	if got.Code != 200 || !strings.Contains(got.Body.String(), testTarget) {
 		t.Fatalf("published %d", got.Code)
@@ -174,19 +185,25 @@ func TestPipelineRejectsInvalidPrincipalScopeOrSourceBeforeDispatch(t *testing.T
 	}
 }
 
-func TestPipelineNeverConfirmsUnverifiedDigestOrOtherAddress(t *testing.T) {
-	for _, result := range []Result{{"published", testImport}, {"published", testTarget + "1"}, {"pending", testTarget}, {"unknown", ""}, {"published", ""}} {
+func TestPipelineNeverConfirmsUnavailableOrUnknownQueueState(t *testing.T) {
+	for _, scenario := range []struct {
+		state  string
+		err    error
+		status int
+	}{
+		{"unknown", nil, 503}, {"published", errors.New("WAL unavailable"), 503}, {"", store.ErrImageImportConflict, 422},
+	} {
 		f := newFixture(t)
-		f.result = result
-		if w := f.call(request("POST", testAddress, Import{testImport})); w.Code != 503 || w.Body.Len() != 0 {
+		f.state, f.queueErr = scenario.state, scenario.err
+		if w := f.call(request("POST", testAddress, Import{testImport})); w.Code != scenario.status || w.Body.Len() != 0 {
 			t.Fatalf("invalid receipt exposed: %d", w.Code)
 		}
 	}
 }
 
-func (f *gateFixture) Reconcile(_ context.Context, order Order) (Result, error) {
+func (f *gateFixture) Reconcile(_ context.Context, request ReconcileRequest) (Result, error) {
 	f.calls++
-	if order != (Order{testAccount, testApp, testSubject, testImport}) {
+	if request.Order != (Order{testAccount, testApp, testSubject, testImport}) || request.Installation != KindInstallationID {
 		f.t.Fatal("invalid worker request")
 	}
 	return f.result, nil
@@ -217,7 +234,7 @@ func peer(t *testing.T, uri string) *tls.ConnectionState {
 
 func TestPublisherOnlyAcceptsAuthenticatedGatewayAndExactResult(t *testing.T) {
 	f := newFixture(t)
-	handler := ownerHandler(testSource, f)
+	handler := ownerHandler(testSource, KindInstallationID, f)
 	for _, tc := range []struct {
 		state  *tls.ConnectionState
 		bearer bool
@@ -225,7 +242,9 @@ func TestPublisherOnlyAcceptsAuthenticatedGatewayAndExactResult(t *testing.T) {
 	}{
 		{nil, false, 403}, {peer(t, OwnerURI), false, 403}, {peer(t, ClientURI), true, 403}, {peer(t, ClientURI), false, 200},
 	} {
-		r := request("POST", OwnerPath, Order{testAccount, testApp, testSubject, testImport})
+		r := request("POST", OwnerPath, ReconcileRequest{
+			Order: Order{testAccount, testApp, testSubject, testImport}, Installation: KindInstallationID,
+		})
 		r.TLS = tc.state
 		if tc.bearer {
 			r.Header.Set("Authorization", "Bearer opaque-session")
@@ -238,5 +257,28 @@ func TestPublisherOnlyAcceptsAuthenticatedGatewayAndExactResult(t *testing.T) {
 	}
 	if f.calls != 1 {
 		t.Fatalf("got %d orders", f.calls)
+	}
+}
+
+func TestPublisherRejectsForeignAndExpiredPermitsBeforeReconciliation(t *testing.T) {
+	f := newFixture(t)
+	handler := ownerHandler(testSource, KindInstallationID, f)
+	for _, tc := range []struct {
+		installation string
+		deadline     time.Time
+		status       int
+	}{
+		{"foreign", time.Now().Add(time.Second), 400},
+		{KindInstallationID, time.Now().Add(-time.Second), 409},
+		{KindInstallationID, time.Now().Add(time.Minute), 409},
+	} {
+		r := request("POST", OwnerPath, ReconcileRequest{Order: Order{testAccount, testApp, testSubject, testImport},
+			Installation: tc.installation, PermitUntil: tc.deadline.UTC()})
+		r.TLS = peer(t, ClientURI)
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, r)
+		if w.Code != tc.status || f.calls != 0 {
+			t.Fatalf("unsafe permit dispatched, got status %d and %d calls", w.Code, f.calls)
+		}
 	}
 }

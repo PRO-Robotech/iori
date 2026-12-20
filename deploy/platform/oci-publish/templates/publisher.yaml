@@ -143,7 +143,7 @@ metadata:
 immutable: true
 data:
   source-ca.crt: {{ $sourceCA | quote }}
-  server.json: {{ dict "registry" $source "apiEndpoint" (printf "%s:%d" $apiBackend $apiPort) "adapterImage" $adapter "toolingImage" $tooling "carrierDigest" $carrierDigest | mustToJson | quote }}
+  server.json: {{ dict "installationId" "iori-mvp" "registry" $source "apiEndpoint" (printf "%s:%d" $apiBackend $apiPort) "adapterImage" $adapter "toolingImage" $tooling "carrierDigest" $carrierDigest | mustToJson | quote }}
 ---
 apiVersion: v1
 kind: ServiceAccount

@@ -56,6 +56,7 @@ func serveImagePublisher(ctx context.Context, log io.Writer) error {
 		return errors.New("missing image publisher profile")
 	}
 	var cfg struct {
+		Installation  string `json:"installationId"`
 		Registry      string `json:"registry"`
 		APIEndpoint   string `json:"apiEndpoint"`
 		AdapterImage  string `json:"adapterImage"`
@@ -70,7 +71,10 @@ func serveImagePublisher(ctx context.Context, log io.Writer) error {
 	if err := kindpublisher.ValidateCarrierPublication(cfg.CarrierDigest, cfg.APIEndpoint); err != nil {
 		return err
 	}
-	controller, err := applicationjob.New(applicationjob.Config{Registry: cfg.Registry, APIEndpoint: cfg.APIEndpoint, AdapterImage: cfg.AdapterImage, ToolingImage: cfg.ToolingImage})
+	if cfg.Installation != applicationpublish.KindInstallationID {
+		return errors.New("invalid application publisher installation")
+	}
+	controller, err := applicationjob.New(applicationjob.Config{Installation: cfg.Installation, Registry: cfg.Registry, APIEndpoint: cfg.APIEndpoint, AdapterImage: cfg.AdapterImage, ToolingImage: cfg.ToolingImage})
 	if err != nil {
 		return err
 	}
@@ -79,7 +83,7 @@ func serveImagePublisher(ctx context.Context, log io.Writer) error {
 	if err != nil || !roots.AppendCertsFromPEM(trust) {
 		return errors.New("invalid publisher client trust")
 	}
-	server, err := applicationpublish.Server(cfg.Registry, func() (tls.Certificate, error) {
+	server, err := applicationpublish.Server(cfg.Registry, cfg.Installation, func() (tls.Certificate, error) {
 		return tls.LoadX509KeyPair("/inputs/tls/tls.crt", "/inputs/tls/tls.key")
 	}, roots, controller)
 	if err != nil {

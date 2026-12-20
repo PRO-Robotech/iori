@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/http"
 	"reflect"
+	"sync"
 	"time"
 
 	"github.com/PRO-Robotech/corelib/db"
@@ -95,10 +96,10 @@ type MaintenanceConfig struct {
 	Contour  *maintenancehttp.Contour
 }
 
-// ImagePipeline sends authorized import requests to an independent CI owner.
+// ImagePipeline dispatches durably authorized imports to the Kubernetes owner.
 type ImagePipeline struct {
-	Registry string
-	Owner    applicationpublish.Dispatcher
+	Registry, Installation string
+	Owner                  applicationpublish.Dispatcher
 }
 
 // Config carries the installed process credentials and signature verifiers.
@@ -183,6 +184,7 @@ type Runtime struct {
 	vault                   *access.DirectKaname
 	maintenance             *access.Kaname
 	cliLogin                *cliportal.PublicLogin
+	imageImports            *applicationpublish.Controller
 	closeCLILogin           func() error
 	closeWorkloadEnrollment func() error
 }
@@ -363,8 +365,13 @@ func New(ctx context.Context, cfg Config, authorities Authorities) (_ *Runtime, 
 		}
 		cfg.Listeners.VaultProjectionAuthority = listener
 	}
+	var imageImports *applicationpublish.Controller
 	if pipeline := cfg.ImagePipeline; pipeline != nil {
-		cfg.Listeners.ImagePipeline, err = applicationpublish.NewGate(pipeline.Registry, public, repository, pipeline.Owner)
+		cfg.Listeners.ImagePipeline, err = applicationpublish.NewGate(pipeline.Registry, pipeline.Installation, public, repository, repository)
+		if err != nil {
+			return nil, err
+		}
+		imageImports, err = applicationpublish.NewController(pipeline.Registry, pipeline.Installation, repository, repository, public, pipeline.Owner)
 		if err != nil {
 			return nil, err
 		}
@@ -395,22 +402,21 @@ func New(ctx context.Context, cfg Config, authorities Authorities) (_ *Runtime, 
 		return nil, err
 	}
 	return &Runtime{server: host, pools: pools, public: public, private: private, vault: vaultAuthority, maintenance: maintenanceAuthority,
-		cliLogin: cliLogin, closeCLILogin: closeCLILogin, closeWorkloadEnrollment: closeWorkloadEnrollment}, nil
+		cliLogin: cliLogin, imageImports: imageImports, closeCLILogin: closeCLILogin, closeWorkloadEnrollment: closeWorkloadEnrollment}, nil
 }
 
 func (r *Runtime) Run(ctx context.Context) error {
-	if r.cliLogin == nil {
-		return r.server.Run(ctx)
+	workerContext, cancel := context.WithCancel(ctx)
+	var workers sync.WaitGroup
+	if r.cliLogin != nil {
+		workers.Go(func() { r.cliLogin.RunCleanup(workerContext) })
 	}
-	cleanup, cancel := context.WithCancel(ctx)
-	finished := make(chan struct{})
-	go func() {
-		defer close(finished)
-		r.cliLogin.RunCleanup(cleanup)
-	}()
+	if r.imageImports != nil {
+		workers.Go(func() { r.imageImports.Run(workerContext) })
+	}
 	err := r.server.Run(ctx)
 	cancel()
-	<-finished
+	workers.Wait()
 	return err
 }
 

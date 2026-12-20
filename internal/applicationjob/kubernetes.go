@@ -140,15 +140,20 @@ func (s session) read(ctx context.Context, path, resource, group, name string) (
 	return result, nil
 }
 
-func (s session) ensure(ctx context.Context, path, resource, group string, expected nativeObject) (nativeObject, error) {
+func (s session) ensure(ctx context.Context, path, resource, group string, expected nativeObject, permitUntil time.Time) (nativeObject, error) {
 	name := expected.Metadata.Name
 	current, err := s.read(ctx, path, resource, group, name)
-	if !errors.Is(err, errMissing) {
+	if !errors.Is(err, errMissing) || permitUntil.IsZero() {
 		return current, err
 	}
 	body, err := json.Marshal(expected)
 	if err != nil {
 		return nativeObject{}, errAPI
+	}
+	// Check again immediately before each POST, including a Job after an SA
+	// readback. Only the caller's own unexpired permit can authorize a create.
+	if ctx.Err() != nil || !time.Now().Before(permitUntil) {
+		return nativeObject{}, errors.New("application publisher create permit expired")
 	}
 	code, raw, createErr := s.request(ctx, http.MethodPost, path, body)
 	var created nativeObject

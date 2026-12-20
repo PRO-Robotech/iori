@@ -18,11 +18,28 @@ import (
 )
 
 type Reconciler interface {
-	Reconcile(context.Context, Order) (Result, error)
+	Reconcile(context.Context, ReconcileRequest) (Result, error)
 }
 
-func Server(registry string, load func() (tls.Certificate, error), clients *x509.CertPool, controller Reconciler) (*http.Server, error) {
-	if !ValidRegistry(registry) || controller == nil || clients == nil || clients.Equal(x509.NewCertPool()) || load == nil {
+const (
+	PermitLifetime     = 4 * time.Second
+	KindInstallationID = "iori-mvp"
+)
+
+// ReconcileRequest identifies one persisted order. A zero permit is a status
+// read and grants no authorization to create Kubernetes objects.
+type ReconcileRequest struct {
+	Order
+	Installation string    `json:"installationId"`
+	PermitUntil  time.Time `json:"permitUntil"`
+}
+
+func (r ReconcileRequest) AllowsWrite(now time.Time) bool {
+	return now.Before(r.PermitUntil) && !r.PermitUntil.After(now.Add(PermitLifetime))
+}
+
+func Server(registry, installation string, load func() (tls.Certificate, error), clients *x509.CertPool, controller Reconciler) (*http.Server, error) {
+	if !ValidRegistry(registry) || installation == "" || controller == nil || clients == nil || clients.Equal(x509.NewCertPool()) || load == nil {
 		return nil, errors.New("invalid image publisher server identity or registry")
 	}
 	// Projected cert-manager volumes can rotate while a Deployment is running.
@@ -41,7 +58,7 @@ func Server(registry string, load func() (tls.Certificate, error), clients *x509
 		return nil, err
 	}
 	return &http.Server{
-		Addr: ":9443", Handler: ownerHandler(registry, controller),
+		Addr: ":9443", Handler: ownerHandler(registry, installation, controller),
 		ErrorLog:          log.New(io.Discard, "", 0),
 		ReadHeaderTimeout: 3 * time.Second, ReadTimeout: 5 * time.Second,
 		WriteTimeout: 6 * time.Second, IdleTimeout: 5 * time.Second, MaxHeaderBytes: 16 << 10,
@@ -64,7 +81,7 @@ func clientAuthenticated(state *tls.ConnectionState) bool {
 		ownerhttp.MatchesPeerURI(state.PeerCertificates[0], ClientURI)
 }
 
-func ownerHandler(registry string, controller Reconciler) http.Handler {
+func ownerHandler(registry, installation string, controller Reconciler) http.Handler {
 	slots := make(chan struct{}, 8)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
@@ -87,15 +104,19 @@ func ownerHandler(registry string, controller Reconciler) http.Handler {
 			w.WriteHeader(http.StatusTooManyRequests)
 			return
 		}
-		var order Order
+		var order ReconcileRequest
 		data, err := io.ReadAll(io.LimitReader(r.Body, maxBody+1))
 		if err != nil || !Decode(data, &order) {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
 		expected, ok := order.Image(registry)
-		if !ok {
+		if !ok || order.Installation != installation {
 			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if !order.PermitUntil.IsZero() && !order.AllowsWrite(time.Now()) {
+			w.WriteHeader(http.StatusConflict)
 			return
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), 4*time.Second)
@@ -112,5 +133,5 @@ func ownerHandler(registry string, controller Reconciler) http.Handler {
 
 func (result Result) valid(expected string) bool {
 	return (result.State == "published" && result.Image == expected && expected != "") ||
-		(result.Image == "" && (result.State == "pending" || result.State == "failed"))
+		(result.Image == "" && (result.State == "pending" || result.State == "failed" || result.State == "missing"))
 }

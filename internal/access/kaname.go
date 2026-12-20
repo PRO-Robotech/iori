@@ -98,6 +98,7 @@ type actorVerification struct {
 	authority      *Kaname
 	actor          Actor
 	request        context.Context
+	tokenID        string
 	revalidate     func(context.Context) error
 	credentialCopy func() []byte
 	digest         [sha256.Size]byte
@@ -264,7 +265,7 @@ func (k *Kaname) Authenticate(ctx context.Context, bearer string) (Actor, error)
 		return Actor{}, ErrUnauthenticated
 	}
 	actor.verification = &actorVerification{
-		authority: k, actor: actor, request: requestContext, revalidate: revalidate,
+		authority: k, actor: actor, request: requestContext, tokenID: jti, revalidate: revalidate,
 		credentialCopy: func() []byte { return []byte(bearer) }, digest: sha256.Sum256([]byte(bearer)),
 	}
 	return actor, nil
@@ -537,14 +538,25 @@ func (k *Kaname) askIAM(ctx context.Context, actor Actor, subjectID, object, rel
 	if err != nil {
 		return false, err
 	}
-	traceID := TraceIDFromContext(ctx)
-	if !canonicalID.MatchString(traceID) {
-		traceID = rand.Text()
-	}
 	ctx, cancel := context.WithTimeout(ctx, k.timeout)
 	defer cancel()
 	if err := verification.check(ctx); err != nil {
 		return false, err
+	}
+	allowed, err := k.checkIAM(ctx, subjectID, object, relation)
+	if err != nil {
+		return false, err
+	}
+	if !time.Now().Before(actor.ExpiresAt) {
+		return false, ErrUnauthenticated
+	}
+	return allowed, nil
+}
+
+func (k *Kaname) checkIAM(ctx context.Context, subjectID, object, relation string) (bool, error) {
+	traceID := TraceIDFromContext(ctx)
+	if !canonicalID.MatchString(traceID) {
+		traceID = rand.Text()
 	}
 	reply, err := k.iam.Check(metadata.NewOutgoingContext(ctx, nil), &iamv1.CheckRequest{
 		SubjectId:   subjectID,
@@ -556,9 +568,6 @@ func (k *Kaname) askIAM(ctx context.Context, actor Actor, subjectID, object, rel
 	if err != nil || reply == nil || ctx.Err() != nil {
 		return false, apierror.DependencyFor(apierror.SourceKaname,
 			fmt.Errorf("%w: Kaname permission check (%s)", ErrUnavailable, status.Code(err)))
-	}
-	if !time.Now().Before(actor.ExpiresAt) {
-		return false, ErrUnauthenticated
 	}
 	return reply.GetAllowed(), nil
 }

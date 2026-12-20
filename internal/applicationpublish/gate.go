@@ -59,23 +59,33 @@ type catalog interface {
 	GetRegistration(context.Context, string, string) (store.Registration, error)
 }
 
+type importAuthority interface {
+	access.Authority
+	ImageImportTokenID(context.Context, access.Actor) (string, error)
+}
+
+type importRequester interface {
+	RequestImageImport(context.Context, store.ImageImportIntent, store.ImageImportPermit) (string, error)
+}
+
 type Dispatcher interface {
 	Post(context.Context, []byte) ([]byte, error)
 }
 
 type Gate struct {
-	registry  string
-	authority access.Authority
-	catalog   catalog
-	owner     Dispatcher
-	slots     chan struct{}
+	registry, installation string
+	authority              importAuthority
+	catalog                catalog
+	imports                importRequester
+	slots                  chan struct{}
 }
 
-func NewGate(sourceRegistry string, a access.Authority, db catalog, d Dispatcher) (*Gate, error) {
-	if !ValidRegistry(sourceRegistry) || a == nil || db == nil || d == nil {
+func NewGate(sourceRegistry, installation string, authority importAuthority, db catalog, requests importRequester) (*Gate, error) {
+	if !ValidRegistry(sourceRegistry) || installation == "" || authority == nil || db == nil || requests == nil {
 		return nil, errors.New("invalid external image publication profile")
 	}
-	return &Gate{sourceRegistry, a, db, d, make(chan struct{}, 8)}, nil
+	return &Gate{registry: sourceRegistry, installation: installation, authority: authority, catalog: db,
+		imports: requests, slots: make(chan struct{}, 8)}, nil
 }
 
 func ValidRegistry(host string) bool {
@@ -180,18 +190,33 @@ func (g *Gate) admit(r *http.Request) (Result, int) {
 	if !allowed || !time.Now().Before(actor.ExpiresAt) {
 		return zero, http.StatusForbidden
 	}
-	payload, _ := json.Marshal(order)
-	out, err := g.owner.Post(ctx, payload)
-	var result Result
-	if err != nil || !Decode(out, &result) {
+	tokenID, err := g.authority.ImageImportTokenID(ctx, actor)
+	if err != nil {
+		return zero, authError(err)
+	}
+	_, digest, _ := strings.Cut(target, "@")
+	permitExpires := time.Now().Add(PermitLifetime)
+	if actor.ExpiresAt.Before(permitExpires) {
+		permitExpires = actor.ExpiresAt
+	}
+	state, err := g.imports.RequestImageImport(ctx, store.ImageImportIntent{
+		Installation: g.installation, Address: row.Address, Digest: digest, Source: order.Source,
+	}, store.ImageImportPermit{
+		ID: ids.NewID("req"), Subject: actor.SubjectID, TokenID: tokenID,
+		RegistrationVersion: row.NativeSourceVersion, Expires: permitExpires,
+	})
+	if errors.Is(err, store.ErrImageImportConflict) {
+		return zero, http.StatusUnprocessableEntity
+	}
+	if err != nil {
 		return zero, http.StatusServiceUnavailable
 	}
-	switch {
-	case result.State == "published" && result.Image == target:
-		return result, http.StatusOK
-	case result.State == "pending" && result.Image == "":
-		return result, http.StatusAccepted
-	case result.State == "failed" && result.Image == "":
+	switch state {
+	case "published":
+		return Result{State: "published", Image: target}, http.StatusOK
+	case "pending", "running":
+		return Result{State: "pending"}, http.StatusAccepted
+	case "failed":
 		return zero, http.StatusUnprocessableEntity
 	default:
 		return zero, http.StatusServiceUnavailable
