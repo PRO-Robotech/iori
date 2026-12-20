@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"strings"
 	"unicode/utf8"
 
@@ -21,6 +22,7 @@ type selfServiceOptions struct {
 	email    string
 	resend   bool
 	complete bool
+	attached bool
 }
 
 func isSelfServiceCommand(name string) bool {
@@ -33,12 +35,7 @@ func isSelfServiceCommand(name string) bool {
 
 func parseSelfServiceCommand(cmd *command, flags *commandFlags, args []string) (command, error) {
 	singleStringFlag(flags, "email", &cmd.selfService.email)
-	switch cmd.name {
-	case "auth verify-email":
-		flags.BoolVar(&cmd.selfService.resend, "resend", false, "request a new confirmation code")
-	case "auth recover":
-		flags.BoolVar(&cmd.selfService.complete, "complete", false, "use the existing recovery code to set a new password")
-	}
+	selfServiceActionFlags(cmd, flags)
 	if err := flags.parse(args); err != nil {
 		return *cmd, err
 	}
@@ -52,6 +49,15 @@ func parseSelfServiceCommand(cmd *command, flags *commandFlags, args []string) (
 		}
 	}
 	return *cmd, flags.validateOutput(cmd.output, "table", "json")
+}
+
+func selfServiceActionFlags(cmd *command, flags *commandFlags) {
+	switch cmd.name {
+	case "auth verify-email":
+		flags.BoolVar(&cmd.selfService.resend, "resend", false, "request a new confirmation code")
+	case "auth recover":
+		flags.BoolVar(&cmd.selfService.complete, "complete", false, "use the existing recovery code to set a new password")
+	}
 }
 
 func validSelfServiceEmail(email string) bool {
@@ -73,12 +79,25 @@ func runLocalSelfService(ctx context.Context, cmd command, stdin io.Reader, stdo
 		fmt.Fprintln(stderr, err)
 		return 2
 	}
-	origin, err := ioriclient.NormalizeOrigin(configured.Issuer)
-	if err != nil || origin != configured.Issuer {
+	return runSelfServiceAtOrigin(ctx, cmd, configured.Issuer, configured.CAFile, stdin, stdout, stderr)
+}
+
+func runInstalledSelfService(ctx context.Context, cmd command, stdin io.Reader, stdout, stderr io.Writer) int {
+	caFile := os.Getenv("IORI_ADMIN_CA_FILE")
+	if caFile == "" {
+		fmt.Fprintln(stderr, "The installed profile must provide the Kaname CA.")
+		return 2
+	}
+	return runSelfServiceAtOrigin(ctx, cmd, os.Getenv("IORI_ADMIN_KANAME_ORIGIN"), caFile, stdin, stdout, stderr)
+}
+
+func runSelfServiceAtOrigin(ctx context.Context, cmd command, issuer, caFile string, stdin io.Reader, stdout, stderr io.Writer) int {
+	origin, err := ioriclient.NormalizeOrigin(issuer)
+	if err != nil || origin != issuer {
 		fmt.Fprintln(stderr, "The trusted profile must specify a public Kaname HTTPS issuer.")
 		return 2
 	}
-	transport, err := ioriclient.NewSingleExchangeTransport(configured.CAFile)
+	transport, err := ioriclient.NewSingleExchangeTransport(caFile)
 	if err != nil {
 		fmt.Fprintln(stderr, "Cannot load the trusted Kaname CA.")
 		return 2
@@ -203,11 +222,11 @@ func verifySelfServiceEmail(ctx context.Context, client *kanameAuthClient, cmd c
 		verified, err = client.loginForVerification(ctx, address, password)
 	}
 	clear(password)
-	verify := authNextCommand(cmd.profile, "verify-email")
+	verify := authNextCommand(cmd, "verify-email")
 	if err != nil {
 		if ctx.Err() == nil {
 			fmt.Fprintf(in.stderr, "To continue verification for a registered address, run %s. For a forgotten password, run %s.\n",
-				verify, authNextCommand(cmd.profile, "recover"))
+				verify, authNextCommand(cmd, "recover"))
 			if cmd.name == "auth register" {
 				fmt.Fprintln(in.stderr, "If your invitation expired, ask the account owner to renew it.")
 			}
@@ -233,7 +252,7 @@ func verifySelfServiceEmail(ctx context.Context, client *kanameAuthClient, cmd c
 			return selfServiceResult{}, adminRegistrationError(ctx, in.stderr, "Kaname email verification", err)
 		}
 	}
-	return selfServiceResult{"verified", "Email verified. Sign in with " + authNextCommand(cmd.profile, "login --acr 2") + "."}, 0
+	return selfServiceResult{"verified", "Email verified. Sign in with " + authNextCommand(cmd, "login --acr 2") + "."}, 0
 }
 
 func recoverSelfServiceAccess(ctx context.Context, client *kanameAuthClient, cmd command, address string, in selfServiceInput) (selfServiceResult, int) {
@@ -242,7 +261,7 @@ func recoverSelfServiceAccess(ctx context.Context, client *kanameAuthClient, cmd
 			return selfServiceResult{}, adminRegistrationError(ctx, in.stderr, "Kaname recovery request", err)
 		}
 		return selfServiceResult{"requested", "If recovery is available for this address, check your email. Use the code with " +
-			authNextCommand(cmd.profile, "recover --complete") + "."}, 0
+			authNextCommand(cmd, "recover --complete") + "."}, 0
 	}
 	code, err := in.read("Code from the Kaname recovery email", false)
 	if err != nil {
@@ -257,18 +276,24 @@ func recoverSelfServiceAccess(ctx context.Context, client *kanameAuthClient, cmd
 	clear(password)
 	if err != nil {
 		fmt.Fprintf(in.stderr, "Check the code by repeating %s. For an expired code, request a new one with %s.\n",
-			authNextCommand(cmd.profile, "recover --complete"), authNextCommand(cmd.profile, "recover"))
+			authNextCommand(cmd, "recover --complete"), authNextCommand(cmd, "recover"))
 		return selfServiceResult{}, adminRegistrationError(ctx, in.stderr, "Kaname password recovery", err)
 	}
 	if !verified {
-		return selfServiceResult{"recovered", "Password reset. Confirm the address with " + authNextCommand(cmd.profile, "verify-email") + "."}, 0
+		return selfServiceResult{"recovered", "Password reset. Confirm the address with " + authNextCommand(cmd, "verify-email") + "."}, 0
 	}
-	return selfServiceResult{"recovered", "Password reset. Sign in with " + authNextCommand(cmd.profile, "login --acr 2") + "."}, 0
+	return selfServiceResult{"recovered", "Password reset. Sign in with " + authNextCommand(cmd, "login --acr 2") + "."}, 0
 }
 
-func authNextCommand(profile, action string) string {
-	if profile != "default" {
-		return "iori auth " + action + " --profile " + profile
+func authNextCommand(cmd command, action string) string {
+	if cmd.selfService.attached {
+		if action == "login --acr 2" {
+			return action + " inside iori admin attach --port PORT console"
+		}
+		return "iori admin attach --port PORT auth " + action
+	}
+	if cmd.profile != "default" {
+		return "iori auth " + action + " --profile " + cmd.profile
 	}
 	return "iori auth " + action
 }

@@ -50,6 +50,7 @@ type adminTunnelCommand struct {
 	terminal    bool
 	email       string
 	testMailbox bool
+	auth        command
 }
 
 func parseAdminTunnelCommand(args []string) (adminTunnelCommand, bool) {
@@ -64,8 +65,32 @@ func parseAdminTunnelCommand(args []string) (adminTunnelCommand, bool) {
 			strings.IndexFunc(email, unicode.IsControl) < 0 && adminRegisterEmail.MatchString(email) {
 			return adminTunnelCommand{email: email}, true
 		}
+	case len(args) >= 2 && args[0] == "auth":
+		return parseAdminTunnelAuth(args[1:])
 	}
 	return adminTunnelCommand{}, false
+}
+
+// Authentication uses a separate tunnel worker and reads all private values
+// from its protected stdin. The handshake carries only action and format.
+func parseAdminTunnelAuth(args []string) (adminTunnelCommand, bool) {
+	cmd := command{name: "auth " + args[0], profile: "default", output: "table"}
+	if !isSelfServiceCommand(cmd.name) {
+		return adminTunnelCommand{}, false
+	}
+	flags := newCommandFlags("admin attach " + cmd.name)
+	selfServiceActionFlags(&cmd, flags)
+	flags.StringVar(&cmd.output, "output", "table", "output format")
+	flags.StringVar(&cmd.output, "o", "table", "output format")
+	if flags.parse(args[1:]) != nil || flags.validateOutput(cmd.output, "table", "json") != nil {
+		return adminTunnelCommand{}, false
+	}
+	cmd.selfService.attached = true
+	return adminTunnelCommand{auth: cmd}, true
+}
+
+func (c adminTunnelCommand) isConsole() bool {
+	return c.email == "" && !c.testMailbox && c.auth.name == ""
 }
 
 func readAdminTunnelCommand(r *bufio.Reader) (adminTunnelCommand, []byte, bool) {
@@ -92,7 +117,20 @@ func (c adminTunnelCommand) line() string {
 	if c.testMailbox {
 		return "register --test-mailbox\n"
 	}
-	if c.email == "" {
+	if c.auth.name != "" {
+		line := c.auth.name
+		if c.auth.selfService.resend {
+			line += " --resend"
+		}
+		if c.auth.selfService.complete {
+			line += " --complete"
+		}
+		if c.auth.output == "json" {
+			line += " -o json"
+		}
+		return line + "\n"
+	}
+	if c.isConsole() {
 		if c.terminal {
 			return "console --terminal-v1\n"
 		}
@@ -350,6 +388,9 @@ func runAdminTunnelWorker(ctx context.Context, stdin io.Reader, stdout, stderr i
 	if command.email != "" {
 		return runAdminRegister(ctx, []string{"--email", command.email}, input, stdout, stderr)
 	}
+	if command.auth.name != "" {
+		return runInstalledSelfService(ctx, command.auth, input, stdout, stderr)
+	}
 	workspace, err := os.Getwd()
 	if err != nil {
 		return 3
@@ -417,6 +458,10 @@ func runAttachedAdminCommand(ctx context.Context, args []string, stdout, stderr 
 			message += " Omit --profile."
 		}
 		fmt.Fprintln(stderr, message)
+		return 2
+	}
+	if isSelfServiceCommand(cmd.name) {
+		fmt.Fprintln(stderr, "Exit the console, then run iori admin attach --port PORT "+cmd.name+" in your local terminal.")
 		return 2
 	}
 	setAttachedIntent(adminTunnelWorkspace(ctx), &cmd)

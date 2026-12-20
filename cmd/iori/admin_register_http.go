@@ -170,7 +170,7 @@ func (c *kanameAuthClient) request(ctx context.Context, method, route string, bo
 	case status >= 500:
 		return errors.New("Kaname is temporarily unavailable, try again later")
 	case status >= 400:
-		return errors.New("Kaname rejected the request, check the supplied values")
+		return fmt.Errorf("Kaname rejected the request (HTTP %d), check the supplied values", status)
 	case status != http.StatusOK:
 		return errAdminRegistrationResponse
 	}

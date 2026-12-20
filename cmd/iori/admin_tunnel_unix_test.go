@@ -34,7 +34,7 @@ func TestAdminTunnelWorkerSubprocess(t *testing.T) {
 	if !ok {
 		os.Exit(2)
 	}
-	if command.email != "" || command.testMailbox {
+	if !command.isConsole() {
 		os.Exit(runAdminTunnelWorker(context.Background(), io.MultiReader(bytes.NewReader(header), input), os.Stdout, os.Stderr))
 	}
 	workspace, err := os.Getwd()
@@ -134,6 +134,126 @@ func TestAdminTunnelTestMailboxCommandHasNoRecipient(t *testing.T) {
 	}
 	if exit := runAdminRegister(t.Context(), []string{"--test-mailbox"}, nil, io.Discard, io.Discard); exit != 2 {
 		t.Fatal("test mailbox registration was exposed outside the attached tunnel")
+	}
+}
+
+func TestAdminTunnelAuthAllowsOnlyPublicFormsAndKeepsValuesOutOfHandshake(t *testing.T) {
+	for _, header := range []string{
+		"auth register\n", "auth verify-email --resend -o json\n",
+		"auth recover\n", "auth recover --complete -o json\n",
+	} {
+		input := bufio.NewReader(strings.NewReader(header + registerTestEmail + "\n"))
+		cmd, raw, ok := readAdminTunnelCommand(input)
+		if !ok || cmd.isConsole() || cmd.auth.profile != "default" || cmd.auth.selfService.email != "" ||
+			!cmd.auth.selfService.attached || string(raw) != header || cmd.line() != header {
+			t.Fatal("protected authentication did not use the one-shot handshake")
+		}
+		value, err := input.ReadString('\n')
+		if err != nil || value != registerTestEmail+"\n" {
+			t.Fatal("private input did not stay outside the command frame")
+		}
+	}
+	for _, header := range []string{
+		"auth login\n", "auth register --profile default\n", "auth register --profile alternate\n",
+		"auth register --email " + registerTestEmail + "\n", "auth register --password " + registerTestPassword + "\n",
+		"auth register --test-mailbox\n", "auth recover --complete --complete\n", "auth recover --resend\n",
+		"auth verify-email --complete\n", "auth recover --ca-file /etc/ca.pem\n", "auth  recover\n",
+		"auth recover --complete\r\n", "auth recover --output yaml\n",
+	} {
+		if _, _, ok := readAdminTunnelCommand(bufio.NewReader(strings.NewReader(header))); ok {
+			t.Fatal("the service accepted a noncanonical command, explicit trust material or private value")
+		}
+	}
+}
+
+func TestAdminTunnelAuthUsesTheInstalledHTTPSProfileAfterARefusal(t *testing.T) {
+	var requests atomic.Int32
+	server := newAdminRegistrationTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		step := requests.Add(1)
+		if r.Header.Get("Authorization") != "" || r.TLS == nil || r.Header.Get("Cache-Control") != "no-store" {
+			t.Error("the authentication session was not restricted to HTTPS and cookies")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch step {
+		case 1, 3:
+			want := "login"
+			if step == 3 {
+				want = "recovery-complete"
+			}
+			if r.Method != http.MethodGet || r.URL.String() != "/iam/v1/auth/csrf?form="+want || len(r.Cookies()) != 0 {
+				t.Error("the authentication command carried state from another connection or used the wrong form")
+			}
+			setAdminRegistrationTestCookie(w, "kaname_form", registerTestCSRF)
+			_ = json.NewEncoder(w).Encode(map[string]string{"csrfToken": registerTestCSRF})
+		case 2, 4:
+			if r.Method != http.MethodPost || r.Header.Get("Origin") != "https://"+r.Host ||
+				adminRegistrationTestCookie(r, "kaname_form") != registerTestCSRF {
+				t.Error("the command did not use the installed origin and fresh form cookie")
+			}
+			var form map[string]string
+			if err := json.NewDecoder(r.Body).Decode(&form); err != nil ||
+				form["email"] != registerTestEmail || form["csrfToken"] != registerTestCSRF {
+				t.Error("the command did not submit the expected protected form")
+			}
+			if step == 2 {
+				if r.URL.Path != "/iam/v1/auth/login" || form["password"] != registerTestPassword {
+					t.Error("unexpected authentication form before refusal")
+				}
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = io.WriteString(w, registerTestLeak)
+				return
+			}
+			if r.URL.Path != "/iam/v1/auth/recovery/complete" ||
+				form["code"] != registerTestCode || form["newPassword"] != registerTestPassword {
+				t.Error("unexpected recovery completion form")
+			}
+			_, _ = io.WriteString(w, `{"session":{"emailVerified":true}}`)
+		default:
+			t.Error("unexpected Kaname request")
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	})
+	setAdminRegistrationTestConfig(t, server.URL, server.Certificate().Raw)
+	t.Setenv("IORI_PROFILE", "other-profile")
+	t.Setenv("IORI_TOKEN_FILE", "external-token")
+	t.Setenv("XDG_CONFIG_HOME", "external-config")
+	t.Setenv("XDG_STATE_HOME", "external-state")
+	t.Setenv("GODEBUG", "http2debug=2")
+	root, port := startAdminTunnelFixture(t, 10*time.Second)
+	prefix := []string{"--port", port, "auth"}
+	for _, tc := range []struct {
+		args        []string
+		input, want string
+		exit        int
+	}{
+		{[]string{"verify-email"}, registerTestEmail + "\n" + registerTestPassword + "\n",
+			"Kaname rejected the request (HTTP 401)", 10},
+		{[]string{"recover", "--complete", "-o", "json"},
+			strings.Join([]string{registerTestEmail, registerTestCode, registerTestPassword, registerTestPassword, ""}, "\n"),
+			`"status":"recovered"`, 0},
+	} {
+		var out, diag bytes.Buffer
+		args := append(append([]string(nil), prefix...), tc.args...)
+		if exit := runAdminAttach(t.Context(), args, strings.NewReader(tc.input), &out, &diag); exit != tc.exit ||
+			!strings.Contains(out.String(), tc.want) || diag.Len() != 0 ||
+			!strings.Contains(out.String(), "iori admin attach --port PORT") {
+			t.Fatalf("attached auth returned exit %d for %s", exit, tc.args[0])
+		}
+		assertAdminRegistrationSecretsRedacted(t, &out, &diag)
+		if strings.Contains(out.String(), registerTestEmail) {
+			t.Fatal("one-shot authentication exposed the submitted address")
+		}
+		waitAdminTunnelWorkspaceClean(t, root)
+	}
+	t.Setenv("IORI_ADMIN_KANAME_ORIGIN", server.URL+"/")
+	var out, diag bytes.Buffer
+	if exit := runAdminAttach(t.Context(), append(prefix, "recover"), strings.NewReader(registerTestEmail+"\n"), &out, &diag); exit != 2 ||
+		!strings.Contains(out.String(), "must specify a public Kaname HTTPS issuer") || diag.Len() != 0 {
+		t.Fatal("one-shot authentication accepted a noncanonical installed issuer")
+	}
+	waitAdminTunnelWorkspaceClean(t, root)
+	if requests.Load() != 4 {
+		t.Fatal("unexpected number of Kaname exchanges")
 	}
 }
 
@@ -253,12 +373,17 @@ func TestAdminTunnelConsoleCannotAccessExternalPaths(t *testing.T) {
 		"auth login --profile another",
 		"auth login --no-browser --callback-port 49152",
 		"auth login --callback-port 49152",
+		"auth verify-email",
+		"context use --profile another --account account/" + adminProjectAccount,
+		"context current --file /etc/secret.json",
 		"admin vault-intent close",
 		"exit",
 	}, "\n") + "\n"
 	exit := runAdminAttach(t.Context(), []string{"--port", port, "console"}, strings.NewReader(commands), &output, &diagnostics)
 	if exit != 2 || strings.Count(output.String(), "files in the current session only") != 2 ||
 		!strings.Contains(output.String(), "uses the installed Iori profile. Omit --profile.") ||
+		!strings.Contains(output.String(), "Exit the console, then run iori admin attach --port PORT auth verify-email") ||
+		!strings.Contains(output.String(), "unknown flag. Use iori context current --help") ||
 		strings.Count(output.String(), "requires loopback callback port 48123. Omit --callback-port") != 2 ||
 		strings.Contains(output.String(), "requires --no-browser") ||
 		!strings.Contains(output.String(), "Unknown console command") {

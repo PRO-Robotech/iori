@@ -23,6 +23,28 @@ import (
 )
 
 func TestAdminTunnelAttachHidesOnLocalTerminalAndRestoresEcho(t *testing.T) {
+	t.Run("legacy registration", func(t *testing.T) {
+		checkAdminAttachPrivateTerminal(t, []string{"register", "--email", registerTestEmail},
+			"register --email "+registerTestEmail+"\n", []adminAttachTestPrompt{
+				{"Kaname password needed", registerTestPassword},
+				{"Kaname email code needed", registerTestCode},
+			})
+	})
+	t.Run("recover password through the installed auth lane", func(t *testing.T) {
+		checkAdminAttachPrivateTerminal(t, []string{"auth", "recover", "--complete"},
+			"auth recover --complete\n", []adminAttachTestPrompt{
+				{"Kaname email address", registerTestEmail},
+				{"Code from the Kaname recovery email", registerTestCode},
+				{"New Kaname password", registerTestPassword},
+				{"Repeat the new Kaname password", registerTestPassword},
+			})
+	})
+}
+
+type adminAttachTestPrompt struct{ prompt, line string }
+
+func checkAdminAttachPrivateTerminal(t *testing.T, args []string, header string, prompts []adminAttachTestPrompt) {
+	t.Helper()
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -40,14 +62,11 @@ func TestAdminTunnelAttachHidesOnLocalTerminalAndRestoresEcho(t *testing.T) {
 		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
 		reader := bufio.NewReader(conn)
 		command, err := reader.ReadString('\n')
-		if err != nil || command != "register --email "+registerTestEmail+"\n" {
-			t.Error("the registration handshake is invalid")
+		if err != nil || command != header {
+			t.Error("the private input handshake is invalid")
 			return
 		}
-		for _, step := range []struct{ prompt, line string }{
-			{"Kaname password needed", registerTestPassword},
-			{"Kaname email code needed", registerTestCode},
-		} {
+		for _, step := range prompts {
 			_, _ = io.WriteString(conn, step.prompt+"\n")
 			line, err := reader.ReadString('\n')
 			if err != nil || line != step.line+"\n" {
@@ -55,7 +74,7 @@ func TestAdminTunnelAttachHidesOnLocalTerminalAndRestoresEcho(t *testing.T) {
 				return
 			}
 		}
-		_, _ = io.WriteString(conn, "Registration complete\n")
+		_, _ = io.WriteString(conn, "Private input complete\n")
 		writeAdminTunnelExit(conn, 0)
 	}()
 	master, terminal := openAdminRegistrationTestPTY(t)
@@ -65,20 +84,17 @@ func TestAdminTunnelAttachHidesOnLocalTerminalAndRestoresEcho(t *testing.T) {
 	finished := make(chan int, 1)
 	port := strconv.Itoa(listener.Addr().(*net.TCPAddr).Port)
 	go func() {
-		finished <- runAdminAttach(ctx, []string{"--port", port, "register", "--email", registerTestEmail}, terminal, terminal, terminal)
+		finished <- runAdminAttach(ctx, append([]string{"--port", port}, args...), terminal, terminal, terminal)
 	}()
 	var transcript bytes.Buffer
-	for _, step := range []struct{ prompt, line string }{
-		{"Kaname password needed", registerTestPassword},
-		{"Kaname email code needed", registerTestCode},
-	} {
+	for _, step := range prompts {
 		readAdminRegistrationTestPTY(t, master, &transcript, step.prompt)
 		assertAdminRegistrationTestEchoDisabled(t, terminal)
 		if _, err := io.WriteString(master, step.line+"\r"); err != nil {
 			t.Fatal("could not supply terminal input")
 		}
 	}
-	readAdminRegistrationTestPTY(t, master, &transcript, "Registration complete")
+	readAdminRegistrationTestPTY(t, master, &transcript, "Private input complete")
 	select {
 	case exit := <-finished:
 		if exit != 0 {
@@ -92,6 +108,9 @@ func TestAdminTunnelAttachHidesOnLocalTerminalAndRestoresEcho(t *testing.T) {
 		t.Fatal("attach did not restore the original terminal settings")
 	}
 	assertAdminRegistrationSecretsRedacted(t, &transcript, &bytes.Buffer{})
+	if strings.Contains(transcript.String(), registerTestEmail) {
+		t.Fatal("attach displayed a private email address")
+	}
 }
 
 func TestAdminAttachConsoleTerminalEditsCommandsAndProtectsTypeahead(t *testing.T) {
@@ -206,6 +225,10 @@ func TestAdminAttachConsoleTerminalEditsCommandsAndProtectsTypeahead(t *testing.
 		{"grant create --role iori.operator-private", "grant create --role *"},
 		{"auth status --account account/" + accountID, "auth status --account account/" + accountID},
 		{"auth status --account=account/" + password, "auth status --account=*"},
+		{"context use --account account/" + accountID + " --project project/" + projectID,
+			"context use --account account/" + accountID + " --project project/" + projectID},
+		{"context current -o name", "context current -o name"},
+		{"context use --project=project/" + password, "context use --project=*"},
 		{"member invite --account account/" + accountID, "member invite --account account/" + accountID},
 		{"grant create --project project/" + projectID + " --user member/" + userID,
 			"grant create --project project/" + projectID + " --user member/" + userID},

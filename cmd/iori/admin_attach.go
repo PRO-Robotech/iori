@@ -22,6 +22,7 @@ import (
 const adminAttachUsage = `Usage:
   iori admin attach --port PORT register --email EMAIL
   iori admin attach --port PORT register --test-mailbox
+` + adminAttachAuthUsage + `
   iori admin attach --port PORT console
 
 The site operator provides a loopback-only Kubernetes port-forward to iori-admin-0 on the client machine.
@@ -29,15 +30,17 @@ The default local port 17240 carries the admin connection. Local port 48123 carr
 The terminal shows ordinary console commands and hides private input.
 The Kind test mailbox assigns and verifies a synthetic email. Enter only the password.`
 
+const adminAttachAuthUsage = `  iori admin attach --port PORT auth register [-o table|json]
+  iori admin attach --port PORT auth verify-email [--resend] [-o table|json]
+  iori admin attach --port PORT auth recover [--complete] [-o table|json]`
+
 var errAdminTunnelInput = errors.New("could not send protected input to the Iori admin tunnel")
 
 func runAdminAttach(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) (exit int) {
 	flags := newCommandFlags("admin attach")
 	port := flags.String("port", strconv.Itoa(adminTunnelPort), "local port of the Kubernetes port-forward")
 	positionals, err := flags.parseArgs(args, false)
-	if errors.Is(err, flag.ErrHelp) || err == nil && len(positionals) == 2 &&
-		(positionals[0] == "console" || positionals[0] == "register") &&
-		(positionals[1] == "--help" || positionals[1] == "-h") {
+	if errors.Is(err, flag.ErrHelp) || err == nil && adminAttachHelpRequested(positionals) {
 		fmt.Fprintln(stdout, adminAttachUsage)
 		return 0
 	}
@@ -53,7 +56,7 @@ func runAdminAttach(ctx context.Context, args []string, stdin io.Reader, stdout,
 	}
 	ctx, cancel := context.WithTimeout(ctx, adminTunnelTimeout)
 	defer cancel()
-	isConsole := command.email == "" && !command.testMailbox
+	isConsole := command.isConsole()
 	var terminal adminAttachTerminal
 	if isConsole {
 		terminal, err = openAdminConsoleTerminal(ctx, stdin, stderr)
@@ -150,6 +153,17 @@ func runAdminAttach(ctx context.Context, args []string, stdin io.Reader, stdout,
 		fmt.Fprintln(stderr, "The console session ended. Its files and sign-in are not available in a new session. Check the original operation before repeating a write.")
 		fmt.Fprintln(stderr, "After signing in again, check the saved ID with account status --operation IOP_ID, member status --operation IOP_ID, project status --operation IOP_ID or operation get --id IOR_ID.")
 		fmt.Fprintln(stderr, "Without a project operation ID, check get projects --account ACCOUNT_ID. For access, check get grant/BINDING_ID --project PROJECT_ID. Use get databases --env ENV_ID to inspect declarations only.")
+	} else {
+		switch command.auth.name {
+		case "auth register", "auth verify-email":
+			fmt.Fprintf(stderr, "To continue or check email verification, run iori admin attach --port %s auth verify-email.\n", *port)
+		case "auth recover":
+			if command.auth.selfService.complete {
+				fmt.Fprintln(stderr, "Check sign-in with the new password before requesting another recovery code.")
+			} else {
+				fmt.Fprintf(stderr, "If the recovery email arrives, continue with iori admin attach --port %s auth recover --complete.\n", *port)
+			}
+		}
 	}
 	if ctx.Err() != nil {
 		return ioriclient.ExitCode(ctx.Err())
@@ -161,6 +175,23 @@ func runAdminAttach(ctx context.Context, args []string, stdin io.Reader, stdout,
 		fmt.Fprintln(stderr, "The Iori admin tunnel ended before returning a session result.")
 	}
 	return 3
+}
+
+func adminAttachHelpRequested(args []string) bool {
+	if len(args) < 2 || (args[len(args)-1] != "--help" && args[len(args)-1] != "-h") {
+		return false
+	}
+	switch args[0] {
+	case "console", "register":
+		return len(args) == 2
+	case "auth":
+		if len(args) == 2 {
+			return true
+		}
+		_, valid := parseAdminTunnelAuth(args[1 : len(args)-1])
+		return valid
+	}
+	return false
 }
 
 type adminAttachTerminal interface {

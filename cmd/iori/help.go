@@ -106,6 +106,11 @@ func showHelp(args []string, mode helpMode, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, usage)
 		return 0
 	}
+	if inside && isSelfServiceCommand(prefix) {
+		fmt.Fprintln(stdout, "Exit the console and use the protected input prompts in your local terminal.")
+		fmt.Fprintln(stdout, adminAttachAuthUsage)
+		return 0
+	}
 	var rows []string
 	for line := range strings.SplitSeq(usage, "\n") {
 		command, ok := strings.CutPrefix(line, "  iori ")
@@ -114,6 +119,12 @@ func showHelp(args []string, mode helpMode, stdout, stderr io.Writer) int {
 		}
 		if inside && (strings.HasPrefix(command, "admin ") || strings.HasPrefix(command, "kubelet-") || strings.HasPrefix(command, "profile ")) {
 			continue
+		}
+		if action, ok := strings.CutPrefix(command, "auth "); inside && ok {
+			subcommand, _, _ := strings.Cut(action, " ")
+			if isSelfServiceCommand("auth " + subcommand) {
+				continue
+			}
 		}
 		if prefix != "" && command != prefix && !strings.HasPrefix(command, prefix+" ") &&
 			!(prefix == "describe database" && strings.HasPrefix(command, prefix+"/")) {
@@ -152,6 +163,9 @@ func showHelp(args []string, mode helpMode, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stdout, "The console uses the installed Iori profile and loopback callback port %d. Open the displayed URL in your browser and confirm the code.\n", adminTunnelCallback)
 			fmt.Fprintln(stdout, "Run auth login --acr 2 first. Use auth login --registration --acr 2 with the same user for projects and app registration.")
 			fmt.Fprintln(stdout, "Use auth login --vault --acr 2 for secrets and configs.")
+			if prefix == "auth" {
+				fmt.Fprintln(stdout, "For registration, email verification and recovery, see help auth register.")
+			}
 		} else {
 			fmt.Fprintln(stdout, "Create a user with iori auth register, or sign in with iori auth login --acr 2. Complete the required factors in the Kaname browser.")
 			fmt.Fprintln(stdout, "Use --registration with the same user for projects and app registration. Use --vault for secrets and configs.")

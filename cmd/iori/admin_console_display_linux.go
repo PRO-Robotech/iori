@@ -12,7 +12,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/spec"
 )
 
-const adminConsoleVerbs = "help --help -h exit put get describe wait top account member grant auth app env copy spec operation status logs deploy apply rollback promote stop start resume secret config image web project workload audit"
+const adminConsoleVerbs = "help --help -h exit put get describe wait top account member grant auth context app env copy spec operation status logs deploy apply rollback promote stop start resume secret config image web project workload audit"
 const adminConsoleSubcommands = "create status invite revoke login list get assign validate history show update delete import grant probe resume --help -h"
 const adminConsoleGetResources = "account accounts member project projects grant grants app apps application applications env envs environment environments assignment revision revisions database databases db secret secrets config configs"
 
@@ -115,6 +115,11 @@ func adminConsoleVisiblePrefix(line []byte) int {
 			grantBindingSeen = true
 		case verb == "web" && resource == "":
 			if !adminConsoleWord(word, "check", partial) {
+				return offset
+			}
+			resource = word
+		case verb == "context" && resource == "":
+			if !adminConsoleWord(word, "use current clear", partial) {
 				return offset
 			}
 			resource = word
@@ -236,6 +241,12 @@ func adminConsoleEchoFlag(verb, subcommand, flag string, partial bool) (string, 
 	}
 	if verb == "auth" && subcommand == "status" && name == "account" {
 		return "account-ref", true
+	}
+	if verb == "context" && subcommand == "use" {
+		switch name {
+		case "account", "project":
+			return name + "-ref", true
+		}
 	}
 	if verb == "web" && subcommand == "check" {
 		switch {
