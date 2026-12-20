@@ -61,7 +61,6 @@ V72_KANAME_ASSET_SHA256 = {
     "deploy/iori/tests/bao_install.py": "bdd2ce31a7a32b3562655cdc2e5a96bb1df2cedda9e4ea59a5ac1e2055650a74",
 }
 PLATFORM_KANAME_CHART = "deploy/platform/helm/iori-kaname-0.2.0.tgz"
-PLATFORM_OBSERVABILITY_CHART = "deploy/platform/helm/iori-observability-0.2.0.tgz"
 PLATFORM_IORI_CHART = HELM_INVENTORY["UNIFIED_IORI_CHART"]
 PLATFORM_OBSERVABILITY_CHART = "deploy/platform/helm/iori-observability-0.2.0.tgz"
 MANAGED_VECTOR_TEMPLATE = "deploy/platform/observability/templates/managed-vector-config.yaml"
@@ -887,6 +886,11 @@ class ReleaseComponentsFixture(unittest.TestCase):
                      if entry.archive == Path(path).name)
             files = (self.archived_kaname_members(item, V59_KANAME_INSTALLATION)
                      if item.domain == "kaname" else NAMESPACE_CHARTS["members"](source, item))
+            if path == PLATFORM_OBSERVABILITY_CHART:
+                # v71 through v75 shared the container-timestamp Vector template.
+                member = MANAGED_VECTOR_TEMPLATE.removeprefix("deploy/platform/observability/")
+                self.assertIn(member, files)
+                files[member] = v75_inputs()[MANAGED_VECTOR_TEMPLATE]
             shared = self.v71_iori_chart_members(*V71_SHARED_CHART_MEMBERS)
             for name in files.keys() & shared.keys():
                 files[name] = shared[name]
@@ -2868,8 +2872,8 @@ class ReleaseComponentsTest(ReleaseComponentsFixture):
         with tarfile.open(self.bundle / PLATFORM_OBSERVABILITY_CHART, "r:gz") as archive:
             for member, path in observation_sources.items():
                 with self.subTest(path=path):
-                    self.assertEqual(archive.extractfile(f"iori-observability/{member}").read(),
-                                     (SCRIPTS.parent / path).read_bytes())
+                    expected = v75_inputs()[path] if path == MANAGED_VECTOR_TEMPLATE else (SCRIPTS.parent / path).read_bytes()
+                    self.assertEqual(archive.extractfile(f"iori-observability/{member}").read(), expected)
         with tarfile.open(self.bundle / PLATFORM_IORI_CHART, "r:gz") as archive:
             name = "files/kind/api.yaml"
             self.assertEqual(archive.extractfile(f"iori/{name}").read(),
