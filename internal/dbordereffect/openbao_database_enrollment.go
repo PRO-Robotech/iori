@@ -19,7 +19,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 )
 
-const databaseEnrollmentCertMount = "iori-d5-cert"
+const databaseEnrollmentCertMount = databaseidentity.OpenBaoBindingAuthMount
 const databaseEnrollmentCertMountPath = "sys/mounts/auth/" + databaseEnrollmentCertMount
 
 // DatabaseEnrollmentParentNamespace isolates delegation for tenant database

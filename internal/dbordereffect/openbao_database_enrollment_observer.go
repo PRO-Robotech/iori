@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/PRO-Robotech/iori/internal/databaseidentity"
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
 )
@@ -68,8 +69,8 @@ type OpenBaoDatabaseEnrollmentReader struct {
 }
 
 const (
-	openBaoEnrollmentPrimaryMount = "iori-kv"
-	openBaoEnrollmentBindingMount = "iori-d5-kv"
+	openBaoEnrollmentPrimaryMount = databaseidentity.OpenBaoPrimaryMount
+	openBaoEnrollmentBindingMount = databaseidentity.OpenBaoBindingMount
 	openBaoEnrollmentIssuerPath   = "pki-d5-binding-client/cert/ca"
 )
 

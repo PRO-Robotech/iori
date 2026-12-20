@@ -15,6 +15,14 @@ import (
 // The installation's primary tenant KV and PKI mounts remain outside it.
 const OpenBaoParentNamespace = "iori-databases"
 
+// Native enrollment and the independent reader must agree on the exact
+// mounts within a single Environment namespace.
+const (
+	OpenBaoPrimaryMount     = "iori-kv"
+	OpenBaoBindingMount     = "iori-d5-kv"
+	OpenBaoBindingAuthMount = "iori-d5-cert"
+)
+
 // OpenBaoNamespace derives the physical namespace from the registered parent
 // chain. The name is stable across rotations, but cannot establish that this
 // is the same native namespace or mount after a deletion and re-creation.

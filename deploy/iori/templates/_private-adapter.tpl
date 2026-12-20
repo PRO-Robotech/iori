@@ -376,7 +376,7 @@ https://iori-workload-fence-readback.prt-iori.svc.cluster.local
 {{- $databaseValues := .Values.proxy.databaseWorkload | default dict -}}
 {{- if $databaseValues.enabled -}}
   {{- $database = include "iori.databaseWorkloadProfile" (dict "root" . "guard" $guard) | mustFromJson -}}
-  {{- $_ := set $guard.config.nativeObservation "databaseMounts" (list "iori-database") -}}
+  {{- $_ := set $guard.config.nativeObservation "databaseMounts" (list (include "iori.databaseBindingMount" .)) -}}
 {{- end -}}
 {{- $delivery := dict -}}
 {{- $deliveryLabels := dict -}}

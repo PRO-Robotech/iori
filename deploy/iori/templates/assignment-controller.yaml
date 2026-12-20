@@ -181,6 +181,19 @@
   {{- $embedded := (index $config.accountTemplate.owners 0).embeddedWorkload -}}
   {{- include "iori.bindNativeWorkloadRuntimeClass" (dict "root" . "config" $embedded "profile" "assignmentController embeddedWorkload") -}}
 {{- end -}}
+{{- $metadataReader := (.Values.proxy.databaseWorkload | default dict).enabled -}}
+{{- if $metadataReader -}}
+  {{- if not (and $strictKind $databaseOfferReader $prepareDeliveryMaterial) -}}
+    {{- fail "database workload metadata requires the installed registry and local workload preparation" -}}
+  {{- end -}}
+  {{/* This is the same authenticated controller-to-proxy identity. The new
+       endpoint serves only binding metadata and is independently authorized. */}}
+  {{- $prepare := (index $config.accountTemplate.owners 0).embeddedWorkload.localPlan.preparation -}}
+  {{- $authority := deepCopy $prepare.policyOwner -}}
+  {{- $_ := set $authority "origin" (include "iori.databaseMetadataOrigin" .) -}}
+  {{- $_ := set $prepare "databaseBindingAuthority" $authority -}}
+  {{- $_ := set $prepare "databaseKvMounts" (list (include "iori.databaseBindingMount" .)) -}}
+{{- end -}}
 {{- $directory := get $config "databaseOrderDirectory" | default dict -}}
 {{- $report := hasKey $directory "enrollmentReport" -}}
 {{- if $report -}}
@@ -210,6 +223,11 @@
                     "podSelector" (dict "matchLabels" $peer.podLabels)))
     "ports" (list (dict "protocol" "TCP" "port" (int $peer.port)))) }}
 {{- end }}
+{{- if $metadataReader -}}
+  {{- $peer := dict "podSelector" (dict "matchLabels" (include "iori.workloadGuardLabels" . | fromJson)) -}}
+  {{- $egress = append $egress (dict "to" (list $peer) "ports" (list
+      (dict "protocol" "TCP" "port" (include "iori.databaseMetadataPort" . | int)))) -}}
+{{- end -}}
 {{- if $ordinaryWorkloadStatus -}}
   {{- $peer := dict "podSelector" (dict "matchLabels" (include "iori.workloadStatusLabels" . | fromJson)) -}}
   {{- $egress = append $egress (dict "to" (list $peer) "ports" (list

@@ -1,3 +1,11 @@
+{{/* Native Environment enrollment creates this KV v2 mount in the assigned OpenBao namespace. */}}
+{{- define "iori.databaseBindingMount" -}}iori-d5-kv{{- end -}}
+
+{{- define "iori.databaseMetadataPort" -}}19443{{- end -}}
+{{- define "iori.databaseMetadataOrigin" -}}
+  {{- printf "https://iori-vault-workload-route.prt-iori.svc.cluster.local:%s" (include "iori.databaseMetadataPort" .) -}}
+{{- end -}}
+
 {{- define "iori.databaseWorkloadProfile" -}}
 {{- $root := .root -}}
 {{- $values := $root.Values.proxy.databaseWorkload -}}
@@ -19,10 +27,10 @@
 {{- end -}}
 {{- $mount := "/var/run/iori/database-workload" -}}
 {{- $name := "iori-database-workload" -}}
-{{- $metaPort := 19443 -}}
+{{- $metaPort := include "iori.databaseMetadataPort" $root | int -}}
 {{- $providerPort := 20443 -}}
 {{- $proxyURI := "spiffe://iori-kind.local/owners/iori-proxy" -}}
-{{- $metadataOrigin := printf "https://iori-vault-workload-route.prt-iori.svc.cluster.local:%d" $metaPort -}}
+{{- $metadataOrigin := include "iori.databaseMetadataOrigin" $root -}}
 {{- $providerOrigin := printf "https://iori-controller-native-create.prt-iori.svc.cluster.local:%d" $providerPort -}}
 {{- $api := get $root.Values.api.materialFiles "config.json" | mustFromJson -}}
 {{- $authorities := dig "runtime" "kanameAuthorities" (dict) $api -}}
@@ -78,7 +86,7 @@
 {{- $lease := dict "origin" "https://iori-openbao-binding-lease.prt-iori.svc.cluster.local" "peerUri" "spiffe://iori-kind.local/owners/iori-openbao-binding-lease"
       "leasePublicKeyFile" (printf "%s/lease-public.ed25519" $mount)
       "clientCertificateFile" (printf "%s/data.crt" $mount) "clientKeyFile" (printf "%s/data.key" $mount) -}}
-{{- $data := dict "vaultPathPrefix" "iori-database/data/orders" "rootCAFile" (printf "%s/openbao-root.crt" $mount)
+{{- $data := dict "vaultPathPrefix" (printf "%s/data/orders" (include "iori.databaseBindingMount" $root)) "rootCAFile" (printf "%s/openbao-root.crt" $mount)
       "servingCAFile" (printf "%s/openbao-serving-ca.crt" $mount) "servingCertificateSource" "tls"
       "clientCAFile" (printf "%s/openbao-data-client-ca.crt" $mount) "kubernetesCAFile" (printf "%s/kube-ca.crt" $mount)
       "kubernetesTokenFile" (printf "%s/kube-token" $mount) "probeTokenFile" (printf "%s/data-probe-token" $mount) "lease" $lease -}}

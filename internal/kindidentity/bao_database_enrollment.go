@@ -19,6 +19,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/PRO-Robotech/iori/internal/databaseidentity"
 	"github.com/PRO-Robotech/iori/internal/dbordereffect"
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
@@ -26,9 +27,9 @@ import (
 )
 
 const (
-	databasePrimaryMount = "iori-kv"
-	databaseBindingMount = "iori-d5-kv"
-	databaseCertMount    = "iori-d5-cert"
+	databasePrimaryMount = databaseidentity.OpenBaoPrimaryMount
+	databaseBindingMount = databaseidentity.OpenBaoBindingMount
+	databaseCertMount    = databaseidentity.OpenBaoBindingAuthMount
 )
 
 // DatabaseEnrollmentDesired identifies the exact Environment enrollment.

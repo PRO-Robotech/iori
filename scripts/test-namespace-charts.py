@@ -685,9 +685,30 @@ class NamespaceChartTests(unittest.TestCase):
         self.assertEqual(config["guardConfigFile"], f'{mounts["openbao-workload"]}/config.json')
         self.assertEqual(guard["listen"]["address"], ":15443")
         self.assertEqual(config["metadataListen"]["address"], ":19443")
-        self.assertEqual(guard["nativeObservation"]["databaseMounts"], ["iori-database"])
+        mount = "iori-d5-kv"
+        self.assertEqual(config["data"]["vaultPathPrefix"], mount + "/data/orders")
+        def preparation(rendered):
+            cfg, = [json.loads(doc["data"]["config.json"]) for (kind, name), doc in rendered.items()
+                    if kind == "ConfigMap" and name.startswith("iori-controller-material-")]
+            return cfg["accountTemplate"]["owners"][0]["embeddedWorkload"]["localPlan"]["preparation"]
+
+        self.assertNotIn("databaseBindingAuthority", preparation(baseline))
+        self.assertNotIn("databaseKvMounts", preparation(baseline))
+        installed = preparation(docs)
+        self.assertEqual(installed["databaseKvMounts"], [mount])
+        self.assertEqual(installed["databaseBindingAuthority"], installed["policyOwner"] | {
+            "origin": "https://iori-vault-workload-route.prt-iori.svc.cluster.local:19443",
+        })
+        egress = docs["NetworkPolicy", "iori-controller"]["spec"]["egress"]
+        meta, = [entry for entry in egress if entry["ports"] == [{"port": 19443, "protocol": "TCP"}]]
+        to, = meta["to"]
+        self.assertEqual(set(to), {"podSelector"})
+        labels = to["podSelector"]["matchLabels"]
+        self.assertEqual(labels["app.kubernetes.io/name"], "iori-proxy")
+        self.assertEqual(labels["iori.pro-robotech.io/workload-guard"], "true")
+        self.assertEqual(guard["nativeObservation"]["databaseMounts"], [mount])
         delivery = projected_config("workload-delivery")
-        self.assertEqual(delivery["nativeObservation"]["databaseMounts"], ["iori-database"])
+        self.assertEqual(delivery["nativeObservation"]["databaseMounts"], [mount])
         api = json.loads(docs["ConfigMap", "iori-api-config"]["data"]["config.json"])
         native = api["vaultProjectionAuthority"]["nativeWorkloads"]
         target_uri = "spiffe://iori-kind.local/ns/prt-iori/sa/iori-proxy-to-database-target"
