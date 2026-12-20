@@ -20,10 +20,6 @@ import (
 )
 
 const (
-	// WorkloadReservationLabel ties the original Kaname requests to an Iori
-	// reservation. Recovery checks the immutable operation response as well.
-	WorkloadReservationLabel = "iori-reservation"
-
 	workloadAccountCreationMetadataType = "type.googleapis.com/kaname.cloud.iam.v1.CreateServiceAccountMetadata"
 	workloadAccountCreationResponseType = "type.googleapis.com/kaname.cloud.iam.v1.ServiceAccount"
 	workloadObservationPageSize         = 20
