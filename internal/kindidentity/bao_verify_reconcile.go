@@ -291,6 +291,9 @@ func enrolledCertificatePublicationRoles(group certificatePublicationGroup, inve
 	}
 	names, secrets := map[string]bool{}, map[string]bool{}
 	for _, role := range roles {
+		if role.name == migrationApprovalSigner && (profile != databaseKindPKIProfile || !nativeJobs || !inventory.QualificationCapture) {
+			return nil, errors.New("migration approval requires native Jobs and managed database qualification")
+		}
 		entry, ok := inventory.Certificates[role.name]
 		if !ok || !validCertificatePublicationName(entry.Name, 230) || !validCertificatePublicationName(entry.Secret, 253) ||
 			names[entry.Name] || secrets[entry.Secret] {

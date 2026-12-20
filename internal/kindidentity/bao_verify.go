@@ -269,7 +269,11 @@ func validProjectionPins(data map[string]string) bool {
 
 func validIoriPins(data map[string]string) bool {
 	seen := make(map[string]bool)
-	for _, role := range kindPKIRoles {
+	roles := kindPKIRoles[:]
+	if _, enabled := data[migrationApprovalSigner+".ed25519"]; enabled {
+		roles = append(roles, migrationApprovalSigningRole)
+	}
+	for _, role := range roles {
 		if role.namespace != "prt-iori" || role.d5Pin || role.proofCertificate || !(role.ed25519 || role.authority == "proxy-client") {
 			continue
 		}
@@ -349,6 +353,15 @@ func baoCertificateVerificationRoles(ns, profile, rolesSHA256 string) ([]kindPKI
 		if selected == databaseKindPKIProfile {
 			expected = slices.Concat(expected, ioriDatabaseAdditionalCertificateRoles[:])
 			slices.Sort(expected)
+			// Enrollment commits to exactly one of the two supported inventories.
+			extended := append(slices.Clone(expected), migrationApprovalSigner)
+			slices.Sort(extended)
+			if rolesSHA256 == digest([]byte(strings.Join(extended, "\n"))) {
+				roles = append(roles, migrationApprovalSigningRole)
+				names = append(names, migrationApprovalSigner)
+				slices.Sort(names)
+				expected = extended
+			}
 		}
 		if len(names) != len(roles) || !slices.Equal(names, expected) || rolesSHA256 != digest([]byte(strings.Join(names, "\n"))) {
 			return nil, fmt.Errorf("OpenBao certificate roles mismatch for %s", profile)

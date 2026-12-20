@@ -403,12 +403,13 @@ func kindPKIInstallationFixture(t *testing.T, pkiProfile kindPKIProfile, nativeJ
 		{"iori-cnpg-qualification-capture-signing", "prt-cnpg", "iori-signing", "iori-cnpg-qualification-capture-signing", []string{}, []string{}},
 		{"iori-cnpg-tenant-server", "prt-cnpg", "iori-postgres", "", []string{"iori-*-pg-rw.prt-cnpg.svc"}, []string{}},
 		{"openbao-platform-to-iori-postgres-client", "prt-openbao", "iori-postgres", "openbao_platform_controller", []string{}, []string{}},
+		{"iori-api-migration-approval", "prt-iori", "iori-signing", "iori-api-migration-approval", []string{}, []string{}},
 		{"iori-cnpg-replication-client", "prt-cnpg", "iori-postgres", "iori-*-pg-replication", []string{}, []string{}},
 		{"iori-cnpg-migration-broker-client", "prt-cnpg", "iori-postgres", "iori-*-pg-migration-broker", []string{}, []string{}},
 		{"", "", "d5-binding-client", "", nil, nil},
 		{"", "", "operator-client", "", nil, nil},
 	} {
-		if (profile.name == "openbao-platform-to-iori-postgres-client" || strings.Contains(profile.cn, "*")) &&
+		if (profile.name == "openbao-platform-to-iori-postgres-client" || profile.name == "iori-api-migration-approval" || strings.Contains(profile.cn, "*")) &&
 			(!nativeJobs || pkiProfile != databaseKindPKIProfile) {
 			continue
 		}

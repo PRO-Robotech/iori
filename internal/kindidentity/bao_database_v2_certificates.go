@@ -29,10 +29,17 @@ var migrationIssuerPostgres = kindPKIRole{
 	commonName: "openbao_platform_controller", databaseUser: true,
 }
 
+const migrationApprovalSigner = "iori-api-migration-approval"
+
+var migrationApprovalSigningRole = kindPKIRole{
+	name: migrationApprovalSigner, namespace: "prt-iori", authority: "iori-signing",
+	commonName: migrationApprovalSigner, ed25519: true,
+}
+
 func (profile kindPKIProfile) installationRoles(nativeJobs bool) []kindPKIRole {
 	roles := profile.roles()
 	if profile == databaseKindPKIProfile && nativeJobs {
-		roles = append(roles, migrationIssuerPostgres)
+		roles = append(roles, migrationIssuerPostgres, migrationApprovalSigningRole)
 		roles = append(roles, cnpgMigrationClientIssuers[:]...)
 	}
 	return roles

@@ -173,6 +173,9 @@ func (api *kubernetesAPI) publishProfilePublicTrust(ctx context.Context, name st
 			return errors.New("invalid public D5 certificate pins")
 		}
 	} else if name == ioriPublicMap {
+		if _, signed := data[migrationApprovalSigner+".ed25519"]; signed && profile != ioriDatabaseCertificateProfile {
+			return errors.New("unexpected migration approval signer outside the managed database profile")
+		}
 		if !validIoriPins(data) {
 			return errors.New("invalid public Iori pins")
 		}
