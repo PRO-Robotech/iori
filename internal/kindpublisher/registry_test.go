@@ -35,7 +35,7 @@ func (f registryRoundTripFunc) RoundTrip(req *http.Request) (*http.Response, err
 }
 
 func newFixtureOCIRegistry() http.Handler {
-	return ociregistry.New(ociregistry.Logger(log.New(io.Discard, "", 0)))
+	return ociregistry.New(ociregistry.WithReferrersSupport(true), ociregistry.Logger(log.New(io.Discard, "", 0)))
 }
 
 func TestRegistryTransportPinsRegistryRepositoryMethodAndTokenScope(t *testing.T) {

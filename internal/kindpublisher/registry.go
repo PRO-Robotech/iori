@@ -55,10 +55,10 @@ func (r publisherRegistry) reference(value string) (name.Reference, error) {
 	return ref, nil
 }
 
-func (r publisherRegistry) options(ctx context.Context, ref name.Reference, write bool) []remote.Option {
+func (r publisherRegistry) options(ctx context.Context, ref name.Reference, write bool, referrerSubject string) []remote.Option {
 	return []remote.Option{
 		remote.WithContext(ctx), remote.WithAuth(r.auth), remote.WithJobs(1),
-		remote.WithTransport(registryTransport{publisherRegistry: r, ref: ref, write: write}),
+		remote.WithTransport(registryTransport{publisherRegistry: r, ref: ref, write: write, referrerSubject: referrerSubject}),
 		remote.WithRetryPredicate(func(error) bool { return false }),
 		remote.WithRetryStatusCodes(),
 	}
@@ -69,7 +69,7 @@ func (r publisherRegistry) readManifest(ctx context.Context, image, digest strin
 	if err != nil || !carrierSHA256.MatchString(digest) || ref.Identifier() != digest {
 		return nil, errors.New("invalid immutable image reference")
 	}
-	manifest, err := remote.Get(ref, r.options(ctx, ref, false)...)
+	manifest, err := remote.Get(ref, r.options(ctx, ref, false, "")...)
 	if err != nil {
 		return nil, errors.New("could not read the pinned registry image manifest")
 	}
@@ -112,7 +112,7 @@ func (r publisherRegistry) pushImage(ctx context.Context, target, digest string,
 			return errors.New("publication requires layers from the pinned source")
 		}
 	}
-	options := append(r.options(ctx, ref, true), remote.WithNondistributable, remote.WithReferrersTagFallback(false))
+	options := append(r.options(ctx, ref, true, ""), remote.WithNondistributable, remote.WithReferrersTagFallback(false))
 	if err := remote.Write(ref, image, options...); err != nil {
 		return errors.New("could not copy the exact image to Zot")
 	}
@@ -142,8 +142,9 @@ func carrierImage(directory, digest string) (v1.Image, error) {
 // request reaches the network, including token exchange and layer upload.
 type registryTransport struct {
 	publisherRegistry
-	ref   name.Reference
-	write bool
+	ref             name.Reference
+	write           bool
+	referrerSubject string
 }
 
 func (t registryTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -169,7 +170,7 @@ func (t registryTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 		// their descriptor. Limit all metadata and error responses.
 		res.Body = http.MaxBytesReader(nil, res.Body, maxManifest)
 	}
-	if strings.HasPrefix(resource, "manifests/") {
+	if strings.HasPrefix(resource, "manifests/") || strings.HasPrefix(resource, "referrers/") {
 		if media, _, err := mime.ParseMediaType(res.Header.Get("Content-Type")); err == nil {
 			res.Header.Set("Content-Type", media)
 		}
@@ -211,6 +212,9 @@ func (t registryTransport) allows(req *http.Request) bool {
 	}
 	if resource == "manifests/"+t.ref.Identifier() {
 		return query == "" && (method == http.MethodGet || method == http.MethodHead || t.write && method == http.MethodPut)
+	}
+	if t.referrerSubject != "" && resource == "referrers/"+t.referrerSubject {
+		return method == http.MethodGet && query == ""
 	}
 	blob, ok := strings.CutPrefix(resource, "blobs/")
 	if !ok {

@@ -77,14 +77,14 @@ func RunApplication(ctx context.Context, cfg ApplicationConfig) error {
 	if err != nil {
 		return err
 	}
-	tools, release, err := openTooling(kindidentity.VerifyApplicationPublisherCertificate, func(token []byte) error {
+	publisher, release, err := openImagePublisher(kindidentity.VerifyApplicationPublisherCertificate, func(token []byte) error {
 		return validateApplicationToken(token, cfg.AccountID+"--"+cfg.ApplicationID, cfg.ServiceAccountUID)
 	})
 	if err != nil {
 		return err
 	}
 	defer release()
-	return tools.publishApplication(ctx, expected, image)
+	return publisher.publishApplication(ctx, expected, image)
 }
 
 func (cfg ApplicationConfig) subject() (subject, error) {
@@ -159,20 +159,12 @@ func (i applicationImage) Layers() ([]v1.Layer, error) {
 	return layers, nil
 }
 
-func (t tooling) publishApplication(ctx context.Context, expected subject, image v1.Image) error {
-	if err := t.verifyVersion(ctx); err != nil {
+func (p imagePublisher) publishApplication(ctx context.Context, expected subject, image v1.Image) error {
+	if err := p.zot.pushImage(ctx, expected.image, expected.digest, image); err != nil {
 		return err
 	}
-	if err := t.zot.pushImage(ctx, expected.image, expected.digest, image); err != nil {
-		return err
-	}
-	if err := t.verifyZotManifest(ctx, expected.image, expected.digest); err != nil {
-		return err
-	}
-	if _, err := t.signAndVerify(ctx, expected); err != nil {
-		return err
-	}
-	return t.verifyZotManifest(ctx, expected.image, expected.digest)
+	_, err := p.signAndVerify(ctx, expected)
+	return err
 }
 
 func validateApplicationToken(token []byte, serviceAccount, uid string) error {

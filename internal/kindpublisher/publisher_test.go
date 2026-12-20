@@ -10,8 +10,6 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
-	"encoding/base64"
-	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"math/big"
@@ -149,14 +147,14 @@ func TestPublishersValidateSeparateCertManagerSigningIdentities(t *testing.T) {
 			if verify == nil {
 				verify = kindidentity.VerifyLaunchPublisherCertificate
 			}
-			public, err := publicSigner(private, append(encoded, tc.certChain...), issuerPEM, rootPEM, now, verify)
+			signer, err := loadPublisherKey(private, append(encoded, tc.certChain...), issuerPEM, rootPEM, now, verify)
 			if !tc.allowed {
 				if err == nil {
 					t.Fatal("an unauthorized signer was accepted")
 				}
 				return
 			}
-			block, remainder := pem.Decode(public)
+			block, remainder := pem.Decode(signer.public)
 			if err != nil || block == nil || block.Type != "PUBLIC KEY" || len(remainder) != 0 {
 				t.Fatal("the approved PKCS#8 keypair did not produce exactly one public key")
 			}
@@ -168,54 +166,41 @@ func TestPublishersValidateSeparateCertManagerSigningIdentities(t *testing.T) {
 	}
 }
 
-func TestCarrierReceiptRequiresScopedDigestAndKeyOnlyBundle(t *testing.T) {
-	foreign := "bootstrap.fixture.test:5055/iori/iori-launch-init@sha256:" + strings.Repeat("a", 64)
+func TestCarrierReceiptRequiresScopedDigestAndPublisherKey(t *testing.T) {
 	expected := carrierSubject("sha256:" + strings.Repeat("a", 64))
-	statement := `{"_type":"https://in-toto.io/Statement/v1","predicateType":"` + signatureType +
-		`","subject":[{"digest":{"sha256":"` + strings.TrimPrefix(expected.digest, "sha256:") + `"}}]}`
-	bundle := `{"mediaType":"` + bundleMedia + `","verificationMaterial":{"publicKey":{"hint":"kid"},"tlogEntries":[]},` +
-		`"dsseEnvelope":{"payloadType":"application/vnd.in-toto+json","signatures":[{"sig":"U0lH"}],` +
-		`"payload":"` + base64.StdEncoding.EncodeToString([]byte(statement)) + `"}}`
-	tools := tooling{publicKey: []byte("fixture-public-key")}
-	receipt := func() map[string]string {
-		return map[string]string{imageField: expected.image, publicKeyField: string(tools.publicKey),
-			keyDigestField: hashBytes(tools.publicKey), bundleField: bundle}
+	publisher := imagePublisher{key: newTestPublisherKey(t)}
+	bundle, err := publisher.key.signBundle(t.Context(), expected)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if !tools.matchesReceipt(expected, receipt()) {
-		t.Fatal("expected receipt failed")
+	foreign := expected
+	foreign.digest = "sha256:" + strings.Repeat("b", 64)
+	foreignBundle, err := publisher.key.signBundle(t.Context(), foreign)
+	if err != nil {
+		t.Fatal(err)
+	}
+	receipt := func() map[string]string {
+		return map[string]string{imageField: expected.image, publicKeyField: string(publisher.key.public),
+			keyDigestField: hashBytes(publisher.key.public), bundleField: string(bundle)}
+	}
+	if !publisher.matchesReceipt(expected, receipt()) {
+		t.Fatal("the exact receipt was rejected")
 	}
 	for _, tc := range []struct {
 		name   string
 		change func(map[string]string)
 	}{
-		{"foreign image", func(items map[string]string) { items[imageField] = foreign }},
+		{"foreign image", func(items map[string]string) { items[imageField] = "foreign.invalid/example@" + expected.digest }},
 		{"foreign signer", func(items map[string]string) { items[publicKeyField] = "foreign" }},
 		{"extra receipt field", func(items map[string]string) { items["extra"] = "foreign" }},
-		{"external transparency log", func(items map[string]string) {
-			items[bundleField] = strings.Replace(bundle, `"tlogEntries":[]`, `"tlogEntries":[{}]`, 1)
-		}},
-		{"foreign bundle digest", func(items map[string]string) {
-			other := strings.Replace(statement, strings.Repeat("a", 64), strings.Repeat("b", 64), 1)
-			items[bundleField] = strings.Replace(bundle, base64.StdEncoding.EncodeToString([]byte(statement)),
-				base64.StdEncoding.EncodeToString([]byte(other)), 1)
-		}},
+		{"foreign bundle digest", func(items map[string]string) { items[bundleField] = string(foreignBundle) }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			data := receipt()
 			tc.change(data)
-			if tools.matchesReceipt(expected, data) {
+			if publisher.matchesReceipt(expected, data) {
 				t.Fatal("the incorrect carrier receipt was accepted")
 			}
 		})
-	}
-	reply, err := json.Marshal([]any{map[string]any{"critical": map[string]any{
-		"type": signatureType, "identity": map[string]string{"docker-reference": expected.image},
-		"image": map[string]string{"docker-manifest-digest": expected.digest},
-	}}})
-	if err != nil || !matchesRegistrySignature(reply, expected) {
-		t.Fatal("an exact destination signature was rejected")
-	}
-	if matchesRegistrySignature([]byte(strings.ReplaceAll(string(reply), expected.image, foreign)), expected) {
-		t.Fatal("an upstream signature over a different registry identity was accepted")
 	}
 }

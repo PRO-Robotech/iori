@@ -5,25 +5,14 @@
 package kindpublisher
 
 import (
-	"bytes"
 	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
 	"crypto/sha256"
-	"crypto/tls"
-	"crypto/x509"
-	"encoding/base64"
 	"encoding/hex"
-	"encoding/json"
-	"encoding/pem"
 	"errors"
 	"maps"
 	"net/netip"
-	"os"
-	"path/filepath"
 	"regexp"
 	"strings"
-	"time"
 
 	"github.com/PRO-Robotech/iori/internal/kindidentity"
 )
@@ -35,7 +24,6 @@ const (
 	destinationRepo  = destinationHost + "/iori/system/iori-launch-init"
 	carrierDir       = "/inputs/carrier"
 	carrierName      = "iori-launch-init"
-	workMount        = "/work"
 	privateKeyPath   = "/inputs/signer/tls.key"
 	certificatePath  = "/inputs/signer/tls.crt"
 	signerIssuerPath = "/inputs/signer-trust/ca.crt"
@@ -83,14 +71,14 @@ func ReconcileCarrier(ctx context.Context, digest, apiEndpoint string) error {
 	if err != nil {
 		return err
 	}
-	tools, release, err := openTooling(kindidentity.VerifyLaunchPublisherCertificate, func(token []byte) error {
+	publisher, release, err := openImagePublisher(kindidentity.VerifyLaunchPublisherCertificate, func(token []byte) error {
 		return validatePublisherToken(token, applicationNamespace, "application-publisher", carrierAudience, "")
 	})
 	if err != nil {
 		return err
 	}
 	defer release()
-	return reconcileCarrierReceipt(ctx, target, current, expected, tools)
+	return reconcileCarrierReceipt(ctx, target, current, expected, publisher)
 }
 
 // ValidateCarrierPublication checks the two immutable controller inputs.
@@ -108,83 +96,35 @@ func carrierSubject(digest string) subject {
 		destinationTag: destinationRepo + ":carrier-" + strings.TrimPrefix(digest, "sha256:")}
 }
 
-type carrierTooling interface {
+type carrierPublication interface {
 	copyAndSign(context.Context, subject) (map[string]string, error)
 	matchesReceipt(subject, map[string]string) bool
 	verifyPublished(context.Context, subject, []byte) error
 }
 
-func reconcileCarrierReceipt(ctx context.Context, destination *destination, current destinationMap, expected subject, tools carrierTooling) error {
+func reconcileCarrierReceipt(ctx context.Context, destination *destination, current destinationMap, expected subject, publisher carrierPublication) error {
 	if current.Immutable {
-		if !tools.matchesReceipt(expected, current.Data) {
+		if !publisher.matchesReceipt(expected, current.Data) {
 			return errors.New("the sealed carrier receipt differs from this pinned image or signer")
 		}
-		return tools.verifyPublished(ctx, expected, []byte(current.Data[bundleField]))
+		return publisher.verifyPublished(ctx, expected, []byte(current.Data[bundleField]))
 	}
 	if len(current.Data) != 0 {
 		return errors.New("the mutable carrier receipt must be empty before publication")
 	}
-	data, err := tools.copyAndSign(ctx, expected)
+	data, err := publisher.copyAndSign(ctx, expected)
 	if err != nil {
 		return err
 	}
 	writeErr := destination.seal(ctx, current, data)
 	saved, err := destination.read(ctx)
-	if err != nil || !saved.Immutable || saved.Metadata.UID != current.Metadata.UID || !tools.matchesReceipt(expected, saved.Data) {
+	if err != nil || !saved.Immutable || saved.Metadata.UID != current.Metadata.UID || !publisher.matchesReceipt(expected, saved.Data) {
 		return errors.Join(errors.New("could not confirm the immutable carrier publication receipt"), err, writeErr)
 	}
 	if !maps.Equal(saved.Data, data) {
 		// A concurrent reconciler may have sealed a different valid signature
 		// for the same image and key. Verify the winning receipt as on restart.
-		return tools.verifyPublished(ctx, expected, []byte(saved.Data[bundleField]))
-	}
-	return nil
-}
-
-type certificateVerifier func(chain []byte, intermediatePEM, rootPEM string, now time.Time) error
-
-func publicSigner(rawKey, rawCertificate, issuer, root []byte, now time.Time, verify certificateVerifier) ([]byte, error) {
-	invalid := errors.New("the publisher requires a matching OpenBao-issued P-256 PKCS#8 code signing identity")
-	block, rest := pem.Decode(rawKey)
-	if block == nil || len(bytes.TrimSpace(rest)) != 0 || block.Type != "PRIVATE KEY" || len(block.Headers) != 0 {
-		return nil, invalid
-	}
-	defer clear(block.Bytes)
-	key, err := x509.ParsePKCS8PrivateKey(block.Bytes)
-	if err != nil {
-		return nil, invalid
-	}
-	private, ok := key.(*ecdsa.PrivateKey)
-	if !ok || private.Curve != elliptic.P256() {
-		return nil, invalid
-	}
-	pair, err := tls.X509KeyPair(rawCertificate, rawKey)
-	if err != nil || pair.Leaf == nil {
-		return nil, invalid
-	}
-	if err := verify(rawCertificate, string(issuer), string(root), now); err != nil {
-		return nil, err
-	}
-	return pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: pair.Leaf.RawSubjectPublicKeyInfo}), nil
-}
-
-func writeDockerCredential(work string, token []byte) error {
-	token = bytes.TrimSpace(token)
-	if len(token) > 16<<10 || !projectedJWT.Match(token) {
-		return errors.New("invalid projected Zot publisher token")
-	}
-	credential := append([]byte("zot:"), token...)
-	defer clear(credential)
-	docker := struct {
-		Auths map[string]map[string]string `json:"auths"`
-	}{Auths: map[string]map[string]string{destinationHost: {"auth": base64.StdEncoding.EncodeToString(credential)}}}
-	raw, err := json.Marshal(docker)
-	if err != nil {
-		return errors.New("could not stage the Zot publisher identity")
-	}
-	defer clear(raw)
-	if os.WriteFile(filepath.Join(work, "docker", "config.json"), raw, 0600) != nil {
-		return errors.New("could not stage the Zot publisher identity")
+		return publisher.verifyPublished(ctx, expected, []byte(saved.Data[bundleField]))
 	}
 	return nil
 }

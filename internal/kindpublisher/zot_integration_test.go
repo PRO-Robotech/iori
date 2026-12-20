@@ -6,16 +6,12 @@ package kindpublisher
 import (
 	"bytes"
 	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -26,6 +22,7 @@ import (
 	"time"
 
 	"github.com/google/go-containerregistry/pkg/authn"
+	"github.com/google/go-containerregistry/pkg/name"
 )
 
 // Exercise native image copy and the pinned signature tools against Zot and
@@ -113,46 +110,27 @@ func TestPinnedZotCosignRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, annotation := range []string{"", applicationAnnotation} {
-		name := "carrier"
+		testName := "carrier"
 		sa, audience, repositoryName := "application-publisher", carrierAudience, "iori/system/"+carrierName
 		if annotation != "" {
-			name = "app"
+			testName = "app"
 			sa, audience = fixtureAccount+"--"+fixtureApplication, applicationAudience
 			repositoryName = "iori/apps/" + sa
 		}
-		t.Run(name, func(t *testing.T) {
+		t.Run(testName, func(t *testing.T) {
 			dir := t.TempDir()
 			token := issuer.token(t, sa, audience)
 			auth := authn.FromConfig(authn.AuthConfig{Username: "zot", Password: token})
 			zotRegistry, closeZot := openPublisherRegistry(addr, zotTokenService, trust, auth)
 			defer closeZot()
-			tools := tooling{dir: dir, cosign: cosign, zot: zotRegistry, env: []string{
-				"HOME=" + dir, "TMPDIR=" + dir, "TUF_ROOT=" + dir, "PATH=/usr/bin:/bin", "SSL_CERT_FILE=" + certFile, "SSL_CERT_DIR=" + filepath.Dir(certFile), "DOCKER_CONFIG=" + dir,
-			}}
-			authFile := tools.path("config.json")
+			key := newTestPublisherKey(t)
+			publisher := imagePublisher{key: key, zot: zotRegistry}
+			oracle := newCosignOracle(t, cosign, dir, certFile, key)
+			authFile := filepath.Join(dir, "config.json")
 			basic := base64.StdEncoding.EncodeToString([]byte("zot:" + token))
 			raw := fmt.Sprintf(`{"auths":{%q:{"auth":%q}}}`, addr, basic)
 			if err := os.WriteFile(authFile, []byte(raw), 0600); err != nil {
 				t.Fatal(err)
-			}
-			signer, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-			if err != nil {
-				t.Fatal(err)
-			}
-			key, err := x509.MarshalPKCS8PrivateKey(signer)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer clear(key)
-			pub, err := x509.MarshalPKIXPublicKey(&signer.PublicKey)
-			if err != nil {
-				t.Fatal(err)
-			}
-			tools.publicKey = pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: pub})
-			for path, raw := range map[string][]byte{"publisher.key": pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: key}), "publisher.pub": tools.publicKey, "signing.json": []byte(signingConfig), "trusted.json": []byte(trustedRoot)} {
-				if err := os.WriteFile(tools.path(path), raw, 0600); err != nil {
-					t.Fatal(err)
-				}
 			}
 			repository := addr + "/" + repositoryName
 			target := subject{digest: digest, image: repository + "@" + digest, referenceAnnotation: annotation}
@@ -161,42 +139,54 @@ func TestPinnedZotCosignRoundTrip(t *testing.T) {
 				writeRef = repository + ":carrier-" + strings.TrimPrefix(digest, "sha256:")
 			}
 			foreign := strings.Replace(repository, repositoryName, "iori/apps/acc10000000000000001--"+fixtureApplication, 1)
-			if err := tools.zot.pushImage(t.Context(), foreign+"@"+digest, digest, source); err == nil {
+			if err := zotRegistry.pushImage(t.Context(), foreign+"@"+digest, digest, source); err == nil {
 				t.Fatal("Zot accepted a publication to a different repository")
 			}
-			if err := tools.zot.pushImage(t.Context(), writeRef, digest, source); err != nil {
+			if err := zotRegistry.pushImage(t.Context(), writeRef, digest, source); err != nil {
 				t.Fatal(err)
 			}
-			if err := tools.verifyZotManifest(t.Context(), target.image, digest); err != nil {
+			current, err := zotRegistry.readManifest(t.Context(), target.image, digest)
+			if err != nil {
 				t.Fatal(err)
 			}
 			inspect := exec.CommandContext(t.Context(), skopeo, "inspect", "--tls-verify=true", "--cert-dir", filepath.Dir(certFile), "--authfile", authFile, "--raw", "docker://"+writeRef)
-			inspect.Env = tools.env
+			inspect.Env = oracle.env
 			if raw, err := inspect.Output(); err != nil || "sha256:"+hashBytes(raw) != digest {
 				t.Fatalf("Skopeo could not confirm the exact copied manifest: %v", err)
 			}
-			bundle, err := tools.signAndVerify(t.Context(), target)
+			bundle, err := publisher.signAndVerify(t.Context(), target)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if !matchesBundle(bundle, target) {
-				t.Fatal("invalid retained signature")
+			oracle.verify(t, target, bundle)
+			recovered, err := publisher.signAndVerify(t.Context(), target)
+			if err != nil || !bytes.Equal(recovered, bundle) {
+				t.Fatalf("native retry did not recover the same verified signature: %v", err)
 			}
-			if annotation != "" {
-				target.image = fmt.Sprintf("%s/iori/other@%s", addr, digest)
-				if matchesBundle(bundle, target) {
-					t.Fatal("application signature accepted for a different target")
+			subjectRef, err := name.NewDigest(target.image, name.StrictValidation)
+			if err != nil {
+				t.Fatal(err)
+			}
+			native, err := zotRegistry.bundleReferrers(t.Context(), subjectRef)
+			if err != nil || len(native) != 1 {
+				t.Fatalf("expected one native artifact: %v", err)
+			}
+			legacyBundle := oracle.legacySign(t, target)
+			combined, err := zotRegistry.bundleReferrers(t.Context(), subjectRef)
+			if err != nil || len(combined) != 2 {
+				t.Fatalf("expected independent native and Cosign artifacts: %v", err)
+			}
+			for _, artifact := range combined {
+				if artifact.Digest != native[0].Digest {
+					if _, err := zotRegistry.readVerifiedBundle(t.Context(), target, current.Descriptor, artifact.Digest.String(), publisher.key); err != nil {
+						t.Fatalf("could not read and verify the specific old Cosign artifact: %v", err)
+					}
 				}
 			}
-			f, err := os.Open(tools.path("signature.json"))
-			if err != nil {
-				t.Fatal(err)
+			if err := publisher.verifyPublished(t.Context(), target, legacyBundle); err != nil {
+				t.Fatalf("existing Cosign receipt did not survive native readback: %v", err)
 			}
-			defer f.Close()
-			got, err := io.ReadAll(io.LimitReader(f, maxBundle+1))
-			if err != nil || !bytes.Equal(got, bundle) {
-				t.Fatal("signature did not round-trip")
-			}
+
 		})
 	}
 }

@@ -11,8 +11,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/google/go-containerregistry/pkg/authn"
@@ -210,26 +210,33 @@ func TestApplicationPublishRequiresSignatureAndFinalManifestReadback(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	manifest := string(raw)
 	digest := "sha256:" + hashBytes(raw)
 	for _, tc := range []struct {
-		name, bundle, signature, finalManifest string
-		want                                   bool
+		name, finalManifest string
+		omitReferrer        bool
+		want                bool
 	}{
-		{"exact readback", "current", "current", manifest, true},
-		{"bundle from another application at the same digest", "other", "current", manifest, false},
-		{"registry signature from another application at the same digest", "current", "other", manifest, false},
-		{"registry signature lacks a signed reference", "current", "", manifest, false},
-		{"manifest unavailable after signature readback", "current", "current", "", false},
-		{"manifest changed after signature readback", "current", "current", `{}`, false},
+		{name: "exact readback", finalManifest: string(raw), want: true},
+		{name: "published referrer not discoverable", finalManifest: string(raw), omitReferrer: true},
+		{name: "manifest unavailable after signature readback"},
+		{name: "manifest changed after signature readback", finalManifest: "{}"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			work := t.TempDir()
 			repository := "iori/apps/" + fixtureAccount + "--" + fixtureApplication
 			registry := newFixtureOCIRegistry()
+			var referrersRead atomic.Int32
+			var signatureRead atomic.Bool
 			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.Method == http.MethodGet && r.URL.Path == "/v2/"+repository+"/manifests/"+digest {
-					if _, err := os.Stat(work + "/verified"); err == nil {
+				if r.Method == http.MethodGet {
+					switch {
+					case r.URL.Path == "/v2/"+repository+"/referrers/"+digest:
+						if referrersRead.Add(1) > 2 && tc.omitReferrer {
+							http.NotFound(w, r)
+							return
+						}
+					case strings.HasPrefix(r.URL.Path, "/v2/"+repository+"/blobs/"):
+						signatureRead.Store(true)
+					case r.URL.Path == "/v2/"+repository+"/manifests/"+digest && signatureRead.Load():
 						if tc.finalManifest == "" {
 							http.NotFound(w, r)
 							return
@@ -248,52 +255,12 @@ func TestApplicationPublishRequiresSignatureAndFinalManifestReadback(t *testing.
 			zot, closeZot := openPublisherRegistry(authority, "", roots, authn.Anonymous)
 			defer closeZot()
 			expected := subject{image: authority + "/" + repository + "@" + digest, digest: digest, referenceAnnotation: applicationAnnotation}
-			refs := map[string]string{"current": expected.image, "other": strings.Replace(expected.image, fixtureApplication, "iap-00000000000000003", 1)}
-			tools := tooling{dir: work, cosign: work + "/cosign", zot: zot, publicKey: []byte("fixture"), env: []string{"PATH=/usr/bin:/bin"}}
-			statement := fmt.Sprintf(`{"_type":"https://in-toto.io/Statement/v1","predicateType":%q,"subject":[{"digest":{"sha256":%q},"annotations":{%q:%q}}]}`,
-				signatureType, strings.TrimPrefix(digest, "sha256:"), applicationAnnotation, refs[tc.bundle])
-			bundle := fmt.Sprintf(`{"mediaType":%q,"verificationMaterial":{"publicKey":{"hint":"kid"}},"dsseEnvelope":{"payloadType":"application/vnd.in-toto+json","payload":%q,"signatures":[{"sig":"U0lH"}]}}`,
-				bundleMedia, base64.StdEncoding.EncodeToString([]byte(statement)))
-			annotation := "{}"
-			if tc.signature != "" {
-				annotation = fmt.Sprintf(`{%q:%q}`, applicationAnnotation, refs[tc.signature])
-			}
-			reply := fmt.Sprintf(`[{"critical":{"type":%q,"identity":{"docker-reference":%q},"image":{"docker-manifest-digest":%q}},"optional":%s}]`,
-				signatureType, expected.image, digest, annotation)
-			for name, content := range map[string]string{"bundle": bundle, "reply": reply} {
-				if err := os.WriteFile(tools.path(name), []byte(content), 0600); err != nil {
-					t.Fatal(err)
-				}
-			}
-			cosign := `#!/bin/sh
-printf '%s\n' "$*" >> trace
-case "$1" in
-  version) printf '%s\n' 'GitVersion: v3.1.6';;
-  import-key-pair) test -n "$COSIGN_PASSWORD" && printf fixture > cosign.pub;;
-  sign) test -n "$COSIGN_PASSWORD" && cp bundle signature.json;;
-  verify) cat reply;;
-  verify-blob-attestation) touch verified;;
-  *) exit 1;;
-esac
-`
-			if err := os.WriteFile(tools.cosign, []byte(cosign), 0700); err != nil {
-				t.Fatal(err)
-			}
-			if err := tools.publishApplication(t.Context(), expected, image); (err == nil) != tc.want {
+			publisher := imagePublisher{key: newTestPublisherKey(t), zot: zot}
+			if err := publisher.publishApplication(t.Context(), expected, image); (err == nil) != tc.want {
 				t.Fatalf("want published=%t, got %v", tc.want, err)
 			}
-			if !tc.want {
-				return
-			}
-			trace, err := os.ReadFile(tools.path("trace"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			steps := strings.Split(strings.TrimSpace(string(trace)), "\n")
-			if len(steps) != 5 || !strings.HasPrefix(steps[1], "import-key-pair ") ||
-				!strings.Contains(steps[2], applicationAnnotation+"="+expected.image) ||
-				!strings.HasPrefix(steps[3], "verify ") || !strings.HasPrefix(steps[4], "verify-blob-attestation ") {
-				t.Fatal("publication did not copy, sign and read back the exact expected reference")
+			if referrersRead.Load() < 3 || !tc.omitReferrer && !signatureRead.Load() {
+				t.Fatal("publication did not independently read the referrer and bundle")
 			}
 		})
 	}
