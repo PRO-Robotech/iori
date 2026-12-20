@@ -43,6 +43,7 @@ const usage = `Usage:
   iori auth status [--account ACCOUNT_ID|account/ID]` + profileSelectionUsage + ` [-o table|json]
   iori context use --account account/ID [--project project/ID]` + profileSelectionUsage + ` [-o table|name|json]
   iori context use --project project/ID` + profileSelectionUsage + ` [-o table|name|json]
+  iori context use --app app/NAME|app/ID [--project project/ID]` + profileSelectionUsage + ` [-o table|name|json]
   iori context current` + profileSelectionUsage + ` [-o table|name|json]
   iori context clear` + profileSelectionUsage + ` [-o table|json]
   iori get accounts | iori get projects [--account ACCOUNT_ID] [-o table|wide|name|json]
@@ -52,6 +53,7 @@ const usage = `Usage:
   iori get grants --project PROJECT_ID [-o table|wide|name|json]
   iori get grant BINDING_ID --project PROJECT_ID [-o table|wide|name|json]
   iori get apps [--project PROJECT_ID] | iori get envs --app APP_ID [-o table|wide|name|json]
+  iori get envs | iori get env/NAME [-o table|wide|name|json]
   iori get app APP_ID | iori get env ENV_ID [-o table|wide|name|json]
   iori get assignment --env ENV_ID [-o table|wide|name|json]
   iori get revisions --env ENV_ID [-o table|wide|name|json]
@@ -88,11 +90,13 @@ const usage = `Usage:
   iori operation get --id ID [-o table|wide|json]
   iori describe app APP_ID [-o table|json]
   iori describe env ENV_ID [-o table|json]
+  iori describe env/NAME [-o table|json]
   iori describe env/ENV_ID --resources [-o table|json]
   iori describe database REQUEST_ID --env ENV_ID [-o table|json]
   iori describe database/SOURCE_ID --env ENV_ID [-o table|json]
   iori wait --for=condition=Ready database/SOURCE_ID --env ENV_ID [--timeout 10m] [-o table|json]
   iori top env ENV_ID [--since 15m | --start UNIX --end UNIX] [--step 1m] [-o table|wide|json]
+  iori top env/NAME [--since 15m] [-o table|wide|json]
   iori top env/ENV_ID --resources [-o table|wide|json]
   iori status env/ENV_ID [--revision N] [--watch --timeout 10m] [-o table|wide|json]
   iori status --env ENV_ID [--revision N] [--watch --timeout 10m] [-o table|wide|json]
@@ -134,6 +138,7 @@ Set IORI_VAULT_CLIENT_ID if the Vault token uses a separate human OAuth client.`
 type command struct {
 	name, profile, output, envID, specFile, revision, operationID, pageToken string
 	intentFile, preconditionFile, fromEnv, parentID, resourceID              string
+	resourceName                                                             string
 	vaultID, vaultName, valuesFile, outFile, getHelpTopic                    string
 	reservation                                                              ioriclient.ReservationWrite
 	assignment                                                               ioriclient.AssignmentWrite
@@ -294,26 +299,18 @@ func runParsedCommand(ctx context.Context, cmd command, stdout, stderr io.Writer
 	if cmd.name == "spec validate" {
 		mode = singleExchange
 	}
-	if cmd.name == "app list" && cmd.parentID == "" {
-		selected, err := readSelectedContext(cmd.profile)
-		if err != nil {
-			fmt.Fprintln(stderr, err)
-			return 2
-		}
-		if selected.Scope.ProjectID == "" {
-			fmt.Fprintln(stderr, "Select a project with iori context use --project project/ID or pass --project to iori get apps.")
-			return 2
-		}
-		ctx = context.WithValue(ctx, profileContextKey{}, selected)
-		cmd.parentID = selected.Scope.ProjectID
-	}
-	session, code, err := profileClient(ctx, cmd.profile, mode)
-	if err != nil {
-		fmt.Fprintln(stderr, err)
+	scoped := readUsesContext(cmd)
+	ctx, session, scope, code := openResourceSession(ctx, cmd.profile, mode, scoped, stderr)
+	if code != 0 {
 		return code
 	}
 	client := session.client
 	defer client.CloseIdleConnections()
+	if scoped {
+		if meta, err := resolveContextRead(ctx, client, &scope, &cmd); err != nil {
+			return reportContextNameError(stderr, meta, err)
+		}
+	}
 	var result proto.Message
 	var metadata ioriclient.ResponseMeta
 	code = 0
@@ -373,6 +370,11 @@ func runParsedCommand(ctx context.Context, cmd command, stdout, stderr io.Writer
 		}
 	}
 	if result != nil {
+		if scoped {
+			if err := verifyContextRead(scope, cmd, result); err != nil {
+				return reportContextNameError(stderr, metadata, err)
+			}
+		}
 		var writeErr error
 		switch cmd.name {
 		case "assignment get":

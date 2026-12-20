@@ -15,12 +15,16 @@ import (
 	"github.com/PRO-Robotech/corelib/ids"
 
 	"github.com/PRO-Robotech/iori/internal/cliintent"
+	"github.com/PRO-Robotech/iori/internal/ioriclient"
+	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/trustedfile"
+	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
 type contextScope struct {
-	AccountID string `json:"accountId,omitempty"`
-	ProjectID string `json:"projectId,omitempty"`
+	AccountID     string `json:"accountId,omitempty"`
+	ProjectID     string `json:"projectId,omitempty"`
+	ApplicationID string `json:"applicationId,omitempty"`
 }
 
 type selectedContext struct {
@@ -39,6 +43,7 @@ func parseContextCommand(cmd *command, flags *commandFlags, args []string) (comm
 	if cmd.name == "context use" {
 		singleStringFlag(flags, "account", &cmd.contextScope.AccountID)
 		singleStringFlag(flags, "project", &cmd.contextScope.ProjectID)
+		singleStringFlag(flags, "app", &cmd.contextScope.ApplicationID)
 	}
 	if err := flags.parse(args); err != nil {
 		return *cmd, err
@@ -50,10 +55,14 @@ func parseContextCommand(cmd *command, flags *commandFlags, args []string) (comm
 		scope := &cmd.contextScope
 		scope.AccountID = resourceArgument("account", scope.AccountID)
 		scope.ProjectID = resourceArgument("project", scope.ProjectID)
-		if (scope.AccountID == "" && scope.ProjectID == "") ||
+		scope.ApplicationID = resourceArgument("app", scope.ApplicationID)
+		if (scope.AccountID == "" && scope.ProjectID == "" && scope.ApplicationID == "") ||
 			(scope.AccountID != "" && !ids.IsValid(scope.AccountID, "acc")) ||
 			(scope.ProjectID != "" && !ids.IsValid(scope.ProjectID, "prj")) {
 			return *cmd, flags.argumentError("select an exact account/ID or project/ID. Find the IDs with iori get accounts -o name and iori get projects -o name")
+		}
+		if flagWasSet(flags, "app") && (!validApplicationSelection(scope.ApplicationID) || (scope.AccountID != "" && scope.ProjectID == "")) {
+			return *cmd, flags.argumentError("select an exact app/NAME or app/ID in the current project or set --project project/ID")
 		}
 	}
 	if cmd.name == "context clear" {
@@ -68,6 +77,9 @@ func runContextCommand(ctx context.Context, cmd command, stdout, stderr io.Write
 	case "context use":
 		selected, err := verifyContextSelection(ctx, cmd)
 		if err != nil {
+			if cmd.contextScope.ApplicationID != "" {
+				return reportContextNameError(stderr, ioriclient.ResponseMeta{}, catalogLoginHint(cmd.profile, err))
+			}
 			return reportCatalogError(stderr, catalogLoginHint(cmd.profile, err))
 		}
 		raw, err := json.Marshal(selected)
@@ -107,6 +119,14 @@ func runContextCommand(ctx context.Context, cmd command, stdout, stderr io.Write
 }
 
 func verifyContextSelection(ctx context.Context, cmd command) (selectedContext, error) {
+	app := cmd.contextScope.ApplicationID
+	if app != "" && cmd.contextScope.ProjectID == "" {
+		selected, err := readSelectedContext(cmd.profile)
+		if err != nil || selected.Scope.ProjectID == "" {
+			return selectedContext{}, errNamedProject
+		}
+		return selectContextApplication(ctx, selected, app)
+	}
 	catalog, err := openKanameCatalog(ctx, cmd.profile)
 	if err != nil {
 		return selectedContext{}, err
@@ -120,10 +140,39 @@ func verifyContextSelection(ctx context.Context, cmd command) (selectedContext, 
 	if err != nil {
 		return selectedContext{}, err
 	}
-	return selectedContext{
+	selected := selectedContext{
 		Profile: cmd.profile, Scope: scope, Actor: catalog.actor,
 		APIOrigin: api, PortalOrigin: portal, Issuer: catalog.primary.Issuer, Audience: catalog.primary.Audience,
-	}, nil
+	}
+	if app != "" {
+		return selectContextApplication(ctx, selected, app)
+	}
+	return selected, nil
+}
+
+func selectContextApplication(ctx context.Context, selected selectedContext, selector string) (selectedContext, error) {
+	ctx, session, code, err := openSelectedResourceSession(ctx, selected, boundReads)
+	if err != nil {
+		if code == 3 {
+			return selectedContext{}, fmt.Errorf("%w. %s", cliintent.ErrIdentityMismatch, err)
+		}
+		return selectedContext{}, err
+	}
+	defer session.client.CloseIdleConnections()
+	var app *ioriv1.Application
+	if jwsv1.ValidApplicationID(selector) {
+		app, _, err = session.client.GetApplication(ctx, selector)
+	} else {
+		app, _, err = findContextApplication(ctx, session.client, selected.Scope, selector)
+	}
+	if err != nil {
+		return selectedContext{}, err
+	}
+	if app.GetRegistration() != "confirmed" || !matchesContextScope(selected.Scope, app) {
+		return selectedContext{}, errNamedMissing
+	}
+	selected.Scope.ApplicationID = app.GetId()
+	return selected, nil
 }
 
 func (c *projectCatalog) confirmContextScope(ctx context.Context, scope contextScope) (contextScope, error) {
@@ -174,7 +223,8 @@ func readSelectedContext(name string) (selectedContext, error) {
 		return selected, fmt.Errorf("no readable Iori context for profile %s. Use iori context use --project project/ID --profile %s or pass --project to iori get apps", name, name)
 	}
 	if json.Unmarshal(raw, &selected) != nil || selected.Profile != name || !ids.IsValid(selected.Scope.AccountID, "acc") ||
-		(selected.Scope.ProjectID != "" && !ids.IsValid(selected.Scope.ProjectID, "prj")) {
+		(selected.Scope.ProjectID != "" && !ids.IsValid(selected.Scope.ProjectID, "prj")) ||
+		(selected.Scope.ApplicationID != "" && (selected.Scope.ProjectID == "" || !jwsv1.ValidApplicationID(selected.Scope.ApplicationID))) {
 		return selectedContext{}, errors.New("invalid Iori context. Select a new context with iori context use")
 	}
 	canonical, err := json.Marshal(selected)
@@ -214,13 +264,22 @@ func writeSelectedContext(out io.Writer, name, format string, scope contextScope
 			return err
 		}
 		if scope.ProjectID != "" {
-			_, err := fmt.Fprintln(out, "project/"+scope.ProjectID)
+			if _, err := fmt.Fprintln(out, "project/"+scope.ProjectID); err != nil {
+				return err
+			}
+		}
+		if scope.ApplicationID != "" {
+			_, err := fmt.Fprintln(out, "app/"+scope.ApplicationID)
 			return err
 		}
 		return nil
 	}
 	if scope.AccountID == "" {
 		_, err := fmt.Fprintf(out, "Context cleared for profile %s.\n", name)
+		return err
+	}
+	if scope.ApplicationID != "" {
+		_, err := fmt.Fprintf(out, "PROFILE\tACCOUNT\tPROJECT\tAPPLICATION\n%s\t%s\t%s\t%s\n", name, scope.AccountID, scope.ProjectID, scope.ApplicationID)
 		return err
 	}
 	_, err := fmt.Fprintf(out, "PROFILE\tACCOUNT\tPROJECT\n%s\t%s\t%s\n", name, scope.AccountID, scope.ProjectID)

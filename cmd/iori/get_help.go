@@ -116,6 +116,7 @@ Examples:
   iori get revision/17 --env env/ENV_ID -o wide`,
 	"events": `List Iori audit events for one environment with readAudit permission.
 Use an exact env/ENV_ID from get envs, or use the environment ID received with a grant.
+After context use --app app/NAME, use get events --for env/NAME.
 Use --page-size N to bound the page. Read nextPageToken with -o json and pass it with --page-token TOKEN for the same environment.
 
 Usage:

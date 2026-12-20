@@ -135,7 +135,7 @@ func TestTopSyntaxAndHelp(t *testing.T) {
 			t.Errorf("accepted %q", tail)
 		}
 	}
-	for _, arg := range []string{"app/" + logEnvironment, "env/bad", "env/" + logEnvironment + "/foreign", "env", ""} {
+	for _, arg := range []string{"app/" + logEnvironment, "env/Bad", "env/ien-short", "env/" + logEnvironment + "/foreign", "env", ""} {
 		if _, err := parseCommand([]string{"top", arg}); err == nil {
 			t.Errorf("accepted %q", arg)
 		}

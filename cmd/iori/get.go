@@ -16,7 +16,6 @@ import (
 	"github.com/PRO-Robotech/corelib/ids"
 	"github.com/PRO-Robotech/iori/internal/databaseidentity"
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
-	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/vaultinput"
 )
 
@@ -55,6 +54,8 @@ Use kind/ID for account, member, project, grant, app, env, assignment, secret or
 Parent flags accept a raw ID or the matching reference from -o name.
   --account account/ACCOUNT_ID, --project project/PROJECT_ID,
   --app app/APP_ID, --env env/ENV_ID.
+Use context use --app app/NAME in the selected project, then get envs or get env/NAME.
+Environment names in --env env/NAME and events --for env/NAME use that application.
 Reuse env/ENV_ID with iori describe, iori logs, iori top and iori status.
 Use --page-size N and --page-token TOKEN on app, env, secret and config lists.
 ` + getProfileHelp + `
@@ -106,7 +107,7 @@ func parseGet(args []string, profile, commandName string) (command, error) {
 		projectFlags++
 		return nil
 	})
-	flags.StringVar(&app, "app", "", "parent application ID")
+	singleStringFlag(flags, "app", &app)
 	flags.Func("env", "parent environment ID", func(value string) error {
 		cmd.envID = value
 		envFlags++
@@ -176,24 +177,24 @@ func parseGet(args []string, profile, commandName string) (command, error) {
 	}
 	if commandName == "describe" {
 		if kind == "app" {
-			if len(argsOnly) != 2 || !jwsv1.ValidApplicationID(cmd.resourceID) ||
+			if len(argsOnly) != 2 || !validApplicationSelection(cmd.resourceID) ||
 				paged || suppliedAccount || suppliedProject || suppliedApp || suppliedEnv {
-				return cmd, flags.argumentError("describe app requires one application ID. Find it with iori get apps --project PROJECT_ID")
+				return cmd, flags.argumentError("describe app requires an exact ID or an application name in the selected project")
 			}
 			cmd.name = "app describe"
 			return cmd, nil
 		}
 		if kind == "database" {
-			if len(argsOnly) != 2 || envFlags != 1 || !jwsv1.ValidEnvironmentID(cmd.envID) ||
+			if len(argsOnly) != 2 || envFlags != 1 || !validEnvironmentSelection(cmd.envID) ||
 				paged || suppliedAccount || suppliedProject || suppliedApp || !validDatabaseStatusSelector(cmd.resourceID, qualifiedName) {
 				return cmd, flags.argumentError("describe database requires one request ID or database/SOURCE_ID and --env ENV_ID")
 			}
 			cmd.name = "database describe"
 			return cmd, nil
 		}
-		if kind != "env" || !jwsv1.ValidEnvironmentID(cmd.resourceID) ||
+		if kind != "env" || !validEnvironmentSelection(cmd.resourceID) ||
 			paged || suppliedAccount || suppliedProject || suppliedApp || suppliedEnv {
-			return cmd, flags.argumentError("describe requires an environment ID. Find the ID with iori get envs --app APP_ID")
+			return cmd, flags.argumentError("describe requires an exact environment ID or an environment name in the selected application")
 		}
 		cmd.name = "env describe"
 		return cmd, nil
@@ -234,7 +235,7 @@ func parseGet(args []string, profile, commandName string) (command, error) {
 		default:
 			return cmd, errors.New(assignmentUsage)
 		}
-		if !jwsv1.ValidEnvironmentID(cmd.envID) {
+		if !validEnvironmentSelection(cmd.envID) {
 			return cmd, errors.New(assignmentUsage)
 		}
 		cmd.name = "assignment get"
@@ -242,7 +243,7 @@ func parseGet(args []string, profile, commandName string) (command, error) {
 	}
 	if kind == "revisions" || kind == "revision" {
 		const revisionUsage = "use iori get revisions --env ENV_ID or iori get revision N --env ENV_ID"
-		if envFlags != 1 || !jwsv1.ValidEnvironmentID(cmd.envID) || paged || suppliedAccount || suppliedProject || suppliedApp {
+		if envFlags != 1 || !validEnvironmentSelection(cmd.envID) || paged || suppliedAccount || suppliedProject || suppliedApp {
 			return cmd, errors.New(revisionUsage)
 		}
 		if kind == "revisions" && len(argsOnly) == 1 {
@@ -264,7 +265,7 @@ func parseGet(args []string, profile, commandName string) (command, error) {
 		if eventTarget != "" {
 			cmd.envID = positionalEnvironmentID([]string{eventTarget})
 		}
-		if !jwsv1.ValidEnvironmentID(cmd.envID) {
+		if !validEnvironmentSelection(cmd.envID) {
 			return cmd, errors.New(eventUsage)
 		}
 		cmd.name = "event list"
@@ -272,7 +273,7 @@ func parseGet(args []string, profile, commandName string) (command, error) {
 	}
 	if kind == "database" {
 		const databaseUsage = "use iori get databases --env ENV_ID or iori get database SOURCE_ID --env ENV_ID"
-		if envFlags != 1 || !jwsv1.ValidEnvironmentID(cmd.envID) || paged || suppliedAccount || suppliedProject || suppliedApp {
+		if envFlags != 1 || !validEnvironmentSelection(cmd.envID) || paged || suppliedAccount || suppliedProject || suppliedApp {
 			return cmd, errors.New(databaseUsage)
 		}
 		if len(argsOnly) == 1 {
@@ -304,8 +305,8 @@ func parseGet(args []string, profile, commandName string) (command, error) {
 		cmd.name, cmd.parentID = "project list", account
 	case "app":
 		if len(argsOnly) == 2 {
-			if !jwsv1.ValidApplicationID(cmd.resourceID) {
-				return cmd, errors.New("expected an application ID. Use iori get apps --project PROJECT_ID")
+			if !validApplicationSelection(cmd.resourceID) {
+				return cmd, errors.New("expected an application ID or an exact name in the selected project. Use iori get apps")
 			}
 			cmd.name = "app get"
 		} else {
@@ -316,13 +317,13 @@ func parseGet(args []string, profile, commandName string) (command, error) {
 		}
 	case "env":
 		if len(argsOnly) == 2 {
-			if !jwsv1.ValidEnvironmentID(cmd.resourceID) {
-				return cmd, errors.New("expected an environment ID. Use iori get envs --app APP_ID")
+			if !validEnvironmentSelection(cmd.resourceID) {
+				return cmd, errors.New("expected an environment ID or an exact name in the selected application. Use iori get envs")
 			}
 			cmd.name = "env get"
 		} else {
-			if suppliedProject || suppliedEnv || !jwsv1.ValidApplicationID(app) {
-				return cmd, errors.New("use iori get envs --app APP_ID or --app app/APP_ID. Find the application with iori get apps --project PROJECT_ID -o name")
+			if suppliedProject || suppliedEnv || (suppliedApp && !validApplicationSelection(app)) {
+				return cmd, errors.New("use iori get envs with a selected application or pass --app app/NAME or --app app/ID")
 			}
 			cmd.name, cmd.parentID = "env list", app
 		}
@@ -333,7 +334,7 @@ func parseGet(args []string, profile, commandName string) (command, error) {
 			}
 			cmd.name, cmd.vaultID = kind+" get", cmd.resourceID
 		} else {
-			if suppliedProject || suppliedApp || !jwsv1.ValidEnvironmentID(cmd.envID) {
+			if suppliedProject || suppliedApp || envFlags != 1 || !validEnvironmentSelection(cmd.envID) {
 				return cmd, fmt.Errorf("use iori get %ss --env ENV_ID. Find the ID with iori get envs --app APP_ID", kind)
 			}
 			cmd.name = kind + " list"

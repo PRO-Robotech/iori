@@ -223,7 +223,7 @@ func TestGetDatabaseOrdersRejectsInvalidSyntax(t *testing.T) {
 	t.Setenv("IORI_PROFILE", "default")
 	for _, args := range []string{
 		"get database/" + dbCatalogSource,
-		"get database/" + dbCatalogSource + " --env private",
+		"get database/" + dbCatalogSource + " --env ien-private",
 		"get database/" + dbCatalogSource + dbCatalogEnvFlag + dbCatalogEnvFlag,
 		"get databases" + dbCatalogEnvFlag + dbCatalogEnvFlag,
 		"get database primary" + dbCatalogEnvFlag,

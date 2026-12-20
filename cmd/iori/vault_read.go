@@ -27,13 +27,21 @@ func runVaultRead(ctx context.Context, cmd command, stdout, stderr io.Writer) in
 		// Pin the initiating subject and OAuth client for every metadata GET.
 		mode = boundReads
 	}
-	session, code, err := profileClient(ctx, cmd.profile, mode)
-	if err != nil {
-		fmt.Fprintln(stderr, err)
+	byName := action == "list" && validContextName(cmd.envID)
+	ctx, session, scope, code := openResourceSession(ctx, cmd.profile, mode, byName, stderr)
+	if code != 0 {
 		return code
 	}
 	client := session.client
 	defer client.CloseIdleConnections()
+	if byName {
+		id, meta, err := resolveContextEnvironment(ctx, client, scope, cmd.envID)
+		if err != nil {
+			return reportContextNameError(stderr, meta, err)
+		}
+		cmd.envID = id
+	}
+	var err error
 	var output *vaultValueOutput
 	if action == "read" || cmd.includeValues {
 		output, err = reserveVaultValueOutput(cmd.outFile)

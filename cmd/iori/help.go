@@ -192,6 +192,7 @@ func showHelp(args []string, mode helpMode, stdout, stderr io.Writer) int {
 	case "context", "context use", "context current", "context clear":
 		fmt.Fprintln(stdout, "Use get accounts -o name and get projects -o name to find exact IDs. Sign into the Iori and Kaname registration profiles as the same user.")
 		fmt.Fprintln(stdout, "get apps and the first deployment with apply -f MANIFEST use the selected project. Use auth status --account ACCOUNT_ID to inspect signed account claims.")
+		fmt.Fprintln(stdout, "Select an application in that project with context use --app app/NAME or --app app/ID. Then use get envs or refer to an environment as env/NAME. A new account, project or console session clears the application selection.")
 		fmt.Fprintln(stdout, "Use context current to check your selection, or context clear to remove it. An attached console keeps its selection for the current session.")
 	case "deploy", "apply":
 		if prefix == "apply" {

@@ -64,12 +64,20 @@ type environmentDescription struct {
 }
 
 func runDescribeEnvironment(ctx context.Context, cmd command, stdout, stderr io.Writer) int {
-	session, code, err := profileClient(ctx, cmd.profile, boundReads)
-	if err != nil {
-		fmt.Fprintln(stderr, err)
+	byName := validContextName(cmd.resourceID)
+	ctx, session, scope, code := openResourceSession(ctx, cmd.profile, boundReads, byName, stderr)
+	if code != 0 {
 		return code
 	}
 	defer session.client.CloseIdleConnections()
+	if byName {
+		cmd.resourceName = cmd.resourceID
+		id, meta, err := resolveContextEnvironment(ctx, session.client, scope, cmd.resourceName)
+		if err != nil {
+			return reportContextNameError(stderr, meta, err)
+		}
+		cmd.resourceID = id
+	}
 	view, meta, err := session.client.GetEnvironmentForDisplay(ctx, cmd.resourceID)
 	if err != nil {
 		writeRequestError(stderr, meta, err)
@@ -77,6 +85,9 @@ func runDescribeEnvironment(ctx context.Context, cmd command, stdout, stderr io.
 	}
 
 	env := view.GetEnvironment()
+	if byName && (!matchesSelectedName(scope, env, cmd.resourceName) || env.GetApplicationId() != scope.ApplicationID) {
+		return reportContextNameError(stderr, meta, errNamedScope)
+	}
 	if validate.Name("name", env.GetName()) != nil {
 		writeRequestError(stderr, meta, errors.New("invalid Iori environment name"))
 		return 1

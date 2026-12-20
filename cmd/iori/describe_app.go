@@ -40,6 +40,12 @@ func runDescribeApplication(ctx context.Context, client applicationCatalog, cmd 
 		writeRequestError(stderr, meta, err)
 		return ioriclient.ExitCode(err)
 	}
+	if cmd.resourceName != "" {
+		selected, ok := ctx.Value(profileContextKey{}).(selectedContext)
+		if !ok || !matchesSelectedName(selected.Scope, app, cmd.resourceName) {
+			return reportContextNameError(stderr, meta, errNamedScope)
+		}
+	}
 	view := applicationDescription{
 		Application: describedApplication{ID: app.GetId(), Name: app.GetName(), AccountID: app.GetAccountId(), ProjectID: app.GetProjectId(),
 			Registration: app.GetRegistration(), CreatedAt: catalogCreated(app.GetCreatedAt())},

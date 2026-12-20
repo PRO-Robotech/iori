@@ -19,6 +19,9 @@ type CatalogPage struct {
 	Token *string
 }
 
+// ValidCatalogName recognizes the names used in exact Iori catalog filters.
+func ValidCatalogName(name string) bool { return dnsLabel.MatchString(name) }
+
 // GetApplication reads an application by its exact ID.
 func (c *Client) GetApplication(ctx context.Context, id string) (*ioriv1.Application, ResponseMeta, error) {
 	if !applicationID.MatchString(id) {
@@ -40,6 +43,17 @@ func (c *Client) GetApplication(ctx context.Context, id string) (*ioriv1.Applica
 }
 
 func (c *Client) ListApplications(ctx context.Context, projectID string, page CatalogPage) (*ioriv1.ListApplicationsResponse, ResponseMeta, error) {
+	return c.listApplications(ctx, projectID, "", page)
+}
+
+func (c *Client) ListApplicationsByName(ctx context.Context, projectID, name string, page CatalogPage) (*ioriv1.ListApplicationsResponse, ResponseMeta, error) {
+	if !ValidCatalogName(name) {
+		return nil, ResponseMeta{}, inputError("invalid Iori application name")
+	}
+	return c.listApplications(ctx, projectID, name, page)
+}
+
+func (c *Client) listApplications(ctx context.Context, projectID, name string, page CatalogPage) (*ioriv1.ListApplicationsResponse, ResponseMeta, error) {
 	if !kanameID.MatchString(projectID) {
 		return nil, ResponseMeta{}, inputError("invalid Iori project ID")
 	}
@@ -48,6 +62,9 @@ func (c *Client) ListApplications(ctx context.Context, projectID string, page Ca
 		return nil, ResponseMeta{}, err
 	}
 	query.Set("projectId", projectID)
+	if name != "" {
+		query.Set("filter", `name="`+name+`"`)
+	}
 	raw, meta, err := c.do(ctx, http.MethodGet, applicationListPath, query, nil, "")
 	if err != nil {
 		return nil, meta, err
@@ -58,7 +75,7 @@ func (c *Client) ListApplications(ctx context.Context, projectID string, page Ca
 		return nil, meta, invalid
 	}
 	for _, app := range result.Applications {
-		if app.GetProjectId() != projectID || !validCatalogApplication(app) {
+		if app.GetProjectId() != projectID || !validCatalogApplication(app) || (name != "" && app.GetName() != name) {
 			return nil, meta, invalid
 		}
 	}
@@ -66,6 +83,17 @@ func (c *Client) ListApplications(ctx context.Context, projectID string, page Ca
 }
 
 func (c *Client) ListEnvironments(ctx context.Context, appID string, page CatalogPage) (*ioriv1.ListEnvironmentsResponse, ResponseMeta, error) {
+	return c.listEnvironments(ctx, appID, "", page)
+}
+
+func (c *Client) ListEnvironmentsByName(ctx context.Context, appID, name string, page CatalogPage) (*ioriv1.ListEnvironmentsResponse, ResponseMeta, error) {
+	if !ValidCatalogName(name) {
+		return nil, ResponseMeta{}, inputError("invalid Iori environment name")
+	}
+	return c.listEnvironments(ctx, appID, name, page)
+}
+
+func (c *Client) listEnvironments(ctx context.Context, appID, name string, page CatalogPage) (*ioriv1.ListEnvironmentsResponse, ResponseMeta, error) {
 	if !applicationID.MatchString(appID) {
 		return nil, ResponseMeta{}, inputError("invalid Iori application ID")
 	}
@@ -74,6 +102,9 @@ func (c *Client) ListEnvironments(ctx context.Context, appID string, page Catalo
 		return nil, ResponseMeta{}, err
 	}
 	query.Set("applicationId", appID)
+	if name != "" {
+		query.Set("filter", `name="`+name+`"`)
+	}
 	raw, meta, err := c.do(ctx, http.MethodGet, environmentListPath, query, nil, "")
 	if err != nil {
 		return nil, meta, err
@@ -85,7 +116,8 @@ func (c *Client) ListEnvironments(ctx context.Context, appID string, page Catalo
 	}
 	for _, env := range result.Environments {
 		if env.GetApplicationId() != appID || !environmentID.MatchString(env.GetId()) || !kanameID.MatchString(env.GetAccountId()) ||
-			!kanameID.MatchString(env.GetProjectId()) || !validCatalogResource(env.GetName(), env.GetRegistration()) || env.GetCreatedAt().CheckValid() != nil {
+			!kanameID.MatchString(env.GetProjectId()) || !validCatalogResource(env.GetName(), env.GetRegistration()) ||
+			env.GetCreatedAt().CheckValid() != nil || (name != "" && env.GetName() != name) {
 			return nil, meta, invalid
 		}
 	}

@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
-	"github.com/PRO-Robotech/iori/internal/jwsv1"
 )
 
 type logOptions struct {
@@ -39,7 +38,7 @@ func parseLogsCommand(args []string, profile string) (command, error) {
 	envID, shortForm := strings.CutPrefix(selection, "env/")
 	if selection == "env" {
 		if len(flagArgs) == 0 || strings.HasPrefix(flagArgs[0], "-") {
-			return cmd, flags.argumentError("logs env requires an environment ID")
+			return cmd, flags.argumentError("logs env requires an environment ID or an exact name in the selected application")
 		}
 		envID, shortForm = flagArgs[0], true
 		flagArgs = flagArgs[1:]
@@ -54,7 +53,7 @@ func parseLogsCommand(args []string, profile string) (command, error) {
 		defaultOutput = "text"
 	case validLogSource(selection):
 		cmd.logs.source = selection
-		flags.StringVar(&cmd.envID, "env", "", "environment ID")
+		singleStringFlag(flags, "env", &cmd.envID)
 	default:
 		return cmd, errors.New("use iori logs env ID, iori logs env/ID or iori logs app|ingress|build|db --env ID")
 	}
@@ -84,8 +83,8 @@ func parseLogsCommand(args []string, profile string) (command, error) {
 	if cmd.envID == "" {
 		return cmd, flags.argumentError("missing required flag --env")
 	}
-	if !jwsv1.ValidEnvironmentID(cmd.envID) {
-		return cmd, errors.New("invalid Iori environment ID")
+	if !validEnvironmentSelection(cmd.envID) {
+		return cmd, errors.New("invalid Iori environment ID or name")
 	}
 	if !validLogSource(cmd.logs.source) {
 		return cmd, errors.New("Iori logs source must be app, ingress, build or db")
@@ -153,13 +152,19 @@ func runLogs(ctx context.Context, cmd command, stdout, stderr io.Writer) int {
 	if typedDatabase || cmd.logs.follow {
 		mode = boundReads
 	}
-	session, code, err := profileClient(ctx, cmd.profile, mode)
-	if err != nil {
-		fmt.Fprintln(stderr, err)
+	ctx, session, scope, code := openResourceSession(ctx, cmd.profile, mode, validContextName(cmd.envID), stderr)
+	if code != 0 {
 		return code
 	}
 	client := session.client
 	defer client.CloseIdleConnections()
+	if validContextName(cmd.envID) {
+		id, meta, err := resolveContextEnvironment(ctx, client, scope, cmd.envID)
+		if err != nil {
+			return reportContextNameError(stderr, meta, err)
+		}
+		cmd.envID = id
+	}
 
 	// Resolve the typed reference once under the same user's bound session.
 	// Poll only the selected environment and the resulting request ID.

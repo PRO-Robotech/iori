@@ -82,6 +82,7 @@ func TestConsoleCompletion(t *testing.T) {
 		{"get app", "", "app  apps"}, {"workload gr", "ant ", ""}, {"web c", "heck ", ""},
 		{"auth ", "", "login  status"}, {"auth rec", "", ""}, {"put name", "", ""},
 		{"get project/hidden", "", ""}, {"member invite --email=hidden", "", ""},
+		{"context use --ap", "p ", ""}, {"context use --app hidden", "", ""},
 		{"secret read --out-file ", "", ""}, {"--profile", "", ""}, {"auth login --", "", ""},
 	} {
 		suffix, choices := consoleCompletion(tc.input)
@@ -127,6 +128,8 @@ check "databases" get dat
 check "register" auth reg
 check "bash" completion b
 check "attach" admin att
+check "--app" context use --ap
+check "" context use --app hidden
 check "console" admin attach co
 check "recover" admin attach --port 17240 auth rec
 check "verify-email" admin attach auth v

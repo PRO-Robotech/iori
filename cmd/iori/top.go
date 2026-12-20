@@ -14,7 +14,6 @@ import (
 
 	"github.com/PRO-Robotech/iori/internal/appmetrics/contract"
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
-	"github.com/PRO-Robotech/iori/internal/jwsv1"
 )
 
 func parseTop(cmd *command, flags *commandFlags, args []string) (command, error) {
@@ -24,7 +23,7 @@ func parseTop(cmd *command, flags *commandFlags, args []string) (command, error)
 	singleStringFlag(flags, "start", &start)
 	singleStringFlag(flags, "end", &end)
 	flags.BoolVar(&cmd.resources, "resources", false, "show current verified CPU and memory usage")
-	bad := errors.New("specify an environment ID. Use iori top --help")
+	bad := errors.New("specify an environment ID or an exact name in the selected application. Use iori top --help")
 	names, err := flags.parseArgs(args, true)
 	if err != nil {
 		return *cmd, err
@@ -33,7 +32,7 @@ func parseTop(cmd *command, flags *commandFlags, args []string) (command, error)
 		return *cmd, err
 	}
 	cmd.envID = positionalEnvironmentID(names)
-	if !jwsv1.ValidEnvironmentID(cmd.envID) || !profileName.MatchString(cmd.profile) {
+	if !validEnvironmentSelection(cmd.envID) || !profileName.MatchString(cmd.profile) {
 		return *cmd, bad
 	}
 	if cmd.resources {

@@ -45,6 +45,7 @@ func showLogsHelp(args []string, inside bool, stdout, stderr io.Writer) int {
 		}
 	}
 	fmt.Fprintln(stdout, "\nThe env ID and env/ID forms default to app logs and text output. Use -o json or --output json for the API page.")
+	fmt.Fprintln(stdout, "After context use --app app/NAME, use logs env/NAME. Log reads follow the resolved environment ID.")
 	fmt.Fprintln(stdout, "The source --env ID form always prints JSON.")
 	fmt.Fprintf(stdout, "For database logs, pass the REQUEST ID from %sget databases --env ID or use --database database/SOURCE_ID.\n", prefix)
 	fmt.Fprintln(stdout, "The database/SOURCE_ID form also reads the selected environment to find its request ID.")
