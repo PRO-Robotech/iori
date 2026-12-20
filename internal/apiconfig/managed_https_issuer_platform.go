@@ -72,9 +72,9 @@ func (p *managedIssuerPlatform) confirm(ctx context.Context, route *kubeobserve.
 	if !enroll {
 		return errIssuerPlatform
 	}
-	// A first enrollment runs only after the authenticated controller proved
-	// this route is still authorized. Validate the owner and signing authority
-	// before publishing the platform lifetime in the same durable volume.
+	// First enrollment follows a fresh central assignment permit. Validate
+	// the owner and signing authority before recording the platform lifetime
+	// in the durable volume.
 	if err := p.verifyAuthority(ctx, route); err != nil {
 		return err
 	}

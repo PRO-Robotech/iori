@@ -8,26 +8,20 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
-	"net/http"
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/issuercontrol"
 	"github.com/PRO-Robotech/iori/internal/kindidentity"
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
-	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 )
 
-const (
-	managedIssuerOrigin  = "https://iori-managed-https-issuer-owner.prt-openbao.svc.cluster.local"
-	managedIssuerURI     = "spiffe://iori-kind.local/owners/iori-managed-https-issuer"
-	managedControllerURI = "spiffe://iori-kind.local/ns/prt-iori/sa/iori-controller"
-)
+// The database enrollment report channel uses the installed controller identity.
+const managedControllerURI = "spiffe://iori-kind.local/ns/prt-iori/sa/iori-controller"
 
 type managedIssuerConfiguration struct {
-	Version       int                `json:"version"`
-	Timeout       Duration           `json:"timeout"`
-	ControllerURI string             `json:"controllerUri"`
-	Listen        ControllerListener `json:"listen"`
+	Version       int      `json:"version"`
+	Timeout       Duration `json:"timeout"`
+	AssignmentAPI MTLS     `json:"assignmentApi"`
 	Kubernetes    struct {
 		Origin    string `json:"origin"`
 		CAFile    string `json:"caFile"`
@@ -55,161 +49,132 @@ type managedIssuerProfile struct {
 	VaultAuthMount       string                           `json:"vaultAuthMount"`
 }
 
-func (p managedIssuerProfile) installed(deferredClass bool) (kubeobserve.ManagedHTTPSProfile, error) {
+func (p managedIssuerProfile) installed() (kubeobserve.ManagedHTTPSProfile, error) {
 	m := assignmentManagedHTTPS{
 		GatewayClass: p.GatewayClass, CertificateRequester: p.CertificateRequester, ControllerName: p.ControllerName,
 		EnvoyNamespace: p.EnvoyNamespace, ClusterDomain: p.ClusterDomain, ExternalDomain: p.ExternalDomain,
 		VaultOrigin: p.VaultOrigin, VaultPKIMount: p.VaultPKIMount, VaultAuthMount: p.VaultAuthMount,
 	}
-	return m.platformProfile(p.InstallationID, p.ClusterID, deferredClass)
+	return m.platformProfile(p.InstallationID, p.ClusterID, true)
 }
 
-// OpenManagedHTTPSIssuer opens only the internal control channel. The owner
-// keeps its Kubernetes identity and the two Agent sockets out of Iori Pods.
-func OpenManagedHTTPSIssuer(ctx context.Context, path string) (*http.Server, func(), error) {
+func loadManagedHTTPSIssuer(path string) (managedIssuerConfiguration, kubeobserve.ManagedHTTPSProfile, error) {
 	raw, err := readMaterial(path, maxConfigSize, false)
 	if err != nil {
-		return nil, nil, errors.New("could not open managed HTTPS issuer profile")
+		return managedIssuerConfiguration{}, kubeobserve.ManagedHTTPSProfile{}, errors.New("could not open managed HTTPS issuer profile")
 	}
 	defer clear(raw)
+	return parseManagedHTTPSIssuer(raw)
+}
+
+func parseManagedHTTPSIssuer(raw []byte) (managedIssuerConfiguration, kubeobserve.ManagedHTTPSProfile, error) {
 	var cfg managedIssuerConfiguration
 	if err := decodeStrictJSON(raw, &cfg, "managed HTTPS issuer"); err != nil {
-		return nil, nil, err
+		return managedIssuerConfiguration{}, kubeobserve.ManagedHTTPSProfile{}, err
 	}
-	deferredClass := cfg.Version == 2
-	profile, err := cfg.Profile.installed(deferredClass)
+	profile, err := cfg.Profile.installed()
 	timeout := cfg.Timeout.Value()
-	if err != nil || (cfg.Version != 1 && !deferredClass) || timeout <= 0 || timeout > issuercontrol.MaxTransaction || cfg.ControllerURI != managedControllerURI ||
+	if err != nil || cfg.Version != 3 || timeout <= 0 || timeout > issuercontrol.MaxAssignmentAttempt ||
 		profile.CertificateRequester.Namespace != "prt-cert-manager" || profile.CertificateRequester.Name != "cert-manager" ||
 		profile.VaultOrigin != "https://openbao.prt-openbao.svc.cluster.local:8200" ||
-		(deferredClass && (profile.GatewayClass.Name != "envoy" || profile.ControllerName != "gateway.envoyproxy.io/prt-envoy" ||
-			profile.EnvoyNamespace != "prt-envoy" || profile.ClusterDomain != "cluster.local")) ||
-		!validMaterialPath(cfg.Kubernetes.TokenFile) || cfg.Kubernetes.Origin == profile.VaultOrigin ||
-		cfg.Kubernetes.Origin == managedIssuerOrigin {
-		return nil, nil, errors.New("invalid managed HTTPS issuer installation")
+		profile.GatewayClass.Name != "envoy" || profile.ControllerName != "gateway.envoyproxy.io/prt-envoy" ||
+		profile.EnvoyNamespace != "prt-envoy" || profile.ClusterDomain != "cluster.local" ||
+		!validMaterialPath(cfg.AssignmentAPI.CAFile) || !validMaterialPath(cfg.AssignmentAPI.CertificateFile) ||
+		!validMaterialPath(cfg.AssignmentAPI.KeyFile) || !validMaterialPath(cfg.Kubernetes.TokenFile) ||
+		cfg.Kubernetes.Origin == profile.VaultOrigin || cfg.Kubernetes.Origin == issuercontrol.AssignmentAPIOrigin {
+		return managedIssuerConfiguration{}, kubeobserve.ManagedHTTPSProfile{}, errors.New("invalid managed HTTPS issuer installation")
 	}
-	server, err := managedIssuerServer(cfg.Listen, timeout)
+	return cfg, profile, nil
+}
+
+// RunManagedHTTPSIssuer uses only the central Iori assignment API for its
+// desired state and authorization. Its Kubernetes and Agent credentials
+// remain local to this process.
+func RunManagedHTTPSIssuer(ctx context.Context, path string) error {
+	cfg, profile, err := loadManagedHTTPSIssuer(path)
 	if err != nil {
-		return nil, nil, err
+		return err
 	}
+	api, err := managedHTTPSAssignmentClient(cfg.AssignmentAPI, profile)
+	if err != nil {
+		return err
+	}
+	return runManagedHTTPSIssuer(ctx, cfg, profile, api)
+}
+
+func managedHTTPSAssignmentClient(material MTLS, profile kubeobserve.ManagedHTTPSProfile) (*issuercontrol.AssignmentClient, error) {
+	apiRoots, err := LoadRoots(material.CAFile)
+	if err != nil {
+		return nil, err
+	}
+	return issuercontrol.NewAssignmentClient(profile.InstallationID, profile.ClusterID, apiRoots, func() (tls.Certificate, error) {
+		return loadAdmissionKeyPair(material.CertificateFile, material.KeyFile)
+	})
+}
+
+func runManagedHTTPSIssuer(ctx context.Context, cfg managedIssuerConfiguration, profile kubeobserve.ManagedHTTPSProfile, api issuercontrol.AssignmentAPI) error {
 	kubeRoots, err := LoadRoots(cfg.Kubernetes.CAFile)
 	if err != nil {
-		return nil, nil, err
+		return err
 	}
 	provider := effectTokenFile(cfg.Kubernetes.TokenFile, true)
 	jwt, err := provider(ctx)
 	actor, parseErr := kubeobserve.ManagedHTTPSProjectedWriter(jwt)
 	if err != nil || parseErr != nil || actor.Namespace != "prt-openbao" || actor.ServiceAccount != kindidentity.ManagedHTTPSIssuerOwnerRole {
-		return nil, nil, errors.New("managed HTTPS issuer needs its own projected Pod credential")
+		return errors.New("managed HTTPS issuer needs its own projected Pod credential")
 	}
-	reader := kubeobserve.RouteReferenceReaderConfig{Origin: cfg.Kubernetes.Origin, RootCAs: kubeRoots, Credentials: provider, Timeout: min(timeout, 3*time.Second)}
+	reader := kubeobserve.RouteReferenceReaderConfig{
+		Origin: cfg.Kubernetes.Origin, RootCAs: kubeRoots, Credentials: provider, Timeout: min(cfg.Timeout.Value(), 3*time.Second),
+	}
 	vaultCA, err := readMaterial(cfg.VaultCAFile, maxCertificateSize, false)
 	if err != nil {
-		return nil, nil, errors.New("managed HTTPS issuer requires the OpenBao listener CA")
+		return errors.New("managed HTTPS issuer requires the OpenBao listener CA")
 	}
 	root, err := readMaterial(cfg.SigningRootFile, maxCertificateSize, false)
 	if err != nil {
-		return nil, nil, errors.New("managed HTTPS issuer requires the platform signing root")
+		return errors.New("managed HTTPS issuer requires the platform signing root")
 	}
 	pool := x509.NewCertPool()
 	if !pool.AppendCertsFromPEM(root) {
-		return nil, nil, errors.New("invalid signing root")
+		return errors.New("invalid signing root")
 	}
 	verifier, err := kubeobserve.NewManagedHTTPSObserver(reader, pool)
 	if err != nil {
-		return nil, nil, err
+		return err
 	}
+	defer verifier.Close()
 	owner, err := kindidentity.NewManagedHTTPSIssuerOwner(kindidentity.ManagedHTTPSIssuerOwnerConfig{
 		Kubernetes: reader, ClusterID: profile.ClusterID, VaultOrigin: profile.VaultOrigin, StateDirectory: cfg.StateDirectory,
 		VaultReaderSocket: cfg.VaultReaderSocket, VaultWriterSocket: cfg.VaultWriterSocket, VaultCA: vaultCA, SigningRoot: root,
 	})
 	if err != nil {
-		_ = verifier.Close()
-		return nil, nil, err
+		return err
 	}
-	closeOwner := func() { owner.Close(); _ = verifier.Close() }
-	handler := issuercontrol.Config{
-		Profile: profile, ControllerURI: cfg.ControllerURI, Timeout: timeout, VerifyWorkload: verifier.VerifyCreateWorkload,
-	}
-	if deferredClass {
-		platform := newManagedIssuerPlatform(profile, cfg.StateDirectory, verifier.ReadManagedHTTPSIssuerClass, owner.VerifyEnrollmentAuthority)
-		handler.Profile = kubeobserve.ManagedHTTPSProfile{}
-		handler.ResolveProfile = platform.resolve
-		handler.ConfirmProfile = platform.confirm
-	}
-	server.Handler, err = issuercontrol.NewHandler(handler, owner)
+	defer owner.Close()
+	platform := newManagedIssuerPlatform(profile, cfg.StateDirectory, verifier.ReadManagedHTTPSIssuerClass, owner.VerifyEnrollmentAuthority)
+	reconciler, err := issuercontrol.NewReconciler(issuercontrol.ReconcilerConfig{
+		InstallationID: profile.InstallationID, ClusterID: profile.ClusterID, Timeout: cfg.Timeout.Value(),
+		API: api, Effects: owner, ResolveProfile: platform.resolve, ConfirmProfile: platform.confirm,
+		VerifyWorkload: verifier.VerifyCreateWorkload,
+	})
 	if err != nil {
-		closeOwner()
-		return nil, nil, err
+		return err
 	}
-	return server, closeOwner, nil
+	release, err := owner.LockReconciler()
+	if err != nil {
+		return err
+	}
+	defer release()
+	return reconciler.Run(ctx)
 }
 
-// Reopen the projected controller pair for each transaction. The owner
-// shares the backend server issuer with the private API, while its DNS and
-// URI identities are distinct and never supplied by an application.
-func (cfg assignmentControllerConfig) managedIssuerClient() (*issuercontrol.Client, error) {
-	// The stream covers several independent authorization round trips.
-	// Individual controller requests retain their shorter timeout.
-	authority := ReferenceOwner{Owner: ReadOwner{
-		Origin: managedIssuerOrigin, PeerURI: managedIssuerURI, TLS: cfg.Iori.Connection.TLS,
-	}, Timeout: Duration(issuercontrol.MaxTransaction)}
-	transport, err := authority.load()
-	if err != nil || !ownerhttp.MatchesPeerURI(transport.ClientCertificate.Leaf, managedControllerURI) {
-		return nil, errors.New("managed HTTPS requires the installed controller client identity")
-	}
-	return issuercontrol.NewClient(transport)
-}
-
-func (cfg assignmentControllerConfig) ensureManagedIssuer(ctx context.Context, plan *kubeobserve.ManagedHTTPSRoute,
-	check func(context.Context) error,
-) (string, error) {
-	client, err := cfg.managedIssuerClient()
+// ManagedHTTPSIssuerReady reports whether the locally configured reconciler
+// owns the journal. It works while the earlier OpenBao release is waiting
+// for Iori to be installed.
+func ManagedHTTPSIssuerReady(path string) error {
+	cfg, _, err := loadManagedHTTPSIssuer(path)
 	if err != nil {
-		return "", err
+		return err
 	}
-	return client.Ensure(ctx, plan, check)
-}
-
-func managedIssuerServer(listen ControllerListener, timeout time.Duration) (*http.Server, error) {
-	// Refresh the projected serving pair for each connection. This listener
-	// is independent of the Kubernetes admission endpoint.
-	if !validListenerAddress(listen.Address) {
-		return nil, errors.New("invalid managed HTTPS issuer listener")
-	}
-	callerRoots, err := LoadRoots(listen.ClientCAFile)
-	if err != nil {
-		return nil, err
-	}
-	pair := func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
-		cert, err := loadAdmissionKeyPair(listen.CertificateFile, listen.KeyFile)
-		now := time.Now()
-		if err != nil || !ownerhttp.MatchesPeerURI(cert.Leaf, managedIssuerURI) ||
-			len(cert.Leaf.ExtKeyUsage) != 1 || cert.Leaf.ExtKeyUsage[0] != x509.ExtKeyUsageServerAuth ||
-			cert.Leaf.VerifyHostname("iori-managed-https-issuer-owner.prt-openbao.svc.cluster.local") != nil ||
-			now.Before(cert.Leaf.NotBefore) || !now.Before(cert.Leaf.NotAfter) {
-			return nil, errors.New("invalid managed HTTPS owner serving identity")
-		}
-		return &cert, nil
-	}
-	if _, err := pair(nil); err != nil {
-		return nil, err
-	}
-	srv := ownerHTTPServer(listen.Address, &tls.Config{MinVersion: tls.VersionTLS13, GetCertificate: pair,
-		ClientCAs: callerRoots, ClientAuth: tls.RequireAndVerifyClientCert, SessionTicketsDisabled: true,
-		VerifyConnection: func(s tls.ConnectionState) error {
-			// Go runs VerifyConnection after chain verification but before
-			// HandshakeComplete. The stream handler rechecks the completed
-			// handshake and validity periods on every challenge.
-			if len(s.VerifiedChains) == 0 || len(s.PeerCertificates) == 0 ||
-				!ownerhttp.MatchesPeerURI(s.PeerCertificates[0], managedControllerURI) {
-				return errors.New("managed HTTPS issuer requires the installed controller")
-			}
-			return nil
-		},
-	}, timeout)
-	srv.ReadTimeout = timeout
-	srv.Protocols = new(http.Protocols)
-	srv.Protocols.SetHTTP2(true)
-	return srv, nil
+	return kindidentity.ManagedHTTPSIssuerReconcilerReady(cfg.StateDirectory)
 }

@@ -82,3 +82,13 @@ func TestOnlyOneAdapterModeStarts(t *testing.T) {
 		})
 	}
 }
+
+func TestManagedHTTPSIssuerClientAndReadinessModesRequireConfig(t *testing.T) {
+	for _, mode := range []string{"managed-https-issuer", "managed-https-issuer-ready"} {
+		var stdout, stderr bytes.Buffer
+		if code := run(t.Context(), []string{mode, "--help"}, &stdout, &stderr); code != 0 ||
+			!strings.Contains(stdout.String(), mode+" --config PATH") {
+			t.Fatalf("%s does not expose its config argument: code=%d stdout=%q stderr=%q", mode, code, stdout.String(), stderr.String())
+		}
+	}
+}

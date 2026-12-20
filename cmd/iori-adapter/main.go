@@ -28,7 +28,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/platformsecrets"
 )
 
-const usage = "usage: iori-adapter <proxy|registry|kubernetes|route-reference|database-reference|cnpg-audit-cut|openbao-audit-projection|postgres-wal|vault-projection-proof|managed-https-issuer|openbao-binding-lease|openbao-binding-enrollment|openbao-user|openbao-workload|workload-delivery> --config PATH | iori-adapter <install-openbao-hook|openbao-post-start|install-kaname-hook|kaname-migrate|public-gateway|observation-query|observation-collector> | iori-adapter <openbao-platform-controller|prepare-gateway> KUBERNETES_ORIGIN | iori-adapter openbao-tls prepare|maintain | iori-adapter kaname-publication-<database|catalog> PHASE | iori-adapter kind-zot-trust sync|ready | iori-adapter kaname-serve serve | iori-adapter " + kindServiceCheckSyntax
+const usage = "usage: iori-adapter <proxy|registry|kubernetes|route-reference|database-reference|cnpg-audit-cut|openbao-audit-projection|postgres-wal|vault-projection-proof|managed-https-issuer|managed-https-issuer-ready|openbao-binding-lease|openbao-binding-enrollment|openbao-user|openbao-workload|workload-delivery> --config PATH | iori-adapter <install-openbao-hook|openbao-post-start|install-kaname-hook|kaname-migrate|public-gateway|observation-query|observation-collector> | iori-adapter <openbao-platform-controller|prepare-gateway> KUBERNETES_ORIGIN | iori-adapter openbao-tls prepare|maintain | iori-adapter kaname-publication-<database|catalog> PHASE | iori-adapter kind-zot-trust sync|ready | iori-adapter kaname-serve serve | iori-adapter " + kindServiceCheckSyntax
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -199,13 +199,11 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	open := proxyMode(mode)
 	if open == nil {
 		switch mode {
-		case "managed-https-issuer":
-			open = proxyOpener(apiconfig.OpenManagedHTTPSIssuer)
 		case "openbao-binding-lease":
 			open = proxyOpener(apiconfig.OpenOpenBaoBindingLeaseOwner)
 		case "openbao-audit-projection":
 			open = apiconfig.OpenNativeOpenBaoAuditProjection
-		case "proxy", "cnpg-audit-cut", "openbao-binding-enrollment":
+		case "proxy", "cnpg-audit-cut", "openbao-binding-enrollment", "managed-https-issuer", "managed-https-issuer-ready":
 		default:
 			fmt.Fprintln(stderr, usage)
 			return 2
@@ -232,6 +230,19 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 
 	if mode == "cnpg-audit-cut" {
 		if err := apiconfig.RunNativeCNPGCutAuthority(ctx, *path); err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+		return 0
+	}
+	if mode == "managed-https-issuer" || mode == "managed-https-issuer-ready" {
+		var err error
+		if mode == "managed-https-issuer" {
+			err = apiconfig.RunManagedHTTPSIssuer(ctx, *path)
+		} else {
+			err = apiconfig.ManagedHTTPSIssuerReady(*path)
+		}
+		if err != nil {
 			fmt.Fprintln(stderr, err)
 			return 1
 		}

@@ -16,17 +16,18 @@ import (
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/issuercontrol"
 	"github.com/PRO-Robotech/iori/internal/kindidentity"
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
-	"github.com/PRO-Robotech/iori/internal/ownerhttp"
+	"github.com/PRO-Robotech/iori/internal/workloadfence"
 )
 
 func managedIssuerEnrollmentRoute(t *testing.T) *kubeobserve.ManagedHTTPSRoute {
@@ -155,207 +156,252 @@ func TestManagedIssuerPlatformConcurrentDifferentUIDsHaveOneWinner(t *testing.T)
 	}
 }
 
-func TestManagedIssuerPlatformEnrollsOnlyAfterAnAuthorizedMTLSChallenge(t *testing.T) {
-	route := managedIssuerEnrollmentRoute(t)
-	profile := route.IssuerProfile()
-	dir := protectedFixtureDir(t)
-	ca, key := writeTLSFiles(t, dir)
-	serving := effectTestCertificate(t, dir, ca, key, "issuer", managedIssuerURI, x509.ExtKeyUsageServerAuth, 2,
-		"iori-managed-https-issuer-owner.prt-openbao.svc.cluster.local")
+const managedIssuerV3Fixture = `{
+		"version":3,"timeout":"45s","stateDirectory":"/var/lib/iori-managed-https-issuer/state",
+		"assignmentApi":{
+			"caFile":"/etc/iori/openbao-pki/backend-servers-ca.crt",
+			"certificateFile":"/etc/iori/managed-https-tls/tls.crt",
+			"keyFile":"/etc/iori/managed-https-tls/tls.key"
+		},
+		"kubernetes":{"origin":"https://192.0.2.10:6443","caFile":"/var/run/iori/kubernetes/ca.crt","tokenFile":"/var/run/iori/kubernetes/token"},
+		"vaultReaderSocket":"/var/run/iori/bao-reader/agent.sock",
+		"vaultWriterSocket":"/var/run/iori/bao-writer/agent.sock",
+		"vaultCaFile":"/etc/iori/openbao/ca.crt","signingRootFile":"/etc/iori/openbao-pki/root.crt",
+		"profile":{
+			"installationId":"iori-mvp","clusterId":"iori-kind","gatewayClass":{"name":"envoy"},
+			"certificateRequester":{"namespace":"prt-cert-manager","name":"cert-manager","uid":"a7abf8c8-1683-462b-9ae2-738a0d031902"},
+			"controllerName":"gateway.envoyproxy.io/prt-envoy","envoyNamespace":"prt-envoy","clusterDomain":"cluster.local",
+			"vaultOrigin":"https://openbao.prt-openbao.svc.cluster.local:8200","vaultPkiMount":"pki-managed-https","vaultAuthMount":"/v1/auth/k8s-managed-https"
+		}
+	}`
+
+func TestManagedIssuerRuntimeProfileIsClientOnlyAndDefersGatewayEnrollment(t *testing.T) {
+	cfg, profile, err := parseManagedHTTPSIssuer([]byte(managedIssuerV3Fixture))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.AssignmentAPI.CertificateFile != "/etc/iori/managed-https-tls/tls.crt" || profile.GatewayClass.Name != "envoy" || profile.GatewayClass.UID != "" {
+		t.Fatal("startup did not defer GatewayClass enrollment or use the projected client credential")
+	}
+	for name, value := range map[string]any{
+		"version": 2, "listen": map[string]string{"address": ":8443"}, "controllerUri": managedControllerURI, "assignmentApi": nil,
+	} {
+		var input map[string]any
+		if err := json.Unmarshal([]byte(managedIssuerV3Fixture), &input); err != nil {
+			t.Fatal(err)
+		}
+		input[name] = value
+		encoded, err := json.Marshal(input)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := parseManagedHTTPSIssuer(encoded); err == nil {
+			t.Errorf("accepted an invalid or former server configuration key %s", name)
+		}
+	}
+}
+
+type managedIssuerAssignmentFixture struct {
+	intent    issuercontrol.AssignmentIntent
+	pullErr   error
+	permitErr error
+	pulled    chan struct{}
+	rechecked chan struct{}
+}
+
+func (a managedIssuerAssignmentFixture) Pull(ctx context.Context) ([]issuercontrol.AssignmentIntent, error) {
+	select {
+	case a.pulled <- struct{}{}:
+	default:
+	}
+	if a.pullErr != nil {
+		return nil, a.pullErr
+	}
+	return []issuercontrol.AssignmentIntent{a.intent}, ctx.Err()
+}
+
+func (a managedIssuerAssignmentFixture) Recheck(ctx context.Context, ref issuercontrol.AssignmentRef) (issuercontrol.AssignmentPermit, error) {
+	select {
+	case a.rechecked <- struct{}{}:
+	default:
+	}
+	if a.permitErr != nil || ref != a.intent.Ref {
+		return issuercontrol.AssignmentPermit{}, issuercontrol.ErrInvalidAssignment
+	}
+	return issuercontrol.AssignmentPermit{Ref: ref, ValidUntil: time.Now().UTC().Add(time.Second)}, ctx.Err()
+}
+
+func (a managedIssuerAssignmentFixture) Report(context.Context, issuercontrol.AssignmentResult) error {
+	return errors.New("managed HTTPS owner cannot report an uninstalled Issuer")
+}
+
+func TestManagedIssuerV3StartsBeforeCentralIoriAndGatewayAPI(t *testing.T) {
 	for _, tc := range []struct {
-		name           string
-		classAvailable bool
-		badProfile     bool
-		untrustedPeer  bool
-		wrongWorkload  bool
-		withdrawn      bool
-		retire         bool
-		enrolls        bool
+		name      string
+		pullErr   error
+		permitErr error
+		wantGET   bool
 	}{
-		{name: "first matching authorized request", classAvailable: true, enrolls: true},
-		{name: "no GatewayClass installed"},
-		{name: "request bound to a different UID", classAvailable: true, badProfile: true},
-		{name: "unrelated client identity", classAvailable: true, untrustedPeer: true},
-		{name: "wrong Kubernetes workload", classAvailable: true, wrongWorkload: true},
-		{name: "withdrawn by live controller before its first echo", classAvailable: true, withdrawn: true},
-		{name: "retirement cannot enroll", classAvailable: true, retire: true},
+		{name: "Iori has not started", pullErr: errors.New("Iori API unavailable")},
+		{name: "withdrawn assignment", permitErr: issuercontrol.ErrInvalidAssignment},
+		{name: "authorized assignment before Gateway API", wantGET: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			clientURI := managedControllerURI
-			if tc.untrustedPeer {
-				clientURI += "-other"
-			}
-			pair, err := effectTestCertificate(t, protectedFixtureDir(t), ca, key, "controller", clientURI, x509.ExtKeyUsageClientAuth, 3).Load()
+			cfg, profile, err := parseManagedHTTPSIssuer([]byte(managedIssuerV3Fixture))
 			if err != nil {
 				t.Fatal(err)
 			}
-			config := profile
-			config.GatewayClass.UID = ""
-			var authorityCalls atomic.Int32
-			platform := newManagedIssuerPlatform(config, protectedFixtureDir(t),
-				func(context.Context, kubeobserve.RouteReferenceObject) (kubeobserve.RouteReferenceObject, error) {
-					if !tc.classAvailable {
-						return kubeobserve.RouteReferenceObject{}, kubeobserve.ErrManagedHTTPSPending
-					}
-					return profile.GatewayClass, nil
-				},
-				func(context.Context, *kubeobserve.ManagedHTTPSRoute) error {
-					authorityCalls.Add(1)
-					return nil
-				},
-			)
-			owner := &testHTTPSIssuerOwner{result: managedHTTPSFixtureCert}
-			handler, err := issuercontrol.NewHandler(issuercontrol.Config{
-				ControllerURI: managedControllerURI, Timeout: 3 * time.Second,
-				ResolveProfile: platform.resolve, ConfirmProfile: platform.confirm,
-				VerifyWorkload: func(ctx context.Context, _ *kubeobserve.ManagedHTTPSRoute) error {
-					if tc.wrongWorkload {
-						return kubeobserve.ErrManagedHTTPSMismatch
-					}
-					return ctx.Err()
-				},
-			}, owner)
-			if err != nil {
-				t.Fatal(err)
-			}
-			listener := effectTestListener(t)
-			server, err := managedIssuerServer(ControllerListener{
-				Address: listener.Addr().String(), CertificateFile: serving.CertificateFile,
-				KeyFile: serving.KeyFile, ClientCAFile: ca,
-			}, 3*time.Second)
-			if err != nil {
-				t.Fatal(err)
-			}
-			server.Handler = handler
-			effectTestServe(t, server, listener)
-			client, err := issuercontrol.NewClient(ownerhttp.Config{Origin: "https://" + listener.Addr().String(),
-				PeerURI: managedIssuerURI, RootCAs: pair.RootCAs, ClientCertificate: pair.Certificates[0], Timeout: 4 * time.Second})
-			if err != nil {
-				t.Fatal(err)
-			}
-			planned := route
-			if tc.badProfile {
-				alternate := profile
-				alternate.GatewayClass.UID = managedHTTPSFixtureNS
-				planned, err = kubeobserve.PlanManagedHTTPSRoute(alternate, route.IssuerTarget())
-				if err != nil {
-					t.Fatal(err)
+			dir := protectedFixtureDir(t)
+			cfg.StateDirectory = dir
+			cfg.AssignmentAPI = managedIssuerFixtureIdentity(t, dir)
+			cfg.SigningRootFile, cfg.VaultCAFile = cfg.AssignmentAPI.CAFile, cfg.AssignmentAPI.CAFile
+			cfg.VaultReaderSocket, cfg.VaultWriterSocket = filepath.Join(dir, "reader.sock"), filepath.Join(dir, "writer.sock")
+			getClass := make(chan struct{}, 1)
+			kube := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if !tc.wantGET || r.Method != http.MethodGet || r.URL.Path != "/apis/gateway.networking.k8s.io/v1/gatewayclasses/envoy" {
+					t.Errorf("unexpected Kubernetes %s for an uninstalled Gateway API", r.Method)
 				}
-			}
-			checks := 0
-			check := func(ctx context.Context) error {
-				checks++
-				if tc.withdrawn && checks > 1 {
-					return errors.New("no longer authorized by IAM")
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = w.Write([]byte(`{"apiVersion":"v1","kind":"Status","status":"Failure","reason":"NotFound","code":404}`))
+				select {
+				case getClass <- struct{}{}:
+				default:
 				}
-				return ctx.Err()
+			}))
+			defer kube.Close()
+			apiCA := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: kube.Certificate().Raw})
+			cfg.Kubernetes.Origin, cfg.Kubernetes.CAFile = kube.URL, writeFile(t, dir, "kubernetes.pem", apiCA, 0644)
+			token := installationAPITokenFixture(t, func(claims map[string]any) {
+				const namespace = "prt-openbao"
+				const name = kindidentity.ManagedHTTPSIssuerOwnerRole
+				claims["sub"] = "system:serviceaccount:" + namespace + ":" + name
+				claims["jti"] = managedHTTPSFixtureAudit
+				kubernetes := claims["kubernetes.io"].(map[string]any)
+				kubernetes["namespace"] = namespace
+				kubernetes["serviceaccount"] = map[string]string{"name": name, "uid": managedHTTPSFixtureWriter}
+			})
+			cfg.Kubernetes.TokenFile = writeFile(t, dir, "projected-token", []byte(token), 0600)
+			raw, err := json.Marshal(struct {
+				managedIssuerConfiguration
+				Timeout string `json:"timeout"`
+			}{managedIssuerConfiguration: cfg, Timeout: "45s"})
+			if err != nil {
+				t.Fatal(err)
 			}
-			if tc.retire {
-				err = client.Retire(t.Context(), planned, check)
+			path := writeFile(t, dir, "issuer.json", raw, 0644)
+			if _, err := managedHTTPSAssignmentClient(cfg.AssignmentAPI, profile); err != nil {
+				t.Fatal(err)
+			}
+			api := managedIssuerAssignmentFixture{
+				intent: managedIssuerFixtureIntent(t, profile), pullErr: tc.pullErr, permitErr: tc.permitErr,
+				pulled: make(chan struct{}, 1), rechecked: make(chan struct{}, 1),
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			stopped := make(chan error, 1)
+			go func() { stopped <- runManagedHTTPSIssuer(ctx, cfg, profile, api) }()
+			select {
+			case <-api.pulled:
+			case err := <-stopped:
+				t.Fatalf("issuer exited before polling Iori: %v", err)
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			if err := ManagedHTTPSIssuerReady(path); err != nil {
+				t.Fatalf("local readiness depended on Iori or Gateway API: %v", err)
+			}
+			if tc.wantGET {
+				select {
+				case <-getClass:
+				case <-ctx.Done():
+					t.Fatal("active assignment did not attempt to resolve the GatewayClass")
+				}
 			} else {
-				_, err = client.Ensure(t.Context(), planned, check)
+				if tc.permitErr != nil {
+					select {
+					case <-api.rechecked:
+					case <-ctx.Done():
+						t.Fatal("issuer did not check the withdrawn assignment")
+					}
+				}
+				select {
+				case <-getClass:
+					t.Fatal("issuer reached Kubernetes without a fresh Iori permit")
+				case <-time.After(20 * time.Millisecond):
+				}
 			}
-			if (err == nil) != tc.enrolls || (authorityCalls.Load() == 1) != tc.enrolls ||
-				(owner.effects.Load() == 2) != tc.enrolls || owner.retired.Load() != 0 {
-				t.Fatalf("unexpected enrollment outcome: %v, auth %d effects %d retire %d", err,
-					authorityCalls.Load(), owner.effects.Load(), owner.retired.Load())
+			cancel()
+			if err := <-stopped; err != nil {
+				t.Fatal(err)
 			}
-			if _, err := os.Lstat(platform.receipt); (err == nil) != tc.enrolls {
-				t.Fatalf("unexpected durable receipt: %v", err)
+			if err := ManagedHTTPSIssuerReady(path); err == nil {
+				t.Fatal("stopped issuer remained ready from the old PVC lock file")
 			}
 		})
 	}
 }
 
-func TestManagedIssuerV2OpensControlServerBeforeGatewayAPIExists(t *testing.T) {
-	route := managedIssuerEnrollmentRoute(t)
-	profile := route.IssuerProfile()
-	dir := protectedFixtureDir(t)
-	ca, key := writeTLSFiles(t, dir)
-	serving := effectTestCertificate(t, dir, ca, key, "owner", managedIssuerURI, x509.ExtKeyUsageServerAuth, 2,
-		"iori-managed-https-issuer-owner.prt-openbao.svc.cluster.local")
-	controller := effectTestCertificate(t, dir, ca, key, "controller", managedControllerURI, x509.ExtKeyUsageClientAuth, 3)
-	var requests atomic.Int32
-	kube := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		requests.Add(1)
-		if r.Method != http.MethodGet || r.URL.Path != "/apis/gateway.networking.k8s.io/v1/gatewayclasses/envoy" {
-			t.Error("unexpected request before the Gateway API was installed")
-		}
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusNotFound)
-		_, _ = w.Write([]byte(`{"apiVersion":"v1","kind":"Status","status":"Failure","reason":"NotFound","code":404}`))
-	}))
-	defer kube.Close()
-	apiCA := writeFile(t, dir, "kubernetes.pem", pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: kube.Certificate().Raw}), 0644)
-	token := installationAPITokenFixture(t, func(claims map[string]any) {
-		const namespace = "prt-openbao"
-		const name = kindidentity.ManagedHTTPSIssuerOwnerRole
-		claims["sub"] = "system:serviceaccount:" + namespace + ":" + name
-		claims["jti"] = managedHTTPSFixtureAudit
-		kubernetes := claims["kubernetes.io"].(map[string]any)
-		kubernetes["namespace"] = namespace
-		kubernetes["serviceaccount"] = map[string]string{"name": name, "uid": managedHTTPSFixtureWriter}
+func managedIssuerFixtureIntent(t *testing.T, profile kubeobserve.ManagedHTTPSProfile) issuercontrol.AssignmentIntent {
+	t.Helper()
+	const account = "acc0123456789abcdefg"
+	const environment = "ien-0123456789abcdefg"
+	intent, err := issuercontrol.NewAssignmentIntent(issuercontrol.AssignmentIntent{
+		Ref: issuercontrol.AssignmentRef{ID: "fixture-assignment"}, InstallationID: profile.InstallationID, ClusterID: profile.ClusterID,
+		Action: issuercontrol.AssignmentEnsure, SpecDigest: "sha256:" + strings.Repeat("1", 64),
+		Revision: kubeobserve.ManagedHTTPSRevision{Generation: 1, Revision: 1, TargetsDigest: "sha256:" + strings.Repeat("2", 64)},
+		Target: kubeobserve.ManagedHTTPSTarget{
+			Address: kubeobserve.RouteReferenceAddress{
+				AccountID: account, ProjectID: "prj0123456789abcdefg", ApplicationID: "iap-0123456789abcdefg", EnvironmentID: environment,
+			},
+			Deployment: workloadfence.Object{ClusterID: profile.ClusterID, Namespace: account, Name: environment,
+				NamespaceUID: managedHTTPSFixtureNS, UID: managedHTTPSFixtureWorkload},
+			ComponentID: "app", ServiceAccountUID: managedHTTPSFixtureApp, Port: 8080, ProbePath: "/ready",
+			Selector: map[string]string{"iori.pro-robotech.io/environment-id": environment},
+		},
 	})
-	signingKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return intent
+}
+
+func managedIssuerFixtureIdentity(t *testing.T, dir string) MTLS {
+	t.Helper()
+	rootKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	uri, err := url.Parse(issuercontrol.AssignmentIssuerURI)
 	if err != nil {
 		t.Fatal(err)
 	}
 	now := time.Now()
-	root := &x509.Certificate{
-		SerialNumber: big.NewInt(5), Subject: pkix.Name{CommonName: "Iori Kind Root CA"},
-		NotBefore: now.Add(-time.Minute), NotAfter: now.Add(24 * time.Hour), MaxPathLen: 1,
-		IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
-	}
-	der, err := x509.CreateCertificate(rand.Reader, root, root, &signingKey.PublicKey, signingKey)
+	root := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "Iori Kind Root CA"},
+		NotBefore: now.Add(-time.Minute), NotAfter: now.Add(time.Hour), MaxPathLen: 1, IsCA: true,
+		BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign | x509.KeyUsageCRLSign}
+	client := &x509.Certificate{SerialNumber: big.NewInt(2), URIs: []*url.URL{uri},
+		NotBefore: root.NotBefore, NotAfter: root.NotAfter, KeyUsage: x509.KeyUsageDigitalSignature,
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}
+	rootDER, err := x509.CreateCertificate(rand.Reader, root, root, &rootKey.PublicKey, rootKey)
 	if err != nil {
 		t.Fatal(err)
 	}
-	rootPath := writeFile(t, dir, "signing-root.pem", pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0644)
-	listener := effectTestListener(t)
-	cfg := managedIssuerConfiguration{
-		Version: 2, Timeout: Duration(3 * time.Second), ControllerURI: managedControllerURI,
-		Listen:         ControllerListener{Address: listener.Addr().String(), CertificateFile: serving.CertificateFile, KeyFile: serving.KeyFile, ClientCAFile: ca},
-		StateDirectory: dir, VaultReaderSocket: filepath.Join(dir, "reader.sock"), VaultWriterSocket: filepath.Join(dir, "writer.sock"), VaultCAFile: ca, SigningRootFile: rootPath,
-		Profile: managedIssuerProfile{
-			InstallationID: profile.InstallationID, ClusterID: profile.ClusterID,
-			GatewayClass:         kubeobserve.RouteReferenceObject{Name: "envoy"},
-			CertificateRequester: profile.CertificateRequester,
-			ControllerName:       "gateway.envoyproxy.io/prt-envoy", EnvoyNamespace: "prt-envoy", ClusterDomain: "cluster.local",
-			VaultOrigin: "https://openbao.prt-openbao.svc.cluster.local:8200", VaultPKIMount: kubeobserve.ManagedHTTPSVaultPKIMount, VaultAuthMount: kubeobserve.ManagedHTTPSVaultAuthMount,
-		},
-	}
-	cfg.Kubernetes.CAFile, cfg.Kubernetes.Origin = apiCA, kube.URL
-	cfg.Kubernetes.TokenFile = writeFile(t, dir, "projected-token", []byte(token), 0600)
-	raw, err := json.Marshal(struct {
-		managedIssuerConfiguration
-		Timeout string `json:"timeout"`
-	}{managedIssuerConfiguration: cfg, Timeout: "3s"})
+	clientDER, err := x509.CreateCertificate(rand.Reader, client, root, &clientKey.PublicKey, rootKey)
 	if err != nil {
 		t.Fatal(err)
 	}
-	server, closeOwner, err := OpenManagedHTTPSIssuer(t.Context(), writeFile(t, dir, "owner.json", raw, 0644))
+	private, err := x509.MarshalPKCS8PrivateKey(clientKey)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer closeOwner()
-	effectTestServe(t, server, listener)
-	if requests.Load() != 0 {
-		t.Fatal("starting the owner attempted discovery before serving")
-	}
-
-	pair, err := controller.Load()
-	if err != nil {
-		t.Fatal(err)
-	}
-	client, err := issuercontrol.NewClient(ownerhttp.Config{Origin: "https://" + listener.Addr().String(),
-		PeerURI: managedIssuerURI, RootCAs: pair.RootCAs, ClientCertificate: pair.Certificates[0], Timeout: 4 * time.Second})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := client.Ensure(t.Context(), route, func(ctx context.Context) error { return ctx.Err() }); err == nil || requests.Load() != 1 {
-		t.Fatalf("business request should fail closed only at named GatewayClass GET, got %v and %d reads", err, requests.Load())
-	}
-	if _, err := os.Lstat(filepath.Join(dir, issuerPlatformReceipt)); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("missing Gateway API unexpectedly enrolled a class: %v", err)
+	return MTLS{
+		CAFile:          writeFile(t, dir, "issuer-ca.pem", pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: rootDER}), 0644),
+		CertificateFile: writeFile(t, dir, "issuer-client.pem", pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: clientDER}), 0644),
+		KeyFile:         writeFile(t, dir, "issuer-client-key.pem", pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: private}), 0600),
 	}
 }

@@ -15,12 +15,13 @@ import (
 	"github.com/PRO-Robotech/iori/internal/nativecreate"
 )
 
-// Retire withdraws the exact enrollment recorded by this installation. The
-// caller confirms that the route's authorization is closed and checks for any
-// superseding assignment on every destructive step.
-func (o *ManagedHTTPSIssuerOwner) Retire(ctx context.Context, original *kubeobserve.ManagedHTTPSRoute, checkRetired func(context.Context) error) error {
+// RetireAssigned requires the central decision to name the exact Issuer
+// already recorded in the local journal, including after Kubernetes deletes it.
+func (o *ManagedHTTPSIssuerOwner) RetireAssigned(ctx context.Context, original *kubeobserve.ManagedHTTPSRoute,
+	oldIssuerUID string, checkRetired func(context.Context) error,
+) error {
 	plan := original.IssuerPlan()
-	if !o.validIssuerCall(ctx, plan, checkRetired) {
+	if !entityID.MatchString(oldIssuerUID) || !o.validIssuerCall(ctx, plan, checkRetired) {
 		return errors.New("invalid authorized managed HTTPS issuer retirement")
 	}
 	kube, err := o.routeIssuerKubernetes(ctx)
@@ -44,6 +45,9 @@ func (o *ManagedHTTPSIssuerOwner) Retire(ctx context.Context, original *kubeobse
 	if state.receipt.Binding != state.binding {
 		return errors.New("managed HTTPS issuer retirement lacks the exact enrollment receipt")
 	}
+	if state.receipt.Claims["Issuer"].UID != oldIssuerUID {
+		return errors.New("managed HTTPS issuer retirement does not match the enrolled Issuer UID")
+	}
 	objects := routeIssuerObjects(plan, o.vaultCA)
 	deletes, err := state.retiringRouteIssuerObjects(ctx, kube, objects)
 	if err != nil {
@@ -64,6 +68,9 @@ func (o *ManagedHTTPSIssuerOwner) Retire(ctx context.Context, original *kubeobse
 	}
 	if state.receipt.Retired {
 		return nil
+	}
+	if err := check(ctx); err != nil {
+		return err
 	}
 	state.receipt.Retiring = true
 	if err := state.save(); err != nil {

@@ -38,20 +38,32 @@ func checkManagedHTTPSIssuerDirectory(path string) error {
 }
 
 func lockManagedHTTPSIssuerState(path, name string) (func(), error) {
-	directory, err := openManagedHTTPSIssuerDirectory(path)
+	fd, err := openManagedHTTPSIssuerLock(path, name, unix.O_RDWR|unix.O_CREAT)
 	if err != nil {
 		return nil, err
 	}
-	defer directory.Close()
-	fd, err := unix.Openat(int(directory.Fd()), name, unix.O_RDWR|unix.O_CREAT|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0600)
-	if err != nil {
-		return nil, errRouteIssuerState
-	}
-	var stat unix.Stat_t
-	if unix.Fstat(fd, &stat) != nil || int(stat.Uid) != os.Geteuid() || stat.Mode&unix.S_IFMT != unix.S_IFREG || stat.Mode&0777 != 0600 ||
-		stat.Nlink != 1 || unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB) != nil || directory.Sync() != nil {
+	if unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB) != nil {
 		_ = unix.Close(fd)
 		return nil, errRouteIssuerState
 	}
 	return func() { _ = unix.Close(fd) }, nil
+}
+
+func openManagedHTTPSIssuerLock(path, name string, flags int) (int, error) {
+	directory, err := openManagedHTTPSIssuerDirectory(path)
+	if err != nil {
+		return -1, err
+	}
+	defer directory.Close()
+	fd, err := unix.Openat(int(directory.Fd()), name, flags|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0600)
+	if err != nil {
+		return -1, errRouteIssuerState
+	}
+	var stat unix.Stat_t
+	if unix.Fstat(fd, &stat) != nil || int(stat.Uid) != os.Geteuid() || stat.Mode&unix.S_IFMT != unix.S_IFREG || stat.Mode&0777 != 0600 ||
+		stat.Nlink != 1 || (flags&unix.O_CREAT != 0 && directory.Sync() != nil) {
+		_ = unix.Close(fd)
+		return -1, errRouteIssuerState
+	}
+	return fd, nil
 }

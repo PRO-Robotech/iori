@@ -330,8 +330,12 @@ func TestManagedHTTPSIssuerRetireRecoversAfterLostDeletes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := f.owner.RetireAssigned(t.Context(), f.route, kindPKITestID(99), check); err == nil ||
+		len(f.kubeDeletes) != 0 || len(f.baoDeletes) != 0 {
+		t.Fatalf("a different Issuer UID authorized destructive effects, got %v", err)
+	}
 	f.loseDeleteResponse = true
-	if err := f.owner.Retire(t.Context(), f.route, check); err != nil {
+	if err := f.owner.RetireAssigned(t.Context(), f.route, initial, check); err != nil {
 		t.Fatal(err)
 	}
 	objects := routeIssuerObjects(f.route.IssuerPlan(), f.owner.vaultCA)
@@ -341,8 +345,12 @@ func TestManagedHTTPSIssuerRetireRecoversAfterLostDeletes(t *testing.T) {
 	if !slices.Equal(f.kubeDeletes, wantKube) || !slices.Equal(f.baoDeletes, wantBao) {
 		t.Fatalf("retirement order differs from the enrolled grant dependencies, got %v, %v", f.kubeDeletes, f.baoDeletes)
 	}
-	if err := f.owner.Retire(t.Context(), f.route, check); err != nil || !slices.Equal(f.kubeDeletes, wantKube) || !slices.Equal(f.baoDeletes, wantBao) {
+	if err := f.owner.RetireAssigned(t.Context(), f.route, initial, check); err != nil || !slices.Equal(f.kubeDeletes, wantKube) || !slices.Equal(f.baoDeletes, wantBao) {
 		t.Fatalf("retirement replay modified provider records, got %v", err)
+	}
+	if err := f.owner.RetireAssigned(t.Context(), f.route, kindPKITestID(99), check); err == nil ||
+		!slices.Equal(f.kubeDeletes, wantKube) || !slices.Equal(f.baoDeletes, wantBao) {
+		t.Fatalf("retirement replay accepted a different old Issuer UID, got %v", err)
 	}
 	if uid, err := f.owner.Ensure(t.Context(), f.route, check); err != nil || uid == "" || uid == initial {
 		t.Fatalf("reauthorized route did not get an independent issuer lifetime, uid=%q err=%v", uid, err)
@@ -368,11 +376,12 @@ func TestManagedHTTPSIssuerRetireRejectsPartialOwnership(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newRouteIssuerFixture(t)
 			check := func(context.Context) error { return nil }
-			if _, err := f.owner.Ensure(t.Context(), f.route, check); err != nil {
+			initial, err := f.owner.Ensure(t.Context(), f.route, check)
+			if err != nil {
 				t.Fatal(err)
 			}
 			tc.alter(f)
-			if err := f.owner.Retire(t.Context(), f.route, check); err == nil || len(f.kubeDeletes) != 0 || len(f.baoDeletes) != 0 {
+			if err := f.owner.RetireAssigned(t.Context(), f.route, initial, check); err == nil || len(f.kubeDeletes) != 0 || len(f.baoDeletes) != 0 {
 				t.Fatalf("retirement touched provider records with partial proof, got %v", err)
 			}
 		})

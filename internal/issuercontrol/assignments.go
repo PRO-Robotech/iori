@@ -1,6 +1,8 @@
 // Copyright (c) PRO-Robotech
 // SPDX-License-Identifier: Apache-2.0
 
+// Package issuercontrol binds managed HTTPS issuer reconciliation to the
+// central Iori assignment API.
 package issuercontrol
 
 import (
