@@ -1,0 +1,230 @@
+{
+  "archive": "3e67449ca6bdc2ec61a7a743bd4229f119e9f96bf547a325d631284c748f5dc7",
+  "ci": 50550649554,
+  "cnpg": [
+    {
+      "desired": 2,
+      "leader": "iori-postgres-1",
+      "name": "iori-postgres",
+      "namespace": "prt-iori",
+      "phase": "Cluster in healthy state",
+      "ready": 2,
+      "running": [
+        "iori-postgres-1",
+        "iori-postgres-2"
+      ],
+      "sync": {
+        "dataDurability": "required",
+        "failoverQuorum": false,
+        "maxStandbyNamesFromCluster": 1,
+        "method": "first",
+        "number": 1
+      }
+    },
+    {
+      "desired": 1,
+      "leader": "kaname-postgres-1",
+      "name": "kaname-postgres",
+      "namespace": "prt-kaname",
+      "phase": "Cluster in healthy state",
+      "ready": 1,
+      "running": [
+        "kaname-postgres-1"
+      ],
+      "sync": null
+    }
+  ],
+  "completedScenarios": [
+    "worker"
+  ],
+  "diagnostics": {
+    "account-replay-a": {
+      "exitCode": 1,
+      "seconds": 275
+    },
+    "catalog-a": {
+      "exitCode": 0,
+      "seconds": 135
+    },
+    "promote-a": {
+      "exitCode": 0,
+      "seconds": 201
+    },
+    "revocation-a": {
+      "exitCode": 0,
+      "seconds": 738
+    },
+    "route-web-a": {
+      "exitCode": 1,
+      "seconds": 295
+    }
+  },
+  "diagnosticsCountAsReleaseEvidence": false,
+  "durationLoadTests": "not authorized before personal acceptance",
+  "evidenceSHA256": {
+    "accept-1.log": "be0d6eaa57ee74cfab815d1afe07fa6fc850d395840bf58bc75a0fab17e45bb9",
+    "accept-2.log": "a81f114322acbe5e037d1c22136bbf2b23c35ee0b7d21c18dd09f8436ea92ade",
+    "accept-3.log": "6c5b0518c2a793f889cb78eef75ff4f7b22c381bbe7b0ffbd0c21a8edb481830",
+    "accept.log": "26ad4130b332f8e63fd6b43e1acf0a8bb7c536c00fc234d4c1463f0f1986c30f",
+    "certificates.json": "c0ca210966c1177c729bad8bb1a818dd82d5a36e33194e8f7aa1e40eb267d7cd",
+    "ci-checks.json": "a8f0d27936b82963691bbc5097bffdd181e4aa9b1bc770f7f6ff3177222cc599",
+    "cnpg.json": "0867a3104fe243c663dc128fddf6da14c669d2b7e0a7870e92a6c20061b6b8fc",
+    "diag-account-replay-a.log": "3eb91caaa297e9852c842d2d2454b71f037996ff7c7d9945a62d0d0e2407889b",
+    "diag-catalog-a.log": "6bb690ec02a996e6e705b6d2063e955797b814e6374084fcdca97466e923b356",
+    "diag-promote-a.log": "192787def964d1630c7768343c95eaae42b89cb91dc6471fc48711390c880688",
+    "diag-revocation-a.log": "4c52313c1435770bfee4a5784e42078069c76453b70707502efea01d2c45c8d5",
+    "diag-route-web-a.log": "19c588f0335a4e4367ea2ec8de86ce80370aa69f2d8bf4cd161aa26f34d63ed3",
+    "https-check-v71.py": "aea1311c9b41e4f60347b655fbf07c98b296720cd5e13e07ff1ced8b0e22a040",
+    "install.log": "5953b706597cd0d90478fb9e7331efb48a6f4f6961a205534ce2c259f75795ea",
+    "jobs.json": "b6f90b563bdb214c8c349ebd70e51104c2161b1490a2e602a290d4ef89c02b89",
+    "observations.json": "b6096c695080a4bff9a1b7e1987b5d7c2df004b00bfd40ef558769641accfde0",
+    "pods.json": "4362017d0fc875eccfef43ab67877dcee4abccb51bb88a5a45939adf0f8eebce",
+    "registry-inputs.json": "e586dd74313b995a837e1b96ed5d270d61c0eb4dfe26b2747c4dabb5adac3d0b",
+    "releases.json": "40f59be9c476cafd601673e47d34d9f6c41ce91a6d9eb76bd891a004e1a7491c",
+    "routes-read-1797724471.json": "f3bc58a3890ddcd6d89ef4d7308597b10110b3d8c4fa2b13d846853b1bdad626",
+    "trust.json": "52c3f63591f464163deaaed2fe043f5721838cbddbb25f5845e80dbaca2d280c",
+    "wal.json": "ecfbbb4ed6e62a6fe5b9038be3b5ac58b3d9f2c9e70802c3f0788a0740d56d71",
+    "workloads.json": "9f415922e9462c7cfd23578335191822f5e2d9fa1ef3348056abb37ac96c430b"
+  },
+  "failedScenario": "web",
+  "failure": "An obsolete assertion expected exactly three route annotations. The controller also publishes a separate access-log binding for each of HTTPRoute and Gateway. The owner references matched the expected Deployment UID.",
+  "helm": [
+    {
+      "chart": "iori-cert-manager-0.2.0",
+      "name": "cert-manager",
+      "namespace": "prt-cert-manager",
+      "revision": "1",
+      "status": "deployed"
+    },
+    {
+      "chart": "iori-cnpg-0.2.0",
+      "name": "cnpg",
+      "namespace": "prt-cnpg",
+      "revision": "1",
+      "status": "deployed"
+    },
+    {
+      "chart": "iori-envoy-0.2.0",
+      "name": "envoy",
+      "namespace": "prt-envoy",
+      "revision": "1",
+      "status": "deployed"
+    },
+    {
+      "chart": "iori-0.2.0",
+      "name": "iori",
+      "namespace": "prt-iori",
+      "revision": "1",
+      "status": "deployed"
+    },
+    {
+      "chart": "iori-kaname-0.2.0",
+      "name": "kaname",
+      "namespace": "prt-kaname",
+      "revision": "1",
+      "status": "deployed"
+    },
+    {
+      "chart": "iori-kyverno-0.2.0",
+      "name": "iori-kyverno",
+      "namespace": "prt-kyverno",
+      "revision": "1",
+      "status": "deployed"
+    },
+    {
+      "chart": "iori-observability-0.2.0",
+      "name": "iori-observability",
+      "namespace": "prt-observability",
+      "revision": "1",
+      "status": "deployed"
+    },
+    {
+      "chart": "iori-oci-publish-0.2.0",
+      "name": "application-publisher",
+      "namespace": "prt-oci-publish",
+      "revision": "1",
+      "status": "deployed"
+    },
+    {
+      "chart": "iori-openbao-0.2.0",
+      "name": "openbao",
+      "namespace": "prt-openbao",
+      "revision": "1",
+      "status": "deployed"
+    },
+    {
+      "chart": "iori-trust-manager-0.2.0",
+      "name": "trust-manager",
+      "namespace": "prt-trust-manager",
+      "revision": "1",
+      "status": "deployed"
+    },
+    {
+      "chart": "iori-zot-0.2.0",
+      "name": "zot",
+      "namespace": "prt-zot",
+      "revision": "1",
+      "status": "deployed"
+    }
+  ],
+  "helmTests": 8,
+  "installationCompleted": "2026-12-20T02:38:30+03:00",
+  "installationSeconds": 796,
+  "installationStarted": "2026-12-20T02:25:14+03:00",
+  "jobCompletions": 11,
+  "jobs": 8,
+  "kanameMigration": "First kaname-migrate adapter exited with code 1 after 149 seconds. Startup succeeded after one restart. Child exit code unavailable.",
+  "kindNamespaceUID": "0398b634-b673-4b27-b3ca-3bf94c19e761",
+  "launcherDigest": "sha256:d6f38bf5e80634cbcd180510d4473a2e264b2cc740628f233bc67bf6c0b82da9",
+  "migrationReadyInBothAPIPods": true,
+  "packagedUserAcceptance": "failed-in-web",
+  "pkis": {
+    "certificatesReady": {
+      "prt-cnpg": 1,
+      "prt-envoy": 4,
+      "prt-iori": 36,
+      "prt-kaname": 9,
+      "prt-kyverno": 2,
+      "prt-observability": 2,
+      "prt-oci-publish": 2,
+      "prt-openbao": 4,
+      "prt-trust-manager": 1,
+      "prt-zot": 2
+    },
+    "configMaps": 67,
+    "tlsListeners": 19,
+    "trustBundlesSynced": 29,
+    "webhookRoutes": 6
+  },
+  "platformAcceptanceSeconds": 238,
+  "podsAtSnapshot": 52,
+  "productionApproval": false,
+  "publication": "032b94a6d158c88b01a72b8a24acbae3f86fc2a3",
+  "release": "866d83b31ac9be95dad0027fb48a4fb0e2622f77bf57485aace23a59fd562a66",
+  "restarts": 1,
+  "sha256sums": "920744302c308e6bc26bcb35a0bf22b8b9b00904f3c1e572295771a975d65188",
+  "snapshot": "2026-12-20T02:42:45+03:00",
+  "source": "de380a22b07b3a000078bfa602b3b81f509caa31",
+  "supplementalOperatorCertificateTest": "failed: stale Victoria issuer assertion",
+  "tree": "72718b5560646d8d24e3a7def60b52077a273d58",
+  "trustedBuild": false,
+  "userAcceptanceSeconds": 617,
+  "wal": {
+    "active": true,
+    "gen": "1",
+    "name": "iori-mvp",
+    "primary": {
+      "fsync": true,
+      "fullPageWrites": true,
+      "nodeName": "iori-postgres",
+      "recovery": false,
+      "synchronousStandbyNames": "FIRST 1 (\"iori-postgres-2\")"
+    },
+    "profile": "kind-single-node",
+    "standby": {
+      "applicationName": "iori-postgres-2",
+      "remote": false
+    },
+    "version": 1
+  }
+}

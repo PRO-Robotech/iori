@@ -1,0 +1,223 @@
+{
+  "archive": "c785b2d691c05303060ad292e86ec2b7dd4f6814ac1e00d9b7d8338e74f434fb",
+  "ci": 50561750188,
+  "cnpg": [
+    {
+      "desired": 2,
+      "leader": "iori-postgres-1",
+      "name": "iori-postgres",
+      "namespace": "prt-iori",
+      "phase": "Cluster in healthy state",
+      "ready": 2,
+      "running": [
+        "iori-postgres-1",
+        "iori-postgres-2"
+      ],
+      "sync": {
+        "dataDurability": "required",
+        "failoverQuorum": false,
+        "maxStandbyNamesFromCluster": 1,
+        "method": "first",
+        "number": 1
+      }
+    },
+    {
+      "desired": 1,
+      "leader": "kaname-postgres-1",
+      "name": "kaname-postgres",
+      "namespace": "prt-kaname",
+      "phase": "Cluster in healthy state",
+      "ready": 1,
+      "running": [
+        "kaname-postgres-1"
+      ],
+      "sync": null
+    }
+  ],
+  "completedScenarios": [],
+  "diagnostics": {
+    "diagnostic": {
+      "clientSHA256": "c1743e27b04aa4fb7391e8240d01f095b6dedb6587bf9df3f3ca8e00faecb955",
+      "exitCode": 1,
+      "failure": "Validated reservation recovery ID, project grant did not return a receipt.",
+      "seconds": 13
+    },
+    "grant-check": {
+      "clientSHA256": "e90daeef583cf81269139df759db753d0f67238f1a862d7b1a8320020f5f8c4b",
+      "exitCode": 1,
+      "failure": "Project grant rejected the reservation before any Kaname write. The grant reader lacked the expected profile digest.",
+      "seconds": 13
+    }
+  },
+  "diagnosticsCountAsReleaseEvidence": false,
+  "durationLoadTests": "Requires explicit user approval after hands-on acceptance. No O05 run or peak.",
+  "evidenceSHA256": {
+    "accept-1.log": "be0d6eaa57ee74cfab815d1afe07fa6fc850d395840bf58bc75a0fab17e45bb9",
+    "accept-2.log": "23336bd464acd3d98db2b99768c967f71f448fc4f22a8b16d6fff790dbb12f0b",
+    "accept-3.log": "81b4d3bb00d007b80e6dd86c98b3da0a0eae0f4d9d3d98c0a3580df36f84abef",
+    "accept.log": "0143aef3c701188f478054045f476979cb9b92c6b09035d6bfd29054a4c0d2b0",
+    "certificates.json": "c0ca210966c1177c729bad8bb1a818dd82d5a36e33194e8f7aa1e40eb267d7cd",
+    "ci-checks.json": "50d7e73e98b64a8aacfa40f0fd41d2e98bdbcf3f35f923005f036df3e92cf418",
+    "cnpg.json": "b173234ac9b146c203b51057a4fecffc8b53e887755dbee1263a547b861437f3",
+    "diagnostic.log": "849299a354800ca2dcf84191950d18cadc9dc28a489359c1970793e42bb7ab29",
+    "grant-check.log": "1fa5d2b66052b17fd970d09813e6c6217c1b5405eb349016856a384f2edd7bb3",
+    "install.log": "0cc54afb2d3443ba4fafdd830f95e4c453d2eb603d8359e9e17e1568e5f79911",
+    "jobs.json": "b6f90b563bdb214c8c349ebd70e51104c2161b1490a2e602a290d4ef89c02b89",
+    "observations.json": "48e58b317208ebe70130678ec2a32f1b63ac53f9383faa2f042413a23531a70e",
+    "pods.json": "a867f7bf70eb607e32f63ce78980ecf3eebec394e96487707f7d310b1c781ba6",
+    "registry-inputs.json": "994cc0fc9888b1bfe22a988546e4cd9869bfcad2f30d85205a751dfd698788d8",
+    "releases.json": "40f59be9c476cafd601673e47d34d9f6c41ce91a6d9eb76bd891a004e1a7491c",
+    "trust.json": "52c3f63591f464163deaaed2fe043f5721838cbddbb25f5845e80dbaca2d280c",
+    "wal.json": "ecfbbb4ed6e62a6fe5b9038be3b5ac58b3d9f2c9e70802c3f0788a0740d56d71",
+    "workloads.json": "acb398b42954020c55176e18e692f4657729752bb76a47a712b80847efcf1ee4"
+  },
+  "failedScenario": "worker",
+  "failure": "The packaged console test rejected the new recovery operation ID beside the application reservation receipt. No user scenario completed.",
+  "helm": [
+    {
+      "chart": "iori-cert-manager-0.2.0",
+      "name": "cert-manager",
+      "namespace": "prt-cert-manager",
+      "revision": "1",
+      "status": "deployed"
+    },
+    {
+      "chart": "iori-cnpg-0.2.0",
+      "name": "cnpg",
+      "namespace": "prt-cnpg",
+      "revision": "1",
+      "status": "deployed"
+    },
+    {
+      "chart": "iori-envoy-0.2.0",
+      "name": "envoy",
+      "namespace": "prt-envoy",
+      "revision": "1",
+      "status": "deployed"
+    },
+    {
+      "chart": "iori-0.2.0",
+      "name": "iori",
+      "namespace": "prt-iori",
+      "revision": "1",
+      "status": "deployed"
+    },
+    {
+      "chart": "iori-kaname-0.2.0",
+      "name": "kaname",
+      "namespace": "prt-kaname",
+      "revision": "1",
+      "status": "deployed"
+    },
+    {
+      "chart": "iori-kyverno-0.2.0",
+      "name": "iori-kyverno",
+      "namespace": "prt-kyverno",
+      "revision": "1",
+      "status": "deployed"
+    },
+    {
+      "chart": "iori-observability-0.2.0",
+      "name": "iori-observability",
+      "namespace": "prt-observability",
+      "revision": "1",
+      "status": "deployed"
+    },
+    {
+      "chart": "iori-oci-publish-0.2.0",
+      "name": "application-publisher",
+      "namespace": "prt-oci-publish",
+      "revision": "1",
+      "status": "deployed"
+    },
+    {
+      "chart": "iori-openbao-0.2.0",
+      "name": "openbao",
+      "namespace": "prt-openbao",
+      "revision": "1",
+      "status": "deployed"
+    },
+    {
+      "chart": "iori-trust-manager-0.2.0",
+      "name": "trust-manager",
+      "namespace": "prt-trust-manager",
+      "revision": "1",
+      "status": "deployed"
+    },
+    {
+      "chart": "iori-zot-0.2.0",
+      "name": "zot",
+      "namespace": "prt-zot",
+      "revision": "1",
+      "status": "deployed"
+    }
+  ],
+  "helmTests": 8,
+  "imagesObservedInKanameAndIori": [
+    "docker.io/prorobotech/iori-adapter@sha256:525dbd293e154fda09ff573fbe23d81b3a46b78461e5693cd4ca66221af2e9fb",
+    "docker.io/prorobotech/iori-admin@sha256:a5c83c9d242dda9eb5bd4b617b697cdc9e5a094159bd9298a853392f3e311699",
+    "docker.io/prorobotech/iori-api@sha256:1e7418d7ef80860cf9a125362e4a3d9f5dc5ab13a2f2c115b32f74fc59949ba1",
+    "docker.io/prorobotech/iori-controller@sha256:b4eac66f7d3b15061a279678643b7b8818e2ac2722ba86a844d037eac5f32efe",
+    "docker.io/prorobotech/iori-vault-projection-owner@sha256:fa6c80d65b9d27d5fefc3b8e6ebdd2d76b179e753ccd821717de26769c95696a",
+    "docker.io/prorobotech/iori-wal-owner@sha256:f9beaad1f31cbaada2ca43e8a62530b61f39a2d078b4b795fcbd1dd77fa1aa03"
+  ],
+  "installationCompleted": "2026-12-20T04:25:51+03:00",
+  "installationSeconds": 566,
+  "installationStarted": "2026-12-20T04:16:25+03:00",
+  "jobCompletions": 11,
+  "jobs": 8,
+  "kanameMigration": "Ready on first start, no restarted containers in any platform namespace at snapshot time.",
+  "kindNamespaceUID": "e8a697ee-7478-49cd-b017-1d39c31b19e2",
+  "launcherDigest": "sha256:75b58abfb2c43bea9e22dc85543e3be585ad8ff77b617532fae5756bf6f6d8df",
+  "migrationReadyInBothAPIPods": true,
+  "packagedUserAcceptance": "failed-in-worker",
+  "pkis": {
+    "certificatesReady": {
+      "prt-cnpg": 1,
+      "prt-envoy": 4,
+      "prt-iori": 36,
+      "prt-kaname": 9,
+      "prt-kyverno": 2,
+      "prt-observability": 2,
+      "prt-oci-publish": 2,
+      "prt-openbao": 4,
+      "prt-trust-manager": 1,
+      "prt-zot": 2
+    },
+    "configMaps": 67,
+    "tlsListeners": 19,
+    "trustBundlesSynced": 29,
+    "webhookRoutes": 6
+  },
+  "platformAcceptanceSeconds": 55,
+  "podsAtSnapshot": 52,
+  "productionApproval": false,
+  "publication": "4c8ec5cd432e6113d8cde02b6cd9eff92502b547",
+  "release": "b350f3abca5319babf0c6aed8cd81e1fbaeacf95dfe5294787e615b390a40935",
+  "restarts": 0,
+  "sha256sums": "3142673c99c304ef08ee611b229ac58fc22e176e9c51ae3d3d6753bb50621ab2",
+  "snapshot": "2026-12-20T04:27:24+03:00",
+  "source": "135f4701268f538cdefdf88bc771dcc3e17f3ad5",
+  "supplementalTests": "Three pre-existing checks failed: certificate profile role count, Victoria registry expectation and locally pinned historical evidence helper.",
+  "tree": "9db86a7229f3302f318c19c8a2065f81858716e7",
+  "trustedBuild": false,
+  "userAcceptanceSeconds": 12,
+  "wal": {
+    "active": true,
+    "gen": "1",
+    "name": "iori-mvp",
+    "primary": {
+      "fsync": true,
+      "fullPageWrites": true,
+      "nodeName": "iori-postgres",
+      "recovery": false,
+      "synchronousStandbyNames": "FIRST 1 (\"iori-postgres-2\")"
+    },
+    "profile": "kind-single-node",
+    "standby": {
+      "applicationName": "iori-postgres-2",
+      "remote": false
+    },
+    "version": 1
+  }
+}
