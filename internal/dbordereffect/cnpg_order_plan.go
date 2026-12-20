@@ -223,10 +223,7 @@ func (r *CNPGOrderPlanRenderer) draftForProfile(order dborderowner.EffectOrder, 
 		Objects: make([]CNPGCreateObject, cnpgResourceCount), MaterialTarget: target}
 	clusterSpec := r.profile.clusterSpec()
 	if r.profile.RestrictRuntimeHBA && profileDigest == r.profileDigest {
-		clusterSpec["postgresql"] = map[string]any{"pg_hba": []string{
-			"hostssl " + cnpgApplicationDB + " " + cnpgRuntimeUser + " all scram-sha-256",
-			"host all " + cnpgRuntimeUser + " all reject",
-		}}
+		clusterSpec["postgresql"] = map[string]any{"pg_hba": cnpgRuntimeHBARules()}
 	}
 	var trustAnnotation string
 	if r.profile.AccountCA != (CNPGAccountCAEnrollment{}) {
@@ -273,6 +270,13 @@ func (r *CNPGOrderPlanRenderer) draftForProfile(order dborderowner.EffectOrder, 
 		draft.DraftDigests[i] = digest
 	}
 	return draft, nil
+}
+
+func cnpgRuntimeHBARules() []string {
+	return []string{
+		"hostssl " + cnpgApplicationDB + " " + cnpgRuntimeUser + " all scram-sha-256",
+		"host all " + cnpgRuntimeUser + " all reject",
+	}
 }
 
 func (p CNPGOrderPlanProfile) clusterSpec() map[string]any {
