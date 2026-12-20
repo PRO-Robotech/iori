@@ -23,7 +23,8 @@ nativeDatabaseProfile:
     maxPermit: 20s
     pollInterval: 1s
     discoveryTimeout: 5s
-    reconcileTimeout: 12s
+    # The qualifier waits for four sequential native audit windows.
+    reconcileTimeout: 25s
     capturePublicKeyFile: /var/run/iori/database-qualification/capture.ed25519
     admission:
       owner:

@@ -17,6 +17,11 @@ import (
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 )
 
+// CNPGKindQualificationAuditFloor is the sum of the required audit windows
+// for a sequential four-object qualification. The caller also needs time
+// for the native requests and independent reads.
+const CNPGKindQualificationAuditFloor = cnpgResourceCount * cnpgAuditClockSkew
+
 // CNPGKindAuditSample is read directly from the pinned single kube-apiserver.
 // Requests and MetadataRequests count evaluations at the two emitting levels.
 // Events counts stages before the blocking-strict backend writes them.
