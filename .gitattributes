@@ -1,3 +1,5 @@
 # Keep the mandatory context prefix of upstream unified diffs.
 deploy/kind-mvp/prerequisites/envoy/patches/*.patch whitespace=-blank-at-eol,-space-before-tab
 deploy/kind-mvp/prerequisites/kaname-runtime/patches/*.patch whitespace=-blank-at-eol,-space-before-tab
+# Historical fixture contains nested unified diffs including blank context lines.
+scripts/testdata/release-v77-inputs.patch whitespace=-blank-at-eol,-space-before-tab

@@ -23,6 +23,7 @@ V57_KANAME_INSTALLATION = f"{PREREQUISITES}/helm/kaname-installation-0.1.19.tgz"
 V59_KANAME_INSTALLATION = f"{PREREQUISITES}/helm/kaname-installation-0.1.20.tgz"
 V73_KANAME_INSTALLATION = f"{PREREQUISITES}/helm/kaname-installation-0.1.21.tgz"
 V75_KANAME_INSTALLATION = f"{PREREQUISITES}/helm/kaname-installation-0.1.22.tgz"
+V78_KANAME_INSTALLATION = f"{PREREQUISITES}/helm/kaname-installation-0.1.23.tgz"
 KIND_HOOK_CHARTS = {
     f"{PREREQUISITES}/helm/openbao-0.30.8.tgz": "a1a202d6300de36b3be9d924d52ba7dd24c6a1c7cd5b660b9bbda975f725f02b",
     f"{PREREQUISITES}/helm/zot-0.1.124.tgz": "5049ddf00e90c9288e810c4452ebcf7f5a96f6ddc253ab2e1202040567076965",
@@ -244,6 +245,21 @@ V77_BUILD_REGISTRY_SHA256 = {
     DATABASE_WORKLOAD_TEMPLATE: "4e0eca6444acb221006c5aa9e1c3028f79f0133a21a015173d80dd2a40b54719",
     KIND_PKI_INVENTORY: "fc0afb64d6e21599784859ff98d07c58e61ce555213ee0468b93a9f196d95d55",
 }
+V78_BUILD_REGISTRY_SHA256 = {
+    **V77_BUILD_REGISTRY_SHA256,
+    "deploy/kind-mvp/prerequisites/helm/bao-certificates/files/inventory.yaml": "f50f194eb35066c3bf4ee69609f407d4c718143b9e59cec58e71a8aa6e87d6ae",
+    "deploy/postgresql/20261205130000_job_ledger.sql": "90109e60277fd35faf1266894c9547a7dcdf3a81c6a08e6505cebc31945f497f",
+    "deploy/postgresql/20261205140000_job_outcomes.sql": "bfec444e0164f17010332a375ad188e356c4f60c68dad61d16e80cc969debe15",
+    "deploy/postgresql/20261213020000_job_fence_dispatch.sql": "d4bf736f7f2769d33319e12bfb642deb51e120f038dc8b5ddc2953dbe4623d66",
+    "deploy/postgresql/20261213030000_job_pod_attempts.sql": "9841aea26181aa607da0c830ef6cf3d766d7172319f94e9d4f119609af89e459",
+    "deploy/postgresql/20261220060000_kind_job_activation.sql": "f915c9fa0c155a7c67397a1e6e090df444bcf9946d706658b6b1f48944b32f4c",
+    "deploy/postgresql/20261220100000_kind_job_outcome_readback.sql": "dc438e2455ac01f05a844aed0be828b7821d87bc7bd901b7e4a4ba5938355c53",
+    "deploy/postgresql/20261207020000_job_plans.sql": "508edac0b30ba25283674e871404669fdb3e911dad59d331053a9b0007f44d91",
+    "deploy/postgresql/20261213010000_job_issuance.sql": "96de508f12e86ced076e65ec7fbc1ca3685e606c51a6ee439f92edca947f2f88",
+    "deploy/postgresql/20261220080000_kind_job_native_issuance.sql": "71372d7cc2a3ecd3ef17713cbe6a8f74c4e03ce73bb34b94939b75c047bf8a2f",
+    "deploy/postgresql/20261220090000_kind_job_native_issuance_readback.sql": "c4308cbf5b028b0e9d9b4db1c405b03750888ff8a79be9507d743d9dc2e3edda",
+    "deploy/postgresql/20261220070000_job_migration_leases.sql": "2fdecb8867c1cd43812360f50004811011ece3c813b54e51922201532a0afa7b",
+}
 KIND_BUILD_REGISTRY_SHA256 = {
     59: V59_BUILD_REGISTRY_SHA256,
     60: V59_BUILD_REGISTRY_SHA256,
@@ -264,6 +280,7 @@ KIND_BUILD_REGISTRY_SHA256 = {
     75: V75_BUILD_REGISTRY_SHA256,
     76: V75_BUILD_REGISTRY_SHA256,
     77: V77_BUILD_REGISTRY_SHA256,
+    78: V78_BUILD_REGISTRY_SHA256,
 }
 V58_HELM_ADDITIONS = (
     *(name for name in KIND_HOOK_CHARTS if "/acceptance/" in name),
@@ -330,6 +347,7 @@ KIND_INSTALL_PLAN_SHA256 = {
     75: "6153417cb1082686707757ca29e78070ece274ce66e51f449a280badc9d5fa86",
     76: "6153417cb1082686707757ca29e78070ece274ce66e51f449a280badc9d5fa86",
     77: "8bb16779ff496598ee6ad8140c63f2338a505d8dc5d57a5ca2c0000824b60470",
+    78: "2195922b88e76b23c741e7aa888e3b388194a1f1f4e4b64b5293cfb10b5b87cb",
 }
 V60_PLATFORM = "deploy/platform"
 PLATFORM_INSTALLATIONS = f"{V60_PLATFORM}/installations.json"
@@ -339,6 +357,7 @@ PLATFORM_INSTALLATIONS_SHA256 = {
     75: "6efdc5ba474f540ea4c07fa7d34cbd098c233cd16b636bdc7d35f821eb82bdf6",
     76: "6efdc5ba474f540ea4c07fa7d34cbd098c233cd16b636bdc7d35f821eb82bdf6",
     77: "6efdc5ba474f540ea4c07fa7d34cbd098c233cd16b636bdc7d35f821eb82bdf6",
+    78: "ec1f8015f28798920f35ce3cf07d61f6a5132fd8309fab9e26214d2ad40b6598",
 }
 V60_HELPER_SHA256 = "4c3aa693d6bcf54a07d5e31f85a36729b14715a886a5845ac91e8a9df85ea0a0"
 V60_PLATFORM_CHARTS = {
@@ -465,6 +484,18 @@ V77_PLATFORM_CHARTS = {
     "deploy/platform/helm/iori-oci-publish-0.2.0.tgz": "2d4f849817b787fd2f4347ad1d5d4e08851ff7288c96bee3c746be9d0e53b051",
     UNIFIED_IORI_CHART: "fb21e1cba77cedb05b1691b3340e50688a859e3f7dcf24947cd39ce02230e902",
 }
+V78_PLATFORM_CHARTS = {
+    **V77_PLATFORM_CHARTS,
+    "deploy/platform/helm/iori-openbao-0.2.0.tgz": "bd897df7d7966a973937d511ffdcfe07583a661ba1d362191cc4101b275a6566",
+    "deploy/platform/helm/iori-cnpg-0.2.0.tgz": "ff7d7048bdcfd5d2dc48bc293d361842bb745e172ead34d76d5103c772edec61",
+    "deploy/platform/helm/iori-zot-0.2.0.tgz": "efc0f785b227f75827bf0ad02c961520a238cb2cb5ae6a31007e528669df3cd1",
+    "deploy/platform/helm/iori-envoy-0.2.0.tgz": "8fada55953e575f13211e1d6ac53f6c7024fec3a5ef8431f33a621268f615792",
+    "deploy/platform/helm/iori-observability-0.2.0.tgz": "2499c5b3d2ac5c57db017b2c77059332ebf169049af40399ce34326eaf850625",
+    "deploy/platform/helm/iori-kyverno-0.2.0.tgz": "98025081311c5692e9a9de0958ba4896d148a099ddc0d72694ddb1e6774a8f5c",
+    "deploy/platform/helm/iori-kaname-0.2.0.tgz": "9df88b735a00a3cce607764890075309c11a1632076d3f5c7e20ce868f494021",
+    "deploy/platform/helm/iori-oci-publish-0.2.0.tgz": "24eb3b24e8685cba5e14144cbbd28c886dfbbab79ba05cd56778b5c5e3564866",
+    "deploy/platform/helm/iori-0.2.0.tgz": "225d75d4a6481a191a2401a79ff3c74085b1bda98a1375433148eb93d10957fb",
+}
 PLATFORM_CHARTS_SHA256 = {
     60: V60_PLATFORM_CHARTS,
     61: V61_PLATFORM_CHARTS,
@@ -484,6 +515,7 @@ PLATFORM_CHARTS_SHA256 = {
     75: V75_PLATFORM_CHARTS,
     76: V76_PLATFORM_CHARTS,
     77: V77_PLATFORM_CHARTS,
+    78: V78_PLATFORM_CHARTS,
 }
 V62_DATABASE_ORDER_SCOPE_SQL_SHA256 = {
     "scope_enrollment_grants.sql": "b9e0bb5f7c2b81a0d0f525016394b5ce2f84f33b90d86972cd331aa0036668dd",
@@ -521,6 +553,7 @@ DATABASE_ORDER_SCOPE_SQL_SHA256 = {
     75: V74_DATABASE_ORDER_SCOPE_SQL_SHA256,
     76: V74_DATABASE_ORDER_SCOPE_SQL_SHA256,
     77: V77_DATABASE_ORDER_SCOPE_SQL_SHA256,
+    78: V77_DATABASE_ORDER_SCOPE_SQL_SHA256,
 }
 V63_DATABASE_ORDER_WAL_SQL_SHA256 = {
     "schema.sql": "245719cf7592ff50264b9bf341173d15d06be501625e74f1499ea14133355e7d",
@@ -548,6 +581,7 @@ OPENBAO_BINDING_LEASE_SQL_SHA256 = {
     75: V65_OPENBAO_BINDING_LEASE_SQL_SHA256,
     76: V65_OPENBAO_BINDING_LEASE_SQL_SHA256,
     77: V65_OPENBAO_BINDING_LEASE_SQL_SHA256,
+    78: V65_OPENBAO_BINDING_LEASE_SQL_SHA256,
 }
 DATABASE_ORDER_SCOPE_PROVIDER_MIGRATION = "20261219010000_database_order_scope_provider.sql"
 DATABASE_ORDER_SCOPE_PROVIDER_MIGRATION_SHA256 = "32c76dda98539a5764febcd0afb7b5dbae0b1bb39252c2c11168d239a19d2405"
@@ -557,6 +591,10 @@ ENVIRONMENT_RESERVATION_DELETION_MIGRATION = "20261220020000_environment_reserva
 ENVIRONMENT_RESERVATION_DELETION_MIGRATION_SHA256 = "e489d18eddc9ca517dbf46cd6f4ac868dd89a40998234f562533d55e7b3d796a"
 WORKLOAD_USAGE_MIGRATION = "20261220030000_workload_usage_observations.sql"
 WORKLOAD_USAGE_MIGRATION_SHA256 = "bbce9f7cb09a18319405166218fb05252ba2b878d44ebbb3e4347245ff7a667e"
+ENVIRONMENT_WITHDRAWAL_MIGRATION = "20261220040000_environment_withdrawal.sql"
+ENVIRONMENT_WITHDRAWAL_MIGRATION_SHA256 = "a1a651bdaea52d1f93c64e6f8546a54ede06b33407f77d4afaadd180e221c632"
+INSTALLATION_JOB_ASSIGNMENTS_MIGRATION = "20261220050000_installation_job_assignments.sql"
+INSTALLATION_JOB_ASSIGNMENTS_MIGRATION_SHA256 = "436dd7bd716835dd262921e2053f5a61bad6b5da324a052a0ab142831c913eec"
 V60_TRUST_MANAGER = ("quay.io/jetstack/trust-manager", "783afe31d39f122a811b96ac3aedab9f358488088df21622ae5b057b4a38b5c2")
 V60_HELM_ADDITIONS = (
     "deploy/iori/tests/trust_manager_fixture.py",
@@ -658,6 +696,12 @@ def verify_release_migration_tail(names, digest, version):
                  (WORKLOAD_USAGE_MIGRATION, WORKLOAD_USAGE_MIGRATION_SHA256, "workload usage observations"))
         missing = ("release requires the scope provider, reservation recovery, environment reservation deletion "
                    "and workload usage observations migrations in order")
+    if version >= 78:
+        pins += ((ENVIRONMENT_WITHDRAWAL_MIGRATION, ENVIRONMENT_WITHDRAWAL_MIGRATION_SHA256,
+                  "environment withdrawal"),
+                 (INSTALLATION_JOB_ASSIGNMENTS_MIGRATION, INSTALLATION_JOB_ASSIGNMENTS_MIGRATION_SHA256,
+                  "installation Job assignments"))
+        missing = "release requires the previous migration sequence followed by environment withdrawal and installation Job assignments"
     if tuple(names[-len(pins):]) != tuple(name for name, _, _ in pins):
         raise ValueError(missing)
     for name, expected, description in pins:
@@ -979,6 +1023,7 @@ V52_HELM_REMOVALS = (
     )),
 )
 KANAME_INSTALLATION_SHA256 = {
+    V78_KANAME_INSTALLATION: "45a91c86063ddc50a2d0a798c1111c252238e1e1b2d9c10062ed67acc62be02d",
     V75_KANAME_INSTALLATION: "9ce6cd1a0defd7c5058990c45ae037c8ebb5a02a279dfce96dc6f8cd5a6185de",
     V73_KANAME_INSTALLATION: "0a2d0b76d4c5dc99efe671c78193f2cac654c334e1f4b31690242e1948871089",
     V59_KANAME_INSTALLATION: "f598ac58d0250c84cacc2b153fcfa61832370f10707f3a64c668b5050cd624dd",
@@ -1307,6 +1352,8 @@ HELM_ASSETS = (
 
 
 def kaname_installation_for_version(version):
+    if version >= 78:
+        return V78_KANAME_INSTALLATION
     if version >= 75:
         return V75_KANAME_INSTALLATION
     if version >= 73:
@@ -1358,6 +1405,22 @@ V77_HELM_ADDITIONS = (
     "internal/dborderowner/scope_directory.sql",
     "internal/dborderowner/scope_provider.sql",
     "internal/dborderowner/scope_enrollment_grants.sql",
+)
+
+
+V78_HELM_ADDITIONS = (
+    "deploy/iori/templates/_job-storage.tpl",
+    "deploy/postgresql/20261205130000_job_ledger.sql",
+    "deploy/postgresql/20261205140000_job_outcomes.sql",
+    "deploy/postgresql/20261207020000_job_plans.sql",
+    "deploy/postgresql/20261213010000_job_issuance.sql",
+    "deploy/postgresql/20261213020000_job_fence_dispatch.sql",
+    "deploy/postgresql/20261213030000_job_pod_attempts.sql",
+    "deploy/postgresql/20261220060000_kind_job_activation.sql",
+    "deploy/postgresql/20261220070000_job_migration_leases.sql",
+    "deploy/postgresql/20261220080000_kind_job_native_issuance.sql",
+    "deploy/postgresql/20261220090000_kind_job_native_issuance_readback.sql",
+    "deploy/postgresql/20261220100000_kind_job_outcome_readback.sql",
 )
 
 
@@ -1413,6 +1476,8 @@ def helm_assets_for_version(version):
         assets += (DATABASE_ORDER_OPENBAO_GENERATION_SQL,)
     if version >= 77:
         assets += V77_HELM_ADDITIONS
+    if version >= 78:
+        assets += V78_HELM_ADDITIONS
     if version >= 53 and len(assets) != len(set(assets)):
         raise ValueError("duplicate release Helm asset")
     return assets
