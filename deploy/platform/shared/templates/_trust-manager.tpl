@@ -74,6 +74,9 @@
       "openbao-server.ca.crt" (list "prt-envoy" "prt-iori" "prt-kaname" "prt-openbao") -}}
 {{- range $ns, $profile := $inventory -}}
   {{- $peers := $profile.peerTrust | default list -}}
+  {{- if and (eq $ns "prt-cnpg") (eq $selection "iori-database") -}}
+    {{- $peers = concat $peers (list "backend-servers" "proxy-client") -}}
+  {{- end -}}
   {{- if has $ns (list "prt-iori" "prt-kyverno") -}}
     {{- $peers = append $peers "zot-server" -}}
   {{- end -}}
@@ -103,6 +106,9 @@
       {{- $anchorConsumers := list "prt-openbao" -}}
       {{- if eq $issuer "iori-postgres" -}}
         {{- $anchorConsumers = list "prt-iori" "prt-openbao" -}}
+        {{- if eq $selection "iori-database" -}}
+          {{- $anchorConsumers = prepend $anchorConsumers "prt-cnpg" -}}
+        {{- end -}}
       {{- end -}}
       {{- $_ := set $targets (printf "%s.anchor.crt" $issuer) $anchorConsumers -}}
     {{- end -}}

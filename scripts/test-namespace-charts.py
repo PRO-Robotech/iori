@@ -1018,6 +1018,82 @@ class NamespaceChartTests(unittest.TestCase):
             "certificateProfile": "iori-database", "openBaoBindingLease": {"enabled": True},
         })
 
+    def test_cnpg_native_audit_pod_separates_event_receipt_and_capture(self):
+        values = {"cnpgNativeAudit": {
+            "enabled": True, "controlPlaneNode": "iori-control-plane", "apiserverCIDR": "172.18.0.2/32",
+            "lifecycleCIDR": "172.18.0.1/32", "qualificationGuardName": "iori-cnpg-qualify-" + "a" * 24,
+            "liveWebhookConfiguration": "iori-controller-native-create",
+            "orderPlan": {
+                "postgresImage": REGISTRY + "/postgresql:18.6-system-trixie@sha256:" + "e" * 64,
+                "storageClass": "standard", "storageGiB": 1, "cpuRequestMilli": 50, "cpuLimitMilli": 300,
+                "memoryRequestMiB": 64, "memoryLimitMiB": 256,
+            },
+        }}
+        name = "iori-cnpg-qualification-capture"
+        self.assertNotIn(("Deployment", name), self.render("cnpg"))
+        self.render("cnpg", values=values, error="requires the installed iori-database OpenBao certificate profile")
+        public = install_pki(self.server.documents, self.database_inventory)
+        public["metadata"]["annotations"]["iori.pro-robotech.io/certificate-profile"] = "iori-database"
+        docs = self.render("cnpg", values=values)
+        deployment = docs["Deployment", name]["spec"]
+        self.assertEqual(deployment["strategy"], {"type": "Recreate"})
+        self.assertEqual(deployment["replicas"], 1)
+        pod = deployment["template"]["spec"]
+        container, = pod["containers"]
+        self.assertEqual(container["args"], ["cnpg-audit-cut", "--config", "/var/run/iori/cnpg-native-audit/config/authority.json"])
+        self.assertEqual(container["readinessProbe"]["httpGet"], {"path": "/readyz", "port": "ops"})
+        self.assertFalse(pod["automountServiceAccountToken"])
+        self.assertNotIn("hostNetwork", pod)
+        self.assertEqual(container["securityContext"], {"allowPrivilegeEscalation": False, "readOnlyRootFilesystem": True,
+                                                         "capabilities": {"drop": ["ALL"]}})
+        mounts = {mount["name"]: mount for mount in container["volumeMounts"]}
+        self.assertTrue(all(mount["readOnly"] for mount in mounts.values()))
+        self.assertEqual(mounts["audit-events"]["mountPath"], "/var/log/iori-cnpg-audit/private")
+        volumes = {volume["name"]: volume for volume in pod["volumes"]}
+        self.assertEqual(volumes["audit-events"]["hostPath"], {"path": mounts["audit-events"]["mountPath"], "type": "Directory"})
+        secrets = {source["secret"]["name"] for source in volumes["tls"]["projected"]["sources"] if "secret" in source}
+        self.assertNotIn("tls-iori-cnpg-audit-events-client", secrets)
+        self.assertNotIn("tls-iori-cnpg-audit-lifecycle-client", secrets)
+        for source in volumes["qualification"]["projected"]["sources"]:
+            spec, = source.values()
+            self.assertEqual(spec.get("optional", False), spec["name"] != "iori-cnpg-qualification-sql")
+        service = docs["Service", name]["spec"]
+        self.assertEqual(service["clusterIP"], "10.96.0.49")
+        self.assertEqual({port["port"] for port in service["ports"]}, {18447, 18448, 18449})
+        ingress = docs["NetworkPolicy", name]["spec"]["ingress"]
+        self.assertEqual([rule["from"] for rule in ingress[1:]], [
+            [{"ipBlock": {"cidr": values["cnpgNativeAudit"][lane]}}] for lane in ("lifecycleCIDR", "apiserverCIDR")
+        ])
+        for role in ("Role", "ClusterRole"):
+            rules = docs[role, "iori-cnpg-qualification-profile-reader"]["rules"]
+            self.assertTrue(all(rule.get("resourceNames") and rule["verbs"] == ["get"] for rule in rules))
+        profile = docs["ConfigMap", "iori-cnpg-qualification-profile"]
+        self.assertTrue(profile["immutable"])
+        self.assertEqual(set(profile["data"]), {"installation-profile.json"})
+        settings = json.loads(profile["data"]["installation-profile.json"])
+        self.assertEqual(settings, {
+            "OperatorImage": docs["Deployment", "cnpg"]["spec"]["template"]["spec"]["containers"][0]["image"],
+            "PostgresImage": values["cnpgNativeAudit"]["orderPlan"]["postgresImage"], "StorageClass": "standard", "StorageGiB": 1,
+            "CPURequestMilli": 50, "CPULimitMilli": 300, "MemoryRequestMiB": 64, "MemoryLimitMiB": 256,
+        })
+        self.assertFalse(any(kind == "Job" for kind, _ in docs))
+        for cert in ("iori-cnpg-audit-events-client", "iori-cnpg-audit-lifecycle-client", "iori-cnpg-qualification-wal-client"):
+            spec = docs["Certificate", "tls-" + cert]["spec"]
+            self.assertEqual(spec["secretName"], "tls-" + cert)
+            self.assertEqual(spec["privateKey"]["rotationPolicy"], "Never")
+
+        fixture_dir = SOURCE / "deploy/database-qualification/kind-audit-webhook"
+        patch = yaml.safe_load((fixture_dir / "apiserver.yaml").read_text())["apiServer"]
+        flags = {item["name"]: item["value"] for item in patch["extraArgs"]}
+        for backend in ("log", "webhook"):
+            self.assertEqual(flags[f"audit-{backend}-mode"], "blocking-strict")
+            self.assertEqual(flags[f"audit-{backend}-truncate-enabled"], "false")
+        kubeconfig = yaml.safe_load((fixture_dir / "kubeconfig.yaml").read_text())
+        cluster, = [data["cluster"] for data in kubeconfig["clusters"]]
+        self.assertEqual(cluster["server"], "https://10.96.0.49:18449/internal/iori/v1/cnpg-native-audit-events")
+        self.assertEqual(cluster["tls-server-name"], name + ".prt-cnpg.svc.cluster.local")
+        self.assertNotIn("insecure-skip-tls-verify", cluster)
+
     def test_iori_cnpg_capture_joins_the_published_database_policy_and_wal(self):
         values = self.iori_inputs()
         baseline = self.render_database_qualification(values)

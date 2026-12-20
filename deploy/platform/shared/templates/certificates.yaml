@@ -4,6 +4,13 @@
 {{- if not (and (ne $namespace "prt-openbao") $profile) -}}
   {{- fail "bao-certificates requires an inventoried downstream namespace" -}}
 {{- end -}}
+{{- if and (eq $namespace "prt-cnpg") (.Values.cnpgNativeAudit | default dict).enabled -}}
+  {{- $auditRoles := .Files.Get "files/audit-certificates.yaml" | fromYaml -}}
+  {{- if or (empty $auditRoles) $auditRoles.Error -}}
+    {{- fail "cnpgNativeAudit requires its installed certificate role inventory" -}}
+  {{- end -}}
+  {{- $profile = mergeOverwrite (deepCopy $profile) (dict "certificates" $auditRoles) -}}
+{{- end -}}
 {{- $selection := .Values.certificateProfile -}}
 {{- if not (and (kindIs "string" $selection) (has $selection (list "full" "iori-base" "iori-database"))) -}}
   {{- fail "bao-certificates.certificateProfile must be full or iori-base or iori-database" -}}

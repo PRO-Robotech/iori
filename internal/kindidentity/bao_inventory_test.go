@@ -42,8 +42,25 @@ func TestBaoChartMatchesSigningRoles(t *testing.T) {
 	if err := decoder.Decode(&inventory); err != nil {
 		t.Fatal(err)
 	}
+	auditFile, err := os.Open("../../deploy/platform/cnpg/files/audit-certificates.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer auditFile.Close()
+	var auditRoles map[string]certificate
+	decoder = yaml.NewDecoder(auditFile)
+	decoder.KnownFields(true)
+	if err := decoder.Decode(&auditRoles); err != nil {
+		t.Fatal(err)
+	}
+	for name, role := range auditRoles {
+		if _, already := inventory["prt-cnpg"].Certificates[name]; already || role.CertificateName != "tls-"+name {
+			t.Fatalf("unexpected CNPG audit certificate %s", name)
+		}
+		inventory["prt-cnpg"].Certificates[name] = role
+	}
 	names := map[string]bool{}
-	for _, role := range kindPKIRoles {
+	for _, role := range slices.Concat(kindPKIRoles[:], kindCNPGNativeAuditPKIRoles[:]) {
 		c, ok := inventory[role.namespace].Certificates[role.name]
 		if !ok || names[role.name] {
 			t.Fatalf("missing or duplicate signer %s/%s", role.namespace, role.name)
@@ -73,7 +90,8 @@ func TestBaoChartMatchesSigningRoles(t *testing.T) {
 		if c.Algorithm != algorithm {
 			t.Errorf("unexpected private key algorithm for %s", role.name)
 		}
-		if c.Persistent != (strings.HasPrefix(role.name, "d5-") || role.d5Pin || role.codeSigning || role.ed25519 || role.authority == "proxy-client" || role.authority == "projection-client" || role.name == "kaname-server" || role.name == "kaname-bootstrap-signer" || role.name == "openbao-server") {
+		_, epochPin := auditRoles[role.name]
+		if c.Persistent != (epochPin || strings.HasPrefix(role.name, "d5-") || role.d5Pin || role.codeSigning || role.ed25519 || role.authority == "proxy-client" || role.authority == "projection-client" || role.name == "kaname-server" || role.name == "kaname-bootstrap-signer" || role.name == "openbao-server") {
 			t.Errorf("unexpected key rotation policy for %s", role.name)
 		}
 		expectedSecret := map[string]string{

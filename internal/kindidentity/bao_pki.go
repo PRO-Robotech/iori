@@ -236,6 +236,7 @@ func (profile kindPKIProfile) roles() []kindPKIRole {
 	}
 	if profile == databaseKindPKIProfile {
 		roles = append(roles, databaseV2EndpointRoles[:]...)
+		roles = append(roles, kindCNPGNativeAuditPKIRoles[:]...)
 	}
 	return roles
 }

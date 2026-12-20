@@ -42,12 +42,22 @@ func TestIoriDatabaseCertificateProfile(t *testing.T) {
 	}
 	want = append(want, "prt-openbao/openbao-platform-database-client", "prt-openbao/openbao-platform-database-server",
 		"prt-openbao/openbao-native-audit-server")
+	for _, name := range kindCNPGNativeAuditTestRoles {
+		want = append(want, "prt-cnpg/"+name)
+	}
 	got := roles(databaseKindPKIProfile)
 	slices.Sort(got)
 	slices.Sort(want)
 	if !slices.Equal(got, want) {
 		t.Fatalf("database roles = %v, want %v", got, want)
 	}
+}
+
+var kindCNPGNativeAuditTestRoles = []string{
+	"iori-cnpg-audit-reader-server", "iori-cnpg-audit-lifecycle-server", "iori-cnpg-audit-events-server",
+	"iori-cnpg-audit-lifecycle-client", "iori-cnpg-audit-events-client", "iori-cnpg-audit-cut-signing",
+	"iori-cnpg-qualification-target-client", "iori-cnpg-qualification-wal-client", "iori-cnpg-qualification-postgres-client",
+	"iori-cnpg-qualification-directory-client", "iori-cnpg-qualification-capture-signing",
 }
 
 func TestUnifiedCertificateProfileSelection(t *testing.T) {
@@ -150,6 +160,9 @@ func TestIoriDatabaseFoundationAddsOnlyDatabaseRolesAndAuditAuthority(t *testing
 	}
 	for _, role := range databaseV2EndpointRoles {
 		audited = append(audited, "bao-"+role.name)
+	}
+	for _, name := range kindCNPGNativeAuditTestRoles {
+		audited = append(audited, "bao-"+name)
 	}
 	for i, request := range base {
 		if request.Path == "sys/policies/acl/openbao-platform-role-writer" {

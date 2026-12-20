@@ -372,10 +372,22 @@ func kindPKIProfileFixture(t *testing.T, pkiProfile kindPKIProfile) ([]kindPKITe
 		{"openbao-platform-database-server", "prt-openbao", "backend-servers", "", []string{"openbao-platform-controller.prt-openbao.svc.cluster.local"}, []string{"spiffe://iori-kind.local/owners/openbao-platform-database"}},
 		{"openbao-platform-database-client", "prt-openbao", "proxy-client", "", []string{}, []string{"spiffe://iori-kind.local/ns/prt-openbao/sa/openbao-platform-database"}},
 		{"openbao-native-audit-server", "prt-openbao", "backend-servers", "", []string{"openbao-native-audit.prt-openbao.svc.cluster.local"}, []string{"spiffe://iori-kind.local/owners/openbao-native-audit"}},
+		{"iori-cnpg-audit-reader-server", "prt-cnpg", "backend-servers", "", []string{"iori-cnpg-qualification-capture.prt-cnpg.svc.cluster.local"}, []string{"spiffe://iori-kind.local/owners/iori-cnpg-qualification-capture"}},
+		{"iori-cnpg-audit-lifecycle-server", "prt-cnpg", "backend-servers", "", []string{"iori-cnpg-qualification-capture.prt-cnpg.svc.cluster.local"}, []string{"spiffe://iori-kind.local/owners/iori-cnpg-audit-lifecycle"}},
+		{"iori-cnpg-audit-events-server", "prt-cnpg", "backend-servers", "", []string{"iori-cnpg-qualification-capture.prt-cnpg.svc.cluster.local"}, []string{"spiffe://iori-kind.local/owners/iori-cnpg-audit-events"}},
+		{"iori-cnpg-audit-lifecycle-client", "prt-cnpg", "proxy-client", "", []string{}, []string{"spiffe://iori-kind.local/control-plane/cnpg-audit-lifecycle"}},
+		{"iori-cnpg-audit-events-client", "prt-cnpg", "proxy-client", "", []string{}, []string{"spiffe://iori-kind.local/ns/kube-system/sa/kube-apiserver-audit-events"}},
+		{"iori-cnpg-qualification-target-client", "prt-cnpg", "candidate-client", "", []string{}, []string{"spiffe://iori-kind.local/ns/prt-cnpg/sa/iori-cnpg-qualification-capture"}},
+		{"iori-cnpg-qualification-wal-client", "prt-cnpg", "proxy-client", "", []string{}, []string{"spiffe://iori-kind.local/ns/prt-cnpg/sa/iori-cnpg-qualification-wal"}},
+		{"iori-cnpg-qualification-postgres-client", "prt-cnpg", "iori-postgres", "iori_database_qualification_capture", []string{}, []string{}},
+		{"iori-cnpg-qualification-directory-client", "prt-cnpg", "iori-postgres", "iori_database_qualification_capture_directory", []string{}, []string{}},
+		{"iori-cnpg-audit-cut-signing", "prt-cnpg", "iori-signing", "iori-cnpg-audit-cut-signing", []string{}, []string{}},
+		{"iori-cnpg-qualification-capture-signing", "prt-cnpg", "iori-signing", "iori-cnpg-qualification-capture-signing", []string{}, []string{}},
 		{"", "", "d5-binding-client", "", nil, nil},
 		{"", "", "operator-client", "", nil, nil},
 	} {
-		if pkiProfile != databaseKindPKIProfile && (profile.name == "openbao-platform-database-server" || profile.name == "openbao-platform-database-client" ||
+		if pkiProfile != databaseKindPKIProfile && (slices.Contains(kindCNPGNativeAuditTestRoles, profile.name) ||
+			profile.name == "openbao-platform-database-server" || profile.name == "openbao-platform-database-client" ||
 			profile.name == "openbao-native-audit-server") {
 			continue
 		}
