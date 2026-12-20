@@ -19,7 +19,6 @@ import (
 	"github.com/PRO-Robotech/iori/internal/apiconfig"
 	"github.com/PRO-Robotech/iori/internal/apiserver"
 	"github.com/PRO-Robotech/iori/internal/kanamepublication"
-	"github.com/PRO-Robotech/iori/internal/kindbaotls"
 	"github.com/PRO-Robotech/iori/internal/kindidentity"
 	"github.com/PRO-Robotech/iori/internal/kindzottrust"
 	"github.com/PRO-Robotech/iori/internal/observationcollector"
@@ -29,7 +28,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/platformsecrets"
 )
 
-const usage = "usage: iori-adapter <proxy|registry|kubernetes|route-reference|database-reference|cnpg-audit-cut|openbao-audit-projection|postgres-wal|vault-projection-proof|managed-https-issuer|openbao-binding-lease|openbao-binding-enrollment|openbao-user|openbao-workload|workload-delivery|portal-enroll|controller-enroll|kind-key-projection|kind-publisher> --config PATH | iori-adapter <install-openbao-hook|openbao-post-start|install-kaname-hook|kaname-migrate|public-gateway|gateway-oauth|observation-query|observation-collector> | iori-adapter <openbao-platform-controller|openbao-authorization-controller|wait-openbao-vault-enrollment|prepare-gateway> KUBERNETES_ORIGIN | iori-adapter openbao-tls prepare|maintain | iori-adapter kaname-publication-<database|catalog|receipt> PHASE | iori-adapter <wait-platform-key-consumer|initialize-platform-keys> NAMESPACE | iori-adapter verify-bao-certificates NAMESPACE [iori-base ROLE_SHA256] | iori-adapter kind-zot-trust sync|ready | iori-adapter kaname-serve serve | iori-adapter " + kindServiceCheckSyntax
+const usage = "usage: iori-adapter <proxy|registry|kubernetes|route-reference|database-reference|cnpg-audit-cut|openbao-audit-projection|postgres-wal|vault-projection-proof|managed-https-issuer|openbao-binding-lease|openbao-binding-enrollment|openbao-user|openbao-workload|workload-delivery|portal-enroll|controller-enroll|kind-publisher> --config PATH | iori-adapter <install-openbao-hook|openbao-post-start|install-kaname-hook|kaname-migrate|public-gateway|gateway-oauth|observation-query|observation-collector> | iori-adapter <openbao-platform-controller|openbao-authorization-controller|wait-openbao-vault-enrollment|prepare-gateway> KUBERNETES_ORIGIN | iori-adapter openbao-tls prepare|maintain | iori-adapter kaname-publication-<database|catalog|receipt> PHASE | iori-adapter <wait-platform-key-consumer|initialize-platform-keys> NAMESPACE | iori-adapter kind-zot-trust sync|ready | iori-adapter kaname-serve serve | iori-adapter " + kindServiceCheckSyntax
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -141,15 +140,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		}
 		return 0
 	}
-	if mode == "verify-bao-certificates" || mode == "wait-platform-key-consumer" || mode == "initialize-platform-keys" {
+	if mode == "wait-platform-key-consumer" || mode == "initialize-platform-keys" {
 		modeUsage := "usage: iori-adapter " + mode + " NAMESPACE"
-		profile, rolesSHA256 := "", ""
-		if mode == "verify-bao-certificates" {
-			modeUsage += " [iori-base ROLE_SHA256]"
-			if len(args) == 4 {
-				profile, rolesSHA256 = args[2], args[3]
-			}
-		}
 		var origin *string
 		if mode == "wait-platform-key-consumer" {
 			modeUsage += " [KUBERNETES_ORIGIN]"
@@ -157,7 +149,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 				origin = &args[2]
 			}
 		}
-		if len(args) != 2 && origin == nil && !(mode == "verify-bao-certificates" && len(args) == 4) {
+		if len(args) != 2 && origin == nil {
 			fmt.Fprintln(stderr, modeUsage)
 			return 2
 		}
@@ -169,11 +161,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			err = kindidentity.WaitForPlatformKeyConsumer(attempt, args[1], origin)
 		case "initialize-platform-keys":
 			err = kindidentity.InitializePlatformKeys(attempt, args[1])
-		default:
-			err = kindidentity.VerifyBaoCertificates(attempt, args[1], profile, rolesSHA256)
-			if err == nil && args[1] == "prt-openbao" {
-				err = kindbaotls.Verify(attempt)
-			}
+
 		}
 		if err != nil {
 			fmt.Fprintln(stderr, err)
@@ -287,7 +275,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			open = proxyOpener(apiconfig.OpenOpenBaoBindingLeaseOwner)
 		case "openbao-audit-projection":
 			open = apiconfig.OpenNativeOpenBaoAuditProjection
-		case "proxy", "cnpg-audit-cut", "portal-enroll", "controller-enroll", "openbao-binding-enrollment", "kind-key-projection", "kind-publisher":
+		case "proxy", "cnpg-audit-cut", "portal-enroll", "controller-enroll", "openbao-binding-enrollment", "kind-publisher":
 		default:
 			fmt.Fprintln(stderr, usage)
 			return 2
@@ -340,13 +328,6 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 	if mode == "kind-publisher" {
 		if err := runKindPublisher(ctx, *path); err != nil {
-			fmt.Fprintln(stderr, err)
-			return 1
-		}
-		return 0
-	}
-	if mode == "kind-key-projection" {
-		if err := projectKindKeys(ctx, *path); err != nil {
 			fmt.Fprintln(stderr, err)
 			return 1
 		}

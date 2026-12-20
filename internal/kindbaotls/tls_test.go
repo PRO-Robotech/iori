@@ -61,19 +61,26 @@ func TestOpenBaoServingTLSHandoff(t *testing.T) {
 		tlsFixtureWrite(t, trust, "openbao-server.crt", certPEM(leaf))
 		return leaf
 	}
+	verifyServing := func() error {
+		chain, err := os.ReadFile(filepath.Join(trust, "openbao-server.crt"))
+		if err != nil {
+			return err
+		}
+		return kindidentity.VerifyOpenBaoServing(t.Context(), listener.URL, time.Now(), chain, certPEM(issuer), certPEM(root))
+	}
 	first := issue(5, now.Add(-time.Minute))
-	if err := verifyServing(t.Context(), listener.URL, trust); err == nil {
+	if err := verifyServing(); err == nil {
 		t.Fatal("accepted an issued file while the live listener used bootstrap TLS")
 	}
 	if err := refreshServing(issued, trust, active, now); err != nil {
 		t.Fatal(err)
 	}
 	assertActiveLeaf(t, active, first)
-	if err := verifyServing(t.Context(), listener.URL, trust); err != nil {
+	if err := verifyServing(); err != nil {
 		t.Fatal(err)
 	}
 	renewed := issue(6, now.Add(-time.Minute))
-	if err := verifyServing(t.Context(), listener.URL, trust); err == nil || !strings.Contains(err.Error(), "different serving certificate") {
+	if err := verifyServing(); err == nil || !strings.Contains(err.Error(), "different serving certificate") {
 		t.Fatalf("same-key renewal must be confirmed from the live leaf: %v", err)
 	}
 	restarted := filepath.Join(t.TempDir(), "tls.pem")

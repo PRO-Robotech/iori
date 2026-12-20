@@ -27,7 +27,6 @@ const (
 	certificatePublicationAPIVersion      = "cert-manager.io/v1"
 	certificatePublicationWriterNamespace = "prt-cert-manager"
 	certificatePublicationWriter          = "cert-manager"
-	certificatePublicationBootstrapTrust  = "/var/run/iori/openbao-bootstrap"
 )
 
 var (
@@ -60,9 +59,19 @@ var certificatePublications = [...]certificatePublicationGroup{
 	{"prt-iori", "iori"},
 }
 
-// ReconcileBaoCertificatePublications observes current cert-manager issuance
-// in the installed releases and seals their existing public records.
+// ReconcileOpenBaoServing gates the OpenBao release on its own live TLS
+// listener and endpoint pins, independently of later consumer releases.
+func ReconcileOpenBaoServing(ctx context.Context, kubernetesOrigin string) error {
+	return reconcileIssuedGroups(ctx, kubernetesOrigin, certificatePublications[:1])
+}
+
+// ReconcileBaoCertificatePublications observes cert-manager issuance for
+// consumer releases. These namespaces can be absent during initial install.
 func ReconcileBaoCertificatePublications(ctx context.Context, kubernetesOrigin string) error {
+	return reconcileIssuedGroups(ctx, kubernetesOrigin, certificatePublications[1:])
+}
+
+func reconcileIssuedGroups(ctx context.Context, kubernetesOrigin string, groups []certificatePublicationGroup) error {
 	profile, err := configuredKindPKIProfile()
 	if err != nil || ctx == nil {
 		return errors.New("invalid certificate publication configuration")
@@ -83,17 +92,20 @@ func ReconcileBaoCertificatePublications(ctx context.Context, kubernetesOrigin s
 	if err != nil {
 		return err
 	}
-	return api.reconcileCertificatePublications(ctx, profile, nativeJobs, now, anchors, func(name string) ([]byte, error) {
-		return readProjected(filepath.Join(certificatePublicationBootstrapTrust, name))
+	return api.reconcileCertificatePublications(ctx, groups, profile, nativeJobs, now, anchors, func(name string) ([]byte, error) {
+		return readProjected(filepath.Join(platformBootstrapDir, name))
 	})
 }
 
-func (api *kubernetesAPI) reconcileCertificatePublications(ctx context.Context, profile kindPKIProfile, nativeJobs bool,
+func (api *kubernetesAPI) reconcileCertificatePublications(ctx context.Context, groups []certificatePublicationGroup, profile kindPKIProfile, nativeJobs bool,
 	now time.Time, anchors map[string]string, readBootstrap func(string) ([]byte, error),
 ) error {
 	var problems []error
-	for _, group := range certificatePublications {
+	for _, group := range groups {
 		active, err := api.consumerCANamespaceActive(ctx, group.namespace)
+		if err == nil && !active && group.namespace == openBaoNamespace {
+			err = errCertificatePublicationPending
+		}
 		if err == nil && active {
 			err = api.reconcileCertificatePublication(ctx, group, profile, nativeJobs, now, anchors, readBootstrap)
 		}
@@ -158,7 +170,7 @@ func (api *kubernetesAPI) reconcileCertificatePublication(ctx context.Context, g
 		if err := verifyOpenBaoTransportAnchors(now, read); err != nil {
 			return err
 		}
-		if err := verifyCertificatePublicationServing(ctx, now, byFile["openbao-server.crt"], byFile["openbao-server.issuer.crt"], byFile["root.crt"]); err != nil {
+		if err := VerifyOpenBaoServing(ctx, platformLoginOrigin, now, byFile["openbao-server.crt"], byFile["openbao-server.issuer.crt"], byFile["root.crt"]); err != nil {
 			return err
 		}
 		if profile == databaseKindPKIProfile {
@@ -293,9 +305,9 @@ func validCertificatePublicationName(value string, max int) bool {
 	return len(value) <= max && certificatePublicationName.MatchString(value)
 }
 
-// Verify the serving process before sealing any immutable endpoint pin. A
+// VerifyOpenBaoServing checks the listener before sealing an endpoint pin. A
 // renewed CertificateRequest may be ready before the listener reloads it.
-func verifyCertificatePublicationServing(ctx context.Context, now time.Time, chain, issuer, root []byte) error {
+func VerifyOpenBaoServing(ctx context.Context, origin string, now time.Time, chain, issuer, root []byte) error {
 	leaf, err := OpenBaoServingCertificate(chain, issuer, root, now)
 	if err != nil {
 		return err
@@ -309,7 +321,7 @@ func verifyCertificatePublicationServing(ctx context.Context, now time.Time, cha
 	defer transport.CloseIdleConnections()
 	client := &http.Client{Transport: transport, Timeout: 3 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+OpenBaoServerName+":8200/v1/sys/health", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, origin+"/v1/sys/health", nil)
 	if err != nil {
 		return err
 	}
@@ -318,9 +330,11 @@ func verifyCertificatePublicationServing(ctx context.Context, now time.Time, cha
 		return errCertificatePublicationPending
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK || resp.TLS == nil || len(resp.TLS.PeerCertificates) == 0 ||
-		!leaf.Equal(resp.TLS.PeerCertificates[0]) {
+	if resp.StatusCode != http.StatusOK || resp.TLS == nil || len(resp.TLS.PeerCertificates) == 0 {
 		return errCertificatePublicationPending
+	}
+	if !leaf.Equal(resp.TLS.PeerCertificates[0]) {
+		return errors.Join(errCertificatePublicationPending, errors.New("OpenBao returned a different serving certificate"))
 	}
 	return ctx.Err()
 }

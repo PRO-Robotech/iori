@@ -196,7 +196,7 @@ class OpenBaoBootstrapTest(unittest.TestCase):
         role = docs["Role", "bao-certificates-tokenrequest"]
         self.assertEqual(role["rules"], [{
             "apiGroups": [""], "resources": ["serviceaccounts/token"], "verbs": ["create"],
-            "resourceNames": ["bao-openbao-server", "bao-managed-https-issuer-server"],
+            "resourceNames": ["bao-openbao-server", "bao-openbao-platform-to-kaname-postgres-client", "bao-managed-https-issuer-server"],
         }])
         self.assertEqual(docs["RoleBinding", "bao-certificates-tokenrequest"]["subjects"], [
             {"kind": "ServiceAccount", "name": "cert-manager", "namespace": "prt-cert-manager"},
@@ -223,35 +223,28 @@ class OpenBaoBootstrapTest(unittest.TestCase):
         self.assertIn("request.namespace == 'prt-openbao' && variables.name == 'openbao-serving-ca'", variables["destination"])
         self.assertEqual(variables["key"], "request.namespace == 'prt-kyverno' ? 'tls.crt' : 'ca.crt'")
         self.assertEqual(docs["ValidatingAdmissionPolicyBinding", "openbao-consumer-cas"]["spec"]["validationActions"], ["Deny"])
-        volumes = docs["Job", "bao-certificates-verify"]["spec"]["template"]["spec"]["volumes"]
-        sources = next(v["projected"]["sources"] for v in volumes if v["name"] == "certificates")
-        for kind, name, path in (("secret", ca, "openbao-transport.ca.crt"),
-                                 ("configMap", "trust-openbao-server", "openbao-server.issuer.crt")):
-            self.assertIn({kind: {"name": name, "items": [{"key": "ca.crt", "path": path}]}}, sources)
+        volumes = docs["Deployment", CONTROLLER]["spec"]["template"]["spec"]["volumes"]
+        sources = next(v["projected"]["sources"] for v in volumes if v["name"] == "openbao-bootstrap")
+        self.assertIn({"secret": {"name": ca, "optional": True,
+                                  "items": [{"key": "ca.crt", "path": "serving-issuer.crt"}]}}, sources)
         self.assertNotIn("tls.key", json.dumps(sources))
 
     def test_readiness_has_only_public_certificate_projections_and_named_reads(self):
         docs = self.render()
         for name in ("iori-kind-key-projection", "bao-certificates-verify"):
-            job = docs["Job", name]
-            self.assertEqual(job["metadata"]["annotations"]["helm.sh/hook"], "post-install")
-            pod = job["spec"]["template"]["spec"]
-            self.assertIs(pod["automountServiceAccountToken"], False)
-            for volume in pod["volumes"]:
-                for source in volume.get("projected", {}).get("sources", []):
-                    for item in source.get("secret", {}).get("items", []):
-                        self.assertIn(item["key"], {"ca.crt", "tls.crt"})
-        role = docs["Role", "iori-kind-key-projection"]
+            for kind in ("Job", "ServiceAccount", "Role", "RoleBinding", "NetworkPolicy"):
+                self.assertNotIn((kind, name), docs)
+        self.assertNotIn(("ConfigMap", "iori-kind-key-projection-config"), docs)
+        role = docs["Role", "openbao-bootstrap-certificate"]
         self.assertEqual(role["rules"], [{
             "apiGroups": ["cert-manager.io"], "resources": ["certificates"],
             "resourceNames": ["tls-openbao-bootstrap-server"], "verbs": ["get"],
         }])
-        cfg = docs["ConfigMap", "iori-kind-key-projection-config"]
-        self.assertEqual(json.loads(cfg["data"]["config.json"]), {
-            "version": 2, "apiServiceIp": "10.96.0.1", "namespace": NAMESPACE,
-        })
-        proof = docs["Job", "bao-certificates-verify"]["spec"]["template"]["spec"]
-        self.assertIn({"name": "IORI_OPENBAO_VERIFY_PUBLIC_TRUST", "value": "1"}, proof["containers"][0]["env"])
+        for name in ("openbao-bootstrap-certificate", "bao-certificate-publication"):
+            self.assertEqual(docs["RoleBinding", name]["subjects"], [
+                {"kind": "ServiceAccount", "name": CONTROLLER, "namespace": NAMESPACE}])
+            self.assertTrue(all(rule["verbs"] == ["get"] and "secrets" not in rule["resources"]
+                                for rule in docs["Role", name]["rules"]))
         controller = docs["Deployment", CONTROLLER]["spec"]["template"]["spec"]
         self.assertIs(controller["automountServiceAccountToken"], False)
         self.assertFalse([volume for volume in controller["volumes"] if "secret" in volume])
@@ -275,21 +268,21 @@ class OpenBaoBootstrapTest(unittest.TestCase):
         source["metadata"]["annotations"]["iori.pro-robotech.io/certificate-profile"] = "iori-database"
         docs = self.render("--set-string", "certificateProfile=iori-database",
                            "--set-string", "openbao.server.extraEnvironmentVars.IORI_CERTIFICATE_PROFILE=iori-database")
-        proof = docs["Job", "bao-certificates-verify"]["spec"]["template"]
-        policy = docs["NetworkPolicy", "openbao-database-v2-endpoints"]["spec"]
-        self.assertEqual(policy["podSelector"], {"matchLabels": proof["metadata"]["labels"]})
-        self.assertEqual(policy["policyTypes"], ["Ingress", "Egress"])
-        self.assertEqual(policy["ingress"], [])
+        self.assertNotIn(("NetworkPolicy", "openbao-database-v2-endpoints"), docs)
+        self.assertEqual(docs["RoleBinding", "openbao-database-v2-endpoints"]["subjects"], [
+            {"kind": "ServiceAccount", "name": CONTROLLER, "namespace": NAMESPACE}])
+        policy = docs["NetworkPolicy", CONTROLLER]["spec"]
         server = docs["NetworkPolicy", "openbao-iori-ingress"]["spec"]
-        self.assertIn({"podSelector": policy["podSelector"]}, server["ingress"][0]["from"])
+        self.assertEqual(policy["podSelector"]["matchLabels"]["app.kubernetes.io/name"], CONTROLLER)
+        self.assertIn({"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": NAMESPACE}},
+                       "podSelector": {"matchLabels": {"app.kubernetes.io/name": CONTROLLER}}},
+                      server["ingress"][0]["from"])
+        self.assertNotIn("bao-certificates-verify", json.dumps(server))
         self.assertEqual(server["ingress"][0]["ports"], [{"protocol": "TCP", "port": 8200}])
-        self.assertCountEqual(policy["egress"], [
-            {"to": [{"ipBlock": {"cidr": "172.18.0.2/32"}}], "ports": [{"protocol": "TCP", "port": 6443}]},
-            {"to": [{"podSelector": server["podSelector"]}], "ports": [{"protocol": "TCP", "port": 8200}]},
-            {"to": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "kube-system"}},
-                     "podSelector": {"matchLabels": {"k8s-app": "kube-dns"}}}],
-             "ports": [{"protocol": "UDP", "port": 53}, {"protocol": "TCP", "port": 53}]},
-        ])
+        self.assertIn({"to": [{"podSelector": server["podSelector"]}],
+                       "ports": [{"protocol": "TCP", "port": 8200}]}, policy["egress"])
+        self.assertIn({"to": [{"ipBlock": {"cidr": "172.18.0.2/32"}}],
+                       "ports": [{"protocol": "TCP", "port": 6443}]}, policy["egress"])
 
     def test_migration_reader_uses_a_rotating_client_only_in_the_database_job_profile(self):
         leaf = "openbao-platform-to-iori-postgres-client"
@@ -316,11 +309,11 @@ class OpenBaoBootstrapTest(unittest.TestCase):
         self.assertEqual(vault["path"], "pki-iori-postgres/sign/" + leaf)
         self.assertEqual(vault["auth"]["kubernetes"]["serviceAccountRef"], {"name": issuer})
         self.assertIn(issuer, docs["Role", "bao-certificates-tokenrequest"]["rules"][0]["resourceNames"])
-        check = docs["Job", "bao-certificates-verify"]["spec"]["template"]["spec"]
+        check = docs["Deployment", CONTROLLER]["spec"]["template"]["spec"]
         self.assertIn({"name": "IORI_NATIVE_JOBS", "value": "true"}, check["containers"][0]["env"])
-        files = next(v["projected"]["sources"] for v in check["volumes"] if v["name"] == "certificates")
-        self.assertEqual([v["secret"] for v in files if v.get("secret", {}).get("name") == secret], [
-            {"name": secret, "items": [{"key": "tls.crt", "path": leaf + ".crt"}]}])
+        plan = json.loads(docs["ConfigMap", "bao-certificate-publication"]["data"]["certificates.json"])
+        self.assertEqual(plan["certificates"][leaf], {"name": secret, "secretName": secret})
+        self.assertNotIn(("Job", "bao-certificates-verify"), docs)
 
     def test_database_jwts_are_projected_only_into_the_platform_controller(self):
         docs = self.render()
@@ -451,7 +444,8 @@ class OpenBaoBootstrapTest(unittest.TestCase):
             self.assertTrue(volumes["openbao-trust"]["configMap"]["optional"])
             self.assertTrue(all(projection["configMap"]["optional"] for projection in volumes["consumer-ca"]["projected"]["sources"]))
             self.assertEqual(volumes["openbao-bootstrap"]["projected"]["sources"], [
-                {"secret": {"name": "openbao-tls", "items": [{"key": "ca.crt", "path": "ca.crt"}]}},
+                {"secret": {"name": "openbao-tls", "items": [{"key": "ca.crt", "path": "ca.crt"},
+                                                                {"key": "tls.crt", "path": "bootstrap-server.crt"}]}},
                 {"secret": {"name": "iori-kind-openbao-ca", "optional": True, "items": [{"key": "tls.crt", "path": "bootstrap-issuer.crt"}]}},
                 {"secret": {"name": "openbao-serving-ca", "optional": True, "items": [{"key": "ca.crt", "path": "serving-issuer.crt"}]}},
             ])

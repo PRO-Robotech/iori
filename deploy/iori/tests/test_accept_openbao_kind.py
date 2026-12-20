@@ -320,10 +320,14 @@ class CertificateInventoryTest(unittest.TestCase):
     def test_system_inventory_has_one_extra_server_pair_in_prt_openbao(self):
         system = acceptance.verify_installed_certificates(self.items)
         leaves = [obj for obj in system if obj["kind"] == "Certificate"]
-        self.assertEqual(len(leaves), 64)
+        self.assertEqual(len(leaves), 65)
         self.assertEqual(sum(obj["metadata"]["namespace"] == "prt-iori" for obj in leaves), 37)
         self.assertEqual(sum(obj["metadata"]["namespace"] == "prt-kaname" for obj in leaves), 10)
-        self.assertEqual(sum(obj["metadata"]["namespace"] == "prt-openbao" for obj in leaves), 4)
+        self.assertEqual(sum(obj["metadata"]["namespace"] == "prt-openbao" for obj in leaves), 5)
+        reader, = [obj for obj in leaves if obj["metadata"]["name"] == "tls-openbao-platform-to-kaname-postgres-client"]
+        self.assertEqual(reader["metadata"]["namespace"], "prt-openbao")
+        self.assertEqual(reader["spec"]["commonName"], "kaname_publication_reader")
+        self.assertEqual(reader["spec"]["usages"], ["digital signature", "client auth"])
         name = "tls-iori-managed-https-issuer-server"
         leaf, = (obj for obj in leaves if obj["metadata"]["name"] == name)
         self.assertEqual(leaf["metadata"]["namespace"], "prt-openbao")
@@ -5301,9 +5305,9 @@ class AcceptanceInputTest(unittest.TestCase):
         ]
 
     def test_install_jobs_reject_failure_target_foreign_owner_and_partial_completion(self):
-        self.assertEqual(len(acceptance.INSTALL_JOBS), 7)
+        self.assertEqual(len(acceptance.INSTALL_JOBS), 4)
         self.assertEqual(len(acceptance.RELEASES), 11)
-        self.assertEqual(len({(ns, job) for ns, job, *_ in acceptance.INSTALL_JOBS}), 7)
+        self.assertEqual(len({(ns, job) for ns, job, *_ in acceptance.INSTALL_JOBS}), 4)
         for ns, _, owner, release, _ in acceptance.INSTALL_JOBS:
             self.assertEqual(owner, ns)
             self.assertEqual(acceptance.RELEASES[ns], (release,))

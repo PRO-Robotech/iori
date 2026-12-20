@@ -6,12 +6,10 @@ package kindbaotls
 
 import (
 	"bytes"
-	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
 	"errors"
-	"net/http"
 	"os"
 	"path/filepath"
 	"time"
@@ -24,8 +22,6 @@ const (
 	issuedDirectory    = "/var/run/iori/openbao-issued"
 	trustDirectory     = "/var/run/iori/openbao-pki"
 	activeBundle       = "/var/run/iori/openbao-listener/tls.pem"
-	proofDirectory     = "/var/run/iori/bao-certificates"
-	servingAddress     = "https://" + kindidentity.OpenBaoServerName + ":8200"
 	rootFile           = "root.crt"
 	issuerFile         = "openbao-server.issuer.crt"
 	healthPath         = "/v1/sys/health"
@@ -138,66 +134,6 @@ func stageBundle(active string, chain, key []byte) error {
 	}
 	if err := os.Rename(temporary, active); err != nil {
 		return errors.New("could not replace the OpenBao listener pair")
-	}
-	return nil
-}
-
-// Verify waits for the Service to present the exact mounted cert-manager leaf
-// under the platform root and to respond successfully to OpenBao health.
-func Verify(ctx context.Context) error {
-	ticker := time.NewTicker(time.Second)
-	defer ticker.Stop()
-	for {
-		err := verifyServing(ctx, servingAddress, proofDirectory)
-		if err == nil {
-			return nil
-		}
-		select {
-		case <-ctx.Done():
-			return errors.Join(errors.New("OpenBao live TLS was not confirmed"), err)
-		case <-ticker.C:
-		}
-	}
-}
-
-func verifyServing(ctx context.Context, address, trust string) error {
-	chain, err := os.ReadFile(filepath.Join(trust, "openbao-server.crt"))
-	if err != nil {
-		return errors.New("OpenBao serving certificate is unavailable")
-	}
-	root, issuer, err := readTrust(trust)
-	if err != nil {
-		return err
-	}
-	expected, err := kindidentity.OpenBaoServingCertificate(chain, issuer, root, time.Now())
-	if err != nil {
-		return err
-	}
-	pool, err := certificatePool(root)
-	if err != nil {
-		return err
-	}
-	transport := &http.Transport{
-		TLSClientConfig:   &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: pool, ServerName: kindidentity.OpenBaoServerName},
-		DisableKeepAlives: true,
-	}
-	defer transport.CloseIdleConnections()
-	client := &http.Client{Transport: transport, Timeout: 3 * time.Second,
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, address+healthPath, nil)
-	if err != nil {
-		return errors.New("invalid OpenBao Service health request")
-	}
-	response, err := client.Do(request)
-	if err != nil {
-		return errors.New("OpenBao health is unavailable under the platform TLS root")
-	}
-	defer response.Body.Close()
-	if response.TLS == nil || len(response.TLS.PeerCertificates) == 0 || !expected.Equal(response.TLS.PeerCertificates[0]) {
-		return errors.New("OpenBao Service presents a different serving certificate")
-	}
-	if response.StatusCode != http.StatusOK {
-		return errors.New("OpenBao is not yet unsealed and healthy")
 	}
 	return nil
 }

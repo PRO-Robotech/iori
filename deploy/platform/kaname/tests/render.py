@@ -162,7 +162,9 @@ data:
         self.assertIn(("Job", "bao-agent-keys"), docs)
         for kind in ("Job", "ServiceAccount", "Role", "RoleBinding"):
             self.assertNotIn((kind, "bao-cnpg-profile"), docs)
-        self.assertIn(("Job", "bao-certificates-verify"), docs)
+        self.assertNotIn(("Job", "bao-certificates-verify"), docs)
+        self.assertEqual(docs["RoleBinding", "bao-certificate-publication"]["subjects"], [
+            {"kind": "ServiceAccount", "name": "openbao-platform-controller", "namespace": "prt-openbao"}])
         for name in (IDENTITY, "bao-certificates-public", "kaname-server-public", RECEIPT):
             self.assertNotIn("data", docs["ConfigMap", name])
             # Helm's dry-run may check ownership of each rendered object once.

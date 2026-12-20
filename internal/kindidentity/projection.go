@@ -10,25 +10,17 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
-	"net/netip"
 	"path/filepath"
 	"slices"
 	"time"
 )
 
 const (
-	certificateDir           = "/var/run/iori/issued"
 	bootstrapCertificateName = "tls-openbao-bootstrap-server"
 	bootstrapCertificatePath = "/apis/cert-manager.io/v1/namespaces/prt-openbao/certificates/" + bootstrapCertificateName
 )
 
 var bootstrapDNS = []string{"openbao", "openbao.prt-openbao.svc", OpenBaoServerName}
-
-type ProjectionConfig struct {
-	Version      int    `json:"version"`
-	APIServiceIP string `json:"apiServiceIp"`
-	Namespace    string `json:"namespace"`
-}
 
 type projectedFiles map[string][]byte
 
@@ -61,30 +53,6 @@ type projectionSecret struct {
 	Type       string         `json:"type"`
 	Immutable  bool           `json:"immutable,omitempty"`
 	Data       projectedFiles `json:"data,omitempty"`
-}
-
-// ProjectKeys verifies the public OpenBao bootstrap certificates. The unified
-// release additionally reads the exact cert-manager Certificate's readiness.
-func ProjectKeys(ctx context.Context, cfg ProjectionConfig) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	addr, err := netip.ParseAddr(cfg.APIServiceIP)
-	if err != nil || !usableAPIAddress(addr) || addr.String() != cfg.APIServiceIP ||
-		(cfg.Version != 1 && cfg.Version != 2) || cfg.Namespace != openBaoNamespace {
-		return errors.New("invalid OpenBao bootstrap certificate configuration")
-	}
-	now := time.Now()
-	leaf, err := verifyBootstrapTLS(certificateDir, now)
-	if err != nil || cfg.Version == 1 {
-		return err
-	}
-	api, err := openAPI(cfg.APIServiceIP)
-	if err != nil {
-		return err
-	}
-	defer api.client.CloseIdleConnections()
-	return api.verifyBootstrapCertificate(ctx, leaf, now)
 }
 
 type bootstrapCertificate struct {
@@ -151,7 +119,7 @@ func sortedCopy(values []string) []string {
 }
 
 func verifyBootstrapTLS(dir string, now time.Time) (*x509.Certificate, error) {
-	ca, err := readCertificate(dir, "openbao-ca", now)
+	ca, err := readCertificate(dir, "bootstrap-issuer", now)
 	if err != nil {
 		return nil, err
 	}
@@ -159,7 +127,7 @@ func verifyBootstrapTLS(dir string, now time.Time) (*x509.Certificate, error) {
 		ca.KeyUsage&x509.KeyUsageCertSign == 0 {
 		return nil, errors.New("invalid OpenBao bootstrap authority")
 	}
-	server, err := readCertificate(dir, "openbao", now)
+	server, err := readCertificate(dir, "bootstrap-server", now)
 	if err != nil {
 		return nil, err
 	}

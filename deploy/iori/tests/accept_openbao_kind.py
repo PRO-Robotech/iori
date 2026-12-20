@@ -59,7 +59,6 @@ def installation_job(namespace, name, count=1):
 # post-install hooks separately and deletes their Pods as part of the hook policy.
 INSTALL_JOBS = (
     installation_job("prt-openbao", "openbao-authorization-controller"),
-    *(installation_job(ns, "bao-certificates-verify") for ns in ("prt-kaname", "prt-oci-publish", "prt-iori")),
     *(installation_job(namespace, "bao-agent-keys", 2)
       for namespace in ("prt-envoy", "prt-kaname", "prt-iori")),
 )
@@ -1423,10 +1422,10 @@ def web_probe_metrics(receipt, env, start, end, after):
 
 # Pin the public names, peers and signing roles. The local test derives this
 # digest from both packaged inventories. Installed acceptance needs no YAML parser.
-CERTIFICATE_BINDINGS_SHA256 = "299a39202fa2724f868d9f1762b940587906b9d18f6b803ce409088f19c3f519"
+CERTIFICATE_BINDINGS_SHA256 = "dac4082ae58c26e1a91903d44aa24b734ec43e48da44c884b7535921ac634e43"
 
 
-DATABASE_CERTIFICATE_BINDINGS_SHA256 = "b350ffc7b76345c7ec2b28766a8a9e4ba2abce003e553bdbb3ad0520adbc2885"
+DATABASE_CERTIFICATE_BINDINGS_SHA256 = "d09f5c1171ce4da26b8384116a802e0fc080cb6974342846bbf36748a71d1224"
 TENANT_DATABASE_ISSUER = ("prt-cnpg", "bao-iori-cnpg-tenant-server")
 
 
@@ -2457,10 +2456,10 @@ def verify_trust_manager_identity(pair):
 
 
 def verify_installed_certificates(items, managed=None, *, database=False):
-    counts = {"prt-iori": 37, "prt-kaname": 10, "prt-openbao": 4, "prt-envoy": 4,
+    counts = {"prt-iori": 37, "prt-kaname": 10, "prt-openbao": 5, "prt-envoy": 4,
               "prt-cnpg": 1, "prt-zot": 2, "prt-oci-publish": 2, "prt-observability": 2, "prt-kyverno": 2}
     if database:
-        counts.update({"prt-iori": 51, "prt-cnpg": 9, "prt-openbao": 8})
+        counts.update({"prt-iori": 51, "prt-cnpg": 9, "prt-openbao": 9})
     total = sum(counts.values())
     unbound = {TENANT_DATABASE_ISSUER} if database else set()
     expected_digest = DATABASE_CERTIFICATE_BINDINGS_SHA256 if database else CERTIFICATE_BINDINGS_SHA256

@@ -9,7 +9,10 @@ import (
 	"time"
 )
 
-const platformBootstrapCA = "/var/run/iori/openbao-bootstrap/ca.crt"
+const (
+	platformBootstrapDir = "/var/run/iori/openbao-bootstrap"
+	platformBootstrapCA  = platformBootstrapDir + "/ca.crt"
+)
 
 // ReconcileOpenBaoBootstrap owns initialisation and the first public PKI
 // publication. A controller restart checks the original storage and replays
@@ -30,6 +33,16 @@ func ReconcileOpenBaoBootstrap(ctx context.Context, kubernetesOrigin string) err
 	}
 	defer api.client.CloseIdleConnections()
 
+	// Confirm the cert-manager object and the mounted public pair before
+	// allowing the first sys/init. No bootstrap Job or Secret GET is needed.
+	now := time.Now()
+	leaf, err := verifyBootstrapTLS(platformBootstrapDir, now)
+	if err != nil {
+		return err
+	}
+	if err := api.verifyBootstrapCertificate(ctx, leaf, now); err != nil {
+		return err
+	}
 	source, err := api.readPublicTrust(ctx, trustManagerPublicMap)
 	if err != nil {
 		return err

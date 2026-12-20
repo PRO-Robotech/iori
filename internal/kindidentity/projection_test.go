@@ -56,7 +56,7 @@ func TestOpenBaoBootstrapReadsOnlyBoundPublicCertificates(t *testing.T) {
 	check := func(t *testing.T, caPEM, serverPEM []byte, ok bool) {
 		t.Helper()
 		dir := t.TempDir()
-		for name, data := range map[string][]byte{"openbao-ca.crt": caPEM, "openbao.crt": serverPEM} {
+		for name, data := range map[string][]byte{"bootstrap-issuer.crt": caPEM, "bootstrap-server.crt": serverPEM} {
 			if err := os.WriteFile(filepath.Join(dir, name), data, 0600); err != nil {
 				t.Fatal(err)
 			}
@@ -80,15 +80,6 @@ func TestOpenBaoBootstrapReadsOnlyBoundPublicCertificates(t *testing.T) {
 	check(t, root, issue(&client, serverKey, caKey), false)
 	leaf.DNSNames = leaf.DNSNames[1:]
 	check(t, root, issue(&leaf, serverKey, caKey), false)
-}
-
-func TestProjectionRejectsFormerSecretWriters(t *testing.T) {
-	for _, namespace := range []string{"prt-iori", "prt-kaname", "prt-envoy", "prt-zot", "prt-cnpg"} {
-		cfg := ProjectionConfig{Version: 1, APIServiceIP: "10.96.0.1", Namespace: namespace}
-		if err := ProjectKeys(t.Context(), cfg); err == nil || err.Error() != "invalid OpenBao bootstrap certificate configuration" {
-			t.Fatalf("expected refusal before file or API access for %s, got %v", namespace, err)
-		}
-	}
 }
 
 func TestUnifiedOpenBaoReadsOnlyTheCurrentBootstrapCertificate(t *testing.T) {

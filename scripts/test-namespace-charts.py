@@ -308,6 +308,11 @@ class NamespaceChartTests(unittest.TestCase):
             key = doc["kind"], meta["name"]
             check_named_ports(self, doc)
             expected_namespace = DATABASE_V2_PEER_NAMESPACES.get(key, item.namespace) if domain == "iori" else item.namespace
+            if domain == "openbao" and key in {
+                ("Role", "openbao-certificate-publication-issuer-readback"),
+                ("RoleBinding", "openbao-certificate-publication-issuer-readback"),
+            }:
+                expected_namespace = "prt-cert-manager"
             fence = managed and (values or {}).get("databaseOrder", {}).get("kindWriterFence") is True
             if fence and meta.get("namespace") == "prt-cnpg" and key in {
                 ("ConfigMap", "iori-cnpg-writer-fence-canary"), ("Role", "iori-cnpg-writer-fence"),
@@ -348,12 +353,9 @@ class NamespaceChartTests(unittest.TestCase):
                 expected = expected | audit
             self.assertEqual({name for kind, name in resources if kind == "Certificate"},
                              {c["certificateName"] for c in expected.values()})
-        verify = ("Job", "bao-certificates-verify")
-        if domain in CERTIFICATE_VERIFY_RELEASES:
-            self.assertIn(verify, resources)
-            self.assertNotIn("helm.sh/hook", resources[verify]["metadata"].get("annotations", {}))
-        elif domain != "openbao":
-            self.assertNotIn(verify, resources)
+        for name in ("bao-certificates-verify", "iori-kind-key-projection"):
+            for kind in ("Job", "ServiceAccount", "Role", "RoleBinding", "NetworkPolicy"):
+                self.assertNotIn((kind, name), resources)
         removed = {"bao-cnpg-profile", "bao-kyverno-profile",
                    *(f"iori-api-oauth-{purpose}" for purpose in ("primary", "registration", "vault"))}
         self.assertFalse({name for kind, name in resources if kind == "Job"} & removed)
@@ -365,7 +367,7 @@ class NamespaceChartTests(unittest.TestCase):
             inventory = {"full": self.full_inventory, "iori-database": self.database_inventory}.get(profile, self.inventory)
             self.assert_trust_target_writer(resources, item.namespace, inventory, cnpg_audit=profile == "iori-database")
             if domain in CERTIFICATE_VERIFY_RELEASES:
-                self.assert_verifier_ca_projections(resources[verify], item.namespace, inventory)
+                self.assert_certificate_publication(resources, item.namespace, inventory)
         jobs = {(name, doc["spec"].get("completions", 1)) for (kind, name), doc in resources.items()
                 if kind == "Job" and "helm.sh/hook" not in doc["metadata"].get("annotations", {})}
         expected_jobs = {(name, count) for ns, name, owner_ns, owner, count in acceptance.INSTALL_JOBS
@@ -376,17 +378,37 @@ class NamespaceChartTests(unittest.TestCase):
         self.assertEqual(jobs, expected_jobs, domain)
         return resources
 
-    def assert_verifier_ca_projections(self, job, namespace, inventory):
-        targets = {key: name for name, (key, consumers) in trust_bundle_plan(inventory).items()
-                   if namespace in consumers}
-        expected = [{"name": targets["root.crt"], "items": [{"key": "ca.crt", "path": "root.crt"}]}]
-        for role, cert in sorted(inventory[namespace]["certificates"].items()):
-            source = cert["authority"] + ".ca.crt"
-            key = source if source == KANAME_POSTGRES_CA else "ca.crt"
-            expected.append({"name": targets[source], "items": [{"key": key, "path": role + ".issuer.crt"}]})
-        volumes = job["spec"]["template"]["spec"]["volumes"]
-        projections = next(v for v in volumes if v["name"] == "certificates")["projected"]["sources"]
-        self.assertEqual([p["configMap"] for p in projections if "configMap" in p], expected)
+    def assert_certificate_publication(self, resources, namespace, inventory):
+        name = "bao-certificate-publication"
+        source = resources["ConfigMap", name]
+        self.assertIs(source["immutable"], True)
+        spec = json.loads(source["data"]["certificates.json"])
+        self.assertEqual(spec["version"], 1)
+        actual = spec["certificates"]
+        self.assertEqual(set(actual), set(inventory[namespace]["certificates"]))
+        for role, entry in actual.items():
+            cert = resources["Certificate", entry["name"]]["spec"]
+            self.assertEqual(cert["issuerRef"]["name"], "bao-" + role)
+            self.assertEqual(cert["secretName"], entry["secretName"])
+            self.assertEqual(entry["name"], inventory[namespace]["certificates"][role]["certificateName"])
+        rules = resources["Role", name]["rules"]
+        writable = {
+            "prt-kaname": {"bao-certificates-public", "kaname-server-public"},
+            "prt-iori": {"iori-certificates-public", "iori-projection-public"},
+            "prt-oci-publish": {"application-publisher-public"},
+        }[namespace]
+        if namespace == "prt-iori" and spec["profile"] != "iori-base":
+            writable.add("iori-d5-certificates-public")
+        writes, = [rule for rule in rules if rule["verbs"] != ["get"]]
+        self.assertEqual(writes["verbs"], ["get", "patch"])
+        self.assertEqual(writes["resources"], ["configmaps"])
+        self.assertEqual(writes["apiGroups"], [""])
+        self.assertCountEqual(writes["resourceNames"], writable)
+        self.assertTrue(all("secrets" not in rule["resources"] for rule in rules))
+        certificates, = [rule for rule in rules if rule["resources"] == ["certificates"]]
+        self.assertCountEqual(certificates["resourceNames"], [item["name"] for item in actual.values()])
+        self.assertEqual(resources["RoleBinding", name]["subjects"], [
+            {"kind": "ServiceAccount", "name": "openbao-platform-controller", "namespace": "prt-openbao"}])
 
     def assert_trust_target_writer(self, resources, namespace, inventory, *, cnpg_audit=False):
         plan = trust_bundle_plan(inventory, cnpg_audit=cnpg_audit)
@@ -733,9 +755,9 @@ class NamespaceChartTests(unittest.TestCase):
         self.assert_issued_certificates(docs, database_certificates)
         self.assertEqual(len(database_certificates), 51)
         self.assertEqual(docs[proxy]["spec"]["privateKey"]["rotationPolicy"], "Never")
-        verify, = docs["Job", "bao-certificates-verify"]["spec"]["template"]["spec"]["containers"]
-        self.assertEqual(verify["args"], ["verify-bao-certificates", "prt-iori", "iori-database",
-                                          sha256("\n".join(sorted(database_certificates)).encode()).hexdigest()])
+        certificate_plan = json.loads(docs["ConfigMap", "bao-certificate-publication"]["data"]["certificates.json"])
+        self.assertEqual(certificate_plan["profile"], "iori-database")
+        self.assertEqual(certificate_plan["rolesSha256"], sha256("\n".join(sorted(database_certificates)).encode()).hexdigest())
         # The opt-in adds a port to the installed private Service and does
         # not introduce Kubernetes permissions or provision more workloads.
         stable_kinds = {"Service", "Deployment", "Job", "Secret", "Role", "RoleBinding", "ClusterRole", "ClusterRoleBinding"}
@@ -1253,7 +1275,7 @@ class NamespaceChartTests(unittest.TestCase):
         self.assertEqual(cnpg["Role", clients]["rules"], [
             {"apiGroups": [""], "resources": ["configmaps"], "resourceNames": [clients], "verbs": ["get", "patch"]}])
         self.assertEqual(cnpg["RoleBinding", clients]["subjects"], [
-            {"kind": "ServiceAccount", "name": "bao-certificates-verify", "namespace": "prt-iori"}])
+            {"kind": "ServiceAccount", "name": "openbao-platform-controller", "namespace": "prt-openbao"}])
         actor_uid = "13651b25-4f9a-4735-bfd2-c5bd0e12e561"
         profile_uid = "13651b25-4f9a-4735-bfd2-c5bd0e12e563"
         profile_name = "iori-cnpg-qualification-profile"
@@ -1369,8 +1391,7 @@ class NamespaceChartTests(unittest.TestCase):
             secret: [{"key": "tls.crt", "path": f"{identity}.crt"}, {"key": "tls.key", "path": f"{identity}.key"}]
             for secret, _, identity in q_roles.values()
         })
-        verifier = docs["Job", "bao-certificates-verify"]["spec"]["template"]["spec"]
-        verified = applications.secret_sources(verifier, "certificates")
+        verified = json.loads(docs["ConfigMap", "bao-certificate-publication"]["data"]["certificates.json"])["certificates"]
         for role, (secret, common_name, _) in q_roles.items():
             issuer = "bao-" + role
             self.assertNotIn(("Certificate", secret), base)
@@ -1381,7 +1402,7 @@ class NamespaceChartTests(unittest.TestCase):
             request = docs["Issuer", issuer]["spec"]["vault"]
             self.assertEqual(request["path"], "pki-iori-postgres/sign/" + role)
             self.assertEqual(request["auth"]["kubernetes"]["serviceAccountRef"]["name"], issuer)
-            self.assertEqual(verified[secret], [{"key": "tls.crt", "path": role + ".crt"}])
+            self.assertEqual(verified[role], {"name": secret, "secretName": secret})
 
     def publish_database_endpoints(self):
         pins = {name + ".spki.sha256": sha256(name.encode()).hexdigest() for name in (
@@ -2337,7 +2358,7 @@ class NamespaceChartTests(unittest.TestCase):
             {"name": "native-audit", "port": 22443, "targetPort": 22443, "protocol": "TCP"},
         ])
         self.assert_rbac_binding(docs, "RoleBinding", "openbao-native-audit-client", "Role",
-                                 {"kind": "ServiceAccount", "name": "bao-certificates-verify", "namespace": "prt-iori"})
+                                 {"kind": "ServiceAccount", "name": "openbao-platform-controller", "namespace": "prt-openbao"})
         self.assertEqual(docs["Role", "openbao-native-audit-client"]["rules"], [
             {"apiGroups": [""], "resources": ["configmaps"], "resourceNames": ["openbao-native-audit-client"], "verbs": ["get", "patch"]},
         ])
@@ -2535,19 +2556,12 @@ class NamespaceChartTests(unittest.TestCase):
         bootstrap = docs["Issuer", "bao-openbao-server"]["spec"]["vault"]
         self.assertEqual(bootstrap["caBundleSecretRef"], {"name": "openbao-tls", "key": "ca.crt"})
 
-        verify = docs["Job", "bao-certificates-verify"]["spec"]["template"]["spec"]
-        projections = next(v for v in verify["volumes"] if v["name"] == "certificates")["projected"]["sources"]
-        ca_paths = {"openbao-server.issuer.crt", "openbao-transport.ca.crt"}
-        self.assertEqual([source for source in projections
-                          if any(item["path"] in ca_paths for ref in source.values() for item in ref.get("items", ()))], [
-            {"configMap": {"name": "trust-openbao-server",
-                           "items": [{"key": "ca.crt", "path": "openbao-server.issuer.crt"}]}},
-            {"secret": {"name": serving_ca, "items": [{"key": "ca.crt", "path": "openbao-transport.ca.crt"}]}},
-        ])
-        self.assertEqual([source["secret"] for source in projections
-                          if source.get("secret", {}).get("name") == "tls-openbao-server"], [
-            {"name": "tls-openbao-server", "items": [{"key": "tls.crt", "path": "openbao-server.crt"}]},
-        ])
+        bootstrap_sources = next(v for v in controller["volumes"] if v["name"] == "openbao-bootstrap")["projected"]["sources"]
+        self.assertIn({"secret": {"name": serving_ca, "optional": True,
+                                  "items": [{"key": "ca.crt", "path": "serving-issuer.crt"}]}}, bootstrap_sources)
+        self.assertNotIn("tls.key", json.dumps(bootstrap_sources))
+        targets = json.loads(docs["ConfigMap", "bao-certificate-publication"]["data"]["certificates.json"])["certificates"]
+        self.assertEqual(targets["openbao-server"], {"name": "tls-openbao-server", "secretName": "tls-openbao-server"})
         guard = docs["ValidatingAdmissionPolicy", "iori-public-trust"]["spec"]
         self.assertEqual(guard["failurePolicy"], "Fail")
         self.assertEqual(docs["ValidatingAdmissionPolicyBinding", "iori-public-trust"]["spec"],

@@ -109,6 +109,9 @@ func runBaoController(ctx context.Context, origin string, log io.Writer) error {
 	if reconcileDatabase != nil {
 		start("OpenBao database controller", 5*time.Second, reconcileDatabase)
 	}
+	start("Consumer certificates", baoAuditPeriod, func(ctx context.Context) error {
+		return kindidentity.ReconcileBaoCertificatePublications(ctx, origin)
+	})
 	start("Kaname federation", baoAuditPeriod, func(ctx context.Context) error {
 		return kindidentity.ReconcileKanameFederation(ctx, origin)
 	})
@@ -146,6 +149,9 @@ func runBaoController(ctx context.Context, origin string, log io.Writer) error {
 					return err
 				}
 				if err := kindidentity.ReconcileConsumerCAs(attempt, origin); err != nil {
+					return err
+				}
+				if err := kindidentity.ReconcileOpenBaoServing(attempt, origin); err != nil {
 					return err
 				}
 				return kindidentity.ReconcileNativeJobSigningPublication(attempt, origin)
