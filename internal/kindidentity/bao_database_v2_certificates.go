@@ -33,6 +33,7 @@ func (profile kindPKIProfile) installationRoles(nativeJobs bool) []kindPKIRole {
 	roles := profile.roles()
 	if profile == databaseKindPKIProfile && nativeJobs {
 		roles = append(roles, migrationIssuerPostgres)
+		roles = append(roles, cnpgMigrationClientIssuers[:]...)
 	}
 	return roles
 }

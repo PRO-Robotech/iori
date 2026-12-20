@@ -48,15 +48,16 @@ func (r *CNPGQualificationProfileReader) ConfirmTenantTLSGuards(ctx context.Cont
 		if err != nil {
 			return err
 		}
+		migrating := r.config.Migration != nil && guard.migrationDigest != ""
 		for _, obj := range []qualificationObservation{observed, bound} {
 			m := obj.Metadata
-			if seen[m.UID] || m.Generation != 1 || m.ResourceVersion == "0" || len(obj.Material) != 1 ||
+			if seen[m.UID] || m.Generation < 1 || (!migrating && m.Generation != 1) || m.ResourceVersion == "0" || len(obj.Material) != 1 ||
 				!qualificationHelmObject(obj, guard.release, "prt-"+guard.release) {
 				return dborderowner.ErrDenied
 			}
 			seen[m.UID] = true
 		}
-		if !guard.matches(observed, bound, r.config.Namespace.NamespaceUID, ca.TLSSecretWriter.UID) {
+		if !guard.matches(observed, bound, r.config.Namespace.NamespaceUID, ca.TLSSecretWriter.UID, migrating) {
 			return dborderowner.ErrDenied
 		}
 	}
@@ -66,18 +67,21 @@ func (r *CNPGQualificationProfileReader) ConfirmTenantTLSGuards(ctx context.Cont
 	return nil
 }
 
-type tenantTLSGuard struct{ name, release, digest string }
+type tenantTLSGuard struct{ name, release, digest, migrationDigest string }
 
 // The profile reader canonicalizes each entire Kubernetes response before
 // extracting the spec. Only the two per-installation UIDs may differ here.
 var tenantTLSGuards = [...]tenantTLSGuard{
-	{"openbao-consumer-cas", "openbao", "6a78d2d89fab371ef4a6c009c9e5456f61a8e272928f3e5deed316e21ef46826"},
-	{"iori-cnpg-tenant-certificates", "iori", "ef256e136fb759be4c590095555507087c0a485721b500dca1c2a4b220384703"},
-	{"iori-cnpg-tenant-certificaterequests", "iori", "fd4e8af4319c644a3ff59b1567d677a0848cc936ea724fd4c70abb14bfdca038"},
-	{"iori-cnpg-tenant-secrets", "iori", "238639abae51e77e643b11ce7fdf2e1adc0071e8d81b26508bab71e41e704246"},
+	{"openbao-consumer-cas", "openbao", "6a78d2d89fab371ef4a6c009c9e5456f61a8e272928f3e5deed316e21ef46826", ""},
+	{"iori-cnpg-tenant-certificates", "iori", "ef256e136fb759be4c590095555507087c0a485721b500dca1c2a4b220384703",
+		"690c86b37979fa141a9476b05ec53d2b40427ba7727a13a0c9ec793d01bf5a58"},
+	{"iori-cnpg-tenant-certificaterequests", "iori", "fd4e8af4319c644a3ff59b1567d677a0848cc936ea724fd4c70abb14bfdca038",
+		"dcd641e478e1aa7db9d54ad4e6589249bb228bf70e1e2df173c83cb8811ec3cc"},
+	{"iori-cnpg-tenant-secrets", "iori", "238639abae51e77e643b11ce7fdf2e1adc0071e8d81b26508bab71e41e704246",
+		"10f2710ef9cfef25f8202d75709df58c7505d3cd2c841de4aec91fdae4b9d05e"},
 }
 
-func (g tenantTLSGuard) matches(policy, binding qualificationObservation, nsUID, writerUID string) bool {
+func (g tenantTLSGuard) matches(policy, binding qualificationObservation, nsUID, writerUID string, migration bool) bool {
 	var status struct {
 		ObservedGeneration int64
 		TypeChecking       *struct{ ExpressionWarnings []json.RawMessage }
@@ -96,5 +100,9 @@ func (g tenantTLSGuard) matches(policy, binding qualificationObservation, nsUID,
 	}
 	raw = strings.NewReplacer(nsUID, "__NAMESPACE_UID__", writerUID, "__TLS_WRITER_UID__").Replace(raw)
 	hash := sha256.Sum256([]byte(raw))
-	return hex.EncodeToString(hash[:]) == g.digest
+	expected := g.digest
+	if migration {
+		expected = g.migrationDigest
+	}
+	return hex.EncodeToString(hash[:]) == expected
 }

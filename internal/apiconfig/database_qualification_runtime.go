@@ -109,11 +109,17 @@ func (r AssignmentDatabaseQualificationReadConfig) open(ctx context.Context, ord
 		return nil, nil, dborderowner.ErrDenied
 	}
 	plan := dbordereffect.CNPGOrderPlanConfig{Profile: profile, ApprovedDirectory: r.CNPG.file.ApprovedDirectory, ApprovalKey: r.CNPG.approvalKey}
-	if profile.MigrationBootstrap && r.Migration != nil {
-		plan.ReadMigration, err = profiles.MigrationReader(*r.Migration)
+	if profile.MigrationBootstrap {
+		if r.Migration != nil {
+			plan.ReadMigration, err = profiles.MigrationReader(*r.Migration)
+		} else {
+			plan.ReadMigration, err = r.CNPG.migrationObservation(profiles)
+		}
 		if err != nil {
 			return nil, nil, err
 		}
+	} else if r.Migration != nil {
+		return nil, nil, dborderowner.ErrDenied
 	}
 	renderer, err := dbordereffect.NewCNPGOrderPlanRenderer(plan)
 	if err != nil {

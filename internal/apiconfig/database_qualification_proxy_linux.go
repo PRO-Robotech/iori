@@ -66,7 +66,7 @@ func (p databaseQualificationIssuerEnrollment) mount(server *http.Server, o *nat
 		return dborderowner.ErrDenied
 	}
 	if cnpg.file.Kubernetes.ServerCA != nil {
-		cnpg.serverCertificate, err = newAssignmentCNPGServerMetadataClient(transport)
+		err = cnpg.bindRemoteCertificateMetadata(transport)
 		if err != nil {
 			return err
 		}

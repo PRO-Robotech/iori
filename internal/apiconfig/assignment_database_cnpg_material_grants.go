@@ -28,6 +28,9 @@ import (
 const (
 	cnpgMaterialTLSGrant        = "tls-read"
 	cnpgMaterialBindingGrant    = "material-read"
+	cnpgMaterialReplicaGrant    = "replica-read"
+	cnpgMaterialBrokerGrant     = "broker-read"
+	cnpgMaterialMigrationGrant  = "migration-read"
 	cnpgMaterialGrantRBAC       = "rbac.authorization.k8s.io"
 	cnpgMaterialGrantAPIVersion = cnpgMaterialGrantRBAC + "/v1"
 	cnpgMaterialGrantSA         = dbordereffect.CNPGQualificationActorName
@@ -43,6 +46,7 @@ type cnpgMaterialGrants struct {
 	credentials  func(context.Context) (string, error)
 	reader       dbordereffect.WriterIdentity
 	namespaceUID string
+	migration    bool
 	slots        [64]chan struct{}
 }
 
@@ -110,8 +114,8 @@ func newCNPGMaterialGrants(cnpg *AssignmentDatabaseCNPG, tokenFile string) (*cnp
 		return nil, err
 	}
 	manager := &cnpgMaterialGrants{origin: kube.Origin, credentials: effectTokenFile(tokenFile, true), reader: cnpg.qualificationActor(),
-		namespaceUID: kube.NamespaceUID,
-		client:       &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
+		namespaceUID: kube.NamespaceUID, migration: cnpg.file.Migration != nil,
+		client: &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
 	for i := range manager.slots {
 		manager.slots[i] = make(chan struct{}, 1)
 	}
@@ -124,7 +128,8 @@ func newCNPGMaterialGrants(cnpg *AssignmentDatabaseCNPG, tokenFile string) (*cnp
 func (m *cnpgMaterialGrants) withOrder(ctx context.Context, order dborderowner.EffectOrder, ns dbordereffect.NamespaceTarget,
 	purpose string, read func(context.Context) error,
 ) (err error) {
-	if m == nil || ctx == nil || read == nil || ns.Namespace != "prt-cnpg" || ns.NamespaceUID != m.namespaceUID {
+	if m == nil || ctx == nil || read == nil || ns.Namespace != "prt-cnpg" || ns.NamespaceUID != m.namespaceUID ||
+		(!m.migration && purpose != cnpgMaterialTLSGrant && purpose != cnpgMaterialBindingGrant) {
 		return dborderowner.ErrInvalid
 	}
 	target, err := dbordereffect.CNPGMaterialTargetForOrder(ns, order)
@@ -139,7 +144,7 @@ func (m *cnpgMaterialGrants) withOrder(ctx context.Context, order dborderowner.E
 	if err != nil {
 		return err
 	}
-	slot := m.slots[int(sha256.Sum256([]byte(role.Metadata.Name))[0])%len(m.slots)]
+	slot := m.slots[int(sha256.Sum256([]byte(target.ClusterName))[0])%len(m.slots)]
 	select {
 	case slot <- struct{}{}:
 		defer func() { <-slot }()
@@ -200,12 +205,20 @@ func cnpgMaterialGrantObjects(namespace, purpose string, target dbordereffect.CN
 	switch purpose {
 	case cnpgMaterialTLSGrant:
 		rules = []cnpgMaterialGrantRule{rule("", "secrets", target.ClusterName+"-server-tls")}
-	case cnpgMaterialBindingGrant:
+	case cnpgMaterialReplicaGrant:
+		rules = []cnpgMaterialGrantRule{rule("", "secrets", target.ClusterName+"-replication-tls")}
+	case cnpgMaterialBrokerGrant:
+		rules = []cnpgMaterialGrantRule{rule("", "secrets", target.ClusterName+"-migration-broker-tls")}
+	case cnpgMaterialBindingGrant, cnpgMaterialMigrationGrant:
+		secret := target.RuntimeRoleName + "-password"
+		if purpose == cnpgMaterialMigrationGrant {
+			secret = target.ClusterName + "-migration-broker-tls"
+		}
 		rules = []cnpgMaterialGrantRule{
 			rule("postgresql.cnpg.io", "clusters", target.ClusterName),
 			rule("postgresql.cnpg.io", "databases", target.DatabaseName),
 			rule("postgresql.cnpg.io", "databaseroles", target.RuntimeRoleName),
-			rule("", "secrets", target.RuntimeRoleName+"-password"),
+			rule("", "secrets", secret),
 		}
 	default:
 		return empty, empty, dborderowner.ErrDenied

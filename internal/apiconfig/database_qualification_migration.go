@@ -24,11 +24,11 @@ const AssignmentCNPGMigrationMetadataPath = "/internal/iori/v1/cnpg-migration-cl
 const cnpgMigrationMetadataLimit = 8 << 10
 
 type AssignmentCNPGMigrationQualificationReadProfile struct {
-	BootstrapUID string                                  `json:"bootstrapUid"`
-	Replication  dborderbridge.CNPGMigrationIssuerPin    `json:"replicationIssuer"`
-	Broker       dborderbridge.CNPGMigrationIssuerPin    `json:"brokerIssuer"`
-	Metadata     AssignmentDatabaseQualificationEndpoint `json:"metadata"`
+	dborderbridge.CNPGMigrationInstallation
+	Metadata AssignmentDatabaseQualificationEndpoint `json:"metadata"`
 }
+
+type readCNPGMigrationMetadata func(context.Context, dborderbridge.CNPGMigrationSecretQuery) (dbordereffect.CNPGMaterialRevision, error)
 
 func (p AssignmentCNPGMigrationQualificationReadProfile) load(timeout time.Duration) (*dborderbridge.CNPGQualificationMigrationConfig, error) {
 	transport, err := p.Metadata.load(timeout)
@@ -39,8 +39,9 @@ func (p AssignmentCNPGMigrationQualificationReadProfile) load(timeout time.Durat
 	if err != nil {
 		return nil, err
 	}
-	return &dborderbridge.CNPGQualificationMigrationConfig{BootstrapUID: p.BootstrapUID, Replication: p.Replication,
-		Broker: p.Broker, ReadClientSecret: reader}, nil
+	return &dborderbridge.CNPGQualificationMigrationConfig{
+		CNPGMigrationInstallation: p.CNPGMigrationInstallation, ReadClientSecret: reader,
+	}, nil
 }
 
 type cnpgMigrationMetadataRequest struct {

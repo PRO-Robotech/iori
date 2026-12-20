@@ -107,12 +107,14 @@ func (r *cnpgKindReader) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	if req.URL.Path == AssignmentDatabaseQualificationCapturePath || req.URL.Path == AssignmentCNPGServerMetadataPath ||
+		req.URL.Path == AssignmentCNPGMigrationMetadataPath || req.URL.Path == assignmentCNPGMigrationBrokerPath ||
 		req.URL.Path == assignmentCNPGMaterialPath {
 		verifier := databaseOwnerPeerIdentity(cnpgKindCaptureCaller, cnpgAuditSHA256(pins[kindQualificationIssuerCallerPin]), req.TLS)
 		reader := databaseOwnerPeerIdentity(cnpgKindReaderURI, cnpgAuditSHA256(pins[kindQualificationReadCallerPin]), req.TLS)
 		allowed := req.URL.Path == AssignmentDatabaseQualificationCapturePath && verifier ||
-			req.URL.Path == AssignmentCNPGServerMetadataPath && (verifier || reader) ||
-			req.URL.Path == assignmentCNPGMaterialPath && reader
+			(req.URL.Path == AssignmentCNPGServerMetadataPath || req.URL.Path == AssignmentCNPGMigrationMetadataPath) && (verifier || reader) ||
+			req.URL.Path == assignmentCNPGMaterialPath && reader ||
+			req.URL.Path == assignmentCNPGMigrationBrokerPath && verifier
 		if !allowed {
 			w.WriteHeader(http.StatusForbidden)
 			return
@@ -185,12 +187,24 @@ func (r *cnpgKindReader) openCapture(ctx context.Context, pins map[string]string
 	if err != nil {
 		return nil, err
 	}
+	var migrationMetadata, migrationBroker http.Handler = http.NotFoundHandler(), http.NotFoundHandler()
+	if cnpg.file.Migration != nil {
+		migrationBroker = p.protectedMigrationBrokerHandler(r.audit, caller)
+		migrationMetadata, err = p.protectedMigrationMetadataHandler(r.audit, caller, materialReader)
+		if err != nil {
+			return nil, err
+		}
+	}
 	r.capture = http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		switch req.URL.Path {
 		case assignmentCNPGMaterialPath:
 			material.ServeHTTP(w, req)
 		case AssignmentCNPGServerMetadataPath:
 			metadata.ServeHTTP(w, req)
+		case AssignmentCNPGMigrationMetadataPath:
+			migrationMetadata.ServeHTTP(w, req)
+		case assignmentCNPGMigrationBrokerPath:
+			migrationBroker.ServeHTTP(w, req)
 		case AssignmentDatabaseQualificationCapturePath:
 			handler.ServeHTTP(w, req)
 		default:

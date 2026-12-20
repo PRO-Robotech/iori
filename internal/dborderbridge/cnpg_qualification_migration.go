@@ -35,29 +35,61 @@ type CNPGMigrationSecretQuery struct {
 	Revision       int64
 }
 
+// CNPGMigrationInstallation pins the separately enrolled V3 installation.
+type CNPGMigrationInstallation struct {
+	BootstrapUID string                 `json:"bootstrapUid"`
+	Replication  CNPGMigrationIssuerPin `json:"replicationIssuer"`
+	Broker       CNPGMigrationIssuerPin `json:"brokerIssuer"`
+}
+
+func (c CNPGMigrationInstallation) valid() bool {
+	return jwsv1.ValidJTI(c.BootstrapUID) && jwsv1.ValidJTI(c.Replication.UID) && jwsv1.ValidJTI(c.Broker.UID) &&
+		c.BootstrapUID != c.Replication.UID && c.BootstrapUID != c.Broker.UID && c.Replication.UID != c.Broker.UID &&
+		workloaddelivery.ValidMaterialDigest(c.Replication.SpecSHA256) && workloaddelivery.ValidMaterialDigest(c.Broker.SpecSHA256) &&
+		c.Replication.SpecSHA256 != c.Broker.SpecSHA256
+}
+
 type CNPGQualificationMigrationConfig struct {
-	BootstrapUID string
-	Replication  CNPGMigrationIssuerPin
-	Broker       CNPGMigrationIssuerPin
+	CNPGMigrationInstallation
 	// ReadClientSecret is the separately authorized named metadata reader.
 	// It returns only the exact Secret UID and resourceVersion.
 	ReadClientSecret func(context.Context, CNPGMigrationSecretQuery) (dbordereffect.CNPGMaterialRevision, error)
 }
 
-var cnpgMigrationCertificateUsages = []string{"digital signature", "key encipherment", "client auth"}
+var cnpgMigrationCertificateUsages = []string{"digital signature", "client auth"}
 
 // MigrationReader independently observes the immutable bootstrap and both
 // client CertificateRequests. The qualification token never reads private keys.
 func (r *CNPGQualificationProfileReader) MigrationReader(cfg CNPGQualificationMigrationConfig) (dbordereffect.ReadCNPGMigrationNativeObservation, error) {
 	if r == nil || r.client == nil || r.config.ServerCA == nil || r.config.ReadServerCert == nil ||
-		cfg.ReadClientSecret == nil || !jwsv1.ValidJTI(cfg.BootstrapUID) || !jwsv1.ValidJTI(cfg.Replication.UID) ||
-		!jwsv1.ValidJTI(cfg.Broker.UID) || cfg.Replication.UID == cfg.Broker.UID ||
-		!workloaddelivery.ValidMaterialDigest(cfg.Replication.SpecSHA256) || !workloaddelivery.ValidMaterialDigest(cfg.Broker.SpecSHA256) {
+		cfg.ReadClientSecret == nil || r.config.Migration == nil || *r.config.Migration != cfg.CNPGMigrationInstallation {
 		return nil, dborderowner.ErrInvalid
 	}
 	return func(ctx context.Context, profile dbordereffect.CNPGOrderPlanProfile, order dborderowner.EffectOrder) (dbordereffect.CNPGMigrationNativeObservation, error) {
 		return r.readMigration(ctx, cfg, profile, order)
 	}, nil
+}
+
+// ConfirmMigrationInstallation reads the exact SQL and both ready Issuers
+// before the controller requests any new client certificate.
+func (r *CNPGQualificationProfileReader) ConfirmMigrationInstallation(ctx context.Context) error {
+	if r == nil || r.client == nil || ctx == nil || r.config.Migration == nil {
+		return dborderowner.ErrInvalid
+	}
+	ctx, cancel := context.WithTimeout(ctx, r.config.Timeout)
+	defer cancel()
+	token, err := r.config.Credentials(ctx)
+	if err != nil || ctx.Err() != nil || len(token) > 16<<10 || !qualificationToken.MatchString(token) {
+		return dborderowner.ErrUnavailable
+	}
+	cfg := *r.config.Migration
+	if _, err := r.readMigrationBootstrap(ctx, token, cfg); err != nil {
+		return err
+	}
+	if err := r.confirmMigrationIssuer(ctx, token, dbordereffect.CNPGMigrationReplicationIssuer, cfg.Replication); err != nil {
+		return err
+	}
+	return r.confirmMigrationIssuer(ctx, token, dbordereffect.CNPGMigrationBrokerIssuer, cfg.Broker)
 }
 
 func (r *CNPGQualificationProfileReader) readMigration(ctx context.Context, cfg CNPGQualificationMigrationConfig,
@@ -72,8 +104,6 @@ func (r *CNPGQualificationProfileReader) readMigration(ctx context.Context, cfg 
 	if err != nil {
 		return empty, err
 	}
-	ctx, cancel := context.WithTimeout(ctx, r.config.Timeout)
-	defer cancel()
 	token, err := r.config.Credentials(ctx)
 	if err != nil || ctx.Err() != nil || len(token) > 16<<10 || !qualificationToken.MatchString(token) {
 		return empty, dborderowner.ErrUnavailable
@@ -88,17 +118,9 @@ func (r *CNPGQualificationProfileReader) readMigration(ctx context.Context, cfg 
 	if err != nil {
 		return empty, err
 	}
-	bootstrap, err := r.read(ctx, token, qualificationResource{"v1", "ConfigMap", "configmaps", ns,
-		dbordereffect.CNPGMigrationBootstrapConfigMap, cfg.BootstrapUID})
+	bootstrap, err := r.readMigrationBootstrap(ctx, token, cfg.CNPGMigrationInstallation)
 	if err != nil {
 		return empty, err
-	}
-	var fields map[string]string
-	var binary map[string]json.RawMessage
-	if string(bootstrap.Material["immutable"]) != "true" || json.Unmarshal(bootstrap.Material["data"], &fields) != nil ||
-		len(fields) != 1 || fields[dbordereffect.CNPGMigrationBootstrapSQLKey] != dbordereffect.CNPGMigrationBootstrapSQL() ||
-		(len(bootstrap.Material["binaryData"]) != 0 && json.Unmarshal(bootstrap.Material["binaryData"], &binary) != nil) || len(binary) != 0 {
-		return empty, dborderowner.ErrDenied
 	}
 	replication, err := r.readMigrationClient(ctx, cfg.ReadClientSecret, token, profile, order, targets.Replication, cfg.Replication, ca)
 	if err != nil {
@@ -117,6 +139,42 @@ func (r *CNPGQualificationProfileReader) readMigration(ctx context.Context, cfg 
 		ServerTLSSecret: server.Secret.Item, Replication: replication, Broker: broker}, nil
 }
 
+func (r *CNPGQualificationProfileReader) readMigrationBootstrap(ctx context.Context, token string,
+	cfg CNPGMigrationInstallation,
+) (qualificationObservation, error) {
+	ns := r.config.Namespace.Namespace
+	bootstrap, err := r.read(ctx, token, qualificationResource{"v1", "ConfigMap", "configmaps", ns,
+		dbordereffect.CNPGMigrationBootstrapConfigMap, cfg.BootstrapUID})
+	if err != nil {
+		return qualificationObservation{}, err
+	}
+	var fields map[string]string
+	var binary map[string]json.RawMessage
+	if !qualificationHelmObject(bootstrap, "cnpg", ns) || string(bootstrap.Material["immutable"]) != "true" ||
+		json.Unmarshal(bootstrap.Material["data"], &fields) != nil || len(fields) != 1 ||
+		fields[dbordereffect.CNPGMigrationBootstrapSQLKey] != dbordereffect.CNPGMigrationBootstrapSQL() ||
+		(len(bootstrap.Material["binaryData"]) != 0 && json.Unmarshal(bootstrap.Material["binaryData"], &binary) != nil) || len(binary) != 0 {
+		return qualificationObservation{}, dborderowner.ErrDenied
+	}
+	return bootstrap, nil
+}
+
+func (r *CNPGQualificationProfileReader) confirmMigrationIssuer(ctx context.Context, token, name string, pin CNPGMigrationIssuerPin) error {
+	ns := r.config.Namespace.Namespace
+	issuer, err := r.read(ctx, token, qualificationResource{cnpgServerCertificateVersion, "Issuer", "issuers", ns, name, pin.UID})
+	if err != nil {
+		return err
+	}
+	spec, err := jcs.Transform(issuer.Material["spec"])
+	if err != nil || !qualificationHelmObject(issuer, "cnpg", ns) || fmt.Sprintf("sha256:%x", sha256.Sum256(spec)) != pin.SpecSHA256 {
+		return dborderowner.ErrDenied
+	}
+	if !cnpgServerIssuerReady(issuer) {
+		return dborderowner.ErrUnavailable
+	}
+	return nil
+}
+
 func (r *CNPGQualificationProfileReader) readMigrationClient(ctx context.Context,
 	readSecret func(context.Context, CNPGMigrationSecretQuery) (dbordereffect.CNPGMaterialRevision, error), token string,
 	profile dbordereffect.CNPGOrderPlanProfile, order dborderowner.EffectOrder, target dbordereffect.CNPGMigrationClientTarget,
@@ -124,13 +182,8 @@ func (r *CNPGQualificationProfileReader) readMigrationClient(ctx context.Context
 ) (dbordereffect.CNPGMigrationClientObservation, error) {
 	var empty dbordereffect.CNPGMigrationClientObservation
 	ns := profile.Namespace.Namespace
-	issuer, err := r.read(ctx, token, qualificationResource{cnpgServerCertificateVersion, "Issuer", "issuers", ns, target.IssuerName, pin.UID})
-	if err != nil {
+	if err := r.confirmMigrationIssuer(ctx, token, target.IssuerName, pin); err != nil {
 		return empty, err
-	}
-	specBytes, err := jcs.Transform(issuer.Material["spec"])
-	if err != nil || fmt.Sprintf("sha256:%x", sha256.Sum256(specBytes)) != pin.SpecSHA256 {
-		return empty, dborderowner.ErrDenied
 	}
 	resource := qualificationResource{cnpgServerCertificateVersion, "Certificate", "certificates", ns, target.Name, ""}
 	certificate, err := r.read(ctx, token, resource)
@@ -243,16 +296,14 @@ func (r *CNPGQualificationProfileReader) ReadMigrationSecretMetadata(ctx context
 	credentials func(context.Context) (string, error),
 ) (dbordereffect.CNPGMaterialRevision, error) {
 	var empty dbordereffect.CNPGMaterialRevision
-	if r == nil || r.config.ServerCA == nil || ctx == nil || ctx.Err() != nil || query.Namespace != r.config.Namespace ||
+	if r == nil || r.config.ServerCA == nil || r.config.Migration == nil || ctx == nil || ctx.Err() != nil || query.Namespace != r.config.Namespace ||
 		!jwsv1.ValidJTI(query.CertificateUID) || query.Revision <= 0 || credentials == nil {
 		return empty, dborderowner.ErrDenied
 	}
-	profile, err := r.Read(ctx)
-	if err != nil || ctx.Err() != nil {
-		return empty, dborderowner.ErrUnavailable
-	}
+	profile := dbordereffect.CNPGOrderPlanProfile{Namespace: query.Namespace,
+		AccountCA: r.config.ServerCA.accountEnrollment(query.Namespace), RestrictRuntimeHBA: true}
 	targets, err := dbordereffect.CNPGMigrationOrderTargets(profile, query.Order)
-	if err != nil || !profile.MigrationBootstrap || (query.Target != targets.Broker && query.Target != targets.Replication) {
+	if err != nil || (query.Target != targets.Broker && query.Target != targets.Replication) {
 		return empty, dborderowner.ErrDenied
 	}
 	ctx, cancel := context.WithTimeout(ctx, r.config.Timeout)
@@ -260,6 +311,16 @@ func (r *CNPGQualificationProfileReader) ReadMigrationSecretMetadata(ctx context
 	token, err := credentials(ctx)
 	if err != nil || ctx.Err() != nil || len(token) > 16<<10 || !qualificationToken.MatchString(token) {
 		return empty, dborderowner.ErrUnavailable
+	}
+	certResource := qualificationResource{cnpgServerCertificateVersion, "Certificate", "certificates", query.Namespace.Namespace, query.Target.Name, query.CertificateUID}
+	certificate, err := r.read(ctx, token, certResource)
+	if err != nil {
+		return empty, err
+	}
+	var status cnpgServerCertificateStatus
+	if json.Unmarshal(certificate.Status, &status) != nil || status.Revision != query.Revision ||
+		!status.ready(certificate.Metadata.Generation, false) {
+		return empty, dborderowner.ErrDenied
 	}
 	const accept = "application/json;as=PartialObjectMetadata;g=meta.k8s.io;v=v1"
 	resource := qualificationResource{"v1", "Secret", "secrets", query.Namespace.Namespace, query.Target.Name, ""}
@@ -281,6 +342,10 @@ func (r *CNPGQualificationProfileReader) ReadMigrationSecretMetadata(ctx context
 			owner.Kind != "Certificate" || owner.Name != query.Target.Name || owner.UID != query.CertificateUID {
 			return empty, dborderowner.ErrDenied
 		}
+	}
+	latest, err := r.read(ctx, token, certResource)
+	if err != nil || latest.Metadata.ResourceVersion != certificate.Metadata.ResourceVersion || ctx.Err() != nil {
+		return empty, dborderowner.ErrUnavailable
 	}
 	return cnpgServerResourceRevision(observed), nil
 }

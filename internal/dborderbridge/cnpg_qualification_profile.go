@@ -56,6 +56,7 @@ type CNPGQualificationProfileConfig struct {
 	Managed          bool
 	ServerCA         *CNPGQualificationServerCA
 	ReadServerCert   ReadCNPGServerCertificate
+	Migration        *CNPGMigrationInstallation
 
 	ProfileConfigMap, ProfileConfigMapUID                    string
 	GuardName, LiveWebhookConfig                             string
@@ -85,6 +86,13 @@ func NewCNPGQualificationProfileReader(cfg CNPGQualificationProfileConfig) (*CNP
 	} else if cfg.ReadServerCert != nil {
 		return nil, dborderowner.ErrInvalid
 	}
+	if cfg.Migration != nil {
+		if !cfg.Managed || cfg.ServerCA == nil || !cfg.Migration.valid() {
+			return nil, dborderowner.ErrInvalid
+		}
+		migration := *cfg.Migration
+		cfg.Migration = &migration
+	}
 	if _, ok := qualificationServiceAccount(cfg.Namespace.Namespace, cfg.Actor); !ok {
 		return nil, dborderowner.ErrInvalid
 	}
@@ -108,7 +116,7 @@ func NewCNPGQualificationProfileReader(cfg CNPGQualificationProfileConfig) (*CNP
 	}
 	// Reuse the authenticated connection for the named read-only GETs.
 	transport.DisableKeepAlives = false
-	return &CNPGQualificationProfileReader{config: cfg, api: *api, client: &http.Client{Transport: transport,
+	return &CNPGQualificationProfileReader{config: cfg, api: *api, client: &http.Client{Transport: transport, Timeout: cfg.Timeout,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}, nil
 }
 
@@ -210,8 +218,8 @@ func (r *CNPGQualificationProfileReader) Read(ctx context.Context) (dbordereffec
 		return empty, dborderowner.ErrDenied
 	}
 	profile, installationProfile, err := qualificationProfile(configMap)
-	if err != nil {
-		return empty, err
+	if err != nil || profile.MigrationBootstrap {
+		return empty, dborderowner.ErrDenied
 	}
 	writerNamespace, writer, writerOK := dbordereffect.CNPGWriterServiceAccount(ns, profile.Writer)
 	if installationProfile {
@@ -225,6 +233,7 @@ func (r *CNPGQualificationProfileReader) Read(ctx context.Context) (dbordereffec
 		if cfg.ServerCA != nil {
 			profile.AccountCA = cfg.ServerCA.accountEnrollment(cfg.Namespace)
 			profile.RestrictRuntimeHBA = true
+			profile.MigrationBootstrap = cfg.Migration != nil
 		}
 	} else if cfg.ServerCA != nil {
 		return empty, dborderowner.ErrDenied

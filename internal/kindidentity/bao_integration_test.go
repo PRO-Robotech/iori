@@ -125,7 +125,8 @@ func checkNativeFoundation(t *testing.T, binary string, profile kindPKIProfile) 
 	}()
 	_, anchors := kindPKIFixture(t)
 	kubernetesCA := anchors["root.crt"]
-	plan, err := foundationPlan(kubernetesCA, profile)
+	nativeJobs := profile == databaseKindPKIProfile
+	plan, err := installationFoundationPlan(kubernetesCA, profile, nativeJobs)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -136,7 +137,7 @@ func checkNativeFoundation(t *testing.T, binary string, profile kindPKIProfile) 
 	t.Run("Kaname private Agent", func(t *testing.T) {
 		checkOpenBaoKanameAgent(t, ctx, bao, init.Root)
 	})
-	anchors, err = bao.prepareKindPKI(ctx, init.Root, profile, false)
+	anchors, err = bao.prepareKindPKI(ctx, init.Root, profile, nativeJobs)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -160,7 +161,7 @@ func checkNativeFoundation(t *testing.T, binary string, profile kindPKIProfile) 
 	t.Run("managed HTTPS issuer", func(t *testing.T) {
 		checkNativeManagedIssuer(t, ctx, bao, init.Root, root)
 	})
-	for _, role := range profile.roles() {
+	for _, role := range profile.installationRoles(nativeJobs) {
 		t.Run(role.name, func(t *testing.T) {
 			issuer, err := kindIntermediate(root, anchors[role.authority+".ca.crt"], role.authority, time.Now())
 			if err != nil {
@@ -168,6 +169,9 @@ func checkNativeFoundation(t *testing.T, binary string, profile kindPKIProfile) 
 			}
 			if role.name == cnpgTenantServerRole {
 				role.dns = []string{"iori-ffeeddccbbaa998877665544-pg-rw.prt-cnpg.svc"}
+			}
+			if role.databaseClientSuffix != "" {
+				role.commonName = "iori-ffeeddccbbaa998877665544" + role.databaseClientSuffix
 			}
 			csr := &x509.CertificateRequest{Subject: pkix.Name{CommonName: role.commonName}, DNSNames: role.dns}
 			if role.ip != "" {
@@ -207,6 +211,9 @@ func checkNativeFoundation(t *testing.T, binary string, profile kindPKIProfile) 
 			token := init.Root
 			if role.name == cnpgTenantServerRole {
 				token = checkCNPGTenantIssuer(t, ctx, bao, init.Root, req)
+			}
+			if role.databaseClientSuffix != "" {
+				token = checkCNPGMigrationClientIssuer(t, ctx, bao, init.Root, role, req)
 			}
 			if err := bao.writeKindPKI(ctx, token, "pki-"+role.authority+"/sign/"+role.name, req, &signed); err != nil {
 				t.Fatal(err)
@@ -256,6 +263,41 @@ func checkCNPGTenantIssuer(t *testing.T, ctx context.Context, bao baoClient, roo
 		bad[tc.field] = tc.value
 		if err := bao.writeKindPKI(ctx, issued.Auth.Token, sign, bad, nil); err == nil {
 			t.Fatalf("issuer accepted unexpected %s %q", tc.field, tc.value)
+		}
+	}
+	return issued.Auth.Token
+}
+
+func checkCNPGMigrationClientIssuer(t *testing.T, ctx context.Context, bao baoClient, root string, role kindPKIRole, req map[string]any) string {
+	t.Helper()
+	var issued struct {
+		Auth struct {
+			Token string `json:"client_token"`
+		} `json:"auth"`
+	}
+	body := []byte(fmt.Sprintf(`{"policies":[%q],"no_default_policy":true,"ttl":"1m","type":"batch"}`, "bao-"+role.name))
+	if err := bao.call(ctx, http.MethodPost, "auth/token/create", root, body, &issued); err != nil || issued.Auth.Token == "" {
+		t.Fatalf("cannot exercise the migration client signing policy: %v", err)
+	}
+	sign := "pki-iori-postgres/sign/" + role.name
+	for _, tc := range []struct{ field, value string }{
+		{"common_name", "foreign" + role.databaseClientSuffix},
+		{"common_name", "iori-ffeeddccbbaa998877665544-pg-rw"},
+		{"common_name", "streaming_replica"},
+		{"alt_names", "tenant.prt-cnpg.svc"},
+		{"uri_sans", "spiffe://iori-kind.local/owners/iori-controller"},
+		{"ip_sans", "127.0.0.1"},
+		{"exclude_cn_from_sans", "false"},
+	} {
+		bad := maps.Clone(req)
+		bad[tc.field] = tc.value
+		if err := bao.writeKindPKI(ctx, issued.Auth.Token, sign, bad, nil); err == nil {
+			t.Fatalf("migration client issuer accepted unexpected %s %q", tc.field, tc.value)
+		}
+	}
+	for _, other := range cnpgMigrationClientIssuers {
+		if other.name != role.name && bao.writeKindPKI(ctx, issued.Auth.Token, "pki-iori-postgres/sign/"+other.name, req, nil) == nil {
+			t.Fatal("migration client issuer token could sign for the other client")
 		}
 	}
 	return issued.Auth.Token

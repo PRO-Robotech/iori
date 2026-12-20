@@ -17,6 +17,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gowebpki/jcs"
+
 	"github.com/PRO-Robotech/iori/internal/dbordereffect"
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
 	"github.com/PRO-Robotech/iori/internal/store"
@@ -143,5 +145,65 @@ func TestRenderedTenantTLSGuards(t *testing.T) {
 				t.Fatalf("rendered TLS guard validation for %q: %v", fault, err)
 			}
 		})
+	}
+}
+
+func TestRenderedMigrationTenantTLSGuards(t *testing.T) {
+	dir := os.Getenv("IORI_TEST_RENDERED_CNPG_MIGRATION")
+	if dir == "" {
+		t.Skip("requires the packaged migration guard render")
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, "migration-guards.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const nsUID = "13651b25-4f9a-4735-bfd2-c5bd0e12e562"
+	const tlsUID = "10000000-1234-4234-8234-000000000002"
+	var docs []struct {
+		Kind     string
+		Metadata struct{ Name string }
+		Spec     map[string]any
+	}
+	if err := json.Unmarshal(raw, &docs); err != nil {
+		t.Fatal(err)
+	}
+	policies, bindings := map[string]qualificationObservation{}, map[string]qualificationObservation{}
+	for _, doc := range docs {
+		var destination map[string]qualificationObservation
+		observed := qualificationObservation{Metadata: qualificationMetadata{Generation: 2}}
+		switch doc.Kind {
+		case "ValidatingAdmissionPolicy":
+			constraints := doc.Spec["matchConstraints"].(map[string]any)
+			constraints["objectSelector"], constraints["namespaceSelector"] = map[string]any{}, map[string]any{}
+			observed.Status = json.RawMessage(`{"observedGeneration":2,"typeChecking":{}}`)
+			destination = policies
+		case "ValidatingAdmissionPolicyBinding":
+			destination = bindings
+		default:
+			t.Fatal("unexpected admission resource")
+		}
+		value, err := json.Marshal(doc.Spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		value, err = jcs.Transform(value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		observed.Material = map[string]json.RawMessage{"spec": value}
+		destination[doc.Metadata.Name] = observed
+	}
+	for _, guard := range tenantTLSGuards {
+		if guard.migrationDigest == "" {
+			continue
+		}
+		policy, binding := policies[guard.name], bindings[guard.name]
+		if !guard.matches(policy, binding, nsUID, tlsUID, true) || guard.matches(policy, binding, nsUID, tlsUID, false) {
+			t.Fatalf("policy %q did not select exactly the V3 contract", guard.name)
+		}
+		policy.Status = json.RawMessage(`{"observedGeneration":1,"typeChecking":{}}`)
+		if guard.matches(policy, binding, nsUID, tlsUID, true) {
+			t.Fatalf("policy %q accepted stale type checking", guard.name)
+		}
 	}
 }

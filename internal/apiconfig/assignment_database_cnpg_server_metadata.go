@@ -193,5 +193,17 @@ func (p databaseQualificationCaptureEnrollment) bindLocalServerMetadata(cnpg *As
 		}
 		return revision, nil
 	}
-	return nil
+	return p.bindLocalMigrationMetadata(cnpg)
+}
+
+func (c *AssignmentDatabaseCNPG) bindRemoteCertificateMetadata(transport ownerhttp.Config) error {
+	server, err := newAssignmentCNPGServerMetadataClient(transport)
+	if err != nil {
+		return err
+	}
+	c.serverCertificate = server
+	if c.file.Migration != nil {
+		c.migrationMetadata, err = newAssignmentCNPGMigrationMetadataClient(transport)
+	}
+	return err
 }

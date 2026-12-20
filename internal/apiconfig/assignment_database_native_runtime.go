@@ -129,7 +129,7 @@ func (cfg assignmentControllerConfig) openDatabaseRuntime(claims *controllerEndp
 	if err != nil {
 		return nil, err
 	}
-	cnpg.serverCertificate, err = newAssignmentCNPGServerMetadataClient(transport)
+	err = cnpg.bindRemoteCertificateMetadata(transport)
 	if err != nil {
 		return nil, err
 	}

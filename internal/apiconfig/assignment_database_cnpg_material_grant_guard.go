@@ -21,9 +21,10 @@ import (
 )
 
 const (
-	cnpgMaterialGrantGuardName     = "iori-cnpg-material-grants"
-	cnpgMaterialGrantGuardVersion  = "admissionregistration.k8s.io/v1"
-	cnpgMaterialGrantGuardSpecHash = "99b1e3767d6f24d394edad2ed0a235b0624f24b7fb6c3d2f77f0aeac9be3987e"
+	cnpgMigrationMaterialGrantGuardSpecHash = "0562f5096e4340d6d2526836b6a285277fb612e5cec711d47016db6b129ce57a"
+	cnpgMaterialGrantGuardName              = "iori-cnpg-material-grants"
+	cnpgMaterialGrantGuardVersion           = "admissionregistration.k8s.io/v1"
+	cnpgMaterialGrantGuardSpecHash          = "99b1e3767d6f24d394edad2ed0a235b0624f24b7fb6c3d2f77f0aeac9be3987e"
 )
 
 type cnpgMaterialGrantGuardObject struct {
@@ -48,7 +49,11 @@ func (m *cnpgMaterialGrants) confirmGuard(ctx context.Context, token string, nam
 	template := strings.NewReplacer("'"+namespace.NamespaceUID+"'", "'@NAMESPACE_UID@'", "'"+m.reader.UID+"'", "'@CAPTURE_UID@'")
 	normalized, err := jcs.Transform([]byte(template.Replace(string(policy.Spec))))
 	hash := sha256.Sum256(normalized)
-	if err != nil || hex.EncodeToString(hash[:]) != cnpgMaterialGrantGuardSpecHash || policy.Status.TypeChecking == nil ||
+	want := cnpgMaterialGrantGuardSpecHash
+	if m.migration {
+		want = cnpgMigrationMaterialGrantGuardSpecHash
+	}
+	if err != nil || hex.EncodeToString(hash[:]) != want || policy.Status.TypeChecking == nil ||
 		len(policy.Status.TypeChecking.ExpressionWarnings) != 0 || policy.Metadata.Generation != policy.Status.ObservedGeneration {
 		return dborderowner.ErrDenied
 	}

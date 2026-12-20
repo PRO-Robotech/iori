@@ -55,14 +55,37 @@ func bindCNPGServerCertificate(c *AssignmentDatabaseCNPG, ports *dborderbridge.N
 		return err
 	}
 	client := &http.Client{Transport: transport, Timeout: writer.Timeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	var migrationReader *dborderbridge.CNPGQualificationProfileReader
+	if profile.MigrationBootstrap {
+		migrationReader, err = c.qualificationReader(profile.Namespace)
+		if err != nil {
+			return err
+		}
+	}
 	next := ports.PrepareQualification
 	ports.PrepareQualification = func(ctx context.Context, order dborderowner.EffectOrder) error {
+		if migrationReader != nil {
+			if err := migrationReader.ConfirmMigrationInstallation(ctx); err != nil {
+				return err
+			}
+		}
 		trust, err := dbordereffect.CNPGAccountServerTrustCoordinates(profile, order)
 		if err != nil {
 			return err
 		}
 		if err := ensureCNPGServerCertificate(ctx, client, writer, trust); err != nil {
 			return err
+		}
+		if migrationReader != nil {
+			targets, err := dbordereffect.CNPGMigrationOrderTargets(profile, order)
+			if err != nil {
+				return err
+			}
+			for _, target := range []dbordereffect.CNPGMigrationClientTarget{targets.Replication, targets.Broker} {
+				if err := ensureCNPGTenantCertificate(ctx, client, writer, target.Name, cnpgMigrationCertificateSpec(target)); err != nil {
+					return err
+				}
+			}
 		}
 		return next(ctx, order)
 	}
@@ -81,12 +104,28 @@ func cnpgServerCertificateSpec(trust dbordereffect.CNPGAccountServerTrust) map[s
 	}
 }
 
+func cnpgMigrationCertificateSpec(target dbordereffect.CNPGMigrationClientTarget) map[string]any {
+	spec := cnpgServerCertificateSpec(dbordereffect.CNPGAccountServerTrust{TLSSecret: dbordereffect.CNPGMaterialItem{Name: target.Name}})
+	delete(spec, "dnsNames")
+	spec["commonName"] = target.CommonName
+	spec["issuerRef"] = map[string]string{"name": target.IssuerName, "kind": "Issuer", "group": "cert-manager.io"}
+	spec["usages"] = []string{"digital signature", "client auth"}
+	return spec
+}
+
+func ensureCNPGServerCertificate(ctx context.Context, client *http.Client, cfg dbordereffect.CNPGCreateClientConfig,
+	trust dbordereffect.CNPGAccountServerTrust,
+) error {
+	return ensureCNPGTenantCertificate(ctx, client, cfg, trust.TLSSecret.Name, cnpgServerCertificateSpec(trust))
+}
+
 // Only a definitive named NotFound authorizes a single POST. Never update,
 // replace, or delete a different object. A concurrent create or lost response
 // is resolved by exactly the same named read as the normal case.
-func ensureCNPGServerCertificate(ctx context.Context, client *http.Client, cfg dbordereffect.CNPGCreateClientConfig, trust dbordereffect.CNPGAccountServerTrust) error {
-	name := trust.TLSSecret.Name
-	spec, err := json.Marshal(cnpgServerCertificateSpec(trust))
+func ensureCNPGTenantCertificate(ctx context.Context, client *http.Client, cfg dbordereffect.CNPGCreateClientConfig,
+	name string, settings map[string]any,
+) error {
+	spec, err := json.Marshal(settings)
 	if err != nil {
 		return dborderowner.ErrInvalid
 	}
@@ -112,7 +151,7 @@ func ensureCNPGServerCertificate(ctx context.Context, client *http.Client, cfg d
 		if status != http.StatusOK {
 			return dborderowner.ErrUnavailable
 		}
-		return verifyCNPGServerCertificate(raw, name, spec)
+		return verifyCNPGTenantCertificate(raw, name, spec)
 	}
 	if err := read(); !errors.Is(err, dborderowner.ErrNotFound) {
 		return err
@@ -193,7 +232,7 @@ func cnpgCertificateExchange(ctx context.Context, client *http.Client, cfg dbord
 	return res.StatusCode, canonical, nil
 }
 
-func verifyCNPGServerCertificate(raw []byte, name string, spec []byte) error {
+func verifyCNPGTenantCertificate(raw []byte, name string, spec []byte) error {
 	var live struct {
 		APIVersion, Kind string
 		Metadata         struct {

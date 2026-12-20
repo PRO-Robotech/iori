@@ -168,7 +168,7 @@ func (p CNPGOrderPlanProfile) validSettings() bool {
 // inputs before binding the live admission digest and an accepted order scope.
 func ValidCNPGInstallationPlanSettings(p CNPGOrderPlanProfile) bool {
 	return p.Namespace == (NamespaceTarget{}) && p.Writer == (WriterIdentity{}) &&
-		p.AccountCA == (CNPGAccountCAEnrollment{}) && p.AdmissionProfileDigest == "" && !p.RestrictRuntimeHBA && p.validPlanShape()
+		p.AccountCA == (CNPGAccountCAEnrollment{}) && p.AdmissionProfileDigest == "" && !p.RestrictRuntimeHBA && !p.MigrationBootstrap && p.validPlanShape()
 }
 
 func (p CNPGOrderPlanProfile) validPlanShape() bool {

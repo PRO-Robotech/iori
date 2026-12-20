@@ -20,12 +20,13 @@ import (
 )
 
 type assignmentDatabaseCNPGFile struct {
-	Version                 int                                    `json:"version"`
-	Kubernetes              qualificationKube                      `json:"kubernetes"`
-	WebhookName             string                                 `json:"webhookName"`
-	ApprovedDirectory       string                                 `json:"approvedDirectory"`
-	ApprovalPublicKeyFile   string                                 `json:"approvalPublicKeyFile"`
-	QualificationActivation *assignmentCNPGQualificationActivation `json:"qualificationActivation,omitempty"`
+	Version                 int                                      `json:"version"`
+	Kubernetes              qualificationKube                        `json:"kubernetes"`
+	WebhookName             string                                   `json:"webhookName"`
+	ApprovedDirectory       string                                   `json:"approvedDirectory"`
+	ApprovalPublicKeyFile   string                                   `json:"approvalPublicKeyFile"`
+	QualificationActivation *assignmentCNPGQualificationActivation   `json:"qualificationActivation,omitempty"`
+	Migration               *dborderbridge.CNPGMigrationInstallation `json:"migration,omitempty"`
 }
 
 // AssignmentDatabaseCNPG holds the installed native provider pins shared by
@@ -35,6 +36,7 @@ type AssignmentDatabaseCNPG struct {
 	serverPin         [sha256.Size]byte
 	approvalKey       ed25519.PublicKey
 	serverCertificate dborderbridge.ReadCNPGServerCertificate
+	migrationMetadata readCNPGMigrationMetadata
 }
 
 // LoadAssignmentDatabaseCNPG reads operator-installed CNPG settings and the
@@ -135,6 +137,12 @@ func (c *AssignmentDatabaseCNPG) Bind(ctx context.Context, enrollment Assignment
 	cnpg.Plan = dbordereffect.CNPGOrderPlanConfig{
 		Profile: profile, ApprovedDirectory: c.file.ApprovedDirectory, ApprovalKey: bytes.Clone(c.approvalKey),
 	}
+	if profile.MigrationBootstrap {
+		cnpg.Plan.ReadMigration, err = c.migrationObservation(reader)
+		if err != nil {
+			return err
+		}
+	}
 	probe.CNPGProfile = reader
 	runtime.Owner.CNPG, runtime.ProviderProbe = cnpg, &probe
 	return nil
@@ -158,10 +166,19 @@ func (c *AssignmentDatabaseCNPG) qualificationReader(namespace dbordereffect.Nam
 	return dborderbridge.NewCNPGQualificationProfileReader(dborderbridge.CNPGQualificationProfileConfig{
 		Origin: kube.Origin, CAFile: kube.CAFile, RootCAs: roots, ServerSPKISHA256: c.serverPin, Timeout: kube.Timeout.Value(),
 		Credentials: effectTokenFile(kube.TokenFile, true), Namespace: namespace,
-		ServerCA: kube.ServerCA, ReadServerCert: c.serverCertificate,
+		ServerCA: kube.ServerCA, ReadServerCert: c.serverCertificate, Migration: c.file.Migration,
 		Actor: c.qualificationActor(), ProfileConfigMap: kube.ProfileConfigMap, ProfileConfigMapUID: kube.ProfileConfigMapUID,
 		GuardName: kube.GuardName, LiveWebhookConfig: kube.LiveWebhookConfig, Managed: kube.ManagedQualification,
 		CNPGValidatingWebhookConfig: kube.CNPGValidatingWebhookConfig, CNPGMutatingWebhookConfig: kube.CNPGMutatingWebhookConfig,
 		OperatorNamespace: kube.OperatorNamespace, OperatorDeployment: kube.OperatorDeployment, OperatorContainer: kube.OperatorContainer,
+	})
+}
+
+func (c *AssignmentDatabaseCNPG) migrationObservation(reader *dborderbridge.CNPGQualificationProfileReader) (dbordereffect.ReadCNPGMigrationNativeObservation, error) {
+	if c.file.Migration == nil || c.migrationMetadata == nil {
+		return nil, dborderowner.ErrInvalid
+	}
+	return reader.MigrationReader(dborderbridge.CNPGQualificationMigrationConfig{
+		CNPGMigrationInstallation: *c.file.Migration, ReadClientSecret: c.migrationMetadata,
 	})
 }

@@ -40,6 +40,7 @@ type kindPKIRole struct {
 	dns                        []string
 	uri, commonName            string
 	databaseUser               bool
+	databaseClientSuffix       string
 	ip                         string
 	dualTLS                    bool
 	ed25519                    bool
@@ -605,7 +606,7 @@ func (b baoClient) configureKindPKILeaf(ctx context.Context, token, mount string
 		"require_cn": role.commonName != "", "use_csr_common_name": false, "use_csr_sans": false,
 		"allow_any_name": false, "allow_localhost": false, "allow_token_displayname": false,
 		"allow_bare_domains": len(domains) != 0, "allowed_domains": domains, "allowed_domains_template": false,
-		"allow_subdomains": false, "allow_glob_domains": role.name == cnpgTenantServerRole, "allow_wildcard_certificates": false, "enforce_hostnames": !role.databaseUser,
+		"allow_subdomains": false, "allow_glob_domains": (role.name == cnpgTenantServerRole || role.databaseClientSuffix != ""), "allow_wildcard_certificates": false, "enforce_hostnames": !role.databaseUser,
 		"allow_ip_sans": role.ip != "", "allowed_uri_sans": uris, "allowed_uri_sans_template": false, "allowed_other_sans": []string{},
 		"server_flag": server && !role.codeSigning, "client_flag": client && !role.codeSigning,
 		"code_signing_flag": role.codeSigning, "email_protection_flag": false,
@@ -666,6 +667,11 @@ func kindPKIIssuerPolicy(path string, role kindPKIRole) (string, error) {
 	if role.commonName != "" {
 		required = append(required, "common_name", "exclude_cn_from_sans")
 		allowed["common_name"] = []string{role.commonName}
+		if role.databaseClientSuffix != "" {
+			// Kubernetes checks the exact order name. The PKI role also
+			// requires the iori- prefix and a distinct client suffix.
+			allowed["common_name"] = []string{"*" + role.databaseClientSuffix}
+		}
 	}
 	if len(required) == 1 {
 		return "", errors.New("OpenBao certificate identity must not be empty")
