@@ -29,7 +29,7 @@ func nativeRuntimeSelectionFixture() assignmentControllerConfig {
 			PublicationPeer:  &AssignmentDatabasePublicationPeer{UseActiveAssignment: true}, StatusPeer: &AssignmentDatabaseStatusPeer{}},
 		DatabaseOrderAudit: &assignmentDatabaseOrderAudit{ItemReader: &assignmentDatabaseOrderItemReader{}}, DatabaseOpenBaoAudit: &assignmentDatabaseOpenBaoAudit{},
 		DatabaseOrderRuntime: &assignmentDatabaseNativeRuntime{
-			CNPGFile: path + "provider.json", Audience: "database-provider", MaxPermit: Duration(2 * time.Second), PollInterval: Duration(time.Second),
+			CNPGFile: path + "provider.json", CapturePublicKeyFile: path + "capture.pub", Audience: "database-provider", MaxPermit: Duration(2 * time.Second), PollInterval: Duration(time.Second),
 			DiscoveryTimeout: Duration(2 * time.Second), ReconcileTimeout: Duration(15 * time.Second),
 			Close: assignmentDatabaseCloseVerification{SQL: AssignmentDatabaseQualificationSQLConfig{
 				Directory:  Database{DSNFile: path + "qualification-directory.dsn", CAFile: path + "ca.crt"},
@@ -67,7 +67,8 @@ func TestInstalledDatabaseRuntimeSelection(t *testing.T) {
 		"late discovery": func(c *assignmentControllerConfig) {
 			c.DatabaseOrderRuntime.DiscoveryTimeout = Duration(assignmentDatabaseOwnerLease + 1)
 		},
-		"no polling": func(c *assignmentControllerConfig) { c.DatabaseOrderRuntime.PollInterval = 0 },
+		"missing capture verifier": func(c *assignmentControllerConfig) { c.DatabaseOrderRuntime.CapturePublicKeyFile = "" },
+		"no polling":               func(c *assignmentControllerConfig) { c.DatabaseOrderRuntime.PollInterval = 0 },
 		"late reconcile": func(c *assignmentControllerConfig) {
 			c.DatabaseOrderRuntime.ReconcileTimeout = Duration(assignmentDatabaseOwnerLease + 1)
 		},

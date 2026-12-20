@@ -4,6 +4,7 @@
 package apiconfig
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
@@ -74,8 +75,9 @@ func assignmentDatabaseDecisionPins(owner *dborderbridge.NativeOwnerConfig, role
 type assignmentDatabaseAdmission struct {
 	Owner                  ReadOwner                     `json:"owner"`
 	Proof                  AssignmentDatabaseDecisionPin `json:"proof"`
-	ServingCertificateFile string                        `json:"servingCertificateFile"`
-	PeerSPKISHA256         string                        `json:"peerSpkiSha256"`
+	ServingCertificateFile string                        `json:"servingCertificateFile,omitempty"`
+	PeerSPKISHA256         string                        `json:"peerSpkiSha256,omitempty"`
+	ServingPinFile         string                        `json:"servingPinFile,omitempty"`
 }
 
 type loadedAssignmentDatabaseAdmission struct {
@@ -83,13 +85,20 @@ type loadedAssignmentDatabaseAdmission struct {
 	pin  dborderproof.VerificationKey
 }
 
+func (c assignmentDatabaseAdmission) servingMaterial() string {
+	if c.ServingPinFile != "" {
+		return c.ServingPinFile
+	}
+	return c.ServingCertificateFile
+}
+
 func (c assignmentDatabaseAdmission) open(budget time.Duration, claims *controllerEndpointClaims,
 	reservedPaths ...string,
 ) (*loadedAssignmentDatabaseAdmission, error) {
 	if claims == nil || claims.origins == nil || claims.identities == nil || budget <= 0 ||
-		!distinctAssignmentDatabaseFiles(reservedPaths, c.Proof.PublicKeyFile, c.ServingCertificateFile,
+		!distinctAssignmentDatabaseFiles(reservedPaths, c.Proof.PublicKeyFile, c.servingMaterial(),
 			c.Owner.TLS.CertificateFile, c.Owner.TLS.KeyFile) || c.Proof.PublicKeyFile == c.Owner.TLS.CAFile ||
-		c.ServingCertificateFile == c.Owner.TLS.CAFile {
+		c.servingMaterial() == c.Owner.TLS.CAFile {
 		return nil, dborderowner.ErrInvalid
 	}
 	key, err := c.Proof.load()
@@ -100,18 +109,40 @@ func (c assignmentDatabaseAdmission) open(budget time.Duration, claims *controll
 	if err != nil {
 		return nil, err
 	}
-	spki, err := ownerFingerprint(c.PeerSPKISHA256)
-	if err != nil || spki == ([sha256.Size]byte{}) {
-		return nil, dborderowner.ErrInvalid
-	}
-	if err := pinAssignmentDatabaseServingLeaf(&transport, c.ServingCertificateFile, spki); err != nil {
-		return nil, err
+	var spki [sha256.Size]byte
+	shared := c.ServingPinFile != ""
+	if shared {
+		// Only the installed provisioner can call the additional order endpoints on
+		// the already enrolled metadata listener. Check the entire client and CA
+		// before adding the serving-key constraint for each TLS handshake.
+		if c.ServingCertificateFile != "" || c.PeerSPKISHA256 != "" ||
+			!claims.installedProxyEndpoint(peer, installationProxyDatabaseOrigin) ||
+			!claims.databaseProvisioner || claims.databaseAdmission || !claims.origins[peer.Origin] ||
+			claims.proxyRoots == nil || !claims.proxyRoots.Equal(transport.RootCAs) ||
+			!bytes.Equal(claims.proxyLeaf, transport.ClientCertificate.Leaf.Raw) {
+			return nil, dborderowner.ErrDenied
+		}
+		spki, err = databaseProjectedPin(c.ServingPinFile)
+		if err != nil {
+			return nil, err
+		}
+		transport.PeerSPKISHA256, transport.CancelDialWithRequest = spki, true
+	} else {
+		spki, err = ownerFingerprint(c.PeerSPKISHA256)
+		if err != nil || spki == ([sha256.Size]byte{}) {
+			return nil, dborderowner.ErrInvalid
+		}
+		if err := pinAssignmentDatabaseServingLeaf(&transport, c.ServingCertificateFile, spki); err != nil {
+			return nil, err
+		}
 	}
 	if err := databaseReferenceSeparateIdentities([]string{peer.PeerURI}, spki, key.PublicKey,
 		[]vaultRouteIdentity{{&transport.ClientCertificate, x509.ExtKeyUsageClientAuth}}, nil); err != nil {
 		return nil, dborderowner.ErrDenied
 	}
-	if !claimControllerEndpoint(peer, claims.origins, claims.identities) {
+	if shared {
+		claims.databaseAdmission = true
+	} else if !claimControllerEndpoint(peer, claims.origins, claims.identities) {
 		return nil, dborderowner.ErrDenied
 	}
 	return &loadedAssignmentDatabaseAdmission{peer: transport, pin: key}, nil

@@ -184,3 +184,61 @@ func (t *assignmentAdmissionDecisionTarget) federationWithdrawn() {
 	value.LiveWorkloadIdentity = nil
 	t.target.Store(value)
 }
+
+func TestDatabaseAdmissionReusesOnlyEnrolledProvisioner(t *testing.T) {
+	dir := protectedFixtureDir(t)
+	ca, caKey := writeTLSFiles(t, dir)
+	otherCA, _ := writeTLSFiles(t, protectedFixtureDir(t))
+	client := effectTestCertificate(t, dir, ca, caKey, "controller", installationControllerProxyURI, x509.ExtKeyUsageClientAuth, 131)
+	reissued := effectTestCertificate(t, dir, ca, caKey, "reissued", installationControllerProxyURI, x509.ExtKeyUsageClientAuth, 132)
+	server := effectTestCertificate(t, dir, ca, caKey, "proxy", installationProxyServerURI, x509.ExtKeyUsageServerAuth, 133)
+	serverPin := sha256.Sum256(scopedOwnerTestLeaf(t, server).RawSubjectPublicKeyInfo)
+	key, _ := databaseOrderGuardKey(t)
+	profile := assignmentDatabaseAdmission{
+		Owner:          ReadOwner{Origin: installationProxyDatabaseOrigin, PeerURI: installationProxyServerURI, TLS: client},
+		Proof:          AssignmentDatabaseDecisionPin{Issuer: "provider", KeyID: "admission", PublicKeyFile: writeFile(t, dir, "proof.pub", []byte(base64.RawURLEncoding.EncodeToString(key)), 0600)},
+		ServingPinFile: writeFile(t, dir, "proxy.spki", []byte(hex.EncodeToString(serverPin[:])), 0600),
+	}
+	fresh := func() *controllerEndpointClaims {
+		claims := &controllerEndpointClaims{installed: true, origins: map[string]bool{}, identities: map[string]bool{}}
+		transport, pin, err := loadControllerEndpoint(profile.Owner, time.Second)
+		if err != nil || !claims.claimProxyEndpoint(pin, transport, installationProxyDatabaseOrigin) {
+			t.Fatalf("missing metadata role: %v", err)
+		}
+		claims.databaseProvisioner = true
+		return claims
+	}
+	claims := fresh()
+	admission, err := profile.open(time.Second, claims)
+	if err != nil || admission.peer.PeerSPKISHA256 != serverPin || !admission.peer.RootCAs.Equal(claims.proxyRoots) {
+		t.Fatalf("lost serving or issuer pin: %v", err)
+	}
+	if _, err := profile.open(time.Second, claims); err == nil {
+		t.Fatal("reused admission twice")
+	}
+	for name, edit := range map[string]func(*assignmentDatabaseAdmission, *controllerEndpointClaims){
+		"foreign client leaf": func(p *assignmentDatabaseAdmission, c *controllerEndpointClaims) { p.Owner.TLS = reissued },
+		"other trust":         func(p *assignmentDatabaseAdmission, c *controllerEndpointClaims) { p.Owner.TLS.CAFile = otherCA },
+		"policy listener": func(p *assignmentDatabaseAdmission, c *controllerEndpointClaims) {
+			p.Owner.Origin = installationProxyPolicyOrigin
+		},
+		"policy only":        func(p *assignmentDatabaseAdmission, c *controllerEndpointClaims) { c.databaseProvisioner = false },
+		"unclaimed listener": func(p *assignmentDatabaseAdmission, c *controllerEndpointClaims) { delete(c.origins, p.Owner.Origin) },
+		"standalone":         func(p *assignmentDatabaseAdmission, c *controllerEndpointClaims) { c.installed = false },
+		"mixed trust": func(p *assignmentDatabaseAdmission, c *controllerEndpointClaims) {
+			p.ServingCertificateFile = server.CertificateFile
+		},
+		"second pin": func(p *assignmentDatabaseAdmission, c *controllerEndpointClaims) {
+			p.PeerSPKISHA256 = hex.EncodeToString(serverPin[:])
+		},
+		"missing pin": func(p *assignmentDatabaseAdmission, c *controllerEndpointClaims) { p.ServingPinFile = dir + "/absent" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			changed, c := profile, fresh()
+			edit(&changed, c)
+			if _, err := changed.open(time.Second, c); err == nil || c.databaseAdmission {
+				t.Fatal("accepted unbound admission profile")
+			}
+		})
+	}
+}

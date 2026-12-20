@@ -100,6 +100,9 @@ func (p assignmentWorkloadPlanPreparation) load(installation string, a workloadP
 		var claimed bool
 		if claims.installedProxyEndpoint(pin, installationProxyPolicyOrigin) && claims.installedProxyEndpoint(databasePin, installationProxyDatabaseOrigin) {
 			claimed = claims.claimProxyEndpoint(databasePin, databaseTrust, installationProxyDatabaseOrigin)
+			if claimed {
+				claims.databaseProvisioner = true
+			}
 		} else {
 			claimed = !bytes.Equal(databaseTrust.ClientCertificate.Leaf.RawSubjectPublicKeyInfo, policyTrust.ClientCertificate.Leaf.RawSubjectPublicKeyInfo) &&
 				claimControllerEndpoint(databasePin, claims.origins, claims.identities)

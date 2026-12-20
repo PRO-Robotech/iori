@@ -18,16 +18,17 @@ import (
 // The installation enrolls the authorities. A declaration can select neither a
 // provider endpoint nor a SQL login, an issuer or a Kubernetes credential.
 type assignmentDatabaseNativeRuntime struct {
-	CNPGFile         string                              `json:"cnpgFile"`
-	Audience         string                              `json:"audience"`
-	MaxPermit        Duration                            `json:"maxPermit"`
-	PollInterval     Duration                            `json:"pollInterval"`
-	DiscoveryTimeout Duration                            `json:"discoveryTimeout"`
-	ReconcileTimeout Duration                            `json:"reconcileTimeout"`
-	Admission        assignmentDatabaseAdmission         `json:"admission"`
-	Close            assignmentDatabaseCloseVerification `json:"close"`
-	Signing          assignmentDatabaseEffectSigning     `json:"signing"`
-	OpenBao          assignmentDatabaseNativeOpenBao     `json:"openBao"`
+	CNPGFile             string                              `json:"cnpgFile"`
+	Audience             string                              `json:"audience"`
+	MaxPermit            Duration                            `json:"maxPermit"`
+	PollInterval         Duration                            `json:"pollInterval"`
+	DiscoveryTimeout     Duration                            `json:"discoveryTimeout"`
+	ReconcileTimeout     Duration                            `json:"reconcileTimeout"`
+	Admission            assignmentDatabaseAdmission         `json:"admission"`
+	CapturePublicKeyFile string                              `json:"capturePublicKeyFile"`
+	Close                assignmentDatabaseCloseVerification `json:"close"`
+	Signing              assignmentDatabaseEffectSigning     `json:"signing"`
+	OpenBao              assignmentDatabaseNativeOpenBao     `json:"openBao"`
 }
 
 type assignmentDatabaseNativeOpenBao struct {
@@ -72,7 +73,7 @@ func (cfg assignmentControllerConfig) validateDatabaseRuntime(external bool) err
 		p.PollInterval.Value() <= 0 || p.PollInterval.Value() >= assignmentDatabaseOwnerLease ||
 		p.DiscoveryTimeout.Value() <= 0 || p.DiscoveryTimeout.Value() > assignmentDatabaseOwnerLease ||
 		p.ReconcileTimeout.Value() <= 0 || p.ReconcileTimeout.Value() > assignmentDatabaseOwnerLease ||
-		!validMaterialPath(p.CNPGFile) || !p.Close.SQL.valid() {
+		!validMaterialPath(p.CNPGFile) || !validMaterialPath(p.CapturePublicKeyFile) || !p.Close.SQL.valid() {
 		return errors.New("invalid database order runtime authority or session limits")
 	}
 	return nil
@@ -111,12 +112,15 @@ func (cfg assignmentControllerConfig) openDatabaseRuntime(claims *controllerEndp
 	if err != nil || cnpg.serverPin != api || cnpg.file.WebhookName != dir.CNPGWebhookName {
 		return nil, dborderowner.ErrDenied
 	}
-	files = append(files, cnpg.file.ApprovalPublicKeyFile)
+	if !distinctAssignmentDatabaseFiles(files, cnpg.file.ApprovalPublicKeyFile, p.CapturePublicKeyFile) || p.Admission.ServingPinFile == "" {
+		return nil, dborderowner.ErrInvalid
+	}
+	files = append(files, cnpg.file.ApprovalPublicKeyFile, p.CapturePublicKeyFile)
 	admission, err := p.Admission.open(cfg.Timeout.Value(), claims, files...)
 	if err != nil {
 		return nil, err
 	}
-	files = append(files, p.Admission.Proof.PublicKeyFile, p.Admission.ServingCertificateFile,
+	files = append(files, p.Admission.Proof.PublicKeyFile, p.Admission.servingMaterial(),
 		p.Admission.Owner.TLS.CertificateFile, p.Admission.Owner.TLS.KeyFile)
 	if !distinctAssignmentDatabaseFiles(files, p.Close.Proof.PublicKeyFile, p.Close.SQL.Directory.DSNFile, p.Close.SQL.Connection.DSNFile) {
 		return nil, dborderowner.ErrInvalid
@@ -199,6 +203,28 @@ func (n *loadedAssignmentDatabaseNative) factory(w *loadedAssignmentInstallation
 			return none, time.Time{}, err
 		}
 		wal := assignmentDatabaseSessionWAL{live: w.embedded.wal, enrolled: input.Approval}
+		// Admission and qualification use the same enrolled controller and
+		// metadata server. Keep the read-only SQL and WAL authority identical
+		// to the ones used at close, and keep the two signing keys separate.
+		qualify := AssignmentDatabaseQualificationReadProfile{Timeout: n.profile.ReconcileTimeout, SQL: n.profile.Close.SQL, CapturePublicKeyFile: n.profile.CapturePublicKeyFile}
+		read, err := qualify.load(n.cnpg, registry, wal)
+		if err != nil {
+			return none, time.Time{}, err
+		}
+		if read.CapturePublicKey.Equal(n.admission.pin.PublicKey) || read.CapturePublicKey.Equal(n.cnpg.approvalKey) {
+			return none, time.Time{}, dborderowner.ErrDenied
+		}
+		peer := n.admission.peer
+		peer.Timeout = read.Timeout
+		issuer, err := NewAssignmentDatabaseQualificationClient(registry.InstallationID, n.cnpg.approvalKey, peer)
+		if err != nil {
+			return none, time.Time{}, err
+		}
+		installer, err := NewAssignmentDatabaseQualificationInstaller(read, issuer)
+		if err != nil {
+			return none, time.Time{}, err
+		}
+		owner.CNPG.PrepareQualification = installer.Ensure
 		if err := n.profile.Close.bind(owner, registry, binding, wal, n.reserved...); err != nil {
 			return none, time.Time{}, err
 		}

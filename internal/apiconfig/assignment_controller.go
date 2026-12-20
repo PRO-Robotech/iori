@@ -150,10 +150,11 @@ type controllerEndpointPin struct {
 }
 
 type controllerEndpointClaims struct {
-	origins, identities map[string]bool
-	installed           bool
-	proxyLeaf           []byte
-	proxyRoots          *x509.CertPool
+	origins, identities                    map[string]bool
+	installed                              bool
+	proxyLeaf                              []byte
+	proxyRoots                             *x509.CertPool
+	databaseProvisioner, databaseAdmission bool
 }
 
 // AssignmentControllerPoll reports discovery through the optional observer and
