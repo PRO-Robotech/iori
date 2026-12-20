@@ -1,0 +1,146 @@
+//go:build linux
+
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package apiconfig
+
+import (
+	"context"
+	"crypto/sha256"
+	"crypto/tls"
+	"encoding/json"
+	"io"
+	"net/http"
+	"strconv"
+	"time"
+
+	"github.com/PRO-Robotech/iori/internal/dborderbridge"
+	"github.com/PRO-Robotech/iori/internal/dborderowner"
+	"github.com/PRO-Robotech/iori/internal/ownerhttp"
+)
+
+type databasePublicationDirectory struct {
+	scope   dborderowner.Scope
+	peer    NativeDatabaseProviderRuntime
+	writers *activeDatabaseWriterSessions
+	slots   chan struct{}
+}
+
+func newDatabasePublicationDirectory(installation string, p AssignmentDatabasePublicationPeer, metadata NativeDatabaseProviderRuntime,
+	admission *AssignmentDatabaseAdmissionProviderPeer, writers *activeDatabaseWriterSessions,
+) (databasePublicationDirectory, error) {
+	scope := p.scope(installation)
+	pin, err := databaseDirectoryPeerFingerprint(p.PeerURI, p.PeerSPKISHA256)
+	if err != nil || !dborderbridge.ValidNativePublicationScope(scope) || writers == nil || writers.installationID != installation {
+		return databasePublicationDirectory{}, dborderowner.ErrInvalid
+	}
+	if p.PeerURI == metadata.PeerURI || pin == metadata.PeerSPKI {
+		return databasePublicationDirectory{}, dborderowner.ErrDenied
+	}
+	if admission != nil {
+		admissionPin, err := admission.fingerprint()
+		if err != nil || p.PeerURI == admission.PeerURI || pin == admissionPin {
+			return databasePublicationDirectory{}, dborderowner.ErrDenied
+		}
+	}
+	return databasePublicationDirectory{scope: scope, peer: NativeDatabaseProviderRuntime{PeerURI: p.PeerURI, PeerSPKI: pin},
+		writers: writers, slots: make(chan struct{}, databaseMetadataConcurrentScopes)}, nil
+}
+
+func (d databasePublicationDirectory) attach(server *http.Server) error {
+	cfg := server.TLSConfig
+	leaf := cfg.Certificates[0].Leaf
+	if ownerhttp.MatchesPeerURI(leaf, d.peer.PeerURI) || sha256.Sum256(leaf.RawSubjectPublicKeyInfo) == d.peer.PeerSPKI {
+		return dborderowner.ErrDenied
+	}
+	verify := cfg.VerifyConnection
+	cfg.VerifyConnection = func(state tls.ConnectionState) error {
+		if len(state.VerifiedChains) != 0 && databaseOwnerPeerIdentity(d.peer.PeerURI, d.peer.PeerSPKI, &state) {
+			return nil
+		}
+		return verify(state)
+	}
+	other := server.Handler
+	server.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.RequestURI == dborderbridge.NativePublicationConfirmationPath || databaseOwnerPeerIdentity(d.peer.PeerURI, d.peer.PeerSPKI, r.TLS) {
+			d.serve(w, r)
+			return
+		}
+		other.ServeHTTP(w, r)
+	})
+	return nil
+}
+
+func (d databasePublicationDirectory) serve(w http.ResponseWriter, r *http.Request) {
+	started := time.Now()
+	w.Header().Set("Cache-Control", "no-store")
+	if r.RequestURI != dborderbridge.NativePublicationConfirmationPath || !providerProbePeer(d.peer, r.TLS, started) ||
+		len(r.Header.Values("Authorization")) != 0 || len(r.Header.Values("Proxy-Authorization")) != 0 ||
+		len(r.Header.Values("X-Vault-Token")) != 0 || len(r.Header.Values("Cookie")) != 0 {
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	if r.Header.Get("Content-Type") != "application/json" || len(r.Header.Values("Content-Type")) != 1 ||
+		len(r.Header.Values("Content-Encoding")) != 0 || len(r.Trailer) != 0 {
+		w.WriteHeader(http.StatusUnsupportedMediaType)
+		return
+	}
+	deadline := started.Add(dborderowner.DatabaseProviderProbeLifetime)
+	if expiry := r.TLS.PeerCertificates[0].NotAfter; expiry.Before(deadline) {
+		deadline = expiry
+	}
+	ctx, cancel := context.WithDeadline(r.Context(), deadline)
+	defer cancel()
+	response := http.NewResponseController(w)
+	if err := response.SetReadDeadline(deadline); err != nil {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, dborderbridge.NativePublicationConfirmationLimit))
+	var request dborderbridge.NativePublicationConfirmationRequest
+	if err != nil || len(r.Trailer) != 0 || !dborderbridge.DecodeNativePublicationPacket(raw, &request) || !request.Valid() {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	if request.Key.Scope != d.scope {
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
+	select {
+	case d.slots <- struct{}{}:
+		defer func() { <-d.slots }()
+	default:
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	committed := false
+	err = d.writers.readPublication(ctx, request.Key, func(read context.Context, id string, fact dborderbridge.NativePublicationObservation) error {
+		fact.Publication.PublishedAt = fact.Publication.PublishedAt.UTC()
+		reply := dborderbridge.NativePublicationConfirmationResponse{Request: request, WriterSessionID: id, Observation: fact}
+		body, err := json.Marshal(reply)
+		now := time.Now()
+		if err != nil || len(body) > dborderbridge.NativePublicationConfirmationLimit || read.Err() != nil ||
+			!reply.Valid(request, started, now) || !providerProbePeer(d.peer, r.TLS, now) {
+			return dborderowner.ErrUnavailable
+		}
+		if err := response.SetWriteDeadline(fact.ValidUntil); err != nil {
+			return dborderowner.ErrUnavailable
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+		committed = true
+		if _, err := w.Write(body); err != nil {
+			return err
+		}
+		return response.Flush()
+	})
+	if err != nil && !committed {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}
+}

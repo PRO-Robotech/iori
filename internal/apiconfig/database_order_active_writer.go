@@ -8,9 +8,12 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/PRO-Robotech/iori/internal/dborderbridge"
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
+	"github.com/PRO-Robotech/iori/internal/kindidentity"
 	"github.com/PRO-Robotech/iori/internal/spec"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
@@ -24,17 +27,20 @@ type activeDatabaseWriterSessions struct {
 }
 
 type activeDatabaseWriterSession struct {
-	profile  dborderbridge.NativeDatabaseProviderProfileSession
-	lifetime context.Context
-	cancel   context.CancelFunc
-	until    time.Time
-	reads    sync.WaitGroup
+	profile         dborderbridge.NativeDatabaseProviderProfileSession
+	readPublication func(context.Context, dborderowner.Key) (dborderbridge.NativePublicationObservation, error)
+	publicationID   string
+	lifetime        context.Context
+	cancel          context.CancelFunc
+	until           time.Time
+	reads           sync.WaitGroup
 }
 
 type activeDatabaseWriterRegistration struct {
 	sessions      *activeDatabaseWriterSessions
 	probe         dborderbridge.NativeDatabaseProviderProbeConfig
 	vaultAudience string
+	publication   bool
 }
 
 func newActiveDatabaseWriterSessions(installationID string) (*activeDatabaseWriterSessions, error) {
@@ -47,6 +53,13 @@ func newActiveDatabaseWriterSessions(installationID string) (*activeDatabaseWrit
 func (r *activeDatabaseWriterRegistration) register(ctx context.Context, owner *dborderbridge.NativeOwner,
 	config dborderbridge.NativeOwnerConfig,
 ) (func(), error) {
+	if r.publication {
+		authority, err := owner.PublicationAuthority(config, r.probe, r.vaultAudience)
+		if err != nil {
+			return nil, err
+		}
+		return r.sessions.registerWithPublication(ctx, authority.ProviderProfile(), authority.Read)
+	}
 	session, err := owner.ProviderProfileSession(config, r.probe, r.vaultAudience)
 	if err != nil {
 		return nil, err
@@ -55,6 +68,12 @@ func (r *activeDatabaseWriterRegistration) register(ctx context.Context, owner *
 }
 
 func (s *activeDatabaseWriterSessions) register(ctx context.Context, profile dborderbridge.NativeDatabaseProviderProfileSession) (func(), error) {
+	return s.registerWithPublication(ctx, profile, nil)
+}
+
+func (s *activeDatabaseWriterSessions) registerWithPublication(ctx context.Context, profile dborderbridge.NativeDatabaseProviderProfileSession,
+	readPublication func(context.Context, dborderowner.Key) (dborderbridge.NativePublicationObservation, error),
+) (func(), error) {
 	if s == nil || ctx == nil || !validDatabaseMetadataScope(profile.Scope) || !jwsv1.ValidID(profile.TargetID) ||
 		!spec.ValidComponentID(profile.ComponentID) || !jwsv1.ValidID(profile.ClusterID) || profile.VaultAudience == "" ||
 		!jwsv1.ValidJTI(profile.ProviderNamespaceUID) || profile.Vault.Validate() != nil ||
@@ -68,6 +87,14 @@ func (s *activeDatabaseWriterSessions) register(ctx context.Context, profile dbo
 	if !bounded {
 		return nil, dborderowner.ErrInvalid
 	}
+	var publicationID string
+	if readPublication != nil {
+		id, err := uuid.NewRandom()
+		if err != nil {
+			return nil, dborderowner.ErrUnavailable
+		}
+		publicationID = id.String()
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if ctx.Err() != nil || !time.Now().Before(until) {
@@ -77,7 +104,8 @@ func (s *activeDatabaseWriterSessions) register(ctx context.Context, profile dbo
 		return nil, dborderowner.ErrConflict
 	}
 	lifetime, cancel := context.WithCancel(ctx)
-	entry := &activeDatabaseWriterSession{profile: profile, lifetime: lifetime, cancel: cancel, until: until}
+	entry := &activeDatabaseWriterSession{profile: profile, readPublication: readPublication, publicationID: publicationID,
+		lifetime: lifetime, cancel: cancel, until: until}
 	s.current = entry
 	return sync.OnceFunc(func() {
 		// Stop new reads under the same lock used to count in-flight reads.
@@ -93,21 +121,9 @@ func (s *activeDatabaseWriterSessions) register(ctx context.Context, profile dbo
 }
 
 func (s *activeDatabaseWriterSessions) resolve(ctx context.Context, scope dborderowner.Scope) (dborderbridge.NativeDatabaseProviderProfileSession, error) {
-	var none dborderbridge.NativeDatabaseProviderProfileSession
-	if s == nil || ctx == nil || ctx.Err() != nil {
-		return none, dborderowner.ErrUnavailable
-	}
-	if !validDatabaseMetadataScope(scope) || scope.InstallationID != s.installationID {
-		return none, dborderowner.ErrDenied
-	}
-	s.mu.Lock()
-	entry := s.current
-	s.mu.Unlock()
-	if entry == nil || entry.profile.Scope != scope {
-		return none, dborderowner.ErrNotFound
-	}
-	if !entry.active() || ctx.Err() != nil {
-		return none, dborderowner.ErrUnavailable
+	entry, err := s.lookup(ctx, scope)
+	if err != nil {
+		return dborderbridge.NativeDatabaseProviderProfileSession{}, err
 	}
 	profile := entry.profile
 	profile.ReadTarget = func(ctx context.Context, asked dborderowner.Scope) (*ioriv1.ControllerTarget, error) {
@@ -137,6 +153,86 @@ func (s *activeDatabaseWriterSessions) resolve(ctx context.Context, scope dborde
 		})
 	}
 	return profile, nil
+}
+
+func (s *activeDatabaseWriterSessions) lookup(ctx context.Context, scope dborderowner.Scope) (*activeDatabaseWriterSession, error) {
+	if s == nil || ctx == nil || ctx.Err() != nil {
+		return nil, dborderowner.ErrUnavailable
+	}
+	if !validDatabaseMetadataScope(scope) || scope.InstallationID != s.installationID {
+		return nil, dborderowner.ErrDenied
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entry := s.current
+	if entry == nil || entry.profile.Scope != scope {
+		return nil, dborderowner.ErrNotFound
+	}
+	if !entry.active() || ctx.Err() != nil {
+		return nil, dborderowner.ErrUnavailable
+	}
+	return entry, nil
+}
+
+func (s *activeDatabaseWriterSessions) readPublication(ctx context.Context, key dborderowner.Key,
+	respond func(context.Context, string, dborderbridge.NativePublicationObservation) error,
+) error {
+	return s.usePublication(ctx, key, func(read context.Context, entry *activeDatabaseWriterSession, fact dborderbridge.NativePublicationObservation) error {
+		// Serialize committing the bounded response with withdrawing the slot.
+		// The read stays counted until the response has been flushed.
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if read.Err() != nil || !entry.active() || !time.Now().Before(fact.ValidUntil) {
+			return dborderowner.ErrUnavailable
+		}
+		return respond(read, entry.publicationID, fact)
+	})
+}
+
+// confirmPublication is the in-process view of the same authority used by the
+// publication directory. Every call acquires the current writer lifetime anew.
+func (s *activeDatabaseWriterSessions) confirmPublication(ctx context.Context, key dborderowner.Key) (kindidentity.BaoDatabaseDataPKIConfirmation, error) {
+	started := time.Now()
+	var result kindidentity.BaoDatabaseDataPKIConfirmation
+	err := s.usePublication(ctx, key, func(_ context.Context, entry *activeDatabaseWriterSession, fact dborderbridge.NativePublicationObservation) error {
+		var err error
+		result, err = kindidentity.ConfirmObservedBaoDatabasePublication(key, entry.publicationID, fact, started)
+		return err
+	})
+	if err != nil {
+		return kindidentity.BaoDatabaseDataPKIConfirmation{}, err
+	}
+	if !time.Now().Before(result.Assignment.ValidUntil) {
+		return kindidentity.BaoDatabaseDataPKIConfirmation{}, dborderowner.ErrUnavailable
+	}
+	return result, nil
+}
+
+func (s *activeDatabaseWriterSessions) usePublication(ctx context.Context, key dborderowner.Key,
+	use func(context.Context, *activeDatabaseWriterSession, dborderbridge.NativePublicationObservation) error,
+) error {
+	entry, err := s.lookup(ctx, key.Scope)
+	if err != nil {
+		return err
+	}
+	if entry.readPublication == nil {
+		return dborderowner.ErrUnavailable
+	}
+	_, err = readActiveDatabaseWriter(ctx, s, entry, func(read context.Context) (struct{}, error) {
+		fact, err := entry.readPublication(read, key)
+		if err != nil {
+			return struct{}{}, err
+		}
+		deadline, _ := read.Deadline()
+		if deadline.Before(fact.ValidUntil) {
+			fact.ValidUntil = deadline.UTC()
+		}
+		if read.Err() != nil || !time.Now().Before(fact.ValidUntil) {
+			return struct{}{}, dborderowner.ErrUnavailable
+		}
+		return struct{}{}, use(read, entry, fact)
+	})
+	return err
 }
 
 func (s *activeDatabaseWriterSession) active() bool {

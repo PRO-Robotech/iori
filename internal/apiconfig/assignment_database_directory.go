@@ -10,6 +10,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
 	"github.com/PRO-Robotech/iori/internal/fenceproof"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
+	"github.com/PRO-Robotech/iori/internal/store"
 )
 
 type assignmentDatabaseOrderDirectory struct {
@@ -20,6 +21,7 @@ type assignmentDatabaseOrderDirectory struct {
 	CNPGWebhookName      string                                   `json:"cnpgWebhookName"`
 	KubernetesSPKISHA256 string                                   `json:"kubernetesSpkiSha256"`
 	AdmissionPeer        *AssignmentDatabaseAdmissionProviderPeer `json:"admissionPeer,omitempty"`
+	PublicationPeer      *AssignmentDatabasePublicationPeer       `json:"publicationPeer,omitempty"`
 }
 
 // AssignmentDatabaseAdmissionProviderPeer enrolls a separate client for the
@@ -30,12 +32,28 @@ type AssignmentDatabaseAdmissionProviderPeer struct {
 	PeerSPKISHA256 string             `json:"peerSpkiSha256"`
 }
 
-func (p AssignmentDatabaseAdmissionProviderPeer) fingerprint() ([sha256.Size]byte, error) {
-	pin, err := ownerFingerprint(p.PeerSPKISHA256)
-	if err != nil || pin == ([sha256.Size]byte{}) || !ownerhttp.ValidPeerURI(p.PeerURI) {
+// AssignmentDatabasePublicationPeer enrolls a dedicated controller client to
+// read publication confirmations for one Environment on the installation directory.
+type AssignmentDatabasePublicationPeer struct {
+	Address        fenceproof.Address `json:"address"`
+	PeerURI        string             `json:"peerUri"`
+	PeerSPKISHA256 string             `json:"peerSpkiSha256"`
+}
+
+func databaseDirectoryPeerFingerprint(uri, fingerprint string) ([sha256.Size]byte, error) {
+	pin, err := ownerFingerprint(fingerprint)
+	if err != nil || pin == ([sha256.Size]byte{}) || !ownerhttp.ValidPeerURI(uri) {
 		return [sha256.Size]byte{}, dborderowner.ErrInvalid
 	}
 	return pin, nil
+}
+
+func (p AssignmentDatabaseAdmissionProviderPeer) fingerprint() ([sha256.Size]byte, error) {
+	return databaseDirectoryPeerFingerprint(p.PeerURI, p.PeerSPKISHA256)
+}
+
+func (p AssignmentDatabasePublicationPeer) scope(installation string) dborderowner.Scope {
+	return dborderowner.Scope{InstallationID: installation, Address: store.Address(p.Address)}
 }
 
 func (p AssignmentDatabaseAdmissionProviderPeer) pin(metadata NativeDatabaseProviderRuntime) ([sha256.Size]byte, error) {
@@ -87,6 +105,7 @@ func (w *loadedAssignmentInstallationWorkload) bindDatabaseDirectoryWriter(cfg a
 	runtime.activeWriter = &activeDatabaseWriterRegistration{
 		sessions: w.databaseWriterSessions, probe: *runtime.ProviderProbe,
 		vaultAudience: w.embedded.local.preparation.material.VaultAudience,
+		publication:   profile.PublicationPeer != nil && runtime.Owner.Registry.Scope == profile.PublicationPeer.scope(cfg.InstallationID),
 	}
 	runtime.ProviderProbe = nil
 	return nil

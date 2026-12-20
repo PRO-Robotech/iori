@@ -40,6 +40,7 @@ func TestBaoDatabasePublicationConfirmedPair(t *testing.T) {
 					ServerSPKISHA256: cfg.ServerSPKISHA256}
 				fact.Assignment.WorkloadServiceAccountID = "sva0123456789abcdefg"
 				fact.Assignment.WorkloadClientID = "soc0123456789abcdefg"
+				fact.Assignment.WriterSessionID = kindPKITestID(31)
 				if changed != nil {
 					changed(&fact)
 				}
@@ -89,6 +90,7 @@ func TestBaoDatabasePublicationConfirmedPair(t *testing.T) {
 			f.Assignment.WorkloadServiceAccountID = "sva0123456789abcdefh"
 		},
 		"workload client": func(f *BaoDatabaseDataPKIConfirmation) { f.Assignment.WorkloadClientID = "soc0123456789abcdefh" },
+		"writer session":  func(f *BaoDatabaseDataPKIConfirmation) { f.Assignment.WriterSessionID = kindPKITestID(32) },
 		"revision":        func(f *BaoDatabaseDataPKIConfirmation) { f.Assignment.AssignmentRevision++ },
 		"WAL":             func(f *BaoDatabaseDataPKIConfirmation) { f.Assignment.WALGeneration++ },
 		"endpoint":        func(f *BaoDatabaseDataPKIConfirmation) { f.ServerSPKISHA256[0] ^= 1 },

@@ -16,6 +16,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/dbordereffect"
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
+	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 )
 
 func (w *loadedAssignmentInstallationWorkload) openAssignmentDatabaseDirectory(ctx context.Context, cfg assignmentControllerConfig,
@@ -65,7 +66,8 @@ func (w *loadedAssignmentInstallationWorkload) openAssignmentDatabaseDirectory(c
 			Listen: profile.Listen, PeerURI: profile.PeerURI, PeerSPKI: peerPin,
 			VaultAudience: w.embedded.local.preparation.material.VaultAudience,
 		},
-		AdmissionPeer: profile.AdmissionPeer, CheckOpenBao: checks.bao, ResolveWriter: sessions.resolve,
+		AdmissionPeer: profile.AdmissionPeer, PublicationPeer: profile.PublicationPeer,
+		CheckOpenBao: checks.bao, ResolveWriter: sessions.resolve, publicationWriters: sessions,
 		CheckCNPG: func(ctx context.Context, _ dborderowner.Scope) (time.Time, error) {
 			liveTarget, liveWriter, err := w.confirmCNPGInstallationWriter(ctx, cfg.InstallationID, identities)
 			if err != nil || liveTarget != target || liveWriter != writer {
@@ -92,6 +94,15 @@ func (w *loadedAssignmentInstallationWorkload) openAssignmentDatabaseDirectory(c
 	}
 	if admissionPin == directoryPin || admissionPin == peerPin || admissionPin == admissionClientPin || admissionClientPin == kubePin {
 		return nil, errors.New("assignment database order directory requires identities distinct from CNPG admission")
+	}
+	if peer := profile.PublicationPeer; peer != nil {
+		pin, err := databaseDirectoryPeerFingerprint(peer.PeerURI, peer.PeerSPKISHA256)
+		if err != nil {
+			return nil, err
+		}
+		if pin == admissionPin || pin == kubePin || ownerhttp.MatchesPeerURI(admissionCertificate.Leaf, peer.PeerURI) {
+			return nil, errors.New("assignment database publication requires an identity distinct from Kubernetes and CNPG admission")
+		}
 	}
 	w.databaseWriterSessions = sessions
 	return server, nil

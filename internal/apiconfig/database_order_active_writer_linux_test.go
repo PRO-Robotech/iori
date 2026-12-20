@@ -14,8 +14,45 @@ import (
 
 	"github.com/PRO-Robotech/iori/internal/dborderbridge"
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
+	"github.com/PRO-Robotech/iori/internal/kindidentity"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
+
+func TestActiveWriterPublicationExpiresWithWriterLease(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newNativeProviderSourceFixture(t)
+		scope := f.session.Scope
+		sessions, err := newActiveDatabaseWriterSessions(scope.InstallationID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lease, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		deadline, _ := lease.Deadline()
+		base := publicationDirectoryObservation(f)
+		release, err := sessions.registerWithPublication(lease, f.session, func(ctx context.Context, key dborderowner.Key) (dborderbridge.NativePublicationObservation, error) {
+			if key != base.Publication.Key {
+				return dborderbridge.NativePublicationObservation{}, dborderowner.ErrNotFound
+			}
+			fact := base
+			fact.ObservedAt, fact.ValidUntil = time.Now().UTC(), time.Now().Add(2*time.Second).UTC()
+			return fact, ctx.Err()
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer release()
+		got, err := sessions.confirmPublication(t.Context(), base.Publication.Key)
+		if err != nil || got.Publication != base.Publication || !got.Assignment.ValidUntil.Equal(deadline) {
+			t.Fatalf("publication exceeded writer lease: %+v, %v", got, err)
+		}
+		<-lease.Done()
+		if got, err := sessions.confirmPublication(t.Context(), base.Publication.Key); got != (kindidentity.BaoDatabaseDataPKIConfirmation{}) ||
+			!errors.Is(err, dborderowner.ErrUnavailable) {
+			t.Fatalf("expired writer returned a publication: %+v, %v", got, err)
+		}
+	})
+}
 
 func TestActiveWriterRejectsInvalidAndExpiredSessions(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {

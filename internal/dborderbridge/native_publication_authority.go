@@ -17,16 +17,16 @@ import (
 // current workload assignment, federated identity, WAL approval and OpenBao
 // endpoint identity.
 type NativePublicationObservation struct {
-	Publication              dborderowner.Publication
-	AssignmentID             string
-	AssignmentGeneration     int64
-	AssignmentRevision       int64
-	WorkloadServiceAccountID string
-	WorkloadClientID         string
-	WALGeneration            uint64
-	ObservedAt               time.Time
-	ValidUntil               time.Time
-	ServerSPKISHA256         [sha256.Size]byte
+	Publication              dborderowner.Publication `json:"publication"`
+	AssignmentID             string                   `json:"assignmentId"`
+	AssignmentGeneration     int64                    `json:"assignmentGeneration"`
+	AssignmentRevision       int64                    `json:"assignmentRevision"`
+	WorkloadServiceAccountID string                   `json:"workloadServiceAccountId"`
+	WorkloadClientID         string                   `json:"workloadClientId"`
+	WALGeneration            uint64                   `json:"walGeneration"`
+	ObservedAt               time.Time                `json:"observedAt"`
+	ValidUntil               time.Time                `json:"validUntil"`
+	ServerSPKISHA256         [sha256.Size]byte        `json:"serverSpkiSha256"`
 }
 
 // NativePublicationAuthority reads through one installed native writer. Each
@@ -57,6 +57,11 @@ func (o *NativeOwner) PublicationAuthority(config NativeOwnerConfig, probe Nativ
 		profile: profile, installation: target.installation, subject: "service_account:" + target.controllerID,
 		serverSPKI: spki, readOrder: o.registry.FindProviderPublication,
 	}, nil
+}
+
+// ProviderProfile returns the read-only provider profile of the same writer.
+func (a *NativePublicationAuthority) ProviderProfile() NativeDatabaseProviderProfileSession {
+	return a.profile
 }
 
 // Read returns the exact publication while its active spec and physical

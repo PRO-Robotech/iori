@@ -34,9 +34,11 @@ type DatabaseEnrollmentConfirmation struct {
 	// Environment bootstrap may precede federation and has no workload pair.
 	WorkloadServiceAccountID string
 	WorkloadClientID         string
-	WALGeneration            uint64
-	ObservedAt               time.Time
-	ValidUntil               time.Time
+	// WriterSessionID distinguishes two publication lifetimes for the same assignment.
+	WriterSessionID string
+	WALGeneration   uint64
+	ObservedAt      time.Time
+	ValidUntil      time.Time
 }
 
 // DatabaseEnrollmentKubernetesJWT obtains a role-audience JWT under a fresh
@@ -224,7 +226,8 @@ func (fact DatabaseEnrollmentConfirmation) sameAssignment(other DatabaseEnrollme
 	return fact.Scope == other.Scope && fact.EnrollmentGeneration == other.EnrollmentGeneration &&
 		fact.AssignmentID == other.AssignmentID && fact.AssignmentGeneration == other.AssignmentGeneration &&
 		fact.AssignmentRevision == other.AssignmentRevision && fact.WALGeneration == other.WALGeneration &&
-		fact.WorkloadServiceAccountID == other.WorkloadServiceAccountID && fact.WorkloadClientID == other.WorkloadClientID
+		fact.WorkloadServiceAccountID == other.WorkloadServiceAccountID && fact.WorkloadClientID == other.WorkloadClientID &&
+		fact.WriterSessionID == other.WriterSessionID
 }
 
 func (fact DatabaseEnrollmentConfirmation) valid(scope dborderowner.Scope, generation string, start, now time.Time) bool {
