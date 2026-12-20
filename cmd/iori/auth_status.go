@@ -134,7 +134,7 @@ func accountLoginInstruction(profile, flag, account string) string {
 	if flag != "" {
 		command += " " + flag
 	}
-	return fmt.Sprintf("Run %s --acr 2 --profile %s and confirm account/%s in Kaname.", command, profile, account)
+	return fmt.Sprintf("Use the Kaname login for account/%s with %s --acr 2 --profile %s. If the account claim still differs, contact the operator about the Kaname session.", account, command, profile)
 }
 
 func (result authStatusResult) writeBrowserLoginHints(stderr io.Writer) {

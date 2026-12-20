@@ -10,10 +10,12 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"mime"
 	"net/http"
 	"net/http/cookiejar"
+	"strconv"
 
 	"golang.org/x/net/publicsuffix"
 
@@ -29,12 +31,12 @@ const (
 
 var errAdminRegistrationResponse = errors.New("Kaname returned an invalid response")
 
-type adminRegistrationClient struct {
+type kanameAuthClient struct {
 	origin string
 	http   *http.Client
 }
 
-func newAdminRegistrationClient(configuredOrigin, caFile string) (*adminRegistrationClient, error) {
+func newAdminRegistrationClient(configuredOrigin, caFile string) (*kanameAuthClient, error) {
 	origin, err := ioriclient.NormalizeOrigin(configuredOrigin)
 	if err != nil {
 		return nil, errors.New("IORI_ADMIN_KANAME_ORIGIN must specify the approved HTTPS origin")
@@ -47,24 +49,28 @@ func newAdminRegistrationClient(configuredOrigin, caFile string) (*adminRegistra
 	if !roots.AppendCertsFromPEM(ca) {
 		return nil, errors.New("IORI_ADMIN_CA_FILE must contain a PEM certificate authority")
 	}
+	return newKanameAuthClient(origin, &http.Transport{
+		TLSClientConfig:   &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12},
+		ForceAttemptHTTP2: true,
+	})
+}
+
+func newKanameAuthClient(origin string, transport *http.Transport) (*kanameAuthClient, error) {
 	jar, err := cookiejar.New(&cookiejar.Options{PublicSuffixList: publicsuffix.List})
 	if err != nil {
 		return nil, errors.New("cannot start the Kaname cookie session")
 	}
-	return &adminRegistrationClient{origin: origin, http: &http.Client{
-		Transport: &http.Transport{
-			TLSClientConfig:   &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12},
-			ForceAttemptHTTP2: true,
-		},
-		Timeout: requestTimeout,
-		Jar:     jar,
+	return &kanameAuthClient{origin: origin, http: &http.Client{
+		Transport: transport,
+		Timeout:   requestTimeout,
+		Jar:       jar,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
 	}}, nil
 }
 
-func (c *adminRegistrationClient) register(ctx context.Context, email string, password []byte) error {
+func (c *kanameAuthClient) register(ctx context.Context, email string, password []byte) error {
 	token, err := c.csrf(ctx, "register")
 	if err != nil {
 		return err
@@ -76,7 +82,7 @@ func (c *adminRegistrationClient) register(ctx context.Context, email string, pa
 	}{Email: email, Password: string(password), CSRFToken: token}, false)
 }
 
-func (c *adminRegistrationClient) confirmEmail(ctx context.Context, code []byte) error {
+func (c *kanameAuthClient) confirmEmail(ctx context.Context, code []byte) error {
 	token, err := c.csrf(ctx, "verify-email-confirm")
 	if err != nil {
 		return err
@@ -87,7 +93,7 @@ func (c *adminRegistrationClient) confirmEmail(ctx context.Context, code []byte)
 	}{Code: string(code), CSRFToken: token}, true)
 }
 
-func (c *adminRegistrationClient) csrf(ctx context.Context, form string) (string, error) {
+func (c *kanameAuthClient) csrf(ctx context.Context, form string) (string, error) {
 	var reply struct {
 		Token string `json:"csrfToken"`
 	}
@@ -100,26 +106,42 @@ func (c *adminRegistrationClient) csrf(ctx context.Context, form string) (string
 	return reply.Token, nil
 }
 
-func (c *adminRegistrationClient) submit(ctx context.Context, verb string, form any, verified bool) error {
-	body, err := json.Marshal(form)
-	if err != nil || len(body) > adminRegistrationFormLimit {
-		return errors.New("the submitted form exceeds the Kaname size limit")
-	}
-	var reply struct {
-		Session struct {
-			EmailVerified *bool `json:"emailVerified"`
-		} `json:"session"`
-	}
-	if err := c.request(ctx, http.MethodPost, verb, body, &reply); err != nil {
+func (c *kanameAuthClient) submit(ctx context.Context, verb string, form any, verified bool) error {
+	actual, err := c.submitSession(ctx, verb, form)
+	if err != nil {
 		return err
 	}
-	if reply.Session.EmailVerified == nil || *reply.Session.EmailVerified != verified {
+	if actual != verified {
 		return errors.New("Kaname returned an unexpected email verification state")
 	}
 	return nil
 }
 
-func (c *adminRegistrationClient) request(ctx context.Context, method, route string, body []byte, reply any) error {
+func (c *kanameAuthClient) submitSession(ctx context.Context, verb string, form any) (bool, error) {
+	var reply struct {
+		Session struct {
+			EmailVerified *bool `json:"emailVerified"`
+		} `json:"session"`
+	}
+	if err := c.postForm(ctx, verb, form, &reply); err != nil {
+		return false, err
+	}
+	if reply.Session.EmailVerified == nil {
+		return false, errors.New("Kaname returned an unexpected email verification state")
+	}
+	return *reply.Session.EmailVerified, nil
+}
+
+func (c *kanameAuthClient) postForm(ctx context.Context, verb string, form, reply any) error {
+	body, err := json.Marshal(form)
+	defer clear(body)
+	if err != nil || len(body) > adminRegistrationFormLimit {
+		return errors.New("the submitted form exceeds the Kaname size limit")
+	}
+	return c.request(ctx, http.MethodPost, verb, body, reply)
+}
+
+func (c *kanameAuthClient) request(ctx context.Context, method, route string, body []byte, reply any) error {
 	request, err := http.NewRequestWithContext(ctx, method, c.origin+adminRegistrationAuthBase+route, bytes.NewReader(body))
 	if err != nil {
 		return errAdminRegistrationResponse
@@ -139,6 +161,11 @@ func (c *adminRegistrationClient) request(ctx context.Context, method, route str
 	case status >= 300 && status < 400:
 		return errors.New("Kaname returned an unexpected redirect")
 	case status == http.StatusTooManyRequests:
+		if values := response.Header.Values("Retry-After"); len(values) == 1 {
+			if seconds, err := strconv.Atoi(values[0]); err == nil && seconds > 0 && seconds <= 86400 && strconv.Itoa(seconds) == values[0] {
+				return fmt.Errorf("Kaname rate limited the request. Retry after %d seconds", seconds)
+			}
+		}
 		return errors.New("Kaname rate limited the request, try again later")
 	case status >= 500:
 		return errors.New("Kaname is temporarily unavailable, try again later")

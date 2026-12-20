@@ -67,6 +67,10 @@ func profileClient(ctx context.Context, name string, mode profileMode) (profileS
 		return session, 3, err
 	}
 	tokenPath, provided := os.LookupEnv("IORI_TOKEN_FILE")
+	selected, scoped := ctx.Value(profileContextKey{}).(selectedContext)
+	if scoped && (provided || vaultFileMode() || !selected.matchesProfile(name, configured)) {
+		return session, 3, contextLoginError(name)
+	}
 	vaultProvider, err := configured.vaultCredentialProvider(name, provided)
 	if err != nil {
 		return session, 2, err
@@ -77,7 +81,7 @@ func profileClient(ctx context.Context, name string, mode profileMode) (profileS
 		if err != nil {
 			return session, 3, err
 		}
-		provider = storedCredentialProvider(verification, configured, tokenPath, true)
+		provider = storedCredentialProvider(verification, configured, tokenPath, !scoped)
 	}
 	if bindActor {
 		credential, err := provider(ctx)
@@ -85,9 +89,15 @@ func profileClient(ctx context.Context, name string, mode profileMode) (profileS
 			return session, ioriclient.ExitCode(ctx.Err()), ctx.Err()
 		}
 		if err != nil {
+			if scoped {
+				return session, 3, contextLoginError(name)
+			}
 			return session, 3, errors.New("Iori credential verification failed")
 		}
 		session.actor = credentialActor(credential)
+		if scoped && session.actor != selected.Actor {
+			return session, 3, contextLoginError(name)
+		}
 		session.activeAccount = credential.ActiveAccount
 		provider = actorProvider(provider, session.actor)
 	}

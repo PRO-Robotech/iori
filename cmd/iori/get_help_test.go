@@ -20,7 +20,7 @@ func TestGetResourceHelp(t *testing.T) {
 		{[]string{"member", "member/usr00000000000000001"}, "member USER_ID --account ACCOUNT_ID\nmember/USER_ID --account ACCOUNT_ID", false},
 		{[]string{"project", "projects"}, "projects [--account ACCOUNT_ID]\nproject PROJECT_ID\nproject/PROJECT_ID", false},
 		{[]string{"grant", "grants"}, "grants --project PROJECT_ID\ngrant BINDING_ID --project PROJECT_ID\ngrant/BINDING_ID --project PROJECT_ID", false},
-		{[]string{"app", "apps", "application", "applications"}, "apps --project PROJECT_ID\napp APP_ID\napp/APP_ID", true},
+		{[]string{"app", "apps", "application", "applications"}, "apps\napps --project PROJECT_ID\napp APP_ID\napp/APP_ID", true},
 		{[]string{"env", "envs", "environment", "environments"}, "envs --app APP_ID\nenv ENV_ID\nenv/ENV_ID", true},
 		{[]string{"assignment", "assignment/" + getTestEnv}, "assignment --env ENV_ID\nassignment/ENV_ID", false},
 		{[]string{"revision", "revisions", "revision/17"}, "revisions --env ENV_ID\nrevision N --env ENV_ID\nrevision/N --env ENV_ID", false},

@@ -96,7 +96,7 @@ func showHelp(args []string, mode helpMode, stdout, stderr io.Writer) int {
 					prefix = "describe database"
 				}
 			}
-		case "profile", "auth", "account", "member", "grant", "project", "app", "env", "spec", "audit", "operation", "image", "secret", "config":
+		case "profile", "auth", "context", "account", "member", "grant", "project", "app", "env", "spec", "audit", "operation", "image", "secret", "config":
 			if len(args) > 1 && !strings.HasPrefix(args[1], "-") {
 				prefix += " " + args[1]
 			}
@@ -146,17 +146,33 @@ func showHelp(args []string, mode helpMode, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "Show the revision, platform and Go version of this CLI without contacting the API. Compare gitCommit with sourceRevision in release.json.")
 	case "profile", "profile set":
 		fmt.Fprintln(stdout, "For direct HTTPS access, use a trusted profile supplied by your operator. To use the installed profile instead, run iori admin attach --help.")
+		fmt.Fprintln(stdout, "Use --trust-file by itself when the file already contains both Iori origins.")
 	case "auth", "auth login":
 		if mode == attachedConsoleHelp {
 			fmt.Fprintf(stdout, "The console uses the installed Iori profile and loopback callback port %d. Open the displayed URL in your browser and confirm the code.\n", adminTunnelCallback)
 			fmt.Fprintln(stdout, "Run auth login --acr 2 first. Use auth login --registration --acr 2 with the same user for projects and app registration.")
 			fmt.Fprintln(stdout, "Use auth login --vault --acr 2 for secrets and configs.")
 		} else {
-			fmt.Fprintln(stdout, "Sign in first. Use --registration with the same user for projects and app registration. Use --vault for secrets and configs.")
+			fmt.Fprintln(stdout, "Create a user with iori auth register, or sign in with iori auth login --acr 2. Complete the required factors in the Kaname browser.")
+			fmt.Fprintln(stdout, "Use --registration with the same user for projects and app registration. Use --vault for secrets and configs.")
+		}
+	case "auth register", "auth verify-email", "auth recover":
+		fmt.Fprintln(stdout, "Run this command in a local terminal with an operator-supplied trusted profile. Enter passwords and codes in the hidden prompts.")
+		switch prefix {
+		case "auth register":
+			fmt.Fprintln(stdout, "Use the address in your invitation if you have one. After an interruption, continue with iori auth verify-email. Sign in with iori auth login --acr 2 after verification.")
+		case "auth verify-email":
+			fmt.Fprintln(stdout, "Enter your current password and the code from your email. Add --resend to request a new code instead of using one already received.")
+		case "auth recover":
+			fmt.Fprintln(stdout, "Request recovery first. Run the same command with --complete to enter the emailed code and a new password.")
 		}
 	case "auth status":
 		fmt.Fprintln(stdout, "Inspect saved credentials locally. Use --account with a Kaname ID or account/ID to compare their account claims to that account.")
 		fmt.Fprintln(stdout, "An absent claim is shown separately. The API checks access when you request a resource.")
+	case "context", "context use", "context current", "context clear":
+		fmt.Fprintln(stdout, "Use get accounts -o name and get projects -o name to find exact IDs. Sign into the Iori and Kaname registration profiles as the same user.")
+		fmt.Fprintln(stdout, "The selection gives get apps a default project. Mutations still take explicit resource IDs. Use auth status --account ACCOUNT_ID to inspect signed account claims.")
+		fmt.Fprintln(stdout, "Use context current to check your selection, or context clear to remove it. An attached console keeps its selection for the current session.")
 	case "deploy", "apply":
 		fmt.Fprintln(stdout, "apply and deploy replace the full Iori declaration. Use env/ENV_ID or --env ENV_ID and exactly one of -f, --filename or --spec.")
 		fmt.Fprintln(stdout, "Validate the spec before deployment. Save an intent file to resume the same request after an interruption.")
@@ -193,6 +209,7 @@ func showHelp(args []string, mode helpMode, stdout, stderr io.Writer) int {
 			fmt.Fprintln(stdout, "For the controller and registration service account, open the admin console and use project grant --help.")
 		}
 		fmt.Fprintln(stdout, "Inspect access with get grants --project PROJECT_ID -o wide. After a change, use get grant/BINDING_ID --project PROJECT_ID. Reuse the same intent to recover an interrupted operation.")
+		fmt.Fprintln(stdout, "To change a role, create the replacement grant and verify its binding. Then revoke the original grant by ID. If immediate removal is required, revoke the original first.")
 	case "account status", "member status":
 		fmt.Fprintln(stdout, "Read your original Kaname operation once. Sign in again as the same user after reconnecting. The result records the state when the operation finished.")
 		if prefix == "member status" {

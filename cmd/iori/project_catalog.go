@@ -12,6 +12,7 @@ import (
 
 	"github.com/PRO-Robotech/corelib/ids"
 
+	"github.com/PRO-Robotech/iori/internal/cliintent"
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
 )
 
@@ -24,6 +25,7 @@ type projectCatalog struct {
 	projects           []ioriclient.KanameProject
 	kaname             *ioriclient.ChildRegistrationClient
 	primary            profile
+	actor              cliintent.Actor
 	primaryCredentials ioriclient.CredentialProvider
 	userID             string
 	registrationOrigin string
@@ -126,7 +128,7 @@ func openKanameCatalog(ctx context.Context, name string) (*projectCatalog, error
 		return nil, err
 	}
 	return &projectCatalog{
-		kaname: kaname, primary: primary, userID: userID,
+		kaname: kaname, primary: primary, actor: actor, userID: userID,
 		primaryCredentials: boundPrimaryBrowserCredential(primarySource, actor), registrationOrigin: native.Audience,
 	}, nil
 }

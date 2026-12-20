@@ -90,7 +90,7 @@ func parseProfileCommand(cmd *command, flags *commandFlags, args []string) (comm
 		switch f.Name {
 		case "acr":
 			invalid = invalid || acrlevel.Rank(cmd.login.acr) == 0
-		case "ca-file", "trust-file":
+		case "api-url", "portal-url", "ca-file", "trust-file":
 			invalid = invalid || f.Value.String() == ""
 		case "profile":
 			invalid = invalid || cmd.name == "profile set"
@@ -102,7 +102,12 @@ func parseProfileCommand(cmd *command, flags *commandFlags, args []string) (comm
 		}
 		invalid = invalid || cmd.login.vault || !acrlevel.Satisfies(cmd.login.acr, registrationACR)
 	}
-	if invalid || (cmd.name == "profile set" && (cmd.profileUpdate.apiURL == "" || cmd.profileUpdate.portalURL == "")) {
+	if cmd.name == "profile set" {
+		options := cmd.profileUpdate
+		api, portal := options.apiURL != "", options.portalURL != ""
+		invalid = invalid || api != portal || (!api && options.trustFile == "")
+	}
+	if invalid {
 		return *cmd, flags.argumentError("invalid " + cmd.name + " options")
 	}
 	if cmd.login.callbackPort != 0 && !cmd.login.noBrowser {
@@ -135,7 +140,11 @@ func saveProfile(name string, options profileOptions) error {
 	if err != nil {
 		return errors.New("Iori profile set requires an operator trust profile in --trust-file or the existing profile")
 	}
-	configured.APIURL, configured.PortalURL, err = profileOrigins(options.apiURL, options.portalURL)
+	api, portal := options.apiURL, options.portalURL
+	if api == "" && portal == "" && options.trustFile != "" {
+		api, portal = configured.APIURL, configured.PortalURL
+	}
+	configured.APIURL, configured.PortalURL, err = profileOrigins(api, portal)
 	if err != nil {
 		return err
 	}

@@ -66,10 +66,12 @@ Examples:
   iori get grant/BINDING_ID --project project/PROJECT_ID -o json`,
 	"app": `List applications in one project or show one by ID.
 Copy project/PROJECT_ID from iori get projects -o name, or use the project ID.
+Use iori context use --project project/PROJECT_ID to save the default project for iori get apps.
 Reuse app/APP_ID from -o name with iori get envs --app app/APP_ID.
 For the list, use --page-size N and --page-token TOKEN.
 
 Usage:
+  iori get apps
   iori get apps --project PROJECT_ID
   iori get app APP_ID
   iori get app/APP_ID

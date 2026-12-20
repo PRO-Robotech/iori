@@ -33,16 +33,24 @@ import (
 
 const usage = `Usage:
   iori version [--client] [-o table|json]
-  iori profile set NAME --api-url HTTPS_ORIGIN --portal-url HTTPS_ORIGIN [--ca-file PATH] [--trust-file PATH]
+  iori profile set NAME --trust-file PATH [--api-url HTTPS_ORIGIN --portal-url HTTPS_ORIGIN] [--ca-file PATH]
+  iori profile set NAME --api-url HTTPS_ORIGIN --portal-url HTTPS_ORIGIN [--ca-file PATH]
+  iori auth register [--email EMAIL]` + profileSelectionUsage + ` [-o table|json]
+  iori auth verify-email [--email EMAIL] [--resend]` + profileSelectionUsage + ` [-o table|json]
+  iori auth recover [--email EMAIL] [--complete]` + profileSelectionUsage + ` [-o table|json]
   iori auth login [--vault | --registration]` + profileSelectionUsage + ` [--acr ACR]` + manualCallbackUsage + `
   iori auth status [--account ACCOUNT_ID|account/ID]` + profileSelectionUsage + ` [-o table|json]
+  iori context use --account account/ID [--project project/ID]` + profileSelectionUsage + ` [-o table|name|json]
+  iori context use --project project/ID` + profileSelectionUsage + ` [-o table|name|json]
+  iori context current` + profileSelectionUsage + ` [-o table|name|json]
+  iori context clear` + profileSelectionUsage + ` [-o table|json]
   iori get accounts | iori get projects [--account ACCOUNT_ID] [-o table|wide|name|json]
   iori get account ACCOUNT_ID | iori get project PROJECT_ID [-o table|wide|name|json]
   iori get member USER_ID --account ACCOUNT_ID [-o table|wide|name|json]
   iori get member/USER_ID --account ACCOUNT_ID [-o table|wide|name|json]
   iori get grants --project PROJECT_ID [-o table|wide|name|json]
   iori get grant BINDING_ID --project PROJECT_ID [-o table|wide|name|json]
-  iori get apps --project PROJECT_ID | iori get envs --app APP_ID [-o table|wide|name|json]
+  iori get apps [--project PROJECT_ID] | iori get envs --app APP_ID [-o table|wide|name|json]
   iori get app APP_ID | iori get env ENV_ID [-o table|wide|name|json]
   iori get assignment --env ENV_ID [-o table|wide|name|json]
   iori get revisions --env ENV_ID [-o table|wide|name|json]
@@ -109,7 +117,8 @@ const usage = `Usage:
 
 Standard commands accept --profile NAME and -o json (or --output json).
 Use iori help COMMAND for command-specific help.
-For Kaname-backed registration, sign in with iori auth login and iori auth login --registration.
+For a first Kaname login, start with iori auth register. For an existing user, use iori auth login --acr 2.
+For registering projects, applications and environments, also use iori auth login --registration --acr 2.
 For protected Vault requests, sign in with iori auth login and iori auth login --vault.
 For file credentials, set IORI_VAULT_TOKEN_FILE and IORI_VAULT_AUDIENCE.
 Set IORI_VAULT_CLIENT_ID if the Vault token uses a separate human OAuth client.`
@@ -127,6 +136,8 @@ type command struct {
 	reserveOnly, ifEmpty                                                     bool
 	timeout                                                                  time.Duration
 	login                                                                    loginOptions
+	selfService                                                              selfServiceOptions
+	contextScope                                                             contextScope
 	logs                                                                     logOptions
 	imageImport                                                              imageImportOptions
 	copy                                                                     copyOptions
@@ -142,7 +153,8 @@ func main() {
 		os.Exit(runKyvernoDockerHelper(os.Args[1:], os.Stdin, os.Stdout, kyvernoVerifierTokenFile))
 	}
 	signals := []os.Signal{os.Interrupt}
-	if len(os.Args) > 1 && os.Args[1] == "admin" {
+	if len(os.Args) > 1 && (os.Args[1] == "admin" ||
+		(len(os.Args) > 2 && os.Args[1] == "auth" && isSelfServiceCommand("auth "+os.Args[2]))) {
 		signals = append(signals, syscall.SIGTERM)
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), signals...)
@@ -192,6 +204,9 @@ func runStandardCommand(ctx context.Context, args []string, mode helpMode, stdou
 		fmt.Fprintln(stderr, err)
 		return 2
 	}
+	if mode == localHelp && isSelfServiceCommand(cmd.name) {
+		return runLocalSelfService(ctx, cmd, os.Stdin, stdout, stderr)
+	}
 	return runParsedCommand(ctx, cmd, stdout, stderr)
 }
 
@@ -217,6 +232,11 @@ func runParsedCommand(ctx context.Context, cmd command, stdout, stderr io.Writer
 		return runAuthStatus(ctx, cmd, stdout, stderr)
 	case "auth login":
 		return runAuthLogin(ctx, cmd, stdout, stderr)
+	case "auth register", "auth verify-email", "auth recover":
+		fmt.Fprintln(stderr, "Run iori "+cmd.name+" in your local terminal with a trusted profile. The installed registration flow is described by iori admin attach --help.")
+		return 2
+	case "context use", "context current", "context clear":
+		return runContextCommand(ctx, cmd, stdout, stderr)
 	case "profile set":
 		return runProfileSet(cmd, stdout, stderr)
 	case "logs":
@@ -255,6 +275,19 @@ func runParsedCommand(ctx context.Context, cmd command, stdout, stderr io.Writer
 	mode := boundReads
 	if cmd.name == "spec validate" {
 		mode = singleExchange
+	}
+	if cmd.name == "app list" && cmd.parentID == "" {
+		selected, err := readSelectedContext(cmd.profile)
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return 2
+		}
+		if selected.Scope.ProjectID == "" {
+			fmt.Fprintln(stderr, "Select a project with iori context use --project project/ID or pass --project to iori get apps.")
+			return 2
+		}
+		ctx = context.WithValue(ctx, profileContextKey{}, selected)
+		cmd.parentID = selected.Scope.ProjectID
 	}
 	session, code, err := profileClient(ctx, cmd.profile, mode)
 	if err != nil {
@@ -362,7 +395,7 @@ func parseCommand(args []string) (command, error) {
 	args = args[1:]
 	var parent string
 	switch cmd.name {
-	case "account", "member", "grant", "project", "app", "env", "spec", "audit", "operation", "secret", "config", "auth", "profile", "image":
+	case "account", "member", "grant", "project", "app", "env", "spec", "audit", "operation", "secret", "config", "auth", "profile", "context", "image":
 		if len(args) == 0 || args[0] == "--help" || args[0] == "-h" {
 			return cmd, flag.ErrHelp
 		}
@@ -390,7 +423,9 @@ func parseCommand(args []string) (command, error) {
 	flags.StringVar(&cmd.profile, "profile", profile, "Iori profile")
 	defaultOutput := "json"
 	switch cmd.name {
-	case "top", "copy", "account create", "account status", "member invite", "member status", "grant create", "grant revoke", "auth status", "project create", "project status":
+	case "top", "copy", "account create", "account status", "member invite", "member status", "grant create", "grant revoke", "auth status", "auth register", "auth verify-email", "auth recover", "project create", "project status":
+		defaultOutput = "table"
+	case "context use", "context current", "context clear":
 		defaultOutput = "table"
 	}
 	flags.StringVar(&cmd.output, "output", defaultOutput, "output format")
@@ -412,6 +447,10 @@ func parseCommand(args []string) (command, error) {
 		return parseProjectCreate(&cmd, flags, args)
 	case "project status":
 		return parseProjectStatus(&cmd, flags, args)
+	case "auth register", "auth verify-email", "auth recover":
+		return parseSelfServiceCommand(&cmd, flags, args)
+	case "context use", "context current", "context clear":
+		return parseContextCommand(&cmd, flags, args)
 	}
 	if cmd.name == "auth status" {
 		singleStringFlag(flags, "account", &cmd.expectedAccount)

@@ -55,7 +55,7 @@ func runAdminRegister(ctx context.Context, args []string, stdin io.Reader, stdou
 	return runAdminRegistration(ctx, client, address, nil, stdin, stdout, stderr)
 }
 
-func runAdminRegistration(ctx context.Context, client *adminRegistrationClient, address string, mailbox *adminTestMailbox,
+func runAdminRegistration(ctx context.Context, client *kanameAuthClient, address string, mailbox *adminTestMailbox,
 	stdin io.Reader, stdout, stderr io.Writer,
 ) (exit int) {
 	stdin, restore, err := protectAdminRegistrationInput(ctx, stdin)

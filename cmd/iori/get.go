@@ -280,8 +280,8 @@ func parseGet(args []string, profile, commandName string) (command, error) {
 			}
 			cmd.name = "app get"
 		} else {
-			if suppliedApp || suppliedEnv || !ids.IsValid(project, "prj") {
-				return cmd, errors.New("use iori get apps --project PROJECT_ID or --project project/PROJECT_ID. Find the project with iori get projects -o name")
+			if suppliedApp || suppliedEnv || (suppliedProject && !ids.IsValid(project, "prj")) {
+				return cmd, errors.New("use iori get apps with a selected project or pass --project PROJECT_ID. Find the project with iori get projects -o name")
 			}
 			cmd.name, cmd.parentID = "app list", project
 		}

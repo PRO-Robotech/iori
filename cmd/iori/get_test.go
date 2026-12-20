@@ -35,6 +35,7 @@ func TestGetCommandReadsIDsWithoutChangingExistingJSONCommands(t *testing.T) {
 		{"get accounts", "account list", "", "", "table"},
 		{"get projects", "project list", "", "", "table"},
 		{"get projects --account acc00000000000000009", "project list", "", "acc00000000000000009", "table"},
+		{"get apps", "app list", "", "", "table"},
 		{"get apps --project " + getTestProject, "app list", "", getTestProject, "table"},
 		{"get -o wide applications --project " + getTestProject, "app list", "", getTestProject, "wide"},
 		{"get application -o name " + getTestApp, "app get", getTestApp, "", "name"},
@@ -147,7 +148,7 @@ func TestCatalogReferencesNavigateToEnvironmentDiagnostics(t *testing.T) {
 
 func TestGetRejectsUnsupportedScopeAndNeverEchoesInput(t *testing.T) {
 	t.Setenv("IORI_PROFILE", "default")
-	for _, args := range []string{"get apps", "get envs", "get envs --project " + getTestProject, "get env foo-private",
+	for _, args := range []string{"get apps --project=", "get envs", "get envs --project " + getTestProject, "get env foo-private",
 		"get projects --page-size 1", "get app " + getTestApp + " --project " + getTestProject,
 		"get app " + getTestApp + " --page-token private-cursor", "get app " + getTestApp + " extra",
 		"get projects -o yaml", "get rolebindings", "get projects --unsupported=private", "get apps --project invalid", "get apps -o --help",
