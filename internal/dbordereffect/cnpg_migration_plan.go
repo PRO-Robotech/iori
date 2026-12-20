@@ -134,9 +134,9 @@ func CNPGMigrationApprovalMessage(approval CNPGMigrationApproval) ([]byte, error
 }
 
 func (t CNPGMigrationTarget) valid() bool {
-	job, db := t.Job, t.Database
+	job := t.Job
 	key, gate := job.Key, job.Gate
-	scope := db.Order.Key.Scope
+	scope := t.Database.Order.Key.Scope
 	a := scope.Address
 	jobEnv := key.Address
 	if !gate.Open || key.InstallationID != scope.InstallationID || jobEnv.AccountID != a.AccountID ||
@@ -148,6 +148,12 @@ func (t CNPGMigrationTarget) valid() bool {
 		!workloaddelivery.ValidMaterialDigest(job.ImageDigest) {
 		return false
 	}
+	return t.Database.valid()
+}
+
+func (db CNPGMigrationDatabase) valid() bool {
+	scope := db.Order.Key.Scope
+	a := scope.Address
 	_, versionOK := databaseidentity.RegistrationTime(db.RegisteredVersion)
 	return databaseidentity.ValidSourceID(db.SourceID) && db.SourceID == databaseidentity.SourceID(scope.InstallationID,
 		a.AccountID, a.ProjectID, a.ApplicationID, a.EnvironmentID, db.Order.Key.RequestID) && versionOK &&
@@ -185,16 +191,24 @@ func (v *CNPGMigrationVerifier) Verify(ctx context.Context, approval CNPGMigrati
 		!workloaddelivery.ValidMaterialDigest(current.ServerLeafDERSHA256) {
 		return empty, dborderowner.ErrDenied
 	}
+	login := cnpgMigrationLogin(target.Job.Key, target.Database.Resources)
+	if login == "" || ctx.Err() != nil {
+		return empty, dborderowner.ErrUnavailable
+	}
+	approval.IssuedAt, approval.ExpiresAt = approval.IssuedAt.UTC(), approval.ExpiresAt.UTC()
+	return CNPGMigrationPlan{approval: approval, login: login,
+		digest: domainDigest(cnpgMigrationApprovalDomain, message[len(cnpgMigrationApprovalDomain)+1:]), serverLeaf: current.ServerLeafDERSHA256}, nil
+}
+
+func cnpgMigrationLogin(job jobledger.Key, resources dborderowner.Resources) string {
 	roleKey := struct {
 		Job                     jobledger.Key
 		ClusterUID, DatabaseUID string
-	}{target.Job.Key, target.Database.Resources.DatabaseClusterUID, target.Database.Resources.DatabaseUID}
-	roleBytes, err := json.Marshal(roleKey)
-	if err != nil || ctx.Err() != nil {
-		return empty, dborderowner.ErrUnavailable
+	}{job, resources.DatabaseClusterUID, resources.DatabaseUID}
+	raw, err := json.Marshal(roleKey)
+	if err != nil {
+		return ""
 	}
-	roleDigest := strings.TrimPrefix(domainDigest(cnpgMigrationLoginDomain, roleBytes), "sha256:")
-	approval.IssuedAt, approval.ExpiresAt = approval.IssuedAt.UTC(), approval.ExpiresAt.UTC()
-	return CNPGMigrationPlan{approval: approval, login: cnpgMigrationLoginPrefix + roleDigest[:32],
-		digest: domainDigest(cnpgMigrationApprovalDomain, message[len(cnpgMigrationApprovalDomain)+1:]), serverLeaf: current.ServerLeafDERSHA256}, nil
+	roleDigest := strings.TrimPrefix(domainDigest(cnpgMigrationLoginDomain, raw), "sha256:")
+	return cnpgMigrationLoginPrefix + roleDigest[:32]
 }
