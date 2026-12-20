@@ -14,7 +14,7 @@
 | `envoy` | `prt-envoy` | `iori-envoy` | gateway-helm и envoy-crds v1.10.1, gateway-api-crds 1.6.1 |
 | `iori-observability` | `prt-observability` | `iori-observability` | victoria-metrics-operator 0.69.0, VictoriaMetrics Operator v0.76.0 |
 | `iori-kyverno` | `prt-kyverno` | `iori-kyverno` | kyverno 3.10.0, Kyverno v1.20.0 |
-| `kaname` | `prt-kaname` | `iori-kaname` | kaname 0.1.0 с шестью патчами из kaname-installation 0.1.23, ревизия `f564026b1a9776b19a08a781a6ddbbd8fe239764` |
+| `kaname` | `prt-kaname` | `iori-kaname` | kaname 0.1.0 с шестью патчами из kaname-installation 0.1.24, ревизия `f564026b1a9776b19a08a781a6ddbbd8fe239764` |
 | `application-publisher` | `prt-oci-publish` | `iori-oci-publish` | Издатель образов из того же пакета Iori |
 | `iori` | `prt-iori` | `iori` | Компоненты Iori из того же пакета |
 
@@ -28,11 +28,12 @@ Zot chart по умолчанию указывает v2.1.21. В профиле 
 
 В распакованном пакете [профиль узла](kind-openbao.yaml) подключает открытые параметры доверия, настройки kubelet из `node/credentials.json` и двоичные файлы той же сборки. Для закрытого OCI служебное удостоверение Pod получает ограниченный доступ к нужному репозиторию Zot. [Доступ к Zot](zot-workload-identity.md)
 
-Все действия по настройке выполняют установленные компоненты. После последнего `helm install --create-namespace --wait` разрешена только приёмка. Если релиз не запустился, исправьте пакет и повторите последовательность на новом Kind.
+Helm создаёт исходные объекты. Дальнейшие изменения ресурсов Kubernetes выполняют только контроллеры при сверке состояния. Установочные скрипты и запись состояния из init-контейнеров, хуков и разовых Job исключены. После последнего `helm install --create-namespace --wait` разрешена только приёмка. Если релиз не запустился, исправьте пакет и повторите последовательность на новом Kind.
 
 * Единственный каталог публичных CA платформы находится в `prt-trust-manager/openbao-trust-source`. Trust-manager распространяет выбранные сертификаты в целевые ConfigMap. [OpenBao и cert-manager](../../../docs/product/production/openbao-platform.md) обеспечивают выпуск сертификатов, создание и повторное использование секретов. В Helm передаются только публичные данные. Материалы восстановления OpenBao создаются при инициализации и существуют вне релиза.
 * [Профиль Kaname](kind-kaname.yaml) закрепляет доверенных посредников и подключение SMTP. [Mailpit](helm/kaname-test-mailbox/README.md) предназначен для тестовых адресов. [Публичный вход Kaname](helm/kaname-auth-edge/README.md) и три маршрута Iori указывают на общий прикладной шлюз `prt-iori/iori-gateway` за Envoy.
-* [Профиль Iori](iori-openbao.yaml) использует один Cluster CNPG, допуск WAL и миграцию в init-контейнере Pod API. [Издатель платформы](helm/launch-publisher/README.md) и [издатель пользовательских образов](helm/application-publisher/README.md) получают разные удостоверения и сертификаты подписи.
+* В [профиле Iori](iori-openbao.yaml) один Cluster CNPG. Контроллер сверяет WAL и определяет доступ к БД через NetworkPolicy. Init-контейнер Pod API читает допуск и выполняет SQL-миграцию. [Порядок и полномочия](../../../docs/deployment/openbao-bootstrap-calls.md).
+* Издатель в `prt-oci-publish` сверяет дайджест лаунчера, подписывает образ и проверяет его в Zot. Прикладной импорт использует отдельные полномочия. Состояние готовности издателя входит в ожидание Helm.
 
 ### Приёмка после последнего Helm install
 

@@ -284,6 +284,14 @@ def archived_inputs(version, restored):
             if path in restored:
                 destination.write_bytes(restored[path])
                 shutil.copymode(SCRIPTS.parent / path, destination)
+            elif version == 77 and path in {
+                "deploy/platform/kaname/templates/bao-agent.yaml",
+                "deploy/platform/openbao/templates/authorization-controller.yaml",
+            }:
+                # These files were removed in v78. The reverse patch recreates
+                # their exact contents, checked against the v77 manifest below.
+                if (SCRIPTS.parent / path).exists():
+                    raise ValueError(f"retired chart resource is present: {path}")
             else:
                 shutil.copy(SCRIPTS.parent / path, destination)
         subprocess.run(("git", "apply", "--reverse", fixture), cwd=root, check=True)
@@ -299,8 +307,12 @@ def checked_inputs(previous, expected):
 
 
 V78_PLATFORM_ADDITIONS = (
+    "deploy/platform/kaname/files/publication-reader.sql",
     "deploy/platform/kaname/templates/environment-withdrawal.yaml",
+    "deploy/platform/kaname/templates/postgresql-ingress.yaml",
     "deploy/platform/openbao/templates/_native-job-signing.tpl",
+    "deploy/platform/openbao/templates/certificate-publication-prerequisites.yaml",
+    "deploy/platform/openbao/templates/platform-key-publication.yaml",
 )
 
 
@@ -308,7 +320,7 @@ V78_PLATFORM_ADDITIONS = (
 def v77_inputs():
     # Recover the sources of the last v77 candidate, including its OpenBao verifier policy.
     previous = archived_inputs(77, {})
-    return checked_inputs(previous, "606643ea131cab324cda834aabc0503ece93fa6846fa4f68ee312dcf1655c9db")
+    return checked_inputs(previous, "1a185cb96b5b36fe7527863efa9193121f0891c9c6a00d0d29c6e3634391b2c5")
 
 
 @cache
@@ -6617,7 +6629,9 @@ class ReleaseComponentsV78Test(ReleaseComponentsFixture):
             inventory(build, "iori", "go1.26.12")
 
     def test_rejects_previous_controller_chart_and_changed_job_sql(self):
+        helper = "deploy/platform/kyverno/registry-helper.yaml"
         for path, data in ((PLATFORM_IORI_CHART, v77_charts()[PLATFORM_IORI_CHART]),
+                           (helper, v77_inputs()[helper]),
                            ("deploy/postgresql/20261220100000_kind_job_outcome_readback.sql", b"SELECT 1;\n")):
             with self.subTest(path=path):
                 previous = (self.bundle / path).read_bytes()

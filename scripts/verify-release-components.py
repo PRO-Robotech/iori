@@ -482,8 +482,9 @@ def verify_site_assets(root, assets, checksums, version):
         installations = HELM_INVENTORY["PLATFORM_INSTALLATIONS"]
         require(checksums.get(installations) == HELM_INVENTORY["PLATFORM_INSTALLATIONS_SHA256"][version],
                 "unexpected namespace installation plan")
-        require(checksums.get("deploy/platform/kyverno/registry-helper.yaml") == HELM_INVENTORY["V60_HELPER_SHA256"],
-                "unexpected Kyverno registry helper values")
+        helper = "deploy/platform/kyverno/registry-helper.yaml"
+        expected_helper = HELM_INVENTORY["V78_HELPER_SHA256" if version >= 78 else "V60_HELPER_SHA256"]
+        require(checksums.get(helper) == expected_helper, f"unexpected Kyverno registry helper values: {helper}")
     require(isinstance(assets, dict) and set(assets) == expected, "unexpected release site asset inventory")
     if version >= 62:
         HELM_INVENTORY["verify_database_order_sql"](root, version)
