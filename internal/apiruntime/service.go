@@ -114,6 +114,12 @@ func assembleService(repo *store.Store, public *access.Kaname, cfg Config, owner
 			return nil, err
 		}
 	}
+	if cfg.DatabaseOrderStatus != nil {
+		svc, err = svc.WithDatabaseOrderStatus(cfg.DatabaseOrderStatus)
+		if err != nil {
+			return nil, fmt.Errorf("configure database order status: %w", err)
+		}
+	}
 	if cfg.WorkloadLogs != nil {
 		return svc.WithWorkloadLogs(cfg.WorkloadLogs)
 	}

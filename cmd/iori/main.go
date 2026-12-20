@@ -71,6 +71,9 @@ const usage = `Usage:
   iori audit list --env ID [--page-size N] [--page-token TOKEN]
   iori operation get --id ID [-o table|wide|json]
   iori describe env ENV_ID [-o table|json]
+  iori describe database REQUEST_ID --env ENV_ID [-o table|json]
+  iori describe database/SOURCE_ID --env ENV_ID [-o table|json]
+  iori wait --for=condition=Ready database/SOURCE_ID --env ENV_ID [--timeout 10m] [-o table|json]
   iori top env ENV_ID [--since 15m | --start UNIX --end UNIX] [--step 1m] [-o table|wide|json]
   iori status env/ENV_ID [--revision N] [--watch --timeout 10m] [-o table|wide|json]
   iori status --env ENV_ID [--revision N] [--watch --timeout 10m] [-o table|wide|json]
@@ -259,6 +262,8 @@ func runParsedCommand(ctx context.Context, cmd command, stdout, stderr io.Writer
 		result, metadata, err = client.GetEnvironmentForDisplay(ctx, cmd.resourceID)
 	case "database list", "database get":
 		return runGetDatabaseOrders(ctx, client, cmd, stdout, stderr)
+	case "database describe", "database wait":
+		return runDatabaseOrderStatus(ctx, client, cmd, stdout, stderr)
 	case "assignment get":
 		result, metadata, err = client.GetControllerAssignment(ctx, cmd.envID)
 	case "top":
@@ -361,6 +366,8 @@ func parseCommand(args []string) (command, error) {
 		return parseGet(args, profile, cmd.name)
 	case "logs":
 		return parseLogsCommand(args, profile)
+	case "wait":
+		return parseDatabaseWait(args, profile)
 	}
 	flags := newCommandFlags(cmd.name)
 	flags.StringVar(&cmd.profile, "profile", profile, "Iori profile")

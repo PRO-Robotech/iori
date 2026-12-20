@@ -161,6 +161,14 @@ func parseGet(args []string, profile, commandName string) (command, error) {
 	paged := cmd.catalogPage.Size != nil || cmd.catalogPage.Token != nil
 	kind := getResourceKind(argsOnly[0])
 	if commandName == "describe" {
+		if kind == "database" {
+			if len(argsOnly) != 2 || envFlags != 1 || !jwsv1.ValidEnvironmentID(cmd.envID) ||
+				paged || suppliedAccount || suppliedProject || suppliedApp || !validDatabaseStatusSelector(cmd.resourceID, qualifiedName) {
+				return cmd, flags.argumentError("describe database requires one request ID or database/SOURCE_ID and --env ENV_ID")
+			}
+			cmd.name = "database describe"
+			return cmd, nil
+		}
 		if kind != "env" || !jwsv1.ValidEnvironmentID(cmd.resourceID) ||
 			paged || suppliedAccount || suppliedProject || suppliedApp || suppliedEnv {
 			return cmd, flags.argumentError("describe requires an environment ID. Find the ID with iori get envs --app APP_ID")

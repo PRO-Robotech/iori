@@ -79,6 +79,7 @@ var primaryPermissions = map[string]permission{
 	"IngressLogs_Read":                           envPermission("v_readingresslogs"),
 	"BuildLogs_Read":                             envPermission("v_readbuildlogs"),
 	"ApplicationLogs_Read":                       envPermission("v_readapplicationlogs"),
+	"DatabaseOrderStatus_Read":                   exactPermission(pathObject, "iori_environment", "v_readenvironment", ""),
 	"DatabaseLogs_Read":                          envPermission("v_readdatabaselogs"),
 	"EnvironmentService_ListAuditEvents":         envPermission("v_readaudit"),
 	"EnvironmentService_GetControllerAssignment": envPermission("v_readassignment"),

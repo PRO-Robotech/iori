@@ -49,26 +49,26 @@ func runGetDatabaseOrders(ctx context.Context, client *ioriclient.Client, cmd co
 	return 1
 }
 
-func writeDatabaseOrderCatalog(out io.Writer, format, sourceID string, view *ioriv1.EnvironmentView) error {
+func databaseOrderCatalog(view *ioriv1.EnvironmentView) ([]databaseOrderCatalogEntry, error) {
 	current := view.GetCurrent()
 	declaration := current.GetSpec()
 	if view.GetEnvironment() == nil || (current != nil && declaration == nil) {
-		return fmt.Errorf("%w: incomplete environment response", errDatabaseOrderTargets)
+		return nil, fmt.Errorf("%w: incomplete environment response", errDatabaseOrderTargets)
 	}
 
 	requests, targets := declaration.GetDatabaseRequests(), view.GetDatabaseOrderTargets()
 	hasOrders := len(requests) > 0
 	schemaRequiresOrders := declaration.GetSchemaVersion() == "2"
 	if len(requests) > spec.MaxDatabaseRequests || hasOrders != schemaRequiresOrders {
-		return errDatabaseOrderTargets
+		return nil, errDatabaseOrderTargets
 	}
 	// GET may omit targets when the installation has no database owner.
 	// A catalog of existing orders requires their published source IDs.
 	if hasOrders && len(targets) == 0 {
-		return fmt.Errorf("%w: no registration targets were published", errDatabaseOrderTargets)
+		return nil, fmt.Errorf("%w: no registration targets were published", errDatabaseOrderTargets)
 	}
 	if len(requests) != len(targets) {
-		return errDatabaseOrderTargets
+		return nil, errDatabaseOrderTargets
 	}
 
 	entries := make([]databaseOrderCatalogEntry, 0, len(requests))
@@ -80,13 +80,22 @@ func writeDatabaseOrderCatalog(out io.Writer, format, sourceID string, view *ior
 		if !databaseidentity.ValidRequestID(requestID) || class != spec.DatabaseClassPostgresSmall ||
 			target.GetRequestId() != requestID || !databaseidentity.ValidSourceID(sourceID) ||
 			(i > 0 && requestID <= entries[i-1].RequestID) {
-			return errDatabaseOrderTargets
+			return nil, errDatabaseOrderTargets
 		}
 		if _, duplicate := seenSources[sourceID]; duplicate {
-			return errDatabaseOrderTargets
+			return nil, errDatabaseOrderTargets
 		}
 		seenSources[sourceID] = struct{}{}
 		entries = append(entries, databaseOrderCatalogEntry{RequestID: requestID, Class: class, SourceID: sourceID})
+	}
+
+	return entries, nil
+}
+
+func writeDatabaseOrderCatalog(out io.Writer, format, sourceID string, view *ioriv1.EnvironmentView) error {
+	entries, err := databaseOrderCatalog(view)
+	if err != nil {
+		return err
 	}
 
 	if sourceID != "" {

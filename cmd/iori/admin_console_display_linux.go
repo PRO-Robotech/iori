@@ -12,7 +12,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/spec"
 )
 
-const adminConsoleVerbs = "help --help -h exit put get describe top account member grant auth app env spec operation status logs deploy rollback promote resume secret config image web project workload audit"
+const adminConsoleVerbs = "help --help -h exit put get describe wait top account member grant auth app env spec operation status logs deploy rollback promote resume secret config image web project workload audit"
 const adminConsoleSubcommands = "create status invite revoke login list get assign validate history show update delete import grant probe resume --help -h"
 const adminConsoleGetResources = "account accounts member project projects grant grants app apps application applications env envs environment environments assignment revision revisions database databases db secret secrets config configs"
 
@@ -60,7 +60,7 @@ func adminConsoleVisiblePrefix(line []byte) int {
 				}
 				value = ""
 			}
-		case verb == "get" || verb == "describe":
+		case verb == "get" || verb == "describe" || verb == "wait":
 			if resource != "" {
 				if !adminConsoleValue(word, adminConsoleResourceID(resource), partial) {
 					return offset
@@ -140,6 +140,14 @@ func adminConsoleEchoFlag(verb, subcommand, flag string, partial bool) (string, 
 	if verb == "auth" && subcommand == "login" && adminConsoleWord(flag, "--acr", partial) {
 		return "number", true
 	}
+	if verb == "wait" {
+		switch {
+		case adminConsoleWord(flag, "--for", partial):
+			return "ready-condition", true
+		case adminConsoleWord(flag, "--timeout", partial):
+			return "duration", true
+		}
+	}
 	if verb == "logs" && adminConsoleWord(flag, "--source", partial) {
 		return "log-source", true
 	}
@@ -186,7 +194,7 @@ func adminConsoleEchoFlag(verb, subcommand, flag string, partial bool) (string, 
 			return "", true
 		}
 	}
-	if verb == "get" || verb == "grant" || verb == "workload" || verb == "project" ||
+	if verb == "get" || verb == "describe" || verb == "wait" || verb == "grant" || verb == "workload" || verb == "project" ||
 		verb == "member" && subcommand == "invite" || (verb == "app" || verb == "env") && subcommand == "create" {
 		switch name {
 		case "account", "project", "app", "env":
@@ -293,6 +301,8 @@ func adminConsoleValue(word, kind string, partial bool) bool {
 	case "duration":
 		digits := strings.TrimRight(word, "smh")
 		return len(digits) > 0 && len(word)-len(digits) <= 1 && adminConsoleValue(digits, "number", partial)
+	case "ready-condition":
+		return adminConsoleWord(word, databaseReadyCondition, partial)
 	case "format":
 		return adminConsoleWord(word, "table wide name json", partial)
 	case "number":

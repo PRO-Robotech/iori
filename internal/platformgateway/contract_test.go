@@ -206,6 +206,7 @@ func ioriPathExample(template string) string {
 		"{app}", routeTestApplication,
 		"{application_id}", routeTestApplication,
 		"{environment_id}", routeTestEnvironment,
+		"{request_id}", "primary",
 		"{secret_id}", routeTestSecret,
 		"{config_id}", routeTestConfig,
 		"{item_id}", item,

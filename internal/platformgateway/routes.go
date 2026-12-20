@@ -144,6 +144,7 @@ var ioriAPI = routeGroup{backend: Iori, protected: true, rules: []routeRule{
 	pattern(http.MethodGet, environment+"/buildLogs", "BuildLogs_Read"),
 	pattern(http.MethodGet, environment+"/applicationLogs", "ApplicationLogs_Read"),
 	pattern(http.MethodGet, environment+"/databaseLogs", "DatabaseLogs_Read"),
+	pattern(http.MethodGet, environment+"/databaseRequests/[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?/status", "DatabaseOrderStatus_Read"),
 	pattern(http.MethodGet, environment+"/auditEvents", "EnvironmentService_ListAuditEvents"),
 	pattern(http.MethodGet, environment+"/controllerAssignment", "EnvironmentService_GetControllerAssignment"),
 	pattern(http.MethodPost, environment+":assignController", "EnvironmentService_AssignController"),

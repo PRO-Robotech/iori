@@ -1133,6 +1133,41 @@ paths:
           $ref: '#/components/responses/Status429'
         '503':
           $ref: '#/components/responses/Status503'
+  /environments/{environment_id}/databaseRequests/{request_id}/status:
+    get:
+      operationId: DatabaseOrderStatus_Read
+      summary: Прочитать состояние принятой заявки PostgreSQL
+      description: Iori проверяет readEnvironment до чтения и перед выдачей. Связывает наблюдение владельца с текущей декларацией, назначением и исходной подтверждённой заявкой. Ready требует свежей проверки SQL точной базы владельцем. Без подтверждаемого наблюдения возвращает Unknown.
+      x-iori-http-only: true
+      x-kaname-action: readEnvironment
+      x-kaname-permission: iori.environments.readEnvironment
+      x-kaname-resource: iori_environment
+      x-authz-lane: scope_filtered
+      parameters:
+      - $ref: '#/components/parameters/environment_id'
+      - name: request_id
+        in: path
+        required: true
+        schema: {type: string, pattern: '^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$'}
+      responses:
+        '200':
+          description: Состояние заявки. Ответ использует Cache-Control no-store.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DatabaseOrderStatus'
+        '400':
+          $ref: '#/components/responses/Status400'
+        '401':
+          $ref: '#/components/responses/Status401'
+        '403':
+          $ref: '#/components/responses/Status403'
+        '404':
+          $ref: '#/components/responses/Status404'
+        '429':
+          $ref: '#/components/responses/Status429'
+        '503':
+          $ref: '#/components/responses/Status503'
   /environments/{environment_id}/auditEvents:
     get:
       operationId: EnvironmentService_ListAuditEvents
@@ -2325,6 +2360,32 @@ components:
           schema:
             $ref: '#/components/schemas/Status503'
   schemas:
+    DatabaseOrderStatus:
+      type: object
+      additionalProperties: false
+      required: [environmentId, requestId, sourceId, class, revision, phase, reason, nextAction, evaluatedAt]
+      properties:
+        environmentId: {type: string, pattern: '^ien-[0-9a-hjkmnp-tv-z]{17}$'}
+        requestId: {type: string, pattern: '^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$'}
+        sourceId: {type: string, pattern: '^db-[0-9a-f]{64}$'}
+        class: {type: string, enum: [postgres-small]}
+        revision: {type: string, pattern: '^[1-9][0-9]{0,18}$'}
+        phase: {type: string, enum: [Unknown, Pending, Failed, Ready]}
+        reason:
+          type: string
+          enum: [OwnerStatusNotConfigured, OwnerStatusUnavailable, OwnerObservationStale, OwnerEvidenceInvalid, AssignmentUnavailable, WaitingForResources, WaitingForBinding, WaitingForPostgreSQL, ProvisioningFailed, PostgreSQLReady]
+        nextAction:
+          type: string
+          enum: [ContactOperator, RetryStatus, CheckAssignment, Wait, VerifyApplicationAccess]
+        evaluatedAt: {type: string, format: date-time}
+        observedAt:
+          type: string
+          format: date-time
+          description: Время подтверждённого наблюдения владельца для Pending, Failed и Ready.
+        freshUntil:
+          type: string
+          format: date-time
+          description: Срок свежести подтверждения для Pending, Failed и Ready.
     KanameId:
       type: string
       pattern: ^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$

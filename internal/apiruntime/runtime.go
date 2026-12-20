@@ -125,6 +125,7 @@ type Config struct {
 	ApplicationMetrics       *appmetrics.Client
 	IngressLogs              *ingresslogs.Client
 	WorkloadLogs             *ingresslogs.Client
+	DatabaseOrderStatus      service.DatabaseOrderStatusReader
 	ScopedObservationSlots   []apigrpc.ScopedObservationSlot
 	ScopedObservationGuards  []apiserver.ScopedObservationGuard
 	ProjectionMetadataSlots  []apiserver.ProjectionMetadataSlot

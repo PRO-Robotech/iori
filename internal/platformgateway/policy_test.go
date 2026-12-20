@@ -100,6 +100,7 @@ func TestPolicyResolvesExactAudienceAndResource(t *testing.T) {
 		{"GET", environments + "?applicationId=" + routeTestApplication, "", "iori_application:" + routeTestApplication + "#v_listenvironments", false},
 		{"POST", environments, `{"applicationId":"` + routeTestApplication + `"}`, "iori_application:" + routeTestApplication + "#v_reserveenvironment", false},
 		{"GET", environments + "/" + routeTestEnvironment + "/specRevisions/1", "", "iori_environment:" + routeTestEnvironment + "#v_readspechistory", false},
+		{"GET", environments + "/" + routeTestEnvironment + "/databaseRequests/primary/status", "", "iori_environment:" + routeTestEnvironment + "#v_readenvironment", false},
 		{"POST", environments + "/" + routeTestEnvironment + ":replaceSpec", "{}", "iori_environment:" + routeTestEnvironment + "#v_writespec", false},
 		{"POST", secrets, `{"environmentId":"` + routeTestEnvironment + `","name":"example","values":{"t":"value"}}`, "iori_environment:" + routeTestEnvironment + "#v_createsecret", false},
 		{"GET", configs + "/" + routeTestConfig + "?includeValues=true", "", "iori_config:" + routeTestConfig + "#v_readconfigvalues", false},

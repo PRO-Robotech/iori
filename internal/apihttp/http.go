@@ -196,7 +196,7 @@ func (e *edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch rpc {
-	case applicationMetricsOperation, ingressLogsOperation, buildLogsOperation, applicationLogsOperation, databaseLogsOperation:
+	case applicationMetricsOperation, ingressLogsOperation, buildLogsOperation, applicationLogsOperation, databaseLogsOperation, databaseOrderStatusOperation:
 		if _, err := readBody(bodyWriter, r, nil); err != nil {
 			writeError(w, err)
 			return
@@ -209,6 +209,8 @@ func (e *edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			e.serveApplicationMetrics(w, req)
 		case ingressLogsOperation:
 			e.serveIngressLogs(w, req)
+		case databaseOrderStatusOperation:
+			e.serveDatabaseOrderStatus(w, req)
 		default:
 			e.serveWorkloadLogs(w, req, rpc)
 		}
@@ -308,6 +310,9 @@ func usesHeavyQueryPool(rpc, query string) bool {
 
 func (e *edge) route(method, path string) (protoreflect.MessageDescriptor, string, bool) {
 	if method == http.MethodGet && e.observability != nil {
+		if databaseOrderStatusPath.MatchString(path) {
+			return nil, databaseOrderStatusOperation, true
+		}
 		if e.observability.ApplicationMetricsEnabled() && applicationMetricsPath.MatchString(path) {
 			return nil, applicationMetricsOperation, true
 		}

@@ -114,11 +114,12 @@ type Service struct {
 	statuses           *statusReports
 	statusReads        RevisionStatusRepository
 
-	applicationMetrics ApplicationMetricsReader
-	ingressLogs        IngressLogsReader
-	workloadLogs       WorkloadLogsReader
-	vault              *vaultResources
-	requestQuota       RequestQuota
+	applicationMetrics  ApplicationMetricsReader
+	ingressLogs         IngressLogsReader
+	workloadLogs        WorkloadLogsReader
+	databaseOrderStatus *databaseOrderStatusReader
+	vault               *vaultResources
+	requestQuota        RequestQuota
 }
 
 func New(repo Repository, authority access.Authority, registration Registration, manifests ManifestChecker, keys *PreconditionKeys, rules SpecRules) (*Service, error) {
