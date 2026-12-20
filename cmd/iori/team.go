@@ -42,6 +42,7 @@ func parseTeamCommand(cmd *command, flags *commandFlags, args []string) (command
 	}
 	switch cmd.name {
 	case "member invite":
+		cmd.parentID = resourceArgument("account", cmd.parentID)
 		if !ids.IsValid(cmd.parentID, "acc") || (cmd.resourceID == "") == (cmd.valuesFile == "") ||
 			(cmd.resourceID != "" && !ioriclient.ValidKanameMembershipInvite(cmd.parentID, cmd.resourceID)) {
 			return *cmd, bad

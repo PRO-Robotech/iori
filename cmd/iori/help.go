@@ -121,6 +121,14 @@ func showHelp(args []string, mode helpMode, stdout, stderr io.Writer) int {
 	}
 	fmt.Fprintln(stdout, strings.Join(rows, "\n"))
 	switch prefix {
+	case "member", "member invite", "project create":
+		fmt.Fprintln(stdout, "Use an account ID or the account/ID printed by get accounts -o name.")
+	case "grant", "grant create", "grant revoke":
+		fmt.Fprintln(stdout, "You can paste get -o name references such as account/ID, project/ID, member/ID, app/ID and env/ID. Revoke with grant/ID and repeat the same binding in --confirm.")
+	case "app create", "env create":
+		fmt.Fprintln(stdout, "Use a project/ID for --project or an app/ID for --app, as printed by get -o name. Bare IDs also work.")
+	}
+	switch prefix {
 	case "version":
 		fmt.Fprintln(stdout, "Show the revision, platform and Go version of this CLI without contacting the API. Compare gitCommit with sourceRevision in release.json.")
 	case "profile", "profile set":

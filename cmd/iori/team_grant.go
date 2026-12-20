@@ -29,7 +29,7 @@ func parseTeamGrant(cmd *command, flags *commandFlags, args []string) (command, 
 		singleStringFlag(flags, "role", &role)
 	} else {
 		if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
-			cmd.resourceID = strings.TrimPrefix(args[0], "grant/")
+			cmd.resourceID = resourceArgument("grant", args[0])
 			args = args[1:]
 		}
 		singleStringFlag(flags, "confirm", &confirm)
@@ -40,11 +40,16 @@ func parseTeamGrant(cmd *command, flags *commandFlags, args []string) (command, 
 	if err := flags.validateOutput(cmd.output, "table", "wide", "json"); err != nil {
 		return *cmd, err
 	}
+	cmd.parentID = resourceArgument("project", cmd.parentID)
+	cmd.teamAccount = resourceArgument("account", cmd.teamAccount)
+	cmd.teamGrantTarget.ApplicationID = resourceArgument("app", cmd.teamGrantTarget.ApplicationID)
+	cmd.teamGrantTarget.EnvironmentID = resourceArgument("env", cmd.teamGrantTarget.EnvironmentID)
 	if !profileName.MatchString(cmd.profile) || !ids.IsValid(cmd.parentID, "prj") {
 		return *cmd, bad
 	}
 	cmd.teamGrantRole = ioriclient.ProjectGrantViewerRole
 	if cmd.name == "grant create" {
+		cmd.resourceID = resourceArgument("member", cmd.resourceID)
 		if !ids.IsValid(cmd.teamAccount, "acc") || !ids.IsValid(cmd.resourceID, "usr") {
 			return *cmd, bad
 		}
@@ -58,6 +63,7 @@ func parseTeamGrant(cmd *command, flags *commandFlags, args []string) (command, 
 		}
 		return *cmd, nil
 	}
+	confirm = resourceArgument("grant", confirm)
 	if !ids.IsValid(cmd.resourceID, "acb") || confirm != cmd.resourceID {
 		return *cmd, errors.New("inspect the binding with iori get grant/BINDING_ID --project PROJECT_ID. Confirm revocation with the same --confirm BINDING_ID")
 	}

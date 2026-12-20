@@ -170,7 +170,7 @@ func adminConsoleEchoFlag(verb, subcommand, flag string, partial bool) (string, 
 		}
 		switch name {
 		case "confirm":
-			return "prj", true
+			return "project-ref", true
 		case "reservation":
 			return "ior", true
 		case "plan":
@@ -180,7 +180,8 @@ func adminConsoleEchoFlag(verb, subcommand, flag string, partial bool) (string, 
 			return "", true
 		}
 	}
-	if verb == "get" {
+	if verb == "get" || verb == "grant" || verb == "workload" || verb == "project" ||
+		verb == "member" && subcommand == "invite" || (verb == "app" || verb == "env") && subcommand == "create" {
 		switch name {
 		case "account", "project", "app", "env":
 			return name + "-ref", true
@@ -202,6 +203,9 @@ func adminConsoleEchoFlag(verb, subcommand, flag string, partial bool) (string, 
 	case "env", "from-env":
 		return "ien-", true
 	case "binding":
+		if verb == "workload" {
+			return "grant-binding", true
+		}
 		return "acb", true
 	case "operation":
 		return "iop", true
@@ -253,11 +257,11 @@ func adminConsoleValue(word, kind string, partial bool) bool {
 		return partial && strings.HasPrefix(prefix, word) ||
 			adminConsoleValue(strings.TrimPrefix(word, prefix), adminConsoleResourceID(resource), partial)
 	case "grant-user":
-		return ids.IsValid(word, "usr")
+		return ids.IsValid(resourceArgument("member", word), "usr")
 	case "grant-role":
 		return teamGrantRoleID(word) != ""
 	case "grant-binding":
-		return ids.IsValid(word, "acb")
+		return ids.IsValid(resourceArgument("grant", word), "acb")
 	case "controller-id":
 		return ids.IsValid(word, "sva")
 	case "assignment-generation":

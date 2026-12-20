@@ -74,6 +74,8 @@ func parseRegistrationCommand(cmd *command, flags *commandFlags, args []string) 
 	if emptyIntentFlag {
 		return *cmd, errors.New("an explicit Iori intent file flag requires a path")
 	}
+	input.ProjectID = resourceArgument("project", input.ProjectID)
+	input.ApplicationID = resourceArgument("app", input.ApplicationID)
 	write, err := ioriclient.PrepareReservation(input)
 	cmd.reservation = write
 	return *cmd, err

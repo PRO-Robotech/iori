@@ -80,6 +80,7 @@ func parseAdminProject(args []string) (adminProjectOptions, error) {
 			return nil
 		})
 		flags.Func("app", "exact parent Application ID for an Environment reservation", func(value string) error {
+			value = resourceArgument("app", value)
 			if _, err := ioriclient.PrepareReservation(ioriclient.ReservationInput{ApplicationID: value}); err != nil {
 				return errors.New("expected a canonical Iori application ID")
 			}
@@ -94,6 +95,8 @@ func parseAdminProject(args []string) (adminProjectOptions, error) {
 		return options, errors.New("use --plan to inspect or --resume to submit one known unsubmitted step")
 	}
 	if options.grant {
+		options.project = resourceArgument("project", options.project)
+		confirm = resourceArgument("project", confirm)
 		if !ids.IsValid(options.project, "prj") {
 			return options, errors.New("expected a canonical Project ID in --project")
 		}

@@ -100,6 +100,10 @@ export IORI_PROFILE=demo
 "$IORI_BUNDLE/bin/iori" get revisions --env env/ENV_ID -o name
 ```
 
+Ссылки можно копировать и при создании ресурсов. Например, в консоли после `get accounts -o name` передайте выбранную строку в `project create --account account/ACCOUNT_ID --name notes`. Затем используйте `app create --project project/PROJECT_ID --name api --env-name dev` и `env create --app app/APP_ID --name stage`. В командах `project grant` и `grant revoke` тип ссылки в `--confirm` должен совпадать с целью. Обычные ID и ссылки на ту же цель дают один и тот же запрос.
+
+Для приглашения подойдёт `member invite --account account/ACCOUNT_ID --email-file address`. Когда коллега примет приглашение, проверьте его через `get member/USER_ID --account account/ACCOUNT_ID`. Для выдачи прав передайте `--user member/USER_ID`, для отзыва укажите `grant revoke grant/BINDING_ID --project project/PROJECT_ID --confirm grant/BINDING_ID`. Для оператора укажите также исходные `--account account/ACCOUNT_ID --app app/APP_ID --env env/ENV_ID`.
+
 В [консоли admin](#работа-через-iori-admin-0) профиль уже установлен. Выполните оба входа по инструкции консоли. Команды `get` и `auth status` одинаковы в обоих режимах. Команда `"$IORI_BUNDLE/bin/iori" get --help` показывает весь каталог. Для форм конкретного ресурса, обязательных ID и примеров используйте `"$IORI_BUNDLE/bin/iori" get RESOURCE --help` или `-h`, например `"$IORI_BUNDLE/bin/iori" get grants --help`. В консоли вводите `get --help` или `get RESOURCE --help` без пути к бинарнику.
 
 * `auth status` локально проверяет удостоверения. В колонках `SESSION` и `LOCAL STATUS` видны результаты для Iori, регистрации и Vault. Проверенная сессия получает статус `verified`, время окончания указано по UTC. Для отсутствующего основного входа команда возвращает код `3` и подсказку. При несовпадении пользователей повторите дополнительный вход под текущим пользователем. Права на конкретный ресурс и отзыв доступа проверяет сервер при запросе.

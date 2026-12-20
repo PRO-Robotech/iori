@@ -33,6 +33,7 @@ func parseProjectCreate(cmd *command, flags *commandFlags, args []string) (comma
 	if err := flags.validateOutput(cmd.output, "table", "name", "json"); err != nil {
 		return *cmd, err
 	}
+	cmd.parentID = resourceArgument("account", cmd.parentID)
 	if !profileName.MatchString(cmd.profile) || !ioriclient.ValidKanameProjectCreate(cmd.parentID, cmd.resourceID) {
 		return *cmd, errors.New("use iori project create --account ACCOUNT_ID --name NAME [--intent-file PATH] [-o table|name|json]. Find the account with iori get accounts")
 	}

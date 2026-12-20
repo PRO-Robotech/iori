@@ -101,6 +101,11 @@ func parseAdminWorkload(args []string) (adminWorkloadOptions, error) {
 	if err := flags.parse(args[1:]); err != nil {
 		return options, err
 	}
+	options.appID = resourceArgument("app", options.appID)
+	options.envID = resourceArgument("env", options.envID)
+	options.bindingID = resourceArgument("grant", options.bindingID)
+	secret = resourceArgument("secret", secret)
+	config = resourceArgument("config", config)
 	switch {
 	case vaultinput.ValidItemID("secret", secret) && config == "" && database == "":
 		options.itemKind, options.itemID = "secret", secret

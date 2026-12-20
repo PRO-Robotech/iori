@@ -73,6 +73,16 @@ Use revision/N with the same --env.
 Registration confirms the identity of a resource. To check a running
 revision, use iori status --env ENV_ID.`
 
+// resourceArgument strips one expected kubectl-style type prefix before
+// validation and intent binding. Keep an empty reference invalid even when the
+// flag is optional, so e.g. --env env/ cannot silently clear the target.
+func resourceArgument(kind, value string) string {
+	if id, ok := strings.CutPrefix(value, kind+"/"); ok && id != "" {
+		return id
+	}
+	return value
+}
+
 func parseGet(args []string, profile, commandName string) (command, error) {
 	var cmd command
 	flags := newCommandFlags(commandName)
@@ -121,10 +131,10 @@ func parseGet(args []string, profile, commandName string) (command, error) {
 	if !profileName.MatchString(cmd.profile) {
 		return cmd, flags.argumentError("invalid Iori profile name")
 	}
-	account = strings.TrimPrefix(account, "account/")
-	project = strings.TrimPrefix(project, "project/")
-	app = strings.TrimPrefix(app, "app/")
-	cmd.envID = strings.TrimPrefix(cmd.envID, "env/")
+	account = resourceArgument("account", account)
+	project = resourceArgument("project", project)
+	app = resourceArgument("app", app)
+	cmd.envID = resourceArgument("env", cmd.envID)
 
 	var qualifiedName bool
 	if len(argsOnly) == 1 {
