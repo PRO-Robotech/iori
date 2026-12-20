@@ -18,6 +18,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
+	"github.com/PRO-Robotech/iori/internal/statusevidence"
 	"github.com/PRO-Robotech/iori/internal/store"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
@@ -209,6 +210,73 @@ func TestInstallationManagedHTTPSRefusesStaleEffectOrObservation(t *testing.T) {
 				t.Fatalf("external effect crossed the wrong boundary: reports=%d reconciled=%t effects=%d", reports, reconciled, effects)
 			}
 		})
+	}
+}
+
+func TestNativeManagedHTTPSWarmRefreshReenrollsBeforeVerifiedPublication(t *testing.T) {
+	f := newInstallationWorkloadFixture(t)
+	makeInstallationWeb(t, f, false, false)
+	observer := installationStatusFixture(f)
+	f.template.ActiveRevision = func(context.Context, *ioriv1.ControllerTarget, Enrollment) error { return nil }
+	var reports, effects, publications int
+	f.editEnrollment = func(prepared *InstallationWorkloadEnrollment) {
+		prepared.Status = &InstallationWorkloadStatus{Observer: observer, Readback: observer}
+		prepared.StatusReporter = statusReportFunc(func(_ context.Context, request *ioriv1.ReportStatusRequest, _ string) (*operation.Operation, error) {
+			if request.GetReport().GetComponents()[0].GetState() != "ready" {
+				t.Fatal("expected an accepted ready workload receipt")
+			}
+			reports++
+			return statusReply(t, f.fixture, request, time.Now().UTC().Truncate(time.Millisecond), store.ResultAccepted, nil), nil
+		})
+		prepared.ManagedHTTPS = &InstallationManagedHTTPS{
+			Reconcile: func(ctx context.Context, workload ManagedHTTPSWorkload, current ManagedHTTPSCurrentCheck) (kubeobserve.ManagedHTTPSObservation, error) {
+				if err := current(ctx, nil); err != nil {
+					return kubeobserve.ManagedHTTPSObservation{}, err
+				}
+				effects++
+				return managedHTTPSObservedFixture(workload.Traffic), nil
+			},
+			Observed: func(ctx context.Context, workload ManagedHTTPSWorkload, observation kubeobserve.ManagedHTTPSObservation,
+				current ManagedHTTPSCurrentCheck) error {
+				if !workload.ReadyAt.Equal(observer.at) || observation.StartedAt.Before(workload.ReadyAt) {
+					t.Fatal("HTTPS publication lost the exact accepted observation")
+				}
+				if err := current(ctx, nil); err != nil {
+					return err
+				}
+				publications++
+				return nil
+			},
+		}
+	}
+	f.open()
+	hint := targetCandidate{summary: proto.CloneOf(f.live.GetTarget()), foreign: true}
+	cold := f.controller.runNativeTarget(t.Context(), time.Second, hint, false, installationScheduleTiming{}, false, func() {})
+	if !cold.attempt.https.published || cold.attempt.https.pending != nil || publications != 1 || effects != 1 || reports != 1 {
+		t.Fatalf("the first HTTPS publication did not complete synchronously: reports=%d effects=%d publications=%d events=%v",
+			reports, effects, publications, cold.events)
+	}
+	hint.summary = proto.CloneOf(f.live.GetTarget())
+	workloadCtx, stopWorkload := context.WithCancel(t.Context())
+	warm := f.controller.runNativeTarget(workloadCtx, time.Second, hint, true, installationScheduleTiming{}, true, func() {})
+	stopWorkload()
+	work := warm.attempt.https.pending
+	if work == nil || reports != 2 || publications != 1 || effects != 1 || f.releases.Load() != 2 || !work.workload.ReadyAt.Equal(observer.at) {
+		t.Fatal("a repeated workload report ran HTTPS inline, lost its proof, or retained its owner")
+	}
+	expired := *work
+	expired.workload.ReadyAt = time.Now().Add(-statusevidence.Freshness)
+	if err := f.controller.runNativeHTTPS(t.Context(), hint, expired); !errors.Is(err, context.DeadlineExceeded) || f.builds.Load() != 2 {
+		t.Fatalf("expired evidence reached owner enrollment: %v", err)
+	}
+	if err := f.controller.runNativeHTTPS(t.Context(), hint, *work); err != nil || effects != 2 || publications != 2 ||
+		f.releases.Load() != 3 || f.builds.Load() != 3 {
+		t.Fatalf("deferred HTTPS did not obtain its own current owner and confirm publication: %v", err)
+	}
+	f.live.Target.Revision = proto.Int64(2)
+	f.live.Current.Revision = 2
+	if err := f.controller.runNativeHTTPS(t.Context(), hint, *work); !errors.Is(err, errTargetChanged) || effects != 2 || publications != 2 {
+		t.Fatalf("superseded HTTPS sample crossed the effect or publication boundary: %v", err)
 	}
 }
 

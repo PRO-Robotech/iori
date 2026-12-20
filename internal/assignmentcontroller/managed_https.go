@@ -54,6 +54,17 @@ type InstallationManagedHTTPS struct {
 		checkCurrent ManagedHTTPSCurrentCheck) error
 }
 
+type installationHTTPSWork struct {
+	active   snapshot
+	workload ManagedHTTPSWorkload
+}
+
+type installationHTTPSResult struct {
+	deferRefresh bool
+	published    bool
+	pending      *installationHTTPSWork
+}
+
 func (c *Controller) reconcileInstallationHTTPS(ctx context.Context, enrollment Enrollment,
 	active snapshot, at time.Time, workloads []*ioriv1.ComponentObservation, ready *effectreadback.WorkloadSnapshot,
 ) error {
@@ -73,10 +84,6 @@ func (c *Controller) reconcileInstallationHTTPS(ctx context.Context, enrollment 
 
 	if ready == nil || len(enrollment.OrdinaryStatus) != 1 {
 		return errOrdinaryStatusEvidence
-	}
-	if timing := enrollment.installationTiming; timing != nil {
-		timing.managedHTTPSStartedAt = time.Now()
-		defer func() { timing.managedHTTPS = time.Since(timing.managedHTTPSStartedAt) }()
 	}
 	pods, err := ready.PodIdentities()
 	if err != nil || len(pods) != len(observed.GetReadyInstances()) {
@@ -99,9 +106,40 @@ func (c *Controller) reconcileInstallationHTTPS(ctx context.Context, enrollment 
 		Scope: owner.Scope, ComponentID: owner.OrdinaryWorkloadComponentID, ReadyAt: at,
 		Revision: revision, Traffic: traffic,
 	}
-	attempt, cancel := context.WithDeadline(ctx, at.Add(statusevidence.Freshness))
+	result := enrollment.installationHTTPSResult
+	if result != nil && result.deferRefresh {
+		// Only immutable observations cross the worker boundary. The HTTPS
+		// worker obtains its own enrollment and checks the active target again.
+		active.target = proto.CloneOf(active.target)
+		active.policy = active.target.GetTrustedBuildState()
+		result.pending = &installationHTTPSWork{active: active, workload: workload}
+		if timing := enrollment.installationTiming; timing != nil {
+			timing.managedHTTPSDeferred = true
+		}
+		return nil
+	}
+	err = c.runManagedHTTPS(ctx, enrollment, installationHTTPSWork{active: active, workload: workload})
+	if result != nil && err == nil {
+		result.published = true
+	}
+	return err
+}
+
+func (c *Controller) runManagedHTTPS(ctx context.Context, enrollment Enrollment, work installationHTTPSWork) error {
+	managed, active, workload := enrollment.installationManagedHTTPS, work.active, work.workload
+	components := active.target.GetCurrent().GetSpec().GetComponents()
+	if managed == nil || !enrollment.installationInitialWorkload || enrollment.installationPair != active.pair ||
+		len(enrollment.Owners) != 1 || len(components) != 1 || enrollment.Owners[0].Scope != workload.Scope ||
+		enrollment.Owners[0].OrdinaryWorkloadComponentID != workload.ComponentID {
+		return errInstallationEnrollment
+	}
+	if timing := enrollment.installationTiming; timing != nil {
+		timing.managedHTTPSStartedAt = time.Now()
+		defer func() { timing.managedHTTPS = time.Since(timing.managedHTTPSStartedAt) }()
+	}
+	attempt, cancel := context.WithDeadline(ctx, workload.ReadyAt.Add(statusevidence.Freshness))
 	defer cancel()
-	attempt = controllertarget.WithManagedHTTPSProvisioning(attempt, owner.Address.EnvironmentID)
+	attempt = controllertarget.WithManagedHTTPSProvisioning(attempt, workload.Scope.Address.EnvironmentID)
 	checkCurrent := func(check context.Context, openPlan ManagedHTTPSPlanOpening) error {
 		if err := attempt.Err(); err != nil {
 			return err
@@ -124,11 +162,12 @@ func (c *Controller) reconcileInstallationHTTPS(ctx context.Context, enrollment 
 	if err := checkCurrent(attempt, nil); err != nil {
 		return err
 	}
-	if observation.Endpoint == "" || observation.StartedAt.Before(at) ||
+	component := components[0]
+	if observation.Endpoint == "" || observation.StartedAt.Before(workload.ReadyAt) ||
 		observation.CompletedAt.Before(observation.StartedAt) || !c.now().Before(observation.CertificateNotAfter) ||
-		!matchesManagedHTTPSCohort(traffic, observation.Traffic) ||
+		!matchesManagedHTTPSCohort(workload.Traffic, observation.Traffic) ||
 		observation.Traffic.Port != uint16(component.GetContainerPort()) ||
-		observation.Traffic.Service.Namespace != owner.Address.AccountID {
+		observation.Traffic.Service.Namespace != workload.Scope.Address.AccountID {
 		return kubeobserve.ErrManagedHTTPSPending
 	}
 	if managed.Observed != nil {

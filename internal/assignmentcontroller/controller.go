@@ -62,6 +62,7 @@ type Enrollment struct {
 	installationInitialWorkload bool
 	installationStatus          *InstallationWorkloadStatus
 	installationManagedHTTPS    *InstallationManagedHTTPS
+	installationHTTPSResult     *installationHTTPSResult
 	installationTiming          *installationAttemptTiming
 	releaseInstallationOwner    func()
 	observeReady                func(pair, time.Time)

@@ -121,6 +121,7 @@ type installationAttempt struct {
 	retryAfter  time.Time
 	convergedAt time.Time
 	failed      bool
+	https       installationHTTPSResult
 }
 
 type installationAttemptTiming struct {
@@ -130,6 +131,7 @@ type installationAttemptTiming struct {
 	schedule                                                          installationScheduleTiming
 	managedHTTPSStartedAt                                             time.Time
 	managedHTTPS                                                      time.Duration
+	managedHTTPSDeferred                                              bool
 }
 
 type installationScheduleTiming struct {
@@ -387,6 +389,9 @@ func logInstallationTargetTiming(ctx context.Context, hint targetCandidate, prio
 		}
 		if !timing.managedHTTPSStartedAt.IsZero() {
 			fields = append(fields, "managed_https_ms", timing.managedHTTPS.Milliseconds())
+		}
+		if timing.managedHTTPSDeferred {
+			fields = append(fields, "managed_https_deferred", true)
 		}
 	}
 	slog.InfoContext(ctx, "installation target timing", fields...)

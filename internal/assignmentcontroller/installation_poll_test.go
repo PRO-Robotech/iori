@@ -195,7 +195,7 @@ func TestNativeInstallationTimingIncludesFailedEnrollment(t *testing.T) {
 		schedule := installationScheduleTiming{queuedAt: listed.Add(time.Second), scheduledAt: listed.Add(2 * time.Second),
 			due: listed.Add(5 * time.Second), selectedAt: listed.Add(6 * time.Second), reason: "retry"}
 		time.Sleep(7 * time.Second)
-		result := controller.runNativeTarget(t.Context(), time.Second, target, false, schedule, func() {})
+		result := controller.runNativeTarget(t.Context(), time.Second, target, false, schedule, false, func() {})
 		if len(result.events) != 1 || !errors.Is(result.events[0].Err, enrollmentErr) {
 			t.Fatal("the failed enrollment did not emit its reconciliation event")
 		}

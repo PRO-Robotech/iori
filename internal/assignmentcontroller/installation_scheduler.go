@@ -69,6 +69,8 @@ type queuedInstallationTarget struct {
 	running         bool
 	runningRefresh  bool
 	listed          bool
+	httpsPublished  bool
+	pendingHTTPS    *queuedInstallationHTTPS
 }
 
 type installationCompletion struct {
@@ -79,6 +81,7 @@ type installationCompletion struct {
 type installationWorkerEvent struct {
 	preparedAccount string
 	completion      *installationCompletion
+	https           *installationHTTPSCompletion
 }
 
 type installationScheduler struct {
@@ -89,6 +92,7 @@ type installationScheduler struct {
 	refreshTurns   int
 	rediscovering  installationApplication
 	databaseScopes *installationDatabaseScopeWorker
+	activeHTTPS    *activeInstallationHTTPS
 }
 
 func (c *Controller) runNativeInstallation(ctx context.Context, interval time.Duration, emit func(Event), observe func(error)) error {
@@ -112,11 +116,24 @@ func (c *Controller) runNativeInstallation(ctx context.Context, interval time.Du
 		scheduler.databaseScopes.open = c.account.workloadFactory.OpenDatabaseScope
 		workers.Go(func() { scheduler.databaseScopes.run(ctx) })
 	}
+	send := func(event installationWorkerEvent) {
+		select {
+		case events <- event:
+		case <-ctx.Done():
+		}
+	}
 
 	available := false
 	for ctx.Err() == nil {
 		var next time.Time
 		if available {
+			if target := scheduler.nextHTTPS(time.Now()); target != nil {
+				hint, work, taskCtx := scheduler.startHTTPS(ctx, target)
+				workers.Go(func() {
+					err := c.runNativeHTTPS(taskCtx, hint, work)
+					send(installationWorkerEvent{https: &installationHTTPSCompletion{hint: hint, err: err}})
+				})
+			}
 			for len(scheduler.apps) < installationWorkers && ctx.Err() == nil {
 				var target *queuedInstallationTarget
 				target, next = scheduler.next(time.Now())
@@ -128,16 +145,11 @@ func (c *Controller) runNativeInstallation(ctx context.Context, interval time.Du
 				schedule := target.scheduleTiming(selectedAt)
 				scheduler.start(target, selectedAt)
 				refresh := target.runningRefresh
+				deferHTTPS := refresh && target.httpsPublished && hint.summary.GetMode() == activeMode
 				workers.Go(func() {
 					taskCtx, stop := context.WithCancel(ctx)
 					defer stop()
-					send := func(event installationWorkerEvent) {
-						select {
-						case events <- event:
-						case <-ctx.Done():
-						}
-					}
-					result := c.runNativeTarget(taskCtx, interval, hint, refresh, schedule, func() {
+					result := c.runNativeTarget(taskCtx, interval, hint, refresh, schedule, deferHTTPS, func() {
 						if hint.summary.GetMode() == pendingMode {
 							send(installationWorkerEvent{preparedAccount: hint.address().AccountID})
 						}
@@ -157,12 +169,18 @@ func (c *Controller) runNativeInstallation(ctx context.Context, interval time.Du
 		case <-ctx.Done():
 		case <-wake:
 		case event := <-events:
-			if result := event.completion; result != nil {
+			switch {
+			case event.completion != nil:
+				result := event.completion
 				scheduler.finish(time.Now(), interval, result.attempt)
 				for _, event := range result.events {
 					emit(event)
 				}
-			} else {
+			case event.https != nil:
+				if scheduler.finishHTTPS(event.https.hint) && event.https.err != nil && ctx.Err() == nil {
+					emit(event.https.hint.failure(event.https.err))
+				}
+			default:
 				delete(scheduler.preparing, event.preparedAccount)
 			}
 		case listing := <-listings:
@@ -233,7 +251,7 @@ func logNativeDiscovery(ctx context.Context, listing installationListing) {
 }
 
 func (c *Controller) runNativeTarget(ctx context.Context, interval time.Duration,
-	hint targetCandidate, refresh bool, schedule installationScheduleTiming, prepared func(),
+	hint targetCandidate, refresh bool, schedule installationScheduleTiming, deferHTTPS bool, prepared func(),
 ) installationCompletion {
 	result := installationCompletion{attempt: installationAttempt{hint: hint}}
 	timing := &installationAttemptTiming{dispatchedAt: time.Now(), schedule: schedule}
@@ -242,9 +260,12 @@ func (c *Controller) runNativeTarget(ctx context.Context, interval time.Duration
 	prepared()
 	if err == nil && ready {
 		enrollment.installationTiming = timing
+		https := installationHTTPSResult{deferRefresh: deferHTTPS}
+		enrollment.installationHTTPSResult = &https
 		result.attempt = c.attemptInstallationTarget(ctx, interval, enrolledTarget{hint, enrollment}, refresh, nil, func(event Event) {
 			result.events = append(result.events, event)
 		})
+		result.attempt.https = https
 	} else {
 		if err != nil && ctx.Err() == nil {
 			result.events = append(result.events, hint.failure(err))
@@ -572,6 +593,11 @@ func (s *installationScheduler) accept(now time.Time, candidates []targetCandida
 			target = &queuedInstallationTarget{hint: candidate, sequence: s.sequence, queuedAt: now, scheduledAt: now, due: now}
 			s.targets[id] = target
 		} else if candidate.version().advances(target.hint.version()) || candidate.summary.GetMode() != target.hint.summary.GetMode() {
+			s.cancelHTTPS(id)
+			target.pendingHTTPS = nil
+			if !installationActivation(target.hint, candidate) {
+				target.httpsPublished = false
+			}
 			// The worker can verify a Ready receipt before this LIST reflects
 			// the barrier it accepted. Retain the scheduled refresh for that
 			// exact activation until the regular refresh is due.
@@ -591,8 +617,13 @@ func (s *installationScheduler) accept(now time.Time, candidates []targetCandida
 		target.listed = true
 	}
 	for id, target := range s.targets {
-		if !target.listed && !target.running {
-			delete(s.targets, id)
+		if !target.listed {
+			s.cancelHTTPS(id)
+			target.pendingHTTPS = nil
+			target.httpsPublished = false
+			if !target.running {
+				delete(s.targets, id)
+			}
 		}
 	}
 	s.databaseScopes.accept(now, candidates)
@@ -717,6 +748,7 @@ func (s *installationScheduler) finish(now time.Time, interval time.Duration, at
 		(!activationReady || !installationActivation(attempt.hint, target.hint)) {
 		return
 	}
+	s.queueHTTPS(now, target, attempt.https)
 	if !observed.IsZero() {
 		target.convergedAt = observed
 		target.due, target.scheduledAt = refreshDue, now
