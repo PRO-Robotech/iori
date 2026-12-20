@@ -54,7 +54,14 @@ func TestBaoChartMatchesSigningRoles(t *testing.T) {
 		t.Fatal(err)
 	}
 	for name, role := range auditRoles {
-		if _, already := inventory["prt-cnpg"].Certificates[name]; already || role.CertificateName != "tls-"+name {
+		certificateName := "tls-" + name
+		if base, signing := strings.CutSuffix(name, "-signing"); signing {
+			certificateName = "tls-" + base + "-signer"
+			if role.Secret != certificateName {
+				t.Fatalf("CNPG signer %s requires its namesake Secret", name)
+			}
+		}
+		if _, already := inventory["prt-cnpg"].Certificates[name]; already || role.CertificateName != certificateName {
 			t.Fatalf("unexpected CNPG audit certificate %s", name)
 		}
 		inventory["prt-cnpg"].Certificates[name] = role
@@ -95,11 +102,14 @@ func TestBaoChartMatchesSigningRoles(t *testing.T) {
 			t.Errorf("unexpected key rotation policy for %s", role.name)
 		}
 		expectedSecret := map[string]string{
-			"managed-https-issuer-server": "tls-iori-managed-https-issuer-server",
-			"cnpg-webhook":                "cnpg-webhook-cert",
-			"victoria-webhook":            "iori-victoria-operator-validation",
-			"kyverno-admission":           "iori-kyverno-svc.prt-kyverno.svc.kyverno-tls-pair",
-			"kyverno-cleanup":             "kyverno-cleanup-controller.prt-kyverno.svc.kyverno-tls-pair",
+			"iori-cnpg-audit-cut-signing":             "tls-iori-cnpg-audit-cut-signer",
+			"iori-cnpg-qualification-capture-signing": "tls-iori-cnpg-qualification-capture-signer",
+			"iori-cnpg-guard-lease-signing":           "tls-iori-cnpg-guard-lease-signer",
+			"managed-https-issuer-server":             "tls-iori-managed-https-issuer-server",
+			"cnpg-webhook":                            "cnpg-webhook-cert",
+			"victoria-webhook":                        "iori-victoria-operator-validation",
+			"kyverno-admission":                       "iori-kyverno-svc.prt-kyverno.svc.kyverno-tls-pair",
+			"kyverno-cleanup":                         "kyverno-cleanup-controller.prt-kyverno.svc.kyverno-tls-pair",
 		}[role.name]
 		if role.dualTLS {
 			expectedSecret = role.name

@@ -5171,7 +5171,7 @@ class AcceptanceInputTest(unittest.TestCase):
             call.admin(runner.read_kube, Path("/fixture/bin/iori")),
             call.carrier(runner.read_kube, Path("/fixture")),
             call.output(*kubectl, "get", "certificates.cert-manager.io,issuers.cert-manager.io", "-A", "-o", "json"),
-            call.certificates([]),
+            call.certificates([], database=True),
             call.public_gateway(runner),
             call.admission(runner),
             call.issuer_admission(runner),
