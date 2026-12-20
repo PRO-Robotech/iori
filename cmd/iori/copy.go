@@ -350,15 +350,18 @@ func writeCopyReport(out io.Writer, cmd command, report copyReport) error {
 	}
 	switch report.Phase {
 	case "reserved":
-		fmt.Fprintf(&result, "Finish registration with the original grants and resume --operation %s.\n", report.ReservationOperationID)
+		fmt.Fprintf(&result, "Grant access for this destination reservation, then run resume --operation %s in the installed console.\n", report.ReservationOperationID)
 	case "registered":
-		fmt.Fprintln(&result, "Assign the destination controller, then use copy env/SOURCE --into env/DESTINATION to prepare its declaration.")
+		fmt.Fprintln(&result, "Assign the destination controller, then prepare its declaration.")
+		fmt.Fprintf(&result, "  copy env/%s --revision %d --into env/%s --out-file PATH\n", report.Source.EnvironmentID,
+			report.SourceRevision, report.Destination.EnvironmentID)
+		fmt.Fprintln(&result, "See help copy for image, command and dependency choices.")
 	case "prepared":
+		base := "--if-empty"
 		if report.DestinationBaseRevision > 0 {
-			fmt.Fprintf(&result, "The private declaration is ready for deploy --if-revision %d.\n", report.DestinationBaseRevision)
-		} else {
-			fmt.Fprintln(&result, "The private declaration is ready for deploy --if-empty.")
+			base = fmt.Sprintf("--if-revision %d", report.DestinationBaseRevision)
 		}
+		fmt.Fprintf(&result, "  deploy --env env/%s --spec PATH %s --wait\n", report.Destination.EnvironmentID, base)
 	}
 	for _, component := range report.Components {
 		fmt.Fprintf(&result, "Component %s needs a destination image choice", component.ComponentID)

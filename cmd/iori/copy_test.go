@@ -21,6 +21,7 @@ import (
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/PRO-Robotech/iori/internal/cliintent"
 	"github.com/PRO-Robotech/iori/internal/spec"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
@@ -338,5 +339,24 @@ func TestCopyCLIAdminKeepsFilesInTheSession(t *testing.T) {
 		"--revision", "5", "--out-file", "private.json", "--connections", "../other-session.yaml"}, &out, &stderr); code != 2 ||
 		!strings.Contains(stderr.String(), "current session only") || strings.Contains(stderr.String(), "other-session") {
 		t.Fatal("attached console did not enforce its file scope before copying")
+	}
+}
+
+func TestCopyCLIRecoveryGuidanceUsesTheDestinationAndOriginalRevision(t *testing.T) {
+	cmd := command{output: "table"}
+	report := copyReport{
+		Source: cliintent.Target{EnvironmentID: copySourceEnv}, SourceRevision: 5,
+		Destination: cliintent.Target{EnvironmentID: reservationEnv}, ReservationOperationID: ids.NewID("ior"),
+	}
+	for phase, want := range map[string]string{
+		"reserved":   "Grant access for this destination reservation, then run resume --operation " + report.ReservationOperationID,
+		"registered": "copy env/" + copySourceEnv + " --revision 5 --into env/" + reservationEnv + " --out-file PATH",
+		"prepared":   "deploy --env env/" + reservationEnv + " --spec PATH --if-empty --wait",
+	} {
+		report.Phase = phase
+		var out bytes.Buffer
+		if err := writeCopyReport(&out, cmd, report); err != nil || !strings.Contains(out.String(), want) {
+			t.Errorf("missing exact %s continuation: %v", phase, err)
+		}
 	}
 }
