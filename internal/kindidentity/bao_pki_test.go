@@ -367,9 +367,14 @@ func kindPKIProfileFixture(t *testing.T, pkiProfile kindPKIProfile) ([]kindPKITe
 		{"iori-proxy-to-api-client", "prt-iori", "candidate-client", "", []string{}, []string{"spiffe://iori-kind.local/ns/prt-iori/sa/iori-proxy-to-api"}},
 		{"iori-acl-controller-to-api-client", "prt-iori", "candidate-client", "", []string{}, []string{"spiffe://iori-kind.local/ns/prt-iori/sa/iori-acl-controller-to-api"}},
 		{"iori-acl-controller-to-proxy-client", "prt-iori", "proxy-client", "", []string{}, []string{"spiffe://iori-kind.local/ns/prt-iori/sa/iori-acl-controller-to-proxy"}},
+		{"openbao-platform-database-server", "prt-openbao", "backend-servers", "", []string{"openbao-platform-controller.prt-openbao.svc.cluster.local"}, []string{"spiffe://iori-kind.local/owners/openbao-platform-database"}},
+		{"openbao-platform-database-client", "prt-openbao", "proxy-client", "", []string{}, []string{"spiffe://iori-kind.local/ns/prt-openbao/sa/openbao-platform-database"}},
 		{"", "", "d5-binding-client", "", nil, nil},
 		{"", "", "operator-client", "", nil, nil},
 	} {
+		if pkiProfile != databaseKindPKIProfile && (profile.name == "openbao-platform-database-server" || profile.name == "openbao-platform-database-client") {
+			continue
+		}
 		if pkiProfile != fullKindPKIProfile && slices.Contains(kindFullOnlyTestRoles, profile.name) &&
 			!(pkiProfile == databaseKindPKIProfile && slices.Contains(kindDatabaseTestRoles, profile.name)) {
 			continue
