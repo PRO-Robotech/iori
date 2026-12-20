@@ -1217,9 +1217,9 @@ class NamespaceChartTests(unittest.TestCase):
         })
         self.assertEqual(full.keys() - database.keys(), {
             "controller-owner-control", "controller-plan-owner",
-            "d5-lease-client", "d5-manager-wal", "d5-mount-read", "d5-reference-api-client",
+            "d5-lease-client", "d5-mount-read", "d5-reference-api-client",
             "d5-reference-kaname", "d5-reference-server", "d5-reference-wal",
-            "iori-postgres-db-order-installer", "iori-postgres-db-order-proxy-qualification-directory",
+            "iori-postgres-db-order-proxy-qualification-directory",
             "iori-postgres-vault-projection-proof",
         })
         self.assert_issued_certificates(docs, profile)

@@ -56,7 +56,7 @@ type OwnerCaller struct {
 // ValidPinnedCallerRole reports whether name is an installed additional role.
 func ValidPinnedCallerRole(name string) bool {
 	switch name {
-	case "proxy", "assignmentController", "databaseReader", "leaseSigner", "leaseManager", "vaultRoute",
+	case "proxy", "assignmentController", "databaseReader", "leaseSigner", "vaultRoute",
 		"vaultWorkloadGuard", "projectionProof", "projectionReconciler", "workloadFenceReadback", QualificationCaptureRole, MigrationStageIssuerRole:
 		return true
 	default:

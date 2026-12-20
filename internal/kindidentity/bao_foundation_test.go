@@ -146,7 +146,6 @@ func TestOpenBaoFoundationPlan(t *testing.T) {
 		"auth/k8s-kind/role/bao-iori-controller-to-postgres-client":        `"read"`,
 		"auth/k8s-kind/role/bao-iori-postgres-wal-observer":                `"read"`,
 		"auth/k8s-kind/role/bao-iori-postgres-wal-genesis-consumer":        `"read"`,
-		"auth/k8s-kind/role/bao-iori-postgres-db-order-installer":          `"read"`,
 		"auth/k8s-kind/role/bao-iori-postgres-db-order-reader":             `"read"`,
 		"auth/k8s-kind/role/bao-iori-postgres-db-order-lease":              `"read"`,
 		"auth/k8s-kind/role/bao-iori-postgres-db-order-lease-manager":      `"read"`,
@@ -188,7 +187,6 @@ func TestOpenBaoFoundationPlan(t *testing.T) {
 
 		"auth/k8s-kind/role/bao-d5-reference-wal":                    `"read"`,
 		"auth/k8s-kind/role/bao-d5-signer-wal":                       `"read"`,
-		"auth/k8s-kind/role/bao-d5-manager-wal":                      `"read"`,
 		"auth/k8s-kind/role/bao-d5-reference-kaname":                 `"read"`,
 		"auth/k8s-kind/role/bao-d5-mount-read":                       `"read"`,
 		"auth/k8s-kind/role/bao-controller":                          `"read"`,

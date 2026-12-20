@@ -120,7 +120,7 @@
   {{- $certificateUsers = append $certificateUsers $role.name }}
 {{- end }}
 {{- if and $orderBootstrap (not $unified) }}
-  {{- $certificateUsers = concat $certificateUsers (list "iori_db_order_installer" "iori_db_order_reader" "iori_db_order_lease" "iori_db_order_lease_manager") }}
+  {{- $certificateUsers = concat $certificateUsers (list "iori_db_order_reader" "iori_db_order_lease") }}
 {{- end }}
 {{- $podSelectors := list }}
 {{- $componentHBA := list }}

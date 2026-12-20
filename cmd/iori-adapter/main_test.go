@@ -42,6 +42,7 @@ func TestOnlyOneAdapterModeStarts(t *testing.T) {
 		{"OpenBao projection rejects unknown input", []string{"openbao-audit-projection", "--config", cfg}, 1, "OpenBao native audit projection has an unknown JSON property"},
 		{"gateway rejects alternate routes", []string{"public-gateway", "endpoint"}, 2, usage},
 		{"gateway preparation requires Kubernetes origin", []string{"prepare-gateway"}, 2, usage},
+		{"standalone lease enrollment retired", []string{"openbao-binding-enrollment", "--config", cfg}, 2, usage},
 		{"gateway OAuth writer retired", []string{"gateway-oauth"}, 2, usage},
 		{"standalone portal enrollment retired", []string{"portal-enroll", "--config", cfg}, 2, usage},
 		{"standalone controller enrollment retired", []string{"controller-enroll", "--config", cfg}, 2, usage},

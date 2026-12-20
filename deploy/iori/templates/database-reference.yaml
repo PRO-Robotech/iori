@@ -11,14 +11,14 @@
 
 {{- define "iori.d5CertificatePins" -}}
 {{- include "iori.baoPinRecord" (dict "namespace" "prt-iori" "name" "iori-d5-certificates-public"
-      "tls" (list "d5-reference-api-client" "d5-lease-server" "d5-lease-client" "d5-reference-wal" "d5-signer-wal" "d5-manager-wal"
+      "tls" (list "d5-reference-api-client" "d5-lease-server" "d5-lease-client" "d5-reference-wal" "d5-signer-wal"
                   "iori-proxy-to-database-binding-lease-client" "iori-proxy-to-database-data-lease-client"
                   "iori-proxy-to-database-metadata-client" "iori-controller-database-provider-server")
       "signing" (list)) -}}
 {{- end -}}
 
 {{- define "iori.d5WALRoles" -}}
-{{- dict "databaseReader" "d5-reference-wal" "leaseSigner" "d5-signer-wal" "leaseManager" "d5-manager-wal" | toJson -}}
+{{- dict "databaseReader" "d5-reference-wal" "leaseSigner" "d5-signer-wal" | toJson -}}
 {{- end -}}
 
 {{- define "iori.d5ReadyObject" -}}
@@ -179,11 +179,11 @@ data: {{- .agent.data | toYaml | nindent 2 }}
 {{- define "iori.databaseReferenceAdapter" -}}
 {{- $owner := .owner -}}
 {{- $keyAgent := .d5KeyAgent | default dict -}}
-{{- $databaseV2 := and .databaseV2 (eq .mode "openbao-binding-lease") (not .job) -}}
+{{- $databaseV2 := and .databaseV2 (eq .mode "openbao-binding-lease") -}}
 {{- $databaseV2Port := include "iori.databaseOpenBaoV2Port" .root -}}
 {{- $pullSecrets := $owner.imagePullSecrets | default list -}}
 {{- $dns := `^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$` -}}
-{{- $unifiedLease := and .unifiedLease (eq .mode "openbao-binding-lease") (not .job) -}}
+{{- $unifiedLease := and .unifiedLease (eq .mode "openbao-binding-lease") -}}
 {{- if not (and (eq .namespace "prt-iori") (eq .walProfile "kind-single-node")
                  (or $unifiedLease (and (not .postgresEnabled) (not .walAdmissionEnabled)))
                  (regexMatch $dns .clusterName) (le (len .clusterName) 60)) -}}
@@ -201,22 +201,19 @@ data: {{- .agent.data | toYaml | nindent 2 }}
 {{- if not (and (has $timeout (list "1s" "2s" "3s")) (eq ($wal.peerUri | default $walPeer) $walPeer)) -}}
   {{- fail (printf "%s requires a pinned WAL peer and bounded timeout" .name) -}}
 {{- end -}}
-{{- $caller := dict -}}
 {{- $leaves := merge (dict "wal" .walLeaf) (.leaves | default dict) -}}
 {{- $authorities := merge (dict "wal-ca.crt" "backend-servers") (.authorities | default dict) -}}
-{{- if not .job -}}
-  {{- $caller = dict "uri" .callerUri -}}
-  {{- if .callerPinFile -}}
-    {{- $_ := set $caller "spkiSha256File" .callerPinFile -}}
-  {{- else -}}
-    {{- $_ := set $caller "spkiSha256" .callerPin -}}
-  {{- end -}}
-  {{- if and $owner.caller (not (deepEqual $owner.caller $caller)) -}}
-    {{- fail (printf "%s caller differs from the issued D5 certificate" .name) -}}
-  {{- end -}}
-  {{- $_ := set $leaves "tls" .servingLeaf -}}
-  {{- $_ := set $authorities "client-ca.crt" .clientAuthority -}}
+{{- $caller := dict "uri" .callerUri -}}
+{{- if .callerPinFile -}}
+  {{- $_ := set $caller "spkiSha256File" .callerPinFile -}}
+{{- else -}}
+  {{- $_ := set $caller "spkiSha256" .callerPin -}}
 {{- end -}}
+{{- if and $owner.caller (not (deepEqual $owner.caller $caller)) -}}
+  {{- fail (printf "%s caller differs from the issued D5 certificate" .name) -}}
+{{- end -}}
+{{- $_ := set $leaves "tls" .servingLeaf -}}
+{{- $_ := set $authorities "client-ca.crt" .clientAuthority -}}
 {{- $tlsSources := list -}}
 {{- if $unifiedLease -}}
   {{- $tlsSources = concat (include "iori.baoProxyTLS" (dict "root" .root "leaves" $leaves) | fromJsonArray)
@@ -225,11 +222,6 @@ data: {{- .agent.data | toYaml | nindent 2 }}
   {{- $tlsSources = include "iori.baoProxyTLS" (dict "root" .root "leaves" $leaves "authorities" $authorities) | fromJsonArray -}}
 {{- end -}}
 {{- $labels := dict "app.kubernetes.io/name" .name "app.kubernetes.io/instance" .releaseName -}}
-{{- $podSelector := deepCopy $labels -}}
-{{- with .job -}}
-  {{- $_ := set $podSelector "batch.kubernetes.io/job-name" . -}}
-{{- end -}}
-{{- $resourcePrefix := .job | default .name -}}
 {{- $walSelector := include "iori.walOwnerLabels" .walWorkload | fromJson -}}
 {{- $walPort := include "iori.walOwnerPort" .walWorkload | int -}}
 {{- $dbSelector := dict "cnpg.io/cluster" .clusterName -}}
@@ -246,16 +238,14 @@ data: {{- .agent.data | toYaml | nindent 2 }}
 {{- $walProfile := dict "origin" "https://iori-wal-owner.prt-iori.svc.cluster.local" "peerUri" $walPeer "tls" $walTLS -}}
 {{- $config := merge (dict "version" 1 "installationId" .installationId "database" $database
                           "wal" (dict "owner" $walProfile "timeout" $timeout "profile" .walProfile)) .config -}}
-{{- if not .job -}}
-  {{- $_ := set $config "listen" $listen -}}
-  {{- $_ := set $config "caller" $caller -}}
-  {{- $_ := set $config "timeout" $timeout -}}
-{{- end -}}
+{{- $_ := set $config "listen" $listen -}}
+{{- $_ := set $config "caller" $caller -}}
+{{- $_ := set $config "timeout" $timeout -}}
 {{- $dsn := printf "postgresql://%s@%s:5432/%s?sslmode=verify-full&connect_timeout=3&sslcert=%s/postgres-client.crt&sslkey=%s/postgres-client.key" .dbUser $dbHost $dbName .mount .mount -}}
 {{- $public := .additionalFiles | default dict -}}
 {{- include "iori.baoAdapterPublicMaterial" (dict "name" .name "config" $config "files" $public) -}}
 {{- $payload := merge (dict "config.json" ($config | toJson) "database.dsn" $dsn) $public -}}
-{{- $material := printf "%s-config-%s" $resourcePrefix ($payload | toJson | sha256sum | trunc 10) -}}
+{{- $material := printf "%s-config-%s" .name ($payload | toJson | sha256sum | trunc 10) -}}
 {{- $databaseCA := include "iori.postgresCASource" (dict "projected" $unifiedLease "cluster" .clusterName "path" "postgres-ca.crt") | mustFromJson -}}
 {{- $databaseRole := printf "iori-postgres-%s" (.dbUser | trimPrefix "iori_" | replace "_" "-") -}}
 {{- $publicItems := list -}}
@@ -273,7 +263,6 @@ data: {{- .agent.data | toYaml | nindent 2 }}
 {{ include "iori.d5LeaseKeyAgentConfig" (dict "agent" . "namespace" $.namespace) }}
 ---
 {{- end }}
-{{- if not .job }}
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -281,7 +270,6 @@ metadata:
   namespace: {{ .namespace }}
 automountServiceAccountToken: false
 ---
-{{- end }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -293,13 +281,13 @@ data: {{- $payload | toYaml | nindent 2 }}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: {{ $resourcePrefix }}
+  name: {{ .name }}
   namespace: {{ .namespace }}
 spec:
   podSelector:
-    matchLabels: {{ $podSelector | toYaml | nindent 6 }}
+    matchLabels: {{ $labels | toYaml | nindent 6 }}
   policyTypes: [Ingress, Egress]
-  {{- if or .job (not (or .ingress .extraIngress $databaseV2)) }}
+  {{- if not (or .ingress .extraIngress $databaseV2) }}
   ingress: []
   {{- else }}
   ingress:
@@ -347,7 +335,7 @@ spec:
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: {{ $resourcePrefix }}-postgresql
+  name: {{ .name }}-postgresql
   namespace: {{ .namespace }}
 spec:
   podSelector:
@@ -356,7 +344,7 @@ spec:
   ingress:
     - from:
         - podSelector:
-            matchLabels: {{ $podSelector | toYaml | nindent 14 }}
+            matchLabels: {{ $labels | toYaml | nindent 14 }}
       ports:
         - {protocol: TCP, port: 5432}
 {{- end }}
@@ -364,7 +352,7 @@ spec:
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: {{ $resourcePrefix }}-wal
+  name: {{ .name }}-wal
   namespace: {{ .namespace }}
 spec:
   podSelector:
@@ -373,21 +361,10 @@ spec:
   ingress:
     - from:
         - podSelector:
-            matchLabels: {{ $podSelector | toYaml | nindent 14 }}
+            matchLabels: {{ $labels | toYaml | nindent 14 }}
       ports:
         - {protocol: TCP, port: {{ $walPort }}}
 ---
-{{- if .job }}
-apiVersion: batch/v1
-kind: Job
-metadata:
-  name: {{ .job }}
-  namespace: {{ .namespace }}
-  labels: {{ $labels | toYaml | nindent 4 }}
-spec:
-  activeDeadlineSeconds: 90
-  backoffLimit: 0
-{{- else }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -398,7 +375,6 @@ spec:
   replicas: 1
   selector:
     matchLabels: {{ $labels | toYaml | nindent 6 }}
-{{- end }}
   template:
     metadata:
       labels: {{ $labels | toYaml | nindent 8 }}
@@ -407,9 +383,6 @@ spec:
       serviceAccountName: {{ .name }}
       automountServiceAccountToken: false
       enableServiceLinks: false
-      {{- if .job }}
-      restartPolicy: Never
-      {{- end }}
       nodeSelector:
         kubernetes.io/os: linux
         kubernetes.io/arch: amd64
@@ -436,7 +409,6 @@ spec:
           env:
             {{- include "iori.databaseOpenBaoV2AuthorityEnv" (dict "root" .root "purpose" "metadata") | nindent 12 }}
           {{- end }}
-          {{- if not .job }}
           ports:
             - {name: https, containerPort: 8443, protocol: TCP}
             {{- if $databaseV2 }}
@@ -451,7 +423,6 @@ spec:
             tcpSocket: {port: https}
             periodSeconds: 5
             timeoutSeconds: 1
-          {{- end }}
           securityContext: {{ $security | toYaml | nindent 12 }}
           resources:
             requests: {cpu: 30m, memory: 32Mi}
@@ -481,7 +452,6 @@ spec:
             defaultMode: 0440
             items: [{key: ed25519, path: ed25519}]
         {{- end }}
-{{- if not .job }}
 ---
 apiVersion: v1
 kind: Service
@@ -496,7 +466,6 @@ spec:
     {{- if $databaseV2 }}
     - {name: db-v2-metadata, port: {{ $databaseV2Port }}, targetPort: db-v2-metadata, protocol: TCP}
     {{- end }}
-{{- end }}
 {{- end -}}
 
 {{- $owner := .Values.databaseReference | default dict -}}

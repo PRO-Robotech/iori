@@ -1598,7 +1598,7 @@ V78_HELM_REMOVALS = tuple(
         "bao-certificates/tests/render.py",
         "bao-certificates/tests/zot.py",
     )
-) + STANDALONE_HTTPS_ISSUER_ASSETS
+) + STANDALONE_HTTPS_ISSUER_ASSETS + ("deploy/iori/templates/openbao-binding-enrollment.yaml",)
 
 V78_HELM_ADDITIONS = (
     *KANAME_NATIVE_ASSETS,

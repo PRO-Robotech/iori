@@ -1,3 +1,6 @@
+{{- if hasKey .Values "openBaoBindingEnrollment" -}}
+  {{- fail "openBaoBindingEnrollment is retired. Use the installed database publication controller" -}}
+{{- end -}}
 {{- $order := .Values.databaseOrder | default dict -}}
 {{- if and (hasKey $order "enabled") (not (kindIs "bool" $order.enabled)) -}}
   {{- fail "databaseOrder.enabled must be a boolean" -}}

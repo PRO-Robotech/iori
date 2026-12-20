@@ -338,13 +338,6 @@ prt-iori:
       persistent: true
       uris:
         - spiffe://iori-kind.local/ns/prt-iori/sa/iori-openbao-binding-lease
-    d5-manager-wal:
-      certificateName: tls-iori-database-enrollment-to-proxy-client
-      authority: proxy-client
-      usage: client auth
-      persistent: true
-      uris:
-        - spiffe://iori-kind.local/ns/prt-iori/sa/iori-openbao-binding-lease-manager
     d5-reference-kaname:
       certificateName: tls-iori-database-reference-to-kaname-client
       authority: kaname-internal
@@ -471,11 +464,6 @@ prt-iori:
       authority: iori-postgres
       usage: client auth
       commonName: iori_wal_genesis_consumer
-    iori-postgres-db-order-installer:
-      certificateName: tls-iori-database-installer-to-postgres-client
-      authority: iori-postgres
-      usage: client auth
-      commonName: iori_db_order_installer
     iori-postgres-db-order-reader:
       certificateName: tls-iori-database-reader-to-postgres-client
       authority: iori-postgres

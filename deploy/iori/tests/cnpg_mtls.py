@@ -38,7 +38,7 @@ RELEASE = "iori-postgres"
 WAL = {"profile": "kind-single-node", "ownerWorkload": "iori-proxy"}
 D5_PIN_ROLES = (
     "d5-reference-api-client", "d5-lease-server", "d5-lease-client",
-    "d5-reference-wal", "d5-signer-wal", "d5-manager-wal",
+    "d5-reference-wal", "d5-signer-wal",
     "iori-proxy-to-database-metadata-client", "iori-controller-database-provider-server",
     "iori-proxy-to-database-binding-lease-client", "iori-proxy-to-database-data-lease-client",
 )
@@ -301,7 +301,6 @@ class CNPGMutualTLS(fixture.ProxyRenderTests):
         for role, leaf, service in (
             ("databaseReader", "d5-reference-wal", "iori-database-reference-owner"),
             ("leaseSigner", "d5-signer-wal", "iori-openbao-binding-lease"),
-            ("leaseManager", "d5-manager-wal", "iori-openbao-binding-lease-manager"),
         ):
             callers[role] = {
                 "uri": f"spiffe://iori-kind.local/ns/{fixture.NAMESPACE}/sa/{service}",
@@ -318,12 +317,15 @@ class CNPGMutualTLS(fixture.ProxyRenderTests):
         self.assert_tls_aliases(files, "tls-iori-proxy-server", "tls")
         self.assertEqual(files["client-ca.crt"], ("configMap", "trust-proxy-client", "ca.crt"))
         for field, wrong_value in (("spkiSha256", "f" * 64),
-                                   ("uri", callers["leaseManager"]["uri"].replace("iori-kind.local", "fixture.test"))):
+                                   ("uri", callers["leaseSigner"]["uri"].replace("iori-kind.local", "fixture.test"))):
             with self.subTest(field=field):
                 changed = deepcopy(values)
-                changed["walOwner"]["allowedCallers"]["leaseManager"][field] = wrong_value
+                changed["walOwner"]["allowedCallers"]["leaseSigner"][field] = wrong_value
                 self.render(changed, release=name,
-                            expected="WAL pin or SPIFFE URI differs from the installed D5 client for leaseManager")
+                            expected="WAL pin or SPIFFE URI differs from the installed D5 client for leaseSigner")
+        changed = deepcopy(values)
+        changed["walOwner"]["allowedCallers"]["leaseManager"] = callers["leaseSigner"]
+        self.render(changed, release=name, expected="walOwner.allowedCallers has an unsupported caller role")
 
     def test_separate_database_order_installation_is_retired(self):
         common = {"postgresql": {"enabled": False}, "walAdmission": {**WAL, "enabled": False}}
@@ -336,7 +338,7 @@ class CNPGMutualTLS(fixture.ProxyRenderTests):
         self.render({**common, "openBaoBindingLease": {"enabled": True, "databaseOrderReleaseName": "iori-db-order"}},
                     release="iori-api", expected="the standalone OpenBao lease signer is retired; use the unified Kind")
 
-    def test_database_reference_and_binding_manager_use_separate_certificates(self):
+    def test_database_reference_and_lease_signer_use_separate_certificates(self):
         resources = self.install_kind_database()
         cluster = resources["Cluster", RELEASE]
         admission_path = f"/apis/iori.pro-robotech.io/v1alpha1/namespaces/{fixture.NAMESPACE}/waladmissions/iori-mvp"
@@ -354,7 +356,7 @@ class CNPGMutualTLS(fixture.ProxyRenderTests):
         roles, pins = self.install_d5_certificate_profile("notes-db")
         common_adapter = {"enabled": True, "image": fixture.IMAGE, "sourceRevision": fixture.REVISION}
         signer_values = {**common_adapter, "bootstrapKubernetes": {"apiServerIP": "10.96.0.1"}}
-        for profile in ("databaseReference", "openBaoBindingLease", "openBaoBindingEnrollment"):
+        for profile in ("databaseReference", "openBaoBindingLease"):
             self.render({**common, profile: {"materialFiles": {"tls.key": "forbidden sample"}}},
                         release="iori-api", expected=f"{profile}.materialFiles rejects inline material")
         self.render({**common, "openBaoBindingLease": {**signer_values, "signingSeedBase64": "obsolete"}},
@@ -409,19 +411,9 @@ class CNPGMutualTLS(fixture.ProxyRenderTests):
 
         for action in ("activate", "drain", "retire"):
             with self.subTest(action=action):
-                order_data = {}
-                if action == "activate":
-                    order_data["enrollmentsJSON"] = '[{"challenge":[0],"scope":"public-render-fixture"}]'
-                enrollment = self.render({**common, "openBaoBindingEnrollment": {
-                    **common_adapter, "action": action, "generation": fixture.UID, **order_data,
-                }}, release=f"iori-binding-{action}")
-                job = next(name for kind, name in enrollment if kind == "Job")
-                manager_pod = self.assert_adapter_certificate(enrollment, "Job", job, "lease-manager")
-                self.assertNotIn("initContainers", manager_pod)
-                config, files = self.adapter_material(enrollment, manager_pod)
-                self.assertEqual(config["action"], action)
-                self.assertEqual(files["wal.key"], "tls-iori-database-enrollment-to-proxy-client")
-                self.assertEqual("enrollments.json" in files, action == "activate")
+                self.render({**common, "openBaoBindingEnrollment": {
+                    **common_adapter, "action": action, "generation": fixture.UID,
+                }}, release=f"iori-binding-{action}", expected="openBaoBindingEnrollment is retired")
         self.assertFalse([path for path in self.server.documents.requests if "/secrets/" in path])
 
     def assert_adapter_certificate(self, docs, kind, name, role):

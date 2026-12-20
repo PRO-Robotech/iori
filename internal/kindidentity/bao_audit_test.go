@@ -271,7 +271,6 @@ var baoAuditTestRoles = map[string]baoAuditTestRole{
 
 	"bao-d5-reference-wal":                         {"bao-d5-reference-wal", "bao-d5-reference-wal", "prt-iori", "vault://prt-iori/bao-d5-reference-wal", 60},
 	"bao-d5-signer-wal":                            {"bao-d5-signer-wal", "bao-d5-signer-wal", "prt-iori", "vault://prt-iori/bao-d5-signer-wal", 60},
-	"bao-d5-manager-wal":                           {"bao-d5-manager-wal", "bao-d5-manager-wal", "prt-iori", "vault://prt-iori/bao-d5-manager-wal", 60},
 	"bao-d5-reference-kaname":                      {"bao-d5-reference-kaname", "bao-d5-reference-kaname", "prt-iori", "vault://prt-iori/bao-d5-reference-kaname", 60},
 	"bao-d5-mount-read":                            {"bao-d5-mount-read", "bao-d5-mount-read", "prt-iori", "vault://prt-iori/bao-d5-mount-read", 60},
 	"iori-reader":                                  {"iori-reader", "iori-api", "prt-iori", "iori://kind/iori-reader", 300},
@@ -314,7 +313,6 @@ var baoAuditTestRoles = map[string]baoAuditTestRole{
 	"bao-iori-controller-to-postgres-client":       {"bao-iori-controller-to-postgres-client", "bao-iori-controller-to-postgres-client", "prt-iori", "vault://prt-iori/bao-iori-controller-to-postgres-client", 60},
 	"bao-iori-postgres-wal-observer":               {"bao-iori-postgres-wal-observer", "bao-iori-postgres-wal-observer", "prt-iori", "vault://prt-iori/bao-iori-postgres-wal-observer", 60},
 	"bao-iori-postgres-wal-genesis-consumer":       {"bao-iori-postgres-wal-genesis-consumer", "bao-iori-postgres-wal-genesis-consumer", "prt-iori", "vault://prt-iori/bao-iori-postgres-wal-genesis-consumer", 60},
-	"bao-iori-postgres-db-order-installer":         {"bao-iori-postgres-db-order-installer", "bao-iori-postgres-db-order-installer", "prt-iori", "vault://prt-iori/bao-iori-postgres-db-order-installer", 60},
 	"bao-iori-postgres-db-order-reader":            {"bao-iori-postgres-db-order-reader", "bao-iori-postgres-db-order-reader", "prt-iori", "vault://prt-iori/bao-iori-postgres-db-order-reader", 60},
 	"bao-iori-postgres-db-order-lease":             {"bao-iori-postgres-db-order-lease", "bao-iori-postgres-db-order-lease", "prt-iori", "vault://prt-iori/bao-iori-postgres-db-order-lease", 60},
 	"bao-iori-postgres-db-order-lease-manager":     {"bao-iori-postgres-db-order-lease-manager", "bao-iori-postgres-db-order-lease-manager", "prt-iori", "vault://prt-iori/bao-iori-postgres-db-order-lease-manager", 60},

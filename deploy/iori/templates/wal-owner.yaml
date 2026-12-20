@@ -107,7 +107,6 @@
     "assignmentController" "iori-controller-to-proxy"
     "databaseReader" "iori-database-reference-owner"
     "leaseSigner" "iori-openbao-binding-lease"
-    "leaseManager" "iori-openbao-binding-lease-manager"
     "proxy" "iori-proxy-internal"
     "projectionReconciler" "iori-acl-controller-to-proxy" -}}
 {{- $additional := dict -}}

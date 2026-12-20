@@ -235,7 +235,7 @@ func TestWALOwnerAuthenticatesExactTLSCaller(t *testing.T) {
 	config := testOwnerConfig()
 	config.AllowedCallers = []OwnerCaller{
 		testPinnedWALCaller(t, databaseReader, readerCert), testPinnedWALCaller(t, leaseSigner, signerCert),
-		testPinnedWALCaller(t, leaseManager, managerCert), testPinnedWALCaller(t, vaultRoute, routeCert),
+		testPinnedWALCaller(t, vaultRoute, routeCert),
 		testPinnedWALCaller(t, projectionProof, proofCert), testPinnedWALCaller(t, projectionReconciler, reconcilerCert),
 	}
 	var reads atomic.Int32
@@ -261,7 +261,7 @@ func TestWALOwnerAuthenticatesExactTLSCaller(t *testing.T) {
 		{"exact caller", ca.issue(t, x509.ExtKeyUsageClientAuth, "", testOwnerCaller), http.StatusOK},
 		{"pinned database reader", readerCert, http.StatusOK},
 		{"pinned lease signer", signerCert, http.StatusOK},
-		{"pinned lease manager", managerCert, http.StatusOK},
+		{"retired lease manager", managerCert, http.StatusForbidden},
 		{"pinned Vault route", routeCert, http.StatusOK},
 		{"pinned projection proof reader", proofCert, http.StatusOK},
 		{"pinned projection reconciler", reconcilerCert, http.StatusOK},
@@ -300,8 +300,8 @@ func TestWALOwnerAuthenticatesExactTLSCaller(t *testing.T) {
 			}
 		})
 	}
-	if count := reads.Load(); count != 14 {
-		t.Fatalf("quorum reads = %d; want 14 for the seven admitted callers", count)
+	if count := reads.Load(); count != 12 {
+		t.Fatalf("quorum reads = %d; want 12 for the six admitted callers", count)
 	}
 }
 
