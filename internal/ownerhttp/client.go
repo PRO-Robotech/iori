@@ -51,13 +51,16 @@ type Config struct {
 	PeerURI           string
 	PeerSPKISHA256    [sha256.Size]byte // Zero uses CA, DNS and URI verification alone.
 	ClientCertificate tls.Certificate
-	RootCAs           *x509.CertPool
-	Timeout           time.Duration
-	RequestLimit      int
-	ResponseLimit     int
-	ConnectionLimit   int    // Zero uses the default of eight connections.
-	MinTLSVersion     uint16 // Zero uses TLS 1.2.
-	RequireHTTP2      bool   // Требует h2 по TLS. Без флага используется HTTP/1.1.
+	// ReadClientCertificate refreshes an installed client credential without
+	// changing the exact URI or SPKI in ClientCertificate.
+	ReadClientCertificate func(context.Context) (tls.Certificate, error)
+	RootCAs               *x509.CertPool
+	Timeout               time.Duration
+	RequestLimit          int
+	ResponseLimit         int
+	ConnectionLimit       int    // Zero uses the default of eight connections.
+	MinTLSVersion         uint16 // Zero uses TLS 1.2.
+	RequireHTTP2          bool   // Требует h2 по TLS. Без флага используется HTTP/1.1.
 	// CancelDialWithRequest releases an in-progress fresh connection when its request ends.
 	CancelDialWithRequest bool
 }
@@ -105,6 +108,19 @@ func New(config Config) (*Client, error) {
 	certificate.Leaf, err = x509.ParseCertificate(certificate.Certificate[0])
 	if err != nil || certificate.Leaf.IsCA {
 		return nil, ErrInvalidConfig
+	}
+	var clientURI string
+	var clientPin [sha256.Size]byte
+	if config.ReadClientCertificate != nil {
+		if len(certificate.Leaf.URIs) != 1 || certificate.Leaf.URIs[0] == nil {
+			return nil, ErrInvalidConfig
+		}
+		clientURI = certificate.Leaf.URIs[0].String()
+		if !ValidPeerURI(clientURI) || !MatchesPeerURI(certificate.Leaf, clientURI) ||
+			!slices.Contains(certificate.Leaf.ExtKeyUsage, x509.ExtKeyUsageClientAuth) {
+			return nil, ErrInvalidConfig
+		}
+		clientPin = sha256.Sum256(certificate.Leaf.RawSubjectPublicKeyInfo)
 	}
 
 	protocols := new(http.Protocols)
@@ -157,11 +173,19 @@ func New(config Config) (*Client, error) {
 		handshake := tlsConfig.Clone()
 		requestedClientCertificate := false
 		handshake.GetClientCertificate = func(request *tls.CertificateRequestInfo) (*tls.Certificate, error) {
-			if err := request.SupportsCertificate(&certificate); err != nil {
+			current := certificate
+			if config.ReadClientCertificate != nil {
+				var err error
+				current, err = readPinnedClientCertificate(request.Context(), config.ReadClientCertificate, clientURI, clientPin)
+				if err != nil {
+					return nil, err
+				}
+			}
+			if err := request.SupportsCertificate(&current); err != nil {
 				return nil, ErrUnavailable
 			}
 			requestedClientCertificate = true
-			return &certificate, nil
+			return &current, nil
 		}
 		dial := tls.Dialer{NetDialer: dialer, Config: handshake}
 		conn, err := dial.DialContext(ctx, network, address)
@@ -194,6 +218,20 @@ func New(config Config) (*Client, error) {
 		requestLimit: config.RequestLimit, responseLimit: config.ResponseLimit,
 		cancelDialWithRequest: config.CancelDialWithRequest,
 	}, nil
+}
+
+func readPinnedClientCertificate(ctx context.Context, read func(context.Context) (tls.Certificate, error), uri string, pin [sha256.Size]byte) (tls.Certificate, error) {
+	certificate, err := read(ctx)
+	if err != nil || ctx.Err() != nil || len(certificate.Certificate) == 0 || certificate.PrivateKey == nil {
+		return tls.Certificate{}, ErrUnavailable
+	}
+	leaf, err := x509.ParseCertificate(certificate.Certificate[0])
+	if err != nil || leaf.IsCA || sha256.Sum256(leaf.RawSubjectPublicKeyInfo) != pin || !MatchesPeerURI(leaf, uri) ||
+		!slices.Contains(leaf.ExtKeyUsage, x509.ExtKeyUsageClientAuth) || !CertificateChainValidAt([]*x509.Certificate{leaf}, time.Now()) {
+		return tls.Certificate{}, ErrUnavailable
+	}
+	certificate.Leaf = leaf
+	return certificate, nil
 }
 
 // ownerSingleConnTransport выполняет один обмен на отдельном h2-соединении.

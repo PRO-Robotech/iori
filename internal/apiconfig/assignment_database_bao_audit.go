@@ -67,7 +67,7 @@ func (cfg *assignmentDatabaseOpenBaoAudit) open(budget time.Duration, claims *co
 	if err != nil || serverKey == ([sha256.Size]byte{}) {
 		return nil, errors.New("the OpenBao audit projection requires the serving SPKI pin")
 	}
-	transport, pin, err := loadControllerEndpoint(cfg.Owner, min(budget, dbordereffect.OpenBaoAuditProjectionTimeout))
+	transport, pin, err := loadV2ControllerEndpoint(cfg.Owner, min(budget, dbordereffect.OpenBaoAuditProjectionTimeout))
 	if err != nil {
 		return nil, errors.New("could not load the OpenBao audit projection transport")
 	}

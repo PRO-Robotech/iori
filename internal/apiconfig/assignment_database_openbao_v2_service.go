@@ -140,7 +140,7 @@ func OpenAssignmentDatabaseOpenBaoV2Authority(ctx context.Context, path string, 
 
 func (cfg assignmentOpenBaoV2AuthorityProfile) openPlatform(ctx context.Context, serverPin [sha256.Size]byte) (*assignmentOpenBaoV2Authority, func(), error) {
 	p := cfg.Platform
-	transport, _, err := loadControllerEndpoint(p.Directory.Owner, dborderowner.DatabaseProviderProbeLifetime)
+	transport, _, err := loadV2ControllerEndpoint(p.Directory.Owner, dborderowner.DatabaseProviderProbeLifetime)
 	if err != nil {
 		return nil, nil, err
 	}

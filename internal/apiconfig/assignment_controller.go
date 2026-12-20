@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
 	"errors"
@@ -800,4 +801,18 @@ func loadControllerEndpoint(endpoint ReadOwner, budget time.Duration) (ownerhttp
 	}
 	pin := controllerEndpointPin{Origin: origin, PeerURI: trust.PeerURI, ClientURI: leaf.URIs[0].String()}
 	return trust, pin, nil
+}
+
+func loadV2ControllerEndpoint(endpoint ReadOwner, budget time.Duration) (ownerhttp.Config, controllerEndpointPin, error) {
+	transport, pin, err := loadControllerEndpoint(endpoint, budget)
+	if err != nil {
+		return transport, pin, err
+	}
+	transport.ReadClientCertificate = func(ctx context.Context) (tls.Certificate, error) {
+		if err := ctx.Err(); err != nil {
+			return tls.Certificate{}, err
+		}
+		return loadAdmissionKeyPair(endpoint.TLS.CertificateFile, endpoint.TLS.KeyFile)
+	}
+	return transport, pin, nil
 }

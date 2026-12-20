@@ -168,7 +168,7 @@ func NewAssignmentDatabaseOpenBaoV2Ports(config AssignmentDatabaseOpenBaoV2Ports
 	slots := [...]**ownerhttp.Client{&p.audit, &p.values, &p.metadata}
 	seen := make(map[[sha256.Size]byte]bool, len(endpoints))
 	for i, endpoint := range endpoints {
-		transport, _, err := loadControllerEndpoint(endpoint.Owner, dborderowner.DatabaseProviderProbeLifetime)
+		transport, _, err := loadV2ControllerEndpoint(endpoint.Owner, dborderowner.DatabaseProviderProbeLifetime)
 		if err != nil {
 			return nil, err
 		}
