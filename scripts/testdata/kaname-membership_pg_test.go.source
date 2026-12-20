@@ -1,0 +1,182 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package pg
+
+import (
+	"context"
+	"os"
+	"testing"
+	"time"
+
+	"github.com/PRO-Robotech/corelib/ids"
+	"github.com/PRO-Robotech/corelib/pgtest"
+	"github.com/PRO-Robotech/kaname/internal/domain"
+	iamerr "github.com/PRO-Robotech/kaname/internal/errors"
+	"github.com/PRO-Robotech/kaname/internal/migrations"
+	kaname "github.com/PRO-Robotech/kaname/internal/repo/kaname"
+	"github.com/PRO-Robotech/kaname/internal/repo/kaname/pg/relverdict"
+	"github.com/PRO-Robotech/kaname/internal/testsupport/activewayin"
+	"github.com/PRO-Robotech/kaname/internal/testsupport/bindingset"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
+	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/stretchr/testify/require"
+)
+
+func TestLocalIoriMembershipTransactions(t *testing.T) {
+	dsn := os.Getenv("IORI_MEMBERSHIP_PROBE_DSN")
+	require.NotEmpty(t, dsn)
+	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+	defer cancel()
+	require.NoError(t, pgtest.Goose(migrations.FS)(ctx, dsn))
+	admin, err := pgxpool.New(ctx, dsn)
+	require.NoError(t, err)
+	defer admin.Close()
+	_, err = admin.Exec(ctx, `CREATE ROLE iori_membership_test_runtime LOGIN NOINHERIT;
+		SELECT kaname.authority_protocol_grant_runtime('iori_membership_test_runtime'::regrole)`)
+	require.NoError(t, err)
+	config := admin.Config()
+	config.ConnConfig.User = "iori_membership_test_runtime"
+	config.ConnConfig.RuntimeParams["application_name"] = "iori-membership-probe"
+	runtime, err := pgxpool.NewWithConfig(ctx, config)
+	require.NoError(t, err)
+	defer runtime.Close()
+
+	account, otherAccount, project := ids.NewID("acc"), ids.NewID("acc"), ids.NewID("prj")
+	owner, otherOwner := ids.NewID("usr"), ids.NewID("usr")
+	active, pending, missing, removed := ids.NewID("usr"), ids.NewID("usr"), ids.NewID("usr"), ids.NewID("usr")
+	tx, err := admin.Begin(ctx)
+	require.NoError(t, err)
+	defer tx.Rollback(ctx)
+	for _, user := range []struct{ id, account, state string }{
+		{owner, account, "ACTIVE"}, {otherOwner, otherAccount, "ACTIVE"}, {active, account, "ACTIVE"},
+		{pending, account, "PENDING"}, {missing, otherAccount, "ACTIVE"}, {removed, account, "ACTIVE"},
+	} {
+		external := user.id
+		if user.state == "PENDING" {
+			external = ""
+		}
+		_, err = tx.Exec(ctx, `INSERT INTO kaname.users(id,external_id,email,account_id,invite_status)
+			VALUES ($1,$2,$3,$4,$5)`, user.id, external, user.id+"@example.test", user.account, user.state)
+		require.NoError(t, err)
+	}
+	_, err = tx.Exec(ctx, `INSERT INTO kaname.accounts(id,name,owner_user_id) VALUES
+		($1,'membership-one',$2),($3,'membership-two',$4)`, account, owner, otherAccount, otherOwner)
+	require.NoError(t, err)
+	_, err = tx.Exec(ctx, `INSERT INTO kaname.projects(id,account_id,name) VALUES ($1,$2,'membership-probe')`, project, account)
+	require.NoError(t, err)
+	activewayin.Seed(t, ctx, tx)
+	require.NoError(t, tx.Commit(ctx))
+
+	plan := kaname.AuthorityFencePlan{Mode: kaname.AuthorityFenceGlobal}
+	open := func(p *pgxpool.Pool) (*authorityWriteTx, error) {
+		w, err := New(p, nil).AuthorityWriter(ctx, plan)
+		if err != nil {
+			return nil, err
+		}
+		writer := w.(*authorityWriteTx)
+		writer.producerBudget = &relverdict.AdministrativeReadBudget{}
+		return writer, nil
+	}
+	awaitFence := func(t *testing.T) {
+		t.Helper()
+		require.Eventually(t, func() bool {
+			var waiting bool
+			check := admin.QueryRow(ctx, `SELECT EXISTS(SELECT FROM pg_stat_activity
+				WHERE application_name='iori-membership-probe' AND wait_event_type='Lock' AND wait_event='advisory')`)
+			return check.Scan(&waiting) == nil && waiting
+		}, 4*time.Second, 10*time.Millisecond)
+	}
+	check := func(t *testing.T, w *authorityWriteTx, want bool, subjects ...string) {
+		t.Helper()
+		denied, err := holdIoriTeamOperatorMemberships(ctx, w, project, subjects)
+		require.NoError(t, err)
+		require.Equal(t, want, denied)
+		if denied {
+			port := &capabilityBindingWriter{membershipDenied: denied}
+			_, err := port.Insert(ctx, domain.AccessBinding{})
+			require.ErrorIs(t, err, iamerr.ErrPermissionDenied)
+		}
+	}
+	t.Run("runtime ACTIVE and uniform refusals", func(t *testing.T) {
+		w, err := open(runtime)
+		require.NoError(t, err)
+		defer w.Rollback(ctx)
+		check(t, w, false, active)
+		check(t, w, true, pending)
+		check(t, w, true, missing)
+		check(t, w, true, active, pending)
+		contender, err := admin.Begin(ctx)
+		require.NoError(t, err)
+		defer contender.Rollback(ctx)
+		_, err = contender.Exec(ctx, `SET LOCAL lock_timeout='100ms'`)
+		require.NoError(t, err)
+		_, err = contender.Exec(ctx, `SELECT user_id FROM kaname.memberships WHERE user_id=$1 AND account_id=$2 FOR UPDATE`, active, account)
+		var pgErr *pgconn.PgError
+		require.ErrorAs(t, err, &pgErr)
+		require.Equal(t, "55P03", pgErr.Code)
+	})
+	t.Run("removal before grant", func(t *testing.T) {
+		w, err := open(admin)
+		require.NoError(t, err)
+		defer w.Rollback(ctx)
+		ok, err := w.UsersW().RemoveMembership(ctx, domain.UserID(removed), domain.AccountID(account))
+		require.NoError(t, err)
+		require.True(t, ok)
+		waiting := make(chan error, 1)
+		go func() {
+			grant, err := open(runtime)
+			if err == nil {
+				defer grant.Rollback(ctx)
+				var denied bool
+				denied, err = holdIoriTeamOperatorMemberships(ctx, grant, project, []string{removed})
+				if err == nil && denied {
+					_, err = (&capabilityBindingWriter{membershipDenied: true}).Insert(ctx, domain.AccessBinding{})
+				}
+			}
+			waiting <- err
+		}()
+		awaitFence(t)
+		require.NoError(t, w.Commit(ctx))
+		require.ErrorIs(t, <-waiting, iamerr.ErrPermissionDenied)
+	})
+	t.Run("grant before removal", func(t *testing.T) {
+		w, err := open(admin)
+		require.NoError(t, err)
+		defer w.Rollback(ctx)
+		check(t, w, false, active)
+		bindingID := ids.NewID("acb")
+		_, err = w.tx.Exec(ctx, bindingset.With(`INSERT INTO kaname.access_bindings
+			(id, subject_type, subject_id, role_id, resource_type, resource_id, status)
+			VALUES ($1,'user',$2,'rol7ad445624b1d0e9a1','project',$3,'ACTIVE')`), bindingID, active, project)
+		require.NoError(t, err)
+		type removalResult struct {
+			removed bool
+			err     error
+		}
+		waiting := make(chan removalResult, 1)
+		go func() {
+			remove, err := open(runtime)
+			var removed bool
+			if err == nil {
+				defer remove.Rollback(ctx)
+				removed, err = remove.UsersW().RemoveMembership(ctx, domain.UserID(active), domain.AccountID(account))
+				if err == nil {
+					err = remove.Commit(ctx)
+				}
+			}
+			waiting <- removalResult{removed, err}
+		}()
+		awaitFence(t)
+		require.NoError(t, w.Commit(ctx))
+		result := <-waiting
+		require.True(t, result.removed, "membership removal reached the deferred commit check")
+		require.ErrorIs(t, result.err, iamerr.ErrMembershipCarriesRights)
+		var bothActive bool
+		require.NoError(t, admin.QueryRow(ctx, `SELECT EXISTS(SELECT FROM kaname.memberships
+			WHERE user_id=$1 AND account_id=$2 AND state='ACTIVE') AND EXISTS(SELECT FROM kaname.access_bindings
+			WHERE id=$3 AND status='ACTIVE')`, active, account, bindingID).Scan(&bothActive))
+		require.True(t, bothActive)
+	})
+}
