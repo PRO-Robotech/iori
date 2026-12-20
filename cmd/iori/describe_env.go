@@ -308,6 +308,41 @@ func (description environmentDescription) nextActionHint() string {
 	}
 }
 
+// diagnosticChecks lists read-only follow-ups. Never interpolate diagnostic
+// text, a slot, a binding ID, a log line, or a component name into a command.
+func (description environmentDescription) diagnosticChecks() []string {
+	if description.Revision < 1 || description.Result == "ready" || len(description.diagnostics) == 0 {
+		return nil
+	}
+	target := "env/" + description.Environment.ID
+	var commands []string
+	add := func(command string) {
+		if !slices.Contains(commands, command) {
+			commands = append(commands, command)
+		}
+	}
+	for _, problem := range description.diagnostics {
+		switch problem.code {
+		case "IMAGE_UNAVAILABLE", "APPLIED_CONFIG_MISMATCH", "BINDING_NOT_AVAILABLE", "BINDING_VERSION_MISMATCH", "PROBE_FAILED":
+			if description.SpecState == "present" {
+				add(fmt.Sprintf("spec export %s --revision %d", target, description.Revision))
+			}
+		}
+		switch problem.code {
+		case "IMAGE_UNAVAILABLE":
+			add("logs " + target + " --source build --since 15m")
+		case "PROBE_FAILED", "INSUFFICIENT_READY_INSTANCES", "JOB_FAILED":
+			add("logs " + target + " --since 15m")
+		case "MIXED_TRAFFIC", "ROUTE_UNVERIFIED", "ROUTE_RETIREMENT_PENDING":
+			add("logs " + target + " --source ingress --since 15m")
+		case "SCHEDULING_BLOCKED", "CONTROLLER_FAILURE", "UNVERIFIED_FENCE":
+			add("get assignment --env " + target + " -o wide")
+		}
+	}
+	add("get events --for " + target)
+	return commands
+}
+
 func (description environmentDescription) write(out io.Writer, format, profile string) error {
 	if format == "json" {
 		return json.NewEncoder(out).Encode(description)
@@ -336,12 +371,16 @@ func (description environmentDescription) write(out io.Writer, format, profile s
 	if description.Hint != "" && (description.NextAction != "wait" || description.Revision == 0) {
 		fmt.Fprintln(tw, description.Hint)
 	}
+	profileArg := ""
+	if profile != "" && profile != "default" {
+		profileArg = " --profile " + profile
+	}
 	if description.Revision > 0 && description.Result != "ready" {
 		action, watch := "Inspect", ""
 		if description.NextAction == "wait" && len(description.diagnostics) == 0 {
 			action, watch = "Watch", " --watch"
 		}
-		fmt.Fprintf(tw, "%s this revision with iori status --env %s --revision %d --profile %s%s\n", action, env.ID, description.Revision, profile, watch)
+		fmt.Fprintf(tw, "%s this revision with iori status --env %s --revision %d%s%s\n", action, env.ID, description.Revision, profileArg, watch)
 	}
 	if err := tw.Flush(); err != nil {
 		return err
@@ -368,6 +407,12 @@ func (description environmentDescription) write(out io.Writer, format, profile s
 		}
 		if err := table.write(&buffer, "table"); err != nil {
 			return err
+		}
+	}
+	if checks := description.diagnosticChecks(); len(checks) > 0 {
+		fmt.Fprintln(&buffer, "\nRead-only checks for this environment")
+		for _, check := range checks {
+			fmt.Fprintf(&buffer, "  iori %s%s\n", check, profileArg)
 		}
 	}
 	_, err := buffer.WriteTo(out)

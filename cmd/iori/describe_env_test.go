@@ -138,6 +138,57 @@ func TestDescribeEnvironmentSafeDiagnostics(t *testing.T) {
 	}
 }
 
+func TestDescribeDiagnosticChecksAreDirectlyReusable(t *testing.T) {
+	for _, profile := range []string{"default", "qa"} {
+		d := environmentDescription{
+			Environment: describedEnvironment{ID: getTestEnv},
+			SpecState:   "present", Revision: 7, DesiredRevision: 7, Result: "attempt_failed",
+		}
+		for _, code := range []string{"PROBE_FAILED", "IMAGE_UNAVAILABLE", "JOB_FAILED", "ROUTE_UNVERIFIED", "UNVERIFIED_FENCE", "BINDING_NOT_AVAILABLE", "JOB_OUTCOME_UNKNOWN"} {
+			d.diagnostics = append(d.diagnostics, describedDiagnostic{code: code, guidance: describeDiagnosticGuidance(code)})
+		}
+		checks := d.diagnosticChecks()
+		if len(checks) != 6 {
+			t.Fatalf("unexpected read-only checks %v", checks)
+		}
+		var out bytes.Buffer
+		if err := d.write(&out, "table", profile); err != nil {
+			t.Fatal(err)
+		}
+		if profile == "default" && strings.Contains(out.String(), "--profile") {
+			t.Fatal("redundant profile in console")
+		}
+		for _, check := range checks {
+			want := "iori " + check
+			if profile != "default" {
+				want += " --profile " + profile
+			}
+			if strings.Count(out.String(), want+"\n") != 1 {
+				t.Fatalf("check %q was missing or repeated in %s", want, out.String())
+			}
+			args := strings.Fields(want)[1:]
+			cmd, err := parseCommand(args)
+			if err != nil || cmd.profile != profile {
+				t.Fatalf("invalid check %q, %v", want, err)
+			}
+			if args[0] != "get" && args[0] != "logs" && (args[0] != "spec" || args[1] != "export") {
+				t.Fatalf("unexpected action %q", args)
+			}
+			if !strings.Contains(check, "env/"+getTestEnv) {
+				t.Fatal("unscoped diagnostic")
+			}
+		}
+		d.SpecState = "restricted"
+		if strings.Contains(strings.Join(d.diagnosticChecks(), " "), "spec export") {
+			t.Fatal("suggested restricted spec")
+		}
+		d.Result = "ready"
+		if len(d.diagnosticChecks()) != 0 {
+			t.Fatal("ready environment has failure hints")
+		}
+	}
+}
+
 func TestDescribeEnvironmentStatusHintWithoutKnownDiagnostics(t *testing.T) {
 	const newerRevision = "9007199254740994"
 	status := fmt.Sprintf(`{"address":%s,"revision":%q,"desiredRevision":%q,"evaluatedAt":%q,
