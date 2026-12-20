@@ -19,7 +19,6 @@ import (
 	"github.com/PRO-Robotech/corelib/ids"
 	"github.com/PRO-Robotech/iori/internal/access"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
-	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/PRO-Robotech/iori/internal/registrationversion"
 	"github.com/PRO-Robotech/iori/internal/registry"
 	"github.com/PRO-Robotech/iori/internal/spec"
@@ -28,9 +27,6 @@ import (
 
 const (
 	PublicPrefix = "/pipeline/v1/applications/"
-	OwnerPath    = "/internal/v1/application-images"
-	OwnerURI     = "spiffe://iori-kind.local/owners/application-publisher"
-	ClientURI    = "spiffe://iori-kind.local/owners/application-publication-client"
 	Destination  = "zot.prt-zot.svc.cluster.local:5000"
 	maxBody      = 2048
 )
@@ -66,10 +62,6 @@ type importAuthority interface {
 
 type importRequester interface {
 	RequestImageImport(context.Context, store.ImageImportIntent, store.ImageImportPermit) (string, error)
-}
-
-type Dispatcher interface {
-	Post(context.Context, []byte) ([]byte, error)
 }
 
 type Gate struct {
@@ -111,7 +103,11 @@ func (o Order) Image(host string) (string, bool) {
 // Decode accepts one bounded, canonical message. Duplicate fields and aliases
 // are rejected before a registry address or a workload identity is used.
 func Decode(raw []byte, target any) bool {
-	if len(raw) == 0 || len(raw) > maxBody || json.Unmarshal(raw, target) != nil {
+	return decode(raw, target, maxBody)
+}
+
+func decode(raw []byte, target any, limit int) bool {
+	if len(raw) == 0 || len(raw) > limit || json.Unmarshal(raw, target) != nil {
 		return false
 	}
 	encoded, err := json.Marshal(target)
@@ -195,15 +191,11 @@ func (g *Gate) admit(r *http.Request) (Result, int) {
 		return zero, authError(err)
 	}
 	_, digest, _ := strings.Cut(target, "@")
-	permitExpires := time.Now().Add(PermitLifetime)
-	if actor.ExpiresAt.Before(permitExpires) {
-		permitExpires = actor.ExpiresAt
-	}
 	state, err := g.imports.RequestImageImport(ctx, store.ImageImportIntent{
 		Installation: g.installation, Address: row.Address, Digest: digest, Source: order.Source,
 	}, store.ImageImportPermit{
 		ID: ids.NewID("req"), Subject: actor.SubjectID, TokenID: tokenID,
-		RegistrationVersion: row.NativeSourceVersion, Expires: permitExpires,
+		RegistrationVersion: row.NativeSourceVersion, Expires: actor.ExpiresAt,
 	})
 	if errors.Is(err, store.ErrImageImportConflict) {
 		return zero, http.StatusUnprocessableEntity
@@ -228,12 +220,4 @@ func authError(err error) int {
 		return http.StatusUnauthorized
 	}
 	return http.StatusServiceUnavailable
-}
-
-func Client(cfg ownerhttp.Config) (*ownerhttp.Client, error) {
-	if cfg.PeerURI != OwnerURI || cfg.ClientCertificate.Leaf == nil || !ownerhttp.MatchesPeerURI(cfg.ClientCertificate.Leaf, ClientURI) {
-		return nil, errors.New("invalid client or peer identity for image publication")
-	}
-	cfg.Path, cfg.RequestLimit, cfg.ResponseLimit = OwnerPath, maxBody, maxBody
-	return ownerhttp.New(cfg)
 }

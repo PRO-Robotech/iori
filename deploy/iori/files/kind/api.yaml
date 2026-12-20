@@ -209,13 +209,7 @@ runtime:
       keyFile: /var/run/iori/api/api-to-route.key
   imagePipeline:
     registry: {$ref: network.importRegistry}
-    owner:
-      origin: https://application-publisher.prt-oci-publish.svc.cluster.local
-      peerUri: spiffe://iori-kind.local/owners/application-publisher
-      tls:
-        caFile: /var/run/iori/api/publisher-ca.crt
-        certificateFile: /var/run/iori/api/api-to-publisher.crt
-        keyFile: /var/run/iori/api/api-to-publisher.key
+    publisherClientCaFile: /var/run/iori/api/publisher-client-ca.crt
   assignmentProof:
     audience: iori-assignment
     keys:

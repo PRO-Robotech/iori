@@ -26,7 +26,6 @@ const (
 	kubernetesCA    = "/inputs/kubernetes/ca.crt"
 	kubernetesToken = "/inputs/kubernetes/token"
 	requestBudget   = 5 * time.Second
-	reconcileBudget = 8 * time.Second
 	maxReply        = 96 << 10
 )
 
@@ -98,7 +97,7 @@ func (s session) request(ctx context.Context, method, path string, body []byte) 
 	}
 	req.Header.Set("Authorization", "Bearer "+s.bearer)
 	req.Header.Set("Accept", "application/json")
-	if method == http.MethodPost {
+	if method == http.MethodPost || method == http.MethodDelete {
 		req.GetBody = nil
 		req.Header.Set("Content-Type", "application/json")
 	}
@@ -110,7 +109,7 @@ func (s session) request(ctx context.Context, method, path string, body []byte) 
 	if reply.Request.URL.String() != expected {
 		return 0, nil, errAPI
 	}
-	if reply.StatusCode != http.StatusOK && reply.StatusCode != http.StatusCreated &&
+	if reply.StatusCode != http.StatusOK && reply.StatusCode != http.StatusCreated && reply.StatusCode != http.StatusAccepted &&
 		reply.StatusCode != http.StatusNotFound && reply.StatusCode != http.StatusConflict {
 		return reply.StatusCode, nil, errAPI
 	}
@@ -190,4 +189,30 @@ func matchesAPIStatus(raw []byte, code int, reason, resource, group, name string
 	return json.Unmarshal(raw, &status) == nil && status.APIVersion == "v1" && status.Kind == "Status" &&
 		status.Code == code && status.Reason == reason && status.Status == "Failure" &&
 		status.Details.Name == name && status.Details.Group == group && status.Details.Kind == resource
+}
+
+func (s session) delete(ctx context.Context, path, resource, group string, object nativeObject, until time.Time) error {
+	meta := object.Metadata
+	if !uidPattern.MatchString(meta.UID) || meta.ResourceVersion == "" || meta.DeletionTime != nil ||
+		ctx.Err() != nil || !time.Now().Before(until) {
+		return errors.New("invalid image publisher cleanup authorization")
+	}
+	ctx, cancel := context.WithDeadline(ctx, until)
+	defer cancel()
+	body, err := json.Marshal(map[string]any{
+		"apiVersion": "v1", "kind": "DeleteOptions", "propagationPolicy": "Foreground",
+		"preconditions": map[string]string{"uid": meta.UID, "resourceVersion": meta.ResourceVersion},
+	})
+	if err != nil {
+		return err
+	}
+	code, raw, err := s.request(ctx, http.MethodDelete, path+"/"+meta.Name, body)
+	switch {
+	case err == nil && (code == http.StatusOK || code == http.StatusAccepted):
+		return nil
+	case err == nil && code == http.StatusNotFound && matchesAPIStatus(raw, code, "NotFound", resource, group, meta.Name):
+		return nil
+	default:
+		return errAPI
+	}
 }

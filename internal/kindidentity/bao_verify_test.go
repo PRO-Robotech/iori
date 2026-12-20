@@ -32,7 +32,7 @@ func TestBaoIssuerInventoryPinnedByPurpose(t *testing.T) {
 	if validateKindAnchors(anchors, now.Add(kindPKICATTL), fullKindPKIProfile) == nil {
 		t.Fatal("accepted expired issuer")
 	}
-	for _, key := range []string{"root.crt", "kaname-internal.ca.crt", "kaname-login-edge.ca.crt", "native-admission-server.ca.crt", "image-signing.ca.crt", "application-publisher-server.ca.crt", "application-publisher-client.ca.crt", "iori-postgres.anchor.crt", "kaname-postgres.anchor.crt", "other.pem"} {
+	for _, key := range []string{"root.crt", "kaname-internal.ca.crt", "kaname-login-edge.ca.crt", "native-admission-server.ca.crt", "image-signing.ca.crt", "application-publisher-client.ca.crt", "iori-postgres.anchor.crt", "kaname-postgres.anchor.crt", "other.pem"} {
 		bad := maps.Clone(anchors)
 		bad[key] = anchors["backend-servers.ca.crt"]
 		if validateKindAnchors(bad, now, fullKindPKIProfile) == nil {
@@ -86,7 +86,7 @@ func TestBaoCertificateProjection(t *testing.T) {
 	}
 	authorities := make(map[string]authority)
 	publisherKey := kindPKITestKey(t)
-	var sharedPublisherServer string
+	var sharedPublisherClient string
 	for i, role := range kindPKIRoles {
 		issuer, exists := authorities[role.authority]
 		if !exists {
@@ -196,9 +196,9 @@ func TestBaoCertificateProjection(t *testing.T) {
 				t.Fatalf("accepted malformed %s chain", role.name)
 			}
 		}
-		if role.name == kindPublisherServer {
+		if role.name == kindPublisherClient {
 			pub = &publisherKey.PublicKey
-			sharedPublisherServer = issue(spec) + kindPKIPublicPEM(ca)
+			sharedPublisherClient = issue(spec) + kindPKIPublicPEM(ca)
 		}
 	}
 	read := func(name string) ([]byte, error) {
@@ -348,13 +348,13 @@ func TestBaoCertificateProjection(t *testing.T) {
 	}
 	if VerifyApplicationPublisherCertificate(carrier, imageSigning, rootPEM, now) == nil ||
 		VerifyLaunchPublisherCertificate(publisher, imageSigning, rootPEM, now) == nil ||
-		VerifyApplicationPublisherCertificate(publisher, public["application-publisher-server.issuer.crt"], rootPEM, now) == nil ||
+		VerifyApplicationPublisherCertificate(publisher, public["application-publisher-client.issuer.crt"], rootPEM, now) == nil ||
 		VerifyApplicationPublisherCertificate(publisher, imageSigning, rootPEM, now.Add(25*time.Hour)) == nil {
 		t.Fatal("accepted a certificate from a different role, issuer or validity period")
 	}
-	public["application-publisher-server.crt"] = sharedPublisherServer
+	public["application-publisher-client.crt"] = sharedPublisherClient
 	if _, err := verifiedPublications("prt-oci-publish", "", "", now, read); err == nil {
-		t.Fatal("published a signing key shared with the TLS server")
+		t.Fatal("published a signing key shared with the TLS client")
 	}
 	public["application-publisher.crt"] = string(carrier)
 	if publications, err := verifiedPublications("prt-oci-publish", "", "", now, read); err == nil || len(publications) != 0 {

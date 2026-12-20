@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/adapterstage"
@@ -29,10 +30,10 @@ func runApplicationPublisher(ctx context.Context, args []string, stderr io.Write
 		err = serveImagePublisher(ctx, stderr)
 	case len(args) == 1 && args[0] == "install-application-publisher":
 		err = adapterstage.Install("/work")
-	case len(args) == 5 && args[0] == "publish-application":
+	case len(args) == 6 && args[0] == "publish-application":
 		deadline, cancel := context.WithTimeout(ctx, 175*time.Second)
 		defer cancel()
-		err = kindpublisher.RunApplication(deadline, kindpublisher.ApplicationConfig{AccountID: args[1], ApplicationID: args[2], Source: args[3], Registry: args[4]})
+		err = kindpublisher.RunApplication(deadline, kindpublisher.ApplicationConfig{AccountID: args[1], ApplicationID: args[2], Source: args[3], Registry: args[4], ServiceAccountUID: args[5]})
 	default:
 		fmt.Fprintln(stderr, "invalid application publisher arguments")
 		return 2
@@ -79,45 +80,36 @@ func serveImagePublisher(ctx context.Context, log io.Writer) error {
 		return err
 	}
 	roots := x509.NewCertPool()
-	trust, err := os.ReadFile("/inputs/client/ca.crt")
+	trust, err := os.ReadFile("/inputs/import/backend-ca.crt")
 	if err != nil || !roots.AppendCertsFromPEM(trust) {
-		return errors.New("invalid publisher client trust")
+		return errors.New("invalid image import authority trust")
 	}
-	server, err := applicationpublish.Server(cfg.Registry, cfg.Installation, func() (tls.Certificate, error) {
-		return tls.LoadX509KeyPair("/inputs/tls/tls.crt", "/inputs/tls/tls.key")
-	}, roots, controller)
+	queue, err := applicationpublish.NewQueueClient(cfg.Registry, roots, func() (tls.Certificate, error) {
+		return tls.LoadX509KeyPair("/inputs/import/tls.crt", "/inputs/import/tls.key")
+	})
 	if err != nil {
 		return err
 	}
-	defer server.Close()
-	server.SetKeepAlivesEnabled(false)
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	var carrier publisherReadiness
-	workerDone := make(chan struct{})
-	go func() {
-		defer close(workerDone)
+	var workers sync.WaitGroup
+	workers.Go(func() {
 		carrier.run(ctx, log, func(attempt context.Context) error {
 			return kindpublisher.ReconcileCarrier(attempt, cfg.CarrierDigest, cfg.APIEndpoint)
 		})
-	}()
-	handler := server.Handler
-	server.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !carrier.available(time.Now()) {
-			w.WriteHeader(http.StatusServiceUnavailable)
-			return
-		}
-		handler.ServeHTTP(w, r)
 	})
+	// Installation readiness is the carrier's readiness. The application
+	// queue is allowed to come up after this Deployment and recover itself.
+	workers.Go(func() { controller.Run(ctx, queue, log) })
 	status := &http.Server{
 		Addr: ":8080", Handler: &carrier, ReadHeaderTimeout: 2 * time.Second,
 		ReadTimeout: 2 * time.Second, WriteTimeout: 2 * time.Second, IdleTimeout: 3 * time.Second,
 		MaxHeaderBytes: 8 << 10,
 	}
 	defer status.Close()
-	stopped := make(chan error, 2)
+	stopped := make(chan error, 1)
 	go func() { stopped <- status.ListenAndServe() }()
-	go func() { stopped <- server.ListenAndServeTLS("", "") }()
 	var serveErr error
 	select {
 	case serveErr = <-stopped:
@@ -126,7 +118,7 @@ func serveImagePublisher(ctx context.Context, log io.Writer) error {
 	cancel()
 	shutdown, finish := context.WithTimeout(context.Background(), 8*time.Second)
 	defer finish()
-	shutdownErr := server.Shutdown(shutdown)
-	<-workerDone
+	shutdownErr := status.Shutdown(shutdown)
+	workers.Wait()
 	return errors.Join(serveErr, shutdownErr)
 }

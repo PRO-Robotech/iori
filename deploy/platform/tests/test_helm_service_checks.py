@@ -200,8 +200,24 @@ class ServiceHooksTest(unittest.TestCase):
         self.assertEqual((main["image"], main["command"], main["args"]), (
             TOOLING, ["/inputs/adapter/iori-adapter"], ["application-publisher"]))
         self.assertEqual(main["readinessProbe"]["httpGet"], {"path": "/readyz", "port": "readiness"})
-        self.assertEqual(docs["Service", name]["spec"]["ports"],
-                         [{"name": "https", "protocol": "TCP", "port": 443, "targetPort": 9443}])
+        self.assertNotIn(("Service", name), docs)
+        self.assertEqual(main["ports"], [{"name": "readiness", "containerPort": 8080, "protocol": "TCP"}])
+        self.assertEqual(docs["Role", name]["rules"], [
+            {"apiGroups": ["batch"], "resources": ["jobs"], "verbs": ["get", "create", "delete"]},
+            {"apiGroups": [""], "resources": ["serviceaccounts"], "verbs": ["get", "create", "delete"]},
+        ])
+        for group, resource in (("", "serviceaccounts"), ("batch", "jobs")):
+            guard = f"iori-application-import-{resource}-cleanup"
+            policy = docs["ValidatingAdmissionPolicy", guard]["spec"]
+            self.assertEqual(policy["failurePolicy"], "Fail")
+            self.assertEqual(policy["matchConstraints"]["resourceRules"], [
+                {"apiGroups": [group], "apiVersions": ["v1"], "resources": [resource],
+                 "operations": ["DELETE"], "scope": "Namespaced"},
+            ])
+            self.assertEqual(docs["ValidatingAdmissionPolicyBinding", guard]["spec"], {
+                "policyName": guard, "validationActions": ["Deny"],
+                "matchResources": {"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "prt-oci-publish"}}},
+            })
         self.assertTrue(all(c["securityContext"] == {
             "allowPrivilegeEscalation": False, "readOnlyRootFilesystem": True, "capabilities": {"drop": ["ALL"]},
         } for c in (init, main)))
@@ -210,6 +226,12 @@ class ServiceHooksTest(unittest.TestCase):
                                             "readOnly": True, "recursiveReadOnly": "Enabled"})
         self.assertEqual(mounts["binary"], {"name": "binary", "mountPath": "/inputs/adapter", "readOnly": True})
         volumes = {v["name"]: v for v in pod["volumes"]}
+        self.assertEqual(mounts["import"], {"name": "import", "mountPath": "/inputs/import", "readOnly": True})
+        self.assertEqual(volumes["import"]["projected"]["sources"], [
+            {"secret": {"name": "tls-application-publisher-client",
+                        "items": [{"key": "tls.crt", "path": "tls.crt"}, {"key": "tls.key", "path": "tls.key"}]}},
+            {"configMap": {"name": "trust-backend-servers", "items": [{"key": "ca.crt", "path": "backend-ca.crt"}]}},
+        ])
         self.assertEqual(volumes["carrier-signer"]["secret"]["secretName"], "tls-launch-publisher")
         self.assertNotIn("tls-application-publisher", [v["secret"]["secretName"] for v in volumes.values() if "secret" in v])
         self.assertEqual(volumes["application-signing-public"]["configMap"], {
@@ -220,8 +242,11 @@ class ServiceHooksTest(unittest.TestCase):
         }}])
         self.assertEqual([key for key, r in docs.items() if path in json.dumps(r)], [("Deployment", name)])
         rules = docs["NetworkPolicy", name]["spec"]
-        self.assertEqual(rules["ingress"][0]["ports"], [{"protocol": "TCP", "port": 9443}])
+        self.assertEqual(rules["ingress"], [])
         self.assertCountEqual(rules["egress"], [
+            {"to": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "prt-iori"}},
+                     "podSelector": {"matchLabels": {"app.kubernetes.io/name": "iori-api", "app.kubernetes.io/instance": "iori-api"}}}],
+             "ports": [{"protocol": "TCP", "port": 18443}]},
             {"to": [{"ipBlock": {"cidr": "172.18.0.2/32"}}], "ports": [{"protocol": "TCP", "port": 6443}]},
             {"to": [{"ipBlock": {"cidr": "10.96.0.50/32"}}, {
                 "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "prt-zot"}},

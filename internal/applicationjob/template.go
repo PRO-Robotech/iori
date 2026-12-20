@@ -39,10 +39,11 @@ type metadata struct {
 	Finalizers      []string          `json:"finalizers,omitempty"`
 }
 
-func serviceAccount(name string) nativeObject {
+func serviceAccount(name, orderName string) nativeObject {
 	disabled := false
 	return nativeObject{APIVersion: "v1", Kind: "ServiceAccount", Automount: &disabled,
-		Metadata: metadata{Name: name, Namespace: namespace, Labels: map[string]string{ownerLabel: ownerName}}}
+		Metadata: metadata{Name: name, Namespace: namespace, Labels: map[string]string{ownerLabel: ownerName},
+			Annotations: map[string]string{accountOrderKey: orderName}}}
 }
 
 func (cfg Config) job(order applicationpublish.Order, name, accountUID string) nativeObject {
@@ -70,7 +71,7 @@ func (cfg Config) job(order applicationpublish.Order, name, accountUID string) n
 	stage := container("stage-adapter", cfg.AdapterImage, []string{"install-application-publisher"})
 	stage["volumeMounts"] = []fields{{"name": "work", "mountPath": work}}
 	publisher := container("publisher", cfg.ToolingImage,
-		[]string{"publish-application", order.AccountID, order.ApplicationID, order.Source, cfg.Registry})
+		[]string{"publish-application", order.AccountID, order.ApplicationID, order.Source, cfg.Registry, accountUID})
 	publisher["command"] = []string{work + "/iori-adapter"}
 	publisher["resources"] = fields{
 		"requests": fields{"cpu": "50m", "memory": "128Mi"}, "limits": fields{"cpu": "500m", "memory": "384Mi"},

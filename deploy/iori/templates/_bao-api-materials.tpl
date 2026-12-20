@@ -44,7 +44,7 @@
          "controller-client-ca.crt" "controller-client" "maintenance-client-ca.crt" "operator-client"
          "workload-status-ca.crt" "backend-servers" -}}
 {{- if (.Values.kindApplication | default dict).enabled -}}
-  {{- $_ := set $files "publisher-ca.crt" "application-publisher-server" -}}
+  {{- $_ := set $files "publisher-client-ca.crt" "application-publisher-client" -}}
 {{- end -}}
 {{- if (include "iori.apiEnvironmentWithdrawal" . | mustFromJson) -}}
   {{- $_ := set $files "withdrawal-issuer.crt" "iori-signing" -}}
@@ -84,9 +84,6 @@
 {{- end -}}
 {{- if include "iori.apiD5Owner" . -}}
   {{- $_ := set $leaves "d5-reference-api-client" "d5-reference-api-client" -}}
-{{- end -}}
-{{- if (.Values.kindApplication | default dict).enabled -}}
-  {{- $_ := set $leaves "api-to-publisher" "application-publisher-client" -}}
 {{- end -}}
 {{- range $path := list "api" "api-private" "api-projection" "api-maintenance" -}}
   {{- $_ := set $leaves $path "iori-api-server" -}}

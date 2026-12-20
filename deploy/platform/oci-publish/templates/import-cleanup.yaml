@@ -1,0 +1,57 @@
+{{- /* RBAC cannot express dynamically named DELETE targets. Bind cleanup to
+       the publisher's owned import objects and the exact observed incarnation. */ -}}
+{{- range $group, $resource := dict "" "serviceaccounts" "batch" "jobs" }}
+{{- $name := printf "iori-application-import-%s-cleanup" $resource }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $name }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    matchPolicy: Exact
+    resourceRules:
+      - apiGroups: [{{ $group | quote }}]
+        apiVersions: [v1]
+        resources: [{{ $resource }}]
+        operations: [DELETE]
+        scope: Namespaced
+  matchConditions:
+    - name: publisher
+      expression: >-
+        request.userInfo.username == 'system:serviceaccount:prt-oci-publish:application-publisher'
+  validations:
+    - expression: >-
+        oldObject != null && oldObject.metadata.namespace == 'prt-oci-publish' &&
+        has(oldObject.metadata.labels) &&
+        'app.kubernetes.io/managed-by' in oldObject.metadata.labels &&
+        oldObject.metadata.labels['app.kubernetes.io/managed-by'] == 'application-publisher' &&
+        has(oldObject.metadata.annotations) &&
+        {{- if eq $resource "serviceaccounts" }}
+        oldObject.metadata.name.matches('^acc[0-9a-hjkmnp-tv-z]{17}--iap-[0-9a-hjkmnp-tv-z]{17}$') &&
+        'iori.pro-robotech.io/publisher-import-order' in oldObject.metadata.annotations &&
+        oldObject.metadata.annotations['iori.pro-robotech.io/publisher-import-order'].matches('^import-[a-z2-7]{52}$') &&
+        {{- else }}
+        oldObject.metadata.name.matches('^import-[a-z2-7]{52}$') &&
+        'iori.pro-robotech.io/publisher-service-account-uid' in oldObject.metadata.annotations &&
+        oldObject.metadata.annotations['iori.pro-robotech.io/publisher-service-account-uid'].matches('^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$') &&
+        {{- end }}
+        has(request.options) && has(request.options.preconditions) &&
+        has(request.options.preconditions.uid) && request.options.preconditions.uid == oldObject.metadata.uid &&
+        has(request.options.preconditions.resourceVersion) && request.options.preconditions.resourceVersion == oldObject.metadata.resourceVersion &&
+        has(request.options.propagationPolicy) && request.options.propagationPolicy == 'Foreground'
+      message: Image import cleanup requires its owned resource, observed UID and version, and foreground deletion
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ $name }}
+spec:
+  policyName: {{ $name }}
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: prt-oci-publish
+{{- end }}

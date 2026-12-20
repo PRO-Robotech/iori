@@ -248,7 +248,7 @@ class BaoInstallTests(CNPGMutualTLS):
             name + ".crt": OPENBAO_CA for name in (
                 "root", "kaname-server.ca", "public-gateway.ca", "backend-servers.ca", "candidate-client.ca", "controller-client.ca",
                 "operator-client.ca", "proxy-client.ca", "kaname-internal.ca", "kaname-login-edge.ca",
-                "application-publisher-server.ca",
+                "application-publisher-client.ca",
                 "iori-postgres.anchor", "projection-client.ca", "proof-client.ca", "workload-observer-client.ca",
                 "workload-readback-client.ca",
             )
@@ -396,12 +396,21 @@ class BaoInstallTests(CNPGMutualTLS):
             self.assertEqual(tls, {"caFile": "/var/run/iori/api/kaname-ca.crt",
                                    "certificateFile": "/var/run/iori/api/api-to-kaname.crt",
                                    "keyFile": "/var/run/iori/api/api-to-kaname.key"})
-        self.assertEqual(api_sources["tls-iori-api-to-application-publisher-client"], [
-            {"key": "tls.crt", "path": "api-to-publisher.crt"}, {"key": "tls.key", "path": "api-to-publisher.key"},
-        ])
+        self.assertNotIn("tls-iori-api-to-application-publisher-client", api_sources)
         pipeline = api_config["runtime"]["imagePipeline"]
-        self.assertEqual(pipeline["registry"], IMAGES["carrier"].split("/")[0])
-        self.assertEqual(pipeline["owner"]["tls"]["caFile"], "/var/run/iori/api/publisher-ca.crt")
+        self.assertEqual(pipeline, {
+            "registry": IMAGES["carrier"].split("/")[0],
+            "publisherClientCaFile": "/var/run/iori/api/publisher-client-ca.crt",
+        })
+        claims_port, = [p for p in docs["Service", "iori-api"]["spec"]["ports"] if p["name"] == "image-imports"]
+        self.assertEqual(claims_port, {"name": "image-imports", "port": 18443, "targetPort": "image-imports", "protocol": "TCP"})
+        claims_ingress, = [rule for rule in docs["NetworkPolicy", "iori-api"]["spec"]["ingress"]
+                           if rule["ports"] == [{"port": 18443, "protocol": "TCP"}]]
+        self.assertEqual(claims_ingress["from"], [{
+            "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "prt-oci-publish"}},
+            "podSelector": {"matchLabels": {"app.kubernetes.io/name": "application-publisher",
+                                           "app.kubernetes.io/instance": "application-publisher"}},
+        }])
         self.assertEqual(secret_sources(api, "material")["tls-iori-api-to-postgres-client"], [
             {"key": "tls.crt", "path": "postgres-client.crt"}, {"key": "tls.key", "path": "postgres-client.key"},
         ])

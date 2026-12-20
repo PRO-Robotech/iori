@@ -47,7 +47,6 @@ type gateFixture struct {
 	queueErr      error
 	calls, checks int
 	state         string
-	result        Result
 	gate          *Gate
 }
 
@@ -58,7 +57,7 @@ func newFixture(t *testing.T) *gateFixture {
 		actor: access.Actor{SubjectID: testSubject, AccountID: testAccount, Level: 2, ExpiresAt: time.Now().Add(time.Minute)},
 		registration: store.Registration{Confirmed: true, ParentConfirmed: true, NativeSourceVersion: time.Now().Truncate(time.Microsecond),
 			Address: store.Address{AccountID: testAccount, ProjectID: "prj0123456789abcdefg", ApplicationID: testApp}},
-		state: "published", result: Result{State: "published", Image: testTarget},
+		state: "published",
 	}
 	var err error
 	fixture.gate, err = NewGate(testSource, KindInstallationID, fixture, fixture, fixture)
@@ -101,8 +100,7 @@ func (f *gateFixture) RequestImageImport(_ context.Context, intent store.ImageIm
 	f.calls++
 	if intent != (store.ImageImportIntent{Installation: KindInstallationID, Address: f.registration.Address, Digest: testDigest, Source: testImport}) ||
 		permit.Subject != testSubject || permit.TokenID != "token-id" || permit.ID == "" ||
-		!permit.RegistrationVersion.Equal(f.registration.NativeSourceVersion) || permit.Expires.After(f.actor.ExpiresAt) ||
-		permit.Expires.After(time.Now().Add(PermitLifetime)) {
+		!permit.RegistrationVersion.Equal(f.registration.NativeSourceVersion) || !permit.Expires.Equal(f.actor.ExpiresAt) {
 		f.t.Fatal("unexpected durable image import request")
 	}
 	return f.state, f.queueErr
@@ -201,14 +199,6 @@ func TestPipelineNeverConfirmsUnavailableOrUnknownQueueState(t *testing.T) {
 	}
 }
 
-func (f *gateFixture) Reconcile(_ context.Context, request ReconcileRequest) (Result, error) {
-	f.calls++
-	if request.Order != (Order{testAccount, testApp, testSubject, testImport}) || request.Installation != KindInstallationID {
-		f.t.Fatal("invalid worker request")
-	}
-	return f.result, nil
-}
-
 func peer(t *testing.T, uri string) *tls.ConnectionState {
 	t.Helper()
 	signer, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -230,55 +220,4 @@ func peer(t *testing.T, uri string) *tls.ConnectionState {
 		t.Fatal(err)
 	}
 	return &tls.ConnectionState{VerifiedChains: [][]*x509.Certificate{{leaf}}, PeerCertificates: []*x509.Certificate{leaf}}
-}
-
-func TestPublisherOnlyAcceptsAuthenticatedGatewayAndExactResult(t *testing.T) {
-	f := newFixture(t)
-	handler := ownerHandler(testSource, KindInstallationID, f)
-	for _, tc := range []struct {
-		state  *tls.ConnectionState
-		bearer bool
-		want   int
-	}{
-		{nil, false, 403}, {peer(t, OwnerURI), false, 403}, {peer(t, ClientURI), true, 403}, {peer(t, ClientURI), false, 200},
-	} {
-		r := request("POST", OwnerPath, ReconcileRequest{
-			Order: Order{testAccount, testApp, testSubject, testImport}, Installation: KindInstallationID,
-		})
-		r.TLS = tc.state
-		if tc.bearer {
-			r.Header.Set("Authorization", "Bearer opaque-session")
-		}
-		w := httptest.NewRecorder()
-		handler.ServeHTTP(w, r)
-		if w.Code != tc.want {
-			t.Fatalf("got %d want %d", w.Code, tc.want)
-		}
-	}
-	if f.calls != 1 {
-		t.Fatalf("got %d orders", f.calls)
-	}
-}
-
-func TestPublisherRejectsForeignAndExpiredPermitsBeforeReconciliation(t *testing.T) {
-	f := newFixture(t)
-	handler := ownerHandler(testSource, KindInstallationID, f)
-	for _, tc := range []struct {
-		installation string
-		deadline     time.Time
-		status       int
-	}{
-		{"foreign", time.Now().Add(time.Second), 400},
-		{KindInstallationID, time.Now().Add(-time.Second), 409},
-		{KindInstallationID, time.Now().Add(time.Minute), 409},
-	} {
-		r := request("POST", OwnerPath, ReconcileRequest{Order: Order{testAccount, testApp, testSubject, testImport},
-			Installation: tc.installation, PermitUntil: tc.deadline.UTC()})
-		r.TLS = peer(t, ClientURI)
-		w := httptest.NewRecorder()
-		handler.ServeHTTP(w, r)
-		if w.Code != tc.status || f.calls != 0 {
-			t.Fatalf("unsafe permit dispatched, got status %d and %d calls", w.Code, f.calls)
-		}
-	}
 }

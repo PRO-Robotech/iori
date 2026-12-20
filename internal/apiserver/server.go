@@ -45,6 +45,7 @@ type Config struct {
 	CeremonyAvailable                         bool
 	PublicLogin                               *cliportal.PublicLogin
 	ImagePipeline                             *applicationpublish.Gate
+	ImageImportAuthority                      *http.Server
 }
 
 // Dependencies supplies the assembled API and ownership of each admission path.
@@ -235,6 +236,9 @@ func (cfg Config) ownerListeners() []ownerListener {
 	}
 	if cfg.VaultProjectionAuthority != nil {
 		owners = append(owners, ownerListener{"Vault projection authority", cfg.VaultProjectionAuthority})
+	}
+	if cfg.ImageImportAuthority != nil {
+		owners = append(owners, ownerListener{"image import authority", cfg.ImageImportAuthority})
 	}
 	return owners
 }

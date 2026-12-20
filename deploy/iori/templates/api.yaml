@@ -67,6 +67,10 @@
 {{- if .Values.admin.enabled }}
   {{- $lanes = append $lanes (dict "name" "maintenance" "service" "iori-api-maintenance" "port" 10443 "servicePort" 10443) }}
 {{- end }}
+{{- $imageImports := (.Values.kindApplication | default dict).enabled }}
+{{- if $imageImports }}
+  {{- $lanes = append $lanes (dict "name" "image-imports" "port" 18443) }}
+{{- end }}
 {{- $ingress := list }}
 {{- range $lanes }}
   {{- $sources := list }}
@@ -87,6 +91,11 @@
     {{- if include "iori.kindNativeDatabaseOrders" $ }}
       {{- $sources = append $sources (include "iori.cnpgQualificationCapturePeer" $ | mustFromJson) }}
     {{- end }}
+  {{- end }}
+  {{- if eq .name "image-imports" }}
+    {{- $sources = list (dict "namespaceSelector" (dict "matchLabels" (dict "kubernetes.io/metadata.name" "prt-oci-publish"))
+                           "podSelector" (dict "matchLabels" (dict "app.kubernetes.io/name" "application-publisher"
+                                                                  "app.kubernetes.io/instance" "application-publisher"))) }}
   {{- end }}
   {{- if and (eq .name "maintenance") $.Values.admin.enabled }}
     {{- $sources = list (include "iori.internalGatewayProxyPeer" $ | fromJson) }}
@@ -271,6 +280,7 @@ spec:
             sources:
               {{- include "iori.apiPostgresSources" (dict "root" . "dsn" "dsn" "ca" "ca.crt" "certificate" (include "iori.baoCertificateSecret" "iori-postgres-migrate")) | nindent 14 }}
 {{- range $lanes }}
+{{- if .service }}
 ---
 apiVersion: v1
 kind: Service
@@ -286,5 +296,9 @@ spec:
       port: {{ .servicePort }}
       targetPort: {{ .name }}
       protocol: TCP
+    {{- if and $imageImports (eq .name "public") }}
+    - {name: image-imports, port: 18443, targetPort: image-imports, protocol: TCP}
+    {{- end }}
+{{- end }}
 {{- end }}
 {{- end }}

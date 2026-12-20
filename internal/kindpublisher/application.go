@@ -32,10 +32,11 @@ var workloadUID = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a
 // ApplicationConfig specifies an authorized import from the trusted bootstrap
 // registry. Registry must come from the installation, independently of Source.
 type ApplicationConfig struct {
-	AccountID     string
-	ApplicationID string
-	Source        string
-	Registry      string
+	AccountID         string
+	ApplicationID     string
+	Source            string
+	Registry          string
+	ServiceAccountUID string
 }
 
 // ApplicationImage derives the one permitted digest-pinned Zot reference.
@@ -47,6 +48,9 @@ func ApplicationImage(cfg ApplicationConfig) (string, error) {
 // RunApplication publishes an authorized import using the application signing
 // certificate and the short-lived Zot identity projected into the publisher Pod.
 func RunApplication(ctx context.Context, cfg ApplicationConfig) error {
+	if !workloadUID.MatchString(cfg.ServiceAccountUID) {
+		return errors.New("application publication requires the observed ServiceAccount UID")
+	}
 	expected, err := cfg.subject()
 	if err != nil {
 		return err
@@ -59,7 +63,7 @@ func RunApplication(ctx context.Context, cfg ApplicationConfig) error {
 		return err
 	}
 	tools, release, err := openTooling(kindidentity.VerifyApplicationPublisherCertificate, func(token []byte) error {
-		return validateApplicationToken(token, cfg.AccountID+"--"+cfg.ApplicationID)
+		return validateApplicationToken(token, cfg.AccountID+"--"+cfg.ApplicationID, cfg.ServiceAccountUID)
 	})
 	if err != nil {
 		return err
@@ -120,11 +124,14 @@ func (t tooling) publishApplication(ctx context.Context, expected subject) error
 	return t.verifyZotManifest(ctx, expected.image, expected.digest)
 }
 
-func validateApplicationToken(token []byte, serviceAccount string) error {
-	return validatePublisherToken(token, applicationNamespace, serviceAccount, applicationAudience)
+func validateApplicationToken(token []byte, serviceAccount, uid string) error {
+	if !workloadUID.MatchString(uid) {
+		return errors.New("invalid application publisher ServiceAccount UID")
+	}
+	return validatePublisherToken(token, applicationNamespace, serviceAccount, applicationAudience, uid)
 }
 
-func validatePublisherToken(token []byte, namespace, serviceAccount, audience string) error {
+func validatePublisherToken(token []byte, namespace, serviceAccount, audience, uid string) error {
 	invalid := errors.New("invalid projected Zot publisher identity")
 	token = bytes.TrimSpace(token)
 	if len(token) > 16<<10 || !projectedJWT.Match(token) {
@@ -156,7 +163,8 @@ func validatePublisherToken(token []byte, namespace, serviceAccount, audience st
 		len(identity.Audience) != 1 || identity.Audience[0] != audience ||
 		identity.Subject != "system:serviceaccount:"+namespace+":"+serviceAccount ||
 		identity.Kubernetes.Namespace != namespace || identity.Kubernetes.ServiceAccount.Name != serviceAccount ||
-		!workloadUID.MatchString(identity.Kubernetes.Pod.UID) || !workloadUID.MatchString(identity.Kubernetes.ServiceAccount.UID) {
+		!workloadUID.MatchString(identity.Kubernetes.Pod.UID) || !workloadUID.MatchString(identity.Kubernetes.ServiceAccount.UID) ||
+		(uid != "" && uid != identity.Kubernetes.ServiceAccount.UID) {
 		return invalid
 	}
 	return nil

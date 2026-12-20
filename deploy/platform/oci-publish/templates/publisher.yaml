@@ -39,7 +39,7 @@
 {{- end -}}
 
 {{- $pki := include "iori.platform.pki" . | mustFromJson -}}
-{{- range $key := list "root.crt" "image-signing.ca.crt" "application-publisher-server.ca.crt"
+{{- range $key := list "root.crt" "image-signing.ca.crt" "backend-servers.ca.crt"
                        "application-publisher-client.ca.crt" "zot-server.ca.crt" -}}
   {{- if not (hasKey $pki $key) -}}
     {{- fail (printf "application-publisher requires one public PEM certificate from the trust-manager Bundle for %s" $key) -}}
@@ -160,10 +160,10 @@ metadata:
 rules:
   - apiGroups: [batch]
     resources: [jobs]
-    verbs: [get, create]
+    verbs: [get, create, delete]
   - apiGroups: [""]
     resources: [serviceaccounts]
-    verbs: [get, create]
+    verbs: [get, create, delete]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -183,14 +183,14 @@ spec:
   podSelector:
     matchLabels: {app.kubernetes.io/name: {{ $name }}}
   policyTypes: [Ingress, Egress]
-  ingress:
-    - from:
+  ingress: []
+  egress:
+    - to:
         - namespaceSelector:
             matchLabels: {kubernetes.io/metadata.name: prt-iori}
           podSelector:
             matchLabels: {app.kubernetes.io/name: iori-api, app.kubernetes.io/instance: iori-api}
-      ports: [{protocol: TCP, port: 9443}]
-  egress:
+      ports: [{protocol: TCP, port: 18443}]
     - to: [{ipBlock: {cidr: {{ printf "%s/32" $apiBackend | quote }}}}]
       ports: [{protocol: TCP, port: {{ $apiPort }}}]
     - to:
@@ -281,7 +281,6 @@ spec:
           command: [/inputs/adapter/iori-adapter]
           args: [application-publisher]
           ports:
-            - {name: https, containerPort: 9443, protocol: TCP}
             - {name: readiness, containerPort: 8080, protocol: TCP}
           readinessProbe:
             httpGet: {path: /readyz, port: readiness}
@@ -299,8 +298,7 @@ spec:
             - {name: binary, mountPath: /inputs/adapter, readOnly: true}
             - {name: config, mountPath: /inputs/config, readOnly: true}
             - {name: kubernetes, mountPath: /inputs/kubernetes, readOnly: true}
-            - {name: tls, mountPath: /inputs/tls, readOnly: true}
-            - {name: client, mountPath: /inputs/client, readOnly: true}
+            - {name: import, mountPath: /inputs/import, readOnly: true}
             - {name: application-signing-public, mountPath: /inputs/application-signing-public, readOnly: true}
             - {name: carrier, mountPath: /inputs/carrier, readOnly: true, recursiveReadOnly: Enabled}
             - {name: zot-ca, mountPath: /inputs/zot, readOnly: true}
@@ -324,16 +322,16 @@ spec:
               - configMap:
                   name: kube-root-ca.crt
                   items: [{key: ca.crt, path: ca.crt}]
-        - name: tls
-          secret:
-            secretName: tls-application-publisher-server
+        - name: import
+          projected:
             defaultMode: 0440
-            items: [{key: tls.crt, path: tls.crt}, {key: tls.key, path: tls.key}]
-        - name: client
-          configMap:
-            name: trust-application-publisher-client
-            defaultMode: 0440
-            items: [{key: ca.crt, path: ca.crt}]
+            sources:
+              - secret:
+                  name: tls-application-publisher-client
+                  items: [{key: tls.crt, path: tls.crt}, {key: tls.key, path: tls.key}]
+              - configMap:
+                  name: trust-backend-servers
+                  items: [{key: ca.crt, path: backend-ca.crt}]
         # The OpenBao controller seals this before Iori's Helm lookup. The
         # required item also gates Pod startup without granting another API read.
         - name: application-signing-public
@@ -370,13 +368,3 @@ spec:
                   expirationSeconds: 600
         - name: work
           emptyDir: {medium: Memory, sizeLimit: 256Mi}
----
-apiVersion: v1
-kind: Service
-metadata:
-  name: {{ $name }}
-  namespace: {{ $namespace }}
-spec:
-  type: ClusterIP
-  selector: {app.kubernetes.io/name: {{ $name }}}
-  ports: [{name: https, protocol: TCP, port: 443, targetPort: 9443}]

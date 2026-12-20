@@ -4,7 +4,9 @@
 package applicationjob
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -39,11 +41,38 @@ func fixtureOrder() applicationpublish.Order {
 	}
 }
 
-func permitted(order applicationpublish.Order) applicationpublish.ReconcileRequest {
-	return applicationpublish.ReconcileRequest{
-		Order: order, Installation: applicationpublish.KindInstallationID,
-		PermitUntil: time.Now().Add(applicationpublish.PermitLifetime - 100*time.Millisecond),
+func fixtureClaim(order applicationpublish.Order) applicationpublish.Claim {
+	return applicationpublish.Claim{
+		Order: order, Installation: applicationpublish.KindInstallationID, State: "pending",
+		Until: time.Now().Add(20 * time.Second), ID: "fixture",
 	}
+}
+
+type queueFixture struct {
+	permits, cleanupPermits int
+	denyAfter               int
+	reports                 []applicationpublish.Progress
+	finishErr               error
+}
+
+func (*queueFixture) Claim(context.Context) ([]applicationpublish.Claim, error) { return nil, nil }
+
+func (q *queueFixture) CreatePermit(context.Context, applicationpublish.Claim) (time.Time, error) {
+	q.permits++
+	if q.denyAfter > 0 && q.permits >= q.denyAfter {
+		return time.Time{}, nil
+	}
+	return time.Now().Add(time.Second), nil
+}
+
+func (q *queueFixture) CleanupPermit(context.Context, applicationpublish.Claim) (time.Time, error) {
+	q.cleanupPermits++
+	return time.Now().Add(time.Second), nil
+}
+
+func (q *queueFixture) Finish(_ context.Context, _ applicationpublish.Claim, progress applicationpublish.Progress) error {
+	q.reports = append(q.reports, progress)
+	return q.finishErr
 }
 
 type apiFixture struct {
@@ -52,6 +81,7 @@ type apiFixture struct {
 	requests        []string
 	accountCreates  int
 	jobCreates      int
+	deletes         []string
 	status          json.RawMessage
 	loseCreateReply bool
 	replaceJobUID   bool
@@ -138,8 +168,28 @@ func newFixture(t *testing.T, f *apiFixture) *Controller {
 				return
 			}
 			send(http.StatusCreated, object)
+		case http.MethodDelete:
+			var opts struct {
+				PropagationPolicy string `json:"propagationPolicy"`
+				Preconditions     struct {
+					UID, ResourceVersion string
+				}
+			}
+			if err := json.NewDecoder(r.Body).Decode(&opts); err != nil || r.URL.Path != collection+"/"+target.Metadata.Name ||
+				opts.Preconditions.UID != target.Metadata.UID || opts.Preconditions.ResourceVersion != target.Metadata.ResourceVersion ||
+				opts.PropagationPolicy != "Foreground" || target.Metadata.UID == "" {
+				t.Error("unfenced deletion")
+				w.WriteHeader(http.StatusConflict)
+				return
+			}
+			if kind == "serviceaccounts" && f.job.Metadata.UID != "" {
+				t.Error("deleted the account before confirming the Job was gone")
+			}
+			f.deletes = append(f.deletes, kind)
+			*target = nativeObject{}
+			send(http.StatusOK, fields{"apiVersion": "v1", "kind": "Status", "status": "Success"})
 		default:
-			t.Error("controller used a non-read/create method")
+			t.Error("controller used an unexpected method")
 			w.WriteHeader(http.StatusMethodNotAllowed)
 		}
 	}))
@@ -163,37 +213,50 @@ func cloneObject(t *testing.T, object nativeObject) nativeObject {
 	return result
 }
 
-func TestApplicationJobReconcilesExactWorkerAndThenOnlyReads(t *testing.T) {
+func TestApplicationJobReconcilesExactWorkerAndCleansUpAfterDurableOutcome(t *testing.T) {
 	f := &apiFixture{loseCreateReply: true}
 	c := newFixture(t, f)
 	order := fixtureOrder()
-	result, err := c.Reconcile(t.Context(), permitted(order))
-	if err != nil || result != (applicationpublish.Result{State: "pending"}) {
-		t.Fatalf("unexpected first result %v, %v", result, err)
+	item := fixtureClaim(order)
+	q := &queueFixture{}
+	if err := c.reconcile(t.Context(), q, item); err != nil {
+		t.Fatal(err)
 	}
-	f.Lock()
-	saName := order.AccountID + "--" + order.ApplicationID
 	name := f.job.Metadata.Name
-	want := []string{"GET " + accountsPath + "/" + saName, "POST " + accountsPath, "GET " + accountsPath + "/" + saName,
-		"GET " + jobsPath + "/" + name, "POST " + jobsPath, "GET " + jobsPath + "/" + name, "GET " + accountsPath + "/" + saName}
-	if !slices.Equal(f.requests, want) || f.accountCreates != 1 || f.jobCreates != 1 || !strings.HasPrefix(name, "import-") || len(name) != 59 {
-		t.Fatalf("unexpected reconciliation calls %v", f.requests)
-	}
-	f.requests = nil
-	f.job.Status = json.RawMessage(successStatus)
-	f.Unlock()
-	image, _ := order.Image(c.cfg.Registry)
-	order.Subject = "user:usr00000000000000003"
-	result, err = c.Reconcile(t.Context(), applicationpublish.ReconcileRequest{Order: order, Installation: c.cfg.Installation})
-	if err != nil || result != (applicationpublish.Result{State: "published", Image: image}) {
-		t.Fatalf("unexpected readback %v, %v", result, err)
-	}
-	f.Lock()
-	defer f.Unlock()
-	if !slices.Equal(f.requests, []string{want[0], want[3], want[6]}) || f.accountCreates != 1 || f.jobCreates != 1 {
-		t.Fatalf("retry issued unexpected calls %v", f.requests)
+	if q.permits != 2 || !slices.Equal(q.reports, []applicationpublish.Progress{
+		{State: "running", AccountUID: fixtureSAUID, JobUID: fixtureJobUID},
+	}) || f.accountCreates != 1 || f.jobCreates != 1 || !strings.HasPrefix(name, "import-") || len(name) != 59 {
+		t.Fatalf("creation did not use two distinct authorizations and bind one observed worker: %v", f.requests)
 	}
 	checkWorker(t, c.cfg, f.job, order)
+	f.job.Status = json.RawMessage(successStatus)
+	item.State, item.AccountUID, item.JobUID = "running", fixtureSAUID, fixtureJobUID
+	q.finishErr = errors.New("lost terminal WAL confirmation")
+	if err := c.reconcile(t.Context(), q, item); err == nil || len(f.deletes) != 0 {
+		t.Fatal("cleanup preceded a WAL-confirmed outcome")
+	}
+	for range 2 {
+		// Recreating the controller is sufficient after loss of the outcome
+		// response. Neither application Job nor SA is created again.
+		c = &Controller{cfg: c.cfg, api: c.api}
+		q.finishErr = nil
+		if err := c.reconcile(t.Context(), q, item); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := q.reports[len(q.reports)-1]; got != (applicationpublish.Progress{State: "published", AccountUID: fixtureSAUID, JobUID: fixtureJobUID}) {
+		t.Fatalf("unexpected durable outcome %v", got)
+	}
+	item.State = "published"
+	for range 3 {
+		if err := c.reconcile(t.Context(), q, item); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if q.permits != 2 || q.cleanupPermits != 2 || f.accountCreates != 1 || f.jobCreates != 1 ||
+		!slices.Equal(f.deletes, []string{"jobs", "serviceaccounts"}) || q.reports[len(q.reports)-1].State != "cleaned" {
+		t.Fatalf("unexpected cleanup sequence: %v", f.requests)
+	}
 }
 
 func checkWorker(t *testing.T, cfg Config, job nativeObject, order applicationpublish.Order) {
@@ -203,7 +266,7 @@ func checkWorker(t *testing.T, cfg Config, job nativeObject, order applicationpu
 	pod := template["spec"].(fields)
 	main := pod["containers"].([]any)[0].(fields)
 	init := pod["initContainers"].([]any)[0].(fields)
-	args := []any{"publish-application", order.AccountID, order.ApplicationID, order.Source, cfg.Registry}
+	args := []any{"publish-application", order.AccountID, order.ApplicationID, order.Source, cfg.Registry, fixtureSAUID}
 	if labels["app.kubernetes.io/name"] != "application-publisher-worker" || job.Metadata.Annotations[accountUIDKey] != fixtureSAUID ||
 		pod["automountServiceAccountToken"] != false || pod["serviceAccountName"] != order.AccountID+"--"+order.ApplicationID ||
 		pod["enableServiceLinks"] != false || pod["restartPolicy"] != "Never" || pod["imagePullSecrets"] != nil ||
@@ -302,18 +365,21 @@ func TestApplicationJobRejectsInvalidOrdersAndCollisions(t *testing.T) {
 			order := fixtureOrder()
 			invalid := order
 			invalid.Source = strings.Replace(invalid.Source, "/iori/imports/", "/elsewhere/", 1)
-			if _, err := c.Reconcile(t.Context(), permitted(invalid)); err == nil || len(f.requests) != 0 {
+			q := &queueFixture{}
+			if err := c.reconcile(t.Context(), q, fixtureClaim(invalid)); err == nil || len(f.requests) != 0 {
 				t.Fatal("invalid order reached Kubernetes")
 			}
-			if _, err := c.Reconcile(t.Context(), permitted(order)); err != nil {
+			item := fixtureClaim(order)
+			if err := c.reconcile(t.Context(), q, item); err != nil {
 				t.Fatal(err)
 			}
 			f.Lock()
 			f.override = test.edit
 			f.requests = nil
 			f.Unlock()
-			if result, err := c.Reconcile(t.Context(), permitted(order)); err == nil || result != (applicationpublish.Result{}) {
-				t.Fatalf("accepted untrusted result: %v, %v", result, err)
+			item.State, item.AccountUID, item.JobUID = "running", fixtureSAUID, fixtureJobUID
+			if err := c.reconcile(t.Context(), q, item); err == nil || len(q.reports) != 1 {
+				t.Fatalf("accepted untrusted result: %v", err)
 			}
 			f.Lock()
 			defer f.Unlock()
@@ -329,57 +395,60 @@ func TestApplicationJobRejectsInvalidOrdersAndCollisions(t *testing.T) {
 func TestApplicationJobRequiresCreateReadbackOfTheSameUID(t *testing.T) {
 	f := &apiFixture{replaceJobUID: true}
 	c := newFixture(t, f)
-	if result, err := c.Reconcile(t.Context(), permitted(fixtureOrder())); err == nil || result != (applicationpublish.Result{}) {
-		t.Fatalf("accepted an unconfirmed Job %v, %v", result, err)
+	q := &queueFixture{}
+	if err := c.reconcile(t.Context(), q, fixtureClaim(fixtureOrder())); err == nil || len(q.reports) != 0 {
+		t.Fatalf("accepted an unconfirmed Job: %v", err)
 	}
 }
 
 func TestApplicationJobDoesNotPostWithoutItsCurrentPermit(t *testing.T) {
 	f := &apiFixture{}
 	c := newFixture(t, f)
-	request := permitted(fixtureOrder())
-	expired := request
-	expired.PermitUntil = time.Now().Add(-time.Second)
-	wrongInstallation := request
+	item := fixtureClaim(fixtureOrder())
+	expired := item
+	expired.Until = time.Now().Add(-time.Second)
+	wrongInstallation := item
 	wrongInstallation.Installation = "foreign"
-	for _, invalid := range []applicationpublish.ReconcileRequest{expired, wrongInstallation} {
-		if _, err := c.Reconcile(t.Context(), invalid); err == nil || len(f.requests) != 0 {
-			t.Fatalf("invalid permit reached Kubernetes: %v", err)
+	for _, invalid := range []applicationpublish.Claim{expired, wrongInstallation} {
+		if err := c.reconcile(t.Context(), &queueFixture{}, invalid); err == nil || len(f.requests) != 0 {
+			t.Fatalf("invalid claim reached Kubernetes: %v", err)
 		}
 	}
-	request.PermitUntil = time.Time{}
-	if result, err := c.Reconcile(t.Context(), request); err != nil || result.State != "missing" {
-		t.Fatalf("read-only reconciliation of an absent worker: %v, %v", result, err)
+	q := &queueFixture{denyAfter: 1}
+	if err := c.reconcile(t.Context(), q, item); err != nil || q.reports[0].State != "parked" {
+		t.Fatalf("read-only reconciliation of an absent worker: %v", err)
 	}
 	client, err := c.api.session()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := client.ensure(t.Context(), accountsPath, "serviceaccounts", "", serviceAccount("fixture"), expired.PermitUntil); err == nil {
+	if _, err := client.ensure(t.Context(), accountsPath, "serviceaccounts", "", serviceAccount("fixture", "fixture"), expired.Until); err == nil {
 		t.Fatal("last writer accepted an expired permit")
 	}
 	if f.accountCreates != 0 || f.jobCreates != 0 {
-		t.Fatal("read-only or expired request created a worker")
+		t.Fatal("a denied or expired grant created a worker")
+	}
+	q = &queueFixture{denyAfter: 2}
+	if err := c.reconcile(t.Context(), q, item); err != nil || f.accountCreates != 1 || f.jobCreates != 0 ||
+		!slices.Equal(f.deletes, []string{"serviceaccounts"}) {
+		t.Fatalf("revocation between SA and Job did not clean up only the unused identity: %v", err)
 	}
 }
 
-func TestApplicationJobConcurrentOrdersConvergeOnOneWorker(t *testing.T) {
+func TestApplicationJobRecoversCreationLostBeforeAcknowledgment(t *testing.T) {
 	f := &apiFixture{}
 	c := newFixture(t, f)
-	order := fixtureOrder()
-	var calls sync.WaitGroup
-	for range 8 {
-		calls.Go(func() {
-			if result, err := c.Reconcile(t.Context(), permitted(order)); err != nil || result.State != "pending" {
-				t.Errorf("concurrent reconciliation did not converge: %v, %v", result, err)
-			}
-		})
+	q := &queueFixture{finishErr: errors.New("lost SQL confirmation")}
+	item := fixtureClaim(fixtureOrder())
+	if err := c.reconcile(t.Context(), q, item); err == nil || f.jobCreates != 1 {
+		t.Fatalf("fixture did not lose the create acknowledgment: %v", err)
 	}
-	calls.Wait()
-	f.Lock()
-	defer f.Unlock()
-	if f.accountCreates != 1 || f.jobCreates != 1 {
-		t.Fatalf("created %d ServiceAccounts and %d Jobs", f.accountCreates, f.jobCreates)
+	q.finishErr, q.denyAfter = nil, 1
+	newClaim := item
+	newClaim.ID = "restarted"
+	if err := c.reconcile(t.Context(), q, newClaim); err != nil || f.jobCreates != 1 || q.permits != 2 ||
+		q.reports[len(q.reports)-1].JobUID != fixtureJobUID {
+		t.Fatalf("restart did not recover the exact existing Job before requesting new privileges: %v", err)
 	}
 }
 

@@ -5,11 +5,11 @@ package apiconfig
 
 import (
 	"crypto/ed25519"
+	"crypto/tls"
 	"encoding/base64"
 	"errors"
 	"fmt"
 	"reflect"
-	"time"
 
 	"github.com/PRO-Robotech/iori/internal/access"
 	"github.com/PRO-Robotech/iori/internal/apiruntime"
@@ -175,8 +175,8 @@ type RegistrationConfig struct {
 }
 
 type imagePipelineConfig struct {
-	Registry string    `json:"registry"`
-	Owner    ReadOwner `json:"owner"`
+	Registry          string `json:"registry"`
+	PublisherClientCA string `json:"publisherClientCaFile"`
 }
 
 type workloadEnrollmentConfig struct {
@@ -360,15 +360,16 @@ func (c Config) LoadRuntime() (apiruntime.Config, error) {
 		if !applicationpublish.ValidRegistry(pipeline.Registry) || c.CLILogin == nil || !result.Registration.NativeOnly {
 			return apiruntime.Config{}, errors.New("the external image pipeline requires a fixed source, interactive login and native registration")
 		}
-		transport, err := loadWorkloadOwnerTransport(pipeline.Owner, 5*time.Second)
+		roots, err := LoadRoots(pipeline.PublisherClientCA)
 		if err != nil {
-			return apiruntime.Config{}, fmt.Errorf("configure image publisher transport: %w", err)
+			return apiruntime.Config{}, fmt.Errorf("configure image publisher client trust: %w", err)
 		}
-		owner, err := applicationpublish.Client(transport)
-		if err != nil {
-			return apiruntime.Config{}, fmt.Errorf("configure image publisher identity: %w", err)
+		result.ImagePipeline = &apiruntime.ImagePipeline{
+			Registry: pipeline.Registry, Installation: c.InstallationID, PublisherRoots: roots,
+			ServerCertificate: func() (tls.Certificate, error) {
+				return loadKeyPair(c.Public.CertificateFile, c.Public.KeyFile)
+			},
 		}
-		result.ImagePipeline = &apiruntime.ImagePipeline{Registry: pipeline.Registry, Installation: c.InstallationID, Owner: owner}
 	}
 	if runtime.WorkloadEnrollment != nil {
 		if result.WorkloadEnrollment, err = runtime.WorkloadEnrollment.load(c.CLILogin); err != nil {

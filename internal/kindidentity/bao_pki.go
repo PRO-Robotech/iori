@@ -30,7 +30,7 @@ const (
 	kindSameKeyAnchorTTL   = kindPKICATTL - 24*time.Hour
 	kindPKILeafTTL         = "24h"
 	kindPublisherNamespace = "prt-oci-publish"
-	kindPublisherServer    = "application-publisher-server"
+	kindPublisherClient    = "application-publisher-client"
 	kindD5BindingClientCA  = "d5-binding-client"
 	kindOperatorAuthority  = "operator-client"
 )
@@ -109,8 +109,7 @@ var kindPKIRoles = [...]kindPKIRole{
 	{name: "zot-server", namespace: "prt-zot", authority: "zot-server", dns: []string{"zot", "zot.prt-zot.svc", "zot.prt-zot.svc.cluster.local"}, ip: "10.96.0.50"},
 	kindLaunchPublisherRole,
 	kindApplicationPublisherRole,
-	{name: kindPublisherServer, namespace: kindPublisherNamespace, authority: kindPublisherServer, dns: []string{"application-publisher.prt-oci-publish.svc.cluster.local"}, uri: "spiffe://iori-kind.local/owners/application-publisher"},
-	{name: "application-publisher-client", namespace: "prt-iori", authority: "application-publisher-client", uri: "spiffe://iori-kind.local/owners/application-publication-client"},
+	{name: kindPublisherClient, namespace: kindPublisherNamespace, authority: kindPublisherClient, uri: "spiffe://iori-kind.local/owners/application-publication-client"},
 	{name: "envoy-gateway", namespace: "prt-envoy", authority: "envoy-control", dns: []string{"envoy-gateway", "envoy-gateway.prt-envoy", "envoy-gateway.prt-envoy.svc", "envoy-gateway.prt-envoy.svc.cluster.local"}, dualTLS: true},
 	{name: "envoy", namespace: "prt-envoy", authority: "envoy-control", dns: []string{"envoy", "envoy.prt-envoy", "envoy.prt-envoy.svc", "envoy.prt-envoy.svc.cluster.local"}, dualTLS: true},
 	{name: "envoy-rate-limit", namespace: "prt-envoy", authority: "envoy-control", dns: []string{"envoy-rate-limit", "envoy-rate-limit.prt-envoy", "envoy-rate-limit.prt-envoy.svc", "envoy-rate-limit.prt-envoy.svc.cluster.local"}, dualTLS: true},
@@ -166,7 +165,6 @@ const (
 
 var ioriBaseCertificateRoles = [...]string{
 	"api-route-proof",
-	"application-publisher-client",
 	"controller",
 	"delivery-proof",
 	"iori-acl-controller-to-api-client",

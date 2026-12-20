@@ -182,12 +182,16 @@ func TestApplicationTokenRequiresExactPodBoundPublisherScope(t *testing.T) {
 				t.Fatal(err)
 			}
 			token := "e30." + base64.RawURLEncoding.EncodeToString(claims) + ".c2ln"
-			if err := validateApplicationToken([]byte(token), sa); (err == nil) != tc.want {
+			if err := validateApplicationToken([]byte(token), sa, uid); (err == nil) != tc.want {
 				t.Fatalf("want accepted=%t, got %v", tc.want, err)
 			} else if err != nil && strings.Contains(err.Error(), token) {
 				t.Fatal("validation error exposed the publisher token")
 			}
-			if err := validatePublisherToken([]byte(token), applicationNamespace, "application-publisher", carrierAudience); (err == nil) != tc.wantCarrier {
+			const replacementUID = "e08d3500-c53d-41a1-ac83-8107c4dc6954"
+			if validateApplicationToken([]byte(token), sa, replacementUID) == nil {
+				t.Fatal("accepted a token belonging to another incarnation of the ServiceAccount")
+			}
+			if err := validatePublisherToken([]byte(token), applicationNamespace, "application-publisher", carrierAudience, ""); (err == nil) != tc.wantCarrier {
 				t.Fatalf("want accepted for launcher=%t, got %v", tc.wantCarrier, err)
 			}
 		})

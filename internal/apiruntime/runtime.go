@@ -6,6 +6,8 @@ package apiruntime
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"net/http"
@@ -96,10 +98,12 @@ type MaintenanceConfig struct {
 	Contour  *maintenancehttp.Contour
 }
 
-// ImagePipeline dispatches durably authorized imports to the Kubernetes owner.
+// ImagePipeline admits public imports and configures the existing publisher's
+// separate mTLS access to the durable journal.
 type ImagePipeline struct {
 	Registry, Installation string
-	Owner                  applicationpublish.Dispatcher
+	PublisherRoots         *x509.CertPool
+	ServerCertificate      func() (tls.Certificate, error)
 }
 
 // Config carries the installed process credentials and signature verifiers.
@@ -184,7 +188,6 @@ type Runtime struct {
 	vault                   *access.DirectKaname
 	maintenance             *access.Kaname
 	cliLogin                *cliportal.PublicLogin
-	imageImports            *applicationpublish.Controller
 	closeCLILogin           func() error
 	closeWorkloadEnrollment func() error
 }
@@ -365,13 +368,16 @@ func New(ctx context.Context, cfg Config, authorities Authorities) (_ *Runtime, 
 		}
 		cfg.Listeners.VaultProjectionAuthority = listener
 	}
-	var imageImports *applicationpublish.Controller
 	if pipeline := cfg.ImagePipeline; pipeline != nil {
 		cfg.Listeners.ImagePipeline, err = applicationpublish.NewGate(pipeline.Registry, pipeline.Installation, public, repository, repository)
 		if err != nil {
 			return nil, err
 		}
-		imageImports, err = applicationpublish.NewController(pipeline.Registry, pipeline.Installation, repository, repository, public, pipeline.Owner)
+		authority, err := applicationpublish.NewAuthority(pipeline.Registry, pipeline.Installation, repository, repository, public)
+		if err != nil {
+			return nil, err
+		}
+		cfg.Listeners.ImageImportAuthority, err = applicationpublish.NewAuthorityServer(pipeline.ServerCertificate, pipeline.PublisherRoots, authority)
 		if err != nil {
 			return nil, err
 		}
@@ -402,7 +408,7 @@ func New(ctx context.Context, cfg Config, authorities Authorities) (_ *Runtime, 
 		return nil, err
 	}
 	return &Runtime{server: host, pools: pools, public: public, private: private, vault: vaultAuthority, maintenance: maintenanceAuthority,
-		cliLogin: cliLogin, imageImports: imageImports, closeCLILogin: closeCLILogin, closeWorkloadEnrollment: closeWorkloadEnrollment}, nil
+		cliLogin: cliLogin, closeCLILogin: closeCLILogin, closeWorkloadEnrollment: closeWorkloadEnrollment}, nil
 }
 
 func (r *Runtime) Run(ctx context.Context) error {
@@ -410,9 +416,6 @@ func (r *Runtime) Run(ctx context.Context) error {
 	var workers sync.WaitGroup
 	if r.cliLogin != nil {
 		workers.Go(func() { r.cliLogin.RunCleanup(workerContext) })
-	}
-	if r.imageImports != nil {
-		workers.Go(func() { r.imageImports.Run(workerContext) })
 	}
 	err := r.server.Run(ctx)
 	cancel()

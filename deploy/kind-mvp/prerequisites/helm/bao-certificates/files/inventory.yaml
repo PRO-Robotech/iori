@@ -78,13 +78,12 @@ prt-oci-publish:
       usage: code signing
       commonName: iori-application-publisher-signer
       persistent: true
-    application-publisher-server:
-      certificateName: tls-application-publisher-server
-      authority: application-publisher-server
-      usage: server auth
-      dnsNames: [application-publisher.prt-oci-publish.svc.cluster.local]
-      uris: [spiffe://iori-kind.local/owners/application-publisher]
-  peerTrust: [zot-server, application-publisher-client]
+    application-publisher-client:
+      certificateName: tls-application-publisher-client
+      authority: application-publisher-client
+      usage: client auth
+      uris: [spiffe://iori-kind.local/owners/application-publication-client]
+  peerTrust: [zot-server, backend-servers]
 prt-envoy:
   certificates:
     envoy-gateway:
@@ -549,19 +548,13 @@ prt-iori:
       usage: client auth
       uris:
         - spiffe://kaname.local/ns/prt-kaname/sa/kacho-api-gateway
-    application-publisher-client:
-      certificateName: tls-iori-api-to-application-publisher-client
-      authority: application-publisher-client
-      usage: client auth
-      uris:
-        - spiffe://iori-kind.local/owners/application-publication-client
   peerTrust:
     - d5-binding-client
     - kaname-server
     - openbao-server
     - public-gateway
     - operator-client
-    - application-publisher-server
+    - application-publisher-client
 prt-kaname:
   certificates:
     kaname-environment-withdrawal-receipt:

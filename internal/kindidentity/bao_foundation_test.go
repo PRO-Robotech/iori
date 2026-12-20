@@ -153,7 +153,6 @@ func TestOpenBaoFoundationPlan(t *testing.T) {
 		"auth/k8s-kind/role/bao-zot-server":                                `"read"`,
 		"auth/k8s-kind/role/bao-launch-publisher":                          `"read"`,
 		"auth/k8s-kind/role/bao-application-publisher":                     `"read"`,
-		"auth/k8s-kind/role/bao-application-publisher-server":              `"read"`,
 		"auth/k8s-kind/role/bao-application-publisher-client":              `"read"`,
 		"auth/k8s-kind/role/bao-envoy-gateway":                             `"read"`,
 		"auth/k8s-kind/role/bao-envoy":                                     `"read"`,

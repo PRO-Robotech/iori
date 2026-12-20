@@ -56,7 +56,7 @@ func TestImageImportStoreDurableIntentAndClaim(t *testing.T) {
 	intent := ImageImportIntent{Installation: "iori-kind", Address: Address{AccountID: "account", ProjectID: "project", ApplicationID: "app"},
 		Digest: digest, Source: "fixture.test:5055/iori/imports/notes@" + digest}
 	permit := ImageImportPermit{ID: "permit-1", Subject: "user:requester", TokenID: "revocation-key",
-		RegistrationVersion: time.Now().Truncate(time.Microsecond), Expires: time.Now().Add(time.Minute)}
+		RegistrationVersion: time.Now().Truncate(time.Microsecond), Expires: time.Now().Add(time.Minute).Truncate(time.Microsecond)}
 	request := func(expected string) {
 		t.Helper()
 		if result, err := repo.RequestImageImport(ctx, intent, permit); err != nil || result != expected {
@@ -111,7 +111,7 @@ func TestImageImportStoreDurableIntentAndClaim(t *testing.T) {
 		selected = append(selected, r.claims...)
 	}
 	if len(selected) != 1 || selected[0].Intent != intent || selected[0].Permit.Subject != permit.Subject ||
-		selected[0].Permit.Expires.After(time.Now().Add(4*time.Second)) {
+		!selected[0].Permit.Expires.Equal(permit.Expires.Truncate(time.Microsecond)) {
 		t.Fatalf("expected one bounded claim, got %d", len(selected))
 	}
 
@@ -126,25 +126,57 @@ func TestImageImportStoreDurableIntentAndClaim(t *testing.T) {
 	if err != nil || len(recovered) != 1 {
 		t.Fatalf("could not recover expired claim: %v", err)
 	}
-	if err := repo.FinishImageImport(ctx, selected[0], "failed", false); err != nil {
-		t.Fatal(err)
+	terminal := ImageImportProgress{
+		State: "published", AccountUID: "243d082c-feba-4474-bdb1-974456ad496e", JobUID: "cabd082c-feba-4474-bdb1-974456ad496e",
+	}
+	if err := repo.FinishImageImport(ctx, selected[0], terminal); !errors.Is(err, ErrImageImportClaimLost) {
+		t.Fatalf("stale attempt settled the order: %v", err)
 	}
 	permit.ID, permit.Subject = "permit-2", "user:next-verified-requester"
 	request("pending")
-	if err := restarted.FinishImageImport(ctx, recovered[0], "pending", true); err != nil {
+	if err := restarted.FinishImageImport(ctx, recovered[0], ImageImportProgress{State: "parked"}); err != nil {
 		t.Fatal(err)
 	}
 	latest, err := restarted.ClaimImageImports(ctx, intent.Installation, "current")
 	if err != nil || len(latest) != 1 || latest[0].Permit.ID != permit.ID || latest[0].Permit.Subject != permit.Subject {
 		t.Fatalf("parking an expired permit lost the fresh authorized retry: %v", err)
 	}
-	if err := restarted.FinishImageImport(ctx, latest[0], "published", false); err != nil {
+	observed, err := restarted.ReadImageImportClaim(ctx, intent.Installation, intent.Address, intent.Digest, latest[0].ID)
+	if err != nil || observed != latest[0] {
+		t.Fatalf("claim readback differs: %v", err)
+	}
+	if _, err := unconfirmed.ReadImageImportClaim(ctx, intent.Installation, intent.Address, intent.Digest, latest[0].ID); err == nil {
+		t.Fatal("readback exposed an unconfirmed claim")
+	}
+	if err := restarted.FinishImageImport(ctx, latest[0], terminal); err != nil {
 		t.Fatal(err)
 	}
+
+	another := intent
+	another.Digest = "sha256:" + strings.Repeat("b", 64)
+	another.Source = "fixture.test:5055/iori/imports/other@" + another.Digest
+	if _, err := restarted.RequestImageImport(ctx, another, permit); err != nil {
+		t.Fatal(err)
+	}
+	if claims, err := restarted.ClaimImageImports(ctx, intent.Installation, "blocked"); err != nil || len(claims) != 0 {
+		t.Fatalf("another digest shared the live application account while a receipt was awaiting cleanup: %v", err)
+	}
+	reservationFixtureExec(t, admin, "UPDATE iori.application_image_imports SET next_attempt = clock_timestamp() WHERE state = 'published'")
+	cleanup, err := restarted.ClaimImageImports(ctx, intent.Installation, "cleanup")
+	if err != nil || len(cleanup) != 1 || cleanup[0].State != "published" ||
+		cleanup[0].AccountUID != terminal.AccountUID || cleanup[0].JobUID != terminal.JobUID {
+		t.Fatalf("restarter failed to read exact cleanup receipt: %v", err)
+	}
+	if err := restarted.FinishImageImport(ctx, cleanup[0], ImageImportProgress{State: "cleaned"}); err != nil {
+		t.Fatal(err)
+	}
+	if replay, err := restarted.ClaimImageImports(ctx, intent.Installation, "other"); err != nil || len(replay) != 1 || replay[0].Intent != another {
+		t.Fatalf("another digest did not start after cleanup: %v", err)
+	}
 	request("published")
-	assertReservationCount(t, admin, 1, "SELECT count(*) FROM iori.application_image_imports WHERE state = 'published' AND next_attempt IS NULL AND permit_token_id = ''")
-	if err := Rollback(ctx, admin); err == nil || !strings.Contains(err.Error(), "cannot remove persisted application image imports") {
-		t.Fatalf("migration rollback did not protect existing imports: %v", err)
+	assertReservationCount(t, admin, 1, "SELECT count(*) FROM iori.application_image_imports WHERE state = 'published' AND next_attempt IS NULL AND permit_token_id = '' AND publisher_job_uid IS NOT NULL")
+	if err := Rollback(ctx, admin); err == nil || !strings.Contains(err.Error(), "cannot remove persisted application image publisher receipts") {
+		t.Fatalf("migration rollback did not protect saved outcomes: %v", err)
 	}
 }
 

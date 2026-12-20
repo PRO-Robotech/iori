@@ -85,7 +85,7 @@ func ReconcileCarrier(ctx context.Context, digest, apiEndpoint string) error {
 		return err
 	}
 	tools, release, err := openTooling(kindidentity.VerifyLaunchPublisherCertificate, func(token []byte) error {
-		return validatePublisherToken(token, applicationNamespace, "application-publisher", carrierAudience)
+		return validatePublisherToken(token, applicationNamespace, "application-publisher", carrierAudience, "")
 	})
 	if err != nil {
 		return err
