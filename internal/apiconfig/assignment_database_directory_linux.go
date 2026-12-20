@@ -65,7 +65,7 @@ func (w *loadedAssignmentInstallationWorkload) openAssignmentDatabaseDirectory(c
 			Listen: profile.Listen, PeerURI: profile.PeerURI, PeerSPKI: peerPin,
 			VaultAudience: w.embedded.local.preparation.material.VaultAudience,
 		},
-		CheckOpenBao: checks.bao, ResolveWriter: sessions.resolve,
+		AdmissionPeer: profile.AdmissionPeer, CheckOpenBao: checks.bao, ResolveWriter: sessions.resolve,
 		CheckCNPG: func(ctx context.Context, _ dborderowner.Scope) (time.Time, error) {
 			liveTarget, liveWriter, err := w.confirmCNPGInstallationWriter(ctx, cfg.InstallationID, identities)
 			if err != nil || liveTarget != target || liveWriter != writer {
@@ -83,7 +83,14 @@ func (w *loadedAssignmentInstallationWorkload) openAssignmentDatabaseDirectory(c
 	}
 	admissionPin := sha256.Sum256(admissionCertificate.Leaf.RawSubjectPublicKeyInfo)
 	directoryPin := sha256.Sum256(server.TLSConfig.Certificates[0].Leaf.RawSubjectPublicKeyInfo)
-	if admissionPin == directoryPin || admissionPin == peerPin {
+	var admissionClientPin [sha256.Size]byte
+	if profile.AdmissionPeer != nil {
+		admissionClientPin, err = profile.AdmissionPeer.pin(NativeDatabaseProviderRuntime{PeerURI: profile.PeerURI, PeerSPKI: peerPin})
+		if err != nil {
+			return nil, err
+		}
+	}
+	if admissionPin == directoryPin || admissionPin == peerPin || admissionPin == admissionClientPin || admissionClientPin == kubePin {
 		return nil, errors.New("assignment database order directory requires identities distinct from CNPG admission")
 	}
 	w.databaseWriterSessions = sessions

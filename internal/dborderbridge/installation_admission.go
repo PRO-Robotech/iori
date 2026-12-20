@@ -51,11 +51,38 @@ func NewInstallationAdmissionCheck(registry InstallationRegistry, binding Instal
 func NewInstallationAdmissionConfig(registry InstallationRegistry, settings dborderproof.Settings, key dborderproof.SigningKey,
 	authorize dborderproof.Check[dborderowner.Admission],
 ) (NativeAdmissionConfig, error) {
+	if authorize == nil {
+		return NativeAdmissionConfig{}, dborderowner.ErrInvalid
+	}
+	return newInstallationAdmissionConfig(registry, settings, key, func(ctx context.Context, _ InstallationScopeBinding, fact dborderowner.Admission) (bool, time.Time, error) {
+		return authorize(ctx, fact)
+	})
+}
+
+// NewInstallationProviderAdmissionConfig authorizes a saved order only while
+// the installed provider confirms the exact assignment and federation binding.
+// A zero provider expiry without an error denies admission.
+func NewInstallationProviderAdmissionConfig(registry InstallationRegistry, settings dborderproof.Settings, key dborderproof.SigningKey,
+	confirm func(context.Context, InstallationScopeBinding) (time.Time, error),
+) (NativeAdmissionConfig, error) {
+	if confirm == nil {
+		return NativeAdmissionConfig{}, dborderowner.ErrInvalid
+	}
+	return newInstallationAdmissionConfig(registry, settings, key, func(ctx context.Context, binding InstallationScopeBinding, _ dborderowner.Admission) (bool, time.Time, error) {
+		until, err := confirm(ctx, binding)
+		return !until.IsZero(), until, err
+	})
+}
+
+func newInstallationAdmissionConfig(registry InstallationRegistry, settings dborderproof.Settings, key dborderproof.SigningKey,
+	authorize func(context.Context, InstallationScopeBinding, dborderowner.Admission) (bool, time.Time, error),
+) (NativeAdmissionConfig, error) {
 	var empty NativeAdmissionConfig
-	if authorize == nil || !settings.EnvironmentScoped ||
-		settings.ControllerSubjectID != "service_account:"+registry.ControllerID || settings.ClusterID != registry.ClusterID {
+	if !settings.EnvironmentScoped || settings.ControllerSubjectID != "service_account:"+registry.ControllerID ||
+		settings.ClusterID != registry.ClusterID {
 		return empty, dborderowner.ErrInvalid
 	}
+	registry.Workload.RequiredPlatforms = slices.Clone(registry.Workload.RequiredPlatforms)
 	if err := validInstallationAdmissionReader(registry, settings.Scope); err != nil {
 		return empty, err
 	}
@@ -72,9 +99,12 @@ func NewInstallationAdmissionConfig(registry InstallationRegistry, settings dbor
 			}
 			ctx, cancel := context.WithDeadline(ctx, assignment.ExpiresAt)
 			defer cancel()
-			allowed, policyUntil, err := authorize(ctx, fact)
-			if err != nil || !allowed || ctx.Err() != nil || !time.Now().Before(policyUntil) {
+			allowed, policyUntil, err := authorize(ctx, assignment, fact)
+			if err != nil || !allowed {
 				return false, time.Time{}, err
+			}
+			if ctx.Err() != nil || !time.Now().Before(policyUntil) {
+				return false, time.Time{}, dborderowner.ErrUnavailable
 			}
 			ctx, cancelPolicy := context.WithDeadline(ctx, policyUntil)
 			defer cancelPolicy()
@@ -85,10 +115,14 @@ func NewInstallationAdmissionConfig(registry InstallationRegistry, settings dbor
 			if err != nil {
 				return false, time.Time{}, err
 			}
+			if ctx.Err() != nil {
+				return false, time.Time{}, dborderowner.ErrUnavailable
+			}
 			if !assignment.coversLease(current) {
 				return false, time.Time{}, nil
 			}
-			return true, minDeadline(assignment.ExpiresAt, policyUntil), nil
+			until, _ := ctx.Deadline()
+			return true, until.UTC(), nil
 		},
 	}, nil
 }

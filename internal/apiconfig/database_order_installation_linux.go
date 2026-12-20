@@ -26,6 +26,7 @@ type NativeDatabaseInstallationDirectory struct {
 	Provider           NativeDatabaseProviderRuntime
 	ControllerDatabase Database
 	WAL                store.WALAuthority
+	AdmissionPeer      *AssignmentDatabaseAdmissionProviderPeer
 	CheckCNPG          func(context.Context, dborderowner.Scope) (time.Time, error)
 	CheckOpenBao       func(context.Context) (time.Time, error)
 	// ResolveWriter looks up an active session. It must never open a new
@@ -49,6 +50,11 @@ func OpenNativeDatabaseInstallationDirectory(cfg NativeDatabaseInstallationDirec
 	})
 	if err != nil {
 		return nil, err
+	}
+	if cfg.AdmissionPeer != nil {
+		if err := cfg.AdmissionPeer.checkTLS(server, cfg.Provider); err != nil {
+			return nil, err
+		}
 	}
 	return server, nil
 }
@@ -89,5 +95,9 @@ func (cfg NativeDatabaseInstallationDirectory) handler(checkRegistry func(contex
 		return dborderbridge.CheckDatabaseProviderComponents(ctx, checkRegistry,
 			func(ctx context.Context) (time.Time, error) { return cfg.CheckCNPG(ctx, scope) }, cfg.CheckOpenBao)
 	}
-	return databaseProviderDirectoryHandler(cfg.InstallationID, cfg.Provider, probe, read)
+	handler, err := databaseProviderDirectoryHandler(cfg.InstallationID, cfg.Provider, probe, read)
+	if err != nil || cfg.AdmissionPeer == nil {
+		return handler, err
+	}
+	return cfg.AdmissionPeer.restrict(cfg.InstallationID, cfg.Provider, probe, read, handler)
 }

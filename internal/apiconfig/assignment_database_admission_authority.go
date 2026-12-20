@@ -4,8 +4,10 @@
 package apiconfig
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
+	"crypto/tls"
 	"crypto/x509"
 	"maps"
 	"net/http"
@@ -13,6 +15,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/PRO-Robotech/iori/internal/databaseidentity"
 	"github.com/PRO-Robotech/iori/internal/dborderbridge"
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
 	"github.com/PRO-Robotech/iori/internal/dborderproof"
@@ -101,17 +104,8 @@ func (c assignmentDatabaseAdmission) open(budget time.Duration, claims *controll
 	if err != nil || spki == ([sha256.Size]byte{}) {
 		return nil, dborderowner.ErrInvalid
 	}
-	leaf, err := databaseReferencePinnedLeaf(c.ServingCertificateFile, spki)
-	if err != nil {
+	if err := pinAssignmentDatabaseServingLeaf(&transport, c.ServingCertificateFile, spki); err != nil {
 		return nil, err
-	}
-	origin, err := url.Parse(peer.Origin)
-	if err != nil || !ownerhttp.MatchesPeerURI(leaf, peer.PeerURI) {
-		return nil, dborderowner.ErrDenied
-	}
-	if _, err := leaf.Verify(x509.VerifyOptions{Roots: transport.RootCAs, DNSName: origin.Hostname(),
-		KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}); err != nil {
-		return nil, dborderowner.ErrDenied
 	}
 	if err := databaseReferenceSeparateIdentities([]string{peer.PeerURI}, spki, key.PublicKey,
 		[]vaultRouteIdentity{{&transport.ClientCertificate, x509.ExtKeyUsageClientAuth}}, nil); err != nil {
@@ -119,6 +113,22 @@ func (c assignmentDatabaseAdmission) open(budget time.Duration, claims *controll
 	}
 	if !claimControllerEndpoint(peer, claims.origins, claims.identities) {
 		return nil, dborderowner.ErrDenied
+	}
+	return &loadedAssignmentDatabaseAdmission{peer: transport, pin: key}, nil
+}
+
+func pinAssignmentDatabaseServingLeaf(transport *ownerhttp.Config, path string, spki [sha256.Size]byte) error {
+	leaf, err := databaseReferencePinnedLeaf(path, spki)
+	if err != nil {
+		return dborderowner.ErrUnavailable
+	}
+	origin, err := url.Parse(transport.Origin)
+	if err != nil || !ownerhttp.MatchesPeerURI(leaf, transport.PeerURI) {
+		return dborderowner.ErrDenied
+	}
+	if _, err := leaf.Verify(x509.VerifyOptions{Roots: transport.RootCAs, DNSName: origin.Hostname(),
+		KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}); err != nil {
+		return dborderowner.ErrDenied
 	}
 	roots := x509.NewCertPool()
 	roots.AddCertWithConstraint(leaf, func(chain []*x509.Certificate) error {
@@ -128,7 +138,7 @@ func (c assignmentDatabaseAdmission) open(budget time.Duration, claims *controll
 		return nil
 	})
 	transport.RootCAs, transport.CancelDialWithRequest = roots, true
-	return &loadedAssignmentDatabaseAdmission{peer: transport, pin: key}, nil
+	return nil
 }
 
 // Bind to the factory's confirmed scope. The remote peer makes the admission
@@ -175,13 +185,37 @@ type AssignmentDatabaseAdmissionSignerConfig struct {
 	PeerSPKI [sha256.Size]byte
 	Proof    AssignmentDatabaseDecisionPin
 	SeedFile string
+	Provider *AssignmentDatabaseAdmissionProvider
 }
 
-// OpenAssignmentDatabaseAdmissionSigner keeps the provider authorization port
-// mandatory and uses the signer side's own authenticated target transport.
+// AssignmentDatabaseAdmissionProvider selects the provider's existing private
+// profile and the separate client certificate enrolled for admission reads.
+// Use the projected serving pins or an exact serving leaf and SPKI pin.
+// Enrollment pins the native OpenBao namespace and mount incarnation.
+type AssignmentDatabaseAdmissionProvider struct {
+	Owner                  ReadOwner                               `json:"owner"`
+	AdmissionPeer          AssignmentDatabaseAdmissionProviderPeer `json:"admissionPeer"`
+	ServingPinsDirectory   string                                  `json:"servingPinsDirectory,omitempty"`
+	ServingCertificateFile string                                  `json:"servingCertificateFile,omitempty"`
+	PeerSPKISHA256         string                                  `json:"peerSpkiSha256,omitempty"`
+	Enrollment             databaseidentity.OpenBaoEnrollment      `json:"enrollment"`
+}
+
+type loadedAssignmentDatabaseAdmissionProvider struct {
+	confirm   func(context.Context, dborderbridge.InstallationScopeBinding) (time.Time, error)
+	transport ownerhttp.Config
+	serverPin [sha256.Size]byte
+}
+
+// OpenAssignmentDatabaseAdmissionSigner requires exactly one provider
+// authority. The installed profile supplies that authority for the native
+// provider. Other providers can supply their own policy callback.
 func OpenAssignmentDatabaseAdmissionSigner(c AssignmentDatabaseAdmissionSignerConfig, registry dborderbridge.InstallationRegistry,
 	settings dborderproof.Settings, authorize dborderproof.Check[dborderowner.Admission], reservedPaths ...string,
 ) (*http.Server, error) {
+	if (c.Provider == nil) == (authorize == nil) {
+		return nil, dborderowner.ErrInvalid
+	}
 	reserved := append(slices.Clone(reservedPaths), c.Listen.CertificateFile, c.Listen.KeyFile, c.Listen.ClientCAFile)
 	if !distinctAssignmentDatabaseFiles(reserved, c.Proof.PublicKeyFile, c.SeedFile) {
 		return nil, dborderowner.ErrInvalid
@@ -198,13 +232,43 @@ func OpenAssignmentDatabaseAdmissionSigner(c AssignmentDatabaseAdmissionSignerCo
 	if !pin.PublicKey.Equal(private.Public().(ed25519.PublicKey)) {
 		return nil, dborderowner.ErrDenied
 	}
-	config, err := dborderbridge.NewInstallationAdmissionConfig(registry, settings, dborderproof.SigningKey{
-		Issuer: pin.Issuer, KeyID: pin.KeyID, PrivateKey: private,
-	}, authorize)
+	key := dborderproof.SigningKey{Issuer: pin.Issuer, KeyID: pin.KeyID, PrivateKey: private}
+	var config dborderbridge.NativeAdmissionConfig
+	var provider loadedAssignmentDatabaseAdmissionProvider
+	if c.Provider == nil {
+		config, err = dborderbridge.NewInstallationAdmissionConfig(registry, settings, key, authorize)
+	} else {
+		provider, err = c.Provider.load(registry, settings, append(reserved, c.Proof.PublicKeyFile, c.SeedFile))
+		if err != nil {
+			return nil, err
+		}
+		config, err = dborderbridge.NewInstallationProviderAdmissionConfig(registry, settings, key, provider.confirm)
+	}
 	if err != nil {
 		return nil, err
 	}
-	return databaseOrderAdmissionSignerListener(NativeDatabaseOrderAdmissionRuntime{
+	server, err := databaseOrderAdmissionSignerListener(NativeDatabaseOrderAdmissionRuntime{
 		Authority: config, Listen: c.Listen, PeerURI: c.PeerURI, PeerSPKI: c.PeerSPKI,
 	})
+	if err != nil {
+		return nil, err
+	}
+	if c.Provider != nil {
+		serving := &server.TLSConfig.Certificates[0]
+		if err := provider.separateFromSigner(serving, c.PeerURI, c.PeerSPKI, pin.PublicKey); err != nil {
+			return nil, err
+		}
+	}
+	return server, nil
+}
+
+func (p loadedAssignmentDatabaseAdmissionProvider) separateFromSigner(serving *tls.Certificate, writerURI string,
+	writerPin [sha256.Size]byte, proof ed25519.PublicKey,
+) error {
+	if err := databaseReferenceSeparateIdentities([]string{writerURI, p.transport.PeerURI}, writerPin, proof,
+		[]vaultRouteIdentity{{serving, x509.ExtKeyUsageServerAuth}, {&p.transport.ClientCertificate, x509.ExtKeyUsageClientAuth}},
+		[][sha256.Size]byte{p.serverPin}); err != nil {
+		return dborderowner.ErrDenied
+	}
+	return nil
 }

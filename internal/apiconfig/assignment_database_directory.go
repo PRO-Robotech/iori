@@ -8,16 +8,45 @@ import (
 	"errors"
 
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
+	"github.com/PRO-Robotech/iori/internal/fenceproof"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 )
 
 type assignmentDatabaseOrderDirectory struct {
-	Listen               ControllerListener `json:"listen"`
-	PeerURI              string             `json:"peerUri"`
-	PeerSPKISHA256       string             `json:"peerSpkiSha256"`
-	GuardConfigFile      string             `json:"guardConfigFile"`
-	CNPGWebhookName      string             `json:"cnpgWebhookName"`
-	KubernetesSPKISHA256 string             `json:"kubernetesSpkiSha256"`
+	Listen               ControllerListener                       `json:"listen"`
+	PeerURI              string                                   `json:"peerUri"`
+	PeerSPKISHA256       string                                   `json:"peerSpkiSha256"`
+	GuardConfigFile      string                                   `json:"guardConfigFile"`
+	CNPGWebhookName      string                                   `json:"cnpgWebhookName"`
+	KubernetesSPKISHA256 string                                   `json:"kubernetesSpkiSha256"`
+	AdmissionPeer        *AssignmentDatabaseAdmissionProviderPeer `json:"admissionPeer,omitempty"`
+}
+
+// AssignmentDatabaseAdmissionProviderPeer enrolls a separate client for the
+// read-only provider profile of one Environment on the existing listener.
+type AssignmentDatabaseAdmissionProviderPeer struct {
+	Address        fenceproof.Address `json:"address"`
+	PeerURI        string             `json:"peerUri"`
+	PeerSPKISHA256 string             `json:"peerSpkiSha256"`
+}
+
+func (p AssignmentDatabaseAdmissionProviderPeer) fingerprint() ([sha256.Size]byte, error) {
+	pin, err := ownerFingerprint(p.PeerSPKISHA256)
+	if err != nil || pin == ([sha256.Size]byte{}) || !ownerhttp.ValidPeerURI(p.PeerURI) {
+		return [sha256.Size]byte{}, dborderowner.ErrInvalid
+	}
+	return pin, nil
+}
+
+func (p AssignmentDatabaseAdmissionProviderPeer) pin(metadata NativeDatabaseProviderRuntime) ([sha256.Size]byte, error) {
+	pin, err := p.fingerprint()
+	if err != nil {
+		return [sha256.Size]byte{}, err
+	}
+	if pin == metadata.PeerSPKI || p.PeerURI == metadata.PeerURI {
+		return [sha256.Size]byte{}, dborderowner.ErrDenied
+	}
+	return pin, nil
 }
 
 func (p assignmentDatabaseOrderDirectory) pins() (peer, kube [sha256.Size]byte, err error) {
