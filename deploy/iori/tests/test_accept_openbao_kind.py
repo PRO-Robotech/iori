@@ -5305,9 +5305,9 @@ class AcceptanceInputTest(unittest.TestCase):
         ]
 
     def test_install_jobs_reject_failure_target_foreign_owner_and_partial_completion(self):
-        self.assertEqual(len(acceptance.INSTALL_JOBS), 4)
+        self.assertEqual(len(acceptance.INSTALL_JOBS), 1)
         self.assertEqual(len(acceptance.RELEASES), 11)
-        self.assertEqual(len({(ns, job) for ns, job, *_ in acceptance.INSTALL_JOBS}), 4)
+        self.assertEqual(len({(ns, job) for ns, job, *_ in acceptance.INSTALL_JOBS}), 1)
         for ns, _, owner, release, _ in acceptance.INSTALL_JOBS:
             self.assertEqual(owner, ns)
             self.assertEqual(acceptance.RELEASES[ns], (release,))
@@ -5324,7 +5324,7 @@ class AcceptanceInputTest(unittest.TestCase):
                 elif fault == "active":
                     job["status"]["active"] = 1
                 else:
-                    job["status"]["succeeded"] = 1
+                    job["status"]["succeeded"] = job["spec"]["completions"] - 1
                 runner = acceptance.Acceptance()
                 runner.read_kube = Mock(side_effect=jobs)
                 with self.assertRaisesRegex(acceptance.AcceptanceFailure, "installation Job"):

@@ -58,7 +58,7 @@
   {{- if eq $profile "kaname-model-installation/v1" -}}
     {{- $receipt := lookup "v1" "ConfigMap" "prt-kaname" "kaname-publication-receipt" -}}
     {{- $_ := include "iori.kanamePublicationPins" (dict "receipt" $receipt "deployment" $deployment
-                  "image" .root.Values.api.kanamePublicationImage "Values" .root.Values) -}}
+                  "image" .root.Values.kindApplication.kanameImage "Values" .root.Values) -}}
   {{- else -}}
     {{- $receipt := include "iori.kindPublicConfig" (dict "name" "kaname-publication-receipt" "release" "kaname") | mustFromJson -}}
     {{- $static := dig "metadata" "annotations" "kaname.cloud/publication-delivery-fingerprint" "" $deployment -}}

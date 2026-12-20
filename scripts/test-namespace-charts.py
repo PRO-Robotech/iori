@@ -7,6 +7,7 @@ import base64
 from copy import deepcopy
 from dataclasses import replace
 from hashlib import sha256
+from importlib.util import module_from_spec, spec_from_file_location
 from io import BytesIO
 import json
 import os
@@ -32,6 +33,11 @@ import proxy as fixture
 import trust_manager_fixture as trust
 import bao_install as applications
 import accept_openbao_kind as acceptance
+
+kaname_spec = spec_from_file_location("kaname_release_fixture", SOURCE / "deploy/platform/kaname/tests/render.py")
+kaname_fixture = module_from_spec(kaname_spec)
+kaname_spec.loader.exec_module(kaname_fixture)
+NATIVE_KANAME_IMAGE = "registry.kind/iori/kaname@" + (SOURCE / "deploy/kind-mvp/prerequisites/kaname-runtime/native-oci.digest").read_text().strip()
 
 PLAN = {item.domain: item for item in charts.installations(SOURCE)}
 VENDOR = SOURCE / charts.VENDOR
@@ -372,9 +378,22 @@ class NamespaceChartTests(unittest.TestCase):
                 if kind == "Job" and "helm.sh/hook" not in doc["metadata"].get("annotations", {})}
         expected_jobs = {(name, count) for ns, name, owner_ns, owner, count in acceptance.INSTALL_JOBS
                          if ns == owner_ns == item.namespace and owner == item.release}
-        if domain == "iori" and (values or {}).get("openBaoBindingLease", {}).get("enabled"):
-            initializer, = [name for name, _ in jobs if re.fullmatch(r"iori-d5-lease-key-initializer-[0-9a-f]{10}", name)]
-            expected_jobs.add((initializer, 1))
+        if domain in ("envoy", "iori", "kaname"):
+            self.assertNotIn(("Job", "bao-agent-keys"), resources)
+            self.assertNotIn(("ServiceAccount", "bao-agent-keys"), resources)
+            owner = "openbao-platform-key-state"
+            self.assertEqual(resources["RoleBinding", owner]["subjects"], [
+                {"kind": "ServiceAccount", "name": "openbao-platform-controller", "namespace": "prt-openbao"}])
+            rules = resources["Role", owner]["rules"]
+            self.assertEqual([rule for rule in rules if rule["verbs"] != ["get"]], [
+                {"apiGroups": [""], "resources": ["configmaps"], "resourceNames": ["bao-agent-keys-state"],
+                 "verbs": ["get", "patch"]}])
+            self.assertEqual(resources["ConfigMap", "bao-agent-keys-state"]["metadata"]["annotations"]["helm.sh/resource-policy"], "keep")
+        if domain == "iori":
+            self.assertFalse(any(n.startswith("iori-d5-lease-key-initializer-") for _, n in resources))
+            if (values or {}).get("openBaoBindingLease", {}).get("enabled"):
+                self.assertEqual(resources["RoleBinding", "openbao-platform-d5-lease-key"]["subjects"], [
+                    {"kind": "ServiceAccount", "name": "openbao-platform-controller", "namespace": "prt-openbao"}])
         self.assertEqual(jobs, expected_jobs, domain)
         return resources
 
@@ -533,7 +552,7 @@ class NamespaceChartTests(unittest.TestCase):
         docs = self.render("kaname", values={"kaname": {"image": IMAGE}})
         self.assertIn(("Deployment", "kaname"), docs)
         self.assertIn(("Cluster", "kaname-postgres"), docs)
-        self.assertIn(("Job", "bao-agent-keys"), docs)
+        self.assertIn(("ConfigMap", "bao-agent-keys-state"), docs)
         self.assertIn(("ConfigMap", "kaname-authority-delivery"), docs)
         self.assert_gateway_backends(docs, "kaname")
 
@@ -652,7 +671,7 @@ class NamespaceChartTests(unittest.TestCase):
         docs = self.server.documents
         installed = applications.BaoInstallTests()
         installed.server = self.server
-        kaname = self.render("kaname", values={"kaname": {"image": applications.KANAME_IMAGE},
+        kaname = self.render("kaname", values={"kaname": {"image": NATIVE_KANAME_IMAGE},
                                                "adapterImage": applications.IMAGES["adapter"]})
         installed.kaname_deployment = kaname["Deployment", "kaname"]
         installed.install_public_identity()
@@ -662,15 +681,8 @@ class NamespaceChartTests(unittest.TestCase):
             docs[kaname_prefix + name]["metadata"]["annotations"]["meta.helm.sh/release-name"] = "kaname"
         identity = docs[kaname_prefix + "iori-kind-identity"]["data"]
         identity["signer.kid"] = "b" * 43
-        docs[kaname_prefix + "kaname-publication-owner"]["data"] = kaname["ConfigMap", "kaname-publication-owner"]["data"]
-        bootstrap = "3" * 64
-        installed.public_map("prt-kaname", "bao-certificates-public", "kaname", {"bootstrap-public.sha256": bootstrap})
-        receipt = docs[kaname_prefix + "kaname-publication-receipt"]
-        annotations = kaname["ConfigMap", "kaname-publication-receipt"]["metadata"]["annotations"]
-        receipt["metadata"]["annotations"].update(annotations)
-        values = (annotations["kaname.cloud/publication-profile"], annotations["kaname.cloud/publication-delivery-fingerprint"],
-                  bootstrap, identity["initial-federation.sha256"])
-        receipt["data"]["deliveryFingerprint"] = "sha256:" + sha256("\n".join(values).encode()).hexdigest()
+        model, _, _ = kaname_fixture.native_publication_documents(kaname, identity, "3" * 64)
+        docs.update(model)
         installed.public_map("prt-zot", "iori-launch-publisher", "zot", applications.carrier_record())
         installed.public_map("prt-oci-publish", "application-publisher-public", "application-publisher",
                              {"publisher-public.pem": applications.APPLICATION_SIGNER})
@@ -710,7 +722,7 @@ class NamespaceChartTests(unittest.TestCase):
         return {"adapterImage": applications.IMAGES["adapter"], "kindApplication": {
             "sourceRevision": fixture.REVISION,
             "images": {name: image for name, image in applications.IMAGES.items() if name != "carrier"},
-            "carrierDigest": applications.CARRIER_DIGEST, "kanameImage": applications.KANAME_IMAGE,
+            "carrierDigest": applications.CARRIER_DIGEST, "kanameImage": NATIVE_KANAME_IMAGE,
         }}
 
     def test_kind_control_plane_resolves_service_names_before_search_suffixes(self):
@@ -1085,7 +1097,7 @@ class NamespaceChartTests(unittest.TestCase):
         self.assertEqual(api["initContainers"][-1]["args"][0], "migrate")
         self.assertEqual(api["initContainers"][-1]["image"], api["containers"][0]["image"])
         self.assertFalse(any("migrat" in name for kind, name in docs if kind == "Job"))
-        self.assertIn(("Job", "bao-agent-keys"), docs)
+        self.assertIn(("ConfigMap", "bao-agent-keys-state"), docs)
         for name in ("iori-api", "iori-controller", "iori-proxy"):
             pod = docs["Deployment", name]["spec"]["template"]["spec"]
             pins, = [v["configMap"] for v in pod["volumes"] if v["name"] == "iori-public-pins"]
@@ -2327,7 +2339,7 @@ class NamespaceChartTests(unittest.TestCase):
         docs = self.render_openbao("iori-database")
         self.assertEqual(docs["ClusterRole", "openbao-public-ca-namespaces"]["rules"], [{
             "apiGroups": [""], "resources": ["namespaces"],
-            "resourceNames": ["prt-cnpg", "prt-iori", "prt-kaname", "prt-kyverno", "prt-openbao"], "verbs": ["get"],
+            "resourceNames": ["prt-cnpg", "prt-envoy", "prt-iori", "prt-kaname", "prt-kyverno", "prt-openbao"], "verbs": ["get"],
         }])
         ca_guard = docs["ValidatingAdmissionPolicy", "openbao-consumer-cas"]["spec"]
         self.assertIn("iori-cnpg-server-ca", ca_guard["matchConditions"][0]["expression"])
@@ -2545,7 +2557,7 @@ class NamespaceChartTests(unittest.TestCase):
         self.assert_rbac_binding(docs, "RoleBinding", serving_ca, "Role", subject)
         self.assertEqual(docs["ClusterRole", namespace_reader]["rules"], [{
             "apiGroups": [""], "resources": ["namespaces"],
-            "resourceNames": ["prt-iori", "prt-kaname", "prt-kyverno", "prt-openbao"], "verbs": ["get"],
+            "resourceNames": ["prt-envoy", "prt-iori", "prt-kaname", "prt-kyverno", "prt-openbao"], "verbs": ["get"],
         }])
         self.assert_rbac_binding(docs, "ClusterRoleBinding", namespace_reader, "ClusterRole", subject)
 
@@ -2831,7 +2843,7 @@ class NamespaceChartTests(unittest.TestCase):
         docs = self.render("envoy", values={"gateway-helm": {"global": {"images": {"envoyGateway": {"image": IMAGE}}}}})
         self.assertIn(("GatewayClass", "envoy"), docs)
         self.assertIn(("Gateway", "public-gw"), docs)
-        self.assertEqual(docs["Job", "bao-agent-keys"]["spec"]["completions"], 2)
+        self.assertIn(("ConfigMap", "bao-agent-keys-state"), docs)
         self.assertIn(("Deployment", "envoy-gateway"), docs)
         self.assertFalse([n for k, n in docs if "certgen" in n])
 

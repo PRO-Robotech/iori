@@ -112,6 +112,9 @@ func runBaoController(ctx context.Context, origin string, log io.Writer) error {
 	start("Consumer certificates", baoAuditPeriod, func(ctx context.Context) error {
 		return kindidentity.ReconcileBaoCertificatePublications(ctx, origin)
 	})
+	start("Platform application keys", baoAuditPeriod, func(ctx context.Context) error {
+		return kindidentity.ReconcileOpenBaoPlatformKeys(ctx, origin)
+	})
 	start("Kaname federation", baoAuditPeriod, func(ctx context.Context) error {
 		return kindidentity.ReconcileKanameFederation(ctx, origin)
 	})

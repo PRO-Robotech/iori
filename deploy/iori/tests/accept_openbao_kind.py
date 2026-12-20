@@ -59,8 +59,6 @@ def installation_job(namespace, name, count=1):
 # post-install hooks separately and deletes their Pods as part of the hook policy.
 INSTALL_JOBS = (
     installation_job("prt-openbao", "openbao-authorization-controller"),
-    *(installation_job(namespace, "bao-agent-keys", 2)
-      for namespace in ("prt-envoy", "prt-kaname", "prt-iori")),
 )
 ALPINE_DIGEST = "sha256:d56c381f961d307a21b3ca004cf1e3910f106644aefb1f43e654c8a56c4fd395"
 # The Kind publication and admin commands pin these Kaname subjects and roles.
