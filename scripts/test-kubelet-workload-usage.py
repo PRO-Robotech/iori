@@ -30,6 +30,7 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 AGENT = os.environ.get("VMAGENT_BIN")
 VICTORIA = os.environ.get("VICTORIAMETRICS_BIN")
+QUERY_TEST = os.environ.get("IORI_WORKLOAD_QUERY_TEST_BIN")
 SCRAPE = "iori-kubelet-workload-usage"
 UID = "12345678-abcd-4234-abcd-123456789abc"
 OTHER = "12345678-abcd-4234-abcd-123456789abd"
@@ -344,7 +345,7 @@ class KubeletWorkloadUsageTests(unittest.TestCase):
             job = {"job_name": SCRAPE, "scheme": spec["scheme"], "metrics_path": spec["path"],
                    "follow_redirects": spec["follow_redirects"], "honor_labels": spec["honorLabels"],
                    "honor_timestamps": spec["honorTimestamps"], "sample_limit": spec["sampleLimit"],
-                   "max_scrape_size": spec["max_scrape_size"], "scrape_interval": "1s", "scrape_timeout": "900ms",
+                   "max_scrape_size": spec["max_scrape_size"], "scrape_interval": "6s" if QUERY_TEST else "1s", "scrape_timeout": "900ms",
                    "tls_config": tls, "bearer_token_file": str(token),
                    "kubernetes_sd_configs": [{"role": "node", "api_server": f"https://127.0.0.1:{api}",
                                                "tls_config": tls, "bearer_token_file": str(token)}],
@@ -367,7 +368,7 @@ class KubeletWorkloadUsageTests(unittest.TestCase):
                                        f"-remoteWrite.url=http://127.0.0.1:{storage}/api/v1/write", "-remoteWrite.tmpDataPath=queue",
                                        "-memory.allowedBytes=80MiB", "-remoteWrite.flushInterval=1s")
             rows, up = [], {}
-            for _ in range(40):
+            for _ in range(80 if QUERY_TEST else 40):
                 if vm.poll() is not None or daemon.poll() is not None:
                     break
                 try:
@@ -415,6 +416,11 @@ class KubeletWorkloadUsageTests(unittest.TestCase):
             self.assertEqual(len(steps), 1)
             self.assertGreater(steps.pop(), 0)
             self.assertTrue(hits and set(hits) == {("127.0.0.2", "/metrics/cadvisor", True)})
+            if QUERY_TEST:
+                subprocess.run([QUERY_TEST, "-test.run=^TestNativeCADvisorIOThroughQueryOwner$", "-test.v"], cwd=work,
+                               env={**os.environ, "IORI_TEST_WORKLOAD_VICTORIA_LISTENER": f"127.0.0.1:{storage}",
+                                    "IORI_TEST_WORKLOAD_SAMPLE_FROM": str(first), "IORI_TEST_WORKLOAD_SAMPLE_THROUGH": str(last)},
+                               check=True, timeout=10)
 
 
 if __name__ == "__main__":

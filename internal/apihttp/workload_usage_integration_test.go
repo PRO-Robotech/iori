@@ -87,9 +87,13 @@ func TestWorkloadUsageLifecycle(t *testing.T) {
 		if revokeDuringRead.Load() {
 			auth.lateIdentityRefusal.Store(true)
 		}
-		return map[string]workloadusage.PodMeasurement{pod: {
+		point := workloadusage.PodMeasurement{
 			CPUMillicores: 120, MemoryBytes: 64 << 20, From: q.Start, Through: q.End,
-		}}, nil
+		}
+		if q.IncludeIO {
+			point.Network = &workloadusage.NetworkRates{Receive: 3, Transmit: 0}
+		}
+		return map[string]workloadusage.PodMeasurement{pod: point}, nil
 	}), "test-cluster")
 	if err != nil {
 		t.Fatal(err)
@@ -157,9 +161,35 @@ func TestWorkloadUsageLifecycle(t *testing.T) {
 	readUsage(contract.AwaitingOwner)
 	end = time.Now().UTC().Truncate(time.Millisecond)
 	submit(2, end, pod)
-	verified := readUsage(contract.Available).Components[0].Usage
+	plain := readUsage(contract.Available).Components[0]
+	verified := plain.Usage
 	if verified == nil || *verified.CPUMillicores != 120 || *verified.MemoryWorkingSetBytes != 64<<20 || verified.PodCount != 1 || reads.Load() != 1 {
 		t.Fatalf("unexpected workload measurements: %+v (%d reads)", verified, reads.Load())
+	}
+	if plain.Network != nil || plain.BlockIO != nil {
+		t.Fatal("the original resource view acquired unrequested I/O fields")
+	}
+	ioreq, err := http.NewRequestWithContext(ctx, http.MethodGet, server.URL+resourcePath, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ioreq.Header.Set("Authorization", "Bearer "+fixtureToken)
+	ioreq.Header.Set("Prefer", contract.IOPreference)
+	ioresp, err := server.Client().Do(ioreq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var extended contract.Snapshot
+	err = json.NewDecoder(ioresp.Body).Decode(&extended)
+	ioresp.Body.Close()
+	if err != nil || ioresp.StatusCode != http.StatusOK || ioresp.Header.Get("Preference-Applied") != contract.IOPreference ||
+		!extended.Valid(fixtureEnvironment) || len(extended.Components) != 1 {
+		t.Fatalf("unexpected negotiated response: %d, %+v, %v", ioresp.StatusCode, extended, err)
+	}
+	component := extended.Components[0]
+	if component.Network == nil || component.Network.Status != contract.Available || *component.Network.ReceiveBytesPerSecond != 3 ||
+		*component.Network.TransmitBytesPerSecond != 0 || component.BlockIO == nil || component.BlockIO.Status != contract.NoSamples {
+		t.Fatalf("I/O measurements and their independent status: %+v", component)
 	}
 	status := request(http.MethodGet, statusPath, "", "")
 	if status.status != http.StatusOK || strings.Contains(string(status.body), pod) {
@@ -176,7 +206,7 @@ func TestWorkloadUsageLifecycle(t *testing.T) {
 	auth.lateIdentityRefusal.Store(false)
 	submit(3, time.Now().UTC().Truncate(time.Millisecond), "12345678-abcd-4234-abcd-123456789abd")
 	readUsage(contract.OwnerChanged)
-	if reads.Load() != 2 {
+	if reads.Load() != 3 {
 		t.Fatal("a replaced Pod UID reached the metrics backend without two proofs")
 	}
 }

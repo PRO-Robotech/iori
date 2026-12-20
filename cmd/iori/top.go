@@ -104,7 +104,7 @@ func runTop(ctx context.Context, c *ioriclient.Client, cmd command, stdout, stde
 		return runTopDatabase(ctx, c, cmd, stdout, stderr)
 	}
 	if cmd.resources {
-		snapshot, meta, err := c.ReadWorkloadUsage(ctx, cmd.envID)
+		snapshot, meta, err := c.ReadWorkloadUsageWithIO(ctx, cmd.envID)
 		if err != nil {
 			writeRequestError(stderr, meta, err)
 			if ioriclient.ExitCode(err) == 5 {

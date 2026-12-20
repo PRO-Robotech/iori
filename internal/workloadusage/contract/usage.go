@@ -16,6 +16,7 @@ import (
 const (
 	MaxComponents = 32
 	Freshness     = 120 * time.Second
+	IOPreference  = "include=io"
 
 	Available       = "available"
 	Unassigned      = "unassigned"
@@ -26,6 +27,7 @@ const (
 	SourceDisabled  = "source_not_configured"
 	Suspended       = "suspended"
 	UnsupportedKind = "unsupported_kind"
+	NotReported     = "not_reported"
 )
 
 type Address struct {
@@ -68,12 +70,14 @@ type Snapshot struct {
 }
 
 type Component struct {
-	ID         string       `json:"componentId"`
-	Kind       string       `json:"kind"`
-	State      string       `json:"state"`
-	Status     string       `json:"usageStatus"`
-	ObservedAt *time.Time   `json:"observedAt,omitempty"`
-	Usage      *Measurement `json:"usage,omitempty"`
+	ID         string        `json:"componentId"`
+	Kind       string        `json:"kind"`
+	State      string        `json:"state"`
+	Status     string        `json:"usageStatus"`
+	ObservedAt *time.Time    `json:"observedAt,omitempty"`
+	Usage      *Measurement  `json:"usage,omitempty"`
+	Network    *NetworkUsage `json:"networkUsage,omitempty"`
+	BlockIO    *BlockIOUsage `json:"blockIoUsage,omitempty"`
 }
 
 type Measurement struct {
@@ -82,6 +86,18 @@ type Measurement struct {
 	PodCount              int       `json:"podCount"`
 	SampledFrom           time.Time `json:"sampledFrom"`
 	SampledThrough        time.Time `json:"sampledThrough"`
+}
+
+type NetworkUsage struct {
+	Status                 string   `json:"status"`
+	ReceiveBytesPerSecond  *float64 `json:"receiveBytesPerSecond,omitempty"`
+	TransmitBytesPerSecond *float64 `json:"transmitBytesPerSecond,omitempty"`
+}
+
+type BlockIOUsage struct {
+	Status              string   `json:"status"`
+	ReadBytesPerSecond  *float64 `json:"readBytesPerSecond,omitempty"`
+	WriteBytesPerSecond *float64 `json:"writeBytesPerSecond,omitempty"`
 }
 
 func (s Snapshot) Valid(environmentID string) bool {
@@ -108,6 +124,10 @@ func validComponent(row Component, at time.Time) bool {
 		(row.ObservedAt != nil && (row.ObservedAt.IsZero() || row.ObservedAt.After(at))) {
 		return false
 	}
+	if row.Network != nil && !validIORate(row.Network.Status, row.Network.ReceiveBytesPerSecond, row.Network.TransmitBytesPerSecond, row) ||
+		row.BlockIO != nil && !validIORate(row.BlockIO.Status, row.BlockIO.ReadBytesPerSecond, row.BlockIO.WriteBytesPerSecond, row) {
+		return false
+	}
 	switch row.Status {
 	case Available:
 		value := row.Usage
@@ -122,4 +142,19 @@ func validComponent(row Component, at time.Time) bool {
 	default:
 		return false
 	}
+}
+
+func validIORate(status string, first, second *float64, row Component) bool {
+	switch status {
+	case Available:
+		return row.Status == Available && nonnegativeRate(first) && nonnegativeRate(second)
+	case NoSamples, SourceOffline, SourceDisabled, NotReported:
+		return first == nil && second == nil
+	default:
+		return false
+	}
+}
+
+func nonnegativeRate(rate *float64) bool {
+	return rate != nil && *rate >= 0 && !math.IsInf(*rate, 0)
 }

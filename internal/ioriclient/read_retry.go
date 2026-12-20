@@ -14,6 +14,7 @@ import (
 type readRetryPolicy struct {
 	enrollmentSubject string
 	vaultMetadata     bool
+	preference        string
 }
 
 // readWithRetry shares one deadline and attempt budget across quota and
@@ -24,7 +25,7 @@ func (c *Client) readWithRetry(ctx context.Context, path string, query url.Value
 	defer cancel()
 	delays := [...]time.Duration{200 * time.Millisecond, 600 * time.Millisecond}
 	for attempt := 0; ; attempt++ {
-		raw, meta, err := c.doRequest(ctx, http.MethodGet, path, query, nil, "", nil, policy.enrollmentSubject)
+		raw, meta, err := c.doRequestWithPreference(ctx, http.MethodGet, path, query, nil, "", nil, policy.enrollmentSubject, policy.preference)
 		var remote *APIError
 		if err == nil || attempt == len(delays) || !errors.As(err, &remote) ||
 			!remote.Retryable || remote.NextAction != "retry_same_request" {

@@ -11,6 +11,7 @@ import (
 	"google.golang.org/grpc/codes"
 
 	"github.com/PRO-Robotech/iori/internal/apierror"
+	"github.com/PRO-Robotech/iori/internal/workloadusage/contract"
 )
 
 const workloadUsageOperation = "WorkloadUsage_Read"
@@ -23,10 +24,16 @@ func (e *edge) serveWorkloadUsage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := workloadUsagePath.FindStringSubmatch(r.URL.Path)[1]
-	view, err := e.observability.ReadWorkloadUsage(r.Context(), id)
+	prefer := r.Header.Values("Prefer")
+	includeIO := len(prefer) == 1 && prefer[0] == contract.IOPreference
+	view, err := e.observability.ReadWorkloadUsage(r.Context(), id, includeIO)
 	if err != nil {
 		writeError(w, err)
 		return
+	}
+	w.Header().Add("Vary", "Prefer")
+	if includeIO {
+		w.Header().Set("Preference-Applied", contract.IOPreference)
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(view)

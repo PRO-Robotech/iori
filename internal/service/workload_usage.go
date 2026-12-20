@@ -41,7 +41,7 @@ func (s *Service) WithWorkloadUsage(repo WorkloadUsageRepository, reader Workloa
 	return &enabled, nil
 }
 
-func (s *Service) ReadWorkloadUsage(ctx context.Context, id string) (contract.Snapshot, error) {
+func (s *Service) ReadWorkloadUsage(ctx context.Context, id string, includeIO bool) (contract.Snapshot, error) {
 	if !s.StatusEnabled() {
 		return contract.Snapshot{}, apierror.NotFound()
 	}
@@ -57,7 +57,7 @@ func (s *Service) ReadWorkloadUsage(ctx context.Context, id string) (contract.Sn
 		return contract.Snapshot{}, err
 	}
 
-	snapshot, proofDeadline, readErr := s.readWorkloadUsage(ctx, address)
+	snapshot, proofDeadline, readErr := s.readWorkloadUsage(ctx, address, includeIO)
 	if err := s.recheckPlannedEnvironment(ctx, caller, address, readRevisionStatus, readEnvironment); err != nil {
 		return contract.Snapshot{}, err
 	}
@@ -79,7 +79,7 @@ func (s *Service) ReadWorkloadUsage(ctx context.Context, id string) (contract.Sn
 
 // readWorkloadUsage returns an expiry for any result that queried live usage.
 // Both ownership reports must still be fresh after rechecking user access.
-func (s *Service) readWorkloadUsage(ctx context.Context, address store.Address) (contract.Snapshot, time.Time, error) {
+func (s *Service) readWorkloadUsage(ctx context.Context, address store.Address, includeIO bool) (contract.Snapshot, time.Time, error) {
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	source := s.workloadUsage
 	read := func() (store.RevisionStatusState, error) {
@@ -153,12 +153,20 @@ func (s *Service) readWorkloadUsage(ctx context.Context, address store.Address) 
 		case active != nil && plan != "usable":
 			row.Status = contract.OwnerChanged
 		}
+		if includeIO {
+			status := contract.NoSamples
+			if source == nil {
+				status = contract.SourceDisabled
+			}
+			row.Network = &contract.NetworkUsage{Status: status}
+			row.BlockIO = &contract.BlockIOUsage{Status: status}
+		}
 		view.Components = append(view.Components, row)
 	}
 	slices.SortFunc(view.Components, func(a, b contract.Component) int { return strings.Compare(a.ID, b.ID) })
 	var proofDeadline time.Time
 	if source != nil && fresh && plan == "usable" && status.GetContradictingObservation() == nil && state.Usage != nil {
-		queried, err := source.measure(ctx, &view, state)
+		queried, err := source.measure(ctx, &view, state, includeIO)
 		if err != nil {
 			return contract.Snapshot{}, time.Time{}, err
 		}
@@ -186,7 +194,7 @@ func (s *Service) readWorkloadUsage(ctx context.Context, address store.Address) 
 	return view, proofDeadline, nil
 }
 
-func (source *workloadUsage) measure(ctx context.Context, view *contract.Snapshot, state store.RevisionStatusState) (bool, error) {
+func (source *workloadUsage) measure(ctx context.Context, view *contract.Snapshot, state store.RevisionStatusState, includeIO bool) (bool, error) {
 	last, earlier := state.Last, state.Usage.Previous
 	if earlier == nil || last == nil || state.Target == nil || earlier.ObservedAt.Before(state.Target.CreatedAt) ||
 		!view.EvaluatedAt.Before(earlier.ObservedAt.Add(contract.Freshness)) || !earlier.ObservedAt.Before(last.ObservedAt) ||
@@ -202,7 +210,7 @@ func (source *workloadUsage) measure(ctx context.Context, view *contract.Snapsho
 	if err != nil {
 		return false, err
 	}
-	q := workloadusage.Selection{ClusterID: source.cluster, Start: earlier.ObservedAt, End: last.ObservedAt}
+	q := workloadusage.Selection{ClusterID: source.cluster, Start: earlier.ObservedAt, End: last.ObservedAt, IncludeIO: includeIO}
 	for i := range view.Components {
 		row := &view.Components[i]
 		if row.State != "ready" || row.Status != contract.AwaitingOwner {
@@ -236,10 +244,17 @@ func (source *workloadUsage) measure(ctx context.Context, view *contract.Snapsho
 		}
 		if readErr != nil {
 			row.Status = contract.SourceOffline
+			if includeIO {
+				row.Network.Status, row.BlockIO.Status = contract.SourceOffline, contract.SourceOffline
+			}
 			continue
 		}
-		if measurement := summarizeUsage(points, current[row.ID].PodUIDs, q, view.EvaluatedAt); measurement != nil {
+		pods := current[row.ID].PodUIDs
+		if measurement := summarizeUsage(points, pods, q, view.EvaluatedAt); measurement != nil {
 			row.Status, row.Usage = contract.Available, measurement
+			if includeIO {
+				row.Network, row.BlockIO = summarizeWorkloadIO(points, pods)
+			}
 		}
 	}
 	return true, nil
@@ -291,4 +306,36 @@ func summarizeUsage(points map[string]workloadusage.PodMeasurement, pods []strin
 	}
 	return &contract.Measurement{CPUMillicores: &cpu, MemoryWorkingSetBytes: &memory, PodCount: len(pods),
 		SampledFrom: first, SampledThrough: last}
+}
+
+func summarizeWorkloadIO(points map[string]workloadusage.PodMeasurement, pods []string) (*contract.NetworkUsage, *contract.BlockIOUsage) {
+	status := contract.NoSamples
+	var network workloadusage.NetworkRates
+	var block workloadusage.BlockIORates
+	var networkCount, blockCount int
+	for _, uid := range pods {
+		point := points[uid]
+		if point.IOStatus == contract.SourceDisabled || point.IOStatus == contract.SourceOffline {
+			status = point.IOStatus
+		}
+		if point.Network != nil {
+			network.Receive += point.Network.Receive
+			network.Transmit += point.Network.Transmit
+			networkCount++
+		}
+		if point.BlockIO != nil {
+			block.Read += point.BlockIO.Read
+			block.Write += point.BlockIO.Write
+			blockCount++
+		}
+	}
+	netUsage := &contract.NetworkUsage{Status: status}
+	blockUsage := &contract.BlockIOUsage{Status: status}
+	if networkCount == len(pods) && networkCount != 0 {
+		netUsage.Status, netUsage.ReceiveBytesPerSecond, netUsage.TransmitBytesPerSecond = contract.Available, &network.Receive, &network.Transmit
+	}
+	if blockCount == len(pods) && blockCount != 0 {
+		blockUsage.Status, blockUsage.ReadBytesPerSecond, blockUsage.WriteBytesPerSecond = contract.Available, &block.Read, &block.Write
+	}
+	return netUsage, blockUsage
 }

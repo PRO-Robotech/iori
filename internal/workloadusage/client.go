@@ -49,21 +49,72 @@ type PodMeasurement struct {
 	CPUMillicores float64
 	MemoryBytes   uint64
 	From, Through time.Time
+	Network       *NetworkRates
+	BlockIO       *BlockIORates
+	IOStatus      string
+
+	cadvisor      cadvisorIdentity
+	cadvisorStart float64
 }
+
+type NetworkRates struct{ Receive, Transmit float64 }
+
+type BlockIORates struct{ Read, Write float64 }
 
 func (c *Client) Read(ctx context.Context, q Selection) (map[string]PodMeasurement, error) {
 	q.source = c.source
 	if !q.Valid(time.Now()) {
 		return nil, ErrUnavailable
 	}
+	requestIO := q.IncludeIO
+	q.IncludeIO = false
+	type export struct {
+		body []byte
+		err  error
+	}
+	var ioExport chan export
+	if requestIO && c.source == SourceCADvisor {
+		// Keep the optional export within its own response limit, while sharing
+		// the end time and the request deadline with the CPU and memory export.
+		ioContext, cancel := context.WithCancel(ctx)
+		defer cancel()
+		ioQuery := q
+		ioQuery.IncludeIO = true
+		ioExport = make(chan export, 1)
+		go func() {
+			body, err := c.transport.PostForm(ioContext, ioQuery.form(), nil)
+			ioExport <- export{body, err}
+		}()
+	}
 	raw, err := c.transport.PostForm(ctx, q.form(), nil)
 	if err != nil {
 		return nil, ErrUnavailable
 	}
+	var points map[string]PodMeasurement
 	if c.source == SourceCADvisor {
-		return readCADvisorSamples(raw, q)
+		points, err = readCADvisorSamples(raw, q)
+	} else {
+		points, err = readSamples(raw, q)
 	}
-	return readSamples(raw, q)
+	if err != nil || !requestIO || len(points) == 0 {
+		return points, err
+	}
+	status := contract.SourceDisabled
+	if ioExport != nil {
+		status = contract.SourceOffline
+		select {
+		case result := <-ioExport:
+			if result.err == nil && readCADvisorIO(result.body, q, points) == nil {
+				return points, nil
+			}
+		case <-ctx.Done():
+		}
+	}
+	for uid, point := range points {
+		point.IOStatus = status
+		points[uid] = point
+	}
+	return points, nil
 }
 
 type exportSeries struct {

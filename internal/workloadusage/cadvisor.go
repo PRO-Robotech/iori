@@ -144,5 +144,6 @@ func (pod *cadvisorSamples) measurement(end time.Time) (PodMeasurement, bool) {
 	return PodMeasurement{
 		CPUMillicores: (pod.cpu[last] - pod.cpu[previous]) * 1e6 / float64(gap), MemoryBytes: uint64(memory),
 		From: time.UnixMilli(previous).UTC(), Through: time.UnixMilli(last).UTC(),
+		cadvisor: pod.cadvisorIdentity, cadvisorStart: start,
 	}, true
 }

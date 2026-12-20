@@ -266,6 +266,13 @@ type requestCredential struct {
 func (c *Client) doRequest(
 	ctx context.Context, method, path string, query url.Values, input []byte, key string, supplemental *requestCredential, expectedSubjectID string,
 ) ([]byte, ResponseMeta, error) {
+	return c.doRequestWithPreference(ctx, method, path, query, input, key, supplemental, expectedSubjectID, "")
+}
+
+func (c *Client) doRequestWithPreference(
+	ctx context.Context, method, path string, query url.Values, input []byte, key string, supplemental *requestCredential,
+	expectedSubjectID, preference string,
+) ([]byte, ResponseMeta, error) {
 	ctx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
 	if err := ctx.Err(); err != nil {
@@ -311,6 +318,9 @@ func (c *Client) doRequest(
 		req.Header.Set(supplemental.header, "Bearer "+supplementalBearer)
 	}
 	req.Header.Set("Accept", "application/json")
+	if preference != "" {
+		req.Header.Set("Prefer", preference)
+	}
 	if input != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}

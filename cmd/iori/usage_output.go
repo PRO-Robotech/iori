@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"slices"
 	"strconv"
 	"time"
 
@@ -25,6 +26,10 @@ func writeWorkloadUsage(out io.Writer, format string, view contract.Snapshot) er
 		return err
 	}
 	table := resourceTable{header: []string{"COMPONENT", "KIND", "STATE", "CPU (m)", "MEMORY (MiB)", "SAMPLED THROUGH (UTC)", "USAGE"}}
+	showIO := slices.ContainsFunc(view.Components, func(row contract.Component) bool { return row.Network != nil || row.BlockIO != nil })
+	if showIO {
+		table.header = append(table.header, "NETWORK RX/TX (B/s)", "BLOCK I/O R/W (B/s)")
+	}
 	if format == "wide" {
 		table.header = append(table.header, "PODS", "SAMPLED FROM (UTC)")
 	}
@@ -37,12 +42,37 @@ func writeWorkloadUsage(out io.Writer, format string, view contract.Snapshot) er
 			row[5] = usage.SampledThrough.UTC().Format(time.RFC3339)
 			pods, from = strconv.Itoa(usage.PodCount), usage.SampledFrom.UTC().Format(time.RFC3339)
 		}
+		if showIO {
+			network, block := "not reported", "not reported"
+			if usage := component.Network; usage != nil {
+				network = workloadIORates(usage.Status, usage.ReceiveBytesPerSecond, usage.TransmitBytesPerSecond)
+			}
+			if usage := component.BlockIO; usage != nil {
+				block = workloadIORates(usage.Status, usage.ReadBytesPerSecond, usage.WriteBytesPerSecond)
+			}
+			row = append(row, network, block)
+		}
 		if format == "wide" {
 			row = append(row, pods, from)
 		}
 		table.add(row...)
 	}
 	return table.write(out, format)
+}
+
+func workloadIORates(status string, first, second *float64) string {
+	switch status {
+	case contract.Available:
+		return strconv.FormatFloat(*first, 'g', 5, 64) + " / " + strconv.FormatFloat(*second, 'g', 5, 64)
+	case contract.NoSamples:
+		return "samples missing"
+	case contract.SourceDisabled:
+		return "not configured"
+	case contract.SourceOffline:
+		return "source unavailable"
+	default:
+		return "not reported"
+	}
 }
 
 func workloadUsageGuidance(status string) string {

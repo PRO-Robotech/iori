@@ -71,6 +71,17 @@ func TestCADvisorRequestHasOnlyFixedNativeExportSelectors(t *testing.T) {
 	if !ok || got.Get("match[]") != want || len(got) != 3 {
 		t.Fatalf("unexpected native export query: %s", got.Encode())
 	}
+	q.IncludeIO = true
+	ioForm := q.form()
+	got, ok = VictoriaForm(ioForm, q.ClusterID, now)
+	want = `{__name__=~"` + cadvisorDiskRead + "|" + cadvisorDiskWrite + "|" + cadvisorNetworkRx + "|" + cadvisorNetworkTx + "|" + cadvisorSandboxStart + `",cluster_id="test-cluster",pod_uid=~"` + uidA + `"}`
+	if !ok || got.Get("match[]") != want || len(got) != 3 {
+		t.Fatalf("unexpected I/O export query: %s", got.Encode())
+	}
+	ioForm.Del("source")
+	if _, ok := VictoriaForm(ioForm, q.ClusterID, now); ok {
+		t.Fatal("legacy source accepted an I/O export")
+	}
 	form.Set("source", `cadvisor"}{__name__!=""}`)
 	if _, ok := VictoriaForm(form, q.ClusterID, now); ok {
 		t.Fatal("source field changed the fixed export selector")

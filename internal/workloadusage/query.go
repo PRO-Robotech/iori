@@ -33,6 +33,7 @@ type Selection struct {
 	PodUIDs   []string
 	Start     time.Time
 	End       time.Time
+	IncludeIO bool
 	source    Source
 }
 
@@ -71,6 +72,9 @@ func (q Selection) form() url.Values {
 	if q.source != SourceCgroup {
 		form.Set("source", string(q.source))
 	}
+	if q.IncludeIO {
+		form.Set("samples", "io")
+	}
 	return form
 }
 
@@ -80,8 +84,10 @@ func VictoriaForm(form url.Values, clusterID string, now time.Time) (url.Values,
 	start, startErr := strconv.ParseInt(form.Get("start"), 10, 64)
 	end, endErr := strconv.ParseInt(form.Get("end"), 10, 64)
 	q := Selection{ClusterID: form.Get("cluster"), PodUIDs: form["pod"],
-		Start: time.UnixMilli(start), End: time.UnixMilli(end), source: Source(form.Get("source"))}
-	if startErr != nil || endErr != nil || q.ClusterID != clusterID || !q.Valid(now) || q.form().Encode() != form.Encode() {
+		Start: time.UnixMilli(start), End: time.UnixMilli(end),
+		IncludeIO: form.Get("samples") == "io", source: Source(form.Get("source"))}
+	if startErr != nil || endErr != nil || q.ClusterID != clusterID || !q.Valid(now) || q.form().Encode() != form.Encode() ||
+		q.IncludeIO && q.source != SourceCADvisor {
 		return nil, false
 	}
 	// Both UID alternatives and the cluster label have already passed their
@@ -89,6 +95,9 @@ func VictoriaForm(form url.Values, clusterID string, now time.Time) (url.Values,
 	names := CPUCounter + "|" + Memory
 	if q.source == SourceCADvisor {
 		names = cadvisorCPU + "|" + cadvisorMemory + "|" + cadvisorStart
+	}
+	if q.IncludeIO {
+		names = cadvisorDiskRead + "|" + cadvisorDiskWrite + "|" + cadvisorNetworkRx + "|" + cadvisorNetworkTx + "|" + cadvisorSandboxStart
 	}
 	selector := `{__name__=~"` + names + `",cluster_id=` + strconv.Quote(q.ClusterID) +
 		`,pod_uid=~"` + strings.Join(q.PodUIDs, "|") + `"}`

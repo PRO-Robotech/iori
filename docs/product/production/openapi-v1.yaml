@@ -1200,12 +1200,14 @@ paths:
   /environments/{environment_id}/resources:
     get:
       operationId: WorkloadUsage_Read
-      summary: Прочитать потребление CPU и памяти компонентов текущей ревизии
+      summary: Прочитать потребление ресурсов компонентов текущей ревизии
       description: >
-        Сопоставляет исходные замеры cgroup v2 с одинаковыми наборами Pod UID
+        Сопоставляет исходные замеры с одинаковыми наборами Pod UID
         из двух последовательных подтверждённых отчётов текущего назначения.
-        Пустые или несогласованные замеры отражаются в usageStatus.
-        Идентификаторы Pod и источников в ответ не передаются.
+        Prefer с include=io добавляет независимые состояния сети и блочного ввода-вывода.
+        Скорости передаются парами в байтах в секунду и требуют двух согласованных
+        замеров для каждого Pod в том же окне, что и CPU. Пустые или несогласованные
+        замеры отражаются в статусах. Ответ содержит только итоговые значения компонентов.
       x-iori-http-only: true
       x-kaname-action: readRevisionStatus
       x-kaname-permission: iori.environments.getRevisionStatus
@@ -1213,6 +1215,10 @@ paths:
       x-authz-lane: scope_filtered
       parameters:
       - $ref: '#/components/parameters/environment_id'
+      - name: Prefer
+        in: header
+        description: Запросить состояния и подтверждённые скорости сети и блочного ввода-вывода.
+        schema: {type: string, const: include=io}
       responses:
         '200':
           description: Состояние компонентов и выборка потребления для текущей ревизии.
@@ -1221,6 +1227,9 @@ paths:
               $ref: '#/components/headers/RequestId'
             Cache-Control:
               $ref: '#/components/headers/NoStore'
+            Preference-Applied:
+              description: Применённое расширение ответа.
+              schema: {type: string, const: include=io}
           content:
             application/json:
               schema:
@@ -2876,6 +2885,10 @@ components:
                   podCount: {type: integer, minimum: 1, maximum: 50}
                   sampledFrom: {type: string, format: date-time}
                   sampledThrough: {type: string, format: date-time}
+              networkUsage:
+                $ref: '#/components/schemas/WorkloadNetworkUsage'
+              blockIoUsage:
+                $ref: '#/components/schemas/WorkloadBlockIOUsage'
             if:
               properties:
                 usageStatus: {const: available}
@@ -2884,6 +2897,59 @@ components:
             else:
               not:
                 required: [usage]
+              properties:
+                networkUsage:
+                  properties:
+                    status: {not: {const: available}}
+                blockIoUsage:
+                  properties:
+                    status: {not: {const: available}}
+    WorkloadNetworkUsage:
+      type: object
+      additionalProperties: false
+      required: [status]
+      properties:
+        status:
+          type: string
+          enum: [available, samples_missing, source_unavailable, source_not_configured, not_reported]
+        receiveBytesPerSecond: {type: number, minimum: 0}
+        transmitBytesPerSecond: {type: number, minimum: 0}
+      if:
+        properties:
+          status: {enum: [available]}
+      then:
+        required: [receiveBytesPerSecond, transmitBytesPerSecond]
+      else:
+        not:
+          anyOf:
+          - required: [receiveBytesPerSecond]
+          - required: [transmitBytesPerSecond]
+    WorkloadBlockIOUsage:
+      type: object
+      additionalProperties: false
+      required: [status]
+      properties:
+        status:
+          type: string
+          enum: [available, samples_missing, source_unavailable, source_not_configured, not_reported]
+        readBytesPerSecond:
+          type: number
+          minimum: 0
+          description: Скорость чтения с блочного устройства.
+        writeBytesPerSecond:
+          type: number
+          minimum: 0
+          description: Скорость записи на блочное устройство.
+      if:
+        properties:
+          status: {enum: [available]}
+      then:
+        required: [readBytesPerSecond, writeBytesPerSecond]
+      else:
+        not:
+          anyOf:
+          - required: [readBytesPerSecond]
+          - required: [writeBytesPerSecond]
     EnvironmentAddress:
       type: object
       additionalProperties: false
