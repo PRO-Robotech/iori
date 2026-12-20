@@ -196,13 +196,20 @@
 {{- end -}}
 {{- $directory := get $config "databaseOrderDirectory" | default dict -}}
 {{- $report := hasKey $directory "enrollmentReport" -}}
+{{- $kubernetesReport := false -}}
 {{- if $report -}}
   {{- $expected := dict "openBaoProfileFile" (printf "%s/openbao-profile.json" $kubeMount) -}}
+  {{- $kubernetesReport = and (kindIs "map" $directory.publicationPeer)
+           (eq (toJson $directory.publicationPeer.useActiveAssignment) "true")
+           (not (hasKey $directory.publicationPeer "address"))
+           (eq (toJson $directory.enrollmentReport) (toJson (merge (dict "enrollmentVersion" 2) $expected))) -}}
+  {{- $certificateReport := or (deepEqual $directory.enrollmentReport $expected)
+           (eq (toJson $directory.enrollmentReport) (toJson (merge (dict "enrollmentVersion" 1) $expected))) -}}
   {{- if not (and $databaseOfferReader $strictKind (include "iori.kindUnifiedWALInstallation" .)
                 .Values.vaultProjection.enabled .Values.api.baoCertificates.enabled
                 (dig "cliLogin" "enabled" false .Values.api)
                 (kindIs "map" $directory.publicationPeer) (not (empty $directory.publicationPeer))
-                (deepEqual $directory.enrollmentReport $expected)) -}}
+                (or $kubernetesReport $certificateReport)) -}}
     {{- fail "database enrollment requires the installed registry, publication peer and projected OpenBao authorization profile" -}}
   {{- end -}}
 {{- end -}}
@@ -789,7 +796,9 @@ spec:
                   name: openbao-iori-projection-cert-profile
                   optional: true
                   items: [{key: profile.json, path: openbao-profile.json}]
+              {{- if not $kubernetesReport }}
               {{- include "iori.caBundleSources" (dict "d5-binding-client.ca.crt" "d5-binding-client.ca.crt") | fromJsonArray | toYaml | nindent 14 }}
+              {{- end }}
               {{- end }}
               {{- if $installationKubeAudience }}
               {{- range $path := list "identity-token" "deployment-token" "effect-token" }}

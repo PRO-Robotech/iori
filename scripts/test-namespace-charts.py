@@ -1149,7 +1149,20 @@ class NamespaceChartTests(unittest.TestCase):
                                      "items": [{"key": "ca.crt", "path": "d5-binding-client.ca.crt"}]}}, sources)
         self.assertFalse(any("secret" in entry for entry in sources))
         self.assertEqual(sum(json.dumps(doc).count(audience) for doc in docs.values()), 1)
+        kubernetes = profile | {"enrollmentVersion": 2}
+        docs = render({"publicationPeer": peer, "enrollmentReport": kubernetes})
+        pod = docs["Deployment", "iori-controller"]["spec"]["template"]["spec"]
+        volume, = [v for v in pod["volumes"] if v["name"] == "controller-kubernetes"]
+        sources = volume["projected"]["sources"]
+        self.assertNotIn("d5-binding-client", json.dumps(sources))
+        self.assertEqual(json.dumps(sources).count(audience), 1)
+        self.assertIn("openbao-profile.json", json.dumps(sources))
+        self.assertFalse(any("secret" in entry for entry in sources))
         for change in ({"enrollmentReport": profile},
+                       {"publicationPeer": peer | {"useActiveAssignment": False}, "enrollmentReport": kubernetes},
+                       {"publicationPeer": peer | {"address": {}}, "enrollmentReport": kubernetes},
+                       {"publicationPeer": peer, "enrollmentReport": profile | {"enrollmentVersion": 3}},
+                       {"publicationPeer": peer, "enrollmentReport": profile | {"enrollmentVersion": "2"}},
                        {"publicationPeer": peer, "enrollmentReport": {"openBaoProfileFile": "/tmp/profile.json"}},
                        {"publicationPeer": peer, "enrollmentReport": profile | {"spkiSha256": "a" * 64}}):
             with self.subTest(change=change):

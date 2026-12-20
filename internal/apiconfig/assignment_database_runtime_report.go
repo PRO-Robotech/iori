@@ -9,9 +9,11 @@ import (
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/dborderbridge"
+	"github.com/PRO-Robotech/iori/internal/dbordereffect"
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/kindidentity"
+	"github.com/PRO-Robotech/iori/internal/spec"
 )
 
 type assignmentDatabaseRuntimeReport struct {
@@ -78,6 +80,12 @@ func (r assignmentDatabaseRuntimeReport) confirm(ctx context.Context, directory 
 // the separately enrolled writer, audit and credential authorities.
 func (r assignmentDatabaseRuntimeReport) bind(runtime *NativeDatabaseOrderRuntime) error {
 	receipt := r.readback.Receipt
+	if runtime == nil || !r.readback.validIssuer() {
+		return dborderowner.ErrDenied
+	}
+	if digest, err := kindidentity.DatabaseEnrollmentReceiptSHA256(receipt); err != nil || digest != r.receiptDigest {
+		return dborderowner.ErrDenied
+	}
 	bao := &runtime.Owner.OpenBao
 	if !pinAssignmentDatabaseValue(receipt.NamespaceID, &bao.Broker.AuditClock.Source.NamespaceID) ||
 		!pinAssignmentDatabaseValue(receipt.BindingAccessor, &bao.Broker.AuditClock.Source.MountAccessor) ||
@@ -86,6 +94,9 @@ func (r assignmentDatabaseRuntimeReport) bind(runtime *NativeDatabaseOrderRuntim
 		return dborderowner.ErrDenied
 	}
 	if probe := runtime.ProviderProbe; probe != nil && probe.OpenBao.DatabaseEnrollment != nil {
+		if receipt.Version != 1 || len(receipt.Identities) == 0 {
+			return dborderowner.ErrDenied
+		}
 		// The first entry is the provisioner, in the verified receipt's
 		// canonical role order.
 		provisioner := receipt.Identities[0]
@@ -100,5 +111,67 @@ func (r assignmentDatabaseRuntimeReport) bind(runtime *NativeDatabaseOrderRuntim
 		boundProbe.OpenBao.DatabaseEnrollment = &native
 		runtime.ProviderProbe = &boundProbe
 	}
+	return nil
+}
+
+// Kubernetes enrollment confirms the namespace and mounts. The factory must
+// still prove that it can enroll a particular order. Check both authorities
+// against the final bound broker and never extend either observation's TTL.
+func (r assignmentDatabaseRuntimeReport) bindProbe(directory *databaseEnrollmentDirectory,
+	confirmed dborderbridge.ConfirmedScopeEnrollment, runtime *NativeDatabaseOrderRuntime,
+) error {
+	receipt := r.readback.Receipt
+	if receipt.Version != kindidentity.DatabaseEnrollmentKubernetesVersion {
+		return nil
+	}
+	if directory == nil || runtime == nil || runtime.ProviderProbe == nil ||
+		runtime.ProviderProbe.OpenBao.DatabaseEnrollment != nil || runtime.ProviderProbe.OpenBao.ConfirmEnrollment == nil {
+		return dborderowner.ErrDenied
+	}
+	broker := &runtime.Owner.OpenBao.Broker
+	expected := dbordereffect.OpenBaoProviderEnrollmentQuery{
+		Scope: broker.Scope, Class: spec.DatabaseClassPostgresSmall, Audit: broker.AuditClock.Source,
+		VaultPathPrefix: broker.VaultPathPrefix, Generation: runtime.Owner.OpenBao.Enrollment.Generation, ServerSPKI: broker.ServerSPKISHA256,
+	}
+	if expected.Scope != confirmed.Binding.Scope || expected.Scope != receipt.Scope ||
+		expected.Generation != receipt.Generation || expected.ServerSPKI != r.readback.OpenBaoServerSPKISHA256 ||
+		expected.Audit.Vault != broker.Vault || expected.Audit.Vault.Namespace != receipt.Namespace ||
+		expected.Audit.Vault.KVMount != receipt.BindingMount || expected.Audit.NamespaceID != receipt.NamespaceID ||
+		expected.Audit.MountAccessor != receipt.BindingAccessor || expected.VaultPathPrefix != receipt.BindingMount+"/data/orders" {
+		return dborderowner.ErrDenied
+	}
+	probe := *runtime.ProviderProbe
+	authorize := probe.OpenBao.ConfirmEnrollment
+	probe.OpenBao.ConfirmEnrollment = func(ctx context.Context, query dbordereffect.OpenBaoProviderEnrollmentQuery) (dbordereffect.OpenBaoProviderEnrollmentObservation, error) {
+		var none dbordereffect.OpenBaoProviderEnrollmentObservation
+		if query != expected {
+			return none, dborderowner.ErrDenied
+		}
+		current, err := directory.readForWriter(ctx, confirmed)
+		if err != nil {
+			return none, err
+		}
+		if current.receiptDigest != r.receiptDigest || current.readback.OpenBaoServerSPKISHA256 != expected.ServerSPKI {
+			return none, dborderowner.ErrDenied
+		}
+		expires := current.readback.Assignment.ValidUntil
+		ctx, cancel := context.WithDeadline(ctx, expires)
+		defer cancel()
+		started := time.Now()
+		evidence, err := authorize(ctx, query)
+		if err != nil {
+			return none, err
+		}
+		now := time.Now()
+		if ctx.Err() != nil || evidence.Query != expected || evidence.MeasuredAt.Before(started) ||
+			evidence.MeasuredAt.After(now) || !now.Before(evidence.ValidUntil) || !now.Before(expires) {
+			return none, dborderowner.ErrUnavailable
+		}
+		if expires.Before(evidence.ValidUntil) {
+			evidence.ValidUntil = expires
+		}
+		return evidence, nil
+	}
+	runtime.ProviderProbe = &probe
 	return nil
 }

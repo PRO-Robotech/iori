@@ -78,8 +78,20 @@ func TestAssignmentDatabaseEnrollmentReportReloadsProjection(t *testing.T) {
 			cfg.OpenBao.ClientCertificate.Leaf.SerialNumber.Int64() != serial || cfg.TrustAnchors["d5-binding-client.ca.crt"] != string(issuer) {
 			t.Fatal("reader did not load the current OpenBao profile, CA bundle and controller key pair")
 		}
-		if _, err := r.observe(t.Context(), scope, generation); !errors.Is(err, dborderowner.ErrUnavailable) || checks != i+1 {
+		if _, err := r.observe(t.Context(), scope, generation); !errors.Is(err, dborderowner.ErrUnavailable) || checks != i*2+1 {
 			t.Fatalf("reader did not require fresh assignment and WAL confirmation: %v", err)
+		}
+		kubernetes := r
+		kubernetes.version, kubernetes.client, kubernetes.issuerFile = kindidentity.DatabaseEnrollmentKubernetesVersion, MTLS{}, ""
+		if _, err := kubernetes.observe(t.Context(), scope, generation); !errors.Is(err, dborderowner.ErrUnavailable) || checks != i*2+2 {
+			t.Fatalf("Kubernetes reader failed to reach the assignment check without a D5 certificate: %v", err)
+		}
+		if login, err := kubernetes.login(); err != nil || login.ServerSPKISHA256 != pin {
+			t.Fatalf("Kubernetes reader failed to refresh the installation pin: %v", err)
+		}
+		kubernetes.version = 3
+		if _, err := kubernetes.observe(t.Context(), scope, generation); !errors.Is(err, dborderowner.ErrDenied) || checks != i*2+2 {
+			t.Fatal("unknown enrollment version selected a reader")
 		}
 		for _, invalid := range []struct {
 			uri   string

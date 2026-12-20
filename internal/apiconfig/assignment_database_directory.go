@@ -9,6 +9,7 @@ import (
 
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
 	"github.com/PRO-Robotech/iori/internal/fenceproof"
+	"github.com/PRO-Robotech/iori/internal/kindidentity"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/PRO-Robotech/iori/internal/store"
 )
@@ -32,6 +33,7 @@ const databaseEnrollmentReportProfileFile = databaseControllerMount + "openbao-p
 // controller's Kubernetes tokens and public OpenBao trust anchors.
 type assignmentDatabaseEnrollmentReport struct {
 	OpenBaoProfileFile string `json:"openBaoProfileFile"`
+	EnrollmentVersion  int    `json:"enrollmentVersion,omitempty"`
 }
 
 // AssignmentDatabaseAdmissionProviderPeer enrolls a separate client for the
@@ -94,8 +96,20 @@ func (p assignmentDatabaseOrderDirectory) pins() (peer, kube [sha256.Size]byte, 
 		peerErr != nil || kubeErr != nil || peer == ([sha256.Size]byte{}) || kube == ([sha256.Size]byte{}) {
 		err = errors.New("invalid assignment database order directory configuration")
 	}
-	if report := p.EnrollmentReport; report != nil && (p.PublicationPeer == nil || report.OpenBaoProfileFile != databaseEnrollmentReportProfileFile) {
-		err = errors.New("database enrollment reports require a publication peer and the installed OpenBao profile projection")
+	if report := p.EnrollmentReport; report != nil {
+		if p.PublicationPeer == nil || report.OpenBaoProfileFile != databaseEnrollmentReportProfileFile {
+			err = errors.New("database enrollment reports require a publication peer and the installed OpenBao profile projection")
+		} else {
+			switch report.EnrollmentVersion {
+			case 0, 1:
+			case kindidentity.DatabaseEnrollmentKubernetesVersion:
+				if !p.PublicationPeer.UseActiveAssignment || p.PublicationPeer.Address != (fenceproof.Address{}) {
+					err = errors.New("Kubernetes database enrollment requires the active assignment")
+				}
+			default:
+				err = errors.New("unsupported database enrollment version")
+			}
+		}
 	}
 	return peer, kube, err
 }

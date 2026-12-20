@@ -42,6 +42,7 @@ type DatabaseEnrollmentReportObserver func(context.Context, dborderowner.Scope, 
 // Every writer read corroborates a reported pin against the live observer.
 type DatabaseEnrollmentReports struct {
 	installation string
+	version      int
 	observe      DatabaseEnrollmentReportObserver
 	mu           sync.Mutex
 	pins         map[dborderowner.Scope]databaseEnrollmentReportPin
@@ -58,10 +59,17 @@ type databaseEnrollmentReportPin struct {
 }
 
 func NewDatabaseEnrollmentReports(installation string, observe DatabaseEnrollmentReportObserver) (*DatabaseEnrollmentReports, error) {
-	if !jwsv1.ValidID(installation) || observe == nil {
+	return newDatabaseEnrollmentReports(installation, observe, 1)
+}
+
+func newDatabaseEnrollmentReports(installation string, observe DatabaseEnrollmentReportObserver, version int) (*DatabaseEnrollmentReports, error) {
+	if version == 0 {
+		version = 1
+	}
+	if !jwsv1.ValidID(installation) || observe == nil || (version != 1 && version != kindidentity.DatabaseEnrollmentKubernetesVersion) {
 		return nil, dborderowner.ErrInvalid
 	}
-	return &DatabaseEnrollmentReports{installation: installation, observe: observe, pins: make(map[dborderowner.Scope]databaseEnrollmentReportPin)}, nil
+	return &DatabaseEnrollmentReports{installation: installation, version: version, observe: observe, pins: make(map[dborderowner.Scope]databaseEnrollmentReportPin)}, nil
 }
 
 // Report validates a request already authorized by the installation directory.
@@ -78,7 +86,7 @@ func (s *DatabaseEnrollmentReports) Report(ctx context.Context, request kindiden
 		return none, dborderowner.ErrInvalid
 	}
 	scope, generation := request.Receipt.Scope, request.Receipt.Generation
-	if scope.InstallationID != s.installation {
+	if scope.InstallationID != s.installation || request.Version != s.version {
 		return none, dborderowner.ErrDenied
 	}
 	deadline := request.Assignment.ValidUntil
@@ -206,11 +214,10 @@ func (s *DatabaseEnrollmentReports) readCurrent(ctx context.Context, scope dbord
 		return none, zero, dborderowner.ErrUnavailable
 	}
 	if readback.Receipt.Scope != scope || readback.Receipt.Generation != generation ||
-		readback.OpenBaoServerSPKISHA256 == zero || readback.IssuerSPKISHA256 == zero || readback.OpenBaoServerSPKISHA256 == readback.IssuerSPKISHA256 ||
-		readback.Receipt.IssuerSPKI != hex.EncodeToString(readback.IssuerSPKISHA256[:]) {
+		readback.Receipt.Version != s.version || readback.OpenBaoServerSPKISHA256 == zero || !readback.validIssuer() {
 		return none, zero, dborderowner.ErrDenied
 	}
-	readback.Receipt.Identities = slices.Clone(readback.Receipt.Identities)
+	readback = readback.clone()
 	digest, err := kindidentity.DatabaseEnrollmentReceiptSHA256(readback.Receipt)
 	if err != nil {
 		return none, zero, dborderowner.ErrDenied
@@ -224,4 +231,26 @@ func (s *DatabaseEnrollmentReports) readCurrent(ctx context.Context, scope dbord
 func databaseEnrollmentReportAuthorization(fact kindidentity.DatabaseEnrollmentConfirmation) kindidentity.DatabaseEnrollmentConfirmation {
 	fact.ObservedAt, fact.ValidUntil = time.Time{}, time.Time{}
 	return fact
+}
+
+func (r DatabaseEnrollmentReportReadback) validIssuer() bool {
+	var zero [sha256.Size]byte
+	switch r.Receipt.Version {
+	case 1:
+		return r.IssuerSPKISHA256 != zero && r.OpenBaoServerSPKISHA256 != r.IssuerSPKISHA256 &&
+			r.Receipt.IssuerSPKI == hex.EncodeToString(r.IssuerSPKISHA256[:])
+	case kindidentity.DatabaseEnrollmentKubernetesVersion:
+		return r.IssuerSPKISHA256 == zero && r.Receipt.IssuerSPKI == ""
+	default:
+		return false
+	}
+}
+
+func (r DatabaseEnrollmentReportReadback) clone() DatabaseEnrollmentReportReadback {
+	r.Receipt.Identities = slices.Clone(r.Receipt.Identities)
+	if r.Receipt.Kubernetes != nil {
+		roles := *r.Receipt.Kubernetes
+		r.Receipt.Kubernetes = &roles
+	}
+	return r
 }

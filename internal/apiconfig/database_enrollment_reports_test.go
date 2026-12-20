@@ -161,7 +161,7 @@ func databaseEnrollmentReportTestFresh(fact DatabaseEnrollmentReportReadback) Da
 }
 
 func databaseEnrollmentReportTestRequest(fact DatabaseEnrollmentReportReadback) kindidentity.BaoDatabaseEnrollmentReportRequest {
-	return kindidentity.BaoDatabaseEnrollmentReportRequest{Version: 1, Nonce: "8d78bbfb-2615-4845-a8cf-6adf471efa02", Receipt: fact.Receipt,
+	return kindidentity.BaoDatabaseEnrollmentReportRequest{Version: fact.Receipt.Version, Nonce: "8d78bbfb-2615-4845-a8cf-6adf471efa02", Receipt: fact.Receipt,
 		OpenBaoServerSPKISHA256: fact.OpenBaoServerSPKISHA256, Assignment: databaseEnrollmentReportTestFresh(fact).Assignment}
 }
 

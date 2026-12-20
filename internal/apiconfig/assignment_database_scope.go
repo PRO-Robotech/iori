@@ -116,12 +116,11 @@ func (w *loadedAssignmentInstallationWorkload) openDatabaseOrderScope(cfg assign
 			if err != nil {
 				return empty, err
 			}
-			readback := report.readback
+			readback := report.readback.clone()
 			receipt := readback.Receipt
 			if receipt.Namespace != vault.Namespace || receipt.BindingMount != vault.KVMount || receipt.PrimaryMount != preparation.material.Vault.KVMount {
 				return empty, dborderowner.ErrDenied
 			}
-			readback.Receipt.Identities = slices.Clone(readback.Receipt.Identities)
 			input.OpenBao = &readback
 		}
 		runtime, expires, err := w.databaseOrderRuntime(preparing, input)
@@ -136,6 +135,11 @@ func (w *loadedAssignmentInstallationWorkload) openDatabaseOrderScope(cfg assign
 		runtime, err = w.bindAssignmentDatabaseAuthorities(preparing, *registry, binding, runtime)
 		if err != nil {
 			return empty, err
+		}
+		if directory != nil {
+			if err := report.bindProbe(directory, confirmed, &runtime); err != nil {
+				return empty, err
+			}
 		}
 		if leaseLimit.Before(expires) {
 			expires = leaseLimit

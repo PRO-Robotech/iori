@@ -228,7 +228,11 @@ func newReportedAssignmentDatabaseRuntimeFixture(t *testing.T) *reportedAssignme
 			!reflect.DeepEqual(input.OpenBao.Receipt, f.readback.Receipt) || input.OpenBao.OpenBaoServerSPKISHA256 != f.readback.OpenBaoServerSPKISHA256 {
 			t.Fatal("factory did not receive the exact independently confirmed report and SQL enrollment")
 		}
-		input.OpenBao.Receipt.Identities[0].EntityID = "factory-local"
+		if input.OpenBao.Receipt.Kubernetes != nil {
+			input.OpenBao.Receipt.Kubernetes.ObserverRole = "factory-local"
+		} else {
+			input.OpenBao.Receipt.Identities[0].EntityID = "factory-local"
+		}
 		return f.supplied, owner.session.ValidUntil, nil
 	}
 	return f

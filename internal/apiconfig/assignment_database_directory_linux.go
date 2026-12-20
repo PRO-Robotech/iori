@@ -15,6 +15,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/dborderbridge"
 	"github.com/PRO-Robotech/iori/internal/dbordereffect"
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
+	"github.com/PRO-Robotech/iori/internal/kindidentity"
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 )
@@ -41,16 +42,20 @@ func (w *loadedAssignmentInstallationWorkload) openAssignmentDatabaseDirectory(c
 	var reports *DatabaseEnrollmentReports
 	if report := profile.EnrollmentReport; report != nil {
 		if sessions.enrollments == nil || checks.offerProjection.OpenBaoOrigin != databaseOpenBaoOrigin ||
-			!validMaterialPath(cfg.Iori.Connection.TLS.CertificateFile) || !validMaterialPath(cfg.Iori.Connection.TLS.KeyFile) {
+			(report.EnrollmentVersion != kindidentity.DatabaseEnrollmentKubernetesVersion &&
+				(!validMaterialPath(cfg.Iori.Connection.TLS.CertificateFile) || !validMaterialPath(cfg.Iori.Connection.TLS.KeyFile))) {
 			return nil, errors.New("database enrollment reports require the installed assignment directory and controller identity")
 		}
 		reader := assignmentDatabaseEnrollmentReportReader{
-			installation: cfg.InstallationID, confirm: sessions.enrollments.confirmCurrent,
+			installation: cfg.InstallationID, confirm: sessions.enrollments.confirmCurrent, version: report.EnrollmentVersion,
 			projection: checks.offerProjection, readerTokenFile: databaseControllerMount + "database-enrollment-token",
-			profileFile: report.OpenBaoProfileFile, issuerFile: databaseControllerMount + "d5-binding-client.ca.crt",
-			client: cfg.Iori.Connection.TLS,
+			profileFile: report.OpenBaoProfileFile,
 		}
-		reports, err = NewDatabaseEnrollmentReports(cfg.InstallationID, reader.observe)
+		if report.EnrollmentVersion != kindidentity.DatabaseEnrollmentKubernetesVersion {
+			reader.issuerFile = databaseControllerMount + "d5-binding-client.ca.crt"
+			reader.client = cfg.Iori.Connection.TLS
+		}
+		reports, err = newDatabaseEnrollmentReports(cfg.InstallationID, reader.observe, report.EnrollmentVersion)
 		if err != nil {
 			return nil, err
 		}

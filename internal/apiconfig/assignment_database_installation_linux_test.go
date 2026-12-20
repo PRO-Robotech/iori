@@ -120,6 +120,20 @@ func TestAssignmentDatabaseDirectoryStartsBeforeTheFirstWriter(t *testing.T) {
 		t.Fatal("accepted a path outside the installed projection")
 	}
 	profile.EnrollmentReport.OpenBaoProfileFile = databaseEnrollmentReportProfileFile
+	profile.EnrollmentReport.EnrollmentVersion = 2
+	if _, _, err := profile.pins(); err != nil {
+		t.Fatal(err)
+	}
+	profile.PublicationPeer.UseActiveAssignment = false
+	if _, _, err := profile.pins(); err == nil {
+		t.Fatal("accepted static Kubernetes report selector")
+	}
+	profile.PublicationPeer.UseActiveAssignment = true
+	profile.EnrollmentReport.EnrollmentVersion = 3
+	if _, _, err := profile.pins(); err == nil {
+		t.Fatal("accepted unknown enrollment version")
+	}
+	profile.EnrollmentReport.EnrollmentVersion = 1
 	if server, err := w.openAssignmentDatabaseDirectory(t.Context(), cfg, checks, admission); err != nil || server == nil ||
 		w.databaseWriterSessions.enrollments != w.databaseEnrollments || w.databaseEnrollments.reports == nil {
 		t.Fatalf("assignment controller failed to initialize report verification before material exists: %v", err)
