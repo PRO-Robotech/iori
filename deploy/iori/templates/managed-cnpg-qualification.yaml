@@ -1,0 +1,179 @@
+{{- with include "iori.managedCNPGQualification" . -}}
+{{- $q := . | fromJson -}}
+{{- $guard := $q.guardName -}}
+{{- $actor := "iori-cnpg-qualification-capture" -}}
+{{- $writer := "system:serviceaccount:prt-iori:iori-controller" -}}
+{{- $ns := $q.namespace -}}
+{{- $reader := "iori-managed-cnpg-qualification-reader" -}}
+{{- $activation := "iori-managed-cnpg-qualification-activation" -}}
+{{- $manager := "iori-db-qualify-enroll-v1-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}" -}}
+{{- $probe := join " && " (list (printf "request.userInfo.username == '%s'" $writer) "request.operation == 'CREATE'"
+      "has(request.dryRun)" "request.dryRun == true" "request.namespace == 'prt-cnpg'" "request.resource.group == 'postgresql.cnpg.io'"
+      "request.resource.version == 'v1'" "request.resource.resource == 'databases'" "request.name == 'iori-000000000000000000000000-pg-application'"
+      "has(request.options)" "has(request.options.fieldManager)" (printf "request.options.fieldManager.matches('^%s$')" $manager)) -}}
+{{- $actorMatch := printf "request.userInfo.username == '%s' || (has(request.userInfo.uid) && request.userInfo.uid == '%s')" $q.qualifierUsername $q.qualifierUid -}}
+{{- $activeNamespace := join " && " (list "namespaceObject != null" "namespaceObject.metadata.name == request.namespace"
+      (printf "dyn(namespaceObject.metadata).uid == '%s'" $q.namespaceUid) "!has(namespaceObject.metadata.deletionTimestamp)" "namespaceObject.status.phase == 'Active'") -}}
+{{- $ownership := dict "labels" (dict "app.kubernetes.io/managed-by" "Helm") "annotations"
+          (dict "meta.helm.sh/release-name" "iori" "meta.helm.sh/release-namespace" "prt-iori") -}}
+{{- $readers := list (dict "kind" "ServiceAccount" "name" "iori-controller" "namespace" "prt-iori")
+                     (dict "kind" "ServiceAccount" "name" "iori-proxy" "namespace" "prt-iori")
+                     (dict "kind" "ServiceAccount" "name" "iori-cnpg-qualification-profile-reader" "namespace" $ns) }}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $guard }}
+  {{- $ownership | toYaml | nindent 2 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    matchPolicy: Exact
+    resourceRules:
+      - {apiGroups: [postgresql.cnpg.io], apiVersions: ["*"], operations: ["*"], resources: ["*/*"], scope: "*"}
+  matchConditions:
+    - name: qualification-or-enrollment-probe
+      expression: {{ printf "(%s) || (%s)" $actorMatch $probe | quote }}
+  validations:
+    - expression: {{ printf "!(%s)" $probe | quote }}
+      message: CNPG qualification enrollment probe denied
+      messageExpression: "'CNPG qualification enrollment probe ' + request.options.fieldManager"
+      reason: Forbidden
+    - expression: {{ printf "(%s) || (%s && %s)" $probe (include "iori.managedCNPGQualificationPredicate" $q) $activeNamespace | quote }}
+      message: CNPG qualification requires the enrolled actor, active namespace and exact dry-run CREATE
+      reason: Forbidden
+  auditAnnotations:
+    - {key: dry-run-qualified-v1, valueExpression: request.userInfo.uid}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ $guard }}
+  {{- $ownership | toYaml | nindent 2 }}
+spec: {policyName: {{ $guard }}, validationActions: [Audit, Deny]}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $guard }}
+  namespace: {{ $ns }}
+  {{- $ownership | toYaml | nindent 2 }}
+rules:
+  - {apiGroups: [postgresql.cnpg.io], resources: [clusters, databases, databaseroles], verbs: [create]}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $guard }}
+  namespace: {{ $ns }}
+  labels: {app.kubernetes.io/managed-by: Helm}
+  annotations:
+    meta.helm.sh/release-name: iori
+    meta.helm.sh/release-namespace: prt-iori
+    iori.pro-robotech.io/qualification-activation: ""
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $guard }}}
+subjects: []
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $activation }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    matchPolicy: Exact
+    resourceRules:
+      - {apiGroups: [rbac.authorization.k8s.io], apiVersions: [v1], operations: [UPDATE], resources: [rolebindings], resourceNames: [{{ $guard }}], scope: Namespaced}
+  matchConditions:
+    - name: qualification-publisher
+      expression: {{ printf "request.namespace == 'prt-cnpg' && request.userInfo.username == '%s'" $writer | quote }}
+  validations:
+    - expression: >-
+        has(oldObject.metadata.annotations) && has(object.metadata.annotations) &&
+        oldObject.metadata.annotations['iori.pro-robotech.io/qualification-activation'] == '' &&
+        object.metadata.annotations['iori.pro-robotech.io/qualification-activation'].matches('^[a-f0-9]{64}$') &&
+        size(object.metadata.annotations) == size(oldObject.metadata.annotations) &&
+        oldObject.metadata.annotations.all(k, k == 'iori.pro-robotech.io/qualification-activation' ||
+          (k in object.metadata.annotations && object.metadata.annotations[k] == oldObject.metadata.annotations[k])) &&
+        object.metadata.labels == oldObject.metadata.labels &&
+        (!has(oldObject.subjects) || size(oldObject.subjects) == 0) &&
+        has(object.subjects) && size(object.subjects) == 1 &&
+        object.subjects[0].kind == 'ServiceAccount' && object.subjects[0].namespace == 'prt-cnpg' &&
+        object.subjects[0].name == '{{ $actor }}' && object.roleRef == oldObject.roleRef
+      message: CNPG qualification activation requires the original closed binding and one enrolled actor
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ $activation }}
+spec: {policyName: {{ $activation }}, validationActions: [Audit, Deny]}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $activation }}
+  namespace: {{ $ns }}
+rules:
+  - {apiGroups: [rbac.authorization.k8s.io], resources: [rolebindings], resourceNames: [{{ $guard }}], verbs: [patch]}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $activation }}
+  namespace: {{ $ns }}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $activation }}}
+subjects: [{kind: ServiceAccount, name: iori-controller, namespace: prt-iori}]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $reader }}
+  namespace: {{ $ns }}
+rules:
+  - {apiGroups: [""], resources: [serviceaccounts], resourceNames: [{{ $actor }}], verbs: [get]}
+  - {apiGroups: [""], resources: [configmaps], resourceNames: [{{ $q.profileConfigMap }}], verbs: [get]}
+  - {apiGroups: [rbac.authorization.k8s.io], resources: [roles, rolebindings], resourceNames: [{{ $guard }}], verbs: [get]}
+  - {apiGroups: [apps], resources: [deployments], resourceNames: [cnpg], verbs: [get]}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $reader }}
+  namespace: {{ $ns }}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $reader }}}
+subjects: {{ $readers | toYaml | nindent 2 }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $reader }}-writer
+  namespace: prt-iori
+rules:
+  - {apiGroups: [""], resources: [serviceaccounts], resourceNames: [iori-controller], verbs: [get]}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $reader }}-writer
+  namespace: prt-iori
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $reader }}-writer}
+subjects: {{ $readers | toYaml | nindent 2 }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ $reader }}
+rules:
+  - {apiGroups: [""], resources: [namespaces], resourceNames: [{{ $ns }}], verbs: [get]}
+  - {apiGroups: [admissionregistration.k8s.io], resources: [validatingadmissionpolicies, validatingadmissionpolicybindings], resourceNames: [{{ $guard }}], verbs: [get]}
+  - {apiGroups: [admissionregistration.k8s.io], resources: [validatingwebhookconfigurations], resourceNames: [{{ $q.liveWebhookConfig }}, {{ $q.cnpgValidatingWebhookConfig }}], verbs: [get]}
+  - {apiGroups: [admissionregistration.k8s.io], resources: [mutatingwebhookconfigurations], resourceNames: [{{ $q.cnpgMutatingWebhookConfig }}], verbs: [get]}
+  - {apiGroups: [apiextensions.k8s.io], resources: [customresourcedefinitions], resourceNames: [clusters.postgresql.cnpg.io, databases.postgresql.cnpg.io, databaseroles.postgresql.cnpg.io], verbs: [get]}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ $reader }}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: {{ $reader }}}
+subjects: {{ $readers | toYaml | nindent 2 }}
+{{- end }}

@@ -120,12 +120,23 @@ func CNPGOrderPlanProfileDigest(p CNPGOrderPlanProfile) (string, error) {
 }
 
 func (p CNPGOrderPlanProfile) validSettings() bool {
+	return p.validPlanShape() && workloaddelivery.ValidMaterialDigest(p.AdmissionProfileDigest) &&
+		(p.AccountCA == (CNPGAccountCAEnrollment{}) || p.AccountCA.valid(p.Namespace))
+}
+
+// ValidCNPGInstallationPlanSettings checks the immutable installation-wide
+// inputs before binding the live admission digest and an accepted order scope.
+func ValidCNPGInstallationPlanSettings(p CNPGOrderPlanProfile) bool {
+	return p.Namespace == (NamespaceTarget{}) && p.Writer == (WriterIdentity{}) &&
+		p.AccountCA == (CNPGAccountCAEnrollment{}) && p.AdmissionProfileDigest == "" && p.validPlanShape()
+}
+
+func (p CNPGOrderPlanProfile) validPlanShape() bool {
 	operatorTag, operatorOK := cnpgOrderPlanImageTag(p.OperatorImage)
 	postgresTag, postgresOK := cnpgOrderPlanImageTag(p.PostgresImage)
 	return operatorOK && operatorTag == cnpgOrderPlanVersion && postgresOK && cnpgPostgresImageTag.MatchString(postgresTag) &&
-		workloaddelivery.ValidMaterialDigest(p.AdmissionProfileDigest) && objectName(p.StorageClass) && p.StorageGiB > 0 &&
-		p.CPURequestMilli > 0 && p.CPULimitMilli >= p.CPURequestMilli && p.MemoryRequestMiB > 0 && p.MemoryLimitMiB >= p.MemoryRequestMiB &&
-		(p.AccountCA == (CNPGAccountCAEnrollment{}) || p.AccountCA.valid(p.Namespace))
+		objectName(p.StorageClass) && p.StorageGiB > 0 &&
+		p.CPURequestMilli > 0 && p.CPULimitMilli >= p.CPURequestMilli && p.MemoryRequestMiB > 0 && p.MemoryLimitMiB >= p.MemoryRequestMiB
 }
 
 func cnpgOrderPlanImageTag(image string) (string, bool) {

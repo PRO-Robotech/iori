@@ -53,6 +53,7 @@ type CNPGQualificationProfileConfig struct {
 	Credentials      func(context.Context) (string, error)
 	Namespace        dbordereffect.NamespaceTarget
 	Actor            dbordereffect.WriterIdentity
+	Managed          bool
 
 	ProfileConfigMap, ProfileConfigMapUID                    string
 	GuardName, LiveWebhookConfig                             string
@@ -74,6 +75,10 @@ func NewCNPGQualificationProfileReader(cfg CNPGQualificationProfileConfig) (*CNP
 		return nil, dborderowner.ErrInvalid
 	}
 	if _, ok := qualificationServiceAccount(cfg.Namespace.Namespace, cfg.Actor); !ok {
+		return nil, dborderowner.ErrInvalid
+	}
+	if cfg.Managed && (cfg.Namespace.Namespace != "prt-cnpg" || cfg.Actor.Username != dbordereffect.CNPGQualificationActorUsername ||
+		cfg.ProfileConfigMap != dbordereffect.CNPGQualificationProfile || cfg.GuardName != dbordereffect.CNPGQualificationGuardName(cfg.Namespace.NamespaceUID, cfg.Actor.UID)) {
 		return nil, dborderowner.ErrInvalid
 	}
 	for _, name := range []string{cfg.ProfileConfigMap, cfg.GuardName, cfg.LiveWebhookConfig, cfg.CNPGValidatingWebhookConfig,
@@ -140,6 +145,8 @@ type qualificationMetadata struct {
 	Name, Namespace, UID, ResourceVersion string
 	Generation                            int64
 	Labels                                map[string]string
+	Annotations                           map[string]string
+	OwnerReferences                       []json.RawMessage
 	DeletionTimestamp                     *time.Time
 	DeletionGracePeriodSeconds            *int64
 }
@@ -148,6 +155,7 @@ type qualificationObservation struct {
 	Metadata qualificationMetadata
 	Material map[string]json.RawMessage
 	Status   json.RawMessage
+	Raw      json.RawMessage
 }
 
 // Read derives the profile from live native evidence on every call. The
@@ -180,9 +188,15 @@ func (r *CNPGQualificationProfileReader) Read(ctx context.Context) (dbordereffec
 	if err != nil || !activeQualificationPolicy(activePolicy) {
 		return empty, dborderowner.ErrUnavailable
 	}
+	if cfg.Managed && !r.exactManagedQualificationPolicy(activePolicy) {
+		return empty, dborderowner.ErrDenied
+	}
 	configMap, err := read(qualificationResource{"v1", "ConfigMap", "configmaps", ns, cfg.ProfileConfigMap, cfg.ProfileConfigMapUID})
 	if err != nil {
 		return empty, err
+	}
+	if cfg.Managed && !qualificationHelmObject(configMap, "cnpg", ns) {
+		return empty, dborderowner.ErrDenied
 	}
 	profile, installationProfile, err := qualificationProfile(configMap)
 	if err != nil {
@@ -234,7 +248,15 @@ func (r *CNPGQualificationProfileReader) Read(ctx context.Context) (dbordereffec
 		}
 		switch resource.kind {
 		case "ValidatingAdmissionPolicyBinding":
-			if !activeQualificationBinding(observed, policy.name) {
+			if !activeQualificationBinding(observed, policy.name) || cfg.Managed && !exactManagedQualificationBinding(observed, policy.name) {
+				return empty, dborderowner.ErrDenied
+			}
+		case "RoleBinding":
+			if cfg.Managed && !managedQualificationAccess(observed, cfg.GuardName, false) {
+				return empty, dborderowner.ErrDenied
+			}
+		case "Role":
+			if cfg.Managed && !exactManagedQualificationRole(observed) {
 				return empty, dborderowner.ErrDenied
 			}
 		case "Deployment":
@@ -356,6 +378,9 @@ func (r *CNPGQualificationProfileReader) readAs(ctx context.Context, token strin
 		return qualificationObservation{}, dborderowner.ErrDenied
 	}
 	result.Status = fields["status"]
+	if kind == "ValidatingWebhookConfiguration" {
+		result.Raw = canonical
+	}
 	delete(fields, "status")
 	delete(fields, "metadata")
 	delete(fields, "apiVersion")

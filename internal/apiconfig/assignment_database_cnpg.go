@@ -20,11 +20,12 @@ import (
 )
 
 type assignmentDatabaseCNPGFile struct {
-	Version               int               `json:"version"`
-	Kubernetes            qualificationKube `json:"kubernetes"`
-	WebhookName           string            `json:"webhookName"`
-	ApprovedDirectory     string            `json:"approvedDirectory"`
-	ApprovalPublicKeyFile string            `json:"approvalPublicKeyFile"`
+	Version                 int                                    `json:"version"`
+	Kubernetes              qualificationKube                      `json:"kubernetes"`
+	WebhookName             string                                 `json:"webhookName"`
+	ApprovedDirectory       string                                 `json:"approvedDirectory"`
+	ApprovalPublicKeyFile   string                                 `json:"approvalPublicKeyFile"`
+	QualificationActivation *assignmentCNPGQualificationActivation `json:"qualificationActivation,omitempty"`
 }
 
 // AssignmentDatabaseCNPG holds the installed native provider pins shared by
@@ -59,6 +60,11 @@ func LoadAssignmentDatabaseCNPG(path string) (*AssignmentDatabaseCNPG, error) {
 		!strings.Contains(file.WebhookName, ".") || strings.TrimSpace(file.WebhookName) != file.WebhookName ||
 		!distinctAssignmentDatabaseFiles(reserved, file.ApprovedDirectory, file.ApprovalPublicKeyFile, kube.CAFile, kube.TokenFile) {
 		return nil, fmt.Errorf("invalid assignment CNPG configuration: %w", dborderowner.ErrInvalid)
+	}
+	if activation := file.QualificationActivation; activation != nil && (!kube.ManagedQualification ||
+		!distinctAssignmentDatabaseFiles(append(reserved, file.ApprovedDirectory, file.ApprovalPublicKeyFile, kube.CAFile), activation.CAFile, activation.CertificateFile) ||
+		!validMaterialPath(activation.WriterTokenFile) || activation.WriterTokenFile == activation.CAFile || activation.WriterTokenFile == activation.CertificateFile) {
+		return nil, dborderowner.ErrInvalid
 	}
 	key, err := loadD5LeasePublicKey(file.ApprovalPublicKeyFile)
 	if err != nil {
@@ -109,6 +115,11 @@ func (c *AssignmentDatabaseCNPG) Bind(ctx context.Context, enrollment Assignment
 	}
 	read, cancel := context.WithDeadline(ctx, binding.ExpiresAt)
 	defer cancel()
+	if kube.ManagedQualification {
+		if err := c.activateQualification(read, reader); err != nil {
+			return fmt.Errorf("activate installed CNPG qualification profile: %w", err)
+		}
+	}
 	profile, err := reader.Read(read)
 	if err != nil {
 		return fmt.Errorf("read installed assignment CNPG qualification profile: %w", err)
@@ -147,7 +158,7 @@ func (c *AssignmentDatabaseCNPG) qualificationReader(namespace dbordereffect.Nam
 		Origin: kube.Origin, CAFile: kube.CAFile, RootCAs: roots, ServerSPKISHA256: c.serverPin, Timeout: kube.Timeout.Value(),
 		Credentials: effectTokenFile(kube.TokenFile, true), Namespace: namespace,
 		Actor: c.qualificationActor(), ProfileConfigMap: kube.ProfileConfigMap, ProfileConfigMapUID: kube.ProfileConfigMapUID,
-		GuardName: kube.GuardName, LiveWebhookConfig: kube.LiveWebhookConfig,
+		GuardName: kube.GuardName, LiveWebhookConfig: kube.LiveWebhookConfig, Managed: kube.ManagedQualification,
 		CNPGValidatingWebhookConfig: kube.CNPGValidatingWebhookConfig, CNPGMutatingWebhookConfig: kube.CNPGMutatingWebhookConfig,
 		OperatorNamespace: kube.OperatorNamespace, OperatorDeployment: kube.OperatorDeployment, OperatorContainer: kube.OperatorContainer,
 	})

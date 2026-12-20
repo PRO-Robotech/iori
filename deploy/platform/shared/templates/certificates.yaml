@@ -4,10 +4,18 @@
 {{- if not (and (ne $namespace "prt-openbao") $profile) -}}
   {{- fail "bao-certificates requires an inventoried downstream namespace" -}}
 {{- end -}}
-{{- if and (eq $namespace "prt-cnpg") (.Values.cnpgNativeAudit | default dict).enabled -}}
+{{- $nativeAudit := (.Values.cnpgNativeAudit | default dict).enabled -}}
+{{- if and (eq $namespace "prt-cnpg") (or $nativeAudit (.Values.managedQualification | default dict).enabled) -}}
   {{- $auditRoles := .Files.Get "files/audit-certificates.yaml" | fromYaml -}}
   {{- if or (empty $auditRoles) $auditRoles.Error -}}
     {{- fail "cnpgNativeAudit requires its installed certificate role inventory" -}}
+  {{- end -}}
+  {{- if not $nativeAudit -}}
+    {{- range $role := keys $auditRoles -}}
+      {{- if not (hasPrefix "iori-cnpg-qualification-" $role) -}}
+        {{- $_ := unset $auditRoles $role -}}
+      {{- end -}}
+    {{- end -}}
   {{- end -}}
   {{- $profile = mergeOverwrite (deepCopy $profile) (dict "certificates" $auditRoles) -}}
 {{- end -}}

@@ -72,6 +72,7 @@ type qualificationKube struct {
 	ProfileConfigMap            string   `json:"profileConfigMap"`
 	ProfileConfigMapUID         string   `json:"profileConfigMapUid"`
 	GuardName                   string   `json:"guardName"`
+	ManagedQualification        bool     `json:"managedQualification,omitempty"`
 	LiveWebhookConfig           string   `json:"liveWebhookConfig"`
 	CNPGValidatingWebhookConfig string   `json:"cnpgValidatingWebhookConfig"`
 	CNPGMutatingWebhookConfig   string   `json:"cnpgMutatingWebhookConfig"`
@@ -143,7 +144,7 @@ func (cfg databaseQualificationInstallerConfig) install(ctx context.Context, evi
 		Origin: kube.Origin, CAFile: kube.CAFile, ServerSPKISHA256: serverPin, Timeout: kube.Timeout.Value(),
 		Credentials: effectTokenFile(kube.TokenFile, true), Namespace: ns, Actor: actor,
 		ProfileConfigMap: kube.ProfileConfigMap, ProfileConfigMapUID: kube.ProfileConfigMapUID,
-		GuardName: kube.GuardName, LiveWebhookConfig: kube.LiveWebhookConfig,
+		GuardName: kube.GuardName, LiveWebhookConfig: kube.LiveWebhookConfig, Managed: kube.ManagedQualification,
 		CNPGValidatingWebhookConfig: kube.CNPGValidatingWebhookConfig, CNPGMutatingWebhookConfig: kube.CNPGMutatingWebhookConfig,
 		OperatorNamespace: kube.OperatorNamespace, OperatorDeployment: kube.OperatorDeployment, OperatorContainer: kube.OperatorContainer,
 	})

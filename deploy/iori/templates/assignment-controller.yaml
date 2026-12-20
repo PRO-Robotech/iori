@@ -540,6 +540,9 @@ webhooks:
     failurePolicy: Fail
     matchPolicy: Exact
     timeoutSeconds: 5
+    {{- with include "iori.managedCNPGQualificationWebhookMatch" . }}
+    {{- . | nindent 4 }}
+    {{- end }}
     namespaceSelector:
       matchLabels: {kubernetes.io/metadata.name: prt-cnpg}
     clientConfig:

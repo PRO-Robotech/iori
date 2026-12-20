@@ -261,13 +261,18 @@ class NamespaceChartTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse("%!" in result.stdout, f"Go template formatting error in {item.archive}")
         resources = {}
+        managed = domain == "iori" and (values or {}).get("databaseOrder", {}).get("managedQualification") is True
         for doc in yaml.load_all(result.stdout, Loader=yaml.CSafeLoader):
             if not doc:
                 continue
             meta = doc["metadata"]
             key = doc["kind"], meta["name"]
             expected_namespace = DATABASE_V2_PEER_NAMESPACES.get(key, item.namespace) if domain == "iori" else item.namespace
-            self.assertEqual(meta.get("namespace", item.namespace), expected_namespace, doc["kind"])
+            if managed and meta.get("namespace") == "prt-cnpg":
+                self.assertIn(doc["kind"], {"Role", "RoleBinding"})
+                self.assertRegex(meta["name"], r"^iori-(?:cnpg-qualify-[0-9a-f]{24}|managed-cnpg-qualification-(?:reader|activation))$")
+            else:
+                self.assertEqual(meta.get("namespace", item.namespace), expected_namespace, doc["kind"])
             if doc["kind"] == "Secret":
                 self.assertTrue(doc == owner, f"{domain} rendered a Secret outside its exact public CNPG owner")
             annotations = meta.get("annotations") or {}
@@ -278,8 +283,12 @@ class NamespaceChartTests(unittest.TestCase):
                          {owner["metadata"]["name"]} if owner else set())
         if domain in ("cnpg", "zot", "envoy", "observability", "kyverno", "oci-publish"):
             expected = self.inventory[item.namespace]["certificates"]
-            if domain == "cnpg" and (values or {}).get("cnpgNativeAudit", {}).get("enabled"):
+            native_audit = (values or {}).get("cnpgNativeAudit", {}).get("enabled")
+            managed_actor = (values or {}).get("managedQualification", {}).get("enabled")
+            if domain == "cnpg" and (native_audit or managed_actor):
                 audit = yaml.safe_load((SOURCE / "deploy/platform/cnpg/files/audit-certificates.yaml").read_text())
+                if not native_audit:
+                    audit = {role: cert for role, cert in audit.items() if role.startswith("iori-cnpg-qualification-")}
                 expected = expected | audit
             self.assertEqual({name for kind, name in resources if kind == "Certificate"},
                              {c["certificateName"] for c in expected.values()})
@@ -1134,6 +1143,58 @@ class NamespaceChartTests(unittest.TestCase):
         postgres = docs["Cluster", "iori-postgres"]["spec"]["postgresql"]
         self.assertIn("hostssl iori +iori_db_order_qualification 10.244.0.0/16 cert map=iori_q_capture", postgres["pg_hba"])
         self.assertIn("iori_q_capture_directory iori_database_qualification_capture_directory iori_db_order_scope_directory", postgres["pg_ident"])
+
+    def test_managed_cnpg_qualification_enrolls_live_uids_with_access_closed(self):
+        values = self.iori_inputs()
+        public = install_pki(self.server.documents, self.database_inventory)
+        public["metadata"]["annotations"]["iori.pro-robotech.io/certificate-profile"] = "iori-database"
+        cnpg = self.render("cnpg", values={"managedQualification": {"enabled": True, "orderPlan": {
+            "postgresImage": REGISTRY + "/postgresql:18.6-system-trixie@sha256:" + "e" * 64,
+            "storageClass": "standard", "storageGiB": 1, "cpuRequestMilli": 50, "cpuLimitMilli": 300,
+            "memoryRequestMiB": 64, "memoryLimitMiB": 256,
+        }}})
+        actor_name = "iori-cnpg-qualification-capture"
+        self.assertNotIn(("Deployment", actor_name), cnpg)
+        actor_uid = "13651b25-4f9a-4735-bfd2-c5bd0e12e561"
+        profile_uid = "13651b25-4f9a-4735-bfd2-c5bd0e12e563"
+        profile_name = "iori-cnpg-qualification-profile"
+        base = "/api/v1/namespaces/prt-cnpg/"
+        documents = self.server.documents
+        documents[CNPG_NAMESPACE_PATH]["metadata"]["labels"] = {"kubernetes.io/metadata.name": "prt-cnpg"}
+        for kind, resource, name, uid in (
+            ("ServiceAccount", "serviceaccounts", actor_name, actor_uid),
+            ("ConfigMap", "configmaps", profile_name, profile_uid),
+        ):
+            item = cnpg[kind, name]
+            item["metadata"].update(uid=uid, resourceVersion="71")
+            documents[base + resource + "/" + name] = item
+        self.assertFalse(cnpg["ServiceAccount", actor_name]["automountServiceAccountToken"])
+        self.assertTrue(cnpg["ConfigMap", profile_name]["immutable"])
+        values.setdefault("databaseOrder", {})["managedQualification"] = True
+        docs = self.render_database_qualification(values)
+        guard = "iori-cnpg-qualify-" + sha256(f"{CNPG_NAMESPACE_UID}/{actor_uid}".encode()).hexdigest()[:24]
+        policy = docs["ValidatingAdmissionPolicy", guard]["spec"]
+        self.assertEqual(policy["failurePolicy"], "Fail")
+        self.assertEqual(policy["auditAnnotations"], [{"key": "dry-run-qualified-v1", "valueExpression": "request.userInfo.uid"}])
+        self.assertIn("request.dryRun == true", policy["validations"][0]["expression"])
+        self.assertIn("request.options.fieldManager", policy["validations"][0]["messageExpression"])
+        self.assertIn(actor_uid, policy["validations"][1]["expression"])
+        self.assertIn(CNPG_NAMESPACE_UID, policy["validations"][1]["expression"])
+        self.assertIn("request.options.dryRun == ['All']", policy["validations"][1]["expression"])
+        binding = docs["RoleBinding", guard]
+        self.assertEqual(binding["subjects"], [])
+        self.assertEqual(binding["roleRef"]["name"], guard)
+        self.assertEqual(binding["metadata"]["annotations"]["iori.pro-robotech.io/qualification-activation"], "")
+        self.assertEqual(docs["Role", "iori-managed-cnpg-qualification-activation"]["rules"], [{
+            "apiGroups": ["rbac.authorization.k8s.io"], "resources": ["rolebindings"], "resourceNames": [guard], "verbs": ["patch"],
+        }])
+        webhook, = docs["ValidatingWebhookConfiguration", "iori-controller-cnpg-create"]["webhooks"]
+        condition, = webhook["matchConditions"]
+        self.assertEqual(condition["name"], guard.removeprefix("iori-cnpg-"))
+        self.assertIn(actor_uid, condition["expression"])
+        self.assertTrue(condition["expression"].startswith("!((request.operation") or condition["expression"].startswith("!(request.operation"))
+        documents[base + "configmaps/" + profile_name]["immutable"] = False
+        self.render_database_qualification(values, error="requires short-lived actor credentials and the distinct immutable installation profile")
 
     def test_iori_database_qualification_mounts_separate_postgres_clients(self):
         values = self.iori_inputs()

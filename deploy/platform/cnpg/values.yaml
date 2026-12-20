@@ -2,6 +2,8 @@ certificateProfile: full
 adapterImage: ''
 cnpgNativeAudit:
   enabled: false
+managedQualification:
+  enabled: false
 cloudnative-pg:
   fullnameOverride: cnpg
   image:
