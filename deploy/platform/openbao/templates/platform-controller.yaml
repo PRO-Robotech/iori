@@ -46,6 +46,10 @@ template {
 {{- $databaseV2 := eq (.Values.certificateProfile | default "iori-base") "iori-database" -}}
 {{- $nativeJobs := include "iori.openBaoNativeJobSigning" . -}}
 {{- $migrationStage := and $databaseV2 $nativeJobs -}}
+{{- $migrationBroker := eq (dig "server" "extraEnvironmentVars" "IORI_NATIVE_MIGRATION_BROKER" "" .Values.openbao) "true" -}}
+{{- if and $migrationBroker (not $migrationStage) -}}
+  {{- fail "IORI_NATIVE_MIGRATION_BROKER requires the database migration stage profile" -}}
+{{- end -}}
 {{- $migrationPort := 21444 -}}
 {{- $migrationMount := "/var/run/iori/cnpg-migration-stage" -}}
 {{- $apiBackend := include "iori.platform.openbao.controlPlaneBackend" $name | mustFromJson -}}
@@ -200,6 +204,9 @@ spec:
               value: {{ .Values.certificateProfile | quote }}
             {{- if $nativeJobs }}
             - {name: IORI_NATIVE_JOBS, value: "true"}
+            {{- if $migrationBroker }}
+            - {name: IORI_NATIVE_MIGRATION_BROKER, value: "true"}
+            {{- end }}
             {{- end }}
             {{- if $migrationStage }}
             - {name: IORI_CNPG_MIGRATION_STAGE_PROFILE, value: {{ printf "%s/profile.json" $migrationMount | quote }}}
@@ -272,6 +279,10 @@ spec:
                   items: [{key: tls.crt, path: postgres-client.crt}, {key: tls.key, path: postgres-client.key}]
               - serviceAccountToken: {audience: "iori://kind/iori-db-migration-stage-issuer", expirationSeconds: 600, path: issuer-token}
               - serviceAccountToken: {audience: "iori://kind/iori-db-migration-stage-reader", expirationSeconds: 600, path: reader-token}
+              {{- if $migrationBroker }}
+              - serviceAccountToken: {audience: "iori://kind/iori-db-migration-holder-reader", expirationSeconds: 600, path: holder-reader-token}
+              - serviceAccountToken: {audience: "iori://kind/iori-db-migration-holder-writer", expirationSeconds: 600, path: holder-writer-token}
+              {{- end }}
         {{- end }}
         {{- if $databaseV2 }}
         - name: database-v2-agent-auth

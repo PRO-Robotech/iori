@@ -39,6 +39,14 @@ type CNPGMigrationSQLIdentity struct {
 	ValidUntil                                                         time.Time
 }
 
+// ConfirmedLease checks the credential-free SQL result against the current
+// lease before the delivery authority acknowledges the tenant effect.
+func (i CNPGMigrationSQLIdentity) ConfirmedLease(record CNPGMigrationLeaseRecord) bool {
+	return record.Valid() && record.open() && i.DatabaseOID != 0 && i.SchemaOID != 0 && i.SchemaOwnerOID != 0 &&
+		i.MigrationRoleOID != 0 && i.LoginOID != 0 && i.ValidUntil.Equal(record.Request.ExpiresAt) &&
+		(record.Phase != CNPGMigrationIssued || record.LoginOID == i.LoginOID)
+}
+
 // VerifySQL checks the installed SQL contract with a fresh connection as the
 // exact short-lived login. It uses read-only catalogue reads and SET LOCAL ROLE.
 // Continuing through credential delivery requires independent Job/Pod identity

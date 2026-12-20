@@ -25,6 +25,21 @@ immutable: true
 data:
   {{- include "iori.kindCNPGQualificationCaptureProfiles" . | mustFromJson | toYaml | nindent 2 }}
 {{ include "iori.cnpgTenantTLSGuard" . }}
+{{- if include "iori.kindMigrationBrokerCustody" . }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: iori-cnpg-migration-approval-public, namespace: prt-iori}
+rules:
+  - {apiGroups: [""], resources: [configmaps], resourceNames: [iori-certificates-public], verbs: [get]}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: iori-cnpg-migration-approval-public, namespace: prt-iori}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: iori-cnpg-migration-approval-public}
+subjects:
+  - {kind: ServiceAccount, name: iori-cnpg-qualification-capture, namespace: prt-cnpg}
+{{- end }}
 {{- end -}}
 {{- end -}}
 

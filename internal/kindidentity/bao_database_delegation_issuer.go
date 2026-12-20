@@ -161,7 +161,12 @@ func (b baoClient) configureDatabaseEnrollmentDelegationIssuer(ctx context.Conte
 		return err
 	}
 	if jobs && os.Getenv(ioriCertificateProfileEnv) == ioriDatabaseCertificateProfile {
-		return b.configureCNPGMigrationStage(ctx, token, kubernetesConfig)
+		if err := b.configureCNPGMigrationStage(ctx, token, kubernetesConfig); err != nil {
+			return err
+		}
+		if os.Getenv(CNPGMigrationHolderEnabledEnv) == "true" {
+			return b.configureCNPGMigrationHolder(ctx, token, kubernetesConfig)
+		}
 	}
 	return nil
 }

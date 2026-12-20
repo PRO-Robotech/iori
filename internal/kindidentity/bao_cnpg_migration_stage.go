@@ -94,6 +94,8 @@ type CNPGMigrationStagePlatformLogin struct {
 	InstallationID   string
 	Projection       DatabaseOfferReadConfig
 	ReadTokenFile    string
+	HolderWriteToken string
+	HolderReadToken  string
 	ServerSPKISHA256 [sha256.Size]byte
 }
 
@@ -103,7 +105,8 @@ func (c CNPGMigrationStagePlatformLogin) Credential(ctx context.Context, claim d
 	name, _, err := dbordereffect.CNPGMigrationStagePolicy(claim)
 	if err != nil || !jwsv1.ValidID(c.InstallationID) ||
 		claim.Record.Request.Key.Database.Order.Key.Scope.InstallationID != c.InstallationID ||
-		claim.Namespace != CNPGMigrationStageVaultNamespace || !migrationStageControlPath(name, method, path) ||
+		claim.Namespace != CNPGMigrationStageVaultNamespace || (!migrationStageControlPath(name, method, path) &&
+		!migrationHolderControlPath(claim, method, path)) ||
 		c.Projection.OpenBaoOrigin != platformLoginOrigin || c.ServerSPKISHA256 == ([sha256.Size]byte{}) ||
 		!databaseOfferMaterialPaths(c.Projection.OpenBaoCAFile, c.Projection.KubernetesTokenFile, c.Projection.OfferTokenFile) {
 		return empty, dborderowner.ErrDenied
@@ -115,9 +118,23 @@ func (c CNPGMigrationStagePlatformLogin) Credential(ctx context.Context, claim d
 	defer cancel()
 	projection := c.Projection
 	actor := cnpgMigrationStageActor(CNPGMigrationStageIssuerRole)
+	mount := cnpgMigrationStageAuthPrefix
 	if method == http.MethodGet {
 		actor = cnpgMigrationStageActor(CNPGMigrationStageReaderRole)
 		projection.OfferTokenFile = c.ReadTokenFile
+	}
+	if migrationHolderControlPath(claim, method, path) {
+		mount = cnpgMigrationHolderMgmtPrefix
+		if method == http.MethodGet {
+			actor = cnpgMigrationStageActor(CNPGMigrationHolderReaderRole)
+			projection.OfferTokenFile = c.HolderReadToken
+		} else {
+			actor = cnpgMigrationStageActor(CNPGMigrationHolderWriterRole)
+			projection.OfferTokenFile = c.HolderWriteToken
+		}
+		if !databaseOfferMaterialPaths(c.ReadTokenFile, c.Projection.OfferTokenFile, c.HolderReadToken, c.HolderWriteToken) {
+			return empty, dborderowner.ErrDenied
+		}
 	}
 	if !databaseOfferMaterialPaths(projection.OpenBaoCAFile, projection.KubernetesTokenFile, projection.OfferTokenFile) ||
 		c.ReadTokenFile == c.Projection.OfferTokenFile {
@@ -139,7 +156,7 @@ func (c CNPGMigrationStagePlatformLogin) Credential(ctx context.Context, claim d
 	bao.pinDatabaseEnrollmentServer(c.ServerSPKISHA256)
 	loginCtx, finish := context.WithDeadline(ctx, projectedUntil)
 	defer finish()
-	token, until, err := bao.loginDatabaseEnrollmentService(loginCtx, cnpgMigrationStageAuthPrefix, jwt, uid, actor, 0)
+	token, until, err := bao.loginDatabaseEnrollmentService(loginCtx, mount, jwt, uid, actor, 0)
 	until = earlierDatabaseEnrollmentDeadline(until, projectedUntil)
 	if err != nil || loginCtx.Err() != nil || !time.Now().Before(until) {
 		return empty, dborderowner.ErrUnavailable

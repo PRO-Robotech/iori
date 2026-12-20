@@ -136,6 +136,7 @@ func cnpgMigrationJournalFixtureSQL(t *testing.T) string {
 		"20261220191000_job_migration_network.sql",
 		"20261220234000_job_migration_api_readback.sql",
 		"20261220234100_job_migration_job_observations.sql",
+		"20261220234200_job_migration_broker_work.sql",
 	}
 	transaction := regexp.MustCompile(`(?m)^(BEGIN|COMMIT);[ \t]*\r?$`)
 	sql := `BEGIN;
@@ -389,6 +390,9 @@ func TestCNPGMigrationLeaseJournalPostgres(t *testing.T) {
 	})
 	t.Run("central Job witness follows the exact lease and WAL generation", func(t *testing.T) {
 		checkMigrationJobObservationFixture(t, writeCfg, wal, w, request(947))
+	})
+	t.Run("broker intent survives delivery retry and closes before drain", func(t *testing.T) {
+		checkMigrationBrokerWorkFixture(t, writeCfg, wal, w, request(948))
 	})
 	_, err = w.Reserve(ctx, q)
 	check(err, denied)

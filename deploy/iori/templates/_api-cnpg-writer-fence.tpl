@@ -31,6 +31,9 @@
 {{- if include "iori.apiDatabaseMigrationEnabled" . -}}
   {{- $_ := set $profile "migrationObservations" true -}}
 {{- end -}}
+{{- if include "iori.kindMigrationBrokerCustody" . -}}
+  {{- $_ := set $profile "migrationBroker" true -}}
+{{- end -}}
 {{- $profile | mustToJson -}}
 {{- end -}}
 

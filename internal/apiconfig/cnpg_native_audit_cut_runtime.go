@@ -164,6 +164,9 @@ func RunNativeCNPGCutAuthority(ctx context.Context, path string) error {
 	if authority.kindGrants != nil {
 		group.Go(func() error { return authority.kindGrants.run(lifetime) })
 	}
+	if authority.migrationBroker != nil {
+		group.Go(func() error { return authority.migrationBroker.run(lifetime) })
+	}
 	for i, server := range servers {
 		server.BaseContext = func(net.Listener) context.Context { return lifetime }
 		group.Go(func() error {

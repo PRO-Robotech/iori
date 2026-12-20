@@ -51,10 +51,24 @@ type CNPGMigrationBroker struct {
 // NewCNPGMigrationBroker installs the independent authorities for the
 // database, human approval, and the exact running Pod.
 func NewCNPGMigrationBroker(verifier *CNPGMigrationVerifier, readJob ReadCNPGMigrationJobWitness, readTLS ReadCNPGMigrationMachineTLS) (*CNPGMigrationBroker, error) {
-	if verifier == nil || verifier.readState == nil || readJob == nil || readTLS == nil {
+	if readTLS == nil {
 		return nil, dborderowner.ErrInvalid
 	}
-	return &CNPGMigrationBroker{verifier: verifier, readJob: readJob, readTLS: readTLS, connect: pgx.ConnectConfig}, nil
+	broker, err := NewCNPGMigrationAuthorizer(verifier, readJob)
+	if err != nil {
+		return nil, err
+	}
+	broker.readTLS, broker.connect = readTLS, pgx.ConnectConfig
+	return broker, nil
+}
+
+// NewCNPGMigrationAuthorizer enables the pure lease reservation path in the
+// delivery process. SQL needs the machine-material constructor.
+func NewCNPGMigrationAuthorizer(verifier *CNPGMigrationVerifier, readJob ReadCNPGMigrationJobWitness) (*CNPGMigrationBroker, error) {
+	if verifier == nil || verifier.readState == nil || readJob == nil {
+		return nil, dborderowner.ErrInvalid
+	}
+	return &CNPGMigrationBroker{verifier: verifier, readJob: readJob}, nil
 }
 
 type CNPGMigrationCredential struct {
@@ -148,7 +162,7 @@ func (b *CNPGMigrationBroker) issue(ctx context.Context, key CNPGMigrationLeaseK
 	signature []byte, pod CNPGMigrationPod, password []byte, beforeDispatch func(context.Context) error,
 ) (CNPGMigrationCredential, error) {
 	var empty CNPGMigrationCredential
-	if !validMigrationPassword(password) {
+	if b == nil || b.readTLS == nil || !validMigrationPassword(password) {
 		return empty, dborderowner.ErrDenied
 	}
 	plan, expected, err := b.authorize(ctx, approval, signature, pod)
@@ -189,9 +203,7 @@ func (b *CNPGMigrationBroker) issue(ctx context.Context, key CNPGMigrationLeaseK
 	if err != nil || oid == 0 {
 		return empty, migrationBrokerError(err)
 	}
-	endpoint := url.URL{Scheme: "postgresql", User: url.UserPassword(key.Login, string(password)),
-		Host: net.JoinHostPort(config.Host, "5432"), Path: "/" + cnpgApplicationDB, RawQuery: "connect_timeout=5&sslmode=verify-full"}
-	dsn := endpoint.String()
+	dsn := migrationDatabaseURL(key.Login, password, config.Host)
 	identity, err := plan.verifySQL(ctx, CNPGMigrationSQLProbe{DSN: dsn, TLS: config.TLSConfig}, b.connect)
 	if err != nil || identity.LoginOID != oid {
 		return empty, migrationBrokerError(err)
@@ -200,6 +212,12 @@ func (b *CNPGMigrationBroker) issue(ctx context.Context, key CNPGMigrationLeaseK
 		return empty, err
 	}
 	return CNPGMigrationCredential{Lease: key, Identity: identity, DSN: dsn, CA: ca}, nil
+}
+
+func migrationDatabaseURL(login string, password []byte, host string) string {
+	endpoint := url.URL{Scheme: "postgresql", User: url.UserPassword(login, string(password)),
+		Host: net.JoinHostPort(host, "5432"), Path: "/" + cnpgApplicationDB, RawQuery: "connect_timeout=5&sslmode=verify-full"}
+	return endpoint.String()
 }
 
 // Retire first commits NOLOGIN and membership revocation. A separate SQL

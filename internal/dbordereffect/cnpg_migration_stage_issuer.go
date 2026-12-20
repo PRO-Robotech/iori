@@ -29,7 +29,7 @@ const cnpgMigrationStageTokenTTL = 5 * time.Second
 // CNPGMigrationStagePolicy derives the literal native token role and policy
 // from a checked lease and action. Its name and HCL contain only public scope.
 func CNPGMigrationStagePolicy(claim CNPGMigrationStageClaim) (name, policy string, err error) {
-	expected, err := CNPGMigrationStagePath(claim.Record, claim.Action)
+	expected, err := CNPGMigrationStageRecipientPath(claim.Record, claim.Action, claim.RecipientUID)
 	if err != nil || expected != claim.Path {
 		return "", "", dborderowner.ErrDenied
 	}
@@ -42,6 +42,32 @@ func CNPGMigrationStagePolicy(claim CNPGMigrationStageClaim) (name, policy strin
 	}
 	id := sha256.Sum256([]byte("iori/database/cnpg/stage-role/v1\x00" + claim.Namespace + "\x00" +
 		string(claim.Action) + "\x00" + expected))
+	if claim.Action == CNPGMigrationStageCreate && claim.RecipientUID != "" {
+		// KV classifies a data write after the metadata POST as an update.
+		// Pin the complete options object so the credential still only creates
+		// version 1, even when the underlying key already has metadata.
+		return CNPGMigrationStageRolePrefix + hex.EncodeToString(id[:16]), fmt.Sprintf(`path %q {
+  capabilities = ["create", "update"]
+  required_parameters = ["options", "data"]
+  allowed_parameters = {
+    "options" = [{"cas" = "0"}]
+    "data" = []
+  }
+}
+`, expected), nil
+	}
+	if claim.Action == CNPGMigrationStagePrepare {
+		return CNPGMigrationStageRolePrefix + hex.EncodeToString(id[:16]), fmt.Sprintf(`path %q {
+  capabilities = ["create", "update"]
+  required_parameters = ["cas_required", "max_versions", "delete_version_after"]
+  allowed_parameters = {
+    "cas_required" = [true]
+    "max_versions" = ["1"]
+    "delete_version_after" = []
+  }
+}
+`, expected), nil
+	}
 	return CNPGMigrationStageRolePrefix + hex.EncodeToString(id[:16]),
 		fmt.Sprintf("path %q { capabilities = [%q] }\n", expected, capability), nil
 }
@@ -112,7 +138,7 @@ func (i *CNPGMigrationStageIssuer) Issue(ctx context.Context, claim CNPGMigratio
 		if err != nil || ctx.Err() != nil {
 			return migrationBrokerError(err)
 		}
-		nowPath, err := CNPGMigrationStagePath(current, claim.Action)
+		nowPath, err := CNPGMigrationStageRecipientPath(current, claim.Action, claim.RecipientUID)
 		if err != nil || current != claim.Record || nowPath != claim.Path {
 			return dborderowner.ErrDenied
 		}

@@ -54,13 +54,15 @@ class KindCNPGChartTests(fixture.NamespaceChartTests):
         documents["/api/v1/nodes"] = {"apiVersion": "v1", "kind": "NodeList", "items": [self.node]}
         documents[MIRROR_PATH] = self.mirror
 
-    def render_kind_mode(self, *, kind_audit=True, legacy=False, error=None):
+    def render_kind_mode(self, *, kind_audit=True, legacy=False, migration_holder=False, error=None):
         self.install_kind_control_plane()
         item = fixture.PLAN["cnpg"]
         path = Path(self.work.name) / item.archive
         path.write_bytes(fixture.charts.package(fixture.SOURCE, item))
         overrides = Path(self.work.name) / "kind-audit-overrides.json"
         values = {"adapterImage": fixture.IMAGE, "managedQualification": {"enabled": True, "kindAudit": kind_audit}}
+        if migration_holder:
+            values["managedQualification"]["migrationBrokerCustody"] = True
         if legacy:
             values["cnpgNativeAudit"] = {"enabled": True, "controlPlaneNode": NODE, "apiserverCIDR": f"{ADDRESS}/32",
                                          "lifecycleCIDR": "172.18.0.1/32"}

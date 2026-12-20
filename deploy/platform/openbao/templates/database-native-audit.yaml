@@ -46,6 +46,9 @@ kind: NetworkPolicy
 metadata:
   name: openbao-native-audit
   namespace: prt-openbao
+  {{- if eq (dig "server" "extraEnvironmentVars" "IORI_NATIVE_MIGRATION_BROKER" "" .Values.openbao) "true" }}
+  annotations: {iori.pro-robotech.io/migration-broker-custody: "true"}
+  {{- end }}
 spec:
   podSelector:
     matchLabels: {app.kubernetes.io/name: openbao, app.kubernetes.io/instance: openbao, component: server}
@@ -63,4 +66,12 @@ spec:
           podSelector:
             matchLabels: {app.kubernetes.io/name: iori-openbao-binding-lease, app.kubernetes.io/instance: iori}
       ports: [{protocol: TCP, port: 8200}]
+    {{- if eq (dig "server" "extraEnvironmentVars" "IORI_NATIVE_MIGRATION_BROKER" "" .Values.openbao) "true" }}
+    - from:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: prt-cnpg}
+          podSelector:
+            matchLabels: {app.kubernetes.io/name: iori-cnpg-qualification-capture, app.kubernetes.io/instance: cnpg}
+      ports: [{protocol: TCP, port: 8200}]
+    {{- end }}
 {{- end -}}

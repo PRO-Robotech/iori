@@ -71,6 +71,41 @@ func (b baoClient) configureCNPGMigrationStage(ctx context.Context, token string
 	return b.checkCNPGMigrationStageRoleNames(ctx, token)
 }
 
+func (b baoClient) configureCNPGMigrationHolder(ctx context.Context, token string, kubeConfig map[string]any) error {
+	client := databaseEnrollmentClient{baoClient: b}
+	for _, mount := range []struct{ ns, name string }{
+		{dbordereffect.DatabaseEnrollmentParentNamespace, cnpgMigrationHolderMgmtMount},
+		{CNPGMigrationStageVaultNamespace, dbordereffect.CNPGMigrationHolderAuthMount},
+	} {
+		auth := mount.ns + "/sys/auth"
+		if _, err := client.ensureDatabaseEnrollmentInventoryEntry(ctx, token, token, auth, mount.name+"/", auth+"/"+mount.name,
+			map[string]any{"type": "kubernetes", "local": false}, func(data map[string]any) bool {
+				return databaseEnrollmentMountAccessor(data, "kubernetes", "auth_kubernetes_") != ""
+			}); err != nil {
+			return err
+		}
+		path := mount.ns + "/auth/" + mount.name + "/config"
+		if _, err := client.ensureDatabaseEnrollmentRecord(ctx, token, token, path, path, kubeConfig,
+			func(data map[string]any) bool {
+				_, reviewer := kubeConfig["token_reviewer_jwt"]
+				return data["kubernetes_host"] == kubeConfig["kubernetes_host"] && data["kubernetes_ca_cert"] == kubeConfig["kubernetes_ca_cert"] &&
+					data["disable_local_ca_jwt"] == kubeConfig["disable_local_ca_jwt"] && data["token_reviewer_jwt_set"] == reviewer
+			}); err != nil {
+			return err
+		}
+	}
+	roles, err := planCNPGMigrationHolderControlRoles()
+	if err != nil {
+		return err
+	}
+	for _, role := range roles {
+		if err := client.installCNPGMigrationStageRole(ctx, token, role); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (b databaseEnrollmentClient) installCNPGMigrationStagingKV(ctx context.Context, token string) error {
 	const base = CNPGMigrationStageVaultNamespace + "/"
 	const mount = dbordereffect.CNPGMigrationStagingMount

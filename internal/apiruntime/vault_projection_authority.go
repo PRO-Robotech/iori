@@ -24,12 +24,13 @@ import (
 // VaultProjectionAuthorityConfig supplies the dedicated projector listener and
 // its independently installed current IAM reader.
 type VaultProjectionAuthorityConfig struct {
-	Listener              *http.Server
-	Handler               vaultgrant.ProjectionAuthorityHandlerConfig
-	Subjects              vaultgrant.ProjectionSubjectChecker
-	NativeWorkloads       *NativeWorkloadProjectionConfig
-	CNPGKindWriterFence   func(*store.Store) (CNPGKindWriterFenceHandlers, error)
-	CNPGMigrationReadPeer func(context.Context, *tls.ConnectionState) (bool, error)
+	Listener                        *http.Server
+	Handler                         vaultgrant.ProjectionAuthorityHandlerConfig
+	Subjects                        vaultgrant.ProjectionSubjectChecker
+	NativeWorkloads                 *NativeWorkloadProjectionConfig
+	CNPGKindWriterFence             func(*store.Store) (CNPGKindWriterFenceHandlers, error)
+	CNPGMigrationReadPeer           func(context.Context, *tls.ConnectionState) (bool, error)
+	CNPGMigrationBrokerRecipientUID string
 }
 
 type CNPGKindWriterFenceHandlers struct {

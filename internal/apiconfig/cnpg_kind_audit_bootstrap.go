@@ -13,6 +13,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"net/http"
+	"os"
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/dbordereffect"
@@ -245,6 +246,9 @@ func (b cnpgKindAuditBootstrap) open(ctx context.Context) ([]*http.Server, *cnpg
 	}
 	reader.grants = newCNPGMaterialGrants(k, reader.confirmMaterialGrant)
 	a.kindGrants = reader.grants
+	if os.Getenv(kindidentity.CNPGMigrationHolderEnabledEnv) == "true" {
+		a.migrationBroker = &cnpgKindMigrationBrokerWorker{reader: reader, peer: k, keys: keys}
+	}
 	ops := ownerHTTPServer(":18081", nil, cnpgKindAuditTimeout)
 	ops.Handler = http.HandlerFunc(a.serveOps)
 	active = true

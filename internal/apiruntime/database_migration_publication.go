@@ -47,6 +47,15 @@ func (c Config) mountCNPGMigrationPublicationRead(ctx context.Context, server *h
 	migrationJobObservationAuthority{
 		journal: jobObservations, lease: read, approval: authority.approval, peer: authority.peer, slots: make(chan struct{}, 4),
 	}.mount(server)
+	if uid := c.VaultProjectionAuthority.CNPGMigrationBrokerRecipientUID; uid != "" {
+		broker, err := store.NewMigrationBrokerWorkStore(ctx, pool, wal)
+		if err != nil {
+			return err
+		}
+		migrationBrokerWorkAuthority{
+			journal: broker, lease: read, approval: authority.approval, peer: authority.peer, slots: make(chan struct{}, 8), recipientUID: uid,
+		}.mount(server)
+	}
 	return nil
 }
 

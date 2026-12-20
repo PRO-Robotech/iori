@@ -11,11 +11,13 @@ import (
 	"crypto/x509"
 	"maps"
 	"net/http"
+	"os"
 	"sync"
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/dbordereffect"
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
+	"github.com/PRO-Robotech/iori/internal/kindidentity"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 )
 
@@ -25,18 +27,19 @@ const cnpgKindCaptureCaller = dbordereffect.CNPGKindQualificationVerifierURI
 // empty audit stream while both Iori clients are still absent. Neither route
 // accepts requests until one complete generation of peer identities exists.
 type cnpgKindReader struct {
-	audit       *cnpgAuditCutAuthority
-	local       map[string]string
-	load        func() (map[string]string, error)
-	readProfile func() ([]byte, error)
-	mu          sync.Mutex
-	pinned      map[string]string
-	capture     http.Handler
-	qualify     dbordereffect.CaptureCNPGQualificationDryRun
-	metadataKey ed25519.PrivateKey
-	material    func(context.Context, cnpgKindMaterialQuery) (cnpgKindMaterialEvidence, error)
-	grants      *cnpgMaterialGrants
-	grantRead   *AssignmentDatabaseQualificationReadConfig
+	audit            *cnpgAuditCutAuthority
+	local            map[string]string
+	load             func() (map[string]string, error)
+	readProfile      func() ([]byte, error)
+	mu               sync.Mutex
+	pinned           map[string]string
+	capture          http.Handler
+	qualify          dbordereffect.CaptureCNPGQualificationDryRun
+	metadataKey      ed25519.PrivateKey
+	material         func(context.Context, cnpgKindMaterialQuery) (cnpgKindMaterialEvidence, error)
+	grants           *cnpgMaterialGrants
+	grantRead        *AssignmentDatabaseQualificationReadConfig
+	migrationMachine dbordereffect.ReadCNPGMigrationMachineTLS
 }
 
 func installCNPGKindReader(server *http.Server, a *cnpgAuditCutAuthority, local map[string]string) *cnpgKindReader {
@@ -200,7 +203,20 @@ func (r *cnpgKindReader) openCapture(ctx context.Context, pins map[string]string
 	}
 	var migrationBroker http.Handler = http.NotFoundHandler()
 	if cnpg.file.Migration != nil {
-		migrationBroker = p.protectedMigrationBrokerHandler(r.audit, caller)
+		if os.Getenv(kindidentity.CNPGMigrationHolderEnabledEnv) != "true" {
+			migrationBroker = p.protectedMigrationBrokerHandler(r.audit, caller)
+		}
+		r.migrationMachine = func(ctx context.Context, db dbordereffect.CNPGMigrationDatabase) (dbordereffect.CNPGMigrationMachineTLS, error) {
+			if !r.audit.armed(ctx) {
+				return dbordereffect.CNPGMigrationMachineTLS{}, dborderowner.ErrUnavailable
+			}
+			pem, err := p.readMigrationBroker(ctx, r.audit, grantRead, db)
+			defer clear(pem.TLSKey)
+			if err != nil {
+				return dbordereffect.CNPGMigrationMachineTLS{}, err
+			}
+			return pem.MachineTLS(db)
+		}
 	}
 	metadataKey, err := qualificationSigningKey(cfg.Read.CNPG, caller, cfg.Read.CapturePublicKey, cfg.CaptureSeedFile)
 	if err != nil {
@@ -221,6 +237,26 @@ func (r *cnpgKindReader) openCapture(ctx context.Context, pins map[string]string
 		}
 	})
 	return r.capture, nil
+}
+
+func (r *cnpgKindReader) localMigrationMachineTLS(ctx context.Context, database dbordereffect.CNPGMigrationDatabase) (
+	dbordereffect.CNPGMigrationMachineTLS, error,
+) {
+	var empty dbordereffect.CNPGMigrationMachineTLS
+	pins, err := r.enrolled()
+	if err != nil {
+		return empty, err
+	}
+	if _, err := r.openCapture(ctx, pins); err != nil {
+		return empty, err
+	}
+	r.mu.Lock()
+	read := r.migrationMachine
+	r.mu.Unlock()
+	if read == nil {
+		return empty, dborderowner.ErrDenied
+	}
+	return read(ctx, database)
 }
 
 func (r *cnpgKindReader) captureInstalledQualification(ctx context.Context, request dbordereffect.CNPGQualificationRequest) (dbordereffect.SignedCNPGQualificationCapture, error) {

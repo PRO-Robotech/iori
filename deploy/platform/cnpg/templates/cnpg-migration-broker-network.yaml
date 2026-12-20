@@ -1,7 +1,17 @@
-{{- if and (.Values.managedQualification | default dict).kindAudit (include "iori.cnpgTenantMigrationInstalled" .) }}
+{{- $managed := .Values.managedQualification | default dict }}
+{{- $holder := $managed.migrationBrokerCustody }}
+{{- if and $holder (not (and (kindIs "bool" $holder) $managed.kindAudit (include "iori.cnpgTenantMigrationInstalled" .))) }}
+{{- fail "migrationBrokerCustody requires the installed native CNPG migration profile" }}
+{{- end }}
+{{- if and $managed.kindAudit (include "iori.cnpgTenantMigrationInstalled" .) }}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
-metadata: {name: iori-cnpg-migration-broker, namespace: prt-cnpg}
+metadata:
+  name: iori-cnpg-migration-broker
+  namespace: prt-cnpg
+  {{- if $holder }}
+  annotations: {iori.pro-robotech.io/migration-broker-custody: "true"}
+  {{- end }}
 spec:
   podSelector:
     matchLabels: {cnpg.io/podRole: instance, cnpg.io/instanceRole: primary}
@@ -9,8 +19,37 @@ spec:
   ingress:
     - from:
         - namespaceSelector:
+            {{- if $holder }}
+            matchLabels: {kubernetes.io/metadata.name: prt-cnpg}
+          podSelector:
+            matchLabels: {app.kubernetes.io/name: iori-cnpg-qualification-capture, app.kubernetes.io/instance: cnpg}
+            {{- else }}
             matchLabels: {kubernetes.io/metadata.name: prt-iori}
           podSelector:
             matchLabels: {app.kubernetes.io/name: iori-proxy, app.kubernetes.io/instance: iori-proxy}
+            {{- end }}
       ports: [{protocol: TCP, port: 5432}]
+{{- if $holder }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: iori-cnpg-migration-holder, namespace: prt-cnpg}
+spec:
+  podSelector:
+    matchLabels: {app.kubernetes.io/name: iori-cnpg-qualification-capture, app.kubernetes.io/instance: cnpg}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: prt-cnpg}
+          podSelector:
+            matchLabels: {cnpg.io/podRole: instance, cnpg.io/instanceRole: primary}
+      ports: [{protocol: TCP, port: 5432}]
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: prt-openbao}
+          podSelector:
+            matchLabels: {app.kubernetes.io/name: openbao, app.kubernetes.io/instance: openbao, component: server}
+      ports: [{protocol: TCP, port: 8200}]
+{{- end }}
 {{- end }}

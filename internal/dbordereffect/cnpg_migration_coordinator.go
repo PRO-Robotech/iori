@@ -29,6 +29,16 @@ type CNPGMigrationCoordinator struct {
 	broker  cnpgMigrationRoleBroker
 	journal CNPGMigrationLeaseJournal
 	stage   CNPGMigrationCredentialStager
+	holder  *CNPGMigrationHolderExecution
+}
+
+// CNPGMigrationHolderExecution connects the coordinator to the durable
+// execution authority. Calls carry the exact lease and public evidence.
+type CNPGMigrationHolderExecution struct {
+	Issue          func(context.Context, CNPGMigrationLeaseRecord, CNPGMigrationApprovalReceipt, CNPGMigrationPod) (CNPGMigrationSQLIdentity, error)
+	Drain          func(context.Context, CNPGMigrationLeaseRecord) error
+	ServerCA       []byte
+	ServerCASHA256 string
 }
 
 func NewCNPGMigrationCoordinator(broker *CNPGMigrationBroker, journal CNPGMigrationLeaseJournal,
@@ -38,6 +48,24 @@ func NewCNPGMigrationCoordinator(broker *CNPGMigrationBroker, journal CNPGMigrat
 		return nil, dborderowner.ErrInvalid
 	}
 	return &CNPGMigrationCoordinator{broker: broker, journal: journal, stage: stage}, nil
+}
+
+// NewCNPGMigrationHolderCoordinator keeps reserve, stage, acknowledgement
+// and workload delivery in the proxy while the credential holder runs SQL.
+func NewCNPGMigrationHolderCoordinator(broker *CNPGMigrationBroker, journal CNPGMigrationLeaseJournal,
+	stage *CNPGMigrationOpenBaoStage, holder CNPGMigrationHolderExecution,
+) (*CNPGMigrationCoordinator, error) {
+	coordinator, err := NewCNPGMigrationCoordinator(broker, journal, stage)
+	if err != nil {
+		return nil, err
+	}
+	ca, cert, ok := publicCNPGCA(holder.ServerCA, time.Now())
+	if !ok || cnpgCertificateDigest(cert) != holder.ServerCASHA256 || holder.Issue == nil || holder.Drain == nil {
+		return nil, dborderowner.ErrInvalid
+	}
+	holder.ServerCA = []byte(ca)
+	coordinator.holder = &holder
+	return coordinator, nil
 }
 
 // Issue returns the exact Pod's credential only after the durable reservation,
@@ -88,7 +116,7 @@ func (c *CNPGMigrationCoordinator) Issue(ctx context.Context, approval CNPGMigra
 	if !validMigrationPassword(password) {
 		return empty, dborderowner.ErrDenied
 	}
-	material, err := c.broker.Issue(ctx, key, approval, signature, pod, password)
+	material, err := c.issue(ctx, reserved, CNPGMigrationApprovalReceipt{Approval: approval, Signature: signature}, pod, password)
 	if err != nil {
 		return empty, err
 	}
@@ -112,6 +140,29 @@ func (c *CNPGMigrationCoordinator) Issue(ctx context.Context, approval CNPGMigra
 	return material, nil
 }
 
+func (c *CNPGMigrationCoordinator) issue(ctx context.Context, record CNPGMigrationLeaseRecord, receipt CNPGMigrationApprovalReceipt,
+	pod CNPGMigrationPod, password []byte,
+) (CNPGMigrationCredential, error) {
+	key := record.Request.Key
+	if c.holder == nil {
+		return c.broker.Issue(ctx, key, receipt.Approval, receipt.Signature, pod, password)
+	}
+	identity, err := c.holder.Issue(ctx, record, receipt, pod)
+	if err != nil || ctx.Err() != nil {
+		return CNPGMigrationCredential{}, migrationBrokerError(err)
+	}
+	target, err := CNPGMaterialTargetForOrder(key.Database.Namespace, key.Database.Order)
+	if err != nil || !identity.ConfirmedLease(record) {
+		return CNPGMigrationCredential{}, dborderowner.ErrDenied
+	}
+	ca, cert, ok := publicCNPGCA(c.holder.ServerCA, time.Now())
+	if !ok || cnpgCertificateDigest(cert) != c.holder.ServerCASHA256 {
+		return CNPGMigrationCredential{}, dborderowner.ErrUnavailable
+	}
+	host := target.ClusterName + "-rw." + key.Database.Namespace.Namespace + ".svc"
+	return CNPGMigrationCredential{Lease: key, Identity: identity, DSN: migrationDatabaseURL(key.Login, password, host), CA: []byte(ca)}, nil
+}
+
 func (r CNPGMigrationLeaseRecord) open() bool {
 	return (r.Phase == CNPGMigrationReserved || r.Phase == CNPGMigrationIssued) && time.Now().Before(r.Request.ExpiresAt)
 }
@@ -119,7 +170,7 @@ func (r CNPGMigrationLeaseRecord) open() bool {
 // Revoke fences control issue first, then disables and drains the tenant
 // login and destroys the staged password before advancing the durable phase.
 func (c *CNPGMigrationCoordinator) Revoke(ctx context.Context, request CNPGMigrationLeaseRequest) error {
-	if c == nil || c.broker == nil || ctx == nil || ctx.Err() != nil {
+	if c == nil || (c.broker == nil && c.holder == nil) || ctx == nil || ctx.Err() != nil {
 		return dborderowner.ErrUnavailable
 	}
 	if !request.Valid() {
@@ -139,17 +190,33 @@ func (c *CNPGMigrationCoordinator) Revoke(ctx context.Context, request CNPGMigra
 	default:
 		return dborderowner.ErrDenied
 	}
-	drained, drainErr := c.broker.Retire(ctx, request.Key)
+	var stageErr error
+	if c.holder != nil {
+		// A remote drain can outlast this reconcile. Consume the staged value
+		// immediately once the exact control lease is irreversibly fenced.
+		stageErr = c.stage.Destroy(ctx, closed)
+	}
+	drained, drainErr := c.drain(ctx, closed)
 	if ctx.Err() != nil {
 		return dborderowner.ErrUnavailable
 	}
 	// Closing already authorizes consuming the staged value. Stop retaining
 	// it if the tenant is unreachable while its SQL fence is still pending.
-	stageErr := c.stage.Destroy(ctx, closed)
+	if c.holder == nil {
+		stageErr = c.stage.Destroy(ctx, closed)
+	}
 	if drainErr != nil || !drained || stageErr != nil || ctx.Err() != nil {
 		return migrationBrokerError(errors.Join(drainErr, stageErr))
 	}
 	return c.journal.FinishRevoke(ctx, closed)
+}
+
+func (c *CNPGMigrationCoordinator) drain(ctx context.Context, record CNPGMigrationLeaseRecord) (bool, error) {
+	if c.holder == nil {
+		return c.broker.Retire(ctx, record.Request.Key)
+	}
+	err := c.holder.Drain(ctx, record)
+	return err == nil, err
 }
 
 // ReconcileRevocations advances a bounded page of closing or expired leases.

@@ -1,3 +1,25 @@
+{{- define "iori.kindMigrationBrokerCustody" -}}
+{{- $orders := .Values.databaseOrder | default dict -}}
+{{- if get $orders "migrationBrokerCustody" -}}
+  {{- if not (and (kindIs "bool" $orders.migrationBrokerCustody) (include "iori.apiCNPGKindWriterFenceEnabled" .) (include "iori.apiDatabaseMigrationEnabled" .)) -}}
+    {{- fail "migrationBrokerCustody requires the installed native Job and CNPG migration profiles" -}}
+  {{- end -}}
+  {{- range $namespace, $name := dict "prt-cnpg" "iori-cnpg-migration-broker" "prt-openbao" "openbao-native-audit" -}}
+    {{- $record := lookup "networking.k8s.io/v1" "NetworkPolicy" $namespace $name | default dict -}}
+    {{- $metadata := get $record "metadata" | default dict -}}
+    {{- if not (and (eq $record.apiVersion "networking.k8s.io/v1") (eq $record.kind "NetworkPolicy")
+                    (eq $metadata.namespace $namespace) (eq $metadata.name $name) $metadata.uid (empty $metadata.deletionTimestamp)
+                    (eq (dig "annotations" "iori.pro-robotech.io/migration-broker-custody" "" $metadata) "true")
+                    (eq (dig "annotations" "meta.helm.sh/release-namespace" "" $metadata) $namespace)
+                    (eq (dig "annotations" "meta.helm.sh/release-name" "" $metadata) (trimPrefix "prt-" $namespace))
+                    (eq (dig "labels" "app.kubernetes.io/managed-by" "" $metadata) "Helm")) -}}
+      {{- fail (printf "migrationBrokerCustody requires the installed %s/%s policy" $namespace $name) -}}
+    {{- end -}}
+  {{- end -}}
+  true
+{{- end -}}
+{{- end -}}
+
 {{- define "iori.nativeJobMigrationDelivery" -}}
 {{- $root := .root -}}
 {{- $database := "/var/run/iori/database-workload" -}}
@@ -24,11 +46,17 @@
         "peerUri" (include "iori.databaseProviderURI" $root) "tls" $provider)
         "peerSpkiSha256File" (printf "%s/%s" $database (include "iori.databaseProviderStatusPin" $root))) -}}
 {{- end -}}
+{{- if include "iori.kindMigrationBrokerCustody" $root -}}
+  {{- $_ := set $proof "brokerHolder" (dict "publicCaFile" (printf "%s/openbao-root.crt" $database)
+          "caDerSha256" $enrollment.kubernetes.serverCA.rootDerSha256 "recipientUid" $enrollment.kubernetes.qualifierUid) -}}
+{{- else -}}
+  {{- $_ := set $proof "capture" $capture -}}
+{{- end -}}
 {{- $leases := dict "database" (include "iori.nativeJobDatabase" "migration" | mustFromJson) "wal" .wal "timeout" "5s" -}}
 {{- merge (dict "cnpgFile" (printf "%s/cnpg.json" $database)
       "approvalKeyFile" "/var/run/iori/public-pins/iori-api-migration-approval.ed25519"
       "lease" $leases "leaseWALPeerSpkiFile" (printf "%s/iori-proxy-server.spki.sha256" $database)
-      "stage" $stage "capture" $capture
+      "stage" $stage
       "openBaoCaFile" (printf "%s/openbao-serving-ca.crt" $database)
       "openBaoServerSpkiSha256" (get $pins "openbao-server.spki.sha256")) $proof | mustToJson -}}
 {{- end -}}

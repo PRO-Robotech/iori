@@ -50,6 +50,7 @@ type cnpgKindWriterFenceProfile struct {
 	CapturePublicKey        string                 `json:"capturePublicKey"`
 	QualifierUID            string                 `json:"qualifierUid"`
 	MigrationObservations   bool                   `json:"migrationObservations,omitempty"`
+	MigrationBroker         bool                   `json:"migrationBroker,omitempty"`
 }
 
 type cnpgKindWriterFenceEpoch struct {
@@ -75,6 +76,7 @@ func (c Config) attachCNPGKindWriterFence(lifetime context.Context, projection *
 		c.VaultProjectionAuthority == nil ||
 		projection.NativeWorkloads == nil || projection.NativeWorkloads.QualificationCallerURI != qualificationCaptureTargetURI ||
 		(p.MigrationObservations && (c.Runtime.DatabaseMigration == nil || c.DatabaseEnrollmentDirectory == nil)) ||
+		(p.MigrationBroker && !p.MigrationObservations) ||
 		projection.Listener.Addr != cnpgKindWriterFenceAddress {
 		return dborderowner.ErrInvalid
 	}
@@ -86,6 +88,9 @@ func (c Config) attachCNPGKindWriterFence(lifetime context.Context, projection *
 		}
 		if p.MigrationObservations {
 			projection.CNPGMigrationReadPeer = authority.migrationReadPeer
+			if p.MigrationBroker {
+				projection.CNPGMigrationBrokerRecipientUID = p.QualifierUID
+			}
 		}
 		files := c.VaultProjectionAuthority.Listen
 		listener.GetCertificate = func(*tls.ClientHelloInfo) (*tls.Certificate, error) {

@@ -6,9 +6,11 @@ package dbordereffect
 import (
 	"context"
 	"errors"
+	"net/url"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
 )
@@ -73,6 +75,64 @@ func TestCNPGMigrationCoordinatorReconcilesClosingLeaseAfterRestart(t *testing.T
 	if err := restarted.ReconcileRevocations(t.Context(), 8); err != nil ||
 		j.record.Phase != CNPGMigrationRetired || !slices.Equal(j.events, []string{"scan", "begin revoke", "drain", "destroy", "finish revoke"}) {
 		t.Fatalf("restart did not recover the exact closing lease: %v, %v", j.events, err)
+	}
+}
+
+func TestCNPGMigrationHolderDeliversOnlyAfterAcknowledgementAndConsumesBeforeDrain(t *testing.T) {
+	f := newCNPGMigrationFixture(t)
+	signature := f.sign(t, f.approval)
+	plan, err := f.verifier.Verify(t.Context(), f.approval, signature)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record := testCNPGMigrationLeaseRecord(t)
+	record.Request.Key.Database, record.Request.Key.Login, record.Request.Key.ApprovalDigest = f.approval.Target.Database, plan.Login(), plan.Digest()
+	record.Request.ExpiresAt = f.approval.ExpiresAt
+	pod := CNPGMigrationPod{Name: "fixture", UID: record.Request.Key.PodUID}
+	j := &migrationCoordinatorFixture{record: record, mode: "control commit uncertain"}
+	ca, cert, _ := testMaterialRoot(t, time.Now().Add(time.Hour))
+	holder := &CNPGMigrationHolderExecution{ServerCA: ca, ServerCASHA256: cnpgCertificateDigest(cert),
+		Issue: func(_ context.Context, got CNPGMigrationLeaseRecord, decision CNPGMigrationApprovalReceipt, requested CNPGMigrationPod) (CNPGMigrationSQLIdentity, error) {
+			j.events = append(j.events, "holder")
+			if got != record || requested != pod || decision.Approval != f.approval || !slices.Equal(decision.Signature, signature) {
+				t.Fatal("holder received a different lease or permit")
+			}
+			return CNPGMigrationSQLIdentity{DatabaseOID: 1, SchemaOID: 2, SchemaOwnerOID: 3, MigrationRoleOID: 4,
+				LoginOID: 19001, ValidUntil: record.Request.ExpiresAt}, nil
+		},
+		Drain: func(_ context.Context, got CNPGMigrationLeaseRecord) error {
+			j.events = append(j.events, "holder drain")
+			if got != j.record || got.Phase != CNPGMigrationClosing {
+				t.Fatal("holder drain did not obtain an irreversible lease fence")
+			}
+			if j.mode == "tenant unavailable" {
+				return dborderowner.ErrUnavailable
+			}
+			return nil
+		},
+	}
+	owner := CNPGMigrationCoordinator{broker: j, journal: j, stage: j, holder: holder}
+	if result, err := owner.Issue(t.Context(), f.approval, signature, pod); !errors.Is(err, dborderowner.ErrUnavailable) || result.DSN != "" || result.CA != nil {
+		t.Fatal("holder acknowledgment alone released a credential", err)
+	}
+	j.mode, j.events = "", nil
+	result, err := owner.Issue(t.Context(), f.approval, signature, pod)
+	dsn, parseErr := url.Parse(result.DSN)
+	target, targetErr := CNPGMaterialTargetForOrder(record.Request.Key.Database.Namespace, record.Request.Key.Database.Order)
+	if err != nil || parseErr != nil || targetErr != nil || dsn.User == nil || dsn.User.Username() != plan.Login() ||
+		dsn.Hostname() != target.ClusterName+"-rw."+record.Request.Key.Database.Namespace.Namespace+".svc" ||
+		dsn.Query().Get("sslmode") != "verify-full" || !slices.Equal(j.events, []string{"prepare", "reserve", "stage", "holder", "confirm"}) {
+		t.Fatal("authenticated receipt did not recover the exact local delivery", err)
+	}
+	j.mode, j.events = "tenant unavailable", nil
+	if err := owner.Revoke(t.Context(), record.Request); !errors.Is(err, dborderowner.ErrUnavailable) ||
+		j.record.Phase != CNPGMigrationClosing || !slices.Equal(j.events, []string{"begin revoke", "destroy", "holder drain"}) {
+		t.Fatal("a remote drain failure prevented early destruction", err)
+	}
+	j.mode, j.events = "", nil
+	if err := owner.Revoke(t.Context(), record.Request); err != nil || j.record.Phase != CNPGMigrationRetired ||
+		!slices.Equal(j.events, []string{"begin revoke", "destroy", "holder drain", "finish revoke"}) {
+		t.Fatal("exact closing replay did not finish after confirmed drain", err)
 	}
 }
 

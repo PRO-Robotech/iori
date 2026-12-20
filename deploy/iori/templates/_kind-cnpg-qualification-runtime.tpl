@@ -44,5 +44,13 @@
       "wal" $wal "walPeerSpkiSha256" "@iori-public:wal-server.spki.sha256" "read" $read
       "caller" (dict "peerUri" "spiffe://iori-kind.local/database-workload/verifier" "peerSpkiSha256" "@iori-public:verifier.spki.sha256")
       "captureSeedFile" (printf "%s/capture.key" $tls) "dryRunTokenFile" (printf "%s/qualifier/token" $mount) -}}
-{{- dict "cnpg.json" $cnpg "capture.json" ($capture | mustToJson) | mustToJson -}}
+{{- $profiles := dict "cnpg.json" $cnpg "capture.json" ($capture | mustToJson) -}}
+{{- if include "iori.kindMigrationBrokerCustody" . -}}
+  {{- $pins := include "iori.databaseOpenBaoV2EndpointPins" . | mustFromJson -}}
+  {{- $_ := set $profiles "migration-broker.json" (dict "version" 1
+           "recipientUid" .Values.databaseOrder.nativeEnrollment.kubernetes.qualifierUid
+           "openBaoServerSpkiSha256" (get $pins "openbao-server.spki.sha256") | mustToJson) -}}
+  {{- $_ := set $profiles "migration-openbao-ca.crt" (include "iori.trust.pem" "openbao-server.ca.crt") -}}
+{{- end -}}
+{{- $profiles | mustToJson -}}
 {{- end -}}

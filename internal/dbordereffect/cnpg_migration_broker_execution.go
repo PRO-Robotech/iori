@@ -7,6 +7,8 @@ import (
 	"context"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
 )
 
@@ -30,6 +32,18 @@ func NewCNPGMigrationBrokerExecution(broker *CNPGMigrationBroker, lease ReadCNPG
 		return nil, dborderowner.ErrInvalid
 	}
 	return &CNPGMigrationBrokerExecution{broker: broker, lease: lease, password: password}, nil
+}
+
+// DrainCNPGMigrationBroker uses the holder's local machine credentials and
+// exact closing lease. It has no staged-password or Job/Pod dependency.
+func DrainCNPGMigrationBroker(ctx context.Context, record CNPGMigrationLeaseRecord,
+	readCNPGMigrationMachineTLS ReadCNPGMigrationMachineTLS, lease ReadCNPGMigrationLease,
+) error {
+	if readCNPGMigrationMachineTLS == nil || lease == nil {
+		return dborderowner.ErrInvalid
+	}
+	broker := &CNPGMigrationBroker{readTLS: readCNPGMigrationMachineTLS, connect: pgx.ConnectConfig}
+	return (&CNPGMigrationBrokerExecution{broker: broker, lease: lease}).Drain(ctx, record)
 }
 
 func (e *CNPGMigrationBrokerExecution) Issue(ctx context.Context, record CNPGMigrationLeaseRecord,

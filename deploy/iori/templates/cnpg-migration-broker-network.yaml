@@ -1,4 +1,4 @@
-{{- if include "iori.kindCNPGMigrationProfile" . | mustFromJson }}
+{{- if and (include "iori.kindCNPGMigrationProfile" . | mustFromJson) (not (get (.Values.databaseOrder | default dict) "migrationBrokerCustody")) }}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata: {name: iori-cnpg-migration-broker, namespace: prt-iori}

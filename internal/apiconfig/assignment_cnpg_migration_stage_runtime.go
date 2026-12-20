@@ -113,6 +113,15 @@ func OpenAssignmentCNPGMigrationStage(ctx context.Context, path string) (*http.S
 			KubernetesTokenFile: cnpgMigrationStageKubernetesToken, OfferTokenFile: cnpgMigrationStageMount + "/issuer-token",
 			PodName: podName, PodUID: podUID},
 	}
+	holderEnabled := os.Getenv(kindidentity.CNPGMigrationHolderEnabledEnv) == "true"
+	if holderEnabled {
+		if err := journal.ConfirmHolderStageSource(startup); err != nil {
+			journal.Close()
+			return nil, nil, err
+		}
+		login.HolderReadToken = cnpgMigrationStageMount + "/holder-reader-token"
+		login.HolderWriteToken = cnpgMigrationStageMount + "/holder-writer-token"
+	}
 	issuer, err := dbordereffect.NewCNPGMigrationStageIssuer(dbordereffect.CNPGMigrationStageIssuerConfig{
 		InstallationID: profile.InstallationID, RootCAs: roots, ServerSPKISHA256: openBaoPin, Timeout: cnpgMigrationStageOperationTimeout,
 		Vault: vaultkv.Endpoint{Origin: databaseOpenBaoOrigin, Namespace: kindidentity.CNPGMigrationStageVaultNamespace,
@@ -123,11 +132,30 @@ func OpenAssignmentCNPGMigrationStage(ctx context.Context, path string) (*http.S
 		journal.Close()
 		return nil, nil, err
 	}
+	lifetime, stop := context.WithCancel(ctx)
+	done := make(chan struct{})
+	if holderEnabled {
+		go func() {
+			defer close(done)
+			reconcileCNPGMigrationHolderStage(lifetime, journal, issuer)
+		}()
+	} else {
+		close(done)
+	}
 	release := func() {
+		stop()
+		<-done
 		issuer.Close()
 		journal.Close()
 	}
-	handler, err := NewAssignmentCNPGMigrationStageHandler(caller, issuer.Issue)
+	handler, err := NewAssignmentCNPGMigrationStageHandler(caller, func(ctx context.Context,
+		claim dbordereffect.CNPGMigrationStageClaim,
+	) (dbordereffect.CNPGMigrationStageGrant, error) {
+		if claim.RecipientUID != "" && !holderEnabled {
+			return dbordereffect.CNPGMigrationStageGrant{}, dborderowner.ErrDenied
+		}
+		return issuer.Issue(ctx, claim)
+	})
 	if err != nil {
 		release()
 		return nil, nil, err
@@ -153,6 +181,36 @@ func OpenAssignmentCNPGMigrationStage(ctx context.Context, path string) (*http.S
 	server.BaseContext = func(net.Listener) context.Context { return ctx }
 	server.SetKeepAlivesEnabled(false)
 	return server, release, nil
+}
+
+func reconcileCNPGMigrationHolderStage(ctx context.Context, journal *dbordereffect.CNPGMigrationLeaseReaderPostgres,
+	issuer *dbordereffect.CNPGMigrationStageIssuer,
+) {
+	timer := time.NewTimer(0)
+	defer timer.Stop()
+	cursor := ""
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+			read, stop := context.WithTimeout(ctx, 3*time.Second)
+			pending, err := journal.PendingHolderStages(read, cursor, 8)
+			stop()
+			if err == nil {
+				for _, work := range pending {
+					attempt, cancel := context.WithTimeout(ctx, 8*time.Second)
+					_ = issuer.EnsureHolderRead(attempt, work.Lease, work.RecipientUID)
+					cancel()
+					cursor = work.DecisionID
+				}
+				if len(pending) < 8 {
+					cursor = ""
+				}
+			}
+			timer.Reset(500 * time.Millisecond)
+		}
+	}
 }
 
 func (p assignmentCNPGMigrationStageProfile) pins() (AssignmentDatabaseQualificationPeer, [sha256.Size]byte, [sha256.Size]byte, error) {

@@ -192,6 +192,14 @@ spec:
           ports:
             - {name: reader, containerPort: 18447}
             - {name: ops, containerPort: 18081}
+          {{- if $managed.migrationBrokerCustody }}
+          env:
+            - {name: IORI_NATIVE_MIGRATION_BROKER, value: "true"}
+            - name: IORI_CONTROLLER_POD_NAME
+              valueFrom: {fieldRef: {fieldPath: metadata.name}}
+            - name: IORI_CONTROLLER_POD_UID
+              valueFrom: {fieldRef: {fieldPath: metadata.uid}}
+          {{- end }}
           readinessProbe:
             httpGet: {path: /readyz, port: ops}
             timeoutSeconds: 2
@@ -247,6 +255,9 @@ spec:
             sources:
               - serviceAccountToken: {path: token, expirationSeconds: 600}
               - serviceAccountToken: {path: profile-reader.token, expirationSeconds: 600}
+              {{- if $managed.migrationBrokerCustody }}
+              - serviceAccountToken: {path: migration-holder.token, expirationSeconds: 600, audience: "iori://kind/cnpg-migration-holder"}
+              {{- end }}
               - configMap:
                   name: kube-root-ca.crt
                   items: [{key: ca.crt, path: ca.crt}]
@@ -257,7 +268,13 @@ spec:
               - configMap:
                   name: iori-cnpg-qualification-runtime
                   optional: true
-                  items: [{key: cnpg.json, path: cnpg.json}, {key: capture.json, path: capture.json}]
+                  items:
+                    - {key: cnpg.json, path: cnpg.json}
+                    - {key: capture.json, path: capture.json}
+                    {{- if $managed.migrationBrokerCustody }}
+                    - {key: migration-broker.json, path: migration-broker.json}
+                    - {key: migration-openbao-ca.crt, path: migration-openbao-ca.crt}
+                    {{- end }}
               - configMap:
                   name: {{ $public }}
                   optional: true

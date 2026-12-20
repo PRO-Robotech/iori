@@ -28,6 +28,7 @@ type AssignmentCNPGJobMigrationDeliveryConfig struct {
 	ReadPrepare    func(context.Context, jobissuance.ReceiptLookup) (jobissuance.Receipt, error)
 	Stage          *dbordereffect.CNPGMigrationOpenBaoStage
 	WaitNetwork    WaitCNPGMigrationNetwork
+	holder         *assignmentCNPGMigrationHolder
 }
 
 type WaitCNPGMigrationNetwork func(context.Context, dbordereffect.CNPGMigrationLeaseRequest, workloadfederation.JobMigrationWitness) error
@@ -66,7 +67,7 @@ type AssignmentCNPGJobMigrationDelivery struct {
 
 func NewAssignmentCNPGJobMigrationDelivery(cfg AssignmentCNPGJobMigrationDeliveryConfig) (*AssignmentCNPGJobMigrationDelivery, error) {
 	if len(cfg.ApprovalKey) != ed25519.PublicKeySize || ([ed25519.PublicKeySize]byte)(cfg.ApprovalKey) == ([ed25519.PublicKeySize]byte{}) ||
-		cfg.ReadDatabase == nil || cfg.ReadMachineTLS == nil || cfg.Journal == nil || cfg.ReadLease == nil ||
+		cfg.ReadDatabase == nil || (cfg.ReadMachineTLS == nil && cfg.holder == nil) || cfg.Journal == nil || cfg.ReadLease == nil ||
 		cfg.ReadPrepare == nil || cfg.Stage == nil || cfg.WaitNetwork == nil {
 		return nil, dborderowner.ErrInvalid
 	}
@@ -96,7 +97,12 @@ func (d *AssignmentCNPGJobMigrationDelivery) deliver(ctx context.Context, observ
 		return empty, err
 	}
 	journal := cnpgMigrationIssuanceJournal{cnpgMigrationNetworkJournal: d.config.Journal, handoff: handoff}
-	coordinator, err := dbordereffect.NewCNPGMigrationCoordinator(broker, journal, d.config.Stage)
+	var coordinator *dbordereffect.CNPGMigrationCoordinator
+	if d.config.holder == nil {
+		coordinator, err = dbordereffect.NewCNPGMigrationCoordinator(broker, journal, d.config.Stage)
+	} else {
+		coordinator, err = dbordereffect.NewCNPGMigrationHolderCoordinator(broker, journal, d.config.Stage, d.config.holder.issue(handoff))
+	}
 	if err != nil {
 		return empty, workloadfederation.ErrApprovalUnavailable
 	}
@@ -226,7 +232,12 @@ func (d *AssignmentCNPGJobMigrationDelivery) migrationBroker(ctx context.Context
 	if err != nil {
 		return nil, none, noPod, workloadfederation.ErrApprovalUnavailable
 	}
-	broker, err := dbordereffect.NewCNPGMigrationBroker(verify, readJob, d.config.ReadMachineTLS)
+	var broker *dbordereffect.CNPGMigrationBroker
+	if d.config.holder == nil {
+		broker, err = dbordereffect.NewCNPGMigrationBroker(verify, readJob, d.config.ReadMachineTLS)
+	} else {
+		broker, err = dbordereffect.NewCNPGMigrationAuthorizer(verify, readJob)
+	}
 	if err != nil {
 		return nil, none, noPod, workloadfederation.ErrApprovalUnavailable
 	}

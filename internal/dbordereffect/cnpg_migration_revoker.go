@@ -27,6 +27,16 @@ func NewCNPGMigrationRevoker(readTLS ReadCNPGMigrationMachineTLS, journal CNPGMi
 	return &CNPGMigrationRevoker{coordinator: &CNPGMigrationCoordinator{broker: broker, journal: journal, stage: stage}}, nil
 }
 
+func NewCNPGMigrationHolderRevoker(drain func(context.Context, CNPGMigrationLeaseRecord) error, journal CNPGMigrationLeaseJournal,
+	stage *CNPGMigrationOpenBaoStage,
+) (*CNPGMigrationRevoker, error) {
+	if drain == nil || journal == nil || stage == nil || stage.client == nil {
+		return nil, dborderowner.ErrInvalid
+	}
+	return &CNPGMigrationRevoker{coordinator: &CNPGMigrationCoordinator{journal: journal, stage: stage,
+		holder: &CNPGMigrationHolderExecution{Drain: drain}}}, nil
+}
+
 func (r *CNPGMigrationRevoker) Revoke(ctx context.Context, request CNPGMigrationLeaseRequest) error {
 	if r == nil || r.coordinator == nil {
 		return dborderowner.ErrUnavailable

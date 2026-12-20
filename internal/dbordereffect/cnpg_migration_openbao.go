@@ -22,6 +22,7 @@ import (
 	"github.com/gowebpki/jcs"
 
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
+	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
 )
 
@@ -34,16 +35,18 @@ const (
 	CNPGMigrationStageCreate  CNPGMigrationStageAction = "create"
 	CNPGMigrationStageInspect CNPGMigrationStageAction = "inspect"
 	CNPGMigrationStageDestroy CNPGMigrationStageAction = "destroy"
+	CNPGMigrationStagePrepare CNPGMigrationStageAction = "prepare"
 )
 
 // CNPGMigrationStageClaim identifies one action on one exact KV path.
 // The issuer reads the control journal independently before minting a
 // no-default-policy credential for the current version and action.
 type CNPGMigrationStageClaim struct {
-	Record    CNPGMigrationLeaseRecord
-	Action    CNPGMigrationStageAction
-	Namespace string
-	Path      string
+	Record       CNPGMigrationLeaseRecord
+	Action       CNPGMigrationStageAction
+	Namespace    string
+	Path         string
+	RecipientUID string `json:"recipientUid,omitempty"`
 }
 
 type CNPGMigrationStageGrant struct {
@@ -63,19 +66,22 @@ type CNPGMigrationOpenBaoStageConfig struct {
 	ServerSPKISHA256 [sha256.Size]byte
 	Timeout          time.Duration
 	Issue            IssueCNPGMigrationStageGrant
+	RecipientUID     string
 }
 
 type CNPGMigrationOpenBaoStage struct {
-	vault  vaultkv.Endpoint
-	origin url.URL
-	client *http.Client
-	issue  IssueCNPGMigrationStageGrant
+	vault        vaultkv.Endpoint
+	origin       url.URL
+	client       *http.Client
+	issue        IssueCNPGMigrationStageGrant
+	recipientUID string
 }
 
 func NewCNPGMigrationOpenBaoStage(config CNPGMigrationOpenBaoStageConfig) (*CNPGMigrationOpenBaoStage, error) {
 	if config.Vault.Validate() != nil || config.Vault.KVMount != CNPGMigrationStagingMount ||
 		config.RootCAs == nil || config.RootCAs.Equal(x509.NewCertPool()) ||
-		config.ServerSPKISHA256 == ([sha256.Size]byte{}) || config.Timeout <= 0 || config.Issue == nil {
+		config.ServerSPKISHA256 == ([sha256.Size]byte{}) || config.Timeout <= 0 || config.Issue == nil ||
+		(config.RecipientUID != "" && !jwsv1.ValidJTI(config.RecipientUID)) {
 		return nil, dborderowner.ErrInvalid
 	}
 	origin, err := url.Parse(config.Vault.Origin)
@@ -90,7 +96,8 @@ func NewCNPGMigrationOpenBaoStage(config CNPGMigrationOpenBaoStageConfig) (*CNPG
 		}
 		return nil
 	}
-	return &CNPGMigrationOpenBaoStage{vault: config.Vault, origin: *origin, client: client, issue: config.Issue}, nil
+	return &CNPGMigrationOpenBaoStage{vault: config.Vault, origin: *origin, client: client, issue: config.Issue,
+		recipientUID: config.RecipientUID}, nil
 }
 
 // OpenCNPGMigrationStagedPasswordReader exposes only the exact native GET for
@@ -111,6 +118,12 @@ func (c *CNPGMigrationOpenBaoStage) Close() {
 
 // CNPGMigrationStagePath is the canonical literal ACL path without /v1/.
 func CNPGMigrationStagePath(record CNPGMigrationLeaseRecord, action CNPGMigrationStageAction) (string, error) {
+	return CNPGMigrationStageRecipientPath(record, action, "")
+}
+
+// CNPGMigrationStageRecipientPath binds timed custody to the installed
+// receiver's Kubernetes UID. The native auth policy uses the same UID path.
+func CNPGMigrationStageRecipientPath(record CNPGMigrationLeaseRecord, action CNPGMigrationStageAction, recipientUID string) (string, error) {
 	if !record.Valid() || (!record.open() && record.Phase != CNPGMigrationClosing) {
 		return "", dborderowner.ErrDenied
 	}
@@ -118,22 +131,32 @@ func CNPGMigrationStagePath(record CNPGMigrationLeaseRecord, action CNPGMigratio
 	switch action {
 	case CNPGMigrationStageRead, CNPGMigrationStageCreate:
 		verb = "data"
-	case CNPGMigrationStageInspect:
+	case CNPGMigrationStageInspect, CNPGMigrationStagePrepare:
 		verb = "metadata"
 	case CNPGMigrationStageDestroy:
 		verb = "destroy"
 	default:
 		return "", dborderowner.ErrInvalid
 	}
-	if (verb == "metadata" || verb == "destroy") && record.Phase != CNPGMigrationClosing ||
-		action == CNPGMigrationStageRead && record.Phase == CNPGMigrationClosing {
+	if (recipientUID != "" && !jwsv1.ValidJTI(recipientUID)) ||
+		(action == CNPGMigrationStagePrepare && (recipientUID == "" || record.Phase != CNPGMigrationReserved)) ||
+		(action == CNPGMigrationStageInspect && recipientUID == "" && record.Phase != CNPGMigrationClosing) ||
+		(action == CNPGMigrationStageDestroy && record.Phase != CNPGMigrationClosing) ||
+		(action == CNPGMigrationStageRead && record.Phase == CNPGMigrationClosing) {
 		return "", dborderowner.ErrDenied
 	}
 	key := record.Request.Key
 	scope := key.Database.Order.Key.Scope
 	address := scope.Address
-	return strings.Join([]string{CNPGMigrationStagingMount, verb, scope.InstallationID, address.AccountID,
-		address.ProjectID, address.EnvironmentID, key.Database.SourceID, key.DecisionID}, "/"), nil
+	parts := []string{CNPGMigrationStagingMount, verb, scope.InstallationID, address.AccountID,
+		address.ProjectID, address.EnvironmentID, key.Database.SourceID, key.DecisionID}
+	if recipientUID != "" {
+		// The holder ACL pins the first UID literally and obtains the
+		// second from Kubernetes auth. Replacing the ServiceAccount cannot
+		// open this path or another receiver's path through an older role.
+		parts = append(parts, recipientUID, recipientUID)
+	}
+	return strings.Join(parts, "/"), nil
 }
 
 type cnpgMigrationStageData struct {
@@ -158,6 +181,11 @@ func (c *CNPGMigrationOpenBaoStage) Stage(ctx context.Context, record CNPGMigrat
 	password, err := c.read(ctx, record)
 	if !errors.Is(err, dborderowner.ErrNotFound) {
 		return password, err
+	}
+	if c.recipientUID != "" {
+		if err := c.prepareExpiry(ctx, record); err != nil {
+			return nil, err
+		}
 	}
 	var random [32]byte
 	defer clear(random[:])
@@ -197,7 +225,8 @@ func (c *CNPGMigrationOpenBaoStage) read(ctx context.Context, record CNPGMigrati
 	}
 	var payload cnpgMigrationStageData
 	if !decodeMigrationStage(raw, &response) || json.Unmarshal(response.Data.Data, &payload) != nil ||
-		response.Data.Metadata.Version != 1 || response.Data.Metadata.Destroyed || response.Data.Metadata.DeletionTime != "" {
+		response.Data.Metadata.Version != 1 || response.Data.Metadata.Destroyed ||
+		!validMigrationStageExpiry(response.Data.Metadata.DeletionTime, c.recipientUID, record, time.Now()) {
 		return nil, dborderowner.ErrUnavailable
 	}
 	password := []byte(payload.Password)
@@ -209,13 +238,55 @@ func (c *CNPGMigrationOpenBaoStage) read(ctx context.Context, record CNPGMigrati
 	return password, nil
 }
 
+func validMigrationStageExpiry(raw, recipient string, record CNPGMigrationLeaseRecord, now time.Time) bool {
+	if recipient == "" {
+		return raw == ""
+	}
+	expires, err := time.Parse(time.RFC3339Nano, raw)
+	return err == nil && now.Before(expires) && !expires.After(record.Request.ExpiresAt)
+}
+
+func (c *CNPGMigrationOpenBaoStage) prepareExpiry(ctx context.Context, record CNPGMigrationLeaseRecord) error {
+	metadata, err := c.metadata(ctx, record)
+	if err != nil && !errors.Is(err, dborderowner.ErrNotFound) {
+		return err
+	}
+	if metadata.CurrentVersion == 1 {
+		return nil
+	}
+	// The remaining operation budget leaves room for the CAS write. The
+	// fresh value and the holder enroller both confirm the native deadline.
+	ttl := time.Until(record.Request.ExpiresAt).Truncate(time.Second) - 12*time.Second
+	if ttl <= 0 {
+		return dborderowner.ErrDenied
+	}
+	// OpenBao's ACL matches the literal request value before the native KV
+	// endpoint converts max_versions to an integer.
+	body, err := json.Marshal(map[string]any{"cas_required": true, "max_versions": "1", "delete_version_after": ttl.String()})
+	if err != nil {
+		return dborderowner.ErrUnavailable
+	}
+	reply, err := c.call(ctx, record, CNPGMigrationStagePrepare, body)
+	clear(reply)
+	if err != nil {
+		return err
+	}
+	metadata, err = c.metadata(ctx, record)
+	if err != nil || !metadata.CASRequired || metadata.MaxVersions != 1 || metadata.DeleteAfter != ttl.String() {
+		return dborderowner.ErrUnavailable
+	}
+	return nil
+}
+
 func (c *CNPGMigrationOpenBaoStage) create(ctx context.Context, record CNPGMigrationLeaseRecord, data cnpgMigrationStageData) error {
+	cas := any(0)
+	if c.recipientUID != "" {
+		cas = "0"
+	}
 	body, err := json.Marshal(struct {
-		Options struct {
-			CAS int `json:"cas"`
-		} `json:"options"`
-		Data cnpgMigrationStageData `json:"data"`
-	}{Data: data})
+		Options map[string]any         `json:"options"`
+		Data    cnpgMigrationStageData `json:"data"`
+	}{Options: map[string]any{"cas": cas}, Data: data})
 	defer clear(body)
 	if err != nil {
 		return dborderowner.ErrUnavailable
@@ -255,24 +326,43 @@ func (c *CNPGMigrationOpenBaoStage) Destroy(ctx context.Context, record CNPGMigr
 }
 
 func (c *CNPGMigrationOpenBaoStage) destroyed(ctx context.Context, record CNPGMigrationLeaseRecord) (bool, error) {
-	raw, err := c.call(ctx, record, CNPGMigrationStageInspect, nil)
-	defer clear(raw)
+	meta, err := c.metadata(ctx, record)
 	if err != nil {
 		return false, err
 	}
-	var response struct {
-		Data struct {
-			CurrentVersion int64 `json:"current_version"`
-			Versions       map[string]struct {
-				Destroyed *bool `json:"destroyed"`
-			} `json:"versions"`
-		} `json:"data"`
+	if c.recipientUID != "" && meta.CurrentVersion == 0 && len(meta.Versions) == 0 {
+		return false, dborderowner.ErrNotFound
 	}
-	if !decodeMigrationStage(raw, &response) || response.Data.CurrentVersion != 1 ||
-		len(response.Data.Versions) != 1 || response.Data.Versions["1"].Destroyed == nil {
+	if meta.CurrentVersion != 1 || len(meta.Versions) != 1 || meta.Versions["1"].Destroyed == nil {
 		return false, dborderowner.ErrDenied
 	}
-	return *response.Data.Versions["1"].Destroyed, nil
+	return *meta.Versions["1"].Destroyed, nil
+}
+
+type cnpgMigrationStageMetadata struct {
+	CurrentVersion int64  `json:"current_version"`
+	CASRequired    bool   `json:"cas_required"`
+	MaxVersions    int    `json:"max_versions"`
+	DeleteAfter    string `json:"delete_version_after"`
+	Versions       map[string]struct {
+		Destroyed    *bool  `json:"destroyed"`
+		DeletionTime string `json:"deletion_time"`
+	} `json:"versions"`
+}
+
+func (c *CNPGMigrationOpenBaoStage) metadata(ctx context.Context, record CNPGMigrationLeaseRecord) (cnpgMigrationStageMetadata, error) {
+	raw, err := c.call(ctx, record, CNPGMigrationStageInspect, nil)
+	defer clear(raw)
+	if err != nil {
+		return cnpgMigrationStageMetadata{}, err
+	}
+	var response struct {
+		Data cnpgMigrationStageMetadata `json:"data"`
+	}
+	if !decodeMigrationStage(raw, &response) || response.Data.CurrentVersion < 0 || response.Data.CurrentVersion > 1 {
+		return cnpgMigrationStageMetadata{}, dborderowner.ErrDenied
+	}
+	return response.Data, nil
 }
 
 func (c *CNPGMigrationOpenBaoStage) call(ctx context.Context, record CNPGMigrationLeaseRecord, action CNPGMigrationStageAction,
@@ -281,11 +371,11 @@ func (c *CNPGMigrationOpenBaoStage) call(ctx context.Context, record CNPGMigrati
 	if c == nil || c.client == nil || ctx == nil || ctx.Err() != nil {
 		return nil, dborderowner.ErrUnavailable
 	}
-	path, err := CNPGMigrationStagePath(record, action)
+	path, err := CNPGMigrationStageRecipientPath(record, action, c.recipientUID)
 	if err != nil {
 		return nil, err
 	}
-	claim := CNPGMigrationStageClaim{Record: record, Action: action, Namespace: c.vault.Namespace, Path: path}
+	claim := CNPGMigrationStageClaim{Record: record, Action: action, Namespace: c.vault.Namespace, Path: path, RecipientUID: c.recipientUID}
 	grant, err := c.issue(ctx, claim)
 	if err != nil || ctx.Err() != nil {
 		return nil, migrationBrokerError(err)
@@ -304,7 +394,7 @@ func (c *CNPGMigrationOpenBaoStage) call(ctx context.Context, record CNPGMigrati
 	switch action {
 	case CNPGMigrationStageRead:
 		endpoint.RawQuery = "version=1"
-	case CNPGMigrationStageCreate:
+	case CNPGMigrationStageCreate, CNPGMigrationStagePrepare:
 		method = http.MethodPost
 	case CNPGMigrationStageDestroy:
 		method = http.MethodPut
