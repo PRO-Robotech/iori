@@ -1699,27 +1699,80 @@ PUBLIC_GATEWAY_INIT_MOUNTS = {
 }
 
 
-def public_gateway_object(obj, version, kind, namespace, name, release=None):
+def installed_object(obj, version, kind, namespace, name, release=None):
     meta = obj.get("metadata", {})
     require(obj.get("apiVersion") == version and obj.get("kind") == kind and meta.get("namespace") == namespace
             and meta.get("name") == name and managed_https_uid(meta.get("uid")) and not meta.get("deletionTimestamp"),
-            f"unexpected public gateway {kind} identity")
+            f"unexpected {namespace}/{name} {kind} identity")
     if release:
         annotations = meta.get("annotations", {})
         require(meta.get("labels", {}).get("app.kubernetes.io/managed-by") == "Helm"
                 and annotations.get("meta.helm.sh/release-name") == release
                 and annotations.get("meta.helm.sh/release-namespace") == namespace and not meta.get("ownerReferences"),
-                f"unexpected public gateway {kind} Helm owner")
+                f"unexpected {namespace}/{name} {kind} Helm owner")
     return meta
 
 
-def verify_carrier_publication(read, package):
-    """Bind the pre-verified package to the immutable Zot input and publication receipt."""
+def release_manifest(package):
     raw = (package / "release.json").read_bytes()
     sums = (package / "SHA256SUMS").read_text(encoding="utf-8").splitlines()
     require([line for line in sums if line.endswith("  release.json")] ==
             [hashlib.sha256(raw).hexdigest() + "  release.json"], "unexpected release.json checksum")
-    component = json.loads(raw, object_pairs_hook=unique_json_object)["components"]["iori-launch-init"]
+    return console_json_object(raw)
+
+
+def verify_console_candidate(read, client):
+    """The local attach client and both running Pod images must belong to the same package."""
+    manifest = release_manifest(client.parent.parent)
+    revision = manifest.get("sourceRevision")
+    components = manifest["components"]
+    local, admin = components["iori"], components["iori-admin"]
+    digest = admin.get("digest")
+    require(isinstance(revision, str) and re.fullmatch("[0-9a-f]{40}", revision)
+            and local.get("path") == "bin/iori" and client.name == "iori" and client.parent.name == "bin"
+            and admin.get("path") == "oci/iori-admin" and isinstance(digest, str)
+            and re.fullmatch("sha256:[0-9a-f]{64}", digest), "invalid admin or local CLI package coordinates")
+    checksum = hashlib.sha256()
+    with client.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1 << 20), b""):
+            checksum.update(chunk)
+    require(checksum.hexdigest() == local.get("sha256"), "local iori client differs from the candidate")
+
+    ns = "prt-iori"
+    sts = read("-n", ns, "get", "statefulset.apps", "iori-admin")
+    holder = installed_object(sts, "apps/v1", "StatefulSet", ns, "iori-admin", "iori")
+    pod = read("-n", ns, "get", "pod", "iori-admin-0")
+    meta = installed_object(pod, "v1", "Pod", ns, "iori-admin-0")
+    owners = meta.get("ownerReferences", [])
+    status = pod.get("status", {})
+    require(len(owners) == 1 and owners[0].get("kind") == "StatefulSet" and owners[0].get("apiVersion") == "apps/v1"
+            and owners[0].get("name") == "iori-admin" and owners[0].get("uid") == holder["uid"]
+            and owners[0].get("controller") is True and status.get("phase") == "Running"
+            and [c.get("status") for c in status.get("conditions", []) if c.get("type") == "Ready"] == ["True"],
+            "admin Pod is not ready under the installed StatefulSet")
+    template = sts["spec"]["template"]
+    expected = None
+    for obj in (template, pod):
+        spec = obj.get("spec", {})
+        require(obj["metadata"].get("labels", {}).get("app.kubernetes.io/version") == revision
+                and spec.get("serviceAccountName") == "iori-admin" and spec.get("automountServiceAccountToken") is False,
+                "admin revision or Kubernetes identity differs from the candidate")
+        for group, states, name in (("initContainers", "initContainerStatuses", "prepare-user-workspace"),
+                                    ("containers", "containerStatuses", "iori-admin")):
+            containers, actual = spec.get(group, []), status.get(states, [])
+            require(len(containers) == len(actual) == 1 and containers[0].get("name") == actual[0].get("name") == name,
+                    "unexpected admin containers")
+            image = containers[0].get("image")
+            require(isinstance(image, str) and re.fullmatch(r"[^@\s]+/iori-admin@" + digest, image)
+                    and (expected is None or image == expected) and actual[0].get("imageID") == image
+                    and actual[0].get("ready") is True, "running admin image differs from the candidate")
+            expected = image
+    return revision
+
+
+def verify_carrier_publication(read, package):
+    """Bind the pre-verified package to the immutable Zot input and publication receipt."""
+    component = release_manifest(package)["components"]["iori-launch-init"]
     digest = component.get("digest")
     require(component.get("path") == "oci/iori-launch-init" and isinstance(digest, str)
             and re.fullmatch(r"sha256:[0-9a-f]{64}", digest), "invalid packaged carrier manifest reference")
@@ -1791,7 +1844,7 @@ def verify_public_gateway_runtime_projection(volume):
 def verify_public_gateway_pods(read):
     ns, account = "prt-iori", "kacho-iori-gateway"
     sts = read("get", "statefulset.apps", PUBLIC_GATEWAY, "-n", ns)
-    meta = public_gateway_object(sts, "apps/v1", "StatefulSet", ns, PUBLIC_GATEWAY, "iori")
+    meta = installed_object(sts, "apps/v1", "StatefulSet", ns, PUBLIC_GATEWAY, "iori")
     spec, status = sts["spec"], sts.get("status", {})
     revision = status.get("currentRevision")
     require(spec.get("replicas") == 2 and spec.get("serviceName") == PUBLIC_GATEWAY
@@ -1801,7 +1854,7 @@ def verify_public_gateway_pods(read):
             and revision and revision == status.get("updateRevision"),
             "public gateway StatefulSet does not have two current, ready replicas")
     sa = read("get", "serviceaccount", account, "-n", ns)
-    public_gateway_object(sa, "v1", "ServiceAccount", ns, account, "iori")
+    installed_object(sa, "v1", "ServiceAccount", ns, account, "iori")
     require(sa.get("automountServiceAccountToken") is False, "public gateway ServiceAccount enables token automount")
     selector = ",".join(f"{key}={value}" for key, value in PUBLIC_GATEWAY_LABELS.items())
     pods = read("get", "pods", "-n", ns, "-l", selector).get("items", [])
@@ -1810,7 +1863,7 @@ def verify_public_gateway_pods(read):
             "public gateway does not have its two expected Pods")
     pod_uids = set()
     for pod in pods:
-        pod_meta = public_gateway_object(pod, "v1", "Pod", ns, pod["metadata"]["name"])
+        pod_meta = installed_object(pod, "v1", "Pod", ns, pod["metadata"]["name"])
         pod_uids.add(pod_meta["uid"])
         owners = pod_meta.get("ownerReferences", [])
         require(len(owners) == 1
@@ -1867,7 +1920,7 @@ def verify_public_gateway_receipts(read):
         require(jobs.get("items") == [], "a retired public gateway OAuth Job is still present")
         name, client, callback = f"{job_name}-receipt", f"iori-cli-{purpose}", f"{origin}/cli/v1/oauth/callback"
         receipt = read("get", "configmap", name, "-n", ns)
-        meta = public_gateway_object(receipt, "v1", "ConfigMap", ns, name, release)
+        meta = installed_object(receipt, "v1", "ConfigMap", ns, name, release)
         audience = audiences[purpose]
         annotations = {
             "helm.sh/resource-policy": "keep",
@@ -1940,7 +1993,7 @@ def verify_public_gateway_route_rules(rules, namespace, section):
 def verify_public_gateway_routes(read):
     ns, group = "prt-iori", MANAGED_HTTPS_GATEWAY_VERSION.split("/", 1)[0]
     service = read("get", "service", PUBLIC_GATEWAY, "-n", ns)
-    public_gateway_object(service, "v1", "Service", ns, PUBLIC_GATEWAY, "iori")
+    installed_object(service, "v1", "Service", ns, PUBLIC_GATEWAY, "iori")
     ports = service["spec"].get("ports", [])
     require(service["spec"].get("selector") == PUBLIC_GATEWAY_LABELS and service["spec"].get("type") == "ClusterIP"
             and len(ports) == 1 and all(ports[0].get(key) == value for key, value in
@@ -1948,13 +2001,13 @@ def verify_public_gateway_routes(read):
             "public gateway Service does not select the TLS listener")
     grant_name = "kaname-to-iori-gateway"
     grant = read("get", "referencegrants." + group, grant_name, "-n", ns)
-    public_gateway_object(grant, MANAGED_HTTPS_GATEWAY_VERSION, "ReferenceGrant", ns, grant_name, "iori")
+    installed_object(grant, MANAGED_HTTPS_GATEWAY_VERSION, "ReferenceGrant", ns, grant_name, "iori")
     require(grant["spec"] == {"from": [{"group": group, "kind": "HTTPRoute", "namespace": "prt-kaname"}],
                               "to": [{"group": "", "kind": "Service", "name": PUBLIC_GATEWAY}]},
             "public gateway cross-namespace ReferenceGrant has an unexpected scope")
 
     policy = read("get", "backendtlspolicies." + group, PUBLIC_GATEWAY, "-n", ns)
-    meta = public_gateway_object(policy, MANAGED_HTTPS_GATEWAY_VERSION, "BackendTLSPolicy", ns, PUBLIC_GATEWAY, "iori")
+    meta = installed_object(policy, MANAGED_HTTPS_GATEWAY_VERSION, "BackendTLSPolicy", ns, PUBLIC_GATEWAY, "iori")
     targets = policy["spec"].get("targetRefs", [])
     tls = policy["spec"].get("validation", {})
     hostname = f"{PUBLIC_GATEWAY}.prt-iori.svc.cluster.local"
@@ -1977,7 +2030,7 @@ def verify_public_gateway_routes(read):
             target = expected.pop((namespace, name), None)
             require(target is not None, "unexpected HTTPRoute on the shared public Gateway")
             section, host = target
-            route_meta = public_gateway_object(route, MANAGED_HTTPS_GATEWAY_VERSION, "HTTPRoute", namespace, name, release)
+            route_meta = installed_object(route, MANAGED_HTTPS_GATEWAY_VERSION, "HTTPRoute", namespace, name, release)
             require(len(parents) == 1 and public_gateway_parent(parents[0], namespace, section)
                     and route["spec"].get("hostnames") == [host],
                     "public HTTPRoute has an unexpected listener or hostname")
@@ -2706,6 +2759,9 @@ class Acceptance:
         require(all(str(release.get("revision")) == "1" for release in releases), "expected first Helm revisions")
         self.phase(f"verify {len(INSTALL_JOBS)} completed installation Jobs and their Helm owners")
         self.verify_install_jobs()
+        self.phase("check the packaged attach client and the live admin revision and image")
+        revision = verify_console_candidate(self.read_kube, client)
+        print("CHECK verified installed admin source", revision, flush=True)
         self.phase("match the packaged carrier to the Zot publisher input and sealed receipt")
         self.carrier = verify_carrier_publication(self.read_kube, client.parent.parent)
         self.verify_certificate_inventory(managed_https_routes)

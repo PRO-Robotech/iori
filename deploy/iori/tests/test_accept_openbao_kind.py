@@ -729,6 +729,73 @@ class PublicGatewayTest(unittest.TestCase):
                     acceptance.verify_public_gateway(self.runner)
 
 
+class ConsoleCandidateTest(unittest.TestCase):
+    def setUp(self):
+        scratch = TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        package = Path(scratch.name)
+        self.client = package / "bin/iori"
+        self.client.parent.mkdir()
+        self.client.write_bytes(b"attach client")
+        digest = "sha256:" + "b" * 64
+        self.revision = "a" * 40
+        self.image = "docker.io/prorobotech/iori-admin@" + digest
+        raw = json.dumps({"sourceRevision": self.revision, "components": {
+            "iori": {"path": "bin/iori", "sha256": hashlib.sha256(self.client.read_bytes()).hexdigest()},
+            "iori-admin": {"path": "oci/iori-admin", "digest": digest},
+        }}).encode()
+        (package / "release.json").write_bytes(raw)
+        (package / "SHA256SUMS").write_text(hashlib.sha256(raw).hexdigest() + "  release.json\n")
+        uid = "9fe530fd-8198-4f8c-93cf-27b8ca685de4"
+        template = {"metadata": {"labels": {"app.kubernetes.io/version": self.revision}},
+                    "spec": {"serviceAccountName": "iori-admin", "automountServiceAccountToken": False,
+                             "initContainers": [{"name": "prepare-user-workspace", "image": self.image}],
+                             "containers": [{"name": "iori-admin", "image": self.image}]}}
+        self.sts = {"apiVersion": "apps/v1", "kind": "StatefulSet", "spec": {"template": deepcopy(template)},
+                    "metadata": {"name": "iori-admin", "namespace": "prt-iori", "uid": uid,
+                                 "labels": {"app.kubernetes.io/managed-by": "Helm"},
+                                 "annotations": {"meta.helm.sh/release-name": "iori",
+                                                 "meta.helm.sh/release-namespace": "prt-iori"}}}
+        self.pod = {**template, "apiVersion": "v1", "kind": "Pod", "status": {
+            "phase": "Running", "conditions": [{"type": "Ready", "status": "True"}],
+            "initContainerStatuses": [{"name": "prepare-user-workspace", "imageID": self.image, "ready": True}],
+            "containerStatuses": [{"name": "iori-admin", "imageID": self.image, "ready": True}]}}
+        self.pod["metadata"].update(name="iori-admin-0", namespace="prt-iori", uid="30b87d35-e524-4018-8174-56563cc5a17f",
+                                    ownerReferences=[{"name": "iori-admin", "kind": "StatefulSet", "apiVersion": "apps/v1",
+                                                      "uid": uid, "controller": True}])
+
+    def test_cli_template_init_and_running_image_must_agree(self):
+        read = Mock(side_effect=[self.sts, self.pod])
+        self.assertEqual(acceptance.verify_console_candidate(read, self.client), self.revision)
+        self.assertEqual(read.call_args_list, [call("-n", "prt-iori", "get", "statefulset.apps", "iori-admin"),
+                                               call("-n", "prt-iori", "get", "pod", "iori-admin-0")])
+        for path, value in (
+            (("spec", "template", "metadata", "labels", "app.kubernetes.io/version"), "0" * 40),
+            (("metadata", "labels", "app.kubernetes.io/version"), "0" * 40),
+            (("metadata", "ownerReferences", 0, "uid"), "30b87d35-e524-4018-8174-56563cc5a17f"),
+            (("spec", "automountServiceAccountToken"), True),
+            (("spec", "initContainers", 0, "image"), self.image + "0"),
+            (("status", "containerStatuses", 0, "imageID"), self.image.replace("admin", "api")),
+            (("status", "initContainerStatuses", 0, "ready"), False),
+            (("status", "conditions", 0, "status"), "False"),
+        ):
+            with self.subTest(path=path):
+                sts, pod = deepcopy(self.sts), deepcopy(self.pod)
+                obj = sts if "template" in path else pod
+                for name in path[:-1]:
+                    obj = obj[name]
+                obj[path[-1]] = value
+                with self.assertRaises(acceptance.AcceptanceFailure):
+                    acceptance.verify_console_candidate(Mock(side_effect=[sts, pod]), self.client)
+
+    def test_different_attach_client_stops_before_accessing_kubernetes(self):
+        self.client.write_bytes(b"other attach client")
+        read = Mock()
+        with self.assertRaisesRegex(acceptance.AcceptanceFailure, "local iori client"):
+            acceptance.verify_console_candidate(read, self.client)
+        read.assert_not_called()
+
+
 class CarrierReceiptTest(unittest.TestCase):
     def setUp(self):
         scratch = TemporaryDirectory()
@@ -4805,6 +4872,7 @@ class AcceptanceInputTest(unittest.TestCase):
         releases = [{"namespace": ns, "name": name, "status": "deployed", "revision": 1}
                     for ns, names in acceptance.RELEASES.items() for name in names]
         checks = Mock()
+        checks.admin.return_value = "a" * 40
         checks.output.side_effect = [b"kind-isolated\n", json.dumps(releases).encode(),
                                      *(json.dumps(job).encode() for job in self.completed_jobs()), b'{"items":[]}',
                                      *(json.dumps(bundle_documents()[k]).encode() for k in (TRUST_SOURCE_READ, TRUST_GATEWAY_READ))]
@@ -4812,6 +4880,7 @@ class AcceptanceInputTest(unittest.TestCase):
         with (
             redirect_stdout(io.StringIO()),
             patch.object(acceptance, "output", checks.output),
+            patch.object(acceptance, "verify_console_candidate", checks.admin),
             patch.object(acceptance, "verify_carrier_publication", checks.carrier),
             patch.object(acceptance, "verify_installed_certificates", checks.certificates),
             patch.object(acceptance, "verify_public_gateway", checks.public_gateway),
@@ -4827,6 +4896,7 @@ class AcceptanceInputTest(unittest.TestCase):
             call.output("helm", "--kube-context", "kind-isolated", "list", "-A", "-o", "json"),
             *(call.output(*kubectl, "-n", ns, "get", "job.batch", name, "-o", "json")
               for ns, name, *_ in acceptance.INSTALL_JOBS),
+            call.admin(runner.read_kube, Path("/fixture/bin/iori")),
             call.carrier(runner.read_kube, Path("/fixture")),
             call.output(*kubectl, "get", "certificates.cert-manager.io,issuers.cert-manager.io", "-A", "-o", "json"),
             call.certificates([]),
@@ -4908,6 +4978,7 @@ class AcceptanceInputTest(unittest.TestCase):
                     for ns, names in acceptance.RELEASES.items() for name in names]
         with (redirect_stdout(io.StringIO()),
               patch.object(acceptance, "output", side_effect=[b"kind-isolated\n", json.dumps(releases).encode()]),
+              patch.object(acceptance, "verify_console_candidate"),
               patch.object(acceptance, "verify_carrier_publication"),
               patch.object(acceptance, "verify_public_gateway"),
               patch.object(acceptance, "verify_admission_transport") as admission,
@@ -4945,6 +5016,7 @@ class AcceptanceInputTest(unittest.TestCase):
                     for ns, names in acceptance.RELEASES.items() for name in names]
         with (redirect_stdout(io.StringIO()),
               patch.object(acceptance, "output", side_effect=[b"kind-isolated\n", json.dumps(releases).encode()]),
+              patch.object(acceptance, "verify_console_candidate"),
               patch.object(acceptance, "verify_carrier_publication"), patch.object(acceptance, "read_bundle_ca"),
               patch.object(acceptance, "verify_public_gateway"), patch.object(acceptance, "verify_admission_transport"),
               patch.object(acceptance, "verify_managed_https_issuer_admission"), patch.object(acceptance, "Browser") as browser,
