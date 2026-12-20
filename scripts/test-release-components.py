@@ -216,6 +216,19 @@ V29_SITE_ASSETS = {
 }
 
 
+class LocalEvidencePinTest(unittest.TestCase):
+    def test_archived_evidence_authenticates_the_current_release_helper(self):
+        verifier = SCRIPTS.parent / "docs/product/production/evidence/verify_local.py"
+        evidence = runpy.run_path(str(verifier))
+        helper = SCRIPTS / "release-evidence.py"
+        # Changing the package table also changes the authenticated Python source.
+        # Never update the digest automatically when regenerating a package.
+        for pin in evidence["PINS"].values():
+            with self.subTest(revision=pin.revision):
+                checked = evidence["release_helpers"](helper, pin.helper_sha256)
+                self.assertEqual(len(checked["COMPONENTS"][pin.package_version]), pin.component_count)
+
+
 class HelmAssetInventoryTest(unittest.TestCase):
     def test_v59_helm_install_pin_allows_normalizing_the_release_revision_and_image_table(self):
         instructions = (SCRIPTS / "testdata/kind-v59-inputs.md").read_text(encoding="utf-8")
