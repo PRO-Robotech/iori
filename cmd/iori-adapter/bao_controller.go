@@ -97,6 +97,8 @@ func runBaoController(ctx context.Context, origin string, log io.Writer) error {
 		}()
 		databaseStatus = updates
 	}
+	fenceStatus, stopFence := startBaoCNPGWriterFence(ctx, origin)
+	defer stopFence()
 	var status string
 	for {
 		select {
@@ -106,6 +108,10 @@ func runBaoController(ctx context.Context, origin string, log io.Writer) error {
 			return errors.New("OpenBao platform readiness server stopped")
 		case update := <-databaseStatus:
 			fmt.Fprintln(log, update)
+		case err := <-fenceStatus:
+			if err != nil && ctx.Err() == nil {
+				fmt.Fprintln(log, "CNPG writer fence unavailable:", err)
+			}
 		case <-timer.C:
 			interval := baoAuditPeriod
 			result := "OpenBao foundation verified"

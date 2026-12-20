@@ -68,6 +68,7 @@ template {
 {{- end -}}
 {{- $name := "openbao-platform-controller" -}}
 {{- $databaseV2 := eq (.Values.certificateProfile | default "iori-base") "iori-database" -}}
+{{- $writerFence := include "iori.platform.openbao.cnpgWriterFence" . | mustFromJson -}}
 {{- $apiBackend := include "iori.platform.openbao.controlPlaneBackend" $name | mustFromJson -}}
 {{- $consumerTrust := keys (include "iori.trust.distribution" . | mustFromJson) | sortAlpha -}}
 {{- $namespace := "prt-openbao" -}}
@@ -250,6 +251,9 @@ spec:
             {{- if $databaseV2 }}
             - {name: db-v2-audit, containerPort: 21443, protocol: TCP}
             {{- end }}
+            {{- if $writerFence }}
+            - {name: cnpg-writer-fence, containerPort: 20447, protocol: TCP}
+            {{- end }}
           readinessProbe:
             httpGet:
               path: /readyz
@@ -272,6 +276,9 @@ spec:
           env:
             - name: IORI_CERTIFICATE_PROFILE
               value: {{ .Values.certificateProfile | quote }}
+            {{- if $writerFence }}
+            - {name: IORI_CNPG_WRITER_FENCE_PROFILE, value: /var/run/iori/cnpg-writer-fence/profile.json}
+            {{- end }}
             - name: IORI_CONTROLLER_POD_NAME
               valueFrom: {fieldRef: {fieldPath: metadata.name}}
             - name: IORI_CONTROLLER_POD_UID
@@ -287,6 +294,9 @@ spec:
             - {name: consumer-ca, mountPath: /var/run/iori/consumer-ca, readOnly: true}
             - {name: database-auth, mountPath: /var/run/iori/bao-database-auth, readOnly: true}
             - {name: database-pki-auth, mountPath: /var/run/iori/bao-database-pki-auth, readOnly: true}
+            {{- if $writerFence }}
+            - {name: cnpg-writer-fence, mountPath: /var/run/iori/cnpg-writer-fence, readOnly: true}
+            {{- end }}
             {{- if $databaseV2 }}
             - {name: database-v2, mountPath: /var/run/iori/database-v2, readOnly: true}
             - {name: database-v2-keys, mountPath: /var/run/iori/openbao-keys, readOnly: true}
@@ -297,6 +307,23 @@ spec:
               readOnly: true
             {{- end }}
       volumes:
+        {{- if $writerFence }}
+        - name: cnpg-writer-fence
+          projected:
+            defaultMode: 0440
+            sources:
+              - configMap:
+                  name: openbao-cnpg-writer-fence
+                  items: [{key: profile.json, path: profile.json}]
+              - configMap:
+                  name: trust-native-admission-server
+                  optional: true
+                  items: [{key: ca.crt, path: webhook-ca.crt}]
+              - secret:
+                  name: tls-iori-cnpg-operator-fence-signing
+                  optional: true
+                  items: [{key: tls.key, path: operator-fence.key}]
+        {{- end }}
         {{- if $databaseV2 }}
         - name: database-v2-agent-auth
           projected:
@@ -419,6 +446,9 @@ spec:
   selector: {{- toYaml $labels | nindent 4 }}
   ports:
     - {name: db-v2-audit, port: 21443, targetPort: db-v2-audit, protocol: TCP}
+    {{- if $writerFence }}
+    - {name: cnpg-writer-fence, port: 20447, targetPort: cnpg-writer-fence, protocol: TCP}
+    {{- end }}
 {{- end }}
 ---
 apiVersion: networking.k8s.io/v1
@@ -438,6 +468,14 @@ spec:
           podSelector:
             matchLabels: {app.kubernetes.io/name: iori-controller, app.kubernetes.io/instance: iori-controller}
       ports: [{protocol: TCP, port: 21443}]
+    {{- if $writerFence }}
+    - from:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: prt-cnpg}
+          podSelector:
+            matchLabels: {app.kubernetes.io/name: iori-cnpg-qualification-capture, app.kubernetes.io/instance: cnpg}
+      ports: [{protocol: TCP, port: 20447}]
+    {{- end }}
   {{- else }}
   ingress: []
   {{- end }}

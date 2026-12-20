@@ -17,6 +17,7 @@ import (
 const (
 	cnpgKindFenceRBAC        = "rbac.authorization.k8s.io/v1"
 	cnpgKindFenceKyvernoRole = "iori-kyverno:admission-controller"
+	cnpgKindFenceWriterRole  = "iori-cnpg-native-writer"
 )
 
 func (r cnpgKindFenceReader) checkDependencies(ctx context.Context, query CNPGWriterGuardFenceQuery) (cnpgKindFenceSnapshot, WriterIdentity, error) {
@@ -39,6 +40,10 @@ func (r cnpgKindFenceReader) checkDependencies(ctx context.Context, query CNPGWr
 	if err != nil || actor.uid == writer.uid || actor.uid == ns {
 		return snapshot, qualifier, fmt.Errorf("CNPG writer fence qualifier identity: %w", dborderowner.ErrDenied)
 	}
+	snapshot.writerRoleUID, snapshot.writerBindingUID, err = r.writerAuthorization(ctx)
+	if err != nil {
+		return snapshot, qualifier, err
+	}
 	snapshot.writerUID, snapshot.qualifierUID = writer.uid, actor.uid
 	qualifier = WriterIdentity{Username: CNPGQualificationActorUsername, UID: actor.uid}
 	snapshot.serviceUID, err = r.admissionService(ctx)
@@ -58,6 +63,43 @@ func (r cnpgKindFenceReader) checkDependencies(ctx context.Context, query CNPGWr
 		return snapshot, qualifier, err
 	}
 	return snapshot, qualifier, nil
+}
+
+func (r cnpgKindFenceReader) writerAuthorization(ctx context.Context) (string, string, error) {
+	const base = "/apis/" + cnpgKindFenceRBAC + "/namespaces/" + cnpgInfrastructureNamespace
+	raw, role, err := r.object(ctx, base+"/roles", cnpgKindFenceRBAC, "Role", cnpgInfrastructureNamespace, cnpgKindFenceWriterRole)
+	if err != nil {
+		return "", "", err
+	}
+	rules, _ := jsonObject(raw)["rules"].([]any)
+	if len(rules) != 1 {
+		return "", "", dborderowner.ErrDenied
+	}
+	rule, _ := rules[0].(map[string]any)
+	resources, _ := rule["resources"].([]any)
+	if !fields(rule, "apiGroups", "resources", "verbs") || !exactCNPGWriterGuardString(rule["apiGroups"], cnpgGroup) ||
+		!exactCNPGWriterGuardString(rule["verbs"], "create") || len(resources) != 3 ||
+		!slices.Contains(resources, any("clusters")) || !slices.Contains(resources, any("databases")) || !slices.Contains(resources, any("databaseroles")) {
+		return "", "", dborderowner.ErrDenied
+	}
+	raw, binding, err := r.object(ctx, base+"/rolebindings", cnpgKindFenceRBAC, "RoleBinding", cnpgInfrastructureNamespace, cnpgKindFenceWriterRole)
+	if err != nil {
+		return "", "", err
+	}
+	if !cnpgKindFenceExactRoleBinding(jsonObject(raw), "Role", cnpgKindFenceWriterRole, "prt-iori", "iori-controller") {
+		return "", "", dborderowner.ErrDenied
+	}
+	return role.uid, binding.uid, nil
+}
+
+func cnpgKindFenceExactRoleBinding(body map[string]any, kind, role, namespace, name string) bool {
+	ref, _ := body["roleRef"].(map[string]any)
+	subjects, _ := body["subjects"].([]any)
+	if ref["apiGroup"] != "rbac.authorization.k8s.io" || ref["kind"] != kind || ref["name"] != role || len(subjects) != 1 {
+		return false
+	}
+	subject, _ := subjects[0].(map[string]any)
+	return subject["kind"] == "ServiceAccount" && subject["name"] == name && subject["namespace"] == namespace && emptyString(subject["apiGroup"])
 }
 
 func (r cnpgKindFenceReader) activeNamespace(ctx context.Context, name string) (string, error) {
@@ -160,15 +202,7 @@ func (r cnpgKindFenceReader) confirmKyvernoRoles(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		body := jsonObject(raw)
-		ref, _ := body["roleRef"].(map[string]any)
-		subjects, _ := body["subjects"].([]any)
-		if ref["apiGroup"] != "rbac.authorization.k8s.io" || ref["kind"] != "ClusterRole" || ref["name"] != binding.role || len(subjects) != 1 {
-			return dborderowner.ErrDenied
-		}
-		subject, _ := subjects[0].(map[string]any)
-		if subject["kind"] != "ServiceAccount" || subject["name"] != "kyverno-admission-controller" || subject["namespace"] != "prt-kyverno" ||
-			!emptyString(subject["apiGroup"]) {
+		if !cnpgKindFenceExactRoleBinding(jsonObject(raw), "ClusterRole", binding.role, "prt-kyverno", "kyverno-admission-controller") {
 			return dborderowner.ErrDenied
 		}
 	}

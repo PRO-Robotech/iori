@@ -4,6 +4,7 @@
 package dbordereffect
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
@@ -55,7 +56,7 @@ func TestCNPGKindWriterFenceSignsFreshCheckedInterval(t *testing.T) {
 func TestCNPGKindWriterFenceRefusesIncompleteProtection(t *testing.T) {
 	for _, failure := range []string{"drifted policy", "stale typecheck", "warning", "binding scope", "generic denial",
 		"wrong nonce", "successful patch", "canary change", "API restart", "delegated RBAC", "foreign API service", "foreign CRD", "foreign VWC",
-		"wrong API key"} {
+		"wrong API key", "revoked writer"} {
 		t.Run(failure, func(t *testing.T) {
 			fence, query, _ := cnpgKindWriterFenceFixture(t, failure)
 			if got, sig, err := fence.ReadFence(t.Context(), query); got != (CNPGWriterGuardFenceObservation{}) || sig != nil || err == nil {
@@ -156,6 +157,16 @@ func cnpgKindWriterFenceFixture(t *testing.T, fail string) (*CNPGKindWriterFence
 	}
 	put("/api/v1/namespaces/prt-iori/serviceaccounts", "iori-controller", "v1", "ServiceAccount", "prt-iori", writer.UID, map[string]any{}, false)
 	put("/api/v1/namespaces/prt-cnpg/serviceaccounts", CNPGQualificationActorName, "v1", "ServiceAccount", ns.Namespace, actor.UID, map[string]any{}, false)
+	put("/apis/"+cnpgKindFenceRBAC+"/namespaces/prt-cnpg/roles", cnpgKindFenceWriterRole, cnpgKindFenceRBAC, "Role", ns.Namespace, "", map[string]any{
+		"rules": []any{map[string]any{"apiGroups": []string{cnpgGroup}, "resources": []string{"clusters", "databases", "databaseroles"}, "verbs": []string{"create"}}},
+	}, false)
+	subject := []any{map[string]string{"kind": "ServiceAccount", "name": "iori-controller", "namespace": "prt-iori"}}
+	if fail == "revoked writer" {
+		subject = nil
+	}
+	put("/apis/"+cnpgKindFenceRBAC+"/namespaces/prt-cnpg/rolebindings", cnpgKindFenceWriterRole, cnpgKindFenceRBAC, "RoleBinding", ns.Namespace, "", map[string]any{
+		"roleRef": map[string]string{"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": cnpgKindFenceWriterRole}, "subjects": subject,
+	}, false)
 	put("/api/v1/namespaces/prt-iori/services", cnpgKindWriterFenceService, "v1", "Service", "prt-iori", "", map[string]any{"spec": map[string]any{
 		"type": "ClusterIP", "clusterIP": "10.96.0.8", "publishNotReadyAddresses": true,
 		"selector": map[string]string{"app.kubernetes.io/name": "iori-controller", "app.kubernetes.io/instance": "iori-controller"},
@@ -267,7 +278,7 @@ func cnpgKindWriterFenceFixture(t *testing.T, fail string) (*CNPGKindWriterFence
 	if fail == "wrong API key" {
 		server.SPKISHA256 = sha256.Sum256([]byte("wrong test key"))
 	}
-	fence, err := NewCNPGKindWriterFence(CNPGKindWriterFenceConfig{APIServer: server, ProcessStart: start, Namespace: ns, WebhookCA: ca,
+	fence, err := NewCNPGKindWriterFence(CNPGKindWriterFenceConfig{APIServer: server, ProcessStart: start, Namespace: ns, WebhookCA: bytes.TrimSpace(ca),
 		KubernetesCAFile: "/test/roots", KubernetesRoots: roots, Timeout: 4 * time.Second, SigningKey: private,
 		Credentials: func(context.Context) (string, error) { return "fence-token", nil }})
 	if err != nil {

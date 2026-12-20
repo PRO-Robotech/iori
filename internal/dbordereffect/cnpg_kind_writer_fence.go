@@ -9,6 +9,7 @@ import (
 	"crypto/ed25519"
 	"crypto/sha256"
 	"crypto/x509"
+	"encoding/base64"
 	"fmt"
 	"net/http"
 	"sync"
@@ -166,12 +167,16 @@ func (f *CNPGKindWriterFence) check(ctx context.Context, reader cnpgKindFenceRea
 	if err != nil {
 		return empty, err
 	}
-	endpoint := CNPGWriterGuardWebhookEndpoint{ServiceNamespace: "prt-iori", ServiceName: cnpgKindWriterFenceService,
-		ServicePort: 443, CABundleSHA256: sha256.Sum256(f.cfg.WebhookCA)}
 	raw, _, err := reader.object(ctx, cnpgWriterGuardVWCPath, cnpgVWCVersion, "ValidatingWebhookConfiguration", "", cnpgKindWriterFenceVWC)
 	if err != nil {
 		return empty, err
 	}
+	caPin, err := CNPGKindWriterWebhookCABundleSHA256(f.cfg.WebhookCA, raw)
+	if err != nil {
+		return empty, err
+	}
+	endpoint := CNPGWriterGuardWebhookEndpoint{ServiceNamespace: "prt-iori", ServiceName: cnpgKindWriterFenceService,
+		ServicePort: 443, CABundleSHA256: caPin}
 	revision, err := VerifyCNPGQualificationWebhook(raw, query.Namespace, qualifier, cnpgKindWriterFenceVWC, CNPGKindWriterFenceWebhook, endpoint)
 	if err != nil || revision != query.Revision {
 		return empty, fmt.Errorf("CNPG writer fence webhook revision: %w", dborderowner.ErrDenied)
@@ -185,4 +190,27 @@ func (f *CNPGKindWriterFence) check(ctx context.Context, reader cnpgKindFenceRea
 	}
 	snapshot.policyUID, snapshot.bindingUID, snapshot.canaryUID, snapshot.revision = after.policy.uid, after.binding.uid, after.canary.uid, revision
 	return snapshot, nil
+}
+
+// CNPGKindWriterWebhookCABundleSHA256 pins the original admitted caBundle
+// bytes after comparison with the installed trust-manager issuer. Bundle
+// issuance may omit the final newline in the same published PEM.
+func CNPGKindWriterWebhookCABundleSHA256(publicPEM, vwcRaw []byte) ([sha256.Size]byte, error) {
+	var empty [sha256.Size]byte
+	object := jsonObject(vwcRaw)
+	meta, _ := object["metadata"].(map[string]any)
+	hooks, _ := object["webhooks"].([]any)
+	if object["apiVersion"] != cnpgVWCVersion || object["kind"] != "ValidatingWebhookConfiguration" ||
+		meta["name"] != cnpgKindWriterFenceVWC || len(hooks) != 1 || len(publicPEM) == 0 || len(publicPEM) > maxReviewSize {
+		return empty, dborderowner.ErrDenied
+	}
+	hook, _ := hooks[0].(map[string]any)
+	client, _ := hook["clientConfig"].(map[string]any)
+	pem64, _ := client["caBundle"].(string)
+	rawCA, err := base64.StdEncoding.Strict().DecodeString(pem64)
+	if hook["name"] != CNPGKindWriterFenceWebhook || err != nil || !bytes.Equal(bytes.TrimSpace(rawCA), bytes.TrimSpace(publicPEM)) ||
+		!x509.NewCertPool().AppendCertsFromPEM(rawCA) {
+		return empty, dborderowner.ErrDenied
+	}
+	return sha256.Sum256(rawCA), nil
 }

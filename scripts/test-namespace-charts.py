@@ -1922,7 +1922,7 @@ class NamespaceChartTests(unittest.TestCase):
         self.assert_issued_certificates(docs, self.full_inventory["prt-iori"]["certificates"])
         self.assertIn(("ConfigMap", "iori-d5-certificates-public"), docs)
 
-    def render_openbao(self, profile="iori-base"):
+    def render_openbao(self, profile="iori-base", **extra):
         docs = self.server.documents
         expected_bundles = trust_bundle_plan(self.inventory)
         del docs[trust.SOURCE]
@@ -1934,7 +1934,7 @@ class NamespaceChartTests(unittest.TestCase):
         return self.render("openbao", values={"certificateProfile": profile,
                                               "openbao": {"ioriAdapterImage": IMAGE, "server": {
                                                   "extraEnvironmentVars": {"IORI_CERTIFICATE_PROFILE": profile}}},
-                                              "runtime": {"image": IMAGE, "controllerImage": IMAGE}})
+                                              "runtime": {"image": IMAGE, "controllerImage": IMAGE}, **extra})
 
     def test_openbao_database_v2_extends_the_platform_pod(self):
         docs = self.render_openbao("iori-database")
@@ -1968,6 +1968,39 @@ class NamespaceChartTests(unittest.TestCase):
         self.assertEqual(docs["Role", "openbao-native-audit-client"]["rules"], [
             {"apiGroups": [""], "resources": ["configmaps"], "resourceNames": ["openbao-native-audit-client"], "verbs": ["get", "patch"]},
         ])
+
+    def test_openbao_cnpg_writer_fence_reuses_the_platform_pod(self):
+        docs = self.render_openbao("iori-database", cnpgWriterFence={
+            "enabled": True, "installationId": "iori-kind", "controlPlaneNode": "iori-control-plane",
+        })
+        name = "openbao-platform-controller"
+        profile = docs["ConfigMap", "openbao-cnpg-writer-fence"]
+        self.assertTrue(profile["immutable"])
+        self.assertEqual(json.loads(profile["data"]["profile.json"]),
+                         {"version": 1, "installationId": "iori-kind", "controlPlaneNode": "iori-control-plane"})
+        self.assertIn({"name": "cnpg-writer-fence", "port": 20447, "targetPort": "cnpg-writer-fence", "protocol": "TCP"},
+                      docs["Service", name]["spec"]["ports"])
+        pod = docs["Deployment", name]["spec"]["template"]["spec"]
+        self.assertEqual(pod["serviceAccountName"], name)
+        mounts = {c["name"] for c in pod["containers"] + pod.get("initContainers", [])
+                  if any(mount["name"] == "cnpg-writer-fence" for mount in c.get("volumeMounts", []))}
+        self.assertEqual(mounts, {"controller"})
+        projected = next(v["projected"] for v in pod["volumes"] if v["name"] == "cnpg-writer-fence")
+        self.assertEqual(projected["defaultMode"], 0o440)
+        self.assertIn({"secret": {"name": "tls-iori-cnpg-operator-fence-signing", "optional": True,
+                                  "items": [{"key": "tls.key", "path": "operator-fence.key"}]}}, projected["sources"])
+        certificate = docs["Certificate", "tls-iori-cnpg-operator-fence-signing"]["spec"]
+        self.assertEqual(certificate["privateKey"], {"algorithm": "Ed25519", "encoding": "PKCS8", "rotationPolicy": "Never"})
+        self.assertEqual(certificate["usages"], ["digital signature"])
+        self.assertEqual(docs["Issuer", "bao-iori-cnpg-operator-fence-signing"]["spec"]["vault"]["path"],
+                         "pki-iori-signing/sign/iori-cnpg-operator-fence-signing")
+        ingress = docs["NetworkPolicy", name]["spec"]["ingress"][-1]
+        self.assertEqual(ingress, {
+            "from": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "prt-cnpg"}},
+                      "podSelector": {"matchLabels": {"app.kubernetes.io/name": "iori-cnpg-qualification-capture",
+                                                       "app.kubernetes.io/instance": PLAN["cnpg"].release}}}],
+            "ports": [{"protocol": "TCP", "port": 20447}],
+        })
 
     def test_gateway_oauth_network_path(self):
         iori = self.render("iori", values=self.iori_inputs())

@@ -1,0 +1,14 @@
+# Защита записи в CNPG в Kind
+
+Защита рассчитана на один kube-apiserver. Администратор установки, kube-controller-manager и компоненты control plane с полномочиями администратора удерживают VAP, его binding, PKI и маршрут Kubernetes на весь срок выданного fence. Kubernetes исключает собственные VAP, VAPBinding, MAP и MAPBinding из обработки динамическими admission policies. Штатному Kyverno в этом профиле доступно чтение этих ресурсов. Изменения дополнительных делегирований Kubernetes RBAC относятся к операциям владельца установки.
+
+Включите `cnpgWriterFence.enabled` в профиле OpenBao `iori-database` и передайте общие `installationId` и `controlPlaneNode`. В Iori включите `databaseOrder.kindWriterFence` вместе с управляемой квалификацией. Контроллер OpenBao продолжает проверять готовность на `:8080`. Для доказательства fence существующий Pod принимает только закреплённого клиента по mTLS на `openbao-platform-controller.prt-openbao.svc.cluster.local:20447`. Сертификат сервера используется повторно, подпись исходящего доказательства использует отдельный ключ.
+
+Authority читает неизменяемые `prt-cnpg/iori-cnpg-native-audit-epoch` и `prt-cnpg/iori-cnpg-qualification-public`. Первая запись связывает TLS маршрута, UID установки, начало процесса kube-apiserver и его журнал. Вторая даёт pin клиентского сертификата. Подписывающий процесс проверяет VAP с активным binding и отказ на dry-run отдельного canary ConfigMap со свежим nonce. Он сверяет UID writer и qualifier, exact RBAC writer, Service, CRD, APIService, caBundle и защищённую ревизию webhook. Collector и writer дополнительно проверяют полный список VWC. В `prt-openbao/openbao-database-v2-endpoints` доступны `cnpg-operator-fence.ed25519` для проверки доказательств и `openbao-platform-database-server.spki.sha256` для TLS.
+
+## Остановка и смена конфигурации
+
+1. Закройте отправку новых CREATE у Iori writer и остановите выдачу fence. Для штатной остановки signer закрывает выдачу до завершения HTTP-сервера. Не допускайте повторного запуска listener в течение смены конфигурации.
+2. Отзовите `prt-cnpg/iori-cnpg-native-writer` RoleBinding для `prt-iori/iori-controller`. Удерживайте политику, binding и защищённый маршрут во время отзыва и завершения принятых запросов.
+3. Дождитесь окончания последнего подписанного интервала. Если его окончание недоступно, выдержите две минуты от последней возможной подписи. По журналу API подтвердите завершение уже принятых CREATE и сверку их результатов с заказами. При неизвестном исходе сохраните защиту до завершения старого процесса API и сверки его журнала.
+4. После обеих проверок владелец установки может заменить webhook, CA или его зависимости. Для нового начала выдачи заново закрепите процесс API и выпустите его профиль. При смене UID компонента требуется новая проверка допуска.

@@ -32,12 +32,13 @@ const (
 	cnpgKindFenceCanaryPath  = "/api/v1/namespaces/prt-cnpg/configmaps"
 	cnpgKindFenceProbeKey    = "iori.pro-robotech.io/writer-fence-probe"
 	cnpgKindFenceProbeValue  = "CNPG writer fence canary "
-	cnpgKindFenceMaxMetrics  = 16 << 20
+	cnpgKindFenceMaxMetrics  = 32 << 20
 )
 
 type cnpgKindFenceSnapshot struct {
 	policyUID, bindingUID, canaryUID, serviceUID string
 	writerUID, qualifierUID, ioriNamespaceUID    string
+	writerRoleUID, writerBindingUID              string
 	crdUIDs                                      [3]string
 	revision                                     CNPGWriterGuardRevision
 }

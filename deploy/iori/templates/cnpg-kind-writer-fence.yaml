@@ -46,6 +46,7 @@ rules:
   - {apiGroups: [""], resources: [configmaps], resourceNames: [{{ $canary }}], verbs: [get, patch]}
   - {apiGroups: [""], resources: [configmaps], resourceNames: [iori-cnpg-native-audit-epoch, iori-cnpg-qualification-public], verbs: [get]}
   - {apiGroups: [""], resources: [serviceaccounts], resourceNames: [iori-cnpg-qualification-capture], verbs: [get]}
+  - {apiGroups: [rbac.authorization.k8s.io], resources: [roles, rolebindings], resourceNames: [iori-cnpg-native-writer], verbs: [get]}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
