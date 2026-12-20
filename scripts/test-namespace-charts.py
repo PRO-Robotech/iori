@@ -2504,9 +2504,9 @@ class NamespaceChartTests(unittest.TestCase):
         controller = docs["Deployment", "openbao-platform-controller"]["spec"]["template"]["spec"]
         projected = next(v for v in controller["volumes"] if v["name"] == "consumer-ca")["projected"]["sources"]
         self.assertEqual(projected, [
-            {"configMap": {"name": "openbao-iori-jwt-bootstrap",
+            {"configMap": {"name": "openbao-iori-jwt-bootstrap", "optional": True,
                            "items": [{"key": "openbao-pki.sha256", "path": "openbao-pki.sha256"}]}},
-            *({"configMap": {"name": bundle, "items": [{
+            *({"configMap": {"name": bundle, "optional": True, "items": [{
                 "key": key if key == KANAME_POSTGRES_CA else "ca.crt", "path": key,
             }]}}
               for key, bundle in sorted((key, name) for name, (key, targets) in expected_bundles.items()

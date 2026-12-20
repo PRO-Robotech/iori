@@ -18,9 +18,11 @@ import (
 )
 
 const (
-	baoAuditPeriod    = 30 * time.Second
-	baoAuditTimeout   = 20 * time.Second
-	baoAuditFreshness = 2 * baoAuditPeriod
+	baoBootstrapTimeout = 5 * time.Minute
+	baoRetryPeriod      = 5 * time.Second
+	baoAuditPeriod      = 30 * time.Second
+	baoAuditTimeout     = 20 * time.Second
+	baoAuditFreshness   = 2 * baoAuditPeriod
 )
 
 // A failed check immediately invalidates readiness. A hung reconciler also
@@ -81,6 +83,13 @@ func runBaoController(ctx context.Context, origin string, log io.Writer) error {
 	defer server.Close()
 	stopped := make(chan error, 1)
 	go func() { stopped <- server.Serve(listener) }()
+	// The cold PKI and auth setup must not inherit the much shorter audit
+	// deadline. The Agent sockets are unavailable until this pass succeeds.
+	if err := awaitBaoBootstrap(ctx, stopped, log, func(attempt context.Context) error {
+		return kindidentity.ReconcileOpenBaoBootstrap(attempt, origin)
+	}); err != nil || ctx.Err() != nil {
+		return err
+	}
 	timer := time.NewTimer(0)
 	defer timer.Stop()
 	// Consumer releases are installed later. Their retries must not block
@@ -149,6 +158,35 @@ func runBaoController(ctx context.Context, origin string, log io.Writer) error {
 				status = result
 			}
 			timer.Reset(interval)
+		}
+	}
+}
+
+func awaitBaoBootstrap(ctx context.Context, stopped <-chan error, log io.Writer, reconcile func(context.Context) error) error {
+	timer := time.NewTimer(0)
+	defer timer.Stop()
+	var status string
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-stopped:
+			return errors.New("OpenBao platform readiness server stopped during initialization")
+		case <-timer.C:
+			attempt, cancel := context.WithTimeout(ctx, baoBootstrapTimeout)
+			err := reconcile(attempt)
+			if err == nil {
+				err = attempt.Err()
+			}
+			cancel()
+			if err == nil || ctx.Err() != nil {
+				return nil
+			}
+			if err.Error() != status {
+				status = err.Error()
+				fmt.Fprintln(log, "OpenBao initialization pending:", status)
+			}
+			timer.Reset(baoRetryPeriod)
 		}
 	}
 }

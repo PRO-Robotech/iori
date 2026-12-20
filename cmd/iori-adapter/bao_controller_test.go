@@ -4,10 +4,12 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -88,5 +90,35 @@ func TestBaoDatabaseControllerWaitsForFoundation(t *testing.T) {
 		}
 		cancel()
 		<-done
+	})
+}
+
+func TestBaoBootstrapPrecedesConsumerChecks(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var log bytes.Buffer
+		n := 0
+		err := awaitBaoBootstrap(t.Context(), nil, &log, func(ctx context.Context) error {
+			n++
+			deadline, ok := ctx.Deadline()
+			if !ok || time.Until(deadline) != baoBootstrapTimeout || time.Until(deadline) <= baoAuditTimeout {
+				t.Fatal("bootstrap requires its own, longer deadline")
+			}
+			if n < 3 {
+				return errors.New("pending")
+			}
+			time.Sleep(baoAuditTimeout + time.Second)
+			return ctx.Err()
+		})
+		if err != nil || n != 3 || strings.Count(log.String(), "pending: pending") != 1 {
+			t.Fatalf("attempts %d, log %q, error %v", n, log.String(), err)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		if err := awaitBaoBootstrap(ctx, nil, &log, func(ctx context.Context) error {
+			cancel()
+			return ctx.Err()
+		}); err != nil || ctx.Err() == nil {
+			t.Fatal("bootstrap did not stop with controller context")
+		}
 	})
 }

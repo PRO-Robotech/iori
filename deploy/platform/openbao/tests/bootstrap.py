@@ -255,7 +255,8 @@ class OpenBaoBootstrapTest(unittest.TestCase):
         controller = docs["Deployment", CONTROLLER]["spec"]["template"]["spec"]
         self.assertIs(controller["automountServiceAccountToken"], False)
         self.assertFalse([volume for volume in controller["volumes"] if "secret" in volume])
-        self.assertEqual(len([c for c in controller["initContainers"] if c["restartPolicy"] == "Always"]), 2)
+        self.assertEqual([(c["name"], c["restartPolicy"]) for c in controller["initContainers"]],
+                         [("openbao-agent", "Always")])
         name, key = "trust-d5-binding-client", "d5-binding-client.ca.crt"
         self.assertEqual(docs["Bundle", name]["spec"], {
             "sources": [{"configMap": {"name": "openbao-trust-source", "key": key}}],
@@ -264,7 +265,7 @@ class OpenBaoBootstrapTest(unittest.TestCase):
             }]}},
         })
         sources = next(volume["projected"]["sources"] for volume in controller["volumes"] if volume["name"] == "consumer-ca")
-        self.assertIn({"configMap": {"name": name, "items": [{"key": "ca.crt", "path": key}]}}, sources)
+        self.assertIn({"configMap": {"name": name, "optional": True, "items": [{"key": "ca.crt", "path": key}]}}, sources)
         guard = docs["ValidatingAdmissionPolicy", "iori-public-trust"]["spec"]
         self.assertIn(f"'{key}' in object.data", guard["validations"][0]["expression"])
         self.assertNotIn(("Issuer", "bao-d5-mount-read"), docs)
