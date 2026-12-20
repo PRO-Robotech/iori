@@ -28,30 +28,93 @@ type NativeMigrationDatabaseObservation struct {
 type ReadNativeMigrationDatabase func(ctx context.Context, subject string, basis dborderstatus.Basis,
 	registeredVersion string) (NativeMigrationDatabaseObservation, error)
 
+type ReadNativeMigrationDatabaseOrder func(ctx context.Context, subject string, order dborderowner.EffectOrder,
+	registeredVersion string) (NativeMigrationDatabaseObservation, error)
+
 // MigrationDatabaseReader binds a migration lookup to the same scoped owner,
 // live SQL verifier and WAL registry as DatabaseOrderStatusReader. Registration
 // and the human IAM grant must be independently current on both sides of SQL.
 func (o *NativeOwner) MigrationDatabaseReader(config NativeOwnerConfig, probe NativeDatabaseProviderProbeConfig,
 	vaultAudience string, registered dborderowner.CheckDatabaseRegistration, check dborderowner.DatabaseSubjectCheck,
 ) (ReadNativeMigrationDatabase, error) {
-	reader, err := o.nativeOrderReader(config, probe, vaultAudience)
+	reader, err := o.nativeMigrationReader(config, probe, vaultAudience, registered, check)
 	if err != nil {
 		return nil, err
+	}
+	return reader.read, nil
+}
+
+// MigrationDatabaseOrderReader derives the current status basis from the
+// installed target. A remote request supplies only the exact accepted order.
+func (o *NativeOwner) MigrationDatabaseOrderReader(config NativeOwnerConfig, probe NativeDatabaseProviderProbeConfig,
+	vaultAudience string, registered dborderowner.CheckDatabaseRegistration, check dborderowner.DatabaseSubjectCheck,
+) (ReadNativeMigrationDatabaseOrder, error) {
+	reader, err := o.nativeMigrationReader(config, probe, vaultAudience, registered, check)
+	if err != nil {
+		return nil, err
+	}
+	return reader.readEffectOrder, nil
+}
+
+func (o *NativeOwner) nativeMigrationReader(config NativeOwnerConfig, probe NativeDatabaseProviderProbeConfig,
+	vaultAudience string, registered dborderowner.CheckDatabaseRegistration, check dborderowner.DatabaseSubjectCheck,
+) (nativeMigrationReader, error) {
+	var empty nativeMigrationReader
+	reader, err := o.nativeOrderReader(config, probe, vaultAudience)
+	if err != nil {
+		return empty, err
 	}
 	ns := config.CNPG.Writer.Namespace
 	if registered == nil || check == nil || reader.readBinding == nil || ns != config.OpenBao.Material.Namespace ||
 		ns.Scope != config.Registry.Scope || ns.ClusterID != reader.authority.profile.ClusterID ||
 		ns.NamespaceUID != reader.authority.profile.ProviderNamespaceUID {
-		return nil, dborderowner.ErrInvalid
+		return empty, dborderowner.ErrInvalid
 	}
-	return nativeMigrationReader{observe: reader.observe, namespace: ns, registered: registered, check: check}.read, nil
+	return nativeMigrationReader{observe: reader.observe, readAssignment: reader.authority.readAssignment, namespace: ns,
+		registered: registered, check: check}, nil
 }
 
 type nativeMigrationReader struct {
-	observe    func(context.Context, dborderstatus.Basis) (nativeOrderObservation, error)
-	namespace  dbordereffect.NamespaceTarget
-	registered dborderowner.CheckDatabaseRegistration
-	check      dborderowner.DatabaseSubjectCheck
+	observe        func(context.Context, dborderstatus.Basis) (nativeOrderObservation, error)
+	readAssignment func(context.Context, dborderowner.Key) (nativePublicationAssignment, time.Time, error)
+	namespace      dbordereffect.NamespaceTarget
+	registered     dborderowner.CheckDatabaseRegistration
+	check          dborderowner.DatabaseSubjectCheck
+}
+
+func (r nativeMigrationReader) readEffectOrder(ctx context.Context, subject string, order dborderowner.EffectOrder,
+	version string,
+) (NativeMigrationDatabaseObservation, error) {
+	var empty NativeMigrationDatabaseObservation
+	if ctx == nil || ctx.Err() != nil || r.readAssignment == nil {
+		return empty, dborderowner.ErrUnavailable
+	}
+	scope := r.namespace.Scope
+	if order.Key.Scope != scope || !databaseidentity.ValidRequestID(order.Key.RequestID) {
+		return empty, dborderowner.ErrDenied
+	}
+	assignment, until, err := r.readAssignment(ctx, order.Key)
+	if errors.Is(err, dborderowner.ErrNotFound) {
+		return empty, dborderowner.ErrDenied
+	}
+	if err != nil {
+		return empty, safeError(err)
+	}
+	ctx, cancel := context.WithDeadline(ctx, until)
+	defer cancel()
+	source, a := assignment.source, scope.Address
+	basis := dborderstatus.Basis{InstallationID: scope.InstallationID, Address: a, RequestID: order.Key.RequestID,
+		SourceID:            databaseidentity.SourceID(scope.InstallationID, a.AccountID, a.ProjectID, a.ApplicationID, a.EnvironmentID, order.Key.RequestID),
+		ControllerSubjectID: source.ControllerSubjectID, Class: source.Class, Revision: source.SpecRevision, SpecDigest: source.SpecDigest,
+		AssignmentGeneration: source.AssignmentGeneration, ProtectedTargetsDigest: source.ProtectedTargetsDigest}
+	fact, err := r.read(ctx, subject, basis, version)
+	if err != nil {
+		return empty, err
+	}
+	if fact.Database.Order != order {
+		return empty, dborderowner.ErrDenied
+	}
+	return fact, nil
 }
 
 func (r nativeMigrationReader) read(ctx context.Context, subject string, basis dborderstatus.Basis, version string) (NativeMigrationDatabaseObservation, error) {

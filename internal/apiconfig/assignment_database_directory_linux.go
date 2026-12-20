@@ -146,6 +146,41 @@ func (w *loadedAssignmentInstallationWorkload) openAssignmentDatabaseDirectory(c
 			return nil, errors.New("assignment database status requires an identity distinct from Kubernetes and CNPG admission")
 		}
 	}
+	if proof := profile.MigrationProof; proof != nil {
+		peers, err := proof.peers()
+		if err != nil {
+			return nil, err
+		}
+		// pins() requires PublicationPeer when MigrationProof is enabled.
+		publication := profile.PublicationPeer
+		pubPin, err := databaseDirectoryPeerFingerprint(publication.PeerURI, publication.PeerSPKISHA256)
+		if err != nil {
+			return nil, err
+		}
+		var statusPin [sha256.Size]byte
+		var statusURI, admissionURI string
+		if other := profile.AdmissionPeer; other != nil {
+			admissionURI = other.PeerURI
+		}
+		if other := profile.StatusPeer; other != nil {
+			statusURI = other.PeerURI
+			statusPin, err = other.fingerprint()
+			if err != nil {
+				return nil, err
+			}
+		}
+		for _, peer := range peers {
+			pin := peer.SPKISHA256
+			if pin == admissionPin || pin == kubePin || pin == peerPin || pin == admissionClientPin || pin == pubPin || pin == statusPin ||
+				peer.URI == profile.PeerURI || peer.URI == admissionURI || peer.URI == publication.PeerURI || peer.URI == statusURI ||
+				ownerhttp.MatchesPeerURI(admissionCertificate.Leaf, peer.URI) {
+				return nil, dborderowner.ErrDenied
+			}
+		}
+		if err := attachCNPGMigrationDatabaseProof(server, cfg.InstallationID, peers, sessions.migrationDatabase); err != nil {
+			return nil, err
+		}
+	}
 
 	if reports != nil {
 		sessions.enrollments.reports = reports

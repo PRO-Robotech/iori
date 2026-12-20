@@ -14,6 +14,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/dbordereffect"
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
 	"github.com/PRO-Robotech/iori/internal/dborderstatus"
+	"github.com/PRO-Robotech/iori/internal/spec"
 	"github.com/PRO-Robotech/iori/internal/store"
 	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
 )
@@ -40,7 +41,9 @@ func TestNativeMigrationReadsOneRegisteredLiveDatabase(t *testing.T) {
 	user := "user:usr" + strings.Repeat("0", 16) + "1"
 	leaf := "sha256:" + strings.Repeat("d", 64)
 	source := "sha256:" + strings.Repeat("c", 64)
-	basis := dborderstatus.Basis{InstallationID: ns.Scope.InstallationID, Address: a, SourceID: id, RequestID: order.Key.RequestID}
+	basis := dborderstatus.Basis{InstallationID: ns.Scope.InstallationID, Address: a, SourceID: id, RequestID: order.Key.RequestID,
+		Class: spec.DatabaseClassPostgresSmall, ControllerSubjectID: "service_account:sva00000000000000001",
+		Revision: 5, SpecDigest: source, AssignmentGeneration: 6, ProtectedTargetsDigest: digest}
 	resources := dborderowner.Resources{ClusterID: ns.ClusterID, NamespaceUID: ns.NamespaceUID, DatabaseClusterUID: nativePlanUID(11),
 		DatabaseUID: nativePlanUID(12), RuntimeRoleUID: nativePlanUID(13)}
 	for _, tc := range []struct {
@@ -55,11 +58,22 @@ func TestNativeMigrationReadsOneRegisteredLiveDatabase(t *testing.T) {
 		{"changed plan", 1, dborderowner.ErrDenied}, {"missing WAL", 1, dborderowner.ErrDenied}, {"changed role", 1, dborderowner.ErrDenied},
 		{"unpublished", 1, dborderowner.ErrDenied}, {"stale TLS", 1, dborderowner.ErrUnavailable}, {"no migration bootstrap", 1, dborderowner.ErrUnavailable},
 		{"not ready", 1, dborderowner.ErrUnavailable}, {"stale observation", 1, dborderowner.ErrUnavailable},
+		{"exact effect order", 1, nil}, {"different attempt", 1, dborderowner.ErrDenied},
+		{"different decision", 1, dborderowner.ErrDenied}, {"revoked assignment", 0, dborderowner.ErrDenied},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var reads, checks, registration int
 			var tlsExpiry, observed time.Time
 			reader := nativeMigrationReader{namespace: ns,
+				readAssignment: func(_ context.Context, key dborderowner.Key) (nativePublicationAssignment, time.Time, error) {
+					if key != order.Key || tc.name == "revoked assignment" {
+						return nativePublicationAssignment{}, time.Time{}, dborderowner.ErrNotFound
+					}
+					return nativePublicationAssignment{source: SourceOrder{Key: order.Key,
+						Class: basis.Class, ControllerSubjectID: basis.ControllerSubjectID, SpecRevision: basis.Revision,
+						SpecDigest: basis.SpecDigest, AssignmentGeneration: basis.AssignmentGeneration,
+						ProtectedTargetsDigest: basis.ProtectedTargetsDigest}}, time.Now().Add(3 * time.Second), nil
+				},
 				check: func(_ context.Context, subject, object, relation string) (bool, error) {
 					checks++
 					if subject != user || object != "iori_database:"+id || relation != "v_migratedatabase" {
@@ -133,7 +147,22 @@ func TestNativeMigrationReadsOneRegisteredLiveDatabase(t *testing.T) {
 			case "wrong version":
 				v = "initial"
 			}
-			got, err := reader.read(t.Context(), actor, request, v)
+			var got NativeMigrationDatabaseObservation
+			var err error
+			switch tc.name {
+			case "exact effect order", "revoked assignment":
+				got, err = reader.readEffectOrder(t.Context(), actor, order, v)
+			case "different attempt":
+				foreign := order
+				foreign.AttemptID = nativePlanUID(19)
+				got, err = reader.readEffectOrder(t.Context(), actor, foreign, v)
+			case "different decision":
+				foreign := order
+				foreign.DecisionID = nativePlanUID(20)
+				got, err = reader.readEffectOrder(t.Context(), actor, foreign, v)
+			default:
+				got, err = reader.read(t.Context(), actor, request, v)
+			}
 			if !errors.Is(err, tc.want) || reads != tc.reads {
 				t.Fatalf("read count %d, error %v", reads, err)
 			}

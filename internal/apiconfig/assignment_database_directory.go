@@ -15,17 +15,18 @@ import (
 )
 
 type assignmentDatabaseOrderDirectory struct {
-	Listen                ControllerListener                       `json:"listen"`
-	PeerURI               string                                   `json:"peerUri"`
-	PeerSPKISHA256        string                                   `json:"peerSpkiSha256"`
-	GuardConfigFile       string                                   `json:"guardConfigFile"`
-	CNPGWebhookName       string                                   `json:"cnpgWebhookName"`
-	KubernetesSPKISHA256  string                                   `json:"kubernetesSpkiSha256"`
-	AdmissionPeer         *AssignmentDatabaseAdmissionProviderPeer `json:"admissionPeer,omitempty"`
-	PublicationPeer       *AssignmentDatabasePublicationPeer       `json:"publicationPeer,omitempty"`
-	StatusPeer            *AssignmentDatabaseStatusPeer            `json:"statusPeer,omitempty"`
-	PublicationActivation *AssignmentDatabasePublicationActivation `json:"publicationActivation,omitempty"`
-	EnrollmentReport      *assignmentDatabaseEnrollmentReport      `json:"enrollmentReport,omitempty"`
+	Listen                ControllerListener                        `json:"listen"`
+	PeerURI               string                                    `json:"peerUri"`
+	PeerSPKISHA256        string                                    `json:"peerSpkiSha256"`
+	GuardConfigFile       string                                    `json:"guardConfigFile"`
+	CNPGWebhookName       string                                    `json:"cnpgWebhookName"`
+	KubernetesSPKISHA256  string                                    `json:"kubernetesSpkiSha256"`
+	AdmissionPeer         *AssignmentDatabaseAdmissionProviderPeer  `json:"admissionPeer,omitempty"`
+	PublicationPeer       *AssignmentDatabasePublicationPeer        `json:"publicationPeer,omitempty"`
+	StatusPeer            *AssignmentDatabaseStatusPeer             `json:"statusPeer,omitempty"`
+	MigrationProof        *assignmentCNPGMigrationDatabaseAuthority `json:"migrationProof,omitempty"`
+	PublicationActivation *AssignmentDatabasePublicationActivation  `json:"publicationActivation,omitempty"`
+	EnrollmentReport      *assignmentDatabaseEnrollmentReport       `json:"enrollmentReport,omitempty"`
 }
 
 const databaseEnrollmentReportProfileFile = databaseControllerMount + "openbao-profile.json"
@@ -111,6 +112,9 @@ func (p assignmentDatabaseOrderDirectory) pins() (peer, kube [sha256.Size]byte, 
 	if p.StatusPeer != nil && p.PublicationPeer == nil {
 		return peer, kube, errors.New("database order status requires the publication peer for the same assignment")
 	}
+	if p.MigrationProof != nil && p.PublicationPeer == nil {
+		return peer, kube, errors.New("database migration proof requires the publication peer for the same assignment")
+	}
 	if report := p.EnrollmentReport; report != nil {
 		if p.PublicationPeer == nil || report.OpenBaoProfileFile != databaseEnrollmentReportProfileFile {
 			err = errors.New("database enrollment reports require a publication peer and the installed OpenBao profile projection")
@@ -158,6 +162,9 @@ func (w *loadedAssignmentInstallationWorkload) bindDatabaseDirectoryWriter(cfg a
 		vaultAudience: w.embedded.local.preparation.material.VaultAudience,
 		publication:   publication,
 		status:        profile.StatusPeer != nil && publication,
+	}
+	if publication {
+		runtime.activeWriter.migration = profile.MigrationProof
 	}
 	runtime.ProviderProbe = nil
 	return nil

@@ -33,6 +33,7 @@ type readInitialDatabaseOrder func(context.Context, dborderowner.Key) (dborderbr
 
 type activeDatabaseWriterSession struct {
 	readStatus      dborderstatus.Reader
+	readMigration   dborderbridge.ReadNativeMigrationDatabaseOrder
 	readInitial     readInitialDatabaseOrder
 	profile         dborderbridge.NativeDatabaseProviderProfileSession
 	readPublication func(context.Context, dborderowner.Key) (dborderbridge.NativePublicationObservation, error)
@@ -50,6 +51,7 @@ type activeDatabaseWriterRegistration struct {
 	vaultAudience string
 	publication   bool
 	status        bool
+	migration     *assignmentCNPGMigrationDatabaseAuthority
 	enrollment    dborderowner.ScopeEnrollment
 }
 
@@ -82,7 +84,23 @@ func (r *activeDatabaseWriterRegistration) register(ctx context.Context, owner *
 				return nil, err
 			}
 		}
-		return r.sessions.registerOwner(ctx, authority.ProviderProfile(), authority.Read, authority.ReadInitialBinding, activate, status)
+		if r.migration == nil || !config.CNPG.Plan.Profile.MigrationBootstrap {
+			return r.sessions.registerOwner(ctx, authority.ProviderProfile(), authority.Read, authority.ReadInitialBinding, activate, status)
+		}
+		migration, closeMigration, err := r.migration.open(owner, config, r.probe, r.vaultAudience)
+		if err != nil {
+			return nil, err
+		}
+		unregister, err := r.sessions.registerWithMigration(ctx, authority.ProviderProfile(),
+			authority.Read, authority.ReadInitialBinding, activate, status, migration)
+		if err != nil {
+			closeMigration()
+			return nil, err
+		}
+		return sync.OnceFunc(func() {
+			unregister()
+			closeMigration()
+		}), nil
 	}
 	if r.status {
 		return nil, dborderowner.ErrDenied
@@ -114,13 +132,21 @@ func (s *activeDatabaseWriterSessions) registerOwner(ctx context.Context, profil
 	readPublication func(context.Context, dborderowner.Key) (dborderbridge.NativePublicationObservation, error),
 	readInitial readInitialDatabaseOrder, activate activateScopedDatabasePublication, status dborderstatus.Reader,
 ) (func(), error) {
+	return s.registerWithMigration(ctx, profile, readPublication, readInitial, activate, status, nil)
+}
+
+func (s *activeDatabaseWriterSessions) registerWithMigration(ctx context.Context, profile dborderbridge.NativeDatabaseProviderProfileSession,
+	readPublication func(context.Context, dborderowner.Key) (dborderbridge.NativePublicationObservation, error),
+	readInitial readInitialDatabaseOrder, activate activateScopedDatabasePublication, status dborderstatus.Reader,
+	migration dborderbridge.ReadNativeMigrationDatabaseOrder,
+) (func(), error) {
 	if s == nil || ctx == nil || !validDatabaseMetadataScope(profile.Scope) || !jwsv1.ValidID(profile.TargetID) ||
 		!spec.ValidComponentID(profile.ComponentID) || !jwsv1.ValidID(profile.ClusterID) || profile.VaultAudience == "" ||
 		!jwsv1.ValidJTI(profile.ProviderNamespaceUID) || profile.Vault.Validate() != nil ||
 		profile.ReadTarget == nil || profile.ConfirmWriter == nil || profile.ReadProvider == nil {
 		return nil, dborderowner.ErrInvalid
 	}
-	if profile.Scope.InstallationID != s.installationID || ((activate != nil || readInitial != nil || status != nil) && readPublication == nil) {
+	if profile.Scope.InstallationID != s.installationID || ((activate != nil || readInitial != nil || status != nil || migration != nil) && readPublication == nil) {
 		return nil, dborderowner.ErrDenied
 	}
 	until, bounded := ctx.Deadline()
@@ -144,7 +170,8 @@ func (s *activeDatabaseWriterSessions) registerOwner(ctx context.Context, profil
 		return nil, dborderowner.ErrConflict
 	}
 	lifetime, cancel := context.WithCancel(ctx)
-	entry := &activeDatabaseWriterSession{profile: profile, readPublication: readPublication, readInitial: readInitial, activate: activate, readStatus: status, publicationID: publicationID,
+	entry := &activeDatabaseWriterSession{profile: profile, readPublication: readPublication, readInitial: readInitial, activate: activate,
+		readStatus: status, readMigration: migration, publicationID: publicationID,
 		lifetime: lifetime, cancel: cancel, until: until}
 	s.current = entry
 	return sync.OnceFunc(func() {
