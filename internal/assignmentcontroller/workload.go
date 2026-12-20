@@ -20,7 +20,6 @@ import (
 	"github.com/PRO-Robotech/iori/internal/ownercontrol"
 	"github.com/PRO-Robotech/iori/internal/spec"
 	"github.com/PRO-Robotech/iori/internal/store"
-	"github.com/PRO-Robotech/iori/internal/trustedfile"
 	"github.com/PRO-Robotech/iori/internal/workloadfence"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
@@ -214,7 +213,7 @@ func (j *Journal) reconcileOrdinaryWorkload(ctx context.Context, target *ioriv1.
 				return false, err
 			}
 		}
-		changeDigest, err = freezeWorkloadPreview(ctx, owner, path, intent)
+		changeDigest, err = j.freezeWorkloadPreview(ctx, owner, path, intent)
 		if err != nil {
 			return false, err
 		}
@@ -227,7 +226,7 @@ func (j *Journal) reconcileOrdinaryWorkload(ctx context.Context, target *ioriv1.
 }
 
 func (j *Journal) frozenWorkloadPreview(path string, intent workloadIntent) (string, error) {
-	old, err := loadWorkloadIntent(path)
+	old, err := j.loadWorkloadIntent(path)
 	if err != nil {
 		return "", err
 	}
@@ -259,26 +258,23 @@ func (j *Journal) frozenWorkloadPreview(path string, intent workloadIntent) (str
 
 // The record remains immutable for a pair. Advancing the authoritative pair
 // replaces the cursor for this slot and bounds the journal to one file per owner.
-func freezeWorkloadPreview(ctx context.Context, owner Owner, path string, intent workloadIntent) (string, error) {
+func (j *Journal) freezeWorkloadPreview(ctx context.Context, owner Owner, path string, intent workloadIntent) (string, error) {
 	digest, err := owner.previewWorkload(ctx, intent.Pair, intent.ComponentID)
 	if err != nil {
 		return "", err
 	}
 	raw, err := json.Marshal(workloadIntentRecord{Intent: intent, ChangeDigest: digest})
-	if err != nil || trustedfile.WritePrivate(path, raw) != nil {
+	if err != nil || j.write(path, raw) != nil {
 		return "", errJournal
 	}
 	return digest, nil
 }
 
-func loadWorkloadIntent(path string) (*workloadIntentRecord, error) {
-	if _, err := os.Lstat(path); err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, nil
-		}
-		return nil, errJournal
+func (j *Journal) loadWorkloadIntent(path string) (*workloadIntentRecord, error) {
+	raw, err := j.read(path, maxJournalBytes)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
 	}
-	raw, err := trustedfile.Read(path, maxJournalBytes, true)
 	if err != nil {
 		return nil, errJournal
 	}

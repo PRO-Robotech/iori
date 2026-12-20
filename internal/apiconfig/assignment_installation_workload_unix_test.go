@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -31,6 +32,52 @@ const (
 	installationFixtureAudience = "https://kubernetes.default.svc"
 	installationFixtureIssuer   = "https://kubernetes.default.svc.cluster.local"
 )
+
+func TestAssignmentControllerStartsWithMountedJournal(t *testing.T) {
+	cfg := installationWorkloadConfigFixture(t)
+	material := cfg.StateDirectory
+	cfg.StateVolume = filepath.Join(material, "volume")
+	cfg.StateDirectory = filepath.Join(cfg.StateVolume, "journal")
+	if err := os.Mkdir(cfg.StateVolume, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(cfg.StateVolume, 0777); err != nil {
+		t.Fatal(err)
+	}
+	path := writeInstallationWorkloadConfigIn(t, material, cfg)
+	runtime, err := OpenAssignmentController(t.Context(), path, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	closeRuntime := sync.OnceFunc(runtime.Close)
+	t.Cleanup(closeRuntime)
+	info, err := os.Stat(cfg.StateDirectory)
+	if err != nil || info.Mode().Perm() != 0700 {
+		t.Fatalf("controller journal did not start with mode 0700: %v, %v", info, err)
+	}
+	if duplicate, err := OpenAssignmentController(t.Context(), path, false); err == nil {
+		duplicate.Close()
+		t.Fatal("two controllers opened the same journal")
+	}
+	closeRuntime()
+	restarted, err := OpenAssignmentController(t.Context(), path, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(restarted.Close)
+	current, err := os.Stat(cfg.StateDirectory)
+	if err != nil || !os.SameFile(info, current) {
+		t.Fatalf("restart did not recover the same journal: %v", err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	cfg.StateDirectory = material
+	if other, err := OpenAssignmentController(t.Context(), writeInstallationWorkloadConfigIn(t, material, cfg), false); err == nil {
+		other.Close()
+		t.Fatal("opened a journal outside the configured volume")
+	}
+}
 
 func TestAssignmentControllerInstallationWorkloadStartsWithoutTenantEnrollments(t *testing.T) {
 	cfg := installationWorkloadConfigFixture(t)
@@ -301,6 +348,11 @@ func installationWorkloadConfigFixture(t *testing.T) assignmentControllerConfig 
 
 func writeInstallationWorkloadConfig(t *testing.T, cfg assignmentControllerConfig) string {
 	t.Helper()
+	return writeInstallationWorkloadConfigIn(t, cfg.StateDirectory, cfg)
+}
+
+func writeInstallationWorkloadConfigIn(t *testing.T, directory string, cfg assignmentControllerConfig) string {
+	t.Helper()
 	raw, err := json.Marshal(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -320,7 +372,7 @@ func writeInstallationWorkloadConfig(t *testing.T, cfg assignmentControllerConfi
 	if err != nil {
 		t.Fatal(err)
 	}
-	return writeFile(t, cfg.StateDirectory, "installation-controller.json", raw, 0400)
+	return writeFile(t, directory, "installation-controller.json", raw, 0400)
 }
 
 func installationAPITokenFixture(t *testing.T, edit func(map[string]any)) string {

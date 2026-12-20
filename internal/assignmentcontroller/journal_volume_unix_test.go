@@ -50,3 +50,45 @@ func TestPrepareJournalVolumeKeepsPrivateState(t *testing.T) {
 		t.Fatal("linked journal directory accepted")
 	}
 }
+
+func TestOpenJournalVolumeRejectsSiblingAndReplacedLock(t *testing.T) {
+	volume := t.TempDir()
+	if err := os.Chmod(volume, 0777); err != nil {
+		t.Fatal(err)
+	}
+	journal, err := OpenJournalVolume(volume)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer journal.Close()
+	sibling := filepath.Join(volume, "another-file")
+	if err := os.WriteFile(sibling, []byte("outside journal"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := journal.read(sibling, 1<<10); !errors.Is(err, errJournal) {
+		t.Fatalf("journal read a sibling entry: %v", err)
+	}
+	if err := journal.write(sibling, []byte("overwrite")); !errors.Is(err, errJournal) {
+		t.Fatalf("journal wrote a sibling entry: %v", err)
+	}
+	path := filepath.Join(journal.directory, "receipt.json")
+	if err := journal.write(path, []byte("receipt")); err != nil {
+		t.Fatal(err)
+	}
+	lock := filepath.Join(journal.directory, directoryLockName)
+	if err := os.Rename(lock, lock+"-old"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(lock, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := journal.read(path, 1<<10); !errors.Is(err, errJournal) {
+		t.Fatalf("read used a replaced lock file: %v", err)
+	}
+	if err := journal.write(path, []byte("replacement")); !errors.Is(err, errJournal) {
+		t.Fatalf("write used a replaced lock file: %v", err)
+	}
+	if raw, err := os.ReadFile(path); err != nil || string(raw) != "receipt" {
+		t.Fatalf("receipt changed after the lock was replaced: %v", err)
+	}
+}

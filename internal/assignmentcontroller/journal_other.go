@@ -7,6 +7,8 @@ package assignmentcontroller
 
 import "os"
 
-func lockDirectory(string) (*os.File, error) { return nil, errJournal }
+func lockDirectory(*os.File) (*os.File, error) { return nil, errJournal }
+
+func holdsDirectoryLock(*os.File, *os.File) bool { return false }
 
 func PrepareJournalVolume(string) error { return errJournal }

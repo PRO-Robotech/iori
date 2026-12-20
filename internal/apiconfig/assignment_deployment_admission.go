@@ -10,7 +10,6 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/PRO-Robotech/iori/internal/assignmentcontroller"
 	"github.com/PRO-Robotech/iori/internal/deploymentrender"
 	"github.com/PRO-Robotech/iori/internal/effectreadback"
 	"github.com/PRO-Robotech/iori/internal/fenceproof"
@@ -29,7 +28,8 @@ type assignmentDeploymentApproval struct {
 	key                       workloadfence.Key
 	target                    store.FenceTarget
 	controller, home, cluster string
-	stateDirectory, component string
+	component                 string
+	readInitialSlot           func(ownercontrol.Scope, string, workloadfence.Pair) (kubeobserve.WorkloadCreationReceipt, error)
 	effect                    workloadEffectConfiguration
 	plans                     *loadedAssignmentLocalPlan
 	targets                   workloadfederation.ActiveTargetReader
@@ -72,7 +72,7 @@ func (w *loadedAssignmentInstallationWorkload) openDirectDeploymentApproval(ctx 
 	lookup := &assignmentDeploymentApproval{
 		key:    workloadfence.Key{InstallationID: cfg.InstallationID, OwnerID: target.TargetID, TargetID: target.TargetID},
 		target: target, controller: cfg.Iori.ControllerID, home: cfg.Iori.AccountID, cluster: w.config.ClusterID,
-		stateDirectory: cfg.StateDirectory, component: w.owner.WorkloadComponentID, effect: w.embedded.effect,
+		readInitialSlot: cfg.journalAccess().ReadInitialSlotReceipt, component: w.owner.WorkloadComponentID, effect: w.embedded.effect,
 		plans: local, targets: targets, images: images, kubernetes: native, journal: journal,
 		record: local.storage.RecordDeploymentPodAdmission,
 	}
@@ -176,7 +176,10 @@ func (r *assignmentDeploymentApproval) selectDeploymentTarget(ctx context.Contex
 	}
 	pair := workloadfence.Pair{Generation: scope.AssignmentGeneration, Revision: scope.SpecRevision, TargetsDigest: scope.ProtectedTargetsDigest}
 	owner := ownercontrol.Scope{InstallationID: key.InstallationID, ControllerID: r.controller, Address: fenceproof.Address(key.Address), Target: r.target}
-	receipt, err := assignmentcontroller.ReadInitialSlotReceipt(r.stateDirectory, owner, r.component, pair)
+	if r.readInitialSlot == nil {
+		return empty, workloadfence.ErrUnavailable
+	}
+	receipt, err := r.readInitialSlot(owner, r.component, pair)
 	if err != nil || receipt.Object.ClusterID != r.cluster || receipt.Object.Name != q.EnvironmentID {
 		return empty, workloadfence.ErrUnavailable
 	}

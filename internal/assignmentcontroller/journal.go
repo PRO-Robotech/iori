@@ -31,6 +31,8 @@ var (
 // directory. The journal has no volatile fallback.
 type Journal struct {
 	directory          string
+	volume             string
+	storage            *os.File
 	lock               *os.File
 	workloads          journalScopeLocks
 	initialSlots       journalScopeLocks
@@ -41,14 +43,42 @@ type Journal struct {
 }
 
 func OpenJournal(directory string) (*Journal, error) {
+	return openJournal(directory, "")
+}
+
+// OpenJournalVolume prepares the same journal directory formerly mounted by
+// subPath and keeps its descriptor for the controller lifetime.
+func OpenJournalVolume(volume string) (*Journal, error) {
+	if volume == "" {
+		return nil, errJournal
+	}
+	return openJournal(filepath.Join(volume, "journal"), volume)
+}
+
+func openJournal(directory, volume string) (*Journal, error) {
+	storage, err := openJournalDirectory(directory, volume, true)
+	if err != nil {
+		return nil, errJournal
+	}
+	lock, err := lockDirectory(storage)
+	if err != nil {
+		_ = storage.Close()
+		return nil, err
+	}
+	return &Journal{directory: directory, volume: volume, storage: storage, lock: lock, workloadIdentities: make(chan struct{}, 1)}, nil
+}
+
+func openJournalDirectory(directory, volume string, prepare bool) (*os.File, error) {
+	if volume != "" {
+		if directory != filepath.Join(volume, "journal") {
+			return nil, errJournal
+		}
+		return trustedfile.OpenJournalVolume(volume, prepare)
+	}
 	if !filepath.IsAbs(directory) || filepath.Clean(directory) != directory {
 		return nil, errJournal
 	}
-	lock, err := lockDirectory(directory)
-	if err != nil {
-		return nil, err
-	}
-	return &Journal{directory: directory, lock: lock, workloadIdentities: make(chan struct{}, 1)}, nil
+	return trustedfile.OpenDirectory(directory)
 }
 
 func (j *Journal) Close() error {
@@ -60,21 +90,52 @@ func (j *Journal) Close() error {
 	if j.lock == nil {
 		return os.ErrClosed
 	}
-	err := j.lock.Close()
-	j.lock = nil
-	return err
+	return errors.Join(j.lock.Close(), j.storage.Close())
 }
 
-func (j *Journal) syncDirectory() error {
-	dir, err := trustedfile.OpenDirectory(j.directory)
+func (j *Journal) confirmDirectory() error {
+	if trustedfile.CheckPrivateDirectory(j.storage) != nil {
+		return errJournal
+	}
+	dir, err := openJournalDirectory(j.directory, j.volume, false)
 	if err != nil {
 		return errJournal
 	}
 	defer dir.Close()
-	if dir.Sync() != nil {
+	current, currentErr := dir.Stat()
+	held, heldErr := j.storage.Stat()
+	if currentErr != nil || heldErr != nil || !os.SameFile(current, held) || !holdsDirectoryLock(j.storage, j.lock) {
 		return errJournal
 	}
 	return nil
+}
+
+func (j *Journal) syncDirectory() error {
+	if j.confirmDirectory() != nil || j.storage.Sync() != nil {
+		return errJournal
+	}
+	return nil
+}
+
+func (j *Journal) read(path string, limit int) ([]byte, error) {
+	if filepath.Dir(path) != j.directory || j.confirmDirectory() != nil {
+		return nil, errJournal
+	}
+	return trustedfile.ReadPrivateAt(j.storage, filepath.Base(path), limit)
+}
+
+func (j *Journal) write(path string, raw []byte) error {
+	if filepath.Dir(path) != j.directory || j.confirmDirectory() != nil {
+		return errJournal
+	}
+	return trustedfile.WritePrivateAt(j.storage, filepath.Base(path), raw)
+}
+
+func (j *Journal) create(path string, raw []byte) error {
+	if filepath.Dir(path) != j.directory || j.confirmDirectory() != nil {
+		return errJournal
+	}
+	return trustedfile.CreatePrivateAt(j.storage, filepath.Base(path), raw)
 }
 
 type journalEntry struct {
@@ -126,13 +187,10 @@ func (j *Journal) entryPath(enrollment Enrollment) string {
 }
 
 func (j *Journal) load(enrollment Enrollment) (*journalEntry, error) {
-	path := j.entryPath(enrollment)
-	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+	raw, err := j.read(j.entryPath(enrollment), maxJournalBytes)
+	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
-	} else if err != nil {
-		return nil, errJournal
 	}
-	raw, err := trustedfile.Read(path, maxJournalBytes, true)
 	if err != nil {
 		return nil, errJournal
 	}
@@ -152,7 +210,7 @@ func (j *Journal) save(enrollment Enrollment, entry *journalEntry) error {
 		return errRecoveryRequired
 	}
 	raw, err := json.Marshal(entry)
-	if err != nil || len(raw) > maxJournalBytes || trustedfile.WritePrivate(j.entryPath(enrollment), raw) != nil {
+	if err != nil || len(raw) > maxJournalBytes || j.write(j.entryPath(enrollment), raw) != nil {
 		return errJournal
 	}
 	return nil

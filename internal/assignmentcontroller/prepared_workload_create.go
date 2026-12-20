@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
-	"github.com/PRO-Robotech/iori/internal/trustedfile"
 )
 
 // ReadPreparedWorkloadCreate reads the exact armed CREATE from a private atomic
@@ -18,8 +17,13 @@ import (
 // Kubernetes authority and compares the authenticated admission request.
 func ReadPreparedWorkloadCreate(ctx context.Context, directory string, key kubeobserve.PreparedWorkloadCreateKey,
 ) (kubeobserve.PreparedWorkloadCreate, error) {
+	return JournalAccessAt(directory).ReadPreparedWorkloadCreate(ctx, key)
+}
+
+func (a JournalAccess) ReadPreparedWorkloadCreate(ctx context.Context, key kubeobserve.PreparedWorkloadCreateKey,
+) (kubeobserve.PreparedWorkloadCreate, error) {
 	var empty kubeobserve.PreparedWorkloadCreate
-	if ctx == nil || !filepath.IsAbs(directory) || filepath.Clean(directory) != directory || !key.Valid() {
+	if ctx == nil || !filepath.IsAbs(a.directory) || filepath.Clean(a.directory) != a.directory || !key.Valid() {
 		return empty, errJournal
 	}
 	if err := ctx.Err(); err != nil {
@@ -27,7 +31,7 @@ func ReadPreparedWorkloadCreate(ctx context.Context, directory string, key kubeo
 	}
 	var prepared kubeobserve.PreparedWorkloadCreate
 	if key.Kind == "Deployment" {
-		raw, err := trustedfile.Read(initialSlotPath(directory, key.Name), maxJournalBytes, true)
+		raw, err := a.read(initialSlotPath(a.directory, key.Name), maxJournalBytes)
 		if err != nil {
 			return empty, errJournal
 		}
@@ -41,7 +45,7 @@ func ReadPreparedWorkloadCreate(ctx context.Context, directory string, key kubeo
 		if key.Kind == "ServiceAccount" {
 			identity.AccountID, identity.ApplicationID = key.Namespace, key.Name
 		}
-		raw, err := trustedfile.Read(workloadIdentityPath(directory, identity), maxWorkloadIdentityEntryBytes, true)
+		raw, err := a.read(workloadIdentityPath(a.directory, identity), maxWorkloadIdentityEntryBytes)
 		if err != nil {
 			return empty, errJournal
 		}

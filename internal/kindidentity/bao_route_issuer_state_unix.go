@@ -6,7 +6,6 @@
 package kindidentity
 
 import (
-	"errors"
 	"os"
 	"path/filepath"
 
@@ -20,10 +19,14 @@ import (
 // Only the verified journal child may hold locks and receipts.
 func OpenManagedHTTPSIssuerJournal(directory, volume string, prepare bool) (*ManagedHTTPSIssuerJournal, error) {
 	if volume != "" {
-		if directory != "" {
+		if directory != "" || !routeIssuerAbsolutePath(volume) {
 			return nil, errRouteIssuerState
 		}
-		return openManagedHTTPSIssuerVolume(volume, prepare)
+		dir, err := trustedfile.OpenJournalVolume(volume, prepare, 0, os.Geteuid())
+		if err != nil {
+			return nil, errRouteIssuerState
+		}
+		return &ManagedHTTPSIssuerJournal{directory: dir}, nil
 	}
 	if !routeIssuerAbsolutePath(directory) {
 		return nil, errRouteIssuerState
@@ -33,45 +36,6 @@ func OpenManagedHTTPSIssuerJournal(directory, volume string, prepare bool) (*Man
 		return nil, errRouteIssuerState
 	}
 	if trustedfile.CheckPrivateDirectory(dir) != nil || (prepare && dir.Sync() != nil) {
-		_ = dir.Close()
-		return nil, errRouteIssuerState
-	}
-	return &ManagedHTTPSIssuerJournal{directory: dir}, nil
-}
-
-func openManagedHTTPSIssuerVolume(path string, prepare bool) (*ManagedHTTPSIssuerJournal, error) {
-	if !routeIssuerAbsolutePath(path) {
-		return nil, errRouteIssuerState
-	}
-	parent, err := trustedfile.OpenDirectory(filepath.Dir(path))
-	if err != nil {
-		return nil, errRouteIssuerState
-	}
-	defer parent.Close()
-	const flags = unix.O_RDONLY | unix.O_DIRECTORY | unix.O_NOFOLLOW | unix.O_CLOEXEC
-	fd, err := unix.Openat(int(parent.Fd()), filepath.Base(path), flags, 0)
-	if err != nil {
-		return nil, errRouteIssuerState
-	}
-	volume := os.NewFile(uintptr(fd), "managed HTTPS issuer volume")
-	defer volume.Close()
-	var mount unix.Stat_t
-	if unix.Fstat(fd, &mount) != nil || (mount.Uid != 0 && int(mount.Uid) != os.Geteuid()) {
-		return nil, errRouteIssuerState
-	}
-	// This fixed name is also the on-disk layout of the former subPath mount.
-	const journal = "journal"
-	if prepare {
-		if err := unix.Mkdirat(fd, journal, 0700); err != nil && !errors.Is(err, unix.EEXIST) {
-			return nil, errRouteIssuerState
-		}
-	}
-	childFD, err := unix.Openat(fd, journal, flags, 0)
-	if err != nil {
-		return nil, errRouteIssuerState
-	}
-	dir := os.NewFile(uintptr(childFD), "managed HTTPS issuer journal")
-	if trustedfile.CheckPrivateDirectory(dir) != nil || (prepare && (dir.Sync() != nil || volume.Sync() != nil)) {
 		_ = dir.Close()
 		return nil, errRouteIssuerState
 	}

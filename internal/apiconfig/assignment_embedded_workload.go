@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/PRO-Robotech/iori/internal/assignmentcontroller"
 	"github.com/PRO-Robotech/iori/internal/controllertarget"
 	"github.com/PRO-Robotech/iori/internal/deploymentrender"
 	"github.com/PRO-Robotech/iori/internal/effectreadback"
@@ -220,7 +219,7 @@ func (cfg assignmentControllerConfig) bindEmbeddedWorkloadOwner(env assignmentCo
 		effect.ControllerHomeAccountID = transport.AccountID
 	}
 	bind := func(ctx context.Context, pair workloadfence.Pair) (workloadeffectapi.Owner, workloadeffectapi.Previewer, func(), error) {
-		receipt, err := assignmentcontroller.ReadInitialSlotReceipt(cfg.StateDirectory, scope, owner.WorkloadComponentID, pair)
+		receipt, err := cfg.journalAccess().ReadInitialSlotReceipt(scope, owner.WorkloadComponentID, pair)
 		if err != nil {
 			return nil, nil, nil, err
 		}

@@ -29,7 +29,6 @@ import (
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/statusevidence"
 	"github.com/PRO-Robotech/iori/internal/store"
-	"github.com/PRO-Robotech/iori/internal/trustedfile"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
@@ -392,13 +391,10 @@ func (j *Journal) statusPath(enrollment Enrollment) string {
 }
 
 func (j *Journal) loadStatus(enrollment Enrollment) (*statusJournal, error) {
-	path := j.statusPath(enrollment)
-	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+	raw, err := j.read(j.statusPath(enrollment), maxJournalBytes)
+	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
-	} else if err != nil {
-		return nil, errJournal
 	}
-	raw, err := trustedfile.Read(path, maxJournalBytes, true)
 	if err != nil {
 		return nil, errJournal
 	}
@@ -418,7 +414,7 @@ func (j *Journal) saveStatus(enrollment Enrollment, saved *statusJournal) error 
 		return errStatusRecovery
 	}
 	raw, err := json.Marshal(saved)
-	if err != nil || len(raw) > maxJournalBytes || trustedfile.WritePrivate(j.statusPath(enrollment), raw) != nil {
+	if err != nil || len(raw) > maxJournalBytes || j.write(j.statusPath(enrollment), raw) != nil {
 		return errJournal
 	}
 	return nil

@@ -15,7 +15,6 @@ import (
 
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/routeledger"
-	"github.com/PRO-Robotech/iori/internal/trustedfile"
 )
 
 type routedSuccessorPhase int
@@ -140,13 +139,10 @@ func (j *Journal) successorPath(b installedRoutedBootstrap) string {
 }
 
 func (j *Journal) loadRoutedSuccessor(b installedRoutedBootstrap) (*routedSuccessorEntry, error) {
-	path := j.successorPath(b)
-	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+	raw, err := j.read(j.successorPath(b), maxJournalBytes)
+	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
-	} else if err != nil {
-		return nil, errJournal
 	}
-	raw, err := trustedfile.Read(path, maxJournalBytes, true)
 	if err != nil {
 		return nil, errJournal
 	}
@@ -169,7 +165,7 @@ func (j *Journal) saveRoutedSuccessor(b installedRoutedBootstrap, entry *routedS
 		return errRecoveryRequired
 	}
 	raw, err := json.Marshal(entry)
-	if err != nil || len(raw) > maxJournalBytes || trustedfile.WritePrivate(j.successorPath(b), raw) != nil {
+	if err != nil || len(raw) > maxJournalBytes || j.write(j.successorPath(b), raw) != nil {
 		return errJournal
 	}
 	return nil

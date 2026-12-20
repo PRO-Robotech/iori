@@ -139,6 +139,7 @@ func TestAssignmentControllerColdStart(t *testing.T) {
 		{"proof key", "proofs", map[string]any{"keys": []any{map[string]any{}}}},
 		{"proof audience", "proofs", map[string]any{"audience": "owner"}},
 		{"effect journal", "stateDirectory", "/var/lib/iori-controller/journal"},
+		{"effect volume", "stateVolume", "/var/lib/iori-controller"},
 		{"implicit", "coldStart", false},
 		{"string flag", "coldStart", "true"},
 		{"null flag", "coldStart", nil},

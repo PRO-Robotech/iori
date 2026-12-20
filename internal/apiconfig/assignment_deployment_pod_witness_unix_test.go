@@ -79,7 +79,8 @@ func TestDeploymentPodWitnessRequiresTheSameApprovedSelection(t *testing.T) {
 			var records []workloadplans.DeploymentPodAdmission
 			lookup := assignmentDeploymentApproval{
 				key:    workloadfence.Key{InstallationID: "installation", OwnerID: pin.TargetID, TargetID: pin.TargetID},
-				target: pin, controller: "controller", home: "acc00000000000000002", cluster: "cluster", component: "worker", stateDirectory: state,
+				target: pin, controller: "controller", home: "acc00000000000000002", cluster: "cluster", component: "worker",
+				readInitialSlot: assignmentcontroller.JournalAccessAt(state).ReadInitialSlotReceipt,
 				effect: workloadEffectConfiguration{Signer: signer, Proofs: AssignmentProof{Audience: "iori", Keys: []ProofKey[FenceScope]{{
 					Issuer: signer.Issuer, KeyID: signer.KeyID, PublicKey: base64.RawURLEncoding.EncodeToString(public),
 					Scopes: []FenceScope{{Kind: pin.Kind, TargetID: pin.TargetID, Mechanism: "fenced_at_owner"}},

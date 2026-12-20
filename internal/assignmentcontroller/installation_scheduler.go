@@ -462,7 +462,7 @@ func (c *Controller) validateNativeListing(ctx context.Context, targets []target
 }
 
 func (c *Controller) nativeDiscoveryReceipt(owner Owner, live snapshot) (kubeobserve.WorkloadCreationReceipt, error) {
-	return ReadInitialSlotReceipt(c.journal.directory, owner.Scope, owner.OrdinaryWorkloadComponentID,
+	return c.journal.Access().ReadInitialSlotReceipt(owner.Scope, owner.OrdinaryWorkloadComponentID,
 		workloadfence.Pair{Generation: live.pair.Generation, Revision: live.pair.Revision, TargetsDigest: live.pair.Digest})
 }
 

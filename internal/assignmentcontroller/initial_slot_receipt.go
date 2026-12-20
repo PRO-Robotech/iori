@@ -41,16 +41,18 @@ func (j *Journal) publishInitialSlotReceipt(receipt InitialSlotReceipt) error {
 		return errJournal
 	}
 	path := initialSlotReceiptPath(j.directory, receipt.Scope)
-	if _, err := os.Lstat(path); err == nil {
-		saved, err := trustedfile.Read(path, maxJournalBytes, true)
-		if err != nil || !bytes.Equal(saved, raw) {
+	saved, err := j.read(path, maxJournalBytes)
+	if err == nil {
+		if !bytes.Equal(saved, raw) {
 			return errRecoveryRequired
 		}
 		return j.syncDirectory()
+	} else if errors.Is(err, trustedfile.ErrUnsafe) {
+		return errRecoveryRequired
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return errJournal
 	}
-	if err := trustedfile.WritePrivate(path, raw); err != nil {
+	if err := j.write(path, raw); err != nil {
 		return errJournal
 	}
 	return nil
@@ -59,11 +61,15 @@ func (j *Journal) publishInitialSlotReceipt(receipt InitialSlotReceipt) error {
 // ReadInitialSlotReceipt allows owner binding for its exact scope and component.
 // A newer revision of the same generation still uses the original native slot.
 func ReadInitialSlotReceipt(dir string, scope ownercontrol.Scope, component string, current workloadfence.Pair) (kubeobserve.WorkloadCreationReceipt, error) {
+	return JournalAccessAt(dir).ReadInitialSlotReceipt(scope, component, current)
+}
+
+func (a JournalAccess) ReadInitialSlotReceipt(scope ownercontrol.Scope, component string, current workloadfence.Pair) (kubeobserve.WorkloadCreationReceipt, error) {
 	var unavailable kubeobserve.WorkloadCreationReceipt
-	if !filepath.IsAbs(dir) || filepath.Clean(dir) != dir || !jwsv1.ValidEnvironmentID(scope.Address.EnvironmentID) {
+	if !filepath.IsAbs(a.directory) || filepath.Clean(a.directory) != a.directory || !jwsv1.ValidEnvironmentID(scope.Address.EnvironmentID) {
 		return unavailable, errInitialSlotEnrollment
 	}
-	raw, err := trustedfile.Read(initialSlotReceiptPath(dir, scope), maxJournalBytes, true)
+	raw, err := a.read(initialSlotReceiptPath(a.directory, scope), maxJournalBytes)
 	if err != nil {
 		return unavailable, workloadfence.ErrUnavailable
 	}

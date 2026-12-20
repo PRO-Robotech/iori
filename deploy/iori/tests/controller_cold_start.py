@@ -130,6 +130,7 @@ class ControllerColdStartTests(unittest.TestCase):
             ("accountTemplate", {"owners": [{}]}, "cold start requires empty target enrollments"),
             ("proofs", {"keys": [{}]}, "cold start requires empty target enrollments"),
             ("stateDirectory", "/var/lib/iori-controller/journal", "cold start requires empty target enrollments"),
+            ("stateVolume", "/var/lib/iori-controller", "cold start requires empty target enrollments"),
         ):
             with self.subTest(key=key, value=value):
                 self.render({**CONFIG, key: value}, error=message)
@@ -143,8 +144,12 @@ class ControllerColdStartTests(unittest.TestCase):
         self.assertIn("PersistentVolumeClaim", rendered)
         self.assertNotIn("Secret", rendered)
         pod = rendered["Deployment"]["spec"]["template"]["spec"]
-        self.assertEqual([container["name"] for container in pod["initContainers"]], ["prepare-state"])
+        self.assertNotIn("initContainers", pod)
         controller, = pod["containers"]
+        self.assertIn({"name": "state", "mountPath": "/var/lib/iori-controller"}, controller["volumeMounts"])
+        config = json.loads(rendered["ConfigMap"]["data"]["config.json"])
+        self.assertEqual(config["stateVolume"], "/var/lib/iori-controller")
+        self.assertEqual(config["stateDirectory"], "/var/lib/iori-controller/journal")
         self.assertNotIn("--install-readiness-file", controller["args"])
         self.assertIn(f"{OPS}/targets.ready", controller["readinessProbe"]["exec"]["command"])
         self.assertEqual({volume["name"] for volume in pod["volumes"]}, {"material", "state", "controller-kubernetes", "ops"})

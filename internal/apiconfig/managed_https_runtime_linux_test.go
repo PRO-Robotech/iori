@@ -454,7 +454,8 @@ func newManagedHTTPSRuntimePortFixture(t *testing.T, port int32) *managedHTTPSRu
 	}
 	t.Cleanup(reader.CloseIdleConnections)
 	local.preparation.deploymentApproval = &assignmentDeploymentApproval{key: key, target: scope.Target, controller: scope.ControllerID,
-		home: f.config.Iori.AccountID, cluster: object.ClusterID, stateDirectory: directory, component: "app", plans: local, kubernetes: reader,
+		home: f.config.Iori.AccountID, cluster: object.ClusterID, component: "app", plans: local, kubernetes: reader,
+		readInitialSlot: assignmentcontroller.JournalAccessAt(directory).ReadInitialSlotReceipt,
 		targets: preparationTargetReader(func(_ context.Context, got string) (*ioriv1.ControllerTarget, error) {
 			if got != environment {
 				t.Fatalf("looked up a different Environment %s", got)

@@ -53,10 +53,22 @@ func RecordNativeCreateWitness(ctx context.Context, directory string, prepared k
 func recordNativeCreateWitness(ctx context.Context, directory string, prepared kubeobserve.PreparedWorkloadCreate,
 	reviewUID string, candidateUID kubeobserve.UID, now func() time.Time,
 ) error {
-	if !nativeCreateWitnessContext(ctx, directory) || !jwsv1.ValidJTI(reviewUID) || !jwsv1.ValidJTI(string(candidateUID)) {
+	return JournalAccessAt(directory).recordNativeCreateWitness(ctx, prepared, reviewUID, candidateUID, now)
+}
+
+func (a JournalAccess) RecordNativeCreateWitness(ctx context.Context, prepared kubeobserve.PreparedWorkloadCreate,
+	reviewUID string, candidateUID kubeobserve.UID,
+) error {
+	return a.recordNativeCreateWitness(ctx, prepared, reviewUID, candidateUID, time.Now)
+}
+
+func (a JournalAccess) recordNativeCreateWitness(ctx context.Context, prepared kubeobserve.PreparedWorkloadCreate,
+	reviewUID string, candidateUID kubeobserve.UID, now func() time.Time,
+) error {
+	if !nativeCreateWitnessContext(ctx, a.directory) || !jwsv1.ValidJTI(reviewUID) || !jwsv1.ValidJTI(string(candidateUID)) {
 		return errRecoveryRequired
 	}
-	path, digest, err := nativeCreateWitnessBinding(directory, prepared)
+	path, digest, err := nativeCreateWitnessBinding(a.directory, prepared)
 	if err != nil {
 		return err
 	}
@@ -72,9 +84,9 @@ func recordNativeCreateWitness(ctx context.Context, directory string, prepared k
 	if err != nil {
 		return errJournal
 	}
-	err = trustedfile.CreatePrivate(path, raw)
+	err = a.create(path, raw)
 	if errors.Is(err, trustedfile.ErrExists) {
-		existing, err := loadNativeCreateWitness(path, digest, prepared, now())
+		existing, err := a.loadNativeCreateWitness(path, digest, prepared, now())
 		if err != nil || existing.ReviewUID != reviewUID || existing.CandidateUID != candidateUID {
 			return errRecoveryRequired
 		}
@@ -95,10 +107,18 @@ func CloseExpiredNativeCreate(ctx context.Context, directory string, prepared ku
 }
 
 func closeExpiredNativeCreate(ctx context.Context, directory string, prepared kubeobserve.PreparedWorkloadCreate, now func() time.Time) error {
-	if !nativeCreateWitnessContext(ctx, directory) {
+	return JournalAccessAt(directory).closeExpiredNativeCreate(ctx, prepared, now)
+}
+
+func (a JournalAccess) CloseExpiredNativeCreate(ctx context.Context, prepared kubeobserve.PreparedWorkloadCreate) error {
+	return a.closeExpiredNativeCreate(ctx, prepared, time.Now)
+}
+
+func (a JournalAccess) closeExpiredNativeCreate(ctx context.Context, prepared kubeobserve.PreparedWorkloadCreate, now func() time.Time) error {
+	if !nativeCreateWitnessContext(ctx, a.directory) {
 		return errRecoveryRequired
 	}
-	path, digest, err := nativeCreateWitnessBinding(directory, prepared)
+	path, digest, err := nativeCreateWitnessBinding(a.directory, prepared)
 	if err != nil {
 		return err
 	}
@@ -113,10 +133,10 @@ func closeExpiredNativeCreate(ctx context.Context, directory string, prepared ku
 		return errRecoveryRequired
 	}
 	// CreatePrivate synchronizes the directory even when a concurrent write wins.
-	if err := trustedfile.CreatePrivate(path, raw); err != nil && !errors.Is(err, trustedfile.ErrExists) {
+	if err := a.create(path, raw); err != nil && !errors.Is(err, trustedfile.ErrExists) {
 		return errJournal
 	}
-	existing, err := trustedfile.Read(path, maxNativeCreateWitnessSize, true)
+	existing, err := a.read(path, maxNativeCreateWitnessSize)
 	if err != nil || !bytes.Equal(existing, raw) || now().Unix() < prepared.ExpiresUnix || ctx.Err() != nil {
 		return errRecoveryRequired
 	}
@@ -127,14 +147,18 @@ func closeExpiredNativeCreate(ctx context.Context, directory string, prepared ku
 // including after its admission window expires. The caller must independently
 // verify that this lifetime exists in Kubernetes with the expected provenance.
 func ReadNativeCreateWitness(ctx context.Context, directory string, prepared kubeobserve.PreparedWorkloadCreate) (kubeobserve.UID, error) {
-	if !nativeCreateWitnessContext(ctx, directory) {
+	return JournalAccessAt(directory).ReadNativeCreateWitness(ctx, prepared)
+}
+
+func (a JournalAccess) ReadNativeCreateWitness(ctx context.Context, prepared kubeobserve.PreparedWorkloadCreate) (kubeobserve.UID, error) {
+	if !nativeCreateWitnessContext(ctx, a.directory) {
 		return "", errRecoveryRequired
 	}
-	path, digest, err := nativeCreateWitnessBinding(directory, prepared)
+	path, digest, err := nativeCreateWitnessBinding(a.directory, prepared)
 	if err != nil {
 		return "", err
 	}
-	witness, err := loadNativeCreateWitness(path, digest, prepared, time.Now())
+	witness, err := a.loadNativeCreateWitness(path, digest, prepared, time.Now())
 	if err != nil || ctx.Err() != nil {
 		return "", errRecoveryRequired
 	}
@@ -161,9 +185,9 @@ func nativeCreateWitnessBinding(directory string, prepared kubeobserve.PreparedW
 	return path, "sha256:" + hex.EncodeToString(preparedHash[:]), nil
 }
 
-func loadNativeCreateWitness(path, digest string, prepared kubeobserve.PreparedWorkloadCreate, now time.Time) (nativeCreateWitness, error) {
+func (a JournalAccess) loadNativeCreateWitness(path, digest string, prepared kubeobserve.PreparedWorkloadCreate, now time.Time) (nativeCreateWitness, error) {
 	var witness nativeCreateWitness
-	raw, err := trustedfile.Read(path, maxNativeCreateWitnessSize, true)
+	raw, err := a.read(path, maxNativeCreateWitnessSize)
 	if err != nil || json.Unmarshal(raw, &witness) != nil {
 		return nativeCreateWitness{}, errRecoveryRequired
 	}

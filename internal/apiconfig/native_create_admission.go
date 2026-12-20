@@ -41,15 +41,12 @@ func (w *loadedAssignmentInstallationWorkload) openNativeWorkloadAdmission(cfg a
 		return nil, err
 	}
 	tokenScope := w.tokenScope
+	journal := cfg.journalAccess()
 	create, err := nativeadmission.NewNativeCreate(nativeadmission.NativeCreateConfig{
 		ClusterID: w.config.ClusterID, InstallationID: cfg.InstallationID, ControllerID: cfg.Iori.ControllerID,
 		WriterUsername: tokenScope.writerUsername(),
-		ReadPrepared: func(ctx context.Context, key kubeobserve.PreparedWorkloadCreateKey) (kubeobserve.PreparedWorkloadCreate, error) {
-			return assignmentcontroller.ReadPreparedWorkloadCreate(ctx, cfg.StateDirectory, key)
-		},
-		RecordAllowed: func(ctx context.Context, prepared kubeobserve.PreparedWorkloadCreate, reviewUID string, candidateUID kubeobserve.UID) error {
-			return assignmentcontroller.RecordNativeCreateWitness(ctx, cfg.StateDirectory, prepared, reviewUID, candidateUID)
-		},
+		ReadPrepared:   journal.ReadPreparedWorkloadCreate,
+		RecordAllowed:  journal.RecordNativeCreateWitness,
 		CheckLive: func(ctx context.Context, record kubeobserve.PreparedWorkloadCreate) error {
 			ctx, cancel := context.WithTimeout(ctx, admissionTimeout)
 			defer cancel()

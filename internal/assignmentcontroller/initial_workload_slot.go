@@ -18,7 +18,6 @@ import (
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
 	"github.com/PRO-Robotech/iori/internal/ownercontrol"
-	"github.com/PRO-Robotech/iori/internal/trustedfile"
 	"github.com/PRO-Robotech/iori/internal/workloadfence"
 )
 
@@ -319,12 +318,10 @@ func (c *Controller) retireInitialSlot(ctx context.Context, enrollment Enrollmen
 }
 
 func (j *Journal) loadInitialSlot(path string, enrollment Enrollment, pin workloadfence.Object) (*initialSlotRecord, error) {
-	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+	raw, err := j.read(path, maxJournalBytes)
+	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
-	} else if err != nil {
-		return nil, errJournal
 	}
-	raw, err := trustedfile.Read(path, maxJournalBytes, true)
 	if err != nil {
 		return nil, errJournal
 	}
@@ -384,7 +381,7 @@ func decodeInitialSlotRecord(raw []byte) (*initialSlotRecord, error) {
 
 func (j *Journal) saveInitialSlot(path string, record *initialSlotRecord) error {
 	raw, err := json.Marshal(record)
-	if err != nil || len(raw) > maxJournalBytes || trustedfile.WritePrivate(path, raw) != nil {
+	if err != nil || len(raw) > maxJournalBytes || j.write(path, raw) != nil {
 		return errJournal
 	}
 	return nil

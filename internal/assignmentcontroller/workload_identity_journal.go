@@ -16,7 +16,6 @@ import (
 
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
-	"github.com/PRO-Robotech/iori/internal/trustedfile"
 )
 
 const (
@@ -88,7 +87,7 @@ func (j *Journal) CompareAndSwapWorkloadIdentity(ctx context.Context, key kubeob
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
-	if err := trustedfile.WritePrivate(j.workloadIdentityPath(key), raw); err != nil {
+	if err := j.write(j.workloadIdentityPath(key), raw); err != nil {
 		return false, errJournal
 	}
 	return true, nil
@@ -107,12 +106,8 @@ func (j *Journal) lockWorkloadIdentity(ctx context.Context) error {
 		j.unlockWorkloadIdentity()
 		return err
 	}
-	if j.lock != nil {
-		locked, lockErr := j.lock.Stat()
-		current, pathErr := os.Lstat(filepath.Join(j.directory, j.lock.Name()))
-		if lockErr == nil && pathErr == nil && os.SameFile(locked, current) {
-			return nil
-		}
+	if j.confirmDirectory() == nil {
+		return nil
 	}
 	// A replaced state directory is not covered by the held process flock.
 	j.unlockWorkloadIdentity()
@@ -122,14 +117,10 @@ func (j *Journal) lockWorkloadIdentity(ctx context.Context) error {
 func (j *Journal) unlockWorkloadIdentity() { <-j.workloadIdentities }
 
 func (j *Journal) readWorkloadIdentity(key kubeobserve.WorkloadIdentityKey) (*kubeobserve.WorkloadIdentityRecord, error) {
-	path := j.workloadIdentityPath(key)
-	if _, err := os.Lstat(path); err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, j.syncDirectory()
-		}
-		return nil, errJournal
+	raw, err := j.read(j.workloadIdentityPath(key), maxWorkloadIdentityEntryBytes)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, j.syncDirectory()
 	}
-	raw, err := trustedfile.Read(path, maxWorkloadIdentityEntryBytes, true)
 	if err != nil {
 		return nil, errJournal
 	}

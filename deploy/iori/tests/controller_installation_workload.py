@@ -179,13 +179,15 @@ class InstallationWorkloadTests(unittest.TestCase):
         self.assertEqual(pod["serviceAccountName"], CONTROLLER)
         self.assertFalse(pod["automountServiceAccountToken"])
         self.assertEqual([container["name"] for container in pod["containers"]], [CONTROLLER])
-        self.assertEqual([container["name"] for container in pod["initContainers"]], ["prepare-state"])
+        self.assertNotIn("initContainers", pod)
         controller = pod["containers"][0]
         self.assertIn({"name": "controller-kubernetes", "mountPath": KUBERNETES, "readOnly": True}, controller["volumeMounts"])
         self.assertEqual(controller["readinessProbe"]["exec"]["command"], [
             "/iori-controller", "readiness", "--file", "/var/run/iori/controller-ops/targets.ready", "--max-age", "2m",
         ])
-        self.assertIn({"name": "state", "mountPath": "/var/lib/iori-controller/journal", "subPath": "journal"}, controller["volumeMounts"])
+        self.assertIn({"name": "state", "mountPath": "/var/lib/iori-controller"}, controller["volumeMounts"])
+        state, = [volume for volume in pod["volumes"] if volume["name"] == "state"]
+        self.assertEqual(state, {"name": "state", "persistentVolumeClaim": {"claimName": "iori-controller-state"}})
         projection = self.kubernetes_volume(pod)["projected"]
         self.assertEqual(projection["defaultMode"], 0o440)
         self.assertEqual(projection["sources"][0], {
@@ -203,6 +205,8 @@ class InstallationWorkloadTests(unittest.TestCase):
         self.assertEqual(rule["resources"], ["serviceaccounts/token"])
         self.assertIn(KANAME_ORIGIN, rendered["ValidatingAdmissionPolicy"]["spec"]["validations"][0]["expression"])
         decoded = self.decoded_config(rendered)
+        self.assertEqual(decoded["stateVolume"], "/var/lib/iori-controller")
+        self.assertEqual(decoded["stateDirectory"], "/var/lib/iori-controller/journal")
         self.assertEqual(decoded["iori"], CONFIG["iori"])
         self.assertEqual(self.material(rendered)["data"]["plan-owner-ca.crt"], issued.EXTERNAL_CA)
         volume, = [value for value in pod["volumes"] if value["name"] == "material"]
@@ -291,7 +295,7 @@ class InstallationWorkloadTests(unittest.TestCase):
         }}, pod["volumes"])
         self.assertIn({"name": "managed-https-audit", "mountPath": MANAGED_AUDIT, "readOnly": True}, pod["containers"][0]["volumeMounts"])
         self.assertTrue(all(volume["name"] != "managed-https-audit"
-                            for container in pod["initContainers"] for volume in container.get("volumeMounts", [])))
+                            for container in pod.get("initContainers", []) for volume in container.get("volumeMounts", [])))
         material = self.material(rendered)["data"]
         self.assertEqual(material["managed-https-route-ca.crt"], issued.EXTERNAL_CA)
         enrolled = self.decoded_config(rendered)["accountTemplate"]["installationWorkload"]["nativeAdmission"]["managedHTTPS"]
@@ -356,8 +360,12 @@ class InstallationWorkloadTests(unittest.TestCase):
         ])
         deployment = rendered["Deployment"]["spec"]
         self.assertEqual(service["spec"]["selector"], deployment["selector"]["matchLabels"])
-        controller, = deployment["template"]["spec"]["containers"]
+        pod = deployment["template"]["spec"]
+        controller, = pod["containers"]
         self.assertEqual(controller["name"], CONTROLLER)
+        self.assertFalse(pod.get("shareProcessNamespace", False))
+        self.assertTrue(all(mount["name"] != "state" for container in pod.get("initContainers", [])
+                            for mount in container["volumeMounts"]))
         self.assertEqual(controller["ports"], [{"name": "native-create", "protocol": "TCP", "containerPort": 9444}])
         self.assertEqual(rendered["NetworkPolicy"]["spec"]["ingress"], [{
             "from": [{"ipBlock": {"cidr": NATIVE_VALUES["apiServerCIDR"]}}],

@@ -15,7 +15,6 @@ import (
 
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/routeledger"
-	"github.com/PRO-Robotech/iori/internal/trustedfile"
 )
 
 const routedJournalVersion = 1
@@ -160,13 +159,10 @@ func (j *Journal) loadRouted(b installedRoutedBootstrap, intent routedIntent) (*
 }
 
 func (j *Journal) readRouted(b installedRoutedBootstrap) (*routedEntry, error) {
-	path := j.routedPath(b)
-	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+	raw, err := j.read(j.routedPath(b), maxJournalBytes)
+	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
-	} else if err != nil {
-		return nil, errJournal
 	}
-	raw, err := trustedfile.Read(path, maxJournalBytes, true)
 	if err != nil {
 		return nil, errJournal
 	}
@@ -189,7 +185,7 @@ func (j *Journal) saveRouted(b installedRoutedBootstrap, entry *routedEntry) err
 		return errRecoveryRequired
 	}
 	encoded, err := json.Marshal(entry)
-	if err != nil || len(encoded) > maxJournalBytes || trustedfile.WritePrivate(j.routedPath(b), encoded) != nil {
+	if err != nil || len(encoded) > maxJournalBytes || j.write(j.routedPath(b), encoded) != nil {
 		return errJournal
 	}
 	return nil

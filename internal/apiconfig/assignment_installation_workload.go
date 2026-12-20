@@ -237,12 +237,8 @@ func (w *loadedAssignmentInstallationWorkload) factory(ctx context.Context, cfg 
 	var witness kubeobserve.ReadCreateWitness
 	var closeExpired kubeobserve.CloseExpiredCreate
 	if w.config.NativeAdmission != nil {
-		witness = func(ctx context.Context, prepared kubeobserve.PreparedWorkloadCreate) (kubeobserve.UID, error) {
-			return assignmentcontroller.ReadNativeCreateWitness(ctx, cfg.StateDirectory, prepared)
-		}
-		closeExpired = func(ctx context.Context, prepared kubeobserve.PreparedWorkloadCreate) error {
-			return assignmentcontroller.CloseExpiredNativeCreate(ctx, cfg.StateDirectory, prepared)
-		}
+		access := journal.Access()
+		witness, closeExpired = access.ReadNativeCreateWitness, access.CloseExpiredNativeCreate
 	}
 	provisioner, err := kubeobserve.NewWorkloadIdentityProvisioner(kubeobserve.WorkloadIdentityProvisionerConfig{
 		ProfileIdentityConfig: w.identity, Journal: journal, ReadWitness: witness, CloseExpired: closeExpired,

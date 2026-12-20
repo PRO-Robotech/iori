@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"path/filepath"
 	"slices"
 	"sync"
 	"time"
@@ -34,6 +35,7 @@ type assignmentControllerConfig struct {
 	InstallationID         string                                `json:"installationId"`
 	ColdStart              bool                                  `json:"coldStart,omitempty"`
 	StateDirectory         string                                `json:"stateDirectory"`
+	StateVolume            string                                `json:"stateVolume,omitempty"`
 	PollInterval           Duration                              `json:"pollInterval"`
 	Timeout                Duration                              `json:"timeout"`
 	Iori                   assignmentControllerIori              `json:"iori"`
@@ -47,6 +49,17 @@ type assignmentControllerConfig struct {
 	DatabaseOrderDirectory *assignmentDatabaseOrderDirectory     `json:"databaseOrderDirectory,omitempty"`
 
 	configFile string
+	journal    *assignmentcontroller.Journal
+}
+
+func (cfg assignmentControllerConfig) journalAccess() assignmentcontroller.JournalAccess {
+	if cfg.journal != nil {
+		return cfg.journal.Access()
+	}
+	if cfg.StateVolume != "" {
+		return assignmentcontroller.JournalAccess{}
+	}
+	return assignmentcontroller.JournalAccessAt(cfg.StateDirectory)
 }
 
 type assignmentControllerIori struct {
@@ -230,7 +243,8 @@ func openAssignmentController(ctx context.Context, path string, installationProb
 	if cfg.ColdStart {
 		return cfg.openColdStart(ctx, budget, installationProbe)
 	}
-	if !validMaterialPath(cfg.StateDirectory) {
+	if !validMaterialPath(cfg.StateDirectory) || (cfg.StateVolume != "" &&
+		(!validMaterialPath(cfg.StateVolume) || filepath.Join(cfg.StateVolume, "journal") != cfg.StateDirectory)) {
 		return nil, errors.New("invalid assignment controller startup configuration")
 	}
 	if installationProbe && !cfg.Iori.hasNativeCredential() {
@@ -264,12 +278,28 @@ func openAssignmentController(ctx context.Context, path string, installationProb
 	if err != nil {
 		return nil, err
 	}
+	var journal *assignmentcontroller.Journal
+	if cfg.StateVolume != "" {
+		journal, err = assignmentcontroller.OpenJournalVolume(cfg.StateVolume)
+	} else {
+		journal, err = assignmentcontroller.OpenJournal(cfg.StateDirectory)
+	}
+	if err != nil {
+		return nil, err
+	}
+	cfg.journal = journal
+	started := false
+	closeJournal := sync.OnceFunc(func() { _ = journal.Close() })
+	defer func() {
+		if !started {
+			closeJournal()
+		}
+	}()
 	workload, err := cfg.loadInstallationWorkload(ctx, pin)
 	if err != nil {
 		return nil, err
 	}
 	var closeInstallationWorkload func()
-	started := false
 	if workload != nil {
 		closeInstallationWorkload = sync.OnceFunc(workload.close)
 		defer func() {
@@ -310,15 +340,8 @@ func openAssignmentController(ctx context.Context, path string, installationProb
 		closeCredential()
 		return nil, err
 	}
-	journal, err := assignmentcontroller.OpenJournal(cfg.StateDirectory)
-	if err != nil {
-		closeEmbedded()
-		closeCredential()
-		return nil, err
-	}
 	reader, err := controllerclient.OpenAccountReader(transport)
 	if err != nil {
-		_ = journal.Close()
 		closeEmbedded()
 		closeCredential()
 		return nil, err
@@ -326,7 +349,6 @@ func openAssignmentController(ctx context.Context, path string, installationProb
 	reporter, err := controllerclient.OpenReporter(transport)
 	if err != nil {
 		_ = reader.Close()
-		_ = journal.Close()
 		closeEmbedded()
 		closeCredential()
 		return nil, err
@@ -338,7 +360,7 @@ func openAssignmentController(ctx context.Context, path string, installationProb
 		if closeInstallationWorkload != nil {
 			closeInstallationWorkload()
 		}
-		_ = journal.Close()
+		closeJournal()
 		closeCredential()
 	}
 	for i := range enrollments {
@@ -422,7 +444,7 @@ func openAssignmentController(ctx context.Context, path string, installationProb
 
 func (cfg assignmentControllerConfig) openColdStart(ctx context.Context, budget time.Duration, installationProbe bool) (*AssignmentControllerRuntime, error) {
 	if len(cfg.Environments) != 0 || len(cfg.ProjectTemplates) != 0 || cfg.AccountTemplate != nil ||
-		len(cfg.Proofs.Keys) != 0 || cfg.Proofs.Audience != "" || cfg.StateDirectory != "" {
+		len(cfg.Proofs.Keys) != 0 || cfg.Proofs.Audience != "" || cfg.StateDirectory != "" || cfg.StateVolume != "" {
 		return nil, errors.New("assignment controller cold start requires empty target enrollments, no owner proofs and no effect journal")
 	}
 	if !installationProbe || !cfg.Iori.hasNativeCredential() || cfg.Iori.BearerFile != "" {

@@ -161,7 +161,7 @@ func (c *Controller) installationStatusProfile(enrollment Enrollment, p pair) (O
 		return OrdinaryStatusProfile{}, errOrdinaryStatusEvidence
 	}
 	owner := enrollment.Owners[0]
-	receipt, err := ReadInitialSlotReceipt(c.journal.directory, owner.Scope, owner.OrdinaryWorkloadComponentID,
+	receipt, err := c.journal.Access().ReadInitialSlotReceipt(owner.Scope, owner.OrdinaryWorkloadComponentID,
 		workloadfence.Pair{Generation: p.Generation, Revision: p.Revision, TargetsDigest: p.Digest})
 	if err != nil {
 		return OrdinaryStatusProfile{}, err
@@ -188,7 +188,7 @@ func (c *Controller) installationWorkloadIdentity(ctx context.Context, enrollmen
 	owner := enrollment.Owners[0]
 	if live.mode == activeMode {
 		p := live.pair
-		receipt, err := ReadInitialSlotReceipt(c.journal.directory, owner.Scope, owner.OrdinaryWorkloadComponentID,
+		receipt, err := c.journal.Access().ReadInitialSlotReceipt(owner.Scope, owner.OrdinaryWorkloadComponentID,
 			workloadfence.Pair{Generation: p.Generation, Revision: p.Revision, TargetsDigest: p.Digest})
 		if err != nil {
 			return kubeobserve.ProfileIdentityQuery{}, err

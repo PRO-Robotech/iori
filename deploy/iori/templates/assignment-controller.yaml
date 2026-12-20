@@ -92,7 +92,7 @@
 {{- end }}
 {{- if $coldStart -}}
   {{- $proofs := $config.proofs | default dict -}}
-  {{- if or $environments $projects $hasAccountTemplate $config.stateDirectory (not (kindIs "map" $proofs)) $proofs.audience $proofs.keys -}}
+  {{- if or $environments $projects $hasAccountTemplate $config.stateDirectory $config.stateVolume (not (kindIs "map" $proofs)) $proofs.audience $proofs.keys -}}
     {{- fail "assignmentController cold start requires empty target enrollments, no owner proofs and no effect journal" -}}
   {{- end -}}
 {{- else -}}
@@ -322,6 +322,9 @@
 {{- end -}}
 {{- if $databaseV2 -}}
   {{- $_ := set $directory.enrollmentReport "publicPinRecordUid" $enrollmentPinRecordUID -}}
+{{- end -}}
+{{- if not $coldStart -}}
+  {{- $_ := set $config "stateVolume" $state -}}
 {{- end -}}
 {{- $materialFiles := set $baoMaterials.public "config.json" ($config | toJson) -}}
 {{- $installationReadiness := $coldStart -}}
@@ -921,22 +924,9 @@ spec:
       {{- with $profile.imagePullSecrets }}
       imagePullSecrets: {{ toYaml . | nindent 8 }}
       {{- end }}
-      {{- if or (not $coldStart) $controllerKeys }}
+      {{- if $controllerKeys }}
       initContainers:
-        {{- if $controllerKeys }}
         {{- list $controllerKeys.container | toYaml | nindent 8 }}
-        {{- end }}
-        {{- if not $coldStart }}
-        - name: prepare-state
-          image: {{ $profile.image | quote }}
-          args: [prepare-state, --volume, /var/lib/iori-controller-bootstrap]
-          securityContext: {{ $containerSecurity | toYaml | nindent 12 }}
-          resources:
-            requests: {cpu: 15m, memory: 12Mi}
-            limits: {cpu: 150m, memory: 64Mi}
-          volumeMounts:
-            - {name: state, mountPath: /var/lib/iori-controller-bootstrap}
-        {{- end }}
       {{- end }}
       containers:
         - name: {{ $name }}
@@ -1002,7 +992,7 @@ spec:
             - {name: managed-https-audit, mountPath: {{ $managedHTTPS.auditMount | quote }}, readOnly: true}
             {{- end }}
             {{- if not $coldStart }}
-            - {name: state, mountPath: {{ printf "%s/journal" $state | quote }}, subPath: journal}
+            - {name: state, mountPath: {{ $state | quote }}}
             {{- end }}
             - {name: ops, mountPath: {{ $ops | quote }}}
             {{- if $walController }}
