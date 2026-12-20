@@ -306,10 +306,19 @@ func TestWALOwnerAuthenticatesExactTLSCaller(t *testing.T) {
 }
 
 func TestWALOwnerRestrictsCNPGQualificationCaptureToItsInstalledPin(t *testing.T) {
+	testWALOwnerRestrictsPinnedKindCaller(t, QualificationCaptureRole, QualificationCaptureURI)
+}
+
+func TestWALOwnerRestrictsMigrationStagingToItsInstalledPin(t *testing.T) {
+	testWALOwnerRestrictsPinnedKindCaller(t, MigrationStageIssuerRole, MigrationStageIssuerURI)
+}
+
+func testWALOwnerRestrictsPinnedKindCaller(t *testing.T, role, uri string) {
+	t.Helper()
 	ca := newAuthorityTestCA(t)
-	certificate := ca.issue(t, x509.ExtKeyUsageClientAuth, "", QualificationCaptureURI)
-	pinned := testPinnedWALCaller(t, QualificationCaptureURI, certificate)
-	pinned.Role = QualificationCaptureRole
+	certificate := ca.issue(t, x509.ExtKeyUsageClientAuth, "", uri)
+	pinned := testPinnedWALCaller(t, uri, certificate)
+	pinned.Role = role
 	config := testOwnerConfig()
 	config.Profile = ProfileKindSingleNode
 	config.AllowedCallers = []OwnerCaller{pinned}
@@ -330,8 +339,8 @@ func TestWALOwnerRestrictsCNPGQualificationCaptureToItsInstalledPin(t *testing.T
 		{openPhase, certificate, http.StatusOK},
 		{confirmPhase, certificate, http.StatusOK},
 		{"write", certificate, http.StatusBadRequest},
-		{openPhase, ca.issue(t, x509.ExtKeyUsageClientAuth, "", QualificationCaptureURI), http.StatusForbidden},
-		{openPhase, reissueWALCaller(t, ca, certificate, QualificationCaptureURI+"-other"), http.StatusForbidden},
+		{openPhase, ca.issue(t, x509.ExtKeyUsageClientAuth, "", uri), http.StatusForbidden},
+		{openPhase, reissueWALCaller(t, ca, certificate, uri+"-other"), http.StatusForbidden},
 	} {
 		packet := testOwnerPacket(trial.phase)
 		if trial.phase == confirmPhase {
@@ -354,13 +363,24 @@ func TestWALOwnerRestrictsCNPGQualificationCaptureToItsInstalledPin(t *testing.T
 		}
 		response.Body.Close()
 		if response.StatusCode != trial.want {
-			t.Fatalf("capture WAL %s status = %d, want %d", trial.phase, response.StatusCode, trial.want)
+			t.Fatalf("%s WAL %s status = %d, want %d", role, trial.phase, response.StatusCode, trial.want)
 		}
 	}
-	config.CallerURI = QualificationCaptureURI
+	original := config
+	config.AllowedCallers = []OwnerCaller{{URI: pinned.URI, SPKISHA256: pinned.SPKISHA256, Role: "proxy"}}
+	if _, err := NewOwner(config, reader, observer); !errors.Is(err, errInvalidConfig) {
+		t.Fatalf("reserved WAL URI accepted in another role: %v", err)
+	}
+	config = original
+	config.Profile = ProfileProduction
+	if _, err := NewOwner(config, reader, observer); !errors.Is(err, errInvalidConfig) {
+		t.Fatalf("Kind WAL peer accepted in a different profile: %v", err)
+	}
+	config = original
+	config.CallerURI = uri
 	config.AllowedCallers = nil
 	if _, err := NewOwner(config, reader, observer); !errors.Is(err, errInvalidConfig) {
-		t.Fatalf("capture URI acquired the unpinned primary role: %v", err)
+		t.Fatalf("%s URI acquired the unpinned primary role: %v", role, err)
 	}
 }
 

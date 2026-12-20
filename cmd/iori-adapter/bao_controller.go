@@ -99,6 +99,8 @@ func runBaoController(ctx context.Context, origin string, log io.Writer) error {
 	}
 	fenceStatus, stopFence := startBaoCNPGWriterFence(ctx, origin)
 	defer stopFence()
+	stageStatus, stopStage := startBaoCNPGMigrationStage(ctx)
+	defer stopStage()
 	var status string
 	for {
 		select {
@@ -111,6 +113,12 @@ func runBaoController(ctx context.Context, origin string, log io.Writer) error {
 		case err := <-fenceStatus:
 			if err != nil && ctx.Err() == nil {
 				fmt.Fprintln(log, "CNPG writer fence unavailable:", err)
+			}
+		case err, active := <-stageStatus:
+			if !active {
+				stageStatus = nil
+			} else if err != nil && ctx.Err() == nil {
+				fmt.Fprintln(log, "CNPG migration stage unavailable:", err)
 			}
 		case <-timer.C:
 			interval := baoAuditPeriod
