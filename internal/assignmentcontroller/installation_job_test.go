@@ -52,6 +52,8 @@ func TestInstallationJobUsesCurrentFederatedRun(t *testing.T) {
 		return statusReply(t, f, request, time.Now().UTC().Truncate(time.Millisecond), store.ResultAccepted, nil), nil
 	})
 	const cluster = "job-cluster"
+	var preparations int
+	var prepareErr error
 	c, err := NewForInstallation(reader, f, f.journal, f.verifier, template, InstallationWorkloadFactory{
 		ProvisionIdentity: func(context.Context, kubeobserve.WorkloadIdentityQuery, func(context.Context) error) (kubeobserve.ProfileIdentityQuery, error) {
 			t.Fatal("Job used Deployment identity provisioning")
@@ -62,7 +64,16 @@ func TestInstallationJobUsesCurrentFederatedRun(t *testing.T) {
 			return InstallationWorkloadEnrollment{}, nil
 		},
 		Job: &InstallationJobOwner{TargetID: job.owner.target.TargetID, ClusterID: cluster, Binding: testWorkloadDigest("b"),
-			Transport: job, StatusReporter: statusReporter},
+			Transport: job, StatusReporter: statusReporter,
+			Prepare: func(_ context.Context, scope ownercontrol.Scope, target *ioriv1.ControllerTarget) error {
+				preparations++
+				if scope != job.owner.scope || target.GetTarget().GetMode() != activeMode ||
+					target.GetCurrent().GetSpec().GetComponents()[0].GetRunKey() != run.GetRunKey() ||
+					target.GetCurrent().GetComponentFingerprints()[0].GetFingerprint() != definition {
+					t.Fatal("plan preparation used a different run")
+				}
+				return prepareErr
+			}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -74,12 +85,17 @@ func TestInstallationJobUsesCurrentFederatedRun(t *testing.T) {
 	}
 	f.enrollment = enrolled
 	if _, _, err := c.reconcile(t.Context(), enrolled); !errors.Is(err, errInstallationJobEnrollment) ||
-		len(f.reports) != 1 || len(job.requests) != 0 || statusReports != 0 {
+		len(f.reports) != 1 || len(job.requests) != 0 || statusReports != 0 || preparations != 0 {
 		t.Fatalf("Job ran before its current federation was confirmed: %v", err)
 	}
 	f.live.LiveWorkloadIdentity = &ioriv1.LiveWorkloadIdentity{ClusterId: cluster, Audience: "urn:iori:workload",
 		ServiceAccountId: "sva00000000000000001", ClientId: "soc00000000000000001", ExpiresAt: timestamppb.New(time.Now().Add(time.Minute))}
-	if _, _, err := c.reconcile(t.Context(), enrolled); err != nil || len(f.reports) != 1 || len(job.requests) != 2 || statusReports != 1 {
+	prepareErr = errors.New("plan publication was unconfirmed")
+	if _, _, err := c.reconcile(t.Context(), enrolled); !errors.Is(err, prepareErr) || preparations != 1 || len(job.requests) != 0 || statusReports != 0 {
+		t.Fatalf("unconfirmed plan reached Start: %v", err)
+	}
+	prepareErr = nil
+	if _, _, err := c.reconcile(t.Context(), enrolled); err != nil || len(f.reports) != 1 || len(job.requests) != 2 || statusReports != 1 || preparations != 2 {
 		t.Fatalf("current federated Job did not start and settle: %v, requests=%d, reports=%d", err, len(job.requests), statusReports)
 	}
 	if start := job.requests[0]; start.Action != "start" || start.RunKey != run.GetRunKey() ||

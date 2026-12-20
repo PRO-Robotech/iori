@@ -25,19 +25,26 @@ type BeginDeliveryMaterialCreate func(context.Context, PreparedDeliveryMaterialC
 // PreparedDeliveryMaterialCreate binds protected delivery content, the
 // intended Kubernetes lifetimes and the principal used to submit its POST.
 type PreparedDeliveryMaterialCreate struct {
-	Scope          workloaddelivery.Scope
-	DeploymentUID  string
-	Name           string
-	MaterialDigest string
-	ObjectDigest   string
-	Actor          PreparedWorkloadCreateActor
+	Scope               workloaddelivery.Scope
+	DeploymentUID       string
+	JobRunKey           string
+	JobDefinitionDigest string
+	Name                string
+	MaterialDigest      string
+	ObjectDigest        string
+	Actor               PreparedWorkloadCreateActor
 }
 
 func (p PreparedDeliveryMaterialCreate) Valid() bool {
-	return p.Scope.Valid() && ids.IsValid(p.Scope.AccountID, "acc") && ids.IsValid(p.Scope.ProjectID, "prj") &&
-		p.Scope.NamespaceUID != p.Scope.ServiceAccountUID && p.DeploymentUID != p.Scope.NamespaceUID &&
-		p.DeploymentUID != p.Scope.ServiceAccountUID && jwsv1.ValidJTI(p.DeploymentUID) &&
-		matchesDeliveryMaterialName(p.Name, p.MaterialDigest) && workloaddelivery.ValidMaterialDigest(p.ObjectDigest) && p.Actor.valid()
+	if !p.Scope.Valid() || !ids.IsValid(p.Scope.AccountID, "acc") || !ids.IsValid(p.Scope.ProjectID, "prj") ||
+		p.Scope.NamespaceUID == p.Scope.ServiceAccountUID || !matchesDeliveryMaterialName(p.Name, p.MaterialDigest) ||
+		!workloaddelivery.ValidMaterialDigest(p.ObjectDigest) || !p.Actor.valid() {
+		return false
+	}
+	if p.JobRunKey != "" || p.JobDefinitionDigest != "" {
+		return p.DeploymentUID == "" && jwsv1.ValidID(p.JobRunKey) && workloaddelivery.ValidMaterialDigest(p.JobDefinitionDigest)
+	}
+	return p.DeploymentUID != p.Scope.NamespaceUID && p.DeploymentUID != p.Scope.ServiceAccountUID && jwsv1.ValidJTI(p.DeploymentUID)
 }
 
 // MatchesObject checks that the final immutable ConfigMap has exactly the
@@ -63,7 +70,7 @@ func (p PreparedDeliveryMaterialCreate) MatchesObject(object nativecreate.FinalO
 func (r *ProfileIdentityReader) EnsureDeliveryMaterial(ctx context.Context, query ProfileIdentityQuery,
 	name, digest string, config, ownerCA []byte,
 ) error {
-	return r.ensureDeliveryMaterial(ctx, query, name, digest, config, ownerCA, "", nil)
+	return r.ensureDeliveryMaterial(ctx, query, config, ownerCA, PreparedDeliveryMaterialCreate{Name: name, MaterialDigest: digest}, nil)
 }
 
 // EnsureDeliveryMaterialWithAdmission registers the exact Deployment and
@@ -74,11 +81,25 @@ func (r *ProfileIdentityReader) EnsureDeliveryMaterialWithAdmission(ctx context.
 	if begin == nil || !jwsv1.ValidJTI(deploymentUID) {
 		return ErrInvalidConfig
 	}
-	return r.ensureDeliveryMaterial(ctx, query, name, digest, config, ownerCA, deploymentUID, begin)
+	return r.ensureDeliveryMaterial(ctx, query, config, ownerCA,
+		PreparedDeliveryMaterialCreate{Name: name, MaterialDigest: digest, DeploymentUID: deploymentUID}, begin)
+}
+
+// EnsureJobDeliveryMaterialWithAdmission registers the exact accepted run
+// before CREATE. Its protected ConfigMap is required before a Job can exist.
+func (r *ProfileIdentityReader) EnsureJobDeliveryMaterialWithAdmission(ctx context.Context, query ProfileIdentityQuery,
+	name, digest string, config, ownerCA []byte, runKey, definition string, begin BeginDeliveryMaterialCreate,
+) error {
+	if begin == nil || !jwsv1.ValidID(runKey) || !workloaddelivery.ValidMaterialDigest(definition) {
+		return ErrInvalidConfig
+	}
+	return r.ensureDeliveryMaterial(ctx, query, config, ownerCA, PreparedDeliveryMaterialCreate{
+		Name: name, MaterialDigest: digest, JobRunKey: runKey, JobDefinitionDigest: definition,
+	}, begin)
 }
 
 func (r *ProfileIdentityReader) ensureDeliveryMaterial(ctx context.Context, query ProfileIdentityQuery,
-	name, digest string, config, ownerCA []byte, deploymentUID string, begin BeginDeliveryMaterialCreate,
+	config, ownerCA []byte, preparation PreparedDeliveryMaterialCreate, begin BeginDeliveryMaterialCreate,
 ) error {
 	if r == nil || r.http == nil || ctx == nil {
 		return ErrInvalidConfig
@@ -90,7 +111,8 @@ func (r *ProfileIdentityReader) ensureDeliveryMaterial(ctx context.Context, quer
 		return ErrInvalidConfig
 	}
 	config, ownerCA = bytes.Clone(config), bytes.Clone(ownerCA)
-	scope, valid := preparedDeliveryMaterialScope(query, name, digest, config, ownerCA)
+	name := preparation.Name
+	scope, valid := preparedDeliveryMaterialScope(query, name, preparation.MaterialDigest, config, ownerCA)
 	if !valid {
 		return ErrInvalidConfig
 	}
@@ -109,7 +131,7 @@ func (r *ProfileIdentityReader) ensureDeliveryMaterial(ctx context.Context, quer
 		return err
 	}
 	if !found {
-		preparation := PreparedDeliveryMaterialCreate{Scope: scope, DeploymentUID: deploymentUID, Name: name, MaterialDigest: digest}
+		preparation.Scope = scope
 		if err := r.createDeliveryMaterial(ctx, credential, preparation, config, ownerCA, begin); err != nil {
 			return err
 		}

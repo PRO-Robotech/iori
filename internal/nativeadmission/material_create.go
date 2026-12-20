@@ -37,8 +37,9 @@ type MaterialCreateRegistry struct {
 type materialCreateKey struct{ namespace, name string }
 
 type materialCreateAttempt struct {
-	prepared kubeobserve.PreparedDeliveryMaterialCreate
-	ctx      context.Context
+	prepared  kubeobserve.PreparedDeliveryMaterialCreate
+	ctx       context.Context
+	authorize func(context.Context) error
 }
 
 func NewMaterialCreateRegistry(config MaterialCreateConfig) (*MaterialCreateRegistry, error) {
@@ -51,6 +52,26 @@ func NewMaterialCreateRegistry(config MaterialCreateConfig) (*MaterialCreateRegi
 }
 
 func (r *MaterialCreateRegistry) Begin(ctx context.Context, prepared kubeobserve.PreparedDeliveryMaterialCreate) (func(), error) {
+	if r == nil || prepared.JobRunKey != "" {
+		return nil, kubeobserve.ErrInvalidConfig
+	}
+	return r.begin(ctx, prepared, func(ctx context.Context) error { return r.config.CheckLive(ctx, prepared) })
+}
+
+// BeginJob admits material for a current run before the native Job exists.
+// An installed run authority is scoped in-process to this exact preparation.
+func (r *MaterialCreateRegistry) BeginJob(ctx context.Context, prepared kubeobserve.PreparedDeliveryMaterialCreate,
+	authorize func(context.Context) error,
+) (func(), error) {
+	if prepared.JobRunKey == "" || authorize == nil {
+		return nil, kubeobserve.ErrInvalidConfig
+	}
+	return r.begin(ctx, prepared, authorize)
+}
+
+func (r *MaterialCreateRegistry) begin(ctx context.Context, prepared kubeobserve.PreparedDeliveryMaterialCreate,
+	authorize func(context.Context) error,
+) (func(), error) {
 	if r == nil || ctx == nil || ctx.Err() != nil {
 		return nil, kubeobserve.ErrUnavailable
 	}
@@ -65,7 +86,7 @@ func (r *MaterialCreateRegistry) Begin(ctx context.Context, prepared kubeobserve
 	if r.active[key] != nil || ctx.Err() != nil {
 		return nil, kubeobserve.ErrUnavailable
 	}
-	attempt := &materialCreateAttempt{prepared: prepared, ctx: ctx}
+	attempt := &materialCreateAttempt{prepared: prepared, ctx: ctx, authorize: authorize}
 	r.active[key] = attempt
 	return func() {
 		r.mu.Lock()
@@ -108,7 +129,7 @@ func (r *MaterialCreateRegistry) evaluate(ctx context.Context, request nativeCre
 		ctx, cancel = context.WithDeadline(ctx, deadline)
 		defer cancel()
 	}
-	if r.config.CheckLive(ctx, prepared) != nil || r.current(ctx, key) != attempt {
+	if attempt.authorize(ctx) != nil || r.current(ctx, key) != attempt {
 		out.Status = materialCreateUnavailable()
 		return out
 	}

@@ -40,6 +40,9 @@ type JobPlanQuery struct {
 	DefinitionDigest string
 	ProtectedTargets []store.FenceTarget
 	Current          *ioriv1.SpecSnapshot
+	// Federation is read by the installation authority. It is never supplied
+	// by the plan publisher or used as a credential.
+	Federation *ioriv1.LiveWorkloadIdentity
 }
 
 type ApprovedJobPlan struct {
@@ -171,8 +174,17 @@ func (a *JobAuthority) AuthorizeDispatch(ctx context.Context, admission jobledge
 // ReadJobDefinition resolves the current declaration for an independent plan
 // producer. It uses the same assignment and fingerprint checks as Job Start.
 func (a *JobAuthority) ReadJobDefinition(ctx context.Context, gate jobledger.Gate, key jobledger.Key, definition string) (JobPlanQuery, error) {
-	query, _, _, err := a.jobDefinition(ctx, gate, key, definition)
-	return query, err
+	query, _, target, err := a.jobDefinition(ctx, gate, key, definition)
+	if err != nil {
+		return JobPlanQuery{}, err
+	}
+	if err := a.requireCurrentJobFederation(target.ControllerTarget); err != nil {
+		return JobPlanQuery{}, err
+	}
+	if a.cfg.InitialJobComponent != "" {
+		query.Federation = proto.CloneOf(target.GetLiveWorkloadIdentity())
+	}
+	return query, nil
 }
 
 // ReadCurrentJobDefinition selects the Job run in the active Iori declaration.
@@ -198,7 +210,13 @@ func (a *JobAuthority) ReadCurrentJobDefinition(ctx context.Context, component s
 	if current == nil {
 		return JobPlanQuery{}, jobledger.ErrDenied
 	}
+	if err := a.requireCurrentJobFederation(target); err != nil {
+		return JobPlanQuery{}, err
+	}
 	query, _, err := selectJobDefinition(gate, component, current, inventory)
+	if err == nil && a.cfg.InitialJobComponent != "" {
+		query.Federation = proto.CloneOf(target.GetLiveWorkloadIdentity())
+	}
 	return query, err
 }
 

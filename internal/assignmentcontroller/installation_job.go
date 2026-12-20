@@ -4,6 +4,7 @@
 package assignmentcontroller
 
 import (
+	"context"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
+	"github.com/PRO-Robotech/iori/internal/ownercontrol"
 	"github.com/PRO-Robotech/iori/internal/store"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
@@ -23,6 +25,7 @@ type InstallationJobOwner struct {
 	TargetID, ClusterID, Binding string
 	Transport                    OwnerTransport
 	StatusReporter               StatusReporter
+	Prepare                      func(context.Context, ownercontrol.Scope, *ioriv1.ControllerTarget) error
 }
 
 func (j InstallationJobOwner) valid() bool {
@@ -42,6 +45,12 @@ func (c *Controller) readInstallationJobCandidate(enrollment Enrollment, listed 
 	owner.PrepareOrdinaryWorkloadPlan = nil
 	owner.Transport = job.Transport
 	owner.JobComponentID = initialJobComponent(target)
+	if job.Prepare != nil {
+		scope := owner.Scope
+		owner.PrepareJobPlan = func(ctx context.Context, current *ioriv1.ControllerTarget) error {
+			return job.Prepare(ctx, scope, current)
+		}
+	}
 	enrollment.installationJobCluster = job.ClusterID
 	enrollment.ActiveRevision = nil
 	enrollment.RecoverWorkloads = nil

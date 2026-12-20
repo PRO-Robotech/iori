@@ -45,6 +45,8 @@ type Owner struct {
 	PrepareOrdinaryWorkloadPlan func(context.Context, *ioriv1.ControllerTarget) error
 	// JobComponentID enables start and settlement for this exact installed Job component.
 	JobComponentID string
+	// PrepareJobPlan publishes the exact protected plan before the owner starts its run.
+	PrepareJobPlan func(context.Context, *ioriv1.ControllerTarget) error
 }
 
 type pair struct {

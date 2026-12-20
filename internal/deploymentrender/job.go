@@ -106,9 +106,30 @@ func (r *JobRenderer) Render(ctx context.Context, query controllertarget.JobPlan
 	return launch, nil
 }
 
+// DeriveNativeLaunchPlan commits to the selected Job and verified OCI launch
+// before the immutable delivery material and protected template are sealed.
+func (r *JobRenderer) DeriveNativeLaunchPlan(ctx context.Context, q controllertarget.JobPlanQuery, input NativeLaunchInputs) (string, error) {
+	if !r.selects(q) || input.Bindings == nil || input.Render == nil {
+		return "", jobDenied("invalid native Job selection or delivery inputs")
+	}
+	component, err := selectedJob(q)
+	if err != nil {
+		return "", err
+	}
+	plan := &effectreadback.WorkloadPlan{Bindings: input.Bindings, Render: input.Render, VaultAudience: input.VaultAudience,
+		DirectDelivery: &effectreadback.DirectDeliveryPlan{SubjectTokenAudience: input.SubjectTokenAudience,
+			FederationTokenAudience: input.FederationTokenAudience}}
+	launch, err := r.resolveLaunch(ctx, q, component, plan)
+	return launch.digest, err
+}
+
+func (r *JobRenderer) selects(q controllertarget.JobPlanQuery) bool {
+	return r != nil && validJobSelection(q) && q.Gate.Scope == r.config.Scope && q.Gate.ControllerID == r.config.ControllerID &&
+		q.Key.ComponentID == r.config.ComponentID
+}
+
 func (r *JobRenderer) render(ctx context.Context, q controllertarget.JobPlanQuery, approval *ProtectedJobPlan) (*ApprovedJobLaunch, error) {
-	if r == nil || !validJobSelection(q) || q.Gate.Scope != r.config.Scope || q.Gate.ControllerID != r.config.ControllerID ||
-		q.Key.ComponentID != r.config.ComponentID || q.Key.RunKey != approval.RunKey || q.DefinitionDigest != approval.DefinitionDigest {
+	if !r.selects(q) || q.Key.RunKey != approval.RunKey || q.DefinitionDigest != approval.DefinitionDigest {
 		return nil, jobDenied("the selected run differs from the installed Job scope or approval")
 	}
 	if !r.matchesPlan(q, approval.Workload) {
@@ -119,24 +140,11 @@ func (r *JobRenderer) render(ctx context.Context, q controllertarget.JobPlanQuer
 		return nil, err
 	}
 	plan := approval.Workload
-	entries, err := renderBindings(component.Bindings, plan)
-	if err != nil || !jobMigrationBindingsMatch(plan) {
-		return nil, jobDenied("approved Job bindings differ from the current declaration")
-	}
-	declared, err := spec.ParseImage(component.Image)
-	if err != nil || !validImageReference(component.Image) {
-		return nil, jobDenied("invalid declared Job image")
-	}
-	image, err := r.config.ImageSource.ReadLaunchImage(ctx, component.Image, platform)
-	if err != nil || ctx.Err() != nil || image.Reference != component.Image || image.Platform != platform {
-		return nil, jobUnavailable("verified Job launch image is unavailable")
-	}
-	argv, err := registry.ResolveOCIArgv(image.Config, image.ConfigDigest, component.Command, component.Args)
+	launch, err := r.resolveLaunch(ctx, q, component, plan)
 	if err != nil {
-		return nil, jobUnavailable("the approved Job image cannot resolve a valid launcher argv")
+		return nil, err
 	}
-	digest, err := ProtectedJobLaunchPlanDigest(q, image, r.config.CarrierImage, entries, argv, *plan.DirectDelivery, plan.VaultAudience)
-	if err != nil || digest != plan.LaunchPlanDigest {
+	if launch.digest != plan.LaunchPlanDigest {
 		return nil, jobDenied("derived Job launch digest differs from the approved digest")
 	}
 	cfg := r.config
@@ -145,7 +153,7 @@ func (r *JobRenderer) render(ctx context.Context, q controllertarget.JobPlanQuer
 		carrierImage: cfg.CarrierImage, runtimeClass: cfg.RuntimeClassName, readOnlyRootFilesystem: true,
 		labels: cfg.Labels, runAsUser: cfg.RunAsUser, runAsGroup: cfg.RunAsGroup,
 	}
-	raw, err := json.Marshal(pod.template(component, plan, image, entries, argv))
+	raw, err := json.Marshal(pod.template(component, plan, launch.image, launch.entries, launch.argv))
 	if err != nil {
 		return nil, jobUnavailable("cannot encode the approved Job PodTemplate")
 	}
@@ -153,7 +161,7 @@ func (r *JobRenderer) render(ctx context.Context, q controllertarget.JobPlanQuer
 	if err != nil || len(template) > maxJobTemplate {
 		return nil, jobUnavailable("cannot canonicalize the approved Job PodTemplate")
 	}
-	approvedPod, err := newApprovedPod(pod, template, plan, image)
+	approvedPod, err := newApprovedPod(pod, template, plan, launch.image)
 	if err != nil || ctx.Err() != nil {
 		return nil, jobUnavailable("cannot read the approved Job launch shape")
 	}
@@ -163,10 +171,47 @@ func (r *JobRenderer) render(ctx context.Context, q controllertarget.JobPlanQuer
 		Plan: jobledger.Plan{
 			Slot: jobledger.Slot{ClusterID: cfg.ClusterID, Namespace: pod.namespace,
 				NamespaceUID: cfg.NamespaceUID, Name: name},
-			ImageDigest: declared.Digest, PodTemplate: template,
+			ImageDigest: launch.declaredDigest, PodTemplate: template,
 		},
-		ChangeDigest: fmt.Sprintf("sha256:%x", sha256.Sum256(template)), ManifestDigest: image.ManifestDigest, pod: approvedPod,
+		ChangeDigest: fmt.Sprintf("sha256:%x", sha256.Sum256(template)), ManifestDigest: launch.image.ManifestDigest, pod: approvedPod,
 	}, nil
+}
+
+type jobLaunchInputs struct {
+	declaredDigest, digest string
+	image                  registry.LaunchImage
+	entries                []effectreadback.WorkloadRenderBinding
+	argv                   []string
+}
+
+func (r *JobRenderer) resolveLaunch(ctx context.Context, q controllertarget.JobPlanQuery, component *ioriv1.ComponentSpec,
+	plan *effectreadback.WorkloadPlan,
+) (jobLaunchInputs, error) {
+	var empty jobLaunchInputs
+	if ctx == nil || ctx.Err() != nil {
+		return empty, jobUnavailable("Job launch context is unavailable")
+	}
+	entries, err := renderBindings(component.Bindings, plan)
+	if err != nil || plan.DirectDelivery == nil || !jobMigrationBindingsMatch(plan) {
+		return empty, jobDenied("approved Job bindings differ from the current declaration")
+	}
+	declared, err := spec.ParseImage(component.Image)
+	if err != nil || !validImageReference(component.Image) {
+		return empty, jobDenied("invalid declared Job image")
+	}
+	image, err := r.config.ImageSource.ReadLaunchImage(ctx, component.Image, platform)
+	if err != nil || ctx.Err() != nil || image.Reference != component.Image || image.Platform != platform {
+		return empty, jobUnavailable("verified Job launch image is unavailable")
+	}
+	argv, err := registry.ResolveOCIArgv(image.Config, image.ConfigDigest, component.Command, component.Args)
+	if err != nil {
+		return empty, jobUnavailable("the approved Job image cannot resolve a valid launcher argv")
+	}
+	digest, err := ProtectedJobLaunchPlanDigest(q, image, r.config.CarrierImage, entries, argv, *plan.DirectDelivery, plan.VaultAudience)
+	if err != nil {
+		return empty, jobDenied("invalid protected Job launch digest inputs")
+	}
+	return jobLaunchInputs{declaredDigest: declared.Digest, image: image, entries: entries, argv: argv, digest: digest}, nil
 }
 
 func (r *JobRenderer) matchesPlan(q controllertarget.JobPlanQuery, plan *effectreadback.WorkloadPlan) bool {

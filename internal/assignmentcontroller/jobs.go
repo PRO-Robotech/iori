@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"time"
 
+	"google.golang.org/protobuf/proto"
+
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/ownercontrol"
 	"github.com/PRO-Robotech/iori/internal/spec"
@@ -83,6 +85,12 @@ func reconcileJobs(ctx context.Context, target *ioriv1.ControllerTarget, enrollm
 		if err != nil {
 			failures = append(failures, fmt.Errorf("job %s: %w", id, errTargetChanged))
 			continue
+		}
+		if owner.PrepareJobPlan != nil {
+			if err := owner.PrepareJobPlan(ctx, proto.CloneOf(target)); err != nil {
+				failures = append(failures, fmt.Errorf("job %s: %w: %w", id, errJobUnconfirmed, err))
+				continue
+			}
 		}
 		outcome, err := owner.reconcileJob(ctx, p, component.GetRunKey(), normalized.ComponentFingerprints[id], image.Digest)
 		if err != nil {

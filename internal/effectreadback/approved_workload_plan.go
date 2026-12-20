@@ -30,6 +30,23 @@ func DecodeProtectedJobProfile(raw []byte, scope statusevidence.Scope, target st
 	return plan, nil
 }
 
+// EncodeProtectedJobProfile encodes the private delivery data in the
+// approved plan wire format. The durable record binds the exact Job run.
+func EncodeProtectedJobProfile(installation string, plan WorkloadPlan) (json.RawMessage, error) {
+	if _, err := newWireScope(installation, plan.Scope); err != nil || !wireIDPattern.MatchString(installation) ||
+		plan.Target.Kind != "jobs" || !referencePattern.MatchString(plan.Target.TargetID) || !componentIDPattern.MatchString(plan.ComponentID) {
+		return nil, errMalformedEvidence
+	}
+	raw, err := encodeWorkloadPlanData(plan)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := DecodeProtectedJobProfile(raw, plan.Scope, plan.Target, plan.ComponentID); err != nil || !pinnedWorkloadRender(plan.Render) {
+		return nil, errMalformedEvidence
+	}
+	return raw, nil
+}
+
 // ApprovedWorkloadPlan is an immutable plan and the approval time assigned by
 // its durable store. Data uses the closed workload_plan value schema.
 type ApprovedWorkloadPlan struct {
@@ -72,19 +89,7 @@ func validateWorkloadPlanScope(query WorkloadProfileQuery) error {
 // NewWorkloadPlanApproval encodes a local plan for the same approval and readback
 // contract as the HTTP publisher. The store supplies both receipt timestamps.
 func NewWorkloadPlanApproval(installation string, plan WorkloadPlan) (ApprovedWorkloadPlan, error) {
-	if plan.Bindings == nil || plan.Render == nil {
-		return ApprovedWorkloadPlan{}, errMalformedEvidence
-	}
-	bindings := make([]bindingData, len(plan.Bindings))
-	for i, binding := range plan.Bindings {
-		bindings[i] = bindingData{Kind: binding.Kind, ID: binding.ID, Version: binding.Version, Slot: binding.Slot}
-	}
-	raw, err := json.Marshal(workloadPlanData{
-		ProfileID: plan.ProfileID, ClusterID: plan.ClusterID, NamespaceUID: plan.NamespaceUID, ServiceAccountUID: plan.ServiceAccountUID,
-		VaultAuthMount: plan.VaultAuthMount, VaultRole: plan.VaultRole, VaultAudience: plan.VaultAudience,
-		ACLDigest: plan.ACLDigest, LaunchPlanDigest: plan.LaunchPlanDigest, ProfileDigest: plan.ProfileDigest,
-		Bindings: bindings, Render: plan.Render, DirectDelivery: plan.DirectDelivery,
-	})
+	raw, err := encodeWorkloadPlanData(plan)
 	if err != nil {
 		return ApprovedWorkloadPlan{}, errMalformedEvidence
 	}
@@ -98,6 +103,22 @@ func NewWorkloadPlanApproval(installation string, plan WorkloadPlan) (ApprovedWo
 		return ApprovedWorkloadPlan{}, err
 	}
 	return record, nil
+}
+
+func encodeWorkloadPlanData(plan WorkloadPlan) ([]byte, error) {
+	if plan.Bindings == nil || plan.Render == nil {
+		return nil, errMalformedEvidence
+	}
+	bindings := make([]bindingData, len(plan.Bindings))
+	for i, binding := range plan.Bindings {
+		bindings[i] = bindingData{Kind: binding.Kind, ID: binding.ID, Version: binding.Version, Slot: binding.Slot}
+	}
+	return json.Marshal(workloadPlanData{
+		ProfileID: plan.ProfileID, ClusterID: plan.ClusterID, NamespaceUID: plan.NamespaceUID, ServiceAccountUID: plan.ServiceAccountUID,
+		VaultAuthMount: plan.VaultAuthMount, VaultRole: plan.VaultRole, VaultAudience: plan.VaultAudience,
+		ACLDigest: plan.ACLDigest, LaunchPlanDigest: plan.LaunchPlanDigest, ProfileDigest: plan.ProfileDigest,
+		Bindings: bindings, Render: plan.Render, DirectDelivery: plan.DirectDelivery,
+	})
 }
 
 // CanonicalApprovedWorkloadPlan compares plans by their exact logical data.

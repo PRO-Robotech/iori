@@ -104,6 +104,41 @@ func TestMaterialCreateRequiresLiveOutstandingAttempt(t *testing.T) {
 	}
 }
 
+func TestJobMaterialCreateUsesExactOutstandingRunAuthority(t *testing.T) {
+	fixture := newMaterialFixture(t)
+	fixture.prepared.DeploymentUID = ""
+	fixture.prepared.JobRunKey = "Run.exact"
+	fixture.prepared.JobDefinitionDigest = "sha256:" + strings.Repeat("a", 64)
+	if _, err := fixture.registry.Begin(t.Context(), fixture.prepared); err == nil {
+		t.Fatal("a Job could use Deployment material admission")
+	}
+	var revoked bool
+	var checks int
+	finish, err := fixture.registry.BeginJob(t.Context(), fixture.prepared, func(context.Context) error {
+		checks++
+		if revoked {
+			return kubeobserve.ErrProfileIdentityMismatch
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer finish()
+	if out := fixture.review(t); !out.Allowed || checks != 1 || fixture.checks != 0 {
+		t.Fatalf("Job did not use its exact current admission: %#v", out)
+	}
+	revoked = true
+	if out := fixture.review(t); out.Allowed || checks != 2 {
+		t.Fatalf("revoked Job was admitted: %#v", out)
+	}
+	revoked = false
+	finish()
+	if out := fixture.review(t); out.Allowed || checks != 2 {
+		t.Fatalf("released Job preparation was reused: %#v", out)
+	}
+}
+
 type materialCreateFixture struct {
 	registry    *MaterialCreateRegistry
 	prepared    kubeobserve.PreparedDeliveryMaterialCreate

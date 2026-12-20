@@ -47,15 +47,23 @@ type MaterialConfig struct {
 }
 
 type MaterialFactory struct {
-	config MaterialConfig
-	target store.FenceTarget
+	config      MaterialConfig
+	target      store.FenceTarget
+	jobRenderer *deploymentrender.JobRenderer
 }
 
 func NewMaterialFactory(cfg MaterialConfig) (*MaterialFactory, error) {
+	if cfg.Renderer == nil {
+		return nil, workloadfence.ErrInvalid
+	}
+	return newMaterialFactory(cfg, "workloads")
+}
+
+func newMaterialFactory(cfg MaterialConfig, kind string) (*MaterialFactory, error) {
 	key, identity := cfg.Key, cfg.Identity
 	owner, ownerErr := ioriclient.NormalizeOrigin(cfg.OwnerOrigin)
 	kaname, kanameErr := ioriclient.NormalizeOrigin(cfg.KanameOrigin)
-	if cfg.Renderer == nil || cfg.Reader == nil || !jwsv1.ValidID(key.InstallationID) || !jwsv1.ValidID(key.OwnerID) ||
+	if cfg.Reader == nil || !jwsv1.ValidID(key.InstallationID) || !jwsv1.ValidID(key.OwnerID) ||
 		!jwsv1.ValidID(key.TargetID) || !jwsv1.ValidID(key.Address.AccountID) || !jwsv1.ValidID(key.Address.ProjectID) ||
 		!jwsv1.ValidApplicationID(key.Address.ApplicationID) || !jwsv1.ValidEnvironmentID(key.Address.EnvironmentID) ||
 		identity.AccountID != key.Address.AccountID || identity.ApplicationID != key.Address.ApplicationID ||
@@ -70,7 +78,7 @@ func NewMaterialFactory(cfg MaterialConfig) (*MaterialFactory, error) {
 	}
 	cfg.OwnerCA = bytes.Clone(cfg.OwnerCA)
 	cfg.DatabaseMounts = slices.Clone(cfg.DatabaseMounts)
-	return &MaterialFactory{config: cfg, target: store.FenceTarget{Kind: "workloads", TargetID: key.TargetID}}, nil
+	return &MaterialFactory{config: cfg, target: store.FenceTarget{Kind: kind, TargetID: key.TargetID}}, nil
 }
 
 func publicCertificateBundle(raw []byte) bool {
@@ -113,13 +121,11 @@ type DeliveryConfigMap struct {
 // approval.
 func (f *MaterialFactory) Prepare(ctx context.Context, target *ioriv1.ControllerTarget, database []referencemeta.DatabaseWorkloadBinding,
 ) (effectreadback.WorkloadPlan, DeliveryConfigMap, error) {
-	if f == nil || ctx == nil || ctx.Err() != nil {
+	if f == nil || f.config.Renderer == nil || ctx == nil || ctx.Err() != nil {
 		return effectreadback.WorkloadPlan{}, DeliveryConfigMap{}, workloadfence.ErrInvalid
 	}
 	cfg := f.config
-	plan := effectreadback.WorkloadPlan{Target: f.target, ComponentID: cfg.ComponentID, ProfileID: cfg.ProfileID, ProfileDigest: cfg.ProfileDigest,
-		ClusterID: cfg.Identity.ClusterID, NamespaceUID: string(cfg.Identity.NamespaceUID), ServiceAccountUID: string(cfg.Identity.ServiceAccountUID),
-		VaultAudience: cfg.VaultAudience}
+	plan := f.newPlan()
 	var err error
 	plan.Bindings, plan.Render, err = deploymentrender.ResolveNativeBindings(cfg.Key.Address, cfg.ComponentID, cfg.Vault, cfg.DatabaseMounts, target, database,
 		f.deliveryScope(target.GetTarget().GetGeneration(), target.GetCurrent().GetRevision(), ""))
@@ -133,15 +139,26 @@ func (f *MaterialFactory) Prepare(ctx context.Context, target *ioriv1.Controller
 	if err != nil {
 		return effectreadback.WorkloadPlan{}, DeliveryConfigMap{}, err
 	}
+	return f.seal(plan)
+}
+
+func (f *MaterialFactory) newPlan() effectreadback.WorkloadPlan {
+	cfg := f.config
+	return effectreadback.WorkloadPlan{Target: f.target, ComponentID: cfg.ComponentID, ProfileID: cfg.ProfileID, ProfileDigest: cfg.ProfileDigest,
+		ClusterID: cfg.Identity.ClusterID, NamespaceUID: string(cfg.Identity.NamespaceUID), ServiceAccountUID: string(cfg.Identity.ServiceAccountUID),
+		VaultAudience: cfg.VaultAudience}
+}
+
+func (f *MaterialFactory) seal(plan effectreadback.WorkloadPlan) (effectreadback.WorkloadPlan, DeliveryConfigMap, error) {
 	raw, direct, err := f.material(&plan)
 	if err != nil {
 		return effectreadback.WorkloadPlan{}, DeliveryConfigMap{}, err
 	}
 	plan.DirectDelivery = &direct
 	configMap := DeliveryConfigMap{APIVersion: "v1", Kind: "ConfigMap", Immutable: true, Data: map[string]string{
-		workloaddelivery.ConfigFileName: string(raw), workloaddelivery.OwnerCAFileName: string(cfg.OwnerCA),
+		workloaddelivery.ConfigFileName: string(raw), workloaddelivery.OwnerCAFileName: string(f.config.OwnerCA),
 	}}
-	configMap.Metadata.Namespace = cfg.Identity.AccountID
+	configMap.Metadata.Namespace = f.config.Identity.AccountID
 	configMap.Metadata.Name = direct.ConfigMap
 	return plan, configMap, nil
 }
