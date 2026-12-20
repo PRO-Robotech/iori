@@ -1,0 +1,158 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package dborderowner
+
+import (
+	"context"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/PRO-Robotech/iori/internal/jwsv1"
+	"github.com/PRO-Robotech/iori/internal/store"
+)
+
+const (
+	scopeEnrollmentAPILogin  = "iori_api"
+	ScopeEnrollmentPageLimit = 32
+)
+
+// ScopeEnrollmentDirectory reads enrollment work from the durable registry
+// with the central Iori API's existing PostgreSQL identity.
+type ScopeEnrollmentDirectory struct {
+	installation string
+	pool         *pgxpool.Pool
+	wal          store.WALAuthority
+}
+
+func NewScopeEnrollmentDirectory(installation string, pool *pgxpool.Pool, wal store.WALAuthority) (*ScopeEnrollmentDirectory, error) {
+	if !jwsv1.ValidID(installation) || pool == nil || wal == nil {
+		return nil, ErrInvalid
+	}
+	connection := pool.Config().ConnConfig
+	if connection.User != scopeEnrollmentAPILogin || connection.Password != "" {
+		return nil, ErrInvalid
+	}
+	return &ScopeEnrollmentDirectory{installation: installation, pool: pool, wal: wal}, nil
+}
+
+// ListCandidates returns at most one bounded page of enrolled scope addresses
+// strictly after the cursor, in PostgreSQL's C collation. The zero cursor
+// starts a fresh sweep. Candidates require Resolve and an exact API target
+// check before the API can return work.
+func (d *ScopeEnrollmentDirectory) ListCandidates(ctx context.Context, after store.Address, limit int) ([]store.Address, error) {
+	cursor := Scope{InstallationID: d.installation, Address: after}
+	if ctx == nil || limit < 1 || limit > ScopeEnrollmentPageLimit || (after != (store.Address{}) && !cursor.valid()) {
+		return nil, ErrInvalid
+	}
+	ctx, cancel := context.WithTimeout(ctx, DatabaseProviderProbeLifetime)
+	defer cancel()
+	const query = `SELECT account_id, project_id, application_id, environment_id
+		FROM iori_db_order.list_scope_directory_enrollment_candidates($1,$2,$3,$4,$5,$6)
+		ORDER BY account_id COLLATE pg_catalog."C", project_id COLLATE pg_catalog."C",
+			application_id COLLATE pg_catalog."C", environment_id COLLATE pg_catalog."C"`
+	var addresses []store.Address
+	err := store.WithWAL(ctx, d.pool, d.wal, pgx.RepeatableRead, pgx.ReadOnly, func(tx pgx.Tx) (bool, error) {
+		rows, err := tx.Query(ctx, query, append(scopeArgs(cursor), limit)...)
+		if err != nil {
+			return false, err
+		}
+		addresses, err = pgx.CollectRows(rows, func(row pgx.CollectableRow) (store.Address, error) {
+			var candidate store.Address
+			err := row.Scan(&candidate.AccountID, &candidate.ProjectID, &candidate.ApplicationID, &candidate.EnvironmentID)
+			if err != nil || !(Scope{InstallationID: d.installation, Address: candidate}).valid() {
+				return store.Address{}, ErrUnavailable
+			}
+			return candidate, nil
+		})
+		return true, err
+	})
+	if err != nil || ctx.Err() != nil || len(addresses) > limit {
+		return nil, ErrUnavailable
+	}
+	return addresses, nil
+}
+
+// ScopeEnrollmentObservation is the public identity of the enrolled pair
+// under the current WAL approval, with a bounded lifetime.
+type ScopeEnrollmentObservation struct {
+	Scope                  Scope
+	OpenBaoGeneration      string
+	WALGeneration          uint64
+	ObservedAt, ValidUntil time.Time
+}
+
+// Resolve checks the canonical target on both sides of a WAL-confirmed SQL
+// lookup. The caller's confirmation compares the exact assignment and
+// federation on repeated calls. A second SQL lookup checks the pair again
+// after that comparison and requires the same UUID and full WAL approval.
+func (d *ScopeEnrollmentDirectory) Resolve(ctx context.Context, scope Scope, confirm ScopeDirectoryConfirm) (ScopeEnrollmentObservation, error) {
+	var none ScopeEnrollmentObservation
+	if ctx == nil || !scope.valid() || confirm == nil {
+		return none, ErrInvalid
+	}
+	if scope.InstallationID != d.installation {
+		return none, ErrDenied
+	}
+	started := time.Now().UTC()
+	ctx, stop := context.WithDeadline(ctx, started.Add(DatabaseProviderProbeLifetime))
+	defer stop()
+	validUntil, err := confirmScopeDirectory(ctx, scope, confirm)
+	if err != nil {
+		return none, err
+	}
+	ctx, stopLease := context.WithDeadline(ctx, validUntil)
+	defer stopLease()
+	initial, err := d.lookup(ctx, scope)
+	if err != nil {
+		return none, err
+	}
+	closing, err := confirmScopeDirectory(ctx, scope, confirm)
+	if err != nil {
+		return none, err
+	}
+	ctx, stopClosing := context.WithDeadline(ctx, closing)
+	defer stopClosing()
+	current, err := d.lookup(ctx, scope)
+	if err != nil || current != initial || ctx.Err() != nil {
+		return none, ErrUnavailable
+	}
+	if current.generation == "" {
+		return none, ErrNotFound
+	}
+	deadline, _ := ctx.Deadline()
+	if !time.Now().Before(deadline) {
+		return none, ErrUnavailable
+	}
+	return ScopeEnrollmentObservation{
+		Scope: scope, OpenBaoGeneration: current.generation, WALGeneration: current.approval.Generation,
+		ObservedAt: started, ValidUntil: deadline.UTC(),
+	}, nil
+}
+
+type scopeEnrollmentSnapshot struct {
+	generation string
+	approval   store.WALApproval
+}
+
+func (d *ScopeEnrollmentDirectory) lookup(ctx context.Context, scope Scope) (scopeEnrollmentSnapshot, error) {
+	const query = `SELECT outcome, COALESCE(openbao_enrollment_generation::text, '')
+		FROM iori_db_order.lookup_scope_directory_enrollment($1,$2,$3,$4,$5)`
+	var snapshot scopeEnrollmentSnapshot
+	err := store.WithWALApproval(ctx, d.pool, d.wal, pgx.ReadCommitted, pgx.ReadOnly, func(tx pgx.Tx, approval store.WALApproval) (bool, error) {
+		var outcome string
+		err := tx.QueryRow(ctx, query, scopeArgs(scope)...).Scan(&outcome, &snapshot.generation)
+		if err != nil || !((outcome == "ok" && jwsv1.ValidJTI(snapshot.generation)) ||
+			(outcome == "not_found" && snapshot.generation == "")) {
+			return false, ErrUnavailable
+		}
+		snapshot.approval = approval
+		return true, nil
+	})
+	if err != nil {
+		return scopeEnrollmentSnapshot{}, ErrUnavailable
+	}
+	return snapshot, nil
+}
