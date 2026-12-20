@@ -1,6 +1,6 @@
 apiVersion: iam/v1
 module: iori
-revision: 12
+revision: 13
 resources:
   - name: application
     objectType: iori_application
@@ -76,8 +76,11 @@ resources:
     producer: authored
     permanentProject: true
     childRegistration: {projectScoped: true, maxChildren: 8, maxCreates: 20, windowSeconds: 60}
+    relations:
+      - {name: migration_approver, definition: "[user]"}
     verbs:
       - {name: useDatabase, class: usedatabase, from: [parent], subjects: [service_account]}
+      - {name: migrateDatabase, class: migratedatabase, from: [migration_approver], subjects: [user]}
 roles:
   - id: iori.operator
     description: Manage selected applications and environments
@@ -153,6 +156,13 @@ roles:
       - module: iori
         resources: [database]
         classes: [usedatabase]
+  - id: iori.database_migrator
+    description: Approve schema migrations for a selected database
+    tier: {tierType: iam.cluster, tierId: cluster_root}
+    rules:
+      - module: iori
+        resources: [database]
+        classes: [migratedatabase]
   - id: iori.controller
     description: Read an assigned environment target and report reconciliation
     tier: {tierType: iam.cluster, tierId: cluster_root}

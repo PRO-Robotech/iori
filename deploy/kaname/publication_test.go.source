@@ -111,8 +111,8 @@ func TestIoriPublication(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if revision, declared := module.Revision(); !declared || revision != 12 || module.Module != "iori" {
-		t.Fatalf("expected Iori delivery revision 12, got module %q revision %d", module.Module, revision)
+	if revision, declared := module.Revision(); !declared || revision != 13 || module.Module != "iori" {
+		t.Fatalf("expected Iori delivery revision 13, got module %q revision %d", module.Module, revision)
 	}
 	rowset, err := modulecatalog.RowsOf(module)
 	if err != nil {
@@ -187,8 +187,8 @@ func checkDeclaredRoles(t *testing.T, module *manifest.Manifest, rows modulecata
 		t.Fatal(err)
 	}
 	roles, skipped, err := moduleroles.CompileClusterRoles(module, "iori", rights)
-	if err != nil || skipped != 0 || len(roles) != 6 {
-		t.Fatalf("expected six compiled Iori system roles, got %d and skipped %d: %v", len(roles), skipped, err)
+	if err != nil || skipped != 0 || len(roles) != 7 {
+		t.Fatalf("expected seven compiled Iori system roles, got %d and skipped %d: %v", len(roles), skipped, err)
 	}
 	byName := make(map[domain.RoleName]domain.Role, len(roles))
 	for _, role := range roles {
@@ -257,9 +257,65 @@ func checkDeclaredRoles(t *testing.T, module *manifest.Manifest, rows modulecata
 	t.Run("workload use binding stays on its named object", func(t *testing.T) {
 		checkWorkloadUseBinding(t, workloadUse, model, live)
 	})
+	databaseMigrator := byName["iori.database_migrator"]
+	checkRules(databaseMigrator, []domain.Rule{
+		{Module: "iori", Resources: []string{"database"}, Verbs: []string{"migratedatabase"}},
+	})
+	t.Run("database migration binds one database to a user", func(t *testing.T) {
+		checkDatabaseMigrationBinding(t, databaseMigrator, model, live)
+	})
 	checkRules(controller, []domain.Rule{
 		{Module: "iori", Resources: []string{"environment"}, Verbs: []string{"readcontrollertarget", "reportassignmentbarrier", "reportstatus"}},
 	})
+}
+
+func checkDatabaseMigrationBinding(t *testing.T, role domain.Role, model string, live catalog.Rows) {
+	t.Helper()
+	compiler, err := granteffect.New(model, catalog.Halves{Live: live})
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope := domain.ScopeAnchor{Type: "project", ID: "prj00000000000000001"}
+	ref := domain.ResourceRef{Type: "iori.database", ID: "db-" + strings.Repeat("a", 64)}
+	input := granteffect.Binding{SourceID: "migration-approval", Role: role, Scope: scope,
+		Target:    domain.AccessTarget{Resources: []domain.ResourceRef{ref}},
+		Recipient: domain.Subject{Type: domain.SubjectTypeUser, ID: "usr00000000000000001"}}
+	compiled := compiler.Compile(input)
+	if !compiled.Complete() {
+		t.Fatalf("incomplete migration effects: %+v", compiled.Obligations())
+	}
+	migration := grantcoverage.Action{Kind: grantcoverage.Verb, Name: "migratedatabase"}
+	found := false
+	for _, effect := range compiled.Effects() {
+		if effect.Kind != granteffect.Use || effect.Type != "iori_database" || len(effect.Constraints) != 1 {
+			t.Fatalf("unexpected migration effect: %+v", effect)
+		}
+		c := effect.Constraints[0]
+		if c.Type != "iori_database" || len(c.Path) != 0 || c.Within == nil || *c.Within != scope ||
+			c.Region.Objects.Kind != grantcoverage.ObjectIDs || !slices.Equal(c.Region.Objects.IDs, []string{ref.ID}) {
+			t.Fatalf("migration effect escapes the exact database: %+v", c)
+		}
+		if effect.Action.Kind == grantcoverage.Verb {
+			if effect.Action != migration {
+				t.Fatalf("unrequested database verb from migration role: %+v", effect)
+			}
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("missing exact database migration effect")
+	}
+	for _, relation := range []string{"v_migratedatabase", "migration_approver"} {
+		direct := granteffect.Direct{SourceID: "migration-approval", ObjectType: "iori_database", ObjectID: ref.ID,
+			Relation: relation, Recipient: input.Recipient}
+		if set := compiler.CompileDirect(direct); !set.Complete() {
+			t.Fatalf("human relation %s was rejected: %+v", relation, set.Obligations())
+		}
+		direct.Recipient = domain.Subject{Type: domain.SubjectTypeServiceAccount, ID: "sva00000000000000001"}
+		if set := compiler.CompileDirect(direct); set.Complete() || len(set.Effects()) != 0 {
+			t.Fatalf("relation %s admits a direct service account grant: %+v", relation, set.Effects())
+		}
+	}
 }
 
 func checkObserverBinding(t *testing.T, role domain.Role, model string, live catalog.Rows) {
@@ -613,6 +669,7 @@ func checkContextualTargets(t *testing.T, policy policyDocument) {
 		{"workload_secret_binding", "iori_secret", "useSecret"},
 		{"workload_config_binding", "iori_config", "useConfig"},
 		{"workload_database_binding", "iori_database", "useDatabase"},
+		{"database_migration_approval", "iori_database", "migrateDatabase"},
 	}
 	if !slices.Equal(policy.Supplemental, supplemental) {
 		t.Errorf("supplemental coordinates = %v, want %v", policy.Supplemental, supplemental)
@@ -670,8 +727,12 @@ func checkCatalog(t *testing.T, module *manifest.Manifest, rows modulecatalog.De
 			t.Errorf("unexpected module resource or registration hierarchy: %s (%s)", resource.Name, resource.ObjectType)
 			continue
 		}
+		var relations []manifest.Relation
+		if resource.ObjectType == "iori_database" {
+			relations = []manifest.Relation{{Name: "migration_approver", Definition: "[user]"}}
+		}
 		if resource.BaseRoles || resource.PassesPublicRead() || len(resource.Writes) != 0 ||
-			len(resource.Relations) != 0 || len(resource.Cascade) != 0 || len(resource.Tiers) != 0 ||
+			!slices.Equal(resource.Relations, relations) || len(resource.Cascade) != 0 || len(resource.Tiers) != 0 ||
 			len(resource.ContainerVerbs) != 0 || len(resource.GrantVerbs) != 0 || len(resource.Subjects) != 0 {
 			t.Errorf("%s has unexpected additional grant, inheritance, or registration policy", resource.ObjectType)
 		}
@@ -689,6 +750,7 @@ func checkCatalog(t *testing.T, module *manifest.Manifest, rows modulecatalog.De
 			token := strings.ToLower(verb.Name)
 			expectedRows[resource.Name+"."+token] = true
 			subjects := []string{"user", "service_account", "group#member"}
+			source := spec.pointer
 			switch verb.Name {
 			case "confirmApplicationRegistration", "confirmEnvironmentRegistration":
 				subjects = []string{"user", "service_account"}
@@ -696,19 +758,22 @@ func checkCatalog(t *testing.T, module *manifest.Manifest, rows modulecatalog.De
 				subjects = []string{"service_account"}
 			case "readEnvironmentSummary", "readIngressLogs", "readBuildLogs", "readApplicationLogs", "readDatabaseLogs", "publishImageRepository":
 				subjects = []string{"user"}
+			case "migrateDatabase":
+				subjects = []string{"user"}
+				source = "migration_approver"
 			}
 			declaredSubjects := verb.Subjects
 			if len(declaredSubjects) == 0 {
 				declaredSubjects = manifest.DefaultSubjects()
 			}
-			if verb.Internal || verb.Class != token || !slices.Equal(verb.From, []string{spec.pointer}) || !slices.Equal(declaredSubjects, subjects) {
-				t.Errorf("%s.%s must be a grantable exact class with explicit pointer source and approved subject types", key.objectType, key.action)
+			if verb.Internal || verb.Class != token || !slices.Equal(verb.From, []string{source}) || !slices.Equal(declaredSubjects, subjects) {
+				t.Errorf("%s.%s must be a grantable exact class with source %s and approved subject types", key.objectType, key.action, source)
 			}
 			relation := manifest.VerbRelationName(verb.Name)
 			if verb.Name == "publishImageRepository" && relation != "v_publishimagerepository" {
 				t.Errorf("unexpected external image publication relation %q", relation)
 			}
-			checkPermissionPlan(t, plans, resource.ObjectType, relation, spec, subjects)
+			checkPermissionPlan(t, plans, resource.ObjectType, relation, spec, source, subjects)
 		}
 	}
 	for key := range expected {
@@ -734,7 +799,7 @@ func checkCatalog(t *testing.T, module *manifest.Manifest, rows modulecatalog.De
 	}
 }
 
-func checkPermissionPlan(t *testing.T, plans *authzmodel.Plans, objectType, relation string, spec resourcePolicy, subjects []string) {
+func checkPermissionPlan(t *testing.T, plans *authzmodel.Plans, objectType, relation string, spec resourcePolicy, source string, subjects []string) {
 	t.Helper()
 	context := objectType + "." + relation
 	typ := plans.Model().Type(objectType)
@@ -747,7 +812,7 @@ func checkPermissionPlan(t *testing.T, plans *authzmodel.Plans, objectType, rela
 	if len(pointer.Terms) != 1 || !directSubjectsEqual(pointer.Terms[0], []string{spec.parent}) {
 		t.Errorf("%s parent pointer can carry unexpected subject types: %v", context, pointer.Terms)
 	}
-	if len(verb.Terms) != 2 || !directSubjectsEqual(verb.Terms[0], subjects) || verb.Terms[1].Kind != authzplan.TermComputed || verb.Terms[1].Computed != spec.pointer {
+	if len(verb.Terms) != 2 || !directSubjectsEqual(verb.Terms[0], subjects) || verb.Terms[1].Kind != authzplan.TermComputed || verb.Terms[1].Computed != source {
 		t.Errorf("%s has an unexpected compiled source: %v", context, verb.Terms)
 	}
 
@@ -759,7 +824,7 @@ func checkPermissionPlan(t *testing.T, plans *authzmodel.Plans, objectType, rela
 	want := []string{
 		fmt.Sprintf("%d:%s", authzplan.AtomBinding, relation),
 		fmt.Sprintf("%d:%s", authzplan.AtomFact, relation),
-		fmt.Sprintf("%d:%s", authzplan.AtomFact, spec.pointer),
+		fmt.Sprintf("%d:%s", authzplan.AtomFact, source),
 	}
 	var atoms []string
 	for _, atom := range plan.Atoms {
@@ -771,7 +836,7 @@ func checkPermissionPlan(t *testing.T, plans *authzmodel.Plans, objectType, rela
 	slices.Sort(want)
 	slices.Sort(atoms)
 	if !plan.Expressible() || len(plan.Conditioned) != 0 || !slices.Equal(atoms, want) {
-		t.Errorf("%s plan atoms = %+v, expected an exact actor grant and a typed parent fact", context, plan)
+		t.Errorf("%s plan atoms = %+v, expected an exact actor grant and the declared source fact", context, plan)
 	}
 }
 
