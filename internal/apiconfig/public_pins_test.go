@@ -123,10 +123,20 @@ func TestInstalledDatabaseStatusPublicPinsAreScoped(t *testing.T) {
 	}
 	var controller assignmentControllerConfig
 	readPublicReferenceFixture(t, controllerSource, &controller, controller.installedPublicReferences)
+	withProxy := strings.Replace(controllerSource, `"publicationPeer":{},`, `"publicationPeer":{},
+		"peerUri":"spiffe://iori-kind.local/ns/prt-iori/sa/iori-proxy-internal",
+		"peerSpkiSha256":"@iori-public:iori-proxy-internal-client.spki.sha256",`, 1)
+	var database assignmentControllerConfig
+	readPublicReferenceFixture(t, withProxy, &database, database.installedPublicReferences)
+	if database.DatabaseOrderDirectory.PeerSPKISHA256 != base[publicPinProxyCaller] {
+		t.Fatal("directory did not use the metadata caller's key")
+	}
 	if controller.DatabaseOrderDirectory.StatusPeer.PeerSPKISHA256 != base[publicPinAPICaller] {
 		t.Fatal("controller status did not resolve its existing API caller pin")
 	}
 	for _, raw := range []string{
+		strings.Replace(withProxy, installationProxyInternalURI, installationControllerProxyURI, 1),
+		strings.Replace(withProxy, publicPinProxyCaller, publicPinDatabaseProvider, 1),
 		strings.Replace(controllerSource, `"publicationPeer":{},`, "", 1),
 		strings.Replace(controllerSource, "iori-api-to-proxy\"", "other-peer\"", 1),
 		strings.Replace(controllerSource, publicPinAPICaller, publicPinDatabaseProvider, 1),

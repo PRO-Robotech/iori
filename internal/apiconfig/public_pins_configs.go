@@ -55,6 +55,9 @@ func (c *assignmentControllerConfig) installedPublicReferences() publicPinRefere
 		directory.Listen.KeyFile == "/var/run/iori/controller/database-provider.key" &&
 		directory.Listen.ClientCAFile == "/var/run/iori/controller/database-provider-client-ca.crt" {
 		r.pin(&directory.StatusPeer.PeerSPKISHA256, publicPinAPICaller)
+		if directory.PeerURI == installationProxyInternalURI {
+			r.pin(&directory.PeerSPKISHA256, publicPinProxyCaller)
+		}
 	}
 	r.workloadProof(&c.Proofs)
 	for index := range template.Owners {

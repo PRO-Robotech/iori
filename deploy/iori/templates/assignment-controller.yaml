@@ -208,6 +208,14 @@
   {{- if and (hasKey $directory "statusPeer") (not (deepEqual $directory.statusPeer $databaseStatus.peer)) -}}
     {{- fail "the installed database order status transport owns databaseOrderDirectory.statusPeer" -}}
   {{- end -}}
+  {{- $proxyCaller := dict "peerUri" "spiffe://iori-kind.local/ns/prt-iori/sa/iori-proxy-internal"
+          "peerSpkiSha256" "@iori-public:iori-proxy-internal-client.spki.sha256" -}}
+  {{- range $key, $value := $proxyCaller -}}
+    {{- if and (hasKey $directory $key) (ne (get $directory $key) $value) -}}
+      {{- fail "database order directory requires the installed proxy metadata reader" -}}
+    {{- end -}}
+    {{- $_ := set $directory $key $value -}}
+  {{- end -}}
   {{- $_ := set $directory "statusPeer" $databaseStatus.peer -}}
   {{- $_ := set $directory "listen" $databaseStatus.listen -}}
   {{- $_ := set $baoMaterials "sources" (concat $baoMaterials.sources (include "iori.databaseOrderStatusControllerSources" . | fromJsonArray)) -}}
@@ -374,6 +382,8 @@ spec:
     - from:
         - podSelector:
             matchLabels: {app.kubernetes.io/name: iori-api, app.kubernetes.io/instance: iori-api}
+        - podSelector:
+            matchLabels: {{ include "iori.workloadStatusLabels" . | fromJson | toJson }}
       ports: [{protocol: TCP, port: {{ include "iori.databaseProviderPort" . }}}]
     {{- end }}
   {{- else }}

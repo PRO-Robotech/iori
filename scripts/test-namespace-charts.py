@@ -1092,7 +1092,7 @@ class NamespaceChartTests(unittest.TestCase):
         directory = {
             "listen": {"address": ":20443"},
             "peerUri": "spiffe://iori-kind.local/ns/prt-iori/sa/iori-proxy-internal",
-            "peerSpkiSha256": sha256(b"database directory fixture proxy peer").hexdigest(),
+            "peerSpkiSha256": "@iori-public:iori-proxy-internal-client.spki.sha256",
             "guardConfigFile": "/var/run/iori/controller/cnpg-guard.json",
             "cnpgWebhookName": "cnpg-create.iori.pro-robotech.io",
             "kubernetesSpkiSha256": sha256(b"database directory fixture Kubernetes pin").hexdigest(),
@@ -1161,6 +1161,9 @@ class NamespaceChartTests(unittest.TestCase):
         installed, = [json.loads(doc["data"]["config.json"])["databaseOrderDirectory"] for (kind, name), doc in active.items()
                       if kind == "ConfigMap" and name.startswith("iori-controller-material-")]
         self.assertEqual(installed["publicationPeer"], directory["publicationPeer"])
+        for name in ("peerUri", "peerSpkiSha256"):
+            self.assertEqual(installed[name], directory[name])
+            render(metadata, {**directory, name: "foreign"}, error="requires the installed proxy metadata reader")
         self.assertEqual(installed["statusPeer"], {
             "peerUri": "spiffe://iori-kind.local/ns/prt-iori/sa/iori-api-to-proxy",
             "peerSpkiSha256": "@iori-public:iori-api-to-proxy-client.spki.sha256",
@@ -1182,7 +1185,8 @@ class NamespaceChartTests(unittest.TestCase):
             "name": "database-order", "protocol": "TCP", "port": 20443, "targetPort": "database-order",
         }])
         self.assertEqual(active[network]["spec"]["ingress"], [*inactive[network]["spec"]["ingress"], {
-            "from": [{"podSelector": {"matchLabels": {"app.kubernetes.io/name": "iori-api", "app.kubernetes.io/instance": "iori-api"}}}],
+            "from": [{"podSelector": {"matchLabels": {"app.kubernetes.io/name": name, "app.kubernetes.io/instance": name}}}
+                     for name in ("iori-api", "iori-proxy")],
             "ports": [{"protocol": "TCP", "port": 20443}],
         }])
         wrong = {**metadata, "owner": {**metadata["owner"], "tls": metadata["owner"]["tls"] | {"keyFile": "/tmp/foreign.key"}}}
